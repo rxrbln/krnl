@@ -2448,7 +2448,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                                  "/ext2/bin/cat /ext2/etc/hostname", cap, sizeof(cap));
             const bool cat_ok = (cat_rc == 0 && cap[0] == 'k' && cap[1] == 'r' && cap[2] == 'n' && cap[3] == 'l');
 
-            char lscap[256]{};
+            static char lscap[1024];
             const int32_t ls_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ls",
                                                 "/ext2/bin/ls /ext2/bin", lscap, sizeof(lscap));
             auto has_sub = [](const char* h, const char* n) -> bool {
@@ -2761,7 +2761,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     const int32_t trc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/touch",
                                                       "/ext2/bin/touch /ext2/touched.txt", nullptr, 0);
                     const int32_t drc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/date",
-                                                      "/ext2/bin/date", dout, sizeof(dout));
+                                                      "/ext2/bin/date +epoch=%s", dout, sizeof(dout));
                     const int32_t urc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/uname",
                                                       "/ext2/bin/uname -a", uout, sizeof(uout));
                     static constexpr char kTouchPath[] = "/ext2/touched.txt";
