@@ -82,6 +82,8 @@ def test_guest(command):
             check("printf x > /tmp/afile", b"/tmp/afile: no such file or directory", codes=())
             check("echo x > /proc/cwd", b"/proc/cwd: cannot write output", codes=())
             check("echo $?", rb"\[sh\] 1\n", codes=())
+            check("echo x > /etc/motd", b"/etc/motd: permission denied", codes=())
+            check("echo $?", rb"\[sh\] 1\n", codes=())
             check('echo "blah blah" > "$TMPDIR/afile"', codes=())
             check("echo $?", rb"\[sh\] 0\n", codes=())
             check('echo " > more" >> "$TMPDIR/afile"', codes=())

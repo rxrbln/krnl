@@ -808,6 +808,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
 
+            // Only /fs/ctl accepts writes among the exact-match endpoints.
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) &&
+                static_cast<int32_t>(msg.reserved) != ep_ctl) {
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                reply_status = abi::kErrPerm;
+                continue;
+            }
+
             char cache_buf[80];
             const char* src = motd;
             size_t src_len = motd_len;
