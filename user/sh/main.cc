@@ -966,7 +966,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline);
 [[gnu::noinline]] int32_t exec_file_elf(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                         const char* path, const char* args,
-                                        char* out_buf, size_t out_cap);
+                                        char* out_buf, size_t out_cap, const char* input = nullptr);
 
 [[gnu::noinline]] void eval_cmd_capture(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                         const char* subcmd, char* out, size_t out_cap) {
@@ -2031,7 +2031,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 }
 
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
-                                            const char* path, const char* args) {
+                                            const char* path, const char* args,
+                                            int32_t infile = -1, int32_t outfile = -1, size_t argv_bytes = 0) {
     abi::StatInfo st{};
     int32_t sr = abi::kErrAgain;
     while (sr == abi::kErrAgain) {
@@ -2067,9 +2068,14 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                 reinterpret_cast<uintptr_t>(elf_buf),
                                 static_cast<uint32_t>(rtot),
                                 2u | abi::kSpawnElfBuf, 250);
-    if (args != nullptr && args[0] != '\0') {
+    if (argv_bytes) sp.op_flags |= abi::kSpawnArgv;
+    if (args != nullptr && (args[0] != '\0' || argv_bytes)) {
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
-        sp.aux[1] = static_cast<uint64_t>(usr::cstr_len(args));
+        sp.aux[1] = argv_bytes ? argv_bytes : usr::cstr_len(args);
+    }
+    if (infile >= 0 || outfile >= 0) {
+        sp.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(infile)) << 16) |
+                    static_cast<uint16_t>(outfile);
     }
     const int32_t tid = usr::ring_call(ring, sp);
     usr::free(elf_buf);
@@ -2078,66 +2084,28 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
 [[gnu::noinline]] int32_t exec_file_elf(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                         const char* path, const char* args,
-                                        char* out_buf, size_t out_cap) {
-    abi::StatInfo st{};
-    int32_t sr = abi::kErrAgain;
-    while (sr == abi::kErrAgain) {
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                    static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
-        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-        sr = usr::ring_call(ring, sq);
-    }
-    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 163840) return -1;
-    const size_t total = static_cast<size_t>(st.size);
-    uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
-    if (!elf_buf) return -1;
-    const int32_t rfd = usr::open(ring, path, abi::kOpenRead);
-    if (rfd < 0) {
-        usr::free(elf_buf);
-        return -1;
-    }
-    size_t rtot = 0;
-    while (rtot < total) {
-        const size_t chunk = (total - rtot > 1536) ? 1536 : (total - rtot);
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd),
-                                    0, static_cast<uint32_t>(chunk), 0, 249);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = shm_id;
-        rd.offset = 2560;
-        rd.aux[1] = rtot;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
-        if (n <= 0) break;
-        for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
-        rtot += static_cast<size_t>(n);
-    }
-    usr::close(ring, rfd);
-    if (rtot != total) {
-        usr::free(elf_buf);
-        return -1;
-    }
+                                        char* out_buf, size_t out_cap, const char* input) {
     int32_t p[2] = {-1, -1};
     const bool capture = (out_buf != nullptr && out_cap > 0);
     if (capture) {
         out_buf[0] = '\0';
-        if (usr::pipe(ring, p) != 0) {
-            usr::free(elf_buf);
+        if (usr::pipe(ring, p) != 0) return -1;
+    }
+    int32_t in[2] = {-1, -1};
+    if (input) {
+        // Short command scripts fit in a single write before launching the reader.
+        const uint32_t len = static_cast<uint32_t>(usr::cstr_len(input));
+        if (usr::pipe(ring, in) != 0 ||
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(in[1]),
+                                                reinterpret_cast<uintptr_t>(input), len, 0, 250)) != static_cast<int32_t>(len)) {
+            if (in[0] >= 0) { usr::close(ring, in[0]); usr::close(ring, in[1]); }
+            if (capture) { usr::close(ring, p[0]); usr::close(ring, p[1]); }
             return -1;
         }
+        usr::close(ring, in[1]);
     }
-    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                reinterpret_cast<uintptr_t>(elf_buf),
-                                static_cast<uint32_t>(rtot),
-                                2u | abi::kSpawnElfBuf, 250);
-    if (args != nullptr && args[0] != '\0') {
-        sp.aux[0] = reinterpret_cast<uintptr_t>(args);
-        sp.aux[1] = static_cast<uint64_t>(usr::cstr_len(args));
-    }
-    if (capture) {
-        sp.aux[2] = (1ULL << 32) | static_cast<uint64_t>(p[1]);
-    }
-    const int32_t tid = usr::ring_call(ring, sp);
-    usr::free(elf_buf);
+    const int32_t tid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, args, in[0], p[1]);
+    if (input) usr::close(ring, in[0]);
     if (capture) usr::close(ring, p[1]);
     if (tid < 0) {
         if (capture) usr::close(ring, p[0]);
