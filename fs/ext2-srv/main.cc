@@ -1045,11 +1045,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             const char* rel = msg.data;
             const size_t rlen = msg.len;
-            if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
-                reply_status = static_cast<int32_t>(kCtlFid);
+            const bool exclusive = (msg.file_offset & (abi::kOpenCreate | abi::kOpenExclusive)) ==
+                                   (abi::kOpenCreate | abi::kOpenExclusive);
+            if (exclusive && fs.resolve_path(rel, rlen, false) != 0) {
+                reply_status = abi::kErrExists;
+            } else if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
+                reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kCtlFid);
             } else if (rlen == 7 && rel[0] == '.' && rel[1] == 's' && rel[2] == 't' && rel[3] == 'a' &&
                        rel[4] == 't' && rel[5] == 'f' && rel[6] == 's') {
-                reply_status = static_cast<int32_t>(kStatFsFid);
+                reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kStatFsFid);
             } else {
                 uint32_t ino = fs.resolve_path(rel, rlen);
                 bool existed = (ino != 0);
@@ -1062,7 +1066,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (nino != 0) {
                             uint8_t raw[128]{};
                             const uint32_t now = read_rtc_epoch(ring);
-                            wr_le16(raw + 0, 0x81A4u); // regular file 0644
+                            wr_le16(raw, 0x8000u | abi::creation_mode(msg.file_offset, 0644u));
+                            wr_le16(raw + 2, msg.client_uid);
+                            wr_le16(raw + 24, msg.client_gid);
                             wr_le32(raw + 8, now);     // i_atime
                             wr_le32(raw + 12, now);    // i_ctime
                             wr_le32(raw + 16, now);    // i_mtime
@@ -1488,7 +1494,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len)) {
                 reply_status = abi::kErrNoEnt;
             } else if (fs.dir_lookup(parent_ino, leaf, leaf_len) != 0) {
-                reply_status = abi::kErrInval;
+                reply_status = abi::kErrExists;
             } else {
                 const uint32_t nino = fs.alloc_inode();
                 const uint32_t blk = (nino != 0) ? fs.alloc_block() : 0;
@@ -1507,7 +1513,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
                     uint8_t raw[128]{};
                     const uint32_t now = read_rtc_epoch(ring);
-                    wr_le16(raw + 0, 0x41EDu); // dir 0755
+                    wr_le16(raw, 0x4000u | abi::creation_mode(msg.file_offset, 0755u));
+                    wr_le16(raw + 2, msg.client_uid);
+                    wr_le16(raw + 24, msg.client_gid);
                     wr_le32(raw + 4, fs.block_size);
                     wr_le32(raw + 8, now);
                     wr_le32(raw + 12, now);

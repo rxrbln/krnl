@@ -1239,6 +1239,8 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     for (size_t i = 0; i < kMaxServices; ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path)) {
+            if ((sqe.op_flags & (abi::kOpenCreate | abi::kOpenExclusive)) ==
+                (abi::kOpenCreate | abi::kOpenExclusive)) return abi::kErrExists;
             return alloc_fd(t, FdKind::kService, static_cast<uint8_t>(i), sqe.op_flags);
         }
     }

@@ -89,9 +89,19 @@ enum OpenFlags : uint32_t {
     kOpenCreate = 1u << 2,
     kOpenAppend = 1u << 3,
     kOpenTrunc  = 1u << 4,
+    kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
 };
 
+// Optional creation permissions for kOpen and kMkdir. Older clients use server defaults.
+inline constexpr uint32_t kCreateMode = 1u << 6;
+inline constexpr uint32_t kCreateModeShift = 8;
+inline constexpr uint32_t kCreateModeMask = 0777u;
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
+
+inline constexpr uint16_t creation_mode(uint32_t flags, uint16_t fallback) {
+    return (flags & kCreateMode) ? static_cast<uint16_t>((flags >> kCreateModeShift) & kCreateModeMask)
+                                 : fallback;
+}
 
 enum CapBits : uint32_t {
     kCapConsole = 1u << 0,
@@ -185,6 +195,7 @@ enum ErrCode : int32_t {
     kErrNotImpl  = -6,
     kErrAgain    = -7,
     kErrReset    = -8,
+    kErrExists   = -9,
 };
 
 // Fixed-width IPC message delivered from microkernel to a user-space Plan 9 server.
