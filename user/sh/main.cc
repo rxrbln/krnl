@@ -31,6 +31,7 @@ bool starts_with(const char* s, const char* pfx) {
 size_t g_tx_off = 0;
 uint32_t g_tx_shm_id = 0;
 char* g_tx_shm_buf = nullptr;
+bool g_interactive = false;
 int32_t g_last_bg_pid = -1;
 
 struct Job {
@@ -696,6 +697,56 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
 }
 
+constexpr size_t kListingBytes = 2048;
+
+int32_t read_listing(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path,
+                     char* out, size_t capacity) {
+    const int32_t fd = usr::open(ring, path, abi::kOpenRead);
+    if (fd < 0) return fd;
+    const size_t len = capacity < kListingBytes ? capacity : kListingBytes;
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, len, 0, 93);
+    rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+    rd.aux[0] = shm_id;
+    rd.offset = 4096 - kListingBytes;
+    int32_t n = abi::kErrAgain;
+    while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+    usr::close(ring, fd);
+    if (n > 0 && static_cast<size_t>(n) > len) return abi::kErrInval;
+    for (int32_t i = 0; i < n; ++i) out[i] = shm_buf[rd.offset + i];
+    return n;
+}
+
+void list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
+    static constexpr char prefix[] = "[sh] ";
+    static char line[sizeof(prefix) + kListingBytes + 1];
+    size_t pos = usr::append_str(line, 0, prefix);
+    const int32_t n = read_listing(ring, shm_id, shm_buf, path, line + pos, kListingBytes);
+    if (n < 0) {
+        pos = usr::append_str(line, pos, "ls: ");
+        pos = usr::append_str(line, pos, path);
+        pos = usr::append_str(line, pos, n == abi::kErrNoEnt ? ": ENOENT" : ": cannot read directory");
+    } else {
+        const size_t end = pos + n;
+        if (g_interactive) {
+            // Leave the last column free on an 80-column serial terminal.
+            constexpr size_t width = 79;
+            size_t row = 0, space = pos - 1;
+            for (size_t i = pos; i < end; ++i) {
+                if (line[i] == '\n') row = i + 1;
+                if (line[i] == ' ') space = i;
+                if (i >= row + width && space > row) {
+                    line[space] = '\n';
+                    row = space + 1;
+                }
+            }
+        }
+        pos = end;
+    }
+    line[pos++] = '\n';
+    line[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+}
+
 void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
     int32_t fd = usr::open(ring, path, abi::kOpenRead);
 #ifndef KRNL_INTERACTIVE
@@ -839,7 +890,7 @@ void record_history(const char* cmd) {
     // slash cannot move the next search into the selected directory.
     static constexpr char kBuiltins[] =
         "ls cat cd pwd echo env export history help ps top free df mounts clear exit ";
-    static char matches[sizeof(kBuiltins) + 2048];
+    static char matches[sizeof(kBuiltins) + kListingBytes];
     size_t match_end = 0, next_match = 0, replace_from = 0;
     auto try_tab_complete = [&]() {
         if (cur != len) return;
@@ -867,18 +918,8 @@ void record_history(const char* cmd) {
                 dir[n] = '\0';
             }
 
-            const int32_t fd = usr::open(ring, dir, abi::kOpenRead);
-            if (fd >= 0) {
-                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 2048, 0, 93);
-                rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-                rd.aux[0] = shm_id;
-                rd.offset = 2048;
-                int32_t n = abi::kErrAgain;
-                while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
-                usr::close(ring, fd);
-                for (int32_t i = 0; i < n && used + 1 < sizeof(matches); ++i)
-                    matches[used++] = shm_buf[rd.offset + i];
-            }
+            const int32_t n = read_listing(ring, shm_id, shm_buf, dir, matches + used, sizeof(matches) - used - 1);
+            if (n > 0) used += n;
             matches[used] = '\0';
 
             // Compact the listing in place, skipping duplicate built-in and disk names.
@@ -4365,9 +4406,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             if (n > 0) cwd[n] = '\0';
         }
         if (cwd[0] == '\0') { cwd[0] = '/'; cwd[1] = '\0'; }
-        cat_path(ring, cons_fd, shm_id, shm_buf, cmd_eq(cwd, "/fs") ? "/fs/." : cwd);
+        list_path(ring, cons_fd, shm_id, shm_buf, cmd_eq(cwd, "/fs") ? "/fs/." : cwd);
     } else if (cmd_eq(cmd, "ls /")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/");
+        list_path(ring, cons_fd, shm_id, shm_buf, "/");
     } else if (cmd_eq(cmd, "mounts")) {
         const int32_t mfd = usr::p9_open(ring, "/proc/mounts", abi::kOpenRead);
         if (mfd >= 0) {
@@ -4382,9 +4423,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             }
         }
     } else if (cmd_eq(cmd, "ls /fs") || cmd_eq(cmd, "ls /fs/")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
+        list_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
     } else if (starts_with(cmd, "ls ") && cmd[3] != '\0') {
-        cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
+        list_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
     } else if (starts_with(cmd, "cp ") && cmd[3] != '\0') {
         const char* p = cmd + 3;
         char src[64], dst[64];
@@ -6387,6 +6428,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
     if (starts_with(argp, "--pty ") && argp[6] != '\0') {
+        g_interactive = true;
         const int32_t pfd = usr::open(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
         if (pfd >= 0) {
             usr::close(ring, cons_fd);
@@ -6447,6 +6489,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
 #ifdef KRNL_INTERACTIVE
+    g_interactive = true;
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
              "\n[sh] krnl planB interactive shell (type 'help', or 'exit' to shutdown)\n");
     for (;;) {

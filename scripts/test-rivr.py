@@ -52,6 +52,7 @@ def test_guest(command):
             for pattern in expected:
                 if not re.search(pattern, body):
                     raise RuntimeError(f"{line}: missing {pattern!r}\n{body[-1200:]!r}")
+            return body
 
         def check_tabs(prefix, *lines):
             send(prefix)
@@ -68,6 +69,11 @@ def test_guest(command):
             receive(45)
             check("seq 1 3", rb"1\n2\n3\n")
             check("ls /", rb"\bext2/", codes=())
+            listing = check("ls /ext2/bin", rb"\[sh\] awk\b", rb"\byes\b", codes=())
+            if any(len(row) > 79 for row in listing.splitlines()):
+                raise RuntimeError(f"ls exceeded the console width: {listing!r}")
+            count = len(listing.partition(b"[sh] ")[2].split())
+            check("ls /ext2/bin | wc -l", rb"pipeline_out=\s*%d\b" % count, codes=(0, 0))
             check_tabs(b"ls /", b"ls /boot/", b"ls /dev/", b"ls /etc/", b"ls /ext2/")
             check_tabs(b"ls /b", b"ls /boot/", b"ls /boot/init")
             check_tabs(b"ls /ext2/bin/x", b"ls /ext2/bin/xargs", b"ls /ext2/bin/xxd", b"ls /ext2/bin/xargs")
