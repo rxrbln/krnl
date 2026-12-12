@@ -2494,12 +2494,12 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             // 9. Disk-backed POSIX /ext2/bin/ed interactive/scripted line editor on /ext2.
             char edcap[128]{};
             const int32_t ed_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ed",
-                                                "/ext2/bin/ed /ext2/edtest.txt -e a:alpha;a:beta;2c:krnl;p;w;q",
-                                                edcap, sizeof(edcap));
+                                                "/ext2/bin/ed -s", edcap, sizeof(edcap),
+                                                "a\nalpha\nbeta\n.\n2c\nkrnl\n.\n1,2p\nw /ext2/edtest.txt\nq\n");
             char ed2cap[128]{};
             const int32_t ed2_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ed",
-                                                 "/ext2/bin/ed /ext2/edtest.txt -e 1c:hello;p;w;q",
-                                                 ed2cap, sizeof(ed2cap));
+                                                 "/ext2/bin/ed -s /ext2/edtest.txt", ed2cap, sizeof(ed2cap),
+                                                 "1c\nhello\n.\n1,2p\nw\nq\n");
             char edcat[128]{};
             const int32_t edcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                    "/ext2/bin/cat /ext2/edtest.txt",
