@@ -827,93 +827,82 @@ void record_history(const char* cmd) {
         }
     };
 
+    // Snapshot matching basenames on the first Tab so a displayed trailing
+    // slash cannot move the next search into the selected directory.
+    static constexpr char kBuiltins[] =
+        "ls cat cd pwd echo env export history help ps top free df mounts clear exit ";
+    static char matches[sizeof(kBuiltins) + 2048];
+    size_t match_end = 0, next_match = 0, replace_from = 0;
     auto try_tab_complete = [&]() {
         if (cur != len) return;
-        size_t ws = len;
-        while (ws > 0 && out[ws - 1] != ' ' && out[ws - 1] != '\t') --ws;
-        const char* word = out + ws;
-        const size_t wlen = len - ws;
-        if (wlen == 0) return;
+        if (match_end == 0) {
+            size_t word = len;
+            while (word && !sh_space(out[word - 1]) && out[word - 1] != '|') --word;
+            replace_from = len;
+            while (replace_from > word && out[replace_from - 1] != '/') --replace_from;
 
-        // Check if word contains '/' -> directory entry completion; otherwise command completion.
-        size_t last_slash = wlen;
-        for (size_t k = 0; k < wlen; ++k) {
-            if (word[k] == '/') last_slash = k;
-        }
-        char match[64]{};
-        auto match_in_dir = [&](const char* dir, const char* pfx, size_t plen) -> bool {
-            int32_t dfd = usr::open(ring, dir, abi::kOpenRead);
-            while (dfd == abi::kErrAgain) dfd = usr::open(ring, dir, abi::kOpenRead);
-            if (dfd < 0) return false;
-            shm_buf[2560] = '\0';
-            abi::Sqe drd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 512, 0, 93);
-            drd.flags = abi::kSqeFlagShm;
-            drd.aux[0] = shm_id;
-            drd.offset = 2560;
-            int32_t dn = abi::kErrAgain;
-            while (dn == abi::kErrAgain) dn = usr::ring_call(ring, drd);
-            usr::close(ring, dfd);
-            if (dn <= 0) return false;
-            shm_buf[2560 + (dn < 512 ? dn : 511)] = '\0';
-            const char* p = shm_buf + 2560;
-            while (*p) {
-                while (*p == ' ' || *p == '\n' || *p == '\r') ++p;
-                if (!*p) break;
-                const char* s = p;
-                while (*p && *p != ' ' && *p != '\n' && *p != '\r') ++p;
-                const size_t elen = static_cast<size_t>(p - s);
-                if (elen >= plen) {
-                    bool ok = true;
-                    for (size_t k = 0; k < plen; ++k) {
-                        if (s[k] != pfx[k]) { ok = false; break; }
-                    }
-                    if (ok && elen < sizeof(match)) {
-                        for (size_t k = 0; k < elen; ++k) match[k] = s[k];
-                        match[elen] = '\0';
-                        return true;
-                    }
+            size_t prev = word;
+            while (prev && sh_space(out[prev - 1])) --prev;
+            const bool command = replace_from == word && (prev == 0 || out[prev - 1] == '|');
+            if (command && word == len) return;
+
+            char dir[64] = ".";
+            size_t used = 0;
+            if (command) {
+                sh_copy(dir, sizeof(dir), "/ext2/bin");
+                used = usr::append_str(matches, 0, kBuiltins);
+            } else if (replace_from > word) {
+                size_t n = replace_from - word;
+                if (n > 1) --n; // Keep the slash for the root directory.
+                if (n >= sizeof(dir)) return;
+                for (size_t i = 0; i < n; ++i) dir[i] = out[word + i];
+                dir[n] = '\0';
+            }
+
+            const int32_t fd = usr::open(ring, dir, abi::kOpenRead);
+            if (fd >= 0) {
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 2048, 0, 93);
+                rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+                rd.aux[0] = shm_id;
+                rd.offset = 2048;
+                int32_t n = abi::kErrAgain;
+                while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+                usr::close(ring, fd);
+                for (int32_t i = 0; i < n && used + 1 < sizeof(matches); ++i)
+                    matches[used++] = shm_buf[rd.offset + i];
+            }
+            matches[used] = '\0';
+
+            // Compact the listing in place, skipping duplicate built-in and disk names.
+            next_match = 0;
+            for (size_t pos = 0; pos < used;) {
+                const size_t start = pos;
+                while (pos < used && !sh_space(matches[pos]) && matches[pos] != '\r') ++pos;
+                const size_t size = pos - start;
+                matches[pos++] = '\0';
+                if (!size || replace_from + size >= out_cap || !starts_with(matches + start, out + replace_from))
+                    continue;
+                bool duplicate = false;
+                for (size_t i = 0; i < match_end; i += usr::cstr_len(matches + i) + 1) {
+                    if (cmd_eq(matches + i, matches + start)) { duplicate = true; break; }
+                }
+                if (!duplicate) {
+                    for (size_t i = 0; i <= size; ++i) matches[match_end++] = matches[start + i];
                 }
             }
-            return false;
-        };
+            if (match_end == 0) return;
+        }
 
-        bool found = false;
-        size_t pfx_len = wlen;
-        if (last_slash < wlen) {
-            char dir[64]{};
-            if (last_slash == 0) { dir[0] = '/'; dir[1] = '\0'; }
-            else {
-                size_t dl = (last_slash < sizeof(dir) - 1) ? last_slash : sizeof(dir) - 1;
-                for (size_t k = 0; k < dl; ++k) dir[k] = word[k];
-                dir[dl] = '\0';
-            }
-            const char* pfx = word + last_slash + 1;
-            pfx_len = wlen - last_slash - 1;
-            found = match_in_dir(dir, pfx, pfx_len);
-        } else {
-            static constexpr const char* kBuiltins[] = {
-                "ls", "cat", "cd", "pwd", "echo", "env", "export", "history",
-                "help", "ps", "top", "free", "df", "mounts", "clear", "exit"
-            };
-            for (const char* b : kBuiltins) {
-                if (starts_with(b, word)) {
-                    size_t bl = usr::cstr_len(b);
-                    for (size_t k = 0; k <= bl && k < sizeof(match); ++k) match[k] = b[k];
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) found = match_in_dir("/ext2/bin", word, wlen);
+        const char* match = matches + next_match;
+        len = cur = usr::append_str(out, replace_from, match);
+        out[len] = '\0';
+        next_match += len - replace_from + 1;
+        if (next_match == match_end) {
+            // A unique directory can be completed further on the next Tab.
+            if (match == matches) match_end = 0;
+            next_match = 0;
         }
-        if (found) {
-            const char* suffix = match + pfx_len;
-            for (size_t k = 0; suffix[k] != '\0' && len + 1 < out_cap; ++k) {
-                out[len++] = suffix[k];
-                ++cur;
-            }
-            out[len] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, suffix);
-        }
+        redraw();
     };
 
     bool done = false;
@@ -939,6 +928,7 @@ void record_history(const char* cmd) {
         }
         for (int32_t i = 0; i < rc && !done; ++i) {
             const char ch = rchunk[i];
+            if (ch != '\t') match_end = 0;
             if (esc == 1) {
                 esc = (ch == '[') ? 2 : 0;
                 continue;
