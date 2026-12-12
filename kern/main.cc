@@ -1758,6 +1758,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
             return abi::kErrBadFd;
         }
         Pipe& p = g_pipes[pidx];
+        if (fd.kind == FdKind::kPipeWrite && p.read_open == 0) return abi::kErrReset;
         uint8_t tmp[128];
         uint32_t n = sqe.len;
         if (n > sizeof(tmp)) n = sizeof(tmp);
