@@ -475,6 +475,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame*>(ctx)->a0;
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame*>(ctx)->a0 = value;
+}
+
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
@@ -551,6 +555,12 @@ void ipi_send(hal::CpuId target_cpu) {
     asm volatile("csrs sie, %0" : : "r"(kSieSsie));
     asm volatile("csrs sstatus, %0" : : "r"(kSstatusSie));
     for (;;) asm volatile("wfi");
+}
+
+void wait_for_interrupt() {
+    // WFI observes individually enabled interrupts even with SIE clear.
+    // Unmask only after waking so a pending IRQ cannot race the wait.
+    asm volatile("wfi; csrs sstatus, %0; csrc sstatus, %0" : : "r"(kSstatusSie) : "memory");
 }
 
 [[noreturn]] void shutdown() {
@@ -678,6 +688,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = ctx_set_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
@@ -689,6 +700,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

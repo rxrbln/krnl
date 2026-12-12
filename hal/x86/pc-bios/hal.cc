@@ -655,6 +655,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame*>(ctx)->eax;
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame*>(ctx)->eax = value;
+}
+
 void task_grant_io(hal::TaskContext* /*ctx*/) {
     // H7: keep IOPL=0 (no cli/sti or PCI 0xCF8/0xCF9); grant device ports via TSS I/O bitmap.
     if (g_current_aspace > 0 && g_current_aspace <= kMaxAspaces) {
@@ -693,6 +697,11 @@ bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
 void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
 [[noreturn]] void cpu_idle() { halt(); }
+
+void wait_for_interrupt() {
+    // STI defers interrupt delivery until HLT has executed.
+    asm volatile("sti; hlt; cli" ::: "memory");
+}
 
 [[noreturn]] void shutdown() {
     outw(0x604, 0x2000);
@@ -760,7 +769,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
         outb(kPic1Cmd, 0x20);
-        if (from_user && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task) *frame = *g_current_task;
         return;
     }
@@ -832,6 +841,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = ctx_set_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
@@ -843,6 +853,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     (void)&probe_virtio_pci_io;

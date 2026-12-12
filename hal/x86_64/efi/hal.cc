@@ -942,6 +942,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame64*>(ctx)->rax;
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame64*>(ctx)->rax = value;
+}
+
 void task_grant_io(hal::TaskContext* /*ctx*/) {
     // H7: keep IOPL=0 (no cli/sti or PCI 0xCF8/0xCF9); grant device ports via TSS I/O bitmap.
     const uint32_t cpu = current_cpu_id();
@@ -1048,6 +1052,10 @@ void ipi_send(hal::CpuId target_cpu) {
 [[noreturn]] void cpu_idle() {
     asm volatile("sti");
     for (;;) asm volatile("hlt");
+}
+
+void wait_for_interrupt() {
+    asm volatile("sti; hlt; cli" ::: "memory");
 }
 
 [[noreturn]] void shutdown() {
@@ -1419,6 +1427,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = ctx_set_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
@@ -1430,6 +1439,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.

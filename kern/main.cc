@@ -507,7 +507,6 @@ struct Task {
     int32_t blocked_pipe_idx;
     uint8_t blocked_pipe_dir; // 1 = read, 2 = write
     bool blocked_needs_reply;
-    bool blocked_xcore;
     bool pending_ipc_done;
     int32_t pending_ipc_status;
     uint8_t pending_ipc_svc;
@@ -564,6 +563,7 @@ Core1State g_c1; // Independent local scheduler & service table on Core 1
 
 struct CpuRunq {
     uint32_t online = 0, ipi_pongs = 0, timer_ticks = 0, reply_val = 0, reply_seq = 0;
+    volatile bool idle = false;
     InterCoreRing to_cpu{};
 };
 CpuRunq g_cpus[hal::kMaxCpus]{};
@@ -648,7 +648,6 @@ void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_own
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_req_id = 0;
             g_tasks[i].blocked_req_owner = 0;
-            g_tasks[i].blocked_xcore = false;
             g_handoff_target = i;
             if (g_tasks[i].blocked_needs_reply) {
                 g_tasks[i].blocked_needs_reply = false;
@@ -678,7 +677,6 @@ void wake_task_waiters(uint32_t exited_tid) {
              g_tasks[i].blocked_wait_tid == 0)) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_wait_tid = -1;
-            g_tasks[i].blocked_xcore = false;
         }
     }
 }
@@ -795,8 +793,13 @@ void copy_task_ns(Task& dst, const Task* src) {
     }
 }
 
-void schedule_next() {
-    c0_drain_ic_ring();
+void wait_for_interrupt(hal::CpuId cpu) {
+    g_cpus[cpu].idle = true;
+    g_hal->wait_for_interrupt();
+    g_cpus[cpu].idle = false;
+}
+
+void shutdown_if_finished() {
     if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
         kwrite("[kern] all client tasks exited (switches=");
         kwrite_uint(g_context_switches);
@@ -815,8 +818,12 @@ void schedule_next() {
         for (;;) {
         }
     }
+}
 
+void schedule_next() {
     for (;;) {
+        c0_drain_ic_ring();
+        shutdown_if_finished();
         // Direct IPC handoff (L4-style fast path): switch straight to the just-woken
         // server or client in O(1), unless a core server's async queue is >= half full.
         if (g_handoff_target < g_task_count) {
@@ -876,37 +883,7 @@ void schedule_next() {
             }
             return;
         }
-        if (abi::atomic_load_acq(&g_core1_online) != 0) {
-            bool waiting_req = false;
-            for (size_t i = 0; i < g_task_count; ++i) {
-                if (g_tasks[i].state == TaskState::kBlocked &&
-                    (g_tasks[i].blocked_xcore ||
-                     (g_tasks[i].blocked_wait_tid >= 0 &&
-                      static_cast<uint32_t>(g_tasks[i].blocked_wait_tid) == g_c1_remote_rec.tid))) {
-                    waiting_req = true;
-                    break;
-                }
-            }
-            if (waiting_req) {
-                c0_drain_ic_ring();
-                continue;
-            }
-        }
-        // If all tasks are blocked (e.g. waiting for a delegated device IRQ), never prematurely
-        // resume a task blocked on an IPC reply; instead run an IRQ-waiting driver task in U-mode
-        // (with interrupts enabled) so hardware IRQs fire and complete the pending IPC cleanly.
-        for (size_t i = 0; i < g_task_count; ++i) {
-            if (g_tasks[i].state == TaskState::kBlocked && g_tasks[i].blocked_irq >= 0) {
-                if (i != g_current_idx) {
-                    g_current_idx = i;
-                    ++g_context_switches;
-                    ++g_tasks[i].switches;
-                    g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
-                }
-                return;
-            }
-        }
-        return;
+        wait_for_interrupt(g_boot->boot_cpu_id);
     }
 }
 
@@ -2618,7 +2595,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = false;
-        t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         *should_resched = true;
         return static_cast<int32_t>(sqe.len);
@@ -3609,7 +3585,6 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.blocked_wait_tid = -1;
     t.blocked_irq = -1;
     t.blocked_needs_reply = false;
-    t.blocked_xcore = false;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
@@ -4226,7 +4201,6 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         t->state = TaskState::kBlocked;
         t->blocked_wait_tid = static_cast<int32_t>(target_id);
-        t->blocked_xcore = true;
         *should_resched = true;
         return abi::kErrAgain;
     }
@@ -4451,7 +4425,6 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
     t.blocked_needs_reply = false;
-    t.blocked_xcore = false;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
@@ -4589,7 +4562,6 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_pipe_idx = -1;
     child.blocked_pipe_dir = 0;
     child.blocked_needs_reply = false;
-    child.blocked_xcore = false;
     child.pending_ipc_done = false;
     child.pending_ipc_status = 0;
     child.pending_ipc_svc = 0;
@@ -5326,7 +5298,6 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     t->blocked_req_id = 0;
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = false;
-    t->blocked_xcore = false;
     t->batch_count = static_cast<uint8_t>(n);
     t->batch_done = 0;
     t->batch_ready = false;
@@ -5658,6 +5629,7 @@ void c1_schedule_next() {
                 return;
             }
         }
+        wait_for_interrupt(g_sec_cpu_id);
     }
 }
 
@@ -5679,6 +5651,7 @@ void on_timer_tick() {
         }
         ++g_c1.timer_ticks;
         g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+        if (g_cpus[cur_cpu].idle) return;
         c1_drain_ic_ring();
         if (g_c1.task_count > 1) {
             for (size_t step = 1; step <= g_c1.task_count; ++step) {
@@ -5696,7 +5669,8 @@ void on_timer_tick() {
         return;
     }
     g_timer_ticks = g_timer_ticks + 1;
-    if (g_current_idx < g_task_count) {
+    const bool idle = g_cpus[cur_cpu].idle;
+    if (!idle && g_current_idx < g_task_count) {
         ++g_tasks[g_current_idx].cpu_ticks;
         if (g_tasks[g_current_idx].time_slice > 0) {
             --g_tasks[g_current_idx].time_slice;
@@ -5716,6 +5690,8 @@ void on_timer_tick() {
         }
     }
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+    // The interrupted scheduler will rescan the run queue after this IRQ.
+    if (idle) return;
     bool need_preempt = (g_current_idx >= g_task_count ||
                          g_tasks[g_current_idx].state != TaskState::kRunnable ||
                          g_tasks[g_current_idx].time_slice == 0);
@@ -5964,7 +5940,16 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         if (g_hal->cpu_id() != g_boot->boot_cpu_id) {
             return handle_core1_ring_enter(static_cast<hal::VirtAddr>(arg0));
         }
-        return handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        Task* caller = current_task();
+        const bool in_signal = caller->in_signal;
+        const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        // An alarm during idle can replace the sleeping caller's context.
+        // Return the syscall result to the interrupted code, preserving the handler argument.
+        if (!in_signal && caller->in_signal) {
+            g_hal->ctx_set_retval(&caller->saved_sig_ctx, result);
+            return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
+        }
+        return result;
     }
     return abi::kErrNotImpl;
 }

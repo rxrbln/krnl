@@ -7,6 +7,7 @@ extern char _kernel_end[];
 
 void hal_xtlb_refill();
 void hal_vec_general();
+void hal_wait_for_interrupt();
 
 struct TrapFrame {
     uint64_t gpr[32];
@@ -33,6 +34,7 @@ constexpr uint64_t kKseg0Base = 0xFFFFFFFF80000000ULL;
 constexpr uint64_t kKseg1Base = 0xFFFFFFFFA0000000ULL;
 
 // SGI O2 (IP32) MACE ISA 16550A UART (tty0) at phys 0x1F390000, 0x100 register stride.
+constexpr hal::IrqId kConsoleIrq = 1;
 constexpr hal::PhysAddr kMaceUartPhys = 0x1F390000ULL;
 constexpr uintptr_t     kMaceUartBase = static_cast<uintptr_t>(kKseg1Base + kMaceUartPhys);
 
@@ -51,6 +53,7 @@ constexpr size_t    kMaxAspaces   = 16;
 // CP0_Status for User mode: CU1 (FPU) | FR (32x64-bit FPR) | IM7 (timer) | KX | UX | KSU=User(2) | EXL | IE
 constexpr uint64_t kUserStatus = (1ULL << 29) | (1ULL << 26) | (1ULL << 15) | (1ULL << 7) | (1ULL << 5) | (2ULL << 3) | (1ULL << 1) | (1ULL << 0);
 
+bool g_rm5200;
 uint32_t g_last_count = 0;
 uint64_t g_count_hi = 0;
 uint32_t g_compare_target = 0;
@@ -116,7 +119,15 @@ void timer_set_next(uint64_t deadline_ticks) {
     uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : kMinDelta;
     if (delta < kMinDelta) delta = kMinDelta;
     if (delta > 0x7FFFFFFFULL) delta = 0x7FFFFFFFULL;
-    cp0_write_compare(static_cast<uint32_t>(cp0_read_count() + static_cast<uint32_t>(delta)));
+    uint32_t base = static_cast<uint32_t>(now);
+    // GXemul derives the periodic host timer from consecutive Compare writes.
+    // Advance from the previous deadline to avoid accumulating interrupt
+    // latency. Resync to Count if an entire period has already elapsed.
+    if (g_rm5200 && g_compare_target != 0 &&
+        static_cast<int32_t>(base - g_compare_target) < static_cast<int32_t>(delta)) {
+        base = g_compare_target;
+    }
+    cp0_write_compare(base + static_cast<uint32_t>(delta));
 }
 
 void install_vector(uintptr_t vec_addr, void (*handler)()) {
@@ -130,12 +141,16 @@ void install_vector(uintptr_t vec_addr, void (*handler)()) {
     asm volatile("sync" ::: "memory");
 }
 
+uint32_t tlb_entries() { return g_rm5200 ? 48 : 64; }
+
 void tlb_init() {
-    // R10000 has 64 TLB entries (R4000/R5000 have 48); invalidate all 64 slots
-    // with unique dummy VPN2 values in KSEG0 so no duplicate TLB entries exist.
+    uint32_t prid;
+    asm volatile("mfc0 %0, $15" : "=r"(prid));
+    g_rm5200 = ((prid >> 8) & 0xffu) == 0x28;
+    // Invalidate every slot with a unique dummy VPN2 in KSEG0.
     asm volatile("mtc0 $zero, $5" ::: "memory"); // CP0_PageMask = 0 (4 KiB pages)
     asm volatile("mtc0 $zero, $6" ::: "memory"); // CP0_Wired = 0
-    for (uint32_t i = 0; i < 64; ++i) {
+    for (uint32_t i = 0; i < tlb_entries(); ++i) {
         const uint64_t dummy_hi = kKseg0Base + (static_cast<uint64_t>(i) << 13);
         asm volatile(
             "dmtc0 %0, $10\n"
@@ -173,7 +188,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     // Targeted per-ASID TLB invalidation (preserves TLB entries of all other active processes).
     uint64_t saved_hi = 0;
     asm volatile("dmfc0 %0, $10" : "=r"(saved_hi));
-    for (uint32_t idx = 0; idx < 64; ++idx) {
+    for (uint32_t idx = 0; idx < tlb_entries(); ++idx) {
         uint64_t ehi = 0;
         asm volatile(
             "mtc0 %1, $0\n"
@@ -331,6 +346,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return static_cast<hal::Word>(reinterpret_cast<const TrapFrame*>(ctx)->gpr[2]);
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame*>(ctx)->gpr[2] = value;
+}
+
 void task_grant_io(hal::TaskContext*) {}
 
 hal::TaskContext* g_current_ctx = nullptr;
@@ -421,6 +440,25 @@ void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
 [[noreturn]] void cpu_idle() { halt(); }
 
+void timer_tick() {
+    // on_timer_tick rearms Compare once, acknowledging IP7 with IRQs masked.
+    // MACE RX is polled. Notify the driver without reading its data register.
+    if (g_callbacks && g_callbacks->on_irq && (mmio_r8(kMaceUartBase + 0x500) & 1u)) {
+        g_callbacks->on_irq(kConsoleIrq);
+    }
+    if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+}
+
+void wait_for_interrupt() {
+    if (g_rm5200) {
+        hal_wait_for_interrupt();
+    } else {
+        // The original R10000 has no WAIT instruction.
+        while (static_cast<int32_t>(cp0_read_count() - g_compare_target) < 0) {}
+    }
+    timer_tick();
+}
+
 // Clean SGI ARCS PowerDown via SPB FirmwareVector[4] (offset 0x10).
 [[noreturn]] void shutdown() {
     const auto* spb = reinterpret_cast<const volatile uint32_t*>(kArcsSpbAddr);
@@ -495,9 +533,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (exc_code == 0) { // Hardware Interrupt
         if ((frame->cause & (1ULL << 15)) != 0) { // IP7: CP0_Count == CP0_Compare
-            // Acknowledge timer interrupt by advancing Compare before callback.
-            cp0_write_compare(cp0_read_count() + static_cast<uint32_t>(kMipsTimerFreqHz / 100));
-            if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+            timer_tick();
             if (g_current_task) *frame = *g_current_task;
             return;
         }
@@ -522,8 +558,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         // If CP0_Count passed CP0_Compare while interrupts were masked in kernel mode,
         // deliver the overdue timer tick immediately so heavy syscall loops never starve ticks.
         if (static_cast<int32_t>(cp0_read_count() - g_compare_target) >= 0) {
-            cp0_write_compare(cp0_read_count() + static_cast<uint32_t>(kMipsTimerFreqHz / 100));
-            if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+            timer_tick();
             if (g_current_task) *frame = *g_current_task;
         }
         return;
@@ -574,6 +609,7 @@ extern "C" [[noreturn]] void hal_main() {
         .copy_to_user       = copy_to_user,
         .task_init_context  = task_init_context,
         .ctx_get_retval     = ctx_get_retval,
+        .ctx_set_retval     = ctx_set_retval,
         .task_grant_io      = task_grant_io,
         .task_set_current   = task_set_current,
         .task_run_current   = task_run_current,
@@ -585,6 +621,7 @@ extern "C" [[noreturn]] void hal_main() {
         .cpu_idle           = cpu_idle,
         .halt               = halt,
         .shutdown           = shutdown,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     const hal::BootInfo boot{
@@ -603,7 +640,7 @@ extern "C" [[noreturn]] void hal_main() {
         .cpu_count        = 1,
         .console_kind     = abi::kConsole16550Stride256,
         .console_io_port  = 0,
-        .console_irq      = 1,
+        .console_irq      = kConsoleIrq,
         .reserved_pad     = 0,
         .console_phys     = kMaceUartPhys,
         .blk_mmio_phys    = 0,

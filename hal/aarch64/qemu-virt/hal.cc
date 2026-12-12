@@ -497,6 +497,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame*>(ctx)->x[0];
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame*>(ctx)->x[0] = value;
+}
+
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
@@ -564,6 +568,11 @@ void ipi_send(hal::CpuId target_cpu) {
     for (;;) asm volatile("wfi");
 }
 
+void wait_for_interrupt() {
+    // A pending IRQ wakes WFI even when masked. Unmask only after waking.
+    asm volatile("dsb sy; wfi; msr daifclr, #2; isb; msr daifset, #2; isb" ::: "memory");
+}
+
 [[noreturn]] void shutdown() {
     register uint64_t x0 asm("x0") = 0x84000008ULL;
     asm volatile("hvc #0" : "+r"(x0) :: "memory");
@@ -581,8 +590,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
         const uint32_t iar = mmio_read32(kGiccIar), irq = iar & 0x3FFu;
         if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
             g_callbacks->on_ipi(current_cpu_id());
-        } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
-            g_callbacks->on_timer_tick();
+        } else if (irq == kTimerIrq) {
+            // Finish the level-triggered IRQ before the scheduler can go idle.
+            asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
         } else if (irq < 1020 && g_callbacks && g_callbacks->on_irq) {
             // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
             if (irq < 128) {
@@ -591,6 +601,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
             g_callbacks->on_irq(irq);
         }
         mmio_write32(kGiccEoir, iar);
+        if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
+            g_callbacks->on_timer_tick();
+        }
         if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
@@ -674,6 +687,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = ctx_set_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
@@ -685,6 +699,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

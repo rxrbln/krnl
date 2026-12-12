@@ -128,6 +128,7 @@ struct HalOps {
     // Task context & preemptive switching.
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
     Word (*ctx_get_retval)(const TaskContext* ctx);
+    void (*ctx_set_retval)(TaskContext* ctx, Word value);
     void (*task_grant_io)(TaskContext* ctx);
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
@@ -143,6 +144,8 @@ struct HalOps {
     void (*cpu_idle)();
     void (*halt)();
     void (*shutdown)();
+    // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
+    void (*wait_for_interrupt)();
 };
 
 } // namespace hal

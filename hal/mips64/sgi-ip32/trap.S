@@ -43,6 +43,25 @@ hal_xtlb_refill:
     nop
     eret
 
+/* Only enable IP7 while waiting. An interrupt may arrive before WAIT. */
+.globl hal_wait_for_interrupt
+hal_wait_for_interrupt:
+    ori     $k0, $zero, 0x80a1      /* IM7 | KX | UX | IE */
+    mtc0    $k0, $12
+    nop
+    nop
+    .set push
+    .set mips64
+    wait
+    .set pop
+.Lidle_resume:
+    ori     $k0, $zero, 0x00a0
+    mtc0    $k0, $12
+    nop
+    nop
+    jr      $ra
+    nop
+
 /*
  * General Exception vector (0xffffffff80000180):
  * Handles syscall, CP0_Compare timer interrupt (IP7), and faults.
@@ -58,6 +77,26 @@ hal_xtlb_refill:
  */
 .globl hal_vec_general
 hal_vec_general:
+    /* An idle IP7 must leave the outer user trap frame and kernel stack intact.
+     * Resume past WAIT even when the interrupt beat us to it. */
+    mfc0    $k0, $12
+    andi    $k0, $k0, 0x18          /* KSU */
+    bnez    $k0, .Lsave_frame
+    nop
+    mfc0    $k0, $13
+    andi    $k0, $k0, 0x7c          /* ExcCode */
+    bnez    $k0, .Lsave_frame
+    nop
+    ori     $k0, $zero, 0x00a2      /* KX | UX | EXL, IE masked */
+    mtc0    $k0, $12
+    lui     $k0, %hi(.Lidle_resume)
+    addiu   $k0, $k0, %lo(.Lidle_resume)
+    dmtc0   $k0, $14
+    nop
+    nop
+    eret
+
+.Lsave_frame:
     move    $k1, $sp                /* Save interrupted $sp */
     lui     $sp, %hi(_trap_stack_top)
     addiu   $sp, $sp, %lo(_trap_stack_top)
