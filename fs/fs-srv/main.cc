@@ -715,7 +715,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             inodes[ino].mtime = now_ticks();
                             flush_inode(ino);
                             flush_super();
+                            reply_code = written > 0 || msg.len == 0 ? static_cast<int32_t>(written) : abi::kErrNoMem;
+                        } else {
+                            reply_code = abi::kErrNoMem;
                         }
+                    } else {
+                        reply_code = abi::kErrBadFd;
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
@@ -759,6 +764,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             const size_t n = dpos < msg.len ? dpos : msg.len;
                             for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = dbuf[i];
                             if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                            reply_code = static_cast<int32_t>(n);
                         } else if (dst) {
                             const size_t fsize = inodes[ino].size;
                             const size_t base_off = msg.file_offset;
@@ -782,7 +788,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 done += chunk;
                             }
                             if (done < msg.len) dst[msg.shm_offset + done] = '\0';
+                            reply_code = static_cast<int32_t>(done);
+                        } else {
+                            reply_code = abi::kErrInval;
                         }
+                    } else {
+                        reply_code = abi::kErrBadFd;
                     }
                 }
                 has_reply = true;
@@ -1035,7 +1046,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     ctl_resp[ctl_resp_len] = '\0';
                     has_reply = true;
                     reply_req_id = msg.req_id;
-                    reply_status = abi::kErrOk;
+                    reply_status = msg.len;
                     continue;
                 }
                 src = ctl_resp;
@@ -1067,10 +1078,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 (void)ep_motd;
             }
 
+            reply_status = abi::kErrOk;
             if (msg.shm_id != 0) {
                 char* dst = client_page;
                 if (dst) {
                     size_t n = src_len < msg.len ? src_len : msg.len;
+                    reply_status = static_cast<uint32_t>(n);
                     for (size_t i = 0; i < n; ++i) {
                         dst[msg.shm_offset + i] = src[i];
                     }
@@ -1079,7 +1092,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             has_reply = true;
             reply_req_id = msg.req_id;
-            reply_status = abi::kErrOk;
         }
     }
 }

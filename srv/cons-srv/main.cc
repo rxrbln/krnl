@@ -384,9 +384,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
                                src[3] == 'o' && src[4] == 'n') {
                         raw_mode = true;
+                        reply_status = static_cast<uint32_t>(n);
                     } else if (n >= 6 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
                                src[3] == 'o' && src[4] == 'f' && src[5] == 'f') {
                         raw_mode = false;
+                        reply_status = static_cast<uint32_t>(n);
                     } else if (n >= 5 && src[0] == 'c' && src[1] == 't' && src[2] == 'r' &&
                                src[3] == 'l' && src[4] == 'c') {
                         send_sigint();
@@ -472,9 +474,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const char* base = client_page;
                     if (base) {
                         hw_write(dev, base + msg.shm_offset, msg.len);
+                        reply_status = msg.len;
+                    } else {
+                        reply_status = abi::kErrInval;
                     }
                 } else {
                     hw_write(dev, msg.data, msg.len);
+                    reply_status = msg.len;
                 }
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
