@@ -521,6 +521,16 @@ $(USER_DIR)/.interactive_mode: FORCE
 	@prev=$$(cat $@ 2>/dev/null || true); \
 	if [ "$$prev" != "$(INTERACTIVE):$(GUI)" ]; then echo "$(INTERACTIVE):$(GUI)" > $@; fi
 
+ifneq ($(ARCH),mips64)
+.PHONY: test-rivr
+comma := ,
+RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
+test-rivr:
+	$(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) $(TARGET) $(RIVR_TEST_DISK)
+	+python3 scripts/test-rivr.py $(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) \
+		'QEMUFLAGS=$(subst file=$(DISK_IMG),snapshot=on$(comma)file=$(RIVR_TEST_DISK),$(QEMUFLAGS))' run
+endif
+
 run-sh:
 	$(MAKE) --no-print-directory ARCH=$(ARCH) INTERACTIVE=1 run
 
