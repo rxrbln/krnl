@@ -91,6 +91,8 @@ enum OpenFlags : uint32_t {
     kOpenTrunc  = 1u << 4,
 };
 
+inline constexpr uint32_t kStatNoFollow = 1u << 0;
+
 enum CapBits : uint32_t {
     kCapConsole = 1u << 0,
     kCapServer  = 1u << 1,
@@ -142,7 +144,7 @@ struct FbBootInfo {
 
 struct StatInfo {
     uint32_t inode;
-    uint32_t kind;   // 1 = file, 2 = directory
+    uint32_t kind;   // 1 = file, 2 = directory, 3 = symbolic link
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
 };
@@ -198,7 +200,7 @@ struct IpcMsg {
     uint32_t len;
     uint32_t shm_id;     // Non-zero when zero-copy SHM payload is used
     uint32_t shm_offset; // Offset into shared 4 KiB page
-    uint32_t file_offset;// Byte/sector offset for kRead/kWrite, or open flags for kOpen
+    uint32_t file_offset;// Byte/sector offset for kRead/kWrite, or op_flags for kOpen/kMkdir/kStat
     uint32_t reserved;   // Endpoint index on kIpcRecvAny
     uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
     uint16_t client_uid; // Caller UID credential

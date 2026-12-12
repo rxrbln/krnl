@@ -1489,6 +1489,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     msg.client_id = t->id;
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
+    msg.file_offset = sqe.op_flags;
     msg.op = static_cast<uint32_t>(op);
     msg.len = static_cast<uint32_t>(sub_len);
     for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
