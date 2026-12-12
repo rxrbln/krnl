@@ -121,28 +121,6 @@ void hw_configure_uart(const abi::ConsoleDevInfo& dev, uint32_t baud) {
 #endif
 }
 
-// Per-shm_id zero-copy mapping cache inside cons-srv's private address space.
-constexpr size_t kMaxMappedShm = 64;
-uintptr_t g_shm_va[kMaxMappedShm];
-
-uintptr_t shm_base_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    const uintptr_t va = shm_base_va() + static_cast<uintptr_t>(shm_id) * 4096;
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
-        return nullptr;
-    }
-    g_shm_va[shm_id] = va;
-    return reinterpret_cast<char*>(va);
-}
-
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -271,6 +249,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 102));
         if (r > 0) {
+            char* client_page = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (msg.shm_id && !client_page) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, abi::kErrInval, 104));
+                continue;
+            }
             uint32_t reply_status = abi::kErrOk;
             if (static_cast<int32_t>(msg.reserved) == ep_pts) {
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
@@ -289,12 +272,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t role = (msg.fid - 1u) % 3u; // 0=master, 1=slave, 2=ctl
                     Pty& pty = ptys[idx];
                     if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                        const char* src = msg.data;
+                        const char* src = client_page ? client_page + msg.shm_offset : msg.data;
                         size_t n = msg.len;
-                        if (msg.shm_id != 0) {
-                            const char* base = map_client_shm(ring, msg.shm_id);
-                            if (base) src = base + msg.shm_offset;
-                        }
                         if (role == 0) { // master write -> slave RX through line discipline
                             for (size_t i = 0; i < n; ++i) {
                                 char c = src[i];
@@ -345,7 +324,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         reply_status = static_cast<uint32_t>(n);
                     } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
-                        char* dst = map_client_shm(ring, msg.shm_id);
+                        char* dst = client_page;
                         size_t got = 0;
                         if (dst) {
                             if (role == 0) { // master read <- slave TX (s2m)
@@ -396,12 +375,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             } else if (static_cast<int32_t>(msg.reserved) == ep_ctl) {
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                    const char* src = msg.data;
+                    const char* src = client_page ? client_page + msg.shm_offset : msg.data;
                     size_t n = msg.len;
-                    if (msg.shm_id != 0) {
-                        const char* base = map_client_shm(ring, msg.shm_id);
-                        if (base) src = base + msg.shm_offset;
-                    }
                     // "inject <text>" feeds characters into the console RX line discipline.
                     if (n > 7 && src[0] == 'i' && src[1] == 'n' && src[2] == 'j' &&
                         src[3] == 'e' && src[4] == 'c' && src[5] == 't' && src[6] == ' ') {
@@ -443,7 +418,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
-                    char* base = map_client_shm(ring, msg.shm_id);
+                    char* base = client_page;
                     if (base) {
                         char st[64];
                         size_t pos = 0;
@@ -474,7 +449,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 size_t got = 0;
                 if (msg.shm_id != 0 && rx_has_line()) {
-                    char* base = map_client_shm(ring, msg.shm_id);
+                    char* base = client_page;
                     if (base) {
                         while (got < msg.len && rx_head != rx_tail) {
                             const char c = rx_ring[rx_head % kRxCap];
@@ -488,13 +463,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                 } else if (msg.shm_id != 0) {
-                    char* base = map_client_shm(ring, msg.shm_id);
+                    char* base = client_page;
                     if (base && msg.len > 0) base[msg.shm_offset] = '\0';
                 }
                 reply_status = static_cast<uint32_t>(got);
             } else {
                 if (msg.shm_id != 0) {
-                    const char* base = map_client_shm(ring, msg.shm_id);
+                    const char* base = client_page;
                     if (base) {
                         hw_write(dev, base + msg.shm_offset, msg.len);
                     }

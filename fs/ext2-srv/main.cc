@@ -16,30 +16,6 @@ uintptr_t ext2_shm_va() {
 #endif
 }
 
-uintptr_t client_shm_base_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
-constexpr size_t kMaxMappedShm = 64;
-uintptr_t g_shm_va[kMaxMappedShm];
-
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (off > 4096u || len > 4096u - off) return nullptr;
-    if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = client_shm_base_va() + static_cast<uintptr_t>(shm_id) * 4096;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
-            return nullptr;
-        }
-        g_shm_va[shm_id] = va;
-    }
-    return reinterpret_cast<char*>(g_shm_va[shm_id]);
-}
-
 // ext2 partition starts at LBA 2048 (1 MiB offset in build/disk.img, 2 MiB size = 4096 sectors).
 constexpr uint32_t kExt2BaseSector = 2048;
 constexpr uint16_t kExt2Magic      = 0xEF53u;
@@ -1041,6 +1017,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             msg.fid = chain_fid;
         }
 
+        char* client_page = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
         if (chain_err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 chain_fid > 0 && chain_fid <= kMaxFids) {
@@ -1048,6 +1025,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 chain_fid = 0;
             }
             reply_status = chain_err;
+        } else if (msg.shm_id && !client_page) {
+            reply_status = abi::kErrInval;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             const char* rel = msg.data;
             const size_t rlen = msg.len;
@@ -1140,7 +1119,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 sbuf[sp++] = '\n';
                 sbuf[sp] = '\0';
                 const size_t n = (msg.len < sp) ? msg.len : sp;
-                char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                char* dst = client_page;
                 if (dst) {
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = sbuf[i];
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
@@ -1149,7 +1128,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (fid == kCtlFid) {
                 const size_t rlen = usr::cstr_len(g_ctl_resp);
                 const size_t n = (msg.len < rlen) ? msg.len : rlen;
-                char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                char* dst = client_page;
                 if (dst) {
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = g_ctl_resp[i];
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
@@ -1163,7 +1142,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrNoEnt;
                 } else {
                     const uint16_t mode = rd_le16(ino_raw + 0);
-                    char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                    char* dst = client_page;
                     if ((mode & 0xF000u) == 0x4000u) {
                         // Directory listing.
                         char lbuf[256]{};
@@ -1232,11 +1211,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             const uint32_t fid = msg.fid;
             if (fid == kCtlFid) {
-                const char* src = msg.data;
-                if (msg.shm_id != 0) {
-                    const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                    if (cbuf) src = cbuf + msg.shm_offset;
-                }
+                const char* src = client_page ? client_page + msg.shm_offset : msg.data;
                 char cmd[128]{};
                 size_t clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
                 for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
@@ -1427,11 +1402,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!fs.read_inode(ino, ino_raw)) {
                     reply_status = abi::kErrNoEnt;
                 } else {
-                    const char* src = msg.data;
-                    if (msg.shm_id != 0) {
-                        const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                        if (cbuf) src = cbuf + msg.shm_offset;
-                    }
+                    const char* src = client_page ? client_page + msg.shm_offset : msg.data;
                     const uint32_t foff = msg.file_offset;
                     size_t written = 0;
                     while (written < msg.len) {
@@ -1651,7 +1622,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.size = size;
                 st.kind = kind;
                 if (msg.shm_id != 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+                    char* dst = client_page;
                     if (dst) {
                         const auto* s = reinterpret_cast<const uint8_t*>(&st);
                         for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
