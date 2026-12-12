@@ -743,6 +743,25 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 }
 
+int32_t write_text(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, int32_t fd,
+                   const char* text, uint32_t offset, bool wait_reply) {
+    char* buf = shm_buf + 3072;
+    size_t n = 0;
+    while (text[n] != '\0' && n < 1000) {
+        buf[n] = text[n];
+        ++n;
+    }
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                0, static_cast<uint32_t>(n), 0, 53);
+    wr.flags = abi::kSqeFlagShm | (wait_reply ? abi::kSqeFlagWaitReply : 0);
+    wr.aux[0] = shm_id;
+    wr.offset = 3072;
+    wr.aux[1] = offset;
+    int32_t rc = abi::kErrAgain;
+    while (rc == abi::kErrAgain) rc = usr::ring_call(ring, wr);
+    return rc;
+}
+
 void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text,
                 bool append = false) {
     const uint32_t flags = abi::kOpenWrite | abi::kOpenCreate | (append ? abi::kOpenAppend : abi::kOpenTrunc);
@@ -754,18 +773,7 @@ void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* p
     }
 #endif
     if (fd < 0) return;
-    char* buf = shm_buf + 3072;
-    size_t n = 0;
-    while (text[n] != '\0' && n < 1000) {
-        buf[n] = text[n];
-        ++n;
-    }
-    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                                0, static_cast<uint32_t>(n), 0, 53);
-    wr.flags = abi::kSqeFlagShm;
-    wr.aux[0] = shm_id;
-    wr.offset = 3072;
-    while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+    write_text(ring, shm_id, shm_buf, fd, text, 0, false);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 54));
 }
 
@@ -4026,6 +4034,41 @@ int32_t sh_open_output(abi::IoRing& ring, const ShRedirection& redir, uint32_t& 
     return sh_open_retry(ring, redir.out, flags);
 }
 
+void sh_output_error(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf,
+                     const char* path, int32_t error) {
+    char line[128];
+    size_t pos = usr::append_str(line, 0, "[sh] ");
+    pos = usr::append_str(line, pos, path);
+    const char* reason = error == abi::kErrNoEnt ? ": no such file or directory\n" :
+                         error == abi::kErrPerm ? ": permission denied\n" : ": cannot write output\n";
+    pos = usr::append_str(line, pos, reason);
+    line[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+}
+
+int32_t sh_echo_output(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* raw) {
+    char command[192];
+    ShRedirection redirect;
+    if (!sh_copy(command, sizeof(command), raw) || !redirect.parse(command) || !redirect.out[0]) return 2;
+    const char* src = command;
+    char* dst = command;
+    if (!sh_word(src, dst, false)) return 2;
+    *dst = '\0';
+    const char* text = command[4] ? command + 5 : "";
+    uint32_t offset = 0;
+    const int32_t fd = sh_open_output(ring, redirect, offset);
+    if (fd < 0) {
+        sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, fd);
+        return 1;
+    }
+    // Keep a single write for message-oriented services such as /tmp/note.
+    const int32_t n = write_text(ring, shm_id, shm_buf, fd, text, offset, true);
+    usr::close(ring, fd);
+    if (n == static_cast<int32_t>(usr::cstr_len(text))) return 0;
+    sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, n);
+    return 1;
+}
+
 bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t to, uint32_t offset, bool console) {
     // Coalesce short results with their label after EOF, past the kernel's task-exit messages.
     static char buf[512];
@@ -4145,6 +4188,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     if (redirect.out[0] != '\0') {
         outfile = sh_open_output(ring, redirect, output_offset);
         if (outfile < 0) {
+            sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, outfile);
             if (infile >= 0) usr::close(ring, infile);
             if (feeder >= 0) usr::wait(ring, feeder);
             return 1;
@@ -4174,7 +4218,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         usr::close(ring, pipe_source);
     }
     if (status == 0 && infile >= 0) {
-        if (!sh_copy_output(ring, infile, outfile >= 0 ? outfile : cons_fd, output_offset, outfile < 0)) status = 1;
+        if (!sh_copy_output(ring, infile, outfile >= 0 ? outfile : cons_fd, output_offset, outfile < 0)) {
+            if (outfile >= 0) sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, 0);
+            status = 1;
+        }
         if (outfile < 0) sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     }
     if (infile >= 0) usr::close(ring, infile);
@@ -4549,8 +4596,6 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         }
     } else if (starts_with(cmd, "rm ") && cmd[3] != '\0') {
         usr::unlink(ring, cmd + 3);
-    } else if (cmd_eq(cmd, "echo hello tmpfs > /tmp/note")) {
-        write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from planB tmpfs!");
     } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
     } else if (starts_with(cmd, "ping ") && cmd[5] != '\0') {
@@ -4991,8 +5036,6 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             line[pos] = '\0';
             sh_print(ring, cons_fd, shm_id, shm_buf, line);
         }
-    } else if (cmd_eq(cmd, "echo persistent-disk-ok > /fs/persist")) {
-        write_path(ring, shm_id, shm_buf, "/fs/persist", "persistent-disk-ok");
     } else if (cmd_eq(cmd, "cat /fs/persist")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/persist");
     } else if (cmd_eq(cmd, "vfstest")) {
@@ -5797,30 +5840,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "echo ") && cmd[5] != '\0') {
-        // Support generic "echo <text> >> <path>", "echo <text> > <path>", and "echo <text>"
-        const char* body = cmd + 5;
-        const char* redir = nullptr;
-        bool is_append = false;
-        for (const char* p = body; *p != '\0'; ++p) {
-            if (p[0] == ' ' && p[1] == '>' && p[2] == '>' && p[3] == ' ' && p[4] != '\0') {
-                redir = p;
-                is_append = true;
-                break;
-            }
-            if (p[0] == ' ' && p[1] == '>' && p[2] == ' ' && p[3] != '\0') {
-                redir = p;
-                is_append = false;
-                break;
-            }
-        }
-        if (redir != nullptr) {
-            char text[128];
-            size_t tlen = static_cast<size_t>(redir - body);
-            if (tlen >= sizeof(text)) tlen = sizeof(text) - 1;
-            for (size_t i = 0; i < tlen; ++i) text[i] = body[i];
-            text[tlen] = '\0';
-            write_path(ring, shm_id, shm_buf, redir + (is_append ? 4 : 3), text, is_append);
+        if (sh_find_operator(raw, ">")) {
+            g_last_status = sh_echo_output(ring, cons_fd, shm_id, shm_buf, raw);
         } else {
+            const char* body = cmd + 5;
             pos = 0;
             pos = usr::append_str(line, pos, "[sh] ");
             pos = usr::append_str(line, pos, body);
@@ -6448,7 +6471,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/pci");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/version");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello tmpfs > /tmp/note");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello from planB tmpfs! > /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
     for (int tries = 0; tries < 600; ++tries) {
         const int32_t mfd = usr::p9_open(ring, "/net/mac", abi::kOpenRead);
