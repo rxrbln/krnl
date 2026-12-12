@@ -6353,7 +6353,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t env_init_fd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
     if (env_init_fd >= 0) {
-        static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot";
+        static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot TMPDIR=/ext2/tmp";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(env_init_fd),
                                            reinterpret_cast<uintptr_t>(kDefEnv),
                                            sizeof(kDefEnv) - 1, 0, 14));

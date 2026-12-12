@@ -10,6 +10,7 @@ for arch in "${TARGETS[@]}"; do
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
         out="$(timeout 25 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
+        make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
         out="$(timeout 15 make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
@@ -122,7 +123,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
-        '\[sh\] PATH=/ext2/bin:/fs/bin:/boot USER=krnl' \
+        '\[sh\] PATH=/ext2/bin:/fs/bin:/boot TMPDIR=/ext2/tmp USER=krnl' \
         '\[sh\] pipeline_out=hello-grep-ok' \
         '\[sh\] pipeline_out=first-line' \
         '\[sh\] pipeline_out=6b 72 6e 6c' \
@@ -276,7 +277,7 @@ for arch in "${TARGETS[@]}"; do
 
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" ]]; then
-        dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 count=4096 status=none
+        dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 status=none
         if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
             echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"
             /sbin/e2fsck -fn build/test-ext2.img || true

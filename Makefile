@@ -1,5 +1,5 @@
 ARCH ?= riscv64
-DISK_IMG ?= build/disk.img
+DISK_IMG ?= build/$(ARCH)/disk.img
 
 CXX     := clang++
 AS      := clang
@@ -228,54 +228,15 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/bochs-vbe-drv.elf \
 	$(USER_DIR)/virtio-gpu-drv.elf
 
-EXT2_BIN_ELFS := \
-	$(USER_DIR)/ext2_cat.elf \
-	$(USER_DIR)/ext2_ls.elf \
-	$(USER_DIR)/ext2_lspci.elf \
-	$(USER_DIR)/ext2_httpd.elf \
-	$(USER_DIR)/ext2_nc.elf \
-	$(USER_DIR)/ext2_ed.elf \
-	$(USER_DIR)/ext2_fetch.elf \
-	$(USER_DIR)/ext2_grep.elf \
-	$(USER_DIR)/ext2_wc.elf \
-	$(USER_DIR)/ext2_head.elf \
-	$(USER_DIR)/ext2_tail.elf \
-	$(USER_DIR)/ext2_cp.elf \
-	$(USER_DIR)/ext2_mv.elf \
-	$(USER_DIR)/ext2_rm.elf \
-	$(USER_DIR)/ext2_mkdir.elf \
-	$(USER_DIR)/ext2_ln.elf \
-	$(USER_DIR)/ext2_chmod.elf \
-	$(USER_DIR)/ext2_stat.elf \
-	$(USER_DIR)/ext2_sync.elf \
-	$(USER_DIR)/ext2_df.elf \
-	$(USER_DIR)/ext2_ifconfig.elf \
-	$(USER_DIR)/ext2_ping.elf \
-	$(USER_DIR)/ext2_sort.elf \
-	$(USER_DIR)/ext2_uniq.elf \
-	$(USER_DIR)/ext2_ps.elf \
-	$(USER_DIR)/ext2_kill.elf \
-	$(USER_DIR)/ext2_touch.elf \
-	$(USER_DIR)/ext2_date.elf \
-	$(USER_DIR)/ext2_uname.elf \
-	$(USER_DIR)/ext2_dmesg.elf \
-	$(USER_DIR)/ext2_top.elf \
-	$(USER_DIR)/ext2_free.elf \
-	$(USER_DIR)/ext2_tar.elf \
-	$(USER_DIR)/ext2_hexdump.elf \
-	$(USER_DIR)/ext2_env.elf \
-	$(USER_DIR)/ext2_find.elf \
-	$(USER_DIR)/ext2_tree.elf \
-	$(USER_DIR)/ext2_du.elf \
-	$(USER_DIR)/ext2_cut.elf \
-	$(USER_DIR)/ext2_tr.elf \
-	$(USER_DIR)/ext2_tee.elf \
-	$(USER_DIR)/ext2_sleep.elf \
-	$(USER_DIR)/ext2_echo.elf \
-	$(USER_DIR)/ext2_true.elf \
-	$(USER_DIR)/ext2_false.elf \
-	$(USER_DIR)/ext2_rmdir.elf \
-	$(USER_DIR)/hello_rivr.elf
+RIVR_TOOLS := \
+	cat chmod cp cut du echo ed false find grep head hexdump kill ln ls \
+	mkdir mv rm rmdir sleep sort stat sync tail tar tee touch tr tree \
+	true uname uniq wc
+EXT2_CXX_TOOLS := \
+	date df dmesg env fetch free httpd ifconfig lspci nc ping ps top
+
+EXT2_TOOLS := $(RIVR_TOOLS) $(EXT2_CXX_TOOLS)
+EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
 .PHONY: all run test clean
 
@@ -336,77 +297,36 @@ endif
 
 endif
 
+IMAGE_DIR := build/$(ARCH)/image
 $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
-	@rm -rf build/rootfs build/ext2root build/ext2.img
-	@mkdir -p build/rootfs/etc build/ext2root/etc build/ext2root/bin build/ext2root/drv
-	@printf 'Welcome to krnl planB USTAR FS!\n' > build/rootfs/etc/motd
-	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/rootfs/etc/version
-	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
-	@truncate -s 5242880 $@
-	@printf 'hello from real Linux ext2!' > build/ext2root/etc/hello.txt
-	@printf 'krnl\n' > build/ext2root/etc/hostname
-	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > build/ext2root/etc/rc
-	@cp $(USER_DIR)/ext2_cat.elf build/ext2root/bin/cat
-	@cp $(USER_DIR)/ext2_ls.elf build/ext2root/bin/ls
-	@cp $(USER_DIR)/ext2_lspci.elf build/ext2root/bin/lspci
-	@cp $(USER_DIR)/ext2_httpd.elf build/ext2root/bin/httpd
-	@cp $(USER_DIR)/ext2_nc.elf build/ext2root/bin/nc
-	@cp $(USER_DIR)/ext2_ed.elf build/ext2root/bin/ed
-	@cp $(USER_DIR)/ext2_fetch.elf build/ext2root/bin/fetch
-	@cp $(USER_DIR)/ext2_grep.elf build/ext2root/bin/grep
-	@cp $(USER_DIR)/ext2_wc.elf build/ext2root/bin/wc
-	@cp $(USER_DIR)/ext2_head.elf build/ext2root/bin/head
-	@cp $(USER_DIR)/ext2_tail.elf build/ext2root/bin/tail
-	@cp $(USER_DIR)/ext2_cp.elf build/ext2root/bin/cp
-	@cp $(USER_DIR)/ext2_mv.elf build/ext2root/bin/mv
-	@cp $(USER_DIR)/ext2_rm.elf build/ext2root/bin/rm
-	@cp $(USER_DIR)/ext2_mkdir.elf build/ext2root/bin/mkdir
-	@cp $(USER_DIR)/ext2_ln.elf build/ext2root/bin/ln
-	@cp $(USER_DIR)/ext2_chmod.elf build/ext2root/bin/chmod
-	@cp $(USER_DIR)/ext2_stat.elf build/ext2root/bin/stat
-	@cp $(USER_DIR)/ext2_sync.elf build/ext2root/bin/sync
-	@cp $(USER_DIR)/ext2_df.elf build/ext2root/bin/df
-	@cp $(USER_DIR)/ext2_ifconfig.elf build/ext2root/bin/ifconfig
-	@cp $(USER_DIR)/ext2_ping.elf build/ext2root/bin/ping
-	@cp $(USER_DIR)/ext2_sort.elf build/ext2root/bin/sort
-	@cp $(USER_DIR)/ext2_uniq.elf build/ext2root/bin/uniq
-	@cp $(USER_DIR)/ext2_ps.elf build/ext2root/bin/ps
-	@cp $(USER_DIR)/ext2_kill.elf build/ext2root/bin/kill
-	@cp $(USER_DIR)/ext2_touch.elf build/ext2root/bin/touch
-	@cp $(USER_DIR)/ext2_date.elf build/ext2root/bin/date
-	@cp $(USER_DIR)/ext2_uname.elf build/ext2root/bin/uname
-	@cp $(USER_DIR)/ext2_dmesg.elf build/ext2root/bin/dmesg
-	@cp $(USER_DIR)/ext2_top.elf build/ext2root/bin/top
-	@cp $(USER_DIR)/ext2_free.elf build/ext2root/bin/free
-	@cp $(USER_DIR)/ext2_tar.elf build/ext2root/bin/tar
-	@cp $(USER_DIR)/ext2_hexdump.elf build/ext2root/bin/hexdump
-	@cp $(USER_DIR)/ext2_env.elf build/ext2root/bin/env
-	@cp $(USER_DIR)/ext2_find.elf build/ext2root/bin/find
-	@cp $(USER_DIR)/ext2_tree.elf build/ext2root/bin/tree
-	@cp $(USER_DIR)/ext2_du.elf build/ext2root/bin/du
-	@cp $(USER_DIR)/ext2_cut.elf build/ext2root/bin/cut
-	@cp $(USER_DIR)/ext2_tr.elf build/ext2root/bin/tr
-	@cp $(USER_DIR)/ext2_tee.elf build/ext2root/bin/tee
-	@cp $(USER_DIR)/ext2_sleep.elf build/ext2root/bin/sleep
-	@cp $(USER_DIR)/ext2_echo.elf build/ext2root/bin/echo
-	@cp $(USER_DIR)/ext2_true.elf build/ext2root/bin/true
-	@cp $(USER_DIR)/ext2_false.elf build/ext2root/bin/false
-	@cp $(USER_DIR)/ext2_rmdir.elf build/ext2root/bin/rmdir
-	@cp $(USER_DIR)/hello_rivr.elf build/ext2root/bin/hello_rivr
-	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
-	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
-	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv
-	@cp $(USER_DIR)/ahci-drv.elf build/ext2root/drv/ahci-drv
-	@cp $(USER_DIR)/nvme-drv.elf build/ext2root/drv/nvme-drv
-	@cp $(USER_DIR)/xhci-drv.elf build/ext2root/drv/xhci-drv
-	@cp $(USER_DIR)/virtio-input-drv.elf build/ext2root/drv/virtio-input-drv
-	@cp $(USER_DIR)/bochs-vbe-drv.elf build/ext2root/drv/bochs-vbe-drv
-	@cp $(USER_DIR)/virtio-gpu-drv.elf build/ext2root/drv/virtio-gpu-drv
-	@cp assets/font8x16.psf build/ext2root/etc/font8x16.psf
-	@cp assets/font8x8.psf build/ext2root/etc/font8x8.psf
-	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 4096
-	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
-	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,8192); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
+	@rm -rf $(IMAGE_DIR)/rootfs $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
+	@mkdir -p $(IMAGE_DIR)/rootfs/etc $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv
+	@printf 'Welcome to krnl planB USTAR FS!\n' > $(IMAGE_DIR)/rootfs/etc/motd
+	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > $(IMAGE_DIR)/rootfs/etc/version
+	@tar --format=ustar -C $(IMAGE_DIR)/rootfs -cf $@ etc/motd etc/version
+	@truncate -s 9437184 $@
+	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
+	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
+	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > $(IMAGE_DIR)/ext2root/etc/rc
+	@set -e; for tool in $(EXT2_TOOLS); do \
+		cp $(USER_DIR)/ext2_$$tool.elf $(IMAGE_DIR)/ext2root/bin/$$tool; \
+		chmod 755 $(IMAGE_DIR)/ext2root/bin/$$tool; \
+	done
+	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
+	@cp $(USER_DIR)/e1000-drv.elf $(IMAGE_DIR)/ext2root/drv/e1000-drv
+	@cp $(USER_DIR)/virtio-net-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-net-drv
+	@cp $(USER_DIR)/virtio-blk-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-blk-drv
+	@cp $(USER_DIR)/ahci-drv.elf $(IMAGE_DIR)/ext2root/drv/ahci-drv
+	@cp $(USER_DIR)/nvme-drv.elf $(IMAGE_DIR)/ext2root/drv/nvme-drv
+	@cp $(USER_DIR)/xhci-drv.elf $(IMAGE_DIR)/ext2root/drv/xhci-drv
+	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
+	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
+	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
+	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
+	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
+	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img 8192
+	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
+	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,16384); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
@@ -695,11 +615,6 @@ $(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
-
-RIVR_TOOLS := \
-	cat chmod cp cut du echo ed false find grep head hexdump kill ln ls \
-	mkdir mv rm rmdir sleep sort stat sync tail tar tee touch tr tree \
-	true uname uniq wc
 
 RIVR_RUNTIME_DEPS := \
 	rivr/build/rivr \

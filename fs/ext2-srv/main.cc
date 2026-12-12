@@ -16,7 +16,7 @@ uintptr_t ext2_shm_va() {
 #endif
 }
 
-// ext2 partition starts at LBA 2048 (1 MiB offset in build/disk.img, 2 MiB size = 4096 sectors).
+// ext2 partition starts at LBA 2048 (1 MiB offset in the disk image).
 constexpr uint32_t kExt2BaseSector = 2048;
 constexpr uint16_t kExt2Magic      = 0xEF53u;
 uint32_t g_ext2_base_sector = 0u;
@@ -1166,7 +1166,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     char* dst = client_page;
                     if ((mode & 0xF000u) == 0x4000u) {
                         // Directory listing.
-                        char lbuf[256]{};
+                        static char lbuf[2048];
                         size_t lpos = 0;
                         const uint32_t dsize = rd_le32(ino_raw + 4);
                         const uint32_t nblks = (dsize + fs.block_size - 1) / fs.block_size;
