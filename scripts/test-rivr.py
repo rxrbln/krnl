@@ -99,6 +99,9 @@ def test_guest(command):
             check("cpio -t -F /ext2/b.cpio", rb"/ext2/etc/hello\.txt\n")
             check("/ext2/bin/date -d @86400 +%F", b"1970-01-02")
             check("/ext2/bin/date +%s", rb"\n[1-9]\d{9}\n")
+            # Read the USTAR message in pieces and stop at EOF.
+            check("dd if=/etc/motd of=/ext2/tmp/motd bs=4 count=10", b"31 bytes copied")
+            check("cat /ext2/tmp/motd", rb"\[sh\] Welcome to krnl planB USTAR FS!\n", codes=())
             # Cross the runtime's SHM chunk boundary and preserve embedded NULs.
             check("dd if=/ext2/bin/true of=/ext2/block bs=4096", b"bytes copied")
             check("cmp /ext2/bin/true /ext2/block")
@@ -155,19 +158,23 @@ def test_guest(command):
             check("yes ok | head -n 2", rb"ok\nok\n", codes=(0, 0))
 
             # Synchronize each keystroke with the serial terminal's screen redraw.
-            send(b"vi /ext2/note\n")
-            receive(15, b"[New File]")
-            receive(5, b"\x1b[?25h")
-            for key in b"irivr\x1b:wq":
-                # Leave one guest timer tick between the redraw and the next UART byte.
-                time.sleep(0.02)
-                send(bytes([key]))
+            def edit(path, marker, keys):
+                send(b"vi " + path + b"\n")
+                receive(15, marker)
                 receive(5, b"\x1b[?25h")
-            time.sleep(0.02)
-            send(b"\r")
-            editor = receive(15)
-            if b"exited (code=0)" not in editor or b"\x1b[2J" not in editor:
-                raise RuntimeError(f"vi failed to exit cleanly: {editor[-1200:]!r}")
+                for key in keys:
+                    # Leave one guest timer tick between the redraw and the next UART byte.
+                    time.sleep(0.02)
+                    send(bytes([key]))
+                    receive(5, b"\x1b[?25h")
+                time.sleep(0.02)
+                send(b"\r")
+                editor = receive(15)
+                if b"exited (code=0)" not in editor or b"\x1b[2J" not in editor:
+                    raise RuntimeError(f"vi failed to exit cleanly: {editor[-1200:]!r}")
+
+            edit(b"/etc/motd", b"Welcome to krnl planB USTAR FS!", b":q")
+            edit(b"/ext2/note", b"[New File]", b"irivr\x1b:wq")
             check("/ext2/bin/cat /ext2/note", rb"\nrivr\n")
             # Exhaust the 64 SHM slots if servers keep pages from exited clients.
             for _ in range(65):

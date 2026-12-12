@@ -1095,10 +1095,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.shm_id != 0) {
                 char* dst = client_page;
                 if (dst) {
-                    size_t n = src_len < msg.len ? src_len : msg.len;
+                    const size_t offset = msg.file_offset;
+                    const size_t remaining = offset < src_len ? src_len - offset : 0;
+                    const size_t n = remaining < msg.len ? remaining : msg.len;
                     reply_status = static_cast<uint32_t>(n);
                     for (size_t i = 0; i < n; ++i) {
-                        dst[msg.shm_offset + i] = src[i];
+                        dst[msg.shm_offset + i] = src[offset + i];
                     }
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                 }
