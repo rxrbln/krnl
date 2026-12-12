@@ -487,7 +487,7 @@ struct Task {
     hal::VirtAddr pinned_ring_va;
     abi::IoRing* pinned_ring_ptr;
     char name[16];
-    char args[128];
+    char args[abi::kSpawnArgBytes];
     bool reserve_stdio;
     size_t args_len;
     char env[192];
@@ -3595,8 +3595,8 @@ alignas(16) static uint8_t g_elf_stage[163840];
 
 bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
-                     bool is_server, hal::Word entry_arg = 0, const Task* parent = nullptr,
-                     const char* init_args = nullptr, size_t init_args_len = 0) {
+                     bool is_server, hal::Word entry_arg, const Task* parent,
+                     const char* init_args, size_t init_args_len, bool packed_args) {
     if (elf_size < 52 || elf_data[0] != 0x7Fu || elf_data[1] != 'E' ||
         elf_data[2] != 'L' || elf_data[3] != 'F') {
         return false;
@@ -3733,41 +3733,34 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     copy_task_ns(t, parent);
 
     g_hal->aspace_switch(aspace);
-    // Populate SysV initial stack frame (argc, argv[0..argc-1], NULL + arg strings) at top of stack.
-    hal::VirtAddr init_sp = stack_top - 16;
-    {
-        char arg_copy[256];
-        size_t alen = 0;
-        if (init_args && init_args_len > 0) {
-            alen = init_args_len < sizeof(arg_copy) - 1 ? init_args_len : sizeof(arg_copy) - 1;
-            for (size_t i = 0; i < alen; ++i) arg_copy[i] = init_args[i];
-        } else {
-            while (alen < sizeof(arg_copy) - 1 && name[alen] != '\0') {
-                arg_copy[alen] = name[alen];
-                ++alen;
-            }
-        }
-        arg_copy[alen] = '\0';
-        const hal::VirtAddr str_va = stack_top - sizeof(arg_copy);
-        hal::Word argv_vas[16]{};
-        size_t argc = 0;
+    // SysV startup stack: argc, argv[], NULL, envp[], NULL, then the strings.
+    const hal::VirtAddr str_va = stack_top - sizeof(t.args) - sizeof(t.env);
+    hal::Word frame[1 + abi::kSpawnArgCount + 1 + sizeof(t.env) / 2 + 1]{};
+    size_t words = 1;
+    auto push_strings = [&](const char* src, size_t len, hal::VirtAddr va, size_t limit, bool packed) {
+        char buf[sizeof(t.env)];
+        auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n'; };
+        for (size_t i = 0; i < len; ++i) buf[i] = src[i];
+        buf[len] = '\0';
         size_t pos = 0;
-        while (pos < alen && argc < 15) {
-            while (pos < alen && (arg_copy[pos] == ' ' || arg_copy[pos] == '\t' || arg_copy[pos] == '\n')) ++pos;
-            if (pos >= alen) break;
-            argv_vas[argc++] = static_cast<hal::Word>(str_va + pos);
-            while (pos < alen && arg_copy[pos] != ' ' && arg_copy[pos] != '\t' && arg_copy[pos] != '\n') ++pos;
-            if (pos < alen) arg_copy[pos++] = '\0';
+        while (pos < len && limit > 0) {
+            if (!packed && space(buf[pos])) { ++pos; continue; }
+            frame[words++] = static_cast<hal::Word>(va + pos);
+            --limit;
+            while (pos < len && (packed ? buf[pos] != '\0' : !space(buf[pos]))) ++pos;
+            if (pos < len) buf[pos++] = '\0';
         }
-        g_hal->copy_to_user(str_va, arg_copy, alen + 1);
-        hal::Word frame[18]{};
-        frame[0] = static_cast<hal::Word>(argc);
-        for (size_t i = 0; i < argc; ++i) frame[1 + i] = argv_vas[i];
-        frame[1 + argc] = 0;
-        const size_t frame_bytes = (argc + 2) * sizeof(hal::Word);
-        init_sp = (str_va - frame_bytes) & ~static_cast<hal::VirtAddr>(15);
-        g_hal->copy_to_user(init_sp, frame, frame_bytes);
-    }
+        ++words; // NULL terminator
+        g_hal->copy_to_user(va, buf, packed ? len : len + 1);
+    };
+    push_strings(init_args_len || packed_args ? init_args : t.name,
+                 init_args_len || packed_args ? init_args_len : nlen,
+                 str_va, abi::kSpawnArgCount, packed_args);
+    frame[0] = static_cast<hal::Word>(words - 2);
+    push_strings(t.env, t.env_len, str_va + sizeof(t.args), sizeof(t.env) / 2, false);
+    const size_t frame_bytes = words * sizeof(hal::Word);
+    const hal::VirtAddr init_sp = (str_va - frame_bytes) & ~static_cast<hal::VirtAddr>(15);
+    g_hal->copy_to_user(init_sp, frame, frame_bytes);
     const hal::Word arg = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(task_id);
     g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
@@ -3808,15 +3801,24 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         }
         name[sqe.len] = '\0';
     }
-    char args_buf[128];
+    char args_buf[abi::kSpawnArgBytes];
     size_t args_len = 0;
+    const bool packed_args = (sqe.op_flags & abi::kSpawnArgv) != 0;
+    if (packed_args && (!from_elf_buf || !sqe.aux[0] || !sqe.aux[1] || sqe.aux[1] > sizeof(args_buf)))
+        return abi::kErrInval;
     if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
         args_len = static_cast<size_t>(sqe.aux[1]);
-        if (args_len >= sizeof(args_buf)) args_len = sizeof(args_buf) - 1;
+        if (!packed_args && args_len >= sizeof(args_buf)) args_len = sizeof(args_buf) - 1;
         if (!g_hal->copy_from_user(args_buf, static_cast<hal::VirtAddr>(sqe.aux[0]), args_len)) {
             return abi::kErrPerm;
         }
-        args_buf[args_len] = '\0';
+        if (packed_args) {
+            size_t argc = 0;
+            for (size_t i = 0; i < args_len; ++i) if (args_buf[i] == '\0') ++argc;
+            if (args_buf[args_len - 1] != '\0' || argc > abi::kSpawnArgCount) return abi::kErrInval;
+        } else {
+            args_buf[args_len] = '\0';
+        }
     }
     uint32_t new_id = g_next_task_id;
     while (find_task_by_id(new_id) != nullptr ||
@@ -3901,7 +3903,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     }
 
     const bool ok = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_buf, args_len)
+        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_buf, args_len, packed_args)
         : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
@@ -3909,7 +3911,10 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
 
     Task* child = find_task_by_id(new_id);
     if (child) {
-        for (size_t i = 0; i < args_len; ++i) child->args[i] = args_buf[i];
+        // Keep the legacy text representation for /proc/args consumers.
+        if (packed_args) --args_len;
+        for (size_t i = 0; i < args_len; ++i)
+            child->args[i] = packed_args && args_buf[i] == '\0' ? ' ' : args_buf[i];
         child->args[args_len] = '\0';
         child->args_len = args_len;
 

@@ -117,6 +117,11 @@ inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate chi
 inline constexpr uint32_t kSpawnElfBuf = 1u << 9; // op_flags bit: addr/len is raw ELF binary in user memory
 inline constexpr uint32_t kSpawnCore1  = 1u << 10;// op_flags bit: schedule dynamically on Core 1 (SMP)
 inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapServer & is_server=true (requires kCapSpawn)
+// kSpawnElfBuf: aux[0..1] gives the address and byte length of consecutive
+// NUL-terminated strings (including argv[0]). Otherwise it is a command line.
+inline constexpr uint32_t kSpawnArgv = 1u << 12;
+inline constexpr size_t kSpawnArgBytes = 128;
+inline constexpr size_t kSpawnArgCount = 15;
 
 enum ConsoleDevKind : uint32_t {
     kConsole16550Mmio      = 1,
