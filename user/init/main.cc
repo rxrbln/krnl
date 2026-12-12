@@ -106,9 +106,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         svcs[4].pid = spawn_with_caps(ring, svcs[4].name, svcs[4].caps, abi::kSpawnServer);
     }
 
-#ifdef KRNL_GUI
-    // Graphical desktop/terminal boot: bring up ext2-srv, hid-srv, fb-srv, then fbterm (-> sh over PTY).
+#if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
+    // Make the disk-backed utilities available to the interactive shell.
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
+#endif
+
+#ifdef KRNL_GUI
+    // Graphical desktop/terminal boot: start the devices, then fbterm (-> sh over PTY).
     daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
     daemons[6].pid = spawn_with_caps(ring, daemons[6].name, daemons[6].caps, abi::kSpawnServer);
     (void)spawn_with_caps(ring, "fbterm", abi::kCapSpawn | abi::kCapBind, 0);
