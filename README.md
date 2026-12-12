@@ -49,6 +49,8 @@ To avoid per-operation trap and context-switch overhead, user processes communic
 
 ## Implementation & Targets
 
+See [Rivr utilities on krnl](docs/rivr-utilities.md) for the native command list, build instructions, guest tests and remaining platform limits.
+
 - **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions. See [docs/coding-style.md](docs/coding-style.md) for coding conventions.
 - **Current Bring-Up Targets:**
   - `riscv64` / `qemu-virt` (OpenSBI, 2-core SMP via SBI HSM/IPI + Core 1 U-mode, Sv39 paging, user-space 16550A UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=riscv64 run`
