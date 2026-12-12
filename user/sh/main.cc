@@ -2619,7 +2619,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 int32_t ul = abi::kErrAgain;
                 while (ul == abi::kErrAgain) ul = usr::unlink(ring, kCuDir);
                 cu_ok = (r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && r6 == 0 &&
-                         gout[0] != '\0' && starts_with(wout, "lines=1 "));
+                         gout[0] != '\0' && cmd_eq(wout, " 0  5 27 /ext2/cu/b\n"));
             }
 
             // 14. ext2-srv symlinks, chmod permissions, stat, and fsync via POSIX /ext2/bin/{ln,chmod,stat,sync}.
@@ -2632,10 +2632,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                       "/ext2/bin/cat /ext2/link.txt", lcat, sizeof(lcat));
                     const int32_t src = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
-                                                      "/ext2/bin/stat /ext2/link.txt", lstat, sizeof(lstat));
+                                                      "/ext2/bin/stat -L -c %F /ext2/link.txt", lstat, sizeof(lstat));
                     sym_ok = (lrc == 0 && src == 0 &&
                               starts_with(lcat, "hello from real Linux ext2!") &&
-                              str_contains(lstat, "kind=file"));
+                              str_contains(lstat, "regular file"));
                     static constexpr char kLnk[] = "/ext2/link.txt";
                     int32_t ul = abi::kErrAgain;
                     while (ul == abi::kErrAgain) ul = usr::unlink(ring, kLnk);
@@ -2682,7 +2682,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     int32_t ul1 = abi::kErrAgain, ul2 = abi::kErrAgain;
                     while (ul1 == abi::kErrAgain) ul1 = usr::unlink(ring, kSTmp);
                     while (ul2 == abi::kErrAgain) ul2 = usr::unlink(ring, kSuTmp);
-                    sort_ok = (surc == 0 && cmd_eq(su, "a\nb\nc"));
+                    sort_ok = (surc == 0 && cmd_eq(su, "a\nb\nc\n"));
                 }
                 bool sig_job_ok = false;
                 {
@@ -2765,7 +2765,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     const int32_t drc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/date",
                                                       "/ext2/bin/date", dout, sizeof(dout));
                     const int32_t urc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/uname",
-                                                      "/ext2/bin/uname -a", uout, sizeof(uout));
+                                                      "/ext2/bin/uname -srm", uout, sizeof(uout));
                     static constexpr char kTouchPath[] = "/ext2/touched.txt";
                     int32_t ul = abi::kErrAgain;
                     while (ul == abi::kErrAgain) ul = usr::unlink(ring, kTouchPath);
@@ -2843,14 +2843,14 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ln",
                                                       "/ext2/bin/ln /ext2/etc/hello.txt /ext2/hl.txt", nullptr, 0);
                     const int32_t src1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
-                                                       "/ext2/bin/stat /ext2/hl.txt", hs, sizeof(hs));
+                                                       "/ext2/bin/stat -c nlink=%h,mtime=%Y /ext2/hl.txt", hs, sizeof(hs));
                     const int32_t crc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                       "/ext2/bin/cat /ext2/hl.txt", hc, sizeof(hc));
                     static constexpr char kHlPath[] = "/ext2/hl.txt";
                     int32_t ul = abi::kErrAgain;
                     while (ul == abi::kErrAgain) ul = usr::unlink(ring, kHlPath);
                     const int32_t src2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
-                                                       "/ext2/bin/stat /ext2/etc/hello.txt", hs2, sizeof(hs2));
+                                                       "/ext2/bin/stat -c nlink=%h /ext2/etc/hello.txt", hs2, sizeof(hs2));
                     hlink_ok = (lrc == 0 && src1 == 0 && crc == 0 && src2 == 0 &&
                                 str_contains(hs, "nlink=2") && str_contains(hs, "mtime=") &&
                                 starts_with(hc, "hello from real Linux ext2!") &&
@@ -2859,19 +2859,19 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 // /ext2/bin/{tar,hexdump,env} round-trip USTAR archive E2E check.
                 bool tar_ok = false;
                 {
-                    char tout[64]{}, xcat[64]{}, hout[96]{}, eout[96]{};
+                    char tout[64]{}, xcat[64]{}, hout[192]{}, eout[96]{};
                     const int32_t c1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
-                                                     "/ext2/bin/tar -cf /ext2/a.tar /ext2/etc/hello.txt", nullptr, 0);
+                                                     "/ext2/bin/tar -cf /ext2/a.tar -C /ext2/etc hello.txt", nullptr, 0);
                     const int32_t c2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
                                                      "/ext2/bin/tar -tf /ext2/a.tar", tout, sizeof(tout));
                     const int32_t c3 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/mkdir",
                                                      "/ext2/bin/mkdir /ext2/tdir", nullptr, 0);
                     const int32_t c4 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
-                                                     "/ext2/bin/tar -xf /ext2/a.tar /ext2/tdir", nullptr, 0);
+                                                     "/ext2/bin/tar -xf /ext2/a.tar -C /ext2/tdir", nullptr, 0);
                     const int32_t c5 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                      "/ext2/bin/cat /ext2/tdir/hello.txt", xcat, sizeof(xcat));
                     const int32_t c6 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/hexdump",
-                                                     "/ext2/bin/hexdump /ext2/etc/hello.txt", hout, sizeof(hout));
+                                                     "/ext2/bin/hexdump -C /ext2/etc/hello.txt", hout, sizeof(hout));
                     const int32_t c7 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/env",
                                                      "/ext2/bin/env", eout, sizeof(eout));
                     static constexpr char kTarArc[] = "/ext2/a.tar";
@@ -2884,7 +2884,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     u = abi::kErrAgain;
                     while (u == abi::kErrAgain) u = usr::unlink(ring, kTarArc);
                     tar_ok = (c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 && c6 == 0 && c7 == 0 &&
-                              starts_with(tout, "hello.txt 27") &&
+                              cmd_eq(tout, "hello.txt\n") &&
                               starts_with(xcat, "hello from real Linux ext2!") &&
                               starts_with(hout, "00000000  68 65 6c 6c 6f") &&
                               str_contains(eout, "PATH="));
@@ -2896,13 +2896,13 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     const int32_t fr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/find",
                                                      "/ext2/bin/find /ext2/etc -name *.txt", fout, sizeof(fout));
                     const int32_t tr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tree",
-                                                     "/ext2/bin/tree /ext2/etc", tout2, sizeof(tout2));
+                                                     "/ext2/bin/tree --ascii /ext2/etc", tout2, sizeof(tout2));
                     const int32_t dr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/du",
                                                      "/ext2/bin/du /ext2/etc", duout, sizeof(duout));
                     dirent_ok = (fr == 0 && tr == 0 && dr == 0 &&
                                  str_contains(fout, "/ext2/etc/hello.txt") &&
                                  str_contains(tout2, "|-- hello.txt") &&
-                                 str_contains(duout, " /ext2/etc"));
+                                 str_contains(duout, "\t/ext2/etc"));
                 }
                 // /ext2/bin/{cut,tr,tee,sleep,echo,true,false} POSIX text/pipeline utilities E2E check.
                 bool text_ok = false;
@@ -2913,7 +2913,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     const int32_t r_echo = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/echo",
                                                          "/ext2/bin/echo -n hi-echo", eout2, sizeof(eout2));
                     const int32_t r_slp = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sleep",
-                                                        "/ext2/bin/sleep 10", nullptr, 0);
+                                                        "/ext2/bin/sleep 0.01", nullptr, 0);
                     const int32_t r_tr  = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/true",
                                                         "/ext2/bin/true", nullptr, 0);
                     const int32_t r_fa  = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/false",
@@ -6530,7 +6530,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fbtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ipctest");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail -n 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).
@@ -6577,8 +6577,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "export USER=krnl");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "env");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello-grep-ok | grep grep");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo first-line | head 1");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo krnl | hexdump");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo first-line | head -n 1");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo krnl | hexdump -C");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "httptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rshtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");

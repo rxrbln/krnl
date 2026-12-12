@@ -125,7 +125,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] PATH=/ext2/bin:/fs/bin:/boot USER=krnl' \
         '\[sh\] pipeline_out=hello-grep-ok' \
         '\[sh\] pipeline_out=first-line' \
-        '\[sh\] pipeline_out=6b 72 6e 6c' \
+        '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
         '\[sh\] ps mounts args env cwd meminfo top uptime cpuinfo svc 0/ ' \
