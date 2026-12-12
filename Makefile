@@ -229,11 +229,14 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/virtio-gpu-drv.elf
 
 RIVR_TOOLS := \
-	cat chmod cp cut du echo ed false find grep head hexdump kill ln ls \
-	mkdir mv rm rmdir sleep sort stat sync tail tar tee touch tr tree \
-	true uname uniq wc
+	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut \
+	date dd diff diffstat dirname du echo ed expand expr false file find fmt fold \
+	grep gzip head hexdump install join kill ln ls mkdir mktemp mv paste patch \
+	printenv printf pwd readelf readlink realpath rev rm rmdir sed seq shasum sleep \
+	sort split stat strings sync tac tail tar tee test touch tr tree true tsort \
+	uname unexpand uniq vi wc xargs xxd yes
 EXT2_CXX_TOOLS := \
-	date df dmesg env fetch free httpd ifconfig lspci nc ping ps top
+	df dmesg env fetch free httpd ifconfig lspci nc ping ps top
 
 EXT2_TOOLS := $(RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
@@ -616,14 +619,12 @@ $(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
 
-RIVR_RUNTIME_DEPS := \
-	rivr/build/rivr \
-	rivr/lib/sys/krnl.rv \
-	rivr/lib/krnl/std/io.rv \
-	rivr/lib/krnl/std/sys.rv \
-	rivr/lib/krnl/std/fs.rv \
-	rivr/lib/krnl/std/signal.rv \
-	rivr/lib/krnl/std/proc.rv
+ifneq ($(wildcard rivr/Makefile),)
+RIVR_SOURCES := $(shell find rivr/comp rivr/front rivr/codegen -type f)
+RIVR_LIBS := $(shell find rivr/lib rivr/tests/tools/lib -name '*.rv')
+endif
+rivr/build/rivr: rivr/Makefile $(RIVR_SOURCES)
+RIVR_RUNTIME_DEPS := rivr/build/rivr $(RIVR_LIBS)
 
 $(RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
