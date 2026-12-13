@@ -123,7 +123,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] pid=7 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
         '#7:sh\(R,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
-        '\[sh\] cap_audit OK \(init=0x7f cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
+        '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
@@ -133,8 +133,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args env cwd meminfo top uptime cpuinfo svc 0/ ' \
-        '\[sh\] .*ticks time bus' \
+        '\[sh\] ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline rtc svc 0/ ' \
+        '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /fs/persist: not a directory' \
         '\[sh\] \$ cd /fs' \
