@@ -6,6 +6,15 @@ ARCH ?= riscv64
 DISK_IMG ?= build/$(ARCH)/disk.img
 .DEFAULT_GOAL := all
 
+INTERACTIVE ?= 0
+GUI ?= 0
+
+# Terminate the headless wire TCP test in QEMU without requiring a host web server.
+QEMU_USER_NET := user,id=net0
+ifeq ($(INTERACTIVE)$(GUI),00)
+  QEMU_USER_NET := user,id=net0,guestfwd=tcp:10.0.2.100:80-null
+endif
+
 CXX     := clang++
 AS      := clang
 AR      := llvm-ar
@@ -26,7 +35,7 @@ ifeq ($(ARCH),riscv64)
                  -global virtio-mmio.force-legacy=false \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
-                 -netdev user,id=net0 \
+                 -netdev $(QEMU_USER_NET) \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
 else ifeq ($(ARCH),aarch64)
   PLATFORM    ?= qemu-virt
@@ -42,7 +51,7 @@ else ifeq ($(ARCH),aarch64)
                  -global virtio-mmio.force-legacy=false \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
-                 -netdev user,id=net0 \
+                 -netdev $(QEMU_USER_NET) \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
 else ifeq ($(ARCH),x86)
   PLATFORM    ?= pc-bios
@@ -57,7 +66,7 @@ else ifeq ($(ARCH),x86)
   QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
-                 -netdev user,id=net0 \
+                 -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else ifeq ($(ARCH),ppc64)
   PLATFORM    ?= mac99
@@ -72,7 +81,7 @@ else ifeq ($(ARCH),ppc64)
   QEMUFLAGS   := -machine mac99 -cpu 970 -nographic -m 128M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
-                 -netdev user,id=net0 \
+                 -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else ifeq ($(ARCH),ppc)
   PLATFORM    ?= mac99
@@ -87,7 +96,7 @@ else ifeq ($(ARCH),ppc)
   QEMUFLAGS   := -machine mac99 -nographic -m 128M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
-                 -netdev user,id=net0 \
+                 -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else ifeq ($(ARCH),sparc64)
   PLATFORM    ?= sun4u
@@ -126,7 +135,7 @@ else ifeq ($(ARCH),x86_64)
   QEMUFLAGS   := -machine pc -smp 2 -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
-                 -netdev user,id=net0 \
+                 -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, ppc64, mips64, sparc64)
@@ -164,9 +173,6 @@ CXXFLAGS := \
 	-fdata-sections
 
 ASFLAGS := $(COMMON_FLAGS)
-
-INTERACTIVE ?= 0
-GUI ?= 0
 
 USER_CXXFLAGS := \
 	--target=$(USER_TRIPLE) \
