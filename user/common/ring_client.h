@@ -164,15 +164,18 @@ inline size_t append_str(char* out, size_t pos, const char* s) {
 inline size_t append_uint(char* out, size_t pos, uint64_t value) {
     char tmp[21];
     size_t n = 0;
-    if (value == 0) {
-        out[pos++] = '0';
-        return pos;
-    }
-    while (value > 0) {
+    // PIDs and most service counters fit in 32 bits. Only use software
+    // division while the remaining digits actually need the wider type.
+    while (value > UINT32_MAX) {
         uint32_t rem = 0;
         value = abi::divmod_u64_u32(value, 10, &rem);
         tmp[n++] = static_cast<char>('0' + rem);
     }
+    uint32_t rest = static_cast<uint32_t>(value);
+    do {
+        tmp[n++] = static_cast<char>('0' + rest % 10u);
+        rest /= 10u;
+    } while (rest != 0);
     for (size_t i = 0; i < n; ++i) {
         out[pos++] = tmp[n - 1 - i];
     }

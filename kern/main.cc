@@ -571,6 +571,9 @@ uint32_t g_online_cpu_mask = 1u;
 uint32_t g_online_cpu_count = 1u;
 Task g_xcore_spawn_task; // Handoff slot for dynamic Core 1 kSpawn
 ServiceEndpoint g_services[kMaxServices];
+// RecvAny visits only nonempty local queues, in ascending endpoint order.
+static_assert(kMaxServices <= 64);
+uint64_t g_ready_services = 0;
 NamespaceBind g_binds[kMaxBinds];
 Pipe g_pipes[kMaxPipes];
 size_t g_task_count = 0;
@@ -599,6 +602,7 @@ bool any_pending_service_msgs() {
 size_t g_handoff_target = kMaxTasks;
 
 void wake_service_waiters(uint32_t svc_idx) {
+    g_ready_services |= 1ULL << svc_idx;
     const uint32_t owner = g_services[svc_idx].owner_task_idx;
     if (owner < g_task_count) {
         Task& ot = g_tasks[owner];
@@ -2591,7 +2595,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else {
             shm_grant(svc.owner_task_idx, shm_id);
         }
-        abi::IpcMsg msg{};
+        // Build local SHM requests directly in the free slot. Clear the inline
+        // payload as well, since a previous request may have used it.
+        if (svc.remote_cpu == 0 && svc.tail - svc.head >= kServiceQueueCap) {
+            return abi::kErrAgain;
+        }
+        abi::IpcMsg remote_msg;
+        abi::IpcMsg& msg = svc.remote_cpu != 0 ? remote_msg : svc.queue[svc.tail % kServiceQueueCap];
+        msg = {};
         msg.req_id = g_next_req_id++;
         msg.client_id = t->id;
         msg.client_uid = t->uid;
@@ -2606,10 +2617,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
             g_hal->ipi_send(g_sec_cpu_id);
         } else {
-            if (svc.tail - svc.head >= kServiceQueueCap) {
-                return abi::kErrAgain;
-            }
-            svc.queue[svc.tail % kServiceQueueCap] = msg;
             ++svc.tail;
             wake_service_waiters(fd.service_idx);
         }
@@ -2866,21 +2873,26 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
+    ServiceEndpoint& svc = g_services[endpoint];
+    abi::IpcMsg& msg = svc.queue[svc.head % kServiceQueueCap];
+    msg.reserved = (msg.reserved & 0xFFFF0000u) | endpoint;
+    if (!g_hal->copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
+    ++svc.head;
+    if (svc.head == svc.tail) g_ready_services &= ~(1ULL << endpoint);
+    return static_cast<int32_t>(sizeof(msg));
+}
+
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(abi::IpcMsg)) {
         return abi::kErrInval;
     }
     if (sqe.handle == abi::kIpcRecvAny) {
-        for (size_t i = 0; i < kMaxServices; ++i) {
+        for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
+            const uint32_t i = __builtin_ctzll(mask);
             ServiceEndpoint& svc = g_services[i];
             if (svc.active && svc.owner_task_idx == g_current_idx && svc.head != svc.tail) {
-                abi::IpcMsg msg = svc.queue[svc.head % kServiceQueueCap];
-                msg.reserved = (msg.reserved & 0xFFFF0000u) | (static_cast<uint32_t>(i) & 0xFFFFu);
-                if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &msg, sizeof(msg))) {
-                    return abi::kErrPerm;
-                }
-                ++svc.head;
-                return static_cast<int32_t>(sizeof(msg));
+                return dequeue_ipc_msg(i, static_cast<hal::VirtAddr>(sqe.addr));
             }
         }
         if ((sqe.op_flags & 1u) != 0) {
@@ -2904,13 +2916,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         t->blocked_req_id = 0;
         return abi::kErrAgain;
     }
-    abi::IpcMsg msg = svc.queue[svc.head % kServiceQueueCap];
-    msg.reserved = (msg.reserved & 0xFFFF0000u) | (sqe.handle & 0xFFFFu);
-    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &msg, sizeof(msg))) {
-        return abi::kErrPerm;
-    }
-    ++svc.head;
-    return static_cast<int32_t>(sizeof(msg));
+    return dequeue_ipc_msg(sqe.handle, static_cast<hal::VirtAddr>(sqe.addr));
 }
 
 int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
@@ -3934,6 +3940,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
             ++svc.head;
         }
+        g_ready_services &= ~(1ULL << i);
         svc.active = false;
         svc.remote_cpu = 0;
         svc.path[0] = '\0';
@@ -5114,18 +5121,24 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     return nullptr;
 }
 
-int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& raw_sqe, bool* should_resched, bool* retry_in_place) {
+int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, bool* retry_in_place) {
     *retry_in_place = false;
-    abi::Sqe sqe = raw_sqe;
     const bool linked = (sqe.flags & abi::kSqeFlagLink) != 0;
     const bool use_last_fd = (sqe.flags & abi::kSqeFlagLastFd) != 0;
     const auto op = static_cast<abi::OpCode>(sqe.opcode);
 
+    // Only LastFd needs a different handle. Dispatch ordinary requests
+    // directly from the ring snapshot without another 64-byte copy.
+    auto dispatch_last_fd = [&]() {
+        abi::Sqe resolved = sqe;
+        resolved.handle = static_cast<uint32_t>(t->chain_fd_plus1 - 1);
+        return dispatch_sqe(t, resolved, should_resched);
+    };
+
     if (t->chain_failed) {
         int32_t res = t->chain_err;
         if (op == abi::OpCode::kClose && use_last_fd && t->chain_fd_plus1 > 0) {
-            sqe.handle = static_cast<uint32_t>(t->chain_fd_plus1 - 1);
-            res = dispatch_sqe(t, sqe, should_resched);
+            res = dispatch_last_fd();
             if (res == abi::kErrAgain && *should_resched) {
                 *retry_in_place = true;
                 return res;
@@ -5145,8 +5158,7 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& raw_sqe, bool* should_resch
         if (t->chain_fd_plus1 <= 0) {
             res = abi::kErrBadFd;
         } else {
-            sqe.handle = static_cast<uint32_t>(t->chain_fd_plus1 - 1);
-            res = dispatch_sqe(t, sqe, should_resched);
+            res = dispatch_last_fd();
         }
     } else {
         res = dispatch_sqe(t, sqe, should_resched);
@@ -5180,6 +5192,11 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& raw_sqe, bool* should_resch
     return res;
 }
 
+bool starts_ipc_batch(const abi::Sqe& sqe) {
+    return static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kOpen &&
+           (sqe.flags & (abi::kSqeFlagLink | abi::kSqeFlagLastFd)) == abi::kSqeFlagLink;
+}
+
 // Enqueues an entire linked kOpen -> (kRead|kWrite)* -> kClose SQE chain to a
 // batch-capable server in one go (standard Plan 9 ops, single client<->server round-trip).
 bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
@@ -5198,10 +5215,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     }
     if (avail < 2u) return false;
     const abi::Sqe& s0 = sqes[0];
-    if (static_cast<abi::OpCode>(s0.opcode) != abi::OpCode::kOpen ||
-        (s0.flags & abi::kSqeFlagLink) == 0 || (s0.flags & abi::kSqeFlagLastFd) != 0) {
-        return false;
-    }
+    if (!starts_ipc_batch(s0)) return false;
 
     uint32_t n = 1;
     const uint32_t limit = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
@@ -5335,6 +5349,50 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     return true;
 }
 
+// Snapshot unpinned rings (including Core 1's) before dispatch. The local SQ and
+// CQ are packed from slot zero, even when the user queues wrap around.
+int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending) {
+    if (!g_hal->copy_from_user(&ring, addr, offsetof(abi::IoRing, reserved))) {
+        return abi::kErrPerm;
+    }
+    if (ring.capacity != abi::kRingCapacity || ring.mask != abi::kRingMask) {
+        return abi::kErrInval;
+    }
+
+    pending = ring.sq_tail - ring.sq_head;
+    if (pending > abi::kRingCapacity) pending = abi::kRingCapacity;
+    if (pending == 0) return abi::kErrOk;
+
+    const hal::VirtAddr base = addr + offsetof(abi::IoRing, sq);
+    const uint32_t start = ring.sq_head & ring.mask;
+    const uint32_t first = pending <= abi::kRingCapacity - start ? pending : abi::kRingCapacity - start;
+    if (!g_hal->copy_from_user(ring.sq, base + start * sizeof(abi::Sqe), first * sizeof(abi::Sqe))) {
+        return abi::kErrPerm;
+    }
+    if (pending > first && !g_hal->copy_from_user(&ring.sq[first], base, (pending - first) * sizeof(abi::Sqe))) {
+        return abi::kErrPerm;
+    }
+    return abi::kErrOk;
+}
+
+bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t processed) {
+    if (processed > 0) {
+        const hal::VirtAddr base = addr + offsetof(abi::IoRing, cq);
+        const uint32_t start = ring.cq_tail & ring.mask;
+        const uint32_t first = processed <= abi::kRingCapacity - start ? processed : abi::kRingCapacity - start;
+        if (!g_hal->copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe))) {
+            return false;
+        }
+        if (processed > first && !g_hal->copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe))) {
+            return false;
+        }
+    }
+    // Publish only kernel-owned indices, after the completions are visible.
+    const uint32_t sq_head = ring.sq_head + processed, cq_tail = ring.cq_tail + processed;
+    return g_hal->copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head)) &&
+           g_hal->copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
+}
+
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* t = current_task();
 
@@ -5349,7 +5407,10 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         uint32_t fork_cq_idx = 0;
         while (k_ring->sq_head != k_ring->sq_tail && !should_resched) {
             const uint32_t avail = static_cast<uint32_t>(k_ring->sq_tail - k_ring->sq_head);
-            if (avail >= 2u || t->batch_ready) {
+            // Skip speculative copies for Reply+Recv and other unlinked SQEs.
+            // The batch parser still validates the private snapshot below.
+            if (t->batch_ready ||
+                (avail >= 2u && starts_ipc_batch(k_ring->sq[k_ring->sq_head & k_ring->mask]))) {
                 abi::Sqe batch_sqes[Task::kMaxIpcBatch];
                 const uint32_t copy_n = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
                 for (uint32_t b = 0; b < copy_n; ++b) {
@@ -5443,49 +5504,11 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         return static_cast<intptr_t>(processed);
     }
 
-    // Fallback partial ring copy (for COW/page-straddling rings): read only 24B header + active SQEs.
-    struct RingHdr {
-        uint32_t sq_head;
-        uint32_t sq_tail;
-        uint32_t cq_head;
-        uint32_t cq_tail;
-        uint32_t capacity;
-        uint32_t mask;
-    };
-    RingHdr hdr{};
-    if (!g_hal->copy_from_user(&hdr, ring_user_addr, sizeof(hdr))) {
-        return abi::kErrPerm;
-    }
-    if (hdr.capacity != abi::kRingCapacity || hdr.mask != abi::kRingMask) {
-        return abi::kErrInval;
-    }
+    abi::IoRing ring;
+    uint32_t pending = 0;
+    const int32_t err = read_ring_batch(ring_user_addr, ring, pending);
+    if (err != abi::kErrOk) return err;
 
-    uint32_t pending = hdr.sq_tail - hdr.sq_head;
-    if (pending > abi::kRingCapacity) {
-        pending = abi::kRingCapacity;
-    }
-
-    abi::Sqe sq_local[abi::kRingCapacity];
-    if (pending > 0) {
-        const hal::VirtAddr sq_base = ring_user_addr + offsetof(abi::IoRing, sq);
-        const uint32_t start = hdr.sq_head & hdr.mask;
-        const uint32_t first = (start + pending <= abi::kRingCapacity)
-                                   ? pending
-                                   : (abi::kRingCapacity - start);
-        if (!g_hal->copy_from_user(&sq_local[0], sq_base + start * sizeof(abi::Sqe),
-                                   first * sizeof(abi::Sqe))) {
-            return abi::kErrPerm;
-        }
-        if (pending > first) {
-            if (!g_hal->copy_from_user(&sq_local[first], sq_base,
-                                       (pending - first) * sizeof(abi::Sqe))) {
-                return abi::kErrPerm;
-            }
-        }
-    }
-
-    abi::Cqe cq_local[abi::kRingCapacity];
-    const uint32_t orig_cq_tail = hdr.cq_tail;
     uint32_t processed = 0;
     bool should_resched = false;
     Task* forked_child = nullptr;
@@ -5496,24 +5519,20 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             uint32_t bn = 0;
             int32_t bres[Task::kMaxIpcBatch];
             bool retry_batch = false;
-            if (try_linked_ipc_batch(t, &sq_local[i], pending - i, &bn, bres, &should_resched, &retry_batch)) {
+            if (try_linked_ipc_batch(t, &ring.sq[i], pending - i, &bn, bres, &should_resched, &retry_batch)) {
                 if (retry_batch) break;
                 for (uint32_t b = 0; b < bn; ++b) {
-                    cq_local[processed++] = abi::Cqe{.user_data = sq_local[i + b].user_data, .result = bres[b], .flags = 0};
-                    ++hdr.cq_tail;
+                    ring.cq[processed++] = abi::Cqe{.user_data = ring.sq[i + b].user_data, .result = bres[b], .flags = 0};
                 }
-                hdr.sq_head += bn;
                 i += bn - 1u;
                 continue;
             }
         }
-        const abi::Sqe& sqe = sq_local[i];
-        ++hdr.sq_head;
+        const abi::Sqe& sqe = ring.sq[i];
 
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
             if (!t->in_signal) {
-                cq_local[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
-                ++hdr.cq_tail;
+                ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
                 continue;
             }
             t->ctx = t->saved_sig_ctx;
@@ -5536,8 +5555,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (eres == abi::kErrOk) {
                 return static_cast<intptr_t>(exec_arg);
             }
-            cq_local[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
-            ++hdr.cq_tail;
+            ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
             continue;
         }
 
@@ -5549,54 +5567,23 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         } else {
             res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
         }
-        if (retry_in_place) {
-            --hdr.sq_head;
-            break;
-        }
+        if (retry_in_place) break;
 
-        cq_local[processed++] = abi::Cqe{
+        ring.cq[processed++] = abi::Cqe{
             .user_data = sqe.user_data,
             .result = res,
             .flags = 0,
         };
-        ++hdr.cq_tail;
         if (forked_child != nullptr) break;
     }
 
-    auto write_ring_out = [&](const abi::Cqe* cqes) -> bool {
-        if (processed > 0) {
-            const hal::VirtAddr cq_base = ring_user_addr + offsetof(abi::IoRing, cq);
-            const uint32_t start = orig_cq_tail & hdr.mask;
-            const uint32_t first = (start + processed <= abi::kRingCapacity)
-                                       ? processed
-                                       : (abi::kRingCapacity - start);
-            if (!g_hal->copy_to_user(cq_base + start * sizeof(abi::Cqe), &cqes[0],
-                                     first * sizeof(abi::Cqe))) {
-                return false;
-            }
-            if (processed > first) {
-                if (!g_hal->copy_to_user(cq_base, &cqes[first],
-                                         (processed - first) * sizeof(abi::Cqe))) {
-                    return false;
-                }
-            }
-        }
-        // M8: write only kernel-owned sq_head and cq_tail (never overwrite user-owned sq_tail/cq_head).
-        if (!g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &hdr.sq_head, sizeof(hdr.sq_head))) {
-            return false;
-        }
-        return g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &hdr.cq_tail, sizeof(hdr.cq_tail));
-    };
-
-    if (!write_ring_out(cq_local)) {
+    if (!write_ring_batch(ring_user_addr, ring, processed)) {
         return abi::kErrPerm;
     }
     if (forked_child != nullptr) {
-        abi::Cqe child_cq[abi::kRingCapacity];
-        for (uint32_t i = 0; i < processed; ++i) child_cq[i] = cq_local[i];
-        child_cq[fork_local_idx].result = 0;
+        ring.cq[fork_local_idx].result = 0;
         g_hal->aspace_switch(forked_child->aspace);
-        write_ring_out(child_cq);
+        write_ring_batch(ring_user_addr, ring, processed);
         g_hal->aspace_switch(t->aspace);
     }
     if (should_resched) {
@@ -5742,21 +5729,18 @@ void on_timer_tick() {
     }
 }
 
-intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
+[[gnu::noinline]] intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* t = &g_c1.tasks[g_c1.current_idx];
-    abi::IoRing ring{};
-    if (!g_hal->copy_from_user(&ring, ring_user_addr, sizeof(ring))) {
-        return abi::kErrPerm;
-    }
-    if (ring.capacity != abi::kRingCapacity || ring.mask != abi::kRingMask) {
-        return abi::kErrInval;
-    }
-    intptr_t processed = 0;
+    abi::IoRing ring;
+    uint32_t pending = 0;
+    const int32_t err = read_ring_batch(ring_user_addr, ring, pending);
+    if (err != abi::kErrOk) return err;
+
+    uint32_t processed = 0;
     bool should_resched = false, notify_exit = false;
     uint32_t exit_tid = 0, exit_code = 0;
-    while (ring.sq_head != ring.sq_tail && !should_resched) {
-        const abi::Sqe sqe = ring.sq[ring.sq_head & ring.mask];
-        ++ring.sq_head;
+    while (processed < pending && !should_resched) {
+        const abi::Sqe& sqe = ring.sq[processed];
         const auto op = static_cast<abi::OpCode>(sqe.opcode);
         int32_t res = abi::kErrOk;
 
@@ -5935,13 +5919,9 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
             res = abi::kErrNotImpl;
         }
 
-        ring.cq[ring.cq_tail & ring.mask] = abi::Cqe{sqe.user_data, res, 0};
-        ++ring.cq_tail;
-        ++processed;
+        ring.cq[processed++] = abi::Cqe{sqe.user_data, res, 0};
     }
-    if (t->state != TaskState::kExited) {
-        g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring));
-    }
+    const bool written = t->state == TaskState::kExited || write_ring_batch(ring_user_addr, ring, processed);
     if (notify_exit) {
         // Switch Core 1 off t->aspace before notifying Core 0 to destroy it, then schedule.
         g_hal->aspace_switch(0);
@@ -5956,7 +5936,7 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
     if (should_resched) {
         c1_schedule_next();
     }
-    return processed;
+    return written ? static_cast<intptr_t>(processed) : abi::kErrPerm;
 }
 
 intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word /*arg2*/) {
