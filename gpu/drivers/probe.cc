@@ -137,14 +137,6 @@ uint16_t parse_hex_n(const char* s, int digs) {
     return v;
 }
 
-uintptr_t mem_fb_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000040000ULL;
-#else
-    return 0x10040000U;
-#endif
-}
-
 // Map the display BARs of the device on this /dev/pci line and hand them to a driver probe.
 FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&)) {
     const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
@@ -210,13 +202,15 @@ FbDev* probe_fb(abi::IoRing& ring) {
         return d;
     }
 
-    // 2. Headless fallback: demand-mapped 320x200x32 virtual framebuffer in user VA.
+    // 3. Headless fallback: demand-mapped 320x200x32 virtual framebuffer in user VA.
     constexpr uint32_t kW = 320;
     constexpr uint32_t kH = 200;
     constexpr size_t kBytes = static_cast<size_t>(kW) * kH * 4u;
-    const uintptr_t va = mem_fb_va_base();
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, va, static_cast<uint32_t>(kBytes),
-                                           abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 110)) == 0) {
+    uint64_t va = 0;
+    abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(kBytes),
+                                 abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 110);
+    map.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    if (usr::ring_call(ring, map) == 0 && va != 0) {
         g_mem_fb = FbDev{};
         g_mem_fb.name = "mem-fb";
         g_mem_fb.hw_present = false;
@@ -224,7 +218,7 @@ FbDev* probe_fb(abi::IoRing& ring) {
         g_mem_fb.height = kH;
         g_mem_fb.bpp = 32;
         g_mem_fb.pitch = kW * 4u;
-        g_mem_fb.pixels = reinterpret_cast<volatile uint32_t*>(va);
+        g_mem_fb.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
         g_mem_fb.fb_bytes = kBytes;
         return &g_mem_fb;
     }
