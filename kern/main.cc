@@ -6063,6 +6063,15 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
             ++freed;
         }
     }
+    if (freed > 0 && g_hal->aspace_query_page == nullptr) {
+        // Reuse the slots and address range of a released temporary buffer.
+        while (!t->owned.empty() && t->owned[t->owned.size() - 1].va == 0) {
+            t->owned.pop();
+        }
+        if (end_va == t->heap_next && freed == aligned_len / page_sz) {
+            t->heap_next = start_va;
+        }
+    }
     flush_deferred();
     if (freed > 0) {
         if (!shot_down) tlb_shootdown_broadcast(t->aspace);
