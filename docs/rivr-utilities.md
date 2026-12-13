@@ -1,6 +1,6 @@
 # Rivr utilities on krnl
 
-The disk image includes 80 Rivr commands in `/ext2/bin`. Rivr now supplies the disk version of `date`.
+The disk image includes `less`, `more` and `reset` in `/ext2/bin`.
 
 ## Build and run
 
@@ -24,6 +24,8 @@ vi /ext2/notes.txt
 At the end of a line, press Tab repeatedly to cycle through matching commands or paths. For example, type `ls /` and press Tab twice to select `/dev/` after `/boot/`. Type another character to start a new search inside the displayed directory. If only one directory matches, another Tab completes its first entry.
 
 In the serial editor, press `i` to insert text, then Esc and `:wq` followed by Enter to save and quit.
+
+A final `more` or `less` reads the pipeline on standard input and keys from `/dev/cons`. The shell lets the pager draw directly on the console. Redirected pagers and pagers in the middle of a pipeline pass the data through without waiting for keys. Try `mount |more` or `seq 1 60 | less`. Press Space to advance and `q` to quit.
 
 ### Scratch files
 

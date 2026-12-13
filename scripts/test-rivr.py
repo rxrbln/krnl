@@ -49,6 +49,8 @@ def test_guest(command):
             status = [int(n) for task, n in exits if task in tasks]
             if sorted(status) != sorted(codes):
                 raise RuntimeError(f"{line}: expected exits {codes}, got {body[-1200:]!r}")
+            # Kernel exit logs can interrupt a command between console writes.
+            body = re.sub(rb"\[kern\] task #\d+ exited \(code=\d+\)\n", b"", body)
             for pattern in expected:
                 if not re.search(pattern, body):
                     raise RuntimeError(f"{line}: missing {pattern!r}\n{body[-1200:]!r}")
@@ -295,6 +297,28 @@ def test_guest(command):
             check("sync", b"sync OK", codes=())
             check("cat /dev/blk0.ctl", rb"\bdirty=0\b", codes=())
 
+            check("reset", rb"\x1bc")
+            check("seq 1 60 > /ext2/tmp/page")
+            for command, marker in ((b"less /ext2/tmp/page", b"/60 ("),
+                                    (b"more /ext2/tmp/page", b"--More--"),
+                                    (b"seq 1 60|less", b"/60 ("),
+                                    (b"seq 1 60 |more", b"--More--")):
+                send(command + b"\n")
+                receive(15, marker)
+                send(b" ")
+                page = receive(5, marker)
+                send(b"q")
+                if b"40\n" not in page or b"exited (code=0)" not in receive(5):
+                    raise RuntimeError(f"{command!r} failed to advance or quit: {page[-500:]!r}")
+            send(b"mount |more\n")
+            receive(15, b"--More--")
+            send(b"q")
+            receive(5)
+            check("echo $?", rb"\[sh\] 0\n", codes=())
+            check("seq 1 60 | more | wc -l", rb"pipeline_out=60\b", codes=(0, 0, 0))
+            check("seq 1 60 | less > /ext2/tmp/view", codes=(0, 0))
+            check("cmp /ext2/tmp/page /ext2/tmp/view")
+
             # Synchronize each keystroke with the serial terminal's screen redraw.
             send(b"vi /ext2/note\n")
             receive(15, b"[New File]")
@@ -313,7 +337,7 @@ def test_guest(command):
             # Exhaust the 64 SHM slots if servers keep pages from exited clients.
             for _ in range(65):
                 check("cksum /ext2/etc/hello.txt", b"1474044972 27 ")
-            print("All 47 additional Rivr commands passed in the guest")
+            print("Rivr utility checks passed in the guest")
         finally:
             if guest.poll() is None:
                 os.killpg(guest.pid, signal.SIGTERM)

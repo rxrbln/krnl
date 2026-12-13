@@ -6971,6 +6971,16 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_rename(t, sqe, should_resched);
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);
+        case abi::OpCode::kIsatty: {
+            if (sqe.handle >= kMaxFds) return abi::kErrBadFd;
+            const FdEntry& fd = t->fds[sqe.handle];
+            // Unbound standard descriptors on disk executables fall back to /dev/cons.
+            if (fd.kind == FdKind::kNone)
+                return t->reserve_stdio && sqe.handle < 3 ? 1 : abi::kErrBadFd;
+            if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices) return 0;
+            const auto& svc = g_services[fd.service_idx];
+            return svc.active && str_eq(svc.path, svc.path_len, "/dev/cons") ? 1 : 0;
+        }
         case abi::OpCode::kWrite:
             return handle_write(t, sqe, should_resched);
         case abi::OpCode::kClose:

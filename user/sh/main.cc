@@ -78,6 +78,7 @@ size_t g_tx_off = 0;
 uint32_t g_tx_shm_id = 0;
 char* g_tx_shm_buf = nullptr;
 bool g_interactive = false;
+bool g_pipe_stdout = false;
 int32_t g_last_bg_pid = -1;
 
 struct Job {
@@ -707,7 +708,14 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                        : "[sh] sig_handler FAIL\n");
 }
 
+bool sh_write_bytes(abi::IoRing& ring, int32_t fd, const char* data, size_t len, uint32_t& offset);
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
+    if (g_pipe_stdout) {
+        uint32_t offset = 0;
+        sh_write_bytes(ring, 1, s, usr::cstr_len(s), offset);
+        return;
+    }
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
     size_t idx = 0;
@@ -4360,14 +4368,22 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     }
     int32_t pids[kMaxStages] = {-1, -1, -1, -1};
     int32_t status = 0;
+    bool direct_console = false;
     for (size_t i = 0; i < count; ++i) {
         if (!words.parse(stage[i]) || words.count == 0) { status = 2; break; }
-        const bool capture = i + 1 < count || pipeline || outfile >= 0;
+        const bool last = i + 1 == count;
+        const char* name = words.words[0];
+        for (const char* p = name; *p; ++p) if (*p == '/') name = p + 1;
+        // Interactive viewers must draw their prompt before reading a key.
+        const bool viewer = cmd_eq(name, "less") || cmd_eq(name, "more");
+        direct_console = last && outfile < 0 && !g_pipe_stdout && (!pipeline || viewer);
+        const bool capture = !last || outfile >= 0 || (pipeline && !direct_console && !g_pipe_stdout);
         int32_t pair[2] = {-1, -1};
         if (capture && usr::pipe(ring, pair) != 0) { status = 1; break; }
         if (i == 0 && shell_source) pipe_source = pair[1];
         else {
-            pids[i] = sh_launch(ring, shm_id, shm_buf, words, infile, pair[1], pipeline);
+            const int32_t output = !capture && g_pipe_stdout ? 1 : pair[1];
+            pids[i] = sh_launch(ring, shm_id, shm_buf, words, infile, output, pipeline);
             if (pair[1] >= 0) usr::close(ring, pair[1]);
             if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : pids[i] == abi::kErrInval ? 2 : 126;
         }
@@ -4375,6 +4391,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         infile = pair[0];
         if (status != 0) break;
     }
+    if (direct_console && pids[count - 1] >= 0) sh_set_fg_pid(ring, pids[count - 1]);
     if (pipe_source >= 0) {
         uint32_t offset = 0;
         // The shell's fallback producer always fits into one pipe buffer.
@@ -4393,9 +4410,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     if (feeder >= 0) wait_retry(ring, feeder);
     for (size_t i = 0; i < count; ++i) {
         if (pids[i] < 0) continue;
-        if (count == 1 && !pipeline && outfile < 0) sh_set_fg_pid(ring, pids[i]);
         const int32_t result = wait_retry(ring, pids[i]);
-        if (count == 1 && !pipeline && outfile < 0) sh_set_fg_pid(ring, 0);
+        if (direct_console && i + 1 == count) sh_set_fg_pid(ring, 0);
         if (i + 1 == count && status == 0) status = result;
     }
     return status;
@@ -6453,6 +6469,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
     usr::init_heap(&ring);
 
+    // Probe inherited stdout before opening any descriptors of our own.
+    g_pipe_stdout = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIsatty, 1, 0, 0, 0, 0)) == 0;
     int32_t cons_fd = abi::kErrNoEnt;
     while (cons_fd < 0) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
     const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
