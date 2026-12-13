@@ -1,0 +1,49 @@
+// IPv4 datagram checks for the dedicated test-rivr disk.
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.io;
+import std.net;
+
+fn isize main() {
+    const u32 loop = 0x7f000001;
+    i64 rx = udp_bind(loop, 32199);
+    if (rx < 0)
+        return 1;
+    defer close(rx);
+    if (udp_bind(0, 32199) != -98)
+        return 2;
+    i64 tx = udp_socket();
+    if (tx < 0)
+        return 3;
+    defer close(tx);
+    u16 port = sock_local_port(tx);
+    if (port == 0 || sock_local_port(rx) != 32199)
+        return 4;
+    [4]u8 data = [1, 0, 2, 3];
+    [4]u8 buf;
+    if (udp_recvfrom(rx, &buf[0], 4, MSG_DONTWAIT, null, null) != -11)
+        return 5;
+    if (udp_sendto(tx, loop, 32199, &data[0], 4) != 4 ||
+        udp_sendto(tx, loop, 32199, &data[0], 0) != 0 ||
+        udp_sendto(tx, loop, 32199, &data[2], 2) != 2)
+        return 6;
+    [2]PollFd fds = [{ tx as i32, POLLIN, 0 }, { rx as i32, POLLIN, 0 }];
+    if (poll(&fds[0], 2, 0) != 1 || fds[0].revents != 0 || fds[1].revents != POLLIN)
+        return 7;
+    u32 source = 0;
+    u16 sport = 0;
+    // Discard the truncated suffix. The following empty packet is still readable.
+    if (udp_recvfrom(rx, &buf[0], 2, MSG_DONTWAIT, &source, &sport) != 2 ||
+        source != loop || sport != port || buf[0] != 1 || buf[1] != 0)
+        return 8;
+    if (udp_recvfrom(rx, &buf[0], 4, MSG_DONTWAIT, null, null) != 0)
+        return 9;
+    if (udp_recvfrom(rx, &buf[0], 4, MSG_DONTWAIT, null, null) != 2 ||
+        buf[0] != 2 || buf[1] != 3 || poll(&fds[0], 2, 0) != 0)
+        return 10;
+    if (sock_set_broadcast(tx, true) != 0 || sock_set_broadcast(tx, false) != 0)
+        return 11;
+    printf("UDP loopback passed\n");
+    0
+}

@@ -1,6 +1,6 @@
 # Rivr utilities on krnl
 
-The standard disk image builds 113 commands from the pinned Rivr `tests/tools` directory. A krnl-specific Rivr implementation supplies `nslookup`, bringing coverage to 114 of 128 command names in `/ext2/bin`. The [Makefile](../Makefile) lists the shared commands in `RIVR_TOOLS` and the krnl-specific programs in `KRNL_RIVR_TOOLS`.
+The standard disk image builds 114 commands from the pinned Rivr `tests/tools` directory. A krnl-specific Rivr implementation supplies `nslookup`, bringing coverage to 115 of 128 command names in `/ext2/bin`. The [Makefile](../Makefile) lists the shared commands in `RIVR_TOOLS` and the krnl-specific programs in `KRNL_RIVR_TOOLS`.
 
 ## Build and run
 
@@ -47,6 +47,7 @@ The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O an
 | `rsync`, `shred`, `strip`, `zip` | Copy local files, overwrite file contents, strip ELF files and create ZIP archives. The runtime cannot preserve arbitrary timestamps with `rsync -t`. |
 | `mkswap` | Write a swap header to a file. Activating swap requires VM support. |
 | `truncate` | Resize regular files on ext2 and KPFS. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. Partial shrink of ext4 extents is unsupported. |
+| `ntpdate` | Query an IPv4 NTP server or set the guest clock. Use `-q` or `-d` for read-only queries, `-p` for a custom UDP port and `-t` for the timeout in seconds. The guest real-time clock has whole-second resolution. |
 | `uptime` | Read uptime and one-, five- and fifteen-minute runnable task averages. The kernel samples every five seconds. |
 | `time`, `timeout` | Measure elapsed time and combined child CPU time, or signal a command after a deadline. The scheduler counts 10 ms ticks and has no user/system split. |
 | `watch` | Run a command repeatedly using the krnl shell. Its output is buffered per iteration. |
@@ -63,6 +64,12 @@ timeout 1 sleep 5
 watch -c 3 uptime
 ```
 
+### UDP and time synchronization
+
+With networking configured, use `ntpdate -q pool.ntp.org` to query a server. Omit `-q` to step the guest clock. An IPv4 address also works. The client checks the replying address, port and echoed timestamp before accepting the time.
+
+Each open of `/net/udp/datagram` allocates a socket from the eight UDP slots shared with the existing `/net/udp/clone` interface. Closing the last descriptor releases the slot. Reads and writes use shared memory. A data record contains four IPv4 address bytes, a two-byte port, a two-byte payload length and up to 1,472 payload bytes, all integers in network byte order. The address is the destination on write and the sender on read. A one-byte read probes readiness without consuming data. A one-byte write toggles limited broadcast. Six-byte reads and writes query and bind the local address and port. Rivr polls the receive queue at 10 ms intervals. Fragmented datagrams and IPv6 are outside this adapter.
+
 ## Commands awaiting support
 
 | Commands | Work needed |
@@ -72,7 +79,7 @@ watch -c 3 uptime
 | `chroot`, `pivot_root`, `switch_root` | Add per-namespace root changes, root-relative path resolution and mount moves. Expose those operations and executable replacement to Rivr. |
 | `losetup`, `swapon` | Provide file-backed loop devices with attach, status and detach operations. For swap, add VM backing-store management, paging and an activation interface. |
 | `host` | Expose typed DNS queries and decoded records in the krnl network adapter, including reverse lookups and custom resolvers. |
-| `dhclient`, `ntpdate` | Implement the Rivr UDP calls over krnl networking with timeouts. DHCP also needs interface MAC lookup, client-port binding and broadcast. |
+| `dhclient` | Adapt interface MAC lookup to krnl and verify lease negotiation with the new UDP bind and broadcast support. |
 | `gatling` | Support nonblocking TCP listeners, accept and data I/O, readiness polling and local endpoint queries in the network adapter and server. |
 | `nice`, `nohup` | Wire PATH-based exec to `kExec`. Map priority changes to `kSetPrio` and hangup handling to `kSigAction`. |
 
@@ -110,6 +117,6 @@ The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl
 
 ## Guest checks
 
-Run `make -j8 ARCH=x86 test-rivr`. The [serial test](../scripts/test-rivr.py) exercises the original 47 additions and the 19 additional utilities. It checks exit codes and output, advances and quits both pagers, saves a file in `vi`, and repeats a checksum beyond the kernel's 64 shared-memory slots. It uses a QEMU snapshot of a dedicated test image.
+Run `make -j8 ARCH=x86 test-rivr`. The [serial test](../scripts/test-rivr.py) exercises the original 47 additions and the 20 additional utilities. It checks exit codes and output, advances and quits both pagers, saves a file in `vi`, and repeats a checksum beyond the kernel's 64 shared-memory slots. It uses a QEMU snapshot of a dedicated test image. That image includes `udptest` for loopback checks of datagram boundaries, sender addresses, binding and polling. With QEMU user networking the suite also runs a local NTP responder on the host loopback interface to check queries, timeouts, mismatched replies, socket reuse and guest clock updates.
 
 The same target supports `x86_64`, `aarch64`, `riscv64` and `ppc`. For x86_64, set `OVMF` to the local firmware path if needed, for example `make -j8 ARCH=x86_64 OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd test-rivr`.

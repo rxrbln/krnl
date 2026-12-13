@@ -5,9 +5,53 @@ import os
 import re
 import selectors
 import signal
+import socket
+import struct
+import threading
 import subprocess
 import sys
 import time
+
+
+def check_ntp(check):
+    # QEMU user networking maps 10.0.2.2 to the host loopback interface.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        server.settimeout(0.2)
+        done = threading.Event()
+
+        def respond():
+            stamp = struct.pack("!II", 1767323045 + 2208988800, 0x80000000)
+            index = 0
+            while not done.is_set():
+                try:
+                    packet, peer = server.recvfrom(1500)
+                except socket.timeout:
+                    continue
+                if len(packet) != 48 or packet[0] != 0x23:
+                    continue
+                index += 1
+                if index == 2:
+                    continue  # Deliberately miss the deadline.
+                origin = bytes(8) if index == 3 else packet[40:48]
+                reply = b"\x24\x02" + bytes(22) + origin + stamp + stamp
+                server.sendto(reply, peer)
+
+        worker = threading.Thread(target=respond)
+        worker.start()
+        try:
+            check(f"ntpdate -d -p {port} gateway", b"version 4", b"2026-01-02 03:04:05 UTC")
+            check(f"ntpdate -q -t 1 -p {port} 10.0.2.2", b"timed out", codes=(1,))
+            check(f"ntpdate -p {port} 10.0.2.2", b"reply does not match request", codes=(1,))
+            # More than eight queries require net-srv to recycle closed sockets.
+            for _ in range(9):
+                check(f"ntpdate -q -p {port} 10.0.2.2", rb"server 10\.0\.2\.2, stratum 2")
+            check(f"ntpdate -p {port} 10.0.2.2", b"step time server")
+            check("/ext2/bin/date +%F", b"2026-01-02")
+        finally:
+            done.set()
+            worker.join()
 
 
 def test_guest(command):
@@ -387,6 +431,9 @@ def test_guest(command):
             # Exhaust the 64 SHM slots if servers keep pages from exited clients.
             for _ in range(65):
                 check("cksum /ext2/etc/hello.txt", b"1474044972 27 ")
+            check("udptest", b"UDP loopback passed")
+            if any("user,id=net0" in arg for arg in guest.args):
+                check_ntp(check)
             print("Rivr utility checks passed in the guest")
         finally:
             if guest.poll() is None:

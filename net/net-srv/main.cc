@@ -152,6 +152,9 @@ struct OooSeg {
 
 struct NetConn {
     ConnState state;
+    bool datagram;
+    bool broadcast;
+    uint8_t local_ip[4];
     bool wire_tcp;
     bool is_v6;
     uint8_t wire_rx_flags;
@@ -351,6 +354,32 @@ inline void init_conn_tables(abi::IoRing& ring) {
 }
 uint16_t g_ephemeral_port = 40000u;
 uint32_t g_tcp_isn = 0x10000u;
+
+// /net/udp/datagram records contain IPv4, port and payload length in network
+// order. Keep whole records in the FIFO, including zero-length datagrams.
+constexpr size_t kUdpPayload = 1472;
+constexpr uint32_t kDatagram = 5;
+
+void enqueue_datagram(NetConn& c, const volatile uint8_t* ip, uint16_t port,
+                      const volatile uint8_t* data, size_t len) {
+    if (len > kUdpPayload || c.rx_len + 8 + len > sizeof(c.rx_buf)) return;
+    auto* dst = reinterpret_cast<uint8_t*>(c.rx_buf + c.rx_len);
+    for (size_t i = 0; i < 4; ++i) dst[i] = ip[i];
+    dst[4] = port >> 8;
+    dst[5] = port & 255;
+    dst[6] = len >> 8;
+    dst[7] = len & 255;
+    for (size_t i = 0; i < len; ++i) dst[8 + i] = data[i];
+    c.rx_len += 8 + len;
+}
+
+bool udp_port_used(uint16_t port, const NetConn* except = nullptr) {
+    for (size_t i = 0; i < g_max_conns; ++i) {
+        const NetConn& c = g_udp_conns[i];
+        if (&c != except && c.state != ConnState::kFree && c.src_port == port) return true;
+    }
+    return false;
+}
 
 struct NetStack {
     net::NicDev* nic = nullptr;
@@ -1538,7 +1567,7 @@ struct NetStack {
             const uint16_t src_port = static_cast<uint16_t>((f[34] << 8) | f[35]);
             const uint16_t dst_port = static_cast<uint16_t>((f[36] << 8) | f[37]);
             const uint16_t ulen = static_cast<uint16_t>((f[38] << 8) | f[39]);
-            if (ulen < 8u || 34u + ulen > flen) return;
+            if (ulen < 8u || 20u + ulen > ip_tot) return;
             const size_t plen = static_cast<size_t>(ulen - 8u);
             if (plen == 0) return;
 
@@ -1546,6 +1575,16 @@ struct NetStack {
                 NetConn& c = g_udp_conns[i];
                 if (c.state != ConnState::kEstablished && c.state != ConnState::kAllocated) continue;
                 if (c.is_v6 || c.src_port != dst_port) continue;
+                if (c.datagram) {
+                    if (c.local_ip[0] == 127 || (f[20] & 0x3f) || f[21]) continue;
+                    bool local = true;
+                    for (size_t j = 0; j < 4; ++j)
+                        if (f[30 + j] != my_ip[j]) local = false;
+                    const bool broadcast = (f[30] & f[31] & f[32] & f[33]) == 255;
+                    if (local || (broadcast && !c.local_ip[0]))
+                        enqueue_datagram(c, f + 26, src_port, f + 42, plen);
+                    return;
+                }
                 const bool has_remote = (c.dst_ip[0] | c.dst_ip[1] | c.dst_ip[2] | c.dst_ip[3]) != 0u;
                 if (has_remote) {
                     if (c.dst_ip[0] != f[26] || c.dst_ip[1] != f[27] ||
@@ -1563,6 +1602,82 @@ struct NetStack {
                 return;
             }
         }
+    }
+
+    // One byte sets SO_BROADCAST, six bytes bind, a record sends one packet.
+    int32_t write_datagram(abi::IoRing& ring, NetConn& c, const uint8_t* data, size_t n, bool online) {
+        if (n == 1) {
+            c.broadcast = data[0] != 0;
+            return 1;
+        }
+        if (n < 6) return abi::kErrInval;
+        const uint16_t port = (data[4] << 8) | data[5];
+        const bool loop = data[0] == 127;
+        bool local = true;
+        for (size_t i = 0; i < 4; ++i) if (data[i] != my_ip[i]) local = false;
+        if (n == 6) {
+            if (!local && !loop && (data[0] | data[1] | data[2] | data[3])) return abi::kErrInval;
+            if (port && udp_port_used(port, &c)) return abi::kErrExists;
+            if (port) c.src_port = port;
+            for (size_t i = 0; i < 4; ++i) c.local_ip[i] = data[i];
+            return 6;
+        }
+        if (!port || n < 8 || n > 8 + kUdpPayload ||
+            n - 8 != static_cast<size_t>((data[6] << 8) | data[7])) return abi::kErrInval;
+        if (loop || local) {
+            const uint8_t localhost[] = {127, 0, 0, 1};
+            if (c.local_ip[0] && (c.local_ip[0] == 127) != loop) return abi::kErrReset;
+            const auto* src = c.local_ip[0] ? c.local_ip : (loop ? localhost : my_ip);
+            for (size_t i = 0; i < g_max_conns; ++i) {
+                NetConn& peer = g_udp_conns[i];
+                if (!peer.datagram || peer.state == ConnState::kFree || peer.src_port != port) continue;
+                bool match = true;
+                if (peer.local_ip[0])
+                    for (size_t i = 0; i < 4; ++i) if (peer.local_ip[i] != data[i]) match = false;
+                if (match) enqueue_datagram(peer, src, c.src_port, data + 8, n - 8);
+            }
+        } else {
+            uint8_t mac[6]{};
+            if (!online || c.local_ip[0] == 127) return abi::kErrReset;
+            if ((data[0] & data[1] & data[2] & data[3]) == 255) {
+                if (!c.broadcast) return abi::kErrPerm;
+                for (auto& b : mac) b = 255;
+            } else if (!resolve_next_hop_mac(ring, data, mac)) {
+                return abi::kErrReset;
+            }
+            send_udp_frame(ring, mac, data, c.src_port, port, data + 8, n - 8);
+        }
+        return static_cast<int32_t>(n);
+    }
+
+    int32_t read_datagram(abi::IoRing& ring, NetConn& c, uint8_t* out, size_t cap, bool online) {
+        if (cap == 6) {
+            for (size_t i = 0; i < 4; ++i) out[i] = c.local_ip[i];
+            out[4] = c.src_port >> 8;
+            out[5] = c.src_port & 255;
+            return 6;
+        }
+        if (online && !c.rx_len) {
+            net::nic_mb();
+            const volatile uint8_t* f = nullptr;
+            uint32_t len = 0, tok = 0;
+            for (unsigned i = 0; i < 256 && rx_pop(&f, &len, &tok); ++i) {
+                demux_rx_frame(ring, f, len);
+                rx_repost(tok);
+            }
+        }
+        if (!c.rx_len) return 0;
+        if (cap == 1) { // Non-consuming readiness probe.
+            out[0] = 1;
+            return 1;
+        }
+        const auto* src = reinterpret_cast<const uint8_t*>(c.rx_buf);
+        const size_t n = 8u + (src[6] << 8) + src[7];
+        if (cap < n) return abi::kErrInval;
+        for (size_t i = 0; i < n; ++i) out[i] = src[i];
+        c.rx_len -= n;
+        for (size_t i = 0; i < c.rx_len; ++i) c.rx_buf[i] = c.rx_buf[n + i];
+        return static_cast<int32_t>(n);
     }
 
     void poll_udp(abi::IoRing& ring, NetConn& conn) {
@@ -2180,7 +2295,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
                     const char* sub = msg.data;
                     const size_t slen = (msg.len <= sizeof(msg.data)) ? msg.len : sizeof(msg.data);
-                    if (sub_eq(sub, slen, "clone")) {
+                    const bool datagram = is_udp && sub_eq(sub, slen, "datagram");
+                    if (datagram || sub_eq(sub, slen, "clone")) {
                         int32_t slot = -1;
                         for (size_t i = 0; i < g_max_conns; ++i) {
                             if (table[i].state == ConnState::kFree) {
@@ -2199,8 +2315,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             for (size_t k = 0; k < 4; ++k) table[slot].dst_ip[k] = 0;
                             for (size_t k = 0; k < 16; ++k) table[slot].dst_ip6[k] = 0;
                             table[slot].dst_port = 0;
-                            table[slot].src_port = g_ephemeral_port++;
-                            if (g_ephemeral_port > 60000u || g_ephemeral_port < 40000u) g_ephemeral_port = 40000u;
+                            table[slot].datagram = datagram;
+                            table[slot].broadcast = false;
+                            for (auto& b : table[slot].local_ip) b = 0;
+                            do {
+                                table[slot].src_port = g_ephemeral_port++;
+                                if (g_ephemeral_port > 60000u) g_ephemeral_port = 40000u;
+                            } while (is_udp && udp_port_used(table[slot].src_port, &table[slot]));
                             g_tcp_isn += 0x10001u;
                             table[slot].seq = g_tcp_isn;
                             table[slot].ack = 0;
@@ -2215,7 +2336,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             table[slot].rx_len = 0;
                             tcp_clear_ooo(table[slot]);
                             reply_status = static_cast<int32_t>(
-                                make_net_fid(is_udp, static_cast<uint32_t>(slot), 1));
+                                make_net_fid(is_udp, static_cast<uint32_t>(slot), datagram ? kDatagram : 1));
                         }
                     } else if (slen >= 5 && sub[0] >= '0' && sub[0] <= '9') {
                         uint32_t id = 0;
@@ -2238,6 +2359,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     } else {
                         reply_status = abi::kErrNoEnt;
+                    }
+                } else if (is_udp && (msg.fid & 0xFu) == kDatagram) {
+                    const uint32_t id = (msg.fid >> 8) & 0xFFu;
+                    if (id >= g_max_conns || !table[id].datagram) {
+                        reply_status = abi::kErrBadFd;
+                    } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+                        table[id].state = ConnState::kFree;
+                        table[id].datagram = false;
+                    } else {
+                        auto* page = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+                        if (!page) reply_status = abi::kErrInval;
+                        else {
+                            auto* buf = reinterpret_cast<uint8_t*>(page + msg.shm_offset);
+                            if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite))
+                                reply_status = dev.write_datagram(ring, table[id], buf, msg.len, ok);
+                            else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead))
+                                reply_status = dev.read_datagram(ring, table[id], buf, msg.len, ok);
+                            else reply_status = abi::kErrInval;
+                        }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFFu;

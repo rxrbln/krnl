@@ -91,12 +91,13 @@ inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
 
 // Single-request servers only need one client page at a time. Holding a
 // mapping per client pins every short-lived command's SHM object indefinitely.
+template <uintptr_t Offset = 0x120000>
 inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
     if (!id || offset > 4096 || len > 4096 - offset) return nullptr;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    constexpr uintptr_t va = 0x0000001000120000ULL;
+    constexpr uintptr_t va = 0x0000001000000000ULL + Offset;
 #else
-    constexpr uintptr_t va = 0x10120000U;
+    constexpr uintptr_t va = 0x10000000U + Offset;
 #endif
     static uint32_t mapped_id = 0;
     if (id != mapped_id) {

@@ -284,12 +284,16 @@ endif
 RIVR_TOOLS := \
 	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut date dd df \
 	diff diffstat dirname du echo ed expand expr false file find fmt fold free grep gzip head \
-	hexdump hostname install join jq kill less ln ls make mkdir mkswap mktemp more mount mv nc \
+	hexdump hostname install join jq kill less ln ls make mkdir mkswap mktemp more mount mv nc ntpdate \
 	paste patch pgrep pkill printenv printf ps pwd readelf readlink realpath reset rev rm \
 	rmdir rsync rurl scp sed seq sh shasum shred shuf sleep sort split ssh sshd stat strings \
 	strip sync tac tail tar tee telnet test time timeout top touch tr tree true truncate tsort \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
 KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
+RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
+ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
+KRNL_RIVR_TOOLS += udptest
+endif
 EXT2_CXX_TOOLS := dmesg env fetch httpd ifconfig lspci sensors i2cdetect i2cget i2cset i2cdump
 
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
@@ -680,7 +684,6 @@ $(USER_DIR)/.interactive_mode: FORCE
 ifneq ($(ARCH),mips64)
 .PHONY: test-rivr
 comma := ,
-RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
 test-rivr:
 	$(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) $(TARGET) $(RIVR_TEST_DISK)
 	+python3 scripts/test-rivr.py $(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) \
