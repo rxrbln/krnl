@@ -35,6 +35,8 @@ volatile uint32_t g_smp_sched_ready = 0;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 volatile uint32_t g_earliest_wake_tick = 0;
+// Runnable tasks, sampled every five seconds in units of 1/2048 task.
+uint32_t g_load_avg[3]{};
 uint64_t g_rtc_base_secs = 0;
 
 inline void note_timer_deadline(uint64_t tick) {
@@ -307,6 +309,7 @@ enum class FdKind : uint8_t {
     kProcCpuinfo = 28,// Virtual /proc/cpuinfo (arch, platform, CPUs, page_size, acpi)
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
     kProcRtc     = 30,// Virtual /proc/rtc (read/write Unix epoch wall-clock seconds)
+    kProcLoadAvg = 32, // /proc/loadavg, one-, five- and fifteen-minute averages
     kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
     kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
     kDevDt       = 33,// Virtual /dev/dt (Flattened Device Tree node listing)
@@ -1879,6 +1882,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/zero")) {
         return alloc_fd(t, FdKind::kDevZero, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/loadavg")) {
+        return alloc_fd(t, FdKind::kProcLoadAvg, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/proc/uptime")) {
         return alloc_fd(t, FdKind::kProcUptime, 0, sqe.op_flags);
     }
@@ -2217,7 +2223,7 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
 }
 
 int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kWrite)) {
+    if (t->pending_ipc_done && t->pending_ipc_op == sqe.opcode) {
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         if (t->pending_ipc_status < 0) return t->pending_ipc_status;
@@ -2231,6 +2237,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if ((fd.flags & abi::kOpenWrite) == 0) {
         return abi::kErrPerm;
     }
+    const bool resize = sqe.opcode == static_cast<uint8_t>(abi::OpCode::kFtruncate);
+    if (resize && (fd.kind != FdKind::kService || sqe.offset > 0x0FFFFFFFu ||
+                   sqe.len != 0 || (sqe.flags & abi::kSqeFlagShm))) return abi::kErrInval;
     if (fd.kind == FdKind::kDevNull || fd.kind == FdKind::kDevZero) {
         return static_cast<int32_t>(sqe.len);
     }
@@ -2457,8 +2466,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.client_id = t->id;
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
-    msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
-    msg.file_offset = sqe.aux[1];
+    if (resize && (!svc.is_prefix || svc.remote_cpu != 0)) return abi::kErrNotImpl;
+    msg.op = sqe.opcode;
+    msg.file_offset = resize ? sqe.offset : sqe.aux[1];
     msg.fid = fd.server_fid;
 
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -2526,7 +2536,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         ++svc.tail;
         wake_service_waiters(fd.service_idx);
     }
-    if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
+    if (resize || (sqe.flags & abi::kSqeFlagWaitReply) != 0) {
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
@@ -2536,7 +2546,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         note_timer_deadline(t->blocked_deadline_ticks);
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
-        t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
+        t->pending_ipc_op = sqe.opcode;
         *should_resched = true;
         return abi::kErrAgain;
     }
@@ -2818,6 +2828,16 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             done += c;
         }
         return static_cast<int32_t>(rem);
+    }
+    if (fd.kind == FdKind::kProcLoadAvg) {
+        kern::String out;
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint32_t hundredths = (g_load_avg[i] * 100 + 1024) / 2048;
+            if (i) out += " ";
+            out.fmt("%u.%02u", hundredths / 100, hundredths % 100);
+        }
+        out += "\n";
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcUptime) {
         const uint64_t ms = g_timer_ticks * 10ULL;
@@ -3238,7 +3258,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline rtc";
+            out += "ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline rtc loadavg";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -5706,10 +5726,14 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrAgain;
         }
         const int32_t code = static_cast<int32_t>(child->exit_code);
+        if ((sqe.op_flags & abi::kWaitCpuTicks) &&
+            !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &child->cpu_ticks, sizeof(child->cpu_ticks))) {
+            return abi::kErrPerm;
+        }
         reap_task(*child);
         return code;
     }
-    if ((sqe.op_flags & 1u) != 0u) {
+    if ((sqe.op_flags & abi::kWaitNoHang) != 0u) {
         return abi::kErrAgain; // Non-blocking WNOHANG poll
     }
     t->state = TaskState::kBlocked;
@@ -6981,6 +7005,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const auto& svc = g_services[fd.service_idx];
             return svc.active && str_eq(svc.path, svc.path_len, "/dev/cons") ? 1 : 0;
         }
+        case abi::OpCode::kFtruncate:
         case abi::OpCode::kWrite:
             return handle_write(t, sqe, should_resched);
         case abi::OpCode::kClose:
@@ -7734,16 +7759,22 @@ void on_timer_tick() {
     const bool is_boot_cpu = (cpu == g_boot->boot_cpu_id);
     uint64_t now_tick = 0;
     bool timer_due = false;
+    bool sample_load = false;
     if (is_boot_cpu) {
         now_tick = g_timer_ticks + 1;
         g_timer_ticks = now_tick;
+        static uint32_t sample_ticks = 0;
+        if (++sample_ticks == 500) {
+            sample_ticks = 0;
+            sample_load = true;
+        }
         const uint32_t earliest = __atomic_load_n(&g_earliest_wake_tick, __ATOMIC_ACQUIRE);
         timer_due = (earliest != 0u) && (static_cast<uint32_t>(now_tick) >= earliest);
     }
 
     const bool idle = (__atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u);
     const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
-    bool fast_ok = !timer_due;
+    bool fast_ok = !timer_due && !sample_load;
     if (!idle && cur_idx < kMaxTasks) {
         __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
         uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);
@@ -7830,6 +7861,17 @@ void on_timer_tick() {
             }
         }
         __atomic_store_n(&g_earliest_wake_tick, next_earliest, __ATOMIC_RELEASE);
+    }
+    if (sample_load) {
+        uint32_t active = 0;
+        for (size_t i = 0; i < g_task_count; ++i) {
+            if (g_tasks[i].state == TaskState::kRunnable) ++active;
+        }
+        // exp(-5 / period_seconds) in Q11 fixed point.
+        constexpr uint32_t decay[] = {1884, 2014, 2037};
+        for (unsigned i = 0; i < 3; ++i) {
+            g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
+        }
     }
     // The interrupted scheduler idle loop will rescan the run queue after this IRQ.
     if (idle) return;

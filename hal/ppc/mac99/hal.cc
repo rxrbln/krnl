@@ -553,6 +553,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
     };
 

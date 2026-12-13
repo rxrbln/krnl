@@ -282,12 +282,13 @@ EXT2_DRV_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf)
 endif
 
 RIVR_TOOLS := \
-	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut \
-	date dd df diff diffstat dirname du echo ed expand expr false file find fmt fold \
-	free grep gzip head hexdump install join kill less ln ls mkdir mktemp more mount mv nc paste \
-	patch printenv printf ps pwd readelf readlink realpath reset rev rm rmdir rurl scp sed \
-	seq sh shasum sleep sort split ssh sshd stat strings sync tac tail tar tee telnet \
-	test top touch tr tree true tsort umount uname unexpand uniq unzip vi wc xargs xxd yes
+	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut date dd df \
+	diff diffstat dirname du echo ed expand expr false file find fmt fold free grep gzip head \
+	hexdump hostname install join jq kill less ln ls make mkdir mkswap mktemp more mount mv nc \
+	paste patch pgrep pkill printenv printf ps pwd readelf readlink realpath reset rev rm \
+	rmdir rsync rurl scp sed seq sh shasum shred shuf sleep sort split ssh sshd stat strings \
+	strip sync tac tail tar tee telnet test time timeout top touch tr tree true truncate tsort \
+	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
 KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
 EXT2_CXX_TOOLS := dmesg env fetch httpd ifconfig lspci sensors i2cdetect i2cget i2cset i2cdump
 

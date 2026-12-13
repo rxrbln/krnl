@@ -1,6 +1,6 @@
 # Rivr utilities on krnl
 
-The disk image includes `less`, `more` and `reset` in `/ext2/bin`.
+The standard disk image builds 113 commands from the pinned Rivr `tests/tools` directory. A krnl-specific Rivr implementation supplies `nslookup`, bringing coverage to 114 of 128 command names in `/ext2/bin`. The [Makefile](../Makefile) lists the shared commands in `RIVR_TOOLS` and the krnl-specific programs in `KRNL_RIVR_TOOLS`.
 
 ## Build and run
 
@@ -25,8 +25,6 @@ At the end of a line, press Tab repeatedly to cycle through matching commands or
 
 In the serial editor, press `i` to insert text, then Esc and `:wq` followed by Enter to save and quit.
 
-A final `more` or `less` reads the pipeline on standard input and keys from `/dev/cons`. The shell lets the pager draw directly on the console. Redirected pagers and pagers in the middle of a pipeline pass the data through without waiting for keys. Try `mount |more` or `seq 1 60 | less`. Press Space to advance and `q` to quit.
-
 ### Scratch files
 
 Use `$TMPDIR` (`/ext2/tmp`) for scratch files. It lives on the disk image, so files can survive a reboot. Remove them when you're done.
@@ -39,7 +37,46 @@ rm "$TMPDIR/afile"
 
 The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O and recovery tests. Creating other files under `/tmp` fails. The shell prints the destination and an error if output redirection fails. Run `echo $?` immediately afterwards to see the exit status.
 
-## The 47 additions
+## Additional utilities
+
+| Commands | Supported use and limits |
+| --- | --- |
+| `less`, `more`, `reset` | Page through a named file or piped output on the serial console with Space and quit with `q`. Use `reset` to restore terminal settings. |
+| `hostname`, `pgrep`, `pkill` | Read the fixed host name and match or signal tasks by their names in `/proc/ps`. Changing the host name needs a setter. Disk programs can appear as `elf-exec`. The runtime supplies placeholder UID and start time values and lacks full command lines. |
+| `jq`, `shuf`, `make` | Filter JSON, shuffle input and run makefile recipes through the krnl shell. |
+| `rsync`, `shred`, `strip`, `zip` | Copy local files, overwrite file contents, strip ELF files and create ZIP archives. The runtime cannot preserve arbitrary timestamps with `rsync -t`. |
+| `mkswap` | Write a swap header to a file. Activating swap requires VM support. |
+| `truncate` | Resize regular files on ext2 and KPFS. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. Partial shrink of ext4 extents is unsupported. |
+| `uptime` | Read uptime and one-, five- and fifteen-minute runnable task averages. The kernel samples every five seconds. |
+| `time`, `timeout` | Measure elapsed time and combined child CPU time, or signal a command after a deadline. The scheduler counts 10 ms ticks and has no user/system split. |
+| `watch` | Run a command repeatedly using the krnl shell. Its output is buffered per iteration. |
+
+A final `more` or `less` reads the pipeline on standard input and keys from `/dev/cons`. The shell lets the pager draw directly on the console. Redirected pagers and pagers in the middle of a pipeline pass the data through without waiting for keys.
+
+```sh
+ls -lh /ext2/bin | less
+mount |more
+seq 1 100 | more | wc -l
+truncate -s 17K /ext2/tmp/sample
+time -p sleep 1
+timeout 1 sleep 5
+watch -c 3 uptime
+```
+
+## Commands awaiting support
+
+| Commands | Work needed |
+| --- | --- |
+| `chgrp`, `chown` | Implement permission checks, persist UID and GID in the filesystem servers and return them from stat. Replace Rivr's no-op ownership calls, including the no-follow variant. |
+| `mknod` | Support special inode types and device numbers in the filesystem and route opens to the correct service. Implement the runtime call. |
+| `chroot`, `pivot_root`, `switch_root` | Add per-namespace root changes, root-relative path resolution and mount moves. Expose those operations and executable replacement to Rivr. |
+| `losetup`, `swapon` | Provide file-backed loop devices with attach, status and detach operations. For swap, add VM backing-store management, paging and an activation interface. |
+| `host` | Expose typed DNS queries and decoded records in the krnl network adapter, including reverse lookups and custom resolvers. |
+| `dhclient`, `ntpdate` | Implement the Rivr UDP calls over krnl networking with timeouts. DHCP also needs interface MAC lookup, client-port binding and broadcast. |
+| `gatling` | Support nonblocking TCP listeners, accept and data I/O, readiness polling and local endpoint queries in the network adapter and server. |
+| `nice`, `nohup` | Wire PATH-based exec to `kExec`. Map priority changes to `kSetPrio` and hangup handling to `kSigAction`. |
+
+## The original 47 additions
 
 | Group | Commands |
 | --- | --- |
@@ -50,7 +87,7 @@ The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O an
 
 ## What needed extra krnl support
 
-The [Makefile](../Makefile) builds every command from the pinned Rivr submodule's `tests/tools` using the same `--target <isa>-krnl -Os` rule. The applications use Rivr's krnl standard library and its native SQE/CQE ring calls.
+The shared commands use the same `--target <isa>-krnl -Os` rule. The applications use Rivr's krnl standard library and its native SQE/CQE ring calls.
 
 | Commands or use case | Support added in krnl |
 | --- | --- |
@@ -73,6 +110,6 @@ The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl
 
 ## Guest checks
 
-Run `make -j8 ARCH=x86 test-rivr`. The [serial test](../scripts/test-rivr.py) runs all 47 additions, checks exit codes and output, saves a file in `vi`, and repeats a checksum beyond the kernel's 64 shared-memory slots. It uses a QEMU snapshot of a dedicated test image. It covers representative operations for each command, not every option.
+Run `make -j8 ARCH=x86 test-rivr`. The [serial test](../scripts/test-rivr.py) exercises the original 47 additions and the 19 additional utilities. It checks exit codes and output, advances and quits both pagers, saves a file in `vi`, and repeats a checksum beyond the kernel's 64 shared-memory slots. It uses a QEMU snapshot of a dedicated test image.
 
 The same target supports `x86_64`, `aarch64`, `riscv64` and `ppc`. For x86_64, set `OVMF` to the local firmware path if needed, for example `make -j8 ARCH=x86_64 OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd test-rivr`.

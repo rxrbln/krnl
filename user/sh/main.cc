@@ -4375,7 +4375,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const char* name = words.words[0];
         for (const char* p = name; *p; ++p) if (*p == '/') name = p + 1;
         // Interactive viewers must draw their prompt before reading a key.
-        const bool viewer = cmd_eq(name, "less") || cmd_eq(name, "more");
+        const bool viewer = cmd_eq(name, "less") || cmd_eq(name, "more") || cmd_eq(name, "watch");
         direct_console = last && outfile < 0 && !g_pipe_stdout && (!pipeline || viewer);
         const bool capture = !last || outfile >= 0 || (pipeline && !direct_console && !g_pipe_stdout);
         int32_t pair[2] = {-1, -1};
@@ -4455,6 +4455,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     if (sh_find_operator(raw, "|")) {
         g_last_status = sh_run_pipeline(ring, cons_fd, shm_id, shm_buf, raw, true);
         return;
+    }
+
+    const char* ls_path = nullptr;
+    if (starts_with(cmd, "ls ") || starts_with(cmd, "ls\t")) {
+        ls_path = cmd + 3;
+        while (*ls_path == ' ' || *ls_path == '\t') ++ls_path;
     }
 
     if (cmd_eq(cmd, "help")) {
@@ -4575,8 +4581,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/mounts");
     } else if (cmd_eq(cmd, "ls /fs") || cmd_eq(cmd, "ls /fs/")) {
         g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
-    } else if (starts_with(cmd, "ls ") && cmd[3] != '\0') {
-        g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
+    } else if (ls_path && *ls_path != '\0' && *ls_path != '-') {
+        g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, ls_path);
     } else if (starts_with(cmd, "cp ") && cmd[3] != '\0') {
         uint32_t copied = 0;
         const bool ok = sh_copy_file(ring, shm_id, shm_buf, raw, copied);
@@ -4883,8 +4889,6 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                                                              reinterpret_cast<uintptr_t>(mnt),
                                                              static_cast<uint32_t>(ml), 0, 163));
         sh_print(ring, cons_fd, shm_id, shm_buf, (r == abi::kErrOk) ? "[sh] umount OK\n" : "[sh] umount FAIL\n");
-    } else if (cmd_eq(cmd, "ls -l") || cmd_eq(cmd, "ls -l /fs")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/lsl");
     } else if (starts_with(cmd, "chmod ") || starts_with(cmd, "stat ")) {
         char resp[128]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, cmd, resp, sizeof(resp));

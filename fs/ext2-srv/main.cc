@@ -715,84 +715,74 @@ struct Ext2Fs {
         return write_block(t3_blk, t3buf);
     }
 
-    void free_inode_blocks(uint8_t raw[128]) {
+    // Drop the suffix of an ext2 block tree, including empty indirect blocks.
+    // Each recursion level owns a separate buffer on the single-threaded server.
+    bool trim_tree(uint8_t* entry, unsigned depth, uint32_t keep, uint32_t& released) {
+        const uint32_t blk = rd_le32(entry);
+        if (blk == 0) return true;
+        if (depth != 0) {
+            static uint8_t buffers[3][4096];
+            uint8_t* table = buffers[depth - 1];
+            if (!read_block(blk, table)) return false;
+            const uint32_t count = block_size / 4;
+            const uint32_t span = depth == 1 ? 1 : (depth == 2 ? count : count * count);
+            bool any = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                uint8_t* child = table + i * 4;
+                if (keep < span && !trim_tree(child, depth - 1, keep, released)) return false;
+                if (rd_le32(child)) any = true;
+                keep = keep > span ? keep - span : 0;
+            }
+            if (any) return write_block(blk, table);
+        }
+        free_block(blk);
+        wr_le32(entry, 0);
+        ++released;
+        return true;
+    }
+
+    bool resize_inode(uint8_t raw[128], uint32_t size) {
+        const uint32_t old_size = rd_le32(raw + 4);
         if ((rd_le32(raw + 32) & kExt4ExtentsFl) != 0 &&
             rd_le16(raw + 40) == kExt4ExtentMagic) {
-            ext4_free_node(raw + 40, 0);
-            ext4_init_inode_extents(raw);
-            wr_le32(raw + 4, 0);
-            wr_le32(raw + 28, 0);
-            return;
-        }
-        const uint32_t ppb = block_size / 4;
-        for (uint32_t b = 0; b < 12; ++b) {
-            const uint32_t p = rd_le32(raw + 40 + b * 4);
-            if (p != 0) free_block(p);
-            wr_le32(raw + 40 + b * 4, 0);
-        }
-        const uint32_t ind = rd_le32(raw + 40 + 12 * 4);
-        if (ind != 0) {
-            static uint8_t ibuf[4096];
-            if (read_block(ind, ibuf)) {
-                for (uint32_t k = 0; k < ppb; ++k) {
-                    const uint32_t p = rd_le32(ibuf + k * 4);
-                    if (p != 0) free_block(p);
-                }
+            if (size != 0 && size < old_size) return false;
+            if (size == 0) {
+                ext4_free_node(raw + 40, 0);
+                ext4_init_inode_extents(raw);
+                wr_le32(raw + 28, 0);
             }
-            free_block(ind);
-            wr_le32(raw + 40 + 12 * 4, 0);
-        }
-        const uint32_t dind = rd_le32(raw + 40 + 13 * 4);
-        if (dind != 0) {
-            static uint8_t d1buf[4096];
-            static uint8_t d2buf[4096];
-            if (read_block(dind, d1buf)) {
-                for (uint32_t k1 = 0; k1 < ppb; ++k1) {
-                    const uint32_t l2 = rd_le32(d1buf + k1 * 4);
-                    if (l2 != 0) {
-                        if (read_block(l2, d2buf)) {
-                            for (uint32_t k2 = 0; k2 < ppb; ++k2) {
-                                const uint32_t p = rd_le32(d2buf + k2 * 4);
-                                if (p != 0) free_block(p);
-                            }
-                        }
-                        free_block(l2);
-                    }
-                }
+        } else if (size < old_size || size == 0) {
+            uint32_t keep = (size + block_size - 1) / block_size;
+            uint32_t released = 0;
+            uint32_t span = 1;
+            for (unsigned i = 0; i < 15; ++i) {
+                const unsigned depth = i < 12 ? 0 : i - 11;
+                if (depth) span *= block_size / 4;
+                if (keep < span && !trim_tree(raw + 40 + 4 * i, depth, keep, released))
+                    return false;
+                keep = keep > span ? keep - span : 0;
             }
-            free_block(dind);
-            wr_le32(raw + 40 + 13 * 4, 0);
+            const uint32_t sectors = rd_le32(raw + 28);
+            const uint32_t freed = released * sec_per_blk;
+            wr_le32(raw + 28, sectors > freed ? sectors - freed : 0);
         }
-        const uint32_t tind = rd_le32(raw + 40 + 14 * 4);
-        if (tind != 0) {
-            static uint8_t t1buf[4096], t2buf[4096], t3buf[4096];
-            if (read_block(tind, t1buf)) {
-                for (uint32_t k1 = 0; k1 < ppb; ++k1) {
-                    const uint32_t t2 = rd_le32(t1buf + k1 * 4);
-                    if (t2 != 0) {
-                        if (read_block(t2, t2buf)) {
-                            for (uint32_t k2 = 0; k2 < ppb; ++k2) {
-                                const uint32_t t3 = rd_le32(t2buf + k2 * 4);
-                                if (t3 != 0) {
-                                    if (read_block(t3, t3buf)) {
-                                        for (uint32_t k3 = 0; k3 < ppb; ++k3) {
-                                            const uint32_t p = rd_le32(t3buf + k3 * 4);
-                                            if (p != 0) free_block(p);
-                                        }
-                                    }
-                                    free_block(t3);
-                                }
-                            }
-                        }
-                        free_block(t2);
-                    }
-                }
+        // Holes already read as zero. Clear the retained partial block as well.
+        const uint32_t end = size < old_size ? size : old_size;
+        if (size != old_size && end % block_size) {
+            const uint32_t phys = get_inode_block(raw, end / block_size);
+            if (phys) {
+                static uint8_t tail[4096];
+                if (!read_block(phys, tail)) return false;
+                for (uint32_t i = end % block_size; i < block_size; ++i) tail[i] = 0;
+                if (!write_block(phys, tail)) return false;
             }
-            free_block(tind);
-            wr_le32(raw + 40 + 14 * 4, 0);
         }
-        wr_le32(raw + 4, 0);
-        wr_le32(raw + 28, 0);
+        wr_le32(raw + 4, size);
+        return true;
+    }
+
+    void free_inode_blocks(uint8_t raw[128]) {
+        resize_inode(raw, 0);
     }
 
     // A symlink target may live in a recursive lookup's temporary buffer.
@@ -1582,6 +1572,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (dst && copied < msg.len) dst[msg.shm_offset + copied] = '\0';
                         reply_status = static_cast<int32_t>(copied);
                     }
+                }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
+            const uint32_t fid = msg.fid;
+            uint8_t raw[128];
+            if (!fid || fid > kMaxFids || !g_fids[fid - 1].used || !g_fids[fid - 1].writable) {
+                reply_status = abi::kErrBadFd;
+            } else {
+                const uint32_t ino = g_fids[fid - 1].ino;
+                if (!fs.read_inode(ino, raw) || (rd_le16(raw) & 0xF000u) != 0x8000u) {
+                    reply_status = abi::kErrInval;
+                } else if (!fs.resize_inode(raw, msg.file_offset)) {
+                    reply_status = abi::kErrNotImpl;
+                } else {
+                    const uint32_t now = read_rtc_epoch(ring);
+                    wr_le32(raw + 12, now);
+                    wr_le32(raw + 16, now);
+                    if (!fs.write_inode(ino, raw)) reply_status = abi::kErrReset;
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {

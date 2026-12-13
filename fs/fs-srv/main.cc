@@ -542,6 +542,50 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         return ptrs[idx];
     };
 
+    auto resize_file = [&](uint32_t ino, uint32_t size) -> int32_t {
+        if (ino >= kMaxInodes || inodes[ino].kind != 1 || size > kMaxFileBlocks * 512)
+            return abi::kErrInval;
+        auto& file = inodes[ino];
+        if (size < file.size) {
+            const size_t keep = (size + 511) / 512;
+            if (size % 512) {
+                bool unused = false;
+                const uint16_t tail = get_file_sector(ino, size / 512, false, &unused);
+                if (tail) {
+                    cached_read_sector(tail, sec_scratch);
+                    for (size_t i = size % 512; i < 512; ++i) sec_scratch[i] = 0;
+                    cached_write_sector(tail, sec_scratch);
+                }
+            }
+            for (size_t i = keep; i < kDirectBlocks; ++i) {
+                if (file.sectors[i]) free_sector(file.sectors[i]);
+                file.sectors[i] = 0;
+            }
+            if (file.indirect) {
+                cached_read_sector(file.indirect, ind_scratch);
+                auto* ptrs = reinterpret_cast<uint16_t*>(ind_scratch);
+                bool any = false;
+                for (size_t i = 0; i < kIndirectEntries; ++i) {
+                    if (ptrs[i] && i + kDirectBlocks >= keep) {
+                        free_sector(ptrs[i]);
+                        ptrs[i] = 0;
+                    }
+                    if (ptrs[i]) any = true;
+                }
+                if (any) cached_write_sector(file.indirect, ind_scratch);
+                else {
+                    free_sector(file.indirect);
+                    file.indirect = 0;
+                }
+            }
+        }
+        file.size = size;
+        file.mtime = now_ticks();
+        flush_inode(ino);
+        flush_super();
+        return abi::kErrOk;
+    };
+
     abi::IpcMsg msg;
     bool has_reply = false;
     uint32_t reply_req_id = 0;
@@ -584,7 +628,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         ino = resolve_symlink(ino);
                     }
                     const bool existed = ino >= 0;
-                    if (ino < 0 && ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
+                    if (ino < 0 && !(msg.file_offset & abi::kOpenExisting) &&
+                        ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
                         if (parent_dir_ok(msg.data)) {
                             for (size_t i = 0; i < kMaxInodes; ++i) {
                                 if (!inodes[i].used) {
@@ -750,6 +795,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = abi::kErrOk;
                     }
                     }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
+                    reply_code = msg.fid && msg.fid < kMaxOpenFids && fids[msg.fid].used
+                        ? resize_file(fids[msg.fid].inode_idx, msg.file_offset) : abi::kErrBadFd;
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids) {
                         fids[msg.fid].used = false;
