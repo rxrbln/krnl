@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "libc/math.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
@@ -231,6 +232,20 @@ extern "C" int main(void) {
         rf_ok = (rn == 8 && rnz && wn == 8 && sn >= 8 && strcmp(sbuf, "batch-io") == 0 &&
                  dirfd_ok && big_ok && miss == -1);
     }
+
+    // Exercise the shader math runtime on the 7400, including a value just
+    // above the halfway point between two floats. Avoid constant folding.
+#if defined(__powerpc__) && !defined(__powerpc64__)
+    volatile int64_t negative = -4294967297LL;
+    volatile uint64_t midpoint = (1ULL << 63) + (1ULL << 39);
+    volatile double fraction = -4294967297.75;
+    if (static_cast<double>(negative) != -4294967297.0 ||
+        static_cast<float>(negative) != -0x1p32f ||
+        static_cast<float>(midpoint) != 0x1p63f ||
+        static_cast<float>(midpoint + 1) != 0x1.000002p63f ||
+        static_cast<int64_t>(fraction) != -4294967297LL) return 2;
+#endif
+    if (sqrtf(0.25f) != 0.5f) return 3;
 
     return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok) ? 0 : 1;
 }

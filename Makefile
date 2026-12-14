@@ -427,6 +427,15 @@ LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
 	$(USER_DIR)/libusr_alloc.o
 
+ifeq ($(ARCH),ppc)
+LIBUSR_OBJS += $(USER_DIR)/libusr_ppc_float.o
+$(LIBC_LIB): $(USER_DIR)/libusr_ppc_float.o
+
+$(USER_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
+
 $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
@@ -775,7 +784,7 @@ else
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
-$(USER_DIR)/libctest.elf: user/libctest/main.cc $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: user/libctest/main.cc include/libc/math.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
@@ -1128,6 +1137,18 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_virgl.o \
 	$(USER_DIR)/fb_bochs.o
+
+# Keep the complete software renderer and PCI drivers within the smaller
+# mac99 and SGI IP32 address spaces.
+ifneq ($(filter ppc mips64,$(ARCH)),)
+$(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -Oz
+$(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(USER_DIR)/gpu-srv.elf: Makefile
+endif
+
+ifeq ($(ARCH),ppc)
+# The 7400 lowers the shader square root to a call to sqrtf.
+GPU_CORE_OBJS += $(USER_DIR)/libc_math.o
+endif
 
 $(USER_DIR)/gpu_ir_opt.o: gpu/core/ir/opt.cc gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h
 	@mkdir -p $(dir $@)

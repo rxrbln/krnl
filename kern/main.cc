@@ -7785,7 +7785,8 @@ void on_timer_tick() {
 
     const bool idle = (__atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u);
     const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
-    bool fast_ok = !timer_due;
+    constexpr bool ready_mask_lock_free = __atomic_always_lock_free(sizeof(g_ready_services), nullptr);
+    bool fast_ok = ready_mask_lock_free && !timer_due;
     if (!idle && cur_idx < kMaxTasks) {
         __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
         uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);
@@ -7799,9 +7800,11 @@ void on_timer_tick() {
                 __atomic_load_n(&g_tasks[cur_idx].pending_sig_mask, __ATOMIC_ACQUIRE) != 0u ||
                 static_cast<TaskState>(__atomic_load_n(
                     reinterpret_cast<const uint8_t*>(&g_tasks[cur_idx].state), __ATOMIC_ACQUIRE)) != TaskState::kRunnable ||
-                __atomic_load_n(&g_tasks[cur_idx].stopped, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&g_ready_services, __ATOMIC_ACQUIRE) != 0u) {
+                __atomic_load_n(&g_tasks[cur_idx].stopped, __ATOMIC_ACQUIRE)) {
                 fast_ok = false;
+            }
+            if constexpr (ready_mask_lock_free) {
+                if (__atomic_load_n(&g_ready_services, __ATOMIC_ACQUIRE) != 0u) fast_ok = false;
             }
         }
     } else if (!idle) {

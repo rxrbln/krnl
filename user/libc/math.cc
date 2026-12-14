@@ -71,8 +71,8 @@ double sqrt(double x) {
     if (x < 0.0) return NAN;
     if (x == 0.0 || !isfinite(x)) return x;
     uint64_t u = dbl_to_u64(x);
-    // Initial guess via exponent halving
-    u = ((u - (1023ULL << 52)) >> 1) + (1023ULL << 52);
+    // Add the bias before halving so inputs below one keep a positive seed.
+    u = (u + (1023ULL << 52)) >> 1;
     double r = u64_to_dbl(u);
     for (int i = 0; i < 6; ++i) r = 0.5 * (r + x / r);
     return r;
@@ -227,7 +227,15 @@ float asinf(float x)          { return static_cast<float>(asin(x)); }
 float acosf(float x)          { return static_cast<float>(acos(x)); }
 float atanf(float x)          { return static_cast<float>(atan(x)); }
 float atan2f(float y, float x){ return static_cast<float>(atan2(y, x)); }
-float sqrtf(float x)          { return static_cast<float>(sqrt(x)); }
+float sqrtf(float x) {
+#if defined(__mips__)
+    float result;
+    asm("sqrt.s %0, %1" : "=f"(result) : "f"(x));
+    return result;
+#else
+    return static_cast<float>(sqrt(x));
+#endif
+}
 float fabsf(float x)          { return static_cast<float>(fabs(x)); }
 float floorf(float x)         { return static_cast<float>(floor(x)); }
 float ceilf(float x)          { return static_cast<float>(ceil(x)); }
