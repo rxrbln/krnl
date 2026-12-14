@@ -16,24 +16,37 @@ if [[ ${1:-} == --intel-pci ]]; then
 fi
 
 test_arch() {
-    local arch=$1 cpus=${2:-2}
+    local arch=$1 cpus=${2:-2} el2=${3:-off} run_status=0
     local smp_pattern='\[smp\] online_cpus=2 mask=0x3 ipi_all=OK'
-    if [[ $cpus == 4 ]]; then
+    if [[ $cpus == 3 ]]; then
+        smp_pattern='\[smp\] online_cpus=3 mask=0x7 ipi_all=OK'
+    elif [[ $cpus == 4 ]]; then
         smp_pattern='\[smp\] online_cpus=4 mask=0xf ipi_all=OK'
     fi
     rm -f build/test-disk.img
-    echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
+    echo "=== Testing ARCH=${arch}${2:+ -smp $cpus}${3:+ EL2=$el2} ==="
     if [[ "${arch}" == "mips64" ]]; then
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
         out="$(timeout 25 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
-        out="$(timeout 15 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
+        out="$(timeout 15 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" VIRT_EL2="$el2" \
+            DISK_IMG=build/test-disk.img run < /dev/null 2>&1)" || run_status=$?
+        # The final kernel message precedes PSCI SYSTEM_OFF. Require actual poweroff.
+        if [[ $arch == aarch64 && $run_status != 0 ]]; then
+            echo "FAIL (aarch64 EL2=$el2): QEMU did not exit cleanly (status $run_status)"
+            echo "$out"
+            exit 1
+        fi
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
+    if [[ $cpus == 3 ]] && ! grep -Eq '\[kern\] pmm: .*usable_kib=251904 .*cpus=3' <<<"$out"; then
+        echo "FAIL (${arch}): expected 256 MiB RAM with 10 MiB reserved"
+        exit 1
+    fi
     # The fault and the watchdog must refer to the server started by restarttest.
     tmpfs_pid=$(sed -nE 's/.*\[sh\] server_restart OK .*respawned=#([0-9]+), read=OK\).*/\1/p' <<<"$sh_out")
     for pattern in \
@@ -281,7 +294,7 @@ test_arch() {
         fi
     fi
 
-    echo "PASS (${arch}${2:+ -smp $cpus})"
+    echo "PASS (${arch}${2:+ -smp $cpus}${3:+ EL2=$el2})"
 }
 
 for arch in "${TARGETS[@]}"; do
@@ -290,6 +303,12 @@ for arch in "${TARGETS[@]}"; do
     # Repeat all checks on modern VirtIO in addition to the standalone SMP boot.
     if [[ $arch == riscv64 || $arch == aarch64 ]]; then
         test_arch "$arch" 4
+        # Exercise the high DTB on RISC-V and odd CPU counts where the
+        # boot hart may have no adjacent peer.
+        VIRT_RAM=256M test_arch "$arch" 3
+    fi
+    if [[ $arch == aarch64 ]]; then
+        test_arch "$arch" 2 on
     fi
 done
 

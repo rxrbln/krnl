@@ -18,6 +18,13 @@ console and remote reset.
     Use it for every hardware build.
   - `GUI=1`: graphical session (`run-gui`).
   - `DISK_IMG=<file>`: disk image to build and boot.
+  - On the AArch64 and RISC-V QEMU virt targets, `VIRT_CPUS` and `VIRT_RAM` default to
+    `2` and `128M`. Run `make ARCH=riscv64 VIRT_CPUS=3 VIRT_RAM=256M run` to exercise
+    an odd CPU count and a device tree above the first 128 MiB of RAM.
+  - AArch64 QEMU virt uses GICv2 and starts at EL1 by default. Run
+    `make ARCH=aarch64 VIRT_EL2=on run` to start at EL2. The boot CPU and secondary
+    CPUs switch to EL1 before enabling the kernel MMU. The device tree selects the
+    PSCI call method for CPU startup and poweroff.
 - **Outputs:**
   - `build/<arch>-<platform>/`: kernel images, e.g. `build/x86-pc-bios/krnl.elf` (Multiboot),
     `krnl.bzImage`, `build/x86_64-efi/krnl64.elf` and `esp/EFI/BOOT/BOOTX64.EFI`.

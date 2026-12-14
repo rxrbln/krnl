@@ -4,6 +4,8 @@
 
 ARCH ?= riscv64
 VIRT_CPUS ?= 2
+VIRT_RAM ?= 128M
+VIRT_EL2 ?= off
 DISK_IMG ?= build/$(ARCH)/disk.img
 .DEFAULT_GOAL := all
 
@@ -32,7 +34,7 @@ ifeq ($(ARCH),riscv64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := rv64-krnl
   QEMU        := qemu-system-riscv64
-  QEMUFLAGS   := -machine virt -smp $(VIRT_CPUS) -nographic -bios default -m 128M \
+  QEMUFLAGS   := -machine virt -smp $(VIRT_CPUS) -nographic -bios default -m $(VIRT_RAM) \
                  -global virtio-mmio.force-legacy=false \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
@@ -48,7 +50,7 @@ else ifeq ($(ARCH),aarch64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := arm64-krnl
   QEMU        := qemu-system-aarch64
-  QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp $(VIRT_CPUS) -nographic -m 128M \
+  QEMUFLAGS   := -machine virt,virtualization=$(VIRT_EL2) -cpu cortex-a57 -smp $(VIRT_CPUS) -nographic -m $(VIRT_RAM) \
                  -global virtio-mmio.force-legacy=false \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
@@ -1358,7 +1360,7 @@ $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc include/hal/hal.h hal/common/boot_mods.h
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc include/hal/hal.h hal/common/boot_mods.h $(if $(filter aarch64 riscv64,$(ARCH)),hal/common/virt_ram.h include/hal/fdt.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -1379,7 +1381,7 @@ $(KERN_DIR)/pci.o: kern/pci.cc kern/pci.h include/hal/hal.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h kern/page_array.h kern/pci.h kern/vec.h include/hal/hal.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h
+$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h kern/page_array.h kern/pci.h kern/vec.h include/hal/hal.h include/hal/fdt.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
