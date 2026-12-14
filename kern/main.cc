@@ -8326,9 +8326,6 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
     if (g_hal->cpu_topology) g_hal->cpu_topology(&g_per_cpu[cpu_id].topo);
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_per_cpu[cpu_id].online, 1u, __ATOMIC_RELEASE);
-    if (cpu_id == g_sec_cpu_id) {
-        abi::atomic_store_rel(&g_core1_online, 1u);
-    }
     while (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) == 0u) {
         if (g_hal->wait_for_interrupt) {
             g_hal->wait_for_interrupt();
@@ -8668,7 +8665,6 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     if (ops.cpu_topology) ops.cpu_topology(&g_per_cpu[boot.boot_cpu_id].topo);
 
     // Symmetric SMP bring-up when HAL reports >1 CPU.
-    g_sec_cpu_id = boot.boot_cpu_id ^ 1u;
     for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
         g_per_cpu[c].current_idx = kMaxTasks;
     }
@@ -8717,6 +8713,14 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
             }
             g_online_cpu_mask |= (1u << c);
             ++g_online_cpu_count;
+        }
+        // OpenSBI can boot on any hart. The adjacent hart may be absent
+        // on odd-sized machines, or it may have failed to come online.
+        const uint32_t secondaries = g_online_cpu_mask & ~(1u << boot.boot_cpu_id);
+        if (secondaries != 0) {
+            const hal::CpuId peer = boot.boot_cpu_id ^ 1u;
+            g_sec_cpu_id = (secondaries & (1u << peer)) ? peer : __builtin_ctz(secondaries);
+            abi::atomic_store_rel(&g_core1_online, 1u);
         }
         kwrite("[smp] online_cpus=");
         kwrite_uint(g_online_cpu_count);
