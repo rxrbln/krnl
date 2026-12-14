@@ -7918,7 +7918,7 @@ void on_timer_tick() {
     if (sample_load) {
         uint32_t active = 0;
         for (size_t i = 0; i < g_task_count; ++i) {
-            if (g_tasks[i].state == TaskState::kRunnable) ++active;
+            if (g_tasks[i].runnable()) ++active;
         }
         // exp(-5 / period_seconds) in Q11 fixed point.
         constexpr uint32_t decay[] = {1884, 2014, 2037};
