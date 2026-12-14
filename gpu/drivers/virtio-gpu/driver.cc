@@ -32,6 +32,7 @@ constexpr uint32_t kVgpuCmdCtxCreate            = 0x0200u;
 constexpr uint32_t kVgpuCmdCtxAttachResource    = 0x0202u;
 constexpr uint32_t kVgpuCmdCtxDetachResource    = 0x0203u;
 constexpr uint32_t kVgpuCmdResourceCreate3d     = 0x0204u;
+constexpr uint32_t kVgpuCmdTransferFromHost3d   = 0x0206u;
 constexpr uint32_t kVgpuCmdSubmit3d             = 0x0207u;
 constexpr uint32_t kVgpuCmdUpdateCursor         = 0x0300u;
 constexpr uint32_t kVgpuCmdMoveCursor           = 0x0301u;
@@ -234,6 +235,13 @@ struct VgpuTransferToHost2d {
     uint32_t    resource_id, padding;
 };
 
+struct VgpuTransferHost3d {
+    VgpuCtrlHdr hdr;
+    uint32_t x, y, z, width, height, depth;
+    uint64_t offset;
+    uint32_t resource_id, level, stride, layer_stride;
+};
+
 struct VgpuCursorPos {
     uint32_t scanout_id, x, y, padding;
 };
@@ -290,6 +298,7 @@ struct VirtioGpuDev {
     uint64_t  cur_dma_pa = 0;
     uint16_t  cur_qsz = 0, cur_avail_idx = 0, cur_last_used_idx = 0;
     bool      cur_res_created = false;
+    bool      front_attached = false;
     uint32_t  cur_hot_x = 0, cur_hot_y = 0;
     VirglTexSlot tex_slots[kMaxVirglTex]{};
     uint32_t  bound_sview = 0u;
@@ -317,6 +326,9 @@ constexpr uint32_t kOffUsed  = 0x0300u;
 constexpr uint32_t kOffResp  = 0x0400u;
 constexpr uint32_t kOffCmd   = 0x0800u;
 constexpr uint32_t kMaxCmdBytes = 0x3800u; // 14 KiB
+
+constexpr uint32_t kOffReadback = kOffCmd + kMaxCmdBytes;
+constexpr uint32_t kReadbackBytes = 16384u;
 
 bool vgpu_drain_ctrlq(VirtioGpuDev* d) {
     if (d->last_used_idx == d->avail_idx) return true;
@@ -963,6 +975,48 @@ void vgpu_hw_wait_idle(FbDev* self) {
     vgpu_submit_cb(d);
 }
 
+// kReadPixels runs after hw_wait_idle. Transfer tightly packed strips from
+// the VirGL front resource, reusing a small DMA window for every request.
+bool vgpu_hw_sync_front(FbDev* self, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
+    if (!w || !h || x >= self->width || y >= self->height ||
+        w > self->width - x || h > self->height - y || w > kReadbackBytes / 4u) return false;
+    VgpuCtrlHdr resp{};
+    if (!d->front_attached) {
+        VgpuResourceAttachBacking ab{};
+        ab.hdr.type = abi::cpu_to_le32(kVgpuCmdResourceAttachBack);
+        ab.resource_id = abi::cpu_to_le32(kResFront);
+        ab.nr_entries = abi::cpu_to_le32(1u);
+        ab.entry.addr = abi::cpu_to_le64(d->dma_pa + kOffReadback);
+        ab.entry.length = abi::cpu_to_le32(kReadbackBytes);
+        if (!vgpu_send_cmd(d, &ab, sizeof(ab), &resp, sizeof(resp)) ||
+            abi::le32_to_cpu(resp.type) != kVgpuRespOkNoData) return false;
+        d->front_attached = true;
+    }
+    VgpuTransferHost3d transfer{};
+    transfer.hdr.type = abi::cpu_to_le32(kVgpuCmdTransferFromHost3d);
+    transfer.hdr.ctx_id = abi::cpu_to_le32(kCtxId);
+    transfer.resource_id = abi::cpu_to_le32(kResFront);
+    transfer.x = abi::cpu_to_le32(x);
+    transfer.width = abi::cpu_to_le32(w);
+    transfer.depth = abi::cpu_to_le32(1u);
+    transfer.stride = abi::cpu_to_le32(w * 4u);
+    const uint32_t rows = kReadbackBytes / (w * 4u);
+    const auto* src = reinterpret_cast<const volatile uint32_t*>(d->dma_va + kOffReadback);
+    for (uint32_t row = 0; row < h; row += rows) {
+        const uint32_t count = h - row < rows ? h - row : rows;
+        transfer.y = abi::cpu_to_le32(y + row);
+        transfer.height = abi::cpu_to_le32(count);
+        if (!vgpu_send_cmd(d, &transfer, sizeof(transfer), &resp, sizeof(resp)) ||
+            abi::le32_to_cpu(resp.type) != kVgpuRespOkNoData) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            auto* dst = self->pixels + (y + row + i) * self->width + x;
+            for (uint32_t j = 0; j < w; ++j) dst[j] = src[i * w + j];
+        }
+    }
+    return true;
+}
+
 bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     const uint32_t W = d->base.width, H = d->base.height;
 
@@ -1080,7 +1134,9 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     cb_push(d, virgl_cmd0(kVirglCcmdSetViewportState, 0u, 7u));
     cb_push(d, 0u); // start_slot
     cb_push(d, f32_bits(static_cast<float>(W) * 0.5f));
-    cb_push(d, f32_bits(static_cast<float>(H) * 0.5f));
+    // Screen-space vertices have Y increasing downwards. Invert the viewport
+    // scale so Y=0 lands at the top of the Y_0_TOP render target.
+    cb_push(d, f32_bits(static_cast<float>(H) * -0.5f));
     cb_push(d, f32_bits(1.0f));
     cb_push(d, f32_bits(static_cast<float>(W) * 0.5f));
     cb_push(d, f32_bits(static_cast<float>(H) * 0.5f));
@@ -1249,9 +1305,9 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.isr    = bar_va + pinfo.virtio.isr_off;
     d.dma_va = vgpu_dma_va_base();
 
-    // Allocate 16 KiB contiguous DMA for controlq + command/response buffers.
+    // Keep the readback window separate from the control queue and command buffers.
     uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, d.dma_va, 16384u, 0, 130);
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, d.dma_va, kOffReadback + kReadbackBytes, 0, 130);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
     if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return nullptr;
     d.dma_pa = pa;
@@ -1376,6 +1432,7 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_bind_shader     = vgpu_hw_bind_shader;
     d.base.hw_set_scanout     = vgpu_hw_set_scanout;
     d.base.hw_wait_idle       = vgpu_hw_wait_idle;
+    d.base.hw_sync_front      = vgpu_hw_sync_front;
     d.base.hw_cursor_set      = vgpu_hw_cursor_set;
     d.base.hw_cursor_move     = vgpu_hw_cursor_move;
 

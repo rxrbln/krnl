@@ -1519,6 +1519,13 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 if (req.cs_shm_off > kFbShmMaxBytes || need64 > static_cast<uint64_t>(kFbShmMaxBytes - req.cs_shm_off)) {
                     resp.status = abi::kErrNoMem;
                 } else {
+                    // A virtual GPU may keep the rendered front buffer entirely on the host.
+                    if (s.pixels == dev->pixels && dev->hw_sync_front &&
+                        !dev->hw_sync_front(dev, req.x, req.y, rw, rh)) {
+                        resp.status = abi::kErrIo;
+                        cctx.last_resp = resp;
+                        return;
+                    }
                     const size_t need = static_cast<size_t>(need64);
                     auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
                     size_t k = 0;
