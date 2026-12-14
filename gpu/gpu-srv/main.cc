@@ -1192,7 +1192,10 @@ bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off) {
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
     if (g_tex_slab_va == 0) {
         uint64_t sva = 0;
-        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(kTexSlabBytes),
+        // A 512 MiB auto-mapping can start just past the first client's SHM
+        // and cover the remaining slots. Leave the whole client window free.
+        const uintptr_t base = shm_va_base() + kMaxMappedShm * kFbShmStride;
+        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, base, static_cast<uint32_t>(kTexSlabBytes),
                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
         mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
         if (usr::ring_call(ring, mp) != 0 || sva == 0 || !g_slab_heap.init(sva, kTexSlabBytes)) return false;
