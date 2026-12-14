@@ -420,12 +420,13 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         fpu_save(g_current_ctx->fpu);
         g_current_ctx->fpu_valid = 1;
     }
-    if (ctx != g_current_ctx) {
+    // The scheduler clears the current task while waiting for an interrupt.
+    if (ctx && ctx != g_current_ctx) {
         if (ctx->fpu_valid) fpu_restore(ctx->fpu);
         else fpu_restore(g_zero_fpu);
     }
     g_current_ctx = ctx;
-    g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
+    g_current_task = ctx ? reinterpret_cast<TrapFrame*>(ctx->storage) : nullptr;
     g_current_aspace = aspace;
     aspace_switch(aspace);
 }
@@ -628,6 +629,7 @@ extern "C" [[noreturn]] void hal_main() {
         .cpu_idle           = cpu_idle,
         .halt               = halt,
         .shutdown           = shutdown,
+        .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
     };
 
