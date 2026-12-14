@@ -2452,7 +2452,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             size_t copy_n = wlen < space ? wlen : space;
                             for (size_t i = 0; i < copy_n; ++i) peer.rx_buf[peer.rx_len + i] = wbuf[i];
                             peer.rx_len += copy_n;
-                            reply_status = static_cast<int32_t>(copy_n);
                             peer.rx_buf[peer.rx_len] = '\0';
                             table[id].seq += static_cast<uint32_t>(copy_n);
                             table[id].tx_bytes += static_cast<uint32_t>(copy_n);
@@ -2486,7 +2485,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 table[id].seq += static_cast<uint32_t>(seg_len);
                                 table[id].tx_bytes += static_cast<uint32_t>(seg_len);
                                 sent += seg_len;
-                                reply_status = static_cast<int32_t>(sent);
                                 if (got_reply && rplen > 0) {
                                     if (rseq == table[id].ack) {
                                         table[id].rx_len += rplen;
