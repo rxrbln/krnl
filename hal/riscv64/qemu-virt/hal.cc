@@ -14,10 +14,7 @@ extern char _secondary_trap_stack_top[];
 
 void hal_trap_entry();
 void hal_secondary_start();
-[[noreturn]] void hal_enter_user_mode_asm(uintptr_t entry,
-                                          uintptr_t user_sp,
-                                          uintptr_t trap_stack_top,
-                                          uintptr_t arg0);
+[[noreturn]] void hal_enter_user_mode_asm(const void* frame, uintptr_t trap_stack_top);
 }
 
 namespace {
@@ -91,7 +88,6 @@ bool irq_enable(hal::IrqId irq) {
     volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
     *en |= (1u << (irq % 32));
     *reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x200000 + ctx * 0x1000) = 0;
-    asm volatile("csrs sie, %0" : : "r"(kSieSeie));
     return true;
 }
 
@@ -568,9 +564,11 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     const uintptr_t trap_sp = (current_cpu_id() == g_boot_hart)
         ? reinterpret_cast<uintptr_t>(_trap_stack_top)
         : reinterpret_cast<uintptr_t>(&g_cpu_stacks[cpu][16384]);
-    asm volatile("csrs sie, %0" : : "r"(kSieStie | kSieSsie));
-    hal_enter_user_mode_asm(g_current_task[cpu]->sepc, g_current_task[cpu]->sp,
-                            trap_sp, g_current_task[cpu]->a0);
+    // irq_enable programs the boot hart's PLIC context even if the driver
+    // runs on another hart. SEIE is local to the receiving hart.
+    const uintptr_t external = cpu == g_boot_hart ? kSieSeie : 0;
+    asm volatile("csrs sie, %0" : : "r"(kSieStie | kSieSsie | external));
+    hal_enter_user_mode_asm(g_current_task[cpu], trap_sp);
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
@@ -717,6 +715,8 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t hart_id, uintptr_t ent
     asm volatile("csrw sscratch, zero");
     asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
 
+    // The secondary waits for the boot hart's ping before its first task.
+    asm volatile("csrs sie, %0" : : "r"(kSieSsie) : "memory");
     auto entry = reinterpret_cast<void (*)(hal::CpuId)>(entry_ptr);
     entry(static_cast<hal::CpuId>(hart_id));
     cpu_idle();

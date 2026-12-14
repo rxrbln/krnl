@@ -129,26 +129,13 @@ hal_trap_entry:
     ld x2,    8(sp)
     sret
 
-/*
- * void hal_enter_user_mode_asm(uintptr_t entry, uintptr_t user_sp,
- *                              uintptr_t trap_stack_top, uintptr_t arg0)
- *   a0 = entry
- *   a1 = user_sp
- *   a2 = trap_stack_top
- *   a3 = arg0 (passed in a0 to user_main)
- */
+/* The first task on this hart may already have run on another hart.
+   a0 = saved trap frame, a1 = this hart's kernel trap stack top. */
 hal_enter_user_mode_asm:
-    csrw sscratch, a2
-    csrw sepc, a0
-
-    /* Clear SPP (bit 8 -> U-mode), set SPIE (bit 5) and FS=Initial (bit 13 -> FPU enabled) */
-    csrr t0, sstatus
-    li t1, ~((1 << 8) | (3 << 13))
-    and t0, t0, t1
-    li t1, (1 << 5) | (1 << 13)
-    or t0, t0, t1
+    csrw sscratch, a1
+    mv sp, a0
+    ld t0, 248(sp)
+    csrw sepc, t0
+    ld t0, 256(sp)
     csrw sstatus, t0
-
-    mv sp, a1
-    mv a0, a3
-    sret
+    j .Lrestore_regs

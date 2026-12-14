@@ -11,7 +11,7 @@ extern "C" {
 
 void hal_vectors();
 void hal_secondary_start();
-[[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
+[[noreturn]] void hal_enter_user_mode_asm(const void* frame);
 }
 
 namespace {
@@ -598,7 +598,10 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 [[noreturn]] void task_run_current() {
     const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     aspace_switch(g_current_aspace[cpu]);
-    hal_enter_user_mode_asm(g_current_task[cpu]->elr_el1, g_current_task[cpu]->sp_el0, g_current_task[cpu]->x[0]);
+    // This CPU's first task may be resuming after migration. Use the same
+    // stack frame as an exception return, keeping SP_EL1 on the kernel stack.
+    alignas(16) TrapFrame frame = *g_current_task[cpu];
+    hal_enter_user_mode_asm(&frame);
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {

@@ -132,16 +132,7 @@ el1_irq_entry:
     bl   hal_trap_handler
     RESTORE_REGS
 
-/*
- * void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0)
- *   x0 = entry
- *   x1 = user_sp
- *   x2 = arg0
- */
+/* x0 points to a complete frame on this CPU's kernel stack. */
 hal_enter_user_mode_asm:
-    msr  elr_el1, x0
-    msr  sp_el0,  x1
-    mov  x3, #0 /* SPSR_EL1: EL0t (M=0), interrupts unmasked (DAIF=0) */
-    msr  spsr_el1, x3
-    mov  x0, x2
-    eret
+    mov  sp, x0
+    RESTORE_REGS
