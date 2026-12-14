@@ -653,12 +653,13 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@mkdir -p build/pxe
 	@cp -f build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI build/pxe/BOOTX64.EFI 2>/dev/null || true
 	@printf 'pxe-tftp-ok\n' > build/pxe/pxe.txt
-	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin
+	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin build/pxe-ext2/drv
 	@printf 'hello from real Linux ext2!' > build/pxe-ext2/etc/hello.txt
 	@printf 'tftp-diskless-ok\n' > build/pxe-ext2/etc/pxe.txt
 	@cp $(USER_DIR)/ext2_cat.elf build/pxe-ext2/bin/cat
 	@cp $(USER_DIR)/ext2_ls.elf build/pxe-ext2/bin/ls
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
+	@cp $(USER_DIR)/bochs-vbe-drv.elf build/pxe-ext2/drv/bochs-vbe-drv
 	@cp assets/font8x16.psf build/pxe-ext2/etc/font8x16.psf
 	@cp assets/font8x8.psf build/pxe-ext2/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 256

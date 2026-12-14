@@ -481,6 +481,7 @@ pxe_out="$(timeout 25 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboo
     -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] pxe_tftp OK \(diskless_ext2=OK\)' \
+    '\[sh\] gpu_drv OK \(drv=bochs-vbe-drv 320x200x32 pitch=1280\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${pxe_out}"; then
