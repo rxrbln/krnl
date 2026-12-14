@@ -784,7 +784,7 @@ enum class TaskState : uint8_t {
     kRunnable = 1,
     kExited   = 2,
     kBlocked  = 3,
-    kStopped  = 4,
+    kTransition = 4,
 };
 
 constexpr size_t kMaxFds = 16;
@@ -937,6 +937,16 @@ struct Task {
     bool is_server;
     bool is_thread;
     TaskState state;
+    // Job control is independent of the wait reason. A concurrent syscall
+    // or IPC reply can change state while the task remains stopped.
+    bool stopped;
+    bool runnable() const { return state == TaskState::kRunnable && !stopped; }
+    char status_char() const {
+        if (state == TaskState::kExited) return 'Z';
+        if (stopped) return 'T';
+        if (state == TaskState::kRunnable) return 'R';
+        return state == TaskState::kBlocked ? 'B' : '?';
+    }
 };
 
 Task g_tasks[kMaxTasks];
@@ -1094,7 +1104,7 @@ void kick_idle_cpu_for(size_t task_idx) {
     if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
     if (task_idx >= g_task_count) return;
     const Task& t = g_tasks[task_idx];
-    if (t.state != TaskState::kRunnable || t.running_on_cpu >= 0) return;
+    if (!t.runnable() || t.running_on_cpu >= 0) return;
     const hal::CpuId me = current_cpu();
     const uint32_t aff = (t.cpu_affinity != 0) ? t.cpu_affinity : g_online_cpu_mask;
     if (t.last_cpu != me && t.last_cpu < hal::kMaxCpus &&
@@ -1132,7 +1142,7 @@ void kick_idle_cpu_for(size_t task_idx) {
 inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     if (idx >= g_task_count) return false;
     const Task& t = g_tasks[idx];
-    if (t.state != TaskState::kRunnable) return false;
+    if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
     const uint32_t aff = (t.cpu_affinity != 0) ? t.cpu_affinity : g_online_cpu_mask;
     return (aff & (1u << cpu)) != 0;
@@ -1254,7 +1264,7 @@ bool any_client_alive() {
 
 bool any_server_runnable() {
     for (size_t i = 0; i < g_task_count; ++i) {
-        if (g_tasks[i].is_server && g_tasks[i].state == TaskState::kRunnable) {
+        if (g_tasks[i].is_server && g_tasks[i].runnable()) {
             return true;
         }
     }
@@ -2656,7 +2666,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 : g_tasks[i].last_cpu;
             out.fmt("#%u %s st=%c c=%u t=%u sw=%u sys=%u pg=%u\n",
                     g_tasks[i].id, g_tasks[i].name,
-                    g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B',
+                    g_tasks[i].status_char(),
                     core, g_tasks[i].cpu_ticks, g_tasks[i].switches, g_tasks[i].syscalls,
                     static_cast<uint32_t>(g_tasks[i].owned.size()));
         }
@@ -2676,7 +2686,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 : g_tasks[i].last_cpu;
             out.fmt("#%u:%s(%c,c=%u,t=%u,sw=%u,pg=%u,fds=%u)",
                     g_tasks[i].id, g_tasks[i].name,
-                    g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B',
+                    g_tasks[i].status_char(),
                     core, g_tasks[i].cpu_ticks, g_tasks[i].switches,
                     static_cast<uint32_t>(g_tasks[i].owned.size()), nfd);
         }
@@ -3208,10 +3218,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcStatus) {
         Task* target = find_task_by_id(fd.server_fid);
         if (!target) return abi::kErrNoEnt;
-        const char st = (target->state == TaskState::kRunnable) ? 'R'
-                      : (target->state == TaskState::kBlocked)  ? 'B'
-                      : (target->state == TaskState::kStopped)  ? 'T'
-                      : (target->state == TaskState::kExited)   ? 'Z' : '?';
+        const char st = target->status_char();
         kern::String out;
         const uint32_t core = (target->running_on_cpu >= 0)
             ? static_cast<uint32_t>(target->running_on_cpu)
@@ -3310,10 +3317,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcPs) {
         kern::String out;
         for (size_t i = 0; i < g_task_count; ++i) {
-            const char st = (g_tasks[i].state == TaskState::kRunnable) ? 'R'
-                          : (g_tasks[i].state == TaskState::kBlocked)  ? 'B'
-                          : (g_tasks[i].state == TaskState::kStopped)  ? 'T'
-                          : (g_tasks[i].state == TaskState::kExited)   ? 'Z' : '?';
+            const char st = g_tasks[i].status_char();
             if (i > 0) out += ' ';
             out.fmt("#%u %s %c", g_tasks[i].id, g_tasks[i].name, st);
         }
@@ -5050,7 +5054,7 @@ struct DynamicElfStage {
     }
 
     Task& t = g_tasks[slot];
-    t.state = TaskState::kStopped; // Reserved until fully initialized
+    t.state = TaskState::kTransition; // Reserved until fully initialized
     t.aspace = aspace;
     t.id = task_id;
     t.reserve_stdio = true;
@@ -5058,6 +5062,7 @@ struct DynamicElfStage {
     t.uid = parent ? parent->uid : 0u;
     t.gid = parent ? parent->gid : 0u;
     t.exit_code = 0;
+    __atomic_store_n(&t.stopped, false, __ATOMIC_RELEASE);
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
@@ -5429,7 +5434,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     if (t.state == TaskState::kUnused || t.state == TaskState::kExited) return;
     if (sig == 0 || sig > 31) return;
     if (sig == abi::kSigTstp) {
-        t.state = TaskState::kStopped;
+        __atomic_store_n(&t.stopped, true, __ATOMIC_RELEASE);
         if (t.running_on_cpu >= 0 && t.running_on_cpu != static_cast<int32_t>(current_cpu()) &&
             g_hal && g_hal->ipi_send) {
             __atomic_store_n(&g_per_cpu[t.running_on_cpu].need_resched, 1u, __ATOMIC_RELEASE);
@@ -5438,8 +5443,8 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         return;
     }
     if (sig == abi::kSigCont) {
-        if (t.state == TaskState::kStopped) {
-            t.state = TaskState::kRunnable;
+        if (t.stopped) {
+            __atomic_store_n(&t.stopped, false, __ATOMIC_RELEASE);
             kick_idle_cpu_for(task_idx);
         }
         return;
@@ -6416,6 +6421,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.uid = parent->uid;
     t.gid = parent->gid;
     t.exit_code = 0;
+    __atomic_store_n(&t.stopped, false, __ATOMIC_RELEASE);
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
@@ -6561,6 +6567,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.gid = parent->gid;
     for (size_t i = 0; i < kMaxFds; ++i) child.fds[i] = FdEntry{FdKind::kNone, 0, 0, 0};
     child.exit_code = 0;
+    child.stopped = false;
     child.blocked_svc_idx = -1;
     child.blocked_req_id = 0;
     child.blocked_wait_tid = -1;
@@ -7159,7 +7166,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrNotImpl;
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
-            t->state = TaskState::kStopped;
+            t->state = TaskState::kTransition;
             cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
             close_task_fds(*t);
             log_task_exit(t->id, t->exit_code);
@@ -7771,6 +7778,7 @@ void on_timer_tick() {
                 __atomic_load_n(&g_tasks[cur_idx].pending_sig_mask, __ATOMIC_ACQUIRE) != 0u ||
                 static_cast<TaskState>(__atomic_load_n(
                     reinterpret_cast<const uint8_t*>(&g_tasks[cur_idx].state), __ATOMIC_ACQUIRE)) != TaskState::kRunnable ||
+                __atomic_load_n(&g_tasks[cur_idx].stopped, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&g_ready_services, __ATOMIC_ACQUIRE) != 0u) {
                 fast_ok = false;
             }
@@ -7858,7 +7866,7 @@ void on_timer_tick() {
         }
     }
     bool need_preempt = (locked_cur >= g_task_count ||
-                         g_tasks[locked_cur].state != TaskState::kRunnable ||
+                         !g_tasks[locked_cur].runnable() ||
                          g_tasks[locked_cur].time_slice == 0);
     if (!need_preempt) {
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -7893,10 +7901,30 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         Task* caller = current_task();
         if (!caller) return abi::kErrInval;
         const size_t caller_idx = g_per_cpu[cpu].current_idx;
+        const auto switches = g_per_cpu[cpu].switches;
+        // The idle scheduler drops the lock. Another CPU may reap the
+        // caller and reuse its slot, or run it through a different syscall.
+        // HALs compare frame pointers, so preserve the new frame's return
+        // register even if the slot address happens to match.
+        auto resume_result = [&](intptr_t result) {
+            if (g_per_cpu[cpu].switches != switches && g_per_cpu[cpu].current_idx == caller_idx)
+                return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
+            return result;
+        };
+        // A remote signal may have terminated the caller while this CPU
+        // was entering the kernel, before the reschedule IPI arrived.
+        if (caller->state == TaskState::kExited) {
+            schedule_next();
+            return resume_result(0);
+        }
         const bool in_signal = caller->in_signal;
         const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
-        // Only touch caller if this CPU is still running caller (not switched away).
-        if (g_per_cpu[cpu].current_idx == caller_idx) {
+        if (g_per_cpu[cpu].switches == switches && g_per_cpu[cpu].current_idx == caller_idx) {
+            if (caller->stopped) {
+                if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, result);
+                schedule_next();
+                return resume_result(result);
+            }
             if (!in_signal && caller->in_signal && g_hal->ctx_set_retval) {
                 g_hal->ctx_set_retval(&caller->saved_sig_ctx, result);
                 return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
@@ -7919,7 +7947,7 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
                 }
             }
         }
-        return result;
+        return resume_result(result);
     }
     return abi::kErrNotImpl;
 }
@@ -7927,7 +7955,7 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     KernLockGuard guard;
     Task* t = current_task();
-    if (!t) {
+    if (!t || !t->runnable()) {
         schedule_next();
         return;
     }
@@ -8072,7 +8100,7 @@ kill_fault:
         log.put_hex(fault_addr);
         log.putc('\n');
         t->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
-        t->state = TaskState::kStopped;
+        t->state = TaskState::kTransition;
         cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
         close_task_fds(*t);
         klog_emit_unlocked_kern(log);
@@ -8116,7 +8144,7 @@ void on_ipi(hal::CpuId cpu_id) {
                     }
                 }
             }
-            if (cur.state != TaskState::kRunnable) {
+            if (!cur.runnable()) {
                 schedule_next();
                 return;
             }
@@ -8289,7 +8317,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 
     if (id >= g_next_task_id) g_next_task_id = id + 1;
     Task& t = g_tasks[slot];
-    t.state = TaskState::kStopped; // Reserved until fully initialized
+    t.state = TaskState::kTransition; // Reserved until fully initialized
     t.aspace = aspace;
     t.id = id;
     t.parent_tid = parent ? parent->id : 0;
@@ -8297,6 +8325,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.uid = parent ? parent->uid : 0;
     t.gid = parent ? parent->gid : 0;
     t.exit_code = 0;
+    __atomic_store_n(&t.stopped, false, __ATOMIC_RELEASE);
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
