@@ -222,9 +222,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_tty = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtyPath),
                                                               sizeof(kTtyPath) - 1, 0, 114));
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(kPath),
-                                                          sizeof(kPath) - 1, 0, 101));
 
     parport::ParPort lp0{};
     (void)parport::probe(lp0);
@@ -295,6 +292,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM ready, /dev/ttyS0..)\n";
         hw_write(uarts[0].dev, kReady, sizeof(kReady) - 1);
     }
+
+    // init uses /dev/cons as the signal that the UART banner is complete.
+    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                          reinterpret_cast<uintptr_t>(kPath),
+                                                          sizeof(kPath) - 1, 0, 101));
 
     // Pseudo-terminal (PTY) pairs served at /dev/pts/{0,1}/{master,slave,ctl}.
     constexpr size_t kMaxPtys = 2;

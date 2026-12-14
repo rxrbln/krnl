@@ -44,6 +44,20 @@ void sleep_ms(abi::IoRing& ring, uint32_t ms) {
     (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 32), kMaxRingRetries);
 }
 
+// Service registration can race the next spawn on SMP. Keep the wait
+// bounded so a missing device cannot prevent a diskless boot.
+void wait_for_service(abi::IoRing& ring, const char* path) {
+    for (unsigned attempt = 0; attempt < 50; ++attempt) {
+        const int32_t fd = open_retry(ring, path, abi::kOpenRead, 8);
+        if (fd >= 0) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
+                                                   static_cast<uint32_t>(fd), 0, 0, 0, 11));
+            return;
+        }
+        sleep_ms(ring, 20);
+    }
+}
+
 struct ManagedSvc {
     const char* name;
     uint32_t    caps;
@@ -168,7 +182,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
-    for (size_t i = 0; i < 4; ++i) {
+    svcs[0].pid = spawn_with_caps(ring, svcs[0].name, svcs[0].caps, abi::kSpawnServer);
+    // Further spawn messages share the UART with the console startup banner.
+    if (svcs[0].pid >= 0) wait_for_service(ring, "/dev/cons");
+    for (size_t i = 1; i < 4; ++i) {
         svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
     }
 
@@ -183,19 +200,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
-    // Give the disk service time to publish its mount before starting the shell.
-    // A missing disk must still leave an interactive console.
-    if (daemons[3].pid >= 0) {
-        for (unsigned attempt = 0; attempt < 50; ++attempt) {
-            const int32_t fd = open_retry(ring, "/ext2/bin", abi::kOpenRead, 8);
-            if (fd >= 0) {
-                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
-                                                       static_cast<uint32_t>(fd), 0, 0, 0, 11));
-                break;
-            }
-            sleep_ms(ring, 20);
-        }
-    }
+    if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2/bin");
+#else
+    // The headless shell reads /fs/ls immediately.
+    if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls");
 #endif
 
 #ifdef KRNL_GUI
