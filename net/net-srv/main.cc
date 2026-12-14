@@ -39,6 +39,11 @@ uintptr_t g_shm_va[kMaxMappedShm];
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+#if defined(__mips__) || (defined(__powerpc__) && !defined(__powerpc64__))
+    // Reuse the first client slot above the NIC DMA pool. A slot per ID
+    // would exceed the 4 MiB user address space.
+    return usr::map_client_shm<usr::kClientShmVa + kShmSlotStride, 65536>(ring, shm_id, off, len);
+#endif
     if (off > 65536u || len > 65536u - off) return nullptr;
     if (g_shm_va[shm_id] != 0) return reinterpret_cast<char*>(g_shm_va[shm_id]);
     const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kShmSlotStride;

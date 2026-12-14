@@ -113,11 +113,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr uint32_t kRamdiskBaseSec = 64;
     constexpr uint32_t kRamdiskSectors = 448; // 224 KiB demand-zero fallback RAM disk for non-VirtIO targets
     if (!dev) {
-        const uintptr_t rd_va = shm_va_base() + kMaxMappedShm * kShmSlotStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, rd_va,
-                                               kRamdiskSectors * 512u,
-                                               abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 107)) == 0) {
-            ramdisk = reinterpret_cast<uint8_t*>(rd_va);
+        // The end of the SHM slot array lies outside a 4 MiB user window.
+        uint64_t rd_va = 0;
+        abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, 0, 0, kRamdiskSectors * 512u,
+                                      abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 107);
+        map.aux[0] = reinterpret_cast<uintptr_t>(&rd_va);
+        if (usr::ring_call(ring, map) == 0) {
+            ramdisk = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(rd_va));
         }
     }
 

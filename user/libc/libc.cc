@@ -105,7 +105,9 @@ bool ensure_libc_shm() {
     if (g_shm_id != 0 && g_shm_buf != nullptr) return true;
     const int32_t sid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 9));
     if (sid <= 0) return false;
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+#if defined(__mips__)
+    const uintptr_t va = 0x0000001000180000ULL; // SGI IP32 has a 4 MiB user window.
+#elif __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     const uintptr_t va = 0x0000001018180000ULL;
 #elif defined(__i386__)
     const uintptr_t va = 0x13D80000U;
