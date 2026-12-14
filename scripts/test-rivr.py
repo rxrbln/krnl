@@ -300,12 +300,16 @@ def test_guest(command):
             check("yes ok | head -n 2", rb"ok\nok\n", codes=(0, 141))  # yes ends on SIGPIPE
 
             # A failed launch must leave the last successful job waitable.
-            job = check("hello &", rb"bg pid=[1-9]\d*", codes=())
-            pid = re.search(rb"bg pid=(\d+)", job).group(1)
-            check("nosuch &", b"bg FAIL", codes=())
-            check("echo $?", rb"\[sh\] 1\n", codes=())
-            check("wait", rb"wait pid=%s exit=0\n" % pid, codes=())
-            if b"#" + pid + b" " in check("cat /proc/ps", codes=()):
+            # Capture the shell's output before printing it. On SMP the child's
+            # exit log can interleave with individual bytes of the PID or prompt.
+            check("/boot/sh -c 'hello &; nosuch &; echo $?; wait; cat /proc/ps' | cat > /ext2/tmp/jobs")
+            job = check("/ext2/bin/cat /ext2/tmp/jobs", rb"\[sh\] #0 init ")
+            waited = re.search(rb"\[sh\] bg pid=([1-9]\d*)\n\[sh\] bg FAIL pid=0\n"
+                               rb"\[sh\] 1\n\[sh\] wait pid=\1 exit=0\n", job)
+            if not waited:
+                raise RuntimeError(f"failed launch lost the previous job: {job!r}")
+            pid = waited.group(1)
+            if b"#" + pid + b" " in job:
                 raise RuntimeError(f"reaped task {pid!r} still in /proc/ps")
             check("true; wait 99999 || echo failed", rb"\[sh\] failed\n", codes=())
 
