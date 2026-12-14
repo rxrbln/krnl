@@ -219,7 +219,6 @@ const ShFunc* func_find(const char* name) {
 struct ThreadTestState {
     usr::Mutex lock;
     volatile uint32_t go{0};
-    volatile uint32_t parked{0};
     volatile uint32_t counter{0};
 };
 
@@ -227,7 +226,6 @@ extern "C" void thread_test_worker(uintptr_t arg) {
     auto* st = reinterpret_cast<ThreadTestState*>(arg);
     abi::IoRing ring;
     usr::ring_init(ring);
-    __atomic_fetch_add(&st->parked, 1u, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&st->go, __ATOMIC_ACQUIRE) == 0u) {
         usr::futex_wait(ring, &st->go, 0u);
     }
@@ -4776,7 +4774,6 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         static ThreadTestState st{};
         st.lock.state = 0;
         st.go = 0;
-        st.parked = 0;
         st.counter = 0;
 
         int32_t t1 = -1, t2 = -1, woke = 0, rc1 = -1, rc2 = -1;
@@ -4785,14 +4782,17 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             const uintptr_t arg = reinterpret_cast<uintptr_t>(&st);
             t1 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk1 + 4096 - 16), arg);
             t2 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk2 + 4096 - 16), arg);
-            // Yield until both worker threads have parked on st.go == 0.
-            for (int tries = 0; tries < 64 && __atomic_load_n(&st.parked, __ATOMIC_ACQUIRE) < 2u; ++tries) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 158));
+            // A worker can be preempted between announcing readiness and
+            // entering the kernel. Keep the gate closed until a single wake
+            // actually finds both waiters. Early wakeups simply wait again.
+            for (int tries = 0; t1 >= 0 && t2 >= 0 && tries < 100; ++tries) {
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1, 158));
+                woke = usr::futex_wake(ring, &st.go, 2u);
+                if (woke == 2 || woke < 0) break;
             }
-            // One extra yield so both are inside kFutexWait before wake.
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 159));
             __atomic_store_n(&st.go, 1u, __ATOMIC_RELEASE);
-            woke = usr::futex_wake(ring, &st.go, 2u);
+            // On SMP a woken worker may have already gone back to sleep.
+            usr::futex_wake(ring, &st.go, 2u);
             if (t1 >= 0) rc1 = wait_retry(ring, t1);
             if (t2 >= 0) rc2 = wait_retry(ring, t2);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk1), 4096, 0, 160));
