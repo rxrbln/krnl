@@ -4,6 +4,8 @@
 
 #include "sensors/sensors.h"
 
+#include "abi/syscall.h"
+
 namespace i2c {
 namespace {
 
@@ -54,12 +56,13 @@ int32_t ftb_ps(int8_t v, uint8_t timebase) {
 }
 
 // JEDEC speed grades are multiples of 400/3 MT/s (DDR3-1333, DDR4-2400, DDR5-5600); snap within 1%.
-uint32_t mts_from_tck(int64_t tck_ps) {
+uint32_t mts_from_tck(int32_t tck_ps) {
     if (tck_ps <= 0) return 0;
-    const int64_t raw = (2000000 + tck_ps / 2) / tck_ps;
-    const int64_t grade = ((raw * 3 + 200) / 400) * 400 / 3;
-    const int64_t diff = grade > raw ? grade - raw : raw - grade;
-    return static_cast<uint32_t>(diff * 100 <= raw ? grade : raw);
+    const uint32_t tck = static_cast<uint32_t>(tck_ps);
+    const uint32_t raw = (2000000u + tck / 2u) / tck;
+    const uint32_t grade = ((raw * 3u + 200u) / 400u) * 400u / 3u;
+    const uint32_t diff = grade > raw ? grade - raw : raw - grade;
+    return diff * 100u <= raw ? grade : raw;
 }
 
 bool ddr3(const uint8_t* s, size_t len, Dimm& d) {
@@ -71,8 +74,9 @@ bool ddr3(const uint8_t* s, size_t len, Dimm& d) {
     d.size_mib = cap_mbit / 8u * (bus / width) * ranks;
     d.ecc = ((s[8] >> 3) & 0x03) == 1;
     if (s[10] && s[11]) {
-        const int64_t mtb_fs = 1000000ll * s[10] / s[11];
-        d.mts = mts_from_tck(s[12] * mtb_fs / 1000 + ftb_ps(static_cast<int8_t>(s[34]), s[9]));
+        const uint32_t mtb_fs = 1000000u * s[10] / s[11];
+        const auto tck_ps = static_cast<int32_t>(abi::divmod_u64_u32(static_cast<uint64_t>(s[12]) * mtb_fs, 1000u));
+        d.mts = mts_from_tck(tck_ps + ftb_ps(static_cast<int8_t>(s[34]), s[9]));
     }
     set_str(d.module, sizeof(d.module), (s[3] & 0x0F) == 0x04 ? "Micro-DIMM" : module_ddr34(s[3]));
     d.crc_ok = crc_at(s, (s[0] & 0x80) ? 117 : 126, 126);
