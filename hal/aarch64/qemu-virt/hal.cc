@@ -37,6 +37,7 @@ constexpr uint32_t kTimerIrq = 30;
 constexpr uint32_t kUartIrq  = 33; // PL011 UART0 SPI 1 (32 + 1)
 
 uint32_t g_cpu_count = 1;
+bool g_psci_smc = false;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
 uintptr_t g_gicd_base = kGicdBase;
@@ -168,6 +169,8 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
             } else if ((n.device_type && hal::fdt::detail::str_eq(n.device_type, "cpu")) ||
                        (n.depth == 2 && hal::fdt::detail::str_starts_with(n.path, "/cpus/cpu@"))) {
                 ++dtb_cpus;
+            } else if (n.has_compatible("arm,psci-0.2") || n.has_compatible("arm,psci-1.0")) {
+                g_psci_smc = hal::fdt::detail::str_eq(n.method, "smc");
             } else if (n.has_compatible("arm,pl011")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) g_uart_base = static_cast<uintptr_t>(addr);
@@ -631,13 +634,20 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
     *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
 }
 
+uint64_t psci_call(uint64_t function, uint64_t arg1 = 0, uint64_t arg2 = 0, uint64_t arg3 = 0) {
+    register uint64_t x0 asm("x0") = function, x1 asm("x1") = arg1;
+    register uint64_t x2 asm("x2") = arg2, x3 asm("x3") = arg3;
+    if (g_psci_smc) {
+        asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory", "cc");
+    } else {
+        asm volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory", "cc");
+    }
+    return x0;
+}
+
 bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
-    register uint64_t x0 asm("x0") = 0xC4000003ULL;
-    register uint64_t x1 asm("x1") = static_cast<uint64_t>(target_cpu);
-    register uint64_t x2 asm("x2") = reinterpret_cast<uint64_t>(&hal_secondary_start);
-    register uint64_t x3 asm("x3") = reinterpret_cast<uint64_t>(entry);
-    asm volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
-    return x0 == 0;
+    return psci_call(0xC4000003, target_cpu, reinterpret_cast<uint64_t>(&hal_secondary_start),
+                     reinterpret_cast<uint64_t>(entry)) == 0;
 }
 
 // GICv2 Software Generated Interrupt (SGI 0) to target CPU.
@@ -659,8 +669,7 @@ void wait_for_interrupt() {
 }
 
 [[noreturn]] void shutdown() {
-    register uint64_t x0 asm("x0") = 0x84000008ULL;
-    asm volatile("hvc #0" : "+r"(x0) :: "memory");
+    psci_call(0x84000008);
     halt();
 }
 
