@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/pci_client.h"
 #include "drivers/blk_drv.h"
 #include "scsi/scsi.h"
 
@@ -19,7 +20,6 @@ constexpr PciBlkDriverEntry kPciBlkDrivers[] = {
     {abi::kPciVendVirtio, abi::kPciDevVirtioBlkModern, probe_virtio_blk_pci},
     {abi::kPciVendVirtio, 0x1004u,                     scsi::probe_virtio_scsi_pci},
     {abi::kPciVendVirtio, 0x1048u,                     scsi::probe_virtio_scsi_pci},
-    {abi::kPciVendIntel,  abi::kPciDevIntelIch9Ahci,   probe_ahci_pci},
     {0x1B36u,             0x0010u,                     probe_nvme_pci},
 };
 
@@ -38,7 +38,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
 
 } // namespace
 
-size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs) {
+size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint32_t pid) {
     if (!out_devs || max_devs == 0) return 0;
     size_t count = 0;
     auto push = [&](BlkDev* d) -> bool {
@@ -103,6 +103,9 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs) {
         return usr::ring_call(ring, q) == 0 && out->present != 0;
     };
 
+    // The AHCI backend has one command engine and DMA area per process.
+    // Never reset it by probing another controller after a successful attach.
+    bool have_ahci = false;
     // Pass 1: VirtIO-blk, NVMe (cls=01:08), AHCI SATA (cls=01:06), SCSI HBA (cls=01:00).
     const char* p = pbuf;
     while (*p != '\0' && count < max_devs) {
@@ -113,6 +116,18 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs) {
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
+        if ((vend == abi::kPciVendIntel && did == abi::kPciDevIntelIch9Ahci) ||
+            match_cls(ln, ll, "cls=01:06")) {
+            if (have_ahci) continue;
+            abi::PciDevInfo pinfo{};
+            if (!map_bdf(ln, &pinfo) || (pinfo.owner_pid && pinfo.owner_pid != pid)) continue;
+            if (BlkDev* d = probe_ahci_pci(ring, pinfo)) {
+                have_ahci = true;
+                if (pid && usr::pci_bind(ring, ln, "blk-srv", pid) < 0) continue;
+                if (push(d)) return count;
+            }
+            continue;
+        }
         bool matched_tbl = false;
         for (const auto& drv : kPciBlkDrivers) {
             if (drv.vendor == vend && drv.device == did) {
@@ -129,11 +144,6 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
                 if (push(probe_nvme_pci(ring, pinfo))) return count;
-            }
-        } else if (match_cls(ln, ll, "cls=01:06")) {
-            abi::PciDevInfo pinfo{};
-            if (map_bdf(ln, &pinfo)) {
-                if (push(probe_ahci_pci(ring, pinfo))) return count;
             }
         } else if (match_cls(ln, ll, "cls=01:00")) {
             abi::PciDevInfo pinfo{};

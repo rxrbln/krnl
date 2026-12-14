@@ -480,7 +480,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/firewire_ohci.o \
 	$(USER_DIR)/blk_sbp2.o
 
-$(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
+$(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/pci_client.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -578,7 +578,7 @@ NET_DRV_OBJS := \
 	$(USER_DIR)/net_rhine.o \
 	$(USER_DIR)/net_sungem.o
 
-$(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
+$(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/pci_client.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
@@ -642,7 +642,7 @@ $(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o $(USER_LIB)
 
-$(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/usr/usr.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/sh.elf: user/sh/main.cc user/common/pci_client.h user/common/ring_client.h include/usr/usr.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o $(USER_LIB)
@@ -924,7 +924,7 @@ $(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h include/ab
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc hwmon/cpu/amd_temp_tables.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)

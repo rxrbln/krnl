@@ -4907,6 +4907,17 @@ hal::VirtAddr default_mmap_base() {
     return g_boot ? (g_boot->user_vbase + 0x140000u) : 0;
 }
 
+// Keep the driver name exported in /dev/pci in sync with the owner.
+// devmgr only considers unbound functions for automatic driver startup.
+void release_pci_bindings(uint32_t pid) {
+    if (pid == 0) return;
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        if (g_pci_devs[i].owner_pid != pid) continue;
+        g_pci_devs[i].owner_pid = 0;
+        g_pci_devs[i].driver[0] = '\0';
+    }
+}
+
 void reap_task(Task& child) {
     const uint32_t slot = static_cast<uint32_t>(&child - g_tasks);
     if (slot < 32) {
@@ -4923,9 +4934,7 @@ void reap_task(Task& child) {
             g_shm_allowed_mask[i] &= ~sbit;
         }
     }
-    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-        if (g_pci_devs[i].owner_pid == child.id) g_pci_devs[i].owner_pid = 0;
-    }
+    release_pci_bindings(child.id);
     close_task_fds(child);
     if (!child.is_thread) {
         if (child.aspace != hal::kInvalidAspace) {
@@ -5398,12 +5407,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         }
     }
     if (!remote_only && owner_idx < g_task_count) {
-        const uint32_t dead_pid = g_tasks[owner_idx].id;
-        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-            if (g_pci_devs[i].owner_pid == dead_pid) {
-                g_pci_devs[i].owner_pid = 0;
-            }
-        }
+        release_pci_bindings(g_tasks[owner_idx].id);
     }
 }
 

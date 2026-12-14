@@ -23,6 +23,14 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
   - `106b:0022` (`keylargo-macio`) → `macio`
 - Binds active drivers via `/dev/pci` (enabling Bus Master + BAR decode) and serves `/dev/drivers` for live inspection of every discovered device, its matched driver, and binding status (`bound`, `available`, `unmatched`).
 
+### Boot devices and isolated driver tests
+
+On PCI systems, `net-srv` and `blk-srv` bind the e1000 NIC and AHCI controller they successfully probe. Each binding names the PCI address, service and owner PID. The AHCI backend has one command engine per process, so the block service stops probing AHCI controllers after its first successful attach. Other storage backends can still provide a second disk.
+
+`devmgr` selects an unbound PCI function for `autospawn`. The isolated driver runs with `kCapServer` and obtains access to that function through its PID binding. When the owner exits, the kernel clears both the PID and the driver name. On a machine with only the boot controller, `pcitest` leaves it running and skips the corresponding standalone probe.
+
+Run `bash scripts/test.sh --intel-pci` from the repository root to exercise e1000, Bochs VBE with VirtIO input, ICH9 AHCI and four-core Q35. Set `OVMF` to the x86_64 firmware image when it is installed outside the default QEMU directory. The isolated NIC has a different MAC address from the boot NIC. The isolated AHCI controller uses a copy of the disk image. This lets each driver program its own hardware queues while the boot services continue to serve clients.
+
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
 To move device register I/O completely out of the HAL into standalone user-space PCI drivers (`virtio-blk-drv`, `virtio-net-drv`, `e1000-drv`, `fb-drv`):
 1. `kMapMmio` — map only a bound device's BAR physical range (uncached/device memory) into the driver's address space.

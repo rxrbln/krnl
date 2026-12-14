@@ -1905,7 +1905,7 @@ bool parse_connect6_cmd(const char* s, size_t len, uint8_t ip6_out[16], uint16_t
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
@@ -1934,7 +1934,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     NetStack dev;
     init_conn_tables(ring);
-    dev.nic = net::probe_nic(ring);
+    dev.nic = net::probe_nic(ring, static_cast<uint32_t>(task_id));
     const bool ok = (dev.nic != nullptr);
     if (ok) {
         const uint32_t rslots = (dev.nic->rx_ring_size >= 8u) ? dev.nic->rx_ring_size : 8u;

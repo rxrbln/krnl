@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/pci_client.h"
 #include "drivers/nic.h"
 
 namespace net {
@@ -64,7 +65,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
 
 } // namespace
 
-NicDev* probe_nic(abi::IoRing& ring) {
+NicDev* probe_nic(abi::IoRing& ring, uint32_t pid) {
     // 0. Prefer a standalone isolated Ethernet driver server (/dev/ether0/{addr,data}) if present.
     if (NicDev* d = probe_ether_ipc(ring)) return d;
 
@@ -119,7 +120,12 @@ NicDev* probe_nic(abi::IoRing& ring) {
                                            sizeof(pinfo), 3, 109);
                 q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
                 if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                    if (NicDev* d = drv.probe(ring, pinfo)) return d;
+                    if (pinfo.owner_pid && pinfo.owner_pid != pid) continue;
+                    if (NicDev* d = drv.probe(ring, pinfo)) {
+                        if (pid && drv.probe == probe_e1000_pci &&
+                            usr::pci_bind(ring, ln, "net-srv", pid) < 0) continue;
+                        return d;
+                    }
                 }
             }
         }

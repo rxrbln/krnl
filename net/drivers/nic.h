@@ -120,6 +120,6 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 // Bus-agnostic NIC discovery (BootInfo MMIO + /dev/pci driver table).
-NicDev* probe_nic(abi::IoRing& ring);
+NicDev* probe_nic(abi::IoRing& ring, uint32_t pid = 0);
 
 } // namespace net

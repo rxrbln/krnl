@@ -5,7 +5,15 @@
 
 set -euo pipefail
 
+export OVMF="${OVMF:-/usr/share/qemu/edk2-x86_64-code.fd}"
+
 TARGETS=(riscv64 aarch64 x86 x86_64 ppc mips64)
+if [[ ${1:-} == --intel-pci ]]; then
+    TARGETS=()
+    for arch in x86 x86_64; do
+        make --no-print-directory ARCH="$arch" DISK_IMG=build/test-disk.img all > /dev/null
+    done
+fi
 
 for arch in "${TARGETS[@]}"; do
     rm -f build/test-disk.img
@@ -271,6 +279,8 @@ for arch in "${TARGETS[@]}"; do
     echo "PASS (${arch})"
 done
 
+# Keep the boot NIC and disk live. Each isolated driver needs its own
+# PCI function so it can program its hardware queues independently.
 echo "=== Testing Intel e1000 PCI NIC (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
@@ -278,6 +288,7 @@ e1k_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
+    -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
@@ -286,7 +297,8 @@ for pat in \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
     'state=ESTABLISHED wire_tcp=1 tx=14( |\))' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:56 tx=OK\)' \
+    '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${e1k_out}"; then
@@ -324,15 +336,19 @@ echo "PASS (bochs-vbe+virtio-input)"
 echo "=== Testing Intel ICH9 AHCI SATA + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+cp build/test-disk.img build/test-spare.img
 ahci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device ahci,id=ahci -device ide-hd,drive=hd0,bus=ahci.0 \
+    -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
+    -device ahci,id=spare -device ide-hd,drive=hd1,bus=spare.0 \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
     '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
+    '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${ahci_out}"; then
@@ -341,7 +357,55 @@ do
         exit 1
     fi
 done
+rm -f build/test-spare.img
 echo "PASS (ahci)"
+
+echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
+rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
+make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
+cp build/test-disk.img build/test-spare.img
+# PCI discovery sees the add-in controller first. The onboard ICH9
+# carries both the spare disk and the UEFI system partition.
+q35_out="$(timeout 25 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
+    -device ahci,id=bootahci -device ide-hd,drive=hd0,bus=bootahci.0 \
+    -device ide-hd,drive=hd1,bus=ide.0 \
+    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
+    -device ide-hd,drive=esp0,bus=ide.1,bootindex=1 \
+    -device pcie-root-port,id=rp0,slot=1 \
+    -device pcie-root-port,id=rp1,slot=2 \
+    -netdev user,id=net1 -device e1000,netdev=net1,bus=rp1,mac=52:54:00:12:34:57 \
+    -netdev user,id=net0 -device e1000,netdev=net0,bus=rp0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
+for pat in \
+    '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
+    '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
+    '\[sh\] persistent-disk-ok' \
+    '\[sh\] acpi=ok cpus=4 lapic=0xfee00000 ioapic=0xfec00000 hpet=0x[0-9a-f]+( hpet_hz=[1-9][0-9]*)? ecam=0x[0-9a-f]+ bus=0\.\.[0-9]+' \
+    '\[sh\] ext2_rw OK' \
+    '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
+    '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
+    '\[sh\] 52:54:00:12:34:56 \(tx=1\)' \
+    '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK\)' \
+    '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
+    '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
+    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01] px=0x112233 term=OK\)' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${q35_out}"; then
+        echo "FAIL (x86_64-q35): missing expected pattern: ${pat}"
+        echo "${q35_out}"
+        exit 1
+    fi
+done
+rm -f build/test-spare.img
+echo "PASS (x86_64-q35)"
+
+if [[ ${1:-} == --intel-pci ]]; then
+    exit 0
+fi
 
 echo "=== Testing 4-core SMP (riscv64 -smp 4) ==="
 rm -f build/test-disk.img
@@ -363,36 +427,6 @@ do
     fi
 done
 echo "PASS (smp4)"
-
-echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
-rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
-make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
-q35_out="$(timeout 25 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
-    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device ide-hd,drive=hd0,bus=ide.0 \
-    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
-    -device ide-hd,drive=esp0,bus=ide.1,bootindex=1 \
-    -device pcie-root-port,id=rp0,slot=1 \
-    -netdev user,id=net0 -device e1000,netdev=net0,bus=rp0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
-for pat in \
-    '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
-    '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
-    '\[sh\] persistent-disk-ok' \
-    '\[sh\] acpi=ok cpus=4 lapic=0xfee00000 ioapic=0xfec00000 ecam=0x[0-9a-f]+ bus=0\.\.[0-9]+' \
-    '\[sh\] ext2_rw OK' \
-    '\[sh\] ether_drv OK \(drv=e1000-drv' \
-    '\[sh\] blk_drv OK \(drv=ahci-drv' \
-    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01] px=0x112233 term=OK\)' \
-    '\[sh\] exit 0'
-do
-    if ! grep -Eq "${pat}" <<<"${q35_out}"; then
-        echo "FAIL (x86_64-q35): missing expected pattern: ${pat}"
-        echo "${q35_out}"
-        exit 1
-    fi
-done
-echo "PASS (x86_64-q35)"
 
 echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
@@ -441,7 +475,7 @@ echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
 rm -f build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 pxe-stage
 pxe_out="$(timeout 25 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
     -netdev user,id=net0,tftp=$(pwd)/build/pxe,bootfile=BOOTX64.EFI \
     -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on < /dev/null 2>&1 || true)"
@@ -469,7 +503,7 @@ for p in (vnc_sock, mon_sock):
     if os.path.exists(p): os.unlink(p)
 cmd = [
     "qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-no-reboot", "-m", "256M",
-    "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF']}",
     "-drive", "format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide",
     "-display", "egl-headless", "-vnc", f"unix:{vnc_sock}", "-vga", "none",
     "-device", "virtio-vga-gl,id=gpu0", "-serial", "stdio",

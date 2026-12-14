@@ -655,13 +655,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         // The priority comparison requires both children to compete for
         // the same CPU. Fork inherits this mask. Exercise CPU 1 afterwards.
         const int32_t aff0 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 0u, 108));
-        bool aff_ok = (aff0 == 1 || aff0 == 3);
+        bool aff_ok = aff0 > 0 && (aff0 & 1) != 0;
         if (aff_ok) {
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 1u, 109)) != 0) aff_ok = false;
             // Apply the mask before either fork if we started on CPU 1.
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 109));
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 0u, 110)) != 1) aff_ok = false;
-            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 0x80u, 111)) != abi::kErrInval) aff_ok = false;
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 0x80000000u, 111)) != abi::kErrInval) aff_ok = false;
         }
         const int32_t orig_nice = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetPrio, 0, 0, 0, 0x7FFFFFFFu, 95));
         bool prio_ok = (orig_nice == 0);
@@ -712,7 +712,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         }
 
         if (aff_ok) {
-            if (aff0 == 3) {
+            if ((aff0 & 2) != 0) {
                 if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 2u, 112)) != 0) {
                     aff_ok = false;
                 } else {

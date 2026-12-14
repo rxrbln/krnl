@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/pci_client.h"
 #include "../../include/abi/pci.h"
 #include "../common/ring_client.h"
 #include "abi/endian.h"
@@ -219,7 +220,6 @@ const ShFunc* func_find(const char* name) {
 struct ThreadTestState {
     usr::Mutex lock;
     volatile uint32_t go{0};
-    volatile uint32_t parked{0};
     volatile uint32_t counter{0};
 };
 
@@ -227,7 +227,6 @@ extern "C" void thread_test_worker(uintptr_t arg) {
     auto* st = reinterpret_cast<ThreadTestState*>(arg);
     abi::IoRing ring;
     usr::ring_init(ring);
-    __atomic_fetch_add(&st->parked, 1u, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&st->go, __ATOMIC_ACQUIRE) == 0u) {
         usr::futex_wait(ring, &st->go, 0u);
     }
@@ -3493,8 +3492,8 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
     uint32_t first_bdf = 0;
     char first_bdf_str[8]{};
     bool has_first_bdf = false;
-    bool has_e1000_bdf = false;
-    bool has_ahci_bdf = false;
+    bool has_spare_e1000 = false;
+    bool has_spare_ahci = false;
     bool has_xhci_bdf = false;
     bool has_bochs_bdf = false;
     bool has_vinput_bdf = false;
@@ -3539,13 +3538,13 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
                         scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
                         scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
                         scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'e') {
-                        has_e1000_bdf = true;
+                        has_spare_e1000 |= usr::pci_driver_is(scratch + i, eol - i, "none");
                     }
                     if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
                         scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
                         scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
                         scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
-                        has_ahci_bdf = true;
+                        has_spare_ahci |= usr::pci_driver_is(scratch + i, eol - i, "none");
                     }
                     if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
                         scratch[i + 8] == '1' && scratch[i + 9] == 'b' && scratch[i + 10] == '3' &&
@@ -3659,10 +3658,10 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 
-    // If an Intel e1000 NIC is present, exercise dynamic standalone isolated driver ELF spawn:
+    // If an unbound Intel e1000 NIC is present, exercise dynamic standalone isolated driver ELF spawn:
     // devmgr spawns e1000-drv with ONLY kCapServer (0x2, no kCapNet), binds owner_pid in /dev/pci,
     // and e1000-drv serves /dev/ether0/{addr,data}.
-    if (has_e1000_bdf) {
+    if (has_spare_e1000) {
         int32_t epid = -1;
         const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
         if (dw >= 0) {
@@ -3770,9 +3769,9 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
         sh_print(ring, cons_fd, shm_id, shm_buf, eout);
     }
 
-    // If an Intel ICH9 AHCI controller is present, exercise standalone isolated ahci-drv ELF spawn:
+    // If an unbound Intel ICH9 AHCI controller is present, exercise standalone isolated ahci-drv ELF spawn:
     // devmgr spawns ahci-drv with ONLY kCapServer (0x2, no kCapBlk) serving /dev/rawblk0.
-    if (has_ahci_bdf) {
+    if (has_spare_ahci) {
         int32_t apid = -1;
         const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
         if (dw >= 0) {
@@ -4776,7 +4775,6 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         static ThreadTestState st{};
         st.lock.state = 0;
         st.go = 0;
-        st.parked = 0;
         st.counter = 0;
 
         int32_t t1 = -1, t2 = -1, woke = 0, rc1 = -1, rc2 = -1;
@@ -4785,14 +4783,17 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             const uintptr_t arg = reinterpret_cast<uintptr_t>(&st);
             t1 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk1 + 4096 - 16), arg);
             t2 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk2 + 4096 - 16), arg);
-            // Yield until both worker threads have parked on st.go == 0.
-            for (int tries = 0; tries < 64 && __atomic_load_n(&st.parked, __ATOMIC_ACQUIRE) < 2u; ++tries) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 158));
+            // A worker can be preempted between announcing readiness and
+            // entering the kernel. Keep the gate closed until a single wake
+            // actually finds both waiters. Early wakeups simply wait again.
+            for (int tries = 0; t1 >= 0 && t2 >= 0 && tries < 100; ++tries) {
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1, 158));
+                woke = usr::futex_wake(ring, &st.go, 2u);
+                if (woke == 2 || woke < 0) break;
             }
-            // One extra yield so both are inside kFutexWait before wake.
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 159));
             __atomic_store_n(&st.go, 1u, __ATOMIC_RELEASE);
-            woke = usr::futex_wake(ring, &st.go, 2u);
+            // On SMP a woken worker may have already gone back to sleep.
+            usr::futex_wake(ring, &st.go, 2u);
             if (t1 >= 0) rc1 = wait_retry(ring, t1);
             if (t2 >= 0) rc2 = wait_retry(ring, t2);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk1), 4096, 0, 160));

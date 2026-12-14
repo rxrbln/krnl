@@ -101,12 +101,12 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
     blk::BlkDev* devs[2]{};
-    const size_t dev_cnt = blk::probe_blk_all(ring, devs, 2);
+    const size_t dev_cnt = blk::probe_blk_all(ring, devs, 2, static_cast<uint32_t>(task_id));
     blk::BlkDev* dev = devs[0];
     blk::BlkDev* dev1 = (dev_cnt > 1) ? devs[1] : nullptr;
     uint8_t* ramdisk = nullptr;

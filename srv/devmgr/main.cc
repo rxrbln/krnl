@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/pci_client.h"
 #include "abi/pci.h"
 #include "busses/match.h"
 #include "common/ring_client.h"
@@ -39,13 +40,13 @@ constexpr DriverRule kDriverTable[] = {
     {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkModern, 0, 0xFFu, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioNetLegacy, 0, 0xFFu, 1, "net-srv",  "net",    "virtio-net-drv"},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, 0, 0xFFu, 1, "net-srv",  "net",    "virtio-net-drv"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      0, 0xFFu, 1, "net-srv",  "net",    "e1000-drv"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     0, 0xFFu, 1, "net-srv",  "net",    "e1000-drv"},
+    {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      0, 0xFFu, 0, "net-srv",  "net",    "e1000-drv"},
+    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     0, 0xFFu, 0, "net-srv",  "net",    "e1000-drv"},
     {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
     {abi::kPciVendRealtek, abi::kPciDevRealtek8168,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
     {abi::kPciVendApple,   abi::kPciDevAppleSungem,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
     {abi::kPciVendIntel,   abi::kPciDevIntelPiix3Ide,   0, 0xFFu, 1, "blk-srv",  "blk",    nullptr},
-    {abi::kPciVendIntel,   abi::kPciDevIntelIch9Ahci,   0, 0xFFu, 1, "blk-srv",  "blk",    "ahci-drv"},
+    {abi::kPciVendIntel,   abi::kPciDevIntelIch9Ahci,   0, 0xFFu, 0, "blk-srv",  "blk",    "ahci-drv"},
     {abi::kPciVendQemu,    abi::kPciDevQemuNvme,        0, 0xFFu, 1, "blk-srv",  "blk",    "nvme-drv"},
     {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 0xFFu, 1, "macio",    "bus",    nullptr},
     {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0xFFu, 0, "fb-srv",   "gpu",    "bochs-vbe-drv"},
@@ -247,7 +248,6 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
         if (n > 0) {
             pci_buf[n] = '\0';
             if (!(pci_buf[0] == 'n' && pci_buf[1] == 'o' && pci_buf[2] == 'n' && pci_buf[3] == 'e')) {
-                const int32_t wfd = usr::p9_open(ring, "/dev/pci", abi::kOpenWrite);
                 const char* p = pci_buf;
                 while (*p != '\0') {
                     const char* line = p;
@@ -275,9 +275,10 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                     }
 #endif
 
-                    bool bound = false;
+                    // Boot services claim just the controller they initialized.
+                    bool bound = rule && usr::pci_driver_is(line, llen, rule->driver);
                     int32_t drv_pid = -1;
-                    if (rule && rule->bind_now && wfd >= 0) {
+                    if (rule && (bound || rule->bind_now)) {
                         drv_pid = find_driver_pid(ring, rule->driver);
                         if (drv_pid <= 0 && rule == &kSmbusRule) {
                             char bdf_str[8];
@@ -285,22 +286,8 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                             bdf_str[7] = '\0';
                             drv_pid = spawn_driver_proc(ring, bdf_str, rule->driver, true, 0);
                         }
-                        char bcmd[64];
-                        size_t bpos = 0;
-                        bpos = usr::append_str(bcmd, bpos, "bind ");
-                        for (size_t k = 0; k < 7; ++k) bcmd[bpos++] = line[k];
-                        bcmd[bpos++] = ' ';
-                        bpos = usr::append_str(bcmd, bpos, rule->driver);
-                        if (drv_pid > 0) {
-                            bcmd[bpos++] = ' ';
-                            bpos = usr::append_uint(bcmd, bpos, static_cast<uint32_t>(drv_pid));
-                        }
-                        bcmd[bpos++] = '\n';
-                        bcmd[bpos] = '\0';
-                        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
-                                                               reinterpret_cast<uintptr_t>(bcmd),
-                                                               static_cast<uint32_t>(bpos), 0, 60)) > 0) {
-                            bound = true;
+                        if (!bound && usr::pci_driver_is(line, llen, "none")) {
+                            bound = usr::pci_bind(ring, line, rule->driver, drv_pid > 0 ? drv_pid : 0) > 0;
                         }
                     }
 
@@ -320,9 +307,6 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                         pos = usr::append_str(report, pos, bound ? "bound" : (rule ? "avail" : "unmatched"));
                         report[pos++] = '\n';
                     }
-                }
-                if (wfd >= 0) {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 61));
                 }
             }
         }
@@ -530,29 +514,11 @@ int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
         const DriverRule* rule = match_driver(vend, dev, static_cast<uint8_t>(cls16), static_cast<uint8_t>(sub16));
         if (!rule || !rule->drv_elf || !role_eq(rule->role, want_role)) continue;
 
-        char bdf_str[8];
-        for (size_t k = 0; k < 7; ++k) bdf_str[k] = line[k];
-        bdf_str[7] = '\0';
-        const int32_t pid = spawn_driver_proc(ring, bdf_str, rule->drv_elf, true, 0);
+        if (!usr::pci_driver_is(line, llen, "none")) continue;
+        const int32_t pid = spawn_driver_proc(ring, line, rule->drv_elf, true, 0);
         if (pid > 0) {
-            const int32_t wfd = usr::p9_open(ring, "/dev/pci", abi::kOpenWrite);
-            if (wfd >= 0) {
-                char bcmd[64];
-                size_t bp = 0;
-                bp = usr::append_str(bcmd, bp, "bind ");
-                bp = usr::append_str(bcmd, bp, bdf_str);
-                bcmd[bp++] = ' ';
-                bp = usr::append_str(bcmd, bp, rule->drv_elf);
-                bcmd[bp++] = ' ';
-                bp = usr::append_uint(bcmd, bp, static_cast<uint32_t>(pid));
-                bcmd[bp++] = '\n';
-                bcmd[bp] = '\0';
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
-                                                   reinterpret_cast<uintptr_t>(bcmd),
-                                                   static_cast<uint32_t>(bp), 0, 117));
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 118));
-            }
-            return pid;
+            const int32_t rc = usr::pci_bind(ring, line, rule->drv_elf, static_cast<uint32_t>(pid));
+            return rc < 0 ? rc : pid;
         }
     }
     return -1;
@@ -633,6 +599,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             int32_t reply_rc = static_cast<int32_t>(msg.len);
+            bool spawn_request = true;
             if (clen >= 15 && cmd[0] == 's' && cmd[1] == 'p' && cmd[2] == 'a' &&
                 cmd[3] == 'w' && cmd[4] == 'n' && cmd[5] == ' ' &&
                 cmd[8] == ':' && cmd[11] == '.' && cmd[13] == ' ') {
@@ -659,49 +626,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         ++modep;
                     }
                 }
-                const int32_t child_pid = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode);
-                if (child_pid > 0) {
-                    const int32_t wfd = usr::p9_open(ring, "/dev/pci", abi::kOpenWrite);
-                    if (wfd >= 0) {
-                        char bcmd[64];
-                        size_t bp = 0;
-                        bp = usr::append_str(bcmd, bp, "bind ");
-                        bp = usr::append_str(bcmd, bp, bdf_str);
-                        bcmd[bp++] = ' ';
-                        bp = usr::append_str(bcmd, bp, mod);
-                        bcmd[bp++] = ' ';
-                        bp = usr::append_uint(bcmd, bp, static_cast<uint32_t>(child_pid));
-                        bcmd[bp++] = '\n';
-                        bcmd[bp] = '\0';
-                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
-                                                           reinterpret_cast<uintptr_t>(bcmd),
-                                                           static_cast<uint32_t>(bp), 0, 109));
-                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 110));
-                    }
-                    // Record spawned PID in report so synchronous readers get it in FIFO order.
-                    size_t rp = 0;
-                    rp = usr::append_str(report, rp, "spawn_pid=");
-                    rp = usr::append_uint(report, rp, static_cast<uint32_t>(child_pid));
-                    report[rp++] = '\n';
-                    report[rp] = '\0';
-                    report_len = rp;
+                reply_rc = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode);
+                if (reply_rc > 0) {
+                    const int32_t rc = usr::pci_bind(ring, bdf_str, mod, static_cast<uint32_t>(reply_rc));
+                    if (rc < 0) reply_rc = rc;
                 }
-                reply_rc = child_pid;
             } else if (clen >= 11 && cmd[0] == 'a' && cmd[1] == 'u' && cmd[2] == 't' &&
                        cmd[3] == 'o' && cmd[4] == 's' && cmd[5] == 'p' && cmd[6] == 'a' &&
                        cmd[7] == 'w' && cmd[8] == 'n' && cmd[9] == ' ') {
-                const int32_t child_pid = autospawn_by_role(ring, cmd + 10);
-                if (child_pid > 0) {
-                    size_t rp = 0;
-                    rp = usr::append_str(report, rp, "spawn_pid=");
-                    rp = usr::append_uint(report, rp, static_cast<uint32_t>(child_pid));
-                    report[rp++] = '\n';
-                    report[rp] = '\0';
-                    report_len = rp;
-                }
-                reply_rc = child_pid;
+                reply_rc = autospawn_by_role(ring, cmd + 10);
             } else {
+                spawn_request = false;
                 scan_and_bind(ring, report, sizeof(report), report_len);
+            }
+            // Never return a previous driver's PID after a failed spawn or bind.
+            if (spawn_request) {
+                size_t rp = usr::append_str(report, 0, "spawn_pid=");
+                rp = usr::append_uint(report, rp, reply_rc > 0 ? reply_rc : 0);
+                report[rp++] = '\n';
+                report[rp] = '\0';
+                report_len = rp;
             }
             has_reply = true;
             reply_req_id = msg.req_id;
