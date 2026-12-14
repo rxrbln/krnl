@@ -608,6 +608,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         const uint32_t free1 = parse_meminfo_field(ring, "free_pages=");
         bool lazy_ok = (mrc == 0 && va != 0 && free1 == free0);
         if (lazy_ok) {
+            // An untouched page still reserves its address against a fixed mapping.
+            const int32_t overlap = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, va + 8192,
+                                                                       4096, abi::kProtRead, 91));
+            if (overlap != abi::kErrExists && overlap != abi::kErrInval) lazy_ok = false;
             auto* p0 = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va));
             auto* p2 = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va + 8192));
             if (*p0 != 0 || *p2 != 0) lazy_ok = false;

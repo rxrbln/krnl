@@ -4459,7 +4459,7 @@ bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0) {
 }
 
 // Check whether any page in [start_va, start_va + num_pages * page_sz) is already mapped
-// in t->aspace (via hardware page table query, active VMAs, or active SHM mappings).
+// in t->aspace or reserved for a future page fault.
 bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages) {
     if (!t || num_pages == 0) return false;
     const uint32_t page_sz = g_boot->page_size;
@@ -4477,6 +4477,12 @@ bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages)
             if (g_hal->aspace_query_page(t->aspace, start_va + static_cast<hal::VirtAddr>(i) * page_sz, &pa, &fl)) {
                 return true;
             }
+        }
+    } else {
+        // HALs without page queries track fixed DMA mappings and lazy reservations in owned.
+        for (size_t i = 0; i < t->owned.size(); ++i) {
+            const hal::VirtAddr va = t->owned[i].va;
+            if (va != 0 && va >= start_va && va < end_va) return true;
         }
     }
     for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
