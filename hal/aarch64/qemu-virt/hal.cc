@@ -6,6 +6,7 @@
 #include "hal/fdt.h"
 #include "abi/endian.h"
 #include "../../common/boot_mods.h"
+#include "../../common/virt_ram.h"
 
 extern "C" {
 
@@ -151,7 +152,9 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
                 for (size_t i = 0; i < n.reg_count(); ++i) {
                     uint64_t base = 0, size = 0;
                     if (!n.get_reg(i, base, size) || size == 0) continue;
-                    const uint64_t end = base + size;
+                    // The identity map ends where the user address space begins.
+                    if (base >= kUserVirtBase) continue;
+                    const uint64_t end = size > kUserVirtBase - base ? kUserVirtBase : base + size;
                     if (end > reserved_end && g_mem_region_count < hal::kMaxMemRegions) {
                         const uint64_t usable_base = base < reserved_end ? reserved_end : base;
                         g_mem_regions[g_mem_region_count++] = hal::MemRegion{
@@ -204,7 +207,7 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
 }
 
 alignas(4096) uint64_t g_kern_l1[512];
-alignas(4096) uint64_t g_kern_l2[512];
+hal::virt::RamMap g_ram_map;
 alignas(4096) uint64_t g_aspace_l1[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_l2[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_l3[kMaxAspaces][512];
@@ -234,14 +237,20 @@ hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
     0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
 };
 
+constexpr uint64_t kRamFlags = kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn;
+
+constexpr uintptr_t kRamBase = 0x40000000ULL;
+constexpr size_t kBootstrapBlocks = 64;
+
 void init_aarch64_mmu() {
     g_kern_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
     // Map [0x4000000000, 0x4040000000) (1 GiB Device) for QEMU virt high PCIe ECAM at 0x4010000000.
     g_kern_l1[256] = 0x4000000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
-    g_kern_l1[1] = reinterpret_cast<uint64_t>(&g_kern_l2[0]) | kDescValid | kDescTable;
-    for (size_t i = 0; i < 64; ++i) { // 128 MiB RAM identity-mapped EL1-only
-        g_kern_l2[i] = (0x40000000ULL + i * 0x200000ULL) |
-                       kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn;
+    // Device-tree parsing needs normal memory for unaligned accesses.
+    // Bootstrap the kernel and QEMU's DTB before discovering the RAM size.
+    g_kern_l1[1] = reinterpret_cast<uint64_t>(g_ram_map.first) | kDescValid | kDescTable;
+    for (size_t i = 0; i < kBootstrapBlocks; ++i) {
+        g_ram_map.first[i] = (kRamBase + (i << 21)) | kRamFlags;
     }
 
     const uint64_t mair = kMair;
@@ -740,6 +749,10 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     init_aarch64_mmu();
     discover_dtb_memory(dtb_addr);
+    g_ram_map.extend(g_kern_l1, kRamBase + (kBootstrapBlocks << 21), g_mem_regions, g_mem_region_count,
+        [](uintptr_t pa) { return pa | kRamFlags; },
+        [](uintptr_t pa) { return pa | kDescValid | kDescTable; });
+    asm volatile("dsb ishst; isb" ::: "memory");
     init_gicv2();
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));

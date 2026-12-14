@@ -6,6 +6,7 @@
 #include "hal/fdt.h"
 #include "abi/endian.h"
 #include "../../common/boot_mods.h"
+#include "../../common/virt_ram.h"
 
 extern "C" {
 extern char _trap_stack_top[];
@@ -67,9 +68,9 @@ uintptr_t g_virtio_mmio_base = 0x10001000ULL;
 hal::CpuId g_boot_hart = 0;
 uint64_t g_kernel_satp = 0;
 
-// Shared kernel L1 table (covers [0x80000000, 0xc0000000) with 2 MiB supervisor-only pages).
+// Shared supervisor mappings.
 alignas(4096) uint64_t g_kern_l2[512];
-alignas(4096) uint64_t g_kern_l1[512];
+hal::virt::RamMap g_ram_map;
 
 // Per-process Sv39 page tables (aspace IDs 1..kMaxAspaces).
 alignas(4096) uint64_t g_aspace_l2[kMaxAspaces][512];
@@ -124,7 +125,9 @@ void discover_dtb(uintptr_t dtb_addr) {
                 for (size_t i = 0; i < n.reg_count(); ++i) {
                     uint64_t base = 0, size = 0;
                     if (!n.get_reg(i, base, size) || size == 0) continue;
-                    const uint64_t end = base + size;
+                    // The identity map ends where the user address space begins.
+                    if (base >= kUserVirtBase) continue;
+                    const uint64_t end = size > kUserVirtBase - base ? kUserVirtBase : base + size;
                     if (end > reserved_end && g_mem_region_count < hal::kMaxMemRegions) {
                         const uint64_t usable_base = base < reserved_end ? reserved_end : base;
                         g_mem_regions[g_mem_region_count++] = hal::MemRegion{
@@ -228,12 +231,12 @@ void init_sv39_mmu() {
     constexpr uint64_t kPteG = 1ULL << 5; // Global mapping (preserved across ASID switches)
     // L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
     g_kern_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
-    // L2[2]: 1 GiB RAM [0x80000000, 0xc0000000), 2 MiB supervisor-only pages (skipping OpenSBI at L1[0]).
-    g_kern_l2[2] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l1), kPteV);
-    for (size_t i = 1; i < 64; ++i) { // 126 MiB RAM identity-mapped for kernel + phys_write
-        g_kern_l1[i] = make_pte(0x80000000ULL + i * 0x200000ULL,
-                                kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD);
-    }
+    // QEMU virt RAM is contiguous from 2 GiB. Preserve the OpenSBI hole
+    // and map the DTB near the top of RAM for the kernel's second walk.
+    constexpr uint64_t ram_flags = kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD;
+    g_ram_map.extend(g_kern_l2, 0x80200000ULL, g_mem_regions, g_mem_region_count,
+        [](uintptr_t pa) { return make_pte(pa, ram_flags); },
+        [](uintptr_t pa) { return make_pte(pa, kPteV); });
 
     g_kernel_satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_kern_l2) >> 12);
     asm volatile("sfence.vma" ::: "memory");
@@ -783,7 +786,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
         .boot_cpu_id = static_cast<hal::CpuId>(hart_id),
         .page_size = 4096,
-        .platform_blob = static_cast<hal::PhysAddr>(dtb_addr),
+        .platform_blob = dtb_addr < kUserVirtBase ? dtb_addr : 0,
         .timer_freq_hz = kQemuVirtTimerHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
