@@ -56,6 +56,13 @@ def check(proc, virgl):
     info = prompt(proc, "glgears --info")
     if f"drv={driver} " not in info or f"hw3d={int(virgl)} " not in info or "[glgears] OpenGL " not in info:
         raise SystemExit(f"Expected GL context on {driver}")
+    out = prompt(proc, "glgears --verify")
+    poses = re.findall(r"\[glgears\] frame=(\d+) angle=(\d+) hash=([0-9a-f]{8}) ", out)
+    if (f"drv={driver} " not in out or "[glgears] verify=PASS frames=3" not in out or
+            [(i, angle) for i, angle, _ in poses] != [("0", "0"), ("1", "9"), ("2", "0")] or
+            poses[0][2] != poses[2][2] or poses[0][2] == poses[1][2]):
+        raise SystemExit(f"Reference frame check failed on {driver}")
+
     for args, frames, stress in [("--once", 1, 1), ("2 --stress 4 --vsync", 2, 4), ("600", 600, 1)]:
         out = prompt(proc, "glgears " + args)
         if (f"drv={driver} " not in out or f"stress={stress}" not in out or

@@ -1,6 +1,7 @@
 // Native OpenGL gears demo and frame statistics
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "reference.h"
 #include "abi/input.h"
 #include "common/math.h"
 #include "GL/gl.h"
@@ -16,6 +17,7 @@ struct Options {
     uint32_t stress = 1;
     bool vsync = false;
     bool info = false;
+    bool verify = false;
 };
 
 bool positive_number(const char* s, uint32_t& result) {
@@ -33,6 +35,7 @@ bool positive_number(const char* s, uint32_t& result) {
 bool parse_options(int argc, char** argv, Options& opts) {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--vsync")) opts.vsync = true;
+        else if (!strcmp(argv[i], "--verify")) opts.verify = true;
         else if (!strcmp(argv[i], "--info")) opts.info = true;
         else if (!strcmp(argv[i], "--stress")) {
             if (++i == argc || !positive_number(argv[i], opts.stress) || opts.stress > 4) return false;
@@ -43,7 +46,7 @@ bool parse_options(int argc, char** argv, Options& opts) {
             return false;
         }
     }
-    return true;
+    return !opts.verify || argc == 2;
 }
 
 struct Point { float x, y; };
@@ -188,8 +191,43 @@ void report(const char* label, uint32_t frames, double us, uint32_t submissions)
            ms100 / 100, ms100 / 10 % 10, ms100 % 10, calls10 / 10, calls10 % 10);
 }
 
+int verify_frames(GLuint gears) {
+    constexpr int side = reference::kSide;
+    static reference::Pixel pixels[side * side];
+    if (glGetWidth() < side || glGetHeight() < side) {
+        printf("[glgears] verify=FAIL reason=viewport\n");
+        return 1;
+    }
+    const int x = (static_cast<int>(glGetWidth()) - side) / 2;
+    const int y = (static_cast<int>(glGetHeight()) - side) / 2;
+    glViewport(x, y, side, side);
+    uint32_t first_hash = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const bool rotated = i == 1;
+        const unsigned angle = rotated ? 9 : 0;
+        draw_scene(gears, View{}, angle, 1);
+        glSwapBuffers(false);
+        // krnl GL writes opaque RGBA. A zero alpha marks a missing readback.
+        memset(pixels, 0, sizeof(pixels));
+        glReadPixels(x, y, side, side, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        const GLenum error = glGetError();
+        const auto result = reference::inspect(pixels, rotated);
+        printf("[glgears] frame=%u angle=%u hash=%08x red=%u green=%u blue=%u mismatches=%u unread=%u\n",
+               i, angle, result.hash, result.red, result.green, result.blue, result.mismatches, result.unread);
+        const char* failure = error ? "gl" : result.failure();
+        if (i == 0) first_hash = result.hash;
+        if (!failure && i == 2 && result.hash != first_hash) failure = "repeat";
+        if (failure) {
+            printf("[glgears] verify=FAIL frame=%u reason=%s err=%x\n", i, failure, error);
+            return 1;
+        }
+    }
+    printf("[glgears] verify=PASS frames=3\n");
+    return 0;
+}
+
 int run(const Options& opts) {
-    const float aspect = static_cast<float>(glGetWidth()) / glGetHeight();
+    const float aspect = opts.verify ? 1.0f : static_cast<float>(glGetWidth()) / glGetHeight();
     const float half = 2.65f / (aspect < 1 ? aspect : 1);
     glMatrixMode(GL_PROJECTION);
     glFrustum(-half * aspect, half * aspect, -half, half, 10, 50);
@@ -218,6 +256,11 @@ int run(const Options& opts) {
         return 1;
     }
 
+    if (opts.verify) {
+        const int status = verify_frames(gears);
+        glDeleteLists(gears, 3);
+        return status;
+    }
     int input = -1;
     bool keyboard = false;
     if (!opts.frames) {
@@ -287,11 +330,11 @@ extern "C" int main(int argc, char** argv) {
     Options opts;
     const bool help = argc == 2 && !strcmp(argv[1], "--help");
     if (help || !parse_options(argc, argv, opts)) {
-        printf("usage: glgears [frames | --once] [--vsync] [--stress 1..4] [--info]\n");
+        printf("usage: glgears [frames | --once] [--vsync] [--stress 1..4] [--info] | glgears --verify\n");
         return help ? 0 : 2;
     }
-    // A one-frame capture must survive restoration of the primary scanout at exit.
-    if (!glCreateContextWithBuffering(opts.frames != 1)) {
+    // For captures and readback, keep the rendered surface current across swaps.
+    if (!glCreateContextWithBuffering(!opts.verify && opts.frames != 1)) {
         printf("[glgears] cannot create GL context, check gpu-srv\n");
         return 1;
     }

@@ -70,7 +70,9 @@ See [Rivr utilities on krnl](docs/rivr-utilities.md) for the native command list
 
 See [Running glgears](docs/glgears.md) for the build, headless QEMU checks,
 interactive controls and frame statistics. Run `make test-gl-lists` for the
-host-only recorder test. With an interactive x86_64 EFI image built, run
+host-only recorder test and `make test-glgears` to exercise the pixel checker.
+In the guest, `glgears --verify` checks three deterministic reference frames
+and returns a failing exit status on a mismatch. With an interactive x86_64 EFI image built, run
 `python3 scripts/test-glgears.py` for the software framebuffer or add
 `--virgl` for the virtual 3D driver.
 

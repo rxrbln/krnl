@@ -511,6 +511,8 @@ proc.stdin.write(b"echo start gpu-srv > /proc/svc\n"); proc.stdin.flush()
 time.sleep(1.0)
 proc.stdin.write(b"gldemo 2\n"); proc.stdin.flush()
 time.sleep(2.0)
+proc.stdin.write(b"glgears --verify\n"); proc.stdin.flush()
+time.sleep(2.0)
 proc.stdin.write(b"glgears 2 --stress 4\n"); proc.stdin.flush()
 time.sleep(2.0)
 proc.stdin.write(b"vkdemo 2\n"); proc.stdin.flush()
@@ -564,6 +566,7 @@ PYEOF
     for pat in \
         '\[gldemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 zbuf=1' \
         '\[gldemo\] done rendered=2' \
+        '\[glgears\] verify=PASS frames=3' \
         '\[glgears\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 zbuf=1 .*stress=4' \
         '\[glgears\] done rendered=2 .*submissions/frame=[1-9][0-9]*\.' \
         '\[vkdemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 spirv=OK tgsi_len=[1-9][0-9]*' \
