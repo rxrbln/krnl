@@ -53,6 +53,11 @@ def check(proc, virgl):
         raise SystemExit("gpu-srv did not start")
 
     driver = "virtio-virgl" if virgl else "boot-fb"
+    demo = prompt(proc, "gldemo 2")
+    if (f"[gldemo] drv={driver} " not in demo or
+            not re.search(r"\[gldemo\] done rendered=2 ver=2\.1 krnl-gl .* err=0\b", demo)):
+        raise SystemExit(f"gldemo GLSL check failed on {driver}")
+
     info = prompt(proc, "glgears --info")
     if f"drv={driver} " not in info or f"hw3d={int(virgl)} " not in info or "[glgears] OpenGL " not in info:
         raise SystemExit(f"Expected GL context on {driver}")

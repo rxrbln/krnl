@@ -30,8 +30,11 @@ Set `OVMF` to your firmware code file if auto-detection fails, for example
 `export OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd`.
 
 The runner waits up to 60 seconds for each shell prompt. It starts the GPU
-service once and runs `--info`, `--verify`, `--once`, two frames at maximum stress with
-vsync requested, and 600 normal frames in the same guest. Check the exit
+service once and runs `gldemo 2` first. This checks that the fragment shader
+compiles and links with the fixed-function vertex stage. Expect
+`ver=2.1 krnl-gl` and `err=0`. The runner then checks `glgears` with `--info`,
+`--verify`, `--once`, two frames at maximum stress with vsync requested,
+and 600 normal frames in the same guest. Check the exit
 status and look for `PASS glgears (boot-fb)`. A missing driver, incomplete
 frame count, missing submissions or timeout fails the run. Keep the serial
 output when reporting a failure.

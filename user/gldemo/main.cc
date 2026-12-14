@@ -1,17 +1,28 @@
-// OpenGL 1.3 3D rendering demo application
+// OpenGL 3D rendering demo application
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl.h"
 #include "common/ring_client.h"
+#include "usr/usr.h"
 
 namespace {
 
 void log_str(abi::IoRing& ring, int32_t fd, const char* s) {
     if (fd < 0) return;
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                                       reinterpret_cast<uintptr_t>(s),
-                                       static_cast<uint32_t>(usr::cstr_len(s)), 0, 14));
+    // Finish the diagnostic before the kernel prints the task exit notification.
+    size_t left = usr::cstr_len(s);
+    while (left) {
+        const size_t count = left < sizeof(abi::IpcMsg::data) ? left : sizeof(abi::IpcMsg::data);
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                    reinterpret_cast<uintptr_t>(s), static_cast<uint32_t>(count), 0, 14);
+        wr.flags = abi::kSqeFlagWaitReply;
+        const int32_t n = usr::ring_call(ring, wr);
+        if (n == abi::kErrAgain) continue;
+        if (n <= 0 || static_cast<size_t>(n) > count) return;
+        s += n;
+        left -= static_cast<size_t>(n);
+    }
 }
 
 void close_fd(abi::IoRing& ring, int32_t fd) {
@@ -94,8 +105,45 @@ constexpr uint16_t kPyrIndices[12] = {
 
 constexpr const char* kGlslFragTex =
     "uniform sampler2D u_tex;\n"
-    "varying vec4 v_col; varying vec2 v_uv;\n"
-    "void main() { gl_FragColor = texture2D(u_tex, v_uv) * v_col; }\n";
+    "void main() { gl_FragColor = texture2D(u_tex, gl_TexCoord[0].xy) * gl_Color; }\n";
+
+// The fixed-function vertex stage supplies gl_TexCoord and gl_Color.
+GLuint create_cube_program(abi::IoRing& ring, int32_t fd) {
+    const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+    if (!fs) {
+        log_str(ring, fd, "[gldemo] fragment shader creation failed\n");
+        return 0;
+    }
+    glShaderSource(fs, 1, &kGlslFragTex, nullptr);
+    glCompileShader(fs);
+    GLint compiled = 0;
+    glGetShaderiv(fs, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        char log[256]{};
+        glGetShaderInfoLog(fs, sizeof(log), nullptr, log);
+        log_str(ring, fd, "[gldemo] fragment shader compilation failed\n");
+        log_str(ring, fd, log);
+        return 0;
+    }
+
+    const GLuint prog = glCreateProgram();
+    if (!prog) {
+        log_str(ring, fd, "[gldemo] program creation failed\n");
+        return 0;
+    }
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[256]{};
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        log_str(ring, fd, "[gldemo] program link failed\n");
+        log_str(ring, fd, log);
+        return 0;
+    }
+    return prog;
+}
 
 static uint32_t g_tex_pixels[64u * 64u];
 
@@ -104,6 +152,7 @@ static uint32_t g_tex_pixels[64u * 64u];
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring); // glCreateContext allocates GLSL state from the user heap.
     int32_t cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     while (cons_fd == abi::kErrAgain) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     uint32_t max_frames = parse_max_frames(ring);
@@ -111,9 +160,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!glCreateContext()) {
         log_str(ring, cons_fd, "[gldemo] glCreateContext failed\n");
         close_fd(ring, cons_fd);
-        usr::queue_exit(ring, 1);
-        abi::sys_ring_enter(&ring, 0);
-        for (;;) {}
+        usr::exit(ring, 1);
     }
 
     {
@@ -128,6 +175,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         p = usr::append_str(msg, p, glHasDepthBuffer() ? " zbuf=1\n" : " zbuf=0\n");
         msg[p] = '\0';
         log_str(ring, cons_fd, msg);
+    }
+
+    const GLuint prog = create_cube_program(ring, cons_fd);
+    if (!prog) {
+        glDestroyContext();
+        close_fd(ring, cons_fd);
+        usr::exit(ring, 1);
     }
 
     uint32_t w = glGetWidth(), h = glGetHeight();
@@ -222,14 +276,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     glBufferData(GL_ARRAY_BUFFER, sizeof(kPyrVerts), kPyrVerts, GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kPyrIndices), kPyrIndices, GL_STATIC_DRAW);
-
-    // Compile & link GLSL ES fragment shader (GfxIr -> TGSI -> VirGL)
-    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
-    glShaderSource(fs, 1, &kGlslFragTex, nullptr);
-    glCompileShader(fs);
-    GLuint prog = glCreateProgram();
-    glAttachShader(prog, fs);
-    glLinkProgram(prog);
 
     const GLfloat light_dir[4] = {0.4f, 0.6f, 0.8f, 0.0f};
     glLightfv(GL_LIGHT0, GL_POSITION, light_dir);
@@ -395,7 +441,5 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     close_fd(ring, cons_fd);
-    usr::queue_exit(ring, 0);
-    abi::sys_ring_enter(&ring, 0);
-    for (;;) {}
+    usr::exit(ring, gl_err == GL_NO_ERROR ? 0u : 1u);
 }
