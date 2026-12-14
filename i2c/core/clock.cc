@@ -56,6 +56,12 @@ bool counter_read(uint64_t* v) {
 #endif
 }
 
+uint64_t delay_ticks(uint32_t us, uint64_t ticks_per_ms) {
+    const uint64_t scaled = us * ticks_per_ms + 999u;
+    if constexpr (sizeof(uintptr_t) == 4) return abi::divmod_u64_u32(scaled, 1000u);
+    return scaled / 1000u;
+}
+
 [[gnu::noinline]] void spin(uint64_t loops) {
     for (uint64_t i = 0; i < loops; ++i) asm volatile("" ::: "memory");
 }
@@ -121,7 +127,7 @@ uint64_t now_us() {
 void udelay(uint32_t us) {
     uint64_t c0 = 0;
     if (g_ticks_per_ms && counter_read(&c0)) {
-        const uint64_t want = (static_cast<uint64_t>(us) * g_ticks_per_ms + 999u) / 1000u;
+        const uint64_t want = delay_ticks(us, g_ticks_per_ms);
         uint64_t c = c0;
         while (c - c0 < want) {
             asm volatile("" ::: "memory");
@@ -130,7 +136,7 @@ void udelay(uint32_t us) {
         return;
     }
     const uint64_t lpm = g_loops_per_ms ? g_loops_per_ms : 1000000;
-    spin((static_cast<uint64_t>(us) * lpm + 999u) / 1000u);
+    spin(delay_ticks(us, lpm));
     g_virtual_us += us;
 }
 
