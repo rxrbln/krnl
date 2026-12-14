@@ -379,6 +379,8 @@ def test_guest(command):
                 check(f"/ext2/bin/test -s {path}", codes=(1,))
             check("truncate -s 2 /ext2/tmp", codes=(1,))
             check("truncate -s 18446744073709551616 /ext2/tmp/resize", b"Invalid number", codes=(1,))
+            check("/ext2/bin/cat /proc/loadavg", rb"\n\d+\.\d\d \d+\.\d\d \d+\.\d\d\n")
+            check("head -n 1 /proc/perf", rb"ticks=\d+ sw=\d+ sys=\d+")
             check("uptime", rb"up .*load average: \d+\.\d\d, \d+\.\d\d, \d+\.\d\d")
             check("uptime -p", rb"up \d+ minute")
             check("uptime -s", rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")

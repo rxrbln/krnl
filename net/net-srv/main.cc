@@ -362,7 +362,7 @@ constexpr uint32_t kDatagram = 5;
 
 void enqueue_datagram(NetConn& c, const volatile uint8_t* ip, uint16_t port,
                       const volatile uint8_t* data, size_t len) {
-    if (len > kUdpPayload || c.rx_len + 8 + len > sizeof(c.rx_buf)) return;
+    if (len > kUdpPayload || c.rx_len + 8 + len > c.rx_cap) return;
     auto* dst = reinterpret_cast<uint8_t*>(c.rx_buf + c.rx_len);
     for (size_t i = 0; i < 4; ++i) dst[i] = ip[i];
     dst[4] = port >> 8;
@@ -1569,8 +1569,6 @@ struct NetStack {
             const uint16_t ulen = static_cast<uint16_t>((f[38] << 8) | f[39]);
             if (ulen < 8u || 20u + ulen > ip_tot) return;
             const size_t plen = static_cast<size_t>(ulen - 8u);
-            if (plen == 0) return;
-
             for (size_t i = 0; i < g_max_conns; ++i) {
                 NetConn& c = g_udp_conns[i];
                 if (c.state != ConnState::kEstablished && c.state != ConnState::kAllocated) continue;
@@ -1628,8 +1626,8 @@ struct NetStack {
             const uint8_t localhost[] = {127, 0, 0, 1};
             if (c.local_ip[0] && (c.local_ip[0] == 127) != loop) return abi::kErrReset;
             const auto* src = c.local_ip[0] ? c.local_ip : (loop ? localhost : my_ip);
-            for (size_t i = 0; i < g_max_conns; ++i) {
-                NetConn& peer = g_udp_conns[i];
+            for (size_t id = 0; id < g_max_conns; ++id) {
+                NetConn& peer = g_udp_conns[id];
                 if (!peer.datagram || peer.state == ConnState::kFree || peer.src_port != port) continue;
                 bool match = true;
                 if (peer.local_ip[0])
@@ -1877,7 +1875,7 @@ size_t append_mac(char* out, size_t pos, const uint8_t mac[6]) {
     return pos;
 }
 
-// Encode server fid: bit 16 = proto (0=tcp, 1=udp), bits 8..15 = conn_id (up to 256), bits 0..3 = kind (1=clone, 2=ctl, 3=data)
+// Encode server fid: bit 16 = proto (0=tcp, 1=udp), bits 8..15 = conn_id (up to 256), bits 0..3 = kind (1=clone, 2=ctl, 3=data, 4=listen, 5=datagram)
 constexpr uint32_t make_net_fid(bool is_udp, uint32_t conn_id, uint32_t kind) {
     return (is_udp ? (1u << 16) : 0u) | ((conn_id & 0xFFu) << 8) | (kind & 0xFu) | 0x100000u;
 }
@@ -2346,7 +2344,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         if (dpos == 0 || dpos >= slen || sub[dpos] != '/' || id >= g_max_conns) {
                             reply_status = abi::kErrNoEnt;
-                        } else if (table[id].state == ConnState::kFree) {
+                        } else if (table[id].state == ConnState::kFree || table[id].datagram) {
                             reply_status = abi::kErrNoEnt;
                         } else if (sub_eq(sub + dpos + 1, slen - dpos - 1, "ctl")) {
                             reply_status = static_cast<int32_t>(make_net_fid(is_udp, id, 2));
@@ -2592,7 +2590,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             size_t copy_n = wlen < space ? wlen : space;
                             for (size_t i = 0; i < copy_n; ++i) peer.rx_buf[peer.rx_len + i] = wbuf[i];
                             peer.rx_len += copy_n;
-                            reply_status = static_cast<int32_t>(copy_n);
                             peer.rx_buf[peer.rx_len] = '\0';
                             table[id].seq += static_cast<uint32_t>(copy_n);
                             table[id].tx_bytes += static_cast<uint32_t>(copy_n);
@@ -2626,7 +2623,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 table[id].seq += static_cast<uint32_t>(seg_len);
                                 table[id].tx_bytes += static_cast<uint32_t>(seg_len);
                                 sent += seg_len;
-                                reply_status = static_cast<int32_t>(sent);
                                 if (got_reply && rplen > 0) {
                                     if (rseq == table[id].ack) {
                                         table[id].rx_len += rplen;
