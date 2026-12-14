@@ -479,7 +479,7 @@ done
 echo "PASS (x86_64-pxe)"
 
 if [ -r /dev/dri/renderD128 ]; then
-    echo "=== Testing x86_64 VirtIO-GPU VirGL 3D (OpenGL gldemo + Vulkan SPIR-V vkdemo) ==="
+    echo "=== Testing x86_64 VirtIO-GPU VirGL 3D (OpenGL gldemo/glgears + Vulkan SPIR-V vkdemo) ==="
     make -s ARCH=x86_64 INTERACTIVE=1 GUI=0 -j8
     virgl_out="$(LIBGL_DRIVERS_PATH=/usr/lib64/dri LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
         python3 - <<'PYEOF'
@@ -510,6 +510,8 @@ time.sleep(4.5)
 proc.stdin.write(b"echo start gpu-srv > /proc/svc\n"); proc.stdin.flush()
 time.sleep(1.0)
 proc.stdin.write(b"gldemo 2\n"); proc.stdin.flush()
+time.sleep(2.0)
+proc.stdin.write(b"glgears 2 --stress 4\n"); proc.stdin.flush()
 time.sleep(2.0)
 proc.stdin.write(b"vkdemo 2\n"); proc.stdin.flush()
 time.sleep(2.0)
@@ -562,6 +564,8 @@ PYEOF
     for pat in \
         '\[gldemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 zbuf=1' \
         '\[gldemo\] done rendered=2' \
+        '\[glgears\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 zbuf=1 .*stress=4' \
+        '\[glgears\] done rendered=2 .*submissions/frame=[1-9][0-9]*\.' \
         '\[vkdemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 spirv=OK tgsi_len=[1-9][0-9]*' \
         '\[vkdemo\] done rendered=2' \
         'VIRGL_UNIQUE_COLORS=[1-9][0-9]{2,}'

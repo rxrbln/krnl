@@ -66,6 +66,14 @@ See [Rivr utilities on krnl](docs/rivr-utilities.md) for the native command list
 - **Per-ISA Decoupled Build:** `kern` compiles once per ISA into `build/<arch>/libkern.a` and links against board-specific HALs strictly through `hal::HalOps` and `hal::BootInfo`.
 - **32-Bit & Cross-Architecture Portability:** Built from day one with explicit fixed-width types (`uint32_t`, `uint64_t`, `uintptr_t`, `size_t`) and word-size-agnostic HAL/microkernel interfaces so 32-bit targets remain first-class alongside 64-bit targets.
 
+## Native OpenGL gears
+
+See [Running glgears](docs/glgears.md) for the build, headless QEMU checks,
+interactive controls and frame statistics. Run `make test-gl-lists` for the
+host-only recorder test. With an interactive x86_64 EFI image built, run
+`python3 scripts/test-glgears.py` for the software framebuffer or add
+`--virgl` for the virtual 3D driver.
+
 ## Prototyping Roadmap
 
 1. Define the minimal **HAL ↔ microkernel** boot handoff and operations table (`hal_ops`), keeping ABI layouts clean for both 32-bit and 64-bit targets.
