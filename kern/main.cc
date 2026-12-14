@@ -2718,7 +2718,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kBootElf) {
         if (fd.server_fid >= g_boot->module_count) return abi::kErrNoEnt;
         const hal::BootModule* mod = &g_boot->modules[fd.server_fid];
-        const size_t off = static_cast<size_t>(sqe.aux[1]);
+        // emit_read_result applies aux[1] itself for shared-memory reads.
+        const size_t off = (sqe.flags & abi::kSqeFlagShm) ? 0u : static_cast<size_t>(sqe.aux[1]);
         if (off >= mod->size) return 0;
         return emit_read_result(sqe, mod->data + off, mod->size - off, false);
     }
