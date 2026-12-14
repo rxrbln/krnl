@@ -7,15 +7,20 @@ set -euo pipefail
 
 TARGETS=(riscv64 aarch64 x86 x86_64 ppc mips64)
 
-for arch in "${TARGETS[@]}"; do
+test_arch() {
+    local arch=$1 cpus=${2:-2}
+    local smp_pattern='\[smp\] online_cpus=2 mask=0x3 ipi_all=OK'
+    if [[ $cpus == 4 ]]; then
+        smp_pattern='\[smp\] online_cpus=4 mask=0xf ipi_all=OK'
+    fi
     rm -f build/test-disk.img
-    echo "=== Testing ARCH=${arch} ==="
+    echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
         out="$(timeout 25 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
-        out="$(timeout 15 make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
+        out="$(timeout 15 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
@@ -162,7 +167,7 @@ for arch in "${TARGETS[@]}"; do
         # Both CPUs now run the same scheduler. Check the boot-time IPI
         # test and actual user-mode activity on CPU 1 via /proc/perf.
         for pattern in \
-            '\[smp\] online_cpus=2 mask=0x3 ipi_all=OK' \
+            "$smp_pattern" \
             'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]'
         do
             if ! grep -Eq "${pattern}" <<<"${sh_out}" && ! grep -Eq "${pattern}" <<<"${out}"; then
@@ -268,7 +273,16 @@ for arch in "${TARGETS[@]}"; do
         fi
     fi
 
-    echo "PASS (${arch})"
+    echo "PASS (${arch}${2:+ -smp $cpus})"
+}
+
+for arch in "${TARGETS[@]}"; do
+    test_arch "$arch"
+    # A migrated boot service can fault even when the shell exits zero.
+    # Repeat all checks on modern VirtIO in addition to the standalone SMP boot.
+    if [[ $arch == riscv64 || $arch == aarch64 ]]; then
+        test_arch "$arch" 4
+    fi
 done
 
 echo "=== Testing Intel e1000 PCI NIC (x86, zero-BootInfo) ==="

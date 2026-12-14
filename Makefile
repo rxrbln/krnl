@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 ARCH ?= riscv64
+VIRT_CPUS ?= 2
 DISK_IMG ?= build/$(ARCH)/disk.img
 .DEFAULT_GOAL := all
 
@@ -31,7 +32,7 @@ ifeq ($(ARCH),riscv64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := rv64-krnl
   QEMU        := qemu-system-riscv64
-  QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M \
+  QEMUFLAGS   := -machine virt -smp $(VIRT_CPUS) -nographic -bios default -m 128M \
                  -global virtio-mmio.force-legacy=false \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
@@ -47,7 +48,7 @@ else ifeq ($(ARCH),aarch64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := arm64-krnl
   QEMU        := qemu-system-aarch64
-  QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M \
+  QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp $(VIRT_CPUS) -nographic -m 128M \
                  -global virtio-mmio.force-legacy=false \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
