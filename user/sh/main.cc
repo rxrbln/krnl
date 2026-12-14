@@ -4401,14 +4401,19 @@ int32_t sh_echo(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_b
     return 1;
 }
 
-bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t to, uint32_t offset, bool console) {
-    // Coalesce short results with their label after EOF, past the kernel's task-exit messages.
-    static char buf[512];
-    size_t used = console ? usr::append_str(buf, 0, "[sh] pipeline_out=") : 0;
+bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t to, uint32_t& offset,
+                    char (&buf)[512], size_t* console_tail) {
+    size_t used = console_tail ? usr::append_str(buf, 0, "[sh] pipeline_out=") : 0;
     bool ok = true;
     for (;;) {
         const int32_t n = read_retry(ring, from, buf + used, sizeof(buf) - used);
         if (n > 0) used += static_cast<size_t>(n);
+        // EOF can precede the kernel's exit log on another CPU. Keep only
+        // the last console chunk for after wait, draining full buffers now.
+        if (n <= 0 && console_tail) {
+            *console_tail = ok ? used : 0;
+            return ok && n == 0;
+        }
         if (n <= 0 || used == sizeof(buf)) {
             if (ok) ok = sh_write_bytes(ring, to, buf, used, offset);
             if (n <= 0) return ok && n == 0;
@@ -4566,12 +4571,15 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         if (status == 0) sh_write_bytes(ring, pipe_source, source, source_len, offset);
         usr::close(ring, pipe_source);
     }
+    static char output[512];
+    const bool capture_console = status == 0 && infile >= 0 && outfile < 0;
+    size_t tail = 0;
     if (status == 0 && infile >= 0) {
-        if (!sh_copy_output(ring, infile, outfile >= 0 ? outfile : cons_fd, output_offset, outfile < 0)) {
+        if (!sh_copy_output(ring, infile, outfile >= 0 ? outfile : cons_fd, output_offset,
+                            output, capture_console ? &tail : nullptr)) {
             if (outfile >= 0) sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, 0);
             status = 1;
         }
-        if (outfile < 0) sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     }
     if (infile >= 0) usr::close(ring, infile);
     if (outfile >= 0) usr::close(ring, outfile);
@@ -4581,6 +4589,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const int32_t result = wait_retry(ring, pids[i]);
         if (fg && i + 1 == count) sh_set_fg_pid(ring, 0);
         if (i + 1 == count && status == 0) status = result;
+    }
+    if (capture_console) {
+        if (tail && !sh_write_bytes(ring, cons_fd, output, tail, output_offset)) status = 1;
+        sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     }
     return status;
 }
