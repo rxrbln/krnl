@@ -11,6 +11,7 @@ alignas(GlContext) uint8_t g_gl_storage[sizeof(GlContext)];
 uint8_t     g_vbo_arena[kVboArenaBytes];
 size_t      g_vbo_arena_used = 0u;
 DisplayList g_dlists[kMaxDisplayLists];
+DlBlock g_dl_blocks[kDlBlockCount];
 
 void set_err(GLenum e) {
     if (ctx().last_error == GL_NO_ERROR) ctx().last_error = e;
@@ -28,11 +29,37 @@ float clamp01(float f) {
     return f;
 }
 
+void release_list(DisplayList& dl) {
+    if (dl.first) {
+        dl.last->next = ctx().free_blocks;
+        ctx().free_blocks = dl.first;
+    }
+    dl = {};
+}
+
 bool dl_record(const DlOp& op) {
     GlContext& g = ctx();
-    if (g.rec_list_id == 0u || g.rec_list_id > kMaxDisplayLists) return false;
-    DisplayList& dl = g_dlists[g.rec_list_id - 1u];
-    if (dl.count < kMaxDlOps) dl.ops[dl.count++] = op;
+    if (!g.rec_list_id) return false;
+    if (g.rec_failed) return !g.rec_exec;
+    DisplayList& dl = g.recording;
+    if (!dl.last || dl.last->count == kDlBlockOps) {
+        DlBlock* block = g.free_blocks;
+        if (block) {
+            g.free_blocks = block->next;
+        } else if (g.blocks_used < kDlBlockCount) {
+            block = &g_dl_blocks[g.blocks_used++];
+        } else {
+            g.rec_failed = true;
+            set_err(GL_OUT_OF_MEMORY);
+            return !g.rec_exec;
+        }
+        block->count = 0;
+        block->next = nullptr;
+        if (dl.last) dl.last->next = block;
+        else dl.first = block;
+        dl.last = block;
+    }
+    dl.last->ops[dl.last->count++] = op;
     return !g.rec_exec;
 }
 
@@ -81,13 +108,15 @@ bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
     wr.aux[0] = static_cast<uint32_t>(g.shm_id);
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(g.ring, wr);
-    return r >= 0;
+    if (r < 0) return false;
+    ++g.submissions;
+    return true;
 }
 
 void flush_cs() {
     GlContext& g = ctx();
     if (g.cs_pos == 0u) return;
-    drm_submit_cs(cs_buf(), g.cs_pos);
+    if (!drm_submit_cs(cs_buf(), g.cs_pos)) set_err(GL_INVALID_OPERATION);
     g.cs_pos = 0u;
 }
 
@@ -1039,9 +1068,13 @@ void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt,
 using namespace glint;
 
 bool glCreateContext() {
+    return glCreateContextWithBuffering(GL_TRUE);
+}
+
+GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     for (size_t i = 0u; i < sizeof(GlContext); ++i) g_gl_storage[i] = 0u;
     g_vbo_arena_used = 0u;
-    for (size_t i = 0u; i < kMaxDisplayLists; ++i) g_dlists[i].allocated = false;
+    for (auto& dl : g_dlists) dl = {};
 
     GlContext& g = ctx();
     g.drm_fd = -1; g.shm_id = -1;
@@ -1129,7 +1162,7 @@ bool glCreateContext() {
             g.bo[1] = r0.handle;
             gc.flags = abi::kGemFlagVram;
             abi::DrmResp r1{};
-            if (drm_call(gc, &r1) && r1.handle != 0u) {
+            if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
                 g.bo[1] = r1.handle;
                 g.double_buf = true;
             }
@@ -1202,6 +1235,7 @@ void glSwapBuffers(bool vsync) {
 }
 
 const char* glGetDriverName()   { return ctx().driver; }
+uint32_t    glGetSubmissionCount() { return ctx().submissions; }
 uint32_t    glGetWidth()        { return ctx().width; }
 uint32_t    glGetHeight()       { return ctx().height; }
 bool        glHasHw3d()         { return (ctx().caps & abi::kDrmCap3dAccel) != 0u; }
@@ -2219,7 +2253,6 @@ GLuint glGenLists(GLsizei range) {
         if (ok) {
             for (size_t j = 0u; j < static_cast<size_t>(range); ++j) {
                 g_dlists[i + j].allocated = true;
-                g_dlists[i + j].count = 0u;
             }
             return static_cast<GLuint>(i + 1u);
         }
@@ -2229,26 +2262,36 @@ GLuint glGenLists(GLsizei range) {
 
 void glDeleteLists(GLuint list, GLsizei range) {
     if (list == 0u || range <= 0) return;
-    for (GLsizei i = 0; i < range; ++i) {
-        const size_t idx = static_cast<size_t>(list - 1u) + static_cast<size_t>(i);
-        if (idx < kMaxDisplayLists) {
-            g_dlists[idx].allocated = false;
-            g_dlists[idx].count = 0u;
-        }
+    for (GLsizei i = 0; i < range && list <= kMaxDisplayLists; ++i, ++list) {
+        release_list(g_dlists[list - 1u]);
     }
 }
 
 void glNewList(GLuint list, GLenum mode) {
+    GlContext& g = ctx();
+    if (g.rec_list_id || g.in_begin) { set_err(GL_INVALID_OPERATION); return; }
     if (list == 0u || list > kMaxDisplayLists) { set_err(GL_INVALID_VALUE); return; }
-    g_dlists[list - 1u].allocated = true;
-    g_dlists[list - 1u].count = 0u;
-    ctx().rec_list_id = list;
-    ctx().rec_exec = (mode == GL_COMPILE_AND_EXECUTE);
+    if (mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE) { set_err(GL_INVALID_ENUM); return; }
+    g.rec_list_id = list;
+    g.rec_exec = (mode == GL_COMPILE_AND_EXECUTE);
+    g.rec_failed = false;
+    g.recording = {true, nullptr, nullptr};
 }
 
 void glEndList() {
-    ctx().rec_list_id = 0u;
-    ctx().rec_exec = false;
+    GlContext& g = ctx();
+    if (!g.rec_list_id) { set_err(GL_INVALID_OPERATION); return; }
+    // Publish only complete recordings. A failed replacement leaves the old list usable.
+    if (g.rec_failed) {
+        release_list(g.recording);
+    } else {
+        DisplayList& dl = g_dlists[g.rec_list_id - 1u];
+        release_list(dl);
+        dl = g.recording;
+        g.recording = {};
+    }
+    g.rec_list_id = 0u;
+    g.rec_exec = false;
 }
 
 void glCallList(GLuint list) {
@@ -2256,24 +2299,26 @@ void glCallList(GLuint list) {
     const DisplayList& dl = g_dlists[list - 1u];
     const uint32_t saved = ctx().rec_list_id;
     ctx().rec_list_id = 0u;
-    for (size_t i = 0u; i < dl.count; ++i) {
-        const DlOp& op = dl.ops[i];
-        switch (op.kind) {
-        case DlOpKind::kBegin:      glBegin(op.e0); break;
-        case DlOpKind::kEnd:        glEnd(); break;
-        case DlOpKind::kVertex3f:   glVertex3f(op.f[0], op.f[1], op.f[2]); break;
-        case DlOpKind::kColor4f:    glColor4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
-        case DlOpKind::kNormal3f:   glNormal3f(op.f[0], op.f[1], op.f[2]); break;
-        case DlOpKind::kTexCoord2f: glTexCoord2f(op.f[0], op.f[1]); break;
-        case DlOpKind::kEnable:     glEnable(op.e0); break;
-        case DlOpKind::kDisable:    glDisable(op.e0); break;
-        case DlOpKind::kTranslate:  glTranslatef(op.f[0], op.f[1], op.f[2]); break;
-        case DlOpKind::kRotate:     glRotatef(op.f[0], op.f[1], op.f[2], op.f[3]); break;
-        case DlOpKind::kScale:      glScalef(op.f[0], op.f[1], op.f[2]); break;
-        case DlOpKind::kPushMat:    glPushMatrix(); break;
-        case DlOpKind::kPopMat:     glPopMatrix(); break;
-        case DlOpKind::kBindTex:    glBindTexture(GL_TEXTURE_2D, op.e0); break;
-        case DlOpKind::kShadeModel: glShadeModel(op.e0); break;
+    for (const DlBlock* block = dl.first; block; block = block->next) {
+        for (size_t i = 0; i < block->count; ++i) {
+            const DlOp& op = block->ops[i];
+            switch (op.kind) {
+            case DlOpKind::kBegin:      glBegin(op.e0); break;
+            case DlOpKind::kEnd:        glEnd(); break;
+            case DlOpKind::kVertex3f:   glVertex3f(op.f[0], op.f[1], op.f[2]); break;
+            case DlOpKind::kColor4f:    glColor4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
+            case DlOpKind::kNormal3f:   glNormal3f(op.f[0], op.f[1], op.f[2]); break;
+            case DlOpKind::kTexCoord2f: glTexCoord2f(op.f[0], op.f[1]); break;
+            case DlOpKind::kEnable:     glEnable(op.e0); break;
+            case DlOpKind::kDisable:    glDisable(op.e0); break;
+            case DlOpKind::kTranslate:  glTranslatef(op.f[0], op.f[1], op.f[2]); break;
+            case DlOpKind::kRotate:     glRotatef(op.f[0], op.f[1], op.f[2], op.f[3]); break;
+            case DlOpKind::kScale:      glScalef(op.f[0], op.f[1], op.f[2]); break;
+            case DlOpKind::kPushMat:    glPushMatrix(); break;
+            case DlOpKind::kPopMat:     glPopMatrix(); break;
+            case DlOpKind::kBindTex:    glBindTexture(GL_TEXTURE_2D, op.e0); break;
+            case DlOpKind::kShadeModel: glShadeModel(op.e0); break;
+            }
         }
     }
     ctx().rec_list_id = saved;

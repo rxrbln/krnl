@@ -54,8 +54,9 @@ constexpr size_t kMaxBatchTris     = 30;
 constexpr size_t kVboArenaBytes    = 512u * 1024u;
 #endif
 constexpr size_t kGlCsBytes        = kGlShmBytes - 128u;
-constexpr size_t kMaxDisplayLists  = 8;
-constexpr size_t kMaxDlOps         = 256;
+constexpr size_t kMaxDisplayLists  = 64;
+constexpr size_t kDlBlockCount     = 64;
+constexpr size_t kDlBlockOps       = 128;
 
 struct GlBuffer {
     bool     allocated;
@@ -132,10 +133,18 @@ struct DlOp {
     float    f[4];
 };
 
-struct DisplayList {
-    bool   allocated;
+// Lists share a pool so a complex mesh can span blocks without reserving
+// the worst-case mesh size for every list name.
+struct DlBlock {
+    DlBlock* next;
     size_t count;
-    DlOp   ops[kMaxDlOps];
+    DlOp ops[kDlBlockOps];
+};
+
+struct DisplayList {
+    bool allocated;
+    DlBlock* first;
+    DlBlock* last;
 };
 
 struct XformVert {
@@ -238,6 +247,7 @@ struct GlContext {
     // Command stream builder
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
+    uint32_t  submissions;
 
     // Batched screen-space triangles (pass 0 + multitexture pass 1 + float-native WARP)
     ScreenTri         tri_batch[kMaxBatchTris];
@@ -277,7 +287,10 @@ struct GlContext {
 
     // Display list recording state
     uint32_t  rec_list_id;
-    bool      rec_exec;
+    bool      rec_exec, rec_failed;
+    DisplayList recording;
+    DlBlock*  free_blocks;
+    size_t    blocks_used;
 };
 
 // Keep large pools in .bss so user ELF binaries stay compact.

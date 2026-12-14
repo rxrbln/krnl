@@ -382,6 +382,8 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_VERTEX_SHADER   0x8B31u
 
 // Context lifecycle (krnl /dev/dri/card0 bridge)
+GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
+uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);
 void        glDestroyContext(void);

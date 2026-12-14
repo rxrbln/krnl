@@ -280,3 +280,10 @@ g_mod_gldemo_end:
 g_mod_vkdemo_start:
     .incbin "vkdemo.elf"
 g_mod_vkdemo_end:
+
+.balign 16
+.global g_mod_glgears_start
+.global g_mod_glgears_end
+g_mod_glgears_start:
+    .incbin "glgears.elf"
+g_mod_glgears_end:

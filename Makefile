@@ -255,6 +255,7 @@ USER_ELFS := \
 	$(USER_DIR)/term.elf \
 	$(USER_DIR)/tri3d.elf \
 	$(USER_DIR)/gldemo.elf \
+	$(USER_DIR)/glgears.elf \
 	$(USER_DIR)/vkdemo.elf
 
 EXT2_DRV_ELFS := \
@@ -291,7 +292,7 @@ EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.e
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
-.PHONY: all run test clean bench
+.PHONY: all run test test-gl-lists clean bench
 bench: $(BENCH_ELFS)
 
 ifeq ($(ARCH),x86_64)
@@ -1241,6 +1242,11 @@ $(USER_DIR)/gldemo.elf: user/gldemo/main.cc gpu/gl/gl.h $(USER_GL_LIB) user/comm
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIB) $(USER_LIB)
 
+$(USER_DIR)/glgears.elf: user/glgears/main.cc include/GL/gl.h gpu/gl/gl.h user/common/math.h include/abi/input.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glgears/main.cc -o $(USER_DIR)/glgears.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glgears.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+
 $(USER_DIR)/gltest.elf: user/gltest/main.cc include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/gltest/main.cc -o $(USER_DIR)/gltest.o
@@ -1313,7 +1319,14 @@ deploy-nfs: all
 	elif [ -f build/$(ARCH)/tyr-glquake ]; then cp build/$(ARCH)/tyr-glquake $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; fi
 	@echo "Deployed $(ARCH) to $(NFS_DIR)/$(ARCH)/"
 
-test:
+test-gl-lists:
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Igpu -Iinclude -Iuser -ffunction-sections -Wl,--gc-sections \
+		scripts/test_gl_lists.cc gpu/gl/gl_ctx.cc gpu/gl/gl_glsl.cc gpu/core/util/sw_tnl.cc \
+		user/libusr/alloc.cc -o build/test_gl_lists
+	@build/test_gl_lists
+
+test: test-gl-lists
 	@bash scripts/test.sh
 
 clean:
