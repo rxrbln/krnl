@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vf2.its.in")
+TEMPLATE = os.environ.get("FIT_TEMPLATE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "vf2.its.in")
 
 
 def parse_addr(text: str) -> int:

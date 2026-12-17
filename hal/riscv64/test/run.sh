@@ -9,6 +9,9 @@ mkdir -p "$out"
 dts=hal/riscv64/visionfive2/dts
 clang -E -nostdinc -undef -x assembler-with-cpp -I$dts -I$dts/include $dts/visionfive2.dts |
 	dtc -q -I dts -O dtb -o "$out/visionfive2.dtb"
+duos=hal/riscv64/milkv-duos/dts
+clang -E -nostdinc -undef -x assembler-with-cpp -I$duos -I$duos/include $duos/sg2000-milkv-duo-s.dts |
+	dtc -q -I dts -O dtb -o "$out/sg2000-milkv-duo-s.dtb"
 qemu-system-riscv64 -machine virt,dumpdtb="$out/virt.dtb" -smp 4 -m 3072 -display none 2>/dev/null
 {
 	echo '/dts-v1/; /memreserve/ 0x90000000 0x10000;'
@@ -114,4 +117,4 @@ cat <<'EOF' | dtc -q -I dts -O dtb -o "$out/d1.dtb"
 };
 EOF
 ${HOSTCXX:-clang++} -std=c++20 -Wall -Wextra -Werror -Iinclude hal/riscv64/test/platform_test.cc -o "$out/platform_test"
-"$out/platform_test" "$out/visionfive2.dtb" "$out/virt.dtb" "$out/reserved.dtb" "$out/d1.dtb"
+"$out/platform_test" "$out/visionfive2.dtb" "$out/virt.dtb" "$out/reserved.dtb" "$out/d1.dtb" "$out/sg2000-milkv-duo-s.dtb"

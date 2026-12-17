@@ -175,6 +175,10 @@ struct BootInfo {
     uint32_t net_io_port;      // I/O BAR0 of VirtIO-PCI legacy net device (or 0)
     uint32_t blk_irq;          // Hardware IRQ of VirtIO block device (or 0)
     uint32_t net_irq;          // Hardware IRQ of VirtIO net device (or 0)
+    uint32_t net_mmio_len = 0; // Size of the platform net MMIO window (0 = one page)
+    uint32_t net_kind = 0;     // abi::kNetKind* (0 = virtio-mmio)
+    uint32_t blk_mmio_len = 0; // Size of the platform block MMIO window (0 = one page)
+    uint32_t blk_kind = 0;     // abi::kBlkKind* (0 = virtio-mmio)
     const char* arch_name;
     const char* platform_name;
     PhysAddr fb_phys = 0;      // Boot/firmware-initialized linear framebuffer PA (or 0)
@@ -358,6 +362,8 @@ struct HalOps {
     // Offsets 0x100..0xFFF (PCIe extended space) are only reachable through ECAM.
     uint32_t (*pci_read32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
     void (*pci_write32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
+    // False where a config access would never complete (e.g. empty slots on the PLDA root complex).
+    bool (*pci_addr_valid)(uint8_t bus, uint8_t slot) = nullptr;
 
     // Multi-kernel SMP & power.
     CpuId (*cpu_id)();

@@ -4,18 +4,19 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 SPDX-License-Identifier: GPL-2.0-only
 
 The first board port beyond QEMU `virt`. It brings up the microkernel, user space, SMP and
-the real-time scheduler on the 4× SiFive U74 cores.
+the real-time scheduler on the 4× SiFive U74 cores, with Ethernet, microSD/FAT, USB/PCIe,
+HDMI display and SSH/SCP access.
 
 ## Shared HAL
 
 All RISC-V boards use `hal/riscv64/common/`: boot entry, traps, linker script, page tables,
 SBI, PLIC, UART and PCIe ECAM. `platform.h` reads the board from the device tree: RAM, timer
-frequency, the 16550 compatible UART with `reg-shift` and `reg-io-width`, and the PLIC with
-the supervisor context of the boot hart from `interrupts-extended`. A board adds
+frequency, the UART with `reg-shift` and `reg-io-width`, and the PLIC with the supervisor
+context of the boot hart from `interrupts-extended`. A board adds
 
-- `hal/riscv64/<board>/board.cc`: name, values for a missing device tree, and devices only it
-  has, such as the VirtIO slots and the Goldfish RTC of QEMU,
-- its link address `KRNL_BASE` in the `Makefile`.
+- `hal/riscv64/<board>/board.cc`: name, values for a missing device tree, board-only devices
+  and hooks (VisionFive 2: HDMI reconfigure/splash, PCIe ECAM/quirks, GMAC and microSD
+  platform addresses, watchdog reset), and its `KRNL_BASE` in the `Makefile`.
 
 ## Hardware
 
@@ -26,12 +27,17 @@ the supervisor context of the boot hart from `interrupts-extended`. A board adds
 | Console | UART0 at `0x10000000`, Synopsys DW-APB UART (`snps,dw-apb-uart`, `reg-shift = 2`, `reg-io-width = 4`), IRQ 32, 115200 8N1 |
 | Interrupts | PLIC at `0x0c000000`, `sifive,plic-1.0.0`, 136 sources. `interrupts-extended` has cpu0 M at context 0, then M/S pairs for harts 1..4; the U74 S-mode context is `2 * hw_hart` |
 | Timer | `/cpus/timebase-frequency = <4000000>` (250 ns) |
-| Not supported yet | SD/eMMC, GMAC Ethernet, USB, PCIe (ECAM at `0x9_40000000` is outside the milestone-1 map), display/GPU, GPIO/PWM, RTC |
+| Display | DC8200/HDMI TX initialized by U-Boot; kernel reconfigures it to native 1280×1024@60 (108 MHz pixel clock) and draws the `assets/LogoRopa.png` boot splash (`hal/riscv64/visionfive2/boot_logo.S`) |
+| Storage | microSD on SDIO1 (`0x16020000`, IRQ 75) with the DesignWare MSHC block driver in `blk/drivers/starfive-mmc`; GPT partitions appear as `/dev/blk0p*`, and partition 3 (the FAT boot volume) is auto-mounted at `/fat` rw |
+| Ethernet | GMAC0 at `0x16030000`, IRQ 7, external YT8531 PHY (RGMII, vendor tuning and PCB-rev-B TX clock mux), DHCP via `net-srv` |
+| USB/PCIe | pcie0 ECAM at `0x9_40000000` (pcie1 unused); U-Boot `pci enum` brings up the VL805 xHCI controller before `go` |
+| Reboot | `/dev/power` `reboot` resets via the JH7110 watchdog; `poweroff` uses SBI SRST shutdown (AXP15060 PMIC) |
+| Not supported yet | eMMC, GPIO/PWM, RTC (the clock-free `/dev/rtc` stays at the default epoch), GPU acceleration |
 
 ## Building
 
 ```sh
-make ARCH=riscv64 PLATFORM=visionfive2 all
+make ARCH=riscv64 PLATFORM=visionfive2 INTERACTIVE=1 all
 ```
 
 Outputs:
@@ -42,57 +48,106 @@ Outputs:
   vendored mainline JH7110 sources in `hal/riscv64/visionfive2/dts/`, so the build needs no
   Linux tree. The memory node says 8 GiB; U-Boot is expected to enter the real size. Compare
   `usable_kib` in the boot log on 2 and 4 GiB boards, and adjust `visionfive2.dts` if it is wrong
+- `build/riscv64-visionfive2/vf2go.bin` — small U-Boot `go` trampoline at `0x47000000` that
+  keeps the DC8200/HDMI scanout alive, sets `a0`/`a1` and jumps to the kernel
 - `build/riscv64-visionfive2/vf2.itb` — U-Boot FIT image with kernel (`load`/`entry`
   `0x48000000`) and FDT (`load` `0x46000000`), built by `scripts/mkfit.py` from
   `scripts/vf2.its.in` with `dtc`
+
+The splash bitmap is generated from `assets/LogoRopa.png` by `scripts/mk_boot_logo.py` and
+linked into the kernel as `boot_logo.o`.
 
 `make ... run` refuses to launch QEMU for this platform and prints the image path.
 The QEMU `virt` target (`PLATFORM=qemu-virt`, the default) is unchanged.
 
 ## Booting
 
-The stock U-Boot bootcmd looks for partition 3 (`vf2_uEnv.txt`/extlinux), so with a plain
-FAT card boot it manually. Boot mode pins (RGPIO_1, RGPIO_0): QSPI flash = 0, 0 (both jumpers
-installed/on), SDIO 3.0 = 0, 1, eMMC = 1, 0, UART = 1, 1. Use QSPI flash mode.
-
-1. Copy `vf2.itb` to the FAT partition of the microSD card (root of the partition).
-2. From the stock U-Boot prompt (serial console 115200 8N1):
+The card uses a GPT layout: p1 `spl`, p2 `uboot`, p3 FAT (`BOOT`) holding `krnl.bin`,
+`visionfive2.dtb`, `vf2go.bin` and `vf2_uEnv.txt`. Stock U-Boot reads `vf2_uEnv.txt` from
+partition 3 and runs:
 
 ```
-mmc list
-fatload mmc 1:1 0x84000000 vf2.itb
-bootm 0x84000000
+boot2=pci enum; fatload ${bootdev} ${devnum}:${bootpart} 0x48000000 krnl.bin; \
+      fatload ${bootdev} ${devnum}:${bootpart} 0x46000000 visionfive2.dtb; \
+      fatload ${bootdev} ${devnum}:${bootpart} 0x47000000 vf2go.bin; go 0x47000000
 ```
 
-Stock U-Boot numbers the SD card as `mmc 1` (`sdio1@16020000: 1 (SD)`) and eMMC as `mmc 0`;
-`mmc list` shows which is current. `bootm` loads the kernel to `0x48000000` and the FDT to
-`0x46000000`, then enters the kernel in S-mode with `a0` = boot hart id and `a1` = FDT
-address, as `start.S` expects. OpenSBI stays resident in the low DRAM; the HAL reserves
-everything from `0x40000000` through the aligned kernel end plus the DTB and any
-`/reserved-memory` nodes, so only the remaining RAM reaches the page allocator.
+The kernel is entered in S-mode with `a0` = boot hart id and `a1` = FDT address. OpenSBI
+stays resident in low DRAM; the HAL reserves everything from `0x40000000` through the
+aligned kernel end plus the DTB and `/reserved-memory` nodes, so only the remaining RAM
+reaches the page allocator.
 
-## What the HAL does
+`scripts/mk_vf2_sd.sh DEVICE [BUILD_DIR] [FIRMWARE_DIR]` recreates the whole GPT SD card
+(downloading the StarFive SPL/U-Boot payloads if needed) and copies `krnl.bin`,
+`visionfive2.dtb`, `vf2go.bin`, `vf2_uEnv.txt` and `vf2.itb` to the FAT partition.
+
+## What the HAL/board does
 
 - Reads the platform and the CPUs from the device tree, and the kernel command line from
   `/chosen/bootargs`, which U-Boot sets from its `bootargs` variable.
 - Reserves the RAM up to the end of the kernel image, the device tree, its memory reservation
   block and all ranges of `/reserved-memory`.
-- Maps `[0, 0x40000000)` as supervisor MMIO in the identity map, DRAM from `0x40000000`
-  with 2 MiB pages, and all RAM into the kernel direct map (Sv48 if supported, Sv39
-  otherwise; the U74 uses Sv39).
-- Drives the DW-APB UART with 32-bit accesses at stride 4 (THR `+0x00`, LSR `+0x14`) and
-  advertises `kConsoleDwApbMmio` to `cons-srv`.
-- Routes PLIC IRQs with the JH7110 S-mode context (`2 * hw_hart` of the boot hart); all
-  external IRQs stay on logical CPU 0 for now.
+- Maps `[0, 0x40000000)` and a PCIe ECAM slot above the first GiB as supervisor MMIO in the
+  identity map, maps DRAM from `0x40000000` with 2 MiB pages, and maps all RAM into the kernel
+  direct map (Sv48 if supported, Sv39 otherwise; the U74 uses Sv39).
+- Reconfigures the DC8200 pixel clock/PLL and HDMI timing to 1280×1024@60, flushes the SiFive
+  L2 cache lines covering the framebuffer and paints the boot logo.
+- Enables the PLIC IRQs and delegates device MMIO through `/dev/bus`/`kDevMap`.
+- Registers GMAC0 and SDIO1 as platform devices in `BootInfo` so `net-srv`/`blk-srv` can map
+  their MMIO windows without PCI.
+- Implements the VF2 board reset hook by enabling the JH7110 watchdog clocks and triggering
+  its reset output; SBI cold reboot on this firmware set both PMIC power-off and reset bits
+  and powered the board off instead.
 - Enables `scounteren.TM` on all harts so user mode can read `rdtime`.
-- Has no PCIe yet, and no clock: `/dev/rtc` stays at 2026-01-01 until an RTC driver exists.
+
+The microSD driver (`blk/drivers/starfive-mmc/driver.cc`) resets the DesignWare MSHC
+controller, enumerates the SD card at 400 kHz (CMD0/CMD8/ACMD41/CMD2/CMD3/CMD7/CMD16/ACMD6),
+uses the 4-bit bus at 25 MHz and transfers blocks through the controller FIFO (no DMA).
+`fat-srv` mounts `/fat` read-write; `sync` flushes the FAT and block caches to the card.
+
+## Networking, SSH and SCP
+
+`net-srv` configures the GMAC0 interface by DHCP; the board obtains e.g. `192.168.10.210`
+on a local `192.168.10.0/24` LAN. `sshd` is started by `init` as a boot module and listens on
+TCP port 2222 with `none` authentication unless `-w`/`SSHPASS` enables a password. Example:
+
+```sh
+ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o PreferredAuthentications=none root@192.168.10.210 'echo hi'
+```
+
+`sshd` implements the legacy SCP server modes (`scp -t`/`scp -f`) in the `scp` boot module;
+it does not implement the SFTP subsystem. OpenSSH 9+ defaults `scp` to SFTP, so pass `-O`
+to use the legacy protocol:
+
+```sh
+scp -O -q -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o PreferredAuthentications=none build/riscv64-visionfive2/krnl.bin \
+    root@192.168.10.210:/fat/krnl.new
+```
+
+Update the kernel/DTB/trampoline over the network without moving the SD card:
+
+```sh
+# upload to a temporary name on the FAT boot partition
+scp -O -P 2222 ... build/riscv64-visionfive2/krnl.bin root@<board>:/fat/krnl.new
+# optionally verify by downloading it back and comparing hashes
+scp -O -P 2222 ... root@<board>:/fat/krnl.new /tmp/krnl.check
+# swap into place and flush the FAT + block caches, then reboot
+ssh -p 2222 ... root@<board> 'mv /fat/krnl.new /fat/krnl.bin'
+ssh -p 2222 ... root@<board> 'sync'
+ssh -p 2222 ... root@<board> 'reboot'
+```
+
+The same pattern works for `visionfive2.dtb` and `vf2go.bin` (keep a working copy until the
+new files are verified). `/fat` is FAT32 and case-insensitive; U-Boot loads `krnl.bin`.
 
 ## Testing without hardware
 
-- `hal/riscv64/test/run.sh` checks on the host what `platform.h` reads from the device trees of
-  this board and of QEMU.
-- `scripts/test.sh riscv64` runs the full QEMU `virt` check (only
-  `board.cc`, the link address and the 32-bit UART accesses differ).
+- `hal/riscv64/test/run.sh` checks on the host what `platform.h` reads from the device trees
+  of this board, QEMU and Milk-V Duo S.
+- `scripts/test.sh riscv64` runs the full QEMU `virt` check (only `board.cc`, the link
+  address and the UART configuration differ).
 - `bench_rt` is embedded in `/boot` (and `/ext2/bin`) to measure the RT loop as soon as the
   board boots.
 

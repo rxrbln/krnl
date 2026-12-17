@@ -10,7 +10,7 @@ namespace {
 
 d1::Platform g_d1;
 
-void on_node(const hal::fdt::Node& n) { g_d1.on_node(n); }
+void on_node(const hal::fdt::Node& n, riscv::Platform& /*hw*/) { g_d1.on_node(n); }
 
 void on_devices(hal::BootInfo& boot) {
     g_d1.enable();

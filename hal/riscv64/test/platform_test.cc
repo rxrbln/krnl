@@ -25,9 +25,10 @@ void expect(const char* what, uint64_t got, uint64_t want) {
     std::printf("FAIL %s: 0x%llx, expected 0x%llx\n", what, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
 }
 
-// visionfive2.dtb, virt.dtb (4 harts, 3 GiB), virt.dtb with 40 reserved ranges, and d1.dtb
+// visionfive2.dtb, virt.dtb (4 harts, 3 GiB), virt.dtb with 40 reserved ranges,
+// d1.dtb and the Milk-V Duo S SG2000 DTB
 int main(int argc, char** argv) {
-    if (argc != 5) return 2;
+    if (argc != 6) return 2;
     const uint8_t extensions[] = {'i', 0, 'v', 0, 'z', 'v', 'b', 'b', 0};
     expect("V among extensions", riscv::has_vector(extensions, sizeof(extensions)), 1);
     expect("Zvbb alone", riscv::has_vector(extensions + 4, 5), 0);
@@ -47,9 +48,9 @@ int main(int argc, char** argv) {
     expect("V only", riscv::user_features(0, 16), abi::kCpuRvv);
     expect("common vector extensions", riscv::user_features(all & abi::kCpuZvkg, 32), abi::kCpuRvv | abi::kCpuZvkg);
     expect("truncated ISA", riscv::crypto_features(list, sizeof(list) - 1), 0);
-    std::vector<char> blobs[4];
-    hal::fdt::FdtView trees[4];
-    for (int i = 0; i < 4; ++i) {
+    std::vector<char> blobs[5];
+    hal::fdt::FdtView trees[5];
+    for (int i = 0; i < 5; ++i) {
         std::ifstream f(argv[i + 1], std::ios::binary);
         blobs[i].assign(std::istreambuf_iterator<char>(f), {});
         if (!hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(blobs[i].data()), trees[i])) {
@@ -78,7 +79,8 @@ int main(int argc, char** argv) {
         uint32_t nodes = 0;
         static uint32_t* count;
         count = &nodes;
-        riscv::read_platform(trees[1], hart, hw, [](const hal::fdt::Node& n) { *count += n.has_compatible("virtio,mmio"); },
+        riscv::read_platform(trees[1], hart, hw,
+                             [](const hal::fdt::Node& n, riscv::Platform&) { *count += n.has_compatible("virtio,mmio"); },
                              [](uint64_t, uint64_t) {});
         expect("virt context", hw.plic_context, 2 * hart + 1);
         expect("virt timer", hw.timer_hz, 10000000);
@@ -102,7 +104,7 @@ int main(int argc, char** argv) {
         static d1::Platform* d1_ptr;
         d1::Platform d1_plat{};
         d1_ptr = &d1_plat;
-        riscv::read_platform(trees[3], 0, hw, [](const hal::fdt::Node& n) { d1_ptr->on_node(n); },
+        riscv::read_platform(trees[3], 0, hw, [](const hal::fdt::Node& n, riscv::Platform&) { d1_ptr->on_node(n); },
                              [](uint64_t, uint64_t) {});
         expect("d1 thead_mae", hw.thead_mae, 1);
         expect("d1 no ratified V", hw.vector, 0);
@@ -128,6 +130,23 @@ int main(int argc, char** argv) {
         expect("d1 emac kind", d1_plat.devices[5].kind, abi::kPlatformSun8iEmac);
         expect("d1 emac mac0", d1_plat.devices[5].mac[0], 0x02);
         expect("d1 emac mac5", d1_plat.devices[5].mac[5], 0x55);
+    }
+    // Milk-V Duo S (SG2000) device tree
+    {
+        riscv::Platform hw{};
+        Ranges ram;
+        riscv::read_platform(trees[4], 0, hw, nullptr, [&](uint64_t b, uint64_t s) { ram.emplace_back(b, s); });
+        expect("duos context", hw.plic_context, 1);
+        expect("duos timer", hw.timer_hz, 25000000);
+        expect("duos uart", hw.uart.base, 0x04140000);
+        expect("duos uart irq", hw.uart.irq, 44);
+        expect("duos console", hw.uart.console_kind(), abi::kConsoleDwApbMmio);
+        expect("duos plic", hw.plic_base, 0x70000000);
+        expect("duos plic irqs", hw.plic_irqs, 101);
+        expect("duos pci", hw.ecam_buses, 0);
+        expect("duos ram", hw.ram_base, 0x80000000);
+        expect("duos ram end", hw.ram_end, 0xa0000000);
+        expect("duos ranges", ram.size(), 1);
     }
     // ARM64 & RISC-V 64 ACPI + UEFI System Table tests (using non-zero direct_base).
     {
@@ -280,6 +299,7 @@ int main(int argc, char** argv) {
         expect("riscv64 acpi uart irq", rv_hw.uart.irq, 10);
         expect("riscv64 acpi ecam", rv_hw.ecam_base, 0x30000000ULL);
         expect("riscv64 acpi buses", rv_hw.ecam_buses, 256);
+
     }
     std::printf("[platform] %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;

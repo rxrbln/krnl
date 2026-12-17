@@ -375,7 +375,8 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(cand, cand_len, "/")     || str_eq(cand, cand_len, "/proc") ||
         str_eq(cand, cand_len, "/dev")  || str_eq(cand, cand_len, "/net")  ||
         str_eq(cand, cand_len, "/tmp")  || str_eq(cand, cand_len, "/etc")  ||
-        str_eq(cand, cand_len, "/boot") || str_eq(cand, cand_len, "/srv")) {
+        str_eq(cand, cand_len, "/boot") || str_eq(cand, cand_len, "/bin")  ||
+        str_eq(cand, cand_len, "/srv")) {
         return commit_cwd();
     }
     // 2. /proc/<pid> for an active task.

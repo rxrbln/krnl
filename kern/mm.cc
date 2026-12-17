@@ -494,17 +494,22 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const hal::PhysAddr dev_phys = is_net ? g_boot->net_mmio_phys : g_boot->blk_mmio_phys;
         const uint32_t dev_io = is_net ? g_boot->net_io_port : g_boot->blk_io_port;
         const uint32_t dev_irq = is_net ? g_boot->net_irq : g_boot->blk_irq;
-        abi::BlkDevInfo info{0, 0, 0, dev_irq, 0};
+        const uint32_t mmio_len = is_net ? g_boot->net_mmio_len : g_boot->blk_mmio_len;
+        abi::BlkDevInfo info{0, 0, 0, dev_irq, 0, 0, 0};
         if (dev_phys != 0) {
             const hal::PhysAddr page_pa = dev_phys & ~static_cast<hal::PhysAddr>(g_boot->page_size - 1u);
             const uint64_t sub_off = dev_phys - page_pa;
             const hal::VirtAddr mmio_va = g_boot->user_vbase + (is_net ? 0x108000 : 0x104000);
-            const int32_t rc = dev_map_mmio_range(t, mmio_va, page_pa, 1u);
+            const uint32_t bytes = mmio_len ? mmio_len : 4096u;
+            const size_t pages = (static_cast<size_t>(sub_off) + bytes + g_boot->page_size - 1u) / g_boot->page_size;
+            const int32_t rc = dev_map_mmio_range(t, mmio_va, page_pa, pages);
             if (rc != abi::kErrOk) {
                 return rc;
             }
             info.present = 1;
             info.mmio_va = static_cast<uint64_t>(mmio_va) + sub_off;
+            info.mmio_len = static_cast<uint32_t>(pages * g_boot->page_size);
+            info.kind = is_net ? g_boot->net_kind : g_boot->blk_kind;
         } else if (dev_io != 0) {
             g_hal->task_grant_io(&t->ctx);
             info.present = 1;
@@ -572,7 +577,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapPhys) {
         const uint64_t page = g_boot->page_size, pa = sqe.aux[0] & ~(page - 1u);
         const uint64_t end = (sqe.aux[0] + sqe.aux[1] + page - 1u) & ~(page - 1u);
-        if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+        if ((t->caps & (abi::kCapSuper | kCapNet)) == 0) return abi::kErrPerm;
         if (sqe.len != sizeof(uint64_t) || sqe.aux[1] == 0 || end <= pa || end - 1u > ~static_cast<hal::PhysAddr>(0)) return abi::kErrInval;
         for (uint32_t i = 0; i < g_boot->mem_region_count; ++i) {
             const hal::MemRegion& r = g_boot->mem_regions[i];
@@ -592,8 +597,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrOk;
     }
     if (sqe.op_flags == 6) {
-        // Boot/firmware-initialized framebuffer passthrough (e.g., UEFI GOP).
-        if ((t->caps & kCapConsole) == 0) {
+        // Boot/firmware-initialized framebuffer passthrough (e.g., UEFI GOP, VF2 HDMI).
+        if ((t->caps & kCapConsole) == 0 && t->uid != 0) {
             return abi::kErrPerm;
         }
         // Return only complete fields understood by the requesting driver.
@@ -1001,6 +1006,10 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     if (sid == 0) {
         allow.release();
         return abi::kErrNoMem;
+    }
+    if ((sqe.op_flags & abi::kShmPublic) != 0) {
+        kern::SpinLockGuard sg(g_shm_lock);
+        if (ShmObject* o = shm_obj_locked(sid)) o->is_public = true;
     }
     kern::ShmRef* r = process_of(t).vm.shm_add(sid);
     if (!r) {

@@ -471,6 +471,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1},
         {"bt-srv",   abi::kCapConsole | abi::kCapServer, -1},
         {"uvc-srv",  abi::kCapConsole | abi::kCapServer, -1},
+        {"sshd",     abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1},
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
@@ -503,6 +504,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ManagedSvc& hid = daemons[5];
         hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
     }
+#if defined(KRNL_INTERACTIVE) && !defined(KRNL_GUI)
+    // Keyboard and mouse (/dev/kbd, /dev/mouse) for the interactive shell on PCI xHCI.
+    if (!board_usb && usb.pid >= 0)
+        daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
+#endif
 
     // Only root= names a disk to mount; otherwise /ext2 is in memory.
     VolumeArgs root_args, nfs_args;
@@ -595,7 +601,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ring.cq_head = ring.cq_tail;
     }
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
-    if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
+    if (remote_login_configured(ring)) {
+        daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
+        daemons[15].pid = spawn_with_caps(ring, daemons[15].name, daemons[15].caps, abi::kSpawnServer);
+    }
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     // The first read of /dev/drivers binds the rest of the hardware (SMBus, CPU temperature sensors).
     if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
@@ -611,6 +620,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint32_t restarts = 0;
     uint32_t read_count = 0;
     usr::Vec<MountedVolume> volumes;
+    // The VisionFive 2 SD card carries the FAT boot volume on GPT partition 3.
+    if (file_contains(ring, "/proc/version", "visionfive2")) {
+        for (uint32_t waited = 0; waited < 3000u; waited += 50u) {
+            char mnt[] = "/dev/blk0p3 /fat rw";
+            const int32_t mr = mount_volume(ring, volumes, mnt);
+            if (mr == abi::kErrOk) break;
+            if (mr != abi::kErrNoEnt) break;
+            sleep_ms(ring, 50u);
+        }
+    }
     abi::IpcMsg msg{};
     char reply_buf[192];
     usr::ShmVaMap shm_cache{};
@@ -630,6 +649,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) {
             supervise_core_svcs(ring, svcs, restarts);
             supervise_daemon(ring, daemons[2], restarts);
+            supervise_daemon(ring, daemons[15], restarts);
             supervise_daemon(ring, usb, restarts);
             continue;
         }
@@ -639,6 +659,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 supervise_core_svcs(ring, svcs, restarts);
             }
             supervise_daemon(ring, daemons[2], restarts);
+            supervise_daemon(ring, daemons[15], restarts);
             size_t pos = 0;
             for (size_t i = 0; i < kCoreSvcs; ++i) {
                 if (i > 0 && pos + 1 < sizeof(reply_buf)) reply_buf[pos++] = ' ';

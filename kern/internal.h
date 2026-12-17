@@ -114,6 +114,7 @@ struct ShmObject {
     bool sealed;                   // immutable shared code/rodata segment (world R/RX, never writable)
     uint64_t cache_tag;            // segment offset/size/index tag for kShmCache
     char cache_key[96];            // path key for kShmCache
+    bool is_public;                // kShmCreate kShmPublic: any task may map by id
     SlotList allowed;              // task slots, plus kShmCore1
     hal::PhysAddr page(size_t i) const { return i == 0 ? pa0 : more[i - 1u]; }
 };

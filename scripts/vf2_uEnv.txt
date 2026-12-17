@@ -1,0 +1,3 @@
+# Auto-boot for VisionFive 2 from SD partition 3 (used by U-Boot's sdk_boot_env).
+# Keeps the DC8200/HDMI scanout alive by loading and jumping via the vf2go trampoline.
+boot2=pci enum; fatload ${bootdev} ${devnum}:${bootpart} 0x48000000 krnl.bin; fatload ${bootdev} ${devnum}:${bootpart} 0x46000000 visionfive2.dtb; fatload ${bootdev} ${devnum}:${bootpart} 0x47000000 vf2go.bin; go 0x47000000

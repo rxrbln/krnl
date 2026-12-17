@@ -159,14 +159,21 @@ struct Scan {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&net), sizeof(net), 2, 100)) != 0 ||
             !net.present) return;
         platform_bdf = net.pci_bdf;
-        if (known(NicBus::kPlatform, 0)) return;
-        NicDev* n = nullptr;
         if (net.io_port) {
-            n = probe_virtio_net_pci(ring, usr::pci_info_of(net));
+            if (known(NicBus::kPlatform, 0)) return;
+            if (NicDev* n = probe_virtio_net_pci(ring, usr::pci_info_of(net))) add(n, NicBus::kPlatform, 0);
+        } else if (net.mmio_va && net.kind == abi::kNetKindStarFiveGmac) {
+            for (uint32_t unit = 0; unit < 2; ++unit) {
+                if (known(NicBus::kPlatform, unit)) continue;
+                NicDev* gn = probe_starfive_gmac(ring, unit == 0 ? static_cast<uintptr_t>(net.mmio_va) : 0,
+                                                 net.irq, unit);
+                if (gn) add(gn, NicBus::kPlatform, unit);
+            }
         } else if (net.mmio_va) {
-            n = probe_virtio_net_mmio(ring, static_cast<uintptr_t>(net.mmio_va), usr::pci_info_of(net));
+            if (known(NicBus::kPlatform, 0)) return;
+            if (NicDev* n = probe_virtio_net_mmio(ring, static_cast<uintptr_t>(net.mmio_va), usr::pci_info_of(net)))
+                add(n, NicBus::kPlatform, 0);
         }
-        if (n) add(n, NicBus::kPlatform, 0);
     }
 
     void onchip() {

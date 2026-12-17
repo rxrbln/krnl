@@ -196,13 +196,9 @@ struct Fat32Fs {
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
         if (r != static_cast<int32_t>(len)) return false;
-        if (is_write && !ex.fat) {
-            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
-            sync.flags = abi::kSqeFlagShm;
-            sync.aux[0] = shm_id;
-            sync.offset = 0;
-            return usr::call_service(*ring, sync) >= 0;
-        }
+        // The block server keeps the sector in its write-back cache; fsync_all() flushes
+        // the whole cache and the drive once. Flushing here made every evicted 512-byte
+        // sector rewrite its whole 4 KiB page.
         return true;
     }
 

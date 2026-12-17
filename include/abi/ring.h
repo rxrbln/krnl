@@ -25,6 +25,7 @@ inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a ch
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
 inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
+inline constexpr uint32_t kShmPublic = 4u; // kShmCreate op_flags: any task that knows the id may map it
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
@@ -321,7 +322,14 @@ struct BlkDevInfo {
     uint64_t mmio_va; // Mapped VA including sub-page offset (e.g., 0x200 on aarch64)
     uint32_t irq;     // Delegated hardware IRQ (or 0 if polled)
     uint32_t pci_bdf; // pci_encode_bdf address + 1 if the device is a PCI function (0 = none)
+    uint32_t mmio_len; // Length of the mapped MMIO window (0 = one page)
+    uint32_t kind;     // Device kind: 0 = virtio-mmio, 1 = StarFive JH7110 MMC
 };
+
+inline constexpr uint32_t kNetKindVirtioMmio = 0;
+inline constexpr uint32_t kNetKindStarFiveGmac = 1;
+inline constexpr uint32_t kBlkKindVirtioMmio = 0;
+inline constexpr uint32_t kBlkKindStarFiveMmc = 1;
 
 struct FbBootInfo {
     uint64_t fb_va;

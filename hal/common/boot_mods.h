@@ -117,6 +117,24 @@ extern const uint8_t g_mod_glgears_end[];
 extern const uint8_t g_mod_bench_rt_start[];
 extern const uint8_t g_mod_bench_rt_end[];
 #endif
+#if defined(__riscv) && (__riscv_xlen == 64)
+extern const uint8_t g_mod_cnc_host_start[];
+extern const uint8_t g_mod_cnc_host_end[];
+extern const uint8_t g_mod_cnc_panel_start[];
+extern const uint8_t g_mod_cnc_panel_end[];
+extern const uint8_t g_mod_feed_start[];
+extern const uint8_t g_mod_feed_end[];
+extern const uint8_t g_mod_sshd_start[];
+extern const uint8_t g_mod_sshd_end[];
+extern const uint8_t g_mod_ssh_start[];
+extern const uint8_t g_mod_ssh_end[];
+extern const uint8_t g_mod_scp_start[];
+extern const uint8_t g_mod_scp_end[];
+extern const uint8_t g_mod_cnc_machine_json_start[];
+extern const uint8_t g_mod_cnc_machine_json_end[];
+extern const uint8_t g_mod_cnc_arc_ngc_start[];
+extern const uint8_t g_mod_cnc_arc_ngc_end[];
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 extern const uint8_t g_mod_intel_temp_drv_start[];
 extern const uint8_t g_mod_intel_temp_drv_end[];
@@ -203,6 +221,16 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
 #endif
 #if defined(__riscv)
     add("bench_rt",     g_mod_bench_rt_start, g_mod_bench_rt_end);
+#endif
+#if defined(__riscv) && (__riscv_xlen == 64)
+    add("cnc_host",  g_mod_cnc_host_start,  g_mod_cnc_host_end);
+    add("cnc_panel", g_mod_cnc_panel_start, g_mod_cnc_panel_end);
+    add("feed",      g_mod_feed_start,      g_mod_feed_end);
+    add("sshd",      g_mod_sshd_start,      g_mod_sshd_end);
+    add("ssh",       g_mod_ssh_start,       g_mod_ssh_end);
+    add("scp",       g_mod_scp_start,       g_mod_scp_end);
+    add("cnc_machine.json", g_mod_cnc_machine_json_start, g_mod_cnc_machine_json_end);
+    add("cnc_arc.ngc", g_mod_cnc_arc_ngc_start, g_mod_cnc_arc_ngc_end);
 #endif
 #if defined(__x86_64__) || defined(__i386__)
     add("intel-temp-drv", g_mod_intel_temp_drv_start, g_mod_intel_temp_drv_end);

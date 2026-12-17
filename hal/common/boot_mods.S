@@ -390,6 +390,64 @@ g_mod_bench_rt_start:
 g_mod_bench_rt_end:
 #endif
 
+#if defined(__riscv) && (__riscv_xlen == 64)
+.balign 16
+.global g_mod_cnc_host_start
+.global g_mod_cnc_host_end
+g_mod_cnc_host_start:
+    .incbin "cnc_host.elf"
+g_mod_cnc_host_end:
+
+.balign 16
+.global g_mod_cnc_panel_start
+.global g_mod_cnc_panel_end
+g_mod_cnc_panel_start:
+    .incbin "cnc_panel.elf"
+g_mod_cnc_panel_end:
+
+.balign 16
+.global g_mod_feed_start
+.global g_mod_feed_end
+g_mod_feed_start:
+    .incbin "feed.elf"
+g_mod_feed_end:
+
+.balign 16
+.global g_mod_sshd_start
+.global g_mod_sshd_end
+g_mod_sshd_start:
+    .incbin "ext2_sshd.elf"
+g_mod_sshd_end:
+
+.balign 16
+.global g_mod_ssh_start
+.global g_mod_ssh_end
+g_mod_ssh_start:
+    .incbin "ext2_ssh.elf"
+g_mod_ssh_end:
+
+.balign 16
+.global g_mod_scp_start
+.global g_mod_scp_end
+g_mod_scp_start:
+    .incbin "ext2_scp.elf"
+g_mod_scp_end:
+
+.balign 16
+.global g_mod_cnc_machine_json_start
+.global g_mod_cnc_machine_json_end
+g_mod_cnc_machine_json_start:
+    .incbin "cnc_machine.json"
+g_mod_cnc_machine_json_end:
+
+.balign 16
+.global g_mod_cnc_arc_ngc_start
+.global g_mod_cnc_arc_ngc_end
+g_mod_cnc_arc_ngc_start:
+    .incbin "cnc_arc.ngc"
+g_mod_cnc_arc_ngc_end:
+#endif
+
 #if defined(__x86_64__) || defined(__i386__)
 .balign 16
 .global g_mod_intel_temp_drv_start

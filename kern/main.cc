@@ -1576,6 +1576,17 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         kwrite_uint(g_dt_bus_devs.size());
         kwrite("\n");
     }
+    if (boot.fb_phys != 0) {
+        kwrite("[kern] boot-fb: pa=0x");
+        kwrite_hex(boot.fb_phys);
+        kwrite(" ");
+        kwrite_uint(boot.fb_width);
+        kwrite("x");
+        kwrite_uint(boot.fb_height);
+        kwrite("x");
+        kwrite_uint(boot.fb_bpp);
+        kwrite("\n");
+    }
     if (g_isa_dev_count > 0) {
         kwrite("[kern] isa: devices=");
         kwrite_uint(g_isa_dev_count);

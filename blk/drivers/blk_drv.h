@@ -168,6 +168,7 @@ BlkDev* probe_dw_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
+BlkDev* probe_starfive_mmc_mmio(abi::IoRing& ring, uintptr_t mmio_va);
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 enum class AhciProbe { First, Active, Empty };
 bool probe_ahci_ports(abi::IoRing& ring, const abi::PciDevInfo& info, usr::Vec<BlkDev*>& out, AhciProbe mode, uint32_t claimed);

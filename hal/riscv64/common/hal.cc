@@ -327,6 +327,14 @@ void map_all_ram() {
     const uint64_t first = make_pte(kern_phys(g_direct_l2), kPteV);
     g_kern_l3[256] = first;
 
+    if (riscv::kBoard.sv39_only) {
+        for (size_t g = 0; g < 254; ++g) g_kern_l2[256 + g] = g_direct_l2[g];
+        g_kern_l2[510] = kern_pte;
+        asm volatile("csrw satp, %0; sfence.vma" : : "r"(g_kernel_satp) : "memory");
+        *reinterpret_cast<volatile uint64_t*>(phys_ptr(hal_boot_satp_pa)) = g_kernel_satp;
+        return;
+    }
+
     const uint64_t sv48 = kSatpModeSv48 | (kern_phys(g_kern_l3) >> 12);
     uint64_t got = 0;
     asm volatile("sfence.vma; csrw satp, %1; csrr %0, satp; sfence.vma" : "=r"(got) : "r"(sv48) : "memory");
@@ -349,8 +357,16 @@ void map_all_ram() {
 }
 
 void init_mmu() {
-    // Direct map L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
-    g_direct_l2[0] = make_pte(0x00000000, mmio_pte_flags());
+    // All 1 GiB slots below RAM are supervisor-only identity MMIO (UARTs, PLIC, ...).
+    const uint64_t mmio_flags = mmio_pte_flags();
+    const uint64_t mmio_gibs = g_hw.ram_base >> 30;
+    for (uint64_t slot = 0; slot < mmio_gibs && slot < 512; ++slot)
+        g_direct_l2[slot] = make_pte(slot << 30, mmio_flags);
+    // A PCIe ECAM above the first GiB (VisionFive 2 pcie0 at 0x9_40000000) gets its own slot.
+    if (g_hw.ecam_buses != 0 && g_hw.ecam_base >= kGiga) {
+        const uint64_t slot = g_hw.ecam_base >> 30;
+        if (slot < 512u) g_direct_l2[slot] = make_pte(g_hw.ecam_base & ~(kGiga - 1u), mmio_flags);
+    }
     map_ram();
 
     g_kernel_satp = kSatpModeSv39 | (kern_phys(g_kern_l2) >> 12);
@@ -871,6 +887,9 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
     if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
+    if (riscv::kBoard.pci_addr_valid && !riscv::kBoard.pci_addr_valid(bus, slot)) return 0xFFFFFFFFu;
+    if (riscv::kBoard.hide_pci_rc_bars && bus == 0 && slot == 0 && func == 0 && (offset == 0x10u || offset == 0x14u))
+        return 0xFFFFFFFFu;
     const uintptr_t addr = phys_ptr(g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
@@ -880,6 +899,8 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
     if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
+    if (riscv::kBoard.pci_addr_valid && !riscv::kBoard.pci_addr_valid(bus, slot)) return;
+    if (riscv::kBoard.hide_pci_rc_bars && bus == 0 && slot == 0 && func == 0 && (offset == 0x10u || offset == 0x14u)) return;
     const uintptr_t addr = phys_ptr(g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
@@ -926,12 +947,24 @@ void wait_for_interrupt() {
     asm volatile("wfi; csrs sstatus, %0; csrc sstatus, %0" : : "r"(kSstatusSie) : "memory");
 }
 
-[[noreturn]] void shutdown() {
-    register uintptr_t a0 asm("a0") = 0;
-    register uintptr_t a1 asm("a1") = 0;
+uintptr_t sbi_srst(uintptr_t reset_type, uintptr_t reset_reason) {
+    register uintptr_t a0 asm("a0") = reset_type;
+    register uintptr_t a1 asm("a1") = reset_reason;
     register uintptr_t a6 asm("a6") = 0;
     register uintptr_t a7 asm("a7") = 0x53525354;
-    asm volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
+    asm volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a6), "r"(a7) : "memory");
+    return a0;
+}
+
+[[noreturn]] void shutdown() {
+    (void)sbi_srst(0, 0);
+    halt();
+}
+
+[[noreturn]] void reboot() {
+    if (riscv::kBoard.reboot) riscv::kBoard.reboot();
+    // SBI SRST: 1 = cold reboot, 2 = warm reboot; fall back to shutdown on old firmware.
+    if (sbi_srst(1, 0) != 0 && sbi_srst(2, 0) != 0) shutdown();
     halt();
 }
 
@@ -1028,7 +1061,15 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     asm volatile("mv tp, %0" : : "r"(&g_cpu[0]));
 
     discover(hart_id, dtb_addr);
+    if (riscv::kBoard.mae_pt_bits) {
+        uint64_t sxstatus = 0;
+        asm volatile("csrr %0, 0x5c0" : "=r"(sxstatus));
+        g_hw.thead_mae = (sxstatus & (1ULL << 21)) != 0;
+    }
     init_mmu();
+    riscv::BootFb boot_fb{};
+    if (riscv::kBoard.framebuffer) (void)riscv::kBoard.framebuffer(g_mem, boot_fb);
+    if (boot_fb.note) for (const char* p = boot_fb.note; *p; ++p) console_putc(*p);
     init_cpu_records(phys_ptr(dtb_addr)); // may be beyond the identity map
     {
         hal::fdt::FdtView fdt;
@@ -1080,12 +1121,14 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_run_current = task_run_current,
         .pci_read32 = pci_read32,
         .pci_write32 = pci_write32,
+        .pci_addr_valid = riscv::kBoard.pci_addr_valid,
         .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .reboot = reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = riscv::kBoard.rtc_secs,
         .wait_for_interrupt = wait_for_interrupt,
@@ -1120,11 +1163,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .net_irq = 0,
         .arch_name = "riscv64",
         .platform_name = riscv::kBoard.name,
-        .fb_phys = g_fdt_fb.found ? g_fdt_fb.base : 0,
-        .fb_width = g_fdt_fb.width,
-        .fb_height = g_fdt_fb.height,
-        .fb_pitch = g_fdt_fb.stride,
-        .fb_bpp = g_fdt_fb.bpp,
+        .fb_phys = boot_fb.phys ? boot_fb.phys : (g_fdt_fb.found ? g_fdt_fb.base : 0),
+        .fb_width = boot_fb.phys ? boot_fb.width : g_fdt_fb.width,
+        .fb_height = boot_fb.phys ? boot_fb.height : g_fdt_fb.height,
+        .fb_pitch = boot_fb.phys ? boot_fb.pitch : g_fdt_fb.stride,
+        .fb_bpp = boot_fb.phys ? boot_fb.bpp : g_fdt_fb.bpp,
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = g_direct_base,

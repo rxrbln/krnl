@@ -264,7 +264,7 @@ ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
 BOARD_DIR := $(HAL_DIR)
 HAL_DIR   := hal/riscv64/common
-KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,0x80400000)
+KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000))
 endif
 
 COMMON_FLAGS := \
@@ -524,6 +524,15 @@ USER_ELFS += $(USER_DIR)/bench_rt.elf # in the boot image too, for boards withou
 endif
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
+# CNC HMI / realtime host / G-code feeder, ported from cnc_rivr to rv64-krnl
+CNC_DIR ?= ../cnc/cnc_rivr
+ifeq ($(ARCH),riscv64)
+CNC_ELFS := $(USER_DIR)/cnc_host.elf $(USER_DIR)/cnc_panel.elf $(USER_DIR)/feed.elf
+CNC_RIVR_SRCS := $(wildcard $(CNC_DIR)/src/*.rv $(CNC_DIR)/src/arch/rv64-krnl/*.rv)
+CNC_RIVR_FLAGS := --target rv64-krnl -O2 -I $(CNC_DIR)/src/arch/rv64-krnl -I $(CNC_DIR)/src
+USER_ELFS += $(CNC_ELFS)
+endif
+
 .PHONY: all run test test-gl-lists test-glgears clean bench
 bench: $(BENCH_ELFS)
 
@@ -579,6 +588,10 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/trap.o \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
+
+ifeq ($(PLATFORM),visionfive2)
+HAL_OBJS += $(BUILD_DIR)/hal/boot_logo.o
+endif
 
 ifeq ($(ARCH),riscv64)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
@@ -660,10 +673,10 @@ VF2_DTS := $(VF2_DTS_DIR)/visionfive2.dts
 VF2_DTB := $(BUILD_DIR)/visionfive2.dtb
 VF2_DTS_DEPS := $(shell find $(VF2_DTS_DIR) -type f)
 
-all: $(BUILD_DIR)/vf2.itb
+all: $(BUILD_DIR)/vf2.itb $(BUILD_DIR)/vf2go.bin
 
 .PHONY: fit
-fit: $(BUILD_DIR)/vf2.itb
+fit: $(BUILD_DIR)/vf2.itb $(BUILD_DIR)/vf2go.bin
 
 $(BUILD_DIR)/krnl.bin: $(TARGET)
 	@mkdir -p $(dir $@)
@@ -677,6 +690,43 @@ $(VF2_DTB): $(VF2_DTS) $(VF2_DTS_DEPS)
 $(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin $(VF2_DTB) scripts/mkfit.py scripts/vf2.its.in
 	@mkdir -p $(dir $@)
 	FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(KRNL_BASE) $(VF2_DTB) $@ $(BUILD_DIR)/vf2.its
+
+# U-Boot `go` trampoline: keeps the DC8200/HDMI scanout alive, sets a0/a1 and
+# jumps to the kernel (avoids bootm's device teardown).
+GO_ADDR ?= 0x47000000
+$(BUILD_DIR)/vf2go.elf: hal/riscv64/visionfive2/go.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $(BUILD_DIR)/vf2go.o
+	$(LD) -Ttext=$(GO_ADDR) -e _start -nostdlib -o $@ $(BUILD_DIR)/vf2go.o
+
+$(BUILD_DIR)/vf2go.bin: $(BUILD_DIR)/vf2go.elf
+	llvm-objcopy -O binary $< $@
+else ifeq ($(PLATFORM),milkv-duos)
+FIT_LOAD_ADDR ?= 0x80200000
+FIT_FDT_LOAD_ADDR ?= 0x81f00000
+DUOS_DTS_DIR := hal/riscv64/milkv-duos/dts
+DUOS_DTS := $(DUOS_DTS_DIR)/sg2000-milkv-duo-s.dts
+DUOS_DTB := $(BUILD_DIR)/sg2000-milkv-duo-s.dtb
+DUOS_DTS_DEPS := $(shell find $(DUOS_DTS_DIR) -type f)
+DUOS_ITB := $(BUILD_DIR)/milkv-duos.itb
+
+all: $(DUOS_ITB)
+
+.PHONY: fit
+fit: $(DUOS_ITB)
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	@mkdir -p $(dir $@)
+	llvm-objcopy -O binary $< $@
+
+$(DUOS_DTB): $(DUOS_DTS) $(DUOS_DTS_DEPS)
+	@mkdir -p $(dir $@)
+	clang -E -nostdinc -undef -x assembler-with-cpp -I$(DUOS_DTS_DIR) -I$(DUOS_DTS_DIR)/include $(DUOS_DTS) -o $(BUILD_DIR)/sg2000-milkv-duo-s.dts
+	dtc -I dts -O dtb -o $@ $(BUILD_DIR)/sg2000-milkv-duo-s.dts
+
+$(DUOS_ITB): $(BUILD_DIR)/krnl.bin $(DUOS_DTB) scripts/mkfit.py scripts/milkv-duos.its.in
+	@mkdir -p $(dir $@)
+	FIT_TEMPLATE=$(CURDIR)/scripts/milkv-duos.its.in FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(FIT_LOAD_ADDR) $(DUOS_DTB) $@ $(BUILD_DIR)/milkv-duos.its
 endif
 
 ifeq ($(ARCH),x86)
@@ -709,6 +759,10 @@ else ifeq ($(PLATFORM),visionfive2)
 	@exit 1
 else ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 	@echo "Use make ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1 pine-sd"
+	@exit 1
+else ifeq ($(PLATFORM),milkv-duos)
+	@echo "Milk-V Duo S FIT image: $(BUILD_DIR)/milkv-duos.itb"
+	@echo "Copy milkv-duos.itb to the boot FAT partition and load it from U-Boot (bootm)."
 	@exit 1
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
@@ -979,6 +1033,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_probe.o \
 	$(USER_DIR)/blk_ipc.o \
 	$(USER_DIR)/blk_virtio.o \
+	$(USER_DIR)/blk_starfive_mmc.o \
 	$(USER_DIR)/blk_ahci.o \
 	$(USER_DIR)/blk_nvme.o \
 	$(USER_DIR)/blk_sunxi_mmc.o \
@@ -1011,6 +1066,10 @@ $(USER_DIR)/blk_ipc.o: blk/drivers/blk-ipc/driver.cc $(BLK_DRV_H) user/common/ri
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_virtio.o: blk/drivers/virtio-blk/driver.cc $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_starfive_mmc.o: blk/drivers/starfive-mmc/driver.cc $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1103,7 +1162,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h blk/blk-srv/part
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -1690,6 +1749,20 @@ rivr/build/rivr:
 $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@,rm -f $@ && touch $@)
+
+ifeq ($(ARCH),riscv64)
+$(USER_DIR)/cnc_host.elf: $(CNC_DIR)/src/main.rv $(CNC_RIVR_SRCS) $(RIVR_RUNTIME_DEPS)
+	@mkdir -p $(dir $@)
+	rivr/build/rivr $(CNC_RIVR_FLAGS) $< -o $@
+
+$(USER_DIR)/cnc_panel.elf: $(CNC_DIR)/src/panel.rv $(CNC_RIVR_SRCS) $(RIVR_RUNTIME_DEPS)
+	@mkdir -p $(dir $@)
+	rivr/build/rivr $(CNC_RIVR_FLAGS) $< -o $@
+
+$(USER_DIR)/feed.elf: $(CNC_DIR)/src/feed.rv $(CNC_RIVR_SRCS) $(RIVR_RUNTIME_DEPS)
+	@mkdir -p $(dir $@)
+	rivr/build/rivr $(CNC_RIVR_FLAGS) $< -o $@
+endif
 
 $(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2651,9 +2724,17 @@ $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 	@mkdir -p $(dir $@)
 	@if [ -s $< ]; then $(BOOT_STRIP) -o $@ $<; else cp $< $@; fi
 
-$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf
+$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf $(USER_DIR)/ext2_sshd.elf $(USER_DIR)/ext2_ssh.elf $(USER_DIR)/ext2_scp.elf assets/cnc_machine.json assets/cnc_arc.ngc
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -c $< -o $@
+
+$(BUILD_DIR)/boot_logo.bin: assets/LogoRopa.png scripts/mk_boot_logo.py
+	@mkdir -p $(dir $@)
+	python3 scripts/mk_boot_logo.py $< $@
+
+$(BUILD_DIR)/hal/boot_logo.o: hal/riscv64/visionfive2/boot_logo.S $(BUILD_DIR)/boot_logo.bin
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -I$(BUILD_DIR) -c $< -o $@
 
 $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)

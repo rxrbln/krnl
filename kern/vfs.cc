@@ -499,9 +499,11 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (str_eq(resolved, resolved_len, "/proc/mounts")) {
         return found(FdKind::kProcMounts);
     }
-    if (resolved_len > 6 && prefix_matches(resolved, resolved_len, "/boot", 5)) {
-        const char* mname = resolved + 6;
-        const size_t mlen = resolved_len - 6;
+    if ((resolved_len > 6 && prefix_matches(resolved, resolved_len, "/boot", 5)) ||
+        (resolved_len > 5 && prefix_matches(resolved, resolved_len, "/bin", 4))) {
+        const bool is_boot = resolved[1] == 'b' && resolved[2] == 'o';
+        const char* mname = resolved + (is_boot ? 6 : 5);
+        const size_t mlen = resolved_len - (is_boot ? 6u : 5u);
         for (uint32_t i = 0; i < g_boot->module_count; ++i) {
             if (str_eq(mname, mlen, g_boot->modules[i].name)) {
                 return found(FdKind::kBootElf, i);
@@ -605,6 +607,7 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (str_eq(resolved, dir_len, "/tmp"))  return found(FdKind::kVfsDir, 4);
     if (str_eq(resolved, dir_len, "/etc"))  return found(FdKind::kVfsDir, 5);
     if (str_eq(resolved, dir_len, "/boot")) return found(FdKind::kVfsDir, 6);
+    if (str_eq(resolved, dir_len, "/bin"))  return found(FdKind::kVfsDir, 6);
     if (str_eq(resolved, dir_len, "/srv"))  return found(FdKind::kVfsDir, 8);
     if (dir_len > 6 && prefix_matches(resolved, dir_len, "/proc", 5)) {
         // Parse "/proc/<pid>" or "/proc/<pid>/status"
@@ -940,7 +943,7 @@ int32_t set_dma_keep(const Task& t, const abi::Sqe& sqe) {
 
 bool shm_can_access_locked(uint32_t task_slot, uint32_t shm_id) {
     const ShmObject* o = shm_obj_locked(shm_id);
-    return o && (o->sealed || o->allowed.has(task_slot));
+    return o && (o->sealed || o->is_public || o->allowed.has(task_slot));
 }
 
 hal::PhysAddr shm_page_pa(uint32_t shm_id, size_t page) {
@@ -2444,7 +2447,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 out += g_boot->modules[i].name;
             }
         } else if (fd.server_fid == 7) { // /
-            static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "net", "proc", "srv", "tmp"};
+            static constexpr const char* kRootDirs[] = {"bin", "boot", "dev", "etc", "net", "proc", "srv", "tmp"};
             struct RootEntry {
                 const char* data;
                 size_t len;

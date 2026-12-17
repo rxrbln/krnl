@@ -152,6 +152,8 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             const abi::PciDevInfo pci = usr::pci_info_of(info);
             const uint32_t bdf = info.pci_bdf ? info.pci_bdf - 1u : kNoPci;
             if (info.io_port != 0) (void)f.add(probe_virtio_blk_pci(ring, pci), bdf);
+            else if (info.mmio_va != 0 && info.kind == abi::kBlkKindStarFiveMmc)
+                (void)f.add(probe_starfive_mmc_mmio(ring, static_cast<uintptr_t>(info.mmio_va)), kNoPci);
             else if (info.mmio_va != 0) (void)f.add(probe_virtio_blk_mmio(ring, static_cast<uintptr_t>(info.mmio_va), pci), bdf);
         }
     }

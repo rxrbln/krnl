@@ -12,7 +12,7 @@ constexpr uintptr_t kGoldfishRtc = 0x00101000;
 
 uintptr_t g_virtio_base = 0; // the lowest slot
 
-void find_virtio(const hal::fdt::Node& n) {
+void find_virtio(const hal::fdt::Node& n, riscv::Platform& /*hw*/) {
     uint64_t addr = 0, size = 0;
     if (!n.has_compatible("virtio,mmio") || !n.get_reg(0, addr, size) || addr == 0) return;
     if (g_virtio_base == 0 || addr < g_virtio_base) g_virtio_base = static_cast<uintptr_t>(addr);
