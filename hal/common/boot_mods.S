@@ -348,6 +348,40 @@ g_mod_vkdemo_end:
 g_mod_glgears_start:
     .incbin "glgears.elf"
 g_mod_glgears_end:
+#ifdef KRNL_SDL12_TEST
+.balign 4096
+.global g_mod_sdl12smoke_start, g_mod_sdl12smoke_end
+g_mod_sdl12smoke_start:
+    .incbin "sdl12smoke.elf"
+g_mod_sdl12smoke_end:
+.balign 4096
+.global g_mod_sdl12gray_start, g_mod_sdl12gray_end
+g_mod_sdl12gray_start:
+    .incbin "sdl12gray.elf"
+g_mod_sdl12gray_end:
+#elif defined(KRNL_SDL2_TEST)
+.balign 4096
+.global g_mod_sdl2smoke_start, g_mod_sdl2smoke_end
+g_mod_sdl2smoke_start:
+    .incbin "sdl2smoke.elf"
+g_mod_sdl2smoke_end:
+.balign 4096
+.global g_mod_sdl2chess_start, g_mod_sdl2chess_end
+g_mod_sdl2chess_start:
+    .incbin "sdl2chess.elf"
+g_mod_sdl2chess_end:
+#elif defined(KRNL_SDL3_TEST)
+.balign 4096
+.global g_mod_sdl3smoke_start, g_mod_sdl3smoke_end
+g_mod_sdl3smoke_start:
+    .incbin "sdl3smoke.elf"
+g_mod_sdl3smoke_end:
+.balign 4096
+.global g_mod_sdl3clear_start, g_mod_sdl3clear_end
+g_mod_sdl3clear_start:
+    .incbin "sdl3clear.elf"
+g_mod_sdl3clear_end:
+#endif
 
 #if defined(__x86_64__) || defined(__i386__)
 .balign 16

@@ -153,6 +153,22 @@ USER_LIB := build/$(ARCH)/libusr.a
 LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
+ifeq ($(SDL12_TEST),1)
+BUILD_DIR := $(BUILD_DIR)-sdl12
+ifeq ($(SDL12_SRC),)
+$(error SDL12_TEST requires SDL12_SRC pointing at sdl12-compat release-1.2.78)
+endif
+else ifeq ($(SDL2_TEST),1)
+BUILD_DIR := $(BUILD_DIR)-sdl2
+ifeq ($(SDL2_SRC),)
+$(error SDL2_TEST requires SDL2_SRC pointing at sdl2-compat release-2.32.76)
+endif
+else ifeq ($(SDL3_TEST),1)
+BUILD_DIR := $(BUILD_DIR)-sdl3
+ifeq ($(SDL3_SRC),)
+$(error SDL3_TEST requires SDL3_SRC pointing at SDL release-3.4.22)
+endif
+endif
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 
 COMMON_FLAGS := \
@@ -1624,6 +1640,22 @@ $(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h gpu/core/ut
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vksuite.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
+
+ifneq ($(SDL3_SRC),)
+include user/libsdl3/sdl3.mk
+endif
+ifneq ($(SDL2_SRC),)
+ifeq ($(SDL3_SRC),)
+$(error SDL2_SRC requires SDL3_SRC pointing at SDL release-3.4.22)
+endif
+include user/libsdl2/sdl2.mk
+endif
+ifneq ($(SDL12_SRC),)
+ifeq ($(SDL2_SRC),)
+$(error SDL12_SRC requires SDL2_SRC pointing at sdl2-compat release-2.32.76)
+endif
+include user/libsdl12/sdl12.mk
+endif
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip

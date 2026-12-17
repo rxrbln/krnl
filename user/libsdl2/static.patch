@@ -1,0 +1,55 @@
+--- sdl2_compat.c
++++ sdl2_compat.c
+@@ -138,3 +138,4 @@
+     typedef rc (SDLCALL *SDL3_##fn##_t) params; \
+-    static SDL3_##fn##_t SDL3_##fn = NULL;
++    extern rc SDLCALL KRNL_SDL_##fn params; \
++    static SDL3_##fn##_t const SDL3_##fn = KRNL_SDL_##fn;
+ #endif
+@@ -388,3 +389,10 @@
+ static char loaderror[256];
+-#if defined(_WIN32)
++/* krnl links SDL3 privately. Retain the upstream version and quirk checks. */
++#if defined(__krnl__)
++    #if SDL2_COMPAT_VERSION_MINOR != 32 || SDL2_COMPAT_VERSION_PATCH != 76
++    #error Use sdl2-compat release-2.32.76
++    #endif
++    static bool Loaded_SDL3;
++    #define LoadSDL3Library() (Loaded_SDL3 = true)
++#elif defined(_WIN32)
+     static HMODULE Loaded_SDL3 = NULL;
+@@ -480,2 +488,5 @@
+
++#ifdef __krnl__
++static void UnloadSDL3(void) { Loaded_SDL3 = false; }
++#else
+ static void *
+@@ -502,2 +513,3 @@
+ }
++#endif
+
+@@ -648,2 +660,14 @@
+ }
++#elif defined(__krnl__)
++static void OS_GetExeName(char *buf, const unsigned maxpath, bool *use_base_path)
++{
++    /* The first NUL-delimited field is argv[0]. Quirks use its basename. */
++    FILE *fp = fopen("/proc/argv", "rb");
++    size_t n = fp ? fread(buf, 1, maxpath - 1, fp) : 0;
++    if (fp) {
++        fclose(fp);
++    }
++    buf[n] = '\0';
++    *use_base_path = true;
++}
+ #else
+@@ -1080,4 +1104,2 @@
+         } else {
+-            /* Load SDL_GetVersion() alone first to allow us to check and log the required SDL3 version */
+-            SDL3_GetVersion = (SDL3_GetVersion_t) LoadSDL3Symbol("SDL_GetVersion", &okay);
+             if (okay) {
+@@ -1139,4 +1161,2 @@
+             }
+-            #define SDL3_SYM(rc,fn,params,args,ret) SDL3_##fn = (SDL3_##fn##_t) LoadSDL3Symbol("SDL_" #fn, &okay);
+-            #include "sdl3_syms.h"
+             if (!okay) {

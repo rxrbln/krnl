@@ -1,0 +1,49 @@
+--- SDL12_compat.c
++++ SDL12_compat.c
+@@ -109,3 +109,4 @@
+     typedef rc (SDLCALL *SDL20_##fn##_t) params; \
+-    static SDL20_##fn##_t SDL20_##fn = NULL;
++    extern rc SDLCALL KRNL2_SDL_##fn params; \
++    static SDL20_##fn##_t const SDL20_##fn = KRNL2_SDL_##fn;
+ #endif
+@@ -1248,3 +1249,11 @@
+ static char loaderror[256];
+-#if defined(_WIN32)
++/* krnl resolves the private SDL2 entry points at static link time. */
++#if defined(__krnl__)
++    #if SDL12_COMPAT_VERSION != 78
++    #error Use sdl12-compat release-1.2.78
++    #endif
++    #define SDL20_REQUIRED_VER SDL_VERSIONNUM(2,0,7)
++    static SDL_bool Loaded_SDL20;
++    #define LoadSDL20Library() (Loaded_SDL20 = SDL_TRUE)
++#elif defined(_WIN32)
+     #define DIRSEP "\\"
+@@ -1357,2 +1366,5 @@
+
++#ifdef __krnl__
++static void UnloadSDL20(void) { Loaded_SDL20 = SDL_FALSE; }
++#else
+ static void *
+@@ -1379,2 +1391,3 @@
+ }
++#endif
+
+@@ -1527,2 +1540,12 @@
+     }
++}
++#elif defined(__krnl__)
++static void OS_GetExeName(char *buf, const unsigned maxpath)
++{
++    FILE *fp = fopen("/proc/argv", "rb");
++    size_t n = fp ? fread(buf, 1, maxpath - 1, fp) : 0;
++    if (fp) {
++        fclose(fp);
++    }
++    buf[n] = '\0';
+ }
+@@ -1727,4 +1750,2 @@
+         } else {
+-            #define SDL20_SYM(rc,fn,params,args,ret) SDL20_##fn = (SDL20_##fn##_t) LoadSDL20Symbol("SDL_" #fn, &okay);
+-            #include "SDL20_syms.h"
+             if (okay) {

@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include <SDL3/SDL_platform_defines.h>
+
+#define SDL_PLATFORM_PRIVATE 1
+#define SDL_PLATFORM_PRIVATE_NAME "krnl"
+#define HAVE_LIBC 1
+#define HAVE_O_CLOEXEC 1
+#define HAVE_STDARG_H 1
+#define HAVE_STDDEF_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_STDIO_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_FLOAT_H 1
+#define HAVE_MATH_H 1
+#define HAVE_GCC_SYNC_LOCK_TEST_AND_SET 1
+#define HAVE_MALLOC 1
+#define HAVE_CALLOC 1
+#define HAVE_REALLOC 1
+#define HAVE_FREE 1
+#define HAVE_MEMCPY 1
+#define HAVE_MEMMOVE 1
+#define HAVE_MEMSET 1
+#define HAVE_MEMCMP 1
+#define HAVE_STRLEN 1
+#define HAVE_CLOCK_GETTIME 1
+#define HAVE_NANOSLEEP 1
+#define HAVE_GMTIME_R 1
+#define HAVE_LOCALTIME_R 1
+#define SDL_TIMER_UNIX 1
+#define SDL_TIME_UNIX 1
+#define SDL_THREAD_PTHREAD 1
+#define SDL_THREAD_PTHREAD_RECURSIVE_MUTEX 1
+#define SDL_VIDEO_OPENGL 1
+#define SDL_FSOPS_POSIX 1
+#define SDL_LOADSO_DUMMY 1
+#define SDL_PROCESS_DUMMY 1
+#define SDL_CAMERA_DRIVER_DUMMY 1
+#define SDL_DIALOG_DUMMY 1
+#define SDL_TRAY_DUMMY 1
+#define SDL_JOYSTICK_DISABLED 1
+#define SDL_HAPTIC_DISABLED 1
+#define SDL_HIDAPI_DISABLED 1
+#define SDL_SENSOR_DISABLED 1
+#define SDL_POWER_DISABLED 1
+#define SDL_GPU_DISABLED 1

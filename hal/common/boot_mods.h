@@ -105,6 +105,16 @@ extern const uint8_t g_mod_vkdemo_start[];
 extern const uint8_t g_mod_vkdemo_end[];
 extern const uint8_t g_mod_glgears_start[];
 extern const uint8_t g_mod_glgears_end[];
+#ifdef KRNL_SDL12_TEST
+extern const uint8_t g_mod_sdl12smoke_start[], g_mod_sdl12smoke_end[];
+extern const uint8_t g_mod_sdl12gray_start[], g_mod_sdl12gray_end[];
+#elif defined(KRNL_SDL2_TEST)
+extern const uint8_t g_mod_sdl2smoke_start[], g_mod_sdl2smoke_end[];
+extern const uint8_t g_mod_sdl2chess_start[], g_mod_sdl2chess_end[];
+#elif defined(KRNL_SDL3_TEST)
+extern const uint8_t g_mod_sdl3smoke_start[], g_mod_sdl3smoke_end[];
+extern const uint8_t g_mod_sdl3clear_start[], g_mod_sdl3clear_end[];
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 extern const uint8_t g_mod_intel_temp_drv_start[];
 extern const uint8_t g_mod_intel_temp_drv_end[];
@@ -179,6 +189,16 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
+#ifdef KRNL_SDL12_TEST
+    add("sdl12smoke", g_mod_sdl12smoke_start, g_mod_sdl12smoke_end);
+    add("sdl12gray", g_mod_sdl12gray_start, g_mod_sdl12gray_end);
+#elif defined(KRNL_SDL2_TEST)
+    add("sdl2smoke", g_mod_sdl2smoke_start, g_mod_sdl2smoke_end);
+    add("sdl2chess", g_mod_sdl2chess_start, g_mod_sdl2chess_end);
+#elif defined(KRNL_SDL3_TEST)
+    add("sdl3smoke", g_mod_sdl3smoke_start, g_mod_sdl3smoke_end);
+    add("sdl3clear", g_mod_sdl3clear_start, g_mod_sdl3clear_end);
+#endif
 #if defined(__x86_64__) || defined(__i386__)
     add("intel-temp-drv", g_mod_intel_temp_drv_start, g_mod_intel_temp_drv_end);
     add("intel-power-drv", g_mod_intel_power_drv_start, g_mod_intel_power_drv_end);
