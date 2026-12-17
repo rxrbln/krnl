@@ -91,6 +91,9 @@ boot them.
 
 - `scripts/hw-serial.sh <seconds> <command>` types one shell command (or several, separated by
   newlines) in one burst and prints the reply. `HW_PACE=<ms>` spaces the characters instead.
+- The scripts have no default console or reset: `HW_TTY` (serial) or `HW_HOST` (rshd), and for
+  hw-cycle.sh `HW_RESET`, must be given. The serial cable moves between test machines, and a line typed
+  into the wrong one starts services there; check which machine the console shows before using it.
 - `~/nanokvm.sh status|reset|power|power-off [s]` drives the ATX reset and power buttons.
 - `scripts/hw-cycle.sh <tag> [command...]` resets the machine, waits for the `krnl$` prompt and runs
   the commands. The boot and command logs go to `tmp/hw/boot-<tag>.log` and `run-<tag>.log`.
@@ -99,7 +102,7 @@ boot them.
 Example, GPU bring-up after a deploy:
 
 ```
-WAIT=45 scripts/hw-cycle.sh gpu "svc start gpu-srv" "cat /dev/fb0/ctl" fbtest
+HW_TTY=/dev/ttyUSB0 HW_RESET="$HOME/nanokvm.sh reset" WAIT=45 scripts/hw-cycle.sh gpu "svc start gpu-srv" "cat /dev/fb0/ctl" fbtest
 ```
 
 Drivers report bring-up progress and failures on the console (`[nv-tesla] ...`). `devmgr` and
@@ -113,7 +116,7 @@ Drivers report bring-up progress and failures on the console (`[nv-tesla] ...`).
 use rshd instead of the serial console:
 
 ```
-HW_HOST=192.168.1.56 scripts/hw-gpu-up.sh <tag>
+HW_HOST=192.168.1.56 HW_RESET="$HOME/nanokvm.sh reset" scripts/hw-gpu-up.sh <tag>
 HW_HOST=192.168.1.56 scripts/hw-serial.sh 30 "cat /dev/fb0/ctl"
 ```
 

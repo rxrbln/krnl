@@ -265,6 +265,7 @@ struct Parser {
     int32_t gs_size(int32_t n, const Token& at);
     void io_block(const Quals& q);
     const char* view_ext(const Symbol& s) const;
+    void need_ext(const Token& at, const Symbol& s, const char* ext_name);
     void per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm);
     bool io_base_ok(const Type& t) const;
     bool block_members(const Quals& q, Vec<Member>& mem);
@@ -276,6 +277,8 @@ struct Parser {
     void external();
     uint32_t declaration(const Quals& q, const Type& t, bool prec, const Token& at);
     uint32_t declarator(const Quals& q, Type t, const Token& name, bool local);
+    uint32_t max_elems(Bi b) const;
+    void sum_distances(const Token& name);
     void redeclare_builtin(const Quals& q, const Type& t, const Token& name, uint32_t init);
     void check_io_type(const Quals& q, const Type& t, const Token& name);
     uint32_t switch_stmt();
@@ -299,6 +302,7 @@ uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
     Symbol& s = sh.syms[sid];
     s.flags |= kSymUsed;
     if (s.hidden) error(at, "not a member of the redeclared gl_PerVertex");
+    if (const char* x = s.qual == Qual::kGeomIn ? view_ext(s) : nullptr) need_ext(at, s, x);
     coord_used |= s.bi == Bi::kFragCoord;
     depth_used |= s.bi == Bi::kFragDepth;
     if (const bool in = s.qual == Qual::kGeomIn; sh.stage != Stage::kFragment && per_vertex_member(s.bi) && !pv_decl[in]) sh.per_vertex_bare[in] = true;
@@ -309,13 +313,20 @@ uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
     return node(NK::kVar, s.type, at, sid);
 }
 
-// Extension that gl_Layer and gl_ViewportIndex need in this stage and which is not enabled, null when none
+// Extension that gl_Layer, gl_ViewportIndex and gl_CullDistance need in this stage and which is not enabled, null when none
 const char* Parser::view_ext(const Symbol& s) const {
+    if (s.bi == Bi::kCullDistance) return ext[kExtCullDist] ? nullptr : "GL_ARB_cull_distance";
     if (s.bi != Bi::kLayer && s.bi != Bi::kViewport) return nullptr;
     if (sh.stage == Stage::kFragment) return ext[kExtFragLayer] ? nullptr : "GL_ARB_fragment_layer_viewport";
     if (sh.stage == Stage::kGeometry) return s.bi == Bi::kLayer || ext[kExtViewport] ? nullptr : "GL_ARB_viewport_array";
     if (s.bi == Bi::kLayer) return ext[kExtVsLayer] ? nullptr : "GL_AMD_vertex_shader_layer";
     return ext[kExtVsViewport] ? nullptr : "GL_AMD_vertex_shader_viewport_index";
+}
+
+void Parser::need_ext(const Token& at, const Symbol& s, const char* ext_name) {
+    Str m;
+    m << sh.names.str(s.name) << " requires '#extension " << ext_name << '\'';
+    error(at, m.c_str());
 }
 
 // Validates an l-value and marks written symbols
@@ -614,7 +625,7 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
         const Node& b = inner ? sh.nodes[bn.a] : bn;
         if (!size && b.kind == NK::kVar && sh.syms[b.a].qual == Qual::kGeomIn && &b == &bn) size = 6; // until the layout is known
         if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord) size = sh.opt.max_texture_coords;
-        if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kClipDistance) size = sh.opt.max_clip_planes;
+        if (!size && b.kind == NK::kVar && is_distance(sh.syms[b.a].bi)) size = max_elems(sh.syms[b.a].bi);
         if (v < 0 || (size && static_cast<uint32_t>(v) >= size)) {
             Str m;
             m << "index " << v << " out of range";
@@ -1159,9 +1170,7 @@ uint32_t Parser::primary() {
             return err_node(t);
         }
         if (const char* x = view_ext(sh.syms[e->id])) {
-            Str m;
-            m << sh.names.str(t.val) << " requires '#extension " << x << '\'';
-            error(t, m.c_str());
+            need_ext(t, sh.syms[e->id], x);
             return err_node(t);
         }
         return sym_ref(e->id, t);
@@ -1757,7 +1766,7 @@ void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm)
     for (const Symbol& m : mem) {
         Symbol* o = nullptr;
         for (uint32_t k : own)
-            if ((in ? sh.syms[k].io_name : sh.syms[k].name) == m.io_name) o = &sh.syms[k];
+            if ((in ? sh.syms[k].io_name : sh.syms[k].name) == m.io_name && !view_ext(sh.syms[k])) o = &sh.syms[k];
         const bool arr = o && o->type.dims() > (in ? 1u : 0u);
         // The vertex shader extensions put these into the block, too
         for (uint32_t k = 0; !o && sh.stage == Stage::kVertex && k < sh.prelude_syms; ++k)
@@ -1766,13 +1775,14 @@ void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm)
             error(nm, "gl_PerVertex redeclared with a member the built-in block does not have");
             continue;
         }
-        const uint32_t max = o->bi == Bi::kTexCoord ? sh.opt.max_texture_coords : sh.opt.max_clip_planes;
+        const uint32_t max = max_elems(o->bi);
         if (m.type.array > 0 && static_cast<uint32_t>(m.type.array) > max) error(nm, "array in gl_PerVertex exceeds its maximum size");
         else if (m.type.array > 0 && (in ? o->type.dims() > 1 : true)) o->type.array = m.type.array;
         o->hidden = false;
         if (per_vertex_member(o->bi)) mask |= 1u << static_cast<uint32_t>(o->bi); // geometry shaders do not read the others
         if (m.xfb_offset != kNone) o->xfb_offset = m.xfb_offset, o->xfb_buffer = m.xfb_buffer;
     }
+    sum_distances(nm);
     pv_decl[in] = true;
     if (sh.per_vertex[in] && sh.per_vertex[in] != mask) error(nm, "gl_PerVertex redeclared differently in another shader of the stage");
     sh.per_vertex[in] = mask;
@@ -2075,6 +2085,19 @@ uint8_t Parser::check_component(const Quals& q, const Type& t, const Token& nm) 
     return kNoComp;
 }
 
+// Elements of a built-in array at most
+uint32_t Parser::max_elems(Bi b) const {
+    return b == Bi::kTexCoord ? sh.opt.max_texture_coords : b == Bi::kCullDistance ? sh.opt.max_cull_distances : sh.opt.max_clip_planes;
+}
+
+// The sizes of gl_ClipDistance and gl_CullDistance have a limit of their own (GL_ARB_cull_distance)
+void Parser::sum_distances(const Token& nm) {
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < sh.prelude_syms; ++k)
+        if (const Symbol& s = sh.syms[k]; is_distance(s.bi) && s.qual == Qual::kVarying && s.type.array > 0) n += static_cast<uint32_t>(s.type.array);
+    if (sh.opt.max_cull_distances && n > sh.opt.max_cull_distances) error(nm, "clip and cull distances exceed gl_MaxCombinedClipAndCullDistances");
+}
+
 // Built-in variables that may be declared again to give them a size, an interpolation qualifier or a place in a
 // transform feedback buffer
 void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, uint32_t init) {
@@ -2090,17 +2113,18 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
         pv_alone = true;
         if (pv_decl[0]) return error(nm, "member of gl_PerVertex redeclared outside of its redeclaration");
     }
-    if (s && (s->bi == Bi::kTexCoord || (s->bi == Bi::kClipDistance && q.io && !q.interp)) && t.arr()) {
+    if (const char* x = s ? view_ext(*s) : nullptr) return need_ext(nm, *s, x);
+    if (s && (s->bi == Bi::kTexCoord || (is_distance(s->bi) && q.io && !q.interp)) && t.arr()) {
         const bool tc = s->bi == Bi::kTexCoord;
-        const uint32_t max = tc ? sh.opt.max_texture_coords : sh.opt.max_clip_planes;
         if (t.elem() != s->type.elem())
             error(nm, tc ? "gl_TexCoord can only be redeclared as an array of vec4"
-                         : "gl_ClipDistance can only be redeclared as an array of float");
-        else if (t.array > 0 && static_cast<uint32_t>(t.array) > max)
-            error(nm, tc ? "gl_TexCoord size exceeds gl_MaxTextureCoords" : "gl_ClipDistance size exceeds gl_MaxClipDistances");
+                         : "clip and cull distances can only be redeclared as arrays of float");
+        else if (t.array > 0 && static_cast<uint32_t>(t.array) > max_elems(s->bi))
+            error(nm, tc ? "gl_TexCoord size exceeds gl_MaxTextureCoords" : s->bi == Bi::kClipDistance ? "gl_ClipDistance size exceeds gl_MaxClipDistances"
+                                                                                                       : "gl_CullDistance size exceeds gl_MaxCullDistances");
         else if (s->max_index >= t.array && t.array > 0)
             error(nm, "built-in array redeclared smaller than an index already used");
-        else s->type.array = t.array;
+        else s->type.array = t.array, sum_distances(nm);
         return;
     }
     // GL_ARB_fragment_coord_conventions: before any use, and always with the same qualifiers

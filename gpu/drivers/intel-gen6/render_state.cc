@@ -509,14 +509,13 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     const eu::Program& fs = s.fs->prog;
     const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst), multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
     const uint32_t front = s.rs.flags & abi::kPipeRsFrontCcw ? 1 : 0, cull = cull_mode(s.rs.cull);
-    const uint32_t clip_written = (last.clip_slots & 1 ? 0x0fu : 0) | (last.clip_slots & 2 ? 0xf0u : 0);
     T3DSTATE_CLIP c;
     c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = c.StatisticsEnable = true;
     c.FrontWinding = front, c.CullMode = cull;
     c.APIMode = s.rs.flags & abi::kPipeRsClipHalfZ ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
     c.ViewportXYClipTestEnable = !points_or_lines(s), c.ViewportZClipTestEnable = !(s.rs.flags & abi::kPipeRsDepthClamp);
     c.MinimumPointWidth = 0.125f, c.MaximumPointWidth = kMaxPointSize;
-    c.UserClipDistanceClipTestEnableBitmask = s.rs.clip_mask & clip_written;
+    c.UserClipDistanceClipTestEnableBitmask = s.rs.clip_mask & last.clip_mask;
     c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
     c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
     if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;

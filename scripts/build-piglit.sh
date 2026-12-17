@@ -343,7 +343,7 @@ else
                    arb_sync arb_draw_elements_base_vertex arb_timer_query arb_occlusion_query2 \
                    arb_blend_func_extended arb_vertex_type_2_10_10_10_rev arb_texture_cube_map_array arb_clear_buffer_object arb_draw_indirect arb_base_instance arb_explicit_uniform_location \
                    arb_internalformat_query arb_internalformat_query2 arb_clear_texture arb_copy_image arb_get_texture_sub_image arb_invalidate_subdata \
-                   arb_texture_view arb_shading_language_420pack arb_separate_shader_objects arb_enhanced_layouts arb_shader_draw_parameters arb_program_interface_query arb_get_program_binary arb_buffer_storage arb_transform_feedback2 arb_transform_feedback3 arb_sample_shading arb_viewport_array amd_vertex_shader_layer amd_vertex_shader_viewport_index \
+                   arb_texture_view arb_shading_language_420pack arb_separate_shader_objects arb_enhanced_layouts arb_shader_draw_parameters arb_program_interface_query arb_get_program_binary arb_buffer_storage arb_transform_feedback2 arb_transform_feedback3 arb_sample_shading arb_viewport_array arb_cull_distance arb_stencil_texturing arb_framebuffer_no_attachments amd_vertex_shader_layer amd_vertex_shader_viewport_index \
                    arb_direct_state_access arb_query_buffer_object arb_arrays_of_arrays; do
             for dir in "$PIGLIT_SRC/tests/spec/$ext"{,/api,/execution}; do SUITE_DIRS+=("$ext:$dir"); done
         done

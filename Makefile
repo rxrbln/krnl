@@ -1255,7 +1255,7 @@ $(USER_DIR)/snd_sb16.o: snd/drivers/sb16/driver.cc snd/drivers/snd_drv.h $(ABI_H
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/drivers/snd_drv.h $(SND_DRV_OBJS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/snd-srv/convert.h user/common/vec.h snd/drivers/snd_drv.h $(SND_DRV_OBJS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c snd/snd-srv/main.cc -o $(USER_DIR)/snd-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/snd-srv.o $(SND_DRV_OBJS) $(USER_LIB)
@@ -1641,6 +1641,14 @@ $(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h gpu/core/ut
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vksuite.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
+# Lock-ups of the GPU seen from Vulkan: hangs the GPU on purpose, only for runs by hand
+all: $(USER_DIR)/vklost.elf
+
+$(USER_DIR)/vklost.elf: user/vklost/main.cc user/vklost/shaders.h gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vklost -c user/vklost/main.cc -o $(USER_DIR)/vklost.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vklost.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
+
 ifneq ($(SDL3_SRC),)
 include user/libsdl3/sdl3.mk
 endif
@@ -1715,7 +1723,7 @@ deploy-nfs: all $(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf
 	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
 	@if [ -f $(BUILD_DIR)/krnl64.elf ]; then cp $(BUILD_DIR)/krnl64.elf $(NFS_DIR)/$(ARCH)/krnl64.elf; fi
 	@if [ -f $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI ]; then cp $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI $(NFS_DIR)/$(ARCH)/BOOTX64.EFI; fi
-	@for f in gpu-srv term gltest glsuite tri3d vksuite; do \
+	@for f in gpu-srv term gltest glsuite tri3d vksuite vklost; do \
 		if [ -f $(USER_DIR)/$$f.elf ]; then cp $(USER_DIR)/$$f.elf $(NFS_DIR)/$(ARCH)/bin/$$f; fi; \
 	done
 	@for f in $(EXT2_BIN_ELFS); do \

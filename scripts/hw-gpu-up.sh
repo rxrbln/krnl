@@ -3,7 +3,8 @@
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# usage: hw-gpu-up.sh <tag>   NFS_SERVER (192.168.0.1), NFS_EXPORT (/srv/nfsroot/krnl), logs as hw-cycle.sh
+# usage: hw-gpu-up.sh <tag>   NFS_SERVER (192.168.0.1), NFS_EXPORT (/srv/nfsroot/krnl);
+# HW_RESET, HW_HOST or HW_TTY and the logs as hw-cycle.sh
 set -u
 d=$(dirname "$0"); logs=${HW_LOG:-tmp/hw}; tag=$1
 WAIT=${WAIT:-30} "$d/hw-cycle.sh" "$tag" "svc start nfs-srv" \

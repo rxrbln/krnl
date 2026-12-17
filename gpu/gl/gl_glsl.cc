@@ -1886,10 +1886,11 @@ void emit_targets() {
     const bool raw = g.bound_fbo && g.dfb.any_srgb && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
     bool views = raw;
     for (uint32_t i = 0; i < n; ++i) views |= color[i].view != abi::PipeFmt::kNone;
-    const uint32_t len = 5 + (views ? 4 : 3) * n;
-    uint32_t w[5 + 4 * kMaxDrawBuffers];
+    const uint32_t samples = no_targets(g) && no_attach_ok() ? g.dfb.samples : 0u;
+    const uint32_t len = samples ? 6u : 5 + (views ? 4 : 3) * n;
+    uint32_t w[6 + 4 * kMaxDrawBuffers];
     hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(len));
-    w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer;
+    w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer, w[5] = samples;
     for (uint32_t i = 0; i < n; ++i)
         w[5 + 3 * i] = color[i].handle ? color[i].handle : abi::kPipeNone, w[6 + 3 * i] = color[i].level, w[7 + 3 * i] = color[i].layer;
     for (uint32_t i = 0; views && i < n; ++i)
@@ -1927,12 +1928,14 @@ void scissor_words(bool on, const uint32_t sc[4], uint32_t w[5]) {
     uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u;
     const bool win = window_in_part(g); // pixels beside the window do not belong to it (GL 2.1 section 4.1.1)
     if (win) y0 = g.height - g.win_h, x1 = g.win_w, y1 = g.height;
+    const bool none = no_targets(g); // nor do those outside of a framebuffer whose images the draw does not reach
+    if (none) x1 = g.dfb.width, y0 = draw_up(g) ? 0u : g.dfb.height - g.dfb.rows, y1 = y0 + g.dfb.rows;
     if (on) {
         x0 = x0 > sc[0] ? x0 : sc[0], y0 = y0 > sc[1] ? y0 : sc[1];
         x1 = x1 < sc[0] + sc[2] ? x1 : sc[0] + sc[2], y1 = y1 < sc[1] + sc[3] ? y1 : sc[1] + sc[3];
         if (x1 <= x0 || y1 <= y0) x1 = x0, y1 = y0;
     }
-    w[0] = on || win, w[1] = x0, w[2] = y0, w[3] = x1 - x0, w[4] = y1 - y0;
+    w[0] = on || win || none, w[1] = x0, w[2] = y0, w[3] = x1 - x0, w[4] = y1 - y0;
     if (!w[0]) w[1] = w[2] = w[3] = w[4] = 0;
 }
 
@@ -2051,7 +2054,7 @@ bool coord_upper_left() {
 // Target row the window coordinates count from: a window is the lower part of its buffers, attachments can be higher
 // than their framebuffer
 uint32_t coord_row(const GlContext& g, bool upper) {
-    if (!upper) return abi::kPipeNone;
+    if (!upper) return no_targets(g) && !draw_up(g) ? g.dfb.height : abi::kPipeNone;
     const uint32_t rows = g.bound_fbo ? g.dfb.rows : g.win_h;
     return draw_up(g) ? rows : active_fb_height(g) - rows;
 }
@@ -2116,6 +2119,7 @@ void emit_raster() {
 uint32_t base_swizzle(const GlTexture& t, bool scalar) {
     using abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA, abi::kPipeSwz0, abi::kPipeSwz1;
     auto sw = [](uint32_t r, uint32_t gg, uint32_t b, uint32_t a) { return r | gg << 8 | b << 16 | a << 24; };
+    if (tex_stencil_view(t)) return sw(kPipeSwzR, kPipeSwz0, kPipeSwz0, kPipeSwz1);
     // Depth textures return depth (or the comparison result) as GL_DEPTH_TEXTURE_MODE selects (section 3.8.14)
     if (depth_base(t.base_fmt)) {
         // GLSL 1.30 shadow lookups return one float, the comparison result for every mode
@@ -2272,11 +2276,11 @@ void emit_textures(const ProgObj& p) {
             w[6] = first + base, w[7] = first + last;
             // Stored values of sRGB images without decoding (EXT_texture_sRGB_decode)
             const bool raw = t && sm->srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t->pipe_fmt) != t->pipe_fmt;
-            const bool view = raw || (t && t->shared);
+            const bool stencil = t && tex_stencil_view(*t), view = raw || stencil || (t && t->shared);
             if (view) {
                 hdr(w, GpuCmdOp::kPipeSetTexture, 11);
                 w[8] = t->view_layer, w[9] = t->shared && t->target != GL_TEXTURE_3D ? tex_layer_count(*t) : 0u;
-                w[10] = static_cast<uint32_t>(raw ? raw_fmt(t->pipe_fmt) : fmt_is_ds(t->pipe_fmt) ? abi::PipeFmt::kNone : t->pipe_fmt);
+                w[10] = static_cast<uint32_t>(raw ? raw_fmt(t->pipe_fmt) : stencil ? abi::PipeFmt::kS8Uint : fmt_is_ds(t->pipe_fmt) ? abi::PipeFmt::kNone : t->pipe_fmt);
             }
             emit(kKeyTex + s * kMaxUnits + at, w, view ? 11u : 8u);
             hdr(w, GpuCmdOp::kPipeSetSampler, 18);
@@ -2301,10 +2305,10 @@ void emit_textures(const ProgObj& p) {
             w[9] = fbits(sampling_lod_bias(g, unit, *sm));
             w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = static_cast<uint32_t>(sm->max_aniso);
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
-            w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
+            w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE && !stencil ? sm->compare_func - GL_NEVER : abi::kPipeNone;
             const bool border_float = fmt_is_float(t->pipe_fmt) || fmt_is_snorm(t->pipe_fmt);
             for (int c = 0; c < 4; ++c)
-                w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
+                w[14 + c] = stencil || fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
             // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
             const bool faces = (k == kTgtCube || k == kTgtCubeArray) && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
             if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
@@ -2589,6 +2593,9 @@ void raster_output(const gpu::shader::Io& io, const float v[4], RasterVertex& ou
     } else if (io.sem == Sem::kClipDist) {
         for (uint32_t c = 0; c < 4; ++c)
             if ((ctx().clip_plane_mask >> (io.index * 4u + c) & 1u) && v[c] < 0.0f) out.user_clipped = true;
+    } else if (io.sem == Sem::kCullDist) {
+        for (uint32_t c = 0; c < 4; ++c)
+            if ((io.mask >> c & 1u) && !(v[c] >= 0.0f)) out.user_clipped = true;
     }
 }
 
@@ -3277,6 +3284,7 @@ bool glsl_init() {
     o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
     o.sample_shading = sample_shading_ok();
+    o.max_cull_distances = cull_distance_ok() ? kMaxClipPlanes : 0u;
     o.max_viewports = viewports_ok() ? kMaxViewports : 0u, o.vertex_layer = vertex_layer_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.max_uniform_bindings = kMaxUboBindings, o.separate = true;
@@ -3576,7 +3584,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query[kQuerySamples] && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || no_targets(g) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -5062,8 +5070,8 @@ bool glsl_tex_base_ready(GlTexture& t) {
 bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
     if (!glsl_tex_base_ready(t)) return false;
     if (t.samples) return true; // fetched without filters
-    // Integer texels do not filter (EXT_texture_integer, section 3.8.10)
-    if (fmt_is_int(t.pipe_fmt) && (s.mag_filter != GL_NEAREST || (s.min_filter != GL_NEAREST && s.min_filter != GL_NEAREST_MIPMAP_NEAREST)))
+    // Integer texels and stencil do not filter (EXT_texture_integer, section 3.8.10)
+    if ((fmt_is_int(t.pipe_fmt) || tex_stencil_view(t)) && (s.mag_filter != GL_NEAREST || (s.min_filter != GL_NEAREST && s.min_filter != GL_NEAREST_MIPMAP_NEAREST)))
         return false;
     if (s.min_filter == GL_NEAREST || s.min_filter == GL_LINEAR) return true;
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
@@ -5940,7 +5948,7 @@ bool glsl_clear(GLbitfield mask, bool force) {
                     g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
-    bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g);
+    bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.ncolors);
     if (clr_c && draw_int(g)) { // each buffer to the value of its type
         for (uint32_t i = 0; i < g.dfb.ncolors; ++i) {
             uint32_t v[4];

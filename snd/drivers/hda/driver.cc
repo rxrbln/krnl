@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "common/klog.h"
+#include "common/mem.h"
+#include "common/pci_client.h"
+#include "common/vec.h"
 
-// Native Intel High Definition Audio (HDA, PCI cls=04:03, BAR0 MMIO) Driver.
-// Implements CORB/RIRB codec command ring, AFG/DAC/Pin widget discovery,
-// and 48 kHz 16-bit stereo PCM playback via Output Stream 0 (OSD0) BDL DMA ring.
+// CORB/RIRB command rings, widget graph discovery and 16-bit stereo playback on the first output stream.
 
 namespace snd {
 namespace {
@@ -37,36 +39,46 @@ constexpr uintptr_t kSdLvi   = 0x0C;
 constexpr uintptr_t kSdFmt   = 0x12;
 constexpr uintptr_t kSdBdpl  = 0x18;
 
-// Controller quirks by PCI id; the driver never writes TCSEL and always reads LPIB, as these controllers need
-constexpr uint8_t kQuirkAtiSnoop = 1u << 0; // snoop enable in config byte 0x42 (ATI SB450 MISC_CNTR2)
-
-struct HdaQuirk {
-    uint16_t vendor, device;
-    uint8_t flags;
-};
-
-constexpr HdaQuirk kHdaQuirks[] = {
-    {0x1022, 0x780d, kQuirkAtiSnoop}, // AMD Hudson FCH (Kabini, Kaveri)
-};
-
-uint8_t hda_quirks(const abi::PciDevInfo& p) {
-    for (const HdaQuirk& q : kHdaQuirks) {
-        if (q.vendor == p.vendor && q.device == p.device) return q.flags;
-    }
-    return 0;
-}
-
-// ATI snoop: bits 0-2 of config byte 0x42 cleared, then bit 1 set, so DMA sees cached memory
-void hda_ati_snoop(abi::IoRing& ring, const abi::PciDevInfo& p) {
-    abi::PciCfgWrite w{0x02u << 16, 0x07u << 16};
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 223);
-    q.aux[0] = abi::pci_encode_bdf(p.bus, p.slot, p.func), q.aux[1] = 0x40u;
-    (void)usr::ring_call(ring, q);
-}
 constexpr uintptr_t kSdBdpu  = 0x1C;
 
-// 48 kHz, 16-bit, 2 channels: BASE=0(48k), MULT=0, DIV=0, BITS=1(16-bit), CHAN=1(2ch)
-constexpr uint16_t kHdaFmt48k16St = 0x0011u;
+constexpr uint32_t kSdReset = 1u << 0, kSdRun = 1u << 1, kSdTag = 1u << 20; // stream number 1
+
+// What single controllers need in their config space, device 0: all of the vendor
+struct HdaConfig {
+    uint16_t vendor, device, reg;
+    uint32_t mask, value;
+};
+
+constexpr HdaConfig kHdaConfig[] = {
+    {0x1022, 0x780d, 0x40, 0x07u << 16, 0x02u << 16}, // AMD Hudson: snoop in byte 0x42, DMA sees cached memory
+    {0x8086, 0, 0x44, 0x07u, 0},                      // Intel: traffic class 0 in TCSEL
+    {0x8086, 0, 0x78, 1u << 11, 0},                   // and no reads past the CPU caches
+};
+
+// Codecs whose GPIO pins switch the amplifiers behind them on, by the vendor of the board
+struct HdaAmpPins {
+    uint32_t codec;
+    uint16_t board;
+    uint8_t  pins;
+};
+
+constexpr HdaAmpPins kHdaAmpPins[] = {
+    {0x10134206, 0x106b, 1u << 1 | 1u << 3}, // CS4206 in Macs: headphones and speakers
+    {0x10134208, 0x106b, 1u << 0},
+};
+
+// Bit of the rate in the capabilities of a converter and its code in the stream format
+struct HdaRate {
+    uint32_t rate, cap;
+    uint16_t code;
+};
+
+constexpr HdaRate kHdaRates[] = {
+    {8000, 1u << 0, 0x0500},  {11025, 1u << 1, 0x4300}, {16000, 1u << 2, 0x0200}, {22050, 1u << 3, 0x4100}, {32000, 1u << 4, 0x0a00},
+    {44100, 1u << 5, 0x4000}, {48000, 1u << 6, 0x0000}, {88200, 1u << 7, 0x4800}, {96000, 1u << 8, 0x0800},
+};
+constexpr uint32_t kRate48 = 1u << 6;
+constexpr uint16_t kHdaFmt16Stereo = 0x0011u;
 
 struct [[gnu::packed]] HdaBdlEntry {
     uint64_t addr;
@@ -75,50 +87,52 @@ struct [[gnu::packed]] HdaBdlEntry {
 };
 static_assert(sizeof(HdaBdlEntry) == 16);
 
-constexpr uint32_t kHdaPcmBufBytes = 8192u; // 2 x 4096 B ring (~42.6 ms @ 48 kHz S16 stereo)
-constexpr size_t   kHdaMaxWidgets  = 64u;
-constexpr size_t   kHdaMaxOutputs  = 4u;
+constexpr uint32_t kRingBytes = 64u * 1024u;
+constexpr uint32_t kMaxQueued = 40u * 1024u; // 213 ms at 48 kHz: what a program has written ahead of what is heard
+constexpr uint32_t kLead = 1024u;            // the controller may have fetched this much behind its position
+constexpr uint32_t kFillMs = 60u;            // a stream starts with this much, or this long after its first data
+constexpr uint32_t kTailMs = 20u;            // silence played before it stops
 
 struct HdaDmaMem {
-    uint32_t    corb[256];            // 0x0000..0x03FF (1024 B, 128-byte aligned)
-    uint64_t    rirb[256];            // 0x0400..0x0BFF (2048 B, 128-byte aligned)
-    HdaBdlEntry bdl[2];               // 0x0C00..0x0C1F (32 B, 128-byte aligned)
-    uint8_t     pad[992];             // 0x0C20..0x0FFF
-    uint8_t     pcm[kHdaPcmBufBytes]; // 0x1000..0x2FFF (8192 B PCM ring)
+    uint32_t    corb[256]; // each 128-byte aligned
+    uint64_t    rirb[256];
+    HdaBdlEntry bdl[2];
+    uint8_t     pad[992];
+    uint8_t     pcm[kRingBytes];
 };
-static_assert(sizeof(HdaDmaMem) <= 16384);
+static_assert(sizeof(HdaDmaMem) == 4096u + kRingBytes && sizeof(HdaDmaMem) <= abi::kDmaAllocMaxPages * 4096u);
 
 struct HdaAmpNode {
     uint8_t nid;
-    uint8_t max_steps;
+    uint8_t steps; // of 100 %
+    uint8_t size;  // of a step in 0.25 dB
 };
 
-struct HdaDev {
-    SndDev     base;
+struct HdaDev : SndDev {
     uintptr_t  mmio = 0;
     uintptr_t  osd = 0;
     HdaDmaMem* dma = nullptr;
-    uint32_t   dma_pa = 0;
+    uint64_t   dma_pa = 0;
     uint16_t   corb_mask = 0xFFu;
     uint16_t   rirb_mask = 0xFFu;
     uint16_t   corb_wp = 0;
     uint16_t   rirb_rp = 0;
     uint8_t    cad = 0;
-    HdaAmpNode vol_nodes[kHdaMaxOutputs * 2u]{};
-    uint8_t    vol_node_count = 0;
+    uint8_t    outputs = 0;
+    usr::Vec<HdaAmpNode> amps{}; // of the volume
+    usr::Vec<uint8_t> dacs{};
+    uint32_t   rates = ~0u; // that all of them have
+    uint16_t   rate_code = 0;
     uint32_t   write_pos = 0;
-    bool       running = false;
+    uint32_t   played = 0; // position at the last look
+    int32_t    queued = 0; // bytes written and not played, negative: silence played since
+    uint32_t   silent = 0; // bytes of silence behind write_pos
+    uint64_t   looked_us = 0, filled_us = 0;
+    enum : uint8_t { kIdle, kFilling, kRunning } state = kIdle;
+
+    uint32_t per_ms(uint32_t ms) const { return static_cast<uint32_t>(uint64_t{sample_rate} * 4u * ms / 1000u); }
+    uint32_t ms(uint32_t bytes) const { return static_cast<uint32_t>(uint64_t{bytes} * 1000u / (sample_rate * 4u)) + 1u; }
 };
-
-HdaDev g_hda{};
-
-inline uintptr_t hda_dma_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x00000010001E0000ULL;
-#else
-    return 0x101E0000U;
-#endif
-}
 
 inline void hda_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -135,6 +149,7 @@ bool hda_verb(HdaDev* d, uint8_t cad, uint8_t nid, uint32_t verb, uint32_t param
                          ((verb <= 0x0Fu) ? ((verb << 16) | (param & 0xFFFFu))
                                           : ((verb << 8) | (param & 0xFFu)));
     d->corb_wp = static_cast<uint16_t>((d->corb_wp + 1u) & d->corb_mask);
+    d->rirb_rp = r16(d->mmio, kHdaRirbWp) & d->rirb_mask; // past a late answer to an earlier command
     d->dma->corb[d->corb_wp] = abi::cpu_to_le32(cmd);
     hda_mb();
     w16(d->mmio, kHdaCorbWp, d->corb_wp);
@@ -152,7 +167,6 @@ bool hda_verb(HdaDev* d, uint8_t cad, uint8_t nid, uint32_t verb, uint32_t param
     return false;
 }
 
-// Generic HDA 1.0a widget graph discovery (no vendor-specific quirk tables).
 struct HdaWidget {
     uint8_t  nid = 0;
     uint8_t  wtype = 0xFFu;
@@ -161,398 +175,441 @@ struct HdaWidget {
     uint32_t pcfg = 0;
     uint32_t out_amp_caps = 0;
     uint32_t in_amp_caps = 0;
-    uint8_t  conn_len = 0;
-    uint8_t  conns[16]{};
+    uint32_t conn_at = 0; // in the list of all connections
+    uint32_t conn_len = 0;
 };
 
-void hda_unmute_node(HdaDev* d, uint8_t cad, const HdaWidget& w, int conn_idx, uint8_t vol_pct) {
-    // Power on node if power control is supported.
-    if ((w.wcaps & (1u << 10)) != 0u) {
-        (void)hda_verb(d, cad, w.nid, 0x705u, 0u, nullptr);
-    }
-    // Output amplifier (bit 2 of wcaps)
-    if ((w.wcaps & (1u << 2)) != 0u) {
-        const uint32_t steps = (w.out_amp_caps >> 8) & 0x7Fu;
-        const uint32_t gain = (steps > 0u) ? ((static_cast<uint32_t>(vol_pct) * steps) / 100u) : 0u;
-        const uint32_t amp = 0xB000u | ((vol_pct == 0u) ? 0x80u : (gain & 0x7Fu)); // Output + Left + Right
-        (void)hda_verb(d, cad, w.nid, 0x03u, amp, nullptr);
-    }
-    // Input amplifier (bit 1 of wcaps) for the active connection index
-    if ((w.wcaps & (1u << 1)) != 0u && conn_idx >= 0 && conn_idx < 16) {
-        const uint32_t steps = (w.in_amp_caps >> 8) & 0x7Fu;
-        const uint32_t gain = (steps > 0u) ? ((static_cast<uint32_t>(vol_pct) * steps) / 100u) : 0u;
-        const uint32_t amp = 0x7000u | (static_cast<uint32_t>(conn_idx) << 8) |
-                             ((vol_pct == 0u) ? 0x80u : (gain & 0x7Fu)); // Input + Left + Right + Index
-        (void)hda_verb(d, cad, w.nid, 0x03u, amp, nullptr);
-    }
+constexpr uint32_t kWcapInAmp = 1u << 1, kWcapOutAmp = 1u << 2, kWcapOwnAmp = 1u << 3, kWcapConns = 1u << 8, kWcapDigital = 1u << 9,
+                   kWcapPower = 1u << 10;
+
+// The step without gain, as more may distort
+uint8_t amp_steps(uint32_t caps) {
+    const uint8_t steps = static_cast<uint8_t>(caps >> 8 & 0x7Fu), zero_db = static_cast<uint8_t>(caps & 0x7Fu);
+    return zero_db && zero_db < steps ? zero_db : steps;
 }
 
-void hda_record_vol_node(HdaDev* d, uint8_t nid, uint8_t max_steps) {
-    if (d->vol_node_count >= kHdaMaxOutputs * 2u) return;
-    for (uint8_t i = 0; i < d->vol_node_count; ++i) {
-        if (d->vol_nodes[i].nid == nid) return;
-    }
-    d->vol_nodes[d->vol_node_count++] = HdaAmpNode{nid, max_steps};
+uint8_t amp_step_size(uint32_t caps) { return static_cast<uint8_t>((caps >> 16 & 0x7Fu) + 1u); }
+
+void set_out_amp(HdaDev* d, uint8_t nid, uint32_t step) {
+    (void)hda_verb(d, d->cad, nid, 0x03u, 0xB000u | step, nullptr); // left and right
 }
 
+// The volume is the square root of the amplitude, as it is heard: half of it is 12 dB less.
+void set_volume_amp(HdaDev* d, const HdaAmpNode& a, uint32_t percent) {
+    uint32_t down = 0; // in 0.25 dB
+    for (uint32_t gain = 1u << 16, want = percent * percent * 65536u / 10000u; gain > want && down < 512u; ++down) gain = gain * 63676u >> 16;
+    const uint32_t steps = (down + a.size / 2u) / a.size;
+    set_out_amp(d, a.nid, !percent ? 0x80u : steps < a.steps ? a.steps - steps : 0u);
+}
+
+void hda_unmute_node(HdaDev* d, const HdaWidget& w, uint32_t conn_idx) {
+    if (w.wcaps & kWcapPower) (void)hda_verb(d, d->cad, w.nid, 0x705u, 0u, nullptr);
+    if (w.wcaps & kWcapOutAmp) set_out_amp(d, w.nid, amp_steps(w.out_amp_caps));
+    if ((w.wcaps & kWcapInAmp) && conn_idx < 16u)
+        (void)hda_verb(d, d->cad, w.nid, 0x03u, 0x7000u | conn_idx << 8 | amp_steps(w.in_amp_caps), nullptr);
+}
+
+// Routes every connected analog output of the codec to a converter. Generic: follows the widget graph of HDA 1.0a.
 bool hda_setup_codec(HdaDev* d, uint8_t cad) {
+    d->cad = cad;
+    const auto param = [&](uint8_t nid, uint32_t id, uint32_t& v) { return hda_verb(d, cad, nid, 0xF00u, id, &v); };
     uint32_t sub = 0;
-    if (!hda_verb(d, cad, 0u, 0xF00u, 0x04u, &sub)) return false;
-    const uint8_t afg_start = static_cast<uint8_t>((sub >> 16) & 0xFFu);
-    const uint8_t afg_cnt   = static_cast<uint8_t>(sub & 0xFFu);
-
-    uint8_t afg_nid = 0;
-    for (uint8_t i = 0; i < afg_cnt; ++i) {
-        const uint8_t nid = static_cast<uint8_t>(afg_start + i);
-        uint32_t ftype = 0;
-        if (hda_verb(d, cad, nid, 0xF00u, 0x05u, &ftype) && (ftype & 0xFFu) == 0x01u) {
-            afg_nid = nid;
-            break;
-        }
+    if (!param(0u, 0x04u, sub)) return false;
+    uint8_t afg = 0;
+    for (uint32_t i = 0; i < (sub & 0xFFu) && !afg; ++i) {
+        const uint8_t nid = static_cast<uint8_t>((sub >> 16) + i);
+        uint32_t type = 0;
+        if (param(nid, 0x05u, type) && (type & 0xFFu) == 0x01u) afg = nid;
     }
-    if (afg_nid == 0u) return false;
+    if (!afg) return false;
 
-    // Power on AFG (D0) and query AFG default amp capabilities.
-    (void)hda_verb(d, cad, afg_nid, 0x705u, 0u, nullptr);
-    uint32_t afg_out_amp = 0, afg_in_amp = 0;
-    (void)hda_verb(d, cad, afg_nid, 0xF00u, 0x12u, &afg_out_amp);
-    (void)hda_verb(d, cad, afg_nid, 0xF00u, 0x0Du, &afg_in_amp);
+    (void)hda_verb(d, cad, afg, 0x705u, 0u, nullptr); // D0
+    uint32_t afg_out_amp = 0, afg_in_amp = 0, wsub = 0;
+    (void)param(afg, 0x12u, afg_out_amp);
+    (void)param(afg, 0x0Du, afg_in_amp);
+    uint32_t afg_pcm = 0;
+    (void)param(afg, 0x0Au, afg_pcm);
+    if (!param(afg, 0x04u, wsub)) return false;
 
-    uint32_t wsub = 0;
-    if (!hda_verb(d, cad, afg_nid, 0xF00u, 0x04u, &wsub)) return false;
-    const uint8_t w_start = static_cast<uint8_t>((wsub >> 16) & 0xFFu);
-    uint8_t w_cnt         = static_cast<uint8_t>(wsub & 0xFFu);
-    if (w_cnt > kHdaMaxWidgets) w_cnt = static_cast<uint8_t>(kHdaMaxWidgets);
-
-    static HdaWidget widgets[kHdaMaxWidgets];
-    for (uint8_t i = 0; i < w_cnt; ++i) {
+    usr::Vec<HdaWidget> widgets;
+    usr::Vec<uint8_t> conns;
+    if (!widgets.resize(wsub & 0xFFu)) return false;
+    for (size_t i = 0; i < widgets.size(); ++i) {
         HdaWidget& w = widgets[i];
-        w = HdaWidget{};
-        w.nid = static_cast<uint8_t>(w_start + i);
-        if (!hda_verb(d, cad, w.nid, 0xF00u, 0x09u, &w.wcaps)) continue;
-        w.wtype = static_cast<uint8_t>((w.wcaps >> 20) & 0x0Fu);
-
-        if ((w.wcaps & (1u << 2)) != 0u) {
-            if ((w.wcaps & (1u << 3)) != 0u) (void)hda_verb(d, cad, w.nid, 0xF00u, 0x12u, &w.out_amp_caps);
-            else w.out_amp_caps = afg_out_amp;
-        }
-        if ((w.wcaps & (1u << 1)) != 0u) {
-            if ((w.wcaps & (1u << 3)) != 0u) (void)hda_verb(d, cad, w.nid, 0xF00u, 0x0Du, &w.in_amp_caps);
-            else w.in_amp_caps = afg_in_amp;
-        }
-        if ((w.wcaps & (1u << 8)) != 0u) { // ConnList present
-            uint32_t clen = 0;
-            if (hda_verb(d, cad, w.nid, 0xF00u, 0x0Eu, &clen)) {
-                const bool long_form = (clen & 0x80u) != 0u;
-                const uint8_t count = static_cast<uint8_t>(clen & 0x7Fu);
-                uint8_t out_n = 0;
-                const uint8_t step = long_form ? 2u : 4u;
-                for (uint8_t off = 0; off < count && out_n < 16u; off = static_cast<uint8_t>(off + step)) {
-                    uint32_t ent = 0;
-                    if (!hda_verb(d, cad, w.nid, 0xF02u, off, &ent)) break;
-                    for (uint8_t k = 0; k < step && off + k < count && out_n < 16u; ++k) {
-                        const uint32_t raw = long_form ? ((ent >> (k * 16u)) & 0xFFFFu) : ((ent >> (k * 8u)) & 0xFFu);
-                        const uint8_t cnid = static_cast<uint8_t>(raw & 0x7Fu);
-                        if (cnid != 0u) w.conns[out_n++] = cnid;
-                    }
-                }
-                w.conn_len = out_n;
+        w.nid = static_cast<uint8_t>((wsub >> 16) + i);
+        if (!param(w.nid, 0x09u, w.wcaps)) continue;
+        w.wtype = static_cast<uint8_t>(w.wcaps >> 20 & 0x0Fu);
+        w.out_amp_caps = afg_out_amp, w.in_amp_caps = afg_in_amp;
+        if ((w.wcaps & kWcapOutAmp) && (w.wcaps & kWcapOwnAmp)) (void)param(w.nid, 0x12u, w.out_amp_caps);
+        if ((w.wcaps & kWcapInAmp) && (w.wcaps & kWcapOwnAmp)) (void)param(w.nid, 0x0Du, w.in_amp_caps);
+        w.conn_at = static_cast<uint32_t>(conns.size());
+        uint32_t clen = 0;
+        if ((w.wcaps & kWcapConns) && param(w.nid, 0x0Eu, clen)) {
+            const uint32_t bits = clen & 0x80u ? 16u : 8u, count = clen & 0x7Fu, range = 1u << (bits - 1u);
+            uint32_t ent = 0, last = 0;
+            for (uint32_t k = 0; k < count; ++k) {
+                if (k % (32u / bits) == 0 && !hda_verb(d, cad, w.nid, 0xF02u, k, &ent)) break;
+                const uint32_t raw = ent >> (k % (32u / bits) * bits) & (range * 2u - 1u), to = raw & 0x7Fu;
+                if (raw & range) // all from the one before up to this one
+                    for (uint32_t n = last + 1u; n < to; ++n) (void)conns.push(static_cast<uint8_t>(n));
+                (void)conns.push(static_cast<uint8_t>(to));
+                last = to;
             }
         }
+        w.conn_len = static_cast<uint32_t>(conns.size()) - w.conn_at;
         if (w.wtype == 0x4u) {
-            (void)hda_verb(d, cad, w.nid, 0xF00u, 0x0Cu, &w.pcaps);
+            (void)param(w.nid, 0x0Cu, w.pcaps);
             (void)hda_verb(d, cad, w.nid, 0xF1Cu, 0u, &w.pcfg);
         }
     }
+    if (conns.failed()) return false;
 
-    auto find_w = [&](uint8_t nid) -> const HdaWidget* {
-        for (uint8_t i = 0; i < w_cnt; ++i) {
+    const auto find_w = [&](uint8_t nid) -> const HdaWidget* {
+        for (size_t i = 0; i < widgets.size(); ++i) {
             if (widgets[i].nid == nid) return &widgets[i];
         }
         return nullptr;
     };
+    const auto is_dac = [](const HdaWidget& w) { return w.wtype == 0x0u && !(w.wcaps & kWcapDigital); };
+    const auto start_dac = [&](const HdaWidget& w) {
+        hda_unmute_node(d, w, 0);
+        (void)hda_verb(d, cad, w.nid, 0x706u, 0x10u, nullptr); // stream 1, channel 0
+        (void)hda_verb(d, cad, w.nid, 0x02u, kHdaFmt16Stereo, nullptr);
+        uint32_t pcm = 0;
+        if (!(w.wcaps & 1u << 4) || !param(w.nid, 0x0Au, pcm) || !pcm) pcm = afg_pcm; // format override
+        d->rates &= pcm | kRate48;
+        (void)d->dacs.push(w.nid);
+    };
+    // The volume is set at one place of a path only, the first behind the converter that has steps.
+    const auto volume_at = [&](const HdaWidget& w) {
+        const uint8_t steps = w.wcaps & kWcapOutAmp ? amp_steps(w.out_amp_caps) : 0u;
+        if (!steps) return false;
+        for (size_t i = 0; i < d->amps.size(); ++i) {
+            if (d->amps[i].nid == w.nid) return true;
+        }
+        return d->amps.push(HdaAmpNode{w.nid, steps, amp_step_size(w.out_amp_caps)});
+    };
 
-    // Walk backwards from an output pin (depth <= 4) to find a reachable analog Audio Output DAC.
-    auto route_pin = [&](const HdaWidget& pin) -> bool {
-        struct Step { const HdaWidget* w; int conn_idx; };
-        Step path[5]{};
-        auto dfs = [&](auto&& self, const HdaWidget* cur, int depth) -> bool {
-            if (!cur || depth >= 4) return false;
-            for (uint8_t ci = 0; ci < cur->conn_len; ++ci) {
-                const HdaWidget* src = find_w(cur->conns[ci]);
+    // Walks backwards from an output pin to the nearest analog converter.
+    const auto route_pin = [&](const HdaWidget& pin) -> bool {
+        struct Step { const HdaWidget* w; uint32_t conn; };
+        Step path[4]{};
+        const auto dfs = [&](auto&& self, const HdaWidget* cur, size_t depth) -> bool {
+            if (depth >= 4u) return false;
+            for (uint32_t ci = 0; ci < cur->conn_len; ++ci) {
+                const HdaWidget* src = find_w(conns[cur->conn_at + ci]);
                 if (!src) continue;
                 bool cycle = false;
-                for (int k = 0; k < depth; ++k) {
-                    if (path[k].w == src) { cycle = true; break; }
-                }
+                for (size_t k = 0; k < depth; ++k) cycle |= path[k].w == src;
                 if (cycle) continue;
-                path[depth] = Step{cur, static_cast<int>(ci)};
-                if (src->wtype == 0x0u && (src->wcaps & (1u << 9)) == 0u) { // Analog Audio Output DAC
-                    path[depth + 1] = Step{src, -1};
-                    // Configure DAC -> ... -> Pin along the discovered path.
-                    (void)hda_verb(d, cad, src->nid, 0x705u, 0u, nullptr);
-                    (void)hda_verb(d, cad, src->nid, 0x706u, 0x10u, nullptr); // Stream 1, Channel 0
-                    (void)hda_verb(d, cad, src->nid, 0x02u, kHdaFmt48k16St, nullptr);
-                    hda_unmute_node(d, cad, *src, -1, 100u);
-                    if ((src->wcaps & (1u << 2)) != 0u) {
-                        hda_record_vol_node(d, src->nid, static_cast<uint8_t>((src->out_amp_caps >> 8) & 0x7Fu));
+                path[depth] = Step{cur, ci};
+                if (is_dac(*src)) {
+                    start_dac(*src);
+                    bool volume = volume_at(*src);
+                    for (size_t k = depth + 1u; k-- > 0;) {
+                        const HdaWidget& node = *path[k].w;
+                        if (node.conn_len > 1u && node.wtype != 0x2u)
+                            (void)hda_verb(d, cad, node.nid, 0x701u, path[k].conn, nullptr);
+                        hda_unmute_node(d, node, path[k].conn);
+                        if (!volume) volume = volume_at(node);
                     }
-                    for (int k = depth; k >= 0; --k) {
-                        const HdaWidget* node = path[k].w;
-                        const int cidx = path[k].conn_idx;
-                        if (node->conn_len > 1u && node->wtype != 0x2u) {
-                            (void)hda_verb(d, cad, node->nid, 0x701u, static_cast<uint32_t>(cidx), nullptr);
-                        }
-                        hda_unmute_node(d, cad, *node, cidx, 100u);
-                        if ((node->wcaps & (1u << 2)) != 0u) {
-                            hda_record_vol_node(d, node->nid, static_cast<uint8_t>((node->out_amp_caps >> 8) & 0x7Fu));
-                        }
-                    }
-                    // Enable Pin output (+ HP amp if supported, + EAPD if supported).
-                    uint32_t pctl = 0x40u; // OUT_EN
-                    if ((pin.pcaps & (1u << 3)) != 0u) pctl |= 0x80u; // HP_EN
-                    (void)hda_verb(d, cad, pin.nid, 0x707u, pctl, nullptr);
-                    if ((pin.pcaps & (1u << 16)) != 0u) {
-                        (void)hda_verb(d, cad, pin.nid, 0x70Cu, 0x02u, nullptr); // EAPD
-                    }
+                    const bool headphone = (pin.pcfg >> 20 & 0xFu) == 2u && (pin.pcaps & 1u << 3);
+                    (void)hda_verb(d, cad, pin.nid, 0x707u, headphone ? 0xC0u : 0x40u, nullptr); // output, headphone amplifier
+                    if (pin.pcaps & 1u << 16) (void)hda_verb(d, cad, pin.nid, 0x70Cu, 0x02u, nullptr); // external amplifier on
                     return true;
                 }
-                if (src->wtype == 0x2u || src->wtype == 0x3u) { // Mixer or Selector
-                    if (self(self, src, depth + 1)) return true;
-                }
+                if ((src->wtype == 0x2u || src->wtype == 0x3u) && self(self, src, depth + 1u)) return true; // mixer, selector
             }
             return false;
         };
         return dfs(dfs, &pin, 0);
     };
 
-    d->cad = cad;
-    d->vol_node_count = 0;
-
-    // Pass 1: route all connected analog Line-Out (0), Speaker (1), and Headphone (2) pins.
-    uint8_t routed = 0;
-    for (uint8_t i = 0; i < w_cnt && routed < kHdaMaxOutputs; ++i) {
-        const HdaWidget& w = widgets[i];
-        if (w.wtype != 0x4u || (w.pcaps & (1u << 4)) == 0u) continue;
-        const uint8_t port_conn = static_cast<uint8_t>((w.pcfg >> 30) & 3u);
-        const uint8_t def_dev   = static_cast<uint8_t>((w.pcfg >> 20) & 0xFu);
-        if (port_conn == 1u) continue; // Physically unconnected
-        if (def_dev <= 2u && route_pin(w)) ++routed;
-    }
-    // Pass 2: if no standard Line/Speaker/HP pin routed, try any connected output pin.
-    if (routed == 0u) {
-        for (uint8_t i = 0; i < w_cnt && routed < kHdaMaxOutputs; ++i) {
+    // Line outputs, speakers and headphones that are connected, else any connected output
+    for (int pass = 0; pass < 2 && !d->outputs; ++pass) {
+        for (size_t i = 0; i < widgets.size(); ++i) {
             const HdaWidget& w = widgets[i];
-            if (w.wtype != 0x4u || (w.pcaps & (1u << 4)) == 0u) continue;
-            if (((w.pcfg >> 30) & 3u) == 1u) continue;
-            if (route_pin(w)) ++routed;
+            if (w.wtype != 0x4u || (w.wcaps & kWcapDigital) || !(w.pcaps & 1u << 4) || w.pcfg >> 30 == 1u) continue;
+            if ((pass || (w.pcfg >> 20 & 0xFu) <= 2u) && route_pin(w)) ++d->outputs;
         }
     }
-    // Pass 3: fallback for minimal virtual codecs without connection lists (configure first DAC directly).
-    if (routed == 0u) {
-        for (uint8_t i = 0; i < w_cnt; ++i) {
-            const HdaWidget& w = widgets[i];
-            if (w.wtype == 0x0u) {
-                (void)hda_verb(d, cad, w.nid, 0x705u, 0u, nullptr);
-                (void)hda_verb(d, cad, w.nid, 0x706u, 0x10u, nullptr);
-                (void)hda_verb(d, cad, w.nid, 0x02u, kHdaFmt48k16St, nullptr);
-                hda_unmute_node(d, cad, w, -1, 100u);
-                hda_record_vol_node(d, w.nid, static_cast<uint8_t>((w.out_amp_caps >> 8) & 0x7Fu));
-                ++routed;
-                break;
-            }
+    // Minimal virtual codecs have no connection lists.
+    for (size_t i = 0; i < widgets.size() && !d->outputs; ++i) {
+        if (is_dac(widgets[i])) start_dac(widgets[i]), (void)volume_at(widgets[i]), ++d->outputs;
+    }
+    uint32_t codec = 0, board = 0;
+    if (param(0u, 0x00u, codec) && hda_verb(d, cad, afg, 0xF20u, 0u, &board)) {
+        for (const HdaAmpPins& a : kHdaAmpPins) {
+            if (a.codec != codec || a.board != board >> 16) continue;
+            (void)hda_verb(d, cad, afg, 0x716u, a.pins, nullptr); // used
+            (void)hda_verb(d, cad, afg, 0x717u, a.pins, nullptr); // as outputs
+            (void)hda_verb(d, cad, afg, 0x715u, a.pins, nullptr); // that are high
         }
     }
-    return routed > 0u;
+    return d->outputs != 0 && !d->dacs.failed();
 }
 
 bool hda_set_volume(SndDev* self, uint8_t vol) {
-    auto* d = reinterpret_cast<HdaDev*>(self);
-    if (vol > 100u) vol = 100u;
-    d->base.volume = vol;
-    for (uint8_t i = 0; i < d->vol_node_count; ++i) {
-        const uint32_t steps = d->vol_nodes[i].max_steps;
-        const uint32_t gain = (steps > 0u) ? ((static_cast<uint32_t>(vol) * steps) / 100u) : 0u;
-        const uint32_t amp = 0xB000u | ((vol == 0u) ? 0x80u : (gain & 0x7Fu));
-        (void)hda_verb(d, d->cad, d->vol_nodes[i].nid, 0x03u, amp, nullptr);
-    }
+    auto* d = static_cast<HdaDev*>(self);
+    d->volume = vol > 100u ? 100u : vol;
+    for (size_t i = 0; i < d->amps.size(); ++i) set_volume_amp(d, d->amps[i], d->volume);
     return true;
 }
 
+// Waits up to 100 ms of real time for the bits of a register
+bool wait_bits(abi::IoRing& ring, uintptr_t base, uintptr_t reg, uint32_t mask, uint32_t want) {
+    const uint64_t start = usr::clock_us(ring);
+    for (;;) {
+        if ((r32(base, reg) & mask) == want) return true;
+        if (usr::clock_us(ring) - start > 100000u) return false;
+        usr::sleep_ms(ring, 1);
+    }
+}
+
+bool stream_stop(HdaDev* d, abi::IoRing& ring) {
+    d->state = HdaDev::kIdle;
+    w32(d->osd, kSdCtl, kSdTag);
+    return wait_bits(ring, d->osd, kSdCtl, kSdRun, 0);
+}
+
+// Back to the start of a silent ring
+bool stream_prepare(HdaDev* d, abi::IoRing& ring) {
+    if (!stream_stop(d, ring)) return false;
+    w32(d->osd, kSdCtl, kSdReset);
+    if (!wait_bits(ring, d->osd, kSdCtl, kSdReset, kSdReset)) return false;
+    w32(d->osd, kSdCtl, 0u);
+    if (!wait_bits(ring, d->osd, kSdCtl, kSdReset, 0)) return false;
+    __builtin_memset(d->dma->pcm, 0, kRingBytes);
+    const uint64_t pcm = d->dma_pa + offsetof(HdaDmaMem, pcm), bdl = d->dma_pa + offsetof(HdaDmaMem, bdl);
+    for (uint32_t i = 0; i < 2u; ++i)
+        d->dma->bdl[i] = HdaBdlEntry{abi::cpu_to_le64(pcm + i * kRingBytes / 2u), abi::cpu_to_le32(kRingBytes / 2u), 0u};
+    hda_mb();
+    w32(d->osd, kSdCtl, kSdTag);
+    w32(d->osd, kSdCbl, kRingBytes);
+    w16(d->osd, kSdLvi, 1u);
+    w16(d->osd, kSdFmt, static_cast<uint16_t>(kHdaFmt16Stereo | d->rate_code));
+    w32(d->osd, kSdBdpl, static_cast<uint32_t>(bdl));
+    w32(d->osd, kSdBdpu, static_cast<uint32_t>(bdl >> 32));
+    d->write_pos = d->played = 0, d->queued = 0, d->silent = kRingBytes - kLead;
+    return true;
+}
+
+// Takes what was played since the last look off the queue and puts silence in its place, as the controller goes round the ring
+void stream_follow(HdaDev* d, abi::IoRing& ring) {
+    const uint32_t at = r32(d->osd, kSdLpib) % kRingBytes;
+    const uint64_t now = usr::clock_us(ring), due = (now - d->looked_us) * d->sample_rate / 250000u;
+    uint64_t moved = (at + kRingBytes - d->played) % kRingBytes;
+    if (due > moved + kRingBytes / 2u) moved += (due - moved + kRingBytes / 2u) / kRingBytes * kRingBytes; // whole rounds
+    d->played = at, d->looked_us = now;
+    const int64_t queued = static_cast<int64_t>(d->queued) - static_cast<int64_t>(moved);
+    d->queued = queued < -static_cast<int64_t>(kRingBytes) ? -static_cast<int32_t>(kRingBytes) : static_cast<int32_t>(queued);
+
+    const uint32_t want = kRingBytes - kLead - static_cast<uint32_t>(d->queued > 0 ? d->queued : 0);
+    while (d->silent < want) {
+        const uint32_t from = (d->write_pos + d->silent) % kRingBytes, left = want - d->silent;
+        const uint32_t n = left < kRingBytes - from ? left : kRingBytes - from;
+        __builtin_memset(d->dma->pcm + from, 0, n);
+        d->silent += n;
+    }
+}
+
+void stream_run(HdaDev* d, abi::IoRing& ring) {
+    hda_mb();
+    d->looked_us = usr::clock_us(ring);
+    w32(d->osd, kSdCtl, kSdTag | kSdRun);
+    d->state = HdaDev::kRunning;
+}
+
+// Sleeps while bytes are played; false when the position no longer moves
+bool stream_wait(HdaDev* d, abi::IoRing& ring, uint32_t bytes) {
+    const uint32_t before = d->played;
+    for (uint32_t i = 0; i < 20u; ++i) {
+        usr::sleep_ms(ring, d->ms(bytes));
+        stream_follow(d, ring);
+        if (d->played != before) return true;
+    }
+    (void)stream_stop(d, ring);
+    return false;
+}
+
 int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
-    auto* d = reinterpret_cast<HdaDev*>(self);
-    if (!pcm || bytes == 0u) return 0;
-    const size_t aligned = bytes & ~static_cast<size_t>(3u);
-    if (aligned == 0u) return 0;
-
-    const auto* src = static_cast<const int16_t*>(pcm);
-    const size_t samples = aligned / 2u;
-    const int32_t vol = static_cast<int32_t>(d->base.volume);
-
-    // Start Output Stream 0 on first write (with PCM data prefilled)
-    size_t idx = 0;
-    while (idx < samples) {
-        if (d->running) {
-            // Wait if ring is within 256 bytes of LPIB
-            for (uint32_t tries = 0; tries < 200u; ++tries) {
-                const uint32_t lpib = r32(d->osd, kSdLpib) % kHdaPcmBufBytes;
-                const uint32_t used = (d->write_pos + kHdaPcmBufBytes - lpib) % kHdaPcmBufBytes;
-                if (used + 512u < kHdaPcmBufBytes) break;
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 220));
+    auto* d = static_cast<HdaDev*>(self);
+    const uint32_t size = static_cast<uint32_t>(bytes & ~size_t{3});
+    if (!pcm || !size) return 0;
+    if (d->state == HdaDev::kIdle) {
+        if (!stream_prepare(d, ring)) return abi::kErrIo;
+        d->state = HdaDev::kFilling, d->filled_us = usr::clock_us(ring);
+    }
+    const auto* src = static_cast<const uint8_t*>(pcm);
+    const int32_t scale = d->amps.size() ? 100 : d->volume * d->volume / 100;
+    for (uint32_t done = 0; done < size;) {
+        if (d->state == HdaDev::kRunning) {
+            stream_follow(d, ring);
+            if (d->queued <= 0) {
+                ++d->underruns;
+                d->write_pos = (d->played + kLead) % kRingBytes, d->queued = kLead, d->silent = kRingBytes - 2u * kLead;
             }
         }
-        const int32_t s = (static_cast<int32_t>(src[idx]) * vol) / 100;
-        const uint16_t le = abi::cpu_to_le16(static_cast<uint16_t>(static_cast<int16_t>(s)));
-        d->dma->pcm[d->write_pos]      = static_cast<uint8_t>(le & 0xFFu);
-        d->dma->pcm[d->write_pos + 1u] = static_cast<uint8_t>((le >> 8) & 0xFFu);
-        d->write_pos = (d->write_pos + 2u) % kHdaPcmBufBytes;
-        ++idx;
-
-        if (!d->running && (idx == samples || d->write_pos >= 1024u)) {
-            hda_mb();
-            w32(d->osd, kSdCtl, (1u << 20) | (1u << 1)); // STRM=1 | RUN=1
-            d->running = true;
+        const uint32_t room = d->queued < static_cast<int32_t>(kMaxQueued) ? kMaxQueued - static_cast<uint32_t>(d->queued) : 0u;
+        const uint32_t want = size - done < kMaxQueued / 4u ? size - done : kMaxQueued / 4u;
+        if (room < want) {
+            if (d->state == HdaDev::kFilling) stream_run(d, ring);
+            if (!stream_wait(d, ring, want - room)) return abi::kErrIo;
+            continue;
         }
+        uint32_t n = size - done < room ? size - done : room;
+        if (n > kRingBytes - d->write_pos) n = kRingBytes - d->write_pos;
+        uint8_t* dst = d->dma->pcm + d->write_pos;
+        if (scale == 100) {
+            __builtin_memcpy(dst, src + done, n);
+        } else {
+            for (uint32_t i = 0; i < n; i += 2u) {
+                const int32_t v = static_cast<int16_t>(src[done + i] | src[done + i + 1u] << 8) * scale / 100;
+                dst[i] = static_cast<uint8_t>(v), dst[i + 1u] = static_cast<uint8_t>(v >> 8);
+            }
+        }
+        d->write_pos = (d->write_pos + n) % kRingBytes, d->queued += static_cast<int32_t>(n), done += n;
+        d->silent = d->silent > n ? d->silent - n : 0u;
     }
-    hda_mb();
-    d->base.frames_played += aligned / 4u;
-    return static_cast<int32_t>(aligned);
+    if (d->state == HdaDev::kFilling && d->queued >= static_cast<int32_t>(d->per_ms(kFillMs))) stream_run(d, ring);
+    d->frames_played += size / 4u;
+    return static_cast<int32_t>(size);
+}
+
+uint32_t hda_poll(SndDev* self, abi::IoRing& ring) {
+    auto* d = static_cast<HdaDev*>(self);
+    if (d->state == HdaDev::kIdle) return 0;
+    if (d->state == HdaDev::kFilling) {
+        const uint64_t us = usr::clock_us(ring) - d->filled_us;
+        if (us < kFillMs * 1000u) return kFillMs - static_cast<uint32_t>(us / 1000u);
+        stream_run(d, ring);
+    }
+    stream_follow(d, ring);
+    const int32_t left = d->queued + static_cast<int32_t>(d->per_ms(kTailMs));
+    if (left <= 0) return (void)stream_stop(d, ring), 0u;
+    return d->ms(static_cast<uint32_t>(left));
+}
+
+uint32_t hda_set_rate(SndDev* self, abi::IoRing& ring, uint32_t rate) {
+    auto* d = static_cast<HdaDev*>(self);
+    const HdaRate* to = nullptr;
+    for (const HdaRate& r : kHdaRates) {
+        if ((d->rates & r.cap) && (r.rate == rate || (!to && r.cap == kRate48))) to = &r;
+        if (to && to->rate == rate) break;
+    }
+    if (to->rate == d->sample_rate) return d->sample_rate;
+    // What is queued plays at the old rate
+    if (d->state == HdaDev::kFilling) stream_run(d, ring);
+    while (d->state == HdaDev::kRunning) {
+        stream_follow(d, ring);
+        if (d->queued <= 0) (void)stream_stop(d, ring);
+        else (void)stream_wait(d, ring, static_cast<uint32_t>(d->queued));
+    }
+    d->sample_rate = to->rate, d->rate_code = to->code;
+    for (size_t i = 0; i < d->dacs.size(); ++i)
+        (void)hda_verb(d, d->cad, d->dacs[i], 0x02u, kHdaFmt16Stereo | d->rate_code, nullptr);
+    return d->sample_rate;
+}
+
+// Sizes and starts the command rings
+void start_command_rings(HdaDev* d) {
+    w32(d->mmio, kHdaIntctl, 0u);
+    w8(d->mmio, kHdaCorbCtl, 0u);
+    w8(d->mmio, kHdaRirbCtl, 0u);
+    const auto size_ring = [&](uintptr_t reg, uint16_t& mask) { // 256, 16 or 2 entries
+        const uint8_t cap = static_cast<uint8_t>(r8(d->mmio, reg) >> 4), code = cap & 4u ? 2u : cap & 2u ? 1u : 0u;
+        mask = code == 2u ? 0xFFu : code ? 0x0Fu : 0x01u;
+        w8(d->mmio, reg, code);
+    };
+    const uint64_t corb = d->dma_pa + offsetof(HdaDmaMem, corb), rirb = d->dma_pa + offsetof(HdaDmaMem, rirb);
+    size_ring(kHdaCorbSize, d->corb_mask);
+    w32(d->mmio, kHdaCorbLbase, static_cast<uint32_t>(corb));
+    w32(d->mmio, kHdaCorbUbase, static_cast<uint32_t>(corb >> 32));
+    w16(d->mmio, kHdaCorbWp, 0u);
+    w16(d->mmio, kHdaCorbRp, 0x8000u); // reset of the read pointer, which some controllers do not report
+    for (uint32_t spin = 0; spin < 1000u && !(r16(d->mmio, kHdaCorbRp) & 0x8000u); ++spin) {}
+    w16(d->mmio, kHdaCorbRp, 0u);
+    for (uint32_t spin = 0; spin < 1000u && (r16(d->mmio, kHdaCorbRp) & 0x8000u); ++spin) {}
+    size_ring(kHdaRirbSize, d->rirb_mask);
+    w32(d->mmio, kHdaRirbLbase, static_cast<uint32_t>(rirb));
+    w32(d->mmio, kHdaRirbUbase, static_cast<uint32_t>(rirb >> 32));
+    w16(d->mmio, kHdaRirbWp, 0x8000u);
+    w16(d->mmio, kHdaRintCnt, 0xFFu);
+    w8(d->mmio, kHdaRirbSts, 0x05u);
+    w8(d->mmio, kHdaCorbCtl, 0x02u);
+    w8(d->mmio, kHdaRirbCtl, 0x02u);
+}
+
+// nullptr when the device plays, else the reason why not
+const char* hda_start(HdaDev* d, abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    for (const HdaConfig& c : kHdaConfig) {
+        if (c.vendor != pinfo.vendor || (c.device && c.device != pinfo.device)) continue;
+        abi::PciCfgWrite w{c.value, c.mask};
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 223);
+        q.aux[0] = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func), q.aux[1] = c.reg;
+        if (usr::ring_call(ring, q) != 0) return "config space cannot be set";
+    }
+    const uint16_t gcap = r16(d->mmio, kHdaGcap);
+    if (gcap == 0xFFFFu) return "registers do not answer";
+    if (!(gcap >> 12)) return "no output streams";
+    d->osd = d->mmio + 0x80u + (gcap >> 8 & 0x0Fu) * 0x20u;
+
+    // The link is reset for 100 us at least, codecs report within 521 us after it
+    if (r32(d->mmio, kHdaGctl) & 1u) w16(d->mmio, kHdaStatests, 0x7FFFu);
+    w32(d->mmio, kHdaGctl, 0u);
+    if (!wait_bits(ring, d->mmio, kHdaGctl, 1u, 0)) return "reset does not begin";
+    usr::sleep_ms(ring, 1);
+    w32(d->mmio, kHdaGctl, 1u);
+    if (!wait_bits(ring, d->mmio, kHdaGctl, 1u, 1u)) return "reset does not end";
+    usr::sleep_ms(ring, 2);
+    const uint16_t codecs = r16(d->mmio, kHdaStatests) & 0x7FFFu;
+    if (!codecs) return "no codec";
+
+    uint64_t va = 0;
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, sizeof(HdaDmaMem), 0, 221);
+    sqe.aux[0] = reinterpret_cast<uintptr_t>(&d->dma_pa), sqe.aux[1] = reinterpret_cast<uintptr_t>(&va);
+    sqe.aux[2] = gcap & 1u ? 0 : uint64_t{1} << 32; // 64-bit addresses
+    if (usr::ring_call(ring, sqe) != 0) return "no DMA memory";
+    d->dma = reinterpret_cast<HdaDmaMem*>(static_cast<uintptr_t>(va));
+
+    start_command_rings(d);
+    for (uint8_t cad = 0; cad < 15u; ++cad) {
+        if ((codecs >> cad & 1u) && hda_setup_codec(d, cad)) return stream_prepare(d, ring) ? nullptr : "stream does not reset";
+    }
+    return "no analog output";
 }
 
 } // namespace
 
 SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.cls != abi::kPciClassMultimedia || pinfo.sub != abi::kPciSubHda) {
+    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.cls != abi::kPciClassMultimedia || pinfo.sub != abi::kPciSubHda) return nullptr;
+    auto* d = usr::make<HdaDev>();
+    if (!d) return nullptr;
+    d->mmio = abi::pci_bar_va(pinfo, 0);
+    const char* const why = hda_start(d, ring, pinfo);
+
+    char row[8];
+    usr::pci_format_bdf(row, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
+    usr::KlogLine log(ring);
+    log.s("[snd] ").s(row).s(" ").x(pinfo.vendor, 4).s(":").x(pinfo.device, 4).s(" hda: ");
+    if (why) {
+        log.s(why);
+        w32(d->mmio, kHdaGctl, 0u); // in reset nothing reads or writes memory
+        if (d->dma && wait_bits(ring, d->mmio, kHdaGctl, 1u, 0))
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(d->dma), sizeof(HdaDmaMem), 0, 222));
+        usr::destroy(d);
         return nullptr;
     }
-
-    HdaDev& d = g_hda;
-    d = HdaDev{};
-    d.mmio = abi::pci_bar_va(pinfo, 0);
-    if (hda_quirks(pinfo) & kQuirkAtiSnoop) hda_ati_snoop(ring, pinfo);
-
-    const uint16_t gcap = r16(d.mmio, kHdaGcap);
-    const uint8_t iss = static_cast<uint8_t>((gcap >> 8) & 0x0Fu);
-    const uint8_t oss = static_cast<uint8_t>((gcap >> 12) & 0x0Fu);
-    if (oss == 0u) return nullptr;
-    d.osd = d.mmio + 0x80u + static_cast<uintptr_t>(iss) * 0x20u;
-
-    // Allocate 16 KiB contiguous <4 GiB DMA memory (CORB + RIRB + BDL + 8 KiB PCM ring)
-    uint64_t pa = 0;
-    const uintptr_t va = hda_dma_va();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 16384u, 0, 221);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0 || pa + 16384u > 0xFFFFFFFFULL) return nullptr;
-
-    d.dma    = reinterpret_cast<HdaDmaMem*>(va);
-    d.dma_pa = static_cast<uint32_t>(pa);
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0; i < 16384u; ++i) raw[i] = 0u;
-
-    // 1. Reset HDA controller (CRST 0 -> 1)
-    w32(d.mmio, kHdaGctl, r32(d.mmio, kHdaGctl) & ~1u);
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((r32(d.mmio, kHdaGctl) & 1u) == 0u) break;
-    }
-    w32(d.mmio, kHdaGctl, r32(d.mmio, kHdaGctl) | 1u);
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((r32(d.mmio, kHdaGctl) & 1u) != 0u) break;
-    }
-    for (uint32_t i = 0; i < 8u; ++i) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 222));
-    }
-
-    const uint16_t statests = r16(d.mmio, kHdaStatests);
-    if ((statests & 0x7FFFu) == 0u) return nullptr;
-
-    // 2. Initialize CORB (256 entries) and RIRB (256 entries)
-    w32(d.mmio, kHdaIntctl, 0u);
-    w8(d.mmio, kHdaCorbCtl, 0u);
-    w8(d.mmio, kHdaRirbCtl, 0u);
-
-    const uint32_t corb_pa = d.dma_pa;
-    const uint32_t rirb_pa = d.dma_pa + 0x0400u;
-    const uint32_t bdl_pa  = d.dma_pa + 0x0C00u;
-    const uint32_t pcm_pa  = d.dma_pa + 0x1000u;
-
-    // Negotiate CORB/RIRB ring sizes from hardware capabilities (256 -> 16 -> 2).
-    const uint8_t ccap = static_cast<uint8_t>(r8(d.mmio, kHdaCorbSize) >> 4);
-    uint8_t csz = 0x02u; d.corb_mask = 0xFFu;
-    if ((ccap & 0x04u) != 0u)      { csz = 0x02u; d.corb_mask = 0xFFu; }
-    else if ((ccap & 0x02u) != 0u) { csz = 0x01u; d.corb_mask = 0x0Fu; }
-    else                           { csz = 0x00u; d.corb_mask = 0x01u; }
-    w8(d.mmio, kHdaCorbSize, csz);
-    w32(d.mmio, kHdaCorbLbase, corb_pa);
-    w32(d.mmio, kHdaCorbUbase, 0u);
-    w16(d.mmio, kHdaCorbWp, 0u);
-    w16(d.mmio, kHdaCorbRp, 0x8000u); // Reset RP
-    for (uint32_t spin = 0; spin < 50000u; ++spin) {
-        if ((r16(d.mmio, kHdaCorbRp) & 0x8000u) != 0u) break;
-    }
-    w16(d.mmio, kHdaCorbRp, 0u);
-    for (uint32_t spin = 0; spin < 50000u; ++spin) {
-        if ((r16(d.mmio, kHdaCorbRp) & 0x8000u) == 0u) break;
-    }
-
-    const uint8_t rcap = static_cast<uint8_t>(r8(d.mmio, kHdaRirbSize) >> 4);
-    uint8_t rsz = 0x02u; d.rirb_mask = 0xFFu;
-    if ((rcap & 0x04u) != 0u)      { rsz = 0x02u; d.rirb_mask = 0xFFu; }
-    else if ((rcap & 0x02u) != 0u) { rsz = 0x01u; d.rirb_mask = 0x0Fu; }
-    else                           { rsz = 0x00u; d.rirb_mask = 0x01u; }
-    w8(d.mmio, kHdaRirbSize, rsz);
-    w32(d.mmio, kHdaRirbLbase, rirb_pa);
-    w32(d.mmio, kHdaRirbUbase, 0u);
-    w16(d.mmio, kHdaRirbWp, 0x8000u); // Reset WP
-    w16(d.mmio, kHdaRintCnt, 0xFFu);
-    w8(d.mmio, kHdaRirbSts, 0x05u);
-
-    w8(d.mmio, kHdaCorbCtl, 0x02u); // RUN
-    w8(d.mmio, kHdaRirbCtl, 0x02u); // RUN
-
-    // 3. Discover and configure first responding HDA audio codec
-    bool codec_ok = false;
-    for (uint8_t cad = 0; cad < 15u; ++cad) {
-        if ((statests & (1u << cad)) != 0u) {
-            if (hda_setup_codec(&d, cad)) { codec_ok = true; break; }
-        }
-    }
-    if (!codec_ok) return nullptr;
-
-    // 4. Configure Output Stream 0 (OSD0) with 2 x 4096 B BDL ring (48 kHz 16-bit stereo)
-    w32(d.osd, kSdCtl, 1u); // SRST = 1
-    for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((r32(d.osd, kSdCtl) & 1u) != 0u) break;
-    }
-    w32(d.osd, kSdCtl, 0u); // SRST = 0
-    for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((r32(d.osd, kSdCtl) & 1u) == 0u) break;
-    }
-
-    d.dma->bdl[0].addr   = abi::cpu_to_le64(pcm_pa);
-    d.dma->bdl[0].length = abi::cpu_to_le32(4096u);
-    d.dma->bdl[0].ioc    = 0u;
-    d.dma->bdl[1].addr   = abi::cpu_to_le64(pcm_pa + 4096u);
-    d.dma->bdl[1].length = abi::cpu_to_le32(4096u);
-    d.dma->bdl[1].ioc    = 0u;
-    hda_mb();
-
-    w32(d.osd, kSdCbl,  kHdaPcmBufBytes);
-    w16(d.osd, kSdLvi,  1u);
-    w16(d.osd, kSdFmt,  kHdaFmt48k16St);
-    w32(d.osd, kSdBdpl, bdl_pa);
-    w32(d.osd, kSdBdpu, 0u);
-    w32(d.osd, kSdCtl,  (1u << 20)); // Stream tag = 1 (paused until first PCM write)
-
-    d.base.name          = "hda";
-    d.base.hw_present    = true;
-    d.base.sample_rate   = 48000u;
-    d.base.channels      = 2u;
-    d.base.bits          = 16u;
-    d.base.volume        = 100u;
-    d.base.frames_played = 0u;
-    d.base.write_pcm     = hda_write_pcm;
-    d.base.set_volume    = hda_set_volume;
-    return &d.base;
+    uint32_t id = 0;
+    (void)hda_verb(d, d->cad, 0u, 0xF00u, 0u, &id);
+    log.s("codec ").x(id >> 16, 4).s(":").x(id & 0xFFFFu, 4).s(", ").u(d->outputs).s(" outputs");
+    d->name       = "hda";
+    d->hw_present = true;
+    d->write_pcm  = hda_write_pcm;
+    d->set_volume = hda_set_volume;
+    d->poll       = hda_poll;
+    d->set_rate   = hda_set_rate;
+    return d;
 }
 
 } // namespace snd

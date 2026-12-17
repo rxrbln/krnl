@@ -1272,20 +1272,13 @@ bool sw_linear_compute(const pipe::State& st) {
 int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Dispatch& d) {
     if (const int32_t r = resolve_compute(dev, pc, pid, false)) return r;
     const SwMem sm(dev);
-    reason_clear(dev);
-    if (!pc.sw_dispatch && dev->pipe_dispatch_supported && !dev->pipe_dispatch_supported(dev, pc.st, d)) {
-        if (!sw_fallback(dev) || !sw_linear_compute(pc.st)) return abi::kErrNotImpl;
-        if (const int32_t r = resolve_compute(dev, pc, pid, true)) return r;
-        sw_used_driver(dev, kOpDispatch);
-    } else if (pc.sw_dispatch && hw_mode(dev)) {
-        sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
-    }
     if (!pc.sw_dispatch) {
         reason_clear(dev);
         if (dev->pipe_dispatch(dev, pc.st, d)) return driver_ok(dev, kOpDispatch), ++g_pipe_hw_dispatches, 0;
         return hw_failed(dev, kOpDispatch), abi::kErrInval;
     }
     if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(pc.st)))) return abi::kErrNotImpl;
+    if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
     ++g_pipe_sw_dispatches;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     return g_sw_backend.dispatch(sm.base, sm.extent, pc.st, d) ? 0 : abi::kErrInval;

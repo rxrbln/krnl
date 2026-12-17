@@ -655,8 +655,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
 
     // shader stages
     const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst);
-    const uint32_t clip_written = (last.clip_slots & 1 ? 0x0fu : 0) | (last.clip_slots & 2 ? 0xf0u : 0);
-    const uint32_t clip_mask = s.rs.clip_mask & clip_written;
+    const uint32_t clip_mask = s.rs.clip_mask & last.clip_mask;
     {
         T3DSTATE_VS x;
         x.KernelStartPointer = s.vs->ksp;
@@ -669,7 +668,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]);
             x.ScratchSpaceBasePointer = r.scratch[0].gtt;
         }
-        if (!gs) x.UserClipDistanceClipTestEnableBitmask = clip_mask;
+        if (!gs) x.UserClipDistanceClipTestEnableBitmask = clip_mask, x.UserClipDistanceCullTestEnableBitmask = vs.cull_mask;
         put_cmd(b, x);
         put_cmd(b, T3DSTATE_HS{});
         put_cmd(b, T3DSTATE_TE{});
@@ -690,7 +689,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             g.ReorderMode = last_pv ? T3DSTATE_GS::TRAILING : T3DSTATE_GS::LEADING;
             const uint32_t out = (gs->vue_slots + 1) / 2 - 1;
             g.VertexURBEntryOutputReadOffset = 1, g.VertexURBEntryOutputLength = out ? out : 1;
-            g.UserClipDistanceClipTestEnableBitmask = clip_mask;
+            g.UserClipDistanceClipTestEnableBitmask = clip_mask, g.UserClipDistanceCullTestEnableBitmask = gs->cull_mask;
             if (gs->scratch) {
                 g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]);
                 g.ScratchSpaceBasePointer = r.scratch[2].gtt;
@@ -706,6 +705,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         c.ViewportXYClipTestEnable = !points_or_lines(s);
         c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = 255.875f;
         c.UserClipDistanceClipTestEnableBitmask = clip_mask, c.ForceUserClipDistanceClipTestEnableBitmask = true;
+        c.UserClipDistanceCullTestEnableBitmask = last.cull_mask, c.ForceUserClipDistanceCullTestEnableBitmask = true;
         c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
         c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
         c.MaximumVPIndex = last.viewport ? s.views - 1 : 0; // indices above it read as 0

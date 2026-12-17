@@ -379,6 +379,15 @@ struct SurfaceView {
     bool     is_vram  = false;
 };
 
+uint64_t g_flips, g_copies; // presented images
+uint32_t g_scanout;         // video memory offset the display reads
+
+bool set_scanout(fb::FbDev* dev, uint32_t off, bool vsync) {
+    const bool ok = dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync);
+    if (ok) g_scanout = off;
+    return ok;
+}
+
 // The display reads rows of the screen's pitch
 bool flippable(const fb::FbDev* dev, const SurfaceView& s) {
     return s.is_vram && dev->hw_set_scanout && s.stride * (s.bpp / 8u) == dev->pitch && s.height >= dev->height;
@@ -860,9 +869,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (perm_denied) return abi::kErrPerm;
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (flippable(dev, src) && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+                if (flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
+                    ++g_flips;
                     note_shown(cctx, arg(1));
                 } else if (src.pixels != dst.pixels) {
+                    ++g_copies;
                     const uint32_t w = arg(4) ? arg(4) : src.width;
                     const uint32_t h = arg(5) ? arg(5) : src.height;
                     gpusrv::BoView dv, sv;
@@ -1665,7 +1676,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
         if (g_active_crtc_handle == handle) {
             g_active_crtc_handle = abi::kDrmHandleScanout;
             if (DrmClientCtx* c = find_drm_client(pid)) c->shown = abi::kDrmHandleScanout;
-            if (bo.in_vram && dev->hw_set_scanout) dev->hw_set_scanout(dev, 0u, false);
+            if (bo.in_vram) (void)set_scanout(dev, 0u, false);
         }
         // The GPU may still read or write the range; it is reused only once idle.
         const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
@@ -1700,7 +1711,7 @@ void show_previous(fb::FbDev* dev) {
     SurfaceView s{};
     if (!last || !resolve_surface(dev, last->shown, &s, last->client_pid, last->client_uid)) return;
     g_shown_turn = last->shown_turn;
-    if (s.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, s.vram_off, false)) g_active_crtc_handle = last->shown;
+    if (s.is_vram && set_scanout(dev, s.vram_off, false)) g_active_crtc_handle = last->shown;
 }
 
 void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
@@ -1791,9 +1802,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         bool perm_denied = false;
         if (resolve_surface(dev, req.handle, &s, cctx.client_pid, cctx.client_uid, &perm_denied)) {
             note_shown(cctx, req.handle);
-            if (s.is_vram && dev->hw_set_scanout) {
-                dev->hw_set_scanout(dev, s.vram_off, false);
-            }
+            if (s.is_vram) (void)set_scanout(dev, s.vram_off, false);
             ++g_drm_fence_seq;
             resp.status = 0;
             resp.handle = g_active_crtc_handle;
@@ -1807,9 +1816,11 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid, cctx.client_uid, &perm_denied) &&
             resolve_surface(dev, req.handle, &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
             const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
-            if (flippable(dev, src) && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+            if (flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
+                ++g_flips;
                 note_shown(cctx, req.handle);
             } else if (src.pixels != dst.pixels) {
+                ++g_copies;
                 const uint32_t w = req.width ? req.width : src.width;
                 const uint32_t h = req.height ? req.height : src.height;
                 gpusrv::BoView dv, sv;
@@ -2261,6 +2272,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);
                     gpusrv::pipe_sw_stats(out);
+                    app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
+                    app_s(" shown="), app_u(g_scanout), app_s(":"), app_u(dev->pitch);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
                 } else {
                     app_s("NO-FB");

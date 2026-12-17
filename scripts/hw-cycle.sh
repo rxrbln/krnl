@@ -4,14 +4,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # usage: hw-cycle.sh <tag> [command...]   logs: $HW_LOG/boot-<tag>.log and run-<tag>.log (default tmp/hw)
-# HW_RESET is the reset command (default "$HOME/nanokvm.sh reset"), WAIT the maximum seconds per command (30);
+# HW_RESET is the reset command and HW_TTY or HW_HOST the console, all required: none of them has a default
+# that could reach another test machine. WAIT is the maximum seconds per command (30);
 # each command returns as soon as the shell prompt is back (hw-serial.sh).
 # With HW_HOST (see hw-serial.sh) it waits for the rshd login instead; the boot log is then /dev/klog.
 set -u
-d=$(dirname "$0"); tty=${HW_TTY:-/dev/ttyUSB0}; logs=${HW_LOG:-tmp/hw}; tag=$1; shift
+[ -n "${HW_RESET:-}" ] && [ -n "${HW_HOST:-}${HW_TTY:-}" ] || { echo "hw-cycle: set HW_RESET and HW_HOST or HW_TTY" >&2; exit 2; }
+d=$(dirname "$0"); tty=${HW_TTY:-}; logs=${HW_LOG:-tmp/hw}; tag=$1; shift
 mkdir -p "$logs"
 if [ -n "${HW_HOST:-}" ]; then
-    ${HW_RESET:-$HOME/nanokvm.sh reset} > /dev/null
+    $HW_RESET > /dev/null
     start=$SECONDS
     sleep 10 # the old system may still answer right after the reset
     until HW_LOG=$logs HW_RETRY=0 "$d/hw-serial.sh" 10 "cat /dev/klog" > "$logs/boot-$tag.log" 2> /dev/null; do
@@ -25,7 +27,7 @@ fi
 stty -F "$tty" 115200 cs8 -cstopb -parenb raw -echo -crtscts clocal
 timeout 240 cat "$tty" > "$logs/boot-$tag.log" & cp=$!
 sleep 0.5
-${HW_RESET:-$HOME/nanokvm.sh reset} > /dev/null
+$HW_RESET > /dev/null
 start=$SECONDS
 while [ $((SECONDS - start)) -lt 225 ]; do
     sleep 1

@@ -570,6 +570,20 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     of g1.1.
   - `MaximumVPIndex` is the last view, the hardware takes index 0 for anything above it. It is 0 without a shader that writes
     the index.
+- **Cull distances** (`kPipeFeat2CullDistance`, Vulkan `shaderCullDistance`, GL_ARB_cull_distance; Gfx12 only so far): the
+  clipper tests the eight distances in VUE slots 2 and 3. Clip distance n stays component n, as the enable bits of the pipe
+  select it there, and cull distances take the free components (`Program::clip_mask`, `cull_mask`). Readers (geometry and
+  fragment shaders, stream output) need `Sem::kCullDist` vec4s in one piece: a vec4 that has a slot of its own is read from
+  there, one that shares a slot is written a second time behind the distances. `UserClipDistanceCullTestEnableBitmask` is
+  set in 3DSTATE_VS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
+- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 and Gfx6): the stencil byte is read
+  as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
+  (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
+  Multisampled textures have the stencil as an interleaved `R8_UINT` surface of its own, the one that draws use.
+- **Draws without a target:** drawing rectangle, guardband and null surface have the maximum size and all layers, so that
+  only the viewport and the scissor limit the draw. The samples of `kPipeSetTargets` (`kPipeFeat2EmptySamples`,
+  GL_ARB_framebuffer_no_attachments) go to 3DSTATE_MULTISAMPLE, the sample mask and the program variant
+  as those of a target do; the null surface has no sample count.
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
   them with `gpu/core/util/bptc.h`.
@@ -585,8 +599,8 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
     textures, float textures and render targets, compressed textures, instancing, independent blend,
     depth clamp, shadow samplers.
-  - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 32 texture units per stage (samplers 16 to 31 through a message header), 8 render
-    targets, 16 varyings, 4096 constant vec4s.
+  - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 32 texture units per stage (samplers 16 to 31 through a message header),
+    all of them in `max_tex_bindings`, too, 8 render targets, 16 varyings, 4096 constant vec4s.
   - No instruction or temp limits: values beyond the register file live in scratch memory.
   - Point size up to 255.875, line width up to 7.9921875.
 

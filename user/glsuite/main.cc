@@ -188,6 +188,7 @@ bool check_present() {
     glClearColor(1, 1, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     ok = visible("front clear", 255) && ok;
+    glDrawBuffer(GL_BACK);
     close(fd);
     return ok;
 }

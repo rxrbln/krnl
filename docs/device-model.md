@@ -55,7 +55,7 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 |--------|---------|-------------|
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
 | Mass storage with 512-byte sectors | `blk-srv`, at boot only | UHCI, OHCI, EHCI, xHCI |
-| Audio | `snd-srv`, when it starts | UHCI, OHCI, xHCI |
+| Audio | `snd-srv`, started at boot when there is a PCI sound controller | UHCI, OHCI, xHCI |
 | Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
 
 `hid-srv` serves every HID interface of every device. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.

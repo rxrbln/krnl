@@ -1,9 +1,10 @@
 #!/bin/bash
-# Regenerates shaders.h from shaders/*.{vert,geom,frag,comp} (glslangValidator, spirv-val)
+# gen_shaders.sh [dir]: regenerates shaders.h from shaders/*.{vert,geom,frag,comp} of a test program (glslangValidator, spirv-val)
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 set -e
-cd "$(dirname "$0")"
+shopt -s nullglob
+cd "$(dirname "$0")/../${1:-vksuite}"
 tmp=$(mktemp -d ../../objs/vksuite-spv.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 compile() {

@@ -3,14 +3,17 @@
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# usage: hw-serial.sh <seconds> <command...>   (HW_TTY, default /dev/ttyUSB0, 115200 8N1)
+# usage: hw-serial.sh <seconds> <command...>   (HW_TTY, the serial device, 115200 8N1)
 # Returns when the shell prompt is back (HW_UNTIL, an ERE, overrides it), at the latest after <seconds>;
 # the exit status is 1 on a timeout. HW_RETRY=<n> resends the line up to n times when the shell answers
 # "unknown command" (default 2: the first run of a binary just copied to NFS often does).
 # The line is written in one burst; HW_PACE=<ms> spaces the characters instead.
 # HW_HOST=<host>[:port] logs in to rshd instead (port 2323, password RSHD_PASSWORD or "test", prompt "$ ").
+# There is no default device: the serial console moves between test machines, and a line typed
+# into the wrong one starts services there.
 set -u
-tty=${HW_TTY:-/dev/ttyUSB0}
+[ -n "${HW_HOST:-}${HW_TTY:-}" ] || { echo "hw-serial: set HW_HOST or HW_TTY" >&2; exit 2; }
+tty=${HW_TTY:-}
 w=$1; shift
 tries=${HW_RETRY:-2}
 mkdir -p "${HW_LOG:-tmp/hw}"

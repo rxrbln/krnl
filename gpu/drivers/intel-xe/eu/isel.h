@@ -79,6 +79,7 @@ private:
     Vec<Pulled> pulled;
     // VUE written: output index per slot, header fields
     Vec<uint32_t> vue_out;
+    uint32_t dist_out[8] = {kNoV, kNoV, kNoV, kNoV, kNoV, kNoV, kNoV, kNoV}; // slots 2 and 3: output * 4 + component
     uint32_t point_out = kNoV, layer_out = kNoV, view_out = kNoV;
     // geometry shaders
     struct GsVertexIn { // an input vec4 of a vertex
@@ -171,6 +172,7 @@ private:
     Opnd send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header = false);
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
     void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2 = 0);
+    void plan_distances();
     void plan_vue();
     uint32_t bary_mode(const gpu::shader::Io& io) const;
     Opnd interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y); // x and y per 8 channels
@@ -219,6 +221,7 @@ private:
     void mem_access(const gpu::shader::Inst& in);
     void mem_atomic(const gpu::shader::Inst& in);
     void atomic_result(const gpu::shader::Inst& in, Opnd old);
+    ImageAccess image_access(uint32_t unit) const;
     void image(const gpu::shader::Inst& in);
     void raw_image(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
                    uint32_t back, Opnd raw[4]);
@@ -227,6 +230,8 @@ private:
     Opnd unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k);
     Opnd pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword = 0);
     Opnd pack_ufloat(Opnd x, uint32_t man);
+    Opnd unpack_ufloat(Opnd v, uint32_t man);
+    Opnd choose(Opnd a, Opnd b);
 
     // compute60.cc
     uint32_t thread6 = 0; // register of CsThread6
@@ -241,6 +246,10 @@ private:
     Opnd surface6(bool buf, Opnd at);
     void mem_access6(const gpu::shader::Inst& in);
     void mem_atomic6(const gpu::shader::Inst& in, Atomic op);
+    Opnd dword6(uint8_t bti, Opnd at, const Opnd* v, bool pred);
+    Opnd atomic6(Atomic op, uint8_t bti, Opnd at, Opnd v, Opnd c, bool pred);
+    void raw_image6(const gpu::shader::Inst& in, Atomic op, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
+                    Opnd raw[4]);
 };
 
 } // namespace fb::xe::eu::cg

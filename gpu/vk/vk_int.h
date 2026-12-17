@@ -75,6 +75,8 @@ struct FormatInfo {
 };
 const FormatInfo& format_info(VkFormat f);
 VkFormatProperties format_props(const Conn& c, VkFormat f);
+bool fmt_cap(const Conn& c, abi::PipeFmt f, uint32_t cap);
+bool stencil_views(const Conn& c);
 // Sample counts of 2D optimal tiling images as attachments and, with sampled, also as textures
 VkSampleCountFlags sample_counts(const Conn& c, bool sampled);
 
@@ -84,9 +86,10 @@ struct Memory {
     uint32_t type = 0;
     uint32_t gem = 0;         // linear GEM buffer, created on first buffer use
     uint8_t* shadow = nullptr; // host-visible types: host copy, uploaded before use and refreshed after GPU writes
+    uint8_t* known = nullptr;  // what gem holds without the GPU writes not read back yet: tells who changed a byte
     bool mapped = false, host_dirty = false;
     uint64_t upload_epoch = 0;
-    uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0; // range written by the GPU in the current submission
+    uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0; // range written by the GPU and not read back yet
 };
 
 struct Buffer {
@@ -237,23 +240,28 @@ struct Semaphore {
     bool signaled = false;
 };
 struct Event {
-    bool set = false;
+    bool set = false;   // as the queue sees it
+    bool shown = false; // as the host sees it until batch completes
+    uint64_t batch = 0; // that changed it last, 0: the host
 };
 
 struct QueryPool {
     VkQueryType type = VK_QUERY_TYPE_OCCLUSION;
     uint32_t count = 0;
     Vec<uint64_t> value;
-    Vec<uint8_t> avail;
-    Vec<uint32_t> ids; // pipe query id per query (0: not created yet)
+    Vec<uint8_t> avail; // QueryState
+    Vec<uint32_t> ids;  // pipe query id per query (0: not created yet)
 };
+enum QueryState : uint8_t { kUnavailable, kAvailable, kEnded }; // kEnded: the server has or gets the result
 
 constexpr uint32_t kIdleQuery = 1; // pipe query id of the fence that gpu_idle waits for
 
-// Query ended in the current submission, result fetched after the stream
-struct PendingQuery {
-    QueryPool* pool;
-    uint32_t index;
+// Commands of a submission, or of its part up to a wait for the host, that the GPU may still execute
+struct Batch {
+    uint64_t seq, sent;     // sent: Stream::sent after its last command
+    uint32_t query;         // a fence behind its commands
+    Fence* fence;
+    bool passed, read_back; // read_back: wrote host-visible memory
 };
 
 struct CommandPool {
@@ -299,8 +307,9 @@ struct Display {
 struct Stream {
     Vec<uint32_t> words;
     uint32_t errors = 0; // server-rejected submissions
+    uint64_t sent = 0;   // streams submitted
     bool idle = false;   // the GPU completed all submissions
-    bool lost = false;   // a GPU reset took work of the device: it stays lost
+    bool lost = false;   // a GPU reset took work of the device or the server is gone: it stays lost
     uint32_t losses = 0; // of the process when the device was created (abi::DrmResetStatus)
 };
 
@@ -359,13 +368,14 @@ struct VkDevice_T {
     bool ext_swapchain = false;
     VkPhysicalDeviceFeatures features{};
     vki::Stream cs;
-    uint64_t epoch = 1;                       // submission counter for memory uploads
-    vki::Vec<vki::Memory*> gpu_written;       // host-visible memory written by the current submission
+    uint64_t epoch = 1;                       // number of the batch being recorded
+    uint64_t completed = 0;                   // last batch whose results reached the host
+    vki::Vec<vki::Batch> batches;             // submitted and not completed, in order
+    vki::Vec<uint32_t> batch_queries;         // free fences of batches
+    vki::Vec<vki::Memory*> gpu_written;       // host-visible memory with GPU writes not read back yet
     uint32_t scratch = 0;                     // GEM buffer for image to image copies
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
-    vki::Vec<vki::PendingQuery> queries;      // query results to fetch
-    uint32_t next_query = vki::kIdleQuery + 1; // pipe query ids (per gpu-srv client)
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };
 
@@ -388,14 +398,14 @@ void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs
 bool cs_flush(VkDevice_T& d);
 bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
 bool losses_read(Stream& s); // sets Stream::losses; false when the GPU executes nothing any more
-// After commands that began with `errors`
+// After commands that began with `errors`; the device lives on when the server refused one
 inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
-    return d.cs.lost || d.cs.errors != errors ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    return d.cs.lost ? VK_ERROR_DEVICE_LOST : d.cs.errors != errors ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 }
 uint32_t gem_create(abi::DrmReq& r);
 void gem_close(VkDevice_T& d, uint32_t h);
-bool buf_read(VkDevice_T& d, uint32_t gem, uint64_t off, void* dst, uint64_t bytes);
 bool mem_gem(VkDevice_T& d, Memory& m);    // ensures the GEM buffer exists and holds the host's data
+void mem_release(VkDevice_T& d, Memory& m);
 void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes);
 uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod);
 uint32_t upload_wire(VkDevice_T& d, const uint8_t* wire, size_t bytes);
@@ -406,6 +416,14 @@ void queue_drop(VkQueue_T& q);
 VkResult queue_wait(VkDevice_T& d, bool (*done)(VkDevice_T&, const void*), const void* ctx, uint64_t timeout_ns);
 VkResult present_items(VkDevice_T& d, const PresentItem* items, size_t n); // vk_wsi.cc
 void host_sleep_ms(uint32_t ms);                                           // vk_drm.cc
+uint64_t host_now_us();
+// Pauses between polls of the server: yields for up to 20 ms, then sleeps, which lasts a whole scheduler tick
+struct PollWait {
+    uint64_t start = host_now_us(), now = start;
+    uint32_t polls = 0;
+    void pause();
+    uint64_t elapsed_us() const { return now - start; }
+};
 struct CacheKey {
     uint64_t k[2];
 };
@@ -418,11 +436,14 @@ uint64_t linear_level_offset(const Image& img, uint32_t level, uint32_t layer, V
                              VkDeviceSize& layer_pitch);
 
 // Command buffer execution (vk_exec.cc)
-VkResult execute(VkDevice_T& d, const VkSubmitInfo& sub);
-void submit_done(VkDevice_T& d);
-void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index);
+void batch_end(VkDevice_T& d, Fence* fence); // the commands so far are a batch that signals fence
+// Completes the batches the GPU has finished. Reading results back takes an idle GPU: with wait also while later
+// batches run, else the batch stays pending until they have finished.
+void batches_poll(VkDevice_T& d, bool wait);
+void batches_release(VkDevice_T& d);
+uint32_t query_id(); // a new pipe query id
+void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait);
 void query_pool_release(VkDevice_T& d, QueryPool& q);
-
 
 } // namespace vki
 

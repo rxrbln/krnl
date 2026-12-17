@@ -145,6 +145,7 @@ enum class Bi : uint8_t {
     kAttrib,                 // VS built-in attribute; location in Symbol::loc
     kInstanceId,             // GL_ARB_draw_instanced
     kVertexId, kClipDistance, // GLSL 1.30
+    kCullDistance,           // GL_ARB_cull_distance
     kPrimitiveIdIn, kPrimitiveId, kLayer, // GLSL 1.50
     kViewport,               // GL_ARB_viewport_array
     kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
@@ -264,9 +265,11 @@ struct Edge {
 
 using namespace detail;
 
+inline bool is_distance(Bi b) { return b == Bi::kClipDistance || b == Bi::kCullDistance; }
+
 // Members of gl_PerVertex
 inline bool per_vertex_member(Bi b) {
-    return b == Bi::kPosition || b == Bi::kPointSize || b == Bi::kClipDistance || b == Bi::kClipVertex || b == Bi::kFrontColor || b == Bi::kBackColor ||
+    return b == Bi::kPosition || b == Bi::kPointSize || is_distance(b) || b == Bi::kClipVertex || b == Bi::kFrontColor || b == Bi::kBackColor ||
            b == Bi::kFrontSecondaryColor || b == Bi::kBackSecondaryColor || b == Bi::kTexCoord || b == Bi::kFogFragCoord;
 }
 
@@ -402,7 +405,7 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17, kExtAoA = 18,
                    kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
-                   kExtVsViewport = 29, kNumExt = 30;
+                   kExtVsViewport = 29, kExtCullDist = 30, kNumExt = 31;
 
 // Built-in functions
 enum class In : uint8_t {

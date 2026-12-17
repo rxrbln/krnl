@@ -493,6 +493,13 @@ int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     g_audio_spec.size = 2048;
     if (obtained) *obtained = g_audio_spec;
     g_audio_last_ms = 0u;
+    constexpr const char* kFormat[] = {"rate 44100", "channels 2", "bits 16"};
+    for (const char* set : kFormat) {
+        const int fd = open("/dev/snd/controlC0", O_WRONLY);
+        if (fd < 0) break;
+        (void)write(fd, set, strlen(set));
+        close(fd);
+    }
     g_snd_fd = open("/dev/snd/pcmC0D0p", O_WRONLY);
     return 0;
 }

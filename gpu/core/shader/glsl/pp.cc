@@ -81,7 +81,7 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_shading_language_420pack", "GL_ARB_conservative_depth", "GL_AMD_conservative_depth",
                                      "GL_ARB_separate_shader_objects", "GL_ARB_enhanced_layouts", "GL_ARB_shader_draw_parameters",
                                      "GL_ARB_viewport_array", "GL_ARB_fragment_layer_viewport", "GL_AMD_vertex_shader_layer",
-                                     "GL_AMD_vertex_shader_viewport_index"};
+                                     "GL_AMD_vertex_shader_viewport_index", "GL_ARB_cull_distance"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -982,6 +982,7 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtViewport: case kExtFragLayer: return !o.max_viewports;
     case kExtVsLayer: return !o.vertex_layer;
     case kExtVsViewport: return !o.vertex_layer || !o.max_viewports;
+    case kExtCullDist: return !o.max_cull_distances;
     default: return false;
     }
 }

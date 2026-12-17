@@ -73,13 +73,13 @@ void undefined_inputs(const Module& out, Module& in) {
     while (in.inputs.size() > n) in.inputs.pop();
 }
 
-// A vertex shader in front of a geometry shader writes all that one reads and leaves clipping to it
+// A vertex shader in front of a geometry shader writes all that one reads and leaves clipping and culling to it
 void feed_geometry(Module& vs, const Module& gs) {
     uint32_t spare = free_slot(vs.outputs);
     for (const Io& i : gs.inputs)
         if (i.sem == Sem::kGeneric && i.index >= spare) spare = i.index + 1u;
     for (Io& o : vs.outputs)
-        if (o.sem == Sem::kClipDist) o.sem = Sem::kGeneric, o.index = static_cast<uint8_t>(spare++);
+        if (o.sem == Sem::kClipDist || o.sem == Sem::kCullDist) o.sem = Sem::kGeneric, o.index = static_cast<uint8_t>(spare++);
     for (const Io& i : gs.inputs) {
         if (i.sem == Sem::kPrimitiveId || provides(vs, i)) continue;
         Dst d;
@@ -152,6 +152,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
     out.active_uniforms = static_cast<uint32_t>(out.uniforms.size());
     out.has_gs = g != nullptr, out.separable = true, out.varying_vec4s = last->varying_vec4s;
     out.color_outputs = f->color_outputs, out.int_outputs = f->int_outputs, out.clip_distances = last->clip_distances;
+    out.cull_distances = last->cull_distances;
     for (uint32_t k = 0; k < 2; ++k) out.color_qualified[k] = f->color_qualified[k];
     for (uint32_t k = 0; k < kMaxCaptureBuffers; ++k) out.capture_stride[k] = last->capture_stride[k];
     out.capture_separate = last->capture_separate;

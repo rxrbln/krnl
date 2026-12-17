@@ -222,7 +222,7 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
                                        : b == GL_STENCIL_INDEX || b == GL_DEPTH_STENCIL;
         if (!ok) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
     }
-    if (!n) return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+    if (!n) return no_attach_ok() && f.def_w && f.def_h ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
     // Every draw buffer and the read buffer name an attached image (GL 3.0 section 4.4.4); GL_ARB_ES2_compatibility
     // (with GLSL) drops the rule as GL 4.1 does: draws to a missing image are discarded
     auto has = [&f](GLenum buf) {
@@ -441,14 +441,21 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     if (v.status != GL_FRAMEBUFFER_COMPLETE) return;
     Image im{};
     const bool up = fbo_direct(g);
+    bool any = false;
     for (uint32_t i = 0; i < kAttCount; ++i)
         if (f.att[i].type != GL_NONE && att_image(g, f.att[i], im)) {
+            any = true;
             v.width = v.width && v.width < im.w ? v.width : im.w;
             v.rows = v.rows && v.rows < im.h ? v.rows : im.h;
             if (up) v.height = v.rows;
             else v.height = v.height > im.rows ? v.height : im.rows;
             v.samples = im.samples;
         }
+    if (!any) {
+        v.width = static_cast<uint32_t>(f.def_w), v.rows = v.height = static_cast<uint32_t>(f.def_h);
+        v.samples = sample_count(static_cast<uint32_t>(f.def_samples));
+        return;
+    }
     for (const GlAttach& a : f.att)
         if (GlRbo* r = a.type == GL_RENDERBUFFER && !up ? find_rbo(g, a.name) : nullptr; r && r->rows < v.height)
             rbo_grow(*r, v.height);
@@ -481,6 +488,26 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
         if (!f.dummy_color && (f.dummy_color = gem_new(v.width, v.height, kColorFmt, v.samples)))
             f.dummy_w = v.width, f.dummy_h = v.height, f.dummy_samples = v.samples;
         v.target = f.dummy_color;
+    }
+}
+
+// Parameters of framebuffers without attachments (GL 4.3 section 9.2.1) and their limits
+GLint* default_param(GlFbo& f, GLenum pname) {
+    switch (pname) {
+    case GL_FRAMEBUFFER_DEFAULT_WIDTH: return &f.def_w;
+    case GL_FRAMEBUFFER_DEFAULT_HEIGHT: return &f.def_h;
+    case GL_FRAMEBUFFER_DEFAULT_LAYERS: return &f.def_layers;
+    case GL_FRAMEBUFFER_DEFAULT_SAMPLES: return &f.def_samples;
+    default: return nullptr;
+    }
+}
+bool default_limit(GLenum pname, GLint& limit) {
+    switch (pname) {
+    case GL_FRAMEBUFFER_DEFAULT_WIDTH: return glGetIntegerv(GL_MAX_FRAMEBUFFER_WIDTH, &limit), true;
+    case GL_FRAMEBUFFER_DEFAULT_HEIGHT: return glGetIntegerv(GL_MAX_FRAMEBUFFER_HEIGHT, &limit), true;
+    case GL_FRAMEBUFFER_DEFAULT_LAYERS: return glGetIntegerv(GL_MAX_FRAMEBUFFER_LAYERS, &limit), true;
+    case GL_FRAMEBUFFER_DEFAULT_SAMPLES: return glGetIntegerv(GL_MAX_FRAMEBUFFER_SAMPLES, &limit), true;
+    default: return false;
     }
 }
 
@@ -667,7 +694,7 @@ void fb_update() {
     state_changed(kSgFrag);
     GlContext& g = ctx();
     flush_tris();
-    const bool clamp = fragment_clamp(g);
+    const bool clamp = fragment_clamp(g), none = no_targets(g);
     GlFbo *df = find_fbo(g, g.bound_fbo), *rf = find_fbo(g, g.read_fbo);
     // Images both use may get more rows for one of them, which the second pass gives to the other
     for (uint32_t pass = 0; pass < 3; ++pass) {
@@ -678,9 +705,14 @@ void fb_update() {
         if ((!df || fb_aligned(g, *df, g.dfb)) && (!rf || fb_aligned(g, *rf, g.rfb))) break;
     }
     if (active_fb_width(g) != g.coord_w || active_fb_height(g) != g.coord_h || draw_up(g) != g.coord_up) fb_apply_coords();
-    if (fragment_clamp(g) != clamp) state_changed(kSgRaster); // kPipeRsClampFragColor
+    if (fragment_clamp(g) != clamp || no_targets(g) != none) state_changed(kSgRaster); // kPipeRsClampFragColor, coord_row()
     g.state_dirty = g.stencil_dirty = true;
     fb_color_write();
+}
+
+bool no_attach_ok() {
+    const GlContext& g = ctx();
+    return g.glsl && (g.pipe_caps.features2 & abi::kPipeFeat2EmptySamples);
 }
 
 bool fb_raster_ok() { return fb_draw_ok() && !misc_cap_on<GL_RASTERIZER_DISCARD>(); }
@@ -850,6 +882,11 @@ void glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLin
 
 void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
     if (begin_reject()) return;
+    // Cube maps name a face (GL_ARB_direct_state_access, GL 4.5 section 9.2.8)
+    if (const GlTexture* t = xfb_ok() ? user_tex(texture) : nullptr; t && t->target == GL_TEXTURE_CUBE_MAP) {
+        if (layer < 0 || layer >= static_cast<GLint>(kCubeFaces)) return set_err(GL_INVALID_VALUE);
+        return glFramebufferTexture2D(target, attachment, GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(layer), texture, level);
+    }
     tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 4u, layer);
 }
 
@@ -869,6 +906,38 @@ GLenum glCheckFramebufferStatus(GLenum target) {
     if (begin_reject()) return 0u;
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM), 0u;
     return status_of(ctx(), target);
+}
+
+void glFramebufferParameteri(GLenum target, GLenum pname, GLint param) {
+    if (begin_reject()) return;
+    GlContext& g = ctx();
+    if (!no_attach_ok()) return set_err(GL_INVALID_OPERATION);
+    if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
+    GlFbo* f = bound_fbo(g, target);
+    GLint limit = 0;
+    if (pname != GL_FRAMEBUFFER_DEFAULT_FIXED_SAMPLE_LOCATIONS && !default_limit(pname, limit)) return set_err(GL_INVALID_ENUM);
+    if (!f) return set_err(GL_INVALID_OPERATION);
+    if (pname == GL_FRAMEBUFFER_DEFAULT_FIXED_SAMPLE_LOCATIONS) return (void)(f->def_fixed = param != 0);
+    if (param < 0 || param > limit) return set_err(GL_INVALID_VALUE);
+    GLint& v = *default_param(*f, pname);
+    if (v == param) return;
+    flush_tris();
+    v = param;
+    state_changed(kSgAll);
+    if (f == find_fbo(g, g.bound_fbo) || f == find_fbo(g, g.read_fbo)) fb_update();
+}
+
+void glGetFramebufferParameteriv(GLenum target, GLenum pname, GLint* params) {
+    if (begin_reject()) return;
+    GlContext& g = ctx();
+    if (!no_attach_ok()) return set_err(GL_INVALID_OPERATION);
+    if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
+    GlFbo none{};
+    GlFbo* f = bound_fbo(g, target);
+    GLint* v = default_param(f ? *f : none, pname);
+    if (!v && pname != GL_FRAMEBUFFER_DEFAULT_FIXED_SAMPLE_LOCATIONS) return set_err(GL_INVALID_ENUM);
+    if (!f) return set_err(GL_INVALID_OPERATION);
+    if (params) *params = v ? *v : f->def_fixed;
 }
 
 void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params) {

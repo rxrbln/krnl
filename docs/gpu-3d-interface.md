@@ -33,11 +33,16 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_sample_shading | `kPipeFeat2SampleShading`, multisampling |
 | ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
 | AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
+| ARB_cull_distance | `kPipeFeat2CullDistance`, integers in shaders |
+| ARB_stencil_texturing | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
+| ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
 | ARB_shader_draw_parameters | instancing, buffer textures |
 
 `glGetInternalformativ` answers from `kFormatCaps` of the format that the texture is stored in, so a missing bit there
-makes framebuffers with the format incomplete.
+makes framebuffers with the format incomplete. Vulkan's format properties follow the same bits. Without
+`kFmtCapTexture` for `kS8Uint`, formats with depth and stencil have no `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT`, because
+views may select either aspect; D16, X8_D24 and D32 stay sampled.
 
 Persistent maps (ARB_buffer_storage) are memory of the program. libGL compares it with the last state before each draw
 and sends what changed. Writes of the GPU are visible after a fence or glFinish.
@@ -159,6 +164,8 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - A query or fence whose work was lost has `available` = `kPipeQueryLost`, and no value.
 - libvk returns `VK_ERROR_DEVICE_LOST` from then on, until the application makes a new device. libGL goes on drawing;
   a sync object counts as signaled, a query result is 0. There is no GL_KHR_robustness yet.
+- A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
+  lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
 Drivers take part with `FbDev::hw_work`, the request numbers of their engines, and call `FbDev::gpu_reset` after a reset
 (intel-gen6, intel-xe). `WorkLog` in `gpu/gpu-srv/work_log.h` keeps which client has work in which request. A driver

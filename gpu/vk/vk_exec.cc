@@ -36,10 +36,11 @@ bool cs_flush(VkDevice_T& d) {
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
     req.cs_shm_id = id, req.cs_shm_off = sizeof(abi::DrmReq), req.cs_bytes = static_cast<uint32_t>(w.size() * 4u);
     w.clear();
-    d.cs.idle = false;
+    d.cs.idle = false, ++d.cs.sent;
     abi::DrmResp resp{};
     if (!drm_call(req, &resp)) {
         ++d.cs.errors;
+        d.cs.lost |= !resp.status; // no answer
         return false;
     }
     d.cs.lost |= resp.size != d.cs.losses;
@@ -92,86 +93,194 @@ void gem_close(VkDevice_T& d, uint32_t h) {
 
 namespace {
 
-// Polls for the result of an ended query: the kernel ends a server call after 5 s, which a legal draw may exceed
-bool query_wait(VkDevice_T& d, uint32_t query, uint64_t& value) {
-    constexpr uint32_t kYieldPolls = 500; // most work ends within these
-    cs_flush(d);
+enum class Poll : uint8_t { kPending, kReady, kFailed };
+
+// Result of an ended query whose commands were submitted
+Poll query_poll(VkDevice_T& d, uint32_t query, uint64_t& value) {
     uint32_t id;
     size_t bytes;
     const uint8_t* res = drm_shm(id, bytes) + sizeof(abi::DrmReq);
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
     r.handle = query, r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
-    for (uint32_t polls = 0; drm_call(r, nullptr); ++polls) {
-        const uint32_t state = abi::rd_le32(res + 4);
-        if (state == abi::kPipeQueryLost) return d.cs.lost = true, false;
-        if (state) {
-            value = abi::rd_le32(res + 8) | uint64_t{abi::rd_le32(res + 12)} << 32;
-            return true;
-        }
-        if (polls >= kYieldPolls) host_sleep_ms(1);
-    }
-    ++d.cs.errors;
-    return false;
+    if (!drm_call(r, nullptr)) return ++d.cs.errors, Poll::kFailed;
+    const uint32_t state = abi::rd_le32(res + 4);
+    if (state == abi::kPipeQueryLost) return d.cs.lost = true, Poll::kFailed;
+    if (!state) return Poll::kPending;
+    value = abi::rd_le32(res + 8) | uint64_t{abi::rd_le32(res + 12)} << 32;
+    return Poll::kReady;
 }
 
-} // namespace
+// Polls: the kernel ends a server call after 5 s, which a legal draw may exceed
+bool query_wait(VkDevice_T& d, uint32_t query, uint64_t& value) {
+    cs_flush(d);
+    Poll p = query_poll(d, query, value);
+    if (p != Poll::kPending) return p == Poll::kReady;
+    for (PollWait w; p == Poll::kPending; p = query_poll(d, query, value)) w.pause();
+    return p == Poll::kReady;
+}
 
-bool gpu_idle(VkDevice_T& d) {
-    if (d.cs.idle && d.cs.words.empty()) return true;
-    const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), kIdleQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence), 0,
-                           abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), kIdleQuery};
+void fence_cmd(VkDevice_T& d, uint32_t query) {
+    const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), query, static_cast<uint32_t>(abi::PipeQueryType::kFence), 0,
+                           abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), query};
     cs_words(d, w, 6);
-    uint64_t v;
-    return d.cs.idle = query_wait(d, kIdleQuery, v);
 }
 
-bool buf_read(VkDevice_T& d, uint32_t gem, uint64_t off, void* dst, uint64_t bytes) {
-    if (!gpu_idle(d)) return false;
+void query_destroy(VkDevice_T& d, uint32_t query) {
+    const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryDestroy, 2), query};
+    cs_words(d, w, 2);
+}
+
+// Takes the bytes over in which gem differs from known, whole words where possible
+void take_changes(const uint8_t* gem, uint8_t* known, uint8_t* host, size_t n) {
+    constexpr uint64_t kOnes = 0x0101010101010101ull;
+    size_t i = 0;
+    for (uint64_t g, k; i + 8 <= n; i += 8) {
+        __builtin_memcpy(&g, gem + i, 8), __builtin_memcpy(&k, known + i, 8);
+        if (g == k) continue;
+        const uint64_t x = g ^ k;
+        __builtin_memcpy(known + i, &g, 8);
+        if (!((x - kOnes) & ~x & kOnes << 7)) { // no equal byte
+            __builtin_memcpy(host + i, &g, 8);
+            continue;
+        }
+        for (size_t b = 0; b < 8; ++b) {
+            uint8_t was;
+            __builtin_memcpy(&was, reinterpret_cast<const uint8_t*>(&k) + b, 1);
+            if (gem[i + b] != was) host[i + b] = gem[i + b];
+        }
+    }
+    for (; i < n; ++i)
+        if (gem[i] != known[i]) host[i] = known[i] = gem[i];
+}
+
+// Ranges in which the host's copy differs from what the GPU buffer holds
+struct Changes {
+    const uint8_t *host, *known;
+    size_t size;
+    static constexpr size_t kBlock = 64, kJoin = 4; // equal blocks that part two ranges
+
+    bool differ(size_t at, size_t n) const {
+        uint64_t x, y;
+        for (; n >= 8; n -= 8, at += 8) {
+            __builtin_memcpy(&x, host + at, 8), __builtin_memcpy(&y, known + at, 8);
+            if (x != y) return true;
+        }
+        for (; n; --n, ++at)
+            if (host[at] != known[at]) return true;
+        return false;
+    }
+    size_t block(size_t at) const { return size - at < kBlock ? size - at : kBlock; }
+    // The next range of at most max bytes from at on; exact: without any equal byte
+    bool next(size_t& at, size_t& end, size_t max, bool exact) const {
+        while (at < size && !differ(at, block(at))) at += block(at);
+        if (at >= size) return false;
+        if (exact) {
+            while (at < size && host[at] == known[at]) ++at;
+            for (end = at; end < size && end - at < max && host[end] != known[end];) ++end;
+            return at < size;
+        }
+        end = at + block(at);
+        for (size_t b = end, equal = 0; b < size && b - at + block(b) <= max && equal < kJoin; b += block(b))
+            if (differ(b, block(b))) end = b + block(b), equal = 0;
+            else ++equal;
+        return true;
+    }
+};
+
+// Bytes of a buffer the GPU does not write to, in parts: f(data, position, bytes)
+template <class F> bool buf_parts(VkDevice_T& d, uint32_t gem, uint64_t off, uint64_t bytes, F f) {
     uint32_t id;
     size_t shm_bytes;
-    uint8_t* shm = drm_shm(id, shm_bytes);
+    const uint8_t* shm = drm_shm(id, shm_bytes) + sizeof(abi::DrmReq);
     const uint64_t cap = shm_bytes - sizeof(abi::DrmReq);
     for (uint64_t pos = 0; pos < bytes;) {
-        const uint64_t n = bytes - pos < cap ? bytes - pos : cap;
+        const auto n = static_cast<size_t>(bytes - pos < cap ? bytes - pos : cap);
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead);
         r.handle = gem, r.x = static_cast<uint32_t>(off + pos), r.width = static_cast<uint32_t>(n);
         r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
         if (!drm_call(r, nullptr)) return ++d.cs.errors, false;
-        __builtin_memcpy(static_cast<uint8_t*>(dst) + pos, shm + sizeof(abi::DrmReq), static_cast<size_t>(n));
+        f(shm, static_cast<size_t>(pos), n);
         pos += n;
     }
     return true;
 }
 
+bool buf_read(VkDevice_T& d, uint32_t gem, uint64_t off, uint8_t* dst, uint64_t bytes) {
+    return gpu_idle(d) && buf_parts(d, gem, off, bytes, [&](const uint8_t* p, size_t pos, size_t n) { __builtin_memcpy(dst + pos, p, n); });
+}
+
+// Everything the GPU wrote to host-visible memory so far
+bool read_back(VkDevice_T& d) {
+    if (d.gpu_written.empty()) return true;
+    if (!gpu_idle(d)) return false;
+    for (Memory* m : d.gpu_written) {
+        uint8_t *known = m->known + m->gpu_lo, *host = m->shadow + m->gpu_lo;
+        (void)buf_parts(d, m->gem, m->gpu_lo, m->gpu_hi - m->gpu_lo,
+                        [&](const uint8_t* p, size_t pos, size_t n) { take_changes(p, known + pos, host + pos, n); });
+        m->gpu_lo = ~uint64_t{0}, m->gpu_hi = 0;
+    }
+    d.gpu_written.clear();
+    for (Batch& b : d.batches) b.read_back = false;
+    return true;
+}
+
+} // namespace
+
+void PollWait::pause() {
+    constexpr uint32_t kYieldUs = 20000, kClockPolls = 16;
+    const bool sleep = elapsed_us() >= kYieldUs;
+    if (sleep) host_sleep_ms(1);
+    else if (++polls % kClockPolls) return;
+    const uint64_t t = host_now_us();
+    now = t ? t : now + 1000u;
+}
+
+bool gpu_idle(VkDevice_T& d) {
+    if (d.cs.idle && d.cs.words.empty()) return true;
+    fence_cmd(d, kIdleQuery);
+    uint64_t v;
+    return d.cs.idle = query_wait(d, kIdleQuery, v);
+}
+
+// Uploads the bytes the host changed. Equal ones between them join the same command, unless the GPU may be writing
+// them; with many such changes it is waited for instead.
 bool mem_gem(VkDevice_T& d, Memory& m) {
+    constexpr size_t kSplit = 64;
     if (!m.gem) {
         abi::DrmReq r{};
         r.flags = abi::kGemFlagBuffer;
         r.width = static_cast<uint32_t>(m.size);
-        m.gem = gem_create(r);
+        m.gem = gem_create(r); // zeroed, as known is
         if (!m.gem) return false;
         if (m.shadow) m.host_dirty = true;
     }
-    // host-visible memory: the host may have written while mapped
-    if (m.shadow && (m.host_dirty || m.mapped) && m.upload_epoch != d.epoch) {
-        for (uint64_t off = 0; off < m.size; off += kChunk) {
-            const uint64_t n = m.size - off < kChunk ? m.size - off : kChunk;
-            const uint32_t a[3] = {m.gem, static_cast<uint32_t>(off), static_cast<uint32_t>(n)};
-            cs_data(d, GpuCmdOp::kBufWrite, a, 3, m.shadow + off, static_cast<size_t>(n));
-        }
-        m.host_dirty = false;
-        m.upload_epoch = d.epoch;
+    if (!m.shadow || (!m.host_dirty && !m.mapped) || m.upload_epoch == d.epoch) return true;
+    m.host_dirty = false, m.upload_epoch = d.epoch;
+    const Changes c{m.shadow, m.known, static_cast<size_t>(m.size)};
+    size_t parts = 0;
+    for (size_t at = 0, end; c.next(at, end, kChunk, m.gpu_hi != 0); at = end) {
+        if (m.gpu_hi && ++parts > kSplit && !read_back(d)) return false;
+        __builtin_memcpy(m.known + at, m.shadow + at, end - at);
+        const uint32_t a[3] = {m.gem, static_cast<uint32_t>(at), static_cast<uint32_t>(end - at)};
+        cs_data(d, GpuCmdOp::kBufWrite, a, 3, m.known + at, end - at);
     }
     return true;
+}
+
+void mem_release(VkDevice_T& d, Memory& m) {
+    for (size_t i = 0; i < d.gpu_written.size(); ++i)
+        if (d.gpu_written[i] == &m) d.gpu_written[i] = d.gpu_written.back(), d.gpu_written.pop();
+    gem_close(d, m.gem);
+    usr::free(m.shadow), usr::free(m.known);
 }
 
 void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes) {
     if (!m.shadow || !bytes) return;
     if (m.gpu_hi == 0) d.gpu_written.push(&m);
     if (off < m.gpu_lo) m.gpu_lo = off;
-    if (off + bytes > m.gpu_hi) m.gpu_hi = off + bytes;
+    if (off + bytes > m.gpu_hi) m.gpu_hi = off + bytes < m.size ? off + bytes : m.size;
 }
 
 uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod) {
@@ -211,39 +320,76 @@ void shader_destroy(VkDevice_T& d, uint32_t id) {
     cs_words(d, w, 2);
 }
 
-void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index) {
-    if (q.ids.size() <= index || !q.ids[index]) return;
+uint32_t query_id() {
+    static uint32_t next = kIdleQuery + 1; // per process, as it is one client of gpu-srv
+    return next++;
+}
+
+void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait) {
+    if (q.avail[index] != kEnded) return;
     uint64_t value = 0;
-    (void)query_wait(d, q.ids[index], value);
-    q.value[index] = value, q.avail[index] = 1;
-    for (size_t i = 0; i < d.queries.size(); ++i)
-        if (d.queries[i].pool == &q && d.queries[i].index == index) {
-            d.queries[i] = d.queries.back();
-            d.queries.pop();
-            break;
-        }
+    if (wait) (void)query_wait(d, q.ids[index], value);
+    else if (cs_flush(d), query_poll(d, q.ids[index], value) == Poll::kPending) return;
+    q.value[index] = value, q.avail[index] = kAvailable;
 }
 
 void query_pool_release(VkDevice_T& d, QueryPool& q) {
     for (uint32_t id : q.ids)
-        if (id) {
-            const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryDestroy, 2), id};
-            cs_words(d, w, 2);
-        }
+        if (id) query_destroy(d, id);
     cs_flush(d);
 }
 
-void submit_done(VkDevice_T& d) {
-    cs_flush(d);
-    while (!d.queries.empty()) query_fetch(d, *d.queries.back().pool, d.queries.back().index);
-    for (Memory* m : d.gpu_written) {
-        buf_read(d, m->gem, m->gpu_lo, m->shadow + m->gpu_lo, m->gpu_hi - m->gpu_lo);
-        m->gpu_lo = ~uint64_t{0}, m->gpu_hi = 0;
-    }
-    d.gpu_written.clear();
+void batch_end(VkDevice_T& d, Fence* fence) {
+    constexpr size_t kPoll = 16, kMost = 256; // batches of a program that never waits
     for (uint32_t h : d.tex_temp) gem_close(d, h);
     d.tex_temp.clear();
+    if (d.batches.size() >= kPoll) batches_poll(d, false);
+    uint64_t v;
+    if (d.batches.size() >= kMost && query_wait(d, d.batches[0].query, v)) batches_poll(d, true);
+    uint32_t query = 0;
+    if (!d.batch_queries.empty()) query = d.batch_queries.back(), d.batch_queries.pop();
+    else query = query_id();
+    fence_cmd(d, query);
+    cs_flush(d);
+    if (!d.batches.push({d.epoch, d.cs.sent, query, fence, false, !d.gpu_written.empty()})) {
+        (void)gpu_idle(d), batches_poll(d, true); // no memory to track it: complete it now
+        (void)read_back(d);
+        d.completed = d.epoch;
+        if (fence) fence->signaled = true;
+        query_destroy(d, query);
+    }
     ++d.epoch;
+}
+
+void batches_poll(VkDevice_T& d, bool wait) {
+    Vec<Batch>& b = d.batches;
+    size_t passed = 0;
+    for (uint64_t v; passed < b.size(); ++passed) {
+        if (b[passed].passed) continue;
+        if (d.cs.lost) break;
+        const Poll p = query_poll(d, b[passed].query, v);
+        if (p == Poll::kPending) break;
+        if (p == Poll::kFailed && !gpu_idle(d)) break; // a refused command kept the fence from the server
+        b[passed].passed = true;
+    }
+    if (!passed) return;
+    const bool all = passed == b.size();
+    if (all && b.back().sent == d.cs.sent && d.cs.words.empty()) d.cs.idle = true;
+    size_t n = 0;
+    for (; n < passed; ++n) {
+        if (b[n].read_back && ((!all && !wait) || !read_back(d))) break;
+        if (b[n].fence) b[n].fence->signaled = true;
+        d.completed = b[n].seq;
+        if (!d.batch_queries.push(b[n].query)) query_destroy(d, b[n].query);
+    }
+    for (size_t i = n; n && i < b.size(); ++i) b[i - n] = b[i];
+    while (n--) b.pop();
+}
+
+void batches_release(VkDevice_T& d) {
+    for (const Batch& b : d.batches) query_destroy(d, b.query);
+    for (uint32_t q : d.batch_queries) query_destroy(d, q);
+    d.batches.reset(), d.batch_queries.reset();
 }
 
 } // namespace vki
@@ -333,6 +479,7 @@ struct Exec {
     Vec<uint32_t> dyn;
     Pipeline* cpipe = nullptr;
     bool cpipe_dirty = true, cdesc_dirty = true, cpush_dirty = true;
+    bool waiting = false; // for an event the host sets
     uint8_t push[128]{};
 
     template <size_t N> void emit(const uint32_t (&a)[N]) { cs_words(d, a, N); }
@@ -1240,7 +1387,7 @@ struct Exec {
     // --- queries ---
     void query_bytes(QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst) {
         const bool b64 = flags & VK_QUERY_RESULT_64_BIT;
-        const uint64_t v[2] = {q.value[k], q.avail[k] ? 1u : 0u};
+        const uint64_t v[2] = {q.value[k], q.avail[k] == kAvailable ? 1u : 0u};
         for (int i = 0; i < ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1); ++i) {
             if (b64) __builtin_memcpy(dst + 8 * i, &v[i], 8);
             else {
@@ -1254,11 +1401,7 @@ struct Exec {
         const uint32_t w = ((c.flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u) * ((c.flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2u : 1u);
         for (uint32_t i = 0; i < c.count; ++i) {
             const uint32_t k = c.first + i;
-            for (const PendingQuery& p : d.queries)
-                if (p.pool == c.pool && p.index == k) {
-                    query_fetch(d, *c.pool, k);
-                    break;
-                }
+            query_fetch(d, *c.pool, k, true);
             if (!c.pool->avail[k] && !(c.flags & (VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT))) continue;
             uint8_t b[16];
             query_bytes(*c.pool, k, c.flags, b);
@@ -1294,6 +1437,11 @@ bool events_set(const CWaitEvents& c) {
 }
 
 bool Exec::resume() {
+    if (waiting && !frames.empty()) {
+        const Hdr& h = *reinterpret_cast<const Hdr*>(frames.back().cb->cmds.data() + frames.back().pos);
+        if (!events_set(*reinterpret_cast<const CWaitEvents*>(&h + 1))) return false;
+        waiting = false, vb_dirty = ib_dirty = desc_dirty = cdesc_dirty = true;
+    }
     while (!frames.empty()) {
         Frame& f = frames.back();
         if (f.pos >= f.cb->cmds.size()) {
@@ -1439,20 +1587,23 @@ void Exec::op(const Hdr& h, const void* a) {
         case Op::kClearColorImage: clear_image(*static_cast<const CClearImage*>(a), true); break;
         case Op::kClearDsImage: clear_image(*static_cast<const CClearImage*>(a), false); break;
         case Op::kClearAttachments: clear_attachments(*static_cast<const CClearAtt*>(a)); break;
-        case Op::kEvent: static_cast<const CEvent*>(a)->ev->set = static_cast<const CEvent*>(a)->set; break;
+        case Op::kEvent: {
+            const CEvent& c = *static_cast<const CEvent*>(a);
+            if (c.ev->batch <= d.completed) c.ev->shown = c.ev->set;
+            c.ev->set = c.set, c.ev->batch = d.epoch;
+            break;
+        }
         case Op::kResetQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
-            for (uint32_t i = 0; i < c.count; ++i) c.pool->avail[c.first + i] = 0, c.pool->value[c.first + i] = 0;
-            for (size_t i = d.queries.size(); i-- > 0;)
-                if (d.queries[i].pool == c.pool && d.queries[i].index - c.first < c.count) d.queries[i] = d.queries.back(), d.queries.pop();
+            for (uint32_t i = 0; i < c.count; ++i) c.pool->avail[c.first + i] = kUnavailable, c.pool->value[c.first + i] = 0;
             break;
         }
         case Op::kBeginQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
             QueryPool& q = *c.pool;
             if (q.type != VK_QUERY_TYPE_OCCLUSION) break;
-            if (!q.ids[c.first]) q.ids[c.first] = d.next_query++;
-            q.avail[c.first] = 0;
+            if (!q.ids[c.first]) q.ids[c.first] = query_id();
+            q.avail[c.first] = kUnavailable;
             const uint32_t w[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), q.ids[c.first],
                                    static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed), 0};
             emit(w);
@@ -1464,7 +1615,7 @@ void Exec::op(const Hdr& h, const void* a) {
             if (q.type != VK_QUERY_TYPE_OCCLUSION || !q.ids[c.first]) break;
             const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first]};
             emit(w);
-            d.queries.push({&q, c.first});
+            q.avail[c.first] = kEnded;
             break;
         }
         case Op::kTimestamp: {
@@ -1472,16 +1623,16 @@ void Exec::op(const Hdr& h, const void* a) {
             QueryPool& q = *c.pool;
             if (q.type != VK_QUERY_TYPE_TIMESTAMP) break;
             if (!timestamp_bits(d.phys->inst->conn.pipe)) { // the value carries no timing information
-                q.value[c.first] = 0, q.avail[c.first] = 1;
+                q.value[c.first] = 0, q.avail[c.first] = kAvailable;
                 break;
             }
-            if (!q.ids[c.first]) q.ids[c.first] = d.next_query++;
+            if (!q.ids[c.first]) q.ids[c.first] = query_id();
             // written once all earlier commands completed, whatever the stage: stages may be later ones
             const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), q.ids[c.first],
                                    static_cast<uint32_t>(abi::PipeQueryType::kTimestamp), 0,
                                    abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first]};
             emit(w);
-            d.queries.push({&q, c.first});
+            q.avail[c.first] = kEnded;
             break;
         }
         case Op::kCopyQueryResults: copy_queries(*static_cast<const CCopyQuery*>(a)); break;
@@ -1529,24 +1680,25 @@ bool queue_pump(VkQueue_T& q) {
                 if (s.next == s.cbs.size()) break;
                 if (void* m = host_alloc(d.a(), sizeof(QueueRun), VK_SYSTEM_ALLOCATION_SCOPE_COMMAND)) q.run = new (m) QueueRun(d);
                 if (!q.run) {
-                    ++d.cs.errors; // the command buffer cannot run
+                    d.cs.lost = true; // the command buffer cannot run
                     ++s.next;
                     continue;
                 }
                 q.run->e.start(*s.cbs[s.next++]);
             }
             if (!q.run->e.resume()) {
-                // results so far reach host memory and queries, later host writes are uploaded on resume
-                submit_done(d);
+                // the host sees the results so far; what it writes meanwhile is uploaded when bound again
+                if (!q.run->e.waiting) batch_end(d, nullptr);
+                q.run->e.waiting = true;
                 return false;
             }
             destroy(d.a(), q.run);
             q.run = nullptr;
         }
         if (!s.present.empty()) (void)present_items(d, s.present.data(), s.present.size());
-        if (!s.cbs.empty()) submit_done(d);
+        if (!s.cbs.empty() || (s.fence && !d.batches.empty())) batch_end(d, s.fence);
+        else if (s.fence) s.fence->signaled = true;
         for (Semaphore* g : s.signal) g->signaled = true;
-        if (s.fence) s.fence->signaled = true;
         destroy(d.a(), &s);
         q.pending[q.head++] = nullptr;
     }
@@ -1613,12 +1765,17 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
     return r;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue, uint32_t n, const VkBindSparseInfo* info, VkFence fence) {
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue queue, uint32_t n, const VkBindSparseInfo* info, VkFence fence) {
     // no sparse binding support: only the synchronization of the batches takes effect
-    for (uint32_t i = 0; i < n; ++i) {
-        for (uint32_t k = 0; k < info[i].waitSemaphoreCount; ++k) VKO(Semaphore, info[i].pWaitSemaphores[k])->signaled = false;
-        for (uint32_t k = 0; k < info[i].signalSemaphoreCount; ++k) VKO(Semaphore, info[i].pSignalSemaphores[k])->signaled = true;
+    VkDevice_T& d = *queue->dev;
+    const uint32_t errors = d.cs.errors;
+    Submission* s = make<Submission>(d.a());
+    for (uint32_t i = 0; s && i < n; ++i) {
+        for (uint32_t k = 0; k < info[i].waitSemaphoreCount; ++k) s->wait.push(VKO(Semaphore, info[i].pWaitSemaphores[k]));
+        for (uint32_t k = 0; k < info[i].signalSemaphoreCount; ++k) s->signal.push(VKO(Semaphore, info[i].pSignalSemaphores[k]));
     }
-    if (fence) VKO(Fence, fence)->signaled = true;
-    return VK_SUCCESS;
+    if (s) s->fence = VKO(Fence, fence);
+    if (!queue_add(*queue, s)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    queue_pump(*queue);
+    return device_status(d, errors);
 }

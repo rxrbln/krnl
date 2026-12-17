@@ -61,7 +61,8 @@ uint32_t target_rows(const Device&, ShadowKind, uint32_t height) { return align(
 
 const HwCaps& hw_caps(const Device&) {
     static constexpr HwCaps kCaps = {.samples = 1 | 2 | 4 | 8 | 16, .system_copies = true, .storage_range = 0xfffffffcu,
-                                     .sample_shading = true, .bptc = true, .multi_viewport = true};
+                                     .sample_shading = true, .bptc = true, .multi_viewport = true, .cull_distance = true,
+                                     .stencil_views = true, .empty_samples = true};
     return kCaps;
 }
 

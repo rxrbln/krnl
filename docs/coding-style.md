@@ -51,6 +51,14 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
 - **Avoid statically sized buffers**: Do not bake large fixed-size arrays (e.g. static `.bss` ring buffers, socket/RPC buffers, caches, or formatted-string scratch buffers) into the kernel, servers, or drivers.
 - **Scale dynamically to system resources & hardware capabilities**: Size DMA/descriptor rings, I/O windows, block/page caches, and SHM/socket buffers dynamically at runtime using `kMap` / `kDmaAlloc` / `kShmCreate` (or `kern::String` / dynamic allocators) based on available system RAM, `user_vsize`, and queried hardware capabilities (e.g., NIC/NVMe/VirtIO/AHCI queue depths, maximum transfer sizes, and negotiated protocol limits) rather than hardcoded compile-time constants.
 
+## GPU Data Paths (Zero Copy)
+Project goal, decided by the maintainer on 2026-12-17. The plan and its steps are in `docs/gpu-shared-memory.md`.
+- **Avoid expensive copies**: GPU drivers, gpu-srv, libGL and libvk should not copy bulk data with the CPU wherever the hardware can fetch it. One copy made by the GPU (DMA) is preferred to one made by the CPU.
+- **No double shadow copies**: the same data should not be held in the program, in the library and in gpu-srv at once. Where a copy is still needed, only its changed ranges move, and the code says what would make the copy unnecessary.
+- **Long-term target is zero copy**: the GPU reads and writes the pages of the program through its own page tables (GTT, GART, PPGTT, channel VM), or DMAs straight from and to them. New interfaces should not stand in the way of that: pass handles, offsets and fences, not data.
+- **Safety comes first**: pages stay held until the fence of their last use has passed, also when the program ends or the GPU is reset. What gpu-srv checks, it copies before checking; commands, descriptors and shaders never come from memory that the program can still write.
+- **Measure**: changes of upload, streaming and read paths are checked with `glbench`.
+
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.
 - **Verify, merge to `main`, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, merge into `main` once verified, and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.

@@ -75,6 +75,57 @@ fn make_ctl_path(*u8 dst, u32 card) {
     dst[17] = ('0' as u32 + (card & 3)) as u8;
 }
 
+fn bool set_number(u32 card, *u8 name, u32 value) {
+    [24]u8 cpath;
+    make_ctl_path(&cpath[0], card);
+    [32]u8 cmd;
+    isize p = 0;
+    while name[p] != 0 {
+        cmd[p] = name[p];
+        p += 1;
+    }
+    u32 div = 1000000000;
+    while (div > 1 && value / div == 0) div /= 10;
+    while div > 0 {
+        cmd[p] = ('0' as u32 + (value / div) % 10) as u8;
+        p += 1;
+        div /= 10;
+    }
+    cmd[p] = '\n';
+    p += 1;
+    i64 fd = krnl_open(&cpath[0], O_WRONLY);
+    if (fd < 0) return false;
+    i64 w = krnl_write(fd, &cmd[0], p as i64);
+    krnl_close(fd);
+    w == p as i64
+}
+
+// What the samples written to the card look like
+fn bool set_format(u32 card, u32 rate, u32 ch, u32 bits) {
+    set_number(card, "rate ", rate) && set_number(card, "channels ", ch) && set_number(card, "bits ", bits)
+}
+
+fn bool write_all(i64 fd, *u8 p, i64 n) {
+    i64 done = 0;
+    while done < n {
+        i64 w = krnl_write(fd, &p[done as isize], n - done);
+        if (w <= 0) return false;
+        done += w;
+    }
+    true
+}
+
+// Reads n bytes, less only at the end of the file
+fn i64 read_all(i64 fd, *u8 p, i64 n) {
+    i64 done = 0;
+    while done < n {
+        i64 r = krnl_read(fd, &p[done as isize], n - done);
+        if (r <= 0) break;
+        done += r;
+    }
+    done
+}
+
 fn isize play_tone(u32 card, u32 freq, u32 ms) {
     if (freq < 20) freq = 440;
     if (ms == 0) ms = 100;
@@ -86,6 +137,7 @@ fn isize play_tone(u32 card, u32 freq, u32 ms) {
         return 1;
     }
     u32 rate = 48000;
+    set_format(card, rate, 2, 16);
     u32 total_frames = (rate * ms) / 1000;
     u32 half_period = rate / (freq * 2);
     if (half_period == 0) half_period = 1;
@@ -102,8 +154,7 @@ fn isize play_tone(u32 card, u32 freq, u32 ms) {
             wr_u16_le(&pcm[off], samp);
             wr_u16_le(&pcm[off + 2], samp);
         }
-        i64 w = krnl_write(afd, &pcm[0], (chunk * 4) as i64);
-        if (w <= 0) break;
+        if (!write_all(afd, &pcm[0], (chunk * 4) as i64)) break;
         sent += chunk;
     }
     krnl_close(afd);
@@ -117,37 +168,57 @@ fn isize play_wav(u32 card, *u8 path, *u32 out_frames) {
         printf("aplay: cannot open %s\n", path);
         return 1;
     }
-    [44]u8 hdr;
-    i64 hn = krnl_read(fd, &hdr[0], 44);
-    if hn < 44 || hdr[0] != 'R' || hdr[1] != 'I' || hdr[2] != 'F' || hdr[3] != 'F' ||
+    [40]u8 hdr;
+    i64 hn = read_all(fd, &hdr[0], 12);
+    if hn < 12 || hdr[0] != 'R' || hdr[1] != 'I' || hdr[2] != 'F' || hdr[3] != 'F' ||
        hdr[8] != 'W' || hdr[9] != 'A' || hdr[10] != 'V' || hdr[11] != 'E' {
         krnl_close(fd);
         print("aplay: invalid RIFF/WAVE header");
         return 1;
     }
-    u16 fmt = rd_u16_le(&hdr[20]);
-    u16 ch  = rd_u16_le(&hdr[22]);
-    u32 sr  = rd_u32_le(&hdr[24]);
-    u16 bps = rd_u16_le(&hdr[34]);
-    u32 data_sz = rd_u32_le(&hdr[40]);
-    if fmt != 1 || ch == 0 || bps == 0 {
+
+    [16384]u8 buf;
+    u16 fmt = 0;
+    u16 ch  = 0;
+    u32 sr  = 0;
+    u16 bps = 0;
+    u32 data_sz = 0;
+    bool found = false;
+    while !found && read_all(fd, &hdr[0], 8) == 8 {
+        u32 len = rd_u32_le(&hdr[4]);
+        if hdr[0] == 'd' && hdr[1] == 'a' && hdr[2] == 't' && hdr[3] == 'a' {
+            data_sz = len;
+            found = true;
+            break;
+        }
+        bool is_fmt = hdr[0] == 'f' && hdr[1] == 'm' && hdr[2] == 't' && hdr[3] == ' ';
+        u32 left = len;
+        if is_fmt && len >= 16 {
+            u32 n = if (len > 40) 40 else len;
+            if (read_all(fd, &hdr[0], n as i64) < n as i64) break;
+            fmt = rd_u16_le(&hdr[0]);
+            ch  = rd_u16_le(&hdr[2]);
+            sr  = rd_u32_le(&hdr[4]);
+            bps = rd_u16_le(&hdr[14]);
+            if (fmt == 0xfffe && n >= 26) fmt = rd_u16_le(&hdr[24]); // extensible
+            left -= n;
+        }
+        left += len & 1; // chunks have an even size
+        while left > 0 {
+            i64 n = read_all(fd, &buf[0], (if (left > 16384) 16384 else left) as i64);
+            if (n <= 0) break;
+            left -= n as u32;
+        }
+    }
+    if !found || fmt != 1 || ch == 0 || (bps != 8 && bps != 16 && bps != 24 && bps != 32) {
         krnl_close(fd);
         print("aplay: unsupported WAV format (PCM only)");
         return 1;
     }
-
-    [24]u8 cpath;
-    make_ctl_path(&cpath[0], card);
-    i64 mfd = krnl_open(&cpath[0], O_WRONLY);
-    if mfd >= 0 {
-        if sr == 44100 {
-            krnl_write(mfd, "rate 44100\n", 11);
-        } else if sr == 22050 {
-            krnl_write(mfd, "rate 22050\n", 11);
-        } else {
-            krnl_write(mfd, "rate 48000\n", 11);
-        }
-        krnl_close(mfd);
+    if !set_format(card, sr, ch as u32, bps as u32) {
+        krnl_close(fd);
+        printf("aplay: card%d refuses %d Hz, %d channels, %d bits\n", card as i64, sr as i64, ch as i64, bps as i64);
+        return 1;
     }
 
     [24]u8 ppath;
@@ -159,25 +230,25 @@ fn isize play_wav(u32 card, *u8 path, *u32 out_frames) {
         return 1;
     }
 
-    [1024]u8 buf;
     u32 rem = data_sz;
     u32 played_bytes = 0;
+    bool ok = true;
     while rem > 0 {
-        u32 want = if (rem > 1024) 1024 else rem;
-        i64 r = krnl_read(fd, &buf[0], want as i64);
-        if (r <= 0) break;
-        i64 w = krnl_write(afd, &buf[0], r);
-        if (w <= 0) break;
-        played_bytes += w as u32;
-        if (w as u32 >= rem) { rem = 0; } else { rem -= w as u32; }
+        i64 n = read_all(fd, &buf[0], (if (rem > 16384) 16384 else rem) as i64);
+        if (n <= 0) break;
+        if !write_all(afd, &buf[0], n) {
+            print("aplay: the card does not play");
+            ok = false;
+            break;
+        }
+        played_bytes += n as u32;
+        rem -= n as u32;
     }
     krnl_close(afd);
     krnl_close(fd);
 
-    u32 frame_sz = (ch as u32) * ((bps as u32) / 8);
-    u32 frames = if (frame_sz > 0) played_bytes / frame_sz else 0;
-    if (out_frames != 0 as usize as *u32) *out_frames = frames;
-    0
+    if (out_frames != 0 as usize as *u32) *out_frames = played_bytes / ((ch as u32) * ((bps as u32) / 8));
+    if (ok) 0 else 1
 }
 
 fn isize cmd_ctl(u32 card, *u8 vol_arg) {

@@ -2680,7 +2680,11 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_COLOR_ATTACHMENTS) {
         params[0] = static_cast<GLint>(max_draw_buffers(g));
-    } else if (pname == GL_MAX_SAMPLES) {
+    } else if ((pname == GL_MAX_FRAMEBUFFER_WIDTH || pname == GL_MAX_FRAMEBUFFER_HEIGHT) && no_attach_ok()) {
+        params[0] = static_cast<GLint>(max_tex_size());
+    } else if (pname == GL_MAX_FRAMEBUFFER_LAYERS && no_attach_ok()) {
+        params[0] = static_cast<GLint>(max_tex_layers());
+    } else if (pname == GL_MAX_SAMPLES || (pname == GL_MAX_FRAMEBUFFER_SAMPLES && no_attach_ok())) {
         params[0] = static_cast<GLint>(max_samples(g));
     } else if ((pname == GL_MAX_COLOR_TEXTURE_SAMPLES || pname == GL_MAX_DEPTH_TEXTURE_SAMPLES || pname == GL_MAX_INTEGER_SAMPLES) &&
                tex_ms_ok()) {
@@ -2767,6 +2771,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_UNPACK_ALIGNMENT) {
         params[0] = static_cast<GLint>(g.unpack_align);
     } else if (pname == GL_MAX_CLIP_PLANES) {
+        params[0] = static_cast<GLint>(kMaxClipPlanes);
+    } else if ((pname == GL_MAX_CULL_DISTANCES || pname == GL_MAX_COMBINED_CLIP_AND_CULL_DISTANCES) && cull_distance_ok()) {
         params[0] = static_cast<GLint>(kMaxClipPlanes);
     } else if (pname == GL_MAX_LIGHTS) {
         params[0] = static_cast<GLint>(kMaxGlLights);
@@ -3461,6 +3467,9 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     case GL_DEPTH_TEXTURE_MODE:
         if ((ok = e == GL_LUMINANCE || e == GL_INTENSITY || e == GL_ALPHA || e == GL_RED)) t.depth_mode = e;
         break;
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+        if ((ok = stencil_tex_ok() && (e == GL_DEPTH_COMPONENT || e == GL_STENCIL_INDEX))) t.ds_mode = e;
+        break;
     case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
         if ((ok = ctx().glsl && swizzle_ok(e))) t.swizzle[pname - GL_TEXTURE_SWIZZLE_R] = e;
         break;
@@ -3515,6 +3524,10 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_TEXTURE_MAX_LEVEL:    *params = static_cast<float>(t.max_level); break;
     case GL_GENERATE_MIPMAP:      *params = t.auto_mips ? 1.0f : 0.0f; break;
     case GL_DEPTH_TEXTURE_MODE:   *params = static_cast<float>(t.depth_mode); break;
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+        if (!stencil_tex_ok()) return set_err(GL_INVALID_ENUM);
+        *params = static_cast<float>(t.ds_mode);
+        break;
     case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
     case GL_TEXTURE_SWIZZLE_RGBA: {
         if (!ctx().glsl) return set_err(GL_INVALID_ENUM);
@@ -7600,6 +7613,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glFramebufferRenderbuffer),
         GL_PROC_ALIAS(glFramebufferRenderbufferEXT, glFramebufferRenderbuffer),
         GL_PROC(glGetFramebufferAttachmentParameteriv),
+        GL_PROC(glFramebufferParameteri),
+        GL_PROC(glGetFramebufferParameteriv),
         GL_PROC_ALIAS(glGetFramebufferAttachmentParameterivEXT, glGetFramebufferAttachmentParameteriv),
         GL_PROC(glBlitFramebuffer),
         GL_PROC_ALIAS(glBlitFramebufferEXT, glBlitFramebuffer),

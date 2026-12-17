@@ -316,6 +316,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // The first read of /dev/drivers binds the rest of the hardware (SMBus, CPU temperature sensors).
     if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
     if (daemons[4].pid >= 0) wait_for_service(ring, "/dev/drivers", daemons[4].pid);
+    if (file_contains(ring, "/dev/pci", "cls=04:03") || file_contains(ring, "/dev/pci", "cls=04:01"))
+        daemons[7].pid = spawn_with_caps(ring, daemons[7].name, daemons[7].caps, abi::kSpawnServer);
     (void)file_contains(ring, "/dev/drivers", "\n");
 #endif
 

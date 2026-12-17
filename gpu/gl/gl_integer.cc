@@ -130,6 +130,7 @@ bool integer_ok() {
     return ctx().glsl && (ctx().pipe_caps.features & kNeed) == kNeed;
 }
 
+bool stencil_tex_ok() { return integer_ok() && (glsl_fmt_caps(abi::PipeFmt::kS8Uint, 0u) & abi::kFmtCapTexture); }
 bool rgb10_a2ui_ok() { return integer_ok() && (glsl_fmt_caps(abi::PipeFmt::kR10G10B10A2Uint, 0u) & abi::kFmtCapRender); }
 
 abi::PipeFmt int_fmt(GLenum ifmt) {

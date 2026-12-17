@@ -231,6 +231,18 @@ bool sb_set_volume(SndDev* self, uint8_t vol) {
     return true;
 }
 
+// The DSP takes the rate at its start
+uint32_t sb_set_rate(SndDev* self, abi::IoRing& /*ring*/, uint32_t rate) {
+    auto* s = reinterpret_cast<SbDev*>(self);
+    const uint32_t low = s->is_16bit ? 5000u : 4000u, high = s->is_16bit ? 44100u : 22050u;
+    rate = rate < low ? low : rate > high ? high : rate;
+    if (rate != s->base.sample_rate && s->dma_running) {
+        dsp_write(s->io_base, s->is_16bit ? 0xD9u : 0xDAu); // leave auto-init DMA after this block
+        s->dma_running = false;
+    }
+    return s->base.sample_rate = rate;
+}
+
 int32_t sb_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
     auto* s = reinterpret_cast<SbDev*>(self);
     if (!pcm || bytes == 0 || !s->dma_buf) return 0;
@@ -367,6 +379,7 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
     g_sb.base.bits        = (major >= 4u) ? 16u : 8u;
     g_sb.base.volume      = 100u;
     g_sb.base.write_pcm   = sb_write_pcm;
+    g_sb.base.set_rate    = sb_set_rate;
     g_sb.base.set_volume  = sb_set_volume;
 
     if (g_sb.irq != 0) {

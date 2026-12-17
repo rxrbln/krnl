@@ -163,7 +163,7 @@ struct Program {
     uint32_t urb_read_regs = 0;   // VS, and GS on Gfx7.5: vertex URB entry read length in 256-bit units
     uint32_t vue_slots = 0;       // total VUE slots including the header and position
     bool point_size = false, vertex_id = false, instance_id = false;
-    uint8_t clip_slots = 0;       // VUE slots 2 / 3 hold clip distances 0-3 / 4-7 (bit per slot)
+    uint8_t clip_mask = 0, cull_mask = 0; // the 8 distances in VUE slots 2 and 3: clip distance n at n, cull distances in free ones
     // GS
     uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
     uint32_t gs_invocations = 1;

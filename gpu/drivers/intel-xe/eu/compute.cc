@@ -243,15 +243,19 @@ void Isel::atomic_result(const S::Inst& x, Opnd old) {
 
 // ------------------------------------------------------------------------------------------- images
 
+ImageAccess Isel::image_access(uint32_t unit) const {
+    if (o.images) return o.images[unit];
+    ImageAccess a;
+    a.bti = static_cast<uint8_t>(kBtImage + unit);
+    if (g.verx10 < 90) a.pack = ImageAccess::Pack::kUint, a.bytes = 4, a.bits[0] = 32, a.integer = true;
+    return a;
+}
+
 // Images are linear: typed buffer surfaces of their texels, each kImageTexels long, or a raw buffer. The index of the texel is
 // computed here.
 void Isel::image(const S::Inst& x) {
-    if (g.verx10 < 70) return fail("images of compute shaders");
     const bool st = x.op == S::Op::kStImg, atom = x.op == S::Op::kAtomImg, cx = atom && x.atom == S::AtomOp::kCmpXchg;
-    ImageAccess ia;
-    ia.bti = static_cast<uint8_t>(kBtImage + x.unit);
-    if (o.images) ia = o.images[x.unit];
-    else if (g.verx10 < 90) ia.pack = ImageAccess::Pack::kUint, ia.bytes = 4, ia.bits[0] = 32, ia.integer = true;
+    const ImageAccess ia = image_access(x.unit);
     if (!ia.bytes && g.verx10 < 90) return fail("typed image access");
     const uint32_t mask = x.dst.mask & S::kMaskAll;
 
@@ -310,7 +314,8 @@ void Isel::image(const S::Inst& x) {
     if (ia.bytes) {
         for (uint32_t k = 0; !st && !atom && k < 4; ++k)
             if (mask >> k & 1 && stored(k)) n = ia.off[k] / 32u + 1;
-        raw_image(x, ia, at, val, cmpv, atom ? regs_back : n, raw);
+        if (g.verx10 < 70) raw_image6(x, hw_atomic(x.atom), ia, at, val, cmpv, raw);
+        else raw_image(x, ia, at, val, cmpv, atom ? regs_back : n, raw);
     }
     for (uint32_t k = 0; !ia.bytes && k < regs_back; ++k) raw[k] = vtmp(Type::kUD), emit(Op::kMov, raw[k], imm(0, Type::kUD));
     Opnd part_of; // surface that has the texel
@@ -404,6 +409,11 @@ Opnd Isel::unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k) 
         return typed(r, Type::kUD);
     }
     if (at) v = calc(Op::kShr, Type::kUD, v, imm(at, Type::kUD));
+    if (ia.pack == Pack::kFloat && g.verx10 < 70) { // without f16to32
+        const Opnd abs = unpack_ufloat(calc(Op::kAnd, Type::kUD, v, imm(0x7fff, Type::kUD)), 10);
+        const Opnd sign = calc(Op::kShl, Type::kUD, calc(Op::kAnd, Type::kUD, v, imm(0x8000, Type::kUD)), imm(16, Type::kUD));
+        return calc(Op::kOr, Type::kUD, abs, sign);
+    }
     if (ia.pack == Pack::kFloat) {
         v = materialize(v);
         v.r = region(retype(v.r, Type::kW), 16, 8, 2);
@@ -411,24 +421,8 @@ Opnd Isel::unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k) 
     }
     v = calc(Op::kAnd, Type::kUD, v, imm(max, Type::kUD));
     if (ia.pack == Pack::kUint) return v;
+    if (ia.pack == Pack::kUfloat) return unpack_ufloat(v, w - 5);
     const Opnd f = calc(Op::kMov, Type::kF, v);
-    auto choose = [&](Opnd a, Opnd b) {
-        const Opnd r = vtmp(Type::kF);
-        emit(Op::kSel, r, a, b).i.pred = kPredNormal;
-        return typed(r, Type::kUD);
-    };
-    if (ia.pack == ImageAccess::Pack::kUfloat) { // 5 bits of exponent, w - 5 of mantissa
-        const uint32_t man = w - 5;
-        const Opnd n = calc(Op::kShl, Type::kUD, v, imm(23 - man, Type::kUD));
-        const Opnd r = calc(Op::kAdd, Type::kUD, n, imm(112u << 23, Type::kUD));
-        cmp(kCmGe, v, imm(31u << man, Type::kUD));
-        pmov(r, imm(255u << 23, Type::kUD));
-        const Opnd mant = calc(Op::kAnd, Type::kUD, n, imm(0x7fffffu, Type::kUD));
-        const Opnd inf = calc(Op::kOr, Type::kUD, r, mant); // the mantissa of a NaN is kept
-        const Opnd den = calc(Op::kMul, Type::kF, f, imm(pow2(-14 - static_cast<int32_t>(man)), Type::kF));
-        cmp(kCmL, v, imm(1u << man, Type::kUD));
-        return choose(den, typed(inf, Type::kF));
-    }
     const Opnd u = calc(Op::kMul, Type::kF, f, imm(fbits(1.0f / static_cast<float>(max)), Type::kF));
     if (!ia.srgb || k == 3) return typed(u, Type::kUD);
     const Opnd lin = calc(Op::kMul, Type::kF, u, imm(fbits(1.0f / 12.92f), Type::kF));
@@ -436,6 +430,27 @@ Opnd Isel::unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k) 
     const Opnd curve = power(base, 2.4f);
     cmp(kCmLe, u, imm(fbits(0.04045f), Type::kF));
     return choose(lin, curve);
+}
+
+// Where f0.0 is set a, else b, both floats
+Opnd Isel::choose(Opnd a, Opnd b) {
+    const Opnd r = vtmp(Type::kF);
+    emit(Op::kSel, r, a, b).i.pred = kPredNormal;
+    return typed(r, Type::kUD);
+}
+
+// Float from 5 bits of exponent and man of mantissa
+Opnd Isel::unpack_ufloat(Opnd v, uint32_t man) {
+    const Opnd f = calc(Op::kMov, Type::kF, v);
+    const Opnd n = calc(Op::kShl, Type::kUD, v, imm(23 - man, Type::kUD));
+    const Opnd r = calc(Op::kAdd, Type::kUD, n, imm(112u << 23, Type::kUD));
+    cmp(kCmGe, v, imm(31u << man, Type::kUD));
+    pmov(r, imm(255u << 23, Type::kUD));
+    const Opnd mant = calc(Op::kAnd, Type::kUD, n, imm(0x7fffffu, Type::kUD));
+    const Opnd inf = calc(Op::kOr, Type::kUD, r, mant); // the mantissa of a NaN is kept
+    const Opnd den = calc(Op::kMul, Type::kF, f, imm(pow2(-14 - static_cast<int32_t>(man)), Type::kF));
+    cmp(kCmL, v, imm(1u << man, Type::kUD));
+    return choose(den, typed(inf, Type::kF));
 }
 
 // A dword of the texel as an integer, rounded like the software pipe does it
@@ -449,7 +464,11 @@ Opnd Isel::pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword) {
         if (w == 32) return v[k];
         const uint32_t max = (1u << w) - 1;
         Opnd b;
-        if (ia.pack == Pack::kFloat) {
+        if (ia.pack == Pack::kFloat && g.verx10 < 70) { // without f32to16
+            const Opnd f = materialize(typed(v[k], Type::kUD));
+            const Opnd abs = pack_ufloat(calc(Op::kAnd, Type::kUD, f, imm(0x7fffffffu, Type::kUD)), 10);
+            b = calc(Op::kOr, Type::kUD, abs, calc(Op::kAnd, Type::kUD, calc(Op::kShr, Type::kUD, f, imm(16, Type::kUD)), imm(0x8000, Type::kUD)));
+        } else if (ia.pack == Pack::kFloat) {
             b = vtmp(Type::kUD);
             emit(Op::kMov, b, imm(0, Type::kUD));
             Opnd half = b;
@@ -484,9 +503,10 @@ Opnd Isel::pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword) {
     return any ? out : imm(0, Type::kUD);
 }
 
-// Unsigned float of 5 exponent and man mantissa bits: nearest even, negative values 0, too large ones the largest finite
+// Unsigned float of 5 exponent and man mantissa bits: nearest even, negative values 0, too large ones the largest finite.
+// With 10 bits the size of a half float: too large ones are infinite.
 Opnd Isel::pack_ufloat(Opnd x, uint32_t man) {
-    const uint32_t sh = 23 - man, top = 31u << man;
+    const uint32_t sh = 23 - man, top = 31u << man, most = man == 10 ? top : top - 1, nan = man == 10 ? top | 0x200 : top + 1;
     const Opnd f = materialize(typed(x, Type::kF)), bits = typed(f, Type::kUD);
     const Opnd c = vtmp(Type::kF);
     emit(Op::kSel, c, f, imm(0, Type::kF)).i.cmod = kCmGe;
@@ -496,14 +516,14 @@ Opnd Isel::pack_ufloat(Opnd x, uint32_t man) {
     const Opnd odd = calc(Op::kAnd, Type::kUD, calc(Op::kShr, Type::kUD, u, imm(sh, Type::kUD)), imm(1, Type::kUD));
     const Opnd sum = calc(Op::kAdd, Type::kUD, calc(Op::kAdd, Type::kUD, u, imm((1u << (sh - 1)) - 1, Type::kUD)), odd);
     const Opnd norm = vtmp(Type::kUD);
-    emit(Op::kSel, norm, calc(Op::kShr, Type::kUD, sum, imm(sh, Type::kUD)), imm(top - 1, Type::kUD)).i.cmod = kCmL;
+    emit(Op::kSel, norm, calc(Op::kShr, Type::kUD, sum, imm(sh, Type::kUD)), imm(most, Type::kUD)).i.cmod = kCmL;
     const Opnd r = vtmp(Type::kUD);
     cmp(kCmL, c, imm(pow2(-14), Type::kF));
     emit(Op::kSel, r, den, norm).i.pred = kPredNormal;
     cmp(kCmZ, bits, imm(0x7f800000u, Type::kUD));
     pmov(r, imm(top, Type::kUD));
     cmp(kCmG, calc(Op::kAnd, Type::kUD, bits, imm(0x7fffffffu, Type::kUD)), imm(0x7f800000u, Type::kUD));
-    pmov(r, imm(top + 1, Type::kUD));
+    pmov(r, imm(nan, Type::kUD));
     return r;
 }
 

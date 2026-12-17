@@ -11,6 +11,7 @@ namespace {
 
 constexpr uint32_t kRingBytes = 128 * 1024;
 constexpr uint32_t kGap = 128;            // between tail and head
+constexpr uint32_t kMaxCommand = kRingBytes / 8, kMaxUnfenced = kRingBytes / 4;
 using intel::kHangLookUs;
 constexpr uint32_t kFenceRepeats = 32;    // Gen7 may announce a flush before its write landed (GEN7_XCS_WA)
 constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 1;
@@ -38,7 +39,7 @@ bool ring_start(Engine& e) {
     (void)rd(e, reg::kRingCtl);
     wr(e, reg::kRingHead, 0);
     wr(e, reg::kRingTail, 0);
-    if (rd(e, reg::kRingHead) & reg::kHeadAddr) return d.fail("ring: does not stop");
+    if (!d.wait(e.base + reg::kRingHead, reg::kHeadAddr, 0, 1000)) return d.fail("ring: does not stop");
 
     d.wr(e.hws_pga, static_cast<uint32_t>(e.hws.gtt));
     (void)d.rd(e.hws_pga);
@@ -56,7 +57,8 @@ bool ring_start(Engine& e) {
     wr(e, reg::kRingCtl, (static_cast<uint32_t>(e.ring.size) - kPage) | reg::kRingValid);
     if (!d.wait(e.base + reg::kRingCtl, reg::kRingValid, reg::kRingValid, 5000)) return d.fail("ring: does not start");
     wr(e, reg::kMiMode, intel::masked_dis(reg::kStopRing));
-    e.tail = e.submitted = 0;
+    e.tail = e.submitted = e.fenced = 0;
+    e.marks.clear(), e.first_mark = 0;
     e.space = static_cast<uint32_t>(e.ring.size) - kGap;
     e.dirty = e.rest_saved = false;
     return true;
@@ -100,7 +102,8 @@ void emit_invalidate(Engine& e) {
 }
 
 void emit_fence(Engine& e) {
-    ++e.seqno;
+    ++e.seqno, e.fenced = e.tail;
+    (void)e.marks.push({e.seqno, e.tail}); // without memory for it a later one counts
     if (e.render) {
         if (e.d->snb()) emit_before_flush(e);
         pipe_control(e, reg::kPcCsStall | reg::kPcFlush | reg::kPcWrite | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsSeqno, e.seqno);
@@ -124,16 +127,33 @@ void emit_fence(Engine& e) {
     ring_emit(e, 0);
 }
 
+// The space comes from the fences: Sandy Bridge sometimes returns a wrong RING_HEAD while the ring is busy.
 bool make_space(Engine& e, uint32_t bytes) {
-    auto free = [&] {
-        const uint32_t head = rd(e, reg::kRingHead) & reg::kHeadAddr;
-        e.space = (head - e.tail - kGap) & (static_cast<uint32_t>(e.ring.size) - 1);
-        return e.space >= bytes;
-    };
-    if (e.space >= bytes || free()) return true;
-    while (!e.d->wait_for([&] { return free() || e.d->sys.stopping(); }, kHangLookUs))
-        if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
-    return free();
+    while (e.space < bytes) {
+        const bool last = e.first_mark >= e.marks.size();
+        const RingMark m = last ? RingMark{e.seqno, e.fenced} : e.marks[e.first_mark];
+        if (!engine_wait(e, m.seqno)) return false;
+        e.space = (m.at - e.tail - kGap) & (static_cast<uint32_t>(e.ring.size) - 1);
+        if (last) return e.space >= bytes;
+        ++e.first_mark;
+    }
+    // drop the finished half of the list
+    if (const size_t n = e.first_mark; n >= 64 && n * 2 >= e.marks.size()) {
+        for (size_t k = n; k < e.marks.size(); ++k) e.marks[k - n] = e.marks[k];
+        for (size_t k = 0; k < n; ++k) e.marks.pop();
+        e.first_mark = 0;
+    }
+    return true;
+}
+
+// Commands behind the last fence get one when somebody asks for it.
+bool close_fence(Engine& e, uint32_t seqno) {
+    if (static_cast<int32_t>(seqno - e.seqno) <= 0 || !e.dirty) return true;
+    if (!ring_begin(e, 0)) return false;
+    emit_fence(e);
+    ring_submit(e);
+    e.dirty = false;
+    return true;
 }
 
 } // namespace
@@ -170,10 +190,13 @@ bool ring_begin(Engine& e, uint32_t dwords) {
         e.setup_due = false;
         if (!e.setup(*e.d)) return false;
     }
+    // Fences need to lie close enough to find space for the next commands.
+    const uint32_t unfenced = (e.tail - e.fenced) & (static_cast<uint32_t>(e.ring.size) - 1);
+    if (dwords && unfenced >= kMaxUnfenced && !close_fence(e, request_seqno(e))) return false;
     // Commands do not cross the end; room for the fence remains, and for the padding to 8 bytes.
     const uint32_t bytes = (dwords + (e.empty_batch ? 2u : 0u) + (e.stale_tlb ? kInvalidateDwords : 0u) + kFenceDwords + 2u) * 4u;
     const uint32_t size = static_cast<uint32_t>(e.ring.size), left = size - e.tail;
-    if (bytes >= size / 2 || !make_space(e, left < bytes ? left + bytes : bytes)) return false;
+    if (bytes > kMaxCommand || !make_space(e, left < bytes ? left + bytes : bytes)) return false;
     e.work += dwords != 0;
     // SNB PRM vol. 1 part 5, 2.1.5: the first instruction after every
     // tail update must start a batch, even when padding to wrap the ring.
@@ -218,18 +241,6 @@ uint32_t seqno_done(const Engine& e) {
 }
 
 bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>(seqno_done(e) - seqno) >= 0; }
-
-namespace {
-// Commands behind the last fence get one when somebody asks for it.
-bool close_fence(Engine& e, uint32_t seqno) {
-    if (static_cast<int32_t>(seqno - e.seqno) <= 0 || !e.dirty) return true;
-    if (!ring_begin(e, 0)) return false;
-    emit_fence(e);
-    ring_submit(e);
-    e.dirty = false;
-    return true;
-}
-} // namespace
 
 bool engine_wait(Engine& e, uint32_t seqno) {
     if (!e.ok || !close_fence(e, seqno)) return false;

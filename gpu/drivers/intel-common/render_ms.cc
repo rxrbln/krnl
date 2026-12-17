@@ -62,6 +62,12 @@ uint64_t texture_bytes(const Device& d, P::PipeFmt f, uint32_t w, uint32_t h, ui
     return depth + (!hw_caps(d).zs_combined && aspect(f, ShadowKind::kStencil, a) ? image(d, w, h, samples, ShadowKind::kStencil, a.bytes).bytes(layers) : 0);
 }
 
+// Where the stencil layers begin, behind those of depth
+uint64_t stencil_offset(const Device& d, P::PipeFmt f, uint32_t w, uint32_t h, uint32_t layers, uint32_t samples) {
+    Aspect z;
+    return aspect(f, ShadowKind::kDepth, z) ? image(d, w, h, samples, ShadowKind::kDepth, z.bytes).bytes(layers) : 0;
+}
+
 // Single-sampled view of one sample of a colour surface
 HwSurf slice(const HwSurf& s, uint32_t i) {
     HwSurf h = s;
@@ -184,12 +190,14 @@ uint64_t ms_tex_size(const Device& d, const P::Texture& t) {
 
 bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     const bool color = P::fmt_info(t.fmt).kind != P::kDepth;
+    const ShadowKind kind = color ? ShadowKind::kColor : t.stencil ? ShadowKind::kStencil : ShadowKind::kDepth;
     Aspect a;
-    if (!target_aspect(d, t.fmt, color ? ShadowKind::kColor : ShadowKind::kDepth, a)) return false;
-    const MsImage m = image(d, t.width, t.height, t.samples, color ? ShadowKind::kColor : ShadowKind::kDepth, a.bytes);
-    out.addr = pool_gtt(d) + t.mem.vram, out.bytes = t.mem.size;
+    if (!target_aspect(d, t.fmt, kind, a)) return false;
+    const MsImage m = image(d, t.width, t.height, t.samples, hw_caps(d).zs_combined && !color ? ShadowKind::kDepth : kind, a.bytes);
+    const uint64_t start = t.stencil && !hw_caps(d).zs_combined ? stencil_offset(d, t.fmt, t.width, t.height, t.depth, t.samples) : 0;
+    out.addr = pool_gtt(d) + t.mem.vram + start, out.bytes = t.mem.size - start;
     // the depth of a packed 64-bit format is an R32_FLOAT surface of its own where stencil is apart
-    out.format = fmt_tex(t.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined ? P::PipeFmt::kZ32Float : t.fmt);
+    if (!t.stencil) out.format = fmt_tex(t.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined ? P::PipeFmt::kZ32Float : t.fmt);
     out.pitch = m.pitch, out.qpitch = m.rows, out.samples = t.samples, out.interleaved = !color, out.tiled_y = true;
     out.mip_rows = !color;
     return true;
@@ -203,11 +211,7 @@ bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& ou
     const MsImage m = image(d, s.width, s.height, s.samples, kind, a.bytes);
     out = HwSurf{};
     out.addr = pool_gtt(d) + s.mem.vram;
-    if (kind == ShadowKind::kStencil) {
-        Aspect z;
-        if (!aspect(s.fmt, ShadowKind::kDepth, z)) return false;
-        out.addr += image(d, s.width, s.height, s.samples, ShadowKind::kDepth, z.bytes).bytes(s.depth);
-    }
+    if (kind == ShadowKind::kStencil) out.addr += stencil_offset(d, s.fmt, s.width, s.height, s.depth, s.samples);
     out.format = color ? fmt_tex(s.fmt) : a.hw, out.integer = color && P::fmt_is_integer(s.fmt);
     out.width = s.width, out.height = s.height, out.pitch = m.pitch, out.qpitch = m.rows;
     out.samples = s.samples, out.tiled_y = true, out.w_tiled = m.w_tiled, out.interleaved = out.mip_rows = !color;

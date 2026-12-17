@@ -968,24 +968,58 @@ const char* Isel::place_attrs() {
     return nullptr;
 }
 
+// Clip and cull distances: the hardware tests eight in slots 2 and 3. A vec4 of cull distances that shares a slot also gets
+// one of its own for the stages that read it.
+void Isel::plan_distances() {
+    VueSlot name[2] = {{S::Sem::kClipDist, 0}, {S::Sem::kClipDist, 1}};
+    Vec<uint32_t> cull, apart;
+    auto place = [&](uint32_t out, uint32_t c, uint32_t at, uint8_t& mask) {
+        dist_out[at] = 4 * out + c, mask |= static_cast<uint8_t>(1u << at);
+    };
+    for (uint32_t i = 0; i < m.outputs.size(); ++i) {
+        const S::Io& io = m.outputs[i];
+        if (io.sem != S::Sem::kClipDist && io.sem != S::Sem::kCullDist) continue;
+        if (io.index >= 2) return fail("clip or cull distance index beyond 7");
+        if (io.sem == S::Sem::kCullDist) cull.push(i);
+        for (uint32_t c = 0; io.sem == S::Sem::kClipDist && c < 4; ++c)
+            if (io.mask >> c & 1) place(i, c, 4 * io.index + c, p.clip_mask);
+    }
+    for (uint32_t i : cull) {
+        const uint32_t used = p.clip_mask | p.cull_mask, s = !(used & 0xf) ? 0 : 1;
+        if (used >> 4 && s) {
+            apart.push(i);
+            continue;
+        }
+        name[s] = {S::Sem::kCullDist, m.outputs[i].index};
+        for (uint32_t c = 0; c < 4; ++c)
+            if (m.outputs[i].mask >> c & 1) place(i, c, 4 * s + c, p.cull_mask);
+    }
+    for (uint32_t i : apart)
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(m.outputs[i].mask >> c & 1)) continue;
+            const uint32_t free = ~static_cast<uint32_t>(p.clip_mask | p.cull_mask) & 0xff;
+            if (!free) return fail("more than 8 clip and cull distances");
+            place(i, c, static_cast<uint32_t>(__builtin_ctz(free)), p.cull_mask);
+        }
+    if (cull.failed() || apart.failed()) return fail("out of memory");
+    if (!(p.clip_mask | p.cull_mask)) return;
+    for (const VueSlot& s : name) vue_out.push(kNoV), p.vue.push(s);
+    for (uint32_t i : apart) vue_out.push(i), p.vue.push({S::Sem::kCullDist, m.outputs[i].index});
+}
+
 void Isel::plan_vue() {
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
     Vec<uint32_t>& slot = vue_out;
-    uint32_t pos = kNoV, clip[2] = {kNoV, kNoV};
+    uint32_t pos = kNoV;
     for (uint32_t i = 0; i < no; ++i) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kPosition) pos = i;
         else if (io.sem == S::Sem::kPointSize) point_out = i;
         else if (io.sem == S::Sem::kLayer) layer_out = i;
         else if (io.sem == S::Sem::kViewport) view_out = i;
-        else if (io.sem == S::Sem::kClipDist && io.index < 2) clip[io.index] = i;
     }
     slot.push(kNoV), slot.push(pos);
-    if (clip[0] != kNoV || clip[1] != kNoV) {
-        slot.push(clip[0]), slot.push(clip[1]);
-        p.clip_slots = static_cast<uint8_t>((clip[0] != kNoV ? 1 : 0) | (clip[1] != kNoV ? 2 : 0));
-        p.vue.push({S::Sem::kClipDist, 0}), p.vue.push({S::Sem::kClipDist, 1});
-    }
+    plan_distances();
     auto find = [&](S::Sem sem, uint8_t index) {
         for (uint32_t i = 0; i < no; ++i)
             if (m.outputs[i].sem == sem && m.outputs[i].index == index) return i;
@@ -999,9 +1033,8 @@ void Isel::plan_vue() {
     if (order.failed()) return fail("out of memory");
     for (uint32_t i : order) {
         const S::Io& io = m.outputs[i];
-        if (io.sem == S::Sem::kClipDist && io.index >= 2) return fail("clip distance index beyond 7");
-        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kLayer ||
-            io.sem == S::Sem::kViewport)
+        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kCullDist ||
+            io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport)
             continue;
         if (io.sem == S::Sem::kBackColor && find(S::Sem::kColor, io.index) != kNoV) continue;
         slot.push(i);
@@ -1016,6 +1049,10 @@ void Isel::plan_vue() {
 }
 
 Opnd Isel::vue_comp(uint32_t slot, uint32_t comp) {
+    if ((p.clip_mask | p.cull_mask) && (slot == 2 || slot == 3)) {
+        const uint32_t d = dist_out[4 * (slot - 2) + comp];
+        return d == kNoV ? imm(0, Type::kUD) : vreg(out_v(d / 4, d % 4), Type::kUD);
+    }
     const uint32_t from = slot ? vue_out[slot] : comp == 3 ? point_out : comp == 2 ? view_out : comp == 1 ? layer_out : kNoV;
     return from == kNoV ? imm(0, Type::kUD) : vreg(out_v(from, slot ? comp : 0), Type::kUD);
 }

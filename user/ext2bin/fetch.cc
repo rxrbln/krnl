@@ -107,68 +107,55 @@ extern "C" int main(int argc, char** argv) {
         return 1;
     }
 
-    char rx[1024]{};
-    size_t total = 0;
-    const char* body = nullptr;
-    size_t content_len = 0;
-    bool has_clen = false;
-    while (total + 1 < sizeof(rx)) {
-        const ssize_t n = recv(s, rx + total, sizeof(rx) - 1 - total, 0);
-        if (n <= 0) break;
+    // The header ends at the first empty line, the body behind it goes out as it arrives
+    size_t cap = 4096, total = 0, head = 0;
+    char* rx = static_cast<char*>(malloc(cap));
+    ssize_t n = 0;
+    while (rx && !head && (n = recv(s, rx + total, cap - total - 1, 0)) > 0) {
+        const size_t from = total > 3 ? total - 3 : 0;
         total += static_cast<size_t>(n);
         rx[total] = '\0';
-        if (!body) {
-            for (size_t i = 0; i + 3 < total; ++i) {
-                if (rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n') {
-                    body = rx + i + 4;
-                    // Parse optional Content-Length header.
-                    for (size_t j = 0; j + 15 < i; ++j) {
-                        if (strncmp(rx + j, "Content-Length:", 15) == 0) {
-                            const char* cl = rx + j + 15;
-                            while (*cl == ' ') ++cl;
-                            content_len = static_cast<size_t>(atoi(cl));
-                            has_clen = true;
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
+        if (const char* end = strstr(rx + from, "\r\n\r\n")) head = static_cast<size_t>(end - rx) + 4;
+        if (!head && total + 1 == cap) {
+            char* more = static_cast<char*>(realloc(rx, cap *= 2));
+            if (!more) free(rx);
+            rx = more;
         }
-        if (body) {
-            const size_t have_body = total - static_cast<size_t>(body - rx);
-            if (!has_clen || have_body >= content_len) break;
+    }
+    const char* status = head && strncmp(rx, "HTTP/", 5) == 0 ? strchr(rx, ' ') : nullptr;
+    if (!status || strncmp(status, " 200", 4) != 0) {
+        fprintf(stderr, status ? "fetch: HTTP status%.4s\n" : "fetch: no HTTP response\n", status);
+        return 1;
+    }
+    bool has_clen = false;
+    unsigned long long content_len = 0;
+    for (const char* line = strstr(rx, "\r\n"); line && line + 4 < rx + head; line = strstr(line + 2, "\r\n")) {
+        if (strncasecmp(line + 2, "Content-Length:", 15) == 0) content_len = strtoull(line + 17, nullptr, 10), has_clen = true;
+    }
+
+    FILE* out = out_path ? fopen(out_path, "w") : stdout;
+    if (!out) {
+        fprintf(stderr, "fetch: cannot write %s\n", out_path);
+        return 1;
+    }
+    unsigned long long done = 0;
+    const char* at = rx + head;
+    for (size_t have = total - head;; at = rx) {
+        if (has_clen && have > content_len - done) have = static_cast<size_t>(content_len - done);
+        if (have && fwrite(at, 1, have, out) != have) {
+            fprintf(stderr, "fetch: write failed\n");
+            return 1;
         }
+        done += have;
+        if ((has_clen && done == content_len) || (n = recv(s, rx, cap, 0)) <= 0) break;
+        have = static_cast<size_t>(n);
     }
     close(s);
-    if (total == 0) return 1;
-
-    if (!body) body = rx;
-    size_t body_len = total - static_cast<size_t>(body - rx);
-    if (has_clen && body_len > content_len) body_len = content_len;
-    // Check for HTTP 200 status if response starts with HTTP/.
-    if (strncmp(rx, "HTTP/", 5) == 0) {
-        const char* sp = rx;
-        while (*sp != '\0' && *sp != ' ') ++sp;
-        while (*sp == ' ') ++sp;
-        if (strncmp(sp, "200", 3) != 0) {
-            fprintf(stderr, "fetch: non-200 HTTP response\n");
-            return 1;
-        }
+    free(rx);
+    if ((out_path ? fclose(out) : fflush(out)) != 0 || n < 0 || (has_clen && done != content_len)) {
+        fprintf(stderr, "fetch: incomplete after %llu bytes\n", done);
+        return 1;
     }
-
-    if (out_path) {
-        FILE* f = fopen(out_path, "w");
-        if (!f) {
-            fprintf(stderr, "fetch: cannot write %s\n", out_path);
-            return 1;
-        }
-        const size_t w = (body_len > 0) ? fwrite(body, 1, body_len, f) : 0;
-        fclose(f);
-        if (w != body_len) return 1;
-        printf("fetch: %d bytes -> %s\n", static_cast<int>(body_len), out_path);
-    } else if (body_len > 0) {
-        fwrite(body, 1, body_len, stdout);
-    }
+    if (out_path) printf("fetch: %llu bytes -> %s\n", done, out_path);
     return 0;
 }

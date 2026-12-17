@@ -11,7 +11,7 @@ using namespace detail;
 namespace {
 
 constexpr uint32_t kMagic = 0x474c5042; // "GLPB", native byte order: binaries do not move between machines
-constexpr uint32_t kFormat = 1;         // bumped when a field of Program changes its meaning but not its size
+constexpr uint32_t kFormat = 2;         // bumped when Program gets a field or one changes its meaning but not its size
 
 uint32_t hash(const uint8_t* p, size_t n, uint32_t h) {
     for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x01000193u;
@@ -72,7 +72,7 @@ template <class A, class P> void fields(A& a, P& p) {
     a.vec(p.attribs), a.vec(p.frag_outputs), a.vec(p.captured), a.vec(p.capture_decls), a.pod(p.capture_stride);
     for (auto& d : p.defaults) a.vec(d);
     a.pod(p.uniform_vec4s), a.pod(p.spare), a.pod(p.sampler_lod);
-    a.pod(p.varying_vec4s), a.pod(p.color_outputs), a.pod(p.int_outputs), a.pod(p.clip_distances), a.pod(p.flags);
+    a.pod(p.varying_vec4s), a.pod(p.color_outputs), a.pod(p.int_outputs), a.pod(p.clip_distances), a.pod(p.cull_distances), a.pod(p.flags);
     a.vec(p.io_in), a.vec(p.io_out), a.vec(p.inputs), a.vec(p.outputs);
 }
 

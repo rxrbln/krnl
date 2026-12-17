@@ -2115,6 +2115,52 @@ void test_sync() {
     vkDestroyFence(C.dev, f, nullptr);
 }
 
+// Waits up to some seconds for an event that a submission sets
+bool event_soon(VkEvent e) {
+    for (uint32_t i = 0; i < 1000000; ++i)
+        if (vkGetEventStatus(C.dev, e) != VK_EVENT_RESET) return vkGetEventStatus(C.dev, e) == VK_EVENT_SET;
+    return false;
+}
+
+// Submissions and the host write different bytes of the same memory meanwhile, without waiting for each other
+void test_memory_in_flight() {
+    g_test = "memory-in-flight";
+    constexpr uint32_t kRounds = 64, kStep = 1024; // of a round: 512 filled, 256 of the host, 256 copied from them
+    Buf b = make_buffer(kRounds * kStep, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    memset(b.map, 0, static_cast<size_t>(b.size));
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = C.pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = kRounds;
+    VkCommandBuffer cb[kRounds] = {};
+    check_vk(vkAllocateCommandBuffers(C.dev, &ai, cb), "allocate command buffers");
+    const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkResetFences(C.dev, 1, &C.fence);
+    for (uint32_t i = 0; i < kRounds; ++i) {
+        uint8_t* p = b.map + i * kStep;
+        for (uint32_t k = 0; k < 256; ++k) p[512 + k] = static_cast<uint8_t>(i * 3 + k);
+        vkBeginCommandBuffer(cb[i], &bi);
+        vkCmdFillBuffer(cb[i], b.buf, i * kStep, 512, 0x01010101u * (i + 1));
+        const VkBufferCopy cp{i * kStep + 512, i * kStep + 768, 256};
+        vkCmdCopyBuffer(cb[i], b.buf, b.buf, 1, &cp);
+        vkCmdPipelineBarrier(cb[i], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cb[i]);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1, si.pCommandBuffers = &cb[i];
+        check_vk(vkQueueSubmit(C.queue, 1, &si, i + 1 == kRounds ? C.fence : VK_NULL_HANDLE), "submit");
+    }
+    check_vk(vkWaitForFences(C.dev, 1, &C.fence, VK_TRUE, UINT64_MAX), "fence of the last submission");
+    uint32_t filled = 0, host = 0, copied = 0;
+    for (uint32_t i = 0; i < kRounds; ++i) {
+        const uint8_t* p = b.map + i * kStep;
+        for (uint32_t k = 0; k < 512; ++k) filled += p[k] != i + 1;
+        for (uint32_t k = 0; k < 256; ++k) host += p[512 + k] != static_cast<uint8_t>(i * 3 + k), copied += p[768 + k] != p[512 + k];
+    }
+    check(!filled, "bytes written by the GPU"), check(!host, "bytes written by the host"), check(!copied, "host bytes seen by the GPU");
+    vkFreeCommandBuffers(C.dev, C.pool, kRounds, cb);
+    free_buffer(b);
+}
+
 // The queue stops at vkCmdWaitEvents until the host sets the event, also inside a secondary command buffer
 void test_host_events() {
     g_test = "host-event-waits";
@@ -2122,8 +2168,9 @@ void test_host_events() {
     memset(b.map, 0, 64);
     uint32_t* w = reinterpret_cast<uint32_t*>(b.map);
     VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-    VkEvent ev[2] = {};
+    VkEvent ev[2] = {}, ran[2] = {}; // ran: set by the commands before each wait
     for (VkEvent& e : ev) vkCreateEvent(C.dev, &eci, nullptr, &e);
+    for (VkEvent& e : ran) vkCreateEvent(C.dev, &eci, nullptr, &e);
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = C.pool, ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, ai.commandBufferCount = 1;
     VkCommandBuffer sec = VK_NULL_HANDLE, second = VK_NULL_HANDLE;
@@ -2139,6 +2186,7 @@ void test_host_events() {
     // secondary: word 2, wait for event 1, copy the host's word 5 to word 6, word 3
     vkBeginCommandBuffer(sec, &bi);
     vkCmdFillBuffer(sec, b.buf, 8, 4, 3);
+    vkCmdSetEvent(sec, ran[1], xfer);
     vkCmdWaitEvents(sec, 1, &ev[1], host, xfer, 1, &mb, 0, nullptr, 0, nullptr);
     const VkBufferCopy cp{20, 24, 4};
     vkCmdCopyBuffer(sec, b.buf, b.buf, 1, &cp);
@@ -2147,6 +2195,7 @@ void test_host_events() {
     // primary: word 0, wait for event 0, word 1, the secondary
     begin();
     vkCmdFillBuffer(C.cmd, b.buf, 0, 4, 1);
+    vkCmdSetEvent(C.cmd, ran[0], xfer);
     vkCmdWaitEvents(C.cmd, 1, &ev[0], host, xfer, 1, &mb, 0, nullptr, 0, nullptr);
     vkCmdFillBuffer(C.cmd, b.buf, 4, 4, 2);
     vkCmdExecuteCommands(C.cmd, 1, &sec);
@@ -2168,8 +2217,11 @@ void test_host_events() {
     check(vkGetFenceStatus(C.dev, C.fence) == VK_NOT_READY, "fence unsignaled while the queue waits");
     check(vkWaitForFences(C.dev, 1, &C.fence, VK_TRUE, 1000000) == VK_TIMEOUT, "fence wait times out");
     check(vkWaitForFences(C.dev, 1, &f2, VK_TRUE, 0) == VK_TIMEOUT, "later batch waits in queue order");
+    check(event_soon(ran[0]), "event of the commands before the wait");
     check(w[0] == 1 && w[1] == 0 && w[4] == 0, "commands before the wait ran, none after it");
+    check(vkGetEventStatus(C.dev, ran[1]) == VK_EVENT_RESET, "event behind the wait");
     vkSetEvent(C.dev, ev[0]);
+    check(event_soon(ran[1]), "event of the commands up to the wait in the secondary");
     check(w[1] == 2 && w[2] == 3 && w[3] == 0, "host set event resumes up to the wait in the secondary");
     check(vkGetFenceStatus(C.dev, C.fence) == VK_NOT_READY, "fence unsignaled during the secondary's wait");
     w[5] = 0xc0ffee;
@@ -2182,6 +2234,7 @@ void test_host_events() {
     vkFreeCommandBuffers(C.dev, C.pool, 1, &second);
     vkFreeCommandBuffers(C.dev, C.pool, 1, &sec);
     for (VkEvent e : ev) vkDestroyEvent(C.dev, e, nullptr);
+    for (VkEvent e : ran) vkDestroyEvent(C.dev, e, nullptr);
     free_buffer(b);
 }
 
@@ -3802,6 +3855,51 @@ void test_compute_ssbo() {
     free_cs(c);
 }
 
+// What the host writes before it sets an event reaches a descriptor that was bound before the wait
+void test_compute_event() {
+    g_test = "compute-event";
+    if (!g_compute) return;
+    const VkDescriptorType t[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    CsPipe c = make_cs(kSpv_ssbo_comp, sizeof(kSpv_ssbo_comp), t, 2, 8);
+    Buf src = make_buffer(128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), dst = make_buffer(16 + 32 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto* s = reinterpret_cast<uint32_t*>(src.map);
+    const auto* v = reinterpret_cast<const uint32_t*>(dst.map) + 4;
+    for (uint32_t i = 0; i < 32; ++i) s[i] = i;
+    memset(dst.map, 0, static_cast<size_t>(dst.size));
+    cs_buffer(c, 0, t[0], src, 0, VK_WHOLE_SIZE), cs_buffer(c, 1, t[1], dst, 0, VK_WHOLE_SIZE);
+    const VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    VkEvent go = VK_NULL_HANDLE, ran = VK_NULL_HANDLE;
+    vkCreateEvent(C.dev, &eci, nullptr, &go), vkCreateEvent(C.dev, &eci, nullptr, &ran);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    const uint32_t push[2] = {2, 1};
+    begin();
+    bind_cs(c);
+    vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+    vkCmdDispatch(C.cmd, 1, 1, 1);
+    cs_memory_barrier();
+    vkCmdSetEvent(C.cmd, ran, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdWaitEvents(C.cmd, 1, &go, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &mb, 0, nullptr, 0, nullptr);
+    vkCmdDispatch(C.cmd, 1, 1, 1);
+    cs_memory_barrier();
+    vkEndCommandBuffer(C.cmd);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1, si.pCommandBuffers = &C.cmd;
+    vkResetFences(C.dev, 1, &C.fence);
+    check_vk(vkQueueSubmit(C.queue, 1, &si, C.fence), "submit");
+    check(event_soon(ran), "event of the first dispatch");
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < 32; ++i) bad += v[i * 4] != i * 2 + 1, s[i] = i + 1000;
+    check(!bad, "results of the first dispatch");
+    vkSetEvent(C.dev, go);
+    check_vk(vkWaitForFences(C.dev, 1, &C.fence, VK_TRUE, UINT64_MAX), "fence");
+    for (uint32_t i = 0; i < 32; ++i) bad += v[i * 4] != (i + 1000) * 2 + 1;
+    check(!bad, "second dispatch reads what the host wrote");
+    vkDestroyEvent(C.dev, go, nullptr), vkDestroyEvent(C.dev, ran, nullptr);
+    free_buffer(src), free_buffer(dst);
+    free_cs(c);
+}
+
 void test_compute_shared() {
     g_test = "compute-shared";
     if (!g_compute) return;
@@ -4813,6 +4911,7 @@ extern "C" int main() { // krnl libc entry
         test_line_width();
         test_sync();
         test_host_events();
+        test_memory_in_flight();
         test_queries_cache();
         test_timestamps();
         test_views_pools();
@@ -4821,6 +4920,7 @@ extern "C" int main() { // krnl libc entry
         test_geometry();
         test_compute_limits();
         test_compute_ssbo();
+        test_compute_event();
         test_compute_shared();
         test_compute_shared_atomics();
         test_compute_atomics();

@@ -152,7 +152,8 @@ struct Linker {
     void expose(Vec<IoVar>& to, const Shader& sh, uint32_t sym, const SymLink& l, uint32_t n);
     uint32_t pack_varyings(uint32_t a, uint32_t b, uint32_t first);
     void attributes(const AttribBinding* binds, size_t nb);
-    void clip_distances(uint32_t a, uint32_t b, uint32_t& next);
+    void distances(Bi bi, uint32_t a, uint32_t b, uint32_t& next);
+    void limit_distances(uint32_t s);
     bool capture_path(const char* nm, CapSym& cs, bool& whole);
     void capture_leaves(const CapSym& cs, Str& name, uint32_t& off);
     void capture_layouts();
@@ -746,7 +747,8 @@ void Linker::connect(uint32_t a, uint32_t b) {
     const Shader &pr = st(a), &co = st(b);
     const bool cap = a == last(); // transform feedback records this stage
     uint32_t next = 0;
-    clip_distances(a, b, next);
+    distances(Bi::kClipDistance, a, b, next);
+    distances(Bi::kCullDistance, a, b, next);
     for (const CapSym& c : caps)
         if (cap && c.sym != kNone && pr.syms[c.sym].bi == Bi::kClipVertex) links[a][c.sym].slot = next++;
     for (uint32_t i = 0, v; b == 2 && i < co.prelude_syms; ++i) // gl_in[].gl_ClipVertex
@@ -855,12 +857,12 @@ void Linker::connect(uint32_t a, uint32_t b) {
     if (next + tc > vs.opt.max_varying_vec4s) error("too many varyings");
 }
 
-// The next stage reads gl_ClipDistance from generic varyings, four elements each
-void Linker::clip_distances(uint32_t a, uint32_t b, uint32_t& next) {
+// The next stage reads gl_ClipDistance and gl_CullDistance from generic varyings, four elements each
+void Linker::distances(Bi bi, uint32_t a, uint32_t b, uint32_t& next) {
     const Shader &pr = st(a), &co = st(b);
-    auto find = [](const Shader& sh, Qual q) {
+    auto find = [bi](const Shader& sh, Qual q) {
         for (uint32_t i = 0; i < sh.prelude_syms; ++i)
-            if (sh.syms[i].bi == Bi::kClipDistance && sh.syms[i].qual == q) return i;
+            if (sh.syms[i].bi == bi && sh.syms[i].qual == q) return i;
         return kNone;
     };
     const uint32_t v = find(pr, Qual::kVarying), f = find(co, in_qual(co));
@@ -880,15 +882,27 @@ void Linker::clip_distances(uint32_t a, uint32_t b, uint32_t& next) {
     } else if (read) {
         const uint32_t m = size(b, f);
         if (m > n) {
-            if (pr.syms[v].type.array > 0) error_pair("gl_ClipDistance is larger", "", " in the second of the ", a, b);
+            if (pr.syms[v].type.array > 0) error_pair(bi == Bi::kClipDistance ? "gl_ClipDistance is larger" : "gl_CullDistance is larger", "", " in the second of the ", a, b);
             links[a][v].size = n = m;
         }
         links[a][v].slot = links[b][f].slot = next;
         next += (n + 3) / 4;
     }
     if (a != last()) return;
+    if (bi == Bi::kCullDistance) return void(p.cull_distances = n);
     p.flags |= kPrgClipDistance;
     p.clip_distances = n;
+}
+
+// Arrays without a size have the one their highest index needs
+void Linker::limit_distances(uint32_t s) {
+    const Shader& sh = st(s);
+    uint32_t n[2] = {}; // inputs, outputs
+    for (uint32_t i = 0; i < sh.prelude_syms; ++i)
+        if (is_distance(sh.syms[i].bi) && (use[s][i].flags & kSymUsed) && sh.syms[i].qual != Qual::kGeomIn)
+            n[sh.syms[i].qual == Qual::kVarying] += links[s][i].size ? links[s][i].size : static_cast<uint32_t>(sh.syms[i].type.array);
+    if (sh.opt.max_cull_distances && (n[0] > sh.opt.max_cull_distances || n[1] > sh.opt.max_cull_distances))
+        error("clip and cull distances of the ", kStageName[s], " shader exceed gl_MaxCombinedClipAndCullDistances");
 }
 
 // Finds the output an API name selects, like Block[1].member, array[2] or array[2].field.element[3]
@@ -910,7 +924,7 @@ bool Linker::capture_path(const char* nm, CapSym& cs, bool& whole) {
         if (s.qual == Qual::kGeomIn || !(s.flags & (kSymGlobal | kSymBuiltin))) continue;
         const bool out = s.bi == Bi::kNone ? s.qual == Qual::kVarying
                                            : s.bi == Bi::kPosition || s.bi == Bi::kPointSize || s.bi == Bi::kClipVertex ||
-                                             s.bi == Bi::kClipDistance || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
+                                             is_distance(s.bi) || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
                                              s.bi == Bi::kFrontSecondaryColor || s.bi == Bi::kBackSecondaryColor ||
                                              s.bi == Bi::kTexCoord || s.bi == Bi::kFogFragCoord || s.bi == Bi::kPrimitiveId ||
                                              s.bi == Bi::kLayer || s.bi == Bi::kViewport;
@@ -1027,7 +1041,7 @@ void Linker::capture_layouts() {
             cs.slot += slots(sh, cs.type), cs.comp += comps(sh, cs.type);
         }
         Use& u = use[last()][i];
-        u.flags |= kSymUsed | (s.bi == Bi::kClipDistance ? kSymWritten : 0);
+        u.flags |= kSymUsed | (is_distance(s.bi) ? kSymWritten : 0);
         const int32_t len = s.type.dim(sized_dim(sh, s));
         if (len > 0 && u.max_index < len - 1) u.max_index = len - 1;
     }
@@ -1065,7 +1079,7 @@ void Linker::capture_symbols(const Capture& c) {
             if (o.sym == cs.sym && o.comp < cs.comp + n && cs.comp < o.comp + m) error("transform feedback varying '", nm, "' is captured twice");
         }
         Use& u = use[last()][cs.sym];
-        u.flags |= kSymUsed | (sh.syms[cs.sym].bi == Bi::kClipDistance ? kSymWritten : 0);
+        u.flags |= kSymUsed | (is_distance(sh.syms[cs.sym].bi) ? kSymWritten : 0);
         if (cs.elem != kNone && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
         cs.name = add_str(nm), cs.buffer = c.separate ? k : buffer;
         caps.push(cs);
@@ -1090,7 +1104,7 @@ void Linker::capture_decls(const Capture& c) {
         const Symbol& s = ls().syms[cs.sym];
         const SymLink& l = links[last()][cs.sym];
         const Type e = cs.type.elem();
-        const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances : l.size ? l.size : cs.type.count();
+        const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances : s.bi == Bi::kCullDistance ? p.cull_distances : l.size ? l.size : cs.type.count();
         const uint32_t n = !cs.type.arr() ? 1u : cs.type == s.type ? size : cs.type.count();
         const uint32_t b = cs.buffer, comps = n * e.cols * e.rows;
         if (placed && cs.offset < at[b]) return error("transform feedback varying '", p.str(cs.name), "' overlaps another one in the buffer");
@@ -1102,14 +1116,15 @@ void Linker::capture_decls(const Capture& c) {
         uint8_t sidx = 0;
         const Sem sem = s.bi == Bi::kNone || s.bi == Bi::kClipVertex ? Sem::kGeneric
                         : s.bi == Bi::kClipDistance ? Sem::kClipDist
+                        : s.bi == Bi::kCullDistance ? Sem::kCullDist
                         : s.bi == Bi::kLayer ? Sem::kLayer
                         : s.bi == Bi::kViewport ? Sem::kViewport
                         : s.bi == Bi::kPrimitiveId ? Sem::kPrimitiveId : out_sem(s.bi, sidx);
         const uint32_t base = sem == Sem::kGeneric ? l.slot : sidx;
         for (uint32_t v = 0; v < n * e.cols; ++v)
             for (uint32_t r = 0; r < e.rows; ++r, at[b] += 4u) {
-                // Packed varyings and clip distances are laid out by component
-                const bool dense = (l.packed && !l.aligned) || sem == Sem::kClipDist;
+                // Packed varyings, clip and cull distances are laid out by component
+                const bool dense = (l.packed && !l.aligned) || sem == Sem::kClipDist || sem == Sem::kCullDist;
                 const uint32_t comp = dense ? (l.packed ? base : 0u) + cs.comp + v * e.rows + r : (base + cs.slot + v) * 4u + l.comp + r;
                 const uint8_t slot = static_cast<uint8_t>(comp / 4u), lane = static_cast<uint8_t>(comp & 3u);
                 CaptureDecl* last = p.capture_decls.empty() ? nullptr : &p.capture_decls[p.capture_decls.size() - 1u];
@@ -1369,12 +1384,14 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     capture_symbols(cap);
     if (!ok) return false;
     // gl_ClipVertex needs all clip planes
+    constexpr const char* kDistances[] = {"gl_ClipDistance", "gl_CullDistance"};
     const uint32_t cv = find_sym(ls(), "gl_ClipVertex");
     if (cv != kNone && (use[last()][cv].flags & kSymWritten)) {
         p.flags |= kPrgClipVertex;
-        const uint32_t cd = find_sym(ls(), "gl_ClipDistance");
-        if (cd != kNone && (use[last()][cd].flags & kSymWritten)) {
-            error("gl_ClipVertex and gl_ClipDistance cannot both be written");
+        for (const char* nm : kDistances) {
+            const uint32_t cd = find_sym(ls(), nm);
+            if (cd == kNone || !(use[last()][cd].flags & kSymWritten)) continue;
+            error("gl_ClipVertex and ", nm, " cannot both be written");
             return false;
         }
         const uint32_t cp = find_sym(ls(), "gl_ClipPlane");
@@ -1398,7 +1415,8 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     layout_uniforms();
     list_active();
     assign_locations();
-    for (uint32_t s = 0; s < stages(); ++s) io_sizes(s);
+    for (uint32_t s = 0; s < stages(); ++s) io_sizes(s), limit_distances(s);
+    if (!ok) return false;
     varyings();
     capture_decls(cap);
     attributes(binds, nb);
@@ -1433,7 +1451,7 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
         m->gs_in = m->gs_out = GsPrim::kPoints, m->gs_max_vertices = 0;
     }
     out.ok = false, out.active_uniforms = out.varying_vec4s = out.color_outputs = out.flags = 0;
-    out.int_outputs = out.clip_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
+    out.int_outputs = out.clip_distances = out.cull_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
     out.frag_outputs.reset(), out.captured.reset(), out.capture_decls.reset(), out.capture_separate = false;
     for (uint16_t& s : out.capture_stride) s = 0;
     out.strings.reset(), out.uniforms.reset(), out.locations.reset(), out.blocks.reset(), out.samplers.reset(), out.attribs.reset();

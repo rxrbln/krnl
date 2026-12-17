@@ -39,7 +39,7 @@
 // gl_FrontFacing kFrontFace, gl_PointCoord kPointCoord, gl_FragColor / gl_FragData[n] FS output
 // kColor 0 / n, gl_FragDepth kDepth. A written gl_ClipVertex becomes clip distances
 // dot(gl_ClipVertex, gl_ClipPlane[i]) for i = 0..7 in kClipDist 0 (planes 0-3) and 1 (4-7); a written
-// gl_ClipDistance supplies elements 0..Program::clip_distances-1 of them instead.
+// gl_ClipDistance supplies elements 0..Program::clip_distances-1 of them instead. gl_CullDistance becomes kCullDist 0 and 1.
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
@@ -47,9 +47,9 @@ constexpr uint32_t kNoSlot = 0xffffffffu;
 constexpr uint32_t kLinkStages = 3;
 constexpr uint32_t kMaxCaptureBuffers = 4; // of transform feedback
 // Varying vec4s, which always fit the IR I/O slots next to the vertex outputs not counted as varyings
-// (position, point size, two clip distance vectors, front and back colours, fog coordinate)
+// (position, point size, three clip and cull distance vectors, front and back colours, fog coordinate)
 constexpr uint32_t kMaxVaryingVec4s = 32;
-static_assert(kMaxVaryingVec4s + 9 <= kMaxIo);
+static_assert(kMaxVaryingVec4s + 10 <= kMaxIo);
 
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
@@ -74,6 +74,7 @@ struct Options {
     uint32_t max_uniform_bindings = 36;     // GL_MAX_UNIFORM_BUFFER_BINDINGS: layout(binding) of uniform blocks
     uint32_t max_xfb_buffers = 4, max_xfb_components = 64; // layout(xfb_*) of GL_ARB_enhanced_layouts
     // Built-in constants (gl_Max*)
+    uint32_t max_cull_distances = 0; // GL_ARB_cull_distance; also the limit of clip and cull distances together
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_geometry_texture_units = 16, max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
@@ -334,7 +335,7 @@ struct Program {
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t int_outputs = 0;    // bit n: color output n holds signed or unsigned integers
-    uint32_t clip_distances = 0; // gl_ClipDistance elements the VS provides
+    uint32_t clip_distances = 0, cull_distances = 0; // elements of gl_ClipDistance and gl_CullDistance the last stage before the FS provides
     // Interpolation qualifier of gl_Color / gl_SecondaryColor in the FS; without one the shade model applies
     bool color_qualified[2] = {false, false};
     uint32_t flags = 0;

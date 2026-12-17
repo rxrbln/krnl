@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "common/pci_client.h"
 #include "common/read_all.h"
 
 namespace snd {
@@ -39,6 +40,7 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
     usr::Vec<char> pbuf;
     if (!usr::read_all(ring, "/dev/pci", pbuf)) return 0;
 
+    const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 230)));
     size_t found = 0;
     // Pass 0: Intel HDA (cls=04:03), Pass 1: Intel AC'97 (cls=04:01), then USB
     for (int pass = 0; pass < 2 && found < max_cards; ++pass) {
@@ -60,16 +62,14 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
                                        reinterpret_cast<uintptr_t>(&pinfo),
                                        sizeof(pinfo), 3, 231);
             q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-            if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                SndDev* d = pass == 0 ? probe_hda_pci(ring, pinfo) : probe_ac97_pci(ring, pinfo);
-                if (d) {
-                    bool dup = false;
-                    for (size_t i = 0; i < found; ++i) {
-                        if (out[i] == d) { dup = true; break; }
-                    }
-                    if (!dup) out[found++] = d;
-                }
+            if (usr::pci_bind(ring, ln, "snd-srv", pid) < 0) continue; // another process drives it
+            SndDev* d = nullptr;
+            if (usr::ring_call(ring, q) == 0 && pinfo.present) d = pass == 0 ? probe_hda_pci(ring, pinfo) : probe_ac97_pci(ring, pinfo);
+            for (size_t i = 0; i < found; ++i) {
+                if (out[i] == d) d = nullptr; // the AC'97 driver has one state
             }
+            if (d) out[found++] = d;
+            else (void)usr::pci_unbind(ring, ln);
         }
     }
     found += probe_usb_audio(ring, out + found, max_cards - found);

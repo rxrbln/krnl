@@ -49,6 +49,8 @@ constexpr DriverRule kDriverTable[] = {
     {0, 0, abi::kPciClassStorage, 0xFFu, 0, "blk-srv",  "blk",    nullptr},
     {0, 0, abi::kPciClassNetwork, 0xFFu, 0, "net-srv",  "net",    nullptr},
     {0, 0, abi::kPciClassDisplay, 0xFFu, 0, "gpu-srv",  "gpu",    nullptr},
+    {0, 0, abi::kPciClassMultimedia, 0x01u, 0, "snd-srv", "snd",  nullptr},
+    {0, 0, abi::kPciClassMultimedia, 0x03u, 0, "snd-srv", "snd",  nullptr},
     {0, 0, abi::kPciClassSerial,  0x00u, 0, "blk-srv",  "firewire", nullptr},
     {0, 0, abi::kPciClassSerial,  0x03u, 0, "usb-srv",  "usb",    nullptr},
     {0, 0, abi::kPciClassBridge,  0xFFu, 1, "pci-host", "bridge", nullptr},

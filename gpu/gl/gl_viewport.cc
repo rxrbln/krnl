@@ -17,6 +17,10 @@ float within(float v, float lo, float hi) { return v > lo ? (v < hi ? v : hi) : 
 bool viewports_ok() {
     return gs_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2MultiViewport);
 }
+bool cull_distance_ok() {
+    const GlContext& g = ctx();
+    return g.glsl && (g.pipe_caps.features & abi::kPipeFeatInteger) && (g.pipe_caps.features2 & abi::kPipeFeat2CullDistance);
+}
 uint32_t max_viewports() { return viewports_ok() ? kMaxViewports : 1u; }
 
 // Viewport 0 is GlContext::vp, sc_gl and scissor_en, which everything but programs with gl_ViewportIndex uses

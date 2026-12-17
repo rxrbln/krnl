@@ -746,7 +746,7 @@ struct Lower {
     bool run(const LowerIn& in);
     void prologue();
     void epilogue();
-    void clip_in(uint32_t sym, const Type& t);
+    void dist_in(uint32_t sym, const Type& t);
     void geom_in(uint32_t sym);
     void packed_io(uint32_t sym, const Val& v, bool out);
     const Vec<Io>* need = nullptr;
@@ -1994,8 +1994,8 @@ void Lower::prologue() {
             bind(i, v);
             continue;
         }
-        if (s.bi == Bi::kClipDistance) {
-            clip_in(i, t);
+        if (is_distance(s.bi)) {
+            dist_in(i, t);
             continue;
         }
         const bool frag_out = s.qual == Qual::kFragOut && s.bi == Bi::kNone;
@@ -2088,7 +2088,7 @@ void Lower::geom_in(uint32_t i) {
     Vec<SlotDesc> sl;
     slot_list(sh, e, sl);
     const uint32_t nv = static_cast<uint32_t>(t.length() > 0 ? t.length() : 1), n = static_cast<uint32_t>(sl.size());
-    const bool clip = s.bi == Bi::kClipDistance, user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex;
+    const bool clip = is_distance(s.bi), user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex;
     if ((user || clip) && (links[i].slot == kNone || links[i].packed || clip)) {
         // One element after the other from the components it shares slots with, zero without a producer
         const Val a = tmp(t);
@@ -2120,8 +2120,8 @@ void Lower::geom_in(uint32_t i) {
     bind(i, v);
 }
 
-// gl_ClipDistance lives in a temp array; the fragment shader fills it from the packed varyings
-void Lower::clip_in(uint32_t sym, const Type& t) {
+// gl_ClipDistance and gl_CullDistance live in temp arrays; the fragment shader fills them from the packed varyings
+void Lower::dist_in(uint32_t sym, const Type& t) {
     Val a = tmp(t);
     declare_array(a.index);
     bind(sym, a);
@@ -2154,7 +2154,8 @@ void Lower::epilogue() {
     for (uint32_t i = sh.prelude_syms; links && i < sh.syms.size(); ++i)
         if (links[i].packed && sh.syms[i].qual == Qual::kVarying) packed_io(i, var(i), true);
     for (uint32_t i = 0; i < sh.prelude_syms; ++i) {
-        if (sh.syms[i].bi == Bi::kClipDistance && (uses[i].flags & kSymWritten)) {
+        if (is_distance(sh.syms[i].bi) && (uses[i].flags & kSymWritten)) {
+            const Sem sem = sh.syms[i].bi == Bi::kClipDistance ? Sem::kClipDist : Sem::kCullDist;
             const Val a = var(i);
             const uint32_t n = static_cast<uint32_t>(a.t.array);
             for (uint32_t k = 0; k < n; ++k) {
@@ -2162,7 +2163,7 @@ void Lower::epilogue() {
                 static_index(e, k);
                 const uint32_t left = n - (k & ~3u);
                 const uint8_t lanes = mask_n(static_cast<uint8_t>(left > 4 ? 4 : left)), bit = static_cast<uint8_t>(1u << (k & 3));
-                if (clip_out) emit(Op::kMov, odst(m.output(Sem::kClipDist, static_cast<uint8_t>(k / 4), lanes), bit), src(bcast(e, 4)));
+                if (clip_out) emit(Op::kMov, odst(m.output(sem, static_cast<uint8_t>(k / 4), lanes), bit), src(bcast(e, 4)));
                 if (links[i].slot == kNone) continue;
                 const uint8_t slot = static_cast<uint8_t>(links[i].slot + k / 4);
                 emit(Op::kMov, odst(m.output(Sem::kGeneric, slot, lanes), bit), src(bcast(e, 4)));

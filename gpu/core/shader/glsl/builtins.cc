@@ -438,6 +438,8 @@ constexpr BiVar kBiVars[] = {
     {"gl_DrawIDARB", Bi::kDrawParam, 1, 0, true},
     {"gl_ClipDistance", Bi::kClipDistance, 5, 0, false},
     {"gl_ClipDistance", Bi::kClipDistance, 2, 0, true},
+    {"gl_CullDistance", Bi::kCullDistance, 5, 0, false},
+    {"gl_CullDistance", Bi::kCullDistance, 2, 0, true},
     {"gl_PrimitiveIDIn", Bi::kPrimitiveIdIn, 4, 0, true},
     {"gl_PrimitiveID", Bi::kPrimitiveId, 4, 0, false},
     {"gl_PrimitiveID", Bi::kPrimitiveId, 2, 0, true},
@@ -448,6 +450,7 @@ constexpr BiVar kBiVars[] = {
     {"gl_PerVertex.gl_Position", Bi::kPosition, 4, 0, true},
     {"gl_PerVertex.gl_PointSize", Bi::kPointSize, 4, 0, true},
     {"gl_PerVertex.gl_ClipDistance", Bi::kClipDistance, 4, 0, true},
+    {"gl_PerVertex.gl_CullDistance", Bi::kCullDistance, 4, 0, true},
     {"gl_PerVertex.gl_ClipVertex", Bi::kClipVertex, 4, 0, true},
     {"gl_PerVertex.gl_FrontColor", Bi::kFrontColor, 4, 0, true},
     {"gl_PerVertex.gl_BackColor", Bi::kBackColor, 4, 0, true},
@@ -609,6 +612,11 @@ void prelude_text(const Shader& sh, Str& s) {
         line(s, "const int gl_MaxTransformFeedbackInterleavedComponents = ", o.max_xfb_components);
     }
     if (v13 && o.max_viewports) line(s, "const int gl_MaxViewports = ", o.max_viewports);
+    const bool cull = v13 && o.max_cull_distances;
+    if (cull) {
+        line(s, "const int gl_MaxCullDistances = ", o.max_cull_distances);
+        line(s, "const int gl_MaxCombinedClipAndCullDistances = ", o.max_cull_distances);
+    }
     if (sh.v150()) {
         line(s, "const int gl_MaxVertexOutputComponents = ", o.max_varying_vec4s * 4);
         line(s, "const int gl_MaxGeometryInputComponents = ", o.max_varying_vec4s * 4);
@@ -621,12 +629,14 @@ void prelude_text(const Shader& sh, Str& s) {
         line(s, "const int gl_MaxGeometryVaryingComponents = ", o.max_varying_vec4s * 4);
     }
     s << "struct gl_DepthRangeParameters { float near; float far; float diff; };\nuniform gl_DepthRangeParameters gl_DepthRange;\n";
+    if (cull) s << "varying float gl_CullDistance[];\n"; // an output or an input in every stage
     if (compat) prelude_fixed(s);
     if (gs) {
         constexpr const char* kCompat[] = {"vec4 gl_FrontColor", "vec4 gl_BackColor", "vec4 gl_FrontSecondaryColor",
                                            "vec4 gl_BackSecondaryColor", "vec4 gl_TexCoord[]", "float gl_FogFragCoord"};
         if (sh.v150()) { // interface blocks
             s << "in gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[];";
+            if (cull) s << " float gl_CullDistance[];";
             for (uint32_t k = 0; compat && k < 6; ++k) s << ' ' << kCompat[k] << ';';
             s << (compat ? " vec4 gl_ClipVertex; } gl_in[];\n" : " } gl_in[];\n");
         }
