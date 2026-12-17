@@ -42,9 +42,10 @@ target flags and linker script. Link libSDL3.a, libGL.a, libc.a and libusr.a
 in that order. See user/libsdl3/sdl3.mk for the example build. Start the
 same three services before launching clients from an interactive shell.
 
-The video driver has one display, one window at the scanout origin and one
-process-wide OpenGL context. Software surfaces can resize. GL drawable size
-is fixed at context creation. SDL's 2D renderer uses software. The SDL GPU
+The video driver has one display, one window and one process-wide OpenGL
+context. Software windows default to the scanout origin, can move and resize,
+and clip to the display. Moving a window clears its old area to black. GL
+drawables stay at the origin with size fixed at context creation. SDL's 2D renderer uses software. The SDL GPU
 API, gamepads, recording, dynamic loading, application and user directory
 discovery, and thread priority changes are unavailable. Text input uses
 printable ASCII. PS/2 navigation and keypad codes overlap in krnl, so the
@@ -59,10 +60,10 @@ Other architectures and physical devices remain untested.
 
 | Area | Support | Scope |
 | --- | --- | --- |
-| SDL 3.4.22 | Verified | Native driver, software rendering, resize and upstream clear example |
+| SDL 3.4.22 | Verified | Native driver, software rendering, move, clipping, resize and upstream clear example |
 | SDL 2.32.76 | Verified | sdl2-compat, streaming texture readback and upstream chessboard example |
 | SDL 1.2.78 | Verified | sdl12-compat, surface blits, flipping and upstream graywin palette example |
-| File I/O | Partial | File reads verified through all three APIs. Base, preference and user folder queries are unavailable. |
+| File I/O | Partial | File reads verified through all three APIs and exclusive creation through SDL3. Base, preference and user folder queries are unavailable. |
 | Display and OpenGL | Partial | One display, window and context. GL pixel readback and swaps tested. Fixed GL drawable size, no GLES, multisampling, stereo or shared contexts. |
 | Keyboard and mouse | Partial | Shifted ASCII, relative motion and buttons verified. PS/2 keypad codes overlap navigation. |
 | Audio | Partial | Playback and conversion verified with HDA capture, including SDL2 queues and SDL 1.2 callbacks. No recording. |

@@ -42,12 +42,23 @@ void KRNL_DestroyBuffer(void* display, uint32_t buffer) {
     static_cast<usr::Drm2d*>(display)->destroy(buffer);
 }
 
+bool KRNL_Clear(void* display, int x, int y, int w, int h) {
+    auto& drm = *static_cast<usr::Drm2d*>(display);
+    drm.begin(abi::GpuCmdOp::kFillRect);
+    drm.put(abi::kDrmHandleScanout, x, y, w, h, 0u);
+    drm.end();
+    drm.begin(abi::GpuCmdOp::kPresent);
+    drm.put(abi::kDrmHandleScanout, x, y, w, h, 0u);
+    drm.end();
+    return drm.submit() == 0;
+}
+
 bool KRNL_Present(void* display, uint32_t buffer, const void* pixels, int pitch,
                   int x, int y, int w, int h, bool vsync) {
     auto& drm = *static_cast<usr::Drm2d*>(display);
-    if (!drm.write(buffer, abi::Fmt2d::kXrgb8888, x, y, w, h, pixels, pitch)) return false;
+    if (!drm.write(buffer, abi::Fmt2d::kXrgb8888, 0, 0, w, h, pixels, pitch)) return false;
     drm.begin(abi::GpuCmdOp::kBlit2d);
-    drm.put(abi::kDrmHandleScanout, buffer, x, y, x, y, w, h);
+    drm.put(abi::kDrmHandleScanout, buffer, x, y, 0u, 0u, w, h);
     drm.end();
     drm.begin(abi::GpuCmdOp::kPresent);
     drm.put(abi::kDrmHandleScanout, x, y, w, h, vsync ? abi::kPageFlipFlagVsync : 0u);

@@ -55,7 +55,6 @@ def check(proc, directory, api):
 
     # The unmodified examples run until interrupted. Sample the actual scanout.
     example = {"sdl12": "sdl12gray", "sdl2": "sdl2chess", "sdl3": "sdl3clear"}[api]
-    proc.stdin.write(f"/boot/{example}\n".encode())
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(10)
         sock.connect(str(directory / "monitor"))
@@ -63,6 +62,18 @@ def check(proc, directory, api):
             json.loads(stream.readline())
             qmp(stream, "qmp_capabilities")
             path = directory / "frame.ppm"
+            if api == "sdl3":
+                # Moving a 320x240 surface to (-80, 40) clears the old area
+                # and moves its marker from (100, 60) to (20, 100).
+                qmp(stream, "screendump", filename=str(path))
+                _, size, _, pixels = path.read_bytes().split(b"\n", 3)
+                width = int(size.split()[0])
+                for x, y, rgb in ((32, 112, (220, 50, 60)), (160, 200, (40, 120, 200)), (280, 200, (0, 0, 0))):
+                    off = 3 * (y * width + x)
+                    if pixels[off:off + 3] != bytes(rgb):
+                        raise SystemExit(f"Unexpected SDL3 pixel at {(x, y)}: {pixels[off:off+3].hex()}")
+                print("PASS SDL3 window movement and clipping")
+            proc.stdin.write(f"/boot/{example}\n".encode())
             colors = set()
             for _ in range(30):
                 time.sleep(0.25)

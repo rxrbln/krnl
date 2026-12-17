@@ -175,10 +175,16 @@ void creation(const char* dir) {
     errno = 0;
     check(fails(open(path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0644), EEXIST), "O_EXCL of an existing file", errno);
     check(fails(open(dir, O_RDONLY | O_CREAT | O_EXCL, 0644), EEXIST), "O_EXCL of a directory", errno);
+    errno = 0;
+    FILE* existing = fopen(path, "wbx");
+    check(!existing && errno == EEXIST, "fopen with x of an existing file", errno);
+    if (existing) fclose(existing);
     struct stat st = {};
     check(stat(path, &st) == 0 && st.st_size == 1, "the file after O_EXCL", static_cast<int>(st.st_size));
     const int again = open(path, O_WRONLY | O_CREAT, 0644);
     check(again >= 0 && close(again) == 0 && unlink(path) == 0, "without O_EXCL", again);
+    FILE* created = fopen(path, "w+x");
+    check(created && fclose(created) == 0 && unlink(path) == 0, "fopen with x of a new file", errno);
 }
 
 // A terminal takes as much as fits: a short count, then EAGAIN.

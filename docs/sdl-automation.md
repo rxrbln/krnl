@@ -48,22 +48,21 @@ errors. GNU Make reports a failed target for either nonzero status.
 
 | Release | Suites | Cases | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| SDL 3.4.22 | 26 | 377 | 357 | 11 | 9 |
-| sdl2-compat 2.32.76 | 23 | 318 | 302 | 8 | 8 |
+| SDL 3.4.22 | 26 | 377 | 359 | 9 | 9 |
+| sdl2-compat 2.32.76 | 23 | 318 | 304 | 6 | 8 |
 | sdl12-compat 1.2.78 | standalone | 10 | 10 | 0 | 0 |
 
-Both modern suites fail three Main initialization tests, two Subsystems
-reference-count tests and `video_getSetWindowSize`. The port disables
-joystick support and limits window dimensions to the display. SDL3 also
-fails three joystick cases. SDL2 fails `TestVirtualJoystick` and
-`video_getSetWindowPosition`.
+Both modern suites fail three Main initialization tests and two Subsystems
+reference-count tests that require disabled joystick, controller or haptic
+support. SDL3 also fails three joystick cases and SDL2 fails
+`TestVirtualJoystick`. SDL3's `main_testSetError` sees the previous
+joystick error because SDL ignores a null format string. It passes in
+isolation with the same seed.
 
-Two additional SDL3 failures warrant separate checks.
-
-* `main_testSetError` sees a previous joystick error during the full run.
-  It passes alone with the same seed.
-* `iostrm_testFileWrite` reproduces alone. Exclusive creation of an
-  existing file succeeds. krnl's `fopen` ignores the `x` mode modifier.
+Window size, SDL2 window position and SDL3 exclusive file creation now
+pass. The SDL3 smoke test also checks actual scanout pixels after moving
+a software window partly off screen. The libc file tests check exclusive
+creation and preservation of the existing file on failure.
 
 SDL3 disables one audio test and skips eight cases at runtime for CPU
 instructions, render colorspaces and window state. SDL2 disables eight

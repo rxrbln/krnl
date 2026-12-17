@@ -1513,7 +1513,7 @@ static FILE* new_stream(int fd) {
 FILE* fopen(const char* path, const char* mode) {
     if (!path || !mode) return nullptr;
     int flags = strchr(mode, '+') ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY;
-    if (mode[0] == 'w') flags |= O_CREAT | O_TRUNC;
+    if (mode[0] == 'w') flags |= O_CREAT | O_TRUNC | (strchr(mode, 'x') ? O_EXCL : 0);
     else if (mode[0] == 'a') flags |= O_CREAT | O_APPEND;
     else if (mode[0] != 'r') { errno = EINVAL; return nullptr; }
     if (strchr(mode, 'e')) flags |= O_CLOEXEC;

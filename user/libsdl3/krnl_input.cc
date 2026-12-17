@@ -16,6 +16,7 @@ extern "C" {
 namespace {
 int keyboard = -1;
 int mouse = -1;
+int display_size[2];
 Uint64 retry_at;
 int last_abs[2] = {-1, -1};
 
@@ -88,7 +89,7 @@ void dispatch(SDL_Window* window, const abi::InputEvent& ev) {
             } else {
                 float xy[2];
                 SDL_GetMouseState(&xy[0], &xy[1]);
-                xy[ev.code] = ev.value * scale;
+                xy[ev.code] = ev.value * ((display_size[ev.code] - 1) / 65535.0f) - (ev.code ? window->y : window->x);
                 SDL_SendMouseMotion(0, window, id, false, xy[0], xy[1]);
             }
         }
@@ -115,7 +116,9 @@ bool set_relative_mode(bool) {
 }
 } // namespace
 
-extern "C" void KRNL_InitInput(void) {
+extern "C" void KRNL_InitInput(int width, int height) {
+    display_size[0] = width;
+    display_size[1] = height;
     SDL_GetMouse()->SetRelativeMouseMode = set_relative_mode;
     open_devices();
 }

@@ -123,6 +123,17 @@ int main(void)
     int after = frames();
     CHECK(after > before);
     printf("[sdl3] PCM OK (%d frames)\n", after - before);
+    // Leave a clipped surface on scanout for the host to sample after exit.
+    window = SDL_CreateWindow("clip", 320, 240, 0);
+    CHECK(window);
+    SDL_Surface *surface = SDL_GetWindowSurface(window);
+    CHECK(surface);
+    CHECK(SDL_FillSurfaceRect(surface, NULL, SDL_MapSurfaceRGB(surface, 40, 120, 200)));
+    const SDL_Rect marker = { 100, 60, 32, 32 };
+    CHECK(SDL_FillSurfaceRect(surface, &marker, SDL_MapSurfaceRGB(surface, 220, 50, 60)));
+    CHECK(SDL_UpdateWindowSurface(window));
+    CHECK(SDL_SetWindowPosition(window, -80, 40));
+    SDL_DestroyWindow(window);
     SDL_Quit();
     printf("[sdl3] PASS\n");
     return 0;
