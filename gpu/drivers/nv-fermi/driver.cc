@@ -94,6 +94,9 @@ FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         // Display takeover is optional: on failure the VBIOS framebuffer stays as adopted.
         if (nv::disp_init(d, nv::kDispGf100)) {
             nv::disp_hook(d);
+            b.hw_status = [](FbDev* self, gpu::Vec<char>& out) {
+                nv::disp_scanout_status(*reinterpret_cast<Device*>(self), out, nullptr);
+            };
             b.hw_info = "ok gf100, display";
         } else {
             b.hw_info = nv::disp_status(d);

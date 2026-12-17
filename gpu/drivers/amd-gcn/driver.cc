@@ -44,13 +44,9 @@ inline void     w32(const GcnDev* d, uintptr_t reg, uint32_t v) { mmio_w32(d->mm
 
 // --- Bounded HDP Coherency Flush ---
 void gcn_hdp_flush(const GcnDev* d) {
-    asm volatile("" ::: "memory");
-    w32(d, kRegHdpMemCoherencyFlush, 0u);
-    for (uint32_t i = 0; i < 1000u; ++i) {
-        const uint32_t v = r32(d, kRegHdpMemCoherencyFlush);
-        if (v == 0u || v == 0xFFFFFFFFu) break;
-        asm volatile("" ::: "memory");
-    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // write-combined BAR stores reach HDP first
+    w32(d, kRegHdpMemCoherencyFlush, 1u); // as amdgpu cik_flush_hdp
+    (void)r32(d, kRegHdpMemCoherencyFlush);
     (void)r32(d, kRegHdpRegCoherencyFlush);
     (void)r32(d, kRegHdpNonsurfaceBase);
 }
@@ -316,11 +312,72 @@ void gcn_ring_emit(GcnDev* d, uint32_t dw) {
     ++d->ring_work;
 }
 
+// The traced registers: DB_RENDER_CONTROL..DB_DEPTH_SLICE (with the screen scissor), the window offset and scissor,
+// the generic and viewport 0 scissors, viewport 0, DB_DEPTH_CONTROL..DB_SHADER_CONTROL, PA_SC_AA_CONFIG,
+// CB_COLOR0_BASE..CB_COLOR0_FMASK_SLICE
+constexpr uint32_t kTraceRanges[7][2] = {{0x28000u, 0x2805Cu}, {0x28200u, 0x2820Cu}, {0x28240u, 0x28254u}, {0x2843Cu, 0x28450u},
+                                         {0x28800u, 0x2880Cu}, {0x28BE0u, 0x28BE0u}, {0x28C60u, 0x28C8Cu}};
+constexpr uint32_t kTraceDraws = 12u;
+uint32_t trace_count() {
+    uint32_t cnt = 0u;
+    for (const auto& rg : kTraceRanges) cnt += (rg[1] - rg[0]) / 4u + 1u;
+    return cnt;
+}
+
+// Follows the packets of the ring into a copy of the context registers; a draw logs the traced ones
+void gcn_trace_ring(GcnDev* d) {
+    auto* ring = reinterpret_cast<volatile uint32_t*>(d->ring_va);
+    auto at = [&](uint32_t i) { return abi::le32_to_cpu(ring[i & kRingMaskDw]); };
+    if (d->trace_ctx.size() != 1024u && !d->trace_ctx.resize(1024u)) return;
+    uint32_t i = d->trace_parsed;
+    while (((d->ring_wptr - i) & kRingMaskDw) != 0u) {
+        const uint32_t h = at(i);
+        if (h >> 30 != 3u) { ++i; continue; }
+        const uint32_t op = (h >> 8) & 0xFFu, n = ((h >> 16) & 0x3FFFu) + 1u;
+        if (op == kPm4SetContextReg)
+            for (uint32_t k = 1u, r = at(i + 1u) & 0x3FFu; k < n; ++k, ++r) d->trace_ctx[r & 0x3FFu] = at(i + 1u + k);
+        if (op == kPm4DrawIndexAuto || op == kPm4DrawIndex2 || op == 0x35u) {
+            const uint32_t cnt = trace_count();
+            if (d->trace_log.size() != kTraceDraws * (cnt + 1u) && !d->trace_log.resize(kTraceDraws * (cnt + 1u))) return;
+            uint32_t k = d->trace_next++ % kTraceDraws * (cnt + 1u);
+            d->trace_log[k++] = d->draw_serial;
+            for (const auto& rg : kTraceRanges)
+                for (uint32_t r = rg[0]; r <= rg[1]; r += 4u) d->trace_log[k++] = d->trace_ctx[(r - 0x28000u) / 4u];
+        }
+        i += n + 1u;
+    }
+    d->trace_parsed = i & kRingMaskDw;
+}
+
+// trace= in ctl: per draw serial:REG=value of the traced registers that are not 0
+size_t gcn_trace_str(const GcnDev* d, gpu::Vec<char>& out) {
+    const uint32_t cnt = trace_count();
+    auto hex = [&](uint32_t v) {
+        for (int sh = 28; sh >= 0; sh -= 4) (void)out.push("0123456789abcdef"[(v >> sh) & 0xFu]);
+    };
+    const uint32_t n = d->trace_next < kTraceDraws ? d->trace_next : kTraceDraws;
+    for (uint32_t j = 0u; j < n && d->trace_log.size(); ++j) { // oldest first
+        const size_t e = (d->trace_next - n + j) % kTraceDraws * (cnt + 1u);
+        for (const char* c = " trace="; *c; ++c) (void)out.push(*c);
+        hex(d->trace_log[e]);
+        size_t k = e + 1u;
+        for (const auto& rg : kTraceRanges)
+            for (uint32_t r = rg[0]; r <= rg[1]; r += 4u, ++k) {
+                if (!d->trace_log[k]) continue;
+                (void)out.push(','), hex(r), (void)out.push('='), hex(d->trace_log[k]);
+            }
+    }
+    return out.size();
+}
+
 void gcn_ring_commit(GcnDev* d) {
     if (d->ring_wptr == d->ring_committed_wptr) return;
     // CP_RB0_CNTL.RB_BLKSZ = 8 dwords: pad WPTR to an 8-dword boundary so CP always fetches
     // the trailing packets (including EVENT_WRITE_EOP fences) immediately.
+    const uint32_t work = d->ring_work; // padding is no work (ring_work, busy tracking)
     while ((d->ring_wptr & 7u) != 0u) gcn_ring_emit(d, pm4_type2());
+    d->ring_work = work;
+    if (d->dbg_trace) gcn_trace_ring(d);
     gcn_hdp_flush(d);
     w32(d, kRegCpRb0Wptr, d->ring_wptr);
     d->ring_committed_wptr = d->ring_wptr;
@@ -640,6 +697,35 @@ uint32_t gcn_gb_addr_config(const GcnDev* d) {
     return (cfg & ~(3u << 28)) | gcn_row_size_field(d, cfg) << 28;
 }
 
+// Active CUs: shader engines and CUs per array as amdgpu's gfx_v7/v8 early init (one array per engine), Polaris from
+// ATOM GFX_Info there: here at most 4 engines of 16 CUs, as the bitmaps report them
+uint32_t gcn_count_cus(const GcnDev* d) {
+    const uint16_t did = d->device_id;
+    uint32_t se = 4u, cus = 16u; // Polaris 10 / 11 / 12
+    if (d->gen == GcnGen::kCik) {
+        if (did >= 0x67A0u && did <= 0x67BFu) cus = 11u;                    // Hawaii
+        else if (did >= 0x6640u && did <= 0x665Fu) se = 2u, cus = 7u;       // Bonaire
+        else if (did >= 0x1304u && did <= 0x131Du) se = 1u, cus = 8u;       // Kaveri
+        else se = 1u, cus = 2u;                                             // Kabini, Mullins
+    } else if (d->gen == GcnGen::kVi) {
+        if ((did >= 0x9870u && did <= 0x987Fu)) se = 1u, cus = 8u;          // Carrizo
+        else if (did == 0x98E4u) se = 1u, cus = 3u;                         // Stoney
+        else if (did >= 0x6900u && did <= 0x691Fu) se = 1u, cus = 6u;       // Topaz
+        else if (did >= 0x6920u && did <= 0x693Fu) cus = 8u;                // Tonga
+        else if (did == 0x7300u) cus = 16u;                                 // Fiji
+    } else {
+        return 0u;
+    }
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < se; ++i) {
+        w32(d, 0x30800u, 1u << 30 | i << 16); // GRBM_GFX_INDEX: INSTANCE_BROADCAST, SE i, SH 0
+        const uint32_t off = (r32(d, 0x89BCu) | r32(d, 0x89C0u)) >> 16; // CC_ / GC_USER_SHADER_ARRAY_CONFIG INACTIVE_CUS
+        n += __builtin_popcount(~off & ((1u << cus) - 1u));
+    }
+    w32(d, 0x30800u, 0xE0000000u);
+    return n;
+}
+
 void gcn_raster_config(const GcnDev* d, uint32_t* out_rc0, uint32_t* out_rc1) {
     uint32_t rc0 = 0u, rc1 = 0u;
     const uint16_t did = d->device_id;
@@ -674,6 +760,7 @@ void gcn_init_gfx_regs(GcnDev* d) {
     w32(d, 0xC400u, 0x00000003u);  // RLC_CGTT_MGCG_OVERRIDE: override MGCG + CGLS
     w32(d, 0xC404u, 0x00000000u);  // RLC_CGCG_CGLS_CTRL: disable CGCG + CGLS
     w32(d, 0xC420u, 0x00000000u);  // RLC_PG_CNTL: disable GFX power gating
+    d->num_cu = gcn_count_cus(d);
     w32(d, 0x30800u, 0xE0000000u); // GRBM_GFX_INDEX = SE/SH/INSTANCE broadcast
     w32(d, 0x8C00u, 0x00000000u);  // SQ_CONFIG
     w32(d, 0x8C28u, 0x00000000u);  // SH_MEM_BASES
@@ -1139,6 +1226,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->ring_wptr = cur_rptr;
         d->ring_committed_wptr = cur_rptr;
         d->fence_seq = 1u;
+        d->draw_fence = 0u;
     } else {
         for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = abi::cpu_to_le32(pm4_type2());
         for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
@@ -1187,6 +1275,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->ring_wptr = 0u;
         d->ring_committed_wptr = 0u;
         d->fence_seq = 1u;
+        d->draw_fence = 0u;
     }
 
     // Submit CLEAR_STATE (resets internal CP/SPI/VGT/PA/SC/DB/CB state machines on cold boot)
@@ -1260,6 +1349,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->fence_wptr = d->ring_wptr;
         d->ring_ready = true;
         d->pipeline_inited = false;
+        d->gs_rings_dirty = d->tess_rings_dirty = true; // a reset loses the ring registers
         gcn_invalidate_cache(d);
         return true;
     }
@@ -1271,32 +1361,47 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
     return false;
 }
 
-void gcn_ring_disable(GcnDev* d) {
+// "lost=<where>,grbm:..,g2:..,cp:..,sh:..,rptr:..,wptr:..,pkt:..,done:..,wait:.." of the last ring timeout
+size_t gcn_lost_str(const GcnDev* d, char* buf, size_t p) {
+    auto hex = [&](const char* k, uint32_t v) {
+        p = usr::append_str(buf, p, k);
+        for (int sh = 28; sh >= 0; sh -= 4) {
+            const uint32_t nib = (v >> sh) & 0xFu;
+            buf[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+        }
+    };
+    const auto& l = d->lost;
+    p = usr::append_str(buf, p, "lost=");
+    buf[p++] = l.where;
+    hex(",grbm:", l.grbm), hex(",g2:", l.grbm2), hex(",cp:", l.cp_stat), hex(",sh:", l.sh);
+    p = usr::append_str(buf, p, ",rptr:"), p = usr::append_uint(buf, p, l.rptr);
+    p = usr::append_str(buf, p, ",wptr:"), p = usr::append_uint(buf, p, l.wptr);
+    hex(",pkt:", l.pkt);
+    p = usr::append_str(buf, p, ",done:"), p = usr::append_uint(buf, p, l.done);
+    p = usr::append_str(buf, p, ",wait:"), p = usr::append_uint(buf, p, l.wait);
+    p = usr::append_str(buf, p, ",ops:");
+    for (uint32_t i = 0; i < sizeof(l.ops); ++i)
+        if (const char c = l.ops[(l.nops + i) % sizeof(l.ops)]) buf[p++] = c;
+    return p;
+}
+
+void gcn_ring_disable(GcnDev* d, char where) {
+    auto& l = d->lost;
+    l.grbm = r32(d, kRegGrbmStatus), l.grbm2 = r32(d, 0x8014u), l.cp_stat = r32(d, kRegCpStat), l.sh = r32(d, 0x9B7Cu);
+    l.rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw, l.wptr = d->ring_wptr, l.where = where, l.wait = d->fence_seq;
+    for (uint32_t i = 0; i < sizeof(l.ops); ++i) l.ops[i] = d->ops[i];
+    for (uint32_t i = 0; i < sizeof(l.draw); ++i) l.draw[i] = d->dbg_last[i];
+    for (uint32_t i = 0; i < 24u; ++i) l.tex[i] = d->dbg_tex[i];
+    d->lost_fs.clear();
+    for (size_t i = 0; i < d->dbg_fs.size(); ++i) (void)d->lost_fs.push(d->dbg_fs[i]);
+    l.nops = d->nops;
+    l.pkt = abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->ring_va)[l.rptr]);
+    l.done = d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u;
     if (d->ring) {
-        auto append_hex = [](char* buf, size_t pos, uint32_t v) -> size_t {
-            for (int sh = 28; sh >= 0; sh -= 4) {
-                const uint32_t nib = (v >> sh) & 0xFu;
-                buf[pos++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
-            }
-            return pos;
-        };
-        char msg[160]{};
-        size_t p = 0;
-        p = usr::append_str(msg, p, "[amd-gcn] tmo grbm=");
-        p = append_hex(msg, p, r32(d, kRegGrbmStatus));
-        p = usr::append_str(msg, p, " g2=");
-        p = append_hex(msg, p, r32(d, 0x8014u));
-        p = usr::append_str(msg, p, " cp=");
-        p = append_hex(msg, p, r32(d, kRegCpStat));
-        p = usr::append_str(msg, p, " sh=");
-        p = append_hex(msg, p, r32(d, 0x9B7Cu));
-        // One EOP fence at a time: the hung one is the last submitted above the last written
-        p = usr::append_str(msg, p, " fence done=");
-        p = usr::append_uint(msg, p, d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u);
-        p = usr::append_str(msg, p, " waited=");
-        p = usr::append_uint(msg, p, d->fence_seq);
-        p = usr::append_str(msg, p, "\n");
-        gcn_log_cons(*d->ring, msg, p);
+        char msg[192]{};
+        const size_t p = gcn_lost_str(d, msg, 0);
+        msg[p] = '\n';
+        gcn_log_cons(*d->ring, msg, p + 1u);
     }
     ++d->reset_count;
     d->ring_ready = false;
@@ -1310,7 +1415,101 @@ void gcn_ring_disable(GcnDev* d) {
     const uint32_t hung = abi::le32_to_cpu(wb[kWbFenceIdx]) + 1u;
     if (d->ring_wptr != d->fence_wptr) ++d->fence_seq, d->fence_wptr = d->ring_wptr;
     wb[kWbFenceIdx] = abi::cpu_to_le32(d->fence_seq);
+    wb[kWbDrawIdx] = abi::cpu_to_le32(d->draw_fence);
+    d->busy.clear(), d->untracked = true;
     if (d->base.gpu_reset) d->base.gpu_reset(&d->base, {false, true, 0u, hung, d->fence_seq});
+}
+
+// /dev/fb0/ctl: ring timeouts, the registers of the last one, the GART size
+void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
+    const auto* d = reinterpret_cast<const GcnDev*>(self);
+    char buf[480]{};
+    size_t p = usr::append_str(buf, 0, " resets=");
+    p = usr::append_uint(buf, p, d->reset_count);
+    p = usr::append_str(buf, p, " gart_kib=");
+    p = usr::append_uint(buf, p, d->gart_bytes >> 10);
+    p = usr::append_str(buf, p, " scratch="), p = usr::append_uint(buf, p, d->scratch_waves);
+    p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, d->scratch_wave_bytes);
+    p = usr::append_str(buf, p, " cus="), p = usr::append_uint(buf, p, d->num_cu);
+    p = usr::append_str(buf, p, " ring_flips="), p = usr::append_uint(buf, p, d->cp_flips);
+    if (d->mmio && d->base.width) { // the DCE registers: displayed surface and cursor plane
+        const uintptr_t o = d->crtc_off;
+        const uint64_t prim = uint64_t{r32(d, kRegGrphPrimaryAddrHi + o) & 0xFFu} << 32 | r32(d, kRegGrphPrimaryAddr + o);
+        const uint64_t cur = uint64_t{r32(d, kRegCurSurfaceAddrHi + o) & 0xFFu} << 32 | r32(d, kRegCurSurfaceAddr + o);
+        auto hex = [&](const char* k, uint64_t v) {
+            p = usr::append_str(buf, p, k);
+            for (int sh = 36; sh >= 0; sh -= 4) {
+                const uint32_t nib = static_cast<uint32_t>(v >> sh) & 0xFu;
+                buf[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+            }
+        };
+        p = usr::append_str(buf, p, " scanout="), p = usr::append_uint(buf, p, prim - d->vram_mc_base);
+        p = usr::append_str(buf, p, ":"), p = usr::append_uint(buf, p, r32(d, kRegGrphPitch + o));
+        hex(":", r32(d, kRegGrphControl + o)), hex(":", r32(d, kRegGrphUpdate + o));
+        p = usr::append_str(buf, p, ":"), p = usr::append_uint(buf, p, r32(d, kRegGrphXEnd + o));
+        p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, r32(d, kRegGrphYEnd + o));
+        hex(" cursor=", cur - d->vram_mc_base), hex(":", r32(d, kRegCurControl + o));
+        hex(":", r32(d, kRegCurPosition + o)), hex(":", r32(d, kRegCurSize + o));
+    }
+    if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
+    for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
+    p = usr::append_str(buf, 0, " cpu_waits=");
+    for (uint32_t i = 0; i < 4u; ++i) p = usr::append_uint(buf, p, d->cpu_waits[i]), buf[p++] = i < 3u ? ',' : ':';
+    for (uint32_t i = 0; i < 64u; ++i)
+        if (d->cpu_wait_op[i]) buf[p++] = static_cast<char>(i | 64u), p = usr::append_uint(buf, p, d->cpu_wait_op[i]), buf[p++] = ',';
+    for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
+    if (d->mmio) { // MC_VM_FB_LOCATION, AGP_TOP, AGP_BOT, AGP_BASE, SYSTEM_APERTURE_LOW, _HIGH, _DEFAULT
+        char sw[192];
+        const size_t n = gcn_settings_str(d, sw, 0u);
+        for (size_t i = 0; i < n; ++i) (void)out.push(sw[i]);
+        for (const char* c = " mc="; *c; ++c) (void)out.push(*c);
+        static constexpr uintptr_t kMc[7] = {kRegMcVmFbLocation, kRegMcVmAgpTop, kRegMcVmAgpBot, 0x2030u,
+                                             kRegMcVmSysAperLow, kRegMcVmSysAperHigh, kRegMcVmSysAperDefault};
+        for (uint32_t i = 0; i < 7u; ++i) {
+            const uint32_t v = r32(d, kMc[i]);
+            for (int sh = 28; sh >= 0; sh -= 4) (void)out.push("0123456789abcdef"[(v >> sh) & 0xFu]);
+            if (i + 1u < 7u) (void)out.push(':');
+        }
+        // VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS(_HIGH), D1..D6VGA_CONTROL
+        static constexpr uintptr_t kVga[10] = {kRegVgaRenderControl, kRegVgaHdpControl, 0x0310u, 0x0324u, 0x0330u, 0x0338u,
+                                               0x03E0u, 0x03E4u, 0x03E8u, 0x03ECu};
+        for (const char* c = " vga="; *c; ++c) (void)out.push(*c);
+        for (uint32_t i = 0; i < 10u; ++i) {
+            const uint32_t v = r32(d, kVga[i]);
+            for (int sh = 28; sh >= 0; sh -= 4) (void)out.push("0123456789abcdef"[(v >> sh) & 0xFu]);
+            if (i + 1u < 10u) (void)out.push(':');
+        }
+    }
+    if (d->dbg_trace) {
+        (void)gcn_trace_str(d, out);
+        for (size_t i = 0; i < d->trace_ops.size(); ++i) (void)out.push(d->trace_ops[i]);
+        for (size_t i = 0; i + 1u < d->trace_vb.size() && i < 64u; i += 2u) {
+            const volatile uint8_t* m = gcn_mem_cpu(d, d->trace_vb[i], d->trace_vb[i + 1u]);
+            uint32_t sum = 0u;
+            for (uint64_t k = 0; m && k + 4u <= d->trace_vb[i + 1u]; k += 4u)
+                sum += static_cast<uint32_t>(m[k]) | m[k + 1] << 8 | m[k + 2] << 16 | uint32_t{m[k + 3]} << 24;
+            char b[24];
+            const size_t p2 = usr::append_uint(b, usr::append_str(b, 0, " vbnow="), sum);
+            for (size_t k = 0; k < p2; ++k) (void)out.push(b[k]);
+        }
+    }
+    if (d->lost.where && d->lost.draw[0]) {
+        for (const char* c = " draw="; *c; ++c) (void)out.push(*c);
+        for (const char* c = d->lost.draw; *c; ++c) (void)out.push(*c);
+        for (const char* c = " tex="; *c; ++c) (void)out.push(*c);
+        for (uint32_t i = 0; i < 24u; ++i)
+            for (int sh = 28; sh >= -4; sh -= 4) {
+                const uint32_t nib = sh < 0 ? 16u : (d->lost.tex[i] >> sh) & 0xFu;
+                (void)out.push(nib == 16u ? (i + 1u < 24u ? ',' : ' ') : static_cast<char>(nib < 10u ? '0' + nib : 'a' + nib - 10u));
+            }
+        if (d->lost_fs.size()) for (const char* c = "fscode="; *c; ++c) (void)out.push(*c);
+        for (size_t i = 0; i < d->lost_fs.size(); ++i)
+            for (int sh = 28; sh >= -4; sh -= 4) {
+                const uint32_t nib = sh < 0 ? 16u : (d->lost_fs[i] >> sh) & 0xFu;
+                (void)out.push(nib == 16u ? (i + 1u < d->lost_fs.size() ? ',' : ' ')
+                                          : static_cast<char>(nib < 10u ? '0' + nib : 'a' + nib - 10u));
+            }
+    }
 }
 
 bool gcn_hw_work(FbDev* self, uint32_t n, GpuWork& w) {
@@ -1341,7 +1540,7 @@ bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
         }
         asm volatile("" ::: "memory");
     }
-    gcn_ring_disable(d);
+    gcn_ring_disable(d, 's');
     return false;
 }
 
@@ -1404,13 +1603,14 @@ void gcn_wait_idle(FbDev* self) {
     }
 
     const uint64_t fence_mc = d->wb_mc + (kWbFenceIdx * 4u);
+    gcn_op(d, 'i');
     if (!gcn_ring_wait_space(d, 28u)) return;
     const uint32_t seq = ++d->fence_seq, work = d->ring_work;
 
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    // Flush CB+DB+TC and write EOP fence after cache flush completes
+    // Flush CB+DB+TC; the EOP fence flushes CB and DB again at the end of the pipe (amdgpu's gfx fences)
     gcn_emit_cache_sync(d, kCoherAll);
-    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop,
+    pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop,
                         fence_mc, 1u, 0u, seq, 0u, 0u);
     gcn_ring_commit(d);
     d->ring_work = work, d->fence_wptr = d->ring_wptr; // the fence itself is no work
@@ -1421,15 +1621,16 @@ void gcn_wait_idle(FbDev* self) {
         if ((spin & 31u) == 0u) gcn_hdp_flush(d);
         if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
             if (d->ih_enabled) gcn_ih_drain(d);
-            d->vb_write_off = 0u;
+            if (!d->vb_hold) d->vb_write_off = 0u;
             d->last_desc_valid = false;
             d->tc_dirty = true;
             d->pipe_cb_dirty = false;
+            d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
             return;
         }
         asm volatile("" ::: "memory");
     }
-    gcn_ring_disable(d);
+    gcn_ring_disable(d, 'i');
 }
 
 // --- DCE6 / DCE8 / DCE10-11 Display / KMS, VBlank, HW Cursor, and I2C EDID ---
@@ -1513,6 +1714,12 @@ uintptr_t gcn_pipe_offset(const GcnDev* d, uint32_t pipe) {
                                    : kDcePipeOffsetsDce68[pipe];
 }
 
+// Legacy VGA off when the driver takes the display: its render engine redraws the text buffer into VRAM on a timer
+void gcn_vga_off(GcnDev* d) {
+    w32(d, kRegVgaHdpControl, r32(d, kRegVgaHdpControl) | (1u << 4));         // VGA_MEMORY_DISABLE
+    w32(d, kRegVgaRenderControl, r32(d, kRegVgaRenderControl) & ~0x30000u);  // VGA_VSTATUS_CNTL
+}
+
 void gcn_detect_active_pipe(GcnDev* d) {
     d->crtc_id  = 0u;
     d->crtc_off = 0u;
@@ -1550,8 +1757,7 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     const uintptr_t vga_reg = (d->crtc_id < kMaxDcePipes) ? kDceVgaControlRegs[d->crtc_id]
                                                           : kRegD1VgaControl;
     w32(d, vga_reg, r32(d, vga_reg) & ~1u);
-    w32(d, kRegVgaHdpControl, (1u << 4)); // VGA_MEMORY_DISABLE
-    w32(d, kRegVgaRenderControl, 0u);
+    gcn_vga_off(d);
     w32(d, kRegCrtcMasterUpdateLock + off, 1u);
     w32(d, kRegCrtcUpdateLock + off, 1u);
 
@@ -1607,7 +1813,7 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
 
     // Bounded wait for GRPH update latch
     for (uint32_t i = 0; i < 50000u; ++i) {
-        if ((r32(d, kRegGrphUpdate + off) & (1u << 8)) == 0u) break;
+        if ((r32(d, kRegGrphUpdate + off) & kGrphSurfaceUpdatePending) == 0u) break;
         asm volatile("" ::: "memory");
     }
 
@@ -1622,6 +1828,36 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
 bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (vram_off >= d->base.vram_bytes) return false;
+    if (d->dbg_novsync) vsync = false;
+    if (vsync && d->ring_ready && !d->dbg_cpu_flip && (r32(d, kRegCrtcControl + d->crtc_off) & 1u) &&
+        gcn_ring_wait_space(d, 48u)) {
+        // In the ring: the frame drawn and flushed (EOP fence), the address written, then the CP holds later work
+        // until the flip is taken at vblank; the caller does not wait
+        const uint64_t surf_mc = d->vram_mc_base + vram_off, wb = d->wb_mc + kWbFlipIdx * 4u;
+        const uint32_t seq = ++d->flip_seq;
+        const uintptr_t o = d->crtc_off;
+        auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+        auto wreg = [&](uintptr_t reg, uint32_t v) {
+            emit(pm4_type3(kPm4WriteData, 4u));
+            emit(1u << 20); // DST_SEL register, WR_CONFIRM
+            emit(static_cast<uint32_t>(reg >> 2));
+            emit(0u);
+            emit(v);
+        };
+        w32(d, kRegGrphFlipControl + o, 0u);
+        gcn_emit_cache_sync(d, kCoherAll);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, wb, 1u, 0u, seq, 0u, 0u);
+        pm4_wait_reg_mem(emit, 3u | 1u << 4, static_cast<uint32_t>(wb), static_cast<uint32_t>(wb >> 32), seq,
+                         0xFFFFFFFFu);
+        wreg(kRegGrphPrimaryAddrHi + o, static_cast<uint32_t>(surf_mc >> 32) & 0xFFu);
+        wreg(kRegGrphSecondaryAddrHi + o, static_cast<uint32_t>(surf_mc >> 32) & 0xFFu);
+        wreg(kRegGrphSecondaryAddr + o, static_cast<uint32_t>(surf_mc) & 0xFFFFFF00u);
+        wreg(kRegGrphPrimaryAddr + o, static_cast<uint32_t>(surf_mc) & 0xFFFFFF00u);
+        pm4_wait_reg_mem(emit, 3u, static_cast<uint32_t>((kRegGrphUpdate + o) >> 2), 0u, 0u, kGrphSurfaceUpdatePending);
+        gcn_ring_commit(d);
+        ++d->cp_flips;
+        return true;
+    }
 
     if (d->ring_ready) gcn_wait_idle(self);
     gcn_hdp_flush(d);
@@ -1639,9 +1875,9 @@ bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     w32(d, kRegGrphUpdate + off, 0u); // UNLOCK
 
     if (vsync) {
-        // Waiting for GRPH_SURFACE_UPDATE_PENDING (bit 8) to clear already waits until vblank.
+        // GRPH_SURFACE_UPDATE_PENDING clears once the address is taken at vblank
         for (uint32_t i = 0; i < 200000u; ++i) {
-            if ((r32(d, kRegGrphUpdate + off) & (1u << 8)) == 0u) break;
+            if ((r32(d, kRegGrphUpdate + off) & kGrphSurfaceUpdatePending) == 0u) break;
             asm volatile("" ::: "memory");
         }
     }
@@ -1841,8 +2077,8 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28AC0u, 0u); // DB_PRELOAD_CONTROL
     pm4_set_context_reg(emit, 0x28AC8u, 0u); // DB_SRESULTS_COMPARE_STATE0
     pm4_set_context_reg(emit, 0x28ACCu, 0u); // DB_SRESULTS_COMPARE_STATE1
-    pm4_set_context_reg(emit, kCtxDbEqaa, 0u);
-    pm4_set_context_reg(emit, kCtxDbShaderControl, (1u << 4) | (1u << 12)); // EARLY_Z_THEN_LATE_Z | EXEC_ON_NOOP
+    pm4_set_context_reg(emit, kCtxDbEqaa, kGcnDbEqaa);
+    pm4_set_context_reg(emit, kCtxDbShaderControl, (1u << 4) | (1u << 12)); // EARLY_Z_THEN_LATE_Z | DEPTH_BEFORE_SHADER
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, 0u);
     pm4_set_context_reg(emit, 0x28820u, 0u); // PA_CL_NANINF_CNTL
     pm4_set_context_reg(emit, 0x28A00u, 0x04000400u); // PA_SU_POINT_SIZE (128x128 px)
@@ -1868,12 +2104,14 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, kCtxPaScCliprectRule, 0xFFFFu);
     pm4_set_context_reg(emit, kCtxPaScEdgerule, 0xAAAAAAAAu);
     pm4_set_context_reg(emit, kCtxPaScModeCntl0, 0u);
-    pm4_set_context_reg(emit, kCtxPaScModeCntl1, kGcnPaScModeCntl1);
+    const uint32_t mode1 = gcn_sc_mode_cntl1(gcn_tile_pipes(d), true, false);
+    pm4_set_context_reg(emit, kCtxPaScModeCntl1, mode1);
     pm4_set_context_reg(emit, kCtxPaScAaConfig, 0u);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y0X1Y0, 0xFFFFFFFFu);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y1X1Y1, 0xFFFFFFFFu);
     pm4_set_context_reg(emit, 0x28B70u, 0u); // DB_ALPHA_TO_MASK
     d->msaa = GcnMsaaRegs{};
+    d->msaa.mode1 = mode1;
 
     // SPI VS -> PS wiring (4 params: COLOR=0, SPEC=1, UV0=2, UV1=3)
     pm4_set_context_reg(emit, kCtxSpiVsOutConfig, (3u << 1)); // VS_EXPORT_COUNT = 3 (4 params)
@@ -2340,7 +2578,7 @@ bool gcn_emit_dma_fill(GcnDev* d, uint64_t dst_mc, uint32_t data32, uint32_t byt
     return true;
 }
 
-bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+bool fill_rect_2d(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
@@ -2367,12 +2605,14 @@ bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     return true;
 }
 
-bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+bool blit_2d_do(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     auto* d = reinterpret_cast<GcnDev*>(self);
+    gcn_op(d, 'b');
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes || src_vram_off >= d->base.vram_bytes) return false;
     gcn_pipe_flush_rt(d);
+    if (d->blit_draw && gcn_blit_2d_draw(d, dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h)) return true;
 
     const bool reverse = (dst_vram_off == src_vram_off && dy > sy);
     // Same-scanline right-shift overlap cannot be done safely with forward CP DMA
@@ -2405,10 +2645,40 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     return true;
 }
 
-bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                          uint32_t fg_rgb, uint32_t bg_rgb,
-                          const uint8_t* bits, size_t bits_len) {
+// The copy as a tracked operation: CPU writes to its source wait for its fence, to its destination for idle
+bool blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+                    uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    auto* d = reinterpret_cast<GcnDev*>(self);
+    const bool clean = gcn_track_clean(d);
+    if (!blit_2d_do(self, dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h)) return false;
+    const uint64_t pb = uint64_t{pitch_px} * 4u;
+    auto rows = [&](uint32_t off, uint32_t x, uint32_t y) { return uint64_t{off} + y * pb + uint64_t{x} * 4u; };
+    const bool ok = gcn_ring_wait_space(d, 6u) && gcn_track_fence(d) && clean &&
+                    gcn_track_add(d, rows(src_vram_off, sx, sy), rows(src_vram_off, sx + w, sy + h - 1u), false) &&
+                    gcn_track_add(d, rows(dst_vram_off, dx, dy), rows(dst_vram_off, dx + w, dy + h - 1u), true);
+    gcn_track_done(d, ok);
+    return true;
+}
+
+bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      uint32_t rgb) {
+    gcn_op(reinterpret_cast<GcnDev*>(self), 'f');
+    const bool ok = fill_rect_2d(self, dst_vram_off, pitch_px, x, y, w, h, rgb);
+    const uint32_t v[7] = {dst_vram_off, pitch_px, x, y, w, h, rgb};
+    gcn_trace_op(reinterpret_cast<GcnDev*>(self), "fill", v, 7u, ok);
+    return ok;
+}
+
+bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
+                    uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    const bool ok = blit_2d(self, dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h);
+    const uint32_t v[9] = {dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h};
+    gcn_trace_op(reinterpret_cast<GcnDev*>(self), "blit2d", v, 9u, ok);
+    return ok;
+}
+
+bool mono_1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+               uint32_t fg_rgb, uint32_t bg_rgb, const uint8_t* bits, size_t bits_len) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || !bits || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes || d->mono_va == 0) return false;
@@ -2440,6 +2710,14 @@ bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
     gcn_ring_commit(d);
     return true;
+}
+
+bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w,
+                          uint32_t h, uint32_t fg_rgb, uint32_t bg_rgb, const uint8_t* bits, size_t bits_len) {
+    const bool ok = mono_1bpp(self, dst_vram_off, pitch_px, x, y, w, h, fg_rgb, bg_rgb, bits, bits_len);
+    const uint32_t v[8] = {dst_vram_off, pitch_px, x, y, w, h, fg_rgb, bg_rgb};
+    gcn_trace_op(reinterpret_cast<GcnDev*>(self), "mono", v, 8u, ok);
+    return ok;
 }
 
 bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
@@ -3077,6 +3355,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uintptr_t vram_va  = abi::pci_bar_va(pinfo, 0);
 
     gcn_detect_active_pipe(&d);
+    gcn_vga_off(&d);
 
     d.base.name       = name;
     d.base.hw_present = true;
@@ -3104,6 +3383,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_flush                = gcn_hw_flush;
     d.base.hw_wait_idle            = gcn_wait_idle;
     d.base.hw_work                 = gcn_hw_work;
+    d.base.hw_status               = gcn_hw_status;
     d.base.hw_clear_z16            = gcn_hw_clear_z16;
     d.base.hw_clear_z24s8          = gcn_hw_clear_z24s8;
     d.base.hw_draw_gouraud_tri     = gcn_hw_draw_gouraud_tri;

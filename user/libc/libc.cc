@@ -21,7 +21,9 @@
 #include "../common/file_position.h"
 #include "../common/memops.h"
 #include "../common/ring_client.h"
+#include "../common/session.h"
 #include "../common/tlsf.h"
+#include "usr/usr.h"
 #include "fltconv.h"
 #include "internal.h"
 
@@ -572,6 +574,16 @@ uintptr_t make_tls(uintptr_t at) {
 }
 
 } // namespace krnl_libc
+
+// Programs with a library that uses the heap of libusr have that heap, too. It takes ring and session of the thread from here.
+namespace usr {
+[[gnu::weak]] void heap_fork_begin();
+[[gnu::weak]] void heap_fork_end(bool child);
+}
+abi::IoRing* usr::heap_ring() { return &krnl_libc::t_self->ring; }
+
+static __thread usr::Session* t_session;
+usr::Session*& usr::heap_session() { return t_session; }
 
 bool krnl_libc::wait_ready(int fd, uint16_t events, uint16_t* now) {
     abi::PollFd p{fd, events, 0};
@@ -1158,7 +1170,9 @@ pid_t fork(void) {
     using krnl_libc::Fork;
     if (krnl_libc::g_thread_fork) krnl_libc::g_thread_fork(Fork::kPrepare);
     for (Lock* l : kForkLocks) l->lock();
+    if (usr::heap_fork_begin) usr::heap_fork_begin();
     const pid_t r = static_cast<pid_t>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 5)));
+    if (usr::heap_fork_end) usr::heap_fork_end(r == 0);
     if (r == 0) {
         g_pid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 5));
         krnl_libc::t_self->tid = static_cast<uint32_t>(g_pid);

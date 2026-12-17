@@ -11,8 +11,9 @@
 // - Uniform and storage buffers: default IR cbuf binding = 1 + rank of the (set, binding, array element) among
 //   the uniform and storage blocks the entry point reads, ranked together, sorted by set, then binding, then
 //   element (at most 15 including the sizes cbuf below). Both are read through the constant buffer path with
-//   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only (Vulkan 1.0 without
-//   vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics fail the compile.
+//   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only unless
+//   SpirvOptions::gfx_stores (vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics
+//   fail the compile.
 //   With SpirvOptions::gfx_storage_buffers, graphics stages read storage blocks as compute does (IR storage buffer
 //   bindings in SpirvReflection::sbufs, below that count) instead, without the constant buffer size limit.
 // - A storage block ending in a runtime array declares kMaxStorageBufferBytes (all of a bound constant buffer);
@@ -126,13 +127,23 @@ struct SpirvReflection {
     bool early_fragment_tests = false, depth_replacing = false, uses_discard = false;
 };
 
-// Optional caller mapping; a callback returning < 0 fails the compile.
+// Optional caller mapping; a callback returning < 0 fails the compile. It must not allocate (usr::Session).
 struct SpirvResolver {
     void* ctx = nullptr;
     int (*ubo)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // -> cbuf 1..15, all buffers
     int (*texture)(void* ctx, const TexBinding& key) = nullptr;                      // -> unit 0..31
     int (*sbuf)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // compute -> 0..31
     int (*image)(void* ctx, const ImageBinding& key) = nullptr;                      // compute -> 0..31
+};
+
+// Execution modes the control and the evaluation shader may both declare, for either
+struct SpirvTessModes {
+    static constexpr uint8_t kDomain = 1, kVertices = 2;
+    uint8_t set = 0; // which of the two modes without a default were declared
+    Domain domain = Domain::kTriangles;
+    Spacing spacing = Spacing::kEqual;
+    bool ccw = true, point_mode = false; // ccw: VertexOrderCcw
+    uint8_t patch_vertices = 0;
 };
 
 struct SpirvOptions {
@@ -154,16 +165,27 @@ struct SpirvOptions {
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
     // 0: through constant buffers
     uint8_t gfx_storage_buffers = 0;
+    // Graphics stages address storage images as IR images 0..n-1 (PipeCaps::max_gfx_images) as compute does;
+    // 0: read through texture units
+    uint8_t gfx_images = 0;
+    bool gfx_stores = false; // graphics stages store to and take atomics on storage buffers and images
+    SpirvTessModes tess;          // modes of the other tessellation stage (spirv_tess_modes)
+    bool tess_upper_left = false; // the origin of the domain is its upper left corner (Vulkan default)
 };
 
 struct SpirvError {
     const char* msg = nullptr;
     uint32_t word = 0;   // word offset of the offending instruction
     uint32_t opcode = 0; // its opcode, or a detail value
+    bool no_memory = false; // not the fault of the module
 };
 
-// Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash.
+// Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash. out and refl are
+// empty after a failure. Runs in a heap session: code in spirv/ does not have to check allocations.
 bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out,
                  SpirvReflection* refl = nullptr, SpirvError* err = nullptr);
+
+// Adds the tessellation modes an entry point of a control or evaluation shader declares; false: no such entry point
+bool spirv_tess_modes(const uint32_t* words, size_t count, const char* entry, Stage stage, SpirvTessModes& out);
 
 } // namespace gpu::shader

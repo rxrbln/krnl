@@ -7,6 +7,7 @@
 #include "drivers/fb_drv.h"
 #include "drivers/intel-xe/mmio.h"
 #include "core/util/range_heap.h"
+#include "core/util/wait.h"
 #include "core/vec.h"
 #include "abi/syscall.h"
 
@@ -52,6 +53,7 @@ struct Device {
     Mmio mmio;
     Sys sys;
     uint16_t devid = 0;
+    uint32_t bdf = 0; // PCI address
     volatile uint8_t* lmem_cpu = nullptr; // BAR2, CPU view of LMEM [0, lmem_bar)
     uint64_t lmem_end = 0;  // end of usable LMEM; above lmem_bar only the GPU reaches it
     uint64_t lmem_bar = 0;                // CPU-mapped bytes of BAR2
@@ -73,6 +75,7 @@ struct Device {
     Engine* rcs = nullptr;
     Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
+    SysMem cpu_rows;      // linear rows of a tiled colour buffer for the CPU, grown on demand
     SysMem readback;      // blitter target of pixel reads, allocated on first use
     Mem scratch;          // zeroed page behind every unused GGTT entry
     gpu::RangeHeap sys_heap;   // PPGTT addresses [kSysVa, kSysVa + kSysVaBytes)
@@ -95,33 +98,10 @@ struct Device {
     }
     // Polls (rd(reg) & mask) == val; spins, then yields between polls, then sleeps scheduler ticks.
     bool wait(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) const;
-    template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const {
-        for (uint32_t i = 0; i < kSpinPolls; ++i)
-            if (cond()) return true;
-        // Sleeps last a whole scheduler tick, so waits of a frame or less only yield
-        const uint32_t budget = timeout_us < kYieldUs ? timeout_us : kYieldUs;
-        uint64_t t0 = 0;
-        for (uint32_t i = 1;; ++i) {
-            sys.yield();
-            if (cond()) return true;
-            if (i % kClockPolls) continue;
-            const uint64_t t = sys.now_us();
-            if (!t0) t0 = t;
-            if (t - t0 >= budget || (!t && i >= kYieldPolls)) break;
-        }
-        for (uint32_t ms = (timeout_us - budget + 999) / 1000; ms;) {
-            const uint32_t n = ms < kSleepMs ? ms : kSleepMs;
-            sys.sleep_ms(n);
-            if (cond()) return true;
-            ms -= n;
-        }
-        return cond();
-    }
+    template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const { return gpu::wait_for(sys, cond, timeout_us); }
     void delay_us(uint32_t us) const { sys.sleep_ms((us + 999) / 1000); }
     void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const;
     bool fail(const char* why);
-
-    static constexpr uint32_t kSpinPolls = 64, kClockPolls = 128, kYieldPolls = 4096, kYieldUs = 20000, kSleepMs = 10;
 };
 
 // uncore.cc
@@ -189,6 +169,7 @@ bool display_connected(const Device& d); // a monitor shows the framebuffer
 // blt.cc
 bool blt_init(Device& d);
 void blt_hook(Device& d);
+void color_hooks(Device& d); // tiles.cc, after render_hook
 bool blt_wait_idle(Device& d);
 
 // engine.cc: gpu-srv's buffers in system memory

@@ -13,6 +13,9 @@
 #include "libc/sys/stat.h"
 #include "libc/sys/wait.h"
 #include "libc/unistd.h"
+#include "usr/usr.h"
+#include "../common/ring_client.h"
+#include "../common/session.h"
 
 namespace {
 
@@ -272,31 +275,149 @@ void test_files() {
     unlink(kFile);
 }
 
-// The heap, with blocks passed between threads
+// The heaps of libc and libusr, with blocks passed between threads
 void* volatile g_slots[32];
 
-void* heap_worker(void* arg) {
+template <void* (*get)(size_t), void (*put)(void*)> void* heap_worker(void* arg) {
     uint32_t seed = static_cast<uint32_t>(number(arg)) + 1;
-    for (int i = 0; i < 4000; ++i) {
+    for (int i = 0; i < 100000; ++i) {
         seed = seed * 1103515245u + 12345u;
         const size_t size = 16 + (seed >> 8) % 750 * 4;
-        auto* p = static_cast<uint32_t*>(malloc(size));
+        auto* p = static_cast<uint32_t*>(get(size));
         if (!check(p != nullptr, "malloc", i)) break;
         p[0] = static_cast<uint32_t>(size);
         p[size / 4 - 1] = ~static_cast<uint32_t>(size);
         p = static_cast<uint32_t*>(__atomic_exchange_n(&g_slots[(seed >> 20) % 32], p, __ATOMIC_ACQ_REL));
         if (p) check(p[p[0] / 4 - 1] == ~p[0], "heap block", static_cast<long>(p[0]));
-        free(p);
+        put(p);
     }
     return nullptr;
 }
 
-void test_heap() {
-    Group(8, heap_worker).join();
+template <void* (*get)(size_t), void (*put)(void*)> void run_heap() {
+    Group(8, heap_worker<get, put>).join();
     for (void* volatile& p : g_slots) {
-        free(p);
+        put(p);
         p = nullptr;
     }
+}
+
+void test_heap() { run_heap<malloc, free>(); }
+
+// The heap of libusr: every thread grows it with its own ring, and a fork child finds it unlocked.
+volatile bool g_heap_stop = false;
+
+void test_usr_heap() {
+    constexpr int kPairs = 200000;
+    const uint64_t t0 = usr::clock_us(*usr::heap_ring());
+    for (int i = 0; i < kPairs; ++i) {
+        void* volatile p = usr::malloc(100);
+        usr::free(p);
+    }
+    const uint64_t us = usr::clock_us(*usr::heap_ring()) - t0;
+    printf("[threadtest] usr::malloc and free: %lu ns\n", static_cast<unsigned long>(us * 1000u / kPairs));
+
+    pthread_t t;
+    void* other = nullptr;
+    pthread_create(&t, nullptr, [](void*) { return static_cast<void*>(usr::heap_ring()); }, nullptr);
+    pthread_join(t, &other);
+    check(other && other != usr::heap_ring(), "ring of the thread");
+    run_heap<usr::malloc, usr::free>();
+
+    Group busy(4, [](void*) -> void* {
+        while (!g_heap_stop) usr::free(usr::malloc(64));
+        return nullptr;
+    });
+    for (int i = 0; i < 20; ++i) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            void* const p = usr::malloc(64);
+            usr::free(p);
+            _exit(p ? 0 : 1);
+        }
+        int status = -1;
+        const long start = ms_now();
+        while (waitpid(pid, &status, WNOHANG) == 0) {
+            if (ms_now() - start > 3000) kill(pid, SIGKILL);
+            usleep(1000);
+        }
+        if (!check(status == 0, "heap in a fork child", status)) break;
+    }
+    g_heap_stop = true;
+    busy.join();
+}
+
+// Sessions: what a piece of work allocated is gone when one of its allocations fails.
+constexpr size_t kTooMuch = ~size_t{0} / 4; // refused by the heap itself
+
+// Blocks of many sizes, some freed or resized; then one that fails or not
+void work(unsigned seed, bool fail, void** out) {
+    uint8_t* p[40];
+    for (unsigned i = 0; i < 40; ++i) {
+        p[i] = static_cast<uint8_t*>(usr::malloc(1 + (seed = seed * 1103515245u + 12345u) % 3000));
+        p[i][0] = static_cast<uint8_t>(i);
+    }
+    for (unsigned i = 0; i < 40; i += 3) usr::free(p[i]);
+    for (unsigned i = 1; i < 40; i += 3) p[i] = static_cast<uint8_t*>(usr::realloc(p[i], 100 * i));
+    for (unsigned i = 1; i < 40; i += 3) check(p[i][0] == i, "block resized in a session", i);
+    if (fail) (void)usr::realloc(p[1], kTooMuch), check(false, "an allocation that cannot succeed came back");
+    for (unsigned i = 1; i < 40; ++i)
+        if (i % 3) out ? void(out[i] = p[i]) : usr::free(p[i]);
+}
+
+void* session_worker(void* arg) {
+    const auto me = static_cast<unsigned>(number(arg));
+    for (unsigned i = 0; i < 400; ++i) {
+        const bool fail = (i + me) % 3 == 0;
+        check(usr::Session::run([&] { work(i * 8 + me, fail, nullptr); }) == !fail, "session of a thread", i);
+        check(!usr::heap_session(), "session left open", i);
+    }
+    return nullptr;
+}
+
+void test_sessions() {
+    void* kept[40] = {};
+    check(usr::Session::run([&] { work(1, false, kept); }), "session");
+    for (void* p : kept) usr::free(p); // ordinary blocks now
+
+    // 3 GiB in all if nothing came back
+    for (int i = 0; i < 3000; ++i) check(!usr::Session::run([] { usr::malloc(1u << 20), usr::malloc(kTooMuch); }), "failure", i);
+    void* const big = usr::malloc(1u << 20);
+    check(big != nullptr, "memory of failed sessions");
+    usr::free(big);
+
+    // nested: a failure inside ends only the inner one; its blocks belong to the outer one otherwise
+    for (int inner = 0; inner < 2; ++inner)
+        for (int outer = 0; outer < 2; ++outer) {
+            bool inside = false, after = false;
+            char* volatile text = nullptr;
+            const bool done = usr::Session::run([&] {
+                char* const mine = static_cast<char*>(usr::malloc(500));
+                strcpy(mine, "outer");
+                inside = usr::Session::run([&] { text = static_cast<char*>(usr::malloc(50)), strcpy(text, "inner"), work(2, inner, nullptr); });
+                after = strcmp(mine, "outer") == 0 && (inner || strcmp(text, "inner") == 0);
+                if (outer) usr::malloc(kTooMuch);
+                usr::free(mine);
+            });
+            check(inside == !inner && after && done == !outer, "nested sessions", inner * 2 + outer);
+            if (!inner && !outer) usr::free(text);
+        }
+
+    // another thread frees a block while the session goes on
+    for (int fail = 0; fail < 2; ++fail)
+        check(usr::Session::run([&] {
+            void* p[3];
+            for (void*& q : p) q = usr::malloc(1000);
+            pthread_t t;
+            pthread_create(&t, nullptr, [](void* q) { return usr::free(q), q; }, p[1]);
+            pthread_join(t, nullptr);
+            usr::free(p[0]);
+            if (fail) usr::malloc(kTooMuch);
+            usr::free(p[2]);
+        }) == !fail, "block freed by another thread", fail);
+
+    Group(8, session_worker).join();
+    check(!usr::heap_session(), "session of the first thread");
 }
 
 // Detached threads come and go without using up the address space.
@@ -478,6 +599,7 @@ extern "C" int main() {
         const char* name;
         void (*run)();
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
+                       {"usr heap", test_usr_heap}, {"sessions", test_sessions},
                        {"detached", test_detached}, {"exit", test_exit}, {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();

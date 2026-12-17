@@ -8,12 +8,40 @@
 
 namespace gpusrv {
 
+inline constexpr uint32_t kMaxGuilty = 3; // resets of a process before its commands are refused
+
 // Resets that took work of one client, see abi::DrmResetStatus
 struct Losses {
     uint32_t guilty = 0, innocent = 0, unknown = 0;
     bool down = false;
     uint32_t total() const { return guilty + innocent + unknown; }
     bool since(uint32_t before) const { return down || total() != before; } // anything lost after total() was before
+    bool refused() const { return guilty >= kMaxGuilty; }
+};
+
+// The guilty resets of processes that closed the device and may open it again
+class Offenders {
+public:
+    // lives(pid): whether there is still such a process
+    template <class Lives> void keep(uint32_t pid, uint32_t guilty, Lives&& lives) {
+        size_t k = 0;
+        for (const Entry& e : list_)
+            if (e.pid != pid && lives(e.pid)) list_[k++] = e;
+        while (list_.size() > k) list_.pop();
+        if (guilty) (void)list_.push({pid, guilty});
+    }
+    uint32_t guilty(uint32_t pid) const {
+        for (const Entry& e : list_)
+            if (e.pid == pid) return e.guilty;
+        return 0;
+    }
+    size_t size() const { return list_.size(); }
+
+private:
+    struct Entry {
+        uint32_t pid, guilty;
+    };
+    gpu::Vec<Entry> list_;
 };
 
 class WorkLog {

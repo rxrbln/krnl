@@ -36,7 +36,8 @@ struct Ref {
 
 struct LInst {
     Insn bits = 0;           // encoding with zero register fields for the slots in use
-    Ref slot[kSlots];        // registers ORed into kSlotPos after allocation
+    Ref slot[kSlots];        // registers ORed into pos after allocation
+    uint8_t pos[kSlots] = {kSlotPos[0], kSlotPos[1], kSlotPos[2], kSlotPos[3]}; // other fields: ATOM's result at 43
     uint8_t defs = 0;        // bit per slot that is written
     Kind kind = Kind::kNormal;
     bool early_clobber = false; // defs must not share registers with uses (texture ops)

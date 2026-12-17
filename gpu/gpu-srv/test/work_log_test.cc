@@ -1,4 +1,4 @@
-// Host test: who is told what after a GPU reset (WorkLog), and which work of a driver it took (ResetLog)
+// Host test: who is told what after a GPU reset (WorkLog), which work of a driver it took (ResetLog), and when there is one (HangWatch)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 namespace usr {
 void* malloc(size_t n) { return std::malloc(n); }
@@ -128,6 +129,26 @@ void failures() {
     check(is(c, 0, 0, 1) && is(d, 0, 0, 1), "a driver that cannot tell: unknown for all");
 }
 
+void refusal() {
+    Gpu g;
+    gpusrv::Losses a, b;
+    for (uint32_t i = 0; i < gpusrv::kMaxGuilty; ++i) {
+        check(!a.refused(), "not refused before the last reset");
+        g.work(a, 0), g.work(b, 0), g.hang(0);
+    }
+    check(a.refused() && !b.refused(), "only the process that caused them is refused");
+    gpusrv::Losses c, d;
+    for (uint32_t i = 0; i < 3 * gpusrv::kMaxGuilty; ++i) g.work(c, 0, false), g.work(d, 0), g.hang(0);
+    check(c.unknown == 3 * gpusrv::kMaxGuilty && !c.refused() && !d.refused(), "requests of several clients count for none");
+
+    gpusrv::Offenders o;
+    const auto all = [](uint32_t) { return true; };
+    o.keep(7, 2, all), o.keep(9, 1, all), o.keep(7, 3, all), o.keep(5, 0, all);
+    check(o.guilty(7) == 3 && o.guilty(9) == 1 && !o.guilty(5) && o.size() == 2, "the count outlives the open device");
+    o.keep(11, 1, [](uint32_t pid) { return pid != 7; });
+    check(!o.guilty(7) && o.guilty(9) == 1 && o.size() == 2, "but not the process");
+}
+
 void reset_log() {
     fb::intel::ResetLog l;
     check(!l.lost(0, 5), "no reset, nothing lost");
@@ -140,13 +161,61 @@ void reset_log() {
     check(!w.lost(0, 0xfffffffdu) && w.lost(0, 1), "numbers wrap");
 }
 
+// An engine whose registers move, or not, while the clock runs
+struct Busy {
+    struct {
+        const uint64_t* t;
+        uint64_t now_us() const { return *t; }
+    } sys{&now};
+    uint64_t now = 1;
+    bool moves = true;
+    uint32_t rd(uint32_t) const { return moves ? static_cast<uint32_t>(now) : 7; }
+
+    // Time until the watch gives up the request behind fence, 0: never within a minute
+    template <class Ask> uint64_t given_up(uint32_t step, Ask&& ask) {
+        for (const uint64_t from = now; now < from + 60000000; now += step)
+            if (ask()) return now - from;
+        return 0;
+    }
+};
+
+void hang_watch() {
+    using namespace fb::intel;
+    for (const bool polls : {false, true}) {
+        const uint32_t step = polls ? 50000 : kHangLookUs;
+        Busy b;
+        HangWatch w;
+        uint32_t fence = 5, want = 100;
+        const auto ask = [&] { return polls ? w.poll(b, 0x2000, true, fence, want) : w.look(b, 0x2000, true, fence, want); };
+        const auto near = [&](uint64_t t, uint64_t want) { return t >= want && t <= want + 4 * step; };
+        check(near(b.given_up(step, ask), kRequestUs) && w.overtime(), "a request that makes progress without end");
+        w.restart();
+        check(near(b.given_up(step, ask), kRequestUs), "the next one has the same time");
+        w.restart(), b.moves = false;
+        check(near(b.given_up(step, ask), kHangUs) && !w.overtime(), "no progress: the short limit");
+        w.restart(), b.moves = true;
+        uint64_t last = b.now;
+        check(!b.given_up(step, [&] { return b.now - last > 9000000 ? ++fence, last = b.now, ask() : ask(); }), "long requests one after the other");
+        w.restart();
+        check(!ask(), "a new request");
+        b.now += 3600000000ull, ++fence;
+        check(!ask() && near(b.given_up(step, ask), kRequestUs), "time without work does not count");
+        w.restart(), want = fence;
+        check(!ask(), "a request reached between two looks");
+        b.now += 3600000000ull, ++want;
+        check(!ask() && near(b.given_up(step, ask), kRequestUs), "nor does it after such a request");
+    }
+}
+
 } // namespace
 
 int main() {
     attribution(0);
     attribution(0xfffffffdu);
     failures();
+    refusal();
     reset_log();
+    hang_watch();
     std::printf("work_log_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

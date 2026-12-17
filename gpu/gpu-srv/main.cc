@@ -5,6 +5,7 @@
 #include "abi/cursor.h"
 #include "abi/drm.h"
 #include "common/lru_cache.h"
+#include "common/mem.h"
 #include "common/ring_client.h"
 #include "common/stop.h"
 #include "core/i2c.h"
@@ -14,13 +15,15 @@
 #include "core/vec.h"
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
-#include "gpu-srv/draw2d.h"
+#include "gpu-srv/color_view.h"
+#include "gpu-srv/shared_buf.h"
 #include "gpu-srv/vram_zero.h"
 
 namespace {
 
 
 usr::ShmVaMap g_shm; // Mapping::owner = client pid
+gpusrv::SharedBufs g_shared;
 
 bool shm_used_by_gem_bo(uint32_t shm_id);
 
@@ -37,6 +40,7 @@ void release_client_shms(abi::IoRing& ring, uint32_t pid) {
 }
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t client_pid = 0u) {
+    if (g_shared.has(shm_id)) return nullptr; // for the GPU, not for requests
     const usr::ShmVaMap::Mapping* e = g_shm.entry(shm_id);
     if (e && client_pid != 0u && e->owner != 0u && e->owner != client_pid && !shm_used_by_gem_bo(shm_id)) {
         // Stale mapping from an exited client whose shm_id was recycled by the kernel.
@@ -142,7 +146,7 @@ void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
 struct GemBo {
     bool      used     = false;
     uint32_t  handle   = 0;
-    uint32_t  owner_pid = 0;
+    gpusrv::FileId owner; // the open that made it
     uint32_t  flags    = 0;
     uint32_t  width    = 0;
     uint32_t  height   = 0;
@@ -157,32 +161,37 @@ struct GemBo {
     uint32_t  mip_rel[abi::kMaxTexLevels - 1]{}; // byte offsets of levels 1.. from the BO start
     bool      is_kmap  = false;
     bool      in_vram  = false; // the GPU reaches it at vram_off; allocated from g_vram_heap (else g_slab_heap or SHM)
-    bool      sys      = false; // ... or by hw_sys_take
+    bool      sys      = false; // ... or by hw_sys_take, hw_sys_map
+    bool      shared   = false; // pages of g_shared
     uint64_t  alloc    = 0;     // heap range start (VRAM offset or slab VA)
     uint64_t  alloc_sz = 0;
     gpu::pipe::Texture tex;     // kGemFlagTexture metadata
+    uint32_t  use      = 0;     // abi::kTexUse* hint of textures, VRAM colour and depth buffers (0: not known)
+    fb::ColorSurf color;        // tiling != 0: colour buffer in the driver's layout, without pixels
     volatile uint32_t* pixels = nullptr;
 };
 
-constexpr uint64_t kPoolMinBytes = 256u * 1024u; // first mapping of system memory for BOs without VRAM
+constexpr uint64_t kPoolMinBytes = 256u * 1024u; // pools of system memory for smaller BOs without VRAM
 constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI are 32-bit, the heaps refuse what does not fit
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 // Freed VRAM BO ranges the GPU may still access: back to g_vram_heap once their fence token passed
 struct Retiring {
     uint64_t alloc, alloc_sz, token, vram_off;
     bool sys;
+    uint32_t shared; // SHM id of a shared buffer, or 0
 };
 gpu::Vec<Retiring> g_retiring;
 constinit gpu::RangeHeap g_slab_heap;
 bool g_vram_heap_ready = false;
 uint32_t g_tex_serial = 0;
-constexpr size_t kMaxDrmClients = 32;
-
+// An open of /dev/dri/card0 (kServeOpenNotify): its objects, state and losses. Forks of the opener use it too.
 struct DrmClientCtx {
-    bool         used = false;
-    uint32_t     slot_idx = 0u;
-    uint32_t     client_pid = 0u;
-    uint16_t     client_uid = 0u;
+    gpusrv::FileId file;
+    uint32_t     slot_idx = 0u;   // namespace of its k3d shader ids, 16 bits
+    uint32_t     client_pid = 0u; // the process that opened it
+    uint16_t     client_uid = 0u; // of its last request
+    gpu::Vec<uint32_t> users;     // other processes that sent requests (forks of the opener)
+    uint64_t     cs_turn = 0u;    // when its command stream had its last turn (continue_any_cs)
     gpu::Vec<uint32_t> allowed_shms; // sorted SHM ids this client presented or received
     uint32_t     bound_shader[2]{0u, 0u};
     uint32_t     zbuf_handle = 0u, state_flags = 0u;
@@ -239,7 +248,8 @@ void warn_bo_alloc(abi::IoRing& ring, const char* what, uint64_t bytes) {
     const uint64_t v[] = {bytes, nbo, vram >> 10, sys >> 10};
     cons_log(ring, what, kL, v, 4);
 }
-DrmClientCtx g_drm_clients[kMaxDrmClients];
+gpu::Vec<DrmClientCtx*> g_drm_clients; // open files; their addresses stay, the work log holds their losses
+uint32_t g_next_fid = 1u;
 
 bool shm_used_by_gem_bo(uint32_t shm_id) {
     if (shm_id == 0u) return false;
@@ -249,7 +259,8 @@ bool shm_used_by_gem_bo(uint32_t shm_id) {
     return false;
 }
 uint32_t     g_next_gem_handle = 1u, g_active_crtc_handle = abi::kDrmHandleScanout,
-             g_drm_fence_seq = 0u, g_last_3d_pid = 0u, g_drm_master_pid = 0u;
+             g_drm_fence_seq = 0u, g_drm_master_pid = 0u;
+gpusrv::FileId g_last_3d_file; // whose k3d state the registers hold
 // Heap bytes of open BOs (VRAM, system memory) and their highest values since the start, for /dev/fb0/ctl
 uint64_t g_bo_bytes[2], g_bo_peak[2];
 
@@ -272,8 +283,8 @@ void note_shown(DrmClientCtx& c, uint32_t handle) {
     c.shown_turn = ++g_shown_turn;
 }
 
-bool bo_accessible(const GemBo& bo, uint32_t pid) {
-    return bo.owner_pid != 0u && bo.owner_pid == pid;
+bool bo_accessible(const GemBo& bo, gpusrv::FileId file) {
+    return bo.owner.fid != 0u && bo.owner == file;
 }
 
 size_t shm_lower(const gpu::Vec<uint32_t>& v, uint32_t id) {
@@ -324,8 +335,8 @@ size_t vram_total(const fb::FbDev* dev) {
     return v;
 }
 
-fb::FbDev* g_dev = nullptr;
 gpusrv::WorkLog g_work;
+gpusrv::Offenders g_offenders;
 
 // Work that the device gets meanwhile belongs to this client.
 struct WorkScope {
@@ -335,34 +346,64 @@ struct WorkScope {
 };
 abi::IoRing* g_ring = nullptr; // the server's ring, for reads outside the request handlers' arguments
 
-DrmClientCtx* find_drm_client(uint32_t pid) {
-    for (size_t i = 0; i < kMaxDrmClients; ++i) {
-        if (g_drm_clients[i].used && g_drm_clients[i].client_pid == pid) return &g_drm_clients[i];
-    }
+DrmClientCtx* find_drm_file(gpusrv::FileId file) {
+    for (DrmClientCtx* c : g_drm_clients)
+        if (c->file == file) return c;
     return nullptr;
 }
 
-DrmClientCtx* claim_drm_client(size_t i, uint32_t pid, uint16_t uid) {
-    if (g_drm_clients[i].pipe) gpusrv::pipe_client_destroy(g_dev, g_drm_clients[i].pipe);
-    g_work.forget(g_drm_clients[i].losses);
-    g_drm_clients[i] = DrmClientCtx{};
-    g_drm_clients[i].used = true;
-    g_drm_clients[i].slot_idx = static_cast<uint32_t>(i);
-    g_drm_clients[i].client_pid = pid;
-    g_drm_clients[i].client_uid = uid;
+// Whether an open still serves the process, as its opener or as a user (a fork that inherited it): until then its
+// mappings stay, open files keep their ids in allowed_shms
+bool has_drm_file(uint32_t pid) {
+    for (const DrmClientCtx* c : g_drm_clients) {
+        if (c->client_pid == pid) return true;
+        for (uint32_t u : c->users)
+            if (u == pid) return true;
+    }
+    return false;
+}
+
+// Guilty resets of a process: of its open files and of those it closed
+uint32_t process_guilty(uint32_t pid) {
+    uint32_t n = g_offenders.guilty(pid);
+    for (const DrmClientCtx* c : g_drm_clients) n += c->client_pid == pid ? c->losses.guilty : 0u;
+    return n;
+}
+bool process_refused(uint32_t pid) { return process_guilty(pid) >= gpusrv::kMaxGuilty; }
+
+// kOpen: a new file, answered with its fid (> 0) or an error
+int32_t open_drm_file(uint32_t pid, uint16_t uid) {
+    static uint32_t next_slot = 0;
+    if (g_drm_clients.size() >= 0xffffu) return abi::kErrNoMem; // ns_shader_id() has 16 bits for the slot
+    auto taken = [](uint32_t slot) {
+        for (const DrmClientCtx* c : g_drm_clients)
+            if (c->slot_idx == slot) return true;
+        return false;
+    };
+    uint32_t slot = next_slot;
+    while (taken(slot)) slot = (slot + 1u) % 0xffffu;
+    next_slot = (slot + 1u) % 0xffffu;
+    uint32_t fid = g_next_fid;
+    while (fid == 0u || fid > 0x7fffffffu || find_drm_file({fid})) fid = fid > 0x7fffffffu ? 1u : fid + 1u;
+    DrmClientCtx* c = usr::make<DrmClientCtx>();
+    if (!c || !g_drm_clients.push(c)) return usr::destroy(c), abi::kErrNoMem;
+    g_next_fid = fid + 1u;
+    c->file = {fid}, c->slot_idx = slot, c->client_pid = pid, c->client_uid = uid;
     if (g_drm_master_pid == 0u && pid != 0u) g_drm_master_pid = pid;
-    return &g_drm_clients[i];
+    return static_cast<int32_t>(fid);
 }
 
-DrmClientCtx* get_drm_client(uint32_t pid, uint16_t uid) {
-    if (DrmClientCtx* c = find_drm_client(pid)) {
-        c->client_uid = uid;
-        return c;
-    }
-    for (size_t i = 0; i < kMaxDrmClients; ++i) {
-        if (!g_drm_clients[i].used) return claim_drm_client(i, pid, uid);
-    }
-    return nullptr;
+// The file of a request; it also counts the sender as a user. nullptr leaves the reason in status.
+DrmClientCtx* drm_file_of(const abi::IpcMsg& msg, int32_t& status) {
+    DrmClientCtx* c = find_drm_file({msg.fid});
+    status = abi::kErrReset; // a file of the server before this one: its objects are gone
+    if (!c) return nullptr;
+    bool known = msg.client_id == c->client_pid;
+    for (uint32_t u : c->users) known |= u == msg.client_id;
+    status = abi::kErrNoMem; // unknown users would lose their mappings while they still use the file
+    if (!known && !c->users.push(msg.client_id)) return nullptr;
+    c->client_uid = msg.client_uid;
+    return c;
 }
 
 struct SurfaceView {
@@ -377,14 +418,32 @@ struct SurfaceView {
     uint8_t  mip_levels = 1;
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     bool     is_vram  = false;
+    fb::ColorSurf color; // as in GemBo
 };
 
 uint64_t g_flips, g_copies; // presented images
 uint32_t g_scanout;         // video memory offset the display reads
+uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the screen's
+bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients that flip, or only draw, get the driver's layout
+bool g_tile_tex = true;                        // new typed textures get it, where FbDev::linear_tex leaves the choice
+
+bool has_color_layout(const fb::FbDev* dev) {
+    return dev->pipe_draw && dev->color_layout && dev->color_show && dev->color_cpu_begin && dev->color_cpu_end;
+}
+
+// The driver's layout of a colour buffer for its uses; false: linear rows
+bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s) {
+    s = {};
+    if (!(use & abi::kTexUseTarget) || !(use & abi::kTexUseScanout ? g_tile_scanout : g_tile_rt) || !has_color_layout(dev)) return false;
+    s.fmt = gpu::fmt2d(fmt).pipe, s.width = w, s.height = h, s.use = use;
+    const bool ok = dev->color_layout(dev, s) && s.tiling && s.pitch && s.bytes && s.bytes <= kMaxBoBytes && !(s.align & (s.align - 1));
+    if (!ok) s = {};
+    return ok;
+}
 
 bool set_scanout(fb::FbDev* dev, uint32_t off, bool vsync) {
     const bool ok = dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync);
-    if (ok) g_scanout = off;
+    if (ok) g_scanout = off, g_scanout_pitch = 0;
     return ok;
 }
 
@@ -449,12 +508,14 @@ bool clamp_scissor_to_bounds(bool scissor_en, uint32_t sc_x, uint32_t sc_y, uint
     return true;
 }
 
-bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t client_pid,
-                     uint16_t client_uid, bool* out_perm_denied = nullptr) {
+// Only callers that ask for them get surfaces in the driver's layout, which have no pixels for the CPU.
+bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::FileId file, bool* out_perm_denied = nullptr,
+                     bool any_layout = false) {
     if (out_perm_denied) *out_perm_denied = false;
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
-        if (!can_access_scanout(client_pid, client_uid)) {
+        const DrmClientCtx* c = find_drm_file(file);
+        if (!c || !can_access_scanout(c->client_pid, c->client_uid)) {
             if (out_perm_denied) *out_perm_denied = true;
             return false;
         }
@@ -471,8 +532,8 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
         return true;
     }
     for (size_t i = 0; i < g_gem_bos.size(); ++i) {
-        if (g_gem_bos[i].used && g_gem_bos[i].handle == handle && g_gem_bos[i].pixels) {
-            if (!bo_accessible(g_gem_bos[i], client_pid)) {
+        if (g_gem_bos[i].used && g_gem_bos[i].handle == handle && (g_gem_bos[i].pixels || (any_layout && g_gem_bos[i].color.tiling))) {
+            if (!bo_accessible(g_gem_bos[i], file)) {
                 if (out_perm_denied) *out_perm_denied = true;
                 return false;
             }
@@ -489,6 +550,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
             out->mip_levels = g_gem_bos[i].mip_levels;
             for (uint32_t k = 0; k + 1u < out->mip_levels; ++k) out->mip_rel[k] = g_gem_bos[i].mip_rel[k];
             out->is_vram  = g_gem_bos[i].in_vram && dev->hw_present;
+            out->color    = g_gem_bos[i].color;
             return true;
         }
     }
@@ -497,13 +559,12 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
 
 } // namespace
 
-bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out) {
+bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out) {
     out = {};
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
-        const DrmClientCtx* c = find_drm_client(pid);
-        const uint16_t uid = c ? c->client_uid : 1u;
-        if (!can_access_scanout(pid, uid)) return false;
+        const DrmClientCtx* c = find_drm_file(file);
+        if (!c || !can_access_scanout(c->client_pid, c->client_uid)) return false;
         out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
         out.in_vram = dev->hw_present, out.size = dev->fb_bytes;
         out.width = dev->width, out.height = dev->height, out.pitch = dev->pitch, out.bpp = 32;
@@ -511,12 +572,12 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out)
         return true;
     }
     for (const GemBo& bo : g_gem_bos) {
-        if (!bo.used || bo.handle != handle || !bo.pixels) continue;
-        if (!bo_accessible(bo, pid)) return false;
+        if (!bo.used || bo.handle != handle || (!bo.pixels && !bo.color.tiling)) continue;
+        if (!bo_accessible(bo, file)) return false;
         out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
         out.in_vram = bo.in_vram && dev->hw_present, out.vram = bo.vram_off, out.size = bo.size;
         out.width = bo.width, out.height = bo.height, out.pitch = bo.pitch, out.bpp = bo.bpp, out.flags = bo.flags;
-        out.tex_fmt = bo.tex_fmt, out.fmt = bo.fmt, out.tex = bo.tex;
+        out.tex_fmt = bo.tex_fmt, out.fmt = bo.fmt, out.tex = bo.tex, out.color = bo.color;
         return true;
     }
     return false;
@@ -525,6 +586,35 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out)
 namespace {
 
 bool g_hw3d_enabled = true;
+
+// Makes the display read a surface; false if it cannot
+bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
+    if (!s.color.tiling) return flippable(dev, s) && set_scanout(dev, static_cast<uint32_t>(s.vram_off), vsync);
+    if (!s.color.shows || s.width != dev->width || s.height < dev->height || !dev->color_show(dev, s.color, vsync)) return false;
+    g_scanout = static_cast<uint32_t>(s.vram_off), g_scanout_pitch = s.color.pitch;
+    return true;
+}
+
+// Flips to a surface if it may, or copies w x h pixels from (sx, sy) to (x, y) on the screen
+int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const SurfaceView& src, bool may_flip, bool vsync, uint32_t x,
+                uint32_t y, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    if (may_flip && show(dev, src, vsync)) return ++g_flips, note_shown(cctx, handle), 0;
+    if (src.pixels == dev->pixels) return 0;
+    ++g_copies;
+    gpusrv::BoView dv, sv;
+    if (!gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.file, dv) || !gpusrv::bo_view(dev, handle, cctx.file, sv)) return 0;
+    // The client flipped before: the screen goes back to the framebuffer, around a part with the image shown so far
+    const bool back = g_scanout && cctx.shown == g_active_crtc_handle;
+    const uint32_t cw = w < src.width ? w : src.width, ch = h < src.height ? h : src.height;
+    if (back && (x || y || cw < dev->width || ch < dev->height)) {
+        gpusrv::BoView shown;
+        if (!gpusrv::bo_view(dev, cctx.shown, cctx.file, shown)) return abi::kErrInval;
+        if (const int32_t r = gpusrv::blit_2d(dev, dv, shown, 0, 0, 0, 0, dev->width, dev->height)) return r;
+    }
+    const int32_t r = gpusrv::blit_2d(dev, dv, sv, x, y, sx, sy, w, h);
+    if (!r && back && set_scanout(dev, 0u, vsync)) note_shown(cctx, abi::kDrmHandleScanout);
+    return r;
+}
 
 void surf_clear_z16(fb::FbDev* dev, const SurfaceView& zbuf, uint16_t z16) {
     if (!zbuf.pixels || zbuf.bpp != 16u || zbuf.width == 0 || zbuf.height == 0) return;
@@ -701,23 +791,28 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
 // Bytes of a linear buffer; the GPU copies larger parts of video memory, whose CPU reads cross the bus one by one
 void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out) {
     constexpr uint32_t kRow = 16384, kMaxRows = 1024; // as a surface of 32-bit texels
-    uint64_t at = v.vram + off;
-    uint32_t done = 0;
-    while (v.in_vram && dev->hw_read_rect && !((at | reinterpret_cast<uintptr_t>(out)) & 3u) && n - done >= 4u) {
+    const uint64_t start = v.vram + off;
+    const bool gpu = v.in_vram && dev->hw_read_rect && !((start | reinterpret_cast<uintptr_t>(out)) & 3u);
+    for (uint32_t done = 0, part; done < n; done += part) {
+        const uint64_t at = start + done;
         const uint32_t x = static_cast<uint32_t>(at % kRow), left = n - done;
         const uint32_t h = x || left < kRow ? 1u : left / kRow < kMaxRows ? left / kRow : kMaxRows;
         const uint32_t w = h > 1u || left >= kRow - x ? kRow - x : left & ~3u;
         auto* d = reinterpret_cast<uint32_t*>(out + done);
-        if (!dev->hw_read_rect(dev, at - x, 0, kRow, x / 4u, 0, w / 4u, h, d)) break;
-        for (uint32_t i = 0; i < w / 4u * h; ++i) d[i] = abi::le32_to_cpu(d[i]);
-        at += uint64_t{w} * h, done += w * h;
+        if (gpu && w && dev->hw_read_rect(dev, at - x, 0, kRow, x / 4u, 0, w / 4u, h, d)) {
+            part = w * h;
+            for (uint32_t i = 0; i < part / 4u; ++i) d[i] = abi::le32_to_cpu(d[i]);
+            continue;
+        }
+        // drivers leave small parts to the CPU, like the rest of a row that the buffer starts in
+        if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        part = gpu && w ? w * h : left;
+        const volatile uint8_t* src = v.cpu + off + done;
+        uint32_t i = 0;
+        for (; i < part && ((reinterpret_cast<uintptr_t>(src + i) | reinterpret_cast<uintptr_t>(out + done + i)) & 3u); ++i) out[done + i] = src[i];
+        for (; part - i >= 4u; i += 4u) *reinterpret_cast<uint32_t*>(out + done + i) = *reinterpret_cast<const volatile uint32_t*>(src + i);
+        for (; i < part; ++i) out[done + i] = src[i];
     }
-    if (done == n) return;
-    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    const volatile uint8_t* src = v.cpu + off;
-    for (; done < n && ((reinterpret_cast<uintptr_t>(src + done) | reinterpret_cast<uintptr_t>(out + done)) & 3u); ++done) out[done] = src[done];
-    for (; n - done >= 4u; done += 4u) *reinterpret_cast<uint32_t*>(out + done) = *reinterpret_cast<const volatile uint32_t*>(src + done);
-    for (; done < n; ++done) out[done] = src[done];
 }
 
 uint32_t texel_from_argb(uint32_t px, uint8_t fmt) {
@@ -745,6 +840,39 @@ uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx) {
     const auto* b = reinterpret_cast<const volatile uint8_t*>(t.pixels) + off;
     return t.bpp == 16u ? texel_to_argb(reinterpret_cast<const volatile uint16_t*>(b)[idx], t.tex_fmt)
                         : abi::le32_to_cpu(reinterpret_cast<const volatile uint32_t*>(b)[idx]);
+}
+
+// Pixels of a colour buffer in the driver's layout: rows of its format padded to words, or a word for each
+bool color_read(fb::FbDev* dev, const gpusrv::BoView& v, const gpu::pipe::Rect& r, bool raw, uint32_t* out) {
+    gpusrv::ColorView from;
+    if (!from.open(dev, v.color, r, true)) return false;
+    SurfaceView t;
+    t.pixels = reinterpret_cast<volatile uint32_t*>(from.at()), t.bpp = v.bpp, t.tex_fmt = v.tex_fmt;
+    const uint32_t row = r.w * (v.bpp / 8u), pitch = (row + 3u) & ~3u;
+    if (raw)
+        gpu::sw2d::copy({reinterpret_cast<uint8_t*>(out), pitch, r.h, pitch, abi::Fmt2d::kA8}, 0, 0,
+                        {from.at(), row, r.h, from.pitch(), abi::Fmt2d::kA8}, 0, 0, row, r.h);
+    for (uint32_t y = 0; !raw && y < r.h; ++y)
+        for (uint32_t x = 0; x < r.w; ++x) *out++ = tex_read(t, y * from.pitch(), x);
+    return true;
+}
+
+// n bytes from off on of the rows that the screen would have, of a buffer in the driver's layout
+bool color_rows(fb::FbDev* dev, const GemBo& bo, size_t off, size_t n, char* out) {
+    const uint32_t y0 = static_cast<uint32_t>(off / dev->pitch), y1 = static_cast<uint32_t>((off + n - 1) / dev->pitch);
+    const uint32_t w = bo.width < dev->width ? bo.width : dev->width;
+    for (size_t i = 0; i < n; ++i) out[i] = 0;
+    if (y0 >= bo.height) return true;
+    const uint32_t h = (y1 < bo.height ? y1 + 1u : bo.height) - y0;
+    gpusrv::ColorView from;
+    if (!from.open(dev, bo.color, {0, y0, w, h}, true)) return false;
+    for (uint32_t y = 0; y < h; ++y) {
+        const size_t at = size_t{y0 + y} * dev->pitch, end = at + size_t{w} * (bo.bpp / 8u);
+        const size_t a = at > off ? at : off, b = end < off + n ? end : off + n;
+        const volatile uint8_t* row = from.at() + size_t{y} * from.pitch();
+        for (size_t i = a; i < b; ++i) out[i - off] = static_cast<char>(row[i - at]);
+    }
+    return true;
 }
 
 // ARGB texel as a fixed-function texture of a GL base format stores it (kTexCopyBase*); alpha textures keep white.
@@ -797,18 +925,19 @@ constexpr uint32_t kCsVerts = 4096u; // vertices the server transforms before ot
 
 gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 
-// Runs the commands from off on, resume: after finishing the draw the last call left with kPipeMore.
+// Runs the commands from off on, resume: after finishing the one the last call left with kPipeMore.
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
+    if (process_refused(cctx.client_pid)) return abi::kErrReset;
     uint32_t slice = kCsVerts;
     struct HwFlushGuard {
         fb::FbDev* d;
         ~HwFlushGuard() { if (d && d->hw_flush) d->hw_flush(d); }
     } flush_guard{dev};
     if (gpusrv::pipe_is_fixed(cctx.pipe)) {
-        g_last_3d_pid = 0u; // the registers are no client's of the old commands
-    } else if (cctx.client_pid != g_last_3d_pid) {
+        g_last_3d_file = {}; // the registers are no client's of the old commands
+    } else if (!(cctx.file == g_last_3d_file)) {
         push_hw_3d_state_screen(dev, cctx);
         if (dev->hw_set_alpha_func) {
             dev->hw_set_alpha_func(dev, cctx.alpha_func, cctx.alpha_ref);
@@ -828,10 +957,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             dev->hw_bind_shader(dev, 0u, cctx.bound_shader[0]);
             dev->hw_bind_shader(dev, 1u, cctx.bound_shader[1]);
         }
-        g_last_3d_pid = cctx.client_pid;
+        g_last_3d_file = cctx.file;
     }
     if (resume)
-        if (const int32_t r = gpusrv::pipe_resume(dev, *cctx.pipe, cctx.client_pid, slice)) return r;
+        if (const int32_t r = gpusrv::pipe_resume(dev, *cctx.pipe, cctx.file, slice)) return r;
     while (off + 4u <= cs_bytes) {
         const uint32_t hdr = abi::rd_le32(cs + off);
         const abi::GpuCmdOp op = abi::gpu_cmd_op(hdr);
@@ -856,45 +985,37 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             // No-op
         } else if (gpusrv::is_pipe_op(op)) {
             if (!cctx.pipe && !(cctx.pipe = gpusrv::pipe_client_create(&cctx.losses))) return abi::kErrNoMem;
-            if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.client_pid, cmd, words, &slice, payload)) {
+            if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.file, cmd, words, &slice, payload)) {
                 off += size_t{words} * 4u;
                 return r;
             }
         } else if (gpusrv::is_2d_op(op)) {
-            if (const int32_t r = gpusrv::exec_2d(dev, cctx.client_pid, cmd, words)) return r;
+            if (const int32_t r = gpusrv::exec_2d(dev, cctx.file, cmd, words)) return r;
         } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
             SurfaceView dst{}, src{};
             bool perm_denied = false;
-            if (!resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid, cctx.client_uid, &perm_denied)) {
+            if (!resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.file, &perm_denied)) {
                 if (perm_denied) return abi::kErrPerm;
-            } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
+            } else if (resolve_surface(dev, arg(1), &src, cctx.file, &perm_denied, true)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
-                    ++g_flips;
-                    note_shown(cctx, arg(1));
-                } else if (src.pixels != dst.pixels) {
-                    ++g_copies;
-                    const uint32_t w = arg(4) ? arg(4) : src.width;
-                    const uint32_t h = arg(5) ? arg(5) : src.height;
-                    gpusrv::BoView dv, sv;
-                    if (gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.client_pid, dv) &&
-                        gpusrv::bo_view(dev, arg(1), cctx.client_pid, sv))
-                        gpusrv::blit_2d(dev, dv, sv, arg(2), arg(3), arg(2), arg(3), w, h);
-                }
+                const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
+                // around a smaller rectangle the screen stays as it is
+                const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
+                if (const int32_t r = present(dev, cctx, arg(1), src, whole, vsync, arg(2), arg(3), arg(2), arg(3), w, h)) return r;
             } else if (perm_denied) {
                 return abi::kErrPerm;
             }
         } else if (op == abi::GpuCmdOp::k3dClear && words >= 3u) {
             gpusrv::BoView dst;
-            if (gpusrv::bo_view(dev, arg(1), cctx.client_pid, dst)) {
-                gpusrv::fill_2d(dev, dst, 0u, 0u, dst.width, dst.height, arg(2));
+            if (gpusrv::bo_view(dev, arg(1), cctx.file, dst)) {
+                if (const int32_t r = gpusrv::clear_2d(dev, dst, arg(2))) return r;
             }
         } else if (op == abi::GpuCmdOp::k3dSetState && words >= 3u) {
             cctx.zbuf_handle = arg(1);
             cctx.state_flags = arg(2);
             if (cctx.zbuf_handle != 0u) {
                 SurfaceView zb{};
-                if (resolve_surface(dev, cctx.zbuf_handle, &zb, cctx.client_pid, cctx.client_uid)) {
+                if (resolve_surface(dev, cctx.zbuf_handle, &zb, cctx.file)) {
                     cctx.z_is_24s8 = (zb.bpp == 32u);
                     if (dev->hw_set_z_format) {
                         dev->hw_set_z_format(dev, cctx.z_is_24s8);
@@ -926,14 +1047,14 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             }
         } else if (op == abi::GpuCmdOp::k3dClearDepth && words >= 3u) {
             SurfaceView zbuf{};
-            if (resolve_surface(dev, arg(1), &zbuf, cctx.client_pid, cctx.client_uid)) {
+            if (resolve_surface(dev, arg(1), &zbuf, cctx.file)) {
                 surf_clear_z16(dev, zbuf, static_cast<uint16_t>(arg(2) & 0xFFFFu));
             }
         } else if (op == abi::GpuCmdOp::k3dDrawTris && words >= 3u) {
             SurfaceView dst{};
             const uint32_t tri_cnt = arg(2);
             if (static_cast<uint64_t>(tri_cnt) * 9u <= static_cast<uint64_t>(words - 3u)) {
-                if (!resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) ||
+                if (!resolve_surface(dev, arg(1), &dst, cctx.file) ||
                     dst.bpp != 32u || !valid_surface_bounds(dev, dst)) {
                     return abi::kErrInval;
                 }
@@ -955,11 +1076,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                cctx.zbuf_handle != 0u;
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 12u <= static_cast<uint64_t>(words - 3u)) {
-                if (!resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) ||
+                if (!resolve_surface(dev, arg(1), &dst, cctx.file) ||
                     dst.bpp != 32u || !valid_surface_bounds(dev, dst)) {
                     return abi::kErrInval;
                 }
-                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid, cctx.client_uid) ||
+                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.file) ||
                               !valid_zbuf_for_dst(dev, dst, zbuf))) {
                     return abi::kErrInval;
                 }
@@ -978,7 +1099,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView tex{};
             const uint32_t x = arg(2), y = arg(3), w = arg(4), h = arg(5);
             if (w > 0 && h > 0 && static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= static_cast<uint64_t>(words - 6u) &&
-                resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) && tex.pixels && tex.bpp == 32u &&
+                resolve_surface(dev, arg(1), &tex, cctx.file) && tex.pixels && tex.bpp == 32u &&
                 x <= tex.width && w <= tex.width - x && y <= tex.height && h <= tex.height - y) {
                 if (tex.is_vram && dev->hw_upload_tex) {
                     uint32_t tmp[512];
@@ -1018,9 +1139,9 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView dst{}, tex{};
             const uint32_t tri_cnt = arg(3);
             if (static_cast<uint64_t>(tri_cnt) * 18u <= static_cast<uint64_t>(words - 4u)) {
-                if (!resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) ||
+                if (!resolve_surface(dev, arg(1), &dst, cctx.file) ||
                     dst.bpp != 32u || !valid_surface_bounds(dev, dst) ||
-                    !resolve_surface(dev, arg(2), &tex, cctx.client_pid, cctx.client_uid) ||
+                    !resolve_surface(dev, arg(2), &tex, cctx.file) ||
                     !valid_surface_bounds(dev, tex)) {
                     return abi::kErrInval;
                 }
@@ -1045,13 +1166,13 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                cctx.zbuf_handle != 0u;
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 21u <= static_cast<uint64_t>(words - 4u)) {
-                if (!resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) ||
+                if (!resolve_surface(dev, arg(1), &dst, cctx.file) ||
                     dst.bpp != 32u || !valid_surface_bounds(dev, dst) ||
-                    !resolve_surface(dev, arg(2), &tex, cctx.client_pid, cctx.client_uid) ||
+                    !resolve_surface(dev, arg(2), &tex, cctx.file) ||
                     !valid_surface_bounds(dev, tex)) {
                     return abi::kErrInval;
                 }
-                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid, cctx.client_uid) ||
+                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.file) ||
                               !valid_zbuf_for_dst(dev, dst, zbuf))) {
                     return abi::kErrInval;
                 }
@@ -1088,15 +1209,15 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                cctx.zbuf_handle != 0u;
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 27u <= static_cast<uint64_t>(words - 6u)) {
-                if (!resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) ||
+                if (!resolve_surface(dev, arg(1), &dst, cctx.file) ||
                     dst.bpp != 32u || !valid_surface_bounds(dev, dst) ||
-                    !resolve_surface(dev, arg(2), &tex0, cctx.client_pid, cctx.client_uid) ||
+                    !resolve_surface(dev, arg(2), &tex0, cctx.file) ||
                     !valid_surface_bounds(dev, tex0) ||
-                    !resolve_surface(dev, arg(3), &tex1, cctx.client_pid, cctx.client_uid) ||
+                    !resolve_surface(dev, arg(3), &tex1, cctx.file) ||
                     !valid_surface_bounds(dev, tex1)) {
                     return abi::kErrInval;
                 }
-                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid, cctx.client_uid) ||
+                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.file) ||
                               !valid_zbuf_for_dst(dev, dst, zbuf))) {
                     return abi::kErrInval;
                 }
@@ -1140,13 +1261,13 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                cctx.zbuf_handle != 0u;
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 24u <= static_cast<uint64_t>(words - 4u)) {
-                if (!resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) ||
+                if (!resolve_surface(dev, arg(1), &dst, cctx.file) ||
                     dst.bpp != 32u || !valid_surface_bounds(dev, dst) ||
-                    !resolve_surface(dev, arg(2), &tex, cctx.client_pid, cctx.client_uid) ||
+                    !resolve_surface(dev, arg(2), &tex, cctx.file) ||
                     !valid_surface_bounds(dev, tex)) {
                     return abi::kErrInval;
                 }
-                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid, cctx.client_uid) ||
+                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.file) ||
                               !valid_zbuf_for_dst(dev, dst, zbuf))) {
                     return abi::kErrInval;
                 }
@@ -1189,15 +1310,15 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                cctx.zbuf_handle != 0u;
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 30u <= static_cast<uint64_t>(words - 6u)) {
-                if (!resolve_surface(dev, arg(1), &dst, cctx.client_pid, cctx.client_uid) ||
+                if (!resolve_surface(dev, arg(1), &dst, cctx.file) ||
                     dst.bpp != 32u || !valid_surface_bounds(dev, dst) ||
-                    !resolve_surface(dev, arg(2), &tex0, cctx.client_pid, cctx.client_uid) ||
+                    !resolve_surface(dev, arg(2), &tex0, cctx.file) ||
                     !valid_surface_bounds(dev, tex0) ||
-                    !resolve_surface(dev, arg(3), &tex1, cctx.client_pid, cctx.client_uid) ||
+                    !resolve_surface(dev, arg(3), &tex1, cctx.file) ||
                     !valid_surface_bounds(dev, tex1)) {
                     return abi::kErrInval;
                 }
-                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid, cctx.client_uid) ||
+                if (req_z && (!resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.file) ||
                               !valid_zbuf_for_dst(dev, dst, zbuf))) {
                     return abi::kErrInval;
                 }
@@ -1258,8 +1379,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const bool flip = (arg(10) & abi::kTexCopyFlipY) != 0u;
             const uint32_t base = (arg(10) & abi::kTexCopyBaseMask) >> abi::kTexCopyBaseShift;
             uint32_t to, lw, lh, tp;
-            if (!resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) ||
-                !resolve_surface(dev, arg(5), &src, cctx.client_pid, cctx.client_uid) ||
+            if (!resolve_surface(dev, arg(1), &tex, cctx.file) ||
+                !resolve_surface(dev, arg(5), &src, cctx.file) ||
                 !valid_surface_bounds(dev, tex) || !valid_surface_bounds(dev, src) || src.bpp != 32u ||
                 (tex.bpp != 16u && tex.bpp != 32u) || !tex_level(tex, lvl, to, lw, lh, tp) || !w || !h ||
                 dx > lw || w > lw - dx || dy > lh || h > lh - dy || sx > src.width || w > src.width - sx ||
@@ -1279,7 +1400,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             }
         } else if (op == abi::GpuCmdOp::kTexGenMips && words >= 2u) {
             SurfaceView tex{};
-            if (!resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) || !valid_surface_bounds(dev, tex) ||
+            if (!resolve_surface(dev, arg(1), &tex, cctx.file) || !valid_surface_bounds(dev, tex) ||
                 (tex.bpp != 16u && tex.bpp != 32u)) {
                 return abi::kErrInval;
             }
@@ -1291,7 +1412,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
             const uint64_t need_words = (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) + 1u) / 2u;
             if (w > 0u && h > 0u && need_words <= static_cast<uint64_t>(words - 7u) &&
-                resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) && tex.bpp == 16u) {
+                resolve_surface(dev, arg(1), &tex, cctx.file) && tex.bpp == 16u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
                 const uint32_t lstride = (lvl == 0u) ? tex.stride : lw;
@@ -1320,7 +1441,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
             if (w > 0u && h > 0u &&
                 static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= static_cast<uint64_t>(words - 7u) &&
-                resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) && tex.bpp == 32u) {
+                resolve_surface(dev, arg(1), &tex, cctx.file) && tex.bpp == 32u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
                 const uint32_t lstride = (lvl == 0u) ? tex.stride : lw;
@@ -1379,7 +1500,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView zbuf{};
             const uint32_t z24_s8 = arg(2);
             const uint32_t cmask  = arg(3);
-            if (resolve_surface(dev, arg(1), &zbuf, cctx.client_pid, cctx.client_uid) && zbuf.bpp == 32u) {
+            if (resolve_surface(dev, arg(1), &zbuf, cctx.file) && zbuf.bpp == 32u) {
                 if (!(g_hw3d_enabled && zbuf.is_vram && dev->hw_clear_z24s8 &&
                       dev->hw_clear_z24s8(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z24_s8, cmask))) {
                     const uint32_t wmask = ((cmask & 1u) ? 0x00FFFFFFu : 0u) | ((cmask & 2u) ? 0xFF000000u : 0u);
@@ -1402,7 +1523,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 } // namespace
 
-static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys) {
+static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared) {
+    if (shared) return g_shared.release(*g_ring, dev, shared);
     if (!sys) return g_vram_heap.release(off, bytes);
     if (dev->hw_sys_give) dev->hw_sys_give(dev, off);
 }
@@ -1417,8 +1539,9 @@ static void vram_reap(fb::FbDev* dev, bool all) {
         const Retiring r = g_retiring[n];
         if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) break;
         if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
-        gpu_release(dev, r.alloc, r.alloc_sz, r.sys);
+        gpu_release(dev, r.alloc, r.alloc_sz, r.sys, r.shared);
     }
+    g_shared.reap(*g_ring, dev);
     if (!n) return;
     for (size_t i = n; i < g_retiring.size(); ++i) g_retiring[i - n] = g_retiring[i];
     while (n--) g_retiring.pop();
@@ -1453,19 +1576,26 @@ void gpusrv::vram_free(uint64_t off, uint64_t bytes) { g_vram_heap.release(off, 
 
 namespace {
 
-// The pool grows by committed mappings: a BO the free memory cannot back fails here (GL_OUT_OF_MEMORY) instead of
-// a demand fault killing gpu-srv later. Steps stay small so free memory is not tied up ahead of use.
+// Committed mappings: a BO the free memory cannot back fails here (GL_OUT_OF_MEMORY) instead of a demand fault
+// killing gpu-srv later. Large BOs have their own, so their memory goes back; small ones share pools.
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
-    va = g_slab_heap.alloc(bytes);
+    const bool own = bytes >= kPoolMinBytes;
+    va = own ? 0 : g_slab_heap.alloc(bytes);
     if (va) return true;
-    const uint64_t step = bytes < kPoolMinBytes ? kPoolMinBytes : bytes;
-    uint64_t sva = 0;
-    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(step), abi::kProtRead | abi::kProtWrite, 202);
-    mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
-    if (usr::ring_call(ring, mp) != 0 || !sva) return false;
-    g_slab_heap.release(sva, step);
+    const uint64_t step = own ? bytes : kPoolMinBytes;
+    if (step > ~uint32_t{0}) return false;
+    void* p = usr::map_pages(ring, static_cast<size_t>(step));
+    if (!p) return false;
+    va = reinterpret_cast<uintptr_t>(p);
+    if (own) return true;
+    g_slab_heap.release(va, step);
     va = g_slab_heap.alloc(bytes);
     return va != 0;
+}
+
+void slab_free(abi::IoRing& ring, uint64_t va, uint64_t bytes) {
+    if (bytes < kPoolMinBytes) return g_slab_heap.release(va, bytes);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, static_cast<uint32_t>(bytes), 0, 202));
 }
 
 // Typed pipe texture: validates dimensions and computes the size in the driver's layout.
@@ -1475,9 +1605,9 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     t.fmt = static_cast<abi::PipeFmt>(req.fmt);
     t.target = static_cast<PipeTexTarget>(req.target);
     t.width = req.width, t.height = req.height ? req.height : 1, t.depth = req.depth ? req.depth : 1;
-    t.levels = req.levels ? req.levels : 1, t.samples = req.pitch ? req.pitch : 1;
-    if (!gpu::pipe::fmt_is_texture(t.fmt) || t.target > PipeTexTarget::kRect || !t.width || t.width > 16384 ||
-        t.height > 16384 || t.depth > 2048)
+    t.levels = req.levels ? req.levels : 1, t.samples = req.pitch ? req.pitch : 1, t.use = req.x;
+    if (!gpu::pipe::fmt_is_texture(t.fmt) || (t.use & ~abi::kTexUseAll) || t.target > PipeTexTarget::kRect || !t.width ||
+        t.width > 16384 || t.height > 16384 || t.depth > 2048)
         return false;
     uint32_t max_levels = 1;
     for (uint32_t m = t.width | t.height | (t.target == PipeTexTarget::k3D ? t.depth : 0); m > 1; m >>= 1) ++max_levels;
@@ -1498,12 +1628,13 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
             return false;
     }
     const bool fixed = gpusrv::pipe_is_fixed(pc);
-    bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
+    const bool tile = g_tile_tex || !dev->linear_tex || t.samples > 1;
+    bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size && tile ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
     if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw))) return false;
     if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples);
     // Single-level single-sample 2D depth in the driver's depth/stencil layout
-    if (!t.driver_layout && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
+    if (!t.driver_layout && tile && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
         (t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::kRect)) {
         const uint64_t zb = gpusrv::zs_layout_bytes(dev, t.fmt, t.width, t.height,
                                                     t.width * gpu::pipe::fmt_info(t.fmt).bytes);
@@ -1536,6 +1667,9 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const bool host_2d = is_2d && dev->pipe_2d_host;
     if (is_2d) req.flags &= abi::kGemFlag2d | abi::kGemFlagShm | (host_2d ? 0u : abi::kGemFlagVram);
     const bool pipe_bo = (req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture)) != 0u;
+    const bool shared = (req.flags & abi::kGemFlagBuffer) && (req.flags & abi::kGemFlagShm) && !(req.flags & abi::kGemFlagTexture) &&
+                        gpusrv::SharedBufs::offered(dev);
+    if (pipe_bo && !shared) req.flags &= ~abi::kGemFlagShm;
     uint32_t w = req.width ? req.width : dev->width, h = req.height ? req.height : dev->height;
     uint32_t bpp = 32, pitch = 0;
     uint64_t bytes = 0;
@@ -1544,6 +1678,11 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     gpu::pipe::Texture tex;
     resp.status = abi::kErrInval;
+    // Uses hint the layout of textures and of the colour and depth buffers clients draw to and flip
+    const bool hinted = (req.flags & abi::kGemFlagTexture) ||
+                        ((req.flags & (abi::kGemFlagVram | abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) && !pipe_bo &&
+                         !is_2d);
+    if (hinted && (req.x & ~abi::kTexUseAll)) return;
     if (req.flags & abi::kGemFlagBuffer) {
         bytes = req.width, w = req.width, h = 1, bpp = 8, pitch = req.width;
         if (!bytes || bytes > kMaxBoBytes) return;
@@ -1598,6 +1737,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             fmt = bpp == 32u ? ((req.flags & abi::kGemFlagScanout) ? abi::Fmt2d::kXrgb8888 : abi::Fmt2d::kArgb8888)
                 : tex_fmt == 2u ? abi::Fmt2d::kArgb4444 : tex_fmt == 3u ? abi::Fmt2d::kArgb1555 : abi::Fmt2d::kRgb565;
     }
+    fb::ColorSurf color;
     size_t slot = g_gem_bos.size();
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
         if (!g_gem_bos[i].used) { slot = i; break; }
@@ -1605,16 +1745,25 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     if (slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) return;
 
     GemBo bo{};
-    bo.used = true, bo.owner_pid = cctx.client_pid, bo.flags = req.flags;
+    bo.used = true, bo.owner = cctx.file, bo.flags = req.flags;
     bo.width = w, bo.height = h, bo.pitch = pitch, bo.bpp = bpp, bo.size = static_cast<uint32_t>(bytes);
-    bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex;
+    bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex, bo.use = hinted ? req.x : 0u;
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Fixed-function cards sample their own VRAM, the server reads vertices and indices.
     const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe), fixed_buf = fixed && (req.flags & abi::kGemFlagBuffer);
     const BoHome home = fixed_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed, host_2d);
     const bool want_vram = home == BoHome::kVram;
-    if (home != BoHome::kShm) {
+    if (shared) {
+        gpusrv::SharedBuf s;
+        vram_reap(dev, false);
+        int32_t r = g_shared.create(ring, dev, cctx.client_pid, bytes, s);
+        if (r == abi::kErrNoMem && g_retiring.size()) vram_reap(dev, true), r = g_shared.create(ring, dev, cctx.client_pid, bytes, s);
+        if (r) return void(resp.status = r);
+        bo.shared = true, bo.shm_id = s.shm_id, bo.alloc = bo.vram_off = s.off, bo.alloc_sz = s.bytes;
+        bo.in_vram = bo.sys = s.off != 0;
+        bo.pixels = reinterpret_cast<volatile uint32_t*>(s.cpu);
+    } else if (home != BoHome::kShm) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
@@ -1622,6 +1771,12 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         if ((req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
+        } else if (want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1 && color_layout(dev, fmt, w, h, req.x, color) &&
+                   gpusrv::vram_alloc(dev, (color.bytes + 4095u) & ~uint64_t{4095}, off,
+                                      color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u)) {
+            bo.in_vram = true, bo.alloc = bo.vram_off = color.vram_off = off, bo.alloc_sz = (color.bytes + 4095u) & ~uint64_t{4095};
+            bo.color = color, bo.pitch = color.pitch, bo.size = static_cast<uint32_t>(color.bytes);
+            gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && gpusrv::vram_alloc(dev, aligned, off, flippable ? dev->scanout_align : 4096u)) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
@@ -1639,13 +1794,14 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.flags &= ~abi::kGemFlagVram;
             bo.alloc = va, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
-            for (uint64_t i = 0; i < aligned / 4; ++i) bo.pixels[i] = 0;
+            if (aligned < kPoolMinBytes) // new mappings are zero
+                for (uint64_t i = 0; i < aligned / 4; ++i) bo.pixels[i] = 0;
         } else {
             static bool warned = false;
             if (!warned) warned = true, warn_bo_alloc(ring, "BO allocation failed:", aligned);
             return;
         }
-        if (bo.in_vram && !bo.sys) {
+        if (bo.in_vram && !bo.sys && !bo.color.tiling) {
             bo.pixels = dev->pixels + bo.vram_off / 4u;
         }
     } else {
@@ -1668,21 +1824,21 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram && !bo.sys ? static_cast<uint32_t>(bo.vram_off) : 0u;
 }
 
-int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t handle) {
+int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle) {
     for (size_t i = 0; i < g_gem_bos.size(); ++i) {
         GemBo& bo = g_gem_bos[i];
         if (!bo.used || bo.handle != handle) continue;
-        if (!bo_accessible(bo, pid)) return abi::kErrPerm;
+        if (!bo_accessible(bo, file)) return abi::kErrPerm;
         if (g_active_crtc_handle == handle) {
             g_active_crtc_handle = abi::kDrmHandleScanout;
-            if (DrmClientCtx* c = find_drm_client(pid)) c->shown = abi::kDrmHandleScanout;
+            if (DrmClientCtx* c = find_drm_file(file)) c->shown = abi::kDrmHandleScanout;
             if (bo.in_vram) (void)set_scanout(dev, 0u, false);
         }
         // The GPU may still read or write the range; it is reused only once idle.
         const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
         bool deferred = false;
         if (bo.in_vram && bo.alloc_sz && dev->hw_fence && dev->hw_fence_passed)
-            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys});
+            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys, bo.shared ? bo.shm_id : 0u});
         if (!deferred && bo.in_vram && dev->hw_vram_retire) {
             dev->hw_vram_retire(dev, bo.vram_off, vbytes);
         } else if (!deferred && bo.in_vram) {
@@ -1693,8 +1849,8 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
         if (bo.alloc_sz && !deferred) {
-            if (bo.in_vram) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys);
-            else g_slab_heap.release(bo.alloc, bo.alloc_sz);
+            if (bo.in_vram || bo.shared) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys, bo.shared ? bo.shm_id : 0u);
+            else slab_free(ring, bo.alloc, bo.alloc_sz);
         }
         bo_account(bo, false);
         bo = GemBo{};
@@ -1706,36 +1862,51 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
 // The client that showed a surface last has gone: back to what the one before it showed.
 void show_previous(fb::FbDev* dev) {
     const DrmClientCtx* last = nullptr;
-    for (const DrmClientCtx& c : g_drm_clients)
-        if (c.used && c.shown_turn != 0u && (!last || c.shown_turn > last->shown_turn)) last = &c;
+    for (const DrmClientCtx* c : g_drm_clients)
+        if (c->shown_turn != 0u && (!last || c->shown_turn > last->shown_turn)) last = c;
     SurfaceView s{};
-    if (!last || !resolve_surface(dev, last->shown, &s, last->client_pid, last->client_uid)) return;
+    if (!last || !resolve_surface(dev, last->shown, &s, last->file, nullptr, true)) return;
     g_shown_turn = last->shown_turn;
-    if (s.is_vram && set_scanout(dev, s.vram_off, false)) g_active_crtc_handle = last->shown;
+    if (s.color.tiling ? show(dev, s, false) : s.is_vram && set_scanout(dev, s.vram_off, false)) g_active_crtc_handle = last->shown;
 }
 
-void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
-    if (pid == 0u) return;
-    bool shows = false;
-    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
-        if (g_gem_bos[i].used && g_gem_bos[i].owner_pid == pid) {
-            gem_close(ring, dev, pid, g_gem_bos[i].handle);
-        }
+bool process_lives(abi::IoRing& ring, uint32_t pid) {
+    char path[32] = "/proc/";
+    size_t n = usr::append_uint(path, 6, pid);
+    for (const char* c = "/status"; *c; ++c) path[n++] = *c;
+    const int32_t fd = usr::p9_open(ring, path, 0);
+    if (fd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 109));
+    return fd >= 0;
+}
+
+// The last descriptor of a file went, maybe in another process than the opener
+void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
+    size_t at = 0;
+    while (at < g_drm_clients.size() && !(g_drm_clients[at]->file == file)) ++at;
+    if (at == g_drm_clients.size()) return;
+    DrmClientCtx* c = g_drm_clients[at];
+    for (size_t i = 0; i < g_gem_bos.size(); ++i)
+        if (g_gem_bos[i].used && g_gem_bos[i].owner == file) gem_close(ring, dev, file, g_gem_bos[i].handle);
+    if (c->pipe) gpusrv::pipe_client_destroy(dev, c->pipe);
+    if (g_last_3d_file == file) {
+        if (dev && dev->hw_bind_shader) dev->hw_bind_shader(dev, 0u, 0u), dev->hw_bind_shader(dev, 1u, 0u);
+        g_last_3d_file = {};
     }
-    if (DrmClientCtx* c = find_drm_client(pid)) {
-        if (c->pipe) gpusrv::pipe_client_destroy(dev, c->pipe);
-        if (g_last_3d_pid == pid && dev && dev->hw_bind_shader) {
-            dev->hw_bind_shader(dev, 0u, 0u);
-            dev->hw_bind_shader(dev, 1u, 0u);
-        }
-        shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
-        g_work.forget(c->losses);
-        *c = DrmClientCtx{};
-    }
+    const bool shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
+    g_work.forget(c->losses);
+    const uint32_t pid = c->client_pid;
+    if (c->losses.guilty) // the process keeps them for its other and later files
+        g_offenders.keep(pid, g_offenders.guilty(pid) + c->losses.guilty, [&](uint32_t p) { return process_lives(ring, p); });
+    g_drm_clients[at] = g_drm_clients.back(), g_drm_clients.pop();
     if (shows) show_previous(dev);
-    if (g_drm_master_pid == pid) g_drm_master_pid = 0u;
-    if (g_last_3d_pid == pid) g_last_3d_pid = 0u;
-    release_client_shms(ring, pid);
+    // what a process has as a DRM client goes with its last file
+    if (!has_drm_file(pid)) {
+        if (g_drm_master_pid == pid) g_drm_master_pid = 0u;
+        release_client_shms(ring, pid);
+    }
+    for (uint32_t u : c->users)
+        if (!has_drm_file(u)) release_client_shms(ring, u);
+    usr::destroy(c);
 }
 
 void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const char* buf, size_t len) {
@@ -1765,7 +1936,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->hw_tex_any  ? abi::kDrmCapTexAny  : 0u) |
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
                 (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u) | abi::kDrmCapComposite |
-                (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u);
+                (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
+                (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u) |
+                (has_color_layout(dev) && g_tile_scanout ? abi::kDrmCapTileScanout : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
@@ -1775,11 +1948,12 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         resp.status = 0;
         resp.handle = g_active_crtc_handle;
         resp.size = static_cast<uint32_t>(vram_total(dev));
+        resp.vram_off = static_cast<uint32_t>(gpusrv::SharedBufs::client_limit(dev) >> 20);
         resp.fence_seq = g_drm_fence_seq;
     } else if (op == abi::DrmOp::kGemCreate) {
         gem_create(ring, dev, cctx, req, resp);
     } else if (op == abi::DrmOp::kGemClose) {
-        resp.status = gem_close(ring, dev, cctx.client_pid, req.handle);
+        resp.status = gem_close(ring, dev, cctx.file, req.handle);
     } else if (op == abi::DrmOp::kModeSetCrtc) {
         if (!can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             resp.status = abi::kErrPerm;
@@ -1800,11 +1974,15 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         }
         SurfaceView s{};
         bool perm_denied = false;
-        if (resolve_surface(dev, req.handle, &s, cctx.client_pid, cctx.client_uid, &perm_denied)) {
-            note_shown(cctx, req.handle);
-            if (s.is_vram) (void)set_scanout(dev, s.vram_off, false);
-            ++g_drm_fence_seq;
+        if (resolve_surface(dev, req.handle, &s, cctx.file, &perm_denied, true)) {
             resp.status = 0;
+            if (s.color.tiling) {
+                resp.status = present(dev, cctx, req.handle, s, true, false, 0, 0, 0, 0, s.width, s.height);
+            } else {
+                note_shown(cctx, req.handle);
+                if (s.is_vram) (void)set_scanout(dev, s.vram_off, false);
+            }
+            ++g_drm_fence_seq;
             resp.handle = g_active_crtc_handle;
             resp.fence_seq = g_drm_fence_seq;
         } else {
@@ -1813,23 +1991,11 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kPageFlip) {
         SurfaceView dst{}, src{};
         bool perm_denied = false;
-        if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid, cctx.client_uid, &perm_denied) &&
-            resolve_surface(dev, req.handle, &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
-            const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
-            if (flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
-                ++g_flips;
-                note_shown(cctx, req.handle);
-            } else if (src.pixels != dst.pixels) {
-                ++g_copies;
-                const uint32_t w = req.width ? req.width : src.width;
-                const uint32_t h = req.height ? req.height : src.height;
-                gpusrv::BoView dv, sv;
-                if (gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.client_pid, dv) &&
-                    gpusrv::bo_view(dev, req.handle, cctx.client_pid, sv))
-                    gpusrv::blit_2d(dev, dv, sv, req.x, req.y, 0, 0, w, h);
-            }
+        if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.file, &perm_denied) &&
+            resolve_surface(dev, req.handle, &src, cctx.file, &perm_denied, true)) {
+            resp.status = present(dev, cctx, req.handle, src, true, (req.flags & abi::kPageFlipFlagVsync) != 0u, req.x, req.y, 0, 0,
+                                  req.width ? req.width : src.width, req.height ? req.height : src.height);
             ++g_drm_fence_seq;
-            resp.status = 0;
             resp.handle = req.handle;
             resp.fence_seq = g_drm_fence_seq;
         } else {
@@ -1901,7 +2067,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kResetStatus) {
         if (uint8_t* out = client_data(ring, cctx, req, sizeof(abi::DrmResetStatus), resp.status)) {
             const gpusrv::Losses& l = cctx.losses;
-            const uint32_t w[] = {sizeof(abi::DrmResetStatus), l.guilty, l.innocent, l.unknown, l.down ? abi::kResetGpuDown : 0u, 0u};
+            const bool down = l.down || process_refused(cctx.client_pid);
+            const uint32_t w[] = {sizeof(abi::DrmResetStatus), l.guilty, l.innocent, l.unknown, down ? abi::kResetGpuDown : 0u, 0u};
             static_assert(sizeof(w) == sizeof(abi::DrmResetStatus));
             for (size_t i = 0; i < sizeof(w) / 4; ++i) abi::wr_le32(out + i * 4, w[i]);
             resp.size = sizeof(w);
@@ -1920,7 +2087,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kBufRead) {
         gpusrv::BoView v;
         uint8_t* out = client_data(ring, cctx, req, req.width, resp.status);
-        if (out && (!gpusrv::bo_view(dev, req.handle, cctx.client_pid, v) || req.x > v.size || req.width > v.size - req.x)) {
+        if (out && (!gpusrv::bo_view(dev, req.handle, cctx.file, v) || v.tiled() || req.x > v.size || req.width > v.size - req.x)) {
             resp.status = abi::kErrInval;
         } else if (out) {
             buf_read(dev, v, req.x, req.width, out);
@@ -1929,14 +2096,14 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kReadPixels) {
         const uint32_t target_h = (req.handle != 0u) ? req.handle : g_active_crtc_handle;
         // Who may use the screen reads what it shows, also the surface of another client.
-        uint32_t reader = cctx.client_pid;
+        gpusrv::FileId reader = cctx.file;
         if (req.handle == 0u && can_access_scanout(cctx.client_pid, cctx.client_uid))
-            for (const GemBo& bo : g_gem_bos) if (bo.used && bo.handle == target_h) reader = bo.owner_pid;
+            for (const GemBo& bo : g_gem_bos) if (bo.used && bo.handle == target_h) reader = bo.owner;
         SurfaceView s{};
         bool perm_denied = false;
         uint64_t avail = 0;
         uint8_t* data = client_data(ring, cctx, req, 0, resp.status, &avail);
-        if (data && !resolve_surface(dev, target_h, &s, reader, cctx.client_uid, &perm_denied)) {
+        if (data && !resolve_surface(dev, target_h, &s, reader, &perm_denied, true)) {
             resp.status = perm_denied ? abi::kErrPerm : abi::kErrInval;
         } else if (data) {
             uint32_t loff = 0, lw = s.width, lh = s.height, lp = s.stride;
@@ -1945,7 +2112,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool viewed = gpusrv::bo_view(dev, target_h, reader, v);
             if (req.handle == 0u && v.fmt == abi::Fmt2d::kNative && v.bpp == 32u) v.fmt = abi::Fmt2d::kXrgb8888;
             const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative && (raw || (v.flags & abi::kGemFlag2d) != 0u);
-            const bool driver_zs = viewed && gpusrv::bo_driver_zs(dev, v, cctx.pipe); // only the driver can read it
+            const bool placed = viewed && dev->pipe_tex_read && gpusrv::bo_driver_layout(dev, v, cctx.pipe);
+            if (placed && v.tex.levels > 1u) s.mip_levels = static_cast<uint8_t>(v.tex.levels); // only the size of a level matters
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
                                       : !raw && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
             const uint32_t words = !as_2d && s.bpp > 32u ? s.bpp / 32u : 1u; // of a texel in the client's buffer
@@ -1959,17 +2127,23 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 const uint64_t need64 = raw ? ((raw_row + 3u) & ~uint64_t{3}) * rh : uint64_t{rw} * rh * words * 4u;
                 const bool fits = need64 <= avail;
                 auto* out = reinterpret_cast<uint32_t*>(data);
-                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect &&
-                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
-                                                      rw * words, rh, out);
-                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
-                if (driver_zs && !copied) {
-                    const bool read = fits && !req.levels && gpusrv::pipe_is_fixed(cctx.pipe) && gpusrv::bo_read_zs(dev, v, {req.x, req.y, rw, rh}, out);
-                    resp.status = read ? 0 : abi::kErrNotImpl;
+                if (v.tiled()) {
+                    resp.status = !fits ? abi::kErrNoMem : color_read(dev, v, {req.x, req.y, rw, rh}, raw, out) ? 0 : abi::kErrIo;
+                    if (!resp.status) resp.width = rw, resp.height = rh, resp.size = static_cast<uint32_t>(need64);
+                    cctx.last_resp = resp;
+                    return;
+                }
+                if (placed) { // only the driver can read it
+                    const bool read = fits && gpusrv::bo_read_zs(dev, v, {req.x, req.y, rw, rh}, out, req.levels);
+                    resp.status = read ? 0 : fits ? abi::kErrNotImpl : abi::kErrNoMem;
                     if (read) resp.width = rw, resp.height = rh, resp.size = static_cast<uint32_t>(need64);
                     cctx.last_resp = resp;
                     return;
                 }
+                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect &&
+                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
+                                                      rw * words, rh, out);
+                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
                 const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
                                     dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
                 if (!copied && !region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
@@ -2126,17 +2300,27 @@ void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
     reply(ring, cctx.cs_req, r ? r : static_cast<int32_t>(cctx.cs_len));
 }
 
-// Gives the next client with an unfinished command stream its turn; false: there is none
+// Gives the next file with an unfinished command stream its turn, round-robin over processes, then over
+// their files; false: there is none
 bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
-    static size_t last = 0;
-    for (size_t i = 1; i <= kMaxDrmClients; ++i) {
-        DrmClientCtx& c = g_drm_clients[(last + i) % kMaxDrmClients];
-        if (!c.used || !c.cs_busy) continue;
-        last = (last + i) % kMaxDrmClients;
-        continue_drm_cs(ring, dev, c);
-        return true;
+    static uint64_t turns = 0;
+    auto process_turn = [](uint32_t pid) {
+        uint64_t t = 0;
+        for (const DrmClientCtx* c : g_drm_clients)
+            if (c->client_pid == pid && c->cs_turn > t) t = c->cs_turn;
+        return t;
+    };
+    DrmClientCtx* next = nullptr;
+    uint64_t next_pt = 0;
+    for (DrmClientCtx* c : g_drm_clients) {
+        if (!c->cs_busy) continue;
+        const uint64_t pt = process_turn(c->client_pid);
+        if (!next || pt < next_pt || (pt == next_pt && c->cs_turn < next->cs_turn)) next = c, next_pt = pt;
     }
-    return false;
+    if (!next) return false;
+    next->cs_turn = ++turns;
+    continue_drm_cs(ring, dev, *next);
+    return true;
 }
 
 } // namespace
@@ -2152,10 +2336,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     i2c::clock_init(ring);  // calibrated delays for DDC bit-banging
 
     fb::FbDev* dev = fb::probe_fb(ring);
-    g_dev = dev;
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
-    if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r); };
-    if (dev && dev->hw_sys_take) dev->sys_limit = usr::query_system_ram_bytes(ring) / 2; // the rest stays for programs
+    if (dev) g_tile_scanout = dev->tile_scanout;
+    if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r), g_shared.reset(r); };
+    if (dev) {
+        dev->sys_limit = usr::query_system_ram_bytes(ring) / 2; // the rest stays for programs
+        if (dev->sys_reach && dev->sys_reach < dev->sys_limit) dev->sys_limit = dev->sys_reach;
+    }
 
     static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
     static constexpr char kDataPath[]  = "/dev/fb0/data";
@@ -2173,7 +2360,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_edid = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107));
     const int32_t ep_drm = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, 0, 102));
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, abi::kServeOpenNotify, 102));
     if (ep_ctl < 0 || ep_data < 0 || ep_modes < 0 || ep_edid < 0 || ep_drm < 0)
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
@@ -2204,9 +2391,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
-        if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_client(msg.client_id)
-                                                                                                   : nullptr)
-            while (c->cs_busy) continue_drm_cs(ring, dev, *c); // requests of one client keep their order
+        if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr)
+            while (c->cs_busy) continue_drm_cs(ring, dev, *c); // requests of one file keep their order
         char* shm = nullptr;
         if (msg.shm_id != 0) {
             shm = map_client_shm(ring, msg.shm_id, msg.client_id);
@@ -2220,17 +2406,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         char* buf = shm ? (shm + msg.shm_offset) : msg.data;
 
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen) && ep == ep_drm) {
+            reply_code = open_drm_file(msg.client_id, msg.client_uid);
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             if (ep == ep_drm) {
-                cleanup_drm_client(ring, dev, msg.client_id);
-            } else {
-                if ((ep == ep_ctl || ep == ep_data) && g_drm_master_pid == msg.client_id &&
-                    find_drm_client(msg.client_id) == nullptr) {
-                    g_drm_master_pid = 0u;
-                }
-                if (find_drm_client(msg.client_id) == nullptr) {
-                    release_client_shms(ring, msg.client_id);
-                }
+                close_drm_file(ring, dev, {msg.fid}); // also from a process other than the opener
+            } else if (!has_drm_file(msg.client_id)) {
+                if ((ep == ep_ctl || ep == ep_data) && g_drm_master_pid == msg.client_id) g_drm_master_pid = 0u;
+                release_client_shms(ring, msg.client_id);
             }
             reply_code = 0;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
@@ -2267,13 +2450,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         (bo.in_vram && !bo.sys ? vram : sys) += bo.alloc_sz;
                     }
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
-                    app_s(" bo_sys_kib="), app_u(sys >> 10);
+                    app_s(" bo_sys_kib="), app_u(sys >> 10), app_s(" shared_kib="), app_u(g_shared.bytes() >> 10);
                     app_s(" bo_vram_peak_kib="), app_u(g_bo_peak[0] >> 10), app_s(" bo_sys_peak_kib="), app_u(g_bo_peak[1] >> 10);
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);
                     gpusrv::pipe_sw_stats(out);
                     app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
-                    app_s(" shown="), app_u(g_scanout), app_s(":"), app_u(dev->pitch);
+                    if (dev->linear_tex) app_s(" tile_tex="), app_u(g_tile_tex);
+                    if (dev->color_layout) {
+                        app_s(" tile_scanout="), app_u(g_tile_scanout), app_s(" tile_rt="), app_u(g_tile_rt);
+                        uint64_t tiled = 0;
+                        for (const GemBo& bo : g_gem_bos) tiled += bo.used && bo.color.tiling;
+                        app_s(" tiled="), app_u(tiled);
+                    }
+                    app_s(" shown="), app_u(g_scanout), app_s(":"), app_u(g_scanout_pitch ? g_scanout_pitch : dev->pitch);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
                 } else {
                     app_s("NO-FB");
@@ -2367,10 +2557,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(dev->edid_data[off + i]);
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_drm && buf) {
-                DrmClientCtx* cctx = get_drm_client(msg.client_id, msg.client_uid);
-                if (!cctx) {
-                    reply_code = abi::kErrNoMem;
-                } else {
+                DrmClientCtx* cctx = drm_file_of(msg, reply_code);
+                if (cctx) {
                     allow_client_shm(*cctx, msg.shm_id);
                     const size_t n = (sizeof(cctx->last_resp) < msg.len) ? sizeof(cctx->last_resp) : msg.len;
                     const auto* src = reinterpret_cast<const uint8_t*>(&cctx->last_resp);
@@ -2386,8 +2574,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const volatile uint8_t* base = reinterpret_cast<const volatile uint8_t*>(dev->pixels);
                     size_t surf_bytes = dev->fb_bytes;
                     uint32_t active_vram = 0u;
+                    const GemBo* tiled = nullptr;
                     if (g_active_crtc_handle != abi::kDrmHandleScanout) {
                         for (size_t i = 0; i < g_gem_bos.size(); ++i) {
+                            if (g_gem_bos[i].used && g_gem_bos[i].handle == g_active_crtc_handle && g_gem_bos[i].color.tiling) tiled = &g_gem_bos[i];
                             if (g_gem_bos[i].used && g_gem_bos[i].handle == g_active_crtc_handle &&
                                 g_gem_bos[i].pixels) {
                                 base = reinterpret_cast<const volatile uint8_t*>(g_gem_bos[i].pixels);
@@ -2400,7 +2590,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (off < surf_bytes) {
                         size_t n = msg.len;
                         if (n > surf_bytes - off) n = surf_bytes - off;
-                        if (dev->hw_sync_front && dev->pitch > 0u && n > 0u) {
+                        if (!tiled && dev->hw_sync_front && dev->pitch > 0u && n > 0u) {
                             const uint32_t y0 = static_cast<uint32_t>(off / dev->pitch);
                             const uint32_t y1 = static_cast<uint32_t>((off + n - 1u) / dev->pitch) + 1u;
                             if (y0 < dev->height) {
@@ -2409,8 +2599,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                         const auto* src = base + off;
-                        for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(src[i]);
-                        reply_code = static_cast<int32_t>(n);
+                        for (size_t i = 0; !tiled && i < n; ++i) buf[i] = static_cast<char>(src[i]);
+                        const bool ok = !tiled || !n || color_rows(dev, *tiled, off, n, buf);
+                        reply_code = ok ? static_cast<int32_t>(n) : abi::kErrIo;
                     }
                 }
             }
@@ -2429,7 +2620,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     while (end < msg.len && buf[end] > ' ') ++end;
                     size_t pos = end;
                     const uint32_t v = parse_dec(buf, msg.len, &pos);
-                    const bool ok = dev->hw_set && dev->hw_set(dev, buf + 4, end - 4, v);
+                    const auto key = [&](const char* k) { return starts_with(buf + 4, end - 4, k) && end - 4 == usr::cstr_len(k); };
+                    bool* const tile = dev->linear_tex && key("tile_tex") ? &g_tile_tex : !dev->color_layout ? nullptr : key("tile_scanout") ? &g_tile_scanout : key("tile_rt") ? &g_tile_rt : nullptr;
+                    if (tile) *tile = v != 0u;
+                    const bool ok = tile || (dev->hw_set && dev->hw_set(dev, buf + 4, end - 4, v));
                     reply_code = ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
                 } else if (starts_with(buf, msg.len, "clear ")) {
                     size_t pos = 6;
@@ -2522,10 +2716,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrInval;
                 }
             } else if (ep == ep_drm && buf) {
-                DrmClientCtx* cctx = get_drm_client(msg.client_id, msg.client_uid);
-                if (!cctx) {
-                    reply_code = abi::kErrNoMem;
-                } else {
+                DrmClientCtx* cctx = drm_file_of(msg, reply_code);
+                if (cctx) {
                     allow_client_shm(*cctx, msg.shm_id);
                     handle_drm_req(ring, dev, *cctx, buf, msg.len);
                     if (cctx->cs_busy) {

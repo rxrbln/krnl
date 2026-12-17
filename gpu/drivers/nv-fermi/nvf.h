@@ -49,6 +49,9 @@ struct Chan {
     uint32_t gp_put = 0, gp_entries = 0;
     uint32_t push_put = 0, push_words = 0, push_start = 0;
     uint32_t seq = 0, seq_kicked = 0;
+    bool work = false;       // methods queued after the last fence
+    bool lost = false;       // a wait timed out: the channel is not used again
+    uint32_t work_count = 0; // GpuWork::count: changes with every push, not with fences
 };
 
 struct Accel;
@@ -77,6 +80,8 @@ void push_kick(Device& d);
 uint32_t fence_emit(Device& d);
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);
+bool hw_work(FbDev* self, uint32_t n, GpuWork& w);
+void chan_lost(Device& d); // once: marks the channel lost and calls FbDev::gpu_reset
 void fifo_poll_errors(Device& d);
 
 // gr.cc
@@ -87,6 +92,8 @@ void gr_poll_errors(Device& d);
 // accel.cc
 bool accel_init(Device& d);
 void accel_hook(Device& d);
+// Gives the channel up, drops the hooks for the software path and reports the reset
+void accel_lost(Device& d);
 
 // Push buffer writer: method headers per cl906f, data written straight into the BAR1 ring.
 class Pb {

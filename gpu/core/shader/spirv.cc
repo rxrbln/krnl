@@ -7,4 +7,5 @@
 #include "core/shader/spirv/cfg.cc"
 #include "core/shader/spirv/glsl.cc"
 #include "core/shader/spirv/image.cc"
+#include "core/shader/spirv/tess.cc"
 #include "core/shader/spirv/compute.cc"

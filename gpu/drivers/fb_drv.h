@@ -54,6 +54,40 @@ struct GpuReset {
     uint32_t engine = 0, hung = 0, last = 0;
 };
 
+// A plain colour BO, single-sampled. gpu-srv sets the first part, FbDev::color_layout the second.
+struct ColorSurf {
+    uint64_t vram_off = 0; // once allocated
+    gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
+    uint32_t width = 0, height = 0;
+    uint32_t use = 0; // usage hints of the client, 0: unknown
+
+    uint32_t tiling = 0;   // 0: linear rows, else a number that only the driver understands
+    uint32_t pitch = 0;    // bytes of a row of pixels, over all tiles
+    uint32_t align = 4096; // of vram_off, any power of two
+    uint64_t bytes = 0;    // with private data of the driver behind the pixels: never pitch * height
+    bool shows = false;    // the display can show it: color_show
+};
+
+enum class ColorOpKind : uint8_t { kFill, kCopy, kMono };
+
+// A 2D operation on raw pixels inside dst and src, of which one may be linear
+struct ColorOp {
+    ColorOpKind kind = ColorOpKind::kFill;
+    uint32_t bytes = 4; // of a pixel, the same in dst and src
+    const ColorSurf* dst = nullptr;
+    const ColorSurf* src = nullptr; // kCopy
+    uint32_t x = 0, y = 0, w = 0, h = 0, sx = 0, sy = 0;
+    uint32_t pixel = 0, back = 0; // kFill, kMono: the pixel; kMono: that of clear bits
+    const uint8_t* bits = nullptr; // kMono: rows of w / 8 bytes (w is a multiple of 8), leftmost pixel in bit 7
+    size_t bits_len = 0;
+};
+
+// Linear rows of a rectangle for the CPU, at its first pixel
+struct CpuRows {
+    uint8_t* at = nullptr;
+    uint32_t pitch = 0;
+};
+
 enum class QueryState : uint8_t { kPending, kReady, kLost };
 
 struct FbDev {
@@ -133,7 +167,15 @@ struct FbDev {
     // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
     bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
     void (*hw_sys_give)(FbDev* self, uint64_t off) = nullptr;
-    uint64_t sys_limit = 0; // set by gpu-srv: bytes hw_sys_take may hold at once
+    uint64_t sys_limit = 0; // set by gpu-srv: most bytes that hw_sys_take and shared buffers may hold together
+    uint64_t sys_used = 0;  // held of them: a driver with hw_sys_map counts those of hw_sys_take, gpu-srv the shared buffers
+    // Optional pair, only with hw_fence: the GPU reaches the pages of a shared buffer at off, an offset like that of hw_sys_take.
+    // bus: `count` addresses of pages of `page` bytes; cpu: their mapping. No flush is needed. False: it has mapped nothing.
+    bool (*hw_sys_map)(FbDev* self, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) = nullptr;
+    // The token of their last work has passed. When it returns, the GPU cannot reach the pages any more.
+    void (*hw_sys_unmap)(FbDev* self, uint64_t off) = nullptr;
+    uint64_t sys_max_addr = 0; // set by the driver: highest end address of a page for hw_sys_map, 0 = any
+    uint64_t sys_reach = 0;    // set by the driver: most bytes for sys_limit, what the GPU can address of them, 0 = any
     bool pipe_tex_vram = false; // textures in system memory cannot be drawn with: creating one fails instead
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
@@ -237,6 +279,9 @@ struct FbDev {
     // Optional: rows of packed bytes whose destinations are pitch bytes apart (nullptr: one pipe_write per row).
     bool (*pipe_write_rows)(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) = nullptr;
     bool (*pipe_copy)(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) = nullptr;
+    // Optional: rows between ranges that do not overlap, each with a pitch of its own (nullptr or false: the CPU copies).
+    bool (*pipe_copy_rows)(FbDev* self, uint64_t dst, uint64_t dst_pitch, uint64_t src, uint64_t src_pitch, uint32_t row,
+                           uint32_t rows) = nullptr;
     // Optional: zeroes a new BO range [vram_off, vram_off + bytes) with the GPU, ordered before later GPU work and
     // pipe writes like them (gpu-srv CPU access waits with hw_wait_idle); false leaves it to the CPU.
     bool (*hw_vram_clear)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
@@ -258,8 +303,9 @@ struct FbDev {
     // Optional: the CPU changed this range of an offscreen surface the driver may hold a copy of.
     void (*pipe_cpu_wrote)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Queries (abi::PipeQueryType): the result sums the intervals between begin and end since creation, to which
-    // only draws with State::count_samples contribute. gpu-srv keeps at most one interval open on the device.
-    gpu::pipe::Query* (*pipe_query_create)(FbDev* self, abi::PipeQueryType type) = nullptr;
+    // only draws with State::count_samples contribute. gpu-srv keeps at most one interval of a kind open on the device.
+    // stream: vertex stream of a primitive query, below PipeCaps::max_vertex_streams
+    gpu::pipe::Query* (*pipe_query_create)(FbDev* self, abi::PipeQueryType type, uint32_t stream) = nullptr;
     void (*pipe_query_destroy)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     bool (*pipe_query_begin)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;
@@ -274,9 +320,27 @@ struct FbDev {
     // Reads the region back as packed rows (the pipe_tex_write data layout), ordered after submitted GPU work.
     bool (*pipe_tex_read)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) = nullptr;
+    // Optional, for textures in the driver's layout: copy by the GPU, in order with its other work, between region r of an
+    // image and rows of packed texels in VRAM at vram_off, pitch bytes apart. aspect: 0 or abi::kPipeCopyDepth / Stencil.
+    // False leaves both alone: gpu-srv goes through pipe_tex_read and pipe_tex_write.
+    bool (*pipe_tex_copy)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer, const gpu::pipe::Rect& r,
+                          uint32_t aspect, uint64_t vram_off, uint32_t pitch, bool to_mem) = nullptr;
     // Driver depth/stencil layout of single-level 2D depth BOs (pitch: their linear row bytes): bytes, 0 (or nullptr)
     // keeps linear rows. Such surfaces and textures carry driver_zs; only the driver (pipe_tex_write/read) touches them.
     uint64_t (*pipe_zs_size)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
+    bool linear_tex = false;   // the driver takes single-sampled textures in linear rows, too (`set tile_tex 0`)
+    bool tile_scanout = false; // whether BOs for the display get the layout of color_layout() before `set tile_scanout`
+    // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage
+    // hints, when the BO is made; false keeps linear rows. hw_set_scanout always shows linear rows of the screen's pitch.
+    bool (*color_layout)(FbDev* self, ColorSurf& s) = nullptr;
+    bool (*color_show)(FbDev* self, const ColorSurf& s, bool vsync) = nullptr;
+    // The CPU's view of r, once queued work on s is done. Without keep the CPU writes all of r, its old pixels are not
+    // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.
+    bool (*color_cpu_begin)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) = nullptr;
+    void (*color_cpu_end)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) = nullptr;
+    // Optional: the 2D engine, if dst or src is tiled; queued in order with other work. Copies handle overlap like memmove
+    // or refuse it. False leaves dst alone: not this operation on these surfaces, the pipe takes it.
+    bool (*color_2d)(FbDev* self, const ColorOp& op) = nullptr;
     // Draws honour Texture::first_layer/layers, view targets and Sampler::unnormalized; otherwise gpu-srv treats
     // textures using them as unsupported by the driver.
     bool pipe_tex_views = false;

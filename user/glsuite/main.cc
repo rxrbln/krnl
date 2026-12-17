@@ -15,6 +15,17 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
+char** g_argv = nullptr; // --skip <test name>: tests not to run (OpenGL 4 tests and those that check skipped())
+int g_argc = 0;
+
+int g_skip = 0;
+
+bool skipped(const char* name, const char* why) {
+    for (int i = 1; i + 1 < g_argc && !why; ++i)
+        if (!strcmp(g_argv[i], "--skip") && !strcmp(g_argv[i + 1], name)) why = "--skip";
+    if (why) ++g_skip, printf("[SKIP] %s: %s\n", name, why);
+    return why;
+}
 int g_W = 1024;
 int g_H = 768;
 
@@ -294,13 +305,31 @@ bool check_scanout(int frames) {
     return ok;
 }
 
+void run_gl43(const char* only) {
+    gl43_tests([](const char* name, bool ok) { ok ? ++g_pass : ++g_fail, printf("[%s] %s\n", ok ? "PASS" : "FAIL", name); },
+               [](const char* name, const char* why) { ++g_skip, printf("[SKIP] %s: no %s\n", name, why); }, only);
+}
+
+int summary() {
+    printf("[glsuite] SUMMARY: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);
+    return g_fail == 0 ? 0 : 1;
+}
+
 } // namespace
 
+// --gl43 [part of a name]: only the OpenGL 4.3 tests
 extern "C" int main(int argc, char** argv) {
-    bool present = false;
+    bool present = false, gl43 = false;
+    const char* only = nullptr;
     const char* ppm_path = nullptr;
+    g_argc = argc, g_argv = argv;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--present") == 0) present = true;
+        else if (strcmp(argv[i], "--skip") == 0 && i + 1 < argc) ++i;
+        else if (strcmp(argv[i], "--gl43") == 0) {
+            gl43 = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') only = argv[++i];
+        }
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
             ppm_path = argv[++i];
         }
@@ -323,6 +352,10 @@ extern "C" int main(int argc, char** argv) {
     g_H = static_cast<int>(glGetHeight());
     const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     printf("[glsuite] renderer=%s %dx%d\n", renderer ? renderer : "unknown", g_W, g_H);
+    if (gl43) {
+        run_gl43(only);
+        return summary();
+    }
 
     // =========================================================================
     // PASS 1: 2D / Core / Texture / Multitexture / Blend / Alpha / Fog / GLSL
@@ -2046,7 +2079,8 @@ extern "C" int main(int argc, char** argv) {
             glUseProgram(0), glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
         }
 
-        if (ext && strstr(ext, "GL_ARB_texture_multisample") && strstr(ext, "GL_EXT_transform_feedback")) {
+        if (ext && strstr(ext, "GL_ARB_texture_multisample") && strstr(ext, "GL_EXT_transform_feedback") &&
+            !skipped("multisample_feedback", nullptr)) {
             // One pixel covered sample by sample: a vertex shader records its samples, a fragment shader shows them
             constexpr int kSteps = 8;
             const char* src[4] = {"#version 130\nattribute vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n",
@@ -2114,7 +2148,7 @@ extern "C" int main(int argc, char** argv) {
             for (GLuint p : prg) glDeleteProgram(p);
         }
 
-        if (ext && strstr(ext, "GL_ARB_texture_multisample")) {
+        if (ext && strstr(ext, "GL_ARB_texture_multisample") && !skipped("multisample_textures", nullptr)) {
             // A slanted edge in multisampled textures: its samples averaged by a shader match the resolve
             const char* fs_s = "#version 130\n#extension GL_ARB_texture_multisample : require\nuniform sampler2DMS t; uniform int n;\n"
                                "void main() { vec4 c = vec4(0.0); for (int i = 0; i < n; ++i) c += texelFetch(t, ivec2(gl_FragCoord.xy), i);"
@@ -2124,30 +2158,45 @@ extern "C" int main(int argc, char** argv) {
             glAttachShader(p, fs), glLinkProgram(p);
             GLuint tex[2] = {}, fb = 0;
             glGenTextures(2, tex), glGenFramebuffers(1, &fb);
-            GLint max = 0;
+            GLint max = 0, linked = 0;
             glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &max);
+            glGetProgramiv(p, GL_LINK_STATUS, &linked);
             ok = glGetError() == GL_NO_ERROR && max >= 4;
+            if (!ok || !linked) printf("  max samples %d, linked %d\n", max, linked);
+            // the step whose commands the server refuses: their errors come with the flush
+            auto step = [](int n, int zs, const char* what) {
+                glFinish();
+                if (const GLenum e = glGetError(); e != GL_NO_ERROR) printf("  %d samples %s: error %x after %s\n", n, zs ? "depth" : "colour", e, what);
+            };
             for (int n = 2; n <= max; n *= 2)
                 for (int zs = 0; zs < 2; ++zs) {
+                    step(n, zs, "the previous case");
                     glBindFramebuffer(GL_FRAMEBUFFER, fb);
                     for (int i = 0; i < 2; ++i) {
                         glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[i]);
                         glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, n, i ? GL_DEPTH24_STENCIL8 : GL_RGBA8, 64, 64, GL_TRUE);
                         glFramebufferTexture2D(GL_FRAMEBUFFER, i ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, tex[i], 0);
+                        step(n, zs, i ? "the depth texture" : "the colour texture");
                     }
+                    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                        printf("  %d samples: framebuffer %x\n", n, glCheckFramebufferStatus(GL_FRAMEBUFFER));
                     ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && ok;
                     glViewport(0, 0, 64, 64);
                     glMatrixMode(GL_PROJECTION), glPushMatrix(), glLoadIdentity(), glMatrixMode(GL_MODELVIEW);
                     glEnable(GL_DEPTH_TEST), glDepthFunc(GL_ALWAYS);
                     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    step(n, zs, "the clear");
                     glColor4f(1, 1, 1, 1);
                     glBegin(GL_TRIANGLES), glVertex3f(-0.9f, -0.8f, -1), glVertex3f(0.8f, -0.7f, -1), glVertex3f(-0.3f, 0.95f, -1), glEnd();
+                    step(n, zs, "the triangle");
                     glDisable(GL_DEPTH_TEST), glDepthFunc(GL_LESS);
                     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
                     glMatrixMode(GL_PROJECTION), glPopMatrix(), glMatrixMode(GL_MODELVIEW);
                     glViewport(0, 0, g_W, g_H);
                     glClear(GL_COLOR_BUFFER_BIT);
+                    step(n, zs, "the window clear");
                     glBlitFramebuffer(0, 0, 64, 64, 100, 0, 164, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                    step(n, zs, "the resolve");
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[zs]);
                     glUseProgram(p);
@@ -2155,8 +2204,10 @@ extern "C" int main(int argc, char** argv) {
                     glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_SAMPLES, &got);
                     ok = got >= n && ok;
                     glUniform1i(glGetUniformLocation(p, "n"), got);
+                    step(n, zs, "the uniform");
                     glRecti(0, 0, 64, 64);
                     glUseProgram(0);
+                    step(n, zs, "the sampling draw");
                     static uint8_t a[64 * 64 * 4], b[64 * 64 * 4];
                     glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, a);
                     glReadPixels(100, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, b);
@@ -2176,20 +2227,81 @@ extern "C" int main(int argc, char** argv) {
             glDeleteFramebuffers(1, &fb), glDeleteTextures(2, tex), glDeleteShader(fs), glDeleteProgram(p);
         }
         if (ext && strstr(ext, "GL_ARB_texture_float")) { // more texels than the GL reads at once
+            if (const GLenum e = glGetError(); e != GL_NO_ERROR) printf("  error %x pending before tex_image_bands\n", e);
             constexpr int w = 1500, h = 800;
             auto* in = static_cast<float*>(malloc(w * h * 16));
             auto* out = static_cast<float*>(calloc(w * h, 16));
-            bool ok = in && out;
+            bool ok = in && out, short_of_memory = !ok;
             for (int i = 0; ok && i < w * h * 4; ++i) in[i] = static_cast<float>((i * 7) % 65521);
             GLuint tex = 0;
             glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
             if (ok) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, w, h, 0, GL_RGBA, GL_FLOAT, in);
                 glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out);
-                ok = !memcmp(in, out, w * h * 16) && glGetError() == GL_NO_ERROR;
+                const GLenum err = glGetError();
+                int first = -1, n = 0;
+                for (int i = 0; i < w * h * 4; ++i)
+                    if (memcmp(&in[i], &out[i], 4)) n++, first = first < 0 ? i : first;
+                ok = !n && err == GL_NO_ERROR, short_of_memory = err == GL_OUT_OF_MEMORY;
+                if (!ok) printf("  error %x, %d floats differ, first at texel (%d, %d) channel %d: %g, read %g\n", err, n,
+                                first < 0 ? 0 : first / 4 % w, first < 0 ? 0 : first / 4 / w, first < 0 ? 0 : first % 4,
+                                first < 0 ? 0.0 : in[first], first < 0 ? 0.0 : out[first]);
             }
+            if (short_of_memory) printf("  no memory\n");
             check("tex_image_bands", ok);
             glDeleteTextures(1, &tex), free(in), free(out);
+        }
+        if (ext && strstr(ext, "GL_ARB_color_buffer_float")) { // clamped colours of a float target: NaN becomes 0
+            GLuint tex = 0, fb = 0;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 8, 8, 0, GL_RGBA, GL_FLOAT, nullptr);
+            glGenFramebuffers(1, &fb), glBindFramebuffer(GL_FRAMEBUFFER, fb);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glViewport(0, 0, 8, 8);
+            auto shader = [](GLenum type, const char* src) {
+                const GLuint sh = glCreateShader(type);
+                glShaderSource(sh, 1, &src, nullptr), glCompileShader(sh);
+                return sh;
+            };
+            // the vertex colour (pass 0) or the fragment colour (passes 1, 2) is (NaN, 2, -1, 0.5) made at run time
+            const char* vs[2] = {"uniform float u_zero; void main() { gl_Position = gl_Vertex;\n"
+                                 "  gl_FrontColor = vec4(u_zero / u_zero, 2.0, -1.0, 0.5); }\n",
+                                 "void main() { gl_Position = gl_Vertex; }\n"};
+            const char* fs[2] = {"void main() { gl_FragColor = gl_Color; }\n",
+                                 "uniform float u_zero; void main() { gl_FragColor = vec4(u_zero / u_zero, 2.0, -1.0, 0.5); }\n"};
+            bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            float clear[4];
+            glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+            // pass 2 is the unclamped control: the shader really makes NaN there
+            for (int pass = 0; pass < 3 && ok; ++pass) {
+                const int sp = pass ? 1 : 0;
+                const GLuint v = shader(GL_VERTEX_SHADER, vs[sp]), f = shader(GL_FRAGMENT_SHADER, fs[sp]), p = glCreateProgram();
+                glAttachShader(p, v), glAttachShader(p, f), glLinkProgram(p), glUseProgram(p);
+                glUniform1f(glGetUniformLocation(p, "u_zero"), 0.0f);
+                glClampColor(GL_CLAMP_FRAGMENT_COLOR, pass == 2 ? GL_FALSE : pass ? GL_TRUE : GL_FIXED_ONLY);
+                glClearColor(0.25f, 0.25f, 0.25f, 0.25f), glClear(GL_COLOR_BUFFER_BIT);
+                glBegin(GL_QUADS);
+                glVertex2f(-1, -1), glVertex2f(1, -1), glVertex2f(1, 1), glVertex2f(-1, 1);
+                glEnd();
+                float px[8 * 8 * 4];
+                glReadPixels(0, 0, 8, 8, GL_RGBA, GL_FLOAT, px);
+                const float want[2][4] = {{0.0f, 1.0f, 0.0f, 0.5f}, {0.0f, 2.0f, -1.0f, 0.5f}};
+                int bad = -1;
+                for (int i = 0; i < 8 * 8 * 4 && bad < 0; ++i)
+                    if (pass == 2 && i % 4 == 0 ? px[i] == px[i] : !(px[i] == want[pass == 2][i % 4])) bad = i;
+                if (bad >= 0) {
+                    uint32_t b;
+                    memcpy(&b, &px[bad], 4);
+                    printf("  %s: component %d of pixel %d is 0x%08x\n", pass == 2 ? "unclamped" : pass ? "fragment clamp" : "vertex clamp", bad % 4,
+                           bad / 4, b);
+                    ok = false;
+                }
+                glUseProgram(0), glDeleteProgram(p), glDeleteShader(v), glDeleteShader(f);
+            }
+            glClampColor(GL_CLAMP_FRAGMENT_COLOR, GL_FIXED_ONLY), glClearColor(clear[0], clear[1], clear[2], clear[3]);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0), glViewport(0, 0, g_W, g_H);
+            check("clamp_color_nan", ok && glGetError() == GL_NO_ERROR);
+            glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex);
         }
         if (ext && strstr(ext, "GL_ARB_framebuffer_object")) { // scaled blits: the part inside the scissor and the window is that of the whole blit
             uint32_t px[16 * 16];
@@ -2197,15 +2309,27 @@ extern "C" int main(int argc, char** argv) {
             GLuint tex = 0, fb = 0;
             glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            {
+                GLint dfb = -1, rfb = -1, db = -1;
+                const GLenum e = glGetError();
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb), glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                glGetIntegerv(GL_DRAW_BUFFER, &db);
+                if (e != GL_NO_ERROR || dfb || rfb || db != GL_BACK || glIsEnabled(GL_SCISSOR_TEST))
+                    printf("  before blit_scaled_clipped: error %x, draw fb %d, read fb %d, draw buffer %x, scissor %d\n", e, dfb, rfb, db,
+                           glIsEnabled(GL_SCISSOR_TEST));
+            }
             glGenFramebuffers(1, &fb), glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
             glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
             bool ok = glGetError() == GL_NO_ERROR;
+            if (!ok || glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                printf("  read framebuffer %x, error %d\n", glCheckFramebufferStatus(GL_READ_FRAMEBUFFER), !ok);
             for (int k = 0; k < 4; ++k) {
                 const GLenum filter = k & 1 ? GL_LINEAR : GL_NEAREST;
                 const int sx0 = k & 2 ? 16 : 0, sx1 = 16 - sx0; // mirrored
                 static uint8_t whole[90 * 90 * 4], part[90 * 90 * 4];
                 glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT);
                 glBlitFramebuffer(sx0, 0, sx1, 16, 40, 40, 130, 130, GL_COLOR_BUFFER_BIT, filter);
+                if (const GLenum e = glGetError(); e != GL_NO_ERROR && !k) printf("  error %x after the clear and the whole blit\n", e);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                 glReadPixels(40, 40, 90, 90, GL_RGBA, GL_UNSIGNED_BYTE, whole);
                 glClear(GL_COLOR_BUFFER_BIT);
@@ -2215,25 +2339,44 @@ extern "C" int main(int argc, char** argv) {
                 glDisable(GL_SCISSOR_TEST);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                 glReadPixels(40, 40, 90, 90, GL_RGBA, GL_UNSIGNED_BYTE, part);
-                int bad = 0;
+                int bad = 0, at = -1;
                 for (int y = 0; y < 90; ++y)
                     for (int x = 0; x < 90; ++x)
                         for (int c = 0; c < 3; ++c) {
                             const bool in = x >= 13 && x < 60 && y >= 21 && y < 59;
                             const int i = (y * 90 + x) * 4 + c;
-                            bad += iabs_val(part[i] - (in ? whole[i] : 0)) > (filter == GL_LINEAR ? 4 : 0);
+                            const bool b = iabs_val(part[i] - (in ? whole[i] : 0)) > (filter == GL_LINEAR ? 4 : 0);
+                            bad += b, at = b && at < 0 ? i : at;
                         }
+                if (at >= 0) // the first differing pixel of the scissored blit, window (40, 40) at 0, 0
+                    printf("  scissored: first at (%d, %d): part %02x%02x%02x, whole %02x%02x%02x\n", at / 4 % 90, at / 4 / 90,
+                           part[at & ~3], part[(at & ~3) + 1], part[(at & ~3) + 2], whole[at & ~3], whole[(at & ~3) + 1], whole[(at & ~3) + 2]);
+                const int bad_scissor = bad;
                 // off the window to the left and below: pixel (0, 0) is pixel (40, 40) of the whole
                 glClear(GL_COLOR_BUFFER_BIT);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
                 glBlitFramebuffer(sx0, 0, sx1, 16, -40, -40, 50, 50, GL_COLOR_BUFFER_BIT, filter);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                 glReadPixels(0, 0, 50, 50, GL_RGBA, GL_UNSIGNED_BYTE, part);
+                at = -1;
                 for (int y = 0; y < 50; ++y)
                     for (int x = 0; x < 50; ++x)
-                        for (int c = 0; c < 3; ++c)
-                            bad += iabs_val(part[(y * 50 + x) * 4 + c] - whole[((y + 40) * 90 + x + 40) * 4 + c]) > (filter == GL_LINEAR ? 4 : 0);
-                if (bad) printf("  clipped blit %s%s: %d channels differ\n", k & 1 ? "linear" : "nearest", k & 2 ? " mirrored" : "", bad);
+                        for (int c = 0; c < 3; ++c) {
+                            const int i = (y * 50 + x) * 4 + c, j = ((y + 40) * 90 + x + 40) * 4 + c;
+                            const bool b = iabs_val(part[i] - whole[j]) > (filter == GL_LINEAR ? 4 : 0);
+                            bad += b, at = b && at < 0 ? i : at;
+                        }
+                if (at >= 0) {
+                    const int x = at / 4 % 50, y = at / 4 / 50, j = ((y + 40) * 90 + x + 40) * 4;
+                    printf("  off the window: first at (%d, %d): part %02x%02x%02x, whole %02x%02x%02x\n", x, y, part[at & ~3],
+                           part[(at & ~3) + 1], part[(at & ~3) + 2], whole[j], whole[j + 1], whole[j + 2]);
+                }
+                if (bad) { // and the whole blit's pixel (45, 45) against its texel (8, 8), mirrored (7, 8)
+                    const uint32_t t = px[8 * 16 + (k & 2 ? 7 : 8)];
+                    printf("  clipped blit %s%s: %d channels differ (%d scissored), whole (45, 45) %02x%02x%02x, texel %02x%02x%02x\n",
+                           k & 1 ? "linear" : "nearest", k & 2 ? " mirrored" : "", bad, bad_scissor, whole[(45 * 90 + 45) * 4],
+                           whole[(45 * 90 + 45) * 4 + 1], whole[(45 * 90 + 45) * 4 + 2], t & 0xffu, t >> 8 & 0xffu, t >> 16 & 0xffu);
+                }
                 ok = ok && !bad;
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
             }
@@ -2312,10 +2455,10 @@ extern "C" int main(int argc, char** argv) {
             check("blit_scaled_depth_stencil", ok && glGetError() == GL_NO_ERROR);
             check("depth_mipmap_average", mips);
         }
-        gl4_tests(check);
+        gl4_tests(check, skipped);
     }
+    run_gl43(nullptr);
 
     glSwapBuffers(false);
-    printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return summary();
 }

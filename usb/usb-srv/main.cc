@@ -434,6 +434,7 @@ int32_t handle(const abi::IpcMsg& m) {
         s->request_shm = m.shm_id;
         char* base = g_shm.map(g_ring, m.shm_id, abi::kUsbReqBytes);
         usr::ShmVaMap::Mapping* e = base ? g_shm.entry(m.shm_id) : nullptr;
+        if (e) e->owner = m.client_id;
         if (!e || e->size < abi::kUsbReqBytes) return abi::kErrInval;
         return request(s, reinterpret_cast<abi::UsbRequest*>(base));
     }

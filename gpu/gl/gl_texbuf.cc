@@ -30,6 +30,8 @@ constexpr TexelFmt kFmts[] = {
     {GL_RGBA8I, F::kR8G8B8A8Sint, kColor}, {GL_RGBA16I, F::kR16G16B16A16Sint, kColor}, {GL_RGBA32I, F::kR32G32B32A32Sint, kColor},
     {GL_RGBA8UI, F::kR8G8B8A8Uint, kColor}, {GL_RGBA16UI, F::kR16G16B16A16Uint, kColor},
     {GL_RGBA32UI, F::kR32G32B32A32Uint, kColor},
+    // GL_ARB_texture_buffer_object_rgb32
+    {GL_RGB32F, F::kR32G32B32Float, kColor}, {GL_RGB32I, F::kR32G32B32Sint, kColor}, {GL_RGB32UI, F::kR32G32B32Uint, kColor},
     // Formats of the extension, not in core profiles
     {GL_ALPHA8, F::kR8Unorm, kAlpha}, {GL_ALPHA16, F::kR16Unorm, kAlpha}, {GL_ALPHA16F_ARB, F::kR16Float, kAlpha},
     {GL_ALPHA32F_ARB, F::kR32Float, kAlpha}, {GL_ALPHA8I_EXT, F::kR8Sint, kAlpha}, {GL_ALPHA16I_EXT, F::kR16Sint, kAlpha},
@@ -51,9 +53,10 @@ constexpr TexelFmt kFmts[] = {
     {GL_INTENSITY32UI_EXT, F::kR32Uint, kIntensity},
 };
 
-const TexelFmt* texel_fmt(GLenum ifmt) {
+// clear: also the three component texels of pipes that do not read them, for clears of buffers
+const TexelFmt* texel_fmt(GLenum ifmt, bool clear = false) {
     for (const TexelFmt& f : kFmts)
-        if (f.ifmt == ifmt) return &f;
+        if (f.ifmt == ifmt) return clear || gpu::pipe::fmt_info(f.fmt).comps != 3u || tex_buffer_rgb_ok() ? &f : nullptr;
     return nullptr;
 }
 
@@ -98,6 +101,11 @@ bool tex_buffer_ok() {
     return g.glsl && (g.pipe_caps.features & abi::kPipeFeatInteger) && g.pipe_caps.max_texel_buffer >= 65536u;
 }
 
+bool tex_buffer_rgb_ok() {
+    const auto can = [](F f) { return glsl_fmt_caps(f, 0u) & abi::kFmtCapTexBuffer; };
+    return tex_buffer_ok() && can(F::kR32G32B32Float) && can(F::kR32G32B32Uint) && can(F::kR32G32B32Sint);
+}
+
 abi::PipeFmt tex_buffer_fmt(GLenum ifmt) {
     const TexelFmt* f = texel_fmt(ifmt);
     return f && (f->comps == kColor || !ctx().core) ? f->fmt : F::kNone;
@@ -123,14 +131,9 @@ void tex_buffer_deleted(uint32_t id) {
 }
 
 uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, uint8_t out[16]) {
-    // Three component texels clear buffers even where buffer textures do not read them
-    static constexpr TexelFmt kRgb32[] = {{GL_RGB32F, F::kR32G32B32Float, kColor}, {GL_RGB32I, F::kR32G32B32Sint, kColor},
-                                          {GL_RGB32UI, F::kR32G32B32Uint, kColor}};
-    const TexelFmt* f = texel_fmt(ifmt);
-    for (const TexelFmt& t : kRgb32)
-        if (t.ifmt == ifmt) f = &t;
+    const TexelFmt* f = texel_fmt(ifmt, true);
     if (!f || (f->comps != kColor && ctx().core)) return set_err(GL_INVALID_ENUM), 0u;
-    if (format == GL_STENCIL_INDEX || format == GL_COLOR_INDEX || depth_base(format) || px_error(format, type)) return set_err(GL_INVALID_VALUE), 0u;
+    if (format == GL_COLOR_INDEX || depth_base(format) || px_error(format, type)) return set_err(GL_INVALID_VALUE), 0u;
     const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(f->fmt);
     const bool sint = fi.kind == gpu::pipe::kSint, ints = sint || fi.kind == gpu::pipe::kUint;
     if (ints != int_pixels(format)) return set_err(GL_INVALID_OPERATION), 0u;

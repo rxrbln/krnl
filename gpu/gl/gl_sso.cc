@@ -8,7 +8,8 @@ using namespace glint;
 
 namespace {
 
-constexpr GLbitfield kStageBit[3] = {GL_VERTEX_SHADER_BIT, GL_FRAGMENT_SHADER_BIT, GL_GEOMETRY_SHADER_BIT};
+constexpr GLbitfield kStageBit[kGlStages] = {GL_VERTEX_SHADER_BIT, GL_FRAGMENT_SHADER_BIT, GL_GEOMETRY_SHADER_BIT, GL_TESS_CONTROL_SHADER_BIT,
+                                             GL_TESS_EVALUATION_SHADER_BIT};
 
 GlPipeline* find(GLuint name) {
     GlContext& g = ctx();
@@ -35,10 +36,15 @@ void take(GLuint& ref, GLuint prog) {
 
 namespace glint {
 
-bool pipeline_stages(GLuint (&stage)[3]) {
+bool pipeline_stages(GLuint (&stage)[kGlStages]) {
     const GlPipeline* p = find(ctx().bound_pipeline);
-    for (uint32_t s = 0; p && s < 3; ++s) stage[s] = p->stage[s];
+    for (uint32_t s = 0; p && s < kGlStages; ++s) stage[s] = p->stage[s];
     return p != nullptr;
+}
+
+GLuint pipeline_compute() {
+    const GlPipeline* p = find(ctx().bound_pipeline);
+    return p ? p->compute : 0u;
 }
 
 GLuint pipeline_active() {
@@ -52,6 +58,7 @@ extern "C" {
 
 void glGenProgramPipelines(GLsizei n, GLuint* pipelines) {
     if (begin_reject()) return;
+    if (!has_glsl(ctx())) return set_err(GL_INVALID_OPERATION);
     gen_names(ctx().pipelines, n, pipelines);
 }
 
@@ -67,7 +74,9 @@ void glDeleteProgramPipelines(GLsizei n, const GLuint* pipelines) {
             glsl_pipeline_changed();
         }
         for (GLuint& s : p->stage) take(s, 0u);
+        take(p->compute, 0u);
         take(p->active, 0u);
+        label_drop(GL_PROGRAM_PIPELINE, pipelines[i]);
         *p = {};
     }
 }
@@ -85,12 +94,14 @@ void glBindProgramPipeline(GLuint pipeline) {
     if (g.bound_pipeline == pipeline) return;
     g.bound_pipeline = pipeline;
     glsl_pipeline_changed();
+    if (!glsl_in_use()) subroutines_reset(~0u);
 }
 
 void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
     if (gl_compile([=] { glUseProgramStages(pipeline, stages, program); })) return;
     GlContext& g = ctx();
-    const GLbitfield all = GL_VERTEX_SHADER_BIT | GL_FRAGMENT_SHADER_BIT | (gs_ok() ? GL_GEOMETRY_SHADER_BIT : 0u);
+    const GLbitfield all = GL_VERTEX_SHADER_BIT | GL_FRAGMENT_SHADER_BIT | (gs_ok() ? GL_GEOMETRY_SHADER_BIT : 0u) | (compute_ok() ? GL_COMPUTE_SHADER_BIT : 0u) |
+                           (tess_ok() ? GL_TESS_CONTROL_SHADER_BIT | GL_TESS_EVALUATION_SHADER_BIT : 0u);
     if (stages != GL_ALL_SHADER_BITS && (stages & ~all)) return set_err(GL_INVALID_VALUE);
     GlPipeline* p = use(pipeline);
     if (!p || (program && !glsl_separable(program))) return;
@@ -98,9 +109,13 @@ void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
     if (bound && g.xfb.recording()) return set_err(GL_INVALID_OPERATION);
     if (bound) glsl_pipeline_changed();
     const uint32_t has = program ? glsl_stages(program) : 0u;
-    for (uint32_t s = 0; s < 3; ++s)
+    for (uint32_t s = 0; s < kGlStages; ++s)
         if (stages & kStageBit[s]) take(p->stage[s], has >> s & 1u ? program : 0u);
+    if (stages & GL_COMPUTE_SHADER_BIT) take(p->compute, has >> kGlStages ? program : 0u);
     p->validated = false;
+    uint32_t changed = stages & GL_COMPUTE_SHADER_BIT ? 1u << kGlStages : 0u;
+    for (uint32_t s = 0; s < kGlStages; ++s) changed |= stages & kStageBit[s] ? 1u << s : 0u;
+    if (bound && !glsl_in_use()) subroutines_reset(changed);
 }
 
 void glActiveShaderProgram(GLuint pipeline, GLuint program) {
@@ -122,6 +137,14 @@ void glGetProgramPipelineiv(GLuint pipeline, GLenum pname, GLint* params) {
         if (!gs_ok()) return set_err(GL_INVALID_ENUM);
         *params = static_cast<GLint>(p->stage[2]);
         break;
+    case GL_TESS_CONTROL_SHADER: case GL_TESS_EVALUATION_SHADER:
+        if (!tess_ok()) return set_err(GL_INVALID_ENUM);
+        *params = static_cast<GLint>(p->stage[pname == GL_TESS_CONTROL_SHADER ? 3 : 4]);
+        break;
+    case GL_COMPUTE_SHADER:
+        if (!compute_ok()) return set_err(GL_INVALID_ENUM);
+        *params = static_cast<GLint>(p->compute);
+        break;
     case GL_VALIDATE_STATUS: *params = p->validated; break;
     case GL_INFO_LOG_LENGTH: {
         GLint n = 0;
@@ -138,7 +161,7 @@ void glValidateProgramPipeline(GLuint pipeline) {
     GlPipeline* p = use(pipeline);
     if (!p) return;
     p->log = glsl_pipeline_invalid(p->stage);
-    if (!p->log && !p->stage[0] && !p->stage[1]) p->log = "error: the pipeline has no programs";
+    if (!p->log && !p->stage[0] && !p->stage[1] && !p->compute) p->log = "error: the pipeline has no programs";
     p->validated = !p->log;
 }
 

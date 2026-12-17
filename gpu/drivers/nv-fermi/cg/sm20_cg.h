@@ -19,6 +19,10 @@ namespace fb::nvf {
 //    FP kFragCoord.y and kPointCoord.y (t) are transformed with these.
 //  - IR sampler unit u uses TIC index and TSC index unit_map[u] (u without a map).
 //  - Varyings by semantic: sm20_attr_addr(). FP colour output n goes to render target n.
+//  - Compute: code has no SPH (CP_START_ID at the first instruction, as Mesa nvc0), shared_bytes of s[] per
+//    block, block size = Module::local_size. Storage buffer b reads c[0][kSm20BufInfo + 16 b]: u64 address,
+//    u32 bytes accessible (the size rounded down to whole dwords); accesses outside are dropped, loads give 0.
+inline constexpr uint32_t kSm20BufInfo = 0x20, kSm20MaxBufs = 16; // after the 0x20 bytes above, up to 0x120
 // l[] per thread: Mesa nvc0_screen_resize_tls_area refuses (l[] * 32 + call stack) per warp of 1 MiB or more
 inline constexpr uint32_t kSm20LocalMax = (0x100000 - 0x200) / 32 & ~0xfu;
 
@@ -40,10 +44,14 @@ struct Sm20Program {
     uint8_t clip_mask = 0;     // VP: clip distances written
     uint8_t color_mask = 0;    // FP: render targets written
     bool kills = false;        // FP: discard (SPH kill flag set)
+    bool dual_source = false;  // FP: writes the second colour, in the registers of render target 1
     bool writes_depth = false; // FP: depth output (SPH flag set; deactivate ZCULL as Mesa does)
     bool early_depth = false;  // FP: module allows early fragment tests (no discard / depth write)
     bool point_size = false;   // VP: writes point size
     bool vertex_id = false, instance_id = false; // VP: system value inputs
+    uint32_t shared_bytes = 0; // CP: s[] per block
+    uint32_t sbuf_mask = 0;    // CP: storage buffer bindings accessed (buffer info in c[0])
+    bool barriers = false;     // CP: BAR.SYNC
     uint32_t insns = 0;        // instructions
     uint32_t spills = 0;       // spilled values
 };

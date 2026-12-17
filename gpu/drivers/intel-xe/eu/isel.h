@@ -1,4 +1,4 @@
-// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc and compute.cc
+// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc, tess.cc and compute.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -53,6 +53,7 @@ private:
     uint32_t push_base = 0, setup_base = 0;
     bool returned = false;
     bool halts = false; // KILL ends the pixel with HALT
+    bool live = false;  // stores are only for the pixels in live_flag
     // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs
     struct Flow {
         bool loop, ret;
@@ -91,12 +92,22 @@ private:
         uint32_t vertices = 0;                            // first GRF of the input vertex handles
         uint32_t max = 0, total = 0, stride = 0, base = 0; // vertices; OWORDs of a vertex and before the first
         uint32_t n = 0;                                   // fixed: vertices written
-        bool fixed = false, cuts = false, guard = false, ended = false;
-        Opnd handle, count, off, bits;                    // URB handle; vertices so far, their OWORDs, strip ends of the last 32
+        uint32_t ctl_bits = 0;                            // of control data: strip ends (cuts) or streams (sid)
+        bool fixed = false, cuts = false, sid = false, guard = false, ended = false;
+        Opnd handle, count, off, bits;                    // URB handle; vertices so far, their OWORDs, control data not yet written
         Opnd even;                                        // CgOptions::gs_strip: 0 for an odd triangle, else 1 << 30
-        Vec<uint32_t> words;                              // fixed: strip ends
+        Vec<uint32_t> words;                              // fixed: control data
         Vec<GsVertexIn> in, used;                         // read at the start / by the current IR instruction
     } gs;
+    // control and evaluation shaders, with the vertex handles and inputs of gs
+    struct {
+        const PatchLayout* layout = nullptr;
+        bool flip = false;      // isolines: the first two outer levels change places
+        Opnd patch, own;        // URB handle of the patch; OWORDs to the vertex of this invocation, unless there is only one
+        Opnd own_in;            // handle of the input vertex with the number of the invocation
+        Vec<uint8_t> is_id;     // temp components that hold that number
+        Vec<GsVertexIn> used;   // outputs read by the current IR instruction
+    } tess;
 
     uint32_t new_v(uint32_t grfs, RegKind kind = RegKind::kValue);
     Opnd vtmp(Type t);
@@ -139,13 +150,15 @@ private:
     bool overlaps(const gpu::shader::Inst& in) const;
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
     void store(const gpu::shader::Dst& d, uint32_t c, Opnd v);
+    void live_only(VInst& send);
+    void live_vec4(bool one);
+    Opnd of_vertex(Opnd v);
 
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
     void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
     void mul_word(Opnd d, Opnd a, Opnd w);
     void imul(Opnd d, Opnd a, Opnd b);
     void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
-    void f2int(Opnd d, Opnd x, bool sign);
     void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat);
     void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);
     void inst(const gpu::shader::Inst& in);
@@ -165,6 +178,7 @@ private:
     bool int_texture(uint32_t unit) const;
     void cube_coord(Opnd c[3]);
     void kill(const gpu::shader::Inst& in);
+    Opnd vote(const gpu::shader::Inst& in); // the same in all channels
     Opnd payload(uint32_t grfs, bool last = false);
     void msg_mov(Opnd msg, uint32_t k, Opnd v); // value at GRF k of a payload
     void msg_header(Opnd msg, Opnd v);
@@ -201,10 +215,25 @@ private:
     void gs_vertex(uint32_t at, const Opnd* off, bool eot);
     Opnd live_or_zero(Opnd v);
     Opnd gs_input(const gpu::shader::Src& s, uint32_t comp);
-    void gs_emit();
+    void gs_emit(uint32_t stream);
     void gs_end_prim();
-    void gs_write_cuts();
+    void gs_write_ctl();
     void gs_end();
+
+    bool fixed_inputs(Vec<GsVertexIn>& need) const; // read from a vertex known at compile time, or from the patch
+
+    // tess.cc
+    const char* hs_prologue();
+    const char* ds_prologue();
+    uint32_t patch_slot(const gpu::shader::Io& io) const;
+    bool by_id(const gpu::shader::Src& s) const; // the index is the invocation id
+    Opnd hs_handle(Opnd idx, uint32_t first);
+    Opnd vertex_offset(const gpu::shader::Src& s);
+    void patch_read(const gpu::shader::Io& io, const gpu::shader::Src& s, Opnd c[4]);
+    void tess_read(const gpu::shader::Src& s, GsVertexIn& e);
+    Opnd hs_output(const gpu::shader::Src& s, uint32_t comp);
+    void hs_store(const gpu::shader::Dst& d);
+    void hs_end();
 
     // geom60.cc
     const char* gs6_prologue();
@@ -222,6 +251,7 @@ private:
     void mem_atomic(const gpu::shader::Inst& in);
     void atomic_result(const gpu::shader::Inst& in, Opnd old);
     ImageAccess image_access(uint32_t unit) const;
+    Opnd y_tiled(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opnd z, Opnd pitch);
     void image(const gpu::shader::Inst& in);
     void raw_image(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
                    uint32_t back, Opnd raw[4]);

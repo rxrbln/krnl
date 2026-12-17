@@ -56,7 +56,7 @@ def check(proc, virgl):
     driver = "virtio-virgl" if virgl else "boot-fb"
     demo = prompt(proc, "gldemo 2")
     if (f"[gldemo] drv={driver} " not in demo or
-            not re.search(r"\[gldemo\] done rendered=2 ver=2\.1 krnl-gl .* err=0\b", demo)):
+            not re.search(r"\[gldemo\] done rendered=2 ver=\d\.\d krnl-gl .* err=0\b", demo)):
         raise SystemExit(f"gldemo GLSL check failed on {driver}")
 
     info = prompt(proc, "glgears --info")

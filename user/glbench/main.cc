@@ -2,46 +2,17 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "GL/gl.h"
+#include "bench.h"
 #include "libc/fcntl.h"
-#include "libc/stdio.h"
 #include "libc/stdlib.h"
+#include "libc/string.h"
 #include "libc/unistd.h"
+
+using namespace glbench;
 
 namespace {
 
-constexpr uint32_t kMinTime = 300000; // us per measurement
-
 int g_clock = -1;
-
-uint32_t now_us() {
-    char buf[96];
-    const int n = static_cast<int>(pread(g_clock, buf, sizeof(buf), 0));
-    uint32_t us = 0;
-    for (int i = 0; i + 3 < n; ++i) {
-        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=') continue;
-        for (int j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint32_t>(buf[j] - '0');
-        break;
-    }
-    return us;
-}
-
-// Repeats f until kMinTime has passed; reports the time of one call
-template <class F> void bench(const char* name, uint32_t per_call, const F& f) {
-    f(); // shaders, textures and buffers exist from here on
-    glFinish();
-    uint32_t n = 0, batch = 1, t = 0;
-    const uint32_t t0 = now_us();
-    do {
-        for (uint32_t i = 0; i < batch; ++i) f();
-        n += batch;
-        glFinish();
-        t = now_us() - t0;
-        if (t < kMinTime / 8u) batch *= 2u;
-    } while (t < kMinTime);
-    const uint64_t ns = uint64_t{t} * 1000u / (uint64_t{n} * per_call);
-    printf("%-28s %8u.%02u us  (%u)\n", name, static_cast<uint32_t>(ns / 1000u), static_cast<uint32_t>(ns % 1000u / 10u), n * per_call);
-}
 
 void quad(float x, float y, float s) {
     glBegin(GL_QUADS);
@@ -79,15 +50,38 @@ void gpu_status(const char* when) {
 
 } // namespace
 
-extern "C" int main(int, char**) {
+uint32_t glbench::now_us() {
+    char buf[96];
+    const int n = static_cast<int>(pread(g_clock, buf, sizeof(buf), 0));
+    uint32_t us = 0;
+    for (int i = 0; i + 3 < n; ++i) {
+        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=') continue;
+        for (int j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint32_t>(buf[j] - '0');
+        break;
+    }
+    return us;
+}
+
+extern "C" int main(int argc, char** argv) {
     if (!glCreateContext()) return printf("[glbench] no GL context\n"), 1;
     g_clock = open("/dev/time", O_RDONLY);
     if (g_clock < 0) return printf("[glbench] no clock\n"), 1;
     printf("[glbench] %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    if (argc > 1 && strcmp(argv[1], "raster") == 0) {
+        const uint32_t wrong = raster_tests();
+        printf("[glbench] %u wrong pictures\n", wrong);
+        return wrong != 0;
+    }
     glViewport(0, 0, 1024, 768);
     glMatrixMode(GL_PROJECTION), glLoadIdentity(), glOrtho(0, 1024, 0, 768, -1, 1);
     glMatrixMode(GL_MODELVIEW), glLoadIdentity();
     glDisable(GL_DEPTH_TEST);
+    if (argc > 1 && strcmp(argv[1], "glsl") == 0) {
+        const uint32_t bad = glsl_tests();
+        gpu_status("after shaders");
+        printf("[glbench] %u programs not built\n", bad);
+        return bad != 0;
+    }
     auto* px = static_cast<uint8_t*>(malloc(1024u * 768u * 4u));
     if (!px) return 1;
     GLuint tex = 0;
@@ -148,19 +142,47 @@ extern "C" int main(int, char**) {
         for (int i = 0; i < 100; ++i, ++k) glBlendFunc(k & 1u ? GL_ONE : GL_SRC_ALPHA, k & 2u ? GL_ZERO : GL_ONE), quad(10, 10, 8);
     });
     glDisable(GL_BLEND);
+    // One triangle from a part of a vertex buffer that changes each time
+    for (uint32_t i = 0; i < 4096u; ++i) px[i] = 0;
+    GLuint vbo = 0;
+    glGenBuffers(1, &vbo), glBindBuffer(GL_ARRAY_BUFFER, vbo), glEnableClientState(GL_VERTEX_ARRAY);
+    for (uint32_t kib = 64; kib <= 16384; kib *= 16u) {
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(kib) << 10, nullptr, GL_DYNAMIC_DRAW);
+        char name[40];
+        snprintf(name, sizeof(name), "update 4 KiB of %u KiB + draw", kib);
+        uint32_t at = 0;
+        bench(name, 1, [&] {
+            glBufferSubData(GL_ARRAY_BUFFER, at, 4096, px);
+            glVertexPointer(2, GL_FLOAT, 8, reinterpret_cast<const void*>(static_cast<uintptr_t>(at)));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            at = at + 4096u < kib << 10 ? at + 4096u : 0u;
+        });
+    }
+    glDisableClientState(GL_VERTEX_ARRAY), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &vbo);
     // Float images: definition without data, and reads of the whole image
     if (auto* f = static_cast<GLfloat*>(malloc(1024u * 1024u * 16u))) {
-        const auto define = [&](GLenum fmt, int n) { glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(fmt), n, n, 0, GL_RGBA, GL_FLOAT, nullptr); };
-        bench("define RGBA32F 1024x1024", 1, [&] { define(GL_RGBA32F, 1024), glFinish(); });
-        bench("get RGBA32F 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, f); });
-        define(GL_RGBA16F, 1024);
-        bench("get RGBA16F 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, f); });
-        define(GL_RGBA8, 1024);
-        bench("get RGBA8 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, f); });
+        const struct { const char* name; GLint fmt; GLenum type; } images[] = {
+            {"RGBA32F", GL_RGBA32F, GL_FLOAT}, {"RGBA16F", GL_RGBA16F, GL_FLOAT}, {"RGBA8", GL_RGBA8, GL_UNSIGNED_BYTE}};
+        for (const auto& im : images) {
+            const auto define = [&] { glTexImage2D(GL_TEXTURE_2D, 0, im.fmt, 1024, 1024, 0, GL_RGBA, im.type, nullptr); };
+            char name[40];
+            if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);
+            if (define(), glGetError()) {
+                snprintf(name, sizeof(name), "%s 1024x1024", im.name);
+                printf("%-34s not supported: texture refused\n", name);
+                continue;
+            }
+            snprintf(name, sizeof(name), "define %s 1024x1024", im.name);
+            bench(name, 1, [&] { define(), glFinish(); });
+            snprintf(name, sizeof(name), "get %s 1024x1024", im.name);
+            bench(name, 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, im.type, f); });
+        }
         free(f);
     }
     if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);
     free(px);
+    const uint32_t wrong = raster_tests();
+    printf("[glbench] %u wrong pictures\n", wrong);
     close(g_clock);
-    return 0;
+    return wrong != 0;
 }

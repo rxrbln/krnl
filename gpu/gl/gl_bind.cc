@@ -9,6 +9,7 @@ namespace glint {
 namespace {
 constexpr GLuint kMaxAttribs = gpu::pipe::kMaxAttribs;
 constexpr GLsizei kInitialStride = 16;
+} // namespace
 
 // Entries [first, first + count) of the limit binding points
 bool bind_range(GLuint first, GLsizei count, GLuint limit) {
@@ -17,7 +18,6 @@ bool bind_range(GLuint first, GLsizei count, GLuint limit) {
     if (first > limit || static_cast<GLuint>(count) > limit - first) return set_err(GL_INVALID_OPERATION), false;
     return true;
 }
-} // namespace
 
 void attribs_init(GlVertexAttrib* a) {
     for (uint32_t i = 0; i < kMaxAttribs; ++i) {
@@ -36,7 +36,7 @@ void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integ
 
 void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel) {
     if (index >= kMaxAttribs || rel >= kMaxVertexStride) return set_err(GL_INVALID_VALUE);
-    const uint32_t types = integer ? kArrAll & ~kArrFloats : kArrAll | kArrPacked | arr_type(GL_FIXED);
+    const uint32_t types = integer ? kArrAll & ~kArrFloats : kArrAll | kArrPacked | kArrPackedFloat | arr_type(GL_FIXED);
     if (!array_args(types, 1, 4, !integer, size, type, 0, nullptr)) return;
     if (size == GL_BGRA && !norm) return set_err(GL_INVALID_OPERATION);
     a[index].size = size, a[index].type = type, a[index].normalized = norm, a[index].integer = integer, a[index].rel = rel;
@@ -82,7 +82,7 @@ bool vertex_indexed(GLenum target, GLuint index, GLint64& v) {
     if (target != GL_VERTEX_BINDING_DIVISOR && target != GL_VERTEX_BINDING_OFFSET && target != GL_VERTEX_BINDING_STRIDE &&
         target != GL_VERTEX_BINDING_BUFFER)
         return false;
-    if (!ctx().glsl) return false;
+    if (!has_glsl(ctx())) return false;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE), true;
     vertex_binding_get(ctx().attribs[index].bind, target, v);
     return true;
@@ -134,11 +134,12 @@ namespace {
 void bind_buffers(GLenum target, GLuint first, GLsizei count, const GLuint* buffers, const GLintptr* offsets, const GLsizeiptr* sizes) {
     if (begin_reject()) return;
     GlContext& g = ctx();
-    const bool ubo = target == GL_UNIFORM_BUFFER && ubo_ok();
+    BufSlots s;
+    const bool ubo = buf_slots(target, s);
     if (!ubo && (target != GL_TRANSFORM_FEEDBACK_BUFFER || !xfb_ok())) return set_err(GL_INVALID_ENUM);
     if (!ubo && g.xfb.active) return set_err(GL_INVALID_OPERATION);
-    if (!bind_range(first, count, ubo ? kMaxUboBindings : abi::kPipeMaxStreamBuffers)) return;
-    const GLintptr align = ubo ? static_cast<GLintptr>(kUboAlign) : 4;
+    if (!bind_range(first, count, ubo ? s.n : abi::kPipeMaxStreamBuffers)) return;
+    const GLintptr align = ubo ? static_cast<GLintptr>(s.align) : 4;
     for (GLuint i = 0; i < static_cast<GLuint>(count); ++i) {
         const GLuint id = buffers ? buffers[i] : 0u;
         size_t off = 0, size = 0;
@@ -147,13 +148,13 @@ void bind_buffers(GLenum target, GLuint first, GLsizei count, const GLuint* buff
             continue;
         }
         if (id && offsets) {
-            if (offsets[i] < 0 || sizes[i] <= 0 || offsets[i] % align || (!ubo && sizes[i] % align)) {
+            if (offsets[i] < 0 || sizes[i] <= 0 || (offsets[i] & (align - 1)) || (!ubo && (sizes[i] & (align - 1)))) {
                 set_err(GL_INVALID_VALUE);
                 continue;
             }
             off = static_cast<size_t>(offsets[i]), size = static_cast<size_t>(sizes[i]);
         }
-        if (ubo) g.ubo.bind[first + i] = {id, off, size};
+        if (ubo) s.bind[first + i] = {id, off, size};
         else g.xfb.bind[first + i] = {id, off, size};
     }
 }
@@ -208,8 +209,6 @@ void glBindSamplers(GLuint first, GLsizei count, const GLuint* samplers) {
     }
     ctx().state_dirty = true;
 }
-// There are no image units without GL_ARB_shader_image_load_store
-void glBindImageTextures(GLuint first, GLsizei count, const GLuint*) { bind_range(first, count, 0u); }
 void glBindVertexBuffers(GLuint first, GLsizei count, const GLuint* buffers, const GLintptr* offsets, const GLsizei* strides) {
     if (!begin_reject() && !vao_missing()) vertex_buffers(ctx().attribs, first, count, buffers, offsets, strides);
 }

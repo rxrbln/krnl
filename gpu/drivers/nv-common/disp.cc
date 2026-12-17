@@ -750,6 +750,31 @@ bool alloc_objects(Gpu& d) {
 
 } // namespace
 
+// Core channel mirrors of HEAD_SET_OFFSET (0x610a84) and HEAD_SET_STORAGE (0x610b20), +4 armed, after
+// nouveau g84.c g84_disp_core_mthd_head, which g94/gt215 (GF100) use as well
+void disp_scanout_status(Gpu& d, gpu::Vec<char>& out, bool (*copy)(Gpu& g, uint64_t surf, uint64_t& key, uint32_t& pitch)) {
+    if (!d.disp || !D(d).evo) return;
+    const uint32_t h = D(d).head;
+    const uint64_t surf = uint64_t{d.mmio.rd(head_mirror(h, 0x610a84, true))} << 8;
+    const uint32_t storage = d.mmio.rd(head_mirror(h, 0x610b20, true));
+    const bool linear = storage & 1u << 20;
+    uint64_t key = surf;
+    uint32_t pitch = storage & 0xfff00;
+    char buf[80];
+    size_t n = 0;
+    if (!linear && !(copy && copy(d, surf, key, pitch))) {
+        n = usr::append_str(buf, n, " scanout_blocklinear=");
+        n = usr::append_uint(buf, n, surf);
+    } else {
+        n = usr::append_str(buf, n, " scanout=");
+        n = key >= d.scanout_vram ? usr::append_uint(buf, n, key - d.scanout_vram) : usr::append_str(buf, n, "below");
+        n = usr::append_str(buf, n, ":");
+        n = usr::append_uint(buf, n, pitch);
+        if (!linear) n = usr::append_str(buf, n, " scanout_copy=1");
+    }
+    (void)out.append(buf, n);
+}
+
 bool disp_flip(Gpu& d, uint64_t surf, uint32_t blocks, bool vsync) {
     Disp& s = D(d);
     service(d);

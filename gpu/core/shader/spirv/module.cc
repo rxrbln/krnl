@@ -47,6 +47,7 @@ constexpr uint32_t kCaps[] = {
     CapSampledCubeArray, CapImageQuery, CapDerivativeControl, CapUniformBufferArrayDynamicIndexing,
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
     CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer, CapGeometry, CapGeometryPointSize,
+    CapTessellation, CapTessellationPointSize,
     CapSampleRateShading, CapInterpolationFunction, CapMultiViewport, CapShaderViewportIndexLayerEXT,
 };
 
@@ -267,7 +268,8 @@ bool Front::pass_a() {
         case OpEntryPoint: {
             uint32_t words;
             if (in.wc < 4 || !str_ok(in, 3, words)) return fail("bad entry point");
-            const uint32_t model = opt_.stage == Stage::kVertex ? 0 : opt_.stage == Stage::kGeometry ? 3 : opt_.stage == Stage::kFragment ? 4 : 5;
+            constexpr uint8_t kModels[] = {0, 4, 5, 3, 1, 2}; // in the order of Stage
+            const uint32_t model = kModels[static_cast<uint8_t>(opt_.stage)];
             if (entry_func_ == kNo && in[1] == model && (!opt_.entry || str_eq(in, 3, opt_.entry)))
                 entry_func_ = in[2], entry_ = off;
             break;
@@ -276,6 +278,10 @@ bool Front::pass_a() {
         case OpExecutionModeId:
             if (in.wc < 3) return fail("short instruction", in.op);
             if (in[1] != entry_func_) break;
+            if (tess_stage()) {
+                if (!tess_mode(in[2], in.wc >= 4 ? in[3] : 0, tess_)) return fail("unsupported execution mode", in[2]);
+                break;
+            }
             switch (in[2]) {
             case ModeOriginUpperLeft: upper_left_ = true; break;
             case ModeOriginLowerLeft: upper_left_ = false; break;
@@ -916,6 +922,13 @@ bool Front::define_var(const In& in, bool local) {
     case ScInput: {
         v.backing = kBIn;
         const uint32_t bi = deco(in[2]).builtin;
+        if (tess_stage()) {
+            if (!per_vertex(in[2], t)) break;
+            const Type* e = t->kind == kTArr ? ty(t->elem) : nullptr;
+            if (!e || !e->slots || e->slots == kNo || !t->count || t->count > kMaxPatchVertices) return fail("bad tessellation shader input");
+            v.vslots = e->slots;
+            break;
+        }
         if (m_.stage != Stage::kGeometry || bi == BiPrimitiveId || bi == BiInvocationId) break;
         const Type* e = t->kind == kTArr ? ty(t->elem) : nullptr;
         if (!e || !e->slots || e->slots == kNo || t->count != gs_prim_vertices(m_.gs_in)) return fail("bad geometry shader input");
@@ -926,6 +939,14 @@ bool Front::define_var(const In& in, bool local) {
     case ScPrivate:
     case ScFunction:
         if (!t->slots || t->slots == kNo) return fail("variable type too large or unsupported");
+        if (sc == ScOutput && m_.stage == Stage::kTessCtrl) {
+            v.backing = kBControl;
+            if (!per_vertex(in[2], t)) break;
+            const Type* e = t->kind == kTArr ? ty(t->elem) : nullptr;
+            if (!e || !e->slots || !t->count || t->count > kMaxPatchVertices) return fail("bad control shader output");
+            v.vslots = e->slots;
+            break;
+        }
         v.backing = sc == ScOutput ? kBOut : kBReg;
         v.base = temp(t->slots, 1);
         if (sc == ScOutput) {
@@ -960,10 +981,13 @@ bool Front::define_var(const In& in, bool local) {
     if (vars_.failed() || ptrs_.failed()) return fail("out of memory");
     x.kind = kIdPtr, x.type = in[1], x.a = static_cast<uint32_t>(ptrs_.size() - 1);
     if (init != kNo) {
-        if (v.backing != kBReg && v.backing != kBOut) return fail("unsupported variable initializer");
+        if (v.backing != kBReg && v.backing != kBOut && v.backing != kBControl) return fail("unsupported variable initializer");
         Vec<Inst>* saved = out_;
         if (!local) out_ = &pro_;
-        const bool r = store(in[2], init);
+        const Type* it = val_type(init);
+        const bool r = v.backing != kBControl          ? store(in[2], init)
+                       : !it || it->slots != t->slots ? fail("bad variable initializer")
+                                                       : control_init(in[2], init);
         out_ = saved;
         if (!r) return false;
     }
@@ -1029,6 +1053,12 @@ bool Front::map_input(Var& v) {
         if (m_.stage == Stage::kCompute) {
             if (l.builtin == kNo) return fail("compute shader input without built-in");
             if (!compute_input(l.builtin, sem)) return false;
+        } else if (tess_stage() && l.builtin != kNo) {
+            if (!tess_input(l, sem, index)) return false;
+            if (sem == Sem::kCullDist && !opt_.cull_distance) { // reads are undefined
+                for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = imm_s(0);
+                continue;
+            }
         } else if (m_.stage == Stage::kGeometry && l.builtin != kNo) {
             switch (l.builtin) {
             case BiPrimitiveId: sem = Sem::kPrimitiveId; break;
@@ -1055,6 +1085,7 @@ bool Front::map_input(Var& v) {
             case BiInstanceIndex: case BiInstanceId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kInstanceId; break;
             case BiFragCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kFragCoord; break;
             case BiFrontFacing: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kFrontFace; break;
+            case BiHelperInvocation: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kHelper; break;
             case BiPointCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPointCoord; break;
             case BiPrimitiveId: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPrimitiveId; break;
             case BiLayer: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kLayer; break;
@@ -1078,11 +1109,12 @@ bool Front::map_input(Var& v) {
             }
         } else {
             if (l.loc == kNo || l.loc >= 64) return fail("input without valid Location");
-            if (l.flags & kDPatch || (l.flags & kDSample && !opt_.sample_shading)) return fail("unsupported input interpolation");
+            if (l.flags & kDPatch && m_.stage == Stage::kTessEval) sem = Sem::kPatch;
+            else if (l.flags & kDPatch || (l.flags & kDSample && !opt_.sample_shading)) return fail("unsupported input interpolation");
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
-        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem >= Sem::kSampleId) ip = Interp::kFlat;
+        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem == Sem::kHelper || (sem >= Sem::kSampleId && sem < Sem::kPatch)) ip = Interp::kFlat;
         else if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
@@ -1322,7 +1354,7 @@ bool Front::assign_bindings() {
         m_.cbuf(0, push_vec4s_);
         if (refl_) refl_->push_constant_size = push_size_;
     }
-    if ((m_.stage == Stage::kCompute || !sbufs_.empty()) && !assign_compute()) return false;
+    if ((m_.stage == Stage::kCompute || !sbufs_.empty() || !imgs_.empty()) && !assign_compute()) return false;
     return ok() && !m_.failed();
 }
 
@@ -1363,7 +1395,8 @@ bool Front::run() {
     for (Id& x : ids_) x.blk = kNo;
     for (uint32_t& d : deco_index_) d = kNo;
     upper_left_ = opt_.stage != Stage::kFragment;
-    if (!pass_a() || !finish_decorations() || !pass_b()) return false;
+    tess_ = opt_.tess;
+    if (!pass_a() || (tess_stage() && !tess_modes()) || !finish_decorations() || !pass_b()) return false;
     if (opt_.stage == Stage::kFragment && !upper_left_) return fail("fragment shader without OriginUpperLeft");
     if (opt_.stage == Stage::kCompute && !compute_modes()) return false;
     if (opt_.stage == Stage::kGeometry && gs_modes_ != 7) return fail("geometry shader without primitive types or vertex count");
@@ -1406,26 +1439,31 @@ namespace gpu::shader {
 
 bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out, SpirvReflection* refl,
                  SpirvError* err) {
+    out = Module{}; // what both had is from before the session
     if (refl) *refl = SpirvReflection{};
-    // Opposite byte order (SPIR-V 2.3: the magic number gives the endianness): parse a swapped copy.
-    Vec<uint32_t> swapped;
-    if (words && count && words[0] == __builtin_bswap32(spv::kMagic)) {
-        if (!swapped.resize(count)) {
-            if (err) *err = SpirvError{"out of memory", 0, 0};
-            out = Module{};
-            return false;
+    SpirvError e;
+    bool ok = false;
+    const bool fits = usr::Session::run([&] {
+        // Opposite byte order (SPIR-V 2.3: the magic number gives the endianness): parse a swapped copy.
+        const uint32_t* w = words;
+        Vec<uint32_t> swapped;
+        if (w && count && w[0] == __builtin_bswap32(spv::kMagic)) {
+            (void)swapped.resize(count);
+            for (size_t i = 0; i < swapped.size(); ++i) swapped[i] = __builtin_bswap32(w[i]);
+            w = swapped.data();
         }
-        for (size_t i = 0; i < count; ++i) swapped[i] = __builtin_bswap32(words[i]);
-        words = swapped.data();
-    }
-    spv::Front f(words, count, opt, out, refl);
-    const bool r = f.run();
-    if (err) *err = f.err;
-    if (!r) {
-        out = Module{};
-        if (refl) *refl = SpirvReflection{};
-    }
-    return r;
+        Module made;
+        SpirvReflection r;
+        spv::Front f(w, count, opt, made, refl ? &r : nullptr);
+        ok = f.run();
+        e = f.err;
+        if (!ok) return;
+        out = static_cast<Module&&>(made); // the moves allocate nothing
+        if (refl) *refl = static_cast<SpirvReflection&&>(r);
+    });
+    if (!fits) e.msg = "out of memory", e.no_memory = true;
+    if (err) *err = e;
+    return fits && ok;
 }
 
 } // namespace gpu::shader

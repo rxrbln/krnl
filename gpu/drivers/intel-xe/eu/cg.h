@@ -1,4 +1,4 @@
-// Intel shader compiler (Gfx12, Gfx7.5, Gfx6): vendor-neutral shader IR to EU programs (SIMD8 VS and GS,
+// Intel shader compiler (Gfx12, Gfx7.5, Gfx6): vendor-neutral shader IR to EU programs (SIMD8 VS, HS, DS and GS,
 // SIMD8 and SIMD16 FS, either for CS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -21,16 +21,21 @@ struct Gen; // gen.h
 //    driver gathers them from the bound constant buffers into one 3DSTATE_CONSTANT_XS buffer. Entries
 //    with binding kDriverCb hold driver values: VS (vertex id base u32 = indexed ? base_vertex : first,
 //    0, 0, 0); FS (fragcoord y scale, fragcoord y offset, 0, 0) as f32; CS vec4 0 the workgroup counts, vec4 1 + u
-//    (width, height, depth or layers, texels per row) of image unit u, all u32.
+//    (width, height, depth or layers, texels per row) of image unit u, all u32. Images of VS, GS and FS have the same place.
 //  - VS: inputs are vertex elements in Program::vs_attrs order, 4 dwords each, then one element whose
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
 //  - GS: compiled for the vertex shader's VUE (CgOptions::prev_vue), which it reads through the vertex handles; writes the
 //    same kind of VUE per vertex, with the layer and the viewport index in dwords 1 and 2 of the header.
+//  - Control shaders (HS, Gfx12): compiled for the vertex shader's VUE, the vertices of the input patch and whether the domain of
+//    the evaluation shader is isolines; MULTI_PATCH dispatch with Program::gs_invocations instances, vertex handles and, with
+//    gs_prim_id, the primitive ids. Outputs go to the URB entry of the patch, Program::patch, with the reversed patch header.
+//  - Evaluation shaders (DS): compiled for that layout (CgOptions::prev_patch); SINGLE_PATCH dispatch without pushed patch data,
+//    W coordinate for triangles; write a VUE like a VS.
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
-//  - CS: image unit u at ImageAccess::bti (buffer surfaces of kImageTexels texels each from the start of the level). The push
+//  - Image unit u at ImageAccess::bti (buffer surfaces of kImageTexels texels each from the start of the level). CS: the push
 //    constants are cross-thread constants, followed per thread by a GRF of 16-bit local ids for each dimension in local_ids;
 //    invocation n runs on channel n % simd of thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface
 //    instead, what generations before Gfx9 take, whose typed messages read too few formats.
@@ -63,7 +68,10 @@ inline constexpr uint32_t kBtEnd = 240;         // binding table indices from he
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
 inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60; // of a workgroup; on Gfx6
 inline constexpr uint32_t kCsScratchSlots = 128;
-inline constexpr uint32_t kBtShared = kBtGather, kCsSizes = 1 + kMaxImageUnits; // CS on Gfx6
+inline constexpr uint32_t kBtShared = kBtGather; // CS on Gfx6
+// Vec4s of kDriverCb after the sizes of images. Raw buffers in Y tiles: column and row of the level, rows from layer to layer,
+// for 3D also columns from slice to slice with the level in bits 16 and up. Then the sizes of storage buffers (Gfx6)
+inline constexpr uint32_t kImagePlace = 1 + kMaxImageUnits, kCsSizes = kImagePlace + kMaxImageUnits;
 // Dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use; address of the scratch
 // memory, log2 of the bytes of a slot (10 to 21)
 enum CsThread6 : uint32_t { kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5, kCsScratch = 6, kCsScratchLog = 7 };
@@ -74,13 +82,21 @@ struct VueSlot {
     uint8_t index = 0;
 };
 
+// URB entry of a patch, all slots of 16 bytes: outer and inner levels, values of the patch, then the values of each vertex
+struct PatchLayout {
+    gpu::Vec<VueSlot> patch, vertex;
+    uint32_t vertices = 0;
+    static constexpr uint32_t kLevels = 2;
+    uint32_t owords() const { return kLevels + static_cast<uint32_t>(patch.size()) + vertices * static_cast<uint32_t>(vertex.size()); }
+};
+
 // Four components of an output from first on, written to the buffer surface of this entry
 struct StreamOut {
     gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
     uint8_t index = 0, first = 0;
 };
 
-// How a compute shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT
+// How a shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT
 // texels or from the dwords of a raw buffer.
 struct ImageAccess {
     enum class Pack : uint8_t { kNative, kUnorm, kUint, kUfloat, kSnorm, kSint, kFloat }; // the last three: raw buffers only
@@ -90,6 +106,7 @@ struct ImageAccess {
     bool srgb = false, integer = false;
     bool atomic = true;             // a 32-bit integer format
     uint8_t bti = 0, surfaces = 1;  // binding table entries
+    bool tiled = false;             // a 2D surface with layers, addressed by texel; raw buffers: Y tiles (kImagePlace)
     uint8_t bytes = 0, skew = 0;    // raw buffers: texel size, 0 for typed ones, and the offset of the first texel
 };
 
@@ -104,7 +121,10 @@ struct CgOptions {
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
     bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
-    const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
+    const gpu::Vec<VueSlot>* prev_vue = nullptr; // HS, GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
+    uint32_t patch_vertices = 0;  // HS: vertices of an input patch
+    bool isolines = false;        // HS: domain of the evaluation shader, whose outer levels are in reverse order
+    const PatchLayout* prev_patch = nullptr; // DS: Program::patch of the control shader
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
     // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel, with
     // kTexSwizzle set; 0 for the entry is r g b a. Only before Gfx7.5, which has: bits 12..15, gathers of r g b a give integer 1.
@@ -122,7 +142,7 @@ struct CgOptions {
     const float (*sample_pos)[2] = nullptr;
     bool per_sample = false;
     uint32_t cs_threads = 0;      // CS: most threads of a workgroup, 0: those of the generation
-    const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
+    const ImageAccess* images = nullptr; // per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
 };
 
 struct PushRef {
@@ -157,17 +177,20 @@ struct Program {
     uint32_t rect_mask = 0;       // and of these, with coordinates in texels
     uint32_t grfs = 0;            // registers used
     uint32_t insts = 0;
-    // VS and GS
+    // VS, DS and GS
     gpu::Vec<VsAttr> vs_attrs;    // vertex elements read, in payload order
     gpu::Vec<VueSlot> vue;        // VUE slots from 2 on
     uint32_t urb_read_regs = 0;   // VS, and GS on Gfx7.5: vertex URB entry read length in 256-bit units
     uint32_t vue_slots = 0;       // total VUE slots including the header and position
     bool point_size = false, vertex_id = false, instance_id = false;
     uint8_t clip_mask = 0, cull_mask = 0; // the 8 distances in VUE slots 2 and 3: clip distance n at n, cull distances in free ones
-    // GS
+    // HS
+    PatchLayout patch;
+    // GS; HS, too: gs_entry_rows, gs_invocations (a thread each) and gs_prim_id, the latter for DS as well
     uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
     uint32_t gs_invocations = 1;
-    uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without
+    uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, or two with its stream
+    uint32_t gs_streams = 1;      // vertex streams, more than one only with points
     uint32_t gs_vertices = 0;     // vertices written when gs_fixed, the most otherwise
     bool gs_fixed = false;        // the vertex count is known: not in the URB entry, where it never is on Gfx7.5
     bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch; otherwise DUAL_INSTANCE with invocations, SINGLE without
@@ -180,6 +203,8 @@ struct Program {
     bool prim_id = false;         // FS: reads the primitive id
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
+    bool stores = false;          // FS: writes storage buffers or images, which every live pixel has to run for
+    bool early_tests = false;     // FS: depth and stencil tests come before the program
     uint8_t color_mask = 0;       // FS: render targets written
     bool per_sample = false;      // FS: one invocation per sample, only one of the programs is dispatched
     bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested

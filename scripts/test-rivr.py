@@ -91,7 +91,7 @@ def test_guest(command):
             output = receive(15)
             # The shell echoes both the command and its arguments.
             _, sep, body = output.partition(b"[sh] $ " + line.encode() + b"\n")
-            if not sep or b"user fault isolated!" in body or b"unknown command:" in body:
+            if not sep or b"user fault isolated!" in body or b"no free page: killing task" in body or b"unknown command:" in body:
                 raise RuntimeError(f"{line}: {output[-1200:]!r}")
             # A boot-time hello task may finish after the first prompt.
             tasks = set(re.findall(rb"spawned task #(\d+) \(elf-exec\)", body))

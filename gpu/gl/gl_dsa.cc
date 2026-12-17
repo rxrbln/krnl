@@ -143,6 +143,18 @@ void query_buffer(GLuint buffer, GLintptr offset, void (*get)(GLuint, GLenum, vo
 
 } // namespace
 
+// Parameters of every framebuffer, also the window's (GL 4.5 table 23.73)
+bool glint::fb_state_get(GLuint framebuffer, GLenum pname, GLint* param) {
+    switch (pname) {
+    case GL_DOUBLEBUFFER: case GL_STEREO: case GL_SAMPLES: case GL_SAMPLE_BUFFERS:
+    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: break;
+    default: return false;
+    }
+    const NamedFbo f(framebuffer, GL_FRAMEBUFFER);
+    if (f.ok && param) glGetIntegerv(pname, param);
+    return true;
+}
+
 extern "C" {
 
 // Transform feedback objects
@@ -314,18 +326,10 @@ GLenum glCheckNamedFramebufferStatus(GLuint framebuffer, GLenum target) {
     return f.ok ? glCheckFramebufferStatus(target) : 0u;
 }
 void glGetNamedFramebufferParameteriv(GLuint framebuffer, GLenum pname, GLint* param) {
-    switch (pname) {
-    case GL_DOUBLEBUFFER: case GL_STEREO: case GL_SAMPLES: case GL_SAMPLE_BUFFERS:
-    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: break;
-    default: {
-        if (!no_attach_ok()) return set_err(GL_INVALID_ENUM);
-        const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);
-        if (f.ok) glGetFramebufferParameteriv(GL_READ_FRAMEBUFFER, pname, param);
-        return;
-    }
-    }
-    const NamedFbo f(framebuffer, GL_FRAMEBUFFER);
-    if (f.ok) glGetIntegerv(pname, param);
+    if (fb_state_get(framebuffer, pname, param)) return;
+    if (!no_attach_ok()) return set_err(GL_INVALID_ENUM);
+    const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);
+    if (f.ok) glGetFramebufferParameteriv(GL_READ_FRAMEBUFFER, pname, param);
 }
 void glGetNamedFramebufferAttachmentParameteriv(GLuint framebuffer, GLenum attachment, GLenum pname, GLint* params) {
     const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);

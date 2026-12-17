@@ -48,7 +48,7 @@ void test_sig_handler(uintptr_t sig) {
 uint32_t parse_proc_field(abi::IoRing& ring, const char* path, const char* key) {
     const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
     if (fd < 0) return 0;
-    char buf[160]{};
+    char buf[512]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 90));
     if (n <= 0) return 0;
@@ -401,6 +401,53 @@ uint32_t vm_stress_round(abi::IoRing& ring, size_t chunk, uint64_t churn_total, 
     return rc;
 }
 
+// Memory that the kernel or a server keeps after the reader of a file is done with it, or was killed: a bit for each kind.
+uint32_t lost_memory(abi::IoRing& ring) {
+    static constexpr const char* kFiles[] = {"/proc/svc", "/dev/blk0"}; // of servers that keep clients' memory mapped
+    constexpr uint32_t kRounds = 40, kMay = 12; // others run at the same time
+    uint32_t bad = 0;
+    auto read_new = [&](const char* path) {
+        const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+        if (fd < 0) return false;
+        usr::SharedPage page(ring);
+        const bool ok = page.read(fd, 0) > 0;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 90));
+        return ok;
+    };
+    auto sampling = [&](const char* on) {
+        const int32_t fd = usr::p9_open(ring, "/proc/perf", abi::kOpenWrite);
+        const uint32_t len = static_cast<uint32_t>(usr::cstr_len(on));
+        const bool ok = fd >= 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                                                      reinterpret_cast<uintptr_t>(on), len, 0, 91)) > 0;
+        if (fd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 92));
+        return ok;
+    };
+    const bool sampled = sampling("on 4096");
+    uint32_t before = parse_meminfo_field(ring, "kernel_pages=");
+    for (uint32_t i = 0; i < kRounds; ++i) (void)parse_proc_field(ring, "/proc/perf", "ticks=");
+    if (!sampled || !before || parse_meminfo_field(ring, "kernel_pages=") > before + kMay) bad |= 1u;
+    if (!sampling("off")) bad |= 1u;
+
+    for (size_t f = 0; f < sizeof(kFiles) / sizeof(kFiles[0]); ++f) {
+        if (!read_new(kFiles[f]) && f == 0) bad |= 2u;
+        before = parse_meminfo_field(ring, "shm_active=");
+        for (uint32_t i = 0; i < kRounds; ++i) (void)read_new(kFiles[f]);
+        if (parse_meminfo_field(ring, "shm_active=") > before + kMay) bad |= 2u << f;
+    }
+
+    before = parse_meminfo_field(ring, "shm_active=");
+    for (uint32_t i = 0; i < kRounds; ++i) {
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 93));
+        if (pid == 0) for (;;) (void)read_new(kFiles[0]);
+        if (pid < 0) return bad | 8u;
+        usr::sleep_ms(ring, 2u + i % 3u);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 94));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 95));
+    }
+    if (parse_meminfo_field(ring, "shm_active=") > before + kMay) bad |= 8u;
+    return bad;
+}
+
 // VM scalability stress: VA reuse far beyond the address space, many mappings, SHM, task cycles, no leaks.
 uint32_t vm_stress(abi::IoRing& ring, char* out, size_t cap) {
     size_t chunk = 256u * 1024u * 1024u;
@@ -533,6 +580,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         const uint32_t rc = vm_stress(ring, out, sizeof(out));
         (void)usr::write_all(ring, 1, out, usr::cstr_len(out));
         usr::queue_exit(ring, rc);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
+    // What the kernel and servers keep (mode == 22)
+    if (mode == 22u) {
+        usr::queue_exit(ring, lost_memory(ring));
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }

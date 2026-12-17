@@ -94,7 +94,7 @@ void mark_resets(const Device& d, HwQuery& h) {
     if (d.bcs) h.blt_since = d.bcs->reset_log.count();
 }
 
-P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
+P::Query* create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     const bool stamp = type == abi::PipeQueryType::kTimestamp, timer = stamp || type == abi::PipeQueryType::kTimeElapsed;
     Device& d = dev(self);
     const bool fence = type == abi::PipeQueryType::kFence;
@@ -103,10 +103,11 @@ P::Query* create_hook(FbDev* self, abi::PipeQueryType type) {
                            : type == abi::PipeQueryType::kPrimsWritten   ? kCountWritten
                                                                          : kCountKinds;
     if (!d.r3d || (!timer && !fence && kind == kCountKinds)) return nullptr;
+    if (stream && (stream >= hw_caps(d).vertex_streams || (kind != kCountGenerated && kind != kCountWritten))) return nullptr;
     if (timer && !clock_init(*d.r3d, d)) return nullptr;
     HwQuery* h = gpu::make<HwQuery>();
     if (h) mark_resets(d, *h);
-    if (h) h->timer = timer, h->fence = fence, h->stamp = stamp, h->kind = static_cast<uint8_t>(kind);
+    if (h) h->timer = timer, h->fence = fence, h->stamp = stamp, h->kind = static_cast<uint8_t>(kind + stream);
     return reinterpret_cast<P::Query*>(h);
 }
 

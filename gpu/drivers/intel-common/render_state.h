@@ -35,36 +35,45 @@ inline float roundf_(float v) {
     return static_cast<float>(static_cast<int32_t>(v >= 0 ? v + 0.5f : v - 0.5f));
 }
 
-// The URB behind the push constants in chunks of 8 KB: vertex, then geometry shader entries
+// The URB behind the push constants: entries of each stage and where they start, in chunks of 8 KB
 struct UrbSplit {
-    uint32_t vs = 0, gs = 0, vs_start = 0, gs_start = 0;
+    uint32_t vs = 0, hs = 0, ds = 0, gs = 0;
+    uint32_t vs_start = 0, hs_start = 0, ds_start = 0, gs_start = 0;
 };
 
 struct UrbLimits {
-    uint32_t kb, push_kb;                 // push constants come first
+    uint32_t kb, push_kb;                    // push constants come first
     uint32_t vs_min, vs_max, gs_min, gs_max; // entries
+    uint32_t hs_min = 0, hs_max = 0, ds_min = 0, ds_max = 0;
 };
 
 // Each stage gets its minimum and a share of the rest by what it could use (intel_get_urb_config).
 inline UrbSplit urb_split(const UrbLimits& l, const UrbRows& rows) {
     struct Stage {
-        uint32_t rows, min, max;
-        uint32_t chunks(uint32_t n) const { return (n * rows * 64 + 8191) / 8192; }
-        uint32_t entries(uint32_t c) const {
-            uint32_t n = c * 8192 / (rows * 64);
-            n = n < max ? n : max;
-            return rows < 9 ? n & ~7u : n;
+        uint32_t rows, min, max, n = 0, want = 0;
+        uint32_t chunks(uint32_t count) const { return (count * rows * 64 + 8191) / 8192; }
+        uint32_t entries() const {
+            if (!rows) return 0;
+            const uint32_t c = n * 8192 / (rows * 64), e = c < max ? c : max;
+            return rows < 9 ? e & ~7u : e;
         }
     };
-    const uint32_t gs_rows = rows.gs;
-    const Stage vs{rows.vs, l.vs_min, l.vs_max}, gs{gs_rows, l.gs_min, l.gs_max};
-    uint32_t nv = vs.chunks(vs.min), ng = gs_rows ? gs.chunks(gs.min) : 0;
-    const uint32_t wv = vs.chunks(vs.max) - nv, wg = gs_rows ? gs.chunks(gs.max) - ng : 0;
-    uint32_t room = (l.kb - l.push_kb) / 8 - nv - ng;
-    room = room < wv + wg ? room : wv + wg;
-    const uint32_t more = (wv * room + (wv + wg) / 2) / (wv + wg);
-    nv += more, ng += room - more;
-    return {vs.entries(nv), gs_rows ? gs.entries(ng) : 0, l.push_kb / 8, l.push_kb / 8 + (gs_rows ? nv : 0)};
+    Stage st[] = {{rows.vs, l.vs_min, l.vs_max}, {rows.hs, l.hs_min, l.hs_max}, {rows.ds, l.ds_min, l.ds_max}, {rows.gs, l.gs_min, l.gs_max}};
+    uint32_t room = (l.kb - l.push_kb) / 8, wants = 0;
+    for (Stage& x : st) {
+        if (!x.rows) continue;
+        x.n = x.chunks(x.rows < 9 ? (x.min + 7) & ~7u : x.min), x.want = x.chunks(x.max) - x.n;
+        room -= x.n, wants += x.want;
+    }
+    room = room < wants ? room : wants;
+    for (Stage& x : st) {
+        if (!x.want) continue;
+        const uint32_t more = (x.want * room + wants / 2) / wants;
+        x.n += more, room -= more, wants -= x.want;
+    }
+    uint32_t start[4], at = l.push_kb / 8; // stages without entries start at the beginning
+    for (uint32_t i = 0; i < 4; ++i) start[i] = st[i].rows ? at : l.push_kb / 8, at += st[i].n;
+    return {st[0].entries(), st[1].entries(), st[2].entries(), st[3].entries(), start[0], start[1], start[2], start[3]};
 }
 
 template <class T> uint32_t* put_cmd(Batch& b, const T& s) {
@@ -201,8 +210,8 @@ inline bool indep_alpha(const P::Blend& b) {
     return b.enable && (b.src_rgb != b.src_a || b.dst_rgb != b.dst_a || b.eq_rgb != b.eq_a);
 }
 
-inline uint32_t topology(abi::PipePrim p) {
-    switch (p) {
+inline uint32_t topology(const DrawSetup& s) {
+    switch (s.draw.prim) {
     case abi::PipePrim::kPoints: return 1;
     case abi::PipePrim::kLines: return 2;
     case abi::PipePrim::kLineLoop: return 16;
@@ -217,17 +226,18 @@ inline uint32_t topology(abi::PipePrim p) {
     case abi::PipePrim::kLineStripAdj: return 10;
     case abi::PipePrim::kTrianglesAdj: return 11;
     case abi::PipePrim::kTriangleStripAdj: return 12;
+    case abi::PipePrim::kPatches: return 0x20 + s.patch_vertices - 1; // _3DPRIM_PATCHLIST_1 and following
     }
     return 4;
 }
 
 inline bool points_or_lines(const DrawSetup& s) {
-    if (s.gs) return s.gs_out != S::GsPrim::kTriangles || s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
+    if (s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill) return true;
+    if (s.gs) return s.gs_out != S::GsPrim::kTriangles;
+    if (s.tes) return s.point_mode || s.domain == S::Domain::kIsolines;
     const abi::PipePrim p = s.draw.prim;
-    if (p == abi::PipePrim::kPoints || p == abi::PipePrim::kLines || p == abi::PipePrim::kLineLoop ||
-        p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLinesAdj || p == abi::PipePrim::kLineStripAdj)
-        return true;
-    return s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
+    return p == abi::PipePrim::kPoints || p == abi::PipePrim::kLines || p == abi::PipePrim::kLineLoop ||
+           p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLinesAdj || p == abi::PipePrim::kLineStripAdj;
 }
 
 inline uint32_t fill_mode(abi::PipePolyMode m) {
@@ -235,8 +245,8 @@ inline uint32_t fill_mode(abi::PipePolyMode m) {
 }
 
 // Binding table size: render targets 0..7, textures from kBtTex, pulled constants from kBtCbuf, storage buffers from kBtBuf,
-// gathers from kBtGather.
-inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
+// images up to image_end, gathers from kBtGather.
+inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt, uint32_t image_end = 0) {
     uint32_t n = fs ? 1 : 0;
     if (fs) {
         for (uint32_t i = 0; i < P::kMaxTargets; ++i)
@@ -248,7 +258,7 @@ inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
     if (p.pull.size()) n = eu::kBtCbuf + static_cast<uint32_t>(p.pull.size());
     if (p.sbuf_mask) n = eu::kBtBuf + 32 - static_cast<uint32_t>(__builtin_clz(p.sbuf_mask));
     if (p.gather_mask) n = eu::kBtGather + 32 - static_cast<uint32_t>(__builtin_clz(p.gather_mask));
-    return n;
+    return image_end > n ? image_end : n;
 }
 
 inline uint32_t sampler_count(uint32_t n) {
@@ -286,11 +296,15 @@ void push_data(Batch& b, const eu::Program& p, const HwCbuf* cb, const HwCbuf& d
 }
 
 template <class Copy>
-bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
+bool push_constants(Batch& b, const eu::Program& p, const StageBind& bind, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
     if (!p.push_regs) return true;
+    uint32_t all[eu::kCsSizes][4]; // with the sizes of images
+    const bool images = bind.image_end;
+    __builtin_memcpy(all[0], drv, 16);
+    if (images) __builtin_memcpy(all[1], bind.driver[1], sizeof(all) - 16);
     uint32_t* q = nullptr;
     out = b.alloc(p.push_regs * 32, 32, &q);
-    if (q) push_data(b, p, cb, {reinterpret_cast<const uint8_t*>(drv), 0, 16}, out, copied, copy);
+    if (q) push_data(b, p, bind.cb, {reinterpret_cast<const uint8_t*>(all), 0, images ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
     return !b.oom;
 }
 
@@ -355,6 +369,14 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         Hw::raw(q, bind.buf[k].addr, bind.buf[k].bytes);
         b.state[st.bt / 4 + eu::kBtBuf + k] = off;
     }
+    for (const ImageSurf& i : bind.images) {
+        uint32_t* q = nullptr;
+        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+        if (!q) return false;
+        if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);
+        else Hw::surf(q, i.surf, i.surf.native); // one level, as a target
+        b.state[st.bt / 4 + i.bti] = off;
+    }
     // samplers and border colours
     uint32_t n = 0;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
@@ -387,13 +409,14 @@ inline int32_t vue_slot(const eu::Program& vs, const eu::FsInput& in) {
     return -1;
 }
 
-// Stream output declarations: VUE slots in buffer order with holes for skipped components, at most 128.
+// Stream output declarations of a vertex stream: VUE slots in buffer order with holes for skipped components, at most 128.
 // used: the buffers written
 template <class SO_DECL>
-bool stream_decls(const P::StreamOut& so, const eu::Program& vs, gpu::Vec<SO_DECL>& decls, uint32_t& used) {
+bool stream_decls(const P::StreamOut& so, const eu::Program& vs, gpu::Vec<SO_DECL>& decls, uint32_t& used, uint32_t stream = 0) {
     uint32_t next[abi::kPipeMaxStreamBuffers] = {};
     for (uint32_t i = 0; i < so.ndecl; ++i) {
         const P::StreamDecl& d = so.decl[i];
+        if (d.stream != stream) continue;
         SO_DECL e;
         e.OutputBufferSlot = d.buffer;
         used |= 1u << d.buffer;

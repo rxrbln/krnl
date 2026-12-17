@@ -17,7 +17,22 @@
 #include "libc/poll.h"
 #include "abi/endian.h"
 
-extern "C" int main(void) {
+bool jump_ok();
+bool serve_ok();
+
+static bool copy_program(const char* from, const char* to) {
+    const int in = open(from, O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC);
+    bool ok = in >= 0 && out >= 0;
+    char buf[4096];
+    for (ssize_t n; ok && (n = read(in, buf, sizeof(buf))) != 0;) ok = n > 0 && write(out, buf, static_cast<size_t>(n)) == n;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    return ok && chmod(to, 0755) == 0;
+}
+
+extern "C" int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "serve") == 0) return serve_ok() ? 0 : 1; // needs kCapServer
+    if (!jump_ok()) return 6;
     // 1. Standard POSIX pipe + fork + write + read + waitpid.
     int p[2] = {-1, -1};
     bool fp_ok = false;
@@ -102,21 +117,23 @@ extern "C" int main(void) {
         }
     }
 
-    // 5. POSIX BSD socket(AF_INET, SOCK_DGRAM) + connect + send + recv.
+    // 5. POSIX BSD socket(AF_INET, SOCK_DGRAM) + bind + connect + send + poll + recv over loopback.
     bool sock_ok = false;
-    const int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s >= 0) {
+    {
+        const int to = socket(AF_INET, SOCK_DGRAM, 0), from = socket(AF_INET, SOCK_DGRAM, 0);
         struct sockaddr_in sin{};
+        socklen_t sin_len = sizeof(sin);
         sin.sin_family = AF_INET;
-        sin.sin_port = abi::cpu_to_be16(5555);
-        sin.sin_addr.s_addr = abi::cpu_to_be32(0x0A000202u); // 10.0.2.2
-        if (connect(s, reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin)) == 0) {
-            const char* ping = "bsd-sock";
-            if (send(s, ping, strlen(ping), 0) >= 0) {
-                sock_ok = true;
-            }
+        sin.sin_addr.s_addr = abi::cpu_to_be32(0x7F000001u); // 127.0.0.1
+        auto* addr = reinterpret_cast<struct sockaddr*>(&sin);
+        if (to >= 0 && from >= 0 && bind(to, addr, sizeof(sin)) == 0 && getsockname(to, addr, &sin_len) == 0 && sin.sin_port != 0 &&
+            connect(from, addr, sizeof(sin)) == 0 && send(from, "bsd-sock", 8, 0) == 8) {
+            struct pollfd pfd{to, POLLIN, 0};
+            char got[16]{};
+            sock_ok = poll(&pfd, 1, 2000) == 1 && recv(to, got, sizeof(got), 0) == 8 && strcmp(got, "bsd-sock") == 0;
         }
-        close(s);
+        if (to >= 0) close(to);
+        if (from >= 0) close(from);
     }
 
     // 6. POSIX FILE* stdio (fopen/fprintf/fclose/fgets) + setenv/getenv + TCP bind/listen.
@@ -158,9 +175,12 @@ extern "C" int main(void) {
         }
     }
 
-    // 7. POSIX poll() + chdir()/getcwd() + fork()+dup2()+execv() from disk (/fs/bin/wc).
-    bool exec_ok = false;
-    {
+    // 7. POSIX poll() + chdir()/getcwd() + fork()+dup2()+execv() of a program from a file system.
+    static constexpr char kWc[] = "/fs/lctmp/wc";
+    bool exec_ok = copy_program("/boot/wc", kWc);
+    if (!exec_ok) printf("[libctest] no copy of /boot/wc in %s\n", kWc);
+    if (exec_ok) {
+        exec_ok = false;
         int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
         char cwd_buf[64]{};
         const bool cd_ok = (chdir("/nonexistent") != 0 && chdir("/fs") == 0 &&
@@ -182,8 +202,8 @@ extern "C" int main(void) {
                 if (in_p[0] != 0) { dup2(in_p[0], 0); close(in_p[0]); }
                 if (out_p[1] != 1) { dup2(out_p[1], 1); close(out_p[1]); }
                 if (out_p[0] != 0 && out_p[0] != 1) close(out_p[0]);
-                char* const argv[] = {const_cast<char*>("/fs/bin/wc"), nullptr};
-                execv("/fs/bin/wc", argv);
+                char* const argv[] = {const_cast<char*>(kWc), nullptr};
+                execv(kWc, argv);
                 _exit(127);
             }
             close(in_p[0]);
@@ -200,6 +220,7 @@ extern "C" int main(void) {
                 close(out_p[0]);
             }
         }
+        unlink(kWc);
     }
 
     // 8. Batched readfile/writefile (kernel attr file, IPC small/large files, dirfd, ENOENT cancel).
@@ -241,30 +262,29 @@ extern "C" int main(void) {
         rf_ok = (rn == 8 && rnz && wn == 8 && sn >= 8 && strcmp(sbuf, "batch-io") == 0 &&
                  dirfd_ok && big_ok && miss == -1);
     }
+    fs_ok = rmdir("/fs/lctmp") == 0 && fs_ok; // everything in there is gone
 
     // 10. POSIX PATH_MAX (4096) / NAME_MAX (255) end-to-end test with >150-byte nested paths.
     static_assert(PATH_MAX == 4096, "PATH_MAX must be 4096");
     static_assert(NAME_MAX == 255, "NAME_MAX must be 255");
-    bool path_max_ok = false;
-    {
-        const char* dirs[] = {
-            "/ext2/piglit",
-            "/ext2/piglit/tests",
-            "/ext2/piglit/tests/spec",
-            "/ext2/piglit/tests/spec/glsl-1.10",
-            "/ext2/piglit/tests/spec/glsl-1.10/execution",
-            "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing",
-        };
-        for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
-            mkdir(dirs[i], 0755);
+    static constexpr char kRoot[] = "/ext2";
+    bool path_max_ok = access(kRoot, F_OK) != 0; // kpfs of /fs keeps 31 characters
+    if (path_max_ok) {
+        printf("[libctest] path_max skipped: no %s\n", kRoot);
+    } else {
+        char deep_dir[80], long_file[256], long_file2[256];
+        snprintf(deep_dir, sizeof(deep_dir), "%s/piglit/tests/spec/glsl-1.10/execution/variable-indexing", kRoot);
+        static constexpr char kName[] = "vs-temp-array-mat4-index-col-row-wr-long-path-verification-for-posix-path-max.shader_test";
+        snprintf(long_file, sizeof(long_file), "%s/%s", deep_dir, kName);
+        snprintf(long_file2, sizeof(long_file2), "%s/vs-temp-array-mat4-index-col-row-wr-renamed-long-path-verification-path-max.shader_test", deep_dir);
+        const size_t root_len = sizeof(kRoot) - 1;
+        for (size_t i = root_len + 1; i <= strlen(deep_dir); ++i) {
+            if (deep_dir[i] != '/' && deep_dir[i] != '\0') continue;
+            const char end = deep_dir[i];
+            deep_dir[i] = '\0';
+            mkdir(deep_dir, 0755);
+            deep_dir[i] = end;
         }
-        const char* deep_dir = "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing";
-        const char* long_file =
-            "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing/"
-            "vs-temp-array-mat4-index-col-row-wr-long-path-verification-for-posix-path-max.shader_test";
-        const char* long_file2 =
-            "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing/"
-            "vs-temp-array-mat4-index-col-row-wr-renamed-long-path-verification-path-max.shader_test";
         const char* payload = "[require]\nGLSL >= 1.10\n";
         const size_t plen = strlen(payload);
         bool wr_ok = false, rd_ok = false, st_ok = false, cwd_ok = false, ren_ok = false, unl_ok = false;
@@ -291,7 +311,7 @@ extern "C" int main(void) {
         char cwdbuf[256]{};
         if (chdir(deep_dir) == 0 && getcwd(cwdbuf, sizeof(cwdbuf)) != nullptr &&
             strcmp(cwdbuf, deep_dir) == 0) {
-            const int rfd = open("vs-temp-array-mat4-index-col-row-wr-long-path-verification-for-posix-path-max.shader_test", O_RDONLY);
+            const int rfd = open(kName, O_RDONLY);
             if (rfd >= 0) {
                 char rbuf[64]{};
                 const ssize_t rn = read(rfd, rbuf, sizeof(rbuf) - 1);
@@ -309,10 +329,12 @@ extern "C" int main(void) {
             struct stat st3{};
             unl_ok = (stat(long_file2, &st3) != 0);
         }
-        for (int i = static_cast<int>(sizeof(dirs) / sizeof(dirs[0])) - 1; i >= 0; --i) {
-            rmdir(dirs[i]);
+        const size_t file_len = strlen(long_file);
+        for (char* end = deep_dir + strlen(deep_dir); end > deep_dir + root_len; end = strrchr(deep_dir, '/')) {
+            *end = '\0';
+            rmdir(deep_dir);
         }
-        path_max_ok = (strlen(long_file) > 150 && wr_ok && st_ok && rd_ok && cwd_ok && ren_ok && unl_ok);
+        path_max_ok = (file_len > 150 && wr_ok && st_ok && rd_ok && cwd_ok && ren_ok && unl_ok);
     }
 
     // Exercise the shader math runtime on the 7400, including a value just
@@ -381,5 +403,12 @@ extern "C" int main(void) {
     if (munmap(big, kBig) != 0 || !big_ok) return 5;
 #endif
 
-    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok && path_max_ok) ? 0 : 1;
+    const struct {
+        const char* name;
+        bool ok;
+    } parts[] = {{"fp", fp_ok}, {"mem", mem_ok}, {"rng", rng_ok}, {"fs", fs_ok}, {"sock", sock_ok}, {"stdio", stdio_ok}, {"env", env_ok}, {"srv_sock", srv_sock_ok}, {"exec", exec_ok}, {"rf", rf_ok}, {"path_max", path_max_ok}};
+    bool all = true;
+    for (const auto& p : parts)
+        if (!p.ok) printf("[libctest] %s failed\n", p.name), all = false;
+    return all ? 0 : 1;
 }

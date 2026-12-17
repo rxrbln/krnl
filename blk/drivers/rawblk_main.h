@@ -117,7 +117,7 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
                    (msg.file_offset & 511u) == 0) {
             const uint64_t lba = msg.file_offset >> 9;
             bool done = false;
-            if (dev->io_direct_batch) {
+            if (dev->io_direct_batch && shm_cache.map(ring, msg.shm_id)) { // the pin ends with the mapping
                 uint64_t shm_pa = 0;
                 abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, msg.shm_id, 0, msg.len, 1, 21);
                 pin.offset = msg.shm_offset;
@@ -126,6 +126,7 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
                     DirectReq req{is_write, lba, shm_pa, msg.len, msg.req_id};
                     blk_mb();
                     done = dev->io_direct_batch(dev, ring, &req, 1);
+                    if (!done) shm_cache.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
                     blk_mb();
                 }
             }

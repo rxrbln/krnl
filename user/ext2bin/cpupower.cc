@@ -7,6 +7,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/time.h"
 #include "libc/unistd.h"
 #include "power/cpu/perf.h"
 #include "usr/usr.h"
@@ -19,6 +20,36 @@ static int show_driver(int fd) {
     for (ssize_t n; (n = read(fd, b, sizeof(b))) > 0;) fwrite(b, 1, static_cast<size_t>(n), stdout);
     close(fd);
     return 0;
+}
+
+struct Sample {
+    uint64_t actual, base, tsc, ns;
+    bool ok;
+};
+
+static Sample sample(const power::CpuPerf& perf, uint32_t cpu) {
+    Sample s{};
+    timespec t{};
+    s.ok = perf.counters(cpu, s.actual, s.base) && perf.ticks(cpu, s.tsc) && clock_gettime(CLOCK_MONOTONIC, &t) == 0;
+    s.ns = static_cast<uint64_t>(t.tv_sec) * 1000000000u + static_cast<uint64_t>(t.tv_nsec);
+    return s;
+}
+
+// The clock the CPUs really had while they were awake, and for how much of the time that was.
+static void show_clocks(const power::CpuPerf& perf) {
+    const uint32_t n = perf.cpus();
+    auto* const first = static_cast<Sample*>(malloc(n * sizeof(Sample)));
+    if (!first) return;
+    for (uint32_t c = 0; c < n; ++c) first[c] = sample(perf, c);
+    usleep(200000);
+    for (uint32_t c = 0; c < n; ++c) {
+        const Sample a = first[c], b = sample(perf, c);
+        if (!a.ok || !b.ok || b.base <= a.base || b.tsc <= a.tsc || b.ns <= a.ns) continue;
+        const uint64_t tsc_mhz = (b.tsc - a.tsc) * 1000u / (b.ns - a.ns), awake = (b.base - a.base) * 1000u / (b.tsc - a.tsc);
+        printf("cpu%u clock=%lluMHz awake=%llu.%llu%%\n", c, static_cast<unsigned long long>((b.actual - a.actual) * tsc_mhz / (b.base - a.base)),
+               static_cast<unsigned long long>(awake / 10), static_cast<unsigned long long>(awake % 10));
+    }
+    free(first);
 }
 
 extern "C" int main(int argc, char** argv) {
@@ -49,23 +80,22 @@ extern "C" int main(int argc, char** argv) {
         }
     }
     if (!direct) {
-        if (const int fd = open(kDriver, O_RDONLY); fd >= 0) return show_driver(fd);
+        if (const int fd = open(kDriver, O_RDONLY); fd >= 0) return show_driver(fd), show_clocks(perf), 0;
+        show_clocks(perf);
         printf("The firmware controls the speed: no HWP, CPPC, _CPC or _PSS\n");
         return argc > 1;
     }
     for (uint32_t c = 0; c < perf.cpus(); ++c) {
         power::PerfRange r;
         uint8_t pref = 0;
-        uint64_t a0 = 0, m0 = 0, a1 = 0, m1 = 0;
         if (!perf.range(c, r) || !perf.preference(c, pref)) {
             printf("cpu%u %s off\n", c, perf.name());
             continue;
         }
         const char* name = "";
         for (const auto& k : kNames) if (k.value == pref) name = k.name;
-        printf("cpu%u %s lowest=%u efficient=%u nominal=%u highest=%u preference=%u %s", c, perf.name(), r.lowest, r.efficient, r.nominal, r.highest, pref, name);
-        if (perf.counters(c, a0, m0) && (usleep(50000), perf.counters(c, a1, m1)) && m1 > m0) printf(" speed=%llu%%", static_cast<unsigned long long>((a1 - a0) * 100 / (m1 - m0)));
-        printf("\n");
+        printf("cpu%u %s lowest=%u efficient=%u nominal=%u highest=%u preference=%u %s\n", c, perf.name(), r.lowest, r.efficient, r.nominal, r.highest, pref, name);
     }
+    show_clocks(perf);
     return 0;
 }

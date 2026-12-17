@@ -109,7 +109,19 @@ struct Prog {
     bool img_shell = false, img_failed = false;
     G80ImgFmt img_key[32] = {}; // per IR image unit
     gpu::Vec<Prog*> img_variants;
+    // Fragment program variants: colour results clamped per render target (blend shadows), antialiased line
+    // coverage (line_aa_fs); key clamp_unorm | clamp_snorm << 8 | broadcast targets << 16 | kVariantLineAa
+    uint32_t variant_key = 0;
+    gpu::Vec<Prog*> variants;
+    uint32_t line_cb = 0; // program c[line_cb] (0 = none) holds the line_aa_params() constants
+    // Vertex programs: geometry programs for antialiased lines (line_aa_gs), per flat output mask and provoking vertex
+    struct LineGs {
+        uint64_t key;
+        Prog* gs;
+    };
+    gpu::Vec<LineGs> line_gs;
 };
+inline constexpr uint32_t kVariantLineAa = 1u << 24;
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
 // CPU-visible layout; `active` means the copy is newer and resolve() writes it back with a 2D copy.
@@ -121,7 +133,8 @@ struct ZSurf {
     uint32_t last_use = 0;
     bool active = false;
     uint8_t fmt = 0; // ZetaFmt
-    uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
+    uint64_t va = 0; // set: bound in place at this address (multisampled or driver-layout depth), no copy
+    uint32_t tile = 0; // tile mode of the storage
     // layered target: layers images src_stride apart in the BO and layer_bytes apart in the copy
     uint32_t layers = 1;
     uint64_t src_stride = 0, layer_bytes = 0;
@@ -133,10 +146,10 @@ inline uint64_t zeta_span(const ZSurf& z) { return z.src_stride * (z.layers - 1)
 inline uint64_t zeta_view(uint8_t fmt) { return fmt == kZetaFmtZ32 ? kVmZ32Base : fmt == kZetaFmtZ32S8 ? kVmZ32S8Base : kVmZetaBase; }
 // Mesa copies depth formats on M2MF: the 2D engine traps (PROP) in ZF32_X24S8 pages on the G86, Z24S8 copies on 2D
 inline bool zeta_m2mf(uint8_t fmt) { return fmt == kZetaFmtZ32 || fmt == kZetaFmtZ32S8; }
-// M2MF copy of lines x line_bytes between a block-linear surface (tile mode 0, width_bytes x height) at position
+// M2MF copy of lines x line_bytes between a block-linear surface (width_bytes x height of tile mode tile) at position
 // (x_bytes, y) and a pitch range (Mesa nv50_m2mf_transfer_rect)
 void m2mf_tiled(Pb& pb, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t x_bytes, uint32_t y, uint64_t lin,
-                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear);
+                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear, uint32_t tile = 0);
 constexpr uint32_t kM2mfTiledLines = 2047;
 constexpr uint32_t m2mf_tiled_words(uint32_t lines) { return 11 + 13 * ((lines + kM2mfTiledLines - 1) / kM2mfTiledLines); }
 
@@ -181,7 +194,9 @@ struct TexMip {
     uint8_t zeta = kZetaFmtNone; // depth format (ZetaFmt): written and sampled through its zeta-kind window
     uint64_t va = 0;      // set: sampled at this address (a multisampled image in its storage type's view)
     uint32_t blk = 1;     // texels per block side: 4 for BC formats, whose rows are rows of blocks of bpp bytes
-    bool b128 = false;    // 16-byte texels of a native 3D texture: the BLOCKLINEAR_128 window
+    bool b128 = false;    // 16-byte texels in the driver layout: the BLOCKLINEAR_128 window
+    uint32_t tile = 0;    // tile mode of level 0 (TIC 2)
+    uint32_t first = 0, count = 0; // sampled levels [first, first + count) of the chain (count 0: all)
     Mem mem;
     uint32_t last_use = 0;
     bool valid = false;
@@ -204,7 +219,7 @@ enum : uint32_t {
     mClearStencil = 0x0da0, mPolyModeFront = 0x0dac, mPolySmooth = 0x0db4, mPolyOffsetPoint = 0x0dc0,
     mWatchdog = 0x0de4, mPrimRestartDa = 0x0de8, mWindowOffset = 0x0df8, mScissorEnable = 0x0e00,
     mCbAddr = 0x0f00, mCbData = 0x0f04, mGpAddress = 0x0f70, mVpAddress = 0x0f7c, mRunout = 0x0f84,
-    mColorMaskCommon = 0x0f90, mFpAddress = 0x0fa4, mUnk0fdc = 0x0fdc, mZetaAddress = 0x0fe0,
+    mColorMaskCommon = 0x0f90, mDepthBoundsRange = 0x0f9c, mFpAddress = 0x0fa4, mUnk0fdc = 0x0fdc, mZetaAddress = 0x0fe0,
     mScreenScissor = 0x0ff4, mVtxPerInstance = 0x1000, mVtxLimit = 0x1080, mVertexIdBase = 0x1118,
     mRtControl = 0x121c, mRtArrayMode = 0x1224, mZetaHoriz = 0x1228, mLinkedTsc = 0x1234, mRtHoriz = 0x1240,
     mCbDefAddress = 0x1280, mFpResultCount = 0x1298, mDepthTest = 0x12cc, mShadeModel = 0x12d4,
@@ -323,6 +338,7 @@ struct Surf2d {
     uint32_t pitch, w, h;
     bool block;
     uint32_t fmt = kFmtBgra8;
+    uint32_t tile = 0; // block-linear tile mode (GOB height and depth, Mesa nv50 tile_mode)
 };
 
 // accel3d.cc
@@ -345,12 +361,14 @@ void gpu_wait_idle(Device& d); // accel3d.cc
 // pipe.cc helpers for compute
 bool pipe_resident(Device& d, const Prog* p);
 void pipe_busy(Device& d, uint64_t vram, uint64_t bytes, bool write = false);
+void pipe_texels(Device& d, uint64_t vram, uint64_t bytes); // texels written there; bytes 0: anywhere
 void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes);
 void pipe_order(Device& d, Pb& pb);
 void pipe_after_cp(Device& d, Pb& pb);
 // Compute sampler units: TIC/TSC index of unit u in tic[u] for the bits of mask (kHwUnits entries)
 bool pipe_cp_textures(Device& d, const gpu::pipe::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written);
 const Prog* pipe_cp_variant(Device& d, Prog& base, const gpu::pipe::State& st);
+void pipe_cs_invocations(Device& d, uint64_t n); // adds a dispatch to the open kCsInvocations query
 inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
@@ -363,6 +381,10 @@ bool stage_map(Device& d);
 bool stage_slot(Device& d, uint32_t& off, uint8_t*& cpu);
 bool stage_used(Device& d, uint32_t bytes);
 bool stage_drain(Device& d);
+// Reads lines rows of line_bytes at (x_bytes, y) of a block-linear surface (width_bytes x height of tile mode tile)
+// through the readback buffer: M2MF moves exact bytes; surfaces wider than its 64 KiB rows take the 2D engine as fmt2d.
+bool stage_read_tiled(Device& d, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t tile, uint32_t x_bytes,
+                      uint32_t y, uint32_t line_bytes, uint32_t lines, uint32_t fmt2d, uint32_t texel, uint8_t* out);
 // Gives grown staging back after a quiet period
 void stage_shrink(Device& d);
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
@@ -389,7 +411,19 @@ inline constexpr uint32_t kGpOutputComponents = 1024; // PipeCaps max_gs_vec4s *
 static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
 void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16; // a GP takes 10
-void zeta_bind(Pb& pb, const ZSurf* z);
+// W: a Pb or another method writer
+template <class W> void zeta_bind(W& pb, const ZSurf* z) {
+    if (!z) {
+        pb.mthd(k3d, mZetaEnable, 0);
+        return;
+    }
+    constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
+    const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
+    // layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], z->tile, static_cast<uint32_t>(z->layer_bytes >> 2));
+    pb.mthd(k3d, mZetaEnable, 1);
+    pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
+}
 inline constexpr uint32_t kZetaWords = 12;
 // Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch);

@@ -196,9 +196,11 @@ template <class T> void get_map(GLenum target, GLenum query, T* v) {
         else v[i] = static_cast<T>(f);
     };
     if (!v) return;
+    const uint32_t n = query == GL_COEFF ? uo * vo * kMapSize[idx] : query == GL_ORDER ? (two ? 2u : 1u) : two ? 4u : 2u;
+    if (!pack_fits(uint64_t{n} * sizeof(T))) return set_err(GL_INVALID_OPERATION);
     if (query == GL_COEFF) {
         const float* p = map_points(m, idx);
-        for (uint32_t i = 0, n = uo * vo * kMapSize[idx]; i < n; ++i) put(i, p[i]);
+        for (uint32_t i = 0; i < n; ++i) put(i, p[i]);
     } else if (query == GL_ORDER) {
         put(0, static_cast<float>(uo));
         if (two) put(1, static_cast<float>(vo));

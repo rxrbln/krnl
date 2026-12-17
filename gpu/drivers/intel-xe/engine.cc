@@ -162,8 +162,8 @@ void csb_process(Engine& e) {
 
 bool engine_reset(Engine& e);
 
-// After a wait of kHangLookUs without result
-bool hung(Engine& e) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno)); }
+// After a wait of kHangLookUs for request s without result
+bool hung(Engine& e, uint32_t s) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno), s); }
 
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
@@ -178,13 +178,14 @@ bool submit(Engine& e) {
     Device& d = *e.d;
     while (!d.wait_for([&] {
         csb_process(e);
-        return !e.pending;
+        return !e.pending || d.sys.stopping();
     }, kHangLookUs)) {
-        if (!hung(e)) continue;
+        if (!hung(e, e.seqno)) continue; // this request, not yet submitted
         d.log(e.name, ~0ull, ": ELSQ load not promoted");
         engine_dump(e);
         return engine_reset(e); // this request is lost with the others
     }
+    if (e.pending) return false;
     put(lrc_regs(e) + kCtxRingTail + 1, e.tail);
     wmb();
     const uint32_t cls = e.kind == EngineKind::kRender ? kRenderClass : kCopyClass;
@@ -286,41 +287,48 @@ void pause_us(Device& d, uint32_t us) {
     (void)d.wait_for([] { return false; }, us);
 }
 
-// Recovers an engine whose request does not complete: stop, reset request, engine domain reset (i915 gen8_reset_engines,
-// gen6_hw_domain_reset), then a new context. Unfinished requests are lost and count as complete.
-bool engine_reset(Engine& e) {
-    Device& d = *e.d;
-    if (e.resetting) return e.ok = false;
-    e.resetting = true;
-    e.watch.restart();
-    const uint32_t last = e.seqno + (e.open ? 1u : 0u), hung = ld(hws(e) + kHwsSeqno) + 1, lost = last + 1 - hung, work = e.work;
-    wr(e, kMiMode, reg::masked_en(kStopRing));
-    wr(e, kRingMode, reg::masked_en(kPrefetchDisable)); // Wa_22011802037, with the wait for pending force wakes
-    (void)d.wait(e.base + kMiMode, kModeIdle, kModeIdle, 100000);
-    const uint32_t idle = d.rd(e.kind == EngineKind::kRender ? kMsgIdleRcs : kMsgIdleBcs);
+// Stop, reset request, engine domain reset (i915 gen8_reset_engines, gen6_hw_domain_reset)
+bool domain_reset(Device& d, EngineKind kind, uint32_t base, const char* name) {
+    const bool render = kind == EngineKind::kRender;
+    d.wr(base + kMiMode, reg::masked_en(kStopRing));
+    d.wr(base + kRingMode, reg::masked_en(kPrefetchDisable)); // Wa_22011802037, with the wait for pending force wakes
+    (void)d.wait(base + kMiMode, kModeIdle, kModeIdle, 100000);
+    const uint32_t idle = d.rd(render ? kMsgIdleRcs : kMsgIdleBcs);
     if (const uint32_t fw = (idle & idle >> 16 & 0x3e00) >> 9) {
         pause_us(d, 1);
         (void)d.wait(kPwrgtDomainStatus, fw, fw, 5000);
         pause_us(d, 1);
     }
-    const uint32_t ctl = rd(e, kResetCtl);
+    const uint32_t ctl = d.rd(base + kResetCtl);
     bool ok = true;
     if (ctl & kResetCatError) {
-        wr(e, kResetCtl, reg::masked_en(kResetCatError));
-        ok = d.wait(e.base + kResetCtl, kResetCatError, 0, 700);
+        d.wr(base + kResetCtl, reg::masked_en(kResetCatError));
+        ok = d.wait(base + kResetCtl, kResetCatError, 0, 700);
     } else if (!(ctl & kResetReady)) {
-        wr(e, kResetCtl, reg::masked_en(kResetRequest));
-        ok = d.wait(e.base + kResetCtl, kResetReady, kResetReady, 700);
+        d.wr(base + kResetCtl, reg::masked_en(kResetRequest));
+        ok = d.wait(base + kResetCtl, kResetReady, kResetReady, 700);
     }
-    if (!ok) d.log(e.name, ~0ull, ": not ready for reset, RESET_CTL ", rd(e, kResetCtl));
-    const uint32_t domain = e.kind == EngineKind::kRender ? 1u << 1 : 1u << 2;
+    if (!ok) d.log(name, ~0ull, ": not ready for reset, RESET_CTL ", d.rd(base + kResetCtl));
+    const uint32_t domain = render ? 1u << 1 : 1u << 2;
     ok = true;
     for (uint32_t i = 0; ok && i < 2; ++i) { // the second one orders the register state behind the first
         d.wr(kGdrst, domain);
         ok = d.wait(kGdrst, domain, 0, 2000);
     }
     pause_us(d, 50);
-    wr(e, kResetCtl, reg::masked_dis(kResetRequest));
+    d.wr(base + kResetCtl, reg::masked_dis(kResetRequest));
+    return ok;
+}
+
+// Recovers an engine whose request does not complete: reset, then a new context. Unfinished requests are lost and
+// count as complete.
+bool engine_reset(Engine& e) {
+    Device& d = *e.d;
+    if (e.resetting) return e.ok = false;
+    e.resetting = true;
+    e.watch.restart();
+    const uint32_t last = e.seqno + (e.open ? 1u : 0u), hung = ld(hws(e) + kHwsSeqno) + 1, lost = last + 1 - hung, work = e.work;
+    bool ok = domain_reset(d, e.kind, e.base, e.name);
     if (ok) {
         e.seqno = e.done = last;
         put(hws(e) + kHwsSeqno, last);
@@ -339,6 +347,28 @@ bool engine_reset(Engine& e) {
     d.log(e.name, ~0ull, ok ? ": reset, lost requests " : ": reset failed, lost requests ", lost);
     if (d.base.gpu_reset) d.base.gpu_reset(&d.base, {ok, true, e.kind == EngineKind::kRender ? 0u : 1u, hung, last});
     return ok;
+}
+
+// Submits open requests, and finds those that hang or take too long while no client waits
+bool rest_hook(FbDev* self) {
+    Device& d = dev(self);
+    bool rest = true;
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines)
+        if (e && !engine_poll(*e, request_seqno(*e))) rest = false;
+    return rest;
+}
+
+void stop_hook(FbDev* self) {
+    Device& d = dev(self);
+    if (self->hw_cursor_move) (void)self->hw_cursor_move(self, 0, 0, false);
+    if (self->hw_set_scanout) (void)self->hw_set_scanout(self, 0, true);
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines)
+        if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
+    const bool stopped = engines_stop(d);
+    d.log(stopped ? "gt: engines stopped" : "gt: engines do not stop");
+    if (stopped) (void)d.sys.dma_keep(d.bdf, false);
 }
 
 bool on_map(Device& d, const Mem& m) { return ppgtt_map(d, m); }
@@ -453,7 +483,7 @@ void engine_dump(Engine& e) {
 
 namespace {
 bool lost(Engine& e, uint32_t s) {
-    e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
+    e.d->log(e.name, ~0ull, e.watch.overtime() ? ": request takes too long, seqno " : ": timeout waiting for seqno ", s);
     engine_dump(e);
     return engine_reset(e);
 }
@@ -461,15 +491,15 @@ bool lost(Engine& e, uint32_t s) {
 
 bool engine_wait(Engine& e, uint32_t s) {
     if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return false;
-    while (!e.d->wait_for([&] { return seqno_passed(e, s); }, kHangLookUs))
-        if (hung(e)) return lost(e, s);
-    return true;
+    while (!e.d->wait_for([&] { return seqno_passed(e, s) || e.d->sys.stopping(); }, kHangLookUs))
+        if (hung(e, s)) return lost(e, s);
+    return seqno_passed(e, s);
 }
 
 bool engine_poll(Engine& e, uint32_t s) {
     if (!e.ok || seqno_passed(e, s)) return true;
     if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return true;
-    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done)) return false;
+    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done, s)) return false;
     (void)lost(e, s);
     return true;
 }
@@ -608,6 +638,14 @@ void gt_set_max_clock(Device& d) {
     d.log("gt: clock MHz ", mhz(before), " raised to ", mhz(current()));
 }
 
+// An earlier instance of the driver may have left engines running on memory that others use next.
+bool engines_stop(Device& d) {
+    const FwGuard fw(d, kFwGt | kFwRender);
+    if (!fw.ok()) return false;
+    const bool rcs = domain_reset(d, EngineKind::kRender, T::RENDER_RING_BASE, "rcs0");
+    return domain_reset(d, EngineKind::kCopy, kBcsBase, "bcs0") && rcs;
+}
+
 // GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS and the PPGTT.
 bool gt_init(Device& d) {
     if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
@@ -618,7 +656,7 @@ bool gt_init(Device& d) {
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
     gt_set_max_clock(d);
-    d.base.hw_status = gt_status;
+    d.base.hw_status = gt_status, d.base.hw_stop = stop_hook, d.base.hw_rest = rest_hook;
     d.on_map = on_map;
     d.on_unmap = on_unmap;
     return true;

@@ -81,6 +81,16 @@ inline uint32_t extract_alpha(uint32_t argb) {
     return (a == 0u) ? 255u : a;
 }
 
+inline uint32_t mul_un8(uint32_t a, uint32_t b) { return (a * b + 127u) / 255u; }
+
+// Alpha byte of a blended pixel, in place
+inline uint32_t blend_alpha(uint32_t dst, uint32_t a, bool additive, bool multiply) {
+    const uint32_t d = dst >> 24;
+    if (multiply) return mul_un8(d, a) << 24;
+    const uint32_t s = additive ? d + a : mul_un8(a, a) + mul_un8(d, 255u - a);
+    return (s < 255u ? s : 255u) << 24;
+}
+
 inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive, bool multiply, bool mod2x = false) {
     if (multiply) {
         const uint32_t dr = (dst_rgb >> 16) & 0xFFu, dg = (dst_rgb >> 8) & 0xFFu, db = dst_rgb & 0xFFu;
@@ -111,9 +121,9 @@ inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool
 
 } // namespace
 
-void sw_clear_color32(const SwSurface& dst, uint32_t rgb) {
+void sw_clear_color32(const SwSurface& dst, uint32_t argb) {
     if (!dst.pixels || dst.width == 0u || dst.height == 0u) return;
-    const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
+    const uint32_t px = abi::cpu_to_le32(argb);
     const uint64_t px64 = static_cast<uint64_t>(px) | (static_cast<uint64_t>(px) << 32);
     for (uint32_t y = 0; y < dst.height; ++y) {
         volatile uint32_t* line = dst.pixels + y * dst.stride;
@@ -238,9 +248,12 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
                 const uint32_t r = static_cast<uint32_t>((rc >> 16) & 0xFF);
                 const uint32_t g = static_cast<uint32_t>((gc >> 16) & 0xFF);
                 const uint32_t b = static_cast<uint32_t>((bc >> 16) & 0xFF);
-                uint32_t out_rgb = (r << 16) | (g << 8) | b;
-                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul);
-                line[x] = abi::cpu_to_le32(out_rgb);
+                uint32_t out = (r << 16) | (g << 8) | b, a = alpha << 24;
+                if (rs.blend_en) {
+                    const uint32_t d = abi::le32_to_cpu(line[x]);
+                    out = blend_pixel(d, out, alpha, rs.blend_add, rs.blend_mul), a = blend_alpha(d, alpha, rs.blend_add, rs.blend_mul);
+                }
+                line[x] = abi::cpu_to_le32(out | a);
             }
             zc += dz; rc += dr; gc += dg; bc += db;
         }
@@ -420,8 +433,12 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                     uint32_t out_rgb = white_mod
                         ? (texel & 0x00FFFFFFu)
                         : modulate_rb_g(texel, clamp_c255(rL), clamp_c255(gL), clamp_c255(bL));
-                    if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul, rs.tex_mod2x);
-                    line[x] = abi::cpu_to_le32(out_rgb);
+                    uint32_t a = mul_un8(texel >> 24, alpha);
+                    if (rs.blend_en) {
+                        const uint32_t d = abi::le32_to_cpu(line[x]);
+                        out_rgb = blend_pixel(d, out_rgb, alpha, rs.blend_add, rs.blend_mul, rs.tex_mod2x), a = blend_alpha(d, a, rs.blend_add, rs.blend_mul) >> 24;
+                    }
+                    line[x] = abi::cpu_to_le32(out_rgb | a << 24);
                 }
                 u_cur += du; v_cur += dv;
                 zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;

@@ -1,9 +1,11 @@
-// Block codec of the BC1 to BC7 formats
+// Block codec of the BC1 to BC7, ETC2 and EAC formats
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/bc.h"
 #include "core/util/bptc_encode.h"
+#include "core/util/etc2.h"
+#include "core/util/sw_fmt.h"
 
 namespace gpu::bc {
 
@@ -237,14 +239,42 @@ void decode_alpha(const uint8_t* b, uint32_t k, uint8_t min, uint8_t rgba[64]) {
 } // namespace
 
 void decode_float(abi::PipeFmt f, const uint8_t* b, uint16_t rgb[48]) {
+    if (is_eac(f)) {
+        const etc2::Eac e = eac_signed(f) ? etc2::Eac::kR11Signed : etc2::Eac::kR11;
+        const float max = eac_signed(f) ? 1023.0f : 2047.0f;
+        for (uint32_t i = 0; i < 16; ++i) {
+            rgb[3 * i] = sw::f2h(static_cast<float>(etc2::eac_texel(e, b, i)) / max), rgb[3 * i + 2] = 0;
+            rgb[3 * i + 1] = block_bytes(f) == 16u ? sw::f2h(static_cast<float>(etc2::eac_texel(e, b + 8, i)) / max) : uint16_t{0};
+        }
+        return;
+    }
     for (uint32_t i = 0; i < 16; ++i) bptc::decode6(b, i, f == abi::PipeFmt::kBc6hSfloat, rgb + 3 * i);
 }
-void encode_float(abi::PipeFmt f, const uint16_t rgb[48], uint8_t* o) { bptc::encode6(rgb, f == abi::PipeFmt::kBc6hSfloat, o); }
+void encode_float(abi::PipeFmt f, const uint16_t rgb[48], uint8_t* o) {
+    if (!is_eac(f)) return bptc::encode6(rgb, f == abi::PipeFmt::kBc6hSfloat, o);
+    const bool sgn = eac_signed(f);
+    const float max = sgn ? 1023.0f : 2047.0f, min = sgn ? -1.0f : 0.0f;
+    for (uint32_t c = 0; c < block_bytes(f) / 8u; ++c) {
+        int32_t v[16];
+        for (uint32_t i = 0; i < 16; ++i) {
+            float x = sw::h2f(rgb[3 * i + c]);
+            x = x > min ? (x < 1.0f ? x : 1.0f) : min;
+            v[i] = static_cast<int32_t>(x * max + (x < 0.0f ? -0.5f : 0.5f));
+        }
+        etc2::encode_eac(sgn ? etc2::Eac::kR11Signed : etc2::Eac::kR11, v, o + 8 * c);
+    }
+}
 
 void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
     f = linear_fmt(f);
     if (f == abi::PipeFmt::kBc7Unorm) {
         for (uint32_t i = 0; i < 16; ++i) bptc::decode7(b, i, rgba + 4 * i);
+        return;
+    }
+    if (is_etc2(f)) {
+        const bool alpha = f == abi::PipeFmt::kEtc2Rgba8Unorm, punch = f == abi::PipeFmt::kEtc2Rgb8A1Unorm;
+        etc2::decode_rgb(alpha ? b + 8 : b, punch, rgba);
+        for (uint32_t i = 0; i < 16 && !punch; ++i) rgba[4 * i + 3] = alpha ? static_cast<uint8_t>(etc2::eac_texel(etc2::Eac::kAlpha, b, i)) : uint8_t{255};
         return;
     }
     const bool bc5 = f == abi::PipeFmt::kBc5Unorm || f == abi::PipeFmt::kBc5Snorm;
@@ -270,6 +300,13 @@ void decode(abi::PipeFmt f, const uint8_t* b, uint8_t rgba[64]) {
 void encode(abi::PipeFmt f, const uint8_t rgba[64], bool punch, uint8_t* o) {
     f = linear_fmt(f);
     if (f == abi::PipeFmt::kBc7Unorm) return bptc::encode7(rgba, o);
+    if (is_etc2(f)) {
+        const bool alpha = f == abi::PipeFmt::kEtc2Rgba8Unorm;
+        int32_t a[16];
+        for (uint32_t i = 0; i < 16; ++i) a[i] = rgba[4 * i + 3];
+        if (alpha) etc2::encode_eac(etc2::Eac::kAlpha, a, o);
+        return etc2::encode_rgb(rgba, f == abi::PipeFmt::kEtc2Rgb8A1Unorm, alpha ? o + 8 : o);
+    }
     const bool bc5 = f == abi::PipeFmt::kBc5Unorm || f == abi::PipeFmt::kBc5Snorm;
     if (bc5 || f == abi::PipeFmt::kBc4Unorm || f == abi::PipeFmt::kBc4Snorm) {
         encode_alpha(rgba, 0, is_signed(f), o);

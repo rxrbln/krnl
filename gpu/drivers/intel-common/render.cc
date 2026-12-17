@@ -119,7 +119,7 @@ bool draws_submit(Device& d) {
     o.open = false;
     emit_finish(o.draws);
     ok = submit(d, o.draws) && ok;
-    o.draws.reset(), o.reads.clear(), o.streams.clear();
+    o.draws.reset(), o.reads.clear(), o.stores.clear();
     if (!ok) d.r3d->d16 = -1;
     return ok;
 }
@@ -211,9 +211,10 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     for (const gpu::shader::Inst& i : ir.code) lower |= i.op == gpu::shader::Op::kTg4 && !hw_caps(d).gather;
     gpu::shader::Module low;
     bool ok = (!lower || lower_gather(d, ir, *s, o, low, err)) && eu::compile(lower ? low : ir, o, s->prog, &err);
-    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * hw_caps(d).max_vs_rows)
+    const bool vertices = s->prog.stage == gpu::shader::Stage::kVertex || s->prog.stage == gpu::shader::Stage::kTessEval;
+    if (ok && vertices && s->prog.vue_slots > 4 * hw_caps(d).max_vs_rows)
         ok = false, err = "VUE larger than the URB entry";
-    if (ok && s->prog.gs_entry_rows > (hw_caps(d).gs_streams ? hw_caps(d).max_vs_rows : kMaxGsRows)) ok = false, err = "geometry shader output larger than a URB entry";
+    if (ok && s->prog.gs_entry_rows > (hw_caps(d).gs_streams ? hw_caps(d).max_vs_rows : kMaxGsRows)) ok = false, err = "geometry or control shader output larger than a URB entry";
     if (!ok) {
         d.log("render: shader runs in software:", ~0ull, err ? err : "?");
         (void)no(d, err ? err : "EU compile");

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gpu-srv/draw2d.h"
+#include "gpu-srv/color_view.h"
 #include "gpu-srv/draw2d_fs.h"
 #include "core/mem.h"
 #include "core/util/sw_2d.h"
@@ -39,6 +39,7 @@ struct Surf {
     BoView v;
     Fmt2d fmt = Fmt2d::kNative;
     bool valid() const { return fmt != Fmt2d::kNative; }
+    bool tiled() const { return v.tiled(); }
     const Fmt2dInfo& info() const { return fmt2d(fmt); }
     sw2d::Surf cpu() const { return {v.cpu, v.width, v.height, v.pitch, fmt}; }
 };
@@ -148,11 +149,13 @@ uint32_t texels(const Fmt2dInfo& f, uint32_t w) { return f.bpp == 24 ? w * 3 : f
 bool target_ok(const fb::FbDev* dev, const Context& c, const Surf& d) {
     if (!dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram) return false;
     const uint32_t bytes = pipe::fmt_info(d.info().pipe).bytes, w = texels(d.info(), d.v.width);
-    if (d.v.pitch % dev->pipe_2d_pitch || d.v.pitch % bytes || w > c.caps.max_tex_size || d.v.height > c.caps.max_tex_size)
+    if ((!d.tiled() && (d.v.pitch % dev->pipe_2d_pitch || d.v.pitch % bytes)) || w > c.caps.max_tex_size || d.v.height > c.caps.max_tex_size)
         return false;
     return !dev->pipe_2d_host || (d.v.width == dev->width && d.v.height == dev->height && d.v.pitch == dev->pitch &&
                                   d.info().pipe == PipeFmt::kB8G8R8A8Unorm);
 }
+
+uint64_t pipe_bytes(const BoView& v) { return v.tiled() ? v.color.bytes : uint64_t{v.pitch} * v.height; }
 
 // Pixel rectangle of a surface the command reads.
 struct Region {
@@ -161,11 +164,12 @@ struct Region {
         x0 = ax0 < x0 ? ax0 : x0, y0 = ay0 < y0 ? ay0 : y0, x1 = ax1 > x1 ? ax1 : x1, y1 = ay1 > y1 ? ay1 : y1;
     }
     bool empty() const { return x0 >= x1 || y0 >= y1; }
+    pipe::Rect rect() const { return {x0, y0, x1 - x0, y1 - y0}; }
 };
 
-// The two rectangles share memory. Equal layouts compare as rectangles, others by their row ranges.
+// The two rectangles share memory. Equal layouts compare as rectangles, others by their row ranges; a tiled BO shares none.
 bool overlaps(const Surf& a, const Region& ra, const Surf& b, const Region& rb) {
-    if (a.v.in_vram != b.v.in_vram || ra.empty() || rb.empty()) return false;
+    if (a.v.in_vram != b.v.in_vram || ra.empty() || rb.empty() || ((a.tiled() || b.tiled()) && a.v.vram != b.v.vram)) return false;
     const uint64_t abase = a.v.in_vram ? a.v.vram : reinterpret_cast<uintptr_t>(a.v.cpu);
     const uint64_t bbase = b.v.in_vram ? b.v.vram : reinterpret_cast<uintptr_t>(b.v.cpu);
     if (abase == bbase && a.v.pitch == b.v.pitch && a.info().bpp == b.info().bpp)
@@ -192,6 +196,9 @@ void cpu_view(fb::FbDev* dev, const BoView& v) {
         (void)dev->hw_sync_front(dev, static_cast<uint32_t>(v.vram), 0, 0, dev->width, dev->height);
 }
 
+// What a view of a tiled surface covers, addressed by the surface's own pixel positions
+sw2d::Surf viewed(const ColorView& v, const Surf& s) { return {v.origin(), s.v.width, s.v.height, v.pitch(), s.fmt}; }
+
 bool temp_reserve(fb::FbDev* dev, Temp& t, uint64_t bytes) {
     if (t.bytes >= bytes) return true;
     wait_idle(dev);
@@ -213,7 +220,7 @@ bool staged(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, Region r, Sam
     t.fmt = f.pipe, t.width = w, t.height = h;
     pipe::Surface ts;
     ts.fmt = f.pipe, ts.width = w, ts.height = h;
-    uint64_t size = dev->pipe_tex_size ? dev->pipe_tex_size(dev, t) : 0;
+    uint64_t size = dev->pipe_tex_size && !dev->pipe_tex_linear ? dev->pipe_tex_size(dev, t) : 0;
     const bool laid_out = size != 0;
     if (laid_out) {
         ts.tex_width = w, ts.tex_height = h;
@@ -240,15 +247,17 @@ bool staged(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, Region r, Sam
     if (s.v.in_vram && !dev->pipe_2d_host && dev->pipe_blit) {
         pipe::Surface ss;
         ss.fmt = f.pipe, ss.width = texels(f, s.v.width), ss.height = s.v.height, ss.pitch = s.v.pitch;
-        ss.mem = {s.v.vram, uint64_t{s.v.pitch} * s.v.height};
+        ss.mem = {s.v.vram, pipe_bytes(s.v)}, ss.tiling = s.v.color.tiling;
         if (dev->pipe_blit(dev, ts, {0, 0, w, h}, ss, {x0, r.y0, w, h}, abi::PipeFilter::kNearest, false, false))
             return true;
     }
+    ColorView view;
+    if (s.tiled() && !view.open(dev, s.v.color, r.rect(), true)) return false;
     cpu_view(dev, s.v);
     if (!small && dev->pipe_cpu_upload) wait_idle(dev); // the copy may still be in use
     const uint32_t pitch = laid_out ? row : ts.pitch;
     if (!c.rows.resize(size_t{pitch} * h)) return false;
-    sw2d::Surf from = s.cpu(), to{c.rows.data(), w, h, pitch, Fmt2d::kA8};
+    sw2d::Surf from = s.tiled() ? viewed(view, s) : s.cpu(), to{c.rows.data(), w, h, pitch, Fmt2d::kA8};
     from.fmt = Fmt2d::kA8; // byte copy
     sw2d::copy(to, 0, 0, from, x0 * bytes, r.y0, row, h);
     if (laid_out) return dev->pipe_tex_write && dev->pipe_tex_write(dev, t, 0, 0, 0, 0, w, h, c.rows.data());
@@ -259,10 +268,10 @@ bool sampled(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, const Region
              Sampled& out) {
     const Fmt2dInfo& f = s.info();
     const uint32_t bytes = pipe::fmt_info(f.pipe).bytes, w = texels(f, s.v.width), max = c.caps.max_tex_size;
-    if (dev->pipe_tex_linear && s.v.in_vram && w <= max && s.v.height <= max && !(s.v.pitch % dev->pipe_2d_pitch) &&
-        !(s.v.pitch % bytes) && !overlaps(s, r, d, dr)) {
+    if (dev->pipe_tex_linear && s.v.in_vram && w <= max && s.v.height <= max &&
+        (s.tiled() || (!(s.v.pitch % dev->pipe_2d_pitch) && !(s.v.pitch % bytes))) && !overlaps(s, r, d, dr)) {
         out.tex.fmt = f.pipe, out.tex.width = w, out.tex.height = s.v.height, out.tex.pitch = s.v.pitch;
-        out.tex.mem = {s.v.vram, uint64_t{s.v.pitch} * s.v.height};
+        out.tex.mem = {s.v.vram, pipe_bytes(s.v)}, out.tex.tiling = s.v.color.tiling;
         out.x0 = out.y0 = 0;
     } else if (texels(f, r.x1 - r.x0) > max || r.y1 - r.y0 > max || !staged(dev, c, temp, s, r, out)) {
         return false;
@@ -353,7 +362,7 @@ struct Pass {
         pipe::Surface& t = st.color[0];
         t = {};
         t.fmt = f.pipe, t.width = texels(f, d.v.width), t.height = d.v.height, t.pitch = d.v.pitch;
-        t.mem = {d.v.vram, uint64_t{d.v.pitch} * d.v.height};
+        t.mem = {d.v.vram, pipe_bytes(d.v)}, t.tiling = d.v.color.tiling;
         st.ncolor = 1;
         st.vp = {0, 0, static_cast<float>(t.width), static_cast<float>(t.height), 0, 1};
         st.rs.flags = abi::kPipeRsFrontCcw;
@@ -456,6 +465,11 @@ int32_t composite_pipe(fb::FbDev* dev, const Surf& d, const Paint& p, const Surf
     Pass ps(dev, c, d, v, p.has_src || p.has_mask ? Layout::kRect : Layout::kPos, p.op);
     const double a = (p.color >> 24) / 255.0, scale = p.has_src || straight ? a / 255.0 : 1 / 255.0;
     for (uint32_t k = 0; k < 3; ++k) ps.cb[k] = f_le((p.color >> (16 - 8 * k) & 0xff) * scale);
+    // solid colours of channels wider than 8 bits: the code the CPU packs, not the 8-bit value near it
+    if (!p.has_src && !p.has_mask && !straight && d.info().r.bits > 8) {
+        const uint32_t px = fmt2d_pack_rgb(d.fmt, p.color);
+        for (int k = 0; k < 3; ++k) ps.cb[k] = f_le(fmt2d_unorm(d.fmt, px, k));
+    }
     ps.cb[3] = f_le(a);
     if (p.has_src) {
         ps.cb[4] = f_le(1.0 / ss.tex.width), ps.cb[5] = f_le(1.0 / ss.tex.height), ps.cb[6] = f_le(straight ? 1 : 0);
@@ -572,16 +586,35 @@ int32_t send_pixels(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint3
     return rc == kCpuPath ? abi::kErrNotImpl : rc;
 }
 
-// Destination of a CPU path. Surfaces only the GPU can write are drawn in a heap copy that is sent back as a whole.
+// Source pixels for the CPU, copied when the command also writes them or when the driver has to show them.
+bool cpu_source(fb::FbDev* dev, const Surf& s, const Region& r, const Surf& d, const Region& dr, Snapshot& keep, sw2d::Surf& out) {
+    if (s.tiled()) {
+        ColorView v;
+        return v.open(dev, s.v.color, r.rect(), true) && (out = viewed(v, s), keep.take(out, r));
+    }
+    cpu_view(dev, s.v);
+    out = s.cpu();
+    return !overlaps(s, r, d, dr) || keep.take(out, r);
+}
+
+// Destination of a CPU path, a rectangle of a surface. Surfaces only the GPU can write are drawn in a heap copy that is
+// sent back as a whole, tiled ones through a view.
 class CpuTarget {
     fb::FbDev* dev_;
     const Surf& d_;
     Vec<uint8_t> copy_;
+    ColorView tiles_;
 
 public:
     Surf view;
     CpuTarget(fb::FbDev* dev, const Surf& d) : dev_(dev), d_(d), view(d) {}
-    bool begin() {
+    // Without keep the CPU writes all of r.
+    bool begin(const Region& r, bool keep = true) {
+        if (d_.tiled()) {
+            if (!tiles_.open(dev_, d_.v.color, r.rect(), keep)) return false;
+            view.v.in_vram = false, view.v.color = {}, view.v.cpu = tiles_.origin(), view.v.pitch = tiles_.pitch();
+            return true;
+        }
         cpu_view(dev_, d_.v);
         if (!host_only(dev_, d_.v)) return true;
         if (!copy_.resize(d_.v.size)) return false;
@@ -590,6 +623,7 @@ public:
         return true;
     }
     int32_t finish(const Region& r) {
+        if (d_.tiled()) return tiles_.close(true) ? 0 : abi::kErrIo;
         if (!host_only(dev_, d_.v)) {
             if (d_.v.in_vram && dev_->pipe_cpu_wrote) dev_->pipe_cpu_wrote(dev_, d_.v.vram, d_.v.size);
             return 0;
@@ -600,28 +634,27 @@ public:
 
 int32_t composite_cpu(fb::FbDev* dev, const Surf& d, const Paint& p, const Surf& src, const Surf& mask, const Quad* q,
                       size_t n, const Region& dr) {
-    CpuTarget t(dev, d);
-    if (!t.begin()) return abi::kErrNoMem;
-    if (p.has_src) cpu_view(dev, src.v);
-    if (p.has_mask) cpu_view(dev, mask.v);
-    sw2d::Surf s = src.cpu(), m = mask.cpu();
+    sw2d::Surf s, m;
     Snapshot sc, mc;
-    const Region sr = read_region(q, n, false), mr = read_region(q, n, true);
-    if (p.has_src && overlaps(src, sr, d, dr) && !sc.take(s, sr)) return abi::kErrNoMem;
-    if (p.has_mask && overlaps(mask, mr, d, dr) && !mc.take(m, mr)) return abi::kErrNoMem;
+    // first the sources: only one view is open at a time
+    if (p.has_src && !cpu_source(dev, src, read_region(q, n, false), d, dr, sc, s)) return abi::kErrNoMem;
+    if (p.has_mask && !cpu_source(dev, mask, read_region(q, n, true), d, dr, mc, m)) return abi::kErrNoMem;
+    CpuTarget t(dev, d);
+    if (!t.begin(dr)) return abi::kErrNoMem;
     return sw2d::composite(t.view.cpu(), p, s, m, q, n) ? t.finish(dr) : abi::kErrNoMem;
 }
 
 // ---- commands ----
 
-bool surface(fb::FbDev* dev, uint32_t pid, uint32_t handle, uint32_t fmt, Surf& s) {
-    if (!bo_view(dev, handle, pid, s.v) || s.v.fmt == Fmt2d::kNative) return false;
+bool surface(fb::FbDev* dev, FileId file, uint32_t handle, uint32_t fmt, Surf& s) {
+    if (!bo_view(dev, handle, file, s.v) || s.v.fmt == Fmt2d::kNative) return false;
     s.fmt = s.v.fmt;
     if (fmt) {
         if (fmt >= static_cast<uint32_t>(Fmt2d::kCount)) return false;
         s.fmt = static_cast<Fmt2d>(fmt);
         if (s.info().bpp != fmt2d(s.v.fmt).bpp) return false;
     }
+    if (s.tiled()) return true;
     return s.v.width && s.v.height && s.v.pitch >= s.info().row_bytes(s.v.width) &&
            uint64_t{s.v.pitch} * (s.v.height - 1) + s.info().row_bytes(s.v.width) <= s.v.size;
 }
@@ -642,8 +675,30 @@ bool hook_ok(const fb::FbDev* dev, const BoView& v) {
     return v.in_vram && !(v.pitch & 3) && (!dev->pipe_2d_host || host_only(dev, v) || v.pitch / 4 != dev->width);
 }
 
+fb::ColorSurf color_of(const Surf& s) {
+    if (s.tiled()) return s.v.color;
+    fb::ColorSurf c;
+    c.vram_off = s.v.vram, c.fmt = s.info().pipe, c.width = s.v.width, c.height = s.v.height, c.pitch = s.v.pitch, c.bytes = s.v.size;
+    return c;
+}
+
+// The driver's 2D engine, for operations on a tiled surface
+bool engine_2d(fb::FbDev* dev, fb::ColorOp op, const Surf& d, const Surf* s = nullptr) {
+    if (!dev->color_2d || !d.v.in_vram || (s && !s->v.in_vram)) return false;
+    const fb::ColorSurf dst = color_of(d), src = s ? color_of(*s) : fb::ColorSurf{};
+    op.bytes = d.info().bytes(), op.dst = &dst, op.src = s ? &src : nullptr;
+    return dev->color_2d(dev, op);
+}
+
+fb::ColorOp color_op(fb::ColorOpKind kind, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel = 0, uint32_t back = 0) {
+    fb::ColorOp op;
+    op.kind = kind, op.x = x, op.y = y, op.w = w, op.h = h, op.pixel = pixel, op.back = back;
+    return op;
+}
+
 bool hw_fill(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t px) {
     if (!d.v.in_vram) return false;
+    if (d.tiled()) return engine_2d(dev, color_op(fb::ColorOpKind::kFill, x, y, w, h, px), d);
     const uint32_t bytes = d.info().bytes();
     if (is_8888(d) && !(px >> 24) && dev->hw_fill_rect && hook_ok(dev, d.v) &&
         dev->hw_fill_rect(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, x, y, w, h, px))
@@ -659,6 +714,11 @@ bool hw_fill(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, 
 bool hw_copy(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w,
              uint32_t h) {
     if (!d.v.in_vram || !s.v.in_vram) return false;
+    if (d.tiled() || s.tiled()) {
+        fb::ColorOp op = color_op(fb::ColorOpKind::kCopy, dx, dy, w, h);
+        op.sx = sx, op.sy = sy;
+        return engine_2d(dev, op, d, &s);
+    }
     const uint32_t bytes = d.info().bytes();
     if (bytes == 4 && d.v.pitch == s.v.pitch && dev->hw_blit_2d && hook_ok(dev, d.v) && hook_ok(dev, s.v) &&
         dev->hw_blit_2d(dev, static_cast<uint32_t>(d.v.vram), static_cast<uint32_t>(s.v.vram), d.v.pitch / 4, dx, dy, sx,
@@ -700,6 +760,23 @@ bool composite_hooks(fb::FbDev* dev, const Surf& d, const Paint& p, const Surf& 
     return true;
 }
 
+// The same by the 2D engine if a surface is tiled, up to the first rectangle that it declines: how many it did
+size_t composite_engine(fb::FbDev* dev, const Surf& d, const Paint& p, const Surf& src, const Quad* q, size_t n) {
+    const Fmt2dInfo& f = d.info();
+    if (p.op != CompOp::kSrc || p.has_mask || (p.flags & abi::kCompStraight)) return 0;
+    if (p.has_src ? p.color != 0xffffffffu || !fmt2d_same_layout(d.fmt, src.fmt) || (f.a.bits && !src.info().a.bits)
+                  : f.a.bits && !is_8888(d))
+        return 0;
+    const uint32_t px = fmt2d_pack_rgb(d.fmt, p.color) | (f.a.bits ? p.color & 0xff000000u : 0u);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t sx = 0, sy = 0;
+        if (p.has_src ? !sw2d::inside(q[i], sx, sy) || !hw_copy(dev, d, src, q[i].x, q[i].y, sx, sy, q[i].w, q[i].h)
+                      : !hw_fill(dev, d, q[i].x, q[i].y, q[i].w, q[i].h, px))
+            return i;
+    }
+    return n;
+}
+
 // Runs a validated composition on the GPU or the CPU.
 int32_t run_composite(fb::FbDev* dev, const Surf& d, Paint p, const Surf& src, const Surf& mask, const Quad* q, size_t n) {
     if (!n || p.op == CompOp::kDst) return 0;
@@ -708,42 +785,55 @@ int32_t run_composite(fb::FbDev* dev, const Surf& d, Paint p, const Surf& src, c
     if (p.has_src && !src.info().a.bits) p.flags &= ~abi::kCompStraight;
     Region dr;
     for (size_t i = 0; i < n; ++i) dr.add(q[i].x, q[i].y, q[i].x + q[i].w, q[i].y + q[i].h);
+    const bool tiled = d.tiled() || (p.has_src && src.tiled());
+    // the hooks and the 2D engine copy one rectangle like memmove
+    const auto in_turn = [&] { return !p.has_src || n == 1 || !overlaps(src, read_region(q, n, false), d, dr); };
+    if (tiled && in_turn()) {
+        const size_t done = composite_engine(dev, d, p, src, q, n);
+        if (done == n) return ++g_2d_hw, 0;
+        q += done, n -= done;
+    }
     const int32_t r = composite_pipe(dev, d, p, src, mask, q, n, dr);
     if (r != kCpuPath) return ++g_2d_hw, r;
-    // the hooks copy one rectangle like memmove
-    if ((!p.has_src || n == 1 || !overlaps(src, read_region(q, n, false), d, dr)) && !host_only(dev, d.v) &&
+    if (!tiled && in_turn() && !host_only(dev, d.v) &&
         composite_hooks(dev, d, p, src, q, n))
         return ++g_2d_hw, 0;
     return ++g_2d_sw, composite_cpu(dev, d, p, src, mask, q, n, dr);
 }
 
-void fill_fmt(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
-    if (x >= d.v.width || y >= d.v.height || !w || !h || d.info().bpp < 8) return;
+// Simple commands report a failure on tiled surfaces only; on others it is ignored as it always was.
+int32_t tiled_rc(const Surf& d, int32_t rc) { return d.tiled() ? rc : 0; }
+
+// keep_alpha: 32-bit surfaces get the alpha of the colour instead of 0
+int32_t fill_fmt(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb, bool keep_alpha = false) {
+    if (x >= d.v.width || y >= d.v.height || !w || !h || d.info().bpp < 8) return 0;
     w = w > d.v.width - x ? d.v.width - x : w, h = h > d.v.height - y ? d.v.height - y : h;
-    const uint32_t px = fmt2d_pack_rgb(d.fmt, rgb);
-    if (hw_fill(dev, d, x, y, w, h, px)) return void(++g_2d_hw);
+    const uint32_t a = keep_alpha && is_8888(d) ? rgb & 0xff000000u : 0u, px = fmt2d_pack_rgb(d.fmt, rgb) | a;
+    if (hw_fill(dev, d, x, y, w, h, px)) return ++g_2d_hw, 0;
     Quad q;
     q.x = x, q.y = y, q.w = w, q.h = h;
     Paint p;
-    p.color = d.info().r.bits ? rgb & 0xffffffu : rgb << 24; // alpha bits are cleared
+    // the packed colour, so the draw writes the bits of the CPU fill; alpha bits are cleared unless kept
+    p.color = d.info().r.bits ? fmt2d_expand_rgb(d.fmt, px) | a : rgb << 24;
     const Region dr{x, y, x + w, y + h};
     const int32_t r = composite_pipe(dev, d, p, {}, {}, &q, 1, dr);
-    if (r != kCpuPath) return void(++g_2d_hw);
+    if (r != kCpuPath) return ++g_2d_hw, tiled_rc(d, r);
     ++g_2d_sw;
     CpuTarget t(dev, d);
-    if (!t.begin()) return;
+    if (!t.begin(dr, false)) return tiled_rc(d, abi::kErrNoMem);
     sw2d::fill(t.view.cpu(), x, y, w, h, px);
-    (void)t.finish(dr);
+    return tiled_rc(d, t.finish(dr));
 }
 
-void blit_fmt(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w,
-              uint32_t h) {
-    if (dx >= d.v.width || dy >= d.v.height || sx >= s.v.width || sy >= s.v.height || !w || !h) return;
+int32_t blit_fmt(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w,
+                 uint32_t h) {
+    if (dx >= d.v.width || dy >= d.v.height || sx >= s.v.width || sy >= s.v.height || !w || !h) return 0;
     auto lim = [](uint32_t& n, uint32_t at, uint32_t size) { n = n > size - at ? size - at : n; };
     lim(w, dx, d.v.width), lim(w, sx, s.v.width), lim(h, dy, d.v.height), lim(h, sy, s.v.height);
-    if (d.info().bpp < 8 || s.info().bpp < 8) return;
+    if (d.info().bpp < 8 || s.info().bpp < 8) return 0;
+    const Surf& any = d.tiled() ? d : s;
     const bool raw = fmt2d_same_layout(d.fmt, s.fmt);
-    if (raw && hw_copy(dev, d, s, dx, dy, sx, sy, w, h)) return void(++g_2d_hw);
+    if (raw && hw_copy(dev, d, s, dx, dy, sx, sy, w, h)) return ++g_2d_hw, 0;
     Quad q;
     q.x = dx, q.y = dy, q.w = w, q.h = h;
     q.s[0] = {sx + 0.5, 1.0, static_cast<int32_t>(sx), static_cast<int32_t>(sx + w)};
@@ -755,22 +845,25 @@ void blit_fmt(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_
     const Region dr{dx, dy, dx + w, dy + h}, sr{sx, sy, sx + w, sy + h};
     const bool memmove_ok = raw && d.v.pitch == s.v.pitch && d.v.vram == s.v.vram && d.v.cpu == s.v.cpu;
     const int32_t r = composite_pipe(dev, to, p, from, {}, &q, 1, dr);
-    if (r != kCpuPath) return void(++g_2d_hw);
+    if (r != kCpuPath) return ++g_2d_hw, tiled_rc(any, r);
     ++g_2d_sw;
-    if (raw && (memmove_ok || !overlaps(s, sr, d, dr)) && !host_only(dev, d.v)) {
+    if (raw && !any.tiled() && (memmove_ok || !overlaps(s, sr, d, dr)) && !host_only(dev, d.v)) {
         CpuTarget t(dev, d);
-        if (!t.begin()) return;
+        if (!t.begin(dr)) return 0;
         cpu_view(dev, s.v);
         sw2d::copy(t.view.cpu(), dx, dy, s.cpu(), sx, sy, w, h);
         (void)t.finish(dr);
-        return;
+        return 0;
     }
-    (void)composite_cpu(dev, to, p, from, {}, &q, 1, dr);
+    return tiled_rc(any, composite_cpu(dev, to, p, from, {}, &q, 1, dr));
 }
 
-// Opaque 1 bpp glyphs through the driver's mono hook, adjacent ones in one call, others on the CPU.
-bool text_mono_hook(fb::FbDev* dev, const Surf& d, const Surf& atlas, const Glyph* g, size_t n) {
-    if (!dev->hw_blit_mono1bpp || !is_xrgb(d) || atlas.info().bpp != 1 || !hook_ok(dev, d.v)) return false;
+// Opaque 1 bpp glyphs through the driver's mono hook, adjacent ones in one call, others on the CPU. On tiled surfaces
+// the 2D engine takes them, up to the first that it declines. How many are done.
+size_t text_mono_hook(fb::FbDev* dev, const Surf& d, const Surf& atlas, const Glyph* g, size_t n) {
+    if (atlas.info().bpp != 1) return 0;
+    if (d.tiled() ? !dev->color_2d || (d.info().a.bits && !is_8888(d)) : !dev->hw_blit_mono1bpp || !is_xrgb(d) || !hook_ok(dev, d.v))
+        return 0;
     if (atlas.v.in_vram) cpu_view(dev, atlas.v);
     constexpr uint32_t kMaxWidth = 512; // pixels per call, within the limits of every driver
     auto fits = [](const Glyph& e) {
@@ -796,14 +889,23 @@ bool text_mono_hook(fb::FbDev* dev, const Surf& d, const Surf& atlas, const Glyp
                     for (uint32_t b = 0; b < g[j].w / 8; ++b)
                         out[size_t{y} * row + b] =
                             g[j].blank ? 0 : atlas.v.cpu[size_t{g[j].ay + y} * atlas.v.pitch + g[j].ax / 8 + b];
-            ok = dev->hw_blit_mono1bpp(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, run.x, run.y, run.w, run.h,
-                                       run.fg & 0xffffffu, run.bg & 0xffffffu, bits.data(), bits.size());
+            if (d.tiled()) {
+                const uint32_t a = d.info().a.bits ? 0xff000000u : 0u;
+                fb::ColorOp op = color_op(fb::ColorOpKind::kMono, run.x, run.y, run.w, run.h, fmt2d_pack_rgb(d.fmt, run.fg) | a,
+                                          fmt2d_pack_rgb(d.fmt, run.bg) | a);
+                op.bits = bits.data(), op.bits_len = bits.size();
+                ok = engine_2d(dev, op, d);
+            } else {
+                ok = dev->hw_blit_mono1bpp(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, run.x, run.y, run.w, run.h,
+                                           run.fg & 0xffffffu, run.bg & 0xffffffu, bits.data(), bits.size());
+            }
         }
         if (ok) continue;
+        if (d.tiled()) return i;
         cpu_view(dev, d.v);
         sw2d::text(d.cpu(), atlas.cpu(), true, g + i, k - i);
     }
-    return true;
+    return n;
 }
 
 int32_t run_text(fb::FbDev* dev, const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n) {
@@ -814,26 +916,40 @@ int32_t run_text(fb::FbDev* dev, const Surf& d, const Surf& atlas, bool backgrou
         if (!g[i].blank) ar.add(g[i].ax, g[i].ay, g[i].ax + g[i].w, g[i].ay + g[i].h);
     }
     if (overlaps(atlas, ar, d, dr)) return abi::kErrInval;
+    if (d.tiled() && background) {
+        const size_t done = text_mono_hook(dev, d, atlas, g, n);
+        if (done == n) return ++g_2d_hw, 0;
+        g += done, n -= done;
+    }
     const int32_t r = text_pipe(dev, d, atlas, background, g, n, dr);
     if (r != kCpuPath) return ++g_2d_hw, r;
-    if (background && !d.info().a.bits && text_mono_hook(dev, d, atlas, g, n)) return ++g_2d_hw, 0;
+    if (!d.tiled() && background && !d.info().a.bits && text_mono_hook(dev, d, atlas, g, n)) return ++g_2d_hw, 0;
     ++g_2d_sw;
+    sw2d::Surf from = atlas.cpu();
+    Snapshot glyphs;
+    if (!ar.empty() && !cpu_source(dev, atlas, ar, d, dr, glyphs, from)) return abi::kErrNoMem;
     CpuTarget t(dev, d);
-    if (!t.begin()) return abi::kErrNoMem;
-    cpu_view(dev, atlas.v);
-    sw2d::text(t.view.cpu(), atlas.cpu(), background, g, n);
+    if (!t.begin(dr)) return abi::kErrNoMem;
+    sw2d::text(t.view.cpu(), from, background, g, n);
     return t.finish(dr);
 }
 
-void mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg,
+int32_t mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg,
                const uint8_t* bits, uint64_t len) {
     if (!w || !h || (w & 7) || x > d.v.width || w > d.v.width - x || y > d.v.height || h > d.v.height - y ||
         d.info().bpp < 8 || uint64_t{w / 8} * h > len)
-        return;
-    if (is_xrgb(d) && dev->hw_blit_mono1bpp && hook_ok(dev, d.v) &&
+        return 0;
+    if (d.tiled()) {
+        fb::ColorOp op = color_op(fb::ColorOpKind::kMono, x, y, w, h, fmt2d_pack_rgb(d.fmt, fg), fmt2d_pack_rgb(d.fmt, bg));
+        op.bits = bits, op.bits_len = static_cast<size_t>(len);
+        if (engine_2d(dev, op, d)) return ++g_2d_hw, 0;
+    } else if (is_xrgb(d) && dev->hw_blit_mono1bpp && hook_ok(dev, d.v) &&
         dev->hw_blit_mono1bpp(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, x, y, w, h, fg, bg, bits,
-                              static_cast<size_t>(len)))
-        return void(++g_2d_hw);
+                              static_cast<size_t>(len))) {
+        return ++g_2d_hw, 0;
+    }
+    // draws write the bits of the CPU path (fill_fmt)
+    if (d.info().r.bits) fg = fmt2d_expand_rgb(d.fmt, fmt2d_pack_rgb(d.fmt, fg)), bg = fmt2d_expand_rgb(d.fmt, fmt2d_pack_rgb(d.fmt, bg));
     // one glyph of a system memory atlas; destination alpha bits are cleared like kFillRect does
     Surf a;
     a.v.cpu = const_cast<uint8_t*>(bits), a.v.size = len, a.v.width = w, a.v.height = h, a.v.pitch = w / 8;
@@ -841,7 +957,7 @@ void mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w
     Surf to = d;
     Glyph g;
     g.x = x, g.y = y, g.w = w, g.h = h, g.fg = fg | 0xff000000u, g.bg = bg | 0xff000000u;
-    if (!d.info().a.bits) return void(run_text(dev, to, a, true, &g, 1));
+    if (!d.info().a.bits) return tiled_rc(d, run_text(dev, to, a, true, &g, 1));
     const Region dr{x, y, x + w, y + h};
     bool ok = true;
     if (d.info().bpp > 8) { // the background clears alpha, the glyph draw keeps it
@@ -853,16 +969,16 @@ void mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w
     } else { // kA8 takes the low byte
         g.fg = 0xff000000u | (fg & 0xff) << 16, g.bg = 0xff000000u | (bg & 0xff) << 16;
     }
-    if (ok && text_pipe(dev, d, a, true, &g, 1, dr, 0x7) == 0) return void(++g_2d_hw);
+    if (ok && text_pipe(dev, d, a, true, &g, 1, dr, 0x7) == 0) return ++g_2d_hw, 0;
     ++g_2d_sw;
     CpuTarget t(dev, d);
-    if (!t.begin()) return;
+    if (!t.begin(dr, false)) return tiled_rc(d, abi::kErrNoMem);
     const uint32_t f = fmt2d_pack_rgb(d.fmt, fg), b = fmt2d_pack_rgb(d.fmt, bg);
     const sw2d::Surf s = t.view.cpu();
     for (uint32_t r = 0; r < h; ++r)
         for (uint32_t i = 0; i < w; ++i)
             sw2d::fill(s, x + i, y + r, 1, 1, bits[size_t{r} * (w / 8) + i / 8] >> (7 - i % 8) & 1 ? f : b);
-    (void)t.finish({x, y, x + w, y + h});
+    return tiled_rc(d, t.finish(dr));
 }
 
 struct Args {
@@ -898,7 +1014,7 @@ bool map_axis(int64_t d, int64_t dn, uint32_t at, int64_t s, int64_t sn, uint32_
     return true;
 }
 
-int32_t cmd_composite(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t words) {
+int32_t cmd_composite(fb::FbDev* dev, FileId file, const Args& a, uint32_t words) {
     if (words < abi::kCompositeWords) return abi::kErrInval;
     const bool has_src = a[2] != kPipeNone, has_mask = a[3] != kPipeNone;
     const uint32_t op = a[4], flags = a[5], fmts = a[6], per = abi::comp_rect_words(has_src, has_mask);
@@ -906,9 +1022,9 @@ int32_t cmd_composite(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t word
         (words - abi::kCompositeWords) % per)
         return abi::kErrInval;
     Surf d, s, m;
-    if (!surface(dev, pid, a[1], fmts & 0xff, d) || d.info().bpp < 8 ||
-        (has_src && (!surface(dev, pid, a[2], fmts >> 8 & 0xff, s) || s.info().bpp < 8)) ||
-        (has_mask && !surface(dev, pid, a[3], fmts >> 16 & 0xff, m)))
+    if (!surface(dev, file, a[1], fmts & 0xff, d) || d.info().bpp < 8 ||
+        (has_src && (!surface(dev, file, a[2], fmts >> 8 & 0xff, s) || s.info().bpp < 8)) ||
+        (has_mask && !surface(dev, file, a[3], fmts >> 16 & 0xff, m)))
         return abi::kErrInval;
     const Clip c = clip_to(d, a.i(8), a.i(9), a[10], a[11]);
     const uint32_t n = (words - abi::kCompositeWords) / per;
@@ -934,13 +1050,13 @@ int32_t cmd_composite(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t word
     return run_composite(dev, d, p, s, m, quads.data(), quads.size());
 }
 
-int32_t cmd_text(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t words) {
+int32_t cmd_text(fb::FbDev* dev, FileId file, const Args& a, uint32_t words) {
     if (words < abi::kTextWords) return abi::kErrInval;
     const uint32_t flags = a[3], fmts = a[4], cw = a[9] & 0xffff, ch = a[9] >> 16;
     const bool cells = flags & abi::kTextCells, background = flags & abi::kTextBackground;
     Surf d, at;
-    if ((flags & ~(abi::kTextBackground | abi::kTextCells)) || fmts >> 16 || !surface(dev, pid, a[1], fmts & 0xff, d) ||
-        d.info().bpp < 8 || !surface(dev, pid, a[2], fmts >> 8, at) || !at.info().a.bits)
+    if ((flags & ~(abi::kTextBackground | abi::kTextCells)) || fmts >> 16 || !surface(dev, file, a[1], fmts & 0xff, d) ||
+        d.info().bpp < 8 || !surface(dev, file, a[2], fmts >> 8, at) || !at.info().a.bits)
         return abi::kErrInval;
     const uint32_t cols = cells && cw ? at.v.width / cw : 0, rows = cells && ch ? at.v.height / ch : 0;
     if (cells && (!cols || !rows)) return abi::kErrInval;
@@ -982,41 +1098,40 @@ int32_t cmd_text(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t words) {
 
 } // namespace
 
-void fill_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
-    if (d.fmt != Fmt2d::kNative) fill_fmt(dev, native(d), x, y, w, h, rgb);
+int32_t clear_2d(fb::FbDev* dev, const BoView& d, uint32_t argb) {
+    return d.fmt == Fmt2d::kNative ? 0 : fill_fmt(dev, native(d), 0, 0, d.width, d.height, argb, true);
 }
 
-void blit_2d(fb::FbDev* dev, const BoView& d, const BoView& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
-             uint32_t w, uint32_t h) {
-    if (d.fmt != Fmt2d::kNative && s.fmt != Fmt2d::kNative) blit_fmt(dev, native(d), native(s), dx, dy, sx, sy, w, h);
+int32_t blit_2d(fb::FbDev* dev, const BoView& d, const BoView& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
+                uint32_t w, uint32_t h) {
+    return d.fmt == Fmt2d::kNative || s.fmt == Fmt2d::kNative ? 0 : blit_fmt(dev, native(d), native(s), dx, dy, sx, sy, w, h);
 }
 
 bool host_write_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rows,
                    uint32_t pitch, int32_t& rc) {
-    if (!host_only(dev, d)) return false;
+    if (!host_only(dev, d) && !d.tiled()) return false;
     Surf src = native(d);
-    src.v.in_vram = false, src.v.cpu = const_cast<uint8_t*>(rows), src.v.size = uint64_t{pitch} * h;
+    src.v.in_vram = false, src.v.color = {}, src.v.cpu = const_cast<uint8_t*>(rows), src.v.size = uint64_t{pitch} * h;
     src.v.width = w, src.v.height = h, src.v.pitch = pitch;
     rc = send_pixels(dev, native(d), x, y, w, h, src, 0, 0);
     return true;
 }
 
-int32_t exec_2d(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t words) {
+int32_t exec_2d(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t words) {
     const Args a{cmd};
     Surf d, s;
     switch (abi::gpu_cmd_op(a[0])) {
-    case GpuCmdOp::kComposite: return cmd_composite(dev, pid, a, words);
-    case GpuCmdOp::kText: return cmd_text(dev, pid, a, words);
+    case GpuCmdOp::kComposite: return cmd_composite(dev, file, a, words);
+    case GpuCmdOp::kText: return cmd_text(dev, file, a, words);
     case GpuCmdOp::kFillRect:
-        if (words >= 7 && surface(dev, pid, a[1], 0, d)) fill_fmt(dev, d, a[2], a[3], a[4], a[5], a[6]);
-        return 0;
+        return words >= 7 && surface(dev, file, a[1], 0, d) ? fill_fmt(dev, d, a[2], a[3], a[4], a[5], a[6]) : 0;
     case GpuCmdOp::kBlit2d:
-        if (words >= 9 && surface(dev, pid, a[1], 0, d) && surface(dev, pid, a[2], 0, s))
-            blit_fmt(dev, d, s, a[3], a[4], a[5], a[6], a[7], a[8]);
+        if (words >= 9 && surface(dev, file, a[1], 0, d) && surface(dev, file, a[2], 0, s))
+            return blit_fmt(dev, d, s, a[3], a[4], a[5], a[6], a[7], a[8]);
         return 0;
     case GpuCmdOp::kBlitMono1bpp:
-        if (words >= 8 && surface(dev, pid, a[1], 0, d))
-            mono_1bpp(dev, d, a[2], a[3], a[4], a[5], a[6], a[7], cmd + 32, uint64_t{words - 8} * 4);
+        if (words >= 8 && surface(dev, file, a[1], 0, d))
+            return mono_1bpp(dev, d, a[2], a[3], a[4], a[5], a[6], a[7], cmd + 32, uint64_t{words - 8} * 4);
         return 0;
     default: return abi::kErrInval;
     }

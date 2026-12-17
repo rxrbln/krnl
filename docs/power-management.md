@@ -73,6 +73,9 @@ cpupower                 # range, preference and speed of each CPU
 cpupower performance     # or balanced, powersave, 0..255
 ```
 
+After that it measures for 0.2 s which clock the CPUs really had while they were awake (APERF and MPERF), and for how much
+of the time that was: `cpu0 clock=4133MHz awake=100.0%`. The measurement itself wakes each CPU for a moment.
+
 The boot log has one line with the method, and in brackets the reason when an object of the firmware was not used.
 
 ### Firmware objects

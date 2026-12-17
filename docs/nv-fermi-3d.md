@@ -209,6 +209,18 @@ Fermi compute repeats the same TLS on the compute object (`NVC0_CP(TEMP_ADDRESS_
 
 `nvc0_screen_init_compute` (S:612-650) creates class 0x90C0 on subc 1 and calls `nvc0_screen_compute_setup` (CP:30-118). That function emits methods **only on the compute object**: MP_LIMIT, CALL_LIMIT_LOG=0xf, 0x02a0=0x8000, GLOBAL_BASE table, TEMP_*, LOCAL_BASE=0xff<<24, CACHE_SPLIT, SHARED_BASE=0xfe<<24, CODE_ADDRESS, TIC/TSC, and the aux CB for slot 5. Mesa comments "Compute and 3D are somehow aliased on Fermi" (S:1232). After 3D constbuf binds it marks all compute CBs dirty (V:582-587). If our driver never creates the compute object, none of this is needed for 3D. That this is safe is **UNVERIFIED**, but no 3D-object method depends on it in Mesa.
 
+**What nv-fermi does** (`compute.cc`): `cp_setup` creates the COMPUTE object at init with that list; `tls_reserve` and
+`code_grow` move TEMP and CODE_ADDRESS on both objects. Every dispatch:
+- binds c[0] (the storage buffer table of the SM20 contract, `kCpAuxBytes`) and c[b + 1] for IR constant buffer b through
+  CB_SIZE/CB_BIND, and its TIC/TSC through BIND_TIC/BIND_TSC with TIC/TSC_FLUSH after new entries;
+- launches as `nvc0_launch_grid`; indirect counts are read by the CPU after a fence, as Mesa's macro is not used;
+- ends with WAIT_FOR_IDLE (0x0110 on subc 1, cl90c0.h);
+- then drops the 3D constant buffer shadows and makes the fixed-function draws rebind theirs (`pipe_leave`), because of
+  the aliasing.
+kCsInvocations is counted by the CPU, as Mesa does. **UNVERIFIED on hardware:** whether our GR context accepts 0x90C0,
+the FLUSH bit meanings (Mesa names only CODE, GLOBAL and CB), and whether WAIT_FOR_IDLE on the COMPUTE object drains
+launches before later 3D work. Not done yet: storage images (`max_cs_images` 0).
+
 ### 1.5 Constant buffers
 
 | Method | Offset | Format | Cite |

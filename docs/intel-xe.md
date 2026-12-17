@@ -12,6 +12,9 @@ Citations point at the read-only reference trees:
 | `XE/` | Linux 7.2.10 `drivers/gpu/drm/xe` |
 | `M/` | Mesa `src/intel` |
 
+Intel's own manuals for the DG1 are public: "Volume 2d" and the like are the files of https://www.x.org/docs/intel/DG1/. They
+decide where they differ from the trees above.
+
 This file started as `docs/intel-dg1.md` from the krnl-gpu-pipe worktree (requirements review). The sections
 below replace its phase plan.
 
@@ -240,6 +243,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     `MI_ARB_ON_OFF` and `MI_ARB_CHECK` (`gen12_emit_fini_breadcrumb_xcs`), with the tail 8-byte aligned.
   - `hw_wait_idle` polls the seqno. A lock-up logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
     blitter; the hooks then return false and gpu-srv uses the CPU.
+- **Time limits** (`intel-common/hang.h`): an engine without any progress for 4 s is reset, and so is one whose request takes
+  10 s, even with progress. `rest_hook` looks every 50 ms while work is unfinished, also when no program waits.
 - **Ring:** 64 KiB. As in i915, a request stays below half the ring. Only moving to the other ring half waits, for the
   last request that used it. The wrap is padded with `MI_NOOP`.
 - **PPGTT mirror:** `d.on_map`/`d.on_unmap` mirror every GGTT mapping. A change while the engine runs is
@@ -301,6 +306,19 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   from `RP_STATE_CAP` (0x145998) in `RPNSWREQ` (0xa008) and logs the clock of 0x1381b4.
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
   runs in software.
+
+### Start, stop and crash of gpu-srv (`driver.cc`, `engine.cc`)
+
+- **Start:** `engines_stop()` resets both engine domains before anything is set up, as an earlier driver may have left them running.
+  Then `kDevMapPciDmaKeep` tells the kernel that this driver gives the GPU memory.
+- **Orderly stop** (`hw_stop`, e.g. `load gpu-srv <path>` in `/proc/svc`): waits up to 1 s for the work of each engine, resets them
+  and releases the hold.
+- **Crash or kill:** the kernel holds the DMA memory until the next driver has reset the engines. The log says so:
+  `pci 07:00.0 was not stopped, keeps 2048 KiB of driver #682`, later `stopped, frees 2048 KiB`.
+- If the engines do not stop, the driver starts without the call, and memory that the kernel holds stays held.
+- The display reads only LMEM and needs no part in this.
+
+Tested on the DG1: several replacements in a row, and a kill followed by a new gpu-srv that passes `gltest`.
 
 ### EU instruction set and SWSB (`eu/gen.cc`, `eu/encode.cc`, `eu/flow.cc`, `eu/swsb.cc`)
 
@@ -368,7 +386,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
-- Compiles `gpu::shader::Module` to Gfx12 code: SIMD8 VS and GS, SIMD8 and SIMD16 FS. `CgOptions::gen` selects Gfx7.5
+- Compiles `gpu::shader::Module` to Gfx12 code: SIMD8 VS, HS, DS and GS, SIMD8 and SIMD16 FS. `CgOptions::gen` selects Gfx7.5
   instead, see below. Hardware ABI details follow Mesa 21.3.9
   (`brw_fs*`, `brw_vec4*`, genxml).
 - **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
@@ -417,7 +435,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   `opt_test` runs random programs on virtual registers (flow control, predication, NoMask code, 8 channel halves,
   sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
-  the optimizer and the scheduler.
+  the optimizer and the scheduler, all of tessellation.
 
 ### Gfx7.5 programs (`CgOptions::gen = gen_for(75)`)
 
@@ -474,12 +492,13 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   2. Cache invalidation, `DRAWING_RECTANGLE` and the 1x sample pattern.
   3. `PUSH_CONSTANT_ALLOC`, viewports with a guardband, and the URB.
   4. Blend and depth/stencil state, push constants, surfaces, binding tables and samplers.
-  5. VS, CLIP, SF, RASTER, SBE, WM, PS, `PS_EXTRA` and `PS_BLEND`.
+  5. VS, HS, TE, DS, GS, stream output, CLIP, SF, RASTER, SBE, WM, PS, `PS_EXTRA` and `PS_BLEND`.
   6. Depth buffer, VF and `3DPRIMITIVE`.
   7. A final `PIPE_CONTROL` with `IndirectStatePointersDisable`.
-- **URB:** 768 KiB, 8 L3 banks, 4 KiB push constants. One VS URB entry is 8 rows (at most 32 VUE slots).
-  The entry count follows `intel_get_urb_config` with only the VS active. A VS with more slots falls back
-  to software.
+- **URB:** 768 KiB, 8 L3 banks of which the compute engine keeps 4 KiB each, 32 KiB push constants. VS and DS entries have
+  8 rows (32 VUE slots) or what a larger VUE needs; those of HS and GS are as large as the program says.
+  `urb_split()` divides the URB between VS, HS, DS and GS as `intel_get_urb_config` does. Draws share a batch while their
+  entries fit into those of the batch.
 - **Push constants:**
   - Gen12 push constants are re-emitted in every batch.
   - Buffer 3 holds the absolute address (the anv/iris shift, which avoids `CS_DEBUG_MODE2`).
@@ -493,8 +512,52 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - Wa_1408224581: a `PIPE_CONTROL` after the depth buffer.
   - Wa_1409600907: a depth-stall flush before depth state changes.
   - The header-only SBE workaround.
-- **Shadows** (`render_shadow.cc`). gpu-srv surfaces are linear, with levels outer and layers inner
-  (`pipe::linear_offset`). The GPU needs other layouts in two cases:
+- **Native layout** (`render_native.cc`, `HwCaps::native_layout`). Typed textures and all depth buffers exist once, in the
+  hardware's layout: there is no linear original and no copy. Sampling, drawing, clears, blits and storage images use
+  any level and layer in place, by its number in the surface state.
+  - Y tiles with all levels and layers (`GFX4_2D`), also for 3D textures. Stencil follows depth as an R8 surface with the
+    same levels and layers. 1D colour textures are linear (`GFX9_1D`), 1D depth is laid out as 2D.
+  - Alignment in elements: colour 4x4, depth 8x4, D16 8x8, stencil 16x8. 32-bit colour needs HALIGN 8 in Y tiles
+    (GEN_BUG_1406667188), and the slices of a 3D texture start at whole tile rows (Surface QPitch).
+  - Uploads travel in the batch: small ones as stores into the 16-byte columns of the tiles, larger ones as the source of a
+    copy draw. Reads are draws into system memory. Copies with buffers (`pipe_tex_copy`) are one draw per layer and aspect.
+  - Levels of compressed formats are copied as parts of one large uint surface that starts at their tile, as the hardware
+    aligns the levels of uint formats to other sizes.
+  - Copies within one image go through linear memory, as the parts may overlap.
+  - Storage images are typed 2D surfaces with texel coordinates, 1D ones buffers of texels. The bounds are still compared in
+    the shader.
+  - Linear remain: formats with 3, 6 or 12 bytes, sizes above the limits, and everything after `set tile_tex 0`.
+- **Window buffers** (`tiles.cc`, see "Colour buffers in the driver's layout" in gpu-3d-interface.md) are in Y tiles, too, so
+  drawing, sampling, 2D fills and copies use them in place.
+  - The plane shows Y tiles with `PLANE_CTL` tiling 4, a stride in tiles and its own watermarks, which count whole groups of
+    four lines. A flip to another layout waits for `PLANE_SURFLIVE`, so that stride and address change together.
+  - The CPU has no linear view of tiles in LMEM. Its rows are blitter copies in system memory.
+  - Copies that overlap go in bands of rows, or through system memory within the same rows.
+  - `tile_rt` is on. `tile_scanout` is off until `tiletest` ran on a DG1 with a monitor.
+- **Hierarchical depth** (`render_hiz.cc`; on Gfx12 `render_depth.cc`). Single-sampled native depth has a buffer with 16 bytes
+  for 8 x 4 pixels behind its planes, which costs an eighth of 32-bit depth. Depth tests reject whole blocks with it, and a
+  clear of a whole level writes only this buffer, together with the stencil.
+  - Each level and layer has a state (`HizState`), as only depth tests know both buffers. Sampling, copies, blits and reads
+    resolve the levels and layers that they touch first (`hiz_access`). After a write by anything else the next depth test
+    sets the hierarchical buffer up again.
+  - There is one clear value for an image. Before it changes, all other levels and layers that may use it are resolved.
+  - After a reset of the engine all states count as invalid. The stencil has no such buffer and needs no resolve.
+  - The operations are `3DSTATE_WM_HZ_OP` on one level and layer. `set hiz 0` in `/dev/fb0/ctl` turns all of it off; buffers in
+    use are resolved at their next use.
+  - Not done: multisampled depth, depth compression (CCS), sampling without a resolve. Not yet run on a DG1.
+  - Checked against the DG1 manual (volume 9, "Hierarchical Depth Buffer" and "Optimized Depth Buffer Clear"): order of the
+    commands, clear value within the depth range of the viewport, whole 8x4 blocks, and a flush of the depth cache after
+    clears and set-ups, which the start of the next batch does. Only software tiled rendering excludes it, antialiased lines
+    do not, as they do on Sandy Bridge.
+- **Antialiased lines** are drawn without antialiasing when a target has an integer format, on all generations (volume 2d,
+  `3DSTATE_RASTER`).
+- **Texel buffers:** the manual wants the address aligned to the size of a texel (volume 2d, `RENDER_SURFACE_STATE`), which an
+  offset of 16 bytes is not for RGB32. Mesa relies on the sampler taking any address. To be tested on a DG1.
+- **Order:** a batch ends before a draw that samples what the open draws wrote, for which a native texture counts with all its
+  levels. Depth and stencil that draws only test do not end it.
+- **Shadows** (`render_shadow.cc`) serve the surfaces that are still linear, with levels outer and layers inner
+  (`pipe::linear_offset`): colour buffers of windows, and textures without a native layout. The GPU needs other layouts in
+  two cases:
   - Depth and stencil buffers are always Y-tiled on Gen12 (not W-tiled as before), and stencil is a separate
     R8 buffer. Each has its own shadow, copied with UINT colour views (`R16_UINT`, `R32_UINT`,
     `R8G8B8A8_UINT` for Z24S8, `R8_UINT` for stencil). Resolving Z24S8 writes RGB for depth and alpha for
@@ -575,8 +638,46 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   select it there, and cull distances take the free components (`Program::clip_mask`, `cull_mask`). Readers (geometry and
   fragment shaders, stream output) need `Sem::kCullDist` vec4s in one piece: a vec4 that has a slot of its own is read from
   there, one that shares a slot is written a second time behind the distances. `UserClipDistanceCullTestEnableBitmask` is
-  set in 3DSTATE_VS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
-- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 and Gfx6): the stencil byte is read
+  set in 3DSTATE_VS, 3DSTATE_DS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
+- **Tessellation** (`kPipeFeat2Tessellation`, Vulkan `tessellationShader`; Gfx12 only so far), `eu/tess.cc` and
+  `emit_tessellation()`:
+  - Patches are `_3DPRIM_PATCHLIST_n`. gpu-srv makes a control shader for draws without one, so HS and DS are always both on.
+  - **HS:** MULTI_PATCH dispatch, a thread per output vertex (Instance Count) for up to 8 patches, one a channel. Payload: g1
+    URB handles of the patches, the primitive ids if read, a GRF of vertex handles per input vertex, push constants. Inputs
+    are read from the URB through the handles. The program depends on the patch size and on the VUE of the vertex shader.
+  - **URB entry of a patch** (`PatchLayout`), in slots of 16 bytes: two with the levels, the values of the patch, then those of
+    each vertex, at most 32 KiB. The levels are in the reversed order of Gfx12 (`PatchHeaderLayout`): REVERSED for quads
+    and isolines, REVERSED_TRI_INSIDE_SEPARATE for triangles. The two outer levels of isolines change places, so the
+    program also depends on the domain.
+  - **Barrier:** a data port fence, which Mesa uses for outputs before Gfx12.5, then a barrier message to the gateway with the
+    barrier id of g0.2 and the number of threads.
+  - **DS:** SIMD8_SINGLE_PATCH, a domain point per channel: u, v, w in g1 to g3, g4 URB handles, push constants from g5. Patch
+    data is read through the handle in g0.0, the primitive id is g0.1. Outputs are a VUE as from a VS.
+  - **3DSTATE_TE** names the winding with v down, so counter-clockwise of the IR is `OUTPUT_TRI_CW`.
+  - The last of VS, DS and GS feeds stream output, the clipper and the fragment shader. `DerefBlockSize` is per polygon with
+    a GS and with fewer than 324 DS entries.
+  - Workarounds: 3DSTATE_HS precedes every `3DPRIMITIVE` (Wa_16011107343) because each draw has its full state; twice the
+    number of instances stays below the threads (Wa_1604578095).
+  - Limits: 32 vertices a patch, 32 vec4s per vertex and per patch, 1024 vec4s for a patch with all its vertices.
+- **Vertex streams** (`PipeCaps::max_vertex_streams` of 4, GL_ARB_gpu_shader5):
+  - The control data header of a GS with points and more than one stream has the format SID: two bits per vertex, up to 8 units of
+    32 bytes. `Program::gs_streams` is the number of streams.
+  - `3DSTATE_SO_DECL_LIST` has declarations and buffer selects per stream. Its length is that of the longest one.
+  - Streams without declarations get a hole in a disabled buffer. Without entries the hardware does no overflow
+    detection for them, with one it counts in `SO_PRIM_STORAGE_NEEDED` and writes nothing (DG1 manual, volume 2d,
+    `3DSTATE_SO_BUFFER_INDEX`: SO Buffer Enable). When all four buffers are in use they have no entries, and their count of
+    generated primitives is not certain.
+  - The stream output stage stays on for these programs, also without buffers: off, it ignores `RenderStreamSelect` and
+    would rasterize all streams.
+  - Queries: `CL_INVOCATION_COUNT` and `SO_PRIM_STORAGE_NEEDED1..3` for generated primitives, `SO_NUM_PRIMS_WRITTEN0..3`.
+  - Not yet run on hardware.
+- **Votes** (`kPipeFeat2GroupVote`, GL_ARB_shader_group_vote): a group is a thread. f0.0 is cleared, a compare writes the bits
+  of its running channels, and the flag register moves to a register that all channels read. Discarded pixels are masked out.
+  Not yet run on hardware.
+- **Helper invocations** (`kPipeFeat2HelperInput`, `Sem::kHelper`): g1.7 has the mask of the lit pixels, or samples of a program
+  that runs per sample, while the dispatch mask has whole subspans (PRM volume 9, pixel shader payload). The program starts
+  with a move of the mask to f0.0 that selects between true and false. Not yet run on hardware.
+- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing, GL_ARB_texture_stencil8; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
   Multisampled textures have the stencil as an interleaved `R8_UINT` surface of its own, the one that draws use.
@@ -587,10 +688,18 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
   them with `gpu/core/util/bptc.h`.
-- **Storage buffers of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, read only): vertex, geometry and fragment programs
-  read them like compute programs, with untyped messages to RAW surfaces at `kBtBuf` + binding. The hardware checks the bounds;
-  unbound ones are null surfaces and read 0. Draws, transfers and dispatches that write what the open draws read start a new
-  batch, every batch ends with a data cache flush and begins with the invalidation.
+- **ETC2 and EAC** (`kPipeFeat2TexEtc2`, GL_ARB_ES3_compatibility): surface formats 426 to 431 and 448 to 451 of Gfx8 and
+  later, with the block layout of BC1 and BC3. Vulkan `textureCompressionETC2` is not announced yet.
+- **Storage buffers and images of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, `max_gfx_images`; `HwCaps::gfx_stores`,
+  Gfx12 only so far, for writes and images): programs of all graphics stages, also hull and domain programs, use the messages and surfaces of compute
+  programs (below), with the sizes of images in push constants. Buffers are RAW surfaces at `kBtBuf` + binding. The hardware
+  checks the bounds; unbound ones are null surfaces and read 0. Draws, transfers and dispatches that write what the open draws
+  read or write, or read what they write, start a new batch; every batch begins with a data cache flush and the invalidation.
+- **Stores of fragment shaders:** the programs run with the vector mask, so their messages that write are predicated on the
+  pixels in f1.0. The channels of the other stages are all real. It starts with the dispatch mask in g1.7 and loses discarded pixels. Images combine it with the check of the
+  coordinates in f0.0. 3DSTATE_WM forces the dispatch and puts the tests behind the program (EDSC_PSEXEC), or before it for
+  `Module::early_depth` (EDSC_PREPS); 3DSTATE_PS_EXTRA has the UAV bit (iris_state.c, genX_gfx_state.c). UNVERIFIED on
+  hardware: the order of tests and stores.
 - **Range of a storage buffer** in every stage: `RENDER_SURFACE_STATE` holds 32 bits of bytes for RAW buffers (Width 7, Height
   14, Depth 11 bits), so `max_storage_range` is 4 GiB - 4, the last dword a 32-bit byte address reaches. Haswell announces
   neither of the two.
@@ -621,7 +730,8 @@ Gfx12.0 still runs compute shaders on the media pipeline (`GPGPU_WALKER`, not th
 - **Images:** the linear texels of the level as typed buffer surfaces of up to 2^27 texels each. The shader checks the
   coordinates against (width, height, layers, row length) in a driver constant. Formats without typed messages (BGRA8, 565,
   4444, 5551, 10:10:10:2, sRGB, R11G11B10) are packed and unpacked by the shader from R16_UINT or R32_UINT, so programs with
-  images are variants by bound format. R9G9B9E5 is refused.
+  images are variants by bound format. R9G9B9E5 is refused. R32_FLOAT images are R32_UINT surfaces, which typed atomics need
+  (PRM volume 9); the bits are the same for reads and writes.
 - **Shared memory:** BTI 254, 64 KB at most. The shader checks addresses, because the hardware rounds the size up.
 - **Barriers:** data cache fences (buffers, shared memory), then the gateway message and `SYNC.BAR`. A workgroup that fits
   one thread only needs the fence.
@@ -722,6 +832,12 @@ Coverage:
   the software pipeline. `tmp/xe-cg-test/cs_test.cc` does the same with generated programs: ids, masks, atomics, barriers,
   every image format and target, spilling, random access orders.
 
+- **Tessellation:** `tmp/xe-cg-test/tess.inc` runs HS and DS programs, also those from SPIR-V, on the EU simulator and
+  compares URB entries with the interpreter; barriers stop the threads of a patch. `tmp/xe-test/tess3d.inc` checks the packets
+  of all domains, spacings, windings and patch sizes, the URB partition, constants, textures and samplers of both stages, a GS
+  and stream output behind the DS. The tessellator itself is not modelled: `gpu/core/util/test/run_tess.sh` compares the
+  software one with Mesa's.
+
 - **1 bpp text:** target, vertices and glyph words are read back from the submitted batch, the fragment shader runs in
   the IR interpreter, and every pixel is compared with the glyph bits.
 
@@ -777,6 +893,8 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
    - the gen12 A0 buffer workaround on DG1;
    - seamless cube filtering (`CUBE` + `OVERRIDE` as i965) compared with the software path;
    - the `SAMPLER_STATE` shadow function inversion and the result channels of shadow compares;
+   - `gl_PrimitiveID` in a fragment shader behind a DS without GS: the SBE override is programmed as in Mesa, which does not
+     say that the id is that of the patch;
    - the shader-side items listed in BUGS.md (MATH POW edge cases, PointCoord orientation, the FragCoord
      +0.5 offset, SEL with NaN).
 8. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation

@@ -140,6 +140,7 @@ test_arch() {
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
         "$pie_pattern" \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
+        '\[sh\] lost_memory OK \(perf=OK init=OK blk=OK killed=OK\)' \
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
@@ -163,6 +164,7 @@ test_arch() {
         '\[sh\] wait pid=[0-9]+ exit=1' \
         'PATH=/ext2/bin:/fs/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
         '\[kern\] killed task #5 \(tmpfs-srv\)' \
+        '\[sh\] server_descriptors OK' \
         '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
@@ -181,7 +183,7 @@ test_arch() {
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits svc 0/ ' \
+        '\[sh\] ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits svc 0/ ' \
         '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /fs/persist: not a directory' \
@@ -291,6 +293,10 @@ test_arch() {
     fi
     # Verify real PCI bus enumeration & devmgr driver binding on PCI-capable platforms.
     if [[ "${arch}" != "mips64" ]]; then
+        if grep -q '\[libctest\] path_max skipped' <<<"${out}"; then
+            echo "FAIL (${arch}): libctest found no /ext2"
+            exit 1
+        fi
         if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]*' <<<"${out}"; then
             echo "FAIL (${arch}): expected >= 1 enumerated & bound PCI device via devmgr"
             exit 1

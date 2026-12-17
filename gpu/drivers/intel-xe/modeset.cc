@@ -28,6 +28,7 @@ constexpr uint32_t kPlaneKeyval = 0x70194, kPlaneKeymsk = 0x70198, kPlaneSurf = 
 constexpr uint32_t kPlaneOffset = 0x701a4, kPlaneAuxDist = 0x701c0, kPlaneCusCtl = 0x701c8, kPlaneColorCtl = 0x701cc;
 constexpr uint32_t kPlaneWm0 = 0x70240, kPlaneWmTrans = 0x70268, kPlaneBufCfg = 0x7027c;
 constexpr uint32_t kPlaneCtlEnable = 1u << 31, kPlaneCtlXrgb8888 = 4u << 24, kPlaneGammaDisable = 1u << 13;
+constexpr uint32_t kPlaneCtlTiledY = 4u << 10, kPlaneSurfLive = 0x701ac;
 constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurPos = 0x70088, kCurFbcCtl = 0x700a0;
 constexpr uint32_t kCurWm0 = 0x70140, kCurWmTrans = 0x70168, kCurBufCfg = 0x7017c, kCurMode64Argb = 0x27;
 constexpr uint32_t kWmEnable = 1u << 31, kWmLinesShift = 14;
@@ -40,16 +41,20 @@ struct WmLevel {
 };
 constexpr uint32_t kRejected = 0xffff;
 
-// skl_compute_wm_params() for a linear, unrotated plane; blocks per line in 16.16 fixed point.
+// skl_compute_wm_params() for an unrotated plane, linear or in Y tiles; blocks per line in 16.16 fixed point.
 struct WmParams {
     uint32_t cpp, pbpl_fx, bytes_per_line, linetime_us, pixel_rate, htotal;
+    bool y_tiled;
 };
 
-WmParams wm_params(const ModeTiming& m, uint32_t width, uint32_t cpp) {
+constexpr uint32_t kYMinScanlines = 4;
+
+WmParams wm_params(const ModeTiming& m, uint32_t width, uint32_t cpp, bool y_tiled = false) {
     WmParams p{};
-    p.cpp = cpp;
+    p.cpp = cpp, p.y_tiled = y_tiled;
     p.bytes_per_line = width * cpp;
     p.pbpl_fx = ((p.bytes_per_line + kDbufBlockSize - 1) / kDbufBlockSize + 1) << 16;
+    if (y_tiled) p.pbpl_fx = (((p.bytes_per_line * kYMinScanlines + kDbufBlockSize - 1) / kDbufBlockSize + 1) << 16) / kYMinScanlines;
     p.pixel_rate = m.clock;
     p.htotal = m.htotal;
     p.linetime_us = (m.htotal * 1000 + m.clock - 1) / m.clock;
@@ -68,7 +73,8 @@ void compute_wm(const WmParams& p, uint32_t latency, const WmLevel& prev, WmLeve
     const uint32_t lines_lat = (latency * p.pixel_rate + p.htotal * 1000 - 1) / (p.htotal * 1000);
     const uint64_t method2 = static_cast<uint64_t>(lines_lat) * p.pbpl_fx;
     uint64_t sel;
-    if (p.cpp * p.htotal / kDbufBlockSize < 1 && p.bytes_per_line / kDbufBlockSize < 1) sel = method2;
+    if (p.y_tiled) sel = method2 > kYMinScanlines * uint64_t{p.pbpl_fx} ? method2 : kYMinScanlines * uint64_t{p.pbpl_fx};
+    else if (p.cpp * p.htotal / kDbufBlockSize < 1 && p.bytes_per_line / kDbufBlockSize < 1) sel = method2;
     else if (latency >= p.linetime_us) sel = method2;
     else sel = method1;
     if (sel > 0xffffffffull) sel = 0xffffffffull;
@@ -79,7 +85,11 @@ void compute_wm(const WmParams& p, uint32_t latency, const WmLevel& prev, WmLeve
     uint32_t lines = static_cast<uint32_t>(div64(sel + p.pbpl_fx - 1, p.pbpl_fx));
     if (blocks < prev.blocks) blocks = prev.blocks;
     if (lines < prev.lines) lines = prev.lines;
-    const uint32_t min_ddb = blocks + (blocks + 9) / 10;
+    uint32_t min_ddb = blocks + (blocks + 9) / 10;
+    if (p.y_tiled) {
+        const uint32_t all = lines + kYMinScanlines + (kYMinScanlines - lines % kYMinScanlines) % kYMinScanlines;
+        min_ddb = static_cast<uint32_t>((uint64_t{all} * p.pbpl_fx + 0xffff) >> 16);
+    }
     if (lines > 31) {
         out.min_ddb = kRejected;
         return;
@@ -105,8 +115,9 @@ uint32_t wm_reg(const WmLevel& w) {
 
 // skl_crtc_allocate_plane_ddb() for one pipe with the primary plane and the cursor (skl_watermark.c:1433-1617).
 bool allocate_ddb(Display& ds, const ModeTiming& m) {
-    WmLevel prim[8], cur[8], cur_alloc[8];
+    WmLevel prim[8], tiled[8], cur[8], cur_alloc[8];
     compute_levels(ds, wm_params(m, m.hdisplay, 4), 0, prim);
+    compute_levels(ds, wm_params(m, m.hdisplay, 4, true), 0, tiled);
     compute_levels(ds, wm_params(m, kCursorWidth, 4), 0, cur);
     compute_levels(ds, wm_params(m, kCursorDdbWidth, 4), 0, cur_alloc);
 
@@ -116,16 +127,16 @@ bool allocate_ddb(Display& ds, const ModeTiming& m) {
     const uint32_t size = kDbufBlocks - cursor_size;
     int32_t level = static_cast<int32_t>(ds.wm_levels) - 1;
     for (; level >= 0; --level)
-        if (cur[level].min_ddb <= cursor_size && prim[level].min_ddb <= size) break;
+        if (cur[level].min_ddb <= cursor_size && prim[level].min_ddb <= size && tiled[level].min_ddb <= size) break;
     if (level < 0) return false;
 
     ds.primary.ddb_start = 0, ds.primary.ddb_end = size;
     ds.cursor.ddb_start = size, ds.cursor.ddb_end = kDbufBlocks;
     for (uint32_t l = 0; l < 8; ++l) {
-        WmLevel* sets[2] = {prim, cur};
-        const uint32_t alloc[2] = {size, cursor_size};
-        uint32_t* regs[2] = {ds.primary.wm, ds.cursor.wm};
-        for (uint32_t s = 0; s < 2; ++s) {
+        WmLevel* sets[3] = {prim, tiled, cur};
+        const uint32_t alloc[3] = {size, size, cursor_size};
+        uint32_t* regs[3] = {ds.primary.wm, ds.wm_tiled, ds.cursor.wm};
+        for (uint32_t s = 0; s < 3; ++s) {
             WmLevel w = l < ds.wm_levels ? sets[s][l] : WmLevel{};
             if (static_cast<int32_t>(l) > level || w.min_ddb > alloc[s]) w.enable = false;
             if (l > 0 && !w.enable) { // Wa_14012656716 / Wa_14017868169: copy the level below (skl_watermark.c:1365-1380)
@@ -138,18 +149,24 @@ bool allocate_ddb(Display& ds, const ModeTiming& m) {
     }
     // SAGV level 0: latency + block time where it fits (skl_watermark.c:1964-1981, 2947-2950).
     if (ds.sagv_block_us && ds.mem_latency_us[0]) {
-        WmLevel s{}, none{};
-        compute_wm(wm_params(m, m.hdisplay, 4), ds.mem_latency_us[0] + ds.sagv_block_us, none, s);
-        if (s.min_ddb <= size) ds.primary.wm[0] = wm_reg(s);
+        for (uint32_t t = 0; t < 2; ++t) {
+            WmLevel s{}, none{};
+            compute_wm(wm_params(m, m.hdisplay, 4, t), ds.mem_latency_us[0] + ds.sagv_block_us, none, s);
+            if (s.min_ddb <= size) (t ? ds.wm_tiled : ds.primary.wm)[0] = wm_reg(s);
+        }
     }
     // Transition watermarks stay disabled: IPC (DISP_ARB_CTL2) is left off (skl_watermark.c:1983-2044).
     ds.primary.wm_trans = ds.cursor.wm_trans = 0;
     return true;
 }
 
+// PLANE_STRIDE counts 64 bytes for linear planes, tiles for tiled ones.
+uint32_t stride_unit(const PlaneFb& fb) { return fb.tiled_y ? 128 : 64; }
+uint32_t plane_ctl(const PlaneFb& fb) { return kPlaneCtlEnable | kPlaneCtlXrgb8888 | (fb.tiled_y ? kPlaneCtlTiledY : 0); }
+
 void write_plane_wm(Device& d) {
     Display& ds = disp(d);
-    for (uint32_t l = 0; l < 8; ++l) d.wr(kPlaneWm0 + 4 * l, ds.primary.wm[l]);
+    for (uint32_t l = 0; l < 8; ++l) d.wr(kPlaneWm0 + 4 * l, (ds.shown.tiled_y ? ds.wm_tiled : ds.primary.wm)[l]);
     d.wr(kPlaneWmTrans, ds.primary.wm_trans);
     d.wr(kPlaneBufCfg, (ds.primary.ddb_end - 1) << 16 | ds.primary.ddb_start);
 }
@@ -335,12 +352,15 @@ void modeset_off(Device& d) {
     ds.active = nullptr;
 }
 
-// Universal plane 1: XRGB8888 linear, programmed in icl_plane_update_noarm/arm order (skl_universal_plane.c:1549-1693).
-bool plane_enable(Device& d, uint64_t gtt, uint32_t pitch) {
+bool fb_ok(const Display& ds, const PlaneFb& fb) { return ds.pipe_on && !(fb.gtt & 0xfff) && fb.pitch && !(fb.pitch % stride_unit(fb)); }
+
+// Universal plane 1: XRGB8888, programmed in icl_plane_update_noarm/arm order (skl_universal_plane.c:1549-1693).
+bool plane_enable(Device& d, const PlaneFb& fb) {
     Display& ds = disp(d);
-    if (!ds.pipe_on || (gtt & 0xfff) || (pitch & 63)) return false;
+    if (!fb_ok(ds, fb)) return false;
+    ds.shown = fb;
     const ModeTiming& m = ds.mode;
-    d.wr(kPlaneStride, pitch / 64);
+    d.wr(kPlaneStride, fb.pitch / stride_unit(fb));
     d.wr(kPlanePos, 0);
     d.wr(kPlaneSize, uint32_t(m.vdisplay - 1) << 16 | uint32_t(m.hdisplay - 1));
     d.wr(kPlaneKeyval, 0);
@@ -352,16 +372,26 @@ bool plane_enable(Device& d, uint64_t gtt, uint32_t pitch) {
     d.wr(kPlaneColorCtl, kPlaneGammaDisable);
     write_plane_wm(d);
     write_cursor_wm(d);
-    d.wr(kPlaneCtl, kPlaneCtlEnable | kPlaneCtlXrgb8888);
-    d.wr(kPlaneSurf, static_cast<uint32_t>(gtt));
+    d.wr(kPlaneCtl, plane_ctl(fb));
+    d.wr(kPlaneSurf, static_cast<uint32_t>(fb.gtt));
     return true;
 }
 
-// PLANE_SURF arms the flip at the next vblank start; vsync waits for the frame counter to advance.
-bool plane_flip(Device& d, uint64_t gtt, bool vsync) {
-    if (!disp(d).pipe_on || (gtt & 0xfff)) return false;
+// PLANE_SURF arms the flip at the next vblank start; vsync waits for the frame counter to advance. Another layout waits for
+// the flip before, which would else take the new stride with the old address.
+bool plane_flip(Device& d, const PlaneFb& fb, bool vsync) {
+    Display& ds = disp(d);
+    if (!fb_ok(ds, fb)) return false;
+    const PlaneFb old = ds.shown;
+    ds.shown = fb;
+    if (old.tiled_y != fb.tiled_y || old.pitch != fb.pitch) {
+        if (!d.wait(kPlaneSurfLive, 0xfffff000, static_cast<uint32_t>(old.gtt), 100000)) d.log("display: flip before did not complete");
+        d.wr(kPlaneStride, fb.pitch / stride_unit(fb));
+        write_plane_wm(d);
+        d.wr(kPlaneCtl, plane_ctl(fb));
+    }
     const uint32_t frame = d.rd(kPipeFrmCount);
-    d.wr(kPlaneSurf, static_cast<uint32_t>(gtt));
+    d.wr(kPlaneSurf, static_cast<uint32_t>(fb.gtt));
     if (vsync) (void)d.wait_for([&] { return d.rd(kPipeFrmCount) != frame; }, 100000);
     return true;
 }

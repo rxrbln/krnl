@@ -1091,6 +1091,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 
 Tables start small and grow on demand. Where a limit is needed, it comes from the usable RAM, so the same kernel runs from 16 MiB to several TiB. `/proc/limits` prints the limits and what is in use.
 
+`/proc/meminfo` (`free`) tells what the used pages are for: shared memory (`shm_pages=`), processes (`user_pages=`), the kernel (`kernel_pages=`), page tables (`pt=`) and processes that nobody has waited for yet (`zombies=`, `zombie_pages=`). `/proc/shm` lists the shared memory objects with size, references, creator and holders, `/proc/<pid>/status` the pages of one process (`rss=`). A count that grows with each run of a program is memory that something keeps.
+
 | Resource | Limit | 512 MiB | 1 TiB |
 |---|---|---|---|
 | tasks | RAM / 128 KiB, 64 to 4194303 | 3618 | 4194303 |

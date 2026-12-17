@@ -21,6 +21,8 @@ extern const StateGen kState60, kState75;
 bool compute60(Device& d, Batch& b, const ComputeSetup& s);
 bool compute75(Device& d, Batch& b, const ComputeSetup& s);
 
+bool emit_hiz75(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value);
+
 inline uint32_t subslices(const Device& d) { return 1u << (d.chip->gt - 1); } // of Haswell
 
 } // namespace fb::gen6

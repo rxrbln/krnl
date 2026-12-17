@@ -135,7 +135,9 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
     if (behind) holes(used, behind, d.gtt_size - kPage, [&](uint64_t from, uint64_t to) {
         if (ok) d.gtt_heap.release(from, to - from);
         else ok = d.gtt_heap.init(from, to - from);
+        d.sys_reach += to - from;
     });
+    d.sys_reach = d.sys_reach / 4 * 3; // the rest is for the driver
     return ok ? true : d.fail("gtt: no space behind the aperture");
 }
 
@@ -163,6 +165,53 @@ void sysmem_free(Device& d, Mem& m) {
     d.gtt_heap.release(m.gtt, m.size);
     d.sys.dma_free(m.handle);
     m = Mem{};
+}
+
+// The first mapping that starts after off
+static size_t sys_maps_above(const Device& d, uint64_t off) {
+    size_t lo = 0, hi = d.sys_maps.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (d.sys_maps[mid].off <= off) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+const SysMap* sys_map_at(const Device& d, uint64_t off) {
+    const size_t i = sys_maps_above(d, off);
+    return i && off - d.sys_maps[i - 1].off < d.sys_maps[i - 1].size ? &d.sys_maps[i - 1] : nullptr;
+}
+
+// Cached entries: the engines see what is in the cache of the CPU, and the CPU what they write.
+void sys_hooks(Device& d) {
+    d.sys_max_addr = d.hsw() ? 1ull << 39 : 1ull << 40;
+    d.hw_sys_map = [](FbDev* self, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
+        Device& d = dev(self);
+        const uint64_t size = uint64_t{count} * page;
+        const uint64_t at = size && page % kPage == 0 ? d.gtt_heap.alloc(size, kPage) : 0;
+        if (!at) return false;
+        const size_t to = sys_maps_above(d, at - d.pool);
+        size_t i = d.sys_maps.size();
+        if (!d.sys_maps.push({})) return d.gtt_heap.release(at, size), false;
+        for (; i > to; --i) d.sys_maps[i] = d.sys_maps[i - 1];
+        d.sys_maps[i] = {at - d.pool, size, cpu};
+        for (uint64_t i = 0; i < size; i += kPage)
+            set_pte(d, static_cast<uint32_t>(at + i), pte(d, bus[i / page] + i % page, Cache::kLlc));
+        gtt_flush(d);
+        off = at - d.pool;
+        return true;
+    };
+    d.hw_sys_unmap = [](FbDev* self, uint64_t off) {
+        Device& d = dev(self);
+        const SysMap* m = sys_map_at(d, off);
+        if (!m) return;
+        unmap(d, d.pool + off, d.pool + off + m->size);
+        gtt_flush(d); // the engines drop their copies of the entries before the next request
+        d.gtt_heap.release(d.pool + off, m->size);
+        for (size_t i = static_cast<size_t>(m - &d.sys_maps[0]); i + 1 < d.sys_maps.size(); ++i) d.sys_maps[i] = d.sys_maps[i + 1];
+        d.sys_maps.pop();
+    };
 }
 
 } // namespace fb::gen6

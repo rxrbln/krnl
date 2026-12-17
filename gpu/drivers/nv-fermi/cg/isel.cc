@@ -92,6 +92,8 @@ uint8_t logical_read(const Inst& in, int s) {
     case Op::kDp2: return 0x3;
     case Op::kDp3: return 0x7;
     case Op::kDp4: return 0xf;
+    case Op::kLdG: case Op::kLdS: case Op::kAtomG: case Op::kAtomS: return 1;
+    case Op::kStG: case Op::kStS: return s == 0 ? 1 : in.dst.mask;
     default: break;
     }
     if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
@@ -145,7 +147,7 @@ private:
     Sm20Program& p_;
     SphDesc& sph_;
     const char* err_ = nullptr;
-    bool fp_ = false;
+    bool fp_ = false, cs_ = false;
     uint8_t hw_unit(uint8_t u) const { return o_.unit_map && u < 32 ? o_.unit_map[u] : u; }
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg
@@ -492,6 +494,11 @@ private:
     void tex_manual_txd(const Inst& in, const TexInfo& t, Val layer, const Val* crd, Val dc, const Val* dx, const Val* dy,
                         uint8_t mask, uint32_t* res);
     void entry();
+    void cs_entry();
+    void mem(const Inst& in);
+    Val buf_addr(uint8_t b, const Val& off);
+    Pred buf_check(uint8_t b, const Val& off, uint32_t add);
+    void atom_shared(const Inst& in);
     void exit_seq();
     bool prepass();
     void flow(const Inst& in, size_t idx);
@@ -548,6 +555,11 @@ bool Isel::prepass() {
         }
         if (in.dst.file == File::kOutput) out_wr_[in.dst.index] |= in.dst.mask;
         if (in.op == Op::kKill) p_.kills = true;
+        if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
+            if (in.unit >= kSm20MaxBufs) return fail("storage buffer binding >= kSm20MaxBufs");
+            p_.sbuf_mask |= 1u << in.unit;
+        }
+        if (in.op == Op::kBarrier) p_.barriers = true;
         if (op_info(in.op).cls == OpClass::kTex) p_.tex_mask |= 1u << hw_unit(in.unit);
     }
 
@@ -593,13 +605,17 @@ bool Isel::prepass() {
 
     // FP outputs: colours packed by render target order, depth after the last colour (nvc0_fp_assign_output_slots)
     if (fp_) {
+        // the second source colour of blending is the output of render target 1 (Mesa nvc0: colour index 1)
         uint32_t ncol = 0;
         for (uint8_t rt = 0; rt < 8; ++rt)
-            for (uint32_t o = 0; o < m_.outputs.size(); ++o)
-                if (m_.outputs[o].sem == Sem::kColor && m_.outputs[o].index == rt) {
-                    fp_rank_[o] = 4 * ncol++;
-                    sph_.color_rts |= static_cast<uint8_t>(1u << rt);
-                }
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+                const Io& io = m_.outputs[o];
+                if (!(io.sem == Sem::kColor && io.index == rt) && !(io.sem == Sem::kColor1 && rt == 1)) continue;
+                if (sph_.color_rts & (1u << rt)) return fail("second colour beside colour output 1");
+                fp_rank_[o] = 4 * ncol++;
+                sph_.color_rts |= static_cast<uint8_t>(1u << rt);
+                if (io.sem == Sem::kColor1 && out_wr_[o]) p_.dual_source = true;
+            }
         for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
             const Io& io = m_.outputs[o];
             if (io.sem == Sem::kColor && io.index >= 8) return fail("colour output index >= 8");
@@ -611,6 +627,7 @@ bool Isel::prepass() {
 }
 
 void Isel::entry() {
+    if (cs_) return cs_entry();
     for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
         const Io& io = m_.inputs[i];
         const uint32_t base = sm20_attr_addr(m_.stage, false, io.sem, io.index);
@@ -1389,20 +1406,223 @@ void Isel::flow(const Inst& in, size_t idx) {
         }
         break;
     case Op::kRet: exit_seq(); break;
+    case Op::kBarrier: // shared and global memory written before are visible to the block after it
+        L_.put(membar(0));
+        L_.put(bar_sync());
+        break;
+    case Op::kMemBar: L_.put(membar(1)); break;
     default: break;
     }
 }
 
+// ---- compute: system values, storage buffers, shared memory, atomics (Mesa nvc0 lowering of compute) ----
+
+// S2R system registers; global id and local index from the static block size
+void Isel::cs_entry() {
+    const uint32_t* ls = m_.local_size;
+    auto sreg = [&](SReg base, uint8_t c) {
+        const uint32_t v = L_.vreg();
+        emit(s2r(kPh, static_cast<SReg>(uint8_t(base) + c)), vr(v));
+        return vr(v);
+    };
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const Io& io = m_.inputs[i];
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(in_read_[i] & (1u << c))) continue;
+            Val v = kZ;
+            switch (io.sem) {
+            case Sem::kLocalId: if (c < 3) v = sreg(SReg::kTidX, c); break;
+            case Sem::kGroupId: if (c < 3) v = sreg(SReg::kCtaIdX, c); break;
+            case Sem::kNumGroups: if (c < 3) v = sreg(SReg::kNctaIdX, c); break;
+            case Sem::kGlobalId:
+                if (c < 3) {
+                    const Val g = sreg(SReg::kCtaIdX, c), t = sreg(SReg::kTidX, c);
+                    v = vr(L_.vreg());
+                    emit(imul(kPh, kPh, IImm{ls[c]}), v, g);
+                    emit(iadd(kPh, kPh, kPh), v, v, t);
+                }
+                break;
+            case Sem::kLocalIndex:
+                if (c == 0) {
+                    v = sreg(SReg::kTidX, 0);
+                    if (ls[1] * ls[2] > 1) {
+                        const Val y = sreg(SReg::kTidY, 0), z = sreg(SReg::kTidZ, 0), t = vr(L_.vreg());
+                        emit(imul(kPh, kPh, IImm{ls[1]}), t, z);
+                        emit(iadd(kPh, kPh, kPh), t, t, y);
+                        emit(imul(kPh, kPh, IImm{ls[0]}), t, t);
+                        emit(iadd(kPh, kPh, kPh), t, t, v);
+                        v = t;
+                    }
+                }
+                break;
+            default: fail("unsupported compute input semantic"); return;
+            }
+            if (v.k == kZero) mov_to(v = vr(L_.vreg()), kZ);
+            inv_[i * 4 + c] = v.v;
+        }
+    }
+}
+
+// u64 address of byte off in storage buffer b: the low word carries into the high one
+Val Isel::buf_addr(uint8_t b, const Val& off) {
+    const uint32_t pr = L_.vreg(2);
+    const uint16_t info = static_cast<uint16_t>(kSm20BufInfo + 16 * b);
+    emit(iadd_cc(kPh, R(off), CBuf{0, info}), vr(pr, 0), off);
+    emit(iadd_x(kPh, RZ, CBuf{0, static_cast<uint16_t>(info + 4)}), vr(pr, 1));
+    p_.cbuf_mask |= 1;
+    return vr(pr);
+}
+
+// Predicate: the dword at off + add lies in the accessible bytes of buffer b
+Pred Isel::buf_check(uint8_t b, const Val& off, uint32_t add) {
+    Val t = off;
+    if (add) {
+        t = vr(L_.vreg());
+        emit(iadd(kPh, R(off), IImm{add}), t, off);
+    }
+    const Pred p = pnew();
+    emit(isetp(p, Cmp::kLt, R(t), CBuf{0, static_cast<uint16_t>(kSm20BufInfo + 16 * b + 8)}, false), kZ, t, kZ, kZ, 0);
+    return p;
+}
+
+void Isel::mem(const Inst& in) {
+    const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
+    if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) return void(fail("storage images are not implemented"));
+    if (!cs_) return void(fail("storage buffers and shared memory outside compute are not implemented"));
+    if (in.op == Op::kAtomS) return atom_shared(in);
+    Val off = src(in, 0, 0);
+    off.neg = off.abs = false;
+    off = reg(off, false);
+    const Val addr = g ? buf_addr(in.unit, off) : kZ;
+    uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+    if (in.op == Op::kLdG || in.op == Op::kLdS) {
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(in.dst.mask & (1u << c))) continue;
+            res[c] = L_.vreg();
+            if (!g) {
+                emit(lds(kPh, R(off), 4u * c), vr(res[c]), off);
+                continue;
+            }
+            const Pred p = buf_check(in.unit, off, 4u * c);
+            mov_to(vr(res[c]), kZ);
+            emitp(ldg(kPh, kPh, 4u * c, true), p, vr(res[c]), addr);
+        }
+        for (uint8_t c = 0; c < 4; ++c)
+            if (res[c] != kNoV) commit(in, c, res[c]);
+        return;
+    }
+    if (in.op == Op::kStG || in.op == Op::kStS) {
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(in.dst.mask & (1u << c))) continue;
+            Val v = src(in, 1, c);
+            v.neg = v.abs = false; // stores move bits
+            v = reg(v, false);
+            if (!g) {
+                emit(sts(R(off), 4u * c, R(v)), v, off, kZ, kZ, 0);
+                continue;
+            }
+            const Pred p = buf_check(in.unit, off, 4u * c);
+            emit(with_pred(stg(kPh, 4u * c, R(v), true), p), v, addr, kZ, kZ, 0);
+        }
+        pnext_ = 0;
+        return;
+    }
+    // AtomG: the old value; outside the buffer nothing changes and the result is 0
+    using gpu::shader::AtomOp;
+    AtomHw op = AtomHw::kAdd;
+    bool sgn = false;
+    switch (in.atom) {
+    case AtomOp::kAdd: op = AtomHw::kAdd; break;
+    case AtomOp::kIMin: op = AtomHw::kMin, sgn = true; break;
+    case AtomOp::kIMax: op = AtomHw::kMax, sgn = true; break;
+    case AtomOp::kUMin: op = AtomHw::kMin; break;
+    case AtomOp::kUMax: op = AtomHw::kMax; break;
+    case AtomOp::kAnd: op = AtomHw::kAnd; break;
+    case AtomOp::kOr: op = AtomHw::kOr; break;
+    case AtomOp::kXor: op = AtomHw::kXor; break;
+    case AtomOp::kXchg: op = AtomHw::kExch; break;
+    case AtomOp::kCmpXchg: op = AtomHw::kCas; break;
+    }
+    auto operand = [&](int s) {
+        Val v = src(in, s, 0);
+        v.neg = v.abs = false;
+        return v;
+    };
+    const bool cas = op == AtomHw::kCas;
+    Val data;
+    if (cas) { // the comparand, then the new value in the next register
+        const uint32_t pr = L_.vreg(2);
+        mov_to(vr(pr, 0), operand(2));
+        mov_to(vr(pr, 1), operand(1));
+        data = vr(pr);
+    } else {
+        data = reg(operand(1), false);
+    }
+    const uint32_t d = L_.vreg();
+    const Pred p = buf_check(in.unit, off, 0);
+    mov_to(vr(d), kZ);
+    LInst& a = emit(with_pred(atomg(op, kPh, kPh, 0, cas ? Reg{0} : R(data), true, sgn, cas ? Reg{1} : RZ), p), vr(d), addr, data,
+                    cas ? vr(data.v, 1) : kZ);
+    a.pos[0] = 43, a.pos[2] = 14;
+    if (in.dst.mask & 1) commit(in, 0, d);
+    pnext_ = 0;
+}
+
+// Shared atomics: lock the word (LDSLK), store the result and unlock (STSUL), retry while the lock was taken
+// (NVC0LoweringPass::handleSharedATOM); the lanes join after the loop
+void Isel::atom_shared(const Inst& in) {
+    using gpu::shader::AtomOp;
+    auto operand = [&](int s) {
+        Val v = src(in, s, 0);
+        v.neg = v.abs = false;
+        return reg(v, false);
+    };
+    const Val addr = operand(0), v = operand(1);
+    const Val cmp = in.atom == AtomOp::kCmpXchg ? operand(2) : kZ;
+    const Val old = vr(L_.vreg()), nw = vr(L_.vreg());
+    const uint32_t l_loop = L_.label(), l_end = L_.label();
+    L_.put(ssy(0), Kind::kSsy, l_end);
+    L_.place(l_loop);
+    const Pred p = pnew();
+    emit(ldslk(kPh, p, R(addr), 0), old, addr);
+    switch (in.atom) {
+    case AtomOp::kAdd: emitp(iadd(kPh, kPh, R(v)), p, nw, old, v); break;
+    case AtomOp::kIMin: emitp(imnmx(kPh, kPh, R(v), false, true), p, nw, old, v); break;
+    case AtomOp::kIMax: emitp(imnmx(kPh, kPh, R(v), true, true), p, nw, old, v); break;
+    case AtomOp::kUMin: emitp(imnmx(kPh, kPh, R(v), false, false), p, nw, old, v); break;
+    case AtomOp::kUMax: emitp(imnmx(kPh, kPh, R(v), true, false), p, nw, old, v); break;
+    case AtomOp::kAnd: emitp(lop(kPh, LogicOp::kAnd, kPh, R(v)), p, nw, old, v); break;
+    case AtomOp::kOr: emitp(lop(kPh, LogicOp::kOr, kPh, R(v)), p, nw, old, v); break;
+    case AtomOp::kXor: emitp(lop(kPh, LogicOp::kXor, kPh, R(v)), p, nw, old, v); break;
+    case AtomOp::kXchg: emitp(mov(kPh, R(v)), p, nw, kZ, v); break;
+    case AtomOp::kCmpXchg: {
+        const Pred q = pnew();
+        emit(with_pred(isetp(q, Cmp::kEq, kPh, R(cmp), false), p), kZ, old, cmp, kZ, 0);
+        emitp(selp(kPh, R(v), kPh, q), p, nw, v, old);
+        break;
+    }
+    }
+    emit(with_pred(stsul(R(addr), 0, kPh), p), nw, addr, kZ, kZ, 0);
+    L_.put(with_pred(bra(0), Pred{p.n, true}), Kind::kBra, l_loop);
+    L_.put(nop_sync(), Kind::kSync, l_end);
+    L_.place(l_end);
+    if (in.dst.mask & 1) commit(in, 0, old.v);
+    pnext_ = 0;
+}
+
 const char* Isel::run() {
     fp_ = m_.stage == Stage::kFragment;
+    cs_ = m_.stage == Stage::kCompute;
     sph_.stage = m_.stage;
     if (!prepass()) return err_;
+    if (cs_) p_.shared_bytes = m_.shared_bytes;
     entry();
     for (size_t i = 0; i < m_.code.size() && !err_; ++i) {
         const Inst& in = m_.code[i];
         const OpClass cls = op_info(in.op).cls;
         if (cls == OpClass::kCtl) flow(in, i);
         else if (cls == OpClass::kTex) tex(in);
+        else if (cls == OpClass::kMem) mem(in);
         else alu(in);
     }
     exit_seq();

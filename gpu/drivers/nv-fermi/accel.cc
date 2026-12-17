@@ -672,6 +672,11 @@ bool init_classes(Device& d) {
         pb.sq(k3d, 0x1234, 0);
     }
     {
+        Pb pb(d, kCpSetupWords);
+        if (!pb.ok()) return false;
+        cp_setup(d, pb);
+    }
+    {
         Pb pb(d, 160);
         if (!pb.ok()) return false;
         emit_fixed_defaults(pb);
@@ -735,9 +740,10 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     if (!m) return d.fail("accel: TLS area lost");
     a.tls = m;
     if (grown) a.tls_thread = bytes;
-    Pb pb(d, 6);
+    Pb pb(d, 12);
     if (!pb.ok()) return false;
     pb.sq(k3d, 0x0790, hi(m.va()), lo(m.va()), static_cast<uint32_t>(m.size >> 32), static_cast<uint32_t>(m.size));
+    pb.sq(kCp, 0x0790, hi(m.va()), lo(m.va()), static_cast<uint32_t>(m.size >> 32), static_cast<uint32_t>(m.size));
     if (grown) d.log("accel: TLS area grown to ", bytes, " bytes per thread");
     return grown;
 }
@@ -759,9 +765,10 @@ bool code_grow(Device& d, uint64_t bytes) {
     else d.gpu_heap.release(old.vram, old.size);
     a.code = m;
     a.code_heap.release(used, size - used);
-    Pb pb(d, 3);
+    Pb pb(d, 6);
     if (!pb.ok()) return false;
     pb.sq(k3d, 0x1608, hi(m.va()), lo(m.va()));
+    pb.sq(kCp, 0x1608, hi(m.va()), lo(m.va()));
     a.code_dirty = true;
     d.log("accel: code segment grown to ", size, " bytes");
     return true;
@@ -815,7 +822,43 @@ void accel_hook(Device& d) {
     b.hw_set_stencil = hw_set_stencil;
     b.hw_set_z_format = hw_set_z_format;
     b.hw_set_tex_meta = hw_set_tex_meta;
+    b.hw_work = hw_work;
     pipe_hook(d);
+}
+
+void accel_lost(Device& d) {
+    chan_lost(d);
+    FbDev& b = d.base;
+    if (!b.hw_2d_accel && !b.hw_3d_accel) return;
+    b.hw_2d_accel = b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = false;
+    b.hw_fill_rect = nullptr;
+    b.hw_blit_2d = nullptr;
+    b.hw_blit_mono1bpp = nullptr;
+    b.hw_wait_idle = nullptr;
+    b.hw_upload_tex = nullptr;
+    b.hw_clear_z16 = nullptr;
+    b.hw_clear_z24s8 = nullptr;
+    b.hw_draw_tex_tris_f = nullptr;
+    b.hw_draw_dual_tex_tris_f = nullptr;
+    b.hw_set_3d_state = nullptr;
+    b.hw_set_alpha_func = nullptr;
+    b.hw_set_fog = nullptr;
+    b.hw_set_stencil = nullptr;
+    b.hw_set_z_format = nullptr;
+    b.hw_set_tex_meta = nullptr;
+    b.pipe_caps = nullptr;
+    b.pipe_shader_create = nullptr;
+    b.pipe_shader_destroy = nullptr;
+    b.pipe_draw = nullptr;
+    b.pipe_clear = nullptr;
+    b.pipe_write = nullptr;
+    b.pipe_copy = nullptr;
+    b.pipe_blit = nullptr;
+    b.pipe_tex_size = nullptr;
+    b.pipe_tex_write = nullptr;
+    b.pipe_tex_read = nullptr;
+    b.pipe_tex_views = false;
+    d.log("accel: channel lost, 2D and 3D acceleration disabled");
 }
 
 } // namespace fb::nvf

@@ -11,7 +11,8 @@ namespace fb::nvf {
 
 Program* program_create(Device& d, const gpu::shader::Module& ir) {
     Accel& a = *d.accel;
-    if (ir.stage != gpu::shader::Stage::kVertex && ir.stage != gpu::shader::Stage::kFragment)
+    using gpu::shader::Stage;
+    if (ir.stage != Stage::kVertex && ir.stage != Stage::kFragment && ir.stage != Stage::kCompute)
         return nv::no(d, "shader stage", nv::ev(ir.stage)), nullptr;
     Sm20Options o;
     o.max_local_bytes = kSm20LocalMax;
@@ -31,11 +32,13 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     if (!off) return nv::no(d, "code heap full", static_cast<uint32_t>(bytes)), nullptr;
     Program* p = gpu::make<Program>();
     if (!p) return nv::no(d, "out of memory"), a.code_heap.release(off, bytes), nullptr;
-    p->stage = ir.stage == gpu::shader::Stage::kVertex ? 0 : 1;
+    p->stage = ir.stage == Stage::kVertex ? 0 : ir.stage == Stage::kFragment ? 1 : 2;
     p->off = off, p->bytes = bytes, p->gprs = static_cast<uint8_t>(sp.gprs), p->local_bytes = sp.local_bytes;
     p->cbuf_mask = sp.cbuf_mask >> 1, p->tex_mask = sp.tex_mask, p->input_mask = sp.attr_mask;
     __builtin_memcpy(p->unit_src, src, sizeof src);
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
+    p->dual_source = sp.dual_source;
+    p->shared_bytes = sp.shared_bytes, p->sbuf_mask = sp.sbuf_mask, p->barriers = sp.barriers;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
     // in stream order; pipe_draw issues the code MEM_BARRIER.
     {

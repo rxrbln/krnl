@@ -29,8 +29,7 @@ struct ComputeThreads {
 // scratch: 16 bytes post-sync operations may write to. entries: least number of them in the table
 template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, StageState& st, uint32_t& scratch, uint32_t entries = 0) {
     const eu::Program& p = s.cs->prog;
-    st.nbt = bt_entries(p, false, 0);
-    if (s.image_end > st.nbt) st.nbt = s.image_end;
+    st.nbt = bt_entries(p, false, 0, s.stage.image_end);
     if (entries > st.nbt) st.nbt = entries;
     uint32_t* q = nullptr;
     st.bt = b.alloc((st.nbt ? st.nbt : 1) * 4, 32, &q);
@@ -40,18 +39,7 @@ template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, Stage
     HwSurf none;
     none.type = kSurftypeNull;
     Hw::surf(q, none, false);
-    if (!stage_surfaces<Hw>(b, nullptr, 0, s.stage, p, null_ss, st)) return false;
-    auto surface = [&](uint32_t bti) {
-        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
-        if (q) b.state[st.bt / 4 + bti] = off;
-        return q != nullptr;
-    };
-    for (const ComputeSetup::ImageSurf& i : s.images) {
-        if (!surface(i.bti)) return false;
-        if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);
-        else Hw::surf(q, i.surf, false);
-    }
-    return true;
+    return stage_surfaces<Hw>(b, nullptr, 0, s.stage, p, null_ss, st);
 }
 
 // Push constants of all threads, then the local invocation ids of each
@@ -61,7 +49,7 @@ bool compute_payload(Batch& b, const ComputeSetup& s, const ComputeThreads& t, u
     uint32_t* q = nullptr;
     if (t.regs) out = b.alloc((t.regs * 32 + kCurbeAlign - 1) & ~(kCurbeAlign - 1), kCurbeAlign, &q);
     if (b.oom) return false;
-    push_data(b, p, s.stage.cb, {reinterpret_cast<const uint8_t*>(s.driver), 0, sizeof(s.driver)}, out, copied, copy);
+    push_data(b, p, s.stage.cb, {reinterpret_cast<const uint8_t*>(s.stage.driver), 0, sizeof(s.stage.driver)}, out, copied, copy);
     if (s.indirect)
         for (uint32_t k = 0; k < p.push.size(); ++k)
             for (uint32_t c = 0; c < 3 && p.push[k].binding == eu::kDriverCb && !p.push[k].vec4; ++c)

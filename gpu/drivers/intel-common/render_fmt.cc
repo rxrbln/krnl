@@ -28,6 +28,8 @@ enum : uint16_t {
     kR16Uint = 269, kR16Float = 270, kR8Unorm = 320, kR8Snorm = 321, kR8Sint = 322, kR8Uint = 323,
     kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kBc1Srgb = 395, kBc2Srgb = 396, kBc3Srgb = 397,
     kBc4Unorm = 393, kBc4Snorm = 409, kBc5Unorm = 394, kBc5Snorm = 410, kBc6hSfloat = 417, kBc7Unorm = 418, kBc7Srgb = 419, kBc6hUfloat = 420,
+    kEtc2Rgb8 = 426, kEacR11 = 427, kEacRg11 = 428, kEacSignedR11 = 429, kEacSignedRg11 = 430, kEtc2Srgb8 = 431, kEtc2Rgb8A1 = 448, kEtc2Srgb8A1 = 449,
+    kEtc2Rgba8 = 450, kEtc2Srgb8A8 = 451,
     kNoFmt = 0xffff,
 };
 
@@ -59,7 +61,7 @@ constexpr FmtMap kMap[] = {
     {kBc2Unorm, kNoFmt, false, true},                       // kBc2Unorm
     {kBc3Unorm, kNoFmt, false, true},                       // kBc3Unorm
     {kR32G32Float, kR32G32Float, true, true},               // kR32G32Float
-    {kNoFmt, kR32G32B32Float, false, false},                // kR32G32B32Float
+    {kR32G32B32Float, kR32G32B32Float, false, false},       // kR32G32B32Float (sampled from buffers)
     {kR16G16Float, kR16G16Float, true, true},               // kR16G16Float
     {kR8G8B8A8Snorm, kR8G8B8A8Snorm, true, true},           // kR8G8B8A8Snorm
     {kR8G8B8A8Uint, kR8G8B8A8Uint, true, false},            // kR8G8B8A8Uint
@@ -72,11 +74,11 @@ constexpr FmtMap kMap[] = {
     {kR16G16B16A16Sint, kR16G16B16A16Sint, true, false},    // kR16G16B16A16Sint
     {kR32Uint, kR32Uint, true, false},                      // kR32Uint
     {kR32G32Uint, kR32G32Uint, true, false},                // kR32G32Uint
-    {kNoFmt, kR32G32B32Uint, false, false},                 // kR32G32B32Uint
+    {kR32G32B32Uint, kR32G32B32Uint, false, false},         // kR32G32B32Uint
     {kR32G32B32A32Uint, kR32G32B32A32Uint, true, false},    // kR32G32B32A32Uint
     {kR32Sint, kR32Sint, true, false},                      // kR32Sint
     {kR32G32Sint, kR32G32Sint, true, false},                // kR32G32Sint
-    {kNoFmt, kR32G32B32Sint, false, false},                 // kR32G32B32Sint
+    {kR32G32B32Sint, kR32G32B32Sint, false, false},         // kR32G32B32Sint
     {kR32G32B32A32Sint, kR32G32B32A32Sint, true, false},    // kR32G32B32A32Sint
     {kNoFmt, kR8G8B8A8Uscaled, false, false},               // kR8G8B8A8Uscaled
     {kNoFmt, kR16G16Sscaled, false, false},                 // kR16G16Sscaled
@@ -97,7 +99,7 @@ constexpr FmtMap kMap[] = {
     {kBc1Srgb, kNoFmt, false, true},                        // kBc1Srgb
     {kBc2Srgb, kNoFmt, false, true},                        // kBc2Srgb
     {kBc3Srgb, kNoFmt, false, true},                        // kBc3Srgb
-    {kR11G11B10Float, kNoFmt, true, true},                  // kR11G11B10Float
+    {kR11G11B10Float, kR11G11B10Float, true, true},         // kR11G11B10Float
     {kR9G9B9E5Float, kNoFmt, false, true},                  // kR9G9B9E5Float
     {kR10G10B10A2Uint, kR10G10B10A2Uint, true, false},      // kR10G10B10A2Uint
     {kBc4Unorm, kNoFmt, false, true},                       // kBc4Unorm
@@ -111,6 +113,16 @@ constexpr FmtMap kMap[] = {
     {kBc7Unorm, kNoFmt, false, true},                       // kBc7Unorm
     {kBc7Srgb, kNoFmt, false, true},                        // kBc7Srgb
     {kNoFmt, kNoFmt, false, false},                         // kS8Uint (stencil_view)
+    {kEtc2Rgb8, kNoFmt, false, true},                       // kEtc2Rgb8Unorm
+    {kEtc2Srgb8, kNoFmt, false, true},                      // kEtc2Rgb8Srgb
+    {kEtc2Rgb8A1, kNoFmt, false, true},                     // kEtc2Rgb8A1Unorm
+    {kEtc2Srgb8A1, kNoFmt, false, true},                    // kEtc2Rgb8A1Srgb
+    {kEtc2Rgba8, kNoFmt, false, true},                      // kEtc2Rgba8Unorm
+    {kEtc2Srgb8A8, kNoFmt, false, true},                    // kEtc2Rgba8Srgb
+    {kEacR11, kNoFmt, false, true},                         // kEacR11Unorm
+    {kEacSignedR11, kNoFmt, false, true},                   // kEacR11Snorm
+    {kEacRg11, kNoFmt, false, true},                        // kEacRg11Unorm
+    {kEacSignedRg11, kNoFmt, false, true},                  // kEacRg11Snorm
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -140,8 +152,9 @@ bool fmt_image(PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface) {
     if (!gpu::pipe::fmt_is_texture(f) || !gpu::sw::chan_layout(f, l)) return false;
     a = eu::ImageAccess{};
     a.srgb = i.srgb, a.integer = i.kind == gpu::pipe::kUint || i.kind == gpu::pipe::kSint;
-    a.atomic = f == PipeFmt::kR32Uint || f == PipeFmt::kR32Sint;
-    a.channels = i.comps, surface = fmt_tex(f);
+    a.atomic = f == PipeFmt::kR32Uint || f == PipeFmt::kR32Sint || f == PipeFmt::kR32Float;
+    // Atomics need an integer surface (PRM, Typed Atomic Integer Operation); 32 bit texels are the same bits in both
+    a.channels = i.comps, surface = f == PipeFmt::kR32Float ? fmt_uint_alias(4) : fmt_tex(f);
     switch (f) {
     case PipeFmt::kR11G11B10Float: a.pack = eu::ImageAccess::Pack::kUfloat; break;
     case PipeFmt::kR10G10B10A2Uint: a.pack = eu::ImageAccess::Pack::kUint; break;
@@ -164,16 +177,24 @@ bool fmt_image(PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface) {
     return true;
 }
 
-bool image_level(const gpu::pipe::Image& im, ImageLevel& l) {
+bool image_level(const Device& d, const gpu::pipe::Image& im, ImageLevel& l) {
     const gpu::pipe::Texture& t = im.tex;
     const uint32_t bytes = gpu::pipe::fmt_info(t.fmt).bytes;
-    if (!im.bound() || t.driver_layout || t.samples > 1 || im.level >= t.levels || !bytes) return false;
+    const bool native = im.bound() && is_native(t); // only 1D is in rows
+    if (!im.bound() || (native && !is_1d(t)) || t.samples > 1 || im.level >= t.levels || !bytes) return false;
     auto mip = [&](uint32_t v) { return v >> im.level ? v >> im.level : 1u; };
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
-    l.width = mip(t.width), l.height = mip(t.height), l.depth = is3d ? mip(t.depth ? t.depth : 1) : gpu::pipe::view_layers(t);
-    l.offset = gpu::pipe::linear_offset(t, im.level, is3d ? 0 : t.first_layer);
+    l.width = mip(t.width), l.height = mip(t.height), l.depth = !is3d ? gpu::pipe::view_layers(t) : im.slice ? 1 : mip(t.depth ? t.depth : 1);
+    const uint32_t first = is3d && !im.slice ? 0 : t.first_layer;
     uint32_t pitch = l.width * bytes;
-    if (t.pitch >= pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D) pitch = t.pitch;
+    if (native) {
+        const TexLayout y = native_layout(d, t, ShadowKind::kColor, bytes);
+        const TexPos p = native_pos(d, t, y, im.level, first);
+        l.offset = uint64_t{p.y} * y.pitch + uint64_t{p.x} * bytes, pitch = (native_pos(d, t, y, im.level, first + 1).y - p.y) * y.pitch;
+    } else {
+        l.offset = gpu::pipe::linear_offset(t, im.level, first);
+    }
+    if (!native && t.pitch >= pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D) pitch = t.pitch;
     if (pitch % bytes || !l.depth) return false;
     l.row = pitch / bytes;
     l.texels = (uint64_t{l.height} * l.depth - 1) * l.row + l.width;

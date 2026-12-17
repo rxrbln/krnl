@@ -74,6 +74,7 @@ struct G80Options {
     bool flatshade = false;          // smooth FP kColor inputs use flat interpolation (glShadeModel)
     bool color0_broadcast = false;   // colour 0 is copied to every render target register (gl_FragColor)
     uint32_t targets = 1;            // render targets for color0_broadcast
+    uint8_t clamp_unorm = 0, clamp_snorm = 0; // FP: colour results of these render targets clamped to [0, 1] / [-1, 1]
     const uint8_t* unit_map = nullptr; // IR sampler unit -> TIC / TSC binding (32 entries), nullptr: the same
     const G80ImgFmt* image_fmt = nullptr; // CS: per IR image unit (32 entries), the bound format
 };

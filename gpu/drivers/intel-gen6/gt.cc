@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 
 #include "core/i2c.h"
@@ -39,6 +40,14 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     add(out, " gt_request_mhz=", d.power.clock * kStepMhz);
     add(out, " rc6=", d.power.rc6 ? 1u : 0u);
     add(out, " rc6_ms=", uint64_t{d.rd(reg::kRc6Time)} * 128 / 100000);
+    const uint32_t plane = d.disp.pipe;
+    add(out, " plane_tiled=", d.rd(plane + reg::kDspCntr) & reg::kDspTiled ? 1u : 0u);
+    add(out, " plane_stride=", d.rd(plane + reg::kDspStride));
+    add(out, " plane_offset=", uint64_t{d.rd(plane + reg::kDspSurfLive) - d.pool});
+    if (Crc c; crc_read(d, c)) {
+        add(out, " crc_frame=", c.frame), add(out, " crc=", c.sum[0]);
+        for (uint32_t i = 1; d.snb() && i < 3; ++i) add(out, ":", c.sum[i]);
+    }
     if (d.disp.self_refresh) add(out, " self_refresh=1 underrun=", underrun_seen(d) ? 1u : 0u);
 }
 
@@ -51,9 +60,11 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
         return true;
     }
     if (is("rc6")) return rc6_enable(d, value != 0), true;
+    if (is("crc")) return crc_set(d, value);
+    if (is("plane_tiled")) return !value && d.disp.crc && show_untiled(d);
     if (is("watermarks")) return watermarks(d, value != 0), true;
     if (is("clock_floor")) return clock_floor(d, value != 0), true;
-    return false;
+    return render_set(d, key, len, value);
 }
 
 void sleep(Device& d) {

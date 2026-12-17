@@ -30,6 +30,7 @@ public:
     bool preference(uint32_t cpu, uint8_t& out) const;
     bool set(uint32_t cpu, uint8_t preference) const; // turns the control on and allows the full range
     bool counters(uint32_t cpu, uint64_t& actual, uint64_t& base) const; // cycles at the real and the nominal speed
+    bool ticks(uint32_t cpu, uint64_t& tsc) const; // also while the CPU sleeps, at the rate of `base`
 
 private:
     bool read(uint32_t cpu, uint32_t reg, uint64_t& v) const;

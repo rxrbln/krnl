@@ -32,12 +32,13 @@ bool fmt_view_ok(PipeFmt image, PipeFmt view); // texels of image can be accesse
 bool fmt_has_stencil(abi::PipeFmt f);
 bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
+bool fmt_is_texel(PipeFmt f);   // texel buffers: textures and three whole 32-bit components, those by kFmtCapTexBuffer
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
-constexpr uint32_t kStages = 4, kGfxStages = 2; // vertex, fragment, compute, geometry
-constexpr uint32_t kStageCs = 2, kStageGs = 3;
+constexpr uint32_t kStages = 6, kGfxStages = 2; // vertex, fragment, compute, geometry, control, evaluation
+constexpr uint32_t kStageCs = 2, kStageGs = 3, kStageTcs = 4, kStageTes = 5;
 constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
-constexpr uint32_t kMaxGfxStorageBufs = 16; // read-only storage buffers per graphics stage (PipeCaps::max_gfx_storage_bufs)
+constexpr uint32_t kMaxGfxStorageBufs = 16, kMaxGfxImages = 16; // per graphics stage (PipeCaps::max_gfx_storage_bufs, max_gfx_images)
 constexpr uint32_t kMaxSamples = 16;
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];
@@ -62,6 +63,7 @@ struct Surface {
     Mem mem;
     uint32_t width = 0, height = 0, pitch = 0;
     PipeFmt fmt = PipeFmt::kNone;
+    uint32_t tiling = 0; // a colour BO in the driver's layout (fb::ColorSurf): mem is the whole BO, pitch over all tiles
     uint32_t level = 0, layer = 0;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
     uint32_t tex_width = 0, tex_height = 0, depth = 1, levels = 1; // driver layout only
@@ -91,9 +93,11 @@ struct Texture {
     bool driver_zs = false;     // single-level depth in the driver's depth/stencil layout (FbDev::pipe_zs_size)
     bool stencil = false;       // kS8Uint view: the stencil of fmt (a packed depth/stencil format) as uint in R
     uint32_t pitch = 0;  // row pitch of a single-level linear k2D texture, 0 = tight (FbDev::pipe_tex_linear)
+    uint32_t tiling = 0; // as Surface::tiling
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
     uint32_t first_layer = 0, layers = 0;
+    uint32_t use = 0; // abi::kTexUse* of the storage as the client foresaw it: a layout hint (0: not known)
 };
 
 inline uint32_t view_layers(const Texture& t) {
@@ -183,6 +187,7 @@ inline void lodq_params(const TexBinding& b, float* v, bool emulate_seamless = f
 struct Image {
     Texture tex;
     uint32_t level = 0;
+    bool slice = false; // slice tex.first_layer of a 3D texture as a 2D image
     bool bound() const { return tex.fmt != PipeFmt::kNone; }
 };
 
@@ -216,8 +221,9 @@ struct Stencil {
 };
 
 struct DepthStencil {
-    bool depth_test = false, depth_write = false, stencil = false;
+    bool depth_test = false, depth_write = false, stencil = false, bounds = false;
     abi::PipeCompare depth_func = abi::PipeCompare::kLess;
+    float zmin = 0.0f, zmax = 1.0f; // kPipeDsDepthBounds
     Stencil front, back;
 };
 
@@ -321,18 +327,20 @@ struct EdgeFlags {
 struct StreamBuffer {
     Mem mem;
     uint32_t stride = 0;
+    uint32_t stream = 0; // the vertex stream written to it
 };
 struct StreamDecl {
     shader::Sem sem;
     uint8_t index, first, count, buffer;
     uint16_t offset; // bytes in the vertex of the buffer
+    uint8_t stream = 0;
 };
 struct StreamOut {
     StreamBuffer buf[abi::kPipeMaxStreamBuffers];
     uint32_t nbuf = 0, ndecl = 0; // nbuf 0: off
     const StreamDecl* decl = nullptr;
     bool append = false;   // continue where the previous draw ended: drivers keep the position,
-    uint32_t vertices = 0; // the software pipe starts after these
+    uint32_t vertices[shader::kMaxVertexStreams] = {}; // the software pipe starts after these
 };
 
 struct IndexBuffer {
@@ -373,6 +381,11 @@ struct State {
     const shader::Module* fs_ir = nullptr;
     Shader* gs = nullptr; // optional; constants and textures are stage kStageGs of cb / tex
     const shader::Module* gs_ir = nullptr;
+    // Both or none: gpu-srv makes the control shader of draws without one (shader::passthrough_control)
+    Shader *tcs = nullptr, *tes = nullptr;
+    const shader::Module *tcs_ir = nullptr, *tes_ir = nullptr;
+    uint32_t patch_vertices = 3; // of PipePrim::kPatches
+    float tess_levels[8] = {1, 1, 1, 1, 1, 1}; // defaults, outer and inner: constant buffer 0 of that control shader
     const Fixed* ff = nullptr; // PipeLevel::kFixed: takes the place of the shaders
     EdgeFlags edge;
     VertexBuffer vb[kMaxVertexBuffers];
@@ -385,14 +398,17 @@ struct State {
     StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
     bool count_prims = false;   // a primitive query is open
+    bool count_stats = false;   // a statistics query of draws is open
     // Compute: the shader and its storage bindings; constants and textures are stage 2 of cb / tex
     Shader* cs = nullptr;
     const shader::Module* cs_ir = nullptr;
     Mem sbuf[kMaxStorageBufs]; // size 0 = unbound
     Image img[kMaxImages];
-    // Graphics stages (vertex, fragment, geometry; the compute row is unused): read-only storage buffers by IR
-    // binding, the blocks the bound shaders declare; size 0 = unbound
+    // Graphics stages (the compute row is unused): storage buffers by IR binding and images by unit, those the
+    // bound shaders declare; size 0 = unbound
     Mem gfx_sbuf[kStages][kMaxGfxStorageBufs];
+    Image gfx_img[kStages][kMaxGfxImages];
+    bool gfx_stores = false; // a bound shader declares one of them for writing
 };
 
 // Workgroup counts, or (indirect.size >= 12) three u32 counts in memory written by earlier commands; counts above
@@ -420,10 +436,14 @@ struct Draw {
     uint32_t min_index = 0, max_index = 0xffffffffu; // indexed: index values used, as glDrawRangeElements
 };
 
-// Primitives after the last vertex stage, and those written to the stream buffers
+// Primitives after the last vertex stage, and those written to the stream buffers, of every vertex stream
 struct PrimCount {
-    uint64_t generated = 0, written = 0;
-    uint32_t vertices = 0; // written
+    struct {
+        uint64_t generated = 0, written = 0;
+        uint32_t vertices = 0; // written
+    } stream[shader::kMaxVertexStreams];
+    uint64_t stats[abi::kPipeQueryStats] = {}; // by PipeQueryType from kPipeQueryStatFirst
+    uint64_t& stat(abi::PipeQueryType t) { return stats[static_cast<uint32_t>(t) - abi::kPipeQueryStatFirst]; }
 };
 
 struct Clear {

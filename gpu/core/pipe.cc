@@ -38,12 +38,17 @@ constexpr FmtInfo kFmt[] = {
     {16, 3, kFloat, true, false}, {16, 3, kFloat, true, false},                                // BC6H
     {16, 4, kUnorm, true, false}, {16, 4, kUnorm, true, false, true},                          // BC7, BC7 sRGB
     {1, 1, kUint, false, false},                                                               // S8 (stencil views)
+    {8, 3, kUnorm, true, false},  {8, 3, kUnorm, true, false, true},                           // ETC2 RGB8, sRGB
+    {8, 4, kUnorm, true, false},  {8, 4, kUnorm, true, false, true},                           // ETC2 RGB8 A1, sRGB
+    {16, 4, kUnorm, true, false}, {16, 4, kUnorm, true, false, true},                          // ETC2 RGBA8, sRGB
+    {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // EAC R11
+    {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // EAC RG11
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
 uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? (v >> l) : 1; }
 
-// Texture formats packing components below byte granularity, not vertex formats
+// Texture formats packing components below byte granularity
 bool packed32(PipeFmt f) { return f == PipeFmt::kR10G10B10A2Uint || f == PipeFmt::kR11G11B10Float || f == PipeFmt::kR9G9B9E5Float; }
 
 } // namespace
@@ -69,11 +74,15 @@ bool fmt_has_stencil(PipeFmt f) { return f == PipeFmt::kZ24UnormS8Uint || f == P
 
 bool fmt_is_integer(PipeFmt f) { return fmt_info(f).kind == kUint || fmt_info(f).kind == kSint; }
 
+bool fmt_is_texel(PipeFmt f) {
+    return fmt_is_texture(f) || f == PipeFmt::kR32G32B32Float || f == PipeFmt::kR32G32B32Uint || f == PipeFmt::kR32G32B32Sint;
+}
+
 bool fmt_is_vertex(PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount || f == PipeFmt::kS8Uint) return false;
     const FmtInfo& i = fmt_info(f);
     return !i.compressed && i.kind != kDepth && f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB4G4R4A4Unorm &&
-           f != PipeFmt::kB5G5R5A1Unorm && !packed32(f);
+           f != PipeFmt::kB5G5R5A1Unorm && (!packed32(f) || f == PipeFmt::kR11G11B10Float);
 }
 
 uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l) {

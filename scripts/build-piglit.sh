@@ -249,7 +249,8 @@ build_one_c_test() {
     # Further sources of the test as its CMake file lists them, entries joined into one line each
     local objs=("$obj") more dir base
     dir="$(dirname "$src")" base="$(basename "$src")"
-    for more in $(cat "$dir/CMakeLists.gl.txt" 2>/dev/null | tr '\n\t' '  ' | sed 's/piglit_add_executable *(/\n&/g' | \
+    local deps="$(sed -n 's/^set *(depends \(.*\)).*/\1/p' "$dir/CMakeLists.gl.txt" 2>/dev/null)"
+    for more in $(cat "$dir/CMakeLists.gl.txt" 2>/dev/null | sed "s|\${depends}|$deps|" | tr '\n\t' '  ' | sed 's/piglit_add_executable *(/\n&/g' | \
                   sed -n 's/^piglit_add_executable *( *[^ ]* *\([^)]*\)).*/ \1 /p' | \
                   grep -F " $base " | head -1 | tr ' ' '\n' | grep -E '\.(c|cpp)$' | grep -vxF "$base"); do
         local mobj="$(basename "${more%.*}")"
@@ -344,8 +345,10 @@ else
                    arb_blend_func_extended arb_vertex_type_2_10_10_10_rev arb_texture_cube_map_array arb_clear_buffer_object arb_draw_indirect arb_base_instance arb_explicit_uniform_location \
                    arb_internalformat_query arb_internalformat_query2 arb_clear_texture arb_copy_image arb_get_texture_sub_image arb_invalidate_subdata \
                    arb_texture_view arb_shading_language_420pack arb_separate_shader_objects arb_enhanced_layouts arb_shader_draw_parameters arb_program_interface_query arb_get_program_binary arb_buffer_storage arb_transform_feedback2 arb_transform_feedback3 arb_sample_shading arb_viewport_array arb_cull_distance arb_stencil_texturing arb_framebuffer_no_attachments amd_vertex_shader_layer amd_vertex_shader_viewport_index \
-                   arb_direct_state_access arb_query_buffer_object arb_arrays_of_arrays; do
-            for dir in "$PIGLIT_SRC/tests/spec/$ext"{,/api,/execution}; do SUITE_DIRS+=("$ext:$dir"); done
+                   arb_direct_state_access arb_query_buffer_object arb_arrays_of_arrays \
+                   arb_shader_storage_buffer_object arb_shader_atomic_counters arb_shader_image_load_store arb_shader_image_size arb_compute_shader arb_gpu_shader5 \
+                   arb_clip_control arb_texture_stencil8 arb_robustness khr_debug arb_debug_output; do
+            for dir in "$PIGLIT_SRC/tests/spec/$ext"{,/api,/execution,/compiler}; do SUITE_DIRS+=("$ext:$dir"); done
         done
     fi
     for dentry in "${SUITE_DIRS[@]}"; do
@@ -390,6 +393,11 @@ if [[ -f "$LIBCXX" && -d "$KRNL_ROOT/include/c++" ]]; then
     compile_c "$PIGLIT_SRC/tests/shaders/parser_utils.c" "$PR_OBJ"
     link_test "shader_runner" "$SR_OBJ" "$PR_OBJ"
 fi
+
+# glslparsertest: compiler tests that carry the expected result in the shader
+GP_OBJ="$OBJ_DIR/tests/glslparsertest.o"
+compile_c "$PIGLIT_SRC/tests/glslparsertest/glslparsertest.c" "$GP_OBJ"
+link_test "glslparsertest" "$GP_OBJ"
 
 BUILT_CNT=$(find "$BIN_DIR" -maxdepth 1 -type f | wc -l)
 SKIP_CNT=$(find "$OBJ_DIR/tests" -maxdepth 1 -name '*.log' | wc -l)

@@ -60,7 +60,7 @@ enum SpvOp : uint16_t {
 };
 
 enum Capability : uint32_t {
-    CapMatrix = 0, CapShader = 1, CapGeometry = 2, CapGeometryPointSize = 24, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
+    CapMatrix = 0, CapShader = 1, CapGeometry = 2, CapTessellation = 3, CapTessellationPointSize = 23, CapGeometryPointSize = 24, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
     CapUniformBufferArrayDynamicIndexing = 28, CapSampledImageArrayDynamicIndexing = 29, CapSampled1D = 43,
     CapInputAttachment = 40, CapImage1D = 44, CapSampledCubeArray = 45, CapSampledBuffer = 46, CapImageBuffer = 47,
     CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
@@ -78,14 +78,17 @@ enum Decoration : uint32_t {
 
 enum BuiltIn : uint32_t {
     BiPosition = 0, BiPointSize = 1, BiClipDistance = 3, BiCullDistance = 4, BiVertexId = 5, BiInstanceId = 6,
-    BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9, BiViewportIndex = 10,
+    BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9, BiViewportIndex = 10, BiTessLevelOuter = 11,
+    BiTessLevelInner = 12, BiTessCoord = 13, BiPatchVertices = 14,
     BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
-    BiFragDepth = 22, BiVertexIndex = 42,
+    BiFragDepth = 22, BiHelperInvocation = 23, BiVertexIndex = 42,
     BiInstanceIndex = 43, BiNumWorkgroups = 24, BiWorkgroupSize = 25, BiWorkgroupId = 26, BiLocalInvocationId = 27,
     BiGlobalInvocationId = 28, BiLocalInvocationIndex = 29,
 };
 
 enum ExecMode : uint32_t {
+    ModeSpacingEqual = 1, ModeSpacingFractionalEven = 2, ModeSpacingFractionalOdd = 3, ModeVertexOrderCw = 4,
+    ModeVertexOrderCcw = 5, ModePointMode = 10, ModeQuads = 24, ModeIsolines = 25,
     ModeInvocations = 0, ModeInputPoints = 19, ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22,
     ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26, ModeOutputPoints = 27, ModeOutputLineStrip = 28,
     ModeOutputTriangleStrip = 29, ModePixelCenterInteger = 6, ModeOriginUpperLeft = 7, ModeOriginLowerLeft = 8, ModeEarlyFragmentTests = 9,

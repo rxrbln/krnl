@@ -53,8 +53,14 @@ inline void fast_copy(void* dst, const void* src, size_t n) {
     }
 }
 
+// The pins end with the mapping.
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+    if (!g_shm.find(shm_id)) g_shm_pins.erase(shm_id);
+    return g_shm.map(ring, shm_id, 0);
+}
+
 ShmPins* resolve_client_shm_pages(abi::IoRing& ring, uint32_t shm_id, uint32_t need_pages) {
-    if (shm_id == 0 || need_pages == 0 || need_pages > kMaxShmPages) return nullptr;
+    if (need_pages == 0 || need_pages > kMaxShmPages || !map_client_shm(ring, shm_id)) return nullptr;
     ShmPins* pins = g_shm_pins.insert(ring, shm_id, ShmPins{});
     if (!pins) return nullptr;
     while (pins->npages < need_pages) {
@@ -68,10 +74,6 @@ ShmPins* resolve_client_shm_pages(abi::IoRing& ring, uint32_t shm_id, uint32_t n
         pins->npages = p + 1u;
     }
     return pins;
-}
-
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
-    return g_shm.map(ring, shm_id, 0);
 }
 
 // Open sector ranges per disk: exclusive holders (mounted filesystems, mkfs) exclude each other on overlapping
@@ -861,6 +863,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                                 if (req_len > 512u) ++cache_dma_multi;
                                             } else {
                                                 reply_code = abi::kErrInval;
+                                                g_shm.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
                                             }
                                         }
                                     }

@@ -6,6 +6,7 @@
 
 #include "core/pipe.h"
 #include "core/shader/interp.h"
+#include "core/shader/vec.h"
 
 namespace gpu::sw {
 
@@ -25,6 +26,9 @@ using TexFetchFn = void (*)(const TexUnit& u, const TexLevel& lv, uint32_t x, ui
 // Raw (sign-extended) components of integer formats
 using TexFetchIFn = void (*)(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, uint32_t out[4]);
 
+// Implicit-LOD lookup of a 2x2 quad in one 2D level, coordinates in texels; the four components per lane
+using TexQuadFn = void (*)(const TexUnit& u, uint32_t level, VF x, VF y, bool linear, VF out[4]);
+
 struct TexUnit {
     bool ok;
     const uint8_t* base;
@@ -37,6 +41,7 @@ struct TexUnit {
     bool cube; // seamless: texels past a face edge come from the adjacent face
     TexLevelFn sample;
     TexFetchFn fetch;
+    TexQuadFn quad;      // null if lanes have to be sampled one by one
     TexFetchIFn fetch_i; // integer formats only, sampled without filtering
     TexLevel lv[kTexMaxLevels];
 };

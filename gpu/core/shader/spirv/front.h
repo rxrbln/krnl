@@ -6,6 +6,7 @@
 
 #include "core/shader/spirv.h"
 #include "core/shader/spirv/defs.h"
+#include "common/session.h"
 
 namespace gpu::shader::spv {
 
@@ -67,7 +68,7 @@ struct DecRec {
     uint32_t target, member, kind, value, next;
 };
 
-enum Backing : uint8_t { kBReg, kBIn, kBOut, kBUbo, kBPush, kBRes, kBSsbo, kBShared }; // last two: compute memory
+enum Backing : uint8_t { kBReg, kBIn, kBOut, kBUbo, kBPush, kBRes, kBSsbo, kBShared, kBControl }; // kBSsbo, kBShared: compute memory; kBControl: control shader outputs
 
 struct Var {
     uint32_t id = 0, sc = 0, type = 0; // pointee type id
@@ -75,7 +76,7 @@ struct Var {
     uint32_t base = kNo;  // reg/out: temps; in: srcs_; ubo: first cbuf key; res: descriptor key; shared: bytes
     uint32_t wbase = kNo; // out: written_ flags
     uint32_t ibase = kNo; // in: srcs_ of the inputs themselves, also when copied to temps
-    uint32_t vslots = 0;  // in: slots of one vertex of a geometry shader input array, 0 for all other inputs
+    uint32_t vslots = 0;  // in, control: slots of one vertex of an array of vertices, 0 for all others
 };
 
 struct Ptr {
@@ -83,10 +84,13 @@ struct Ptr {
     uint32_t off = 0;                  // slots (registers), bytes (buffers)
     uint32_t elem = 0;                 // descriptor element (resources, arrays of blocks)
     uint32_t dyn = kNo;                // temp holding a dynamic offset in the same unit
-    uint32_t vdyn = kNo;               // temp holding the dynamic vertex of a geometry shader input
+    uint32_t vdyn = kNo;               // temp holding the dynamic vertex of an array of vertices
+    uint32_t dfirst = 0, dlen = 0, dstep = 0; // slots dyn may select (tessellation interfaces), its multiple
     uint32_t dcomp = kNo;              // temp holding a dynamic vector component (registers)
     uint32_t cstride = 4, mstride = 0; // buffers
     uint32_t texel = kNo;              // OpImageTexelPointer: texels_ index
+    uint32_t edyn = kNo, ecount = 0;   // arrays of blocks: temp holding a dynamic element, elements from elem
+    uint8_t edyn_c = 0;
     uint8_t dyn_c = 0, vdyn_c = 0, dcomp_c = 0, comp = 0xff, row_major = 0, dyn16 = 1, vcomps = 4;
 };
 
@@ -143,6 +147,10 @@ struct TexelPtr {
 
 constexpr uint16_t kSizesBuf = 0xffff; // placeholder cbuf of the storage buffer sizes until assign_bindings
 
+struct ControlSlot {
+    Sem sem = Sem::kGeneric;
+    uint8_t index = 0, comp = 0, n = 0;
+};
 struct OutSlot {
     uint32_t temp;
     uint16_t out;
@@ -162,6 +170,8 @@ struct In {
     uint16_t wc = 0, op = 0;
     uint32_t operator[](uint32_t i) const { return i < wc ? w[off + i] : 0; }
 };
+
+bool tess_mode(uint32_t mode, uint32_t value, SpirvTessModes& t);
 
 class Front {
 public:
@@ -224,6 +234,29 @@ public:
     Src to_temp(const Src& s, uint8_t n);
     void copy_slots(uint32_t dst_temp, uint32_t vid, uint32_t type, uint32_t nslots, uint32_t first = 0);
     uint8_t slot_mask(uint32_t tid, uint32_t slot) { const uint8_t c = slot_comps(tid, slot); return static_cast<uint8_t>((1u << c) - 1); }
+    // Dynamically indexed descriptor arrays: f runs for each element under the condition that the index selects it
+    template <class F> bool each_elem(const Ptr& p, F&& f) {
+        if (p.edyn == kNo) return f(p);
+        for (uint32_t k = 0; k < p.ecount && ok(); ++k) {
+            Ptr q = p;
+            q.edyn = kNo, q.elem += k;
+            emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(p.edyn, swz_rep(p.edyn_c)), imm_s(k)));
+            if (!f(q)) return false;
+            emit(Op::kEndIf);
+        }
+        return ok();
+    }
+    template <class F> bool each_res(const Res& r, F&& f) {
+        if (r.dyn == kNo) return f(r);
+        for (uint32_t k = 0; k < r.count && ok(); ++k) {
+            Res q = r;
+            q.dyn = kNo, q.ielem += k;
+            emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(r.dyn, swz_rep(r.dyn_c)), imm_s(k)));
+            if (!f(q)) return false;
+            emit(Op::kEndIf);
+        }
+        return ok();
+    }
 
     // instructions (inst.cc)
     bool emit_block(const Block& b);
@@ -241,6 +274,7 @@ public:
     bool interpolate(uint32_t rid, uint32_t type, uint32_t pid, Op op, const Src& at);
     bool load_ptr(const Ptr& p0, uint32_t rid, uint32_t type);
     bool store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0);
+    bool dyn_block_load(const Ptr& p, uint32_t rid, uint32_t type);
     bool buf_load(const Ptr& p, uint32_t type, uint32_t out_base, uint32_t depth);
     bool array_length(const In& in);
     bool materialize_input(Var& v);
@@ -295,6 +329,20 @@ public:
     bool assign_compute(); // storage buffers and images; graphics stages: storage buffers only
     bool compute_input(uint32_t builtin, Sem& sem);
 
+    // tessellation (tess.cc)
+    bool tess_modes();
+    bool per_vertex(uint32_t vid, const Type* t);
+    bool tess_input(IoLeaf& l, Sem& sem, uint32_t& index);
+    bool map_control(Var& v);
+    uint32_t control_reg(const ControlSlot& c);
+    Src tess_src(const Ptr& p, uint32_t s);
+    bool tess_load(const Ptr& p, uint32_t rid, uint32_t type);
+    bool control_store(const Ptr& p, uint32_t type, uint32_t vid, uint32_t slot0);
+    bool control_init(uint32_t pid, uint32_t vid);
+    bool tess_stage() const { return m_.stage == Stage::kTessCtrl || m_.stage == Stage::kTessEval; }
+    // Accesses with a dynamic index read or write the interface itself instead of a copy of all of it
+    bool tess_io(const Var& v) const { return v.backing == kBControl || (tess_stage() && v.backing == kBIn && v.vslots); }
+
     // images (image.cc)
     bool image_inst(const In& in);
     bool res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, const Type*& it);
@@ -342,6 +390,8 @@ public:
     Vec<ImgKey> imgs_;
     Vec<TexelPtr> texels_;
     Vec<OutSlot> outslots_;
+    Vec<ControlSlot> control_;
+    SpirvTessModes tess_;
     Vec<IoLeaf> leaves_;
     Vec<uint32_t> scratch_;
     Vec<uint32_t> ihash_, shash_, staged_;

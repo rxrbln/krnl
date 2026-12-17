@@ -247,7 +247,7 @@ struct Client {
         }
     }
     const uint8_t* peek(uint32_t h, gpusrv::BoView& v) { // the server is idle
-        if (!gpusrv::bo_view(&g_card, h, pid, v)) abort();
+        if (!gpusrv::bo_view(&g_card, h, {mock::g_kernel.files[pid]}, v)) abort();
         return v.cpu;
     }
 };

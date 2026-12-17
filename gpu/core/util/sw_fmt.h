@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "core/pipe.h"
 #include "core/shader/fmath.h"
+#include "core/shader/vec.h"
 
 namespace gpu::sw {
 
@@ -24,6 +25,10 @@ inline uint32_t ld32(const uint8_t* p) {
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
     return abi::le32_to_cpu(v);
+}
+inline VU le32(VU v) {
+    if constexpr (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) v = v >> 24 | (v >> 8 & 0xff00u) | (v << 8 & 0xff0000u) | v << 24;
+    return v;
 }
 inline float ldf(const uint8_t* p) { return fmath::from_bits(ld32(p)); }
 inline void st16(uint8_t* p, uint16_t v) {
@@ -133,7 +138,23 @@ inline uint32_t unorm(float f, uint32_t max) {
     return static_cast<uint32_t>((static_cast<uint64_t>((u & 0x7fffffu) | 0x800000u) * max + (1ull << (sh - 1))) >> sh);
 #endif
 }
+inline VU unorm(VF f, uint32_t max) {
+#ifdef __SSE2__
+    typedef double VD __attribute__((vector_size(32)));
+    const VD d = __builtin_convertvector(vsat(f), VD) * static_cast<double>(max) + 0.5;
+    return reinterpret_cast<VU>(__builtin_convertvector(d, VI));
+#else
+    return {unorm(f[0], max), unorm(f[1], max), unorm(f[2], max), unorm(f[3], max)};
+#endif
+}
 inline uint32_t unorm24(float f) { return unorm(f, 16777215u); }
+
+// Channels of four 8-bit unorm components at bit `shift` of words, as un8
+inline VF un8(VU w, uint32_t shift) { return __builtin_convertvector(reinterpret_cast<VI>((w >> shift) & 255u), VF) / splat(255.0f); }
+
+// Formats of four 8-bit unorm channels, moved as 32-bit words; red at bit kWordRed, blue at 16 - kWordRed
+template <PipeFmt F> constexpr bool kWord8 = F == PipeFmt::kB8G8R8A8Unorm || F == PipeFmt::kR8G8B8A8Unorm;
+template <PipeFmt F> constexpr uint32_t kWordRed = F == PipeFmt::kB8G8R8A8Unorm ? 16 : 0;
 
 // Color render target formats (also sampled); missing components read as 0, alpha as 1.
 template <PipeFmt F> struct Px;
@@ -330,7 +351,7 @@ template <uint32_t N, uint32_t B, bool S> struct PxComps {
 template <uint32_t N, uint32_t B, bool S> struct PxNorm : PxComps<N, B, S> {
     using C = PxComps<N, B, S>;
     static constexpr uint32_t kMax = S ? (1u << (8 * B - 1)) - 1 : (1u << (8 * B)) - 1;
-    static constexpr bool kUnorm = !S;
+    static constexpr bool kUnorm = !S, kSnorm = S;
     static void unpack(const uint8_t* p, float o[4]) {
         for (uint32_t i = 0; i < 4; ++i) {
             if (i >= N) {
@@ -408,6 +429,15 @@ template <> struct Px<PipeFmt::kR32G32Uint> : PxInt<2, 4, false> {};
 template <> struct Px<PipeFmt::kR32G32Sint> : PxInt<2, 4, true> {};
 template <> struct Px<PipeFmt::kR32G32B32A32Uint> : PxInt<4, 4, false> {};
 template <> struct Px<PipeFmt::kR32G32B32A32Sint> : PxInt<4, 4, true> {};
+// Three components: texel buffers only
+template <> struct Px<PipeFmt::kR32G32B32Uint> : PxInt<3, 4, false> {};
+template <> struct Px<PipeFmt::kR32G32B32Sint> : PxInt<3, 4, true> {};
+template <> struct Px<PipeFmt::kR32G32B32Float> {
+    static constexpr uint32_t kBytes = 12;
+    static constexpr bool kUnorm = false;
+    static void unpack(const uint8_t* p, float o[4]) { o[0] = ldf(p), o[1] = ldf(p + 4), o[2] = ldf(p + 8), o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { stf(p, c[0]), stf(p + 4, c[1]), stf(p + 8, c[2]); }
+};
 template <> struct Px<PipeFmt::kR32G32Float> {
     static constexpr uint32_t kBytes = 8;
     static constexpr bool kUnorm = false;
@@ -515,6 +545,12 @@ inline void fetch_attr(PipeFmt fmt, const uint8_t* p, uint32_t o[4]) {
         const uint32_t v = ld32(p);
         o[0] = fmath::bits(unorm_f(v & 1023, 1023)), o[1] = fmath::bits(unorm_f((v >> 10) & 1023, 1023));
         o[2] = fmath::bits(unorm_f((v >> 20) & 1023, 1023)), o[3] = fmath::bits(unorm_f(v >> 30, 3));
+        return;
+    }
+    if (fmt == PipeFmt::kR11G11B10Float) {
+        float v[4];
+        unpack_r11g11b10f(ld32(p), v);
+        for (uint32_t c = 0; c < 3; ++c) o[c] = fmath::bits(v[c]);
         return;
     }
     const uint32_t sz = fi.bytes / fi.comps;

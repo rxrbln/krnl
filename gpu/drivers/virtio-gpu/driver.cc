@@ -5,6 +5,7 @@
 #include "abi/cursor.h"
 #include "core/ir/ir.h"
 #include "core/util/format.h"
+#include "core/util/wait.h"
 #include "drivers/fb_drv.h"
 #include "drivers/virtio-gpu/virgl_internal.h"
 
@@ -313,15 +314,24 @@ struct VirglTexSlot {
     uint32_t vram_off = 0u, w = 0u, h = 0u, res_id = 0u, sview_id = 0u;
 };
 
+struct VgpuSys {
+    abi::IoRing* ring = nullptr;
+    void yield() const { usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0)); }
+    void sleep_ms(uint32_t ms) const { usr::sleep_ms(*ring, ms); }
+    uint64_t now_us() const { return usr::clock_us(*ring); }
+};
+
 struct VirtioGpuDev {
     FbDev     base;
+    VgpuSys   sys;
+    bool      silent = false; // a command took longer than the time limit and is not answered yet
     uintptr_t cfg = 0, notify = 0, isr = 0, dma_va = 0;
     uint64_t  dma_pa = 0;
     uint16_t  qsz = 16, avail_idx = 0, last_used_idx = 0;
     // Cursor queue (virtqueue 1) + 64x64 BGRA DMA backing
     uintptr_t cur_notify = 0, cur_dma_va = 0;
     uint64_t  cur_dma_pa = 0;
-    uint16_t  cur_qsz = 0, cur_avail_idx = 0, cur_last_used_idx = 0;
+    uint16_t  cur_qsz = 0, cur_avail_idx = 0;
     bool      cur_res_created = false;
     bool      blit_tmp_created = false;
     bool      res_attached[2]{};
@@ -375,17 +385,26 @@ constexpr uint32_t kMaxCmdBytes = 0x3800u; // 14 KiB
 constexpr uint32_t kOffReadback = kOffCmd + kMaxCmdBytes;
 constexpr uint32_t kReadbackBytes = 16384u;
 
+// The host may compile shaders or share its CPU with the guest: far beyond any command that still ends
+constexpr uint32_t kVgpuTimeoutUs = 10'000'000u;
+
+// Waits until a virtqueue has used all buffers up to `avail`; a silent device is not waited for again
+bool vgpu_wait_used(VirtioGpuDev* d, uintptr_t used_va, uint16_t avail) {
+    const auto* used = reinterpret_cast<volatile uint16_t*>(used_va + 2u);
+    const auto done = [&] {
+        mb();
+        return abi::le16_to_cpu(*used) == avail;
+    };
+    d->silent = !gpu::wait_for(d->sys, done, d->silent ? 0u : kVgpuTimeoutUs);
+    if (d->silent) d->base.pipe_reason = "no answer from the device";
+    return !d->silent;
+}
+
 bool vgpu_drain_ctrlq(VirtioGpuDev* d) {
     if (d->last_used_idx == d->avail_idx) return true;
-    auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffUsed + 2u);
-    for (uint32_t spin = 0; spin < 40000000u; ++spin) {
-        mb();
-        if (abi::le16_to_cpu(*used_idx_ptr) == d->avail_idx) {
-            d->last_used_idx = d->avail_idx;
-            return true;
-        }
-    }
-    return false;
+    if (!vgpu_wait_used(d, d->dma_va + kOffUsed, d->avail_idx)) return false;
+    d->last_used_idx = d->avail_idx;
+    return true;
 }
 
 bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* resp, uint32_t resp_len) {
@@ -410,7 +429,6 @@ bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* res
 
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffAvail + 2u);
     auto* avail_ring    = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffAvail + 4u);
-    auto* used_idx_ptr  = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffUsed + 2u);
 
     avail_ring[d->avail_idx % d->qsz] = 0;
     ++d->avail_idx;
@@ -419,18 +437,10 @@ bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* res
     mb();
     w16(d->notify, 0);
 
-    for (uint32_t spin = 0; spin < 40000000u; ++spin) {
-        mb();
-        if (abi::le16_to_cpu(*used_idx_ptr) == d->avail_idx) {
-            d->last_used_idx = d->avail_idx;
-            if (resp && resp_len > 0) {
-                auto* out = reinterpret_cast<uint8_t*>(resp);
-                for (uint32_t i = 0; i < resp_len; ++i) out[i] = resp_dst[i];
-            }
-            return true;
-        }
-    }
-    return false;
+    if (!vgpu_drain_ctrlq(d)) return false;
+    auto* out = reinterpret_cast<uint8_t*>(resp);
+    for (uint32_t i = 0; resp && i < resp_len; ++i) out[i] = resp_dst[i];
+    return true;
 }
 
 bool vgpu_submit_cb(VirtioGpuDev* d) {
@@ -472,7 +482,6 @@ bool vgpu_submit_cb(VirtioGpuDev* d) {
 
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffAvail + 2u);
     auto* avail_ring    = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffAvail + 4u);
-    auto* used_idx_ptr  = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffUsed + 2u);
 
     avail_ring[d->avail_idx % d->qsz] = 0;
     ++d->avail_idx;
@@ -481,15 +490,8 @@ bool vgpu_submit_cb(VirtioGpuDev* d) {
     mb();
     w16(d->notify, 0);
 
-    for (uint32_t spin = 0; spin < 40000000u; ++spin) {
-        mb();
-        if (abi::le16_to_cpu(*used_idx_ptr) == d->avail_idx) {
-            d->last_used_idx = d->avail_idx;
-            const auto* rh = reinterpret_cast<const VgpuCtrlHdr*>(resp_dst);
-            return abi::le32_to_cpu(rh->type) == kVgpuRespOkNoData;
-        }
-    }
-    return false;
+    if (!vgpu_drain_ctrlq(d)) return false;
+    return abi::le32_to_cpu(reinterpret_cast<const VgpuCtrlHdr*>(resp_dst)->type) == kVgpuRespOkNoData;
 }
 
 inline void cb_reserve(VirtioGpuDev* d, uint32_t need) {
@@ -2220,7 +2222,6 @@ bool vgpu_send_cursor_cmd(VirtioGpuDev* d, const VgpuUpdateCursor& cmd) {
 
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->cur_dma_va + kCurOffAvail + 2u);
     auto* avail_ring    = reinterpret_cast<volatile uint16_t*>(d->cur_dma_va + kCurOffAvail + 4u);
-    auto* used_idx_ptr  = reinterpret_cast<volatile uint16_t*>(d->cur_dma_va + kCurOffUsed + 2u);
 
     avail_ring[d->cur_avail_idx % d->cur_qsz] = 0;
     ++d->cur_avail_idx;
@@ -2229,14 +2230,7 @@ bool vgpu_send_cursor_cmd(VirtioGpuDev* d, const VgpuUpdateCursor& cmd) {
     mb();
     w16(d->cur_notify, 1u);
 
-    for (uint32_t spin = 0; spin < 4000000u; ++spin) {
-        mb();
-        if (abi::le16_to_cpu(*used_idx_ptr) != d->cur_last_used_idx) {
-            ++d->cur_last_used_idx;
-            return true;
-        }
-    }
-    return false;
+    return vgpu_wait_used(d, d->cur_dma_va + kCurOffUsed, d->cur_avail_idx);
 }
 
 bool vgpu_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
@@ -2309,6 +2303,7 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) return nullptr;
     VirtioGpuDev& d = g_vgpu;
     d = VirtioGpuDev{};
+    d.sys.ring = &ring;
 
     const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
     d.cfg    = bar_va + pinfo.virtio.common_off;

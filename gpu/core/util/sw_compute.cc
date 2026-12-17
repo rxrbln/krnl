@@ -6,6 +6,7 @@
 #include "core/mem.h"
 #include "core/shader/fmath.h"
 #include "core/util/sw_fmt.h"
+#include "core/util/sw_mem.h"
 #include "core/util/sw_pipe.h"
 #include "core/util/sw_tex.h"
 
@@ -17,14 +18,6 @@ using shader::AtomOp;
 using shader::Op;
 using shader::Sem;
 using shader::TexTarget;
-
-struct FmtOps {
-    uint32_t bytes = 0;
-    void (*unpack)(const uint8_t*, float[4]) = nullptr;
-    void (*pack)(const float[4], uint8_t*) = nullptr;
-    void (*unpack_i)(const uint8_t*, uint32_t[4]) = nullptr; // integer formats
-    void (*pack_i)(const uint32_t[4], uint8_t*) = nullptr;
-};
 
 template <PipeFmt F> FmtOps fmt_ops() {
     FmtOps o;
@@ -47,29 +40,6 @@ bool select_ops(PipeFmt f, FmtOps& o) {
     }
 }
 
-struct ImgUnit {
-    bool ok = false;
-    uint8_t* base = nullptr; // level start
-    uint32_t w = 0, h = 0, d = 0; // d: layers or 3D depth of the level
-    uint32_t pitch = 0;
-    uint64_t slice = 0;
-    FmtOps ops;
-    PipeFmt fmt = PipeFmt::kNone;
-};
-
-struct Buf {
-    uint8_t* p = nullptr;
-    uint64_t size = 0;
-};
-
-struct Cs {
-    uint8_t* vram;
-    uint64_t vram_size;
-    Buf sb[pipe::kMaxStorageBufs];
-    ImgUnit img[pipe::kMaxImages];
-    Buf shared;
-};
-
 inline uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
 
 Buf range(uint8_t* vram, uint64_t vram_size, const pipe::Mem& m) {
@@ -89,8 +59,8 @@ void init_image(ImgUnit& u, uint8_t* vram, uint64_t vram_size, const pipe::Image
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     const uint32_t l = im.level;
     u.w = mip(t.width, l), u.h = mip(t.height, l);
-    u.d = is3d ? mip(t.depth ? t.depth : 1, l) : pipe::view_layers(t);
-    const uint64_t off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
+    u.d = im.slice ? 1 : is3d ? mip(t.depth ? t.depth : 1, l) : pipe::view_layers(t);
+    const uint64_t off = pipe::linear_offset(t, l, is3d && !im.slice ? 0 : t.first_layer);
     u.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
     u.pitch = u.w * u.ops.bytes;
     if (t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D && t.pitch >= u.pitch)
@@ -133,77 +103,6 @@ uint32_t atom(AtomOp op, uint32_t old, uint32_t v, uint32_t cmp) {
 // One dword of a buffer, nullptr when it is not completely inside
 inline uint8_t* dword(const Buf& b, uint32_t a) { return (a & 3) || uint64_t{a} + 4 > b.size ? nullptr : b.p + a; }
 
-void mem_access(void* user, const ip::MemReq& q) {
-    Cs& cs = *static_cast<Cs*>(user);
-    ip::Reg& d = *q.dst;
-    const ip::Reg& a = *q.src[0];
-    const ip::Reg& s = *q.src[1];
-    for (uint32_t l = 0; l < ip::kLanes; ++l) {
-        if (!(q.lanes >> l & 1)) continue;
-        switch (q.op) {
-        case Op::kLdG:
-        case Op::kLdS:
-        case Op::kStG:
-        case Op::kStS: {
-            const Buf& b = q.op == Op::kLdG || q.op == Op::kStG ? cs.sb[q.unit] : cs.shared;
-            const bool st = q.op == Op::kStG || q.op == Op::kStS;
-            for (uint32_t c = 0; c < 4; ++c) {
-                if (!(q.mask >> c & 1)) continue;
-                uint8_t* p = dword(b, a.v[0][l] + 4 * c);
-                if (st) {
-                    if (p) st32(p, s.v[c][l]);
-                } else {
-                    d.v[c][l] = p ? ld32(p) : 0;
-                }
-            }
-            break;
-        }
-        case Op::kAtomG:
-        case Op::kAtomS: {
-            uint8_t* p = dword(q.op == Op::kAtomG ? cs.sb[q.unit] : cs.shared, a.v[0][l]);
-            const uint32_t old = p ? ld32(p) : 0;
-            if (p) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
-            d.v[0][l] = old;
-            break;
-        }
-        case Op::kLdImg:
-        case Op::kStImg:
-        case Op::kAtomImg: {
-            const ImgUnit& u = cs.img[q.unit];
-            uint8_t* p = texel(u, q.target, a, l);
-            if (q.op == Op::kAtomImg) {
-                const bool w32 = u.fmt == PipeFmt::kR32Uint || u.fmt == PipeFmt::kR32Sint;
-                const uint32_t old = p && w32 ? ld32(p) : 0;
-                if (p && w32) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
-                d.v[0][l] = old;
-            } else if (q.op == Op::kLdImg) {
-                uint32_t v[4] = {0, 0, 0, 0};
-                if (p && u.ops.unpack_i) {
-                    u.ops.unpack_i(p, v);
-                } else if (p) {
-                    float f[4];
-                    u.ops.unpack(p, f);
-                    for (uint32_t c = 0; c < 4; ++c) v[c] = fmath::bits(f[c]);
-                }
-                for (uint32_t c = 0; c < 4; ++c) d.v[c][l] = v[c];
-            } else if (p) {
-                uint32_t v[4];
-                for (uint32_t c = 0; c < 4; ++c) v[c] = s.v[c][l];
-                if (u.ops.pack_i) {
-                    u.ops.pack_i(v, p);
-                } else {
-                    float f[4];
-                    for (uint32_t c = 0; c < 4; ++c) f[c] = fmath::from_bits(v[c]);
-                    u.ops.pack(f, p);
-                }
-            }
-            break;
-        }
-        default: break;
-        }
-    }
-}
-
 struct Inputs {
     int32_t local = -1, group = -1, num = -1, global = -1, index = -1;
 };
@@ -224,7 +123,9 @@ void set_inputs(ip::Machine& m, const Inputs& in, const uint32_t* ls, const uint
 }
 
 struct Run {
-    Cs cs;
+    uint8_t* vram = nullptr;
+    uint64_t vram_size = 0;
+    StageMem cs;
     ip::Machine m;
     TexStage tex;
     Vec<ip::Machine::Context*> ctx;
@@ -245,13 +146,12 @@ bool dispatch(Run& r, const ip::Program* prog, const pipe::State& st, const uint
         } else {
             pipe::Mem mm = cb.mem;
             if (cb.bytes && cb.bytes < mm.size) mm.size = cb.bytes;
-            const Buf c = range(r.cs.vram, r.cs.vram_size, mm);
+            const Buf c = range(r.vram, r.vram_size, mm);
             if (c.p) m.set_cbuf(static_cast<uint16_t>(b), c.p, c.size);
         }
     }
-    tex_stage_init(r.tex, r.cs.vram, r.cs.vram_size, st.tex[2]);
+    tex_stage_init(r.tex, r.vram, r.vram_size, st.tex[2]);
     m.set_tex(tex_sample, &r.tex);
-    m.set_mem(mem_access, &r.cs);
     Inputs in;
     for (uint32_t i = 0; i < inf.inputs; ++i) {
         const Sem s = ip::input(prog, i).sem;
@@ -318,6 +218,99 @@ bool dispatch(Run& r, const ip::Program* prog, const pipe::State& st, const uint
 
 } // namespace
 
+namespace {
+
+void mem_access(void* user, const ip::MemReq& q);
+
+} // namespace
+
+void stage_mem_init(StageMem& m, ip::Machine& runner, uint8_t* vram, uint64_t vram_size, const pipe::Mem* sb, uint32_t nsb, const pipe::Image* img,
+                    uint32_t nimg) {
+    for (uint32_t i = 0; i < nsb; ++i) m.sb[i] = range(vram, vram_size, sb[i]);
+    for (uint32_t i = 0; i < nimg; ++i) init_image(m.img[i], vram, vram_size, img[i]);
+    m.m = &runner;
+    runner.set_mem(mem_access, &m);
+}
+
+namespace {
+
+void mem_access(void* user, const ip::MemReq& q) {
+    const StageMem& cs = *static_cast<const StageMem*>(user);
+    const uint32_t writers = cs.writers >> (ip::kLanes * cs.m->group());
+    ip::Reg& d = *q.dst;
+    const ip::Reg& a = *q.src[0];
+    const ip::Reg& s = *q.src[1];
+    for (uint32_t l = 0; l < ip::kLanes; ++l) {
+        if (!(q.lanes >> l & 1)) continue;
+        const bool w = writers >> l & 1;
+        switch (q.op) {
+        case Op::kLdG:
+        case Op::kLdS:
+        case Op::kStG:
+        case Op::kStS: {
+            const Buf& b = q.op == Op::kLdG || q.op == Op::kStG ? cs.sb[q.unit] : cs.shared;
+            const bool st = q.op == Op::kStG || q.op == Op::kStS;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (!(q.mask >> c & 1)) continue;
+                uint8_t* p = dword(b, a.v[0][l] + 4 * c);
+                if (st) {
+                    if (p && w) st32(p, s.v[c][l]);
+                } else {
+                    d.v[c][l] = p ? ld32(p) : 0;
+                }
+            }
+            break;
+        }
+        case Op::kAtomG:
+        case Op::kAtomS: {
+            uint8_t* p = dword(q.op == Op::kAtomG ? cs.sb[q.unit] : cs.shared, a.v[0][l]);
+            const uint32_t old = p ? ld32(p) : 0;
+            if (p && w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
+            d.v[0][l] = old;
+            break;
+        }
+        case Op::kLdImg:
+        case Op::kStImg:
+        case Op::kAtomImg: {
+            const ImgUnit& u = cs.img[q.unit];
+            uint8_t* p = texel(u, q.target, a, l);
+            if (q.op == Op::kAtomImg) {
+                const bool w32 = u.fmt == PipeFmt::kR32Uint || u.fmt == PipeFmt::kR32Sint || (u.fmt == PipeFmt::kR32Float && q.atom == AtomOp::kXchg);
+                const uint32_t old = p && w32 ? ld32(p) : 0;
+                if (p && w32 && w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
+                d.v[0][l] = old;
+            } else if (q.op == Op::kLdImg) {
+                uint32_t v[4] = {0, 0, 0, 0};
+                // A texel outside is zero, components the format lacks keep their value
+                if (!p && u.ok && pipe::fmt_info(u.fmt).comps < 4) v[3] = u.ops.unpack_i ? 1u : fmath::bits(1.0f);
+                if (p && u.ops.unpack_i) {
+                    u.ops.unpack_i(p, v);
+                } else if (p) {
+                    float f[4];
+                    u.ops.unpack(p, f);
+                    for (uint32_t c = 0; c < 4; ++c) v[c] = fmath::bits(f[c]);
+                }
+                for (uint32_t c = 0; c < 4; ++c) d.v[c][l] = v[c];
+            } else if (p && w) {
+                uint32_t v[4];
+                for (uint32_t c = 0; c < 4; ++c) v[c] = s.v[c][l];
+                if (u.ops.pack_i) {
+                    u.ops.pack_i(v, p);
+                } else {
+                    float f[4];
+                    for (uint32_t c = 0; c < 4; ++c) f[c] = fmath::from_bits(v[c]);
+                    u.ops.pack(f, p);
+                }
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+} // namespace
+
 bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Dispatch& d) {
     uint32_t ng[3] = {d.groups[0], d.groups[1], d.groups[2]};
     if (d.indirect.size >= 12) {
@@ -337,9 +330,8 @@ bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
     Run* r = gpu::make<Run>();
     bool ok = r != nullptr;
     if (ok) {
-        r->cs.vram = vram, r->cs.vram_size = vram_size;
-        for (uint32_t i = 0; i < pipe::kMaxStorageBufs; ++i) r->cs.sb[i] = range(vram, vram_size, st.sbuf[i]);
-        for (uint32_t i = 0; i < pipe::kMaxImages; ++i) init_image(r->cs.img[i], vram, vram_size, st.img[i]);
+        r->vram = vram, r->vram_size = vram_size;
+        stage_mem_init(r->cs, r->m, vram, vram_size, st.sbuf, pipe::kMaxStorageBufs, st.img, pipe::kMaxImages);
         ok = dispatch(*r, prog, st, ng);
         gpu::destroy(r);
     }

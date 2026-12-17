@@ -78,6 +78,13 @@ void scissor_enable(uint32_t first, uint32_t end, bool on) {
     if (!first && g.scissor_en != on) g.scissor_en = on, g.state_dirty = true;
 }
 
+float window_y(const GlContext& g, float ndc) {
+    return g.vp_gl_y + (1.0f + (g.clip_upper ? -ndc : ndc)) * 0.5f * g.vp.height;
+}
+float window_z(const GlContext& g, float ndc) {
+    return g.vp.min_depth + (g.clip_zero ? ndc : (ndc + 1.0f) * 0.5f) * (g.vp.max_depth - g.vp.min_depth);
+}
+
 // State without an index, number of values
 int view_state(GLenum pname, float v[2]) {
     if (!viewports_ok()) return 0;
@@ -148,6 +155,16 @@ void glDepthRangeArrayv(GLuint first, GLsizei count, const GLclampd* v) {
 void glDepthRangeIndexed(GLuint index, GLclampd n, GLclampd f) {
     const GLclampd v[2] = {n, f};
     glDepthRangeArrayv(index, 1, v);
+}
+
+// GL_ARB_clip_control
+void glClipControl(GLenum origin, GLenum depth) {
+    if (gl_compile([=] { glClipControl(origin, depth); })) return;
+    if (!has_glsl(ctx())) return set_err(GL_INVALID_OPERATION);
+    if ((origin != GL_LOWER_LEFT && origin != GL_UPPER_LEFT) || (depth != GL_NEGATIVE_ONE_TO_ONE && depth != GL_ZERO_TO_ONE)) return set_err(GL_INVALID_ENUM);
+    flush_tris();
+    state_changed(kSgRaster);
+    ctx().clip_upper = origin == GL_UPPER_LEFT, ctx().clip_zero = depth == GL_ZERO_TO_ONE;
 }
 
 void glScissorArrayv(GLuint first, GLsizei count, const GLint* v) {

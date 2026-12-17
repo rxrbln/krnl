@@ -1,4 +1,4 @@
-// Standard C99 and POSIX libc extensions (ctype, strto*, time, net, signal, setjmp)
+// Standard C99 and POSIX libc extensions (ctype, strto*, time, net, signal)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -15,7 +15,6 @@
 #include "libc/netdb.h"
 #include "libc/netinet/in.h"
 #include "libc/poll.h"
-#include "libc/setjmp.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -536,44 +535,5 @@ struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*typ
 sighandler_t signal(int /*signum*/, sighandler_t /*handler*/) { return SIG_DFL; }
 int tcgetattr(int /*fd*/, struct termios* t) { if (t) memset(t, 0, sizeof(*t)); return 0; }
 int tcsetattr(int /*fd*/, int /*opt*/, const struct termios* /*t*/) { return 0; }
-
-// Non-local jump (setjmp / longjmp)
-#if defined(__x86_64__)
-__attribute__((naked)) int setjmp(jmp_buf /*env*/) {
-    __asm__ volatile(
-        "movq %%rbx, 0(%%rdi)\n"
-        "movq %%rbp, 8(%%rdi)\n"
-        "movq %%r12, 16(%%rdi)\n"
-        "movq %%r13, 24(%%rdi)\n"
-        "movq %%r14, 32(%%rdi)\n"
-        "movq %%r15, 40(%%rdi)\n"
-        "leaq 8(%%rsp), %%rax\n"
-        "movq %%rax, 48(%%rdi)\n"
-        "movq 0(%%rsp), %%rax\n"
-        "movq %%rax, 56(%%rdi)\n"
-        "xorl %%eax, %%eax\n"
-        "ret\n" ::: "memory");
-}
-
-__attribute__((naked)) void longjmp(jmp_buf /*env*/, int /*val*/) {
-    __asm__ volatile(
-        "movl %%esi, %%eax\n"
-        "testl %%eax, %%eax\n"
-        "jnz 1f\n"
-        "incl %%eax\n"
-        "1:\n"
-        "movq 0(%%rdi), %%rbx\n"
-        "movq 8(%%rdi), %%rbp\n"
-        "movq 16(%%rdi), %%r12\n"
-        "movq 24(%%rdi), %%r13\n"
-        "movq 32(%%rdi), %%r14\n"
-        "movq 40(%%rdi), %%r15\n"
-        "movq 48(%%rdi), %%rsp\n"
-        "jmp *56(%%rdi)\n" ::: "memory");
-}
-#else
-int setjmp(jmp_buf /*env*/) { return 0; }
-void longjmp(jmp_buf /*env*/, int /*val*/) { _exit(1); }
-#endif
 
 } // extern "C"

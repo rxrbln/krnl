@@ -213,8 +213,8 @@ bool fmt_class_ok(abi::PipeFmt a, abi::PipeFmt b) {
 }
 
 bool sub_format_ok(const GlTexture& t, GLenum format, GLenum type) {
-    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e), false;
-    if (int_pixels(format) == (int_fmt(t.ifmt) != abi::PipeFmt::kNone) && depth_base(format) == depth_base(t.base_fmt)) return true;
+    if (const GLenum e = px_error(format, type)) return set_err(e), false;
+    if (int_pixels(format) == (int_fmt(t.ifmt) != abi::PipeFmt::kNone) && format_agrees(t.base_fmt, format)) return true;
     return set_err(GL_INVALID_OPERATION), false;
 }
 

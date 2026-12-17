@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/util/wait.h"
 #include "drivers/intel-xe/mmio.h"
 
 namespace fb::intel {
@@ -21,28 +22,7 @@ struct Io {
     void wr(uint32_t reg, uint32_t v) const { mmio.wr(reg, v); }
     void rmw(uint32_t reg, uint32_t clr, uint32_t set) const { wr(reg, (rd(reg) & ~clr) | set); }
 
-    // Spins, then yields for up to 20 ms, then sleeps scheduler ticks.
-    template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const {
-        constexpr uint32_t kSpins = 256, kClockPolls = 64, kYieldPolls = 1u << 20, kYieldUs = 20000, kSleepMs = 10;
-        for (uint32_t i = 0; i < kSpins; ++i) if (cond()) return true;
-        const uint32_t budget = timeout_us < kYieldUs ? timeout_us : kYieldUs;
-        uint64_t t0 = 0;
-        for (uint32_t i = 1; i < kYieldPolls; ++i) {
-            sys.yield();
-            if (cond()) return true;
-            if (i % kClockPolls) continue;
-            const uint64_t t = sys.now_us();
-            if (!t0) t0 = t;
-            if (t - t0 >= budget) break;
-        }
-        for (uint32_t ms = (timeout_us - budget + 999) / 1000; ms;) {
-            const uint32_t n = ms < kSleepMs ? ms : kSleepMs;
-            sys.sleep_ms(n);
-            if (cond()) return true;
-            ms -= n;
-        }
-        return cond();
-    }
+    template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const { return gpu::wait_for(sys, cond, timeout_us); }
     bool wait(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) const {
         return wait_for([&] { return (rd(reg) & mask) == val; }, timeout_us);
     }

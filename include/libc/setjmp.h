@@ -10,9 +10,10 @@
 extern "C" {
 #endif
 
-typedef intptr_t jmp_buf[16];
+// The registers of libusr/context.S; ppc64 needs the most.
+typedef uint64_t jmp_buf[42] __attribute__((aligned(16)));
 
-int  setjmp(jmp_buf env);
+int  setjmp(jmp_buf env) __attribute__((returns_twice));
 void longjmp(jmp_buf env, int val) __attribute__((noreturn));
 
 #ifdef __cplusplus

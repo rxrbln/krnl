@@ -4,6 +4,7 @@
 
 #include "abi/cursor.h"
 #include "common/ring_client.h"
+#include "common/vec.h"
 
 namespace {
 
@@ -52,6 +53,15 @@ size_t append_hex6(char* out, size_t pos, uint32_t rgb) {
     return pos;
 }
 
+// The whole text or image of a file, also of a service.
+bool read_file(usr::SharedPage& page, int32_t fd, usr::Vec<char>& out) {
+    out.clear();
+    int32_t n;
+    while ((n = page.read(fd, out.size())) > 0)
+        if (!out.append(page.data(), static_cast<size_t>(n))) return false;
+    return n == 0 && !out.empty();
+}
+
 struct Window {
     bool     used = false;
     uint32_t owner_pid = 0;
@@ -77,8 +87,7 @@ struct WmState {
     uint32_t win_count = 0;
     int32_t  focused = -1;
     uint32_t redraws = 0;
-    uint8_t  cur_asset[1280]{};
-    size_t   cur_asset_len = 0;
+    usr::Vec<char> cursor_file;
 
     void fb_cmd(abi::IoRing& ring, const char* cmd, size_t len) {
         if (fbctl_fd < 0 || len == 0) return;
@@ -110,14 +119,14 @@ struct WmState {
             p = usr::append_uint(buf, p, static_cast<uint32_t>(cur_y));
             p = usr::append_str(buf, p, " 1");
             fb_cmd(ring, buf, p);
-        } else if (cur_asset_len > 0) {
+        } else if (!cursor_file.empty()) {
             // Software fallback cursor rendered from /boot/cursor.cur asset
+            const auto* asset = reinterpret_cast<const uint8_t*>(cursor_file.data());
             uint8_t cnt = 0, dim = 0;
-            if (abi::cursor::valid_asset(cur_asset, cur_asset_len, &cnt, &dim)) {
+            if (abi::cursor::valid_asset(asset, cursor_file.size(), &cnt, &dim)) {
                 for (uint32_t gy = 0; gy < dim; ++gy) {
                     for (uint32_t gx = 0; gx < dim; ++gx) {
-                        const uint8_t s = abi::cursor::sample_asset(cur_asset, cur_asset_len,
-                                                                    abi::cursor::Shape::kArrow, gx, gy);
+                        const uint8_t s = abi::cursor::sample_asset(asset, cursor_file.size(), abi::cursor::Shape::kArrow, gx, gy);
                         if (s != 0u) {
                             draw_rect(ring, static_cast<uint32_t>(cur_x) + gx,
                                       static_cast<uint32_t>(cur_y) + gy, 1u, 1u,
@@ -210,37 +219,28 @@ struct WmState {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
-    static WmState wm{};
+    WmState wm;
+    usr::SharedPage page(ring);
     wm.fbctl_fd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
     if (wm.fbctl_fd >= 0) {
-        const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 103));
-        const uintptr_t sva = sid > 0 ? usr::shm_map(ring, static_cast<uint32_t>(sid), 4096u) : 0;
-        if (sva != 0) {
-            abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(wm.fbctl_fd), 0, 255u, 0, 106);
-            rsq.flags = abi::kSqeFlagShm;
-            rsq.offset = 0;
-            rsq.aux[0] = static_cast<uint32_t>(sid);
-            const int32_t n = usr::ring_call(ring, rsq);
-            if (n > 0) {
-                char* info = reinterpret_cast<char*>(sva);
-                info[n] = '\0';
-                size_t pos = 0;
-                const uint32_t w = parse_dec(info, static_cast<size_t>(n), &pos);
-                if (pos < static_cast<size_t>(n) && info[pos] == 'x') {
-                    ++pos;
-                    const uint32_t h = parse_dec(info, static_cast<size_t>(n), &pos);
-                    if (w >= 320u && w <= 3840u && h >= 200u && h <= 2160u) {
-                        wm.width = w;
-                        wm.height = h;
-                        wm.cur_x = static_cast<int32_t>(w / 2u);
-                        wm.cur_y = static_cast<int32_t>(h / 2u);
-                    }
+        usr::Vec<char> text;
+        if (read_file(page, wm.fbctl_fd, text)) {
+            size_t pos = 0;
+            const uint32_t w = parse_dec(text.data(), text.size(), &pos);
+            if (pos < text.size() && text.data()[pos] == 'x') {
+                ++pos;
+                const uint32_t h = parse_dec(text.data(), text.size(), &pos);
+                if (w >= 320u && h >= 200u) { // room for a window
+                    wm.width = w;
+                    wm.height = h;
+                    wm.cur_x = static_cast<int32_t>(w / 2u);
+                    wm.cur_y = static_cast<int32_t>(h / 2u);
                 }
-                wm.hw_cursor = contains_str(info, static_cast<size_t>(n), "hw_cursor=1");
             }
+            wm.hw_cursor = contains_str(text.data(), text.size(), " hw_cursor=1");
         }
-        if (sid > 0) usr::shm_unmap(ring, static_cast<uint32_t>(sid));
     }
 
     // Load cursor asset from /boot/cursor.cur (or /ext2/etc/cursor.cur)
@@ -251,12 +251,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (size_t i = 0; i < 3; ++i) {
             const int32_t cfd = usr::p9_open(ring, kCurPaths[i], abi::kOpenRead);
             if (cfd >= 0) {
-                const int32_t cn = usr::p9_read(ring, cfd, reinterpret_cast<char*>(wm.cur_asset), sizeof(wm.cur_asset));
+                const bool ok = read_file(page, cfd, wm.cursor_file) &&
+                                abi::cursor::valid_asset(reinterpret_cast<const uint8_t*>(wm.cursor_file.data()), wm.cursor_file.size());
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 108));
-                if (cn > 0 && abi::cursor::valid_asset(wm.cur_asset, static_cast<size_t>(cn))) {
-                    wm.cur_asset_len = static_cast<size_t>(cn);
-                    break;
-                }
+                if (ok) break;
+                wm.cursor_file.clear();
             }
         }
     }

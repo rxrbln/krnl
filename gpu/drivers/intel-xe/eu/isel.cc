@@ -281,8 +281,8 @@ Opnd Isel::fetch_raw(const S::Src& s, uint32_t comp) {
         if (const ScratchArray* a = scratch_array(s.index)) return scratch_read(*a, s, c);
         if (s.rel != S::kNoRel) return array_read(s, c);
         return vreg(temp_v(s.index, c), Type::kUD);
-    case S::File::kOutput: return vreg(out_v(s.index, c), Type::kUD);
-    case S::File::kInput: return m.stage == S::Stage::kGeometry ? gs_input(s, c) : input(s.index, c);
+    case S::File::kOutput: return m.stage == S::Stage::kTessCtrl ? hs_output(s, c) : vreg(out_v(s.index, c), Type::kUD);
+    case S::File::kInput: return S::vertex_arrays(m.stage) ? gs_input(s, c) : input(s.index, c);
     case S::File::kImm: return imm(m.imm[s.index * 4 + c], Type::kUD);
     case S::File::kConst: {
         const int32_t slot = s.rel == S::kNoRel ? push_slot(s.buf, s.index) : -1;
@@ -670,31 +670,11 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
     case S::Op::kUGe: cmpd(kCmGe, U(0), U(1)); break;
     case S::Op::kI2F: emit(Op::kMov, df, D(0)); break;
     case S::Op::kU2F: emit(Op::kMov, df, U(0)); break;
-    case S::Op::kF2I: f2int(dd, F(0), true); break;
-    case S::Op::kF2U: f2int(du, F(0), false); break;
+    // the hardware saturates and makes 0 of NaN (PRM, Float to Integer)
+    case S::Op::kF2I: emit(Op::kMov, dd, F(0)); break;
+    case S::Op::kF2U: emit(Op::kMov, du, F(0)); break;
     default: fail("unsupported ALU op"); break;
     }
-}
-
-// Saturating float to integer conversion with NaN -> 0, as the IR defines it; the bounds are applied
-// explicitly so the result does not depend on the hardware's out-of-range conversion behaviour.
-void Isel::f2int(Opnd d, Opnd x, bool sign) {
-    if (x.r.is_imm() || x.r.neg || x.r.abs) x = materialize(x);
-    const Type t = sign ? Type::kD : Type::kUD;
-    const Opnd r = vtmp(t), c = vtmp(Type::kF), xf = typed(x, Type::kF);
-    // clamp to [-2^31 or 0, largest float below 2^31 or 2^32], convert, then saturate the top and zero NaN
-    VInst& lo = emit(Op::kSel, c, xf, imm(sign ? 0xcf000000u : 0u, Type::kF));
-    lo.i.cmod = kCmGe;
-    VInst& hi = emit(Op::kSel, c, c, imm(sign ? 0x4effffffu : 0x4f7fffffu, Type::kF));
-    hi.i.cmod = kCmL;
-    emit(Op::kMov, r, c);
-    cmp(kCmGe, xf, imm(sign ? 0x4f000000u : 0x4f800000u, Type::kF));
-    pmov(r, imm(sign ? 0x7fffffffu : 0xffffffffu, t));
-    const Opnd mag = vtmp(Type::kUD);
-    emit(Op::kAnd, mag, typed(x, Type::kUD), imm(0x7fffffffu, Type::kUD));
-    cmp(kCmG, mag, imm(0x7f800000u, Type::kUD));
-    pmov(r, imm(0, t));
-    emit(Op::kMov, d, r);
 }
 
 // ------------------------------------------------------------------------------------------- flow
@@ -737,7 +717,7 @@ void Isel::flow_end(bool loop) {
 
 void Isel::inst(const S::Inst& in) {
     const S::OpInfo& oi = S::op_info(in.op);
-    pulled.clear(), gs.used.clear();
+    pulled.clear(), gs.used.clear(), tess.used.clear();
     switch (in.op) {
     case S::Op::kNop: return;
     case S::Op::kIf: {
@@ -763,7 +743,7 @@ void Isel::inst(const S::Inst& in) {
     case S::Op::kBreak: emit(Op::kBreak, Opnd{null_reg(Type::kD), kNoV}); return;
     case S::Op::kCont: emit(Op::kCont, Opnd{null_reg(Type::kD), kNoV}); return;
     case S::Op::kKill: kill(in); return;
-    case S::Op::kEmit: g.verx10 < 70 ? gs6(in) : gs_emit(); return;
+    case S::Op::kEmit: g.verx10 < 70 ? gs6(in) : gs_emit(in.unit); return;
     case S::Op::kEndPrim: gs_end_prim(); return;
     case S::Op::kLdG: case S::Op::kStG: case S::Op::kLdS: case S::Op::kStS: mem_access(in); return;
     case S::Op::kAtomG: case S::Op::kAtomS: mem_atomic(in); return;
@@ -784,6 +764,13 @@ void Isel::inst(const S::Inst& in) {
     }
     if (oi.cls == S::OpClass::kTex) return tex(in);
     if (S::is_interp(in.op)) return interpolate(in);
+
+    if (in.op == S::Op::kVoteAny) {
+        const Opnd r = vote(in);
+        for (uint32_t c = 0; c < 4; ++c)
+            if (in.dst.mask >> c & 1) store(in.dst, c, r);
+        return;
+    }
 
     uint8_t mask = in.dst.mask & S::kMaskAll;
     const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;
@@ -820,6 +807,30 @@ void Isel::inst(const S::Inst& in) {
     }
 }
 
+// f0.0 gets the running channels with s0.x != 0, all others stay off in it
+Opnd Isel::vote(const S::Inst& x) {
+    Opnd v = fetch(x.src[0], 0, Type::kUD, false);
+    if (v.r.is_imm()) v = materialize(v);
+    once(emit(Op::kMov, Opnd{flag(0), kNoV}, imm(0, Type::kUW)));
+    cmp(kCmNz, v, imm(0, Type::kUD));
+    const Opnd mask = vtmp(Type::kUD);
+    once(emit(Op::kMov, mask, Opnd{flag(0), kNoV}));
+    Opnd all = mask;
+    all.r = scalar(mask.r);
+    if (p.kills) { // without the pixels discarded before
+        const Opnd on = vtmp(Type::kUD);
+        once(emit(Op::kMov, on, Opnd{flag(live_flag), kNoV}));
+        Opnd a = on;
+        a.r = scalar(on.r);
+        const Opnd both = vtmp(Type::kUD);
+        once(emit(Op::kAnd, both, all, a));
+        all = both, all.r = scalar(both.r);
+    }
+    const Opnd r = vtmp(Type::kD);
+    emit(Op::kCmp, r, typed(all, Type::kD), imm(0, Type::kD)).i.cmod = kCmNz;
+    return r;
+}
+
 const char* Isel::run() {
     const uint32_t nt = m.temps, no = static_cast<uint32_t>(m.outputs.size());
     if (!tv.resize(size_t{nt} * 4) || !ov.resize(size_t{no} * 4)) return "out of memory";
@@ -836,7 +847,8 @@ const char* Isel::run() {
     plan_scratch();
     if (err) return err;
     // outputs start at 0 like the IR defines
-    for (uint32_t o = 0; o < no; ++o)
+    const bool control = m.stage == S::Stage::kTessCtrl; // whose outputs are in the URB
+    for (uint32_t o = 0; o < no && !control; ++o)
         for (uint32_t c = 0; c < 4; ++c) emit(Op::kMov, vreg(out_v(o, c), Type::kUD), imm(0, Type::kUD));
     {
         uint32_t d = 0;
@@ -852,7 +864,9 @@ const char* Isel::run() {
     for (const S::Inst& in : m.code) {
         if (err) break;
         if (g.verx10 < 70 && in.op == S::Op::kEmit && in.unit == static_cast<uint8_t>(Gs6::kTail)) returned = false;
-        if (!returned) inst(in);
+        if (returned) continue;
+        inst(in);
+        if (control && in.dst.file == S::File::kOutput && !err) hs_store(in.dst);
     }
     if (err) return err;
     if (!flow.empty()) return "unbalanced control flow";

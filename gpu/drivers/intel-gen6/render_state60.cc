@@ -107,7 +107,7 @@ void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
         buffer_size(r, h.width);
         return r.pack(p);
     }
-    r.TiledSurface = h.tiled_y;
+    r.TiledSurface = h.tiled_y || h.tiled_x;
     r.TileWalk = h.tiled_y ? RENDER_SURFACE_STATE::TILEWALK_YMAJOR : RENDER_SURFACE_STATE::TILEWALK_XMAJOR;
     r.SurfaceVerticalAlignment = h.valign == 4 ? RENDER_SURFACE_STATE::VALIGN_4 : RENDER_SURFACE_STATE::VALIGN_2;
     r.Width = h.width - 1, r.Height = h.height - 1;
@@ -318,9 +318,9 @@ bool gather_constants(Batch& b, const DrawSetup& s, StageState st[3]) {
     const uint32_t fdrv[4] = {fbits(fc.scale), fbits(fc.offset), 0, 0};
     bool copied = false;
     const auto none = [](Batch&, uint32_t, uint64_t) {}; // what is in GPU memory is pulled (HwCaps::copy_consts)
-    return push_constants(b, s.vs->prog, s.stage[0].cb, vdrv, st[0].push, copied, none) &&
-           push_constants(b, s.fs->prog, s.stage[1].cb, fdrv, st[1].push, copied, none) &&
-           (!s.gs || push_constants(b, s.gs->prog, s.gs_stage->cb, vdrv, st[2].push, copied, none)) && !copied;
+    return push_constants(b, s.vs->prog, s.stage[0], vdrv, st[0].push, copied, none) &&
+           push_constants(b, s.fs->prog, s.stage[1], fdrv, st[1].push, copied, none) &&
+           (!s.gs || push_constants(b, s.gs->prog, *s.gs_stage, vdrv, st[2].push, copied, none)) && !copied;
 }
 
 // Buffer 0 is relative to the dynamic state.
@@ -608,7 +608,7 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
     store_count(b, kCountWritten, s.so_count);
     T3DPRIMITIVE p;
-    p.PrimitiveTopologyType = topology(s.draw.prim);
+    p.PrimitiveTopologyType = topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
     p.VertexCountPerInstance = s.draw.count, p.StartVertexLocation = s.draw.first;
     p.InstanceCount = s.draw.instances, p.StartInstanceLocation = s.draw.base_instance;

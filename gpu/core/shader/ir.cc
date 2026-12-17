@@ -39,23 +39,35 @@ bool sem_ok(Stage st, bool out, Sem s) {
     if (st == Stage::kCompute) return !out && s >= Sem::kLocalId && s <= Sem::kLocalIndex;
     if (st == Stage::kVertex && !out) return s == Sem::kGeneric || s == Sem::kVertexId || s == Sem::kInstanceId;
     if (st == Stage::kGeometry && (s == Sem::kPrimitiveId || (!out && s == Sem::kInvocationId))) return true;
+    const bool tc = st == Stage::kTessCtrl, te = st == Stage::kTessEval;
+    if ((tc || te) && !out && (s == Sem::kPrimitiveId || s == Sem::kPatchVertices)) return true;
+    if ((tc && !out && s == Sem::kInvocationId) || (te && !out && s == Sem::kTessCoord)) return true;
+    if (tc == out && (tc || te) && patch_io(s)) return true;
+    if (tc && out && (s == Sem::kLayer || s == Sem::kViewport)) return false;
     if (out && st != Stage::kFragment && (s == Sem::kLayer || s == Sem::kViewport)) return true;
-    if (st == Stage::kVertex || st == Stage::kGeometry)
+    if (st != Stage::kFragment)
         return s == Sem::kGeneric || s == Sem::kPosition || s == Sem::kColor || s == Sem::kBackColor ||
                s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPointSize || s == Sem::kClipDist || s == Sem::kCullDist;
     if (!out)
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer ||
                s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask || s == Sem::kViewport ||
-               s == Sem::kCullDist;
+               s == Sem::kCullDist || s == Sem::kHelper;
     return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1 || s == Sem::kSampleMask;
 }
 
+uint32_t io_limit(Stage st, bool out) { return st == (out ? Stage::kTessCtrl : Stage::kTessEval) ? kMaxPatchIo : kMaxIo; }
+
+// Vertices whose inputs a shader can address
+uint32_t input_vertices(const Module& m) {
+    return m.stage == Stage::kGeometry ? gs_prim_vertices(m.gs_in) : vertex_arrays(m.stage) ? kMaxPatchVertices : 1;
+}
+
 bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
-    if (v.size() > kMaxIo) return false;
+    if (v.size() > io_limit(m.stage, out)) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kCullDist || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kHelper || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)
@@ -78,9 +90,12 @@ bool src_ok(const Module& m, const Src& s) {
     case File::kTemp: return s.index < m.temps && (s.rel == kNoRel || in_array(m, s.index));
     case File::kInput:
         if (s.index >= m.inputs.size()) return false;
-        if (m.stage != Stage::kGeometry || gs_prim_input(m.inputs[s.index].sem)) return s.rel == kNoRel && !s.buf;
-        return s.buf < gs_prim_vertices(m.gs_in);
-    case File::kOutput: return s.rel == kNoRel && s.index < m.outputs.size();
+        if (!vertex_arrays(m.stage) || prim_input(m.inputs[s.index].sem)) return s.rel == kNoRel && !s.buf;
+        return s.buf < input_vertices(m);
+    case File::kOutput:
+        if (s.index >= m.outputs.size()) return false;
+        if (m.stage != Stage::kTessCtrl || patch_io(m.outputs[s.index].sem)) return s.rel == kNoRel && !s.buf;
+        return s.buf < m.patch_vertices;
     case File::kImm: return s.rel == kNoRel && s.index < m.imm.size() / 4;
     case File::kConst:
         for (const ConstBuf& c : m.cbufs)
@@ -96,6 +111,16 @@ bool dst_ok(const Module& m, const Dst& d) {
         return false;
     if (d.file == File::kTemp) return d.index < m.temps;
     return d.file == File::kOutput && d.index < m.outputs.size();
+}
+
+// Masks, swizzles and modifiers of the ops on doubles, whose operands are otherwise checked
+bool double_ok(const Inst& in) {
+    if (in.dst.mask > 3 || (in.dst.sat && !double_result(in.op))) return false;
+    for (uint8_t i = 0; i < op_info(in.op).srcs; ++i) {
+        const Src& s = in.src[i];
+        if (double_sources(in.op) ? swz_comp(s.swizzle, 0) > 1 || swz_comp(s.swizzle, 1) > 1 : s.neg || s.abs) return false;
+    }
+    return true;
 }
 
 bool image_ok(const Module& m, const Inst& in) {
@@ -198,7 +223,7 @@ struct Out {
 void put_reg(Out& o, File f, uint16_t buf, uint32_t idx, uint32_t rel, uint8_t rel_comp) {
     static constexpr const char* kFile[] = {"_", "r", "in", "out", "c", "imm"};
     o.s(kFile[static_cast<uint8_t>(f) < 6 ? static_cast<uint8_t>(f) : 0]);
-    if (f == File::kConst || (f == File::kInput && (buf || rel != kNoRel))) o.u(buf), o.c(':');
+    if (f == File::kConst || ((f == File::kInput || f == File::kOutput) && (buf || rel != kNoRel))) o.u(buf), o.c(':');
     o.c('[');
     o.u(idx);
     if (rel != kNoRel) o.s("+r"), o.u(rel), o.c('.'), o.c("xyzw"[rel_comp & 3]);
@@ -660,9 +685,17 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
     return !out.failed();
 }
 
+uint32_t double_ops(const Module& m) {
+    uint32_t set = 0;
+    for (const Inst& i : m.code)
+        if (is_double(i.op)) set |= double_bit(i.op);
+    return set;
+}
+
 bool Module::copy_header(const Module& m) {
     stage = m.stage, early_depth = m.early_depth, color0_all = m.color0_all, temps = m.temps;
     gs_in = m.gs_in, gs_out = m.gs_out, gs_max_vertices = m.gs_max_vertices, gs_invocations = m.gs_invocations;
+    patch_vertices = m.patch_vertices, domain = m.domain, spacing = m.spacing, ccw = m.ccw, point_mode = m.point_mode;
     return inputs.copy_from(m.inputs) && outputs.copy_from(m.outputs) && cbufs.copy_from(m.cbufs) &&
            samplers.copy_from(m.samplers) && arrays.copy_from(m.arrays) && imm.copy_from(m.imm) && copy_compute(m, *this);
 }
@@ -729,6 +762,24 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
         --depth;
     }
     out.emit(Op::kEndLoop);
+    return out.failed() ? "out of memory" : nullptr;
+}
+
+const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Module& out) {
+    if (tes.stage != Stage::kTessEval || !patch_vertices || patch_vertices > kMaxPatchVertices) return "not an evaluation shader or a bad patch";
+    out = Module{};
+    out.stage = Stage::kTessCtrl, out.patch_vertices = static_cast<uint8_t>(patch_vertices);
+    out.cbuf(0, 2);
+    const uint32_t id = out.temp(), self = out.input(Sem::kInvocationId, 0, Interp::kFlat, 1);
+    out.emit(Op::kMov, rdst(id, 1), isrc(self, swz_rep(0)));
+    for (const Io& i : tes.inputs) {
+        if (prim_input(i.sem)) continue;
+        Src v = isrc(out.input(i.sem, i.index, Interp::kSmooth, i.mask));
+        v.rel = id;
+        out.emit(Op::kMov, odst(out.output(i.sem, i.index, i.mask), i.mask), v);
+    }
+    out.emit(Op::kMov, odst(out.output(Sem::kTessOuter)), csrc(0, 0));
+    out.emit(Op::kMov, odst(out.output(Sem::kTessInner, 0, 3), 3), csrc(0, 1));
     return out.failed() ? "out of memory" : nullptr;
 }
 
@@ -1035,17 +1086,24 @@ bool compact_temps(Module& m, const Vec<uint8_t>* var_class, const char** err) {
     return true;
 }
 
+uint32_t vertex_streams(const Module& m) {
+    uint32_t n = 1;
+    for (const Inst& i : m.code)
+        if (i.op == Op::kEmit && i.unit >= n) n = i.unit + 1u;
+    return n;
+}
+
 bool validate(const Module& m, const char** err) {
     auto fail = [&](const char* e) {
         if (err) *err = e;
         return false;
     };
     if (m.failed()) return fail("out of memory");
-    if (m.stage > Stage::kGeometry) return fail("bad stage");
+    if (m.stage > Stage::kTessEval) return fail("bad stage");
     const bool cs = m.stage == Stage::kCompute;
     const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
     if (cs ? (!threads || threads > kMaxLocal || m.shared_bytes > kMaxShared || m.shared_bytes % 4 || !m.outputs.empty())
-           : (threads != 1 || m.shared_bytes || !m.images.empty()))
+           : (threads != 1 || m.shared_bytes))
         return fail("bad compute declaration");
     if (m.sbufs.size() > kMaxSbufs || m.images.size() > kMaxImages) return fail("too many storage resources");
     for (size_t i = 0; i < m.sbufs.size(); ++i) {
@@ -1062,6 +1120,9 @@ bool validate(const Module& m, const char** err) {
     if (m.gs_in > GsPrim::kTrianglesAdj || (m.gs_out != GsPrim::kPoints && m.gs_out != GsPrim::kLines && m.gs_out != GsPrim::kTriangles) ||
         m.gs_max_vertices > kMaxGsVertices || !m.gs_invocations || m.gs_invocations > kMaxGsInvocations)
         return fail("bad geometry layout");
+    if (m.stage == Stage::kTessCtrl ? !m.patch_vertices || m.patch_vertices > kMaxPatchVertices : m.patch_vertices != 0)
+        return fail("bad output patch size");
+    if (m.domain > Domain::kIsolines || m.spacing > Spacing::kFractionalEven) return fail("bad tessellation modes");
     uint64_t array_temps = 0;
     for (const TempArray& a : m.arrays) array_temps += a.len;
     if (m.code.size() > kMaxCode || array_temps > kMaxCode || m.temps > temp_limit(array_temps, m.code.size()) ||
@@ -1108,15 +1169,16 @@ bool validate(const Module& m, const char** err) {
             return fail("bad destination operand");
         }
         if (oi.cls == OpClass::kTex && !sampler_ok(m, in)) return fail("undeclared sampler or target mismatch");
+        if (oi.cls == OpClass::kD && !double_ok(in)) return fail("bad mask, swizzle or modifier of a double op");
         if (oi.cls == OpClass::kMem) {
             const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
             const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
-            if (!cs && !g) return fail("compute-only op"); // storage buffers in every stage, writes as the caps allow
+            if (!cs && !g && !img) return fail("compute-only op"); // storage in every stage, as the caps allow
             if ((g && !sbuf_ok(m, in)) || (img && !image_ok(m, in))) return fail("undeclared or read-only resource");
             if (!g && !img && !m.shared_bytes) return fail("shared memory access without shared memory");
             if (in.atom > AtomOp::kCmpXchg) return fail("bad atomic op");
         }
-        if ((in.op == Op::kBarrier || in.op == Op::kMemBar) && !cs) return fail("compute-only op");
+        if (in.op == Op::kBarrier && !cs && m.stage != Stage::kTessCtrl) return fail("barrier outside compute and control shaders");
         if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq) && m.stage != Stage::kFragment)
             return fail("fragment-only op");
         if (is_interp(in.op)) {
@@ -1126,7 +1188,10 @@ bool validate(const Module& m, const char** err) {
             const Sem v = m.inputs[s.index].sem;
             if (v != Sem::kGeneric && v != Sem::kColor && v != Sem::kTexCoord && v != Sem::kFog) return fail("interpolation of a built-in input");
         }
-        if ((in.op == Op::kEmit || in.op == Op::kEndPrim) && m.stage != Stage::kGeometry) return fail("geometry-only op");
+        if (in.op == Op::kEmit || in.op == Op::kEndPrim) {
+            if (m.stage != Stage::kGeometry) return fail("geometry-only op");
+            if (in.unit >= kMaxVertexStreams || (in.unit && m.gs_out != GsPrim::kPoints)) return fail("bad vertex stream");
+        }
         const bool scube_arr = oi.cls == OpClass::kTex && in.target == TexTarget::kShadowCubeArray;
         if (in.op == Op::kTg4 && !scube_arr && (in.src[1].file != File::kImm || in.src[1].rel != kNoRel))
             return fail("gather component is not an immediate");
@@ -1184,7 +1249,8 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     w.u32(static_cast<uint32_t>(m.code.size()));
     w.u32(static_cast<uint32_t>(m.sbufs.size())), w.u32(static_cast<uint32_t>(m.images.size()));
     w.u32(m.local_size[0]), w.u32(m.local_size[1]), w.u32(m.local_size[2]), w.u32(m.shared_bytes);
-    w.u16(m.gs_max_vertices), w.u8(m.gs_invocations), w.u8(0);
+    w.u16(m.gs_max_vertices), w.u8(m.gs_invocations), w.u8(m.patch_vertices);
+    w.u8(static_cast<uint8_t>(m.domain)), w.u8(static_cast<uint8_t>(m.spacing)), w.u8(m.ccw), w.u8(m.point_mode);
     const Vec<Io>* io[] = {&m.inputs, &m.outputs};
     for (const Vec<Io>* v : io)
         for (const Io& a : *v)
@@ -1198,7 +1264,8 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     for (uint32_t v : m.imm) w.u32(v);
     for (const Inst& in : m.code) {
         w.u8(static_cast<uint8_t>(in.op)), w.u8(in.unit), w.u8(static_cast<uint8_t>(in.target)), w.u8(static_cast<uint8_t>(in.atom));
-        w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(in.dst.sat), w.u8(in.dst.rel_comp);
+        w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(static_cast<uint8_t>(in.dst.sat | in.exact << 1)),
+            w.u8(in.dst.rel_comp);
         w.u32(in.dst.index), w.u32(in.dst.rel);
         put_src(w, in.src[0], pack_offsets(in.offset));
         put_src(w, in.src[1]), put_src(w, in.src[2]);
@@ -1212,7 +1279,8 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         if (err) *err = "bad header";
         return false;
     }
-    if (r.u32() != kWireVersion) {
+    const uint32_t ver = r.u32();
+    if (ver != kWireVersion && ver != kWireVersionPrev) {
         if (err) *err = "IR wire version mismatch: client and gpu-srv were built from different shader IR definitions";
         return false;
     }
@@ -1225,11 +1293,12 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     const uint32_t nb = r.u32(), ng = r.u32();
     for (uint32_t& l : m.local_size) l = r.u32();
     m.shared_bytes = r.u32();
-    m.gs_max_vertices = r.u16(), m.gs_invocations = r.u8(), (void)r.u8();
+    m.gs_max_vertices = r.u16(), m.gs_invocations = r.u8(), m.patch_vertices = r.u8();
+    m.domain = static_cast<Domain>(r.u8()), m.spacing = static_cast<Spacing>(r.u8()), m.ccw = r.u8() != 0, m.point_mode = r.u8() != 0;
     // Reject counts the payload cannot hold before allocating anything
     const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 + uint64_t{nb} * 4 + uint64_t{ng} * 4 +
                           uint64_t{nm} * 4 + uint64_t{nk} * 64;
-    if (!r.ok || need != n - r.pos || m.temps > kMaxTemps || ni > kMaxIo || no > kMaxIo || nc > kMaxCbufs ||
+    if (!r.ok || need != n - r.pos || m.temps > kMaxTemps || ni > io_limit(m.stage, false) || no > io_limit(m.stage, true) || nc > kMaxCbufs ||
         ns > kMaxUnits || na > kMaxArrays || nm > imm_limit(nk) || nk > kMaxCode || nb > kMaxSbufs || ng > kMaxImages) {
         if (err) *err = "bad size";
         return false;
@@ -1272,7 +1341,9 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         Inst in;
         in.op = static_cast<Op>(r.u8()), in.unit = r.u8(), in.target = static_cast<TexTarget>(r.u8());
         in.atom = static_cast<AtomOp>(r.u8());
-        in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8(), in.dst.sat = r.u8() != 0;
+        in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8();
+        const uint8_t fl = r.u8();
+        in.dst.sat = fl & 1, in.exact = fl & 2;
         in.dst.rel_comp = r.u8(), in.dst.index = r.u32(), in.dst.rel = r.u32();
         uint16_t offs = 0;
         in.src[0] = get_src(r, &offs);
@@ -1289,8 +1360,11 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
 
 size_t dump(const Module& m, char* out, size_t cap) {
     Out o{out, cap};
-    constexpr const char* kStage[] = {"VERT", "FRAG", "COMP", "GEOM"};
-    o.s(kStage[static_cast<uint8_t>(m.stage) & 3]);
+    constexpr const char* kStage[] = {"VERT", "FRAG", "COMP", "GEOM", "TCS", "TES"};
+    o.s(m.stage <= Stage::kTessEval ? kStage[static_cast<uint8_t>(m.stage)] : "?");
+    if (m.stage == Stage::kTessCtrl) o.s(" vertices="), o.u(m.patch_vertices);
+    if (m.stage == Stage::kTessEval)
+        o.s(" domain="), o.u(static_cast<uint8_t>(m.domain)), o.s(" spacing="), o.u(static_cast<uint8_t>(m.spacing)), o.s(m.ccw ? " ccw" : " cw"), o.s(m.point_mode ? " points" : "");
     if (m.stage == Stage::kGeometry)
         o.s(" in="), o.u(static_cast<uint8_t>(m.gs_in)), o.s(" out="), o.u(static_cast<uint8_t>(m.gs_out)), o.s(" max="), o.u(m.gs_max_vertices), o.s(" runs="), o.u(m.gs_invocations);
     o.s(" temps="), o.u(m.temps), o.c('\n');
@@ -1304,7 +1378,8 @@ size_t dump(const Module& m, char* out, size_t cap) {
         for (int k = 0; k < depth; ++k) o.s("  ");
         o.s(op_info(in.op).name);
         if (in.dst.sat) o.s("_SAT");
-        if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem) o.s(" u"), o.u(in.unit);
+        if (in.exact) o.s(" EXACT");
+        if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem || (in.op == Op::kEmit && in.unit)) o.s(" u"), o.u(in.unit);
         if (has_tex_offset(in)) {
             o.s(" off(");
             for (uint8_t k = 0; k < 3; ++k) o.i(in.offset[k]), o.c(k < 2 ? ',' : ')');

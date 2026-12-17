@@ -1052,7 +1052,9 @@ struct Parser {
         } else if (op_is("FLR")) {
             m.emit(Op::kFloor, fd, a[0]);
         } else if (op_is("FRC")) {
-            m.emit(Op::kFract, fd, a[0]);
+            // FRC is [0, 1) (ARB_fragment_program 3.11.5.11), the IR's Fract may give 1.0
+            m.emit(Op::kFract, rdst(t), a[0]);
+            m.emit(Op::kMin, fd, rsrc(t), msrc(m.imm_u(0x3f7fffffu, 0x3f7fffffu, 0x3f7fffffu, 0x3f7fffffu)));
         } else if (op_is("SGE")) {
             set_on(Op::kSge, fd, a[0], a[1]);
         } else if (op_is("SLT")) {

@@ -2287,6 +2287,18 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
              (rc == 0) ? "[sh] demand_paging OK (lazy=OK stack_grow=OK guard=OK exit=0)\n"
                        : "[sh] demand_paging FAIL\n");
 
+    const int32_t mid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 22u, 226));
+    const uint32_t lost = mid >= 0 ? static_cast<uint32_t>(wait_retry(ring, mid)) : ~0u;
+    char line[112];
+    size_t n = usr::append_str(line, 0, lost == 0 ? "[sh] lost_memory OK (perf=" : "[sh] lost_memory FAIL (perf=");
+    n = usr::append_str(line, n, lost & 1u ? "FAIL" : "OK");
+    n = usr::append_str(line, n, lost & 2u ? " init=FAIL" : " init=OK");
+    n = usr::append_str(line, n, lost & 4u ? " blk=FAIL" : " blk=OK");
+    n = usr::append_str(line, n, lost & 8u ? " killed=FAIL)\n" : " killed=OK)\n");
+    line[n] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+
     // Dynamic long-argv spawn (> 128 B and > 15 args) via kSpawnArgv.
     ShText argv_blk;
     size_t pos = 0;
@@ -2591,6 +2603,15 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] posix_libc OK (fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0)\n"
                        : "[sh] posix_libc FAIL\n");
+
+    static constexpr char kArgs[] = "libctest\0serve";
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1,
+                                static_cast<uint32_t>(abi::kSpawnArgv) | abi::kSpawnServer, 234);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sp.aux[1] = sizeof(kArgs);
+    const int32_t srv = usr::ring_call(ring, sp);
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             srv == abi::kErrPerm ? "[sh] server_descriptors n/a\n"
+             : srv >= 0 && wait_retry(ring, srv) == 0 ? "[sh] server_descriptors OK\n" : "[sh] server_descriptors FAIL\n");
 }
 
 [[gnu::noinline]] void run_smttest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
@@ -5018,11 +5039,11 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "exec ") && cmd[5] != '\0') {
         const char* p = cmd + 5;
-        char path[64];
-        size_t pi = 0;
-        while (*p && *p != ' ' && pi + 1 < sizeof(path)) path[pi++] = *p++;
-        path[pi] = '\0';
-        while (*p == ' ') ++p;
+        while (*p && *p != ' ') ++p;
+        usr::Vec<char> name, out;
+        const bool named = name.append(cmd + 5, static_cast<size_t>(p - (cmd + 5))) && name.push('\0');
+        const char* path = named ? name.data() : "";
+        const size_t pi = usr::cstr_len(path);
         const char* args = cmd + 5; // Include program path as argv[0] for libc main(argc, argv)
         const size_t args_len = usr::cstr_len(args);
 
@@ -5087,14 +5108,15 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         }
         pos = 0;
         pos = usr::append_str(line, pos, (exit_code == 0) ? "[sh] disk_exec OK (" : "[sh] disk_exec FAIL (");
-        pos = usr::append_str(line, pos, path);
-        pos = usr::append_str(line, pos, ", bytes=");
+        (void)(out.append(line, pos) && out.append(path, pi));
+        pos = usr::append_str(line, 0, ", bytes=");
         pos = usr::append_uint(line, pos, total);
         pos = usr::append_str(line, pos, ", exit=");
         pos = usr::append_uint(line, pos, static_cast<uint64_t>(exit_code >= 0 ? exit_code : 99));
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        (void)out.append(line, pos + 1);
+        sh_print(ring, cons_fd, shm_id, shm_buf, out.failed() ? "[sh] out of memory\n" : out.data());
     } else if (cmd_eq(cmd, "exectest")) {
         const int32_t efd = usr::p9_open(ring, "/boot/hello", abi::kOpenRead);
         uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(163840));
@@ -5588,23 +5610,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "ps")) {
-        const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
-        if (pfd >= 0) {
-            char pbuf[256];
-            const int32_t n = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 70));
-            if (n > 0) {
-                pbuf[n] = '\0';
-                pos = 0;
-                pos = usr::append_str(line, pos, "[sh] ");
-                for (int32_t i = 0; i < n && pos + 2 < sizeof(line); ++i) {
-                    if (pbuf[i] != '\0') line[pos++] = pbuf[i];
-                }
-                line[pos++] = '\n';
-                line[pos] = '\0';
-                sh_print(ring, cons_fd, shm_id, shm_buf, line);
-            }
-        }
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/ps");
     } else if (cmd_eq(cmd, "bind /my/note /tmp/note")) {
         usr::bind(ring, "/my/note", "/tmp/note");
         cat_path(ring, cons_fd, shm_id, shm_buf, "/my/note");
@@ -6991,13 +6997,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
     if (argp[0] == '/') {
-        char spath[64]{};
+        usr::Vec<char> spath;
         size_t sl = 0;
-        while (argp[sl] != '\0' && argp[sl] != ' ' && argp[sl] != '\t' && sl + 1 < sizeof(spath)) {
-            spath[sl] = argp[sl];
-            ++sl;
-        }
-        spath[sl] = '\0';
+        while (argp[sl] != '\0' && argp[sl] != ' ' && argp[sl] != '\t') ++sl;
+        const bool named = spath.append(argp, sl) && spath.push('\0');
         const char* ap = argp + sl;
         g_pos_argc = 0;
         while (*ap != '\0' && g_pos_argc < 9) {
@@ -7010,7 +7013,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             g_pos_args[g_pos_argc][al] = '\0';
             ++g_pos_argc;
         }
-        run_script_file(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, spath);
+        run_script_file(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, named ? spath.data() : "");
         usr::queue_close(ring, ticks_fd, 60);
         usr::queue_close(ring, cons_fd, 61);
         usr::queue_exit(ring, static_cast<uint32_t>(g_last_status));

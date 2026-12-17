@@ -99,6 +99,24 @@ bool gcn_tile_programmed(const GcnDev* d, uint32_t index) {
     return d->gen != GcnGen::kVi || index == kGcnTileLinearGeneral || chip_tiles(d).tile[index] != 0u;
 }
 
+bool gcn_db_htile(const GcnDev* d, uint32_t pitch_px, uint32_t height_px, uint32_t slices, GcnHtile& h) {
+    auto pipes_of = [d](uint32_t index) {
+        const uint32_t pc = gcn_tile_mode(d, index) >> 6 & 0x1Fu;
+        return pc >= 16u ? 16u : pc >= 8u ? 8u : pc >= 4u ? 4u : 2u;
+    };
+    const uint32_t pipes = pipes_of(kGcnDbTileModeIndex);
+    if (!pitch_px || !height_px || !slices) return false;
+    uint32_t w = 16384u / 32u, hh = 1u; // HtileCacheBits over 32 bits per 8x8 tile, halved until near square
+    while (w > hh * 2u * pipes && !(w & 1u)) w /= 2u, hh *= 2u;
+    // slices of 2 KiB cache lines times the chip's pipes: those of tile mode 0 (addrlib's m_pipes)
+    const uint64_t mw = 8u * w, mh = 8u * hh * pipes, line = 2048u * pipes_of(0u);
+    const uint64_t p = (pitch_px + mw - 1u) / mw * mw, r = (height_px + mh - 1u) / mh * mh;
+    h.slice = (p * r / 16u + line - 1u) / line * line;
+    h.bytes = h.slice * slices;
+    h.align = gcn_interleave(d) * pipes;
+    return true;
+}
+
 uint32_t gcn_db_depth_info(const GcnDev* d) {
     if (d->gen == GcnGen::kSi) return 0u;
     const uint32_t t = gcn_tile_mode(d, kGcnDbTileModeIndex);
@@ -154,7 +172,7 @@ bool gcn_macro_layout(const GcnDev* d, GcnSurfKind kind, uint32_t bpe, uint32_t 
     const uint32_t m = gcn_macrotile_mode(d, o.macro_index);
     const uint32_t pc = gcn_pipe_config(d), pipes = pc >= 16u ? 16u : pc >= 8u ? 8u : pc >= 4u ? 4u : 2u; // P2..P16
     const uint32_t interleave = 256u << (d->gb_addr_config >> 4 & 7u);
-    o.tile_split = split;
+    o.tile_split = split, o.pipes = pipes, o.pipe_config = pc, o.interleave = interleave;
     o.bank_w = 1u << (m & 3u), o.bank_h = 1u << (m >> 2 & 3u), o.aspect = 1u << (m >> 4 & 3u);
     o.banks = 2u << (m >> 6 & 3u);
     // EgBasedLib ComputeSurfaceAlignmentsMacroTiled: the bank height covers a pipe interleave (SI..VI do not shrink
@@ -206,6 +224,67 @@ bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, ui
     }
     o.bytes = size + o.align - 256u; // BOs start 256-byte aligned
     return true;
+}
+
+uint32_t gcn_interleave(const GcnDev* d) { return 256u << (d->gb_addr_config >> 4 & 7u); }
+
+bool gcn_tex_2d(const GcnDev* d, uint32_t bpe, GcnMacroLayout& m, GcnTex2d& o) {
+    o = {};
+    if (!gcn_macro_layout(d, GcnSurfKind::kColor, bpe, 1u, 1u, 1u, m)) return false;
+    o.pitch_align = m.pitch_align, o.height_align = m.height_align, o.base_align = m.base_align;
+    // ComputeSurfaceMipLevelTileMode: the interleave within a row of pipes and within a bank
+    const uint32_t tile = 64u * bpe < m.tile_split ? 64u * bpe : m.tile_split;
+    o.mips = m.interleave <= tile * m.pipes * m.bank_w * m.aspect && m.interleave <= tile * m.bank_w * m.bank_h;
+    return true;
+}
+
+uint64_t gcn_tile2d_off(const GcnMacroLayout& m, uint32_t x, uint32_t y, uint32_t slice, uint32_t pitch,
+                        uint32_t height, uint32_t bpe) {
+    const uint32_t in = (x & 1u) | (y & 1u) << 1 | (x & 2u) << 1 | (y & 2u) << 2 | (x & 4u) << 2 | (y & 4u) << 3;
+    const uint32_t tile_bytes = 64u * bpe;
+    const uint32_t mt_pitch = 8u * m.bank_w * m.pipes * m.aspect, mt_height = 8u * m.bank_h * m.banks / m.aspect;
+    const uint64_t mt_bytes = uint64_t{tile_bytes} * (mt_pitch / 8u) * (mt_height / 8u) / (m.pipes * m.banks);
+    const uint64_t slice_bytes = uint64_t{pitch / mt_pitch} * (height / mt_height) * mt_bytes;
+    const uint32_t tile = (y / 8u % m.bank_h) * m.bank_w + (x / 8u / m.pipes) % m.bank_w;
+    const uint64_t total = slice_bytes * slice + (uint64_t{y / mt_height} * (pitch / mt_pitch) + x / mt_pitch) * mt_bytes +
+                           in * bpe + uint64_t{tile} * tile_bytes;
+    auto bit = [](uint32_t v, uint32_t b) { return v >> b & 1u; };
+    // SiLib::ComputePipeFromCoord of the PIPE_CONFIG
+    const uint32_t tx = x / 8u, ty = y / 8u;
+    const uint32_t x3 = bit(tx, 0), x4 = bit(tx, 1), x5 = bit(tx, 2), x6 = bit(tx, 3);
+    const uint32_t y3 = bit(ty, 0), y4 = bit(ty, 1), y5 = bit(ty, 2), y6 = bit(ty, 3);
+    uint32_t pipe = 0u;
+    switch (m.pipe_config) {
+    case 0u:  pipe = x3 ^ y3; break;                                                          // P2
+    case 4u:  pipe = (x4 ^ y3) | (x3 ^ y4) << 1; break;                                       // P4_8x16
+    case 5u:  pipe = (x3 ^ y3 ^ x4) | (x4 ^ y4) << 1; break;                                  // P4_16x16
+    case 6u:  pipe = (x3 ^ y3 ^ x4) | (x4 ^ y5) << 1; break;                                  // P4_16x32
+    case 7u:  pipe = (x3 ^ y3 ^ x5) | (x5 ^ y5) << 1; break;                                  // P4_32x32
+    case 8u:  pipe = (x4 ^ y3 ^ x5) | (x3 ^ y5) << 1; break;                                  // P8_16x16_8x16
+    case 9u:  pipe = (x4 ^ y3 ^ x5) | (x3 ^ y4) << 1 | (x4 ^ y5) << 2; break;                 // P8_16x32_8x16
+    case 10u: pipe = (x4 ^ y3 ^ x5) | (x3 ^ y4) << 1 | (x5 ^ y5) << 2; break;                 // P8_32x32_8x16
+    case 11u: pipe = (x3 ^ y3 ^ x4) | (x5 ^ y4) << 1 | (x4 ^ y5) << 2; break;                 // P8_16x32_16x16
+    case 12u: pipe = (x3 ^ y3 ^ x4) | (x4 ^ y4) << 1 | (x5 ^ y5) << 2; break;                 // P8_32x32_16x16
+    case 13u: pipe = (x3 ^ y3 ^ x4) | (x4 ^ y6) << 1 | (x5 ^ y5) << 2; break;                 // P8_32x32_16x32
+    case 14u: pipe = (x3 ^ y3 ^ x5) | (x6 ^ y5) << 1 | (x5 ^ y6) << 2; break;                 // P8_32x64_32x32
+    case 16u: pipe = (x4 ^ y3) | (x3 ^ y4) << 1 | (x5 ^ y6) << 2 | (x6 ^ y5) << 3; break;     // P16_32x32_8x16
+    case 17u: pipe = (x3 ^ y3 ^ x4) | (x4 ^ y4) << 1 | (x5 ^ y6) << 2 | (x6 ^ y5) << 3; break; // P16_32x32_16x16
+    default: break;
+    }
+    // EgBasedLib::ComputeBankFromCoord with the 2D slice rotation
+    const uint32_t bx = x / 8u / (m.bank_w * m.pipes), by = y / 8u / m.bank_h;
+    const uint32_t b3 = bit(bx, 0), b4 = bit(bx, 1), b5 = bit(bx, 2), b6 = bit(bx, 3);
+    const uint32_t c3 = bit(by, 0), c4 = bit(by, 1), c5 = bit(by, 2), c6 = bit(by, 3);
+    uint32_t bank = m.banks == 16u ? (b3 ^ c6) | (b4 ^ c5 ^ c6) << 1 | (b5 ^ c4) << 2 | (b6 ^ c3) << 3
+                  : m.banks == 8u  ? (b3 ^ c5) | (b4 ^ c4 ^ c5) << 1 | (b5 ^ c3) << 2
+                  : m.banks == 4u  ? (b3 ^ c4) | (b4 ^ c3) << 1
+                                   : b3 ^ c3;
+    if ((m.pipe_config == 7u || m.pipe_config == 14u) && m.bank_w == 1u) // SiLib::HwlPreAdjustBank
+        bank |= (bank & 1u) ^ bit(tx, 1) ^ bit(tx, 2);
+    bank = (bank ^ (m.banks / 2u - 1u) * slice) & (m.banks - 1u);
+    const uint32_t ib = static_cast<uint32_t>(__builtin_ctz(m.interleave)), pb = static_cast<uint32_t>(__builtin_ctz(m.pipes));
+    const uint32_t bb = static_cast<uint32_t>(__builtin_ctz(m.banks));
+    return (total & (m.interleave - 1u)) | uint64_t{pipe} << ib | uint64_t{bank} << (ib + pb) | (total >> ib) << (ib + pb + bb);
 }
 
 uint32_t gcn_db_depth_info_2d(const GcnDev* d, const GcnMacroLayout& z) {

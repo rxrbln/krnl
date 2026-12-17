@@ -6,12 +6,16 @@
 // usage: piglit-rshd <host> <list> <outdir> [timeout_s] [setup command]...
 //   list: one "label<TAB>command" per line. outdir receives results.tsv and <n>.log for non-passing tests.
 //   The setup commands run whenever the machine has no /dev/fb0 (first connect, after a reboot).
-//   RSHD_PASSWORD overrides the default password "test".
+//   RSHD_PASSWORD overrides the default password "test". MAX_GPU_TEMP=<C> stops the run once the driver's
+//   gpu_temp= in /dev/fb0/ctl reaches it.
+//   The target has to run an INTERACTIVE=1 image: in a plain one the console shell exits after its self-tests
+//   and the kernel powers off when this session, the last client, ends.
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -135,7 +139,7 @@ std::string result_of(const std::string& out) {
 }
 
 struct Draws {
-    long hw = -1, sw = -1;
+    long hw = -1, sw = -1, temp = -1;
 };
 
 Draws draws(Shell& sh) {
@@ -145,6 +149,8 @@ Draws draws(Shell& sh) {
     const size_t h = s.find("pipe_hw="), w = s.find("pipe_sw=");
     if (h != std::string::npos) d.hw = std::atol(s.c_str() + h + 8);
     if (w != std::string::npos) d.sw = std::atol(s.c_str() + w + 8);
+    if (const size_t t = s.find("gpu_temp="); t != std::string::npos && std::isdigit(static_cast<unsigned char>(s[t + 9])))
+        d.temp = std::atol(s.c_str() + t + 9);
     return d;
 }
 
@@ -173,6 +179,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     Draws prev = draws(sh);
+    const char* max_temp = std::getenv("MAX_GPU_TEMP");
+    const long limit = max_temp ? std::atol(max_temp) : 0;
     int rc = 0;
     for (size_t i = 0; i < tests.size(); ++i) {
         std::string out;
@@ -197,6 +205,11 @@ int main(int argc, char** argv) {
         if (res != "pass") std::ofstream(dir + "/" + std::to_string(i + 1) + ".log") << tests[i].second << "\n" << out;
         if (rc) {
             std::printf("%s does not answer after test %zu\n", argv[1], i + 1);
+            break;
+        }
+        if (limit > 0 && now.temp >= limit) {
+            std::printf("GPU at %ld C after test %zu, MAX_GPU_TEMP %ld: stopped\n", now.temp, i + 1, limit);
+            rc = 3;
             break;
         }
     }

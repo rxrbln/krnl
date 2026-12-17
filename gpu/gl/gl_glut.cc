@@ -63,6 +63,7 @@ int glutCreateWindow(const char* /*title*/) {
         // Without a profile bit the attribute defaults to core (GLX_ARB_create_context_profile)
         glContextAttribs(g_glut.major, g_glut.minor, (g_glut.profile & GLUT_COMPATIBILITY_PROFILE) == 0,
                          (g_glut.flags & GLUT_FORWARD_COMPATIBLE) != 0);
+        glContextDebug((g_glut.flags & GLUT_DEBUG) != 0);
         if (!glCreateWindowContext(dbl, g_glut.req_w, g_glut.req_h)) {
             glut_error("Unable to create OpenGL %d.%d context", g_glut.major, g_glut.minor);
             return 0;

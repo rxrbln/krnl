@@ -13,7 +13,7 @@ namespace power {
 
 namespace {
 
-constexpr uint32_t kMperf = 0xE7, kAperf = 0xE8, kEnergyBias = 0x1B0;
+constexpr uint32_t kTsc = 0x10, kMperf = 0xE7, kAperf = 0xE8, kEnergyBias = 0x1B0;
 constexpr uint32_t kHwpEnable = 0x770, kHwpCaps = 0x771, kHwpRequest = 0x774;
 constexpr uint32_t kCppcCaps = 0xC00102B0, kCppcEnable = 0xC00102B1, kCppcRequest = 0xC00102B3;
 
@@ -93,5 +93,7 @@ bool CpuPerf::set(uint32_t cpu, uint8_t preference) const {
 bool CpuPerf::counters(uint32_t cpu, uint64_t& actual, uint64_t& base) const {
     return has_counters_ && read(cpu, kAperf, actual) && read(cpu, kMperf, base);
 }
+
+bool CpuPerf::ticks(uint32_t cpu, uint64_t& tsc) const { return read(cpu, kTsc, tsc); }
 
 } // namespace power

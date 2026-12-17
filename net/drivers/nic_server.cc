@@ -177,7 +177,7 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             int32_t rc = abi::kErrInval;
             if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 1514) {
-                if (nic->tx_frame_direct &&
+                if (nic->tx_frame_direct && shm_cache.map(ring, msg.shm_id) && // what it pins ends with the mapping
                     nic->tx_frame_direct(nic, ring, msg.shm_id, msg.shm_offset, msg.len)) {
                     rc = static_cast<int32_t>(msg.len);
                 } else {

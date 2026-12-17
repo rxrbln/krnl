@@ -43,6 +43,12 @@ struct GttRange {
     uint64_t at, end;
 };
 
+// Pages of a shared buffer: pool offset, behind the pool
+struct SysMap {
+    uint64_t off, size;
+    uint8_t* cpu;
+};
+
 struct Device;
 struct Render;
 
@@ -74,6 +80,13 @@ struct Engine {
     uint32_t work = 0;            // GpuWork::count
 };
 
+// A register that shows X tiles at a pool offset as linear rows in the aperture
+struct Fence {
+    uint64_t off = 0, bytes = 0; // no bytes: free
+    uint32_t pitch = 0;
+    uint64_t last_use = 0;
+};
+
 struct Power {
     uint32_t rp0 = 0, rpn = 0;            // fastest and slowest clock in steps of 50 MHz
     uint32_t clock = 0;                   // as requested
@@ -91,9 +104,14 @@ struct Display {
     uint32_t cursor = 0;                  // pool offset of the cursor image
     uint32_t hot_x = 0, hot_y = 0;
     bool     cursor_on = false;
+    uint32_t stride = 0;                  // of the surface on the screen
+    bool     tiled = false;               // it has X tiles
     bool     self_refresh = false;        // the LP watermarks are on
     bool     underrun = false;            // the FIFO ran empty since then
+    bool     crc = false;                 // checksums of frames are on
 };
+
+struct Crc { uint32_t frame, sum[3]; };  // Sandy Bridge has a sum for each colour
 
 struct Device : FbDev, intel::Io {
     const Chip* chip = nullptr;
@@ -105,6 +123,7 @@ struct Device : FbDev, intel::Io {
     volatile uint8_t* aperture = nullptr; // CPU view of `pool`
     uint64_t stolen = 0, stolen_size = 0; // memory the firmware set aside
     gpu::RangeHeap gtt_heap;              // addresses behind the aperture
+    gpu::Vec<SysMap> sys_maps;            // ascending offsets
     Engine* bcs = nullptr;
     Engine* rcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
@@ -113,6 +132,11 @@ struct Device : FbDev, intel::Io {
     uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
+    bool overlap_x = false;               // also within X tiles
+    bool tiles_x = false;                 // blitter and fences agree about X tiles
+    gpu::Vec<Fence> fences;
+    uint64_t fence_use = 0;
+    void (*pipe_vram_free)(FbDev*, uint64_t, uint64_t) = nullptr; // the render code's part of hw_vram_free
     bool blt_tiled = false;               // its copies from and to Y tiles passed their self-test
     mutable uint32_t fifo_free = 0;       // GT register writes until the queue has to be looked at again
     char info[256]{};
@@ -155,6 +179,8 @@ void rc6_enable(Device& d, bool on);
 void clock_floor(Device& d, bool on);
 void watermarks(Device& d, bool on);
 bool underrun_seen(Device& d);
+bool crc_set(Device& d, uint32_t source);
+bool crc_read(const Device& d, Crc& c);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
 
@@ -164,6 +190,8 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
 void cache_flush(const uint8_t* p, size_t n);
 bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache = Cache::kLlc);
 void sysmem_free(Device& d, Mem& m);
+void sys_hooks(Device& d);
+const SysMap* sys_map_at(const Device& d, uint64_t off);
 
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = false;
@@ -175,8 +203,15 @@ inline uint32_t verx10(const Device& d) { return d.chip->verx10; }
 inline FbDev& fbdev(Device& d) { return d; }
 inline const FbDev& fbdev(const Device& d) { return d; }
 inline uint64_t pool_gtt(const Device& d) { return d.pool; }
-inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) { return off <= d.vram_bytes && bytes <= d.vram_bytes - off; }
-inline volatile uint8_t* pool_cpu(const Device& d, uint64_t off) { return d.aperture + off; }
+inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) {
+    if (off <= d.vram_bytes) return bytes <= d.vram_bytes - off;
+    const SysMap* m = sys_map_at(d, off);
+    return m && bytes <= m->size - (off - m->off);
+}
+inline volatile uint8_t* pool_cpu(const Device& d, uint64_t off) {
+    const SysMap* m = off < d.vram_bytes ? nullptr : sys_map_at(d, off);
+    return m ? m->cpu + (off - m->off) : d.aperture + off;
+}
 inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {nullptr, d.pool + off, bytes, 0, true}; }
 inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.pooled ? d.aperture + (m.gtt - d.pool) : m.cpu; }
 // The driver's own memory is for data the CPU writes; what only the engines use comes from the pool.
@@ -225,12 +260,24 @@ bool rcs_park(Device& d); // before the GT may sleep; false: it must not
 
 // blt.cc
 bool blt_init(Device& d);
+bool color_2d_hook(FbDev* self, const ColorOp& op);
+
+// tiles.cc
+inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
+uint32_t fence_count(const Device& d);
+void fences_clear(Device& d);
+void fences_drop(Device& d, uint64_t off, uint64_t bytes);
+bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch); // until others need its register
+void color_hooks(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+void tiling_log(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);
 bool display_init(Device& d);
+bool show_untiled(Device& d); // shows tiles as if they were rows, to test the checksums
+bool color_show_hook(FbDev* self, const ColorSurf& s, bool vsync);
 
 } // namespace fb::gen6

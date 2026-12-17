@@ -10,7 +10,7 @@ namespace glint {
 namespace sl = gpu::shader::glsl;
 using gpu::Vec;
 
-bool ubo_ok() { return ctx().glsl != nullptr; }
+bool ubo_ok() { return has_glsl(ctx()); }
 
 // Bytes of the bound range inside the buffer's current size
 size_t ubo_range(const GlUboBinding& b) {
@@ -28,7 +28,12 @@ void ubo_buffer_deleted(uint32_t id) {
 }
 
 bool ubo_is_bound(uint32_t id) {
-    for (const GlUboBinding& b : ctx().ubo.bind)
+    const GlContext& g = ctx();
+    for (const GlUboBinding& b : g.ubo.bind)
+        if (b.buf == id) return true;
+    for (const GlUboBinding& b : g.storage.ssbo)
+        if (b.buf == id) return true;
+    for (const GlUboBinding& b : g.storage.counter)
         if (b.buf == id) return true;
     return false;
 }
@@ -62,16 +67,17 @@ bool ubo_get_integer(GLenum pname, const sl::Options& o, GLint& v) {
     }
 }
 
-void ubo_bind(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
-    GlContext& g = ctx();
-    if (index >= kMaxUboBindings) return set_err(GL_INVALID_VALUE);
+void ubo_bind(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
+    BufSlots s;
+    if (!buf_slots(target, s)) return set_err(GL_INVALID_ENUM);
+    if (index >= s.n) return set_err(GL_INVALID_VALUE);
     if (buffer) {
         const ErrScope err;
-        glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+        glBindBuffer(target, buffer);
         if (!err.ok()) return;
-        g.ubo.bind[index] = {buffer, static_cast<size_t>(offset), static_cast<size_t>(size)};
+        s.bind[index] = {buffer, static_cast<size_t>(offset), static_cast<size_t>(size)};
     } else {
-        g.ubo.bind[index] = {}, g.ubo.bound = 0u;
+        s.bind[index] = {}, *buf_binding(ctx(), target) = 0u;
     }
 }
 
@@ -164,7 +170,7 @@ void glGetActiveUniformsiv(GLuint program, GLsizei count, const GLuint* indices,
         if (indices[i] >= p->active_uniforms) return set_err(GL_INVALID_VALUE);
     for (GLsizei i = 0; i < count; ++i) {
         const sl::Uniform& u = p->uniforms[indices[i]];
-        const bool blk = u.block != sl::kNoSlot;
+        const bool blk = u.block != sl::kNoSlot, mem = blk || u.counter != sl::kNoSlot;
         const char* nm;
         GLint v = 0;
         switch (pname) {
@@ -172,10 +178,14 @@ void glGetActiveUniformsiv(GLuint program, GLsizei count, const GLuint* indices,
         case GL_UNIFORM_SIZE: v = static_cast<GLint>(u.array); break;
         case GL_UNIFORM_NAME_LENGTH: v = static_cast<GLint>(uniform_name(*p, u, nm) + (u.is_array ? 4u : 1u)); break;
         case GL_UNIFORM_BLOCK_INDEX: v = blk ? static_cast<GLint>(u.block) : -1; break;
-        case GL_UNIFORM_OFFSET: v = blk ? static_cast<GLint>(u.block_offset) : -1; break;
-        case GL_UNIFORM_ARRAY_STRIDE: v = blk ? static_cast<GLint>(u.array_stride) : -1; break;
-        case GL_UNIFORM_MATRIX_STRIDE: v = blk ? static_cast<GLint>(u.matrix_stride) : -1; break;
+        case GL_UNIFORM_OFFSET: v = mem ? static_cast<GLint>(u.block_offset) : -1; break;
+        case GL_UNIFORM_ARRAY_STRIDE: v = mem ? static_cast<GLint>(u.array_stride) : -1; break;
+        case GL_UNIFORM_MATRIX_STRIDE: v = mem ? static_cast<GLint>(u.matrix_stride) : -1; break;
         case GL_UNIFORM_IS_ROW_MAJOR: v = u.row_major; break;
+        case GL_UNIFORM_ATOMIC_COUNTER_BUFFER_INDEX:
+            if (!counters_ok()) return set_err(GL_INVALID_ENUM);
+            v = u.counter != sl::kNoSlot ? static_cast<GLint>(u.counter) : -1;
+            break;
         default: return set_err(GL_INVALID_ENUM);
         }
         params[i] = v;
@@ -224,8 +234,16 @@ void glGetActiveUniformBlockiv(GLuint program, GLuint index, GLenum pname, GLint
     }
     case GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS: *params = static_cast<GLint>(block_uniforms(*p, block_head(*p, index), nullptr)); break;
     case GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: block_uniforms(*p, block_head(*p, index), params); break;
-    case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: *params = b.stages & 1u; break;
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: *params = !p->compute && (b.stages & 1u); break;
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER:
+        if (!compute_ok()) return set_err(GL_INVALID_ENUM);
+        *params = p->compute;
+        break;
     case GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER: *params = b.stages >> 2 & 1u; break;
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER: case GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_EVALUATION_SHADER:
+        if (!tess_ok()) return set_err(GL_INVALID_ENUM);
+        *params = b.stages >> (pname == GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER ? 3 : 4) & 1u;
+        break;
     case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: *params = b.stages >> 1 & 1u; break;
     default: set_err(GL_INVALID_ENUM); break;
     }

@@ -90,13 +90,14 @@ private:
     size_t cap_ = 0;
 };
 
-// Persistent SHM mappings at kernel-chosen VAs, looked up by id.
+// Persistent SHM mappings at kernel-chosen VAs, looked up by id. Those whose creator has ended or dropped the object
+// go away as others come.
 class ShmVaMap {
 public:
     struct Mapping {
         uintptr_t va;
         uint32_t bytes; // requested mapping length, 0 = whole object
-        uint32_t owner; // caller-defined tag, e.g. the client pid
+        uint32_t owner; // caller-defined tag, e.g. the client pid: the caller unmaps it; 0 = none
         uint64_t size;  // mapped length, at most the object's
     };
 
@@ -116,6 +117,7 @@ public:
             if (e->bytes == 0 || (len != 0 && len <= e->bytes)) return reinterpret_cast<char*>(e->va);
             if (!unmap(ring, id)) return nullptr;
         }
+        drop_given_up(ring);
         uint64_t size = 0;
         const uintptr_t va = shm_map(ring, id, len, flags, &size);
         if (va == 0) return nullptr;
@@ -137,7 +139,18 @@ public:
     }
 
 private:
+    // A few in turn for each new one: cheap, and more than can come
+    void drop_given_up(abi::IoRing& ring) {
+        for (size_t n = m_.size() < 8u ? m_.size() : 8u; n > 0; --n) {
+            if (look_ >= m_.size()) look_ = 0;
+            const uint32_t id = m_[look_].id;
+            if (m_[look_].val.owner == 0 && shm_unmap(ring, id, abi::kShmGivenUp) == 0) m_.erase(id);
+            else ++look_;
+        }
+    }
+
     IdMap<Mapping> m_;
+    size_t look_ = 0;
 };
 
 // One live client mapping at a kernel-chosen VA, replaced when another id is requested.

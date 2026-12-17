@@ -28,7 +28,7 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
 - **Register access should go through the driver/HAL MMIO accessors**, which own any swapping for the platform; drivers should not dereference raw register pointers. A device with a hardware byte-swap mode (aperture or surface swapping) should have it configured explicitly by its driver and documented, not left at a default that happens to match one CPU.
 - **Pixel and vertex formats should state whether they are defined per byte in memory or as a packed native integer**, and conversions (GL/VK client data, pipe formats, scanout) should follow that definition on both byte orders.
 - **Process-local data and IPC between tasks on the same machine use native order**; anything that leaves the machine or persists should have a fixed order.
-- **Verification**: all eight architectures should build with zero warnings; host tests and tools should avoid byte-order assumptions so they can also run on a big-endian host or emulator.
+- **Verification**: all eight architectures should build with zero warnings, checked in turn and not for each change (see Git Workflow); host tests and tools should avoid byte-order assumptions so they can also run on a big-endian host or emulator.
 
 ## Declarations & Formatting
 - **Group consecutive identical-type variable initializations on one line** when clear and readable (scalar types; avoid mixing pointer declarators like `T* a, b;` where `*` binds to the declarator):
@@ -58,9 +58,11 @@ Project goal, decided by the maintainer on 2026-12-17. The plan and its steps ar
 - **Long-term target is zero copy**: the GPU reads and writes the pages of the program through its own page tables (GTT, GART, PPGTT, channel VM), or DMAs straight from and to them. New interfaces should not stand in the way of that: pass handles, offsets and fences, not data.
 - **Safety comes first**: pages stay held until the fence of their last use has passed, also when the program ends or the GPU is reset. What gpu-srv checks, it copies before checking; commands, descriptors and shaders never come from memory that the program can still write.
 - **Measure**: changes of upload, streaming and read paths are checked with `glbench`.
+- **Fastest native layout and features by default** (maintainer, 2026-12-17): drivers use the hardware's native tiling (macro/2D tiling, block-linear, X/Y/Tile4) for textures, render targets and depth buffers, and the fastest formats and features the hardware has (compression such as CMASK/HiZ, native formats over converted ones) throughout the stack. Linear layouts and simpler paths stay as fallbacks for cases the hardware cannot do, or as a debug switch to compare, never as the default.
 
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.
 - **Verify, merge to `main`, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, merge into `main` once verified, and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.
 - **Run only tests that cover the change**: Compute is scarce and shared by all agents. Run the affected test on one architecture, others only for code that depends on them, and never repeat a passed run on the same code. The whole suite is for large changes to the kernel, libc or HAL.
+- **Two architectures at most for GPU work**: Build and test changes for modern, current and last generation GPUs on `x86_64` and at most one other architecture. Take a different RISC in turn (`ppc64`, `riscv64`, `aarch64`, then the others), so that all get covered over time. Do not build or test all of them for each change.
 - **No whole suite for minor merges without conflicts**: When `main` moved after the branch was tested, rebase or merge, build, and merge into `main`. Repeat tests only after conflicts or when both sides changed the same code, and then only those that cover it.

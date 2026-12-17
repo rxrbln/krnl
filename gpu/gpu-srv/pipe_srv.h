@@ -9,7 +9,7 @@
 
 namespace gpusrv {
 
-// A GEM object as the pipeline sees it. cpu is always valid; vram only when in_vram.
+// A GEM object as the pipeline sees it. cpu is null for a tiled one (color_view.h) and else always valid; vram only when in_vram.
 struct BoView {
     uint8_t* cpu = nullptr;
     uint64_t vram = 0;
@@ -19,10 +19,18 @@ struct BoView {
     uint8_t tex_fmt = 0;
     abi::Fmt2d fmt = abi::Fmt2d::kNative; // format as a 2D surface; kNative: not one
     gpu::pipe::Texture tex; // typed textures (fmt != kNone)
+    fb::ColorSurf color;    // plain colour buffers in the driver's layout
+    bool tiled() const { return color.tiling != 0; }
+};
+
+// An open of /dev/dri/card0, the fid gpu-srv answered its kOpen with: objects belong to it, not to a process
+struct FileId {
+    uint32_t fid = 0;
+    bool operator==(const FileId&) const = default;
 };
 
 // Implemented by the server core (BO table owner).
-bool bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out);
+bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out);
 
 // Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
 // and per draw for shaders a linear-layout driver rejects (Mem relative to base = mapped VRAM).
@@ -51,8 +59,10 @@ struct PipeClient;
 uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc = nullptr);
 // The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.
 bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = nullptr);
-// Reads such a BO through the driver, one word per texel
-bool bo_read_zs(fb::FbDev* dev, const BoView& v, const gpu::pipe::Rect& r, uint32_t* out);
+// Such a depth BO or a texture in the driver's layout: only the driver can reach the texels
+bool bo_driver_layout(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = nullptr);
+// Reads a level (first layer) of such a BO through the driver, texels of up to 4 bytes as one word each
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const gpu::pipe::Rect& r, uint32_t* out, uint32_t level = 0);
 
 PipeClient* pipe_client_create(Losses* losses = nullptr); // losses: the client's, they outlive it
 // From now on the client gets PipeLevel::kFixed if that is what the hardware has (abi::kPipeCapsFixed); whether it does
@@ -71,12 +81,12 @@ constexpr bool is_pipe_op(abi::GpuCmdOp op) {
     return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetStorageTexelBuffer;
 }
 
-// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work of the
-// server is taken off *slice; when that runs out in a draw it returns kPipeMore and pipe_resume() goes on with it.
+// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work and
+// texel copies of the server are taken off *slice; when it runs out it returns kPipeMore and pipe_resume() goes on.
 constexpr int32_t kPipeMore = 1;
-int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& slice);
+int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& slice);
 // payload: the data of an upload_head() command, nullptr when it follows its head in cmd.
-int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
+int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
                   const uint8_t* payload = nullptr);
 // Words before the data of a command whose data is only copied to a BO, never interpreted; 0: any other command
 uint32_t upload_head(abi::GpuCmdOp op);

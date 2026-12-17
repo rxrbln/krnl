@@ -113,6 +113,7 @@ bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, Sha
     if (both) c.mask = da.mask;
     if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
     if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
+    if (kind == ShadowKind::kStencil) stencil_wrote(d, dst.mem);
     c.r = {x.at(), y.at(), x.size(), y.size()};
     const bool full = !both && c.r.w == dst.width && c.r.h == dst.height;
     if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
@@ -156,6 +157,7 @@ bool aspect_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src,
     if (both) c.mask = da.mask;
     if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
     if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
+    if (kind == ShadowKind::kStencil) stencil_wrote(d, dst.mem);
     const bool full = !both && dr.w == dst.width && dr.h == dst.height;
     if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
     c.r = dr, c.scaled = true;
@@ -164,10 +166,21 @@ bool aspect_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src,
     return rect_copy_zs(d, c);
 }
 
+// Blits within one image are defined where source and destination are apart.
+bool apart(const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    if (!same_image(dst, src)) return true;
+    auto clear = [&](uint32_t i) {
+        const int32_t d0 = b.dst[i] < b.dst[i + 2] ? b.dst[i] : b.dst[i + 2], d1 = b.dst[i] < b.dst[i + 2] ? b.dst[i + 2] : b.dst[i];
+        const int32_t s0 = b.src[i] < b.src[i + 2] ? b.src[i] : b.src[i + 2], s1 = b.src[i] < b.src[i + 2] ? b.src[i + 2] : b.src[i];
+        return d1 <= s0 || s1 <= d0;
+    };
+    return is_native(dst) && (clear(0) || clear(1)); // linear ones share a shadow
+}
+
 // Depth or stencil between surfaces of other sizes or depth formats. The linear filter reduces depth alone.
 bool zs_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     const bool depth = b.mask & abi::kPipeBlitDepth, stencil = b.mask & abi::kPipeBlitStencil;
-    if ((stencil && (b.filter != abi::PipeFilter::kNearest || !has_stencil(src) || !has_stencil(dst))) || dst.mem.vram == src.mem.vram) return false;
+    if ((stencil && (b.filter != abi::PipeFilter::kNearest || !has_stencil(src) || !has_stencil(dst))) || !apart(dst, src, b)) return false;
     const P::BlitSpan x = P::blit_span(b, 0, dst.width, src.width), y = P::blit_span(b, 1, dst.height, src.height);
     if (x.empty() || y.empty()) return true;
     const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
@@ -185,6 +198,11 @@ uint64_t ms_tex_size(const Device& d, const P::Texture& t) {
         return 0; // the surface state counts slices
     // Copies see the texels of all samples as one surface. The sampler and targets take formats of 64 bits (isl_format.c).
     if (hw.ms_blocks && (P::fmt_info(t.fmt).bytes > 8 || t.width * 2 > hw.max_dim || t.height * 2 + 4 > hw.max_dim)) return 0;
+    const uint64_t end = ms_plane_bytes(d, t), hiz = color || hw.zs_combined || !end ? 0 : hiz_size(d, t);
+    return hiz ? hiz_start(end) + hiz : end;
+}
+
+uint64_t ms_plane_bytes(const Device& d, const P::Texture& t) {
     return texture_bytes(d, t.fmt, t.width, t.height, t.depth, t.samples);
 }
 
@@ -201,6 +219,36 @@ bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     out.pitch = m.pitch, out.qpitch = m.rows, out.samples = t.samples, out.interleaved = !color, out.tiled_y = true;
     out.mip_rows = !color;
     return true;
+}
+
+uint64_t ms_r8_bytes(const Device& d, const P::Texture& t) {
+    return image(d, t.width, t.height, t.samples, ShadowKind::kDepth, 1).bytes(layer_count(t));
+}
+
+bool ms_r8_surface(const Device& d, const P::Texture& t, uint64_t gtt, HwSurf& out) {
+    const MsImage m = image(d, t.width, t.height, t.samples, ShadowKind::kDepth, 1);
+    out.addr = gtt, out.bytes = m.bytes(layer_count(t)), out.format = fmt_uint_alias(1), out.pitch = m.pitch, out.qpitch = m.rows;
+    out.samples = t.samples, out.interleaved = out.tiled_y = out.mip_rows = true;
+    return true;
+}
+
+bool ms_r8_copy(Device& d, const P::Texture& t, uint64_t gtt) {
+    P::Surface z;
+    z.mem = t.mem, z.fmt = t.fmt, z.width = t.width, z.height = t.height, z.samples = t.samples, z.depth = t.depth, z.layers = 1;
+    uint32_t l[2];
+    zs_log2(t.samples, l);
+    gpu::Vec<CopyRect> list;
+    for (z.layer = 0; z.layer < layer_count(t); ++z.layer) {
+        CopyRect c;
+        if (!ms_target(d, z, ShadowKind::kStencil, c.src) || !ms_r8_surface(d, t, gtt, c.dst)) return false;
+        texels(d, c.src, l), c.src.format = fmt_uint_alias(1), c.src.integer = true;
+        const uint32_t row = z.layer * c.dst.qpitch, above = row / 32 * 32; // whole tiles
+        c.w = c.src.width, c.h = c.src.height, c.dy = row - above;
+        c.dst.addr += uint64_t{above} * c.dst.pitch, c.dst.width = c.w, c.dst.height = c.dy + c.h, c.dst.integer = true;
+        c.dst.samples = 1, c.dst.qpitch = 0, c.dst.bytes = 0, c.dst.interleaved = c.dst.mip_rows = false;
+        if (!list.push(c)) return false;
+    }
+    return rect_copies(d, list.data(), static_cast<uint32_t>(list.size()));
 }
 
 bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& out) {
@@ -236,12 +284,17 @@ bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const 
     const bool ms = dst.samples > 1 || src.samples > 1;
     if (!ms && zs && (!P::unscaled(b) || dst.fmt != src.fmt)) return zs_blit_scaled(d, dst, src, b);
     if (!P::unscaled(b)) return false;
-    if (!ms && (!zs || dst.mem.vram == src.mem.vram ||
-                zs == (abi::kPipeBlitDepth | (has_stencil(dst) ? abi::kPipeBlitStencil : 0u))))
-        return false;
+    const bool native = is_native(dst) || is_native(src), all = zs == (abi::kPipeBlitDepth | (has_stencil(dst) ? abi::kPipeBlitStencil : 0u));
+    if (!ms && (!zs || (!native && (same_image(dst, src) || all)))) return false;
     const Axis x(b.dst[0], b.dst[2], b.src[0], b.src[2], b.clip.x, b.clip.w, dst.width, src.width);
     const Axis y(b.dst[1], b.dst[3], b.src[1], b.src[3], b.clip.y, b.clip.h, dst.height, src.height);
     if (x.empty() || y.empty()) return true;
+    if (!ms && same_image(dst, src)) {
+        if (x.scale > 0 && y.scale > 0)
+            return native_move(d, dst, {x.at(), y.at(), x.size(), y.size()}, src, {x.src(), y.src(), x.size(), y.size()},
+                               all ? 0 : zs == abi::kPipeBlitDepth ? abi::kPipeCopyDepth : abi::kPipeCopyStencil);
+        if (!apart(dst, src, b)) return false;
+    }
     if (zs)
         return (!(zs & abi::kPipeBlitDepth) || zs_aspect_blit(d, dst, src, ShadowKind::kDepth, x, y)) &&
                (!(zs & abi::kPipeBlitStencil) || zs_aspect_blit(d, dst, src, ShadowKind::kStencil, x, y));
@@ -250,8 +303,8 @@ bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const 
     const bool mx = x.scale < 0, my = y.scale < 0, integer = P::fmt_is_integer(src.fmt);
     if (integer != P::fmt_is_integer(dst.fmt)) return false;
     HwSurf to, from;
-    if (!color_target(d, dst, false, to)) return false;
-    if (src.samples > 1 ? !ms_target(d, src, ShadowKind::kColor, from) : !color_source(d, src, from)) return false;
+    if (!draw_target(d, dst, false, to)) return false;
+    if (src.samples > 1 ? !ms_target(d, src, ShadowKind::kColor, from) : !read_source(d, src, from)) return false;
     if (dst.samples == 1 && !integer) {
         if (!rect_resolve(d, to, dr, from, src.samples, sr, mx, my)) return false;
         shadows_gpu_wrote(d, dst.mem);

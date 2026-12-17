@@ -90,7 +90,10 @@ const char* Isel::plan_constants() {
     for (const S::Inst& in : m.code) driver |= in.op == S::Op::kInterpO;
     Vec<PushRef> cand;
     if (driver) cand.push({kDriverCb, 0});
-    for (const S::Image& i : m.images) cand.push({kDriverCb, 1u + i.unit});
+    for (const S::Image& i : m.images) {
+        cand.push({kDriverCb, 1u + i.unit});
+        if (const ImageAccess a = image_access(i.unit); a.tiled && a.bytes) cand.push({kDriverCb, kImagePlace + i.unit});
+    }
     uint32_t sizes = 0;
     for (const S::StorageBuf& b : m.sbufs) sizes |= g.verx10 < 70 ? 1u << b.binding / 4 : 0;
     for (uint32_t k = 0; k < kMaxBufs / 4; ++k)
@@ -353,6 +356,8 @@ const char* Isel::prologue() {
     }
 
     if (m.stage == S::Stage::kGeometry) return gs_prologue();
+    if (m.stage == S::Stage::kTessCtrl) return hs_prologue();
+    if (m.stage == S::Stage::kTessEval) return ds_prologue();
     if (m.stage == S::Stage::kCompute) return cs_prologue();
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, sample positions, coverage masks,
@@ -369,7 +374,7 @@ const char* Isel::prologue() {
             fragcoord = true;
             continue;
         }
-        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) continue;
+        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport || io.sem == S::Sem::kHelper) continue;
         if (io.sem == S::Sem::kSampleId || io.sem == S::Sem::kSamplePos || io.sem == S::Sem::kSampleMask) {
             sample_input = true;
             p.pos_offset |= io.sem == S::Sem::kSamplePos, p.sample_mask_in |= io.sem == S::Sem::kSampleMask;
@@ -380,8 +385,8 @@ const char* Isel::prologue() {
         p.fs_inputs.push({io.sem, io.index, flat});
         p.prim_id |= io.sem == S::Sem::kPrimitiveId;
         if (!flat) mode[i] = bary_mode(io), p.bary_mask |= 1u << mode[i];
-        // Gfx6 has no centroid values for unlit pixels, which the derivatives of the others need (elk_private.h)
-        if (!flat && io.centroid && g.verx10 < 70) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
+        // no centroid values for unlit pixels, which the derivatives of the others need (PRM, Barycentric Interpolation Mode)
+        if (!flat && io.centroid && g.verx10 < 80) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
     }
     for (const S::Inst& x : m.code) {
         if (!S::is_interp(x.op) || mode[x.src[0].index] == ~0u) continue;
@@ -410,7 +415,14 @@ const char* Isel::prologue() {
     bool loops = false;
     for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
     halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
-    if (p.kills || unlit) {
+    for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
+    for (const S::Image& i : m.images) live |= i.writes;
+    if (live && g.verx10 < 70) return "stores of fragment shaders on this hardware generation";
+    p.stores = live;
+    bool late = live || p.kills; // what makes a difference between early tests and others
+    for (const S::Io& o : m.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
+    p.early_tests = late && m.early_depth;
+    if (p.kills || unlit || live) {
         // a flag tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
         f.r = flag(live_flag);
@@ -472,6 +484,16 @@ const char* Isel::prologue() {
             emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(layer ? 16 : 27, Type::kUD));
             emit(Op::kAnd, l, l, imm(layer ? 0x7ff : 0xf, Type::kUD));
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
+            continue;
+        }
+        if (io.sem == S::Sem::kHelper) { // not in the mask of lit pixels or samples in g1.7 (low word)
+            if (!used[i]) continue;
+            const Opnd r = vtmp(Type::kUD);
+            once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
+            emit(Op::kMov, r, imm(~0u, Type::kUD));
+            VInst& lit = emit(Op::kMov, r, imm(0, Type::kUD));
+            lit.i.pred = kPredNormal, lit.partial = true;
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = r;
             continue;
         }
         if (io.sem == S::Sem::kSampleId) {
@@ -564,6 +586,7 @@ const char* Isel::vs_vec4_prologue() {
     if (!slots) slots = 1; // a read length of 0 locks up the hardware
     p.urb_read_regs = (slots + 1) / 2;
     payload_end = base + slots < kFirstGrf ? kFirstGrf : base + slots;
+    live_vec4(false);
     return p.vs_attrs.failed() ? "out of memory" : nullptr;
 }
 
@@ -1140,7 +1163,7 @@ void Isel::rt_writes() {
     for (uint32_t i = 0; i < no; ++i) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = i;
-        else if (io.sem == S::Sem::kDepth) depth_out = i;
+        else if (io.sem == S::Sem::kDepth) depth_out = m.early_depth ? kNone : i; // without effect after the test
         else if (io.sem == S::Sem::kColor1) src1 = i;
         else if (io.sem == S::Sem::kSampleMask && g.verx10 == 120) omask = i;
         else return fail("unsupported fragment output");
@@ -1195,11 +1218,13 @@ void Isel::rt_writes() {
 }
 
 const char* Isel::epilogue() {
-    if (m.stage == S::Stage::kVertex) {
+    if (m.stage == S::Stage::kVertex || m.stage == S::Stage::kTessEval) {
         plan_vue();
         if (err) return err;
         if (g.vec4_dispatch) vue_write_vec4(0, nullptr, true);
-        else vue_write(phys(1, Type::kUD), 0, nullptr, true);
+        else vue_write(phys(m.stage == S::Stage::kVertex ? 1 : 4, Type::kUD), 0, nullptr, true);
+    } else if (m.stage == S::Stage::kTessCtrl) {
+        hs_end();
     } else if (m.stage == S::Stage::kGeometry) {
         gs_end();
     } else if (m.stage == S::Stage::kCompute) {

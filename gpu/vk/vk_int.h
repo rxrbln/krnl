@@ -42,6 +42,7 @@ template <class T> void destroy(const VkAllocationCallbacks* a, T* p) {
 // --- DRM transport (vk_drm.cc on krnl; host tests provide their own) ---
 struct Conn {
     uint32_t width = 0, height = 0, caps = 0, vram_bytes = 0;
+    uint64_t host_bytes = 256u << 20; // heap of the host-visible type
     char driver[16]{};
     abi::PipeCaps pipe{};
     uint32_t fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kCount)]{}; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps)
@@ -57,8 +58,57 @@ inline uint32_t storage_range(const abi::PipeCaps& c) {
 }
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
-bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp);    // true when resp.status == 0
-uint8_t* drm_shm(uint32_t& shm_id, size_t& bytes);            // window shared with gpu-srv; first 64 bytes for requests
+// Sleeping lock word: 0 free, 1 held, 2 held and waited for, the usr::Mutex protocol; the transport sleeps and wakes
+// (on krnl through usr::heap_ring(), in host tests without krnl futexes)
+void lock_wait(volatile uint32_t* w, uint32_t v); // returns after a wake or when *w != v, or for no reason
+void lock_wake(volatile uint32_t* w);
+struct Lock {
+    volatile uint32_t w = 0;
+    void lock() {
+        uint32_t e = 0;
+        if (__atomic_compare_exchange_n(&w, &e, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        while (__atomic_exchange_n(&w, 2u, __ATOMIC_ACQUIRE)) lock_wait(&w, 2);
+    }
+    void unlock() {
+        if (__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) == 2) lock_wake(&w);
+    }
+};
+class Guard {
+    Lock& l_;
+
+public:
+    explicit Guard(Lock& l) : l_(l) { l_.lock(); }
+    ~Guard() { l_.unlock(); }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+};
+inline constexpr size_t kWindowBytes = 64u * 1024u; // of a Window, transports provide this many
+// Transport side of Window: get returns the slot that owns the memory, nullptr without one
+void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes);
+void window_put(void* slot);
+struct DrmFile; // an open of the device: a gpu-srv client of its own; nullptr: the instance's
+bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* resp);
+DrmFile* drm_file_open(); // nullptr on failure
+void drm_file_close(DrmFile* f);
+// A window shared with gpu-srv for the calling thread while it lives; the first sizeof(DrmReq) bytes carry the
+// request, requests name it with cs_shm_id = id
+struct Window {
+    uint8_t* data = nullptr;
+    uint32_t id = 0;
+    size_t bytes = 0;
+    void* slot;
+    DrmFile* file;
+    explicit Window(DrmFile* f = nullptr) : slot(window_get(data, id, bytes)), file(f) {}
+    ~Window() { window_put(slot); }
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+    uint8_t* payload() const { return data + sizeof(abi::DrmReq); }
+    size_t payload_bytes() const { return bytes > sizeof(abi::DrmReq) ? bytes - sizeof(abi::DrmReq) : 0; }
+    bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, file, req, resp); } // true: status 0
+};
+bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp, DrmFile* f = nullptr); // without payload; true: status 0
+uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)
+void buf_unmap(uint32_t shm_id);
 
 // --- Formats ---
 enum : uint8_t { kAspColor = 1, kAspDepth = 2, kAspStencil = 4 };
@@ -85,8 +135,9 @@ struct Memory {
     VkDeviceSize size = 0;
     uint32_t type = 0;
     uint32_t gem = 0;         // linear GEM buffer, created on first buffer use
-    uint8_t* shadow = nullptr; // host-visible types: host copy, uploaded before use and refreshed after GPU writes
-    uint8_t* known = nullptr;  // what gem holds without the GPU writes not read back yet: tells who changed a byte
+    uint32_t shm_id = 0;       // host-visible types: the GPU uses the pages at host itself, or else
+    uint8_t* host = nullptr;   // host is a copy, uploaded before use and refreshed after GPU writes
+    uint8_t* known = nullptr;  // only with a copy: what gem holds without the GPU writes not read back yet, tells who changed a byte
     bool mapped = false, host_dirty = false;
     uint64_t upload_epoch = 0;
     uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0; // range written by the GPU and not read back yet
@@ -207,7 +258,8 @@ struct StageProgram {
 struct Pipeline {
     VkPipelineBindPoint bind = VK_PIPELINE_BIND_POINT_GRAPHICS;
     PipelineLayout* layout = nullptr;
-    StageProgram vs, gs, fs, cs;
+    StageProgram vs, tcs, tes, gs, fs, cs;
+    uint32_t patch_vertices = 3;
     // fixed state; dynamic state bits select the command buffer values instead
     uint32_t dynamic = 0; // 1 << VkDynamicState
     abi::PipePrim prim = abi::PipePrim::kTriangles;
@@ -248,9 +300,11 @@ struct Event {
 struct QueryPool {
     VkQueryType type = VK_QUERY_TYPE_OCCLUSION;
     uint32_t count = 0;
-    Vec<uint64_t> value;
-    Vec<uint8_t> avail; // QueryState
-    Vec<uint32_t> ids;  // pipe query id per query (0: not created yet)
+    uint32_t stats = 0;    // VkQueryPipelineStatisticFlags of a statistics pool
+    uint32_t nvals = 1;    // values per query: one per statistic
+    Vec<uint64_t> value;   // nvals per query
+    Vec<uint8_t> avail;    // QueryState per query
+    Vec<uint32_t> ids;     // pipe query id per value (0: not created yet)
 };
 enum QueryState : uint8_t { kUnavailable, kAvailable, kEnded }; // kEnded: the server has or gets the result
 
@@ -301,6 +355,7 @@ struct Swapchain {
 struct Display {
     VkDisplayModeParametersKHR mode{};
     bool queried = false;
+    Lock lock; // of the first query
 };
 
 // --- Command stream ---
@@ -367,6 +422,7 @@ struct VkDevice_T {
     bool has_alloc = false;
     bool ext_swapchain = false;
     VkPhysicalDeviceFeatures features{};
+    vki::DrmFile* file = nullptr;             // the device's own gpu-srv client: its objects and losses
     vki::Stream cs;
     uint64_t epoch = 1;                       // number of the batch being recorded
     uint64_t completed = 0;                   // last batch whose results reached the host
@@ -376,6 +432,7 @@ struct VkDevice_T {
     uint32_t scratch = 0;                     // GEM buffer for image to image copies
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
+    vki::Lock lock;                           // of everything here: entry points touching the device take it
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };
 
@@ -397,13 +454,14 @@ void cs_words(VkDevice_T& d, const uint32_t* w, size_t n);
 void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs, const void* data, size_t bytes);
 bool cs_flush(VkDevice_T& d);
 bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
-bool losses_read(Stream& s); // sets Stream::losses; false when the GPU executes nothing any more
+bool losses_read(VkDevice_T& d); // sets Stream::losses; false when the GPU executes nothing any more
 // After commands that began with `errors`; the device lives on when the server refused one
 inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
     return d.cs.lost ? VK_ERROR_DEVICE_LOST : d.cs.errors != errors ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 }
-uint32_t gem_create(abi::DrmReq& r);
+uint32_t gem_create(VkDevice_T& d, abi::DrmReq& r);
 void gem_close(VkDevice_T& d, uint32_t h);
+bool mem_host(VkDevice_T& d, Memory& m);   // host and what belongs to it; mem_release also after a failure
 bool mem_gem(VkDevice_T& d, Memory& m);    // ensures the GEM buffer exists and holds the host's data
 void mem_release(VkDevice_T& d, Memory& m);
 void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes);
@@ -431,6 +489,7 @@ const uint8_t* cache_find(const PipelineCache& c, const CacheKey& key, uint32_t&
 bool cache_add(PipelineCache& c, const CacheKey& key, const uint8_t* blob, uint32_t bytes);
 void shader_destroy(VkDevice_T& d, uint32_t id);
 bool image_alloc(VkDevice_T& d, Image& img);
+uint32_t image_use(VkImageUsageFlags usage); // abi::kTexUse* hint of the storage
 uint64_t image_size(const Image& img);
 uint64_t linear_level_offset(const Image& img, uint32_t level, uint32_t layer, VkDeviceSize& row_pitch,
                              VkDeviceSize& layer_pitch);
@@ -443,6 +502,8 @@ void batches_poll(VkDevice_T& d, bool wait);
 void batches_release(VkDevice_T& d);
 uint32_t query_id(); // a new pipe query id
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait);
+// Values of query k as vkGetQueryPoolResults writes them, then availability by flags; returns the bytes
+uint32_t query_bytes(const QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst);
 void query_pool_release(VkDevice_T& d, QueryPool& q);
 
 } // namespace vki

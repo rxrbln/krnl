@@ -32,12 +32,13 @@ struct Levels {
     uint32_t latency[4]; // of LP1 to LP4 in steps of 0.5 us
     uint32_t count;
     uint32_t entries;    // most for the plane
+    uint32_t cursor;     // and for the cursor
 };
 
 Levels levels(const Device& d) {
     const uint32_t lo = d.rd(reg::kMemLatency);
-    if (d.hsw()) return {{lo >> 4 & 0xff, lo >> 12 & 0xff, lo >> 20 & 0x1ff, d.rd(reg::kMemLatency + 4) & 0x1ff}, 4, 768};
-    Levels l{{lo >> 8 & 0x3f, lo >> 16 & 0x3f, 0, 0}, 2, 511}; // i915 leaves LP3 off, it can lose interrupts
+    if (d.hsw()) return {{lo >> 4 & 0xff, lo >> 12 & 0xff, lo >> 20 & 0x1ff, d.rd(reg::kMemLatency + 4) & 0x1ff}, 4, 768, 255};
+    Levels l{{lo >> 8 & 0x3f, lo >> 16 & 0x3f, 0, 0}, 2, 511, 63}; // i915 leaves LP3 off, it can lose interrupts
     for (uint32_t i = 0; i < l.count && (lo & 0x3f) < 12; ++i)
         if (l.latency[i] && l.latency[i] < 3) l.latency[i] = 3; // snb_wm_latency_quirk()
     return l;
@@ -53,6 +54,20 @@ void underruns_watch(Device& d) {
     d.wr(underrun_reg(d), bit);
     if (d.snb()) d.rmw(reg::kDeImr, bit, 0);
     d.disp.underrun = false;
+}
+
+// What decides about self refresh, as the registers have it
+void log_state(const Device& d) {
+    const uint32_t n = d.disp.pipe / reg::kPipeStride;
+    d.log("display: LP1 ", d.rd(reg::kWmLp1), " LP2 ", d.rd(reg::kWmLp1 + 4));
+    d.log("display: LP3 ", d.rd(reg::kWmLp1 + 8), " LP1 sprite ", d.rd(reg::kWmLpSprite));
+    d.log("display: WM0 ", d.rd(n == 0 ? reg::kWm0A : n == 1 ? reg::kWm0B : reg::kWm0C));
+    d.log("display: FBC ", d.rd(reg::kDpfcCtl), " arbiter ", d.rd(reg::kArbCtl));
+    if (!d.snb()) return;
+    d.log("display: planes A ", d.rd(reg::kDspCntr), " B ", d.rd(reg::kDspCntr + reg::kPipeStride));
+    d.log("display: chicken bits ", d.rd(reg::kDispChicken1), " ", d.rd(reg::kDispChicken2));
+    d.log("display: clock gates ", d.rd(reg::kDispClockGate));
+    d.log("display: memory self refresh ", d.rd(reg::kMemSelfRefresh), " latencies ", d.rd(reg::kMemLatency));
 }
 
 bool one_plain_pipe(const Device& d) {
@@ -87,8 +102,8 @@ void watermarks(Device& d, bool on) {
     uint32_t level[4]{}, n = 0;
     for (; n < l.count && l.latency[n]; ++n) {
         const uint32_t latency = l.latency[n] * 5, entries = plane_entries(t, latency), fbc = div_up(entries * 64, t.width * kCpp) + 2;
-        const uint32_t cursor = d.hsw() ? line_entries(t, kCursor, latency) : 0; // Sandy Bridge: off while a cursor is shown
-        if (entries > l.entries || cursor > 255) break;
+        const uint32_t cursor = line_entries(t, kCursor, latency);
+        if (entries > l.entries || cursor > l.cursor) break;
         level[n] = reg::kWmLpEnable | (d.hsw() ? 2 * (n + 1) : l.latency[n]) << 24 | (fbc > kMaxFbc ? 0 : fbc) << 20 | entries << 8 | cursor;
     }
     if (n < (d.snb() ? l.count : 1)) return d.log("display: no self refresh, latencies ", d.rd(reg::kMemLatency));
@@ -98,10 +113,15 @@ void watermarks(Device& d, bool on) {
         d.rmw(reg::kDispChicken1, 0, 3u << 21);
         d.rmw(reg::kDispChicken2, 0, 3u << 21);
         d.rmw(reg::kDispClockGate, 0, 1u << 5 | 1u << 7);
+        for (uint32_t at = reg::kDspCntr; at < reg::kDspCntr + 2 * reg::kPipeStride; at += reg::kPipeStride) {
+            if (d.rd(at) & reg::kNoTrickle) continue; // also needed in a plane that is off
+            d.rmw(at, 0, reg::kNoTrickle);
+            d.wr(at + reg::kPlaneSurf, d.rd(at + reg::kPlaneSurf));
+        }
     }
     for (uint32_t i = 0; i < kRegs; ++i) if (level[i]) d.wr(reg::kWmLp1 + 4 * i, level[i]);
     d.disp.self_refresh = true;
-    for (uint32_t i = 0; i < kRegs; ++i) if (level[i]) d.log("display: self refresh level ", level[i]);
+    log_state(d);
 }
 
 } // namespace fb::gen6

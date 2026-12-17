@@ -125,7 +125,8 @@ void Isel::fence() {
     bool shared = false;
     for (const S::Inst& x : m.code) shared |= x.op == S::Op::kLdS || x.op == S::Op::kStS || x.op == S::Op::kAtomS;
     const bool one = g.verx10 < 110; // covers the shared memory, too
-    bool need[2] = {!m.sbufs.empty() || !m.images.empty(), shared && p.many_threads};
+    const bool outputs = m.stage == S::Stage::kTessCtrl && m.patch_vertices > 1; // Mesa orders these with the same fence
+    bool need[2] = {!m.sbufs.empty() || !m.images.empty() || outputs, shared && p.many_threads};
     if (one) need[0] |= need[1], need[1] = false;
     else sync(kSyncAllWr);
     for (uint32_t slm = 0; slm < 2; ++slm) {
@@ -138,7 +139,8 @@ void Isel::fence() {
 
 void Isel::barrier() {
     fence();
-    if (!p.many_threads) return;
+    const bool control = m.stage == S::Stage::kTessCtrl; // one thread per invocation
+    if (control ? m.patch_vertices == 1 : !p.many_threads) return;
     p.barrier = true;
     if (g.verx10 < 70) return barrier6();
     const Opnd msg = payload(1);
@@ -146,6 +148,11 @@ void Isel::barrier() {
     Opnd id = msg;
     id.r = grf(0, Type::kUD, 8);
     once(emit(Op::kAnd, id, Opnd{scalar(grf(0, Type::kUD, 8)), kNoV}, imm(barrier_id_mask(g), Type::kUD))).partial = true;
+    if (control) { // the gateway counts the threads itself
+        Opnd from = id;
+        from.r = scalar(id.r);
+        once(emit(Op::kOr, id, from, imm(uint32_t{m.patch_vertices} << 8 | 1u << 15, Type::kUD))).partial = true;
+    }
     send(gateway(Gateway::kBarrier, g), msg, 1, 0);
     width(code.back(), 8).i.nomask = true, code.back().order = kOrderWrite;
     if (g.verx10 >= 120) return sync(kSyncBar);
@@ -154,6 +161,28 @@ void Isel::barrier() {
 }
 
 // ------------------------------------------------------------------------------------------- buffers
+
+// Discarded pixels and those that only serve derivatives store nothing
+void Isel::live_only(VInst& send) {
+    if (live) send.i.pred = kPredNormal, send.i.flag = live_flag;
+}
+
+// SIMD4x2 threads: the first channel of each vertex or primitive stores for all four, one: there is only the first of them
+void Isel::live_vec4(bool one) {
+    for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
+    for (const S::Image& i : m.images) live |= i.writes;
+    if (live) once(emit(Op::kMov, Opnd{flag(live_flag), kNoV}, imm(one ? 0x01 : 0x11, Type::kUW)));
+}
+
+// Answer to the first channel of a vertex for all four: atomics have only this one, loads may differ while others write, and
+// the channels have to leave loops together
+Opnd Isel::of_vertex(Opnd v) {
+    if (!g.vec4_dispatch || (m.stage != S::Stage::kVertex && m.stage != S::Stage::kGeometry) || v.r.is_imm()) return v;
+    const Opnd r = vtmp(Type::kUD);
+    v.r = region(v.r, 4, 4, 0);
+    emit(Op::kMov, r, v);
+    return r;
+}
 
 // Limits an access of `bytes` at a to the shared memory of the workgroup, which the hardware does not know exactly; storage
 // buffer surfaces check every dword. False when the access is never inside, pred: f0.0 selects the channels that are.
@@ -194,9 +223,10 @@ void Isel::mem_access(const S::Inst& x) {
             r = send(hdc_untyped(st, bti, n, simd, g), msg, wr * (st ? 1 + n : 1), st ? 0 : wr * n);
             code.back().order = st ? kOrderWrite : kOrderRead;
             if (pred) code.back().i.pred = kPredNormal;
+            else if (st) live_only(code.back());
         }
         for (uint32_t k = 0; !st && k < n; ++k)
-            if (mask >> (at + k) & 1) val[at + k] = inside ? selected(resp(r, k, Type::kUD), pred) : imm(0, Type::kUD);
+            if (mask >> (at + k) & 1) val[at + k] = inside ? of_vertex(selected(resp(r, k, Type::kUD), pred)) : imm(0, Type::kUD);
         at += n;
     }
     for (uint32_t c = 0; !st && c < 4; ++c)
@@ -230,7 +260,8 @@ void Isel::mem_atomic(const S::Inst& x) {
                             ret ? wr : 0);
         code.back().order = kOrderWrite;
         if (pred) code.back().i.pred = kPredNormal;
-        if (ret) old = selected(resp(r, 0, Type::kUD), pred);
+        else live_only(code.back());
+        if (ret) old = of_vertex(selected(resp(r, 0, Type::kUD), pred));
     }
     atomic_result(x, old);
 }
@@ -251,8 +282,33 @@ ImageAccess Isel::image_access(uint32_t unit) const {
     return a;
 }
 
-// Images are linear: typed buffer surfaces of their texels, each kImageTexels long, or a raw buffer. The index of the texel is
-// computed here.
+// Byte of a texel in Y tiles: 128 bytes x 32 rows, stored by columns of 16 bytes. pitch: bytes of a row of tiles
+Opnd Isel::y_tiled(const S::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opnd z, Opnd pitch) {
+    const uint32_t slot = static_cast<uint32_t>(push_slot(kDriverCb, kImagePlace + in.unit));
+    auto at = [&](uint32_t k) { return push_const(slot, k, Type::kUD); };
+    auto op = [&](Op o, Opnd a, Opnd b) { return calc(o, Type::kUD, a, b); };
+    auto num = [&](uint32_t v) { return imm(v, Type::kUD); };
+    auto mul = [&](Opnd a, Opnd b) {
+        const Opnd r = vtmp(Type::kUD);
+        imul(r, a, b);
+        return r;
+    };
+    Opnd col = op(Op::kAdd, x, at(0)), row = y.r.is_imm() ? op(Op::kAdd, at(1), y) : op(Op::kAdd, y, at(1));
+    if (in.target == S::TexTarget::k3D) { // level l has 2^l slices beside each other
+        if (z.r.is_imm()) z = materialize(z);
+        const Opnd l = op(Op::kShr, at(3), num(16)), down = op(Op::kShr, z, l), back = op(Op::kShl, down, l);
+        col = op(Op::kAdd, col, mul(op(Op::kXor, z, back), op(Op::kAnd, at(3), num(0xffff))));
+        z = down;
+    }
+    if (!z.r.is_imm() || z.r.imm) row = op(Op::kAdd, row, mul(z, at(2)));
+    if (ia.bytes > 1) col = op(Op::kShl, col, num(static_cast<uint32_t>(__builtin_ctz(ia.bytes))));
+    const Opnd tiles = op(Op::kAdd, mul(op(Op::kShr, row, num(5)), pitch), op(Op::kShl, op(Op::kShr, col, num(7)), num(12)));
+    const Opnd column = op(Op::kShl, op(Op::kAnd, col, num(0x70)), num(5)), line = op(Op::kShl, op(Op::kAnd, row, num(31)), num(4));
+    return op(Op::kAdd, op(Op::kAdd, tiles, column), op(Op::kAdd, line, op(Op::kAnd, col, num(15))));
+}
+
+// Tiled images are surfaces addressed by texel and layer. Linear ones are typed buffer surfaces of their texels, each
+// kImageTexels long, or a raw buffer: the index of the texel is computed here.
 void Isel::image(const S::Inst& x) {
     const bool st = x.op == S::Op::kStImg, atom = x.op == S::Op::kAtomImg, cx = atom && x.atom == S::AtomOp::kCmpXchg;
     const ImageAccess ia = image_access(x.unit);
@@ -273,7 +329,10 @@ void Isel::image(const S::Inst& x) {
     const uint32_t slot = static_cast<uint32_t>(push_slot(kDriverCb, 1u + x.unit));
     auto size = [&](uint32_t k) { return push_const(slot, k, Type::kUD); };
     Opnd at = c[0];
-    if (used[1] || used[2]) {
+    const uint32_t coords = !ia.tiled ? 1 : used[2] ? 3 : 2;
+    if (ia.tiled && ia.bytes) {
+        at = y_tiled(x, ia, c[0], c[1], c[2], size(3));
+    } else if (!ia.tiled && (used[1] || used[2])) {
         Opnd row = c[1];
         if (used[2] && used[1]) {
             const Opnd first = vtmp(Type::kUD), r = vtmp(Type::kUD);
@@ -302,7 +361,8 @@ void Isel::image(const S::Inst& x) {
         if (mask >> k & 1 && stored(k)) n = native ? k + 1 : 1;
     const uint32_t regs_back = atom ? (x.dst.file != S::File::kNone && (mask & 1) ? 1 : 0) : st ? 0 : n;
 
-    bool first = true;
+    bool first = !live || !(st || atom);
+    if (!first) once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{flag(live_flag), kNoV}));
     for (uint32_t k = 0; k < 3; ++k) { // f0.0: inside
         if (!used[k]) continue;
         cmp(kCmL, c[k], size(k));
@@ -310,7 +370,7 @@ void Isel::image(const S::Inst& x) {
         first = false;
     }
     for (uint32_t k = 0; !st && !atom && k < 4; ++k)
-        if (mask >> k & 1 && !stored(k)) res[k] = k < 3 ? imm(0, Type::kUD) : selected(imm(ia.integer ? 1 : fbits(1.0f), Type::kUD), true);
+        if (mask >> k & 1 && !stored(k)) res[k] = imm(k < 3 ? 0 : ia.integer ? 1 : fbits(1.0f), Type::kUD);
     if (ia.bytes) {
         for (uint32_t k = 0; !st && !atom && k < 4; ++k)
             if (mask >> k & 1 && stored(k)) n = ia.off[k] / 32u + 1;
@@ -334,14 +394,14 @@ void Isel::image(const S::Inst& x) {
         for (uint32_t h = 0; h < wr; ++h) { // typed messages take 8 channels
             auto narrow = [&](VInst& v) -> VInst& { return width(v, 8, 8 * h); };
             const uint32_t data = st ? 4 : atom ? cx ? 2 : 1 : 0;
-            const Opnd msg = payload(1 + data);
-            msg_mov(msg, 0, part(at, h)), narrow(code.back());
+            const Opnd msg = payload(coords + data);
+            for (uint32_t k = 0; k < coords; ++k) msg_mov(msg, k, part(k ? c[k] : at, h)), narrow(code.back());
             for (uint32_t k = 0; k < data; ++k) {
                 const Opnd v = st ? native ? val[k] : k ? imm(0, Type::kUD) : val[0] : cx && !k ? cmpv : val[0];
-                msg_mov(msg, 1 + k, part(v, h)), narrow(code.back());
+                msg_mov(msg, coords + k, part(v, h)), narrow(code.back());
             }
             const Opnd r = send(atom ? hdc_typed_atomic(hw_atomic(x.atom), bti, 8 * h, regs_back != 0, g) : hdc_typed(st, bti, st ? 4 : n, 8 * h, g),
-                                msg, 1 + data, regs_back);
+                                msg, coords + data, regs_back);
             narrow(code.back()).i.pred = kPredNormal, code.back().order = st || atom ? kOrderWrite : kOrderRead;
             for (uint32_t k = 0; k < regs_back; ++k) {
                 Opnd from = r;
@@ -358,12 +418,12 @@ void Isel::image(const S::Inst& x) {
     }
 }
 
-// Texel at of a raw buffer where f0.0 is set. back: dwords read, or the result of an atomic, 0 elsewhere.
+// Texel at (in Y tiles: byte) of a raw buffer where f0.0 is set. back: dwords read, or the result of an atomic, 0 elsewhere.
 void Isel::raw_image(const S::Inst& x, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv, uint32_t back, Opnd raw[4]) {
     const bool st = x.op == S::Op::kStImg, atom = x.op == S::Op::kAtomImg, small = ia.bytes < 4;
     if (!st && !atom && !back) return;
     Opnd a = at;
-    if (ia.bytes > 1) a = calc(Op::kShl, Type::kUD, a, imm(static_cast<uint32_t>(__builtin_ctz(ia.bytes)), Type::kUD));
+    if (ia.bytes > 1 && !ia.tiled) a = calc(Op::kShl, Type::kUD, a, imm(static_cast<uint32_t>(__builtin_ctz(ia.bytes)), Type::kUD));
     if (ia.skew) a = calc(Op::kAdd, Type::kUD, a, imm(ia.skew, Type::kUD));
     const uint32_t words = small ? 1 : ia.bytes / 4u, data = st ? words : !atom ? 0 : x.atom == S::AtomOp::kCmpXchg ? 2 : 1;
     const Opnd msg = payload(wr * (1 + data));
@@ -376,7 +436,7 @@ void Isel::raw_image(const S::Inst& x, const ImageAccess& ia, Opnd at, const Opn
                           : hdc_untyped(st, ia.bti, st ? words : back, simd, g);
     const Opnd r = send(d, msg, wr * (1 + data), wr * back);
     code.back().i.pred = kPredNormal, code.back().order = st || atom ? kOrderWrite : kOrderRead;
-    for (uint32_t k = 0; k < back; ++k) raw[k] = selected(resp(r, k, Type::kUD), true);
+    for (uint32_t k = 0; k < back; ++k) raw[k] = of_vertex(selected(resp(r, k, Type::kUD), true));
 }
 
 Opnd Isel::calc(Op op, Type t, Opnd a, Opnd b, Opnd c) {

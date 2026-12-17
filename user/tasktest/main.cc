@@ -451,7 +451,7 @@ bool servers_stop() {
 }
 
 constexpr char kTestDev[] = " 1b36:0005 "; // pci-testdev of QEMU, which nobody drives
-constexpr unsigned kDmaKib = 8u * 256u + 1024u;
+constexpr unsigned kClientKib = 512, kDmaKib = 8u * 256u + 1024u + kClientKib;
 
 // A value behind `key` in the first line of a file with `line`, or `none`
 unsigned value_in(const char* file, const char* line, const char* key, unsigned none) {
@@ -478,8 +478,8 @@ int32_t dma_keep(abi::IoRing& ring, uint32_t bdf, bool keep) {
 
 // Bus addresses of shared memory made of single pages, without a limit and with one that the first object was above
 bool dma_pages(abi::IoRing& ring) {
-    const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE)), n = 4u * 1024u * 1024u / page;
-    auto* pa = static_cast<uint64_t*>(calloc(n + 1u, sizeof(uint64_t)));
+    const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE)), most = 4u * 1024u * 1024u / page;
+    auto* pa = static_cast<uint64_t*>(calloc(most + 1u, sizeof(uint64_t)));
     const auto pin = [&](int32_t id, uint32_t how, uint64_t off, uint32_t len, uint64_t* out) {
         abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0, len, how, 1);
         q.offset = off, q.aux[0] = reinterpret_cast<uintptr_t>(out);
@@ -488,6 +488,7 @@ bool dma_pages(abi::IoRing& ring) {
     bool ok = pa != nullptr;
     uint64_t limit = 0;
     for (unsigned round = 0; ok && round < 2; ++round) {
+        const uint32_t n = round ? most / 2u : most; // so that enough pages below the limit are free
         abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, n * page, abi::kShmDmaPages, 1);
         q.aux[2] = limit;
         const int32_t id = usr::ring_call(ring, q);
@@ -513,7 +514,7 @@ bool dma_pages(abi::IoRing& ring) {
 }
 
 // Gives the device memory in both ways, then ends: how 0 = with the device stopped, 1 = without, 2 = waits to be killed.
-int dma_driver(uint32_t bdf, int how, int bound, int ready) {
+int dma_driver(uint32_t bdf, int how, uint32_t client, int bound, int ready) {
     static abi::IoRing ring;
     usr::ring_init(ring);
     char up;
@@ -535,8 +536,13 @@ int dma_driver(uint32_t bdf, int how, int bound, int ready) {
     pin.aux[0] = reinterpret_cast<uintptr_t>(&pa);
     if (usr::ring_call(ring, pin) != 0) return 4;
     if (!dma_pages(ring)) return 8;
+    const int32_t shared = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, client, 0, kClientKib * 1024u, abi::kShmDmaPages, 1));
+    uint64_t page[kClientKib / 4u];
+    pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(shared), 0, kClientKib * 1024u, abi::kDmaShmPages, 1);
+    pin.aux[0] = reinterpret_cast<uintptr_t>(page);
+    if (shared <= 0 || usr::ring_call(ring, pin) != 0) return 9;
     if (how == 0 && dma_keep(ring, bdf, false) != 0) return 5;
-    if (write(ready, &up, 1) != 1) return 6;
+    if (write(ready, &shared, sizeof(shared)) != sizeof(shared) || read(bound, &up, 1) != 1) return 6; // the client has it mapped
     while (how == 2) sleep(1);
     return 0;
 }
@@ -557,21 +563,34 @@ bool dma_memory_stays() {
     usr::ring_init(ring);
     bool ok = dma_keep(ring, bdf, false) == abi::kErrPerm; // not its driver
     const unsigned before = free_pages();
+    const pid_t client = getpid();
     static constexpr int kHow[] = {1, 2, 1, 2, 0, 0, 1, 0};
     for (const int how : kHow) {
         int bound[2], ready[2];
         if (pipe(bound) != 0 || pipe(ready) != 0) return false;
         const pid_t driver = fork(); // without the rights of this process
-        if (driver == 0) close(bound[1]), _exit(dma_driver(bdf, how, bound[0], ready[1]));
+        if (driver == 0) close(bound[1]), _exit(dma_driver(bdf, how, static_cast<uint32_t>(client), bound[0], ready[1]));
         close(bound[0]), close(ready[1]);
         char up = 0;
         int st = -1;
+        int32_t shared = 0;
+        uint64_t va = 0;
         const bool runs = driver > 0 && usr::pci_bind(ring, at - 7, "tasktest", static_cast<uint32_t>(driver)) >= 0 &&
-                          write(bound[1], &up, 1) == 1 && read(ready[0], &up, 1) == 1;
+                          write(bound[1], &up, 1) == 1 && read(ready[0], &shared, sizeof(shared)) == sizeof(shared);
+        abi::Sqe map = usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shared), 0, 0, 0, 1);
+        map.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        const bool mapped = runs && usr::ring_call(ring, map) == 0;
+        auto* const mem = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(va));
+        for (unsigned i = 0; mapped && i < kClientKib * 256u; ++i) mem[i] = i ^ static_cast<uint32_t>(shared);
+        if (runs && write(bound[1], &up, 1) != 1) ok = false;
         close(bound[1]), close(ready[0]);
         if (runs && how == 2) kill(driver, SIGKILL);
         if (driver < 0 || waitpid(driver, &st, 0) != driver) return false;
         const unsigned kept = dma_kib(), want = how == 0 ? 0 : kDmaKib;
+        bool same = mapped; // the pages stay those of the client, whatever the driver did
+        for (unsigned i = 0; same && i < kClientKib * 256u; ++i) same = mem[i] == (i ^ static_cast<uint32_t>(shared));
+        same = same && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(shared), 0, 0, 0, 1)) == 0;
+        if (!same || dma_kib() != want) printf("[tasktest] dma memory: shared with a client, %u KiB kept after %d FAILED\n", dma_kib(), how), ok = false;
         if (kept != want || (how != 2 && st != 0)) printf("[tasktest] dma memory: %u KiB kept after %d, status 0x%x FAILED\n", kept, how, static_cast<unsigned>(st)), ok = false;
     }
     const unsigned after = free_pages();

@@ -86,6 +86,7 @@ constexpr uintptr_t kRegGrphSurfOffY            = 0x6828;
 constexpr uintptr_t kRegGrphXStart              = 0x682C;
 constexpr uintptr_t kRegGrphYStart              = 0x6830;
 constexpr uintptr_t kRegGrphXEnd                = 0x6834;
+constexpr uint32_t  kGrphSurfaceUpdatePending   = 1u << 2; // GRPH_UPDATE (bit 8 is SURFACE_XDMA_PENDING_ENABLE)
 constexpr uintptr_t kRegGrphYEnd                = 0x6838;
 constexpr uintptr_t kRegGrphUpdate              = 0x6844;
 constexpr uintptr_t kRegGrphFlipControl         = 0x6848;
@@ -192,6 +193,21 @@ constexpr uint32_t  kShSpiUserDataGs0           = 0x0B230u;
 constexpr uint32_t  kShSpiPgmRsrc3Es            = 0x0B31Cu; // CIK+
 constexpr uint32_t  kShSpiPgmLoEs               = 0x0B320u;
 constexpr uint32_t  kShSpiUserDataEs0           = 0x0B330u;
+constexpr uint32_t  kShSpiPgmRsrc3Hs            = 0x0B41Cu; // CIK+: WAVE_LIMIT, LOCK_LOW_THRESHOLD
+constexpr uint32_t  kShSpiPgmLoHs               = 0x0B420u;
+constexpr uint32_t  kShSpiUserDataHs0           = 0x0B430u;
+constexpr uint32_t  kShSpiPgmRsrc3Ls            = 0x0B51Cu; // CIK+
+constexpr uint32_t  kShSpiPgmLoLs               = 0x0B520u;
+constexpr uint32_t  kShSpiPgmRsrc2Ls            = 0x0B52Cu;
+constexpr uint32_t  kShSpiUserDataLs0           = 0x0B530u;
+// Tessellation (radeonsi GFX6-8: LS, HS, the TES as VS or ES; the TF and offchip rings)
+constexpr uint32_t  kCtxVgtHosMaxTessLevel      = 0x28A18u; // then MIN
+constexpr uint32_t  kCtxVgtLsHsConfig           = 0x28B58u;
+constexpr uint32_t  kCtxVgtTfParam              = 0x28B6Cu;
+constexpr uint32_t  kCfgVgtTfRingSizeSi         = 0x08988u;
+constexpr uint32_t  kCfgVgtHsOffchipParamSi     = 0x089B0u;
+constexpr uint32_t  kCfgVgtTfMemoryBaseSi       = 0x089B8u;
+constexpr uint32_t  kUcVgtTfRingSize            = 0x30938u; // then HS_OFFCHIP_PARAM, TF_MEMORY_BASE
 // Legacy geometry pipeline (radeonsi si_shader_gs_legacy / si_update_gs_ring_buffers)
 constexpr uint32_t  kCtxVgtGsMode               = 0x28A40u;
 constexpr uint32_t  kCtxVgtGsPerEs              = 0x28A54u; // then ES_PER_GS, GS_PER_VS
@@ -334,6 +350,7 @@ constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1
 
 // EOP Event Types & Extra PM4 Opcodes
 constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
+constexpr uint32_t  kEventCacheFlushAndInvTs    = 0x14u; // CB and DB flushed and invalidated at the end of the pipe
 constexpr uint32_t  kEventIdxEop                = 5u;
 constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
@@ -341,6 +358,10 @@ constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 constexpr uint32_t  kEventSoVgtStreamoutFlush   = 31u;
 constexpr uint32_t  kEventSampleStreamoutStats  = 32u; // EVENT_INDEX 3: stream 0 {storage needed, written}
 constexpr uint32_t  kPm4StrmoutBufferUpdate     = 0x34u;
+constexpr uint32_t  kCtxTaBcBaseAddr            = 0x28080u; // _HI at 0x28084 from CIK
+constexpr uint32_t  kUcTaCsBcBaseAddr           = 0x30E00u; // CIK / VI, _HI at 0x30E04; SI config 0x0950C
+constexpr uint32_t  kCfgTaCsBcBaseAddrSi        = 0x0950Cu;
+constexpr uint32_t  kGcnMaxBorders              = 4096u;    // BORDER_COLOR_PTR, 12 bits
 constexpr uint32_t  kCfgCpStrmoutCntlSi         = 0x084FCu; // SI config register, CIK / VI 0x300FC uconfig
 constexpr uint32_t  kUcCpStrmoutCntl            = 0x300FCu;
 constexpr uint32_t  kCtxVgtStrmoutBufferSize0   = 0x28AD0u; // then VTX_STRIDE_0, 16 bytes per buffer
@@ -351,6 +372,8 @@ constexpr uint32_t  kPm4DispatchIndirect        = 0x16u;
 constexpr uint32_t  kPm4PfpSyncMe               = 0x42u;
 constexpr uint32_t  kPm4ShaderTypeCompute       = 1u << 1; // type 3 header SHADER_TYPE of compute packets
 constexpr uint32_t  kEventCsPartialFlush        = 7u;
+constexpr uint32_t  kEventFlushAndInvCbMeta     = 46u; // EVENT_INDEX 0
+constexpr uint32_t  kEventFlushAndInvDbMeta     = 44u; // EVENT_INDEX 0
 
 // VGT Primitive Types
 constexpr uint32_t  kVgtPrimPointList           = 1u;
@@ -367,6 +390,7 @@ constexpr uint32_t  kVgtPrimLineLoop            = 18u;
 constexpr uint32_t  kVgtPrimQuadList            = 19u;
 constexpr uint32_t  kVgtPrimQuadStrip           = 20u;
 constexpr uint32_t  kVgtPrimPolygon             = 21u;
+constexpr uint32_t  kVgtPrimPatch               = 9u;
 
 // GCN CB / Texture / Buffer Data Formats
 constexpr uint32_t  kGcnCbFmt8                  = 1u;
@@ -425,6 +449,8 @@ constexpr uint32_t  kGcnBufFmt16                = 2u;
 constexpr uint32_t  kGcnBufFmt8_8               = 3u;
 constexpr uint32_t  kGcnBufFmt32                = 4u;
 constexpr uint32_t  kGcnBufFmt16_16             = 5u;
+constexpr uint32_t  kGcnBufFmt10_11_11          = 6u;
+constexpr uint32_t  kGcnBufFmt2_10_10_10        = 9u;
 constexpr uint32_t  kGcnBufFmt8_8_8_8           = 10u;
 constexpr uint32_t  kGcnBufFmt32_32             = 11u;
 constexpr uint32_t  kGcnBufFmt16_16_16_16       = 12u;
@@ -442,6 +468,7 @@ constexpr uint32_t  kGcnBufNumFloat             = 7u;
 constexpr uint32_t  kGcnDepthFmt16              = 1u; // Z_16
 constexpr uint32_t  kGcnDepthFmt24              = 2u; // Z_24
 constexpr uint32_t  kGcnDepthFmt32F             = 3u; // Z_32_FLOAT
+constexpr uint32_t  kGcnMaxRtDim                = 16384u; // PA_SC scissors and CB/DB surfaces
 constexpr uint32_t  kGcnDbTileModeIndex         = 5u; // 1D depth (amdgpu's tables): DB_Z_INFO TILE_MODE_INDEX, T#s
 constexpr uint32_t  kGcnTileModes = 32u, kGcnMacroTileModes = 16u; // GB_TILE_MODE0..31, GB_MACROTILE_MODE0..15
 
@@ -510,44 +537,87 @@ inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t heigh
     return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
 }
 
+// HTILE of a depth level 0 in the DB's 1D tile mode as addrlib computes it for radeonsi on GFX6-8 (not TC-compatible,
+// useHtileSliceAlign): a dword per 8x8 tile over pitch and rows aligned to the cache shape of the tile mode's pipes,
+// slices aligned to 2 KiB x the chip's pipes, the base to interleave x pipes (gcn_tiling.cc)
+struct GcnHtile {
+    uint64_t slice = 0, bytes = 0;
+    uint32_t align = 0;
+};
+
 constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LINEAR_ALIGNED
 constexpr uint32_t  kGcnTileLinearGeneral       = 9u; // GB_TILE_MODE9: the driver's ARRAY_LINEAR_GENERAL
+constexpr uint32_t  kGcnTile1dThin              = 13u; // GB_TILE_MODE13: ARRAY_1D_TILED_THIN1, THIN micro tiles
+
+constexpr uint32_t  kGcnTile2dThin              = 14u; // GB_TILE_MODE14: 2D_TILED_THIN1, non-displayable
 
 // Colour mip chain in addrlib's GFX6-8 LINEAR_ALIGNED layout with pow2Pad (the T# POW2_PAD addressing): level 0
 // pow2-padded, later levels from the level 0 pitch; pitch in max(8, 64 / bpe) texel steps until a slice is a
 // multiple of max(64, 256 / bpe) texels; slices pow2-padded in number; levels 256-byte aligned. slices: stored
 // layers (6 per cube), or the 3D depth halved per level. Offsets from the texture start, at the slice of layer.
 // Compressed formats (blk 4): sizes pow2-padded in texels, then whole blocks; pitches and rows in blocks (elements).
+// interleave (the pipe interleave bytes): ARRAY_1D_TILED_THIN1 instead, pitch in 8s until a slice is a multiple of
+// the interleave, rows in 8s. m2: 2D_TILED_THIN1 levels of those macro tile alignments while a level covers a macro tile (addrlib
+// ComputeSurfaceMipLevelTileMode), 1D after; level 0 stays 1D when 2D would pad it by half (addrlib opt4Space).
+struct GcnTex2d {
+    uint32_t pitch_align = 0, height_align = 0, base_align = 0;
+    bool mips = false; // later levels may stay 2D (the bank and pipe interleave thresholds hold)
+};
 struct GcnTexLevel {
-    uint32_t pitch_px = 0, height = 0, base_pitch_px = 0;
+    uint32_t pitch_px = 0, height = 0, base_pitch_px = 0, tile_index = 0, align = 256;
     uint64_t off = 0, slice_bytes = 0, total = 0;
+    bool macro = false; // 2D_TILED_THIN1
 };
 inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
-                          uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u) {
+                          uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u, uint32_t interleave = 0u,
+                          const GcnTex2d* m2 = nullptr) {
     o = {};
     if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
-        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u))
+        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u) ||
+        (m2 && (!interleave || !m2->pitch_align || !m2->height_align || !m2->base_align)))
         return false;
-    const uint32_t pitch_align = 64u / bpe > 8u ? 64u / bpe : 8u, slice_align = 256u / bpe > 64u ? 256u / bpe : 64u;
+    const bool tiled = interleave != 0u;
+    const uint32_t pitch_align = tiled || 64u / bpe <= 8u ? 8u : 64u / bpe;
+    const uint32_t slice_align = tiled ? (interleave / bpe > 64u ? interleave / bpe : 64u) : 256u / bpe > 64u ? 256u / bpe : 64u;
+    auto up = [](uint32_t v, uint32_t a) { return (v + a - 1u) / a * a; };
     uint64_t size = 0;
     uint32_t base = 0;
+    bool two_d = m2 != nullptr;
     for (uint32_t l = 0; l < levels; ++l) {
         const uint32_t base_px = base * blk;
         uint32_t w = l ? (base_px >> l ? base_px >> l : 1u) : width, h = height >> l ? height >> l : 1u;
         uint32_t n = is3d ? (slices >> l ? slices >> l : 1u) : slices;
         if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h), n = gcn_next_pow2(n);
         w = (w + blk - 1u) / blk, h = (h + blk - 1u) / blk;
-        uint32_t p = (w + pitch_align - 1u) & ~(pitch_align - 1u);
-        while ((uint64_t{p} * h) % slice_align) p += pitch_align;
+        if (two_d && !l && !is3d) { // DegradeTo1D
+            const uint64_t pad = uint64_t{up(w, m2->pitch_align)} * up(h, m2->height_align);
+            two_d = w >= m2->pitch_align && h >= m2->height_align && 2u * pad <= 3u * uint64_t{w} * h;
+        }
+        if (two_d && l) two_d = m2->mips && w >= m2->pitch_align && h >= m2->height_align;
+        uint32_t p, align = 256u;
+        if (two_d) {
+            p = up(w, m2->pitch_align), h = up(h, m2->height_align), align = m2->base_align;
+        } else {
+            if (tiled) h = (h + 7u) & ~7u;
+            p = up(w, pitch_align);
+            while ((uint64_t{p} * h) % slice_align) p += pitch_align;
+        }
         if (!l) base = p;
-        const uint64_t off = (size + 255u) & ~uint64_t{255}, bytes = uint64_t{p} * h * bpe;
+        const uint64_t off = (size + align - 1u) / align * align, bytes = uint64_t{p} * h * bpe;
         size = off + bytes * n;
         if (l != level) continue;
         if (layer >= n) return false;
-        o.pitch_px = p, o.height = h, o.off = off + bytes * layer, o.slice_bytes = bytes;
+        o.pitch_px = p, o.height = h, o.off = off + bytes * layer, o.slice_bytes = bytes, o.align = align;
+        o.macro = two_d, o.tile_index = two_d ? kGcnTile2dThin : tiled ? kGcnTile1dThin : kGcnTileLinearAligned;
     }
     o.base_pitch_px = base, o.total = size;
     return true;
+}
+// Byte offset of element (x, y) in a slice of ARRAY_1D_TILED_THIN1 rows of pitch elements: 8x8 micro tiles in
+// rows, the elements inside in THIN order (bits x0 y0 x1 y1 x2 y2, addrlib ComputePixelIndexWithinMicroTile)
+inline uint64_t gcn_tile1d_off(uint32_t x, uint32_t y, uint32_t pitch, uint32_t bpe) {
+    const uint32_t in = (x & 1u) | (y & 1u) << 1 | (x & 2u) << 1 | (y & 2u) << 2 | (x & 4u) << 2 | (y & 4u) << 3;
+    return ((uint64_t{y >> 3} * (pitch >> 3) + (x >> 3)) * 64u + in) * bpe;
 }
 
 // Compare / Blend / Stencil enums (matching GCN hardware encodings)
@@ -628,17 +698,29 @@ constexpr size_t    kMaxDynPsCache              = 64u;
 constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
+constexpr uint32_t  kWbFlipIdx                  = 48u; // EOP fence of the frame a ring flip shows
+constexpr uint32_t  kWbDrawIdx                  = 56u; // bottom-of-pipe fence of the last passed draw
 
 struct GcnPipeShader;
 // VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
 constexpr uint32_t  kGcnVtxDivOff               = 16u * 16u;
 constexpr uint32_t  kGcnVtxSoOff                = 2u * 16u * 16u; // stream output buffer V#s
 constexpr uint32_t  kGcnVtxRingOff              = kGcnVtxSoOff + abi::kPipeMaxStreamBuffers * 16u; // ES: ESGS, copy: GSVS
-constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxRingOff + 16u;
+constexpr uint32_t  kGcnVtxEdgeOff              = kGcnVtxRingOff + 16u; // VS: edge flag bytes (R8 UINT by vertex)
+constexpr uint32_t  kGcnVtxTessOff              = kGcnVtxEdgeOff + 16u; // TES: the offchip ring
+constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxTessOff + 16u;
 // GS: s[0:1] ring table (ESGS V#, GSVS V#), s[2:3] constants, s[4:5] textures; gs2vs offset, wave id, scratch follow
 constexpr uint32_t  kGcnGsUserSgprs             = 7u;
-constexpr uint32_t  kGcnGsTabBytes              = 32u;
+constexpr uint32_t  kGcnGsTabBytes              = 16u + 16u * gpu::shader::kMaxVertexStreams; // ESGS, GSVS per stream
 constexpr uint32_t  kGcnVsUserSgprs             = 7u; // s[0:1] vtab, s[2:3] constants, s[4:5] textures, s6 base instance
+// HS: s[0:1] tess table (offchip V#, TF V#), s[2:3] constants, s[4:5] textures, then the layout: s6 LDS bytes of a
+// patch's inputs, s7 LDS offset of the outputs, s8 offchip attribute stride, s9 offchip patch base, s10 offchip patch
+// stride, s11 input vertices; offchip offset, TF offset, scratch follow. TES: s[0:1] vtab, s[2:3], s[4:5], then s6
+// attribute stride, s7 patch base, s8 patch stride, s9 output vertices; the stream output system SGPRs and the
+// offchip offset (VS) or the offchip offset, an unused one and the es2gs offset (ES), scratch follow
+constexpr uint32_t  kGcnHsUserSgprs             = 12u;
+constexpr uint32_t  kGcnTesUserSgprs            = 10u;
+constexpr uint32_t  kGcnTessTabBytes            = 32u;
 // n / d = (t + ((n - t) >> s1)) >> s2, t = mulhi(m, n), for every 32-bit n and d >= 1
 inline void gcn_vtx_divisor(uint32_t d, uint32_t out[4]) {
     uint32_t l = 0u;
@@ -652,13 +734,35 @@ struct GcnQSlot {
     uint64_t off = 0;
     uint32_t seq = 0;
 };
-constexpr uint32_t  kGcnMetaShaders             = 16u; // internal clear, blit and compute shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 18u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
     uint64_t vram = 0;
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
     uint32_t width = 0, height = 0, pitch = 0;
+};
+
+// Border colour of samplers (BORDER_COLOR_PTR): r, g, b, a as the sampler gives them
+struct GcnBorder {
+    uint32_t c[4] = {};
+};
+
+// A fast-cleared level 0 of a colour chain (level 0 of surf, all layers): CMASK says cleared to the words
+struct GcnFastClear {
+    gpu::pipe::Surface surf;
+    uint32_t words[2] = {};
+};
+
+// Depth level 0 with HTILE (level 0 of surf, all slices): its HTILE at off from the BO start, slice bytes per layer;
+// the DB_DEPTH_CLEAR and DB_STENCIL_CLEAR of its cleared tiles; dirty: drawn since the last decompress
+struct GcnHiz {
+    gpu::pipe::Surface surf;
+    uint64_t off = 0, slice = 0;
+    uint32_t slices = 0;
+    float zclear = 1.0f;
+    uint8_t sclear = 0;
+    bool dirty = false;
 };
 
 // System pages of a hw_sys_take BO at GART offset off (like a VRAM offset)
@@ -670,10 +774,25 @@ struct GcnSysMap {
 
 // PA_SC_AA_CONFIG, PA_SC_LINE_CNTL, DB_EQAA, PA_SC_AA_MASK, DB_ALPHA_TO_MASK and the sample locations of locs_n
 // samples, as gcn_emit_static_init leaves them
-constexpr uint32_t kGcnPaScModeCntl1 = 1u << 26 | 1u << 27; // FORCE_EOV_CNTDWN | FORCE_EOV_REZ
+// PA_SC_MODE_CNTL_1 as radeonsi on GFX6-8 (no out-of-order rasterization): walk order, fence for tiled targets,
+// FORCE_EOV_CNTDWN and _REZ, PS_ITER_SAMPLE
+constexpr uint32_t gcn_sc_mode_cntl1(uint32_t tile_pipes, bool dst_linear, bool iter) {
+    return (dst_linear ? 1u : 1u << 3) | (tile_pipes == 2u ? 2u : 3u) << 4 | 1u << 2 | 1u << 7 | 1u << 8 | 1u << 17 |
+           1u << 25 | 1u << 26 | 7u << 28 | (iter ? 1u << 16 : 0u);
+}
+// DB_EQAA HIGH_QUALITY_INTERSECTIONS, INCOHERENT_EQAA_READS, STATIC_ANCHOR_ASSOCIATIONS
+constexpr uint32_t kGcnDbEqaa = 1u << 16 | 1u << 17 | 1u << 20;
 struct GcnMsaaRegs {
-    uint32_t aa_config = 0, line_cntl = 0, eqaa = 0, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
-    bool iter = false; // PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE, SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
+    uint32_t aa_config = 0, line_cntl = 0, eqaa = kGcnDbEqaa, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
+    uint32_t mode1 = gcn_sc_mode_cntl1(2u, true, false); // PA_SC_MODE_CNTL_1
+    bool iter = false; // SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
+};
+
+// A VRAM range a draw reads or writes (its render targets), passed once kWbDrawIdx reaches seq
+struct GcnBusy {
+    uint64_t lo = 0, hi = 0;
+    uint32_t seq = 0;
+    bool write = false;
 };
 
 struct GcnDev {
@@ -703,6 +822,19 @@ struct GcnDev {
     uint32_t     last_z_clear_h = 0u;
     uintptr_t    vb_va = 0;
     uint32_t     vb_write_off = 0;
+    uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
+    bool         tex_2d = true;    // compressed textures in 2D_TILED_THIN1 where radeonsi picks it, else 1D
+    bool         upload_gpu = true; // texture uploads and tiled reads on the GPU, else CPU copies and detiling
+    bool         ring_write = true; // pipe_write in ring order (WRITE_DATA, staged CP DMA), else CPU copies after an idle wait
+    bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
+    bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
+    bool         blit_draw = true;  // large 2D copies draw, else CP DMA
+    bool         gfx_stores = true; // caps offer stores and images in graphics stages (read at context creation)
+    bool         msaa_caps = true;  // caps and format caps offer sample counts above 1 (read at context creation)
+    bool         tess = true;       // caps offer tessellation (read at context creation)
+    bool         dma_clear = false; // whole RGBA8 targets and depth planes clear by CP DMA, else by draws
+    bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
+    bool         db_decompress = false; // the next draws decompress the bound depth in place
     uint32_t     shader_vram_off = 0;
     uintptr_t    shader_va = 0;
     uint32_t     mono_vram_off = 0;
@@ -719,20 +851,46 @@ struct GcnDev {
     uint32_t     ring_committed_wptr = 0;
     uint32_t     fence_seq = 0;
     uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
+    // CPU writes without ring_write wait for the draws that use their range (gcn_cpu_write_wait); untracked work
+    // since the last idle (anything but draws) waits for idle
+    gpu::Vec<GcnBusy> busy;
+    uint32_t     draw_fence = 0, tracked_work = 0, idles = 0;
+    // ctl cpu_waits=: untracked draw, target, fence, none, then idles by the first operation after the last draw
+    uint32_t     cpu_waits[4] = {}, cpu_wait_op[64] = {};
+    bool         untracked = true;
     uint32_t     ring_work = 0;  // changes with every dword of work, see FbDev::hw_work
     uint32_t     reset_count = 0;
+    char         ops[32] = {}; // the last pipe operations (gcn_op), shown with lost=
+    uint32_t     nops = 0;
+    // Registers at the last ring timeout, for /dev/fb0/ctl (lost=)
+    struct {
+        uint32_t grbm = 0, grbm2 = 0, cp_stat = 0, sh = 0, rptr = 0, wptr = 0, pkt = 0, done = 0, wait = 0;
+        char where = 0; // s: ring space, i: idle fence
+        char ops[32] = {};  // GcnDev::ops then, oldest first from nops
+        char draw[256] = {}; // GcnDev::dbg_last then
+        uint32_t tex[24] = {}; // GcnDev::dbg_tex then
+        uint32_t nops = 0;
+    } lost;
     bool         ring_ready = false;
     bool         shaders_inited = false;
     bool         pipeline_inited = false;
     bool         pipe_active = false;
     bool         pipe_cb_dirty = false;
     bool         sh_ic_dirty = true;
-    uint64_t     last_pipe_cb_vram = ~0ULL;
+    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {};
     uint64_t     last_pipe_zs_vram = ~0ULL;
     GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
+    gpu::pipe::State*   up_st = nullptr;                // state of texture upload dispatches, apart from meta_st
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
+    gpu::Vec<GcnFastClear> fc;                          // fast-cleared level 0s awaiting elimination
+    gpu::Vec<GcnBorder> bc;                             // border colour table entries (TA_BC_BASE_ADDR)
+    uint64_t            bc_off = 0;                     // table in video memory, room for bc_cap entries
+    uint32_t            bc_cap = 0;
+    gpu::pipe::State*   fce_st = nullptr;               // state of fast clear eliminate draws, apart from meta_st
+    gpu::Vec<GcnHiz>    hz;                             // depth level 0s with HTILE
+    gpu::pipe::State*   hz_st = nullptr;                // state of depth decompress draws, apart from meta_st
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
@@ -793,6 +951,25 @@ struct GcnDev {
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
     uint64_t     scratch_off = 0u;
     uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
+    uint32_t     num_cu = 0u; // active compute units (gcn_count_cus)
+    uint32_t     scratch_cap = 0u; // debug (set scratch_waves N in /dev/fb0/ctl): at most N waves, 0 = computed
+    bool         scratch_even = false; // debug (set scratch_even 1): WAVESIZE without the odd extra KiB
+    bool         dbg_sync = false; // debug (set sync 1): wait for the GPU after every draw
+    bool         dbg_cpu_flip = false; // debug (set cpu_flip 1): vsync flips wait on the CPU, not in the ring
+    uint32_t     flip_seq = 0u, cp_flips = 0u;
+    bool         dbg_novsync = false; // debug (set novsync 1): every flip immediate
+    // debug (set trace 1): the context registers of the ring, and per draw those of DB, CB0 and MSAA (trace= in ctl)
+    bool         dbg_trace = false;
+    uint32_t     trace_parsed = 0u, trace_next = 0u;
+    gpu::Vec<uint32_t> trace_ctx, trace_log;
+    gpu::Vec<uint64_t> trace_vb; // with trace: vertex ranges of the draws, summed again for ctl (vbnow=)
+    gpu::Vec<char> trace_ops; // with trace: 2D and pipe copies, blits and uploads, each with its result
+    bool         trace_copies = false; // trace 2: only blits and texture writes in the op log
+    char         trace_path = '-'; // with trace: how the blit being traced ran (span, zs convert, DMA, draw, CPU)
+    bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
+    char         dbg_last[256] = {}; // the last draw's state, shown with lost=
+    uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
+    gpu::Vec<uint32_t> dbg_fs, lost_fs; // with sync: the last draw's FS code, and that at the timeout (fscode=)
     // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
     gpu::Vec<uint64_t>  qfree;
     gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots
@@ -809,6 +986,11 @@ struct GcnDev {
     uint64_t     esgs_off = 0u, gsvs_off = 0u;
     uint32_t     esgs_bytes = 0u, gsvs_bytes = 0u;
     bool         gs_rings_dirty = false; // the VGT ring size registers are behind
+    // Tessellation rings from vram_take on the first tessellated draw (ac_fill_tess_info): the offchip ring of the
+    // HS outputs, hs_offchip_wg workgroups of gcn_offchip_wg_bytes, then the TF ring of tf_bytes
+    uint64_t     tess_off = 0u;
+    uint32_t     tess_bytes = 0u, tf_bytes = 0u, hs_offchip_wg = 0u;
+    bool         tess_rings_dirty = false; // VGT_TF_RING_SIZE, HS_OFFCHIP_PARAM, TF_MEMORY_BASE are behind
     uint32_t     so_serial = 0u;
     // GART (gcn_gart.cc): system pages at [gart_off, gart_off + gart_bytes) past VRAM, their PTEs at gart_pt_off
     uint64_t     gart_off = 0u, gart_bytes = 0u, gart_pt_off = 0u, gart_dummy = 0u;
@@ -820,10 +1002,17 @@ struct GcnDev {
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
 void     gcn_hdp_flush(const GcnDev* d);
+inline void gcn_op(GcnDev* d, char c) { d->ops[d->nops++ % sizeof(d->ops)] = c; }
 void     gcn_ring_emit(GcnDev* d, uint32_t dw);
 void     gcn_ring_commit(GcnDev* d);
 bool     gcn_ring_wait_space(GcnDev* d, uint32_t dwords);
 void     gcn_wait_idle(FbDev* self);
+bool     gcn_track_clean(const GcnDev* d);
+bool     gcn_track_fence(GcnDev* d);
+bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
+void     gcn_track_done(GcnDev* d, bool ok);
+bool     gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
+                          uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void     gcn_invalidate_cache(GcnDev* d);
 void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
                              uint32_t size_256b = 0xFFFFFFFFu, uint64_t base_mc = 0u);
@@ -840,6 +1029,7 @@ void     gcn_dma_free(GcnDev* d, uint32_t handle);
 // --- Tiling (gcn_tiling.cc) ---
 // GB_TILE_MODE PIPE_CONFIG of the chip
 uint32_t gcn_pipe_config(const GcnDev* d);
+inline uint32_t gcn_tile_pipes(const GcnDev* d) { return 1u << (d->gb_addr_config & 7u); } // GB_ADDR_CONFIG NUM_PIPES
 // GB_TILE_MODE / GB_MACROTILE_MODE of CIK / VI: amdgpu's table of the chip, TILE_SPLIT from ROW_SIZE, and index
 // kGcnTileLinearGeneral LINEAR_GENERAL
 uint32_t gcn_tile_mode(const GcnDev* d, uint32_t index);
@@ -848,6 +1038,7 @@ uint32_t gcn_macrotile_mode(const GcnDev* d, uint32_t index);
 bool     gcn_tile_programmed(const GcnDev* d, uint32_t index);
 // DB_DEPTH_INFO of DB surfaces (CIK / VI; 0 on SI, which takes the tile mode index)
 uint32_t gcn_db_depth_info(const GcnDev* d);
+bool gcn_db_htile(const GcnDev* d, uint32_t pitch_px, uint32_t height_px, uint32_t slices, GcnHtile& h);
 
 // One 2D_TILED_THIN1 surface level of CIK / VI (multisampled targets): the GB_TILE_MODE index and its macro tile
 // mode, pitch and height in pixels padded to whole macro tiles, the base alignment and bytes per slice
@@ -856,11 +1047,23 @@ enum class GcnSurfKind : uint8_t { kColor, kDepth, kStencil };
 struct GcnMacroLayout {
     uint32_t tile_index = 0, macro_index = 0, pitch = 0, height = 0, pitch_align = 0, height_align = 0;
     uint32_t base_align = 0, tile_split = 0, banks = 0, bank_w = 0, bank_h = 0, aspect = 0;
+    uint32_t pipes = 0, pipe_config = 0, interleave = 0; // GB_TILE_MODE PIPE_CONFIG, pipe interleave bytes
     uint64_t slice_bytes = 0;
 };
 // depth: the depth layout a stencil plane goes with (kStencil only)
 bool gcn_macro_layout(const GcnDev* d, GcnSurfKind kind, uint32_t bpe, uint32_t samples, uint32_t width,
                       uint32_t height, GcnMacroLayout& o, const GcnMacroLayout* depth = nullptr);
+// Pipe interleave bytes (GB_ADDR_CONFIG PIPE_INTERLEAVE_SIZE)
+uint32_t gcn_interleave(const GcnDev* d);
+// 2D_TILED_THIN1 colour textures of bpe bytes per element (CIK / VI): the macro tile layout and the chain
+// alignments for gcn_tex_level
+bool     gcn_tex_2d(const GcnDev* d, uint32_t bpe, GcnMacroLayout& m, GcnTex2d& o);
+// " upload_gpu=1 ring_write=1 tex_2d=1 fast_clear=1 hiz=1" at buf + p (ctl); returns the end
+size_t   gcn_settings_str(const GcnDev* d, char* buf, size_t p);
+// Byte offset of element (x, y) of slice `slice` in a single-sample 2D_TILED_THIN1 level of pitch and height
+// elements (addrlib ComputeSurfaceAddrFromCoordMacroTiled, non-displayable micro tiles, no bank or pipe swizzle)
+uint64_t gcn_tile2d_off(const GcnMacroLayout& m, uint32_t x, uint32_t y, uint32_t slice, uint32_t pitch,
+                        uint32_t height, uint32_t bpe);
 // DB_DEPTH_INFO of a 2D depth layout: ARRAY_MODE, PIPE_CONFIG and the GB_MACROTILE_MODE bank fields
 uint32_t gcn_db_depth_info_2d(const GcnDev* d, const GcnMacroLayout& z);
 
@@ -883,6 +1086,8 @@ bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, ui
 const char* gcn_gart_init(GcnDev* d, uint64_t want);
 // CPU view of [off, off + bytes) in VRAM or one system map, nullptr otherwise
 volatile uint8_t* gcn_mem_cpu(const GcnDev* d, uint64_t off, uint64_t bytes);
+// With the debug setting trace: one operation of the op log (ops= in ctl), name and values; ok: drawn, else refused
+void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok);
 // [off, off + bytes) lies in VRAM or one system map
 bool     gcn_mem_gpu(const GcnDev* d, uint64_t off, uint64_t bytes);
 
@@ -1177,7 +1382,17 @@ struct GcnCgOpts {
     const struct GcnGsIn* es = nullptr;
     uint32_t es_slots = 0u;
     uint16_t gs_copy_max = 0u;
-    bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2) for the FS
+    uint8_t gs_copy_streams = 1u; // copy shader: vertex streams of the GS, those above 0 for stream output only
+    bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2, TES: the patch id) for the FS
+    // VS as LS: the control shader's per-vertex inputs in LDS slot order; HS: the evaluation shader's per-vertex
+    // and patch inputs in offchip ring slot order
+    const struct GcnGsIn* ls = nullptr;
+    uint32_t ls_slots = 0u;
+    const struct GcnGsIn *tes_vtx = nullptr, *tes_patch = nullptr;
+    uint32_t tes_vtx_n = 0u, tes_patch_n = 0u;
+    uint8_t tes_domain = 0u; // HS: gpu::shader::Domain of the TES, the tess factors it stores
+    bool hs = false;         // HS variant for these TES inputs and domain
+    bool edge_flag = false; // VS without a GS: export the edge flag of the vertex from its byte (kGcnVtxEdgeOff)
     uint8_t samples = 0u;   // FS: sample count InterpS takes the standard locations of (0: the input's value)
 };
 // A per-vertex geometry shader input: its ESGS slot is its position in the list
@@ -1192,32 +1407,40 @@ constexpr uint8_t kGcnFsStipple = kGcnFsStippleFront | kGcnFsStippleBack;
 constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs at their sample (PS_ITER_SAMPLES)
 
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring).
-// 16 units (Vulkan's minimum) keep every table entry below the SI / CIK SMRD offset limit of 256 dwords.
-constexpr uint32_t kGcnTexUnits = 16u;
+// Units 0..15 and the fixed descriptors stay below the SI / CIK SMRD immediate limit of 256 dwords; units 16..31
+// (storage image reads, texel buffers, input attachments beyond 16 samplers) follow the stipple rows and load
+// through an SGPR offset.
+constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u;
 constexpr uint32_t kGcnTexDwords = 12u;
-constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
-// Stage texture table after the scratch V#: the stipple V#, the V#s of the graphics stage's read-only storage
-// buffers, then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc
-// orients them)
+constexpr uint32_t kGcnScratchDescDw = kGcnTexUnitsLow * kGcnTexDwords;
+// Stage texture table after the scratch V#: the stipple V#, the addresses of the graphics stage's storage buffer table
+// (a V# per binding, as radeonsi's descriptor lists) and storage image table (GcnImgEntry per image of the shader),
+// then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc orients them)
 constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
-constexpr uint32_t kGcnGfxSbufs = 8u, kGcnGfxSbufDescDw = kGcnStippleDescDw + 4u;
-constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufDescDw + kGcnGfxSbufs * 4u;
-constexpr uint32_t kGcnTexTableDw = kGcnStippleRowsDw + 32u;
+constexpr uint32_t kGcnGfxSbufs = 16u, kGcnGfxSbufPtrDw = kGcnStippleDescDw + 4u, kGcnGfxImgPtrDw = kGcnGfxSbufPtrDw + 2u;
+constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufPtrDw + 4u;
+constexpr uint32_t kGcnTexHighDw = kGcnStippleRowsDw + 32u;
+constexpr uint32_t kGcnTexTableDw = kGcnTexHighDw + (kGcnTexUnits - kGcnTexUnitsLow) * kGcnTexDwords;
+// Dword offset of unit u's T# in the stage texture table
+constexpr uint32_t gcn_tex_dw(uint32_t u) {
+    return u < kGcnTexUnitsLow ? u * kGcnTexDwords : kGcnTexHighDw + (u - kGcnTexUnitsLow) * kGcnTexDwords;
+}
 static_assert(kGcnStippleRowsDw <= 256u, "SMRD dword offsets of the texture table");
+static_assert(kGcnGfxSbufs <= gpu::pipe::kMaxGfxStorageBufs && kGcnGfxSbufs <= gpu::pipe::kMaxStorageBufs);
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;
 constexpr uint32_t kGcnCsSgprs = kGcnCsUserSgprs + 4u;
-// Storage image table entry: a format V# of the level (OFFEN) and its geometry; 16 entries keep the
-// SI / CIK SMRD dword offsets of all of them below 256
-constexpr uint32_t kGcnMaxImages = 16u, kGcnImgEntryBytes = 48u;
+// Storage image table entry: a T# of the level (MIMG), or a format V# of it (OFFEN) in the first four dwords, and its
+// geometry; 16 entries keep the SI / CIK SMRD dword offsets of all of them below 256
+constexpr uint32_t kGcnMaxImages = 16u, kGcnImgEntryBytes = 64u;
 struct GcnImgEntry {
-    uint32_t vsharp[4];
+    uint32_t desc[8];
     uint32_t w, h, d;     // texels, rows, layers or slices; 0 when unbound
-    uint32_t pitch, slice; // bytes between rows and between layers / slices
-    uint32_t shift;       // log2 of the texel bytes
-    uint32_t atomics;     // 1: 32-bit integer texels take atomics
-    uint32_t pad;
+    uint32_t pitch, slice; // V#: bytes between rows and between layers / slices
+    uint32_t shift;       // V#: log2 of the texel bytes
+    uint32_t atomics;     // 1: 32-bit integer texels take atomics, 2: 32-bit float ones exchanges only
+    uint32_t tsharp;      // 1: desc is a T#
 };
 static_assert(sizeof(GcnImgEntry) == kGcnImgEntryBytes);
 
@@ -1241,10 +1464,13 @@ struct GcnPipeShader {
     bool     uses_front_face = false;
     bool     uses_instance_id = false;
     bool     vs_primid = false; // VS: exports VSPrimID, needs VGT_PRIMITIVEID_EN and VGPR_COMP_CNT 2
+    bool     edge_flag = false; // VS: exports the edge flag (misc vector y), needs USE_VTX_EDGE_FLAG
     bool     writes_point_size = false, writes_layer = false;
-    uint8_t  clip_dist_mask = 0u;
-    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
+    uint8_t  clip_dist_mask = 0u, cull_dist_mask = 0u; // VS: the slots of the 8 distances, clip ones first
+    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and distance vectors after it
     bool     uses_kill = false;
+    bool     writes_mem = false;  // stores or atomics on storage buffers or images
+    bool     early_depth = false; // FS: Module::early_depth
     bool     writes_depth = false;
     bool     writes_mask = false;    // FS: Sem::kSampleMask output (MRTZ B)
     bool     per_sample = false;     // FS: gpu::shader::per_sample() of the module
@@ -1261,9 +1487,19 @@ struct GcnPipeShader {
     // Geometry: ESGS vec4 slots per vertex (ES, GS), GSVS dwords per vertex and output vertices (GS, copy shader)
     bool     es = false, gs_copy = false;
     uint16_t esgs_slots = 0u, gsvs_comps = 0u, gs_max_vert = 0u;
+    uint8_t  gs_streams = 1u;         // GS, copy shader: vertex streams, gsvs_comps each
     uint8_t  so_nbuf = 0u;            // VS: stream output buffers (SO_EN, SO_BASE0..n-1_EN)
+    // Tessellation: LS, HS: bytes per input vertex in LDS; HS: output vertices, bytes per output vertex and per patch
+    // in LDS, offchip ring slots per vertex and per patch; TES: its slots per vertex, the patch id (VGPR_COMP_CNT 3)
+    bool     ls = false, hs = false;
+    uint16_t lds_in_stride = 0u, lds_out_vtx = 0u, lds_out_patch = 0u;
+    uint8_t  hs_out_cp = 0u, hs_domain = 0u;
+    uint8_t  tess_vtx_slots = 0u, tess_patch_slots = 0u;
+    bool     tes_primid = false;
+    bool     uses_tess_primid = false; // HS, TES: reads the patch id (IA SWITCH_ON_EOI)
     struct GcnSoKey* so = nullptr;    // VS: the stream output or ES slots compiled for, owned
     struct GcnGsInfo* gsi = nullptr;  // GS: its inputs, primitives and copy shader, owned
+    struct GcnTessIo* tio = nullptr;  // TCS, TES: GcnTessIo, owned
     struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
@@ -1289,8 +1525,9 @@ struct GcnPipeShader {
 // Stream output a VS variant was compiled for
 struct GcnSoKey {
     gpu::Vec<gpu::pipe::StreamDecl> decl;
-    uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {};
+    uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {}, stream[abi::kPipeMaxStreamBuffers] = {};
     gpu::Vec<GcnGsIn> es; // ES variant: the GS inputs
+    gpu::Vec<GcnGsIn> ls, tes_vtx, tes_patch; // LS variant: the TCS inputs; HS variant: the TES inputs
 };
 struct GcnGsInfo {
     gpu::Vec<GcnGsIn> in;            // per-vertex inputs in ESGS slot order
@@ -1298,6 +1535,15 @@ struct GcnGsInfo {
     GcnPipeShader* copy = nullptr;   // VS stage reading the GSVS ring
     gpu::shader::GsPrim in_prim = gpu::shader::GsPrim::kPoints, out_prim = gpu::shader::GsPrim::kPoints;
     uint8_t invocations = 1u;
+    uint8_t streams = 1u;
+};
+// Control and evaluation shaders: the per-vertex inputs (TCS: the LS stores them, TES: the HS stores them), the TES's
+// patch inputs and domain; owned by the shader created from the module
+struct GcnTessIo {
+    gpu::Vec<GcnGsIn> vtx, patch;
+    gpu::shader::Domain domain = gpu::shader::Domain::kTriangles;
+    gpu::shader::Spacing spacing = gpu::shader::Spacing::kEqual;
+    bool ccw = true, points = false;
 };
 struct GcnPsVariants {
     gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module

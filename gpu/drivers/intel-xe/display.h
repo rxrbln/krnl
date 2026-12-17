@@ -62,6 +62,13 @@ struct Plane {
     uint32_t wm_trans = 0;
 };
 
+// What the primary plane shows: linear rows or Y tiles
+struct PlaneFb {
+    uint64_t gtt = 0;
+    uint32_t pitch = 0;
+    bool tiled_y = false;
+};
+
 struct Display {
     uint32_t ref_khz = 0;      // CDCLK / DPLL reference (DSSM)
     uint32_t cdclk_khz = 0, cdclk_vco = 0, voltage = 0;
@@ -77,6 +84,8 @@ struct Display {
     uint32_t wm_levels = 0;
     uint32_t sagv_block_us = 0;
     Plane primary, cursor;
+    uint32_t wm_tiled[8]{}; // PLANE_WM for Y tiles
+    PlaneFb shown;
     uint64_t fb_gtt = 0;       // GGTT address of FbDev::pixels (offset 0 of the gpu-srv pool)
     uint32_t cur_hot_x = 0, cur_hot_y = 0;
     bool cur_visible = false;
@@ -120,8 +129,8 @@ bool gmbus_edid(Device& d, uint32_t pin, gpu::Vec<uint8_t>& out);
 // modeset.cc
 bool modeset(Device& d, Output& o, const ModeTiming& m);
 void modeset_off(Device& d);
-bool plane_enable(Device& d, uint64_t gtt, uint32_t pitch);
-bool plane_flip(Device& d, uint64_t gtt, bool vsync);
+bool plane_enable(Device& d, const PlaneFb& fb);
+bool plane_flip(Device& d, const PlaneFb& fb, bool vsync);
 bool cursor_update(Device& d, int32_t x, int32_t y, bool visible);
 void wm_read_latency(Device& d);
 

@@ -77,6 +77,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     Device& d = *dp;
     d.sys.init(&ring);
     d.devid = pinfo.device;
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     if (!abi::pci_bar_va(pinfo, 0) || pinfo.bar[0].map_size < kRegBytes || !abi::pci_bar_va(pinfo, 2)) {
         d.log("probe: BAR0 address ", pinfo.bar[0].addr, " mapped ", pinfo.bar[0].map_size);
         d.log("probe: BAR2 address ", pinfo.bar[2].addr, " mapped ", pinfo.bar[2].map_size);
@@ -97,6 +98,13 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     if (!lmem_ready(d)) return nullptr;
     fw_init(d);
+    if (engines_stop(d)) { // the display only reads LMEM: nothing uses memory of an earlier driver now
+        const int32_t kept = d.sys.dma_keep(d.bdf, true);
+        if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device"), nullptr;
+        if (kept < 0) d.log("probe: memory is not kept after a crash, error ", static_cast<uint32_t>(-kept));
+    } else {
+        d.log("probe: engines do not stop");
+    }
     if (!lmem_init(d) || !ggtt_init(d, kRegBytes - kGsmOffset) || !pool_init(d)) return nullptr;
 
     FbDev& b = d.base;
@@ -132,6 +140,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             if (render_init(d) && rect_init(d)) {
                 render_hook(d);
                 sysmem_hook(d);
+                color_hooks(d);
                 set_info(d, " 3d");
             } else {
                 set_info(d, " 3d failed: ");

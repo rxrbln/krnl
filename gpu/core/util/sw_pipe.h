@@ -32,6 +32,8 @@ bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw,
                   uint64_t* samples = nullptr, pipe::PrimCount* prims = nullptr);
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear);
+// The texel of fmt that a colour clear writes (integer formats from color_bits); false for formats without one
+bool sw_pack_clear(abi::PipeFmt fmt, const pipe::Clear& clear, uint8_t out[16]);
 // Scaled copy between color surfaces with format conversion; same-format unscaled copies are exact
 // (and the only form allowed for depth/stencil). Rects must lie inside both surfaces.
 bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, const pipe::Rect& dr,

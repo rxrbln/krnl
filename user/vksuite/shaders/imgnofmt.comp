@@ -1,0 +1,37 @@
+#version 450
+#extension GL_EXT_shader_image_load_formatted : require
+// imgfmt.comp without format qualifiers: the bound views decide (StorageImageRead/WriteWithoutFormat)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform image2D f32;
+layout(binding = 1) uniform image2D f16;
+layout(binding = 2) uniform image2D sn8;
+layout(binding = 3) uniform image2D r32;
+layout(binding = 4) uniform iimage2D i16;
+layout(binding = 5) uniform uimage2D u8;
+layout(binding = 6) uniform uimage2DArray arr;
+layout(std430, binding = 7) buffer O { uvec4 v[]; } o;
+layout(push_constant) uniform P { uint pass; uint row0; } pc;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(f32);
+    if (pc.pass == 0u) {
+        vec4 f = vec4(p, 0.5, -1.0) * vec4(0.125, -0.25, 1.0, 1.0);
+        imageStore(f32, p, f);
+        imageStore(f16, p, f);
+        imageStore(sn8, p, vec4(p - 16, 127, -127) / 127.0);
+        imageStore(r32, p, f.yxzw);
+        imageStore(i16, p, ivec4(p - 16, -32768, 32767));
+        imageStore(u8, p, uvec4(p, 255, 1));
+        for (int l = 0; l < imageSize(arr).z; ++l) imageStore(arr, ivec3(p, l), uvec4(p, l, 0xffffffffu));
+        return;
+    }
+    if (p.y < int(pc.row0)) return;
+    uint at = uint((p.y - int(pc.row0)) * size.x + p.x) * 7u;
+    if (at + 6u >= uint(o.v.length())) return;
+    o.v[at] = floatBitsToUint(imageLoad(f32, p));
+    o.v[at + 1u] = floatBitsToUint(imageLoad(f16, p));
+    o.v[at + 2u] = uvec4(ivec4(round(imageLoad(sn8, p) * 127.0)));
+    o.v[at + 3u] = floatBitsToUint(imageLoad(r32, p));
+    o.v[at + 4u] = uvec4(imageLoad(i16, p));
+    o.v[at + 5u] = imageLoad(u8, p);
+    o.v[at + 6u] = imageLoad(arr, ivec3(p, (p.x + p.y) % 3));
+}

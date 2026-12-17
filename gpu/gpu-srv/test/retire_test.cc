@@ -66,9 +66,9 @@ struct Client {
         memcpy(mem() + 4096, cmd.data(), cmd.size() * 4);
         return call(r) >= 0;
     }
-    bool shader(uint32_t id) {
+    bool shader(uint32_t id, int stage = 0) {
         static const auto prog = soft::build("void main() { gl_Position = gl_Vertex; }", "void main() { gl_FragColor = vec4(1.0); }");
-        const std::vector<uint8_t>& w = prog->wire[0];
+        const std::vector<uint8_t>& w = prog->wire[stage];
         std::vector<uint32_t> cmd(2 + (w.size() + 3) / 4);
         cmd[0] = id, cmd[1] = static_cast<uint32_t>(w.size());
         memcpy(&cmd[2], w.data(), w.size());
@@ -134,6 +134,27 @@ void without_fences() {
     check(g_waits == waits + 2 && g_destroyed == destroyed + 2, "the same when a client leaves");
 }
 
+// A draw the driver refuses, with no software stand-in, fails and lists the driver's reason
+void refusal() {
+    Client c(14);
+    const auto listed = [] {
+        gpu::Vec<char> v;
+        gpusrv::pipe_sw_stats(v), (void)v.push('\0');
+        return strstr(v.data(), "pipe_fail[draw:test_refusal]=1") != nullptr;
+    };
+    check(c.shader(1) && c.shader(2, 1) && c.submit({1, 2}, GpuCmdOp::kPipeBindShaders), "shaders");
+    const fb::FbDev card = g_card;
+    g_card.pipe_draw_supported = [](fb::FbDev* d, const gpu::pipe::State&, const gpu::pipe::Draw&) {
+        return d->pipe_reason = "test refusal", false;
+    };
+    g_card.pixels = nullptr; // no software stand-in
+    const bool before = listed();
+    const bool drawn = c.submit({static_cast<uint32_t>(abi::PipePrim::kTriangles), 0, 3, 1, 0}, GpuCmdOp::kPipeDraw);
+    g_card.pipe_draw_supported = card.pipe_draw_supported, g_card.pixels = card.pixels;
+    check(!before && !drawn && listed(), "a refused draw fails and lists the driver's reason");
+    c.leave();
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -157,6 +178,7 @@ int main() {
     shaders();
     memory();
     without_fences();
+    refusal();
     printf("retire_test: %d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);
     _Exit(g_failed != 0);

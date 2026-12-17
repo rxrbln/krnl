@@ -290,7 +290,7 @@ bool load_segment(const hal::HalOps& ops,
                 res.bss_end = static_cast<hal::VirtAddr>(page_va);
                 page_flags |= hal::kMapRead | hal::kMapWrite;
             }
-            pa = pmm.alloc_page();
+            pa = pmm.alloc_page(PageUse::kUser);
             if (pa == 0) {
                 return false;
             }

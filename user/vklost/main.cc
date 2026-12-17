@@ -1,12 +1,15 @@
 // An endless draw in Vulkan: who gets VK_ERROR_DEVICE_LOST and as what the server counts them. Three processes: one hangs
 // the GPU, one has work queued behind it, one has none. The first two go on with a new device. With an argument: only one
-// process that hangs. Needs a driver that resets the GPU, so no test script starts it.
+// process that hangs. "busy": all three while other programs draw. "long": a draw that makes progress for hours, "refused": a
+// process that hangs the GPU three times.
+// Needs a driver that resets the GPU, so no test script starts it.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "vk/vk_int.h"
 #include "abi/endian.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
+#include "libc/string.h"
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -16,6 +19,7 @@ namespace {
 
 constexpr uint32_t kW = 64, kH = 64;
 const char* who = "";
+bool others_draw = false;
 int checks, failed;
 
 uint64_t ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return uint64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000; }
@@ -148,7 +152,7 @@ struct Dev {
         return true;
     }
     // The copy sends the mapped memory first, for which the server waits: without it draws queue up behind those of others
-    VkResult draw(int k, int n, bool copy = true) {
+    VkResult draw(int k, int n, bool copy = true, uint32_t instances = 1) {
         VkCommandBufferBeginInfo b{};
         b.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         vkResetFences(d, 1, &fence), vkBeginCommandBuffer(cmd, &b);
@@ -160,7 +164,7 @@ struct Dev {
         vkCmdBeginRenderPass(cmd, &r, VK_SUBPASS_CONTENTS_INLINE), vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         const int push[2] = {k, n};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, push);
-        vkCmdBeginQuery(cmd, query, 0, VK_QUERY_CONTROL_PRECISE_BIT), vkCmdDraw(cmd, 3, 1, 0, 0), vkCmdEndQuery(cmd, query, 0);
+        vkCmdBeginQuery(cmd, query, 0, VK_QUERY_CONTROL_PRECISE_BIT), vkCmdDraw(cmd, 3, instances, 0, 0), vkCmdEndQuery(cmd, query, 0);
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy c{};
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, c.imageExtent = {kW, kH, 1};
@@ -202,14 +206,13 @@ struct Dev {
     }
 };
 
-// What the server counts for this process
-void counts(uint32_t guilty, uint32_t innocent, uint32_t unknown) {
-    uint32_t id;
-    size_t bytes;
-    const uint8_t* res = vki::drm_shm(id, bytes) + sizeof(abi::DrmReq);
+// What the server counts for a device (its own gpu-srv client)
+void counts(const Dev& dev, uint32_t guilty, uint32_t innocent, uint32_t unknown) {
+    vki::Window w(dev.d->file);
+    const uint8_t* res = w.payload();
     abi::DrmReq r{};
-    r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus), r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
-    check(vki::drm_call(r, nullptr), "reset status");
+    r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus), r.cs_shm_id = w.id, r.cs_shm_off = sizeof(abi::DrmReq);
+    check(w.call(r, nullptr), "reset status");
     const uint32_t g = abi::rd_le32(res + 4), i = abi::rd_le32(res + 8), u = abi::rd_le32(res + 12);
     printf("%s: guilty %u, innocent %u, unknown %u, flags %x\n", who, g, i, u, abi::rd_le32(res + 16));
     check(g == guilty && i == innocent && u == unknown, "the counts");
@@ -226,6 +229,7 @@ bool begin() {
 int end() { return printf("%s: %d checks, %d failed\n", who, checks, failed), failed != 0; }
 
 // Draws all the time, one draw after the other, so one waits behind the endless one
+// others_draw: the server may have waited for another program, then nothing of this one was on the engine
 int queued() {
     who = "queued";
     Dev a, b;
@@ -245,7 +249,8 @@ int queued() {
     printf("%s: longest draw %lu ms, number %lu\n", who, static_cast<unsigned long>(longest), static_cast<unsigned long>(at));
     check(!wrong, "wrong samples without an error", wrong);
     printf("%s: result %d after %u draws and %lu ms\n", who, r, n, static_cast<unsigned long>(ms() - t));
-    want(r, VK_ERROR_DEVICE_LOST, "its work was lost"), a.lost(), counts(0, 1, 0);
+    if (others_draw && r == VK_SUCCESS) a.right("nothing was lost"), counts(a, 0, 0, 0);
+    else want(r, VK_ERROR_DEVICE_LOST, "its work was lost"), a.lost(), counts(a, 0, 1, 0);
     if (b.open()) b.right("a new device"), b.close();
     a.close();
     return end();
@@ -256,7 +261,7 @@ int without() {
     who = "without work";
     Dev a;
     if (!begin() || !a.open()) return 1;
-    a.right("before"), pause_ms(5000), a.right("after"), counts(0, 0, 0), a.close();
+    a.right("before"), pause_ms(5000), a.right("after"), counts(a, 0, 0, 0), a.close();
     return end();
 }
 
@@ -270,16 +275,67 @@ int hangs(bool alone) {
     const bool at_submit = r != VK_SUCCESS; // which waits when the host reads what the commands wrote
     if (!at_submit) r = a.wait();
     printf("%s: result %d of %s after %lu ms\n", who, r, at_submit ? "vkQueueSubmit" : "the wait", static_cast<unsigned long>(ms() - t));
-    want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), a.lost(), counts(1, 0, 0);
-    if (b.open()) b.right("a new device"), b.right("again"), a.lost(), b.right("beside the lost one"), b.close();
-    a.close(), counts(1, 0, 0);
+    want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), a.lost(), counts(a, 1, 0, 0);
+    if (b.open()) b.right("a new device"), counts(b, 0, 0, 0), b.right("again"), a.lost(), b.right("beside the lost one"), b.close();
+    a.close();
+    return end();
+}
+
+int takes_long() {
+    who = "long";
+    Dev a, b;
+    if (!begin() || !a.open()) return 1;
+    a.right("before");
+    const uint64_t t = ms();
+    VkResult r = a.draw(0, 1000, false, 1u << 24); // the most instances the server takes
+    if (r == VK_SUCCESS) r = a.wait();
+    const uint64_t took = ms() - t;
+    printf("%s: result %d after %lu ms\n", who, r, static_cast<unsigned long>(took));
+    want(r, VK_ERROR_DEVICE_LOST, "the long draw"), check(took >= 9500 && took < 12000, "the time limit", long(took)), counts(a, 1, 0, 0);
+    if (b.open()) b.right("a new device"), b.close();
+    a.close();
+    return end();
+}
+
+// The other process starts with its work after the last reset
+int refused() {
+    int done[2];
+    if (pipe(done)) return 1;
+    const pid_t other = fork();
+    if (!other) {
+        who = "other process";
+        char c;
+        close(done[1]), (void)read(done[0], &c, 1);
+        Dev a;
+        if (!begin() || !a.open()) exit(1);
+        a.right("after the refusal"), counts(a, 0, 0, 0), a.close(), exit(end());
+    }
+    who = "refused";
+    if (!begin()) return 1;
+    for (uint32_t i = 1; i <= 3; ++i) {
+        Dev a;
+        if (!a.open()) return 1;
+        VkResult r = a.draw(1, 1, false);
+        if (r == VK_SUCCESS) r = a.wait();
+        want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), counts(a, 1, 0, 0), a.close();
+    }
+    const float prio = 1;
+    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &prio};
+    VkDeviceCreateInfo di{};
+    di.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, di.queueCreateInfoCount = 1, di.pQueueCreateInfos = &qi;
+    VkDevice d;
+    want(vkCreateDevice(phys, &di, nullptr, &d), VK_ERROR_DEVICE_LOST, "a fourth device");
+    close(done[0]), close(done[1]);
+    int st = -1;
+    waitpid(other, &st, 0), check(!st, "the other process", st);
     return end();
 }
 
 } // namespace
 
-extern "C" int main(int argc, char**) {
-    if (argc > 1) return hangs(true);
+extern "C" int main(int argc, char** argv) {
+    others_draw = argc > 1 && !strcmp(argv[1], "busy");
+    if (argc > 1 && !others_draw) return !strcmp(argv[1], "long") ? takes_long() : !strcmp(argv[1], "refused") ? refused() : hangs(true);
     int (*const others[])() = {queued, without};
     pid_t pid[2];
     for (int i = 0; i < 2; ++i)

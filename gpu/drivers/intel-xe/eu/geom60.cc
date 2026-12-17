@@ -284,7 +284,9 @@ struct Lower {
 
 } // namespace
 
-const char* lower_gs6(const S::Module& in, const CgOptions& o, S::Module& out) { return Lower{in, o, out}.run(); }
+const char* lower_gs6(const S::Module& in, const CgOptions& o, S::Module& out) {
+    return S::vertex_streams(in) > 1 ? "geometry shader with vertex streams" : Lower{in, o, out}.run();
+}
 
 // g0 header with the primitive id and topology, g1 stream output indices and their maxima, push constants, then the slots of
 // every input vertex, two to a register
@@ -417,7 +419,7 @@ bool stream_pass(const gpu::shader::Module& vs, gpu::shader::GsPrim prim, bool p
     for (const S::Io& io : vs.outputs) out.input(io.sem, io.index), out.output(io.sem, io.index, io.mask);
     if (prim_id) out.input(S::Sem::kPrimitiveId), out.output(S::Sem::kPrimitiveId, 0, 1);
     for (uint32_t v = 0; v < n; ++v) {
-        for (uint32_t i = 0; i < out.outputs.size(); ++i) out.emit(S::Op::kMov, S::odst(i, out.outputs[i].mask), S::gsrc(gs_prim_input(out.inputs[i].sem) ? 0 : v, i));
+        for (uint32_t i = 0; i < out.outputs.size(); ++i) out.emit(S::Op::kMov, S::odst(i, out.outputs[i].mask), S::gsrc(prim_input(out.inputs[i].sem) ? 0 : v, i));
         out.emit(S::Op::kEmit);
     }
     return !out.failed();

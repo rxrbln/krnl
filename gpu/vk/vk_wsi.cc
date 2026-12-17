@@ -15,28 +15,28 @@ VkDisplayModeKHR the_mode(VkPhysicalDevice p) { return handle<VkDisplayModeKHR>(
 const VkDisplayModeParametersKHR& current_mode(VkPhysicalDevice p) {
     VkInstance_T& inst = *p->inst;
     Display& d = inst.display;
+    if (__atomic_load_n(&d.queried, __ATOMIC_ACQUIRE)) return d.mode;
+    Guard g(d.lock);
     if (d.queried) return d.mode;
-    d.queried = true;
     d.mode.visibleRegion = {inst.conn.width, inst.conn.height};
     d.mode.refreshRate = 60000;
-    uint32_t id;
-    size_t bytes;
-    uint8_t* shm = drm_shm(id, bytes);
+    Window win;
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kModeGetModes);
-    r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq), r.cs_bytes = static_cast<uint32_t>(bytes - sizeof(abi::DrmReq));
+    r.cs_shm_id = win.id, r.cs_shm_off = sizeof(abi::DrmReq), r.cs_bytes = static_cast<uint32_t>(win.payload_bytes());
     abi::DrmResp resp{};
-    if (!drm_call(r, &resp)) return d.mode;
-    const size_t n = resp.size / sizeof(abi::DrmModeInfo);
+    if (!win.call(r, &resp)) resp.size = 0; // the defaults stand
+    const size_t n = (resp.size < win.payload_bytes() ? resp.size : win.payload_bytes()) / sizeof(abi::DrmModeInfo);
     for (size_t i = 0; i < n; ++i) {
         abi::DrmModeInfo m;
-        __builtin_memcpy(&m, shm + sizeof(abi::DrmReq) + i * sizeof(m), sizeof(m));
+        __builtin_memcpy(&m, win.payload() + i * sizeof(m), sizeof(m));
         const bool cur = (m.flags & abi::kDrmModeFlagCurrent) || (m.width == inst.conn.width && m.height == inst.conn.height);
         if (cur && m.refresh_hz) {
             d.mode.refreshRate = m.refresh_hz * 1000u;
             if (m.flags & abi::kDrmModeFlagCurrent) break;
         }
     }
+    __atomic_store_n(&d.queried, true, __ATOMIC_RELEASE);
     return d.mode;
 }
 
@@ -50,7 +50,7 @@ void release_images(VkDevice device, Swapchain* sc) {
         abi::DrmReq pf{};
         pf.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip);
         pf.handle = abi::kDrmHandleScanout;
-        drm_call(pf, nullptr);
+        drm_call(pf, nullptr, device->file);
     }
     for (Image* img : sc->images) {
         gem_close(*device, img->gem);
@@ -164,6 +164,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDisplayPlaneSurfaceKHR(VkInstance instanc
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* ci,
                                                     const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {
+    Guard g(device->lock);
     auto* sc = make<Swapchain>(pick(device, pAllocator));
     if (!sc) return VK_ERROR_OUT_OF_HOST_MEMORY;
     sc->extent = ci->imageExtent, sc->format = ci->imageFormat, sc->mode = ci->presentMode;
@@ -180,11 +181,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
         abi::DrmReq r{};
         r.width = ci->imageExtent.width, r.height = ci->imageExtent.height, r.bpp = 32;
         // video memory images flip to scanout; others are copied by kPresent
-        r.flags = abi::kGemFlagVram;
-        img->gem = gem_create(r);
+        r.flags = abi::kGemFlagVram, r.x = image_use(ci->imageUsage) | abi::kTexUseTarget | abi::kTexUseScanout;
+        img->gem = gem_create(*device, r);
         if (!img->gem) {
-            r.flags = abi::kGemFlagShm;
-            img->gem = gem_create(r);
+            r.flags = abi::kGemFlagShm, r.x = 0;
+            img->gem = gem_create(*device, r);
         }
         if (!img->gem) {
             release_images(device, sc);
@@ -197,6 +198,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     Swapchain* sc = VKO(Swapchain, swapchain);
     if (!sc) return;
     release_images(device, sc);
@@ -219,6 +221,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice, VkSwapchainKHR 
 // Presentation completes within vkQueuePresentKHR, so every image is available at once.
 VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t, VkSemaphore sem, VkFence fence,
                                                      uint32_t* pIndex) {
+    Guard g(device->lock);
     if (device->cs.lost) return VK_ERROR_DEVICE_LOST;
     Swapchain* sc = VKO(Swapchain, swapchain);
     *pIndex = sc->next;

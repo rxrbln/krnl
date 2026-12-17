@@ -107,8 +107,8 @@ inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint3
     return ring_call(ring, sqe) == 0 ? static_cast<uintptr_t>(va) : 0;
 }
 
-inline int32_t shm_unmap(abi::IoRing& ring, uint32_t id) {
-    return ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, id, 0, 0, 0, 201));
+inline int32_t shm_unmap(abi::IoRing& ring, uint32_t id, uint32_t flags = 0) {
+    return ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, id, 0, 0, flags, 201));
 }
 
 // Scoped view over a single subpath carried by an IpcMsg (either inline in
@@ -349,19 +349,22 @@ inline int32_t futex_wake(abi::IoRing& ring, volatile uint32_t* addr, uint32_t m
                                     reinterpret_cast<uintptr_t>(addr), sizeof(uint32_t), max_wake, 152));
 }
 
+// Without contention it takes no system call.
 struct Mutex {
-    volatile uint32_t state{0}; // 0 = unlocked, 1 = locked
+    volatile uint32_t state{0}; // 0 free, 1 held, 2 held and waited for
 
+    bool try_lock() {
+        uint32_t is = 0;
+        return __atomic_compare_exchange_n(&state, &is, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    }
     void lock(abi::IoRing& ring) {
-        while (__atomic_exchange_n(&state, 1u, __ATOMIC_ACQUIRE) != 0u) {
-            futex_wait(ring, &state, 1u);
-        }
+        if (try_lock()) return;
+        while (__atomic_exchange_n(&state, 2u, __ATOMIC_ACQUIRE) != 0u) futex_wait(ring, &state, 2u);
     }
-
     void unlock(abi::IoRing& ring) {
-        __atomic_store_n(&state, 0u, __ATOMIC_RELEASE);
-        futex_wake(ring, &state, 1u);
+        if (__atomic_exchange_n(&state, 0u, __ATOMIC_RELEASE) == 2u) futex_wake(ring, &state, 1u);
     }
+    void reset() { state = 0; } // in a fork child: the holder is not there
 };
 
 // Microseconds since boot from /dev/time ("uptime_ms=... ticks=... us=<n>"), 0 without a clock

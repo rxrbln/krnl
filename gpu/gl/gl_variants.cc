@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "gl/gl.h"
+#include "core/util/sw_fmt.h"
 
 namespace {
 
@@ -13,6 +14,7 @@ inline float nf(GLubyte c) { return c / 255.0f; }
 inline float nf(GLushort c) { return c / 65535.0f; }
 inline float nf(GLuint c) { return static_cast<float>(c / 4294967295.0); }
 template <typename T> inline float pf(T c) { return static_cast<float>(c); }
+inline float hf(GLhalfNV h) { return gpu::sw::h2f(h); }
 
 } // namespace
 
@@ -150,6 +152,40 @@ VA(s, GLshort) VA(d, GLdouble)
 VA4V(s, GLshort) VA4V(d, GLdouble) VA4V(b, GLbyte) VA4V(i, GLint) VA4V(ub, GLubyte) VA4V(us, GLushort) VA4V(ui, GLuint)
 VA4N(b, GLbyte) VA4N(s, GLshort) VA4N(i, GLint) VA4N(ub, GLubyte) VA4N(us, GLushort) VA4N(ui, GLuint)
 void glVertexAttrib4Nub(GLuint i, GLubyte x, GLubyte y, GLubyte z, GLubyte w) { glVertexAttrib4f(i, nf(x), nf(y), nf(z), nf(w)); }
+
+// NV_half_float: the conventional attributes from half-precision components
+void glVertex2hNV(GLhalfNV x, GLhalfNV y) { glVertex2f(hf(x), hf(y)); }
+void glVertex2hvNV(const GLhalfNV* v) { if (v) glVertex2f(hf(v[0]), hf(v[1])); }
+void glVertex3hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z) { glVertex3f(hf(x), hf(y), hf(z)); }
+void glVertex3hvNV(const GLhalfNV* v) { if (v) glVertex3f(hf(v[0]), hf(v[1]), hf(v[2])); }
+void glVertex4hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z, GLhalfNV w) { glVertex4f(hf(x), hf(y), hf(z), hf(w)); }
+void glVertex4hvNV(const GLhalfNV* v) { if (v) glVertex4f(hf(v[0]), hf(v[1]), hf(v[2]), hf(v[3])); }
+void glNormal3hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z) { glNormal3f(hf(x), hf(y), hf(z)); }
+void glNormal3hvNV(const GLhalfNV* v) { if (v) glNormal3f(hf(v[0]), hf(v[1]), hf(v[2])); }
+void glColor3hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b) { glColor3f(hf(r), hf(g), hf(b)); }
+void glColor3hvNV(const GLhalfNV* v) { if (v) glColor3f(hf(v[0]), hf(v[1]), hf(v[2])); }
+void glColor4hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b, GLhalfNV a) { glColor4f(hf(r), hf(g), hf(b), hf(a)); }
+void glColor4hvNV(const GLhalfNV* v) { if (v) glColor4f(hf(v[0]), hf(v[1]), hf(v[2]), hf(v[3])); }
+void glTexCoord1hNV(GLhalfNV s) { glTexCoord1f(hf(s)); }
+void glTexCoord1hvNV(const GLhalfNV* v) { if (v) glTexCoord1f(hf(v[0])); }
+void glTexCoord2hNV(GLhalfNV s, GLhalfNV t) { glTexCoord2f(hf(s), hf(t)); }
+void glTexCoord2hvNV(const GLhalfNV* v) { if (v) glTexCoord2f(hf(v[0]), hf(v[1])); }
+void glTexCoord3hNV(GLhalfNV s, GLhalfNV t, GLhalfNV r) { glTexCoord3f(hf(s), hf(t), hf(r)); }
+void glTexCoord3hvNV(const GLhalfNV* v) { if (v) glTexCoord3f(hf(v[0]), hf(v[1]), hf(v[2])); }
+void glTexCoord4hNV(GLhalfNV s, GLhalfNV t, GLhalfNV r, GLhalfNV q) { glTexCoord4f(hf(s), hf(t), hf(r), hf(q)); }
+void glTexCoord4hvNV(const GLhalfNV* v) { if (v) glTexCoord4f(hf(v[0]), hf(v[1]), hf(v[2]), hf(v[3])); }
+void glMultiTexCoord1hNV(GLenum u, GLhalfNV s) { glMultiTexCoord1f(u, hf(s)); }
+void glMultiTexCoord1hvNV(GLenum u, const GLhalfNV* v) { if (v) glMultiTexCoord1f(u, hf(v[0])); }
+void glMultiTexCoord2hNV(GLenum u, GLhalfNV s, GLhalfNV t) { glMultiTexCoord2f(u, hf(s), hf(t)); }
+void glMultiTexCoord2hvNV(GLenum u, const GLhalfNV* v) { if (v) glMultiTexCoord2f(u, hf(v[0]), hf(v[1])); }
+void glMultiTexCoord3hNV(GLenum u, GLhalfNV s, GLhalfNV t, GLhalfNV r) { glMultiTexCoord3f(u, hf(s), hf(t), hf(r)); }
+void glMultiTexCoord3hvNV(GLenum u, const GLhalfNV* v) { if (v) glMultiTexCoord3f(u, hf(v[0]), hf(v[1]), hf(v[2])); }
+void glMultiTexCoord4hNV(GLenum u, GLhalfNV s, GLhalfNV t, GLhalfNV r, GLhalfNV q) { glMultiTexCoord4f(u, hf(s), hf(t), hf(r), hf(q)); }
+void glMultiTexCoord4hvNV(GLenum u, const GLhalfNV* v) { if (v) glMultiTexCoord4f(u, hf(v[0]), hf(v[1]), hf(v[2]), hf(v[3])); }
+void glFogCoordhNV(GLhalfNV f) { glFogCoordf(hf(f)); }
+void glFogCoordhvNV(const GLhalfNV* f) { if (f) glFogCoordf(hf(f[0])); }
+void glSecondaryColor3hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b) { glSecondaryColor3f(hf(r), hf(g), hf(b)); }
+void glSecondaryColor3hvNV(const GLhalfNV* v) { if (v) glSecondaryColor3f(hf(v[0]), hf(v[1]), hf(v[2])); }
 
 // Matrices in double precision.
 void glLoadMatrixd(const GLdouble* m) {

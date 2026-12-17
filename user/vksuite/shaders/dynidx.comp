@@ -1,0 +1,22 @@
+#version 450
+// Dynamically indexed arrays of uniform blocks, storage blocks and storage images: loads, stores, atomics and sizes
+layout(local_size_x = 4) in;
+layout(push_constant) uniform P { int i; } pc;
+layout(set = 0, binding = 0) uniform U { uvec4 v; } u[3];
+layout(std430, set = 0, binding = 1) buffer S { uint n[]; } s[2];
+layout(set = 0, binding = 2, r32ui) uniform uimage2D img[2];
+layout(std430, set = 0, binding = 3) buffer O { uint o[16]; } outb;
+void main() {
+    const uint k = gl_LocalInvocationID.x;
+    const int i = pc.i, j = pc.i ^ 1;
+    outb.o[k] = u[i + 1].v[k];
+    outb.o[4 + k] = uint(s[j].n.length());
+    atomicAdd(s[i].n[k], k + 1u);
+    s[j].n[k] = s[j].n[k] * 2u;
+    imageAtomicAdd(img[i], ivec2(int(k), 0), 5u);
+    imageStore(img[j], ivec2(int(k), 0), uvec4(imageLoad(img[j], ivec2(int(k), 0)).x + 100u));
+    if (k == 0u) {
+        const ivec2 z = imageSize(img[j]);
+        outb.o[8] = uint(z.x), outb.o[9] = uint(z.y);
+    }
+}

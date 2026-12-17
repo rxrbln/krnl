@@ -43,7 +43,7 @@ inline int32_t sw_f2i(float f) {
 }
 
 // Fast 64-bit aligned color clear (from mesa-remeber swrast f02f120).
-void sw_clear_color32(const SwSurface& dst, uint32_t rgb);
+void sw_clear_color32(const SwSurface& dst, uint32_t argb);
 
 // Fast 64-bit aligned 16-bit depth clear (from mesa-remeber swrast f02f120).
 void sw_clear_depth16(const SwDepthSurface& zbuf, uint16_t z16);

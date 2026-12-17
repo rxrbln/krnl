@@ -180,7 +180,7 @@ void tile_swizzle(S::Module& m, uint32_t p, uint32_t t, uint32_t q, bool to_w) {
 }
 
 // Depth and stencil texel copy (ZsCopy): c0 = dl, sl, c1 = scale, offset, c2 = destination pixel bounds.
-// w: both are images in W tiles seen as Y tiles, c3 = first row of the destination and the source.
+// w: both are images in W tiles seen as Y tiles, c3 = first texel of the destination and the source.
 // scaled: c4 to c6 (step_texel) give the source pixel instead of c1.
 S::Module zs_fs(bool w, bool scaled) {
     S::Module m;
@@ -197,7 +197,7 @@ S::Module zs_fs(bool w, bool scaled) {
     if (w) {
         tile_swizzle(m, p, t, q, true);
         m.emit(S::Op::kMov, S::rdst(t, 3), S::rsrc(p));
-        m.emit(S::Op::kISub, S::rdst(t, 2), S::rsrc(t), S::csrc(0, 3, S::swz_rep(0)));
+        m.emit(S::Op::kISub, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 3, XY));
     }
     // pixel p and sample bits s of the destination texel t
     m.emit(S::Op::kIAdd, S::rdst(n, 3), S::csrc(0, 0, XY), S::msrc(one));
@@ -233,8 +233,7 @@ S::Module zs_fs(bool w, bool scaled) {
     m.emit(S::Op::kShl, S::rdst(p, 3), S::rsrc(p), S::rsrc(n));
     m.emit(S::Op::kOr, S::rdst(p, 3), S::rsrc(p), S::rsrc(s));
     if (w) {
-        m.emit(S::Op::kMov, S::rdst(t, 3), S::rsrc(p));
-        m.emit(S::Op::kIAdd, S::rdst(t, 2), S::rsrc(t), S::csrc(0, 3, S::swz_rep(1)));
+        m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(p), S::csrc(0, 3, ZW));
         tile_swizzle(m, p, t, q, false);
     }
     m.emit(S::Op::kMov, S::rdst(p, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
@@ -243,30 +242,32 @@ S::Module zs_fs(bool w, bool scaled) {
     return m;
 }
 
-// Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles.
-// c0 = width, height, first row of the image. to: the W tiles are the target.
+// Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles. to: the W tiles are
+// the target. c0 = width, height, first texel of the rectangle in W tiles (else of the image), c1 = first texel read
 S::Module w_fs(bool to) {
     S::Module m;
     m.stage = S::Stage::kFragment;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective), o = m.output(S::Sem::kColor);
     m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
-    m.cbuf(0, 1);
+    m.cbuf(0, 2);
     const uint32_t t = m.temp(), p = m.temp(), q = m.temp();
-    const auto X = S::swz_rep(0), Y = S::swz_rep(1), Z = S::swz_rep(2);
+    const auto X = S::swz_rep(0), Y = S::swz_rep(1), Z = S::swz_rep(2), ZW = S::swz(2, 3, 2, 3);
     const uint32_t zero = m.imm_u(0, 0, 0, 0);
     m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
     m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
     m.emit(S::Op::kMov, S::rdst(p, 4), S::msrc(zero));
     if (to) {
         tile_swizzle(m, p, t, q, true);
-        m.emit(S::Op::kISub, S::rdst(p, 2), S::rsrc(p, Y), S::csrc(0, 0, Z));
+        m.emit(S::Op::kISub, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 0, ZW));
         m.emit(S::Op::kIGe, S::rdst(q, 3), S::rsrc(p), S::csrc(0, 0));
         m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
-        m.emit(S::Op::kILt, S::rdst(q, 2), S::rsrc(p, Y), S::msrc(zero));
-        m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
+        m.emit(S::Op::kILt, S::rdst(t, 3), S::rsrc(p), S::msrc(zero));
+        m.emit(S::Op::kOr, S::rdst(t, 1), S::rsrc(t, X), S::rsrc(t, Y));
+        m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(t, X));
         m.emit(S::Op::kKill, S::Dst{}, S::rsrc(q, X));
+        m.emit(S::Op::kIAdd, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1));
     } else {
-        m.emit(S::Op::kIAdd, S::rdst(t, 2), S::rsrc(t, Y), S::csrc(0, 0, Z));
+        m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 0, ZW));
         tile_swizzle(m, p, t, q, false);
     }
     S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(p), S::rsrc(p, Z));
@@ -306,8 +307,8 @@ struct RectBatch {
     // Fresh draw state for a rectangle r of dst; texture coordinates per corner (x0, y0, x1, y1).
     DrawSetup& begin(const HwSurf& dst, const P::Rect& r, const float tc[4], const HwShader* fs) {
         *s = DrawSetup{};
-        const float x0 = ndc(r.x, dst.width), x1 = ndc(r.x + r.w, dst.width);
-        const float y0 = ndc(r.y, dst.height), y1 = ndc(r.y + r.h, dst.height);
+        const uint32_t w = dst.level_w(), h = dst.level_h();
+        const float x0 = ndc(r.x, w), x1 = ndc(r.x + r.w, w), y0 = ndc(r.y, h), y1 = ndc(r.y + r.h, h);
         const float v[4][8] = {
             {x0, y0, 0, 1, tc[0], tc[1], 0, 1},
             {x1, y0, 0, 1, tc[2], tc[1], 0, 1},
@@ -323,9 +324,9 @@ struct RectBatch {
         s->vs = d.r3d->rect_vs, s->fs = fs;
         s->rt[0] = dst, s->nrt = 1;
         s->rt_alpha_one[0] = false;
-        s->view[0].vp = {0, 0, static_cast<float>(dst.width), static_cast<float>(dst.height), 0, 1};
+        s->view[0].vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
         s->rs.flags = abi::kPipeRsFrontCcw, s->rs.cull = abi::PipeCull::kNone;
-        s->fb_width = dst.width, s->fb_height = dst.height;
+        s->fb_width = w, s->fb_height = h;
         s->draw.prim = abi::PipePrim::kTriangleStrip, s->draw.count = 4, s->draw.instances = 1;
         return *s;
     }
@@ -344,18 +345,69 @@ struct RectBatch {
     }
 };
 
-// The surface of Y tiles over the W tiles s up to the end of its layer
-HwSurf w_view(HwSurf s) {
-    s.width = s.pitch, s.height = (s.layer * s.qpitch + ((s.height + 7) & ~7u)) / 2;
-    s.layer = 0, s.depth = 1, s.qpitch = 0, s.w_tiled = s.mip_rows = false;
+uint32_t align8(uint32_t v) { return (v + 7) & ~7u; }
+
+// First texel of the level and layer of s in its W tiles: level 1 is below level 0, the others are to the right of it
+TexPos w_pos(const HwSurf& s) {
+    TexPos p;
+    p.x = s.lod > 1 ? align8(minify(s.width, 1)) : 0, p.y = s.layer * s.qpitch + (s.lod ? align8(s.height) : 0);
+    for (uint32_t l = 2; l < s.lod; ++l) p.y += align8(minify(s.height, l));
+    return p;
+}
+
+// The surface of Y tiles over the W tiles s up to the end of its level and layer, or over a part of wider ones (TileParts)
+HwSurf w_view(HwSurf s, uint32_t max_dim) {
+    s.height = (w_pos(s).y + align8(s.level_h())) / 2, s.width = s.pitch <= max_dim ? s.pitch : (s.width + 63) / 64 * 128;
+    s.lod = s.min_lod = s.layer = 0, s.depth = 1, s.qpitch = 0, s.w_tiled = s.mip_rows = false;
     return s;
 }
 
-// The rectangle of w_view() with the 8 x 8 blocks of r; row: first row of the image, a multiple of 8
-P::Rect w_rect(const P::Rect& r, uint32_t row) {
+// The rectangle of w_view() with the 8 x 8 blocks of r
+P::Rect w_rect(const P::Rect& r, const TexPos& at) {
     const uint32_t x = r.x & ~7u, y = r.y & ~7u;
-    return {x * 2, (y + row) / 2, (((r.x + r.w + 7) & ~7u) - x) * 2, (((r.y + r.h + 7) & ~7u) - y) / 2};
+    return {(x + at.x) * 2, (y + at.y) / 2, (align8(r.x + r.w) - x) * 2, (align8(r.y + r.h) - y) / 2};
 }
+
+uint32_t texel_bytes(uint32_t format) {
+    for (uint32_t n = 1; n <= 16; n *= 2)
+        if (format == fmt_uint_alias(n)) return n;
+    return 4; // R8G8B8A8_UINT
+}
+
+// An image for copies. Samples next to each other, W tiles seen as Y tiles and the layers before the image can make its surface
+// larger than the hardware allows; parts of it are surfaces of their own then, which start with the tile of their first texel.
+struct TileParts {
+    HwSurf s;
+    uint32_t at[2] = {}, tile[2], max[2]; // texels: first one of the image, size of a tile, limit from the start of a tile on
+    bool whole;                           // needs no parts
+
+    TileParts(const Device& d, const HwSurf& surf) : s(surf) {
+        const uint32_t dim = hw_caps(d).max_dim;
+        max[0] = max[1] = dim;
+        if (s.w_tiled) {
+            const TexPos p = w_pos(s);
+            at[0] = p.x, at[1] = p.y, tile[0] = tile[1] = 64, max[0] = dim / 2, max[1] = dim * 2;
+            whole = s.pitch <= dim && p.y + align8(s.level_h()) <= max[1];
+        } else {
+            at[1] = s.layer * s.qpitch, tile[0] = 128 / texel_bytes(s.format), tile[1] = 32;
+            whole = !s.tiled_y || (s.width <= dim && s.height <= dim);
+        }
+    }
+
+    uint32_t room(uint32_t axis, uint32_t first) const { return whole ? ~0u : max[axis] - (at[axis] + first) % tile[axis]; }
+
+    // The surface with the texels r of the image, which become those of the surface
+    HwSurf part(P::Rect& r) const {
+        HwSurf o = s;
+        if (whole) return o;
+        const uint32_t x = at[0] + r.x, y = at[1] + r.y;
+        o.addr += uint64_t{y / tile[1]} * 32 * s.pitch + uint64_t{x / tile[0]} * 4096;
+        r.x = x % tile[0], r.y = y % tile[1];
+        o.width = r.x + r.w, o.height = r.y + r.h, o.depth = 1, o.bytes = 0;
+        o.lod = o.min_lod = o.layer = o.qpitch = 0, o.mip_rows = o.native = false;
+        return o;
+    }
+};
 
 } // namespace
 
@@ -426,34 +478,73 @@ bool rect_resolve(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf&
 }
 
 bool rect_copy_zs(Device& d, const ZsCopy& c) {
-    RectBatch rb(d);
-    if (!rb.ok) return false;
-    P::Rect r = c.r; // destination texels, whole blocks when samples are interleaved
-    auto span = [](uint32_t& at, uint32_t& n, uint32_t l) {
-        if (!l) return;
-        const uint32_t end = (at + n + 1) & ~1u;
-        at = (at & ~1u) << l, n = (end << l) - at;
+    struct Range {
+        uint32_t at, n;
     };
-    span(r.x, r.w, c.dl[0]), span(r.y, r.h, c.dl[1]);
     const bool w = c.dst.w_tiled;
     if (w != c.src.w_tiled) return false;
-    const uint32_t dst_row = w ? c.dst.layer * c.dst.qpitch : 0, src_row = w ? c.src.layer * c.src.qpitch : 0;
     HwShader*& fs = d.r3d->rect_zs[(w ? 1 : 0) + (c.scaled ? 2 : 0)];
     if (!fs && !(fs = build(d, zs_fs(w, c.scaled), "zs_fs"))) return false;
-    if (w) r = w_rect(r, dst_row);
-    const float tc[4] = {static_cast<float>(r.x), static_cast<float>(r.y), static_cast<float>(r.x + r.w),
-                         static_cast<float>(r.y + r.h)};
-    int32_t k[28] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
-                     static_cast<int32_t>(c.sl[1]), c.scale[0], c.scale[1], c.offset[0], c.offset[1],
-                     static_cast<int32_t>(c.r.x), static_cast<int32_t>(c.r.y), static_cast<int32_t>(c.r.x + c.r.w),
-                     static_cast<int32_t>(c.r.y + c.r.h), static_cast<int32_t>(dst_row), static_cast<int32_t>(src_row)};
-    if (c.scaled) step_consts(reinterpret_cast<uint32_t*>(k + 16), c.steps[0], c.steps[1]);
-    DrawSetup& s = rb.begin(w ? w_view(c.dst) : c.dst, r, tc, fs);
-    s.blend[0].color_mask = c.mask;
-    s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = c.scaled ? sizeof(k) : w ? 64 : 48;
-    s.stage[1].tex[0] = w ? w_view(c.src) : c.src;
-    s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
-    return rb.draw() && rb.flush();
+    RectBatch rb(d);
+    if (!rb.ok) return false;
+    const TileParts to(d, c.dst), from(d, c.src);
+    const uint32_t max_dim = hw_caps(d).max_dim;
+    // texels of pixels, whole blocks when samples are interleaved
+    const auto texels = [](const Range& p, uint32_t l) {
+        const uint32_t first = p.at & ~1u, end = (p.at + p.n + 1) & ~1u;
+        return l ? Range{first << l, (end - first) << l} : p;
+    };
+    const auto source = [&](uint32_t axis, const Range& p) { // pixels read, as zs_fs() finds them
+        const auto pixel = [&](uint32_t v) {
+            const P::BlitSteps& b = c.steps[axis];
+            if (!c.scaled) return c.scale[axis] * static_cast<int32_t>(v) + c.offset[axis];
+            const int32_t n = static_cast<int32_t>(v) - b.origin;
+            return b.first + static_cast<int32_t>((static_cast<uint32_t>(n < 0 ? -n : n) * b.step + b.rest) / b.div);
+        };
+        const int32_t a = pixel(p.at), b = pixel(p.at + p.n - 1);
+        return Range{static_cast<uint32_t>(a < b ? a : b), static_cast<uint32_t>(a < b ? b - a : a - b) + 1};
+    };
+    const auto fit = [&](uint32_t axis, Range p) {
+        for (;; p.n = (p.n + 1) / 2) {
+            const Range t = texels(p, c.dl[axis]), f = texels(source(axis, p), c.sl[axis]);
+            if (t.n <= to.room(axis, t.at) && f.n <= from.room(axis, f.at)) return p;
+        }
+    };
+    const auto draw = [&](const Range& x, const Range& y) {
+        const Range tx = texels(x, c.dl[0]), ty = texels(y, c.dl[1]);
+        const Range fx = texels(source(0, x), c.sl[0]), fy = texels(source(1, y), c.sl[1]);
+        P::Rect t{tx.at, ty.at, tx.n, ty.n}, r = t, f{fx.at, fy.at, fx.n, fy.n}; // the program finds pixels by the texels t of the image
+        const HwSurf dst = to.part(r), src = from.part(f);
+        const TexPos at = w ? w_pos(src) : TexPos{};
+        // pixels of the source before its part
+        const int32_t sx = static_cast<int32_t>(fx.at - f.x) >> c.sl[0], sy = static_cast<int32_t>(fy.at - f.y) >> c.sl[1];
+        if (w) t = w_rect(t, {to.at[0], to.at[1]}), r = w_rect(r, w_pos(dst));
+        const float tc[4] = {static_cast<float>(t.x), static_cast<float>(t.y), static_cast<float>(t.x + t.w), static_cast<float>(t.y + t.h)};
+        int32_t k[28] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
+                         static_cast<int32_t>(c.sl[1]), c.scale[0], c.scale[1], c.offset[0] - sx, c.offset[1] - sy,
+                         static_cast<int32_t>(x.at), static_cast<int32_t>(y.at), static_cast<int32_t>(x.at + x.n),
+                         static_cast<int32_t>(y.at + y.n)};
+        if (w) {
+            k[12] = static_cast<int32_t>(to.at[0]), k[13] = static_cast<int32_t>(to.at[1]);
+            k[14] = static_cast<int32_t>(at.x), k[15] = static_cast<int32_t>(at.y);
+        }
+        if (c.scaled) {
+            P::BlitSteps bx = c.steps[0], by = c.steps[1];
+            bx.first -= sx, by.first -= sy;
+            step_consts(reinterpret_cast<uint32_t*>(k + 16), bx, by);
+        }
+        DrawSetup& s = rb.begin(w ? w_view(dst, max_dim) : dst, r, tc, fs);
+        s.blend[0].color_mask = c.mask;
+        s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = c.scaled ? sizeof(k) : w ? 64 : 48;
+        s.stage[1].tex[0] = w ? w_view(src, max_dim) : src;
+        s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
+        return rb.draw();
+    };
+    for (Range y{c.r.y, 0}; y.at < c.r.y + c.r.h && rb.ok; y.at += y.n) {
+        y = fit(1, {y.at, c.r.y + c.r.h - y.at});
+        for (Range x{c.r.x, 0}; x.at < c.r.x + c.r.w && rb.ok; x.at += x.n) draw(x = fit(0, {x.at, c.r.x + c.r.w - x.at}), y);
+    }
+    return rb.flush();
 }
 
 bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Rect& sr,
@@ -481,12 +572,13 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
     };
     P::Blit part = b;
     part.clip = dr;
-    const P::BlitSpan x = P::blit_span(part, 0, dst.width, src.width), y = P::blit_span(part, 1, dst.height, src.height);
+    const uint32_t sw = src.level_w(), sh = src.level_h();
+    const P::BlitSpan x = P::blit_span(part, 0, dst.level_w(), sw), y = P::blit_span(part, 1, dst.level_h(), sh);
     if (x.empty() || y.empty()) return true;
     const P::Rect r{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
     if (fetch && (depth || !P::unscaled(b))) {
         uint32_t k[12];
-        step_consts(k, P::blit_steps(b, 0, x.p0, x.p1, src.width), P::blit_steps(b, 1, y.p0, y.p1, src.height));
+        step_consts(k, P::blit_steps(b, 0, x.p0, x.p1, sw), P::blit_steps(b, 1, y.p0, y.p1, sh));
         const float px[4] = {static_cast<float>(x.p0), static_cast<float>(y.p0), static_cast<float>(x.p1), static_cast<float>(y.p1)};
         DrawSetup& s = rb.begin(dst, r, px, d.r3d->rect_nearest);
         s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
@@ -496,8 +588,8 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
     }
     float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     if (!fetch) {
-        tc[0] /= static_cast<float>(src.width), tc[2] /= static_cast<float>(src.width);
-        tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);
+        tc[0] /= static_cast<float>(sw), tc[2] /= static_cast<float>(sw);
+        tc[1] /= static_cast<float>(sh), tc[3] /= static_cast<float>(sh);
     }
     DrawSetup& s = rb.begin(dst, r, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
     s.stage[1].tex[0] = src;
@@ -543,31 +635,49 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
     return rb.ok;
 }
 
-bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
+bool rect_copies(Device& d, const CopyRect* c, uint32_t n, const void* bulk, uint32_t bulk_bytes) {
     RectBatch rb(d);
     if (!rb.ok) return false;
-    for (uint32_t i = 0; i < n && rb.ok; ++i) {
-        HwSurf dst = c[i].dst, src = c[i].src;
-        P::Rect r{0, 0, c[i].w, c[i].h};
+    const uint32_t max_dim = hw_caps(d).max_dim;
+    const auto draw = [&](HwSurf dst, HwSurf src, P::Rect r, P::Rect from, uint8_t mask) {
         const HwShader* fs = d.r3d->rect_fetch;
-        uint32_t k[4] = {c[i].w, c[i].h, 0, 0};
+        uint32_t k[8] = {r.w, r.h};
         const bool to = dst.w_tiled;
         if (to || src.w_tiled) {
             HwSurf& w = to ? dst : src;
-            k[2] = w.layer * w.qpitch; // a multiple of 8 rows
+            const TexPos at = w_pos(w);
+            k[2] = at.x, k[3] = at.y;
             HwShader*& x = d.r3d->rect_w[to];
             if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
-            fs = x, w = w_view(w);
-            if (to) r = w_rect(r, k[2]);
+            fs = x, w = w_view(w, max_dim);
+            if (to) k[2] += r.x, k[3] += r.y, k[4] = from.x, k[5] = from.y, from = r = w_rect(r, at);
         }
-        const float tc[4] = {0, static_cast<float>(r.y), static_cast<float>(r.w), static_cast<float>(r.y + r.h)};
+        const float tc[4] = {static_cast<float>(from.x), static_cast<float>(from.y), static_cast<float>(from.x + from.w),
+                             static_cast<float>(from.y + from.h)};
         DrawSetup& s = rb.begin(dst, r, tc, fs);
-        s.blend[0].color_mask = c[i].mask;
+        s.blend[0].color_mask = mask;
         s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
         s.stage[1].tex[0] = src;
         P::Sampler& sm = s.stage[1].samp[0];
         sm.min = sm.mag = abi::PipeFilter::kNearest, sm.mip = abi::PipeMipFilter::kNone;
-        rb.draw();
+        rb.b.bulk = bulk, rb.b.bulk_bytes = bulk_bytes;
+        return rb.draw();
+    };
+    for (uint32_t i = 0; i < n; ++i) {
+        const TileParts to(d, c[i].dst), from(d, c[i].src);
+        const auto fit = [&](uint32_t axis, uint32_t rest, uint32_t dst, uint32_t src) {
+            const uint32_t a = to.room(axis, dst), b = from.room(axis, src), least = a < b ? a : b;
+            return rest < least ? rest : least;
+        };
+        for (uint32_t y = 0, h; y < c[i].h; y += h) {
+            h = fit(1, c[i].h - y, c[i].dy + y, c[i].sy + y);
+            for (uint32_t x = 0, w; x < c[i].w; x += w) {
+                w = fit(0, c[i].w - x, c[i].dx + x, c[i].sx + x);
+                P::Rect r{c[i].dx + x, c[i].dy + y, w, h}, f{c[i].sx + x, c[i].sy + y, w, h};
+                const HwSurf dst = to.part(r), src = from.part(f);
+                if (!draw(dst, src, r, f, c[i].mask)) return false;
+            }
+        }
     }
     return rb.flush();
 }

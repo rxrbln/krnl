@@ -74,6 +74,10 @@ otherwise. `kProtect` splits VMAs at the range boundaries, so a partial
 protection change also changes how later demand faults map pages. Before, VMA
 flags were only updated when the whole VMA was covered.
 
+A first access that finds no free page ends the program. The kernel log then says
+`no free page: killing task #N`, and `user fault isolated!` for an access that is
+not allowed.
+
 ## SHM objects
 
 `g_shm` is a `kern::Vec<ShmObject>`. The index is `shm_id - 1`. A slot is
@@ -106,8 +110,13 @@ User space (`user/common/shm_map.h`, included by `ring_client.h`):
 - `usr::ShmVaMap`: persistent id -> VA cache on top of `IdMap` (servers and
   drivers that keep client objects mapped: `blk-srv`, `gpu-srv`, `hid-srv`,
   `snd-srv`, `init`, `devmgr`, NIC/HID/GPU/I2C/hwmon drivers).
-  `gpu-srv` tags entries with the client pid and drops them on client exit;
-  per-client allowed SHM ids are a sorted `gpu::Vec` instead of a 64-bit mask.
+  When a new object comes, it looks at up to eight others in turn and unmaps
+  those whose creator has ended or dropped them (`kShmUnmap` with
+  `kShmGivenUp`). What a driver pins for DMA has to be mapped here too, so that
+  the pin ends with it. Entries with an `owner` tag stay until the server
+  unmaps them: `gpu-srv` tags with the client pid and drops them with the last
+  open of `/dev/dri/card0` of that process; per-open allowed SHM ids are a sorted
+  `gpu::Vec` instead of a 64-bit mask.
 - `usr::ClientShmWindow` / `usr::map_client_shm<Bytes>()`: one live client
   mapping, swapped when another id arrives (fat, hfs, iso9660, p9, nfs,
   ext2, fs, tmpfs, cons, wm). `net-srv` keeps eight such windows, one on 32-bit
@@ -171,7 +180,7 @@ of memory surfaces at the first touch (the task is killed), not as
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
 | contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |
 | SHM mapping lookups during the free-range search | `VmMap::shm_overlap()` | linear in mapped SHM objects per step |
-| persistent server SHM caches | `usr::ShmVaMap` users | a cached client object stays pinned until the server exits (gpu-srv: until the client exits) |
+| persistent server SHM caches | `usr::ShmVaMap` users | objects of ended clients stay pinned until other clients come (gpu-srv: until the client exits) |
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
 
@@ -222,3 +231,21 @@ of memory surfaces at the first touch (the task is killed), not as
 - Host: `tmp/vmmap_test.cc` (randomized `VmMap` insert, first fit and
   split/unmap against a page bitmap) and `tmp/pmm_test.cc` (randomized
   single and contiguous PMM allocations).
+
+## Heaps of a program
+
+- libc has its heap (`malloc`), libusr has another one (`usr::malloc`): that of programs without libc, and of libGL, libvk and the
+  shader compilers in all programs. Both are TLSF (`user/common/tlsf.h`) with a lock that takes no system call when it is free.
+- The heap of libusr grows and waits with `usr::heap_ring()`, the ring of the calling thread. libusr has a weak function for
+  programs with one thread, libc replaces it. The build checks that in all programs with both libraries (`heap-ring.ok`).
+- A fork child finds both heaps unlocked, also when another thread of the parent was in one.
+- A session (`usr::Session::run()`, `user/common/session.h`) is work that gives up as a whole when an allocation fails: all blocks that
+  the thread allocated in it are freed, and `run()` returns false. The code in it needs no checks. No destructor runs, so it may own
+  nothing but such blocks, hold no lock, and not free or grow blocks from before.
+  - The blocks are in a list with its links at the end of each block, and a flag in the block header: 16 bytes per block on 64 bits,
+    nothing outside of a session. A block that grows or moves stays in the list.
+  - The list changes under the heap lock, so another thread may free a block of a session. It may not keep one: if the session
+    fails later, the block is freed.
+  - In a session inside another one, a failure ends only the inner one. If it succeeds, its blocks belong to the outer one.
+  - Each thread has its own session, `heap_session()` works like `heap_ring()`.
+- `threadtest` covers it. A `usr::malloc` with its `usr::free` took 21 ns, 11 ns without the lock (x86_64, QEMU with KVM).

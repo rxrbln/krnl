@@ -23,6 +23,11 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes);
 void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t border_off);
 uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf& t);
 uint32_t scratch_code(uint32_t bytes);
+gx::T3DSTATE_SAMPLE_PATTERN sample_pattern();
+
+// render_depth.cc
+void depth_workarounds(Device& d, Batch& b, bool d16, uint32_t scratch); // before the buffers change to or from D16
+void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_t scratch);
 
 // For stage_surfaces()
 struct Hw {

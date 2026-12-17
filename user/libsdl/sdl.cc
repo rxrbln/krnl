@@ -19,7 +19,13 @@ struct SDL_Window {
 
 namespace {
 
+struct Size {
+    int w, h;
+    bool operator==(const Size&) const = default;
+};
+
 SDL_Window      g_win{};
+Size            g_win_screen{}; // when the window was created
 bool            g_gl_ready = false;
 int             g_swap_interval = 0;
 SDL_bool        g_rel_mouse = SDL_FALSE;
@@ -159,6 +165,19 @@ SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     }
 }
 
+// Of the current mode; /dev/fb0/ctl begins with <width>x<height>
+Size screen_size() {
+    char text[32]{};
+    const int fd = open("/dev/fb0/ctl", O_RDONLY);
+    const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
+    if (fd >= 0) close(fd);
+    char* end = text;
+    const long w = n > 0 ? strtol(text, &end, 10) : 0, h = *end == 'x' ? strtol(end + 1, nullptr, 10) : 0;
+    if (w > 0 && h > 0) return {static_cast<int>(w), static_cast<int>(h)};
+    if (g_gl_ready && glGetWidth() && glGetHeight()) return {static_cast<int>(glGetWidth()), static_cast<int>(glGetHeight())};
+    return {1280, 800};
+}
+
 Uint32 sdl_get_ticks_ms() {
     struct timeval tv{};
     gettimeofday(&tv, nullptr);
@@ -192,7 +211,6 @@ int SDL_Init(Uint32 flags) {
 
 int SDL_InitSubSystem(Uint32 flags) {
     if (flags & SDL_INIT_VIDEO) {
-        if (!g_gl_ready) g_gl_ready = glCreateContext();
         if (g_kbd_fd < 0)   g_kbd_fd   = open("/dev/kbd", O_RDONLY);
         if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY);
     }
@@ -218,12 +236,10 @@ int SDL_GetDisplayMode(int /*displayIndex*/, int modeIndex, SDL_DisplayMode* mod
     mode->format = SDL_PIXELFORMAT_ARGB8888;
     mode->refresh_rate = 60;
     mode->driverdata = nullptr;
-    if (modeIndex == 0 && g_gl_ready && glGetWidth() > 0 && glGetHeight() > 0) {
-        mode->w = static_cast<int>(glGetWidth());
-        mode->h = static_cast<int>(glGetHeight());
-    } else if (modeIndex == 0) {
-        mode->w = 1280;
-        mode->h = 800;
+    if (modeIndex == 0) {
+        const Size screen = screen_size();
+        mode->w = screen.w;
+        mode->h = screen.h;
     } else {
         mode->w = 640;
         mode->h = 480;
@@ -279,10 +295,16 @@ void SDL_FreeSurface(SDL_Surface* surface) {
 }
 
 SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w, int h, Uint32 flags) {
-    if (!g_gl_ready) g_gl_ready = glCreateContext();
-    g_win.w = (g_gl_ready && glGetWidth() > 0) ? static_cast<int>(glGetWidth()) : w;
-    g_win.h = (g_gl_ready && glGetHeight() > 0) ? static_cast<int>(glGetHeight()) : h;
-    g_win.flags = flags;
+    const Size screen = screen_size();
+    if ((flags & SDL_WINDOW_FULLSCREEN) || w <= 0 || h <= 0 || w > screen.w || h > screen.h) w = screen.w, h = screen.h;
+    if (g_gl_ready && (g_win.w != w || g_win.h != h || g_win_screen != screen)) { // the context holds both sizes
+        glDestroyContext();
+        g_gl_ready = false;
+    }
+    g_win = {};
+    if (!g_gl_ready) g_gl_ready = glCreateWindowContext(GL_TRUE, w, h);
+    if (!g_gl_ready) return nullptr;
+    g_win = {w, h, flags}, g_win_screen = screen;
     return &g_win;
 }
 

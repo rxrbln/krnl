@@ -64,8 +64,8 @@ void write_fence(Device& d) {
     p[1] = abi::cpu_to_le32(c.seq + 1);
     c.push_put += kFenceWords;
     ++c.seq;
-    push_kick(d);
     c.work = false;
+    push_kick(d);
 }
 
 } // namespace
@@ -192,6 +192,7 @@ void push_commit(Device& d, volatile uint32_t* end) {
     Chan& c = d.chan;
     c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
     c.work = true;
+    ++c.work_count;
 }
 
 namespace {
@@ -204,6 +205,7 @@ bool ib_entry(Device& d, uint64_t va, uint32_t len) {
     const uint32_t next = (c.gp_put + 1) & (c.gp_entries - 1);
     if (!m.wait(2000 * kMsec, [&] { return m.rd(userd(d, kUserdGpGet)) != next; })) {
         d.fail("fifo: gpfifo full timeout");
+        accel_lost(d);
         return false;
     }
     d.vwr32(c.gpfifo.vram + c.gp_put * 8ull, static_cast<uint32_t>(va));
@@ -242,6 +244,7 @@ bool push_data(Device& d, uint64_t va, uint32_t words) {
     if (!ib_entry(d, va, words)) return false;
     gp_put(d);
     c.work = true;
+    ++c.work_count;
     return true;
 }
 
@@ -274,19 +277,43 @@ uint32_t fence_emit(Device& d) { return d.chan.work ? fence_write(d) : d.chan.se
 // Spins briefly for short GPU work, then gives the CPU to other threads between polls
 bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
     constexpr uint64_t kSpinNs = 20'000;
+    if (fence_done(d, seq)) return true;
+    Chan& c = d.chan;
     const uint64_t start = d.mmio.ns(), end = start + timeout_ns;
+    auto done = [&](bool ok) {
+        const uint64_t t = d.mmio.ns() - start;
+        ++c.waits, c.wait_ns += t, c.slow += t > 1'000'000;
+        return ok;
+    };
+    bool sampled = false;
     for (;;) {
-        if (fence_done(d, seq)) return true;
+        if (fence_done(d, seq)) return done(true);
         const uint64_t now = d.mmio.ns();
-        if (now > end) return fence_done(d, seq);
-        if (now - start > kSpinNs) d.sys.yield();
+        if (now > end) return done(fence_done(d, seq));
+        if (!sampled && now - start > 1'000'000) {
+            sampled = true;
+            const uint32_t gr = d.mmio.rd(0x400700);
+            if (d.mmio.rd(userd(d, kUserdGpGet)) != c.gp_put) ++c.slow_fetch;
+            else if (gr) ++c.slow_gr, c.slow_gr_status = gr, c.slow_gr_mthd = d.mmio.rd(0x400704);
+            else ++c.slow_idle;
+        }
+        if (now - start > kSpinNs) d.sys.yield(), ++c.yields;
     }
 }
 
 bool fence_done(Device& d, uint32_t seq) {
     if (static_cast<int32_t>(d.chan.seq_done - seq) >= 0) return true;
-    d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef));
-    return static_cast<int32_t>(d.chan.seq_done - seq) >= 0;
+    return static_cast<int32_t>(fence_reached(d) - seq) >= 0;
+}
+
+uint32_t fence_reached(Device& d) { return d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef)); }
+
+// One engine: requests are the fences; work after the newest one completes with the next
+bool hw_work(FbDev* self, uint32_t n, GpuWork& w) {
+    const Chan& c = dev(self).chan;
+    if (n) return false;
+    w = GpuWork{c.work_count, c.seq + 1, c.seq + (c.work ? 1u : 0u), c.seq_done};
+    return true;
 }
 
 namespace {

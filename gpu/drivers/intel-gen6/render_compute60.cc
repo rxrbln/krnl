@@ -40,9 +40,9 @@ bool own_surfaces(Batch& b, const ComputeSetup& s, const StageState& st, const M
         if (const uint32_t none = b.alloc(16, 16, &q); !q || !surface(eu::kBtBuf + k, none, 16, true)) return false;
     }
     uint32_t* q = nullptr;
-    for (uint32_t k = eu::kBtImage; k < s.image_end; ++k) {
+    for (uint32_t k = eu::kBtImage; k < s.stage.image_end; ++k) {
         bool bound = false;
-        for (const ComputeSetup::ImageSurf& i : s.images) bound |= i.bti == k;
+        for (const ImageSurf& i : s.stage.images) bound |= i.bti == k;
         if (const uint32_t none = bound ? 0 : b.alloc(16, 16, &q); !bound && (!q || !surface(k, none, 16, true))) return false;
     }
     return !s.shared_bytes || surface(eu::kBtShared, shared.gtt, static_cast<uint32_t>(shared.size), false);

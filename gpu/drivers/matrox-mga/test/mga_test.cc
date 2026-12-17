@@ -349,35 +349,20 @@ bool clear_both(P::State& st, const P::Clear& c) {
     return ok;
 }
 
-// Draws with the old hooks of today's libGL in between, which have to work from any state
-uint64_t old_hooks() {
+// The hooks of the 2D commands in between, which have to work from any state
+uint64_t desktop() {
     fb::FbDev* d = &g_mga.base;
-    uint32_t tex[32 * 32];
-    for (uint32_t i = 0; i < 1024; ++i) tex[i] = 0xff000000u | i * 0x3779b1u;
-    constexpr uint32_t kAt = 12 << 20, kZ = 13 << 20, kT = 14 << 20;
-    fb::mga_hw_set_3d_state(d, 0, 0, 0, 0, 0);
-    fb::mga_hw_set_tex_meta(d, 0, 0, 1, nullptr);
-    fb::mga_hw_upload_tex(d, kT, 32, 32, 0, 0, 32, 32, tex);
-    fb::mga_hw_fill_rect(d, kAt, kW, 0, 0, kW, kH, 0x102030);
-    fb::mga_hw_clear_z16(d, kZ, kW, kW, kH, 0xffff);
-    fb::mga_hw_draw_gouraud_tri(d, kAt, kW, kZ, true, 10, 10, 20000, 0xffff0000, 300, 50, 30000, 0xff00ff00, 120, 190, 10000, 0xff0000ff);
-    if (g_mga.warp_enabled) {
-        abi::GpuWarpVtx1F v[3] = {};
-        auto set = [&](int i, float x, float y, float s, float t) {
-            float f[4] = {x, y, 0.3f, 1.0f}, uv[2] = {s, t};
-            const uint32_t c[2] = {0xff80c0ff, 0xff000000};
-            auto* o = reinterpret_cast<uint8_t*>(&v[i]);
-            memcpy(o, f, 16), memcpy(o + 16, c, 8), memcpy(o + 24, uv, 8);
-        };
-        set(0, 20, 180, 0, 0), set(1, 310, 150, 3, 0), set(2, 200, 5, 0, 3);
-        static_assert(sizeof(abi::GpuWarpVtx1F) == 32);
-        fb::mga_hw_draw_tex_tris_f(d, kAt, kW, kZ, true, kT, 32, 32, v, 1);
-    }
-    fb::mga_hw_blit_2d(d, kAt, kAt, kW, 8, 100, 0, 0, 100, 90);
+    uint32_t image[32 * 32];
+    for (uint32_t i = 0; i < 1024; ++i) image[i] = 0xff000000u | i * 0x3779b1u;
+    constexpr uint32_t kAt = 12 << 20;
+    const uint8_t bits[16] = {0x18, 0x24, 0x42, 0x81, 0xff, 0x81, 0x81, 0, 0xfe, 0x81, 0xfe, 0x81, 0x81, 0xfe, 0, 0};
+    bool ok = fb::mga_hw_fill_rect(d, kAt, kW, 0, 0, kW, kH, 0x102030);
+    ok &= fb::mga_hw_upload_tex(d, kAt, kW, kH, 64, 8, 32, 32, image);
+    ok &= fb::mga_hw_blit_mono1bpp(d, kAt, kW, 8, 120, 8, 16, 0xffffff, 0x3050a0, bits, sizeof(bits));
+    ok &= fb::mga_hw_blit_2d(d, kAt, kAt, kW, 8, 100, 0, 0, 100, 90);
     fb::mga_wait_idle(d);
-    uint64_t h = 1469598103934665603ull;
-    for (const uint32_t at : {kAt, kZ})
-        for (uint32_t i = 0; i < kW * kH * (at == kAt ? 4 : 2); ++i) h = (h ^ g_emu.vram[at + i]) * 1099511628211ull;
+    uint64_t h = ok ? 1469598103934665603ull : 0;
+    for (uint32_t i = 0; i < kW * kH * 4; ++i) h = (h ^ g_emu.vram[kAt + i]) * 1099511628211ull;
     return h;
 }
 
@@ -404,10 +389,10 @@ void test_2d(CardKind kind, uint32_t rounds) {
     fb::FbDev* d = &g_mga.base;
     std::vector<uint8_t> want = g_emu.vram;
     for (uint32_t round = 0; round < rounds; ++round) {
-        const uint32_t op = rnd(kind == kG400 ? 6 : 5), cpp = op == 4 ? 2 : 4, pitch = 32 * (2 + rnd(9)), at = 32 * (1 + rnd(100000)), from = one_in(2) ? at : 32 * (1 + rnd(100000));
+        const uint32_t op = rnd(4), pitch = 32 * (2 + rnd(9)), at = 32 * (1 + rnd(100000)), from = one_in(2) ? at : 32 * (1 + rnd(100000));
         const uint32_t w = op == 2 ? 8 * (1 + rnd(pitch / 8 - 1)) : 4 + rnd(pitch - 4), h = 4 + rnd(150), c = rnd(0x1000000), c2 = rnd(0x1000000);
-        const uint32_t x = op >= 4 ? 0 : rnd(pitch - w + 1), y = op >= 4 ? 0 : rnd(50), sx = rnd(pitch - w + 1), sy = rnd(50);
-        auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * cpp]; };
+        const uint32_t x = rnd(pitch - w + 1), y = rnd(50), sx = rnd(pitch - w + 1), sy = rnd(50);
+        auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * 4]; };
         std::vector<uint32_t> px(w * h);
         for (uint32_t& p : px) p = op == 0 ? c : static_cast<uint32_t>(rnd(1 << 24)) << 8 | rnd(256);
         bool ok = false;
@@ -425,19 +410,11 @@ void test_2d(CardKind kind, uint32_t rounds) {
             }
             if (x + w > kW || y + h > kH) continue; // the hook draws inside the screen
             ok = fb::mga_hw_blit_mono1bpp(d, at, pitch, x, y, w, h, c, c2, bits.data(), bits.size());
-        } else if (op == 3) {
-            ok = fb::mga_hw_upload_tex(d, at, pitch, y + h, x, y, w, h, px.data());
-        } else if (op == 4) {
-            ok = fb::mga_hw_clear_z16(d, at, pitch, w, h, static_cast<uint16_t>(c));
-            for (uint32_t& p : px) p = c;
         } else {
-            const uint32_t which = 1 + rnd(3), mask = (which & 1 ? 0xffffffu : 0u) | (which & 2 ? 0xff000000u : 0u);
-            ok = fb::mga_hw_clear_z24s8(d, at, pitch, w, h, c << 8, which);
-            for (uint32_t l = 0; l < h; ++l) memcpy(&px[l * w], row(want, at, l), w * 4);
-            for (uint32_t& p : px) p = (p & ~mask) | (c << 8 & mask);
+            ok = fb::mga_hw_upload_tex(d, at, pitch, y + h, x, y, w, h, px.data());
         }
         for (uint32_t l = 0; l < h; ++l)
-            for (uint32_t i = 0; i < w; ++i) memcpy(row(want, at, y + l) + (x + i) * cpp, &px[l * w + i], cpp);
+            for (uint32_t i = 0; i < w; ++i) memcpy(row(want, at, y + l) + (x + i) * 4, &px[l * w + i], 4);
         fb::mga_wait_idle(d);
         check(ok && want == g_emu.vram, "%s: 2D hook %u, %ux%u at %u,%u of %x, pitch %u", kName[kind], op, w, h, x, y, at, pitch);
         want = g_emu.vram;
@@ -460,7 +437,7 @@ struct Totals {
 void test_pictures(CardKind kind, uint32_t rounds) {
     open_card(kind);
     const bool trap = kind >= kTrapDma, g400 = kind == kG400;
-    const uint64_t old = kind == kStorm ? 0 : old_hooks();
+    const uint64_t desk = desktop();
     const P::Texture tex[4] = {make_texture(64, 64, PipeFmt::kB8G8R8A8Unorm, trap ? 1 : 7, kTexAt, true),
                                make_texture(128, 32, PipeFmt::kB5G6R5Unorm, trap ? 1 : 8, kTexAt + 0x40000, true),
                                make_texture(32, 64, PipeFmt::kB4G4R4A4Unorm, trap ? 1 : 7, kTexAt + 0x80000, true),
@@ -638,7 +615,7 @@ void test_pictures(CardKind kind, uint32_t rounds) {
             for (uint32_t i = 0; trap && i < 3; ++i) printf("  vertex %g %g %g %g %08x\n", tri.b.vertex(i).x, tri.b.vertex(i).y, tri.b.vertex(i).z, tri.b.vertex(i).rhw, tri.b.vertex(i).argb);
         }
         if (one_in(3)) test_blit(st->color[0]);
-        if (kind != kStorm && one_in(5)) check(old_hooks() == old, "%s: the old hooks draw something else", g_where.c_str());
+        if (one_in(5)) check(desktop() == desk, "%s: the 2D hooks draw something else", g_where.c_str());
     }
     printf("%-22s %lu scenes, %lu pixels drawn, %lu differ%s; %lu triangles, %lu DMA buffers, %lu pipe switches, %lu fills, %lu blits, %lu uploads\n", kName[kind],
            static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),

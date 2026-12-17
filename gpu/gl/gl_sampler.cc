@@ -11,7 +11,9 @@ namespace {
 
 bool wrap_ok(GLenum w) {
     if (enum_removed(w)) return false;
-    return w == GL_CLAMP || w == GL_CLAMP_TO_EDGE || w == GL_REPEAT || w == GL_CLAMP_TO_BORDER || w == GL_MIRRORED_REPEAT;
+    if (w == GL_MIRROR_CLAMP_TO_EDGE) return mirror_clamp_ok();
+    return (w == GL_CLAMP || w == GL_CLAMP_TO_EDGE || w == GL_REPEAT || w == GL_CLAMP_TO_BORDER || w == GL_MIRRORED_REPEAT) &&
+           fixed_wrap_ok(w);
 }
 
 bool min_filter_ok(GLenum f) {
@@ -231,6 +233,7 @@ void glDeleteSamplers(GLsizei count, const GLuint* samplers) {
         if (!s) continue;
         for (GlTexUnit& u : g.tex_units)
             if (u.sampler == samplers[i]) u.sampler = 0u;
+        label_drop(GL_SAMPLER, samplers[i]);
         *s = GlSampler{};
     }
     g.state_dirty = true;

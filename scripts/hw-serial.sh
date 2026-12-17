@@ -9,12 +9,20 @@
 # "unknown command" (default 2: the first run of a binary just copied to NFS often does).
 # The line is written in one burst; HW_PACE=<ms> spaces the characters instead.
 # HW_HOST=<host>[:port] logs in to rshd instead (port 2323, password RSHD_PASSWORD or "test", prompt "$ ").
+# Each call is one session; the target has to run an INTERACTIVE=1 image (see hw-cycle.sh), whose console
+# shell stays a client: otherwise the end of the last session powers it off.
+# HW_MAX_TEMP=<C> refuses the command (exit 3) while the GPU driver reports gpu_temp= at or above it in /dev/fb0/ctl.
 # There is no default device: the serial console moves between test machines, and a line typed
 # into the wrong one starts services there.
 set -u
 [ -n "${HW_HOST:-}${HW_TTY:-}" ] || { echo "hw-serial: set HW_HOST or HW_TTY" >&2; exit 2; }
 tty=${HW_TTY:-}
 w=$1; shift
+if [ -n "${HW_MAX_TEMP:-}" ]; then
+	t=$(HW_MAX_TEMP= "$0" 10 "cat /dev/fb0/ctl" 2> /dev/null | grep -a -o 'gpu_temp=[0-9]*' | head -1)
+	t=${t#gpu_temp=}
+	[ -z "$t" ] || [ "$t" -lt "$HW_MAX_TEMP" ] || { echo "hw-serial: GPU at $t C, HW_MAX_TEMP $HW_MAX_TEMP: refused" >&2; exit 3; }
+fi
 tries=${HW_RETRY:-2}
 mkdir -p "${HW_LOG:-tmp/hw}"
 log=$(mktemp "${HW_LOG:-tmp/hw}/serial.XXXXXX")

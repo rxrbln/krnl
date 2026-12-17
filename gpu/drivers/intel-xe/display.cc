@@ -88,7 +88,7 @@ bool apply_mode(Device& d, Output* o, const ModeTiming& m) {
     // LMEM holds arbitrary data after power-up
     auto* px = reinterpret_cast<volatile uint64_t*>(cpu_ptr(d, d.scanout.lmem));
     for (size_t i = 0, n = static_cast<size_t>(pitch) * m.vdisplay / 8; i < n; ++i) px[i] = 0;
-    if (o && (!modeset(d, *o, m) || !plane_enable(d, d.scanout.gtt, pitch))) return false;
+    if (o && (!modeset(d, *o, m) || !plane_enable(d, {d.scanout.gtt, pitch}))) return false;
     FbDev& b = d.base;
     b.width = m.hdisplay;
     b.height = m.vdisplay;
@@ -119,7 +119,7 @@ bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
     if (static_cast<uint64_t>(vram_off) + d.base.fb_bytes > d.scanout.size || vram_off % kScanoutAlign) return false;
     if (d.r3d && !before_gpu_read(d, {vram_off, d.base.fb_bytes})) return false;
     if (!gpu_idle(d)) return false; // the picture must be complete before the plane shows it
-    if (disp(d).active && !plane_flip(d, d.scanout.gtt + vram_off, vsync)) return false;
+    if (disp(d).active && !plane_flip(d, {d.scanout.gtt + vram_off, d.base.pitch}, vsync)) return false;
     d.shown = vram_off;
     return true;
 }

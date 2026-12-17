@@ -89,5 +89,8 @@ bool disp_set_mode(Gpu& g, uint32_t w, uint32_t h);
 // Scans out `surf` at the current mode: pitch layout (blocks 0) or one-GOB-high block-linear kind 0x70 surfaces.
 bool disp_flip(Gpu& g, uint64_t surf, uint32_t blocks, bool vsync);
 const char* disp_status(const Gpu& g);
+// What the display reads, as offset:pitch from scanout_vram, appended as " scanout=" to a status line. It comes
+// from the armed head state; a block-linear surface counts as the pitch surface copy() names (scanout_copy=1)
+void disp_scanout_status(Gpu& g, gpu::Vec<char>& out, bool (*copy)(Gpu& g, uint64_t surf, uint64_t& key, uint32_t& pitch));
 
 } // namespace fb::nv

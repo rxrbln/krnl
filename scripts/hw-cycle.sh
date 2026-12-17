@@ -8,6 +8,8 @@
 # that could reach another test machine. WAIT is the maximum seconds per command (30);
 # each command returns as soon as the shell prompt is back (hw-serial.sh).
 # With HW_HOST (see hw-serial.sh) it waits for the rshd login instead; the boot log is then /dev/klog.
+# Such targets need an INTERACTIVE=1 image: in a plain one the console shell runs the self-tests and exits,
+# and the kernel powers off when the last rshd session ends, as no client is left. A plain image is refused.
 set -u
 [ -n "${HW_RESET:-}" ] && [ -n "${HW_HOST:-}${HW_TTY:-}" ] || { echo "hw-cycle: set HW_RESET and HW_HOST or HW_TTY" >&2; exit 2; }
 d=$(dirname "$0"); tty=${HW_TTY:-}; logs=${HW_LOG:-tmp/hw}; tag=$1; shift
@@ -21,6 +23,9 @@ if [ -n "${HW_HOST:-}" ]; then
         sleep 3
     done
     echo "shell after $((SECONDS - start)) s"
+    # init starts ext2-srv at boot only in INTERACTIVE=1 and GUI images
+    grep -a -q 'spawned task #[0-9]* (ext2-srv)' "$logs/boot-$tag.log" ||
+        { echo "hw-cycle: plain image, deploy with INTERACTIVE=1 (it powers off after the last session)"; exit 1; }
     for c in "$@"; do HW_LOG=$logs "$d/hw-serial.sh" "${WAIT:-30}" "$c"; done | tee "$logs/run-$tag.log"
     exit 0
 fi

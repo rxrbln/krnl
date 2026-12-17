@@ -10,7 +10,7 @@ namespace fb::nvf {
 
 // Driver object behind the opaque gpu::pipe::Shader handle.
 struct Program {
-    uint32_t stage = 0;       // 0 vertex, 1 fragment (gpu::pipe stage index)
+    uint32_t stage = 0;       // 0 vertex, 1 fragment, 2 compute (gpu::pipe stage index)
     uint64_t off = 0, bytes = 0; // SPH + code in the code segment, relative to CODE_ADDRESS
     uint8_t gprs = 0;
     uint32_t local_bytes = 0; // per-thread local memory the TLS area must cover
@@ -20,6 +20,10 @@ struct Program {
     uint32_t input_mask = 0;  // VS: generic attribute locations read
     uint8_t clip_mask = 0;    // VS: clip distances written
     bool writes_depth = false, kills = false, early_z = false;
+    bool dual_source = false; // FP: delivers the second colour of dual source blending
+    uint32_t shared_bytes = 0; // CP: s[] per block
+    uint32_t sbuf_mask = 0;    // CP: storage buffer bindings accessed
+    bool barriers = false;     // CP: BAR.SYNC
 };
 
 inline Program* prog(gpu::pipe::Shader* s) { return reinterpret_cast<Program*>(s); }

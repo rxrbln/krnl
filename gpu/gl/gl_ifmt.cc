@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/shader/glsl.h"
 #include "core/util/bc.h"
 
 uint32_t max_tex_size();
@@ -90,7 +91,7 @@ struct Res {
 
 Res resource(GLenum target, uint32_t k, GLenum ifmt) {
     Res r{target, ifmt, GL_NONE, k, false, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone};
-    if (!ctx().glsl || (k < kTgtCount && !tgt_ok(k)) || ifmt_removed(ifmt)) return r;
+    if (!has_glsl(ctx()) || (k < kTgtCount && !tgt_ok(k)) || ifmt_removed(ifmt)) return r;
     if (r.buffer()) {
         r.fmt = r.drawn = r.store = tex_buffer_fmt(ifmt), r.ok = tex_buffer_ok() && r.fmt != abi::PipeFmt::kNone;
         r.base = r.ok ? base_internal_format(static_cast<GLint>(ifmt)) : GL_NONE;
@@ -105,8 +106,8 @@ Res resource(GLenum target, uint32_t k, GLenum ifmt) {
     t.ifmt = ifmt, t.base_fmt = r.base;
     r.store = r.rbo() ? r.fmt : tex_pipe_fmt(t);
     r.ok = true;
-    if (tgt_ms(k)) r.ok = tex_ms_ok() && r.base != GL_STENCIL_INDEX && r.renderable();
-    else if (k == kTgt3D) r.ok = !r.depth();
+    if (tgt_ms(k)) r.ok = tex_ms_ok() && (r.base != GL_STENCIL_INDEX || base_internal_format(static_cast<GLint>(ifmt)) != GL_NONE) && r.renderable();
+    else if (k == kTgt3D) r.ok = !r.depth() && !r.stencil();
     if (r.comp != abi::PipeFmt::kNone && k != kTgt2D && k != kTgtCube && !comp_sliced(k, static_cast<GLint>(ifmt))) r.ok = false;
     return r;
 }
@@ -226,10 +227,22 @@ bool gathers(const Res& r) {
     return gather_ok() && (r.k == kTgt2D || r.k == kTgt2DArray || r.k == kTgtCube || r.k == kTgtCubeArray || r.k == kTgtRect);
 }
 
+using F = abi::PipeFmt;
+
+// Classes of the image formats (GL 4.3 table 8.27): component count and size, two packed formats have their own
+GLenum image_class(abi::PipeFmt f) {
+    const gpu::pipe::FmtInfo& i = gpu::pipe::fmt_info(f);
+    if (f == F::kR11G11B10Float) return GL_IMAGE_CLASS_11_11_10;
+    if (f == F::kR10G10B10A2Unorm || f == F::kR10G10B10A2Uint) return GL_IMAGE_CLASS_10_10_10_2;
+    const uint32_t n = i.comps == 4 ? 0u : i.comps == 2 ? 1u : 2u, size = i.bytes / i.comps;
+    return GL_IMAGE_CLASS_4_X_32 + (size == 4u ? 0u : size == 2u ? 3u : 6u) + n;
+}
+
 // Value of a parameter with a single one; false for names that are not parameters
 bool query(const Res& r, GLenum pname, int64_t& v) {
     const GlContext& g = ctx();
     const bool mips = r.image() && r.k != kTgtRect;
+    const bool img = images_ok() && !r.rbo() && !tgt_ms(r.k) && gpu::shader::glsl::image_format(r.ifmt);
     auto full = [&](bool on) { return v = r.ok && on ? GL_FULL_SUPPORT : GL_NONE, true; };
     auto is = [&](bool on) { return v = r.ok && on ? GL_TRUE : GL_FALSE, true; };
     auto num = [&](bool on, int64_t n) { return v = r.ok && on ? n : 0, true; };
@@ -271,18 +284,24 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_SRGB_READ: return full(r.srgb() && !r.rbo());
     case GL_SRGB_WRITE: return full(r.srgb() && r.renderable());
     case GL_SRGB_DECODE_ARB: return full(r.srgb() && !r.rbo() && !tgt_ms(r.k));
-    case GL_FILTER: return full(r.image() && fmt_can(r.store, abi::kFmtCapFilter));
+    case GL_FILTER: return full(r.image() && r.base != GL_STENCIL_INDEX && fmt_can(r.store, abi::kFmtCapFilter));
     case GL_VERTEX_TEXTURE: return full(!r.rbo() && (g.pipe_caps.features & abi::kPipeFeatVsTexture) && g.pipe_caps.max_vs_units);
     case GL_GEOMETRY_TEXTURE: return full(!r.rbo() && gs_ok());
+    case GL_TESS_CONTROL_TEXTURE: case GL_TESS_EVALUATION_TEXTURE: return full(!r.rbo() && tess_ok() && g.pipe_caps.max_vs_units);
     case GL_FRAGMENT_TEXTURE: return full(!r.rbo());
     case GL_TEXTURE_SHADOW: return full(r.image() && r.depth());
     case GL_TEXTURE_GATHER: return full(gathers(r));
     case GL_TEXTURE_GATHER_SHADOW: return full(gathers(r) && r.depth() && glsl_max_version() >= 400u);
-    // Without shaders of these stages, image variables or defined feedback loops
-    case GL_TESS_CONTROL_TEXTURE: case GL_TESS_EVALUATION_TEXTURE: case GL_COMPUTE_TEXTURE:
-    case GL_SHADER_IMAGE_LOAD: case GL_SHADER_IMAGE_STORE: case GL_SHADER_IMAGE_ATOMIC: case GL_IMAGE_TEXEL_SIZE:
-    case GL_IMAGE_COMPATIBILITY_CLASS: case GL_IMAGE_PIXEL_FORMAT: case GL_IMAGE_PIXEL_TYPE:
-    case GL_IMAGE_FORMAT_COMPATIBILITY_TYPE: case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST:
+    case GL_COMPUTE_TEXTURE: return full(!r.rbo() && compute_ok());
+    case GL_SHADER_IMAGE_LOAD: case GL_SHADER_IMAGE_STORE: return full(img);
+    case GL_SHADER_IMAGE_ATOMIC: return full(img && (r.ifmt == GL_R32I || r.ifmt == GL_R32UI));
+    case GL_IMAGE_TEXEL_SIZE: return num(img, img ? gpu::pipe::fmt_info(image_unit_fmt(r.ifmt)).bytes * 8u : 0u);
+    case GL_IMAGE_COMPATIBILITY_CLASS: return num(img, img ? image_class(image_unit_fmt(r.ifmt)) : 0u);
+    case GL_IMAGE_PIXEL_FORMAT: return num(img, pixel_param(r, false));
+    case GL_IMAGE_PIXEL_TYPE: return num(img, pixel_param(r, true));
+    case GL_IMAGE_FORMAT_COMPATIBILITY_TYPE: return num(images_ok() && !r.rbo(), GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE);
+    // Without defined feedback loops
+    case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST:
     case GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_TEST: case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_WRITE:
     case GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_WRITE:
         return v = GL_NONE, true;

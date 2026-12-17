@@ -10,7 +10,7 @@
 
 namespace fb::nvf {
 
-inline constexpr uint32_t k3d = 0, kM2mf = 2, k2d = 3;
+inline constexpr uint32_t k3d = 0, kCp = 1, kM2mf = 2, k2d = 3;
 inline constexpr uint32_t kTexEntries = 2048;
 inline constexpr uint32_t kTexAccel = 1024; // TIC/TSC [0, kTexAccel) for accel.cc, the rest for pipe.cc
 inline constexpr uint64_t kCodeAccel = 256 * 1024;  // append-only fixed-function programs
@@ -132,6 +132,9 @@ void m2mf_push(Device& d, uint64_t vram, const void* src, uint32_t bytes);
 bool code_grow(Device& d, uint64_t bytes); // doubles the code segment until bytes more fit
 bool tls_reserve(Device& d, uint32_t bytes);
 void emit_fixed_defaults(Pb& pb);
+// compute.cc
+void cp_setup(Device& d, Pb& pb); // COMPUTE object defaults; Pb needs kCpSetupWords
+inline constexpr uint32_t kCpSetupWords = 0x100 + 64;
 
 // pipe.cc
 bool pipe_init(Device& d);

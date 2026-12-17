@@ -117,7 +117,7 @@ bool glint::arb_invalid() {
 }
 
 bool glint::draw_invalid() {
-    if (arb_invalid() || units_invalid() || (ctx().core && !ctx().bound_vao) || dual_source_invalid(ctx())) return true;
+    if (ctx().lost || arb_invalid() || units_invalid() || (ctx().core && !ctx().bound_vao) || dual_source_invalid(ctx())) return true;
     return draw_int(ctx()) && !glsl_stage_owned(1) && !arb_stage(1); // EXT_texture_integer, section 3.11
 }
 

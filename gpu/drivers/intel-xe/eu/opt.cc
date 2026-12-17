@@ -229,6 +229,8 @@ struct Pass {
 
     // --- compares of a mask that the flag already holds ---
 
+    static bool sets_flag(const Inst& i) { return i.dst.file == File::kArf && i.dst.nr == kArfFlag && !i.dst.subnr; } // MOV to f0.0
+    static bool reads_flag(const Inst& i) { return i.src[0].file == File::kArf && i.src[0].nr == kArfFlag && !i.src[0].subnr; } // MOV from f0.0
     void flags() {
         uint32_t held = kNoV, block = kNoV; // register whose nonzero channels f0.0 selects (inv: whose zero channels)
         bool inv = false, flip = false;     // flip: the flag holds the opposite of what its readers expect
@@ -237,6 +239,7 @@ struct Pass {
             Inst& i = v.i;
             if (block_of[ip] != block) block = block_of[ip], held = kNoV, flip = false;
             if (!i.flag && i.pred && flip) i.pred_inv = !i.pred_inv;
+            if (sets_flag(i)) held = kNoV, flip = false;
             if (i.op == Op::kCmp && !i.flag) {
                 const bool wide = !i.pred && i.exec == simd && !i.group && !i.nomask;
                 const bool test = wide && i.dst.is_null() && v.vs[0] != kNoV && plain(i.src[0]) && !i.src[0].nr &&
@@ -285,6 +288,8 @@ struct Pass {
             if (test != kNoV && v.vd != kNoV && v.vd == code[test].vs[0]) {
                 if (reader == kNoV) test = kNoV;
             }
+            if (reads_flag(i)) test = kNoV;
+            if (sets_flag(i)) close();
             if (i.op != Op::kCmp || i.flag) continue;
             close();
             const Reg& a = i.src[0];
@@ -423,7 +428,7 @@ struct Pass {
                     continue;
                 }
                 if (v.i.op == Op::kCmp && !v.i.flag && !v.i.pred && v.i.exec == simd) flag = false;
-                if (v.i.pred && !v.i.flag) flag = true;
+                if ((v.i.pred && !v.i.flag) || reads_flag(v.i)) flag = true;
                 if (!def_reads(v)) N.defs(v, [&](uint32_t u) { bclr(live, u); });
                 N.uses(v, [&](uint32_t u) { bset(live, u); });
             }

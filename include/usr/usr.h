@@ -15,7 +15,15 @@ namespace usr {
 // Initialize the dynamic user-space heap allocator (backed by OpCode::kMap); later calls are no-ops.
 void init_heap(abi::IoRing* ring);
 
-// Freestanding 16-byte-aligned allocator, O(1) per call (two-level segregated fit).
+// The ring with which the calling thread grows the heap and waits for its lock: that of init_heap in programs with one
+// thread; libc replaces the function by one that returns the ring of each thread.
+abi::IoRing* heap_ring();
+
+// For fork: nobody else is in the heap between the two calls.
+void heap_fork_begin();
+void heap_fork_end(bool child);
+
+// Freestanding 16-byte-aligned allocator, O(1) per call (two-level segregated fit), for all threads.
 void*  malloc(size_t size);
 void   free(void* ptr);
 void*  realloc(void* ptr, size_t size);

@@ -184,6 +184,7 @@ inline bool vtx_code(PipeFmt f, uint32_t& size, uint32_t& type, bool& bgra) {
     const P::FmtInfo& i = P::fmt_info(f);
     bgra = i.bgra;
     if (f == PipeFmt::kR10G10B10A2Unorm) return size = 0x30, type = 2, true;
+    if (f == PipeFmt::kR11G11B10Float) return size = 0x31, type = 7, true; // Mesa nv50 ATTRIB_FORMAT_11_11_10 FLOAT
     constexpr uint32_t kSize[3][4] = {{0x1d, 0x18, 0x13, 0x0a}, {0x1b, 0x0f, 0x05, 0x03}, {0x12, 0x04, 0x02, 0x01}};
     if (!i.comps || i.comps > 4) return false;
     const uint32_t cb = i.bytes / i.comps;

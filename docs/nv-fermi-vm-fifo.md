@@ -708,6 +708,13 @@ For a first implementation polling is sufficient: after each submission poll the
 0x259c (+fault regs), 0x25a0 (+PBDMA regs), 0x2640.., 0x1100/0x9084/0x9088 (BUS), 0x121c58 (PRIVRING), and the
 GR status registers (GR agent).
 
+GPU reset status, as implemented (`fifo.cc`, `accel_lost`): requests are the semaphore fences (`chan.seq`,
+RELEASE_WFI, so a passed fence means the engines finished), engine 0. Work after the newest fence completes with
+seq + 1, and `chan.work_count` changes with every push, not with fences. A fence timeout (also at a ring wrap)
+or a full GPFIFO gives the channel up without recovery, drops the 2D, 3D and pipe hooks and reports
+{ok = false, hung = fence value + 1, last = seq} once. Unfenced work takes seq + 1 first, and every fence counts
+as reached afterwards.
+
 ---------------------------------------------------------------------------------------------------
 
 ## 9. GF100-specific pitfalls / open questions

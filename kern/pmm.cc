@@ -75,12 +75,17 @@ void Pmm::set_range_free(size_t idx, size_t count) {
     }
 }
 
-void Pmm::take_run(size_t start, size_t count) {
-    for (size_t k = 0; k < count; ++k) {
-        set_used(start + k);
-        __atomic_store_n(&refcnt_[start + k], 1u, __ATOMIC_RELEASE);
-    }
+// The first reference to pages that are already marked as used.
+void Pmm::hand_out(size_t start, size_t count, PageUse use) {
+    const uint32_t first = static_cast<uint32_t>(use) << kUseShift | 1u;
+    for (size_t k = 0; k < count; ++k) __atomic_store_n(&refcnt_[start + k], first, __ATOMIC_RELEASE);
     __atomic_fetch_sub(&free_pages_, count, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&used_[static_cast<size_t>(use)], count, __ATOMIC_RELAXED);
+}
+
+void Pmm::take_run(size_t start, size_t count, PageUse use) {
+    for (size_t k = 0; k < count; ++k) set_used(start + k);
+    hand_out(start, count, use);
 }
 
 size_t Pmm::cached_pages() const {
@@ -96,6 +101,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     constexpr uint64_t kLowEnd = 1ULL << 32;
     segments_ = nullptr;
     segment_count_ = managed_pages_ = free_pages_ = low_reserve_ = 0;
+    for (size_t& n : used_) n = 0;
     total_usable_bytes_ = 0;
     bitmap_ = nullptr;
     refcnt_ = nullptr;
@@ -231,7 +237,7 @@ void Pmm::drain_per_cpu_caches() {
     }
 }
 
-hal::PhysAddr Pmm::alloc_page() {
+hal::PhysAddr Pmm::alloc_page(PageUse use) {
     if (!bitmap_) return 0;
     const hal::CpuId cpu = current_cpu_idx();
     PerCpuMag& mag = mags_[cpu];
@@ -241,9 +247,7 @@ hal::PhysAddr Pmm::alloc_page() {
     if (mag.count > 0) {
         const hal::PhysAddr pa = mag.pages[--mag.count];
         mag.lock.unlock();
-        const size_t idx = index_of(pa);
-        __atomic_store_n(&refcnt_[idx], 1u, __ATOMIC_RELEASE);
-        __atomic_fetch_sub(&free_pages_, 1u, __ATOMIC_RELAXED);
+        hand_out(index_of(pa), 1, use);
         return pa;
     }
     mag.lock.unlock();
@@ -263,9 +267,7 @@ hal::PhysAddr Pmm::alloc_page() {
     }
 
     const hal::PhysAddr ret = batch[0];
-    const size_t ret_idx = index_of(ret);
-    __atomic_store_n(&refcnt_[ret_idx], 1u, __ATOMIC_RELEASE);
-    __atomic_fetch_sub(&free_pages_, 1u, __ATOMIC_RELAXED);
+    hand_out(index_of(ret), 1, use);
 
     if (got > 1) {
         hal::PhysAddr overflow[kPerCpuBatch];
@@ -321,35 +323,35 @@ size_t Pmm::find_run(Zone& z, size_t num_pages) {
     return kNone;
 }
 
-hal::PhysAddr Pmm::alloc_contiguous_locked(size_t num_pages) {
+hal::PhysAddr Pmm::alloc_contiguous_locked(size_t num_pages, PageUse use) {
     if (!bitmap_ || num_pages > managed_pages_) return 0;
     const size_t first = low_first(num_pages) ? 0 : 1;
     for (size_t pass = 0; pass < 2; ++pass) {
         Zone& z = zones_[first ^ pass];
         const size_t start = z.free >= num_pages ? find_run(z, num_pages) : kNone;
         if (start == kNone) continue;
-        take_run(start, num_pages);
+        take_run(start, num_pages, use);
         return addr_of(start);
     }
     return 0;
 }
 
-hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
+hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages, PageUse use) {
     if (num_pages == 0) return 0;
-    if (num_pages == 1) return alloc_page();
+    if (num_pages == 1) return alloc_page(use);
     lock();
-    hal::PhysAddr pa = alloc_contiguous_locked(num_pages);
+    hal::PhysAddr pa = alloc_contiguous_locked(num_pages, use);
     unlock();
     if (pa == 0) {
         drain_per_cpu_caches();
         lock();
-        pa = alloc_contiguous_locked(num_pages);
+        pa = alloc_contiguous_locked(num_pages, use);
         unlock();
     }
     return pa;
 }
 
-hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary) {
+hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use) {
     if (!bitmap_ || num_pages > managed_pages_) return 0;
     const hal::PhysAddr bytes = static_cast<hal::PhysAddr>(num_pages) << kPageShift;
     const hal::PhysAddr mask = boundary != 0 && (boundary & (boundary - 1u)) == 0 ? ~static_cast<hal::PhysAddr>(boundary - 1u) : 0;
@@ -369,7 +371,7 @@ hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr
             ++p;
             if (run < num_pages) continue;
             if (((end - bytes) & mask) == ((end - 1u) & mask)) {
-                take_run(idx + 1u - num_pages, num_pages);
+                take_run(idx + 1u - num_pages, num_pages, use);
                 return end - bytes;
             }
             run = num_pages - 1u; // crosses the boundary: try one page on
@@ -378,15 +380,15 @@ hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr
     return 0;
 }
 
-hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary) {
+hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use) {
     if (num_pages == 0) return 0;
     lock();
-    hal::PhysAddr pa = alloc_contiguous_below_locked(num_pages, max_pa, boundary);
+    hal::PhysAddr pa = alloc_contiguous_below_locked(num_pages, max_pa, boundary, use);
     unlock();
     if (pa == 0) {
         drain_per_cpu_caches();
         lock();
-        pa = alloc_contiguous_below_locked(num_pages, max_pa, boundary);
+        pa = alloc_contiguous_below_locked(num_pages, max_pa, boundary, use);
         unlock();
     }
     return pa;
@@ -406,12 +408,12 @@ size_t Pmm::find_page_below(hal::PhysAddr max_pa, size_t from) const {
     return kNone;
 }
 
-hal::PhysAddr Pmm::alloc_page_below(hal::PhysAddr max_pa, size_t& from) {
+hal::PhysAddr Pmm::alloc_page_below(hal::PhysAddr max_pa, size_t& from, PageUse use) {
     if (!bitmap_) return 0;
     for (size_t pass = 0; pass < 2; ++pass) {
         lock();
         const size_t idx = find_page_below(max_pa, from);
-        if (idx != kNone) take_run(idx, 1);
+        if (idx != kNone) take_run(idx, 1, use);
         unlock();
         if (idx != kNone) {
             from = idx + 1u;
@@ -434,7 +436,7 @@ bool Pmm::retain_page(hal::PhysAddr pa) {
     if (idx == kNone) return false;
     uint32_t rc = __atomic_load_n(&refcnt_[idx], __ATOMIC_ACQUIRE);
     for (;;) {
-        if (rc == 0 || rc >= kMaxRefs) return false;
+        if (rc == 0 || (rc & kMaxRefs) == kMaxRefs) return false;
         if (__atomic_compare_exchange_n(&refcnt_[idx], &rc, rc + 1u, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             return true;
@@ -444,7 +446,7 @@ bool Pmm::retain_page(hal::PhysAddr pa) {
 
 uint32_t Pmm::ref_count(hal::PhysAddr pa) const {
     const size_t idx = index_of(pa);
-    return idx == kNone ? 0 : __atomic_load_n(&refcnt_[idx], __ATOMIC_ACQUIRE);
+    return idx == kNone ? 0 : __atomic_load_n(&refcnt_[idx], __ATOMIC_ACQUIRE) & kMaxRefs;
 }
 
 void Pmm::free_page(hal::PhysAddr pa) {
@@ -455,12 +457,14 @@ void Pmm::free_page(hal::PhysAddr pa) {
     uint32_t rc = __atomic_load_n(&refcnt_[idx], __ATOMIC_ACQUIRE);
     for (;;) {
         if (rc == 0) return;
-        if (__atomic_compare_exchange_n(&refcnt_[idx], &rc, rc - 1u, false,
+        const uint32_t left = (rc & kMaxRefs) > 1u ? rc - 1u : 0u;
+        if (__atomic_compare_exchange_n(&refcnt_[idx], &rc, left, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             break;
         }
     }
-    if (rc > 1) return;
+    if ((rc & kMaxRefs) > 1u) return;
+    __atomic_fetch_sub(&used_[rc >> kUseShift], 1u, __ATOMIC_RELAXED);
 
     const hal::CpuId cpu = current_cpu_idx();
     PerCpuMag& mag = mags_[cpu];

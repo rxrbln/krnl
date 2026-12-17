@@ -326,6 +326,8 @@ DsTexel px_unpack_ds(GLenum type, const void* src) {
     return {depth_transfer(t.z), stencil_transfer(t.s) & 0xffu};
 }
 
+uint32_t px_unpack_stencil(GLenum type, const void* src) { return stencil_transfer(static_cast<int32_t>(px_index(type, src))) & 0xffu; }
+
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
 // Texture images (glGetTexImage) take luminance from R alone (table 6.1).
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image, bool clamp) {
@@ -413,13 +415,19 @@ GLenum base_internal_format(GLint f) {
     case 3: case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: case GL_RGB8: case GL_RGB10:
     case GL_RGB12: case GL_RGB16: case GL_SRGB: case GL_SRGB8: case GL_COMPRESSED_RGB: case GL_COMPRESSED_SRGB:
         return GL_RGB;
-    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: return ctx().glsl ? GL_RGB : GL_NONE;
+    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: return s3tc_ok() ? GL_RGB : GL_NONE;
     case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
-        return ctx().glsl ? GL_RGBA : GL_NONE;
+        return s3tc_ok() ? GL_RGBA : GL_NONE;
     case GL_COMPRESSED_RGBA_BPTC_UNORM: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return bptc_ok() ? GL_RGBA : GL_NONE;
     case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return bptc_ok() ? GL_RGB : GL_NONE;
+    case GL_COMPRESSED_RGB8_ETC2: case GL_COMPRESSED_SRGB8_ETC2: return etc2_ok() ? GL_RGB : GL_NONE;
+    // The specification lists RGB for the formats with one bit of alpha, which would hide it
+    case GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2: case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2:
+    case GL_COMPRESSED_RGBA8_ETC2_EAC: case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: return etc2_ok() ? GL_RGBA : GL_NONE;
+    case GL_COMPRESSED_R11_EAC: case GL_COMPRESSED_SIGNED_R11_EAC: return etc2_ok() ? GL_RED : GL_NONE;
+    case GL_COMPRESSED_RG11_EAC: case GL_COMPRESSED_SIGNED_RG11_EAC: return etc2_ok() ? GL_RG : GL_NONE;
     case GL_COMPRESSED_RED_RGTC1: case GL_COMPRESSED_SIGNED_RED_RGTC1: return rgtc_ok() ? GL_RED : GL_NONE;
     case GL_COMPRESSED_RG_RGTC2: case GL_COMPRESSED_SIGNED_RG_RGTC2: return rgtc_ok() ? GL_RG : GL_NONE;
     case 4: case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2:
@@ -440,6 +448,7 @@ GLenum base_internal_format(GLint f) {
     // Packed depth/stencil textures are pipe textures (EXT_packed_depth_stencil comes with the pipeline)
     case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8:
         return ctx().glsl ? GL_DEPTH_STENCIL : GL_NONE;
+    case GL_STENCIL_INDEX: case GL_STENCIL_INDEX8: return stencil_tex_ok() ? GL_STENCIL_INDEX : GL_NONE;
     case GL_RGBA16F: case GL_RGBA32F: return color_float() ? GL_RGBA : GL_NONE;
     case GL_RGB16F: case GL_RGB32F: return color_float() ? GL_RGB : GL_NONE;
     case GL_ALPHA16F_ARB: case GL_ALPHA32F_ARB: return color_float() ? GL_ALPHA : GL_NONE;
@@ -507,8 +516,11 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
     case GL_COMPRESSED_SLUMINANCE: case GL_COMPRESSED_SLUMINANCE_ALPHA: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM:
+    case GL_COMPRESSED_SRGB8_ETC2: case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC:
         return srgb_ok() ? kSrgbFmt : kColorFmt;
-    case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return abi::PipeFmt::kR16G16B16A16Float;
+    case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT:
+    case GL_COMPRESSED_R11_EAC: case GL_COMPRESSED_SIGNED_R11_EAC: case GL_COMPRESSED_RG11_EAC: case GL_COMPRESSED_SIGNED_RG11_EAC:
+        return abi::PipeFmt::kR16G16B16A16Float;
     default: break;
     }
     if (const abi::PipeFmt f = int_fmt(ifmt); f != abi::PipeFmt::kNone) return f;
@@ -578,6 +590,10 @@ abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f) {
     return f;
 }
 
+abi::PipeFmt tex_store_fmt(const GlTexture& t) {
+    return hw_fixed(ctx()) ? fixed_store_fmt(t.ifmt) : store_fmt(t.base_fmt, image_fmt(t.base_fmt, t.ifmt));
+}
+
 bool fmt_renderable(abi::PipeFmt f) {
     if (gpu::pipe::fmt_info(f).compressed || f == PF::kR9G9B9E5Float) return false;
     return !fmt_is_snorm(f) || fmt_can(f, abi::kFmtCapRender);
@@ -591,6 +607,7 @@ abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo) {
 uint32_t texel_bytes(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).bytes; }
 
 void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst) {
+    if (hw_fixed(ctx())) return fixed_pack16(to, src, n, dst);
     const uint32_t step = fmt_words(from), bytes = texel_bytes(to);
     const bool bgra = from == kColorFmt, swap = raw_fmt(from) == kColorFmt && raw_fmt(to) == abi::PipeFmt::kR8G8B8A8Unorm;
     for (uint32_t i = 0; i < n; ++i, src += step, dst += bytes) {

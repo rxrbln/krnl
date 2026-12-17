@@ -676,19 +676,6 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     return m;
 }
 
-void zeta_bind(Pb& pb, const ZSurf* z) {
-    if (!z) {
-        pb.mthd(k3d, mZetaEnable, 0);
-        return;
-    }
-    constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
-    const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
-    // tile mode 0: one GOB per block; layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, static_cast<uint32_t>(z->layer_bytes >> 2));
-    pb.mthd(k3d, mZetaEnable, 1);
-    pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
-}
-
 namespace {
 
 void rt_pitch(Pb& pb, uint64_t vram, uint32_t pitch_bytes, uint32_t w, uint32_t h) {
@@ -717,7 +704,7 @@ void rt_block(Pb& pb, const CSurf& c) {
 
 void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s) {
     if (s.block) {
-        pb.mthd(k2d, mthd, s.fmt, 0, 0, 1, 0);
+        pb.mthd(k2d, mthd, s.fmt, 0, s.tile, 1, 0);
         pb.mthd(k2d, mthd + 0x18, s.w, s.h, hi(s.va), lo(s.va));
     } else {
         pb.mthd(k2d, mthd, s.fmt, 1);
@@ -828,6 +815,7 @@ bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
 bool resolve_one(Device& d, CSurf& c) {
     if (!c.active) return true;
     if (!csurf_copy(d, c, true)) return false;
+    ++d.chan.res_c, d.chan.res_c_bytes += csurf_span(c);
     pad_dirty(d, c.key, csurf_span(c));
     c.active = false;
     c.clean = true;
@@ -885,6 +873,7 @@ void csurf_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     Accel* a = d.accel;
     if (!a) return;
     pad_dirty(d, vram, bytes);
+    pipe_texels(d, vram, bytes);
     for (size_t i = 0; i < a->cs.size(); ++i) {
         CSurf& c = a->cs[i];
         if (bytes && (c.key >= vram + bytes || vram >= c.key + csurf_span(c))) continue;
@@ -1009,6 +998,7 @@ bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
 bool zeta_resolve_one(Device& d, ZSurf& z) {
     if (!z.active) return true;
     if (!zeta_copy(d, z, true)) return false;
+    ++d.chan.res_z, d.chan.res_z_bytes += zeta_span(z);
     pad_dirty(d, z.key, zeta_span(z));
     z.active = false;
     z.last_use = next_seq(d);
@@ -1693,7 +1683,7 @@ void hw_wait_idle(FbDev* self) {
     batch_flush(d);
     resolve(d);
     csurf_dirty(d); // the CPU may write any surface next
-    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    (void)gr_drain(d);
 }
 
 // A CPU read needs only the read rectangle of a colour copy written back; the copy keeps rendering.
@@ -1705,7 +1695,13 @@ bool hw_sync_read(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32
     if (!to_vram(d, vram_off, 1, key)) return false;
     for (size_t i = 0; i < a.cs.size(); ++i) {
         CSurf& c = a.cs[i];
-        if (!c.active || c.key != key) continue;
+        if (!c.active) continue;
+        // layered copies are keyed at layer 0: a later layer goes back whole
+        if (c.layers > 1 && key > c.key && key < c.key + csurf_span(c)) {
+            if (!resolve_one(d, c)) return false;
+            continue;
+        }
+        if (c.key != key) continue;
         if (x >= c.w || y >= c.h) break;
         const uint32_t rw = w < c.w - x ? w : c.w - x, rh = h < c.h - y ? h : c.h - y;
         if ((rw == c.w && rh == c.h) || !pitch_aligned(c) || c.b128) { // unaligned pitch surfaces copy row by row
@@ -1720,9 +1716,10 @@ bool hw_sync_read(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32
         break;
     }
     for (size_t i = 0; i < a.zs.size(); ++i)
-        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+        if (a.zs[i].active && key >= a.zs[i].key && key < a.zs[i].key + zeta_span(a.zs[i]) && !zeta_resolve_one(d, a.zs[i]))
+            return false;
     // Also covers engines still writing the pitch surface directly: the fence passes before PGRAPH finishes
-    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    return gr_drain(d);
 }
 
 } // namespace
@@ -1773,7 +1770,7 @@ bool report_wait(Device& d, uint32_t seq) {
     // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
     ++d.stage.stats.idle_waits;
     d.log("stage: no report after 2 s, waiting for ", seq, " report holds ", abi::le32_to_cpu(*stage_report(d)));
-    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); }) && done();
+    return gr_drain(d) && done();
 }
 
 bool slot_wait(Device& d, uint32_t& seq) {
@@ -1873,6 +1870,38 @@ bool stage_drain(Device& d) {
     return true;
 }
 
+bool stage_read_tiled(Device& d, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t tile, uint32_t x_bytes,
+                      uint32_t y, uint32_t line_bytes, uint32_t lines, uint32_t fmt2d, uint32_t texel, uint8_t* out) {
+    Staging& st = d.stage;
+    const uint32_t sp = (line_bytes + 63) & ~63u;
+    const bool m2mf = width_bytes <= 65536; // M2MF breaks at the 64 KiB boundary of tiled rows (Mesa nv50_transfer.c)
+    if (!st.bytes || !lines || sp > st.bytes || (!m2mf && (!texel || line_bytes % texel || x_bytes % texel))) return false;
+    if (!stage_map(d) || !stage_drain(d)) return false;
+    batch_flush(d);
+    const uint32_t rows = st.bytes / sp;
+    for (uint32_t r = 0; r < lines; r += rows) {
+        const uint32_t n = lines - r < rows ? lines - r : rows;
+        if (m2mf) {
+            Pb pb(d, 2 + m2mf_tiled_words(n));
+            if (!pb.ok()) return false;
+            pb.mthd(k3d, mSerialize, 0);
+            m2mf_tiled(pb, blk, width_bytes, height, x_bytes, y + r, kVmSysBase, sp, line_bytes, n, true, tile);
+        } else {
+            Pb pb(d, kCopyWords);
+            if (!pb.ok()) return false;
+            const Surf2d src{blk, 0, width_bytes / texel, height, true, fmt2d, tile};
+            copy_rect(pb, {kVmSysBase, sp, line_bytes / texel, n, false, fmt2d}, src, 0, 0, x_bytes / texel, y + r,
+                      line_bytes / texel, n);
+        }
+        // The fence after the report passes with it and retires the copy's sequence for later waits
+        const uint32_t seq = stage_fence(d, true);
+        if (!seq || !report_wait(d, seq) || !fence_wait(d, fence_emit(d))) return false;
+        for (uint32_t i = 0; i < n; ++i)
+            __builtin_memcpy(out + size_t{r + i} * line_bytes, const_cast<const uint8_t*>(st.cpu) + size_t{i} * sp, line_bytes);
+    }
+    return true;
+}
+
 namespace {
 
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
@@ -1892,12 +1921,15 @@ bool hw_read_rect(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t p
     batch_flush(d);
     Surf2d src{kVmBase + key, pitch, pitch / 4, y + h, false};
     for (size_t i = 0; i < a.cs.size(); ++i)
-        if (a.cs[i].active && a.cs[i].key == key) {
+        if (a.cs[i].active && a.cs[i].layers > 1 && key > a.cs[i].key && key < a.cs[i].key + csurf_span(a.cs[i])) {
+            if (!resolve_one(d, a.cs[i])) return false; // a later layer of a layered copy
+        } else if (a.cs[i].active && a.cs[i].key == key) {
             if (a.cs[i].pitch != pitch || a.cs[i].b128 || x + w > a.cs[i].w || y + h > a.cs[i].h) return false;
             src = block_of(a.cs[i]);
         }
     for (size_t i = 0; i < a.zs.size(); ++i)
-        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+        if (a.zs[i].active && key >= a.zs[i].key && key < a.zs[i].key + zeta_span(a.zs[i]) && !zeta_resolve_one(d, a.zs[i]))
+            return false;
     if (!src.block && ((src.pitch & 63) || (key & 0xff) || x + w > pitch / 4)) return false;
     const uint32_t rows = st.bytes / sp;
     for (uint32_t r = 0; r < h; r += rows) {
@@ -2017,7 +2049,7 @@ bool init_classes(Device& d) {
 // Readback self-test: 3D clears of a pitch colour target and of a Z24S8 zeta, compared with the CPU.
 // Any mismatch keeps the device on 2D.
 void gpu_idle(Device& d) {
-    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    (void)gr_drain(d);
     gr_poll_errors(d);
     fifo_poll_errors(d);
 }
@@ -2105,9 +2137,9 @@ bool self_test(Device& d) {
 } // namespace
 
 void m2mf_tiled(Pb& pb, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t x_bytes, uint32_t y, uint64_t lin,
-                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear) {
+                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear, uint32_t tile) {
     const uint32_t tiled = to_linear ? 0x0200 : 0x021c, linear = to_linear ? 0x021c : 0x0200; // LINEAR_IN / OUT
-    pb.mthd(kM2mf, tiled, 0, 0, width_bytes, height, 1, 0); // tile mode 0, one slice at z 0
+    pb.mthd(kM2mf, tiled, 0, tile, width_bytes, height, 1, 0); // one slice at z 0
     pb.mthd(kM2mf, linear, 1);
     pb.mthd(kM2mf, to_linear ? 0x0318 : 0x0314, pitch); // PITCH_OUT / PITCH_IN
     for (uint32_t done = 0; done < lines;) {
@@ -2458,10 +2490,11 @@ void stage_stats(Device& d) {
     constexpr uint32_t kStatFlips = 256;
     Staging::Stats& s = d.stage.stats;
     if (++s.flips < kStatFlips) return;
-    if (s.writes || s.tex || s.waits) {
+    if (s.writes || s.tex || s.tex_bar1 || s.waits) {
         d.log("stage: flips ", s.flips, " pipe writes ", s.writes);
         d.log("stage:  bar1 ", s.bar1, " staged ", s.staged);
         d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
+        if (s.tex_bar1) d.log("stage:  tex bar1 ", s.tex_bar1);
         d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
         if (s.grown) d.log("stage:  grown by ", s.grown, " allocations, slots ", d.stage.slots.size());
         if (s.shrunk) d.log("stage:  shrunk ", s.shrunk, " times");
@@ -2517,6 +2550,9 @@ void hw_vram_free(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     for (CSurf& c : a.cs)
         if (c.key < vram + bytes && vram < c.key + csurf_span(c) && scanned(d, c))
             (void)nv::disp_flip(d, d.scanout_vram, 0, false);
+    // a shown colour BO in the driver layout (color_show)
+    if (d.disp && d.disp->blocks && d.disp->surf >= vram && d.disp->surf < vram + bytes)
+        (void)nv::disp_flip(d, d.scanout_vram, 0, false);
     drop_range(d, a.cs, &CSurf::mem, vram, bytes, [](const CSurf& c) { return csurf_span(c); });
     drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return zeta_span(z); });
     drop_range(d, a.pads, &TexPad::mem, vram, bytes, [](const TexPad& p) { return uint64_t{p.w} * p.bpp * p.h; });
@@ -2541,11 +2577,18 @@ bool hw_fence_passed(FbDev* self, uint64_t token) { return report_done(dev(self)
 void hw_vram_retire(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     Device& d = dev(self);
     batch_flush(d);
-    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    (void)gr_drain(d);
     hw_vram_free(self, vram_off, bytes);
 }
 
 } // namespace
+
+bool accel3d_scanout_copy(Device& d, uint64_t copy, uint64_t& key, uint32_t& pitch) {
+    if (!d.accel) return false;
+    for (const CSurf& c : d.accel->cs)
+        if (c.mem.vram == copy && !c.b128) return key = c.key, pitch = c.pitch, true;
+    return false;
+}
 
 void accel3d_hook_scanout(Device& d) {
     FbDev& b = d.base;
@@ -2605,14 +2648,13 @@ void accel3d_lost(Device& d) {
     b.hw_vram_clear = nullptr;
     b.pipe_copy = nullptr;
     b.pipe_blit = nullptr;
-    b.pipe_tex_size = nullptr;
+    b.pipe_tex_size = nullptr, b.pipe_zs_size = nullptr;
     b.pipe_tex_write = nullptr;
-    b.pipe_tex_read = nullptr;
+    b.pipe_tex_read = nullptr, b.pipe_tex_copy = nullptr;
     b.pipe_tex_views = false;
     b.pipe_query_create = nullptr; // pipe_query_destroy stays: gpu-srv still frees its objects
     b.pipe_query_begin = nullptr;
-    b.pipe_query_end = nullptr;
-    b.pipe_query_result = nullptr;
+    b.pipe_query_end = nullptr; // pipe_query_result stays: results not collected yet are lost
     d.log("accel3d: channel lost, 3D acceleration disabled");
 }
 

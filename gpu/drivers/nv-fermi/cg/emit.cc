@@ -91,7 +91,7 @@ const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, u
             if (r.v == kNoV) continue;
             const uint32_t p = phys[r.v] + r.sub;
             if (p > 62) return "internal: register out of range";
-            w = (w & ~(Insn{63} << kSlotPos[s])) | Insn{p} << kSlotPos[s];
+            w = (w & ~(Insn{63} << in.pos[s])) | Insn{p} << in.pos[s];
         }
         if (in.kind == Kind::kBra || in.kind == Kind::kSsy || in.kind == Kind::kPbk || in.kind == Kind::kPcnt) {
             const int32_t rel = static_cast<int32_t>(addr[in.target] - (pc + 8));
@@ -122,7 +122,7 @@ bool sm20_compile(const gpu::shader::Module& m, const Sm20Options& o, Sm20Progra
         p.local_bytes = (L.local_bytes + 15) & ~15u;
         if (p.local_bytes > o.max_local_bytes) e = "local memory (temp arrays and spills) exceeds max_local_bytes";
     }
-    if (!e) {
+    if (!e && m.stage != Stage::kCompute) { // compute programs start at their first instruction
         sph.local_bytes = p.local_bytes;
         uint32_t h[kSphWords];
         cg::build_sph(sph, h);

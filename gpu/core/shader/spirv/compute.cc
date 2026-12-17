@@ -196,7 +196,7 @@ bool Front::mem_access(const Ptr& p0, uint32_t type, uint32_t base, uint32_t vid
 
 bool Front::atomic(const In& in) {
     const uint16_t op = in.op;
-    if (m_.stage != Stage::kCompute) return fail("atomics unsupported in vertex and fragment shaders", op);
+    if (m_.stage != Stage::kCompute && !opt_.gfx_stores) return fail("atomics unsupported in vertex and fragment shaders", op);
     const bool stor = op == OpAtomicStore;
     if (in.wc < (stor ? 5u : 6u)) return fail("short instruction", op);
     const Id& pi = id(stor ? in[1] : in[3]);
@@ -207,100 +207,113 @@ bool Front::atomic(const In& in) {
     const Var& v = vars_[p.var];
     const bool img = p.texel != kNo, sh = v.backing == kBShared;
     if (!img && v.backing != kBSsbo && !sh) return fail("atomic on unsupported storage", v.sc);
-    uint8_t unit = 0;
-    Src addr;
-    if (img) {
-        const TexelPtr& tp = texels_[p.texel];
-        const Type* it;
-        if (!img_unit(tp.r, op != OpAtomicLoad, unit, it)) return false;
-        addr = rsrc(tp.coord);
-    } else {
-        if (!sh) {
-            const uint32_t key = sbuf_key(p.var, p.elem, op != OpAtomicLoad);
-            if (key == kNo) return false;
-            unit = static_cast<uint8_t>(key);
-        }
-        addr = mem_addr(p, p.off);
-    }
-    const Op ld = img ? Op::kLdImg : sh ? Op::kLdS : Op::kLdG, sto = img ? Op::kStImg : sh ? Op::kStS : Op::kStG;
-    const Op at = img ? Op::kAtomImg : sh ? Op::kAtomS : Op::kAtomG;
-    auto tag = [&](Inst& i) {
-        i.unit = unit;
-        if (img) i.target = imgs_[unit].info.target;
-    };
-    if (stor) {
-        tag(emit(sto, Dst{File::kNone, static_cast<uint8_t>(img ? 0xf : 1), false, 0, 0, kNoRel}, addr, comp(vsrc(in[4]), 0)));
-        return ok();
-    }
-    const uint32_t rid = in[2], rt = in[1];
-    const uint32_t t = temp();
-    if (op == OpAtomicLoad) {
-        tag(emit(ld, rdst(t, img ? 0xf : 1), addr));
-        set_src(rid, rt, rsrc(t, swz_rep(0)));
-        return ok();
-    }
     AtomOp a = AtomOp::kAdd;
     Src val, cmp;
-    switch (op) {
-    case OpAtomicExchange: a = AtomOp::kXchg; break;
-    case OpAtomicCompareExchange:
-    case OpAtomicCompareExchangeWeak:
-        if (in.wc < 9) return fail("short instruction", op);
-        a = AtomOp::kCmpXchg, val = comp(vsrc(in[7]), 0), cmp = comp(vsrc(in[8]), 0);
-        break;
-    case OpAtomicIIncrement: val = imm_s(1); break;
-    case OpAtomicIDecrement: val = imm_s(~0u); break;
-    case OpAtomicIAdd: break;
-    case OpAtomicISub: val = op1(Op::kINeg, 1, comp(vsrc(in[6]), 0)); break;
-    case OpAtomicSMin: case OpAtomicUMin: a = op == OpAtomicSMin ? AtomOp::kIMin : AtomOp::kUMin; break;
-    case OpAtomicSMax: case OpAtomicUMax: a = op == OpAtomicSMax ? AtomOp::kIMax : AtomOp::kUMax; break;
-    case OpAtomicAnd: a = AtomOp::kAnd; break;
-    case OpAtomicOr: a = AtomOp::kOr; break;
-    case OpAtomicXor: a = AtomOp::kXor; break;
-    default: return fail("unsupported atomic", op);
+    if (!stor && op != OpAtomicLoad) {
+        switch (op) {
+        case OpAtomicExchange: a = AtomOp::kXchg; break;
+        case OpAtomicCompareExchange:
+        case OpAtomicCompareExchangeWeak:
+            if (in.wc < 9) return fail("short instruction", op);
+            a = AtomOp::kCmpXchg, val = comp(vsrc(in[7]), 0), cmp = comp(vsrc(in[8]), 0);
+            break;
+        case OpAtomicIIncrement: val = imm_s(1); break;
+        case OpAtomicIDecrement: val = imm_s(~0u); break;
+        case OpAtomicIAdd: break;
+        case OpAtomicISub: val = op1(Op::kINeg, 1, comp(vsrc(in[6]), 0)); break;
+        case OpAtomicSMin: case OpAtomicUMin: a = op == OpAtomicSMin ? AtomOp::kIMin : AtomOp::kUMin; break;
+        case OpAtomicSMax: case OpAtomicUMax: a = op == OpAtomicSMax ? AtomOp::kIMax : AtomOp::kUMax; break;
+        case OpAtomicAnd: a = AtomOp::kAnd; break;
+        case OpAtomicOr: a = AtomOp::kOr; break;
+        case OpAtomicXor: a = AtomOp::kXor; break;
+        default: return fail("unsupported atomic", op);
+        }
+        if (val.file == File::kNone) {
+            if (in.wc < 7) return fail("short instruction", op);
+            val = comp(vsrc(in[6]), 0);
+        }
+        if (cmp.file == File::kNone) cmp = imm_s(0);
     }
-    if (val.file == File::kNone) {
-        if (in.wc < 7) return fail("short instruction", op);
-        val = comp(vsrc(in[6]), 0);
-    }
-    if (cmp.file == File::kNone) cmp = imm_s(0);
-    Inst& i = emit(at, rdst(t, 1), addr, val, cmp);
-    tag(i);
-    i.atom = a;
-    set_src(rid, rt, rsrc(t, swz_rep(0)));
+    const Src sv = stor ? comp(vsrc(in[4]), 0) : Src{};
+    const uint32_t t = stor ? 0 : temp();
+    const Op ld = img ? Op::kLdImg : sh ? Op::kLdS : Op::kLdG, sto = img ? Op::kStImg : sh ? Op::kStS : Op::kStG;
+    const Op at = img ? Op::kAtomImg : sh ? Op::kAtomS : Op::kAtomG;
+    // one element of a dynamically indexed array of buffers or images
+    auto one = [&](const Ptr& q, const Res* r) {
+        uint8_t unit = 0;
+        Src addr;
+        if (img) {
+            const Type* it;
+            if (!img_unit(*r, op != OpAtomicLoad, unit, it)) return false;
+            addr = rsrc(texels_[q.texel].coord);
+        } else {
+            if (!sh) {
+                const uint32_t key = sbuf_key(q.var, q.elem, op != OpAtomicLoad);
+                if (key == kNo) return false;
+                unit = static_cast<uint8_t>(key);
+            }
+            addr = mem_addr(q, q.off);
+        }
+        auto tag = [&](Inst& i) {
+            i.unit = unit;
+            if (img) i.target = imgs_[unit].info.target;
+        };
+        if (stor) {
+            tag(emit(sto, Dst{File::kNone, static_cast<uint8_t>(img ? 0xf : 1), false, 0, 0, kNoRel}, addr, sv));
+        } else if (op == OpAtomicLoad) {
+            tag(emit(ld, rdst(t, img ? 0xf : 1), addr));
+        } else {
+            Inst& i = emit(at, rdst(t, 1), addr, val, cmp);
+            tag(i);
+            i.atom = a;
+        }
+        return ok();
+    };
+    const bool dyn = img ? texels_[p.texel].r.dyn != kNo : p.edyn != kNo;
+    if (dyn && !stor) emit(Op::kMov, rdst(t, 1), imm_s(0));
+    const bool done = img ? each_res(texels_[p.texel].r, [&](const Res& r) { return one(p, &r); })
+                          : each_elem(p, [&](const Ptr& q) { return one(q, nullptr); });
+    if (!done) return false;
+    if (!stor) set_src(in[2], in[1], rsrc(t, swz_rep(0)));
     return ok();
 }
 
 bool Front::barrier(const In& in) {
-    const bool cs = m_.stage == Stage::kCompute;
+    const bool cs = m_.stage == Stage::kCompute, tc = m_.stage == Stage::kTessCtrl;
     if (in.op == OpMemoryBarrier) {
-        // Graphics stages reject storage writes, so their memory barriers have nothing to order
-        if (cs) emit(Op::kMemBar);
+        // Graphics stages without stores have nothing to order
+        if (cs || opt_.gfx_stores) emit(Op::kMemBar);
         return ok();
     }
-    if (!cs) return fail("control barriers need compute or tessellation shaders", in.op);
+    if (!cs && !tc) return fail("control barriers need compute or tessellation shaders", in.op);
     uint32_t exec = 0, sem = 0;
     if (in.wc < 4 || !const_u32(in[1], exec) || !const_u32(in[3], sem)) return fail("bad OpControlBarrier");
     if (exec == ScopeWorkgroup) emit(Op::kBarrier);
-    else if (sem) emit(Op::kMemBar);
+    else if (cs && sem) emit(Op::kMemBar);
     return ok();
 }
 
 bool Front::texel_ptr(const In& in) {
-    if (m_.stage != Stage::kCompute) return fail("image atomics unsupported in vertex and fragment shaders", in.op);
+    if (m_.stage != Stage::kCompute && !(opt_.gfx_stores && opt_.gfx_images))
+        return fail("image atomics unsupported in vertex and fragment shaders", in.op);
     if (in.wc < 6) return fail("short instruction", in.op);
     const Id& ii = id(in[3]);
     const Type* rt = ty(in[1]);
     if (!ok() || ii.kind != kIdPtr || !rt || rt->kind != kTPtr) return fail("bad OpImageTexelPointer");
     const Ptr ip = ptrs_[ii.a];
-    if (vars_[ip.var].backing != kBRes || ip.dyn != kNo) return fail("bad OpImageTexelPointer image");
+    if (vars_[ip.var].backing != kBRes) return fail("bad OpImageTexelPointer image");
     uint32_t sample = 0;
     if (!const_u32(in[5], sample) || sample) return fail("multisampled image atomics unsupported");
     TexelPtr tp;
     tp.r.ivar = ip.var, tp.r.ielem = ip.elem, tp.r.itype = ip.type;
     uint8_t unit;
     const Type* it;
-    if (!img_unit(tp.r, true, unit, it)) return false;
+    if (!img_unit(tp.r, true, unit, it)) return false; // the first element gives the coordinates
+    if (ip.dyn != kNo) {
+        const Type* vt = ty(vars_[ip.var].type);
+        if (!vt || vt->elems <= ip.elem) return fail("bad OpImageTexelPointer image");
+        tp.r.dyn = ip.dyn, tp.r.dyn_c = ip.dyn_c, tp.r.count = vt->elems - ip.elem;
+    }
     const uint8_t nc = image_coords(imgs_[unit].info.target);
     const Type* ct = val_type(in[4]);
     if (!ct || ct->scalar != kTInt || ct->comps < nc) return fail("bad image coordinate");
@@ -317,17 +330,27 @@ bool Front::texel_ptr(const In& in) {
 
 // OpImageQuerySize of storage images and texel buffers: the bound view size, which libvk keeps in the sizes cbuf
 bool Front::image_size_cs(const In& in) {
-    uint8_t unit;
-    const Type* it;
-    if (!img_unit(res_[id(in[3]).a], false, unit, it)) return false;
     const Type* rt = ty(in[1]);
     if (!rt || rt->scalar != kTInt || rt->slots != 1) return fail("bad image size query");
-    uint32_t& so = imgs_[unit].info.size_offset;
-    if (so == kNoBinding) {
-        nsizes_ = (nsizes_ + 3) & ~3u;
-        so = nsizes_ * 4, nsizes_ += 4;
-    }
-    set_src(in[2], in[1], csrc(kSizesBuf, so / 16));
+    const Res r = res_[id(in[3]).a];
+    const uint32_t t = r.dyn != kNo ? temp() : 0;
+    if (r.dyn != kNo) emit(Op::kMov, rdst(t), imm_s(0));
+    Src size;
+    const bool done = each_res(r, [&](const Res& q) {
+        uint8_t unit;
+        const Type* it;
+        if (!img_unit(q, false, unit, it)) return false;
+        uint32_t& so = imgs_[unit].info.size_offset;
+        if (so == kNoBinding) {
+            nsizes_ = (nsizes_ + 3) & ~3u;
+            so = nsizes_ * 4, nsizes_ += 4;
+        }
+        size = csrc(kSizesBuf, so / 16);
+        if (r.dyn != kNo) emit(Op::kMov, rdst(t), size);
+        return ok();
+    });
+    if (!done) return false;
+    set_src(in[2], in[1], r.dyn != kNo ? rsrc(t) : size);
     return ok();
 }
 
@@ -340,9 +363,12 @@ bool Front::image_cs(const In& in) {
     if (in.wc > mask_at && in[mask_at]) return fail("unsupported image operand", in[mask_at]);
     const Id& ii = id(iid);
     if (!ok() || ii.kind != kIdRes) return fail("image operand is not a resource", iid);
+    const Res r = res_[ii.a];
+    Res r0 = r;
+    r0.dyn = kNo;
     uint8_t unit;
     const Type* it;
-    if (!img_unit(res_[ii.a], wr, unit, it)) return false;
+    if (!img_unit(r0, wr, unit, it)) return false; // the first element gives the coordinates
     const TexTarget tgt = imgs_[unit].info.target;
     const uint8_t nc = image_coords(tgt);
     const Type* ct = val_type(cid);
@@ -360,13 +386,26 @@ bool Front::image_cs(const In& in) {
             emit(Op::kMov, rdst(d, mask_n(vt->comps)), v);
             v = rsrc(d);
         }
-        Inst& i = emit(Op::kStImg, Dst{File::kNone, kMaskAll, false, 0, 0, kNoRel}, rsrc(c), v);
-        i.unit = unit, i.target = tgt;
-        return ok();
+        return each_res(r, [&](const Res& q) {
+            uint8_t u;
+            const Type* qt;
+            if (!img_unit(q, true, u, qt)) return false;
+            Inst& i = emit(Op::kStImg, Dst{File::kNone, kMaskAll, false, 0, 0, kNoRel}, rsrc(c), v);
+            i.unit = u, i.target = tgt;
+            return ok();
+        });
     }
     const uint32_t t = temp();
-    Inst& i = emit(Op::kLdImg, rdst(t), rsrc(c));
-    i.unit = unit, i.target = tgt;
+    if (r.dyn != kNo) emit(Op::kMov, rdst(t), imm_s(0));
+    const bool done = each_res(r, [&](const Res& q) {
+        uint8_t u;
+        const Type* qt;
+        if (!img_unit(q, false, u, qt)) return false;
+        Inst& i = emit(Op::kLdImg, rdst(t), rsrc(c));
+        i.unit = u, i.target = tgt;
+        return ok();
+    });
+    if (!done) return false;
     set_src(in[2], in[1], rsrc(t));
     return ok();
 }
@@ -430,6 +469,7 @@ bool Front::assign_compute() {
         if (u < 0 || u > 31) return fail("storage buffer binding out of range", static_cast<uint32_t>(u));
         if (m_.stage != Stage::kCompute && u >= opt_.gfx_storage_buffers)
             return fail("too many storage buffers in a graphics stage", static_cast<uint32_t>(u));
+        if (m_.stage != Stage::kCompute && s.writes && !opt_.gfx_stores) return fail("storage buffer stores in a graphics stage");
         sunit[idx[i]] = static_cast<uint8_t>(u);
         m_.sbuf(static_cast<uint8_t>(u), s.writes);
         if (refl_) {
@@ -454,6 +494,9 @@ bool Front::assign_compute() {
         int u = static_cast<int>(i);
         if (opt_.resolver && opt_.resolver->image) u = opt_.resolver->image(opt_.resolver->ctx, k.info);
         if (u < 0 || u > 31) return fail("image unit out of range", static_cast<uint32_t>(u));
+        if (m_.stage != Stage::kCompute && u >= opt_.gfx_images)
+            return fail("too many storage images in a graphics stage", static_cast<uint32_t>(u));
+        if (m_.stage != Stage::kCompute && k.info.writes && !opt_.gfx_stores) return fail("image stores in a graphics stage");
         for (uint32_t j = 0; j < i; ++j)
             if (iunit[idx[j]] == u) return fail("duplicate image unit", static_cast<uint32_t>(u));
         iunit[idx[i]] = static_cast<uint8_t>(u);

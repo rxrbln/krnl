@@ -106,6 +106,109 @@ inline double trunc_d(double x) {
     return from_dbits(u & ~(((uint64_t{1} << 52) - 1) >> e));
 }
 
+inline double floor_d(double x) {
+    const double t = trunc_d(x);
+    return x < t ? t - 1.0 : t;
+}
+inline double ceil_d(double x) {
+    const double t = trunc_d(x);
+    return x > t ? t + 1.0 : t;
+}
+inline double fract_d(double x) {
+    const double r = x - floor_d(x);
+    return r < 1.0 ? r : r == r ? from_dbits(0x3fefffffffffffffu) : r; // largest double below 1 for tiny negative x
+}
+inline double round_even_d(double x) {
+    const uint64_t sign = dbits(x) & uint64_t{1} << 63;
+    const double a = from_dbits(dbits(x) & ~sign);
+    if (!(a < 4503599627370496.0)) return x; // already integral, Inf or NaN
+    double t = trunc_d(a);
+    const double d = a - t, h = t * 0.5;
+    if (d > 0.5 || (d == 0.5 && trunc_d(h) != h)) t += 1.0;
+    return from_dbits(dbits(t) | sign);
+}
+inline int32_t d2i(double x) { // NaN -> 0
+    if (!(x == x)) return 0;
+    return x >= 2147483647.0 ? 0x7fffffff : x <= -2147483648.0 ? -0x7fffffff - 1 : static_cast<int32_t>(x);
+}
+inline uint32_t d2u(double x) { return !(x > 0.0) ? 0u : x >= 4294967295.0 ? 0xffffffffu : static_cast<uint32_t>(x); }
+
+struct U128 {
+    uint64_t hi, lo;
+};
+// v >> n, the lowest bit collects the bits shifted out
+inline U128 shr_sticky(U128 v, uint32_t n) {
+    if (!n) return v;
+    if (n > 127) return {0, (v.hi | v.lo) != 0};
+    if (n > 63) return {0, (n > 64 ? v.hi >> (n - 64) : v.hi) | ((v.lo | (n > 64 ? v.hi << (128 - n) : 0)) != 0)};
+    return {v.hi >> n, v.hi << (64 - n) | v.lo >> n | ((v.lo << (64 - n)) != 0)};
+}
+// a * b + c rounded once, to nearest even, in integers: no target needs an instruction or a library for it
+inline double fma(double a, double b, double c) {
+    constexpr uint64_t kFrac = (uint64_t{1} << 52) - 1;
+    const uint64_t u[3] = {dbits(a), dbits(b), dbits(c)};
+    uint64_t m[3];
+    int32_t e[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        m[i] = u[i] & kFrac, e[i] = static_cast<int32_t>(u[i] >> 52 & 0x7ff);
+        if (e[i] == 0x7ff) return i < 2 ? a * b + c : c;
+        if (e[i]) m[i] |= uint64_t{1} << 52;
+        else ++e[i];
+        while (m[i] && !(m[i] >> 52)) m[i] <<= 1, --e[i];
+    }
+    if (!m[0] || !m[1]) return a * b + c;
+    const uint32_t al = static_cast<uint32_t>(m[0]), bl = static_cast<uint32_t>(m[1]);
+    const uint64_t ah = m[0] >> 32, bh = m[1] >> 32, ll = uint64_t{al} * bl, mid = ah * bl + (ll >> 32), mid2 = al * bh + static_cast<uint32_t>(mid);
+    U128 p{ah * bh + (mid >> 32) + (mid2 >> 32), mid2 << 32 | static_cast<uint32_t>(ll)}, q{m[2] << 8, 0};
+    p = {p.hi << 20 | p.lo >> 44, p.lo << 20};
+    int32_t ep = e[0] + e[1] - 2 * 1075 - 20, eq = m[2] ? e[2] - 1075 - 72 : ep;
+    if (ep >= eq) q = shr_sticky(q, static_cast<uint32_t>(ep - eq));
+    else p = shr_sticky(p, static_cast<uint32_t>(eq - ep)), ep = eq;
+    uint64_t sign = (u[0] ^ u[1]) >> 63;
+    U128 r;
+    if (sign == u[2] >> 63) {
+        r.lo = p.lo + q.lo, r.hi = p.hi + q.hi + (r.lo < p.lo);
+    } else {
+        if (p.hi < q.hi || (p.hi == q.hi && p.lo < q.lo)) {
+            const U128 t = p;
+            p = q, q = t, sign ^= 1;
+        }
+        r.lo = p.lo - q.lo, r.hi = p.hi - q.hi - (p.lo < q.lo);
+        if (!(r.hi | r.lo)) return 0.0;
+    }
+    while (!(r.hi >> 63)) r = {r.hi << 1 | r.lo >> 63, r.lo << 1}, --ep;
+    int32_t le = ep + 75; // exponent of the last place: 53 bits stay, fewer for denormals
+    if (le < -1074) r = shr_sticky(r, static_cast<uint32_t>(-1074 - le)), le = -1074;
+    uint64_t n = r.hi >> 11;
+    const uint64_t rest = r.hi & 0x7ff;
+    n += rest > 0x400 || (rest == 0x400 && (r.lo || (n & 1)));
+    if (n >> 52) n += static_cast<uint64_t>(le + 1074) << 52;
+    return from_dbits((le > 971 || n > uint64_t{0x7ff} << 52 ? uint64_t{0x7ff} << 52 : n) | sign << 63);
+}
+
+// Correctly rounded square root, two bits of the radicand at a time, for CPUs without an instruction
+inline double sqrt_digits(double x) {
+    const uint64_t u = dbits(x), one = uint64_t{1} << 52;
+    if (!(u << 1) || u == uint64_t{0x7ff} << 52 || x != x) return x; // +-0, +Inf, NaN
+    if (u >> 63) return from_dbits(uint64_t{0x7ff8} << 48);
+    int32_t e = static_cast<int32_t>(u >> 52);
+    uint64_t m = u & (one - 1);
+    if (e) m |= one;
+    else for (e = 1; !(m & one); --e) m <<= 1;
+    e -= 1023;
+    if (e & 1) m <<= 1, --e; // even exponent; m in [2^52, 2^54)
+    // root = floor(sqrt(m * 2^54)): 53 bits and the round bit
+    uint64_t root = 0, rest = 0;
+    for (int32_t at = 52; at > -56; at -= 2) {
+        rest = rest << 2 | (at >= 0 ? m >> at & 3 : 0);
+        const uint64_t t = root << 2 | 1;
+        root <<= 1;
+        if (rest >= t) rest -= t, root |= 1;
+    }
+    const uint64_t q = (root >> 1) + (root & 1); // never halfway: an odd root is not exact
+    return from_dbits((static_cast<uint64_t>(e / 2 + 1023) << 52) + (q - one));
+}
+
 #if defined(__powerpc__) && !defined(__powerpc64__) && !defined(_ARCH_PPCSQ)
 // No fsqrt (e.g. G3/G4): correctly rounded digit-by-digit square root.
 inline float sqrt(float x) {
@@ -135,7 +238,7 @@ inline float sqrt(float x) {
     if (round && (sticky || (q & 1u))) ++q;
     return from_bits(static_cast<uint32_t>(e / 2 + 127) * 0x00800000u + (q - 0x00800000u));
 }
-inline double sqrt(double x) { return __builtin_sqrt(x); }
+inline double sqrt(double x) { return sqrt_digits(x); }
 #elif __has_builtin(__builtin_elementwise_sqrt)
 // llvm.sqrt without errno (no libcall); other compilers use the builtin (sqrtss / fsqrt).
 inline float sqrt(float x) { return __builtin_elementwise_sqrt(x); }

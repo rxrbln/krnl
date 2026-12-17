@@ -236,6 +236,18 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
     return form_a(Unit::kInt, 0x12, d, a, b) | f(neg_b, 8) | f(neg_a, 9);
 }
 
+// IADD writing the carry (.CC, bit 48) and adding it (.X, bit 6): 64-bit address sums, register / c[] / 20-bit forms
+[[nodiscard]] constexpr Insn iadd_cc(Reg d, Reg a, const Src& b) {
+    using namespace sm20;
+    if (b.kind == Src::Kind::kImm || is_limm(b)) return kBadInsn;
+    return form_a(Unit::kInt, 0x12, d, a, b) | f(1, 48);
+}
+[[nodiscard]] constexpr Insn iadd_x(Reg d, Reg a, const Src& b) {
+    using namespace sm20;
+    if (b.kind == Src::Kind::kImm || is_limm(b)) return kBadInsn;
+    return form_a(Unit::kInt, 0x12, d, a, b) | f(1, 6);
+}
+
 // emitUMUL (:643): low or high 32 bits, signedness bits 5 / 7
 [[nodiscard]] constexpr Insn imul(Reg d, Reg a, const Src& b, bool hi = false, bool sgn = false) {
     using namespace sm20;
@@ -342,6 +354,86 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
     using namespace sm20;
     if (!valid(data) || !valid(addr) || off > 0xffffff || (off & 3)) return kBadInsn;
     return base(Unit::kMem, 0x32) | f(4, 5) | reg(data, 14) | reg(addr, 20) | f(off, 26);
+}
+
+// ---- compute: system registers, g[] / s[] memory, atomics and barriers ----
+
+// emitMOV of a system value (:2047), sreg numbers of getSRegEncoding (:1990)
+enum class SReg : uint8_t {
+    kLaneId = 0x00, kTidX = 0x21, kTidY, kTidZ, kCtaIdX = 0x25, kCtaIdY, kCtaIdZ,
+    kNtidX = 0x29, kNtidY, kNtidZ, kNctaIdX = 0x2d, kNctaIdY, kNctaIdZ
+};
+[[nodiscard]] constexpr Insn s2r(Reg d, SReg s) {
+    using namespace sm20;
+    if (!valid(d)) return kBadInsn;
+    return base(Unit::kMove, 0x0b) | reg(d, 14) | f(uint8_t(s), 26);
+}
+
+// emitLoadStoreType (:1796): bits 5..7
+enum class MemType : uint8_t { kU8 = 0, kS8, kU16, kS16, kB32, kB64, kB128 };
+
+// emitLOAD / emitSTORE g[] (:1919, :1872): 32-bit offset in 26..57; wide: the address is a register pair (bit 58)
+[[nodiscard]] constexpr Insn ldg(Reg d, Reg addr, uint32_t off, bool wide, MemType t = MemType::kB32) {
+    using namespace sm20;
+    if (!valid(d) || !valid(addr) || (wide && addr.n != 63 && (addr.n & 1))) return kBadInsn;
+    return base(Unit::kMem, 0x20 | wide) | f(uint8_t(t), 5) | reg(d, 14) | reg(addr, 20) | f(off, 26);
+}
+[[nodiscard]] constexpr Insn stg(Reg addr, uint32_t off, Reg data, bool wide, MemType t = MemType::kB32) {
+    using namespace sm20;
+    if (!valid(data) || !valid(addr) || (wide && addr.n != 63 && (addr.n & 1))) return kBadInsn;
+    return base(Unit::kMem, 0x24 | wide) | f(uint8_t(t), 5) | reg(data, 14) | reg(addr, 20) | f(off, 26);
+}
+
+// s[]: 24-bit offset (setAddress24); LDSLK takes the lock of the word and sets pd when it got it, STSUL stores and
+// releases it (Fermi shared atomics, NVC0LoweringPass::handleSharedATOM)
+[[nodiscard]] constexpr Insn lds(Reg d, Reg addr, uint32_t off) {
+    using namespace sm20;
+    if (!valid(d) || !valid(addr) || off > 0xffffff || (off & 3)) return kBadInsn;
+    return base(Unit::kMem, 0x30) | f(1, 56) | f(4, 5) | reg(d, 14) | reg(addr, 20) | f(off, 26);
+}
+[[nodiscard]] constexpr Insn sts(Reg addr, uint32_t off, Reg data) {
+    using namespace sm20;
+    if (!valid(data) || !valid(addr) || off > 0xffffff || (off & 3)) return kBadInsn;
+    return base(Unit::kMem, 0x32) | f(1, 56) | f(4, 5) | reg(data, 14) | reg(addr, 20) | f(off, 26);
+}
+[[nodiscard]] constexpr Insn ldslk(Reg d, Pred pd, Reg addr, uint32_t off) {
+    using namespace sm20;
+    if (!valid(d) || !valid(addr) || pd.n > 7 || off > 0xffffff || (off & 3)) return kBadInsn;
+    return base(Unit::kMem, 0x31) | f(4, 5) | reg(d, 14) | reg(addr, 20) | f(off, 26) | f(pd.n, 50);
+}
+[[nodiscard]] constexpr Insn stsul(Reg addr, uint32_t off, Reg data) {
+    using namespace sm20;
+    if (!valid(data) || !valid(addr) || off > 0xffffff || (off & 3)) return kBadInsn;
+    return base(Unit::kMem, 0x33) | f(4, 5) | reg(data, 14) | reg(addr, 20) | f(off, 26);
+}
+
+// emitATOM (:2098) on g[], 32-bit with a result: sub-op in 5..8, signed (S32) bits 9 and 59, result 43..48,
+// 20-bit offset split over 26..31, 32..42 and 55..57; CAS takes the new value from the register at 49..54
+enum class AtomHw : uint8_t { kAdd = 0, kMin, kMax, kInc, kDec, kAnd, kOr, kXor, kExch, kCas };
+[[nodiscard]] constexpr Insn atomg(AtomHw op, Reg d, Reg addr, int32_t off, Reg data, bool wide, bool sgn = false,
+                                   Reg cas_new = RZ) {
+    using namespace sm20;
+    const bool minmax = op == AtomHw::kMin || op == AtomHw::kMax;
+    if (!valid(d) || !valid(addr) || !valid(data) || !valid(cas_new) || off < -0x80000 || off >= 0x80000 ||
+        (sgn && !minmax && op != AtomHw::kAdd) || (op != AtomHw::kCas && cas_new.n != 63) ||
+        (op == AtomHw::kCas && cas_new.n != data.n + 1) || (wide && addr.n != 63 && (addr.n & 1)))
+        return kBadInsn;
+    const uint32_t o = uint32_t(off);
+    return base(Unit::kMem, 0x14 | (sgn ? 2 : 0) | wide) | f(uint8_t(op), 5) | f(sgn, 9) | reg(data, 14) | reg(addr, 20) |
+           f(o & 0x3f, 26) | f((o >> 6) & 0x7ff, 32) | f((o >> 17) & 7, 55) | reg(d, 43) | reg(cas_new, 49);
+}
+
+// emitBAR (:1544): BAR.SYNC barrier 0, all threads of the block (immediate count 0), predicate PT
+[[nodiscard]] constexpr Insn bar_sync() {
+    using namespace sm20;
+    return base(Unit::kMove, 0x14) | f(63, 14) | f(7, 49) | f(1, 46) | f(1, 47) | f(7, 53);
+}
+
+// emitMEMBAR (:2197): scope 0 CTA, 1 GL, 2 SYS
+[[nodiscard]] constexpr Insn membar(uint8_t scope) {
+    using namespace sm20;
+    if (scope > 2) return kBadInsn;
+    return base(Unit::kMem, 0x38) | f(scope, 5);
 }
 
 // emitTEX (:1321) p-mode: s0 = [layer] coords, s1 = lod/bias, depth reference (or TXD derivatives);

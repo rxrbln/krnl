@@ -157,6 +157,8 @@ bool cp_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     }
     if (!g[0] || !g[1] || !g[2]) return true;
     for (uint32_t& n : g) n = n > P::kMaxGroups ? P::kMaxGroups : n; // client undefined behaviour, kept bounded
+    const uint32_t* bs = st.cs_ir->local_size;
+    pipe_cs_invocations(d, uint64_t{g[0]} * g[1] * g[2] * bs[0] * bs[1] * bs[2]); // counted by the CPU, as Mesa nv50
     batch_flush(d);
     if (!pipe_resident(d, pr)) return nv::no(d, "program larger than its code window");
 

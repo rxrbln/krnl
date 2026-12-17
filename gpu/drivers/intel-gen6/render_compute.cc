@@ -56,6 +56,20 @@ uint32_t slm_code(uint32_t bytes) { // a power of two in units of 4 KB
     return c;
 }
 
+// A walker with a count of 0 does not end (PRM volume 7, GPGPU Indirect Dispatch). Clears the predicate of indirect_counts() for it,
+// whose high halves of the sources are 0.
+void skip_empty(Batch& b, uint64_t counts) {
+    MI_PREDICATE c;
+    c.CompareOperation = MI_PREDICATE::COMPARE_FALSE, c.CombineOperation = MI_PREDICATE::COMBINE_OR, c.LoadOperation = MI_PREDICATE::LOAD_LOADINV;
+    put_cmd(b, c);
+    c.CompareOperation = MI_PREDICATE::COMPARE_SRCS_EQUAL;
+    for (uint32_t k = 0; k < 3; ++k) {
+        load_mem(b, kMiPredicateSrc0, counts + 4 * k);
+        c.LoadOperation = k < 2 ? MI_PREDICATE::LOAD_LOAD : MI_PREDICATE::LOAD_LOADINV;
+        put_cmd(b, c);
+    }
+}
+
 } // namespace
 
 bool compute75(Device& d, Batch& b, const ComputeSetup& s) {
@@ -105,6 +119,7 @@ bool compute75(Device& d, Batch& b, const ComputeSetup& s) {
     if (s.indirect) {
         const auto from = [](Batch& to, uint32_t reg, uint64_t addr) { load_mem(to, reg, addr); };
         indirect_counts<MI_MATH, MI_MATH_ALU_INSTRUCTION, MI_LOAD_REGISTER_REG, MI_PREDICATE>(b, s.indirect, from, lri);
+        skip_empty(b, s.indirect);
     }
     put_cmd(b, compute_walker<GPGPU_WALKER>(s, t));
     put_cmd(b, MEDIA_STATE_FLUSH{});

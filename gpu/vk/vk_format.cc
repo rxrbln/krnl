@@ -30,9 +30,15 @@ constexpr uint16_t kSoftNorm = kTex | kRt | kFlt | kBlend | kSoft, kSoftInt = kT
 const FormatInfo& format_info(VkFormat f) {
     static FormatInfo none;
     static FormatInfo t[VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1];
-    static bool init = false;
-    if (!init) {
-        init = true;
+    static uint32_t init = 0; // 0 empty, 1 being filled, 2 filled
+    if (__atomic_load_n(&init, __ATOMIC_ACQUIRE) != 2) {
+        uint32_t e = 0;
+        if (!__atomic_compare_exchange_n(&init, &e, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+            while (__atomic_load_n(&init, __ATOMIC_ACQUIRE) != 2) {
+            }
+            const auto i = static_cast<uint32_t>(f);
+            return i < sizeof(t) / sizeof(t[0]) ? t[i] : none;
+        }
         t[VK_FORMAT_R8_UNORM] = mk(PipeFmt::kR8Unorm, 1, kColor);
         t[VK_FORMAT_R8G8_UNORM] = mk(PipeFmt::kR8G8Unorm, 2, kColor);
         t[VK_FORMAT_R8G8B8A8_UNORM] = mk(PipeFmt::kR8G8B8A8Unorm, 4, kColor);
@@ -116,6 +122,7 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R32G32B32_UINT] = mk(PipeFmt::kR32G32B32Uint, 12, kVtx);
         t[VK_FORMAT_R32G32B32_SINT] = mk(PipeFmt::kR32G32B32Sint, 12, kVtx);
         t[VK_FORMAT_A8B8G8R8_USCALED_PACK32] = t[VK_FORMAT_R8G8B8A8_USCALED];
+        __atomic_store_n(&init, 2u, __ATOMIC_RELEASE);
     }
     const uint32_t i = static_cast<uint32_t>(f);
     return i < sizeof(t) / sizeof(t[0]) ? t[i] : none;

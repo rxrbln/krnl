@@ -29,6 +29,7 @@ struct Ppgtt {
 };
 
 enum class EngineKind : uint8_t { kRender, kCopy };
+inline constexpr uint32_t kBcsBase = 0x22000; // BLT_RING_BASE (L/i915_reg.h:262)
 
 // One execlists engine running a single context with a ring of `ring_bytes`.
 // The Gfx12 counters stand still within a primitive. Below the 5 s after which the kernel ends a server call.
@@ -55,6 +56,7 @@ struct Engine {
 
 // engine.cc
 bool gt_init(Device& d);
+bool engines_stop(Device& d);
 bool sysmem_alloc(Device& d, SysMem& m, uint64_t size, gpu::RangeHeap& space);
 void sysmem_free(Device& d, SysMem& m, gpu::RangeHeap& space);
 bool engine_start(Device& d, Engine& e);

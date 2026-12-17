@@ -4,6 +4,7 @@
 
 #include "usr/usr.h"
 #include "../common/ring_client.h"
+#include "../common/session.h"
 #include "../common/tlsf.h"
 
 namespace usr {
@@ -11,23 +12,41 @@ namespace usr {
 namespace {
 
 abi::IoRing* g_heap_ring = nullptr;
+Session*     g_session = nullptr;
+Mutex        g_heap_lock;
 heap::Tlsf   g_heap;
 size_t       g_heap_mapped = 0;
 
+class HeapGuard {
+    abi::IoRing* ring_ = heap_ring();
+
+public:
+    HeapGuard() { if (ring_) g_heap_lock.lock(*ring_); }
+    ~HeapGuard() { if (ring_) g_heap_lock.unlock(*ring_); }
+    HeapGuard(const HeapGuard&) = delete;
+    HeapGuard& operator=(const HeapGuard&) = delete;
+    abi::IoRing* ring() const { return ring_; }
+};
+
 // Each pool costs the task a VMA: grow by half the heap, at least 16 KiB. Heap pages are mapped
 // eagerly because kernel copies into user buffers do not fault in lazy pages.
-bool grow_heap(size_t n) {
-    if (!g_heap_ring) return false;
+bool grow_heap(abi::IoRing* ring, size_t n) {
+    if (!ring) return false;
     const size_t need = heap::Tlsf::pool_bytes_for(n);
     if (!need) return false;
     const size_t step = g_heap_mapped / 2u > 16384u ? g_heap_mapped / 2u : 16384u;
     const size_t exact = (need + 4095u) & ~static_cast<size_t>(4095u);
     size_t map_len = exact > step ? exact : (step + 4095u) & ~static_cast<size_t>(4095u);
-    void* mem = map_pages(*g_heap_ring, map_len);
-    if (!mem && map_len > exact) mem = map_pages(*g_heap_ring, map_len = exact);
+    void* mem = map_pages(*ring, map_len);
+    if (!mem && map_len > exact) mem = map_pages(*ring, map_len = exact);
     if (!mem || !g_heap.add_pool(mem, map_len)) return false;
     g_heap_mapped += map_len;
     return true;
+}
+
+void* allocate(const HeapGuard& g, size_t size, heap::Tlsf::List* list) {
+    if (void* p = g_heap.alloc(size, list)) return p;
+    return grow_heap(g.ring(), size) ? g_heap.alloc(size, list) : nullptr;
 }
 
 } // namespace
@@ -37,13 +56,52 @@ void init_heap(abi::IoRing* ring) {
     if (!g_heap_ring) g_heap_ring = ring;
 }
 
-void* malloc(size_t size) {
-    if (size == 0) return nullptr;
-    if (void* p = g_heap.alloc(size)) return p;
-    return grow_heap(size) ? g_heap.alloc(size) : nullptr;
+[[gnu::weak]] abi::IoRing* heap_ring() { return g_heap_ring; }
+[[gnu::weak]] Session*& heap_session() { return g_session; }
+
+void Session::open() {
+    Session*& current = heap_session();
+    outer_ = current, current = this;
 }
 
-void free(void* ptr) { g_heap.release(ptr); }
+void Session::close() {
+    heap_session() = outer_;
+    const HeapGuard g;
+    g_heap.keep(blocks_, outer_ ? &outer_->blocks_ : nullptr);
+}
+
+void Session::fail() {
+    heap_session() = outer_;
+    {
+        const HeapGuard g;
+        g_heap.release_all(blocks_);
+    }
+    longjmp(env_, 1);
+}
+
+void heap_fork_begin() { if (abi::IoRing* r = heap_ring()) g_heap_lock.lock(*r); }
+void heap_fork_end(bool child) {
+    if (child) g_heap_lock.reset();
+    else if (abi::IoRing* r = heap_ring()) g_heap_lock.unlock(*r);
+}
+
+void* malloc(size_t size) {
+    if (size == 0) return nullptr;
+    Session* const s = heap_session();
+    void* p;
+    {
+        const HeapGuard g;
+        p = allocate(g, size, s ? &s->blocks_ : nullptr);
+    }
+    if (!p && s) s->fail();
+    return p;
+}
+
+void free(void* ptr) {
+    if (!ptr) return;
+    const HeapGuard g;
+    g_heap.release(ptr);
+}
 
 void* realloc(void* ptr, size_t size) {
     if (!ptr) return malloc(size);
@@ -51,17 +109,26 @@ void* realloc(void* ptr, size_t size) {
         free(ptr);
         return nullptr;
     }
-    if (void* p = g_heap.resize(ptr, size)) return p;
-    const size_t old = g_heap.usable(ptr);
-    if (!old) return nullptr;
-    void* np = malloc(size);
-    if (!np) return nullptr;
-    __builtin_memcpy(np, ptr, old < size ? old : size);
-    free(ptr);
-    return np;
+    Session* const s = heap_session();
+    {
+        const HeapGuard g;
+        if (void* p = g_heap.resize(ptr, size)) return p;
+        const size_t old = g_heap.usable(ptr);
+        if (!old) return nullptr;
+        if (void* np = allocate(g, size, s ? &s->blocks_ : nullptr)) {
+            __builtin_memcpy(np, ptr, old < size ? old : size);
+            g_heap.release(ptr);
+            return np;
+        }
+    }
+    if (s) s->fail();
+    return nullptr;
 }
 
-size_t usable_size(const void* ptr) { return g_heap.usable(ptr); }
+size_t usable_size(const void* ptr) {
+    const HeapGuard g;
+    return g_heap.usable(ptr);
+}
 
 size_t str_len(const char* s) {
     size_t n = 0;
@@ -140,6 +207,7 @@ int32_t wait(abi::IoRing& ring, int32_t task_id) {
 }
 
 void* map_pages(abi::IoRing& ring, size_t bytes) {
+    if (static_cast<uint32_t>(bytes) != bytes) return nullptr;
     uint64_t va = 0;
     abi::Sqe sqe = make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(bytes), 0, 907);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&va);
