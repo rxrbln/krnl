@@ -348,7 +348,13 @@ g_mod_vkdemo_end:
 g_mod_glgears_start:
     .incbin "glgears.elf"
 g_mod_glgears_end:
-#ifdef KRNL_SDL12_TEST
+#ifdef KRNL_SDL_AUTO
+.balign 4096
+.global g_mod_sdlauto_start, g_mod_sdlauto_end
+g_mod_sdlauto_start:
+    .incbin KRNL_SDL_AUTO
+g_mod_sdlauto_end:
+#elif defined(KRNL_SDL12_TEST)
 .balign 4096
 .global g_mod_sdl12smoke_start, g_mod_sdl12smoke_end
 g_mod_sdl12smoke_start:

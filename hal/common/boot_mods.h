@@ -105,7 +105,9 @@ extern const uint8_t g_mod_vkdemo_start[];
 extern const uint8_t g_mod_vkdemo_end[];
 extern const uint8_t g_mod_glgears_start[];
 extern const uint8_t g_mod_glgears_end[];
-#ifdef KRNL_SDL12_TEST
+#ifdef KRNL_SDL_AUTO
+extern const uint8_t g_mod_sdlauto_start[], g_mod_sdlauto_end[];
+#elif defined(KRNL_SDL12_TEST)
 extern const uint8_t g_mod_sdl12smoke_start[], g_mod_sdl12smoke_end[];
 extern const uint8_t g_mod_sdl12gray_start[], g_mod_sdl12gray_end[];
 #elif defined(KRNL_SDL2_TEST)
@@ -189,7 +191,9 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
-#ifdef KRNL_SDL12_TEST
+#ifdef KRNL_SDL_AUTO
+    add("sdlauto", g_mod_sdlauto_start, g_mod_sdlauto_end);
+#elif defined(KRNL_SDL12_TEST)
     add("sdl12smoke", g_mod_sdl12smoke_start, g_mod_sdl12smoke_end);
     add("sdl12gray", g_mod_sdl12gray_start, g_mod_sdl12gray_end);
 #elif defined(KRNL_SDL2_TEST)

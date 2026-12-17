@@ -68,7 +68,7 @@ Other architectures and physical devices remain untested.
 | Audio | Partial | Playback and conversion verified with HDA capture, including SDL2 queues and SDL 1.2 callbacks. No recording. |
 | Threads and timers | Partial | Pthreads and clocks used by the tests. Thread priority changes are unavailable. |
 | Loading and devices | Unavailable | Dynamic loading, SDL GPU API, gamepads, haptics, sensors and power management |
-| Clipboard | Untested | No clipboard interoperability test |
+| Clipboard | Partial | SDL3 clipboard API tests pass within one process. Cross-application interoperability remains untested. |
 
-The tests are targeted smoke and rendering checks. The full SDL automation
-suites have not been run.
+See [SDL automation](sdl-automation.md) for full suite results, failures
+and instructions for rerunning individual cases.

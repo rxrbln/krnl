@@ -153,7 +153,9 @@ USER_LIB := build/$(ARCH)/libusr.a
 LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
-ifeq ($(SDL12_TEST),1)
+ifneq ($(SDL_AUTO),)
+BUILD_DIR := $(BUILD_DIR)-sdl$(SDL_AUTO)auto
+else ifeq ($(SDL12_TEST),1)
 BUILD_DIR := $(BUILD_DIR)-sdl12
 ifeq ($(SDL12_SRC),)
 $(error SDL12_TEST requires SDL12_SRC pointing at sdl12-compat release-1.2.78)
@@ -1651,19 +1653,41 @@ $(USER_DIR)/vklost.elf: user/vklost/main.cc user/vklost/shaders.h gpu/vk/vk_int.
 
 ifneq ($(SDL3_SRC),)
 include user/libsdl3/sdl3.mk
+include user/libsdl3/automation.mk
 endif
 ifneq ($(SDL2_SRC),)
 ifeq ($(SDL3_SRC),)
 $(error SDL2_SRC requires SDL3_SRC pointing at SDL release-3.4.22)
 endif
 include user/libsdl2/sdl2.mk
+include user/libsdl2/automation.mk
 endif
 ifneq ($(SDL12_SRC),)
 ifeq ($(SDL2_SRC),)
 $(error SDL12_SRC requires SDL2_SRC pointing at sdl2-compat release-2.32.76)
 endif
 include user/libsdl12/sdl12.mk
+include user/libsdl12/automation.mk
 endif
+
+ifneq ($(SDL_AUTO),)
+USER_ELFS += $(USER_DIR)/sdl$(SDL_AUTO)auto.elf
+$(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += -DKRNL_SDL_AUTO=\"sdl$(SDL_AUTO)auto.elf\"
+$(BUILD_DIR)/hal/hal.o: private CXXFLAGS += -DKRNL_SDL_AUTO
+endif
+
+# Recursive builds share user objects, so finish one image before building
+# the next. The runner boots the independent EFI images concurrently.
+.PHONY: test-sdl sdl-automation-images
+test-sdl: sdl-automation-images
+	python3 scripts/test-sdl.py
+
+sdl-automation-images:
+	@test -n "$(SDL3_SRC)" -a -n "$(SDL2_SRC)" -a -n "$(SDL12_SRC)" || \
+	    { echo "Set SDL3_SRC, SDL2_SRC and SDL12_SRC (see docs/sdl-automation.md)"; exit 1; }
+	@set -e; for api in 3 2 12; do \
+	    $(MAKE) ARCH=x86_64 INTERACTIVE=1 SDL_AUTO=$$api build/x86_64-efi-sdl$${api}auto/esp/EFI/BOOT/BOOTX64.EFI; \
+	done
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
