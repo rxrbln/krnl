@@ -22,11 +22,11 @@ int last_abs[2] = {-1, -1};
 
 void open_devices() {
     if (keyboard < 0) {
-        keyboard = open("/dev/kbd", O_RDONLY | O_NONBLOCK);
+        keyboard = open("/dev/kbd", O_RDONLY | O_NONBLOCK | O_EXCL | O_CLOEXEC);
         if (keyboard >= 0) SDL_AddKeyboard(SDL_DEFAULT_KEYBOARD_ID, "krnl keyboard");
     }
     if (mouse < 0) {
-        mouse = open("/dev/mouse", O_RDONLY | O_NONBLOCK);
+        mouse = open("/dev/mouse", O_RDONLY | O_NONBLOCK | O_EXCL | O_CLOEXEC);
         if (mouse >= 0) SDL_AddMouse(SDL_DEFAULT_MOUSE_ID, "krnl mouse");
     }
     retry_at = SDL_GetTicks() + 1000;
