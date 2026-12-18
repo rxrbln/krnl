@@ -326,6 +326,31 @@ const GemBo& bo(uint32_t h) {
         if (b.used && b.handle == h) return b;
     printf("no buffer %u\n", h), abort();
 }
+
+// A private buffer is stable across vertex/index fetches. A command
+// that writes any part of it, or a new allocation, needs a new version.
+void geometry_versions() {
+    const auto draw = g_card.pipe_draw;
+    g_card.pipe_draw = nullptr;
+    Client c{61};
+    auto version = [&](uint32_t h) {
+        gpusrv::BoView v;
+        check(gpusrv::bo_view(&g_card, h, bo(h).owner, v, gpusrv::BoUse::kGeometry), "geometry view");
+        return v.geometry_version;
+    };
+    const auto h = c.make(128, 1, abi::kGemFlagBuffer);
+    const auto initial = version(h);
+    check(initial && initial == version(h), "stable private geometry");
+    check(c.submit(GpuCmdOp::kBufWrite, {h, 4, 4, 1234}) == 0, "modify geometry");
+    const auto changed = version(h);
+    check(changed && changed != initial, "buffer write revoked geometry");
+    c.close(h);
+    const auto next = version(c.make(128, 1, abi::kGemFlagBuffer));
+    check(next && next != initial && next != changed, "allocation does not recycle geometry version");
+    c.leave();
+    g_card.pipe_draw = draw;
+}
+
 fb::ColorSurf surf(const GemBo& b) {
     if (b.color.tiling) return b.color;
     fb::ColorSurf s;
@@ -944,6 +969,7 @@ int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     std::thread(server_main, 0).detach();
     display();
+    geometry_versions();
     g_tile_scanout = true, parts();
     paths(), stencil_image(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);

@@ -443,7 +443,7 @@ struct DlOp {
     GLenum   e0;
     float    f[4];
     GLenum   e1 = 0u;
-    void*    blob = nullptr; // owned payload: bitmap bits (kBitmap), nested DisplayList (kDrawList), DlCall (kCall)
+    void*    blob = nullptr; // owned bitmap bits, nested DisplayList, DlCall or cached DlMesh (kBegin)
 };
 
 // Lists are chains of heap blocks; released blocks are reused by later recordings.
@@ -452,6 +452,21 @@ struct DlBlock {
     size_t count;
     DlOp ops[kDlBlockOps];
 };
+
+// An immutable run of a display list. The original commands stay available
+// for feedback, outlined polygons and draws that need different inputs.
+struct DlMesh {
+    DlBlock* end = nullptr;
+    size_t last = 0;
+    uint32_t handle = 0, vertices = 0, indices = 0;
+    const float* normal = nullptr; // last Normal command, if any
+    float initial[3]{};
+    bool inherited = false;
+};
+
+bool dl_mesh(DlBlock* block, size_t i, DlMesh& m, gpu::Vec<uint32_t>& data, gpu::Vec<uint16_t>& indices);
+bool glsl_draw_list(DlBlock*& block, size_t& i);
+void gem_close(uint32_t h);
 
 struct DisplayList {
     bool allocated;

@@ -52,6 +52,22 @@ The runner sets `SDL_VIDEODRIVER=offscreen` and `LIBGL_ALWAYS_SOFTWARE=1`,
 so this checks the virtual 3D driver even on a host without a physical GPU.
 Both runners require the guest pixel checks to pass.
 
+## Checking hardware pipe draws
+
+On a running krnl machine with `gpu-srv` active, stop other 3D clients so
+the counters cover just the test. Configure `HW_HOST` and `RSHD_PASSWORD`
+or `HW_TTY` as described in [hardware testing](hardware-testing.md), then run
+
+```sh
+python3 scripts/test-glgears.py --hardware
+```
+
+This checks the three poses, exit status and service PID. It requires
+`pipe_hw` to increase while `pipe_sw` stays unchanged. These count draw
+calls. The CPU may still process vertices, clear surfaces or present the image.
+The [Pine A64+ checks](pine-a64-plus.md#mali-400-bring-up) cover vertex
+execution and color and depth readbacks separately during animation.
+
 ## Checking reference frames
 
 With `gpu-srv` running, use `glgears --verify` on its own. This uses the
@@ -102,6 +118,12 @@ scanout as one of the two buffers. On a fixed framebuffer such as Sandy
 Bridge's firmware display, both buffers stay private and presentation
 copies the completed frame to the display.
 
+On the [Pine A64+](pine-a64-plus.md#mali-400-bring-up) with DE2 enabled,
+both fullscreen buffers are separate from the console. Fullscreen flips
+wait for refresh. Use `glgears 600 --size 1024 768` on the 1080p display
+to measure uncapped windowed performance. Compare counter differences
+around the timed run separately from the explicit reads in `--verify`.
+
 ## Visual check
 
 After the same build, run QEMU from a graphical session. Adjust the firmware
@@ -125,6 +147,7 @@ glgears --info
 glgears --verify
 glgears --once
 glgears 600
+glgears 600 --size 1024 768
 glgears 2 --stress 4 --vsync
 ```
 
@@ -145,6 +168,10 @@ Use a positive frame count for automation. Type `exit` in the shell to shut down
 ## Interpreting the output
 
 - `--info` prints the driver, dimensions, capabilities, GL version and extensions, then exits.
+- `--size width height` selects a window in pixels. By default the window
+  covers the display. A smaller window leaves the rest of the display intact.
+  The dimensions in the startup line describe the window. HDMI timing stays
+  the same.
 - `--once` is equivalent to `1`. `--stress 1` uses 20, 10 and 10 teeth.
   Values 2 through 4 multiply all three tooth counts.
 - `--vsync` requests synchronized presentation. Driver support varies.

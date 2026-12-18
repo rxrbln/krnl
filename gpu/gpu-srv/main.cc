@@ -148,6 +148,7 @@ void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
 struct GemBo {
     bool      used     = false;
     uint32_t  handle   = 0;
+    uint64_t  geometry_version = 0;
     gpusrv::FileId owner; // the open that made it
     uint32_t  flags    = 0;
     uint32_t  width    = 0;
@@ -172,6 +173,14 @@ struct GemBo {
     fb::ColorSurf color;        // tiling != 0: colour buffer in the driver's layout, without pixels
     volatile uint32_t* pixels = nullptr;
 };
+
+// Resolved vertex bindings also hold the version. Invalidate them
+// before handing a mutable view to the caller, even on a partial write.
+void revoke_geometry(GemBo& bo) {
+    if (!bo.geometry_version) return;
+    bo.geometry_version = 0;
+    gpusrv::pipe_bo_invalidated();
+}
 
 constexpr uint64_t kPoolMinBytes = 256u * 1024u; // pools of system memory for smaller BOs without VRAM
 constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI are 32-bit, the heaps refuse what does not fit
@@ -436,10 +445,11 @@ struct SurfaceView {
     uint8_t  mip_levels = 1;
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     bool     is_vram  = false;
+    bool raster_present = false; // fixed scanout, same byte layout as kXrgb8888
     fb::ColorSurf color; // as in GemBo
 };
 
-uint64_t g_flips, g_copies; // presented images
+uint64_t g_flips, g_copies, g_raster_copies; // presented images
 uint32_t g_scanout;         // video memory offset the display reads
 uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the screen's
 bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients that flip, or only draw, get the driver's layout
@@ -548,7 +558,7 @@ bool clamp_scissor_to_bounds(bool scissor_en, uint32_t sc_x, uint32_t sc_y, uint
 
 // Only callers that ask for them get surfaces in the driver's layout, which have no pixels for the CPU.
 bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::FileId file, bool* out_perm_denied = nullptr,
-                     bool any_layout = false) {
+                     bool any_layout = false, bool for_present = false) {
     if (out_perm_denied) *out_perm_denied = false;
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
@@ -569,13 +579,22 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
         out->is_vram  = dev->hw_present;
         return true;
     }
-    const GemBo* bo = gem_find(handle);
+    GemBo* bo = gem_find(handle);
     if (!bo || (!bo->pixels && !(any_layout && bo->color.tiling))) return false;
     if (!bo_accessible(*bo, file)) {
         if (out_perm_denied) *out_perm_denied = true;
         return false;
     }
-    if (dev->pipe_resolve_host && !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo->pixels), bo->size))
+    revoke_geometry(*bo); // Legacy surface commands can write through pixels.
+    // Only bypass host resolution when a bitwise copy has blit_2d's semantics.
+    // Textures and buffers (kNative) are not 2D surfaces. Other layouts may
+    // need conversion or may be shown directly by a display engine.
+    out->raster_present = for_present && dev->pipe_raster_present && (!dev->hw_set_scanout || dev->scanout_dma) &&
+                          !g_scanout &&
+                          bo->pixels && !bo->color.tiling && bo->bpp == 32 &&
+                          (bo->fmt == abi::Fmt2d::kArgb8888 || bo->fmt == abi::Fmt2d::kXrgb8888);
+    if (!out->raster_present && dev->pipe_resolve_host &&
+        !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo->pixels), bo->size))
         return false;
     const uint32_t bps = (bo->bpp >= 8u) ? (bo->bpp / 8u) : 4u;
     out->pixels   = bo->pixels;
@@ -595,23 +614,34 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
 
 } // namespace
 
-bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, bool depth_attachment) {
+bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use) {
+    const bool raster_attachment = use == BoUse::kRasterAttachment;
     out = {};
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
         const DrmClientCtx* c = find_drm_file(file);
         if (!c || !can_access_scanout(c->client_pid, c->client_uid)) return false;
+        if (!raster_attachment && dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return false;
         out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
         out.in_vram = dev->hw_present, out.size = dev->fb_bytes;
         out.width = dev->width, out.height = dev->height, out.pitch = dev->pitch, out.bpp = 32;
         out.flags = abi::kGemFlagScanout, out.fmt = abi::Fmt2d::kXrgb8888;
         return true;
     }
-    const GemBo* b = gem_find(handle);
+    GemBo* b = gem_find(handle);
     if (!b || (!b->pixels && !b->color.tiling) || !bo_accessible(*b, file)) return false;
-    const GemBo& bo = *b;
-    if (!depth_attachment && dev->pipe_resolve_host &&
+    GemBo& bo = *b;
+    if (!raster_attachment && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
+    // Only a vertex or index fetch is guaranteed read-only. Revoke on
+    // every other view, including storage, copies and ordinary BO writes.
+    // Tokens are service-wide and never follow recycled handles or pages.
+    if (use != BoUse::kGeometry) revoke_geometry(bo);
+    else if ((bo.flags & abi::kGemFlagBuffer) && !bo.shm_id && !bo.shared && !bo.in_vram) {
+        static uint64_t next = 1;
+        if (!bo.geometry_version && next) bo.geometry_version = next++;
+        out.geometry_version = bo.geometry_version;
+    }
     out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
     out.in_vram = bo.in_vram && dev->hw_present, out.vram = bo.vram_off, out.size = bo.size;
     out.width = bo.width, out.height = bo.height, out.pitch = bo.pitch, out.bpp = bo.bpp, out.flags = bo.flags;
@@ -634,9 +664,24 @@ bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
 // Flips to a surface if it may, or copies w x h pixels from (sx, sy) to (x, y) on the screen
 int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const SurfaceView& src, bool may_flip, bool vsync, uint32_t x,
                 uint32_t y, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    // A partial present can use retained GPU tiles even on a display
+    // with page flips. A flip needs the complete image in its own BO.
+    if (src.raster_present) {
+        if (dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
+        if (may_flip && flippable(dev, src) && dev->pipe_resolve_host &&
+            !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(src.pixels), src.size)) return abi::kErrInval;
+    }
     if (may_flip && show(dev, src, vsync)) return ++g_flips, note_shown(cctx, handle), 0;
     if (src.pixels == dev->pixels) return 0;
     ++g_copies;
+    // Try the retained image before bo_view resolves it for CPU access.
+    if (src.raster_present &&
+        x == sx && y == sy && w && h && x < src.width && w <= src.width - x && y < src.height && h <= src.height - y &&
+        x < dev->width && w <= dev->width - x && y < dev->height && h <= dev->height - y) {
+        const auto r = dev->pipe_raster_present(dev, reinterpret_cast<uintptr_t>(src.pixels), src.stride * 4u, {x, y, w, h});
+        if (r == fb::FbDev::RasterResult::kSubmitted) return ++g_raster_copies, 0;
+        if (r == fb::FbDev::RasterResult::kFailed) return abi::kErrInval;
+    }
     gpusrv::BoView dv, sv;
     if (!gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.file, dv) || !gpusrv::bo_view(dev, handle, cctx.file, sv)) return 0;
     // The client flipped before: the screen goes back to the framebuffer, around a part with the image shown so far
@@ -969,7 +1014,7 @@ gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 
 // Runs the commands from off on, resume: after finishing the one the last call left with kPipeMore.
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
-int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
+int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
     if (process_refused(cctx.client_pid)) return abi::kErrReset;
     const bool lost = file_lost(dev, cctx); // only freeing, queries and the display go on
@@ -1037,6 +1082,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             }
         }
         auto arg = [&](uint16_t idx) -> uint32_t { return abi::rd_le32(cmd + static_cast<size_t>(idx) * 4u); };
+        if (dev->pipe_raster_flush && !gpusrv::is_pipe_op(op) && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
         if (op == abi::GpuCmdOp::kNop) {
             // No-op
         } else if (lost && gpusrv::is_pipe_op(op)) {
@@ -1057,7 +1103,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             bool perm_denied = false;
             if (!resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.file, &perm_denied)) {
                 if (perm_denied) return abi::kErrPerm;
-            } else if (resolve_surface(dev, arg(1), &src, cctx.file, &perm_denied, true)) {
+            } else if (resolve_surface(dev, arg(1), &src, cctx.file, &perm_denied, true, true)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
                 const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
                 // around a smaller rectangle the screen stays as it is
@@ -1582,6 +1628,14 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
     return 0;
 }
 
+// Retire transient references before yielding, including on a partial
+// command stream. Only fully captured private attachments can survive.
+int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
+    const int32_t result = run_drm_cs(dev, cctx, cs, cs_bytes, off, resume, shared);
+    if (dev && dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, result == 0)) return abi::kErrInval;
+    return result;
+}
+
 } // namespace
 
 static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared) {
@@ -1862,8 +1916,14 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.color = color, bo.pitch = color.pitch, bo.size = static_cast<uint32_t>(color.bytes);
         };
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
+        // Reserved scanout memory consists of whole, tile-padded frames.
+        // Keep the original console separate from both drawing buffers.
+        const bool spare = dev->scanout_dma && flippable && plain_color && !depth &&
+                           (bo.use & abi::kTexUseScanout) && pitch == dev->pitch && w == dev->width && h == dev->height &&
+                           aligned <= dev->scanout_span && can_access_scanout(cctx.client_pid, cctx.client_uid);
+        const uint64_t allocation = spare ? dev->scanout_span : aligned;
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
-        if ((req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
+        if (!dev->scanout_dma && (req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
             bo.flags |= abi::kGemFlagScanout, resp.caps |= abi::kDrmCapBoScanout;
@@ -1872,11 +1932,12 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
                                       color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u)) {
             place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
-        } else if (want_vram && gpusrv::vram_alloc(dev, aligned, off, flippable ? dev->scanout_align : 4096u)) {
-            bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = off;
+        } else if (want_vram && (!dev->scanout_dma || spare) &&
+                   gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u)) {
+            bo.in_vram = true, bo.alloc = off, bo.alloc_sz = allocation, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
-            gpusrv::vram_zero(dev, off, aligned);
+            gpusrv::vram_zero(dev, off, allocation);
         } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(ring, dev, fmt, w, h, req.x, color, off)) {
             place_color(), bo.sys = true, warn_full(bo.alloc_sz);
         } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth || (plain_color && !(req.flags & abi::kGemFlagScanout))) &&
@@ -1886,7 +1947,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);
         } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && fixed) && !(gpu_only && dev->pipe_tex_vram) &&
                    slab_alloc(ring, aligned, va)) {
-            if (want_vram) warn_full(aligned);
+            if (want_vram && (!dev->scanout_dma || spare)) warn_full(aligned);
             bo.flags &= ~abi::kGemFlagVram;
             bo.alloc = va, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
@@ -1944,6 +2005,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
             gpusrv::gpu_wait_idle(dev);
             if (dev->hw_vram_free) dev->hw_vram_free(dev, bo.vram_off, vbytes);
         }
+        if (dev->pipe_discard_host) dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size);
         if (bo.is_kmap && bo.pixels)
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
@@ -1954,7 +2016,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
         bo_account(bo, false);
         g_gem_index.erase(handle);
         bo = GemBo{};
-        gpusrv::pipe_bo_destroyed();
+        gpusrv::pipe_bo_invalidated();
         return 0;
     }
     return abi::kErrNoEnt;
@@ -2099,7 +2161,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         SurfaceView dst{}, src{};
         bool perm_denied = false;
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.file, &perm_denied) &&
-            resolve_surface(dev, req.handle, &src, cctx.file, &perm_denied, true)) {
+            resolve_surface(dev, req.handle, &src, cctx.file, &perm_denied, true, true)) {
             resp.status = present(dev, cctx, req.handle, src, true, (req.flags & abi::kPageFlipFlagVsync) != 0u, req.x, req.y, 0, 0,
                                   req.width ? req.width : src.width, req.height ? req.height : src.height);
             ++g_drm_fence_seq;
@@ -2449,6 +2511,17 @@ static bool take_waiting(abi::IpcMsg& msg) {
     return false;
 }
 
+// Large software draws can exceed the IPC reply interval even while
+// making progress. Keep the kernel's absolute work deadline in force.
+void gpusrv::raster_progress() {
+    static uint64_t last = 0;
+    const uint64_t now = host_now_ns();
+    if (now - last >= 1'000'000'000) {
+        usr::still_working(*g_ring);
+        last = now;
+    }
+}
+
 uint64_t gpusrv::host_now_ns() {
     static int32_t fd = -1; // stays open: read for each command stream
     if (g_ring && fd < 0) fd = usr::p9_open(*g_ring, "/dev/time", abi::kOpenRead);
@@ -2589,6 +2662,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);
                     gpusrv::pipe_sw_stats(out);
                     app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
+                    if (dev->pipe_raster_present) app_s(" raster_copies="), app_u(g_raster_copies);
                     if (dev->linear_tex) app_s(" tile_tex="), app_u(g_tile_tex);
                     if (dev->color_layout) {
                         app_s(" tile_scanout="), app_u(g_tile_scanout), app_s(" tile_rt="), app_u(g_tile_rt);

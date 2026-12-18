@@ -1625,6 +1625,7 @@ RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
+	$(USER_DIR)/fb_mali400.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_r300.o \
@@ -1698,11 +1699,15 @@ $(USER_DIR)/gpu_prim_aa.o: gpu/core/util/prim_aa.cc gpu/core/util/prim_aa.h $(GP
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h user/common/klog.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_mali400.o: gpu/drivers/mali-400/driver.cc $(wildcard gpu/drivers/mali-400/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1722,7 +1727,7 @@ $(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(FB_DRV_H) gpu/drivers/co
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-RDNA_HDRS := $(wildcard gpu/drivers/amd-rdna/*.h) gpu/drivers/common/wc_read.h gpu/drivers/common/linear_blit.h gpu/drivers/common/pm4.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/amd_fw.h $(ABI_HDRS) user/common/ring_client.h
+RDNA_HDRS := gpu/drivers/common/raster.h $(wildcard gpu/drivers/amd-rdna/*.h) gpu/drivers/common/wc_read.h gpu/drivers/common/linear_blit.h gpu/drivers/common/pm4.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/amd_fw.h $(ABI_HDRS) user/common/ring_client.h
 
 $(USER_DIR)/fb_rdna_%.o: gpu/drivers/amd-rdna/%.cc $(RDNA_HDRS)
 	@mkdir -p $(dir $@)

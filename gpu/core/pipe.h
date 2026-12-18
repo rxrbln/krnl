@@ -309,6 +309,7 @@ BlitSteps blit_steps(const Blit& b, uint32_t axis, uint32_t p0, uint32_t p1, uin
 struct VertexBuffer {
     Mem mem; // starts at the bound offset
     uint32_t stride = 0, divisor = 0;
+    uint64_t version = 0; // private BO contents, zero when an external writer is possible
 };
 
 struct Attrib {
@@ -349,6 +350,7 @@ struct IndexBuffer {
     uint32_t index_bytes = 0; // 0 = unbound
     bool restart = false;
     uint32_t restart_index = 0xffffffffu;
+    uint64_t version = 0; // as for VertexBuffer
 };
 
 // Driver-compiled shader, created by FbDev::pipe_shader_create from a validated module.

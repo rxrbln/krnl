@@ -13,6 +13,7 @@ inline constexpr uint32_t kDevMapPlatform = 18;
 enum PlatformDeviceKind : uint32_t {
     kPlatformOhci = 1, kPlatformEhci, kPlatformSun8iEmac,
     kPlatformA64AudioDai, kPlatformA64AudioDigital, kPlatformA64AudioAnalog, kPlatformA64AudioDma,
+    kPlatformMali400, kPlatformA64De2Mixer1,
 };
 
 struct PlatformDevInfo {

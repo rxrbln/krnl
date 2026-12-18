@@ -40,7 +40,51 @@ static float translation() {
     return matrix[12];
 }
 
+// The host fixture has no GPU. Check the immutable payload before upload,
+// including a run spanning blocks and inheriting its first normal.
+static void test_mesh() {
+    using namespace glint;
+    DlBlock a{}, b{};
+    a.next = &b;
+    a.ops[a.count++] = {DlOpKind::kBegin, GL_QUADS, {}};
+    for (unsigned i = 0; i < 4; ++i)
+        a.ops[a.count++] = {DlOpKind::kVertex4f, 0, {float(i), 0, 0, 2}};
+    a.ops[a.count++] = {DlOpKind::kEnd, 0, {}};
+    a.ops[a.count++] = {DlOpKind::kNormal3f, 0, {0, 0, -1}};
+    b.ops[b.count++] = {DlOpKind::kBegin, GL_QUAD_STRIP, {}};
+    for (unsigned i = 0; i < 4; ++i)
+        b.ops[b.count++] = {DlOpKind::kVertex4f, 0, {0, float(i), 0, 1}};
+    b.ops[b.count++] = {DlOpKind::kEnd, 0, {}};
+    b.ops[b.count++] = {DlOpKind::kNormal3f, 0, {0, 1, 0}};
+    glNormal3f(0, 0, 1);
+    DlMesh m{};
+    gpu::Vec<uint32_t> vertices;
+    gpu::Vec<uint16_t> indices;
+    assert(dl_mesh(&a, 0, m, vertices, indices));
+    assert(m.inherited && m.initial[2] == 1 && m.normal[2] == -1 && m.end == &b && m.last == 5);
+    assert(m.vertices == 8 && vertices.size() == 56 && m.indices == 12 && indices.size() == 12);
+    auto value = [&](unsigned j) { return __builtin_bit_cast(float, abi::le32_to_cpu(vertices[j])); };
+    assert(value(3) == 2 && value(6) == 1 && value(4 * 7 + 6) == -1);
+    const unsigned expected[] = {0, 1, 3, 1, 2, 3, 4, 5, 7, 6, 4, 7};
+    for (unsigned i = 0; i < 12; ++i) assert(abi::le16_to_cpu(indices[i]) == expected[i]);
+    auto run = [&](DlBlock* first) {
+        m = {};
+        vertices.clear(), indices.clear();
+        return dl_mesh(first, 0, m, vertices, indices);
+    };
+    b.ops[3].kind = DlOpKind::kColor4f;
+    assert(!run(&b)); // per-vertex color changes require ordinary replay
+    assert(run(&a) && m.end == &a && m.last == 5 && !m.normal); // keep the first quad
+    assert(m.vertices == 4 && vertices.size() == 16 && m.indices == 6 && indices.size() == 6);
+    b.ops[3].kind = DlOpKind::kVertex4f;
+    b.ops[0].e0 = GL_TRIANGLE_STRIP;
+    assert(run(&b) && vertices.size() == 16 && indices.empty() && !m.normal && value(9) == 2);
+    b.count = 5;
+    assert(!run(&b)); // no matching End
+}
+
 int main() {
+    test_mesh();
     // This host fixture has no DRM device. Enable queries on the zero-initialized
     // compatibility context before setting up the modelview stack.
     glint::ctx().ready = true;

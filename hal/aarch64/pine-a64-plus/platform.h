@@ -11,10 +11,30 @@
 namespace pine {
 
 struct Platform {
-    hal::PlatformDevice devices[9]{};
+    hal::PlatformDevice devices[11]{};
     uint32_t count = 0;
 
-    void discover(const hal::fdt::FdtView& fdt, bool fel, bool audio) {
+    // Mixer registers are relative to the DE2 bus. Expose just the global,
+    // blender and first two channel pages. No modesetting or clock control.
+    bool hdmi_mixer(const hal::fdt::FdtView& fdt) {
+        uint32_t parent = 0;
+        uint64_t mixer = 0;
+        fdt.walk([&](const hal::fdt::Node& node) {
+            if (node.depth <= parent) parent = 0;
+            if (!node.is_okay()) return;
+            uint64_t base = 0, size = 0, child = 0, bus = 0, span = 0;
+            if (node.has_compatible("allwinner,sun50i-a64-de2") && node.get_reg(0, base, size) &&
+                base == 0x01000000 && size == 0x400000 && node.get_range(0, child, bus, span) &&
+                !child && bus == base && span == size) parent = node.depth;
+            if (parent && node.depth == parent + 1 && node.has_compatible("allwinner,sun50i-a64-de2-mixer-1") &&
+                node.get_reg(0, base, size) && base == 0x200000 && size == 0x100000) mixer = 0x01000000 + base;
+        });
+        if (!mixer || count == sizeof(devices) / sizeof(devices[0])) return false;
+        devices[count++] = {mixer, 0x4000, 0, abi::kPlatformA64De2Mixer1};
+        return true;
+    }
+
+    void discover(const hal::fdt::FdtView& fdt, bool fel, bool audio, bool mali) {
         fdt.walk([&](const hal::fdt::Node& node) {
             if (!node.is_okay() || count == sizeof(devices) / sizeof(devices[0])) return;
             uint32_t kind = 0;
@@ -25,6 +45,8 @@ struct Platform {
             else if (audio && node.has_compatible("allwinner,sun50i-a64-codec")) kind = abi::kPlatformA64AudioDigital;
             else if (audio && node.has_compatible("allwinner,sun50i-a64-codec-analog")) kind = abi::kPlatformA64AudioAnalog;
             else if (audio && node.has_compatible("allwinner,sun50i-a64-dma")) kind = abi::kPlatformA64AudioDma;
+            else if (mali && node.has_compatible("allwinner,sun50i-a64-mali") &&
+                     node.has_compatible("arm,mali-400")) kind = abi::kPlatformMali400;
             else return;
             uint64_t base = 0, size = 0;
             uint32_t irq = 0;

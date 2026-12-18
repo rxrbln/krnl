@@ -467,7 +467,7 @@ private:
     uint64_t left_;
 };
 
-void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
+bool buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
     const auto* p = static_cast<const uint8_t*>(data);
     Bulk bk(n);
     const bool bulk = n > kCsPayload && bk.ready();
@@ -476,10 +476,11 @@ void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
         const uint32_t len = n - o < room ? n - o : room;
         const uint32_t a[3] = {handle, off + o, len};
         uint8_t* d = bulk ? bk.push(GpuCmdOp::kBufWrite, a, 3, len) : push_payload(GpuCmdOp::kBufWrite, a, 3, len);
-        if (!d) return set_err(GL_OUT_OF_MEMORY);
+        if (!d) return set_err(GL_OUT_OF_MEMORY), false;
         __builtin_memcpy(d, p + o, len);
         o += len;
     }
+    return true;
 }
 
 uint32_t gem_create(abi::DrmReq& r, abi::DrmResp* out = nullptr) {
@@ -5476,6 +5477,146 @@ void imm_draw(const uint8_t* edges) {
     jn.v.clear(), jn.idx.clear(), jn.n = 0;
 }
 } // namespace
+
+// Compile only complete position/normal primitives. Adjacent filled quads
+// and quad strips have the same raster state and share the usual triangulator.
+// Vertex and index buffers are little endian on every host.
+bool dl_mesh(DlBlock* block, size_t i, DlMesh& m, Vec<uint32_t>& data, Vec<uint16_t>& indices) {
+    GLenum mode = block->ops[i].e0;
+    if (mode < GL_TRIANGLES || mode > GL_QUAD_STRIP) return false;
+    const bool quads = mode == GL_QUADS || mode == GL_QUAD_STRIP;
+    const auto& g = ctx();
+    m.initial[0] = g.cur_nx, m.initial[1] = g.cur_ny, m.initial[2] = g.cur_nz;
+    const float* normal = nullptr;
+    uint32_t vertices = 0;
+    bool inherited = false;
+    Vec<uint32_t> seq, tri;
+    auto next = [&]() -> const DlOp* {
+        if (++i == block->count) i = 0, block = block->next;
+        return block ? &block->ops[i] : nullptr;
+    };
+    for (;;) {
+        const DlOp* op;
+        while ((op = next()) && op->kind != DlOpKind::kEnd) {
+            if (op->kind == DlOpKind::kNormal3f) {
+                normal = op->f;
+                continue;
+            }
+            if (op->kind != DlOpKind::kVertex4f || vertices > UINT16_MAX) break;
+            if (!normal) inherited = true;
+            uint32_t v[7];
+            for (unsigned k = 0; k < 4; ++k) v[k] = abi::cpu_to_le32(fbits(op->f[k]));
+            for (unsigned k = 0; k < 3; ++k) v[4 + k] = abi::cpu_to_le32(fbits((normal ? normal : m.initial)[k]));
+            if (!data.append(v, 7) || (quads && !seq.push(vertices))) return false;
+            ++vertices;
+        }
+        // Keep the completed prefix so a later unsupported Begin does not
+        // force every earlier Begin to rescan the rest of the list.
+        if (!op || op->kind != DlOpKind::kEnd) {
+            if (!m.end) return false;
+            data.resize(m.vertices * 7);
+            break;
+        }
+        m.vertices = vertices, m.inherited = inherited;
+        m.end = block, m.last = i, m.normal = normal;
+        if (!quads) break;
+        if (!to_triangles(mode, seq.data(), seq.size(), tri)) return false;
+        for (uint32_t index : tri)
+            if (!indices.push(abi::cpu_to_le16(index))) return false;
+        seq.clear();
+        while ((op = next()) && op->kind == DlOpKind::kNormal3f) normal = op->f;
+        if (!op || op->kind != DlOpKind::kBegin || (op->e0 != GL_QUADS && op->e0 != GL_QUAD_STRIP)) break;
+        mode = op->e0;
+    }
+    m.indices = indices.size();
+    if (!m.normal) {
+        for (unsigned j = 0; j < m.vertices; ++j)
+            for (unsigned k = 0; k < 4; ++k) data[j * 4 + k] = data[j * 7 + k];
+        data.resize(m.vertices * 4);
+    }
+    return m.vertices >= 3 && (!quads || m.indices);
+}
+
+// glBegin already validated this draw and selected the current program.
+// Keep all non-geometric inputs and shader constants live at playback.
+bool glsl_draw_list(DlBlock*& block, size_t& i) {
+    auto& g = ctx();
+    auto* st = S();
+    if (!st || fb_mode() || !ff_pipe_active() || arb_active() || !st->ff_cur || !st->imm_nlocs ||
+        g.cond_discard || g.xfb.recording() || g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL ||
+        (g.bound_fbo && g.dfb.status != GL_FRAMEBUFFER_COMPLETE)) return false;
+    auto& blob = block->ops[i].blob;
+    auto* m = static_cast<DlMesh*>(blob);
+    if (!m) {
+        Vec<uint32_t> vertices;
+        Vec<uint16_t> indices;
+        DlMesh run;
+        if (!dl_mesh(block, i, run, vertices, indices)) return false;
+        m = static_cast<DlMesh*>(usr::malloc(sizeof(DlMesh)));
+        if (!m) return false;
+        const uint32_t bytes = vertices.size() * 4;
+        abi::DrmReq r{};
+        r.flags = abi::kGemFlagBuffer;
+        r.width = bytes + run.indices * 2;
+        run.handle = gem_create(r);
+        if (!run.handle || !buf_write(run.handle, 0, vertices.data(), bytes) ||
+            (run.indices && !buf_write(run.handle, bytes, indices.data(), run.indices * 2))) {
+            gem_close(run.handle);
+            usr::free(m);
+            return false;
+        }
+        *m = run;
+        blob = m;
+    }
+    if (m->normal && m->inherited) {
+        const float n[] = {g.cur_nx, g.cur_ny, g.cur_nz};
+        if (__builtin_memcmp(n, m->initial, sizeof(n))) return false;
+    }
+    glsl_imm_flush();
+    emit_program_state(*st->ff_cur);
+    emit_edge_flags(nullptr, 0);
+    const uint32_t stride = m->normal ? 28 : 16;
+    uint32_t b[6];
+    hdr(b, GpuCmdOp::kPipeSetVertexBuffer, 6);
+    b[1] = 0, b[2] = m->handle, b[3] = 0, b[4] = stride, b[5] = 0;
+    emit(kKeyVb, b, 6);
+    uint32_t attrs[10], count = 0;
+    for (unsigned j = 0; j < st->imm_nlocs; ++j) {
+        const auto loc = st->imm_locs[j];
+        const auto input = imm_input(loc);
+        if (loc == 0 || (input.builtin && loc == 2 && m->normal)) {
+            auto* a = attrs + 2 + 4 * count++;
+            a[0] = loc, a[1] = 0, a[2] = static_cast<uint32_t>(float_fmt(loc ? 3 : 4)), a[3] = loc ? 16 : 0;
+        } else {
+            Src s;
+            float cur[4];
+            attr_source(input, s, cur, false);
+            hdr(b, GpuCmdOp::kPipeSetAttribValue, 6);
+            b[1] = loc;
+            __builtin_memcpy(b + 2, cur, 16);
+            emit(kKeyAttr + loc, b, 6);
+        }
+    }
+    hdr(attrs, GpuCmdOp::kPipeSetVertexAttribs, 2 + 4 * count);
+    attrs[1] = count;
+    emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), attrs, 2 + 4 * count);
+    const auto instances = st->instances;
+    st->instances = 1, st->first_vertex = 0;
+    if (m->indices) {
+        hdr(b, GpuCmdOp::kPipeSetIndexBuffer, 6);
+        b[1] = m->handle, b[2] = m->vertices * stride, b[3] = 2, b[4] = b[5] = 0;
+        emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), b, 6);
+        draw_indexed(abi::PipePrim::kTriangles, m->indices, 0, 0, m->vertices - 1);
+    } else {
+        abi::PipePrim prim;
+        native_prim(g.begin_mode, prim);
+        draw_vertices(prim, 0, m->vertices);
+    }
+    st->instances = instances;
+    if (m->normal) glNormal3f(m->normal[0], m->normal[1], m->normal[2]);
+    block = m->end, i = m->last;
+    return true;
+}
 
 void glsl_imm_end() {
     GlContext& g = ctx();

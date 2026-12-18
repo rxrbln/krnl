@@ -12,7 +12,7 @@ void* shader_create(const gpu::shader::Module& ir) { return gpu::sw::sw_shader_c
 void shader_destroy(void* sh) { gpu::sw::sw_shader_destroy(static_cast<gpu::pipe::Shader*>(sh)); }
 bool draw(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Draw& d, uint64_t* samples,
           gpu::pipe::PrimCount* prims) {
-    return gpu::sw::sw_pipe_draw(base, size, st, d, samples, prims);
+    return gpu::sw::sw_pipe_draw(base, size, st, d, samples, prims, raster_progress);
 }
 bool clear(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Clear& c) {
     return gpu::sw::sw_pipe_clear(base, size, st, c);

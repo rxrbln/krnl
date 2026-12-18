@@ -12,6 +12,7 @@ namespace pine {
 struct BootScreen {
     uint64_t phys = 0;
     uint64_t size = 0;
+    bool hdmi = false;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t stride = 0;
@@ -39,6 +40,9 @@ struct BootScreen {
                 !node.get_reg(0, addr, capacity) || capacity < bytes || addr % 4 ||
                 addr < 0x48000000 || addr >= 0xc0000000 || bytes > 0xc0000000 - addr) return;
 
+            const auto* pipeline = node.prop("allwinner,pipeline", &len);
+            hdmi = pipeline && len == sizeof("mixer1-lcd1-hdmi") && !pipeline[len - 1] &&
+                   hal::fdt::detail::str_eq(reinterpret_cast<const char*>(pipeline), "mixer1-lcd1-hdmi");
             phys = addr;
             size = bytes;
             width = w;

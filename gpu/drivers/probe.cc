@@ -7,6 +7,8 @@
 #include "common/read_all.h"
 
 namespace fb {
+void attach_mali400(abi::IoRing& ring, FbDev& display);
+
 namespace {
 
 struct PciFbDriverEntry {
@@ -204,7 +206,10 @@ FbDev* probe_fb(abi::IoRing& ring) {
     }
 
     // 1. Firmware/bootloader-initialized framebuffer (e.g., UEFI GOP, Multiboot VBE).
-    if (FbDev* d = probe_boot_fb(ring)) return d;
+    if (FbDev* d = probe_boot_fb(ring)) {
+        attach_mali400(ring, *d);
+        return d;
+    }
 
     // 2. Fallback PCI display drivers (e.g., Bochs VBE).
     if (FbDev* d = probe_pci_table(ring, kPciFbDrivers,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
-"""Boot the interactive x86_64 EFI image and check repeated GL clients over serial."""
+"""Check glgears in QEMU or on a running krnl machine over hw-serial."""
 
 import argparse
 import os
@@ -36,6 +36,29 @@ def prompt(proc, command=None):
     return re.sub(r"\[kern\] task #\d+ exited \(code=0\)\r?\n", "", output.decode(errors="replace"))
 
 
+def check_frames(out, driver):
+    poses = re.findall(r"\[glgears\] frame=(\d+) angle=(\d+) hash=([0-9a-f]{8}) ", out)
+    if (f"drv={driver} " not in out or "[glgears] verify=PASS frames=3" not in out or
+            [(i, angle) for i, angle, _ in poses] != [("0", "0"), ("1", "9"), ("2", "0")] or
+            poses[0][2] != poses[2][2] or poses[0][2] == poses[1][2]):
+        raise SystemExit(f"Reference frame check failed on {driver}")
+
+
+def check_hardware(out):
+    status = re.findall(r"\bdrv=(\S+) .*?\bpid=(\d+) .*?\bpipe_hw=(\d+) pipe_sw=(\d+)\b", out)
+    if len(status) != 2 or status[0][:2] != status[1][:2]:
+        raise SystemExit("Missing draw counters or gpu-srv restarted")
+    driver = status[0][0]
+    check_frames(out, driver)
+    if not re.search(r"\bgears_exit=0\b", out):
+        raise SystemExit("glgears did not exit successfully")
+    hw = int(status[1][2]) - int(status[0][2])
+    sw = int(status[1][3]) - int(status[0][3])
+    if hw <= 0 or sw != 0:
+        raise SystemExit(f"Expected only hardware pipe draws, got {hw} hardware and {sw} software")
+    print(f"PASS glgears ({driver}, {hw} hardware draws, {sw} software draws)")
+
+
 def check(proc, virgl):
     prompt(proc)
     # The shell can appear before the service manager publishes /proc/svc.
@@ -63,11 +86,7 @@ def check(proc, virgl):
     if f"drv={driver} " not in info or f"hw3d={int(virgl)} " not in info or "[glgears] OpenGL " not in info:
         raise SystemExit(f"Expected GL context on {driver}")
     out = prompt(proc, "glgears --verify")
-    poses = re.findall(r"\[glgears\] frame=(\d+) angle=(\d+) hash=([0-9a-f]{8}) ", out)
-    if (f"drv={driver} " not in out or "[glgears] verify=PASS frames=3" not in out or
-            [(i, angle) for i, angle, _ in poses] != [("0", "0"), ("1", "9"), ("2", "0")] or
-            poses[0][2] != poses[2][2] or poses[0][2] == poses[1][2]):
-        raise SystemExit(f"Reference frame check failed on {driver}")
+    check_frames(out, driver)
 
     for args, frames, stress in [("--once", 1, 1), ("2 --stress 4 --vsync", 2, 4), ("600", 600, 1)]:
         out = prompt(proc, "glgears " + args)
@@ -81,8 +100,17 @@ def check(proc, virgl):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--virgl", action="store_true", help="use virtio-vga-gl and offscreen SDL")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hardware", action="store_true", help="require hardware draws on an idle HW_HOST or HW_TTY")
+    mode.add_argument("--virgl", action="store_true", help="use virtio-vga-gl and offscreen SDL")
     args = parser.parse_args()
+    if args.hardware:
+        serial = Path(__file__).resolve().with_name("hw-serial.sh")
+        command = "cat /dev/fb0/ctl; /boot/glgears --verify; echo gears_exit=$?; cat /dev/fb0/ctl"
+        result = subprocess.run([serial, "60", command], stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end="\n")
+        result.check_returncode()
+        return check_hardware(result.stdout)
     image = Path(__file__).resolve().parents[1] / "build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI"
     if not image.is_file():
         raise SystemExit(f"Build {image} first (see docs/glgears.md)")

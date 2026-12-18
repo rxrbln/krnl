@@ -484,6 +484,25 @@ texture, 3D textures less than four texels wide and compressed cube maps less th
 The triangle commands of this driver have wrong encodings in many places (vertex format, stencil, scissor, samplers, shader
 instructions). They are not corrected, as step 5 removes them.
 
+## Reusing vertex and index data
+
+libGL compiles eligible runs of triangle and quad display-list commands
+into private vertex and index buffers on first playback. It uses ordinary
+pipe draws so every pipe backend can reuse the buffers. Transforms, lighting
+and current attributes still come from playback state. Commands requiring
+per-vertex state changes or incompatible inherited normals keep normal replay.
+
+Drivers packing float attributes in vertex shader declaration order can use
+[`GeometryKey`](../gpu/core/util/geometry.h) to reuse their packed inputs.
+Only use a key when `capture` succeeds. The server supplies a nonzero version
+for private system-memory buffers accessed as geometry. Other views revoke
+the version. Shared buffers and VRAM have no version. A bound range runs
+from its offset to the end of the buffer, so its length distinguishes offsets.
+The key covers vertex fetch, current values, index assembly and flat shading.
+Uniforms, shader execution, clipping and the placement of packed data within
+a batch remain the driver's responsibility. No client-visible ABI changes
+are needed for geometry caching.
+
 ## Drivers
 
 | Drivers | Change |
@@ -492,6 +511,7 @@ instructions). They are not corrected, as step 5 removes them.
 | amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
+| [mali-400](pine-a64-plus.md#scope-of-acceleration) | Utgard compiles selected shared IR vertex programs, bins triangles, interpolates color, tests depth and presents by GPU copy or direct writeback to a flippable frame |
 | intel-xe, intel-gen6 | none |
 
 amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of

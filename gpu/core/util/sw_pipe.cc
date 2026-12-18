@@ -510,6 +510,8 @@ struct View {
 
 struct Ctx {
     RasterBatch* batch = nullptr;
+    void (*progress)() = nullptr;
+    uint32_t raster_pixels = 0;
     bool batch_failed = false;
     uint8_t* vram = nullptr;
     uint64_t vram_size = 0;
@@ -1034,7 +1036,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     if (gsp && !setup_stage(gm, gsp, pipe::kStageGs)) return false;
     if (tep && (!setup_stage(tcm, tcp, pipe::kStageTcs) || !setup_stage(tem, tep, pipe::kStageTes))) return false;
     gm.set_emit([](void* c, uint32_t, bool end, uint32_t stream) { static_cast<Ctx*>(c)->emit(end, stream); }, this);
-    if (fsp) {
+    // Hardware raster batches use the linked varyings, but never execute
+    // the fragment program or need its texture and register storage here.
+    if (fsp && !batch) {
         const ip::Info& fi = ip::info(fsp);
         if (!setup_stage(fsm, fsp, 1)) return false;
         fs_all = fi.derivs || fi.straight;
@@ -1080,12 +1084,15 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     }
     const uint32_t nplanes = kPlaneUser + ncd, maxpoly = 3 + nplanes;
     scratch_cap = 2 * nplanes + 7;
-    if (!vbuf.resize(size_t(kTessBase) * vstride) || !scratch.resize(size_t(scratch_cap) * vstride) ||
-        !planes.resize(nplanes_fs + 4) || !eslot.resize(kBatch) || !hash.resize(1u << kHashBits) ||
+    // A single batch has no carry-out. GS and tessellation use fixed
+    // scratch slots beyond the regular vertex range.
+    const uint32_t slots = !gsp && !tep && d.count <= kBatch ? kCarry + d.count : kTessBase;
+    if (!vbuf.resize(size_t(slots) * vstride) || !scratch.resize(size_t(scratch_cap) * vstride) ||
+        (!batch && !planes.resize(nplanes_fs + 4)) || !eslot.resize(d.count < kBatch ? d.count : kBatch) ||
+        (d.indexed && !hash.resize(1u << kHashBits)) ||
         !poly[0].resize(maxpoly) || !poly[1].resize(maxpoly) || !pflag[0].resize(maxpoly) || !pflag[1].resize(maxpoly) ||
         !snap.resize(2 * maxpoly))
         return false;
-    for (HashEnt& h : hash) h = {0, 0, 0};
     run();
     return true;
 }
@@ -2014,6 +2021,12 @@ void Ctx::raster(Tri& t) {
         }
         if (lo > hi) continue;
         const int32_t x0 = int32_t(lo) & ~1, x1 = int32_t(hi), i1 = ihi < 0 ? -1 : int32_t(ihi), i0 = ilo > xmax ? x1 + 1 : int32_t(fm::trunc_d(ilo)) + 1;
+        // Count spans outside the inner fragment loop. Small draws never
+        // need to call the server or read a clock.
+        if (progress && (raster_pixels += 2u * (x1 - x0 + 1)) >= (1u << 19)) {
+            progress();
+            raster_pixels = 0;
+        }
         for (int32_t x = x0; x <= x1; x += 2) {
             const int32_t qx = ox + x;
             uint32_t cov = ((qx >= px0 ? 0x5u : 0u) | (qx + 1 <= px1 ? 0xau : 0u)) & ym;
@@ -2373,9 +2386,10 @@ void sw_shader_destroy(pipe::Shader* sh) {
 
 namespace {
 bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples,
-               pipe::PrimCount* prims, uint64_t* fs_count, uint32_t sample, uint32_t n) {
+               pipe::PrimCount* prims, uint64_t* fs_count, uint32_t sample, uint32_t n, void (*progress)()) {
     Ctx* c = gpu::make<Ctx>();
     if (!c) return false;
+    c->progress = progress;
     c->samples = samples, c->prims = prims, c->fs_count = fs_count, c->sample = sample, c->nsamples = n;
     c->ms = n > 1 && (st.rs.flags & abi::kPipeRsMultisample);
     if (c->ms) c->msx = pipe::sample_positions(n)[sample][0] - 0.5f, c->msy = pipe::sample_positions(n)[sample][1] - 0.5f;
@@ -2386,7 +2400,7 @@ bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const p
 }
 } // namespace
 
-bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch) {
+bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw) {
     // A declined batch can be run by the interpreter. Exclude side effects,
     // queries and all paths that can generate lines or points before shading.
     if (!st.vs || !st.fs || st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir ||
@@ -2396,6 +2410,11 @@ bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatc
         st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill) ||
         pipe::target_samples(st) != 1 || !(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
         ip::info(sw_shader_program(st.vs)).stores || ip::info(sw_shader_program(st.fs)).stores) return false;
+    return true;
+}
+
+bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch) {
+    if (!can_prepare_triangles(st, draw)) return false;
     Ctx* c = gpu::make<Ctx>();
     if (!c) return false;
     c->batch = &batch;
@@ -2406,12 +2425,12 @@ bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatc
 }
 
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples,
-                  pipe::PrimCount* prims) {
+                  pipe::PrimCount* prims, void (*progress)()) {
     if (!draw.count || !draw.instances) return true;
     const uint32_t n = pipe::target_samples(st);
     const uint32_t all = n < 32 ? (1u << n) - 1 : ~0u, mask = st.ms.mask & all;
     uint64_t* fs_count = prims ? &prims->stat(abi::PipeQueryType::kFsInvocations) : nullptr;
-    if (n == 1 && mask && !st.ms.alpha_to_coverage) return draw_pass(vram, vram_size, st, draw, samples, prims, fs_count, 0, 1);
+    if (n == 1 && mask && !st.ms.alpha_to_coverage) return draw_pass(vram, vram_size, st, draw, samples, prims, fs_count, 0, 1, progress);
     // One pass per sample: fragments are shaded at its position
     pipe::State* s = gpu::make<pipe::State>();
     if (!s) return false;
@@ -2422,7 +2441,7 @@ bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, cons
         s->zs = pipe::sample_plane(st.zs, i);
         if (!(mask >> i & 1)) s->rs.flags |= abi::kPipeRsDiscard;
         else s->rs.flags = st.rs.flags;
-        ok = draw_pass(vram, vram_size, *s, draw, samples, i ? nullptr : prims, fs_count, i, n);
+        ok = draw_pass(vram, vram_size, *s, draw, samples, i ? nullptr : prims, fs_count, i, n, progress);
         s->so.nbuf = 0; // vertices are captured once
     }
     gpu::destroy(s);

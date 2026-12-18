@@ -11,6 +11,12 @@ fi
 if test "${pine_audio}" = 1; then
     setenv bootargs "${bootargs} pine.audio=1"
 fi
+if test "${pine_mali}" = 1; then
+    setenv bootargs "${bootargs} pine.mali=1"
+fi
+if test "${pine_de2}" = 1; then
+    setenv bootargs "${bootargs} pine.de2=1"
+fi
 if test -n "${pine_nfs}"; then
     setenv bootargs "${bootargs} nfs=${pine_nfs}"
 fi

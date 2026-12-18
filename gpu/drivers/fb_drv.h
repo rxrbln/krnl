@@ -122,6 +122,9 @@ struct FbDev {
     uint32_t bpp = 32;
     volatile uint32_t* pixels = nullptr;
     size_t fb_bytes = 0;   // active scanout size
+    uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
+    uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for two full frames, beginning at offset fb_bytes
+    size_t scanout_span = 0; // bytes between those frames, including padding for tiled renderers
     size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
 
     // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv).
@@ -276,9 +279,17 @@ struct FbDev {
     // processing. Decline only before submission, with no visible writes.
     enum class RasterResult { kDeclined, kSubmitted, kFailed };
     RasterResult (*pipe_raster)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
-    // A host raster driver may retain native depth tiles between draws.
+    // At a successful slice boundary a tiler may retain work for private
+    // attachments if it copied all inputs. Resolve it before overlapping BO
+    // accesses, release, software drawing or presentation.
+    bool (*pipe_raster_flush)(FbDev*, bool slice_end) = nullptr;
+    // A retained linear back buffer may still be on the GPU at present.
+    // Copy this rectangle to the same coordinates on the fixed scanout.
+    RasterResult (*pipe_raster_present)(FbDev*, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect&) = nullptr;
+    // A host raster driver may retain native tiles between draws.
     // Resolve overlaps before any other access to the linear host range.
     bool (*pipe_resolve_host)(FbDev*, uintptr_t start, uint64_t bytes) = nullptr;
+    void (*pipe_discard_host)(FbDev*, uintptr_t start, uint64_t bytes) = nullptr;
     RasterResult (*pipe_raster_clear)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Clear&) = nullptr;
     // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img.
     // Compute-only drivers can opt into CPU addresses in Mem (as in the software pipe).

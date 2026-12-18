@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "reference.h"
+#include "abi/drm.h"
 #include "abi/input.h"
 #include "common/math.h"
 #include "GL/gl.h"
@@ -16,6 +17,7 @@ namespace {
 struct Options {
     uint32_t frames = 0;
     uint32_t stress = 1;
+    uint32_t width = 0, height = 0;
     bool vsync = false;
     bool info = false;
     bool verify = false;
@@ -38,7 +40,11 @@ bool parse_options(int argc, char** argv, Options& opts) {
         if (!strcmp(argv[i], "--vsync")) opts.vsync = true;
         else if (!strcmp(argv[i], "--verify")) opts.verify = true;
         else if (!strcmp(argv[i], "--info")) opts.info = true;
-        else if (!strcmp(argv[i], "--stress")) {
+        else if (!strcmp(argv[i], "--size")) {
+            if (opts.width || i + 2 >= argc || !positive_number(argv[++i], opts.width) ||
+                !positive_number(argv[++i], opts.height) || opts.width > abi::kMaxTexDim || opts.height > abi::kMaxTexDim)
+                return false;
+        } else if (!strcmp(argv[i], "--stress")) {
             if (++i == argc || !positive_number(argv[i], opts.stress) || opts.stress > 4) return false;
         } else if (!strcmp(argv[i], "--once")) {
             if (opts.frames) return false;
@@ -228,7 +234,7 @@ int verify_frames(GLuint gears) {
 }
 
 int run(const Options& opts) {
-    const float aspect = opts.verify ? 1.0f : static_cast<float>(glGetWidth()) / glGetHeight();
+    const float aspect = opts.verify ? 1.0f : static_cast<float>(opts.width) / opts.height;
     const float half = 2.65f / (aspect < 1 ? aspect : 1);
     glMatrixMode(GL_PROJECTION);
     glFrustum(-half * aspect, half * aspect, -half, half, 10, 50);
@@ -331,16 +337,27 @@ extern "C" int main(int argc, char** argv) {
     Options opts;
     const bool help = argc == 2 && !strcmp(argv[1], "--help");
     if (help || !parse_options(argc, argv, opts)) {
-        printf("usage: glgears [frames | --once] [--vsync] [--stress 1..4] [--info] | glgears --verify\n");
+        printf("usage: glgears [frames | --once] [--vsync] [--size width height] [--stress 1..4] [--info] | glgears --verify\n");
         return help ? 0 : 2;
     }
     // For captures and readback, keep the rendered surface current across swaps.
-    if (!glCreateContextWithBuffering(!opts.verify && opts.frames != 1)) {
+    if (!glCreateWindowContext(!opts.verify && opts.frames != 1, opts.width, opts.height)) {
         printf("[glgears] cannot create GL context, check gpu-srv\n");
         return 1;
     }
+    // A window may occupy only part of a full-size backing buffer.
+    GLint viewport[4];
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    if (viewport[2] <= 0 || viewport[3] <= 0 ||
+        (opts.width && (opts.width != uint32_t(viewport[2]) || opts.height != uint32_t(viewport[3])))) {
+        printf("[glgears] requested window size unavailable\n");
+        glDestroyContext();
+        return 1;
+    }
+    opts.width = viewport[2];
+    opts.height = viewport[3];
     printf("[glgears] drv=%s %ux%u hw3d=%u zbuf=%u double=%u vsync_requested=%u stress=%u\n",
-           glGetDriverName(), glGetWidth(), glGetHeight(), unsigned(glHasHw3d()),
+           glGetDriverName(), opts.width, opts.height, unsigned(glHasHw3d()),
            unsigned(glHasDepthBuffer()), unsigned(glHasDoubleBuffer()), unsigned(opts.vsync), opts.stress);
     int status = 0;
     if (opts.info) {

@@ -18,6 +18,7 @@
 #ifdef KRNL_PINE_A64_PLUS
 #include "../pine-a64-plus/audio.h"
 #include "../pine-a64-plus/boot_screen.h"
+#include "../pine-a64-plus/gpu.h"
 #include "../pine-a64-plus/platform.h"
 #endif
 
@@ -37,12 +38,15 @@ constexpr bool kPine = true;
 pine::BootScreen g_screen;
 pine::Platform g_platform;
 pine::audio::Status g_audio_status = pine::audio::Status::disabled;
+bool g_mali_clock_failed = false;
 bool g_dw_apb_uart = true;
 
 void boot_report(void (*put)(const char*, size_t)) {
     constexpr char kSupplyFailed[] = "[hal] PINE A64+ audio: AXP803 headphone supply unavailable\n";
     constexpr char kPllFailed[] = "[hal] PINE A64+ audio: PLL did not lock\n";
     constexpr char kAudioReady[] = "[hal] PINE A64+ audio: headphone supply and PLL ready\n";
+    constexpr char kMaliPllFailed[] = "[hal] PINE A64+ Mali: GPU PLL did not lock\n";
+    if (g_mali_clock_failed) put(kMaliPllFailed, sizeof(kMaliPllFailed) - 1);
     switch (g_audio_status) {
     case pine::audio::Status::supply_failed:
         put(kSupplyFailed, sizeof(kSupplyFailed) - 1);
@@ -1098,16 +1102,46 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
     g_screen.discover(fdt);
     if (g_screen.phys) g_mem.clip(g_screen.phys & ~(kBlock2M - 1));
+    const char* args = hal::fdt::bootargs(dtb_addr);
+    const bool graphical = g_screen.phys && args && hal::cmdline_has(args, "pine.gui=1");
+    uint64_t spares = 0;
+    uint32_t span = 0;
+    if (graphical && g_screen.hdmi && !(g_screen.phys & 4095u) && hal::cmdline_has(args, "pine.de2=1")) {
+        // Use only the very top of usable RAM. Keep these frames out of
+        // both the page allocator and the cacheable direct map, including
+        // its final 2 MiB block. Never cross a firmware reservation.
+        const hal::MemRegion* last = nullptr;
+        for (const auto& r : g_mem)
+            if (r.size && (!last || r.base + r.size > last->base + last->size)) last = &r;
+        // The Mali PP writes complete 16-row tiles, even at the bottom.
+        const uint64_t padded = uint64_t{g_screen.stride} * 4 * ((g_screen.height + 15) & ~15u);
+        const uint64_t bytes = 2 * ((padded + 4095u) & ~4095ULL);
+        if (last && last->size >= bytes) {
+            const uint64_t start = (last->base + last->size - bytes) & ~(kBlock2M - 1);
+            if (start >= last->base && start >= 0x48000000 && start >= g_dma_end && g_platform.hdmi_mixer(fdt)) {
+                g_mem.clip(start);
+                spares = start;
+                span = bytes / 2;
+            }
+        }
+    }
 #endif
     map_ram();
 #ifdef KRNL_PINE_A64_PLUS
     init_boot_screen();
-    const char* args = hal::fdt::bootargs(dtb_addr);
-    const bool graphical = g_screen.phys && args && hal::cmdline_has(args, "pine.gui=1");
     const bool fel = args && hal::cmdline_has(args, "pine.fel=1");
     if (args && hal::cmdline_has(args, "pine.audio=1"))
         g_audio_status = pine::audio::enable(timer_now, timer_freq() / 1000u);
-    g_platform.discover(fdt, fel, g_audio_status == pine::audio::Status::ready);
+    bool mali = false;
+    if (args && hal::cmdline_has(args, "pine.mali=1")) {
+        fdt.walk([&](const hal::fdt::Node& node) {
+            if (node.is_okay() && node.has_compatible("allwinner,sun50i-a64-mali") &&
+                node.has_compatible("arm,mali-400")) mali = true;
+        });
+        if (mali && !pine::enable_mali_clock(timer_now, timer_freq() / 1000u))
+            mali = false, g_mali_clock_failed = true;
+    }
+    g_platform.discover(fdt, fel, g_audio_status == pine::audio::Status::ready, mali);
     g_platform.enable();
 #endif
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
@@ -1218,6 +1252,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .platform_name = kPine ? "pine-a64-plus" : "qemu-virt",
 #ifdef KRNL_PINE_A64_PLUS
         .fb_phys = graphical ? g_screen.phys : 0,
+        // This DRAM range was removed from the allocator before map_ram.
+        // The A64 GPU reaches it at the CPU physical address.
+        .fb_dma = graphical && (mali || spares) ? g_screen.phys : 0,
+        .fb_spares = spares,
+        .fb_spare_bytes = span,
         .fb_width = g_screen.width,
         .fb_height = g_screen.height,
         .fb_pitch = g_screen.stride * 4u,

@@ -20,6 +20,7 @@ struct BoView {
     abi::Fmt2d fmt = abi::Fmt2d::kNative; // format as a 2D surface; kNative: not one
     gpu::pipe::Texture tex; // typed textures (fmt != kNone)
     fb::ColorSurf color;    // plain colour buffers in the driver's layout
+    uint64_t geometry_version = 0;
     bool tiled() const { return color.tiling != 0; }
 };
 
@@ -30,7 +31,8 @@ struct FileId {
 };
 
 // Implemented by the server core (BO table owner).
-bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, bool depth_attachment = false);
+enum class BoUse { kGeneral, kRasterAttachment, kGeometry };
+bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use = BoUse::kGeneral);
 
 // Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
 // and per draw for shaders a linear-layout driver rejects (Mem relative to base = mapped VRAM).
@@ -53,10 +55,11 @@ extern const SwBackend g_sw_backend;
 
 // Monotonic CPU clock in nanoseconds for kTimeElapsed queries without a driver timer (gpu-srv: /dev/time)
 uint64_t host_now_ns();
+void raster_progress();
 
 struct PipeClient;
-// Notifies the pipeline cache that a BO was closed/freed so bound handles are re-resolved on the next draw.
-void pipe_bo_destroyed();
+// Re-resolve bound handles after a BO is closed or a cached geometry version is revoked.
+void pipe_bo_invalidated();
 // Bytes of a depth BO of the client in the driver's depth/stencil layout (FbDev::pipe_zs_size); 0: linear rows
 uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc = nullptr);
 // The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.

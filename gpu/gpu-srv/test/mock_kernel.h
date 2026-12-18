@@ -72,6 +72,7 @@ struct Kernel {
             return static_cast<int32_t>(r->msg.req_id);
         }
         case abi::OpCode::kIpcReply: {
+            if (s.aux[0] == abi::kReplyWorking) return 0;
             const auto it = open.find(s.handle);
             if (it == open.end()) printf("reply to unknown request %u\n", s.handle), abort();
             it->second->result = static_cast<int32_t>(s.op_flags), it->second->done = true;

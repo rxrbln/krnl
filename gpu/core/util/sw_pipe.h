@@ -40,11 +40,14 @@ struct RasterBatch {
     uint32_t input = 0, limit = 0;
     pipe::Rect clip{};
 };
+bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw);
 bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch);
 
 // samples: when set, the samples that pass the depth/stencil tests and are not discarded are added to it
+// A server can report progress during long raster passes, including a
+// single draw with many overlapping primitives. No callback for standalone use.
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw,
-                  uint64_t* samples = nullptr, pipe::PrimCount* prims = nullptr);
+                  uint64_t* samples = nullptr, pipe::PrimCount* prims = nullptr, void (*progress)() = nullptr);
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear);
 // The texel of fmt that a colour clear writes (integer formats from color_bits); false for formats without one
 bool sw_pack_clear(abi::PipeFmt fmt, const pipe::Clear& clear, uint8_t out[16]);

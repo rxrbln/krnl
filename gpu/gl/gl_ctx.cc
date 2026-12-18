@@ -41,6 +41,7 @@ void release_list(DisplayList& dl) {
             DlOp& op = b->ops[i];
             if (!op.blob) continue;
             if (op.kind == DlOpKind::kDrawList) release_list(*static_cast<DisplayList*>(op.blob));
+            if (op.kind == DlOpKind::kBegin && ctx().ready) gem_close(static_cast<DlMesh*>(op.blob)->handle);
             usr::free(op.blob);
             op.blob = nullptr;
         }
@@ -1338,6 +1339,10 @@ void glDestroyContext() {
     if (!g.ready) return;
     g.lost = false;
     flush_tris();
+    if (g_dlists) {
+        for (auto& dl : *g_dlists) release_list(dl);
+        g_dlists->clear();
+    }
     glsl_shutdown();
     flush_cs();
 
@@ -5249,11 +5254,16 @@ static void exec_list(const DisplayList& dl) {
     const uint32_t saved = ctx().rec_list_id;
     ctx().rec_list_id = 0u;
     ++ctx().list_depth;
-    for (const DlBlock* block = dl.first; block; block = block->next) {
+    for (DlBlock* block = dl.first; block; block = block->next) {
         for (size_t i = 0; i < block->count; ++i) {
             const DlOp& op = block->ops[i];
             switch (op.kind) {
-            case DlOpKind::kBegin:      glBegin(op.e0); break;
+            case DlOpKind::kBegin: {
+                const bool nested = ctx().in_begin;
+                glBegin(op.e0);
+                if (!nested && ctx().in_begin && glsl_draw_list(block, i)) glEnd();
+                break;
+            }
             case DlOpKind::kEnd:        glEnd(); break;
             case DlOpKind::kVertex4f:   glVertex4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kRasterPos4f: glRasterPos4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;

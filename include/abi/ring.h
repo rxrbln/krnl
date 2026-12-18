@@ -297,7 +297,14 @@ struct FbBootInfo {
     uint32_t bpp;
     uint32_t mapped_bytes;
     uint32_t present;
+    uint64_t fb_dma; // Optional platform GPU bus address of the first pixel, zero without DMA access
+    // If nonzero, two more frames of scanout_span bytes each follow the
+    // original mapped_bytes in virtual memory. Their DMA addresses start here.
+    uint64_t scanout_dma;
+    uint32_t scanout_span;
+    uint32_t reserved;
 };
+static_assert(offsetof(FbBootInfo, fb_dma) == 32 && offsetof(FbBootInfo, scanout_dma) == 40 && sizeof(FbBootInfo) == 56);
 
 // kWait on a specific child can copy its CPU ticks, including its waited-for descendants, to addr.
 inline constexpr uint32_t kWaitNoHang = 1u;

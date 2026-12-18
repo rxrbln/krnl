@@ -45,7 +45,6 @@ void drop_key(uint32_t key);                            // the next command unde
 
 // Texture of tw x th with one level, whose w x h image is texels with stride texels per row; 0 without memory
 uint32_t image_tex(abi::PipeFmt fmt, uint32_t w, uint32_t h, const uint32_t* texels, uint32_t stride, uint32_t tw, uint32_t th);
-void gem_close(uint32_t h);
 
 bool stream_reserve(uint32_t bytes);                  // room for the next stream_put calls
 uint32_t stream_put(const void* data, uint32_t n);    // offset in stream_handle()

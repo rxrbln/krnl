@@ -6766,7 +6766,8 @@ bool dev_va_overlaps(hal::AspaceId aspace, hal::VirtAddr va, uint64_t bytes, hal
 }
 
 // Map [pa, pa + bytes) into t's device VA; reuses an identical existing mapping of the same aspace.
-int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, hal::VirtAddr* out_va) {
+int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, hal::VirtAddr* out_va,
+                      hal::VirtAddr required_va = 0) {
     const uint32_t page_sz = g_boot->page_size;
     if (bytes == 0 || (pa & (page_sz - 1u)) != 0 || (bytes & (page_sz - 1u)) != 0) return abi::kErrInval;
     // Syscalls serialize on g_kern_lock; g_dev_map_lock only guards against dev_maps_forget() of other aspaces.
@@ -6781,6 +6782,7 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
                 continue;
             }
             if (m.pa == pa && m.attr == attr && m.bytes >= bytes) {
+                if (required_va && required_va != m.va) return abi::kErrNoMem;
                 *out_va = m.va;
                 return abi::kErrOk;
             }
@@ -6792,11 +6794,12 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
                                          : user_mmap_limit();
     if (bytes > static_cast<uint64_t>(end - base)) return abi::kErrNoMem;
     // 2 MiB alignment for large apertures keeps page-table usage dense.
-    const hal::VirtAddr align = (bytes >= 0x200000u) ? 0x200000u : page_sz;
+    const hal::VirtAddr align = !required_va && bytes >= 0x200000u ? 0x200000u : page_sz;
     const size_t pages = static_cast<size_t>(bytes / page_sz);
-    hal::VirtAddr va = base;
+    hal::VirtAddr va = required_va ? required_va : base;
     for (;;) {
         va = (va + align - 1u) & ~(align - 1u);
+        if (required_va && va != required_va) return abi::kErrNoMem;
         if (va < base || va > end || static_cast<uint64_t>(end - va) < bytes) return abi::kErrNoMem;
         hal::VirtAddr next = 0;
         if (dev_va_overlaps(t->aspace, va, bytes, &next)) {
@@ -7359,9 +7362,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if ((t->caps & kCapConsole) == 0) {
             return abi::kErrPerm;
         }
-        if (sqe.len < sizeof(abi::FbBootInfo)) {
-            return abi::kErrInval;
-        }
+        // Return only complete fields understood by the requesting driver.
+        constexpr size_t prefix = offsetof(abi::FbBootInfo, fb_dma);
+        constexpr size_t with_dma = offsetof(abi::FbBootInfo, scanout_dma);
+        if (sqe.len < prefix) return abi::kErrInval;
         abi::FbBootInfo info{};
         if (g_boot->fb_phys != 0 && g_boot->fb_width > 0 && g_boot->fb_height > 0 &&
             g_boot->fb_pitch >= g_boot->fb_width * 4u) {
@@ -7391,8 +7395,23 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             info.bpp = g_boot->fb_bpp ? g_boot->fb_bpp : 32u;
             info.mapped_bytes = mapped;
             info.present = 1;
+            if (eff_h == g_boot->fb_height) info.fb_dma = g_boot->fb_dma;
+            // The scanout allocator uses offsets from fb_va. The spare
+            // frames are physically separate and optional. If the next
+            // range is occupied, leave the boot framebuffer alone.
+            const uint64_t span = g_boot->fb_spare_bytes;
+            if (info.fb_dma && !sub && g_boot->fb_spares && sqe.len >= sizeof(info) && mapped == bytes &&
+                span >= bytes && !(span & (page_sz - 1u))) {
+                hal::VirtAddr spare_va = 0;
+                if (dev_map_alloc(t, g_boot->fb_spares, span * 2, hal::kMapDevice | hal::kMapWriteCombine,
+                                  &spare_va, fb_va + bytes) == abi::kErrOk) {
+                    info.scanout_dma = g_boot->fb_spares;
+                    info.scanout_span = span;
+                }
+            }
         }
-        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+        const size_t len = sqe.len >= sizeof(info) ? sizeof(info) : sqe.len >= with_dma ? with_dma : prefix;
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, len)) {
             return abi::kErrPerm;
         }
         if (info.present && g_hal->console_release_screen) {

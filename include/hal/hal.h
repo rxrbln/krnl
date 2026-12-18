@@ -139,6 +139,9 @@ struct BootInfo {
     const char* arch_name;
     const char* platform_name;
     PhysAddr fb_phys = 0;      // Boot/firmware-initialized linear framebuffer PA (or 0)
+    uint64_t fb_dma = 0;       // Bus address for the platform GPU, 0 unless reserved and DMA-safe
+    PhysAddr fb_spares = 0;    // Two reserved page-rounded frames with identity DMA addressing
+    uint32_t fb_spare_bytes = 0; // Per frame, including any padding the GPU needs
     uint32_t fb_width = 0;
     uint32_t fb_height = 0;
     uint32_t fb_pitch = 0;     // Bytes per scanline

@@ -4,7 +4,7 @@
 #include "drivers/amd-rdna/rdna_vertex.h"
 #include "drivers/amd-rdna/rdna_draw.h"
 #include "drivers/amd-rdna/rdna_graphics_cg.h"
-#include "core/util/sw_pipe.h"
+#include "drivers/common/raster.h"
 #include "core/util/sw_fmt.h"
 #include "drivers/amd-rdna/rdna_depth.h"
 #include "drivers/common/wc_read.h"
@@ -15,6 +15,8 @@ namespace fb::rdna {
 namespace {
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
+using raster32::at;
+using raster32::valid_surface;
 using Result = FbDev::RasterResult;
 using Vertex = gpu::sw::RasterVertex;
 using Format = abi::PipeFmt;
@@ -83,13 +85,6 @@ void readback(const Device& d, void* dst, const uint8_t* src, uint32_t bytes) {
     __builtin_memcpy(dst, src, bytes);
 }
 
-bool valid_surface(const P::Surface& s) {
-    const uint64_t row = 4ull * s.width;
-    return s.width && s.height && s.width <= 16384 && s.height <= 16384 && s.pitch >= row &&
-           s.mem.vram && s.mem.vram <= UINTPTR_MAX && s.mem.size <= UINTPTR_MAX - s.mem.vram &&
-           (s.height - 1ull) * s.pitch + row <= s.mem.size && s.layers == 1 && !s.tiling && !s.driver_zs;
-}
-
 Result clear(FbDev* self, const P::State& st, const P::Clear& op) {
     auto& d = *reinterpret_cast<Device*>(self);
     if (!d.queue.ready || !self->hw_fill_area || P::target_samples(st) != 1 || st.scissor_en)
@@ -124,10 +119,6 @@ Result clear(FbDev* self, const P::State& st, const P::Clear& op) {
     }
     ++d.clears;
     return Result::kSubmitted;
-}
-
-uint8_t* at(const P::Surface& s, uint32_t x, uint32_t y) {
-    return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(s.mem.vram + uint64_t{y} * s.pitch + 4u * x));
 }
 
 bool stage_texture(Frame& f, const P::TexBinding& b) {
@@ -198,31 +189,6 @@ struct Depth {
         if (!store) __builtin_memcpy(tiled, words.data(), layout.bytes);
     }
 };
-
-// Restrict staging to a conservative screen-space bounding box. Moving the
-// origin by whole pixels preserves the sample locations and edge equations.
-bool bounds(gpu::sw::RasterBatch& batch, P::Rect& box) {
-    if (batch.vertices.empty()) return false;
-    namespace fm = gpu::fmath;
-    const auto& r = batch.clip;
-    float x0 = r.x + r.w, y0 = r.y + r.h, x1 = r.x, y1 = r.y;
-    for (const auto& v : batch.vertices) {
-        x0 = fm::min(x0, v.x), y0 = fm::min(y0, v.y);
-        x1 = fm::max(x1, v.x), y1 = fm::max(y1, v.y);
-    }
-    x0 = fm::max(r.x, fm::floor(x0)), y0 = fm::max(r.y, fm::floor(y0));
-    x1 = fm::min(r.x + r.w, fm::ceil(x1)), y1 = fm::min(r.y + r.h, fm::ceil(y1));
-    if (!(x0 < x1 && y0 < y1)) return false;
-    box = {uint32_t(x0), uint32_t(y0), uint32_t(x1 - x0), uint32_t(y1 - y0)};
-    // PA_SU_VTX_CNTL uses a signed window coordinate with 8 subpixel bits.
-    for (auto& v : batch.vertices) {
-        v.x -= x0;
-        v.y -= y0;
-        if (!(v.x >= -32768 && v.x < 32768 && v.y >= -32768 && v.y < 32768) ||
-            !(v.inv_w > 0) || !fm::isfinite(v.inv_w)) return false;
-    }
-    return true;
-}
 
 // A resident index buffer is consumed directly with hardware bounds on
 // every attribute. For staged data, validate and rebase the referenced
@@ -460,7 +426,8 @@ Result raster(FbDev* self, const P::State& st, const P::Draw& draw) {
     // The staged path reuses the whole private arena, including the Z tiles.
     if (!depth_resolve(d)) return Result::kFailed;
     P::Rect box;
-    if (!bounds(batch, box)) return Result::kDeclined;
+    // PA_SU_VTX_CNTL uses a signed window coordinate with 8 subpixel bits.
+    if (!raster32::bounds(batch, box, 32768)) return Result::kDeclined;
     auto& s = f.state;
     s.width = s.x1 = box.w, s.height = s.y1 = box.h;
     s.pitch = (box.w * 4 + 255u) & ~255u;

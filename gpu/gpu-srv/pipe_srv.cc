@@ -14,7 +14,7 @@ namespace gpusrv {
 uint64_t g_pipe_hw_draws = 0, g_pipe_sw_draws = 0, g_pipe_hw_dispatches = 0, g_pipe_sw_dispatches = 0;
 static uint64_t g_bo_gen = 1;
 
-void pipe_bo_destroyed() { ++g_bo_gen; }
+void pipe_bo_invalidated() { ++g_bo_gen; }
 
 namespace {
 bool g_wire_noticed = false;
@@ -442,7 +442,7 @@ uint32_t layer_range(uint32_t& layer, uint32_t slices) {
 bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uint32_t level, uint32_t layer,
              pipe::Surface& s, PipeFmt view = PipeFmt::kNone, bool attachment = false) {
     BoView v;
-    if (!bo_view(const_cast<fb::FbDev*>(dev), handle, file, v, depth && attachment)) return false;
+    if (!bo_view(const_cast<fb::FbDev*>(dev), handle, file, v, attachment ? BoUse::kRasterAttachment : BoUse::kGeneral)) return false;
     s = {};
     if (v.tex.fmt != PipeFmt::kNone) {
         const pipe::Texture& t = v.tex;
@@ -757,16 +757,17 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
 // Re-resolves every bound handle; objects may have been closed since binding.
 int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool indexed, bool force_sw) {
     pipe::State& st = pc.st;
+    const bool batch = draw && dev->pipe_raster_flush && !hw_mode(dev);
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         st.color[i] = {};
         if (pc.color_h[i] != kPipeNone &&
             !surface(dev, file, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i],
-                     pc.color_fmt[i]))
+                     pc.color_fmt[i], batch || (!hw_mode(dev) && dev->pipe_raster_present)))
             return abi::kErrInval;
     }
     st.zs = {};
     if (pc.zs_h != kPipeNone && !surface(dev, file, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs, PipeFmt::kNone,
-                                          !hw_mode(dev) && dev->pipe_raster && dev->pipe_raster_clear))
+                                          batch || (!hw_mode(dev) && dev->pipe_raster && dev->pipe_raster_clear)))
         return abi::kErrInval;
     st.stencil = {};
     if (pc.stencil_h != kPipeNone) {
@@ -798,17 +799,19 @@ int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw,
         st.vb[i] = {};
         if (b.handle == kPipeNone || !(vb_used >> i & 1u)) continue;
         BoView v;
-        if (!bo_view(dev, b.handle, file, v) || b.offset > v.size ||
+        if (!bo_view(dev, b.handle, file, v, BoUse::kGeometry) || b.offset > v.size ||
             !bo_mem(dev, v, b.offset, v.size - b.offset, st.vb[i].mem, true))
             return abi::kErrInval;
+        st.vb[i].version = v.geometry_version;
         st.vb[i].stride = b.stride, st.vb[i].divisor = b.divisor;
     }
     st.ib = {};
     if (indexed) {
         BoView v;
-        if (!bo_view(dev, pc.ib.handle, file, v) || pc.ib.offset > v.size ||
+        if (!bo_view(dev, pc.ib.handle, file, v, BoUse::kGeometry) || pc.ib.offset > v.size ||
             !bo_mem(dev, v, pc.ib.offset, v.size - pc.ib.offset, st.ib.mem, true))
             return abi::kErrInval;
+        st.ib.version = v.geometry_version;
         st.ib.index_bytes = pc.ib.bytes, st.ib.restart = pc.ib.restart != 0, st.ib.restart_index = pc.ib.restart_index;
     }
     st.edge = {};
@@ -869,6 +872,8 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool ind
         return 0;
     }
     pc.resolved_draw = false;
+    // A storage binding can alias and invalidate vertex data during resolution.
+    const uint64_t before = g_bo_gen;
     const int32_t r = resolve_uncached(dev, pc, file, draw, indexed, force_sw);
     if (r == 0 && draw) {
         pc.resolved_draw = true;
@@ -876,7 +881,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool ind
         pc.resolved_force_sw = force_sw;
         pc.resolved_hw = hw_mode(dev);
         pc.resolved_samples_q = sq;
-        pc.resolved_bo_gen = g_bo_gen;
+        pc.resolved_bo_gen = before;
     }
     return r;
 }
@@ -1518,6 +1523,19 @@ struct HostStencil {
     }
 };
 
+// Attachment bindings alone do not require a linear copy. A software
+// operation consuming them must see all preceding hardware writes.
+bool resolve_host_targets(fb::FbDev* dev, const pipe::State& st) {
+    if (!dev->pipe_resolve_host) return true;
+    if (dev->pipe_raster_present) {
+        for (uint32_t i = 0; i < st.ncolor; ++i) {
+            const auto& c = st.color[i];
+            if (c.valid() && !dev->pipe_resolve_host(dev, c.mem.vram, c.mem.size)) return false;
+        }
+    }
+    return !st.zs.valid() || dev->pipe_resolve_host(dev, st.zs.mem.vram, st.zs.mem.size);
+}
+
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& d, uint32_t& budget) {
     if (d.prim > abi::PipePrim::kPatches || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
@@ -1585,8 +1603,8 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
         if (result == fb::FbDev::RasterResult::kSubmitted) return ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
-    if (dev->pipe_resolve_host && pc.st.zs.valid() &&
-        !dev->pipe_resolve_host(dev, pc.st.zs.mem.vram, pc.st.zs.mem.size)) return abi::kErrInval;
+    if (dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
+    if (!resolve_host_targets(dev, pc.st)) return abi::kErrInval;
     HostStencil stencil(dev, pc.st);
     ++g_pipe_sw_draws;
     if (!g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
@@ -1611,8 +1629,7 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, const pipe::Clear& c) {
         if (result == fb::FbDev::RasterResult::kSubmitted) return 0;
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpClear), abi::kErrInval;
     }
-    if (dev->pipe_resolve_host && st.zs.valid() &&
-        !dev->pipe_resolve_host(dev, st.zs.mem.vram, st.zs.mem.size)) return abi::kErrInval;
+    if (!resolve_host_targets(dev, st)) return abi::kErrInval;
     if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
     if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
         return hw_mode(dev) ? refused(dev, kOpClear, dev->pipe_clear) : abi::kErrNotImpl;
