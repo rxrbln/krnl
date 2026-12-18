@@ -324,7 +324,7 @@ struct PixelIo final : FragmentIo {
                 const uint32_t first = color[t];
                 enc.v2(isa::PackF16, first, isa::v(first), first + 1);
                 enc.v2(isa::PackF16, first + 1, isa::v(first + 2), first + 3);
-                enc.word(0xf800040fu | t << 4 | (t == last ? 0x1800u : 0));
+                enc.word(0xf800040fu | t << 4 | (t == last ? 0x1800u : 0)); // EXP with COMPR
                 enc.word(first | (first + 1) << 8);
             } else {
                 out.col_format |= 9u << (4 * t); // SPI_SHADER_32_ABGR

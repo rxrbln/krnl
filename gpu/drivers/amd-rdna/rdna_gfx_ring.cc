@@ -344,6 +344,27 @@ bool gfx_ring_wait(Device& d, GfxRing& r, uint32_t seq) {
     return r.ready && wait_seq(d, r, seq);
 }
 
+void GfxRing::track(uint64_t start, uint64_t size) {
+    if (!size || untracked) return;
+    const uint64_t end = start + size;
+    for (uint32_t i = 0; i < busy_count; ++i) {
+        auto& range = busy[i];
+        if (start > range.end || end < range.begin) continue;
+        if (start < range.begin) range.begin = start;
+        if (end > range.end) range.end = end;
+        return;
+    }
+    if (busy_count == sizeof busy / sizeof busy[0]) untracked = true;
+    else busy[busy_count++] = {start, end};
+}
+
+bool GfxRing::overlaps(uint64_t start, uint64_t size) const {
+    if (untracked) return true;
+    for (uint32_t i = 0; i < busy_count; ++i)
+        if (start < busy[i].end && busy[i].begin < start + size) return true;
+    return false;
+}
+
 void gfx_ring_flush(Device& d, GfxRing& r) {
     if (!r.pending_end) return;
     Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end};
@@ -355,8 +376,10 @@ void gfx_ring_flush(Device& d, GfxRing& r) {
 bool gfx_ring_wait_idle(Device& d, GfxRing& r) {
     gfx_ring_flush(d, r);
     if (!r.ready) return false;
-    if (r.done_wptr == r.wptr) return true;
-    return gfx_ring_wait(d, r, r.fence_seq);
+    if (r.done_wptr != r.wptr && !gfx_ring_wait(d, r, r.fence_seq)) return false;
+    r.busy_count = 0;
+    r.untracked = false;
+    return true;
 }
 
 bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
@@ -393,6 +416,7 @@ bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t 
         r.pending_end = s.pos;
         ++r.batched_draws;
     } else {
+        r.untracked = true;
         emit_fence_async(d, r, s);
     }
     return true;

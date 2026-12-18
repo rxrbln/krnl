@@ -132,6 +132,24 @@ void test(const Gen& g) {
         for (unsigned j = 1; j < count; ++j) commands[j] = i * 256 + j;
         assert(gfx_ring_submit(d, r, commands, count) && r.wptr == consumed);
     }
+    if (g.isa == Isa::kGfx103) {
+        DrawBatch batch{100, 200, 256, 64, 64, 1};
+        count = 6;
+        commands[0] = commands[4] = 0xc0001000;
+        commands[2] = 0xc0001200; // Second draw's CLEAR_STATE
+        commands[1] = commands[3] = commands[5] = 0;
+        assert(gfx_ring_submit_async(d, r, commands, 2, true, &batch));
+        r.track(100, 64);
+        r.track(164, 16);
+        assert(!r.overlaps(0, 100) && !r.overlaps(180, 1));
+        assert(r.overlaps(99, 2) && r.overlaps(179, 1));
+        assert(gfx_ring_submit_async(d, r, commands + 4, 2, true, &batch));
+        assert(r.pending_end && r.wptr == consumed);
+        for (unsigned i = 0; i < 128; ++i) r.track(256 + 2 * i, 1);
+        assert(r.overlaps(0, 1)); // Table full, wait even for unrelated writes.
+        assert(gfx_ring_wait_idle(d, r) && r.wptr == consumed);
+        assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 1);
+    }
     consumed = r.wptr = (1ull << 32) - 256;
     count = 2;
     commands[0] = 0xc0001000;

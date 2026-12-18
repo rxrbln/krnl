@@ -125,6 +125,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" draws=", d.hw_draws);
     hex(" batches=", d.gfx.draw_batches);
     hex(" batched=", d.gfx.batched_draws);
+    hex(" uploads=", d.gfx.uploads);
+    hex(" upload_waits=", d.gfx.upload_waits);
     hex(" draw_clears=", d.hw_clears);
     hex(" draw_noop=", d.hw_noop);
     hex(" code_gen=", d.code_gen);

@@ -350,6 +350,8 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             if (c.width > 16384 || c.height > 16384 || total_bytes > c.mem.size) return "target extent";
         }
         const auto& b = st.blend[i];
+        // On Navi 23, a 32-bit ABGR export corrupts blending into adjacent pixels
+        // on a linear RGBA8 target. Use a packed FP16 export for this case.
         if (d.isa == Isa::kGfx103 && b.enable && !b.logic && !P::fmt_is_integer(c.fmt)) {
             if (st.ncolor != 1 || f->cb != 10 || f->number != 0 || b.dual_source()) return "GFX10.3 color blending";
             pl.fp16_targets |= 1u << i;
@@ -793,6 +795,35 @@ bool stencil_load_1x(Device& d, const P::Surface& zs, uint32_t tiled_offset) {
 
 void overlap_resolve(Device& d, uint64_t off, uint64_t size) {
     if (size && depth_overlaps(d, static_cast<uintptr_t>(host_address(d, off)), size)) (void)depth_resolve(d);
+}
+
+// A streamed upload can proceed while earlier draws use disjoint bytes.
+// For indexed draws the client-provided index bounds are only hints.
+void track_draw(GfxRing& ring, const P::State& st, const P::Draw& draw) {
+    auto track = [&](const P::Mem& m) { ring.track(m.vram, m.size); };
+    track(st.color[0].mem);
+    if (st.zs.valid()) track(st.zs.mem);
+    for (uint32_t stage = 0; stage < 2; ++stage) {
+        const auto& ir = *(stage ? st.fs_ir : st.vs_ir);
+        for (const auto& smp : ir.samplers) track(st.tex[stage][smp.unit].tex.mem);
+        for (const auto& u : ir.cbufs) track(st.cb[stage][u.binding].mem);
+    }
+    if (draw.indexed) {
+        const uint64_t bytes = st.ib.index_bytes;
+        ring.track(st.ib.mem.vram + bytes * draw.first, bytes * draw.count);
+    }
+    for (uint32_t a = 0; a < st.nattrib; ++a) {
+        const auto& attr = st.attrib[a];
+        const auto& vb = st.vb[attr.slot];
+        if (draw.indexed || vb.divisor) {
+            track(vb.mem);
+            continue;
+        }
+        const uint64_t first = uint64_t{draw.first} * vb.stride + attr.offset;
+        if (first >= vb.mem.size) continue;
+        const uint64_t size = uint64_t{draw.count - 1} * vb.stride + P::fmt_info(attr.fmt).bytes;
+        ring.track(vb.mem.vram + first, size < vb.mem.size - first ? size : vb.mem.size - first);
+    }
 }
 
 bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
@@ -1292,6 +1323,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (s.depth_write) d.z_dirty = true;
         if (s.stencil_en && (st.ds.front.writemask || st.ds.back.writemask)) d.s_dirty = true;
     }
+    if (compatible) track_draw(d.gfx, st, draw);
     ++d.hw_draws;
     return true;
 }
@@ -2151,7 +2183,12 @@ void attach_pipe3d(Device& d) {
         b.pipe_write = [](FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
             auto& dev = *reinterpret_cast<Device*>(self);
             if (dst > self->vram_bytes || bytes > self->vram_bytes - dst) return false;
-            if (!gfx_ring_wait_idle(dev, dev.gfx)) return false;
+            if (!dev.gfx.ready) return false;
+            ++dev.gfx.uploads;
+            if (dev.gfx.overlaps(dst, bytes)) {
+                ++dev.gfx.upload_waits;
+                if (!gfx_ring_wait_idle(dev, dev.gfx)) return false;
+            }
             const uintptr_t addr = host_address(dev, dst);
             if (depth_overlaps(dev, addr, bytes) && !depth_resolve(dev)) return false;
             __builtin_memcpy(reinterpret_cast<void*>(addr), data, bytes);

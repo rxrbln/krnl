@@ -15,6 +15,15 @@ struct DrawBatch {
 };
 
 struct GfxRing {
+    // VRAM byte ranges referenced since the last idle wait, including the
+    // unpublished tail. Untracked packets or a full table force a wait.
+    struct Range { uint64_t begin, end; };
+    Range busy[128];
+    uint32_t busy_count = 0, uploads = 0, upload_waits = 0;
+    bool untracked = false;
+    void track(uint64_t start, uint64_t size);
+    bool overlaps(uint64_t start, uint64_t size) const;
+
     DrawBatch batch{};
     uint64_t pending_end = 0;
     uint32_t draw_batches = 0, batched_draws = 0;
