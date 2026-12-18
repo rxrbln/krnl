@@ -368,6 +368,50 @@ extern "C" int main(int argc, char** argv) {
     }
 
     // =========================================================================
+    // Indexed client arrays start at the minimum used vertex. Exercise
+    // both index widths, then ensure the following draw resets the offset.
+    set_ortho_2d();
+    reset_state();
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    {
+        static const float pos[] = {20, 20, 80, 20, 20, 80,
+                                    100, 20, 160, 20, 100, 80,
+                                    180, 20, 240, 20, 180, 80};
+        static const uint16_t mid[] = {3, 4, 5}, first[] = {0, 1, 2};
+        static const uint32_t last[] = {6, 7, 8};
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glVertexPointer(2, GL_FLOAT, 0, pos);
+        glColor3f(1, 0, 0);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, mid);
+        glColor3f(0, 1, 0);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, last);
+        glColor3f(0, 0, 1);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, first);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        probe_patch("indexed_offset_u16", 110, 30, 255, 0, 0);
+        probe_patch("indexed_offset_u32", 190, 30, 0, 255, 0);
+        probe_patch("indexed_offset_reset", 30, 30, 0, 0, 255);
+    }
+    // Write near depth, clear only a non-aligned subrectangle and then
+    // draw farther away. Only the cleared pixels should pass GL_LESS.
+    glEnable(GL_DEPTH_TEST);
+    glColor3f(1, 0, 0);
+    draw_quad(260, 20, 400, 140, 0.5f);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(283, 43, 79, 61);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glColor3f(0, 1, 0);
+    draw_quad(260, 20, 400, 140, 0.0f);
+    probe_patch("depth_clear_min", 283, 43, 0, 255, 0);
+    probe_patch("depth_clear_max", 358, 102, 0, 255, 0);
+    probe_patch("depth_keep_left", 279, 50, 255, 0, 0);
+    probe_patch("depth_keep_right", 362, 50, 255, 0, 0);
+    probe_patch("depth_keep_bottom", 290, 41, 255, 0, 0);
+    probe_patch("depth_keep_top", 290, 104, 255, 0, 0);
+
+    // =========================================================================
     // PASS 1: 2D / Core / Texture / Multitexture / Blend / Alpha / Fog / GLSL
     // =========================================================================
     set_ortho_2d();

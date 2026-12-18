@@ -1341,6 +1341,38 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     return true;
 }
 
+// The clear shader consumes window-space vertices. The scissor and the
+// rectangle both use the clipped bounds so a partial depth clear touches
+// only the selected pixels of the resident tiles.
+bool clear_quad(Device& d, DrawState& s, uint32_t samples, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh,
+                float zv, const float rgba[4]) {
+    Frame f{d, (depth_reserve(d) + 65535u) & ~65535u};
+    uint64_t v_mc = 0;
+    uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+    if (!vp || !vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+    const float fx0 = static_cast<float>(x0), fy0 = static_cast<float>(y0);
+    const float fx1 = static_cast<float>(x0 + rw), fy1 = static_cast<float>(y0 + rh);
+    const float verts[6][8] = {
+        {fx0, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+        {fx1, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+        {fx1, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+        {fx0, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+        {fx1, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+        {fx0, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+    };
+    __builtin_memcpy(vp, verts, sizeof verts);
+    s.isa = d.isa, s.attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0;
+    s.vs = d.solid_vs_mc, s.ps = d.solid_ps_mc;
+    s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+    s.vs_user_count = 4, s.vs_vgprs = 16;
+    s.x0 = x0, s.y0 = y0, s.x1 = x0 + rw, s.y1 = y0 + rh;
+    s.samples = static_cast<uint8_t>(samples);
+    s.msaa_en = samples > 1, s.sample_mask = ~0u;
+    uint32_t cmd[kDrawMaxDw];
+    const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+    return n && gfx_ring_submit_async(d, d.gfx, cmd, n);
+}
+
 // Colour by the compute fill, depth in the resident tiles when that is all.
 bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t samples) {
     const bool all = op.mask & abi::kPipeClearNoMasks;
@@ -1362,33 +1394,6 @@ bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t
         if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) ||
             !upload(d, d.solid.ps, d.solid_ps_mc, d.solid_ps_gen)) return false;
     }
-    auto submit_quad = [&](DrawState& s, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh, float zv, const float rgba[4]) {
-        Frame f{d, (depth_reserve(d) + 65535u) & ~65535u};
-        uint64_t v_mc = 0;
-        uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
-        if (!vp || !vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
-        const float fx0 = static_cast<float>(x0), fy0 = static_cast<float>(y0);
-        const float fx1 = static_cast<float>(x0 + rw), fy1 = static_cast<float>(y0 + rh);
-        const float verts[6][8] = {
-            {fx0, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-            {fx1, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-            {fx1, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-            {fx0, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-            {fx1, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-            {fx0, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-        };
-        __builtin_memcpy(vp, verts, sizeof verts);
-        s.isa = d.isa, s.attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0;
-        s.vs = d.solid_vs_mc, s.ps = d.solid_ps_mc;
-        s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
-        s.vs_user_count = 4, s.vs_vgprs = 16;
-        s.x0 = x0, s.y0 = y0, s.x1 = x0 + rw, s.y1 = y0 + rh;
-        s.samples = static_cast<uint8_t>(samples);
-        s.msaa_en = true, s.sample_mask = ~0u;
-        uint32_t cmd[kDrawMaxDw];
-        const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
-        return n && gfx_ring_submit_async(d, d.gfx, cmd, n);
-    };
     if (op.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const auto& c = st.color[i];
@@ -1412,7 +1417,7 @@ bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t
             } else {
                 for (uint32_t k = 0; k < 4; ++k) rgba[k] = op.color[k];
             }
-            if (!submit_quad(s, x0, y0, rw, rh, 0.0f, rgba)) return false;
+            if (!clear_quad(d, s, samples, x0, y0, rw, rh, 0.0f, rgba)) return false;
         }
     }
     const auto& z = st.zs;
@@ -1441,7 +1446,7 @@ bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t
                 s.st_back = s.st_front;
             }
             const float rgba[4]{};
-            if (!submit_quad(s, x0, y0, rw, rh, gpu::fmath::clamp(op.depth, 0.f, 1.f), rgba)) return false;
+            if (!clear_quad(d, s, samples, x0, y0, rw, rh, gpu::fmath::clamp(op.depth, 0.f, 1.f), rgba)) return false;
         }
     }
     d.invalidate();
@@ -1470,7 +1475,10 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     const bool zok = z.fmt == F::kZ16Unorm || z.fmt == F::kZ24UnormS8Uint || z.fmt == F::kZ32Float ||
                      (z.fmt == F::kZ32FloatS8X24Uint && !stencil);
     const bool zscissored = st.scissor_en && (st.scissor.x || st.scissor.y || st.scissor.w < z.width || st.scissor.h < z.height);
-    if ((depth || stencil) && (zscissored || !zok ||
+    uint32_t zx, zy, zw, zh;
+    rect(z.width, z.height, zx, zy, zw, zh);
+    const bool partial_z = zscissored && depth && zw && zh;
+    if ((depth || stencil) && zw && zh && ((zscissored && (stencil || d.isa != Isa::kGfx103)) || !zok ||
                                z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem) ||
                                (z.fmt == F::kZ16Unorm && (z.width & 1u)))) {
         self->pipe_reason = zscissored ? "scissored clear" : "depth clear";
@@ -1478,7 +1486,14 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     }
     uint8_t pixel[16];
     bool quad_color[P::kMaxTargets]{};
-    bool need_quad = false;
+    DepthLayout layout;
+    if (partial_z && (!d.gfx.ready || d.solid.vs.empty() || d.solid.ps.empty() ||
+                      !layout.init(d.isa, d.read(d.regs.gb_addr_config), z.width, z.height) ||
+                      layout.bytes > d.render_bytes / 2)) {
+        self->pipe_reason = "scissored depth layout";
+        return false;
+    }
+    bool need_quad = partial_z;
     if (op.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const auto& c = st.color[i];
@@ -1525,38 +1540,17 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
             if (quad_color[i]) {
                 const FormatInfo* fi = nullptr;
                 target_format(c.fmt, fi);
-                Frame f{d, (depth_reserve(d) + 65535u) & ~65535u};
-                DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
-                uint64_t v_mc = 0;
-                uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
-                if (!vp || !vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+                DrawState s{};
                 float rgba[4];
                 if (P::fmt_is_integer(c.fmt)) {
                     for (uint32_t k = 0; k < 4; ++k) rgba[k] = __builtin_bit_cast(float, op.color_bits[k]);
                 } else {
                     for (uint32_t k = 0; k < 4; ++k) rgba[k] = op.color[k];
                 }
-                const float fx0 = static_cast<float>(x0), fy0 = static_cast<float>(y0);
-                const float fx1 = static_cast<float>(x0 + rw), fy1 = static_cast<float>(y0 + rh);
-                const float verts[6][8] = {
-                    {fx0, fy0, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-                    {fx1, fy0, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-                    {fx1, fy1, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-                    {fx0, fy0, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-                    {fx1, fy1, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-                    {fx0, fy1, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
-                };
-                __builtin_memcpy(vp, verts, sizeof verts);
                 s.width = c.width, s.height = c.height, s.ntargets = 1, s.shader_mask = 15;
                 s.targets[0] = {vram_mc(d, c.mem.vram), c.pitch, 0, fi->cb, fi->number, fi->swap,
                                 P::fmt_info(c.fmt).bytes, mask, 0};
-                s.vs = d.solid_vs_mc, s.ps = d.solid_ps_mc;
-                s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
-                s.vs_user_count = 4, s.vs_vgprs = 16;
-                s.x0 = x0, s.y0 = y0, s.x1 = x0 + rw, s.y1 = y0 + rh;
-                uint32_t cmd[kDrawMaxDw];
-                const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
-                if (!n || !gfx_ring_submit_async(d, d.gfx, cmd, n)) return false;
+                if (!clear_quad(d, s, 1, x0, y0, rw, rh, 0.0f, rgba)) return false;
                 continue;
             }
             const uint32_t bytes = P::fmt_info(c.fmt).bytes;
@@ -1565,10 +1559,23 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
             if (!self->hw_fill_area(self, Area{c.mem.vram, c.pitch, x0, y0}, rw, rh, bytes, value)) return false;
         }
     }
-    if (depth || stencil) {
+    if ((depth || stencil) && zw && zh) {
         const P::Surface zs = host_surface(d, z);
         const float v = gpu::fmath::clamp(op.depth, 0.f, 1.f);
-        if (z.fmt == F::kZ16Unorm) {
+        if (partial_z) {
+            // Preserve untouched depth and the separate stencil plane. Use
+            // the same UNORM quantisation as the full-surface clear below.
+            if (!depth_acquire(d, zs, layout)) return false;
+            float native = v;
+            if (z.fmt == F::kZ16Unorm) native = float(static_cast<uint32_t>(v * 65535.0f + 0.5f)) / 65535.0f;
+            if (z.fmt == F::kZ24UnormS8Uint) native = float(gpu::sw::unorm24(v)) / 16777215.f;
+            DrawState s{};
+            s.width = z.width, s.height = z.height, s.ntargets = 1, s.shader_mask = 0;
+            s.depth = d.mc + d.render, s.depth_write = true, s.depth_func = abi::PipeCompare::kAlways;
+            const float rgba[4]{};
+            if (!clear_quad(d, s, 1, zx, zy, zw, zh, native, rgba)) return false;
+            d.z_dirty = true;
+        } else if (z.fmt == F::kZ16Unorm) {
             const uint32_t q16 = static_cast<uint32_t>(v * 65535.0f + 0.5f);
             const float native = float(q16) / 65535.0f;
             if (depth && !depth_clear_tiles(d, zs, gpu::fmath::bits(native))) {
