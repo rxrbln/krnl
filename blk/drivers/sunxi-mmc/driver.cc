@@ -30,17 +30,24 @@ struct Sd : BlkDev {
 
 bool read_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, char* buf, size_t len) {
     auto* sd = static_cast<Sd*>(dev);
-    if (len > 512 || sector >= sd->sectors) return false;
+    if (!buf || !len || len > 512 || sector >= sd->sectors) return false;
     if (sd->host.read(sector, reinterpret_cast<uint8_t*>(buf), static_cast<uint32_t>(len))) return true;
     sd->error(ring);
+    // A timed-out transfer may still own the FIFO. Reset the controller and
+    // re-identify the card before retrying. Never replay a failed write.
+    if (!sd->host.blocks || !sd->host.init()) return false;
+    if (sd->host.read(sector, reinterpret_cast<uint8_t*>(buf), static_cast<uint32_t>(len))) return true;
+    sd->error(ring);
+    sd->host.blocks = 0;
     return false;
 }
 
 bool write_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, const char* buf, size_t len) {
     auto* sd = static_cast<Sd*>(dev);
-    if (len > 512 || sector >= sd->sectors) return false;
+    if (!buf || !len || len > 512 || sector >= sd->sectors) return false;
     if (sd->host.write(sector, reinterpret_cast<const uint8_t*>(buf), static_cast<uint32_t>(len))) return true;
     sd->error(ring);
+    sd->host.blocks = 0;
     return false;
 }
 

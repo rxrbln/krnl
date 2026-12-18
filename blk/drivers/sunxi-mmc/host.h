@@ -40,15 +40,21 @@ struct Host {
     Bus io{};
     uint64_t blocks = 0;
     uint32_t last_cmd = 0, status = 0;
-    uint32_t rca = 0;
+    uint32_t rca = 0, module_hz = 24000000;
+    uint32_t cid[4]{};
+    bool identified = false, switch_class = false;
     bool block_addressed = false, writable = false;
 
     template<class Done>
     bool wait(Done done) {
-        const uint64_t start = io.now_us();
+        // Drain a ready FIFO without entering the kernel between words.
+        uint64_t start = 0;
         for (uint32_t spin = 0; spin < 4000000; ++spin) {
             if (done()) return true;
-            if ((spin & 127u) == 127u && io.now_us() - start >= 250000u) return false;
+            if ((spin & 127u) != 127u) continue;
+            const uint64_t now = io.now_us();
+            if (spin == 127u) start = now;
+            else if (now - start >= 250000u) return false;
         }
         return false;
     }
@@ -74,6 +80,7 @@ struct Host {
     }
 
     bool init() {
+        const uint64_t previous = blocks;
         blocks = 0;
         writable = false;
         io.write(kControl, 7); // Reset bus, FIFO and DMA.
@@ -85,7 +92,8 @@ struct Host {
         io.write(kTiming, 1u << 31);
         io.write(kSample, 1u << 7);
         constexpr uint32_t enable = 1u << 16;
-        if (!clock(enable | 30u)) return false; // 24 MHz / (2 * 30) = 400 kHz
+        // A nonzero divider selects module_hz / (2 * divider).
+        if (!module_hz || module_hz > 50000000u || !clock(enable | ((module_hz + 799999u) / 800000u))) return false;
         io.sleep_ms(2);
         if (!command(0, 0, kSendClocks)) return false;
         const bool v2 = command(8, 0x1aau, kR1);
@@ -103,18 +111,45 @@ struct Host {
         }
         if (!(ocr & kReady) || !(ocr & voltage)) return false;
         block_addressed = v2 && (ocr & kHighCapacity);
-        if (!command(2, 0, kR2) || !command(3, 0, kR1)) return false;
+        if (!command(2, 0, kR2)) return false;
+        // Recovery must never redirect a pending request to replacement media.
+        const uint32_t id[] = {io.read(kResp0), io.read(kResp1), io.read(kResp2), io.read(kResp3)};
+        if (identified && __builtin_memcmp(cid, id, sizeof(cid))) return false;
+        if (!command(3, 0, kR1)) return false;
         const uint32_t r6 = io.read(kResp0);
         rca = r6 & 0xffff0000u;
         if (!rca || (r6 & 0xe000u) || !command(9, rca, kR2)) return false;
         const uint64_t count = sectors(io.read(kResp3), io.read(kResp2), io.read(kResp1), block_addressed);
+        switch_class = io.read(kResp2) & (1u << 30); // CCC class 10
         const bool protected_card = io.read(kResp0) & (3u << 12); // CSD permanent and temporary WP
-        if (!count || !command(7, rca, kR1) || !wait([&] { return !(io.read(kStatus) & kBusy); })) return false;
+        if (!count || (previous && previous != count) || !command(7, rca, kR1) || !wait([&] { return !(io.read(kStatus) & kBusy); })) return false;
         const bool locked = io.read(kResp0) & (1u << 25);
         if (!block_addressed && !command(16, 512, kR1)) return false;
-        if (!clock(0) || !clock(enable)) return false; // 24 MHz, no divider
+        if (!clock(0) || !clock(enable | (module_hz > 25000000u ? 1u : 0u))) return false;
+        __builtin_memcpy(cid, id, sizeof(cid));
+        identified = true;
         blocks = count;
         writable = !protected_card && !locked;
+        return true;
+    }
+
+    // Always drain the complete transfer. Only publish bytes after DATA_OVER,
+    // including the CRC check, with no stale words left in the FIFO.
+    bool receive(uint8_t* dst, uint32_t len, uint32_t total) {
+        if (!dst || !len || len > total || total > 512 || (total & 3)) return false;
+        uint8_t block[512];
+        uint32_t off = 0;
+        if (!wait([&] {
+            status = io.read(kInterrupt);
+            if (status & kErrors) return true;
+            if (off == total) return (status & kDataDone) != 0;
+            if (!(io.read(kStatus) & kEmpty)) {
+                abi::wr_le32(block + off, io.read(kFifo));
+                off += 4;
+            }
+            return false;
+        }) || (status & kErrors) || !(io.read(kStatus) & kEmpty)) return false;
+        __builtin_memcpy(dst, block, len);
         return true;
     }
 
@@ -123,23 +158,8 @@ struct Host {
         io.write(kBlock, 512);
         io.write(kCount, 512);
         const uint32_t arg = static_cast<uint32_t>(block_addressed ? sector : sector * 512);
-        if (!command(17, arg, kR1 | kData | kWaitData) || (io.read(kResp0) & 0xfdffe008u)) return false;
-        // Always drain the complete block, including on partial client reads.
-        uint32_t off = 0;
-        return wait([&] {
-            status = io.read(kInterrupt);
-            if (status & kErrors) return true;
-            if (off == 512) return (status & kDataDone) != 0;
-            if (io.read(kStatus) & kEmpty) return false;
-            const uint32_t word = io.read(kFifo);
-            if (off + 4 <= len) abi::wr_le32(dst + off, word);
-            else if (off < len) {
-                const uint32_t tail = abi::cpu_to_le32(word);
-                __builtin_memcpy(dst + off, &tail, len - off);
-            }
-            off += 4;
-            return false;
-        }) && !(status & kErrors);
+        return command(17, arg, kR1 | kData | kWaitData) && !(io.read(kResp0) & 0xffffe008u) &&
+               receive(dst, len, 512);
     }
 
     bool write(uint64_t sector, const uint8_t* src, uint32_t len) {
