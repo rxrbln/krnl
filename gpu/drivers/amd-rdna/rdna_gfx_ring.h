@@ -29,7 +29,7 @@ struct GfxRing {
     DrawBatch batch{};
     uint64_t pending_end = 0;
     bool pending_writes = false;
-    uint32_t write_batches = 0;
+    uint32_t write_batches = 0, joined_writes = 0;
     uint32_t draw_batches = 0, batched_draws = 0;
     uint64_t wptr = 0, done_wptr = 0;
     uint32_t offset = 0, rptr = 0, status = 0, fence_seq = 0;
@@ -46,8 +46,8 @@ bool gfx_ring_submit(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t c
 // All other submissions publish immediately, including any pending draws.
 bool gfx_ring_submit_async(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t count, bool clear_state = true,
                            const DrawBatch* batch = nullptr);
-// Consecutive WRITE_DATA packets share one release. A draw, an explicit
-// flush or a wait publishes them before the destination may be consumed.
+// Consecutive WRITE_DATA packets may share the following draw's release.
+// An explicit flush or a wait still publishes pending writes on their own.
 bool gfx_ring_write(Device& dev, GfxRing& ring, uint64_t off, const void* data, uint32_t bytes);
 void gfx_ring_flush(Device& dev, GfxRing& ring);
 bool gfx_ring_fence_passed(const Device& dev, const GfxRing& ring, uint32_t seq);

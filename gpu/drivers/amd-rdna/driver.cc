@@ -221,6 +221,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" upload_waits=", d.gfx.upload_waits);
     hex(" queued_writes=", d.gfx.queued_writes);
     hex(" write_batches=", d.gfx.write_batches);
+    if (d.isa == Isa::kGfx103) hex(" joined_writes=", d.gfx.joined_writes);
     hex(" ring_drains=", d.gfx.ring_drains);
     hex(" space_waits=", d.gfx.space_waits);
     hex(" space_wait_us=", static_cast<uint32_t>(d.gfx.space_wait_us));

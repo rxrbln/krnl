@@ -438,17 +438,18 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
     // including the extra alignment unit needed for a one-word NOP.
     const uint32_t need = count + kAlignDw + 32u;
     const uint32_t capacity = ring_dw(d.isa) - 1; // never let the producer lap the consumer
-    // WR_CONFIRM orders adjacent ME writes. Never append a draw to them:
-    // it needs the release and cache invalidation at a batch boundary.
+    // A pending upload run contains only ME writes, never an earlier draw.
+    // The reverse transition (draw to upload) still requires an EOP flush.
     const bool writes = data && d.isa == Isa::kGfx103;
-    const bool append = r.pending_writes ? writes : batch && *batch == r.batch;
+    const bool append = r.pending_writes ? (writes || batch) : batch && *batch == r.batch;
     if (r.pending_end && (!append || r.pending_end - r.done_wptr + need > capacity))
         gfx_ring_flush(d, r);
     if (r.wptr - r.done_wptr + need > capacity && !wait_space(d, r, r.wptr + need - capacity)) return false;
     Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end ? r.pending_end : r.wptr, ring_dw(d.isa) - 1};
-    if (!r.pending_end) {
+    const bool join = r.pending_writes && batch;
+    if (!r.pending_end || join) {
         // Wait for the previous submission's EOP CB/DB flush before starting the next one.
-        if (r.wptr != r.done_wptr) {
+        if (!join && r.wptr != r.done_wptr) {
             const uint64_t fence = d.mc + r.offset + fence_offset(d.isa);
             s(pm4_type3(0x3c, 6)); // WAIT_REG_MEM: ME, memory, EQUAL
             s(3u | (1u << 4));
@@ -459,14 +460,16 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
             s(4u);
         }
         s(pm4_type3(kPm4AcquireMem, 7));
-        s(0); s(~0u); s(0xffffff); s(0); s(0); s(10);
+        // Within the same submission, invalidate on ME after WR_CONFIRM.
+        // A PFP acquire could run ahead of the writes. Hold back PFP
+        // (including index fetch) until the ME acquire has completed.
+        s(join ? 1u << 31 : 0u); s(~0u); s(0xffffff); s(0); s(0); s(10);
         s(1u | (3u << 4) | (7u << 7) | (3u << 14)); // GLI, GLM, GLK, GLV, GL1, GL2
         s(pm4_type3(0x42, 1)); s(0); // PFP_SYNC_ME
     }
     if (clear_state) { s(pm4_type3(0x12, 1)); s(0); } // CLEAR_STATE
     if (data) {
-        // WRITE_DATA through the ME after the prior draw fence. Confirm the
-        // memory write before the release consumed by the next draw.
+        // Confirm each ME write before the next write, acquire or release.
         const uint64_t mc = d.mc + (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram) + off;
         s(pm4_type3(0x37, count - 1));
         s((5u << 8) | (1u << 20)); // memory, WR_CONFIRM
@@ -480,6 +483,11 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
         r.pending_writes = true;
         r.pending_end = s.pos;
     } else if (batch) {
+        if (join) {
+            ++r.write_batches;
+            ++r.joined_writes;
+            r.pending_writes = false;
+        }
         r.batch = *batch;
         r.pending_end = s.pos;
         ++r.batched_draws;

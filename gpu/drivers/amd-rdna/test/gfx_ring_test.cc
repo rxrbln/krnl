@@ -214,21 +214,23 @@ void test(const Gen& g) {
         count = 12;
         assert(gfx_ring_write(d, r, 4080, data, 8) && r.overlaps(4080, 8));
         assert(r.pending_writes && r.wptr == consumed);
-        // A draw publishes both writes first and waits on their single
-        // release, even when the consumer has made no progress yet.
+        // Consume the writes and draw under one release. Check that cache
+        // invalidation is on the ME and that index fetch waits for the ME.
         DrawBatch batch{100, 200, 256, 64, 64, 1};
         const uint32_t nop[] = {0xc0001000, 0};
         assert(gfx_ring_submit_async(d, r, nop, 2, true, &batch));
         assert(!r.pending_writes && r.write_batches == 1 && r.queued_writes == 2);
-        assert(r.wptr == consumed + 256 && r.pending_end > r.wptr);
-        single_step = true;
-        consume(d);
-        writing = false;
-        count = 2;
-        commands[0] = nop[0];
-        commands[1] = nop[1];
+        assert(r.wptr == consumed && r.pending_end > r.wptr && r.joined_writes == 1);
+        const uint32_t acquire_draw[] = {0xc0065800, 1u << 31, ~0u, 0xffffff, 0, 0, 10, 0xc3b1,
+                                         0xc0004200, 0, 0xc0001200, 0, nop[0], nop[1]};
+        for (uint32_t dw : acquire_draw) commands[count++] = dw;
         assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4095, 1));
-        single_step = false;
+        // A stand-alone flush still publishes writes without a draw.
+        count = 6;
+        assert(gfx_ring_write(d, r, 4088, data, 8));
+        assert(gfx_ring_wait_idle(d, r) && !r.pending_writes && r.write_batches == 2);
+        assert(r.joined_writes == 1 && r.draw_batches == 1);
+        writing = false;
         count = 6;
         commands[0] = commands[4] = 0xc0001000;
         commands[2] = 0xc0001200; // Second draw's CLEAR_STATE
