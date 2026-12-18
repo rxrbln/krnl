@@ -184,6 +184,43 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         if (!d.gc_on) return;
     }
     if (d.isa == Isa::kGfx103) {
+        SmuMetrics m{};
+        if (smu_metrics_navi23(d, m)) {
+            hex(" gfx_mhz=", m.gfx_mhz);
+            hex(" mem_mhz=", m.mem_mhz);
+            hex(" gfx_busy=", m.busy_pct);
+            hex(" socket_w=", m.socket_w);
+            hex(" edge_c=", m.edge_c);
+            hex(" hotspot_c=", m.hotspot_c);
+        } else if (d.smu.metrics && d.smu.response == 1) {
+            hex(" raw_gfx=", m.gfx_mhz);
+            hex(" raw_mem=", m.mem_mhz);
+            hex(" raw_busy=", m.busy_pct);
+            hex(" raw_w=", m.socket_w);
+        }
+        if (d.smu.boot_valid) {
+            hex(" boot_gfx_mhz=", d.smu.boot.gfx_mhz);
+            hex(" boot_mem_mhz=", d.smu.boot.mem_mhz);
+            hex(" board_w=", d.smu.board_w);
+            hex(" board_lo=", static_cast<uint32_t>(d.smu.board_features));
+            hex(" board_hi=", static_cast<uint32_t>(d.smu.board_features >> 32));
+            hex(" dpm_step=", d.smu.dpm_step);
+            hex(" ppt_id=", d.smu.boot.ppt_id);
+            hex(" atom_pp=", d.smu.boot.powerplay);
+            hex(" atom_dpm=", d.smu.boot.smc_dpm);
+        } else {
+            hex(" smuio_base=", d.ip.base(kHwSmuio, 0));
+            hex(" smuio_ver=", d.ip.version(kHwSmuio));
+            hex(" rom_sig=", d.smu.rom_signature);
+        }
+        hex(" smu_ver=", d.smu.version);
+        hex(" mp1_base=", d.ip.base(kHwMp1, 0));
+        hex(" mp1_ver=", d.ip.version(kHwMp1));
+        hex(" smu_if=", d.smu.driver_if);
+        hex(" smu_scpm=", d.smu.scpm);
+        hex(" smu_resp=", d.smu.response);
+        hex(" smu_feat_lo=", static_cast<uint32_t>(d.smu.features));
+        hex(" smu_feat_hi=", static_cast<uint32_t>(d.smu.features >> 32));
         hex(" dcn_plane=", d.hubp);
         hex(" flip_timeouts=", d.flip_timeouts);
         if (d.hubp) {
@@ -368,6 +405,15 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     }
     if (const char* why = attach_compute(d)) return why;
     attach_raster(d);
+    if (!gfx11) {
+        // The MP1 mailbox offsets are relative to the discovered segment,
+        // not to the first message register in the static register map.
+        gpu::Vec<uint8_t> bin;
+        if (bin.resize(kDiscoveryBytes)) {
+            d.vram_read(usable - kDiscoveryOffset, bin.data(), kDiscoveryBytes);
+            if (d.ip.parse(bin.data(), kDiscoveryBytes)) smu_init_navi23(d);
+        }
+    }
     // Expose only the gap between the front buffer and the lowest private
     // allocation. All BO offsets used by the server are relative to pixels.
     if (d.base.pipe_raster || d.base.pipe_draw) expose_vram(d);
