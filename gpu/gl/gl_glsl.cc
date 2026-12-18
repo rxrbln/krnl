@@ -270,6 +270,8 @@ struct GlslState {
     Vec<float> imm_mat;    // kPvmFloats material floats per immediate vertex, once glMaterial ran in Begin/End
     bool imm_mat_on = false;
     bool imm_edges_on = false;
+    bool imm_direct_join = false;
+    size_t imm_join_base = 0;
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
@@ -283,6 +285,7 @@ struct GlslState {
         uint8_t locs[kMaxAttribs];
         abi::PipePrim prim = abi::PipePrim::kPoints;
         bool native = false;
+        uint64_t sg_gen[kSgCount]{};
     } joined;
     Vec<uint32_t> cache[kKeyCount];
     // Commands of a state group sent as of its change sg_gen[group] that are still the last ones under their keys
@@ -5260,20 +5263,39 @@ void glsl_imm_begin(GLenum mode) {
     st->imm_mat.clear();
     st->imm_mat_on = false;
     st->imm_edges_on = edge_flags_used(mode);
+    st->imm_direct_join = false;
+    st->imm_join_base = 0;
     st->imm_nlocs = 0;
     if (!p) return; // no program, no vertices
     each_input(p->prg, [st](const AttrIn& in) {
         if (st->imm_nlocs < kMaxAttribs) st->imm_locs[st->imm_nlocs++] = static_cast<uint8_t>(in.input);
     });
     if (!st->imm_nlocs) st->imm_locs[st->imm_nlocs++] = 0; // counts the vertices of a shader without inputs
+    const GlContext& g = ctx();
+    const auto& jn = st->joined;
+    abi::PipePrim prim;
+    const bool native = native_prim(mode, prim);
+    const uint32_t per = !native || mode == GL_POINTS ? 1u : mode == GL_LINES ? 2u : mode == GL_TRIANGLES ? 3u
+                       : mode == GL_LINES_ADJACENCY ? 4u : mode == GL_TRIANGLES_ADJACENCY ? 6u
+                       : mode == GL_PATCHES ? g.patch_vertices : 0u;
+    const bool writes = !st->wr_bufs.empty() || !st->wr_texs.empty();
+    if (g.imm_pending && !g.xfb.recording() && per != 0u && !st->imm_edges_on && !writes &&
+        !record_split(mode) && jn.prog == p && jn.prim == prim && jn.native == native &&
+        jn.nlocs == st->imm_nlocs && !__builtin_memcmp(jn.locs, st->imm_locs, jn.nlocs) &&
+        !__builtin_memcmp(jn.sg_gen, g.sg_gen, sizeof(jn.sg_gen)) &&
+        jn.v.size() * sizeof(float) < (256u << 10)) {
+        st->imm_direct_join = true;
+        st->imm_join_base = jn.v.size();
+    }
 }
 
 void glsl_imm_vertex(float x, float y, float z, float w) {
     GlslState* st = S();
     const uint32_t nlocs = st->imm_nlocs;
-    const size_t base = st->imm.size();
-    if (!st->imm.resize(base + size_t{nlocs} * 4u)) return set_err(GL_OUT_OF_MEMORY);
-    float* dst = st->imm.data() + base;
+    Vec<float>& vbuf = st->imm_direct_join ? st->joined.v : st->imm;
+    const size_t base = vbuf.size();
+    if (!vbuf.resize(base + size_t{nlocs} * 4u)) return set_err(GL_OUT_OF_MEMORY);
+    float* dst = vbuf.data() + base;
     const GlContext& g = ctx();
     const bool ff_only = !glsl_active() && !arb_active();
     for (uint32_t i = 0; i < nlocs; ++i, dst += 4u) {
@@ -5306,6 +5328,12 @@ void glsl_imm_vertex(float x, float y, float z, float w) {
 void glsl_imm_material() {
     GlslState* st = S();
     if (!st || st->imm_mat_on || glsl_active() || arb_active()) return;
+    if (st->imm_direct_join) {
+        const size_t cnt = st->joined.v.size() - st->imm_join_base;
+        if (cnt && !st->imm.append(st->joined.v.data() + st->imm_join_base, cnt)) return set_err(GL_OUT_OF_MEMORY);
+        (void)st->joined.v.resize(st->imm_join_base);
+        st->imm_direct_join = false;
+    }
     // Vertices so far keep the materials of glBegin
     const GlContext& g = ctx();
     const size_t n = st->imm_nlocs ? st->imm.size() / (st->imm_nlocs * 4u) : 0u;
@@ -5621,8 +5649,44 @@ bool glsl_draw_list(DlBlock*& block, size_t& i) {
 void glsl_imm_end() {
     GlContext& g = ctx();
     GlslState* st = S();
+    auto& jn = st->joined;
     // The program resolved at glBegin (a combined GLSL and ARB program is kept in ff_cur)
     ProgObj* p = glsl_active() && !(st->ff_cur && st->ff_cur->mix_src == st->cur) ? st->cur : st->ff_cur;
+    if (st->imm_direct_join) {
+        st->imm_direct_join = false;
+        const size_t floats = jn.v.size() - st->imm_join_base;
+        const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(floats / (st->imm_nlocs * 4u)) : 0u;
+        const uint32_t stride = st->imm_nlocs * 16u;
+        abi::PipePrim prim;
+        const bool native = native_prim(st->imm_mode, prim);
+        const uint32_t per = !native || st->imm_mode == GL_POINTS ? 1u : st->imm_mode == GL_LINES ? 2u : st->imm_mode == GL_TRIANGLES ? 3u
+                           : st->imm_mode == GL_LINES_ADJACENCY ? 4u : st->imm_mode == GL_TRIANGLES_ADJACENCY ? 6u
+                           : st->imm_mode == GL_PATCHES ? g.patch_vertices : 0u;
+        const uint32_t used = per ? n - n % per : n;
+        const bool fb_ok = !g.cond_discard && (!g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE);
+        constexpr uint32_t kMaxJoinedBytes = 256u << 10;
+        if (p == jn.prog && n && g.ready && fb_ok && !st->imm_mat_on &&
+            (native || build_tris(st->imm_mode, nullptr, n)) &&
+            (jn.n + used) * stride <= kMaxJoinedBytes) {
+            if (used < n) (void)jn.v.resize(st->imm_join_base + size_t{used} * st->imm_nlocs * 4u);
+            const size_t old_idx = jn.idx.size();
+            bool ok = true;
+            if (!native) ok = jn.idx.append(st->idx.data(), st->idx.size());
+            if (!ok) {
+                jn.v.clear(), jn.idx.clear(), jn.n = 0, g.imm_pending = false;
+                return set_err(GL_OUT_OF_MEMORY);
+            }
+            for (size_t i = old_idx; i < jn.idx.size(); ++i) jn.idx[i] += jn.n;
+            jn.n += used;
+            return;
+        }
+        // Fallback: move directly-appended vertices into st->imm and run the full path.
+        if (floats && !st->imm.append(jn.v.data() + st->imm_join_base, floats)) {
+            (void)jn.v.resize(st->imm_join_base);
+            return set_err(GL_OUT_OF_MEMORY);
+        }
+        (void)jn.v.resize(st->imm_join_base);
+    }
     if (!p) { st->imm.clear(); return; }
     const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(st->imm.size() / (st->imm_nlocs * 4u)) : 0u;
     if (record_split(st->imm_mode)) {
@@ -5650,7 +5714,6 @@ void glsl_imm_end() {
     const uint32_t used = list ? n - n % per : n;
     emit_program_state(*p); // draws the joined primitives first when the state differs
     const bool writes = !st->wr_bufs.empty() || !st->wr_texs.empty(); // drawn at once, the next command may read it
-    auto& jn = st->joined;
     constexpr uint32_t kMaxJoinedBytes = 256u << 10;
     const bool join = g.imm_pending && !g.xfb.recording() && list && !edges && jn.prog == p && jn.prim == prim && jn.native == native && !writes &&
                       jn.nlocs == st->imm_nlocs && !__builtin_memcmp(jn.locs, st->imm_locs, jn.nlocs) &&
@@ -5675,6 +5738,7 @@ void glsl_imm_end() {
     for (size_t i = old_idx; i < jn.idx.size(); ++i) jn.idx[i] += jn.n;
     jn.prog = p, jn.prim = prim, jn.native = native, jn.nlocs = st->imm_nlocs, jn.n += used;
     __builtin_memcpy(jn.locs, st->imm_locs, jn.nlocs);
+    __builtin_memcpy(jn.sg_gen, g.sg_gen, sizeof(jn.sg_gen));
     g.imm_pending = jn.n != 0;
     if (!list || edges || writes) imm_draw(edges ? st->imm_edge.data() : nullptr);
     st->imm_edge.clear();

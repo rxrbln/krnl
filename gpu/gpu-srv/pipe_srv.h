@@ -104,7 +104,7 @@ constexpr int32_t kPipeMore = 1;
 int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& slice);
 // payload: the data of an upload_head() command, nullptr when it follows its head in cmd.
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
-                  const uint8_t* payload = nullptr);
+                  const uint8_t* payload = nullptr, uint32_t payload_shm_id = 0u, uint64_t payload_shm_off = 0u);
 // pipe_exec for a client whose GPU is gone (lost ring, or a file from before it): objects are freed, queries and fences
 // end lost at once, everything else is kErrReset. Asks the driver for no work.
 int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint32_t words);

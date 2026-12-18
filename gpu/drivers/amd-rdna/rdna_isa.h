@@ -156,11 +156,14 @@ struct Encoder {
     // Position, GFX10 parameter and colour exports. DONE only on the last
     // position and colour. GFX10 colour exports also set the valid mask bit,
     // which GFX11 removed. GFX11 has no parameter exports.
-    void export4(uint32_t target, uint32_t first) {
+    void export4(uint32_t target, uint32_t first, bool done) {
         if (gfx11() && target >= 32) ok = false;
-        const uint32_t flags = target == 0 ? (gfx11() ? 0x800u : 0x1800u) : target == 12 ? 0x800u : 0;
+        const uint32_t flags = done ? (target == 0 && !gfx11() ? 0x1800u : 0x800u) : 0;
         word(0xf800000fu | target << 4 | flags);
         word(first | (first + 1) << 8 | (first + 2) << 16 | (first + 3) << 24);
+    }
+    void export4(uint32_t target, uint32_t first) {
+        export4(target, first, target == 0 || target == 12);
     }
     void wait_vm() { word(gfx11() ? 0xbf8903f7u : 0xbf8c3f70u); }
 
@@ -178,7 +181,7 @@ struct Encoder {
         word(0xbf0d8500u | count); // S_BITCMP1_B32 count, 5
         word(0x980000c1u | dst << 16 | tmp << 8); // S_CSELECT_B32 dst, -1, tmp
     }
-    void ngg_begin() {
+    void ngg_begin(bool sbuf = false, bool samp = false) {
         word(0x9306ff03u); word(0x00040018u); // S_BFE_U32 s6, s3, wave ID
         word(0x84068506u); // S_LSHL_B32 s6, s6, 5
         word(0x9307ff03u); word(0x00080008u); // S_BFE_U32 s7, s3, primitive count
@@ -196,22 +199,28 @@ struct Encoder {
             word(0xbe800108u | i << 16 | (8 + i)); // S_MOV_B64 s[i:i+1], s[8+i:9+i]
             word(0xbe80010cu | (kRingDesc + i) << 16 | i); // S_MOV_B64 s[100+i:], s[12+i:]
         }
+        if (sbuf) word(0xbe800110u | 8u << 16); // S_MOV_B64 s[8:9], s[16:17] (VS SSBO table)
+        if (samp) word(0xbe800112u | 10u << 16); // S_MOV_B64 s[10:11], s[18:19] (VS image table)
         v1(Mov, 0, v(5));
     }
     // The attribute ring stores complete before the position export, as
     // radeonsi does for the GFX11 attribute ring ordering erratum.
     // Parameter n goes to the n-th 16-byte slot of the vertex's ring record.
-    void ngg_end(uint32_t pos, const uint32_t* params, uint32_t count, uint32_t tmp) {
+    void ngg_end(uint32_t pos, const uint32_t* params, uint32_t count, uint32_t tmp,
+                 uint32_t pos1 = 0, uint32_t pos2 = 0) {
         if (count > 32) ok = false;
         smov(kExec, 4);
-        word(0xbfa50000u | (5 + 2 * count)); // S_CBRANCH_EXECZ to S_ENDPGM
+        const uint32_t pos_dw = 2u + (pos1 ? 2u : 0u) + (pos2 ? 2u : 0u);
+        word(0xbfa50000u | (3u + pos_dw + 2 * count)); // S_CBRANCH_EXECZ to S_ENDPGM
         word(0xd71f0000u | tmp); word(0x02000cc1u); // V_MBCNT_LO_U32_B32 tmp, -1, s6
         for (uint32_t n = 0; n < count; ++n) {
             word(0xe0740000u | 16 * n); // BUFFER_STORE_B128 IDXEN, swizzled by the V#
             word(0x05800000u | (kRingDesc / 4) << 16 | params[n] << 8 | tmp); // SOFFSET = s5
         }
         word(0xbc7c0000u); // S_WAITCNT_VSCNT null, 0
-        export4(12, pos);
+        export4(12, pos, !pos1 && !pos2);
+        if (pos1) export4(13, pos1, !pos2);
+        if (pos2) export4(14, pos2, true);
         end();
     }
     void ngg_end(uint32_t pos, uint32_t param, uint32_t tmp) { ngg_end(pos, &param, 1, tmp); }
@@ -266,10 +275,13 @@ struct Encoder {
     // Every memory instruction completes before the next use of its address,
     // descriptor or data. Stores have a separate VSCNT since RDNA 1.
     void wait_lgkm() { word(gfx11() ? 0xbf89fc07u : 0xbf8cc07fu); }
-    void descriptor(bool uniform, uint32_t binding) {
-        word(0xf4080300u | (uniform ? 1u : 0u)); // S_LOAD_DWORDX4 s[12:15], s[2:3] or s[0:1]
+    void descriptor_from(uint32_t base_sgpr, uint32_t binding) {
+        word(0xf4080300u | (base_sgpr >> 1)); // S_LOAD_DWORDX4 s[12:15], s[base:base+1]
         word((gfx11() ? 0xf8000000u : 0xfa000000u) | binding * 16u);
         wait_lgkm();
+    }
+    void descriptor(bool uniform, uint32_t binding) {
+        descriptor_from(uniform ? 2u : 0u, binding);
     }
     void buffer(gpu::shader::Op op, gpu::shader::AtomOp atom, uint32_t addr, uint32_t data) {
         using gpu::shader::Op;

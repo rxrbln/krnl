@@ -384,7 +384,7 @@ struct Mutex {
 inline bool clock_monotonic(abi::IoRing& ring, uint64_t* out_sec, uint32_t* out_nsec) {
     if (abi::vdso_monotonic_timespec(out_sec, out_nsec)) return true;
     abi::ClockTime ct{};
-    if (ring_call(ring, make_sqe(abi::OpCode::kClock, 0, 0, reinterpret_cast<uintptr_t>(&ct), sizeof(ct), 0)) == abi::kErrOk) {
+    if (ring_call(ring, make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&ct), sizeof(ct), 0, 0)) == abi::kErrOk) {
         *out_sec = ct.sec;
         *out_nsec = ct.nsec;
         return true;

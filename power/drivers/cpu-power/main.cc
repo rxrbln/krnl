@@ -40,7 +40,13 @@ public:
 
     power::Access access() {
         return {this, unit, [](void* c, uint64_t us) { if (us) static_cast<Platform*>(c)->hw().sleep_us(static_cast<Platform*>(c)->hw().ctx, us); },
-                [](void* c) { return static_cast<Platform*>(c)->now_us(); }};
+                [](void* c) { return static_cast<Platform*>(c)->now_us(); },
+                [](void* c, uint32_t new_mhz, uint32_t nom_mhz) {
+                    auto& r = static_cast<Platform*>(c)->ring_;
+                    abi::Sqe q = usr::make_sqe(abi::OpCode::kClock, 0, 0, 0, new_mhz ? abi::kClockScaleEnd : abi::kClockScaleBegin, 7);
+                    q.aux[0] = new_mhz, q.aux[1] = nom_mhz;
+                    (void)usr::ring_call(r, q);
+                }};
     }
     const acpi::Machine& hw() const { return hw_.machine(); }
 
@@ -281,13 +287,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     power::IdleCount states;
     Platform platform(ring);
     power::FirmwarePerf control(acpi, platform.access(), perf);
-    if (processors.load(ring, acpi)) {
+    const bool has_procs = processors.load(ring, acpi);
+    if (has_procs) {
         processors.announce(acpi, facts.perf_ctl || facts.hw_pstates || facts.fidvid, method == power::Method::kHwp);
         states = power::add_firmware_idle_states(ring, acpi, processors);
+    }
+    if (has_procs || facts.k6_powernow) {
         facts.steady_clock = clock_is_steady(ring, facts);
         usr::Vec<char> pcct;
         if (method == power::Method::kNone && platform.init()) {
-            (void)usr::read_all(ring, "/acpi/tables/PCCT", pcct);
+            if (has_procs) (void)usr::read_all(ring, "/acpi/tables/PCCT", pcct);
             method = control.load(processors, pcct, platform.fadt, facts, power::kBalanced);
             set = static_cast<uint32_t>(control.cpus()) - control.given_up();
         }
@@ -303,6 +312,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     if (control.method() == power::Method::kNone) usr::exit(ring, 0);
     static Events events;
     events.processors = &processors;
-    (void)usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), reinterpret_cast<uintptr_t>(events.stack + sizeof(events.stack)), reinterpret_cast<uintptr_t>(&events));
+    if (has_procs) {
+        (void)usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), reinterpret_cast<uintptr_t>(events.stack + sizeof(events.stack)), reinterpret_cast<uintptr_t>(&events));
+    }
     service.run(events);
 }

@@ -25,7 +25,8 @@ inline uint32_t unorm8(float v) { return static_cast<uint32_t>(static_cast<int32
 // TEXCTL, TEXCTL2
 constexpr uint32_t kTcClampV = 1u << 27, kTcClampU = 1u << 28, kTcModulate = 1u << 29;
 constexpr uint32_t kTc2DecalBlend = 1u << 0, kTc2Idecal = 1u << 1, kTc2DecalDis = 1u << 2, kTc2KeyTransDis = 1u << 4,
-                   kTc2Border = 1u << 5, kTc2Specular = 1u << 6, kTc2Dual = 1u << 7, kTc2Magic = 1u << 15, kTc2Map1 = 1u << 31;
+                   kTc2Border = 1u << 5, kTc2Specular = 1u << 6, kTc2Dual = 1u << 7, kTc2Magic = 1u << 15,
+                   kTc2BumpEn = 1u << 21, kTc2Map1 = 1u << 31;
 // ALPHACTRL alpha select
 constexpr uint32_t kAselTexture = 0, kAselDiffuse = 1u << 24, kAselModulated = 2u << 24;
 
@@ -52,7 +53,15 @@ struct Combine {
     uint32_t fcol = 0;      // the one constant both share
     uint32_t ctl = 0, ctl2 = 0, alpha_sel = kAselDiffuse;
     bool double_color = false; // twice the vertex colour, G200 has no scale
+    bool bump = false;         // G400/G450 EMBM: stage 0 perturbs stage 1 coordinates
+    uint32_t bump_mat[4] = {}; // signed 2.6 fixed-point 2x2 bump matrix (M00, M01, M10, M11)
+    uint32_t bump_scale = 0x40u, bump_offset = 0u;
 };
+
+inline uint32_t pack_bump_s2_6(float v) {
+    const int32_t q = fm::iround(fm::clamp(v, -2.0f, 1.984375f) * 64.0f);
+    return static_cast<uint32_t>(q) & 0xFFu;
+}
 
 // FCOL, claimed by component
 struct Constant {
@@ -238,6 +247,18 @@ inline Combine combine_g400(const FbDev* dev, const pipe::State& st, uint32_t un
         bool need_dual = false, scale = false;
         c.unit[i] = u;
         const bool last = !(m & (m - 1));
+        if (!i && dual && !last && static_cast<PipeEnvOp>(s.e.op_rgb) == PipeEnvOp::kBump) {
+            c.bump = true;
+            c.ctl2 |= kTc2BumpEn;
+            const bool any_m = s.e.constant[0] != 0.0f || s.e.constant[1] != 0.0f || s.e.constant[2] != 0.0f || s.e.constant[3] != 0.0f;
+            c.bump_mat[0] = pack_bump_s2_6(any_m ? s.e.constant[0] : 1.0f);
+            c.bump_mat[1] = pack_bump_s2_6(any_m ? s.e.constant[1] : 0.0f);
+            c.bump_mat[2] = pack_bump_s2_6(any_m ? s.e.constant[2] : 0.0f);
+            c.bump_mat[3] = pack_bump_s2_6(any_m ? s.e.constant[3] : 1.0f);
+            c.bump_scale = 0x40u << (s.e.shift_rgb & 3u);
+            c.td[0] = kTdArg2Diffuse | kTdSelArg2 | kTdaSelArg2;
+            continue;
+        }
         if (env_is_blend(s) || alpha_is_blend(s)) {
             const bool rgb = env_is_blend(s), a = alpha_is_blend(s), room = !i && last && dual;
             if (!rgb) (void)s.color(td, need_dual, scale);
@@ -330,6 +351,32 @@ inline uint32_t level_offset(const pipe::Texture& t, uint32_t l) {
     uint32_t o = 0;
     for (uint32_t i = 0; i < l; ++i) o += level_size(t, i);
     return o;
+}
+inline uint32_t face_size(const pipe::Texture& t) {
+    return t.target == abi::PipeTexTarget::kCube ? level_offset(t, t.levels) : 0u;
+}
+// Select cube map face 0..5 (+X,-X,+Y,-Y,+Z,-Z) and project (s,t,r) -> (u,v) in [0,1].
+inline uint32_t cube_project(float s, float t, float r, float& u, float& v) {
+    const float ax = fm::fabs(s), ay = fm::fabs(t), az = fm::fabs(r);
+    float ma = 1.0f, sc = 0.0f, tc = 0.0f;
+    uint32_t face = 0u;
+    if (ax >= ay && ax >= az) {
+        ma = ax > 1e-12f ? ax : 1e-12f;
+        if (s >= 0.0f) { face = 0u; sc = -r; tc = -t; } // +X
+        else           { face = 1u; sc =  r; tc = -t; } // -X
+    } else if (ay >= ax && ay >= az) {
+        ma = ay > 1e-12f ? ay : 1e-12f;
+        if (t >= 0.0f) { face = 2u; sc =  s; tc =  r; } // +Y
+        else           { face = 3u; sc =  s; tc = -r; } // -Y
+    } else {
+        ma = az > 1e-12f ? az : 1e-12f;
+        if (r >= 0.0f) { face = 4u; sc =  s; tc = -t; } // +Z
+        else           { face = 5u; sc = -s; tc = -t; } // -Z
+    }
+    const float inv = 0.5f / ma;
+    u = sc * inv + 0.5f;
+    v = tc * inv + 0.5f;
+    return face;
 }
 inline uint32_t log2_floor(uint32_t v) { return 31u - static_cast<uint32_t>(__builtin_clz(v | 1u)); }
 inline bool sampled_fmt(PipeFmt f) {

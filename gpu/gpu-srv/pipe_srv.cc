@@ -1065,7 +1065,8 @@ int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint3
     return 0;
 }
 
-int32_t tex_write(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t words, const uint8_t* src) {
+int32_t tex_write(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t words, const uint8_t* src,
+                  uint32_t shm_id = 0u, uint64_t shm_off = 0u) {
     auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + i * 4); };
     BoView v;
     if (!bo_view(dev, arg(1), file, v)) return abi::kErrInval;
@@ -1089,6 +1090,9 @@ int32_t tex_write(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t word
         pipe::Texture tt = t;
         tt.mem = {v.vram, v.size};
         reason_clear(dev);
+        if (shm_id && dev->pipe_tex_write_shm &&
+            dev->pipe_tex_write_shm(dev, tt, level, layer, x, y, w, h, shm_id, shm_off))
+            return 0;
         return dev->pipe_tex_write(dev, tt, level, layer, x, y, w, h, src) ? 0 : refused(dev, kOpCopy, true);
     }
     const uint64_t base = pipe::linear_offset(t, level, layer);
@@ -1985,7 +1989,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
         if (words < 3 + kWords || !unit_ok() || (arg(2) & ~(abi::kPipeEnvEnable | abi::kPipeEnvCoordReplace))) return abi::kErrInval;
         abi::PipeTexEnv e;
         __builtin_memcpy(&e, w + 3, kEnum * 4);
-        constexpr auto kOpMax = static_cast<uint32_t>(abi::PipeEnvOp::kDot3Rgba), kAlphaMax = static_cast<uint32_t>(abi::PipeEnvOp::kSubtract);
+        constexpr auto kOpMax = static_cast<uint32_t>(abi::PipeEnvOp::kBump), kAlphaMax = static_cast<uint32_t>(abi::PipeEnvOp::kSubtract);
         constexpr auto kPrev = static_cast<uint32_t>(abi::PipeEnvSrc::kPrevious), kTex0 = static_cast<uint32_t>(abi::PipeEnvSrc::kTexture0);
         constexpr auto kAlpha = static_cast<uint32_t>(abi::PipeEnvOperand::kAlpha);
         auto src_ok = [&](uint32_t v) { return v <= kPrev || (v >= kTex0 && v < kTex0 + abi::kPipeFixedUnits); };
@@ -2087,7 +2091,7 @@ int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint3
 }
 
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice,
-                  const uint8_t* payload) {
+                  const uint8_t* payload, uint32_t payload_shm_id, uint64_t payload_shm_off) {
     if (no_shaders(dev, &pc)) return abi::kErrNotImpl;
     const FixedScope scope(pc.fixed);
     uint32_t whole = ~0u;
@@ -2566,7 +2570,10 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
             return abi::kErrInval;
         return bo_write(dev, v, off, payload ? payload : cmd + 16, n) ? 0 : abi::kErrInval;
     }
-    case GpuCmdOp::kTexWrite: return need(8) ? tex_write(dev, file, cmd, words, payload ? payload : cmd + 32) : abi::kErrInval;
+    case GpuCmdOp::kTexWrite:
+        return need(8) ? tex_write(dev, file, cmd, words, payload ? payload : cmd + 32,
+                                   payload ? payload_shm_id : 0u, payload ? payload_shm_off : 0u)
+                       : abi::kErrInval;
     case GpuCmdOp::kPipeCopyBuffer:
         return need(6) ? buf_copy(dev, file, arg(1), arg(2), arg(3), arg(4), arg(5)) : abi::kErrInval;
     case GpuCmdOp::kPipeBlit: return need(16) ? blit(dev, file, cmd) : abi::kErrInval;

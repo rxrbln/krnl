@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_depth.h"
+#include "drivers/amd-rdna/rdna_format.h"
 #include "core/mem.h"
 #include "core/shader/linear_image.h"
 #include "drivers/common/linear_blit.h"
@@ -46,6 +47,7 @@ struct Range {
 struct Layout {
     Range ranges[kBuffers]{};
     uint32_t end = kCode;
+    uint32_t img_table_off = 0, img_units = 0;
     const Device* device = nullptr;
 
     bool add(uint32_t i, uint64_t ptr, uint64_t size, bool writes) {
@@ -92,11 +94,36 @@ struct Layout {
             const uint64_t ptr = c.cpu ? reinterpret_cast<uintptr_t>(c.cpu) : c.mem.size ? host(c.mem.vram) : 0;
             if (!add(P::kMaxStorageBufs + cb.binding, ptr, c.bytes, false)) return false;
         }
+        if (!ir.samplers.empty()) {
+            if (!device) return false;
+            uint32_t units = 1;
+            for (const auto& smp : ir.samplers) {
+                if (smp.unit >= P::kMaxUnits) return false;
+                if (uint32_t{smp.unit} + 1u > units) units = uint32_t{smp.unit} + 1u;
+                const auto& b = st.tex[2][smp.unit];
+                if (!b.bound()) continue;
+                uint64_t off = 0, bytes = 0;
+                uint32_t samp[4];
+                const char* why = nullptr;
+                if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(device->isa, b, samp, why)) return false;
+                const uint64_t ptr = host(b.tex.mem.vram);
+                if (!device->resident(ptr, b.tex.mem.size)) return false;
+                const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
+                if (last > b.tex.base_level && b.samp.mip != abi::PipeMipFilter::kNone) return false;
+            }
+            const uint32_t need = (units * 64u + 255u) & ~255u;
+            if (need > kArena - end) return false;
+            img_table_off = end;
+            img_units = units;
+            end += need;
+        }
         return true;
     }
 };
 
-bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const Layout& layout, const P::Dispatch& dp) {
+bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const Layout& layout, const P::Dispatch& dp,
+            const S::Module* ir = nullptr, const P::State* st = nullptr) {
+    if (d.wait_gfx) (void)d.wait_gfx(d);
     QueueDispatch a{};
     for (unsigned i = 0; i < 3; ++i) {
         const uint32_t n = dp.indirect.size >= 12
@@ -111,6 +138,11 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     a.user[0] = static_cast<uint32_t>(table), a.user[1] = static_cast<uint32_t>(table >> 32);
     a.user[2] = static_cast<uint32_t>(constants), a.user[3] = static_cast<uint32_t>(constants >> 32);
     a.user_count = 8;
+    if (layout.img_units && ir && st) {
+        const uint64_t img_mc = table + layout.img_table_off;
+        a.user[8] = static_cast<uint32_t>(img_mc), a.user[9] = static_cast<uint32_t>(img_mc >> 32);
+        a.user_count = 10;
+    }
     a.shader = table + kCode;
     a.vgprs = cs.num_vgprs;
     a.lds_bytes = cs.lds_bytes;
@@ -124,10 +156,27 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
         raw_buffer(d.isa, cpu + 16u * i, (r.direct ? d.mc : table) + r.off, r.size);
         if (!r.direct) __builtin_memcpy(cpu + r.off, reinterpret_cast<const void*>(r.ptr), r.size);
     }
+    if (layout.img_units && ir && st) {
+        uint8_t* itab = cpu + layout.img_table_off;
+        __builtin_memset(itab, 0, layout.img_units * 64u);
+        for (const auto& smp : ir->samplers) {
+            const auto& b = st->tex[2][smp.unit];
+            if (!b.bound()) continue;
+            ImageView v;
+            uint32_t samp[4];
+            const char* why = nullptr;
+            const uint64_t mc = d.mc + (host_address(d, b.tex.mem.vram) - d.vram);
+            if (!image_descriptor(d.isa, b.tex, mc, v, why) || !sampler_descriptor(d.isa, b, samp, why)) return false;
+            uint8_t* dst = itab + 64u * smp.unit;
+            for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(dst + 4 * i, v.words[i]);
+            for (uint32_t i = 0; i < 4; ++i) abi::wr_le32(dst + 32 + 4 * i, samp[i]);
+        }
+    }
     if (!queue_dispatch(d, d.queue, a)) {
         if (!d.queue.ready) d.base.hw_info = "compute queue lost";
         return false;
     }
+    if (ir) d.cs_invocations += uint64_t{a.groups[0]} * a.groups[1] * a.groups[2] * a.local[0] * a.local[1] * a.local[2];
     d.invalidate();
     for (const Range& r : layout.ranges)
         if (!r.direct && r.writes && r.size >= 4) __builtin_memcpy(reinterpret_cast<void*>(r.ptr), cpu + r.off, r.size & ~3u);
@@ -137,8 +186,8 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
 P::Shader* create(FbDev* self, const S::Module& ir) {
     auto& d = *reinterpret_cast<Device*>(self);
     if (ir.stage != S::Stage::kCompute) return graphics_create(d, ir);
-    if (!d.queue.ready || !ir.samplers.empty()) {
-        self->pipe_reason = d.queue.ready ? "compute sampler" : "compute queue lost";
+    if (!d.queue.ready) {
+        self->pipe_reason = "compute queue lost";
         return nullptr;
     }
     auto* cs = gpu::make<Program>();
@@ -164,7 +213,7 @@ bool dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     const auto& prog = *reinterpret_cast<const Program*>(st.cs);
     Layout layout;
     layout.device = &d;
-    return d.queue.ready && layout.plan(*st.cs_ir, prog, st) && launch(d, prog.cs, st.cs_ir->local_size, layout, dp);
+    return d.queue.ready && layout.plan(*st.cs_ir, prog, st) && launch(d, prog.cs, st.cs_ir->local_size, layout, dp, st.cs_ir, &st);
 }
 
 bool dispatch_blit(Device& d, Layout& layout, uint32_t width, uint32_t h, uint32_t dst_pitch,

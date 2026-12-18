@@ -10,7 +10,9 @@
 namespace hal::x86 {
 
 inline constexpr uint32_t kMsrPerfCtl = 0x199u;                                        // Intel
-inline constexpr uint32_t kMsrPstateLimit = 0xC0010061u, kMsrPstateCtl = 0xC0010062u; // AMD family 10h and later
+inline constexpr uint32_t kMsrK6Epmr = 0xC0000086u;                                    // AMD K6-2+/K6-III+ PowerNow!
+inline constexpr uint16_t kK6PowerNowPort = 0xFFF0u;                                   // 16-byte I/O window mapped by EPMR
+inline constexpr uint32_t kMsrPstateLimit = 0xC0010061u, kMsrPstateCtl = 0xC0010062u;  // AMD family 10h and later
 
 // Power management features of CPUID 8000_0007 EDX.
 inline uint32_t amd_power_features(const CpuidSource& src, const CpuIdent& id) {
@@ -32,11 +34,15 @@ inline bool k8_fidvid_ok(const CpuidSource& src, const CpuIdent& id, uint64_t va
 
 // Whether this CPU can take the value; called on the CPU that writes it.
 inline bool msr_value_ok(const CpuidSource& src, uint32_t msr, uint64_t value) {
-    if (msr != kMsrPerfCtl && msr != kMsrPstateCtl && msr != abi::k8::kMsrFidVidCtl) return true;
+    if (msr != kMsrPerfCtl && msr != kMsrK6Epmr && msr != kMsrPstateCtl && msr != abi::k8::kMsrFidVidCtl) return true;
     const CpuIdent id = identify(src);
     uint64_t now = 0;
     if (msr == kMsrPerfCtl) { // the upper part has other controls
         return id.vendor == Vendor::kIntel && (id.leaf1_ecx & 1u << 7) != 0 && src.rdmsr(src.ctx, msr, &now) && (now ^ value) >> 16 == 0;
+    }
+    if (msr == kMsrK6Epmr) {
+        return id.vendor == Vendor::kAmd && id.family == 5u && (id.model == 12u || id.model == 13u) &&
+               (value == 0u || value == (kK6PowerNowPort | 1u));
     }
     if (msr == abi::k8::kMsrFidVidCtl) return k8_fidvid_ok(src, id, value);
     return (id.vendor == Vendor::kAmd || id.vendor == Vendor::kHygon) && id.family >= 0x10u && (amd_power_features(src, id) & 1u << 7) != 0 &&

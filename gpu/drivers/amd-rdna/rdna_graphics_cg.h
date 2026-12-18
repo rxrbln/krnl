@@ -34,7 +34,7 @@ bool sample_descriptor(Isa target, uint64_t mc, const gpu::pipe::TexBinding& bin
 // bytes per unit (T# then S#), s[2:3] constant buffer table as for compute,
 // s4 and s5 the FragCoord.y scale and offset (pipe::coord_rows). The
 // primitive mask follows in s6.
-constexpr uint32_t kPixelUserSgprs = 6, kImageStride = 64;
+constexpr uint32_t kPixelUserSgprs = 8, kImageStride = 64;
 constexpr uint32_t kMaxParams = 32;
 
 struct PixelKey {

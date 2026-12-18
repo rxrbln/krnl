@@ -27,12 +27,13 @@ struct CpuFacts {
     bool perf_ctl = false;   // Intel IA32_PERF_CTL
     bool hw_pstates = false; // AMD PStateCtl
     bool fidvid = false;     // AMD K8
+    bool k6_powernow = false; // AMD K6-2+/K6-III+ PowerNow! (MSR_K6_EPMR)
     bool steady_tsc = false; // counts at the same rate in all P-states
     bool steady_clock = false; // the clock of the kernel does, set by the driver
 };
 CpuFacts cpu_facts();
 
-enum class PStateMethod : uint8_t { kNone, kPort, kIntel, kAmd, kK8 };
+enum class PStateMethod : uint8_t { kNone, kPort, kIntel, kAmd, kK8, kK6 };
 
 bool parse_pss(acpi::Reader r, usr::Vec<PState>& out); // adds the usable states, the fastest first
 bool parse_pct(acpi::Reader r, Register& control, Register& status);

@@ -39,9 +39,13 @@ struct Device {
     uint32_t direct_vb = 0, direct_ib = 0;
     // pipe_draw: shader code heap (reset as a whole), draws and clears submitted
     uint32_t code = 0, code_bytes = 0, code_used = 0, code_gen = 1;
+    uint32_t frame_used = 0, qpool = 0;
+    gpu::Vec<uint32_t> qfree;
+    bool (*wait_gfx)(Device&) = nullptr;
     uint64_t blit_vs_mc = 0, blit_ps_mc = 0, solid_vs_mc = 0, solid_ps_mc = 0;
     uint32_t blit_vs_gen = 0, blit_ps_gen = 0, solid_vs_gen = 0, solid_ps_gen = 0;
     uint32_t hw_draws = 0, hw_clears = 0, hw_blits = 0, hw_noop = 0;
+    uint64_t cs_invocations = 0;
     const char* graphics_info = "offline";
     ComputeShader fill, copy;
     ComputeShader depth_load[3], depth_store[3], depth_mask;

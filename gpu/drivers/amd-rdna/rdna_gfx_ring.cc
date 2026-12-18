@@ -150,7 +150,7 @@ void halt(Device& d, GfxRing& r, bool completed) {
     d.write(d.regs.grbm_gfx_cntl, saved);
 }
 
-bool finish(Device& d, GfxRing& r, Stream& s) {
+uint32_t emit_fence_async(Device& d, GfxRing& r, Stream& s) {
     const uint64_t addr = d.mc + r.offset + kFence;
     // Put padding before the fence. A zero-length TYPE3 NOP is special on
     // GFX10, so use a full extra alignment unit for one dword of padding.
@@ -168,22 +168,35 @@ bool finish(Device& d, GfxRing& r, Stream& s) {
     s(static_cast<uint32_t>(addr >> 32));
     s(seq); s(0); s(0);
     r.wptr = s.pos;
+    r.fence_seq = seq;
     const uintptr_t base = d.vram + r.offset;
     *reinterpret_cast<volatile uint64_t*>(base + kWptrMem) = abi::cpu_to_le64(r.wptr);
     d.flush();
     if (d.isa == Isa::kGfx11) *reinterpret_cast<volatile uint64_t*>(d.doorbell + kGfxBell) = abi::cpu_to_le64(r.wptr);
     else set_pair(d, d.regs.cp(kWptr), r.wptr);
-    const auto* fence = reinterpret_cast<volatile uint32_t*>(base + kFence);
+    return seq;
+}
+
+bool wait_seq(Device& d, GfxRing& r, uint32_t seq) {
+    const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + kFence);
     for (unsigned i = 0; i < 100000; ++i) {
         d.invalidate();
-        if (abi::le32_to_cpu(*fence) == seq) {
+        const uint32_t cur = abi::le32_to_cpu(*fence);
+        const bool done = seq == r.fence_seq ? cur == seq : static_cast<int32_t>(cur - seq) >= 0;
+        if (done) {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (seq == r.fence_seq) r.done_wptr = r.wptr;
             return true;
         }
         d.delay(10);
     }
     halt(d, r, false);
     return false;
+}
+
+bool finish(Device& d, GfxRing& r, Stream& s) {
+    const uint32_t seq = emit_fence_async(d, r, s);
+    return wait_seq(d, r, seq);
 }
 
 // gfx_v11_0_gfx_mqd_init values: privileged VMID 0 kernel queue with the
@@ -315,20 +328,53 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
     return r.ready;
 }
 
-bool gfx_ring_submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count) {
+bool gfx_ring_fence_passed(const Device& d, const GfxRing& r, uint32_t seq) {
+    if (!r.ready) return true;
+    d.invalidate();
+    const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + kFence);
+    if (static_cast<int32_t>(abi::le32_to_cpu(*fence) - seq) >= 0) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return true;
+    }
+    return false;
+}
+
+bool gfx_ring_wait(Device& d, GfxRing& r, uint32_t seq) {
+    return r.ready && wait_seq(d, r, seq);
+}
+
+bool gfx_ring_wait_idle(Device& d, GfxRing& r) {
+    if (!r.ready) return false;
+    if (r.done_wptr == r.wptr) return true;
+    return gfx_ring_wait(d, r, r.fence_seq);
+}
+
+bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state) {
     if (!r.ready || !pm4 || !count || count > kGfxMaxDwords) return false;
+    const uint32_t need = count + 64u;
+    if (r.wptr - r.done_wptr + need > kRingDw) {
+        if (!gfx_ring_wait_idle(d, r)) return false;
+    }
     Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.wptr};
     s(pm4_type3(kPm4AcquireMem, 7));
     s(0); s(~0u); s(0xffffff); s(0); s(0); s(10);
     s(1u | (3u << 4) | (7u << 7) | (3u << 14)); // GLI, GLM, GLK, GLV, GL1, GL2
     s(pm4_type3(0x42, 1)); s(0); // PFP_SYNC_ME
-    s(pm4_type3(0x12, 1)); s(0); // CLEAR_STATE
+    if (clear_state) { s(pm4_type3(0x12, 1)); s(0); } // CLEAR_STATE
     for (uint32_t i = 0; i < count; ++i) s(pm4[i]);
-    return finish(d, r, s);
+    emit_fence_async(d, r, s);
+    return true;
+}
+
+bool gfx_ring_submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count) {
+    return gfx_ring_submit_async(d, r, pm4, count, true) && gfx_ring_wait_idle(d, r);
 }
 
 void gfx_ring_stop(Device& d, GfxRing& r) {
-    if (r.ready) halt(d, r, true);
+    if (r.ready) {
+        gfx_ring_wait_idle(d, r);
+        halt(d, r, true);
+    }
 }
 
 } // namespace fb::rdna
