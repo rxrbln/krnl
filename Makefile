@@ -755,6 +755,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_virtio.o \
 	$(USER_DIR)/blk_ahci.o \
 	$(USER_DIR)/blk_nvme.o \
+	$(USER_DIR)/blk_sunxi_mmc.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/scsi_core.o \
 	$(USER_DIR)/scsi_virtio.o \
@@ -789,6 +790,10 @@ $(USER_DIR)/blk_ahci.o: blk/drivers/ahci/driver.cc $(BLK_DRV_H) user/common/ring
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_nvme.o: blk/drivers/nvme/driver.cc $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_sunxi_mmc.o: blk/drivers/sunxi-mmc/driver.cc blk/drivers/sunxi-mmc/host.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 

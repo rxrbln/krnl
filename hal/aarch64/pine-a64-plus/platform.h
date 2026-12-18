@@ -11,7 +11,7 @@
 namespace pine {
 
 struct Platform {
-    hal::PlatformDevice devices[9]{};
+    hal::PlatformDevice devices[10]{};
     uint32_t count = 0;
 
     void discover(const hal::fdt::FdtView& fdt, bool fel, bool audio) {
@@ -21,6 +21,7 @@ struct Platform {
             if (node.has_compatible("allwinner,sun50i-a64-ehci")) kind = abi::kPlatformEhci;
             else if (node.has_compatible("allwinner,sun50i-a64-ohci")) kind = abi::kPlatformOhci;
             else if (node.has_compatible("allwinner,sun50i-a64-emac")) kind = abi::kPlatformSun8iEmac;
+            else if (node.has_compatible("allwinner,sun50i-a64-mmc")) kind = abi::kPlatformSunxiMmc;
             else if (audio && node.has_compatible("allwinner,sun50i-a64-codec-i2s")) kind = abi::kPlatformA64AudioDai;
             else if (audio && node.has_compatible("allwinner,sun50i-a64-codec")) kind = abi::kPlatformA64AudioDigital;
             else if (audio && node.has_compatible("allwinner,sun50i-a64-codec-analog")) kind = abi::kPlatformA64AudioAnalog;
@@ -29,6 +30,8 @@ struct Platform {
             uint64_t base = 0, size = 0;
             uint32_t irq = 0;
             if (!node.get_reg(0, base, size) || !base || !size || size > 0x10000) return;
+            // Only MMC0 is the microSD socket. MMC1 is wired to the SDIO Wi-Fi header.
+            if (kind == abi::kPlatformSunxiMmc && (base != 0x01c0f000 || size != 0x1000)) return;
             if (!node.first_irq(irq) && kind != abi::kPlatformA64AudioAnalog) return;
             // The upper port may still be attached to the USB host that booted us.
             if (fel && (base == 0x01c1a000 || base == 0x01c1a400)) return;
@@ -69,6 +72,19 @@ struct Platform {
         bool ethernet = false;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& dev = devices[i];
+            if (dev.kind == abi::kPlatformSunxiMmc) {
+                // Keep the card supply on. PF0..PF5 are the six MMC0 signals.
+                constexpr uintptr_t pf = 0x01c20800 + 5 * 0x24;
+                update(pf, 0x00ffffff, 0x00222222);
+                update(pf + 0x14, 0xfff, 0xaaa); // 30 mA
+                update(pf + 0x1c, 0xfff, 0x555); // pull-ups
+                constexpr uint32_t mmc0 = 1u << 8;
+                update(kCcu + 0x2c0, mmc0, 0);
+                update(kCcu + 0x060, 0, mmc0);
+                update(kCcu + 0x088, ~0u, 1u << 31); // OSC24M, /1
+                asm volatile("dsb sy" ::: "memory");
+                update(kCcu + 0x2c0, 0, mmc0);
+            }
             if (dev.kind == abi::kPlatformSun8iEmac) ethernet = true;
             else if (dev.kind == abi::kPlatformOhci || dev.kind == abi::kPlatformEhci)
                 usb |= dev.phys < 0x01c1b000 ? 1u : 2u;

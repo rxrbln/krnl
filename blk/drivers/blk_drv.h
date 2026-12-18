@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "abi/pci.h"
+#include "abi/platform.h"
 #include "common/mem.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
@@ -47,9 +48,11 @@ struct BlkDev {
     uint32_t usb_id = 0;  // device of the USB service, which can be unplugged
     uint32_t max_dma_bytes = 4096u;
     uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of 512
+    uint64_t sectors = 0;          // 512-byte sectors, zero if unknown
     bool     dma32 = false;         // io_direct_* takes addresses below 4 GiB only
 
     bool (*read_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) = nullptr;
+    // A null write operation means read only, including for cached access.
     bool (*write_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) = nullptr;
     bool (*io_direct_batch)(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) = nullptr;
     bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
@@ -145,6 +148,7 @@ bool wait_done(abi::IoRing& ring, IrqLine* irq, uint32_t ms, Done done) {
 }
 
 // Per-driver probe entry points (implemented in blk/drivers/<name>/driver.cc).
+BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

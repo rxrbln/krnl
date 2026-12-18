@@ -7035,13 +7035,19 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
     return routed;
 }
 
+uint32_t platform_cap(uint32_t kind) {
+    if (kind == abi::kPlatformSun8iEmac) return kCapNet;
+    if (kind == abi::kPlatformSunxiMmc) return kCapBlk;
+    return kCapConsole;
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapPlatform) {
         const uint64_t index = sqe.aux[0];
         if (index >= g_boot->platform_device_count) return abi::kErrNoEnt;
         if (sqe.len != sizeof(abi::PlatformDevInfo)) return abi::kErrInval;
         const hal::PlatformDevice& dev = g_boot->platform_devices[index];
-        const uint32_t cap = dev.kind == abi::kPlatformSun8iEmac ? kCapNet : kCapConsole;
+        const uint32_t cap = platform_cap(dev.kind);
         if (!(t->caps & cap)) return abi::kErrPerm;
         const uint64_t page = g_boot->page_size, offset = dev.phys & (page - 1u);
         hal::VirtAddr va = 0;
@@ -10660,7 +10666,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     }
     for (uint32_t i = 0; !irq_allowed && i < g_boot->platform_device_count; ++i) {
         const hal::PlatformDevice& dev = g_boot->platform_devices[i];
-        const uint32_t cap = dev.kind == abi::kPlatformSun8iEmac ? kCapNet : kCapConsole;
+        const uint32_t cap = platform_cap(dev.kind);
         irq_allowed = dev.irq && dev.irq == irq && (t->caps & cap);
     }
     if (!irq_allowed) {
