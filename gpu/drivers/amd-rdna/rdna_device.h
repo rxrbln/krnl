@@ -55,6 +55,8 @@ struct Device {
     bool z_dirty = false, s_cached = false, s_dirty = false;
     uint32_t s_offset = 0;
     uint32_t z_loads = 0, z_stores = 0, z_idle = 0, z_host = 0;
+    uint32_t hubp = 0, boot_flip = 0, flip_timeouts = 0;
+    uint64_t boot_scanout = 0;
     uint32_t arena = 0, psp_status = 0;
     abi::IoRing* ring = nullptr;
     Isa isa = Isa::kGfx103;

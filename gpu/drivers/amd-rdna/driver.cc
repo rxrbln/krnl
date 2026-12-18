@@ -1,4 +1,4 @@
-// AMD RDNA. Adopt the firmware's linear scanout without touching DCN.
+// AMD RDNA. Adopt the firmware's linear scanout and timings.
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_gfx11.h"
@@ -32,6 +32,68 @@ Device device;
 uint32_t mmhub_mc(const Device& d) {
     const uint32_t base = d.ip.base(kHwMmhub, 0);
     return d.ip.version(kHwMmhub) == ip_version(3, 0, 2) ? base + 0x86c : base + 0x8ec;
+}
+
+// Navi 23 DCN 3.0.2 (dimgrey_cavefish_ip_offset.h, dcn_3_0_2_offset.h).
+// HUBP and HUBPREQ use the same pipe stride. Only switch the primary
+// surface address on a running, uncompressed, linear firmware plane.
+constexpr uint32_t kDcn = 0x34c0, kFlip = 0x61b, kPrimary = 0x60a, kInUse = 0x625;
+constexpr uint32_t kImmediate = 2, kPending = 1u << 8;
+
+uint64_t plane_address(const Device& d, uint32_t reg) {
+    return d.read(reg) | (uint64_t{d.read(reg + 1) & 0xffffu} << 32);
+}
+
+bool plane_flip(Device& d, uint64_t address, bool immediate) {
+    const uint32_t h = d.hubp;
+    d.write(h + kFlip, (d.boot_flip & ~kImmediate) | (immediate ? kImmediate : 0));
+    // Writing the low half latches both halves. EARLIEST_INUSE confirms
+    // the change before the client can draw into the previous buffer.
+    d.write(h + kPrimary + 1, static_cast<uint32_t>(address >> 32));
+    d.write(h + kPrimary, static_cast<uint32_t>(address));
+    return d.wait(h + kFlip, kPending, 0, 50000) &&
+           d.wait(h + kInUse, ~0u, static_cast<uint32_t>(address), 50000) &&
+           plane_address(d, h + kInUse) == address;
+}
+
+bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
+    Device& d = *reinterpret_cast<Device*>(self);
+    if (!d.hubp || (off & 255u) || uint64_t{off} + self->fb_bytes > self->vram_bytes) return false;
+    if (off && (d.flip_timeouts || !d.gfx.ready)) return false;
+    if (d.gfx.ready && !gfx_ring_wait_idle(d, d.gfx) && off) return false;
+    d.flush();
+    if (plane_flip(d, d.boot_scanout + off, !vsync)) return true;
+    ++d.flip_timeouts;
+    // Return to the boot framebuffer before falling back to copies. If
+    // restore also fails, keep all potentially displayed allocations held.
+    if (!plane_flip(d, d.boot_scanout, true)) self->hw_lost = true;
+    return false;
+}
+
+void attach_scanout(Device& d) {
+    auto& b = d.base;
+    const uint64_t boot = reinterpret_cast<uintptr_t>(b.pixels) - d.vram;
+    const uint64_t base = uint64_t{d.read(kDcn + 0x493) & 0xffffffu} << 24;
+    const uint64_t limit = uint64_t{(d.read(kDcn + 0x494) & 0xffffffu) + 1} << 24;
+    if ((boot & 255u) || base != d.mc || base + d.bytes > limit ||
+        (uint64_t{d.read(kDcn + 0x495) & 0xffffffu} << 24) != d.physical) return;
+    uint32_t match = 0;
+    for (uint32_t i = 0; i < 5; ++i) {
+        const uint32_t h = kDcn + i * 0xdc;
+        if ((d.read(h + 0x5f3) & 0xdu) || plane_address(d, h + kPrimary) != base + boot) continue;
+        if (match || plane_address(d, h + kInUse) != base + boot ||
+            (d.read(h + 0x5e5) & 0xf7fu) != 8 || (d.read(h + 0x5e7) & 31u) ||
+            d.read(h + 0x5e9) || d.read(h + 0x5ea) != (b.width | (b.height << 16)) ||
+            (d.read(h + 0x607) & 0x3fffu) != b.pitch / 4 || (d.read(h + 0x609) & 15u) ||
+            (d.read(h + 0x61a) & 3u) || (d.read(h + kFlip) & 0x133f1u) ||
+            (d.read(h + 0x61c) & 0x500u)) return;
+        match = h;
+    }
+    if (!match) return;
+    d.hubp = match;
+    d.boot_flip = d.read(match + kFlip);
+    d.boot_scanout = base + boot;
+    b.hw_set_scanout = set_scanout;
 }
 
 void status(FbDev* self, gpu::Vec<char>& out) {
@@ -104,6 +166,15 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         }
         // GC registers are only valid once the RLC has booted the IMU and GFX.
         if (!d.gc_on) return;
+    }
+    if (d.isa == Isa::kGfx103) {
+        hex(" dcn_plane=", d.hubp);
+        hex(" flip_timeouts=", d.flip_timeouts);
+        if (d.hubp) {
+            hex(" dcn_addr=", d.read(d.hubp + kPrimary));
+            hex(" dcn_inuse=", d.read(d.hubp + kInUse));
+            hex(" dcn_flip=", d.read(d.hubp + kFlip));
+        }
     }
     hex(" pixel=", d.probe_pixel);
     hex(" depth=", d.probe_z);
@@ -310,6 +381,7 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
 void expose_vram(Device& d) {
     d.base.vram_bytes = d.bytes - (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
     d.base.tex_pitch_align = 256;
+    if (d.isa == Isa::kGfx103 && d.base.pipe_draw) attach_scanout(d);
 }
 } // namespace rdna
 
