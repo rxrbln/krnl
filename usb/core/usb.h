@@ -301,8 +301,10 @@ bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out);
 
 // Host Controller Drivers (usb/hcd/)
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci = nullptr);
 UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci = nullptr);
 UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 } // namespace usb

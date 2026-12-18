@@ -1,0 +1,28 @@
+// ABI for boot-discovered platform devices
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+namespace abi {
+
+// kDevMap with a boot-discovered device index in aux[0].
+inline constexpr uint32_t kDevMapPlatform = 18;
+enum PlatformDeviceKind : uint32_t {
+    kPlatformOhci = 1, kPlatformEhci, kPlatformSun8iEmac,
+    kPlatformA64AudioDai, kPlatformA64AudioDigital, kPlatformA64AudioAnalog, kPlatformA64AudioDma,
+};
+
+struct PlatformDevInfo {
+    uint64_t mmio_va;
+    uint32_t mmio_size;
+    uint32_t irq;
+    uint32_t kind;
+    uint8_t mac[6];
+    uint8_t reserved[6];
+};
+static_assert(sizeof(PlatformDevInfo) == 32);
+
+} // namespace abi

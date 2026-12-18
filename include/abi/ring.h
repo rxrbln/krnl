@@ -271,12 +271,14 @@ enum ConsoleDevKind : uint32_t {
     kConsoleDwApbMmio      = 6, // Synopsys DW-APB UART: 32-bit registers, reg-shift=2 (JH7110 / VisionFive 2)
 };
 
+inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;
+
 struct ConsoleDevInfo {
     uint32_t kind;
     uint32_t io_port;
     uint64_t mmio_va;
     uint32_t irq;
-    uint32_t reserved;
+    uint32_t flags;
 };
 
 struct BlkDevInfo {

@@ -7,6 +7,7 @@
 #include "abi/hwreg.h"
 #include "abi/isa.h"
 #include "abi/pci.h"
+#include "abi/platform.h"
 #include "abi/ring.h"
 #include "abi/tty.h"
 #include "abi/vdso.h"
@@ -75,6 +76,7 @@ void vdso_update_fixed() {
     d.magic = abi::kVdsoClockMagic;
     d.seq = s_odd;
     d.tsc_mode = static_cast<uint32_t>(abi::VdsoTscMode::kArchCounter);
+    d.counter_retry_mask = g_boot->counter_retry_mask;
     d.ns_mult = g_vdso_ns_mult;
     d.ns_shift = g_vdso_ns_shift;
     d.base_nsec = nsec;
@@ -4592,6 +4594,16 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kDevNull || fd.kind == FdKind::kDevZero) {
         return static_cast<int32_t>(sqe.len);
     }
+    if (fd.kind == FdKind::kDevKcons) {
+        if (!(g_boot->console_flags & abi::kConsoleScreenKeyboard) || !g_hal->console_write_screen ||
+            g_kcons_owner_id != static_cast<int32_t>(t->pid)) return abi::kErrPerm;
+        char text[256];
+        size_t n = 0;
+        if (!write_payload(t, sqe, text, sizeof(text), n)) return abi::kErrInval;
+        kern::SpinLockGuard guard(g_klog_lock);
+        g_hal->console_write_screen(text, n);
+        return static_cast<int32_t>(n);
+    }
     if (fd.kind == FdKind::kDevKlog) {
         // Servers log like the kernel does: into the ring and, through its owner, onto the console.
         const bool shm = (sqe.flags & abi::kSqeFlagShm) != 0;
@@ -7024,6 +7036,23 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kDevMapPlatform) {
+        const uint64_t index = sqe.aux[0];
+        if (index >= g_boot->platform_device_count) return abi::kErrNoEnt;
+        if (sqe.len != sizeof(abi::PlatformDevInfo)) return abi::kErrInval;
+        const hal::PlatformDevice& dev = g_boot->platform_devices[index];
+        const uint32_t cap = dev.kind == abi::kPlatformSun8iEmac ? kCapNet : kCapConsole;
+        if (!(t->caps & cap)) return abi::kErrPerm;
+        const uint64_t page = g_boot->page_size, offset = dev.phys & (page - 1u);
+        hal::VirtAddr va = 0;
+        const uint64_t bytes = (offset + dev.size + page - 1u) & ~(page - 1u);
+        const int32_t rc = dev_map_alloc(t, dev.phys - offset, bytes, hal::kMapDevice, &va);
+        if (rc != abi::kErrOk) return rc;
+        abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = dev.size, .irq = dev.irq,
+                                 .kind = dev.kind, .mac = {}, .reserved = {}};
+        for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
+        return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
+    }
     if (sqe.op_flags == abi::kDevMapPciDmaKeep) return set_dma_keep(*t, sqe);
     if (sqe.op_flags == abi::kDevMapPciCfgWrite) {
         // Owner-only masked write32 to the device-specific config region (no header/BAR access).
@@ -7366,6 +7395,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
             return abi::kErrPerm;
         }
+        if (info.present && g_hal->console_release_screen) {
+            kern::SpinLockGuard guard(g_klog_lock);
+            g_hal->console_release_screen();
+        }
         return abi::kErrOk;
     }
 
@@ -7381,7 +7414,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         .io_port = g_boot->console_io_port,
         .mmio_va = 0,
         .irq = g_boot->console_irq,
-        .reserved = 0,
+        .flags = g_boot->console_flags,
     };
 
     if (g_boot->console_phys != 0) {
@@ -7467,6 +7500,10 @@ bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages)
 
 // Contiguous pages that end at or below `limit` (0 = anywhere), for devices with short DMA addresses.
 hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit, kern::PageUse use) {
+    if (g_boot->dma_limit) {
+        if (!limit || limit > g_boot->dma_limit) limit = g_boot->dma_limit;
+        return g_pmm.alloc_contiguous_below(num_pages, static_cast<hal::PhysAddr>(limit), 0, use);
+    }
     const hal::PhysAddr pa = g_pmm.alloc_contiguous(num_pages, use);
     if (pa == 0 || limit == 0 || static_cast<uint64_t>(pa) + num_pages * g_boot->page_size <= limit) return pa;
     g_pmm.free_contiguous(pa, num_pages);
@@ -7475,6 +7512,11 @@ hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit, kern::PageUse us
 
 // A page that ends at or below `limit` (0 = anywhere). `from` is 0 for the first page of an object.
 hal::PhysAddr dma_alloc_page(uint64_t limit, size_t& from, kern::PageUse use) {
+    if (!limit) return g_pmm.alloc_page(use);
+    if (g_boot->dma_limit) {
+        if (limit > g_boot->dma_limit) limit = g_boot->dma_limit;
+        return g_pmm.alloc_page_below(static_cast<hal::PhysAddr>(limit), from, use);
+    }
     if (from == 0) {
         const hal::PhysAddr pa = g_pmm.alloc_page(use);
         if (pa == 0 || limit == 0 || static_cast<uint64_t>(pa) + g_boot->page_size <= limit) return pa;
@@ -7496,6 +7538,13 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
         const uint64_t size = static_cast<uint64_t>(o->npages) << page_shift;
         if (sqe.len == 0 || sqe.offset >= size || sqe.len > size - sqe.offset) return abi::kErrInval;
         if (range ? ((page_off | sqe.len) & (page_sz - 1u)) != 0 : sqe.len > page_sz - page_off) return abi::kErrInval;
+        if (g_boot->dma_limit) {
+            const size_t first = static_cast<size_t>(sqe.offset >> page_shift);
+            const size_t count = range ? sqe.len >> page_shift : 1u;
+            for (size_t i = 0; i < count; ++i) {
+                if (o->page(first + i) >= g_boot->dma_limit) return abi::kErrInval;
+            }
+        }
     }
     // The pin reference keeps the pages alive for the device until kShmUnmap or exit, also when not all addresses get out.
     kern::ShmRef* r = process_of(t).vm.shm_add(shm_id);
@@ -10609,6 +10658,11 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     if (!irq_allowed && (t->caps & kCapNet) != 0 && irq == g_boot->net_irq) {
         irq_allowed = true;
     }
+    for (uint32_t i = 0; !irq_allowed && i < g_boot->platform_device_count; ++i) {
+        const hal::PlatformDevice& dev = g_boot->platform_devices[i];
+        const uint32_t cap = dev.kind == abi::kPlatformSun8iEmac ? kCapNet : kCapConsole;
+        irq_allowed = dev.irq && dev.irq == irq && (t->caps & cap);
+    }
     if (!irq_allowed) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
@@ -12676,7 +12730,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kwrite(" " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n");
     if (ops.boot_report) ops.boot_report(kwrite_buf);
 
-    g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count);
+    g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count, boot.dma_limit);
     kern::String::set_allocator(&g_pmm, boot.phys_map_base);
     kern::PageHeap::direct_base = boot.phys_map_base;
     g_pmm.set_cpu_id_fn(ops.cpu_id);

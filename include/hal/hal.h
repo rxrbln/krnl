@@ -100,6 +100,14 @@ inline bool ctx_set_reg_from_table(const RegDesc* t, size_t n, TaskContext* ctx,
     return true;
 }
 
+struct PlatformDevice {
+    PhysAddr phys;
+    uint32_t size;
+    IrqId irq;
+    uint32_t kind;
+    uint8_t mac[6] = {};
+};
+
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.
 struct BootInfo {
     uint32_t abi_version;
@@ -108,6 +116,7 @@ struct BootInfo {
     uint32_t page_size;
     PhysAddr platform_blob;
     uint64_t timer_freq_hz;
+    uint32_t counter_retry_mask = 0; // Low bits unreliable at a counter carry, zero for ordinary reads
     VirtAddr user_vbase;       // Base virtual address of per-process user window
     size_t   user_vsize;       // Size of per-process user virtual window
     const MemRegion* mem_regions;
@@ -157,6 +166,10 @@ struct BootInfo {
     uint64_t acpi_rsdp = 0;        // 0 without ACPI tables
     const char* cmdline = nullptr; // Bootloader kernel command line (or nullptr)
     uint32_t acpi_bsp_apic_id = 0; // BSP hardware Local APIC ID for MSI/IOAPIC routing
+    const PlatformDevice* platform_devices = nullptr;
+    uint32_t platform_device_count = 0;
+    uint32_t console_flags = 0;
+    PhysAddr dma_limit = 0; // If nonzero, usable pages below this address are reserved for uncached DMA.
 };
 
 // Topology of one CPU as decoded by the arch HAL (x86: CPUID/APIC ID, Linux-compatible ids).
@@ -242,6 +255,8 @@ struct HalOps {
     // Non-UART console outputs (VGA text, early framebuffer); kept fed while a user-space
     // console server owns the UART. Null when the console is serial only.
     void (*console_write_screen)(const char* str, size_t len);
+    // Called when userspace maps the firmware framebuffer. Null for independent console surfaces.
+    void (*console_release_screen)() = nullptr;
     uint64_t (*timer_now)();
     // What timer_now reads, and why not something better; can change while running, the time does not jump then.
     const char* (*clock_source)() = nullptr;

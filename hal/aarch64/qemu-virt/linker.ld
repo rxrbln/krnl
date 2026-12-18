@@ -43,6 +43,7 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
+    _kernel_size = _kernel_end - _kernel_start;
     ASSERT(_kernel_end <= 0x48000000, "Kernel image exceeds the 128 MiB boot mapping")
 
     /DISCARD/ : {

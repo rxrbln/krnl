@@ -1,4 +1,4 @@
-/* AArch64 QEMU virt early boot entry and MMU/EL1 setup */
+/* AArch64 early boot entry and MMU/EL1 setup */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -38,10 +38,23 @@
     msr spsel, #1
 .endm
 
-/* x0 = physical address of the device tree. */
+/* x0 = physical address of Device Tree Blob (DTB). */
 _start:
+#ifdef KRNL_PINE_A64_PLUS
+    /* U-Boot validates the ARM64 Image header inside a Linux FIT payload. */
+    b    .Lboot
+    nop
+    .quad 0x200000                  /* Load offset from 0x40000000 */
+    .quad _kernel_size              /* Full image, including BSS and stacks */
+    .quad 2                         /* Little-endian, 4 KiB pages, RAM base placement */
+    .quad 0
+    .quad 0
+    .quad 0
+    .long 0x644d5241                /* ARM64 Image magic */
+    .long 0
+.Lboot:
+#endif
     enter_el1
-
     /* Set up EL1 boot stack (SP_EL1) */
     adrp x1, _stack_top
     add  x1, x1, :lo12:_stack_top

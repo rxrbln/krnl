@@ -1,17 +1,25 @@
-// AArch64 QEMU virt HAL (GIC, PL011, PL031 RTC, MMU, PCIe ECAM, SMP)
+// AArch64 HAL for QEMU virt and PINE A64+
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
 #include "hal/fdt.h"
 #include "abi/endian.h"
+#include "abi/vdso.h"
+#include "abi/ring.h"
 #include "../../common/arm_gic.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/cmdline.h"
 #include "../../common/fdt_cpus.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
 #include "../../common/psci.h"
+#ifdef KRNL_PINE_A64_PLUS
+#include "../pine-a64-plus/audio.h"
+#include "../pine-a64-plus/boot_screen.h"
+#include "../pine-a64-plus/platform.h"
+#endif
 
 extern "C" {
 
@@ -24,22 +32,47 @@ int64_t hal_psci_suspend(uint64_t function, uint64_t state, void* context, bool 
 
 namespace {
 
-constexpr uintptr_t kUartBase = 0x09000000;
-constexpr uintptr_t kUartDr   = kUartBase + 0x00;
-constexpr uintptr_t kUartFr   = kUartBase + 0x18;
-constexpr uint32_t  kUartFrTxff = 1u << 5;
+#ifdef KRNL_PINE_A64_PLUS
+constexpr bool kPine = true;
+pine::BootScreen g_screen;
+pine::Platform g_platform;
+pine::audio::Status g_audio_status = pine::audio::Status::disabled;
+bool g_dw_apb_uart = true;
+
+void boot_report(void (*put)(const char*, size_t)) {
+    constexpr char kSupplyFailed[] = "[hal] PINE A64+ audio: AXP803 headphone supply unavailable\n";
+    constexpr char kPllFailed[] = "[hal] PINE A64+ audio: PLL did not lock\n";
+    constexpr char kAudioReady[] = "[hal] PINE A64+ audio: headphone supply and PLL ready\n";
+    switch (g_audio_status) {
+    case pine::audio::Status::supply_failed:
+        put(kSupplyFailed, sizeof(kSupplyFailed) - 1);
+        break;
+    case pine::audio::Status::pll_failed:
+        put(kPllFailed, sizeof(kPllFailed) - 1);
+        break;
+    case pine::audio::Status::ready:
+        put(kAudioReady, sizeof(kAudioReady) - 1);
+        break;
+    case pine::audio::Status::disabled:
+        break;
+    }
+}
+#else
+constexpr bool kPine = false;
+#endif
+constexpr uintptr_t kUartBase = kPine ? 0x01c28000 : 0x09000000;
 
 constexpr uint32_t kIpiSgi   = 0;
 constexpr uint32_t kTimerIrq = 30;
 constexpr uint32_t kLocalIrqs = (1u << kIpiSgi) | (1u << kTimerIrq);
-constexpr uint32_t kUartIrq  = 33; // PL011 UART0 SPI 1 (32 + 1)
+constexpr uint32_t kUartIrq = kPine ? 32 : 33;
 
 hal::arm::Gic g_gic;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
-uint32_t g_ecam_buses = 256;
-uintptr_t g_ecam_base = 0x4010000000ULL;
-uintptr_t g_virtio_mmio_base = 0x0a000000ULL;
+uint32_t g_ecam_buses = kPine ? 0 : 256;
+uintptr_t g_ecam_base = kPine ? 0 : 0x4010000000ULL;
+uintptr_t g_virtio_mmio_base = kPine ? 0 : 0x0a000000ULL;
 
 struct TrapFrame;
 
@@ -96,17 +129,38 @@ inline void mmio_write32(uintptr_t addr, uint32_t val) {
 }
 
 void uart_putc_raw(char c) {
-    while ((mmio_read32(kUartFr) & kUartFrTxff) != 0) {}
-    mmio_write32(kUartDr, static_cast<uint32_t>(static_cast<uint8_t>(c)));
+#ifdef KRNL_PINE_A64_PLUS
+    if (g_dw_apb_uart) {
+        // U-Boot configured the baud rate and pins. A missing clock must not stall HDMI logging.
+        for (unsigned retry = 0; retry < 10000; ++retry) {
+            if (mmio_read32(g_uart_base + 0x14) & (1u << 5)) {
+                mmio_write32(g_uart_base, static_cast<uint8_t>(c));
+                break;
+            }
+        }
+        return;
+    }
+#endif
+    while ((mmio_read32(g_uart_base + 0x18) & (1u << 5)) != 0) {}
+    mmio_write32(g_uart_base, static_cast<uint8_t>(c));
 }
 
 void console_putc(char c) {
+#ifdef KRNL_PINE_A64_PLUS
+    g_screen.write(&c, 1);
+#endif
     if (c == '\n') uart_putc_raw('\r');
     uart_putc_raw(c);
 }
 
 void console_write(const char* str, size_t len) {
-    for (size_t i = 0; i < len; ++i) console_putc(str[i]);
+#ifdef KRNL_PINE_A64_PLUS
+    g_screen.write(str, len);
+#endif
+    for (size_t i = 0; i < len; ++i) {
+        if (str[i] == '\n') uart_putc_raw('\r');
+        uart_putc_raw(str[i]);
+    }
 }
 
 uint64_t timer_freq() {
@@ -115,10 +169,15 @@ uint64_t timer_freq() {
     return f;
 }
 
+// A64 UNKNOWN1 affects both the physical and virtual counter during carries.
+constexpr uint32_t kCounterRetryMask = kPine ? 0x3ffu : 0u;
+
 uint64_t timer_now() {
-    uint64_t t;
-    asm volatile("mrs %0, cntpct_el0" : "=r"(t));
-    return t;
+    return abi::read_stable_counter(kCounterRetryMask, [] {
+        uint64_t t;
+        asm volatile("mrs %0, cntpct_el0" : "=r"(t));
+        return t;
+    });
 }
 
 void timer_set_next(uint64_t deadline_ticks) {
@@ -138,6 +197,7 @@ bool irq_enable(hal::IrqId irq) {
 }
 
 hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
+    if (!g_virtio_mmio_base) return 0;
     for (uint32_t i = 0; i < 32; ++i) {
         const uintptr_t base = g_virtio_mmio_base + static_cast<uintptr_t>(i) * 0x200ULL;
         const uint32_t magic = mmio_read32(base + 0x00), dev_id = mmio_read32(base + 0x08);
@@ -148,14 +208,10 @@ hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
     return 0;
 }
 
-void discover_dtb_memory(uintptr_t& dtb_addr) {
+void discover_dtb_memory(uintptr_t dtb_addr) {
     g_mem.clear();
     // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
     const uintptr_t reserved_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
-    if (dtb_addr == 0) {
-        dtb_addr = 0x40000000; // QEMU virt places DTB at start of RAM when booting ELF directly
-    }
-
     hal::fdt::FdtView fdt;
     if (hal::fdt::FdtView::parse(dtb_addr, fdt)) {
         bool found_virtio = false;
@@ -174,7 +230,11 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
                 }
             } else if (n.has_compatible("arm,pl011")) {
                 uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) g_uart_base = static_cast<uintptr_t>(addr);
+                if (!n.get_reg(0, addr, sz) || !addr) return;
+                g_uart_base = static_cast<uintptr_t>(addr);
+#ifdef KRNL_PINE_A64_PLUS
+                g_dw_apb_uart = false;
+#endif
                 uint32_t irq = 0;
                 if (n.first_irq(irq) && irq != 0) g_uart_irq = irq;
             } else if (n.has_compatible("arm,cortex-a15-gic") || n.has_compatible("arm,gic-400")) {
@@ -189,13 +249,13 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
                 for (uint32_t i = 1; i <= n.redist_regions && n.get_reg(i, addr, size); ++i) {
                     (void)g_gic.add_redist_region(static_cast<uintptr_t>(addr), size);
                 }
-            } else if (n.has_compatible("pci-host-ecam-generic")) {
+            } else if (!kPine && n.has_compatible("pci-host-ecam-generic")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
                     g_ecam_base = static_cast<uintptr_t>(addr);
                     if ((sz >> 20) != 0 && (sz >> 20) < 256) g_ecam_buses = static_cast<uint32_t>(sz >> 20);
                 }
-            } else if (n.has_compatible("virtio,mmio")) {
+            } else if (!kPine && n.has_compatible("virtio,mmio")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
                     if (!found_virtio || static_cast<uintptr_t>(addr) < g_virtio_mmio_base) {
@@ -225,6 +285,9 @@ alignas(4096) uint64_t g_direct_l1[512]; // the first 512 GiB
 alignas(4096) uint64_t g_kern_l1[512];
 alignas(4096) uint64_t g_kern_l2[512];
 alignas(4096) uint64_t g_tail_l2[512]; // last, partly used GiB of RAM
+#ifdef KRNL_PINE_A64_PLUS
+alignas(4096) uint64_t g_screen_l2[512];
+#endif
 // Per-process root table; the user window's L2 and first L3 hang off l1[64]. IDs double as ASIDs.
 struct AspaceRec {
     uint64_t* l1;
@@ -251,6 +314,33 @@ constexpr uint64_t kRamAttr   = kDescValid | kAttrNorm | kApEl1Rw | kShInner | k
 constexpr uint64_t kRamBase   = 0x40000000ULL;
 constexpr uint64_t kBlock2M   = 0x200000ULL;
 uint64_t g_ram_end = kRamBase; // end of the identity-mapped RAM
+uint64_t g_dma_base = 0, g_dma_end = 0;
+
+bool uncached_ram(uint64_t pa) { return pa >= g_dma_base && pa < g_dma_end; }
+uint64_t ram_attrs(uint64_t pa) {
+    return uncached_ram(pa) ? (kRamAttr & ~kAttrNorm) | kAttrNc : kRamAttr;
+}
+
+#ifdef KRNL_PINE_A64_PLUS
+void screen_write(const char* text, size_t size) {
+    g_screen.write(text, size);
+}
+
+void init_boot_screen() {
+    if (!g_screen.phys) return;
+    // U-Boot's scanout lives at the top of DRAM, outside the allocator's cached map.
+    constexpr size_t kScreenSlot = (kUserVirtBase >> 30) - 1;
+    const uint64_t start = g_screen.phys & ~(kBlock2M - 1);
+    for (size_t i = 0; start + i * kBlock2M < g_screen.phys + g_screen.size; ++i)
+        g_screen_l2[i] = (start + i * kBlock2M) | kDescValid | kAttrNc | kApEl1Rw | kShInner | kAf | kPxn | kUxn;
+    g_kern_l1[kScreenSlot] = reinterpret_cast<uint64_t>(g_screen_l2) | kDescValid | kDescTable;
+    asm volatile("dsb ishst; isb" ::: "memory");
+    g_screen.attach((kScreenSlot << 30) + g_screen.phys - start);
+    constexpr char kBanner[] = "krnl on PINE A64+\n";
+    screen_write(kBanner, sizeof(kBanner) - 1);
+}
+#endif
+
 // 16-bit ASIDs (TCR.AS) when ID_AA64MMFR0_EL1.ASIDBits reports them.
 uint64_t kernel_tcr() {
     uint64_t mmfr0;
@@ -266,7 +356,10 @@ uint64_t kernel_tcr() {
 void init_aarch64_mmu() {
     g_kern_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
     g_kern_l1[1] = reinterpret_cast<uint64_t>(&g_kern_l2[0]) | kDescValid | kDescTable;
-    for (size_t i = 0; i < 64; ++i) g_kern_l2[i] = (kRamBase + i * kBlock2M) | kRamAttr; // enough to read the DTB
+    for (size_t i = 0; i < 64; ++i) {
+        const uint64_t pa = kRamBase + i * kBlock2M;
+        g_kern_l2[i] = pa | ram_attrs(pa); // enough to read the DTB
+    }
 
     const uint64_t mair = kMair;
     const uint64_t tcr = kernel_tcr();
@@ -304,7 +397,10 @@ void map_ram() {
     for (const hal::MemRegion& r : g_mem)
         if (r.size != 0 && r.base + r.size > end) end = r.base + r.size;
     if (end > kIdentityMax) end = kIdentityMax;
-    for (size_t i = 0; i < 512 && kRamBase + i * kBlock2M < end; ++i) g_kern_l2[i] = (kRamBase + i * kBlock2M) | kRamAttr;
+    for (size_t i = 0; i < 512 && kRamBase + i * kBlock2M < end; ++i) {
+        const uint64_t pa = kRamBase + i * kBlock2M;
+        g_kern_l2[i] = pa | ram_attrs(pa);
+    }
     for (uint64_t pa = kRamBase + kGiB; pa < end; pa += kGiB) {
         if (end - pa >= kGiB) {
             g_kern_l1[pa >> 30] = pa | kRamAttr;
@@ -428,7 +524,8 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
         if ((pte & (1ULL << 7)) == 0) f |= hal::kMapWrite;
         if ((pte & kUxn) == 0) f |= hal::kMapExec;
         if ((pte & (7ULL << 2)) == kAttrDev) f |= hal::kMapDevice;
-        if ((pte & (7ULL << 2)) == kAttrNc) f |= hal::kMapDevice | hal::kMapWriteCombine;
+        if ((pte & (7ULL << 2)) == kAttrNc && !uncached_ram(pte & 0x0000FFFFFFFFF000ULL))
+            f |= hal::kMapDevice | hal::kMapWriteCombine;
         *out_flags = f;
     }
     return true;
@@ -451,7 +548,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     uint64_t attr = (flags & hal::kMapDevice)
         ? ((flags & hal::kMapWriteCombine) ? (kAttrNc | kShInner) : kAttrDev)
-        : (kAttrNorm | kShInner);
+        : ((uncached_ram(pa) ? kAttrNc : kAttrNorm) | kShInner);
     uint64_t ap = (flags & hal::kMapWrite) ? kApEl0Rw : kApEl0Ro;
     uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf | kNg | kPxn;
     if ((flags & hal::kMapExec) == 0) pte |= kUxn;
@@ -490,9 +587,7 @@ void phys_zero(hal::PhysAddr pa, size_t len) {
 }
 
 // Numbers the CPUs, the boot CPU first, and allocates their records.
-void init_cpu_records(uintptr_t dtb_addr) {
-    hal::fdt::FdtView fdt;
-    if (!hal::fdt::FdtView::parse(dtb_addr, fdt)) return;
+void init_cpu_records(const hal::fdt::FdtView& fdt) {
     const uint32_t cap = hal::fdt::count_cpus(fdt) + 1u;
     auto* nodes = static_cast<hal::fdt::CpuNode*>(
         g_mem.alloc(cap * sizeof(hal::fdt::CpuNode), g_ram_end));
@@ -596,6 +691,7 @@ void fpu_restore(const uint8_t* p) {
 }
 
 uint64_t rtc_read_epoch() {
+    if (kPine) return 1767225600ULL;
     // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
     const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(0x09010000UL);
     return (sec >= 1577836800u) ? static_cast<uint64_t>(sec) : 1767225600ULL;
@@ -871,6 +967,19 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
     halt();
 }
 
+[[noreturn]] void reboot() {
+    asm volatile("dsb sy" ::: "memory");
+    if (g_psci.available()) (void)g_psci.call(hal::psci::kSystemReset);
+#ifdef KRNL_PINE_A64_PLUS
+    constexpr uintptr_t kWatchdog = 0x01c20ca0;
+    mmio_write32(kWatchdog + 0x14, 1u); // Reset the whole SoC.
+    mmio_write32(kWatchdog + 0x18, 1u); // Enable the watchdog at the shortest timeout.
+    mmio_write32(kWatchdog + 0x10, (0x0a57u << 1) | 1u);
+    asm volatile("dsb sy" ::: "memory");
+#endif
+    halt();
+}
+
 } // namespace
 
 static void handle_trap(TrapFrame* frame, uint64_t kind) {
@@ -963,21 +1072,52 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
 }
 
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
+    if (kPine) {
+        // Match MemMap's reservation of the kernel through the next 2 MiB boundary.
+        g_dma_base = (reinterpret_cast<uintptr_t>(_kernel_end) + kBlock2M - 1u) & ~(kBlock2M - 1u);
+        g_dma_end = g_dma_base + 32 * 1024 * 1024;
+    }
     init_aarch64_mmu(); // first: without it unaligned accesses fault
     uint64_t mpidr;
     asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     init_cpu_record(g_cpu[0], 0, mpidr & 0xFF00FFFFFFULL);
     set_this_cpu(g_cpu[0]);
-    g_gic.set_v2(0x08000000, 0x08010000); // QEMU virt, unless the device tree says otherwise
+    g_gic.set_v2(kPine ? 0x01c81000 : 0x08000000, kPine ? 0x01c82000 : 0x08010000);
+    if (!dtb_addr) dtb_addr = kRamBase;
+    if (kPine && (dtb_addr < kRamBase || dtb_addr >= 0x48000000 ||
+                  !hal::fdt::FdtView::is_valid(dtb_addr, 0x48000000 - dtb_addr))) {
+        constexpr char kMissingTree[] = "[hal] PINE A64+ requires a DTB in the first 128 MiB of RAM\n";
+        console_write(kMissingTree, sizeof(kMissingTree) - 1);
+        halt();
+    }
     discover_dtb_memory(dtb_addr);
-    if (hal::fdt::FdtView fdt; hal::fdt::FdtView::parse(dtb_addr, fdt)) g_mem.reserve(dtb_addr, fdt.header().totalsize);
+    hal::fdt::FdtView fdt;
+    const bool have_dtb = hal::fdt::FdtView::parse(dtb_addr, fdt);
+    if (have_dtb) g_mem.reserve(dtb_addr, fdt.header().totalsize);
+#ifdef KRNL_PINE_A64_PLUS
+    fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
+    g_screen.discover(fdt);
+    if (g_screen.phys) g_mem.clip(g_screen.phys & ~(kBlock2M - 1));
+#endif
     map_ram();
-    if (hal::fdt::FdtView fdt; hal::fdt::FdtView::parse(dtb_addr, fdt)) g_psci.init(fdt, g_mem, g_ram_end);
-    init_cpu_records(dtb_addr);
+#ifdef KRNL_PINE_A64_PLUS
+    init_boot_screen();
+    const char* args = hal::fdt::bootargs(dtb_addr);
+    const bool graphical = g_screen.phys && args && hal::cmdline_has(args, "pine.gui=1");
+    const bool fel = args && hal::cmdline_has(args, "pine.fel=1");
+    if (args && hal::cmdline_has(args, "pine.audio=1"))
+        g_audio_status = pine::audio::enable(timer_now, timer_freq() / 1000u);
+    g_platform.discover(fdt, fel, g_audio_status == pine::audio::Status::ready);
+    g_platform.enable();
+#endif
+    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+    if (have_dtb) {
+        g_psci.init(fdt, g_mem, g_ram_end);
+        if (g_psci.available()) init_cpu_records(fdt);
+    }
     (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
     g_gic.init_distributor(g_cpu[0].gic);
 
-    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
@@ -985,7 +1125,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     const hal::HalOps ops{
         .console_putc = console_putc,
         .console_write = console_write,
+#ifdef KRNL_PINE_A64_PLUS
+        .console_write_screen = screen_write,
+        .console_release_screen = [] { g_screen.pixels = nullptr; },
+#else
         .console_write_screen = nullptr,
+#endif
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,
@@ -1021,15 +1166,18 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .reboot = kPine || g_psci.available() ? reboot : nullptr,
         .aspace_query_page = aspace_query_page,
-        .rtc_unix_secs = []() -> uint64_t {
-            // ARM PL031 RTC at 0x09010000 on QEMU virt (RTCDR = Unix epoch seconds)
-            return static_cast<uint64_t>(*reinterpret_cast<volatile uint32_t*>(0x09010000ULL));
+        .rtc_unix_secs = kPine ? nullptr : +[]() -> uint64_t {
+            return mmio_read32(0x09010000);
         },
         .wait_for_interrupt = wait_for_interrupt,
         .idle_state = idle_state,
         .idle_enter = idle_enter,
         .cpu_topology = cpu_topology,
+#ifdef KRNL_PINE_A64_PLUS
+        .boot_report = boot_report,
+#endif
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);
@@ -1043,6 +1191,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .page_size = 4096,
         .platform_blob = static_cast<hal::PhysAddr>(dtb_addr),
         .timer_freq_hz = timer_freq(),
+        .counter_retry_mask = kCounterRetryMask,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem.begin(),
@@ -1050,7 +1199,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
-        .console_kind = 2, // kConsolePl011Mmio
+#ifdef KRNL_PINE_A64_PLUS
+        .console_kind = g_dw_apb_uart ? abi::kConsoleDwApbMmio : abi::kConsolePl011Mmio,
+#else
+        .console_kind = abi::kConsolePl011Mmio,
+#endif
         .console_io_port = 0,
         .console_irq = g_uart_irq,
         .reserved_pad = 0,
@@ -1062,11 +1215,24 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .blk_irq = blk_irq,
         .net_irq = net_irq,
         .arch_name = "aarch64",
-        .platform_name = "qemu-virt",
+        .platform_name = kPine ? "pine-a64-plus" : "qemu-virt",
+#ifdef KRNL_PINE_A64_PLUS
+        .fb_phys = graphical ? g_screen.phys : 0,
+        .fb_width = g_screen.width,
+        .fb_height = g_screen.height,
+        .fb_pitch = g_screen.stride * 4u,
+        .fb_bpp = 32,
+#endif
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = kDirectBase,
         .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
+#ifdef KRNL_PINE_A64_PLUS
+        .platform_devices = g_platform.devices,
+        .platform_device_count = g_platform.count,
+        .console_flags = g_screen.phys && !graphical ? abi::kConsoleScreenKeyboard : 0u,
+        .dma_limit = g_dma_end,
+#endif
     };
 
     kern_main(ops, boot);

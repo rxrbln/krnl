@@ -64,11 +64,12 @@ void Pmm::set_range_free(size_t idx, size_t count) {
     while (count != 0) {
         const size_t bit = idx % 32u;
         size_t n = count < 32u - bit ? count : 32u - bit;
-        if (idx < zones_[1].begin && n > zones_[1].begin - idx) n = zones_[1].begin - idx;
+        Zone& z = zone_of(idx);
+        if (n > z.end - idx) n = z.end - idx;
         const uint32_t mask = (n == 32u ? ~0u : (1u << n) - 1u) << bit;
         const auto added = static_cast<size_t>(__builtin_popcount(mask & ~bitmap_[idx / 32u]));
         bitmap_[idx / 32u] |= mask;
-        zone_of(idx).free += added;
+        z.free += added;
         free_pages_ += added;
         idx += n;
         count -= n;
@@ -96,7 +97,8 @@ size_t Pmm::cached_pages() const {
     return total;
 }
 
-void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base, uint32_t cpus) {
+void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base, uint32_t cpus,
+               hal::PhysAddr dma_end) {
     constexpr hal::PhysAddr kMask = kPageSize - 1;
     constexpr uint64_t kLowEnd = 1ULL << 32;
     segments_ = nullptr;
@@ -162,6 +164,8 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     // The metadata goes into the highest region with room, away from memory that devices need.
     hal::PhysAddr meta_pa = 0, meta_end = 0;
     each_region([&](hal::PhysAddr s, hal::PhysAddr e) {
+        if (s < dma_end) s = dma_end;
+        if (e <= s) return;
         if (e - s >= meta_bytes && (meta_end == 0 || s > meta_pa)) meta_pa = s, meta_end = s + meta_bytes;
     });
     if (meta_end == 0) return;
@@ -175,19 +179,24 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     for (uint32_t c = 0; c < cpus; ++c) mags_[c].lock.reset();
     mag_count_ = cpus;
 
-    size_t low_pages = 0;
+    size_t low_pages = 0, dma_pages = 0;
     each_segment([&](hal::PhysAddr s, hal::PhysAddr e) {
         const auto n = static_cast<size_t>((e - s) >> kPageShift);
         segments_[segment_count_++] = Segment{s, managed_pages_, n};
+        if (s < dma_end) {
+            const auto below = static_cast<size_t>((dma_end - s) >> kPageShift);
+            dma_pages = managed_pages_ + (below < n ? below : n + 1u);
+        }
         if (static_cast<uint64_t>(s) < kLowEnd) {
             const uint64_t below = (kLowEnd - s) >> kPageShift;
             low_pages = managed_pages_ + (below < n ? static_cast<size_t>(below) : n + 1u);
         }
         managed_pages_ += n + 1u;
     });
-    zones_[0] = Zone{.begin = 0, .end = low_pages, .free = 0, .hint = {}};
+    dma_zone_ = Zone{.begin = 0, .end = dma_pages, .free = 0, .hint = {}};
+    zones_[0] = Zone{.begin = dma_pages, .end = low_pages, .free = 0, .hint = {}};
     zones_[1] = Zone{.begin = low_pages, .end = managed_pages_, .free = 0, .hint = {}};
-    for (size_t& hint : zones_[1].hint) hint = low_pages;
+    for (Zone& zone : zones_) for (size_t& hint : zone.hint) hint = zone.begin;
 
     each_region([&](hal::PhysAddr s, hal::PhysAddr e) {
         const hal::PhysAddr before = e < meta_pa ? e : meta_pa, after = s > meta_end ? s : meta_end;
@@ -467,6 +476,14 @@ void Pmm::free_page(hal::PhysAddr pa) {
     }
     if ((rc & kMaxRefs) > 1u) return;
     __atomic_fetch_sub(&used_[rc >> kUseShift], 1u, __ATOMIC_RELAXED);
+
+    if (idx < dma_zone_.end) {
+        lock();
+        set_free(idx);
+        unlock();
+        __atomic_fetch_add(&free_pages_, 1u, __ATOMIC_RELAXED);
+        return;
+    }
 
     const hal::CpuId cpu = current_cpu_idx();
     PerCpuMag& mag = mags_[cpu];

@@ -156,6 +156,11 @@ LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
+ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
+# The Pine A64+ uses the ARM64 HAL with an Allwinner board configuration.
+HAL_DIR := hal/aarch64/qemu-virt
+HAL_PLATFORM_FLAGS := -DKRNL_PINE_A64_PLUS
+endif
 ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
 BOARD_DIR := $(HAL_DIR)
@@ -445,6 +450,31 @@ all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
 
+ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
+PINE_UBOOT ?= build/pine-firmware/u-boot
+PINE_DTB ?= $(PINE_UBOOT)/arch/arm/dts/sun50i-a64-pine64-plus.dtb
+PINE_MKIMAGE ?= $(PINE_UBOOT)/tools/mkimage
+PINE_IMAGE := $(BUILD_DIR)/krnl-pine-a64-plus.img
+
+.PHONY: pine-sd
+pine-sd: $(PINE_IMAGE)
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	llvm-objcopy -O binary $< $@
+
+$(BUILD_DIR)/pine-a64-plus.itb: $(BUILD_DIR)/krnl.bin $(PINE_DTB) hal/aarch64/pine-a64-plus/krnl.its
+	cp $(PINE_DTB) $(BUILD_DIR)/sun50i-a64-pine64-plus.dtb
+	cp hal/aarch64/pine-a64-plus/krnl.its $(BUILD_DIR)/krnl.its
+	$(PINE_MKIMAGE) -f $(BUILD_DIR)/krnl.its $@
+
+$(BUILD_DIR)/boot.scr: hal/aarch64/pine-a64-plus/boot.cmd
+	@mkdir -p $(dir $@)
+	$(PINE_MKIMAGE) -A arm64 -T script -C none -n 'krnl PINE A64+' -d $< $@
+
+$(PINE_IMAGE): $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $(PINE_UBOOT)/u-boot-sunxi-with-spl.bin scripts/mk-pine-sd.py
+	python3 scripts/mk-pine-sd.py $(PINE_UBOOT)/u-boot-sunxi-with-spl.bin $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $@
+endif
+
 ifeq ($(PLATFORM),visionfive2)
 FIT_FDT_LOAD_ADDR ?= 0x46000000
 VF2_DTS_DIR := hal/riscv64/visionfive2/dts
@@ -486,7 +516,7 @@ endif
 
 $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -c $< -o $@
+	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 run: $(TARGET) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
@@ -494,6 +524,9 @@ ifeq ($(ARCH),mips64)
 else ifeq ($(PLATFORM),visionfive2)
 	@echo "VisionFive 2 FIT image: $(BUILD_DIR)/vf2.itb"
 	@echo "Copy vf2.itb to the board boot medium and boot it from U-Boot (e.g. bootm)."
+	@exit 1
+else ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
+	@echo "Use make ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1 pine-sd"
 	@exit 1
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
@@ -699,7 +732,7 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	rm -f $@ && $(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/memops.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/memops.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h user/common/terminal_input.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
@@ -824,7 +857,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/blk-srv/partitions.h $(USER_DIR
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 sun8i-emac $(USB_NET_DRVS)
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
 NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
@@ -1365,7 +1398,7 @@ $(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/open_files.h user/common/p
 	$(CXX) $(USER_CXXFLAGS) -c fs/p9-srv/main.cc -o $(USER_DIR)/p9-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/p9-srv.o $(USER_LIB)
 
-$(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/nfs-srv/main.cc -o $(USER_DIR)/nfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nfs-srv.o $(USER_LIB)
@@ -1460,6 +1493,7 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc user/common/open_files.h user/commo
 
 SND_DRV_OBJS := \
 	$(USER_DIR)/snd_probe.o \
+	$(USER_DIR)/snd_a64_audio.o \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
 	$(USER_DIR)/snd_usb_audio.o \
@@ -1467,6 +1501,10 @@ SND_DRV_OBJS := \
 	$(USB_CLIENT_OBJS)
 
 $(USER_DIR)/snd_probe.o: snd/drivers/probe.cc $(SND_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_a64_audio.o: snd/drivers/sun50i-a64/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -2004,9 +2042,9 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/common/*.h include/hal/*.h include/abi/*.h)
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/common/*.h include/hal/*.h include/abi/*.h)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
 KERN_HDRS := $(wildcard kern/*.h include/hal/*.h include/abi/*.h)

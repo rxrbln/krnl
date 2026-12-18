@@ -38,12 +38,12 @@ bool match_cls(const char* ln, size_t ll, const char* tag) {
 size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
     if (!out || max_cards == 0) return 0;
     usr::Vec<char> pbuf;
-    if (!usr::read_all(ring, "/dev/pci", pbuf)) return 0;
+    const bool has_pci = usr::read_all(ring, "/dev/pci", pbuf);
 
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 230)));
     size_t found = 0;
-    // Pass 0: Intel HDA (cls=04:03), Pass 1: Intel AC'97 (cls=04:01), then USB
-    for (int pass = 0; pass < 2 && found < max_cards; ++pass) {
+    if (SndDev* audio = probe_a64_audio(ring)) out[found++] = audio;
+    for (int pass = 0; has_pci && pass < 2 && found < max_cards; ++pass) {
         const char* want_cls = pass == 0 ? "cls=04:03" : "cls=04:01";
         const char* p = pbuf.data();
         while (*p != '\0' && found < max_cards) {

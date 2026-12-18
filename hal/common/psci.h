@@ -9,7 +9,8 @@
 
 namespace hal::psci {
 
-inline constexpr uint64_t kVersion = 0x84000000u, kFeatures = 0x8400000Au, kSystemOff = 0x84000008u;
+inline constexpr uint64_t kVersion = 0x84000000u, kFeatures = 0x8400000Au;
+inline constexpr uint64_t kSystemOff = 0x84000008u, kSystemReset = 0x84000009u;
 inline constexpr uint64_t kCpuSuspend = 0xC4000001u, kCpuOn = 0xC4000003u;
 
 struct State {
@@ -36,17 +37,18 @@ public:
 
     uint32_t count() const { return count_; }
     const State& operator[](uint32_t i) const { return states_[i]; }
+    bool available() const { return available_; }
 
     void init(const fdt::FdtView& fdt, MemMap& map, uint64_t limit) {
-        bool standard = false;
         fdt.walk([&](const fdt::Node& n) {
             if (!n.has_compatible("arm,psci-1.0") && !n.has_compatible("arm,psci-0.2")) return;
             uint32_t len = 0;
-            const uint8_t* method = n.prop("method", &len);
-            standard = true;
-            smc = len == 4 && !method[3] && fdt::detail::str_eq(reinterpret_cast<const char*>(method), "smc");
+            const auto* method = reinterpret_cast<const char*>(n.prop("method", &len));
+            if (!method || len != 4 || method[3] != '\0') return;
+            smc = fdt::detail::str_eq(method, "smc");
+            available_ = smc || fdt::detail::str_eq(method, "hvc");
         });
-        if (standard) find_states(fdt, map, limit);
+        if (available_) find_states(fdt, map, limit);
     }
 
 private:
@@ -103,6 +105,7 @@ private:
 
     State* states_ = nullptr;
     uint32_t count_ = 0;
+    bool available_ = false;
 };
 
 } // namespace hal::psci

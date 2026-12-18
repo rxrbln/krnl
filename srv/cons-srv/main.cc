@@ -2,10 +2,12 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/input.h"
 #include "common/ready_files.h"
 #include "abi/tty.h"
 #include "common/memops.h"
 #include "common/ring_client.h"
+#include "common/terminal_input.h"
 #include "parport.h"
 #include "usr/usr.h"
 #include "../../gpu/core/mem.h"
@@ -26,6 +28,7 @@ public:
     uint32_t size() const { return len_; }
     bool empty() const { return len_ == 0; }
     bool full() const { return len_ >= limit_; }
+    uint32_t available() const { return limit_ - len_; }
     char at(uint32_t i) const { return buf_[(head_ + i) & (cap_ - 1u)]; }
     char back() const { return at(len_ - 1u); }
 
@@ -94,6 +97,9 @@ public:
     }
     size_t push(const char* s, size_t n) { return bytes_.push(s, n); }
     bool push(char c) { return bytes_.push(c); }
+    void push_key_sequence(const char* s, size_t n) {
+        if (raw_ && n <= bytes_.available()) (void)bytes_.push(s, n);
+    }
     // Ctrl-D: what was typed of the line can be read. If that is nothing, a read gets end-of-file.
     void end_input() {
         if (ends_.size() < kMostEnds) (void)ends_.push(taken_ + bytes_.size());
@@ -886,7 +892,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ptys.init(ring);
 
     // From here the kernel hands its log lines to us instead of writing the UART itself.
-    const int32_t kcons_fd = usr::p9_open(ring, "/dev/kcons", abi::kOpenRead);
+    const bool screen_keyboard = dev.flags & abi::kConsoleScreenKeyboard;
+    const int32_t kcons_fd = usr::p9_open(ring, "/dev/kcons",
+        abi::kOpenRead | (screen_keyboard ? abi::kOpenWrite : 0u));
+    auto write_screen = [&](const char* text, size_t n) {
+        if (!screen_keyboard || kcons_fd < 0) return;
+        while (n) {
+            const int32_t written = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, kcons_fd,
+                reinterpret_cast<uintptr_t>(text), static_cast<uint32_t>(n), 0, 118));
+            if (written <= 0) return;
+            n -= static_cast<size_t>(written);
+            text += written;
+        }
+    };
     auto drain_klog = [&]() {
         if (kcons_fd < 0) return;
         char kbuf[512];
@@ -926,10 +944,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         (void)u.rx.push(c);
     };
 
+    auto tty_write = [&](UartPort& u, const char* text, size_t n) {
+        hw_write(u.dev, text, n, &u.stage);
+        if (&u == &uarts[0]) write_screen(text, n);
+    };
     auto rx_input = [&](UartPort& u, char ch) {
         const bool echo = u.tty.echoes(u.rx);
         if (u.tty.signals && ch == 0x03 && (!u.rx.raw() || u.fg_pid != 0)) {
-            if (echo || u.rx.raw()) hw_write(u.dev, "^C\n", 3, &u.stage);
+            if (echo || u.rx.raw()) tty_write(u, "^C\n", 3);
             send_sigint(u);
         } else if (u.rx.raw()) {
             if (echo) hw_putc_raw(u.dev, ch, &u.stage);
@@ -937,13 +959,43 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (ch == kCtrlD) {
             push_rx_char(u, ch);
         } else if (ch == '\r' || ch == '\n') {
-            if (echo) hw_write(u.dev, "\n", 1, &u.stage);
+            if (echo) tty_write(u, "\n", 1);
             push_rx_char(u, '\n');
         } else if (ch == '\b' || ch == 0x7F) {
-            if (u.rx.erase() && echo) hw_write(u.dev, "\b \b", 3, &u.stage);
+            if (u.rx.erase() && echo) tty_write(u, "\b \b", 3);
         } else if (ch == 0x03 || (ch >= 0x20 && ch < 0x7F)) {
-            if (echo && ch != 0x03) hw_putc_raw(u.dev, ch, &u.stage);
+            if (echo && ch != 0x03) tty_write(u, &ch, 1);
             push_rx_char(u, ch);
+        }
+    };
+
+    constexpr size_t kKeyBytes = 16u * sizeof(abi::InputEvent);
+    const int32_t key_shm = screen_keyboard ? usr::ring_call(ring,
+        usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kKeyBytes, 0, 130)) : -1;
+    const auto* keys = key_shm > 0
+        ? reinterpret_cast<const abi::InputEvent*>(usr::shm_map(ring, static_cast<uint32_t>(key_shm))) : nullptr;
+    int32_t kbd_fd = -1;
+    auto drain_keyboard = [&]() {
+        if (!keys) return;
+        if (kbd_fd < 0) kbd_fd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
+        if (kbd_fd < 0) return;
+        abi::Sqe read = usr::make_sqe(abi::OpCode::kRead, kbd_fd, 0, kKeyBytes, 0, 131);
+        read.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        read.aux[0] = static_cast<uint32_t>(key_shm);
+        const int32_t n = usr::ring_call(ring, read);
+        if (n < 0 && n != abi::kErrAgain) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, kbd_fd, 0, 0, 0, 132));
+            kbd_fd = -1;
+        }
+        for (int32_t i = 0; n > 0 && i < n / static_cast<int32_t>(sizeof(*keys)); ++i) {
+            const auto& key = keys[i];
+            if (key.type != static_cast<uint16_t>(abi::InputEvType::kKey) || key.value != 1) continue;
+            if (!key.ascii) {
+                const char* sequence = usr::terminal_key_sequence(key.code);
+                if (sequence) uarts[0].rx.push_key_sequence(sequence, usr::cstr_len(sequence));
+                continue;
+            }
+            rx_input(uarts[0], usr::terminal_ascii(key));
         }
     };
 
@@ -1003,6 +1055,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     int32_t r = 1;
     for (;;) {
         drain_klog();
+        drain_keyboard();
         // Poll UART RX on all present ports even while no task is reading so Ctrl-C
         // terminates the running foreground process immediately and secondary ports don't overrun.
         bool parked = false;
@@ -1024,9 +1077,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             recv.aux[0] = uarts[0].dev.irq;
         }
         if (kcons_fd >= 0) recv.op_flags |= abi::kIpcRecvWakeKlog;
-        if (parked && rx_wait_ms) {
+        if (keys || (parked && rx_wait_ms)) {
             recv.op_flags |= abi::kIpcRecvTimeout;
-            recv.aux[1] = rx_wait_ms;
+            recv.aux[1] = keys ? kRxPollMs : rx_wait_ms;
         }
         r = usr::ipc_recv(ring, recv);
         // Kernel lines logged before this request was sent print before its text.
@@ -1288,7 +1341,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (u.rx.raw() && !console) {
                     for (size_t i = 0; i < n; ++i) hw_putc_raw(u.dev, src[i], &u.stage);
                 } else {
-                    hw_write(u.dev, src, n, &u.stage);
+                    tty_write(u, src, n);
                 }
                 reply_status = static_cast<uint32_t>(n);
             }

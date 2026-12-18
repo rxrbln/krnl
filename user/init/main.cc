@@ -327,20 +327,44 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // blk-srv and the other class drivers are waiting for it.
     ManagedSvc& usb = daemons[11];
-    if (file_contains(ring, "/dev/pci", "cls=0c:03")) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
+    const bool board_usb = file_contains(ring, "/dev/dt", "compat=allwinner,sun50i-a64-ohci");
+    if (board_usb || file_contains(ring, "/dev/pci", "cls=0c:03"))
+        usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
+    if (board_usb && usb.pid >= 0) {
+        ManagedSvc& hid = daemons[5];
+        hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
+    }
 
     // Only root= names a disk to mount; otherwise /ext2 is in memory.
-    VolumeArgs root_args;
+    VolumeArgs root_args, nfs_args;
+    bool pine_graphical = false;
+    bool pine_audio = false;
     {
         usr::Vec<char> line;
         const char* root = nullptr;
+        const char* nfs = nullptr;
         size_t len = 0;
         if (usr::read_all(ring, "/proc/cmdline", line))
-            for (const char* p = line.data(); *p; ++p)
-                if ((p == line.data() || p[-1] == ' ') && starts_with(p, "root=")) root = p + 5;
+            for (const char* p = line.data(); *p; ++p) {
+                if (p != line.data() && p[-1] != ' ') continue;
+                if (starts_with(p, "root=")) root = p + 5;
+                if (starts_with(p, "nfs=")) nfs = p + 4;
+                if (board_usb && starts_with(p, "pine.gui=1") && (!p[10] || p[10] == ' ' || p[10] == '\n'))
+                    pine_graphical = true;
+                if (board_usb && starts_with(p, "pine.audio=1") && (!p[12] || p[12] == ' ' || p[12] == '\n'))
+                    pine_audio = true;
+            }
         while (root && root[len] && root[len] != ' ' && root[len] != '\n') ++len;
         if (len) root_args.set(root, len, "/ext2", " rw root"), daemons[3].args = root_args.text.data();
         daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer, daemons[3].args);
+        size_t nfs_len = 0;
+        while (nfs && nfs[nfs_len] && nfs[nfs_len] != ' ' && nfs[nfs_len] != '\n') ++nfs_len;
+        if (nfs_len) {
+            ManagedSvc& service = daemons[9];
+            nfs_args.set(nfs, nfs_len, "/nfs", "");
+            service.args = nfs_args.text.data();
+            service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
+        }
     }
     if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
 
@@ -355,17 +379,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
-#ifdef KRNL_GUI
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
-    daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
-    daemons[6].pid = spawn_with_caps(ring, daemons[6].name, daemons[6].caps, abi::kSpawnServer);
-    // Without a client the kernel powers off, and a driver may take a while to set up the display.
-    if (daemons[6].pid >= 0) wait_for_service(ring, "/dev/dri/card0", daemons[6].pid);
-    (void)spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0);
+#ifdef KRNL_GUI
+    const bool graphical = true;
 #else
-    // 4. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
-    // so hello (#6) cannot preempt init and claim PID #7 before sh is spawned on slower targets.
-    {
+    const bool graphical = pine_graphical;
+#endif
+    bool terminal_started = false;
+    if (graphical) {
+        ManagedSvc& hid = daemons[5];
+        ManagedSvc& gpu = daemons[6];
+        if (hid.pid < 0) hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
+        gpu.pid = spawn_with_caps(ring, gpu.name, gpu.caps, abi::kSpawnServer);
+        if (gpu.pid >= 0) wait_for_service(ring, "/dev/dri/card0", gpu.pid);
+        if (!pine_graphical || (gpu.pid >= 0 && file_contains(ring, "/dev/fb0/ctl", "drv=boot-fb"))) {
+            terminal_started = spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0) >= 0;
+        } else if (gpu.pid >= 0 && stop_service(ring, gpu.name, gpu.pid)) {
+            gpu.pid = -1;
+        }
+    }
+    // Spawn hello and the text shell in one batch so they are both ready before either runs.
+    if (!terminal_started) {
         static constexpr char kHello[] = "hello";
         static constexpr char kSh[] = "sh";
         abi::Sqe s1 = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
@@ -377,17 +411,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::sys_ring_enter(&ring, 0);
         ring.cq_head = ring.cq_tail;
     }
-#endif
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
     if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     // The first read of /dev/drivers binds the rest of the hardware (SMBus, CPU temperature sensors).
     if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
     if (daemons[4].pid >= 0) wait_for_service(ring, "/dev/drivers", daemons[4].pid);
-    if (file_contains(ring, "/dev/pci", "cls=04:03") || file_contains(ring, "/dev/pci", "cls=04:01"))
-        daemons[7].pid = spawn_with_caps(ring, daemons[7].name, daemons[7].caps, abi::kSpawnServer);
     (void)file_contains(ring, "/dev/drivers", "\n");
 #endif
+    if (pine_audio
+#if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
+        || file_contains(ring, "/dev/pci", "cls=04:03") || file_contains(ring, "/dev/pci", "cls=04:01")
+#endif
+    ) daemons[7].pid = spawn_with_caps(ring, daemons[7].name, daemons[7].caps, abi::kSpawnServer);
 
     uint32_t restarts = 0;
     uint32_t read_count = 0;

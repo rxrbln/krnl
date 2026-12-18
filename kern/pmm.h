@@ -29,7 +29,8 @@ public:
     static constexpr size_t kPerCpuMagCap = 32;
     static constexpr size_t kPerCpuBatch  = kPerCpuMagCap / 2;
 
-    void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0, uint32_t cpus = 1);
+    void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0, uint32_t cpus = 1,
+              hal::PhysAddr dma_end = 0);
     void set_cpu_id_fn(hal::CpuId (*fn)()) { cpu_id_fn_ = fn; }
     hal::PhysAddr alloc_page(PageUse use = PageUse::kKernel);
     hal::PhysAddr alloc_contiguous(size_t num_pages, PageUse use = PageUse::kKernel);
@@ -72,7 +73,7 @@ private:
     static constexpr uint32_t kUseShift = 30; // the PageUse is above the count
     static constexpr uint32_t kMaxRefs = (1u << kUseShift) - 1u;
 
-    // Pages below or above 4 GiB. No run of 1 << k free pages starts in it below hint[k].
+    // Pages below or above 4 GiB, or in the dedicated DMA pool. No fitting run starts below hint[k].
     struct Zone {
         size_t begin, end;
         size_t free; // in the bitmap
@@ -84,7 +85,7 @@ private:
     hal::CpuId current_cpu_idx() const;
     size_t index_of(hal::PhysAddr pa) const; // kNone outside of RAM
     hal::PhysAddr addr_of(size_t idx) const;
-    Zone& zone_of(size_t idx) { return zones_[idx >= zones_[1].begin]; }
+    Zone& zone_of(size_t idx) { return idx < dma_zone_.end ? dma_zone_ : zones_[idx >= zones_[1].begin]; }
     bool low_first(size_t num_pages) const;
     bool is_free(size_t idx) const;
     void set_free(size_t idx);
@@ -105,6 +106,7 @@ private:
     size_t free_pages_ = 0;
     size_t used_[4]{}; // by PageUse
     Zone zones_[2]{};
+    Zone dma_zone_{};
     size_t low_reserve_ = 0;
     size_t touch_reserve_ = 0;
     uint64_t total_usable_bytes_ = 0;

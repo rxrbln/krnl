@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "usb-srv/bus.h"
+#include "abi/platform.h"
 #include "common/klog.h"
 #include "common/mem.h"
 #include "common/read_all.h"
@@ -322,6 +323,24 @@ bool is_usb_class(const char* line, size_t len) {
     return false;
 }
 
+bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location) {
+    Host* h = hcd ? usr::make<Host>() : nullptr;
+    if (!h || !h->connected.resize(hcd->num_ports)) {
+        if (hcd) hcd->stop(hcd);
+        usr::destroy(h);
+        return false;
+    }
+    for (uint8_t& c : h->connected) c = 0u;
+    h->hcd = hcd;
+    if (hcd->irq_enable && irq) (void)hcd->irq_enable(hcd, irq);
+    Host** end = &g_hosts;
+    while (*end) ++h->number, end = &(*end)->next;
+    *end = h;
+    usr::KlogLine(g_ring).s("usb ").u(h->number).s(": ").s(hcd->name).s(" at ").s(location)
+        .s(", ports ").u(hcd->num_ports).s(hcd->irq_id ? ", irq " : ", polled, irq ").u(irq);
+    return true;
+}
+
 void add_host(uint32_t bdf, uint32_t pid) {
     abi::PciDevInfo info{};
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info), sizeof(info), 3, 109);
@@ -334,27 +353,31 @@ void add_host(uint32_t bdf, uint32_t pid) {
                 : info.prog_if == kProgIfEhci ? probe_ehci_pci(g_ring, info)
                 : info.prog_if == kProgIfOhci ? probe_ohci_pci(g_ring, info)
                 : info.prog_if == kProgIfUhci ? probe_uhci_pci(g_ring, info) : nullptr;
-    Host* h = hcd ? usr::make<Host>() : nullptr;
-    if (!h || !h->connected.resize(hcd->num_ports)) {
-        if (hcd) hcd->stop(hcd);
-        usr::destroy(h);
-        (void)usr::pci_unbind(g_ring, row);
-        return;
+    if (!add_controller(hcd, info.irq, row)) (void)usr::pci_unbind(g_ring, row);
+}
+
+void platform_hosts(uint32_t kind) {
+    for (uint32_t i = 0; i < 32u; ++i) {
+        abi::PlatformDevInfo info{};
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info),
+                                  sizeof(info), abi::kDevMapPlatform, 109);
+        q.aux[0] = i;
+        const int32_t rc = usr::ring_call(g_ring, q);
+        if (rc == abi::kErrNoEnt) return;
+        if (rc != 0 || info.kind != kind) continue;
+        UsbHcd* hcd = kind == abi::kPlatformEhci ? probe_ehci_mmio(g_ring, info.mmio_va, info.mmio_size)
+                                                : probe_ohci_mmio(g_ring, info.mmio_va);
+        (void)add_controller(hcd, info.irq, "platform MMIO");
     }
-    for (uint8_t& c : h->connected) c = 0u;
-    h->hcd = hcd;
-    if (hcd->irq_enable) (void)hcd->irq_enable(hcd, info.irq);
-    Host** end = &g_hosts;
-    while (*end) ++h->number, end = &(*end)->next;
-    *end = h;
-    usr::KlogLine(g_ring).s("usb ").u(h->number).s(": ").s(hcd->name).s(" at ").s(row).s(", ports ").u(hcd->num_ports).s(hcd->irq_id ? ", irq " : ", polled, irq ").u(info.irq);
 }
 
 } // namespace
 
 void hosts_init(uint32_t pid) {
+    platform_hosts(abi::kPlatformEhci);
+    platform_hosts(abi::kPlatformOhci);
     usr::Vec<char> list;
-    if (!usr::read_all(g_ring, "/dev/pci", list)) return;
+    (void)usr::read_all(g_ring, "/dev/pci", list);
     // EHCI first: it takes the shared ports and leaves slower devices to its companions.
     for (uint32_t pass = 0; pass < 2u; ++pass) {
         for (size_t i = 0; i < list.size();) {

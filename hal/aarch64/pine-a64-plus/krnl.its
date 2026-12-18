@@ -1,0 +1,42 @@
+/* U-Boot FIT image for the PINE A64+ */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+/dts-v1/;
+
+/ {
+    description = "krnl for PINE A64+";
+    #address-cells = <1>;
+
+    images {
+        kernel {
+            description = "krnl";
+            data = /incbin/("krnl.bin");
+            type = "kernel";
+            arch = "arm64";
+            os = "linux";
+            compression = "none";
+            load = <0x40200000>;
+            entry = <0x40200000>;
+            hash-1 { algo = "sha256"; };
+        };
+        fdt {
+            description = "PINE A64+ device tree";
+            data = /incbin/("sun50i-a64-pine64-plus.dtb");
+            type = "flat_dt";
+            arch = "arm64";
+            compression = "none";
+            load = <0x46000000>;
+            hash-1 { algo = "sha256"; };
+        };
+    };
+
+    configurations {
+        default = "pine-a64-plus";
+        pine-a64-plus {
+            description = "PINE A64+";
+            kernel = "kernel";
+            fdt = "fdt";
+        };
+    };
+};

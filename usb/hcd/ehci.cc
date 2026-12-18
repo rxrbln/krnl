@@ -357,13 +357,17 @@ void ehci_stop(UsbHcd* hcd) {
 } // namespace
 
 UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
-    if (mmio == 0 || pinfo.prog_if != kProgIfEhci) return nullptr;
+    if (pinfo.prog_if != kProgIfEhci) return nullptr;
+    return probe_ehci_mmio(ring, abi::pci_bar_va(pinfo, 0), pinfo.bar[0].map_size, &pinfo);
+}
+
+UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci) {
+    if (!mmio || size < 0x0c) return nullptr;
     auto cap32 = [&](uintptr_t off) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off)); };
-    const uint8_t caplen = *reinterpret_cast<volatile uint8_t*>(mmio);
+    const uint8_t caplen = static_cast<uint8_t>(cap32(0));
     const uint32_t hcsparams = cap32(0x04u), hccparams = cap32(0x08u);
     const uint8_t ports = hcsparams & 0x0Fu;
-    if (caplen < 0x0Cu || ports == 0u || caplen + kOpPortSc + ports * 4u > pinfo.bar[0].map_size) return nullptr;
+    if (caplen < 0x0Cu || ports == 0u || caplen + kOpPortSc + ports * 4u > size) return nullptr;
 
     auto* d = static_cast<EhciHcd*>(usr::malloc(sizeof(EhciHcd)));
     if (!d) return nullptr;
@@ -380,14 +384,14 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Perform EHCI USBLEGSUP BIOS-to-OS handoff via PCI config space before HCRESET.
     const uint8_t eecp = static_cast<uint8_t>(hccparams >> 8);
-    if (eecp >= 0x40u) {
+    if (pci && eecp >= 0x40u) {
         abi::Sqe hsq = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapEhciHandoff, 213);
-        hsq.aux[0] = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
+        hsq.aux[0] = abi::pci_encode_bdf(pci->bus, pci->slot, pci->func);
         hsq.aux[1] = eecp;
         (void)usr::ring_call(ring, hsq);
     }
     halt(d);
-    usr::pci_dma_on(ring, pinfo);
+    if (pci) usr::pci_dma_on(ring, *pci);
 
     for (uint32_t i = 0; i < 1024u; ++i) d->frames()[i] = abi::cpu_to_le32(kTerminate);
     EhciQh& head = d->sh->head;

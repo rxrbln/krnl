@@ -1,0 +1,10 @@
+/* U-Boot device tree additions for the PINE A64+ */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#include "sunxi-u-boot.dtsi"
+
+/* Apply the board DTS's fixed 3.3 V constraint before probing HDMI. */
+&reg_dldo1 {
+    regulator-boot-on;
+};

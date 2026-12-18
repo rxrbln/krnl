@@ -4,10 +4,14 @@
 
 #include "common/pci_client.h"
 #include "common/read_all.h"
+#include "abi/platform.h"
 #include "drivers/nic.h"
 #include "drivers/usb-net.h"
 
 namespace net {
+
+NicDev* probe_sun8i_emac(abi::IoRing&, const abi::PlatformDevInfo&);
+
 namespace {
 
 struct PciNicDriverEntry {
@@ -147,6 +151,21 @@ struct Scan {
         if (n) add(n, NicBus::kPlatform, 0);
     }
 
+    void onchip() {
+        for (uint32_t i = 0; i < 32u; ++i) {
+            if (known(NicBus::kPlatform, i + 1u)) continue;
+            abi::PlatformDevInfo dev{};
+            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev),
+                                      sizeof(dev), abi::kDevMapPlatform, 100);
+            q.aux[0] = i;
+            const int32_t rc = usr::ring_call(ring, q);
+            if (rc == abi::kErrNoEnt) break;
+            if (rc == 0 && dev.kind == abi::kPlatformSun8iEmac) {
+                if (NicDev* nic = probe_sun8i_emac(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+        }
+    }
+
     // Drivers that run in a process of their own: /dev/ether0, /dev/ether1, ...
     void isolated() {
         for (uint32_t unit = 0;; ++unit) {
@@ -225,6 +244,7 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
     };
     if (g_usb.first) usb_nics(scan, kServiceMs);
     scan.platform();
+    scan.onchip();
     for_rows([&](const char* ln, size_t ll) { scan.pci(ln, ll); });
     scan.isolated();
     usb_nics(scan, nics.empty() ? kServiceMs : 0u);

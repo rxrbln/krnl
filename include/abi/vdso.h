@@ -46,7 +46,17 @@ struct alignas(64) VdsoClockData {
     uint32_t base_nsec;   // nanoseconds [0..999999999] at calibration snapshot
     uint64_t base_cycles; // hardware counter at calibration snapshot
     uint64_t base_sec;    // whole seconds at calibration snapshot
+    uint32_t counter_retry_mask; // Low bits to check for an unstable carry
 };
+static_assert(sizeof(VdsoClockData) == 64);
+
+template <typename Read>
+inline uint64_t read_stable_counter(uint32_t mask, Read read) {
+    for (unsigned retry = 0; ; ++retry) {
+        const uint64_t t = read();
+        if (!mask || ((t + 1) & mask) > 1 || retry == 149) return t;
+    }
+}
 
 #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || \
     defined(__riscv) || defined(__powerpc__) || defined(__sparc__)
@@ -136,7 +146,11 @@ inline bool vdso_monotonic_timespec(uint64_t* out_sec, uint32_t* out_nsec) {
             if (__atomic_load_n(&v->seq, __ATOMIC_RELAXED) == s0) return false;
             continue;
         }
+#if defined(__aarch64__)
+        const uint64_t c = read_stable_counter(v->counter_retry_mask, [mode] { return vdso_detail::read_counter(mode); });
+#else
         const uint64_t c = vdso_detail::read_counter(mode);
+#endif
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&v->seq, __ATOMIC_RELAXED) != s0) continue;
         const uint64_t delta_c = static_cast<int64_t>(c - base_cycles) > 0 ? (c - base_cycles) : 0ULL;

@@ -118,12 +118,18 @@ void remote_pipe_close(UsbHcd* hcd, UsbPipe* p) {
 }
 
 bool has_controller(abi::IoRing& ring) {
-    constexpr char kTag[] = "cls=0c:03";
-    constexpr size_t kTagLen = sizeof(kTag) - 1u;
-    usr::Vec<char> t;
-    if (!usr::read_all(ring, "/dev/pci", t)) return false;
-    for (size_t i = 0; i + kTagLen <= t.size(); ++i) if (__builtin_memcmp(t.data() + i, kTag, kTagLen) == 0) return true;
-    return false;
+    auto contains = [&](const char* path, const char* tag, size_t len) {
+        usr::Vec<char> text;
+        if (!usr::read_all(ring, path, text)) return false;
+        for (size_t i = 0; i + len <= text.size(); ++i) {
+            if (__builtin_memcmp(text.data() + i, tag, len) == 0) return true;
+        }
+        return false;
+    };
+    constexpr char kPciUsb[] = "cls=0c:03";
+    constexpr char kA64Ohci[] = "compat=allwinner,sun50i-a64-ohci";
+    return contains("/dev/pci", kPciUsb, sizeof(kPciUsb) - 1u) ||
+           contains("/dev/dt", kA64Ohci, sizeof(kA64Ohci) - 1u);
 }
 
 } // namespace

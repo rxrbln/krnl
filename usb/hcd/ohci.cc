@@ -402,14 +402,18 @@ void ohci_stop(UsbHcd* hcd) {
 
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.prog_if != kProgIfOhci) return nullptr;
+    return probe_ohci_mmio(ring, abi::pci_bar_va(pinfo, 0), &pinfo);
+}
 
+UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci) {
+    if (!mmio) return nullptr;
     usr::init_heap(&ring);
     auto* dev = static_cast<OhciDev*>(usr::malloc(sizeof(OhciDev)));
     if (!dev) return nullptr;
     OhciDev& d = *dev;
     d = OhciDev{};
     d.base.ring = &ring;
-    d.mmio = abi::pci_bar_va(pinfo, 0);
+    d.mmio = mmio;
 
     // Check OHCI revision (low byte should be 0x10)
     const uint32_t rev = r32(d.mmio, kOhciRevision);
@@ -443,7 +447,7 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     (void)r32(d.mmio, kOhciControl);
     usb_sleep_ms(ring, 50u);
 
-    usr::pci_dma_on(ring, pinfo);
+    if (pci) usr::pci_dma_on(ring, *pci);
     // Software reset, after which the controller has to be started within 2 ms
     w32(d.mmio, kOhciCmdStatus,   kOhciCmdHcr);
     for (uint32_t spin = 0; spin < 200000u; ++spin) {

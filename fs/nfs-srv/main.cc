@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/endian.h"
+#include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
 
@@ -1384,6 +1385,30 @@ bool parse_mount_cmd(const char* s, size_t len, char* ip, size_t ip_cap,
     return true;
 }
 
+void mount_at_boot(abi::IoRing& ring) {
+    const usr::MountArgs args(ring);
+    if (!args.dev) return;
+    const char* start = args.dev;
+    const char* path = start;
+    while (*path && *path != ':') ++path;
+    char ip[32]{};
+    if (path == start || path - start >= static_cast<ptrdiff_t>(sizeof(ip)) ||
+        *path != ':' || path[1] != '/') {
+        usr::KlogLine(ring).s("[nfs-srv] expected nfs=<IPv4>:/export");
+        return;
+    }
+    for (size_t i = 0; start + i < path; ++i) ip[i] = start[i];
+    for (uint32_t i = 0; i < 120u; ++i) {
+        usr::Vec<char> dhcp;
+        if (usr::read_all(ring, "/net/dhcp", dhcp) &&
+            starts_with(dhcp.data(), dhcp.size(), "dhcp=OK")) break;
+        usr::sleep_ms(ring, 100u);
+    }
+    const bool mounted = g_nfs.mount(ring, ip, "2049", path + 1);
+    usr::KlogLine(ring).s(mounted ? "[nfs-srv] mounted " : "[nfs-srv] mount failed: ")
+        .s(ip).s(":").s(path + 1);
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -1400,6 +1425,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMntPath), sizeof(kMntPath) - 1,
         abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261));
 
+    mount_at_boot(ring);
     abi::IpcMsg msg{};
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(
