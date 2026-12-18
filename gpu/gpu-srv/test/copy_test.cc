@@ -284,11 +284,11 @@ void set_mode(Mode m) {
     g_own_layout = own(m);
     g_card.pipe_tex_row_align = padded(m) ? 256 : 0;
     g_card.pipe_tex_copy = m < kOwnCopy ? nullptr : tex_copy;
-    g_card.pipe_copy = !gpu ? nullptr : [](fb::FbDev*, uint64_t d, uint64_t s, uint64_t n) {
+    g_card.pipe_copy = !gpu ? nullptr : +[](fb::FbDev*, uint64_t d, uint64_t s, uint64_t n) {
         if (refused()) return false;
         return ++g_linear, memcpy(vram() + d, vram() + s, n), true;
     };
-    g_card.pipe_copy_rows = !gpu ? nullptr : [](fb::FbDev*, uint64_t d, uint64_t dp, uint64_t s, uint64_t sp, uint32_t row, uint32_t rows) {
+    g_card.pipe_copy_rows = !gpu ? nullptr : +[](fb::FbDev*, uint64_t d, uint64_t dp, uint64_t s, uint64_t sp, uint32_t row, uint32_t rows) {
         if (refused()) return false;
         for (uint32_t r = 0; r < rows; ++r) memcpy(vram() + d + r * dp, vram() + s + r * sp, row);
         return ++g_rows, true;

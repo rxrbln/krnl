@@ -6,6 +6,7 @@
 
 #include "abi/ring.h"
 #include "abi/syscall.h"
+#include "abi/vdso.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -160,6 +161,16 @@ inline Kernel g_kernel;
 } // namespace mock
 
 namespace abi {
+// Host processes have no krnl vDSO page. Give the server the same
+// monotonic clock interface without reading a guest virtual address.
+inline bool mock_vdso_monotonic_timespec(uint64_t* sec, uint32_t* nsec) {
+    using namespace std::chrono;
+    const auto ns = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    *sec = ns / 1000000000;
+    *nsec = ns % 1000000000;
+    return true;
+}
+
 inline intptr_t mock_ring_enter(IoRing* ring, uintptr_t) {
     while (ring->sq_head != ring->sq_tail) {
         const Sqe s = ring->sq[ring->sq_head & ring->mask];
@@ -187,7 +198,9 @@ namespace i2c {
 void clock_init(abi::IoRing&) {}
 } // namespace i2c
 
+#define vdso_monotonic_timespec mock_vdso_monotonic_timespec
 #define sys_ring_enter mock_ring_enter
 #define _start server_main
 #include "gpu-srv/main.cc"
 #undef _start
+#undef vdso_monotonic_timespec
