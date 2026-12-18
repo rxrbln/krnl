@@ -339,6 +339,9 @@ struct FbDev {
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) = nullptr;
+    // Optional zero-copy SHM DMA upload: returns false to fall back to pipe_tex_write().
+    bool (*pipe_tex_write_shm)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
+                               uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t shm_id, uint64_t shm_off) = nullptr;
     // Reads the region back as packed rows (the pipe_tex_write data layout), ordered after submitted GPU work.
     bool (*pipe_tex_read)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) = nullptr;

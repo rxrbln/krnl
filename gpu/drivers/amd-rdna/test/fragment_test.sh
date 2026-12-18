@@ -38,8 +38,8 @@ def has(ops, *want):
 for cpu in ("gfx1030", "gfx1100"):
     g = shaders["general", cpu]
     wqm = "s_wqm_b32 exec_lo, exec_lo"
-    assert g[0] == "s_mov_b32 s7, exec_lo"
-    assert g[1:3] == ([wqm, "s_mov_b32 m0, s6"] if cpu == "gfx1100" else ["s_mov_b32 m0, s6", g[2]])
+    assert g[0] == "s_mov_b32 s9, exec_lo"
+    assert g[1:3] == ([wqm, "s_mov_b32 m0, s8"] if cpu == "gfx1100" else ["s_mov_b32 m0, s8", g[2]])
     if cpu == "gfx1030":
         has(g, "v_interp_mov_f32_e32 v24, p0, attr0.x", "v_interp_p1_f32_e32 v28, v2, attr1.x",
             "v_interp_p2_f32_e32 v28, v3, attr1.x", "v_interp_mov_f32_e32 v32, p0, attr2.x")
@@ -47,10 +47,10 @@ for cpu in ("gfx1030", "gfx1100"):
         has(g, "lds_param_load v10, attr0.x", "s_waitcnt expcnt(0)", "v_mov_b32_dpp v24, v10 quad_perm:[0,0,0,0]",
             "v_interp_p10_f32 v28, v10, v2, v10", "v_interp_p2_f32 v28, v10, v3, v28")
     has(g, "v_mul_f32_e32 v37, s4, v5", "v_add_f32_e32 v37, s5, v37", "v_cmp_lt_f32_e32 vcc_lo, 0, v8",
-        "s_andn2_b32 s7, s7, s11" if cpu == "gfx1030" else "s_and_not1_b32 s7, s7, s11")
+        "s_andn2_b32 s9, s9, s11" if cpu == "gfx1030" else "s_and_not1_b32 s9, s9, s11")
     assert g[-1] == "s_endpgm" and g[-2].startswith("exp mrt2 v48, v49, v50, v51 done")
     assert g[-3].startswith("exp mrt0 v44, v45, v46, v47") and "done" not in g[-3]
-    assert g[-4] == "s_mov_b32 exec_lo, s7"
+    assert g[-4] == "s_mov_b32 exec_lo, s9"
     t = shaders["textured", cpu]
     assert t[1] == wqm
     has(t, "s_load_dwordx8 s[88:95], s[0:1], 0x40" if cpu == "gfx1030" else "s_load_b256 s[88:95], s[0:1], 0x40",

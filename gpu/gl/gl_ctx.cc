@@ -8,6 +8,8 @@
 #include "core/util/sw_fmt.h"
 #include "core/vec.h"
 
+extern "C" [[gnu::weak]] char* getenv(const char* name);
+
 namespace glint {
 
 alignas(GlContext) uint8_t g_gl_storage[sizeof(GlContext)];
@@ -1113,6 +1115,8 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreat
 
 namespace {
 bool g_win_alpha = true;
+int  g_win_color_bpp = 0; // 0 = default (32), 16 = RGB565
+int  g_win_depth_bits = 0; // 0 = default (24/Z24S8), 16 = Z16
 VersionRequest g_attribs{1, 0, false, false}; // of the next context
 bool g_debug = false, g_robust = false, g_lose = false, g_no_error = false;
 } // namespace
@@ -1128,6 +1132,10 @@ void glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forwar
 }
 
 void glWindowAlpha(GLboolean alpha) { g_win_alpha = alpha != GL_FALSE; }
+void glWindowBits(GLint color_bpp, GLint depth_bits) {
+    g_win_color_bpp = (color_bpp == 16 || color_bpp == 32) ? static_cast<int>(color_bpp) : 0;
+    g_win_depth_bits = (depth_bits == 16 || depth_bits == 24) ? static_cast<int>(depth_bits) : 0;
+}
 
 GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei win_h) {
     for (size_t i = 0u; i < sizeof(GlContext); ++i) g_gl_storage[i] = 0u;
@@ -1262,19 +1270,33 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     for (uint32_t i = 0; i < kMaxProgramMatrices; ++i) g.prog_stack[i][0] = Mat4::identity(), g.prog_top[i] = 0;
     g.proj_stack[0] = Mat4::identity();
 
+    int want_bpp = g_win_color_bpp;
+    int want_depth = g_win_depth_bits;
+    if (getenv) {
+        if (const char* env = getenv("KRNL_GL_BPP")) {
+            if (env[0] == '1' && env[1] == '6' && env[2] == '\0') want_bpp = 16;
+            else if (env[0] == '3' && env[1] == '2' && env[2] == '\0') want_bpp = 32;
+        }
+        if (const char* env = getenv("KRNL_GL_DEPTH")) {
+            if (env[0] == '1' && env[1] == '6' && env[2] == '\0') want_depth = 16;
+            else if (env[0] == '2' && env[1] == '4' && env[2] == '\0') want_depth = 24;
+        }
+    }
+    const uint32_t color_bpp = (want_bpp == 16 && (g.caps & abi::kDrmCapPipeHw) != 0u) ? 16u : 32u;
+
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
-    gc.width = g.width; gc.height = g.height; gc.bpp = 32u;
+    gc.width = g.width; gc.height = g.height; gc.bpp = color_bpp;
     // Both BOs take turns as the back buffer. On a fixed scanout, drawing
     // into either one must leave the displayed frame intact until kPresent.
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
     // A window smaller than the screen is copied, as a flip would replace what is around it
     g.covers = g.win_w >= res.width && g.win_h >= res.height;
-    const bool direct = accelerated && !wide && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
+    const bool direct = accelerated && !wide && color_bpp == 32u && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
     // The framebuffer itself is linear: windows that flip leave it alone when others are faster
     const bool framebuffer = direct && !(double_buffer && (g.caps & abi::kDrmCapTileScanout));
     gc.flags = abi::kGemFlagVram | (framebuffer ? abi::kGemFlagScanout : 0u);
-    gc.x = abi::kTexUseTarget | (direct || (g.caps & abi::kDrmCapHwScanout) ? abi::kTexUseScanout : 0u);
+    gc.x = abi::kTexUseTarget | (direct || (color_bpp == 32u && (g.caps & abi::kDrmCapHwScanout)) ? abi::kTexUseScanout : 0u);
     abi::DrmResp r0{};
     bool allocated = drm_call(gc, &r0);
     // Another client may own the fixed scanout and the device may have no
@@ -1294,9 +1316,12 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
             g.double_buf = true;
         }
     }
-    // Z24S8 for hardware without 16-bit depth, and for the pipe, whose visual reports 24 depth and 8 stencil bits
+    // Z24S8 for hardware without 16-bit depth, and for the pipe, whose visual reports 24 depth and 8 stencil bits;
+    // allow opting into 16-bit Z16 (halving depth bandwidth on retro GPUs) via glWindowBits() / KRNL_GL_DEPTH=16.
     constexpr uint32_t kPipeStencil = abi::kDrmCapPipe | abi::kDrmCapStencil;
-    const bool z24 = (g.caps & abi::kDrmCapDepth24) != 0u || (g.caps & kPipeStencil) == kPipeStencil || sw_display(g.caps);
+    const bool z24 = (want_depth == 16 && !sw_display(g.caps))
+        ? false
+        : ((g.caps & abi::kDrmCapDepth24) != 0u || (g.caps & kPipeStencil) == kPipeStencil || sw_display(g.caps));
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     zgc.flags = abi::kGemFlagVram | (z24 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);

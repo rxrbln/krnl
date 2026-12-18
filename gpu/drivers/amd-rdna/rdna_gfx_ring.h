@@ -8,8 +8,8 @@ namespace fb::rdna {
 struct Device;
 
 struct GfxRing {
-    uint64_t wptr = 0;
-    uint32_t offset = 0, rptr = 0, status = 0;
+    uint64_t wptr = 0, done_wptr = 0;
+    uint32_t offset = 0, rptr = 0, status = 0, fence_seq = 0;
     bool ready = false;
 };
 
@@ -19,6 +19,11 @@ bool gfx_ring_init(Device& dev, GfxRing& ring);
 // Submit native-endian PM4 built by the driver only. Each submission starts
 // with CLEAR_STATE. RELEASE_MEM makes all results visible before returning.
 bool gfx_ring_submit(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t count);
+// Asynchronous submission: emits RELEASE_MEM and rings the doorbell without waiting.
+bool gfx_ring_submit_async(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t count, bool clear_state = true);
+bool gfx_ring_fence_passed(const Device& dev, const GfxRing& ring, uint32_t seq);
+bool gfx_ring_wait(Device& dev, GfxRing& ring, uint32_t seq);
+bool gfx_ring_wait_idle(Device& dev, GfxRing& ring);
 void gfx_ring_stop(Device& dev, GfxRing& ring);
 
 } // namespace fb::rdna

@@ -139,6 +139,12 @@ struct ClockTime {
     uint32_t reserved;
 };
 
+enum ClockOp : uint32_t {
+    kClockRead       = 0, // addr -> abi::ClockTime {sec, nsec}
+    kClockScaleBegin = 1, // kCapSuper: pause vDSO TSC before a CPU frequency change
+    kClockScaleEnd   = 2, // kCapSuper: aux[0]=new_mhz, aux[1]=nominal_mhz -> re-anchor & rescale vDSO TSC
+};
+
 enum ShmCacheOp : uint32_t {
     kShmCacheLookup  = 0u,
     kShmCachePublish = 1u,

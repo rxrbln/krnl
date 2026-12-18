@@ -24,6 +24,7 @@ struct Access {
     bool (*unit)(void* ctx, uint32_t cpu, uint8_t space, uint64_t addr, uint32_t bytes, bool write, uint64_t* v) = nullptr;
     void (*sleep_us)(void* ctx, uint64_t us) = nullptr;
     uint64_t (*now_us)(void* ctx) = nullptr;
+    void (*clock_scale)(void* ctx, uint32_t new_mhz, uint32_t nominal_mhz) = nullptr;
 };
 
 class Registers {

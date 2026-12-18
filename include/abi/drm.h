@@ -808,7 +808,7 @@ static_assert(sizeof(PipeLight) == 96);
 // Texture combiner (GL 1.3). The other environment modes of GL are written as these: REPLACE, MODULATE and ADD directly
 // with the sources the base format calls for, DECAL as kInterpolate by the texture's alpha, BLEND as kInterpolate by its
 // colour between the constant and the previous colour.
-enum class PipeEnvOp : uint32_t { kReplace, kModulate, kAdd, kAddSigned, kInterpolate, kSubtract, kDot3Rgb, kDot3Rgba };
+enum class PipeEnvOp : uint32_t { kReplace, kModulate, kAdd, kAddSigned, kInterpolate, kSubtract, kDot3Rgb, kDot3Rgba, kBump };
 enum class PipeEnvSrc : uint32_t { kTexture, kConstant, kPrimary, kPrevious, kTexture0 = 8 }; // kTexture0 + unit
 enum class PipeEnvOperand : uint32_t { kColor, kOneMinusColor, kAlpha, kOneMinusAlpha };      // alpha takes the last two
 

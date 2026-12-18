@@ -97,7 +97,7 @@ int main() {
         assert(!compile_vertex(target, st, 0, shader));
         fs.inputs[0].index = 0;
         st.rs.clip_mask = 1;
-        assert(!compile_vertex(target, st, 0, shader));
+        assert(compile_vertex(target, st, 0, shader));
         st.rs.clip_mask = 0;
     }
     vs.temp(64);

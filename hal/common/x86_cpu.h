@@ -247,6 +247,7 @@ inline bool msr_writable(uint32_t msr) {
     case 0x1B0u:      // IA32_ENERGY_PERF_BIAS
     case 0x770u:      // IA32_PM_ENABLE
     case 0x774u:      // IA32_HWP_REQUEST
+    case 0xC0000086u: // MSR_K6_EPMR (AMD K6-2+/K6-III+ PowerNow!)
     case 0xC0010041u: // FIDVID_CTL (K8)
     case 0xC0010062u: // PStateCtl
     case 0xC00102B1u: // MSR_AMD_CPPC_ENABLE

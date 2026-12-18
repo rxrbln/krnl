@@ -262,6 +262,8 @@ struct HalOps {
     uint64_t (*timer_now)();
     // What timer_now reads, and why not something better; can change while running, the time does not jump then.
     const char* (*clock_source)() = nullptr;
+    // Optional UP vDSO TSC rescale: new_mhz==0 pauses vDSO TSC before a frequency change; >0 re-anchors & rescales.
+    void (*clock_rescale)(uint32_t new_mhz, uint32_t nominal_mhz) = nullptr;
     void (*timer_set_next)(uint64_t deadline_ticks);
     uint64_t (*rtc_read_epoch)();
     void (*register_callbacks)(const KernelCallbacks* callbacks);

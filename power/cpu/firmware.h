@@ -65,6 +65,7 @@ private:
 
     bool load_cpc(const Processors& processors);
     bool load_pss(const Processors& processors, const acpi::Fadt& fadt, const CpuFacts& facts);
+    bool load_k6(const CpuFacts& facts);
     void collect(const Processors& processors);
     bool group(bool use_psd, bool by_package);
     void read_limit(Domain& d);
@@ -83,6 +84,7 @@ private:
     Method method_ = Method::kNone;
     const char* problem_ = nullptr;
     PStateMethod how_ = PStateMethod::kNone;
+    bool steady_tsc_ = true;
     Register control_;
     uint8_t preference_ = kBalanced;
     uint64_t interval_us_ = 30'000;

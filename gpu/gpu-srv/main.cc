@@ -969,7 +969,8 @@ gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 
 // Runs the commands from off on, resume: after finishing the one the last call left with kPipeMore.
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
-int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
+int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared,
+                    uint32_t cs_shm_id = 0u, uint64_t cs_shm_base_off = 0u) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
     if (process_refused(cctx.client_pid)) return abi::kErrReset;
     const bool lost = file_lost(dev, cctx); // only freeing, queries and the display go on
@@ -1046,7 +1047,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             return off += size_t{words} * 4u, abi::kErrReset;
         } else if (gpusrv::is_pipe_op(op)) {
             if (!cctx.pipe && !(cctx.pipe = gpusrv::pipe_client_create(&cctx.losses))) return abi::kErrNoMem;
-            if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.file, cmd, words, &slice, payload)) {
+            const uint64_t payload_shm_off = (shared && cs_shm_id && payload)
+                ? (cs_shm_base_off + static_cast<uint64_t>(payload - cs)) : 0u;
+            if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.file, cmd, words, &slice, payload,
+                                                    (shared && payload) ? cs_shm_id : 0u, payload_shm_off)) {
                 off += size_t{words} * 4u;
                 return r;
             }
@@ -2120,8 +2124,11 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         } else if (len >= sizeof(abi::DrmReq) && cs_len <= len - sizeof(abi::DrmReq)) {
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
         }
+        const uint64_t cs_shm_base_off = (req.cs_shm_id && cs_ptr)
+            ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cs_ptr) - reinterpret_cast<uintptr_t>(g_shm.find(req.cs_shm_id)))
+            : 0u;
         size_t off = 0;
-        resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len, off, false, req.cs_shm_id != 0);
+        resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len, off, false, req.cs_shm_id != 0, req.cs_shm_id, cs_shm_base_off);
         resp.size = cctx.losses.total();
         while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
         if (resp.status == gpusrv::kPipeMore) { // the client may change or release its memory before the next turn

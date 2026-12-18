@@ -386,10 +386,6 @@ bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char
 bool blend_control(const P::Blend& b, uint32_t& out, const char*& why) {
     out = 0;
     if (!b.enable) return true;
-    if (b.dual_source()) {
-        why = "dual-source blending";
-        return false;
-    }
     auto factor = [](abi::PipeBlendFactor f) {
         const auto i = static_cast<uint32_t>(f);
         return i < sizeof kBlendFactors ? kBlendFactors[i] : 0xffu;

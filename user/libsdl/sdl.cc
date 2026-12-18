@@ -28,6 +28,9 @@ SDL_Window      g_win{};
 Size            g_win_screen{}; // when the window was created
 Size            g_orig_screen{}; // desktop mode before fullscreen modeset
 bool            g_gl_ready = false;
+int             g_gl_color_bpp = 0;
+int             g_gl_depth_bits = 0;
+int             g_gl_stencil_bits = 0;
 int             g_swap_interval = 0;
 SDL_bool        g_rel_mouse = SDL_FALSE;
 int             g_kbd_fd = -1;
@@ -331,7 +334,11 @@ SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w,
         g_gl_ready = false;
     }
     g_win = {};
-    if (!g_gl_ready) g_gl_ready = glCreateWindowContext(GL_TRUE, w, h);
+    if (!g_gl_ready) {
+        const int depth_req = (g_gl_depth_bits == 16 && g_gl_stencil_bits == 0) ? 16 : 0;
+        glWindowBits(g_gl_color_bpp == 16 ? 16 : 0, depth_req);
+        g_gl_ready = glCreateWindowContext(GL_TRUE, w, h);
+    }
     if (!g_gl_ready) return nullptr;
     g_win = {w, h, flags}, g_win_screen = screen;
     return &g_win;
@@ -340,7 +347,12 @@ SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w,
 void SDL_DestroyWindow(SDL_Window* /*window*/) {}
 void SDL_SetWindowIcon(SDL_Window* /*window*/, SDL_Surface* /*icon*/) {}
 
-int SDL_GL_SetAttribute(SDL_GLattr /*attr*/, int /*value*/) { return 0; }
+int SDL_GL_SetAttribute(SDL_GLattr attr, int value) {
+    if (attr == SDL_GL_BUFFER_SIZE) g_gl_color_bpp = value;
+    else if (attr == SDL_GL_DEPTH_SIZE) g_gl_depth_bits = value;
+    else if (attr == SDL_GL_STENCIL_SIZE) g_gl_stencil_bits = value;
+    return 0;
+}
 
 SDL_GLContext SDL_GL_CreateContext(SDL_Window* /*window*/) {
     if (!g_gl_ready) g_gl_ready = glCreateContext();

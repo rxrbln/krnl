@@ -134,13 +134,14 @@ struct Stream {
         pm4_set_sh_reg_seq(*this, 0xb228, gs, 2); // SPI_SHADER_PGM_RSRC1/2_GS
         // Attribute ring V#: 32_32_32_32_FLOAT, a 16-byte slot for each
         // parameter of a vertex, 16-byte swizzle, 32-element index stride, unbounded.
-        uint32_t user[8];
+        uint32_t user[12];
         for (uint32_t i = 0; i < 4; ++i) user[i] = d.vs_user[i];
         user[4] = static_cast<uint32_t>(d.attr_ring);
         user[5] = static_cast<uint32_t>(d.attr_ring >> 32) | (16u * (d.vs_params ? d.vs_params : 1) << 16) | (3u << 30);
         user[6] = ~0u;
         user[7] = 0xfacu | (63u << 12) | (2u << 21);
-        pm4_set_sh_reg_seq(*this, 0xb230, user, 8); // SPI_SHADER_USER_DATA_GS_0
+        for (uint32_t i = 4; i < d.vs_user_count; ++i) user[4 + i] = d.vs_user[i];
+        pm4_set_sh_reg_seq(*this, 0xb230, user, d.vs_user_count + 4); // SPI_SHADER_USER_DATA_GS_0
         // ES_STAGE_REAL, PRIMGEN_EN, MAX_PRIMGRP_IN_WAVE, GS_W32_EN, PRIMGEN_PASSTHRU_EN and _NO_MSG
         ctx(0x28b54, (2u << 3) | (1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26));
         ctx(0x28708, 1); // SPI_SHADER_IDX_FORMAT, 1COMP primitive export
@@ -173,12 +174,16 @@ struct Stream {
         ctx(0x286cc, d.ps_input_ena); // SPI_PS_INPUT_ENA
         ctx(0x286d0, d.ps_input_ena); // SPI_PS_INPUT_ADDR
         ctx(0x286d4, 1); // SPI_INTERP_CONTROL_0, permit flat shading
-        ctx(0x286d8, (1u << 15) | (d.ps_general ? d.ps_params : 1)); // PS_W32_EN, NUM_INTERP
+        ctx(0x286d8, (1u << 15) | ((d.ps_input_ena & 0x44u) ? 1u << 14 : 0u) | (d.ps_general ? d.ps_params : 1)); // PS_W32_EN, BC_OPTIMIZE_DISABLE, NUM_INTERP
         ctx(0x286e0, d.samples > 1 && d.msaa_en && d.sample_shading ? 2u << 16 : 0u); // SPI_BARYC_CNTL
-        ctx(0x2870c, 4); // SPI_SHADER_POS_FORMAT, POS0 = 4COMP
+        const uint32_t cc = d.clip_mask | d.cull_mask;
+        const bool cc0 = (cc & 0x0fu) != 0, cc1 = (cc & 0xf0u) != 0;
+        const uint32_t npos = 1u + uint32_t{cc0} + uint32_t{cc1};
+        ctx(0x2870c, 4u | (npos > 1 ? 4u << 4 : 0u) | (npos > 2 ? 4u << 8 : 0u)); // SPI_SHADER_POS_FORMAT
         ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
         ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
-        ctx(0x2881c, 0); // PA_CL_VS_OUT_CNTL
+        ctx(0x2881c, uint32_t{d.clip_mask} | (uint32_t{d.cull_mask} << 8) |
+                     (cc0 ? 1u << 22 : 0u) | (cc1 ? 1u << 23 : 0u)); // PA_CL_VS_OUT_CNTL
     }
 
     // Single layer, uncompressed linear. On GFX10.3 the MIP0_WIDTH field
@@ -221,7 +226,10 @@ struct Stream {
                 target(gfx11, n, t.mc, wpx, d.height, info, t.blend, t.sw_mode, ln, t.slice_start, t.slice_max);
                 mask |= uint32_t{t.mask} << (4 * n);
             }
-            for (uint32_t n = d.ntargets; n < 8; ++n) ctx(0x28c70 + 0x3c * n, 0);
+            for (uint32_t n = d.ntargets; n < 8; ++n) {
+                ctx(0x28c70 + 0x3c * n, 0);
+                if (n == 1 && d.dual_source) ctx(0x28784, 1u << 30); // CB_BLEND1_CONTROL for dual-source src1
+            }
             ctx(0x28238, mask); // CB_TARGET_MASK
             ctx(0x2823c, d.shader_mask); // CB_SHADER_MASK
             uint32_t rgba[4];
@@ -237,6 +245,7 @@ struct Stream {
         ctx(0x28750, 0xff); // SX_PS_DOWNCONVERT_CONTROL
 
         ctx(0x28000, 0); // DB_RENDER_CONTROL
+        ctx(0x28004, d.count_samples ? ((1u << 1) | (ln << 4) | (gfx11 ? (1u << 17) | (3u << 20) : 0u)) : 1u); // DB_COUNT_CONTROL
         ctx(0x28008, d.z_slice_start | (uint32_t{d.z_slice_max} << 13)); // DB_DEPTH_VIEW
         ctx(0x28010, 1u << 27); // centroid computation mode
         if (!gfx11) ctx(0x28038, 2); // DB_DFSM_CONTROL, no punchout
@@ -280,9 +289,10 @@ struct Stream {
         }
         ctx(0x28804, eqaa); // DB_EQAA
         ctx(0x28b70, d.alpha_to_cov ? (1u | (3u << 8) | (1u << 10) | (2u << 14) | (1u << 16)) : 0u); // DB_ALPHA_TO_MASK
-        // EARLY_Z_THEN_LATE_Z as radv: the DB tests late itself for kill and Z export; LATE_Z is for memory writes.
+        // EARLY_Z_THEN_LATE_Z as radv unless the shader requested LATE_Z (writes_mem).
         // GFX10 bit 15: DUAL_QUAD_DISABLE; GFX11 bit 15: OVERRIDE_INTRINSIC_RATE_ENABLE (must be 0 for MSAA).
-        ctx(0x2880c, d.db_shader | (1u << 4) | (d.alpha_to_cov ? 0u : 1u << 11) | (gfx11 ? 0u : 1u << 15));
+        const uint32_t z_order = (d.db_shader & (3u << 4)) ? 0u : (1u << 4);
+        ctx(0x2880c, d.db_shader | z_order | (d.alpha_to_cov ? 0u : 1u << 11) | (gfx11 ? 0u : 1u << 15));
     }
 
     void raster(const DrawState& d) {
@@ -310,8 +320,8 @@ struct Stream {
             const float zhi = d.vp_near > d.vp_far ? d.vp_near : d.vp_far;
             const uint32_t zr[2] = {bits(d.depth_clamp ? zlo : 0.0f), bits(d.depth_clamp ? zhi : 1.0f)};
             pm4_set_context_reg_seq(*this, 0x282d0, zr, 2); // PA_SC_VPORT_ZMIN/ZMAX_0
-            ctx(0x28810, (uint32_t{d.half_z} << 19) | (1u << 24) |
-                         (d.depth_clamp ? (1u << 26) | (1u << 27) : 0u)); // [0,W] or [-W,W], linear attr clip, depth clamp
+            ctx(0x28810, (uint32_t{d.half_z} << 19) | (1u << 24) | (d.raster_discard ? 1u << 22 : 0u) |
+                         (d.depth_clamp ? (1u << 26) | (1u << 27) : 0u)); // [0,W] or [-W,W], linear attr clip, discard, depth clamp
             // Front winding is specified after the viewport transform. A
             // polygon takes its flat attributes from the first vertex in GL.
             const bool last = !d.flat_first && d.prim != abi::PipePrim::kPolygon;
@@ -471,7 +481,7 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
             d.index_mc > kLimit - uint64_t{d.vertices} * d.index_bytes) return 0;
     }
     const bool gfx11 = d.isa == Isa::kGfx11;
-    if (gfx11 && (d.vs_user_count != 4 || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
+    if (gfx11 && ((d.vs_user_count != 4 && d.vs_user_count != 6 && d.vs_user_count != 8) || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
                   d.attr_ring > kLimit - kAttrRingPerSe)) return 0;
     if (!words || !prim || (d.isa != Isa::kGfx103 && !gfx11) || !d.width || !d.height ||
         !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 || (d.instance_id && d.vs_vgprs <= (gfx11 ? 8u : 3u)) ||

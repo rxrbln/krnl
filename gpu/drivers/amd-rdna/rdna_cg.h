@@ -62,4 +62,9 @@ struct FragmentShader {
 };
 bool compile_fragment(Isa isa, const gpu::shader::Module& ir, FragmentIo& io, uint32_t live_sgpr, FragmentShader& out);
 
+// Emit a texture sample/load/resinfo instruction for any stage.
+// sbase is the even SGPR pair holding the T#/S# table (64 bytes per unit).
+bool emit_image_op(isa::Encoder& enc, const gpu::shader::Inst& i, uint32_t ops, uint32_t dst,
+                   uint32_t sbase, bool is_fs, const char*& why);
+
 } // namespace fb::rdna

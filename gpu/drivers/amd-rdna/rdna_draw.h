@@ -63,8 +63,9 @@ struct DrawState {
     uint32_t ntargets = 0, rop3 = 0xcc;
     float blend_color[4]{};
     uint8_t samples = 1; // 1, 2, 4, 8
-    bool msaa_en = false, alpha_to_cov = false, sample_shading = false;
+    bool msaa_en = false, alpha_to_cov = false, sample_shading = false, dual_source = false;
     uint32_t sample_mask = ~0u;
+    uint8_t clip_mask = 0, cull_mask = 0;
     uint64_t stencil = 0; // 64 KiB aligned S8 plane
     uint8_t z_format_db = 3; // 1 = Z16_UNORM, 3 = Z32_FLOAT
     uint16_t z_slice_start = 0, z_slice_max = 0;
@@ -83,7 +84,7 @@ struct DrawState {
     uint32_t ps_vgprs = 16, ps_input_ena = 2, col_format = 9, z_format = 0, db_shader = 0, shader_mask = 15;
     uint32_t vs_params = 1, ps_params = 1, ps_input_cntl[32]{};
     bool depth_test = true; // with a depth buffer
-    bool depth_clamp = false, depth_bounds = false;
+    bool depth_clamp = false, depth_bounds = false, raster_discard = false, count_samples = false;
     float zmin = 0, zmax = 1;
     abi::PipePolyMode poly_front = abi::PipePolyMode::kFill, poly_back = abi::PipePolyMode::kFill;
     bool offset_front = false, offset_back = false, offset_float = false;

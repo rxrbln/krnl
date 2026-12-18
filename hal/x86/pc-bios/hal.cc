@@ -849,6 +849,57 @@ void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t
     __atomic_store_n(&v->seq, s + 2u, __ATOMIC_RELEASE);
 }
 
+uint32_t g_vdso_boot_mult = 0u;
+uint32_t g_vdso_boot_shift = 0u;
+
+// On UP non-invariant-TSC systems (e.g. K6-2+/K6-III+), keep pmtimer/hpet as the kernel clocksource
+// while publishing a rescalable vDSO TSC window anchored to it.
+void init_up_vdso_tsc() {
+    if (g_cpu.count() != 1u || !ref_active() || hal::cmdline_has(g_cmdline, "notsc")) return;
+    const hal::x86::CpuIdent id = hal::x86::identify(hal::x86::native_source());
+    if ((id.leaf1_edx & (1u << 4)) == 0u) return;
+    const uint32_t target_ticks = static_cast<uint32_t>(ref_freq_hz() / 100u); // ~10 ms
+    const uint64_t t0 = g_clock_hw.reference();
+    const uint64_t c0 = g_clock_hw.cycles();
+    uint64_t t1 = t0;
+    while (t1 - t0 < target_ticks) t1 = g_clock_hw.reference();
+    const uint64_t c1 = g_clock_hw.cycles();
+    const uint64_t dt = t1 - t0;
+    const uint64_t dc = c1 - c0;
+    if (dt == 0u || dc == 0u || dc > 0xFFFFFFFFULL) return;
+    uint32_t shift = 32u;
+    while (shift > 0u && (dt >> (63u - shift)) != 0u) --shift;
+    uint64_t q = abi::divmod_u64_u32(dt << shift, static_cast<uint32_t>(dc));
+    while (q >= (1ULL << 32) && shift > 0u) { q >>= 1; --shift; }
+    while (q != 0ULL && q < (1ULL << 31) && shift < 63u) { q <<= 1; ++shift; }
+    if (q == 0ULL || q >= (1ULL << 32)) return;
+    g_vdso_boot_mult = static_cast<uint32_t>(q);
+    g_vdso_boot_shift = shift;
+    vdso_publish_clock(g_vdso_boot_mult, g_vdso_boot_shift, c1, t1);
+}
+
+void clock_rescale(uint32_t new_mhz, uint32_t nominal_mhz) {
+    if (g_vdso_boot_mult == 0u || g_cpu.count() != 1u) return;
+    if (new_mhz == 0u || nominal_mhz == 0u) {
+        vdso_publish_clock(0u, 0u, 0u, 0u);
+        return;
+    }
+    uint64_t q = abi::divmod_u64_u32(static_cast<uint64_t>(g_vdso_boot_mult) * nominal_mhz, new_mhz);
+    uint32_t shift = g_vdso_boot_shift;
+    while (q >= (1ULL << 32) && shift > 0u) { q >>= 1; --shift; }
+    while (q != 0ULL && q < (1ULL << 31) && shift < 63u) { q <<= 1; ++shift; }
+    if (q == 0ULL || q >= (1ULL << 32)) {
+        vdso_publish_clock(0u, 0u, 0u, 0u);
+        return;
+    }
+    uint32_t eflags = 0;
+    asm volatile("pushfl; popl %0; cli" : "=r"(eflags) :: "memory");
+    const uint64_t ticks = g_clock_hw.reference();
+    const uint64_t cycles = g_clock_hw.cycles();
+    vdso_publish_clock(static_cast<uint32_t>(q), shift, cycles, ticks);
+    asm volatile("pushl %0; popfl" :: "r"(eflags) : "memory", "cc");
+}
+
 void init_hpet() {
     if (g_acpi.hpet_base >= 0xFEC00000ULL && g_acpi.hpet_base <= 0xFEFFF000ULL) {
         (void)hal::hpet_init(g_acpi.hpet_base, g_hpet);
@@ -1678,6 +1729,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         if (tsc_armed) {
             g_clock.begin();
             g_clock.start(ref_freq_hz());
+        } else {
+            init_up_vdso_tsc();
         }
     }
     acpi_window_unmap(acpi_limit);
@@ -1697,6 +1750,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_write_screen = console_write_screen,
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return ref_active() ? g_clock.source() : "pit"; },
+        .clock_rescale = clock_rescale,
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,

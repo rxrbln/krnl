@@ -10903,7 +10903,20 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kGetId:
             return static_cast<int32_t>(sqe.op_flags == 0 ? t->pid : t->id);
         case abi::OpCode::kClock: {
-            if (sqe.op_flags != 0u || sqe.addr == 0u) return abi::kErrInval;
+            if (sqe.op_flags == abi::kClockScaleBegin) {
+                if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+                if (g_hal->clock_rescale) g_hal->clock_rescale(0u, 0u);
+                return abi::kErrOk;
+            }
+            if (sqe.op_flags == abi::kClockScaleEnd) {
+                if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+                const uint32_t new_mhz = static_cast<uint32_t>(sqe.aux[0]);
+                const uint32_t nom_mhz = static_cast<uint32_t>(sqe.aux[1]);
+                if (new_mhz == 0u || nom_mhz == 0u) return abi::kErrInval;
+                if (g_hal->clock_rescale) g_hal->clock_rescale(new_mhz, nom_mhz);
+                return abi::kErrOk;
+            }
+            if (sqe.op_flags != abi::kClockRead || sqe.addr == 0u) return abi::kErrInval;
             abi::ClockTime ct{};
             timer_to_timespec(g_hal->timer_now(), &ct.sec, &ct.nsec);
             return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct)) ? abi::kErrOk : abi::kErrInval;

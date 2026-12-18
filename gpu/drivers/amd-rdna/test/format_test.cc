@@ -168,7 +168,7 @@ void blending() {
     b.eq_a = abi::PipeBlendEq::kMax;
     assert(blend_control(b, c, why) && c == (19u | 8u << 8 | 1u << 16 | 3u << 21 | 1u << 24 | 3u << 29));
     b.dst_rgb = abi::PipeBlendFactor::kSrc1Color;
-    assert(!blend_control(b, c, why) && why);
+    assert(blend_control(b, c, why) && c == (19u | 15u << 8 | 1u << 16 | 3u << 21 | 1u << 24 | 3u << 29));
     assert(rop3(abi::PipeLogicOp::kCopy) == 0xcc && rop3(abi::PipeLogicOp::kXor) == 0x66 &&
            rop3(abi::PipeLogicOp::kCopyInverted) == 0x33 && rop3(abi::PipeLogicOp::kSet) == 0xff);
 }

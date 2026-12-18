@@ -54,9 +54,11 @@ bool FirmwarePerf::group(bool use_psd, bool by_package) {
 
 Method FirmwarePerf::load(const Processors& processors, const usr::Vec<char>& pcct, const acpi::Fadt& fadt, const CpuFacts& facts, uint8_t preference) {
     preference_ = preference;
+    steady_tsc_ = facts.steady_tsc;
     if (!pcct.empty()) (void)regs_.add_channels(reinterpret_cast<const uint8_t*>(pcct.data()), pcct.size() - 1); // it has a final 0
     if (load_cpc(processors)) return method_;
-    if (!load_pss(processors, fadt, facts)) method_ = Method::kNone;
+    if (load_pss(processors, fadt, facts)) return method_;
+    if (!load_k6(facts)) method_ = Method::kNone;
     return method_;
 }
 
@@ -113,6 +115,105 @@ bool FirmwarePerf::load_pss(const Processors& processors, const acpi::Fadt& fadt
     apply();
     for (const Domain& d : domains_) if (d.speed) return true;
     return problem_ = "the performance states of _PSS cannot be set", false;
+}
+
+bool FirmwarePerf::load_k6(const CpuFacts& facts) {
+    if (!facts.k6_powernow) return false;
+    if (!facts.steady_clock) return problem_ = "the clock of the kernel depends on the speed", false;
+    constexpr uint32_t kK6Epmr = 0xC0000086u;
+    // BF2:0 -> multiplier * 2 (AMD App Note 23446), and BF codes sorted from fastest (6.0x) to slowest (2.0x).
+    constexpr uint8_t kRatioX2[8] = {9, 10, 8, 11, 4, 6, 12, 7};
+    constexpr uint8_t kOrder[8]   = {6, 3, 1, 0, 2, 7, 5, 4};
+
+    const Access& m = regs_.machine();
+    constexpr uint64_t kK6Port = 0xFFF0u;
+    auto k6_write_bf = [&](uint32_t bf) -> bool {
+        uint64_t en = kK6Port | 1u, dis = 0u;
+        uint64_t outval = (1u << 12) | (1u << 10) | (1u << 9) | ((bf & 7u) << 5);
+        if (!m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &en)) return false;
+        const bool ok = m.unit(m.ctx, 0, acpi::kSystemIo, kK6Port + 8u, 4, true, &outval);
+        (void)m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &dis);
+        return ok;
+    };
+    auto measure_mhz = [&](uint32_t window_us) -> uint32_t {
+#if defined(__i386__) || defined(__x86_64__)
+        auto rdtsc64 = []() -> uint64_t {
+            uint32_t lo = 0, hi = 0;
+            asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            return (static_cast<uint64_t>(hi) << 32) | lo;
+        };
+        const uint64_t t0 = m.now_us(m.ctx);
+        const uint64_t c0 = rdtsc64();
+        uint64_t t1 = t0;
+        while (t1 >= t0 && t1 - t0 < window_us) t1 = m.now_us(m.ctx);
+        const uint64_t c1 = rdtsc64();
+        if (t1 > t0 && c1 > c0) {
+            const uint64_t dt = t1 - t0, dc = c1 - c0;
+            if (dt <= 0xFFFFFFFFull && dc <= 0xFFFFFFFFull)
+                return (static_cast<uint32_t>(dc) + static_cast<uint32_t>(dt) / 2u) / static_cast<uint32_t>(dt);
+        }
+#else
+        (void)window_us;
+#endif
+        return 0u;
+    };
+
+    // On K6-2+/K6-III+, the BVC port at 0xFFF8 can read 0 before the first write even when booted at 6.0x.
+    // Measure boot MHz, step briefly to the always-safe 2.0x (bf=4) to measure true FSB = min_mhz / 2,
+    // infer the exact boot multiplier, and immediately restore it.
+    const uint32_t boot_mhz = measure_mhz(10'000u);
+    if (boot_mhz < 100u) return false;
+    if (m.clock_scale) m.clock_scale(m.ctx, 0u, 0u);
+    if (!k6_write_bf(4u)) return false; // 2.0x
+    const uint32_t min_mhz = measure_mhz(5'000u);
+    uint32_t fsb_mhz = (min_mhz >= 100u && min_mhz <= 300u) ? (min_mhz + 1u) / 2u : 100u;
+    constexpr uint32_t kStdFsb[] = {66u, 75u, 83u, 95u, 100u, 133u};
+    for (uint32_t s : kStdFsb) {
+        const uint32_t diff = fsb_mhz > s ? fsb_mhz - s : s - fsb_mhz;
+        if (diff <= 3u) { fsb_mhz = s; break; }
+    }
+    const uint32_t boot_rx2_est = (boot_mhz * 2u + fsb_mhz / 2u) / fsb_mhz;
+    uint32_t max_bf = 4u;
+    uint32_t best_diff = 100u;
+    for (uint32_t bf = 0; bf < 8u; ++bf) {
+        const uint32_t diff = kRatioX2[bf] > boot_rx2_est ? kRatioX2[bf] - boot_rx2_est : boot_rx2_est - kRatioX2[bf];
+        if (diff < best_diff) { best_diff = diff; max_bf = bf; }
+    }
+    const uint32_t max_rx2 = kRatioX2[max_bf];
+    (void)k6_write_bf(max_bf);
+    const uint32_t nom_mhz = (fsb_mhz * max_rx2 + 1u) / 2u;
+    if (m.clock_scale) m.clock_scale(m.ctx, nom_mhz, nom_mhz);
+
+    method_ = Method::kPss;
+    how_ = PStateMethod::kK6;
+    cpc_.clear();
+    states_.clear();
+    cpus_.clear();
+    index_.clear();
+    domains_.clear();
+
+    uint32_t idx = 0;
+    for (uint8_t bf : kOrder) {
+        if (kRatioX2[bf] > max_rx2) continue;
+        const uint32_t mhz = (fsb_mhz * kRatioX2[bf] + 1u) / 2u;
+        if (!states_.push(PState{mhz, 100u, bf, bf, idx++})) return false;
+    }
+    if (states_.size() < 2) return false;
+
+    Cpu c{};
+    c.id = 0, c.group = 0;
+    if (!cpus_.push(c) || !index_.push(1)) return false;
+
+    Domain d{};
+    d.first = 0, d.count = 1, d.first_state = 0, d.states = static_cast<uint32_t>(states_.size());
+    d.nominal = d.highest = states_[0].mhz;
+    d.lowest = states_.back().mhz;
+    d.speed = nom_mhz;
+    d.want = d.highest;
+    if (!domains_.push(d)) return false;
+
+    apply();
+    return domains_[0].speed != 0;
 }
 
 void FirmwarePerf::read_limit(Domain& d) {
@@ -216,7 +317,11 @@ bool FirmwarePerf::change(Domain& d, bool& ok) {
     d.want = to.mhz;
     if (d.want == d.speed) return false;
     const uint32_t writers = how_ == PStateMethod::kK8 ? 1 : d.count; // both cores of a K8 have the same register
+    const Access& m = regs_.machine();
+    const bool rescale = !steady_tsc_ && cpus_.size() == 1 && m.clock_scale != nullptr;
+    if (rescale) m.clock_scale(m.ctx, 0u, 0u);
     for (uint32_t i = d.first; i < d.first + writers; ++i) ok &= set_pstate(regs_, how_, control_, cpus_[i].id, to);
+    if (rescale) m.clock_scale(m.ctx, ok ? to.mhz : d.speed, d.nominal);
     return true;
 }
 
@@ -236,6 +341,7 @@ void FirmwarePerf::apply() {
 }
 
 void FirmwarePerf::limits_changed() {
+    if (how_ == PStateMethod::kK6) return;
     regs_.refresh();
     for (Domain& d : domains_) {
         if (method_ == Method::kPss) {

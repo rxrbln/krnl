@@ -17,7 +17,7 @@ namespace {
 namespace k8 = abi::k8;
 using Item = acpi::Reader::Item;
 
-constexpr uint32_t kPerfCtl = 0x199, kPStateCtl = 0xC0010062;
+constexpr uint32_t kPerfCtl = 0x199, kPStateCtl = 0xC0010062, kK6Epmr = 0xC0000086;
 
 // The control value of _PSS on K8: the target and the times to wait, as AMD documents it for the firmware.
 struct K8Target {
@@ -116,6 +116,7 @@ CpuFacts cpu_facts() {
     } else if (f.vendor == CpuFacts::Vendor::kAmd) {
         f.hw_pstates = f.family >= 0x10 && (d & 1u << 7);
         f.fidvid = f.family == 15 && (d & 6) == 6;
+        f.k6_powernow = f.family == 5 && (f.model == 12 || f.model == 13);
     }
 #endif
     return f;
@@ -191,6 +192,15 @@ bool set_pstate(Registers& regs, PStateMethod method, const Register& control, u
         v = to.control & 7;
         return m.unit(m.ctx, cpu, acpi::kFixedHardware, kPStateCtl, 8, true, &v);
     case PStateMethod::kK8: return K8Transition(m, cpu).run(K8Target(to));
+    case PStateMethod::kK6: {
+        constexpr uint64_t kK6Port = 0xFFF0u;
+        uint64_t en = kK6Port | 1u, dis = 0u;
+        uint64_t outval = (1u << 12) | (1u << 10) | (1u << 9) | ((to.control & 7u) << 5);
+        if (!m.unit(m.ctx, cpu, acpi::kFixedHardware, kK6Epmr, 8, true, &en)) return false;
+        const bool ok = m.unit(m.ctx, cpu, acpi::kSystemIo, kK6Port + 8u, 4, true, &outval);
+        (void)m.unit(m.ctx, cpu, acpi::kFixedHardware, kK6Epmr, 8, true, &dis);
+        return ok;
+    }
     default: return false;
     }
 }

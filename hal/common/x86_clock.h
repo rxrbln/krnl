@@ -248,8 +248,9 @@ inline bool use_cycles_ref(TscRefClock& clock, TscAndRef& hw, const CpuidSource&
     const bool rdtscp = id.max_ext >= 0x80000001u && (src.cpuid(src.ctx, 0x80000001u, 0).d & (1u << 27)) != 0u;
     const bool sse2 = (id.leaf1_edx & (1u << 26)) != 0u;
     hw.read_mode = rdtscp ? TscReadMode::kRdtscp : sse2 ? TscReadMode::kLfenceRdtsc : TscReadMode::kRdtsc;
+    const bool k6_powernow = id.vendor == Vendor::kAmd && id.family == 5u && (id.model == 12u || id.model == 13u);
     const bool steady = (amd_power_features(src, id) & (1u << 8)) != 0u || cmdline_has(cmdline, "tsc");
-    if (!steady && cpu_count > 1u) {
+    if (!steady && (cpu_count > 1u || k6_powernow)) {
         clock.unusable(hw.hpet.active ? "hpet, cycle counter not invariant" : "pmtimer, cycle counter not invariant");
         return false;
     }
