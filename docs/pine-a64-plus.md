@@ -19,23 +19,64 @@ A USB keyboard can interrupt the countdown to reach the U-Boot prompt. Run
 USB keyboard input to the console shell, and mirrors shell output to HDMI.
 If HDMI remains blank, try connecting a display directly before powering on.
 
-## Swapping microSD cards
+## Using the onboard microSD card
 
-Once krnl has booted into RAM, the onboard socket keeps the name
-`/dev/blk0` even when USB disks are attached. Check `cat /dev/blk0.parts`
-for the current partition list. If you mounted a partition, close its files
-and unmount it before removing the card. For example, run `umount /sd`
-and wait for success if you used `/sd`. Removing a mounted card can lose
-pending writes and leave the filesystem inconsistent.
+The onboard socket uses the Allwinner MMC0 controller and appears as
+`/dev/blk0`. Its number stays reserved while the socket is empty, even
+when USB disks are attached. MMC1 (SDIO Wi-Fi) and eMMC are separate.
 
-The block service samples the active-low PF6 socket switch every 100 ms
-and checks the selected card with CMD13. When the card goes away it
-withdraws the disk and partition paths, ends old opens and discards the
-card's cached pages. `cat /dev/blk0.ctl` reports `drv=none` while the
-socket is empty. After insertion, wait for `/dev/blk0.parts` to reappear
-and check the new partition list before mounting. The service does not
-automatically mount a filesystem. Put the boot card back before a cold
-boot if it supplies U-Boot.
+Check the card and partition listing before choosing a volume. For a
+supported filesystem on the first partition, a read-only session looks
+like this.
+
+```sh
+cat /dev/blk0.ctl
+cat /dev/blk0.parts
+mount /dev/blk0p1 /sd
+ls /sd
+umount /sd
+```
+
+For a filesystem on the whole card, use `/dev/blk0` instead. Mounts default
+to read only. Add `rw` to the mount command for a writable filesystem.
+See [mounting filesystems](mounting.md) for supported formats.
+
+### Swapping cards
+
+After krnl boots into RAM you can swap cards without restarting `blk-srv`.
+Close open files and unmount all partitions on the card first. Wait for
+the unmount to succeed. Removing a mounted card can lose pending writes
+and leave the filesystem inconsistent.
+
+The block service checks the active-low PF6 socket switch every 100 ms.
+It also uses CMD13 to detect a card that changed between switch samples.
+On removal it withdraws the disk and partition paths, ends old opens and
+discards the card's cached pages. `cat /dev/blk0.ctl` reports `drv=none`
+while the socket is empty. After insertion, check `/dev/blk0.parts` again
+before mounting. The service does not automatically mount a filesystem.
+Put the boot card back before a cold boot if it supplies U-Boot.
+
+### Transfers and tests
+
+The driver supports byte-addressed and block-addressed SD memory cards.
+It negotiates up to four data lines and 50 MHz, and uses internal DMA for
+transfers up to 64 KiB. It can fall back to single-block PIO. Partial
+writes preserve the rest of the sector. The driver checks programming
+status before acknowledging writes and never retries a failed write.
+Locked cards and cards reporting write protection are exposed read only.
+
+Run the following from the repository root with a C++20 compiler and
+`qemu-system-aarch64` installed. Both tests use the Orange Pi PC SD
+controller and disposable sparse images.
+
+```sh
+python3 blk/drivers/sunxi-mmc/test/run.py
+python3 blk/drivers/sunxi-mmc/test/dma.py
+```
+
+The host test in `scripts/test-blk-media.cc` covers cache and open-handle
+cleanup across swaps. Physical socket detection and A64 clock timing
+need a board test.
 
 ## Graphical terminal
 
@@ -56,42 +97,6 @@ through the A64 codec. `snd-srv` reports `drv=sun50i-a64-headphone` in
 `/dev/snd/controlC0`. Use `aplay` with a WAV file to test stereo playback.
 The hardware stream uses 48 kHz signed 16-bit stereo PCM. `snd-srv` converts
 other supported PCM formats to that stream.
-
-## Using the onboard microSD card
-
-The block service probes MMC0 once at boot. Insert the card before applying
-power and leave it in place while krnl runs. The SDIO Wi-Fi connector and
-the eMMC controller are separate devices. The driver supports native SD
-memory cards with byte or block addressing, using one data line and
-single-block PIO reads and writes. Partial writes preserve the rest of the
-sector. The driver waits for the card to finish programming each block.
-Locked cards and cards reporting write protection in the CSD are exposed
-read only. There is no hotplug support.
-
-Check the driver and partition listing before choosing a volume. With
-`drv=sunxi-mmc` and a supported filesystem on the first partition, use
-
-```sh
-cat /dev/blk0.ctl
-cat /dev/blk0.parts
-mount /dev/blk0p1 /sd
-ls /sd
-umount /sd
-```
-
-Mounts default to read only. For a writable filesystem, add `rw` to the
-mount command. Unmount before powering off to flush cached writes.
-
-For an unpartitioned card with a filesystem on the whole disk, use
-`/dev/blk0` instead. A RAM disk means no storage driver attached to that
-device number. See [mounting filesystems](mounting.md) for supported
-formats. Booting over TFTP with NFS works independently of the card.
-
-Run `python3 blk/drivers/sunxi-mmc/test/run.py` at the repository root to
-exercise card initialization, addressing and partial and full transfers using QEMU's
-Orange Pi PC SD controller and temporary sparse images. The test needs
-a host C++20 compiler and `qemu-system-aarch64`. It does not exercise
-the A64 clock controller, physical pins or card power.
 
 ## Build
 
