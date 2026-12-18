@@ -21,7 +21,7 @@ enum Vop1 : uint32_t {
 };
 enum Vop2 : uint32_t {
     Select = 1, Add = 3, Sub = 4, Mul = 8, Min = 15, Max = 16, IMin = 17, IMax = 18, UMin = 19, UMax = 20,
-    UShr = 22, IShr = 24, Shl = 26, And = 27, Or = 28, Xor = 29, IAdd = 37, ISub = 38,
+    UShr = 22, IShr = 24, Shl = 26, And = 27, Or = 28, Xor = 29, IAdd = 37, ISub = 38, PackF16 = 47,
 };
 enum Cmp : uint32_t {
     FLt = 1, FEq = 2, FLe = 3, FGt = 4, FGe = 6, FNe = 13, // unordered or not equal

@@ -315,9 +315,18 @@ struct PixelIo final : FragmentIo {
         for (uint32_t t = 0; t < 8; ++t) {
             if (color[t] == S::kNoRel) continue;
             if (key.alpha_to_one) enc.imm(color[t] + 3, 0x3f800000u);
-            out.col_format |= 9u << (4 * t); // SPI_SHADER_32_ABGR
             out.mrt_mask |= static_cast<uint8_t>(1u << t);
-            export4(enc, t, color[t], 15, t == last);
+            if (key.fp16_targets & (1u << t)) {
+                out.col_format |= 4u << (4 * t); // SPI_SHADER_FP16_ABGR
+                const uint32_t first = color[t];
+                enc.v2(isa::PackF16, first, isa::v(first), first + 1);
+                enc.v2(isa::PackF16, first + 1, isa::v(first + 2), first + 3);
+                enc.word(0xf800040fu | t << 4 | (t == last ? 0x1800u : 0)); // EXP with COMPR
+                enc.word(first | (first + 1) << 8);
+            } else {
+                out.col_format |= 9u << (4 * t); // SPI_SHADER_32_ABGR
+                export4(enc, t, color[t], 15, t == last);
+            }
         }
         // Without outputs, end with an empty export: NULL on GFX10, MRT0 on GFX11.
         if (last == 9 && depth == S::kNoRel && smask == S::kNoRel) export4(enc, enc.gfx11() ? 0 : 9, 0, 0, true);

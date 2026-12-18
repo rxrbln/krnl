@@ -42,6 +42,7 @@ struct PixelKey {
     bool alpha_to_one = false; // kPipeMsAlphaToOne
     bool flip_y = false; // lower-left kSamplePos Y
     uint8_t samples = 1; // 1, 2, 4, 8
+    uint8_t fp16_targets = 0; // MRTs exported in packed FP16 format
     uint8_t targets = 1; // bound colour targets for Module::color0_all
     bool operator==(const PixelKey&) const = default;
 };

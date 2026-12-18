@@ -1724,7 +1724,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     const bool tile = g_tile_tex || !dev->linear_tex || t.samples > 1;
     bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size && tile ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
-    if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw))) return false;
+    if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw && !dev->pipe_ms_linear))) return false;
     if (!t.driver_layout) {
         t.row_align = dev->pipe_draw && !fixed ? dev->pipe_tex_row_align : 0;
         bytes = gpu::pipe::linear_offset(t, t.levels, 0);

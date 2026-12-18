@@ -536,10 +536,8 @@ void attach_raster(Device& d) {
         !compile_sample_graphics(d.isa, d.texture)) return;
     d.graphics_info = "triangle";
     if (!triangle_test(d)) return;
-    // The GFX11 pipe_draw backend replaces this GFX10.3 raster path. Off until native multisampled
-    // layouts exist; `set pipe3d 1` attaches it for testing.
-    if (d.isa == Isa::kGfx11) {
-        d.graphics_info = "triangle_ok";
+    // Attach the general graphics backend on request after the triangle probe.
+    if (d.isa == Isa::kGfx103 || d.isa == Isa::kGfx11) {
         d.base.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
             auto& dev = *reinterpret_cast<Device*>(self);
             if (len != 6 || __builtin_memcmp(key, "pipe3d", 6)) return false;
@@ -549,6 +547,9 @@ void attach_raster(Device& d) {
             expose_vram(dev);
             return true;
         };
+    }
+    if (d.isa == Isa::kGfx11) {
+        d.graphics_info = "triangle_ok";
         return;
     }
     d.graphics_info = "raster";

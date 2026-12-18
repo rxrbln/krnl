@@ -270,7 +270,7 @@ PassthroughVs* passthrough_vs(Device& d, uint32_t nparams, const char*& why) {
 
 bool ms_surf_ok(const Device& d, const P::Surface& s, uint32_t samples, MsLayout& ml, bool layered = false) {
     const bool layers_ok = layered ? (s.layers >= 1 && s.layer + s.layers <= s.depth) : (s.layers == 1 && s.layer < s.depth);
-    return s.samples == samples && !s.pitch && s.tex_width == s.width && s.tex_height == s.height && s.level == 0 &&
+    return d.isa == Isa::kGfx11 && s.samples == samples && !s.pitch && s.tex_width == s.width && s.tex_height == s.height && s.level == 0 &&
            layers_ok && in_vram(d, s.mem) &&
            ms_layout(s.fmt, samples, s.tex_width, s.tex_height, s.depth, ml) && ml.bytes <= s.mem.size;
 }
@@ -283,6 +283,7 @@ struct Plan {
     uint32_t width = 0, height = 0, ntargets = 0;
     uint8_t samples = 1;
     bool depth = false, stencil = false, noop = false, sw_geom = false;
+    uint8_t fp16_targets = 0;
 };
 
 const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& pl) {
@@ -320,7 +321,8 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if ((is_line || poly_line || sw_geom) && (rs & (abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple))) return "line state";
     if (rs & abi::kPipeRsPolyStipple) return "polygon stipple";
     const uint32_t samples = P::target_samples(st);
-    if (samples != 1 && samples != 2 && samples != 4 && samples != 8) return "multisampling";
+    if (samples != 1 && (d.isa != Isa::kGfx11 || (samples != 2 && samples != 4 && samples != 8)))
+        return "multisampling";
     pl.samples = static_cast<uint8_t>(samples);
     if (samples == 1 && !(st.ms.mask & 1)) return "sample mask";
     if (st.ds.stencil && samples == 1 &&
@@ -347,6 +349,12 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             if (c.width > 16384 || c.height > 16384 || total_bytes > c.mem.size) return "target extent";
         }
         const auto& b = st.blend[i];
+        // On Navi 23, a 32-bit ABGR export corrupts blending into adjacent pixels
+        // on a linear RGBA8 target. Use a packed FP16 export for this case.
+        if (d.isa == Isa::kGfx103 && b.enable && !b.logic && !P::fmt_is_integer(c.fmt)) {
+            if (st.ncolor != 1 || f->cb != 10 || f->number != 0 || b.dual_source()) return "GFX10.3 color blending";
+            pl.fp16_targets |= 1u << i;
+        }
         uint32_t ctl;
         const char* why = nullptr;
         if (i && b.dual_source()) return "dual-source blending on target";
@@ -453,6 +461,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     PixelKey key;
     key.flat_colors = rs & abi::kPipeRsFlatShade;
     key.alpha_to_one = st.ms.alpha_to_one;
+    key.fp16_targets = pl.fp16_targets;
     key.flip_y = P::coord_rows(st.rs.flags, st.rs.coord_row, pl.height).scale < 0.0f;
     key.samples = pl.samples;
     key.targets = static_cast<uint8_t>(pl.ntargets ? pl.ntargets : 1);
@@ -2079,10 +2088,9 @@ void attach_pipe3d(Device& d) {
     }
     auto& b = d.base;
     b.pipe_caps = [](FbDev*, abi::PipeCaps& c) {
-        // Software runs what the driver declines while single-sample layouts are linear.
+        // Software runs what the driver declines when surfaces are linear.
         gpu::sw::sw_pipe_caps(c);
         c.sample_counts &= 1u | 2u | 4u | 8u;
-        c.features |= abi::kPipeFeatTexMs;
         c.samples_bits = 64;
         if (c.max_cs_threads > 1024) c.max_cs_threads = 1024;
         if (c.max_cs_size_x > 1024) c.max_cs_size_x = 1024;
@@ -2090,8 +2098,9 @@ void attach_pipe3d(Device& d) {
         if (c.max_cs_size_z > 1024) c.max_cs_size_z = 1024;
         if (c.max_cs_shared > 65536) c.max_cs_shared = 65536;
     };
-    b.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) {
+    b.pipe_fmt_caps = [](FbDev* self, abi::PipeFmt f) {
         uint32_t caps = gpu::sw::sw_pipe_fmt_caps(f);
+        if (reinterpret_cast<Device*>(self)->isa != Isa::kGfx11) return caps;
         MsLayout ml;
         if (ms_layout(f, 4, 64, 64, 1, ml)) caps |= abi::kFmtCapMultisample;
         else caps &= ~abi::kFmtCapMultisample;
@@ -2102,10 +2111,11 @@ void attach_pipe3d(Device& d) {
     b.pipe_clear = clear;
     b.pipe_blit = pipe_blit;
     b.pipe_blit_region = pipe_blit_region;
-    b.pipe_tex_size = pipe_tex_size;
+    if (d.isa == Isa::kGfx11) b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_views = true;
     b.pipe_2d_pitch = 256;
     b.pipe_tex_linear = true;
+    b.pipe_ms_linear = d.isa == Isa::kGfx103;
     b.pipe_cpu_upload = true;
     b.tex_pitch_align = 256;
     b.pipe_tex_row_align = 256; // the CB and texture unit take linear rows at 256 bytes
