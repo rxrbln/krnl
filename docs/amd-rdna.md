@@ -6,8 +6,8 @@ graphics ring; its triangle probe draws on hardware, and the GFX11 draws are
 being brought up through the pipe_draw backend.
 The driver keeps the boot firmware's 32-bit linear scanout. The GPU executes wave32 compute,
 aligned framebuffer fills and copies, and a subset of single-sample graphics
-draws. The shared software renderer handles other draws, composition and text. There is no DCN mode setting, page flipping
-or hardware cursor support in this driver.
+draws. The shared software renderer handles other draws, composition and text. Navi 23 can flip a matching firmware plane.
+Mode setting and hardware cursors remain unsupported.
 
 ## Startup and ownership
 
@@ -235,7 +235,7 @@ With double buffering and vsync off, `glgears 600` rendered 600 frames in
 vertex and index fetches and direct colour writes. The software draw and
 depth conversion counters stayed at zero. The previous staged implementation
 took 236,951 ms (2.5 FPS). These timings measure rendering throughput.
-Presentation still copies the back buffer to the boot scanout.
+That run copied the back buffer to the boot scanout.
 
 | Suite | Passed | Hardware draws | Native VS | Sampled on GPU | Software draws | Compute (GPU / CPU) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -246,17 +246,22 @@ The 2D suite passed 2,203 checks and issued 22 GPU and 2,118 CPU commands.
 The graphics tests ran after restarting the GPU service on resident firmware.
 These are project regression tests. Khronos conformance has not been established.
 
-## pipe_draw backend (GFX11)
+## Opt-in pipe_draw backend on GFX10.3 and GFX11
 
 [rdna_pipe3d.cc](../gpu/drivers/amd-rdna/rdna_pipe3d.cc) provides the
-`pipe_draw` hooks on GFX11. GFX10.3 keeps the raster path for now. They are
-off by default: multisampled textures have no native layout yet, and on a
-`pipe_draw` device gpu-srv creates them only in the driver's layout, so GL
-and Vulkan multisample creates would fail. After the triangle probe passes
-(`gfx=triangle_ok`), `echo set pipe3d 1 > /dev/fb0/ctl` attaches the hooks
-and the VRAM window (`gfx=pipe_draw`); gpu-srv grows its VRAM heap to match.
-Switch before clients start: caps and layouts are read per open, and
-`set pipe3d 0` does not detach. Memory offsets are then relative to the
+general graphics path. Navi 23 starts in the legacy raster path
+(`gfx=raster`). Navi 33 reports `gfx=triangle_ok` after the probe.
+Before opening any graphics clients, run
+
+```sh
+echo set pipe3d 1 > /dev/fb0/ctl
+cat /dev/fb0/ctl
+```
+
+Check for `gfx=pipe_draw`. The server grows its VRAM heap on attachment.
+Clients read capabilities and layouts at open. Setting `pipe3d` to zero
+does not detach the backend. On Navi 23, multisample surfaces remain
+linear for software fallback. Memory offsets are relative to the
 front buffer (hardware mode, `host_address`). Shader objects carry a
 `ShaderBase` tag: compute programs stay in `rdna_pipe.cc`, graphics stages
 keep a variant cache. Pixel variants are keyed by `PixelKey`, vertex variants
@@ -276,8 +281,9 @@ instance rate ones at the base instance; the VS divides the instance index
 by the divisor (shift, or a round-up multiply). Components must be aligned
 to their size, packed formats to 4 bytes, strides below 16384. Unbound
 inputs read their current value raw. The VS variant key holds only which
-inputs are bound and their divisors. Indices with a negative base
-vertex or 8 bits are rewritten in the driver. Formats, T#, S#, blend and
+inputs are bound and their divisors. On GFX10.3 an aligned 16- or 32-bit index buffer can
+stay resident with a negative base vertex. GE_INDX_OFFSET applies the base
+once. Eight-bit and misaligned indices still require rewriting. Formats, T#, S#, blend and
 ROP3 encodings are in [rdna_format.cc](../gpu/drivers/amd-rdna/rdna_format.cc),
 from AMD's register database for both generations.
 
@@ -300,7 +306,98 @@ The host probe in the workspace (`tmp/piglit-host/rdna_probe.cc`,
 `RDNA_PROBE=1`) plans every draw of the host glsuite and vksuite against a
 fake GFX11 device and lists the decline reasons.
 
-## Continuing the driver
+## RX 6600 XT handoff
+
+### Submission and presentation
+
+Follow `track_draw` and `pipe_write` in `rdna_pipe3d.cc` when changing
+streamed uploads. Disjoint CPU writes can proceed while draws are live.
+An overlapping upload uses WRITE_DATA when aligned or a staged DMA_DATA
+for short byte tails. The CPU must wait before rewriting overlapping
+indices. Keep dirty depth resident across unrelated writes. Resolve it
+before host access and preserve untouched pixels on scissored clears.
+
+In `rdna_gfx_ring.cc`, a confirmed upload can feed a draw after an ME
+cache acquire and PFP_SYNC_ME. A draw followed by a write still needs
+an end-of-pipe boundary. Reclaim ring space from the RELEASE_MEM fence.
+The read pointer can advance before writes finish. Partial retirement
+does not clear the outstanding range table.
+
+A full-screen, non-vsynced final present can use `kDrmCapBufferedFlip`.
+The displayed buffer, the pending buffer and the next render target must
+remain distinct. Acknowledgement means the server accepted the submission.
+The server waits for the pending image's fence and checks the plane's
+in-use address before reuse. Check `buffered`, `two_frames`, `copies` and
+`flip_timeouts` in `/dev/fb0/ctl`. Immediate flips can tear. Test both
+immediate and vsynced scanout with `glsuite --present` and verify the
+submitted and displayed buffers independently.
+
+### Power management and the unresolved memory-clock hang
+
+Power initialization runs at driver startup, before the optional
+`pipe3d` switch. See `smu_init_navi23` and `smu_board_table` in
+[rdna_smu.cc](../gpu/drivers/amd-rdna/rdna_smu.cc). On the tested board
+MP1 11.0.12 was at dword base `0x16000`, firmware `0x3b3200`, interface
+`0x13`. The driver checks for inactive features, SCPM off and a matching
+ROM table with `ppt_id=0`. It copies the board wiring from ATOM SMC DPM
+4.9 into the PowerPlay table. The firmware controls graphics clocks
+within the board's limits. Required features include fan control,
+temperature protection and power and current limits.
+
+Read the hexadecimal status fields with the same server PID before and
+during load. On a fresh start `dpm_step=6` means feature verification
+completed. Earlier steps identify the last operation attempted (1 ROM
+validation, 2 table upload, 3 DC calibration, 4 allowed masks, 5 enable
+and verify). Check `smu_resp` and both `smu_feat_*` words as well. A
+restart with features already active skips setup. The tested card reported
+500 MHz graphics and 97 MHz memory as ROM boot defaults. Only `gfx_mhz`
+and `mem_mhz` are live fields. With UCLK management off, a zero memory
+reading gives no usable measurement.
+
+**Keep memory clock switching disabled pending investigation.** A separate
+experiment enabled UCLK with VDDCI and MVDD scaling plus fabric DPM.
+It also attempted to choose a sustainable display memory floor from the
+firmware's UCLK and SOCCLK limits, checked against the ROM levels. After
+starting gpu-srv the screen went black and the network console stopped
+responding. The machine required a manual reset. No completion log
+establishes whether the hard-minimum request was reached. The trigger
+could be an earlier transition. This series excludes the experiment.
+
+For follow-up, arrange independent serial logging and a known-good boot
+image first. Trace the response and running mask around each SMU operation.
+Separate fabric changes from memory policy, retain the required voltage
+dependencies and check DCN watermarks and display timing before allowing
+a live memory transition. Compare idle and rendering telemetry, verify
+scanout and test recovery across a service restart. Do not infer a safe
+memory floor from the ROM boot clock.
+
+### Reproducing the Quake II measurements
+
+Use the same client, game data and GL library across runs. Start gpu-srv,
+enable pipe_draw as above, run `glgears --verify`, then launch each demo
+separately. The tested client maps mode 21 to 1920×1080.
+
+```sh
+yquake2 +set vid_renderer gl3 +set gl_texturemode GL_LINEAR +set r_mode 21 +set timedemo 1 +demomap demo1.dm2
+yquake2 +set vid_renderer gl3 +set gl_texturemode GL_LINEAR +set r_mode 21 +set timedemo 1 +demomap demo2.dm2
+```
+
+Check `GL_RENDERER: amd-navi23`, the resolution and 689/618 frames.
+Compare `pipe_sw`, `ring_drains`, `space_waits`, `upload_waits`,
+`z_loads` and `z_stores` deltas. Launch-to-exit counters include menus.
+Divide the changes in `vs_dw`, `ps_dw`, `vs_regs` and `ps_regs` by the
+change in `shader_draws` for draw-weighted averages. Use
+`GL_LINEAR_MIPMAP_LINEAR` to exercise mip selection separately.
+
+For corruption reports, sample the completed XRGB8888 buffer at
+`self->pixels` plus the byte offset in `switch_plane` after its fence and
+before `plane_flip`. Respect pitch and invalidate the CPU read cache.
+Keep instrumented readbacks out of throughput measurements. Eight full
+gameplay samples showed no green blocks. Five additional captures
+triggered by bright green pixels showed console text. Readback changed
+timing, so an intermittent fault at full rate remains possible.
+
+## Continuing the legacy raster path
 
 Start with Vulkan graphics coverage. The two sampled Vulkan draws above
 ran the rasterizer but used CPU vertex processing and staged targets.
