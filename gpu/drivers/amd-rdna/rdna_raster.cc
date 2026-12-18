@@ -3,6 +3,7 @@
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_vertex.h"
 #include "drivers/amd-rdna/rdna_draw.h"
+#include "drivers/amd-rdna/rdna_format.h"
 #include "drivers/amd-rdna/rdna_graphics_cg.h"
 #include "core/util/sw_pipe.h"
 #include "core/util/sw_fmt.h"
@@ -328,7 +329,7 @@ bool native_vertices(Frame& f, const P::State& st, const P::Draw& draw, uint32_t
             const auto& vb = st.vb[attr->slot];
             const uint32_t width = P::fmt_info(attr->fmt).bytes;
             const uint64_t start = uint64_t{range.first} * vb.stride + attr->offset;
-            if (!vb.mem.vram || vb.mem.vram > UINTPTR_MAX || vb.mem.size > UINTPTR_MAX - vb.mem.vram ||
+            if (vb.divisor || !width || !vb.mem.vram || vb.mem.vram > UINTPTR_MAX || vb.mem.size > UINTPTR_MAX - vb.mem.vram ||
                 start > vb.mem.size || width > vb.mem.size - start) return false;
             const uint64_t span = f.direct_ib ? vb.mem.size - start : uint64_t{range.count - 1} * vb.stride + width;
             if (span > vb.mem.size - start || span > UINT32_MAX) return false;
@@ -343,7 +344,10 @@ bool native_vertices(Frame& f, const P::State& st, const P::Draw& draw, uint32_t
                 if (!dst) return false;
                 __builtin_memcpy(dst, src, span);
             }
-            raw_buffer(f.d.isa, desc, mc, static_cast<uint32_t>(span));
+            uint32_t words[4];
+            const char* why;
+            if (!vertex_descriptor(f.d.isa, attr->fmt, vb.stride, mc, span, words, why)) return false;
+            for (uint32_t j = 0; j < 4; ++j) abi::wr_le32(desc + 4 * j, words[j]);
         } else {
             auto* dst = f.alloc(16, mc);
             if (!dst) return false;
