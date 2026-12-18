@@ -88,15 +88,23 @@ bool read_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, char* buf, size
 bool write_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, const char* buf, size_t len) {
     auto* sd = static_cast<Sd*>(dev);
     if (!buf || !sd->valid(sector, len)) return false;
-    for (size_t off = 0; off < len; off += 512) {
-        const auto n = static_cast<uint32_t>(len - off < 512 ? len - off : 512);
-        if (!sd->host.write(sector + off / 512, reinterpret_cast<const uint8_t*>(buf + off), n)) {
-            sd->error(ring);
-            sd->host.blocks = 0; // Never replay a failed write.
-            return false;
+    const auto* src = reinterpret_cast<const uint8_t*>(buf);
+    // Only whole sectors can be submitted directly. Keep the read-modify-write
+    // path for a final partial sector and for controllers without IDMA.
+    if (sd->use_dma && !(len & 511u)) {
+        if (sunxi::dma_write(sd->host, sd->dma, sector, src, static_cast<uint32_t>(len))) return true;
+    } else {
+        size_t off = 0;
+        while (off < len) {
+            const auto n = static_cast<uint32_t>(len - off < 512 ? len - off : 512);
+            if (!sd->host.write(sector + off / 512, src + off, n)) break;
+            off += n;
         }
+        if (off == len) return true;
     }
-    return true;
+    sd->error(ring);
+    sd->host.blocks = 0; // Never replay an uncertain write.
+    return false;
 }
 
 } // namespace
@@ -116,7 +124,7 @@ BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
     }
     sd->name = "sunxi-mmc";
     sd->sectors = sd->host.blocks;
-    if (sd->use_dma) sd->max_copy_bytes = sunxi::kMaxRead;
+    if (sd->use_dma) sd->max_copy_bytes = sunxi::kMaxTransfer;
     sd->read_sector = read_block;
     if (sd->host.writable) sd->write_sector = write_block;
     sd->release = [](BlkDev* dev, abi::IoRing& r) {

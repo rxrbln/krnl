@@ -46,7 +46,7 @@ struct Host {
     bool block_addressed = false, writable = false;
 
     template<class Done>
-    bool wait(Done done) {
+    bool wait(Done done, uint32_t timeout_us = 250000u) {
         // Drain a ready FIFO without entering the kernel between words.
         uint64_t start = 0;
         for (uint32_t spin = 0; spin < 4000000; ++spin) {
@@ -54,7 +54,7 @@ struct Host {
             if ((spin & 127u) != 127u) continue;
             const uint64_t now = io.now_us();
             if (spin == 127u) start = now;
-            else if (now - start >= 250000u) return false;
+            else if (now - start >= timeout_us) return false;
         }
         return false;
     }
@@ -186,6 +186,11 @@ struct Host {
             return false;
         }) || (status & kErrors)) return false;
 
+        return programmed();
+    }
+
+    bool programmed() {
+        constexpr uint32_t errors = 0xffffe008u;
         // DATA_OVER only accounts for the transfer. Wait for programming
         // to finish and check the card's status before acknowledging it.
         if (!wait([&] { return !(io.read(kStatus) & kBusy); })) return false;
