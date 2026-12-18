@@ -66,6 +66,7 @@ struct OpenFile {
     bool pipe;
     bool append;   // known with the owner
     enum : uint8_t { kNotAsked, kKernel, kServer, kTerminal } owner;
+    enum : uint8_t { kUnknown, kRegular, kOther } kind; // queried on the first large server I/O
     char path[];
 };
 

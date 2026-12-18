@@ -61,8 +61,13 @@ using krnl_libc::Lock;
 using krnl_libc::OpenFile;
 
 pid_t g_pid = 0;
-__thread uint32_t t_shm_id; // bounce buffer of one page
-__thread char* t_shm_buf;
+struct IoBuffer {
+    uint32_t id;
+    char* data;
+    bool ensure(uint32_t bytes);
+};
+
+__thread IoBuffer t_page, t_bulk;
 
 int g_cons_fd = -1;
 
@@ -223,17 +228,17 @@ FileRef need_file(int fd) {
     return f;
 }
 
-bool ensure_libc_shm() {
-    if (t_shm_buf != nullptr) return true;
-    const int32_t sid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 9));
+bool IoBuffer::ensure(uint32_t bytes) {
+    if (data) return true;
+    const int32_t sid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, bytes, 0, 9));
     if (sid <= 0) return false;
-    const uintptr_t va = usr::shm_map(libc_ring(), static_cast<uint32_t>(sid), 4096);
+    const uintptr_t va = usr::shm_map(libc_ring(), static_cast<uint32_t>(sid), bytes);
     if (va == 0) {
         usr::shm_unmap(libc_ring(), static_cast<uint32_t>(sid));
         return false;
     }
-    t_shm_id = static_cast<uint32_t>(sid);
-    t_shm_buf = reinterpret_cast<char*>(va);
+    id = static_cast<uint32_t>(sid);
+    data = reinterpret_cast<char*>(va);
     return true;
 }
 
@@ -296,26 +301,41 @@ ssize_t pipe_write(int fd, const void* buf, size_t count) {
 
 constexpr size_t kBounce = 2048; // of the shared page for reads, the other half for writes
 
+// Only regular files support large requests. Ask once per open file and
+// keep the one-page path for devices, terminals and allocation failures.
+// File calls wait for the reply, so both directions can reuse the window.
+bool bulk_io(int fd, OpenFile& f, size_t count) {
+    if (count <= kBounce || f.owner != OpenFile::kServer) return false;
+    auto kind = __atomic_load_n(&f.kind, __ATOMIC_RELAXED);
+    if (kind == OpenFile::kUnknown) {
+        kind = usr::file_size(libc_ring(), fd, UINT64_MAX) == UINT64_MAX ? OpenFile::kOther : OpenFile::kRegular;
+        __atomic_store_n(&f.kind, kind, __ATOMIC_RELAXED);
+    }
+    return kind == OpenFile::kRegular && t_bulk.ensure(usr::kClientShmWindow);
+}
+
 // `more`: only what is there already, after a part of the request was read. 0 is the end of the file.
 ssize_t read_part(int fd, OpenFile& f, void* buf, size_t count, uint64_t offset, bool more) {
     if (f.pipe) return io_result(pipe_call(abi::OpCode::kRead, fd, buf, count));
     const bool shared = owner_of(fd, f) != OpenFile::kKernel;
-    if (shared && !ensure_libc_shm()) {
+    const bool bulk = shared && bulk_io(fd, f, count);
+    IoBuffer& buffer = bulk ? t_bulk : t_page;
+    if (shared && !bulk && !t_page.ensure(4096)) {
         errno = ENOMEM;
         return -1;
     }
-    const size_t most = shared ? kBounce : kMostDirect, n = count < most ? count : most;
+    const size_t most = bulk ? usr::kClientShmWindow : shared ? kBounce : kMostDirect, n = count < most ? count : most;
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), shared ? 0 : reinterpret_cast<uintptr_t>(buf),
                                 static_cast<uint32_t>(n), 0, 2);
     sq.flags = static_cast<uint8_t>((shared ? abi::kSqeFlagShm | abi::kSqeFlagWaitReply : 0u) | abi::kSqeFlagNonBlock);
-    sq.aux[0] = shared ? t_shm_id : 0;
+    sq.aux[0] = shared ? buffer.id : 0;
     sq.aux[1] = offset;
     // Terminals do not say why a read that must not wait for them is empty, so the wait is here.
     const int32_t r = krnl_libc::file_call(sq, !more);
     if (r == abi::kErrReset) return 0; // the end of the stream after a hang-up
     if (r <= 0) return io_result(r);
     const size_t got = static_cast<size_t>(r) < n ? static_cast<size_t>(r) : n;
-    if (shared) memcpy(buf, t_shm_buf, got);
+    if (shared) memcpy(buf, buffer.data, got);
     return static_cast<ssize_t>(got);
 }
 
@@ -349,19 +369,21 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint64_t offset) {
     if (count == 0) return 0;
     if (f->pipe) return pipe_write(fd, buf, count);
     const bool server = owner_of(fd, *f.get()) != OpenFile::kKernel;
+    const bool bulk = server && bulk_io(fd, *f.get(), count);
+    IoBuffer& buffer = bulk ? t_bulk : t_page;
     const auto* src = static_cast<const uint8_t*>(buf);
     size_t done = 0;
     while (done < count) {
-        const bool shared = server && count - done > sizeof(abi::IpcMsg::data) && ensure_libc_shm();
-        const size_t most = shared ? kBounce : server ? sizeof(abi::IpcMsg::data) : kMostDirect;
+        const bool shared = server && count - done > sizeof(abi::IpcMsg::data) && (bulk || t_page.ensure(4096));
+        const size_t most = bulk ? usr::kClientShmWindow : shared ? kBounce : server ? sizeof(abi::IpcMsg::data) : kMostDirect;
         const size_t n = count - done < most ? count - done : most;
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), shared ? 0 : reinterpret_cast<uintptr_t>(src + done),
                                     static_cast<uint32_t>(n), 0, 2);
         sq.flags = static_cast<uint8_t>(abi::kSqeFlagWaitReply | (shared ? abi::kSqeFlagShm : 0u));
         if (shared) {
-            memcpy(t_shm_buf + kBounce, src + done, n);
-            sq.aux[0] = t_shm_id;
-            sq.offset = kBounce;
+            sq.offset = bulk ? 0 : kBounce;
+            memcpy(buffer.data + sq.offset, src + done, n);
+            sq.aux[0] = buffer.id;
         }
         sq.aux[1] = offset + done;
         const int32_t r = krnl_libc::file_call(sq);
@@ -504,13 +526,13 @@ int32_t tty_control(int fd, abi::TtyControl cmd, void* data, uint32_t len, bool 
                                static_cast<uint32_t>(cmd), 2);
     sq.flags = abi::kSqeFlagWaitReply;
     if (len != 0) {
-        if (!ensure_libc_shm()) return abi::kErrNoMem;
-        if (write) memcpy(t_shm_buf, data, len);
+        if (!t_page.ensure(4096)) return abi::kErrNoMem;
+        if (write) memcpy(t_page.data, data, len);
         sq.flags |= abi::kSqeFlagShm;
-        sq.aux[0] = t_shm_id;
+        sq.aux[0] = t_page.id;
     }
     const int32_t r = ring_call_retry(libc_ring(), sq);
-    if (r == 0 && len != 0 && !write) memcpy(data, t_shm_buf, len);
+    if (r == 0 && len != 0 && !write) memcpy(data, t_page.data, len);
     return r;
 }
 
@@ -538,8 +560,9 @@ void word_unlock(volatile uint32_t* w) {
 }
 
 void release_buffers() {
-    if (t_shm_buf) usr::shm_unmap(ring(), t_shm_id);
-    t_shm_buf = nullptr;
+    if (t_page.data) usr::shm_unmap(ring(), t_page.id);
+    if (t_bulk.data) usr::shm_unmap(ring(), t_bulk.id);
+    t_page = t_bulk = {};
     sock_release_buffer(true);
 }
 
@@ -829,16 +852,16 @@ ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int f
     if (res[1] >= 0 || res[1] != abi::kErrInval || count == 0) return io_result(res[1]);
 
     // The file of a server: a single batch again, with the data in shared memory, if it fits.
-    if (count < kBounce && ensure_libc_shm()) {
-        t_shm_buf[0] = '\0';
+    if (count < kBounce && t_page.ensure(4096)) {
+        t_page.data[0] = '\0';
         abi::Sqe s_rshm = usr::make_sqe(abi::OpCode::kRead, 0, 0, static_cast<uint32_t>(count), 0, 104);
         s_rshm.flags = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
-        s_rshm.aux[0] = t_shm_id;
+        s_rshm.aux[0] = t_page.id;
         int32_t sres[3]{abi::kErrIo, abi::kErrIo, abi::kErrIo};
         if (!ring_batch_3(libc_ring(), s_open, s_rshm, s_close, sres)) { errno = EIO; return -1; }
         if (sres[0] < 0 || sres[1] < 0) return io_result(sres[0] < 0 ? sres[0] : sres[1]);
         const size_t cp = (static_cast<size_t>(sres[1]) < count) ? static_cast<size_t>(sres[1]) : count;
-        if (cp > 0) memcpy(buf, t_shm_buf, cp);
+        if (cp > 0) memcpy(buf, t_page.data, cp);
         return static_cast<ssize_t>(cp);
     }
     const int fd = open(path, (flags & ~O_WRONLY) | O_RDONLY);
@@ -1249,7 +1272,7 @@ pid_t fork(void) {
         krnl_libc::t_self->tid = static_cast<uint32_t>(g_pid);
         krnl_libc::g_first = krnl_libc::t_self;
         krnl_libc::g_others = 0;
-        t_shm_buf = nullptr; // the mappings stayed with the parent
+        t_page = t_bulk = {}; // the mappings stayed with the parent
         krnl_libc::sock_release_buffer(false);
         const auto free_stream = [](krnl_file& f) {
             f.copied = f.unread() != 0;

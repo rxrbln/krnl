@@ -33,6 +33,34 @@ static bool copy_program(const char* from, const char* to) {
     return ok && chmod(to, 0755) == 0;
 }
 
+// Exercise a full shared window and a short tail, then switch between
+// small and large requests on the same descriptor without moving its offset.
+static bool large_file_io() {
+    constexpr size_t n = 65536 + 137;
+    auto* src = static_cast<uint8_t*>(malloc(n));
+    auto* dst = static_cast<uint8_t*>(malloc(n + 1));
+    const char* path = "/ext2/tmp/lctmp/window";
+    const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    bool ok = false;
+    if (fd >= 0 && src && dst) {
+        for (size_t i = 0; i < n; ++i) src[i] = static_cast<uint8_t>(i ^ (i >> 9));
+        dst[n] = 0x5a;
+        ok = write(fd, src, n) == static_cast<ssize_t>(n) &&
+             pread(fd, dst, n + 1, 0) == static_cast<ssize_t>(n) &&
+             !memcmp(src, dst, n) && dst[n] == 0x5a &&
+             pwrite(fd, "xyz", 3, 65535) == 3 &&
+             pread(fd, dst, 4096, 65534) == 139 && !memcmp(dst + 1, "xyz", 3) &&
+             lseek(fd, 0, SEEK_CUR) == static_cast<off_t>(n) && read(fd, dst, n) == 0;
+    }
+    if (fd >= 0) {
+        close(fd);
+        unlink(path);
+    }
+    free(dst);
+    free(src);
+    return ok;
+}
+
 static bool calendar_test() {
     const time_t leap_day = 1709164800;
     struct tm date{};
@@ -275,7 +303,7 @@ extern "C" int main(int argc, char** argv) {
         unlink("/ext2/tmp/lctmp/rf_big.txt");
 
         rf_ok = (rn == 8 && rnz && wn == 8 && sn >= 8 && strcmp(sbuf, "batch-io") == 0 &&
-                 dirfd_ok && big_ok && miss == -1);
+                 dirfd_ok && big_ok && miss == -1 && large_file_io());
     }
     fs_ok = rmdir("/ext2/tmp/lctmp") == 0 && fs_ok; // everything in there is gone
 
