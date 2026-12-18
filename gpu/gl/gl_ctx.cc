@@ -1287,8 +1287,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.width = g.width; gc.height = g.height; gc.bpp = color_bpp;
-    // Both BOs take turns as the back buffer. On a fixed scanout, drawing
-    // into either one must leave the displayed frame intact until kPresent.
+    // The BOs take turns as the back buffer. On a fixed scanout, drawing
+    // into any of them must leave the displayed frame intact until kPresent.
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
     // A window smaller than the screen is copied, as a flip would replace what is around it
     g.covers = g.win_w >= res.width && g.win_h >= res.height;
@@ -1332,6 +1332,12 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         g.z_is_24s8 = z24;
     }
 
+    // Allocate the optional third colour buffer last so a tight VRAM budget
+    // never trades the depth buffer for queued presentation.
+    if (g.double_buf && !g.front_present && (g.caps & abi::kDrmCapBufferedFlip)) {
+        abi::DrmResp spare{};
+        if (drm_call(gc, &spare)) g.spare_bo = spare.handle;
+    }
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
     const VersionRequest want = g_attribs;
@@ -1364,7 +1370,7 @@ void glDestroyContext() {
     g.lost = false;
     flush_tris();
     glsl_shutdown();
-    flush_cs();
+    flush_cs(true);
 
     abi::DrmReq pf{};
     pf.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip);
@@ -1402,8 +1408,10 @@ void glDestroyContext() {
     g.names.release(), g.fb_verts.release();
     debug_release();
     close_bo(g.z_bo);
+    close_bo(g.spare_bo);
     if (g.double_buf) close_bo(g.bo[1]);
     close_bo(g.bo[0]);
+    drm_release_cs();
 
     usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g.drm_fd), 0, 0, 0, 20));
     g.ready = false;
@@ -1424,9 +1432,17 @@ void glSwapBuffers(bool vsync) {
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
     cs_push(g.bo[g.cur_buf]);
     push_window(g);
-    cs_push(vsync ? abi::kPageFlipFlagVsync : 0u);
-    flush_cs();
+    const bool buffered = !vsync && g.spare_bo;
+    cs_push(vsync ? abi::kPageFlipFlagVsync : buffered ? abi::kPageFlipFlagBuffered : 0u);
+    flush_cs(true);
     if (g.double_buf) g.cur_buf ^= 1u;
+    if (buffered) {
+        // GL_FRONT now names the submitted frame. Keep its predecessor out
+        // of GL_BACK until the server has retired the previous flip.
+        const uint32_t old_front = g.bo[g.cur_buf];
+        g.bo[g.cur_buf] = g.spare_bo;
+        g.spare_bo = old_front;
+    }
 }
 
 const char* glGetDriverName()   { return ctx().driver; }
@@ -2330,11 +2346,11 @@ void present_front() {
 
 void glFlush() {
     if (begin_reject()) return;
-    flush_tris(), present_front(), flush_cs();
+    flush_tris(), present_front(), flush_cs(true);
 }
 void glFinish() {
     if (begin_reject()) return;
-    flush_tris(), present_front(), flush_cs();
+    flush_tris(), present_front(), flush_cs(true);
     sync_finish();
     glsl_maps_sync();
 }

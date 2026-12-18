@@ -6,8 +6,32 @@
 
 namespace glint {
 
+static bool read_response(GlContext& g) {
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g.drm_fd), 0, sizeof(abi::DrmResp), 0, 11);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = static_cast<uint32_t>(g.shm_id);
+    int32_t rres = abi::kErrAgain;
+    while (rres == abi::kErrAgain) rres = usr::ring_call(g.ring, rd);
+    return rres == static_cast<int32_t>(sizeof(abi::DrmResp));
+}
+
+// A DRM file has one last_resp. Read it before the next write, which would
+// replace it. The server holds reads behind all continuations of the CS.
+// Only the header is overwritten, so the next batch may already be ready.
+static bool drain_cs(GlContext& g) {
+    if (!g.cs_pending) return true;
+    if (!read_response(g)) return false;
+    abi::DrmResp resp{};
+    __builtin_memcpy(&resp, g.shm_buf, sizeof(resp));
+    if (resp.op != static_cast<uint32_t>(abi::DrmOp::kCsSubmit)) return false;
+    g.cs_pending = false;
+    if (resp.status) set_err(GL_INVALID_OPERATION);
+    return true;
+}
+
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
     GlContext& g = ctx();
+    if (!drain_cs(g)) return false;
     const auto* rb = reinterpret_cast<const uint8_t*>(&req);
     for (size_t i = 0; i < sizeof(req); ++i) g.shm_buf[i] = static_cast<char>(rb[i]);
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g.drm_fd), 0, sizeof(req), 0, 10);
@@ -16,12 +40,7 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
     int32_t wres = abi::kErrAgain;
     while (wres == abi::kErrAgain) wres = usr::ring_call(g.ring, wr);
     if (wres < 0) return false;
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g.drm_fd), 0, sizeof(abi::DrmResp), 0, 11);
-    rd.flags = abi::kSqeFlagShm;
-    rd.aux[0] = static_cast<uint32_t>(g.shm_id);
-    int32_t rres = abi::kErrAgain;
-    while (rres == abi::kErrAgain) rres = usr::ring_call(g.ring, rd);
-    if (rres < static_cast<int32_t>(sizeof(abi::DrmResp))) return false;
+    if (!read_response(g)) return false;
     if (resp_out) {
         auto* db = reinterpret_cast<uint8_t*>(resp_out);
         for (size_t i = 0; i < sizeof(abi::DrmResp); ++i) db[i] = static_cast<uint8_t>(g.shm_buf[i]);
@@ -30,9 +49,34 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
     return true;
 }
 
-bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
+static bool resize_window(GlContext& g, size_t n, int32_t& window_id, char*& buf, size_t& capacity) {
+    const auto len = static_cast<uint32_t>(n);
+    const int32_t id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, len, 0, 1));
+    const uintptr_t va = id > 0 ? usr::shm_map(g.ring, static_cast<uint32_t>(id), len) : 0u;
+    if (!va) {
+        if (id > 0) usr::shm_unmap(g.ring, static_cast<uint32_t>(id));
+        return false;
+    }
+    const int32_t old = window_id;
+    window_id = id, buf = reinterpret_cast<char*>(va), capacity = n;
+    if (old > 0) {
+        // Tell the server via the new or active window, never the retired one.
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kShmRelease);
+        r.cs_shm_id = static_cast<uint32_t>(old);
+        (void)drm_call(r, nullptr);
+        usr::shm_unmap(g.ring, static_cast<uint32_t>(old));
+    }
+    return true;
+}
+
+static bool submit_cs(const uint8_t* cs, size_t cs_bytes, bool wait) {
     GlContext& g = ctx();
-    if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > g.shm_bytes) return false;
+    if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > g.shm_bytes || !drain_cs(g)) return false;
+    // Keep the same payload capacity across a flush: a large command may
+    // have already reserved room. Allocation failure keeps synchronous I/O.
+    const bool async = !wait && g.spare_bo && has_glsl(g) &&
+        (g.other_bytes == g.shm_bytes || resize_window(g, g.shm_bytes, g.other_id, g.other_buf, g.other_bytes));
     g.gpu_idle = false;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
@@ -42,13 +86,25 @@ bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
     if (cs != reinterpret_cast<const uint8_t*>(g.shm_buf + sizeof(req))) __builtin_memcpy(g.shm_buf + sizeof(req), cs, cs_bytes);
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g.drm_fd),
                                 0, static_cast<uint32_t>(sizeof(req) + cs_bytes), 0, 12);
-    wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+    wr.flags = abi::kSqeFlagShm;
+    if (!async) wr.flags |= abi::kSqeFlagWaitReply;
     wr.aux[0] = static_cast<uint32_t>(g.shm_id);
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(g.ring, wr);
     if (r < 0) return false;
+    if (async) {
+        const int32_t id = g.shm_id;
+        char* const buf = g.shm_buf;
+        g.shm_id = g.other_id, g.shm_buf = g.other_buf;
+        g.other_id = id, g.other_buf = buf;
+        g.cs_pending = true;
+    }
     ++g.submissions;
     return true;
+}
+
+bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
+    return submit_cs(cs, cs_bytes, true);
 }
 
 bool shm_reserve(size_t bytes) {
@@ -56,16 +112,18 @@ bool shm_reserve(size_t bytes) {
     if (bytes <= g.shm_bytes) return true;
     size_t n = g.shm_bytes ? g.shm_bytes : kGlShmBytes;
     while (n < bytes) n *= 2u;
-    const auto len = static_cast<uint32_t>(n);
-    const int32_t id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, len, 0, 1));
-    const uintptr_t va = id > 0 ? usr::shm_map(g.ring, static_cast<uint32_t>(id), len) : 0u;
-    if (!va) {
-        if (id > 0) usr::shm_unmap(g.ring, static_cast<uint32_t>(id));
-        return false;
-    }
-    if (g.shm_buf) usr::shm_unmap(g.ring, static_cast<uint32_t>(g.shm_id));
-    g.shm_id = id, g.shm_buf = reinterpret_cast<char*>(va), g.shm_bytes = n;
-    return true;
+    return resize_window(g, n, g.shm_id, g.shm_buf, g.shm_bytes);
+}
+
+void drm_release_cs() {
+    GlContext& g = ctx();
+    if (!drain_cs(g)) set_err(GL_INVALID_OPERATION);
+    if (g.other_id > 0) usr::shm_unmap(g.ring, static_cast<uint32_t>(g.other_id));
+    if (g.shm_id > 0) usr::shm_unmap(g.ring, static_cast<uint32_t>(g.shm_id));
+    if (g.up_id > 0) usr::shm_unmap(g.ring, static_cast<uint32_t>(g.up_id));
+    g.up_id = g.other_id = g.shm_id = 0;
+    g.up_buf = g.other_buf = g.shm_buf = nullptr;
+    g.up_bytes = g.other_bytes = g.shm_bytes = 0;
 }
 
 uint8_t* shm_buf_map(uint32_t shm_id, uint32_t bytes) {
@@ -141,6 +199,7 @@ uint8_t* upload_cs(size_t want, size_t& avail) {
 bool upload_submit(size_t cs_bytes) {
     GlContext& g = ctx();
     if (!cs_bytes) return true;
+    if (!drain_cs(g)) return set_err(GL_INVALID_OPERATION), false;
     g.gpu_idle = false;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
@@ -170,11 +229,14 @@ void PollWait::pause() {
     now = t ? t : now + 100u;
 }
 
-void flush_cs() {
+void flush_cs(bool wait) {
     GlContext& g = ctx();
     if (g.imm_pending) glsl_imm_flush();
-    if (g.cs_pos == 0u) return;
-    if (!drm_submit_cs(cs_buf(), g.cs_pos)) set_err(GL_INVALID_OPERATION);
+    if (g.cs_pos == 0u) {
+        if (wait && !drain_cs(g)) set_err(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!submit_cs(cs_buf(), g.cs_pos, wait)) set_err(GL_INVALID_OPERATION);
     g.cs_pos = 0u;
 }
 

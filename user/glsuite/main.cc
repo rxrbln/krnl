@@ -195,6 +195,16 @@ bool check_present() {
     ok = visible("back clear", 255) && ok;
     glSwapBuffers(false);
     ok = visible("second swap", 0) && ok;
+    // Cycle through every buffer several times without a read or finish.
+    for (int i = 0; i < 9; ++i) {
+        const float v = (i & 1) ? 1.0f : 0.0f;
+        glClearColor(v, v, v, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glSwapBuffers(false);
+    }
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ok = visible("back clear after queued swaps", 0) && ok;
     glDrawBuffer(GL_FRONT);
     glClearColor(1, 1, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);

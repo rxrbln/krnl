@@ -65,6 +65,8 @@ constexpr uint32_t kDrmCapShmBuffer  = 1u << 16; // kGemFlagShm with kGemFlagBuf
 constexpr uint32_t kDrmCapTileScanout= 1u << 17; // Flips between buffers in the GPU's layout, which kGemFlagScanout ones do not have
 constexpr uint32_t kDrmCapBoScanout  = 1u << 18; // Answer to kGemCreate with kGemFlagScanout: the BO is the screen. Only one can be, others are private
 
+constexpr uint32_t kDrmCapBufferedFlip = 1u << 19; // Accept a final kPresent before the display switches buffers
+
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
 // Largest bulk SHM message (request, command stream and payload): uploads in one round trip
@@ -114,6 +116,10 @@ enum : uint32_t {
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
+
+// End-of-stream, full-screen, non-vsync kPresent. Success acknowledges submission.
+// The server finishes displaying the frame before executing the next request.
+constexpr uint32_t kPageFlipFlagBuffered = 1u << 1;
 
 // kReadPixels flags: pixels in the surface's own format, every row padded to 4 bytes (not for mip levels)
 constexpr uint32_t kReadPixelsRaw = 1u << 0;

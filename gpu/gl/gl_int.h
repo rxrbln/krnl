@@ -753,6 +753,10 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     int32_t   drm_fd, shm_id;
     char*     shm_buf;
     size_t    shm_bytes;
+    int32_t   other_id;  // alternate command window, owned by gpu-srv while cs_pending
+    char*     other_buf;
+    size_t    other_bytes;
+    bool      cs_pending;
     int32_t   up_id;    // upload SHM of bulk submissions (0 = none yet), grown up to abi::kDrmShmBulkBytes
     char*     up_buf;
     size_t    up_bytes;
@@ -761,6 +765,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
     uint32_t  bo[2];
     uint32_t  z_bo, cur_buf;
+    uint32_t  spare_bo;             // previous front, reserved while a buffered swap completes
     bool      double_buf;
     bool      covers;               // the window is at least as large as the screen: presents may flip
     bool      front_present;        // the front buffer is a private BO: glFlush presents it
@@ -1554,7 +1559,8 @@ private:
 // SHM) after flushing the queued commands; upload_submit sends its first cs_bytes in one round trip.
 uint8_t* upload_cs(size_t want, size_t& avail);
 bool upload_submit(size_t cs_bytes);
-void flush_cs();
+void flush_cs(bool wait = false);
+void drm_release_cs();
 void cs_reserve(size_t bytes);
 void cs_push(uint32_t v);
 void flush_tris();

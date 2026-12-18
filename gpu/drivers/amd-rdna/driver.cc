@@ -94,6 +94,7 @@ void attach_scanout(Device& d) {
     d.boot_flip = d.read(match + kFlip);
     d.boot_scanout = base + boot;
     b.hw_set_scanout = set_scanout;
+    b.buffered_flip = true;
 }
 
 void status(FbDev* self, gpu::Vec<char>& out) {
@@ -381,7 +382,15 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
 void expose_vram(Device& d) {
     d.base.vram_bytes = d.bytes - (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
     d.base.tex_pitch_align = 256;
-    if (d.isa == Isa::kGfx103 && d.base.pipe_draw) attach_scanout(d);
+    if (d.isa == Isa::kGfx103 && d.base.pipe_draw && !d.hubp) {
+        attach_scanout(d);
+        // A pending firmware update or an old in-use address can make a
+        // single snapshot inconclusive. Revalidate the whole plane once.
+        if (!d.hubp) {
+            d.delay(20000);
+            attach_scanout(d);
+        }
+    }
 }
 } // namespace rdna
 

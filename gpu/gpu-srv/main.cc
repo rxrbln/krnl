@@ -439,7 +439,14 @@ struct SurfaceView {
     fb::ColorSurf color; // as in GemBo
 };
 
-uint64_t g_flips, g_copies; // presented images
+uint64_t g_flips, g_copies, g_buffered, g_flip_waits, g_cs_reads; // presented and queued images
+// One slot, owned by the dispatch loop. Only the last command may fill it.
+// Neither the file nor its BO can go away before the loop handles another request.
+struct BufferedFlip {
+    DrmClientCtx* client;
+    uint32_t handle;
+    SurfaceView src;
+} g_flip{};
 uint32_t g_scanout;         // video memory offset the display reads
 uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the screen's
 bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients that flip, or only draw, get the driver's layout
@@ -650,6 +657,22 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
     const int32_t r = gpusrv::blit_2d(dev, dv, sv, x, y, sx, sy, w, h);
     if (!r && back && set_scanout(dev, 0u, vsync)) note_shown(cctx, abi::kDrmHandleScanout);
     return r;
+}
+
+// The stream flush guard has rung the doorbell and the producer has its
+// reply. It can now prepare the next buffer while show waits for rendering.
+// Finish even if the producer makes no further calls or has already exited.
+void finish_flip(fb::FbDev* dev) {
+    if (!g_flip.client) return;
+    DrmClientCtx& c = *g_flip.client;
+    g_flip.client = nullptr;
+    if (dev->hw_fence && dev->hw_fence_passed) {
+        const uint64_t seq = dev->hw_fence(dev);
+        if (seq && !dev->hw_fence_passed(dev, seq)) ++g_flip_waits;
+    }
+    const WorkScope scope(dev, c.losses);
+    const int32_t r = present(dev, c, g_flip.handle, g_flip.src, true, false, 0, 0, 0, 0, dev->width, dev->height);
+    if (r) c.last_resp.status = r;
 }
 
 void surf_clear_z16(fb::FbDev* dev, const SurfaceView& zbuf, uint16_t z16) {
@@ -1066,7 +1089,12 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
                 // around a smaller rectangle the screen stays as it is
                 const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
-                if (const int32_t r = present(dev, cctx, arg(1), src, whole, vsync, arg(2), arg(3), arg(2), arg(3), w, h)) return r;
+                if (!lost && whole && !vsync && dev->buffered_flip && (arg(6) & abi::kPageFlipFlagBuffered) &&
+                    off + words * 4u == cs_bytes && !src.color.tiling && src.bpp == 32u && flippable(dev, src)) {
+                    g_flip = {&cctx, arg(1), src};
+                    ++g_buffered;
+                } else if (const int32_t r = present(dev, cctx, arg(1), src, whole, vsync, arg(2), arg(3), arg(2), arg(3), w, h))
+                    return r;
             } else if (perm_denied) {
                 return abi::kErrPerm;
             }
@@ -2072,6 +2100,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     resp.bpp = dev->bpp;
     resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
                 (dev->hw_set_scanout ? abi::kDrmCapHwScanout : 0u) |
+                (dev->buffered_flip ? abi::kDrmCapBufferedFlip : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u) |
                 (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
@@ -2543,9 +2572,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
+        finish_flip(dev);
         // unfinished command streams and new requests take turns
         bool held = false;
         const bool busy = continue_any_cs(ring, dev, held);
+        finish_flip(dev); // a resumed stream may also have ended with kPresent
         awake = (awake || busy) && dev && dev->hw_rest;
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
@@ -2635,6 +2666,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);
                     gpusrv::pipe_sw_stats(out);
                     app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
+                    if (dev->buffered_flip) {
+                        app_s(" buffered="), app_u(g_buffered), app_s(" flip_waits="), app_u(g_flip_waits);
+                        app_s(" cs_reads="), app_u(g_cs_reads);
+                    }
                     if (dev->linear_tex) app_s(" tile_tex="), app_u(g_tile_tex);
                     if (dev->color_layout) {
                         app_s(" tile_scanout="), app_u(g_tile_scanout), app_s(" tile_rt="), app_u(g_tile_rt);
@@ -2739,6 +2774,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 DrmClientCtx* cctx = drm_file_of(msg, reply_code);
                 if (cctx) {
                     allow_client_shm(*cctx, msg.shm_id);
+                    if (cctx->last_resp.op == static_cast<uint32_t>(abi::DrmOp::kCsSubmit)) ++g_cs_reads;
                     const size_t n = (sizeof(cctx->last_resp) < msg.len) ? sizeof(cctx->last_resp) : msg.len;
                     const auto* src = reinterpret_cast<const uint8_t*>(&cctx->last_resp);
                     for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(src[i]);
