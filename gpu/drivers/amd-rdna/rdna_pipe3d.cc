@@ -633,7 +633,16 @@ bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, in
     const uint64_t first = uint64_t{draw.first} * n;
     if ((n != 1 && n != 2 && n != 4) || first > ib.mem.size || uint64_t{draw.count} * n > ib.mem.size - first) return false;
     s.restart = ib.restart;
-    if (n != 1 && draw.base_vertex >= 0 && !((ib.mem.vram + first) & (n - 1))) {
+    if (n != 1 && !((ib.mem.vram + first) & (n - 1)) &&
+        (draw.base_vertex >= 0 || f.d.isa == Isa::kGfx103)) {
+        // A negative base cannot move a V# before its buffer. Apply it in
+        // GE_INDX_OFFSET instead, keeping the original descriptor bounds.
+        // VertexID already includes this offset, so inputs must add zero.
+        if (draw.base_vertex < 0) {
+            s.base_vertex = draw.base_vertex;
+            ++f.d.negative_base_draws;
+            base = 0;
+        }
         s.index_mc = vram_mc(f.d, ib.mem.vram) + first;
         s.index_bytes = n;
         s.restart_index = n == 2 ? ib.restart_index & 0xffffu : ib.restart_index;
@@ -643,6 +652,7 @@ bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, in
     if (f.d.gfx.overlaps(ib.mem.vram + first, uint64_t{draw.count} * n) &&
         !gfx_ring_wait_idle(f.d, f.d.gfx)) return false;
     // Rewrite: apply a negative base vertex, widen 8-bit indices.
+    f.d.rewritten_indices += draw.count;
     const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(host_address(f.d, ib.mem.vram))) + first;
     const uint32_t restart = ib.restart_index;
     s.index_bytes = 4;

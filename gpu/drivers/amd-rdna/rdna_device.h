@@ -45,6 +45,7 @@ struct Device {
     uint64_t blit_vs_mc = 0, blit_ps_mc = 0, solid_vs_mc = 0, solid_ps_mc = 0;
     uint32_t blit_vs_gen = 0, blit_ps_gen = 0, solid_vs_gen = 0, solid_ps_gen = 0;
     uint32_t hw_draws = 0, hw_clears = 0, hw_blits = 0, hw_noop = 0;
+    uint32_t negative_base_draws = 0, rewritten_indices = 0;
     uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0;
     int64_t ia_verts_adj = 0, ia_prims_adj = 0, vs_inv_adj = 0;
     const char* graphics_info = "offline";

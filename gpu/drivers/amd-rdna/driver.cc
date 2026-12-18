@@ -124,6 +124,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" z_stores=", d.z_stores);
     hex(" z_idle=", d.z_idle);
     hex(" z_host=", d.z_host);
+    hex(" negative_base=", d.negative_base_draws);
+    hex(" rewritten_indices=", d.rewritten_indices);
     hex(" draws=", d.hw_draws);
     hex(" batches=", d.gfx.draw_batches);
     hex(" batched=", d.gfx.batched_draws);
