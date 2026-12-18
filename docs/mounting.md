@@ -12,7 +12,7 @@ krnl mounts no disk on its own. At boot only the volume that `root=` names on th
 | `UUID=...`, `LABEL=...` | ext2, ext3 or ext4 file system with this ID or label, as `blkid` shows them |
 | `tftp` | `root=` only: the image `ext2-net.img` of the TFTP server, loaded into memory |
 
-`UUID=` and `LABEL=` do not find FAT, ISO 9660 and HFS+ volumes: use `PARTUUID=` or the device path for them.
+`UUID=` and `LABEL=` do not find FAT, exFAT, ISO 9660 and HFS+ volumes: use `PARTUUID=` or the device path for them.
 
 The order of the disks may change between boots, so prefer an ID to `/dev/blkN`. A name that fits several volumes is refused.
 
@@ -36,7 +36,7 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
     umount /usb
 
 - Only uid 0 can do this. A volume is read only unless `rw` is given.
-- init starts a server for the volume: `ext2-srv`, `fat-srv`, `iso9660-srv` or `hfs-srv`, the first one that knows the format. ISO 9660 and HFS+
+- init starts a server for the volume: `ext2-srv`, `fat-srv`, `iso9660-srv` or `hfs-srv`, the first one that knows the format. exFAT, ISO 9660 and HFS+
   are always read only. ext2, ext3 and ext4 stay read only if writing is not safe; the kernel log has the reason
   (see [device-model.md](device-model.md)).
 - `umount` stores all changes and ends the server. It fails while files of the volume are open. `/ext2` cannot be unmounted.
@@ -45,3 +45,25 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
 - The shell passes the command to init through `/proc/svc`: `echo "mount LABEL=data /data" > /proc/svc` does the same.
 
 `mount <service> <directory>` with any other first argument binds the path of a service, as before.
+
+## exFAT
+
+The FAT service recognizes exFAT 1.x on a partition or a whole disk. Use
+`mount /dev/blk0p1 /sd` and `umount /sd` with the actual volume name.
+The service rejects `rw` for exFAT and does not repair a damaged volume.
+It checks the main boot region and file entry checksums. It follows FAT
+chains and contiguous streams and returns zeros for uninitialized file data.
+
+Volumes are limited to 32-bit counts of 512-byte blocks. Names are exposed
+as UTF-8 with case folding for ASCII letters only. The 32-bit file size
+in StatInfo saturates at 4 GiB minus one byte. The read path uses 64-bit
+offsets. The generic service listing in `/proc/mounts` does not describe
+a volume's effective write permissions.
+
+To run the host tests for fragmented and contiguous files, partial reads,
+UTF-16 names and checksums, build and run the test from the repository root.
+
+```sh
+c++ -std=c++20 -Iinclude fs/fat-srv/test/exfat.cc -o /tmp/krnl-exfat-test
+/tmp/krnl-exfat-test
+```

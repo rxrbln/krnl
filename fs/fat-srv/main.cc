@@ -1,4 +1,4 @@
-// FAT12/FAT16/FAT32 filesystem server with VFAT LFN support
+// FAT filesystem server with VFAT long names and read-only exFAT
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,6 +6,7 @@
 #include "common/open_files.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
+#include "exfat.h"
 
 namespace {
 
@@ -115,18 +116,16 @@ bool make_short_name(const char* name, size_t len, uint32_t uniq_num, uint8_t ou
     return exact;
 }
 
-struct DirEntryLoc {
+struct DirEntryLoc : exfat::File {
     uint32_t dir_clus;
     uint32_t entry_sec; // 0 once deleted, entry_off then is a number of its own
     uint32_t entry_off;
-    uint32_t first_clus;
-    uint32_t size;
-    uint8_t  attr;
     uint32_t lfn_start_idx; // entry index within dir cluster chain
     uint32_t short_idx;
 };
 
 struct Fat32Fs {
+    exfat::Volume ex;
     abi::IoRing* ring;
     int32_t  blk_fd;
     uint32_t shm_id;
@@ -163,7 +162,7 @@ struct Fat32Fs {
         sq.aux[1] = static_cast<uint64_t>(sec) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
-        if (r < 0) return false;
+        if (r != 512) return false;
         if (is_write) {
             abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
             sync.flags = abi::kSqeFlagShm;
@@ -253,6 +252,11 @@ struct Fat32Fs {
         uint8_t bpb[512]{};
         if (!sec_read(0, bpb)) return false;
         if (bpb[510] != 0x55u || bpb[511] != 0xAAu) return false;
+        if (!__builtin_memcmp(bpb + 3, "EXFAT   ", 8)) {
+            if (!ex.mount(*this, bpb)) return false;
+            root_clus = ex.root;
+            return true;
+        }
         const uint16_t bps = rd_le16(bpb + 11);
         const uint8_t  spc = bpb[13];
         const uint16_t rsvd = rd_le16(bpb + 14);
@@ -436,12 +440,21 @@ struct Fat32Fs {
         uint32_t cur = root_clus;
         size_t p = 0;
         DirEntryLoc loc{};
+        loc.first_clus = root_clus;
         while (p < rlen) {
             while (p < rlen && rel[p] == '/') ++p;
             if (p >= rlen) break;
             size_t start = p;
             while (p < rlen && rel[p] != '/') ++p;
-            if (!dir_lookup(cur, rel + start, p - start, &loc)) return false;
+            if (ex.fat) {
+                bool found = false;
+                ex.scan(*this, loc, [&](const exfat::Volume::Entry& e) {
+                    if (!name_eq_ci(e.name, e.used, rel + start, p - start)) return false;
+                    static_cast<exfat::File&>(loc) = e.file;
+                    return found = true;
+                });
+                if (!found) return false;
+            } else if (!dir_lookup(cur, rel + start, p - start, &loc)) return false;
             if (p < rlen) {
                 if ((loc.attr & kAttrDir) == 0) return false;
                 cur = (loc.first_clus >= 2u) ? loc.first_clus : root_clus;
@@ -621,6 +634,27 @@ struct Fat32Fs {
             c = next;
         }
         return true;
+    }
+
+    int32_t read_exfat(const DirEntryLoc& loc, uint64_t offset, char* out, uint32_t cap) {
+        if (!(loc.attr & kAttrDir)) {
+            const int32_t n = ex.read(*this, loc, offset, out, cap);
+            return n < 0 ? static_cast<int32_t>(abi::kErrIo) : n;
+        }
+        uint32_t used = 0;
+        bool first = true;
+        auto emit = [&](char c) {
+            if (offset) --offset;
+            else if (used < cap) out[used++] = c;
+        };
+        const bool ok = ex.scan(*this, loc, [&](const exfat::Volume::Entry& e) {
+            if (!first) emit(' ');
+            first = false;
+            for (uint32_t i = 0; i < e.used; ++i) emit(e.name[i]);
+            if (e.file.attr & kAttrDir) emit('/');
+            return used == cap;
+        });
+        return ok ? static_cast<int32_t>(used) : static_cast<int32_t>(abi::kErrIo);
     }
 
     size_t list_dir(uint32_t dir_clus, char* out, size_t cap) {
@@ -824,7 +858,7 @@ void close_file(Fat32Fs& fs, uint32_t fid) {
     if (!g_fids.open(fid)) return;
     const OpenFid f = g_fids[fid - 1u];
     g_fids.close(fid);
-    if (!f.is_root && f.loc.entry_sec == 0u && f.loc.first_clus >= 2u && !find_open(f.loc)) fs.free_chain(f.loc.first_clus);
+    if (!fs.ex.fat && !f.is_root && f.loc.entry_sec == 0u && f.loc.first_clus >= 2u && !find_open(f.loc)) fs.free_chain(f.loc.first_clus);
 }
 
 bool is_ctl_path(abi::IoRing& ring, const abi::IpcMsg& msg) {
@@ -859,7 +893,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/fat";
     const int32_t dev = args.open(ring);
-    if (dev < 0 || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
+    if (dev < 0 || !fs.probe_and_mount(dev) || (fs.ex.fat && args.rw)) usr::exit(ring, 1);
     fs.blk_fd = dev;
 
     // op_flags=3: prefix mount + batched linked IPC chains
@@ -963,7 +997,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrInval;
                 } else {
                     OpenFid& f = g_fids[fid - 1];
-                    if (f.is_root || (f.loc.attr & kAttrDir) != 0) {
+                    if (fs.ex.fat) {
+                        reply_status = fs.read_exfat(f.loc, msg.file_offset, dst + msg.shm_offset, msg.len);
+                    } else if (f.is_root || (f.loc.attr & kAttrDir) != 0) {
                         char lbuf[512]{};
                         const uint32_t dclus = f.is_root ? fs.root_clus
                                                          : ((f.loc.first_clus >= 2u) ? f.loc.first_clus : fs.root_clus);
@@ -1202,12 +1238,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = (is_root || (loc.attr & kAttrDir) != 0) ? 2u : 1u;
-                const uint32_t size = (kind == 2u) ? 0u : loc.size;
+                // StatInfo has 32-bit sizes. Do not wrap a large exFAT file to a short one.
+                const uint32_t size = kind == 2u ? 0u : loc.size > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(loc.size);
                 abi::StatInfo st{};
                 st.inode = loc.first_clus;
                 st.kind = kind;
                 st.size = size;
-                st.blocks = (size + 511u) / 512u;
+                st.blocks = size / 512u + ((size & 511u) != 0);
                 if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) {
