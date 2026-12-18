@@ -1,4 +1,4 @@
-// Read-only exFAT volumes on the FAT service's 512-byte sector cache
+// exFAT volumes on the FAT service's 512-byte sector cache
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -12,7 +12,9 @@ namespace exfat {
 struct File {
     uint64_t size = 0, valid = 0;
     uint32_t first_clus = 0;
+    uint32_t entry_sec = 0, entry_off = 0;
     uint8_t attr = 0;
+    bool parent_contiguous = false, checked = false;
     bool contiguous = false;
 };
 
@@ -138,6 +140,11 @@ struct Volume {
                 if (!p) return false;
                 for (unsigned j = 0; j < 512; j += 32) {
                     if (!p[j]) return true;
+                    if (p[j] == 0x85) {
+                        e.file.entry_sec = sector(c) + i;
+                        e.file.entry_off = j;
+                        e.file.parent_contiguous = dir.contiguous;
+                    }
                     if (!e.accept(p + j)) continue;
                     const File& f = e.file;
                     if ((f.attr & 16) && (!f.size || f.size > (256u << 20) || f.valid != f.size || f.size % bytes)) continue;
@@ -170,7 +177,21 @@ struct Volume {
         }
         while (copied < len && pos < f.valid) {
             if (!contains(c)) return -1;
-            const uint8_t* p = disk.sec_get(sector(c) + (pos % bytes) / 512);
+            const uint32_t sec = sector(c) + (pos % bytes) / 512;
+            if (!(pos % 512)) {
+                uint32_t chunk = bytes - pos % bytes;
+                if (chunk > len - copied) chunk = len - copied;
+                if (chunk > f.valid - pos) chunk = static_cast<uint32_t>(f.valid - pos);
+                chunk &= ~511u;
+                if (chunk) {
+                    if (!disk.transfer(false, sec, dst + copied, nullptr, chunk)) return -1;
+                    pos += chunk;
+                    copied += chunk;
+                    if (!(pos % bytes) && copied < len && pos < f.valid) c = next(disk, c, f.contiguous);
+                    continue;
+                }
+            }
+            const uint8_t* p = disk.sec_get(sec);
             if (!p) return -1;
             uint32_t n = 512 - pos % 512;
             if (n > len - copied) n = len - copied;

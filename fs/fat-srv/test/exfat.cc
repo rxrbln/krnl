@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "../exfat.h"
+#include "../exfat_write.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +12,17 @@ namespace {
 
 struct Disk {
     std::vector<uint8_t> bytes;
+    bool fail_sync = false;
+    bool fsync_all() { return !fail_sync; }
+    bool sec_write(uint32_t n, const uint8_t* p) { return p == sec_get(n); }
+    bool transfer(bool write, uint32_t sec, char* dst, const char* src, uint32_t len) {
+        auto* p = sec_get(sec);
+        if (!p || len > bytes.size() - sec * 512) return false;
+        if (!write) std::memcpy(dst, p, len);
+        else if (src) std::memcpy(p, src, len);
+        else std::memset(p, 0, len);
+        return true;
+    }
     uint8_t* sec_get(uint32_t n) {
         return n < bytes.size() / 512 ? bytes.data() + n * 512 : nullptr;
     }
@@ -68,6 +79,51 @@ void fixture(Disk& disk) {
     std::memset(disk.sec_get(30), 'C', 512);
 }
 
+void writes() {
+    Disk disk{std::vector<uint8_t>(64 * 512)};
+    fixture(disk);
+    auto* primary = disk.sec_get(25);
+    primary[0] = 0x81;
+    abi::wr_le32(primary + 20, 3);
+    abi::wr_le64(primary + 24, 5);
+    abi::wr_le32(disk.sec_get(24) + 12, 0xffffffff);
+    auto* bits = disk.sec_get(26);
+    bits[0] = 0x2f; // root 2,4, bitmap 3, existing file 5,7
+    exfat::WritableVolume v;
+    assert(v.mount(disk, disk.sec_get(0)));
+    disk.sec_get(0)[106] = 2;
+    assert(!v.prepare(disk));
+    disk.sec_get(0)[106] = 0;
+    assert(v.prepare(disk));
+    exfat::File root{}, file{};
+    root.first_clus = v.root;
+    assert(!v.create(disk, root, "a?", 2, file, 0));
+    assert(v.create(disk, root, "test", 4, file, 0));
+    assert(disk.sec_get(0)[106] == 2);
+    assert(v.write(disk, file, 0, "abc", 3, 0));
+    assert(file.contiguous && file.first_clus == 6);
+    assert(v.write(disk, file, 1025, "def", 3, 0));
+    assert(!file.contiguous && v.next(disk, 6, false) == 8);
+    char data[1300];
+    assert(v.read(disk, file, 0, data, sizeof(data)) == 1028);
+    assert(!std::memcmp(data, "abc", 3) && !std::memcmp(data + 1025, "def", 3));
+    for (unsigned i = 3; i < 1025; ++i) assert(!data[i]);
+    assert(v.resize(disk, file, 2, 0));
+    assert(v.resize(disk, file, 1300, 0));
+    assert(v.read(disk, file, 0, data, sizeof(data)) == 1300);
+    assert(data[0] == 'a' && data[1] == 'b');
+    for (unsigned i = 2; i < 1300; ++i) assert(!data[i]);
+    const auto saved = disk.bytes;
+    assert(!v.resize(disk, file, 39 * 512, 0)); // no space, reclaim the provisional chain
+    assert(!std::memcmp(bits, saved.data() + 26 * 512, 5));
+    assert(!v.failed && v.resize(disk, file, 0, 0, true));
+    assert(bits[0] == 0x2f && !bits[1] && !bits[2] && !bits[3] && !bits[4]);
+    assert(v.mark(disk, false) && disk.sec_get(0)[106] == 0);
+    disk.fail_sync = true;
+    assert(!v.create(disk, root, "failed", 6, file, 0) && v.failed);
+    assert(!v.mark(disk, false));
+}
+
 } // namespace
 
 int main() {
@@ -100,5 +156,6 @@ int main() {
     assert(volume.scan(disk, root, visit) && matches == 1);
     disk.sec_get(11)[17] ^= 1;
     assert(!volume.mount(disk, disk.sec_get(0)));
-    std::puts("exFAT read tests passed");
+    writes();
+    std::puts("exFAT read and write tests passed");
 }
