@@ -488,12 +488,6 @@ struct Compiler : Encoder {
             cmp(INe, kZero, A);
             v2(Select, dst, v(C), B);
             break;
-        case Op::kAdd: v2(Add, dst, v(A), B); break;
-        case Op::kMul: v2(Mul, dst, v(A), B); break;
-        case Op::kMad:
-            v2(Mul, dst, v(A), B);
-            v2(Add, dst, v(dst), C);
-            break;
         case Op::kMin:
         case Op::kMax:
             // Equal signed zeros pick A. A NaN in A picks B.
@@ -580,22 +574,46 @@ struct Compiler : Encoder {
         }
     }
 
+    // Plain graphics operands already live in VGPRs. Read them directly,
+    // retaining the pending D vector until all lanes (including swizzles)
+    // are finished. Modified and indirect operands still need scratch.
+    uint32_t float_operand(uint32_t scratch, const S::Src& s, uint8_t lane) {
+        if (target == Isa::kGfx103 && ir.stage != S::Stage::kCompute && !s.neg && !s.abs && s.rel == S::kNoRel) {
+            const uint32_t c = S::swz_comp(s.swizzle, lane);
+            if (s.file == S::File::kTemp) return temp(s.index, c);
+            if (s.file == S::File::kInput) return vs_input(s.index) + c;
+            if (s.file == S::File::kOutput) return vs_output(s.index) + c;
+        }
+        src(scratch, s, lane, true);
+        return scratch;
+    }
+
     void alu(const S::Inst& i, const S::OpInfo& info) {
         const bool mods = info.cls == S::OpClass::kF || info.cls == S::OpClass::kAny;
         const bool dot = i.op >= Op::kDp2 && i.op <= Op::kDp4;
         if (dot) {
             const uint8_t n = i.op == Op::kDp2 ? 2 : i.op == Op::kDp3 ? 3 : 4;
             for (uint8_t c = 0; c < n; ++c) {
-                src(A, i.src[0], c, true);
-                src(B, i.src[1], c, true);
-                v2(Mul, c ? T : D, v(A), B);
+                const auto a = float_operand(A, i.src[0], c);
+                const auto b = float_operand(B, i.src[1], c);
+                v2(Mul, c ? T : D, v(a), b);
                 if (c) v2(Add, D, v(D), T);
             }
         }
         for (uint8_t c = 0; c < 4; ++c) {
             if (!(i.dst.mask >> c & 1u)) continue;
             if (dot) copy(D + c, D);
-            else {
+            else if (i.op == Op::kMov && target == Isa::kGfx103 && ir.stage != S::Stage::kCompute) {
+                src(D + c, i.src[0], c, mods);
+            } else if (i.op == Op::kMul || i.op == Op::kAdd || i.op == Op::kMad) {
+                const auto a = float_operand(A, i.src[0], c);
+                const auto b = float_operand(B, i.src[1], c);
+                if (i.op == Op::kMad) {
+                    const auto addend = float_operand(C, i.src[2], c);
+                    v2(Mul, D + c, v(a), b);
+                    v2(Add, D + c, v(D + c), addend);
+                } else v2(i.op == Op::kMul ? Mul : Add, D + c, v(a), b);
+            } else {
                 for (uint8_t s = 0; s < info.srcs; ++s) src(A + s, i.src[s], i.op == Op::kVoteAny ? 0 : c, mods);
                 component(i.op, D + c);
             }
@@ -609,6 +627,13 @@ struct Compiler : Encoder {
 
     // Gather all four lanes of every operand, then let the backend address the image.
     void texture(const S::Inst& i, const S::OpInfo& info) {
+        if (io && io->direct_2d(target, i)) {
+            // An implicit 2D sample only needs consecutive U,V in ALU scratch.
+            src(A, i.src[0], 0, true);
+            src(B, i.src[0], 1, true);
+            if (!io->texture(*this, i, A, D)) ok = false;
+            return;
+        }
         const bool mods = i.op != Op::kTxs;
         for (uint8_t s = 0; s < info.srcs; ++s)
             for (uint8_t c = 0; c < 4; ++c) src(tex_ops() + 4 * s + c, i.src[s], c, mods);
@@ -689,7 +714,7 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
         has_ms_in |= in.sem == S::Sem::kSampleId || in.sem == S::Sem::kSamplePos || in.sem == S::Sem::kSampleMask ||
                      in.sample || in.centroid;
     for (const auto& i : ir.code) {
-        tex |= S::op_info(i.op).cls == S::OpClass::kTex;
+        tex |= S::op_info(i.op).cls == S::OpClass::kTex && !io.direct_2d(target, i);
         has_interp |= i.op == Op::kInterpC || i.op == Op::kInterpS || i.op == Op::kInterpO;
         out.kills |= i.op == Op::kKill;
         out.derivatives |= i.op == Op::kDdx || i.op == Op::kDdy || i.op == Op::kTex || i.op == Op::kTxb ||
@@ -815,7 +840,7 @@ bool image_dims(S::TexTarget t, ImageDims& out) {
 } // namespace
 
 bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst,
-                   uint32_t sbase, bool is_fs, const char*& why) {
+                   uint32_t sbase, bool is_fs, const char*& why, bool direct_2d) {
     using S::Op;
     constexpr uint32_t kMipPtr = 72, kMipMeta = 74, kMipHdr = 76, kExecSave = 84, kWaveMask = 85,
                        kCurLod = 86, kOff = 87, kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
@@ -846,7 +871,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         if (!sampled || (i.op == Op::kTxp && d.ref >= 3)) return (why = "shadow texture op"), false;
         op10 += 8, op11 += 5; // IMAGE_SAMPLE_C*
     }
-    const uint32_t base = ops + 12;
+    const uint32_t base = direct_2d ? ops : ops + 12;
     auto emit_img = [&](uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
         const uint32_t samp = smp ? kSampler / 4 : 0;
         if (enc.gfx11()) {
@@ -923,6 +948,12 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     if (sampled) {
         enc.word(0xf4080000u | (kSampler << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[96:99], s[sbase:sbase+1]
         enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 32));
+    }
+    if (direct_2d) {
+        // Keep implicit derivatives and min/mag filtering, but skip the mip table.
+        enc.wait_lgkm();
+        emit_img(op10, op11, true, dst);
+        return enc.ok;
     }
     if (d.ms) {
         enc.wait_lgkm();

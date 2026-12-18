@@ -94,6 +94,24 @@ Module empty() {
 } // namespace
 
 int main() {
+    Module simple;
+    simple.stage = Stage::kFragment;
+    const auto uv = isrc(simple.input(Sem::kTexCoord));
+    const auto color = odst(simple.output(Sem::kColor));
+    simple.sampler(0, TexTarget::k2D);
+    simple.emit(Op::kTex, color, uv).unit = 0;
+    PixelShader standard, fast;
+    PixelKey single;
+    single.single_level = true;
+    assert(single != PixelKey{});
+    assert(compile_pixel(Isa::kGfx103, simple, {}, standard));
+    assert(compile_pixel(Isa::kGfx103, simple, single, fast));
+    assert(fast.fs.derivatives && fast.fs.num_vgprs == 32 && standard.fs.num_vgprs == 64);
+    assert(fast.fs.code.size() < standard.fs.code.size());
+    print("single", Isa::kGfx103, fast);
+    simple.code[0].offset[0] = 1;
+    assert(compile_pixel(Isa::kGfx103, simple, single, fast) && fast.fs.num_vgprs == 64);
+
     const Module g = general(), t = textured(), e = empty();
     for (Isa target : {Isa::kGfx103, Isa::kGfx11}) {
         PixelShader ps;

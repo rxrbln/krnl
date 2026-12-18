@@ -396,6 +396,8 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         if (!(vp.w > 0) || vp.h == 0 || !fits(vp.x) || !fits(vp.y) || !fits(vp.x + vp.w) || !fits(vp.y + vp.h) ||
             !(vp.znear >= 0 && vp.znear <= 1 && vp.zfar >= 0 && vp.zfar <= 1)) return "viewport";
     }
+    // Select the base-level variant only when every bound pixel sampler permits it.
+    bool single_level = d.isa == Isa::kGfx103 && !st.fs_ir->samplers.empty();
     // Textures of both vertex and pixel shaders (only FS for sw_geom, since VS/TCS/TES/GS sample in CPU).
     for (uint32_t stg = sw_geom ? 1u : 0u; stg < 2; ++stg) {
         const auto& smps = stg ? st.fs_ir->samplers : st.vs_ir->samplers;
@@ -410,6 +412,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             if (!in_vram(d, b.tex.mem)) return "texture memory";
             const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
             if (last > b.tex.base_level) {
+                if (stg == 1 && b.samp.mip != abi::PipeMipFilter::kNone) single_level = false;
                 if (last - b.tex.base_level > 15u) return "mipmapped texture";
                 for (uint32_t lvl = b.tex.base_level + 1u; lvl <= last; ++lvl) {
                     P::Texture tk = b.tex;
@@ -460,6 +463,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         }
     }
     PixelKey key;
+    key.single_level = single_level;
     key.flat_colors = rs & abi::kPipeRsFlatShade;
     key.alpha_to_one = st.ms.alpha_to_one;
     key.fp16_targets = pl.fp16_targets;

@@ -35,12 +35,17 @@ def has(ops, *want):
         assert any(op.startswith(w) for op in ops), w
 
 
+short = shaders["single", "gfx1030"]
+has(short, "image_sample v[3:6], v[7:8]", "s_wqm_b32 exec_lo, exec_lo")
+assert not any(op.startswith("s_cbranch") for op in short)
+
 for cpu in ("gfx1030", "gfx1100"):
     g = shaders["general", cpu]
     wqm = "s_wqm_b32 exec_lo, exec_lo"
     assert g[0] == "s_mov_b32 s10, exec_lo"
     assert g[1:3] == ([wqm, "s_mov_b32 m0, s9"] if cpu == "gfx1100" else ["s_mov_b32 m0, s9", g[2]])
     if cpu == "gfx1030":
+        has(g, "v_mul_f32_e32 v3, v24, v8", "v_add_f32_e32 v3, v3, v28", "v_mul_f32_e32 v3, v16, v8")
         has(g, "v_interp_mov_f32_e32 v24, p0, attr0.x", "v_interp_p1_f32_e32 v28, v2, attr1.x",
             "v_interp_p2_f32_e32 v28, v3, attr1.x", "v_interp_mov_f32_e32 v32, p0, attr2.x")
     else:

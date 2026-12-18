@@ -71,6 +71,7 @@ struct PixelIo final : FragmentIo {
     uint32_t bary_base = 0;
     const char* why = nullptr;
     PixelIo(const PixelKey& k, PixelShader& o) : key(k), out(o) {
+        single_level = key.single_level;
         for (int8_t& p : in_param) p = -1;
     }
 
@@ -280,7 +281,7 @@ struct PixelIo final : FragmentIo {
     }
 
     bool texture(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst) override {
-        return emit_image_op(enc, i, ops, dst, 0u, true, why);
+        return emit_image_op(enc, i, ops, dst, 0u, true, why, direct_2d(enc.target, i));
     }
 
     void export4(isa::Encoder& enc, uint32_t target, uint32_t first, uint32_t en, bool done) {

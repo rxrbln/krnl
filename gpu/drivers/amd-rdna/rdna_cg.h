@@ -38,6 +38,12 @@ namespace isa { struct Encoder; }
 // Pixel shader stage interface of the graphics backend. The shared compiler
 // lowers arithmetic, constants, flow control, discard and derivatives.
 struct FragmentIo {
+    bool single_level = false;
+    bool direct_2d(Isa target, const gpu::shader::Inst& i) const {
+        namespace S = gpu::shader;
+        return single_level && target == Isa::kGfx103 && i.op == S::Op::kTex &&
+               i.target == S::TexTarget::k2D && !S::has_tex_offset(i);
+    }
     // VGPRs per texture/interp op: three gathered vec4 operands, then free scratch/address space.
     static constexpr uint32_t kTexRegs = 12 + 16;
     static constexpr uint32_t kBaryRegs = 8; // saved persp/linear center/centroid pairs for kInterp*
@@ -65,6 +71,6 @@ bool compile_fragment(Isa isa, const gpu::shader::Module& ir, FragmentIo& io, ui
 // Emit a texture sample/load/resinfo instruction for any stage.
 // sbase is the even SGPR pair holding the T#/S# table (64 bytes per unit).
 bool emit_image_op(isa::Encoder& enc, const gpu::shader::Inst& i, uint32_t ops, uint32_t dst,
-                   uint32_t sbase, bool is_fs, const char*& why);
+                   uint32_t sbase, bool is_fs, const char*& why, bool direct_2d = false);
 
 } // namespace fb::rdna
