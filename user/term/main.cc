@@ -6,6 +6,7 @@
 #include "abi/endian.h"
 #include "abi/input.h"
 #include "common/ring_client.h"
+#include "common/terminal_input.h"
 #include "usr/usr.h"
 
 namespace {
@@ -27,16 +28,6 @@ constexpr uint32_t kAnsiColors[8] = {
 constexpr uint32_t kTickMs = 10;
 constexpr uint64_t kRepeatDelayTicks = 500 / kTickMs;
 constexpr uint64_t kRepeatIntervalTicks = 50 / kTickMs;
-
-const char* arrow_sequence(uint16_t code) {
-    switch (code) {
-    case 103: case 0x48: return "\x1b[A"; // Up
-    case 108: case 0x50: return "\x1b[B"; // Down
-    case 106: case 0x4D: return "\x1b[C"; // Right
-    case 105: case 0x4B: return "\x1b[D"; // Left
-    default: return nullptr;
-    }
-}
 
 struct TermState {
     uint32_t cx = 0;
@@ -800,10 +791,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     auto write_key = [&](const abi::InputEvent& key) {
         if (key.ascii == 0) {
-            const char* seq = arrow_sequence(key.code);
-            return seq && write_pty_key(seq, 3);
+            const char* seq = usr::terminal_key_sequence(key.code);
+            return seq && write_pty_key(seq, usr::cstr_len(seq));
         }
-        const char ch = static_cast<char>(key.ascii);
+        const char ch = usr::terminal_ascii(key);
         if (once_mode) {
             if (ch == '\b' || ch == 127) {
                 if (ts.cx >= kFontW) {

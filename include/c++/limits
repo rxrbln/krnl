@@ -112,7 +112,9 @@ template <> struct numeric_limits<unsigned long> : __detail::__int_limits<unsign
 template <> struct numeric_limits<long long> : __detail::__int_limits<long long, LLONG_MIN, LLONG_MAX, true> {};
 template <> struct numeric_limits<unsigned long long> : __detail::__int_limits<unsigned long long, 0ull, ULLONG_MAX, false> {};
 template <> struct numeric_limits<wchar_t>
-    : __detail::__int_limits<wchar_t, __WCHAR_MIN__, __WCHAR_MAX__, (__WCHAR_MIN__ < 0)> {};
+    : __detail::__int_limits<wchar_t,
+        (wchar_t(-1) < wchar_t(0) ? -__WCHAR_MAX__ - 1 : 0),
+        __WCHAR_MAX__, (wchar_t(-1) < wchar_t(0))> {};
 #if defined(__cpp_char8_t)
 template <> struct numeric_limits<char8_t> : __detail::__int_limits<char8_t, 0, 255, false> {};
 #endif

@@ -1038,7 +1038,8 @@ bool sh_completion_separator(char c) {
     size_t len = 0;
     size_t cur = 0;
     size_t hist_pos = g_hist_count;
-    int esc = 0; // 0=normal, 1=ESC, 2=CSI
+    enum class Escape { Text, Esc, Csi, Delete, Unsupported };
+    Escape esc = Escape::Text;
     if (!line.reserve(256)) return 0;
     char* out = line.p;
     auto grow = [&](size_t want) {
@@ -1067,6 +1068,13 @@ bool sh_completion_separator(char c) {
             mv[mp] = '\0';
             sh_print(ring, cons_fd, shm_id, shm_buf, mv);
         }
+    };
+
+    auto erase_at = [&](size_t at) {
+        if (at >= len) return;
+        for (size_t k = at; k + 1 < len; ++k) out[k] = out[k + 1];
+        out[--len] = '\0';
+        redraw();
     };
 
     // Snapshot matching basenames on the first Tab so a displayed trailing
@@ -1229,12 +1237,19 @@ bool sh_completion_separator(char c) {
         for (; i < rc && !done; ++i) {
             const char ch = rchunk[i];
             if (ch != '\t') matches.clear();
-            if (esc == 1) {
-                esc = (ch == '[') ? 2 : 0;
+            if (esc == Escape::Esc) {
+                esc = ch == '[' ? Escape::Csi : Escape::Text;
                 continue;
             }
-            if (esc == 2) {
-                esc = 0;
+            if (esc != Escape::Text) {
+                if (ch >= ' ' && ch <= '?') {
+                    esc = esc == Escape::Csi && ch == '3' ? Escape::Delete : Escape::Unsupported;
+                    continue;
+                }
+                const Escape sequence = esc;
+                esc = Escape::Text;
+                if (sequence == Escape::Delete && ch == '~') erase_at(cur);
+                if (sequence != Escape::Csi) continue;
                 if (ch == 'A') { // Up arrow -> older history
                     const size_t min_h = (g_hist_count > 16) ? (g_hist_count - 16) : 0;
                     if (hist_pos > min_h) {
@@ -1273,7 +1288,7 @@ bool sh_completion_separator(char c) {
                 }
                 continue;
             }
-            if (ch == '\x1b') { esc = 1; continue; }
+            if (ch == '\x1b') { esc = Escape::Esc; continue; }
             if (ch == '\r' || ch == '\n') {
                 sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
                 done = true;
@@ -1303,13 +1318,7 @@ bool sh_completion_separator(char c) {
                 continue;
             }
             if (ch == '\b' || ch == 0x7F) {
-                if (cur > 0) {
-                    for (size_t k = cur - 1; k + 1 < len; ++k) out[k] = out[k + 1];
-                    --len;
-                    --cur;
-                    out[len] = '\0';
-                    redraw();
-                }
+                if (cur > 0) erase_at(--cur);
                 continue;
             }
             if (ch >= 0x20 && ch < 0x7F && grow(len + 2)) {
@@ -5747,7 +5756,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
             sig_exit = wait_retry(ring, child);
             ctl_write("fg 0");
         }
-        // 4. Interactive line editing over /dev/pts/0: Up-arrow history + Left-arrow edit + Tab completion.
+        // 4. Interactive line editing over /dev/pts/0: history, cursor movement, forward delete, and Tab completion.
         bool lineedit_ok = false;
         ShText e1, e2;
         const char* e1_dbg = "";
@@ -5765,8 +5774,8 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
                                                           reinterpret_cast<uintptr_t>(kTabSeq), sizeof(kTabSeq) - 1, 0, 98));
                 if (read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e1)) e1_dbg = e1.p;
 
-                record_history("hi");
-                static constexpr char kHistSeq[] = "\x1b[A\x1b[D!\n";
+                record_history("hxi");
+                static constexpr char kHistSeq[] = "\x1b[A\x1b[D\x1b[D\x1b[3~!\n";
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
                                                           reinterpret_cast<uintptr_t>(kHistSeq), sizeof(kHistSeq) - 1, 0, 98));
                 if (read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e2)) e2_dbg = e2.p;

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <cassert>
+#include "common/terminal_input.h"
 #include "drivers/ps2/driver.cc"
 #include "drivers/virtio-input/driver.cc"
 
@@ -67,6 +68,21 @@ void check_set1(hid::HidDev* dev, void (*feed)(hid::HidDev*, uint8_t, const hid:
 } // namespace
 
 int main() {
+    abi::InputEvent key{};
+    key.ascii = 'c';
+    assert(usr::terminal_ascii(key) == 'c');
+    key.mods = abi::kModCtrl;
+    assert(usr::terminal_ascii(key) == 3);
+    key.ascii = 'D';
+    assert(usr::terminal_ascii(key) == 4);
+    key.ascii = '1';
+    assert(usr::terminal_ascii(key) == '1');
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(0x53), "\x1b[3~"));
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(111), "\x1b[3~"));
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(0x4b), "\x1b[D"));
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(106), "\x1b[C"));
+    assert(!usr::terminal_key_sequence(0));
+
     hid::Ps2Dev ps2{};
     hid::VirtioInputDev virtio{};
     check_set1(&ps2.base, hid::ps2_feed_scancode);
