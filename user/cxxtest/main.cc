@@ -2,6 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <limits> // Must work before headers that include type_traits.
+static_assert(std::numeric_limits<wchar_t>::is_signed == (wchar_t(-1) < 0));
+static_assert(std::numeric_limits<wchar_t>::min() == (wchar_t(-1) < 0 ? -__WCHAR_MAX__ - 1 : 0));
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -27,7 +31,6 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
-#include <limits>
 #include <list>
 #include <map>
 #include <memory>

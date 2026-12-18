@@ -62,20 +62,20 @@ template <class _Tp> struct __numeric_limits_base {
     static constexpr float_round_style round_style = round_toward_zero;
 };
 
-template <class _Tp, _Tp __min_val, _Tp __max_val, bool __is_signed>
+template <class _Tp, _Tp __min_val, _Tp __max_val, bool _Signed>
 struct __int_limits : __numeric_limits_base<_Tp> {
     static constexpr bool is_specialized = true;
     static constexpr _Tp min() noexcept { return __min_val; }
     static constexpr _Tp max() noexcept { return __max_val; }
     static constexpr _Tp lowest() noexcept { return __min_val; }
-    static constexpr int digits = static_cast<int>(sizeof(_Tp) * CHAR_BIT - (__is_signed ? 1 : 0));
+    static constexpr int digits = static_cast<int>(sizeof(_Tp) * CHAR_BIT - (_Signed ? 1 : 0));
     static constexpr int digits10 = digits * 30103 / 100000;
-    static constexpr bool is_signed = __is_signed;
+    static constexpr bool is_signed = _Signed;
     static constexpr bool is_integer = true;
     static constexpr bool is_exact = true;
     static constexpr int radix = 2;
     static constexpr bool is_bounded = true;
-    static constexpr bool is_modulo = !__is_signed;
+    static constexpr bool is_modulo = !_Signed;
 };
 
 } // namespace __detail
