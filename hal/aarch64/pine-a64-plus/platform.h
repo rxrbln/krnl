@@ -11,7 +11,7 @@
 namespace pine {
 
 struct Platform {
-    hal::PlatformDevice devices[11]{};
+    hal::PlatformDevice devices[12]{}; // Four USB, Ethernet, four audio, Mali, DE2 and MMC0
     uint32_t count = 0;
 
     // Mixer registers are relative to the DE2 bus. Expose just the global,
