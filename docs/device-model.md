@@ -62,6 +62,12 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 
 A bulk pipe can have streams (`UsbPipe::streams`, xHCI only): every transfer names its stream, the device picks the stream it works on, and each has a transfer ring of its own. Transfers of different streams finish in any order and are reported in the order queued.
 
+`usb-msc` sends up to 64 KiB in a single READ(10) or WRITE(10) command.
+Its data stage uses the largest available pipe buffer (up to 16 KiB on
+EHCI and xHCI, 8 KiB on OHCI and 4 KiB on UHCI). If the allocation fails,
+the pipe retries with smaller buffers down to 4 KiB. A partial final
+sector uses a full block on the wire, preserving unwritten bytes on writes.
+
 `usb-uas` is preferred where a device offers both storage protocols. It splits a request into commands of up to 16 KiB and runs four of them at once through the SCSI core (`ScsiHba::exec_queue`). At SuperSpeed the tag of a command is its stream ID; UAS requires streams there, so without them the disk runs in Bulk-Only mode if it can. At high speed the device announces each data stage instead. Bridges that Linux reports to fail in UAS mode are listed in the driver and use Bulk-Only.
 
 A command without an answer for 20 s, or a failed transfer, ends all commands: the pipes are stopped and the logical unit is reset. If that fails, the interface setting is selected again and the reset repeated, and at last the device is reset through its port. `usb-msc` goes from its Bulk-Only reset to the port directly. A disk that does not come back reports errors until it is plugged in again. Only LUN 0 is used.

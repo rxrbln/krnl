@@ -47,8 +47,12 @@ UsbPipe* sync_pipe(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, ui
     usb_pipe_endpoint(p, dev, ep, is_in, max_pkt);
     p->slots    = 2;
     p->bufs     = 1;
-    p->buf_size = 4096;
-    if (usb_pipe_open(hcd, p)) return p;
+    // Keep large bulk data stages in as few descriptors as the controller
+    // allows. A smaller DMA allocation can still work under memory pressure.
+    for (uint32_t size = hcd->max_buf; size >= 4096; size /= 2) {
+        p->buf_size = size;
+        if (usb_pipe_open(hcd, p)) return p;
+    }
     usr::free(p);
     return nullptr;
 }

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/endian.h"
 #include "drivers/blk_drv.h"
 #include "common/klog.h"
 #include "common/mem.h"
@@ -11,6 +12,7 @@
 namespace blk {
 namespace {
 
+constexpr uint32_t kMaxBytes = 65536; // one command per full block service request
 constexpr uint32_t kCbwSig = 0x43425355u; // "USBC"
 constexpr uint32_t kCswSig = 0x53425355u; // "USBS"
 
@@ -86,47 +88,48 @@ bool msc_bot_cmd(UsbMscDev* d, const uint8_t* cdb, uint8_t cdb_len,
     if (bulk(false, &cbw, sizeof(cbw)) < static_cast<int32_t>(sizeof(cbw))) return fail();
 
     // A device that refuses the data stage stalls it; the status follows all the same.
-    const bool moved = !data_len || !data || bulk(is_in, data, data_len) >= 0;
+    const int32_t moved = data_len ? bulk(is_in, data, data_len) : 0;
 
     MscCsw csw{};
     const auto want = static_cast<int32_t>(sizeof(csw));
     if (bulk(true, &csw, sizeof(csw)) < want && bulk(true, &csw, sizeof(csw)) < want) return fail();
     if (abi::le32_to_cpu(csw.sig) != kCswSig || abi::le32_to_cpu(csw.tag) != cur_tag || csw.status > 1u) return fail();
-    return moved && csw.status == 0u;
+    if (csw.status || moved < 0) return false;
+    // A short INQUIRY or REQUEST SENSE is legal. Never report a short
+    // block transfer or incomplete capacity response as a successful read.
+    if (cdb[0] == 0x12u || cdb[0] == 0x03u) return moved >= 3;
+    return static_cast<uint32_t>(moved) == data_len && !abi::le32_to_cpu(csw.residue);
 }
 
-bool msc_read_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, char* out_buf, size_t len) {
-    auto* d = reinterpret_cast<UsbMscDev*>(self);
-    if (!out_buf || len == 0 || sector > 0xFFFFFFFFULL) return false;
-    const uint32_t nsec = static_cast<uint32_t>((len + 511u) / 512u);
-    if (nsec == 0 || nsec > 8u) return false;
-    if (d->total_sectors > 0 && (sector >= d->total_sectors || nsec > d->total_sectors - sector)) return false;
+bool msc_blocks(UsbMscDev* d, bool write, uint64_t sector, void* buf, size_t len) {
+    if (!buf || !len || len > kMaxBytes || (len & 511u) || sector > 0xffffffffu) return false;
+    const uint32_t count = static_cast<uint32_t>(len / 512u);
+    if (sector >= d->total_sectors || count > d->total_sectors - sector) return false;
     uint8_t cdb[10]{};
-    cdb[0] = 0x28u; // SCSI READ(10)
-    cdb[2] = static_cast<uint8_t>((sector >> 24) & 0xFFu);
-    cdb[3] = static_cast<uint8_t>((sector >> 16) & 0xFFu);
-    cdb[4] = static_cast<uint8_t>((sector >> 8)  & 0xFFu);
-    cdb[5] = static_cast<uint8_t>(sector & 0xFFu);
-    cdb[7] = static_cast<uint8_t>((nsec >> 8) & 0xFFu);
-    cdb[8] = static_cast<uint8_t>(nsec & 0xFFu);
-    return msc_bot_cmd(d, cdb, 10u, out_buf, static_cast<uint32_t>(len), true);
+    cdb[0] = write ? 0x2au : 0x28u; // WRITE(10) or READ(10)
+    abi::wr_be32(cdb + 2, static_cast<uint32_t>(sector));
+    abi::wr_be16(cdb + 7, static_cast<uint16_t>(count));
+    return msc_bot_cmd(d, cdb, sizeof(cdb), buf, static_cast<uint32_t>(len), !write);
 }
 
-bool msc_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, const char* in_buf, size_t len) {
+// The block service sends a partial final sector separately. Both the
+// command and its data stage must still cover one complete logical block.
+bool msc_read_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, char* buf, size_t len) {
     auto* d = reinterpret_cast<UsbMscDev*>(self);
-    if (!in_buf || len == 0 || sector > 0xFFFFFFFFULL) return false;
-    const uint32_t nsec = static_cast<uint32_t>((len + 511u) / 512u);
-    if (nsec == 0 || nsec > 8u) return false;
-    if (d->total_sectors > 0 && (sector >= d->total_sectors || nsec > d->total_sectors - sector)) return false;
-    uint8_t cdb[10]{};
-    cdb[0] = 0x2Au; // SCSI WRITE(10)
-    cdb[2] = static_cast<uint8_t>((sector >> 24) & 0xFFu);
-    cdb[3] = static_cast<uint8_t>((sector >> 16) & 0xFFu);
-    cdb[4] = static_cast<uint8_t>((sector >> 8)  & 0xFFu);
-    cdb[5] = static_cast<uint8_t>(sector & 0xFFu);
-    cdb[7] = static_cast<uint8_t>((nsec >> 8) & 0xFFu);
-    cdb[8] = static_cast<uint8_t>(nsec & 0xFFu);
-    return msc_bot_cmd(d, cdb, 10u, const_cast<char*>(in_buf), static_cast<uint32_t>(len), false);
+    if (len >= 512) return msc_blocks(d, false, sector, buf, len);
+    uint8_t block[512];
+    if (!buf || !len || !msc_blocks(d, false, sector, block, sizeof(block))) return false;
+    __builtin_memcpy(buf, block, len);
+    return true;
+}
+
+bool msc_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, const char* buf, size_t len) {
+    auto* d = reinterpret_cast<UsbMscDev*>(self);
+    if (len >= 512) return msc_blocks(d, true, sector, const_cast<char*>(buf), len);
+    uint8_t block[512];
+    if (!buf || !len || !msc_blocks(d, false, sector, block, sizeof(block))) return false;
+    __builtin_memcpy(block, buf, len);
+    return msc_blocks(d, true, sector, block, sizeof(block));
 }
 
 bool msc_sync(BlkDev* self, abi::IoRing& /*ring*/) {
@@ -136,10 +139,6 @@ bool msc_sync(BlkDev* self, abi::IoRing& /*ring*/) {
     const uint8_t why[6] = {0x03u, 0, 0, 0, 18u, 0}; // REQUEST SENSE
     uint8_t sense[18]{};
     return msc_bot_cmd(d, why, 6u, sense, sizeof(sense), true) && (sense[2] & 0xFu) == 5u; // does not know it: has no cache
-}
-
-uint32_t rd_be32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) | p[3];
 }
 
 bool msc_start(UsbMscDev* d) {
@@ -153,8 +152,8 @@ bool msc_start(UsbMscDev* d) {
     uint8_t capacity[10] = {0x25u, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // READ CAPACITY(10)
     uint8_t cap[8]{};
     if (!msc_bot_cmd(d, capacity, 10u, cap, sizeof(cap), true)) return false; // no medium
-    const uint32_t sector = rd_be32(cap + 4);
-    d->total_sectors = static_cast<uint64_t>(rd_be32(cap)) + 1u;
+    const uint32_t sector = abi::rd_be32(cap + 4);
+    d->total_sectors = static_cast<uint64_t>(abi::rd_be32(cap)) + 1u;
     return sector == 512u; // the block layer addresses 512-byte sectors
 }
 
@@ -175,7 +174,7 @@ BlkDev* open_disk(const abi::UsbDevInfo& info, const usb::UsbMscEndpoint& ep) {
         return nullptr;
     }
     d->base.name = "usb-msc";
-    d->base.max_copy_bytes = 4096u;
+    d->base.max_copy_bytes = kMaxBytes;
     d->base.read_sector = msc_read_sector;
     d->base.write_sector = msc_write_sector;
     d->base.sync = msc_sync;
