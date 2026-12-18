@@ -748,6 +748,16 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
     }
     if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return (out.why = "no position"), false;
     uint32_t cc_out[2]{}, ncc = 0;
+    // POS1.x carries the per-vertex size before any clip/cull vectors.
+    if (target == Isa::kGfx103 && (st.rs.flags & abi::kPipeRsProgPointSize)) {
+        for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
+            if (ir.outputs[i].sem != S::Sem::kPointSize) continue;
+            if (clip_mask || cull_mask) return (out.why = "point size with clip/cull"), false;
+            cc_out[ncc++] = FirstTemp + (ir.temps + ir.inputs.size() + i) * 4;
+            out.point_size = true;
+            break;
+        }
+    }
     for (uint32_t k = 0; k < 2; ++k) {
         if (clip_idx[k] != S::kNoRel && cull_idx[k] != S::kNoRel) return (out.why = "mixed clip/cull"), false;
         const uint32_t idx = clip_idx[k] != S::kNoRel ? clip_idx[k] : cull_idx[k];

@@ -202,6 +202,9 @@ struct PixelIo final : FragmentIo {
                 enc.v2_imm(isa::UShr, dst, 16, dst);
                 for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
                 continue;
+            case S::Sem::kPointCoord:
+                if (enc.target != Isa::kGfx103) return (why = "pixel input semantic"), false;
+                break;
             case S::Sem::kGeneric: case S::Sem::kColor: case S::Sem::kTexCoord: case S::Sem::kFog: break;
             default: return (why = "pixel input semantic"), false;
             }
@@ -321,7 +324,7 @@ struct PixelIo final : FragmentIo {
                 const uint32_t first = color[t];
                 enc.v2(isa::PackF16, first, isa::v(first), first + 1);
                 enc.v2(isa::PackF16, first + 1, isa::v(first + 2), first + 3);
-                enc.word(0xf800040fu | t << 4 | (t == last ? 0x1800u : 0)); // EXP with COMPR
+                enc.word(0xf800040fu | t << 4 | (t == last ? 0x1800u : 0));
                 enc.word(first | (first + 1) << 8);
             } else {
                 out.col_format |= 9u << (4 * t); // SPI_SHADER_32_ABGR

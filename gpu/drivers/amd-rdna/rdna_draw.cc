@@ -173,16 +173,19 @@ struct Stream {
         } else ctx(0x28644, d.flat ? 1u << 10 : 0); // PARAM0, optionally FLAT_SHADE
         ctx(0x286cc, d.ps_input_ena); // SPI_PS_INPUT_ENA
         ctx(0x286d0, d.ps_input_ena); // SPI_PS_INPUT_ADDR
-        ctx(0x286d4, 1); // SPI_INTERP_CONTROL_0, permit flat shading
+        // SPI_INTERP_CONTROL_0: use hardware (s,t,0,1) for point coordinates.
+        const uint32_t sprite = (1u << 1) | (2u << 2) | (3u << 5) | (1u << 11) | (uint32_t{d.sprite_lower_left} << 14);
+        ctx(0x286d4, 1u | (d.point_sprite ? sprite : 0u));
         ctx(0x286d8, (1u << 15) | ((d.ps_input_ena & 0x44u) ? 1u << 14 : 0u) | (d.ps_general ? d.ps_params : 1)); // PS_W32_EN, BC_OPTIMIZE_DISABLE, NUM_INTERP
         ctx(0x286e0, d.samples > 1 && d.msaa_en && d.sample_shading ? 2u << 16 : 0u); // SPI_BARYC_CNTL
         const uint32_t cc = d.clip_mask | d.cull_mask;
         const bool cc0 = (cc & 0x0fu) != 0, cc1 = (cc & 0xf0u) != 0;
-        const uint32_t npos = 1u + uint32_t{cc0} + uint32_t{cc1};
+        const uint32_t npos = 1u + uint32_t{d.vertex_point_size} + uint32_t{cc0} + uint32_t{cc1};
         ctx(0x2870c, 4u | (npos > 1 ? 4u << 4 : 0u) | (npos > 2 ? 4u << 8 : 0u)); // SPI_SHADER_POS_FORMAT
         ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
         ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
         ctx(0x2881c, uint32_t{d.clip_mask} | (uint32_t{d.cull_mask} << 8) |
+                     (d.vertex_point_size ? (1u << 16) | (1u << 21) | (1u << 24) : 0u) |
                      (cc0 ? 1u << 22 : 0u) | (cc1 ? 1u << 23 : 0u)); // PA_CL_VS_OUT_CNTL
     }
 
@@ -342,7 +345,7 @@ struct Stream {
             ctx(0x28818, 0x43f); // VTX_W0_FMT, reciprocal W, viewport scale and offset on all axes
             const uint32_t psize = half_12p4(d.point_size);
             ctx(0x28a00, psize | (psize << 16)); // PA_SU_POINT_SIZE
-            ctx(0x28a04, psize | (psize << 16)); // PA_SU_POINT_MINMAX
+            ctx(0x28a04, d.vertex_point_size ? (8u | (32768u << 16)) : psize | (psize << 16)); // PA_SU_POINT_MINMAX
             ctx(0x28a08, half_12p4(d.line_width)); // PA_SU_LINE_CNTL
         } else {
             // The common frontend already clips and maps vertices to window space.

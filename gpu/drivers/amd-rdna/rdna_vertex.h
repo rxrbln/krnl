@@ -12,6 +12,7 @@ struct VertexShader {
     uint32_t num_vgprs = 0;
     const char* why = nullptr; // the refused construct after a failure
     bool instance_id = false;  // reads InstanceID: set DrawState::instance_id
+    bool point_size = false;
     uint8_t clip_mask = 0, cull_mask = 0; // written clip/cull distance bits (0..7)
 };
 

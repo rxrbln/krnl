@@ -95,7 +95,7 @@ const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const
 // strides are in the descriptors.
 bool vertex_key(const P::State& st, const PixelShader& ps, gpu::Vec<uint32_t>& key) {
     const auto& fs = *st.fs_ir;
-    bool ok = key.push(static_cast<uint32_t>(ps.params.size())) && key.push(st.rs.flags & abi::kPipeRsTwoSide) &&
+    bool ok = key.push(static_cast<uint32_t>(ps.params.size())) && key.push(st.rs.flags & (abi::kPipeRsTwoSide | abi::kPipeRsProgPointSize)) &&
               key.push(st.rs.clip_mask);
     for (uint8_t p : ps.params) ok &= key.push(uint32_t{static_cast<uint8_t>(fs.inputs[p].sem)} << 8 | fs.inputs[p].index);
     for (const auto& in : st.vs_ir->inputs) {
@@ -317,8 +317,9 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     }
     const bool poly_pt = st.rs.poly_front == abi::PipePolyMode::kPoint || st.rs.poly_back == abi::PipePolyMode::kPoint;
     const bool poly_line = st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine;
-    if ((is_pt || poly_pt || sw_geom) && (rs & (abi::kPipeRsPointSmooth | abi::kPipeRsProgPointSize))) return "point state";
     if ((is_line || poly_line || sw_geom) && (rs & (abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple))) return "line state";
+    if ((is_pt || poly_pt || sw_geom) && (rs & abi::kPipeRsPointSmooth)) return "point state";
+    if ((is_pt || poly_pt || sw_geom) && (rs & abi::kPipeRsProgPointSize) && (sw_geom || d.isa != Isa::kGfx103)) return "point state";
     if (rs & abi::kPipeRsPolyStipple) return "polygon stipple";
     const uint32_t samples = P::target_samples(st);
     if (samples != 1 && (d.isa != Isa::kGfx11 || (samples != 2 && samples != 4 && samples != 8)))
@@ -349,8 +350,6 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             if (c.width > 16384 || c.height > 16384 || total_bytes > c.mem.size) return "target extent";
         }
         const auto& b = st.blend[i];
-        // On Navi 23, a 32-bit ABGR export corrupts blending into adjacent pixels
-        // on a linear RGBA8 target. Use a packed FP16 export for this case.
         if (d.isa == Isa::kGfx103 && b.enable && !b.logic && !P::fmt_is_integer(c.fmt)) {
             if (st.ncolor != 1 || f->cb != 10 || f->number != 0 || b.dual_source()) return "GFX10.3 color blending";
             pl.fp16_targets |= 1u << i;
@@ -1161,6 +1160,12 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.vs_params = s.ps_params = static_cast<uint32_t>(pso.params.size());
     for (uint32_t p = 0; p < pso.params.size(); ++p) {
         const auto& in = st.fs_ir->inputs[pso.params[p]];
+        if (in.sem == S::Sem::kPointCoord) {
+            s.point_sprite = true;
+            s.sprite_lower_left = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
+            s.ps_input_cntl[p] = (1u << 17) | 0x20u; // PT_SPRITE_TEX, default parameter
+            continue;
+        }
         bool linked = false;
         for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index;
         // Unwritten inputs read (0, 0, 0, 1) as in the software pipe.
@@ -1240,6 +1245,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         s.offset_clamp = st.rs.offset_clamp;
     }
     s.point_size = st.rs.point_size;
+    s.vertex_point_size = vs->vs.point_size;
     s.line_width = st.rs.line_width;
     s.vp_x = st.vp.x, s.vp_y = st.vp.y, s.vp_w = st.vp.w, s.vp_h = st.vp.h;
     s.vp_near = st.vp.znear, s.vp_far = st.vp.zfar;

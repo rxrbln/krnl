@@ -90,6 +90,7 @@ struct DrawState {
     bool offset_front = false, offset_back = false, offset_float = false;
     uint8_t offset_db_bits = 24;
     float offset_factor = 0, offset_units = 0, offset_clamp = 0;
+    bool vertex_point_size = false, point_sprite = false, sprite_lower_left = false;
     float point_size = 1, line_width = 1;
     int32_t base_vertex = 0; // added to every index
     uint32_t instances = 1;
