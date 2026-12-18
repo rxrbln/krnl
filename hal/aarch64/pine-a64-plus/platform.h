@@ -11,7 +11,7 @@
 namespace pine {
 
 struct Platform {
-    hal::PlatformDevice devices[10]{};
+    hal::PlatformDevice devices[12]{}; // Four USB, Ethernet, four audio, Mali, DE2 and MMC0
     uint32_t count = 0;
 
     void discover(const hal::fdt::FdtView& fdt, bool fel, bool audio) {

@@ -14,9 +14,9 @@ inline constexpr uint32_t kDevMapPlatform = 18;
 // 0 or 1, or kErrNotImpl when there is no switch.
 inline constexpr uint32_t kDevMapMediaPresent = 19;
 enum PlatformDeviceKind : uint32_t {
+    kPlatformSunxiMmc = 12,
     kPlatformOhci = 1, kPlatformEhci, kPlatformSun8iEmac,
     kPlatformA64AudioDai, kPlatformA64AudioDigital, kPlatformA64AudioAnalog, kPlatformA64AudioDma,
-    kPlatformSunxiMmc = 12,
 };
 
 struct PlatformDevInfo {
