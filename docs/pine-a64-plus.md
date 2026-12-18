@@ -19,6 +19,24 @@ A USB keyboard can interrupt the countdown to reach the U-Boot prompt. Run
 USB keyboard input to the console shell, and mirrors shell output to HDMI.
 If HDMI remains blank, try connecting a display directly before powering on.
 
+## Swapping microSD cards
+
+Once krnl has booted into RAM, the onboard socket keeps the name
+`/dev/blk0` even when USB disks are attached. Check `cat /dev/blk0.parts`
+for the current partition list. If you mounted a partition, close its files
+and unmount it before removing the card. For example, run `umount /sd`
+and wait for success if you used `/sd`. Removing a mounted card can lose
+pending writes and leave the filesystem inconsistent.
+
+The block service samples the active-low PF6 socket switch every 100 ms
+and checks the selected card with CMD13. When the card goes away it
+withdraws the disk and partition paths, ends old opens and discards the
+card's cached pages. `cat /dev/blk0.ctl` reports `drv=none` while the
+socket is empty. After insertion, wait for `/dev/blk0.parts` to reappear
+and check the new partition list before mounting. The service does not
+automatically mount a filesystem. Put the boot card back before a cold
+boot if it supplies U-Boot.
+
 ## Graphical terminal
 
 Set `pine_gui` to `1` at the bundled U-Boot prompt, then run `boot`. The

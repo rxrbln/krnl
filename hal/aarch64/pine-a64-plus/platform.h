@@ -75,9 +75,14 @@ struct Platform {
             if (dev.kind == abi::kPlatformSunxiMmc) {
                 // Keep the card supply on. PF0..PF5 are the six MMC0 signals.
                 constexpr uintptr_t pf = 0x01c20800 + 5 * 0x24;
-                update(pf, 0x00ffffff, 0x00222222);
+                // PF6 is the socket's active-low card detect switch. Input
+                // with pull-up, independent of the six bus signals.
+                update(pf, 0x0fffffff, 0x00222222);
                 update(pf + 0x14, 0xfff, 0xaaa); // 30 mA
-                update(pf + 0x1c, 0xfff, 0x555); // pull-ups
+                update(pf + 0x1c, 0x3fff, 0x1555);
+                dev.media_present = [] {
+                    return !(*reinterpret_cast<volatile uint32_t*>(pf + 0x10) & (1u << 6));
+                };
                 constexpr uint32_t mmc0 = 1u << 8;
                 update(kCcu + 0x2c0, mmc0, 0);
                 update(kCcu + 0x060, 0, mmc0);

@@ -27,6 +27,14 @@ struct Sd : BlkDev {
     DmaMem dma;
     sunxi::Speed mode;
     bool use_dma = false;
+    uint32_t index = 0;
+    uint64_t retry_at = 0;
+
+    bool present(abi::IoRing& ring) const {
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapMediaPresent, 100);
+        q.aux[0] = index;
+        return usr::ring_call(ring, q) == 1;
+    }
 
     void error(abi::IoRing& ring) const {
         usr::KlogLine(ring).s("sunxi-mmc: CMD").u(host.last_cmd).s(" failed, interrupt=").x(host.status)
@@ -76,7 +84,7 @@ bool read_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, char* buf, size
     for (;;) {
         if (sd->read(sector, reinterpret_cast<uint8_t*>(buf), static_cast<uint32_t>(len))) return true;
         sd->error(ring);
-        if (retried_pio) break;
+        if (retried_pio || !sd->present(ring)) break;
         retried_pio = !sd->use_dma;
         if (!sd->mode.high_speed) sd->use_dma = false;
         if (!sd->configure(ring, false)) break;
@@ -107,32 +115,59 @@ bool write_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, const char* bu
     return false;
 }
 
+bool media_ready(BlkDev* dev, abi::IoRing& ring, bool online) {
+    auto* sd = static_cast<Sd*>(dev);
+    if (!sd->present(ring)) {
+        sd->retry_at = 0;
+        return false;
+    }
+    if (online) {
+        // A transient command error alone need not drop a mounted card.
+        for (unsigned attempt = 0; attempt < 2; ++attempt)
+            if (sd->host.selected()) return true;
+        return false;
+    }
+
+    const uint64_t now = usr::clock_us(ring);
+    if (now < sd->retry_at) return false;
+    // Debounce insertion with the controller still idle.
+    usr::sleep_ms(ring, 20);
+    if (!sd->present(ring)) return false;
+    // The previous disk's endpoints and cached pages have already gone.
+    // Only here may the host accept another CID.
+    sd->host.identified = false;
+    sd->host.blocks = 0;
+    sd->use_dma = sd->dma.bytes != 0;
+    if (!sd->configure(ring, sd->host.module_hz > 25000000u) || !sd->present(ring)) {
+        sd->retry_at = now + 1000000u;
+        return false;
+    }
+    sd->retry_at = 0;
+    sd->sectors = sd->host.blocks;
+    sd->max_copy_bytes = sd->use_dma ? sunxi::kMaxTransfer : 512;
+    sd->write_sector = sd->host.writable ? write_block : nullptr;
+    usr::KlogLine(ring).s("sunxi-mmc: SD card, ").u(static_cast<uint32_t>(sd->sectors >> 11)).s(sd->host.writable ? " MiB" : " MiB, read only");
+    return true;
+}
+
 } // namespace
 
-BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
+BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index) {
     if (!info.mmio_va || info.mmio_size < sunxi::kFifo + 4u) return nullptr;
     auto* sd = usr::make<Sd>();
     if (!sd) return nullptr;
     sd->host.io = {reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.mmio_va)), &ring};
     if (info.clock_hz) sd->host.module_hz = info.clock_hz;
-    sd->use_dma = sd->dma.alloc(ring, sunxi::kDmaBytes, kDma32);
-    if (!sd->configure(ring, sd->host.module_hz > 25000000u)) {
-        sd->error(ring);
-        sd->dma.free(ring);
-        usr::destroy(sd);
-        return nullptr;
-    }
+    sd->index = index;
+    (void)sd->dma.alloc(ring, sunxi::kDmaBytes, kDma32);
     sd->name = "sunxi-mmc";
-    sd->sectors = sd->host.blocks;
-    if (sd->use_dma) sd->max_copy_bytes = sunxi::kMaxTransfer;
     sd->read_sector = read_block;
-    if (sd->host.writable) sd->write_sector = write_block;
+    sd->media_ready = media_ready;
     sd->release = [](BlkDev* dev, abi::IoRing& r) {
         auto* card = static_cast<Sd*>(dev);
         if (sunxi::dma_idle(card->host)) card->dma.free(r);
         usr::destroy(card);
     };
-    usr::KlogLine(ring).s("sunxi-mmc: SD card, ").u(static_cast<uint32_t>(sd->sectors >> 11)).s(sd->host.writable ? " MiB" : " MiB, read only");
     return sd;
 }
 

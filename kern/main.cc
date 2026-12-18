@@ -7042,13 +7042,15 @@ uint32_t platform_cap(uint32_t kind) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
-    if (sqe.op_flags == abi::kDevMapPlatform) {
+    if (sqe.op_flags == abi::kDevMapPlatform || sqe.op_flags == abi::kDevMapMediaPresent) {
         const uint64_t index = sqe.aux[0];
         if (index >= g_boot->platform_device_count) return abi::kErrNoEnt;
-        if (sqe.len != sizeof(abi::PlatformDevInfo)) return abi::kErrInval;
         const hal::PlatformDevice& dev = g_boot->platform_devices[index];
         const uint32_t cap = platform_cap(dev.kind);
         if (!(t->caps & cap)) return abi::kErrPerm;
+        if (sqe.op_flags == abi::kDevMapMediaPresent)
+            return dev.media_present ? static_cast<int32_t>(dev.media_present()) : static_cast<int32_t>(abi::kErrNotImpl);
+        if (sqe.len != sizeof(abi::PlatformDevInfo)) return abi::kErrInval;
         const uint64_t page = g_boot->page_size, offset = dev.phys & (page - 1u);
         hal::VirtAddr va = 0;
         const uint64_t bytes = (offset + dev.size + page - 1u) & ~(page - 1u);

@@ -28,6 +28,7 @@ inline bool irq_works = true;
 inline uint64_t sleep_until = 0;
 inline bool dma_on = false;                // the driver has asked for DMA
 inline uint64_t dma_bytes = 0; // allocated and not freed
+inline uint32_t served = 0, unserved = 0;
 inline uint32_t working = 0;               // calls of usr::still_working()
 inline std::string log;
 
@@ -61,6 +62,8 @@ inline int32_t call(const abi::Sqe& q) {
     case abi::OpCode::kDevMap: return q.op_flags == abi::kDevMapPciDmaOn ? (dma_on = true, 0) : abi::kErrInval;
     case abi::OpCode::kSleep: return timed(q.op_flags, false);
     case abi::OpCode::kIrqWait: return timed(q.op_flags, true);
+    case abi::OpCode::kServe: return static_cast<int32_t>(++served);
+    case abi::OpCode::kUnserve: ++unserved; return 0;
     case abi::OpCode::kIpcReply: ++working; return 0;
     case abi::OpCode::kOpen: return std::string(at, q.len) == "/dev/time" ? 3 : 4;
     case abi::OpCode::kClose: return 0;

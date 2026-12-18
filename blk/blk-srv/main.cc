@@ -152,6 +152,11 @@ struct Disk {
 
 abi::IoRing g_ring;
 usr::Vec<Disk*> g_disks; // sorted by number
+struct Slot {
+    uint32_t number;
+    blk::BlkDev* dev;
+};
+usr::Vec<Slot> g_slots; // persistent controllers, including empty sockets
 OpenTable g_opens;
 usr::BlockLruCache g_cache; // of all disks
 uint32_t g_dma_multi = 0;
@@ -345,7 +350,7 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
     while (at < g_disks.size() && g_disks[at]->number < number) ++at;
     if (!d || !g_disks.push(d)) {
         usr::destroy(d);
-        if (dev && dev->release) dev->release(dev, g_ring);
+        if (dev && !dev->media_ready && dev->release) dev->release(dev, g_ring);
         return;
     }
     for (size_t i = g_disks.size() - 1u; i > at; --i) g_disks[i] = g_disks[i - 1u];
@@ -378,14 +383,33 @@ void remove_disk(Disk* d) {
     size_t k = 0;
     for (Disk* o : g_disks) if (o != d) g_disks[k++] = o;
     g_disks.pop();
-    if (d->dev && d->dev->release) d->dev->release(d->dev, g_ring);
+    if (d->dev && !d->dev->media_ready && d->dev->release) d->dev->release(d->dev, g_ring);
     usr::destroy(d);
+}
+
+// Keep the slot number reserved when empty, even if another disk arrives.
+// Unserve and discard the old disk before the controller can accept new media.
+bool reserved(uint32_t number) {
+    for (const Slot& slot : g_slots) if (slot.number == number) return true;
+    return false;
+}
+
+void poll_slots() {
+    for (const Slot& slot : g_slots) {
+        Disk* disk = find_disk(slot.number);
+        const bool ready = slot.dev->media_ready(slot.dev, g_ring, disk != nullptr);
+        if (disk && !ready) remove_disk(disk);
+        if (!disk && ready) add_disk(slot.dev, nullptr, slot.number);
+    }
 }
 
 // Takes up the USB disks that were plugged in or out since the last look; a scan finds every disk that is not in use.
 bool update_disks(bool scan) {
     usr::Vec<blk::BlkDev*> devs;
-    for (const Disk* d : g_disks) if (scan && d->dev && !devs.push(d->dev)) return false;
+    if (scan) {
+        for (const Disk* d : g_disks) if (d->dev && !devs.push(d->dev)) return false;
+        for (const Slot& slot : g_slots) if (!find_disk(slot.number) && !devs.push(slot.dev)) return false;
+    }
     const size_t known = devs.size();
     if (scan) blk::probe_blk_all(g_ring, &devs, kMaxControllers, g_pid, true);
     else blk::usb_disks_find(&devs);
@@ -396,7 +420,7 @@ bool update_disks(bool scan) {
     }
     for (size_t i = known; i < devs.size(); ++i) {
         uint32_t number = 0;
-        while (find_disk(number)) ++number;
+        while (find_disk(number) || reserved(number)) ++number;
         add_disk(devs[i], nullptr, number);
     }
     return true;
@@ -557,13 +581,27 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
 
 [[noreturn]] void run(int32_t ep_ctl) {
     // Where the disks at boot did not need the USB service it may still come.
-    constexpr uint32_t kAttachMs = 500, kAttachTries = 40;
-    uint32_t tries = blk::usb_disks_event() ? 0u : kAttachTries;
+    constexpr uint32_t kAttachMs = 500, kAttachTries = 40, kPollMs = 100;
+    uint32_t tries = blk::usb_disks_event() ? 0u : kAttachTries * (g_slots.empty() ? 1u : kAttachMs / kPollMs);
+    uint64_t next_poll = 0;
     abi::IpcMsg msg;
     bool has_reply = false;
     uint32_t reply_id = 0, status = 0;
     for (;;) {
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 241);
+        if (!g_slots.empty()) {
+            // Check the deadline under continuous traffic as well as on an
+            // idle timeout. Complete the previous IPC before ending its service.
+            const uint64_t now = usr::clock_us(g_ring);
+            if (now >= next_poll) {
+                if (has_reply) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_id, 0, 0, status, 240));
+                has_reply = false;
+                poll_slots();
+                next_poll = now + kPollMs * 1000u;
+            }
+            recv.op_flags |= abi::kIpcRecvTimeout;
+            recv.aux[1] = (next_poll - now + 999u) / 1000u;
+        }
         if (tries && blk::usb_disks_attach(g_ring, 0)) tries = 0;
         if (const uint32_t* event = blk::usb_disks_event()) {
             recv.op_flags |= abi::kIpcRecvWakeFutex;
@@ -575,7 +613,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
                 (void)update_disks(false);
                 continue;
             }
-        } else if (tries) {
+        } else if (tries && g_slots.empty()) {
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = kAttachMs;
         }
@@ -620,7 +658,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     (void)g_cache.init_scaled(g_ring, kPageBytes, 5u, kCacheMin, kCacheMax, 8u);
 
     if (devs.empty()) add_disk(nullptr, ram, 0);
-    for (size_t i = 0; i < devs.size(); ++i) add_disk(devs[i], nullptr, static_cast<uint32_t>(i));
+    for (uint32_t i = 0; i < devs.size(); ++i) {
+        blk::BlkDev* dev = devs[i];
+        if (!dev->media_ready) add_disk(dev, nullptr, i);
+        else if (!g_slots.push(Slot{i, dev}) && dev->release) dev->release(dev, g_ring);
+    }
 
     static constexpr char kAlias[] = "/disk0", kFirst[] = "/dev/blk0";
     abi::Sqe bind = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(kAlias), sizeof(kAlias) - 1u, 0, 103);

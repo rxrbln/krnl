@@ -58,6 +58,9 @@ struct BlkDev {
     bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
     // Optional: the drive writes its own cache to the medium.
     bool (*sync)(BlkDev* self, abi::IoRing& ring) = nullptr;
+    // A removable slot outlives its disk. When offline, initialize fresh
+    // media before returning true. When online, false retires this disk.
+    bool (*media_ready)(BlkDev* self, abi::IoRing& ring, bool online) = nullptr;
     // Stops the controller and frees the instance with its memory. Without it the disk stays attached.
     void (*release)(BlkDev* self, abi::IoRing& ring) = nullptr;
 };
@@ -148,7 +151,7 @@ bool wait_done(abi::IoRing& ring, IrqLine* irq, uint32_t ms, Done done) {
 }
 
 // Per-driver probe entry points (implemented in blk/drivers/<name>/driver.cc).
-BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info);
+BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

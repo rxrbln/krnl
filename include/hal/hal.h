@@ -107,6 +107,7 @@ struct PlatformDevice {
     uint32_t kind;
     uint8_t mac[6] = {};
     uint16_t clock_khz = 0;
+    bool (*media_present)() = nullptr;
 };
 
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.

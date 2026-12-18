@@ -61,6 +61,10 @@ int main(int argc, char** argv) {
     blk::sunxi::Speed mode;
     assert(blk::sunxi::negotiate(host, mode, true) && mode.width == 4 && mode.high_speed);
     assert(!(host.io.read(blk::sunxi::kClock) & 255u));
+    assert(host.selected());
+    // CMD0 models a replacement already in idle before the next poll.
+    assert(host.command(0, 0, blk::sunxi::kSendClocks) && !host.selected());
+    assert(host.init() && host.selected());
     uint8_t buf[513];
     for (unsigned len : {512u, 1u, 3u, 127u, 511u, 512u}) {
         memset(buf, 0xcc, sizeof(buf));

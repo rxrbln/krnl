@@ -189,6 +189,12 @@ struct Host {
         return programmed();
     }
 
+    // A new card is idle and cannot answer the previous card's RCA,
+    // even when the entire swap happened between switch samples.
+    bool selected() {
+        return blocks && command(13, rca, kR1) && (io.read(kResp0) & 0x1e00u) == 0x800u;
+    }
+
     bool programmed() {
         constexpr uint32_t errors = 0xffffe008u;
         // DATA_OVER only accounts for the transfer. Wait for programming

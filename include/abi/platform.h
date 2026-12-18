@@ -10,6 +10,9 @@ namespace abi {
 
 // kDevMap with a boot-discovered device index in aux[0].
 inline constexpr uint32_t kDevMapPlatform = 18;
+// Read the platform slot switch without mapping the shared GPIO bank. Returns
+// 0 or 1, or kErrNotImpl when there is no switch.
+inline constexpr uint32_t kDevMapMediaPresent = 19;
 enum PlatformDeviceKind : uint32_t {
     kPlatformOhci = 1, kPlatformEhci, kPlatformSun8iEmac,
     kPlatformA64AudioDai, kPlatformA64AudioDigital, kPlatformA64AudioAnalog, kPlatformA64AudioDma,
