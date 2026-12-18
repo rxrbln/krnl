@@ -180,6 +180,32 @@ void marked() {
     g_card = card;
 }
 
+// Reuse the very same bindings before and after a buffer write. An
+// unchanged vertex layout must not keep the old contents version alive.
+void geometry_write() {
+    Client c(16);
+    const auto card = g_card;
+    g_card.pipe_draw = nullptr;
+    const uint32_t h = c.buffer(64);
+    static uint64_t version;
+    g_card.pipe_raster = [](fb::FbDev*, const gpu::pipe::State& st, const gpu::pipe::Draw&) {
+        version = st.vb[0].version;
+        return fb::FbDev::RasterResult::kSubmitted;
+    };
+    check(c.shader(1) && c.shader(2, 1) && c.submit({1, 2}, GpuCmdOp::kPipeBindShaders), "geometry shaders");
+    check(h && c.submit({0, h, 0, 16, 0}, GpuCmdOp::kPipeSetVertexBuffer) &&
+          c.submit({1, 0, 0, static_cast<uint32_t>(abi::PipeFmt::kR32G32B32A32Float), 0}, GpuCmdOp::kPipeSetVertexAttribs),
+          "bind geometry once");
+    const std::vector<uint32_t> draw{static_cast<uint32_t>(abi::PipePrim::kTriangles), 0, 3, 1, 0};
+    check(c.submit(draw, GpuCmdOp::kPipeDraw) && version, "initial geometry");
+    const auto first = version;
+    check(c.submit(draw, GpuCmdOp::kPipeDraw) && first == version, "reuse geometry");
+    check(c.submit({h, 4, 4, 0x3f800000}, GpuCmdOp::kBufWrite), "partial geometry write");
+    check(c.submit(draw, GpuCmdOp::kPipeDraw) && version && first != version, "refresh geometry without rebinding");
+    c.leave();
+    g_card = card;
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -205,6 +231,7 @@ int main() {
     without_fences();
     refusal();
     marked();
+    geometry_write();
     printf("retire_test: %d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);
     _Exit(g_failed != 0);
