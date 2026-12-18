@@ -28,3 +28,4 @@ with tempfile.TemporaryDirectory() as directory:
                 subprocess.run([binary, str(blocks)], stdin=machine.stdout, stdout=machine.stdin, check=True, timeout=15)
             finally:
                 machine.terminate()
+                machine.wait(timeout=5)

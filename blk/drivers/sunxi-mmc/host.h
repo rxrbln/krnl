@@ -39,7 +39,7 @@ template<class Bus>
 struct Host {
     Bus io{};
     uint64_t blocks = 0;
-    uint32_t last_cmd = 0, status = 0;
+    uint32_t last_cmd = 0, status = 0, idst = 0;
     uint32_t rca = 0, module_hz = 24000000;
     uint32_t cid[4]{};
     bool identified = false, switch_class = false;

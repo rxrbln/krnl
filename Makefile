@@ -793,7 +793,7 @@ $(USER_DIR)/blk_nvme.o: blk/drivers/nvme/driver.cc $(BLK_DRV_H) user/common/ring
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_sunxi_mmc.o: blk/drivers/sunxi-mmc/driver.cc blk/drivers/sunxi-mmc/host.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/blk_sunxi_mmc.o: blk/drivers/sunxi-mmc/driver.cc blk/drivers/sunxi-mmc/host.h blk/drivers/sunxi-mmc/dma.h blk/drivers/sunxi-mmc/speed.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 

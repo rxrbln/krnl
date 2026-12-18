@@ -22,7 +22,8 @@ struct PlatformDevInfo {
     uint32_t irq;
     uint32_t kind;
     uint8_t mac[6];
-    uint8_t reserved[6];
+    uint8_t reserved[2];
+    uint32_t clock_hz; // Module input clock, or zero if unspecified.
 };
 static_assert(sizeof(PlatformDevInfo) == 32);
 

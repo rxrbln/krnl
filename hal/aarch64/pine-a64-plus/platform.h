@@ -66,12 +66,12 @@ struct Platform {
         }
     }
 
-    void enable() const {
+    void enable() {
         constexpr uintptr_t kCcu = 0x01c20000;
         uint32_t usb = 0;
         bool ethernet = false;
         for (uint32_t i = 0; i < count; ++i) {
-            const auto& dev = devices[i];
+            auto& dev = devices[i];
             if (dev.kind == abi::kPlatformSunxiMmc) {
                 // Keep the card supply on. PF0..PF5 are the six MMC0 signals.
                 constexpr uintptr_t pf = 0x01c20800 + 5 * 0x24;
@@ -81,7 +81,15 @@ struct Platform {
                 constexpr uint32_t mmc0 = 1u << 8;
                 update(kCcu + 0x2c0, mmc0, 0);
                 update(kCcu + 0x060, 0, mmc0);
-                update(kCcu + 0x088, ~0u, 1u << 31); // OSC24M, /1
+                // A64 MMC clocks have a fixed /2 after the mux and divider.
+                // Use PLL_PERIPH0_2X / 12 only if firmware left it locked at
+                // 1.2 GHz. Never retune a shared PLL. OSC24M / 2 is safe too.
+                const uint32_t pll = *reinterpret_cast<volatile uint32_t*>(kCcu + 0x028);
+                const uint32_t n = ((pll >> 8) & 31u) + 1, k = ((pll >> 4) & 3u) + 1;
+                constexpr uint32_t enabled = 1u << 31, locked = 1u << 28;
+                const bool fast = (pll & (enabled | locked)) == (enabled | locked) && n * k == 50;
+                update(kCcu + 0x088, ~0u, enabled | (fast ? (1u << 24) | 11u : 0u));
+                dev.clock_khz = fast ? 50000 : 12000;
                 asm volatile("dsb sy" ::: "memory");
                 update(kCcu + 0x2c0, 0, mmc0);
             }

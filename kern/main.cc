@@ -7055,7 +7055,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const int32_t rc = dev_map_alloc(t, dev.phys - offset, bytes, hal::kMapDevice, &va);
         if (rc != abi::kErrOk) return rc;
         abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = dev.size, .irq = dev.irq,
-                                 .kind = dev.kind, .mac = {}, .reserved = {}};
+                                 .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u};
         for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
         return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
     }

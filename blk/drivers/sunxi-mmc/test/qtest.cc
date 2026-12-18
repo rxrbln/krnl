@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../host.h"
+#include "../speed.h"
+#include "speed.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -49,12 +51,16 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     const uint64_t blocks = strtoull(argv[1], nullptr, 10);
     blk::sunxi::Host<Bus> host;
+    host.module_hz = 50000000;
     if (!host.init()) {
         fprintf(stderr, "CMD%u failed, IRQ %08x, response %08x\n", host.last_cmd, host.status, host.io.read(blk::sunxi::kResp0));
         return blocks ? 1 : 0;
     }
     fprintf(stderr, "%llu sectors, block addressing %u\n", static_cast<unsigned long long>(host.blocks), host.block_addressed);
     assert(blocks && host.blocks == blocks);
+    blk::sunxi::Speed mode;
+    assert(blk::sunxi::negotiate(host, mode, true) && mode.width == 4 && mode.high_speed);
+    assert(!(host.io.read(blk::sunxi::kClock) & 255u));
     uint8_t buf[513];
     for (unsigned len : {512u, 1u, 3u, 127u, 511u, 512u}) {
         memset(buf, 0xcc, sizeof(buf));
@@ -86,4 +92,5 @@ int main(int argc, char** argv) {
     host.writable = false;
     assert(!host.write(1, data, 512));
     assert(!host.read(blocks, buf, 1) && !host.read(0, buf, 513));
+    test_speed<Bus>();
 }
