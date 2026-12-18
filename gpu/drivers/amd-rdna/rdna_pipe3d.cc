@@ -1337,6 +1337,13 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (s.stencil_en && (st.ds.front.writemask || st.ds.back.writemask)) d.s_dirty = true;
     }
     if (compatible) track_draw(d.gfx, st, draw);
+    if (d.isa == Isa::kGfx103) {
+        ++d.shader_draws;
+        d.vs_dw += vs->vs.code.size();
+        d.ps_dw += pso.fs.code.size();
+        d.vs_regs += s.vs_vgprs;
+        d.ps_regs += s.ps_vgprs;
+    }
     ++d.hw_draws;
     return true;
 }

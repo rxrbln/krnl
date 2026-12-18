@@ -215,6 +215,13 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" negative_base=", d.negative_base_draws);
     hex(" rewritten_indices=", d.rewritten_indices);
     hex(" draws=", d.hw_draws);
+    if (d.isa == Isa::kGfx103) {
+        hex(" shader_draws=", d.shader_draws);
+        hex(" vs_dw=", d.vs_dw);
+        hex(" ps_dw=", d.ps_dw);
+        hex(" vs_regs=", d.vs_regs);
+        hex(" ps_regs=", d.ps_regs);
+    }
     hex(" batches=", d.gfx.draw_batches);
     hex(" batched=", d.gfx.batched_draws);
     hex(" uploads=", d.gfx.uploads);
