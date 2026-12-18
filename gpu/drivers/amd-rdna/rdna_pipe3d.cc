@@ -639,6 +639,9 @@ bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, in
         s.restart_index = n == 2 ? ib.restart_index & 0xffffu : ib.restart_index;
         return true;
     }
+    // Rewriting indices reads VRAM on the CPU, including any queued uploads.
+    if (f.d.gfx.overlaps(ib.mem.vram + first, uint64_t{draw.count} * n) &&
+        !gfx_ring_wait_idle(f.d, f.d.gfx)) return false;
     // Rewrite: apply a negative base vertex, widen 8-bit indices.
     const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(host_address(f.d, ib.mem.vram))) + first;
     const uint32_t restart = ib.restart_index;
@@ -840,7 +843,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (pl.sw_geom) {
         // Run VS -> (TCS -> tess -> TES) -> (GS) on CPU into clip-space spans, then rasterize + shade on GPU.
         if (d.z_dirty || d.s_dirty) (void)depth_resolve(d);
-        if (d.gfx.wptr != d.gfx.done_wptr && !gfx_ring_wait_idle(d, d.gfx)) return false;
+        if (!gfx_ring_wait_idle(d, d.gfx)) return false;
         d.invalidate();
         auto* ps = const_cast<PsVariant*>(pl.ps);
         const auto& pso = ps->ps;
@@ -2185,12 +2188,30 @@ void attach_pipe3d(Device& d) {
             if (dst > self->vram_bytes || bytes > self->vram_bytes - dst) return false;
             if (!dev.gfx.ready) return false;
             ++dev.gfx.uploads;
+            const uintptr_t addr = host_address(dev, dst);
+            if (depth_overlaps(dev, addr, bytes) && !depth_resolve(dev)) return false;
             if (dev.gfx.overlaps(dst, bytes)) {
+                if (bytes && !((dst | bytes) & 3))
+                    return gfx_ring_write(dev, dev.gfx, dst, data, bytes);
+                // DMA_DATA accepts byte lengths, including odd index tails.
+                // Keep its source in the same fenced arena as draw descriptors.
+                Frame frame{dev, (depth_reserve(dev) + 65535u) & ~65535u};
+                uint64_t src;
+                if (bytes && bytes <= 65536) {
+                    if (auto* stage = frame.alloc(bytes, src, 16)) {
+                        __builtin_memcpy(stage, data, bytes);
+                        const uint64_t mc = vram_mc(dev, dst);
+                        const uint32_t cmd[] = {pm4_type3(kPm4DmaData, 6), 1u << 31,
+                            static_cast<uint32_t>(src), static_cast<uint32_t>(src >> 32),
+                            static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), bytes};
+                        if (!gfx_ring_submit_async(dev, dev.gfx, cmd, 7, false)) return false;
+                        ++dev.gfx.queued_writes;
+                        return true;
+                    }
+                }
                 ++dev.gfx.upload_waits;
                 if (!gfx_ring_wait_idle(dev, dev.gfx)) return false;
             }
-            const uintptr_t addr = host_address(dev, dst);
-            if (depth_overlaps(dev, addr, bytes) && !depth_resolve(dev)) return false;
             __builtin_memcpy(reinterpret_cast<void*>(addr), data, bytes);
             return true;
         };
@@ -2213,11 +2234,13 @@ void attach_pipe3d(Device& d) {
     b.hw_wait_idle = [](FbDev* self) {
         auto& dev = *reinterpret_cast<Device*>(self);
         if (dev.gfx.ready) (void)gfx_ring_wait_idle(dev, dev.gfx);
+        if (dev.z_dirty) ++dev.z_idle;
         (void)depth_resolve(dev);
     };
     b.pipe_resolve_host = [](FbDev* self, uintptr_t ptr, uint64_t size) {
         auto& dev = *reinterpret_cast<Device*>(self);
         const uintptr_t addr = ptr < self->vram_bytes ? static_cast<uintptr_t>(host_address(dev, ptr)) : ptr;
+        if (dev.z_dirty && depth_overlaps(dev, addr, size)) ++dev.z_host;
         return depth_resolve_host(dev, addr, size);
     };
     b.pipe_cpu_wrote = [](FbDev* self, uint64_t off, uint64_t size) {

@@ -776,7 +776,8 @@ int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw,
         }
         st.zs = {};
         if (pc.zs_h != kPipeNone && !surface(dev, file, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs, PipeFmt::kNone,
-                                              !hw_mode(dev) && dev->pipe_raster && dev->pipe_raster_clear))
+                                              hw_mode(dev) ? dev->pipe_resolve_host != nullptr :
+                                              dev->pipe_raster && dev->pipe_raster_clear))
             return abi::kErrInval;
         st.stencil = {};
         if (pc.stencil_h != kPipeNone) {
@@ -1649,9 +1650,10 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, const pipe::Clear& c) {
         if (result == fb::FbDev::RasterResult::kSubmitted) return 0;
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpClear), abi::kErrInval;
     }
+    // Let a native full clear replace resident depth tiles without a writeback.
+    if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
     if (dev->pipe_resolve_host && st.zs.valid() &&
         !dev->pipe_resolve_host(dev, st.zs.mem.vram, st.zs.mem.size)) return abi::kErrInval;
-    if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
     if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
         return hw_mode(dev) ? refused(dev, kOpClear, dev->pipe_clear) : abi::kErrNotImpl;
     if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");

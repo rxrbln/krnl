@@ -9,11 +9,11 @@
 
 namespace fb::rdna {
 namespace {
-alignas(4096) uint32_t vram[32768];
+alignas(4096) uint32_t vram[327680];
 uint32_t mmio[0x10000], commands[kGfxMaxDwords];
 uint64_t consumed, bells[256];
 uint32_t count, waits;
-bool stalled;
+bool stalled, writing;
 
 // Per generation: CP register map, RB0_CNTL and the reference FNV-1a over
 // the clear-state preamble built from AMD's clearstate_gfx10/11.h extents.
@@ -30,14 +30,15 @@ const Gen* gen;
 void consume(const Device& d) {
     auto addr = [&](uint32_t reg) { return d.read(reg) | (uint64_t{d.read(reg + 1)} << 32); };
     const bool gfx11 = gen->isa == Isa::kGfx11;
+    const uint32_t bytes = gfx11 ? 65536 : 1048576;
     const uint64_t end = gfx11 ? abi::le64_to_cpu(bells[0x8b]) : addr(0x3054);
-    assert(end > consumed && end - consumed < 16384 && !(end & 255));
+    assert(end > consumed && end - consumed < bytes / 4 && !(end & 255));
     const uint64_t ring = (d.read(gen->base) | (uint64_t{d.read(gen->base_hi)} << 32)) << 8;
-    assert(ring == d.mc + sizeof(vram) - 73728);
+    assert(ring == d.mc + sizeof(vram) - bytes - 8192);
     const Regs& r = gen->regs;
     assert(d.read(gen->cntl) == gen->control && d.read(gen->active) == 1 && !(d.read(r.me_cntl) & r.me_halt));
-    assert(addr(gen->report) == ring + 65536 && addr(0x30eb) == ring + 65664);
-    assert(addr(r.csib) == ring + 69632 && d.read(r.csib + 2) == gen->words);
+    assert(addr(gen->report) == ring + bytes && addr(0x30eb) == ring + bytes + 128);
+    assert(addr(r.csib) == ring + bytes + 4096 && d.read(r.csib + 2) == gen->words);
     assert(!d.read(0x3051) && d.read(0x30ae) == 7 && d.read(0x304b) == 1);
     if (gfx11) {
         // Doorbell at GFX_RING0, the MQD image mirrors the HQD registers.
@@ -52,14 +53,14 @@ void consume(const Device& d) {
     auto* p = vram + (ring - d.mc) / 4;
     auto take = [&] {
         assert(consumed < end);
-        return abi::le32_to_cpu(p[consumed++ & 16383]);
+        return abi::le32_to_cpu(p[consumed++ & (bytes / 4 - 1)]);
     };
     if (!consumed) {
         // Clear-state register extents and PM4 preamble, zero tile steering.
         uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < gen->words; ++i) {
             const auto word = take();
-            assert(word == abi::le32_to_cpu(p[69632 / 4 + i]));
+            assert(word == abi::le32_to_cpu(p[(bytes + 4096) / 4 + i]));
             hash = (hash ^ word) * 16777619u;
         }
         assert(hash == gen->hash);
@@ -69,7 +70,7 @@ void consume(const Device& d) {
         consumed += 6;
         assert(take() == 0xc3b1);
         assert(take() == 0xc0004200 && take() == 0);
-        assert(take() == 0xc0001200 && take() == 0);
+        if (!writing) assert(take() == 0xc0001200 && take() == 0);
         for (uint32_t i = 0; i < count; ++i) assert(take() == commands[i]);
     }
     if (consumed + 8 != end) {
@@ -81,10 +82,10 @@ void consume(const Device& d) {
     assert(take() == 0x0670f514 && take() == (1u << 29));
     uint64_t fence = take();
     fence |= uint64_t{take()} << 32;
-    assert(fence == ring + 65792);
+    assert(fence == ring + bytes + 256);
     assert(take() == static_cast<uint32_t>(end) && take() == 0 && take() == 0 && consumed == end);
     vram[(fence - d.mc) / 4] = abi::cpu_to_le32(static_cast<uint32_t>(end));
-    d.write(gen->rptr, static_cast<uint32_t>(end) & 16383);
+    d.write(gen->rptr, static_cast<uint32_t>(end) & (bytes / 4 - 1));
 }
 
 void test(const Gen& g) {
@@ -133,6 +134,24 @@ void test(const Gen& g) {
         assert(gfx_ring_submit(d, r, commands, count) && r.wptr == consumed);
     }
     if (g.isa == Isa::kGfx103) {
+        d.base.pixels = vram + 256;
+        d.base.vram_bytes = 4096;
+        const uint8_t data[] = {1, 2, 3, 4, 5, 6, 7, 8};
+        assert(!gfx_ring_write(d, r, 4092, data, 8));
+        assert(!gfx_ring_write(d, r, 1, data, 8));
+        assert(!gfx_ring_write(d, r, 0, data, 3));
+        writing = true;
+        count = 6;
+        commands[0] = 0xc0043700;
+        commands[1] = 0x100500;
+        commands[2] = 1024 + 4096 - 8;
+        commands[3] = 0x1234;
+        commands[4] = 0x04030201;
+        commands[5] = 0x08070605;
+        assert(gfx_ring_write(d, r, 4088, data, 8) && r.overlaps(4095, 1));
+        assert(!r.overlaps(0, 4088) && r.queued_writes == 1);
+        assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4095, 1));
+        writing = false;
         DrawBatch batch{100, 200, 256, 64, 64, 1};
         count = 6;
         commands[0] = commands[4] = 0xc0001000;
@@ -195,7 +214,7 @@ bool Device::wait(uint32_t reg, uint32_t mask, uint32_t value, uint32_t timeout)
 
 int main() {
     using namespace fb::rdna;
-    test({Isa::kGfx103, gc103_regs(), 0xb0d, 949, 0xa01d4f52, true, 0x3040, 0x30b1, 0x3041, 0x31a0, 0x3043, 0x21c0});
+    test({Isa::kGfx103, gc103_regs(), 0xf11, 949, 0xa01d4f52, true, 0x3040, 0x30b1, 0x3041, 0x31a0, 0x3043, 0x21c0});
     test({Isa::kGfx11, gc11_regs(0x1260, 0xa000, 0x14, 0xd20, 0x10400, 0x16000), 0x20000b0d, 960, 0x914d9892,
           false, 0x30e6, 0x30e7, 0x30ef, 0x30e0, 0x30e9, 0x30e8});
     std::puts("RDNA graphics ring tests passed");

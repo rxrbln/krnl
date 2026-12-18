@@ -23,9 +23,13 @@ constexpr uint32_t kBellLower = 0x1dfa, kBellUpper = 0x1dfb;
 // PFP fetches nothing from an RB0 set up without an MQD (Navi 33).
 constexpr uint32_t kGfxBell = 0x8bu * 8u;
 constexpr uint32_t kGfxBellControl = kGfxBell | (1u << 30);
-constexpr uint32_t kRingDw = 1u << 14, kMask = kRingDw - 1;
-constexpr uint32_t kRptrMem = kRingDw * 4, kWptrMem = kRptrMem + 128, kFence = kWptrMem + 128;
+// Inline uploads share the RDNA 2 ring with draw packets. Reserve enough
+// space for a frame's streaming traffic and keep the GFX11 layout intact.
+constexpr uint32_t ring_order(Isa isa) { return isa == Isa::kGfx103 ? 17u : 13u; }
+constexpr uint32_t ring_dw(Isa isa) { return 2u << ring_order(isa); }
+constexpr uint32_t kRptrMem = ring_dw(Isa::kGfx11) * 4, kWptrMem = kRptrMem + 128;
 constexpr uint32_t kMqd = kRptrMem + 2048, kClear = kRptrMem + 4096, kBytes = kClear + 4096;
+constexpr uint32_t fence_offset(Isa isa) { return ring_dw(isa) * 4 + 256; }
 // GFX11 gfx HQD (gc_11_0_0_offset.h), imaged from dword 128 of the
 // v11_gfx_mqd at CP_GFX_MQD_BASE_ADDR, as KIQ MAP_QUEUES loads it.
 constexpr uint32_t kMqdBase = 0x1e7e, kHqdActive = 0x1e80, kHqdVmid = 0x1e81, kHqdPriority = 0x1e84;
@@ -39,7 +43,7 @@ constexpr QueueRegs queue_regs(Isa isa) {
                               : QueueRegs{kActive, kBase, kBaseHi, kReport, kRptr};
 }
 constexpr uint32_t kAlignDw = 256;
-static_assert(kGfxMaxDwords + kAlignDw + 24 < kRingDw);
+static_assert(kGfxMaxDwords + kAlignDw + 32 < ring_dw(Isa::kGfx11));
 
 // GFX10 context register map as described by AMD's clearstate_gfx10.h.
 // The CP captures the power-on context in its preamble and restores it on
@@ -89,7 +93,8 @@ uint32_t initial_context(Isa isa, uint32_t n) {
 struct Stream {
     volatile uint32_t* mem;
     uint64_t pos;
-    void operator()(uint32_t word) { mem[pos++ & kMask] = abi::cpu_to_le32(word); }
+    uint32_t mask;
+    void operator()(uint32_t word) { mem[pos++ & mask] = abi::cpu_to_le32(word); }
 };
 
 // One copy for the RLC clear-state IB, the same sequence for the CP.
@@ -151,7 +156,7 @@ void halt(Device& d, GfxRing& r, bool completed) {
 }
 
 uint32_t emit_fence_async(Device& d, GfxRing& r, Stream& s) {
-    const uint64_t addr = d.mc + r.offset + kFence;
+    const uint64_t addr = d.mc + r.offset + fence_offset(d.isa);
     // Put padding before the fence. A zero-length TYPE3 NOP is special on
     // GFX10, so use a full extra alignment unit for one dword of padding.
     uint32_t pad = static_cast<uint32_t>(0 - s.pos - 8) & (kAlignDw - 1);
@@ -170,7 +175,7 @@ uint32_t emit_fence_async(Device& d, GfxRing& r, Stream& s) {
     r.wptr = s.pos;
     r.fence_seq = seq;
     const uintptr_t base = d.vram + r.offset;
-    *reinterpret_cast<volatile uint64_t*>(base + kWptrMem) = abi::cpu_to_le64(r.wptr);
+    *reinterpret_cast<volatile uint64_t*>(base + ring_dw(d.isa) * 4 + 128) = abi::cpu_to_le64(r.wptr);
     d.flush();
     if (d.isa == Isa::kGfx11) *reinterpret_cast<volatile uint64_t*>(d.doorbell + kGfxBell) = abi::cpu_to_le64(r.wptr);
     else set_pair(d, d.regs.cp(kWptr), r.wptr);
@@ -178,7 +183,7 @@ uint32_t emit_fence_async(Device& d, GfxRing& r, Stream& s) {
 }
 
 bool wait_seq(Device& d, GfxRing& r, uint32_t seq) {
-    const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + kFence);
+    const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + fence_offset(d.isa));
     for (unsigned i = 0; i < 100000; ++i) {
         d.invalidate();
         const uint32_t cur = abi::le32_to_cpu(*fence);
@@ -236,13 +241,15 @@ void map_gfx11(Device& d, uint32_t offset, uint32_t control) {
 } // namespace
 
 bool gfx_ring_init(Device& d, GfxRing& r) {
+    const uint32_t mask = ring_dw(d.isa) - 1, report = ring_dw(d.isa) * 4;
+    const uint32_t poll = report + 128, clear = report + 4096, bytes = clear + 4096;
     if (r.offset || !d.mmio || !d.vram || sizeof(uintptr_t) < 8 ||
         (d.isa != Isa::kGfx103 && d.isa != Isa::kGfx11) ||
         (d.isa == Isa::kGfx11 && (!d.doorbell || d.doorbell_bytes < kGfxBell + 8)) ||
-        (d.mc & 4095u) || d.bytes < kBytes || d.mc > (1ull << 48) - d.bytes) return false;
+        (d.mc & 4095u) || d.bytes < bytes || d.mc > (1ull << 48) - d.bytes) return false;
     const uint32_t saved = d.read(d.regs.grbm_gfx_cntl), me = d.read(d.regs.me_cntl);
     if (saved == ~0u || me == ~0u || (me & d.regs.me_halt) != d.regs.me_halt || d.read(d.regs.cp_stat)) return false;
-    const uint32_t offset = (d.bytes - kBytes) & ~4095u;
+    const uint32_t offset = (d.bytes - bytes) & ~4095u;
     if (!offset || offset < d.floor) return false;
     const uint64_t mc = d.mc + offset;
     d.write(d.regs.grbm_gfx_cntl, 0);
@@ -255,22 +262,22 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
         return false;
     }
     if ((rd(d, q.active) & 1) || d.read(d.regs.csib + 2)) {
-        const bool ours = old == (mc >> 8) && pair(d, d.regs.cp(q.report)) == mc + kRptrMem &&
-                          pair(d, d.regs.cp(kPoll)) == mc + kWptrMem && (rd(d, kDoorbell) & ~(1u << 31)) == (d.isa == Isa::kGfx11 ? kGfxBellControl : 0) &&
-                          (!d.read(d.regs.csib + 2) || pair(d, d.regs.csib) == mc + kClear);
+        const bool ours = old == (mc >> 8) && pair(d, d.regs.cp(q.report)) == mc + report &&
+                          pair(d, d.regs.cp(kPoll)) == mc + poll && (rd(d, kDoorbell) & ~(1u << 31)) == (d.isa == Isa::kGfx11 ? kGfxBellControl : 0) &&
+                          (!d.read(d.regs.csib + 2) || pair(d, d.regs.csib) == mc + clear);
         const uint32_t wptr = d.isa == Isa::kGfx11 ? rd(d, kHqdWptr) : rd(d, kWptr);
-        if (!ours || ((rd(d, q.rptr) ^ wptr) & kMask)) {
+        if (!ours || ((rd(d, q.rptr) ^ wptr) & mask)) {
             d.write(d.regs.grbm_gfx_cntl, saved);
             return false;
         }
         d.invalidate();
         auto* prior = reinterpret_cast<const volatile uint32_t*>(d.vram + offset);
-        if (prior[kFence / 4] != prior[kWptrMem / 4]) {
+        if (prior[fence_offset(d.isa) / 4] != prior[poll / 4]) {
             d.write(d.regs.grbm_gfx_cntl, saved);
             return false;
         }
     }
-    r.offset = d.alloc(kBytes, 4096);
+    r.offset = d.alloc(bytes, 4096);
     if (!r.offset) {
         d.write(d.regs.grbm_gfx_cntl, saved);
         return false;
@@ -278,18 +285,18 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
     wr(d, q.active, 0);
     d.write(d.regs.csib + 2, 0);
     auto* cpu = reinterpret_cast<volatile uint32_t*>(d.vram + r.offset);
-    for (uint32_t i = 0; i < kBytes / 4; ++i) cpu[i] = 0;
-    Stream csib{cpu + kClear / 4, 0};
+    for (uint32_t i = 0; i < bytes / 4; ++i) cpu[i] = 0;
+    Stream csib{cpu + clear / 4, 0, mask};
     clear_preamble(d.isa, csib);
     d.flush();
-    d.write(d.regs.csib + 1, static_cast<uint32_t>((mc + kClear) >> 32));
-    d.write(d.regs.csib, static_cast<uint32_t>(mc + kClear));
+    d.write(d.regs.csib + 1, static_cast<uint32_t>((mc + clear) >> 32));
+    d.write(d.regs.csib, static_cast<uint32_t>(mc + clear));
     d.write(d.regs.csib + 2, static_cast<uint32_t>(csib.pos));
     wr(d, kDelay, 0);
     wr(d, kVmid, 0);
     wr(d, kDoorbell, 0);
     // log2(ring bytes / 8), 1/4-ring report, GFX11 kernel queue
-    const uint32_t control = 13u | (11u << 8) | (d.isa == Isa::kGfx11 ? 1u << 29 : 0);
+    const uint32_t control = ring_order(d.isa) | ((ring_order(d.isa) - 2) << 8) | (d.isa == Isa::kGfx11 ? 1u << 29 : 0);
     if (d.isa == Isa::kGfx11) {
         // amdgpu's default GFX11 order: unhalt the RS64 PFP and ME, then map
         // the queue from its MQD. CP_STAT settles once both are idle.
@@ -308,8 +315,8 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
         wr(d, kControl, control | (1u << 27) | (1u << 31)); // NO_UPDATE and RPTR_WR_ENA
         wr(d, kRptrWr, 0);
         set_pair(d, d.regs.cp(kWptr), 0);
-        set_pair(d, d.regs.cp(kReport), mc + kRptrMem);
-        set_pair(d, d.regs.cp(kPoll), mc + kWptrMem);
+        set_pair(d, d.regs.cp(kReport), mc + report);
+        set_pair(d, d.regs.cp(kPoll), mc + poll);
         d.delay(1000);
         wr(d, kControl, control);
         wr(d, kBase, static_cast<uint32_t>(mc >> 8));
@@ -320,7 +327,7 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
         d.write(d.regs.grbm_gfx_cntl, saved);
         d.write(d.regs.me_cntl, me & ~d.regs.me_halt);
     }
-    Stream s{cpu, 0};
+    Stream s{cpu, 0, mask};
     clear_preamble(d.isa, s);
     if (d.isa != Isa::kGfx11) {
         s(pm4_type3(kPm4SetBase, 3)); s(3); s(0x8000); s(0x8000); // CE partition, no CE on GFX11
@@ -332,7 +339,7 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
 bool gfx_ring_fence_passed(const Device& d, const GfxRing& r, uint32_t seq) {
     if (!r.ready) return true;
     d.invalidate();
-    const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + kFence);
+    const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + fence_offset(d.isa));
     if (static_cast<int32_t>(abi::le32_to_cpu(*fence) - seq) >= 0) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         return true;
@@ -367,7 +374,7 @@ bool GfxRing::overlaps(uint64_t start, uint64_t size) const {
 
 void gfx_ring_flush(Device& d, GfxRing& r) {
     if (!r.pending_end) return;
-    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end};
+    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end, ring_dw(d.isa) - 1};
     r.pending_end = 0;
     ++r.draw_batches;
     emit_fence_async(d, r, s);
@@ -382,20 +389,31 @@ bool gfx_ring_wait_idle(Device& d, GfxRing& r) {
     return true;
 }
 
-bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
-                           const DrawBatch* batch) {
-    if (!r.ready || !pm4 || !count || count > kGfxMaxDwords) return false;
+static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
+                   const DrawBatch* batch, const uint8_t* data, uint64_t off) {
+    if (!r.ready || (!pm4 && !data) || !count || count > kGfxMaxDwords) return false;
     // Keep the unpublished tail in the ring. Reserve the final RELEASE_MEM,
     // including the extra alignment unit needed for a one-word NOP.
     const uint32_t need = count + kAlignDw + 32u;
-    if (r.pending_end && (!batch || *batch != r.batch || r.pending_end - r.done_wptr + need > kRingDw))
+    if (r.pending_end && (!batch || *batch != r.batch || r.pending_end - r.done_wptr + need > ring_dw(d.isa)))
         gfx_ring_flush(d, r);
-    if (r.wptr - r.done_wptr + need > kRingDw && !gfx_ring_wait_idle(d, r)) return false;
-    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end ? r.pending_end : r.wptr};
+    if (r.wptr - r.done_wptr + need > ring_dw(d.isa)) {
+        // Reclaim only completed submissions. The fence stores the low
+        // 32 bits of the write pointer and at most one ring is outstanding.
+        d.invalidate();
+        const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + fence_offset(d.isa));
+        const uint32_t advance = abi::le32_to_cpu(*fence) - static_cast<uint32_t>(r.done_wptr);
+        if (advance <= r.wptr - r.done_wptr) r.done_wptr += advance;
+        if (r.wptr == r.done_wptr || r.wptr - r.done_wptr + need > ring_dw(d.isa)) {
+            if (r.wptr != r.done_wptr) ++r.ring_drains;
+            if (!gfx_ring_wait_idle(d, r)) return false;
+        }
+    }
+    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end ? r.pending_end : r.wptr, ring_dw(d.isa) - 1};
     if (!r.pending_end) {
         // Wait for the previous submission's EOP CB/DB flush before starting the next one.
         if (r.wptr != r.done_wptr) {
-            const uint64_t fence = d.mc + r.offset + kFence;
+            const uint64_t fence = d.mc + r.offset + fence_offset(d.isa);
             s(pm4_type3(0x3c, 6)); // WAIT_REG_MEM: ME, memory, EQUAL
             s(3u | (1u << 4));
             s(static_cast<uint32_t>(fence));
@@ -410,15 +428,47 @@ bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t 
         s(pm4_type3(0x42, 1)); s(0); // PFP_SYNC_ME
     }
     if (clear_state) { s(pm4_type3(0x12, 1)); s(0); } // CLEAR_STATE
-    for (uint32_t i = 0; i < count; ++i) s(pm4[i]);
+    if (data) {
+        // WRITE_DATA through the ME after the prior draw fence. Confirm the
+        // memory write before the release consumed by the next draw.
+        const uint64_t mc = d.mc + (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram) + off;
+        s(pm4_type3(0x37, count - 1));
+        s((5u << 8) | (1u << 20)); // memory, WR_CONFIRM
+        s(static_cast<uint32_t>(mc)); s(static_cast<uint32_t>(mc >> 32));
+        for (uint32_t i = 0; i < count - 4; ++i) s(abi::rd_le32(data + 4 * i));
+        r.track(off, 4 * (count - 4));
+    } else {
+        for (uint32_t i = 0; i < count; ++i) s(pm4[i]);
+    }
     if (batch) {
         r.batch = *batch;
         r.pending_end = s.pos;
         ++r.batched_draws;
     } else {
-        r.untracked = true;
+        if (!data) r.untracked = true;
         emit_fence_async(d, r, s);
     }
+    return true;
+}
+
+bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
+                           const DrawBatch* batch) {
+    return submit(d, r, pm4, count, clear_state, batch, nullptr, 0);
+}
+
+bool gfx_ring_write(Device& d, GfxRing& r, uint64_t off, const void* src, uint32_t bytes) {
+    if (!src || !bytes || ((off | bytes) & 3) || off > d.base.vram_bytes || bytes > d.base.vram_bytes - off)
+        return false;
+    auto* data = static_cast<const uint8_t*>(src);
+    while (bytes) {
+        const uint32_t limit = (kGfxMaxDwords - 4) * 4;
+        const uint32_t n = bytes < limit ? bytes : limit;
+        if (!submit(d, r, nullptr, 4 + n / 4, false, nullptr, data, off)) return false;
+        off += n;
+        data += n;
+        bytes -= n;
+    }
+    ++r.queued_writes;
     return true;
 }
 

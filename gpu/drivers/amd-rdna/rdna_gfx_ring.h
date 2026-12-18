@@ -19,7 +19,7 @@ struct GfxRing {
     // unpublished tail. Untracked packets or a full table force a wait.
     struct Range { uint64_t begin, end; };
     Range busy[128];
-    uint32_t busy_count = 0, uploads = 0, upload_waits = 0;
+    uint32_t busy_count = 0, uploads = 0, upload_waits = 0, queued_writes = 0, ring_drains = 0;
     bool untracked = false;
     void track(uint64_t start, uint64_t size);
     bool overlaps(uint64_t start, uint64_t size) const;
@@ -42,6 +42,7 @@ bool gfx_ring_submit(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t c
 // All other submissions publish immediately, including any pending draws.
 bool gfx_ring_submit_async(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t count, bool clear_state = true,
                            const DrawBatch* batch = nullptr);
+bool gfx_ring_write(Device& dev, GfxRing& ring, uint64_t off, const void* data, uint32_t bytes);
 void gfx_ring_flush(Device& dev, GfxRing& ring);
 bool gfx_ring_fence_passed(const Device& dev, const GfxRing& ring, uint32_t seq);
 bool gfx_ring_wait(Device& dev, GfxRing& ring, uint32_t seq);
