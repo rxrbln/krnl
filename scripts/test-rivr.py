@@ -115,7 +115,7 @@ def test_guest(command):
         def check_df(args, path, header):
             body = check("/ext2/bin/df" + args, header)
             name = re.escape(path)
-            row = re.search(rb"\n" + name + rb" +(\d+) +(\d+) +(\d+) +\d+% " + name + rb"\n", body)
+            row = re.search(rb"\n[^\s]+ +(\d+) +(\d+) +(\d+) +\d+% " + name + rb"\n", body)
             if not row:
                 raise RuntimeError(f"missing df row for {path!r}: {body!r}")
             total, used, available = map(int, row.groups())
@@ -146,6 +146,9 @@ def test_guest(command):
             if any(len(row) > 79 for row in listing.splitlines()):
                 raise RuntimeError(f"ls exceeded the console width: {listing!r}")
             count = len(listing.partition(b"[sh] ")[2].split())
+            check("ls -l /dev", rb"(?m)^-rw-r--r-- .* null$", rb"(?m)^drwxr-xr-x .* pts$")
+            check("ls -l /", rb"(?m)^drwxr-xr-x .* dev$", rb"(?m)^drwxr-xr-x .* ext2$")
+            check("ls -l /proc/0", rb"(?m)^-rw-r--r-- .* status$")
             check("ls -lh /ext2/bin/time", rb"-rwxr-xr-x .*\d+K .* /ext2/bin/time\n")
             check("ls /ext2/bin | wc -l", rb"(?m)^ *%d$" % count, codes=(0, 0))
             check("true && ls /ext2/missing || echo failed", b"ENOENT", rb"\[sh\] failed\n", codes=())
@@ -203,14 +206,18 @@ def test_guest(command):
                   b"64607 bytes copied")
             check("cksum /ext2/tmp/seq", b"3750822068 64607 ")
             check("rm /ext2/tmp/seq", codes=())
+            check_df("", b"/ext2", b"1K-blocks")
             check_df(" /ext2", b"/ext2", b"1K-blocks")
-            check_df(" -i /ext2/etc/hostname", b"/ext2/etc/hostname", b"Inodes")
+            check_df(" -i /ext2/etc/hostname", b"/ext2", b"Inodes")
             check("/ext2/bin/df /ext2/missing", codes=(1,))
             check("/ext2/bin/df /ext2other", codes=(1,))
             check("/ext2/bin/ping invalid", b"ping unknown host", codes=(1,))
             check("/ext2/bin/ping 10.0.2.2", b"icmp_echo_reply", codes=(0,))
             check("/ext2/bin/ps -p 0 -o comm --no-headers", rb"\ninit\n")
-            check("/ext2/bin/top -b -n 1", rb"top - up", rb"Tasks:")
+            top = check("top -b -n 2 -d .05", rb"top - up", rb"Tasks: [1-9]\d* total",
+                        rb"KiB Mem: [1-9]\d* total", rb"(?m)^ +0 +0 [RBTZ].* init$")
+            if top.count(b"Tasks: ") != 2:
+                raise RuntimeError(f"top did not refresh twice: {top!r}")
             check("diff /ext2/etc/hello.txt /ext2/etc/hostname", b"1c1", codes=(1,))
             check("diff -u /ext2/etc/hostname /ext2/etc/hello.txt | diffstat",
                   b"1 file changed", codes=(1, 0))

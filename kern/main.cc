@@ -571,6 +571,7 @@ enum class FdKind : uint8_t {
     kProcCpuidle = 40,// Virtual /proc/cpuidle (idle states of the CPUs and their use; a state can be added by writing an IdleStateSpec)
     kProcShm     = 42,// Virtual /proc/shm (shared memory objects: size, references, who created and who holds them)
     kProcVersion = 41,// Virtual /proc/version (kernel version, source revision, build time, architecture)
+    kProcTaskStats = 43, // Process and CPU accounting for top
 };
 
 #ifndef KRNL_VERSION
@@ -1414,6 +1415,9 @@ struct ServiceEndpoint {
     bool streaming;   // kServeStreaming
     bool polls;       // kServePoll
     bool files;       // kServeFiles
+    bool fs_space;    // kServeFsSpace
+    bool read_only;   // kServeReadOnly
+    abi::FsType fs_type;
     Readiness ready;  // of all files of an exact path, which share fid 0
     uint32_t remote_cpu;
     uint32_t epoch;     // another one for each server whose descriptors are not those of the server before
@@ -1818,7 +1822,7 @@ void leave_process(Task& thread) {
     (thread.thread_prev ? g_tasks[thread.thread_prev - 1u].thread_next : leader.thread_first) = thread.thread_next;
     if (thread.thread_next) g_tasks[thread.thread_next - 1u].thread_prev = thread.thread_prev;
     thread.thread_next = thread.thread_prev = 0;
-    leader.cpu_ticks += thread.cpu_ticks;
+    __atomic_fetch_add(&leader.cpu_ticks, thread.cpu_ticks, __ATOMIC_RELAXED);
     --leader.threads;
     thread.is_thread = false;
 }
@@ -3706,6 +3710,9 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.open_notify = notify;
     svc.polls = (sqe.op_flags & abi::kServePoll) != 0;
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
+    svc.fs_space = (sqe.op_flags & abi::kServeFsSpace) != 0;
+    svc.read_only = (sqe.op_flags & abi::kServeReadOnly) != 0;
+    svc.fs_type = svc.fs_space ? static_cast<abi::FsType>(sqe.aux[0]) : abi::FsType::kUnknown;
     svc.active = true;
     return static_cast<int32_t>(i);
 }
@@ -3993,6 +4000,201 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     return abi::kErrAgain;
 }
 
+int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
+int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i);
+
+int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t resolved_len, bool stat) {
+    auto found = [&](FdKind kind, uint32_t fid = 0, uint32_t service = 0) {
+        if (!stat) return alloc_fd(t, kind, service, sqe.op_flags, fid);
+        if (kind == FdKind::kBootElf) return stat_boot_module(sqe, fid);
+        return put_stat(sqe, {.inode = 0, .kind = kind == FdKind::kVfsDir ? 2u : 4u, .size = 0, .blocks = 0});
+    };
+    if (str_eq(resolved, resolved_len, "/dev/ticks")) {
+        return found(FdKind::kTicks);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/ps")) {
+        return found(FdKind::kProcPs);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/args")) {
+        return found(FdKind::kProcArgs);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/argv")) {
+        return found(FdKind::kProcArgv);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/env")) {
+        return found(FdKind::kProcEnv);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/cwd")) {
+        return found(FdKind::kProcCwd);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/meminfo")) {
+        return found(FdKind::kProcMeminfo);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/shm")) {
+        return found(FdKind::kProcShm);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/taskstats")) return found(FdKind::kProcTaskStats);
+    if (str_eq(resolved, resolved_len, "/proc/top")) {
+        return found(FdKind::kProcTop);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/mounts")) {
+        return found(FdKind::kProcMounts);
+    }
+    if (resolved_len > 6 && prefix_matches(resolved, resolved_len, "/boot", 5)) {
+        const char* mname = resolved + 6;
+        const size_t mlen = resolved_len - 6;
+        for (uint32_t i = 0; i < g_boot->module_count; ++i) {
+            if (str_eq(mname, mlen, g_boot->modules[i].name)) {
+                return found(FdKind::kBootElf, i);
+            }
+        }
+        return abi::kErrNoEnt;
+    }
+    if (str_eq(resolved, resolved_len, "/dev/bus")) {
+        return found(FdKind::kDevBus);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/time")) {
+        return found(FdKind::kDevTime);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/kcons")) {
+        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
+        if (!stat) {
+            kern::SpinLockGuard guard(g_klog_lock);
+            const int32_t cur = g_kcons_owner_id;
+            if (cur >= 0 && cur != static_cast<int32_t>(t->pid)) {
+                const Task* o = find_task_by_id(static_cast<uint32_t>(cur));
+                if (o && o->state != TaskState::kExited && o->state != TaskState::kUnused) return abi::kErrExists;
+            }
+            // Everything logged so far went to the hardware directly.
+            g_kcons_cursor = g_klog_seq;
+            __atomic_store_n(&g_kcons_pending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_kcons_owner_id, static_cast<int32_t>(t->pid), __ATOMIC_RELEASE);
+        }
+        return found(FdKind::kDevKcons);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/klog")) {
+        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
+        return found(FdKind::kDevKlog);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/rtc")) {
+        return found(FdKind::kDevRtc);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/urandom")) {
+        return found(FdKind::kDevUrandom);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/pci")) {
+        return found(FdKind::kDevPci);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/acpi")) {
+        return found(FdKind::kDevAcpi);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/dt")) {
+        return found(FdKind::kDevDt);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/isa")) {
+        return found(FdKind::kDevIsa);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/null")) {
+        return found(FdKind::kDevNull);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/zero")) {
+        return found(FdKind::kDevZero);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/limits")) {
+        return found(FdKind::kProcLimits);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/cpuidle")) {
+        return found(FdKind::kProcCpuidle);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/loadavg")) {
+        return found(FdKind::kProcLoadAvg);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/uptime")) {
+        return found(FdKind::kProcUptime);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
+        return found(FdKind::kProcCpuinfo);
+    }
+    if (str_eq(resolved, resolved_len, abi::kCpuTopoPath)) {
+        return found(FdKind::kProcCpuTopo);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/rtc")) {
+        return found(FdKind::kProcRtc);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
+        return found(FdKind::kProcCmdline);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/version")) {
+        return found(FdKind::kProcVersion);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/perf")) {
+        return found(FdKind::kProcPerf);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/power")) {
+        return found(FdKind::kDevPower);
+    }
+    // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
+    size_t dir_len = resolved_len;
+    if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
+    if (str_eq(resolved, dir_len, "/"))     return found(FdKind::kVfsDir, 7);
+    if (str_eq(resolved, dir_len, "/proc")) return found(FdKind::kVfsDir, 0);
+    if (str_eq(resolved, dir_len, "/dev"))  return found(FdKind::kVfsDir, 2);
+    if (str_eq(resolved, dir_len, "/net"))  return found(FdKind::kVfsDir, 3);
+    if (str_eq(resolved, dir_len, "/tmp"))  return found(FdKind::kVfsDir, 4);
+    if (str_eq(resolved, dir_len, "/etc"))  return found(FdKind::kVfsDir, 5);
+    if (str_eq(resolved, dir_len, "/boot")) return found(FdKind::kVfsDir, 6);
+    if (str_eq(resolved, dir_len, "/srv"))  return found(FdKind::kVfsDir, 8);
+    if (dir_len > 6 && prefix_matches(resolved, dir_len, "/proc", 5)) {
+        // Parse "/proc/<pid>" or "/proc/<pid>/status"
+        size_t p = 6;
+        uint32_t pid = 0;
+        bool any = false;
+        while (p < dir_len && resolved[p] >= '0' && resolved[p] <= '9') {
+            pid = pid * 10u + static_cast<uint32_t>(resolved[p++] - '0');
+            any = true;
+        }
+        if (any && p == dir_len) {
+            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
+            return found(FdKind::kVfsDir, 1);
+        }
+        if (any && str_eq(resolved + p, dir_len - p, "/status")) {
+            Task* target = find_task_by_id(pid);
+            if (!target) return abi::kErrNoEnt;
+            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
+                return abi::kErrPerm;
+            }
+            return found(FdKind::kProcStatus, pid, target->id_round);
+        }
+        if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
+            Task* target = find_task_by_id(pid);
+            if (!target) return abi::kErrNoEnt;
+            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
+                return abi::kErrPerm;
+            }
+            return found(FdKind::kProcFds, pid);
+        }
+    }
+    if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
+        return found(FdKind::kRemote);
+    }
+    return abi::kErrNoEnt;
+}
+
+int32_t prefix_service(const char* resolved, size_t resolved_len) {
+    int32_t best_svc = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < g_services.size(); ++i) {
+        if (g_services[i].active && g_services[i].is_prefix &&
+            g_services[i].path.size() > best_len &&
+            (prefix_matches(resolved, resolved_len, g_services[i].path.data(), g_services[i].path.size()) ||
+             str_eq(resolved, resolved_len, g_services[i].path.data()))) {
+            best_svc = static_cast<int32_t>(i);
+            best_len = g_services[i].path.size();
+        }
+    }
+    return best_svc;
+}
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
@@ -4027,192 +4229,16 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
 
     // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname).
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix &&
-            g_services[i].path.size() > best_len &&
-            (prefix_matches(resolved, resolved_len, g_services[i].path.data(), g_services[i].path.size()) ||
-             str_eq(resolved, resolved_len, g_services[i].path.data()))) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
-        }
-    }
+    const int32_t best_svc = prefix_service(resolved, resolved_len);
     if (best_svc >= 0) {
+        const size_t best_len = g_services[best_svc].path.size();
         const bool is_root = (resolved_len == best_len);
         const char* sub = is_root ? "." : (resolved + best_len + 1);
         const size_t sub_len = is_root ? 1u : (resolved_len - best_len - 1);
         return forward_open(t, static_cast<uint32_t>(best_svc), sub, sub_len, sqe, should_resched);
     }
 
-    if (str_eq(resolved, resolved_len, "/dev/ticks")) {
-        return alloc_fd(t, FdKind::kTicks, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/ps")) {
-        return alloc_fd(t, FdKind::kProcPs, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/args")) {
-        return alloc_fd(t, FdKind::kProcArgs, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/argv")) {
-        return alloc_fd(t, FdKind::kProcArgv, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/env")) {
-        return alloc_fd(t, FdKind::kProcEnv, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cwd")) {
-        return alloc_fd(t, FdKind::kProcCwd, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/meminfo")) {
-        return alloc_fd(t, FdKind::kProcMeminfo, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/shm")) {
-        return alloc_fd(t, FdKind::kProcShm, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/top")) {
-        return alloc_fd(t, FdKind::kProcTop, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/mounts")) {
-        return alloc_fd(t, FdKind::kProcMounts, 0, sqe.op_flags);
-    }
-    if (resolved_len > 6 && prefix_matches(resolved, resolved_len, "/boot", 5)) {
-        const char* mname = resolved + 6;
-        const size_t mlen = resolved_len - 6;
-        for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-            if (str_eq(mname, mlen, g_boot->modules[i].name)) {
-                return alloc_fd(t, FdKind::kBootElf, 0, sqe.op_flags, i);
-            }
-        }
-        return abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/bus")) {
-        return alloc_fd(t, FdKind::kDevBus, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/time")) {
-        return alloc_fd(t, FdKind::kDevTime, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/kcons")) {
-        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
-        {
-            kern::SpinLockGuard guard(g_klog_lock);
-            const int32_t cur = g_kcons_owner_id;
-            if (cur >= 0 && cur != static_cast<int32_t>(t->pid)) {
-                const Task* o = find_task_by_id(static_cast<uint32_t>(cur));
-                if (o && o->state != TaskState::kExited && o->state != TaskState::kUnused) return abi::kErrExists;
-            }
-            // Everything logged so far went to the hardware directly.
-            g_kcons_cursor = g_klog_seq;
-            __atomic_store_n(&g_kcons_pending, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_kcons_owner_id, static_cast<int32_t>(t->pid), __ATOMIC_RELEASE);
-        }
-        return alloc_fd(t, FdKind::kDevKcons, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/klog")) {
-        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
-        return alloc_fd(t, FdKind::kDevKlog, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/rtc")) {
-        return alloc_fd(t, FdKind::kDevRtc, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/urandom")) {
-        return alloc_fd(t, FdKind::kDevUrandom, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/pci")) {
-        return alloc_fd(t, FdKind::kDevPci, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/acpi")) {
-        return alloc_fd(t, FdKind::kDevAcpi, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/dt")) {
-        return alloc_fd(t, FdKind::kDevDt, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/isa")) {
-        return alloc_fd(t, FdKind::kDevIsa, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/null")) {
-        return alloc_fd(t, FdKind::kDevNull, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/zero")) {
-        return alloc_fd(t, FdKind::kDevZero, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/limits")) {
-        return alloc_fd(t, FdKind::kProcLimits, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cpuidle")) {
-        return alloc_fd(t, FdKind::kProcCpuidle, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/loadavg")) {
-        return alloc_fd(t, FdKind::kProcLoadAvg, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/uptime")) {
-        return alloc_fd(t, FdKind::kProcUptime, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
-        return alloc_fd(t, FdKind::kProcCpuinfo, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, abi::kCpuTopoPath)) {
-        return alloc_fd(t, FdKind::kProcCpuTopo, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/rtc")) {
-        return alloc_fd(t, FdKind::kProcRtc, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
-        return alloc_fd(t, FdKind::kProcCmdline, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/version")) {
-        return alloc_fd(t, FdKind::kProcVersion, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/perf")) {
-        return alloc_fd(t, FdKind::kProcPerf, 0, sqe.op_flags);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/power")) {
-        return alloc_fd(t, FdKind::kDevPower, 0, sqe.op_flags);
-    }
-    // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
-    size_t dir_len = resolved_len;
-    if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
-    if (str_eq(resolved, dir_len, "/"))     return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 7);
-    if (str_eq(resolved, dir_len, "/proc")) return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 0);
-    if (str_eq(resolved, dir_len, "/dev"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 2);
-    if (str_eq(resolved, dir_len, "/net"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 3);
-    if (str_eq(resolved, dir_len, "/tmp"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 4);
-    if (str_eq(resolved, dir_len, "/etc"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 5);
-    if (str_eq(resolved, dir_len, "/boot")) return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 6);
-    if (str_eq(resolved, dir_len, "/srv"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 8);
-    if (dir_len > 6 && prefix_matches(resolved, dir_len, "/proc", 5)) {
-        // Parse "/proc/<pid>" or "/proc/<pid>/status"
-        size_t p = 6;
-        uint32_t pid = 0;
-        bool any = false;
-        while (p < dir_len && resolved[p] >= '0' && resolved[p] <= '9') {
-            pid = pid * 10u + static_cast<uint32_t>(resolved[p++] - '0');
-            any = true;
-        }
-        if (any && p == dir_len) {
-            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
-            return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 1);
-        }
-        if (any && str_eq(resolved + p, dir_len - p, "/status")) {
-            Task* target = find_task_by_id(pid);
-            if (!target) return abi::kErrNoEnt;
-            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
-                return abi::kErrPerm;
-            }
-            return alloc_fd(t, FdKind::kProcStatus, target->id_round, sqe.op_flags, pid);
-        }
-        if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
-            Task* target = find_task_by_id(pid);
-            if (!target) return abi::kErrNoEnt;
-            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
-                return abi::kErrPerm;
-            }
-            return alloc_fd(t, FdKind::kProcFds, 0, sqe.op_flags, pid);
-        }
-    }
-    if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
-        return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
-    }
-    return abi::kErrNoEnt;
+    return builtin_path(t, sqe, resolved, resolved_len, false);
 }
 
 int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
@@ -4259,6 +4285,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
 int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fd = process_of(t).fds[sqe.handle];
+    if (fd.kind == FdKind::kVfsDir) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     if (fd.kind == FdKind::kBootElf && fd.server_fid < g_boot->module_count) return stat_boot_module(sqe, fd.server_fid);
     const ServiceEndpoint* svc = service_of(fd);
     if (!svc || fd.server_fid == 0 || !svc->files) return put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
@@ -4289,29 +4316,27 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     }
     const char* path = path_str.c_str();
     const size_t plen = path_str.size();
-    if (op == abi::OpCode::kStat && plen > 6 && prefix_matches(path, plen, "/boot", 5)) {
-        const char* mname = path + 6;
-        const size_t mlen = plen - 6;
-        for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-            if (str_eq(mname, mlen, g_boot->modules[i].name)) {
-                return stat_boot_module(sqe, i);
-            }
-        }
-        return abi::kErrNoEnt;
-    }
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix &&
-            g_services[i].path.size() > best_len &&
-            (prefix_matches(path, plen, g_services[i].path.data(), g_services[i].path.size()) ||
-             str_eq(path, plen, g_services[i].path.data()))) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
+    if (op == abi::OpCode::kStat) {
+        for (size_t i = 0; i < g_services.size(); ++i) {
+            const ServiceEndpoint& svc = g_services[i];
+            if (svc.active && !svc.is_prefix && str_eq(path, plen, svc.path.data()))
+                return (sqe.op_flags & abi::kStatMount) ? abi::kErrNotImpl : put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
         }
     }
-    if (best_svc < 0) return abi::kErrNoEnt;
+    const int32_t best_svc = prefix_service(path, plen);
+    if (op == abi::OpCode::kStat && (sqe.op_flags & abi::kStatMount) != 0) {
+        if (best_svc < 0 || !g_services[best_svc].fs_space) return abi::kErrNotImpl;
+        const auto& mount = g_services[best_svc].path;
+        if (mount.size() >= sqe.aux[1]) return abi::kErrTooBig;
+        const auto out = static_cast<hal::VirtAddr>(sqe.aux[0]);
+        return copy_to_user(out, mount.data(), mount.size() + 1) ? abi::kErrOk : abi::kErrPerm;
+    }
+    if (best_svc < 0)
+        return op == abi::OpCode::kStat ? builtin_path(t, sqe, path, plen, true) : abi::kErrNoEnt;
+    const ServiceEndpoint& svc = g_services[best_svc];
+    const size_t best_len = svc.path.size();
     const bool is_root = (plen == best_len);
+    if (op == abi::OpCode::kStat && is_root && !svc.files) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     return send_meta_op(t, static_cast<uint32_t>(best_svc), op, sqe.op_flags, is_root ? "." : path + best_len + 1,
                         is_root ? 1u : plen - best_len - 1, 0, should_resched);
 }
@@ -5130,6 +5155,51 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) perf_pc_report(out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcTaskStats) {
+        kern::String out;
+        // Reserve before formatting so low memory returns an error instead of half a sample.
+        if (!out.reserve(192 + g_task_count * 112)) return abi::kErrNoMem;
+        const uint64_t now = g_hal->timer_now();
+        uint64_t idle = 0;
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u))
+            idle += idle_time(g_per_cpu[c], now);
+        out.fmt("%llu %llu %u %u %llu %llu %u %u %u\n",
+                static_cast<unsigned long long>(timer_to_us(now - g_clock_start)),
+                static_cast<unsigned long long>(timer_to_us(idle)), g_online_cpu_count,
+                static_cast<uint32_t>(g_boot->page_size / 1024),
+                static_cast<unsigned long long>(g_pmm.total_usable_bytes() / 1024),
+                static_cast<unsigned long long>(g_pmm.free_pages()) * (kern::Pmm::kPageSize / 1024),
+                (g_load_avg[0] * 100 + 1024) / 2048, (g_load_avg[1] * 100 + 1024) / 2048,
+                (g_load_avg[2] * 100 + 1024) / 2048);
+        for (size_t i = 0; i < g_task_count; ++i) {
+            Task& p = g_tasks[i];
+            if (p.state == TaskState::kUnused || p.is_thread) continue;
+            uint32_t ticks = __atomic_load_n(&p.cpu_ticks, __ATOMIC_RELAXED);
+            char state = p.status_char();
+            for_threads(p, [&](Task& thread) {
+                ticks += __atomic_load_n(&thread.cpu_ticks, __ATOMIC_RELAXED);
+                if (thread.runnable()) state = 'R';
+            });
+            const bool visible = (t->caps & kCapSuper) != 0 || p.pid == t->pid || p.uid == t->uid;
+            const auto rss = visible ? static_cast<long long>(resident_pages(p)) : -1LL;
+            char name[32];
+            const char* command = p.name;
+            if (visible && str_eq("elf-exec", sizeof("elf-exec") - 1, p.name) &&
+                p.args.size() && p.args.data()[0]) {
+                command = p.args.data();
+                for (const char* c = command; *c; ++c) if (*c == '/' && c[1]) command = c + 1;
+            }
+            size_t n = 0;
+            while (n + 1 < sizeof(name) && command[n]) {
+                const auto c = static_cast<unsigned char>(command[n]);
+                name[n++] = c >= 32 && c < 127 ? static_cast<char>(c) : '?';
+            }
+            name[n] = '\0';
+            out.fmt("%u %u %u %c %u %lld %s\n", p.id, p.id_round,
+                    static_cast<uint32_t>(p.uid), state, ticks, rss, name);
+        }
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcTop) {
         kern::String out;
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -5830,7 +5900,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits";
+            out += "ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -5927,18 +5997,25 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcMounts) {
         kern::String out;
         for (size_t i = 0; i < g_services.size(); ++i) {
-            if (!g_services[i].active) continue;
+            const ServiceEndpoint& svc = g_services[i];
+            if (!svc.active) continue;
             const char* src = "srv";
-            if (g_services[i].owner_task_idx < g_task_count && g_tasks[g_services[i].owner_task_idx].name[0] != '\0') {
-                src = g_tasks[g_services[i].owner_task_idx].name;
+            if (svc.owner_task_idx < g_task_count && g_tasks[svc.owner_task_idx].name[0] != '\0')
+                src = g_tasks[svc.owner_task_idx].name;
+            const char* fstype = svc.is_prefix ? "p9fs" : "devfs";
+            switch (svc.fs_type) {
+                case abi::FsType::kExt2: fstype = "ext2"; break;
+                case abi::FsType::kFat32: fstype = "vfat"; break;
+                case abi::FsType::kExFat: fstype = "exfat"; break;
+                case abi::FsType::kIso9660: fstype = "iso9660"; break;
+                case abi::FsType::kHfsPlus: fstype = "hfsplus"; break;
+                default:
+                    if (str_eq(svc.path.data(), svc.path.size(), "/nfs")) fstype = "nfs4";
+                    else if (str_eq(svc.path.data(), svc.path.size(), "/tmp")) fstype = "tmpfs";
+                    break;
             }
-            const char* fstype = g_services[i].is_prefix ? "p9fs" : "devfs";
-            if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/ext2")) fstype = "ext2";
-            else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/fat")) fstype = "vfat";
-            else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/nfs")) fstype = "nfs4";
-            else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/tmp")) fstype = "tmpfs";
-            out.fmt("%s %s %s %s 0 0\n", src, g_services[i].path.data(), fstype,
-                    g_services[i].remote_cpu != 0 ? "rw,c1" : "rw");
+            out.fmt("%s %s %s %s 0 0\n", src, svc.path.data(), fstype,
+                    svc.remote_cpu != 0 ? "rw,c1" : svc.read_only ? "ro" : "rw");
         }
         out += "proc /proc procfs ro 0 0\n";
         out += "dev /dev devfs rw 0 0\n";

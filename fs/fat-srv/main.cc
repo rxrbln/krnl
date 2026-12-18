@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
@@ -141,6 +142,8 @@ struct Fat32Fs {
     uint32_t max_clus;
     uint32_t alloc_hint;
     bool     mounted;
+    bool space_known;
+    uint32_t free_clusters;
 
     // 32-slot write-back 512-byte sector cache inside 16 KiB SHM.
     static constexpr size_t kCacheSlots = 32;
@@ -337,8 +340,30 @@ struct Fat32Fs {
         return rd_le32(p + off) & kFatMask;
     }
 
+    bool count_free_clusters() {
+        if (space_known) return true;
+        uint32_t count = 0;
+        if (ex.fat) {
+            if (!ex.count_free(*this, count)) return false;
+        } else {
+            if (max_clus > uint64_t{fat_sz32} * 128) return false;
+            for (uint32_t c = 2; c < max_clus;) {
+                const uint8_t* p = sec_get(rsvd_sec_cnt + c / 128);
+                if (!p) return false;
+                do {
+                    count += (rd_le32(p + c % 128 * 4) & kFatMask) == 0;
+                    ++c;
+                } while (c < max_clus && c % 128);
+            }
+        }
+        free_clusters = count;
+        space_known = true;
+        return true;
+    }
+
     bool fat_set(uint32_t clus, uint32_t val) {
         if (clus < 2u || clus >= max_clus) return false;
+        space_known = false;
         const uint32_t fat_off = clus * 4u;
         const uint32_t rel_sec = fat_off / 512u;
         const uint32_t off = fat_off % 512u;
@@ -936,10 +961,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.blk_fd = dev;
 
     // op_flags=3: prefix mount + batched linked IPC chains
-    const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(at),
-                                                               static_cast<uint32_t>(usr::cstr_len(at)),
-                                                               abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 103));
+    auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
+        static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
+        abi::kServeFsSpace | (args.rw ? 0u : abi::kServeReadOnly), 103);
+    serve.aux[0] = static_cast<uint32_t>(fs.ex.fat ? abi::FsType::kExFat : abi::FsType::kFat32);
+    const int32_t ep_root = usr::ring_call(ring, serve);
 
     abi::IpcMsg msg;
     for (bool ending = false;;) {
@@ -961,6 +987,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                            : op == static_cast<uint32_t>(abi::OpCode::kWrite) ? msg.fid != kCtlFid
                            : op == static_cast<uint32_t>(abi::OpCode::kMkdir) || op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
                                  op == static_cast<uint32_t>(abi::OpCode::kRename) || op == static_cast<uint32_t>(abi::OpCode::kFtruncate);
+        if (changes) fs.space_known = false;
         if (changes && !args.rw) {
             reply_status = abi::kErrPerm;
         } else if (fs.ex.fat && (op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
@@ -981,7 +1008,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             const char* rel = pv.data();
             const size_t rlen = pv.len();
-            if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
+            if (usr::is_fs_space(pv)) {
+                reply_status = usr::open_fs_space(msg.file_offset);
+            } else if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
                 reply_status = static_cast<int32_t>(kCtlFid);
             } else {
                 DirEntryLoc loc{};
@@ -1034,7 +1063,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
-            if (fid == kCtlFid) {
+            if (fid == usr::kFsSpaceFid) {
+                char* dst = msg.shm_id ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                reply_status = !dst ? abi::kErrInval : !fs.count_free_clusters() ? abi::kErrIo :
+                    usr::read_fs_space(msg, dst,
+                        {.blocks = fs.ex.fat ? fs.ex.clusters : fs.max_clus - 2,
+                         .free_blocks = fs.free_clusters, .available_blocks = fs.free_clusters,
+                         .block_size = fs.ex.fat ? fs.ex.sectors * 512 : fs.clus_size}, args.dev);
+            } else if (fid == kCtlFid) {
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
                 if (dst) {
                     reply_status = static_cast<int32_t>(usr::read_slice("ok\n", 3, msg.file_offset, dst + msg.shm_offset, msg.len));

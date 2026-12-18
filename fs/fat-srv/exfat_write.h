@@ -65,6 +65,43 @@ struct WritableVolume : Volume {
         return bit(disk, root) == 1;
     }
 
+    template<class Disk>
+    bool count_free(Disk& disk, uint32_t& free) const {
+        const uint8_t* boot = disk.sec_get(0);
+        if (!boot) return false;
+        const unsigned active = boot[106] & 1u;
+        uint32_t start = 0;
+        Cursor pos{sector(root), 0, false};
+        for (uint32_t n = 0; n < (256u << 20) / 32; ++n) {
+            const uint8_t* p = disk.sec_get(pos.sec);
+            if (!p || !p[pos.off]) break;
+            p += pos.off;
+            if (p[0] == 0x81 && p[1] == active) {
+                if (abi::rd_le64(p + 24) < (uint64_t{clusters} + 7) / 8) return false;
+                start = abi::rd_le32(p + 20);
+                break;
+            }
+            if (!pos.step(disk, *this)) break;
+        }
+        free = 0;
+        uint32_t c = start, remain = clusters;
+        while (remain && contains(c)) {
+            for (uint32_t i = 0; i < sectors && remain; ++i) {
+                const uint8_t* p = disk.sec_get(sector(c) + i);
+                if (!p) return false;
+                for (unsigned j = 0; j < 512 && remain; ++j) {
+                    const unsigned bits = remain < 8 ? remain : 8;
+                    unsigned used = p[j] & ((1u << bits) - 1);
+                    free += bits;
+                    for (; used; used &= used - 1) --free;
+                    remain -= bits;
+                }
+            }
+            if (remain) c = next(disk, c, false);
+        }
+        return remain == 0;
+    }
+
     // VolumeFlags and PercentInUse are outside the checksum. Persist the dirty
     // flag before modifying anything and clear it only after a successful flush.
     template<class Disk>

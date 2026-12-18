@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
@@ -44,6 +45,7 @@ struct Iso9660Fs {
     uint32_t shm_id;
     char*    shm_buf;
 
+    uint32_t blocks;
     uint32_t block_size; // 2048
     uint32_t sec_per_blk;
     IsoEntry root;
@@ -96,6 +98,7 @@ struct Iso9660Fs {
                 const uint16_t lbs = rd_le16(vd + 128);
                 if (lbs != 2048u) return false;
                 block_size = lbs;
+                blocks = rd_le32(vd + 80);
                 sec_per_blk = lbs / 512u;
                 const uint8_t* rrec = vd + 156;
                 root.extent_lba = rd_le32(rrec + 2);
@@ -288,10 +291,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (dev < 0 || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
     fs.blk_fd = dev;
 
-    const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(at),
-                                                               static_cast<uint32_t>(usr::cstr_len(at)),
-                                                               abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 103));
+    auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
+        static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
+        abi::kServeFsSpace | abi::kServeReadOnly, 103);
+    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kIso9660);
+    const int32_t ep_root = usr::ring_call(ring, serve);
 
     abi::IpcMsg msg;
     for (;;) {
@@ -323,7 +327,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 usr::IpcPathView pv(ring, msg);
                 IsoEntry ent{};
-                if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &ent)) {
+                if (usr::is_fs_space(pv)) {
+                    reply_status = usr::open_fs_space(msg.file_offset);
+                } else if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &ent)) {
                     reply_status = abi::kErrNoEnt;
                 } else if (abi::must_create(msg.file_offset)) {
                     reply_status = abi::kErrExists;
@@ -340,7 +346,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
-            if (!g_fids.open(fid)) {
+            if (fid == usr::kFsSpaceFid) {
+                char* dst = msg.shm_id ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                reply_status = usr::read_fs_space(msg, dst, {.blocks = fs.blocks, .block_size = fs.block_size}, args.dev);
+            } else if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
             } else {
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;

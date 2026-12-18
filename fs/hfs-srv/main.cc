@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
@@ -34,6 +35,7 @@ struct HfsState {
     bool      mounted = false;
     uint32_t  block_size = 4096u;
     uint32_t  total_blocks = 0u;
+    uint32_t  free_blocks = 0u;
     HfsExtent cat_extents[8]{};
     uint64_t  cat_size = 0u;
     uint32_t  cat_first_leaf = 0u;
@@ -136,6 +138,7 @@ bool probe_hfs_dev(abi::IoRing& ring, int32_t fd) {
     }
     g_hfs.block_size = bsz;
     g_hfs.total_blocks = abi::rd_be32(vh + 44);
+    g_hfs.free_blocks = abi::rd_be32(vh + 48);
     // Catalog file fork descriptor at byte offset 272 in Volume Header.
     g_hfs.cat_size = abi::rd_be64(vh + 272);
     for (int i = 0; i < 8; ++i) {
@@ -323,9 +326,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const char* const at = args.at ? args.at : "/hfs";
     if (!probe_hfs_dev(ring, args.open(ring))) usr::exit(ring, 1);
 
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(at),
-                                                          static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 20));
+    auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
+        static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
+        abi::kServeFsSpace | abi::kServeReadOnly, 20);
+    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kHfsPlus);
+    const int32_t ep = usr::ring_call(ring, serve);
     (void)ep;
 
     abi::IpcMsg msg{};
@@ -352,6 +357,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::IpcPathView pv(ring, msg);
             if (!pv.ok()) {
                 rc = abi::kErrInval;
+            } else if (usr::is_fs_space(pv)) {
+                rc = usr::open_fs_space(msg.file_offset);
             } else {
             const char* sub = pv.data();
             size_t slen = pv.len();
@@ -379,7 +386,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 else { ch.fid = 0; ch.err = rc; }
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (!g_fids.open(fid)) {
+            if (fid == usr::kFsSpaceFid) {
+                const bool valid = msg.shm_id && msg.shm_offset <= 4096u &&
+                                   msg.len <= 4096u - msg.shm_offset;
+                char* dst = valid ? map_client_shm(ring, msg.shm_id) : nullptr;
+                rc = usr::read_fs_space(msg, dst,
+                    {.blocks = g_hfs.total_blocks, .free_blocks = g_hfs.free_blocks,
+                     .available_blocks = g_hfs.free_blocks, .block_size = g_hfs.block_size}, args.dev);
+            } else if (!g_fids.open(fid)) {
                 rc = abi::kErrBadFd;
             } else if (msg.shm_id == 0 || msg.len == 0) {
                 rc = abi::kErrInval;

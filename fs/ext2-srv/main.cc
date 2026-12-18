@@ -4,6 +4,7 @@
 
 #include "common/klog.h"
 #include "common/lru_cache.h"
+#include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/read_all.h"
@@ -1559,10 +1560,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.run_buf = run_ok ? reinterpret_cast<uint8_t*>(run_va) : nullptr;
     if (!fs.mount(args.rw, tftp) && !args.root && args.dev) usr::exit(ring, 1);
 
-    const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(at),
-                                                               static_cast<uint32_t>(usr::cstr_len(at)),
-                                                               abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 102));
+    auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
+        static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
+        abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
+    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kExt2);
+    const int32_t ep_root = usr::ring_call(ring, serve);
 
     abi::IpcMsg msg;
     for (bool ending = false;;) {
@@ -1606,7 +1608,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const char* rel = pv.data();
             const size_t rlen = pv.len();
             const bool exclusive = abi::must_create(msg.file_offset);
-            if (exclusive && fs.resolve_path(rel, rlen, false) != 0) {
+            if (usr::is_fs_space(pv)) {
+                reply_status = usr::open_fs_space(msg.file_offset);
+            } else if (exclusive && fs.resolve_path(rel, rlen, false) != 0) {
                 reply_status = abi::kErrExists;
             } else if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
                 reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kCtlFid);
@@ -1685,6 +1689,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t fid = msg.fid;
             if (msg.shm_id == 0 || !client_page) {
                 reply_status = abi::kErrInval;
+            } else if (fid == usr::kFsSpaceFid) {
+                const char* source = g_use_mem_disk ? (g_tftp_disk ? "tftp" : "ramdisk") : args.dev;
+                reply_status = usr::read_fs_space(msg, client_page,
+                    {.blocks = fs.blocks_count, .free_blocks = fs.free_blocks_count,
+                     .available_blocks = fs.free_blocks_count, .inodes = fs.inodes_count,
+                     .free_inodes = fs.free_inodes_count, .block_size = fs.block_size}, source);
             } else if (fid == kStatFsFid) {
                 char sbuf[96]{};
                 size_t sp = 0;

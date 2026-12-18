@@ -160,6 +160,8 @@ enum ServeFlags : uint32_t {
     kServePoll = 32u, // tells when its files are ready: gets one kPoll message without reply for a file that is polled
                       // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
                       // one; requests may have kIpcFlagNonBlock
+    kServeFsSpace = 128u, // serves a binary FsSpace record at /.fsinfo relative to the mount, aux[0] = FsType
+    kServeReadOnly = 256u, // the mounted filesystem is read-only
     kServeFiles = 64u, // a file system: its files have a size and a position. kStat with a fid asks for the open file,
                        // writes with kIpcFlagAppend go to its end
 };
@@ -221,6 +223,8 @@ inline constexpr uint32_t kCreateMode = 1u << 6;
 inline constexpr uint32_t kCreateModeShift = 8;
 inline constexpr uint32_t kCreateModeMask = 0777u;
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
+// kStat on a path: writes its resolved filesystem mount point (including NUL) to aux[0], of capacity aux[1].
+inline constexpr uint32_t kStatMount = 1u << 1;
 
 inline constexpr bool must_create(uint32_t flags) {
     return (flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive);
@@ -329,6 +333,17 @@ struct StatInfo {
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
 };
+
+enum class FsType : uint32_t { kUnknown, kExt2, kFat32, kExFat, kIso9660, kHfsPlus };
+
+struct FsSpace {
+    uint64_t blocks = 0, free_blocks = 0, available_blocks = 0;
+    uint64_t inodes = 0, free_inodes = 0; // inodes == 0 when the filesystem has no inode limit
+    uint32_t block_size = 0;
+    uint32_t reserved = 0;
+    char source[64]{};
+};
+static_assert(sizeof(FsSpace) == 112);
 
 // kPollHup of an open /proc/<pid>/status: the process has ended and kWait can collect it, or has done so.
 enum PollEvents : uint16_t {

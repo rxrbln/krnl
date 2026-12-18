@@ -5802,9 +5802,6 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
-    } else if (cmd_eq(cmd, "top")) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 99));
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/top");
     } else if (cmd_eq(cmd, "mv") || starts_with(cmd, "mv ")) {
         static ShWords args;
         g_last_status = 2;
@@ -6285,7 +6282,10 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         }
         bool missing = false;
         g_last_status = sh_run_pipeline(ring, cons_fd, shm_id, shm_buf, raw, false, &missing);
-        if (missing) {
+        if (missing && cmd_eq(raw, "top")) {
+            // The built-in snapshot is still available on boot images without a disk utility.
+            g_last_status = cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/top") ? 0 : 1;
+        } else if (missing) {
             ShText text;
             if (!text.reserve(cmd_len + 64)) return;
             pos = usr::append_str(text.p, 0, "[sh] unknown command: ");
@@ -6879,7 +6879,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     }
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/perf");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/cpuidle");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "top");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/top");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "audit");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svctest");
