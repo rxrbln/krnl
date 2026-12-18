@@ -1,4 +1,4 @@
-// Allwinner SD host, native SD initialization and single-block PIO reads
+// Allwinner SD host, native SD initialization and single-block PIO transfers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -18,7 +18,7 @@ constexpr uint32_t kStart = 1u << 31, kWaitData = 1u << 13, kSendClocks = 1u << 
 constexpr uint32_t kResponse = 1u << 6, kLong = 1u << 7, kCrc = 1u << 8, kData = 1u << 9;
 constexpr uint32_t kR1 = kResponse | kCrc, kR2 = kR1 | kLong;
 constexpr uint32_t kCmdDone = 4, kDataDone = 8, kResponseTimeout = 1u << 8, kErrors = 0xbfc2;
-constexpr uint32_t kEmpty = 4, kBusy = 1u << 9, kPio = 1u << 31;
+constexpr uint32_t kEmpty = 4, kFull = 8, kWrite = 1u << 10, kBusy = 1u << 9, kPio = 1u << 31;
 constexpr uint32_t kHighCapacity = 1u << 30, kReady = 1u << 31;
 
 // The controller returns CSD bits 127:96 in RESP3, down to 31:0 in RESP0.
@@ -40,7 +40,8 @@ struct Host {
     Bus io{};
     uint64_t blocks = 0;
     uint32_t last_cmd = 0, status = 0;
-    bool block_addressed = false;
+    uint32_t rca = 0;
+    bool block_addressed = false, writable = false;
 
     template<class Done>
     bool wait(Done done) {
@@ -74,6 +75,7 @@ struct Host {
 
     bool init() {
         blocks = 0;
+        writable = false;
         io.write(kControl, 7); // Reset bus, FIFO and DMA.
         if (!wait([&] { return !(io.read(kControl) & 7u); })) return false;
         io.write(kControl, kPio);
@@ -102,13 +104,17 @@ struct Host {
         if (!(ocr & kReady) || !(ocr & voltage)) return false;
         block_addressed = v2 && (ocr & kHighCapacity);
         if (!command(2, 0, kR2) || !command(3, 0, kR1)) return false;
-        const uint32_t r6 = io.read(kResp0), rca = r6 & 0xffff0000u;
+        const uint32_t r6 = io.read(kResp0);
+        rca = r6 & 0xffff0000u;
         if (!rca || (r6 & 0xe000u) || !command(9, rca, kR2)) return false;
         const uint64_t count = sectors(io.read(kResp3), io.read(kResp2), io.read(kResp1), block_addressed);
+        const bool protected_card = io.read(kResp0) & (3u << 12); // CSD permanent and temporary WP
         if (!count || !command(7, rca, kR1) || !wait([&] { return !(io.read(kStatus) & kBusy); })) return false;
+        const bool locked = io.read(kResp0) & (1u << 25);
         if (!block_addressed && !command(16, 512, kR1)) return false;
         if (!clock(0) || !clock(enable)) return false; // 24 MHz, no divider
         blocks = count;
+        writable = !protected_card && !locked;
         return true;
     }
 
@@ -134,6 +140,43 @@ struct Host {
             off += 4;
             return false;
         }) && !(status & kErrors);
+    }
+
+    bool write(uint64_t sector, const uint8_t* src, uint32_t len) {
+        if (!writable || sector >= blocks || !src || !len || len > 512) return false;
+        uint8_t block[512];
+        if (len < 512) {
+            if (!read(sector, block, 512)) return false;
+            __builtin_memcpy(block, src, len);
+            src = block;
+        }
+        io.write(kBlock, 512);
+        io.write(kCount, 512);
+        const uint32_t arg = static_cast<uint32_t>(block_addressed ? sector : sector * 512);
+        constexpr uint32_t errors = 0xfdffe008u | (1u << 25); // include CARD_IS_LOCKED
+        if (!command(24, arg, kR1 | kData | kWrite | kWaitData) || (io.read(kResp0) & errors)) return false;
+        uint32_t off = 0;
+        if (!wait([&] {
+            status = io.read(kInterrupt);
+            if (status & kErrors) return true;
+            if (off == 512) return (status & kDataDone) != 0;
+            if (io.read(kStatus) & kFull) return false;
+            io.write(kFifo, abi::rd_le32(src + off));
+            off += 4;
+            return false;
+        }) || (status & kErrors)) return false;
+
+        // DATA_OVER only accounts for the transfer. Wait for programming
+        // to finish and check the card's status before acknowledging it.
+        if (!wait([&] { return !(io.read(kStatus) & kBusy); })) return false;
+        for (unsigned attempt = 0; attempt < 250; ++attempt) {
+            if (!command(13, rca, kR1)) return false;
+            const uint32_t r1 = io.read(kResp0);
+            if (r1 & errors) return false;
+            if ((r1 & 0x1f00u) == 0x900u) return true; // TRAN and READY_FOR_DATA
+            io.sleep_ms(1);
+        }
+        return false;
     }
 };
 

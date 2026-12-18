@@ -36,6 +36,14 @@ bool read_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, char* buf, size
     return false;
 }
 
+bool write_block(BlkDev* dev, abi::IoRing& ring, uint64_t sector, const char* buf, size_t len) {
+    auto* sd = static_cast<Sd*>(dev);
+    if (len > 512 || sector >= sd->sectors) return false;
+    if (sd->host.write(sector, reinterpret_cast<const uint8_t*>(buf), static_cast<uint32_t>(len))) return true;
+    sd->error(ring);
+    return false;
+}
+
 } // namespace
 
 BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
@@ -51,8 +59,9 @@ BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
     sd->name = "sunxi-mmc";
     sd->sectors = sd->host.blocks;
     sd->read_sector = read_block;
+    if (sd->host.writable) sd->write_sector = write_block;
     sd->release = [](BlkDev* dev, abi::IoRing&) { usr::destroy(static_cast<Sd*>(dev)); };
-    usr::KlogLine(ring).s("sunxi-mmc: SD card, ").u(static_cast<uint32_t>(sd->sectors >> 11)).s(" MiB, read only");
+    usr::KlogLine(ring).s("sunxi-mmc: SD card, ").u(static_cast<uint32_t>(sd->sectors >> 11)).s(sd->host.writable ? " MiB" : " MiB, read only");
     return sd;
 }
 

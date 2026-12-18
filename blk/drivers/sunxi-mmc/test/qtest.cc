@@ -52,5 +52,15 @@ int main(int argc, char** argv) {
         for (unsigned i = 0; i < len; ++i) assert(buf[i] == uint8_t(lba + i));
         assert(buf[len] == 0xcc);
     }
+    uint8_t data[512];
+    memset(data, 0x5a, sizeof(data));
+    assert(host.write(1, data, 127));
+    assert(host.read(1, buf, 512));
+    for (unsigned i = 0; i < 512; ++i) assert(buf[i] == (i < 127 ? 0x5a : uint8_t(1 + i)));
+    assert(host.write(blocks - 1, data, 512));
+    assert(host.read(blocks - 1, buf, 512) && !memcmp(data, buf, 512));
+    assert(!host.write(blocks, data, 512) && !host.write(0, data, 513) && !host.write(0, data, 0));
+    host.writable = false;
+    assert(!host.write(1, data, 512));
     assert(!host.read(blocks, buf, 1) && !host.read(0, buf, 513));
 }
