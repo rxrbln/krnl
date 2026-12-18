@@ -1260,7 +1260,25 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         self->pipe_reason = "draw state";
         return false;
     }
-    if (!gfx_ring_submit_async(d, d.gfx, cmd, n)) {
+    // Keep storage writes, queries and feedback reads behind their own fence.
+    const auto& color = st.color[0];
+    const DrawBatch batch{s.targets[0].mc, s.depth, color.pitch, s.width, s.height, static_cast<uint32_t>(color.fmt)};
+    bool compatible = d.isa == Isa::kGfx103 && pl.ntargets == 1 && color.valid() && !st.count_samples;
+    auto aliases = [&](const P::Mem& mem) {
+        return mem.size && mem.vram < color.mem.vram + color.mem.size && color.mem.vram < mem.vram + mem.size;
+    };
+    for (uint32_t stage = 0; compatible && stage < 2; ++stage) {
+        const auto& ir = *(stage ? st.fs_ir : st.vs_ir);
+        if (!ir.images.empty() || !ir.sbufs.empty()) compatible = false;
+        for (const auto& smp : ir.samplers)
+            if (aliases(st.tex[stage][smp.unit].tex.mem)) compatible = false;
+        for (const auto& u : ir.cbufs)
+            if (aliases(st.cb[stage][u.binding].mem)) compatible = false;
+    }
+    for (uint32_t a = 0; compatible && a < st.nattrib; ++a)
+        if (aliases(st.vb[st.attrib[a].slot].mem)) compatible = false;
+    if (draw.indexed && aliases(st.ib.mem)) compatible = false;
+    if (!gfx_ring_submit_async(d, d.gfx, cmd, n, true, compatible ? &batch : nullptr)) {
         d.graphics_info = "draw_failed";
         return false;
     }
@@ -1986,7 +2004,8 @@ bool query_end(FbDev* self, P::Query* hq) {
     }
     if (q->fence) {
         if (q->adj_counter) q->total = static_cast<uint64_t>(static_cast<int64_t>(q->total) + (*q->adj_counter - q->adj_begin));
-    q->open.seq = d.gfx.fence_seq;
+        gfx_ring_flush(d, d.gfx);
+        q->open.seq = d.gfx.fence_seq;
         q->active = false;
         (void)q->pend.push(q->open);
         return true;
@@ -2039,6 +2058,7 @@ QueryState query_result(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
 
 uint64_t rdna_fence(FbDev* self) {
     auto& d = *reinterpret_cast<Device*>(self);
+    gfx_ring_flush(d, d.gfx);
     return d.gfx.ready ? uint64_t{d.gfx.fence_seq} : 0;
 }
 
@@ -2119,6 +2139,23 @@ void attach_pipe3d(Device& d) {
     b.pipe_cpu_upload = true;
     b.tex_pitch_align = 256;
     b.pipe_tex_row_align = 256; // the CB and texture unit take linear rows at 256 bytes
+    // A vertex or uniform upload needs ordered access to its own range.
+    // Preserve resident depth tiles across unrelated writes.
+    if (d.isa == Isa::kGfx103) {
+        b.pipe_write = [](FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+            auto& dev = *reinterpret_cast<Device*>(self);
+            if (dst > self->vram_bytes || bytes > self->vram_bytes - dst) return false;
+            if (!gfx_ring_wait_idle(dev, dev.gfx)) return false;
+            const uintptr_t addr = host_address(dev, dst);
+            if (depth_overlaps(dev, addr, bytes) && !depth_resolve(dev)) return false;
+            __builtin_memcpy(reinterpret_cast<void*>(addr), data, bytes);
+            return true;
+        };
+    }
+    b.hw_flush = [](FbDev* self) {
+        auto& dev = *reinterpret_cast<Device*>(self);
+        gfx_ring_flush(dev, dev.gfx);
+    };
     b.hw_fence = rdna_fence;
     b.hw_fence_passed = rdna_fence_passed;
     if (d.qpool) {

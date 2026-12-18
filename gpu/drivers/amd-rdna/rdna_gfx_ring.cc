@@ -344,37 +344,57 @@ bool gfx_ring_wait(Device& d, GfxRing& r, uint32_t seq) {
     return r.ready && wait_seq(d, r, seq);
 }
 
+void gfx_ring_flush(Device& d, GfxRing& r) {
+    if (!r.pending_end) return;
+    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end};
+    r.pending_end = 0;
+    ++r.draw_batches;
+    emit_fence_async(d, r, s);
+}
+
 bool gfx_ring_wait_idle(Device& d, GfxRing& r) {
+    gfx_ring_flush(d, r);
     if (!r.ready) return false;
     if (r.done_wptr == r.wptr) return true;
     return gfx_ring_wait(d, r, r.fence_seq);
 }
 
-bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state) {
+bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
+                           const DrawBatch* batch) {
     if (!r.ready || !pm4 || !count || count > kGfxMaxDwords) return false;
-    const uint32_t need = count + 64u;
-    if (r.wptr - r.done_wptr + need > kRingDw) {
-        if (!gfx_ring_wait_idle(d, r)) return false;
+    // Keep the unpublished tail in the ring. Reserve the final RELEASE_MEM,
+    // including the extra alignment unit needed for a one-word NOP.
+    const uint32_t need = count + kAlignDw + 32u;
+    if (r.pending_end && (!batch || *batch != r.batch || r.pending_end - r.done_wptr + need > kRingDw))
+        gfx_ring_flush(d, r);
+    if (r.wptr - r.done_wptr + need > kRingDw && !gfx_ring_wait_idle(d, r)) return false;
+    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end ? r.pending_end : r.wptr};
+    if (!r.pending_end) {
+        // Wait for the previous submission's EOP CB/DB flush before starting the next one.
+        if (r.wptr != r.done_wptr) {
+            const uint64_t fence = d.mc + r.offset + kFence;
+            s(pm4_type3(0x3c, 6)); // WAIT_REG_MEM: ME, memory, EQUAL
+            s(3u | (1u << 4));
+            s(static_cast<uint32_t>(fence));
+            s(static_cast<uint32_t>(fence >> 32));
+            s(r.fence_seq);
+            s(~0u);
+            s(4u);
+        }
+        s(pm4_type3(kPm4AcquireMem, 7));
+        s(0); s(~0u); s(0xffffff); s(0); s(0); s(10);
+        s(1u | (3u << 4) | (7u << 7) | (3u << 14)); // GLI, GLM, GLK, GLV, GL1, GL2
+        s(pm4_type3(0x42, 1)); s(0); // PFP_SYNC_ME
     }
-    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.wptr};
-    // Wait for the previous submission's EOP CB/DB flush before starting the next one.
-    if (r.wptr != r.done_wptr) {
-        const uint64_t fence = d.mc + r.offset + kFence;
-        s(pm4_type3(0x3c, 6)); // WAIT_REG_MEM: ME, memory, EQUAL
-        s(3u | (1u << 4));
-        s(static_cast<uint32_t>(fence));
-        s(static_cast<uint32_t>(fence >> 32));
-        s(r.fence_seq);
-        s(~0u);
-        s(4u);
-    }
-    s(pm4_type3(kPm4AcquireMem, 7));
-    s(0); s(~0u); s(0xffffff); s(0); s(0); s(10);
-    s(1u | (3u << 4) | (7u << 7) | (3u << 14)); // GLI, GLM, GLK, GLV, GL1, GL2
-    s(pm4_type3(0x42, 1)); s(0); // PFP_SYNC_ME
     if (clear_state) { s(pm4_type3(0x12, 1)); s(0); } // CLEAR_STATE
     for (uint32_t i = 0; i < count; ++i) s(pm4[i]);
-    emit_fence_async(d, r, s);
+    if (batch) {
+        r.batch = *batch;
+        r.pending_end = s.pos;
+        ++r.batched_draws;
+    } else {
+        emit_fence_async(d, r, s);
+    }
     return true;
 }
 
