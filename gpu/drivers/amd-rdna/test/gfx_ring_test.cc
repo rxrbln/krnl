@@ -9,11 +9,11 @@
 
 namespace fb::rdna {
 namespace {
-alignas(4096) uint32_t vram[327680];
+alignas(4096) uint32_t vram[3 * 1024 * 1024 / 4];
 uint32_t mmio[0x10000], commands[kGfxMaxDwords];
 uint64_t consumed, bells[256];
 uint32_t count, waits;
-bool stalled, writing;
+bool stalled, writing, single_step;
 
 // Per generation: CP register map, RB0_CNTL and the reference FNV-1a over
 // the clear-state preamble built from AMD's clearstate_gfx10/11.h extents.
@@ -27,16 +27,25 @@ struct Gen {
 };
 const Gen* gen;
 
+uint32_t ring_dwords(const Device& d) {
+    const uint32_t ctrl = d.read(gen->cntl);
+    assert(ctrl == gen->control);
+    return 2u << (ctrl & 31);
+}
+
 void consume(const Device& d) {
     auto addr = [&](uint32_t reg) { return d.read(reg) | (uint64_t{d.read(reg + 1)} << 32); };
     const bool gfx11 = gen->isa == Isa::kGfx11;
-    const uint32_t bytes = gfx11 ? 65536 : 1048576;
-    const uint64_t end = gfx11 ? abi::le64_to_cpu(bells[0x8b]) : addr(0x3054);
+    const uint32_t bytes = ring_dwords(d) * 4;
+    const uint64_t published = gfx11 ? abi::le64_to_cpu(bells[0x8b]) : addr(0x3054);
+    // Under pressure retire one short batch per poll, leaving the tail live.
+    const uint64_t end = single_step ? consumed + 256 : published;
+    assert(end <= published);
     assert(end > consumed && end - consumed < bytes / 4 && !(end & 255));
     const uint64_t ring = (d.read(gen->base) | (uint64_t{d.read(gen->base_hi)} << 32)) << 8;
     assert(ring == d.mc + sizeof(vram) - bytes - 8192);
     const Regs& r = gen->regs;
-    assert(d.read(gen->cntl) == gen->control && d.read(gen->active) == 1 && !(d.read(r.me_cntl) & r.me_halt));
+    assert(d.read(gen->active) == 1 && !(d.read(r.me_cntl) & r.me_halt));
     assert(addr(gen->report) == ring + bytes && addr(0x30eb) == ring + bytes + 128);
     assert(addr(r.csib) == ring + bytes + 4096 && d.read(r.csib + 2) == gen->words);
     assert(!d.read(0x3051) && d.read(0x30ae) == 7 && d.read(0x304b) == 1);
@@ -66,6 +75,13 @@ void consume(const Device& d) {
         assert(hash == gen->hash);
         if (gen->set_base) assert(take() == 0xc0021100 && take() == 3 && take() == 0x8000 && take() == 0x8000);
     } else {
+        if (single_step && abi::le32_to_cpu(p[consumed & (bytes / 4 - 1)]) == 0xc0053c00) {
+            const uint32_t seq = static_cast<uint32_t>(consumed);
+            assert(take() == 0xc0053c00 && take() == 0x13); // WAIT_REG_MEM
+            uint64_t at = take();
+            at |= uint64_t{take()} << 32;
+            assert(at == ring + bytes + 256 && take() == seq && take() == ~0u && take() == 4);
+        }
         assert(take() == 0xc0065800);
         consumed += 6;
         assert(take() == 0xc3b1);
@@ -86,6 +102,48 @@ void consume(const Device& d) {
     assert(take() == static_cast<uint32_t>(end) && take() == 0 && take() == 0 && consumed == end);
     vram[(fence - d.mc) / 4] = abi::cpu_to_le32(static_cast<uint32_t>(end));
     d.write(gen->rptr, static_cast<uint32_t>(end) & (bytes / 4 - 1));
+}
+
+void pressure(Device& d, GfxRing& r) {
+    const uint32_t size = ring_dwords(d);
+    const DrawBatch batch{100, 200, 256, 64, 64, 1};
+    auto& fence = vram[r.offset / 4 + size + 256 / 4];
+    count = 2;
+    commands[0] = 0xc0001000;
+    commands[1] = 0;
+    // The first released fence will be zero after the low word wraps.
+    const uint64_t start = (1ull << 32) - 256;
+    consumed = r.done_wptr = r.wptr = start;
+    fence = abi::cpu_to_le32(static_cast<uint32_t>(start));
+    single_step = true;
+    auto push = [&] {
+        assert(gfx_ring_submit_async(d, r, commands, count, true, &batch));
+        gfx_ring_flush(d, r);
+    };
+    for (unsigned i = 0; i < size / 256 - 1; ++i) push();
+    assert(consumed == start && r.wptr - consumed == size - 256);
+    r.track(4096, 64); // newest draw still owns its descriptors
+    push();
+    assert(consumed == start + 256 && r.done_wptr == consumed);
+    assert(r.wptr == start + size && r.space_waits == 1 && !r.ring_drains);
+    assert(r.overlaps(4096, 64) && !r.overlaps(0, 4096));
+    // A stale fence, a future fence and a non-boundary sample cannot
+    // authorize overwriting unconsumed packets, even across wrap.
+    const uint32_t bad[] = {-256u, size, 128u};
+    for (uint32_t delta : bad) {
+        fence = abi::cpu_to_le32(static_cast<uint32_t>(consumed) + delta);
+        const uint64_t before = consumed;
+        push();
+        assert(consumed == before + 256 && r.done_wptr == consumed && r.overlaps(4096, 64));
+    }
+    // Already completed work is reclaimable without waiting. Unknown
+    // references, like explicit ranges, survive until the last fence.
+    r.untracked = true;
+    consume(d);
+    push();
+    assert(r.done_wptr == consumed && r.space_waits == 4 && !r.ring_drains && r.untracked);
+    assert(gfx_ring_wait_idle(d, r) && consumed == r.wptr && !r.overlaps(0, 8192));
+    single_step = false;
 }
 
 void test(const Gen& g) {
@@ -150,9 +208,27 @@ void test(const Gen& g) {
         commands[5] = 0x08070605;
         assert(gfx_ring_write(d, r, 4088, data, 8) && r.overlaps(4095, 1));
         assert(!r.overlaps(0, 4088) && r.queued_writes == 1);
-        assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4095, 1));
-        writing = false;
+        assert(r.pending_writes && r.wptr == consumed);
+        for (unsigned i = 0; i < 6; ++i) commands[6 + i] = commands[i];
+        commands[8] -= 8;
+        count = 12;
+        assert(gfx_ring_write(d, r, 4080, data, 8) && r.overlaps(4080, 8));
+        assert(r.pending_writes && r.wptr == consumed);
+        // A draw publishes both writes first and waits on their single
+        // release, even when the consumer has made no progress yet.
         DrawBatch batch{100, 200, 256, 64, 64, 1};
+        const uint32_t nop[] = {0xc0001000, 0};
+        assert(gfx_ring_submit_async(d, r, nop, 2, true, &batch));
+        assert(!r.pending_writes && r.write_batches == 1 && r.queued_writes == 2);
+        assert(r.wptr == consumed + 256 && r.pending_end > r.wptr);
+        single_step = true;
+        consume(d);
+        writing = false;
+        count = 2;
+        commands[0] = nop[0];
+        commands[1] = nop[1];
+        assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4095, 1));
+        single_step = false;
         count = 6;
         commands[0] = commands[4] = 0xc0001000;
         commands[2] = 0xc0001200; // Second draw's CLEAR_STATE
@@ -167,9 +243,10 @@ void test(const Gen& g) {
         for (unsigned i = 0; i < 128; ++i) r.track(256 + 2 * i, 1);
         assert(r.overlaps(0, 1)); // Table full, wait even for unrelated writes.
         assert(gfx_ring_wait_idle(d, r) && r.wptr == consumed);
-        assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 1);
+        assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 2);
+        pressure(d, r);
     }
-    consumed = r.wptr = (1ull << 32) - 256;
+    consumed = r.wptr = r.done_wptr = (1ull << 32) - 256;
     count = 2;
     commands[0] = 0xc0001000;
     assert(gfx_ring_submit(d, r, commands, count) && consumed == (1ull << 32));
@@ -186,7 +263,18 @@ void test(const Gen& g) {
     consumed = 0;
     assert(gfx_ring_init(d, r));
     stalled = true;
-    assert(!gfx_ring_submit(d, r, commands, count) && !r.ready && r.rptr == 1024);
+    if (g.isa == Isa::kGfx103) {
+        // Never reclaim on RPTR progress alone. A stuck release must
+        // halt the ring before the pending commands are overwritten.
+        const uint32_t size = ring_dwords(d);
+        for (unsigned i = 0; i < size / 256 - 1; ++i) assert(gfx_ring_submit_async(d, r, commands, count));
+        const uint64_t published = r.wptr;
+        d.write(g.rptr, static_cast<uint32_t>(published) & (size - 1));
+        assert(!gfx_ring_submit_async(d, r, commands, count));
+        assert(!r.ready && r.done_wptr == 1024 && r.wptr == published && r.space_waits == 1);
+    } else {
+        assert(!gfx_ring_submit(d, r, commands, count) && !r.ready && r.rptr == 1024);
+    }
     assert(!gfx_ring_submit(d, r, commands, count) && !gfx_ring_init(d, r));
     assert(d.read(me) == 0x15000000 && d.read(grbm) == 4 && d.read(mec) == 0x1234);
     // The CP may consume all command words and stall at EOP. An empty
@@ -214,7 +302,7 @@ bool Device::wait(uint32_t reg, uint32_t mask, uint32_t value, uint32_t timeout)
 
 int main() {
     using namespace fb::rdna;
-    test({Isa::kGfx103, gc103_regs(), 0xf11, 949, 0xa01d4f52, true, 0x3040, 0x30b1, 0x3041, 0x31a0, 0x3043, 0x21c0});
+    test({Isa::kGfx103, gc103_regs(), 0x1012, 949, 0xa01d4f52, true, 0x3040, 0x30b1, 0x3041, 0x31a0, 0x3043, 0x21c0});
     test({Isa::kGfx11, gc11_regs(0x1260, 0xa000, 0x14, 0xd20, 0x10400, 0x16000), 0x20000b0d, 960, 0x914d9892,
           false, 0x30e6, 0x30e7, 0x30ef, 0x30e0, 0x30e9, 0x30e8});
     std::puts("RDNA graphics ring tests passed");

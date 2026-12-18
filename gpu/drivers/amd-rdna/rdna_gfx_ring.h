@@ -1,4 +1,4 @@
-// GFX graphics command processor, one synchronous VMID 0 queue.
+// GFX graphics command processor, one VMID 0 queue.
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <stdint.h>
@@ -16,16 +16,20 @@ struct DrawBatch {
 
 struct GfxRing {
     // VRAM byte ranges referenced since the last idle wait, including the
-    // unpublished tail. Untracked packets or a full table force a wait.
+    // unpublished tail. Untracked packets or a full table conservatively overlap every upload.
     struct Range { uint64_t begin, end; };
     Range busy[128];
     uint32_t busy_count = 0, uploads = 0, upload_waits = 0, queued_writes = 0, ring_drains = 0;
+    uint32_t space_waits = 0;
+    uint64_t space_wait_us = 0;
     bool untracked = false;
     void track(uint64_t start, uint64_t size);
     bool overlaps(uint64_t start, uint64_t size) const;
 
     DrawBatch batch{};
     uint64_t pending_end = 0;
+    bool pending_writes = false;
+    uint32_t write_batches = 0;
     uint32_t draw_batches = 0, batched_draws = 0;
     uint64_t wptr = 0, done_wptr = 0;
     uint32_t offset = 0, rptr = 0, status = 0, fence_seq = 0;
@@ -42,6 +46,8 @@ bool gfx_ring_submit(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t c
 // All other submissions publish immediately, including any pending draws.
 bool gfx_ring_submit_async(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t count, bool clear_state = true,
                            const DrawBatch* batch = nullptr);
+// Consecutive WRITE_DATA packets share one release. A draw, an explicit
+// flush or a wait publishes them before the destination may be consumed.
 bool gfx_ring_write(Device& dev, GfxRing& ring, uint64_t off, const void* data, uint32_t bytes);
 void gfx_ring_flush(Device& dev, GfxRing& ring);
 bool gfx_ring_fence_passed(const Device& dev, const GfxRing& ring, uint32_t seq);

@@ -24,8 +24,8 @@ constexpr uint32_t kBellLower = 0x1dfa, kBellUpper = 0x1dfb;
 constexpr uint32_t kGfxBell = 0x8bu * 8u;
 constexpr uint32_t kGfxBellControl = kGfxBell | (1u << 30);
 // Inline uploads share the RDNA 2 ring with draw packets. Reserve enough
-// space for a frame's streaming traffic and keep the GFX11 layout intact.
-constexpr uint32_t ring_order(Isa isa) { return isa == Isa::kGfx103 ? 17u : 13u; }
+// space for two frames of streaming traffic and keep the GFX11 layout intact.
+constexpr uint32_t ring_order(Isa isa) { return isa == Isa::kGfx103 ? 18u : 13u; }
 constexpr uint32_t ring_dw(Isa isa) { return 2u << ring_order(isa); }
 constexpr uint32_t kRptrMem = ring_dw(Isa::kGfx11) * 4, kWptrMem = kRptrMem + 128;
 constexpr uint32_t kMqd = kRptrMem + 2048, kClear = kRptrMem + 4096, kBytes = kClear + 4096;
@@ -376,7 +376,9 @@ void gfx_ring_flush(Device& d, GfxRing& r) {
     if (!r.pending_end) return;
     Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end, ring_dw(d.isa) - 1};
     r.pending_end = 0;
-    ++r.draw_batches;
+    if (r.pending_writes) ++r.write_batches;
+    else ++r.draw_batches;
+    r.pending_writes = false;
     emit_fence_async(d, r, s);
 }
 
@@ -389,26 +391,60 @@ bool gfx_ring_wait_idle(Device& d, GfxRing& r) {
     return true;
 }
 
+// A RELEASE_MEM fence retires a prefix, even if the CP has started the
+// next submission. Its low word is unambiguous within one ring of work.
+// Never use RPTR here: command fetch can run ahead of memory writes.
+static bool wait_space(Device& d, GfxRing& r, uint64_t required) {
+    const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + fence_offset(d.isa));
+    auto reclaim = [&]() {
+        d.invalidate();
+        const uint32_t advance = abi::le32_to_cpu(*fence) - static_cast<uint32_t>(r.done_wptr);
+        if ((advance & (kAlignDw - 1)) || advance > r.wptr - r.done_wptr) return false;
+        r.done_wptr += advance;
+        if (r.done_wptr < required) return false;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        // The upload hazard table covers all outstanding submissions.
+        // A partial retirement frees ring words only.
+        if (r.done_wptr == r.wptr) {
+            r.busy_count = 0;
+            r.untracked = false;
+        }
+        return true;
+    };
+    if (reclaim()) return true;
+    if (d.isa != Isa::kGfx103) {
+        ++r.ring_drains;
+        return gfx_ring_wait_idle(d, r);
+    }
+    ++r.space_waits;
+    const uint64_t start = d.ring ? usr::clock_us(*d.ring) : 0;
+    for (unsigned i = 0; i < 100000; ++i) {
+        d.delay(10);
+        if (reclaim()) break;
+    }
+    if (start) {
+        const uint64_t end = usr::clock_us(*d.ring);
+        if (end >= start) r.space_wait_us += end - start;
+    }
+    if (r.done_wptr >= required) return true;
+    halt(d, r, false);
+    return false;
+}
+
 static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
                    const DrawBatch* batch, const uint8_t* data, uint64_t off) {
     if (!r.ready || (!pm4 && !data) || !count || count > kGfxMaxDwords) return false;
     // Keep the unpublished tail in the ring. Reserve the final RELEASE_MEM,
     // including the extra alignment unit needed for a one-word NOP.
     const uint32_t need = count + kAlignDw + 32u;
-    if (r.pending_end && (!batch || *batch != r.batch || r.pending_end - r.done_wptr + need > ring_dw(d.isa)))
+    const uint32_t capacity = ring_dw(d.isa) - 1; // never let the producer lap the consumer
+    // WR_CONFIRM orders adjacent ME writes. Never append a draw to them:
+    // it needs the release and cache invalidation at a batch boundary.
+    const bool writes = data && d.isa == Isa::kGfx103;
+    const bool append = r.pending_writes ? writes : batch && *batch == r.batch;
+    if (r.pending_end && (!append || r.pending_end - r.done_wptr + need > capacity))
         gfx_ring_flush(d, r);
-    if (r.wptr - r.done_wptr + need > ring_dw(d.isa)) {
-        // Reclaim only completed submissions. The fence stores the low
-        // 32 bits of the write pointer and at most one ring is outstanding.
-        d.invalidate();
-        const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + fence_offset(d.isa));
-        const uint32_t advance = abi::le32_to_cpu(*fence) - static_cast<uint32_t>(r.done_wptr);
-        if (advance <= r.wptr - r.done_wptr) r.done_wptr += advance;
-        if (r.wptr == r.done_wptr || r.wptr - r.done_wptr + need > ring_dw(d.isa)) {
-            if (r.wptr != r.done_wptr) ++r.ring_drains;
-            if (!gfx_ring_wait_idle(d, r)) return false;
-        }
-    }
+    if (r.wptr - r.done_wptr + need > capacity && !wait_space(d, r, r.wptr + need - capacity)) return false;
     Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.pending_end ? r.pending_end : r.wptr, ring_dw(d.isa) - 1};
     if (!r.pending_end) {
         // Wait for the previous submission's EOP CB/DB flush before starting the next one.
@@ -440,7 +476,10 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
     } else {
         for (uint32_t i = 0; i < count; ++i) s(pm4[i]);
     }
-    if (batch) {
+    if (writes) {
+        r.pending_writes = true;
+        r.pending_end = s.pos;
+    } else if (batch) {
         r.batch = *batch;
         r.pending_end = s.pos;
         ++r.batched_draws;

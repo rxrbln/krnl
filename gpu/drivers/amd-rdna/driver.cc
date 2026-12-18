@@ -220,7 +220,10 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" uploads=", d.gfx.uploads);
     hex(" upload_waits=", d.gfx.upload_waits);
     hex(" queued_writes=", d.gfx.queued_writes);
+    hex(" write_batches=", d.gfx.write_batches);
     hex(" ring_drains=", d.gfx.ring_drains);
+    hex(" space_waits=", d.gfx.space_waits);
+    hex(" space_wait_us=", static_cast<uint32_t>(d.gfx.space_wait_us));
     hex(" draw_clears=", d.hw_clears);
     hex(" draw_noop=", d.hw_noop);
     hex(" code_gen=", d.code_gen);
