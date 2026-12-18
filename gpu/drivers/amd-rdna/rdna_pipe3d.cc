@@ -1370,7 +1370,12 @@ bool clear_quad(Device& d, DrawState& s, uint32_t samples, uint32_t x0, uint32_t
     s.msaa_en = samples > 1, s.sample_mask = ~0u;
     uint32_t cmd[kDrawMaxDw];
     const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
-    return n && gfx_ring_submit_async(d, d.gfx, cmd, n);
+    // A depth-only draw uses only the private arena. Give it a batch
+    // distinct from every colour draw so it stays ordered without making
+    // subsequent uploads to unrelated BOs take the ring write path.
+    const DrawBatch batch{0, s.depth, 0, s.width, s.height, 0};
+    const bool private_z = d.isa == Isa::kGfx103 && samples == 1 && s.depth && !s.shader_mask;
+    return n && gfx_ring_submit_async(d, d.gfx, cmd, n, true, private_z ? &batch : nullptr);
 }
 
 // Colour by the compute fill, depth in the resident tiles when that is all.
@@ -1493,7 +1498,14 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
         self->pipe_reason = "scissored depth layout";
         return false;
     }
-    bool need_quad = partial_z;
+    // A second frame can clear the same resident depth tiles behind the
+    // first frame's draws. The compute fill would first drain the graphics
+    // queue. Keep it for a new attachment, where it also reserves the tiles
+    // before any new draw descriptors can be allocated over them.
+    const bool resident_z = !zscissored && depth && !stencil && d.isa == Isa::kGfx103 && d.gfx.ready &&
+                            !d.solid.vs.empty() && !d.solid.ps.empty() && depth_resident(d, host_surface(d, z)) &&
+                            depth_reserve(d) <= d.render_bytes / 2;
+    bool need_quad = partial_z || resident_z;
     if (op.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const auto& c = st.color[i];
@@ -1562,10 +1574,10 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     if ((depth || stencil) && zw && zh) {
         const P::Surface zs = host_surface(d, z);
         const float v = gpu::fmath::clamp(op.depth, 0.f, 1.f);
-        if (partial_z) {
-            // Preserve untouched depth and the separate stencil plane. Use
-            // the same UNORM quantisation as the full-surface clear below.
-            if (!depth_acquire(d, zs, layout)) return false;
+        if (partial_z || (resident_z && depth_resident(d, zs))) {
+            // A colour clear above can resolve an aliased attachment.
+            // Only partial clears need to load any nonresident depth.
+            if (partial_z && !depth_acquire(d, zs, layout)) return false;
             float native = v;
             if (z.fmt == F::kZ16Unorm) native = float(static_cast<uint32_t>(v * 65535.0f + 0.5f)) / 65535.0f;
             if (z.fmt == F::kZ24UnormS8Uint) native = float(gpu::sw::unorm24(v)) / 16777215.f;
@@ -1574,6 +1586,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
             s.depth = d.mc + d.render, s.depth_write = true, s.depth_func = abi::PipeCompare::kAlways;
             const float rgba[4]{};
             if (!clear_quad(d, s, 1, zx, zy, zw, zh, native, rgba)) return false;
+            if (resident_z) ++d.z_queued;
             d.z_dirty = true;
         } else if (z.fmt == F::kZ16Unorm) {
             const uint32_t q16 = static_cast<uint32_t>(v * 65535.0f + 0.5f);
@@ -2117,12 +2130,12 @@ QueryState query_result(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
 uint64_t rdna_fence(FbDev* self) {
     auto& d = *reinterpret_cast<Device*>(self);
     gfx_ring_flush(d, d.gfx);
-    return d.gfx.ready ? uint64_t{d.gfx.fence_seq} : 0;
+    return d.gfx.ready ? d.gfx.wptr : 0;
 }
 
 bool rdna_fence_passed(FbDev* self, uint64_t token) {
     auto& d = *reinterpret_cast<Device*>(self);
-    return !token || !d.gfx.ready || gfx_ring_fence_passed(d, d.gfx, static_cast<uint32_t>(token));
+    return token <= d.gfx.done_wptr || !d.gfx.ready || gfx_ring_fence_passed(d, d.gfx, static_cast<uint32_t>(token));
 }
 
 } // namespace

@@ -143,8 +143,10 @@ struct FbDev {
     size_t         edid_len  = 0;
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
     void (*hw_get_modes)(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
-    bool buffered_flip = false; // hw_set_scanout waits for queued rendering and confirms the display latch
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
+    // Immediately latch a buffer after its nonzero hw_fence token passes.
+    // Subsequent rendering may be in flight, but must leave this buffer alone.
+    bool (*hw_flip_fenced)(FbDev* self, uint32_t vram_off, uint64_t token) = nullptr;
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
     // Optional: the process ends and others get its memory: returns once the device writes to none of it.

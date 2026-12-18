@@ -2072,6 +2072,8 @@ bool needs_shaders(GpuCmdOp op) {
 
 } // namespace
 
+void pipe_invalidate_draw(PipeClient& pc) { pc.resolved_draw = false; }
+
 int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budget) {
     const FixedScope scope(pc.fixed);
     return pc.copy.more ? tex_copy_turn(dev, pc, file, budget) : fixed_draw(dev, pc, file, budget);

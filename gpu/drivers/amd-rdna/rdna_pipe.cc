@@ -509,7 +509,8 @@ bool depth_resolve_host(Device& d, uintptr_t start, uint64_t size) {
     return true;
 }
 
-static bool same_depth(const P::Surface& z, const P::Surface& zs) {
+bool depth_resident(const Device& d, const P::Surface& zs) {
+    const auto& z = d.cached_z;
     return z.valid() && z.mem.vram == zs.mem.vram && z.mem.size == zs.mem.size && z.fmt == zs.fmt &&
            z.width == zs.width && z.height == zs.height && z.pitch == zs.pitch &&
            z.samples == zs.samples && z.layers == zs.layers && !zs.tiling && !zs.driver_zs;
@@ -522,7 +523,7 @@ bool depth_clear_tiles(Device& d, const P::Surface& zs, uint32_t bits) {
     Range linear;
     if (!d.render || zs.mem.vram < reinterpret_cast<uintptr_t>(d.base.pixels) + d.base.fb_bytes ||
         !linear_depth(d, zs, linear) || !layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
-        layout.bytes > d.render_bytes || (!same_depth(d.cached_z, zs) && !depth_resolve(d))) return false;
+        layout.bytes > d.render_bytes || (!depth_resident(d, zs) && !depth_resolve(d))) return false;
     Layout l;
     l.ranges[0] = {0, layout.bytes, d.render, false, true};
     constexpr uint32_t tile = 65536;
@@ -533,7 +534,7 @@ bool depth_clear_tiles(Device& d, const P::Surface& zs, uint32_t bits) {
 }
 
 bool depth_acquire(Device& d, const P::Surface& zs, const DepthLayout& layout) {
-    if (same_depth(d.cached_z, zs)) return d.queue.ready;
+    if (depth_resident(d, zs)) return d.queue.ready;
     if (!depth_resolve(d) || !depth_convert(d, zs, d.render, layout, false)) return false;
     ++d.z_loads;
     d.cached_z = zs;

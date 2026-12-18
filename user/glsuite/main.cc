@@ -210,6 +210,30 @@ bool check_present() {
     glClear(GL_COLOR_BUFFER_BIT);
     ok = visible("front clear", 255) && ok;
     glDrawBuffer(GL_BACK);
+    if (glHasDepthBuffer()) {
+        // Render several frames without finishing. A stale depth clear
+        // changes which colour wins at z = 0.5. Five swaps per check
+        // cycles the sampled image across all three buffers.
+        g_W = static_cast<int>(glGetWidth());
+        g_H = static_cast<int>(glGetHeight());
+        reset_state();
+        set_ortho_2d();
+        glEnable(GL_DEPTH_TEST);
+        for (int i = 0; i < 30 && ok; ++i) {
+            glClearDepth((i & 1) ? 0.75 : 0.25);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glDepthFunc(GL_LESS);
+            glColor3ub(255, 255, 255);
+            draw_quad(0, 0, g_W, g_H);
+            glDepthFunc(GL_GREATER);
+            glColor3ub(0, 0, 0);
+            draw_quad(0, 0, g_W, g_H);
+            glSwapBuffers(false);
+            if (i % 5 == 4) ok = visible("queued depth clear", (i & 1) ? 255 : 0);
+        }
+        glClearDepth(1.0);
+        reset_state();
+    }
     close(fd);
     return ok;
 }

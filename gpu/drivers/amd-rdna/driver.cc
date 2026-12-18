@@ -56,18 +56,33 @@ bool plane_flip(Device& d, uint64_t address, bool immediate) {
            plane_address(d, h + kInUse) == address;
 }
 
-bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
+bool switch_plane(FbDev* self, uint32_t off, bool vsync, uint64_t token) {
     Device& d = *reinterpret_cast<Device*>(self);
     if (!d.hubp || (off & 255u) || uint64_t{off} + self->fb_bytes > self->vram_bytes) return false;
     if (off && (d.flip_timeouts || !d.gfx.ready)) return false;
-    if (d.gfx.ready && !gfx_ring_wait_idle(d, d.gfx) && off) return false;
+    if (token) {
+        // A token is the full published write pointer. Only its low word
+        // reaches memory, and at most one ring lies beyond done_wptr.
+        if (!d.gfx.ready || token > d.gfx.wptr) return false;
+        if (token > d.gfx.done_wptr && !gfx_ring_wait(d, d.gfx, static_cast<uint32_t>(token))) return false;
+    } else if (d.gfx.ready && !gfx_ring_wait_idle(d, d.gfx) && off) return false;
     d.flush();
     if (plane_flip(d, d.boot_scanout + off, !vsync)) return true;
     ++d.flip_timeouts;
     // Return to the boot framebuffer before falling back to copies. If
     // restore also fails, keep all potentially displayed allocations held.
+    // A later frame might still be writing the boot buffer.
+    if (token && !gfx_ring_wait_idle(d, d.gfx)) self->hw_lost = true;
     if (!plane_flip(d, d.boot_scanout, true)) self->hw_lost = true;
     return false;
+}
+
+bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
+    return switch_plane(self, off, vsync, 0);
+}
+
+bool flip_fenced(FbDev* self, uint32_t off, uint64_t token) {
+    return token && switch_plane(self, off, false, token);
 }
 
 void attach_scanout(Device& d) {
@@ -94,7 +109,7 @@ void attach_scanout(Device& d) {
     d.boot_flip = d.read(match + kFlip);
     d.boot_scanout = base + boot;
     b.hw_set_scanout = set_scanout;
-    b.buffered_flip = true;
+    b.hw_flip_fenced = flip_fenced;
 }
 
 void status(FbDev* self, gpu::Vec<char>& out) {
@@ -193,6 +208,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" direct_ib=", d.direct_ib);
     hex(" clears=", d.clears);
     hex(" z_loads=", d.z_loads);
+    hex(" z_queued=", d.z_queued);
     hex(" z_stores=", d.z_stores);
     hex(" z_idle=", d.z_idle);
     hex(" z_host=", d.z_host);

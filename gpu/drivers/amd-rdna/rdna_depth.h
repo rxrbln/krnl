@@ -18,6 +18,7 @@ bool depth_fill(Device& d, const gpu::pipe::Surface& zs, uint32_t value, uint32_
 // The render arena's first tiles can stay resident across draws. The caller
 // marks z_dirty after a depth write, resolves before linear access or reuse,
 // and may discard a freed or completely overwritten depth attachment.
+bool depth_resident(const Device& d, const gpu::pipe::Surface& zs);
 bool depth_clear_tiles(Device& d, const gpu::pipe::Surface& zs, uint32_t bits);
 bool depth_acquire(Device& d, const gpu::pipe::Surface& zs, const DepthLayout& layout);
 bool depth_resolve(Device& d);

@@ -118,7 +118,9 @@ enum : uint32_t {
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
 
 // End-of-stream, full-screen, non-vsync kPresent. Success acknowledges submission.
-// The server finishes displaying the frame before executing the next request.
+// The next stream may render a third image. The previous front becomes
+// reusable when the next present is acknowledged. Reads of the display,
+// front-buffer access and closing the file retire pending presentation.
 constexpr uint32_t kPageFlipFlagBuffered = 1u << 1;
 
 // kReadPixels flags: pixels in the surface's own format, every row padded to 4 bytes (not for mip levels)

@@ -209,6 +209,7 @@ struct DrmClientCtx {
     uint8_t      stencil_ref = 0u, stencil_mask = 0xFFu, stencil_writemask = 0xFFu;
     bool         z_is_24s8 = false;
     abi::DrmResp last_resp{};
+    int32_t flip_error = 0; // asynchronous failure, reported on the next submit
     gpusrv::PipeClient* pipe = nullptr; // pipe command state, created on first use
     gpusrv::Losses losses;
     uint32_t     epoch = 0u; // g_epoch at its open: a file from before a lost ring stays refused
@@ -440,13 +441,17 @@ struct SurfaceView {
 };
 
 uint64_t g_flips, g_copies, g_buffered, g_flip_waits, g_cs_reads; // presented and queued images
-// One slot, owned by the dispatch loop. Only the last command may fill it.
-// Neither the file nor its BO can go away before the loop handles another request.
+uint64_t g_overlap, g_two_frames;
+// Triple buffering permits one queued image, one on screen and a third
+// being rendered. Retire the queued image before reusing either older BO.
 struct BufferedFlip {
     DrmClientCtx* client;
     uint32_t handle;
     SurfaceView src;
+    uint64_t fence, draws;
+    bool overlapped;
 } g_flip{};
+void finish_flip(fb::FbDev* dev);
 uint32_t g_scanout;         // video memory offset the display reads
 uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the screen's
 bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients that flip, or only draw, get the driver's layout
@@ -605,6 +610,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
 bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, bool depth_attachment) {
     out = {};
     if (!dev || !dev->pixels) return false;
+    if (g_flip.client && handle == abi::kDrmHandleScanout) finish_flip(dev);
     if (handle == abi::kDrmHandleScanout) {
         const DrmClientCtx* c = find_drm_file(file);
         if (!c || !can_access_scanout(c->client_pid, c->client_uid)) return false;
@@ -617,6 +623,8 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
     const GemBo* b = gem_find(handle);
     if (!b || (!b->pixels && !b->color.tiling) || !bo_accessible(*b, file)) return false;
     const GemBo& bo = *b;
+    if (g_flip.client && bo.in_vram && (bo.vram_off == g_scanout || bo.vram_off == g_flip.src.vram_off))
+        finish_flip(dev);
     if (!depth_attachment && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
     out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
@@ -659,20 +667,37 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
     return r;
 }
 
-// The stream flush guard has rung the doorbell and the producer has its
-// reply. It can now prepare the next buffer while show waits for rendering.
-// Finish even if the producer makes no further calls or has already exited.
+// Wait only for this image. A newer command stream may already be on
+// the same ring. Clear the slot before any fallback resolves a BO.
 void finish_flip(fb::FbDev* dev) {
     if (!g_flip.client) return;
     DrmClientCtx& c = *g_flip.client;
     g_flip.client = nullptr;
-    if (dev->hw_fence && dev->hw_fence_passed) {
-        const uint64_t seq = dev->hw_fence(dev);
-        if (seq && !dev->hw_fence_passed(dev, seq)) ++g_flip_waits;
+    if (file_lost(dev, c)) {
+        c.flip_error = abi::kErrReset;
+        return;
     }
-    const WorkScope scope(dev, c.losses);
-    const int32_t r = present(dev, c, g_flip.handle, g_flip.src, true, false, 0, 0, 0, 0, dev->width, dev->height);
-    if (r) c.last_resp.status = r;
+    const uint32_t off = static_cast<uint32_t>(g_flip.src.vram_off);
+    if (dev->hw_flip_fenced(dev, off, g_flip.fence)) {
+        g_scanout = off, g_scanout_pitch = 0;
+        ++g_flips;
+        note_shown(c, g_flip.handle);
+    } else {
+        c.flip_error = dev->hw_lost ? abi::kErrReset :
+            present(dev, c, g_flip.handle, g_flip.src, true, false, 0, 0, 0, 0, dev->width, dev->height);
+    }
+}
+
+// Count only published graphics work, never a CPU-side queued request.
+// A second end-of-frame fence before the first completes is stronger
+// evidence than just a draw from the following frame.
+void check_overlap(fb::FbDev* dev, bool end) {
+    if (!g_flip.client || dev->hw_lost || (g_flip.overlapped && !end) ||
+        gpusrv::g_pipe_hw_draws == g_flip.draws) return;
+    const uint64_t next = dev->hw_fence(dev);
+    if (!next || next == g_flip.fence || dev->hw_fence_passed(dev, g_flip.fence)) return;
+    if (!g_flip.overlapped) ++g_overlap, g_flip.overlapped = true;
+    if (end) ++g_two_frames;
 }
 
 void surf_clear_z16(fb::FbDev* dev, const SurfaceView& zbuf, uint16_t z16) {
@@ -1000,7 +1025,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
     uint32_t slice = kCsVerts;
     struct HwFlushGuard {
         fb::FbDev* d;
-        ~HwFlushGuard() { if (d && d->hw_flush && !d->hw_lost) d->hw_flush(d); }
+        ~HwFlushGuard() {
+            if (d && d->hw_flush && !d->hw_lost) d->hw_flush(d);
+            check_overlap(d, false);
+        }
     } flush_guard{dev};
     if (lost) {
     } else if (gpusrv::pipe_is_fixed(cctx.pipe)) {
@@ -1061,6 +1089,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             }
         }
         auto arg = [&](uint16_t idx) -> uint32_t { return abi::rd_le32(cmd + static_cast<size_t>(idx) * 4u); };
+        if (g_flip.client && !gpusrv::is_pipe_op(op) && op != abi::GpuCmdOp::kNop) {
+            if (op == abi::GpuCmdOp::kPresent) check_overlap(dev, true);
+            finish_flip(dev);
+        }
         if (op == abi::GpuCmdOp::kNop) {
             // No-op
         } else if (lost && gpusrv::is_pipe_op(op)) {
@@ -1089,9 +1121,15 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
                 // around a smaller rectangle the screen stays as it is
                 const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
-                if (!lost && whole && !vsync && dev->buffered_flip && (arg(6) & abi::kPageFlipFlagBuffered) &&
-                    off + words * 4u == cs_bytes && !src.color.tiling && src.bpp == 32u && flippable(dev, src)) {
-                    g_flip = {&cctx, arg(1), src};
+                const bool buffered = !lost && whole && !vsync && dev->hw_flip_fenced &&
+                    (arg(6) & abi::kPageFlipFlagBuffered) && off + words * 4u == cs_bytes &&
+                    !src.color.tiling && src.bpp == 32u && src.vram_off < vram_total(dev) && flippable(dev, src);
+                const uint64_t fence = buffered ? dev->hw_fence(dev) : 0;
+                if (fence) {
+                    g_flip = {&cctx, arg(1), src, fence, gpusrv::g_pipe_hw_draws, false};
+                    // Recheck even unchanged bindings for front-buffer aliases.
+                    if (cctx.pipe) gpusrv::pipe_invalidate_draw(*cctx.pipe);
+                    if (!dev->hw_fence_passed(dev, fence)) ++g_flip_waits;
                     ++g_buffered;
                 } else if (const int32_t r = present(dev, cctx, arg(1), src, whole, vsync, arg(2), arg(3), arg(2), arg(3), w, h))
                     return r;
@@ -2100,7 +2138,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     resp.bpp = dev->bpp;
     resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
                 (dev->hw_set_scanout ? abi::kDrmCapHwScanout : 0u) |
-                (dev->buffered_flip ? abi::kDrmCapBufferedFlip : 0u) |
+                (dev->hw_flip_fenced ? abi::kDrmCapBufferedFlip : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u) |
                 (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
@@ -2118,6 +2156,13 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
 
     const WorkScope scope(dev, cctx.losses);
     const auto op = static_cast<abi::DrmOp>(req.op);
+    if (op != abi::DrmOp::kCsSubmit) finish_flip(dev);
+    if (op == abi::DrmOp::kCsSubmit && cctx.flip_error) {
+        resp.status = cctx.flip_error;
+        cctx.flip_error = 0;
+        cctx.last_resp = resp;
+        return;
+    }
     if (op == abi::DrmOp::kGetResources) {
         resp.status = 0;
         resp.handle = g_active_crtc_handle;
@@ -2506,6 +2551,7 @@ bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev, bool& held) {
     }
     if (!next) return false;
     next->cs_turn = ++turns;
+    if (g_flip.client != next) finish_flip(dev);
     continue_drm_cs(ring, dev, *next);
     return true;
 }
@@ -2572,17 +2618,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
-        finish_flip(dev);
+        if (g_flip.client && (dev->hw_lost || dev->hw_fence_passed(dev, g_flip.fence))) finish_flip(dev);
         // unfinished command streams and new requests take turns
         bool held = false;
         const bool busy = continue_any_cs(ring, dev, held);
-        finish_flip(dev); // a resumed stream may also have ended with kPresent
+        // A quiet client must still get its last frame. A timeout falls
+        // through to the driver's bounded fence wait, including hang recovery.
+        held |= g_flip.client != nullptr;
         awake = (awake || busy) && dev && dev->hw_rest;
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         usr::stop_ends_wait(recv);
         const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
+        if (g_flip.client && (usr::stop_requested() || r <= 0 || static_cast<int32_t>(msg.reserved) != ep_drm ||
+            msg.fid != g_flip.client->file.fid || msg.client_id != g_flip.client->client_pid ||
+            (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) && msg.op != static_cast<uint32_t>(abi::OpCode::kWrite))))
+            finish_flip(dev);
         if (usr::stop_requested()) {
             dev->hw_stop(dev);
             cons_log(ring, "stopped", nullptr, nullptr, 0, "");
@@ -2666,9 +2718,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);
                     gpusrv::pipe_sw_stats(out);
                     app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
-                    if (dev->buffered_flip) {
+                    if (dev->hw_flip_fenced) {
                         app_s(" buffered="), app_u(g_buffered), app_s(" flip_waits="), app_u(g_flip_waits);
                         app_s(" cs_reads="), app_u(g_cs_reads);
+                        app_s(" overlap="), app_u(g_overlap), app_s(" two_frames="), app_u(g_two_frames);
                     }
                     if (dev->linear_tex) app_s(" tile_tex="), app_u(g_tile_tex);
                     if (dev->color_layout) {
