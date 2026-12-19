@@ -952,7 +952,7 @@ constexpr uint32_t stencil_bytes_1x(uint32_t w, uint32_t h) {
 uint32_t depth_reserve(const Device& d) {
     if (!d.cached_z.valid()) return 0;
     DepthLayout l;
-    if (!l.init(d.isa, d.read(d.regs.gb_addr_config), d.cached_z.width, d.cached_z.height)) return d.render_bytes;
+    if (!l.init(d.isa, d.addr_config, d.cached_z.width, d.cached_z.height)) return d.render_bytes;
     return l.bytes + (d.s_cached ? stencil_bytes_1x(d.cached_z.width, d.cached_z.height) : 0u);
 }
 
@@ -1213,7 +1213,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
                     DepthLayout layout;
                     const P::Surface zs = host_surface(d, zs_lyr);
                     const uint32_t sb = st.ds.stencil ? stencil_bytes_1x(zs.width, zs.height) : 0u;
-                    if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
+                    if (!layout.init(d.isa, d.addr_config, zs.width, zs.height) ||
                         layout.bytes + sb > d.render_bytes / 2) return false;
                     if (!depth_acquire(d, zs, layout)) return false;
                     s.depth = d.mc + d.render;
@@ -1397,7 +1397,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             DepthLayout layout;
             const P::Surface zs = host_surface(d, st.zs);
             const uint32_t sb = st.ds.stencil ? stencil_bytes_1x(zs.width, zs.height) : 0u;
-            if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
+            if (!layout.init(d.isa, d.addr_config, zs.width, zs.height) ||
                 layout.bytes + sb > d.render_bytes / 2) {
                 self->pipe_reason = "depth size";
                 return false;
@@ -1935,7 +1935,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     bool quad_color[P::kMaxTargets]{};
     DepthLayout layout;
     if (partial_z && (!d.gfx.ready || d.solid.vs.empty() || d.solid.ps.empty() ||
-                      !layout.init(d.isa, d.read(d.regs.gb_addr_config), z.width, z.height) ||
+                      !layout.init(d.isa, d.addr_config, z.width, z.height) ||
                       layout.bytes > d.render_bytes / 2)) {
         self->pipe_reason = "scissored depth layout";
         return false;
@@ -2416,7 +2416,7 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
             } else {
                 DepthLayout dl;
                 const P::Surface zs = host_surface(d, ds);
-                if (!dl.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
+                if (!dl.init(d.isa, d.addr_config, zs.width, zs.height) ||
                     dl.bytes > d.render_bytes / 2 || !depth_acquire(d, zs, dl)) return false;
                 s.depth = d.mc + d.render;
             }
@@ -2684,6 +2684,9 @@ P::Shader* graphics_create(Device& d, const S::Module& ir) {
 void graphics_destroy(P::Shader* sh) { gpu::destroy(prog(sh)); }
 
 void attach_pipe3d(Device& d) {
+    // The tiling configuration is fixed for this device. A PCIe register
+    // read in every depth layout calculation serializes queued CPU writes.
+    d.addr_config = d.read(d.regs.gb_addr_config);
     if (!d.code) {
         for (uint32_t size = 4u << 20; size >= (256u << 10); size >>= 1)
             if ((d.code = d.alloc(size, 65536))) {
