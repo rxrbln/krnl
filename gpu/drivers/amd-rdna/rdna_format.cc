@@ -364,15 +364,15 @@ bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char
         return false;
     }
     if (uses_border) {
-        // Only the fixed border colours; their swizzle must not depend on the view.
+        // The image DST_SEL applies to fixed border colours as well as texels.
+        // Match the sampler before swizzling: an RGB view supplies alpha one
+        // even for transparent black. GL_CLAMP keeps its half-border filter.
         const bool integer = P::fmt_is_integer(t.fmt);
         const uint32_t one = integer ? 1u : 0x3f800000u;
         uint32_t v[4];
         __builtin_memcpy(v, s.border, sizeof v);
-        bool ident = true;
-        for (uint8_t c = 0; c < 4; ++c) ident &= t.swizzle[c] == c;
-        if (ident && !v[0] && !v[1] && !v[2] && (!v[3] || v[3] == one)) border = v[3] ? 1 : 0;
-        else if (ident && v[0] == one && v[1] == one && v[2] == one && v[3] == one) border = 2;
+        if (!v[0] && !v[1] && !v[2] && (!v[3] || v[3] == one)) border = v[3] ? 1 : 0;
+        else if (v[0] == one && v[1] == one && v[2] == one && v[3] == one) border = 2;
         else {
             why = "border colour";
             return false;

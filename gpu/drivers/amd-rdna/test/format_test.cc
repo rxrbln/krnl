@@ -148,6 +148,18 @@ void samplers() {
     s.wrap[0] = abi::PipeWrap::kClamp, s.max_aniso = 8, s.lod_bias = 0.5f;
     assert(sampler_descriptor(Isa::kGfx11, b, w, why));
     assert(w[0] == (4u | 2u << 3 | 1u << 6 | 3u << 9) && w[2] == (128u | 3u << 20 | 3u << 22 | 2u << 26));
+    // RGB selects constant alpha one. DST_SEL supplies it even for a zero border.
+    b.tex.swizzle[3] = abi::kPipeSwz1;
+    assert(sampler_descriptor(Isa::kGfx103, b, w, why) && (w[0] & 7) == 4 && w[3] == 0);
+    // An intensity view replicates red, including at a clamped border. The
+    // sampler descriptor must still encode the original opaque black.
+    b.tex.swizzle[1] = b.tex.swizzle[2] = b.tex.swizzle[3] = abi::kPipeSwzR;
+    s.border[3] = 1.0f;
+    assert(sampler_descriptor(Isa::kGfx103, b, w, why) && w[3] == 1u << 30);
+    s.border[0] = 0.5f;
+    assert(!sampler_descriptor(Isa::kGfx103, b, w, why) && why);
+    s.border[0] = 0.0f;
+    b.tex.swizzle[1] = abi::kPipeSwzG, b.tex.swizzle[2] = abi::kPipeSwzB, b.tex.swizzle[3] = abi::kPipeSwzA;
     // Border colours: fixed ones only.
     s.max_aniso = 1, s.wrap[0] = abi::PipeWrap::kClampToBorder;
     s.border[3] = 1.0f;
