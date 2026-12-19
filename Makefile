@@ -271,6 +271,14 @@ KERN_OBJS := \
 	$(KERN_DIR)/pmm.o \
 	$(KERN_DIR)/elf.o \
 	$(KERN_DIR)/pci.o \
+	$(KERN_DIR)/bus.o \
+	$(KERN_DIR)/irq.o \
+	$(KERN_DIR)/debug.o \
+	$(KERN_DIR)/reboot.o \
+	$(KERN_DIR)/mm.o \
+	$(KERN_DIR)/ipc.o \
+	$(KERN_DIR)/vfs.o \
+	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
 ifneq ($(filter x86 ppc,$(ARCH)),)
@@ -1765,12 +1773,30 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_mali400.o \
+	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_matrox.o \
+	$(USER_DIR)/fb_matrox_mga_display.o \
+	$(USER_DIR)/fb_matrox_mga_2d.o \
+	$(USER_DIR)/fb_matrox_mga_3d.o \
 	$(USER_DIR)/fb_radeon.o \
+	$(USER_DIR)/fb_radeon_radeon_display.o \
+	$(USER_DIR)/fb_radeon_radeon_2d.o \
+	$(USER_DIR)/fb_radeon_radeon_3d.o \
 	$(USER_DIR)/fb_r300.o \
+	$(USER_DIR)/fb_r300_r300_display.o \
+	$(USER_DIR)/fb_r300_r300_2d.o \
+	$(USER_DIR)/fb_r300_r300_shader.o \
+	$(USER_DIR)/fb_r300_r300_3d.o \
 	$(USER_DIR)/fb_r600.o \
+	$(USER_DIR)/fb_r600_r600_display.o \
+	$(USER_DIR)/fb_r600_r600_2d.o \
+	$(USER_DIR)/fb_r600_r600_shader.o \
+	$(USER_DIR)/fb_r600_r600_3d.o \
 	$(RDNA_OBJS) \
 	$(USER_DIR)/fb_gcn.o \
+	$(USER_DIR)/fb_gcn_display.o \
+	$(USER_DIR)/fb_gcn_2d.o \
+	$(USER_DIR)/fb_gcn_3d.o \
 	$(USER_DIR)/fb_gcn_cg.o \
 	$(USER_DIR)/fb_gcn_pipe.o \
 	$(USER_DIR)/fb_gcn_gart.o \
@@ -1785,13 +1811,23 @@ FB_DRV_OBJS := \
 	$(XE_OBJS) \
 	$(GEN6_OBJS) \
 	$(USER_DIR)/fb_i915.o \
+	$(USER_DIR)/fb_i915_i915_display.o \
+	$(USER_DIR)/fb_i915_i915_2d.o \
+	$(USER_DIR)/fb_i915_i915_3d.o \
 	$(USER_DIR)/fb_pvr_sgx.o \
 	$(USER_DIR)/fb_pvr_sgx_usse.o \
 	$(USER_DIR)/fb_pvr_sgx_frame.o \
 	$(USER_DIR)/fb_pvr_sgx_pipe.o \
 	$(USER_DIR)/fb_poulsbo.o \
+	$(USER_DIR)/fb_poulsbo_poulsbo_display.o \
+	$(USER_DIR)/fb_poulsbo_poulsbo_2d.o \
 	$(USER_DIR)/fb_i965.o \
+	$(USER_DIR)/fb_i965_i965_display.o \
+	$(USER_DIR)/fb_i965_i965_2d.o \
+	$(USER_DIR)/fb_i965_i965_shader.o \
+	$(USER_DIR)/fb_i965_i965_3d.o \
 	$(USER_DIR)/fb_virgl.o \
+	$(USER_DIR)/fb_virgl_hooks.o \
 	$(USER_DIR)/fb_virgl_tgsi.o \
 	$(USER_DIR)/fb_virgl_pipe.o \
 	$(USER_DIR)/fb_bochs.o
@@ -1852,23 +1888,43 @@ $(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_mali400.o: gpu/drivers/mali-400/driver.cc $(wildcard gpu/drivers/mali-400/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+MALI400_HDRS := $(wildcard gpu/drivers/mali-400/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/fb_mali400.o: gpu/drivers/mali-400/driver.cc $(MALI400_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc gpu/drivers/matrox-mga/mmio.h gpu/drivers/matrox-mga/state.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc gpu/drivers/ati-radeon/mmio.h gpu/drivers/ati-radeon/state.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+RADEON_HDRS := $(wildcard gpu/drivers/ati-radeon/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(RADEON_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_radeon_%.o: gpu/drivers/ati-radeon/%.cc $(RADEON_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+R300_HDRS := $(wildcard gpu/drivers/amd-r300/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(R300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_r300_%.o: gpu/drivers/amd-r300/%.cc $(R300_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+R600_HDRS := $(wildcard gpu/drivers/amd-r600/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(R600_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_r600_%.o: gpu/drivers/amd-r600/%.cc $(R600_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1878,29 +1934,13 @@ $(USER_DIR)/fb_rdna_%.o: gpu/drivers/amd-rdna/%.cc $(RDNA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-GCN_HDRS := gpu/drivers/amd-gcn/gcn_internal.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+GCN_HDRS := $(wildcard gpu/drivers/amd-gcn/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(GCN_HDRS) gpu/drivers/common/amd_fw.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_gcn_cg.o: gpu/drivers/amd-gcn/gcn_cg.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_pipe.o: gpu/drivers/amd-gcn/gcn_pipe.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_gart.o: gpu/drivers/amd-gcn/gcn_gart.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_tiling.o: gpu/drivers/amd-gcn/gcn_tiling.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_ring.o: gpu/drivers/amd-gcn/gcn_ring.cc $(GCN_HDRS)
+$(USER_DIR)/fb_gcn_%.o: gpu/drivers/amd-gcn/gcn_%.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1963,7 +2003,11 @@ $(USER_DIR)/fb_common_agp.o: gpu/drivers/common/agp.cc gpu/drivers/common/agp.h 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc gpu/drivers/intel-i915/mmio.h gpu/drivers/intel-i915/state.h gpu/drivers/intel-common/display_i915.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+I915_HDRS := $(wildcard gpu/drivers/intel-i915/*.h) gpu/drivers/intel-common/display_i915.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc $(I915_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i915_%.o: gpu/drivers/intel-i915/%.cc $(I915_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1987,15 +2031,28 @@ $(USER_DIR)/fb_pvr_sgx_pipe.o: gpu/drivers/pvr-sgx/pipe.cc $(PVR_SGX_HDRS) $(FB_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+POULSBO_HDRS := $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc $(POULSBO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_poulsbo_%.o: gpu/drivers/intel-poulsbo/%.cc $(POULSBO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+I965_HDRS := $(wildcard gpu/drivers/intel-i965/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc $(I965_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i965_%.o: gpu/drivers/intel-i965/%.cc $(I965_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+VIRGL_HDRS := $(wildcard gpu/drivers/virtio-gpu/*.h) $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc $(VIRGL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_virgl_hooks.o: gpu/drivers/virtio-gpu/virgl_hooks.cc $(VIRGL_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -2243,6 +2300,14 @@ $(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/vfs.o: kern/vfs.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/%.o: kern/%.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
