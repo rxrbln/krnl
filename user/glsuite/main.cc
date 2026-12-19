@@ -1688,6 +1688,42 @@ extern "C" int main(int argc, char** argv) {
         glBindVertexArray(vao[0]);
         check("vertex_array_deleted", glGetError() == GL_INVALID_OPERATION);
 
+        // Keep earlier draws live through several wraps of streamed storage.
+        // A partial update must preserve the rest of the latest replacement.
+        {
+            constexpr int kDraws = 40;
+            GLuint array = 0, buf[2]{};
+            glGenVertexArrays(1, &array), glBindVertexArray(array);
+            glGenBuffers(2, buf);
+            glBindBuffer(GL_ARRAY_BUFFER, buf[0]);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf[1]);
+            glVertexPointer(2, GL_FLOAT, 0, nullptr);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glClear(GL_COLOR_BUFFER_BIT);
+            for (int i = 0; i < kDraws; ++i) {
+                const GLfloat x = i * 4.0f;
+                const GLfloat v[] = {x, 0, x + 4, 0, x + 4, 8, x, 8};
+                const GLushort idx[] = {0, 1, 2, 0, 2, 3};
+                glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STREAM_DRAW);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_DYNAMIC_DRAW);
+                glColor3ub(static_cast<GLubyte>(5 * i), 255, 0);
+                glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+            }
+            const GLfloat right[] = {kDraws * 4 + 4, 0, kDraws * 4 + 4, 8};
+            glBufferSubData(GL_ARRAY_BUFFER, 2 * sizeof(GLfloat), sizeof(right), right);
+            glColor3ub(0, 0, 255);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+            uint8_t row[kDraws + 1][4][4]{};
+            glReadPixels(0, 3, 4 * (kDraws + 1), 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+            bool valid = true;
+            for (int i = 0; i < kDraws - 1; ++i) valid &= near_rgb(row[i][2], 5 * i, 255, 0, 2);
+            valid &= near_rgb(row[kDraws - 1][2], 0, 0, 255, 2) && near_rgb(row[kDraws][2], 0, 0, 255, 2);
+            glColor3f(1, 1, 1);
+            glBindVertexArray(0), glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glDeleteVertexArrays(1, &array), glDeleteBuffers(2, buf);
+            check("stream_replacement", valid && glGetError() == GL_NO_ERROR);
+        }
+
         if (ext && strstr(ext, "GL_ARB_fragment_shader")) {
             // Alpha test of a user program: alpha is the uniform, one quad per function and reference value
             const char* fs_s = "uniform float a;\nvoid main() { if (a < 0.0) { gl_FragColor = vec4(1.0); return; }"
