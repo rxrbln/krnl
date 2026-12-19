@@ -111,7 +111,7 @@ struct DrawState {
     uint64_t esgs = 0;
     uint32_t gs_user[16]{}, gs_user_count = 0, gs_vgprs = 0, gs_lds_bytes = 0;
     uint32_t gs_onchip_cntl = 0, gs_out_prim = 0, esgs_itemsize = 0, gsvs_itemsize = 0;
-    uint32_t gs_vert_itemsize = 0, gs_max_vert_out = 0;
+    uint32_t gs_vert_itemsize = 0, gs_max_vert_out = 0, gs_invocations = 1;
     bool gs_rings_init = false;
     uint32_t gsvs_ring_size = 0; // in 256-byte units for VGT_GSVS_RING_SIZE (0x30904)
 };

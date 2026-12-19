@@ -1413,6 +1413,13 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     GsEntry* ge = pl.gs;
     int64_t base;
     uint64_t in_table, vs_cb, ps_cb, vs_sb = 0, ps_sb = 0, vs_img = 0, img = 0;
+    if (pl.hw_tess && d.tess_rings_dirty) {
+        s.tess_rings_init = true;
+        s.tf_ring_mc = d.mc + d.tess_off + d.tess_bytes;
+        s.tf_ring_dw = d.tf_bytes / 4u;
+        // GFX10.3 encodes the number of 8K-dword off-chip buffers minus one.
+        s.hs_offchip_param = d.tess_bytes / (32u << 10) - 1u;
+    }
     if (pl.hw_gs) {
         auto upload_gs_all = [&]() {
             if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) ||
@@ -1458,12 +1465,6 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
                                     : st.tes_ir->spacing == S::Spacing::kFractionalEven ? 3u : 0u;
             const uint32_t t_topo = st.tes_ir->point_mode ? 0u : dom == S::Domain::kIsolines ? 1u : st.tes_ir->ccw ? 2u : 3u;
             s.tf_param = t_type | (t_part << 2) | (t_topo << 5);
-            if (d.tess_rings_dirty) {
-                s.tess_rings_init = true;
-                s.tf_ring_mc = d.mc + d.tess_off + d.tess_bytes;
-                s.tf_ring_dw = d.tf_bytes / 4u;
-                s.hs_offchip_param = 0u;
-            }
             s.gs_user[0] = static_cast<uint32_t>(ring_tab), s.gs_user[1] = static_cast<uint32_t>(ring_tab >> 32);
             s.gs_user[2] = static_cast<uint32_t>(tes_cb), s.gs_user[3] = static_cast<uint32_t>(tes_cb >> 32);
         } else {
@@ -1476,9 +1477,10 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         s.gs = true;
         s.esgs = ge->esgs_mc, s.vs = ge->copy_mc, s.ps = ps->mc;
         s.gs_vgprs = ge->esgs.num_vgprs, s.gs_lds_bytes = ge->esgs.lds_bytes;
+        s.gs_invocations = st.gs_ir->gs_invocations;
         s.gs_onchip_cntl = uint32_t{ge->gl.es_verts_per_subgrp} |
                            (uint32_t{ge->gl.gs_prims_per_subgrp} << 11) |
-                           (uint32_t{ge->gl.gs_prims_per_subgrp} << 22);
+                           (uint32_t{ge->gl.gs_prims_per_subgrp} * s.gs_invocations << 22);
         s.gs_out_prim = st.gs_ir->gs_out == S::GsPrim::kPoints ? 0u : st.gs_ir->gs_out == S::GsPrim::kLines ? 1u : 2u;
         s.esgs_itemsize = ge->gl.esgs_itemsize;
         s.gsvs_itemsize = ge->gl.gsvs_itemsize;
@@ -1537,12 +1539,6 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
                                 : st.tes_ir->spacing == S::Spacing::kFractionalEven ? 3u : 0u;
         const uint32_t t_topo = st.tes_ir->point_mode ? 0u : dom == S::Domain::kIsolines ? 1u : st.tes_ir->ccw ? 2u : 3u;
         s.tf_param = t_type | (t_part << 2) | (t_topo << 5);
-        if (d.tess_rings_dirty) {
-            s.tess_rings_init = true;
-            s.tf_ring_mc = d.mc + d.tess_off + d.tess_bytes;
-            s.tf_ring_dw = d.tf_bytes / 4u;
-            s.hs_offchip_param = 0u; // 1 buffer * 32 KiB, 8K dw granularity (tcs_offchip_off == 0)
-        }
     } else {
         if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) || !upload(d, vs->vs.code, vs->mc, vs->gen) ||
             ps->gen != d.code_gen) {

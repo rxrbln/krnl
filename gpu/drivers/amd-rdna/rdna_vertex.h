@@ -66,7 +66,7 @@ struct GsLayout {
     uint8_t es_slots = 0;      // vec4 slots passed ES -> GS via LDS
     uint8_t gs_out_slots = 0;  // total vec4 slots written to GSVS ring
     uint8_t num_params = 0;    // FS params exported by Copy VS
-    uint16_t max_verts = 0;    // gs_max_vertices * gs_invocations
+    uint16_t max_verts = 0;    // output vertices per invocation
     uint16_t es_verts_per_subgrp = 0, gs_prims_per_subgrp = 0;
     uint32_t esgs_itemsize = 0; // dwords per ES vertex in LDS
     uint32_t gsvs_vert_dw = 0;  // dwords per GS output vertex

@@ -93,7 +93,7 @@ Module make_gs(GsPrim in_prim, uint8_t invocations, bool point_size) {
     const auto in_pos = m.input(Sem::kPosition);
     const auto in_col = m.input(Sem::kColor);
     const auto pid = isrc(m.input(Sem::kPrimitiveId));
-    if (invocations > 1) (void)m.input(Sem::kInvocationId);
+    const auto id = invocations > 1 ? isrc(m.input(Sem::kInvocationId)) : pid;
     const auto out_pos = odst(m.output(Sem::kPosition));
     const auto out_col = odst(m.output(Sem::kColor));
     const auto out_ps = point_size ? odst(m.output(Sem::kPointSize)) : Dst{};
@@ -105,7 +105,7 @@ Module make_gs(GsPrim in_prim, uint8_t invocations, bool point_size) {
         Src c = isrc(in_col); c.buf = static_cast<uint8_t>(vi);
         m.emit(Op::kMov, out_pos, p);
         m.emit(Op::kMov, out_col, c);
-        if (point_size) m.emit(Op::kI2F, out_ps, pid);
+        if (point_size) m.emit(Op::kI2F, out_ps, id);
         m.emit(Op::kEmit);
     }
     m.emit(Op::kEndPrim);
@@ -160,12 +160,12 @@ int main() {
     dump(esgs1.code);
     dump(copy1.code);
 
-    // 3. VS + GS with gs_invocations = 2 (lower_gs_invocations) + triangles_adj (6 verts) + point size.
+    // 3. VS + GS with two hardware invocations + triangles_adj (6 verts) + point size.
     st.rs.flags = abi::kPipeRsProgPointSize;
     Module gs2 = make_gs(GsPrim::kTrianglesAdj, 2, true);
     GsLayout gl2{};
     assert(plan_gs(st, vs, gs2, fs_in, 1, gl2));
-    assert(gl2.in_verts == 6 && gl2.max_verts == 6 && gl2.point_size && gl2.pos1_slot == 1);
+    assert(gl2.in_verts == 6 && gl2.max_verts == 3 && gl2.point_size && gl2.pos1_slot == 1);
     GsShader esgs2{};
     VertexShader copy2{};
     assert(compile_esgs(Isa::kGfx103, st, vs, gs2, gl2, nullptr, esgs2));
@@ -184,6 +184,13 @@ int main() {
     assert(compile_gs_copy(Isa::kGfx103, gl3, copy3));
     dump(esgs3.code);
     dump(copy3.code);
+
+    // Geometry-rows uses one Wave32 with a separate 32-vertex strip per lane.
+    Module rows = make_gs(GsPrim::kPoints, 32, false);
+    rows.gs_max_vertices = 32;
+    GsLayout row_layout{};
+    assert(plan_gs(st, vs, rows, fs_in, 1, row_layout));
+    assert(row_layout.gs_prims_per_subgrp == 1 && row_layout.max_verts == 32 && row_layout.gsvs_itemsize == 256);
 
     // Reject GFX11 and invalid layouts.
     assert(!compile_lshs(Isa::kGfx11, st, vs, tcs, tes, tl, lshs));

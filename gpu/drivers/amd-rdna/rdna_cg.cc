@@ -42,7 +42,7 @@ struct Compiler : Encoder {
     bool tess_ls = false;
 
     const GsLayout* gs_gl = nullptr;
-    uint32_t gs_base = FirstTemp; // saved GS VGPRs: [vtx01, vtx23, prim_id, vtx45, lane_id, emit_cnt, lane_base]
+    uint32_t gs_base = FirstTemp; // saved GS VGPRs: [vtx01, vtx23, prim_id, vtx45, lane_id, emit_cnt, lane_base, invocation_id]
 
     static constexpr uint32_t kTessOcOff = 64, kTessWave = 65, kTessTfOff = 66, kTessHsCb = 68, kTessRingTab = 70;
     static constexpr uint32_t kGsWave = 65, kGs2VsOff = 66, kGsWaveId = 67, kGsCb = 68, kGsRingTab = 70;
@@ -414,16 +414,16 @@ struct Compiler : Encoder {
                 if (in.sem == S::Sem::kPrimitiveId) {
                     if (c == 0) {
                         if (gs_gl->es_patch_id_slot >= 0) {
-                            v2_imm(And, T, 0xffffu, gs_base + 0); // vtx0 ES vertex index
-                            imm(Addr, gs_gl->esgs_itemsize * 4u);
-                            mul_lo(Addr, v(Addr), T);
+                            v2_imm(And, T, 0xffffu, gs_base + 0); // vtx0 ES dword offset
+                            v2_imm(Shl, Addr, 2u, T); // ES offset in dwords
                             v2_imm(IAdd, Addr, static_cast<uint32_t>(gs_gl->es_patch_id_slot) * 16u, Addr);
                             lds_read(dst, Addr);
                         } else copy(dst, gs_base + 2);
                     } else imm(dst, 0);
-                }
-                else if (in.sem == S::Sem::kInvocationId) { imm(dst, 0); }
-                else {
+                } else if (in.sem == S::Sem::kInvocationId) {
+                    if (c == 0 && ir.gs_invocations > 1) copy(dst, gs_base + 7);
+                    else imm(dst, 0);
+                } else {
                     const int8_t slot = gs_gl->gs_in[s.index];
                     if (slot < 0) imm(dst, 0);
                     else {
@@ -443,8 +443,7 @@ struct Compiler : Encoder {
                                 v2(Select, T, v(T), dst);
                             }
                         }
-                        imm(Addr, gs_gl->esgs_itemsize * 4u);
-                        mul_lo(Addr, v(Addr), T); // es_vert_idx * esgs_itemsize * 4
+                        v2_imm(Shl, Addr, 2u, T); // ES offset in dwords
                         v2_imm(IAdd, Addr, static_cast<uint32_t>(slot) * 16u + 4u * c, Addr);
                         lds_read(dst, Addr);
                     }
@@ -1351,7 +1350,7 @@ bool compile_tes(Isa target, const gpu::pipe::State& st, const S::Module& tes_ir
     }
 
     // Hardware entry for TES (VS_EN=1, VGPR_COMP_CNT=3, OC_LDS_EN=1, vs_user_count=8):
-    // v0=u, v1=v, v2=rel_patch_id, v3=patch_id; s[0:1]=ring_tab, s[2:3]=cb, s[4:5]=sbuf, s[6:7]=img, s8=offchip_off.
+    // v0=u, v1=v, v2=rel_patch_id, v3=patch_id; s[0:1]=ring_tab, s[2:3]=cb, s[4:5]=sbuf, s[6:7]=img, s8=unused, s9=offchip_off.
     Compiler cg(target, tes_ir, out.code);
     cg.first_temp = FirstTemp + 4u;
     cg.tess_tl = &tl;
@@ -1384,9 +1383,9 @@ bool plan_gs(const gpu::pipe::State& st, const S::Module& es_ir, const S::Module
         gs_ir.outputs.size() > 48)
         return false;
     const uint32_t in_verts = S::gs_prim_vertices(gs_ir.gs_in);
-    const uint32_t inv = gs_ir.gs_invocations ? gs_ir.gs_invocations : 1u;
-    const uint32_t mv = uint32_t{gs_ir.gs_max_vertices} * inv;
-    if (!in_verts || in_verts > 6 || !mv || mv > 1024u) return false;
+    const uint32_t inv = gs_ir.gs_invocations;
+    const uint32_t mv = gs_ir.gs_max_vertices;
+    if (!in_verts || in_verts > 6 || !mv || !inv || inv > S::kMaxGsInvocations || mv * inv > S::kMaxGsVertices) return false;
     out.in_verts = static_cast<uint8_t>(in_verts);
     out.max_verts = static_cast<uint16_t>(mv);
     out.num_params = static_cast<uint8_t>(count);
@@ -1421,7 +1420,9 @@ bool plan_gs(const gpu::pipe::State& st, const S::Module& es_ir, const S::Module
     const uint32_t es_v = max_es < 32u ? max_es : 32u;
     if (es_v < in_verts) return false;
     out.es_verts_per_subgrp = static_cast<uint16_t>(es_v);
-    out.gs_prims_per_subgrp = static_cast<uint16_t>(es_v < 16u ? es_v : 16u);
+    // Each GS instance consumes a lane. Keep the usual 16-primitive
+    // limit and reduce it when the instances would span multiple waves.
+    out.gs_prims_per_subgrp = static_cast<uint16_t>(inv > 2u ? 32u / inv : 16u);
     const uint32_t lds = es_v * out.esgs_itemsize * 4u;
     out.lds_bytes = lds ? lds : 256u;
 
@@ -1495,23 +1496,13 @@ bool plan_gs(const gpu::pipe::State& st, const S::Module& es_ir, const S::Module
 }
 
 bool compile_esgs(Isa target, const gpu::pipe::State& st, const S::Module& es_ir,
-                  const S::Module& gs_ir_in, const GsLayout& gl, const TessLayout* tl, GsShader& out) {
+                  const S::Module& gs_ir, const GsLayout& gl, const TessLayout* tl, GsShader& out) {
     out = {};
-    if (target != Isa::kGfx103 || gs_ir_in.stage != S::Stage::kGeometry ||
+    if (target != Isa::kGfx103 || gs_ir.stage != S::Stage::kGeometry ||
         (tl ? es_ir.stage != S::Stage::kTessEval : es_ir.stage != S::Stage::kVertex)) {
         out.why = "gs stage";
         return false;
     }
-    S::Module gs_lowered;
-    const S::Module* gs_ptr = &gs_ir_in;
-    if (gs_ir_in.gs_invocations > 1) {
-        if (const char* bad = S::lower_gs_invocations(gs_ir_in, gs_lowered)) {
-            out.why = bad;
-            return false;
-        }
-        gs_ptr = &gs_lowered;
-    }
-    const S::Module& gs_ir = *gs_ptr;
     if (!S::validate(es_ir) || !S::validate(gs_ir) || es_ir.shared_bytes || gs_ir.shared_bytes ||
         !es_ir.sbufs.empty() || !es_ir.images.empty() || !es_ir.samplers.empty() ||
         !gs_ir.sbufs.empty() || !gs_ir.images.empty() || !gs_ir.samplers.empty() ||
@@ -1549,12 +1540,13 @@ bool compile_esgs(Isa target, const gpu::pipe::State& st, const S::Module& es_ir
     es.word(0xbe800408u | (0u << 16));                   // S_MOV_B64 s[0:1], s[8:9]
     es.word(0xbe80040au | (2u << 16));                   // S_MOV_B64 s[2:3], s[10:11]
 
-    // Save GS VGPRs into FirstTemp..FirstTemp+4 before ES runs.
+    // Save the GS inputs before ES overwrites v0..v4.
     es.smov(kExec, 193); // EXEC = -1 (merged shaders do not guarantee full EXEC at entry)
     es.copy(FirstTemp + 0, 0); // vtx0 | (vtx1 << 16)
     es.copy(FirstTemp + 1, 1); // vtx2 | (vtx3 << 16)
     es.copy(FirstTemp + 2, 2); // gs_prim_id
     es.copy(FirstTemp + 3, 4); // vtx4 | (vtx5 << 16)
+    if (gs_ir.gs_invocations > 1) es.v2_imm(And, FirstTemp + 7, 31u, 3); // InvocationID in v3[4:0]
     es.lane_id(FirstTemp + 4);
     if (tl) {
         for (uint32_t k = 0; k < 4u; ++k) es.copy(FirstTemp + 8u + k, 5u + k); // u, v, rel_patch, patch_id
@@ -1611,9 +1603,15 @@ bool compile_esgs(Isa target, const gpu::pipe::State& st, const S::Module& es_ir
     gs.word(0xbf880000u); // S_CBRANCH_EXECZ skip_gs
     gs.word(0xbe800400u | (2u << 16) | Compiler::kGsCb); // S_MOV_B64 s[2:3], s[68:69] (gs_cb)
 
-    // Initialize emit counter = 0 and GSVS lane_base = lane_id * 4 (Wave32 32-lane swizzle).
+    // The copy shader reads a 16-lane swizzle. Lanes 16..31 start
+    // after all components and vertices of the first 16 lanes.
     gs.imm(FirstTemp + 5, 0u);
-    gs.v2_imm(Shl, FirstTemp + 6, 2u, FirstTemp + 4);
+    gs.v2_imm(And, FirstTemp + 6, 15u, FirstTemp + 4);
+    gs.v2_imm(Shl, FirstTemp + 6, 2u, FirstTemp + 6);
+    gs.v2_imm(And, T, 16u, FirstTemp + 4);
+    gs.imm(Addr, gl.gsvs_itemsize * 4u);
+    gs.mul_lo(Addr, v(Addr), T);
+    gs.v2(IAdd, FirstTemp + 6, v(Addr), FirstTemp + 6);
 
     for (uint32_t r = gs.gs_output(0); r < gs.gs_output(static_cast<uint32_t>(gs_ir.outputs.size())); ++r) gs.imm(r, 0);
     if (!gs.run()) return (out = {}, out.why = gs.why ? gs.why : "gs body", false);

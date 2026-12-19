@@ -436,7 +436,7 @@ void tess_and_gs() {
     assert(r(0x30938) == 32768 && r(0x3093c) == 15);
     assert(r(0x30940) == 0x12350800 && r(0x30984) == 0x11);
     assert(r(0xb520) == 0x12340004 && r(0xb524) == 0x11);
-    assert((r(0xb428) & 63u) == 3 && ((r(0xb428) >> 24) & 3u) == 2 && ((r(0xb428) >> 26) & 7u) == 7);
+    assert((r(0xb428) & 63u) == 3 && ((r(0xb428) >> 28) & 3u) == 2 && ((r(0xb428) >> 24) & 7u) == 7);
     assert(r(0xb42c) == ((8u << 1) | (1u << 7) | (4u << 18)));
     assert(r(0xb448) == 0xdeadbeef);
     assert(r(0x28b58) == ts.ls_hs_config && r(0x28b6c) == ts.tf_param);
@@ -444,6 +444,7 @@ void tess_and_gs() {
     assert(((r(0xb128) >> 24) & 3u) == 3 && (r(0xb12c) & (1u << 7))); // TES in VS: VGPR_COMP_CNT=3, OC_LDS_EN
     assert(r(0x28b54) == (1u | (1u << 2) | (1u << 6) | (1u << 8) | (2u << 15) | (1u << 21) | (1u << 23)));
     assert(r(0x30908) == 9); // DI_PT_PATCH
+    assert(r(0x3096c) == (10u | (256u << 9) | (1u << 18)));
 
     // 2. GFX10.3 native HW geometry shader only (merged ES-GS + Copy VS) with adjacency prims.
     DrawState gs = base;
@@ -467,19 +468,20 @@ void tess_and_gs() {
     decode(gs, reg, &events, &gsvs_ring);
     assert(events == 2 && gsvs_ring == 8192);
     assert(r(0xb320) == 0x12340008 && r(0xb324) == 0x11);
-    assert((r(0xb228) & 63u) == 5 && ((r(0xb228) >> 25) & 7u) == 7 && ((r(0xb228) >> 28) & 3u) == 3);
-    assert(r(0xb22c) == ((8u << 1) | (3u << 16) | (4u << 18))); // no OC_LDS_EN without tess
+    assert((r(0xb228) & 63u) == 5 && ((r(0xb228) >> 25) & 7u) == 7 && ((r(0xb228) >> 29) & 3u) == 3);
+    assert(r(0xb22c) == ((8u << 1) | (3u << 16) | (4u << 19))); // no OC_LDS_EN without tess
     assert(r(0xb24c) == 0xcafebabe);
-    assert(r(0x28a40) == (3u | (3u << 4) | (3u << 11) | (1u << 19) | (1u << 20)));
+    assert(r(0x28a40) == (3u | (3u << 4) | (1u << 20) | (1u << 21)));
     assert(r(0x28a44) == gs.gs_onchip_cntl && r(0x28a6c) == 2u && r(0x28a84) == 1u);
     assert(r(0x28aac) == 8 && r(0x28ab0) == 24);
-    assert(r(0x28a5c) == 24 && r(0x28a60) == 24 && r(0x28a64) == 24);
+    assert(r(0x28a60) == 24 && r(0x28a64) == 24 && r(0x28a68) == 24);
     assert(r(0x28b5c) == 8 && r(0x28b60) == 0 && r(0x28b64) == 0 && r(0x28b68) == 0);
-    assert(r(0x28b38) == 3 && r(0x28b50) == 2 && r(0x28b90) == 0);
+    assert(r(0x28b38) == 3 && r(0x28a5c) == 2 && r(0x28b90) == 0);
     assert(r(0x30904) == 8192); // VGT_GSVS_RING_SIZE
     assert(!(r(0xb12c) & (1u << 7))); // Copy VS: no OC_LDS_EN
     assert(r(0x28b54) == ((2u << 3) | (1u << 5) | (2u << 6) | (2u << 15) | (1u << 22) | (1u << 23)));
     assert(r(0x30908) == 12); // DI_PT_TRILIST_ADJ
+    assert(r(0x3096c) == (30u | (256u << 9)));
     gs.prim = abi::PipePrim::kLinesAdj;
     gs.vertices = 4;
     gs.gs_rings_init = false;
@@ -504,14 +506,30 @@ void tess_and_gs() {
     tg.vs_user_count = 2;
     decode(tg, reg, &events, &gsvs_ring);
     assert(events == 2 && gsvs_ring == 8192);
-    assert(r(0xb22c) == ((8u << 1) | (1u << 7) | (3u << 16) | (4u << 18))); // OC_LDS_EN on ES-GS when TES+GS
+    assert(r(0xb22c) == ((8u << 1) | (1u << 18) | (3u << 16) | (4u << 19))); // OC_LDS_EN on ES-GS when TES+GS
     assert(!(r(0xb12c) & (1u << 7))); // Copy VS does NOT set OC_LDS_EN
     assert(r(0x28b54) == (1u | (1u << 2) | (1u << 3) | (1u << 5) | (2u << 6) | (1u << 8) |
                           (2u << 15) | (1u << 21) | (1u << 22) | (1u << 23)));
 
+    // vksuite geometry-rows has one point, 32 invocations and 32 vertices per invocation.
+    auto rows = gs;
+    rows.prim = abi::PipePrim::kPoints;
+    rows.vertices = 1;
+    rows.gs_invocations = rows.gs_max_vert_out = 32;
+    rows.gs_onchip_cntl = 32u | (1u << 11) | (32u << 22);
+    rows.gsvs_itemsize = 8u * 32u;
+    decode(rows, reg);
+    assert(r(0x28b90) == (1u | (32u << 2)) && r(0x28b38) == 32);
+    assert(r(0x28ab0) == 256 && r(0x28a5c) == 2 && r(0x3096c) == (1u | (256u << 9)));
+
     // 4. Reject invalid GS states.
     uint32_t words[kDrawMaxDw]{};
     auto bad = gs;
+    bad.gs_invocations = 33;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad.gs_invocations = 0;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = gs;
     bad.esgs = 0;
     assert(!emit_draw(words, kDrawMaxDw, bad));
     bad = gs;

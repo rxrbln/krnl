@@ -134,9 +134,9 @@ struct Stream {
             const uint32_t ls_pc[] = {static_cast<uint32_t>(d.hs >> 8), static_cast<uint32_t>(d.hs >> 40)};
             pm4_set_sh_reg_seq(*this, 0xb520, ls_pc, 2); // SPI_SHADER_PGM_LO/HI_LS (merged LS-HS)
             const uint32_t lds_gran = ((d.hs_lds_bytes + 1023u) & ~1023u) / 512u;
-            // LS_VGPR_COMP_CNT=2 (25:24), WGP_MODE (26), MEM_ORDERED (27), FWD_PROGRESS (28)
+            // LS_VGPR_COMP_CNT=2 (29:28), MEM_ORDERED (24), FWD_PROGRESS (25), WGP_MODE (26)
             const uint32_t hs_rsrc[] = {
-                kMode | (2u << 24) | (7u << 26) | ((d.hs_vgprs - 1) / 8),
+                kMode | (2u << 28) | (7u << 24) | ((d.hs_vgprs - 1) / 8),
                 user_sgprs(d.hs_user_count) | (1u << 7) | (lds_gran << 18), // OC_LDS_EN, LDS_SIZE (bits 26:18)
             };
             pm4_set_sh_reg_seq(*this, 0xb428, hs_rsrc, 2); // SPI_SHADER_PGM_RSRC1/2_HS
@@ -155,28 +155,28 @@ struct Stream {
             const uint32_t es_pc[] = {static_cast<uint32_t>(d.esgs >> 8), static_cast<uint32_t>(d.esgs >> 40)};
             pm4_set_sh_reg_seq(*this, 0xb320, es_pc, 2); // SPI_SHADER_PGM_LO/HI_ES (merged ES-GS)
             const uint32_t gs_lds_gran = ((d.gs_lds_bytes + 1023u) & ~1023u) / 512u;
-            // MEM_ORDERED (25), FWD_PROGRESS (26), WGP_MODE (27), GS_VGPR_COMP_CNT=3 (29:28)
-            // RSRC2_GS: USER_SGPR, OC_LDS_EN (7) if TES+GS, ES_VGPR_COMP_CNT=3 (17:16), LDS_SIZE (26:18)
+            // MEM_ORDERED (25), FWD_PROGRESS (26), WGP_MODE (27), GS_VGPR_COMP_CNT=3 (30:29)
+            // RSRC2_GS: USER_SGPR, ES_VGPR_COMP_CNT=3 (17:16), OC_LDS_EN (18) if TES+GS, LDS_SIZE (26:19)
             const uint32_t gs_rsrc[] = {
-                kMode | (7u << 25) | (3u << 28) | ((d.gs_vgprs - 1) / 8),
-                user_sgprs(d.gs_user_count) | (d.tess ? (1u << 7) : 0u) | (3u << 16) | (gs_lds_gran << 18),
+                kMode | (7u << 25) | (3u << 29) | ((d.gs_vgprs - 1) / 8),
+                user_sgprs(d.gs_user_count) | (3u << 16) | (d.tess ? (1u << 18) : 0u) | (gs_lds_gran << 19),
             };
             pm4_set_sh_reg_seq(*this, 0xb228, gs_rsrc, 2); // SPI_SHADER_PGM_RSRC1/2_GS
             if (d.gs_user_count) pm4_set_sh_reg_seq(*this, 0xb230, d.gs_user, d.gs_user_count);
             const uint32_t mv = d.gs_max_vert_out;
             const uint32_t cut = mv <= 128u ? 3u : mv <= 256u ? 2u : mv <= 512u ? 1u : 0u;
-            ctx(0x28a40, 3u | (cut << 4) | (3u << 11) | (1u << 19) | (1u << 20)); // VGT_GS_MODE: SCENARIO_G, CUT_MODE, ONCHIP, ES/GS_WRITE_OPT
+            ctx(0x28a40, 3u | (cut << 4) | (1u << 20) | (1u << 21)); // VGT_GS_MODE: SCENARIO_G, GS_WRITE_OPTIMIZE, ONCHIP
             ctx(0x28a44, d.gs_onchip_cntl); // VGT_GS_ONCHIP_CNTL
             ctx(0x28a6c, d.gs_out_prim); // VGT_GS_OUT_PRIM_TYPE (GFX10): 0=pointlist, 1=linestrip, 2=tristrip
             ctx(0x28aac, d.esgs_itemsize); // VGT_ESGS_RING_ITEMSIZE
             ctx(0x28ab0, d.gsvs_itemsize); // VGT_GSVS_RING_ITEMSIZE
             const uint32_t gsvs_offs[3] = {d.gsvs_itemsize, d.gsvs_itemsize, d.gsvs_itemsize};
-            pm4_set_context_reg_seq(*this, 0x28a5c, gsvs_offs, 3); // VGT_GSVS_RING_OFFSET_1/2/3
+            pm4_set_context_reg_seq(*this, 0x28a60, gsvs_offs, 3); // VGT_GSVS_RING_OFFSET_1/2/3
             const uint32_t vitem[4] = {d.gs_vert_itemsize, 0u, 0u, 0u};
             pm4_set_context_reg_seq(*this, 0x28b5c, vitem, 4); // VGT_GS_VERT_ITEMSIZE..3
             ctx(0x28b38, mv); // VGT_GS_MAX_VERT_OUT
-            ctx(0x28b50, 2u); // VGT_GS_PER_VS
-            ctx(0x28b90, 0u); // VGT_GS_INSTANCE_CNT (invocations lowered in shader)
+            ctx(0x28a5c, 2u); // VGT_GS_PER_VS
+            ctx(0x28b90, d.gs_invocations > 1 ? (d.gs_invocations << 2) | 1u : 0u); // VGT_GS_INSTANCE_CNT
             ctx(0x28a84, 1u); // VGT_PRIMITIVEID_EN
         }
         sh(0xb104, kAllCus); // SPI_SHADER_PGM_RSRC4_VS
@@ -520,7 +520,12 @@ struct Stream {
         ucfg(0x30964, ~0u); // GE_MAX_VTX_INDX
         ucfg(0x30968, 0); // VGT_INSTANCE_BASE_ID
         if (d.isa == Isa::kGfx11) ucfg(0x3096c, kNggPrims | (kNggVerts << 9) | (kNggGroup << 21));
-        else ucfg(0x3096c, 128 | (256u << 9)); // GE_CNTL, no vertex grouping
+        else {
+            // Match GE primitive groups to the patches or GS primitives in
+            // the subgroup. Break tessellation waves at instance boundaries.
+            const uint32_t prim_group = d.tess ? (d.ls_hs_config & 0xffu) : d.gs ? ((d.gs_onchip_cntl >> 11) & 0x7ffu) : 128u;
+            ucfg(0x3096c, prim_group | (256u << 9) | (d.tess ? (1u << 18) : 0u)); // GE_CNTL
+        }
         ucfg(0x30980, 0); // GE_PC_ALLOC, no oversubscription
         ucfg(0x30988, 0); // GE_USER_VGPR_EN
         ucfg_index(0x30908, 1, prim); // VGT_PRIMITIVE_TYPE
@@ -577,7 +582,7 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
     if (d.gs && (gfx11 || !d.esgs || (d.esgs & 255) || d.esgs >= kLimit || !d.gs_vgprs || d.gs_vgprs > 256 ||
                  d.gs_user_count > 16 || d.gs_lds_bytes > 65536 || !d.gs_onchip_cntl || !d.esgs_itemsize ||
                  !d.gsvs_itemsize || !d.gs_vert_itemsize || !d.gs_max_vert_out || d.gs_max_vert_out > 1024 ||
-                 d.gs_out_prim > 2 || (d.gs_rings_init && !d.gsvs_ring_size))) return 0;
+                 !d.gs_invocations || d.gs_invocations > 32 || d.gs_out_prim > 2 || (d.gs_rings_init && !d.gsvs_ring_size))) return 0;
     if (!words || !prim || (d.isa != Isa::kGfx103 && !gfx11) || !d.width || !d.height ||
         !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 || (d.instance_id && d.vs_vgprs <= (gfx11 ? 8u : 3u)) ||
         d.cull > abi::PipeCull::kFrontAndBack || (d.native_vs && !valid_viewport(d)) ||

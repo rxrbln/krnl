@@ -54,6 +54,12 @@ for blob in (esgs1, esgs2, esgs3):
     assert "s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)" in ops
     assert "s_sendmsg sendmsg(MSG_GS, GS_OP_CUT, 0)" in ops
     assert ops[-3:] == ["s_mov_b32 m0, s67", "s_sendmsg sendmsg(MSG_GS_DONE, GS_OP_NOP)", "s_endpgm"], ops[-4:]
+    # On-chip ES offsets are dwords. The GSVS ring swizzles 16 lanes at a time.
+    assert "v_lshlrev_b32_e32 v11, 2, v10" in ops
+    assert "v_and_b32_e32 v22, 15, v20" in ops and "v_and_b32_e32 v10, 16, v20" in ops
+# Save the hardware invocation ID before ES overwrites v3, then read it in GS.
+ops = to_ops(esgs2)
+assert ops.index("v_and_b32_e32 v23, 31, v3") < ops.index("s_barrier") < ops.index("v_mov_b32_e32 v7, v23")
 # Combined TES+GS loads offchip buffer via s64 in ES phase.
 assert any(op.startswith("buffer_load_dword") and "s64 offen glc dlc" in op for op in to_ops(esgs3))
 
