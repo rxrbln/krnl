@@ -16,6 +16,7 @@ class MemMap {
 public:
     // reach: end of the memory the CPU can access while the map is built, through pointers at direct + address.
     explicit constexpr MemMap(uint64_t reach, uintptr_t direct = 0) : reach_(reach), direct_(direct) {}
+    void set_direct(uintptr_t direct) { direct_ = direct; }
 
     MemRegion* begin() { return regions_; }
     MemRegion* end() { return regions_ + count_; }

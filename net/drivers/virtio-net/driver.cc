@@ -10,6 +10,7 @@ namespace {
 constexpr uintptr_t kVirtioMagic         = 0x000;
 constexpr uintptr_t kVirtioVersion       = 0x004;
 constexpr uintptr_t kVirtioDeviceId      = 0x008;
+constexpr uintptr_t kVirtioDevFeat       = 0x010;
 constexpr uintptr_t kVirtioDevFeatSel    = 0x014;
 constexpr uintptr_t kVirtioDrvFeat       = 0x020;
 constexpr uintptr_t kVirtioDrvFeatSel    = 0x024;
@@ -27,6 +28,10 @@ constexpr uintptr_t kVirtioQueueDevLow   = 0x0A0;
 constexpr uintptr_t kVirtioQueueDevHigh  = 0x0A4;
 constexpr uintptr_t kVirtioConfig        = 0x100;
 
+constexpr uint32_t kMac = 1u << 5;
+constexpr uint32_t kRxControl = (1u << 17) | (1u << 18); // CTRL_VQ and CTRL_RX
+constexpr uint8_t kPromisc = 0, kAllMulti = 1; // VIRTIO_NET_CTRL_RX commands
+constexpr uint16_t kVringDescFNext = 1;
 constexpr uint16_t kVringDescFWrite = 2;
 constexpr uint32_t kBufStride       = 1536u;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
@@ -85,6 +90,13 @@ struct VirtioNetDev {
     size_t hdr_len = 12;
     NetQueue rxq;
     NetQueue txq;
+    NetQueue ctrlq;
+    bool rx_control = false;
+
+    uint32_t features(uint32_t offered) {
+        rx_control = (offered & kRxControl) == kRxControl;
+        return (offered & kMac) | (rx_control ? kRxControl : 0u);
+    }
     uintptr_t pkt_va = 0;
     uint64_t pkt_pa = 0;
     uint16_t rx_slots = 0;
@@ -329,6 +341,42 @@ bool alloc_pkt_pool(VirtioNetDev& d, abi::IoRing& ring) {
     return true;
 }
 
+// One command at a time on queue 2. The four bytes following the used
+// ring belong to the request and acknowledgement, even after a timeout.
+int32_t rx_mode(VirtioNetDev& d, abi::IoRing& ring, uint8_t command, bool on) {
+    NetQueue& q = d.ctrlq;
+    const auto* used = reinterpret_cast<const volatile uint16_t*>(q.va + q.used_off + 2);
+    if (*used != q.avail_idx) return abi::kErrBusy;
+    nic_mb();
+    const uint32_t off = q.used_off + 6u + 8u * q.qsz;
+    auto* buf = reinterpret_cast<volatile uint8_t*>(q.va + off);
+    buf[0] = 0; // class RX
+    buf[1] = command;
+    buf[2] = on;
+    buf[3] = 0xff;
+    auto* desc = reinterpret_cast<VirtqDesc*>(q.va);
+    desc[0] = {q.pa + off, 2, kVringDescFNext, 1};
+    desc[1] = {q.pa + off + 2, 1, kVringDescFNext, 2};
+    desc[2] = {q.pa + off + 3, 1, kVringDescFWrite, 0};
+    auto* avail = reinterpret_cast<volatile uint16_t*>(q.va + q.avail_off);
+    avail[2 + q.avail_idx % q.qsz] = 0;
+    nic_mb();
+    avail[1] = ++q.avail_idx;
+    nic_mb();
+    d.notify_queue(2);
+    const uint64_t start = usr::clock_us(ring);
+    for (unsigned i = 0; *used != q.avail_idx; ++i) {
+        if (i >= 1024 || usr::clock_us(ring) - start >= 10000) return abi::kErrTimedOut;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+    }
+    nic_mb();
+    return buf[3] == 0 ? abi::kErrOk : abi::kErrIo;
+}
+
+int32_t vnet_set_promisc(NicDev* self, abi::IoRing& ring, bool on) {
+    return rx_mode(*reinterpret_cast<VirtioNetDev*>(self), ring, kPromisc, on);
+}
+
 void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.name = "virtio-net";
     d.base.needs_rx_poll_sleep = false;
@@ -338,6 +386,10 @@ void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.rx_pop = vnet_rx_pop;
     d.base.rx_repost = vnet_rx_repost;
     d.base.ack_irq = vnet_ack_irq;
+    // Keep multicast delivery for IPv6 neighbour discovery when narrowing RX.
+    if (d.rx_control && rx_mode(d, ring, kAllMulti, true) == abi::kErrOk &&
+        rx_mode(d, ring, kPromisc, false) == abi::kErrOk)
+        d.base.set_promisc = vnet_set_promisc;
     nic_claim_irq(&d.base, ring, irq);
 }
 
@@ -358,7 +410,7 @@ bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
     mmio_w32(d.mmio + kVirtioStatus, 1u | 2u);
     mmio_w32(d.mmio + kVirtioDevFeatSel, 0);
     mmio_w32(d.mmio + kVirtioDrvFeatSel, 0);
-    mmio_w32(d.mmio + kVirtioDrvFeat, (1u << 5)); // VIRTIO_NET_F_MAC
+    mmio_w32(d.mmio + kVirtioDrvFeat, d.features(mmio_r32(d.mmio + kVirtioDevFeat)));
     mmio_w32(d.mmio + kVirtioDrvFeatSel, 1);
     mmio_w32(d.mmio + kVirtioDrvFeat, 1u);        // VIRTIO_F_VERSION_1
     mmio_w32(d.mmio + kVirtioStatus, 1u | 2u | 8u);
@@ -366,8 +418,8 @@ bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
 
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = mmio_r8(d.mmio + kVirtioConfig + i);
 
-    for (uint16_t q = 0; q < 2; ++q) {
-        NetQueue& nq = (q == 0) ? d.rxq : d.txq;
+    for (uint16_t q = 0; q < (d.rx_control ? 3 : 2); ++q) {
+        NetQueue& nq = q == 0 ? d.rxq : q == 1 ? d.txq : d.ctrlq;
         mmio_w32(d.mmio + kVirtioQueueSel, q);
         const uint32_t qmax = mmio_r32(d.mmio + kVirtioQueueNumMax);
         if (qmax < 4u) return false;
@@ -410,19 +462,19 @@ bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo& 
     usr::pci_dma_on(ring, pinfo);
     io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u);
     const uint32_t dev_feats = io_r32(static_cast<uint16_t>(d.io_port + 0x00));
-    io_w32(static_cast<uint16_t>(d.io_port + 0x04), dev_feats & (1u << 5));
+    io_w32(static_cast<uint16_t>(d.io_port + 0x04), d.features(dev_feats));
 
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = io_r8(static_cast<uint16_t>(d.io_port + 0x14 + i));
 
-    for (uint16_t q = 0; q < 2; ++q) {
-        NetQueue& nq = (q == 0) ? d.rxq : d.txq;
+    for (uint16_t q = 0; q < (d.rx_control ? 3 : 2); ++q) {
+        NetQueue& nq = q == 0 ? d.rxq : q == 1 ? d.txq : d.ctrlq;
         io_w16(static_cast<uint16_t>(d.io_port + 0x0E), q);
         nq.qsz = io_r16(static_cast<uint16_t>(d.io_port + 0x0C));
         if (nq.qsz < 4) return false;
 
         nq.avail_off = 16u * nq.qsz;
         nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
-        const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + 4095u) & ~4095u;
+        const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + (q == 2 ? 4u : 0u) + 4095u) & ~4095u;
 
         nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
         if (!nq.va) return false;
@@ -451,19 +503,19 @@ bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo
     usr::pci_dma_on(ring, pinfo);
     pci_mmio_w8(d.mmio + 0x12, 1u | 2u);
     const uint32_t dev_feats = pci_mmio_r32(d.mmio + 0x00);
-    pci_mmio_w32(d.mmio + 0x04, dev_feats & (1u << 5));
+    pci_mmio_w32(d.mmio + 0x04, d.features(dev_feats));
 
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = mmio_r8(d.mmio + 0x14 + i);
 
-    for (uint16_t q = 0; q < 2; ++q) {
-        NetQueue& nq = (q == 0) ? d.rxq : d.txq;
+    for (uint16_t q = 0; q < (d.rx_control ? 3 : 2); ++q) {
+        NetQueue& nq = q == 0 ? d.rxq : q == 1 ? d.txq : d.ctrlq;
         pci_mmio_w16(d.mmio + 0x0E, q);
         nq.qsz = pci_mmio_r16(d.mmio + 0x0C);
         if (nq.qsz < 4) return false;
 
         nq.avail_off = 16u * nq.qsz;
         nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
-        const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + 4095u) & ~4095u;
+        const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + (q == 2 ? 4u : 0u) + 4095u) & ~4095u;
 
         nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
         if (!nq.va) return false;

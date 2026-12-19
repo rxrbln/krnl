@@ -65,6 +65,13 @@ g_mod_wc_start:
 g_mod_wc_end:
 
 .balign 16
+.global g_mod_vmtest_start
+.global g_mod_vmtest_end
+g_mod_vmtest_start:
+    .incbin "vmtest.elf"
+g_mod_vmtest_end:
+
+.balign 16
 .global g_mod_init_start
 .global g_mod_init_end
 g_mod_init_start:

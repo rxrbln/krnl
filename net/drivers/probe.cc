@@ -93,7 +93,12 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8072,   probe_sky2_pci},
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8057,   probe_sky2_pci},
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8059,   probe_sky2_pci},
-    {abi::kPciVendAtheros,  abi::kPciDevAtherosAr928x,    probe_ath9k_pci},
+    {abi::kPciVendAtheros,  abi::kPciDevAtherosAr928x,     probe_ath9k_pci},
+    {abi::kPciVendIntersil, abi::kPciDevIntersilPrism25,   probe_orinoco_pci},
+    {abi::kPciVendIntersil, abi::kPciDevIntersilPrism25M,  probe_orinoco_pci},
+    {abi::kPciVendApple,    abi::kPciDevAppleKeyLargo,     probe_airport_macio},
+    {abi::kPciVendApple,    abi::kPciDevApplePangea,       probe_airport_macio},
+    {abi::kPciVendApple,    abi::kPciDevAppleIntrepid,     probe_airport_macio},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
@@ -109,7 +114,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
     return v;
 }
 
-constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis};
+constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis, &kUsbAx88179};
 constexpr size_t kUsbNetDriverCount = sizeof(kUsbNetDrivers) / sizeof(kUsbNetDrivers[0]);
 
 struct UsbChoice {
@@ -208,15 +213,25 @@ struct Scan {
 
     void pci(const char* ln, size_t ll) {
         const uint16_t vend = parse_hex_n(ln + 8, 4), did = parse_hex_n(ln + 13, 4);
-        const PciNicDriverEntry* drv = nullptr;
-        for (const auto& e : kPciNicDrivers) if (e.vendor == vend && e.device == did) drv = &e;
+        NicDev* (*probe_fn)(abi::IoRing&, const abi::PciDevInfo&) = nullptr;
+        for (const auto& e : kPciNicDrivers) if (e.vendor == vend && e.device == did) probe_fn = e.probe;
+        if (!probe_fn) {
+            // Check for generic Yenta PCI-to-CardBus bridge (cls=06:07) hosting a 16-bit PCMCIA Orinoco/Prism2 card.
+            constexpr char kCbTag[] = "cls=06:07";
+            for (size_t k = 17; k + sizeof(kCbTag) - 1u <= ll; ++k) {
+                if (__builtin_memcmp(ln + k, kCbTag, sizeof(kCbTag) - 1u) == 0) {
+                    probe_fn = probe_orinoco_pcmcia;
+                    break;
+                }
+            }
+        }
         abi::PciDevInfo pinfo{};
-        if (!drv || !usr::pci_driver_is(ln, ll, "none") || !map_row(ring, ln, &pinfo) || pinfo.owner_pid) return;
+        if (!probe_fn || !usr::pci_driver_is(ln, ll, "none") || !map_row(ring, ln, &pinfo) || pinfo.owner_pid) return;
         const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         if (platform_bdf == bdf + 1u) return;
         if (usr::pci_bind(ring, ln, "net-srv", pid) < 0) return;
         pinfo.owner_pid = pid;
-        if (NicDev* n = drv->probe(ring, pinfo)) add(n, NicBus::kPci, bdf);
+        if (NicDev* n = probe_fn(ring, pinfo)) add(n, NicBus::kPci, bdf);
         else usr::pci_unbind(ring, ln);
     }
 };

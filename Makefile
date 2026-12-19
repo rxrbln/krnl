@@ -271,7 +271,23 @@ KERN_OBJS := \
 	$(KERN_DIR)/pmm.o \
 	$(KERN_DIR)/elf.o \
 	$(KERN_DIR)/pci.o \
+	$(KERN_DIR)/bus.o \
+	$(KERN_DIR)/irq.o \
+	$(KERN_DIR)/debug.o \
+	$(KERN_DIR)/reboot.o \
+	$(KERN_DIR)/mm.o \
+	$(KERN_DIR)/ipc.o \
+	$(KERN_DIR)/vfs.o \
+	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
+
+ifneq ($(filter x86 ppc,$(ARCH)),)
+KERN_OBJS += $(KERN_DIR)/div64.o
+endif
+
+ifeq ($(ARCH),sparc64)
+KERN_OBJS += $(KERN_DIR)/sparc64_bits.o
+endif
 
 USER_ELFS := \
 	$(USER_DIR)/init.elf \
@@ -302,6 +318,7 @@ USER_ELFS := \
 	$(USER_DIR)/threadtest.elf \
 	$(USER_DIR)/debugtest.elf \
 	$(USER_DIR)/polltest.elf \
+	$(USER_DIR)/vmtest.elf \
 	$(USER_DIR)/dbg.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
@@ -324,7 +341,7 @@ USER_ELFS := \
 	$(USER_DIR)/vkdemo.elf
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
-USB_NET_DRVS := usb-ncm usb-ecm usb-rndis
+USB_NET_DRVS := usb-ncm usb-ecm usb-rndis usb-ax88179
 
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
@@ -363,10 +380,12 @@ RIVR_TOOLS := \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
 KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
+EXT2_CXX_TOOLS := df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
+
 ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
 KRNL_RIVR_TOOLS += udptest
+EXT2_CXX_TOOLS += capturetest
 endif
-EXT2_CXX_TOOLS := df top dmesg env fetch httpd ifconfig lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += acpi cpupower powerstat
@@ -452,6 +471,13 @@ all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
 
+ifeq ($(ARCH),aarch64)
+$(BUILD_DIR)/krnl.bin: $(TARGET) scripts/mk-arm64-image.py
+	llvm-objcopy -O binary $< $@.tmp
+	python3 scripts/mk-arm64-image.py $@.tmp $@
+	rm -f $@.tmp
+endif
+
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 PINE_UBOOT ?= build/pine-firmware/u-boot
 PINE_DTB ?= $(PINE_UBOOT)/arch/arm/dts/sun50i-a64-pine64-plus.dtb
@@ -460,9 +486,6 @@ PINE_IMAGE := $(BUILD_DIR)/krnl-pine-a64-plus.img
 
 .PHONY: pine-sd
 pine-sd: $(PINE_IMAGE)
-
-$(BUILD_DIR)/krnl.bin: $(TARGET)
-	llvm-objcopy -O binary $< $@
 
 $(BUILD_DIR)/pine-a64-plus.itb: $(BUILD_DIR)/krnl.bin $(PINE_DTB) hal/aarch64/pine-a64-plus/krnl.its
 	cp $(PINE_DTB) $(BUILD_DIR)/sun50i-a64-pine64-plus.dtb
@@ -536,6 +559,19 @@ endif
 
 endif
 
+# Keep upstream tcpdump optional. Only this disk adds the external ports.
+TCPDUMP_DISK := build/$(ARCH)/tcpdump.img
+TCPDUMP_PORT := ports/build/$(ARCH)/tcpdump/tcpdump
+.PHONY: tcpdump-image
+tcpdump-image:
+	$(MAKE) -C ports ARCH=$(ARCH) tcpdump
+	$(MAKE) --no-print-directory ARCH=$(ARCH) DISK_IMG=$(TCPDUMP_DISK) $(TARGET) $(TCPDUMP_DISK) \
+		$(if $(filter x86_64,$(ARCH)),$(BUILD_DIR)/krnl.bzImage)
+
+ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
+$(DISK_IMG): $(TCPDUMP_PORT)
+endif
+
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 20
 ifneq ($(ARCH),sparc64)
@@ -558,6 +594,10 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHA
 		cp $(USER_DIR)/ext2_$$tool.elf $(IMAGE_DIR)/ext2root/bin/$$tool; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/$$tool; \
 	done
+ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
+	@mv $(IMAGE_DIR)/ext2root/bin/tcpdump $(IMAGE_DIR)/ext2root/bin/tcpdump-lite
+	@cp $(TCPDUMP_PORT) $(IMAGE_DIR)/ext2root/bin/tcpdump
+endif
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
 	@set -e; for b in $(BENCH_NAMES); do \
 		cp $(USER_DIR)/$$b.elf $(IMAGE_DIR)/ext2root/bin/$$b; \
@@ -869,7 +909,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h blk/blk-srv/part
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 ath9k sun8i-emac $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 ath9k orinoco sun8i-emac $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -886,6 +926,7 @@ $(USER_DIR)/net_wifi.o: net/wifi/wifi.cc $(NET_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
 $(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
+$(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
 
 $(NET_DRVS:%=$(USER_DIR)/net_%.o): $(USER_DIR)/net_%.o: net/drivers/%/driver.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)
@@ -996,6 +1037,11 @@ $(USER_DIR)/wc.elf: user/wc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(LIBC_LIB)
+
+$(USER_DIR)/vmtest.elf: user/vmtest/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/vm.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/vmtest/main.cc -o $(USER_DIR)/vmtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vmtest.o $(LIBC_LIB)
 
 $(USER_DIR)/init.elf: user/init/main.cc user/common/klog.h user/common/volume.h user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
@@ -1108,6 +1154,9 @@ endif
 ifeq ($(ARCH),ppc)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
 endif
+ifeq ($(ARCH),sparc64)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc64_bits.o
+endif
 
 $(PIC_DIR)/crt1.o: user/libc/crt1.cc
 	@mkdir -p $(dir $@)
@@ -1134,6 +1183,10 @@ $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
 $(PIC_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+
+$(PIC_DIR)/libusr_sparc64_bits.o: user/libusr/sparc64_bits.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
@@ -1392,6 +1445,8 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
+$(USER_DIR)/ext2_tcpdump.elf: user/common/ring_client.h $(ABI_HDRS)
+$(USER_DIR)/ext2_capturetest.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
@@ -1431,7 +1486,7 @@ $(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/mount_args.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/nfs-srv/main.cc -o $(USER_DIR)/nfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc gpu/wm-srv/region.h user/common/drm2d.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c gpu/wm-srv/main.cc -o $(USER_DIR)/wm-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wm-srv.o $(USER_LIB)
@@ -1718,12 +1773,30 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_mali400.o \
+	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_matrox.o \
+	$(USER_DIR)/fb_matrox_mga_display.o \
+	$(USER_DIR)/fb_matrox_mga_2d.o \
+	$(USER_DIR)/fb_matrox_mga_3d.o \
 	$(USER_DIR)/fb_radeon.o \
+	$(USER_DIR)/fb_radeon_radeon_display.o \
+	$(USER_DIR)/fb_radeon_radeon_2d.o \
+	$(USER_DIR)/fb_radeon_radeon_3d.o \
 	$(USER_DIR)/fb_r300.o \
+	$(USER_DIR)/fb_r300_r300_display.o \
+	$(USER_DIR)/fb_r300_r300_2d.o \
+	$(USER_DIR)/fb_r300_r300_shader.o \
+	$(USER_DIR)/fb_r300_r300_3d.o \
 	$(USER_DIR)/fb_r600.o \
+	$(USER_DIR)/fb_r600_r600_display.o \
+	$(USER_DIR)/fb_r600_r600_2d.o \
+	$(USER_DIR)/fb_r600_r600_shader.o \
+	$(USER_DIR)/fb_r600_r600_3d.o \
 	$(RDNA_OBJS) \
 	$(USER_DIR)/fb_gcn.o \
+	$(USER_DIR)/fb_gcn_display.o \
+	$(USER_DIR)/fb_gcn_2d.o \
+	$(USER_DIR)/fb_gcn_3d.o \
 	$(USER_DIR)/fb_gcn_cg.o \
 	$(USER_DIR)/fb_gcn_pipe.o \
 	$(USER_DIR)/fb_gcn_gart.o \
@@ -1738,13 +1811,23 @@ FB_DRV_OBJS := \
 	$(XE_OBJS) \
 	$(GEN6_OBJS) \
 	$(USER_DIR)/fb_i915.o \
+	$(USER_DIR)/fb_i915_i915_display.o \
+	$(USER_DIR)/fb_i915_i915_2d.o \
+	$(USER_DIR)/fb_i915_i915_3d.o \
 	$(USER_DIR)/fb_pvr_sgx.o \
 	$(USER_DIR)/fb_pvr_sgx_usse.o \
 	$(USER_DIR)/fb_pvr_sgx_frame.o \
 	$(USER_DIR)/fb_pvr_sgx_pipe.o \
 	$(USER_DIR)/fb_poulsbo.o \
+	$(USER_DIR)/fb_poulsbo_poulsbo_display.o \
+	$(USER_DIR)/fb_poulsbo_poulsbo_2d.o \
 	$(USER_DIR)/fb_i965.o \
+	$(USER_DIR)/fb_i965_i965_display.o \
+	$(USER_DIR)/fb_i965_i965_2d.o \
+	$(USER_DIR)/fb_i965_i965_shader.o \
+	$(USER_DIR)/fb_i965_i965_3d.o \
 	$(USER_DIR)/fb_virgl.o \
+	$(USER_DIR)/fb_virgl_hooks.o \
 	$(USER_DIR)/fb_virgl_tgsi.o \
 	$(USER_DIR)/fb_virgl_pipe.o \
 	$(USER_DIR)/fb_bochs.o
@@ -1805,23 +1888,43 @@ $(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_mali400.o: gpu/drivers/mali-400/driver.cc $(wildcard gpu/drivers/mali-400/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+MALI400_HDRS := $(wildcard gpu/drivers/mali-400/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/fb_mali400.o: gpu/drivers/mali-400/driver.cc $(MALI400_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc gpu/drivers/matrox-mga/mmio.h gpu/drivers/matrox-mga/state.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc gpu/drivers/ati-radeon/mmio.h gpu/drivers/ati-radeon/state.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+RADEON_HDRS := $(wildcard gpu/drivers/ati-radeon/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(RADEON_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_radeon_%.o: gpu/drivers/ati-radeon/%.cc $(RADEON_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+R300_HDRS := $(wildcard gpu/drivers/amd-r300/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(R300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_r300_%.o: gpu/drivers/amd-r300/%.cc $(R300_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+R600_HDRS := $(wildcard gpu/drivers/amd-r600/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(R600_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_r600_%.o: gpu/drivers/amd-r600/%.cc $(R600_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1831,29 +1934,13 @@ $(USER_DIR)/fb_rdna_%.o: gpu/drivers/amd-rdna/%.cc $(RDNA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-GCN_HDRS := gpu/drivers/amd-gcn/gcn_internal.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+GCN_HDRS := $(wildcard gpu/drivers/amd-gcn/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(GCN_HDRS) gpu/drivers/common/amd_fw.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_gcn_cg.o: gpu/drivers/amd-gcn/gcn_cg.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_pipe.o: gpu/drivers/amd-gcn/gcn_pipe.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_gart.o: gpu/drivers/amd-gcn/gcn_gart.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_tiling.o: gpu/drivers/amd-gcn/gcn_tiling.cc $(GCN_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-
-$(USER_DIR)/fb_gcn_ring.o: gpu/drivers/amd-gcn/gcn_ring.cc $(GCN_HDRS)
+$(USER_DIR)/fb_gcn_%.o: gpu/drivers/amd-gcn/gcn_%.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1916,7 +2003,11 @@ $(USER_DIR)/fb_common_agp.o: gpu/drivers/common/agp.cc gpu/drivers/common/agp.h 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc gpu/drivers/intel-i915/mmio.h gpu/drivers/intel-i915/state.h gpu/drivers/intel-common/display_i915.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+I915_HDRS := $(wildcard gpu/drivers/intel-i915/*.h) gpu/drivers/intel-common/display_i915.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc $(I915_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i915_%.o: gpu/drivers/intel-i915/%.cc $(I915_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1940,15 +2031,28 @@ $(USER_DIR)/fb_pvr_sgx_pipe.o: gpu/drivers/pvr-sgx/pipe.cc $(PVR_SGX_HDRS) $(FB_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+POULSBO_HDRS := $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc $(POULSBO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_poulsbo_%.o: gpu/drivers/intel-poulsbo/%.cc $(POULSBO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+I965_HDRS := $(wildcard gpu/drivers/intel-i965/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc $(I965_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i965_%.o: gpu/drivers/intel-i965/%.cc $(I965_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+VIRGL_HDRS := $(wildcard gpu/drivers/virtio-gpu/*.h) $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc $(VIRGL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_virgl_hooks.o: gpu/drivers/virtio-gpu/virgl_hooks.cc $(VIRGL_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -2196,6 +2300,22 @@ $(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/vfs.o: kern/vfs.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/%.o: kern/%.cc $(KERN_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/div64.o: user/libusr/div64.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/sparc64_bits.o: user/libusr/sparc64_bits.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

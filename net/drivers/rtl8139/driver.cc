@@ -14,6 +14,7 @@ namespace {
 // Register offsets (BAR1 MMIO)
 constexpr uintptr_t kRegMac0      = 0x00; // MAC bytes 0..3
 constexpr uintptr_t kRegMac4      = 0x04; // MAC bytes 4..5
+constexpr uintptr_t kRegMar0      = 0x08; // multicast hash table (64 bits)
 constexpr uintptr_t kRegTsd0      = 0x10; // TX Status of Descriptor 0..3 (4 bytes each)
 constexpr uintptr_t kRegTsad0     = 0x20; // TX Start Address of Descriptor 0..3 (4 bytes each)
 constexpr uintptr_t kRegRbStart   = 0x30; // RX Buffer Start Address (32-bit PA)
@@ -39,8 +40,9 @@ constexpr uint16_t kIrqTok        = 1u << 2;
 constexpr uint16_t kIrqRxOverflow = 1u << 4;
 constexpr uint16_t kIrqFifoOver   = 1u << 6;
 
-// RCR bits: AB | AM | APM | AAP | WRAP (bit 7) | RBLEN=00 (8K + 16)
-constexpr uint32_t kRcrInit       = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 7);
+// RCR bits: AB | AM | APM | WRAP (bit 7) | RBLEN=00 (8K + 16)
+constexpr uint32_t kRcrAllPhys    = 1u << 0;
+constexpr uint32_t kRcrInit       = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 7);
 
 constexpr uint32_t kRxRingBytes   = 8192u;
 constexpr uint32_t kTxStride      = 2048u; // 4 * 2048 = 8192 bytes
@@ -160,6 +162,18 @@ void rtl8139_rx_repost(NicDev* self, uint32_t token) {
     ++d->base.rx_reposted;
 }
 
+int32_t rtl8139_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    auto* d = reinterpret_cast<Rtl8139Nic*>(self);
+    const uint32_t rcr = r32(d->mmio, kRegRcr);
+    if (rcr == ~0u) return abi::kErrIo;
+    w32(d->mmio, kRegRcr, on ? rcr | kRcrAllPhys : rcr & ~kRcrAllPhys);
+    // QEMU resets the RX ring on every RCR write. Follow the device's
+    // consumer pointer also on hardware which retains the old position.
+    d->rx_off = static_cast<uint16_t>((r16(d->mmio, kRegCapr) + 16u) % kRxRingBytes);
+    const uint32_t after = r32(d->mmio, kRegRcr);
+    return after != ~0u && ((after & kRcrAllPhys) != 0) == on ? abi::kErrOk : abi::kErrIo;
+}
+
 bool rtl8139_link_up(NicDev* self) {
     return (r8(reinterpret_cast<Rtl8139Nic*>(self)->mmio, kRegMsr) & kMsrLinkDown) == 0u;
 }
@@ -210,6 +224,8 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // 4. Program RBSTART, RCR (accept broadcast+multicast+physical+wrap), TCR, IMR, and enable RE+TE.
     w32(mmio, kRegRbStart, static_cast<uint32_t>(rx_pa));
     w16(mmio, kRegImr, kIrqRok | kIrqTok | kIrqRxOverflow | kIrqFifoOver);
+    w32(mmio, kRegMar0, 0xFFFFFFFFu);
+    w32(mmio, kRegMar0 + 4, 0xFFFFFFFFu);
     w32(mmio, kRegRcr, kRcrInit);
     w32(mmio, kRegTcr, 0x03000700u); // standard IFG + max DMA burst
     w16(mmio, kRegCapr, 0xFFF0u);    // 0 - 16
@@ -225,6 +241,7 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop = rtl8139_rx_pop;
     d.base.rx_repost = rtl8139_rx_repost;
     d.base.ack_irq = rtl8139_ack_irq;
+    d.base.set_promisc = rtl8139_set_promisc;
     d.base.link_up = rtl8139_link_up;
 
     nic_claim_irq(&d.base, ring, pinfo.irq);

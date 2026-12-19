@@ -133,6 +133,7 @@ enum class OpCode : uint8_t {
     kClock       = 66, // op_flags = 0: monotonic clock -> writes abi::ClockTime {sec, nsec} to addr -> 0
     kFastReboot = 67,  // init with kCapSuper, op_flags = FastRebootOp. Staging copies the entire image from addr/len.
     kCap        = 68,  // Kernel-enforced capability descriptors (op_flags = CapOp: kCapMint, kCapInspect)
+    kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
 };
 
 enum CapOp : uint32_t {
@@ -326,11 +327,11 @@ struct FbBootInfo {
     uint32_t mapped_bytes;
     uint32_t present;
     uint64_t fb_dma; // Optional platform GPU bus address of the first pixel, zero without DMA access
-    // If nonzero, two more frames of scanout_span bytes each follow the
+    // If nonzero, scanout_count frames of scanout_span bytes each follow the
     // original mapped_bytes in virtual memory. Their DMA addresses start here.
     uint64_t scanout_dma;
     uint32_t scanout_span;
-    uint32_t reserved;
+    uint32_t scanout_count; // Zero on older kernels means two.
 };
 static_assert(offsetof(FbBootInfo, fb_dma) == 32 && offsetof(FbBootInfo, scanout_dma) == 40 && sizeof(FbBootInfo) == 56);
 

@@ -139,7 +139,7 @@ uint32_t mode_refresh(const ModeTiming& m) {
     const uint32_t den = static_cast<uint32_t>(m.htotal) * m.vtotal;
     if (!den) return 0;
     const uint64_t num = static_cast<uint64_t>(m.clock) * 1000u * ((m.flags & kModeInterlace) ? 2u : 1u);
-    return static_cast<uint32_t>(abi::divmod_u64_u32(num + den / 2, den));
+    return static_cast<uint32_t>((num + den / 2) / den);
 }
 
 bool mode_dmt(uint32_t w, uint32_t h, uint32_t hz, bool rb, ModeTiming& out) {
@@ -154,7 +154,7 @@ bool mode_dmt(uint32_t w, uint32_t h, uint32_t hz, bool rb, ModeTiming& out) {
 }
 
 // drm_modes.c drm_cvt_mode() without margins and interlace; the pixel clock is rounded down to the
-// 250 kHz CVT step as the VESA CVT 1.2 formula requires. 32-bit math: no libgcc on 32-bit targets.
+// 250 kHz CVT step as the VESA CVT 1.2 formula requires.
 bool mode_cvt(uint32_t w, uint32_t h, uint32_t hz, bool reduced, ModeTiming& out) {
     constexpr uint32_t kHv = 1000, kMinVPorch = 3, kMinVBPorch = 6, kGran = 8, kClockStep = 250;
     if (!w || !h || w > 0x7fff || h > 0x7fff || hz > 240) return false;
@@ -201,7 +201,7 @@ bool mode_cvt(uint32_t w, uint32_t h, uint32_t hz, bool reduced, ModeTiming& out
         m.flags = kModePHSync | kModeNVSync;
     }
     if (htotal > 0xffff || vtotal > 0xffff) return false;
-    uint32_t clock = static_cast<uint32_t>(abi::divmod_u64_u32(static_cast<uint64_t>(htotal) * kHv * 1000, hperiod));
+    uint32_t clock = static_cast<uint32_t>((static_cast<uint64_t>(htotal) * kHv * 1000) / hperiod);
     clock -= clock % kClockStep;
     m.clock = clock;
     m.hdisplay = static_cast<uint16_t>(hd), m.hsync_start = static_cast<uint16_t>(hss);

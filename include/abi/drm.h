@@ -68,6 +68,8 @@ constexpr uint32_t kDrmCapTileScanout= 1u << 17; // Flips between buffers in the
 constexpr uint32_t kDrmCapBoScanout  = 1u << 18; // Answer to kGemCreate with kGemFlagScanout: the BO is the screen. Only one can be, others are private
 
 constexpr uint32_t kDrmCapBufferedFlip = 1u << 19; // Accept a final kPresent before the display switches buffers
+constexpr uint32_t kDrmCapPrivateWindow = 1u << 20; // Partial presents can copy GPU tiles from private targets
+constexpr uint32_t kDrmCapMailbox = 1u << 21; // Four scanout buffers with replaceable pending presentation
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
@@ -124,6 +126,10 @@ constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/
 // reusable when the next present is acknowledged. Reads of the display,
 // front-buffer access and closing the file retire pending presentation.
 constexpr uint32_t kPageFlipFlagBuffered = 1u << 1;
+// With Buffered, keep only the latest frame behind an armed display latch.
+// kCsSubmit returns the superseded handle (zero if none). Keep the two
+// preceding non-dropped frames out of the back buffer until the next swap.
+constexpr uint32_t kPageFlipFlagMailbox = 1u << 2;
 
 // kReadPixels flags: pixels in the surface's own format, every row padded to 4 bytes (not for mip levels)
 constexpr uint32_t kReadPixelsRaw = 1u << 0;

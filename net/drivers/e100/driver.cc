@@ -229,6 +229,44 @@ bool e100_submit_cmd_cb(NicE100* d, uint16_t cmd) {
     return (abi::le16_to_cpu(d->cmd_cb->status) & kCbStatusComplete) != 0u;
 }
 
+void e100_configure(NicE100& d, bool promisc) {
+    for (size_t i = 0; i < sizeof(d.cmd_cb->params); ++i) d.cmd_cb->params[i] = 0u;
+    d.cmd_cb->params[0]  = 22u;
+    d.cmd_cb->params[1]  = 0x08u;
+    d.cmd_cb->params[4]  = 0x00u;
+    d.cmd_cb->params[5]  = 0x00u;
+    d.cmd_cb->params[6]  = 0x32u;
+    d.cmd_cb->params[7]  = 0x03u;
+    d.cmd_cb->params[8]  = 0x01u; // MII mode
+    d.cmd_cb->params[10] = 0x2Eu;
+    d.cmd_cb->params[12] = 0x60u;
+    d.cmd_cb->params[15] = 0xC8u | (promisc ? 1u : 0u);
+    d.cmd_cb->params[18] = 0xF2u;
+    d.cmd_cb->params[19] = 0x80u;
+    d.cmd_cb->params[20] = 0x3Fu;
+    d.cmd_cb->params[21] = 0x05u;
+}
+
+int32_t e100_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    auto* d = reinterpret_cast<NicE100*>(self);
+    // Configure and TX share the command unit. Wait for the last TX before
+    // replacing its chain, then start the next TX at its own descriptor.
+    if (!e100_wait_scb_cmd(d) || !(abi::le16_to_cpu(d->cmd_cb->status) & kCbStatusComplete))
+        return abi::kErrBusy;
+    if (d->tx_started) {
+        const uint32_t last = (d->tx_idx + kTxRingSize - 1u) & (kTxRingSize - 1u);
+        for (unsigned spin = 0; !(abi::le16_to_cpu(d->txcbs[last].status) & kCbStatusComplete); ++spin) {
+            if (spin >= 400000u) return abi::kErrTimedOut;
+            nic_mb();
+        }
+        d->tx_started = false;
+    }
+    e100_configure(*d, on);
+    if (!e100_submit_cmd_cb(d, kCbCmdConfigure)) return abi::kErrTimedOut;
+    constexpr uint16_t kCbStatusOk = 0x2000u;
+    return (abi::le16_to_cpu(d->cmd_cb->status) & kCbStatusOk) ? abi::kErrOk : abi::kErrIo;
+}
+
 void e100_repost_rfd(NicE100* d, uint32_t tok) {
     volatile E100Rfd& rfd = d->rfds[tok];
     rfd.status  = 0u;
@@ -402,21 +440,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e100_exec_scb_cmd(&d, kScbRucLoadBase, 0u);
 
     // 5. Submit Configure CB (22-byte Intel 8255x configuration block).
-    for (size_t i = 0; i < sizeof(d.cmd_cb->params); ++i) d.cmd_cb->params[i] = 0u;
-    d.cmd_cb->params[0]  = 22u;
-    d.cmd_cb->params[1]  = 0x08u;
-    d.cmd_cb->params[4]  = 0x00u;
-    d.cmd_cb->params[5]  = 0x00u;
-    d.cmd_cb->params[6]  = 0x32u;
-    d.cmd_cb->params[7]  = 0x03u;
-    d.cmd_cb->params[8]  = 0x01u; // MII mode
-    d.cmd_cb->params[10] = 0x2Eu;
-    d.cmd_cb->params[12] = 0x60u;
-    d.cmd_cb->params[15] = 0xC8u;
-    d.cmd_cb->params[18] = 0xF2u;
-    d.cmd_cb->params[19] = 0x80u;
-    d.cmd_cb->params[20] = 0x3Fu;
-    d.cmd_cb->params[21] = 0x05u;
+    e100_configure(d, false);
     if (!e100_submit_cmd_cb(&d, kCbCmdConfigure)) return nullptr;
 
     // 6. Submit Individual Address (IA) Setup CB with station MAC address.
@@ -466,6 +490,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.w16(kRegScbCmd, 0x0000u);
 
     d.base.name            = "e100";
+    d.base.set_promisc     = e100_set_promisc;
     d.base.tx_frame        = e100_tx_frame;
     d.base.tx_frame_direct = e100_tx_direct;
     d.base.rx_has_pending  = e100_rx_has_pending;

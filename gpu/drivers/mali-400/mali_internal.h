@@ -1,0 +1,647 @@
+// Mali-400 shared pipe rasterization and tile writeback
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "abi/platform.h"
+#include "common/klog.h"
+#include "core/shader/simple_fragment.h"
+#include "core/util/geometry.h"
+#include "core/util/sw_fmt.h"
+#include "drivers/common/raster.h"
+#include "drivers/fb_drv.h"
+#include "drivers/mali-400/clear_program.h"
+#include "drivers/mali-400/gp_codegen.h"
+#include "drivers/mali-400/gp_lower.h"
+
+
+#pragma once
+
+namespace fb::mali {
+
+
+constexpr uint32_t kGeometry = 0x0000;
+constexpr uint32_t kL2 = 0x1000;
+constexpr uint32_t kPower = 0x2000;
+constexpr uint32_t kGeometryMmu = 0x3000;
+constexpr uint32_t kPixelMmu = 0x4000;
+constexpr uint32_t kPixel0 = 0x8000;
+constexpr uint32_t kGeometryVersion = kGeometry + 0x006c;
+constexpr uint32_t kPixelStride = 0x2000, kMmuStride = 0x1000;
+constexpr uint32_t kPixelVersion = kPixel0 + 0x1000;
+
+constexpr uint32_t kGpCommand = kGeometry + 0x20;
+constexpr uint32_t kGpInterrupt = kGeometry + 0x24;
+constexpr uint32_t kGpInterruptClear = kGeometry + 0x28;
+constexpr uint32_t kGpInterruptMask = kGeometry + 0x2c;
+constexpr uint32_t kPpStatus = kPixel0 + 0x1008;
+constexpr uint32_t kPpControl = kPixel0 + 0x100c;
+constexpr uint32_t kPpInterrupt = kPixel0 + 0x1020;
+constexpr uint32_t kPpInterruptClear = kPixel0 + 0x1024;
+constexpr uint32_t kPpInterruptMask = kPixel0 + 0x1028;
+
+constexpr uint32_t kPageBytes = 4096;
+constexpr uint32_t kTileSize = 16;
+constexpr uint32_t kGpuVa = 1u << 22;
+
+struct PlbuCommand {
+    uint32_t value, opcode;
+};
+
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+using Result = FbDev::RasterResult;
+using Vertex = gpu::sw::RasterVertex;
+using abi::cpu_to_le32;
+
+// A linear attachment window fits one contiguous DMA allocation. Positions
+// remain in pixel units, so adjacent windows share exactly the same edges.
+constexpr uint32_t kWindow = 256, kBlocks = (kWindow / kTileSize) * (kWindow / kTileSize);
+constexpr uint32_t kDmaSize = abi::kDmaAllocMaxPages * kPageBytes;
+constexpr uint32_t kHeap = kGpuVa + kDmaSize, kColor = kHeap + kDmaSize, kDepth = kColor + kDmaSize;
+static_assert(kWindow * kWindow * 4 <= kDmaSize && 4 * kDmaSize <= 1u << 22);
+// Leave room for two 256-wide windows in the PP streams. Host
+// triangles use separate position, color and 16-bit index storage.
+constexpr unsigned kMaxVertices = 3060;
+static_assert(kMaxVertices % 3 == 0 && 2 * kWindow / kTileSize <= 32);
+
+struct Reload {
+    alignas(64) uint32_t state[16];
+    alignas(64) uint32_t texture[16];
+    alignas(64) uint32_t samplers[16];
+};
+
+struct Job {
+    alignas(kPageBytes) uint32_t directory[kPageBytes / 4];
+    alignas(kPageBytes) uint32_t table[kPageBytes / 4];
+    alignas(kPageBytes) PlbuCommand plbu[48];
+    alignas(64) uint32_t plb_addresses[kBlocks];
+    alignas(32) uint32_t tiles[4 * (2 * kBlocks + 4)];
+    alignas(64) uint32_t render_state[16];
+    alignas(32) uint32_t clear_shader[8], reload_shader[8], fragment[8];
+    Reload reload[2];
+    alignas(64) uint32_t rect[2][4][4];
+    alignas(64) uint32_t uv[4][2];
+    alignas(64) uint8_t rect_indices[3];
+    alignas(64) uint32_t state[16];
+    alignas(64) uint32_t positions[kMaxVertices][4], colors[kMaxVertices][4];
+    alignas(64) uint16_t indices[kMaxVertices];
+    alignas(kPageBytes) uint8_t stack[2][kPageBytes];
+    alignas(kPageBytes) uint8_t plb[kBlocks * 512];
+};
+static_assert(sizeof(Job) <= kDmaSize);
+
+constexpr uint32_t address(size_t offset) { return kGpuVa + offset; }
+constexpr uint32_t bits(float f) { return __builtin_bit_cast(uint32_t, f); }
+
+void dma_barrier();
+
+struct Mali400 {
+    volatile uint32_t* mmio;
+    abi::IoRing* io;
+    Job* job;
+    uint8_t* color;
+    uint8_t* depth;
+    uint32_t directory;
+    unsigned cores = 1;
+    bool ready;
+    bool halted = false;
+
+    static bool allocate_window(abi::IoRing& ring, uint64_t& pa, uint64_t& va) {
+        abi::Sqe alloc = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaSize, 0, 112);
+        alloc.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        alloc.aux[1] = reinterpret_cast<uintptr_t>(&va);
+        alloc.aux[2] = uint64_t{1} << 32;
+        return usr::ring_call(ring, alloc) == 0;
+    }
+
+    bool allocate(abi::IoRing& ring) {
+        uint64_t va[4]{}, pa[4]{};
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!allocate_window(ring, pa[i], va[i])) {
+                for (unsigned n = 0; n < i; ++n)
+                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va[n], kDmaSize, 0, 113));
+                return false;
+            }
+        }
+        job = reinterpret_cast<Job*>(static_cast<uintptr_t>(va[0]));
+        color = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va[2]));
+        depth = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va[3]));
+        directory = static_cast<uint32_t>(pa[0]);
+        // The page tables themselves and all client pages remain inaccessible to the GPU.
+        job->directory[kGpuVa >> 22] = cpu_to_le32((directory + offsetof(Job, table)) | 1u);
+        for (unsigned i = 0; i < 4; ++i) {
+            for (unsigned off = i ? 0 : offsetof(Job, plbu); off < kDmaSize; off += kPageBytes)
+                job->table[(i * kDmaSize + off) / kPageBytes] = cpu_to_le32((uint32_t(pa[i]) + off) | 7u);
+        }
+        return true;
+    }
+
+    uint32_t read(uint32_t reg) const { return abi::le32_to_cpu(mmio[reg / 4]); }
+    void write(uint32_t reg, uint32_t value) { mmio[reg / 4] = abi::cpu_to_le32(value); }
+
+    template <size_t N>
+    void write_words(uint32_t reg, const uint32_t (&values)[N]) {
+        for (uint32_t value : values) {
+            write(reg, value);
+            reg += sizeof(value);
+        }
+    }
+
+    // Brief register transitions normally finish before a scheduler tick.
+    static constexpr unsigned kPoll = 64, kJobPoll = 8192, kTimeoutMs = 100;
+
+    bool wait(abi::IoRing& ring, uint32_t reg, uint32_t mask, uint32_t expected) const {
+        for (unsigned elapsed = 0; elapsed < kPoll + kTimeoutMs; ++elapsed) {
+            if ((read(reg) & mask) == expected) return true;
+            if (elapsed >= kPoll) usr::sleep_ms(ring, 1);
+        }
+        return false;
+    }
+
+    bool power_on(abi::IoRing& ring) {
+        constexpr uint32_t kPowerUp = kPower + 0x00, kPowerStatus = kPower + 0x08;
+        constexpr uint32_t kInterruptMask = kPower + 0x0c, kInterruptRaw = kPower + 0x10;
+        constexpr uint32_t kInterruptClear = kPower + 0x18, kSwitchDelay = kPower + 0x1c;
+        constexpr uint32_t kCommandComplete = 1u;
+        write(kInterruptMask, 0);
+        write(kSwitchDelay, 0xffffu);
+        const uint32_t off = read(kPowerStatus);
+        if (!off) return true;
+        // Mali-400 has separate GP, L2 and up to four PP power switches.
+        if (off & ~0x3fu) return false;
+        write(kInterruptClear, kCommandComplete);
+        write(kPowerUp, off);
+        if (!wait(ring, kInterruptRaw, kCommandComplete, kCommandComplete)) return false;
+        write(kInterruptClear, kCommandComplete);
+        return (read(kPowerStatus) & off) == 0;
+    }
+
+    bool reset_engines(abi::IoRing& ring, bool gp, unsigned pp) {
+        constexpr uint32_t kGpResetDone = 1u << 19, kPpResetDone = 1u << 12;
+        if (gp) {
+            write(kGpInterruptMask, 0);
+            write(kGpInterruptClear, ~0u);
+            write(kGpCommand, 1u << 10);
+        }
+        for (unsigned i = 0; i < pp; ++i) {
+            const uint32_t off = i * kPixelStride;
+            write(off + kPpInterruptMask, 0);
+            write(off + kPpInterrupt, 0x1fffu);
+            write(off + kPpControl, 1u << 7);
+        }
+        bool ok = !gp || wait(ring, kGpInterrupt, kGpResetDone, kGpResetDone);
+        if (gp) write(kGpInterruptClear, ~0u);
+        for (unsigned i = 0; i < pp; ++i) {
+            const uint32_t off = i * kPixelStride;
+            ok &= wait(ring, off + kPpStatus, 1u, 0) &&
+                  wait(ring, off + kPpInterrupt, 0x1fffu, kPpResetDone);
+            write(off + kPpInterruptClear, 0x1fffu);
+        }
+        return ok;
+    }
+
+    bool reset_engines(abi::IoRing& ring) { return reset_engines(ring, true, cores); }
+
+    bool address_space(abi::IoRing& ring, uint32_t physical) {
+        bool ok = set_page_table(ring, kGeometryMmu, physical);
+        for (unsigned i = 0; i < cores; ++i) ok &= set_page_table(ring, kPixelMmu + i * kMmuStride, physical);
+        return ok;
+    }
+
+    bool set_page_table(abi::IoRing& ring, uint32_t mmu, uint32_t physical) {
+        constexpr uint32_t kDirectory = 0x00, kStatus = 0x04, kCommand = 0x08, kInterruptMask = 0x1c;
+        write(mmu + kInterruptMask, 0);
+        write(mmu + kCommand, 6); // Hard reset the address space and its TLB.
+        if (!wait(ring, mmu + kStatus, 1u, 0) ||
+            !wait(ring, mmu + kDirectory, ~0u, 0)) return false;
+        if (!physical) return true;
+        write(mmu + kDirectory, physical);
+        write(mmu + kCommand, 0); // Enable paging.
+        return wait(ring, mmu + kStatus, 1u, 1u);
+    }
+
+    bool flush_l2(abi::IoRing& ring) {
+        constexpr uint32_t kL2Status = kL2 + 0x08, kL2Command = kL2 + 0x10;
+        if (!wait(ring, kL2Status, 1u, 0)) return false;
+        write(kL2Command, 1u); // Invalidate all cache lines.
+        return wait(ring, kL2Status, 3u, 0);
+    }
+
+    // Keep our private directory attached for one synchronous sequence.
+    // A completed soft reset makes the corresponding engine idle before
+    // any command storage or aperture PTEs can be reused.
+    struct Batch {
+        Mali400& gpu;
+        bool mapped = false;
+
+        bool finish() {
+            if (!mapped) return true;
+            mapped = false;
+            const bool ok = gpu.address_space(*gpu.io, 0);
+            dma_barrier();
+            return ok;
+        }
+
+        ~Batch() { finish(); }
+    };
+
+    // A timed-out soft reset leaves the state of outstanding bus
+    // requests unknown. Keep translation enabled in that case. No job
+    // may replace the private directory after a failed reset.
+    void halt() {
+        halted = true;
+        write(kGpCommand, 1u << 9); // Stop bus.
+        for (unsigned i = 0; i < cores; ++i) write(kPpControl + i * kPixelStride, 1u);
+    }
+
+    template <typename Submit>
+    bool run_job(Batch* batch, bool gp, unsigned pp, Submit submit) {
+        if (halted) return false;
+        auto& ring = *io;
+        dma_barrier();
+        bool ok;
+        if (batch && batch->mapped) {
+            // The directory hasn't changed, but the window aliases may
+            // have moved. Invalidate the L2 and each MMU's translations.
+            ok = flush_l2(ring);
+            constexpr uint32_t kCommand = 0x08, kZapCache = 4;
+            write(kGeometryMmu + kCommand, kZapCache);
+            for (unsigned i = 0; i < cores; ++i) write(kPixelMmu + i * kMmuStride + kCommand, kZapCache);
+        } else {
+            ok = reset_engines(ring) && flush_l2(ring) && address_space(ring, directory);
+        }
+        ok = ok && submit();
+        const bool stopped = reset_engines(ring, !ok || gp, ok ? pp : cores);
+        if (batch) batch->mapped = ok && stopped;
+        if (!stopped) halt();
+        else if (!batch || !ok) ok &= address_space(ring, 0);
+        dma_barrier();
+        return ok && stopped;
+    }
+
+    bool complete_job(abi::IoRing& ring, uint32_t interrupt, uint32_t mmu,
+                      uint32_t done, uint32_t errors) const {
+        for (unsigned elapsed = 0; elapsed < kJobPoll + kTimeoutMs; ++elapsed) {
+            const uint32_t status = read(interrupt);
+            if ((status & errors) || (read(mmu + 0x14) & 3u)) break;
+            if (status & done) return true;
+            if (elapsed >= kJobPoll) usr::sleep_ms(ring, 1);
+        }
+        usr::KlogLine(ring).s("[mali400] job did not complete, status=").x(read(interrupt), 8)
+            .s(" mmu=").x(read(mmu + 0x14), 8).s(" address=").x(read(mmu + 0x0c), 8);
+        return false;
+    }
+
+    bool submit(abi::IoRing& ring, uint32_t plbu_bytes, uint32_t width, uint32_t height,
+                uint32_t clear, bool write_depth, bool rgba, uint32_t clear_zs, uint32_t depth_va, unsigned active,
+                uint32_t color_va, uint32_t color_pitch, uint32_t depth_pitch, uint32_t grid) {
+        if (plbu_bytes) {
+            const uint32_t plbu = address(offsetof(Job, plbu));
+            const uint32_t gp_frame[] = {0, 0, plbu, plbu + plbu_bytes, kHeap, kHeap + kDmaSize};
+            write_words(kGeometry, gp_frame);
+            write(kGpCommand, 1u << 4); // Set the polygon list heap bounds.
+            write(kGpCommand, 1u << 1); // Build the tile list, with no vertex job.
+            constexpr uint32_t kGpErrors = (1u << 2) | (1u << 5) | (1u << 6) | (0x7u << 9) |
+                                           (3u << 13) | (0x7u << 20);
+            if (!complete_job(ring, kGpInterrupt, kGeometryMmu, 1u << 1, kGpErrors))
+                return false;
+            if (!flush_l2(ring)) return false;
+        }
+
+        uint32_t pp_frame[] = {
+            address(offsetof(Job, tiles)), address(offsetof(Job, render_state)),
+            0, 2, clear_zs & 0xffffffu, clear_zs >> 24, clear, clear, clear, clear,
+            width - 1, height - 1, address(offsetof(Job, stack)),
+            0, 0, 0, 1, 2 * height - 1, 0x77, 1, grid, 0xe0c, 0x8888,
+        };
+        const uint32_t wb_color[] = {
+            2, color_va, 3, 0, 0, color_pitch ? color_pitch / 8 : width / 2, rgba ? 4u : 0u, 0, 0, 0, 0, 0,
+        };
+        const uint32_t wb_depth[] = {
+            1, depth_va, 0x0f, 0, 0, depth_pitch ? depth_pitch / 8 : width / 2, 0, 0, 0, 0, 0, 0,
+        }; // Linear Z24S8, depth/stencil source.
+        for (unsigned i = 0; i < active; ++i) {
+            const uint32_t base = kPixel0 + i * kPixelStride;
+            pp_frame[0] = address(offsetof(Job, tiles) + i * sizeof(Job::tiles) / 2);
+            pp_frame[12] = address(offsetof(Job, stack) + i * kPageBytes);
+            write_words(base, pp_frame);
+            write_words(base + 0x100, wb_color);
+            if (write_depth) write_words(base + 0x200, wb_depth);
+            else write(base + 0x200, 0);
+            write(base + 0x300, 0);
+            write(kPpControl + i * kPixelStride, 1u << 6);
+        }
+        constexpr uint32_t kPpErrors = (0x7u << 2) | (0xfu << 8);
+        for (unsigned i = 0; i < active; ++i)
+            if (!complete_job(ring, kPpInterrupt + i * kPixelStride, kPixelMmu + i * kMmuStride, 1u, kPpErrors))
+                return false;
+        return flush_l2(ring);
+    }
+};
+
+
+constexpr uint32_t kAlways = 7, kAdd = 2, kOne = 11, kZero = 3;
+constexpr uint32_t kReplaceColor = (kZero << 20) | (kOne << 16) | (kZero << 11) |
+                                   (kOne << 6) | (kAdd << 3) | kAdd;
+
+// The PLBU still bins against the full grid. Submit only tiles that
+// intersect at least one primitive, in the same order for both attachments.
+struct Coverage {
+    uint32_t rows[kWindow / kTileSize]{};
+
+    bool mark(const gpu::sw::RasterBatch& batch, unsigned x, unsigned y, unsigned w, unsigned h) {
+        namespace fm = gpu::fmath;
+        bool any = false;
+        for (unsigned i = 0; i < batch.vertices.size(); i += 3) {
+            const Vertex* v = batch.vertices.data() + i;
+            const float left = fm::min(v[0].x, fm::min(v[1].x, v[2].x)) - x;
+            const float top = fm::min(v[0].y, fm::min(v[1].y, v[2].y)) - y;
+            const float right = fm::max(v[0].x, fm::max(v[1].x, v[2].x)) - x;
+            const float bottom = fm::max(v[0].y, fm::max(v[1].y, v[2].y)) - y;
+            if (right < 0 || bottom < 0 || left >= w || top >= h) continue;
+            const unsigned x0 = unsigned(fm::max(0, left)) / kTileSize;
+            const unsigned x1 = unsigned(fm::min(w - 1, right)) / kTileSize;
+            const unsigned y0 = unsigned(fm::max(0, top)) / kTileSize;
+            const unsigned y1 = unsigned(fm::min(h - 1, bottom)) / kTileSize;
+            const uint32_t mask = (2u << x1) - (1u << x0);
+            for (unsigned row = y0; row <= y1; ++row) rows[row] |= mask;
+            any = true;
+        }
+        return any;
+    }
+};
+
+#include "drivers/mali-400/vertex_job.h"
+
+struct Commands {
+    Mali400& gpu;
+    Job& j = *gpu.job;
+    uint32_t next = 0;
+    unsigned active = 1;
+    uint32_t clear_zs = 0xffffffu, depth_va = kDepth;
+    uint32_t color_va = kColor, color_pitch = 0, depth_pitch = 0, grid = 0;
+    bool reuse_bins = false;
+
+    void emit(uint32_t value, uint32_t opcode) {
+        j.plbu[next++] = {cpu_to_le32(value), cpu_to_le32(opcode)};
+    }
+
+    // A single global binning pass can feed multiple PP writeback
+    // windows. Each block then describes a power-of-two group of tiles.
+    void begin(uint32_t w, uint32_t h, const Coverage* coverage = nullptr,
+               unsigned x0 = 0, unsigned y0 = 0, unsigned ww = 0, unsigned wh = 0) {
+        const uint32_t nx = (w + 15) / kTileSize, ny = (h + 15) / kTileSize;
+        unsigned bx = nx, by = ny, sx = 0, sy = 0;
+        while (bx * by > kBlocks) {
+            if (bx >= by) { bx = (bx + 1) / 2; ++sx; }
+            else { by = (by + 1) / 2; ++sy; }
+        }
+        const unsigned small = sx < sy ? sx : sy;
+        grid = ((small > 2 ? 2 : small) << 28) | (sy << 16) | sx;
+        emit(0x200, 0x1000010b);
+        emit(grid, 0x1000010c);
+        emit(((nx - 1) << 24) | ((ny - 1) << 8), 0x10000109);
+        emit(bx, 0x30000000);
+        emit(address(offsetof(Job, plb_addresses)), 0x28000001 | (bx * by - 1));
+        const unsigned cols = ww ? ww / kTileSize : nx, rows = wh ? wh / kTileSize : ny;
+        // The two independent PP streams share a read-only set of bins.
+        // Give each tile to exactly one core, alternating even for sparse rows.
+        uint32_t* stream[] = {j.tiles, j.tiles + sizeof(j.tiles) / (2 * sizeof(uint32_t))};
+        unsigned n = 0;
+        for (unsigned y = 0; y < rows; ++y) {
+            uint32_t row = coverage ? coverage->rows[y] : ~0u >> (32 - cols);
+            for (; row; row &= row - 1) {
+                const unsigned x = x0 / kTileSize + __builtin_ctz(row), ty = y0 / kTileSize + y;
+                const uint32_t block = address(offsetof(Job, plb)) + 512 * ((ty >> sy) * bx + (x >> sx));
+                auto& end = stream[n++ % gpu.cores];
+                end[1] = cpu_to_le32(0xb8000000u | x | (ty << 8));
+                end[2] = cpu_to_le32(0xe0000002u | (block >> 3));
+                end[3] = cpu_to_le32(0xb0000000u);
+                end += 4;
+            }
+        }
+        active = n < gpu.cores ? n : gpu.cores;
+        for (unsigned i = 0; i < active; ++i) {
+            auto* end = stream[i];
+            end[1] = cpu_to_le32(0xbc000000u);
+            end[2] = end[3] = 0;
+        }
+        emit(0, 0x10000107);
+        emit(bits(w), 0x10000108);
+        emit(0, 0x10000105);
+        emit(bits(h), 0x10000106);
+        const P::Rect sc = ww ? vertex.clip : P::Rect{0, 0, w, h};
+        emit((sc.x << 30) | ((sc.y + sc.h - 1) << 15) | sc.y,
+             0x70000000u | ((sc.x + sc.w - 1) << 13) | (sc.x >> 2));
+        emit(0, 0x1000010e);
+        emit(bits(1), 0x1000010f);
+    }
+
+    // The PP tile buffer starts empty for every job. Reload the old contents
+    // with nearest, unnormalized fetches before testing or replacing fragments.
+    void reload(uint32_t w, uint32_t h, bool z, bool rgba, uint32_t color_src = kColor, uint32_t x = 0) {
+        // Present uses two equal-width color rectangles instead of color
+        // and depth. Both sample the same unnormalized texture coordinates.
+        const unsigned slot = z || x;
+        auto& r = j.reload[slot];
+        auto& rect = j.rect[slot];
+        const uint32_t base = address(offsetof(Job, reload) + slot * sizeof(Reload));
+        const uint32_t pos = address(offsetof(Job, rect) + slot * sizeof(rect)), src = z ? kDepth : color_src;
+        rect[0][0] = cpu_to_le32(bits(x + w));
+        rect[1][0] = rect[2][0] = cpu_to_le32(bits(x));
+        j.uv[0][0] = cpu_to_le32(bits(w));
+        rect[2][1] = j.uv[2][1] = cpu_to_le32(bits(h));
+        constexpr uint32_t kZ24S8Reload = 0x32, kRgba8888 = 0x16, kSwapRB = 1u << 7;
+        const uint32_t fmt = z ? kZ24S8Reload : kRgba8888 | (rgba ? kSwapRB : 0u);
+        r.texture[0] = cpu_to_le32(fmt | (w * 4 << 16));
+        r.texture[1] = cpu_to_le32((1u << 7) | (1u << 10)); // Unnormalized 2D.
+        r.texture[2] = cpu_to_le32((1u << 8) | (3u << 11) | (1u << 13) | (1u << 16) | (1u << 19) | (w << 22));
+        r.texture[3] = cpu_to_le32((h << 3) | (1u << 16));
+        r.texture[7] = cpu_to_le32(src >> 8); // 256-byte aligned level 0.
+        r.samplers[0] = cpu_to_le32(base + offsetof(Reload, texture));
+        r.state[2] = cpu_to_le32((z ? 0u : 0xf0000000u) | kReplaceColor);
+        // Z24S8 reload exports both aspects. Replace stencil on the reload
+        // rectangle, then keep it through the application's depth-only draw.
+        constexpr uint32_t kWriteZS = 1u | (7u << 10), kReplaceStencil = (1u << 3) | (1u << 6) | (1u << 9);
+        r.state[3] = cpu_to_le32((kAlways << 1) | (z ? kWriteZS : 0u));
+        r.state[4] = cpu_to_le32(0xffff0000u);
+        r.state[5] = r.state[6] = cpu_to_le32(kAlways | (z ? kReplaceStencil : 0u));
+        r.state[7] = cpu_to_le32(z ? 0xffffu : 0u);
+        r.state[8] = cpu_to_le32(0xf000u | kAlways);
+        r.state[9] = cpu_to_le32(address(offsetof(Job, reload_shader)) | (kReloadProgram[0] & 31u));
+        r.state[10] = cpu_to_le32(1); // vec2 FP32.
+        r.state[12] = cpu_to_le32(base + offsetof(Reload, samplers));
+        r.state[13] = cpu_to_le32(1u | (1u << 5) | (1u << 14));
+        r.state[15] = cpu_to_le32(address(offsetof(Job, uv)));
+        emit(base, 0x80000000u | (pos >> 4));
+        emit(0x200, 0x1000010b);
+        emit(0, 0x1000010a);
+        emit(address(offsetof(Job, rect_indices)), 0x10000101);
+        emit(pos, 0x10000100);
+        emit(3u << 24, 0x002f0000); // Rectangle primitive.
+    }
+
+    void triangles(const Vertex* v, unsigned count, uint32_t x, uint32_t y, abi::PipeCompare func, bool write_z) {
+        for (unsigned i = 0; i < count; ++i) {
+            const float p[] = {v[i].x - x, v[i].y - y, v[i].z, v[i].inv_w};
+            for (unsigned k = 0; k < 4; ++k) {
+                j.positions[i][k] = cpu_to_le32(bits(p[k]));
+                j.colors[i][k] = cpu_to_le32(bits(v[i].value[k]));
+            }
+        }
+        draw(count, func, write_z, 0);
+    }
+
+    void draw(unsigned count, abi::PipeCompare func, bool write_z, uint32_t cull, bool native = false) {
+        // PipeCompare has the Utgard ordering, NEVER through ALWAYS.
+        j.state[3] = cpu_to_le32(uint32_t(write_z) | (uint32_t(func) << 1) | (3u << 4));
+        const uint32_t pos = native ? VertexJob::kPosition : address(offsetof(Job, positions));
+        j.state[15] = cpu_to_le32(native ? VertexJob::kColorOut : address(offsetof(Job, colors)));
+        emit(0x2200 | (2u << 9) | cull, 0x1000010b); // 16-bit indices.
+        emit(address(offsetof(Job, state)), 0x80000000u | (pos >> 4));
+        emit(0, 0x1000010a);
+        emit(native ? vertex.va(vertex.mem->elements) : address(offsetof(Job, indices)), 0x10000101);
+        emit(pos, 0x10000100);
+        emit(count << 24, 0x00240000 | (count >> 8));
+    }
+
+    bool run(uint32_t w, uint32_t h, bool write_z, bool rgba, uint32_t clear = 0, Mali400::Batch* batch = nullptr) {
+        emit(0, 0x50000000);
+        return gpu.run_job(batch, !reuse_bins, active, [&] {
+            return gpu.submit(*gpu.io, reuse_bins ? 0 : next * sizeof(PlbuCommand), w, h, clear, write_z, rgba,
+                              clear_zs, depth_va, active, color_va, color_pitch, depth_pitch ? depth_pitch : color_pitch, grid);
+        });
+    }
+};
+
+// Each batch owns the post-transform vertices. Only linear render
+// attachments remain live, until the next conflicting access or slice end.
+struct RenderPass {
+    P::Surface color, zs;
+    P::Rect box;
+    abi::PipeCompare compare;
+    bool write_z;
+    gpu::sw::RasterBatch batch;
+
+    static bool same(const P::Surface& a, const P::Surface& b) {
+        return a.mem.vram == b.mem.vram && a.pitch == b.pitch && a.fmt == b.fmt &&
+               a.width == b.width && a.height == b.height;
+    }
+
+    bool compatible(const P::Surface& c, const P::Surface& depth, abi::PipeCompare func, bool write,
+                    const gpu::sw::RasterBatch& next) const {
+        const auto& a = batch.clip;
+        const auto& b = next.clip;
+        return same(color, c) && same(zs, depth) && compare == func && write_z == write &&
+               a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h &&
+               batch.vertices.size() + next.vertices.size() <= kMaxVertices;
+    }
+};
+
+// Keep the last clear and its depth writes in GPU memory. A later clear
+// often replaces them before the CPU or a shader needs linear pixels.
+// Rebind a single aperture while the engines are idle between jobs. Slots
+// are allocated on demand. Allow a 2048 by 1280 grid, then spill to linear memory.
+extern Mali400 device;
+void transfer(const P::Surface& s, uint8_t* dma, const P::Rect& box, uint32_t pitch,
+              const Coverage& coverage, bool store);
+
+struct DepthCache {
+    static constexpr unsigned kSlots = (2048 / kWindow) * (1280 / kWindow);
+    static constexpr uint32_t kAperture = kDepth + kDmaSize;
+    static_assert(kAperture + kDmaSize <= kGpuVa + (1u << 22));
+    struct Slot {
+        uint8_t* cpu;
+        uint32_t physical;
+        P::Rect box;
+        uint32_t pitch;
+        Coverage coverage;
+    } slots[kSlots]{};
+    P::Surface surface;
+    P::Rect region;
+    uint32_t value;
+    unsigned count = 0;
+    uint64_t readbacks = 0;
+
+    void discard() {
+        surface = {};
+        count = 0;
+    }
+
+    void store() {
+        if (!surface.valid()) return;
+        const auto pixel = gpu::splat(cpu_to_le32(value));
+        for (unsigned y = 0; y < region.h; ++y) {
+            auto* row = raster32::at(surface, region.x, region.y + y);
+            unsigned x = 0;
+            for (; x + 4 <= region.w; x += 4) __builtin_memcpy(row + 4 * x, &pixel, 16);
+            for (; x < region.w; ++x) abi::wr_le32(row + 4 * x, value);
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            auto& s = slots[i];
+            transfer(surface, s.cpu, s.box, s.pitch, s.coverage, true);
+            ++readbacks;
+        }
+        discard();
+    }
+
+    bool reserve(Commands& cmd, const P::Rect& box, unsigned pitch, const Coverage& coverage) {
+        if (count == kSlots) return false;
+        auto& slot = slots[count];
+        if (!slot.cpu) {
+            uint64_t pa = 0, va = 0;
+            if (!Mali400::allocate_window(*device.io, pa, va)) return false;
+            slot.cpu = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+            slot.physical = uint32_t(pa);
+        }
+        for (unsigned off = 0; off < kDmaSize; off += kPageBytes)
+            cmd.j.table[(kAperture - kGpuVa + off) / kPageBytes] = cpu_to_le32((slot.physical + off) | 7u);
+        cmd.depth_va = kAperture;
+        slot.box = box;
+        slot.pitch = pitch;
+        slot.coverage = coverage;
+        return true;
+    }
+};
+
+// For the first matching pass the PP can start from that same clear value.
+struct ColorClear {
+    P::Surface surface;
+    P::Rect region;
+    uint32_t rgba;
+};
+extern ColorClear color_clear;
+
+extern Mali400 device;
+extern RenderPass pass;
+extern DepthCache depth_cache;
+extern uint64_t vertex_draws, host_draws, direct_frames;
+
+void dma_barrier();
+void init_job(Job& j);
+void transfer(const P::Surface& s, uint8_t* dma, const P::Rect& box, uint32_t pitch,
+              const Coverage& coverage, bool store);
+bool overlaps(const P::Mem& m, uintptr_t start, uint64_t bytes);
+bool contains(const P::Rect& outer, const P::Rect& inner);
+bool uniform_stencil(const P::Surface& s, const P::Rect& r, uint32_t& value);
+fb::FbDev::RasterResult present_tiles(FbDev* display, uintptr_t dst, uint32_t dst_pitch, const P::Rect& box);
+void discard_host(FbDev* dev, uintptr_t start, uint64_t bytes);
+
+// The two optional DE2 frames share the uncached DMA pool with retained
+// tiles. Release idle windows before trying to find contiguous frames.
+// Jobs are synchronous here. Never evict a tile with pending contents.
+bool reclaim_tiles(FbDev*);
+void status(FbDev* display, gpu::Vec<char>& out);
+bool execute(FbDev* display);
+bool flush(FbDev* display, bool slice_end = false);
+bool resolve(FbDev* display, uintptr_t start, uint64_t bytes);
+Result clear(FbDev* display, const P::State& st, const P::Clear& op);
+bool shade(const P::State& st, const P::Draw& draw, const S::Io& input);
+Result raster(FbDev* display, const P::State& st, const P::Draw& draw);
+bool triangle_covers(unsigned x, unsigned y);
+bool pixel_matches(uint32_t pixel, unsigned x, unsigned y, uint32_t clear);
+bool depth_matches(uint32_t sample, unsigned x, unsigned y);
+bool verify(Mali400& gpu);
+
+
+} // namespace fb::mali

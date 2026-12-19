@@ -26,7 +26,7 @@ extern "C" {
 
 extern char _kernel_end[];
 void hal_vectors();
-void hal_secondary_start();
+extern "C" const uint64_t hal_secondary_start_pa;
 int64_t hal_psci_suspend(uint64_t function, uint64_t state, void* context, bool smc);
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame);
 }
@@ -64,7 +64,8 @@ void boot_report(void (*put)(const char*, size_t)) {
 #else
 constexpr bool kPine = false;
 #endif
-constexpr uintptr_t kUartBase = kPine ? 0x01c28000 : 0x09000000;
+constexpr uint64_t kDirectBase  = 0xFFFF000000000000ULL;
+constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : 0x09000000);
 
 constexpr uint32_t kIpiSgi   = 0;
 constexpr uint32_t kTimerIrq = 30;
@@ -191,7 +192,7 @@ void timer_set_next(uint64_t deadline_ticks) {
     asm volatile("isb");
 }
 
-hal::MemMap g_mem{0x48000000ULL};
+hal::MemMap g_mem{0x48000000ULL, kDirectBase};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
@@ -204,7 +205,7 @@ hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
     if (!g_virtio_mmio_base) return 0;
     for (uint32_t i = 0; i < 32; ++i) {
         const uintptr_t base = g_virtio_mmio_base + static_cast<uintptr_t>(i) * 0x200ULL;
-        const uint32_t magic = mmio_read32(base + 0x00), dev_id = mmio_read32(base + 0x08);
+        const uint32_t magic = mmio_read32(kDirectBase + base + 0x00), dev_id = mmio_read32(kDirectBase + base + 0x08);
         if (magic == 0x74726976u && dev_id == want_dev_id) {
             return static_cast<hal::PhysAddr>(base);
         }
@@ -215,9 +216,9 @@ hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
 void discover_dtb_memory(uintptr_t dtb_addr) {
     g_mem.clear();
     // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
-    const uintptr_t reserved_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
+    const uintptr_t reserved_end = ((reinterpret_cast<uintptr_t>(_kernel_end) - kDirectBase) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
     hal::fdt::FdtView fdt;
-    if (hal::fdt::FdtView::parse(dtb_addr, fdt)) {
+    if (hal::fdt::FdtView::parse(kDirectBase + dtb_addr, fdt)) {
         bool found_virtio = false;
         fdt.walk([&](const hal::fdt::Node& n) {
             if (!n.is_okay()) return;
@@ -235,7 +236,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             } else if (n.has_compatible("arm,pl011")) {
                 uint64_t addr = 0, sz = 0;
                 if (!n.get_reg(0, addr, sz) || !addr) return;
-                g_uart_base = static_cast<uintptr_t>(addr);
+                g_uart_base = kDirectBase + static_cast<uintptr_t>(addr);
 #ifdef KRNL_PINE_A64_PLUS
                 g_dw_apb_uart = false;
 #endif
@@ -244,14 +245,14 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             } else if (n.has_compatible("arm,cortex-a15-gic") || n.has_compatible("arm,gic-400")) {
                 uint64_t a0 = 0, s0 = 0, a1 = 0, s1 = 0;
                 if (n.get_reg(0, a0, s0) && n.get_reg(1, a1, s1) && a0 != 0 && a1 != 0) {
-                    g_gic.set_v2(static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1));
+                    g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(a0), kDirectBase + static_cast<uintptr_t>(a1));
                 }
             } else if (n.has_compatible("arm,gic-v3")) {
                 uint64_t addr = 0, size = 0;
                 if (!n.get_reg(0, addr, size) || addr == 0) return;
-                g_gic.set_v3(static_cast<uintptr_t>(addr));
+                g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(addr));
                 for (uint32_t i = 1; i <= n.redist_regions && n.get_reg(i, addr, size); ++i) {
-                    (void)g_gic.add_redist_region(static_cast<uintptr_t>(addr), size);
+                    (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(addr), size);
                 }
             } else if (!kPine && n.has_compatible("pci-host-ecam-generic")) {
                 uint64_t addr = 0, sz = 0;
@@ -276,8 +277,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
     }
 }
 
-// All RAM is mapped from here on through TTBR1; the identity map in TTBR0 stays for the kernel image and devices.
-constexpr uint64_t kDirectBase  = 0xFFFF000000000000ULL;
+// All RAM and MMIO are mapped through TTBR1 (kDirectBase + pa); TTBR0 is pure user space.
 constexpr uint64_t kDirectMax   = 1ULL << 48;
 constexpr uint64_t kIdentityMax = 64ULL << 30;
 
@@ -358,12 +358,14 @@ uint64_t kernel_tcr() {
 }
 
 void init_aarch64_mmu() {
-    g_kern_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
-    g_kern_l1[1] = reinterpret_cast<uint64_t>(&g_kern_l2[0]) | kDescValid | kDescTable;
+    // TTBR1 maps [0..1 GiB) Device MMIO and [1..1.125 GiB) RAM initially; TTBR0 is empty (pure user space).
+    g_direct_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+    g_direct_l1[1] = ptr_phys(&g_kern_l2[0]) | kDescValid | kDescTable;
     for (size_t i = 0; i < 64; ++i) {
         const uint64_t pa = kRamBase + i * kBlock2M;
-        g_kern_l2[i] = pa | ram_attrs(pa); // enough to read the DTB
+        g_kern_l2[i] = pa | ram_attrs(pa);
     }
+    g_direct_l0[0] = ptr_phys(&g_direct_l1[0]) | kDescValid | kDescTable;
 
     const uint64_t mair = kMair;
     const uint64_t tcr = kernel_tcr();
@@ -371,9 +373,9 @@ void init_aarch64_mmu() {
     asm volatile("msr mair_el1, %0" : : "r"(mair));
     asm volatile("msr tcr_el1, %0" : : "r"(tcr));
     g_asid_bits = (tcr & (1ULL << 36)) ? 16u : 8u;
-    asm volatile("msr ttbr0_el1, %0" : : "r"(reinterpret_cast<uint64_t>(&g_kern_l1[0])));
-    asm volatile("msr ttbr1_el1, %0" : : "r"(reinterpret_cast<uint64_t>(&g_direct_l0[0])));
-    asm volatile("isb");
+    asm volatile("msr ttbr0_el1, %0" : : "r"(ptr_phys(&g_kern_l1[0])));
+    asm volatile("msr ttbr1_el1, %0" : : "r"(ptr_phys(&g_direct_l0[0])));
+    asm volatile("tlbi vmalle1; dsb ish; isb" ::: "memory");
 
     uint64_t sctlr;
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
@@ -389,11 +391,11 @@ struct PageFmt {
     uint64_t block(uint64_t pa) const { return pa | kRamAttr; }
     bool valid(uint64_t e) const { return (e & kDescValid) != 0; }
     uint64_t* next(uint64_t e) const {
-        return (e & 3u) == 3u ? reinterpret_cast<uint64_t*>(e & 0x0000FFFFFFFFF000ULL) : nullptr;
+        return (e & 3u) == 3u ? reinterpret_cast<uint64_t*>(phys_ptr(e & 0x0000FFFFFFFFF000ULL)) : nullptr;
     }
 };
 
-// Maps the RAM the device tree describes: up to the user window at 64 GiB one to one, all of it from kDirectBase.
+// Maps all RAM the device tree describes into TTBR1 (kDirectBase + pa).
 void map_ram() {
     constexpr uint64_t kGiB = 1ULL << 30, kDevice = kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
     g_mem.clip(kDirectMax);
@@ -407,19 +409,18 @@ void map_ram() {
     }
     for (uint64_t pa = kRamBase + kGiB; pa < end; pa += kGiB) {
         if (end - pa >= kGiB) {
-            g_kern_l1[pa >> 30] = pa | kRamAttr;
+            g_direct_l1[pa >> 30] = pa | kRamAttr;
             continue;
         }
         for (size_t i = 0; i < 512 && pa + i * kBlock2M < end; ++i) g_tail_l2[i] = (pa + i * kBlock2M) | kRamAttr;
-        g_kern_l1[pa >> 30] = reinterpret_cast<uint64_t>(&g_tail_l2[0]) | kDescValid | kDescTable;
+        g_direct_l1[pa >> 30] = ptr_phys(&g_tail_l2[0]) | kDescValid | kDescTable;
     }
     asm volatile("dsb ishst; isb" ::: "memory");
     g_ram_end = end;
 
-    for (uint64_t g = 0; g < (kIdentityMax >> 30); ++g) g_direct_l1[g] = g_kern_l1[g];
-    g_direct_l0[0] = PageFmt{}.table(reinterpret_cast<uint64_t>(&g_direct_l1[0]));
+    g_direct_l0[0] = PageFmt{}.table(ptr_phys(&g_direct_l1[0]));
     hal::map_direct(g_mem, g_direct_l0, kIdentityMax >> 30, end, PageFmt{});
-    // Configuration space above the identity map's device gigabyte.
+    // Configuration space above the device gigabyte.
     const uint64_t ecam_end = g_ecam_base + (static_cast<uint64_t>(g_ecam_buses) << 20);
     if (g_ecam_base >= kGiB && ecam_end <= kDirectMax) {
         for (uint64_t pa = g_ecam_base & ~(kGiB - 1u); pa < ecam_end; pa += kGiB) {
@@ -427,7 +428,7 @@ void map_ram() {
             if (root == 0) {
                 void* t = g_mem.alloc(4096, end);
                 if (!t) break;
-                root = PageFmt{}.table(reinterpret_cast<uint64_t>(t));
+                root = PageFmt{}.table(ptr_phys(t));
             }
             PageFmt{}.next(root)[(pa >> 30) & 511u] = pa | kDevice;
         }
@@ -566,7 +567,7 @@ void aspace_switch(hal::AspaceId aspace) {
     Cpu& me = this_cpu();
     if (me.loaded_aspace == aspace) return;
     me.loaded_aspace = aspace;
-    uint64_t ttbr = reinterpret_cast<uint64_t>(&g_kern_l1[0]);
+    uint64_t ttbr = ptr_phys(&g_kern_l1[0]);
     if (const AspaceRec* r = g_aspaces.get(aspace)) ttbr = (static_cast<uint64_t>(aspace) << 48) | ptr_phys(r->l1);
     asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
 }
@@ -697,7 +698,7 @@ void fpu_restore(const uint8_t* p) {
 uint64_t rtc_read_epoch() {
     if (kPine) return 1767225600ULL;
     // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
-    const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(0x09010000UL);
+    const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(kDirectBase + 0x09010000UL);
     return (sec >= 1577836800u) ? static_cast<uint64_t>(sec) : 1767225600ULL;
 }
 
@@ -916,7 +917,7 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     c.entry = entry;
     // The new CPU reads the record's first line before its caches are on.
     asm volatile("dc cvac, %0; dsb sy" : : "r"(&c) : "memory");
-    const int64_t rc = g_psci.call(hal::psci::kCpuOn, c.hw_id, reinterpret_cast<uint64_t>(&hal_secondary_start), reinterpret_cast<uint64_t>(&c));
+    const int64_t rc = g_psci.call(hal::psci::kCpuOn, c.hw_id, hal_secondary_start_pa, ptr_phys(&c));
     return rc == 0 ? nullptr : "refused by PSCI CPU_ON";
 }
 
@@ -975,13 +976,83 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
     asm volatile("dsb sy" ::: "memory");
     if (g_psci.available()) (void)g_psci.call(hal::psci::kSystemReset);
 #ifdef KRNL_PINE_A64_PLUS
-    constexpr uintptr_t kWatchdog = 0x01c20ca0;
+    constexpr uintptr_t kWatchdog = kDirectBase + 0x01c20ca0;
     mmio_write32(kWatchdog + 0x14, 1u); // Reset the whole SoC.
     mmio_write32(kWatchdog + 0x18, 1u); // Enable the watchdog at the shortest timeout.
     mmio_write32(kWatchdog + 0x10, (0x0a57u << 1) | 1u);
     asm volatile("dsb sy" ::: "memory");
 #endif
     halt();
+}
+
+extern "C" uint8_t hal_reboot_start[], hal_reboot_end[];
+uintptr_t g_reboot_dtb;
+uint32_t g_reboot_dtb_size;
+uint32_t g_reboot_target;
+
+void reboot_poll() {
+    const uint32_t target = __atomic_load_n(&g_reboot_target, __ATOMIC_ACQUIRE);
+    if (!target || target != this_cpu().id) return;
+    asm volatile("msr daifset, #0xf; msr cntp_ctl_el0, xzr; dsb sy; isb" ::: "memory");
+    (void)g_psci.call(hal::psci::kCpuOff);
+    halt(); // CPU_OFF failed. The boot CPU will reset the machine.
+}
+
+bool fast_reboot(uint32_t source, hal::PhysAddr scratch, bool execute) {
+    constexpr uintptr_t dest = kRamBase + kBlock2M;
+    const auto* image = reinterpret_cast<const uint8_t*>(phys_ptr(source));
+    const auto* header = reinterpret_cast<const uint64_t*>(image);
+    const uint64_t size = header[2];
+    const auto bytes = *reinterpret_cast<const uint32_t*>(image + 72);
+    const auto length = static_cast<size_t>(hal_reboot_end - hal_reboot_start);
+    auto matches = [image](size_t offset, const char* tag, size_t count) {
+        for (size_t i = 0; i < count; ++i)
+            if (image[offset + i] != static_cast<uint8_t>(tag[i])) return false;
+        return true;
+    };
+    if (!g_reboot_dtb_size || !g_psci.available() || length > 4096 ||
+        header[1] != kBlock2M || header[3] != 2 || size < bytes || size > 0x48000000 - dest || (size & 4095) ||
+        dest + size > g_ram_end || source < dest || source + uint64_t{bytes} > scratch ||
+        !matches(56, "ARM\x64", 4) || !matches(64, "KRNLFB01", 8) ||
+        !matches(80, kPine ? "PINE" : "VIRT", 4)) return false;
+    const uintptr_t dtb_end = g_reboot_dtb + g_reboot_dtb_size;
+    if (dtb_end > kRamBase + 128 * 1024 * 1024 || (g_reboot_dtb < dest + size && dtb_end > dest)) return false;
+    if (!execute) return true;
+    if (this_cpu().id) return false;
+
+    __builtin_memcpy(reinterpret_cast<void*>(phys_ptr(scratch)), hal_reboot_start, length);
+    // The next instruction fetch after disabling the MMU can bypass all caches.
+    uint64_t ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const size_t line = 4u << ((ctr >> 16) & 15u);
+    for (size_t off = 0; off < length; off += line)
+        asm volatile("dc cvac, %0" : : "r"(phys_ptr(scratch) + off) : "memory");
+    asm volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
+    // After this point a failure requires a full reset. Wait for firmware to
+    // confirm CPU_OFF before overwriting the old stacks and page tables.
+    // The A64 firmware uses one auxiliary processor for all power transitions.
+    for (uint32_t i = g_cpu.count() - 1; i > 0; --i) {
+        __atomic_store_n(&g_reboot_target, i, __ATOMIC_RELEASE);
+        ipi_send(i);
+        const uint64_t start = timer_now();
+        while (g_psci.call(hal::psci::kAffinityInfo, g_cpu[i].hw_id) != 1) {
+            if (timer_now() - start > timer_freq()) reboot();
+        }
+    }
+    if (!kPine) {
+        for (uint32_t id = 1; id <= 2; ++id) {
+            const auto base = probe_virtio_mmio(id);
+            if (!base) continue;
+            mmio_write32(phys_ptr(base) + 0x70, 0);
+            if (mmio_read32(phys_ptr(base) + 0x70)) reboot();
+        }
+    }
+    // Reuse the direct map at VA 0 so the trampoline can turn off the MMU in place.
+    asm volatile("msr daifset, #0xf; dsb ishst; msr ttbr0_el1, %0; isb; tlbi vmalle1; dsb ish; isb"
+                 : : "r"(ptr_phys(g_direct_l1)) : "memory");
+    using Jump = void (*)(uintptr_t, uintptr_t, size_t, uintptr_t, uintptr_t, uintptr_t);
+    reinterpret_cast<Jump>(scratch)(g_reboot_dtb, source, bytes, dest, dest + size, dtb_end);
+    __builtin_unreachable();
 }
 
 } // namespace
@@ -1059,8 +1130,8 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     const uint64_t tcr = kernel_tcr();
     asm volatile("msr mair_el1, %0" : : "r"(mair));
     asm volatile("msr tcr_el1, %0" : : "r"(tcr));
-    asm volatile("msr ttbr0_el1, %0" : : "r"(reinterpret_cast<uint64_t>(&g_kern_l1[0])));
-    asm volatile("msr ttbr1_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&g_direct_l0[0])));
+    asm volatile("msr ttbr0_el1, %0" : : "r"(ptr_phys(&g_kern_l1[0])));
+    asm volatile("msr ttbr1_el1, %0; isb" : : "r"(ptr_phys(&g_direct_l0[0])));
     uint64_t sctlr;
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
@@ -1078,7 +1149,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     if (kPine) {
         // Match MemMap's reservation of the kernel through the next 2 MiB boundary.
-        g_dma_base = (reinterpret_cast<uintptr_t>(_kernel_end) + kBlock2M - 1u) & ~(kBlock2M - 1u);
+        g_dma_base = (ptr_phys(_kernel_end) + kBlock2M - 1u) & ~(kBlock2M - 1u);
         g_dma_end = g_dma_base + 32 * 1024 * 1024;
     }
     init_aarch64_mmu(); // first: without it unaligned accesses fault
@@ -1086,23 +1157,27 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     init_cpu_record(g_cpu[0], 0, mpidr & 0xFF00FFFFFFULL);
     set_this_cpu(g_cpu[0]);
-    g_gic.set_v2(kPine ? 0x01c81000 : 0x08000000, kPine ? 0x01c82000 : 0x08010000);
+    g_gic.set_v2(kDirectBase + (kPine ? 0x01c81000 : 0x08000000), kDirectBase + (kPine ? 0x01c82000 : 0x08010000));
     if (!dtb_addr) dtb_addr = kRamBase;
     if (kPine && (dtb_addr < kRamBase || dtb_addr >= 0x48000000 ||
-                  !hal::fdt::FdtView::is_valid(dtb_addr, 0x48000000 - dtb_addr))) {
+                  !hal::fdt::FdtView::is_valid(phys_ptr(dtb_addr), 0x48000000 - dtb_addr))) {
         constexpr char kMissingTree[] = "[hal] PINE A64+ requires a DTB in the first 128 MiB of RAM\n";
         console_write(kMissingTree, sizeof(kMissingTree) - 1);
         halt();
     }
     discover_dtb_memory(dtb_addr);
     hal::fdt::FdtView fdt;
-    const bool have_dtb = hal::fdt::FdtView::parse(dtb_addr, fdt);
-    if (have_dtb) g_mem.reserve(dtb_addr, fdt.header().totalsize);
+    const bool have_dtb = hal::fdt::FdtView::parse(phys_ptr(dtb_addr), fdt);
+    if (have_dtb) {
+        g_reboot_dtb = dtb_addr;
+        g_reboot_dtb_size = fdt.header().totalsize;
+        g_mem.reserve(dtb_addr, g_reboot_dtb_size);
+    }
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
     g_screen.discover(fdt);
     if (g_screen.phys) g_mem.clip(g_screen.phys & ~(kBlock2M - 1));
-    const char* args = hal::fdt::bootargs(dtb_addr);
+    const char* args = hal::fdt::bootargs(phys_ptr(dtb_addr));
     const bool graphical = g_screen.phys && args && hal::cmdline_has(args, "pine.gui=1");
     uint64_t spares = 0;
     uint32_t span = 0;
@@ -1201,9 +1276,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = kPine || g_psci.available() ? reboot : nullptr,
+        .fast_reboot = fast_reboot,
+        .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = kPine ? nullptr : +[]() -> uint64_t {
-            return mmio_read32(0x09010000);
+            return mmio_read32(kDirectBase + 0x09010000);
         },
         .wait_for_interrupt = wait_for_interrupt,
         .idle_state = idle_state,
@@ -1241,7 +1318,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .console_io_port = 0,
         .console_irq = g_uart_irq,
         .reserved_pad = 0,
-        .console_phys = g_uart_base,
+        .console_phys = g_uart_base - kDirectBase,
         .blk_mmio_phys = blk_phys,
         .net_mmio_phys = net_phys,
         .blk_io_port = 0,

@@ -13,6 +13,8 @@ inline constexpr uint64_t kVersion = 0x84000000u, kFeatures = 0x8400000Au;
 inline constexpr uint64_t kSystemOff = 0x84000008u, kSystemReset = 0x84000009u;
 inline constexpr uint64_t kCpuSuspend = 0xC4000001u, kCpuOn = 0xC4000003u;
 
+inline constexpr uint64_t kCpuOff = 0x84000002u, kAffinityInfo = 0xC4000004u;
+
 struct State {
     IdleState info;
     uint32_t param;

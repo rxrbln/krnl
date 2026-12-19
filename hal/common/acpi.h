@@ -36,6 +36,8 @@ struct AcpiInfo {
     uint32_t madt_len = 0;
     const uint8_t* dmar = nullptr;    // VT-d units
     uint32_t dmar_len = 0;
+    const uint8_t* ivrs = nullptr;    // AMD-Vi IOMMU (IVRS)
+    uint32_t ivrs_len = 0;
     uint32_t cpu_count = 0;           // enabled CPU entries; a CPU listed in two formats counts twice
     bool     x2apic_opt_out = false;  // DMAR: the firmware asks to keep xAPIC mode
     uint32_t iso_gsi[16]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -630,6 +632,9 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
             out.x2apic_opt_out = tlen >= 48u && (tbl[37u] & 2u) != 0u;
             out.dmar = tbl;
             out.dmar_len = tlen;
+        } else if (acpi_detail::sig_eq(tbl, "IVRS")) {
+            out.ivrs = tbl;
+            out.ivrs_len = tlen;
         } else if (acpi_detail::sig_eq(tbl, "HPET")) {
             acpi_detail::parse_hpet(tbl, tlen, out);
         }
@@ -662,25 +667,6 @@ inline bool acpi_lookup_pci_gsi(const AcpiInfo& info, uint8_t slot, uint8_t int_
     return false;
 }
 
-namespace acpi_detail {
-
-// Freestanding 64-bit / 32-bit unsigned division without libgcc __udivdi3 on 32-bit targets.
-inline uint64_t div64_u32(uint64_t num, uint32_t den) {
-    if (den == 0u) return 0ULL;
-    uint64_t quot = 0;
-    uint64_t rem = 0;
-    for (int i = 63; i >= 0; --i) {
-        rem = (rem << 1) | ((num >> i) & 1ULL);
-        if (rem >= den) {
-            rem -= den;
-            quot |= (1ULL << i);
-        }
-    }
-    return quot;
-}
-
-} // namespace acpi_detail
-
 // ACPI HPET (High Precision Event Timer) high-resolution monotonic main counter state.
 struct HpetState {
     uintptr_t base = 0;
@@ -702,7 +688,7 @@ inline bool hpet_init(uint64_t base_pa, HpetState& out) {
     if (cap_lo == 0xFFFFFFFFu || period_fs == 0u || period_fs > 0x05F5E100u) {
         return false;
     }
-    const uint64_t freq_hz = acpi_detail::div64_u32(1000000000000000ULL, period_fs);
+    const uint64_t freq_hz = 1000000000000000ULL / period_fs;
     if (freq_hz < 1000000ULL) return false;
 
     // Enable main counter (ENABLE_CNF bit 0) while keeping LEG_RT_CNF (bit 1) clear so PIT IRQ0 stays intact.
@@ -754,11 +740,11 @@ inline uint32_t hpet_delta_to_pit(uint64_t delta_hpet, const HpetState& hpet) {
     if (delta_hpet >= hpet.freq_hz) return 65535u;
     uint64_t pit = 0ULL;
     if (hpet.freq_hz <= 0xFFFFFFFFULL) {
-        pit = acpi_detail::div64_u32(delta_hpet * kPitHz, static_cast<uint32_t>(hpet.freq_hz));
+        pit = (delta_hpet * kPitHz) / hpet.freq_hz;
     } else {
         // Fallback for hypothetical >4.29 GHz HPET: scale down by 1000.
-        const uint32_t khz = static_cast<uint32_t>(acpi_detail::div64_u32(hpet.freq_hz, 1000u));
-        pit = acpi_detail::div64_u32(acpi_detail::div64_u32(delta_hpet, 1000u) * kPitHz, khz ? khz : 1u);
+        const uint64_t khz = hpet.freq_hz / 1000u;
+        pit = ((delta_hpet / 1000u) * kPitHz) / (khz ? khz : 1u);
     }
     if (pit < 1ULL) pit = 1ULL;
     if (pit > 65535ULL) pit = 65535ULL;
@@ -821,7 +807,7 @@ inline uint64_t pm_timer_read_counter(const PmTimerState& pm) {
 inline uint32_t pm_timer_delta_to_pit(uint64_t delta_pm) {
     if (delta_pm == 0ULL) return 1u;
     // ACPI PM timer (3.579545 MHz) is exactly 3x the PIT base frequency (1.193182 MHz).
-    const uint64_t pit = acpi_detail::div64_u32(delta_pm, 3u);
+    const uint64_t pit = delta_pm / 3u;
     if (pit < 1ULL) return 1u;
     if (pit > 65535ULL) return 65535u;
     return static_cast<uint32_t>(pit);

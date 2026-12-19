@@ -1,31 +1,42 @@
-/* x86 32-bit PC BIOS Multiboot kernel linker script */
+/* x86 32-bit PC BIOS Multiboot higher-half kernel linker script (0xC0000000) */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 OUTPUT_ARCH(i386)
 ENTRY(_start)
 
+KERNEL_VMA = 0xC0000000;
+
 SECTIONS
 {
-    /* Supervisor kernel + HAL + embedded boot modules from 0x00100000, in the 256 MiB identity window */
+    /* Low physical bootstrap: Multiboot header + unpaged _start + 4 KiB boot_pd at 0x00100000 */
     . = 0x00100000;
-    _kernel_start = .;
+    _kernel_phys_start = .;
 
-    .text : ALIGN(4096) {
+    .boot : ALIGN(4096) {
         KEEP(*(.multiboot))
         *(.text.boot)
+        . = ALIGN(4096);
+        *(.data.boot)
+    }
+
+    /* Higher-half kernel + HAL + embedded boot modules at 0xC0000000 + phys */
+    . = ALIGN(4096) + KERNEL_VMA;
+    _kernel_start = .;
+
+    .text : AT(ADDR(.text) - KERNEL_VMA) ALIGN(4096) {
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(4096) {
+    .rodata : AT(ADDR(.rodata) - KERNEL_VMA) ALIGN(4096) {
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(4096) {
+    .data : AT(ADDR(.data) - KERNEL_VMA) ALIGN(4096) {
         *(.data .data.*)
     }
 
-    .bss : ALIGN(4096) {
+    .bss : AT(ADDR(.bss) - KERNEL_VMA) ALIGN(4096) {
         _bss_start = .;
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
@@ -39,7 +50,8 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0x08000000, "Kernel image exceeds half of the 256 MiB identity window")
+    _kernel_phys_end = _kernel_end - KERNEL_VMA;
+    ASSERT(_kernel_phys_end <= 0x08000000, "Kernel image exceeds 128 MiB early boot window")
 
     /DISCARD/ : {
         *(.eh_frame)

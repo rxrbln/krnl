@@ -14,8 +14,8 @@ struct VertexJob {
     static_assert(kInputs + kBanks * kDmaSize <= kBase + (1u << 22));
     struct Memory {
         alignas(kPageBytes) uint32_t table[kPageBytes / 4];
-        // Two private page tables per spare frame, never mapped as data.
-        alignas(kPageBytes) uint32_t scanout[2][2 * kPageBytes / 4];
+        // One active frame at a time. Keep its page tables inaccessible as data.
+        alignas(kPageBytes) uint32_t scanout[2 * kPageBytes / 4];
         alignas(64) PlbuCommand vs[kDraws * 10];
         alignas(64) uint32_t attributes[kDraws][32];
         alignas(64) uint32_t outputs[kDraws][16];
@@ -194,7 +194,7 @@ struct VertexJob {
     }
 };
 
-VertexJob vertex{};
+extern VertexJob vertex;
 
 
 // Expose just the active writeback target, and only for the duration of
@@ -206,25 +206,27 @@ struct DirectFrame {
     bool bind(Mali400& gpu, const FbDev& fb, const P::Surface& c, const P::Rect& area) {
         const uint64_t span = fb.scanout_span;
         if (!fb.scanout_dma || !span || span > (8u << 20) || (fb.scanout_dma | span) % kPageBytes ||
-            fb.scanout_dma > (uint64_t{1} << 32) - 2 * span || c.fmt != abi::PipeFmt::kB8G8R8A8Unorm ||
+            !fb.scanout_count || fb.scanout_count > 4 ||
+            fb.scanout_dma > (uint64_t{1} << 32) - fb.scanout_count * span || c.fmt != abi::PipeFmt::kB8G8R8A8Unorm ||
             c.pitch != fb.pitch || c.pitch != c.width * 4u || c.width % kTileSize ||
             area.x || area.y || area.w != fb.width || area.h != fb.height ||
             uint64_t{c.pitch} * ((area.h + 15) & ~15u) > span) return false;
         const auto offset = c.mem.vram - reinterpret_cast<uintptr_t>(fb.pixels) - fb.fb_bytes;
-        if (offset && offset != span) return false;
+        const uint64_t dma = fb.scanout_address(offset);
+        if (!dma || dma % kPageBytes || dma > (uint64_t{1} << 32) - span) return false;
 
-        if (vertex.scanout_dma != fb.scanout_dma || vertex.scanout_span != span) {
-            for (unsigned i = 0; i < 2; ++i) {
-                auto& table = vertex.mem->scanout[i];
-                const auto base = uint32_t(fb.scanout_dma + i * span);
-                for (unsigned off = 0; off < sizeof(table) / 4 * kPageBytes; off += kPageBytes)
-                    table[off / kPageBytes] = off < span ? cpu_to_le32((base + off) | 5u) : 0;
-            }
-            vertex.scanout_dma = fb.scanout_dma;
+        // The previous synchronous PP job has drained and detached its
+        // directory. Rebind the aperture before the next MMU invalidation.
+        const auto base = uint32_t(dma);
+        if (vertex.scanout_dma != base || vertex.scanout_span != span) {
+            auto& table = vertex.mem->scanout;
+            for (unsigned off = 0; off < sizeof(table) / 4 * kPageBytes; off += kPageBytes)
+                table[off / kPageBytes] = off < span ? cpu_to_le32((base + off) | 5u) : 0;
+            vertex.scanout_dma = base;
             vertex.scanout_span = span;
         }
         directory = gpu.job->directory + (kVa >> 22);
-        const auto pa = vertex.tables_pa + (offset ? 2 * kPageBytes : 0u);
+        const auto pa = vertex.tables_pa;
         directory[0] = cpu_to_le32(pa | 1u);
         directory[1] = cpu_to_le32((pa + kPageBytes) | 1u);
         return true;

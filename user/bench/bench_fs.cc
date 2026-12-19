@@ -38,9 +38,9 @@ void format_mibs(uint64_t bytes, uint64_t dt_us, uint64_t& mib_int, uint32_t& mi
     }
     // (bytes / 1024) * 10000000 / (1024 * dt_us) = (kib * 9765) / dt_us (tenths of MiB/s).
     const uint64_t kib = bytes >> 10;
-    const uint64_t x10 = bench::div_u64(kib * 9766ULL, dt_us);
-    mib_int = bench::div_u64(x10, 10ULL);
-    mib_dec = static_cast<uint32_t>(x10 - mib_int * 10ULL);
+    const uint64_t x10 = (kib * 9766ULL) / dt_us;
+    mib_int = x10 / 10ULL;
+    mib_dec = static_cast<uint32_t>(x10 % 10ULL);
 }
 
 bool bench_seq_io(const char* dir) {
@@ -115,9 +115,9 @@ bool bench_seq_io(const char* dir) {
     format_mibs(kTotal, w_us, wm_i, wm_d);
     format_mibs(kTotal, r_us, rm_i, rm_d);
     printf("[bench_fs] seq_512k: write_ms=%llu (%llu.%u MiB/s) read_ms=%llu (%llu.%u MiB/s) ok=%d\n",
-           static_cast<unsigned long long>(bench::div_u64(w_us, 1000ULL)),
+           static_cast<unsigned long long>(w_us / 1000ULL),
            static_cast<unsigned long long>(wm_i), wm_d,
-           static_cast<unsigned long long>(bench::div_u64(r_us, 1000ULL)),
+           static_cast<unsigned long long>(r_us / 1000ULL),
            static_cast<unsigned long long>(rm_i), rm_d,
            rok ? 1 : 0);
     return rok;
@@ -244,7 +244,7 @@ bool bench_metadata_churn(const char* dir) {
 
     printf("[bench_fs] meta_churn: files=%u seen=%u ms=%llu files/s=%llu ok=%d\n",
            kFiles, seen,
-           static_cast<unsigned long long>(bench::div_u64(dt_us, 1000ULL)),
+           static_cast<unsigned long long>(dt_us / 1000ULL),
            static_cast<unsigned long long>(bench::rate_per_sec(kFiles, dt_us)),
            ok ? 1 : 0);
     return ok;
@@ -329,7 +329,7 @@ bool bench_concurrent_fs(const char* dir) {
     format_mibs(total_bytes, dt_us, m_i, m_d);
     printf("[bench_fs] concurrent: workers=%u ok=%u/%u ms=%llu (%llu.%u MiB/s) ipc=%llu lspin=%llu\n",
            workers, ok_cnt, workers,
-           static_cast<unsigned long long>(bench::div_u64(dt_us, 1000ULL)),
+           static_cast<unsigned long long>(dt_us / 1000ULL),
            static_cast<unsigned long long>(m_i), m_d,
            static_cast<unsigned long long>(pd.ipc),
            static_cast<unsigned long long>(pd.lspin));

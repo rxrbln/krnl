@@ -3680,27 +3680,25 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
             print_hid_events(ring, cons_fd, shm_id, shm_buf, "/dev/mouse");
         }
 
-        // Inject Shift+A (Set-1: 0x2A make LShift, 0x1E make 'a', 0x9E break 'a', 0xAA break LShift).
-        static constexpr char kSc[] = "sc 2a 1e 9e aa";
-        for (size_t i = 0; i < sizeof(kSc) - 1; ++i) scratch[i] = kSc[i];
-        abi::Sqe wr1 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kSc) - 1, 0, 89);
-        wr1.flags = abi::kSqeFlagShm;
-        wr1.aux[0] = shm_id;
-        wr1.offset = kScratchOff;
-        (void)ring_call_retry(ring, wr1);
-
-        // Inject 3-byte PS/2 mouse packet at a separate SHM offset (kWrite IPC is async).
-        static constexpr char kMs[] = "ms 29 05 fe";
-        for (size_t i = 0; i < sizeof(kMs) - 1; ++i) scratch[64 + i] = kMs[i];
-        abi::Sqe wr2 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kMs) - 1, 0, 90);
-        wr2.flags = abi::kSqeFlagShm;
-        wr2.aux[0] = shm_id;
-        wr2.offset = kScratchOff + 64;
-        (void)ring_call_retry(ring, wr2);
+        // Without a keyboard reader hid-srv forwards keys to the console. Reserve each
+        // queue before injection so another reader cannot consume the test events.
+        const int32_t kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead | abi::kOpenExclusive);
+        const int32_t mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead | abi::kOpenExclusive);
+        auto inject = [&](const char* cmd, uint32_t len, uint32_t tag) {
+            __builtin_memcpy(scratch, cmd, len);
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, len, 0, tag);
+            wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+            wr.aux[0] = shm_id;
+            wr.offset = kScratchOff;
+            return ring_call_retry(ring, wr) == static_cast<int32_t>(len);
+        };
+        static constexpr char kSc[] = "sc 2a 1e 9e aa"; // Set-1 Shift+A, then release both keys
+        static constexpr char kMs[] = "ms 29 05 fe";    // PS/2 left button, dx=5, dy=2
+        if (kfd >= 0 && !inject(kSc, sizeof(kSc) - 1, 89)) ctl_ok = false;
+        if (mfd >= 0 && !inject(kMs, sizeof(kMs) - 1, 90)) ctl_ok = false;
         usr::close(ring, cfd);
 
         // Read decoded InputEvents from /dev/kbd.
-        const int32_t kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
         if (kfd >= 0) {
             abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 128, 0, 91);
             krd.flags = abi::kSqeFlagShm;
@@ -3721,7 +3719,6 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
         }
 
         // Read decoded InputEvents from /dev/mouse.
-        const int32_t mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead);
         if (mfd >= 0) {
             abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(mfd), 0, 128, 0, 92);
             mrd.flags = abi::kSqeFlagShm;
@@ -4738,14 +4735,14 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
 
     if (cmd_eq(cmd, "help")) {
         sh_print(ring, cons_fd, shm_id, shm_buf,
-                 "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks reboot [--fast /path/to/krnl.bzImage] poweroff exit\n");
+                 "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks reboot [--fast /path/to/image] poweroff exit\n");
     } else if (starts_with(cmd, "reboot ") || starts_with(cmd, "reboot\t")) {
         ShWordsLocal args;
         constexpr char request[] = "fast-reboot ";
         g_last_status = 1;
         if (!args.parse(raw) || args.count != 3 || !cmd_eq(args.words[1], "--fast") || args.words[2][0] != '/' ||
             usr::cstr_len(args.words[2]) > sizeof(line) - sizeof(request)) {
-            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] usage: reboot --fast /path/to/krnl.bzImage\n");
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] usage: reboot --fast /path/to/image\n");
             return;
         }
         sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] fast reboot requested\n");

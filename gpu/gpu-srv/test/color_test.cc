@@ -917,6 +917,37 @@ void parts() {
     }
 }
 
+// DE2 accepts the address immediately and acknowledges it at the next
+// frame boundary. No GPU timeline is available for this kind of fence.
+void display_fence() {
+    Client c(47);
+    const uint32_t first = c.make(kW, kH, abi::kGemFlagVram);
+    const uint32_t second = c.make(kW, kH, abi::kGemFlagVram);
+    const uint32_t third = c.make(kW, kH, abi::kGemFlagVram);
+    paint(first, 1), paint(second, 2), paint(third, 3);
+    static uint32_t queued = 0;
+    g_card.hw_queue_scanout = [](fb::FbDev*, uint32_t off) {
+        queued = off;
+        return true;
+    };
+    g_card.hw_scanout_pending = [](fb::FbDev*) { return true; };
+    const auto before = g_buffered;
+    check(c.submit(GpuCmdOp::kPresent, {first, 0, 0, kW, kH, abi::kPageFlipFlagBuffered}) >= 0, "queue display latch");
+    c.status(); // a different endpoint must drain the queued flip
+    check(queued == bo(first).vram_off && g_buffered == before + 1 && screen_is(1), "display latch retired");
+    check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, abi::kPageFlipFlagVsync}) >= 0 &&
+          g_buffered == before + 1 && screen_is(2), "vsync bypasses queue");
+    constexpr uint32_t kMailbox = abi::kPageFlipFlagBuffered | abi::kPageFlipFlagMailbox;
+    check(c.submit(GpuCmdOp::kPresent, {first, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox arm first");
+    check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox queue second");
+    check(c.submit(GpuCmdOp::kPresent, {third, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox replace second");
+    c.status(); // drain armed first + latest mailbox third
+    check(queued == bo(third).vram_off && screen_is(3), "mailbox retired latest frame");
+    c.leave();
+    g_card.hw_queue_scanout = nullptr;
+    g_card.hw_scanout_pending = nullptr;
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -980,6 +1011,7 @@ int main(int argc, char** argv) {
     std::thread(server_main, 0).detach();
     display();
     geometry_versions();
+    display_fence();
     g_tile_scanout = true, parts();
     paths(), stencil_image(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);

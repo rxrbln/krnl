@@ -149,8 +149,8 @@ uint32_t refresh_rate(const Device& d) {
     const uint32_t t = d.disp.trans, link = link_khz(d), n = d.rd(t + reg::kLinkN1) & 0xffffff;
     const uint32_t total = ((d.rd(t + reg::kHtotal) >> 16) + 1) * ((d.rd(t + reg::kVtotal) >> 16) + 1);
     if (!link || !n) return 60;
-    const uint64_t khz = abi::divmod_u64_u32(uint64_t{link} * (d.rd(t + reg::kLinkM1) & 0xffffff), n);
-    return static_cast<uint32_t>(abi::divmod_u64_u32(khz * 1000 + total / 2, total));
+    const uint64_t khz = (uint64_t{link} * (d.rd(t + reg::kLinkM1) & 0xffffff)) / n;
+    return static_cast<uint32_t>((khz * 1000 + total / 2) / total);
 }
 
 // Pipe behind the panel transcoder or else the first one a digital port uses.

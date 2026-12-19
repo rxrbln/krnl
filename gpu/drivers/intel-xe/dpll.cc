@@ -63,7 +63,7 @@ bool wrpll_calc(uint32_t port_clock, uint32_t ref_khz, PllState& out) {
     if (!r.pdiv) return false;
     r.qdiv_ratio = q;
     r.qdiv_mode = q != 1;
-    const uint32_t dco = static_cast<uint32_t>(abi::divmod_u64_u32(uint64_t{best_dco} << 15, wrpll_ref(ref_khz)));
+    const uint32_t dco = static_cast<uint32_t>((uint64_t{best_dco} << 15) / wrpll_ref(ref_khz));
     r.dco_integer = dco >> 15;
     r.dco_fraction = dco & 0x7fff;
     out = encode(r, ref_khz);

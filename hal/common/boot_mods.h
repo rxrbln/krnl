@@ -25,6 +25,8 @@ extern const uint8_t g_mod_sh_start[];
 extern const uint8_t g_mod_sh_end[];
 extern const uint8_t g_mod_wc_start[];
 extern const uint8_t g_mod_wc_end[];
+extern const uint8_t g_mod_vmtest_start[];
+extern const uint8_t g_mod_vmtest_end[];
 extern const uint8_t g_mod_grep_start[];
 extern const uint8_t g_mod_grep_end[];
 extern const uint8_t g_mod_head_start[];
@@ -149,6 +151,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("hello",     g_mod_hello_start,     g_mod_hello_end);
     add("sh",        g_mod_sh_start,        g_mod_sh_end);
     add("wc",        g_mod_wc_start,        g_mod_wc_end);
+    add("vmtest",    g_mod_vmtest_start,    g_mod_vmtest_end);
     add("grep",      g_mod_grep_start,      g_mod_grep_end);
     add("head",      g_mod_head_start,      g_mod_head_end);
     add("hexdump",   g_mod_hexdump_start,   g_mod_hexdump_end);

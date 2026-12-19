@@ -148,7 +148,7 @@ uint32_t ms_until(clockid_t clock, const timespec& until) {
     if (seconds > 1000000) return 1000000000u;
     if (seconds < -1) return 0;
     const int64_t us = seconds * 1000000 + (until.tv_nsec + 999) / 1000 - now.tv_nsec / 1000;
-    return us <= 0 ? 0 : static_cast<uint32_t>(abi::divmod_u64_u32(static_cast<uint64_t>(us) + 999u, 1000u, nullptr));
+    return us <= 0 ? 0 : static_cast<uint32_t>((static_cast<uint64_t>(us) + 999u) / 1000u);
 }
 
 // Waits while the word has the value; false once the time has passed.

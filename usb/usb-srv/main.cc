@@ -584,7 +584,7 @@ uint32_t now_ms() {
         if (t[i] != 'u' || t[i + 1] != 's' || t[i + 2] != '=') continue;
         uint64_t us = 0;
         for (i += 3; i < n && t[i] >= '0' && t[i] <= '9'; ++i) us = us * 10u + static_cast<uint32_t>(t[i] - '0');
-        return static_cast<uint32_t>(abi::divmod_u64_u32(us, 1000));
+        return static_cast<uint32_t>(us / 1000u);
     }
     return 0;
 }

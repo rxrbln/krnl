@@ -249,14 +249,23 @@ void PollWait::pause() {
     now = t ? t : now + 100u;
 }
 
-void flush_cs(bool wait) {
+void flush_cs(bool wait, uint32_t* dropped) {
     GlContext& g = ctx();
     if (g.imm_pending) glsl_imm_flush();
     if (g.cs_pos == 0u) {
         if (wait && !drain_cs(g)) set_err(GL_INVALID_OPERATION);
         return;
     }
-    if (!submit_cs(cs_buf(), g.cs_pos, wait)) set_err(GL_INVALID_OPERATION);
+    if (!submit_cs(cs_buf(), g.cs_pos, wait || dropped)) {
+        set_err(GL_INVALID_OPERATION);
+    } else if (dropped) {
+        abi::DrmResp resp{};
+        if (read_response(g)) __builtin_memcpy(&resp, g.shm_buf, sizeof(resp));
+        if (resp.op == static_cast<uint32_t>(abi::DrmOp::kCsSubmit) && !resp.status)
+            *dropped = resp.handle;
+        else
+            set_err(GL_INVALID_OPERATION);
+    }
     g.cs_pos = 0u;
 }
 

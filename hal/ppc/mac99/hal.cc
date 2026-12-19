@@ -39,7 +39,8 @@ using hal::ieee1275::reboot;
 // QEMU mac99 PowerPC timebase/decrementer frequency (~25 MHz on G4/7400).
 constexpr uint64_t kPpcTimebaseHz = 25'000'000ULL;
 
-constexpr uintptr_t kUserVirtBase = 0x10000000; // Segment 1 (SR1)
+constexpr uintptr_t kPhysMapBase  = 0xC0000000u; // Higher-half direct map via IBAT0/DBAT0
+constexpr uintptr_t kUserVirtBase = 0x10000000;  // Segment 1 (SR1)
 constexpr size_t    kFbApertureSize = 32 * 1024 * 1024; // 32 MiB for SunGEM (2 MiB BAR0) + GPU/USB MMIO
 constexpr size_t    kUserVirtSize = 256 * 1024 * 1024 - kFbApertureSize; // together the whole segment
 constexpr uintptr_t kApertureEnd = kUserVirtBase + kUserVirtSize + kFbApertureSize;
@@ -88,8 +89,9 @@ void timer_set_next(uint64_t deadline_ticks) {
 }
 
 void install_vector(uintptr_t vec_addr, void (*handler)()) {
-    const uint32_t addr = reinterpret_cast<uint32_t>(handler);
-    auto* dst = reinterpret_cast<volatile uint32_t*>(vec_addr);
+    const uint32_t addr = reinterpret_cast<uint32_t>(handler) - kPhysMapBase; // real-mode physical target
+    const uintptr_t va = kPhysMapBase + vec_addr;
+    auto* dst = reinterpret_cast<volatile uint32_t*>(va);
     dst[0] = 0x7C1043A6u;                         // mtsprg 0, r0
     dst[1] = 0x7C0902A6u;                         // mfctr  r0
     dst[2] = 0x7C1143A6u;                         // mtsprg 1, r0
@@ -99,28 +101,26 @@ void install_vector(uintptr_t vec_addr, void (*handler)()) {
     dst[6] = 0x4E800420u;                         // bctr
 
     for (size_t i = 0; i < 32; i += 4) {
-        asm volatile("dcbf 0, %0; sync; icbi 0, %0" : : "r"(vec_addr + i) : "memory");
+        asm volatile("dcbf 0, %0; sync; icbi 0, %0" : : "r"(va + i) : "memory");
     }
     asm volatile("isync" ::: "memory");
 }
 
 void init_ppc_mmu() {
-    // Clear all BATs first.
+    // Keep IBAT0/DBAT0 (set by start.S for 0xC0000000..0xC8000000) active; configure DBAT1/DBAT2.
     const uint32_t zero = 0;
     asm volatile(
-        "mtibatu 0, %0; mtibatl 0, %0\n"
         "mtibatu 1, %0; mtibatl 1, %0\n"
         "mtibatu 2, %0; mtibatl 2, %0\n"
         "mtibatu 3, %0; mtibatl 3, %0\n"
-        "mtdbatu 0, %0; mtdbatl 0, %0\n"
         "mtdbatu 1, %0; mtdbatl 1, %0\n"
         "mtdbatu 2, %0; mtdbatl 2, %0\n"
         "mtdbatu 3, %0; mtdbatl 3, %0\n"
         "isync\n"
         : : "r"(zero));
 
-    // IBAT0/DBAT0: [0x00000000, 0x08000000) 128 MiB RAM, Supervisor-only (Vs=1, Vp=0), RW.
-    const uint32_t bat0u = 0x00000FFEu; // BEPI=0, BL=128M (0x3FF << 2), Vs=1, Vp=0
+    // IBAT0/DBAT0: [0xC0000000, 0xC8000000) -> [0, 128 MiB) RAM, Supervisor-only (Vs=1, Vp=0), RW.
+    const uint32_t bat0u = 0xC0000FFEu; // BEPI=0xC0000000, BL=128M (0x3FF << 2), Vs=1, Vp=0
     const uint32_t bat0l = 0x00000002u; // BRPN=0, WIMG=0000, PP=2 (RW)
     // DBAT1: [0x80000000, 0x90000000) 256 MiB KeyLargo MMIO, Supervisor-only, CI+G, RW.
     const uint32_t bat1u = 0x80001FFEu;
@@ -139,10 +139,11 @@ void init_ppc_mmu() {
     // One group for two pages of RAM, as the architecture recommends: a power of two of at least 64 KiB.
     uint32_t size = 64u * 1024;
     while (size < kRamSize / 128u) size *= 2u;
-    g_htab = reinterpret_cast<uint32_t*>(kRamSize - size);
+    const uint32_t htab_pa = kRamSize - size;
+    g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
     g_pteg_mask = size / (kPtegWords * 4u) - 1u;
     __builtin_memset(g_htab, 0, size);
-    const uint32_t sdr1 = reinterpret_cast<uint32_t>(g_htab) | ((size >> 16) - 1u);
+    const uint32_t sdr1 = htab_pa | ((size >> 16) - 1u);
     asm volatile("sync; mtsdr1 %0; isync" : : "r"(sdr1) : "memory");
 
     // Initialize Segment Registers SR0..SR15 (Ks=0, Kp=1, N=0, VSID = 0x1000 + sr).
@@ -163,7 +164,7 @@ void init_ppc_mmu() {
 constexpr hal::PhysAddr kBat0Size = 128u * 1024 * 1024;
 static_assert(kRamSize <= kBat0Size);
 
-uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < kBat0Size ? static_cast<uintptr_t>(pa) : 0u; }
+uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < kBat0Size ? (kPhysMapBase + static_cast<uintptr_t>(pa)) : 0u; }
 
 uint32_t vsid_of(hal::AspaceId aspace) { return aspace * kVsidMul; }
 
@@ -277,13 +278,14 @@ void aspace_switch(hal::AspaceId aspace) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    auto* d = reinterpret_cast<uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
     const auto* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
-    const uintptr_t start = static_cast<uintptr_t>(pa) & ~31u, end = static_cast<uintptr_t>(pa) + len;
+    const uintptr_t base = kPhysMapBase + static_cast<uintptr_t>(pa);
+    const uintptr_t start = base & ~31u, end = base + len;
     for (uintptr_t a = start; a < end; a += 32) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
     asm volatile("sync" ::: "memory");
     for (uintptr_t a = start; a < end; a += 32) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
@@ -291,7 +293,7 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    auto* d = reinterpret_cast<uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
     for (size_t i = 0; i < len; ++i) d[i] = 0;
 }
 
@@ -322,7 +324,7 @@ bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
         if (!translate_user_page(va, false, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
         if (chunk > len - done) chunk = len - done;
-        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+        const auto* s = reinterpret_cast<const uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
         for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
         done += chunk;
     }
@@ -339,7 +341,7 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
         if (!translate_user_page(va, true, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
         if (chunk > len - done) chunk = len - done;
-        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+        auto* d = reinterpret_cast<uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
         for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
         done += chunk;
     }
@@ -601,9 +603,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
 extern "C" char hal_bootargs[]; // filled by start.S
 
-extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
-    // Store kernel trap stack in SPRG2 and install PowerPC exception vectors.
-    const uint32_t trap_sp = reinterpret_cast<uint32_t>(_trap_stack_top);
+extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
+    // Store physical kernel trap stack in SPRG2 (used in real mode by hal_trap_common).
+    const uint32_t trap_sp = reinterpret_cast<uint32_t>(_trap_stack_top) - kPhysMapBase;
     asm volatile("mtsprg 2, %0" : : "r"(trap_sp));
 
     install_vector(0x300, hal_vec_dsi);
@@ -625,9 +627,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
     init_ppc_mmu();
 
     // Below are the vectors and the kernel, above is the page table.
+    const uintptr_t kern_end_pa = reinterpret_cast<uintptr_t>(_kernel_end) - kPhysMapBase;
+    const uintptr_t htab_pa = reinterpret_cast<uintptr_t>(g_htab) - kPhysMapBase;
     g_mem_regions[0] = hal::MemRegion{
-        .base = reinterpret_cast<uintptr_t>(_kernel_end),
-        .size = reinterpret_cast<uintptr_t>(g_htab) - reinterpret_cast<uintptr_t>(_kernel_end),
+        .base = kern_end_pa,
+        .size = htab_pa - kern_end_pa,
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
@@ -687,7 +691,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .word_bits = 32,
         .boot_cpu_id = 0,
         .page_size = 4096,
-        .platform_blob = static_cast<hal::PhysAddr>(of_entry),
+        .platform_blob = 0, // of_entry is Open Firmware ROM, not an FDT
         .timer_freq_hz = kPpcTimebaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
@@ -714,6 +718,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .dev_vsize = kFbApertureSize,
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
         .call_frame = 8, // back chain and link register
+        .phys_map_base = kPhysMapBase,
         .cmdline = hal_bootargs,
     };
 

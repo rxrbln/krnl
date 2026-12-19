@@ -144,7 +144,7 @@ bool bench_pipe_pingpong() {
         printf("[bench_ipc] pipe_pingpong failed (ok=%d st=%d)\n", ok ? 1 : 0, st);
         return false;
     }
-    const uint64_t us_per_rtt = bench::div_u64(dt_us, kRounds);
+    const uint64_t us_per_rtt = dt_us / kRounds;
     const uint64_t ns_per_rtt = bench::ns_per_op(dt_us, kRounds);
     printf("[bench_ipc] pipe_pingpong: rtts=%u us=%llu us/rtt=%llu ns/rtt=%llu rtt/s=%llu\n",
            kRounds,
@@ -218,9 +218,9 @@ bool bench_pipe_throughput() {
         return false;
     }
     // MB/s (MiB/s): (kTotalBytes * 1000000 / 1048576) / dt_us = (2 * 1000000) / dt_us.
-    const uint64_t mbs_x10 = (dt_us > 0) ? bench::div_u64(20000000ULL, dt_us) : 0;
-    const uint64_t mbs_int = bench::div_u64(mbs_x10, 10ULL);
-    const uint32_t mbs_dec = static_cast<uint32_t>(mbs_x10 - mbs_int * 10ULL);
+    const uint64_t mbs_x10 = (dt_us > 0) ? (20000000ULL / dt_us) : 0;
+    const uint64_t mbs_int = mbs_x10 / 10ULL;
+    const uint32_t mbs_dec = static_cast<uint32_t>(mbs_x10 % 10ULL);
     printf("[bench_ipc] pipe_throughput: bytes=%llu us=%llu MiB/s=%llu.%u\n",
            static_cast<unsigned long long>(kTotalBytes),
            static_cast<unsigned long long>(dt_us),
@@ -291,7 +291,7 @@ bool bench_vfs_ipc() {
         printf("[bench_ipc] ipc_tmpfs_note: ops=%u us=%llu us/op=%llu ops/s=%llu ipc=%llu lspin=%llu\n",
                kIpcOps,
                static_cast<unsigned long long>(i_us),
-               static_cast<unsigned long long>(bench::div_u64(i_us, kIpcOps)),
+               static_cast<unsigned long long>(i_us / kIpcOps),
                static_cast<unsigned long long>(bench::rate_per_sec(kIpcOps, i_us)),
                static_cast<unsigned long long>(id.ipc),
                static_cast<unsigned long long>(id.lspin));

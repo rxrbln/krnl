@@ -278,7 +278,7 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
     return abi::kErrOk;
 }
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 // init owns the image so that losing the requesting terminal or NIC cannot interrupt the handoff.
 int32_t stage_kernel(abi::IoRing& ring, const char* path) {
     if (*path != '/' || str_eq(path, "/proc/svc")) return abi::kErrInval;
@@ -696,7 +696,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
             bool failed = false;
             if (starts_with(cmd, "fast-reboot ")) {
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
                 if (msg.len == clen && msg.req_id && usr::cstr_len(cmd) == clen)
                     error = fast_reboot(ring, cmd + 12, svcs, daemons, volumes);
 #else

@@ -50,6 +50,7 @@ void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint
     while (len < kMinFrame) frame[len++] = 0;
     ++ifc->tx_frames;
     ifc->tx_bytes += len;
+    if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
     ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
 }
 
@@ -126,6 +127,7 @@ void arp_input(Iface* ifc, const uint8_t* a, size_t len) {
 void frame_input(Iface* ifc, const uint8_t* f, size_t len) {
     ++ifc->rx_frames;
     ifc->rx_bytes += len;
+    if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
     if (len <= kEthHdr || !ifc->online()) return;
     const bool group = f[0] & 1u;
     if (!group && __builtin_memcmp(f, ifc->mac, 6) != 0) return;
@@ -161,6 +163,8 @@ void check_link(Iface* ifc) {
     if (!due(ifc->link_at)) return wake_at(ifc->link_at);
     ifc->link_at = g_now + kLinkPoll;
     wake_at(ifc->link_at);
+    if (ifc->restore_filter && ifc->nic->set_promisc(ifc->nic, g_ring, false) == abi::kErrOk)
+        ifc->restore_filter = false;
     const bool link = !ifc->nic->link_up || ifc->nic->link_up(ifc->nic);
     if (link == ifc->link) return;
     ifc->link = link;
@@ -244,6 +248,7 @@ bool poll_loopback() {
         Packet* next = p->next;
         ++g_ifaces[0]->rx_frames;
         g_ifaces[0]->rx_bytes += p->len;
+        if (g_ifaces[0]->captures) capture_packet(g_ifaces[0], p->frame + kEthHdr, p->len, abi::CaptureDirection::kLoopback);
         ip_input(g_ifaces[0], p->frame + kEthHdr, p->len, false);
         usr::free(p);
         p = next;
@@ -291,6 +296,7 @@ bool iface_remove(Iface* ifc) {
     dhcp_free(ifc);
     tcp_detach(ifc);
     udp_detach(ifc);
+    capture_detach(ifc);
     ip_detach(ifc);
     flush_neighs(ifc);
     route_drop(ifc, nullptr);

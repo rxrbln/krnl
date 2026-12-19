@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/capture.h"
 #include "abi/endian.h"
 #include "common/mem.h"
 #include "common/ring_client.h"
@@ -116,6 +117,7 @@ struct IfAddr {
 };
 
 struct DhcpLease;
+struct Capture;
 
 struct Iface {
     char name[16]{};
@@ -133,6 +135,9 @@ struct Iface {
     Vec<Ip> dns;
     Vec<Ip> static_dns;
     DhcpLease* dhcp = nullptr;
+    Capture* captures = nullptr;
+    uint8_t promisc_readers = 0;
+    bool restore_filter = false; // retry an unacknowledged reset on the next link poll
     uint8_t rs_left = 0; // router solicitations to send
     uint32_t rs_at = 0;
     bool slaac = false;
@@ -145,6 +150,16 @@ struct Iface {
     uint32_t metric() const { return kind == IfKind::kLoopback ? 0u : (kind == IfKind::kWifi ? 600u : 100u) + unit; }
     uint32_t ip_mtu(bool v4) const { return v4 ? mtu4 : mtu6; }
 };
+
+// --- Per-open capture streams (capture.cc) ---
+
+int32_t capture_open(Iface* ifc, Capture** out);
+void capture_close(Capture* c);
+void capture_detach(Iface* ifc);
+void capture_packet(Iface* ifc, const uint8_t* data, size_t len, abi::CaptureDirection direction);
+uint32_t capture_events(const Capture* c);
+int32_t capture_configure(Capture* c, const char* cmd, size_t n);
+int32_t capture_read(Capture* c, uint8_t* dst, size_t n);
 
 struct Packet { // a packet kept for later
     Packet* next;

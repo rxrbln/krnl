@@ -58,7 +58,7 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
 | Mass storage with 512-byte sectors: Bulk-Only (`usb-msc`), USB Attached SCSI (`usb-uas`) | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
 | Audio | `snd-srv`, started at boot when there is a PCI sound controller | UHCI, OHCI, xHCI |
-| Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
+| Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`), ASIX AX88179 (`usb-ax88179`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
 
 A bulk pipe can have streams (`UsbPipe::streams`, xHCI only): every transfer names its stream, the device picks the stream it works on, and each has a transfer ring of its own. Transfers of different streams finish in any order and are reported in the order queued.
 
@@ -87,17 +87,18 @@ A command without an answer for 20 s, or a failed transfer, ends all commands: t
 
 `scripts/test-hid-report.cc` tests the parser on the host and takes a file with further descriptors. `scripts/usb-hid-device.cc` emulates a composite input device for QEMU.
 
-For Ethernet, enumeration reads every configuration of a device and selects the best network function: NCM before ECM before RNDIS. A function that fails to start leaves the choice to the next kind. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM.
+For Ethernet, enumeration reads every configuration of a device and selects a network function in this order: NCM, ECM, RNDIS, then AX88179. A function that fails to start leaves the choice to the next kind. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM. The AX88179 driver matches the vendor interface on ASIX `0b95:1790`.
 
-`net-srv` takes every USB adapter, also those plugged in later, and waits for `usb-srv` at boot only if it finds no other NIC. `net=usb` on the kernel command line puts USB adapters first, `net=usb-ncm`, `net=usb-ecm` and `net=usb-rndis` also allow only that driver (`docs/networking.md`). The isolated drivers `usb-ncm-drv`, `usb-ecm-drv` and `usb-rndis-drv` serve an adapter that no service uses as `/dev/etherN`: `echo detach eth1 > /net/ctl`, `echo spawn usb usb-ecm-drv > /dev/drivers`, `echo scan > /net/ctl`.
+`net-srv` takes every supported USB adapter, also those plugged in later, and waits for `usb-srv` at boot only if it finds no other NIC. `net=usb` on the kernel command line puts USB adapters first, and a driver name such as `net=usb-ax88179` allows only that driver (`docs/networking.md`). Each driver can also run in isolation and serve an unused adapter as `/dev/etherN`: `echo detach eth1 > /net/ctl`, `echo spawn usb usb-ecm-drv > /dev/drivers`, `echo scan > /net/ctl`.
 
-The three drivers share one engine (`net/drivers/usb-net.cc`: transfer queues, notifications, link state) and differ in how they set a function up and pack frames into transfers:
+The drivers share the transfer queues, notifications and link handling in `net/drivers/usb-net.cc`:
 
 | Driver | Transfer | Setup |
 |--------|----------|-------|
 | `usb-ecm` | one frame; a transfer that fills its last packet is followed by an empty one | packet filter |
 | `usb-ncm` | NTB16 block with many frames, up to 16 KiB, aligned as the device asks | NTB parameters, input size, CRC and datagram size |
 | `usb-rndis` | packet messages, several per transfer if the device allows it | initialize, query and set messages; later status messages and keepalives |
+| `usb-ax88179` | a frame with an ASIX header on transmit; aligned frames with a packet table on receive | vendor requests for the MAC and PHY, link interrupts |
 
 Frames leave at once while fewer than two transfers are under way. Behind those they are collected, and the next transfer takes all that fit.
 

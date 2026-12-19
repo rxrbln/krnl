@@ -20,7 +20,7 @@ public:
             ticks_ = ticks;
             read_ = true;
         }
-        return secs_ ? secs_ + abi::divmod_u64_u32(ticks - ticks_, hz, nullptr) : 0;
+        return (secs_ && hz) ? secs_ + (ticks - ticks_) / hz : 0;
     }
 
 private:

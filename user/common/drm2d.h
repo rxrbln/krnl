@@ -23,7 +23,7 @@ class Drm2d {
 public:
     static constexpr uint32_t kMaxWords = (abi::kDrmShmMaxBytes - sizeof(abi::DrmReq)) / 4;
 
-    uint32_t width = 0, height = 0, caps = 0;
+    uint32_t width = 0, height = 0, pitch = 0, caps = 0;
     char driver[17]{};
 
     explicit Drm2d(abi::IoRing& ring) : ring_(ring) {}
@@ -42,7 +42,7 @@ public:
         q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
         abi::DrmResp r{};
         if (fd_ < 0 || call(q, r) != 0) return false;
-        width = r.width, height = r.height, caps = r.caps;
+        width = r.width, height = r.height, pitch = r.pitch, caps = r.caps;
         for (uint32_t i = 0; i < 16; ++i) driver[i] = r.driver[i];
         return true;
     }

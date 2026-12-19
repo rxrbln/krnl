@@ -206,6 +206,13 @@ void ne2k_ack_irq(NicDev* self) {
     if (clear != 0u) reg_w(d->io, kRegIsr, clear);
 }
 
+int32_t ne2k_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    // All paths leave page 0 selected. RCR is write-only on this page.
+    constexpr uint8_t kRcrPromisc = 0x10u;
+    reg_w(reinterpret_cast<Ne2kNic*>(self)->io, kRegRcr, on ? kRcrNormal | kRcrPromisc : kRcrNormal);
+    return abi::kErrOk;
+}
+
 bool ne2k_rx_has_pending(const NicDev* self) {
     const auto* d = reinterpret_cast<const Ne2kNic*>(self);
     const uint8_t curr = ne2k_read_curr(d->io);
@@ -399,6 +406,7 @@ NicDev* ne2k_init_common(abi::IoRing& ring, uint16_t io, uint32_t irq, const cha
     d->base.name = name;
     d->base.mtu = 1500;
     d->base.rx_ring_size = static_cast<uint32_t>(kRxStopPage - kRxStartPage);
+    d->base.set_promisc = ne2k_set_promisc;
     d->base.tx_frame = ne2k_tx_frame;
     d->base.rx_has_pending = ne2k_rx_has_pending;
     d->base.rx_pop = ne2k_rx_pop;

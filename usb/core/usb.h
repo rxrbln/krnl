@@ -142,7 +142,7 @@ struct UsbFunctions {
 };
 
 // Network function models, the preferred one first.
-enum class UsbNetKind : uint8_t { kNcm, kEcm, kRndis, kCount };
+enum class UsbNetKind : uint8_t { kNcm, kEcm, kRndis, kAx88179, kCount };
 constexpr uint8_t net_kind_bit(UsbNetKind k) { return static_cast<uint8_t>(1u << static_cast<uint8_t>(k)); }
 
 // Network function: communications interface plus the data interface setting with the bulk pipes
@@ -296,7 +296,7 @@ int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in,
 
 // Functions in a configuration descriptor (usb_desc.cc). `kinds`: net_kind_bit() of the wanted network functions.
 void parse_functions(const uint8_t* cfg, uint16_t len, UsbFunctions* out);
-bool parse_net(uint8_t kinds, const uint8_t* cfg, uint16_t len, UsbNetFunction* out);
+bool parse_net(uint8_t kinds, const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbNetFunction* out);
 bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out);
 
 // Host Controller Drivers (usb/hcd/)

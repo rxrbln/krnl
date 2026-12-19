@@ -868,8 +868,8 @@ void read_rtc_fat_datetime(abi::IoRing& ring, uint16_t* out_date, uint16_t* out_
         secs = secs * 10ULL + static_cast<uint64_t>(buf[i] - '0');
     }
     if (secs < 315532800ULL) return; // < 1980-01-01
-    uint32_t tod = 0;
-    const uint64_t days = abi::divmod_u64_u32(secs, 86400u, &tod);
+    const uint64_t days = secs / 86400u;
+    const uint32_t tod = static_cast<uint32_t>(secs % 86400u);
     const uint32_t hh = tod / 3600u;
     const uint32_t mm = (tod % 3600u) / 60u;
     const uint32_t ss = tod % 60u;

@@ -171,6 +171,15 @@ void rhine_rx_repost(NicDev* self, uint32_t tok) {
     d->w8(kRegCr0, kCr0Start | kCr0RxOn | kCr0TxOn | kCr0Rdmd);
 }
 
+int32_t rhine_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    constexpr uint8_t kAcceptAll = 1u << 4;
+    auto& d = *reinterpret_cast<NicRhine*>(self);
+    const uint8_t rcr = d.r8(kRegRcr);
+    if (rcr == 0xffu) return abi::kErrIo;
+    d.w8(kRegRcr, on ? rcr | kAcceptAll : rcr & ~kAcceptAll);
+    return ((d.r8(kRegRcr) & kAcceptAll) != 0) == on ? abi::kErrOk : abi::kErrIo;
+}
+
 void rhine_ack_irq(NicDev* self) {
     auto* d = reinterpret_cast<NicRhine*>(self);
     const uint16_t isr = d->r16(kRegIsr);
@@ -289,6 +298,7 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop         = rhine_rx_pop;
     d.base.rx_repost      = rhine_rx_repost;
     d.base.ack_irq        = rhine_ack_irq;
+    d.base.set_promisc    = rhine_set_promisc;
     nic_claim_irq(&d.base, ring, pinfo.irq);
     return probe.done();
 }

@@ -12,7 +12,7 @@ namespace {
 enum Reg : uint32_t {
     kBasicCtl = 0x00, kDmaCtl = 0x04, kIrqStatus = 0x08, kIrqEnable = 0x0c,
     kTxCtl = 0x10, kTxDma = 0x14, kTxList = 0x20,
-    kRxCtl = 0x24, kRxDma = 0x28, kRxList = 0x34,
+    kRxCtl = 0x24, kRxDma = 0x28, kRxList = 0x34, kRxFrameFilter = 0x38,
     kMdioAddr = 0x48, kMdioData = 0x4c, kMacHigh = 0x50, kMacLow = 0x54,
 };
 constexpr uint32_t kOwned = 1u << 31, kEnable = 1u << 31;
@@ -67,6 +67,14 @@ int mdio_read(Emac& d, uint32_t reg) {
     for (unsigned spin = 0; spin < 20000u; ++spin)
         if (!(d.read(kMdioAddr) & kBusy)) return d.read(kMdioData) & 0xffff;
     return -1;
+}
+
+int32_t set_promisc(NicDev* nic, abi::IoRing&, bool on) {
+    auto& d = mac(nic);
+    constexpr uint32_t kReceiveAll = 1u;
+    const uint32_t filter = d.read(kRxFrameFilter);
+    d.write(kRxFrameFilter, on ? filter | kReceiveAll : filter & ~kReceiveAll);
+    return ((d.read(kRxFrameFilter) & kReceiveAll) != 0) == on ? abi::kErrOk : abi::kErrIo;
 }
 
 bool link_up(NicDev* nic) {
@@ -206,6 +214,7 @@ NicDev* probe_sun8i_emac(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
 
     d.base.name = "sun8i-emac";
     d.base.rx_ring_size = kRxCount;
+    d.base.set_promisc = set_promisc;
     d.base.tx_frame = tx_frame;
     d.base.rx_has_pending = rx_pending;
     d.base.rx_pop = rx_pop;

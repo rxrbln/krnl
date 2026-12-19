@@ -673,6 +673,15 @@ void rtl8111_rx_repost(NicDev* self, uint32_t token) {
     ++d->base.rx_reposted;
 }
 
+int32_t rtl8111_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    constexpr uint32_t kAcceptAllPhys = 1u << 0;
+    const uintptr_t mmio = reinterpret_cast<Rtl8111Dev*>(self)->mmio;
+    const uint32_t rcr = r32(mmio, kRegRcr);
+    if (rcr == ~0u) return abi::kErrIo;
+    w32(mmio, kRegRcr, on ? rcr | kAcceptAllPhys : rcr & ~kAcceptAllPhys);
+    return ((r32(mmio, kRegRcr) & kAcceptAllPhys) != 0) == on ? abi::kErrOk : abi::kErrIo;
+}
+
 void rtl8111_ack_irq(NicDev* self) {
     auto* d = reinterpret_cast<Rtl8111Dev*>(self);
     const uint32_t isr = rtl_read_isr(d);
@@ -881,6 +890,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop              = rtl8111_rx_pop;
     d.base.rx_repost           = rtl8111_rx_repost;
     d.base.ack_irq             = rtl8111_ack_irq;
+    d.base.set_promisc         = rtl8111_set_promisc;
     d.base.tx_poll             = rtl8111_tx_poll;
     d.base.link_up             = rtl8111_link_up;
     return probe.done();

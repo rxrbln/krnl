@@ -32,7 +32,7 @@ enum class File : uint8_t {
     kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
     kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
-    kIfAddr, kIfCtl, kIfStatus, kIfScan,
+    kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan,
 };
 
 struct Entry {
@@ -44,14 +44,17 @@ constexpr Entry kRootFiles[] = {
     {"ip", File::kIp}, {"ip6", File::kIp6}, {"mac", File::kMac}, {"ntp", File::kNtp}, {"ping", File::kPing}, {"ping6", File::kPing6},
     {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
 };
-constexpr Entry kIfFiles[] = {{"addr", File::kIfAddr}, {"ctl", File::kIfCtl}, {"status", File::kIfStatus}, {"scan", File::kIfScan}};
+constexpr Entry kIfFiles[] = {
+    {"addr", File::kIfAddr}, {"capture", File::kIfCapture}, {"ctl", File::kIfCtl}, {"status", File::kIfStatus}, {"scan", File::kIfScan},
+};
 
-struct Session { // an open text file or directory
+struct Session { // an open file or directory outside the TCP and UDP conversations
     File file = File::kRoot;
     char name[16]{};  // of the interface
     bool tcp = false; // kConvDir
     bool filled = false;
     Text text;
+    Capture* capture = nullptr;
     Query* query = nullptr;
     bool own = false; // the query was started here
 };
@@ -484,6 +487,8 @@ void status_text(Iface* i, Text& t) {
         if (i->nic->bus == NicBus::kUsb) t.str(" usb ").num(i->nic->unit);
     }
     t.str(" mtu ").num(i->mtu4).str(i->up ? " up" : " down").str(i->link ? " link\n" : " no link\n");
+    if (i->promisc_readers) t.str("  promisc readers ").num(i->promisc_readers).str("\n");
+    if (i->restore_filter) t.str("  promisc reset pending\n");
     for (const IfAddr& a : i->addrs) {
         t.str(a.ip.v4() ? "  inet " : "  inet6 ").prefix(a.ip, a.prefix).str(" ").str(kOrigins[static_cast<size_t>(a.origin)]);
         if (a.expires) t.str(" expires ").num(due(a.until) ? 0 : (a.until - g_now) / 1000u);
@@ -595,7 +600,7 @@ void listing(const Session* s, Text& t) {
         t.str("tcp/ udp/");
     } else if (s->file == File::kIfDir) {
         const Iface* i = iface_named(s->name, usr::cstr_len(s->name));
-        t.str(i && i->kind == IfKind::kWifi ? "addr ctl scan status" : "addr ctl status");
+        t.str(i && i->kind == IfKind::kWifi ? "addr capture ctl scan status" : "addr capture ctl status");
     } else if (s->file == File::kConvDir) {
         t.str(s->tcp ? "ctl data listen local remote" : "ctl data local remote");
     } else {
@@ -974,9 +979,26 @@ int32_t session_file(Request& r, uint32_t id) {
     Session* s = slot(g_sessions, id);
     if (!s) return abi::kErrBadFd;
     switch (static_cast<abi::OpCode>(r.msg.op)) {
-    case abi::OpCode::kRead: return session_read(r, s);
-    case abi::OpCode::kWrite: return session_write(r, s);
+    case abi::OpCode::kRead: {
+        if (!s->capture) return session_read(r, s);
+        const abi::IpcMsg& m = r.msg;
+        if (!m.len) return 0;
+        const uint32_t events = capture_events(s->capture);
+        if (!(events & abi::kPollIn)) {
+            if (events & abi::kPollHup) return 0;
+            return usr::msg_nonblock(m) ? abi::kErrWouldBlock : kPend;
+        }
+        uint8_t* dst = payload(m);
+        return dst ? capture_read(s->capture, dst, m.len) : abi::kErrInval;
+    }
+    case abi::OpCode::kWrite: {
+        if (!s->capture) return session_write(r, s);
+        size_t n = 0;
+        const char* cmd = source(r.msg, &n);
+        return cmd ? capture_configure(s->capture, cmd, n) : abi::kErrInval;
+    }
     case abi::OpCode::kClose:
+        if (s->capture) capture_close(s->capture);
         query_unref(s->query);
         destroy(s);
         g_sessions[id] = nullptr;
@@ -990,7 +1012,7 @@ int32_t session_file(Request& r, uint32_t id) {
 struct Name {
     bool text;
     File file;
-    const Iface* ifc;
+    Iface* ifc;
     Class cls;    // of other files
     uint32_t id, leaf;
 };
@@ -1055,12 +1077,20 @@ int32_t open_file(const abi::IpcMsg& m) {
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
         const bool admin = f.file == File::kCtl || f.file == File::kIfCtl;
-        if (admin && (m.file_offset & abi::kOpenWrite) && m.client_uid) return abi::kErrPerm;
+        if (m.client_uid && (f.file == File::kIfCapture || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, s) : -1;
         if (id < 0) {
             destroy(s);
             return abi::kErrNoMem;
+        }
+        if (f.file == File::kIfCapture) {
+            const int32_t err = capture_open(f.ifc, &s->capture);
+            if (err < 0) {
+                g_sessions[id] = nullptr;
+                destroy(s);
+                return err;
+            }
         }
         s->file = f.file;
         s->tcp = path.len() && path.data()[0] == 't';
@@ -1110,6 +1140,7 @@ uint32_t events_of(uint32_t /*endpoint*/, uint32_t fid) {
     }
     case kSession: {
         const Session* s = slot(g_sessions, id);
+        if (s && s->capture) return capture_events(s->capture);
         return !s ? uint32_t{abi::kPollHup} : s->query && !query_done(s->query) ? 0u : events;
     }
     default: return events;

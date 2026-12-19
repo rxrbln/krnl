@@ -39,6 +39,7 @@ struct TermState {
     size_t nparams = 0;
     uint32_t cur_param = 0;
     bool has_param = false;
+    bool private_csi = false;
 };
 
 // DRM/GEM/KMS state + RAM character-cell grid + PSF1 font loaded from filesystem.
@@ -444,12 +445,17 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
                 ts.nparams = 0;
                 ts.cur_param = 0;
                 ts.has_param = false;
+                ts.private_csi = false;
             } else {
                 ts.esc = TermState::EscState::kNormal;
             }
             continue;
         }
         if (ts.esc == TermState::EscState::kCsi) {
+            if (ch == '?' && ts.nparams == 0 && !ts.has_param) {
+                ts.private_csi = true;
+                continue;
+            }
             if (ch >= '0' && ch <= '9') {
                 ts.cur_param = ts.cur_param * 10u + static_cast<uint32_t>(ch - '0');
                 ts.has_param = true;
@@ -463,6 +469,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
             }
             if (ts.has_param && ts.nparams < 4) ts.params[ts.nparams++] = ts.cur_param;
             ts.esc = TermState::EscState::kNormal;
+            if (ts.private_csi) continue;
             if (ch == 'm') {
                 if (ts.nparams == 0) {
                     ts.fg = kDefaultFg;

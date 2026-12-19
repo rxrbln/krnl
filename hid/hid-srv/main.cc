@@ -99,6 +99,7 @@ bool starts_with(const char* s, size_t len, const char* pre) {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
     hid::HidDev* drv = hid::probe_hid(ring);
     HidState state{};

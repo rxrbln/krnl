@@ -221,6 +221,7 @@ struct DrmClientCtx {
     uint8_t      stencil_ref = 0u, stencil_mask = 0xFFu, stencil_writemask = 0xFFu;
     bool         z_is_24s8 = false;
     abi::DrmResp last_resp{};
+    uint32_t dropped = 0; // superseded by the current command stream
     int32_t flip_error = 0; // asynchronous failure, reported on the next submit
     gpusrv::PipeClient* pipe = nullptr; // pipe command state, created on first use
     gpusrv::Losses losses;
@@ -468,7 +469,17 @@ struct BufferedFlip {
     SurfaceView src;
     uint64_t fence, draws;
     bool overlapped;
-} g_flip{};
+} g_flip{}, g_mailbox{};
+uint64_t g_dropped = 0;
+
+bool mailbox_supported(const fb::FbDev* dev) {
+    return dev->hw_queue_scanout && (dev->scanout_count >= 4 || dev->hw_scanout_frame);
+}
+
+bool flip_pending(fb::FbDev* dev) {
+    return g_flip.fence ? !dev->hw_fence_passed(dev, g_flip.fence) : dev->hw_scanout_pending(dev);
+}
+
 void finish_flip(fb::FbDev* dev);
 uint32_t g_scanout;         // video memory offset the display reads
 uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the screen's
@@ -656,7 +667,8 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
     GemBo* b = gem_find(handle);
     if (!b || (!b->pixels && !b->color.tiling) || !bo_accessible(*b, file)) return false;
     GemBo& bo = *b;
-    if (g_flip.client && bo.in_vram && (bo.vram_off == g_scanout || bo.vram_off == g_flip.src.vram_off))
+    if (g_flip.client && bo.in_vram && (bo.vram_off == g_scanout || bo.vram_off == g_flip.src.vram_off ||
+        (g_mailbox.client && bo.vram_off == g_mailbox.src.vram_off)))
         finish_flip(dev);
     if (!raster_attachment && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
@@ -736,17 +748,24 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
 
 // Wait only for this image. A newer command stream may already be on
 // the same ring. Clear the slot before any fallback resolves a BO.
-void finish_flip(fb::FbDev* dev) {
+void retire_flip(fb::FbDev* dev) {
     if (!g_flip.client) return;
     DrmClientCtx& c = *g_flip.client;
     g_flip.client = nullptr;
     if (file_lost(dev, c)) {
+        if (!g_flip.fence && dev->hw_set_scanout && dev->hw_set_scanout(dev, 0u, false)) {
+            g_scanout = 0;
+            g_scanout_pitch = 0;
+        }
         c.flip_error = abi::kErrReset;
         return;
     }
     const WorkScope scope(dev, c.losses);
     const uint32_t off = static_cast<uint32_t>(g_flip.src.vram_off);
-    if (dev->hw_flip_fenced(dev, off, g_flip.fence)) {
+    // A zero token denotes a display latch already armed at submission.
+    const bool shown = g_flip.fence ? dev->hw_flip_fenced(dev, off, g_flip.fence)
+                                    : dev->hw_set_scanout(dev, off, false);
+    if (shown) {
         g_scanout = off, g_scanout_pitch = 0;
         ++g_flips;
         note_shown(c, g_flip.handle);
@@ -756,14 +775,40 @@ void finish_flip(fb::FbDev* dev) {
     }
 }
 
+// Only the software slot can be replaced. Never rewrite a shadow address
+// while the display may be latching it. A drain also waits for the last
+// queued image so reads, explicit vsync and client teardown see it.
+void advance_flip(fb::FbDev* dev, bool drain) {
+    retire_flip(dev);
+    if (!g_mailbox.client) return;
+    BufferedFlip next = g_mailbox;
+    g_mailbox = {};
+    DrmClientCtx& client = *next.client;
+    if (client.flip_error) return;
+    if (dev->hw_queue_scanout(dev, static_cast<uint32_t>(next.src.vram_off))) {
+        g_flip = next;
+        if (drain) retire_flip(dev);
+    } else {
+        client.flip_error = present(dev, client, next.handle, next.src, true, false, 0, 0, 0, 0, dev->width, dev->height);
+    }
+}
+
+void finish_flip(fb::FbDev* dev) { advance_flip(dev, true); }
+
 // Count only published graphics work, never a CPU-side queued request.
 // A second end-of-frame fence before the first completes is stronger
 // evidence than just a draw from the following frame.
 void check_overlap(fb::FbDev* dev, bool end) {
     if (!g_flip.client || dev->hw_lost || (g_flip.overlapped && !end) ||
         gpusrv::g_pipe_hw_draws == g_flip.draws) return;
-    const uint64_t next = dev->hw_fence(dev);
-    if (!next || next == g_flip.fence || dev->hw_fence_passed(dev, g_flip.fence)) return;
+    if (g_flip.fence) {
+        const uint64_t next = dev->hw_fence(dev);
+        if (!next || next == g_flip.fence) return;
+    } else if (!end) {
+        // Tile draws may only be staged until the next present flushes them.
+        return;
+    }
+    if (!flip_pending(dev)) return;
     if (!g_flip.overlapped) ++g_overlap, g_flip.overlapped = true;
     if (end) ++g_two_frames;
 }
@@ -1157,12 +1202,19 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
             }
         }
         auto arg = [&](uint16_t idx) -> uint32_t { return abi::rd_le32(cmd + static_cast<size_t>(idx) * 4u); };
-        const bool defer_present_flush = (op == abi::GpuCmdOp::kPresent && dev->pipe_raster_present != nullptr);
+        // Complete the next frame while DE2 is latching its predecessor.
+        // Only the copy path can consume tiles that have not been flushed.
+        const bool defer_present_flush = op == abi::GpuCmdOp::kPresent && dev->pipe_raster_present && !dev->hw_queue_scanout;
         if (dev->pipe_raster_flush && !gpusrv::is_pipe_op(op) && !defer_present_flush &&
             !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
+        const bool mailbox = op == abi::GpuCmdOp::kPresent && words >= 7 && mailbox_supported(dev) &&
+            (arg(6) & abi::kPageFlipFlagMailbox) && (arg(6) & abi::kPageFlipFlagBuffered) &&
+            !(arg(6) & abi::kPageFlipFlagVsync) && !arg(2) && !arg(3) &&
+            (!arg(4) || arg(4) >= dev->width) && (!arg(5) || arg(5) >= dev->height) &&
+            off + words * 4u == cs_bytes && g_flip.client == &cctx;
         if (g_flip.client && !gpusrv::is_pipe_op(op) && op != abi::GpuCmdOp::kNop) {
             if (op == abi::GpuCmdOp::kPresent) check_overlap(dev, true);
-            finish_flip(dev);
+            if (!mailbox) finish_flip(dev);
         }
         if (op == abi::GpuCmdOp::kNop) {
             // No-op
@@ -1192,15 +1244,29 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
                 const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
                 // around a smaller rectangle the screen stays as it is
                 const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
-                const bool buffered = !lost && whole && !vsync && dev->hw_flip_fenced &&
+                const bool buffered = !lost && whole && !vsync && (dev->hw_flip_fenced || dev->hw_queue_scanout) &&
                     (arg(6) & abi::kPageFlipFlagBuffered) && off + words * 4u == cs_bytes &&
                     !src.color.tiling && src.bpp == 32u && src.vram_off < vram_total(dev) && flippable(dev, src);
-                const uint64_t fence = buffered ? dev->hw_fence(dev) : 0;
-                if (fence) {
-                    g_flip = {&cctx, arg(1), src, fence, gpusrv::g_pipe_hw_draws, false};
+                if (mailbox && !buffered) finish_flip(dev);
+                const uint64_t fence = buffered && dev->hw_flip_fenced ? dev->hw_fence(dev) : 0;
+                bool queued = false;
+                if (buffered && dev->hw_queue_scanout) {
+                    if (dev->pipe_resolve_host &&
+                        !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(src.pixels), src.size)) return abi::kErrInval;
+                    if (mailbox && g_mailbox.client) {
+                        cctx.dropped = g_mailbox.handle;
+                        ++g_dropped;
+                        g_mailbox = {};
+                    }
+                    if (mailbox && !flip_pending(dev)) retire_flip(dev);
+                    queued = g_flip.client || dev->hw_queue_scanout(dev, static_cast<uint32_t>(src.vram_off));
+                }
+                if (fence || queued) {
+                    BufferedFlip& slot = g_flip.client ? g_mailbox : g_flip;
+                    slot = {&cctx, arg(1), src, fence, gpusrv::g_pipe_hw_draws, false};
                     // Recheck even unchanged bindings for front-buffer aliases.
                     if (cctx.pipe) gpusrv::pipe_invalidate_draw(*cctx.pipe);
-                    if (!dev->hw_fence_passed(dev, fence)) ++g_flip_waits;
+                    if (flip_pending(dev)) ++g_flip_waits;
                     ++g_buffered;
                 } else if (const int32_t r = present(dev, cctx, arg(1), src, whole, vsync, arg(2), arg(3), arg(2), arg(3), w, h))
                     return r;
@@ -1736,6 +1802,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared) {
     if (shared) return g_shared.release(*g_ring, dev, shared);
+    if (!sys && dev->hw_scanout_frame && off >= dev->fb_bytes + dev->scanout_count * dev->scanout_span) {
+        const auto slot = (off - dev->fb_bytes) / dev->scanout_span - dev->scanout_count;
+        if (slot < 2) dev->hw_scanout_frame(dev, slot, false);
+        return;
+    }
     if (!sys) return g_vram_heap.release(off, bytes);
     if (dev->hw_sys_give) dev->hw_sys_give(dev, off);
 }
@@ -1796,7 +1867,9 @@ static void vram_mode_commit(fb::FbDev* dev) {
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
 static bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
-    const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095}, total = vram_total(dev);
+    const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
+    // The heap must never hand an unmapped optional slot to a general BO.
+    const uint64_t total = dev->hw_scanout_frame ? base + dev->scanout_count * dev->scanout_span : vram_total(dev);
     if (!g_vram_heap_end) {
         g_vram_heap_base = base;
         g_vram_heap_end = base;
@@ -2049,11 +2122,21 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         };
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
         // Reserved scanout memory consists of whole, tile-padded frames.
-        // Keep the original console separate from both drawing buffers.
+        // Keep the original console separate from the drawing buffers.
         const bool spare = dev->scanout_dma && flippable && plain_color && !depth &&
                            (bo.use & abi::kTexUseScanout) && pitch == dev->pitch && w == dev->width && h == dev->height &&
                            aligned <= dev->scanout_span && can_access_scanout(cctx.client_pid, cctx.client_uid);
         const uint64_t allocation = spare ? dev->scanout_span : aligned;
+        auto take_extra = [&] {
+            if (!spare || !dev->hw_scanout_frame) return false;
+            for (unsigned i = 0; i < 2; ++i) {
+                if (dev->scanout_extra[i]) continue;
+                if (!dev->hw_scanout_frame(dev, i, true)) return false;
+                off = dev->fb_bytes + (dev->scanout_count + i) * dev->scanout_span;
+                return true;
+            }
+            return false;
+        };
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
         if (!dev->scanout_dma && (req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
@@ -2065,7 +2148,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && (!dev->scanout_dma || spare) &&
-                   gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u)) {
+                   (gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u) || take_extra())) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = allocation, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
@@ -2257,7 +2340,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     resp.bpp = dev->bpp;
     resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
                 (dev->hw_set_scanout ? abi::kDrmCapHwScanout : 0u) |
-                (dev->hw_flip_fenced ? abi::kDrmCapBufferedFlip : 0u) |
+                (dev->scanout_dma && dev->pipe_raster_present ? abi::kDrmCapPrivateWindow : 0u) |
+                (mailbox_supported(dev) ? abi::kDrmCapMailbox : 0u) |
+                ((dev->hw_flip_fenced || dev->hw_queue_scanout) ? abi::kDrmCapBufferedFlip : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u) |
                 (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
@@ -2402,7 +2487,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cs_ptr) - reinterpret_cast<uintptr_t>(g_shm.find(req.cs_shm_id)))
             : 0u;
         size_t off = 0;
+        cctx.dropped = 0;
         resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len, off, false, req.cs_shm_id != 0, req.cs_shm_id, cs_shm_base_off);
+        resp.handle = cctx.dropped;
         resp.size = cctx.losses.total();
         while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
         if (resp.status == gpusrv::kPipeMore) { // the client may change or release its memory before the next turn
@@ -2685,6 +2772,7 @@ void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
     while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
     if (r == gpusrv::kPipeMore) return;
     cctx.cs_busy = false, cctx.cs_rest.reset();
+    cctx.last_resp.handle = cctx.dropped;
     cctx.last_resp.status = r, cctx.last_resp.size = cctx.losses.total();
     if (!r) cctx.last_resp.fence_seq = ++g_drm_fence_seq;
     reply(ring, cctx.cs_req, r ? r : static_cast<int32_t>(cctx.cs_len));
@@ -2794,7 +2882,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
-        if (g_flip.client && (dev->hw_lost || dev->hw_fence_passed(dev, g_flip.fence))) finish_flip(dev);
+        if (g_flip.client && (dev->hw_lost || !flip_pending(dev))) advance_flip(dev, false);
         // unfinished command streams and new requests take turns
         bool held = false;
         const bool busy = continue_any_cs(ring, dev, held);
@@ -2807,9 +2895,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         usr::stop_ends_wait(recv);
         const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
-        if (g_flip.client && (usr::stop_requested() || r <= 0 || static_cast<int32_t>(msg.reserved & 0xFFFFu) != ep_drm ||
+        // Display-latched flips (fence == 0) advance non-blockingly at the top
+        // of the loop as vblanks arrive; don't stall IPC after the 1 ms poll.
+        if (g_flip.client && (usr::stop_requested() || (r <= 0 && (g_flip.fence != 0 || r != abi::kErrAgain)) ||
+            (r > 0 && (static_cast<int32_t>(msg.reserved & 0xFFFFu) != ep_drm ||
             msg.fid != g_flip.client->file.fid || msg.client_id != g_flip.client->client_pid ||
-            (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) && msg.op != static_cast<uint32_t>(abi::OpCode::kWrite))))
+            (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) && msg.op != static_cast<uint32_t>(abi::OpCode::kWrite))))))
             finish_flip(dev);
         if (usr::stop_requested()) {
             // A fullscreen client can still own the displayed buffer. The next
@@ -2900,8 +2991,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     gpusrv::pipe_sw_stats(out);
                     app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
                     if (dev->pipe_raster_present) app_s(" raster_copies="), app_u(g_raster_copies);
-                    if (dev->hw_flip_fenced) {
+                    if (dev->hw_flip_fenced || dev->hw_queue_scanout) {
                         app_s(" buffered="), app_u(g_buffered), app_s(" flip_waits="), app_u(g_flip_waits);
+                        if (mailbox_supported(dev)) app_s(" dropped="), app_u(g_dropped);
+                        if (dev->hw_scanout_frame)
+                            app_s(" scanout_extra="), app_u(bool(dev->scanout_extra[0]) + bool(dev->scanout_extra[1]));
                         app_s(" cs_reads="), app_u(g_cs_reads);
                         app_s(" overlap="), app_u(g_overlap), app_s(" two_frames="), app_u(g_two_frames);
                     }

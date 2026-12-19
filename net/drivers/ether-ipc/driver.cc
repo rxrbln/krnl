@@ -14,6 +14,7 @@ struct EtherIpcDev {
     NicDev base;
     abi::IoRing* ring = nullptr;
     int32_t data_fd = -1;
+    int32_t ctl_fd = -1;
     uint32_t shm_id = 0;
     uintptr_t shm_va = 0;
     bool gone = false; // the driver process no longer answers
@@ -86,9 +87,23 @@ void ipc_rx_repost(NicDev* self, uint32_t /*token*/) {
 
 bool ipc_link_up(NicDev* self) { return !reinterpret_cast<EtherIpcDev*>(self)->gone; }
 
+int32_t ipc_set_promisc(NicDev* self, abi::IoRing& ring, bool on) {
+    auto* d = reinterpret_cast<EtherIpcDev*>(self);
+    const uint32_t len = on ? 10u : 11u;
+    __builtin_memcpy(reinterpret_cast<void*>(d->shm_va), on ? "promisc on" : "promisc off", len);
+    auto wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(d->ctl_fd), 0, len, 0, 143);
+    wr.flags = kSyncShm;
+    wr.aux[0] = d->shm_id;
+    const int32_t rc = usr::call_service(ring, wr);
+    if (rc < 0) return rc;
+    return static_cast<uint32_t>(rc) == len ? abi::kErrOk : abi::kErrIo;
+}
+
 void ipc_stop(NicDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<EtherIpcDev*>(self);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(d->data_fd), 0, 0, 0, 138));
+    if (d->ctl_fd >= 0)
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(d->ctl_fd), 0, 0, 0, 139));
     usr::shm_unmap(ring, d->shm_id);
 }
 
@@ -128,6 +143,10 @@ NicDev* probe_ether_ipc(abi::IoRing& ring, uint32_t unit) {
     EtherIpcDev& d = *probe.dev;
     d.ring = &ring;
     d.data_fd = dfd;
+    // Keep the control descriptor tied to this driver instance. Older
+    // servers without a control endpoint still support ordinary capture.
+    d.ctl_fd = open_file("/ctl", abi::kOpenWrite);
+    if (d.ctl_fd >= 0) d.base.set_promisc = ipc_set_promisc;
     d.shm_id = static_cast<uint32_t>(sid);
     d.shm_va = va;
     d.base.name = "ether-ipc";

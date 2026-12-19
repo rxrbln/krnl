@@ -19,11 +19,11 @@ uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
 // FIFO entries of 64 bytes that last for a latency in 0.1 us: ilk_compute_pri_wm() and ilk_compute_cur_wm() of i915
 uint32_t line_entries(const Timing& t, uint32_t width, uint32_t latency) {
-    const auto lines = static_cast<uint32_t>(abi::divmod_u64_u32(uint64_t{latency} * t.khz, t.htotal * 10000)) + 1;
+    const auto lines = static_cast<uint32_t>((uint64_t{latency} * t.khz) / (t.htotal * 10000)) + 1;
     return div_up(lines * width * kCpp, 64) + 2;
 }
 uint32_t plane_entries(const Timing& t, uint32_t latency) {
-    const auto bytes = static_cast<uint32_t>(abi::divmod_u64_u32(uint64_t{t.khz} * kCpp * latency + 9999, 10000));
+    const auto bytes = static_cast<uint32_t>((uint64_t{t.khz} * kCpp * latency + 9999) / 10000);
     const uint32_t by_rate = div_up(bytes, 64) + 2, by_line = line_entries(t, t.width, latency);
     return by_rate < by_line ? by_rate : by_line;
 }

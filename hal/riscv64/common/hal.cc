@@ -14,7 +14,9 @@ extern "C" {
 extern char _kernel_end[];
 
 void hal_trap_entry();
-void hal_secondary_start();
+extern const uint64_t hal_secondary_start_pa;
+extern const uint64_t hal_boot_satp_pa;
+extern const uint64_t hal_kernel_phys_offset;
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame, uintptr_t trap_stack_top);
 }
 
@@ -99,9 +101,13 @@ uint64_t g_direct_base = 0xFFFFFFC000000000ULL; // Sv39: 256 GiB, or 0xFFFF80000
 
 uintptr_t phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(g_direct_base + pa); }
 uint64_t ptr_phys(const void* p) { return reinterpret_cast<uint64_t>(p) - g_direct_base; } // of a phys_ptr()
+uint64_t kern_phys(const void* p) {
+    return reinterpret_cast<uint64_t>(p) - hal_kernel_phys_offset;
+}
 
 alignas(4096) uint64_t g_kern_l3[512]; // root with Sv48
 alignas(4096) uint64_t g_direct_l2[512]; // the first 512 GiB
+alignas(4096) uint64_t g_kern_l2_hi[512]; // Sv48 top 512 GiB (VPN[3]=511, kernel at VPN[2]=510)
 alignas(4096) uint64_t g_kern_l2[512];
 alignas(4096) uint64_t g_kern_l1[512];
 
@@ -114,15 +120,15 @@ struct AspaceRec {
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 uint32_t g_asid_bits = 0; // satp.ASID width; IDs double as ASIDs when non-zero
 
-hal::MemMap g_mem{64ULL << 30};
+hal::MemMap g_mem{64ULL << 30, 0xFFFFFFC000000000ULL};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
-uintptr_t plic_enable_word(uint32_t irq) { return g_hw.plic_base + 0x2000 + g_hw.plic_context * 0x80 + (irq / 32) * 4; }
-uintptr_t plic_context_regs() { return g_hw.plic_base + 0x200000 + g_hw.plic_context * 0x1000; } // threshold, claim
+uintptr_t plic_enable_word(uint32_t irq) { return phys_ptr(g_hw.plic_base + 0x2000 + g_hw.plic_context * 0x80 + (irq / 32) * 4); }
+uintptr_t plic_context_regs() { return phys_ptr(g_hw.plic_base + 0x200000 + g_hw.plic_context * 0x1000); } // threshold, claim
 
 bool irq_enable(hal::IrqId irq) {
     if (irq == 0 || irq > g_hw.plic_irqs) return false;
-    *reinterpret_cast<volatile uint32_t*>(g_hw.plic_base + irq * 4) = 1;
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.plic_base + irq * 4)) = 1;
     *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) |= (1u << (irq % 32));
     *reinterpret_cast<volatile uint32_t*>(plic_context_regs()) = 0;
     return true;
@@ -133,10 +139,10 @@ void discover(uint64_t hart_id, uintptr_t dtb_addr) {
     g_hw = riscv::kBoard.defaults;
     g_mem.clear();
     // Up to the image end, rounded to the 2 MiB kernel mapping granule.
-    const uintptr_t image_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
+    const uintptr_t image_end = (kern_phys(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
 
     hal::fdt::FdtView fdt;
-    const bool described = hal::fdt::FdtView::parse(dtb_addr, fdt);
+    const bool described = hal::fdt::FdtView::parse(phys_ptr(dtb_addr), fdt);
     if (described) {
         riscv::read_platform(fdt, hart_id, g_hw, riscv::kBoard.node,
                              [](uint64_t base, uint64_t size) { g_mem.add(base, size); });
@@ -152,12 +158,12 @@ void discover(uint64_t hart_id, uintptr_t dtb_addr) {
 }
 
 uint32_t uart_read(uint32_t reg) {
-    const uintptr_t at = g_hw.uart.base + (static_cast<uintptr_t>(reg) << g_hw.uart.shift);
+    const uintptr_t at = phys_ptr(g_hw.uart.base + (static_cast<uintptr_t>(reg) << g_hw.uart.shift));
     return g_hw.uart.width == 4 ? *reinterpret_cast<volatile uint32_t*>(at) : *reinterpret_cast<volatile uint8_t*>(at);
 }
 
 void uart_write(uint32_t reg, uint8_t val) {
-    const uintptr_t at = g_hw.uart.base + (static_cast<uintptr_t>(reg) << g_hw.uart.shift);
+    const uintptr_t at = phys_ptr(g_hw.uart.base + (static_cast<uintptr_t>(reg) << g_hw.uart.shift));
     if (g_hw.uart.width == 4) *reinterpret_cast<volatile uint32_t*>(at) = val;
     else *reinterpret_cast<volatile uint8_t*>(at) = val;
 }
@@ -201,24 +207,24 @@ constexpr uint64_t kMega = 0x200000ULL, kGiga = 1ULL << 30;
 constexpr uint64_t kRamPte = kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD; // supervisor only
 uint64_t g_ram_end = 0; // end of the identity-mapped RAM
 
-// Identity-maps the RAM the device tree describes, up to the user window at 64 GiB.
+// Populates g_direct_l2 for RAM up to 64 GiB (mapped in the upper half at g_direct_base + pa).
 void map_ram() {
     const uint64_t end = g_hw.ram_end < kIdentityMax ? g_hw.ram_end : kIdentityMax;
     const uint64_t first = g_hw.ram_base & ~(kGiga - 1u), usable = g_hw.ram_base + riscv::kBoard.firmware_size;
     g_ram_end = end;
-    g_kern_l2[first >> 30] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l1), kPteV);
+    g_direct_l2[first >> 30] = make_pte(kern_phys(g_kern_l1), kPteV);
     for (size_t i = 0; i < 512 && first + i * kMega < end; ++i) {
         if (first + i * kMega >= usable) g_kern_l1[i] = make_pte(first + i * kMega, kRamPte);
     }
     for (uint64_t pa = first + kGiga; pa < end; pa += kGiga) {
         if (end - pa >= kGiga) {
-            g_kern_l2[pa >> 30] = make_pte(pa, kRamPte);
+            g_direct_l2[pa >> 30] = make_pte(pa, kRamPte);
             continue;
         }
         auto* l1 = static_cast<uint64_t*>(g_mem.alloc(4096, end));
         if (!l1) break;
         for (size_t i = 0; i < 512 && pa + i * kMega < end; ++i) l1[i] = make_pte(pa + i * kMega, kRamPte);
-        g_kern_l2[pa >> 30] = make_pte(reinterpret_cast<uintptr_t>(l1), kPteV);
+        g_direct_l2[pa >> 30] = make_pte(ptr_phys(l1), kPteV);
     }
 }
 
@@ -254,40 +260,46 @@ struct PageFmt {
     uint64_t block(uint64_t pa) const { return make_pte(pa, kRamPte); }
     bool valid(uint64_t e) const { return (e & kPteV) != 0; }
     uint64_t* next(uint64_t e) const {
-        return (e & (kPteV | kPteR | kPteX)) == kPteV ? reinterpret_cast<uint64_t*>((e >> 10) << 12) : nullptr;
+        return (e & (kPteV | kPteR | kPteX)) == kPteV ? reinterpret_cast<uint64_t*>(phys_ptr((e >> 10) << 12)) : nullptr;
     }
 };
 
-// Maps all RAM above g_direct_base, with Sv48 where the CPU has it. Runs on the identity map.
+// Maps all RAM above g_direct_base and the kernel image at 0xFFFFFFFF80000000 (Sv48 if supported, else Sv39).
 void map_all_ram() {
-    g_kern_l3[0] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l2), kPteV);
-    const uint64_t sv48 = kSatpModeSv48 | (reinterpret_cast<uintptr_t>(g_kern_l3) >> 12);
+    const uint64_t kern_giga = g_hw.ram_base & ~(kGiga - 1u);
+    const uint64_t kern_pte = make_pte(kern_giga, kRamPte);
+    g_kern_l2_hi[510] = kern_pte; // 0xFFFFFFFF80000000..0xFFFFFFFFBFFFFFFF
+    g_kern_l3[511] = make_pte(kern_phys(g_kern_l2_hi), kPteV);
+    const uint64_t first = make_pte(kern_phys(g_direct_l2), kPteV);
+    g_kern_l3[256] = first;
+
+    const uint64_t sv48 = kSatpModeSv48 | (kern_phys(g_kern_l3) >> 12);
     uint64_t got = 0;
     asm volatile("sfence.vma; csrw satp, %1; csrr %0, satp; sfence.vma" : "=r"(got) : "r"(sv48) : "memory");
-    for (uint64_t g = 0; g < (kIdentityMax >> 30); ++g) g_direct_l2[g] = g_kern_l2[g];
-    const uint64_t first = make_pte(reinterpret_cast<uintptr_t>(g_direct_l2), kPteV);
     if (got == sv48) { // an unsupported mode leaves satp as it was
         g_satp_mode = kSatpModeSv48;
         g_direct_base = 0xFFFF800000000000ULL;
+        g_mem.set_direct(g_direct_base);
         g_kernel_satp = sv48;
         g_mem.clip(1ULL << 47);
-        g_kern_l3[256] = first;
         hal::map_direct(g_mem, &g_kern_l3[256], kIdentityMax >> 30, g_ram_end, PageFmt{});
     } else {
         uint64_t top = first;
         g_mem.clip(256ULL << 30);
         hal::map_direct(g_mem, &top, kIdentityMax >> 30, g_ram_end, PageFmt{});
-        for (size_t g = 0; g < 256; ++g) g_kern_l2[256 + g] = g_direct_l2[g];
+        for (size_t g = 0; g < 254; ++g) g_kern_l2[256 + g] = g_direct_l2[g];
+        g_kern_l2[510] = kern_pte;
     }
     asm volatile("csrw satp, %0; sfence.vma" : : "r"(g_kernel_satp) : "memory");
+    *reinterpret_cast<volatile uint64_t*>(phys_ptr(hal_boot_satp_pa)) = g_kernel_satp;
 }
 
 void init_mmu() {
-    // L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
-    g_kern_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
+    // Direct map L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
+    g_direct_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
     map_ram();
 
-    g_kernel_satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_kern_l2) >> 12);
+    g_kernel_satp = kSatpModeSv39 | (kern_phys(g_kern_l2) >> 12);
     map_all_ram();
     // Unimplemented ASID bits read back as zero.
     uint64_t probe = g_kernel_satp | (0xFFFFULL << 44);
@@ -332,7 +344,9 @@ hal::AspaceId aspace_create() {
         g_aspaces.release(id);
         return hal::kInvalidAspace;
     }
-    for (size_t i = 0; i < 512; ++i) l2[i] = g_kern_l2[i];
+    if (!sv48) {
+        for (size_t i = 256; i < 512; ++i) l2[i] = g_kern_l2[i];
+    }
     // L2[64] (0x1000000000) -> L1 -> L0 for the private 2 MiB at the start of user space.
     l2[64] = make_pte(ptr_phys(l1), kPteV);
     l1[0] = make_pte(ptr_phys(l0), kPteV);
@@ -703,19 +717,19 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
     if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
-    const uintptr_t addr = g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
+    const uintptr_t addr = phys_ptr(g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
-                           (static_cast<uintptr_t>(offset) & 0xFFCu);
+                           (static_cast<uintptr_t>(offset) & 0xFFCu));
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
     if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
-    const uintptr_t addr = g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
+    const uintptr_t addr = phys_ptr(g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
-                           (static_cast<uintptr_t>(offset) & 0xFFCu);
+                           (static_cast<uintptr_t>(offset) & 0xFFCu));
     *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
 }
 
@@ -725,7 +739,7 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
     c.entry = entry;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     register uintptr_t a0 asm("a0") = c.hw_id;
-    register uintptr_t a1 asm("a1") = reinterpret_cast<uintptr_t>(&hal_secondary_start);
+    register uintptr_t a1 asm("a1") = hal_secondary_start_pa;
     register uintptr_t a2 asm("a2") = reinterpret_cast<uintptr_t>(&c);
     register uintptr_t a6 asm("a6") = 0;
     register uintptr_t a7 asm("a7") = 0x48534D;
@@ -944,3 +958,5 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     asm volatile("csrw scounteren, %0" : : "r"(2UL)); // programs may read the timer
     kern_main(ops, boot);
 }
+
+uintptr_t riscv::phys_ptr(uint64_t pa) { return ::phys_ptr(pa); }

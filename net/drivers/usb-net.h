@@ -1,4 +1,4 @@
-// USB network functions: common transfer engine behind the ECM, NCM and RNDIS framings
+// USB network functions: common transfer engine for USB Ethernet drivers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -71,19 +71,21 @@ struct UsbNet {
         uint32_t id = 0, align = 1, last = 0;
         bool busy = false;               // a request waits for its completion
     } rndis;
+    uint16_t ax_rx_filter = 0;           // reapplied on link-up
+    uint32_t ax_rx_trailer = 0;          // original AX88179 includes four trailing bytes
 };
 
-// Control transfer to one of the function's interfaces: bytes transferred or a negative value.
-int32_t usb_net_request(UsbNet* d, uint8_t type, uint8_t req, uint16_t value, uint8_t iface, void* data = nullptr, uint16_t len = 0);
+// Control transfer: bytes transferred or a negative value.
+int32_t usb_net_request(UsbNet* d, uint8_t type, uint8_t req, uint16_t value, uint16_t index, void* data = nullptr, uint16_t len = 0);
 // Parts shared by the CDC models: MAC address string, packet filter, connection notification.
 bool usb_net_cdc_mac(UsbNet* d);
-bool usb_net_cdc_filter(UsbNet* d);
+void usb_net_cdc_start_filter(UsbNet* d);
 bool usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len);
 void usb_net_poll_notify(UsbNet* d);
 // Copies a frame and fills it up to the Ethernet minimum; returns its length.
 uint32_t usb_net_put_frame(uint8_t* dst, const uint8_t* frame, uint32_t len);
 
-extern const UsbNetFraming kUsbNcm, kUsbEcm, kUsbRndis;
+extern const UsbNetFraming kUsbNcm, kUsbEcm, kUsbRndis, kUsbAx88179;
 
 // Program of an isolated driver: serves the first unused device with this framing as /dev/etherN.
 [[noreturn]] void run_usb_nic_server(abi::IoRing& ring, const UsbNetFraming* framing);

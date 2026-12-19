@@ -12,8 +12,7 @@ namespace {
 // value * mul / div, rounded; kUnknown if one of them is or the result does not fit
 uint32_t scale(uint32_t v, uint32_t mul, uint32_t div) {
     if (v == kUnknown || mul == kUnknown || div == kUnknown || !div) return kUnknown;
-    uint32_t rest = 0;
-    const uint64_t r = abi::divmod_u64_u32(static_cast<uint64_t>(v) * mul + div / 2, div, &rest);
+    const uint64_t r = (static_cast<uint64_t>(v) * mul + div / 2) / div;
     return r < kUnknown ? static_cast<uint32_t>(r) : kUnknown;
 }
 

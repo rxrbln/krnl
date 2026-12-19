@@ -350,10 +350,10 @@ uint32_t dp_required_rate(uint32_t pixel_khz, uint32_t hdisplay, uint32_t lanes,
     const uint32_t bpp16 = bpp * 16, den = hdisplay * bpp16;
     const uint32_t cycles = (den + 16 * 8 * lanes - 1) / (16 * 8 * lanes);
     const uint64_t num = static_cast<uint64_t>(cycles) * 8 * lanes * 1000000 * 16;
-    const uint64_t overhead = div64(num + den - 1, den);
+    const uint64_t overhead = (num + den - 1) / den;
     const uint64_t rate_num = static_cast<uint64_t>(pixel_khz) * bpp16 * overhead;
     constexpr uint32_t kDen = 1000000u * 16 * 8;
-    return static_cast<uint32_t>(div64(rate_num + kDen - 1, kDen));
+    return static_cast<uint32_t>((rate_num + kDen - 1) / kDen);
 }
 
 // intel_link_compute_m_n() with the fixed N values (intel_display.c:2520-2567).
@@ -363,9 +363,9 @@ void dp_m_n(uint32_t pixel_khz, uint32_t bpp, uint32_t lanes, uint32_t rate, DpM
         om = static_cast<uint32_t>(m), on = n;
     };
     const uint64_t data_m = (static_cast<uint64_t>(pixel_khz) * bpp * 16 + 16 * 8 - 1) >> 7;
-    const uint32_t data_n = static_cast<uint32_t>(div64(static_cast<uint64_t>(rate) * 10 * lanes * 800000, 8000000));
-    reduce(div64(data_m * 0x8000000, data_n), 0x8000000, out.data_m, out.data_n);
-    reduce(div64(static_cast<uint64_t>(pixel_khz) * 0x80000, rate), 0x80000, out.link_m, out.link_n);
+    const uint32_t data_n = static_cast<uint32_t>((static_cast<uint64_t>(rate) * 10 * lanes * 800000) / 8000000);
+    reduce((data_m * 0x8000000) / data_n, 0x8000000, out.data_m, out.data_n);
+    reduce((static_cast<uint64_t>(pixel_khz) * 0x80000) / rate, 0x80000, out.link_m, out.link_n);
     out.tu = 64;
 }
 

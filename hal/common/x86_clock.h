@@ -44,14 +44,14 @@ public:
     // begin() and start() at boot on the only CPU, at best some ms apart: start() waits for the rest of 10 ms.
     void begin() { first_ = sample(); }
     void start(uint64_t reference_hz) {
-        const uint64_t wait = acpi_detail::div64_u32(reference_hz, 100u);
+        const uint64_t wait = reference_hz / 100u;
         Sample s;
         do s = sample(); while (s.reference - first_.reference < wait);
         const uint64_t cycles = s.cycles - first_.cycles, ticks = s.reference - first_.reference;
         const Rate rate = rate_of(ticks, cycles);
         if (rate.mult == 0 || (ticks >> 32) != 0) return unusable("hpet, no usable cycle counter");
-        second_ = acpi_detail::div64_u32(cycles * 100u, static_cast<uint32_t>(ticks)) * wait;
-        slack_ = acpi_detail::div64_u32(reference_hz, 10000u);
+        second_ = ((cycles * 100u) / ticks) * wait;
+        slack_ = reference_hz / 10000u;
         publish({rate, s.cycles, s.reference + 1u, s.reference});
         unusable("tsc");
     }
@@ -118,7 +118,7 @@ private:
         Rate r;
         uint64_t n = ticks << 32;
         for (; r.shift < 63u && n >> 63 == 0 && n << 1 < cycles << 32; n <<= 1) ++r.shift;
-        r.mult = static_cast<uint32_t>(acpi_detail::div64_u32(n, static_cast<uint32_t>(cycles)));
+        r.mult = static_cast<uint32_t>(n / cycles);
         return r;
     }
 

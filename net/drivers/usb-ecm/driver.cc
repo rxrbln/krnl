@@ -8,7 +8,7 @@ namespace net {
 namespace {
 
 bool ecm_start(UsbNet* d) {
-    (void)usb_net_cdc_filter(d); // optional: devices without a filter pass everything and may stall it
+    usb_net_cdc_start_filter(d); // optional: devices without a filter pass everything and may stall it
     return true;
 }
 

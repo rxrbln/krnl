@@ -14,9 +14,10 @@ SECTIONS
 {
     /*
      * QEMU mac99 translates ELF p_paddr via (p_paddr & 0x0fffffff) + 0x01000000.
-     * Setting VMA = 0x01000000 and LMA = 0x00000000 lands the kernel at physical 0x01000000.
+     * Setting VMA = 0xC1000000 (higher-half 0xC0000000 + phys) and LMA = 0x00000000
+     * lands the kernel at physical 0x01000000 and runs it at 0xC1000000 via IBAT0/DBAT0.
      */
-    . = 0x01000000;
+    . = 0xC1000000;
     _kernel_start = .;
 
     .text : AT(0x00000000) {

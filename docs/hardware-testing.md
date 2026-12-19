@@ -114,6 +114,33 @@ initial UEFI boot. Add `--q35` for four CPUs, AHCI and xHCI. The test
 uses a temporary ext2 disk and QEMU with
 `-no-reboot` so that a machine reset fails the test.
 
+### Fast reboot on ARM64
+
+Build the interactive kernel and run the QEMU virt test with two or four CPUs.
+
+```sh
+make ARCH=aarch64 INTERACTIVE=1 build/aarch64-qemu-virt/krnl.bin
+python3 scripts/test-fast-reboot.py --arm64 2
+python3 scripts/test-fast-reboot.py --arm64 4
+```
+
+The test starts the ELF through QEMU and loads the raw Image twice from ext2.
+It checks image rejection, SMP, the command line, persistent writes and networking.
+QEMU exits on a firmware reset.
+
+For a PINE A64+ already running a fast-reboot capable krnl, build with
+`ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1` and target
+`build/aarch64-pine-a64-plus/krnl.bin`. Publish that file on the NFS export
+and run `reboot --fast /nfs/aarch64/krnl.bin` as root. Use a trusted image
+built for the current board. The manifest checks the board and detects
+transfer errors. The initial U-Boot boot still uses the FIT.
+
+The new kernel reuses the device tree and command line. Staging requires
+a contiguous copy of the file below 4 GiB plus the temporary copy in init.
+The kernel rejects a replacement that would overwrite the device tree.
+Unmount extra volumes first. The shell disconnects as services stop.
+If PSCI cannot confirm that all secondary CPUs are off, the board resets.
+
 ## 3. The test machine
 
 | | |

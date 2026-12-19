@@ -119,9 +119,10 @@ Bridge's firmware display, both buffers stay private and presentation
 copies the completed frame to the display.
 
 On the [Pine A64+](pine-a64-plus.md#mali-400-bring-up) with DE2 enabled,
-both fullscreen buffers are separate from the console. Fullscreen flips
-wait for refresh. Use `glgears 600 --size 1024 768` on the 1080p display
-to measure uncapped windowed performance. Compare counter differences
+the default fullscreen run measures rendered frames. Mailbox presentation
+can replace a waiting frame when rendering outruns refresh. Use
+`glgears 600 --vsync` to wait for each display latch, or
+`glgears 600 --size 1024 768` to measure windowed copies. Compare counter differences
 around the timed run separately from the explicit reads in `--verify`.
 
 ## Visual check

@@ -20,7 +20,7 @@ int32_t g_random_fd = -1;
 // Milliseconds since boot via lock-free vDSO TSC (with kClock fallback).
 inline void read_clock() {
     const uint64_t us = usr::clock_us(g_ring);
-    if (us) g_now = static_cast<uint32_t>(abi::divmod_u64_u32(us, 1000u));
+    if (us) g_now = static_cast<uint32_t>(us / 1000u);
 }
 
 void run_timers() {

@@ -14,6 +14,9 @@ constexpr uint32_t kStatusConnect = 0x4001000Bu, kStatusDisconnect = 0x4001000Cu
 constexpr uint32_t kOidPacketFilter = 0x0001010Eu, kOidConnectStatus = 0x00010114u, kOidPermanentAddress = 0x01010101u;
 constexpr uint32_t kFilterDirected = 1u << 0, kFilterAllMulticast = 1u << 2, kFilterBroadcast = 1u << 3;
 
+constexpr uint32_t kFilterPromisc = 1u << 5;
+constexpr uint32_t kFilterNormal = kFilterDirected | kFilterAllMulticast | kFilterBroadcast;
+
 constexpr uint32_t kPacketHeader = 44;
 constexpr uint32_t kRequestHeader = 28;  // of query and set messages
 constexpr uint32_t kMsgMax = 1025;       // a host takes responses of at least this size
@@ -45,7 +48,7 @@ void handle_msg(UsbNet* d) {
 }
 
 // Sends the request in rndis.msg and waits for its completion, which replaces it; returns its length or 0.
-uint32_t command(UsbNet* d, uint32_t type, uint32_t len) {
+uint32_t command(UsbNet* d, uint32_t type, uint32_t len, bool* refused = nullptr) {
     uint8_t* m = d->rndis.msg.data();
     const uint32_t id = ++d->rndis.id;
     abi::wr_le32(m, type);
@@ -54,11 +57,16 @@ uint32_t command(UsbNet* d, uint32_t type, uint32_t len) {
     d->rndis.busy = true;
     uint32_t got = 0;
     bool waiting = send_msg(d, m, len);
-    for (uint32_t t = 0; waiting && t < 120u; ++t) {
+    // Bound runtime filter changes separately from the longer probe handshake.
+    const uint32_t tries = refused ? 20u : 120u;
+    for (uint32_t t = 0; waiting && !d->gone && t < tries; ++t) {
         usb_net_poll_notify(d); // some devices answer only once their notification has been read
         got = get_msg(d);
         if (got >= 16u && abi::rd_le32(m) == (type | kCompletion) && abi::rd_le32(m + 8) == id) {
-            if (abi::rd_le32(m + 12) != 0u) got = 0; // refused
+            if (abi::rd_le32(m + 12) != 0u) {
+                if (refused) *refused = true;
+                got = 0;
+            }
             waiting = false;
         } else if (got) {
             handle_msg(d);
@@ -71,14 +79,14 @@ uint32_t command(UsbNet* d, uint32_t type, uint32_t len) {
 }
 
 // Query and set messages carry `len` bytes behind their header; a query needs room for the answer there.
-uint32_t oid_command(UsbNet* d, uint32_t type, uint32_t oid, uint32_t value, uint32_t len) {
+uint32_t oid_command(UsbNet* d, uint32_t type, uint32_t oid, uint32_t value, uint32_t len, bool* refused = nullptr) {
     uint8_t* m = d->rndis.msg.data();
     __builtin_memset(m, 0, kRequestHeader + len);
     abi::wr_le32(m + 12, oid);
     abi::wr_le32(m + 16, len);
     abi::wr_le32(m + 20, kRequestHeader - 8u); // offsets count from the request number
     abi::wr_le32(m + kRequestHeader, value);
-    return command(d, type, kRequestHeader + len);
+    return command(d, type, kRequestHeader + len, refused);
 }
 
 const uint8_t* query(UsbNet* d, uint32_t oid, uint32_t room, uint32_t want) {
@@ -110,9 +118,19 @@ bool rndis_setup(UsbNet* d) {
     return true;
 }
 
+int32_t rndis_promisc(NicDev* n, abi::IoRing&, bool on) {
+    auto* d = reinterpret_cast<UsbNet*>(n);
+    if (d->gone) return abi::kErrReset;
+    const uint32_t filter = kFilterNormal | (on ? kFilterPromisc : 0u);
+    bool refused = false;
+    if (oid_command(d, kMsgSet, kOidPacketFilter, filter, 4u, &refused)) return abi::kErrOk;
+    return on && refused ? abi::kErrNotImpl : abi::kErrIo;
+}
+
 // A filter other than 0 starts the flow of packets.
 bool rndis_start(UsbNet* d) {
-    if (!oid_command(d, kMsgSet, kOidPacketFilter, kFilterDirected | kFilterAllMulticast | kFilterBroadcast, 4u)) return false;
+    if (!oid_command(d, kMsgSet, kOidPacketFilter, kFilterNormal, 4u)) return false;
+    d->base.set_promisc = rndis_promisc;
     if (const uint8_t* s = query(d, kOidConnectStatus, 4u, 4u)) d->link = abi::rd_le32(s) == 0u;
     for (uint32_t i = 0; i < 16u && get_msg(d); ++i) handle_msg(d); // sent while the requests were running
     return true;

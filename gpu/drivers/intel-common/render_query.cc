@@ -64,9 +64,10 @@ uint64_t slot_count(const QuerySlot& s) { return (slot_end(s) - slot_value(s.cpu
 constexpr uint64_t kTimeMask = (uint64_t{1} << 36) - 1;
 
 uint64_t ticks_ns(uint64_t ticks, uint32_t hz) {
-    uint32_t part;
-    const uint64_t s = abi::divmod_u64_u32(ticks, hz, &part);
-    return s * 1000000000u + abi::divmod_u64_u32(uint64_t{part} * 1000000000u, hz);
+    if (!hz) return 0;
+    const uint64_t s = ticks / hz;
+    const uint64_t part = ticks % hz;
+    return s * 1000000000u + (part * 1000000000u) / hz;
 }
 
 bool clock_init(Render& r, Device& d) { return r.clock_hz || (r.clock_hz = clock_hz(d)); }
@@ -86,9 +87,10 @@ uint64_t ticks_now(Device& d) {
     if (!clock_read(d, raw)) return r.clock_ticks;
     const uint64_t us = d.sys.now_us();
     raw &= kTimeMask;
-    uint32_t part;
-    const uint64_t s = abi::divmod_u64_u32(us - r.clock_cpu_us, 1000000u, &part);
-    const uint64_t passed = s * r.clock_hz + abi::divmod_u64_u32(uint64_t{part} * r.clock_hz, 1000000u);
+    const uint64_t dt = us - r.clock_cpu_us;
+    const uint64_t s = dt / 1000000u;
+    const uint64_t part = dt % 1000000u;
+    const uint64_t passed = s * r.clock_hz + (part * r.clock_hz) / 1000000u;
     r.clock_ticks = r.clock_ticks ? extend(raw, r.clock_ticks + passed) : raw;
     r.clock_cpu_us = us;
     return r.clock_ticks;

@@ -430,15 +430,21 @@ constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
 constexpr uint16_t kPciDevAppleSungem2     = 0x0032u;
 constexpr uint16_t kPciDevAppleK2Gmac      = 0x004Cu;
 constexpr uint16_t kPciDevAppleKeyLargo    = 0x0022u;
+constexpr uint16_t kPciDevApplePangea      = 0x0025u;
+constexpr uint16_t kPciDevAppleIntrepid    = 0x003Eu;
 constexpr uint16_t kPciDevAppleOhciUsb     = 0x0019u;
 constexpr uint16_t kPciDevAppleOhciUsb2    = 0x003Fu;
+constexpr uint16_t kPciVendIntersil        = 0x1260u;
+constexpr uint16_t kPciDevIntersilPrism25  = 0x3873u; // Intersil Prism 2.5 PCI 802.11b
+constexpr uint16_t kPciDevIntersilPrism25M = 0x3872u; // Intersil Prism 2.5 MiniPCI 802.11b
 
-// PCI Base Class Codes
+// PCI Base Class & Bridge Subclass Codes
 constexpr uint8_t kPciClassStorage    = 0x01u;
 constexpr uint8_t kPciClassNetwork    = 0x02u;
 constexpr uint8_t kPciClassDisplay    = 0x03u;
 constexpr uint8_t kPciClassMultimedia = 0x04u;
 constexpr uint8_t kPciClassBridge     = 0x06u;
+constexpr uint8_t kPciSubCardBus      = 0x07u;
 constexpr uint8_t kPciClassSerial     = 0x0Cu;
 
 inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls, uint8_t sub) {
@@ -667,6 +673,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAppleUniNorth2: return "uninorth-host";
             case kPciDevAppleSungem:    return "apple-sungem";
             case kPciDevAppleKeyLargo:  return "keylargo-macio";
+            case kPciDevApplePangea:    return "pangea-macio";
+            case kPciDevAppleIntrepid:  return "intrepid-macio";
             case kPciDevAppleOhciUsb:
             case kPciDevAppleOhciUsb2:  return "keylargo-usb";
             case kPciDevAppleFwUniNorth:
@@ -681,7 +689,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         case kPciClassNetwork:    return "pci-net";
         case kPciClassDisplay:    return "pci-display";
         case kPciClassMultimedia: return "pci-audio";
-        case kPciClassBridge:     return (sub == 0x00u) ? "host-bridge" : "pci-bridge";
+        case kPciClassBridge:     return (sub == 0x00u) ? "host-bridge" : ((sub == kPciSubCardBus) ? "cardbus-bridge" : "pci-bridge");
         case kPciClassSerial:     return (sub == 0x00u) ? "firewire-ohci" : ((sub == 0x03u) ? "usb-ctrl" : "serial-ctrl");
         default:                  return "pci-dev";
     }

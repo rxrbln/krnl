@@ -1,93 +1,57 @@
 # krnl
 
-A high-performance, **multi-server, multi-kernel** operating system focused on **minimalism, portability, and security**.
+A minimal, portable, **multi-server, multi-kernel** operating system written in freestanding C++ (no exceptions, no RTTI) with Plan 9-style namespaces and batched `io_uring`-style ring IPC.
 
-## Goals
+## Design Principles
 
-- **Minimalism:** Keep the trusted computing base (TCB) as small and auditable as possible.
-- **No Legacy Bloat:** Do not add redundant backward-compatibility aliases or old-fashioned compatibility shims; expose one clean, canonical interface per subsystem (e.g., ALSA-style multi-card `/dev/snd/pcmC<N>D0p` + `/dev/snd/controlC<N>` + `/dev/snd/seq` rather than duplicating legacy OSS `/dev/dsp` + `/dev/mixer`).
-- **Portability:** Run a single microkernel per ISA across widely varying hardware platforms—from modern RISC-V, ARM64, and x86_64 machines to classic workstation architectures such as SGI MIPS.
-- **Security:** Enforce strong isolation via capability-based IPC and isolated user-space servers.
-- **Performance:** Zero-overhead HAL invocation, fast register-passing IPC, and lock-free/shared-nothing multi-kernel scaling across cores.
+- **Minimal TCB:** Keep kernel responsibilities strictly limited to address spaces, scheduling, capability enforcement, IRQ/MMIO delegation, and IPC.
+- **No Legacy Bloat:** Expose one clean, canonical interface per subsystem rather than duplicating compatibility shims (e.g., ALSA-style `/dev/snd/pcmC<N>D0p` + `/dev/snd/controlC<N>` without legacy OSS aliases).
+- **Per-ISA Portability:** A single microkernel (`libkern.a`) compiles once per ISA and links against board-specific HALs through a fixed-width, word-size-agnostic ABI (`hal::HalOps`, `hal::BootInfo`).
+- **Capability Security:** Isolated user-space servers with kernel-enforced capability FDs (`OpCode::kCap`), monotonic privilege attenuation, and per-process private namespaces (`bind`/`mount`).
 
 ## Architecture
 
-### 1. Pre-loaded HAL (Hardware Abstraction Layer)
-A thin, board- and platform-specific HAL is pre-loaded at boot and runs at the **same privilege level** as the microkernel. Because it shares the microkernel's privilege level, the microkernel calls into it directly (with zero trap/mode-switch overhead) through a small, stable interface.
+- **Pre-Loaded HAL:** A thin, platform-specific HAL runs at the same privilege level as the microkernel with zero trap overhead, normalizing boot memory maps, CPU/NUMA topology, IRQ controllers, timers, and IPIs.
+- **Higher-Half Microkernel (`kern`):** Runs in upper virtual memory with NULL-page guards, per-process address spaces, dynamic ELF loading, multiplexed waits (`kPoll`), and user-process debugging.
+- **Multi-Kernel SMP:** Each core runs a local kernel instance coordinating over lock-free cross-core IPIs rather than globally locked shared kernel state.
+- **Batched Ring IPC:** User processes and servers communicate through lock-free shared-memory Submission/Completion Queue rings (`Sqe`/`Cqe`), supporting synchronous wrappers as well as zero-copy batched I/O.
+- **Plan 9-Style Multi-Server User Space:** Drivers, filesystems, networking, graphics, and platform services run as unprivileged servers mounted into a unified file hierarchy (`/dev`, `/net`, `/proc`, `/ext2`, `/tmp`, `/boot`).
 
-The HAL normalizes hardware and boot-time platform variations so the microkernel remains platform-agnostic:
+## Supported Architectures
 
-- **x86 / x86_64:** PC BIOS vs. UEFI boot, interrupt controllers, and platform discovery
-- **SGI MIPS:** IP27, IP30, IP32 bus, topology, and IRQ controller variants
-- **ARM / RISC-V:** SoC-specific IRQ controllers, pinctrl, timers, and boot environments
+| `ARCH` | Platforms & Boot | Virtual Memory | Quick Run |
+| :--- | :--- | :--- | :--- |
+| `x86_64` | UEFI (`BOOTX64.EFI`), Linux `bzImage`, ACPI | 4-level paging, higher-half direct map, NULL guard | `make ARCH=x86_64 run` |
+| `x86` | PC BIOS (Multiboot), 8259A/APIC, PCI | Higher-half (`0xC0000000`), `PD[0]` free for VM86 | `make ARCH=x86 run` |
+| `aarch64` | QEMU `virt`, PINE A64+ (PSCI, GICv2/v3) | Higher-half `TTBR1`, pure user `TTBR0` | `make ARCH=aarch64 run` |
+| `riscv64` | QEMU `virt`, StarFive VisionFive 2 (OpenSBI) | Higher-half Sv48/Sv39 (`0xFFFFFFFF80000000`) | `make ARCH=riscv64 run` |
+| `ppc` | Apple PowerBook / Mac99 G4 (OF3, GRUB2) | Higher-half (`0xC0000000` BAT + Hashed PT) | `make ARCH=ppc run` |
+| `ppc64` | PowerMac G5 / Mac99 970 | 64-bit Book-S Hashed PT / SLB | `make ARCH=ppc64 run` |
+| `mips64` | SGI O2 IP32 (RM5200 / R10000, ARCS, GXemul) | `KSEG0` kernel, ASID-tagged `XUSEG` | `make ARCH=mips64 run` |
+| `sparc64` | UltraSPARC `sun4u` (OpenBIOS) | Software-managed TLB, sun4u MMU | `make ARCH=sparc64 run` |
 
-Responsibilities kept in the HAL are strictly minimal:
-- Boot-time memory map and CPU/NUMA topology normalization
-- Low-level IRQ controller masking, routing, and acknowledgement
-- Timers and inter-processor interrupts (IPIs)
-- Minimal early platform hooks (e.g., early console / unavoidable boot-time pinctrl or bus quirks)
+## Subsystems
 
-### 2. Microkernel (`kern`)
-A minimal, ISA-specific microkernel built on top of the HAL contract. It provides:
-- Address space and memory protection primitives
-- Thread/execution contexts and scheduling (see [docs/scheduling.md](docs/scheduling.md) and [docs/power-management.md](docs/power-management.md))
-- Debugging of user processes (see [docs/debugging.md](docs/debugging.md))
-- Capability-based, fast-path IPC, and waits for many files at once (see [docs/poll.md](docs/poll.md))
-- IRQ and MMIO delegation to user-space servers
+- **Graphics, 3D & Compositing:** User-space `gpu-srv` with drivers for AMD (RDNA 2/3, GCN), Intel (Gen6, DG1/Xe), NVIDIA (Tesla, Fermi), VirGL, and software rasterization; native OpenGL and Vulkan stacks with an in-tree shader compiler; cross-process capability-backed shared GEM BOs; and the `wm-srv` compositing window manager with fullscreen direct scanout.
+- **Virtualization & IOMMU:** Unified capability-based VM interface (`OpCode::kVm`) spanning `x86` VM86 (1 MiB + HMA), `x86_64` AMD SVM + NPT, and Intel VT-x + EPT (Unrestricted Guest plus transparent guest-VM86 real-mode fallback on pre-Westmere CPUs), alongside an AMD-Vi IOMMU driver (`IVRS`, 4-level I/O page tables, `/proc/iommu`).
+- **Storage & Filesystems:** User-space block drivers for NVMe, AHCI, PATA, SCSI, VirtIO-blk, USB MSC/UAS, and SD/MMC; ext2/ext4, FAT, tmpfs, and NFS filesystems with write-back caching and firmware loading.
+- **Networking & Wireless:** Plan 9 `/net` stack (IPv4/IPv6, TCP, UDP, ICMP, DHCP, DNS) with drivers for VirtIO-net, e1000, RTL8111/8126/8139, SunGEM, tg3, USB NCM/ECM/RNDIS, Wi-Fi (ath9k, Orinoco/AirPort), and PCMCIA/CardBus (Yenta).
+- **Peripherals & Platform:** USB host controllers (UHCI, OHCI, EHCI with HS isochronous, xHCI), HID input, UVC camera service (`uvc-srv`), Bluetooth (`bt-srv`), ALSA-style audio (`snd-srv`), I2C/hwmon, ACPI AML interpreter, and CPU idle states (`/proc/cpuidle`).
+- **Userland:** Interactive Plan 9 shell (`sh`), native [Rivr utilities](docs/rivr-utilities.md), job control and pipelines, `/proc` introspection, and a fault-recovering capability supervisor.
 
-### 3. Multi-Kernel Model
-Rather than sharing mutable kernel data structures across CPUs with global locks, each core runs a local kernel instance that coordinates with other cores through explicit message passing over the HAL's IPI/messaging transport.
+## Building & Testing
 
-### 4. Multi-Server User Space & Uniform Plan 9-Style API
-Device drivers, filesystems, networking, and higher-level platform services run as unprivileged, isolated user-space servers. Resources are exposed through a uniform, Plan 9-inspired file/namespace interface (`open`, `read`, `write`, `close`, `stat`, `bind`/`mount`) rather than ad-hoc syscall proliferation (e.g., `/dev/cons`, `/dev/ticks`).
+```sh
+make test                      # Host unit tests + multi-arch smoke suite
+make ARCH=x86_64 run-sh        # Interactive shell over serial console
+make ARCH=aarch64 PLATFORM=pine-a64-plus  # Board-specific image build
+```
 
-### 5. Batched `io_uring`-Style IPC
-To avoid per-operation trap and context-switch overhead, user processes communicate with their local kernel instance (and peer servers) over lock-free shared-memory **Submission Queue (SQ)** and **Completion Queue (CQ)** rings:
+- **OpenGL & Vulkan:** Run `make test-gl-lists` / `make test-glgears`, `python3 scripts/test-glgears.py [--virgl]`, or `glgears --verify` in-guest. See [docs/glgears.md](docs/glgears.md), [docs/piglit.md](docs/piglit.md), and [docs/vulkan-conformance.md](docs/vulkan-conformance.md).
+- **Bare-Metal & Lab Testing:** See [docs/hardware-testing.md](docs/hardware-testing.md) for worktrees, netboot/deployment, and serial console workflows.
 
-- Multiple `open`/`read`/`write`/`close` operations are queued as fixed-width **SQEs** and submitted with a single `ring_enter` doorbell (or polled without trapping under high load).
-- Completions are returned asynchronously as **CQEs**, matching requests via `user_data`.
-- Standard synchronous `open`/`read`/`write`/`close` wrappers sit directly on top of the ring, while high-throughput servers can batch operations and use registered zero-copy buffers directly.
-- Fixed-width ring structures (`Sqe`, `Cqe`) keep the binary ABI identical across 32-bit and 64-bit targets.
+## Documentation
 
-## Implementation & Targets
-
-See [Rivr utilities on krnl](docs/rivr-utilities.md) for the native command list, build instructions, guest tests and remaining platform limits.
-
-- **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions. See [docs/coding-style.md](docs/coding-style.md) for coding conventions.
-- **Current Bring-Up Targets:**
-  - `riscv64` / `qemu-virt` (OpenSBI, SMP via SBI HSM/IPI, Sv39 paging, user-space 16550A UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=riscv64 run`
-  - `riscv64` / `visionfive2` (StarFive JH7110 board, same HAL as `qemu-virt`, U-Boot FIT image; no disk, network or display yet, see `docs/visionfive2.md`)
-  - `aarch64` / `qemu-virt` (SMP via PSCI and GICv2/GICv3 SGI, 39-bit paging, user-space PL011 UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=aarch64 run`
-  - `x86` (32-bit `i386`) / `pc-bios` (Multiboot, GDT/TSS, per-process paging, 8259A PIC, 8253/8254 PIT, PCI bus discovery, user-space COM1 + VirtIO-PCI legacy blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=x86 run`
-  - `x86_64` / `efi` (UEFI `BOOTX64.EFI` via OVMF, `ExitBootServices`, 64-bit GDT/TSS, 4-level paging, PCI bus discovery, user-space COM1 + VirtIO-PCI legacy blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=x86_64 run`
-  - `ppc` (32-bit big-endian PowerPC G4) / `mac99` (OpenBIOS, Book-S BAT + 64 KiB Hashed Page Table + Segment Register VSID aspaces, Decrementer timer, user-space KeyLargo ESCC Z8530 UART TX/RX, CUDA poweroff): `make ARCH=ppc run`
-  - `mips64` (64-bit big-endian MIPS IV RM5200 or R10000) / `sgi-ip32` (SGI O2 ARCS SPB memory discovery, software-managed XTLB/TLB refill with ASID-tagged 64-bit `XUSEG` aspaces, `CP0_Count`/`CP0_Compare` `IP7` timer, user-space MACE ISA 16550A UART TX/RX, ARCS `PowerDown`, tested in GXemul): `make ARCH=mips64 run`
-- **CPU idle:** Run `make ARCH=x86 run-sh` (or substitute another target) and leave the shell at its prompt. Host CPU use should drop while `ticks` continues advancing. Try `sleep 50` and `sigtest` to check timer and alarm wakeups, and `cat /proc/cpuidle` for the idle states. Devices described by ACPI: [docs/acpi.md](docs/acpi.md). PowerPC and MIPS64 sample serial input on timer ticks.
-  - GXemul uses `-C RM5200 -I 50000000` so the timer can wake the CPU from `WAIT`. To test the original R10000, use `make ARCH=mips64 GXEMULFLAGS="-E sgi -e ip32 -C R10000 -M 64 -q" run-sh`. That model lacks `WAIT` and polls the timer while idle.
-- **Build, QEMU and real-hardware testing:** `docs/hardware-testing.md` (build variables, worktrees, deploying to the lab machine, serial console and remote reset).
-- **Automated Smoke Test & Interactive Shell:** `make test` runs all six targets (QEMU + GXemul), and `make ARCH=riscv64 run-sh` (or `INTERACTIVE=1`) launches the interactive Plan 9 shell REPL over IRQ-driven UART RX. Verified features: PMM (single, contiguous DMA, and lock-free Core 1 per-core PMM cache), reference-counted SHM (`kShmUnmap` + auto-release on reap) & `/proc/meminfo` (`free`), ELF loading & dynamic ELF execution from memory/disk (`kSpawnElfBuf`, `cp`, `exec /ext2/tmp/bin/...`, standalone `/ext2/tmp/bin/wc` + `sh` `PATH` lookup), per-process address spaces with `aspace_destroy` + `kUnmap` PMM page reclamation, 2-core multi-kernel SMP scheduler on Core 1 hosting `tmpfs-srv` over lock-free cross-core IPI IPC + dynamic `kSpawnCore1` & cross-core `kWait`, server-priority IPC scheduling, per-task CPU/switch/fd accounting (`/proc/top`, `top`, `/proc/<pid>/fds`, `kYield`), multiplexed I/O (`kPoll`), event-driven IPC & blocking pipe wakeups, user fault isolation, least-privilege capability-delegating supervisor (`kCapSuper`, `kKill`, `kWaitAny`, `audit`, automatic fault-crash watchdog recovery for `tmpfs-srv`), per-process Plan 9 private namespaces (`kBind`), per-process `cwd` (`kChdir`, `/proc/cwd`, `cd`/`pwd`/`ls`, relative paths), longest-prefix mount routing (`kServe`), virtual directory listings (`ls /`, `/proc`, `/dev`, `/net`, `/tmp`, `/etc`, `/boot`), `/proc/mounts` (`mounts`), `/proc/ps`, `/proc/<pid>/status`, `/dev/bus` device registry, monotonic `/dev/time` & non-busy `kSleep`, `kSpawn`/`kWait` with monotonic capability attenuation (`kCapSuper`/`kCapSpawn`/`kCapBind`/`kSpawnNoCaps`/`kSpawnServer`), stdin/stdout pipe inheritance & generic `<cmd> | <cmd> [> <file>]` pipelines + `<cmd> &`/`wait` jobs, `kMap` dynamic heap & freestanding `libusr.a` (`malloc`/`free`/coalesce), anonymous `kPipe`, PLIC/GICv2/8259A-PIC IRQ delegation (`kIrqWait` + shared PCI IRQs), zero-copy SHM IPC, user-space UART (`cons-srv` with IRQ-driven RX line ring buffer + `/dev/consctl`), persistent ext2/ext4 root file system at `/ext2` (`ext2-srv`, also `motd`, `rc` and `/ext2/var/log/syslog`) with directory listing, POSIX `mv`/`kRename`, `>>` append (`kOpenAppend`), `df`, `kStat`/`kMkdir`/`kUnlink`, & write-back block cache, firmware from `/nfs/firmware` or `/lib/firmware`, IRQ-driven VirtIO-MMIO & VirtIO-PCI block (`blk-srv` + RAM-disk fallback), IRQ-driven VirtIO-MMIO & VirtIO-PCI net with continuous RX ring replenishment, ARP/IPv4/UDP, ICMP ping, real wire UDP DNS with RFC 1035 A-record parsing, `/net/ip`, and Plan 9 `/net/tcp/clone` (real wire IPv4/TCP `PSH+ACK` streams + `announce`/`listen`/`accept` server sockets) & `/net/udp/clone` (`net-srv`), and Plan 9 shell (`sh`).
-- **Per-ISA Decoupled Build:** `kern` compiles once per ISA into `build/<arch>/libkern.a` and links against board-specific HALs strictly through `hal::HalOps` and `hal::BootInfo`.
-- **32-Bit & Cross-Architecture Portability:** Built from day one with explicit fixed-width types (`uint32_t`, `uint64_t`, `uintptr_t`, `size_t`) and word-size-agnostic HAL/microkernel interfaces so 32-bit targets remain first-class alongside 64-bit targets.
-
-## Native OpenGL gears
-
-See [Running glgears](docs/glgears.md) for the build, headless QEMU checks,
-interactive controls and frame statistics. Run `make test-gl-lists` for the
-host-only recorder test and `make test-glgears` to exercise the pixel checker.
-In the guest, `glgears --verify` checks three deterministic reference frames
-and returns a failing exit status on a mismatch. With an interactive x86_64 EFI image built, run
-`python3 scripts/test-glgears.py` for the software framebuffer or add
-`--virgl` for the virtual 3D driver.
-
-For systematic GL/GLSL conformance testing with upstream Mesa Piglit (cross-compilation,
-headless QEMU VirGL, and bare-metal NFS runs), see [Building and Running Piglit](docs/piglit.md).
-
-## Prototyping Roadmap
-
-1. Define the minimal **HAL ↔ microkernel** boot handoff and operations table (`hal_ops`), keeping ABI layouts clean for both 32-bit and 64-bit targets.
-2. Bring up an initial **`riscv64`** prototype in QEMU (`virt`) to iterate quickly on IPC, scheduling, and multi-kernel messaging.
-3. Validate portability early against a contrasting second ISA/platform (e.g., **MIPS64**, **AArch64**, or a **32-bit** target) to ensure platform and word-size assumptions do not leak across the HAL boundary.
-
-## Status
-
-Early architecture and prototyping phase.
+- **Core:** [Memory Management](docs/memory-management.md) · [Scheduling](docs/scheduling.md) · [Poll / Multiplexed I/O](docs/poll.md) · [Power Management](docs/power-management.md) · [ACPI](docs/acpi.md) · [Debugging](docs/debugging.md) · [Coding Style](docs/coding-style.md)
+- **Subsystems:** [Device Model](docs/device-model.md) · [Networking](docs/networking.md) · [GPU 3D Interface](docs/gpu-3d-interface.md) · [GPU Shared Memory](docs/gpu-shared-memory.md) · [Rivr Utilities](docs/rivr-utilities.md)
+- **Boards:** [VisionFive 2](docs/visionfive2.md) · [PINE A64+](docs/pine-a64-plus.md) · [Hardware Testing](docs/hardware-testing.md)

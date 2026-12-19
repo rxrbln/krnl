@@ -21,9 +21,8 @@ size_t put_dec(char* out, size_t p, uint64_t v) {
     char t[20];
     size_t n = 0;
     do {
-        uint32_t r = 0;
-        v = abi::divmod_u64_u32(v, 10, &r);
-        t[n++] = static_cast<char>('0' + r);
+        t[n++] = static_cast<char>('0' + (v % 10));
+        v /= 10;
     } while (v);
     while (n) out[p++] = t[--n];
     return p;

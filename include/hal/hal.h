@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/cpuidle.h"
+#include "abi/vm.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -253,6 +254,17 @@ enum class MemCacheType : uint8_t {
     kWriteBack    = 6,
 };
 
+struct IommuStatus {
+    const char* kind = "none";
+    uint32_t units = 0;
+    bool active = false;
+    uint32_t domains = 0;
+    uint32_t events = 0;
+    uint32_t last_event_code = 0;
+    uint16_t last_event_bdf = 0;
+    uint64_t last_event_addr = 0;
+};
+
 // Direct-call operations table exported by the same-privilege HAL.
 struct HalOps {
     void (*console_putc)(char c);
@@ -322,6 +334,8 @@ struct HalOps {
     void (*reboot)() = nullptr;
     // Prepare a direct kernel handoff in three scratch pages. On execute, success never returns.
     bool (*fast_reboot)(uint32_t entry, PhysAddr scratch, bool execute) = nullptr;
+    // Secondary CPUs can be spinning on the kernel lock with IRQs masked.
+    void (*reboot_poll)() = nullptr;
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
     uint64_t (*rtc_unix_secs)() = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
@@ -360,6 +374,24 @@ struct HalOps {
     // Physical memory cacheability range registers (x86 MTRR / K6 UWCCR); returns slot handle >= 0 or < 0.
     int32_t (*mtrr_add)(PhysAddr base, uint64_t size, MemCacheType type) = nullptr;
     bool (*mtrr_del)(int32_t handle) = nullptr;
+
+    // Optional IOMMU (AMD-Vi / VT-d) and hardware virtualization (AMD SVM).
+    bool (*iommu_status)(IommuStatus* out) = nullptr;
+    int32_t (*iommu_create_domain)() = nullptr;
+    void (*iommu_destroy_domain)(int32_t dom_id) = nullptr;
+    bool (*iommu_map_page)(int32_t dom_id, uint64_t iova, PhysAddr pa, bool writable) = nullptr;
+    void (*iommu_unmap_page)(int32_t dom_id, uint64_t iova) = nullptr;
+    bool (*iommu_attach_device)(int32_t dom_id, uint16_t bdf) = nullptr;
+    bool (*iommu_detach_device)(uint16_t bdf) = nullptr;
+
+    bool (*vm_query)(abi::VmCaps* out) = nullptr;
+    int32_t (*vm_create)() = nullptr;
+    void (*vm_destroy)(int32_t vm_id) = nullptr;
+    bool (*vm_map_page)(int32_t vm_id, uint64_t gpa, PhysAddr hpa, bool writable) = nullptr;
+    bool (*vm_get_regs)(int32_t vm_id, abi::VmRegs* out) = nullptr;
+    bool (*vm_set_regs)(int32_t vm_id, const abi::VmRegs& in) = nullptr;
+    bool (*vm_run)(int32_t vm_id, abi::VmExit* out) = nullptr;
+    bool (*vm_attach_pci)(int32_t vm_id, uint16_t bdf) = nullptr;
 };
 
 // Howard Hinnant's civil-from-days inverse: UTC (Y, M, D, hh, mm, ss) -> Unix epoch seconds.

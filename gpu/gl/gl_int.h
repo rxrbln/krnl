@@ -781,12 +781,16 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
     uint32_t  bo[2];
     uint32_t  z_bo, cur_buf;
+    bool      deferred_mailbox;      // request extra frames on the first unsynchronized swap
+    uint32_t  mailbox_bo;           // second spare for a display latch plus one waiting frame
     uint32_t  spare_bo;             // previous front, reserved while a buffered swap completes
     bool      double_buf;
     bool      covers;               // the window is at least as large as the screen: presents may flip
     bool      front_present;        // the front buffer is a private BO: glFlush presents it
     bool      front_drawn;          // the front buffer may have changed since it was presented
     int32_t   wm_fd;                // /wm/session fd when composited by wm-srv (-1 = direct scanout)
+    int32_t   wm_shm_id;            // 4KB SHM page for reading /wm/session events
+    uint8_t*  wm_shm_buf;           // mapped VA of wm_shm_id
     uint32_t  wm_win_id;            // compositor window ID
     bool      wm_active;            // true when presenting through wm-srv
     abi::WmEvent wm_ev_buf[16];     // buffered WM events so glSwapBuffers can handle kResize without dropping SDL events
@@ -1582,7 +1586,7 @@ private:
 // SHM) after flushing the queued commands; upload_submit sends its first cs_bytes in one round trip.
 uint8_t* upload_cs(size_t want, size_t& avail);
 bool upload_submit(size_t cs_bytes);
-void flush_cs(bool wait = false);
+void flush_cs(bool wait = false, uint32_t* dropped = nullptr);
 void drm_release_cs();
 void cs_reserve(size_t bytes);
 void cs_push(uint32_t v);

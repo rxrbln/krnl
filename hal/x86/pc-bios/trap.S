@@ -23,6 +23,8 @@
 .global hal_rdmsr_fault
 .global hal_wrmsr_safe
 .global hal_wrmsr_insn
+.global hal_vm86_enter
+.global hal_vm86_return
 
 /* void hal_gdt_flush(uint32_t gdt_ptr_addr) */
 hal_gdt_flush:
@@ -295,6 +297,59 @@ hal_wrmsr_safe:
 hal_wrmsr_insn:
     wrmsr
     xor %eax, %eax
+    ret
+
+/*
+ * Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot)
+ * cdecl: 4(%esp)=regs, 8(%esp)=vm_cr3, 12(%esp)=host_esp_slot.
+ * Saves host callee-saved regs + ESP, switches CR3, enters VM86 via IRET.
+ * Vm86EntryRegs layout (dwords):
+ *   0:eax, 4:ebx, 8:ecx, 12:edx, 16:esi, 20:edi, 24:ebp,
+ *   28:eip, 32:cs, 36:eflags, 40:esp, 44:ss, 48:es, 52:ds, 56:fs, 60:gs
+ */
+hal_vm86_enter:
+    push %ebp
+    push %ebx
+    push %esi
+    push %edi
+    pushfl
+    cli
+    mov 24(%esp), %eax    /* regs */
+    mov 28(%esp), %ecx    /* vm_cr3 */
+    mov 32(%esp), %edx    /* host_esp_slot */
+    mov %esp, (%edx)      /* save host_esp for hal_vm86_return */
+    mov %ecx, %cr3        /* switch to VM page directory */
+
+    /* Push 9-dword hardware VM86 iret frame */
+    pushl 60(%eax)        /* gs */
+    pushl 56(%eax)        /* fs */
+    pushl 52(%eax)        /* ds */
+    pushl 48(%eax)        /* es */
+    pushl 44(%eax)        /* ss */
+    pushl 40(%eax)        /* esp */
+    pushl 36(%eax)        /* eflags (VM=1, IF=1, IOPL=0) */
+    pushl 32(%eax)        /* cs */
+    pushl 28(%eax)        /* eip */
+
+    mov 4(%eax), %ebx
+    mov 8(%eax), %ecx
+    mov 12(%eax), %edx
+    mov 16(%eax), %esi
+    mov 20(%eax), %edi
+    mov 24(%eax), %ebp
+    mov 0(%eax), %eax
+    iret
+
+/* [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame) */
+hal_vm86_return:
+    mov 4(%esp), %ecx     /* host_esp */
+    mov 8(%esp), %eax     /* return value = Vm86TrapFrame* */
+    mov %ecx, %esp
+    popfl
+    pop %edi
+    pop %esi
+    pop %ebx
+    pop %ebp
     ret
 
 /*

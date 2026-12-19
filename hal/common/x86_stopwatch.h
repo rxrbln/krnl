@@ -27,14 +27,14 @@ public:
     uint32_t us() {
         if (hpet_.active) {
             const uint64_t fs = (hpet_read_counter(hpet_) - start_) * hpet_.period_fs;
-            return static_cast<uint32_t>(acpi_detail::div64_u32(fs, 1000000000u));
+            return static_cast<uint32_t>(fs / 1000000000u);
         }
         const uint16_t now = pit_count();
         const uint16_t delta = static_cast<uint16_t>(last_ - now);
         last_ = now;
         same_ = delta ? 0 : same_ + 1;
         ticks_ += same_ > 1000u ? 1u : delta; // a stopped PIT must not stop the caller: a poll takes about one tick
-        return static_cast<uint32_t>(acpi_detail::div64_u32(ticks_ * 1000000u, 1193182u));
+        return static_cast<uint32_t>((ticks_ * 1000000u) / 1193182u);
     }
 
 private:

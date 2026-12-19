@@ -21,6 +21,9 @@
 .global hal_rdmsr_fault
 .global hal_wrmsr_safe
 .global hal_wrmsr_insn
+.global hal_svm_vmenter
+.global hal_vmx_vmenter
+.global hal_vmx_vmexit_entry
 
 /*
  * MS x64 ABI (used by UEFI): args in rcx, rdx, r8, r9.
@@ -324,6 +327,165 @@ hal_wrmsr_safe:
 hal_wrmsr_insn:
     wrmsr
     xor %eax, %eax
+    ret
+
+/*
+ * void hal_svm_vmenter(uint64_t vmcb_pa, SvmGuestRegs* regs, uint64_t host_vmcb_pa)
+ * MS x64 ABI: rcx = vmcb_pa, rdx = regs, r8 = host_vmcb_pa.
+ * Executes one guest slice via VMLOAD/VMRUN/VMSAVE, preserving host system state.
+ */
+hal_svm_vmenter:
+    pushq %rbx
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushq %rcx            /* 16(%rsp): guest vmcb_pa */
+    pushq %rdx            /*  8(%rsp): SvmGuestRegs* regs */
+    pushq %r8             /*  0(%rsp): host_vmcb_pa */
+
+    clgi
+    mov %r8, %rax
+    vmsave %rax           /* save host FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+    mov %rcx, %rax
+    vmload %rax           /* load guest FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+
+    mov 0x00(%rdx), %rbx
+    mov 0x08(%rdx), %rcx
+    mov 0x18(%rdx), %rsi
+    mov 0x20(%rdx), %rdi
+    mov 0x28(%rdx), %rbp
+    mov 0x30(%rdx), %r8
+    mov 0x38(%rdx), %r9
+    mov 0x40(%rdx), %r10
+    mov 0x48(%rdx), %r11
+    mov 0x50(%rdx), %r12
+    mov 0x58(%rdx), %r13
+    mov 0x60(%rdx), %r14
+    mov 0x68(%rdx), %r15
+    mov 0x10(%rdx), %rdx
+
+    vmrun %rax
+
+    xchg %rdx, 8(%rsp)    /* rdx = regs, 8(%rsp) = guest rdx */
+    mov %rbx, 0x00(%rdx)
+    mov %rcx, 0x08(%rdx)
+    mov %rsi, 0x18(%rdx)
+    mov %rdi, 0x20(%rdx)
+    mov %rbp, 0x28(%rdx)
+    mov %r8,  0x30(%rdx)
+    mov %r9,  0x38(%rdx)
+    mov %r10, 0x40(%rdx)
+    mov %r11, 0x48(%rdx)
+    mov %r12, 0x50(%rdx)
+    mov %r13, 0x58(%rdx)
+    mov %r14, 0x60(%rdx)
+    mov %r15, 0x68(%rdx)
+    popq %r8              /* host_vmcb_pa */
+    popq %rcx             /* guest rdx */
+    mov %rcx, 0x10(%rdx)
+    popq %rax             /* guest vmcb_pa */
+
+    vmsave %rax           /* save guest FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+    mov %r8, %rax
+    vmload %rax           /* restore host FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+    stgi
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    ret
+
+/*
+ * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched)
+ * MS x64 ABI: rcx = regs, edx = launched (0 = vmlaunch, 1 = vmresume).
+ * Returns true on VM-exit (via hal_vmx_vmexit_entry), false if vmlaunch/vmresume fails.
+ */
+hal_vmx_vmenter:
+    pushq %rbx
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushq %rcx            /* 0(%rsp): VmxGuestRegs* regs */
+
+    mov $0x6C14, %rax     /* VMCS_HOST_RSP */
+    vmwrite %rsp, %rax
+
+    test %edx, %edx       /* sets ZF; subsequent MOVs preserve RFLAGS */
+    mov 0x00(%rcx), %rax
+    mov 0x08(%rcx), %rbx
+    mov 0x18(%rcx), %rdx
+    mov 0x20(%rcx), %rsi
+    mov 0x28(%rcx), %rdi
+    mov 0x30(%rcx), %rbp
+    mov 0x38(%rcx), %r8
+    mov 0x40(%rcx), %r9
+    mov 0x48(%rcx), %r10
+    mov 0x50(%rcx), %r11
+    mov 0x58(%rcx), %r12
+    mov 0x60(%rcx), %r13
+    mov 0x68(%rcx), %r14
+    mov 0x70(%rcx), %r15
+    mov 0x10(%rcx), %rcx
+
+    jz .Lvmx_do_launch
+    vmresume
+    jmp .Lvmx_fail
+.Lvmx_do_launch:
+    vmlaunch
+.Lvmx_fail:
+    popq %rcx
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    xor %eax, %eax
+    ret
+
+hal_vmx_vmexit_entry:
+    xchg %rcx, (%rsp)     /* rcx = regs, (%rsp) = guest rcx */
+    mov %rax, 0x00(%rcx)
+    mov %rbx, 0x08(%rcx)
+    mov %rdx, 0x18(%rcx)
+    mov %rsi, 0x20(%rcx)
+    mov %rdi, 0x28(%rcx)
+    mov %rbp, 0x30(%rcx)
+    mov %r8,  0x38(%rcx)
+    mov %r9,  0x40(%rcx)
+    mov %r10, 0x48(%rcx)
+    mov %r11, 0x50(%rcx)
+    mov %r12, 0x58(%rcx)
+    mov %r13, 0x60(%rcx)
+    mov %r14, 0x68(%rcx)
+    mov %r15, 0x70(%rcx)
+    popq %rax             /* guest rcx */
+    mov %rax, 0x10(%rcx)
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    mov $1, %eax
     ret
 
 /*

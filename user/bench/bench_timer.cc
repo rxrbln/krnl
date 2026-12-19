@@ -28,8 +28,8 @@ bool bench_sleep_accuracy(uint32_t ms, uint32_t count) {
         sum_over += over;
     }
 
-    const uint64_t avg_elap = bench::div_u64(sum_elap, count);
-    const uint64_t avg_over = bench::div_u64(sum_over, count);
+    const uint64_t avg_elap = sum_elap / count;
+    const uint64_t avg_over = sum_over / count;
     printf("[bench_timer] sleep_%ums: n=%u avg_us=%llu over_us(min=%llu avg=%llu max=%llu) early=%u\n",
            ms, count,
            static_cast<unsigned long long>(avg_elap),
@@ -85,7 +85,7 @@ bool bench_timer_storm(uint32_t nchildren) {
     const uint64_t wall_us = bench::now_us() - t0;
     printf("[bench_timer] storm: children=%u rounds=%u ok=%u/%u wall_ms=%llu\n",
            nchildren, kRounds, ok_cnt, nchildren,
-           static_cast<unsigned long long>(bench::div_u64(wall_us, 1000ULL)));
+           static_cast<unsigned long long>(wall_us / 1000ULL));
     return ok_cnt == nchildren;
 }
 

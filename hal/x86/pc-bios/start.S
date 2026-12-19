@@ -1,4 +1,4 @@
-/* x86 32-bit Multiboot entry and protected-mode setup */
+/* x86 32-bit Multiboot entry and higher-half (0xC0000000) paging bootstrap */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -22,23 +22,60 @@
 .global _start
 
 /*
- * Entry from Multiboot 1 loader in 32-bit Protected Mode:
+ * Entry from Multiboot 1 / bzImage loader in unpaged 32-bit Protected Mode:
  *   eax = 0x2BADB002 (Multiboot magic)
  *   ebx = physical address of multiboot_info_t
  */
 _start:
     cli
+    mov %eax, %esi            /* preserve multiboot magic */
+    mov %ebx, %edi            /* preserve multiboot info PA */
+
+    /* Build early 4 MiB PSE page directory mapping [0..128 MiB) at both 0x0 and 0xC0000000 */
+    mov $boot_pd, %edx
+    xor %ecx, %ecx
+.Lfill_pd:
+    mov %ecx, %eax
+    shl $22, %eax
+    or $0x83, %eax            /* Present | RW | PS (4 MiB) */
+    mov %eax, (%edx, %ecx, 4)
+    mov %eax, 3072(%edx, %ecx, 4) /* PD[768 + i] = 0xC0000000 + i*4M */
+    inc %ecx
+    cmp $32, %ecx
+    jb .Lfill_pd
+
+    mov %edx, %cr3
+    mov %cr4, %eax
+    or $0x10, %eax            /* CR4.PSE */
+    mov %eax, %cr4
+    mov %cr0, %eax
+    or $0x80000000, %eax      /* CR0.PG */
+    mov %eax, %cr0
+
+    mov $_start_hi, %ecx
+    jmp *%ecx
+
+.section .data.boot, "aw"
+.align 4096
+boot_pd:
+    .space 4096
+
+.section .text, "ax"
+.code32
+_start_hi:
     mov $_stack_top, %esp
 
-    /* Zero kernel .bss while preserving eax and ebx */
+    /* Zero higher-half kernel .bss while preserving esi (magic) and edi (mb_info PA) */
+    push %edi
+    push %esi
     mov $_bss_start, %edi
     mov $_bss_end, %ecx
     sub %edi, %ecx
-    push %eax
     xor %eax, %eax
     cld
     rep stosb
-    pop %eax
+    pop %eax                  /* multiboot magic */
+    pop %ebx                  /* multiboot info PA */
 
     /* Call hal_main(multiboot_magic, multiboot_info) */
     push %ebx

@@ -13,6 +13,10 @@ inline constexpr uint32_t kDevMapPlatform = 18;
 // Read the platform slot switch without mapping the shared GPIO bank. Returns
 // 0 or 1, or kErrNotImpl when there is no switch.
 inline constexpr uint32_t kDevMapMediaPresent = 19;
+// Optional DMA frames after the two fixed boot scanouts. aux[0] selects
+// slot 0/1, aux[1] selects query, acquire or release. addr returns DMA PA.
+inline constexpr uint32_t kDevMapScanout = 20;
+enum class ScanoutOp : uint32_t { Query, Acquire, Release };
 enum PlatformDeviceKind : uint32_t {
     kPlatformOhci = 1, kPlatformEhci, kPlatformSun8iEmac,
     kPlatformA64AudioDai, kPlatformA64AudioDigital, kPlatformA64AudioAnalog, kPlatformA64AudioDma,

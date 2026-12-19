@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise two consecutive fast reboots of an INTERACTIVE=1 x86_64 build."""
+"""Exercise two consecutive fast reboots of an INTERACTIVE=1 x86_64 or ARM64 build."""
 import argparse
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zlib
 
 
 def prompt(vm, command=None):
@@ -29,8 +30,8 @@ def prompt(vm, command=None):
     return output.replace(b"\r", b"")
 
 
-def test(build, ovmf, directory, q35):
-    image = build / "krnl.bzImage"
+def test(build, ovmf, directory, q35, arm):
+    image = build / ("krnl.bin" if arm else "krnl.bzImage")
     root = directory / "root"
     root.mkdir()
     shutil.copyfile(image, root / "next")
@@ -38,9 +39,18 @@ def test(build, ovmf, directory, q35):
     damaged = bytearray(image.read_bytes())
     damaged[-1] ^= 1
     (root / "corrupt").write_bytes(damaged)
+    failures = [("missing", -2), ("bad", -1), ("corrupt", -1)]
+    if arm:
+        # A valid checksum must not let a different board's kernel through.
+        other = bytearray(image.read_bytes())
+        other[80:84] = b"PINE"
+        other[76:80] = bytes(4)
+        other[76:80] = zlib.adler32(other).to_bytes(4, "little")
+        (root / "other").write_bytes(other)
+        failures.append(("other", -6))
     disk = directory / "disk.img"
     subprocess.run([shutil.which("mke2fs") or "/usr/sbin/mke2fs", "-q", "-t", "ext2",
-                    "-F", "-d", root, disk, "64M"], check=True)
+                    "-F", "-d", root, disk, "96M" if arm else "64M"], check=True)
     machine = "q35" if q35 else "pc"
     cpus = 4 if q35 else 2
     disk_device = "ide-hd,bus=ide.0,drive=hd0" if q35 else "virtio-blk-pci,drive=hd0,disable-modern=on"
@@ -49,6 +59,15 @@ def test(build, ovmf, directory, q35):
             "-drive", f"file={disk},format=raw,if=none,id=hd0",
             "-device", disk_device,
             "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0,disable-modern=on"]
+    if arm:
+        cpus = arm
+        image = build / "krnl.elf"
+        args = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a57", "-smp", str(cpus),
+                "-m", "256M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
+                "-global", "virtio-mmio.force-legacy=false",
+                "-drive", f"file={disk},format=raw,if=none,id=hd0",
+                "-device", "virtio-blk-device,drive=hd0",
+                "-netdev", "user,id=net0", "-device", "virtio-net-device,netdev=net0"]
     if q35:
         args += ["-device", "qemu-xhci"]
     if ovmf:
@@ -59,7 +78,7 @@ def test(build, ovmf, directory, q35):
                           stderr=subprocess.STDOUT) as vm:
         try:
             prompt(vm)
-            for name, error in [("missing", -2), ("bad", -1), ("corrupt", -1)]:
+            for name, error in failures:
                 rejected = prompt(vm, f"reboot --fast /ext2/{name}")
                 if f"fast reboot failed ({error})".encode() not in rejected:
                     raise RuntimeError(f"Unexpected result loading {name}")
@@ -70,7 +89,7 @@ def test(build, ovmf, directory, q35):
                 boot = prompt(vm, "reboot --fast /ext2/next")
                 print(f"Command to shell prompt: {time.monotonic() - start:.2f} s")
                 smp = f"online_cpus={cpus} mask={(1 << cpus) - 1:#x} ipi_all=OK".encode()
-                if b"paging ready (bzimage" not in boot or smp not in boot:
+                if smp not in boot or (not arm and b"paging ready (bzimage" not in boot):
                     raise RuntimeError("Missing fresh kernel or second CPU")
                 if b"fastboot_test=1" not in prompt(vm, "cat /proc/cmdline"):
                     raise RuntimeError("Lost command line")
@@ -84,10 +103,15 @@ def test(build, ovmf, directory, q35):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, default=Path("build/x86_64-efi"))
+    parser.add_argument("--build", type=Path)
+    parser.add_argument("--arm64", type=int, choices=(2, 4), help="test QEMU virt with this many CPUs")
     parser.add_argument("--ovmf", help="start the first kernel through this UEFI firmware")
     parser.add_argument("--q35", action="store_true", help="use four CPUs, AHCI and xHCI")
     options = parser.parse_args()
+    if options.arm64 and (options.ovmf or options.q35):
+        parser.error("--ovmf and --q35 require x86_64")
+    if not options.build:
+        options.build = Path("build/aarch64-qemu-virt" if options.arm64 else "build/x86_64-efi")
     with tempfile.TemporaryDirectory() as work:
-        test(options.build, options.ovmf, Path(work), options.q35)
+        test(options.build, options.ovmf, Path(work), options.q35, options.arm64)
     print("PASS fast reboot")

@@ -17,12 +17,14 @@ enum class WmOp : uint32_t {
     kRaiseWindow   = 6, // win_id -> 0
     kSetTitle      = 7, // win_id, title -> 0
     kResizeWindow  = 8, // win_id, width, height -> 0
+    kSetFullscreen = 9, // win_id, flags (0=windowed, 1=fullscreen, 2=toggle) -> 0
 };
 
 constexpr uint32_t kWmFlagOpaque      = 1u << 0; // Window content is fully opaque (enables occlusion culling / kBlit2d)
 constexpr uint32_t kWmFlagBorderless  = 1u << 1; // Omit server-side titlebar & border
 constexpr uint32_t kWmFlagBottomUp    = 1u << 2; // Source buffer origin is bottom-left (e.g. OpenGL)
 constexpr uint32_t kWmFlagMaximized   = 1u << 3; // Window is currently maximized to screen bounds
+constexpr uint32_t kWmFlagFullscreen  = 1u << 4; // Borderless fullscreen (eligible for zero-copy direct scanout)
 
 struct WmReq {
     uint32_t op;

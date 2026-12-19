@@ -109,6 +109,8 @@ struct NicDev {
     void (*tx_poll)(NicDev* self) = nullptr;
     // Optional: carrier, or association of a wireless NIC; a NIC that cannot tell counts as connected.
     bool (*link_up)(NicDev* self) = nullptr;
+    // Optional: change unicast reception while retaining broadcast and multicast.
+    int32_t (*set_promisc)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
     // Optional: stops the hardware and gives up what the driver holds besides its DMA memory.
     void (*stop)(NicDev* self, abi::IoRing& ring) = nullptr;
 };
@@ -227,6 +229,9 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_orinoco_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_airport_macio(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_orinoco_pcmcia(abi::IoRing& ring, const abi::PciDevInfo& bridge);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB adapters come last, or first if the kernel
 // command line has "net=usb" or "net=<USB driver>"; the USB service is waited for if there is no other NIC.

@@ -33,6 +33,7 @@ constexpr uintptr_t kMacTxReset     = 0x6000;
 constexpr uintptr_t kMacRxReset     = 0x6004;
 constexpr uintptr_t kMacTxCfg       = 0x6030;
 constexpr uintptr_t kMacRxCfg       = 0x6034;
+constexpr uint32_t kRxEnable = 1u << 0, kRxAllGroups = 1u << 4;
 constexpr uintptr_t kMacXifCfg      = 0x603C;
 constexpr uintptr_t kMacMaxFsz      = 0x6054;
 constexpr uintptr_t kMacAddr0       = 0x6080; // mac[4..5]
@@ -77,6 +78,23 @@ inline uint32_t r32(uintptr_t base, uintptr_t off) {
 }
 inline void w32(uintptr_t base, uintptr_t off, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(base + off) = abi::cpu_to_le32(v);
+}
+
+int32_t sungem_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    constexpr uint32_t kRxPromisc = 1u << 3;
+    const uintptr_t mmio = reinterpret_cast<SungemNic*>(self)->mmio;
+    const uint32_t cfg = r32(mmio, kMacRxCfg);
+    if (cfg == ~0u) return abi::kErrIo;
+    // Stop the receiver before changing its filter. Keep group reception enabled.
+    w32(mmio, kMacRxCfg, cfg & ~kRxEnable);
+    for (unsigned i = 0; i < 10000; ++i) {
+        if (r32(mmio, kMacRxCfg) & kRxEnable) continue;
+        const uint32_t next = on ? cfg | kRxPromisc : cfg & ~kRxPromisc;
+        w32(mmio, kMacRxCfg, next);
+        return r32(mmio, kMacRxCfg) == next ? abi::kErrOk : abi::kErrIo;
+    }
+    w32(mmio, kMacRxCfg, cfg);
+    return abi::kErrTimedOut;
 }
 
 void sungem_ack_irq(NicDev* self) {
@@ -235,7 +253,7 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(mmio, kRxDmaCfg,   0x00000001u); // Enable RX DMA, 32-entry ring
 
     w32(mmio, kMacTxCfg,   0x00000001u); // Enable TX MAC
-    w32(mmio, kMacRxCfg,   0x00000011u); // Enable RX MAC + Promiscuous/Broadcast
+    w32(mmio, kMacRxCfg,   kRxEnable | kRxAllGroups);
     w32(mmio, kGregImask,  0xFFFFFFEEu); // Unmask TX/RX done
     nic_mb();
 
@@ -246,6 +264,7 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop = sungem_rx_pop;
     d.base.rx_repost = sungem_rx_repost;
     d.base.ack_irq = sungem_ack_irq;
+    d.base.set_promisc = sungem_set_promisc;
 
     nic_claim_irq(&d.base, ring, pinfo.irq);
     return probe.done();

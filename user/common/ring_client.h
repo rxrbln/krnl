@@ -337,9 +337,8 @@ inline size_t append_uint(char* out, size_t pos, uint64_t value) {
     // PIDs and most service counters fit in 32 bits. Only use software
     // division while the remaining digits actually need the wider type.
     while (value > UINT32_MAX) {
-        uint32_t rem = 0;
-        value = abi::divmod_u64_u32(value, 10, &rem);
-        tmp[n++] = static_cast<char>('0' + rem);
+        tmp[n++] = static_cast<char>('0' + (value % 10u));
+        value /= 10u;
     }
     uint32_t rest = static_cast<uint32_t>(value);
     do {

@@ -8,6 +8,7 @@ namespace net {
 namespace {
 
 constexpr uint8_t  kReqSetPacketFilter = 0x43u;
+constexpr uint16_t kFilterPromisc = 1u << 0;
 constexpr uint16_t kFilterAllMulticast = 1u << 1, kFilterDirected = 1u << 2, kFilterBroadcast = 1u << 3;
 constexpr uint8_t  kNotifyConnection = 0x00u;
 
@@ -16,6 +17,20 @@ constexpr uint32_t kTxWaitMs = 100; // for room in the queue
 constexpr uint32_t kTxDirect = 2; // with fewer transfers under way a frame is sent at once instead of collected
 
 inline UsbNet* self(NicDev* n) { return reinterpret_cast<UsbNet*>(n); }
+
+bool cdc_filter(UsbNet* d, bool on) {
+    const uint16_t filter = kFilterDirected | kFilterBroadcast | kFilterAllMulticast | (on ? kFilterPromisc : 0u);
+    return usb_net_request(d, 0x21u, kReqSetPacketFilter, filter, d->fn.ctrl_iface) >= 0;
+}
+
+int32_t cdc_promisc(NicDev* n, abi::IoRing&, bool on) {
+    UsbNet* d = self(n);
+    if (d->gone) return abi::kErrReset;
+    if (cdc_filter(d, on)) return abi::kErrOk;
+    // Some functions accept the normal filter but stall unsupported modes.
+    if (on && cdc_filter(d, false)) return abi::kErrNotImpl;
+    return abi::kErrIo;
+}
 
 void rx_fill(UsbNet* d) {
     for (uint32_t i = 0; i < d->rx.bufs; ++i) {
@@ -198,11 +213,11 @@ bool open_data(UsbNet* d) {
 // The preferred kind wins over the order of the configurations.
 bool find_function(UsbNet* d, uint8_t kinds) {
     usr::Vec<uint8_t> cfg;
-    const uint8_t configs = usb::client_device(d->hcd).configs;
+    const usb::UsbDevice& dev = usb::client_device(d->hcd);
     uint8_t value = 0;
-    for (uint8_t i = 0; i < configs; ++i) {
+    for (uint8_t i = 0; i < dev.configs; ++i) {
         usb::UsbNetFunction f{};
-        if (!usb::client_read_config(d->hcd, i, &cfg) || !usb::parse_net(kinds, cfg.data(), static_cast<uint16_t>(cfg.size()), &f)) continue;
+        if (!usb::client_read_config(d->hcd, i, &cfg) || !usb::parse_net(kinds, dev, cfg.data(), static_cast<uint16_t>(cfg.size()), &f)) continue;
         if (d->fn.present && f.kind >= d->fn.kind) continue;
         d->fn = f;
         value = cfg[5];
@@ -218,11 +233,12 @@ bool claim(UsbNet* d) {
 bool start(UsbNet* d) {
     const usb::UsbNetFunction& f = d->fn;
     auto set_alt = [&](uint8_t alt) { return usb_net_request(d, 0x01u, usb::kReqSetInterface, alt, f.data_iface) >= 0; };
-    open_notify(d);
+    if (f.data_iface != f.ctrl_iface) open_notify(d);
     // Alternate setting 0 has no endpoints and resets the function, the other one starts it.
     if (f.data_alt != 0u && !set_alt(0u)) return false;
     if (!d->ops->setup(d) || d->max_frame < kEthMin) return false;
     if (f.data_alt != 0u && !set_alt(f.data_alt)) return false;
+    if (f.data_iface == f.ctrl_iface) open_notify(d);
     if (!open_data(d)) return false;
     rx_fill(d);
     return d->ops->start(d);
@@ -230,9 +246,9 @@ bool start(UsbNet* d) {
 
 } // namespace
 
-int32_t usb_net_request(UsbNet* d, uint8_t type, uint8_t req, uint16_t value, uint8_t iface, void* data, uint16_t len) {
+int32_t usb_net_request(UsbNet* d, uint8_t type, uint8_t req, uint16_t value, uint16_t index, void* data, uint16_t len) {
     const usb::UsbDevice& v = usb::client_device(d->hcd);
-    return d->hcd->control_xfer(d->hcd, v.addr, v.speed, v.ep0_max_pkt, usb::make_setup(type, req, value, iface, len), data, len);
+    return d->hcd->control_xfer(d->hcd, v.addr, v.speed, v.ep0_max_pkt, usb::make_setup(type, req, value, index, len), data, len);
 }
 
 // iMACAddress names a string of twelve hexadecimal digits in UTF-16.
@@ -263,8 +279,8 @@ bool usb_net_cdc_mac(UsbNet* d) {
     return (mac[0] & 1u) == 0u;
 }
 
-bool usb_net_cdc_filter(UsbNet* d) {
-    return usb_net_request(d, 0x21u, kReqSetPacketFilter, kFilterDirected | kFilterBroadcast | kFilterAllMulticast, d->fn.ctrl_iface) >= 0;
+void usb_net_cdc_start_filter(UsbNet* d) {
+    if (cdc_filter(d, false)) d->base.set_promisc = cdc_promisc;
 }
 
 bool usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len) {
@@ -314,8 +330,10 @@ NicDev* probe_usb_net(abi::IoRing& ring, const abi::UsbDevInfo& info, const UsbN
             close(d);
             return nullptr;
         }
-        for (size_t i = 0; i < count; ++i) if (framings[i]->kind == d->fn.kind) d->ops = framings[i];
-        if (claim(d) && start(d)) break;
+        if (claim(d)) {
+            for (size_t i = 0; i < count; ++i) if (framings[i]->kind == d->fn.kind) d->ops = framings[i];
+            if (start(d)) break;
+        }
         kinds &= static_cast<uint8_t>(~usb::net_kind_bit(d->fn.kind));
         close(d);
     }

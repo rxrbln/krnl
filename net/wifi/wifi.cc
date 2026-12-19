@@ -1227,7 +1227,7 @@ struct WifiNic {
 
 uint32_t wifi_now_ms(abi::IoRing& ring) {
     const uint64_t us = usr::clock_us(ring);
-    return us ? static_cast<uint32_t>(abi::divmod_u64_u32(us, 1000u)) : 0u;
+    return us ? static_cast<uint32_t>(us / 1000u) : 0u;
 }
 
 uint32_t wifi_rng(void* ctx) {

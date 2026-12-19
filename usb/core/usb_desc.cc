@@ -7,6 +7,54 @@
 namespace usb {
 namespace {
 
+uint8_t* bulk_endpoint(UsbNetFunction& f, const uint8_t* d) {
+    const bool is_in = (d[2] & 0x80u) != 0u;
+    (is_in ? f.ep_in : f.ep_out) = d[2] & 0x0Fu;
+    (is_in ? f.max_pkt_in : f.max_pkt_out) = abi::rd_le16(d + 4) & 0x7FFu;
+    return is_in ? &f.burst_in : &f.burst_out;
+}
+
+void notify_endpoint(UsbNetFunction& f, const uint8_t* d) {
+    f.ep_notify = d[2] & 0x0Fu;
+    f.max_pkt_notify = abi::rd_le16(d + 4) & 0x7FFu;
+    f.notify_interval = d[6];
+}
+
+bool has_bulk_pair(const UsbNetFunction& f) {
+    return f.ep_in && f.ep_out && f.max_pkt_in && f.max_pkt_out;
+}
+
+// The AX88179's vendor function has both bulk pipes and the link interrupt on one interface.
+bool parse_ax88179(const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+    UsbNetFunction f{};
+    bool in_iface = false;
+    uint8_t* burst = nullptr;
+    auto complete = [&] { return has_bulk_pair(f) && f.ep_notify && f.max_pkt_notify >= 8u; };
+    for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+        const uint8_t* d = cfg + off;
+        if (d[1] == kDescInterface && d[0] >= 9u) {
+            if (complete()) break;
+            f = UsbNetFunction{};
+            in_iface = d[5] == 0xFFu && d[6] == 0xFFu && d[7] == 0u;
+            f.ctrl_iface = f.data_iface = d[2];
+            f.data_alt = d[3];
+        } else if (in_iface && d[1] == kDescEndpoint && d[0] >= 7u) {
+            burst = nullptr;
+            if ((d[3] & 3u) == 2u) burst = bulk_endpoint(f, d);
+            else if ((d[3] & 3u) == 3u && (d[2] & 0x80u)) notify_endpoint(f, d);
+            continue;
+        } else if (burst && d[1] == kDescSsCompanion && d[0] >= 6u) {
+            *burst = d[2];
+        }
+        burst = nullptr;
+    }
+    if (!complete()) return false;
+    f.present = true;
+    f.kind = UsbNetKind::kAx88179;
+    *out = f;
+    return true;
+}
+
 bool is_net_interface(UsbNetKind kind, const uint8_t* d) {
     const uint8_t cls = d[5], sub = d[6], proto = d[7];
     if (kind == UsbNetKind::kNcm) return cls == kClassComm && sub == kSubClassNcm;
@@ -47,9 +95,7 @@ bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFun
         } else if (in_comm && d[1] == kDescCsInterface && n >= 6u && d[2] == kCdcNcm) {
             f.ncm_caps = d[5];
         } else if (in_comm && d[1] == kDescEndpoint && n >= 7u && (d[2] & 0x80u) && (d[3] & 3u) == 3u) {
-            f.ep_notify = d[2] & 0x0Fu;
-            f.max_pkt_notify = abi::rd_le16(d + 4) & 0x7FFu;
-            f.notify_interval = d[6];
+            notify_endpoint(f, d);
         }
         return true;
     });
@@ -69,16 +115,13 @@ bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFun
         } else if (in_data && d[1] == kDescEndpoint && n >= 7u) {
             burst = nullptr;
             if ((d[3] & 3u) != 2u) return true;
-            const bool is_in = (d[2] & 0x80u) != 0u;
-            (is_in ? f.ep_in : f.ep_out) = d[2] & 0x0Fu;
-            (is_in ? f.max_pkt_in : f.max_pkt_out) = abi::rd_le16(d + 4) & 0x7FFu;
-            burst = is_in ? &f.burst_in : &f.burst_out;
+            burst = bulk_endpoint(f, d);
         } else if (burst && d[1] == kDescSsCompanion && n >= 6u) {
             *burst = d[2];
         }
         return true;
     });
-    if (!f.ep_in || !f.ep_out || !f.max_pkt_in || !f.max_pkt_out) return false;
+    if (!has_bulk_pair(f)) return false;
     f.present     = true;
     f.kind        = kind;
     *out = f;
@@ -171,10 +214,13 @@ void parse_functions(const uint8_t* cfg, uint16_t total_len, UsbFunctions* out) 
     }
 }
 
-bool parse_net(uint8_t kinds, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+bool parse_net(uint8_t kinds, const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
     for (uint8_t k = 0; k < static_cast<uint8_t>(UsbNetKind::kCount); ++k) {
         const auto kind = static_cast<UsbNetKind>(k);
-        if ((kinds & net_kind_bit(kind)) && parse_net_kind(kind, cfg, len, out)) return true;
+        if (!(kinds & net_kind_bit(kind))) continue;
+        if (kind == UsbNetKind::kAx88179) {
+            if (dev.vendor == 0x0B95u && dev.product == 0x1790u && parse_ax88179(cfg, len, out)) return true;
+        } else if (parse_net_kind(kind, cfg, len, out)) return true;
     }
     return false;
 }

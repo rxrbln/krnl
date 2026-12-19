@@ -11,6 +11,8 @@
 
 namespace riscv {
 
+uintptr_t phys_ptr(uint64_t pa);
+
 struct Uart { // 16550 compatible
     uintptr_t base;
     uint32_t irq;

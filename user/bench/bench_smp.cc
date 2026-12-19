@@ -84,12 +84,12 @@ bool run_cpu_scaling(uint32_t ncpus) {
         if (r == 0) base_us = dt_us;
 
         // Aggregate throughput speedup relative to 1 worker: (w * base_us) / dt_us.
-        const uint64_t sp_x100 = (dt_us > 0) ? bench::div_u64(base_us * 100ULL * w, dt_us) : 100ULL;
-        const uint64_t sp_int = bench::div_u64(sp_x100, 100ULL);
-        const uint32_t sp_dec = static_cast<uint32_t>(sp_x100 - sp_int * 100ULL);
+        const uint64_t sp_x100 = (dt_us > 0) ? ((base_us * 100ULL * w) / dt_us) : 100ULL;
+        const uint64_t sp_int = sp_x100 / 100ULL;
+        const uint32_t sp_dec = static_cast<uint32_t>(sp_x100 % 100ULL);
         printf("[bench_smp] cpu_scale: workers=%u wall_ms=%llu us=%llu speedup=%llu.%02ux\n",
                w,
-               static_cast<unsigned long long>(bench::div_u64(dt_us, 1000ULL)),
+               static_cast<unsigned long long>(dt_us / 1000ULL),
                static_cast<unsigned long long>(dt_us),
                static_cast<unsigned long long>(sp_int), sp_dec);
     }
@@ -146,7 +146,7 @@ bool run_lock_contention(uint32_t ncpus) {
         const uint64_t total_ops = static_cast<uint64_t>(w) * kItersPerWorker * 3ULL;
         printf("[bench_smp] lock_contention: workers=%u wall_ms=%llu ops/s=%llu lspin=%llu sw=%llu sys=%llu\n",
                w,
-               static_cast<unsigned long long>(bench::div_u64(dt_us, 1000ULL)),
+               static_cast<unsigned long long>(dt_us / 1000ULL),
                static_cast<unsigned long long>(bench::rate_per_sec(total_ops, dt_us)),
                static_cast<unsigned long long>(pd.lspin),
                static_cast<unsigned long long>(pd.sw),

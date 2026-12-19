@@ -41,7 +41,7 @@ bool evo_raster(const ModeTiming& m, EvoRaster& r) {
     r.v_blanke = m.vtotal - m.vsync_start - 1u;
     r.v_blanks = r.v_blanke + m.vdisplay;
     r.blankus = static_cast<uint32_t>(
-        abi::divmod_u64_u32(static_cast<uint64_t>(r.v_active - m.vdisplay - 2u) * r.h_active * 1000u, m.clock));
+        (static_cast<uint64_t>(r.v_active - m.vdisplay - 2u) * r.h_active * 1000u) / m.clock);
     r.v_blank2e = 0;
     r.v_blank2s = 1;
     return true;

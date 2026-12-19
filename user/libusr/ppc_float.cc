@@ -44,3 +44,15 @@ extern "C" int64_t __fixdfdi(double value) {
 extern "C" int64_t __fixsfdi(float value) {
     return __fixdfdi(value);
 }
+
+extern "C" uint64_t __fixunsdfdi(double value) {
+    if (__builtin_isnan(value) || value <= 0.0) return 0;
+    if (value >= 0x1p64) return UINT64_MAX;
+    const uint32_t hi = static_cast<uint32_t>(value * 0x1p-32);
+    const uint32_t lo = static_cast<uint32_t>(value - static_cast<double>(hi) * 0x1p32);
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+extern "C" uint64_t __fixunssfdi(float value) {
+    return __fixunsdfdi(value);
+}

@@ -65,7 +65,7 @@ bool ncm_setup(UsbNet* d) {
 }
 
 bool ncm_start(UsbNet* d) {
-    if (d->fn.ncm_caps & kCapPacketFilter) (void)usb_net_cdc_filter(d);
+    if (d->fn.ncm_caps & kCapPacketFilter) usb_net_cdc_start_filter(d);
     return true;
 }
 

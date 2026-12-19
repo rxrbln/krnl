@@ -83,9 +83,12 @@ struct Window {
     uint32_t w = 320, h = 240;
     int32_t  saved_x = 24, saved_y = 36;
     uint32_t saved_w = 320, saved_h = 240;
+    bool     saved_borderless = false;
     uint32_t bo[2]{0u, 0u};   // imported GEM handles (double-buffered)
     uint32_t bo_w[2]{0u, 0u};
     uint32_t bo_h[2]{0u, 0u};
+    uint32_t bo_pitch[2]{0u, 0u};
+    bool     bo_vram[2]{false, false};
     uint32_t active_slot = 0u;
     bool     has_buf = false;
     char     title[32]{};
@@ -149,6 +152,7 @@ struct Window {
 struct Compositor {
     abi::IoRing* ring = nullptr;
     usr::Drm2d*  drm = nullptr;
+    usr::SharedPage* io_page = nullptr;
     bool         drm_ready = false;
     uint32_t     width = 640, height = 480;
     uint32_t     tier = 1u;
@@ -158,6 +162,9 @@ struct Compositor {
     uint32_t     next_win_id = 1u;
     uint32_t     next_session_fid = kNodeSessionBase;
     uint32_t     frames = 0u;
+    uint32_t     direct_flips = 0u;
+    bool         direct_active = false;
+    uint32_t     direct_scan_bo = 0u;
     int32_t      focused_id = 0;
     bool         hw_cursor = false;
     int32_t      fb_ctl_fd = -1;
@@ -211,13 +218,13 @@ struct Compositor {
     }
 
     void init_input() {
-        if (!ring) return;
+        if (!ring || !io_page) return;
         if (fb_ctl_fd < 0) {
             fb_ctl_fd = usr::p9_open(*ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
             if (fb_ctl_fd >= 0) {
-                char ctl[512]{};
-                const int32_t n = usr::p9_read(*ring, fb_ctl_fd, ctl, sizeof(ctl) - 1u);
-                if (n > 0) {
+                const int32_t n = io_page->read(fb_ctl_fd, 0, true, 512u);
+                const char* ctl = io_page->data();
+                if (n > 0 && ctl) {
                     for (int32_t i = 0; i + 11 <= n; ++i) {
                         if (starts_with(ctl + i, static_cast<size_t>(n - i), "hw_cursor=1")) {
                             hw_cursor = true;
@@ -304,13 +311,24 @@ struct Compositor {
         set_focus((z_count > 0) ? static_cast<int32_t>(wins[z_order[0]].id) : 0);
     }
 
+    void leave_direct_scanout_if_using(uint32_t bo_handle) {
+        if (!direct_active || direct_scan_bo == 0u || (bo_handle != 0u && direct_scan_bo != bo_handle)) return;
+        if (drm_ready && drm && double_buf) {
+            (void)drm->page_flip(scan_bo[back_idx ^ 1u]);
+        }
+        direct_active = false;
+        direct_scan_bo = 0u;
+    }
+
     void release_win_bos(Window& w) {
         if (!drm_ready || !drm) return;
         for (uint32_t s = 0; s < 2u; ++s) {
             if (w.bo[s]) {
+                leave_direct_scanout_if_using(w.bo[s]);
                 drm->destroy(w.bo[s]);
                 w.bo[s] = 0u;
-                w.bo_w[s] = w.bo_h[s] = 0u;
+                w.bo_w[s] = w.bo_h[s] = w.bo_pitch[s] = 0u;
+                w.bo_vram[s] = false;
             }
         }
         w.has_buf = false;
@@ -358,9 +376,17 @@ struct Compositor {
         win.session_fid = session_fid;
         win.owner_pid = pid;
         win.flags = flags;
-        win.w = (w >= 32u && w <= width) ? w : 320u;
-        win.h = (h >= 32u && h <= height) ? h : 240u;
-        choose_placement(win.w, win.h, &win.x, &win.y);
+        if (flags & abi::kWmFlagFullscreen) {
+            win.flags |= abi::kWmFlagBorderless;
+            win.w = width;
+            win.h = height;
+            win.x = 0;
+            win.y = 0;
+        } else {
+            win.w = (w >= 32u && w <= width) ? w : 320u;
+            win.h = (h >= 32u && h <= height) ? h : 240u;
+            choose_placement(win.w, win.h, &win.x, &win.y);
+        }
         if (title) {
             for (size_t i = 0; i < sizeof(win.title) - 1u && title[i]; ++i) win.title[i] = title[i];
         }
@@ -479,9 +505,9 @@ struct Compositor {
         return -1;
     }
 
-    void clamp_size(uint32_t& rw, uint32_t& rh) const {
-        const uint32_t max_w = (width > 2u * kBorder) ? (width - 2u * kBorder) : width;
-        const uint32_t max_h = (height > kTitleH + kBorder) ? (height - kTitleH - kBorder) : height;
+    void clamp_size(uint32_t& rw, uint32_t& rh, bool borderless = false) const {
+        const uint32_t max_w = borderless ? width : ((width > 2u * kBorder) ? (width - 2u * kBorder) : width);
+        const uint32_t max_h = borderless ? height : ((height > kTitleH + kBorder) ? (height - kTitleH - kBorder) : height);
         if (rw < kMinWinW) rw = kMinWinW;
         if (rh < kMinWinH) rh = kMinWinH;
         if (rw > max_w) rw = max_w;
@@ -490,7 +516,7 @@ struct Compositor {
 
     void resize_window_idx(uint32_t idx, uint32_t new_w, uint32_t new_h) {
         Window& w = wins[idx];
-        clamp_size(new_w, new_h);
+        clamp_size(new_w, new_h, (w.flags & abi::kWmFlagBorderless) != 0u);
         if (w.w == new_w && w.h == new_h) return;
         w.w = new_w;
         w.h = new_h;
@@ -498,8 +524,42 @@ struct Compositor {
                                   static_cast<int32_t>(w.w), static_cast<int32_t>(w.h), 0, 0});
     }
 
+    void set_fullscreen(uint32_t idx, bool enable) {
+        Window& w = wins[idx];
+        const bool is_fs = (w.flags & abi::kWmFlagFullscreen) != 0u;
+        if (enable == is_fs) return;
+        if (enable) {
+            if ((w.flags & abi::kWmFlagMaximized) == 0u) {
+                w.saved_x = w.x;
+                w.saved_y = w.y;
+                w.saved_w = w.w;
+                w.saved_h = w.h;
+            }
+            w.saved_borderless = (w.flags & abi::kWmFlagBorderless) != 0u;
+            w.flags &= ~abi::kWmFlagMaximized;
+            w.flags |= abi::kWmFlagFullscreen | abi::kWmFlagBorderless;
+            w.x = 0;
+            w.y = 0;
+            resize_window_idx(idx, width, height);
+        } else {
+            w.flags &= ~abi::kWmFlagFullscreen;
+            if (!w.saved_borderless) w.flags &= ~abi::kWmFlagBorderless;
+            w.x = w.saved_x;
+            w.y = w.saved_y;
+            resize_window_idx(idx, w.saved_w, w.saved_h);
+        }
+    }
+
+    void toggle_fullscreen(uint32_t idx) {
+        set_fullscreen(idx, (wins[idx].flags & abi::kWmFlagFullscreen) == 0u);
+    }
+
     void toggle_maximize(uint32_t idx) {
         Window& w = wins[idx];
+        if (w.flags & abi::kWmFlagFullscreen) {
+            set_fullscreen(idx, false);
+            return;
+        }
         if (w.flags & abi::kWmFlagMaximized) {
             w.flags &= ~abi::kWmFlagMaximized;
             w.x = w.saved_x;
@@ -522,6 +582,36 @@ struct Compositor {
 
     void composite() {
         if (!drm_ready || !drm) return;
+
+        // Zero-copy fullscreen direct scanout fast path:
+        // When the topmost window is fullscreen, opaque, matches the display scanout geometry
+        // and pitch in VRAM, and the hardware cursor is active, flip directly to the client's BO.
+        if (double_buf && hw_cursor && z_count > 0) {
+            const Window& top = wins[z_order[0]];
+            const uint32_t src_bo = top.has_buf ? top.bo[top.active_slot] : 0u;
+            const uint32_t bw = top.has_buf ? top.bo_w[top.active_slot] : 0u;
+            const uint32_t bh = top.has_buf ? top.bo_h[top.active_slot] : 0u;
+            const uint32_t bp = top.has_buf ? top.bo_pitch[top.active_slot] : 0u;
+            const bool b_vram = top.has_buf && top.bo_vram[top.active_slot];
+            const bool pitch_ok = (drm->pitch == 0u) ? (bp == width * 4u) : (bp == drm->pitch);
+            if ((top.flags & abi::kWmFlagFullscreen) != 0u &&
+                (top.flags & abi::kWmFlagOpaque) != 0u &&
+                top.x == 0 && top.y == 0 &&
+                top.w == width && top.h == height &&
+                src_bo != 0u && bw == width && bh >= height &&
+                b_vram && pitch_ok) {
+                if (drm->page_flip(src_bo) == 0) {
+                    direct_active = true;
+                    direct_scan_bo = src_bo;
+                    ++direct_flips;
+                    ++frames;
+                    return;
+                }
+            }
+        }
+        direct_active = false;
+        direct_scan_bo = 0u;
+
         const uint32_t dst_bo = double_buf ? scan_bo[back_idx] : abi::kDrmHandleScanout;
         const wm::Rect screen{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
 
@@ -632,10 +722,11 @@ struct Compositor {
         bool need_composite = false;
         bool cursor_moved = false;
 
-        if (mouse_fd >= 0) {
+        if (mouse_fd >= 0 && io_page) {
             abi::InputEvent evs[16]{};
-            const int32_t n = usr::p9_read(*ring, mouse_fd, reinterpret_cast<char*>(evs), sizeof(evs));
-            const size_t count = (n > 0) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
+            const int32_t n = io_page->read(mouse_fd, 0, true, sizeof(evs));
+            const size_t count = (n > 0 && io_page->data()) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
+            if (count > 0u) __builtin_memcpy(evs, io_page->data(), count * sizeof(abi::InputEvent));
             for (size_t i = 0; i < count; ++i) {
                 const auto& ev = evs[i];
                 const auto t = static_cast<abi::InputEvType>(ev.type);
@@ -758,10 +849,11 @@ struct Compositor {
             }
         }
 
-        if (kbd_fd >= 0) {
+        if (kbd_fd >= 0 && io_page) {
             abi::InputEvent evs[16]{};
-            const int32_t n = usr::p9_read(*ring, kbd_fd, reinterpret_cast<char*>(evs), sizeof(evs));
-            const size_t count = (n > 0) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
+            const int32_t n = io_page->read(kbd_fd, 0, true, sizeof(evs));
+            const size_t count = (n > 0 && io_page->data()) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
+            if (count > 0u) __builtin_memcpy(evs, io_page->data(), count * sizeof(abi::InputEvent));
             for (size_t i = 0; i < count; ++i) {
                 const auto& ev = evs[i];
                 if (static_cast<abi::InputEvType>(ev.type) != abi::InputEvType::kKey) continue;
@@ -774,6 +866,14 @@ struct Compositor {
                     const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
                     if (idx >= 0) {
                         toggle_maximize(static_cast<uint32_t>(idx));
+                        need_composite = true;
+                    }
+                    continue;
+                }
+                if (ev.value == 1 && ev.code == 87 && focused_id > 0) { // F11 toggles fullscreen direct scanout
+                    const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
+                    if (idx >= 0) {
+                        toggle_fullscreen(static_cast<uint32_t>(idx));
                         need_composite = true;
                     }
                     continue;
@@ -829,10 +929,15 @@ struct Compositor {
             (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
             if (h == 0u) return dr.status ? dr.status : -92;
             Window& w = wins[idx];
-            if (w.bo[req.slot] && w.bo[req.slot] != h) drm->destroy(w.bo[req.slot]);
+            if (w.bo[req.slot] && w.bo[req.slot] != h) {
+                leave_direct_scanout_if_using(w.bo[req.slot]);
+                drm->destroy(w.bo[req.slot]);
+            }
             w.bo[req.slot] = h;
             w.bo_w[req.slot] = dr.width ? dr.width : req.width;
             w.bo_h[req.slot] = dr.height ? dr.height : req.height;
+            w.bo_pitch[req.slot] = dr.pitch;
+            w.bo_vram[req.slot] = (dr.shm_id == 0u);
             return 0;
         }
         if (op == abi::WmOp::kCommit) {
@@ -869,6 +974,14 @@ struct Compositor {
             composite();
             return 0;
         }
+        if (op == abi::WmOp::kSetFullscreen) {
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            if (req.flags == 2u) toggle_fullscreen(static_cast<uint32_t>(idx));
+            else set_fullscreen(static_cast<uint32_t>(idx), req.flags != 0u);
+            composite();
+            return 0;
+        }
         return abi::kErrInval;
     }
 
@@ -883,10 +996,14 @@ struct Compositor {
         p = usr::append_uint(out, p, height);
         p = usr::append_str(out, p, " dbuf=");
         p = usr::append_uint(out, p, double_buf ? 1u : 0u);
+        p = usr::append_str(out, p, " hwcur=");
+        p = usr::append_uint(out, p, hw_cursor ? 1u : 0u);
         p = usr::append_str(out, p, " wins=");
         p = usr::append_uint(out, p, static_cast<uint32_t>(z_count));
         p = usr::append_str(out, p, " frames=");
         p = usr::append_uint(out, p, frames);
+        p = usr::append_str(out, p, " direct=");
+        p = usr::append_uint(out, p, direct_flips);
         out[p++] = '\n';
         for (size_t zi = 0; zi < z_count; ++zi) {
             const Window& w = wins[z_order[zi]];
@@ -921,16 +1038,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
 
     usr::Drm2d drm(ring);
+    usr::SharedPage page(ring);
     Compositor wm{};
     wm.ring = &ring;
     wm.drm = &drm;
+    wm.io_page = &page;
     wm.init_gpu();
     wm.load_font();
     wm.init_input();
     wm.composite();
 
     // Load cursor asset if available
-    usr::SharedPage page(ring);
     const int32_t cfd = usr::p9_open(ring, "/boot/cursor.cur", abi::kOpenRead);
     if (cfd >= 0) {
         (void)read_file(page, cfd, wm.cursor_file);
@@ -1049,6 +1167,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (idx >= 0) {
                         wm.raise_idx(static_cast<uint32_t>(idx));
                         wm.toggle_maximize(static_cast<uint32_t>(idx));
+                        wm.composite();
+                        reply_code = static_cast<int32_t>(n);
+                    } else {
+                        reply_code = abi::kErrNoEnt;
+                    }
+                } else if (src && starts_with(src, n, "full ")) {
+                    size_t pos = 5u;
+                    const uint32_t id = parse_dec(src, n, &pos);
+                    const int idx = wm.find_win_idx(id);
+                    if (idx >= 0) {
+                        wm.raise_idx(static_cast<uint32_t>(idx));
+                        wm.toggle_fullscreen(static_cast<uint32_t>(idx));
                         wm.composite();
                         reply_code = static_cast<int32_t>(n);
                     } else {

@@ -234,7 +234,7 @@ extern "C" int main(int argc, char** argv) {
     const int64_t free_delta = static_cast<int64_t>(m1.free_pages) - static_cast<int64_t>(m0.free_pages);
 
     printf("[bench_stress] summary: ms=%llu sys=%llu sw=%llu ipc=%llu cow=%llu dem=%llu lspin=%llu free_delta=%lld\n",
-           static_cast<unsigned long long>(bench::div_u64(dt_us, 1000ULL)),
+           static_cast<unsigned long long>(dt_us / 1000ULL),
            static_cast<unsigned long long>(pd.sys),
            static_cast<unsigned long long>(pd.sw),
            static_cast<unsigned long long>(pd.ipc),

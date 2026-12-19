@@ -35,7 +35,8 @@ FbDev* probe_boot_fb(abi::IoRing& ring) {
     g_boot_fb.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.fb_va));
     g_boot_fb.fb_bytes = info.mapped_bytes;
     g_boot_fb.fb_dma = info.fb_dma;
-    if (info.scanout_dma) de2::attach(ring, g_boot_fb, info.scanout_dma, info.scanout_span);
+    if (info.scanout_dma) de2::attach(ring, g_boot_fb, info.scanout_dma, info.scanout_span,
+                                      info.scanout_count ? info.scanout_count : 2);
     return &g_boot_fb;
 }
 

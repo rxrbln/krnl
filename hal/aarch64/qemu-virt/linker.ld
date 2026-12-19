@@ -1,30 +1,41 @@
-/* AArch64 QEMU virt kernel linker script */
+/* AArch64 QEMU virt higher-half kernel linker script (TTBR1 0xFFFF000040200000) */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 OUTPUT_ARCH(aarch64)
 ENTRY(_start)
 
+KERNEL_VMA = 0xFFFF000000000000;
+
 SECTIONS
 {
-    /* Supervisor kernel + HAL + embedded boot modules from 0x40200000; RAM above _kernel_end is usable */
+    /* Low physical bootstrap at 0x40200000 (MMU off): _start, hal_secondary_start, boot_l0/boot_l1 */
     . = 0x40200000;
+    _kernel_phys_start = .;
+
+    .boot : ALIGN(4096) {
+        *(.text.boot)
+        . = ALIGN(4096);
+        *(.data.boot)
+    }
+
+    /* Higher-half kernel + HAL + embedded boot modules at TTBR1 (0xFFFF000000000000 + phys) */
+    . = ALIGN(4096) + KERNEL_VMA;
     _kernel_start = .;
 
-    .text : ALIGN(4096) {
-        *(.text.boot)
+    .text : AT(ADDR(.text) - KERNEL_VMA) ALIGN(4096) {
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(4096) {
+    .rodata : AT(ADDR(.rodata) - KERNEL_VMA) ALIGN(4096) {
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(4096) {
+    .data : AT(ADDR(.data) - KERNEL_VMA) ALIGN(4096) {
         *(.data .data.*)
     }
 
-    .bss : ALIGN(4096) {
+    .bss : AT(ADDR(.bss) - KERNEL_VMA) ALIGN(4096) {
         _bss_start = .;
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
@@ -43,8 +54,8 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    _kernel_size = _kernel_end - _kernel_start;
-    ASSERT(_kernel_end <= 0x48000000, "Kernel image exceeds the 128 MiB boot mapping")
+    _kernel_size = (_kernel_end - KERNEL_VMA) - _kernel_phys_start;
+    ASSERT((_kernel_end - KERNEL_VMA) <= 0x48000000, "Kernel image exceeds the 128 MiB boot mapping")
 
     /DISCARD/ : {
         *(.eh_frame)

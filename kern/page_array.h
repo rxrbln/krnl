@@ -6,6 +6,7 @@
 
 #include "hal/hal.h"
 #include "pmm.h"
+#include "vec.h"
 
 namespace kern {
 
@@ -124,12 +125,7 @@ public:
 
 private:
     static PageEntry* phys_to_ptr(hal::PhysAddr pa) {
-#ifdef __mips__
-        constexpr uintptr_t kDirectBase = 0xFFFFFFFF80000000ULL;
-#else
-        constexpr uintptr_t kDirectBase = 0;
-#endif
-        return reinterpret_cast<PageEntry*>(kDirectBase + static_cast<uintptr_t>(pa));
+        return reinterpret_cast<PageEntry*>(PageHeap::direct_base + static_cast<uintptr_t>(pa));
     }
 
     PageEntry* data_;

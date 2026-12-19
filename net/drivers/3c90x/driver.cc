@@ -150,10 +150,11 @@ void delay_us(uintptr_t mmio, uint32_t us) {
     for (uint32_t i = 0; i < us * 9u; ++i) (void)r16(mmio, kRegCmdStatus);
 }
 
-void wait_cmd(uintptr_t mmio) {
+bool wait_cmd(uintptr_t mmio) {
     for (uint32_t i = 0; i < 2000000u; ++i) {
-        if ((r16(mmio, kRegCmdStatus) & kIntCmdInProg) == 0u) break;
+        if ((r16(mmio, kRegCmdStatus) & kIntCmdInProg) == 0u) return true;
     }
+    return false;
 }
 
 void issue_cmd(uintptr_t mmio, uint16_t cmd) {
@@ -242,6 +243,14 @@ void tx_recover(const Nic3c90x& d) {
         issue_cmd(d.mmio, kCmdDnUnstall);
     }
     if ((seen & (kTxJabber | kTxUnderrun | kTxMaxCollisions | kTxStatusOverflow)) != 0u) issue_cmd(d.mmio, kCmdTxEnable);
+}
+
+int32_t nic3c90x_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    constexpr uint16_t kRxProm = 1u << 3;
+    const uintptr_t mmio = reinterpret_cast<Nic3c90x*>(self)->mmio;
+    if (r16(mmio, kRegCmdStatus) & kIntCmdInProg) return abi::kErrBusy;
+    w16(mmio, kRegCmdStatus, kCmdSetRxFilter | kRxFilterInit | (on ? kRxProm : 0u));
+    return wait_cmd(mmio) ? abi::kErrOk : abi::kErrTimedOut;
 }
 
 void nic3c90x_ack_irq(NicDev* self) {
@@ -442,6 +451,7 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop = nic3c90x_rx_pop;
     d.base.rx_repost = nic3c90x_rx_repost;
     d.base.ack_irq = nic3c90x_ack_irq;
+    d.base.set_promisc = nic3c90x_set_promisc;
     d.base.link_up = nic3c90x_link_up;
 
     nic_claim_irq(&d.base, ring, pinfo.irq);

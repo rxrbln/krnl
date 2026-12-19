@@ -162,7 +162,12 @@ _start:
 
 .Lreal_mode:
     /* If already at link address (delta == 0), skip self-relocation */
-    cmplwi  %r28, 0
+    /* Check if runtime physical address already equals physical target (_start - 0xC0000000) */
+    lis     %r6, _start@ha
+    addi    %r6, %r6, _start@l
+    add     %r8, %r6, %r28          /* r8 = runtime physical _start */
+    rlwinm  %r6, %r6, 0, 2, 31      /* r6 = target physical _start (0x01000000) */
+    cmplw   %r8, %r6
     beq     .Lrelocated
 
     /* Copy tiny overlap-safe relocation trampoline to physical 0x4000 and jump to it */
@@ -188,14 +193,18 @@ _start:
     sync
     isync
 
-    /* Set up trampoline args: r6 = dst (_start), r7 = _bss_start, r8 = src (_start + delta), r9 = .Lrelocated */
+    /* Set up trampoline args: r6 = dst phys (_start - 0xC0000000), r7 = _bss_start phys,
+     * r8 = src phys (_start + delta), r9 = .Lrelocated phys */
     lis     %r6, _start@ha
     addi    %r6, %r6, _start@l
+    add     %r8, %r6, %r28
+    rlwinm  %r6, %r6, 0, 2, 31
     lis     %r7, _bss_start@ha
     addi    %r7, %r7, _bss_start@l
-    add     %r8, %r6, %r28
+    rlwinm  %r7, %r7, 0, 2, 31
     lis     %r9, .Lrelocated@ha
     addi    %r9, %r9, .Lrelocated@l
+    rlwinm  %r9, %r9, 0, 2, 31
     li      %r10, 0x4000
     mtctr   %r10
     bctr
@@ -243,7 +252,34 @@ _start:
 .Ltramp_end:
 
 .Lrelocated:
-    /* Set up kernel boot stack */
+    /* Running in real mode at physical 0x0100xxxx: map [0xC0000000, 0xC8000000) -> [0, 128 MiB) via IBAT0/DBAT0 */
+    li      %r0, 0
+    mtibatu 0, %r0; mtibatl 0, %r0
+    mtibatu 1, %r0; mtibatl 1, %r0
+    mtibatu 2, %r0; mtibatl 2, %r0
+    mtibatu 3, %r0; mtibatl 3, %r0
+    mtdbatu 0, %r0; mtdbatl 0, %r0
+    mtdbatu 1, %r0; mtdbatl 1, %r0
+    mtdbatu 2, %r0; mtdbatl 2, %r0
+    mtdbatu 3, %r0; mtdbatl 3, %r0
+    lis     %r6, 0xC000
+    ori     %r6, %r6, 0x0FFE        /* BEPI=0xC0000000, BL=128M, Vs=1, Vp=0 */
+    li      %r7, 0x0002             /* BRPN=0, WIMG=0, PP=2 (RW) */
+    mtibatl 0, %r7; mtibatu 0, %r6
+    mtdbatl 0, %r7; mtdbatu 0, %r6
+    isync
+
+    /* Transition via RFI into higher-half .Lhi_start with MSR_IR | MSR_DR enabled */
+    mfmsr   %r6
+    ori     %r6, %r6, 0x0030        /* IR (0x20) | DR (0x10) */
+    mtsrr1  %r6
+    lis     %r6, .Lhi_start@ha
+    addi    %r6, %r6, .Lhi_start@l
+    mtsrr0  %r6
+    rfi
+
+.Lhi_start:
+    /* Set up higher-half kernel boot stack */
     lis     %r1, _stack_top@ha
     addi    %r1, %r1, _stack_top@l
     li      %r0, 0

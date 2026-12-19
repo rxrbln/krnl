@@ -7,6 +7,10 @@
 #include "gpu-srv/test/fixed_test.cc"
 #undef main
 #include "drivers/intel-i915/driver.cc"
+#include "drivers/intel-i915/i915_display.cc"
+#include "drivers/intel-i915/i915_2d.cc"
+#include "drivers/intel-i915/i915_3d.cc"
+namespace fb { using namespace i915; }
 #include "drivers/intel-i915/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
 

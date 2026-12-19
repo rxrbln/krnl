@@ -140,10 +140,33 @@ cat /dev/fb0/ctl
 The reference check reads pixels explicitly. It should pass all three poses.
 For each 600-frame animation on the Pine's 1920×1080 display, expect
 `gp_vs` and `pipe_hw` to increase by 5400, `geo_uploads` by nine and
-`geo_hits` by 5391. The windowed run uses 600 `raster_copies`. With DE2
-enabled the fullscreen run adds 600 `direct_frames` and no copies. Each
-flip waits for the display to latch its new address before reusing the
-old buffer, even when the application does not request vsync. Without DE2
+`geo_hits` by 5391. The windowed run uses 600 `raster_copies`. With DE2,
+libGL keeps smaller windows in private buffers even when their backing
+store has the screen’s pitch and height. Mali copies the retained tiles
+into the window rectangle. The fullscreen run adds 600 `direct_frames`
+and no copies.
+
+On the first fullscreen swap without vsync, libGL requests two more
+frames from the shared DMA pool. At 1080p the two frames use 16,320 KiB.
+They stay with the context across swap interval changes and return to
+the pool when their last references close and the display is done with
+them. A vsync-only context never requests them. Check `scanout_extra`
+in `/dev/fb0/ctl` for the current number of extra frames. If contiguous
+DMA memory is tight, one extra frame allows fenced flips and none leaves
+synchronous double buffering.
+
+With both extra frames, fullscreen swaps without vsync use mailbox
+presentation. DE2 can be
+displaying one frame and latching a second while a completed third frame
+waits in software and Mali draws a fourth. A newer completed frame can
+replace only the one waiting in software. The mixer must acknowledge its
+pending address before the previous display buffer is reused. Explicit
+vsync swaps and display reads drain both slots.
+
+Compare `buffered` and `dropped` in `/dev/fb0/ctl` before and after a run.
+The difference between their increases counts the submitted mailbox
+frames that reached the display. The `flips` counter also includes
+restoring the console. Without DE2
 the fullscreen run also uses 600 GPU copies. In both timed runs
 `host_vs`, `pipe_sw`, `color_readbacks` and `depth_readbacks` should stay
 unchanged. Vertex counters count draws and readback counters count DMA

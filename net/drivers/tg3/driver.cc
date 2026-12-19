@@ -36,7 +36,7 @@ constexpr uint32_t kMiCom = 0x44C, kMiBusy = 1u << 29, kMiRead = 2u << 26, kMiWr
 constexpr uint32_t kMiMode = 0x454, kMiMode500KHz = 1u << 15;
 constexpr uint32_t kMacTxMode = 0x45C, kTxFlowCtrl = 1u << 4, kTxMbufLockupFix = 1u << 8;
 constexpr uint32_t kMacTxLengths = 0x464;
-constexpr uint32_t kMacRxMode = 0x468, kRxFlowCtrl = 1u << 2, kRxKeepVlan = 1u << 10;
+constexpr uint32_t kMacRxMode = 0x468, kRxFlowCtrl = 1u << 2, kRxPromisc = 1u << 8, kRxKeepVlan = 1u << 10;
 constexpr uint32_t kMacHash = 0x470, kMacRxRule = 0x480, kMacRxRuleCfg = 0x500, kMacLowWmarkFrames = 0x504;
 
 // Every block has its mode register at the start of its range, with the same enable bit.
@@ -512,7 +512,7 @@ bool start(Tg3& d) {
     for (uint32_t i = 0; i < 8; ++i) if (i < 2 || i > 3) d.wr(kMacRxRule + i * 8u, 0);
     d.tx_mode = kEnable | kTxMbufLockupFix;
     d.wr_wait(kMacTxMode, d.tx_mode, 100);
-    d.rx_mode = kEnable | kRxKeepVlan;
+    d.rx_mode = kEnable | kRxKeepVlan | (d.rx_mode & kRxPromisc);
     d.wr_wait(kMacRxMode, d.rx_mode, 10);
     return true;
 }
@@ -599,6 +599,17 @@ bool tg3_rx_pop(NicDev* self, const volatile uint8_t** frame, uint32_t* len, uin
 }
 
 // The chip raises the next interrupt once its status tag differs from the one written here.
+int32_t tg3_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    Tg3& d = dev(self);
+    if (d.failed) return abi::kErrIo;
+    const uint32_t mode = on ? d.rx_mode | kRxPromisc : d.rx_mode & ~kRxPromisc;
+    d.wr_wait(kMacRxMode, mode, 10);
+    const uint32_t actual = d.rd(kMacRxMode);
+    if (actual == ~0u || ((actual ^ mode) & kRxPromisc)) return abi::kErrIo;
+    d.rx_mode = mode; // link changes and transmitter recovery use this cached mode
+    return abi::kErrOk;
+}
+
 void tg3_ack_irq(NicDev* self) {
     Tg3& d = dev(self);
     d.wr(kMboxInt, abi::le32_to_cpu(d.status()->tag) << 24);
@@ -674,6 +685,7 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop         = tg3_rx_pop;
     d.base.rx_repost      = tg3_rx_repost;
     d.base.ack_irq        = tg3_ack_irq;
+    d.base.set_promisc    = tg3_set_promisc;
     d.base.link_up        = tg3_link_up;
     d.base.stop           = tg3_stop;
     open_irq(d);

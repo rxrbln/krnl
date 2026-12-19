@@ -34,28 +34,18 @@ struct MemSnap {
     uint64_t total_pages = 0;
 };
 
-// Portable 64-bit unsigned division without libgcc __udivdi3 on 32-bit targets.
-inline uint64_t div_u64(uint64_t num, uint64_t den) {
-    if (den == 0) return 0;
-    while (den > 0xFFFFFFFFULL) {
-        num >>= 1;
-        den >>= 1;
-    }
-    return abi::divmod_u64_u32(num, static_cast<uint32_t>(den), nullptr);
-}
-
 inline uint64_t rate_per_sec(uint64_t ops, uint64_t elapsed_us) {
     if (elapsed_us == 0 || ops == 0) return 0;
     // Avoid uint64_t overflow when ops * 1,000,000 would exceed UINT64_MAX.
     if (ops <= 18000000000000ULL) {
-        return div_u64(ops * 1000000ULL, elapsed_us);
+        return (ops * 1000000ULL) / elapsed_us;
     }
-    return div_u64(ops, div_u64(elapsed_us, 1000000ULL) + 1ULL);
+    return ops / ((elapsed_us / 1000000ULL) + 1ULL);
 }
 
 inline uint64_t ns_per_op(uint64_t elapsed_us, uint64_t ops) {
     if (ops == 0) return 0;
-    return div_u64(elapsed_us * 1000ULL, ops);
+    return (elapsed_us * 1000ULL) / ops;
 }
 
 inline bool parse_kv_u64(const char* buf, const char* key, uint64_t& out) {

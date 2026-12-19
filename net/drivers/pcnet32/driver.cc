@@ -189,6 +189,25 @@ struct NicPcnet32 {
     }
 };
 
+int32_t pcnet32_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    auto* d = reinterpret_cast<NicPcnet32*>(self);
+    constexpr uint32_t kCsr5 = 5, kCsr15 = 15, kSuspend = 1u, kProm = 1u << 15;
+    // Suspend around the mode change to preserve both descriptor rings.
+    // Leave CSR5 write-one-to-clear interrupt flags untouched.
+    const uint32_t control = d->read_csr(kCsr5) & ~0x0A90u;
+    d->write_csr(kCsr5, control | kSuspend);
+    int32_t rc = abi::kErrTimedOut;
+    for (unsigned spin = 0; spin < 4096u; ++spin) {
+        if (!(d->read_csr(kCsr5) & kSuspend)) continue;
+        const uint32_t mode = d->read_csr(kCsr15);
+        d->write_csr(kCsr15, on ? mode | kProm : mode & ~kProm);
+        rc = ((d->read_csr(kCsr15) & kProm) != 0) == on ? abi::kErrOk : abi::kErrIo;
+        break;
+    }
+    d->write_csr(kCsr5, control);
+    return rc;
+}
+
 void pcnet32_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t len) {
     auto* d = reinterpret_cast<NicPcnet32*>(self);
     if (!frame || len == 0 || len > 1514u) return;
@@ -406,6 +425,7 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.write_csr(kCsr0, kCsr0Idon | kCsr0Strt | (d.irq_claimed ? kCsr0Iena : 0u));
 
     d.base.name = (pinfo.device == abi::kPciDevAmdPcnetHome) ? "pcnet-home" : "pcnet32";
+    d.base.set_promisc = pcnet32_set_promisc;
     d.base.tx_frame = pcnet32_tx_frame;
     d.base.tx_frame_direct = pcnet32_tx_direct;
     d.base.rx_has_pending = pcnet32_rx_has_pending;

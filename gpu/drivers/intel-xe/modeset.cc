@@ -69,7 +69,7 @@ void compute_wm(const WmParams& p, uint32_t latency, const WmLevel& prev, WmLeve
         return;
     }
     const uint64_t m1_num = static_cast<uint64_t>(latency * p.pixel_rate * p.cpp) << 16;
-    const uint64_t method1 = div64(m1_num + 1000 * kDbufBlockSize - 1, 1000 * kDbufBlockSize) + (1u << 16);
+    const uint64_t method1 = (m1_num + 1000 * kDbufBlockSize - 1) / (1000 * kDbufBlockSize) + (1u << 16);
     const uint32_t lines_lat = (latency * p.pixel_rate + p.htotal * 1000 - 1) / (p.htotal * 1000);
     const uint64_t method2 = static_cast<uint64_t>(lines_lat) * p.pbpl_fx;
     uint64_t sel;
@@ -82,7 +82,7 @@ void compute_wm(const WmParams& p, uint32_t latency, const WmLevel& prev, WmLeve
     uint32_t blocks = static_cast<uint32_t>((sel + 0xffff) >> 16) + 1;
     const uint32_t pbpl = (p.pbpl_fx + 0xffff) >> 16;
     if (blocks < pbpl) blocks = pbpl;
-    uint32_t lines = static_cast<uint32_t>(div64(sel + p.pbpl_fx - 1, p.pbpl_fx));
+    uint32_t lines = static_cast<uint32_t>((sel + p.pbpl_fx - 1) / p.pbpl_fx);
     if (blocks < prev.blocks) blocks = prev.blocks;
     if (lines < prev.lines) lines = prev.lines;
     uint32_t min_ddb = blocks + (blocks + 9) / 10;

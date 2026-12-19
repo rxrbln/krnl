@@ -263,9 +263,8 @@ int clock_gettime(clockid_t clk_id, struct timespec* tp) {
     uint32_t nsec = 0;
     if (!usr::clock_monotonic(krnl_libc::ring(), &sec, &nsec)) {
         const uint64_t up = read_kv_u64_path("/dev/time", "us=");
-        uint32_t rem_us = 0u;
-        sec = abi::divmod_u64_u32(up, 1000000u, &rem_us);
-        nsec = rem_us * 1000u;
+        sec = up / 1000000u;
+        nsec = static_cast<uint32_t>(up % 1000000u) * 1000u;
     }
     if (clk_id != CLOCK_REALTIME) {
         tp->tv_sec = static_cast<time_t>(sec);
@@ -273,9 +272,9 @@ int clock_gettime(clockid_t clk_id, struct timespec* tp) {
         return 0;
     }
     const uint64_t up_us = sec * 1000000ULL + (nsec / 1000u);
-    uint32_t rem_us = 0u;
-    tp->tv_sec = static_cast<time_t>(abi::divmod_u64_u32(real_time_us(up_us), 1000000u, &rem_us));
-    tp->tv_nsec = static_cast<long>(rem_us) * 1000L + static_cast<long>(nsec % 1000u);
+    const uint64_t rt_us = real_time_us(up_us);
+    tp->tv_sec = static_cast<time_t>(rt_us / 1000000u);
+    tp->tv_nsec = static_cast<long>(rt_us % 1000000u) * 1000L + static_cast<long>(nsec % 1000u);
     return 0;
 }
 

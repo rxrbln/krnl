@@ -23,9 +23,9 @@ public:
         while (us < 10000u) us = watch.us() - from;
         const uint32_t count = 0xFFFFFFFFu - lapic.timer_count();
         lapic.timer_masked(0);
-        const uint64_t hz = acpi_detail::div64_u32(static_cast<uint64_t>(count) * 1000000u, us);
+        const uint64_t hz = (static_cast<uint64_t>(count) * 1000000u) / us;
         if (hz == 0 || hz > 0xFFFFFFFFu) return;
-        ratio_ = acpi_detail::div64_u32(hz << kShift, static_cast<uint32_t>(clock_hz));
+        ratio_ = (hz << kShift) / clock_hz;
         hz_ = static_cast<uint32_t>(hz);
         lapic_ = &lapic;
     }

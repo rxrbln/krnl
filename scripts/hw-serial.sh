@@ -85,7 +85,14 @@ while :; do
 done
 sleep 0.2
 kill $p 2>/dev/null; wait $p 2>/dev/null
-[ -n "${HW_HOST:-}" ] && printf 'exit\n' >&3
+if [ -n "${HW_HOST:-}" ]; then
+	# Keep the socket open until rshd finishes the shell and closes its end.
+	# Drain the logout echo separately so it stays out of the command output.
+	if (printf 'exit\n' >&3) 2>/dev/null && [ "$rc" -eq 0 ]; then
+		timeout 2 cat <&3 >/dev/null 2>&1
+	fi
+	exec 3>&-
+fi
 since "${skip:-0}"
 rm -f "$log"
 [ $rc -eq 0 ] || echo "hw-serial: no end pattern within ${w} s" >&2

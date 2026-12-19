@@ -55,8 +55,8 @@ void again(Query* q, uint32_t ms) {
 // --- Ping ---
 
 void append_rtt_ms(Text& out, uint64_t rtt_us) {
-    uint32_t rem = 0;
-    const uint64_t ms = abi::divmod_u64_u32(rtt_us, 1000u, &rem);
+    const uint64_t ms = rtt_us / 1000u;
+    const uint32_t rem = static_cast<uint32_t>(rtt_us % 1000u);
     const uint32_t hund = rem / 10u; // 0..99
     out.str(" time=").num(static_cast<uint32_t>(ms)).str(".");
     if (hund < 10u) out.str("0");

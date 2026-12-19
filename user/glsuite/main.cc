@@ -186,19 +186,27 @@ bool check_present() {
         printf("[glsuite] %s: expected %u, got %u %u %u\n", step, value, pixel[0], pixel[1], pixel[2]);
         return false;
     };
+    // Begin with only the two synchronous buffers. The first mailbox
+    // swap may acquire new storage while this frame is still on screen.
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glSwapBuffers(true);
+    bool ok = visible("initial vsync", 0);
     glClearColor(1, 1, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
+    ok = visible("before first async swap", 0) && ok;
     glSwapBuffers(false);
-    bool ok = visible("first swap", 255);
+    ok = visible("first async swap", 255) && ok;
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     ok = visible("back clear", 255) && ok;
     glSwapBuffers(false);
     ok = visible("second swap", 0) && ok;
-    // Cycle through every buffer several times without a read or finish.
+    // A mailbox may skip intermediate frames. Make the last one unique
+    // so a stale image from two swaps ago cannot pass the readback.
     for (int i = 0; i < 9; ++i) {
         const float v = (i & 1) ? 1.0f : 0.0f;
-        glClearColor(v, v, v, 1);
+        glClearColor(v, i == 8 ? 0.0f : 1.0f, v, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         glSwapBuffers(false);
     }
@@ -231,7 +239,7 @@ bool check_present() {
     if (glHasDepthBuffer()) {
         // Render several frames without finishing. A stale depth clear
         // changes which colour wins at z = 0.5. Five swaps per check
-        // cycles the sampled image across all three buffers.
+        // exercises buffer rotation across consecutive bursts.
         g_W = static_cast<int>(glGetWidth());
         g_H = static_cast<int>(glGetHeight());
         reset_state();

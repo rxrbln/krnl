@@ -480,6 +480,15 @@ void sky2_rx_repost(NicDev* self, uint32_t token) {
     ++d->base.rx_reposted;
 }
 
+int32_t sky2_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    constexpr uint16_t filters = kGmRxcrUcfEna | kGmRxcrMcfEna;
+    const uintptr_t mmio = reinterpret_cast<Sky2Dev*>(self)->mmio;
+    const uint16_t ctrl = gm_r16(mmio, kGmRxCtrl);
+    if (ctrl == 0xffffu) return abi::kErrIo;
+    gm_w16(mmio, kGmRxCtrl, on ? ctrl & ~filters : ctrl | filters);
+    return (gm_r16(mmio, kGmRxCtrl) & filters) == (on ? 0u : filters) ? abi::kErrOk : abi::kErrIo;
+}
+
 void sky2_ack_irq(NicDev* self) {
     auto* d = reinterpret_cast<Sky2Dev*>(self);
     const uint32_t isrc = r32(d->mmio, kRegB0Y2SpIsrc2);
@@ -764,6 +773,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->base.rx_pop = sky2_rx_pop;
     d->base.rx_repost = sky2_rx_repost;
     d->base.ack_irq = sky2_ack_irq;
+    d->base.set_promisc = sky2_set_promisc;
     d->base.link_up = sky2_link_up;
     d->base.stop = sky2_stop;
     (void)nic_claim_irq(&d->base, ring, pinfo.irq);

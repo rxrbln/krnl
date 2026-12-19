@@ -75,7 +75,7 @@ bool ddr3(const uint8_t* s, size_t len, Dimm& d) {
     d.ecc = ((s[8] >> 3) & 0x03) == 1;
     if (s[10] && s[11]) {
         const uint32_t mtb_fs = 1000000u * s[10] / s[11];
-        const auto tck_ps = static_cast<int32_t>(abi::divmod_u64_u32(static_cast<uint64_t>(s[12]) * mtb_fs, 1000u));
+        const auto tck_ps = static_cast<int32_t>((static_cast<uint64_t>(s[12]) * mtb_fs) / 1000u);
         d.mts = mts_from_tck(tck_ps + ftb_ps(static_cast<int8_t>(s[34]), s[9]));
     }
     set_str(d.module, sizeof(d.module), (s[3] & 0x0F) == 0x04 ? "Micro-DIMM" : module_ddr34(s[3]));

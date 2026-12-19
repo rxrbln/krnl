@@ -1,4 +1,4 @@
-// Isolated network driver server: serves one PCI-attached NIC as /dev/etherN/{addr,data}
+// Isolated network driver server: serves one PCI or USB NIC as /dev/etherN/{addr,ctl,data}
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -82,6 +82,51 @@ bool parse_pci_arg(abi::IoRing& ring, uint32_t* bdf_out) {
 
 namespace net {
 
+namespace {
+
+// One control open per NIC. A positive fid makes the kernel notify us on
+// the last close, including when the network server exits without cleanup.
+struct RxControl {
+    bool open = false;
+    bool restore = false; // the device may be receiving other unicast frames
+    uint64_t retry_us = 0;
+
+    int32_t change(NicDev* nic, abi::IoRing& ring, bool on) {
+        if (!on && !restore) return abi::kErrOk;
+        const int32_t rc = nic->set_promisc(nic, ring, on);
+        if (on && rc != abi::kErrNotImpl) restore = true;
+        if (!on && rc == abi::kErrOk) restore = false;
+        return rc;
+    }
+
+    int32_t request(NicDev* nic, abi::IoRing& ring, usr::ShmVaMap& cache, const abi::IpcMsg& m) {
+        const auto op = static_cast<abi::OpCode>(m.op);
+        if (m.client_uid) return abi::kErrPerm;
+        if (op == abi::OpCode::kOpen) {
+            if (!(m.file_offset & abi::kOpenWrite)) return abi::kErrPerm;
+            if (!nic->set_promisc) return abi::kErrNotImpl;
+            if (open || restore) return abi::kErrBusy;
+            open = true;
+            return 1;
+        }
+        if (!open || m.fid != 1) return abi::kErrBadFd;
+        if (op != abi::OpCode::kWrite || m.len < 10 || m.len > 12) return abi::kErrInval;
+        const char* cmd = m.data;
+        if (m.shm_id) {
+            const char* base = cache.map(ring, m.shm_id);
+            if (!base || uint64_t(m.shm_offset) + m.len > cache.entry(m.shm_id)->size) return abi::kErrInval;
+            cmd = base + m.shm_offset;
+        }
+        const size_t len = m.len - (cmd[m.len - 1] == '\n');
+        const bool on = len == 10 && !__builtin_memcmp(cmd, "promisc on", 10);
+        if (!on && !(len == 11 && !__builtin_memcmp(cmd, "promisc off", 11))) return abi::kErrInval;
+        const int32_t rc = change(nic, ring, on);
+        return rc < 0 ? rc : static_cast<int32_t>(m.len);
+    }
+};
+
+} // namespace
+
 // Spawned by devmgr with only kCapServer; hardware MMIO, DMA and IRQ access come from owning the PCI function.
 void run_nic_server(abi::IoRing& ring, NicDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&)) {
     uint32_t bdf = 0;
@@ -121,17 +166,18 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
 
     // Register control/addr endpoint before data endpoint so addr reads are never starved.
     // The lowest N that no other driver serves.
-    int32_t ep_addr = abi::kErrExists, ep_data = abi::kErrInval;
+    int32_t ep_addr = abi::kErrExists, ep_ctl = abi::kErrInval, ep_data = abi::kErrInval;
     for (uint32_t unit = 0; ep_addr == abi::kErrExists; ++unit) {
         char path[32];
         const size_t dir = usr::append_uint(path, usr::append_str(path, 0, "/dev/ether"), unit);
-        auto serve = [&](const char* name) {
+        auto serve = [&](const char* name, uint32_t flags = 0) {
             const size_t len = usr::append_str(path, dir, name);
             return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
-                                                      static_cast<uint32_t>(len), 0, 14));
+                                                      static_cast<uint32_t>(len), flags, 14));
         };
         ep_addr = serve("/addr");
-        if (ep_addr >= 0) ep_data = serve("/data");
+        if (ep_addr >= 0) ep_ctl = serve("/ctl", abi::kServeOpenNotify);
+        if (ep_ctl >= 0) ep_data = serve("/data");
     }
     if (ep_addr < 0 || ep_data < 0) {
         usr::queue_exit(ring, 4);
@@ -142,6 +188,7 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
     char mac_str[24]{};
     const size_t mac_len = format_mac(mac_str, nic->mac);
 
+    RxControl control;
     usr::ShmVaMap shm_cache{};
     abi::IpcMsg msg{};
     uint8_t rx_copy[1536]{};
@@ -151,13 +198,33 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
     uintptr_t reply_addr = 0;
     uint32_t reply_len = 0;
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
-                                                  has_reply, reply_req_id, reply_status,
+        auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                  reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 241);
+        if (!control.open && control.restore) {
+            const uint64_t now = usr::clock_us(ring);
+            if (now >= control.retry_us && control.change(nic, ring, false) < 0)
+                control.retry_us = now + 500000;
+            if (control.restore) {
+                recv.op_flags = abi::kIpcRecvTimeout;
+                recv.aux[1] = 500;
+            }
+        }
+        const int32_t r = usr::ipc_reply_and_recv(ring, recv, has_reply, reply_req_id, reply_status,
                                                   reply_addr, reply_len);
         has_reply = false;
         reply_addr = 0;
         reply_len = 0;
         if (r <= 0) continue;
+
+        // Close notifications are one-way, even when they carry a request ID.
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            if (msg.reserved == static_cast<uint32_t>(ep_ctl) && msg.fid == 1) {
+                control.open = false;
+                if (control.change(nic, ring, false) < 0)
+                    control.retry_us = usr::clock_us(ring) + 500000;
+            }
+            continue;
+        }
 
         if (msg.reserved == static_cast<uint32_t>(ep_addr)) {
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
@@ -168,6 +235,23 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
             } else {
                 reply_status = abi::kErrOk;
             }
+            has_reply = true;
+            reply_req_id = msg.req_id;
+            continue;
+        }
+
+        if (msg.reserved == static_cast<uint32_t>(ep_ctl)) {
+            reply_status = control.request(nic, ring, shm_cache, msg);
+            has_reply = true;
+            reply_req_id = msg.req_id;
+            continue;
+        }
+
+        // Raw reads/writes must not bypass the root-only /net capture policy.
+        if (msg.client_uid &&
+            (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) ||
+             msg.op == static_cast<uint32_t>(abi::OpCode::kWrite))) {
+            reply_status = abi::kErrPerm;
             has_reply = true;
             reply_req_id = msg.req_id;
             continue;

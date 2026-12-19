@@ -66,7 +66,10 @@ hal_trap_common:
     mr %r0, %r1
     beq .Lfrom_super
     mfsprg %r1, 2
+    b .Lhave_sp
 .Lfrom_super:
+    rlwinm %r1, %r1, 0, 2, 31    /* higher-half 0xCxxxxxxx -> physical 0x0xxxxxxx in real mode */
+.Lhave_sp:
     subi %r1, %r1, 160
 
     /* Store r1 (old sp), CR (from ctr), r0 (from SPRG0), r2, r3 (from SPRG3) */
@@ -123,7 +126,7 @@ hal_trap_common:
     stw %r0, 148(%r1)
 
     /* Re-enable IR | DR (supervisor MMU) before calling C++ hal_trap_handler(frame) */
-    mr %r3, %r1
+    oris %r3, %r1, 0xC000        /* physical TrapFrame* -> higher-half 0xCxxxxxxx */
     mfmsr %r4
     ori %r4, %r4, 0x0030         /* IR (0x20) | DR (0x10) */
     mtsrr1 %r4

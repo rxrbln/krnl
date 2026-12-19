@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "adler32.h"
 
 namespace kern::bzimage {
 
@@ -25,21 +26,6 @@ inline uint32_t word(const uint8_t* p) {
 }
 
 // Check accidental corruption of both setup and payload before stopping devices.
-inline uint32_t adler32(const uint8_t* data, uint32_t len) {
-    uint32_t a = 1, b = 0;
-    while (len) {
-        const uint32_t count = len > 4096 ? 4096 : len; // keep the partial sums within uint32_t
-        for (uint32_t i = 0; i < count; ++i) {
-            a += *data++;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-        len -= count;
-    }
-    return (b << 16) | a;
-}
-
 inline bool valid(uint8_t* image, uint32_t len, uint32_t image_end) {
     if (len <= kSetup + 0x1000 || len > (128u << 20)) return false;
     const uint32_t bytes = len - kSetup;

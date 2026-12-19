@@ -58,17 +58,8 @@ uint32_t cmd_without_decode(const hal::HalOps& hal, Bdf f, uint32_t* saved) {
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1u) & ~(a - 1u); }
 
-// Index of the highest set bit (v != 0); open-coded as sparc64 has no libgcc __clzdi2.
-uint32_t top_bit(uint64_t v) {
-    uint32_t n = 0;
-    for (uint32_t s = 32; s != 0; s >>= 1) {
-        if (v >> s) {
-            v >>= s;
-            n += s;
-        }
-    }
-    return n;
-}
+// Index of the highest set bit (v != 0).
+uint32_t top_bit(uint64_t v) { return 63u - static_cast<uint32_t>(__builtin_clzll(v)); }
 
 } // namespace
 

@@ -82,6 +82,7 @@ private:
     usbredirparser* p_ = nullptr;
 
     uint8_t config_ = 0, alt_ = 0;
+    bool promisc_ = false;
     bool intr_on_ = false, filter_ = false, link_ = false, crc_off_ = false;
     uint64_t link_at_ = 0, keepalive_at_ = 0, hold_until_ = 0;
     uint32_t ntb_in_ = 0, rndis_in_ = 0, seq_out_ = 0, seq_in_ = 0, intr_id_ = 0;
@@ -230,7 +231,7 @@ void Device::send_ep_info() {
 
 void Device::reset_function() {
     in_.clear(), frames_.clear(), notes_.clear(), replies_.clear(), ecm_.clear();
-    filter_ = link_ = crc_off_ = rndis_ready_ = keepalive_open_ = false;
+    promisc_ = filter_ = link_ = crc_off_ = rndis_ready_ = keepalive_open_ = false;
     link_at_ = keepalive_at_ = hold_until_ = 0;
     ntb_in_ = opt_["in"];
     seq_out_ = seq_in_ = 0;
@@ -294,6 +295,7 @@ bool Device::control(const usb_redir_control_packet_header& h, const uint8_t* da
     }
     if ((k == Kind::kEcm || k == Kind::kNcm) && h.requesttype == 0x21 && h.request == 0x43) {
         if (k == Kind::kNcm && !(opt_["caps"] & 1)) bad("packet filter request without the capability");
+        promisc_ = h.value & 1u;
         return true;
     }
     if (k == Kind::kNcm) return ncm_control(h.request, h.value, data, len, out);
@@ -335,7 +337,9 @@ void Device::rndis_message(const uint8_t* m, uint32_t len) {
     case 5:
         if (len < 32 || rd32(m + 16) != 4 || rd32(m + 20) + 12 > len) return bad("RNDIS set");
         if (rd32(m + 12) == 0x0001010E) {
-            filter_ = rd32(m + 8 + rd32(m + 20)) != 0;
+            const uint32_t filter = rd32(m + 8 + rd32(m + 20));
+            promisc_ = filter & 0x20u;
+            filter_ = filter != 0;
             link_at_ = now_us() + opt_["linkdelay"] * 1000ull;
         }
         begin(0);
@@ -529,6 +533,12 @@ bool Device::read_net() {
         const uint8_t* h = net_in_.data() + at;
         const size_t len = static_cast<size_t>(h[0]) << 24 | h[1] << 16 | h[2] << 8 | h[3];
         if (net_in_.size() - at - 4 < len) break;
+        // Model the adapter's destination filter independently of net-srv.
+        const bool other = len >= 6 && !(h[4] & 1u) && memcmp(h + 4, kMac, 6);
+        if (other && !promisc_) {
+            at += 4 + len;
+            continue;
+        }
         if (!data_on() || !link_ || frames_.size() >= 1024 || len > 1514) {
             ++dropped_;
         } else {

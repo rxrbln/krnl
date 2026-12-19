@@ -21,6 +21,9 @@
 #include "../../common/x86_lapic.h"
 #include "../../common/x86_msi.h"
 #include "../../common/x86_vtd.h"
+#include "../../common/x86_iommu.h"
+#include "../../common/x86_svm.h"
+#include "../../common/x86_vmx.h"
 #include "../../common/amd_df.h"
 #include "uga.h"
 
@@ -317,7 +320,7 @@ struct [[gnu::packed]] Tss64 {
 
 struct TrapFrame64;
 
-struct alignas(64) Cpu {
+struct alignas(4096) Cpu {
     // Offsets used by trap.S through %gs.
     uint32_t id;               // %gs:0
     uint32_t hw_id;            // %gs:4  APIC id
@@ -337,6 +340,8 @@ struct alignas(64) Cpu {
     Tss64 tss;
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
     alignas(16) uint8_t fault_stack[4096]; // NMI, double fault, machine check
+    alignas(4096) uint8_t svm_hsave[4096];
+    alignas(4096) uint8_t svm_host_vmcb[4096];
 };
 static_assert(__builtin_offsetof(Cpu, id) == 0 && __builtin_offsetof(Cpu, kstack_top) == 8 &&
               __builtin_offsetof(Cpu, user_rsp_scratch) == 16 && __builtin_offsetof(Cpu, self) == 24);
@@ -403,6 +408,7 @@ void load_gdt_and_tss(Cpu& c) {
 alignas(4096) uint64_t g_kern_pml4[512];
 alignas(4096) uint64_t g_kern_pdpt[512];
 alignas(4096) uint64_t g_kern_pd[4][512];
+alignas(4096) uint64_t g_kern_pt0[512]; // 4 KiB leaves for [0..2 MiB) so page 0 stays unmapped (NULL guard)
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
@@ -496,6 +502,12 @@ void init_paging() {
             g_kern_pd[g][i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M | kGlobal;
         }
     }
+    // Split [0..2 MiB) into 4 KiB pages with page 0 unmapped to catch kernel NULL dereferences.
+    g_kern_pt0[0] = 0;
+    for (uint64_t i = 1; i < 512; ++i) {
+        g_kern_pt0[i] = (i << 12) | kPresent | kRw | kGlobal;
+    }
+    g_kern_pd[0][0] = reinterpret_cast<uint64_t>(&g_kern_pt0[0]) | kPresent | kRw;
     // Identity-map [4 GiB, 64 GiB) via 1 GiB global pages for >4 GiB RAM, ACPI, and PCIe64/GOP BARs.
     if (has_1g) {
         for (uint64_t g = 4; g < 64; ++g) {
@@ -521,9 +533,17 @@ void init_paging() {
         }
     }
     if (reinterpret_cast<uint64_t>(g_acpi.dmar) + g_acpi.dmar_len > g_kernel_identity_limit) g_acpi.dmar = nullptr;
+    if (reinterpret_cast<uint64_t>(g_acpi.ivrs) + g_acpi.ivrs_len > g_kernel_identity_limit) g_acpi.ivrs = nullptr;
     if (reinterpret_cast<uint64_t>(g_acpi.madt) + g_acpi.madt_len > g_kernel_identity_limit) g_acpi.madt = nullptr;
     hal::x86::vtd_units(g_acpi.dmar, g_acpi.dmar_len, [](uint64_t base) {
         if (base < 0x100000000ULL) g_kern_pd[base >> 30][(base >> 21) & 511u] |= kPcd;
+    });
+    hal::x86::ivrs_units(g_acpi.ivrs, g_acpi.ivrs_len, [](uint64_t base, uint16_t, uint16_t) {
+        if (base < 0x100000000ULL) {
+            g_kern_pd[base >> 30][(base >> 21) & 511u] |= kPcd;
+        } else if (base < g_kernel_identity_limit) {
+            g_kern_pdpt[base >> 30] |= kPcd;
+        }
     });
     // ECAM: 1 MiB per bus over the MCFG bus range; disable it if it is not fully identity-mapped.
     if (g_pcie_ecam_base != 0) {
@@ -963,7 +983,7 @@ void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t
     uint32_t mode = 0u, ns_mult = 0u, ns_shift = 0u, base_nsec = 0u;
     uint64_t base_sec = 0u;
     if (mult != 0u && freq_hz != 0u) {
-        uint64_t q = abi::divmod_u64_u32(static_cast<uint64_t>(mult) * 1000000000ULL, freq_hz);
+        uint64_t q = (static_cast<uint64_t>(mult) * 1000000000ULL) / freq_hz;
         ns_shift = shift;
         while (q >= (1ULL << 32) && ns_shift > 0u) {
             q >>= 1;
@@ -975,11 +995,11 @@ void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t
         }
         if (q != 0ULL && q < (1ULL << 32)) {
             ns_mult = static_cast<uint32_t>(q);
-            uint32_t rem = 0;
-            base_sec = abi::divmod_u64_u32(ticks, freq_hz, &rem);
-            uint32_t rem_us = 0;
-            const uint64_t bus = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, freq_hz, &rem_us);
-            base_nsec = static_cast<uint32_t>(bus * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, freq_hz));
+            base_sec = ticks / freq_hz;
+            const uint64_t rem = ticks % freq_hz;
+            const uint64_t bus = (rem * 1000000ULL) / freq_hz;
+            const uint64_t rem_us = (rem * 1000000ULL) % freq_hz;
+            base_nsec = static_cast<uint32_t>(bus * 1000ULL + (rem_us * 1000ULL) / freq_hz);
             mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtscp);
         }
     }
@@ -1103,10 +1123,173 @@ uint64_t rtc_read_epoch() {
     return hal::ymd_to_epoch(2000u + year, month, day, hour, min, sec);
 }
 
+alignas(4096) uint8_t  g_iommu_devtab[hal::x86::AmdIommu::kDevTabBytes];
+alignas(4096) uint8_t  g_iommu_cmd[4096];
+alignas(4096) uint8_t  g_iommu_evt[4096];
+alignas(64)   uint64_t g_iommu_comp = 0;
+alignas(4096) uint8_t  g_svm_iopm[12288];
+hal::x86::AmdIommu     g_amd_iommu;
+hal::x86::AmdSvm       g_amd_svm;
+hal::x86::IntelVmx     g_intel_vmx;
+
+bool iommu_status_op(hal::IommuStatus* out) {
+    if (!out) return false;
+    *out = hal::IommuStatus{};
+    if (g_amd_iommu.unit_count > 0) {
+        g_amd_iommu.poll_events();
+        out->kind = "amd-vi";
+        out->units = static_cast<uint32_t>(g_amd_iommu.unit_count);
+        out->active = g_amd_iommu.ready;
+        uint32_t doms = 0;
+        for (size_t i = 0; i < hal::x86::AmdIommu::kMaxDomains; ++i)
+            if (g_amd_iommu.domains[i].used) ++doms;
+        out->domains = doms;
+        out->events = g_amd_iommu.faults;
+        out->last_event_code = 0;
+        out->last_event_bdf = g_amd_iommu.last_fault_bdf;
+        out->last_event_addr = g_amd_iommu.last_fault_addr;
+        return true;
+    }
+    if (g_acpi.dmar != nullptr) {
+        out->kind = "intel-vtd";
+        out->units = 1;
+        out->active = false;
+        return true;
+    }
+    return true;
+}
+
+int32_t iommu_create_domain_op() { return g_amd_iommu.create_domain(); }
+void iommu_destroy_domain_op(int32_t dom_id) { g_amd_iommu.destroy_domain(dom_id); }
+bool iommu_map_page_op(int32_t dom_id, uint64_t iova, hal::PhysAddr pa, bool writable) {
+    return g_amd_iommu.map_page(dom_id, iova, pa, true, writable);
+}
+void iommu_unmap_page_op(int32_t dom_id, uint64_t iova) { g_amd_iommu.unmap_page(dom_id, iova); }
+bool iommu_attach_device_op(int32_t dom_id, uint16_t bdf) { return g_amd_iommu.attach_device(dom_id, bdf); }
+bool iommu_detach_device_op(uint16_t bdf) { g_amd_iommu.detach_device(bdf); return true; }
+
+bool vm_query_op(abi::VmCaps* out) {
+    if (!out) return false;
+    *out = abi::VmCaps{};
+    if (g_amd_svm.available) {
+        out->backend = abi::kVmBackendAmdSvm;
+        out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
+                    abi::kVmCapCpuid | abi::kVmCapMsr;
+        if (g_amd_svm.npt_available) out->caps |= abi::kVmCapNestedPaging;
+        out->revision = g_amd_svm.svm_rev;
+        out->max_vcpus = g_amd_svm.max_asid;
+        out->max_gpa = 1ULL << 48;
+    } else if (g_intel_vmx.available) {
+        out->backend = abi::kVmBackendIntelVtx;
+        // Real mode is native with Unrestricted Guest, or transparently via guest-VM86 on pre-Westmere VT-x.
+        out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
+                    abi::kVmCapCpuid | abi::kVmCapMsr;
+        if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
+        out->revision = g_intel_vmx.vmcs_rev;
+        out->max_vcpus = static_cast<uint32_t>(hal::x86::IntelVmx::kMaxVms);
+        out->max_gpa = 1ULL << 48;
+    }
+    if (g_amd_iommu.ready) out->caps |= abi::kVmCapIommu;
+    out->iommu_units = static_cast<uint32_t>(g_amd_iommu.unit_count);
+    out->iommu_faults = g_amd_iommu.faults;
+    return true;
+}
+
+int32_t vm_create_op() {
+    if (g_amd_svm.available) return g_amd_svm.create_vm();
+    if (g_intel_vmx.available) return g_intel_vmx.create_vm();
+    return -1;
+}
+
+void vm_destroy_op(int32_t vm_id) {
+    if (g_amd_svm.available) {
+        if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::AmdSvm::kMaxVms) {
+            auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
+            if (vm.used && vm.iommu_dom >= 0) {
+                g_amd_iommu.destroy_domain(vm.iommu_dom);
+                vm.iommu_dom = -1;
+            }
+        }
+        g_amd_svm.destroy_vm(vm_id);
+        return;
+    }
+    if (g_intel_vmx.available) {
+        if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::IntelVmx::kMaxVms) {
+            auto& vm = g_intel_vmx.vms[static_cast<size_t>(vm_id - 1)];
+            if (vm.used && vm.iommu_dom >= 0) {
+                g_amd_iommu.destroy_domain(vm.iommu_dom);
+                vm.iommu_dom = -1;
+            }
+        }
+        g_intel_vmx.destroy_vm(vm_id);
+    }
+}
+
+bool vm_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writable) {
+    if (g_amd_svm.available) {
+        if (!g_amd_svm.map_npt_page(vm_id, gpa, hpa, writable)) return false;
+        if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::AmdSvm::kMaxVms) {
+            const auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
+            if (vm.used && vm.iommu_dom >= 0) (void)g_amd_iommu.map_page(vm.iommu_dom, gpa, hpa, true, writable);
+        }
+        return true;
+    }
+    if (g_intel_vmx.available) {
+        return g_intel_vmx.map_ept_page(vm_id, gpa, hpa, writable);
+    }
+    return false;
+}
+
+bool vm_get_regs_op(int32_t vm_id, abi::VmRegs* out) {
+    if (g_amd_svm.available) return g_amd_svm.get_regs(vm_id, out);
+    if (g_intel_vmx.available) return g_intel_vmx.get_regs(vm_id, out);
+    return false;
+}
+
+bool vm_set_regs_op(int32_t vm_id, const abi::VmRegs& in) {
+    if (g_amd_svm.available) return g_amd_svm.set_regs(vm_id, in);
+    if (g_intel_vmx.available) return g_intel_vmx.set_regs(vm_id, in);
+    return false;
+}
+
+bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
+    if (g_amd_svm.available) {
+        Cpu& me = this_cpu();
+        return g_amd_svm.run(vm_id, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), out);
+    }
+    if (g_intel_vmx.available) {
+        return g_intel_vmx.run(vm_id, out);
+    }
+    return false;
+}
+
+bool vm_attach_pci_op(int32_t vm_id, uint16_t bdf) {
+    if (!g_amd_iommu.ready) return false;
+    if (vm_id < 1 || static_cast<size_t>(vm_id) > hal::x86::AmdSvm::kMaxVms) return false;
+    auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
+    if (!vm.used) return false;
+    if (vm.iommu_dom < 0) {
+        vm.iommu_dom = g_amd_iommu.create_domain();
+        if (vm.iommu_dom < 0) return false;
+    }
+    return g_amd_iommu.attach_device(vm.iommu_dom, bdf);
+}
+
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
     // With PCIDs the ID is the 12-bit PCID (0 is the kernel's); without, IDs are bounded only by memory.
     g_aspaces.init(callbacks, phys_ptr, g_pcid_enabled ? 4095u : 0u);
+    if (!hal::cmdline_has(g_cmdline, "iommu=off") && g_acpi.ivrs && g_acpi.ivrs_len >= 48u) {
+        g_amd_iommu.init(g_acpi.ivrs, g_acpi.ivrs_len, g_kernel_identity_limit,
+                         g_iommu_devtab, g_iommu_cmd, g_iommu_evt, &g_iommu_comp,
+                         callbacks->alloc_pt_page, callbacks->free_pt_page);
+    }
+    g_amd_svm.init(g_svm_iopm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
+                   callbacks->alloc_pt_page, callbacks->free_pt_page);
+    if (!g_amd_svm.available) {
+        g_intel_vmx.init(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
+                         callbacks->alloc_pt_page, callbacks->free_pt_page);
+    }
 }
 
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
@@ -1455,6 +1638,16 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s("\n");
     }
     if (g_vtd_units != 0) r.s("[acpi] vt-d units=").u(g_vtd_units).s(" left on by the firmware=").u(g_vtd_stopped).s("\n");
+    if (g_amd_iommu.unit_count != 0) {
+        r.s("[iommu] amd-vi units=").u(static_cast<uint32_t>(g_amd_iommu.unit_count))
+         .s(" active=").u(g_amd_iommu.ready ? 1u : 0u)
+         .s(" mmio=").x(g_amd_iommu.units[0].mmio).s("\n");
+    }
+    if (g_amd_svm.available) {
+        r.s("[svm] amd-v rev=").u(g_amd_svm.svm_rev)
+         .s(" asids=").u(g_amd_svm.max_asid)
+         .s(" npt=").u(g_amd_svm.npt_available ? 1u : 0u).s("\n");
+    }
     if (g_fb_source) {
         r.s("[hal] ").s(g_fb_source).s(" framebuffer at ").x(g_gop_fb_phys).s(" ").u(g_gop_fb_w).s("x").u(g_gop_fb_h);
         r.s(" pitch=").u(g_gop_fb_pitch).s("\n");
@@ -2124,6 +2317,11 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     init_syscall_msrs();
     init_pat();
     init_machine_check(cpu->id);
+    if (g_amd_svm.available) {
+        g_amd_svm.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
+    } else if (g_intel_vmx.available) {
+        (void)g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
+    }
     g_clock.compare(false);
     entry(cpu->id);
     cpu_idle();
@@ -2382,6 +2580,21 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .pci_host_info = hal::x86::pci_host_info_op,
         .pci_host_window = hal::x86::pci_host_window_op,
         .pci_host_reserved = pci_host_reserved,
+        .iommu_status = iommu_status_op,
+        .iommu_create_domain = iommu_create_domain_op,
+        .iommu_destroy_domain = iommu_destroy_domain_op,
+        .iommu_map_page = iommu_map_page_op,
+        .iommu_unmap_page = iommu_unmap_page_op,
+        .iommu_attach_device = iommu_attach_device_op,
+        .iommu_detach_device = iommu_detach_device_op,
+        .vm_query = vm_query_op,
+        .vm_create = vm_create_op,
+        .vm_destroy = vm_destroy_op,
+        .vm_map_page = vm_map_page_op,
+        .vm_get_regs = vm_get_regs_op,
+        .vm_set_regs = vm_set_regs_op,
+        .vm_run = vm_run_op,
+        .vm_attach_pci = vm_attach_pci_op,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.

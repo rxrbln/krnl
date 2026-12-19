@@ -95,15 +95,14 @@ void clock_init(abi::IoRing& ring) {
         t1 = read_time_us(ring);
         if (t1 < t0) break;
     }
-    // 64-by-32 divisions through abi::divmod_u64_u32: no libgcc helpers on 32-bit targets.
     const uint32_t dt = (t1 > t0) ? static_cast<uint32_t>(t1 - t0) : 1u;
     if (have_counter && counter_read(&c1) && c1 > c0) {
-        const uint64_t tpm = abi::divmod_u64_u32((c1 - c0) * 1000u, dt);
+        const uint64_t tpm = ((c1 - c0) * 1000u) / dt;
         g_ticks_per_ms = tpm > 0xFFFFFFFFu ? 0u : static_cast<uint32_t>(tpm);
     }
     if (!g_ticks_per_ms) {
         // The window includes /dev/time reads, so loops/ms is an underestimate: delays err long.
-        g_loops_per_ms = loops ? abi::divmod_u64_u32(loops * 1000u, dt) : 1000000;
+        g_loops_per_ms = loops ? (loops * 1000u) / dt : 1000000;
         if (g_loops_per_ms == 0) g_loops_per_ms = 1;
     }
 }
@@ -113,9 +112,9 @@ uint32_t counter_khz() { return g_ticks_per_ms; }
 uint64_t now_us() {
     uint64_t c = 0;
     if (g_ticks_per_ms && counter_read(&c)) {
-        uint32_t rem = 0;
-        const uint64_t ms = abi::divmod_u64_u32(c, g_ticks_per_ms, &rem);
-        return ms * 1000u + abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000u, g_ticks_per_ms);
+        const uint64_t ms = c / g_ticks_per_ms;
+        const uint64_t rem = c % g_ticks_per_ms;
+        return ms * 1000u + (rem * 1000u) / g_ticks_per_ms;
     }
     return g_virtual_us;
 }
@@ -123,7 +122,7 @@ uint64_t now_us() {
 void udelay(uint32_t us) {
     uint64_t c0 = 0;
     if (g_ticks_per_ms && counter_read(&c0)) {
-        const uint64_t want = abi::divmod_u64_u32(static_cast<uint64_t>(us) * g_ticks_per_ms + 999u, 1000u);
+        const uint64_t want = (static_cast<uint64_t>(us) * g_ticks_per_ms + 999u) / 1000u;
         uint64_t c = c0;
         while (c - c0 < want) {
             asm volatile("" ::: "memory");
@@ -132,7 +131,7 @@ void udelay(uint32_t us) {
         return;
     }
     const uint64_t lpm = g_loops_per_ms ? g_loops_per_ms : 1000000;
-    spin(abi::divmod_u64_u32(static_cast<uint64_t>(us) * lpm + 999u, 1000u));
+    spin((static_cast<uint64_t>(us) * lpm + 999u) / 1000u);
     g_virtual_us += us;
 }
 

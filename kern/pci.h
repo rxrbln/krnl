@@ -33,8 +33,8 @@ struct Range {
     }
 };
 
-// Number of BAR slots of a header type (6 for endpoints, 2 for PCI-to-PCI bridges).
-inline uint32_t bar_count(uint8_t hdr_type) { return hdr_type == 0 ? 6u : (hdr_type == 1 ? 2u : 0u); }
+// Number of BAR slots of a header type (6 for endpoints, 2 for PCI-to-PCI bridges, 1 for CardBus bridges).
+inline uint32_t bar_count(uint8_t hdr_type) { return hdr_type == 0 ? 6u : (hdr_type == 1 ? 2u : (hdr_type == 2 ? 1u : 0u)); }
 
 // Decode and size all BARs with I/O and memory decoding disabled; 64-bit BARs are sized over both dwords.
 void probe_bars(const hal::HalOps& hal, Bdf f, uint8_t hdr_type, Bar* bars);
