@@ -47,6 +47,11 @@ uint32_t g_scanout_handle = abi::kDrmHandleScanout;
 uint32_t g_font_atlas = 0; // 1 bpp surface, kAtlasCols glyphs per row
 uint32_t g_grid_cols = 0;
 uint32_t g_grid_rows = 0;
+int32_t g_log_fd = -1;
+
+uint32_t shell_rows(uint32_t rows) {
+    return g_log_fd >= 0 && rows >= 6 ? rows - rows / 3 : rows;
+}
 
 constexpr uint32_t kFontW = 8u;
 constexpr uint32_t kMaxFontH = 16u;
@@ -133,8 +138,8 @@ uint32_t idx_to_rgb(uint8_t idx, bool is_fg) {
     return is_fg ? kDefaultFg : kDefaultBg;
 }
 
-void grid_clear_all() {
-    for (uint32_t r = 0; r < g_grid_rows; ++r) {
+void grid_clear(uint32_t rows) {
+    for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
             cell(r, c) = TermCell{' ', 8u, 8u};
         }
@@ -156,7 +161,7 @@ bool grid_alloc(uint32_t cols, uint32_t rows) {
     }
     g_grid_cols = cols;
     g_grid_rows = rows;
-    grid_clear_all();
+    grid_clear(rows);
     return true;
 }
 
@@ -165,10 +170,10 @@ bool grid_resize(uint32_t cols, uint32_t rows) {
     if (cols == g_grid_cols && rows == g_grid_rows) return true;
     TermCell* const old = g_cells;
     const uint32_t had_cols = g_grid_cols, had_rows = g_grid_rows;
-    const uint32_t first = g_cur_row < rows ? 0u : g_cur_row + 1u - rows;
+    const uint32_t first = g_cur_row < shell_rows(rows) ? 0u : g_cur_row + 1u - shell_rows(rows);
     g_cells = nullptr;
     const bool ok = grid_alloc(cols, rows);
-    for (uint32_t r = 0; ok && r < rows && first + r < had_rows; ++r)
+    for (uint32_t r = 0; ok && r < shell_rows(rows) && first + r < shell_rows(had_rows); ++r)
         for (uint32_t c = 0; c < cols && c < had_cols; ++c) cell(r, c) = old[(first + r) * had_cols + c];
     usr::free(old);
     g_cur_row -= first;
@@ -381,27 +386,28 @@ void draw_char(abi::IoRing& ring, int32_t /*dfd*/, uint32_t shm_id, char* shm_bu
     }
 }
 
-void fb_fill_screen(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
+void fb_fill_screen(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, uint32_t rows) {
     uint8_t cs[7u * 4u];
     abi::wr_le32(cs + 0,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kFillRect, 7u));
     abi::wr_le32(cs + 4,  g_scanout_handle);
     abi::wr_le32(cs + 8,  0u);
     abi::wr_le32(cs + 12, 0u);
     abi::wr_le32(cs + 16, g_grid_cols * kFontW);
-    abi::wr_le32(cs + 20, g_grid_rows * g_font_h);
+    abi::wr_le32(cs + 20, rows * g_font_h);
     abi::wr_le32(cs + 24, kDefaultBg);
     drm_submit_cs(ring, shm_id, shm_buf, cs, sizeof(cs));
 }
 
 void fb_clear_screen(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* shm_buf) {
-    grid_clear_all();
-    fb_fill_screen(ring, shm_id, shm_buf);
+    grid_clear(shell_rows(g_grid_rows));
+    fb_fill_screen(ring, shm_id, shm_buf, shell_rows(g_grid_rows));
 }
 
 // Scrolls the grid only: several lines of output are drawn by one flush.
 void grid_scroll_line() {
-    if (g_grid_rows < 2u) return;
-    for (uint32_t r = 0; r + 1u < g_grid_rows; ++r) {
+    const uint32_t rows = shell_rows(g_grid_rows);
+    if (rows < 2u) return;
+    for (uint32_t r = 0; r + 1u < rows; ++r) {
         bool changed = (g_row_drawn[r] != g_row_drawn[r + 1u]);
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
             const TermCell& nc = cell(r + 1u, c);
@@ -413,7 +419,7 @@ void grid_scroll_line() {
         }
         if (changed) g_row_dirty[r] = 1;
     }
-    const uint32_t bot = g_grid_rows - 1u;
+    const uint32_t bot = rows - 1u;
     for (uint32_t c = 0; c < g_grid_cols; ++c) {
         cell(bot, c) = TermCell{' ', 8u, 8u};
     }
@@ -422,6 +428,7 @@ void grid_scroll_line() {
 
 void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id, char* shm_buf,
                 uint32_t width, uint32_t height, uint32_t /*pitch*/, TermState& ts, const char* s) {
+    height = shell_rows(g_grid_rows) * g_font_h;
     auto wrap_if_bottom = [&]() {
         if (ts.cy + g_font_h > height) {
             grid_scroll_line();
@@ -553,6 +560,36 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
     term_flush(ring, shm_id, shm_buf);
 }
 
+// Walk backwards from the newest line. Log bytes never enter the shell's ANSI parser.
+void log_rows(const char* buf, size_t end) {
+    const uint32_t top = shell_rows(g_grid_rows);
+    if (top == g_grid_rows || !g_grid_cols) return;
+    auto row = [](uint32_t r, const char* text, size_t len, uint8_t fg, uint8_t bg) {
+        for (uint32_t c = 0; c < g_grid_cols; ++c) {
+            const char ch = c < len && text[c] >= ' ' && text[c] <= '~' ? text[c] : ' ';
+            TermCell& old = cell(r, c);
+            if (old.ch == ch && old.fg_idx == fg && old.bg_idx == bg) continue;
+            old = TermCell{ch, fg, bg};
+            g_row_dirty[r] = 1;
+        }
+    };
+    row(top, " Kernel log", 11, 0, 6);
+    uint32_t r = g_grid_rows;
+    if (end && buf[end - 1] == '\n') --end;
+    while (end && r > top + 1) {
+        size_t start = end;
+        while (start && buf[start - 1] != '\n') --start;
+        if (end > start && buf[end - 1] == '\r') --end;
+        do {
+            const size_t len = end > start ? (end - start - 1) % g_grid_cols + 1 : 0;
+            end -= len;
+            row(--r, buf + end, len, 6, 8);
+        } while (end > start && r > top + 1);
+        if (start) end = start - 1;
+    }
+    while (r > top + 1) row(--r, "", 0, 6, 8);
+}
+
 inline void close_fd(abi::IoRing& ring, int32_t fd) {
     if (fd >= 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 29));
@@ -682,6 +719,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                    "KRNL TERM\n$ ");
     }
 
+    if (!once_mode) g_log_fd = usr::p9_open(ring, "/dev/klog", abi::kOpenRead);
     int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
     int32_t mfd = open_wait("/dev/mouse", abi::kOpenRead, 50);
     const int32_t pty_ctl = open_wait("/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite, 100);
@@ -1086,7 +1124,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ts.cy = g_cur_row * g_font_h;
         if (ts.cx + kFontW > width) ts.cx = 0;
         (void)font_upload(ring, static_cast<uint32_t>(shm_id), shm_buf);
-        fb_fill_screen(ring, static_cast<uint32_t>(shm_id), shm_buf);
+        fb_fill_screen(ring, static_cast<uint32_t>(shm_id), shm_buf, g_grid_rows);
         for (uint32_t r = 0; r < g_grid_rows; ++r) g_row_drawn[r] = 0, g_row_dirty[r] = 1;
         term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
     };
@@ -1099,6 +1137,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         path[usr::append_str(path, n, "/status")] = '\0';
         sh_status = usr::p9_open(ring, path, abi::kOpenRead);
     }
+    uint64_t log_at = 0;
     while (running) {
         poll_input_once();
         if (gpu_gone) reconnect();
@@ -1111,13 +1150,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         uint32_t wait_ms = gpu_gone || kfd < 0 || mfd < 0 || (sh_pid > 0 && sh_status < 0) ? 500 : abi::kPollForever;
         const bool blink = g_cur_enabled && g_cur_blinks < kBlinks;
-        if (blink || repeat_key.type) {
+        const bool logs = shell_rows(g_grid_rows) < g_grid_rows;
+        if (blink || repeat_key.type || logs) {
             uint64_t now = 0;
             if (usr::p9_read(ring, ticks_fd, &now, sizeof(now)) == sizeof(now)) {
                 auto wake_at = [&](uint64_t deadline) {
                     const uint32_t ms = static_cast<uint32_t>(deadline - now) * kTickMs;
                     if (ms < wait_ms) wait_ms = ms;
                 };
+                if (logs) {
+                    if (now >= log_at) {
+                        static char buf[8192];
+                        abi::Sqe read = usr::make_sqe(abi::OpCode::kRead, g_log_fd,
+                            reinterpret_cast<uintptr_t>(buf), sizeof(buf), 0, 30);
+                        read.op_flags = abi::kKlogTail;
+                        const int32_t n = usr::ring_call(ring, read);
+                        if (n >= 0) {
+                            log_rows(buf, n);
+                            term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
+                        }
+                        log_at = now + 500 / kTickMs;
+                    }
+                    wake_at(log_at);
+                }
                 if (repeat_key.type) {
                     if (!repeat_at) {
                         repeat_at = now + kRepeatDelayTicks;
@@ -1147,6 +1202,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                  sizeof(fds) / sizeof(fds[0]), wait_ms, 23));
         if (fds[4].revents & abi::kPollHup) close_fd(ring, gpu_status), gpu_status = -1, gpu_gone = true;
     }
+    close_fd(ring, g_log_fd);
     close_fd(ring, ticks_fd);
     close_fd(ring, sh_status);
     close_fd(ring, gpu_status);
