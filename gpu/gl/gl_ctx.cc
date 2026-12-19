@@ -1443,6 +1443,7 @@ void glSwapBuffers(bool vsync) {
     const bool buffered = !vsync && g.spare_bo;
     cs_push(vsync ? abi::kPageFlipFlagVsync : buffered ? abi::kPageFlipFlagBuffered : 0u);
     flush_cs(true);
+    ++g.swaps;
     if (g.double_buf) g.cur_buf ^= 1u;
     if (buffered) {
         // GL_FRONT now names the submitted frame. Keep its predecessor out

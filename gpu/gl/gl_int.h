@@ -961,6 +961,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
     uint32_t  submissions;
+    uint32_t  swaps; // frame boundary for sizing streamed buffer pools
     bool      gpu_idle; // the GPU completed all submissions
 
     // Batched screen-space triangles (pass 0 + multitexture pass 1 + float-native WARP)

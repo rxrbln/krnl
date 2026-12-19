@@ -120,7 +120,8 @@ struct Obj {
 };
 
 struct MirrorRing {
-    uint32_t handles[15], count, next;
+    uint32_t handles[95], count, next;
+    uint32_t frame, replacements;
 };
 
 struct Mirror {
@@ -267,7 +268,7 @@ struct GlslState {
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
     NameTable<Mirror> mirrors{}; // per GL buffer
-    uint32_t spare_count = 0;
+    uint32_t spare_count = 0, spare_pages = 0;
     bool trying_spare = false, no_spares = false;
     uint32_t buf_seq = 0;
     Vec<IdxRange> idx_ranges; // open-addressed by buffer range, power-of-two size
@@ -1916,10 +1917,15 @@ abi::PipeFmt float_fmt(uint32_t n) {
     return f[n - 1];
 }
 
+uint32_t mirror_pages(const Mirror& m) {
+    return (m.bytes + 4095u) / 4096u;
+}
+
 void release_spares(Mirror& m) {
     if (auto* r = m.spares) {
         for (uint32_t i = 0; i < r->count; ++i) gem_close(r->handles[i]);
         S()->spare_count -= r->count;
+        S()->spare_pages -= r->count * mirror_pages(m);
         gpu::destroy(r);
         m.spares = nullptr;
     }
@@ -1931,17 +1937,26 @@ void release_mirror(Mirror& m) {
 }
 
 // A whole replacement need not overwrite a buffer the last draw is reading.
-// Keep up to 16 generations of a frequently replaced store. Even after wrap,
+// Keep up to 96 generations of a frequently replaced store. Even after wrap,
 // kBufWrite still orders any genuine conflicts against the GPU. Allocation
-// of a spare is optional, bounded to 128 extra BOs (8 MiB) per context.
+// of a spare is optional, bounded in both handles and pages per context.
 void rename_mirror(Mirror& m) {
-    constexpr uint32_t kBudget = 128;
     GlslState* st = S();
     if (st->no_spares) return;
-    if (!m.spares && st->spare_count < kBudget) m.spares = gpu::make<MirrorRing>();
+    const uint32_t pages = mirror_pages(m);
+    const bool room = st->spare_count < 512 && st->spare_pages + pages <= 2048; // 8 MiB
+    if (!m.spares && room) m.spares = gpu::make<MirrorRing>();
     auto* r = m.spares;
     if (!r) return;
-    if (r->count < sizeof(r->handles) / sizeof(r->handles[0]) && st->spare_count < kBudget) {
+    // Allow three frames of this buffer's observed replacement rate.
+    // A once-per-frame update should not grow to the per-buffer limit.
+    if (r->frame != ctx().swaps) {
+        r->frame = ctx().swaps;
+        r->replacements = 0;
+    }
+    ++r->replacements;
+    if (room && r->count < sizeof(r->handles) / sizeof(r->handles[0]) &&
+        r->count + 1 < 3 * r->replacements) {
         abi::DrmReq req{};
         req.flags = abi::kGemFlagBuffer;
         req.width = m.bytes;
@@ -1950,6 +1965,7 @@ void rename_mirror(Mirror& m) {
         st->trying_spare = false;
         if (h) {
             ++st->spare_count;
+            st->spare_pages += pages;
             r->handles[r->count++] = m.handle;
             m.handle = h;
             return;

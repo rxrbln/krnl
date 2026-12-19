@@ -1691,7 +1691,7 @@ extern "C" int main(int argc, char** argv) {
         // Keep earlier draws live through several wraps of streamed storage.
         // A partial update must preserve the rest of the latest replacement.
         {
-            constexpr int kDraws = 40;
+            constexpr int kDraws = 208;
             GLuint array = 0, buf[2]{};
             glGenVertexArrays(1, &array), glBindVertexArray(array);
             glGenBuffers(2, buf);
@@ -1716,7 +1716,7 @@ extern "C" int main(int argc, char** argv) {
             uint8_t row[kDraws + 1][4][4]{};
             glReadPixels(0, 3, 4 * (kDraws + 1), 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
             bool valid = true;
-            for (int i = 0; i < kDraws - 1; ++i) valid &= near_rgb(row[i][2], 5 * i, 255, 0, 2);
+            for (int i = 0; i < kDraws - 1; ++i) valid &= near_rgb(row[i][2], static_cast<GLubyte>(5 * i), 255, 0, 2);
             valid &= near_rgb(row[kDraws - 1][2], 0, 0, 255, 2) && near_rgb(row[kDraws][2], 0, 0, 255, 2);
             glColor3f(1, 1, 1);
             glBindVertexArray(0), glBindBuffer(GL_ARRAY_BUFFER, 0);
