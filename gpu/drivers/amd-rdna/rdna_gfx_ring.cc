@@ -191,7 +191,7 @@ bool wait_seq(Device& d, GfxRing& r, uint32_t seq) {
         if (done) {
             d.invalidate();
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (seq == r.fence_seq) r.done_wptr = r.wptr;
+            r.retire(cur);
             return true;
         }
         d.delay(10);
@@ -351,22 +351,46 @@ bool gfx_ring_wait(Device& d, GfxRing& r, uint32_t seq) {
     return r.ready && wait_seq(d, r, seq);
 }
 
+// A buffered flip can finish with the next frame already in flight.
+// Only RELEASE_MEM, never the read pointer, retires the referenced bytes.
+// At most one ring is outstanding, so the low word identifies a prefix
+// even across a 32-bit wrap. Unpublished references lie past wptr.
+void GfxRing::retire(uint32_t fence) {
+    const uint32_t advance = fence - static_cast<uint32_t>(done_wptr);
+    if (!advance || (advance & (kAlignDw - 1)) || advance > wptr - done_wptr) return;
+    done_wptr += advance;
+    if (untracked_end <= done_wptr) untracked_end = 0;
+    if (done_wptr == wptr && !pending_end) {
+        busy_count = 0;
+        return;
+    }
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < busy_count; ++i)
+        if (busy[i].last > done_wptr) busy[n++] = busy[i];
+    busy_count = n;
+}
+
 void GfxRing::track(uint64_t start, uint64_t size) {
-    if (!size || untracked) return;
+    if (!size) return;
+    const uint64_t last = pending_end ? pending_end : wptr;
     const uint64_t end = start + size;
     for (uint32_t i = 0; i < busy_count; ++i) {
         auto& range = busy[i];
-        if (start > range.end || end < range.begin) continue;
+        if (start >= range.end || end <= range.begin) continue;
         if (start < range.begin) range.begin = start;
         if (end > range.end) range.end = end;
+        range.last = last;
         return;
     }
-    if (busy_count == sizeof busy / sizeof busy[0]) untracked = true;
-    else busy[busy_count++] = {start, end};
+    if (busy_count == sizeof busy / sizeof busy[0]) {
+        // Cover the whole prefix and keep tracking newer work individually.
+        untracked_end = last;
+        busy_count = 0;
+    } else busy[busy_count++] = {start, end, last};
 }
 
 bool GfxRing::overlaps(uint64_t start, uint64_t size) const {
-    if (untracked) return true;
+    if (untracked_end) return true;
     for (uint32_t i = 0; i < busy_count; ++i)
         if (start < busy[i].end && busy[i].begin < start + size) return true;
     return false;
@@ -386,8 +410,6 @@ bool gfx_ring_wait_idle(Device& d, GfxRing& r) {
     gfx_ring_flush(d, r);
     if (!r.ready) return false;
     if (r.done_wptr != r.wptr && !gfx_ring_wait(d, r, r.fence_seq)) return false;
-    r.busy_count = 0;
-    r.untracked = false;
     return true;
 }
 
@@ -398,18 +420,10 @@ static bool wait_space(Device& d, GfxRing& r, uint64_t required) {
     const auto* fence = reinterpret_cast<const volatile uint32_t*>(d.vram + r.offset + fence_offset(d.isa));
     auto reclaim = [&]() {
         d.invalidate();
-        const uint32_t advance = abi::le32_to_cpu(*fence) - static_cast<uint32_t>(r.done_wptr);
-        if ((advance & (kAlignDw - 1)) || advance > r.wptr - r.done_wptr) return false;
-        r.done_wptr += advance;
-        if (r.done_wptr < required) return false;
+        const uint32_t cur = abi::le32_to_cpu(*fence);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        // The upload hazard table covers all outstanding submissions.
-        // A partial retirement frees ring words only.
-        if (r.done_wptr == r.wptr) {
-            r.busy_count = 0;
-            r.untracked = false;
-        }
-        return true;
+        r.retire(cur);
+        return r.done_wptr >= required;
     };
     if (reclaim()) return true;
     if (d.isa != Isa::kGfx103) {
@@ -475,7 +489,6 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
         s((5u << 8) | (1u << 20)); // memory, WR_CONFIRM
         s(static_cast<uint32_t>(mc)); s(static_cast<uint32_t>(mc >> 32));
         for (uint32_t i = 0; i < count - 4; ++i) s(abi::rd_le32(data + 4 * i));
-        r.track(off, 4 * (count - 4));
     } else {
         for (uint32_t i = 0; i < count; ++i) s(pm4[i]);
     }
@@ -492,9 +505,10 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
         r.pending_end = s.pos;
         ++r.batched_draws;
     } else {
-        if (!data) r.untracked = true;
+        if (!data) r.untracked_end = s.pos;
         emit_fence_async(d, r, s);
     }
+    if (data) r.track(off, 4 * (count - 4));
     return true;
 }
 

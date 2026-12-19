@@ -75,7 +75,7 @@ void consume(const Device& d) {
         assert(hash == gen->hash);
         if (gen->set_base) assert(take() == 0xc0021100 && take() == 3 && take() == 0x8000 && take() == 0x8000);
     } else {
-        if (single_step && abi::le32_to_cpu(p[consumed & (bytes / 4 - 1)]) == 0xc0053c00) {
+        if (abi::le32_to_cpu(p[consumed & (bytes / 4 - 1)]) == 0xc0053c00) {
             const uint32_t seq = static_cast<uint32_t>(consumed);
             assert(take() == 0xc0053c00 && take() == 0x13); // WAIT_REG_MEM
             uint64_t at = take();
@@ -120,13 +120,19 @@ void pressure(Device& d, GfxRing& r) {
         assert(gfx_ring_submit_async(d, r, commands, count, true, &batch));
         gfx_ring_flush(d, r);
     };
-    for (unsigned i = 0; i < size / 256 - 1; ++i) push();
+    push();
+    r.track(128, 64);
+    r.track(256, 64);
+    for (unsigned i = 1; i < size / 256 - 1; ++i) push();
+    r.track(192, 64); // adjacent but independently retired
+    r.track(300, 4);  // still using part of the first batch
     assert(consumed == start && r.wptr - consumed == size - 256);
     r.track(4096, 64); // newest draw still owns its descriptors
     push();
     assert(consumed == start + 256 && r.done_wptr == consumed);
+    assert(!r.overlaps(128, 64) && r.overlaps(192, 64) && r.overlaps(300, 4));
     assert(r.wptr == start + size && r.space_waits == 1 && !r.ring_drains);
-    assert(r.overlaps(4096, 64) && !r.overlaps(0, 4096));
+    assert(r.overlaps(4096, 64) && !r.overlaps(320, 4096 - 320));
     // A stale fence, a future fence and a non-boundary sample cannot
     // authorize overwriting unconsumed packets, even across wrap.
     const uint32_t bad[] = {-256u, size, 128u};
@@ -138,10 +144,10 @@ void pressure(Device& d, GfxRing& r) {
     }
     // Already completed work is reclaimable without waiting. Unknown
     // references, like explicit ranges, survive until the last fence.
-    r.untracked = true;
+    r.untracked_end = r.wptr;
     consume(d);
     push();
-    assert(r.done_wptr == consumed && r.space_waits == 4 && !r.ring_drains && r.untracked);
+    assert(r.done_wptr == consumed && r.space_waits == 4 && !r.ring_drains && r.untracked_end);
     assert(gfx_ring_wait_idle(d, r) && consumed == r.wptr && !r.overlaps(0, 8192));
     single_step = false;
 }
@@ -246,6 +252,24 @@ void test(const Gen& g) {
         assert(r.overlaps(0, 1)); // Table full, wait even for unrelated writes.
         assert(gfx_ring_wait_idle(d, r) && r.wptr == consumed);
         assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 2);
+        // A wait on a flip must preserve even unpublished writes.
+        count = 2;
+        assert(gfx_ring_submit_async(d, r, commands, 2, true, &batch));
+        r.track(100, 4);
+        gfx_ring_flush(d, r);
+        assert(gfx_ring_write(d, r, 4088, data, 8));
+        assert(gfx_ring_wait(d, r, r.fence_seq));
+        assert(!r.overlaps(100, 4) && r.overlaps(4088, 8));
+        writing = true;
+        count = 6;
+        commands[0] = 0xc0043700;
+        commands[1] = 0x100500;
+        commands[2] = 1024 + 4096 - 8;
+        commands[3] = 0x1234;
+        commands[4] = 0x04030201;
+        commands[5] = 0x08070605;
+        assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4088, 8));
+        writing = false;
         pressure(d, r);
     }
     consumed = r.wptr = r.done_wptr = (1ull << 32) - 256;

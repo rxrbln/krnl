@@ -15,14 +15,15 @@ struct DrawBatch {
 };
 
 struct GfxRing {
-    // VRAM byte ranges referenced since the last idle wait, including the
+    // VRAM byte ranges referenced by outstanding work, including the
     // unpublished tail. Untracked packets or a full table conservatively overlap every upload.
-    struct Range { uint64_t begin, end; };
+    struct Range { uint64_t begin, end, last; };
     Range busy[128];
     uint32_t busy_count = 0, uploads = 0, upload_waits = 0, queued_writes = 0, ring_drains = 0;
     uint32_t space_waits = 0;
     uint64_t space_wait_us = 0;
-    bool untracked = false;
+    uint64_t untracked_end = 0;
+    void retire(uint32_t fence);
     void track(uint64_t start, uint64_t size);
     bool overlaps(uint64_t start, uint64_t size) const;
 
