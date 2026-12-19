@@ -4,10 +4,15 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 SPDX-License-Identifier: GPL-2.0-only
 
 This page collects the JH7110 GPU facts and describes the opt-in Phase 0
-identification probe and Phase 1 MIPS firmware boot bring-up. The driver still
-does not expose scanout, 2D/3D acceleration, MMU, rings or IRQ handling. The
-DC8200 boot framebuffer and the software GL/Vulkan pipe remain the active
-display and rendering path.
+identification probe, Phase 1 MIPS firmware boot bring-up, the Phase 2
+GPU MMU / TQ shader-memory foundation, the Phase 3 client-context job
+submission proof, the Phase 4 TQ_3D clear proof, the Phase 5 blit proof,
+the Phase 6 persistent runtime and the programmable hardware rasterization
+path (including depth and perspective-correct multi-varying shading).
+The driver still does not expose scanout, DRM/KMS or GL/Vulkan capability
+advertising beyond its raster tier; the DC8200 boot framebuffer and the
+software GL/Vulkan pipe remain the active display and rendering path for
+unsupported state.
 
 ## Hardware
 
@@ -116,12 +121,119 @@ Hardware validation with the temporary `vf2.gpu=1` DTB and the hot-reloaded
 [pvr-rogue] firmware boot ok ts=01104ce5 comp=1 fwproc=0x00000001 ddk=0x00010013 build=6345021 hw_bvnc=0x00240032003600b6 fw_bvnc=0x00240032003600b6 pow=1 fw_state=2 os_state=0 irq=82
 ```
 
+After the firmware reports `bFirmwareStarted`, `boot.cc` runs
+`runtime_health_check()`: it claims IRQ 82, records
+`MIPS_WRAPPER_IRQ_ENABLE` and `MTS_DM0_INTERRUPT_ENABLE`, clears any pending
+wrapper interrupt, writes a `RGXFWIF_KCCB_CMD_HEALTH_CHECK` (`0x2abc006f`)
+command into the kernel CCB, advances the KCCB write offset, kicks
+`MTS_SCHEDULE` for DM_GP, and polls the CCB read offset/return slot and wrapper
+IRQ status. HEALTH_CHECK is fire-and-forget in the DDK firmware: completion may
+be signalled by the KCCB read-offset advance (and/or wrapper IRQ) without a
+return-slot bit, so the driver accepts either.
+
+On VisionFive 2 with the temporary `vf2.gpu=1` DTB the runtime check logs:
+
+```
+[pvr-rogue] runtime irq=82 claim=ok enable=0x00000001 mts_dm0=0x00089200 irq_before=0x00000000 irq_after=0x00000000 health=ok consumed=1 slot=0 rtn=0x00000000 rd=1 wr=1 fired=0 polls=0 poll_ms=0
+```
+
 `/dev/fb0/ctl` reports `drv=boot-fb info=pvr-rogue-fw-booted pvr_boot=booted
 pvr_fw_major=1 pvr_fw_minor=19 pvr_fw_build=6345021 pvr_fw_started=1
 pvr_comp_updated=1 pvr_fw_bvnc_hi=0x00240032 pvr_fw_bvnc_lo=0x003600b6
-pvr_shader_ok=1` alongside the probe fields; the scanout remains `boot-fb` and
-no acceleration hooks are exposed. With the normal command line the probe does
-not run and `/dev/fb0/ctl` stays on `drv=boot-fb` with no `pvr_*` fields.
+pvr_shader_ok=1 pvr_irq_claimed=1 pvr_irq_enable=0x00000001 pvr_mts_dm0_irq=0x00089200 pvr_kccb_rd=1 pvr_kccb_wr=1 pvr_health=ok pvr_kccb_consumed=1`
+alongside the probe fields; the scanout remains `boot-fb` and no acceleration
+hooks are exposed. With the normal command line the probe does not run and
+`/dev/fb0/ctl` stays on `drv=boot-fb` with no `pvr_*` fields.
+
+## Phase 2 GPU MMU and TQ shader memory
+
+`gpu/drivers/pvr-rogue/mmu.h` carries the DDK 1.19 Rogue GPU MMU layout:
+40-bit device virtual addresses with a 4-byte page catalogue (1024 entries),
+8-byte page-directory and page-table entries (512 entries each), and 4 KiB
+data pages.  Host tests cover the index extraction, PC/PD/PTE encodings and
+the protection bits (`SLC bypass`, cache coherent, read-only, PM/FW protect).
+
+After the Phase 1 health check, `boot.cc` runs `runtime_phase2()`:
+
+1. The `rgx.sh` TQ shader image is split into the client section
+   (`size_client`, 167568 bytes / 41 DMA pages) and the fragment/USC section
+   (`size_fragment`, 215568 bytes / 53 DMA pages), matching the DDK page
+   rounding `(size / 4096) + 1`, copied into separate cached DMA blocks and
+   flushed.
+2. Three 4 KiB DMA pages hold the client GPU page catalogue, page directory
+   and page table.  A fourth page is a test buffer.  The client page table
+   maps the CLI block at GPU VA `0x100000000`, the USC block at `0x100040000`
+   and the test page at `0x100080000` (95 mapped pages in one 2 MiB PD
+   window) with valid + SLC-bypass PTEs.
+3. A `RGXFWIF_FWMEMCONTEXT` (32 bytes) is written into the free tail of the
+   auxiliary firmware heap at `0xC0110000`, with the page-catalogue physical
+   address and `uiPageCatBaseRegSet = 0xFFFFFFFF`.  The unused tail also
+   reserves space for the TDM firmware context, client CCB control and an
+   8 KiB client CCB for the next Phase 2 step.
+4. All page tables, the test page and the firmware memory context are flushed
+   with `kAdvise(kAdvCacheFlush)`.  The driver writes `0xFFFFFFF6` to the
+   MMU-cache sync primitive at `0xC010F100` and submits
+   `RGXFWIF_KCCB_CMD_MMUCACHE` (`0x2abc0066`, flags `PC|PD|PT|TLB = 0x1f`,
+   update value `0xFFFFFFF7`) through the kernel CCB.  Completion is verified
+   both by the KCCB read offset advancing and by the firmware updating the
+   sync primitive to `0xFFFFFFF7`.
+
+Hardware validation on VisionFive 2 with the temporary `vf2.gpu=1` DTB and
+hot-reloaded `/fat/gpu-srv.elf` produced:
+
+```
+[pvr-rogue] runtime irq=82 claim=ok enable=0x00000001 mts_dm0=0x00089200 irq_before=0x00000000 irq_after=0x00000000 health=ok consumed=1 slot=0 rtn=0x00000000 rd=1 wr=1 fired=1 polls=1 poll_ms=0
+[pvr-rogue] phase2 shader_cli=167568/41 shader_usc=215568/53 mmu_pages=95 pc=0x000000004aa81000 cache=ok sync=0xfffffff7 consumed=1 slot=1 rtn=0x00000000 rd=2 wr=2 poll_ms=0 submit_ms=0
+```
+
+`/dev/fb0/ctl` then reports `pvr_shader_mem=1`,
+`pvr_shader_cli_bytes=167568`, `pvr_shader_usc_bytes=215568`,
+`pvr_mmu_ready=1`, `pvr_mmu_pages=95`, `pvr_mmu_pc=0x...`,
+`pvr_mmu_test_pa=0x...`, `pvr_mmu_cache=ok`, `pvr_mmu_sync=0xfffffff7`,
+`pvr_mmu_cache_consumed=1` alongside the Phase 0/1 fields; the scanout still
+reports `drv=boot-fb` and no acceleration hooks are exposed.  With the normal
+command line the probe does not run and `/dev/fb0/ctl` stays on `drv=boot-fb`
+with no `pvr_*` fields.
+
+## Phase 3 client context and KICK submission
+
+The BXE-4-32 DDK build has neither `RGX_FEATURE_FASTRENDER_DM` nor
+`RGX_FEATURE_TLA`, so the first client transfer context uses the 3D data
+master (`eDM = 3`) and TQ_3D commands rather than TDM/2D.  `boot.cc` now runs
+`runtime_phase3()` after the Phase 2 setup:
+
+1. It zeroes the TQ context-state page at `aux+0x14000` and a 176-byte
+   `RGXFWIF_FWTRANSFERCONTEXT` at `aux+0x10100` (common context: client CCB
+   control at `0xC0110200`, CCB at `0xC0110400`, context state at
+   `0xC0114000`, priority 1, `HAS_DEFER_COUNT` misc flag, eDM = 3, max
+   deadline 40000 ms, memory context at `0xC0110000`).
+2. It initializes the 24-byte client `RGXFWIF_CCCB_CTL` at `aux+0x10200`
+   with wrap mask `0x1FFF` and zero write/read/dep/second-read offsets.  The
+   normal DDK path leaves the ctl write offset at zero and passes the host
+   write offset in the KICK command.
+3. It writes a 40-byte client CCB stream at `aux+0x10400`: a NULL task
+   (`0x2abc80d2`, size 0) followed by an UPDATE (`0x2abc00d5`, size 8) with
+   one UFO entry writing `0x12345678` to the aux UFO word at `0xC011F000`
+   (pre-filled with `0xDEADBEEF` as a sentinel).
+4. It flushes the context/CCB/ctl state, submits `RGXFWIF_KCCB_CMD_KICK`
+   (`0x2abc0065`: context, write offset 40, wrap `0x1FFF`, no cleanup
+   controls), drains the firmware CCB (logging and advancing the read offset
+   when firmware posts notifications), and polls the client CCB read/dep
+   offsets and the UFO word with cache clean/invalidate before each sample.
+
+Hardware validation on VisionFive 2 with the temporary `vf2.gpu=1` DTB and
+hot-reloaded `/fat/gpu-srv.elf`:
+
+```
+[pvr-rogue] phase3 ctx=0xc0110100 kick=ok submitted=1 consumed=1 slot=2 rtn=0x00000000 cco_rd=40 cco_dep=40 ufo=0x12345678 poll_ms=0 fwccb=0
+```
+
+`/dev/fb0/ctl` additionally reports `pvr_kick=ok`, `pvr_kick_submitted=1`,
+`pvr_kick_consumed=1`, `pvr_kick_slot=2`, `pvr_kick_cco_rd=40`,
+`pvr_kick_cco_dep=40`, `pvr_kick_ufo=0x12345678`, `pvr_kick_ms=0` and
+`pvr_fwccb_drained=0` while scanout remains `drv=boot-fb`.  This proves
+firmware context scheduling, client CCB consumption and UFO/fence writeback;
+the actual TQ_3D/3D command payload and shader/PDS mappings are next.
 
 Host checks run on the build host:
 
@@ -132,12 +244,329 @@ sh gpu/drivers/pvr-rogue/test/fw_test.sh
 
 `sh scripts/test.sh riscv64` and the VisionFive 2 build also pass.
 
+## Phase 4 TQ_3D clear
+
+The BXE-4-32 DDK has no 2D/TDM fast-render path, so `runtime_phase4()`
+validates the 3D data master with a shader-independent TQ_3D solid-color
+clear:
+
+1. Allocates DMA pages for the PDS program (`0xDA0000010000`), the USC EOT
+   program (`0xE00000010000`), and their page tables; maps the PDS page at
+   `kPdsExecHeapBase + 0x10000` and the USC page at
+   `kUscExecHeapBase + 0x10000` into the client page catalogue built in
+   Phase 2, then cycles the MMU cache sync primitive (`0xFFFFFFF7` to
+   `0xFFFFFFF8`).
+2. Writes a 10-dword PDS clear/EOT kick program and a 20-dword vendor USC EOT
+   blob (`kTq3dClearEotCode`) plus NOPs at the USC page.
+3. Appends a 160-byte TQ_3D CCB record at client CCB offset `0x28` (frame
+   header at `+0x38`, the 144-byte `sTransRegs` block at `+0x40` with
+   `BGOBJVALS`, `USC_PIXEL_OUTPUT_CTRL=0x1ff8`, `CLEAR_REGISTER0=0xff4080ff`,
+   `ISP_MTILE_SIZE=0x00010001`, `ISP_CTL=0x00023000`, `EVENT_PIXEL_PDS_*`
+   offsets, `ISP_RENDER=3`, `FRAG_SCREEN=0x000f000f`, and
+   `PBE_WORDX_MRTY`), followed by an UPDATE command with a `0x55aa1234` UFO
+   at `0xD8`.  The KICK carries client CCB write offset `0xF0`.
+4. Waits for the UPDATE completion and checks the 16x16 RGBA8 target buffer
+   (GPU VA `0x100080000`): all 256 words must equal `0xff4080ff`.
+
+A subtle firmware-side requirement was found while debugging an HWR
+timeout: `RGXFWIF_SYSDATA.ui32ConfigFlags` must include
+`RGXFWIF_INICFG_POW_RASCALDUST` (`0x10`, plus the DDK default
+`CTXSWITCH_PROFILE_MEDIUM` `0x20000`).  With `ui32ConfigFlags = 0` the
+firmware never enabled the RASCAL/DUST power island; its HWR routine then
+timed out polling `SIDEKICK_IDLE` (`0x3c8`) bit 5 and `SLC_IDLE` (`0x3898`)
+bits 0..7 (visible in `SYSData.aui32CrPollAddr/Mask/Count`) and reset the
+context with `ctxreset reason=1` before the TQ job ran.  The firmware timeout
+tracker fields are at SYSDATA offsets `0xdd4`/`0xdd8`/`0xddc`.
+
+Hardware validation on VisionFive 2 (hot-reloaded `gpu-srv`, temporary
+`vf2.gpu=1` boot):
+
+```
+[pvr-rogue] phase4 kick p4v=1 cfg=0x008d7000 ok=1 consumed=1 slot=4 rtn=0x00000000 ms=0 irq=0
+[pvr-rogue] phase4 clear=ok dest_va=0x0000000100080000 pds=0x000000004a327000 usc=0x000000004a326000 mmu=ok sync=0xfffffff8 submitted=1 consumed=1 slot=4 rtn=0x00000000 cco_rd=240 cco_dep=240 ufo=0x55aa1234 word=0xff4080ff mismatch=0 poll_ms=0
+```
+
+`/dev/fb0/ctl` reports `pvr_clear=ok`, `pvr_clear_mismatch=0`,
+`pvr_clear_word=0xff4080ff`, `pvr_clear_ufo=0x55aa1234`,
+`pvr_clear_cco_rd=240`, `pvr_clear_cco_dep=240`, `pvr_clear_ms=0` and
+`pvr_pow_state=1`, while scanout remains `drv=boot-fb`.
+
+## Phase 5 TQ_3D blit / RGBA8 copy
+
+The vendor `TQ_3DCopyBlitCore` payload was reversed under qemu-riscv64
+(`/tmp/opencode/pvr/blit_capture/`): a 16x16 linear RGBA8 blit uses the
+precompiled USC fragment from `rgx.sh.36.50.54.182` (shader index 372 at
+USC offset `0xb888`, mapped at `0xE00004b000`) plus a PDS page containing:
+
+- `+0x000` texture-state DMA descriptor pointing at a General-heap image
+  state block (`0x1000c0000` for the test),
+- `+0x100` PDS shader task referencing the USC fragment,
+- `+0x200` pixel-event program referencing the EOT page at `0xE000010040`,
+- `+0x300` static 2-word PDS UniTex program.
+
+The General state block holds the source surface address/format/stride; the
+destination surface is programmed through `PBE_WORDX_MRTY` and the pixel-event
+program words 2/3.  The test copies a 16x16 pattern from
+`0x100080000` to `0x100090000`.
+
+**PDS/USC execution bases:** the firmware's GPU init routine that writes
+`RGX_CR_PDS_EXEC_BASE` (`0x610`) and the three USC code-base registers
+(`0x4008`, `0x4010`, `0x4028`) from SYSINIT `sPDSExecBase`/`sUSCExecBase` is
+not executed by this minimal boot path.  Programming them from the host works,
+but the TQ job / context switch clears them to zero afterwards.  They must be
+programmed immediately before each TQ_3D KICK; when zero, PDS/USC fetches fault
+at their 32-bit offsets (`0x10000`, `0x4b880`, ...).  A proper fix is to trigger
+the firmware GPU init or understand the context-restore clearing.
+
+Hardware validation on VisionFive 2 (hot-reloaded `gpu-srv`):
+
+```
+[pvr-rogue] phase4 clear=ok dest_va=0x0000000100080000 ... word=0xff4080ff mismatch=0
+[pvr-rogue] phase5 blit=ok dst_va=0x0000000100090000 mmu=ok sync=0xfffffff9 submitted=1 slot=6 rtn=0x00000000 cco_rd=440 cco_dep=440 ufo=0x55aa1234 word=0xa5000000 mismatch=0 poll_ms=0
+```
+
+`/dev/fb0/ctl` reports `pvr_blit=ok`, `pvr_blit_mismatch=0`,
+`pvr_blit_word=0xa5000000`.  Scanout still remains `drv=boot-fb`.
+
+## Phase 6 persistent runtime and gpu-srv pipe integration
+
+`runtime_selftest()` in `boot.cc` creates system BOs through the persistent
+runtime (`rt.cc`), clears four RGBA8 targets (16x16, 64x64, 256x128 with a
+320-texel stride, and 1280x1024) with the TQ_3D solid-clear path and verifies
+every pixel:
+
+```
+[pvr-rogue] phase6 clear=ok w=16 h=16 stride=16 ... mismatch=0
+[pvr-rogue] phase6 clear=ok w=64 h=64 stride=64 ... mismatch=0
+[pvr-rogue] phase6 clear=ok w=256 h=128 stride=320 ... mismatch=0
+[pvr-rogue] phase6 clear=ok w=1280 h=1024 stride=1280 ... mismatch=0
+```
+
+The system-BO arena maps SHM pages through a dedicated client GPU VA window
+(PC slot `0x100`, base `0x4000000000`, 512 MiB) with per-page `kPteSlcBypass`.
+VisionFive 2 has no RISC-V MAE attribute bits, so CPU caches are not coherent
+with the GPU: `kAdvCacheFlush` (L1 eviction sweep plus L2 `FLUSH64`) is issued
+over the BO range before every GPU access and again after the GPU completes
+before CPU reads.  Without the pre/post flushes, stale cached sentinel lines
+overwrite or hide the GPU clear.
+
+JH7110 exposes an uncached DRAM alias at `pa + 0x4_00000000` (the
+`uncached-offset` in the `cache-controller@2010000` device-tree node; the
+framebuffer path already uses it).  The kernel direct/identity map includes
+that alias, maps `kMapWc` user SHM pages in the alias range, and skips
+`kAdvCacheFlush` cache maintenance for pages whose PTE resolves to the alias
+while keeping the `fence iorw, iorw`.  Because SHM pages are zeroed through
+the cached direct map (`phys_zero`) and may still be dirty in L1/L2, the map
+path cleans and invalidates each contiguous base-physical run once before
+returning the `kMapWc` mapping; without that clean, sparse dirty lines wrote
+back over GPU clears (for example 48/32768 and 3232/1310720 mismatches).
+The GPU sees the base physical address and the CPU sees the uncached view;
+client shared buffers and `kDmaAlloc` buffers mapped without `kMapWc` still
+take the cached path and flush.  Without the uncached mapping the flush cost
+is the full-screen bottleneck: `vf2_cache_clean` (512 KiB L1 evict plus one
+MMIO `FLUSH64` per 64 bytes) takes roughly a second per 5 MiB, giving ~69.2 s
+for `gltest` and ~4.3 s per `glgears` frame.  On hardware with the alias
+mapping and base-page clean, `gltest` takes ~4.7 s (29 passed) and two
+`glgears` frames take 1097 ms (~549 ms/frame; `ms=1097`), with the remaining
+time in cached DMA/shared-buffer flushes and software fallbacks.
+
+The client CCB wraps with a `RGXFWIF_CCB_CMD_TYPE_PADDING` header whose size is
+the remaining bytes minus the 16-byte header, followed by the next command at
+offset 0; the TQ_3D clear block is `0xB0` bytes plus a `0x18`-byte UPDATE.
+
+`pipe.cc` installs the gpu-srv raster-tier hooks only after the runtime
+self-test passes:
+
+- `hw_sys_take/give` hand out system BOs with `sys_used` accounting and
+  `sys_reach = 512 MiB`; OOM is declined before writes.
+- `pipe_raster_clear` accepts single-sample 16-aligned linear RGBA8/BGRA8
+  targets without a partial scissor, packs the clear colour with
+  `sw::sw_pack_clear()` and submits the synchronous TQ_3D clear.  Anything
+  else returns `kDeclined` so gpu-srv clears it in software.
+- `pipe_raster` accepts programmable draws for the supported shader subset
+  (below) and declines unsupported state to the software fallback.
+- `pipe_caps` reports `kSm3` with `kPipeFeatHw | kPipeFeatFallback` and
+  conservative limits; no unsupported features are advertised.
+
+The runtime selftest also runs 45 consecutive 16x16 clears to cross the 8 KiB
+client CCB wrap (`phase6 wrap=ok`).  After the UFO write, the firmware still
+finishes its post-job context state restore, which clears the PDS/USC
+execution bases; the host polls those CRs back to zero and then waits 5 ms
+before the next host write of `0x610`/`0x4008`/`0x4010`/`0x4028` and KICK.
+A 1 ms settle occasionally raced the restore and left the next job fetching
+at `0x10000` or resetting a context; the 5 ms settle passed repeated service
+reloads and the full self-test.
+
+Hardware validation via `gltest.elf` and `glsuite.elf` over gpu-srv:
+
+```
+[gltest] SUMMARY: 29 passed, 0 failed
+[glsuite] SUMMARY: 98 passed, 4 failed, 96 skipped
+```
+
+`gltest` runs its window clears on the legacy path, while `glsuite` exercised
+78 `pipe_raster_clear` submissions (`/dev/fb0/ctl` reported `pvr_rt_clears`
+rising from 49 to 127 with `pvr_rt_clear_fail=0`; the 49 include the boot
+selftest).  `/dev/fb0/ctl` reports `info=pvr-rogue-raster`,
+`pvr_sys_used_kib=0` after the client exits and `pvr_sys_limit_kib=524288`.
+The synchronous driver leaves `hw_fence/hw_fence_passed` null: with
+synchronous completion there is no pending GPU work, and omitting them lets
+`gem_close` release system BOs immediately instead of deferring them until a
+reap that needs `hw_rest`.
+
+## Phase 7 programmable 3D rasterization
+
+`gpu/drivers/pvr-rogue/tri.cc` (alias `raster::selftest`) initializes the
+programmable render tier after the Phase 6 clears pass.  The renderer builds
+and submits TA/3D jobs from host-addressed linear BOs:
+
+- `raster.cc` owns the per-draw general state page (`0x200000000`): VDM state
+  at `+0x34000`, TA state at `+0x35000`, index/vertex buffer pages, region
+  headers, TPC array, PM freelists and PPP state at `+0x17000`; the PDS code
+  page is at `kPdsExecHeapBase + 0x4000`, the USC code page at
+  `kUscExecHeapBase + 0x18000` (vertex program at +0, fragment program at
+  +0x1000).  The static capture fixtures in `tri_capture.cc` / `cs_data.cc`
+  provide the vendor context-switch, VDM state, PPP baseline, index/vertex
+  state and terminate blobs; per-draw code fills in the dynamic fields.
+- `pds.cc` builds the PDS programs: vertex passthrough attribute fetch from
+  the per-draw vertex buffer, triangle pixel-kick, pixel-event/EOT target
+  state and the generic varying coefficient program.
+- `usc.cc` compiles the supported fragment subset (one `kColor0` output, up
+  to four vec4 varying inputs, `Mov`/`Max`/`Min`/`Mul`/`Add`/`Mad`/`Fma`,
+  swizzles, immediates and saturate) and emits `DITR`/pixel-output code.
+- `sw_pipe` prepares host vertices, triangles, clipping and up to four
+  varying inputs; `pipe.cc::hook_raster` validates the target/depth surfaces
+  and state, then calls `raster::submit`.
+
+### Vertex/output layout and state
+
+The vertex shader is constructed per draw at USC+0.  It copies the input
+`vi0..viN` (vertex-buffer dwords `x, y, z, inv_w`, then each vec4 varying) to
+logical output dwords `0..`, using the 12-byte template
+`66 60 08 <out> d0 3f 87 <0x80|input> 04 00 00 00`, and appends the original
+`usc.cpu[0x48..0x68]` tail (output 1, padding and output 0 END).  Outputs
+`0..3` are the clip position; perspective draws add `inv_w` at output 4 and
+put the N varying inputs at `5+4j`; non-perspective draws put them at
+`4+4j`.  Input/vertex stride is `16 + 16*N` bytes and
+`out_count = 4 + 4*N + (perspective ? 1 : 0)`.
+
+The dynamic state fields are:
+
+- VDM state 0 `0x4c000000 | (cam_size << 7)`; state 4 is `out_count`; state 5
+  packs `max_inst`, `unified = (4 + 4*N + 3) / 4`, and the phase word, using
+  the Mesa pvr_calculate_common_geometry_state sizing for the output count.
+- PPP `OUTPUT_SEL` at `kGenPppOff + 0x38` is `out_count << 24`;
+  `TA_STATE_VARYING0` at `+0x3c` is `out_count - 4` (`f32_linear`); the
+  varying-size word at `+0x24` carries `pds_varyingsize` and `usc_varyingsize`;
+  `ppp_terminate()` supplies `+0x54`/`+0x58`; PDS data +0x08/+0x0c and USC
+  +0x486/+0x498 carry the PBE target address; USC +0x550/+0x558 carry the
+  target texture state.
+- For perspective draws, the generic PDS coefficient program emits a W
+  iterator (`0x03000000`, destination 0) and one 4D Gouraud perspective
+  iterator per input (`0x030d0000 | (off << 8) | off`, `off = 2 + 8*j`,
+  destination `1 + 4*j`).  Non-perspective draws use
+  `0x030c0000 | (off << 8) | off`, `off = 8*j`, destination `4*j`; the data
+  block is rounded to `ALIGN(2 * niter, 4)` dwords.  USC coefficients map
+  input `j` component `c` to `4 + 16*j + 4*c` for perspective (the
+  `DITR` mode is 2 for component 0 and 3 for the other components) or
+  `16*j + 4*c` for non-perspective; PPP `usc_varyingsize =
+  ceil(((perspective ? 4 : 0) + 16*N) / 16)` and `pds_varyingsize =
+  coeff_dwords / 4`.
+
+### Depth testing, clears and render state
+
+Depth targets are linear, 16-aligned `width`/`height` buffers with tight
+`pitch == width * bpp` and the same size as the colour target.  The supported
+formats are Z24S8 (low 24 bits depth, high 8 bits stencil), Z16 and Z32F.
+The TQ_3D clear path programs `ISP_ZLSCTL` with the tile extents
+`((w/16 - 1) << 3) | ((h/16 - 1) << 27)`, load/store format bits 23/25
+(1 = 24BITINT, 2 = 16BITINT, 0 = F32Z), load/store enables bits 15/19 and
+`forcezload`/`forcezstore` bits 1/2; twiddled bits 13/17 stay zero for
+linear memory and `RENDERFLAGS_DEPTHBUFFER` (`ui32Flags = 0x80`) enables the
+depth buffer.  The per-draw PPP ISPA words at `kGenPppOff + 0x0c` (front)
+and `+0x14` (back) encode the depth compare and write-disable mask as
+`(cmp << 17) | (write ? 0 : 1 << 21)`; the TA compare order matches
+`abi::PipeCompare`.
+
+The firmware SLC is not coherent with CPU writes and is virtually indexed
+across context switches (`SLC_VIVT`).  A `RGXFWIF_KCCB_CMD_SLCFLUSHINVAL`
+(`0x2abc0068`) is therefore issued before the first raster job and before
+every raster submit; without it repeated raster draws can trigger
+`fwccb ctxreset ... dm=3 fault=0x4080` or feed stale zeros to the PDS fetch.
+The same SLC flush/invalidate and `slc_flush_inval()` are required around
+TQ_3D clears and pixel draws.
+
+`hook_resolve` waits for the GPU to go idle and flushes the GPU range before
+CPU reads; `hook_discard` flushes CPU writes before the GPU reads them.
+`pipe_srv` calls `discard_host_targets()` after a software draw or clear so
+the next hardware operation sees the CPU result in the alias/DRAM view.
+
+### Hardware validation and current limits
+
+The raster selftest in `raster.cc` validates (all on hardware with
+perspective/multi-varying enabled):
+
+```
+[pvr-rogue] raster case=0..2 ok ...
+[pvr-rogue] raster big small=ok px=0xff404080 full=ok px=0x80008000
+[pvr-rogue] raster depth=ok sub=1111 p1=0xffff0000 p2=0xffff0000 p3=0xff00ff00 p4=0xff00ff00
+[pvr-rogue] raster persp=ok sub=ok grad=0xffd41515 want=0xffd51515 cnst=0xff407fbf wantc=0xff4080bf bbox=8,4-119,55
+[pvr-rogue] raster persp2=ok sub=ok got=0xff1515d4 want=0xff1515d5
+[pvr-rogue] raster persp2n=ok sub=ok got=0xff20409f want=0xff20409f
+[pvr-rogue] raster selftest=ok draws=12 fail=0
+```
+
+The first two perspective lines are within ±1 LSB of the software reference;
+the two-input perspective and non-perspective cases exercise the multi-input
+coefficient/DITR mapping.  `gltest.elf` reports `29 passed, 0 failed`,
+`glsuite.elf` reports `98 passed, 4 failed, 96 skipped`, and `glgears.elf 2`
+renders two double-buffered frames without a GL error.  The gpu-srv counters
+after `gltest` are `pipe_hw=15 pipe_sw=18`; after a gpu-srv reload,
+`gltest` and `glgears 2`, they are `pipe_hw=33 pipe_sw=18` (glgears adds 18
+hardware draws with no software declines).  Software fallbacks remaining in
+`gltest` are `unsupported_shader_resources=10` (textures/samplers and other
+resources), `blending_or_colour_mask=5`, `scissor_or_clipping=1`,
+`clear_target_mapping=1`, `target_layout_or_format=1` and
+`negated/absolute_source_operand=1`.
+
+The driver does not advertise GL/Vulkan capabilities it cannot execute:
+`pipe_caps` reports level `kSm3`, `kPipeFeatHw | kPipeFeatFallback` and
+conservative limits (`max_tex_size=4096`, one colour target, 16
+attributes/varyings, 256 cbuf vec4s, 32 temps, sample count 1, no vertex
+shader units), and unsupported states are declined before any GPU write.
+Scanout remains `drv=boot-fb` and software GL/Vulkan remains the fallback.
+`glgears --verify` currently fails on the single-buffer path (`reason=gl err=502`,
+~9-10 mismatches per frame), while the double-buffered `glgears 2` path runs
+(1097 ms for two frames, ~549 ms/frame with the uncached alias path).  The
+remaining frame time is dominated by cached DMA allocations and client
+shared-buffer flushes; those still need the alias treatment or a different
+coherence path for further speedup.
+
+Host checks run on the build host:
+
+```sh
+sh gpu/drivers/pvr-rogue/test/usc_test.sh
+sh gpu/drivers/pvr-rogue/test/target_test.sh
+```
+
 ## Source references
 
 - `hal/riscv64/visionfive2/board.cc` — `vf2_gpu_probe()`, `vf2_devices()` and the
-  `vf2.gpu` command-line gate.
-- `gpu/drivers/pvr-rogue/regs.h`, `fw_defs.h`, `fw_image.h`, `boot.h`, `boot.cc`,
-  `driver.cc`, `gpu/drivers/probe.cc` — Phase 0 probe and Phase 1 firmware boot.
+  `vf2.gpu` command-line gate; `uncached_dram_offset` (`0x4_00000000`) for the
+  JH7110 uncached DRAM alias.
+- `gpu/drivers/pvr-rogue/regs.h`, `fw_defs.h`, `fw_image.h`, `mmu.h`, `boot.h`,
+  `boot.cc`, `driver.cc`, `rt.h`, `rt.cc`, `pipe.h`, `pipe.cc`,
+  `gpu/drivers/probe.cc` — Phase 0 probe, Phase 1 firmware boot, Phase 2 GPU
+  MMU / shader-memory setup and the persistent runtime / gpu-srv pipe hooks.
+- `gpu/drivers/pvr-rogue/tri.cc`, `tri.h`, `tri_capture.cc`, `tri_capture.h`,
+  `cs_data.cc`, `cs_data.h`, `raster.cc`, `raster.h`, `pds.cc`, `pds.h`,
+  `usc.cc`, `usc.h`, `target.h` — programmable raster tier: captured vendor
+  state/context-switch fixtures, PDS/USC program builders, VDM/PPP/pixel
+  state encoding and hardware depth clears; `gpu/core/util/sw_pipe.{cc,h}`
+  provides the shared triangle/varying preparation.
+- `hal/riscv64/common/hal.cc` — uncached DRAM alias mapping for `kMapWc`
+  pages (`include/hal/hal.h`, `hal/riscv64/common/platform.h`), with the
+  `kAdvCacheFlush` alias bypass in `kern/main.cc`.
 - `include/abi/platform.h` — `kPlatformPvrRogue = 13`, `PlatformDevInfo` and
   `kDevMapPlatform`.
 - StarFive DDK 1.19 reference under the StarFive kernel tree's
@@ -155,10 +584,10 @@ sh gpu/drivers/pvr-rogue/test/fw_test.sh
 | Phase | Scope |
 |---|---|
 | 0 | Opt-in power/clock/reset bring-up in the platform layer and read-only BVNC identification probe (done) |
-| 1 | MIPS firmware image parsing/loading, page table and boot handshake; fault register logging; IRQ 82 claim/clear and runtime handshake are next |
-| 2 | GPU MMU/page tables, DMA memory management through `gpu-srv`, command buffers and job submission |
-| 3 | Hardware 2D/3D pipe hooks (render targets, shader/fragment and vertex stages, textures), fence/completion and recovery |
-| 4 | Scanout/display integration and KMS/DRM capability exposure; GL/Vulkan validation and performance/power management |
+| 1 | MIPS firmware image parsing/loading, page table, boot handshake, IRQ 82 claim/clear and KCCB health-check runtime handshake (done; fault recovery/watchdog remain for later) |
+| 2 | GPU MMU/page tables, DMA memory management through `gpu-srv`, shader/TQ memory, client contexts, command buffers and job submission (done through the persistent sys-BO runtime, TQ_3D clear/blit and gpu-srv hooks) |
+| 3 | Hardware 3D pipe hooks (render targets, fragment and vertex stages, depth test/write/clear, perspective-correct multi-varying programs done; textures/samplers, blending/colour mask, scissor, clear layout mapping, negated/absolute operands and GL/Vulkan validation remain) |
+| 4 | Scanout/display integration and KMS/DRM capability exposure; full GL/Vulkan validation and performance/power management (uncached DRAM alias mapping for system BO flushes is validated on hardware: `gltest` ~4.7 s, `glgears 2` `ms=1097` for two frames; cached DMA/shared-buffer flushes and software fallbacks remain) |
 
 Until those phases land, keep `vf2.gpu` off for normal boots and treat the
 firmware boot log/status as a bring-up aid.

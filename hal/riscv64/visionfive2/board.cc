@@ -357,4 +357,5 @@ constinit const riscv::Board riscv::kBoard{
     .pci_addr_valid = vf2_pci_addr_valid,
     .reboot = vf2_reboot,
     .hide_pci_rc_bars = true,
+    .uncached_dram_offset = 0x400000000ULL,
 };

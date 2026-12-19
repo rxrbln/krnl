@@ -1121,6 +1121,21 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrInval;
         }
     }
+    // kMapWc pages are mapped through the uncached DRAM alias.  Their base
+    // physical pages were zeroed via the cached direct map (phys_zero) and
+    // may still have dirty cache lines; flush them now so they cannot write
+    // back over later GPU output, then the alias accesses stay coherent.
+    if (want_wc && g_boot->uncached_ram_size != 0 && g_hal->cache_clean) {
+        for (size_t p = 0; p < map_pages;) {
+            const hal::PhysAddr base = shm_page_pa(sid, p);
+            size_t n = 1;
+            while (p + n < map_pages && base &&
+                   shm_page_pa(sid, p + n) == base + static_cast<hal::PhysAddr>(n) * page_sz)
+                ++n;
+            if (base) g_hal->cache_clean(base, n * page_sz);
+            p += n;
+        }
+    }
     kern::ShmRef* r = vm.shm(sid);
     r->va = va;
     r->pages = static_cast<uint32_t>(map_pages);
@@ -1861,8 +1876,11 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
             const uint64_t fb_alias = g_boot->fb_uncached_phys;
             const uint64_t fb_span = fb_alias ? ((static_cast<uint64_t>(g_boot->fb_pitch) * g_boot->fb_height + page_sz - 1u) &
                                                  ~(static_cast<uint64_t>(page_sz) - 1u)) : 0;
-            const bool uncached_alias = fb_alias != 0 && flush_pa >= fb_alias && flush_pa + flush_len <= fb_alias + fb_span;
-            if (!uncached_alias) {
+            const bool fb_uncached = fb_alias != 0 && flush_pa >= fb_alias && flush_pa + flush_len <= fb_alias + fb_span;
+            const bool ram_uncached = g_boot->uncached_ram_size != 0 &&
+                flush_pa >= g_boot->uncached_ram_base &&
+                flush_pa + flush_len <= g_boot->uncached_ram_base + g_boot->uncached_ram_size;
+            if (!fb_uncached && !ram_uncached) {
                 // Cache maintenance can take milliseconds for a full screen. Do not
                 // hold the global kernel lock while it runs: RT timer wakeups need it.
                 if (release_lock) kern_lock_release();

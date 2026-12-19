@@ -28,11 +28,12 @@ context of the boot hart from `interrupts-extended`. A board adds
 | Interrupts | PLIC at `0x0c000000`, `sifive,plic-1.0.0`, 136 sources. `interrupts-extended` has cpu0 M at context 0, then M/S pairs for harts 1..4; the U74 S-mode context is `2 * hw_hart` |
 | Timer | `/cpus/timebase-frequency = <4000000>` (250 ns) |
 | Display | DC8200/HDMI TX initialized by U-Boot; kernel reconfigures it to native 1280×1024@60 (108 MHz pixel clock) and draws the `assets/LogoRopa.png` boot splash (`hal/riscv64/visionfive2/boot_logo.S`) |
+| GPU | PowerVR BXE-4-32 (Rogue) at `0x18000000` (1 MiB), IRQ 82, BVNC 36.50.54.182; opt-in behind the `vf2.gpu=1` / `vf2.gpu` kernel command line (and `gpu-srv`), with firmware boot, TQ_3D clears, linear RGBA8/BGRA8 programmable rasterization, depth test/write/clear and perspective-correct multi-varying shaders in a raster tier; scanout and unsupported GL/Vulkan state still stay on boot-fb and the software fallback, and no unsupported GL/Vulkan caps are advertised; see `docs/pvr-rogue.md` |
 | Storage | microSD on SDIO1 (`0x16020000`, IRQ 75) with the DesignWare MSHC block driver in `blk/drivers/starfive-mmc`; GPT partitions appear as `/dev/blk0p*`, and partition 3 (the FAT boot volume) is auto-mounted at `/fat` rw |
 | Ethernet | GMAC0 at `0x16030000`, IRQ 7, external YT8531 PHY (RGMII, vendor tuning and PCB-rev-B TX clock mux), DHCP via `net-srv` |
 | USB/PCIe | pcie0 ECAM at `0x9_40000000` (pcie1 unused); U-Boot `pci enum` brings up the VL805 xHCI controller before `go` |
 | Reboot | `/dev/power` `reboot` resets via the JH7110 watchdog; `poweroff` uses SBI SRST shutdown (AXP15060 PMIC) |
-| Not supported yet | eMMC, GPIO/PWM, RTC (the clock-free `/dev/rtc` stays at the default epoch), GPU acceleration |
+| Not supported yet | eMMC, PWM, RTC (the clock-free `/dev/rtc` stays at the default epoch), GPU scanout/DRI and full GL/Vulkan acceleration (the opt-in Rogue raster tier handles linear programmable draws, depth and clears; textures/samplers, blending/colour mask, scissor, clear layout mapping and negated/absolute operands still fall back to software on boot-fb) |
 
 ## Building
 
@@ -89,7 +90,9 @@ reaches the page allocator.
   block and all ranges of `/reserved-memory`.
 - Maps `[0, 0x40000000)` and a PCIe ECAM slot above the first GiB as supervisor MMIO in the
   identity map, maps DRAM from `0x40000000` with 2 MiB pages, and maps all RAM into the kernel
-  direct map (Sv48 if supported, Sv39 otherwise; the U74 uses Sv39).
+  direct map (Sv48 if supported, Sv39 otherwise; the U74 uses Sv39).  The JH7110 uncached
+  DRAM alias (`pa + 0x4_00000000`) is mapped alongside it so `kMapWc` pages (framebuffer and
+  Rogue system BOs) can use the uncached view without L2 cache flushes.
 - Reconfigures the DC8200 pixel clock/PLL and HDMI timing to 1280×1024@60, flushes the SiFive
   L2 cache lines covering the framebuffer and paints the boot logo.
 - Enables the PLIC IRQs and delegates device MMIO through `/dev/bus`/`kDevMap`.

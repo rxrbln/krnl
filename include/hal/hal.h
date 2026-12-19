@@ -217,6 +217,8 @@ struct BootInfo {
     uint32_t platform_device_count = 0;
     uint32_t console_flags = 0;
     PhysAddr dma_limit = 0; // If nonzero, usable pages below this address are reserved for uncached DMA.
+    PhysAddr uncached_ram_base = 0; // Base of optional uncached DRAM alias window
+    uint64_t uncached_ram_size = 0; // Size of optional uncached DRAM alias window
 };
 
 // Topology of one CPU as decoded by the arch HAL (x86: CPUID/APIC ID, Linux-compatible ids).

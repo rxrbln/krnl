@@ -265,6 +265,17 @@ void map_ram() {
         for (size_t i = 0; i < 512 && pa + i * kMega < end; ++i) l1[i] = make_pte(pa + i * kMega, ram_flags);
         g_direct_l2[pa >> 30] = make_pte(ptr_phys(l1), kPteV);
     }
+    // Some SoCs (JH7110) expose an uncached alias of DRAM at pa + offset.
+    // Map it into the kernel identity/direct maps so copy_to/from_user and
+    // device DMA share the same uncached view of kMapWc pages.
+    const uint64_t uoff = riscv::kBoard.uncached_dram_offset;
+    if (uoff && (uoff & (kGiga - 1u)) == 0 && (first & (kGiga - 1u)) == 0 && (end & (kGiga - 1u)) == 0) {
+        for (uint64_t pa = first; pa < end; pa += kGiga) {
+            const uint64_t alias = pa + uoff;
+            if (alias < kIdentityMax && (alias >> 30) < 512 && !g_kern_l2[alias >> 30])
+                g_kern_l2[alias >> 30] = make_pte(alias, ram_flags);
+        }
+    }
 }
 
 // Numbers the harts, the boot hart first, and allocates their records.
@@ -530,7 +541,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         pte_flags |= (flags & hal::kMapDevice)
             ? ((flags & hal::kMapWriteCombine) ? kTheadNc : kTheadSo)
             : kTheadCache;
-    }
+    } else if ((flags & hal::kMapWriteCombine) && riscv::kBoard.uncached_dram_offset &&
+               pa >= g_hw.ram_base && pa < g_hw.ram_end)
+        pa += riscv::kBoard.uncached_dram_offset; // uncached DRAM alias for DMA buffers
 
     *pte_ptr = make_pte(static_cast<uintptr_t>(pa), pte_flags);
     tlb_page_changed(r, aspace, va);
@@ -1183,6 +1196,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
         .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,
         .platform_device_count = static_cast<uint32_t>(g_fdt_dev_count),
+        .uncached_ram_base = riscv::kBoard.uncached_dram_offset && g_hw.ram_end > g_hw.ram_base
+            ? g_hw.ram_base + riscv::kBoard.uncached_dram_offset : 0,
+        .uncached_ram_size = riscv::kBoard.uncached_dram_offset && g_hw.ram_end > g_hw.ram_base
+            ? g_hw.ram_end - g_hw.ram_base : 0,
     };
 
     if (riscv::kBoard.devices) riscv::kBoard.devices(boot);

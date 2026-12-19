@@ -1677,6 +1677,17 @@ bool resolve_host_targets(fb::FbDev* dev, const pipe::State& st) {
     return !st.stencil.valid() || dev->pipe_resolve_host(dev, st.stencil.mem.vram, st.stencil.mem.size);
 }
 
+// Host (software) writes to the targets must be published to a host raster driver.
+void discard_host_targets(fb::FbDev* dev, const pipe::State& st) {
+    if (!dev->pipe_discard_host) return;
+    for (uint32_t i = 0; i < st.ncolor; ++i) {
+        const auto& c = st.color[i];
+        if (c.valid()) dev->pipe_discard_host(dev, c.mem.vram, c.mem.size);
+    }
+    if (st.zs.valid()) dev->pipe_discard_host(dev, st.zs.mem.vram, st.zs.mem.size);
+    if (st.stencil.valid()) dev->pipe_discard_host(dev, st.stencil.mem.vram, st.stencil.mem.size);
+}
+
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& d, uint32_t& budget) {
     if (d.prim > abi::PipePrim::kPatches || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
@@ -1750,6 +1761,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
             pc.st.count_samples = false;
         }
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
+        if (result == fb::FbDev::RasterResult::kDeclined && dev->pipe_reason) sw_used_driver(dev, kOpDraw);
     }
     gpu_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_lost) return abi::kErrReset;
@@ -1768,6 +1780,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     if ((sm.base && !host.resolve(*dev, pc.st)) ||
         !g_sw_backend.draw(host.copy ? nullptr : sm.base, host.copy ? UINT64_MAX : sm.extent,
                            host.copy ? *host.copy : pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
+    discard_host_targets(dev, pc.st);
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) {
         if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsGenerated, i)) q->sw += prims.stream[i].generated;
         if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsWritten, i)) q->sw += prims.stream[i].written;
@@ -1789,6 +1802,7 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
         const auto result = dev->pipe_raster_clear(dev, st, c);
         if (result == fb::FbDev::RasterResult::kSubmitted) return 0;
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpClear), abi::kErrInval;
+        if (result == fb::FbDev::RasterResult::kDeclined && dev->pipe_reason) sw_used_driver(dev, kOpClear);
     }
     // Let a native full clear replace resident depth tiles without a writeback.
     if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
@@ -1813,7 +1827,9 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
     if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() && st.color[0].mem.vram <= 0xffffffffu &&
         st.color[0].width == dev->width && st.color[0].height == dev->height)
         dev->hw_sync_front(dev, static_cast<uint32_t>(st.color[0].mem.vram), 0u, 0u, dev->width, dev->height);
-    return g_sw_backend.clear(sm.base, sm.extent, st, c) ? 0 : abi::kErrInval;
+    if (!g_sw_backend.clear(sm.base, sm.extent, st, c)) return abi::kErrInval;
+    discard_host_targets(dev, st);
+    return 0;
 }
 
 // Compute shader, stage 2 constants and textures, storage buffers and images the shader declares.

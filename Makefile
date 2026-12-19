@@ -2185,6 +2185,14 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mali_bifrost.o \
 	$(USER_DIR)/fb_pvr_rogue.o \
 	$(USER_DIR)/fb_pvr_rogue_boot.o \
+	$(USER_DIR)/fb_pvr_rogue_rt.o \
+	$(USER_DIR)/fb_pvr_rogue_pipe.o \
+	$(USER_DIR)/fb_pvr_rogue_tri.o \
+	$(USER_DIR)/fb_pvr_rogue_raster.o \
+	$(USER_DIR)/fb_pvr_rogue_tri_capture.o \
+	$(USER_DIR)/fb_pvr_rogue_cs_data.o \
+	$(USER_DIR)/fb_pvr_rogue_pds.o \
+	$(USER_DIR)/fb_pvr_rogue_usc.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
@@ -2345,7 +2353,39 @@ $(USER_DIR)/fb_pvr_rogue.o: gpu/drivers/pvr-rogue/driver.cc gpu/drivers/pvr-rogu
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_pvr_rogue_boot.o: gpu/drivers/pvr-rogue/boot.cc gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/fw_image.h gpu/drivers/pvr-rogue/regs.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/read_all.h user/common/vec.h
+$(USER_DIR)/fb_pvr_rogue_boot.o: gpu/drivers/pvr-rogue/boot.cc gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/fw_image.h gpu/drivers/pvr-rogue/mmu.h gpu/drivers/pvr-rogue/regs.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/read_all.h user/common/vec.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_rt.o: gpu/drivers/pvr-rogue/rt.cc gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/mmu.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_pipe.o: gpu/drivers/pvr-rogue/pipe.cc gpu/drivers/pvr-rogue/pipe.h gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/raster.h gpu/drivers/pvr-rogue/usc.h gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/mmu.h $(FB_DRV_H) gpu/core/util/sw_pipe.h gpu/core/pipe.h gpu/core/shader/ir.h $(ABI_HDRS) user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_tri.o: gpu/drivers/pvr-rogue/tri.cc gpu/drivers/pvr-rogue/tri.h gpu/drivers/pvr-rogue/raster.h gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/boot.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_raster.o: gpu/drivers/pvr-rogue/raster.cc gpu/drivers/pvr-rogue/raster.h gpu/drivers/pvr-rogue/tri.h gpu/drivers/pvr-rogue/tri_capture.h gpu/drivers/pvr-rogue/cs_data.h gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/mmu.h gpu/drivers/pvr-rogue/pds.h gpu/drivers/pvr-rogue/usc.h gpu/drivers/pvr-rogue/target.h $(FB_DRV_H) gpu/core/shader/ir.h gpu/core/util/sw_pipe.h gpu/core/pipe.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_tri_capture.o: gpu/drivers/pvr-rogue/tri_capture.cc gpu/drivers/pvr-rogue/tri_capture.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_cs_data.o: gpu/drivers/pvr-rogue/cs_data.cc gpu/drivers/pvr-rogue/cs_data.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_pds.o: gpu/drivers/pvr-rogue/pds.cc gpu/drivers/pvr-rogue/pds.h gpu/drivers/pvr-rogue/target.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rogue/usc.h gpu/core/shader/ir.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

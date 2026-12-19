@@ -35,10 +35,23 @@ struct RasterVertex {
     float x, y, z, inv_w; // window coordinates and reciprocal clip w
     float value[4];
 };
+constexpr uint32_t kMaxRasterInputs = 4u;
+struct RasterInput {
+    uint32_t off = 0, off_back = 0;
+    bool flat = false;
+    bool np = false;
+};
 struct RasterBatch {
     Vec<RasterVertex> vertices;
     uint32_t input = 0, limit = 0;
     pipe::Rect clip{};
+    bool perspective = false; // the selected varying is perspective-corrected
+    // Multi-input packing: when ninputs > 1, inputs[0] is stored in
+    // RasterVertex::value and inputs[1..] in `extra` ((ninputs-1)*4 floats per
+    // vertex, in vertex order).
+    uint32_t ninputs = 0;
+    RasterInput inputs[kMaxRasterInputs]{};
+    Vec<float> extra;
 };
 bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw);
 bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch);

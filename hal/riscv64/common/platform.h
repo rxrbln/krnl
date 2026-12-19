@@ -88,6 +88,7 @@ struct Board {
     bool hide_pci_rc_bars = false;           // the ECAM host bridge exposes non-resource BAR0/1
     bool mae_pt_bits = false;                // XuanTie C906 MAE PTE memory-type bits
     bool sv39_only = false;                  // CPU has no Sv48
+    uint64_t uncached_dram_offset = 0;       // optional uncached DRAM alias (pa + offset)
 };
 extern const Board kBoard; // board.cc
 
