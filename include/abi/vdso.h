@@ -59,6 +59,17 @@ constexpr uint32_t kCpuSha512 = 1u << 3;
 constexpr uint32_t kCpuSha1 = 1u << 4;
 constexpr uint32_t kCpuAesDecrypt = 1u << 5; // RV64 Zknd is independent of Zkne
 
+// RV64 only. Vector crypto bits use the riscv_hwprobe EXT_0 positions.
+// kCpuRvv also guarantees kernel context switching for V.
+constexpr uint32_t kCpuRvv = 1u << 6;
+constexpr uint32_t kCpuZvbb = 1u << 17;
+constexpr uint32_t kCpuZvbc = 1u << 18;
+constexpr uint32_t kCpuZvkg = 1u << 20;
+constexpr uint32_t kCpuZvkned = 1u << 21;
+constexpr uint32_t kCpuZvknha = 1u << 22;
+constexpr uint32_t kCpuZvknhb = 1u << 23;
+constexpr uint32_t kCpuVectorCrypto = kCpuZvbb | kCpuZvbc | kCpuZvkg | kCpuZvkned | kCpuZvknha | kCpuZvknhb;
+
 inline uint32_t vdso_cpu_features() {
     const auto* features = reinterpret_cast<const uint32_t*>(kVdsoClockAddr + kVdsoCpuFeaturesOffset);
     return *features;

@@ -36,7 +36,13 @@ int main(int argc, char** argv) {
     expect("scalar ISA list", riscv::crypto_features(list, sizeof(list)),
            abi::kCpuAes | abi::kCpuClmul | abi::kCpuSha256 | abi::kCpuSha512);
     expect("legacy ISA", riscv::crypto_features(legacy, sizeof(legacy)), abi::kCpuAesDecrypt | abi::kCpuClmul);
-    expect("vector-only ISA", riscv::crypto_features(vector, sizeof(vector)), 0);
+    expect("vector-only ISA", riscv::crypto_features(vector, sizeof(vector)), abi::kCpuZvkned | abi::kCpuZvknha);
+    constexpr uint8_t full[] = "v\0zvbb\0zvbc\0zvkg\0zvkned\0zvknha\0zvknhb";
+    const auto all = riscv::crypto_features(full, sizeof(full));
+    expect("vector extensions", all, abi::kCpuVectorCrypto);
+    expect("no context switching", riscv::user_features(all | abi::kCpuAes, 0), abi::kCpuAes);
+    expect("V only", riscv::user_features(0, 16), abi::kCpuRvv);
+    expect("common vector extensions", riscv::user_features(all & abi::kCpuZvkg, 32), abi::kCpuRvv | abi::kCpuZvkg);
     expect("truncated ISA", riscv::crypto_features(list, sizeof(list) - 1), 0);
     std::vector<char> blobs[3];
     hal::fdt::FdtView trees[3];

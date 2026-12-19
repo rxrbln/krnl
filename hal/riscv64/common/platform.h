@@ -69,7 +69,7 @@ inline uint32_t plic_context(const uint8_t* pairs, uint32_t len, uint32_t hart_i
     return fallback;
 }
 
-// The current trap frame preserves scalar registers only. Never expose RVV here.
+// Advertise only named extensions. Full V and kernel support are checked separately.
 inline uint32_t crypto_features(const uint8_t* data, uint32_t len) {
     if (!data || !len || data[len - 1] != 0) return 0;
     uint32_t mask = 0;
@@ -88,9 +88,19 @@ inline uint32_t crypto_features(const uint8_t* data, uint32_t len) {
         if (ext("zknd")) mask |= abi::kCpuAesDecrypt;
         if (ext("zbc") || ext("zbkc")) mask |= abi::kCpuClmul;
         if (ext("zknh")) mask |= abi::kCpuSha256 | abi::kCpuSha512;
+        if (ext("zvbb")) mask |= abi::kCpuZvbb;
+        if (ext("zvbc")) mask |= abi::kCpuZvbc;
+        if (ext("zvkg")) mask |= abi::kCpuZvkg;
+        if (ext("zvkned")) mask |= abi::kCpuZvkned;
+        if (ext("zvknha")) mask |= abi::kCpuZvknha;
+        if (ext("zvknhb")) mask |= abi::kCpuZvknhb;
         ++pos;
     }
     return mask;
+}
+
+inline uint32_t user_features(uint32_t common, size_t vlenb) {
+    return vlenb ? common | abi::kCpuRvv : common & ~(abi::kCpuRvv | abi::kCpuVectorCrypto);
 }
 
 // Reads the device tree and passes each range of RAM to on_memory(base, size).
@@ -99,7 +109,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
                    OnMemory&& on_memory) {
     using hal::fdt::detail::str_eq;
     using hal::fdt::detail::str_starts_with;
-    bool all_vector = true, boot_vector = false;
+    bool all_vector = true;
     uint64_t cpu = ~0ULL, ram_base = ~0ULL, ram_end = 0;
     const uint8_t* plic_pairs = nullptr;
     uint32_t plic_len = 0, hart_intc = 0;
@@ -114,16 +124,10 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
         if (hal::fdt::is_cpu_node(n)) {
             uint32_t len = 0;
             auto* isa = n.prop("riscv,isa-extensions", &len);
+            all_vector &= has_vector(isa, len);
             if (!isa) isa = n.prop("riscv,isa", &len);
             common &= crypto_features(isa, len);
             if (n.get_reg(0, addr, size) && addr == boot_hart) found_boot = true;
-        }
-        if (hal::fdt::is_cpu_node(n)) {
-            uint32_t len = 0;
-            const auto* list = n.prop("riscv,isa-extensions", &len);
-            const bool v = has_vector(list, len);
-            all_vector &= v;
-            if (n.get_reg(0, addr, size) && addr == boot_hart) boot_vector = v;
         }
         if (n.depth == 1 && str_eq(n.name, "cpus")) {
             hw.timer_hz = n.prop_u32("timebase-frequency", static_cast<uint32_t>(hw.timer_hz));
@@ -153,7 +157,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
         }
     });
     hw.cpu_features = found_boot ? common : 0;
-    hw.vector = boot_vector && all_vector;
+    hw.vector = found_boot && all_vector;
     if (ram_end != 0) hw.ram_base = ram_base, hw.ram_end = ram_end;
     // Without a description: a machine and a supervisor context for every hart.
     hw.plic_context = plic_context(plic_pairs, plic_len, hart_intc, static_cast<uint32_t>(2u * boot_hart + 1u));
