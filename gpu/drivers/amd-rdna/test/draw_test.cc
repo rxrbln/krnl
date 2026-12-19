@@ -128,16 +128,6 @@ void packets() {
     assert(reg[0x28040 / 4] == 0x183 && reg[0x28800 / 4] == 0x66);
     assert(reg[0x28068 / 4] == 0x11 && reg[0x28070 / 4] == 0x11);
     uint32_t words[kDrawMaxDw]{};
-    // Adjacent register writes should keep this basic draw within 1 KiB.
-    const uint32_t n = emit_draw(words, kDrawMaxDw, s);
-    assert(n && n <= 256);
-    // Cut through every packet, including multi-register SETs.
-    for (uint32_t cap = 0; cap < n; ++cap) {
-        for (uint32_t i = cap; i < n; ++i) words[i] = 0xfeedface;
-        assert(!emit_draw(words, cap, s));
-        for (uint32_t i = cap; i < n; ++i) assert(words[i] == 0xfeedface);
-    }
-    assert(emit_draw(words, n, s) == n);
     auto bad = s;
     ++bad.pitch;
     assert(!emit_draw(words, kDrawMaxDw, bad));
@@ -153,6 +143,17 @@ void packets() {
     bad = s;
     bad.ps_user_count = 13;
     assert(!emit_draw(words, kDrawMaxDw, bad));
+
+    // Adjacent register writes should keep this basic draw within 1 KiB.
+    const uint32_t n = emit_draw(words, kDrawMaxDw, s);
+    assert(n && n <= 256);
+    // Cut through every packet, including multi-register SETs.
+    for (uint32_t cap = 0; cap < n; ++cap) {
+        for (uint32_t i = cap; i < n; ++i) words[i] = 0xfeedface;
+        assert(!emit_draw(words, cap, s));
+        for (uint32_t i = cap; i < n; ++i) assert(words[i] == 0xfeedface);
+    }
+    assert(emit_draw(words, n, s) == n);
 
     s.native_vs = true;
     s.vp_x = 100;

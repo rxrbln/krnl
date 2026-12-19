@@ -164,6 +164,15 @@ void test(const Gen& g) {
     d.regs = g.regs;
     d.vram = reinterpret_cast<uintptr_t>(vram);
     d.mmio = reinterpret_cast<uintptr_t>(mmio);
+    // Read live until attachment, including when the cached value is zero.
+    mmio[rg.gb_addr_config] = 1;
+    assert(d.read(rg.gb_addr_config) == 1);
+    mmio[rg.gb_addr_config] = 0;
+    d.cache_addr_config();
+    mmio[rg.gb_addr_config] = 2;
+    assert(d.read(rg.gb_addr_config) == 0);
+    d.cache_addr_config();
+    assert(d.read(rg.gb_addr_config) == 2);
     d.mc = 0x123400000000ull;
     d.floor = 4096;
     for (auto& b : bells) b = 0;
@@ -252,8 +261,11 @@ void test(const Gen& g) {
         assert(r.overlaps(0, 1)); // Table full, wait even for unrelated writes.
         assert(gfx_ring_wait_idle(d, r) && r.wptr == consumed);
         assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 2);
+        pressure(d, r);
         // A wait on a flip must preserve even unpublished writes.
         count = 2;
+        commands[0] = 0xc0001000;
+        commands[1] = 0;
         assert(gfx_ring_submit_async(d, r, commands, 2, true, &batch));
         r.track(100, 4);
         gfx_ring_flush(d, r);
@@ -287,7 +299,6 @@ void test(const Gen& g) {
         assert(!r.overlaps(0, 4093) && r.overlaps(4095, 1));
         assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4093, 3));
         writing = false;
-        pressure(d, r);
     }
     consumed = r.wptr = r.done_wptr = (1ull << 32) - 256;
     count = 2;

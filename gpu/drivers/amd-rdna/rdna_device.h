@@ -58,7 +58,6 @@ struct Device {
     const char* graphics_info = "offline";
     ComputeShader fill, copy;
     ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
-    uint32_t addr_config = 0;
     gpu::pipe::Surface cached_z{};
     bool z_dirty = false, s_cached = false, s_dirty = false;
     uint32_t s_offset = 0;
@@ -69,6 +68,8 @@ struct Device {
     abi::IoRing* ring = nullptr;
     Isa isa = Isa::kGfx103;
     Regs regs = gc103_regs();
+    uint32_t addr_config = 0;
+    bool addr_config_valid = false;
     Discovery ip;
     CpStarts cp_starts;
     SmuState smu;
@@ -87,7 +88,16 @@ struct Device {
         return start && ptr >= start && ptr - start < base.vram_bytes && size <= base.vram_bytes - (ptr - start);
     }
 
-    uint32_t read(uint32_t dw) const { return mmio_r32(mmio, dw * 4u); }
+    // Tiling is fixed for this device. Sample it at pipe attachment so
+    // all depth layout paths avoid serializing CPU writes with a PCIe read.
+    void cache_addr_config() {
+        addr_config = mmio_r32(mmio, regs.gb_addr_config * 4u);
+        addr_config_valid = true;
+    }
+    uint32_t read(uint32_t dw) const {
+        if (dw == regs.gb_addr_config && addr_config_valid) return addr_config;
+        return mmio_r32(mmio, dw * 4u);
+    }
     void write(uint32_t dw, uint32_t value) const { mmio_w32(mmio, dw * 4u, value); }
     bool wait(uint32_t dw, uint32_t mask, uint32_t value, uint32_t timeout_us) const;
     void delay(uint32_t us) const;

@@ -278,9 +278,9 @@ struct Stream {
         const uint32_t cc = d.clip_mask | d.cull_mask;
         const bool cc0 = (cc & 0x0fu) != 0, cc1 = (cc & 0xf0u) != 0;
         const uint32_t npos = 1u + uint32_t{d.vertex_point_size} + uint32_t{cc0} + uint32_t{cc1};
-        // SPI_SHADER_POS_FORMAT, Z_FORMAT and COL_FORMAT
-        const uint32_t pos = 4u | (npos > 1 ? 4u << 4 : 0u) | (npos > 2 ? 4u << 8 : 0u);
-        ctx(0x2870c, {pos, d.z_format, d.col_format});
+        ctx(0x2870c, 4u | (npos > 1 ? 4u << 4 : 0u) | (npos > 2 ? 4u << 8 : 0u)); // SPI_SHADER_POS_FORMAT
+        ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
+        ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
         ctx(0x2881c, uint32_t{d.clip_mask} | (cc << 8) |
                      (d.vertex_point_size ? (1u << 16) | (1u << 21) | (1u << 24) : 0u) |
                      (cc0 ? 1u << 22 : 0u) | (cc1 ? 1u << 23 : 0u)); // PA_CL_VS_OUT_CNTL
@@ -376,12 +376,13 @@ struct Stream {
             const uint32_t zb[2] = {bits(d.zmin), bits(d.zmax)};
             pm4_set_context_reg_seq(*this, 0x28020, zb, 2); // DB_DEPTH_BOUNDS_MIN/MAX
         }
+        ctx(0x28800, db_ctl);
         uint32_t eqaa = (3u << 16) | (1u << 20);
         if (d.samples > 1) {
             eqaa |= ln | (ln << 8) | (ln << 12);
             if (d.msaa_en && d.sample_shading) eqaa |= ln << 4;
         }
-        ctx(0x28800, {db_ctl, eqaa}); // DB_DEPTH_CONTROL, DB_EQAA
+        ctx(0x28804, eqaa); // DB_EQAA
         ctx(0x28b70, d.alpha_to_cov ? (1u | (3u << 8) | (1u << 10) | (2u << 14) | (1u << 16)) : 0u); // DB_ALPHA_TO_MASK
         // EARLY_Z_THEN_LATE_Z as radv unless the shader requested LATE_Z (writes_mem).
         // GFX10 bit 15: DUAL_QUAD_DISABLE; GFX11 bit 15: OVERRIDE_INTRINSIC_RATE_ENABLE (must be 0 for MSAA).
