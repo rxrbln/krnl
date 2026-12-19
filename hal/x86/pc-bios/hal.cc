@@ -274,6 +274,15 @@ uint32_t g_lapic_base = 0;
 uint32_t g_ioapic_base = 0;
 hal::x86::IoApic g_ioapic{};
 uint32_t g_bsp_cr4_bits = 0x00000010u;
+bool g_has_fxsr = false;
+uint64_t g_xsave_mask = 0;
+alignas(64) uint8_t g_zero_fpu[sizeof(hal::TaskContext::fpu)]{};
+bool g_zero_fpu_ready = false;
+
+inline void write_xcr0(uint64_t val) {
+    asm volatile("xsetbv" : : "c"(0u), "a"(static_cast<uint32_t>(val)),
+                 "d"(static_cast<uint32_t>(val >> 32)) : "memory");
+}
 
 void tss_set_io_bitmap(Cpu& c, bool allow) {
     if (allow == c.tss_io_open) return;
@@ -620,6 +629,19 @@ void init_paging_pse() {
         if (b7 & (1u << 7))  cr4_bits |= (1u << 20); // SMEP
         if (b7 & (1u << 20)) cr4_bits |= (1u << 21); // SMAP
     }
+    bool has_xsave = false;
+    if (max_leaf >= 1u) {
+        uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
+        asm volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+        if ((d1 & (1u << 24)) && (d1 & (1u << 25))) { // FXSR + SSE
+            g_has_fxsr = true;
+            cr4_bits |= (1u << 9) | (1u << 10); // CR4.OSFXSR | OSXMMEXCPT
+            has_xsave = (c1 & (1u << 26)) != 0;
+        }
+    }
+    if (has_xsave && max_leaf >= 0xDu) {
+        cr4_bits |= (1u << 18); // CR4.OSXSAVE
+    }
     g_bsp_cr4_bits = cr4_bits;
     asm volatile(
         "mov %0, %%cr3\n"
@@ -632,6 +654,28 @@ void init_paging_pse() {
         "mov %%eax, %%cr0\n"
         "fninit\n"
         : : "r"(pd_phys), "r"(cr4_bits) : "eax", "memory");
+    if (cr4_bits & (1u << 18)) {
+        uint32_t ad = 0xDu, bd = 0, cd = 0, dd = 0;
+        asm volatile("cpuid" : "+a"(ad), "=b"(bd), "+c"(cd), "+d"(dd));
+        uint64_t want = 0x3ULL; // x87 | SSE
+        if (ad & (1u << 2)) want |= (1ULL << 2); // AVX (YMM0..7)
+        auto try_xcr0 = [](uint64_t mask) -> bool {
+            write_xcr0(mask);
+            uint32_t a = 0xDu, b = 0, c = 0, d = 0;
+            asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "+d"(d));
+            return b <= sizeof(hal::TaskContext::fpu);
+        };
+        if (!try_xcr0(want)) {
+            want = 0x3ULL;
+            if (!try_xcr0(want)) want = 0;
+        }
+        g_xsave_mask = want;
+        if (!g_xsave_mask) {
+            cr4_bits &= ~(1u << 18);
+            g_bsp_cr4_bits = cr4_bits;
+            asm volatile("mov %%cr4, %%eax\n and $0xFFFBFFFF, %%eax\n mov %%eax, %%cr4\n" ::: "eax", "memory");
+        }
+    }
     g_cpu[0].loaded_aspace = 0;
     init_pat();
 }
@@ -1174,13 +1218,32 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
 
 void ctx_store(hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    asm volatile("fnsave %0; frstor %0" : "=m"(*ctx->fpu) :: "memory");
+    if (g_xsave_mask) {
+        if (!ctx->fpu_valid) {
+            for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
+        }
+        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
+        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
+        asm volatile("xsave %0" : "=m"(*ctx->fpu) : "a"(lo), "d"(hi) : "memory");
+    } else if (g_has_fxsr) {
+        asm volatile("fxsave %0" : "=m"(*ctx->fpu) :: "memory");
+    } else {
+        asm volatile("fnsave %0; frstor %0" : "=m"(*ctx->fpu) :: "memory");
+    }
     ctx->fpu_valid = 1;
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    if (ctx->fpu_valid) {
+    if (g_xsave_mask) {
+        const uint8_t* src = ctx->fpu_valid ? ctx->fpu : g_zero_fpu;
+        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
+        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
+        asm volatile("xrstor %0" : : "m"(*src), "a"(lo), "d"(hi) : "memory");
+    } else if (g_has_fxsr) {
+        const uint8_t* src = ctx->fpu_valid ? ctx->fpu : g_zero_fpu;
+        asm volatile("fxrstor %0" : : "m"(*src) : "memory");
+    } else if (ctx->fpu_valid) {
         asm volatile("frstor %0" : : "m"(*ctx->fpu) : "memory");
     } else {
         asm volatile("fninit" ::: "memory");
@@ -1200,6 +1263,11 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
+    if (!g_zero_fpu_ready && g_has_fxsr) {
+        g_zero_fpu_ready = true;
+        asm volatile("fninit; fxsave %0" : "=m"(g_zero_fpu) :: "memory");
+        for (size_t i = 160; i < 288; ++i) g_zero_fpu[i] = 0; // zero XMM0..7
+    }
     const bool changed = me.ctx != ctx;
     if (changed) ctx_store(me.ctx);
     if (!ctx) {
@@ -1609,6 +1677,8 @@ void init_fast_syscall() {
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu) {
     load_gdt_and_tss(*cpu);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
+    if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    asm volatile("fninit" ::: "memory");
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
     init_pat();

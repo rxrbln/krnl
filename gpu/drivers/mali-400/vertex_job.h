@@ -194,7 +194,7 @@ struct VertexJob {
     }
 };
 
-VertexJob vertex{};
+extern VertexJob vertex;
 
 
 // Expose just the active writeback target, and only for the duration of

@@ -30,6 +30,8 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 | `mips64` | SGI O2 IP32 (RM5200 / R10000, ARCS, GXemul) | `KSEG0` kernel, ASID-tagged `XUSEG` | `make ARCH=mips64 run` |
 | `sparc64` | UltraSPARC `sun4u` (OpenBIOS) | Software-managed TLB, sun4u MMU | `make ARCH=sparc64 run` |
 
+On `riscv64`, krnl preserves all 32 vector registers and vector control state across scheduling, `fork`, and signal delivery (requiring `v` in `riscv,isa-extensions` on all enabled harts and uniform VLEN 128–1024 bits; exercise with `EXT2_TOOLS=rvvtest` under QEMU `-cpu rv64,v=true,vlen=256`).
+
 ## Subsystems
 
 - **Graphics, 3D & Compositing:** User-space `gpu-srv` with drivers for AMD (RDNA 2/3, GCN), Intel (Gen6, DG1/Xe), NVIDIA (Tesla, Fermi), VirGL, and software rasterization; native OpenGL and Vulkan stacks with an in-tree shader compiler; cross-process capability-backed shared GEM BOs; and the `wm-srv` compositing window manager with fullscreen direct scanout.

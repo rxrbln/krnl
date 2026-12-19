@@ -50,6 +50,31 @@ struct alignas(64) VdsoClockData {
 };
 static_assert(sizeof(VdsoClockData) == 64);
 
+// Immutable after SMP startup. Older kernels zero the page beyond the clock data.
+constexpr uintptr_t kVdsoCpuFeaturesOffset = sizeof(VdsoClockData);
+constexpr uint32_t kCpuAes = 1u << 0;
+constexpr uint32_t kCpuClmul = 1u << 1;
+constexpr uint32_t kCpuSha256 = 1u << 2;
+constexpr uint32_t kCpuSha512 = 1u << 3;
+constexpr uint32_t kCpuSha1 = 1u << 4;
+constexpr uint32_t kCpuAesDecrypt = 1u << 5; // RV64 Zknd is independent of Zkne
+
+// RV64 only. Vector crypto bits use the riscv_hwprobe EXT_0 positions.
+// kCpuRvv also guarantees kernel context switching for V.
+constexpr uint32_t kCpuRvv = 1u << 6;
+constexpr uint32_t kCpuZvbb = 1u << 17;
+constexpr uint32_t kCpuZvbc = 1u << 18;
+constexpr uint32_t kCpuZvkg = 1u << 20;
+constexpr uint32_t kCpuZvkned = 1u << 21;
+constexpr uint32_t kCpuZvknha = 1u << 22;
+constexpr uint32_t kCpuZvknhb = 1u << 23;
+constexpr uint32_t kCpuVectorCrypto = kCpuZvbb | kCpuZvbc | kCpuZvkg | kCpuZvkned | kCpuZvknha | kCpuZvknhb;
+
+inline uint32_t vdso_cpu_features() {
+    const auto* features = reinterpret_cast<const uint32_t*>(kVdsoClockAddr + kVdsoCpuFeaturesOffset);
+    return *features;
+}
+
 template <typename Read>
 inline uint64_t read_stable_counter(uint32_t mask, Read read) {
     for (unsigned retry = 0; ; ++retry) {
