@@ -1703,7 +1703,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     // Keep storage writes, queries and feedback reads behind their own fence.
     const auto& color = st.color[0];
-    const DrawBatch batch{s.targets[0].mc, s.depth, color.pitch, s.width, s.height, static_cast<uint32_t>(color.fmt)};
+    const DrawBatch batch{s.targets[0].mc, s.depth, color.pitch, s.width, s.height, static_cast<uint32_t>(color.fmt),
+                          draw.prim == abi::PipePrim::kPoints};
     bool compatible = d.isa == Isa::kGfx103 && pl.samples == 1 && !pl.hw_tess && !pl.hw_gs && pl.ntargets == 1 && color.valid() && !st.count_samples;
     auto aliases = [&](const P::Mem& mem) {
         return mem.size && mem.vram < color.mem.vram + color.mem.size && color.mem.vram < mem.vram + mem.size;

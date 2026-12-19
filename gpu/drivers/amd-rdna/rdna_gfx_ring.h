@@ -7,10 +7,13 @@ namespace fb::rdna {
 
 struct Device;
 
-// Consecutive draws may share a fence when they use the same render targets.
+// On Navi 23 a triangle following points in the same batch can lose the
+// first vertex's X coordinate. Keep point lists in their own batches even
+// when the render targets match. The ring orders the batches without a CPU wait.
 struct DrawBatch {
     uint64_t color, depth;
     uint32_t pitch, width, height, format;
+    bool points = false;
     bool operator==(const DrawBatch&) const = default;
 };
 

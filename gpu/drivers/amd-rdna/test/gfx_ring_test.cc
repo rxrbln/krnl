@@ -246,6 +246,21 @@ void test(const Gen& g) {
         assert(r.overlaps(0, 1)); // Table full, wait even for unrelated writes.
         assert(gfx_ring_wait_idle(d, r) && r.wptr == consumed);
         assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 2);
+        // Point lists can batch together. Changing primitive class on the
+        // same targets releases them before the following triangles.
+        DrawBatch points = batch;
+        points.points = true;
+        const uint64_t start = consumed;
+        assert(gfx_ring_submit_async(d, r, nop, 2, true, &points));
+        assert(gfx_ring_submit_async(d, r, nop, 2, true, &points));
+        assert(r.wptr == start && r.pending_end);
+        assert(gfx_ring_submit_async(d, r, nop, 2, true, &batch));
+        assert(consumed == start && r.wptr == start + 256 && r.pending_end > r.wptr);
+        single_step = true;
+        consume(d);
+        count = 2;
+        assert(gfx_ring_wait_idle(d, r) && consumed == start + 512);
+        single_step = false;
         pressure(d, r);
     }
     consumed = r.wptr = r.done_wptr = (1ull << 32) - 256;
