@@ -208,6 +208,8 @@ struct PixelIo final : FragmentIo {
                 enc.v2_imm(isa::UShr, dst, 16, dst);
                 for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
                 continue;
+            case S::Sem::kCullDist:
+            case S::Sem::kPrimitiveId:
             case S::Sem::kPointCoord:
                 if (enc.target != Isa::kGfx103) return (why = "pixel input semantic"), false;
                 break;
@@ -215,7 +217,7 @@ struct PixelIo final : FragmentIo {
             default: return (why = "pixel input semantic"), false;
             }
             const uint32_t attr = static_cast<uint32_t>(out.params.size());
-            const bool flat = in.interp == S::Interp::kFlat || (key.flat_colors && in.sem == S::Sem::kColor);
+            const bool flat = in.interp == S::Interp::kFlat || in.sem == S::Sem::kPrimitiveId || (key.flat_colors && in.sem == S::Sem::kColor);
             if (attr >= kMaxParams || !out.params.push(static_cast<uint8_t>(n)) || !out.flat.push(flat))
                 return (why = "pixel inputs"), false;
             if (n < 64) in_param[n] = static_cast<int8_t>(attr);
@@ -305,15 +307,21 @@ struct PixelIo final : FragmentIo {
     // MRTZ first, colour targets in order, DONE and the valid mask on the last.
     bool exports(isa::Encoder& enc, const S::Module& ir, uint32_t first) override {
         uint32_t color[8], depth = S::kNoRel, smask = S::kNoRel;
+        uint32_t second = S::kNoRel;
         for (auto& c : color) c = S::kNoRel;
         for (uint32_t o = 0; o < ir.outputs.size(); ++o) {
             const auto& io = ir.outputs[o];
             if (io.sem == S::Sem::kDepth) depth = first + 4 * o;
             else if (io.sem == S::Sem::kSampleMask) smask = first + 4 * o;
+            else if (io.sem == S::Sem::kColor1 && enc.target == Isa::kGfx103) second = first + 4 * o;
             else if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = first + 4 * o;
             else return (why = "pixel output semantic"), false;
         }
-        if (ir.color0_all && color[0] != S::kNoRel)
+        if (key.dual_source) {
+            if (color[0] == S::kNoRel || second == S::kNoRel || color[1] != S::kNoRel)
+                return (why = "dual-source exports"), false;
+            color[1] = second;
+        } else if (ir.color0_all && color[0] != S::kNoRel)
             for (uint32_t t = 1; t < key.targets && t < 8; ++t) color[t] = color[0];
         uint32_t last = 9;
         for (uint32_t t = 0; t < 8; ++t)

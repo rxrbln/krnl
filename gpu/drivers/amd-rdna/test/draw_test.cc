@@ -128,6 +128,12 @@ void packets() {
     assert(reg[0x28040 / 4] == 0x183 && reg[0x28800 / 4] == 0x66);
     assert(reg[0x28068 / 4] == 0x11 && reg[0x28070 / 4] == 0x11);
     uint32_t words[kDrawMaxDw]{};
+    auto mixed = s;
+    mixed.vertex_point_size = true;
+    mixed.clip_mask = 7, mixed.cull_mask = 0xf8;
+    decode(mixed, reg);
+    assert(reg[0x2870c / 4] == 0x4444); // position, size and both distance vectors
+    assert((reg[0x2881c / 4] & 0xffffu) == 0xff07);
     auto ms = s;
     ms.ntargets = 1;
     ms.targets[0].mc = 0x111234010000;

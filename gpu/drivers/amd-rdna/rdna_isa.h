@@ -16,6 +16,7 @@ constexpr uint32_t instance_vgpr(bool gfx11) { return gfx11 ? 8 : 3; }
 constexpr uint32_t kVcc = 106, kExec = 126, kZero = 128, kOne = 129, kMinusOne = 193, kLit = 255;
 
 enum Vop1 : uint32_t {
+    F64ToF32 = 15, F32ToF64 = 16,
     Mov = 1, I2F = 5, U2F = 6, F2U = 7, F2I = 8, Trunc = 33, Ceil = 34, Round = 35, Floor = 36,
     Exp = 37, Log = 39, Rcp = 42, Rsq = 46, Sqrt = 51, Sin = 53, Cos = 54, Not = 55,
 };
@@ -25,6 +26,7 @@ enum Vop2 : uint32_t {
 };
 enum Cmp : uint32_t {
     FLt = 1, FEq = 2, FLe = 3, FGt = 4, FGe = 6, FNe = 13, // unordered or not equal
+    DLt = 33, DEq = 34, DGe = 38, DNe = 45,
     ILt = 129, IEq = 130, IGt = 132, INe = 133, IGe = 134, ULt = 193, UGt = 196, UGe = 198,
 };
 

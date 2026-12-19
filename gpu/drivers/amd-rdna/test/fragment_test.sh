@@ -35,6 +35,8 @@ def has(ops, *want):
         assert any(op.startswith(w) for op in ops), w
 
 
+has(shaders["dual", "gfx1030"], "buffer_load_format_xyzw", "v_cvt_f64_f32", "v_mul_f64", "v_add_f64",
+    "v_fma_f64", "v_cmp_lt_f64", "v_cvt_f32_f64", "exp mrt0", "exp mrt1")
 has(shaders["perspective", "gfx1030"], "v_rcp_f32")
 assert not any(op.startswith("v_rcp_f32") for op in shaders["linear", "gfx1030"])
 

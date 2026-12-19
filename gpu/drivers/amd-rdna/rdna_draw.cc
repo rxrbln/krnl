@@ -265,7 +265,8 @@ struct Stream {
         const uint32_t cc = d.clip_mask | d.cull_mask;
         const bool cc0 = (cc & 0x0fu) != 0, cc1 = (cc & 0xf0u) != 0;
         const uint32_t npos = 1u + uint32_t{d.vertex_point_size} + uint32_t{cc0} + uint32_t{cc1};
-        ctx(0x2870c, 4u | (npos > 1 ? 4u << 4 : 0u) | (npos > 2 ? 4u << 8 : 0u)); // SPI_SHADER_POS_FORMAT
+        ctx(0x2870c, 4u | (npos > 1 ? 4u << 4 : 0u) | (npos > 2 ? 4u << 8 : 0u) |
+                         (npos > 3 ? 4u << 12 : 0u)); // SPI_SHADER_POS_FORMAT
         ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
         ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
         ctx(0x2881c, uint32_t{d.clip_mask} | (cc << 8) |

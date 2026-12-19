@@ -100,6 +100,23 @@ int main() {
         assert(compile_vertex(target, st, 0, shader));
         st.rs.clip_mask = 0;
     }
+    {
+        Module mixed;
+        mixed.stage = Stage::kVertex;
+        const auto v = isrc(mixed.input(Sem::kGeneric));
+        mixed.emit(Op::kMov, odst(mixed.output(Sem::kPosition)), v);
+        mixed.emit(Op::kMov, odst(mixed.output(Sem::kPointSize, 0, 1), 1), v);
+        mixed.emit(Op::kMov, odst(mixed.output(Sem::kClipDist, 0, 7), 7), v);
+        mixed.emit(Op::kMov, odst(mixed.output(Sem::kCullDist)), v);
+        mixed.emit(Op::kMov, odst(mixed.output(Sem::kCullDist, 1, 1), 1), v);
+        gpu::pipe::State state;
+        state.vs_ir = &mixed, state.fs_ir = &fs;
+        state.rs.clip_mask = 7, state.rs.flags = abi::kPipeRsProgPointSize;
+        assert(compile_vertex(Isa::kGfx103, state, nullptr, 0, shader));
+        assert(shader.point_size && shader.clip_mask == 7 && shader.cull_mask == 0xf8);
+        mixed.outputs[2].mask = state.rs.clip_mask = 15;
+        assert(!compile_vertex(Isa::kGfx103, state, nullptr, 0, shader));
+    }
     vs.temp(64);
     assert(!compile_vertex(Isa::kGfx103, st, 0, shader));
 }

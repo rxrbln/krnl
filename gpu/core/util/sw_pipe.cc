@@ -727,9 +727,10 @@ struct Ctx {
         const uint32_t stride = 4u + 4u * geom->nparams;
         const uint32_t cur_v = static_cast<uint32_t>(geom->verts.size() / stride);
         if (cur_v + n > geom->max_verts) { batch_failed = true; return; }
-        if (geom->spans.empty() || geom->spans.back().prim != prim ||
+        const float size = prim == PipePrim::kPoints ? v[0]->psize : 0.0f;
+        if (geom->spans.empty() || geom->spans.back().prim != prim || geom->spans.back().point_size != size ||
             geom->spans.back().layer != cur_layer || geom->spans.back().view != cur_view) {
-            if (!geom->spans.push({prim, cur_layer, cur_view, cur_v, 0})) { batch_failed = true; return; }
+            if (!geom->spans.push({prim, cur_layer, cur_view, cur_v, 0, size})) { batch_failed = true; return; }
         }
         for (uint32_t k = 0; k < n; ++k) {
             for (uint32_t c = 0; c < 4; ++c)

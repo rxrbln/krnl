@@ -279,6 +279,17 @@ linear allocation, or `echo set msaa 1 > /dev/fb0/ctl` to restore native
 allocation. The switch affects new allocations only. GFX11 keeps its
 existing layout policy.
 
+GFX10.3 vertex and fragment shaders use native FP64 arithmetic and the
+shared double-precision lowering pass for division and roots. Fragment
+shaders can fetch uniform texel buffers through typed buffer descriptors.
+Dual-source RGBA8 blending uses two packed FP16 exports. Clip and cull
+distances share the eight hardware distance slots.
+
+For shaders selecting a layer or viewport per primitive, the CPU prepares
+geometry and groups primitives by layer, viewport and point size. The GPU
+rasterizes and shades those groups. These draws count toward `pipe_hw`.
+The `pipe_sw` draw count measures software rasterization.
+
 Memory offsets are relative to the front buffer (hardware mode,
 `host_address`). Shader objects carry a
 `ShaderBase` tag: compute programs stay in `rdna_pipe.cc`, graphics stages

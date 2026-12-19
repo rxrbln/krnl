@@ -52,6 +52,7 @@ struct GeomBatch {
         uint32_t view;
         uint32_t first;
         uint32_t count;
+        float point_size;
     };
     uint32_t nparams = 0;
     const uint8_t* params = nullptr; // FS input indices to pack after clip-space position

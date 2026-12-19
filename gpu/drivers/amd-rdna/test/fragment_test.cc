@@ -94,6 +94,30 @@ Module empty() {
 } // namespace
 
 int main() {
+    {
+        Module fs;
+        fs.stage = Stage::kFragment;
+        const auto zero = msrc(fs.imm_u(0, 0, 0, 0));
+        fs.sampler(1, TexTarget::kBuffer);
+        const auto src = fs.temp(), a = fs.temp();
+        auto& fetch = fs.emit(Op::kTxf, rdst(src), msrc(fs.imm_u(65000, 0, 0, 0)), zero);
+        fetch.unit = 1, fetch.target = TexTarget::kBuffer;
+        fs.emit(Op::kF2D, rdst(a, 3), rsrc(src));
+        fs.emit(Op::kDMul, rdst(a, 3), rsrc(a), rsrc(a, swz(1, 0, 0, 0)));
+        fs.emit(Op::kDAdd, rdst(a, 3), rsrc(a), rsrc(a));
+        fs.emit(Op::kDFma, rdst(a, 3), rsrc(a), rsrc(a), rsrc(a));
+        fs.emit(Op::kDLt, rdst(src, 3), rsrc(a), zero);
+        fs.emit(Op::kD2F, rdst(src, 3), rsrc(a));
+        fs.emit(Op::kMov, odst(fs.output(Sem::kColor)), rsrc(src));
+        fs.emit(Op::kMov, odst(fs.output(Sem::kColor1)), zero);
+        PixelShader ps;
+        assert(compile_pixel(Isa::kGfx103, fs, {}, ps) && ps.mrt_mask == 1);
+        PixelKey key;
+        key.dual_source = true, key.fp16_targets = 3;
+        assert(compile_pixel(Isa::kGfx103, fs, key, ps) && ps.mrt_mask == 3 && ps.col_format == 0x44);
+        print("dual", Isa::kGfx103, ps);
+        assert(!compile_pixel(Isa::kGfx11, fs, key, ps));
+    }
     for (auto interp : {Interp::kSmooth, Interp::kNoPerspective}) {
         Module fs;
         fs.stage = Stage::kFragment;
@@ -145,10 +169,14 @@ int main() {
         assert(!ps.col_format && !ps.mrt_mask && ps.db_control == 1u << 6);
         print("empty", target, ps);
     }
-    // Unsupported inputs, targets and stages are refused without output.
+    // GFX10.3 carries a geometry shader primitive ID as a flat parameter.
     Module bad = general();
     bad.input(Sem::kPrimitiveId, 0, Interp::kFlat, 1);
     PixelShader ps;
+    assert(compile_pixel(Isa::kGfx103, bad, {}, ps) && ps.params.size() == 4 && ps.flat[3]);
+    // Unsupported inputs, targets and stages are refused without output.
+    assert(!compile_pixel(Isa::kGfx11, bad, {}, ps) && ps.fs.code.empty() && ps.params.empty());
+    bad.input(Sem::kHelper);
     assert(!compile_pixel(Isa::kGfx103, bad, {}, ps) && ps.fs.code.empty() && ps.params.empty());
     bad = textured();
     bad.code[0].target = TexTarget::kCube;

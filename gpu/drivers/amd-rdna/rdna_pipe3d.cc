@@ -58,6 +58,19 @@ void evict(gpu::Vec<T*>& list) {
     list.pop();
 }
 
+// Lower division, roots and conversions to the native GFX10.3 FP64 subset
+// before assigning VGPRs. The lowered temporaries share registers by lifetime.
+bool lower_fp64(Isa isa, const S::Module*& ir, S::Module& lowered) {
+    using S::Op;
+    constexpr auto native = S::double_bit(Op::kDAdd) | S::double_bit(Op::kDMul) | S::double_bit(Op::kDMad) |
+                            S::double_bit(Op::kDFma) | S::double_bit(Op::kF2D) | S::double_bit(Op::kD2F) |
+                            S::double_bit(Op::kDLt) | S::double_bit(Op::kDGe) | S::double_bit(Op::kDEq) | S::double_bit(Op::kDNe);
+    if (isa != Isa::kGfx103 || !(S::double_ops(*ir) & ~native)) return true;
+    if (!S::lower_doubles(*ir, native, lowered) || !S::compact_temps(lowered)) return false;
+    ir = &lowered;
+    return true;
+}
+
 const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const S::LinearImages& imgs, const char*& why) {
     for (auto* v : p.ps)
         if (v->key == key && v->imgs == imgs) return v->ps.fs.code.empty() ? (why = v->ps.fs.why, nullptr) : v;
@@ -80,6 +93,11 @@ const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const
             return nullptr;
         }
         ir = &lowered;
+    }
+    S::Module fp64;
+    if (!lower_fp64(d.isa, ir, fp64)) {
+        why = v->ps.fs.why = "pixel FP64 lowering";
+        return nullptr;
     }
     if (!compile_pixel(d.isa, *ir, key, v->ps) || v->ps.fs.code.empty()) {
         why = v->ps.fs.why ? v->ps.fs.why : "pixel shader";
@@ -146,6 +164,17 @@ const VsVariant* vertex_variant(Device& d, Program& p, const P::State& st, const
         }
         st_low = st;
         st_low.vs_ir = &lowered;
+        stp = &st_low;
+    }
+    S::Module fp64;
+    const auto* ir = stp->vs_ir;
+    if (!lower_fp64(d.isa, ir, fp64)) {
+        why = v->vs.why = "vertex FP64 lowering";
+        return nullptr;
+    }
+    if (ir != stp->vs_ir) {
+        if (stp == &st) st_low = st;
+        st_low.vs_ir = ir;
         stp = &st_low;
     }
     if (!compile_vertex(d.isa, *stp, ps.params.data(), static_cast<uint32_t>(ps.params.size()), v->vs) || v->vs.code.empty()) {
@@ -461,17 +490,48 @@ struct Plan {
     uint8_t fp16_targets = 0;
 };
 
+// Use a typed buffer descriptor so the index can cover the full texel
+// range. Apply the view swizzle after format selection.
+bool texel_buffer(const Device& d, const P::Texture& t, uint32_t words[4]) {
+    const uint32_t stride = P::fmt_info(t.fmt).bytes;
+    const char* why = nullptr;
+    if (d.isa != Isa::kGfx103 || t.target != abi::PipeTexTarget::kBuffer || !in_vram(d, t.mem) ||
+        !stride || uint64_t{stride} * t.width != t.mem.size ||
+        !vertex_descriptor(d.isa, t.fmt, stride, vram_mc(d, t.mem.vram), t.mem.size, words, why)) return false;
+    const uint32_t sel = words[3] & 0xfffu;
+    words[3] &= ~0xfffu;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const auto c = t.swizzle[i];
+        const uint32_t chan = c <= abi::kPipeSwzA ? (sel >> (3 * c)) & 7u : uint32_t{c == abi::kPipeSwz1};
+        words[3] |= chan << (3 * i);
+    }
+    return true;
+}
+
 const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& pl) {
     if (!d.gfx.ready) return "graphics ring lost";
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return "fixed function";
-    const bool want_tess = d.isa == Isa::kGfx103 && st.tes_ir && st.tcs_ir && !st.gs_ir &&
+    // Layer and viewport outputs select a render slice and viewport per
+    // primitive. Use the span path so each submission binds the right pair.
+    const auto& last = st.gs_ir ? *st.gs_ir : st.tes_ir ? *st.tes_ir : *st.vs_ir;
+    bool spans = false, primitive_id = false;
+    for (const auto& o : last.outputs) {
+        spans |= d.isa == Isa::kGfx103 && (o.sem == S::Sem::kLayer || o.sem == S::Sem::kViewport);
+        primitive_id |= o.sem == S::Sem::kPrimitiveId;
+    }
+    for (const auto& in : st.fs_ir->inputs) {
+        if (in.sem != S::Sem::kPrimitiveId) continue;
+        if (!st.gs_ir || !primitive_id) return "generated primitive ID";
+        spans = true;
+    }
+    const bool want_tess = !spans && d.isa == Isa::kGfx103 && st.tes_ir && st.tcs_ir && !st.gs_ir &&
                            draw.prim == abi::PipePrim::kPatches && st.patch_vertices >= 1 && st.patch_vertices <= 32 &&
                            !st.count_prims && !st.count_stats && !st.so.nbuf && st.views == 1 &&
                            !(st.rs.flags & abi::kPipeRsDiscard) &&
                            st.vs_ir->sbufs.empty() && st.vs_ir->images.empty() && st.vs_ir->samplers.empty() &&
                            st.tcs_ir->sbufs.empty() && st.tcs_ir->images.empty() && st.tcs_ir->samplers.empty() &&
                            st.tes_ir->images.empty();
-    const bool want_gs = d.isa == Isa::kGfx103 && st.gs_ir && (bool(st.tcs_ir) == bool(st.tes_ir)) &&
+    const bool want_gs = !spans && d.isa == Isa::kGfx103 && st.gs_ir && (bool(st.tcs_ir) == bool(st.tes_ir)) &&
                          (!st.tes_ir || (draw.prim == abi::PipePrim::kPatches && st.patch_vertices >= 1 && st.patch_vertices <= 32)) &&
                          !st.count_prims && !st.count_stats && !st.so.nbuf && st.views == 1 &&
                          !(st.rs.flags & abi::kPipeRsDiscard) &&
@@ -479,7 +539,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
                          (!st.tcs_ir || (st.tcs_ir->sbufs.empty() && st.tcs_ir->images.empty() && st.tcs_ir->samplers.empty())) &&
                          (!st.tes_ir || (st.tes_ir->sbufs.empty() && st.tes_ir->images.empty() && st.tes_ir->samplers.empty())) &&
                          st.gs_ir->sbufs.empty() && st.gs_ir->images.empty() && st.gs_ir->samplers.empty();
-    bool sw_geom = (st.gs_ir || st.tcs_ir || st.tes_ir) && !want_tess && !want_gs;
+    bool sw_geom = (spans || st.gs_ir || st.tcs_ir || st.tes_ir) && !want_tess && !want_gs;
     pl.sw_geom = sw_geom;
     pl.hw_tess = want_tess || (want_gs && st.tes_ir != nullptr);
     pl.hw_gs = want_gs;
@@ -519,7 +579,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     const bool poly_line = st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine;
     if ((is_line || poly_line || sw_geom) && (rs & (abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple))) return "line state";
     if ((is_pt || poly_pt || sw_geom) && (rs & abi::kPipeRsPointSmooth)) return "point state";
-    if ((is_pt || poly_pt || sw_geom) && (rs & abi::kPipeRsProgPointSize) && (sw_geom || d.isa != Isa::kGfx103)) return "point state";
+    if ((is_pt || poly_pt || sw_geom) && (rs & abi::kPipeRsProgPointSize) && d.isa != Isa::kGfx103) return "point state";
     if (rs & abi::kPipeRsPolyStipple) return "polygon stipple";
     const uint32_t samples = P::target_samples(st);
     if (samples != 1 && samples != 2 && samples != 4 && samples != 8)
@@ -551,8 +611,8 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         // On Navi 23, a 32-bit ABGR export corrupts blending into adjacent pixels
         // on a linear RGBA8 target. Use a packed FP16 export for this case.
         if (d.isa == Isa::kGfx103 && b.enable && !b.logic && !P::fmt_is_integer(c.fmt)) {
-            if (st.ncolor != 1 || f->cb != 10 || f->number != 0 || b.dual_source()) return "GFX10.3 color blending";
-            pl.fp16_targets |= 1u << i;
+            if (st.ncolor != 1 || f->cb != 10 || f->number != 0) return "GFX10.3 color blending";
+            pl.fp16_targets |= b.dual_source() ? 3u : 1u << i;
         }
         uint32_t ctl;
         const char* why = nullptr;
@@ -610,6 +670,10 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             uint64_t off, bytes;
             uint32_t samp[4];
             const char* why = nullptr;
+            if (smp.target == S::TexTarget::kBuffer) {
+                if (!texel_buffer(d, b.tex, samp)) return "texel buffer";
+                continue;
+            }
             if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(d.isa, b, samp, why)) return why;
             if (!in_vram(d, b.tex.mem)) return "texture memory";
             const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
@@ -702,6 +766,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     key.flat_colors = rs & abi::kPipeRsFlatShade;
     key.alpha_to_one = st.ms.alpha_to_one;
     key.fp16_targets = pl.fp16_targets;
+    key.dual_source = d.isa == Isa::kGfx103 && pl.ntargets && st.blend[0].dual_source();
     key.flip_y = P::coord_rows(st.rs.flags, st.rs.coord_row, pl.height).scale < 0.0f;
     key.samples = pl.samples;
     key.targets = static_cast<uint8_t>(pl.ntargets ? pl.ntargets : 1);
@@ -839,6 +904,11 @@ bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, u
         if (!b.bound()) continue;
         ImageView v;
         uint32_t samp[4];
+        if (s.target == S::TexTarget::kBuffer) {
+            if (!texel_buffer(f.d, b.tex, samp)) return false;
+            for (uint32_t i = 0; i < 4; ++i) abi::wr_le32(t + kImageStride * s.unit + i * 4, samp[i]);
+            continue;
+        }
         const char* why;
         if (!image_descriptor(f.d.isa, b.tex, vram_mc(f.d, b.tex.mem.vram), v, why) ||
             !sampler_descriptor(f.d.isa, b, samp, why)) return false;
@@ -1277,7 +1347,13 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             s.sample_shading = pso.per_sample || st.ms.per_sample(pl.samples);
             s.col_format = pso.col_format, s.z_format = pso.z_format, s.db_shader = pso.db_control;
             s.vs_params = s.ps_params = nparams;
-            for (uint32_t p = 0; p < nparams; ++p) s.ps_input_cntl[p] = p | (uint32_t{pso.flat[p]} << 10);
+            for (uint32_t p = 0; p < nparams; ++p) {
+                if (st.fs_ir->inputs[pso.params[p]].sem == S::Sem::kPointCoord) {
+                    s.point_sprite = true;
+                    s.sprite_lower_left = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
+                    s.ps_input_cntl[p] = (1u << 17) | 0x20u;
+                } else s.ps_input_cntl[p] = p | (uint32_t{pso.flat[p]} << 10);
+            }
             s.ntargets = pl.ntargets ? pl.ntargets : 1;
             s.shader_mask = 0;
             bool logic = false;
@@ -1339,7 +1415,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
                 s.offset_units = st.rs.offset_units * (zfloat ? 1.0f : 2.0f);
                 s.offset_clamp = st.rs.offset_clamp;
             }
-            s.point_size = st.rs.point_size;
+            s.point_size = sp.prim == abi::PipePrim::kPoints ? sp.point_size : st.rs.point_size;
             s.line_width = st.rs.line_width;
             s.vp_x = vport.x, s.vp_y = vport.y, s.vp_w = vport.w, s.vp_h = vport.h;
             s.vp_near = vport.znear, s.vp_far = vport.zfar;

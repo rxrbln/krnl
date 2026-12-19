@@ -158,7 +158,7 @@ struct Compiler : Encoder {
     // Exports the outputs listed in params as PARAM0.., kUnlinked as filler.
     static constexpr uint8_t kUnlinked = 0xff;
     bool vertex(const gpu::pipe::State& st, uint32_t pos, const uint8_t* params, uint32_t count,
-                uint32_t pos1 = 0, uint32_t pos2 = 0) {
+                uint32_t pos1, uint32_t pos2, uint32_t pos3, const uint32_t packed[8]) {
         // Unlike a compute return, every VS return must reach the exports
         // with its accumulated outputs. Preserve the original live lanes.
         if (gfx11()) ngg_begin(!ir.sbufs.empty(), !ir.samplers.empty());
@@ -186,9 +186,14 @@ struct Compiler : Encoder {
             return ok;
         }
         smov(kExec, 4);
-        export4(12, vs_output(pos), !pos1 && !pos2); // POS0
+        // Clip and cull distances have separate IR indices but share the
+        // position exports. Reuse ALU scratch after the final instruction.
+        for (uint32_t i = 0; i < 8; ++i)
+            if (packed[i]) copy(4 + i, packed[i]);
+        export4(12, vs_output(pos), !pos1); // POS0
         if (pos1) export4(13, pos1, !pos2);
-        if (pos2) export4(14, pos2, true);
+        if (pos2) export4(14, pos2, !pos3);
+        if (pos3) export4(15, pos3, true);
         for (uint32_t n = 0; n < count; ++n) export4(32 + n, regs[n]);
         if (!count) export4(32, filler); // VS_EXPORT_COUNT covers at least one parameter
         end();
@@ -808,6 +813,44 @@ struct Compiler : Encoder {
         return scratch;
     }
 
+    // The IR mask counts doubles, but the register file and commit() use
+    // words. Stage each pair outside v3..6 so crossed swizzles stay intact.
+    bool double_alu(const S::Inst& i, const S::OpInfo& info) {
+        if (target != Isa::kGfx103 || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment) ||
+            tess_tl || gs_gl || i.dst.sat || (i.dst.mask & ~3u)) return false;
+        constexpr uint32_t a = 8, b = 12, c = 14;
+        constexpr uint32_t args[] = {a, b, c};
+        for (uint8_t k = 0; k < 2; ++k) {
+            if (!(i.dst.mask & (1u << k))) continue;
+            const uint32_t dst = D + (S::double_result(i.op) ? 2 * k : k);
+            for (uint32_t j = 0; j < info.srcs; ++j) {
+                auto s = i.src[j];
+                if (S::double_sources(i.op)) {
+                    s.swizzle = S::double_swizzle(s.swizzle);
+                    src(args[j], s, 2 * k);
+                    src(args[j] + 1, s, 2 * k + 1, true); // sign bit in the high word
+                } else src(args[j], s, k, true);
+            }
+            switch (i.op) {
+            case Op::kDAdd: case Op::kDMul: case Op::kDMad: case Op::kDFma: {
+                const bool fma = info.srcs == 3;
+                word((fma ? 0xd54c0000u : i.op == Op::kDAdd ? 0xd5640000u : 0xd5650000u) | dst);
+                word(v(a) | v(b) << 9 | (fma ? v(c) << 18 : 0u));
+                break;
+            }
+            case Op::kF2D: v1(F32ToF64, dst, v(a)); break;
+            case Op::kD2F: v1(F64ToF32, dst, v(a)); break;
+            case Op::kDLt: case Op::kDGe: case Op::kDEq: case Op::kDNe:
+                cmp(i.op == Op::kDLt ? DLt : i.op == Op::kDGe ? DGe : i.op == Op::kDEq ? DEq : DNe, v(a), b);
+                v1(Mov, dst, kMinusOne);
+                v2(Select, dst, kZero, dst);
+                break;
+            default: return false;
+            }
+        }
+        return ok;
+    }
+
     void alu(const S::Inst& i, const S::OpInfo& info) {
         const bool mods = info.cls == S::OpClass::kF || info.cls == S::OpClass::kAny;
         const bool dot = i.op >= Op::kDp2 && i.op <= Op::kDp4;
@@ -936,7 +979,13 @@ struct Compiler : Encoder {
                 if (!io) return fail(info.name);
                 interp(i, info);
             }
-            else if (info.cls == S::OpClass::kD) return fail(info.name);
+            else if (info.cls == S::OpClass::kD) {
+                if (!double_alu(i, info)) return fail(info.name);
+                auto dst = i.dst;
+                if (S::double_result(i.op)) dst.mask = S::double_words(dst.mask);
+                commit(dst);
+                continue;
+            }
             else alu(i, info);
             if (!ok) return fail(info.name);
             if (i.dst.file == S::File::kTemp || i.dst.file == S::File::kOutput) commit(i.dst);
@@ -1040,24 +1089,42 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
         }
     }
     if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return (out.why = "no position"), false;
-    uint32_t cc_out[2]{}, ncc = 0;
+    uint32_t cc_out[3]{}, ncc = 0, packed[8]{};
     // POS1.x carries the per-vertex size before any clip/cull vectors.
     if (target == Isa::kGfx103 && (st.rs.flags & abi::kPipeRsProgPointSize)) {
         for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
             if (ir.outputs[i].sem != S::Sem::kPointSize) continue;
-            if ((clip_mask | cull_mask) & 0xf0u) return (out.why = "point size with clip/cull 1"), false;
             cc_out[ncc++] = FirstTemp + (ir.temps + ir.inputs.size() + i) * 4;
             out.point_size = true;
             break;
         }
     }
-    for (uint32_t k = 0; k < 2; ++k) {
-        if (clip_idx[k] != S::kNoRel && cull_idx[k] != S::kNoRel) return (out.why = "mixed clip/cull"), false;
-        const uint32_t idx = clip_idx[k] != S::kNoRel ? clip_idx[k] : cull_idx[k];
-        if (idx != S::kNoRel) cc_out[ncc++] = FirstTemp + (ir.temps + ir.inputs.size() + idx) * 4;
+    if (target == Isa::kGfx103 && clip_mask && cull_mask) {
+        clip_mask &= st.rs.clip_mask;
+        uint8_t used = clip_mask;
+        const auto reg = [&](uint32_t idx, uint32_t k) {
+            return FirstTemp + (ir.temps + ir.inputs.size() + idx) * 4 + (k & 3u);
+        };
+        for (uint32_t k = 0; k < 8; ++k) {
+            if (clip_mask & (1u << k)) packed[k] = reg(clip_idx[k / 4], k);
+            if (!(cull_mask & (1u << k))) continue;
+            if (used == 0xff) return (out.why = "too many clip/cull distances"), false;
+            const uint32_t slot = __builtin_ctz(~uint32_t{used});
+            used |= 1u << slot;
+            packed[slot] = reg(cull_idx[k / 4], k);
+        }
+        cull_mask = used & ~clip_mask;
+        if (used & 0x0f) cc_out[ncc++] = 4;
+        if (used & 0xf0) cc_out[ncc++] = 8;
+    } else {
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (clip_idx[k] != S::kNoRel && cull_idx[k] != S::kNoRel) return (out.why = "mixed clip/cull"), false;
+            const uint32_t idx = clip_idx[k] != S::kNoRel ? clip_idx[k] : cull_idx[k];
+            if (idx != S::kNoRel) cc_out[ncc++] = FirstTemp + (ir.temps + ir.inputs.size() + idx) * 4;
+        }
     }
     Compiler cg(target, ir, out.code);
-    if (!cg.vertex(st, pos, params, count, cc_out[0], cc_out[1])) {
+    if (!cg.vertex(st, pos, params, count, cc_out[0], cc_out[1], cc_out[2], packed)) {
         out = {};
         out.why = cg.why ? cg.why : "vertex interface";
         return false;
@@ -1758,6 +1825,21 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
                        kCurLod = 86, kOff = 87, kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
     ImageDims d;
     const bool offset = S::has_tex_offset(i);
+    if (i.target == S::TexTarget::kBuffer && enc.target == Isa::kGfx103 && is_fs && !offset &&
+        (i.op == Op::kTxf || i.op == Op::kTxs)) {
+        enc.word(0xf4080000u | (kImage << 6) | (sbase >> 1)); // S_LOAD_DWORDX4
+        enc.word(0xfa000000u | i.unit * kImageStride);
+        enc.wait_lgkm();
+        if (i.op == Op::kTxs) {
+            enc.v1(isa::Mov, dst, kImage + 2); // NUM_RECORDS
+            for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
+        } else {
+            enc.word(0xe00ce000u); // BUFFER_LOAD_FORMAT_XYZW IDXEN
+            enc.word(0x80000000u | (kImage / 4) << 16 | dst << 8 | ops);
+            enc.wait_vm();
+        }
+        return enc.ok;
+    }
     if (!image_dims(i.target, d) || (offset && (i.op == Op::kTxs || i.op == Op::kTxp))) return (why = "texture target"), false;
     uint32_t op10, op11;
     bool sampled = true;
