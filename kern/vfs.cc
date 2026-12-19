@@ -1839,13 +1839,25 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
         if (shm && !validate_shm_range(shm_id, sqe.offset, sqe.len)) return abi::kErrInval;
         const size_t off = static_cast<size_t>(sqe.aux[1]);
+        const bool tail = sqe.op_flags & abi::kKlogTail;
+        uint64_t start = 0;
         size_t done = 0;
         while (done < sqe.len) {
             char tmp[512];
             size_t n = 0;
             {
                 kern::SpinLockGuard klg(g_klog_lock);
-                n = klog_read(tmp, off + done, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
+                const size_t chunk = sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp);
+                if (tail) {
+                    if (!done) {
+                        start = g_klog_seq > sqe.len ? g_klog_seq - sqe.len : 0;
+                        if (start < klog_first()) start = klog_first();
+                    }
+                    if (start + done < klog_first()) return abi::kErrAgain;
+                    n = klog_copy(tmp, start + done, chunk);
+                } else {
+                    n = klog_read(tmp, off + done, chunk);
+                }
             }
             if (n == 0) break;
             if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);

@@ -2288,6 +2288,7 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
 uint32_t g_early_fb_x = 0;
 uint32_t g_early_fb_y = 0;
 bool g_early_fb_cleared = false;
+bool g_early_fb_released = false;
 
 extern "C" const uint8_t g_mod_font8x8_start[];
 extern "C" const uint8_t g_mod_font8x8_end[];
@@ -2301,6 +2302,7 @@ void early_fb_clear_row(volatile uint8_t* fb, uint32_t y) {
 }
 
 void early_fb_putc(char c) {
+    if (g_early_fb_released) return;
     const uint64_t va = (g_early_fb_va != 0) ? g_early_fb_va
                       : ((g_gop_fb_phys != 0 && g_gop_fb_phys < 0x1000000000ULL) ? g_gop_fb_phys : 0ULL);
     if (va == 0 || g_gop_fb_w < 8 || g_gop_fb_h < 8 || g_gop_fb_pitch < g_gop_fb_w * 4u) {
@@ -2572,6 +2574,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .console_putc = console_putc,
         .console_write = console_write,
         .console_write_screen = console_write_screen,
+        .console_release_screen = [] { g_early_fb_released = true; },
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return g_hpet.active ? g_clock.source() : g_clock_from_pit ? "pit" : "tsc, no hpet"; },
         .timer_set_next = timer_set_next,

@@ -164,10 +164,15 @@ void cons_log(abi::IoRing& ring, const char* msg, const char* const* labels,
     }
     app(tail), (void)m.push('\n');
     if (m.failed()) return;
-    const int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+    int32_t fd = usr::p9_open(ring, "/dev/klog", abi::kOpenWrite);
+    if (fd < 0) fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     if (fd < 0) return;
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                                       reinterpret_cast<uintptr_t>(m.data()), static_cast<uint32_t>(m.size()), 0, 0));
+    for (size_t off = 0; off < m.size();) {
+        const int32_t n = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+            reinterpret_cast<uintptr_t>(m.data() + off), static_cast<uint32_t>(m.size() - off), 0, 0));
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
 }
 

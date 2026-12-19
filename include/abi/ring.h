@@ -209,6 +209,9 @@ enum SqeFlags : uint8_t {
     kSqeFlagPassFd    = 1u << 5, // kWrite to service: transfer local cap fd in aux[2] into server's fd table (msg.file_offset)
 };
 
+// kRead on /dev/klog: return the newest len bytes still in the ring, ignoring the file offset.
+inline constexpr uint32_t kKlogTail = 1u;
+
 enum OpenFlags : uint32_t {
     kOpenRead   = 1u << 0,
     kOpenWrite  = 1u << 1,
