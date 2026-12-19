@@ -83,8 +83,18 @@ struct Device {
     uint64_t mc = 0, physical = 0;
     uint32_t bytes = 0, doorbell_bytes = 0, floor = 0;
 
-    // Only the exported aperture can contain client buffers. Firmware,
-    // queues and private rendering allocations are above its upper bound.
+    // Candidates until the graphics ring and its transfer hooks are live.
+    uint64_t high_start = 0, high_end = 0;
+
+    bool high_range(uint64_t off, uint64_t size) const {
+        return off >= base.high_start && off < base.high_end && size <= base.high_end - off;
+    }
+    bool gpu_range(uint64_t off, uint64_t size) const {
+        return (off < base.vram_bytes && size <= base.vram_bytes - off) || high_range(off, size);
+    }
+
+    // Only the exported CPU aperture can contain client host pointers.
+    // The gap before high VRAM contains firmware and private allocations.
     bool resident(uint64_t ptr, uint64_t size) const {
         const uintptr_t start = reinterpret_cast<uintptr_t>(base.pixels);
         return start && ptr >= start && ptr - start < base.vram_bytes && size <= base.vram_bytes - (ptr - start);

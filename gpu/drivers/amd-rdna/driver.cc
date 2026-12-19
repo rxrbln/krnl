@@ -350,6 +350,17 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     if (low > d.mc >> 18 || high < (d.mc + visible - 1) >> 18 || (!gfx11 && (d.read(d.regs.context0) & 1u)))
         return "no VMID0 aperture";
 
+    // Navi 23 can address memory outside BAR0 directly through VMID0.
+    // Keep the top 32 MiB (including the IP discovery table) out of the
+    // heap. Private CPU allocations and PSP pages stay below visible.
+    constexpr uint64_t tail = 32u << 20;
+    if (chip.id == abi::kPciDevAmdNavi23 && usable > visible + tail &&
+        high >= (d.mc + usable - tail - 1) >> 18) {
+        const uint64_t origin = reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram;
+        d.high_start = visible - origin;
+        d.high_end = usable - tail - origin;
+    }
+
     // Keep the PSP, its command pages and trusted memory separate from
     // the queue across gpu-srv restarts, regardless of the TOC's size.
     const uint32_t firmware_floor = d.bytes - (32u << 20);

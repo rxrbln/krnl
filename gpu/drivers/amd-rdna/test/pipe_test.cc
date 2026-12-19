@@ -49,6 +49,17 @@ static void staging() {
     assert(!d.resident(d.vram, 4) && !d.resident(d.vram + 4096, (32u << 20) + 1));
     assert(placed.add(1, 4096, 64, false) && !placed.ranges[1].direct);
 
+    d.base.high_start = 256ull << 20;
+    d.base.high_end = 8ull << 30;
+    d.base.pipe_draw = [](FbDev*, P::State&, const P::Draw&) { return true; };
+    const uint64_t high = placed.host((1ull << 32) + 512);
+    assert(!d.resident(high, 4));
+    assert(placed.add(2, high, 4, true, true));
+    assert(placed.ranges[2].direct && placed.ranges[2].off == (1ull << 32) + 4608);
+    assert(!placed.add(3, high + 5, 4, true, true));
+    assert(!placed.add(3, placed.host(d.base.high_end - 4), 8, true, true));
+    assert(!placed.add(3, placed.host(d.base.vram_bytes), 4, true, true));
+
     S::Module m;
     assert(linear_blit::build(m, true));
     Program prog;

@@ -50,8 +50,11 @@ bool gfx_ring_submit(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t c
 // All other submissions publish immediately, including any pending draws.
 bool gfx_ring_submit_async(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t count, bool clear_state = true,
                            const DrawBatch* batch = nullptr);
+// Immediate clears need no staging and can cover larger spans per fence.
+constexpr uint32_t kGfxStageBytes = 64u << 10, kGfxClearBytes = 1u << 20;
 // A staged DMA upload reads from the driver's fenced, private arena.
-bool gfx_ring_upload(Device& dev, GfxRing& ring, uint64_t dst, uint64_t src_mc, uint32_t bytes);
+bool gfx_ring_upload(Device& dev, GfxRing& ring, uint64_t dst, uint64_t src_mc, uint32_t bytes, bool clear = false);
+bool gfx_ring_download(Device& dev, GfxRing& ring, uint64_t src, uint64_t dst_mc, uint32_t bytes);
 // Consecutive WRITE_DATA packets may share the following draw's release.
 // An explicit flush or a wait still publishes pending writes on their own.
 bool gfx_ring_write(Device& dev, GfxRing& ring, uint64_t off, const void* data, uint32_t bytes);

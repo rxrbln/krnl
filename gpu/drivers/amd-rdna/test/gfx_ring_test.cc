@@ -312,6 +312,42 @@ void test(const Gen& g) {
         assert(gfx_ring_upload(d, r, 4093, d.mc + 8192, 3));
         assert(!r.overlaps(0, 4093) && r.overlaps(4095, 1));
         assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4093, 3));
+        // The GPU-only window starts past a private hole, and can extend
+        // beyond 4 GiB. Never wrap the upper address word back into BAR0.
+        d.base.high_start = 256ull << 20;
+        d.base.high_end = 8ull << 30;
+        const uint64_t high = (1ull << 32) + 4093;
+        assert(!gfx_ring_upload(d, r, d.base.high_start - 1, d.mc + 8192, 2));
+        assert(!gfx_ring_download(d, r, d.base.high_end - 1, d.mc + 8192, 2));
+        assert(!gfx_ring_upload(d, r, UINT64_MAX, d.mc + 8192, 2));
+        commands[5] = 0x1235;
+        assert(gfx_ring_upload(d, r, high, d.mc + 8192, 3));
+        assert(r.overlaps(high, 3) && !r.overlaps(4093, 3));
+        assert(gfx_ring_wait_idle(d, r));
+        commands[2] = 1024 + 4093;
+        commands[3] = 0x1235;
+        commands[4] = 8192;
+        commands[5] = 0x1234;
+        assert(gfx_ring_download(d, r, high, d.mc + 8192, 3));
+        assert(!r.overlaps(high, 3));
+        commands[1] = (1u << 31) | (2u << 29);
+        commands[2] = commands[3] = 0;
+        commands[4] = 1024 + 4093;
+        commands[5] = 0x1235;
+        commands[6] = kGfxClearBytes;
+        assert(!gfx_ring_upload(d, r, high, d.mc + 8192, kGfxClearBytes));
+        assert(gfx_ring_upload(d, r, high, 0, kGfxClearBytes, true));
+        assert(gfx_ring_wait_idle(d, r));
+        count = 6;
+        commands[0] = 0xc0043700;
+        commands[1] = 0x100500;
+        commands[2] = 1024 + 4096;
+        commands[3] = 0x1235;
+        commands[4] = 0x04030201;
+        commands[5] = 0x08070605;
+        assert(!gfx_ring_write(d, r, d.base.high_end - 4, data, 8));
+        assert(gfx_ring_write(d, r, high + 3, data, 8) && r.pending_writes);
+        assert(gfx_ring_wait_idle(d, r));
         writing = false;
         pressure(d, r);
     }
