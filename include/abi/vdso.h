@@ -50,6 +50,17 @@ struct alignas(64) VdsoClockData {
 };
 static_assert(sizeof(VdsoClockData) == 64);
 
+#if defined(__aarch64__) || defined(__x86_64__)
+// Immutable after SMP startup. Older kernels zero the page beyond the clock data.
+constexpr uintptr_t kVdsoCpuFeaturesOffset = sizeof(VdsoClockData);
+constexpr uint32_t kCpuAes = 1u << 0;
+
+inline bool vdso_has_aes() {
+    const auto* features = reinterpret_cast<const uint32_t*>(kVdsoClockAddr + kVdsoCpuFeaturesOffset);
+    return (*features & kCpuAes) != 0;
+}
+#endif
+
 template <typename Read>
 inline uint64_t read_stable_counter(uint32_t mask, Read read) {
     for (unsigned retry = 0; ; ++retry) {

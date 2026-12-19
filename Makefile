@@ -909,7 +909,7 @@ NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS)
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS)
 
-$(USER_DIR)/net_wifi_crypto.o: net/wifi/crypto.cc net/wifi/crypto.h
+$(USER_DIR)/net_wifi_crypto.o: net/wifi/crypto.cc net/wifi/crypto.h include/abi/vdso.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 

@@ -13,6 +13,7 @@
 #include "abi/vdso.h"
 #include "abi/syscall.h"
 #ifdef __x86_64__
+#include <cpuid.h>
 #include "bzimage.h"
 #elif defined(__aarch64__)
 #include "adler32.h"
@@ -12780,9 +12781,30 @@ void on_ipi(hal::CpuId cpu_id) {
     }
 }
 
+// Publish the intersection so user tasks can migrate between cores.
+#if defined(__aarch64__) || defined(__x86_64__)
+uint32_t g_cpu_features = abi::kCpuAes;
+
+void check_cpu_features() {
+#if defined(__aarch64__)
+    uint64_t isar0;
+    asm volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+    const bool aes = ((isar0 >> 4) & 15u) != 0;
+#elif defined(__x86_64__)
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    const bool aes = (c & bit_AES) != 0;
+#endif
+    __atomic_fetch_and(&g_cpu_features, aes ? abi::kCpuAes : 0u, __ATOMIC_RELAXED);
+}
+#endif
+
 void secondary_kernel_main(hal::CpuId cpu_id) {
     if (cpu_id >= g_cpu_limit) g_hal->cpu_idle();
     g_per_cpu[cpu_id].current_idx = kNoTask;
+#if defined(__aarch64__) || defined(__x86_64__)
+    check_cpu_features();
+#endif
     if (g_hal->cpu_topology) g_hal->cpu_topology(&g_per_cpu[cpu_id].topo);
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_per_cpu[cpu_id].online, 1u, __ATOMIC_RELEASE);
@@ -13390,6 +13412,14 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+#if defined(__aarch64__) || defined(__x86_64__)
+    check_cpu_features();
+    // Leave the feature word zero if a late secondary could still join.
+    if (g_vdso_pa && g_online_cpu_count == g_cpu_limit) {
+        const uint32_t features = __atomic_load_n(&g_cpu_features, __ATOMIC_ACQUIRE);
+        ops.phys_write(g_vdso_pa + abi::kVdsoCpuFeaturesOffset, &features, sizeof(features));
+    }
+#endif
     log_clock_source();
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
