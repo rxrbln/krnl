@@ -82,6 +82,53 @@ void draw_quad(float x0, float y0, float x1, float y1, float z = 0.0f,
     glEnd();
 }
 
+void compiled_vertex_array() {
+    auto range = [](GLint first, GLint count) {
+        GLint f = -1, n = -1;
+        glGetIntegerv(GL_ARRAY_ELEMENT_LOCK_FIRST_EXT, &f);
+        glGetIntegerv(GL_ARRAY_ELEMENT_LOCK_COUNT_EXT, &n);
+        return f == first && n == count;
+    };
+    const auto* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    bool ok = extensions && strstr(extensions, "GL_EXT_compiled_vertex_array") &&
+              krnl_gl_get_proc_address("glLockArraysEXT") && krnl_gl_get_proc_address("glUnlockArraysEXT") && range(0, 0);
+    glLockArraysEXT(-1, 1);
+    ok &= glGetError() == GL_INVALID_VALUE;
+    glLockArraysEXT(0, 0);
+    ok &= glGetError() == GL_INVALID_VALUE;
+    glUnlockArraysEXT();
+    ok &= glGetError() == GL_INVALID_OPERATION;
+    glBegin(GL_POINTS);
+    glLockArraysEXT(0, 3);
+    glEnd();
+    ok &= glGetError() == GL_INVALID_OPERATION && range(0, 0);
+
+    // Client array locks execute during compilation and are never replayed.
+    const GLuint list = glGenLists(1);
+    glNewList(list, GL_COMPILE);
+    glLockArraysEXT(2, 3);
+    glEndList();
+    ok &= range(2, 3);
+    glLockArraysEXT(7, 1);
+    ok &= glGetError() == GL_INVALID_OPERATION && range(2, 3);
+    glBegin(GL_POINTS);
+    glUnlockArraysEXT();
+    glEnd();
+    ok &= glGetError() == GL_INVALID_OPERATION && range(2, 3);
+    glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
+    glUnlockArraysEXT();
+    ok &= range(0, 0);
+    glPopClientAttrib();
+    ok &= range(2, 3);
+    glUnlockArraysEXT();
+    glCallList(list);
+    glDeleteLists(list, 1);
+    ok &= range(0, 0) && glGetError() == GL_NO_ERROR;
+    if (ok) ++g_pass;
+    else ++g_fail;
+    printf("[%s] compiled_vertex_array\n", ok ? "PASS" : "FAIL");
+}
+
 void dump_ppm(const char* path, int w, int h) {
     auto* rgb = static_cast<uint8_t*>(malloc(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u));
     if (!rgb) return;
@@ -121,6 +168,8 @@ extern "C" int main(int argc, char** argv) {
     g_w = W, g_h = H;
     printf("[gltest] renderer=%s %dx%d\n",
            reinterpret_cast<const char*>(glGetString(GL_RENDERER)), W, H);
+
+    compiled_vertex_array();
 
     // Clear whole screen to dark slate
     glDisable(GL_DEPTH_TEST);

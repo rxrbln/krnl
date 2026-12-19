@@ -10,6 +10,11 @@
 extern "C" {
 #endif
 
+// GL_EXT_compiled_vertex_array
+#define GL_EXT_compiled_vertex_array 1
+typedef void (APIENTRY *PFNGLLOCKARRAYSEXTPROC)(GLint first, GLsizei count);
+typedef void (APIENTRY *PFNGLUNLOCKARRAYSEXTPROC)(void);
+
 // GL_ARB_multitexture
 #define GL_ARB_multitexture      1
 #define GL_TEXTURE0_ARB          0x84C0u

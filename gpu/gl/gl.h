@@ -1814,6 +1814,8 @@ GLint  glRenderMode(GLenum mode);
 #define GL_TEXTURE_COORD_ARRAY_COUNT_EXT 0x808Bu
 #define GL_EDGE_FLAG_ARRAY_COUNT_EXT     0x808Du
 void   glArrayElementEXT(GLint i);
+void   glLockArraysEXT(GLint first, GLsizei count);
+void   glUnlockArraysEXT(void);
 void   glDrawArraysEXT(GLenum mode, GLint first, GLsizei count);
 void   glGetPointervEXT(GLenum pname, GLvoid** params);
 void   glVertexPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei count, const GLvoid* ptr);
@@ -2126,6 +2128,8 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_SELECTION_BUFFER_SIZE                0x0DF4u
 #define GL_INDEX_ARRAY                          0x8077u
 #define GL_EDGE_FLAG_ARRAY                      0x8079u
+#define GL_ARRAY_ELEMENT_LOCK_FIRST_EXT         0x81A8u
+#define GL_ARRAY_ELEMENT_LOCK_COUNT_EXT         0x81A9u
 #define GL_VERTEX_ARRAY_SIZE                    0x807Au
 #define GL_VERTEX_ARRAY_TYPE                    0x807Bu
 #define GL_VERTEX_ARRAY_STRIDE                  0x807Cu
