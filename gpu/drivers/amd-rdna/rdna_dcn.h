@@ -1,4 +1,4 @@
-// AMD DCN 3.2 display controller (scanout flips, EDID, modesetting).
+// AMD DCN 3 display controller (scanout flips, EDID, modesetting and cursor).
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
@@ -9,7 +9,15 @@ namespace fb::rdna {
 
 struct Device;
 
+struct DcnCursor {
+    uint32_t hubp = 0, dpp = 0, lock = 0, ref_to_pixel = 0;
+    uint32_t image = 0, hot_x = 0, hot_y = 0;
+    int32_t x = 0, y = 0;
+    bool loaded = false, visible = false, enabled = false;
+};
+
 struct DcnState {
+    DcnCursor cursor;
     bool active = false;
     uint32_t base = 0;      // kHwDmu segment 2 base (in dwords)
     uint32_t pipe = 0;      // active OTG/HUBP/DSCL pipe index (0..3)
@@ -23,6 +31,8 @@ struct DcnState {
     modes::EdidInfo edid{};
 };
 
+uint32_t dcn_boot_plane(const Device& d);
+void dcn_attach_cursor(Device& d);
 void dcn_init(Device& d, uint32_t boot_fb_off);
 void dcn_status(const Device& d, gpu::Vec<char>& out);
 

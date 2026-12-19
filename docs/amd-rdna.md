@@ -7,7 +7,48 @@ being brought up through the pipe_draw backend.
 The driver keeps the boot firmware's 32-bit linear scanout. The GPU executes wave32 compute,
 aligned framebuffer fills and copies, and a subset of single-sample graphics
 draws. The shared software renderer handles other draws, composition and text. Navi 23 can flip a matching firmware plane.
-Mode setting and hardware cursors remain unsupported.
+Navi 23, Raphael and Navi 33 can use the DCN hardware cursor on a matching firmware plane.
+
+## Hardware cursor
+
+The [DCN driver](../gpu/drivers/amd-rdna/rdna_dcn.cc) checks that exactly one
+active linear plane reads the boot framebuffer in VMID 0. It checks the
+display memory aperture, viewport, pitch and output routing before claiming
+the cursor. Unsupported configurations, an occupied cursor or insufficient
+private VRAM leave the window manager on its software path. The cursor
+does not require enabling `pipe3d`.
+
+The driver alternates between two 64×64 ARGB8888 images in private VRAM.
+Shape updates flush the upload before switching the address. Motion updates
+the position, hotspot and fetch timing under the output's cursor lock without
+copying pixels into the framebuffer. Both the HUBP fetcher and DPP blender
+are disabled on hide or orderly shutdown.
+
+Check `hw_cursor=1` in `cat /dev/fb0/ctl`. With the window manager running,
+`cat /dev/wmctl` should report `cursor=hw`. To exercise the display directly
+while other pointer writers are idle, run these commands one at a time.
+
+```sh
+echo cursor_shape 2 > /dev/fb0/ctl
+echo cursor 100 100 1 > /dev/fb0/ctl
+echo cursor 0 0 1 > /dev/fb0/ctl
+echo cursor_shape 0 > /dev/fb0/ctl
+echo cursor 0 0 0 > /dev/fb0/ctl
+```
+
+Check the crosshair, clipping at the top left, the switch to an arrow and
+the final hide on the physical display. Framebuffer readback excludes the
+cursor. Also check movement during page flips and after a server restart.
+The [host test](../gpu/drivers/amd-rdna/test/cursor_test.cc) uses simulated
+registers and VRAM for all three chips.
+
+On 2026-12-19, JetKVM capture of Navi 23 at 1920×1080 confirmed all four
+shapes, movement, edge clipping and hide. Moving the pointer through
+`/dev/wmctl` left `redraws` unchanged. Reloading the GPU server removed the
+old pointer and the new instance could display it again. With the cursor
+visible, `glgears --verify` passed. A shape change and a move during
+`glgears 300 --vsync` were visible at 60 fps with no flip timeouts or
+framebuffer copies. Raphael and Navi 33 still need physical display checks.
 
 ## Startup and ownership
 
@@ -432,8 +473,8 @@ A passing suite alone cannot show which stage moved to the GPU.
 5. **Bring up additional chips separately.** GFX10.1 has host graphics
    and compute tests. GFX11 has compute compiler tests only. Keep the PCI
    probe restricted to verified devices until firmware, queue ownership,
-   descriptors and the private triangle test pass on each target. Display
-   mode setting, page flips and cursor support are separate work.
+   descriptors and the private triangle test pass on each target. Validate
+   mode setting, page flips and the cursor separately on each new display controller.
 
 ### Checking a change
 

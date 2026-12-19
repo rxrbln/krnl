@@ -552,6 +552,7 @@ const char* attach_compute(Device& d) {
     auto& b = d.base;
     b.hw_stop = [](FbDev* self) {
         Device& dev = *reinterpret_cast<Device*>(self);
+        if (self->hw_cursor_move) self->hw_cursor_move(self, 0, 0, false);
         gfx_ring_stop(dev, dev.gfx);
         queue_stop(dev, dev.queue);
     };

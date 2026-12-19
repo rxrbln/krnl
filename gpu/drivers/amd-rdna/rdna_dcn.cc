@@ -1,5 +1,5 @@
-// AMD DCN 3.2 display controller (scanout flips, EDID via DP AUX / DDC GPIO, modesetting).
-// Register offsets verified against live DCN 3.2.1 (Navi 33) and dcn_3_2_0_offset.h (segment 2).
+// AMD DCN 3 display controller (cursor, scanout flips, EDID via DP AUX / DDC GPIO, modesetting).
+// Scanout offsets verified against live DCN 3.2.1 (Navi 33) and dcn_3_2_0_offset.h (segment 2).
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/amd-rdna/rdna_device.h"
@@ -251,6 +251,88 @@ bool probe_edid(Device& d) {
     return false;
 }
 
+// DCN 3.0.2, 3.1.5 and 3.2.1 (dcn_*_offset.h and dcn_*_sh_mask.h).
+// CURSOR0 fetches the pixels at the HUBP. CNVC_CUR blends them at the
+// corresponding DPP. The cursor update lock belongs to the output (OPP).
+constexpr uint32_t kNavi23Dcn = 0x34c0, kNavi23Mpc = 0x9000;
+constexpr uint32_t kCursor = 0x678, kDppCursor = 0xcf1, kDppStride = 0x16b;
+constexpr uint32_t kImageBytes = 64 * 64 * 4;
+// Straight alpha ARGB8888, 64 pixel pitch (0), eight lines per chunk (3).
+constexpr uint32_t kArgb = 3, kFetch = (3u << 24) | (kArgb << 8), kBlend = kArgb << 4;
+
+void update_cursor(Device& d, bool shape) {
+    auto& c = d.dcn.cursor;
+    if (!c.loaded) return;
+    const int64_t left = int64_t{c.x} - c.hot_x, top = int64_t{c.y} - c.hot_y;
+    const bool on = c.visible && left > -64 && top > -64 && left < d.base.width && top < d.base.height;
+    if (!shape && !on && !c.enabled) return;
+
+    const uint32_t cur = c.hubp + kCursor;
+    d.write(c.lock, 1);
+    if (shape) {
+        const uint64_t addr = d.mc + c.image;
+        d.write(cur + 2, static_cast<uint32_t>(addr >> 32));
+        d.write(cur + 1, static_cast<uint32_t>(addr));
+        d.write(cur + 3, (64u << 16) | 64u);
+        const bool navi33 = d.isa == Isa::kGfx11;
+        // CURSOR_SETTINGS: no vertical delay, request deadline adjustment 3.
+        d.write(c.hubp + (navi33 ? 0x65b : 0x65c), 3u << 8);
+        // 16 KiB fits in the cursor buffer without the MALL on DCN 3.2.
+        if (navi33) d.write(c.hubp + 0x5f6, d.read(c.hubp + 0x5f6) & ~4u);
+    }
+    if (on) {
+        // Both coordinates are unsigned. Clip a negative pointer position
+        // by moving the hotspot into the image, without moving the bitmap.
+        const uint32_t x = c.x < 0 ? 0 : c.x, y = c.y < 0 ? 0 : c.y;
+        const uint32_t hx = x - left, hy = y - top;
+        d.write(cur + 4, (x << 16) | y);
+        d.write(cur + 5, (hx << 16) | hy);
+        // CURSOR_DST_X_OFFSET is in reference cycles, not pixels. The
+        // firmware's REF_FREQ_TO_PIX_FREQ has 19 fractional bits.
+        const uint32_t delay = left > 0 ? (left * c.ref_to_pixel) >> 19 : 0;
+        d.write(cur + 7, delay > 0x1fff ? 0x1fff : delay);
+    }
+    if (shape || on != c.enabled) {
+        // DCN 3.1 requests during prefetch. Preserve the firmware request
+        // mode on DCN 3.2. DCN 3.0 has no such field.
+        const uint32_t request = d.apu ? 4u : d.isa == Isa::kGfx11 ? d.read(cur) & 4u : 0u;
+        d.write(cur, kFetch | request | on);
+        d.write(c.dpp, kBlend | on);
+        c.enabled = on;
+    }
+    d.write(c.lock, 0);
+}
+
+bool cursor_set(FbDev* self, const uint32_t* argb, uint32_t hot_x, uint32_t hot_y) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    auto& c = d.dcn.cursor;
+    if (!argb) return false;
+    // The two images share a 32 KiB aligned allocation. Wait for a pending
+    // DPP update before reusing the previous image. Motion never waits.
+    if (c.loaded) {
+        if (!d.wait(c.dpp, 1u << 16, 0, 50000)) return false;
+        c.image ^= kImageBytes;
+    }
+    auto* dst = reinterpret_cast<volatile uint32_t*>(d.vram + c.image);
+    for (uint32_t i = 0; i < 64 * 64; ++i) dst[i] = abi::cpu_to_le32(argb[i]);
+    d.flush();
+    c.hot_x = hot_x < 64 ? hot_x : 63;
+    c.hot_y = hot_y < 64 ? hot_y : 63;
+    c.loaded = true;
+    update_cursor(d, true);
+    return true;
+}
+
+bool cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    auto& c = d.dcn.cursor;
+    c.x = x;
+    c.y = y;
+    c.visible = visible;
+    update_cursor(d, false);
+    return true;
+}
+
 // --- Scanout & Modesetting ---
 
 bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
@@ -363,10 +445,81 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     d.base.pitch    = pitch_bytes;
     d.base.bpp      = 32u;
     d.base.fb_bytes = fb_bytes;
+    update_cursor(d, false);
     return true;
 }
 
 } // namespace
+
+// Only adopt a unique, running, linear VMID 0 plane reading the firmware
+// framebuffer. Navi 23 has five pipes and a fixed DCN segment 2.
+uint32_t dcn_boot_plane(const Device& d) {
+    const auto& b = d.base;
+    const bool navi23 = !d.apu && d.isa == Isa::kGfx103;
+    const bool navi33 = d.isa == Isa::kGfx11;
+    const uint32_t base = navi23 ? kNavi23Dcn : d.dcn.base;
+    const uint32_t fb = base + (navi23 ? 0x493 : 0x475);
+    const uint64_t boot = reinterpret_cast<uintptr_t>(b.pixels) - d.vram;
+    const uint64_t limit = uint64_t{(d.read(fb + 1) & 0xffffffu) + 1} << 24;
+    if ((boot & 255u) || (uint64_t{d.read(fb) & 0xffffffu} << 24) != d.mc || d.mc + d.bytes > limit ||
+        (uint64_t{d.read(fb + 2) & 0xffffffu} << 24) != d.physical) return 0;
+    const auto address = [&](uint32_t reg) {
+        return d.read(reg) | (uint64_t{d.read(reg + 1) & 0xffffu} << 32);
+    };
+    uint32_t match = 0;
+    for (uint32_t i = 0; i < (navi23 ? 5u : 4u); ++i) {
+        const uint32_t h = base + i * kHubpStride;
+        if ((d.read(h + 0x5f3) & 0xdu) || address(h + kHubpPriAddr) != d.mc + boot) continue;
+        // Firmware exposes both literal and zero-based pitch values.
+        const uint32_t pitch = d.read(h + kHubpSurfPitch) & 0x3fffu;
+        const uint32_t in_use = h + (navi33 ? 0x624 : 0x625);
+        if (match || address(in_use) != d.mc + boot || (d.read(in_use + 1) >> 28) ||
+            (d.read(h + kHubpSurfCfg) & 0xf7fu) != 8 || (d.read(h + kHubpTilingCfg) & 31u) ||
+            d.read(h + kHubpVpStart) || d.read(h + kHubpVpDim) != (b.width | (b.height << 16)) ||
+            (pitch != b.pitch / 4 && pitch + 1 != b.pitch / 4) || (d.read(h + 0x609) & 15u) ||
+            (d.read(h + 0x61a) & 3u) || (d.read(h + kHubpFlipCntl) & 0x133f1u) ||
+            (d.read(h + 0x61c) & 0x500u)) return 0;
+        match = h;
+    }
+    return match;
+}
+
+void dcn_attach_cursor(Device& d) {
+    const bool navi33 = d.isa == Isa::kGfx11;
+    const bool navi23 = !navi33 && !d.apu;
+    const uint32_t mpc = navi23 ? kNavi23Mpc : d.ip.base(kHwDmu, 3);
+    // Probe guarantees at least 0x20000 dwords in BAR5.
+    if (d.base.hw_cursor || !mpc || mpc > 0x1f000 || d.base.width > kMaxModeW || d.base.height > kMaxModeH) return;
+    if (!navi23 && (!d.dcn.active || !d.dcn.base || d.dcn.base > 0x1e000 ||
+        d.ip.version(kHwDmu) != (navi33 ? ip_version(3, 2, 1) : ip_version(3, 1, 5)))) return;
+    uint32_t h = dcn_boot_plane(d);
+    if (!h) {
+        d.delay(20000);
+        h = dcn_boot_plane(d);
+    }
+    if (!h) return;
+    const uint32_t base = navi23 ? kNavi23Dcn : d.dcn.base;
+    const uint32_t pipe = (h - base) / kHubpStride;
+    if (!navi23 && pipe != d.dcn.pipe) return;
+    const uint32_t mpcc = mpc + pipe * (navi33 ? 0x15 : 0x20);
+    const uint32_t opp = d.read(mpcc + 2) & 15u;
+    if ((d.read(mpcc) & 15u) != pipe || opp >= (navi23 ? 5u : 4u)) return;
+    const uint32_t lock = mpc + (navi33 ? 0x3ab : 0x513) + 5 * opp;
+    const uint32_t dpp = base + kDppCursor + pipe * kDppStride;
+    if ((d.read(lock) | d.read(h + kCursor) | d.read(h + kCursor + 6) | d.read(dpp)) & 1u) return;
+
+    const uint32_t image = d.alloc(2 * kImageBytes, 2 * kImageBytes);
+    if (!image) return;
+    auto& c = d.dcn.cursor;
+    c.hubp = h;
+    c.dpp = dpp;
+    c.lock = lock;
+    c.ref_to_pixel = d.read(h + (navi33 ? 0x65c : 0x65d)) & 0x1fffff;
+    c.image = image;
+    d.base.hw_cursor_set = cursor_set;
+    d.base.hw_cursor_move = cursor_move;
+    d.base.hw_cursor = true;
+}
 
 void dcn_init(Device& d, uint32_t boot_fb_off) {
     d.dcn = {};

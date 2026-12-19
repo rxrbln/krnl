@@ -15,6 +15,7 @@ build_test() {
 }
 build_test fw "$drv"/rdna_discovery.cc
 build_test discovery "$drv"/rdna_discovery.cc
+build_test cursor -Ii2c "$drv"/rdna_dcn.cc "$drv"/rdna_discovery.cc
 for dir in "$@"; do "$tmp/fw" "$dir"; done
 build_test queue "$drv"/rdna_queue.cc
 build_test gfx11 "$drv"/rdna_gfx11.cc
