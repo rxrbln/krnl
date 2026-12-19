@@ -201,9 +201,6 @@ hal_trap_common:
  */
 hal_enter_user_mode_asm:
     mtsrr0 %r3
-    /* MSR: EE (0x8000) | PR (0x4000) | FP (0x2000) | ME (0x1000) | IR (0x0020) | DR (0x0010) = 0xF030 */
-    li %r6, 0
-    ori %r6, %r6, 0xF030
     mtsrr1 %r6
     mr %r1, %r4
     mr %r3, %r5

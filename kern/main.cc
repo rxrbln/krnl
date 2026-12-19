@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#ifdef __x86_64__
+#include <cpuid.h>
+#endif
 
 namespace kern_int {
 
@@ -1073,9 +1076,42 @@ void expire_deadlines(bool busy) {
 // Per CPU: a fault report is too large for the trap stack and outlives the lock release while logging.
 FaultDetail* g_fault_detail = nullptr;
 
+// Publish the intersection so user tasks can migrate between cores.
+#if defined(__aarch64__) || defined(__x86_64__)
+uint32_t g_cpu_features = ~0u;
+
+void check_cpu_features() {
+    uint32_t features = 0;
+#if defined(__aarch64__)
+    uint64_t isar0;
+    asm volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+    const unsigned aes = (isar0 >> 4) & 15u;
+    const unsigned sha2 = (isar0 >> 12) & 15u;
+    if (aes) features |= abi::kCpuAes;
+    if (aes >= 2) features |= abi::kCpuClmul;
+    if ((isar0 >> 8) & 15u) features |= abi::kCpuSha1;
+    if (sha2) features |= abi::kCpuSha256;
+    if (sha2 >= 2) features |= abi::kCpuSha512;
+#elif defined(__x86_64__)
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    if (c & bit_AES) features |= abi::kCpuAes;
+    if (c & bit_PCLMUL) features |= abi::kCpuClmul;
+    if (__get_cpuid_max(0, nullptr) >= 7) {
+        __cpuid_count(7, 0, a, b, c, d);
+        if (b & bit_SHA) features |= abi::kCpuSha1 | abi::kCpuSha256;
+    }
+#endif
+    __atomic_fetch_and(&g_cpu_features, features, __ATOMIC_RELAXED);
+}
+#endif
+
 void secondary_kernel_main(hal::CpuId cpu_id) {
     if (cpu_id >= g_cpu_limit) g_hal->cpu_idle();
     g_per_cpu[cpu_id].current_idx = kNoTask;
+#if defined(__aarch64__) || defined(__x86_64__)
+    check_cpu_features();
+#endif
     if (g_hal->cpu_topology) g_hal->cpu_topology(&g_per_cpu[cpu_id].topo);
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_per_cpu[cpu_id].online, 1u, __ATOMIC_RELEASE);
@@ -1573,6 +1609,16 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         start_secondary_cpus(ops, boot);
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
+    }
+#if defined(__aarch64__) || defined(__x86_64__)
+    check_cpu_features();
+    const uint32_t features = __atomic_load_n(&g_cpu_features, __ATOMIC_ACQUIRE);
+#else
+    const uint32_t features = boot.cpu_features;
+#endif
+    // Leave the feature word zero if a late secondary could still join.
+    if (g_vdso_pa && g_online_cpu_count == g_cpu_limit) {
+        ops.phys_write(g_vdso_pa + abi::kVdsoCpuFeaturesOffset, &features, sizeof(features));
     }
     log_clock_source();
 

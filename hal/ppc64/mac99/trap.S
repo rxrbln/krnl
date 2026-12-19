@@ -199,10 +199,6 @@ hal_trap_common:
  */
 hal_enter_user_mode_asm:
     mtsrr0  %r3
-    /* MSR = SF(bit 63) | EE(0x8000) | PR(0x4000) | FP(0x2000) | ME(0x1000) | IR(0x20) | DR(0x10) */
-    li      %r6, 1
-    sldi    %r6, %r6, 63
-    ori     %r6, %r6, 0xF030
     mtsrr1  %r6
     mr      %r12, %r3        /* ELFv2 global entry address for r2 TOC calculation */
     mr      %r1, %r4

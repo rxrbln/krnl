@@ -426,6 +426,12 @@ bool g_nxe_enabled = false;
 bool g_pat_wc = false;
 bool g_pcid_enabled = false;
 uint64_t g_bsp_cr4 = 0;
+uint64_t g_xsave_mask = 0; // non-zero when CR4.OSXSAVE + XCR0 are active
+
+inline void write_xcr0(uint64_t val) {
+    asm volatile("xsetbv" : : "c"(0u), "a"(static_cast<uint32_t>(val)),
+                 "d"(static_cast<uint32_t>(val >> 32)) : "memory");
+}
 hal::PhysAddr g_kernel_identity_limit = 0x100000000ULL; // end of the identity map
 alignas(4096) uint64_t g_direct_pdpt[512]; // the first 512 GiB
 uint64_t* g_ap_pml4 = g_kern_pml4; // a starting CPU can only load a table below 4 GiB
@@ -603,14 +609,49 @@ void init_paging() {
     }
     uint32_t max_leaf = 0, lb = 0, lc = 0, ld = 0;
     asm volatile("cpuid" : "+a"(max_leaf), "=b"(lb), "=c"(lc), "=d"(ld));
+    bool has_xsave = false;
+    if (max_leaf >= 1u) {
+        uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
+        asm volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+        has_xsave = (c1 & (1u << 26)) != 0;
+    }
     if (max_leaf >= 7u) {
         uint32_t a7 = 7u, b7 = 0, c7 = 0, d7 = 0;
         asm volatile("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "+d"(d7));
         if (b7 & (1u << 7))  cr4 |= (1ULL << 20); // CR4.SMEP
         if (b7 & (1u << 20)) cr4 |= (1ULL << 21); // CR4.SMAP
     }
+    if (has_xsave && max_leaf >= 0xDu) {
+        cr4 |= (1ULL << 18); // CR4.OSXSAVE
+    }
     g_bsp_cr4 = cr4;
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    if (cr4 & (1ULL << 18)) {
+        uint32_t ad = 0xDu, bd = 0, cd = 0, dd = 0;
+        asm volatile("cpuid" : "+a"(ad), "=b"(bd), "+c"(cd), "=d"(dd));
+        uint64_t want = 0x3ULL; // x87 | SSE
+        if (ad & (1u << 2)) want |= (1ULL << 2); // AVX (YMM)
+        if ((ad & 0xE0u) == 0xE0u) want |= 0xE0ULL; // AVX-512 (opmask | ZMM_Hi256 | Hi16_ZMM)
+        auto try_xcr0 = [](uint64_t mask) -> bool {
+            write_xcr0(mask);
+            uint32_t a = 0xDu, b = 0, c = 0, d = 0;
+            asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+            return b <= sizeof(hal::TaskContext::fpu);
+        };
+        if (!try_xcr0(want)) {
+            want &= ~0xE0ULL; // drop AVX-512 if buffer too small
+            if (!try_xcr0(want)) {
+                want = 0x3ULL;
+                if (!try_xcr0(want)) want = 0;
+            }
+        }
+        g_xsave_mask = want;
+        if (!g_xsave_mask) {
+            cr4 &= ~(1ULL << 18);
+            g_bsp_cr4 = cr4;
+            asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+        }
+    }
     asm volatile("fninit" ::: "memory");
     g_cpu[0].loaded_aspace = 0;
 }
@@ -1354,7 +1395,7 @@ struct TrapFrame64 {
 
 static_assert(sizeof(TrapFrame64) == 176, "TrapFrame64 size must match hal_resume_user_frame_asm");
 static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext), "TaskContext too small");
-alignas(16) uint8_t g_zero_fxsave[512]{};
+alignas(64) uint8_t g_zero_fxsave[sizeof(hal::TaskContext::fpu)]{};
 bool g_zero_fxsave_ready = false;
 
 // Saved user registers in report order for kernel fault logs.
@@ -1431,16 +1472,28 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
 
 void ctx_store(hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    asm volatile("fxsave64 %0" : "=m"(*ctx->fpu) :: "memory");
+    if (g_xsave_mask) {
+        if (!ctx->fpu_valid) {
+            for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
+        }
+        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
+        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
+        asm volatile("xsave64 %0" : "=m"(*ctx->fpu) : "a"(lo), "d"(hi) : "memory");
+    } else {
+        asm volatile("fxsave64 %0" : "=m"(*ctx->fpu) :: "memory");
+    }
     ctx->fpu_valid = 1;
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    if (ctx->fpu_valid) {
-        asm volatile("fxrstor64 %0" : : "m"(*ctx->fpu) : "memory");
+    const uint8_t* src = ctx->fpu_valid ? ctx->fpu : g_zero_fxsave;
+    if (g_xsave_mask) {
+        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
+        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
+        asm volatile("xrstor64 %0" : : "m"(*src), "a"(lo), "d"(hi) : "memory");
     } else {
-        asm volatile("fxrstor64 %0" : : "m"(g_zero_fxsave) : "memory");
+        asm volatile("fxrstor64 %0" : : "m"(*src) : "memory");
     }
     wrmsr(0xC0000100u, ctx->tls); // IA32_FS_BASE
 }
@@ -2308,9 +2361,10 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     cr0 = (cr0 & ~((1ULL << 2) | (1ULL << 3))) | (1ULL << 16) | (1ULL << 5) | (1ULL << 1);
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
-    // Mirror BSP CR4 security & paging features: PGE, OSFXSR, OSXMMEXCPT, PCIDE, SMEP, SMAP.
-    cr4 |= (g_bsp_cr4 & ((1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 17) | (1ULL << 20) | (1ULL << 21)));
+    // Mirror BSP CR4 security & paging features: PGE, OSFXSR, OSXMMEXCPT, PCIDE, OSXSAVE, SMEP, SMAP.
+    cr4 |= (g_bsp_cr4 & ((1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 17) | (1ULL << 18) | (1ULL << 20) | (1ULL << 21)));
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit");
     init_cpu_gs(*cpu);
     g_lapic.init_cpu();

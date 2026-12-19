@@ -99,6 +99,15 @@ void test_crypto_kats() {
     aes128_decrypt_block(&aes, aes_ct, aes_dec);
     CHECK(std::memcmp(aes_dec, aes_pt, 16) == 0);
 
+    // Key wrap and CCM use in-place blocks without an alignment guarantee.
+    alignas(16) uint8_t buf[17];
+    uint8_t* block = buf + 1;
+    std::memcpy(block, aes_pt, 16);
+    aes128_encrypt_block(&aes, block, block);
+    CHECK(std::memcmp(block, aes_ct, 16) == 0);
+    aes128_decrypt_block(&aes, block, block);
+    CHECK(std::memcmp(block, aes_pt, 16) == 0);
+
     // AES Key Wrap / Unwrap (RFC 3394 Section 4.1)
     const uint8_t kek[16] = {
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,

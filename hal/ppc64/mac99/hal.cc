@@ -21,7 +21,7 @@ void hal_vec_prog();
 void hal_vec_dec();
 void hal_vec_sc();
 void hal_vec_trace();
-[[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
+[[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0, uint64_t srr1);
 }
 
 namespace {
@@ -318,15 +318,29 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     return true;
 }
 
+constexpr uint64_t kMsrVec = 1ULL << 25;
+bool g_has_altivec = false;
+
+bool detect_altivec() {
+    uint32_t pvr = 0;
+    asm volatile("mfspr %0, 287" : "=r"(pvr));
+    const uint16_t ver = static_cast<uint16_t>(pvr >> 16);
+    return ver == 0x0039u || ver == 0x003Cu || ver == 0x0044u || ver == 0x0045u ||
+           ver == 0x003Eu || ver == 0x003Fu || ver == 0x004Bu || ver == 0x004Du ||
+           ver == 0x004Eu || ver == 0x0080u;
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx);
     *f = TrapFrame64{};
+    ctx->fpu_valid = 0;
+    ctx->altivec.valid = 0;
     ctx->step = false;
     f->r[1]  = user_sp;                  // argc is at 0(r1), as on Linux
     f->r[3]  = arg0;
     f->r[12] = entry;                    // ELFv2 global entry point address for TOC (r2) setup
     f->srr0  = entry;
-    f->srr1  = (1ULL << 63) | 0xF030ULL; // SF | EE | PR | FP | ME | IR | DR
+    f->srr1  = (1ULL << 63) | 0xF030ULL | (g_has_altivec ? kMsrVec : 0ULL); // SF | EE | PR | FP | ME | IR | DR | (VEC)
 }
 
 // Saved user registers in report order for kernel fault logs.
@@ -400,14 +414,146 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
     return static_cast<hal::Word>(reinterpret_cast<const TrapFrame64*>(ctx->storage)->r[13]);
 }
 
+hal::TaskContext* g_current_ctx = nullptr;
+alignas(16) const uint8_t g_zero_fpu[544]{};
+alignas(16) const hal::TaskContext::AltiVecState g_zero_altivec{};
+
+void fpu_save(uint8_t* p) {
+    uint64_t msr = 0, msr_fp = 0;
+    asm volatile(
+        "mfmsr %[msr]\n"
+        "ori %[msr_fp], %[msr], 0x2000\n"
+        "mtmsrd %[msr_fp]\nisync\n"
+        "stfd 0,   0(%[p])\n"  "stfd 1,   8(%[p])\n"  "stfd 2,  16(%[p])\n"  "stfd 3,  24(%[p])\n"
+        "stfd 4,  32(%[p])\n"  "stfd 5,  40(%[p])\n"  "stfd 6,  48(%[p])\n"  "stfd 7,  56(%[p])\n"
+        "stfd 8,  64(%[p])\n"  "stfd 9,  72(%[p])\n"  "stfd 10, 80(%[p])\n"  "stfd 11, 88(%[p])\n"
+        "stfd 12, 96(%[p])\n"  "stfd 13,104(%[p])\n"  "stfd 14,112(%[p])\n"  "stfd 15,120(%[p])\n"
+        "stfd 16,128(%[p])\n"  "stfd 17,136(%[p])\n"  "stfd 18,144(%[p])\n"  "stfd 19,152(%[p])\n"
+        "stfd 20,160(%[p])\n"  "stfd 21,168(%[p])\n"  "stfd 22,176(%[p])\n"  "stfd 23,184(%[p])\n"
+        "stfd 24,192(%[p])\n"  "stfd 25,200(%[p])\n"  "stfd 26,208(%[p])\n"  "stfd 27,216(%[p])\n"
+        "stfd 28,224(%[p])\n"  "stfd 29,232(%[p])\n"  "stfd 30,240(%[p])\n"  "stfd 31,248(%[p])\n"
+        "mffs 0\nstfd 0, 256(%[p])\nlfd 0, 0(%[p])\n"
+        "mtmsrd %[msr]\nisync\n"
+        : [msr] "=&r"(msr), [msr_fp] "=&r"(msr_fp)
+        : [p] "b"(p)
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uint64_t msr = 0, msr_fp = 0;
+    asm volatile(
+        "mfmsr %[msr]\n"
+        "ori %[msr_fp], %[msr], 0x2000\n"
+        "mtmsrd %[msr_fp]\nisync\n"
+        "lfd 0, 256(%[p])\nmtfsf 0xFF, 0\n"
+        "lfd 0,   0(%[p])\n"  "lfd 1,   8(%[p])\n"  "lfd 2,  16(%[p])\n"  "lfd 3,  24(%[p])\n"
+        "lfd 4,  32(%[p])\n"  "lfd 5,  40(%[p])\n"  "lfd 6,  48(%[p])\n"  "lfd 7,  56(%[p])\n"
+        "lfd 8,  64(%[p])\n"  "lfd 9,  72(%[p])\n"  "lfd 10, 80(%[p])\n"  "lfd 11, 88(%[p])\n"
+        "lfd 12, 96(%[p])\n"  "lfd 13,104(%[p])\n"  "lfd 14,112(%[p])\n"  "lfd 15,120(%[p])\n"
+        "lfd 16,128(%[p])\n"  "lfd 17,136(%[p])\n"  "lfd 18,144(%[p])\n"  "lfd 19,152(%[p])\n"
+        "lfd 20,160(%[p])\n"  "lfd 21,168(%[p])\n"  "lfd 22,176(%[p])\n"  "lfd 23,184(%[p])\n"
+        "lfd 24,192(%[p])\n"  "lfd 25,200(%[p])\n"  "lfd 26,208(%[p])\n"  "lfd 27,216(%[p])\n"
+        "lfd 28,224(%[p])\n"  "lfd 29,232(%[p])\n"  "lfd 30,240(%[p])\n"  "lfd 31,248(%[p])\n"
+        "mtmsrd %[msr]\nisync\n"
+        : [msr] "=&r"(msr), [msr_fp] "=&r"(msr_fp)
+        : [p] "b"(p)
+        : "memory");
+}
+
+void altivec_save(hal::TaskContext::AltiVecState& v) {
+    uint64_t msr = 0, msr_v = 0;
+    uint32_t vrsave = 0;
+    uint8_t* p = v.regs;
+    asm volatile(
+        ".machine push\n.machine altivec\n"
+        "mfmsr %[msr]\n"
+        "oris %[msr_v], %[msr], 0x0200\n"
+        "mtmsrd %[msr_v]\nisync\n"
+        "stvx 0, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 1, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 2, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 3, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 4, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 5, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 6, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 7, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 8, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 9, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 10, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 11, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 12, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 13, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 14, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 15, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 16, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 17, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 18, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 19, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 20, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 21, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 22, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 23, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 24, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 25, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 26, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 27, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 28, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 29, 0, %[p]\naddi %[p], %[p], 16\n"
+        "stvx 30, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 31, 0, %[p]\n"
+        "mfvscr 0\nstvx 0, 0, %[vscr]\n"
+        "lvx 0, 0, %[v0]\n"
+        "mfspr %[vrsave], 256\n"
+        "mtmsrd %[msr]\nisync\n.machine pop\n"
+        : [p] "+&b"(p), [msr] "=&r"(msr), [msr_v] "=&r"(msr_v), [vrsave] "=&r"(vrsave)
+        : [vscr] "b"(v.vscr), [v0] "b"(v.regs)
+        : "memory");
+    v.vrsave = vrsave;
+    v.valid = 1;
+}
+
+void altivec_restore(const hal::TaskContext::AltiVecState& v) {
+    uint64_t msr = 0, msr_v = 0;
+    const uint8_t* p = v.regs;
+    asm volatile(
+        ".machine push\n.machine altivec\n"
+        "mfmsr %[msr]\n"
+        "oris %[msr_v], %[msr], 0x0200\n"
+        "mtmsrd %[msr_v]\nisync\n"
+        "mtspr 256, %[vrsave]\n"
+        "lvx 0, 0, %[vscr]\nmtvscr 0\n"
+        "lvx 0, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 1, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 2, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 3, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 4, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 5, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 6, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 7, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 8, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 9, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 10, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 11, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 12, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 13, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 14, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 15, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 16, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 17, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 18, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 19, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 20, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 21, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 22, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 23, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 24, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 25, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 26, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 27, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 28, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 29, 0, %[p]\naddi %[p], %[p], 16\n"
+        "lvx 30, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 31, 0, %[p]\n"
+        "mtmsrd %[msr]\nisync\n.machine pop\n"
+        : [p] "+&b"(p), [msr] "=&r"(msr), [msr_v] "=&r"(msr_v)
+        : [vscr] "b"(v.vscr), [vrsave] "r"(v.vrsave)
+        : "memory");
+}
+
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+    if (g_has_altivec) altivec_save(ctx->altivec);
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+    if (g_has_altivec) altivec_restore(ctx->altivec.valid ? ctx->altivec : g_zero_altivec);
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    g_current_task = reinterpret_cast<TrapFrame64*>(ctx);
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx;
+    if (changed) ctx_load(ctx);
+    g_current_task = ctx ? reinterpret_cast<TrapFrame64*>(ctx) : nullptr;
+    g_current_aspace = aspace;
     aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
     aspace_switch(g_current_aspace);
-    hal_enter_user_mode_asm(g_current_task->srr0, g_current_task->r[1], g_current_task->r[3]);
+    hal_enter_user_mode_asm(g_current_task->srr0, g_current_task->r[1], g_current_task->r[3], g_current_task->srr1);
 }
 
 hal::CpuId current_cpu_id() { return 0; }
@@ -512,6 +658,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .reserved = 0,
     };
 
+    g_has_altivec = detect_altivec();
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
@@ -537,6 +684,8 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .ctx_set_retval = ctx_set_retval,
         .ctx_set_tls = ctx_set_tls,
         .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .ctx_set_reg = ctx_set_reg,
         .ctx_set_step = ctx_set_step,

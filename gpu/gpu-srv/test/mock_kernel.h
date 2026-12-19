@@ -203,5 +203,7 @@ void clock_init(abi::IoRing&) {}
 #define sys_ring_enter mock_ring_enter
 #define _start server_main
 #include "gpu-srv/main.cc"
+#include "gpu-srv/drm_cs.cc"
+#include "gpu-srv/drm_ctl.cc"
 #undef _start
 #undef vdso_monotonic_timespec
