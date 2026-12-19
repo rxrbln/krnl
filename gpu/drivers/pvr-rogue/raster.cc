@@ -1615,6 +1615,343 @@ bool selftest(abi::IoRing& ring) {
             ok = false;
         }
     }
+    // Fragment constant-buffer source materialized as immediates.
+    {
+        const uint32_t W = 32u, H = 32u, pitch = W * 4u, bytes = pitch * H;
+        uint64_t offc = 0; uint8_t* cpuc = nullptr; uint64_t gvac = 0;
+        if (rt::sys_take(bytes, offc, cpuc) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(cpuc), bytes, gvac)) {
+            volatile uint32_t* pxc = reinterpret_cast<volatile uint32_t*>(cpuc);
+            for (uint32_t i = 0; i < W * H; ++i) pxc[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(gvac, bytes);
+            const float cv[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+            uint32_t cw[4]{};
+            __builtin_memcpy(cw, cv, sizeof(cw));
+            gpu::shader::Module mcb;
+            mcb.stage = gpu::shader::Stage::kFragment;
+            mcb.cbuf(0, 1);
+            const uint32_t oc = mcb.output(gpu::shader::Sem::kColor, 0);
+            mcb.emit(gpu::shader::Op::kMov, gpu::shader::odst(oc),
+                     gpu::shader::csrc(0, 0));
+            usc::FragConsts consts{};
+            consts.data[0] = reinterpret_cast<const uint8_t*>(cw);
+            consts.bytes[0] = sizeof(cw);
+            usc::FragProgram pcb{};
+            const bool comp = !mcb.failed() && usc::compile_fragment(mcb, pcb, false, {}, &consts) &&
+                              pcb.input_count == 0u;
+            gpu::sw::RasterVertex vc[6]{};
+            const float pcp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                     {float(W), float(H)}, {0, float(H)}, {0, 0}};
+            for (uint32_t i = 0; i < 6u; ++i) {
+                vc[i].x = pcp[i][0]; vc[i].y = pcp[i][1];
+                vc[i].z = 0.5f; vc[i].inv_w = 1.0f;
+            }
+            Target tc{gvac, W, H, pitch, false};
+            const bool sub = comp && submit(tc, pcb, vc, 6u);
+            (void)rt::flush_gpu_range(gvac, bytes);
+            const uint32_t got = pxc[(H / 2u) * W + W / 2u];
+            const bool good = sub && got == 0xffbf8040u;
+            usr::KlogLine(ring).s("[pvr-rogue] raster cbuf=").s(good ? "ok" : "BAD")
+                .s(sub ? " sub=ok" : " sub=fail")
+                .s(comp ? "" : " compile=fail")
+                .s(" got=0x").x(got).s(" want=0xffbf8040");
+            if (!good) ok = false;
+            rt::sys_give(offc);
+        } else {
+            if (cpuc) rt::sys_give(offc);
+            usr::KlogLine(ring).s("[pvr-rogue] raster cbuf alloc failed");
+            ok = false;
+        }
+    }
+    // Dot product fragment: DP4 of a varying and an immediate, replicated to
+    // all four output channels.
+    {
+        const uint32_t W = 32u, H = 32u, pitch = W * 4u, bytes = pitch * H;
+        uint64_t offd = 0; uint8_t* cpud = nullptr; uint64_t gvad = 0;
+        if (rt::sys_take(bytes, offd, cpud) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(cpud), bytes, gvad)) {
+            volatile uint32_t* pxd = reinterpret_cast<volatile uint32_t*>(cpud);
+            for (uint32_t i = 0; i < W * H; ++i) pxd[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(gvad, bytes);
+            gpu::shader::Module mdp;
+            mdp.stage = gpu::shader::Stage::kFragment;
+            const uint32_t di = mdp.input(gpu::shader::Sem::kColor, 0);
+            const uint32_t do_ = mdp.output(gpu::shader::Sem::kColor, 0);
+            const uint32_t dv = mdp.imm_f(0.25f, 0.5f, 0.75f, 1.0f);
+            mdp.emit(gpu::shader::Op::kDp4, gpu::shader::odst(do_),
+                     gpu::shader::isrc(di), gpu::shader::msrc(dv));
+            usc::FragProgram pdp{};
+            const bool comp = !mdp.failed() && usc::compile_fragment(mdp, pdp, false) &&
+                              pdp.input_count == 1u;
+            gpu::sw::RasterVertex vd[6]{};
+            const float pdp2[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                      {float(W), float(H)}, {0, float(H)}, {0, 0}};
+            for (uint32_t i = 0; i < 6u; ++i) {
+                vd[i].x = pdp2[i][0]; vd[i].y = pdp2[i][1];
+                vd[i].z = 0.5f; vd[i].inv_w = 1.0f;
+                vd[i].value[0] = 1.0f; vd[i].value[1] = 0.0f;
+                vd[i].value[2] = 0.0f; vd[i].value[3] = 0.0f;
+            }
+            Target td{gvad, W, H, pitch, false};
+            const bool sub = comp && submit(td, pdp, vd, 6u);
+            (void)rt::flush_gpu_range(gvad, bytes);
+            const uint32_t got = pxd[(H / 2u) * W + W / 2u];
+            const bool good = sub && got == 0x40404040u;
+            usr::KlogLine(ring).s("[pvr-rogue] raster dot=").s(good ? "ok" : "BAD")
+                .s(sub ? " sub=ok" : " sub=fail")
+                .s(comp ? "" : " compile=fail")
+                .s(" got=0x").x(got).s(" want=0x40404040");
+            if (!good) ok = false;
+            rt::sys_give(offd);
+        } else {
+            if (cpud) rt::sys_give(offd);
+            usr::KlogLine(ring).s("[pvr-rogue] raster dot alloc failed");
+            ok = false;
+        }
+    }
+    // Single-source float ALU ops: Rcp, Sqrt, Fract and Log2 (times 0.25).
+    {
+        const uint32_t W = 32u, H = 32u, pitch = W * 4u, bytes = pitch * H;
+        uint64_t offa = 0; uint8_t* cpua = nullptr; uint64_t gvaa = 0;
+        if (rt::sys_take(bytes, offa, cpua) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(cpua), bytes, gvaa)) {
+            volatile uint32_t* pxa = reinterpret_cast<volatile uint32_t*>(cpua);
+            for (uint32_t i = 0; i < W * H; ++i) pxa[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(gvaa, bytes);
+            gpu::shader::Module ma;
+            ma.stage = gpu::shader::Stage::kFragment;
+            const uint32_t ao = ma.output(gpu::shader::Sem::kColor, 0);
+            const uint32_t c2 = ma.imm_f(2.0f, 2.0f, 2.0f, 2.0f);
+            const uint32_t c025 = ma.imm_f(0.25f, 0.25f, 0.25f, 0.25f);
+            const uint32_t c175 = ma.imm_f(1.75f, 1.75f, 1.75f, 1.75f);
+            const uint32_t t0 = ma.temp(), t1 = ma.temp(), t2 = ma.temp();
+            const uint32_t t3 = ma.temp(), t4 = ma.temp();
+            ma.emit(gpu::shader::Op::kRcp, gpu::shader::rdst(t0), gpu::shader::msrc(c2));
+            ma.emit(gpu::shader::Op::kSqrt, gpu::shader::rdst(t1), gpu::shader::msrc(c025));
+            ma.emit(gpu::shader::Op::kFract, gpu::shader::rdst(t2), gpu::shader::msrc(c175));
+            ma.emit(gpu::shader::Op::kLog2, gpu::shader::rdst(t3), gpu::shader::msrc(c2));
+            ma.emit(gpu::shader::Op::kMul, gpu::shader::rdst(t4),
+                    gpu::shader::rsrc(t3), gpu::shader::msrc(c025));
+            ma.emit(gpu::shader::Op::kMov, gpu::shader::odst(ao, 0x1u),
+                    gpu::shader::rsrc(t0));
+            ma.emit(gpu::shader::Op::kMov, gpu::shader::odst(ao, 0x2u),
+                    gpu::shader::rsrc(t1));
+            ma.emit(gpu::shader::Op::kMov, gpu::shader::odst(ao, 0x4u),
+                    gpu::shader::rsrc(t2));
+            ma.emit(gpu::shader::Op::kMov, gpu::shader::odst(ao, 0x8u),
+                    gpu::shader::rsrc(t4));
+            usc::FragProgram pa{};
+            const bool comp = !ma.failed() && usc::compile_fragment(ma, pa, false) &&
+                              pa.input_count == 0u;
+            gpu::sw::RasterVertex va[6]{};
+            const float pap[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                     {float(W), float(H)}, {0, float(H)}, {0, 0}};
+            for (uint32_t i = 0; i < 6u; ++i) {
+                va[i].x = pap[i][0]; va[i].y = pap[i][1];
+                va[i].z = 0.5f; va[i].inv_w = 1.0f;
+            }
+            Target ta{gvaa, W, H, pitch, false};
+            const bool sub = comp && submit(ta, pa, va, 6u);
+            (void)rt::flush_gpu_range(gvaa, bytes);
+            const uint32_t got = pxa[(H / 2u) * W + W / 2u];
+            bool close = true;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                const int g = int((got >> (8u * c)) & 0xffu);
+                const int w = int((0x40bf8080u >> (8u * c)) & 0xffu);
+                if (g - w > 2 || w - g > 2) close = false;
+            }
+            const bool good = sub && close;
+            usr::KlogLine(ring).s("[pvr-rogue] raster alu=").s(good ? "ok" : "BAD")
+                .s(sub ? " sub=ok" : " sub=fail")
+                .s(comp ? "" : " compile=fail")
+                .s(" got=0x").x(got).s(" want~0x40bf8080");
+            if (!good) ok = false;
+            rt::sys_give(offa);
+        } else {
+            if (cpua) rt::sys_give(offa);
+            usr::KlogLine(ring).s("[pvr-rogue] raster alu alloc failed");
+            ok = false;
+        }
+    }
+    // Projective 2D texture: Txp divides coordinates by w before sampling.
+    {
+        const uint32_t TW = 16u, TH = 16u, TPITCH = TW * 4u;
+        const uint32_t W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t sbytes = TPITCH * TH, tbytes = pitch * H;
+        uint64_t soff = 0, toff = 0;
+        uint8_t* scpu = nullptr; uint8_t* tcpu = nullptr;
+        uint64_t sgva = 0, tgva = 0;
+        if (rt::sys_take(sbytes, soff, scpu) && rt::sys_take(tbytes, toff, tcpu) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(scpu), sbytes, sgva) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(tcpu), tbytes, tgva)) {
+            volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(scpu);
+            volatile uint32_t* tp = reinterpret_cast<volatile uint32_t*>(tcpu);
+            for (uint32_t y = 0; y < TH; ++y)
+                for (uint32_t x = 0; x < TW; ++x)
+                    sp[y * TW + x] = (y < 8u ? (x < 8u ? 0xff0000ffu : 0xff00ff00u)
+                                             : (x < 8u ? 0xffff0000u : 0xffffffffu));
+            for (uint32_t i = 0; i < W * H; ++i) tp[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(sgva, sbytes);
+            (void)rt::flush_gpu_range(tgva, tbytes);
+            gpu::shader::Module tm;
+            tm.stage = gpu::shader::Stage::kFragment;
+            const uint32_t uv = tm.input(gpu::shader::Sem::kTexCoord, 0);
+            const uint32_t tout = tm.output(gpu::shader::Sem::kColor, 0);
+            tm.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+            const uint32_t ts = tm.temp();
+            auto& texop = tm.emit(gpu::shader::Op::kTxp, gpu::shader::rdst(ts),
+                                  gpu::shader::isrc(uv));
+            texop.unit = 0; texop.target = gpu::shader::TexTarget::k2D;
+            tm.emit(gpu::shader::Op::kMov, gpu::shader::odst(tout), gpu::shader::rsrc(ts));
+            usc::FragProgram tf{};
+            const bool comp = !tm.failed() && usc::compile_fragment(tm, tf, false) &&
+                              tf.uses_texture && tf.texture_unit == 0u;
+            if (!comp) {
+                usr::KlogLine(ring).s("[pvr-rogue] raster txp compile fail");
+                ok = false;
+            } else {
+                gpu::sw::RasterVertex qv[6]{};
+                const float qp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                        {float(W), float(H)}, {0, float(H)}, {0, 0}};
+                for (uint32_t i = 0; i < 6u; ++i) {
+                    qv[i].x = qp[i][0]; qv[i].y = qp[i][1];
+                    qv[i].z = 0.5f; qv[i].inv_w = 1.0f;
+                    qv[i].value[0] = 2.0f * qp[i][0] / float(W);
+                    qv[i].value[1] = 2.0f * qp[i][1] / float(H);
+                    qv[i].value[2] = 0.0f;
+                    qv[i].value[3] = 2.0f;
+                }
+                TextureState tsx{};
+                tsx.enabled = true;
+                tsx.image_word0 = tex_image_word0(TW, TH, kTexFmtU8U8U8U8,
+                                                  kTexSwizSrc0, kTexSwizSrc1,
+                                                  kTexSwizSrc2, kTexSwizSrc3);
+                tsx.image_word1 = tex_image_word1(TPITCH / 4u, sgva, true, 1u);
+                tsx.sampler_word0 = tex_sampler_word0(kTexSamplerZeroBias, 0u, 0u,
+                                                      kTexFilterPoint, kTexFilterPoint,
+                                                      0u, kTexWrapClampToEdge,
+                                                      kTexWrapClampToEdge);
+                tsx.sampler_word1 = 0u;
+                Target tt{tgva, W, H, pitch, false};
+                tt.tex[0] = tsx;
+                const bool sub = submit(tt, tf, qv, 6u);
+                (void)rt::flush_gpu_range(tgva, tbytes);
+                uint32_t bad = 0;
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) {
+                        const uint32_t want = (y < 32u ? (x < 32u ? 0xff0000ffu : 0xff00ff00u)
+                                                       : (x < 32u ? 0xffff0000u : 0xffffffffu));
+                        if (tp[y * W + x] != want) ++bad;
+                    }
+                const bool good = sub && bad == 0u;
+                usr::KlogLine(ring).s("[pvr-rogue] raster txp=")
+                    .s(good ? "ok" : "BAD")
+                    .s(sub ? " sub=ok" : " sub=fail")
+                    .s(" bad=").u(bad);
+                if (!good) ok = false;
+            }
+            rt::sys_give(soff);
+            rt::sys_give(toff);
+        } else {
+            if (scpu) rt::sys_give(soff);
+            if (tcpu) rt::sys_give(toff);
+            usr::KlogLine(ring).s("[pvr-rogue] raster txp alloc failed");
+            ok = false;
+        }
+    }
+    // Rectangle 2D texture: unnormalized texel coordinates with the sampler
+    // non-normalized flag and the smp2d nncoords instruction bit.
+    {
+        const uint32_t TW = 16u, TH = 16u, TPITCH = TW * 4u;
+        const uint32_t W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t sbytes = TPITCH * TH, tbytes = pitch * H;
+        uint64_t soff = 0, toff = 0;
+        uint8_t* scpu = nullptr; uint8_t* tcpu = nullptr;
+        uint64_t sgva = 0, tgva = 0;
+        if (rt::sys_take(sbytes, soff, scpu) && rt::sys_take(tbytes, toff, tcpu) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(scpu), sbytes, sgva) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(tcpu), tbytes, tgva)) {
+            volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(scpu);
+            volatile uint32_t* tp = reinterpret_cast<volatile uint32_t*>(tcpu);
+            for (uint32_t y = 0; y < TH; ++y)
+                for (uint32_t x = 0; x < TW; ++x)
+                    sp[y * TW + x] = (y < 8u ? (x < 8u ? 0xff0000ffu : 0xff00ff00u)
+                                             : (x < 8u ? 0xffff0000u : 0xffffffffu));
+            for (uint32_t i = 0; i < W * H; ++i) tp[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(sgva, sbytes);
+            (void)rt::flush_gpu_range(tgva, tbytes);
+            gpu::shader::Module tm;
+            tm.stage = gpu::shader::Stage::kFragment;
+            const uint32_t uv = tm.input(gpu::shader::Sem::kTexCoord, 0);
+            const uint32_t tout = tm.output(gpu::shader::Sem::kColor, 0);
+            tm.sampler(0, gpu::shader::TexTarget::kRect, gpu::shader::TexRet::kFloat);
+            const uint32_t ts = tm.temp();
+            auto& texop = tm.emit(gpu::shader::Op::kTex, gpu::shader::rdst(ts),
+                                  gpu::shader::isrc(uv));
+            texop.unit = 0; texop.target = gpu::shader::TexTarget::kRect;
+            tm.emit(gpu::shader::Op::kMov, gpu::shader::odst(tout), gpu::shader::rsrc(ts));
+            usc::FragProgram tf{};
+            const bool comp = !tm.failed() && usc::compile_fragment(tm, tf, false) &&
+                              tf.uses_texture && tf.texture_unit == 0u;
+            if (!comp) {
+                usr::KlogLine(ring).s("[pvr-rogue] raster rect compile fail");
+                ok = false;
+            } else {
+                gpu::sw::RasterVertex qv[6]{};
+                const float qp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                        {float(W), float(H)}, {0, float(H)}, {0, 0}};
+                for (uint32_t i = 0; i < 6u; ++i) {
+                    qv[i].x = qp[i][0]; qv[i].y = qp[i][1];
+                    qv[i].z = 0.5f; qv[i].inv_w = 1.0f;
+                    qv[i].value[0] = float(TW) * qp[i][0] / float(W);
+                    qv[i].value[1] = float(TH) * qp[i][1] / float(H);
+                    qv[i].value[2] = 0.0f;
+                    qv[i].value[3] = 1.0f;
+                }
+                TextureState tsx{};
+                tsx.enabled = true;
+                tsx.image_word0 = tex_image_word0(TW, TH, kTexFmtU8U8U8U8,
+                                                  kTexSwizSrc0, kTexSwizSrc1,
+                                                  kTexSwizSrc2, kTexSwizSrc3);
+                tsx.image_word1 = tex_image_word1(TPITCH / 4u, sgva, true, 1u);
+                tsx.sampler_word0 = tex_sampler_word0(kTexSamplerZeroBias, 0u, 0u,
+                                                      kTexFilterPoint, kTexFilterPoint,
+                                                      0u, kTexWrapClampToEdge,
+                                                      kTexWrapClampToEdge, 0u, 0u, 0u,
+                                                      false, false, true);
+                tsx.sampler_word1 = 0u;
+                Target tt{tgva, W, H, pitch, false};
+                tt.tex[0] = tsx;
+                const bool sub = submit(tt, tf, qv, 6u);
+                (void)rt::flush_gpu_range(tgva, tbytes);
+                uint32_t bad = 0;
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) {
+                        const uint32_t want = (y < 32u ? (x < 32u ? 0xff0000ffu : 0xff00ff00u)
+                                                       : (x < 32u ? 0xffff0000u : 0xffffffffu));
+                        if (tp[y * W + x] != want) ++bad;
+                    }
+                const bool good = sub && bad == 0u;
+                usr::KlogLine(ring).s("[pvr-rogue] raster rect=")
+                    .s(good ? "ok" : "BAD")
+                    .s(sub ? " sub=ok" : " sub=fail")
+                    .s(" bad=").u(bad);
+                if (!good) ok = false;
+            }
+            rt::sys_give(soff);
+            rt::sys_give(toff);
+        } else {
+            if (scpu) rt::sys_give(soff);
+            if (tcpu) rt::sys_give(toff);
+            usr::KlogLine(ring).s("[pvr-rogue] raster rect alloc failed");
+            ok = false;
+        }
+    }
     // 16-bit texture formats: R5G6B5, A4R4G4B4 and A1R5G5B5.
     {
         const uint32_t TW = 16u, TH = 16u, TPITCH = TW * 2u;
@@ -1825,6 +2162,100 @@ bool selftest(abi::IoRing& ring) {
             rt::sys_give(toff);
         } else {
             usr::KlogLine(ring).s("[pvr-rogue] raster mtex alloc failed");
+            ok = false;
+        }
+    }
+    // Mipmapped linear 2D texture: 8x8 RGBA8 with four levels
+    // (8x8, 4x4, 2x2, 1x1).  minlod=maxlod selects each level explicitly;
+    // nearest filtering and a tight chain validate the level addressing.
+    {
+        const uint32_t TW = 8u, TH = 8u, W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t sbytes = (8u * 8u + 4u * 4u + 2u * 2u + 1u * 1u) * 4u;
+        const uint32_t tbytes = pitch * H;
+        uint64_t soff = 0, toff = 0;
+        uint8_t* scpu = nullptr; uint8_t* tcpu = nullptr;
+        uint64_t sgva = 0, tgva = 0;
+        if (rt::sys_take(sbytes, soff, scpu) && rt::sys_take(tbytes, toff, tcpu) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(scpu), sbytes, sgva) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(tcpu), tbytes, tgva)) {
+            static const uint32_t kLevel[4] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu};
+            uint32_t* sp32 = reinterpret_cast<uint32_t*>(scpu);
+            uint32_t off = 0;
+            for (uint32_t l = 0; l < 4u; ++l) {
+                const uint32_t n = (TW >> l) * (TH >> l);
+                for (uint32_t i = 0; i < n; ++i) sp32[off + i] = kLevel[l];
+                off += n;
+            }
+            volatile uint32_t* tp = reinterpret_cast<volatile uint32_t*>(tcpu);
+            gpu::shader::Module tmip;
+            tmip.stage = gpu::shader::Stage::kFragment;
+            const uint32_t uv = tmip.input(gpu::shader::Sem::kTexCoord, 0);
+            const uint32_t tout = tmip.output(gpu::shader::Sem::kColor, 0);
+            tmip.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+            const uint32_t ts = tmip.temp();
+            auto& texop = tmip.emit(gpu::shader::Op::kTex, gpu::shader::rdst(ts),
+                                    gpu::shader::isrc(uv));
+            texop.unit = 0; texop.target = gpu::shader::TexTarget::k2D;
+            tmip.emit(gpu::shader::Op::kMov, gpu::shader::odst(tout), gpu::shader::rsrc(ts));
+            usc::FragProgram tfs{};
+            const bool comp = !tmip.failed() && usc::compile_fragment(tmip, tfs, false) &&
+                              tfs.uses_texture && tfs.texture_unit == 0u;
+            bool subok = true;
+            uint32_t bad = 0;
+            for (uint32_t l = 0; l < 4u; ++l) {
+                asm volatile("fence iorw, iorw" ::: "memory");
+                (void)rt::flush_gpu_range(sgva, sbytes);
+                for (uint32_t i = 0; i < W * H; ++i) tp[i] = 0xA1B2C3D4u;
+                asm volatile("fence iorw, iorw" ::: "memory");
+                (void)rt::flush_gpu_range(tgva, tbytes);
+                gpu::sw::RasterVertex qv[6]{};
+                const float qp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                        {float(W), float(H)}, {0, float(H)}, {0, 0}};
+                for (uint32_t i = 0; i < 6u; ++i) {
+                    qv[i].x = qp[i][0]; qv[i].y = qp[i][1];
+                    qv[i].z = 0.5f; qv[i].inv_w = 1.0f;
+                    qv[i].value[0] = qp[i][0] / float(W);
+                    qv[i].value[1] = qp[i][1] / float(H);
+                    qv[i].value[2] = 0.0f; qv[i].value[3] = 1.0f;
+                }
+                TextureState tsx{};
+                tsx.enabled = true;
+                tsx.image_word0 = tex_image_word0(TW, TH, kTexFmtU8U8U8U8,
+                                                  kTexSwizSrc0, kTexSwizSrc1,
+                                                  kTexSwizSrc2, kTexSwizSrc3);
+                tsx.image_word1 = tex_image_word1(TW, sgva, true, 4u, true);
+                const uint32_t lod = l * 64u;
+                tsx.sampler_word0 = tex_sampler_word0(kTexSamplerZeroBias, lod, lod,
+                                                      kTexFilterPoint, kTexFilterPoint,
+                                                      0u, kTexWrapClampToEdge,
+                                                      kTexWrapClampToEdge);
+                tsx.sampler_word1 = 0u;
+                Target tt{tgva, W, H, pitch, false};
+                tt.tex[0] = tsx;
+                const bool sub = comp && submit(tt, tfs, qv, 6u);
+                subok = subok && sub;
+                (void)rt::flush_gpu_range(tgva, tbytes);
+                uint32_t cbad = 0;
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x)
+                        if (tp[y * W + x] != kLevel[l]) ++cbad;
+                bad += cbad;
+                usr::KlogLine(ring).s("[pvr-rogue] raster mip lod=").u(l)
+                    .s(cbad == 0u ? " ok" : " BAD").s(" bad=").u(cbad)
+                    .s(" got=0x").x(tp[(H / 2u) * W + W / 2u])
+                    .s(" want=0x").x(kLevel[l]);
+            }
+            const bool good = comp && subok && bad == 0u;
+            usr::KlogLine(ring).s("[pvr-rogue] raster mip=").s(good ? "ok" : "BAD")
+                .s(subok ? " sub=ok" : " sub=fail").s(comp ? "" : " compile=fail")
+                .s(" bad=").u(bad);
+            if (!good) ok = false;
+            rt::sys_give(soff);
+            rt::sys_give(toff);
+        } else {
+            if (scpu) rt::sys_give(soff);
+            if (tcpu) rt::sys_give(toff);
+            usr::KlogLine(ring).s("[pvr-rogue] raster mip alloc failed");
             ok = false;
         }
     }

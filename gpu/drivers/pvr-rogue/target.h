@@ -234,12 +234,15 @@ constexpr uint64_t tex_image_word0(uint32_t width, uint32_t height, uint32_t tex
 }
 
 // Linear STRIDE_IMAGE_WORD1 (64-bit): row stride in pixels minus one (15
-// bits, so stride_px <= 32768), 4-byte aligned texture address in 32-bit
-// units, alpha MSB flag for RGBA8/BGRA8 byte order, one mip level.
+// bits, so stride_px <= 32768), mipmaps_present bit 15, 4-byte aligned texture
+// address in 32-bit units, alpha MSB flag for RGBA8/BGRA8 byte order, and the
+// number of mip levels accessible from the base level (4 bits).
 constexpr uint64_t tex_image_word1(uint32_t stride_px, uint64_t gpu_va,
-                                   bool alpha_msb, uint32_t num_mip_levels = 1u) {
+                                   bool alpha_msb, uint32_t num_mip_levels = 1u,
+                                   bool mipmaps_present = false) {
     const uint64_t texaddr = (gpu_va >> 2u) & ((uint64_t{1} << 38u) - 1u);
     return (uint64_t{(stride_px ? stride_px - 1u : 0u) & 0x7fffu}) |
+           (mipmaps_present ? (uint64_t{1} << 15u) : 0ull) |
            (texaddr << 16u) | (alpha_msb ? (uint64_t{1} << 59u) : 0ull) |
            (uint64_t{num_mip_levels & 0xfu} << 60u);
 }

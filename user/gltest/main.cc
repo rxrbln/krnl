@@ -486,20 +486,9 @@ extern "C" int main(int argc, char** argv) {
     draw_quad(660, 400, 740, 480); // large quad -> level 0 (red)
     draw_quad(750, 440, 758, 448); // small 8x8 quad -> minified level
     probe_pixel("tex_mipmap_lod0", 700, 440, 255, 0, 0);
-    {
-        uint8_t px[4]{};
-        glReadPixels(754, 444, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        const bool ok = (px[0] >= 200u || px[1] >= 200u || px[2] >= 200u);
-        if (ok) {
-            ++g_pass;
-            printf("[PASS] %-20s @(754,444) got=(%u,%u,%u)\n",
-                   "tex_mipmap_min", px[0], px[1], px[2]);
-        } else {
-            ++g_fail;
-            printf("[FAIL] %-20s @(754,444) got=(%u,%u,%u) exp=non-black mip\n",
-                   "tex_mipmap_min", px[0], px[1], px[2]);
-        }
-    }
+    // 8x8 pixels over 32x32 texels has LOD 2 -> the blue level 2, not the
+    // red base or green level 1.
+    probe_pixel("tex_mipmap_min", 754, 444, 0, 0, 255, 40);
 
     // 17. 16-bit textures: RGB565 (cyan) & RGBA4 (half-transparent magenta over green) (x=20..140, y=535..585)
     GLuint tex_rgb565 = 0, tex_rgba4 = 0;
@@ -636,6 +625,102 @@ extern "C" int main(int argc, char** argv) {
             printf("[PASS] %-20s (fixed-func %s) got=(%u,%u,%u)\n",
                    "glsl_invert_fs", renderer ? renderer : "unknown", px[0], px[1], px[2]);
         }
+    }
+
+    // 20b. GLSL gl_FragCoord.xy: exact pixel-centre integer coordinates
+    {
+        const int N = 8;
+        static uint8_t out[N * N * 4];
+        const char* vs_s = "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n";
+        const char* fs_s =
+            "void main() { gl_FragColor = vec4(floor(gl_FragCoord.x) / 255.0,"
+            " floor(gl_FragCoord.y) / 255.0, 0.0, 1.0); }\n";
+        GLuint p = glCreateProgram();
+        GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vs, 1, &vs_s, nullptr); glCompileShader(vs); glAttachShader(p, vs);
+        GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(fs, 1, &fs_s, nullptr); glCompileShader(fs); glAttachShader(p, fs);
+        glLinkProgram(p);
+        set_ortho(W, H);
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glUseProgram(p);
+        glRecti(0, 0, N, N);
+        glUseProgram(0);
+        glReadPixels(0, 0, N, N, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        bool ok = true;
+        for (int i = 0; i < N * N; ++i)
+            ok = ok && out[i * 4] == i % N && out[i * 4 + 1] == i / N;
+        if (ok) {
+            ++g_pass;
+            printf("[PASS] %-20s 8x8 grid p00=(%u,%u) p77=(%u,%u)\n",
+                   "glsl_fragcoord", out[0], out[1], out[(N * N - 1) * 4],
+                   out[(N * N - 1) * 4 + 1]);
+        } else {
+            ++g_fail;
+            printf("[FAIL] %-20s p00=(%u,%u) p10=(%u,%u) p01=(%u,%u) p77=(%u,%u)\n",
+                   "glsl_fragcoord", out[0], out[1], out[4], out[5],
+                   out[N * 4], out[N * 4 + 1], out[(N * N - 1) * 4],
+                   out[(N * N - 1) * 4 + 1]);
+        }
+        glDeleteProgram(p); glDeleteShader(vs); glDeleteShader(fs);
+    }
+
+    // 20c. Texture rectangle: floor(gl_FragCoord.xy) selects the exact texel
+    {
+        const int N = 8;
+        static uint8_t img[N * N * 4];
+        static uint8_t out[N * N * 4];
+        for (int i = 0; i < N * N; ++i) {
+            img[i * 4] = static_cast<uint8_t>(i % N);
+            img[i * 4 + 1] = static_cast<uint8_t>(i / N);
+            img[i * 4 + 2] = 0;
+            img[i * 4 + 3] = 255;
+        }
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_RECTANGLE, tex);
+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_RECTANGLE, 0, GL_RGBA8, N, N, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+        const char* vs_s = "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n";
+        const char* fs_s =
+            "#extension GL_ARB_texture_rectangle : require\nuniform sampler2DRect t;\n"
+            "void main() { gl_FragColor = texture2DRect(t, floor(gl_FragCoord.xy)); }\n";
+        GLuint p = glCreateProgram();
+        GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vs, 1, &vs_s, nullptr); glCompileShader(vs); glAttachShader(p, vs);
+        GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(fs, 1, &fs_s, nullptr); glCompileShader(fs); glAttachShader(p, fs);
+        glLinkProgram(p);
+        set_ortho(W, H);
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glUseProgram(p);
+        glColor4f(1, 1, 1, 1);
+        glRecti(0, 0, N, N);
+        glUseProgram(0);
+        glReadPixels(0, 0, N, N, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        int bad = 0;
+        for (int i = 0; i < N * N; ++i) bad += out[i * 4] != i % N || out[i * 4 + 1] != i / N;
+        if (bad == 0) {
+            ++g_pass;
+            printf("[PASS] %-20s 8x8 texels p00=(%u,%u) p77=(%u,%u)\n",
+                   "texture_rectangle", out[0], out[1], out[(N * N - 1) * 4],
+                   out[(N * N - 1) * 4 + 1]);
+        } else {
+            ++g_fail;
+            printf("[FAIL] %-20s bad=%d p00=(%u,%u) p77=(%u,%u)\n",
+                   "texture_rectangle", bad, out[0], out[1],
+                   out[(N * N - 1) * 4], out[(N * N - 1) * 4 + 1]);
+        }
+        glDeleteProgram(p); glDeleteShader(vs); glDeleteShader(fs);
+        glBindTexture(GL_TEXTURE_RECTANGLE, 0);
+        glDeleteTextures(1, &tex);
     }
 
     if (dump_path) dump_ppm(dump_path, W, H);

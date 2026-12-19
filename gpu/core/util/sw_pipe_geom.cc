@@ -826,22 +826,38 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
                 if (fins.empty()) {
                     for (int k = 0; k < 3; ++k) {
                         const auto* v = pv[idx[k]];
-                        if (!batch->vertices.push({v->win[0], v->win[1], v->win[2], v->win[3],
+                        if (!batch->vertices.push({v->win[0] - 0.5f, v->win[1] - 0.5f,
+                                                   v->win[2], v->win[3],
                                                    {0.0f, 0.0f, 0.0f, 0.0f}}))
                             batch_failed = true;
                     }
                 } else {
                     const auto& in = fins[batch->input];
+                    auto input_value = [&](const FsIn& fi, const Vtx* v, float out[4]) {
+                        if (fi.kind == kFsFragCoord) {
+                            out[0] = v->win[0];
+                            out[1] = fc.scale * v->win[1] + fc.offset;
+                            out[2] = v->win[2];
+                            out[3] = v->win[3];
+                            return;
+                        }
+                        const float* p = (fi.kind == kFsFlat ? flat : attr(v)) +
+                                         (front ? fi.off : fi.off_back);
+                        out[0] = p[0], out[1] = p[1], out[2] = p[2], out[3] = p[3];
+                    };
                     for (int k = 0; k < 3; ++k) {
                         const auto* v = pv[idx[k]];
-                        const float* p = (in.kind == kFsFlat ? flat : attr(v)) + (front ? in.off : in.off_back);
-                        if (!batch->vertices.push({v->win[0], v->win[1], v->win[2], v->win[3], {p[0], p[1], p[2], p[3]}}))
+                        float p4[4];
+                        input_value(in, v, p4);
+                        if (!batch->vertices.push({v->win[0] - 0.5f, v->win[1] - 0.5f,
+                                                   v->win[2], v->win[3],
+                                                   {p4[0], p4[1], p4[2], p4[3]}}))
                             batch_failed = true;
                         for (uint32_t j = 1; j < batch->ninputs; ++j) {
-                            const auto& fi = fins[j];
-                            const float* pj = (fi.kind == kFsFlat ? flat : attr(v)) + (front ? fi.off : fi.off_back);
+                            float q4[4];
+                            input_value(fins[j], v, q4);
                             for (uint32_t c = 0; c < 4u; ++c)
-                                if (!batch->extra.push(pj[c])) batch_failed = true;
+                                if (!batch->extra.push(q4[c])) batch_failed = true;
                         }
                     }
                 }

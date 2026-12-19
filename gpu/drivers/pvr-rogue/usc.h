@@ -56,7 +56,13 @@ uint32_t enc_mov(uint8_t* out, Reg dst, Reg src, bool olchk = false);
 uint32_t enc_mov_imm(uint8_t* out, Reg dst, uint32_t imm);
 uint32_t enc_fma(uint8_t* out, Reg dst, Reg src0, Reg src1, Reg src2, bool sat = false,
                    bool s0_neg = false, bool s0_abs = false);
-uint32_t enc_mul(uint8_t* out, Reg dst, Reg src0, Reg src1, bool sat = false);
+uint32_t enc_mul(uint8_t* out, Reg dst, Reg src0, Reg src1, bool sat = false,
+                 bool s0_flr = false);
+// Single-source float op (`sngl` group): rcp, rsq, log2 and exp2.  Emits the
+// compact 8-byte PCO form when both registers fit 1-bit bank / 6-bit index,
+// otherwise the extended PCO form (even byte length, word padded with 0xff).
+enum class SnglOp : uint32_t { kRcp = 0, kRsq = 1, kLog2 = 2, kExp2 = 3 };
+uint32_t enc_sngl(uint8_t* out, Reg dst, Reg src, SnglOp op);
 
 // Constant register aliases for common float values.
 constexpr uint16_t kConstZero = 0u; // 0.0f
@@ -73,6 +79,15 @@ struct FragBlend {
 };
 
 constexpr uint32_t kMaxTextureUnits = 2u;
+
+// Fragment constant-buffer bytes supplied to compile_fragment for kConst
+// sources (inline GLSL/fixed-function constants, binding 0..15).  Buffers
+// with a null data pointer are treated as unavailable and decline the draw.
+struct FragConsts {
+    static constexpr uint32_t kMaxBufs = 16u;
+    const uint8_t* data[kMaxBufs]{};
+    uint32_t bytes[kMaxBufs]{};
+};
 
 struct FragProgram {
     static constexpr uint32_t kMaxBytes = 2048u;
@@ -91,11 +106,14 @@ struct FragProgram {
 
 // Compile the supported fragment shader subset: one kColor0 output, zero to
 // four vec4 varying inputs, up to two 2D float samplers, scalar float ops
-// Mov/Max/Min/Mul/Mad/Add/Fma with swizzles, immediates and saturate.
-// Optional fixed-function blending/colour mask reads the destination from
-// PIXOUT and is lowered into the fragment program (no vendor PFO link
-// needed). Everything else is declined.
+// Mov/Max/Min/Mul/Mad/Add/Fma/Dp2/Dp3/Dp4, Rcp/Rsq/Sqrt/Log2/Exp2/Floor/
+// Fract/Div/Pow and Tex/Txp with swizzles, immediates, kConst sources from
+// the supplied FragConsts buffers and saturate.  Optional fixed-function
+// blending/colour mask reads the destination from PIXOUT and is lowered into
+// the fragment program (no vendor PFO link needed). Everything else is
+// declined.
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out,
-                      bool perspective = false, const FragBlend& blend = {});
+                      bool perspective = false, const FragBlend& blend = {},
+                      const FragConsts* consts = nullptr);
 
 } // namespace pvr::rogue::usc

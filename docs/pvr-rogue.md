@@ -440,22 +440,34 @@ and submits TA/3D jobs from host-addressed linear BOs:
   the per-draw vertex buffer, triangle pixel-kick, pixel-event/EOT target
   state and the generic varying coefficient program.
 - `usc.cc` compiles the supported fragment subset (one `kColor0` output, zero
-  to four vec4 varying inputs, up to two 2D float samplers,
-  `Mov`/`Max`/`Min`/`Mul`/`Add`/`Mad`/`Fma`, swizzles, immediates and
-  saturate), lowers fixed-function blending/colour mask into the fragment
-  program, and emits `DITR`/pixel-output code.
-  Negated/absolute source operands are lowered by `apply_src_modifiers()`:
-  immediate operands use the instruction modifier bits when present, while
-  register neg/abs uses cached 1.0/0.0 scratch temps and a single FMA with
-  source-0 modifier bits (`byte2 |= 0x04` for abs and `0x08` for neg, verified
-  against the vendor disassembler).
+  to four vec4 varying inputs, up to two 2D/rectangle float samplers,
+  `Mov`/`Max`/`Min`/`Mul`/`Add`/`Mad`/`Fma`/`Dp2`/`Dp3`/`Dp4`,
+  `Rcp`/`Rsq`/`Sqrt`/`Log2`/`Exp2`/`Floor`/`Fract`/`Div`/`Pow` and
+  `Tex`/`Txp`, swizzles, immediates, `kConst` constant-buffer sources, masked
+  and saturated texture destinations and saturate), lowers fixed-function
+  blending/colour mask into the fragment program, and emits
+  `DITR`/pixel-output code.  Dot products are lowered to a `mul` plus `fma`
+  chain and replicated to the destination mask; `Txp` divides coordinates by
+  `w` with `rcp`+`mul` before sampling; single-source `sngl` ops use the
+  compact 8-byte PCO form (or the extended register form), `Floor` uses the
+  `fmul` source-0 floor modifier and `Fract`/`Sqrt`/`Pow`/`Div` are lowered
+  with those primitives.  Negated/absolute source operands are lowered by
+  `apply_src_modifiers()`: immediate operands use the instruction modifier
+  bits when present, while register neg/abs uses cached 1.0/0.0 scratch temps
+  and a single FMA with source-0 modifier bits (`byte2 |= 0x04` for abs and
+  `0x08` for neg, verified against the vendor disassembler).
 - `sw_pipe` prepares host vertices, triangles, clipping and up to four
   varying inputs (or one zero dummy varying when the fragment shader has no
-  inputs); `pipe.cc::hook_raster` validates the target/depth surfaces and
-  state, then calls `raster::submit`.  FBO colour textures created by
-  `gpu-srv` are GPU-addressable through `FbDev::pipe_tex_sys` (texture BOs are
-  allocated via `hw_sys_take` and PVR MMU mappings even when created
-  sample-only), so FBO clears and draws stay on hardware.
+  inputs).  `Sem::kFragCoord` inputs are synthesized as a non-perspective
+  varying from the interpolated window coordinates (`win.x`, `fc`-mapped
+  `win.y`, `win.z`, `inv_w`); hardware batch vertices are shifted by (-0.5,
+  -0.5) because the coefficient interpolator evaluates at integer pixel
+  coordinates while GL/Vulkan fragments are specified at pixel centres.
+  `pipe.cc::hook_raster` validates the target/depth surfaces and state, then
+  calls `raster::submit`.  FBO colour textures created by `gpu-srv` are
+  GPU-addressable through `FbDev::pipe_tex_sys` (texture BOs are allocated via
+  `hw_sys_take` and PVR MMU mappings even when created sample-only), so FBO
+  clears and draws stay on hardware.
 
 ### Vertex/output layout and state
 
@@ -528,8 +540,20 @@ the selected mask.  Only single-sided front stencil state is advertised.
 Textures are linear STRIDE image state descriptors for RGBA8/BGRA8, 16-bit
 R5G6B5 (alpha read as one), A4R4G4B4 and A1R5G5B5, with the hardware swizzle
 mapping the memory field order (low field first) to logical RGBA and
-`alpha_msb`/`stride` set per format.  Up to two fragment sampler units are
-supported: each unit's sampler/image state occupies eight shared dwords (sh0..3
+`alpha_msb`/`stride` set per format.  Mipmapped 2D textures support tight
+linear chains of up to 15 levels: `STRIDE_IMAGE_WORD1` carries
+`mipmaps_present` and the accessible level count, the base-level address and
+stride come from `Texture::base_level`, and the sampler word carries the
+6-bit fractional `minlod`/`maxlod` clamps, nearest/linear `mipfilter` and the
+5.8 signed `dadjust` LOD bias (zero encoded as 4095).  Multi-level layouts
+with padded rows or custom pitch are declined because the hardware derives
+successive level offsets from the base stride and dimensions.  GL rectangle
+textures (`PipeTexTarget::kRect`, single-level) map to the same linear STRIDE
+image state with `non_normalized_coords` in the sampler word and the `nncoords`
+bit in the `smp2d` instruction, so texel-unit coordinates sample directly.
+Texture destinations may be partial-masked, `kColor0` output or saturated:
+the compiler applies `max`/`min` clamps before writing the output/register.
+Up to two fragment sampler units are supported: each unit's sampler/image state occupies eight shared dwords (sh0..3
 sampler and sh4..7 image for unit 0, sh8..15 for unit 1), loaded by the PDS
 texture-state DOUTD program at `TA_STATE_PDS_TEXUNICODEBASE` /
 `TA_STATE_PDS_TEXTUREDATABASE` (PPP `pres_pds_state_ptr2` and
@@ -544,6 +568,12 @@ is mirrored into PDS_BGND, `ISP_BGOBJVALS` enables the background tag
 background pixels load the old target contents instead of the clear register.
 Without it background pixels get `USC_CLEAR_REGISTER[0]` (`0xff214161`) rather
 than preserving the target.
+
+Fragment shaders may source `kConst` values from `st.cb[1]` inline constant
+buffers: `pipe.cc` passes the CPU-mapped bytes as `usc::FragConsts` and the
+compiler materializes each referenced scalar as an immediate (with source
+negate/abs applied).  Constant buffers without a CPU mapping (large bound BO
+uniform blocks) are still declined as unsupported sources.
 
 Fixed-function blending and colour mask are lowered into the fragment program
 rather than using the vendor PFO linker (BXE-4-32 has no fixed PBE/PPP blend
@@ -597,46 +627,61 @@ The raster selftest in `raster.cc` validates (all on hardware):
 [pvr-rogue] raster persp2n=ok sub=ok got=0xff20409f want=0xff20409f
 [pvr-rogue] raster tex=ok sub=ok bad=0
 [pvr-rogue] raster noinput=ok sub=ok got=0xffbf8040 want=0xffbf8040
+[pvr-rogue] raster cbuf=ok sub=ok got=0xffbf8040 want=0xffbf8040
+[pvr-rogue] raster dot=ok sub=ok got=0x40404040 want=0x40404040
+[pvr-rogue] raster alu=ok sub=ok got=0x40bf8080 want~0x40bf8080
+[pvr-rogue] raster txp=ok sub=ok bad=0
+[pvr-rogue] raster rect=ok sub=ok bad=0
 [pvr-rogue] raster tex16=ok sub=ok cases=3 bad=0
 [pvr-rogue] raster mtex=ok sub=ok bad=0
+[pvr-rogue] raster mip lod=0..3 ok bad=0
+[pvr-rogue] raster mip=ok sub=ok bad=0
 [pvr-rogue] raster blend=ok cases=12 bad=0
-[pvr-rogue] raster selftest=ok draws=34 fail=0
+[pvr-rogue] raster selftest=ok draws=43 fail=0
 ```
 
 The texture selftest scans all 64x64 target pixels against the four 8x8
 quadrants after a full-screen textured quad and requires zero mismatches; the
 16-bit format selftest checks full-target quadrant colours for R5G6B5,
-A4R4G4B4 and A1R5G5B5, the two-sampler selftest multiplies two textures
-through units 0 and 1 with a +/-2 LSB tolerance, the no-input selftest draws a
-constant-colour fragment shader, and the blend selftest checks alpha-over,
-additive, multiplicative 2x, subtract, reverse-subtract, min, max, constant
-factors, source-alpha-saturate, colour mask only, blending with a partial mask
-and an all-masked draw against a CPU reference (within +/-2 LSB); the first
-two perspective lines are within +/-1 LSB of the software reference.
+A4R4G4B4 and A1R5G5B5, the mipmap selftest samples a four-level 8x8 chain at
+explicit LOD clamps 0..3 and checks every target pixel, the projective-texture
+and rectangle-texture selftests scan every target pixel, the ALU selftest
+checks `Rcp`/`Sqrt`/`Fract`/`Log2` via `exp2`/`rcp`/`floor`/`fract` lowering
+within +/-2 LSB, the two-sampler selftest multiplies two textures through
+units 0 and 1 with a +/-2 LSB tolerance, the no-input selftest draws a
+constant-colour fragment shader, the constant-buffer selftest draws the same
+colour from a `kConst` source, the dot-product selftest checks a replicated
+DP4 result, and the blend selftest checks alpha-over, additive,
+multiplicative 2x, subtract, reverse-subtract, min, max, constant factors,
+source-alpha-saturate, colour mask only, blending with a partial mask and an
+all-masked draw against a CPU reference (within +/-2 LSB); the first two
+perspective lines are within +/-1 LSB of the software reference.
 
-`gltest.elf` reports `30 passed, 0 failed` in about 5 s (hardware draws
-`pipe_hw=21 pipe_sw=12`), `glsuite.elf` reports `103 passed, 2 failed, 96
-skipped`, `glgears --verify` passes (`verify=PASS frames=3`, 9-10 tolerance
-pixels per frame), and `glgears 2` renders two double-buffered frames without
-a GL error (`ms=1843`, 5.5 submissions/frame; the 10 ms post-kick restore
-settle accounts for part of the frame time).  Counters after `glsuite`:
-`pipe_hw=291 pipe_sw=119`, `pvr_rt_clears=137`, `pvr_rt_clear_fail=0`,
-`pvr_rt_clear_retry=4`, `pvr_raster_retry=0`, `pvr_sys_used_kib=0`.  The two
-remaining `glsuite` failures are `stream_replacement` (pre-existing sticky
-client `GL_INVALID_OPERATION`; pixel checks pass) and `cube_edge`
-(pre-existing), with S3TC DXT1 also still a pre-existing limit.  The software
-fallbacks left are `unsupported_shader_op=46`,
-`texture_layout_or_format=12`, `unsupported_source_file=2`,
-`clear:clear_target_layout_or_format=1`, `vertex_or_primitive_setup=11`,
-`fragment_sampler_target_or_return_type=4`, `unsupported_texture_destination=1`
-and `fragment_shader_inputs=43`.
+`gltest.elf` reports `32 passed, 0 failed` in about 5 s (standalone hardware
+draws `pipe_hw=34 pipe_sw=1`; the single software draw is the alpha-test
+case), `glsuite.elf` reports `103 passed, 2 failed, 96 skipped`,
+`glgears --verify` passes (`verify=PASS frames=3`, 9-10 tolerance pixels per
+frame).  Counters after `glsuite`: `pipe_hw=374 pipe_sw=39`,
+`pvr_rt_clears=137`, `pvr_rt_clear_fail=0`, `pvr_rt_clear_retry=4..5`,
+`pvr_raster_retry=0`, `pvr_sys_used_kib=0`.  The two remaining `glsuite`
+failures are `stream_replacement` (pre-existing sticky client
+`GL_INVALID_OPERATION`; pixel checks pass) and `cube_edge` (pre-existing),
+with S3TC DXT1 also still a pre-existing limit.  The software fallbacks left
+are `unsupported_shader_op=17`, `fragment_shader_inputs=6`,
+`vertex_or_primitive_setup=11`, `fragment_sampler_target_or_return_type=4`,
+`clear:clear_target_layout_or_format=1` and `fragment_code_too_large=1`;
+`texture_layout_or_format`, `unsupported_source_file` and
+`unsupported_texture_destination` no longer appear for the tested GL subset.
+The remaining `fragment_shader_inputs` draws are the point-sprite tests
+(`kPointCoord`/`kFrontFace`); the remaining `unsupported_shader_op` draws are
+alpha test/discard/loops requiring comparisons and control flow.
 
 Blending and colour mask stay on hardware for the supported factors and
 equations; logic ops, dual-source factors and multiple colour targets are
-still declined to software.  Texture support is limited to two 2D float
-samplers per fragment shader and linear RGBA8/BGRA8 or packed 16-bit STRIDE
-targets; more samplers, cube map, S3TC and other layouts are declined and
-covered by `gltest`/software paths.
+still declined to software.  Texture support is limited to two 2D/rectangle
+float samplers per fragment shader and linear RGBA8/BGRA8 or packed 16-bit
+STRIDE targets (with mipmaps for 2D); more samplers, cube map, S3TC and other
+layouts are declined and covered by `gltest`/software paths.
 
 The driver does not advertise GL/Vulkan capabilities it cannot execute:
 `pipe_caps` reports level `kSm3`, `kPipeFeatHw | kPipeFeatFallback` and

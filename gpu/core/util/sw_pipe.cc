@@ -509,10 +509,13 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
             if (batch->ninputs > kMaxRasterInputs || batch->ninputs > fins.size()) return false;
             for (uint32_t i = 0; i < batch->ninputs; ++i) {
                 const FsIn& fi = fins[i];
-                if (fi.kind != kFsFlat && fi.kind != kFsVary) return false;
-                batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, fi.np};
+                if (fi.kind != kFsFlat && fi.kind != kFsVary && fi.kind != kFsFragCoord)
+                    return false;
+                const bool np = fi.kind == kFsFragCoord || fi.np;
+                batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, np};
                 if (i && (fi.kind == kFsFlat) != (fins[0].kind == kFsFlat)) return false;
-                if (i && fi.np != fins[0].np) return false;
+                const bool np0 = fins[0].kind == kFsFragCoord || fins[0].np;
+                if (i && np != np0) return false;
             }
             const FsIn& in = fins[batch->input];
             batch->perspective = in.kind == kFsVary && !in.np;

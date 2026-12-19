@@ -135,10 +135,17 @@ Expected raster self-test lines (hardware):
 ```text
 [pvr-rogue] raster tex=ok sub=ok bad=0
 [pvr-rogue] raster noinput=ok sub=ok got=0xffbf8040 want=0xffbf8040
+[pvr-rogue] raster cbuf=ok sub=ok got=0xffbf8040 want=0xffbf8040
+[pvr-rogue] raster dot=ok sub=ok got=0x40404040 want=0x40404040
+[pvr-rogue] raster alu=ok sub=ok got=0x40bf8080 want~0x40bf8080
+[pvr-rogue] raster txp=ok sub=ok bad=0
+[pvr-rogue] raster rect=ok sub=ok bad=0
 [pvr-rogue] raster tex16=ok sub=ok cases=3 bad=0
 [pvr-rogue] raster mtex=ok sub=ok bad=0
+[pvr-rogue] raster mip lod=0..3 ok bad=0
+[pvr-rogue] raster mip=ok sub=ok bad=0
 [pvr-rogue] raster blend=ok cases=12 bad=0
-[pvr-rogue] raster selftest=ok draws=34 fail=0
+[pvr-rogue] raster selftest=ok draws=43 fail=0
 ```
 
 Other self-test lines cover depth, stencil, perspective varyings, ``case=0..2``,
@@ -194,12 +201,13 @@ tail -5 /tmp/opencode/glgears.log
 
 Current baseline on the final raster build:
 
-- `gltest.elf`: `30 passed, 0 failed`, `pipe_hw=21 pipe_sw=12`
+- `gltest.elf`: `32 passed, 0 failed`, standalone `pipe_hw=34 pipe_sw=1`
 - `glsuite.elf`: `103 passed, 2 failed, 96 skipped`, cumulative
-  `pipe_hw=291 pipe_sw=119`
+  `pipe_hw=374 pipe_sw=39`
 - `glgears --verify`: `verify=PASS frames=3` (9 tolerance pixels/frame)
 - Remaining pre-existing failures: `stream_replacement` (sticky client
-  `GL_INVALID_OPERATION`) and `cube_edge`; S3TC DXT1 still falls back.
+  `GL_INVALID_OPERATION`) and `cube_edge`; S3TC DXT1 and the alpha-test /
+  point-sprite / line-primitive fallbacks remain.
 
 ## Restore the default clean-boot handoff state
 

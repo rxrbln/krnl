@@ -72,6 +72,22 @@ bool map_tex_swizzle(uint8_t sel, const uint32_t phys[4], uint32_t& hw) {
     return false;
 }
 
+uint32_t tex_fixed6(float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v > 14.98f) v = 14.98f;
+    const uint32_t r = static_cast<uint32_t>(v * 64.0f + 0.5f);
+    return r > 959u ? 959u : r;
+}
+
+uint32_t tex_dadjust(float bias) {
+    if (!(bias == bias)) return pvr::rogue::kTexSamplerZeroBias;
+    if (bias < -15.99f) bias = -15.99f;
+    if (bias > 15.99f) bias = 15.99f;
+    const int32_t delta = static_cast<int32_t>(bias * 256.0f + (bias < 0.0f ? -0.5f : 0.5f));
+    const int32_t adj = static_cast<int32_t>(pvr::rogue::kTexSamplerZeroBias) + delta;
+    return static_cast<uint32_t>(adj < 0 ? 0 : adj > 8191 ? 8191 : adj);
+}
+
 bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureState& ts,
                         const char*& why) {
     if (!tb.bound()) {
@@ -80,10 +96,20 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     }
     const P::Texture& t = tb.tex;
     const P::Sampler& smp = tb.samp;
-    if (t.target != abi::PipeTexTarget::k2D || t.samples != 1u || t.levels != 1u ||
-        t.depth != 1u || t.first_layer != 0u || gpu::pipe::view_layers(t) != 1u ||
-        t.tiling != 0u || t.driver_zs || t.driver_layout) {
+    const bool rect = t.target == abi::PipeTexTarget::kRect;
+    if ((t.target != abi::PipeTexTarget::k2D && !rect) || t.samples != 1u ||
+        t.levels == 0u || t.levels > 15u || t.depth != 1u || t.first_layer != 0u ||
+        gpu::pipe::view_layers(t) != 1u || t.tiling != 0u || t.driver_zs ||
+        t.driver_layout) {
         why = "texture layout or format";
+        return false;
+    }
+    if (smp.unnormalized && !rect) {
+        why = "unsupported sampler state";
+        return false;
+    }
+    if (rect && (t.levels != 1u || smp.mip != abi::PipeMipFilter::kNone)) {
+        why = "unsupported sampler state";
         return false;
     }
     uint32_t hw_fmt = 0;
@@ -118,8 +144,14 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         return false;
     }
     const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
-    const uint32_t pitch = gpu::pipe::linear_pitch(t, 0u);
-    if (bpp == 0u || pitch == 0u || pitch % bpp != 0u || pitch < t.width * bpp) {
+    const uint32_t base = t.base_level < t.levels ? t.base_level : t.levels - 1u;
+    const uint32_t last = t.max_level < base ? base
+                       : (t.max_level < t.levels ? t.max_level : t.levels - 1u);
+    const uint32_t mip_levels = last - base + 1u;
+    const uint32_t base_w = (t.width >> base) ? (t.width >> base) : 1u;
+    const uint32_t base_h = (t.height >> base) ? (t.height >> base) : 1u;
+    const uint32_t pitch = gpu::pipe::linear_pitch(t, base);
+    if (bpp == 0u || pitch == 0u || pitch % bpp != 0u || pitch < base_w * bpp) {
         why = "texture layout or format";
         return false;
     }
@@ -128,26 +160,41 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         why = "texture layout or format";
         return false;
     }
-    const uint64_t bytes = uint64_t{pitch} * t.height;
+    const uint64_t level_off = gpu::pipe::linear_offset(t, base, 0u);
+    const uint64_t bytes = t.levels > 1u ? gpu::pipe::linear_offset(t, t.levels, 0u)
+                                         : uint64_t{pitch} * base_h;
+    if (t.levels > 1u) {
+        // The hardware walks a standard tight chain; reject padded/multi-level
+        // layouts it cannot address through one stride.
+        for (uint32_t l = 0; l < t.levels; ++l) {
+            const uint32_t w = (t.width >> l) ? (t.width >> l) : 1u;
+            const uint32_t h = (t.height >> l) ? (t.height >> l) : 1u;
+            if (gpu::pipe::linear_pitch(t, l) != w * bpp ||
+                gpu::pipe::linear_level_bytes(t, l) != uint64_t{w * bpp} * h) {
+                why = "texture layout or format";
+                return false;
+            }
+        }
+    }
     if (t.mem.vram == 0u || t.mem.size < bytes) {
         why = "texture mapping";
         return false;
     }
     uint64_t gva = 0;
     if (!pvr::rogue::rt::host_to_gpu(t.mem.vram, bytes, gva) ||
-        (gva & 3u) != 0u || (gva >> 40) != 0u) {
+        ((gva + level_off) & 3u) != 0u || ((gva + level_off) >> 40) != 0u) {
         why = "texture mapping";
         return false;
     }
+    const uint64_t base_gva = gva + level_off;
     uint32_t swiz[4];
     for (uint32_t k = 0; k < 4u; ++k)
         if (!map_tex_swizzle(t.swizzle[k], phys, swiz[k])) {
             why = "texture swizzle";
             return false;
         }
-    if (smp.compare != abi::kPipeNone || smp.unnormalized || smp.max_aniso > 1u ||
-        smp.mip == abi::PipeMipFilter::kLinear || smp.lod_bias != 0.0f ||
-        !(smp.min_lod <= 0.0f) || !(smp.max_lod >= 0.0f) || smp.cube_faces) {
+    if (smp.compare != abi::kPipeNone || smp.max_aniso > 1u ||
+        smp.cube_faces || smp.lod_bias != smp.lod_bias) {
         why = "unsupported sampler state";
         return false;
     }
@@ -160,13 +207,25 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
                                                              : pvr::rogue::kTexFilterPoint;
     const uint32_t min = smp.min == abi::PipeFilter::kLinear ? pvr::rogue::kTexFilterLinear
                                                              : pvr::rogue::kTexFilterPoint;
+    const bool mipmap = t.levels > 1u && smp.mip != abi::PipeMipFilter::kNone && last > base;
+    uint32_t maxlod = 0u, minlod = 0u, mipfilter = 0u;
+    if (mipmap) {
+        const uint32_t top_lod = last - base;
+        maxlod = tex_fixed6(smp.max_lod < static_cast<float>(top_lod)
+                                ? smp.max_lod : static_cast<float>(top_lod));
+        minlod = tex_fixed6(smp.min_lod > 0.0f ? smp.min_lod : 0.0f);
+        if (minlod > maxlod) minlod = maxlod;
+        mipfilter = smp.mip == abi::PipeMipFilter::kLinear ? 1u : 0u;
+    }
     ts = {};
     ts.enabled = true;
-    ts.image_word0 = pvr::rogue::tex_image_word0(t.width, t.height, hw_fmt,
+    ts.image_word0 = pvr::rogue::tex_image_word0(base_w, base_h, hw_fmt,
                                                  swiz[0], swiz[1], swiz[2], swiz[3]);
-    ts.image_word1 = pvr::rogue::tex_image_word1(stride_px, gva, alpha_msb, 1u);
+    ts.image_word1 = pvr::rogue::tex_image_word1(stride_px, base_gva, alpha_msb,
+                                                 mip_levels, t.levels > 1u);
     ts.sampler_word0 = pvr::rogue::tex_sampler_word0(
-        pvr::rogue::kTexSamplerZeroBias, 0u, 0u, mag, min, 0u, wrap_u, wrap_v);
+        tex_dadjust(smp.lod_bias), minlod, maxlod, mag, min, mipfilter, wrap_u, wrap_v,
+        0u, 0u, 0u, false, false, rect);
     ts.sampler_word1 = 0u;
     return true;
 }
@@ -313,14 +372,16 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     if (nin > gpu::sw::kMaxRasterInputs) return decline("fragment shader inputs");
     for (const auto& io : st.fs_ir->inputs) {
         if (io.sem != gpu::shader::Sem::kGeneric && io.sem != gpu::shader::Sem::kColor &&
-            io.sem != gpu::shader::Sem::kTexCoord && io.sem != gpu::shader::Sem::kFog)
+            io.sem != gpu::shader::Sem::kTexCoord && io.sem != gpu::shader::Sem::kFog &&
+            io.sem != gpu::shader::Sem::kFragCoord)
             return decline("fragment shader inputs");
     }
     pvr::rogue::raster::TextureState tstates[pvr::rogue::usc::kMaxTextureUnits]{};
     if (st.fs_ir->samplers.size() > pvr::rogue::usc::kMaxTextureUnits)
         return decline("multiple fragment samplers");
     for (const auto& smp : st.fs_ir->samplers) {
-        if (smp.target != gpu::shader::TexTarget::k2D ||
+        if ((smp.target != gpu::shader::TexTarget::k2D &&
+             smp.target != gpu::shader::TexTarget::kRect) ||
             smp.ret != gpu::shader::TexRet::kFloat)
             return decline("fragment sampler target or return type");
         if (smp.unit >= pvr::rogue::usc::kMaxTextureUnits || smp.unit >= P::kMaxUnits)
@@ -349,8 +410,16 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     if (nin > 1u && (!extra || batch.extra.size() != size_t(nverts) * (nin - 1u) * 4u))
         return decline("varying or vertex range");
     if (!draw_vertices_supported(batch.vertices.data(), nverts, extra, nin)) return decline("varying or vertex range");
+    pvr::rogue::usc::FragConsts consts{};
+    for (uint32_t b = 0; b < pvr::rogue::usc::FragConsts::kMaxBufs && b < P::kMaxCbufs; ++b) {
+        const P::CBuf& cb = st.cb[1][b];
+        if (cb.cpu && cb.bytes) {
+            consts.data[b] = cb.cpu;
+            consts.bytes[b] = cb.bytes;
+        }
+    }
     pvr::rogue::usc::FragProgram frag{};
-    if (!pvr::rogue::usc::compile_fragment(*st.fs_ir, frag, batch.perspective, fb))
+    if (!pvr::rogue::usc::compile_fragment(*st.fs_ir, frag, batch.perspective, fb, &consts))
         return decline(frag.why ? frag.why : "fragment shader");
     if (frag.input_count != nin) return decline("fragment shader inputs");
     for (uint32_t i = 0; i < pvr::rogue::usc::kMaxTextureUnits; ++i)

@@ -135,6 +135,8 @@ int main() {
         assert(tex_image_word0(16, 16, kTexFmtA1R5G5B5, kTexSwizSrc2, kTexSwizSrc1,
                                kTexSwizSrc0, kTexSwizSrc3) == 0x000f003c20008864ULL);
         assert(tex_image_word1(16, 0x100080000ULL, false) == 0x100040020000000fULL);
+        // Mip chain: present bit 15 and accessible-level count in bits 60..63.
+        assert(tex_image_word1(16, 0x100080000ULL, true, 3u, true) == 0x380040020000800fULL);
 
         // Sampler word 0: zero bias, default point/clamp fields.
         const uint64_t s0 = tex_sampler_word0(kTexSamplerZeroBias, 0, 0,
@@ -156,6 +158,15 @@ int main() {
                ((s1 >> 38u) & 3u) == kTexFilterLinear);
         assert(((s1 >> 41u) & 7u) == kTexWrapRepeat &&
                ((s1 >> 44u) & 7u) == kTexWrapFlip);
+        // Mip clamp and filter fields: minlod bits 13..22, maxlod 23..32,
+        // mipfilter bit 40; dadjust is signed 5.8 around 4095.
+        const uint64_t s2 = tex_sampler_word0(4095u + 128u, 64u, 192u,
+                                              kTexFilterPoint, kTexFilterLinear, 1u,
+                                              kTexWrapClampToEdge, kTexWrapClampToEdge);
+        assert((s2 & 0x1fffu) == 4223u);
+        assert(((s2 >> 13u) & 0x3ffu) == 64u && ((s2 >> 23u) & 0x3ffu) == 192u);
+        assert(((s2 >> 40u) & 1u) == 1u);
+        assert(((s2 >> 38u) & 3u) == kTexFilterLinear);
 
         // PPP layout after ISPDBSC and PDS_TEXTUREDATABASE insertion.
         assert(kPppHeaderOff == 0x04u && kPppPdsTexUnicodeBaseOff == 0x24u);

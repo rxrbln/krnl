@@ -2361,7 +2361,7 @@ $(USER_DIR)/fb_pvr_rogue_rt.o: gpu/drivers/pvr-rogue/rt.cc gpu/drivers/pvr-rogue
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_pvr_rogue_pipe.o: gpu/drivers/pvr-rogue/pipe.cc gpu/drivers/pvr-rogue/pipe.h gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/raster.h gpu/drivers/pvr-rogue/usc.h gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/mmu.h $(FB_DRV_H) gpu/core/util/sw_pipe.h gpu/core/pipe.h gpu/core/shader/ir.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_pvr_rogue_pipe.o: gpu/drivers/pvr-rogue/pipe.cc gpu/drivers/pvr-rogue/pipe.h gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/raster.h gpu/drivers/pvr-rogue/usc.h gpu/drivers/pvr-rogue/target.h gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/mmu.h $(FB_DRV_H) gpu/core/util/sw_pipe.h gpu/core/pipe.h gpu/core/shader/ir.h $(ABI_HDRS) user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
