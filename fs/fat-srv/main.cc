@@ -120,6 +120,7 @@ struct DirEntryLoc : exfat::File {
     uint32_t dir_clus;
     uint32_t lfn_start_idx; // entry index within dir cluster chain
     uint32_t short_idx;
+    uint32_t tail_clus = 0; // cluster containing the last byte, once known
 };
 
 struct Fat32Fs {
@@ -354,22 +355,31 @@ struct Fat32Fs {
         return true;
     }
 
-    uint32_t alloc_cluster() {
+    uint32_t alloc_cluster(bool zero = true) {
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t start = (pass == 0) ? alloc_hint : 2u;
             const uint32_t end = (pass == 0) ? max_clus : alloc_hint;
             for (uint32_t c = start; c < end; ++c) {
                 if (fat_get(c) == 0u) {
                     if (!fat_set(c, 0x0FFFFFFFu)) return 0;
-                    uint8_t zero[512]{};
-                    const uint32_t base = clus_to_sec(c);
-                    for (uint32_t s = 0; s < sec_per_clus; ++s) sec_write(base + s, zero);
+                    if (zero && !transfer(true, clus_to_sec(c), nullptr, nullptr, clus_size)) {
+                        (void)fat_set(c, 0u);
+                        return 0;
+                    }
                     alloc_hint = (c + 1u < max_clus) ? (c + 1u) : 2u;
                     return c;
                 }
             }
         }
         return 0;
+    }
+
+    uint32_t next_write_cluster(uint32_t current, bool zero) {
+        const uint32_t next = fat_get(current);
+        if (next >= 2u && next < max_clus) return next;
+        if (next >= 2u && next < kFatEoc) return 0;
+        const uint32_t added = alloc_cluster(zero);
+        return added != 0u && fat_set(current, added) ? added : 0u;
     }
 
     void free_chain(uint32_t start_clus) {
@@ -753,13 +763,16 @@ struct Fat32Fs {
     }
 
     // The cluster of byte `at`, 0 without one. `grow` makes the chain long enough.
-    uint32_t cluster_at(DirEntryLoc& loc, uint32_t at, bool grow) {
-        if (loc.first_clus < 2u && (!grow || (loc.first_clus = alloc_cluster()) == 0u)) return 0;
-        uint32_t c = loc.first_clus;
-        for (uint32_t left = at / clus_size; left > 0; --left) {
+    uint32_t cluster_at(DirEntryLoc& loc, uint32_t at, bool grow, bool zero = true) {
+        uint32_t left = at / clus_size;
+        if (loc.first_clus < 2u && (!grow || (loc.first_clus = alloc_cluster(left != 0u || zero)) == 0u)) return 0;
+        const bool cached_tail = at == loc.size && loc.size != 0u && loc.tail_clus != 0u;
+        uint32_t c = cached_tail ? loc.tail_clus : loc.first_clus;
+        if (cached_tail) left -= (loc.size - 1u) / clus_size;
+        for (; left > 0; --left) {
             uint32_t next = fat_get(c);
             if (next < 2u || next >= max_clus) {
-                if (!grow || (next = alloc_cluster()) == 0u || !fat_set(c, next)) return 0;
+                if (!grow || (next = alloc_cluster(left > 1u || zero)) == 0u || !fat_set(c, next)) return 0;
             }
             c = next;
         }
@@ -768,6 +781,7 @@ struct Fat32Fs {
 
     // What lies behind the old end reads as zeros, what lies behind the new one is free again.
     bool resize(DirEntryLoc& loc, uint32_t size) {
+        loc.tail_clus = 0;
         while (loc.size < size) {
             const uint32_t c = cluster_at(loc, loc.size, true), in = loc.size % clus_size;
             size_t slot = 0;
@@ -1146,39 +1160,65 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? f.loc.size : msg.file_offset;
                 if (wlen > UINT32_MAX - foff) wlen = UINT32_MAX - foff; // the largest file
+                const bool zero = foff < f.loc.size || foff % fs.clus_size != 0u || wlen < fs.clus_size;
                 uint32_t cur_clus = 0;
-                if (wlen > 0 && ((foff > f.loc.size && !fs.resize(f.loc, foff)) || (cur_clus = fs.cluster_at(f.loc, foff, true)) == 0u)) {
+                if (wlen > 0 && ((foff > f.loc.size && !fs.resize(f.loc, foff)) ||
+                                 (cur_clus = fs.cluster_at(f.loc, foff, true, zero)) == 0u)) {
                     store_entry(fs, ring, f.loc);
                     reply_status = abi::kErrNoMem;
                     goto send_reply;
                 }
                 uint32_t in_clus = foff % fs.clus_size;
                 size_t written = 0;
+                uint32_t last_written = 0;
                 while (written < wlen && cur_clus >= 2u && cur_clus < fs.max_clus) {
                     const uint32_t sec_idx = in_clus / 512u;
                     const uint32_t sec_off = in_clus % 512u;
-                    size_t chunk = 512u - sec_off;
-                    if (chunk > wlen - written) chunk = wlen - written;
-                    size_t slot = 0;
-                    uint8_t* sp = fs.sec_get(fs.clus_to_sec(cur_clus) + sec_idx, &slot);
-                    if (!sp) { reply_status = abi::kErrInval; break; }
-                    for (size_t i = 0; i < chunk; ++i) sp[sec_off + i] = static_cast<uint8_t>(src[written + i]);
-                    fs.cache_dirty[slot] = true;
-                    written += chunk;
-                    in_clus += static_cast<uint32_t>(chunk);
-                    if (in_clus >= fs.clus_size && written < wlen) {
-                        in_clus = 0;
-                        uint32_t next = fs.fat_get(cur_clus);
-                        if (next >= kFatEoc || next < 2u) {
-                            next = fs.alloc_cluster();
-                            if (next == 0) { reply_status = abi::kErrNoMem; break; }
-                            fs.fat_set(cur_clus, next);
+                    const uint32_t sec = fs.clus_to_sec(cur_clus) + sec_idx;
+                    const size_t left = wlen - written;
+                    const size_t cluster_left = fs.clus_size - in_clus;
+                    size_t chunk = cluster_left;
+                    if (chunk > left) chunk = left;
+                    uint32_t last = cur_clus;
+                    if (sec_off == 0u && chunk >= 512u) {
+                        chunk &= ~size_t{511u};
+                        // A contiguous run can use one block request even on volumes with small clusters.
+                        if (chunk == cluster_left) {
+                            while (chunk + fs.clus_size <= left && chunk + fs.clus_size <= Fat32Fs::kBulk) {
+                                const bool zero = foff + written + chunk < f.loc.size;
+                                const uint32_t next = fs.next_write_cluster(last, zero);
+                                if (next != last + 1u) break;
+                                last = next;
+                                chunk += fs.clus_size;
+                            }
                         }
-                        cur_clus = next;
+                        if (!fs.transfer(true, sec, nullptr, src + written, static_cast<uint32_t>(chunk))) {
+                            reply_status = abi::kErrIo;
+                            break;
+                        }
+                    } else {
+                        if (chunk > 512u - sec_off) chunk = 512u - sec_off;
+                        size_t slot = 0;
+                        uint8_t* sp = fs.sec_get(sec, &slot);
+                        if (!sp) { reply_status = abi::kErrIo; break; }
+                        __builtin_memcpy(sp + sec_off, src + written, chunk);
+                        fs.cache_dirty[slot] = true;
+                    }
+                    written += chunk;
+                    last_written = last;
+                    in_clus = last == cur_clus ? in_clus + static_cast<uint32_t>(chunk) : fs.clus_size;
+                    cur_clus = last;
+                    if (in_clus == fs.clus_size && written < wlen) {
+                        in_clus = 0;
+                        // A whole-cluster append initializes the data before it becomes visible at EOF.
+                        const bool zero = wlen - written < fs.clus_size || foff + written < f.loc.size;
+                        cur_clus = fs.next_write_cluster(cur_clus, zero);
+                        if (cur_clus == 0u) { reply_status = abi::kErrNoMem; break; }
                     }
                 }
                 if (foff + static_cast<uint32_t>(written) > f.loc.size) {
                     f.loc.size = foff + static_cast<uint32_t>(written);
+                    f.loc.tail_clus = last_written;
                 }
                 store_entry(fs, ring, f.loc);
                 if (written > 0) reply_status = abi::kErrOk;
