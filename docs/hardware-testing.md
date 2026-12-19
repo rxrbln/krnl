@@ -87,6 +87,33 @@ against a `main` build before attributing a failure to a change.
 The host-side unit tests (GPU compiler, NVIDIA and Intel display simulators, I2C, CPU temperature)
 live untracked in the primary checkout's `tmp/`; `tmp/run_tests.sh` runs the GPU set.
 
+### Fast reboot on x86_64
+
+Build both kernels with fast reboot support and use an interactive shell as root.
+For example, after publishing the new build on an already mounted NFS export:
+
+```sh
+reboot --fast /nfs/x86_64/krnl.bzImage
+```
+
+Use an absolute path visible to init. It reads the entire image before stopping
+networking. The target must be a krnl x86_64 bzImage with the fast reboot
+header and checksum. The checksum detects damaged transfers. Use a trusted
+source for the kernel. The new kernel inherits the current command line and
+starts its own drivers and services. A remote session will disconnect.
+
+Close open files on the disk-backed ext2 root and unmount extra volumes first.
+Staging needs contiguous RAM below 4 GiB for the new kernel, plus a
+temporary userspace copy. The loader applies the image's relocation table
+so it can start in that RAM even when firmware reserves low addresses.
+The handoff checks that device drivers have released DMA. Use plain `reboot` for a firmware reset.
+
+After building with `ARCH=x86_64 INTERACTIVE=1`, run
+`scripts/test-fast-reboot.py` or add `--ovmf /path/to/OVMF_CODE.fd` for an
+initial UEFI boot. Add `--q35` for four CPUs, AHCI and xHCI. The test
+uses a temporary ext2 disk and QEMU with
+`-no-reboot` so that a machine reset fails the test.
+
 ## 3. The test machine
 
 | | |

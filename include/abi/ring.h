@@ -131,6 +131,13 @@ enum class OpCode : uint8_t {
                        // op_flags = kShmCacheLookup (0): addr/len = key, offset = tag -> shm_id or kErrNoEnt
                        // op_flags = kShmCachePublish (1): handle = shm_id, addr/len = key, offset = tag -> canonical shm_id
     kClock       = 66, // op_flags = 0: monotonic clock -> writes abi::ClockTime {sec, nsec} to addr -> 0
+    kFastReboot = 67,  // init with kCapSuper, op_flags = FastRebootOp. Staging copies the entire image from addr/len.
+};
+
+enum FastRebootOp : uint32_t {
+    kFastRebootStage = 0,
+    kFastRebootExecute = 1, // on the boot CPU, by the task that staged the image
+    kFastRebootAbort = 2,
 };
 
 struct ClockTime {

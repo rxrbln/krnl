@@ -2732,6 +2732,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) && msg.op != static_cast<uint32_t>(abi::OpCode::kWrite))))
             finish_flip(dev);
         if (usr::stop_requested()) {
+            // A fullscreen client can still own the displayed buffer. The next
+            // kernel inherits the boot framebuffer, so flip back while the
+            // driver can still drain rendering and wait for the display.
+            if (g_scanout && !set_scanout(dev, 0u, true))
+                cons_log(ring, "failed to restore scanout", nullptr, nullptr, 0, "");
             dev->hw_stop(dev);
             cons_log(ring, "stopped", nullptr, nullptr, 0, "");
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));

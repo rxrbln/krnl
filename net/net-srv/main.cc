@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/stop.h"
 #include "net.h"
 
 namespace net {
@@ -34,8 +35,14 @@ void run_timers() {
 }
 
 [[noreturn]] void serve() {
+    (void)usr::take_stop_requests(g_ring);
     bool more = true;
     for (;;) {
+        if (usr::stop_requested()) {
+            for (size_t i = g_ifaces.size(); i-- > 0;)
+                if (g_ifaces[i]->nic) (void)iface_remove(g_ifaces[i]);
+            usr::exit(g_ring, 0);
+        }
         read_clock();
         more = poll_all();
         run_timers();
@@ -48,6 +55,7 @@ void run_timers() {
         bool blocking = false;
         if (more || !wait) recv.op_flags = abi::kIpcRecvNoWait;
         else blocking = arm_wait(recv, wait);
+        if (blocking && !(recv.op_flags & abi::kIpcRecvWakeFutex)) usr::stop_ends_wait(recv);
         const int32_t r = usr::ipc_recv(g_ring, recv);
         if (r > 0) {
             files_message(msg);

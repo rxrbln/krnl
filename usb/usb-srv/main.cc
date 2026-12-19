@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/stop.h"
 #include "abi/usb.h"
 #include "common/mem.h"
 #include "common/shm_map.h"
@@ -496,6 +497,7 @@ int32_t receive(const abi::Sqe& recv) {
 }
 
 [[noreturn]] void serve() {
+    (void)usr::take_stop_requests(g_ring);
     uint32_t checked = now_ms();
     bool look = true;
     abi::IpcMsg msg;
@@ -503,6 +505,10 @@ int32_t receive(const abi::Sqe& recv) {
     uint32_t reply_id = 0;
     int32_t status = 0;
     for (;;) {
+        if (usr::stop_requested()) {
+            for (Host* h = g_hosts; h; h = h->next) h->hcd->stop(h->hcd);
+            usr::exit(g_ring, 0);
+        }
         g_progress = false;
         (void)service_all();
         uint32_t now = now_ms();
@@ -542,6 +548,7 @@ int32_t receive(const abi::Sqe& recv) {
         }
         if (has_reply) usr::ring_push(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_id, 0, 0, static_cast<uint32_t>(status), 8));
         has_reply = false;
+        if (blocking) usr::stop_ends_wait(recv);
         int32_t r = receive(recv);
         if (blocking && r == abi::kErrAgain) r = receive(recv); // tells what ended the wait, see usr::ipc_recv()
         set_idle(0u);

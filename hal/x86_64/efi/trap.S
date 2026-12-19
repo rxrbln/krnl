@@ -398,3 +398,58 @@ hal_ap_trampoline_start:
     hlt
     jmp .Lap_halt
 hal_ap_trampoline_end:
+
+/*
+ * Position independent, copied to one identity-mapped page outside both images.
+ * MS x64 arguments: relocated code32_start, boot_params (the next page).
+ * Use the end of this page for the far return into 32-bit protected mode.
+ */
+.code64
+.global hal_reboot_start
+.global hal_reboot_end
+hal_reboot_start:
+    cli
+    cld
+    mov %rdx, %rsp
+    mov %ecx, %ebx
+    mov %edx, %esi
+    lea .Lreboot_gdt(%rip), %rax
+    mov %rax, .Lreboot_gdtr+2(%rip)
+    lgdt .Lreboot_gdtr(%rip)
+    mov %cr4, %rax
+    and $~((1 << 17) | (1 << 7)), %rax  /* clear PCIDE before PG and flush global translations */
+    mov %rax, %cr4
+    pushq $0x10
+    lea .Lreboot32(%rip), %rax
+    pushq %rax
+    lretq
+
+.code32
+.Lreboot32:
+    mov $0x18, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %cr0, %eax
+    and $0x7fffffff, %eax
+    mov %eax, %cr0
+    mov $0xc0000080, %ecx
+    rdmsr
+    and $~0x101, %eax                    /* EFER.LME and SCE */
+    wrmsr
+    mov %ebx, %edx
+    xor %ebx, %ebx
+    xor %eax, %eax
+    xor %edi, %edi
+    xor %ebp, %ebp
+    jmp *%edx
+.align 8
+.Lreboot_gdt:
+    .quad 0, 0x00af9a000000ffff, 0x00cf9a000000ffff, 0x00cf92000000ffff
+.Lreboot_gdtr:
+    .word 31
+    .quad 0
+hal_reboot_end:
+.code64

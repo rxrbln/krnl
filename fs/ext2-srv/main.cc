@@ -1799,7 +1799,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     ok_ctl = fs.fsync_all();
                     io_error = !ok_ctl;
                 } else if (clen == 7 && __builtin_memcmp(cmd, "unmount", 7) == 0) {
-                    bool in_use = args.root || !args.dev;
+                    // Only init can give up the root volume during an orderly reboot.
+                    bool in_use = (args.root && msg.client_id != 0) || !args.dev;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
                     if (msg.client_uid != 0) perm_denied = true;
                     else if (in_use) busy = true;

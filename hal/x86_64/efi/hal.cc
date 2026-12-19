@@ -38,6 +38,8 @@ void hal_syscall_entry();
 extern const uint8_t hal_exception_entries[];
 extern uint8_t hal_ap_trampoline_start[];
 extern uint8_t hal_ap_trampoline_end[];
+extern uint8_t hal_reboot_start[];
+extern uint8_t hal_reboot_end[];
 }
 
 namespace {
@@ -1309,15 +1311,19 @@ void delay_us(uint32_t us) {
 }
 
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
-void init_secondary_cpus() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+void reset_secondary_cpus() {
     for (uint32_t c = 1; c < g_cpu.count(); ++c) {
         g_lapic.init_assert(g_cpu[c].hw_id);
         g_lapic.init_deassert(g_cpu[c].hw_id);
     }
     delay_us(10000);
+}
+
+void init_secondary_cpus() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    reset_secondary_cpus();
 }
 
 // Devices above 4 GiB get uncached 2 MiB pages in the direct map; below it the identity map has them.
@@ -1751,6 +1757,97 @@ void take_boot_services_memory() {
         const uint64_t to = hal::map_direct_range(g_mem, &g_kern_pml4[256], base, end, mapped, 1ULL << 32, fmt);
         if (to > base) g_mem.add(base, to - base);
     });
+}
+
+// Save usable ranges before HAL and kernel allocations, including the range occupied by
+// a bzImage. Reusing the allocator's remaining ranges would leak RAM on every reboot.
+struct [[gnu::packed]] RamEntry {
+    uint64_t base, size;
+    uint32_t type;
+};
+RamEntry g_boot_ram[128];
+uint32_t g_boot_ram_count = 0;
+bool g_boot_ram_full = false;
+
+void remember_ram(uint64_t base, uint64_t end) {
+    if (base < 0x100000u) base = 0x100000u;
+    if (end <= base) return;
+    for (uint32_t i = 0; i < g_boot_ram_count;) {
+        const auto& r = g_boot_ram[i];
+        if (end < r.base || base > r.base + r.size) {
+            ++i;
+            continue;
+        }
+        if (base > r.base) base = r.base;
+        if (end < r.base + r.size) end = r.base + r.size;
+        g_boot_ram[i] = g_boot_ram[--g_boot_ram_count];
+        i = 0;
+    }
+    if (g_boot_ram_count == 128) g_boot_ram_full = true;
+    else g_boot_ram[g_boot_ram_count++] = {base, end - base, 1u};
+}
+
+void remember_efi_ram() {
+    each_efi_ram(false, remember_ram);
+    if (g_boot_services_taken) each_efi_ram(true, remember_ram);
+    // Only the running PE image can be reclaimed from EFI loader memory.
+    const auto image = reinterpret_cast<uintptr_t>(__ImageBase);
+    const auto pe = image + *reinterpret_cast<const uint32_t*>(image + 0x3cu);
+    const auto size = *reinterpret_cast<const uint32_t*>(pe + 0x50u);
+    remember_ram(image, image + size);
+}
+
+bool fast_reboot(uint32_t entry, hal::PhysAddr scratch, bool execute) {
+    if (g_boot_ram_full || !g_boot_ram_count || g_acpi.pci_segments || g_acpi.rsdp >= (1ULL << 32)) return false;
+    if (g_unreachable_cpus || g_vtd_unreachable || (g_cpu.count() > 1 && !g_lapic.active())) return false;
+    bool fits = true;
+    const auto length = static_cast<size_t>(hal_reboot_end - hal_reboot_start);
+    // The 32-bit trampoline maps only the first 4 GiB until boot_common sets up
+    // full paging. All ACPI tables needed during early startup must be reachable.
+    hal::acpi_each_table(g_acpi.rsdp, 1ULL << 32, [&](uint64_t pa, uint64_t len) {
+        if (pa >= (1ULL << 32) || len > (1ULL << 32) - pa) fits = false;
+    });
+    if (!fits || length > 4096u - 32u || scratch + 12288u > (1ULL << 32)) return false;
+    if (!execute) return true;
+    if (this_cpu().id != 0) return false;
+
+    // Linux boot_params fields consumed by bzimage_main. The copy and its data are
+    // outside the destination, with no pointers into the outgoing kernel.
+    auto* trampoline = reinterpret_cast<uint8_t*>(scratch);
+    auto* bp = trampoline + 4096u;
+    __builtin_memcpy(trampoline, hal_reboot_start, length);
+    __builtin_memset(bp, 0, 4096);
+    auto store = [bp](size_t offset, auto value) { __builtin_memcpy(bp + offset, &value, sizeof(value)); };
+    store(0x70, g_acpi.rsdp);
+    store(0x228, static_cast<uint32_t>(scratch + 8192u));
+    __builtin_memcpy(bp + 4096, g_cmdline, sizeof(g_cmdline));
+    bp[0x1e8] = static_cast<uint8_t>(g_boot_ram_count);
+    __builtin_memcpy(bp + 0x2d0, g_boot_ram, g_boot_ram_count * sizeof(RamEntry));
+    if (g_gop_fb_phys && g_gop_fb_bpp == 32u && g_gop_fb_pitch <= 65535u &&
+        g_gop_fb_w <= 65535u && g_gop_fb_h <= 65535u) {
+        bp[0x0f] = 0x70;
+        store(0x12, static_cast<uint16_t>(g_gop_fb_w));
+        store(0x14, static_cast<uint16_t>(g_gop_fb_h));
+        store(0x16, uint16_t{32});
+        store(0x18, static_cast<uint32_t>(g_gop_fb_phys));
+        store(0x24, static_cast<uint16_t>(g_gop_fb_pitch));
+        store(0x36, uint32_t{2});
+        store(0x3a, static_cast<uint32_t>(g_gop_fb_phys >> 32));
+    }
+
+    asm volatile("cli" ::: "memory");
+    if (!stop_firmware_dma()) reboot();
+    outb(0x21, 0xff);
+    outb(0xa1, 0xff);
+    if (g_ioapic.active())
+        for (uint32_t irq = 0; irq < hal::x86::g_msi_first_irq; ++irq) g_ioapic.mask(irq);
+    if (g_lapic.active()) {
+        g_lapic.timer_masked(0);
+        reset_secondary_cpus();
+    }
+    using Jump = void (*)(uint32_t, uint8_t*);
+    reinterpret_cast<Jump>(trampoline)(entry, bp);
+    __builtin_unreachable();
 }
 
 void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
@@ -2211,6 +2308,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     init_cpu_records();
     init_ioapic();
     take_boot_services_memory();
+    if (g_boot_efi) remember_efi_ram();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -2258,6 +2356,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .fast_reboot = fast_reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); });
@@ -2429,15 +2528,23 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         ? ((g_bz_meta[3] + 0xFFFFFu) & ~0xFFFFFu)
         : 0x02000000ULL;
 
+    // A boot loader can omit the loaded image from its list of free ranges.
+    const uint64_t kern_start = reinterpret_cast<uintptr_t>(__ImageBase);
+    if (g_bz_meta[3]) remember_ram(kern_start, g_bz_meta[3]);
+
     auto add_usable = [&](uint64_t base, uint64_t size) {
         if (size == 0ULL) return;
         uint64_t end = base + size;
         if (end < base || end > kDirectMax) end = kDirectMax;
-        if (base < kern_end) base = kern_end;
+        remember_ram(base, end);
+        if (base < 0x100000u) base = 0x100000u;
         base = (base + 4095ULL) & ~4095ULL;
         end  = end & ~4095ULL;
         if (end <= base) return;
-        g_mem.add(base, end - base);
+        // Fast reboot can place the image anywhere in low RAM. Recover both sides.
+        if (base < kern_start) g_mem.add(base, (end < kern_start ? end : kern_start) - base);
+        if (base < kern_end) base = kern_end;
+        if (end > base) g_mem.add(base, end - base);
     };
 
     g_mem.clear();
@@ -2530,18 +2637,19 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
 
         const uint32_t e820_n = bp[0x1E8];
         const uint32_t max_n = (e820_n < 128u) ? e820_n : 128u;
-        for (uint32_t i = 0; i < max_n; ++i) {
-            const size_t eoff = 0x2D0u + static_cast<size_t>(i) * 20u;
-            if (rd32(eoff + 16u) == 1u) add_usable(rd64(eoff), rd64(eoff + 8u));
-        }
-
         rsdp_pa = rd64(0x070);
+        // MemMap can grow into the former scratch area. Read the whole table first.
+        RamEntry ranges[128];
+        __builtin_memcpy(ranges, bp + 0x2d0, max_n * sizeof(RamEntry));
+        for (uint32_t i = 0; i < max_n; ++i)
+            if (ranges[i].type == 1u) add_usable(ranges[i].base, ranges[i].size);
     }
 
     if (rsdp_pa == 0ULL) rsdp_pa = hal::acpi_find_rsdp_bios();
     init_acpi_from_rsdp(rsdp_pa);
 
     if (g_mem.count() == 0) {
+        g_boot_ram_full = true; // a fallback size cannot establish a safe reboot destination
         add_usable(kern_end, (0x08000000ULL > kern_end) ? (0x08000000ULL - kern_end) : 0x04000000ULL);
     }
 

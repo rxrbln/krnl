@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "../common/klog.h"
 #include "../common/read_all.h"
 #include "../common/volume.h"
 #include "../common/ring_client.h"
@@ -276,6 +277,145 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
     volumes.pop();
     return abi::kErrOk;
 }
+
+#ifdef __x86_64__
+// init owns the image so that losing the requesting terminal or NIC cannot interrupt the handoff.
+int32_t stage_kernel(abi::IoRing& ring, const char* path) {
+    if (*path != '/' || str_eq(path, "/proc/svc")) return abi::kErrInval;
+    abi::StatInfo st{};
+    abi::Sqe stat = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                  static_cast<uint32_t>(usr::cstr_len(path)), 0, 38);
+    stat.aux[0] = reinterpret_cast<uintptr_t>(&st);
+    int32_t rc = ring_call_retry(ring, stat);
+    if (rc < 0) return rc;
+    if (st.kind != 1 || !st.size) return abi::kErrInval;
+    if (st.size > 128u * 1024u * 1024u) return abi::kErrTooBig;
+    const uint32_t bytes = static_cast<uint32_t>(st.size);
+    const uint32_t mapped = (bytes + 4095u) & ~4095u;
+    uint64_t va = 0;
+    abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, 0, 0, mapped, abi::kProtRead | abi::kProtWrite, 39);
+    map.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    rc = usr::ring_call(ring, map);
+    if (rc < 0) return rc;
+    const int32_t fd = open_retry(ring, path, abi::kOpenRead);
+    if (fd < 0) rc = fd;
+    else {
+        usr::SharedPage page(ring);
+        uint32_t off = 0;
+        while (off < bytes) {
+            const int32_t n = page.read(fd, off, true, bytes - off);
+            if (n <= 0 || static_cast<uint32_t>(n) > bytes - off || n > static_cast<int32_t>(page.kBytes)) {
+                rc = n < 0 ? n : abi::kErrIo;
+                break;
+            }
+            __builtin_memcpy(reinterpret_cast<void*>(va + off), page.data(), static_cast<size_t>(n));
+            off += static_cast<uint32_t>(n);
+            if (!(off & 0xffffu)) usr::still_working(ring);
+        }
+        usr::close(ring, fd);
+        if (off == bytes)
+            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFastReboot, 0, va, bytes, abi::kFastRebootStage, 40));
+    }
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, mapped, 0, 41));
+    return rc;
+}
+
+int32_t sync_control(abi::IoRing& ring, const char* path, bool unmount = false) {
+    const int32_t fd = open_retry(ring, path, abi::kOpenWrite);
+    if (fd < 0) return !unmount && fd == abi::kErrNoEnt ? abi::kErrOk : fd;
+    const char* cmd = unmount ? "unmount" : "sync";
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd),
+                                static_cast<uint32_t>(usr::cstr_len(cmd)), 0, 42);
+    wr.flags = abi::kSqeFlagWaitReply;
+    const int32_t rc = ring_call_retry(ring, wr);
+    usr::close(ring, fd);
+    if (rc < 0) return rc;
+    return rc == static_cast<int32_t>(wr.len) ? abi::kErrOk : abi::kErrIo;
+}
+
+int32_t fast_reboot(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc* daemons,
+                    usr::Vec<MountedVolume>& volumes) {
+    if (!volumes.empty()) {
+        usr::KlogLine(ring).s("[init] fast reboot: unmount ").s(volumes[volumes.size() - 1].at).s(" first");
+        return abi::kErrBusy;
+    }
+    int32_t rc = stage_kernel(ring, path);
+    if (rc != 0) return rc;
+    usr::KlogLine(ring).s("[init] fast reboot: image staged");
+    uint32_t first = 0;
+    abi::Sqe affinity = usr::make_sqe(abi::OpCode::kSetAffinity, 0, reinterpret_cast<uintptr_t>(&first),
+                                      sizeof(first), abi::kAffinityGet, 43);
+    const int32_t bytes = usr::ring_call(ring, affinity);
+    usr::Vec<uint32_t> saved;
+    if (bytes <= 0 || !saved.resize(static_cast<size_t>(bytes) / 4)) rc = abi::kErrNoMem;
+    if (!rc) {
+        affinity.addr = reinterpret_cast<uintptr_t>(saved.data());
+        affinity.len = static_cast<uint32_t>(bytes);
+        if (usr::ring_call(ring, affinity) != bytes) rc = abi::kErrInval;
+    }
+    if (!rc) rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 1, 44));
+    const bool pinned = !rc;
+    if (!rc) rc = sync_control(ring, "/fat/.ctl");
+    ManagedSvc& root = daemons[3];
+    // A disk-backed root must have no clients left. Its server flushes and exits atomically.
+    if (!rc) rc = sync_control(ring, "/ext2/.ctl", root.args != nullptr);
+    const bool restore_root = !rc && root.args;
+    if (restore_root) {
+        rc = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(root.pid), 0, 0, 0, 49));
+        root.pid = -1;
+    }
+    if (!rc) rc = sync_control(ring, "/dev/blk0.ctl");
+
+    // init is single-threaded. No restart or service command runs between these stops and the jump.
+    // Stop USB after its clients and start it first if the kernel refuses the handoff.
+    ManagedSvc* const devices[] = {&daemons[6], &daemons[7], &daemons[5], &svcs[1], &svcs[2], &daemons[11]};
+    ManagedSvc* stopped[sizeof(devices) / sizeof(*devices)]{};
+    size_t count = 0;
+    for (ManagedSvc* s : devices) {
+        if (rc) break;
+        if (s->pid <= 0 || find_live_pid(ring, s->name, s->pid) != s->pid) continue;
+        usr::still_working(ring);
+        const auto id = static_cast<uint32_t>(s->pid);
+        rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, id, 0, 0, abi::kSigTerm, 45));
+        if (rc < 0) break;
+        rc = abi::kErrTimedOut;
+        for (uint32_t ms = 0; ms < 5000u; ms += 10u) {
+            const int32_t status = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, id, 0, 0, abi::kWaitNoHang, 46));
+            if (status == abi::kErrAgain) {
+                sleep_ms(ring, 10);
+                continue;
+            }
+            if (status >= 0) {
+                stopped[count++] = s;
+                s->pid = -1;
+            }
+            rc = status == 0 || (status == 128 + abi::kSigTerm && s != &svcs[1] && s != &svcs[2] && s != &daemons[11])
+                     ? abi::kErrOk : abi::kErrIo;
+            break;
+        }
+        if (rc) usr::KlogLine(ring).s("[init] fast reboot: failed to stop ").s(s->name);
+    }
+    if (!rc) {
+        usr::KlogLine(ring).s("[init] fast reboot: devices stopped");
+        rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFastReboot, 0, 0, 0, abi::kFastRebootExecute, 47));
+    }
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFastReboot, 0, 0, 0, abi::kFastRebootAbort, 48));
+    if (pinned) {
+        affinity.op_flags = abi::kAffinitySet;
+        usr::ring_call(ring, affinity);
+    }
+    while (count) {
+        ManagedSvc* s = stopped[--count];
+        s->pid = spawn_with_caps(ring, s->name, s->caps, abi::kSpawnServer, s->args);
+        if (s == &svcs[1] && s->pid >= 0) wait_for_service(ring, "/dev/blk0.ctl", s->pid);
+    }
+    if (restore_root) {
+        root.pid = spawn_with_caps(ring, root.name, root.caps, abi::kSpawnServer, root.args);
+        if (root.pid >= 0) wait_for_service(ring, "/ext2", root.pid);
+    }
+    return rc;
+}
+#endif
 
 } // namespace
 
@@ -553,7 +693,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             bool failed = false;
-            if (starts_with(cmd, "restart ")) {
+            if (starts_with(cmd, "fast-reboot ")) {
+#ifdef __x86_64__
+                if (msg.len == clen && msg.req_id && usr::cstr_len(cmd) == clen)
+                    error = fast_reboot(ring, cmd + 12, svcs, daemons, volumes);
+#else
+                error = abi::kErrNotImpl;
+#endif
+                failed = true;
+            } else if (starts_with(cmd, "restart ")) {
                 const char* target = cmd + 8;
                 for (size_t i = 0; i < kCoreSvcs; ++i) {
                     if (str_eq(svcs[i].name, target)) {

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Pack a fixed-base x86_64 PE image + Linux bzImage real-mode setup stub into krnl.bzImage."""
+"""Pack an x86_64 PE image + Linux bzImage real-mode setup stub into krnl.bzImage."""
 import struct
 import sys
+import zlib
 
 
 def main() -> None:
@@ -25,6 +26,10 @@ def main() -> None:
     if image_base != 0x100000:
         sys.exit(f"expected ImageBase 0x100000, got {hex(image_base)}")
 
+    # PE32+ data directory 5. Keep these fixups for booting in place from staged RAM.
+    reloc, reloc_size = struct.unpack_from("<II", pe, opt_off + 112 + 5 * 8)
+    if not reloc or not reloc_size:
+        sys.exit("missing PE base relocations")
     sec_off = opt_off + opt_sz
     secs = []
     max_raw_end = 0
@@ -48,10 +53,10 @@ def main() -> None:
             flat[vaddr : vaddr + n] = pe[rptr : rptr + n]
 
     # Patch g_bz_meta: [0]=magic, [1]=bss_start, [2]=bss_end, [3]=image_end
-    magic = struct.pack("<Q", 0x4B524E4C425A3634)
-    idx = flat.find(magic)
-    if idx < 0:
-        sys.exit("g_bz_meta magic not found in PE image")
+    placeholder = struct.pack("<QQQQ", 0x4B524E4C425A3634, 0, 0, 0)
+    idx = flat.find(placeholder)
+    if idx < 0 or flat.find(placeholder, idx + 1) >= 0:
+        sys.exit("expected exactly one g_bz_meta placeholder in PE image")
     bss_start = (image_base + max_raw_end + 3) & ~3
     image_end = (image_base + max_virt_end + 4095) & ~4095
     struct.pack_into("<QQQ", flat, idx + 8, bss_start, image_end, image_end)
@@ -59,6 +64,13 @@ def main() -> None:
     # Patch Linux bzImage setup header: syssize (0x1F4) and code32_start (0x214)
     struct.pack_into("<I", setup, 0x1F4, (len(flat) + 15) // 16)
     struct.pack_into("<I", setup, 0x214, image_base + entry_rva)
+
+    # The unused first page carries the warm-boot manifest. Cover both the setup
+    # header and payload with Adler-32, treating the checksum field as zero.
+    if len(setup) != 0x600 or any(flat[0x80:0x9c]):
+        sys.exit("unexpected bzImage setup or payload layout")
+    struct.pack_into("<8sIIIII", flat, 0x80, b"KRNLFB01", image_end, idx, 0, reloc, reloc_size)
+    struct.pack_into("<I", flat, 0x90, zlib.adler32(flat, zlib.adler32(setup)))
 
     with open(out_path, "wb") as f:
         f.write(setup)

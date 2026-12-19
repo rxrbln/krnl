@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/stop.h"
 #include "common/pci_client.h"
 #include "abi/endian.h"
 #include "blk-srv/partitions.h"
@@ -673,6 +674,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
 }
 
 [[noreturn]] void run(int32_t ep_ctl) {
+    (void)usr::take_stop_requests(g_ring);
     // Where the disks at boot did not need the USB service it may still come.
     constexpr uint32_t kAttachMs = 500, kAttachTries = 40, kPollMs = 100;
     uint32_t tries = blk::usb_disks_event() ? 0u : kAttachTries * (g_slots.empty() ? 1u : kAttachMs / kPollMs);
@@ -681,6 +683,14 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     bool has_reply = false;
     uint32_t reply_id = 0, status = 0;
     for (;;) {
+        if (usr::stop_requested()) {
+            const bool ok = sync_disks();
+            for (Disk* d : g_disks)
+                if (d->dev && !d->dev->media_ready && d->dev->release) d->dev->release(d->dev, g_ring);
+            for (const Slot& slot : g_slots)
+                if (slot.dev->release) slot.dev->release(slot.dev, g_ring);
+            usr::exit(g_ring, ok ? 0 : 1);
+        }
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 241);
         if (!g_slots.empty()) {
             // Check the deadline under continuous traffic as well as on an
@@ -710,6 +720,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = kAttachMs;
         }
+        if (!(recv.op_flags & abi::kIpcRecvWakeFutex)) usr::stop_ends_wait(recv);
         const int32_t r = usr::ipc_reply_and_recv(g_ring, recv, has_reply, reply_id, status);
         has_reply = r > 0;
         if (has_reply) {
