@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 #include "drivers/amd-rdna/rdna_fw.cc"
 
@@ -138,9 +139,8 @@ void run(const char* dir) {
 
     std::vector<uint8_t> raw[kParts];
     auto read = [&](unsigned i, const char* chip, const char* part) {
-        char path[512];
-        std::snprintf(path, sizeof(path), "%s/%s_%s.bin", dir, chip, part);
-        FILE* f = std::fopen(path, "rb");
+        const std::string path = std::string(dir) + "/" + chip + "_" + part + ".bin";
+        FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return Bytes{};
         raw[i].resize(kMiB);
         const auto n = std::fread(raw[i].data(), 1, kMiB, f);
