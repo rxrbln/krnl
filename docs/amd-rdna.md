@@ -320,10 +320,22 @@ before host access and preserve untouched pixels on scissored clears.
 In `rdna_gfx_ring.cc`, a confirmed upload can feed a draw after an ME
 cache acquire and PFP_SYNC_ME. A draw followed by a write still needs
 an end-of-pipe boundary. Reclaim ring space from the RELEASE_MEM fence.
-The read pointer can advance before writes finish. Partial retirement
-does not clear the outstanding range table.
+The read pointer can advance before writes finish. Each tracked range
+records the last submission that uses it, including unpublished work.
+A completed prefix frees only the ranges whose last use has retired.
+If the table fills, all uploads are treated as overlapping until the
+fence covering that prefix completes.
+
+On devices with buffered flips, GL rotates GPU copies of small mutable
+stream and dynamic buffers on full replacement. The ordinary overlap
+checks still apply on reuse. There are at most 15 extra copies per
+buffer and 128 per context, each at most 64 KiB. If a required allocation
+runs out of memory, GL releases the spare copies and retries once.
 
 A full-screen, non-vsynced final present can use `kDrmCapBufferedFlip`.
+This includes private linear scanout buffers when another client holds
+the fixed framebuffer. A fallback allocation without the scanout hint
+stays on the two-buffer path.
 The displayed buffer, the pending buffer and the next render target must
 remain distinct. Acknowledgement means the server accepted the submission.
 The server waits for the pending image's fence and checks the plane's
