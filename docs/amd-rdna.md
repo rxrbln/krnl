@@ -328,9 +328,17 @@ fence covering that prefix completes.
 
 On devices with buffered flips, GL rotates GPU copies of small mutable
 stream and dynamic buffers on full replacement. The ordinary overlap
-checks still apply on reuse. There are at most 15 extra copies per
-buffer and 128 per context, each at most 64 KiB. If a required allocation
-runs out of memory, GL releases the spare copies and retries once.
+checks still apply on reuse. A buffer can grow to three frames of its
+observed replacement rate, capped at 96 generations. Only whole replacements
+of buffers up to 64 KiB qualify. A context can hold up to 512 spare handles
+and 8 MiB of spare storage, charging each allocation in 4 KiB pages.
+If a required allocation runs out of memory, GL releases the spare copies
+and retries once.
+
+Switching between active GLSL programs on this path emits any pending
+vertices before the previous program can be freed. The command stream
+retains the program order without submitting at every switch. Transitions
+to or from the fixed-function path still submit the pending commands.
 
 A full-screen, non-vsynced final present can use `kDrmCapBufferedFlip`.
 This includes private linear scanout buffers when another client holds

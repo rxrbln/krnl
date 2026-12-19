@@ -859,6 +859,28 @@ extern "C" int main(int argc, char** argv) {
                 return p;
             };
 
+            // A program change drains immediate vertices before a deleted
+            // current program can go away. Both draws can share one stream.
+            {
+                const char* vs = "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }";
+                const GLuint red = make_prog(vs, "void main() { gl_FragColor = vec4(1., 0., 0., 1.); }");
+                const GLuint green = make_prog(vs, "void main() { gl_FragColor = vec4(0., 1., 0., 1.); }");
+                auto triangle = [](float x) {
+                    glBegin(GL_TRIANGLES);
+                    glVertex2f(x, 320), glVertex2f(x + 32, 320), glVertex2f(x, 352);
+                    glEnd();
+                };
+                glUseProgram(red);
+                triangle(400);
+                glDeleteProgram(red);
+                glUseProgram(green);
+                triangle(440);
+                glUseProgram(0);
+                glDeleteProgram(green);
+                probe_patch("program_switch_old", 406, 326, 255, 0, 0);
+                probe_patch("program_switch_new", 446, 326, 0, 255, 0);
+            }
+
             // 26b. GLSL uniform + VS/FS varying
             {
                 const char* vs_s =

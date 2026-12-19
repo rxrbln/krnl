@@ -7361,7 +7361,11 @@ void glUseProgram(GLuint prog) {
     }
     if (ctx().in_begin || ctx().xfb.recording()) return set_err(GL_INVALID_OPERATION);
     flush_tris();
-    flush_cs();
+    // Finish collected vertices while their program is still alive. A switch
+    // between two pipe programs stays ordered in the same command stream.
+    // Preserve the submit boundary when entering or leaving legacy 3D.
+    if (prog && st->cur_name && (ctx().caps & abi::kDrmCapBufferedFlip) && has_glsl(ctx()) && !old_3d(ctx())) glsl_imm_flush();
+    else flush_cs();
     state_changed(kSgAll);
     const GLuint old_name = st->cur_name;
     ProgObj* old = old_name ? st->cur : nullptr;
