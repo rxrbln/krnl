@@ -119,7 +119,12 @@ struct Obj {
     ProgObj* p;
 };
 
+struct MirrorRing {
+    uint32_t handles[15], count, next;
+};
+
 struct Mirror {
+    MirrorRing* spares;
     uint32_t handle, bytes;
     bool dirty;   // the CPU copy is newer
     Spans parts;  // unless dirty: what is newer in it
@@ -262,6 +267,7 @@ struct GlslState {
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
     NameTable<Mirror> mirrors{}; // per GL buffer
+    uint32_t spare_count = 0;
     uint32_t buf_seq = 0;
     Vec<IdxRange> idx_ranges; // open-addressed by buffer range, power-of-two size
     uint32_t idx_used = 0;
@@ -1909,6 +1915,45 @@ abi::PipeFmt float_fmt(uint32_t n) {
     return f[n - 1];
 }
 
+void release_mirror(Mirror& m) {
+    if (auto* r = m.spares) {
+        for (uint32_t i = 0; i < r->count; ++i) gem_close(r->handles[i]);
+        S()->spare_count -= r->count;
+        gpu::destroy(r);
+        m.spares = nullptr;
+    }
+    gem_close(m.handle);
+}
+
+// A whole replacement need not overwrite a buffer the last draw is reading.
+// Keep up to 16 generations of a frequently replaced store. Even after wrap,
+// kBufWrite still orders any genuine conflicts against the GPU. Allocation
+// of a spare is optional, bounded to 128 extra BOs (8 MiB) per context.
+void rename_mirror(Mirror& m) {
+    constexpr uint32_t kBudget = 128;
+    GlslState* st = S();
+    if (!m.spares && st->spare_count < kBudget) m.spares = gpu::make<MirrorRing>();
+    auto* r = m.spares;
+    if (!r) return;
+    if (r->count < sizeof(r->handles) / sizeof(r->handles[0]) && st->spare_count < kBudget) {
+        abi::DrmReq req{};
+        req.flags = abi::kGemFlagBuffer;
+        req.width = m.bytes;
+        if (const uint32_t h = gem_create(req)) {
+            ++st->spare_count;
+            r->handles[r->count++] = m.handle;
+            m.handle = h;
+            return;
+        }
+    }
+    if (r->count) {
+        const uint32_t h = r->handles[r->next];
+        r->handles[r->next] = m.handle;
+        if (++r->next == r->count) r->next = 0;
+        m.handle = h;
+    }
+}
+
 // GPU copy of a GL buffer object, refreshed when the CPU copy changed. The next command reads bytes [at, at + n).
 uint32_t mirror(uint32_t id, size_t at = 0, size_t n = ~size_t{0}) {
     GlContext& g = ctx();
@@ -1922,9 +1967,12 @@ uint32_t mirror(uint32_t id, size_t at = 0, size_t n = ~size_t{0}) {
     if (m.gpu) return m.handle;
     const uint32_t bytes = static_cast<uint32_t>(gb->size);
     if (!m.handle || m.bytes < bytes) {
-        gem_close(m.handle);
+        release_mirror(m);
         m.handle = gem_buffer(bytes), m.bytes = bytes, m.dirty = true;
         if (!m.handle) return 0;
+    } else if (m.dirty && (g.caps & abi::kDrmCapBufferedFlip) && m.bytes <= 65536u &&
+               !gb->immutable && !gb->texels && (gb->usage == GL_STREAM_DRAW || gb->usage == GL_DYNAMIC_DRAW)) {
+        rename_mirror(m);
     }
     auto upload = [&](size_t lo, size_t hi) {
         if (gb->seen) __builtin_memcpy(gb->seen + lo, gb->ptr + lo, hi - lo);
@@ -3917,7 +3965,7 @@ void glsl_shutdown() {
     for (size_t i = 0; i < st->objs.size(); ++i) {
         if (st->objs[i].kind == kObjShader) free_shader(static_cast<GLuint>(i + 1u));
     }
-    st->mirrors.each([](uint32_t, Mirror& m) { gem_close(m.handle), m.parts.release(); });
+    st->mirrors.each([](uint32_t, Mirror& m) { release_mirror(m), m.parts.release(); });
     st->mirrors.release();
     if (st->stream_shm_id) shm_buf_unmap(st->stream_shm_id);
     gem_close(st->stream_h), gem_close(st->probe_h);
@@ -6546,7 +6594,7 @@ bool glsl_buffer_reserve(uint32_t id) {
     Mirror& m = *mp;
     const uint32_t bytes = static_cast<uint32_t>(b->size);
     if (m.handle && m.bytes >= bytes) return true;
-    gem_close(m.handle);
+    release_mirror(m);
     m.handle = gem_buffer(bytes), m.bytes = m.handle ? bytes : 0u, m.dirty = true;
     return m.handle != 0u;
 }
@@ -6729,7 +6777,7 @@ void glsl_buffer_deleted(uint32_t id) {
     GlslState* st = S();
     Mirror* m = st ? st->mirrors.find(id) : nullptr;
     if (!m) return;
-    gem_close(m->handle), m->parts.release();
+    release_mirror(*m), m->parts.release();
     *m = {};
     m->gen = ++st->buf_seq;
 }
