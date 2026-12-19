@@ -31,6 +31,7 @@ struct Compiler : Encoder {
     gpu::Vec<Block> stack;
     uint32_t uniform_binding = S::kNoRel;
     FragmentIo* io = nullptr;
+    const TypedImage* images = nullptr;
     uint32_t live = 0;
     const char* why = nullptr;
     bool instance_id = false;
@@ -489,6 +490,44 @@ struct Compiler : Encoder {
         if (mods && s.neg) v2_imm(Xor, dst, 0x80000000u, dst);
     }
 
+    void typed_image(const S::Inst& i) {
+        if (!images || target != Isa::kGfx103 || i.unit >= gpu::pipe::kMaxImages || S::is_ms(i.target)) {
+            ok = false;
+            return;
+        }
+        const auto& im = images[i.unit];
+        const bool store = i.op == Op::kStImg;
+        for (unsigned c = 0; c < 4; ++c) {
+            if (store) src(D + c, i.src[1], c);
+            else imm(D + c, 0);
+        }
+        // Test signed coordinates as unsigned before flattening. Out-of-range
+        // lanes skip stores and retain the zero load result, even on overflow.
+        src(Addr, i.src[0], 0);
+        cmp_imm(UGt, im.w, Addr);
+        mask(Save);
+        auto axis = [&](unsigned c, uint32_t limit, uint32_t stride) {
+            src(A, i.src[0], c);
+            cmp_imm(UGt, limit, A);
+            narrow();
+            imm(B, stride);
+            mul_lo(A, v(B), A);
+            v2(IAdd, Addr, v(A), Addr);
+        };
+        if (i.target == S::TexTarget::k1DArray) axis(1, im.d, im.slice);
+        else if (!S::is_1d(i.target)) {
+            axis(1, im.h, im.row);
+            if (i.target != S::TexTarget::k2D) axis(2, im.d, im.slice);
+        }
+        descriptor(false, im.slot);
+        // BUFFER_{STORE,LOAD}_FORMAT_XYZW IDXEN, V# s[12:15].
+        word(store ? 0xe01c6000u : 0xe00ce000u);
+        word(0x80030000u | D << 8 | Addr);
+        if (store) word(0xbbfd0000u); // S_WAITCNT_VSCNT 0
+        else wait_vm();
+        smov(kExec, Save);
+    }
+
     void memory(const S::Inst& i) {
         const bool global = i.op == Op::kLdG || i.op == Op::kStG || i.op == Op::kAtomG;
         const bool atom = i.op == Op::kAtomG || i.op == Op::kAtomS;
@@ -822,7 +861,14 @@ struct Compiler : Encoder {
             if (!io->texture(*this, i, tex_ops(), D)) ok = false;
         } else {
             const uint32_t sbase = ir.stage == S::Stage::kCompute ? 8u : ir.stage == S::Stage::kTessEval ? 6u : 10u;
-            if (!emit_image_op(*this, i, tex_ops(), D, sbase, false, why)) ok = false;
+            uint32_t gather = 0;
+            if (i.op == Op::kTg4 && target == Isa::kGfx103 && ir.stage == S::Stage::kCompute && i.target == S::TexTarget::k2D) {
+                // IR validation guarantees an immediate component for 2D gathers.
+                const auto& s = i.src[1];
+                const uint32_t ch = ir.imm[4 * s.index + S::swz_comp(s.swizzle, 0)];
+                if (ch < 4 && !s.neg && !s.abs) gather = 1u << ch;
+            }
+            if (!emit_image_op(*this, i, tex_ops(), D, sbase, false, why, false, gather)) ok = false;
         }
     }
 
@@ -881,6 +927,7 @@ struct Compiler : Encoder {
             const auto& info = S::op_info(i.op);
             if (i.op == Op::kEmit || i.op == Op::kEndPrim) gs_emit(i);
             else if (info.cls == S::OpClass::kCtl) control(i);
+            else if (i.op == Op::kLdImg || i.op == Op::kStImg) typed_image(i);
             else if (info.cls == S::OpClass::kMem) memory(i);
             else if (info.cls == S::OpClass::kTex) {
                 texture(i, info);
@@ -901,7 +948,7 @@ struct Compiler : Encoder {
 
 } // namespace
 
-bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out) {
+bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out, const TypedImage* images) {
     out = {};
     if (target > Isa::kGfx11 || ir.stage != S::Stage::kCompute || !S::validate(ir)) return false;
     for (uint32_t size : ir.local_size)
@@ -914,6 +961,7 @@ bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out) {
     const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + ir.temps * 4 + (tex ? FragmentIo::kTexRegs : 0u));
     if (regs > 256 || regs * ((threads + 127) / 128) > 1024) return false;
     Compiler cg(target, ir, out.code);
+    cg.images = images;
     if (!cg.run()) {
         out = {};
         return false;
@@ -938,7 +986,9 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
         out.derivatives |= i.op == Op::kDdx || i.op == Op::kDdy || i.op == Op::kTex || i.op == Op::kTxb ||
                            i.op == Op::kTxp || i.op == Op::kLodq || i.op == Op::kInterpS || i.op == Op::kInterpO;
     }
-    const uint32_t fbase = (has_ms_in || has_interp) ? 20u : FirstTemp;
+    // All SPI inputs together use up to 22 VGPRs with PERSP_PULL_MODEL.
+    // Leave one more for interpolation scratch before the first temporary.
+    const uint32_t fbase = has_interp ? 24u : has_ms_in ? 20u : FirstTemp;
     const uint32_t ops_base = fbase + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4;
     const uint32_t bary = has_interp ? ops_base + FragmentIo::kTexRegs : 0;
     const uint32_t end = ops_base + (tex || has_interp ? FragmentIo::kTexRegs : 0) + (has_interp ? FragmentIo::kBaryRegs : 0);
@@ -1702,7 +1752,7 @@ bool image_dims(S::TexTarget t, ImageDims& out) {
 } // namespace
 
 bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst,
-                   uint32_t sbase, bool is_fs, const char*& why, bool direct_2d) {
+                   uint32_t sbase, bool is_fs, const char*& why, bool direct_2d, uint32_t gather) {
     using S::Op;
     constexpr uint32_t kMipPtr = 72, kMipMeta = 74, kOobExec = 75, kMipHdr = 76, kExecSave = 84, kWaveMask = 85,
                        kCurLod = 86, kOff = 87, kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
@@ -1715,6 +1765,10 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     case Op::kTex: case Op::kTxp:
         if (is_fs) op10 = offset ? 48 : 32, op11 = offset ? 37 : 27;
         else op10 = offset ? 55 : 39, op11 = offset ? 41 : 31; // IMAGE_SAMPLE_LZ(_O)
+        break;
+    case Op::kTg4:
+        if (!gather) return (why = "texture gather"), false;
+        op10 = offset ? 87 : 71, op11 = 0; // IMAGE_GATHER4_LZ(_O)
         break;
     case Op::kTxd: op10 = offset ? 50 : 34, op11 = offset ? 38 : 28; break;
     case Op::kTxl: op10 = offset ? 52 : 36, op11 = offset ? 39 : 29; break;
@@ -1740,7 +1794,8 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
             enc.word(0xf0000f00u | o11 << 18 | uint32_t{d.dim} << 2 | (smp ? 0 : 1u << 7));
             enc.word(base | out_r << 8 | (kImage / 4) << 16 | samp << 26);
         } else {
-            enc.word(0xf0000f00u | o10 << 18 | uint32_t{d.dim} << 3 | (smp ? 0 : 1u << 12));
+            const uint32_t dmask = gather ? gather : 15u;
+            enc.word(0xf0000000u | dmask << 8 | o10 << 18 | uint32_t{d.dim} << 3 | (smp ? 0 : 1u << 12));
             enc.word(base | out_r << 8 | (kImage / 4) << 16 | samp << 21);
         }
         enc.wait_vm();
@@ -1817,7 +1872,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         emit_img(op10, op11, true, dst);
         return enc.ok;
     }
-    if (d.ms) {
+    if (d.ms || gather) { // TG4 always reads the base level
         enc.wait_lgkm();
         uint32_t cs = 0;
         build_addr(false, cs);

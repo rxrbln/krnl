@@ -26,12 +26,18 @@ struct ComputeShader {
     uint32_t num_vgprs = 0, lds_bytes = 0;
 };
 
+// Structured buffer view for a compute storage image. Strides are in texels.
+struct TypedImage {
+    uint32_t w, h, d, row, slice, slot;
+};
+
 // Wave32, USER_SGPR = 8: s[0:1] storage and s[2:3] constant buffer descriptor tables,
-// s[4:6] group counts, s7 reserved. Each table has one raw V# per pipe binding, with
-// STRIDE = 0, OOB_SELECT = 3, NUM_RECORDS = byte size rounded down to complete dwords.
+// s[4:6] group counts, s7 reserved. Raw buffers use STRIDE = 0, OOB_SELECT = 3,
+// NUM_RECORDS = byte size rounded down to complete dwords. Optional images are
+// indexed by image unit and use a structured V# at the assigned storage slot.
 // Enable all TGID inputs (s8..10) and TIDIG_COMP_CNT = 2 (v0..2, packed in v0 on GFX11).
 // Unsupported modules and allocation failures return false with an empty output.
-bool compile_compute(Isa isa, const gpu::shader::Module& ir, ComputeShader& out);
+bool compile_compute(Isa isa, const gpu::shader::Module& ir, ComputeShader& out, const TypedImage* images = nullptr);
 
 namespace isa { struct Encoder; }
 
@@ -46,7 +52,7 @@ struct FragmentIo {
     }
     // VGPRs per texture/interp op: three gathered vec4 operands, then free scratch/address space.
     static constexpr uint32_t kTexRegs = 12 + 16;
-    static constexpr uint32_t kBaryRegs = 8; // saved persp/linear center/centroid pairs for kInterp*
+    static constexpr uint32_t kBaryRegs = 9; // four barycentric pairs and pull-model 1/W
     // Write input i to VGPRs [first + 4i, first + 4i + 4) from the hardware inputs.
     // When bary is non-zero, save barycentric pairs in [bary, bary + kBaryRegs).
     virtual bool inputs(isa::Encoder& enc, const gpu::shader::Module& ir, uint32_t first, uint32_t bary) = 0;
@@ -71,6 +77,6 @@ bool compile_fragment(Isa isa, const gpu::shader::Module& ir, FragmentIo& io, ui
 // Emit a texture sample/load/resinfo instruction for any stage.
 // sbase is the even SGPR pair holding the T#/S# table (64 bytes per unit).
 bool emit_image_op(isa::Encoder& enc, const gpu::shader::Inst& i, uint32_t ops, uint32_t dst,
-                   uint32_t sbase, bool is_fs, const char*& why, bool direct_2d = false);
+                   uint32_t sbase, bool is_fs, const char*& why, bool direct_2d = false, uint32_t gather = 0);
 
 } // namespace fb::rdna

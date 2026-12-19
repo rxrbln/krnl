@@ -56,6 +56,7 @@ struct Device {
     uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0, prims_generated = 0;
     int64_t ia_verts_adj = 0, ia_prims_adj = 0, vs_inv_adj = 0;
     const char* graphics_info = "offline";
+    bool native_msaa = false; // GFX10.3 allocation policy for new textures
     ComputeShader fill, copy;
     ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
     gpu::pipe::Surface cached_z{};

@@ -125,6 +125,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     auto psp = [&](uint32_t n) { return d.read(d.regs.psp + n); };
     text(" gfx=");
     text(d.graphics_info);
+    if (d.isa == Isa::kGfx103) text(d.native_msaa ? " msaa=1" : " msaa=0");
     hex(" mem_mib=", d.read(d.regs.memsize));
     hex(" psp_boot=", psp(35));
     hex(" psp_cmd=", psp(64));

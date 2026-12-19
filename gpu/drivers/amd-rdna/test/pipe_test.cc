@@ -98,6 +98,37 @@ static void images() {
     assert(!p.specialize(Isa::kGfx103, m, st)); // no float add through an integer atomic
 }
 
+static void typed_images() {
+    S::Module m;
+    m.stage = S::Stage::kCompute;
+    m.sbuf(0, false);
+    m.image(2, S::TexTarget::k2D, S::TexRet::kFloat, true);
+    const auto pos = S::isrc(m.input(S::Sem::kGlobalId));
+    const auto tmp = m.temp();
+    m.emit(S::Op::kLdImg, S::rdst(tmp), pos).unit = 2;
+    m.emit(S::Op::kStImg, {}, pos, S::rsrc(tmp)).unit = 2;
+    P::State st;
+    auto& im = st.img[2];
+    auto& t = im.tex;
+    t.width = 15, t.height = 11, t.levels = 2, im.level = 1;
+    t.fmt = abi::PipeFmt::kR8Unorm;
+    t.mem = {4096, 165 + 35};
+    Program p;
+    assert(!p.specialize(Isa::kGfx11, m, st));
+    assert(p.specialize(Isa::kGfx103, m, st) && p.typed && p.key.slot[2] == 1);
+    assert(p.key.views[2].pitch == 7 && p.key.views[2].slice == 35);
+    Layout layout;
+    assert(layout.plan(m, p, st));
+    assert(layout.ranges[1].fmt == t.fmt && layout.ranges[1].size == 35 && layout.ranges[1].ptr == 4096 + 165);
+    st.sbuf[0] = {4096 + 199, 4};
+    assert(!Layout{}.plan(m, p, st));
+    --t.mem.size;
+    assert(!p.specialize(Isa::kGfx103, m, st));
+    t.fmt = abi::PipeFmt::kR32Float;
+    t.mem.size = 4 * (165 + 35);
+    assert(p.specialize(Isa::kGfx103, m, st) && !p.typed);
+}
+
 static void fragments() {
     S::Module m;
     m.stage = S::Stage::kFragment;
@@ -153,6 +184,7 @@ static void readback() {
 int main() {
     fb::rdna::staging();
     fb::rdna::images();
+    fb::rdna::typed_images();
     fb::rdna::fragments();
     fb::rdna::readback();
     std::puts("RDNA pipe tests passed");

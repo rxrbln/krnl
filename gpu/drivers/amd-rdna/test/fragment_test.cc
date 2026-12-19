@@ -94,6 +94,20 @@ Module empty() {
 } // namespace
 
 int main() {
+    for (auto interp : {Interp::kSmooth, Interp::kNoPerspective}) {
+        Module fs;
+        fs.stage = Stage::kFragment;
+        const auto a = isrc(fs.input(Sem::kGeneric, 0, interp));
+        const auto out = odst(fs.output(Sem::kColor));
+        fs.emit(Op::kInterpS, out, a, msrc(fs.imm_u(1, 0, 0, 0)));
+        PixelKey key;
+        key.samples = 4;
+        PixelShader ps;
+        assert(compile_pixel(Isa::kGfx103, fs, key, ps));
+        assert(bool(ps.input_ena & (1u << 3)) == (interp == Interp::kSmooth));
+        assert(bool(ps.input_ena & (1u << 5)) == (interp == Interp::kNoPerspective));
+        print(interp == Interp::kSmooth ? "perspective" : "linear", Isa::kGfx103, ps);
+    }
     Module simple;
     simple.stage = Stage::kFragment;
     const auto uv = isrc(simple.input(Sem::kTexCoord));

@@ -128,6 +128,18 @@ void packets() {
     assert(reg[0x28040 / 4] == 0x183 && reg[0x28800 / 4] == 0x66);
     assert(reg[0x28068 / 4] == 0x11 && reg[0x28070 / 4] == 0x11);
     uint32_t words[kDrawMaxDw]{};
+    auto ms = s;
+    ms.ntargets = 1;
+    ms.targets[0].mc = 0x111234010000;
+    ms.targets[0].sw_mode = 27;
+    ms.samples = 4;
+    ms.msaa_en = ms.sample_shading = true;
+    decode(ms, reg);
+    assert(reg[0x28c74 / 4] == ((2u << 12) | (2u << 15)));
+    assert(reg[0x28848 / 4] == 1u << 9);
+    ms.sample_shading = false;
+    decode(ms, reg);
+    assert(!reg[0x28848 / 4]);
     auto bad = s;
     ++bad.pitch;
     assert(!emit_draw(words, kDrawMaxDw, bad));

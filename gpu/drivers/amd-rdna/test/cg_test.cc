@@ -37,6 +37,19 @@ template <size_t N> void vulkan(Isa isa, const uint32_t (&spv)[N]) {
     check(isa, m);
 }
 
+void gather() {
+    Module m;
+    m.stage = Stage::kCompute;
+    m.sampler(0, TexTarget::k2D);
+    const auto coord = msrc(m.imm_f(0.5f, 0.5f, 0, 0));
+    const auto dst = rdst(m.temp());
+    for (uint32_t c = 0; c < 4; ++c) {
+        auto& i = m.emit(Op::kTg4, dst, coord, msrc(m.imm_u(c, 0, 0, 0)));
+        i.offset[0] = c == 3 ? -1 : 0;
+    }
+    check(Isa::kGfx103, m);
+}
+
 void gl(Isa isa) {
     constexpr char src[] =
         "#version 430\n"
@@ -147,5 +160,6 @@ int main(int argc, char** argv) {
     vulkan(isa, kSpv_indirect_comp);
     vulkan(isa, kSpv_exchange_comp);
     vulkan(isa, kSpv_scratch_comp);
+    if (isa == Isa::kGfx103) gather();
     alu(isa);
 }

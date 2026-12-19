@@ -137,7 +137,13 @@ def main():
             if op == "s_endpgm":
                 programs.append(prog)
                 prog, pc = {}, 0
-        assert len(programs) == 10 and not prog
+        assert len(programs) == (11 if isa == 1 else 10) and not prog
+        if isa == 1:
+            gathers = [(op, args[-1]) for op, args, _ in programs[-2].values() if op.startswith("image_gather4")]
+            assert len(gathers) == 4
+            for i, (op, args) in enumerate(gathers):
+                assert op == ("image_gather4_lz_o" if i == 3 else "image_gather4_lz")
+                assert f"dmask:0x{1 << i:x}" in args
         div = [op for op, _, _ in programs[-1].values() if op.startswith("v_div_")]
         assert div == ["v_div_scale_f32", "v_div_scale_f32", "v_div_fmas_f32", "v_div_fixup_f32"]
         test(programs, isa == 2)

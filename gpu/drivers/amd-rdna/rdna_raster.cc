@@ -524,6 +524,11 @@ void attach_raster(Device& d) {
     if (d.isa == Isa::kGfx103 || d.isa == Isa::kGfx11) {
         d.base.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
             auto& dev = *reinterpret_cast<Device*>(self);
+            if (dev.isa == Isa::kGfx103 && len == 4 && !__builtin_memcmp(key, "msaa", 4)) {
+                if (value > 1) return false;
+                dev.native_msaa = value != 0;
+                return true;
+            }
             if (len != 6 || __builtin_memcmp(key, "pipe3d", 6)) return false;
             if (!value || dev.base.pipe_draw) return true;
             attach_pipe3d(dev);

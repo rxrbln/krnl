@@ -34,6 +34,19 @@ void images() {
     t.mem = {0x1000, 512 * 4 + 280};
     ImageView v;
     const char* why = nullptr;
+    for (uint32_t log = 1; log <= 3; ++log) {
+        P::Texture ms = t;
+        ms.pitch = 0, ms.samples = 1u << log, ms.driver_layout = true;
+        MsLayout ml;
+        assert(ms_layout(ms.fmt, ms.samples, ms.width, ms.height, 1, ml));
+        ms.mem.size = ml.bytes;
+        assert(image_descriptor(Isa::kGfx103, ms, kMc, v, why));
+        assert(((v.words[3] >> 16) & 15) == log && ((v.words[5] >> 4) & 15) == log);
+        assert(image_descriptor(Isa::kGfx11, ms, kMc, v, why));
+        assert(((v.words[1] >> 16) & 15) == log && !(v.words[5] & 0xf0));
+        ms.driver_layout = false;
+        assert(!image_descriptor(Isa::kGfx103, ms, kMc, v, why));
+    }
     // GFX10.3: custom pitch in DEPTH (elements - 1), RESOURCE_LEVEL set.
     assert(image_descriptor(Isa::kGfx103, t, kMc, v, why));
     assert(v.offset == 0 && v.bytes == 512 * 4 + 280);

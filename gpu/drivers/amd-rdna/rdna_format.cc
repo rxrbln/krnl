@@ -285,7 +285,9 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
         d[2] = ((t.width - 1) >> 2) | ((t.height - 1) << 14) | (gfx11 ? 0 : 1u << 31);
         d[3] = sel | (log2_s << 16) | (ml.sw_mode << 20) | (type << 28);
         d[4] = (is_arr || t.first_layer) ? (((t.first_layer + layers - 1) & 0x1fff) | ((t.first_layer & 0x1fff) << 16)) : 0;
-        d[5] = 4u << 20;
+        // MSAA encodes log2(samples) in LAST_LEVEL and MAX_MIP.
+        // MAX_MIP moved from word 5 to word 1 on GFX11.
+        d[5] = (4u << 20) | (gfx11 ? 0u : log2_s << 4);
         d[6] = d[7] = 0;
         return true;
     }

@@ -13,7 +13,9 @@ struct LinearImages {
     uint8_t slot[pipe::kMaxImages]{};
     bool operator==(const LinearImages&) const = default;
 
-    bool plan(const Module& m, const pipe::Image* images) {
+    // Assign free buffer slots and validate the linear spans. A backend
+    // with typed buffer instructions can use these views directly.
+    bool plan_views(const Module& m, const pipe::Image* images) {
         uint32_t used = 0;
         for (const auto& b : m.sbufs) {
             if (b.binding >= 32) return false;
@@ -22,15 +24,25 @@ struct LinearImages {
         for (const auto& im : m.images) {
             const unsigned n = im.unit;
             if (n >= pipe::kMaxImages || used == UINT32_MAX || !pipe::linear_image(images[n], views[n])) return false;
-            const auto& v = views[n];
+            slot[n] = static_cast<uint8_t>(__builtin_ctz(~used));
+            used |= 1u << slot[n];
+        }
+        return true;
+    }
+
+    bool plan(const Module& m, const pipe::Image* images) {
+        return plan_views(m, images) && can_lower(m);
+    }
+
+    bool can_lower(const Module& m) const {
+        for (const auto& im : m.images) {
+            const auto& v = views[im.unit];
             const auto& f = pipe::fmt_info(v.fmt);
             const bool raw = (f.kind == pipe::kFloat || f.kind == pipe::kSint || f.kind == pipe::kUint) &&
                              f.bytes == 4 * f.comps;
             const bool rgba8 = v.fmt == abi::PipeFmt::kR8G8B8A8Unorm || v.fmt == abi::PipeFmt::kR8G8B8A8Uint ||
                                v.fmt == abi::PipeFmt::kR8G8B8A8Sint;
             if ((!raw && !rgba8) || (v.pitch & 3u) || v.slice * v.d > 0xfffffff0u) return false;
-            slot[n] = static_cast<uint8_t>(__builtin_ctz(~used));
-            used |= 1u << slot[n];
         }
         return true;
     }

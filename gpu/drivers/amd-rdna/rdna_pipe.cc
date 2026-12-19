@@ -21,14 +21,35 @@ constexpr uint32_t kCode = (16u * kBuffers + 255u) & ~255u;
 struct Program : ShaderBase {
     ComputeShader cs;
     S::LinearImages key;
+    bool typed = false;
 
     bool specialize(Isa isa, const S::Module& ir, const P::State& st) {
         if (ir.images.empty()) return true;
         S::LinearImages next;
-        if (!next.plan(ir, st.img)) return false;
+        if (!next.plan_views(ir, st.img)) return false;
         if (!cs.code.empty() && key == next) return true;
-        S::Module lowered;
-        if (!next.lower(ir, lowered) || !compile_compute(isa, lowered, cs)) return false;
+        const bool raw = next.can_lower(ir);
+        if (raw) {
+            S::Module lowered;
+            if (!next.lower(ir, lowered) || !compile_compute(isa, lowered, cs)) return false;
+        } else {
+            // Packed texels can share a dword. Use typed stores to update one
+            // texel without a read-modify-write race with adjacent invocations.
+            if (isa != Isa::kGfx103) return false;
+            TypedImage images[P::kMaxImages]{};
+            for (const auto& im : ir.images) {
+                const auto& v = next.views[im.unit];
+                const auto* f = format_info(v.fmt);
+                const uint32_t bytes = P::fmt_info(v.fmt).bytes;
+                // GFX10 buffer formats end at 32_32_32_32_FLOAT. Reject
+                // depth and swapped channel layouts, and partial records.
+                if (!f || !f->cb || f->swap || f->img10 > 77 || !bytes || v.pitch % bytes || v.slice % bytes ||
+                    v.slice * v.d > UINT32_MAX) return false;
+                images[im.unit] = {v.w, v.h, v.d, v.pitch / bytes, static_cast<uint32_t>(v.slice / bytes), next.slot[im.unit]};
+            }
+            if (!compile_compute(isa, ir, cs, images)) return false;
+        }
+        typed = !raw;
         key = next;
         return true;
     }
@@ -39,6 +60,7 @@ struct Range {
     uint32_t size = 0, off = 0;
     bool writes = false;
     bool direct = false; // off is a validated byte offset in the VRAM aperture
+    abi::PipeFmt fmt = abi::PipeFmt::kNone;
 };
 
 // One private allocation per queue, reused only after RELEASE_MEM completes.
@@ -87,6 +109,7 @@ struct Layout {
             const uint64_t ptr = host(st.img[im.unit].tex.mem.vram);
             if (v.offset > UINTPTR_MAX - ptr ||
                 !add(prog.key.slot[im.unit], ptr + v.offset, v.slice * v.d, im.writes)) return false;
+            if (prog.typed) ranges[prog.key.slot[im.unit]].fmt = v.fmt;
         }
         for (const auto& cb : ir.cbufs) {
             if (cb.binding >= P::kMaxCbufs) return false;
@@ -161,8 +184,19 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     for (uint32_t i = 0; i < cs.code.size(); ++i) abi::wr_le32(cpu + kCode + i * 4, cs.code[i]);
     for (uint32_t i = 0; i < kBuffers; ++i) {
         const auto& r = layout.ranges[i];
-        if (r.size < 4) continue;
-        raw_buffer(d.isa, cpu + 16u * i, (r.direct ? d.mc : table) + r.off, r.size);
+        const uint64_t addr = (r.direct ? d.mc : table) + r.off;
+        auto* desc = cpu + 16u * i;
+        if (r.fmt != abi::PipeFmt::kNone) {
+            const auto& f = *format_info(r.fmt);
+            const uint32_t stride = P::fmt_info(r.fmt).bytes;
+            abi::wr_le32(desc, static_cast<uint32_t>(addr));
+            abi::wr_le32(desc + 4, static_cast<uint32_t>(addr >> 32) | (stride << 16));
+            abi::wr_le32(desc + 8, r.size / stride);
+            abi::wr_le32(desc + 12, f.sel | (img_format(d.isa, f) << 12) | (1u << 24) | (1u << 28));
+        } else {
+            if (r.size < 4) continue;
+            raw_buffer(d.isa, desc, addr, r.size);
+        }
         if (!r.direct) __builtin_memcpy(cpu + r.off, reinterpret_cast<const void*>(r.ptr), r.size);
     }
     if (layout.img_units && raw_tsharp) {
@@ -222,8 +256,10 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     }
     if (ir) d.cs_invocations += uint64_t{a.groups[0]} * a.groups[1] * a.groups[2] * a.local[0] * a.local[1] * a.local[2];
     d.invalidate();
-    for (const Range& r : layout.ranges)
-        if (!r.direct && r.writes && r.size >= 4) __builtin_memcpy(reinterpret_cast<void*>(r.ptr), cpu + r.off, r.size & ~3u);
+    for (const Range& r : layout.ranges) {
+        const uint32_t bytes = r.fmt == abi::PipeFmt::kNone ? r.size & ~3u : r.size;
+        if (!r.direct && r.writes && bytes) __builtin_memcpy(reinterpret_cast<void*>(r.ptr), cpu + r.off, bytes);
+    }
     return true;
 }
 

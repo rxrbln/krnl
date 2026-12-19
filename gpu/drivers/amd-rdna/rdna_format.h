@@ -18,7 +18,7 @@ struct FormatInfo {
 const FormatInfo* format_info(abi::PipeFmt fmt);
 inline uint32_t img_format(Isa isa, const FormatInfo& f) { return isa == Isa::kGfx11 ? f.img11 : f.img10; }
 
-// GFX11 native 64 KiB tiled multisampled surface layout (SW_64KB_R_X / SW_64KB_Z_X).
+// GFX10.3 and GFX11 native 64 KiB tiled multisampled surface layout (SW_64KB_R_X / SW_64KB_Z_X).
 // Base address is 64 KiB aligned; bytes includes 65280 bytes of alignment slack from a 256-byte BO start.
 struct MsLayout {
     uint64_t slice_bytes = 0, s_slice_bytes = 0, s_off = 0, bytes = 0;

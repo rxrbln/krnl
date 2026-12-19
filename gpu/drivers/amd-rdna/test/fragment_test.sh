@@ -35,6 +35,9 @@ def has(ops, *want):
         assert any(op.startswith(w) for op in ops), w
 
 
+has(shaders["perspective", "gfx1030"], "v_rcp_f32")
+assert not any(op.startswith("v_rcp_f32") for op in shaders["linear", "gfx1030"])
+
 short = shaders["single", "gfx1030"]
 has(short, "image_sample v[3:6], v[7:8]", "s_wqm_b32 exec_lo, exec_lo")
 assert not any(op.startswith("s_cbranch") for op in short)

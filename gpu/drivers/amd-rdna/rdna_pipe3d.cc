@@ -270,7 +270,7 @@ PassthroughVs* passthrough_vs(Device& d, uint32_t nparams, const char*& why) {
 
 bool ms_surf_ok(const Device& d, const P::Surface& s, uint32_t samples, MsLayout& ml, bool layered = false) {
     const bool layers_ok = layered ? (s.layers >= 1 && s.layer + s.layers <= s.depth) : (s.layers == 1 && s.layer < s.depth);
-    return d.isa == Isa::kGfx11 && s.samples == samples && !s.pitch && s.tex_width == s.width && s.tex_height == s.height && s.level == 0 &&
+    return s.samples == samples && !s.pitch && s.tex_width == s.width && s.tex_height == s.height && s.level == 0 &&
            layers_ok && in_vram(d, s.mem) &&
            ms_layout(s.fmt, samples, s.tex_width, s.tex_height, s.depth, ml) && ml.bytes <= s.mem.size;
 }
@@ -522,7 +522,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if ((is_pt || poly_pt || sw_geom) && (rs & abi::kPipeRsProgPointSize) && (sw_geom || d.isa != Isa::kGfx103)) return "point state";
     if (rs & abi::kPipeRsPolyStipple) return "polygon stipple";
     const uint32_t samples = P::target_samples(st);
-    if (samples != 1 && (d.isa != Isa::kGfx11 || (samples != 2 && samples != 4 && samples != 8)))
+    if (samples != 1 && samples != 2 && samples != 4 && samples != 8)
         return "multisampling";
     pl.samples = static_cast<uint8_t>(samples);
     if (samples == 1 && !(st.ms.mask & 1)) return "sample mask";
@@ -1704,7 +1704,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     // Keep storage writes, queries and feedback reads behind their own fence.
     const auto& color = st.color[0];
     const DrawBatch batch{s.targets[0].mc, s.depth, color.pitch, s.width, s.height, static_cast<uint32_t>(color.fmt)};
-    bool compatible = d.isa == Isa::kGfx103 && !pl.hw_tess && !pl.hw_gs && pl.ntargets == 1 && color.valid() && !st.count_samples;
+    bool compatible = d.isa == Isa::kGfx103 && pl.samples == 1 && !pl.hw_tess && !pl.hw_gs && pl.ntargets == 1 && color.valid() && !st.count_samples;
     auto aliases = [&](const P::Mem& mem) {
         return mem.size && mem.vram < color.mem.vram + color.mem.size && color.mem.vram < mem.vram + mem.size;
     };
@@ -2453,8 +2453,12 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
     return true;
 }
 
-uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
+uint64_t pipe_tex_size(FbDev* self, const P::Texture& t) {
     if (t.samples <= 1) return 0;
+    // Software draws and storage images need linear samples. Only opt in
+    // to tiled allocations when all users can stay on the hardware path.
+    const auto& d = *reinterpret_cast<Device*>(self);
+    if (d.isa == Isa::kGfx103 && (!d.native_msaa || (t.use & abi::kTexUseStorage))) return 0;
     const bool ms_t = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray ||
                       t.target == abi::PipeTexTarget::k2DMS || t.target == abi::PipeTexTarget::k2DMSArray;
     MsLayout ml;
@@ -2701,7 +2705,7 @@ void attach_pipe3d(Device& d) {
     b.pipe_clear = clear;
     b.pipe_blit = pipe_blit;
     b.pipe_blit_region = pipe_blit_region;
-    if (d.isa == Isa::kGfx11) b.pipe_tex_size = pipe_tex_size;
+    b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_views = true;
     b.pipe_2d_pitch = 256;
     b.pipe_tex_linear = true;

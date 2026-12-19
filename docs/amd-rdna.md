@@ -56,13 +56,18 @@ The presence of a framebuffer alone does not establish GPU execution.
   arena holds raw descriptors, code and staged bindings. Validated, aligned
   VRAM ranges use direct descriptors. Staged stores are copied back after
   RELEASE_MEM. Writable overlaps, oversized staging layouts,
-  unsupported instructions, excessive register pressure, sampled textures
-  and double arithmetic use the software path.
+  unsupported instructions, excessive register pressure and double arithmetic
+  use the software path. GFX10.3 also handles non-shadow 2D compute gathers
+  with IMAGE_GATHER4_LZ, including constant texel offsets.
 * `pipe::linear_image` computes level and layer bounds for both the interpreter
   and native lowering. `shader::LinearImages` converts image coordinates to
   checked byte addresses using free storage-buffer slots. It handles 32-bit
   float and integer components and RGBA8 UNORM, UINT and SINT. Atomics require
   R32 integer storage or R32 float exchange. A new layout triggers recompilation.
+  On GFX10.3, shaders with packed storage formats outside the raw path can
+  use typed buffer loads and stores. Each descriptor covers whole texels of
+  the bound view. The shader checks each coordinate before calculating the
+  record index, so invalid accesses cannot wrap into the next row or layer.
   Unsupported formats, unbound views and insufficient free slots fall back.
 * [2D](gpu-2d.md) fills and disjoint copies use small programs built from the
   same IR. The first pixel, pitch and row length must be dword aligned. Other
@@ -260,9 +265,24 @@ cat /dev/fb0/ctl
 
 Check for `gfx=pipe_draw`. The server grows its VRAM heap on attachment.
 Clients read capabilities and layouts at open. Setting `pipe3d` to zero
-does not detach the backend. On Navi 23, multisample surfaces remain
-linear for software fallback. Memory offsets are relative to the
-front buffer (hardware mode, `host_address`). Shader objects carry a
+does not detach the backend.
+
+GFX10.3 keeps multisample images linear by default for software fallback.
+To try native 2×, 4× and 8× MSAA, enable it before starting a graphics client.
+
+```sh
+echo set msaa 1 > /dev/fb0/ctl
+```
+
+This selects 64 KiB tiled layouts for supported new multisample images.
+Storage images stay linear. The software renderer cannot access tiled
+samples, so workloads that require software draws or transfers can fail
+in this mode. Keep the default for OpenGL. Close the client and run
+`echo set msaa 0 > /dev/fb0/ctl` to restore linear allocation. Neither
+setting converts existing buffers. GFX11 keeps its existing layout policy.
+
+Memory offsets are relative to the front buffer (hardware mode,
+`host_address`). Shader objects carry a
 `ShaderBase` tag: compute programs stay in `rdna_pipe.cc`, graphics stages
 keep a variant cache. Pixel variants are keyed by `PixelKey`, vertex variants
 by the linked FS inputs, fetch formats, strides and raster flags. Code goes

@@ -376,6 +376,9 @@ struct Stream {
             if (d.msaa_en && d.sample_shading) eqaa |= ln << 4;
         }
         ctx(0x28804, eqaa); // DB_EQAA
+        // GFX10.3 PA_CL_VRS_CNTL: override the shading rate for sample
+        // iteration and clear the override again for pixel shading.
+        if (d.isa == Isa::kGfx103) ctx(0x28848, d.samples > 1 && d.msaa_en && d.sample_shading ? 1u << 9 : 0u);
         ctx(0x28b70, d.alpha_to_cov ? (1u | (3u << 8) | (1u << 10) | (2u << 14) | (1u << 16)) : 0u); // DB_ALPHA_TO_MASK
         // EARLY_Z_THEN_LATE_Z as radv unless the shader requested LATE_Z (writes_mem).
         // GFX10 bit 15: DUAL_QUAD_DISABLE; GFX11 bit 15: OVERRIDE_INTRINSIC_RATE_ENABLE (must be 0 for MSAA).

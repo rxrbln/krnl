@@ -84,7 +84,7 @@ struct PixelIo final : FragmentIo {
     bool inputs(isa::Encoder& enc, const S::Module& ir, uint32_t first, uint32_t bary) override {
         mod = &ir;
         bary_base = bary;
-        bool ps = false, pc = false, ls = false, lc = false, lcen = false;
+        bool pull = false, ps = false, pc = false, ls = false, lc = false, lcen = false;
         bool pos = false, face = false, anc = false, cov = false;
         for (const auto& in : ir.inputs) {
             const bool np = in.interp == S::Interp::kNoPerspective;
@@ -106,12 +106,13 @@ struct PixelIo final : FragmentIo {
             const bool np = in.interp == S::Interp::kNoPerspective;
             if (ins.op == S::Op::kInterpC) (np ? lcen : pc) = true;
             else if (np) lc = true;
+            else pull = true;
         }
         if (cov && out.per_sample && key.samples > 1) anc = true;
-        // VGPR order: PERSP_SAMPLE(0), PERSP_CENTER(1), PERSP_CENTROID(2),
+        // VGPR order: PERSP_SAMPLE(0), PERSP_CENTER(1), PERSP_CENTROID(2), PERSP_PULL_MODEL(3),
         // LINEAR_SAMPLE(4), LINEAR_CENTER(5), LINEAR_CENTROID(6),
         // POS_{X,Y,Z,W}(8..11), FRONT_FACE(12), ANCILLARY(13), SAMPLE_COVERAGE(14).
-        out.input_ena = (ps ? 1u << 0 : 0) | (1u << 1) | (pc ? 1u << 2 : 0) |
+        out.input_ena = (ps ? 1u << 0 : 0) | (1u << 1) | (pc ? 1u << 2 : 0) | (pull ? 1u << 3 : 0) |
                         (ls ? 1u << 4 : 0) | (lc ? 1u << 5 : 0) | (lcen ? 1u << 6 : 0) |
                         (pos ? 0xfu << 8 : 0) | (face ? 1u << 12 : 0) |
                         (anc ? 1u << 13 : 0) | (cov ? 1u << 14 : 0);
@@ -119,6 +120,7 @@ struct PixelIo final : FragmentIo {
         const uint32_t r_ps = ps ? (vgpr += 2, vgpr - 2) : 0;
         const uint32_t r_pc = (vgpr += 2, vgpr - 2);
         const uint32_t r_pcen = pc ? (vgpr += 2, vgpr - 2) : 0;
+        const uint32_t r_pull = pull ? (vgpr += 3, vgpr - 3) : 0;
         const uint32_t r_ls = ls ? (vgpr += 2, vgpr - 2) : 0;
         const uint32_t r_lc = lc ? (vgpr += 2, vgpr - 2) : 0;
         const uint32_t r_lcen = lcen ? (vgpr += 2, vgpr - 2) : 0;
@@ -128,8 +130,11 @@ struct PixelIo final : FragmentIo {
         const uint32_t coverage = cov ? vgpr++ : 0;
         const uint32_t scratch = vgpr > kScratch ? vgpr : kScratch;
         if (bary) {
-            enc.copy(bary, r_pc);
-            enc.copy(bary + 1, r_pc + 1);
+            if (pull) {
+                enc.copy(bary, r_pull);
+                enc.copy(bary + 1, r_pull + 1);
+                enc.copy(bary + 8, r_pull + 2);
+            }
             if (pc) enc.copy(bary + 2, r_pcen), enc.copy(bary + 3, r_pcen + 1);
             if (lc) enc.copy(bary + 4, r_lc), enc.copy(bary + 5, r_lc + 1);
             if (lcen) enc.copy(bary + 6, r_lcen), enc.copy(bary + 7, r_lcen + 1);
@@ -240,7 +245,7 @@ struct PixelIo final : FragmentIo {
         const bool np = mod->inputs[s.index].interp == S::Interp::kNoPerspective;
         uint32_t ij = bary_base + (np ? 6u : 2u); // centroid
         if (i.op != S::Op::kInterpC) {
-            const uint32_t ox = ops + 12, oy = ops + 13, bi = ops + 14, gx = ops + 16, gy = ops + 17, tmp = ops + 18;
+            const uint32_t ox = ops + 12, oy = ops + 13, bi = ops + 14, gx = ops + 17, gy = ops + 18, tmp = ops + 19;
             if (i.op == S::Op::kInterpO) {
                 enc.copy(ox, ops + 4);
                 enc.v2(isa::Mul, oy, 4, ops + 5); // s4 = rows.scale
@@ -259,14 +264,21 @@ struct PixelIo final : FragmentIo {
                     enc.v2(isa::Select, oy, isa::v(oy), gx);
                 }
             }
-            for (uint32_t k = 0; k < 2; ++k) {
-                const uint32_t c = bary_base + (np ? 4u : 0u) + k;
+            // Offset the affine pull-model coordinates before the perspective
+            // divide. Differencing I and J after division loses precision when W varies.
+            for (uint32_t k = 0; k < (np ? 2u : 3u); ++k) {
+                const uint32_t c = bary_base + (k == 2 ? 8u : (np ? 4u : 0u) + k);
                 enc.quad_diff(gx, c, tmp, false);
                 enc.quad_diff(gy, c, tmp, true);
                 enc.v2(isa::Mul, tmp, isa::v(gx), ox);
                 enc.v2(isa::Add, bi + k, isa::v(c), tmp);
                 enc.v2(isa::Mul, tmp, isa::v(gy), oy);
                 enc.v2(isa::Add, bi + k, isa::v(bi + k), tmp);
+            }
+            if (!np) {
+                enc.v1(isa::Rcp, tmp, isa::v(bi + 2));
+                enc.v2(isa::Mul, bi, isa::v(tmp), bi);
+                enc.v2(isa::Mul, bi + 1, isa::v(tmp), bi + 1);
             }
             ij = bi;
         }
