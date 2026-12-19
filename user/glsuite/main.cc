@@ -210,6 +210,24 @@ bool check_present() {
     glClear(GL_COLOR_BUFFER_BIT);
     ok = visible("front clear", 255) && ok;
     glDrawBuffer(GL_BACK);
+    // Change swap interval with work pending. The last submitted image
+    // must remain both GL_FRONT and scanout while the next back is drawn.
+    for (int i = 0; i < 3; ++i) {
+        glClearColor(i == 0 ? 1.0f : 0.0f, i == 1 ? 1.0f : 0.0f, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glSwapBuffers(i == 1);
+    }
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ok = visible("back clear after vsync change", 0) && ok;
+    unsigned char front[4]{255, 255, 255, 255};
+    glReadBuffer(GL_FRONT);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, front);
+    glReadBuffer(GL_BACK);
+    if (glGetError() != GL_NO_ERROR || front[0] || front[1] || front[2]) {
+        printf("[glsuite] wrong GL_FRONT after vsync change\n");
+        ok = false;
+    }
     if (glHasDepthBuffer()) {
         // Render several frames without finishing. A stale depth clear
         // changes which colour wins at z = 0.5. Five swaps per check

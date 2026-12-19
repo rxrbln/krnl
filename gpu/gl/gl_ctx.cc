@@ -1335,7 +1335,10 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
 
     // Allocate the optional third colour buffer last so a tight VRAM budget
     // never trades the depth buffer for queued presentation.
-    if (g.double_buf && g.covers && !g.front_present && (g.caps & abi::kDrmCapBufferedFlip)) {
+    // Another client may hold the fixed framebuffer. Private linear
+    // scanout buffers can still flip, and glFlush still presents GL_FRONT.
+    // The low-memory retry above drops the scanout hint.
+    if (g.double_buf && framebuffer && (gc.x & abi::kTexUseScanout) && (g.caps & abi::kDrmCapBufferedFlip)) {
         abi::DrmResp spare{};
         if (drm_call(gc, &spare)) g.spare_bo = spare.handle;
     }
