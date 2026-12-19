@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "../../common/fdt_cpus.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
 #include "hal/fdt.h"
@@ -25,6 +26,15 @@ struct Uart { // 16550 compatible
     }
 };
 
+// Require the ratified V extension. A legacy ISA string alone can also
+// describe pre-1.0 vector implementations with incompatible encodings.
+inline bool has_vector(const uint8_t* list, uint32_t len) {
+    if (!list || !len || list[len - 1]) return false;
+    for (uint32_t i = 0; i + 1 < len; ++i)
+        if ((!i || !list[i - 1]) && list[i] == 'v' && !list[i + 1]) return true;
+    return false;
+}
+
 // The device tree replaces what it describes.
 struct Platform {
     uint64_t ram_base;
@@ -36,6 +46,7 @@ struct Platform {
     uint32_t plic_context; // of supervisor mode on the boot hart
     uintptr_t ecam_base;
     uint32_t ecam_buses; // 0 without PCI
+    bool vector = false;
 };
 
 struct Board {
@@ -62,6 +73,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
                    OnMemory&& on_memory) {
     using hal::fdt::detail::str_eq;
     using hal::fdt::detail::str_starts_with;
+    bool all_vector = true, boot_vector = false;
     uint64_t cpu = ~0ULL, ram_base = ~0ULL, ram_end = 0;
     const uint8_t* plic_pairs = nullptr;
     uint32_t plic_len = 0, hart_intc = 0;
@@ -71,6 +83,13 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
         if (n.depth == 3 && cpu == boot_hart && str_starts_with(n.path, "/cpus/cpu@") && n.prop("interrupt-controller"))
             hart_intc = n.phandle;
         if (!n.is_okay()) return;
+        if (hal::fdt::is_cpu_node(n)) {
+            uint32_t len = 0;
+            const auto* list = n.prop("riscv,isa-extensions", &len);
+            const bool v = has_vector(list, len);
+            all_vector &= v;
+            if (n.get_reg(0, addr, size) && addr == boot_hart) boot_vector = v;
+        }
         if (n.depth == 1 && str_eq(n.name, "cpus")) {
             hw.timer_hz = n.prop_u32("timebase-frequency", static_cast<uint32_t>(hw.timer_hz));
         } else if ((n.device_type && str_eq(n.device_type, "memory")) || (n.depth == 1 && str_starts_with(n.name, "memory"))) {
@@ -98,6 +117,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
             board_node(n);
         }
     });
+    hw.vector = boot_vector && all_vector;
     if (ram_end != 0) hw.ram_base = ram_base, hw.ram_end = ram_end;
     // Without a description: a machine and a supervisor context for every hart.
     hw.plic_context = plic_context(plic_pairs, plic_len, hart_intc, static_cast<uint32_t>(2u * boot_hart + 1u));

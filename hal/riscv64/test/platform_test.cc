@@ -25,6 +25,11 @@ void expect(const char* what, uint64_t got, uint64_t want) {
 // visionfive2.dtb, virt.dtb (4 harts, 3 GiB) and virt.dtb with 40 reserved ranges
 int main(int argc, char** argv) {
     if (argc != 4) return 2;
+    const uint8_t extensions[] = {'i', 0, 'v', 0, 'z', 'v', 'b', 'b', 0};
+    expect("V among extensions", riscv::has_vector(extensions, sizeof(extensions)), 1);
+    expect("Zvbb alone", riscv::has_vector(extensions + 4, 5), 0);
+    expect("truncated extensions", riscv::has_vector(extensions, 3), 0);
+    expect("no extension list", riscv::has_vector(nullptr, 0), 0);
     std::vector<char> blobs[3];
     hal::fdt::FdtView trees[3];
     for (int i = 0; i < 3; ++i) {

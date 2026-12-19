@@ -30,6 +30,18 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 | `mips64` | SGI O2 IP32 (RM5200 / R10000, ARCS, GXemul) | `KSEG0` kernel, ASID-tagged `XUSEG` | `make ARCH=mips64 run` |
 | `sparc64` | UltraSPARC `sun4u` (OpenBIOS) | Software-managed TLB, sun4u MMU | `make ARCH=sparc64 run` |
 
+On RV64, krnl preserves all 32 vector registers and the vector control state
+across scheduling, fork and signal delivery. Every enabled hart must list
+`v` in `riscv,isa-extensions`. The boot hart selects VLEN (128 to 1024 bits).
+Secondary harts with a different VLEN stay offline. Each RV64 task reserves
+two 4 KiB vector register images, including the signal snapshot.
+
+To exercise vector switching, build an interactive disk with
+`make ARCH=riscv64 INTERACTIVE=1 EXT2_TOOLS=rvvtest build/riscv64/disk.img`
+and run `rvvtest` in the guest with QEMU CPU options such as
+`-cpu rv64,v=true,vlen=256`. Use one hart to force sharing and multiple
+harts to exercise SMP scheduling.
+
 ## Subsystems
 
 - **Graphics, 3D & Compositing:** User-space `gpu-srv` with drivers for AMD (RDNA 2/3, GCN), Intel (Gen6, DG1/Xe), NVIDIA (Tesla, Fermi), VirGL, and software rasterization; native OpenGL and Vulkan stacks with an in-tree shader compiler; cross-process capability-backed shared GEM BOs; and the `wm-srv` compositing window manager with fullscreen direct scanout.

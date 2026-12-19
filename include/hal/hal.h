@@ -54,6 +54,15 @@ struct BootModule {
 struct alignas(16) TaskContext {
     uint8_t storage[320];
     alignas(16) uint8_t fpu[544];
+#if defined(__riscv) && __riscv_xlen == 64
+    // Inline so fork and signal snapshots own independent register files.
+    struct VectorState {
+        static constexpr size_t kMaxBytes = 128; // VLEN up to 1024 bits
+        alignas(16) uint8_t regs[32 * kMaxBytes];
+        Word vl, vtype, vstart, vcsr;
+        bool valid;
+    } vector;
+#endif
     uint8_t fpu_valid;
     bool step; // set with ctx_set_step
     Word tls;  // thread pointer, on the architectures that do not keep it in storage
