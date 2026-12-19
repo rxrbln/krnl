@@ -938,6 +938,7 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
         out.derivatives |= i.op == Op::kDdx || i.op == Op::kDdy || i.op == Op::kTex || i.op == Op::kTxb ||
                            i.op == Op::kTxp || i.op == Op::kLodq || i.op == Op::kInterpS || i.op == Op::kInterpO;
     }
+    out.needs_mip_table = tex;
     const uint32_t fbase = (has_ms_in || has_interp) ? 20u : FirstTemp;
     const uint32_t ops_base = fbase + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4;
     const uint32_t bary = has_interp ? ops_base + FragmentIo::kTexRegs : 0;

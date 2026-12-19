@@ -41,6 +41,7 @@ struct Program : ShaderBase {
     const S::Module* ir = nullptr;
     gpu::Vec<PsVariant*> ps;
     gpu::Vec<VsVariant*> vs;
+    gpu::Vec<uint32_t> scratch_key; // reuse on hits, transfer to the variant on a miss
     Program() { graphics = true; }
     ~Program() {
         for (auto* v : ps) gpu::destroy(v);
@@ -112,7 +113,8 @@ bool vertex_key(const P::State& st, const PixelShader& ps, gpu::Vec<uint32_t>& k
 
 const VsVariant* vertex_variant(Device& d, Program& p, const P::State& st, const PixelShader& ps,
                                 const S::LinearImages& imgs, const char*& why) {
-    gpu::Vec<uint32_t> key;
+    auto& key = p.scratch_key;
+    key.clear();
     if (!vertex_key(st, ps, key)) {
         why = "out of memory";
         return nullptr;
@@ -840,7 +842,8 @@ bool inputs(Frame& f, const P::State& st, const P::Draw& draw, int64_t base, uin
 }
 
 // T# and S# of every sampler unit for a stage, kImageStride bytes apart.
-bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, uint64_t& table) {
+bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, uint64_t& table,
+            bool needs_mip_table = true) {
     table = 0;
     if (stage == 0 && ir.samplers.empty()) return true;
     uint32_t units = 1;
@@ -861,7 +864,7 @@ bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, u
         for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(dst + 4 * i, v.words[i]);
         for (uint32_t i = 0; i < 4; ++i) abi::wr_le32(dst + 32 + 4 * i, samp[i]);
         const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
-        if (b.tex.samples <= 1 && last > b.tex.base_level) {
+        if (needs_mip_table && b.tex.samples <= 1 && last > b.tex.base_level) {
             const uint32_t count = last - b.tex.base_level + 1u;
             uint64_t mip_mc = 0;
             uint8_t* mt = f.alloc(32u + 32u * count, mip_mc, 64);
@@ -1171,7 +1174,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         uint64_t v_mc = 0, ps_cb = 0, ps_sb = 0, img = 0;
         uint8_t* vp = f.alloc(vbytes, v_mc, 256);
         if (!vp || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
-            !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) || !images(f, st, 1, *st.fs_ir, img)) {
+            !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) || !images(f, st, 1, *st.fs_ir, img, ps->ps.fs.needs_mip_table)) {
             self->pipe_reason = "draw memory";
             return false;
         }
@@ -1454,7 +1457,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             (ge->has_tess && (!constants(f, st, P::kStageTcs, *st.tcs_ir, hs_cb) ||
                               !constants(f, st, P::kStageTes, *st.tes_ir, tes_cb))) ||
             !constants(f, st, P::kStageGs, *st.gs_ir, gs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
-            !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) || !images(f, st, 1, *st.fs_ir, img)) {
+            !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) || !images(f, st, 1, *st.fs_ir, img, ps->ps.fs.needs_mip_table)) {
             self->pipe_reason = "draw memory";
             return false;
         }
@@ -1529,7 +1532,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             !constants(f, st, P::kStageTes, *st.tes_ir, tes_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
             !storage_bufs(f, st, P::kStageTes, *st.tes_ir, S::LinearImages{}, tes_sb) ||
             !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) ||
-            !images(f, st, P::kStageTes, *st.tes_ir, tes_img) || !images(f, st, 1, *st.fs_ir, img)) {
+            !images(f, st, P::kStageTes, *st.tes_ir, tes_img) || !images(f, st, 1, *st.fs_ir, img, ps->ps.fs.needs_mip_table)) {
             self->pipe_reason = "draw memory";
             return false;
         }
@@ -1575,7 +1578,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (!indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
             !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
             !storage_bufs(f, st, 0, *st.vs_ir, vs->imgs, vs_sb) || !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) ||
-            !images(f, st, 0, *st.vs_ir, vs_img) || !images(f, st, 1, *st.fs_ir, img)) {
+            !images(f, st, 0, *st.vs_ir, vs_img) || !images(f, st, 1, *st.fs_ir, img, ps->ps.fs.needs_mip_table)) {
             self->pipe_reason = "draw memory";
             return false;
         }
@@ -2752,13 +2755,7 @@ void attach_pipe3d(Device& d) {
                 if (bytes && bytes <= 65536) {
                     if (auto* stage = frame.alloc(bytes, src, 16)) {
                         __builtin_memcpy(stage, data, bytes);
-                        const uint64_t mc = vram_mc(dev, dst);
-                        const uint32_t cmd[] = {pm4_type3(kPm4DmaData, 6), 1u << 31,
-                            static_cast<uint32_t>(src), static_cast<uint32_t>(src >> 32),
-                            static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), bytes};
-                        if (!gfx_ring_submit_async(dev, dev.gfx, cmd, 7, false)) return false;
-                        ++dev.gfx.queued_writes;
-                        return true;
+                        return gfx_ring_upload(dev, dev.gfx, dst, src, bytes);
                     }
                 }
                 ++dev.gfx.upload_waits;

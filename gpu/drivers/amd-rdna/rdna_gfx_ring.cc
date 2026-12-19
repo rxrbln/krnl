@@ -446,7 +446,7 @@ static bool wait_space(Device& d, GfxRing& r, uint64_t required) {
 }
 
 static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
-                   const DrawBatch* batch, const uint8_t* data, uint64_t off) {
+                   const DrawBatch* batch, const uint8_t* data, uint64_t off, uint32_t staged_bytes = 0) {
     if (!r.ready || (!pm4 && !data) || !count || count > kGfxMaxDwords) return false;
     // Keep the unpublished tail in the ring. Reserve the final RELEASE_MEM,
     // including the extra alignment unit needed for a one-word NOP.
@@ -505,16 +505,28 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
         r.pending_end = s.pos;
         ++r.batched_draws;
     } else {
-        if (!data) r.untracked_end = s.pos;
+        if (!data && !staged_bytes) r.untracked_end = s.pos;
         emit_fence_async(d, r, s);
     }
     if (data) r.track(off, 4 * (count - 4));
+    if (staged_bytes) r.track(off, staged_bytes);
     return true;
 }
 
 bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
                            const DrawBatch* batch) {
     return submit(d, r, pm4, count, clear_state, batch, nullptr, 0);
+}
+
+bool gfx_ring_upload(Device& d, GfxRing& r, uint64_t dst, uint64_t src_mc, uint32_t bytes) {
+    if (!bytes || bytes > 65536 || dst > d.base.vram_bytes || bytes > d.base.vram_bytes - dst) return false;
+    const uint64_t mc = d.mc + (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram) + dst;
+    const uint32_t cmd[] = {pm4_type3(kPm4DmaData, 6), 1u << 31,
+                            static_cast<uint32_t>(src_mc), static_cast<uint32_t>(src_mc >> 32),
+                            static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), bytes};
+    if (!submit(d, r, cmd, 7, false, nullptr, nullptr, dst, bytes)) return false;
+    ++r.queued_writes;
+    return true;
 }
 
 bool gfx_ring_write(Device& d, GfxRing& r, uint64_t off, const void* src, uint32_t bytes) {

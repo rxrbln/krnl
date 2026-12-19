@@ -248,7 +248,7 @@ void test(const Gen& g) {
         assert(r.overlaps(99, 2) && r.overlaps(179, 1));
         assert(gfx_ring_submit_async(d, r, commands + 4, 2, true, &batch));
         assert(r.pending_end && r.wptr == consumed);
-        for (unsigned i = 0; i < 128; ++i) r.track(256 + 2 * i, 1);
+        for (unsigned i = 0; i < sizeof r.busy / sizeof r.busy[0]; ++i) r.track(256 + 2 * i, 1);
         assert(r.overlaps(0, 1)); // Table full, wait even for unrelated writes.
         assert(gfx_ring_wait_idle(d, r) && r.wptr == consumed);
         assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 2);
@@ -269,6 +269,23 @@ void test(const Gen& g) {
         commands[4] = 0x04030201;
         commands[5] = 0x08070605;
         assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4088, 8));
+        writing = false;
+        // An odd-sized DMA copy touches only the destination. Its source
+        // comes from the driver's fenced frame arena.
+        writing = true;
+        count = 7;
+        commands[0] = 0xc0055000;
+        commands[1] = 1u << 31;
+        commands[2] = 8192;
+        commands[3] = 0x1234;
+        commands[4] = 1024 + 4093;
+        commands[5] = 0x1234;
+        commands[6] = 3;
+        assert(!gfx_ring_upload(d, r, 4094, d.mc + 8192, 3));
+        assert(!gfx_ring_upload(d, r, 0, d.mc + 8192, 0));
+        assert(gfx_ring_upload(d, r, 4093, d.mc + 8192, 3));
+        assert(!r.overlaps(0, 4093) && r.overlaps(4095, 1));
+        assert(gfx_ring_wait_idle(d, r) && !r.overlaps(4093, 3));
         writing = false;
         pressure(d, r);
     }

@@ -18,7 +18,7 @@ struct GfxRing {
     // VRAM byte ranges referenced by outstanding work, including the
     // unpublished tail. Untracked packets or a full table conservatively overlap every upload.
     struct Range { uint64_t begin, end, last; };
-    Range busy[128];
+    Range busy[384];
     uint32_t busy_count = 0, uploads = 0, upload_waits = 0, queued_writes = 0, ring_drains = 0;
     uint32_t space_waits = 0;
     uint64_t space_wait_us = 0;
@@ -47,6 +47,8 @@ bool gfx_ring_submit(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t c
 // All other submissions publish immediately, including any pending draws.
 bool gfx_ring_submit_async(Device& dev, GfxRing& ring, const uint32_t* pm4, uint32_t count, bool clear_state = true,
                            const DrawBatch* batch = nullptr);
+// A staged DMA upload reads from the driver's fenced, private arena.
+bool gfx_ring_upload(Device& dev, GfxRing& ring, uint64_t dst, uint64_t src_mc, uint32_t bytes);
 // Consecutive WRITE_DATA packets may share the following draw's release.
 // An explicit flush or a wait still publishes pending writes on their own.
 bool gfx_ring_write(Device& dev, GfxRing& ring, uint64_t off, const void* data, uint32_t bytes);

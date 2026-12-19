@@ -107,11 +107,13 @@ int main() {
     assert(compile_pixel(Isa::kGfx103, simple, {}, standard));
     assert(compile_pixel(Isa::kGfx103, simple, single, fast));
     assert(fast.fs.derivatives && fast.fs.num_vgprs == 32 && standard.fs.num_vgprs == 64);
+    assert(standard.fs.needs_mip_table && !fast.fs.needs_mip_table);
     assert(fast.fs.code.size() < standard.fs.code.size());
     print("single", Isa::kGfx103, fast);
     simple.code[0].offset[0] = 1;
     assert(compile_pixel(Isa::kGfx103, simple, single, fast) && fast.fs.num_vgprs == 64);
 
+    assert(fast.fs.needs_mip_table);
     const Module g = general(), t = textured(), e = empty();
     for (Isa target : {Isa::kGfx103, Isa::kGfx11}) {
         PixelShader ps;
