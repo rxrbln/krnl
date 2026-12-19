@@ -4,6 +4,20 @@
 
 #include "wifi/crypto.h"
 
+#if !__STDC_HOSTED__ && (defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64))
+#include "abi/vdso.h"
+#endif
+#if defined(__x86_64__)
+#include <cpuid.h>
+#include <wmmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#if __STDC_HOSTED__ && defined(__linux__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+#endif
+
 namespace net::wifi {
 namespace {
 
@@ -175,14 +189,118 @@ inline uint8_t gf_mul(uint8_t a, uint8_t b) {
     return p;
 }
 
-inline void aes_add_round_key(uint8_t s[16], const uint32_t rk[4]) {
-    for (int c = 0; c < 4; ++c) {
-        s[c * 4 + 0] ^= static_cast<uint8_t>(rk[c] >> 24);
-        s[c * 4 + 1] ^= static_cast<uint8_t>(rk[c] >> 16);
-        s[c * 4 + 2] ^= static_cast<uint8_t>(rk[c] >> 8);
-        s[c * 4 + 3] ^= static_cast<uint8_t>(rk[c]);
+inline void aes_add_round_key(uint8_t s[16], const uint8_t rk[16]) {
+    for (int i = 0; i < 16; ++i) s[i] ^= rk[i];
+}
+
+#if defined(__x86_64__) || defined(__aarch64__)
+bool has_aes() {
+#if !__STDC_HOSTED__
+    return (abi::vdso_cpu_features() & abi::kCpuAes) != 0;
+#elif defined(__x86_64__)
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    return (c & bit_AES) != 0;
+#elif defined(__linux__)
+    return (getauxval(AT_HWCAP) & HWCAP_AES) != 0;
+#else
+    return false;
+#endif
+}
+#endif
+
+#if defined(__x86_64__)
+__attribute__((target("aes")))
+void prepare_decrypt_keys(Aes128Ctx* ctx) {
+    for (int r = 1; r < 10; ++r) {
+        auto* key = reinterpret_cast<__m128i_u*>(ctx->dk[r]);
+        _mm_storeu_si128(key, _mm_aesimc_si128(_mm_loadu_si128(key)));
     }
 }
+
+template<bool Decrypt>
+__attribute__((target("aes")))
+void aes_block_hw(const uint8_t keys[11][16], const uint8_t* in, uint8_t* out) {
+    auto load = [](const uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(p)); };
+    auto block = _mm_xor_si128(load(in), load(keys[0]));
+    for (int r = 1; r < 10; ++r) {
+        const auto key = load(keys[r]);
+        block = Decrypt ? _mm_aesdec_si128(block, key) : _mm_aesenc_si128(block, key);
+    }
+    const auto last = load(keys[10]);
+    block = Decrypt ? _mm_aesdeclast_si128(block, last) : _mm_aesenclast_si128(block, last);
+    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out), block);
+}
+#elif defined(__aarch64__)
+__attribute__((target("+crypto")))
+void prepare_decrypt_keys(Aes128Ctx* ctx) {
+    for (int r = 1; r < 10; ++r)
+        vst1q_u8(ctx->dk[r], vaesimcq_u8(vld1q_u8(ctx->dk[r])));
+}
+
+template<bool Decrypt>
+__attribute__((target("+crypto")))
+void aes_block_hw(const uint8_t keys[11][16], const uint8_t* in, uint8_t* out) {
+    // AESE/AESD apply the key before the round, leaving the final XOR separate.
+    auto block = vld1q_u8(in);
+    for (int r = 0; r < 9; ++r) {
+        const auto key = vld1q_u8(keys[r]);
+        block = Decrypt ? vaesimcq_u8(vaesdq_u8(block, key)) : vaesmcq_u8(vaeseq_u8(block, key));
+    }
+    const auto last = vld1q_u8(keys[9]);
+    block = Decrypt ? vaesdq_u8(block, last) : vaeseq_u8(block, last);
+    vst1q_u8(out, veorq_u8(block, vld1q_u8(keys[10])));
+}
+#elif !__STDC_HOSTED__ && defined(__riscv) && __riscv_xlen == 64
+inline uint64_t load_half(const uint8_t* p) {
+    uint64_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__attribute__((target("arch=+zknd")))
+void prepare_decrypt_keys(Aes128Ctx* ctx) {
+    for (int r = 1; r < 10; ++r) {
+        for (int i = 0; i < 16; i += 8) {
+            auto* half = static_cast<uint8_t*>(__builtin_assume_aligned(ctx->dk[r] + i, 8));
+            const uint64_t key = __builtin_riscv_aes64im(load_half(half));
+            __builtin_memcpy(half, &key, sizeof(key));
+        }
+    }
+}
+
+template<bool Decrypt>
+__attribute__((target("arch=+zkne,+zknd")))
+void aes_block_hw(const uint8_t round_keys[11][16], const uint8_t* in, uint8_t* out) {
+    // Only the schedules in Aes128Ctx are aligned. CCMP buffers may start at any byte.
+    auto* keys = static_cast<const uint8_t (*)[16]>(__builtin_assume_aligned(round_keys, 8));
+    uint64_t lo = load_half(in) ^ load_half(keys[0]);
+    uint64_t hi = load_half(in + 8) ^ load_half(keys[0] + 8);
+    // The same instruction with reversed operands computes the upper half.
+    for (int r = 1; r < 10; ++r) {
+        uint64_t l, h;
+        if constexpr (Decrypt) {
+            l = __builtin_riscv_aes64dsm(lo, hi);
+            h = __builtin_riscv_aes64dsm(hi, lo);
+        } else {
+            l = __builtin_riscv_aes64esm(lo, hi);
+            h = __builtin_riscv_aes64esm(hi, lo);
+        }
+        lo = l ^ load_half(keys[r]);
+        hi = h ^ load_half(keys[r] + 8);
+    }
+    uint64_t l, h;
+    if constexpr (Decrypt) {
+        l = __builtin_riscv_aes64ds(lo, hi) ^ load_half(keys[10]);
+        h = __builtin_riscv_aes64ds(hi, lo) ^ load_half(keys[10] + 8);
+    } else {
+        l = __builtin_riscv_aes64es(lo, hi) ^ load_half(keys[10]);
+        h = __builtin_riscv_aes64es(hi, lo) ^ load_half(keys[10] + 8);
+    }
+    __builtin_memcpy(out, &l, 8);
+    __builtin_memcpy(out + 8, &h, 8);
+}
+#endif
 
 // --- TKIP S-box (IEEE 802.11i Table 12-5) ---
 constexpr uint16_t kTkipSbox[2][256] = {
@@ -537,30 +655,43 @@ void wpa_derive_ptk(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t sp
 // --- AES-128 ---
 
 void aes128_init(Aes128Ctx* ctx, const uint8_t key[16]) {
-    for (int i = 0; i < 4; ++i) ctx->ek[i] = rd_be32(key + i * 4);
-    for (int i = 4; i < 44; ++i) {
-        uint32_t t = ctx->ek[i - 1];
-        if ((i & 3) == 0) {
-            t = (static_cast<uint32_t>(kAesSbox[(t >> 16) & 0xFFu]) << 24) |
-                (static_cast<uint32_t>(kAesSbox[(t >> 8)  & 0xFFu]) << 16) |
-                (static_cast<uint32_t>(kAesSbox[t         & 0xFFu]) << 8)  |
-                static_cast<uint32_t>(kAesSbox[(t >> 24) & 0xFFu]);
-            t ^= static_cast<uint32_t>(kAesRcon[i / 4 - 1]) << 24;
-        }
-        ctx->ek[i] = ctx->ek[i - 4] ^ t;
-    }
-    // Reverse round keys for decryption
-    for (int r = 0; r <= 10; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            ctx->dk[r * 4 + c] = ctx->ek[(10 - r) * 4 + c];
+    __builtin_memcpy(ctx->ek[0], key, 16);
+    for (int r = 1; r <= 10; ++r) {
+        const auto* prev = ctx->ek[r - 1];
+        auto* next = ctx->ek[r];
+        uint32_t t = (static_cast<uint32_t>(kAesSbox[prev[13]]) << 24) |
+                     (static_cast<uint32_t>(kAesSbox[prev[14]]) << 16) |
+                     (static_cast<uint32_t>(kAesSbox[prev[15]]) << 8) |
+                     static_cast<uint32_t>(kAesSbox[prev[12]]);
+        t ^= static_cast<uint32_t>(kAesRcon[r - 1]) << 24;
+        for (int i = 0; i < 16; i += 4) {
+            t ^= rd_be32(prev + i);
+            wr_be32(next + i, t);
         }
     }
+    for (int r = 0; r <= 10; ++r)
+        __builtin_memcpy(ctx->dk[r], ctx->ek[10 - r], 16);
+#if defined(__x86_64__) || defined(__aarch64__)
+    ctx->hardware = ctx->hardware_decrypt = has_aes();
+#elif !__STDC_HOSTED__ && defined(__riscv) && __riscv_xlen == 64
+    const uint32_t features = abi::vdso_cpu_features();
+    ctx->hardware = (features & abi::kCpuAes) != 0;
+    ctx->hardware_decrypt = (features & abi::kCpuAesDecrypt) != 0;
+#else
+    ctx->hardware = ctx->hardware_decrypt = false;
+#endif
+#if defined(__x86_64__) || defined(__aarch64__) || (!__STDC_HOSTED__ && defined(__riscv) && __riscv_xlen == 64)
+    if (ctx->hardware_decrypt) prepare_decrypt_keys(ctx);
+#endif
 }
 
 void aes128_encrypt_block(const Aes128Ctx* ctx, const uint8_t in[16], uint8_t out[16]) {
+#if defined(__x86_64__) || defined(__aarch64__) || (!__STDC_HOSTED__ && defined(__riscv) && __riscv_xlen == 64)
+    if (ctx->hardware) return aes_block_hw<false>(ctx->ek, in, out);
+#endif
     uint8_t s[16];
     __builtin_memcpy(s, in, 16);
-    aes_add_round_key(s, ctx->ek);
+    aes_add_round_key(s, ctx->ek[0]);
     for (int r = 1; r <= 10; ++r) {
         for (int i = 0; i < 16; ++i) s[i] = kAesSbox[s[i]];
         // ShiftRows (column-major: index = col*4 + row)
@@ -578,22 +709,25 @@ void aes128_encrypt_block(const Aes128Ctx* ctx, const uint8_t in[16], uint8_t ou
                 col[3] ^= xr ^ xtime(a3 ^ a0);
             }
         }
-        aes_add_round_key(s, ctx->ek + r * 4);
+        aes_add_round_key(s, ctx->ek[r]);
     }
     __builtin_memcpy(out, s, 16);
 }
 
 void aes128_decrypt_block(const Aes128Ctx* ctx, const uint8_t in[16], uint8_t out[16]) {
+#if defined(__x86_64__) || defined(__aarch64__) || (!__STDC_HOSTED__ && defined(__riscv) && __riscv_xlen == 64)
+    if (ctx->hardware_decrypt) return aes_block_hw<true>(ctx->dk, in, out);
+#endif
     uint8_t s[16];
     __builtin_memcpy(s, in, 16);
-    aes_add_round_key(s, ctx->dk);
+    aes_add_round_key(s, ctx->dk[0]);
     for (int r = 1; r <= 10; ++r) {
         // InvShiftRows
         uint8_t t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
         t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
         t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
         for (int i = 0; i < 16; ++i) s[i] = kAesInvSbox[s[i]];
-        aes_add_round_key(s, ctx->dk + r * 4);
+        aes_add_round_key(s, ctx->dk[r]);
         if (r < 10) {
             for (int c = 0; c < 4; ++c) {
                 uint8_t* col = s + c * 4;

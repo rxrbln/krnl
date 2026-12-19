@@ -51,9 +51,11 @@ void wpa_derive_ptk(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t sp
                     uint8_t* ptk_out, size_t ptk_len);
 
 // --- AES-128 ---
-struct Aes128Ctx {
-    uint32_t ek[44]; // encryption round keys
-    uint32_t dk[44]; // decryption round keys
+struct alignas(8) Aes128Ctx {
+    uint8_t ek[11][16]; // Round keys in AES byte order
+    uint8_t dk[11][16]; // Reversed, with inverse MixColumns for hardware rounds 1..9
+    bool hardware;
+    bool hardware_decrypt; // Zknd and Zkne are independently optional on RV64
 };
 
 void aes128_init(Aes128Ctx* ctx, const uint8_t key[16]);

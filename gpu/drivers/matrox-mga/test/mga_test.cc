@@ -7,6 +7,10 @@
 #include "gpu-srv/test/fixed_test.cc"
 #undef main
 #include "drivers/matrox-mga/driver.cc"
+#include "drivers/matrox-mga/mga_display.cc"
+#include "drivers/matrox-mga/mga_2d.cc"
+#include "drivers/matrox-mga/mga_3d.cc"
+namespace fb { using namespace mga; }
 #include "drivers/matrox-mga/test/emu.h"
 #include <set>
 

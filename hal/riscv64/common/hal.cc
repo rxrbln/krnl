@@ -601,6 +601,58 @@ void fpu_restore(const uint8_t* p) {
         : "memory");
 }
 
+using VectorState = hal::TaskContext::VectorState;
+constexpr uintptr_t kVsInitial = 1UL << 9;
+constexpr uintptr_t kVsMask = 3UL << 9;
+size_t g_vlenb;
+
+size_t vector_width() {
+    size_t bytes;
+    asm volatile("csrs sstatus, %1\n"
+                 "csrr %0, 0xc22\n" // vlenb
+                 "csrc sstatus, %1"
+                 : "=&r"(bytes) : "r"(kVsMask) : "memory");
+    return bytes;
+}
+
+// Whole-register transfers ignore vl and vtype (including vill), but honor
+// vstart. Save it first, clear it for the transfers and restore it last.
+void vector_save(VectorState& v) {
+    auto* p = v.regs;
+    asm volatile(
+        ".option push\n.option arch, +v\n"
+        "csrs sstatus, %[vs]\n"
+        "csrrw %[start], vstart, zero\n"
+        "csrr %[vl], vl\ncsrr %[type], vtype\ncsrr %[csr], vcsr\n"
+        "vs8r.v v0, (%[p])\nadd %[p], %[p], %[step]\n"
+        "vs8r.v v8, (%[p])\nadd %[p], %[p], %[step]\n"
+        "vs8r.v v16, (%[p])\nadd %[p], %[p], %[step]\n"
+        "vs8r.v v24, (%[p])\n"
+        "csrw vstart, %[start]\n.option pop"
+        : [p] "+&r"(p), [start] "=&r"(v.vstart), [vl] "=&r"(v.vl),
+          [type] "=&r"(v.vtype), [csr] "=&r"(v.vcsr)
+        : [vs] "r"(kVsMask), [step] "r"(8 * g_vlenb) : "memory");
+    v.valid = true;
+}
+
+void vector_restore(const VectorState& v) {
+    static const VectorState zero{};
+    const auto& state = v.valid ? v : zero;
+    const auto* p = state.regs;
+    asm volatile(
+        ".option push\n.option arch, +v\n"
+        "csrs sstatus, %[vs]\ncsrw vstart, zero\n"
+        "vl8re8.v v0, (%[p])\nadd %[p], %[p], %[step]\n"
+        "vl8re8.v v8, (%[p])\nadd %[p], %[p], %[step]\n"
+        "vl8re8.v v16, (%[p])\nadd %[p], %[p], %[step]\n"
+        "vl8re8.v v24, (%[p])\n"
+        "vsetvl zero, %[vl], %[type]\n"
+        "csrw vcsr, %[csr]\ncsrw vstart, %[start]\n.option pop"
+        : [p] "+&r"(p)
+        : [vs] "r"(kVsMask), [step] "r"(8 * g_vlenb), [start] "r"(state.vstart),
+          [vl] "r"(state.vl), [type] "r"(state.vtype), [csr] "r"(state.vcsr) : "memory");
+}
+
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
     // ASID 0 belongs to the kernel; without ASIDs every switch flushes.
@@ -612,10 +664,16 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
+    ctx->vector.valid = false;
     f->sepc = entry;
     f->sp = user_sp;
     f->a0 = arg0;
     f->sstatus = (1ULL << 5) | (1ULL << 13); // SPIE=1, SPP=0, FS=Initial (FPU enabled)
+    if (g_vlenb) {
+        f->sstatus |= kVsInitial;
+        // A signal handler can start in place without a scheduler switch.
+        if (this_cpu().ctx == ctx) vector_restore(ctx->vector);
+    }
 }
 
 // Saved user registers in report order for kernel fault logs.
@@ -675,11 +733,17 @@ void ctx_store(hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
     fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
+    auto* frame = reinterpret_cast<TrapFrame*>(ctx->storage);
+    if (g_vlenb && (frame->sstatus & kVsMask) == kVsMask) {
+        vector_save(ctx->vector);
+        frame->sstatus &= ~kVsInitial; // Dirty -> Clean
+    }
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
     fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+    if (g_vlenb) vector_restore(ctx->vector);
 }
 
 void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) { reinterpret_cast<TrapFrame*>(ctx->storage)->tp = tls; }
@@ -856,6 +920,9 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     asm volatile("csrw sscratch, zero");
     asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
 
+    // Different VLENs cannot share a register image. Never schedule this hart.
+    if (g_vlenb && vector_width() != g_vlenb) halt();
+
     // The secondary waits for the boot hart's ping before its first task.
     asm volatile("csrs sie, %0" : : "r"(kSieSsie) : "memory");
     asm volatile("csrw scounteren, %0" : : "r"(2UL));
@@ -873,6 +940,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
 
     asm volatile("csrw sscratch, zero");
     asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
+
+    if (g_hw.vector) {
+        const size_t width = vector_width();
+        if (width >= 16 && width <= VectorState::kMaxBytes) g_vlenb = width;
+    }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -934,6 +1006,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
+        .cpu_features = riscv::user_features(g_hw.cpu_features, g_vlenb),
         .console_kind = g_hw.uart.console_kind(),
         .console_io_port = 0,
         .console_irq = g_hw.uart.irq,
