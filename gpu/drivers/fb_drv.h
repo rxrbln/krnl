@@ -186,6 +186,11 @@ struct FbDev {
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Video memory is full: returns some of what vram_take handed out, false when nothing can go.
     bool (*hw_vram_reclaim)(FbDev* self) = nullptr;
+    // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range.
+    uint64_t high_start = 0, high_end = 0;
+    // Null source clears the range before first use.
+    bool (*high_write)(FbDev*, uint64_t off, const void* src, uint32_t bytes) = nullptr;
+    bool (*high_read)(FbDev*, uint64_t off, void* dst, uint32_t bytes) = nullptr;
     // Optional pair: zeroed system memory for BOs that video memory has no room for. The GPU reaches it at off, an offset
     // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
     bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;

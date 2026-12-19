@@ -364,6 +364,49 @@ void multisample(Client& c) {
     g_card.pipe_caps = caps;
 }
 
+// Three pages outside the CPU aperture, straddling the 32-bit offset limit.
+void high_vram(Client& c) {
+    set_mode(kPaddedCpu);
+    constexpr uint64_t limit = uint64_t{1} << 32;
+    static uint8_t pages[3 * 4096];
+    g_card.high_start = limit - 4096, g_card.high_end = limit + 8192;
+    g_card.high_write = [](fb::FbDev* d, uint64_t off, const void* src, uint32_t n) {
+        if (off < d->high_start || off >= d->high_end || n > d->high_end - off) return false;
+        auto* p = pages + (off - d->high_start);
+        src ? memcpy(p, src, n) : memset(p, 0, n);
+        return true;
+    };
+    g_card.high_read = [](fb::FbDev* d, uint64_t off, void* dst, uint32_t n) {
+        if (off < d->high_start || off >= d->high_end || n > d->high_end - off) return false;
+        return memcpy(dst, pages + (off - d->high_start), n), true;
+    };
+    auto make = [&] { return image(c, PipeFmt::kB8G8R8A8Unorm, 16, 16, 1, 1).bo; };
+    auto unmapped = [&](const abi::DrmResp& bo, uint64_t off) {
+        gpusrv::BoView v;
+        return bo.handle && !bo.vram_off && gpusrv::bo_view(&g_card, bo.handle, {mock::g_kernel.files[c.pid]}, v) &&
+               v.in_vram && v.high && !v.cpu && v.vram == off;
+    };
+    const auto a = make(), b = make(), low = make(), visible = make(), buf = buffer(c, 4096);
+    check(unmapped(a, limit) && unmapped(b, limit + 4096) && unmapped(low, limit - 4096), "GPU-only texture offsets");
+    check(check_bo(visible) && check_bo(buf), "full high heap falls back to visible memory");
+    const uint32_t h = b.handle;
+    check(c.call(c.stream({h, 0, 0, 2, 3, 1, 2, 11, 22}, GpuCmdOp::kTexWrite)) >= 0, "unmapped texture upload");
+    const auto copy = [&](uint32_t flags) {
+        return c.call(c.stream({flags, h, 0, 0, 2, 3, 1, 2, 1, buf.handle, 0, 8, 16})) >= 0;
+    };
+    auto* words = reinterpret_cast<uint32_t*>(vram() + buf.vram_off);
+    check(copy(abi::kPipeCopyToBuffer) && words[0] == 11 && words[2] == 22, "staged read with padded rows");
+    words[0] = 33, words[2] = 44;
+    check(copy(0) && c.call(read_pixels(c, h, 0, {2, 3, 1, 2})) >= 0 &&
+          abi::rd_le32(c.mem() + 4096) == 33 && abi::rd_le32(c.mem() + 4100) == 44, "staged write and pixel readback");
+    check(c.call(c.stream({h, 0, 0, 0, 0, 8, 8, visible.handle, 0, 0, 0, 0, 8, 8, 0}, GpuCmdOp::kPipeBlit)) < 0,
+          "software blit cannot address GPU-only memory");
+    c.close(h);
+    const auto reuse = make();
+    check(unmapped(reuse, limit + 4096) && !abi::rd_le32(pages + 8192 + 3 * 256 + 8), "released high page is reused and cleared");
+    c.close(a.handle), c.close(reuse.handle), c.close(low.handle), c.close(visible.handle), c.close(buf.handle);
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -405,7 +448,7 @@ int main() {
         if (padded(m))
             for (int i = 0; i < 60; ++i) pixels(c, rng, false);
     }
-    reads(c, rng), refusals(c), multisample(c);
+    reads(c, rng), refusals(c), multisample(c), high_vram(c);
     printf("copy_test: %d checks, %d failed, %d + %d copies by the driver\n", g_checks, g_failed, g_linear, g_rows);
     fflush(stdout);
     _Exit(g_failed != 0);

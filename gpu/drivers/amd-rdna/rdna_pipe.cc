@@ -58,7 +58,8 @@ struct Program : ShaderBase {
 
 struct Range {
     uintptr_t ptr = 0;
-    uint32_t size = 0, off = 0;
+    uint32_t size = 0;
+    uint64_t off = 0;
     bool writes = false;
     bool direct = false; // off is a validated byte offset in the VRAM aperture
     abi::PipeFmt fmt = abi::PipeFmt::kNone;
@@ -73,15 +74,21 @@ struct Layout {
     uint32_t img_table_off = 0, img_units = 0;
     const Device* device = nullptr;
 
-    bool add(uint32_t i, uint64_t ptr, uint64_t size, bool writes) {
+    bool add(uint32_t i, uint64_t ptr, uint64_t size, bool writes, bool gpu = false) {
         if (!size) return true;
         if (i >= kBuffers || !ptr || ptr > UINTPTR_MAX || size > UINTPTR_MAX - ptr || size > UINT32_MAX)
             return false;
         for (const Range& r : ranges)
             if (r.size && (writes || r.writes) && ptr < r.ptr + r.size && r.ptr < ptr + size) return false;
-        if (device && !(ptr & 3u) && device->resident(ptr, size)) {
+        // A GPU-only range must never fall through to the host memcpy path.
+        const uint64_t off = device ? ptr - reinterpret_cast<uintptr_t>(device->base.pixels) : 0;
+        const bool offsets = gpu && device && device->base.pipe_draw;
+        const bool high = offsets && device->high_range(off, size);
+        if (offsets && !high && !device->resident(ptr, size)) return false;
+        if (high && (ptr & 3u)) return false;
+        if (device && !(ptr & 3u) && (high || device->resident(ptr, size))) {
             ranges[i] = {static_cast<uintptr_t>(ptr), static_cast<uint32_t>(size),
-                         static_cast<uint32_t>(ptr - device->vram), writes, true};
+                         ptr - device->vram, writes, true};
             return true;
         }
         if (size > kArena - end) return false;
@@ -103,20 +110,20 @@ struct Layout {
         for (const auto& sb : ir.sbufs) {
             if (sb.binding >= P::kMaxStorageBufs) return false;
             const auto& m = st.sbuf[sb.binding];
-            if (!add(sb.binding, host(m.vram), m.size, sb.writes)) return false;
+            if (!add(sb.binding, host(m.vram), m.size, sb.writes, true)) return false;
         }
         for (const auto& im : ir.images) {
             const auto& v = prog.key.views[im.unit];
             const uint64_t ptr = host(st.img[im.unit].tex.mem.vram);
             if (v.offset > UINTPTR_MAX - ptr ||
-                !add(prog.key.slot[im.unit], ptr + v.offset, v.slice * v.d, im.writes)) return false;
+                !add(prog.key.slot[im.unit], ptr + v.offset, v.slice * v.d, im.writes, true)) return false;
             if (prog.typed) ranges[prog.key.slot[im.unit]].fmt = v.fmt;
         }
         for (const auto& cb : ir.cbufs) {
             if (cb.binding >= P::kMaxCbufs) return false;
             const auto& c = st.cb[2][cb.binding];
             const uint64_t ptr = c.cpu ? reinterpret_cast<uintptr_t>(c.cpu) : c.mem.size ? host(c.mem.vram) : 0;
-            if (!add(P::kMaxStorageBufs + cb.binding, ptr, c.bytes, false)) return false;
+            if (!add(P::kMaxStorageBufs + cb.binding, ptr, c.bytes, false, !c.cpu)) return false;
         }
         if (!ir.samplers.empty()) {
             if (!device) return false;
@@ -131,7 +138,8 @@ struct Layout {
                 const char* why = nullptr;
                 if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(device->isa, b, samp, why)) return false;
                 const uint64_t ptr = host(b.tex.mem.vram);
-                if (!device->resident(ptr, b.tex.mem.size)) return false;
+                if (!device->resident(ptr, b.tex.mem.size) &&
+                    !(device->base.pipe_draw && device->high_range(b.tex.mem.vram, b.tex.mem.size))) return false;
                 const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
                 if (b.tex.samples <= 1 && last > b.tex.base_level) {
                     if (last - b.tex.base_level > 15u) return false;
@@ -321,13 +329,13 @@ bool blit(FbDev* self, const Area& dst, const Area* src, uint32_t w, uint32_t h,
     Layout layout;
     auto area = [&](const Area& a, Range& r) {
         const uint64_t x = uint64_t{a.x} * bytes;
-        if (x + row > a.pitch || a.off >= self->vram_bytes || (a.pitch & 3u)) return false;
-        const uint64_t y = uint64_t{a.y} * a.pitch;
-        if (y >= self->vram_bytes) return false;
-        const uint64_t off = a.off + y + x, size = (h - 1ull) * a.pitch + row;
-        if ((off & 3u) || off + size > self->vram_bytes) return false;
+        if (x + row > a.pitch || (a.pitch & 3u)) return false;
+        const uint64_t skip = uint64_t{a.y} * a.pitch + x, size = (h - 1ull) * a.pitch + row;
+        if (size > UINT32_MAX || skip > UINT64_MAX - size || !d.gpu_range(a.off, skip + size)) return false;
+        const uint64_t off = a.off + skip;
+        if (off & 3u) return false;
         const auto origin = reinterpret_cast<uintptr_t>(self->pixels) - d.vram;
-        r = {0, static_cast<uint32_t>(size), static_cast<uint32_t>(origin + off), false, true};
+        r = {0, static_cast<uint32_t>(size), origin + off, false, true};
         return true;
     };
     Range& to = layout.ranges[0];

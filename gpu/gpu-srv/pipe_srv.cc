@@ -340,20 +340,26 @@ bool sw_fallback(const fb::FbDev* dev) {
 }
 
 // Surfaces of textures in a driver layout (pitch 0), depth in its depth/stencil layout and tiled colour are only for the driver.
-bool sw_linear(const pipe::Surface& s) { return !s.valid() || (s.pitch && !s.driver_zs && !s.tiling); }
-bool sw_targets_linear(const pipe::State& st) {
-    for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (!sw_linear(st.color[i])) return false;
-    return sw_linear(st.zs) && sw_linear(st.stencil);
+bool sw_visible(const fb::FbDev* dev, const pipe::Mem& m) {
+    return !hw_mode(dev) || (m.vram <= dev->vram_bytes && m.size <= dev->vram_bytes - m.vram);
 }
-bool sw_linear(const pipe::State& st) {
-    if (!sw_targets_linear(st)) return false;
+bool sw_linear(const fb::FbDev* dev, const pipe::Surface& s) {
+    return !s.valid() || (s.pitch && !s.driver_zs && !s.tiling && sw_visible(dev, s.mem));
+}
+bool sw_targets_linear(const fb::FbDev* dev, const pipe::State& st) {
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (!sw_linear(dev, st.color[i])) return false;
+    return sw_linear(dev, st.zs) && sw_linear(dev, st.stencil);
+}
+bool sw_linear(const fb::FbDev* dev, const pipe::State& st) {
+    if (!sw_targets_linear(dev, st)) return false;
     for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
         for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
-            if (const pipe::Texture& t = st.tex[s][u].tex; t.driver_layout || t.driver_zs || t.tiling) return false;
+            if (const pipe::Texture& t = st.tex[s][u].tex; t.driver_layout || t.driver_zs || t.tiling || !sw_visible(dev, t.mem))
+                return false;
     for (const auto& stage : st.gfx_img)
         for (const pipe::Image& im : stage)
-            if (im.tex.driver_layout) return false;
+            if (im.tex.driver_layout || !sw_visible(dev, im.tex.mem)) return false;
     return true;
 }
 
@@ -430,11 +436,12 @@ struct SwMem {
 // Memory range of a BO in the addressing the executing backend uses; buffers of fixed-function draws are for the CPU.
 // Tiled BOs have no such range.
 bool bo_mem(const fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t size, pipe::Mem& m, bool buffer = false) {
-    if (off > v.size || size > v.size - off || v.tiled()) return false;
+    if (off > v.size || size > v.size - off || v.tiled() || (buffer && !v.cpu)) return false;
     if (hw_mode(dev) && !(buffer && g_fixed)) {
         if (!v.in_vram) return false;
         m = {v.vram + off, size};
     } else {
+        if (!v.cpu) return false;
         m = {reinterpret_cast<uintptr_t>(v.cpu) + off, size};
     }
     return true;
@@ -615,7 +622,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
         if (!(cb_used >> b & 1u)) continue;
         if (cb.handle != kPipeNone) {
             BoView v;
-            if (!bo_view(dev, cb.handle, file, v) || !bo_mem(dev, v, cb.offset, cb.size, c.mem)) return abi::kErrInval;
+            if (!bo_view(dev, cb.handle, file, v) || v.high || !bo_mem(dev, v, cb.offset, cb.size, c.mem)) return abi::kErrInval;
             if (!hw_mode(dev)) c.cpu = v.cpu + cb.offset; // software reads constants directly
             c.bytes = cb.size;
         } else if (!pc.cb_data[s][b].empty()) {
@@ -683,7 +690,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
             const SbufBind& b = pc.gfx_sbuf[s][sb.binding];
             BoView v;
             if (b.handle == kPipeNone) continue; // reads return 0
-            if (!b.size || !bo_view(dev, b.handle, file, v) || !bo_mem(dev, v, b.offset, b.size, st.gfx_sbuf[s][sb.binding]))
+            if (!b.size || !bo_view(dev, b.handle, file, v) || v.high || !bo_mem(dev, v, b.offset, b.size, st.gfx_sbuf[s][sb.binding]))
                 return abi::kErrInval;
             st.gfx_stores |= sb.writes;
         }
@@ -854,7 +861,7 @@ int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw,
         st.so.nbuf = pc.nso, st.so.ndecl = static_cast<uint32_t>(pc.so_decls.size()), st.so.decl = pc.so_decls.data();
         for (uint32_t i = 0; i < pc.nso; ++i) {
             BoView v;
-            if (!bo_view(dev, pc.so[i].handle, file, v) || !bo_mem(dev, v, pc.so[i].offset, pc.so[i].size, st.so.buf[i].mem))
+            if (!bo_view(dev, pc.so[i].handle, file, v) || v.high || !bo_mem(dev, v, pc.so[i].offset, pc.so[i].size, st.so.buf[i].mem))
                 return abi::kErrInval;
             st.so.buf[i].stride = pc.so[i].stride, st.so.buf[i].stream = pc.so[i].stream;
         }
@@ -1066,6 +1073,8 @@ void copy_bytes(volatile uint8_t* d, const volatile uint8_t* s, uint64_t n) {
 
 // Ordered CPU-side write into a BO: driver queue when available, else after the GPU is idle.
 bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src, uint32_t n) {
+    if (v.high) return dev->high_write && dev->high_write(dev, v.vram + off, src, n);
+    if (!v.cpu) return false;
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) return dev->pipe_write(dev, v.vram + off, src, n);
     if (v.in_vram) {
         if (hw_mode(dev) || !dev->pipe_raster_present || v.vram < dev->fb_bytes) {
@@ -1087,7 +1096,7 @@ bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src,
 // The same for rows of packed bytes at destinations pitch bytes apart.
 bool bo_write_rows(fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t pitch, const uint8_t* src, uint32_t row, uint32_t rows) {
     if (row == pitch && uint64_t{row} * rows <= 0xffffffffu) row *= rows, rows = 1;
-    if (rows > 1 && hw_mode(dev) && v.in_vram && dev->pipe_write_rows)
+    if (rows > 1 && !v.high && hw_mode(dev) && v.in_vram && dev->pipe_write_rows)
         return dev->pipe_write_rows(dev, v.vram + off, pitch, src, row, rows);
     for (uint32_t r = 0; r < rows; ++r)
         if (!bo_write(dev, v, off + r * pitch, src + size_t{r} * row, row)) return false;
@@ -1114,6 +1123,7 @@ int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint3
     }
     if (hw_mode(dev) && v.in_vram && dev->pipe_write)
         return bo_write_rows(dev, v, uint64_t{y} * v.pitch + first, v.pitch, src, row, h) ? 0 : abi::kErrInval;
+    if (!v.cpu) return abi::kErrNotImpl;
     if (v.in_vram && (hw_mode(dev) || !dev->pipe_raster_present || v.vram < dev->fb_bytes)) {
         gpu_wait_idle(dev);
     }
@@ -1170,6 +1180,7 @@ int32_t buf_copy(fb::FbDev* dev, FileId file, uint32_t dh, uint32_t doff, uint32
         reason_clear(dev);
         return dev->pipe_copy(dev, d.vram + doff, s.vram + soff, n) ? 0 : refused(dev, kOpCopy, true);
     }
+    if (!d.cpu || !s.cpu) return abi::kErrNotImpl;
     if (d.in_vram || s.in_vram) gpu_wait_idle(dev);
     volatile uint8_t* dp = d.cpu + doff;
     const volatile uint8_t* sp = s.cpu + soff;
@@ -1291,6 +1302,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, FileId file, TexCopy& c, uint32_t& budge
     if (row_bytes < row || (layers > 1 && layer_bytes < uint64_t{row_bytes} * rows)) return abi::kErrInval;
     const uint64_t span = uint64_t{layers - 1} * layer_bytes + uint64_t{rows - 1} * row_bytes + row;
     if (boff > bv.size || span > bv.size - boff || bv.tiled()) return abi::kErrInval;
+    if (!bv.cpu) return abi::kErrInval;
     if (tv.tiled()) return color_copy_buffer(dev, tv, bv, c, budget, {x, y, w, h}, boff, row_bytes, to_buf);
     const uint64_t pitch = typed ? pipe::linear_pitch(tv.tex, level) : tv.pitch;
     const bool own = hw_mode(dev) && bo_driver_layout(dev, tv);
@@ -1314,21 +1326,30 @@ int32_t tex_copy_buffer(fb::FbDev* dev, FileId file, TexCopy& c, uint32_t& budge
             ++c.layer;
     if (c.layer == layers) return 0;
     if (own && ((!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read))) return abi::kErrNotImpl;
+    const bool high = !own && tv.high;
+    if (high && ((read && !dev->high_read) || (!to_buf && !dev->high_write))) return abi::kErrNotImpl;
     if (tv.in_vram || bv.in_vram) gpu_wait_idle(dev);
     constexpr uint32_t kUnit = 64; // bytes that count as one vertex
     const uint32_t cost = (trow + kUnit - 1) / kUnit;
-    Vec<uint8_t> packed; // driver layout: whole texel rows go through the driver
+    Vec<uint8_t> packed; // Driver layouts and unmapped linear textures need staging.
     while (c.layer < layers) {
         if (!budget) return kPipeMore;
         const uint32_t most = budget / cost ? budget / cost : 1, l = c.layer, r0 = c.row;
         const uint32_t n = most < rows - r0 ? most : rows - r0, ty = y + r0 * bw, th = n * bw < h - r0 * bw ? n * bw : h - r0 * bw;
         budget -= budget / cost ? n * cost : budget;
-        if (own && !packed.resize(size_t{trow} * n)) return abi::kErrNoMem;
+        if ((own || high) && !packed.resize(size_t{trow} * n)) return abi::kErrNoMem;
         if (own) reason_clear(dev);
         if (own && read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return refused(dev, kOpCopy, true);
+        if (high && read) {
+            const bool tight = pitch == trow && uint64_t{trow} * n <= 0xffffffffu;
+            for (uint32_t r = 0; r < n; r += tight ? n : 1)
+                if (!dev->high_read(dev, tv.vram + tex_at(l, r0 + r), packed.data() + size_t{r} * trow, tight ? trow * n : trow))
+                    return abi::kErrIo;
+        }
         for (uint32_t r = 0; r < n; ++r)
-            tex_row_copy(own ? packed.data() + size_t{r} * trow : tv.cpu + tex_at(l, r0 + r), bv.cpu + buf_at(l, r0 + r), row, w,
-                         aspect, zs, fi.bytes, to_buf);
+            tex_row_copy(own || high ? packed.data() + size_t{r} * trow : tv.cpu + tex_at(l, r0 + r),
+                         bv.cpu + buf_at(l, r0 + r), row, w, aspect, zs, fi.bytes, to_buf);
+        if (high && !to_buf && !bo_write_rows(dev, tv, tex_at(l, r0), pitch, packed.data(), trow, n)) return abi::kErrIo;
         if (own && !to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return refused(dev, kOpCopy, true);
         c.row += n;
         if (c.row == rows) c.row = 0, ++c.layer;
@@ -1359,7 +1380,11 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
     auto stage = [&](Stage& t, const pipe::Surface& s, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
         t.s = s, t.box = {};
         if (s.tiling) return static_cast<int>(abi::kErrNotImpl);
-        if (s.pitch) return t.s.mem.vram += reinterpret_cast<uintptr_t>(dev->pixels), 0;
+        if (s.pitch) {
+            if (!sw_visible(dev, s.mem)) return static_cast<int>(abi::kErrNotImpl);
+            t.s.mem.vram += reinterpret_cast<uintptr_t>(dev->pixels);
+            return 0;
+        }
         if (!dev->pipe_tex_read || !dev->pipe_tex_write) return static_cast<int>(abi::kErrNotImpl);
         x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
         x1 = x1 > s.width ? s.width : x1, y1 = y1 > s.height ? s.height : y1;
@@ -1417,7 +1442,7 @@ int32_t blit(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
         b.clip = dr, b.filter = static_cast<abi::PipeFilter>(filter);
         return cpu_blit(dev, ds, ss, b);
     }
-    if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
+    if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(dev, ds) || !sw_linear(dev, ss)))
         return refused(dev, kOpBlit, dev->pipe_blit);
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
     if (hw_mode(dev)) dev->pipe_blit ? sw_used_driver(dev, kOpBlit) : sw_used(dev, kOpBlit, "no driver blits");
@@ -1511,11 +1536,11 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
     const bool texels = ds.samples == 1 && ss.samples == 1 && (!zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects));
     if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
     if (g_fixed) return cpu_blit(dev, ds, ss, b);
-    if (dev->pipe_ms_linearize && (ds.samples > 1 || ss.samples > 1) && (!sw_linear(ds) || !sw_linear(ss))) {
+    if (dev->pipe_ms_linearize && (ds.samples > 1 || ss.samples > 1) && (!sw_linear(dev, ds) || !sw_linear(dev, ss))) {
         if (!surface(dev, file, arg(1), zs, arg(2), arg(3), ds, ds.fmt, false, true) ||
             !surface(dev, file, arg(4), zs, arg(5), arg(6), ss, ss.fmt, false, true)) return abi::kErrInval;
     }
-    if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
+    if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(dev, ds) || !sw_linear(dev, ss)))
         return refused(dev, kOpBlit, dev->pipe_blit);
     if (!g_sw_backend.blit_region) return abi::kErrNotImpl;
     if (hw_mode(dev)) {
@@ -1567,7 +1592,7 @@ struct HostStencil {
 
     HostStencil(fb::FbDev* dev, pipe::State& st) : z(st.zs), saved(z.mem) {
         if (hw_mode(dev) || !dev->hw_read_rect || !st.ds.stencil || st.gfx_stores || st.so.nbuf ||
-            z.fmt != PipeFmt::kZ24UnormS8Uint || z.layers != 1 || z.samples != 1 || !sw_linear(z) ||
+            z.fmt != PipeFmt::kZ24UnormS8Uint || z.layers != 1 || z.samples != 1 || !sw_linear(dev, z) ||
             !z.width || !z.height || z.pitch != 4ull * z.width) return;
         const uintptr_t base = reinterpret_cast<uintptr_t>(dev->pixels);
         const uint64_t size = uint64_t{z.pitch} * z.height;
@@ -1623,7 +1648,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     if (!pc.sw_draw && !views && dev->pipe_draw_supported) dd.supported = dev->pipe_draw_supported(dev, pc.st, d);
     if (!pc.sw_draw && (views || (dev->pipe_draw_supported && !dd.supported))) {
         // refused with no software stand-in: the driver's reason as a failure, never silently
-        if (!sw_fallback(dev) || (!dev->pipe_ms_linearize && !sw_linear(pc.st))) {
+        if (!sw_fallback(dev) || (!dev->pipe_ms_linearize && !sw_linear(dev, pc.st))) {
             if (views) note(dev, true, kOpDraw, "texture views without driver support", fb::FbDev::kPipeNoReasonVal);
             else hw_failed(dev, kOpDraw);
             return abi::kErrNotImpl;
@@ -1631,9 +1656,9 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
         if (const int32_t r = resolve(dev, pc, file, true, d.indexed, true)) return r;
         views ? sw_used(dev, kOpDraw, "texture views without driver support") : sw_used_driver(dev, kOpDraw);
     } else if (pc.sw_draw && hw_mode(dev)) {
-        if (dev->pipe_ms_linearize && !sw_targets_linear(pc.st))
+        if (dev->pipe_ms_linearize && !sw_targets_linear(dev, pc.st))
             if (const int32_t r = resolve(dev, pc, file, true, d.indexed, true)) return r;
-        if (!g_sw_backend.draw || !sw_linear(pc.st))
+        if (!g_sw_backend.draw || !sw_linear(dev, pc.st))
             return note(dev, true, kOpDraw, pc.sw_why ? pc.sw_why : "shader in software", fb::FbDev::kPipeNoReasonVal),
                    abi::kErrNotImpl;
         sw_used(dev, kOpDraw, pc.sw_why ? pc.sw_why : "shader in software");
@@ -1648,7 +1673,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
             return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
         return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
-    if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) {
+    if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(dev, pc.st))) {
         if (hw_mode(dev)) note(dev, true, kOpDraw, "software draw into driver layouts", fb::FbDev::kPipeNoReasonVal);
         return abi::kErrNotImpl;
     }
@@ -1675,7 +1700,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     gpu_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_sync_front && pc.st.ncolor > 0) {
         BoView cv;
-        if (bo_view(dev, pc.color_h[0], file, cv) && cv.in_vram &&
+        if (bo_view(dev, pc.color_h[0], file, cv) && cv.in_vram && !cv.high && cv.vram <= 0xffffffffu &&
             cv.width == dev->width && cv.height == dev->height) {
             dev->hw_sync_front(dev, static_cast<uint32_t>(cv.vram), 0u, 0u, dev->width, dev->height);
         }
@@ -1711,9 +1736,9 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
     if (!resolve_host_targets(dev, st)) return abi::kErrInval;
     // A previous fallback may have converted only part of this framebuffer.
     // For layered clears rebind just the slice selected by the caller.
-    if (dev->pipe_ms_linearize && sw_fallback(dev) && !sw_targets_linear(st)) {
+    if (dev->pipe_ms_linearize && sw_fallback(dev) && !sw_targets_linear(dev, st)) {
         auto linear = [&](pipe::Surface& s, uint32_t handle, bool depth) {
-            return sw_linear(s) || (s.samples > 1 &&
+            return sw_linear(dev, s) || (s.samples > 1 &&
                 surface(dev, file, handle, depth, s.level, s.layer, s, s.fmt, false, true));
         };
         for (uint32_t i = 0; i < st.ncolor; ++i)
@@ -1721,12 +1746,12 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
         if (!linear(st.zs, pc.zs_h, true) || !linear(st.stencil, pc.stencil_h, true)) return abi::kErrInval;
     }
     // A clear never reads shader bindings left over from an earlier draw.
-    if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_targets_linear(st))) || !g_sw_backend.clear)
+    if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_targets_linear(dev, st))) || !g_sw_backend.clear)
         return hw_mode(dev) ? refused(dev, kOpClear, dev->pipe_clear) : abi::kErrNotImpl;
     if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
     gpu_wait_idle(dev);
-    if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() && st.color[0].width == dev->width &&
-        st.color[0].height == dev->height)
+    if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() && st.color[0].mem.vram <= 0xffffffffu &&
+        st.color[0].width == dev->width && st.color[0].height == dev->height)
         dev->hw_sync_front(dev, static_cast<uint32_t>(st.color[0].mem.vram), 0u, 0u, dev->width, dev->height);
     return g_sw_backend.clear(sm.base, sm.extent, st, c) ? 0 : abi::kErrInval;
 }
@@ -1748,17 +1773,17 @@ int32_t resolve_compute(fb::FbDev* dev, PipeClient& pc, FileId file, bool force_
         const SbufBind& b = pc.sbuf[sb.binding];
         BoView v;
         if (b.handle == kPipeNone) continue; // accesses read 0 and are dropped
-        if (!b.size || !bo_view(dev, b.handle, file, v) || !bo_mem(dev, v, b.offset, b.size, st.sbuf[sb.binding]))
+        if (!b.size || !bo_view(dev, b.handle, file, v) || v.high || !bo_mem(dev, v, b.offset, b.size, st.sbuf[sb.binding]))
             return abi::kErrInval;
     }
     return resolve_images(dev, file, *cs->ir, pc.img, st.img, pipe::kMaxImages);
 }
 
-bool sw_linear_compute(const pipe::State& st) {
+bool sw_linear_compute(const fb::FbDev* dev, const pipe::State& st) {
     for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
-        if (st.tex[2][u].tex.driver_layout) return false;
+        if (const auto& t = st.tex[2][u].tex; t.driver_layout || !sw_visible(dev, t.mem)) return false;
     for (const pipe::Image& im : st.img)
-        if (im.tex.driver_layout) return false;
+        if (im.tex.driver_layout || !sw_visible(dev, im.tex.mem)) return false;
     return true;
 }
 
@@ -1791,7 +1816,7 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
         }
         return hw_failed(dev, kOpDispatch), abi::kErrInval;
     }
-    if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(pc.st)))) {
+    if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(dev, pc.st)))) {
         if (hw_mode(dev)) note(dev, true, kOpDispatch, "compute shader in software", fb::FbDev::kPipeNoReasonVal);
         return abi::kErrNotImpl;
     }
@@ -2605,7 +2630,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
     case GpuCmdOp::kPipeDispatchIndirect: {
         BoView v;
         pipe::Dispatch d;
-        if (!need(3) || (arg(2) & 3) || !bo_view(dev, arg(1), file, v) || !bo_mem(dev, v, arg(2), 12, d.indirect))
+        if (!need(3) || (arg(2) & 3) || !bo_view(dev, arg(1), file, v) || v.high || !bo_mem(dev, v, arg(2), 12, d.indirect))
             return abi::kErrInval;
         return run_dispatch(dev, pc, file, d);
     }

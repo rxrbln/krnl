@@ -9,7 +9,7 @@
 
 namespace gpusrv {
 
-// A GEM object as the pipeline sees it. cpu is null for a tiled one (color_view.h) and else always valid; vram only when in_vram.
+// A GEM object as the pipeline sees it. cpu is null for tiled or GPU-only objects. vram is valid when in_vram.
 struct BoView {
     uint8_t* cpu = nullptr;
     uint64_t vram = 0;
@@ -21,6 +21,7 @@ struct BoView {
     gpu::pipe::Texture tex; // typed textures (fmt != kNone)
     fb::ColorSurf color;    // plain colour buffers in the driver's layout
     uint64_t geometry_version = 0;
+    bool high = false; // GPU-only VRAM, cpu is null
     bool tiled() const { return color.tiling != 0; }
 };
 

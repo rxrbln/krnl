@@ -238,7 +238,7 @@ uint64_t vram_mc(const Device& d, uint64_t off) {
 }
 
 bool in_vram(const Device& d, const P::Mem& m) {
-    return m.size && m.vram < d.base.vram_bytes && m.size <= d.base.vram_bytes - m.vram;
+    return m.size && d.gpu_range(m.vram, m.size);
 }
 
 P::Surface host_surface(const Device& d, P::Surface s) {
@@ -704,7 +704,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         if (draw.indexed) {
             const uint32_t n = st.ib.index_bytes;
             const uint64_t first = uint64_t{draw.first} * n;
-            if (!in_vram(d, st.ib.mem) || (n != 1 && n != 2 && n != 4) ||
+            if (!in_vram(d, st.ib.mem) || d.high_range(st.ib.mem.vram, st.ib.mem.size) || (n != 1 && n != 2 && n != 4) ||
                 first > st.ib.mem.size || uint64_t{draw.count} * n > st.ib.mem.size - first)
                 return "index buffer memory";
         }
@@ -2710,6 +2710,55 @@ QueryState query_result(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
     return QueryState::kReady;
 }
 
+// Keep staging in the same fenced arena as draw descriptors. On wrap
+// Frame waits for all prior readers before reusing the low BAR pages.
+bool high_write(FbDev* self, uint64_t off, const void* src, uint32_t bytes) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (!d.gfx.ready || !d.high_range(off, bytes)) return false;
+    // Pack narrow mip rows into the same submission as subsequent writes
+    // or a draw. Large uploads use the staging arena to limit ring pressure.
+    if (src && bytes && bytes <= 4096 && !((off | bytes) & 3u))
+        return gfx_ring_write(d, d.gfx, off, src, bytes);
+    Frame frame{d, (depth_reserve(d) + 65535u) & ~65535u};
+    auto* in = static_cast<const uint8_t*>(src);
+    const uint32_t limit = src ? kGfxStageBytes : kGfxClearBytes;
+    while (bytes) {
+        const uint32_t n = bytes < limit ? bytes : limit;
+        uint64_t mc = 0;
+        if (in) {
+            auto* stage = frame.alloc(n, mc, 16);
+            if (!stage) return false;
+            __builtin_memcpy(stage, in, n);
+            in += n;
+        }
+        if (!gfx_ring_upload(d, d.gfx, off, mc, n, !src)) return false;
+        off += n;
+        bytes -= n;
+    }
+    return true;
+}
+
+bool high_read(FbDev* self, uint64_t off, void* dst, uint32_t bytes) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (!dst || !d.gfx.ready || !d.high_range(off, bytes)) return false;
+    if (!bytes) return true;
+    Frame frame{d, (depth_reserve(d) + 65535u) & ~65535u};
+    uint64_t mc;
+    auto* stage = frame.alloc(bytes < kGfxStageBytes ? bytes : kGfxStageBytes, mc, 16);
+    if (!stage) return false;
+    auto* out = static_cast<uint8_t*>(dst);
+    while (bytes) {
+        const uint32_t n = bytes < kGfxStageBytes ? bytes : kGfxStageBytes;
+        if (!gfx_ring_download(d, d.gfx, off, mc, n)) return false;
+        d.invalidate();
+        readback(d, out, stage, n);
+        out += n;
+        off += n;
+        bytes -= n;
+    }
+    return true;
+}
+
 uint64_t rdna_fence(FbDev* self) {
     auto& d = *reinterpret_cast<Device*>(self);
     gfx_ring_flush(d, d.gfx);
@@ -2793,6 +2842,12 @@ void attach_pipe3d(Device& d) {
     };
     b.pipe_draw_supported = supported;
     b.pipe_draw = draw;
+    if (d.high_end > d.high_start) {
+        b.high_start = d.high_start;
+        b.high_end = d.high_end;
+        b.high_write = high_write;
+        b.high_read = high_read;
+    }
     b.pipe_clear = clear;
     b.pipe_blit = pipe_blit;
     b.pipe_blit_region = pipe_blit_region;
@@ -2810,6 +2865,7 @@ void attach_pipe3d(Device& d) {
     if (d.isa == Isa::kGfx103) {
         b.pipe_write = [](FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
             auto& dev = *reinterpret_cast<Device*>(self);
+            if (dev.high_range(dst, bytes)) return high_write(self, dst, data, bytes);
             if (dst > self->vram_bytes || bytes > self->vram_bytes - dst) return false;
             if (!bytes) return true;
             if (!dev.gfx.ready) return false;
@@ -2823,7 +2879,7 @@ void attach_pipe3d(Device& d) {
                 // Keep its source in the same fenced arena as draw descriptors.
                 Frame frame{dev, (depth_reserve(dev) + 65535u) & ~65535u};
                 uint64_t src;
-                if (bytes && bytes <= 65536) {
+                if (bytes && bytes <= kGfxStageBytes) {
                     if (auto* stage = frame.alloc(bytes, src, 16)) {
                         __builtin_memcpy(stage, data, bytes);
                         return gfx_ring_upload(dev, dev.gfx, dst, src, bytes);
