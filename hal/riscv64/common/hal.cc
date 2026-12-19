@@ -1006,6 +1006,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
+        .cpu_features = g_hw.cpu_features,
         .console_kind = g_hw.uart.console_kind(),
         .console_io_port = 0,
         .console_irq = g_hw.uart.irq,

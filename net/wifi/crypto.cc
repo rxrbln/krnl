@@ -4,7 +4,7 @@
 
 #include "wifi/crypto.h"
 
-#if !__STDC_HOSTED__ && (defined(__x86_64__) || defined(__aarch64__))
+#if !__STDC_HOSTED__ && (defined(__x86_64__) || defined(__aarch64__) || __riscv_xlen == 64)
 #include "abi/vdso.h"
 #endif
 #if defined(__x86_64__)
@@ -196,7 +196,7 @@ inline void aes_add_round_key(uint8_t s[16], const uint8_t rk[16]) {
 #if defined(__x86_64__) || defined(__aarch64__)
 bool has_aes() {
 #if !__STDC_HOSTED__
-    return abi::vdso_has_aes();
+    return (abi::vdso_cpu_features() & abi::kCpuAes) != 0;
 #elif defined(__x86_64__)
     unsigned a, b, c, d;
     __cpuid(1, a, b, c, d);
@@ -250,6 +250,43 @@ void aes_block_hw(const uint8_t keys[11][16], const uint8_t* in, uint8_t* out) {
     const auto last = vld1q_u8(keys[9]);
     block = Decrypt ? vaesdq_u8(block, last) : vaeseq_u8(block, last);
     vst1q_u8(out, veorq_u8(block, vld1q_u8(keys[10])));
+}
+#elif !__STDC_HOSTED__ && __riscv_xlen == 64
+inline uint64_t load_half(const uint8_t* p) {
+    uint64_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__attribute__((target("arch=+zknd")))
+void prepare_decrypt_keys(Aes128Ctx* ctx) {
+    for (int r = 1; r < 10; ++r) {
+        for (int i = 0; i < 16; i += 8) {
+            auto* half = static_cast<uint8_t*>(__builtin_assume_aligned(ctx->dk[r] + i, 8));
+            const uint64_t key = __builtin_riscv_aes64im(load_half(half));
+            __builtin_memcpy(half, &key, sizeof(key));
+        }
+    }
+}
+
+template<bool Decrypt>
+__attribute__((target("arch=+zkne,+zknd")))
+void aes_block_hw(const uint8_t round_keys[11][16], const uint8_t* in, uint8_t* out) {
+    // Only the schedules in Aes128Ctx are aligned. CCMP buffers may start at any byte.
+    auto* keys = static_cast<const uint8_t (*)[16]>(__builtin_assume_aligned(round_keys, 8));
+    uint64_t lo = load_half(in) ^ load_half(keys[0]);
+    uint64_t hi = load_half(in + 8) ^ load_half(keys[0] + 8);
+    // The same instruction with reversed operands computes the upper half.
+    for (int r = 1; r < 10; ++r) {
+        const uint64_t l = Decrypt ? __builtin_riscv_aes64dsm(lo, hi) : __builtin_riscv_aes64esm(lo, hi);
+        const uint64_t h = Decrypt ? __builtin_riscv_aes64dsm(hi, lo) : __builtin_riscv_aes64esm(hi, lo);
+        lo = l ^ load_half(keys[r]);
+        hi = h ^ load_half(keys[r] + 8);
+    }
+    const uint64_t l = (Decrypt ? __builtin_riscv_aes64ds(lo, hi) : __builtin_riscv_aes64es(lo, hi)) ^ load_half(keys[10]);
+    const uint64_t h = (Decrypt ? __builtin_riscv_aes64ds(hi, lo) : __builtin_riscv_aes64es(hi, lo)) ^ load_half(keys[10] + 8);
+    __builtin_memcpy(out, &l, 8);
+    __builtin_memcpy(out + 8, &h, 8);
 }
 #endif
 
@@ -623,15 +660,21 @@ void aes128_init(Aes128Ctx* ctx, const uint8_t key[16]) {
     for (int r = 0; r <= 10; ++r)
         __builtin_memcpy(ctx->dk[r], ctx->ek[10 - r], 16);
 #if defined(__x86_64__) || defined(__aarch64__)
-    ctx->hardware = has_aes();
-    if (ctx->hardware) prepare_decrypt_keys(ctx);
+    ctx->hardware = ctx->hardware_decrypt = has_aes();
+#elif !__STDC_HOSTED__ && __riscv_xlen == 64
+    const uint32_t features = abi::vdso_cpu_features();
+    ctx->hardware = (features & abi::kCpuAes) != 0;
+    ctx->hardware_decrypt = (features & abi::kCpuAesDecrypt) != 0;
 #else
-    ctx->hardware = false;
+    ctx->hardware = ctx->hardware_decrypt = false;
+#endif
+#if defined(__x86_64__) || defined(__aarch64__) || (!__STDC_HOSTED__ && __riscv_xlen == 64)
+    if (ctx->hardware_decrypt) prepare_decrypt_keys(ctx);
 #endif
 }
 
 void aes128_encrypt_block(const Aes128Ctx* ctx, const uint8_t in[16], uint8_t out[16]) {
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || (!__STDC_HOSTED__ && __riscv_xlen == 64)
     if (ctx->hardware) return aes_block_hw<false>(ctx->ek, in, out);
 #endif
     uint8_t s[16];
@@ -660,8 +703,8 @@ void aes128_encrypt_block(const Aes128Ctx* ctx, const uint8_t in[16], uint8_t ou
 }
 
 void aes128_decrypt_block(const Aes128Ctx* ctx, const uint8_t in[16], uint8_t out[16]) {
-#if defined(__x86_64__) || defined(__aarch64__)
-    if (ctx->hardware) return aes_block_hw<true>(ctx->dk, in, out);
+#if defined(__x86_64__) || defined(__aarch64__) || (!__STDC_HOSTED__ && __riscv_xlen == 64)
+    if (ctx->hardware_decrypt) return aes_block_hw<true>(ctx->dk, in, out);
 #endif
     uint8_t s[16];
     __builtin_memcpy(s, in, 16);

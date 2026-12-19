@@ -4,8 +4,9 @@
 
 #pragma once
 
-#include "../../common/fdt_cpus.h"
 #include "abi/endian.h"
+#include "abi/vdso.h"
+#include "../../common/fdt_cpus.h"
 #include "abi/ring.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
@@ -26,6 +27,7 @@ struct Uart { // 16550 compatible
     }
 };
 
+// The device tree replaces what it describes.
 // Require the ratified V extension. A legacy ISA string alone can also
 // describe pre-1.0 vector implementations with incompatible encodings.
 inline bool has_vector(const uint8_t* list, uint32_t len) {
@@ -35,7 +37,6 @@ inline bool has_vector(const uint8_t* list, uint32_t len) {
     return false;
 }
 
-// The device tree replaces what it describes.
 struct Platform {
     uint64_t ram_base;
     uint64_t ram_end;
@@ -46,6 +47,7 @@ struct Platform {
     uint32_t plic_context; // of supervisor mode on the boot hart
     uintptr_t ecam_base;
     uint32_t ecam_buses; // 0 without PCI
+    uint32_t cpu_features = 0;
     bool vector = false;
 };
 
@@ -67,6 +69,30 @@ inline uint32_t plic_context(const uint8_t* pairs, uint32_t len, uint32_t hart_i
     return fallback;
 }
 
+// The current trap frame preserves scalar registers only. Never expose RVV here.
+inline uint32_t crypto_features(const uint8_t* data, uint32_t len) {
+    if (!data || !len || data[len - 1] != 0) return 0;
+    uint32_t mask = 0;
+    for (uint32_t pos = 0; pos < len;) {
+        const uint32_t start = pos;
+        while (pos < len && data[pos] && data[pos] != '_') ++pos;
+        auto ext = [&](const char* name) {
+            for (uint32_t i = start; i < pos; ++i) {
+                if (!*name || data[i] != *name++) return false;
+            }
+            return *name == 0;
+        };
+        if (ext("zk") || ext("zkn"))
+            mask |= abi::kCpuAes | abi::kCpuAesDecrypt | abi::kCpuClmul | abi::kCpuSha256 | abi::kCpuSha512;
+        if (ext("zkne")) mask |= abi::kCpuAes;
+        if (ext("zknd")) mask |= abi::kCpuAesDecrypt;
+        if (ext("zbc") || ext("zbkc")) mask |= abi::kCpuClmul;
+        if (ext("zknh")) mask |= abi::kCpuSha256 | abi::kCpuSha512;
+        ++pos;
+    }
+    return mask;
+}
+
 // Reads the device tree and passes each range of RAM to on_memory(base, size).
 template <class OnMemory>
 void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& hw, void (*board_node)(const hal::fdt::Node&),
@@ -77,12 +103,21 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
     uint64_t cpu = ~0ULL, ram_base = ~0ULL, ram_end = 0;
     const uint8_t* plic_pairs = nullptr;
     uint32_t plic_len = 0, hart_intc = 0;
+    uint32_t common = ~0u;
+    bool found_boot = false;
     fdt.walk([&](const hal::fdt::Node& n) {
         uint64_t addr = 0, size = 0;
         if (n.depth == 2 && str_starts_with(n.path, "/cpus/cpu@")) cpu = n.get_reg(0, addr, size) ? addr : ~0ULL;
         if (n.depth == 3 && cpu == boot_hart && str_starts_with(n.path, "/cpus/cpu@") && n.prop("interrupt-controller"))
             hart_intc = n.phandle;
         if (!n.is_okay()) return;
+        if (hal::fdt::is_cpu_node(n)) {
+            uint32_t len = 0;
+            auto* isa = n.prop("riscv,isa-extensions", &len);
+            if (!isa) isa = n.prop("riscv,isa", &len);
+            common &= crypto_features(isa, len);
+            if (n.get_reg(0, addr, size) && addr == boot_hart) found_boot = true;
+        }
         if (hal::fdt::is_cpu_node(n)) {
             uint32_t len = 0;
             const auto* list = n.prop("riscv,isa-extensions", &len);
@@ -117,6 +152,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
             board_node(n);
         }
     });
+    hw.cpu_features = found_boot ? common : 0;
     hw.vector = boot_vector && all_vector;
     if (ram_end != 0) hw.ram_base = ram_base, hw.ram_end = ram_end;
     // Without a description: a machine and a supervisor context for every hart.

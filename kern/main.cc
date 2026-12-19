@@ -12783,19 +12783,31 @@ void on_ipi(hal::CpuId cpu_id) {
 
 // Publish the intersection so user tasks can migrate between cores.
 #if defined(__aarch64__) || defined(__x86_64__)
-uint32_t g_cpu_features = abi::kCpuAes;
+uint32_t g_cpu_features = ~0u;
 
 void check_cpu_features() {
+    uint32_t features = 0;
 #if defined(__aarch64__)
     uint64_t isar0;
     asm volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
-    const bool aes = ((isar0 >> 4) & 15u) != 0;
+    const unsigned aes = (isar0 >> 4) & 15u;
+    const unsigned sha2 = (isar0 >> 12) & 15u;
+    if (aes) features |= abi::kCpuAes;
+    if (aes >= 2) features |= abi::kCpuClmul;
+    if ((isar0 >> 8) & 15u) features |= abi::kCpuSha1;
+    if (sha2) features |= abi::kCpuSha256;
+    if (sha2 >= 2) features |= abi::kCpuSha512;
 #elif defined(__x86_64__)
     unsigned a, b, c, d;
     __cpuid(1, a, b, c, d);
-    const bool aes = (c & bit_AES) != 0;
+    if (c & bit_AES) features |= abi::kCpuAes;
+    if (c & bit_PCLMUL) features |= abi::kCpuClmul;
+    if (__get_cpuid_max(0, nullptr) >= 7) {
+        __cpuid_count(7, 0, a, b, c, d);
+        if (b & bit_SHA) features |= abi::kCpuSha1 | abi::kCpuSha256;
+    }
 #endif
-    __atomic_fetch_and(&g_cpu_features, aes ? abi::kCpuAes : 0u, __ATOMIC_RELAXED);
+    __atomic_fetch_and(&g_cpu_features, features, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -13414,12 +13426,14 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     }
 #if defined(__aarch64__) || defined(__x86_64__)
     check_cpu_features();
+    const uint32_t features = __atomic_load_n(&g_cpu_features, __ATOMIC_ACQUIRE);
+#else
+    const uint32_t features = boot.cpu_features;
+#endif
     // Leave the feature word zero if a late secondary could still join.
     if (g_vdso_pa && g_online_cpu_count == g_cpu_limit) {
-        const uint32_t features = __atomic_load_n(&g_cpu_features, __ATOMIC_ACQUIRE);
         ops.phys_write(g_vdso_pa + abi::kVdsoCpuFeaturesOffset, &features, sizeof(features));
     }
-#endif
     log_clock_source();
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).

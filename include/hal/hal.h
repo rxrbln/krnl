@@ -136,6 +136,7 @@ struct BootInfo {
     const BootModule* modules;
     uint32_t module_count;
     uint32_t cpu_count;        // CPU ids are 0..cpu_count - 1
+    uint32_t cpu_features = 0; // common ISA features from firmware, when provided
     bool idle_ticks = false;   // the boot CPU needs its tick when idle, for polled devices or to keep the time
     uint32_t console_kind;     // abi::ConsoleDevKind
     uint32_t console_io_port;
