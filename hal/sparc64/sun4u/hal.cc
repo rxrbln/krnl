@@ -341,6 +341,7 @@ bool user_writable(hal::VirtAddr va) { return (tte_at(g_current_aspace, va) & kT
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx);
     *f = TrapFrame64{};
+    ctx->fpu_valid = 0;
     f->o[6]   = user_sp - 128u - 2047u; // biased, with the save area of a window below argc, as on Linux
     f->o[0]   = arg0;
     f->tpc    = entry;
@@ -359,8 +360,86 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
     return static_cast<hal::Word>(reinterpret_cast<const TrapFrame64*>(ctx->storage)->g[7]);
 }
 
+hal::TaskContext* g_current_ctx = nullptr;
+alignas(16) const uint8_t g_zero_fpu[544]{};
+
+// Saves all 32 double FP/VIS registers (%f0..%f62), %fsr, and VIS %gsr (272 bytes).
+void fpu_save(uint8_t* p) {
+    uint64_t fprs = 0, tmp = 0;
+    asm volatile(
+        "rd %%fprs, %[fprs]\n"
+        "wr %%g0, 4, %%fprs\n"
+        "std %%f0,  [%[p] +   0]\n" "std %%f2,  [%[p] +   8]\n"
+        "std %%f4,  [%[p] +  16]\n" "std %%f6,  [%[p] +  24]\n"
+        "std %%f8,  [%[p] +  32]\n" "std %%f10, [%[p] +  40]\n"
+        "std %%f12, [%[p] +  48]\n" "std %%f14, [%[p] +  56]\n"
+        "std %%f16, [%[p] +  64]\n" "std %%f18, [%[p] +  72]\n"
+        "std %%f20, [%[p] +  80]\n" "std %%f22, [%[p] +  88]\n"
+        "std %%f24, [%[p] +  96]\n" "std %%f26, [%[p] + 104]\n"
+        "std %%f28, [%[p] + 112]\n" "std %%f30, [%[p] + 120]\n"
+        "std %%f32, [%[p] + 128]\n" "std %%f34, [%[p] + 136]\n"
+        "std %%f36, [%[p] + 144]\n" "std %%f38, [%[p] + 152]\n"
+        "std %%f40, [%[p] + 160]\n" "std %%f42, [%[p] + 168]\n"
+        "std %%f44, [%[p] + 176]\n" "std %%f46, [%[p] + 184]\n"
+        "std %%f48, [%[p] + 192]\n" "std %%f50, [%[p] + 200]\n"
+        "std %%f52, [%[p] + 208]\n" "std %%f54, [%[p] + 216]\n"
+        "std %%f56, [%[p] + 224]\n" "std %%f58, [%[p] + 232]\n"
+        "std %%f60, [%[p] + 240]\n" "std %%f62, [%[p] + 248]\n"
+        "stx %%fsr, [%[p] + 256]\n"
+        "rd %%asr19, %[tmp]\n"
+        "stx %[tmp], [%[p] + 264]\n"
+        "wr %[fprs], 0, %%fprs\n"
+        : [fprs] "=&r"(fprs), [tmp] "=&r"(tmp)
+        : [p] "r"(p)
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uint64_t tmp = 0;
+    asm volatile(
+        "wr %%g0, 4, %%fprs\n"
+        "ldd [%[p] +   0], %%f0\n"  "ldd [%[p] +   8], %%f2\n"
+        "ldd [%[p] +  16], %%f4\n"  "ldd [%[p] +  24], %%f6\n"
+        "ldd [%[p] +  32], %%f8\n"  "ldd [%[p] +  40], %%f10\n"
+        "ldd [%[p] +  48], %%f12\n" "ldd [%[p] +  56], %%f14\n"
+        "ldd [%[p] +  64], %%f16\n" "ldd [%[p] +  72], %%f18\n"
+        "ldd [%[p] +  80], %%f20\n" "ldd [%[p] +  88], %%f22\n"
+        "ldd [%[p] +  96], %%f24\n" "ldd [%[p] + 104], %%f26\n"
+        "ldd [%[p] + 112], %%f28\n" "ldd [%[p] + 120], %%f30\n"
+        "ldd [%[p] + 128], %%f32\n" "ldd [%[p] + 136], %%f34\n"
+        "ldd [%[p] + 144], %%f36\n" "ldd [%[p] + 152], %%f38\n"
+        "ldd [%[p] + 160], %%f40\n" "ldd [%[p] + 168], %%f42\n"
+        "ldd [%[p] + 176], %%f44\n" "ldd [%[p] + 184], %%f46\n"
+        "ldd [%[p] + 192], %%f48\n" "ldd [%[p] + 200], %%f50\n"
+        "ldd [%[p] + 208], %%f52\n" "ldd [%[p] + 216], %%f54\n"
+        "ldd [%[p] + 224], %%f56\n" "ldd [%[p] + 232], %%f58\n"
+        "ldd [%[p] + 240], %%f60\n" "ldd [%[p] + 248], %%f62\n"
+        "ldx [%[p] + 256], %%fsr\n"
+        "ldx [%[p] + 264], %[tmp]\n"
+        "wr %[tmp], 0, %%asr19\n"
+        : [tmp] "=&r"(tmp)
+        : [p] "r"(p)
+        : "memory");
+}
+
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    g_current_task = reinterpret_cast<TrapFrame64*>(ctx);
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx;
+    if (changed) ctx_load(ctx);
+    g_current_task = ctx ? reinterpret_cast<TrapFrame64*>(ctx) : nullptr;
+    g_current_aspace = aspace;
     aspace_switch(aspace);
 }
 
@@ -567,6 +646,8 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         },
         .ctx_set_tls = ctx_set_tls,
         .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .ctx_set_reg = ctx_set_reg,
         .task_grant_io = task_grant_io,

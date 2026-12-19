@@ -7,6 +7,10 @@
 #include "gpu-srv/test/fixed_test.cc"
 #undef main
 #include "drivers/ati-radeon/driver.cc"
+#include "drivers/ati-radeon/radeon_display.cc"
+#include "drivers/ati-radeon/radeon_2d.cc"
+#include "drivers/ati-radeon/radeon_3d.cc"
+namespace fb { using namespace radeon; }
 #include "drivers/ati-radeon/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
 
