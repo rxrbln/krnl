@@ -86,6 +86,24 @@ Program coeff_noperspective_vec4(uint32_t f16_off) {
     return p;
 }
 
+Program texture_state_data(uint64_t state_va) {
+    Program p{};
+    p.data[0] = static_cast<uint32_t>(state_va);
+    p.data[1] = static_cast<uint32_t>(state_va >> 32u);
+    p.data[2] = 0x90000010u; // DOUTD: 16 dwords (2 sampler units), a0=0 (sh0), COMMON_STORE, last
+    p.data[3] = 0u;
+    p.data_words = 4u;
+    return p;
+}
+
+Program texture_unitex_code() {
+    Program p{};
+    p.code[0] = 0xf4020000u;
+    p.code[1] = 0xd3000000u;
+    p.code_words = 2u;
+    return p;
+}
+
 Program coeff_program(uint32_t ninputs, bool perspective) {
     Program p{};
     if (ninputs == 0u || ninputs > 4u) return p;

@@ -394,21 +394,29 @@ finishes its post-job context state restore, which clears the PDS/USC
 execution bases; the host polls those CRs back to zero and then waits 5 ms
 before the next host write of `0x610`/`0x4008`/`0x4010`/`0x4028` and KICK.
 A 1 ms settle occasionally raced the restore and left the next job fetching
-at `0x10000` or resetting a context; the 5 ms settle passed repeated service
-reloads and the full self-test.
+at `0x10000` or resetting a context.  The 5 ms settle still leaves a rare
+intermittent race under long `glsuite` runs, so clear and raster submissions
+now also retry a job up to four times when a transient context reset is
+observed; `/dev/fb0/ctl` reports the counters as `pvr_rt_clear_retry` and
+`pvr_raster_retry`.  In `glsuite` this produced `pvr_rt_clear_fail=0` with
+12 retried clears.
 
 Hardware validation via `gltest.elf` and `glsuite.elf` over gpu-srv:
 
 ```
 [gltest] SUMMARY: 29 passed, 0 failed
-[glsuite] SUMMARY: 98 passed, 4 failed, 96 skipped
+[glsuite] SUMMARY: 100 passed, 5 failed, 96 skipped
 ```
 
+The five remaining `glsuite` failures are also present on the pre-FBO build:
+stencil, S3TC RGB DXT1, cube-map edge filtering and a sticky client
+`GL_INVALID_OPERATION` in `stream_replacement` (its pixel checks pass).
 `gltest` runs its window clears on the legacy path, while `glsuite` exercised
-78 `pipe_raster_clear` submissions (`/dev/fb0/ctl` reported `pvr_rt_clears`
-rising from 49 to 127 with `pvr_rt_clear_fail=0`; the 49 include the boot
-selftest).  `/dev/fb0/ctl` reports `info=pvr-rogue-raster`,
-`pvr_sys_used_kib=0` after the client exits and `pvr_sys_limit_kib=524288`.
+`pipe_raster_clear` and hardware draws (`/dev/fb0/ctl` reported
+`pvr_rt_clears=137 pvr_rt_clear_fail=0 pvr_rt_clear_retry=12`,
+`pipe_hw=277 pipe_sw=132` and `pvr_sys_used_kib=0` after the client exits;
+the 49 boot clears are included in the count).  `/dev/fb0/ctl` reports
+`info=pvr-rogue-raster` and `pvr_sys_limit_kib=524288`.
 The synchronous driver leaves `hw_fence/hw_fence_passed` null: with
 synchronous completion there is no pending GPU work, and omitting them lets
 `gem_close` release system BOs immediately instead of deferring them until a
@@ -431,12 +439,23 @@ and submits TA/3D jobs from host-addressed linear BOs:
 - `pds.cc` builds the PDS programs: vertex passthrough attribute fetch from
   the per-draw vertex buffer, triangle pixel-kick, pixel-event/EOT target
   state and the generic varying coefficient program.
-- `usc.cc` compiles the supported fragment subset (one `kColor0` output, up
-  to four vec4 varying inputs, `Mov`/`Max`/`Min`/`Mul`/`Add`/`Mad`/`Fma`,
-  swizzles, immediates and saturate) and emits `DITR`/pixel-output code.
+- `usc.cc` compiles the supported fragment subset (one `kColor0` output, zero
+  to four vec4 varying inputs, up to two 2D float samplers,
+  `Mov`/`Max`/`Min`/`Mul`/`Add`/`Mad`/`Fma`, swizzles, immediates and
+  saturate), lowers fixed-function blending/colour mask into the fragment
+  program, and emits `DITR`/pixel-output code.
+  Negated/absolute source operands are lowered by `apply_src_modifiers()`:
+  immediate operands use the instruction modifier bits when present, while
+  register neg/abs uses cached 1.0/0.0 scratch temps and a single FMA with
+  source-0 modifier bits (`byte2 |= 0x04` for abs and `0x08` for neg, verified
+  against the vendor disassembler).
 - `sw_pipe` prepares host vertices, triangles, clipping and up to four
-  varying inputs; `pipe.cc::hook_raster` validates the target/depth surfaces
-  and state, then calls `raster::submit`.
+  varying inputs (or one zero dummy varying when the fragment shader has no
+  inputs); `pipe.cc::hook_raster` validates the target/depth surfaces and
+  state, then calls `raster::submit`.  FBO colour textures created by
+  `gpu-srv` are GPU-addressable through `FbDev::pipe_tex_sys` (texture BOs are
+  allocated via `hw_sys_take` and PVR MMU mappings even when created
+  sample-only), so FBO clears and draws stay on hardware.
 
 ### Vertex/output layout and state
 
@@ -455,12 +474,12 @@ The dynamic state fields are:
 - VDM state 0 `0x4c000000 | (cam_size << 7)`; state 4 is `out_count`; state 5
   packs `max_inst`, `unified = (4 + 4*N + 3) / 4`, and the phase word, using
   the Mesa pvr_calculate_common_geometry_state sizing for the output count.
-- PPP `OUTPUT_SEL` at `kGenPppOff + 0x38` is `out_count << 24`;
-  `TA_STATE_VARYING0` at `+0x3c` is `out_count - 4` (`f32_linear`); the
-  varying-size word at `+0x24` carries `pds_varyingsize` and `usc_varyingsize`;
-  `ppp_terminate()` supplies `+0x54`/`+0x58`; PDS data +0x08/+0x0c and USC
+- PPP `OUTPUT_SEL` at `kGenPppOff + 0x40` is `out_count << 24`;
+  `TA_STATE_VARYING0` at `+0x44` is `out_count - 4` (`f32_linear`); the
+  varying-size word at `+0x28` carries `pds_varyingsize` and `usc_varyingsize`;
+  `ppp_terminate()` supplies `+0x5c`/`+0x60`; PDS data +0x08/+0x0c and USC
   +0x486/+0x498 carry the PBE target address; USC +0x550/+0x558 carry the
-  target texture state.
+  target texture state used by the background/load-op program.
 - For perspective draws, the generic PDS coefficient program emits a W
   iterator (`0x03000000`, destination 0) and one 4D Gouraud perspective
   iterator per input (`0x030d0000 | (off << 8) | off`, `off = 2 + 8*j`,
@@ -486,15 +505,78 @@ linear memory and `RENDERFLAGS_DEPTHBUFFER` (`ui32Flags = 0x80`) enables the
 depth buffer.  The per-draw PPP ISPA words at `kGenPppOff + 0x0c` (front)
 and `+0x14` (back) encode the depth compare and write-disable mask as
 `(cmp << 17) | (write ? 0 : 1 << 21)`; the TA compare order matches
-`abi::PipeCompare`.
+`abi::PipeCompare`.  The Z24 clear conversion computes `depth * 16777215 + 0.5`
+in double precision: doing it in float rounds `16777215.5f` to `2^24` and masks
+to zero, which previously made depth clears not match fragment depth.
 
-The firmware SLC is not coherent with CPU writes and is virtually indexed
-across context switches (`SLC_VIVT`).  A `RGXFWIF_KCCB_CMD_SLCFLUSHINVAL`
-(`0x2abc0068`) is therefore issued before the first raster job and before
-every raster submit; without it repeated raster draws can trigger
-`fwccb ctxreset ... dm=3 fault=0x4080` or feed stale zeros to the PDS fetch.
-The same SLC flush/invalidate and `slc_flush_inval()` are required around
-TQ_3D clears and pixel draws.
+Hardware scissor/clipping uses the IPF scissor table at General+`0x17100`
+(`scissor_word0/1`, inclusive min / exclusive max pixels), the per-job
+`ISP_SCISSOR_BASE` in the 3D CCB payload, `TA_STATE_ISPCTL.scenable`,
+`TA_STATE_ISPDBSC` (`scindex=0`, inserting one word into the PPP baseline so
+the main VDM update is 21 words) and `TA_REGION_CLIP0/1` in 16-pixel blocks
+(`region_clip0/1`).  `pipe.cc` passes the render-area clip rectangle into
+`raster::Target` and declines out-of-target clips before submission.
+
+### Depth/stencil, textures and background load-op
+
+Stencil uses packed Z24S8: `ISP_ZLSCTL` sets `sloaden`/`sstoreen` and uses the
+same base address with stencil enable zero, `RENDERFLAGS` is `0x180`, PPP
+front ISPA/ISPB carry the stencil reference/compare/ops, and the CPU packed
+clear preserves the opposite aspect (depth or stencil) while updating only
+the selected mask.  Only single-sided front stencil state is advertised.
+
+Textures are linear STRIDE image state descriptors for RGBA8/BGRA8, 16-bit
+R5G6B5 (alpha read as one), A4R4G4B4 and A1R5G5B5, with the hardware swizzle
+mapping the memory field order (low field first) to logical RGBA and
+`alpha_msb`/`stride` set per format.  Up to two fragment sampler units are
+supported: each unit's sampler/image state occupies eight shared dwords (sh0..3
+sampler and sh4..7 image for unit 0, sh8..15 for unit 1), loaded by the PDS
+texture-state DOUTD program at `TA_STATE_PDS_TEXUNICODEBASE` /
+`TA_STATE_PDS_TEXTUREDATABASE` (PPP `pres_pds_state_ptr2` and
+`pds_texturestatesize`).  The PPP `usc_sharedsize` field must cover all loaded
+shared dwords (value 16 for textured draws); smaller values corrupt the sampler
+state when the background/load-op shader is active.  Non-textured draws keep
+`usc_sharedsize`/`pds_texturestatesize` zero.
+
+Target preservation uses the captured background/load-op program: PDS_PR_BGND
+is mirrored into PDS_BGND, `ISP_BGOBJVALS` enables the background tag
+(`0x300`), and the target image descriptor is patched at USC +0x550/+0x558 so
+background pixels load the old target contents instead of the clear register.
+Without it background pixels get `USC_CLEAR_REGISTER[0]` (`0xff214161`) rather
+than preserving the target.
+
+Fixed-function blending and colour mask are lowered into the fragment program
+rather than using the vendor PFO linker (BXE-4-32 has no fixed PBE/PPP blend
+registers).  Before packing the colour, the compiler emits the repeat-4
+`unpck.u8888.scale` from PIXOUT `o0` into a 4-aligned temporary group to read
+the preserved destination, computes each component with scalar `mul`/`fma`
+(and `min`/`max` for min/max equations), and copies the unpacked destination
+for masked-off channels.  Supported blend factors are Zero, One, SrcColor,
+OneMinusSrcColor, DstColor, OneMinusDstColor, SrcAlpha, OneMinusSrcAlpha,
+DstAlpha, OneMinusDstAlpha, ConstColor, OneMinusConstColor, ConstAlpha,
+OneMinusConstAlpha and SrcAlphaSaturate with Add, Subtract, ReverseSubtract,
+Min and Max equations and separate RGB/alpha factors/equations; blend
+constants are materialized as immediates.  Logic ops, dual-source factors and
+additional blend slots/render targets are declined before submission.
+
+The render context, HWRTDATA, HWRTDATA_COMMON, freelists and context-switch
+state are initialized once and persist across draws; only the per-draw CCB
+controls/payloads, CCB commands, target HWRTDATA_COMMON fields, PPP/VDM/PDS/USC
+state and geometry buffers are rewritten.  Firmware-owned fields in HWRTDATA
+(PM page-catalogue bases, stack pointers, HWRTData flags/state, cleanup
+counters, freelist cursors and the `sLastFailedUFO` context state) must not be
+cleared per draw.  Freelist IDs are 1..3 (0 is the "none" sentinel).  After
+each TA/3D kick the host waits for the UFO, both CCB read/dep cursors and the
+firmware's post-job restore to clear the PDS/USC execution-base CRs, then
+allows 10 ms for the restore to settle before the next kick; 5 ms was not
+enough and led to a fault at VA `0x4080` (PDS fetch with cleared exec base).
+
+BXE-4-32 (36.50.54.182) does not advertise SLC_VIVT, but the GPU SLC is not
+coherent with CPU writes and stale lines persist across service loads.  A
+`RGXFWIF_KCCB_CMD_SLCFLUSHINVAL` (`0x2abc0068`) is therefore issued before the
+first raster job and before every raster submit; target/rgn/TPC/General/PDS/USC
+PTEs use SLC bypass.  The same SLC flush/invalidate is required around TQ_3D
+clears and pixel draws.
 
 `hook_resolve` waits for the GPU to go idle and flushes the GPU range before
 CPU reads; `hook_discard` flushes CPU writes before the GPU reads them.
@@ -503,31 +585,58 @@ the next hardware operation sees the CPU result in the alias/DRAM view.
 
 ### Hardware validation and current limits
 
-The raster selftest in `raster.cc` validates (all on hardware with
-perspective/multi-varying enabled):
+The raster selftest in `raster.cc` validates (all on hardware):
 
 ```
 [pvr-rogue] raster case=0..2 ok ...
 [pvr-rogue] raster big small=ok px=0xff404080 full=ok px=0x80008000
-[pvr-rogue] raster depth=ok sub=1111 p1=0xffff0000 p2=0xffff0000 p3=0xff00ff00 p4=0xff00ff00
+[pvr-rogue] raster depth=ok sub=111 ...
+[pvr-rogue] raster stencil=ok sub=111 ...
 [pvr-rogue] raster persp=ok sub=ok grad=0xffd41515 want=0xffd51515 cnst=0xff407fbf wantc=0xff4080bf bbox=8,4-119,55
 [pvr-rogue] raster persp2=ok sub=ok got=0xff1515d4 want=0xff1515d5
 [pvr-rogue] raster persp2n=ok sub=ok got=0xff20409f want=0xff20409f
-[pvr-rogue] raster selftest=ok draws=12 fail=0
+[pvr-rogue] raster tex=ok sub=ok bad=0
+[pvr-rogue] raster noinput=ok sub=ok got=0xffbf8040 want=0xffbf8040
+[pvr-rogue] raster tex16=ok sub=ok cases=3 bad=0
+[pvr-rogue] raster mtex=ok sub=ok bad=0
+[pvr-rogue] raster blend=ok cases=12 bad=0
+[pvr-rogue] raster selftest=ok draws=34 fail=0
 ```
 
-The first two perspective lines are within ±1 LSB of the software reference;
-the two-input perspective and non-perspective cases exercise the multi-input
-coefficient/DITR mapping.  `gltest.elf` reports `29 passed, 0 failed`,
-`glsuite.elf` reports `98 passed, 4 failed, 96 skipped`, and `glgears.elf 2`
-renders two double-buffered frames without a GL error.  The gpu-srv counters
-after `gltest` are `pipe_hw=15 pipe_sw=18`; after a gpu-srv reload,
-`gltest` and `glgears 2`, they are `pipe_hw=33 pipe_sw=18` (glgears adds 18
-hardware draws with no software declines).  Software fallbacks remaining in
-`gltest` are `unsupported_shader_resources=10` (textures/samplers and other
-resources), `blending_or_colour_mask=5`, `scissor_or_clipping=1`,
-`clear_target_mapping=1`, `target_layout_or_format=1` and
-`negated/absolute_source_operand=1`.
+The texture selftest scans all 64x64 target pixels against the four 8x8
+quadrants after a full-screen textured quad and requires zero mismatches; the
+16-bit format selftest checks full-target quadrant colours for R5G6B5,
+A4R4G4B4 and A1R5G5B5, the two-sampler selftest multiplies two textures
+through units 0 and 1 with a +/-2 LSB tolerance, the no-input selftest draws a
+constant-colour fragment shader, and the blend selftest checks alpha-over,
+additive, multiplicative 2x, subtract, reverse-subtract, min, max, constant
+factors, source-alpha-saturate, colour mask only, blending with a partial mask
+and an all-masked draw against a CPU reference (within +/-2 LSB); the first
+two perspective lines are within +/-1 LSB of the software reference.
+
+`gltest.elf` reports `30 passed, 0 failed` in about 5 s (hardware draws
+`pipe_hw=21 pipe_sw=12`), `glsuite.elf` reports `103 passed, 2 failed, 96
+skipped`, `glgears --verify` passes (`verify=PASS frames=3`, 9-10 tolerance
+pixels per frame), and `glgears 2` renders two double-buffered frames without
+a GL error (`ms=1843`, 5.5 submissions/frame; the 10 ms post-kick restore
+settle accounts for part of the frame time).  Counters after `glsuite`:
+`pipe_hw=291 pipe_sw=119`, `pvr_rt_clears=137`, `pvr_rt_clear_fail=0`,
+`pvr_rt_clear_retry=4`, `pvr_raster_retry=0`, `pvr_sys_used_kib=0`.  The two
+remaining `glsuite` failures are `stream_replacement` (pre-existing sticky
+client `GL_INVALID_OPERATION`; pixel checks pass) and `cube_edge`
+(pre-existing), with S3TC DXT1 also still a pre-existing limit.  The software
+fallbacks left are `unsupported_shader_op=46`,
+`texture_layout_or_format=12`, `unsupported_source_file=2`,
+`clear:clear_target_layout_or_format=1`, `vertex_or_primitive_setup=11`,
+`fragment_sampler_target_or_return_type=4`, `unsupported_texture_destination=1`
+and `fragment_shader_inputs=43`.
+
+Blending and colour mask stay on hardware for the supported factors and
+equations; logic ops, dual-source factors and multiple colour targets are
+still declined to software.  Texture support is limited to two 2D float
+samplers per fragment shader and linear RGBA8/BGRA8 or packed 16-bit STRIDE
+targets; more samplers, cube map, S3TC and other layouts are declined and
+covered by `gltest`/software paths.
 
 The driver does not advertise GL/Vulkan capabilities it cannot execute:
 `pipe_caps` reports level `kSm3`, `kPipeFeatHw | kPipeFeatFallback` and
@@ -535,59 +644,6 @@ conservative limits (`max_tex_size=4096`, one colour target, 16
 attributes/varyings, 256 cbuf vec4s, 32 temps, sample count 1, no vertex
 shader units), and unsupported states are declined before any GPU write.
 Scanout remains `drv=boot-fb` and software GL/Vulkan remains the fallback.
-`glgears --verify` currently fails on the single-buffer path (`reason=gl err=502`,
-~9-10 mismatches per frame), while the double-buffered `glgears 2` path runs
-(1097 ms for two frames, ~549 ms/frame with the uncached alias path).  The
-remaining frame time is dominated by cached DMA allocations and client
+The remaining frame time is dominated by cached DMA allocations and client
 shared-buffer flushes; those still need the alias treatment or a different
-coherence path for further speedup.
-
-Host checks run on the build host:
-
-```sh
-sh gpu/drivers/pvr-rogue/test/usc_test.sh
-sh gpu/drivers/pvr-rogue/test/target_test.sh
-```
-
-## Source references
-
-- `hal/riscv64/visionfive2/board.cc` — `vf2_gpu_probe()`, `vf2_devices()` and the
-  `vf2.gpu` command-line gate; `uncached_dram_offset` (`0x4_00000000`) for the
-  JH7110 uncached DRAM alias.
-- `gpu/drivers/pvr-rogue/regs.h`, `fw_defs.h`, `fw_image.h`, `mmu.h`, `boot.h`,
-  `boot.cc`, `driver.cc`, `rt.h`, `rt.cc`, `pipe.h`, `pipe.cc`,
-  `gpu/drivers/probe.cc` — Phase 0 probe, Phase 1 firmware boot, Phase 2 GPU
-  MMU / shader-memory setup and the persistent runtime / gpu-srv pipe hooks.
-- `gpu/drivers/pvr-rogue/tri.cc`, `tri.h`, `tri_capture.cc`, `tri_capture.h`,
-  `cs_data.cc`, `cs_data.h`, `raster.cc`, `raster.h`, `pds.cc`, `pds.h`,
-  `usc.cc`, `usc.h`, `target.h` — programmable raster tier: captured vendor
-  state/context-switch fixtures, PDS/USC program builders, VDM/PPP/pixel
-  state encoding and hardware depth clears; `gpu/core/util/sw_pipe.{cc,h}`
-  provides the shared triangle/varying preparation.
-- `hal/riscv64/common/hal.cc` — uncached DRAM alias mapping for `kMapWc`
-  pages (`include/hal/hal.h`, `hal/riscv64/common/platform.h`), with the
-  `kAdvCacheFlush` alias bypass in `kern/main.cc`.
-- `include/abi/platform.h` — `kPlatformPvrRogue = 13`, `PlatformDevInfo` and
-  `kDevMapPlatform`.
-- StarFive DDK 1.19 reference under the StarFive kernel tree's
-  `drivers/gpu/drm/img/img-rogue/`:
-  `services/server/devices/rogue/{rgxstartstop.c,rgxpower.c,rgxinit.c,rgxsrvinit.c}`,
-  `services/server/devices/{rgxfwimageutils.c,rgxshader.c}` and
-  `include/{rgx_mips.h,rogue/rgx_fwif_km.h}`.
-- Linux mainline `drivers/gpu/drm/imagination/` (PowerVR Rogue DRM driver:
-  BVNC tables, firmware loading, MMU and job submission) and Mesa
-  `src/imagination/` (PowerVR Vulkan driver and UAPI usage).
-- StarFive JH7110 datasheet/TRM (memory map, SYSCRG, PMU and PLIC).
-
-## Next phases
-
-| Phase | Scope |
-|---|---|
-| 0 | Opt-in power/clock/reset bring-up in the platform layer and read-only BVNC identification probe (done) |
-| 1 | MIPS firmware image parsing/loading, page table, boot handshake, IRQ 82 claim/clear and KCCB health-check runtime handshake (done; fault recovery/watchdog remain for later) |
-| 2 | GPU MMU/page tables, DMA memory management through `gpu-srv`, shader/TQ memory, client contexts, command buffers and job submission (done through the persistent sys-BO runtime, TQ_3D clear/blit and gpu-srv hooks) |
-| 3 | Hardware 3D pipe hooks (render targets, fragment and vertex stages, depth test/write/clear, perspective-correct multi-varying programs done; textures/samplers, blending/colour mask, scissor, clear layout mapping, negated/absolute operands and GL/Vulkan validation remain) |
-| 4 | Scanout/display integration and KMS/DRM capability exposure; full GL/Vulkan validation and performance/power management (uncached DRAM alias mapping for system BO flushes is validated on hardware: `gltest` ~4.7 s, `glgears 2` `ms=1097` for two frames; cached DMA/shared-buffer flushes and software fallbacks remain) |
-
-Until those phases land, keep `vf2.gpu` off for normal boots and treat the
-firmware boot log/status as a bring-up aid.
+buffer-sharing strategy.

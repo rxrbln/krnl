@@ -37,6 +37,7 @@ bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
 // Synchronous execution: completed work is immediately visible to fences.
 uint32_t clear_count();
 uint32_t clear_failure_count();
+uint32_t clear_retry_count();
 uint64_t fence();
 bool fence_passed(uint64_t token);
 void wait_idle();

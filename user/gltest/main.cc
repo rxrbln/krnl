@@ -21,6 +21,16 @@ bool near_u8(uint8_t a, uint8_t b, int tol) {
     return d <= tol;
 }
 
+// Hardware raster backend advertised by /dev/fb0/ctl (the GL renderer string
+// is the generic boot framebuffer name on devices that attach a pipe).
+bool pvr_rogue_raster() {
+    char ctl[512]{};
+    const int fd = open("/dev/fb0/ctl", O_RDONLY);
+    const ssize_t n = fd >= 0 ? read(fd, ctl, sizeof(ctl) - 1) : -1;
+    if (fd >= 0) close(fd);
+    return n > 0 && strstr(ctl, "info=pvr-rogue-raster") != nullptr;
+}
+
 // After a failed probe: a 64x64 read around it and one at the clear-colour corner (the driver's rectangle
 // readback, not the 1x1 sync path), then a 1x1 re-read after glFinish. Separates a black frame from a black read.
 void probe_diag(const char* name, int x, int y) {
@@ -652,11 +662,12 @@ extern "C" int main(int argc, char** argv) {
     glDisable(GL_STENCIL_TEST);
     {
         const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-        const bool hw_stencil = renderer && (strstr(renderer, "matrox-g4") ||
+        const bool hw_stencil = pvr_rogue_raster() ||
+                               (renderer && (strstr(renderer, "matrox-g4") ||
                                              strstr(renderer, "matrox-g5") ||
                                              strstr(renderer, "intel-") ||
                                              strstr(renderer, "ati-") ||
-                                             strstr(renderer, "amd-"));
+                                             strstr(renderer, "amd-")));
         if (hw_stencil) {
             probe_pixel("stencil_mask_in",  W / 2, H / 2, 0, 255, 0);
             probe_pixel("stencil_mask_out", 16,    16,    0, 0,   0);

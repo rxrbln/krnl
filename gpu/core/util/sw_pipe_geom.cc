@@ -823,17 +823,26 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
                     batch_failed = true;
                     return;
                 }
-                const auto& in = fins[batch->input];
-                for (int k = 0; k < 3; ++k) {
-                    const auto* v = pv[idx[k]];
-                    const float* p = (in.kind == kFsFlat ? flat : attr(v)) + (front ? in.off : in.off_back);
-                    if (!batch->vertices.push({v->win[0], v->win[1], v->win[2], v->win[3], {p[0], p[1], p[2], p[3]}}))
-                        batch_failed = true;
-                    for (uint32_t j = 1; j < batch->ninputs; ++j) {
-                        const auto& fi = fins[j];
-                        const float* pj = (fi.kind == kFsFlat ? flat : attr(v)) + (front ? fi.off : fi.off_back);
-                        for (uint32_t c = 0; c < 4u; ++c)
-                            if (!batch->extra.push(pj[c])) batch_failed = true;
+                if (fins.empty()) {
+                    for (int k = 0; k < 3; ++k) {
+                        const auto* v = pv[idx[k]];
+                        if (!batch->vertices.push({v->win[0], v->win[1], v->win[2], v->win[3],
+                                                   {0.0f, 0.0f, 0.0f, 0.0f}}))
+                            batch_failed = true;
+                    }
+                } else {
+                    const auto& in = fins[batch->input];
+                    for (int k = 0; k < 3; ++k) {
+                        const auto* v = pv[idx[k]];
+                        const float* p = (in.kind == kFsFlat ? flat : attr(v)) + (front ? in.off : in.off_back);
+                        if (!batch->vertices.push({v->win[0], v->win[1], v->win[2], v->win[3], {p[0], p[1], p[2], p[3]}}))
+                            batch_failed = true;
+                        for (uint32_t j = 1; j < batch->ninputs; ++j) {
+                            const auto& fi = fins[j];
+                            const float* pj = (fi.kind == kFsFlat ? flat : attr(v)) + (front ? fi.off : fi.off_back);
+                            for (uint32_t c = 0; c < 4u; ++c)
+                                if (!batch->extra.push(pj[c])) batch_failed = true;
+                        }
                     }
                 }
             } else raster(t);

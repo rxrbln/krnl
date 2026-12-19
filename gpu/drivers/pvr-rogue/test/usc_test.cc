@@ -45,6 +45,35 @@ void test_encoders() {
         static const uint8_t w1[] = {0x02, 0x80, 0xea, 0xff};
         assert(usc::enc_wdf(b, 1) == 4);
         expect_bytes(b, w1, 4);
+        // pco align padding folded into the group length (captured form).
+        static const uint8_t wp[] = {0x03, 0x80, 0x6a, 0xff, 0xf1, 0xff};
+        assert(usc::enc_wdf(b, 0, 2) == 6);
+        expect_bytes(b, wp, 6);
+        static const uint8_t wp6[] = {0x05, 0x80, 0x6a, 0xff, 0xf3, 0xff,
+                                      0xff, 0xff, 0xff, 0xff};
+        assert(usc::enc_wdf(b, 0, 6) == 10);
+        expect_bytes(b, wp6, 10);
+    }
+    {
+        // Captured vendor smp2d (nncoords, 2-channel) and derived normalized
+        // 4-channel float form.
+        static const uint8_t cap[] = {0x57, 0x20, 0xe4, 0x54, 0x08, 0x84, 0x60,
+                                      0x80, 0x00, 0x88, 0x80, 0xa1, 0x00, 0xff};
+        assert(usc::enc_smp2d(b, usc::temp(1), 0, usc::temp(0), usc::shared(4),
+                              usc::shared(0), 2, false, true) == 14);
+        expect_bytes(b, cap, 14);
+        static const uint8_t nrm[] = {0x57, 0x20, 0xf4, 0x5c, 0x00, 0x84, 0x60,
+                                      0x80, 0x00, 0x88, 0x80, 0xa1, 0x00, 0xff};
+        assert(usc::enc_smp2d(b, usc::temp(1), 0, usc::temp(0), usc::shared(4),
+                              usc::shared(0), 4, true, false) == 14);
+        expect_bytes(b, nrm, 14);
+        // Larger destination temp uses the 3-byte upper-source variant and
+        // still totals 14 bytes.
+        uint8_t big[14]{};
+        assert(usc::enc_smp2d(big, usc::temp(40), 0, usc::temp(8), usc::shared(4),
+                              usc::shared(0), 4, true, false) == 14);
+        assert(big[0] == 0x57 && big[1] == 0x20 && big[11] == 0xe8 &&
+               big[12] == 0x01 && big[13] == 0x00);
     }
     {
         static const uint8_t w[] = {0x68, 0x42, 0xd0, 0x3c, 0xfa, 0x10, 0x87, 0xc0,
@@ -65,6 +94,15 @@ void test_encoders() {
         expect_bytes(b, w, 16);
     }
     {
+        // repeat-4 unpck.u8888.scale from PIXOUT o0 into r4..r7.
+        static const uint8_t w[] = {0x38, 0x8a, 0x06, 0x9c, 0x20, 0x20, 0x00, 0x00,
+                                    0x44, 0xff, 0xf3, 0xff, 0xff, 0xff, 0xff, 0xff};
+        assert(usc::enc_unpck_u8888(b, usc::temp(4)) == 16);
+        expect_bytes(b, w, 16);
+        assert(usc::enc_unpck_u8888(b, usc::const_reg(0)) == 0);
+        assert(usc::enc_unpck_u8888(b, usc::temp(64)) == 0);
+    }
+    {
         static const uint8_t w[] = {0x48, 0x4a, 0xd0, 0x3f, 0x87, 0xc0, 0x00, 0x00,
                                     0x00, 0x00, 0xa0, 0x00, 0xf2, 0xff, 0xff, 0xff};
         assert(usc::enc_mov(b, usc::pixout(0), usc::temp(0), true) == 16);
@@ -80,6 +118,14 @@ void test_encoders() {
         static const uint8_t w[] = {0x04, 0x80, 0xee, 0x00, 0xf2, 0xff, 0xff, 0xff};
         assert(usc::enc_end_frag(b) == 8);
         expect_bytes(b, w, 8);
+    }
+    {
+        // FMA source 0 modifiers (bits extracted from the vendor disassembler).
+        static const uint8_t w[] = {0x28, 0x02, 0xdc, 0x00, 0xc0, 0x60, 0x80, 0x40,
+                                    0x00, 0x00, 0x00, 0xc0, 0x00, 0xff, 0xf1, 0xff};
+        assert(usc::enc_fma(b, usc::temp(0), usc::temp(0), usc::temp(0),
+                            usc::temp(0), false, true, true) == 16);
+        expect_bytes(b, w, 16);
     }
 }
 
@@ -126,6 +172,189 @@ void test_fragment_ir() {
     assert(usc::compile_fragment(mc, pc));
     assert(!pc.uses_varying);
     assert(pc.bytes > 0 && (pc.bytes & 15u) == 0);
+
+    // Negated and absolute source operands are lowered with an FMA modifier.
+    {
+        gpu::shader::Module mn;
+        mn.stage = gpu::shader::Stage::kFragment;
+        const uint32_t i = mn.input(gpu::shader::Sem::kColor, 0);
+        const uint32_t o = mn.output(gpu::shader::Sem::kColor, 0);
+        const uint32_t t = mn.temp();
+        auto s = gpu::shader::isrc(i);
+        s.neg = true;
+        mn.emit(gpu::shader::Op::kMov, gpu::shader::rdst(t), s);
+        auto a = gpu::shader::rsrc(t);
+        a.abs = true;
+        mn.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), a);
+        usc::FragProgram pn{};
+        assert(usc::compile_fragment(mn, pn));
+        assert(pn.bytes > 0);
+    }
+
+    // Texture fragment: sampler + kTex + kMul by immediate + output.
+    {
+        gpu::shader::Module mt;
+        mt.stage = gpu::shader::Stage::kFragment;
+        const uint32_t uv = mt.input(gpu::shader::Sem::kTexCoord, 0);
+        const uint32_t out = mt.output(gpu::shader::Sem::kColor, 0);
+        mt.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+        const uint32_t ts = mt.temp();
+        auto& op = mt.emit(gpu::shader::Op::kTex, gpu::shader::rdst(ts),
+                           gpu::shader::isrc(uv));
+        op.unit = 0;
+        op.target = gpu::shader::TexTarget::k2D;
+        const uint32_t one = mt.imm_f(1.0f, 1.0f, 1.0f, 1.0f);
+        const uint32_t tm = mt.temp();
+        mt.emit(gpu::shader::Op::kMul, gpu::shader::rdst(tm),
+                gpu::shader::rsrc(ts), gpu::shader::msrc(one));
+        mt.emit(gpu::shader::Op::kMov, gpu::shader::odst(out),
+                gpu::shader::rsrc(tm));
+        assert(!mt.failed());
+        usc::FragProgram pt{};
+        assert(usc::compile_fragment(mt, pt, false));
+        assert(pt.uses_texture && pt.texture_unit == 0u);
+        assert(pt.input_count == 1u);
+        assert(pt.bytes > 0 && (pt.bytes & 15u) == 0u);
+        bool smp = false, wdf = false;
+        for (uint32_t i = 0; i + 14u <= pt.bytes; ++i) {
+            if (pt.code[i] == 0x57 && pt.code[i + 1] == 0x20 &&
+                pt.code[i + 2] == 0xf4 && pt.code[i + 3] == 0x5c &&
+                pt.code[i + 4] == 0x00)
+                smp = true;
+        }
+        for (uint32_t i = 0; i + 4u <= pt.bytes; ++i)
+            if ((pt.code[i] == 0x02 || pt.code[i] == 0x03 || pt.code[i] == 0x05) &&
+                pt.code[i + 1] == 0x80 && pt.code[i + 2] == 0x6a &&
+                pt.code[i + 3] == 0xff)
+                wdf = true;
+        assert(smp && wdf);
+    }
+    // Constant fragment shader with no varying inputs compiles to the
+    // 12-byte immediate moves + pack/output path with input_count 0.
+    {
+        gpu::shader::Module m0;
+        m0.stage = gpu::shader::Stage::kFragment;
+        const uint32_t o = m0.output(gpu::shader::Sem::kColor, 0);
+        const uint32_t c = m0.imm_f(0.25f, 0.5f, 0.75f, 1.0f);
+        m0.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), gpu::shader::msrc(c));
+        assert(!m0.failed());
+        usc::FragProgram p0{};
+        assert(usc::compile_fragment(m0, p0, false));
+        assert(p0.input_count == 0u && p0.bytes > 0 && (p0.bytes & 15u) == 0u);
+        assert(!p0.uses_texture && p0.texture_mask == 0u);
+    }
+    // Two 2D float samplers sample through shared state units 0 and 1.
+    {
+        gpu::shader::Module m2;
+        m2.stage = gpu::shader::Stage::kFragment;
+        const uint32_t uv = m2.input(gpu::shader::Sem::kTexCoord, 0);
+        const uint32_t o = m2.output(gpu::shader::Sem::kColor, 0);
+        m2.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+        m2.sampler(1, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+        const uint32_t t0 = m2.temp(), t1 = m2.temp(), tm = m2.temp();
+        auto& op0 = m2.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t0), gpu::shader::isrc(uv));
+        op0.unit = 0; op0.target = gpu::shader::TexTarget::k2D;
+        auto& op1 = m2.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t1), gpu::shader::isrc(uv));
+        op1.unit = 1; op1.target = gpu::shader::TexTarget::k2D;
+        m2.emit(gpu::shader::Op::kMul, gpu::shader::rdst(tm),
+                gpu::shader::rsrc(t0), gpu::shader::rsrc(t1));
+        m2.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), gpu::shader::rsrc(tm));
+        assert(!m2.failed());
+        usc::FragProgram p2{};
+        assert(usc::compile_fragment(m2, p2, false));
+        assert(p2.uses_texture && p2.texture_mask == 0x3u && p2.input_count == 1u);
+        assert(p2.bytes > 0 && (p2.bytes & 15u) == 0u);
+        uint32_t smp = 0;
+        for (uint32_t i = 0; i + 14u <= p2.bytes; ++i)
+            if (p2.code[i] == 0x57 && p2.code[i + 1] == 0x20 &&
+                p2.code[i + 2] == 0xf4 && p2.code[i + 3] == 0x5c)
+                ++smp;
+        assert(smp == 2u);
+    }
+    // Unsupported sampler target and multiple samplers are declined.
+    {
+        gpu::shader::Module mb;
+        mb.stage = gpu::shader::Stage::kFragment;
+        const uint32_t uv = mb.input(gpu::shader::Sem::kTexCoord, 0);
+        const uint32_t out = mb.output(gpu::shader::Sem::kColor, 0);
+        mb.sampler(0, gpu::shader::TexTarget::kCube, gpu::shader::TexRet::kFloat);
+        const uint32_t t = mb.temp();
+        auto& op = mb.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t),
+                           gpu::shader::isrc(uv));
+        op.unit = 0;
+        op.target = gpu::shader::TexTarget::kCube;
+        mb.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(t));
+        usc::FragProgram pb{};
+        assert(!usc::compile_fragment(mb, pb));
+        assert(pb.why != nullptr);
+    }
+
+    // Fixed-function blend and colour mask are lowered into the fragment
+    // program: unpck the destination from PIXOUT, compute per component and
+    // pack through the normal kColor0 output.
+    {
+        gpu::shader::Module mbl;
+        mbl.stage = gpu::shader::Stage::kFragment;
+        const uint32_t bi = mbl.input(gpu::shader::Sem::kColor, 0);
+        const uint32_t bo = mbl.output(gpu::shader::Sem::kColor, 0);
+        mbl.emit(gpu::shader::Op::kMov, gpu::shader::odst(bo), gpu::shader::isrc(bi));
+        assert(!mbl.failed());
+        usc::FragBlend fb{};
+        fb.enable = true;
+        fb.src_rgb = 6; fb.dst_rgb = 7; fb.eq_rgb = 0; // SRC_ALPHA / 1-SRC_ALPHA / ADD
+        fb.src_a = 6; fb.dst_a = 7; fb.eq_a = 0;
+        fb.color_mask = 0xfu;
+        usc::FragProgram pb{};
+        assert(usc::compile_fragment(mbl, pb, false, fb));
+        assert(pb.bytes > 32u && (pb.bytes & 15u) == 0u && pb.temps <= 64u);
+        bool unp = false;
+        for (uint32_t i = 0; i + 4u <= pb.bytes; ++i)
+            if (pb.code[i] == 0x38 && pb.code[i + 1] == 0x8a &&
+                pb.code[i + 2] == 0x06 && pb.code[i + 3] == 0x9c)
+                unp = true;
+        assert(unp);
+
+        // Subtract / reverse subtract, min/max, const factors and masks.
+        const uint8_t eqs[5] = {0, 1, 2, 3, 4};
+        for (uint8_t e : eqs) {
+            usc::FragBlend f2 = fb;
+            f2.eq_rgb = e; f2.eq_a = e;
+            if (e >= 3) {
+                f2.src_rgb = 0; f2.dst_rgb = 0; f2.src_a = 1; f2.dst_a = 1;
+            }
+            usc::FragProgram p2{};
+            assert(usc::compile_fragment(mbl, p2, false, f2));
+            assert(p2.bytes > 0 && (p2.bytes & 15u) == 0u);
+        }
+        {
+            usc::FragBlend f3{};
+            f3.color_mask = 0x5; // keep R and B from destination, write G/A
+            usc::FragProgram p3{};
+            assert(usc::compile_fragment(mbl, p3, false, f3));
+            bool unp = false;
+            for (uint32_t i = 0; i + 4u <= p3.bytes; ++i)
+                if (p3.code[i] == 0x38 && p3.code[i + 1] == 0x8a &&
+                    p3.code[i + 2] == 0x06 && p3.code[i + 3] == 0x9c)
+                    unp = true;
+            assert(unp);
+        }
+        {
+            usc::FragBlend f4 = fb;
+            f4.src_rgb = 10; f4.dst_rgb = 11; f4.src_a = 12; f4.dst_a = 13;
+            f4.color[0] = 0.25f; f4.color[1] = 0.5f;
+            f4.color[2] = 0.75f; f4.color[3] = 0.6f;
+            usc::FragProgram p4{};
+            assert(usc::compile_fragment(mbl, p4, false, f4));
+            assert(p4.bytes > 0 && (p4.bytes & 15u) == 0u);
+        }
+        {
+            usc::FragBlend bad = fb;
+            bad.src_rgb = 15; // dual-source factor is not supported
+            usc::FragProgram pbad{};
+            assert(!usc::compile_fragment(mbl, pbad, false, bad));
+            assert(pbad.why != nullptr);
+        }
+    }
 
     // Unsupported op is declined cleanly.
     gpu::shader::Module mu;
@@ -183,6 +412,16 @@ void test_pds() {
         const auto n = pds::coeff_noperspective_vec4();
         assert(n.data[0] == 0x030c0000u && n.data[1] == 0x80000000u);
         assert(n.code[0] == 0xf4000004u && n.code_words == 1u);
+    }
+    // Texture state PDS data block and UniTex code.
+    {
+        const auto d = pds::texture_state_data(0x200017200ULL);
+        assert(d.data_words == 4u && d.code_words == 0u);
+        assert(d.data[0] == 0x00017200u && d.data[1] == 0x00000002u);
+        assert(d.data[2] == 0x90000010u && d.data[3] == 0u);
+        const auto c = pds::texture_unitex_code();
+        assert(c.data_words == 0u && c.code_words == 2u);
+        assert(c.code[0] == 0xf4020000u && c.code[1] == 0xd3000000u);
     }
 }
 

@@ -496,18 +496,27 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         }
     }
     if (batch) {
-        if (batch->input >= fins.size()) return false;
-        if (batch->ninputs == 0u) batch->ninputs = 1u;
-        if (batch->ninputs > kMaxRasterInputs || batch->ninputs > fins.size()) return false;
-        for (uint32_t i = 0; i < batch->ninputs; ++i) {
-            const FsIn& fi = fins[i];
-            if (fi.kind != kFsFlat && fi.kind != kFsVary) return false;
-            batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, fi.np};
-            if (i && (fi.kind == kFsFlat) != (fins[0].kind == kFsFlat)) return false;
-            if (i && fi.np != fins[0].np) return false;
+        if (fins.empty()) {
+            // A fragment shader without inputs still occupies one hardware
+            // varying slot; feed it a constant zero varying.
+            batch->input = 0u;
+            batch->ninputs = 1u;
+            batch->inputs[0] = RasterInput{};
+            batch->perspective = false;
+        } else {
+            if (batch->input >= fins.size()) return false;
+            if (batch->ninputs == 0u) batch->ninputs = 1u;
+            if (batch->ninputs > kMaxRasterInputs || batch->ninputs > fins.size()) return false;
+            for (uint32_t i = 0; i < batch->ninputs; ++i) {
+                const FsIn& fi = fins[i];
+                if (fi.kind != kFsFlat && fi.kind != kFsVary) return false;
+                batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, fi.np};
+                if (i && (fi.kind == kFsFlat) != (fins[0].kind == kFsFlat)) return false;
+                if (i && fi.np != fins[0].np) return false;
+            }
+            const FsIn& in = fins[batch->input];
+            batch->perspective = in.kind == kFsVary && !in.np;
         }
-        const FsIn& in = fins[batch->input];
-        batch->perspective = in.kind == kFsVary && !in.np;
         const auto& r = views[0].tri;
         if (r.x1 <= r.x0 || r.y1 <= r.y0) return true;
         batch->clip = {uint32_t(r.x0), uint32_t(r.y0), uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0)};

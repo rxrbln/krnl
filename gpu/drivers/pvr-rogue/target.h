@@ -111,6 +111,198 @@ constexpr uint32_t pbe_state_word1(uint64_t va) {
     return 0x00082000u | static_cast<uint32_t>((va >> 34u) & 0x3fu);
 }
 
+// IPF scissor table entry (two 32-bit words): x/y min/max are inclusive min
+// and exclusive max in pixels.
+constexpr uint32_t scissor_word0(uint32_t x0, uint32_t x1) {
+    return ((x0 & 0xffffu) << 16u) | (x1 & 0xffffu);
+}
+constexpr uint32_t scissor_word1(uint32_t y0, uint32_t y1) {
+    return ((y0 & 0xffffu) << 16u) | (y1 & 0xffffu);
+}
+
+// TA_REGION_CLIP0/1: block-aligned region clip (mode=OUTSIDE, 16-pixel blocks
+// for the BXE 16x16 tile geometry), as programmed by the vendor driver.
+constexpr uint32_t region_clip_align = 16u;
+constexpr uint32_t region_clip0(uint32_t x, uint32_t w) {
+    const uint32_t left = x / region_clip_align;
+    const uint32_t right = w ? ceil_div(x + w, region_clip_align) - 1u : 0u;
+    return 0x80000000u | ((left & 0x1ffu) << 16u) | (right & 0x1ffu);
+}
+constexpr uint32_t region_clip1(uint32_t y, uint32_t h) {
+    const uint32_t top = y / region_clip_align;
+    const uint32_t bottom = h ? ceil_div(y + h, region_clip_align) - 1u : 0u;
+    return ((top & 0x1ffu) << 16u) | (bottom & 0x1ffu);
+}
+
+// ISP front/back ISPA word: depth comparison at bits 17..19, depth write
+// disable at bit 21, stencil reference in bits 0..7.  With depth test off the
+// baseline is ALWAYS with depth writes disabled.
+constexpr uint32_t ispa_word(uint8_t depth_func, bool depth_test, bool depth_write,
+                             uint8_t stencil_ref) {
+    uint32_t v = 0x002e0000u; // ALWAYS, depth write disabled
+    if (depth_test) {
+        v = (uint32_t{depth_func & 7u} << 17u) |
+            (depth_write ? 0u : (1u << 21u));
+    }
+    return v | (uint32_t{stencil_ref} & 0xffu);
+}
+
+// ISP ISPB word with stencil testing disabled: compare ALWAYS, all ops KEEP,
+// both masks zero.
+constexpr uint32_t kIspbStencilOff = 0x0e000000u;
+
+// ISP front/back ISPB word: compare func bits 25..27, fail/zfail/zpass
+// ops at 22..24/19..21/16..18, value mask bits 8..15, write mask bits 0..7.
+constexpr uint32_t ispb_word(uint8_t func, uint8_t fail, uint8_t zfail,
+                             uint8_t zpass, uint8_t mask, uint8_t writemask) {
+    return ((uint32_t{func} & 7u) << 25u) |
+           ((uint32_t{fail} & 7u) << 22u) |
+           ((uint32_t{zfail} & 7u) << 19u) |
+           ((uint32_t{zpass} & 7u) << 16u) |
+           (uint32_t{mask} << 8u) |
+           uint32_t{writemask};
+}
+
+// ISP_ZLSCTL: tile counts, depth format (0 F32Z, 1 24BITINT, 2 16BITINT),
+// depth and force load/store bits, and packed D24S8 stencil load/store.
+constexpr uint64_t zls_word(uint32_t tiles_x, uint32_t tiles_y, uint32_t zfmt,
+                            bool stencil) {
+    uint64_t v = (uint64_t{tiles_x ? tiles_x - 1u : 0u} << 3u) |
+                 (uint64_t{tiles_y ? tiles_y - 1u : 0u} << 27u);
+    v |= (uint64_t{zfmt & 3u} << 23u) | (uint64_t{zfmt & 3u} << 25u);
+    v |= (uint64_t{1} << 15u) | (uint64_t{1} << 19u); // zloaden/zstoreen
+    v |= (uint64_t{1} << 1u) | (uint64_t{1} << 2u);   // forcezload/forcezstore
+    if (stencil) v |= (uint64_t{1} << 14u) | (uint64_t{1} << 18u); // sloaden/sstoreen
+    return v;
+}
+
+// Packed Z24S8 clear: clear the low 24 depth bits when clear_depth is set,
+// merge the high 8 stencil bits with smask when nonzero, preserving the
+// opposite aspect.
+constexpr uint32_t z24s8_clear_word(uint32_t old, bool clear_depth,
+                                    uint32_t depth24, uint8_t stencil,
+                                    uint8_t smask) {
+    uint32_t w = old;
+    if (clear_depth) w = (w & 0xff000000u) | (depth24 & 0xffffffu);
+    if (smask) {
+        const uint32_t hi = (((old >> 24u) & 0xffu) & ~uint32_t{smask}) |
+                            (uint32_t{stencil} & smask);
+        w = (w & 0x00ffffffu) | (hi << 24u);
+    }
+    return w;
+}
+
+// Hardware texture descriptor constants (TEXSTATE_IMAGE_WORD0/1 and
+// TEXSTATE_SAMPLER_WORD0; Mesa 22.1.3 csbgen rogue/texstate.xml).
+enum : uint32_t {
+    kTexFmtA4R4G4B4 = 2u,
+    kTexFmtA1R5G5B5 = 4u,
+    kTexFmtR5G6B5 = 5u,
+    kTexFmtU8U8U8U8 = 12u,
+    kTexSwizSrc0 = 0u,
+    kTexSwizSrc1 = 1u,
+    kTexSwizSrc2 = 2u,
+    kTexSwizSrc3 = 3u,
+    kTexSwizOne = 4u,
+    kTexSwizZero = 5u,
+    kTexWrapRepeat = 0u,
+    kTexWrapFlip = 1u,
+    kTexWrapClampToEdge = 2u,
+    kTexWrapFlipOnceThenClamp = 3u,
+    kTexWrapClampToBorder = 4u,
+    kTexWrapOglClamp = 5u,
+    kTexFilterPoint = 0u,
+    kTexFilterLinear = 1u,
+    kTexSamplerZeroBias = 4095u, // 5.8 signed fixed point encodes 0.0
+};
+
+// Linear texture IMAGE_WORD0 (64-bit): STRIDE layout (textype=4), linear
+// U8U8U8U8/etc format, channel swizzles, width/height minus one, samples.
+// swiz0..3 select the source channel for output components 0..3
+// (R,G,B,A); 4 = one, 5 = zero.
+constexpr uint64_t tex_image_word0(uint32_t width, uint32_t height, uint32_t texformat,
+                                   uint32_t swiz0, uint32_t swiz1, uint32_t swiz2,
+                                   uint32_t swiz3, uint32_t minlod = 0u,
+                                   uint32_t samples = 0u, uint32_t gamma = 0u) {
+    return 4ull | (uint64_t{gamma & 3u} << 3u) | (uint64_t{swiz3 & 7u} << 5u) |
+           (uint64_t{swiz2 & 7u} << 8u) | (uint64_t{swiz1 & 7u} << 11u) |
+           (uint64_t{swiz0 & 7u} << 14u) | (uint64_t{minlod & 0x3ffu} << 17u) |
+           (uint64_t{texformat & 0x7fu} << 27u) |
+           (uint64_t{(width ? width - 1u : 0u) & 0x3fffu} << 34u) |
+           (uint64_t{(height ? height - 1u : 0u) & 0x3fffu} << 48u) |
+           (uint64_t{samples & 3u} << 62u);
+}
+
+// Linear STRIDE_IMAGE_WORD1 (64-bit): row stride in pixels minus one (15
+// bits, so stride_px <= 32768), 4-byte aligned texture address in 32-bit
+// units, alpha MSB flag for RGBA8/BGRA8 byte order, one mip level.
+constexpr uint64_t tex_image_word1(uint32_t stride_px, uint64_t gpu_va,
+                                   bool alpha_msb, uint32_t num_mip_levels = 1u) {
+    const uint64_t texaddr = (gpu_va >> 2u) & ((uint64_t{1} << 38u) - 1u);
+    return (uint64_t{(stride_px ? stride_px - 1u : 0u) & 0x7fffu}) |
+           (texaddr << 16u) | (alpha_msb ? (uint64_t{1} << 59u) : 0ull) |
+           (uint64_t{num_mip_levels & 0xfu} << 60u);
+}
+
+// TEXSTATE_SAMPLER_WORD0 (64-bit, normalized coordinates, first milestone).
+constexpr uint64_t tex_sampler_word0(uint32_t dadjust, uint32_t minlod, uint32_t maxlod,
+                                     uint32_t magfilter, uint32_t minfilter,
+                                     uint32_t mipfilter, uint32_t addrmode_u,
+                                     uint32_t addrmode_v, uint32_t addrmode_w = 0u,
+                                     uint32_t bordercolor = 0u, uint32_t compare = 0u,
+                                     bool lumakey = false, bool lumakey_alphamult = false,
+                                     bool non_normalized = false, uint32_t anisoctl = 0u) {
+    return (uint64_t{dadjust & 0x1fffu}) |
+           (uint64_t{minlod & 0x3ffu} << 13u) |
+           (uint64_t{maxlod & 0x3ffu} << 23u) |
+           (uint64_t{anisoctl & 7u} << 33u) |
+           (uint64_t{magfilter & 3u} << 36u) |
+           (uint64_t{minfilter & 3u} << 38u) |
+           (uint64_t{mipfilter & 1u} << 40u) |
+           (uint64_t{addrmode_u & 7u} << 41u) |
+           (uint64_t{addrmode_v & 7u} << 44u) |
+           (lumakey ? (uint64_t{1} << 47u) : 0ull) |
+           (lumakey_alphamult ? (uint64_t{1} << 48u) : 0ull) |
+           (non_normalized ? (uint64_t{1} << 49u) : 0ull) |
+           (uint64_t{bordercolor & 0x3fu} << 50u) |
+           (uint64_t{addrmode_w & 7u} << 56u) |
+           (uint64_t{compare & 7u} << 59u);
+}
+
+// TA_STATE PPP data word layout after inserting TA_STATE_ISPDBSC and
+// TA_STATE_PDS_TEXTUREDATABASE into the captured baseline (data starts at
+// PPP+0x04; main VDM update covers 21 words at +0x04..+0x54).
+constexpr uint32_t kPppHeaderOff = 0x04u;
+constexpr uint32_t kPppIspCtlOff = 0x08u;
+constexpr uint32_t kPppFrontIspaOff = 0x0cu;
+constexpr uint32_t kPppFrontIspbOff = 0x10u;
+constexpr uint32_t kPppBackIspaOff = 0x14u;
+constexpr uint32_t kPppBackIspbOff = 0x18u;
+constexpr uint32_t kPppIspDbscOff = 0x1cu;
+constexpr uint32_t kPppPdsShaderBaseOff = 0x20u;
+constexpr uint32_t kPppPdsTexUnicodeBaseOff = 0x24u;
+constexpr uint32_t kPppPdsSizeInfo1Off = 0x28u;
+constexpr uint32_t kPppPdsSizeInfo2Off = 0x2cu;
+constexpr uint32_t kPppPdsVaryingBaseOff = 0x30u;
+constexpr uint32_t kPppPdsTextureDataBaseOff = 0x34u;
+constexpr uint32_t kPppRegionClip0Off = 0x38u;
+constexpr uint32_t kPppRegionClip1Off = 0x3cu;
+constexpr uint32_t kPppOutputSelOff = 0x40u;
+constexpr uint32_t kPppVarying0Off = 0x44u;
+constexpr uint32_t kPppVarying1Off = 0x48u;
+constexpr uint32_t kPppVarying2Off = 0x4cu;
+constexpr uint32_t kPppPppCtrlOff = 0x50u;
+constexpr uint32_t kPppStreamOut0Off = 0x54u;
+constexpr uint32_t kPppTerminateHeaderOff = 0x58u;
+constexpr uint32_t kPppTerminate0Off = 0x5cu;
+constexpr uint32_t kPppTerminate1Off = 0x60u;
+constexpr uint32_t kPppBytes = 0x64u;
+constexpr uint32_t kPppMainUpdateWords = 21u; // +0x04..+0x54 inclusive
+constexpr uint32_t kPppHeaderPresIspDbsc = 1u << 5u;
+constexpr uint32_t kPppHeaderPresPdsStatePtr2 = 1u << 8u;
+constexpr uint32_t kPppSizeInfoTextureStateShift = 16u;
+constexpr uint32_t kPppSizeInfo2UscSharedShift = 23u;
+
 // TA_STATE_TERMINATE0/1: 32x32-pixel block render range for the PPP
 // termination update (full target, render_target 0).
 struct PppTerminate {

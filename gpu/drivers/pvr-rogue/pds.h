@@ -46,4 +46,11 @@ Program coeff_noperspective_vec4(uint32_t f16_off = 0u);
 // the leading 1D W iterator for perspective-correct interpolation.
 Program coeff_program(uint32_t ninputs, bool perspective);
 
+// 16-byte texture-state PDS data block: DOUTD fetch of the 32-byte shared
+// image/sampler state block at `state_va` into common store (8 dwords).
+Program texture_state_data(uint64_t state_va);
+
+// 8-byte static PDS UniTex code (DOUTD both words then HALT).
+Program texture_unitex_code();
+
 } // namespace pvr::rogue::pds

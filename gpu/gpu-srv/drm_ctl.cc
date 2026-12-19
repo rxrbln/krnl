@@ -318,8 +318,10 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     // into resident attachments. Keep sample-only textures close to the
     // interpreter when the driver implements only a subset of samplers.
     const bool raster_bo = dev->pipe_raster && ((req.flags & abi::kGemFlagBuffer) ||
-        ((req.flags & abi::kGemFlagTexture) && tex.samples == 1 &&
-         (req.x & (abi::kTexUseTarget | abi::kTexUseDepth | abi::kTexUseStorage))));
+        ((req.flags & abi::kGemFlagTexture) &&
+         (dev->pipe_tex_sys ||
+          (tex.samples == 1 &&
+           (req.x & (abi::kTexUseTarget | abi::kTexUseDepth | abi::kTexUseStorage))))));
     const BoHome home = cpu_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed || raster_bo, host_2d);
     const bool want_vram = home == BoHome::kVram;
     const bool high_texture = want_vram && (req.flags & abi::kGemFlagTexture) &&

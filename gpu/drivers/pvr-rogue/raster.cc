@@ -35,6 +35,14 @@ constexpr uint32_t kGenIdxOff = 0x03000u;
 constexpr uint32_t kGenVtxOff = 0x06000u;
 constexpr uint32_t kGenVdmOff = 0x07000u;
 constexpr uint32_t kGenPppOff = 0x17000u;
+constexpr uint32_t kGenScissorOff = 0x17100u;
+constexpr uint64_t kGenScissorVa = kGeneralVa + kGenScissorOff;
+constexpr uint32_t kGenTexStateOff = 0x17200u; // 32-byte shared image/sampler block
+constexpr uint64_t kGenTexStateVa = kGeneralVa + kGenTexStateOff;
+// Free PDS heap offsets (pds.cpu maps PDS heap +0x4000); 16-byte aligned.
+constexpr uint32_t kPdsPageOff = 0x00004000u;
+constexpr uint32_t kPdsTexDataOff = 0x00000600u;
+constexpr uint32_t kPdsUniTexOff = 0x00000640u;
 constexpr uint64_t kGenVheapVa = kGeneralVa + 0x23000ULL;
 constexpr uint64_t kGenMlistVa = kGeneralVa + 0x24000ULL;
 constexpr uint64_t kGenCallStackVa = kGeneralVa + 0x30000ULL;
@@ -99,6 +107,8 @@ struct Runtime {
     uint32_t fl_count[3]{};
     uint32_t draws = 0;
     uint32_t failures = 0;
+    uint32_t retries = 0;
+    bool aux_inited = false;
 };
 
 Runtime g_r{};
@@ -262,59 +272,91 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
                const Target& tgt) {
     uint8_t* const aux = d.aux;
     constexpr uint32_t kZeroEnd = 0x1B800u;
-    __builtin_memset(aux + kRenderCtxOff, 0, kZeroEnd - kRenderCtxOff);
-
-    // Render context: TA common context, 3D common context, zeroed static state.
     uint8_t* const rc = aux + kRenderCtxOff;
-    fill_common_context(rc, kTaCtlOff, kTaCcbOff, kTaStateOff, fw::kFwDmGeom, 2u);
-    fill_common_context(rc + fw::kFwCommonCtxSize, k3dCtlOff, k3dCcbOff, k3dStateOff, fw::kFwDm3D, 3u);
-    uint8_t* const st = rc + 0x160u;
-    for (uint32_t core = 0; core < 2u; ++core) {
-        uint8_t* const core_st = st + core * 0xb8u;
-        // Each GEOM core needs its own VDM/TA context state buffers and a
-        // valid VDM resume buffer (vendor allocates distinct 256-byte state
-        // blocks; a zero resume address faults at VA 0 on context restore).
-        const uint64_t vdm_base = kGenVdmStateVa + uint64_t{core} * 0x200ULL;
-        const uint64_t vdm_resume = vdm_base + 0x100ULL;
-        const uint64_t ta_base = kGenTaStateVa + uint64_t{core} * 0x100ULL;
-        wr64(core_st, 0x00u, vdm_base);
-        wr64(core_st, 0x08u, vdm_resume);
-        wr64(core_st, 0x10u, ta_base);
-        for (uint32_t slot = 0; slot < 2u; ++slot) {
-            uint8_t* const cs = core_st + 0x18u + slot * 0x50u;
-            wr64(cs, 0x00u, (uint64_t{cs::kSrStoreTask0Hi} << 32) | cs::kSrStoreTask0Lo);
-            wr64(cs, 0x08u, cs::kSrStoreTask1);
-            wr64(cs, 0x10u, (uint64_t{cs::kPtStoreStream2} << 32) | cs::kPtStoreStream1);
-            wr64(cs, 0x18u, (uint64_t{cs::kSrLoadTask0Hi} << 32) | cs::kSrLoadTask0Lo);
-            wr64(cs, 0x20u, cs::kSrLoadTask1);
-            wr64(cs, 0x28u, (uint64_t{cs::kPtResumeStream2} << 32) | cs::kPtResumeStream1);
+    if (!g_r.aux_inited) {
+        __builtin_memset(aux + kRenderCtxOff, 0, kZeroEnd - kRenderCtxOff);
+
+        // Render context: TA common context, 3D common context and static
+        // state are created once; the firmware owns parts of them (context
+        // state nodes, PM page-catalogue bases in HWRTDATA, freelist cursors,
+        // cleanup counters), so they must persist across draws.
+        fill_common_context(rc, kTaCtlOff, kTaCcbOff, kTaStateOff, fw::kFwDmGeom, 2u);
+        fill_common_context(rc + fw::kFwCommonCtxSize, k3dCtlOff, k3dCcbOff, k3dStateOff,
+                            fw::kFwDm3D, 3u);
+        uint8_t* const st = rc + 0x160u;
+        for (uint32_t core = 0; core < 2u; ++core) {
+            uint8_t* const core_st = st + core * 0xb8u;
+            // Each GEOM core needs its own VDM/TA context state buffers and a
+            // valid VDM resume buffer (vendor allocates distinct 256-byte state
+            // blocks; a zero resume address faults at VA 0 on context restore).
+            const uint64_t vdm_base = kGenVdmStateVa + uint64_t{core} * 0x200ULL;
+            const uint64_t vdm_resume = vdm_base + 0x100ULL;
+            const uint64_t ta_base = kGenTaStateVa + uint64_t{core} * 0x100ULL;
+            wr64(core_st, 0x00u, vdm_base);
+            wr64(core_st, 0x08u, vdm_resume);
+            wr64(core_st, 0x10u, ta_base);
+            for (uint32_t slot = 0; slot < 2u; ++slot) {
+                uint8_t* const cs = core_st + 0x18u + slot * 0x50u;
+                wr64(cs, 0x00u, (uint64_t{cs::kSrStoreTask0Hi} << 32) | cs::kSrStoreTask0Lo);
+                wr64(cs, 0x08u, cs::kSrStoreTask1);
+                wr64(cs, 0x10u, (uint64_t{cs::kPtStoreStream2} << 32) | cs::kPtStoreStream1);
+                wr64(cs, 0x18u, (uint64_t{cs::kSrLoadTask0Hi} << 32) | cs::kSrLoadTask0Lo);
+                wr64(cs, 0x20u, cs::kSrLoadTask1);
+                wr64(cs, 0x28u, (uint64_t{cs::kPtResumeStream2} << 32) | cs::kPtResumeStream1);
+            }
         }
+
+        for (uint32_t core = 0; core < 2u; ++core)
+            wr64(aux, kTaStateOff + core * 0x28u + 8u, kGenCallStackVa + uint64_t{core} * 8u);
+
+        // HWRTDATA host-owned fields. Firmware-owned fields (PM page-catalogue
+        // bases, stack pointers, HWRTData flags/state, cleanup counters and
+        // freelist cursors) start zero and are never reset by the host.
+        uint8_t* const hw = aux + kHwrtOff;
+        wr64(hw, 0x000u, kGenMlistVa);
+        wr32(hw, 0x044u, aux_fw(kHwrtCommonOff));
+        wr32(hw, 0x048u, 0u);
+        wr32(hw, 0x04cu, 0u);
+        wr32(hw, 0x050u, aux_fw(kFreelistOff + 0u * 0x40u));
+        wr32(hw, 0x054u, aux_fw(kFreelistOff + 1u * 0x40u));
+        wr32(hw, 0x058u, aux_fw(kFreelistOff + 2u * 0x40u));
+        wr64(hw, 0x068u, kGenVheapVa);
+        wr32(hw, 0x070u + 0x08u, 0u);
+        wr32(hw, 0x070u + 0x18u, 1u);
+        wr64(hw, 0x090u, kGenTpcVa);
+        wr64(hw, 0x098u, 0u);
+        wr64(hw, 0x0a0u, kGenRgnVa);
+        wr64(hw, 0x0a8u, 0u);
+
+        for (uint32_t i = 0; i < 3u; ++i) {
+            uint8_t* const fls = aux + kFreelistOff + i * 0x40u;
+            const uint64_t table_va = kFreelistTableVa + uint64_t{i} * mmu::kPageSize;
+            const uint32_t pages = g_r.fl_count[i];
+            wr64(fls, 0x00u, table_va);
+            wr64(fls, 0x08u, table_va);
+            wr32(fls, 0x10u, pages - 1u);
+            wr32(fls, 0x14u, pages);
+            wr32(fls, 0x18u, 0u);
+            wr32(fls, 0x1cu, pages);
+            wr32(fls, 0x20u, 0u);
+            wr32(fls, 0x24u, 0u);
+            wr32(fls, 0x28u, i + 1u); // freelist IDs are non-zero (0 = none)
+            wr32(fls, 0x2cu, 0u);
+            wr32(fls, 0x30u, 0u);
+            wr32(fls, 0x34u, 0u);
+            wr32(fls, 0x38u, 0u);
+        }
+        g_r.aux_inited = true;
     }
 
+    // Per-draw CCB control blocks are reused from offset 0 (we wait for the
+    // previous job to finish before rewriting them); keep the wrap mask.
+    __builtin_memset(aux + kTaCtlOff, 0, kTaCcbOff - kTaCtlOff);
     wr32(aux, kTaCtlOff + fw::kFwCccbCtlWrapMask, fw::kAuxClientCcbBytes - 1u);
     wr32(aux, k3dCtlOff + fw::kFwCccbCtlWrapMask, fw::kAuxClientCcbBytes - 1u);
 
-    for (uint32_t core = 0; core < 2u; ++core)
-        wr64(aux, kTaStateOff + core * 0x28u + 8u, kGenCallStackVa + uint64_t{core} * 8u);
-
-    // HWRTDATA.
-    uint8_t* const hw = aux + kHwrtOff;
-    wr64(hw, 0x000u, kGenMlistVa);
-    wr32(hw, 0x044u, aux_fw(kHwrtCommonOff));
-    wr32(hw, 0x048u, 0u);
-    wr32(hw, 0x04cu, 0u);
-    wr32(hw, 0x050u, aux_fw(kFreelistOff + 0u * 0x40u));
-    wr32(hw, 0x054u, aux_fw(kFreelistOff + 1u * 0x40u));
-    wr32(hw, 0x058u, aux_fw(kFreelistOff + 2u * 0x40u));
-    wr64(hw, 0x068u, kGenVheapVa);
-    wr32(hw, 0x070u + 0x08u, 0u);
-    wr32(hw, 0x070u + 0x18u, 1u);
-    wr64(hw, 0x090u, kGenTpcVa);
-    wr64(hw, 0x098u, 0u);
-    wr64(hw, 0x0a0u, kGenRgnVa);
-    wr64(hw, 0x0a8u, 0u);
-
-    // HWRTDATA_COMMON parameterized for the linear single-sample target.
+    // HWRTDATA_COMMON target-dependent fields (bTACachesNeedZeroing at +0x00
+    // and firmware state stay untouched).
     const MtileInfo m = mtile_info(tgt.width, tgt.height);
     uint8_t* const hc = aux + kHwrtCommonOff;
     wr32(hc, 0x004u, screen_pixel_max(tgt.width, tgt.height));
@@ -329,29 +371,11 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     wr32(hc, 0x030u, m.te_mtile2);
     wr32(hc, 0x04cu, m.rgn_header_size);
     wr32(hc, 0x050u, m.isp_mtile_size);
-
-    for (uint32_t i = 0; i < 3u; ++i) {
-        uint8_t* const fls = aux + kFreelistOff + i * 0x40u;
-        const uint64_t table_va = kFreelistTableVa + uint64_t{i} * mmu::kPageSize;
-        const uint32_t pages = g_r.fl_count[i];
-        wr64(fls, 0x00u, table_va);
-        wr64(fls, 0x08u, table_va);
-        wr32(fls, 0x10u, pages - 1u);
-        wr32(fls, 0x14u, pages);
-        wr32(fls, 0x18u, 0u);
-        wr32(fls, 0x1cu, pages);
-        wr32(fls, 0x20u, 0u);
-        wr32(fls, 0x24u, 0u);
-        wr32(fls, 0x28u, i);
-        wr32(fls, 0x2cu, 0u);
-        wr32(fls, 0x30u, 0u);
-        wr32(fls, 0x34u, 0u);
-        wr32(fls, 0x38u, 0u);
-    }
     (void)gen;
 
     // TA CCB: CMDTA + UPDATE, 0x68 bytes.
     uint8_t* const ta_ccb = aux + kTaCcbOff;
+    __builtin_memset(ta_ccb, 0, 0x68u);
     write_ccb_header(ta_ccb, 0u, fw::kFwCcbCmdGeom, cap::kCapCmdTa_size);
     __builtin_memcpy(ta_ccb + 0x10u, cap::kCapCmdTa, cap::kCapCmdTa_size);
     wr32(ta_ccb, 0x10u + 0x04u, aux_fw(kHwrtOff));
@@ -362,12 +386,16 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     // 3D CCB: CMD3D + UPDATE, 0x168 bytes.
     uint8_t* const ccb3d = aux + k3dCcbOff;
     const uint32_t base = 0x10u;
+    __builtin_memset(ccb3d, 0, 0x168u);
     write_ccb_header(ccb3d, 0u, fw::kFwCcbCmd3D, cap::kCapCmd3d_size);
     __builtin_memcpy(ccb3d + base, cap::kCapCmd3d, cap::kCapCmd3d_size);
     wr32(ccb3d, base + 0x04u, aux_fw(kHwrtOff));
     wr32(ccb3d, base + 0x10u, 0x00001ff9u); // USC_PIXEL_OUTPUT_CTRL
-    wr32(ccb3d, base + 0x28u, 0x00000300u); // ISP_BGOBJVALS: preserve background
-    wr32(ccb3d, base + 0x30u, 0x80033000u); // ISP_CTL
+    wr32(ccb3d, base + 0x28u, 0x00000300u); // ISP_BGOBJVALS: preserve background (load-op)
+    wr32(ccb3d, base + 0x30u, 0x80033000u); // ISP_CTL: 4 tiles in flight
+    // RGXFWIF_3DREGISTERS.u3DReg_ISP_SCISSOR_BASE (s3DRegs + 0x38):
+    // pointer to the per-job IPF scissor table in the general heap.
+    wr64(ccb3d, base + 0x48u, kGenScissorVa);
     // PBE_WORD0/1 for the target address, format, stride and crop.
     const uint32_t stride_px = tgt.pitch / 4u;
     const uint64_t pbe0 = tgt.bgra ? pbe_word0_bgra8(stride_px) : pbe_word0_rgba8(stride_px);
@@ -375,22 +403,19 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     wr64(ccb3d, base + 0x78u, pbe0);
     wr64(ccb3d, base + 0x80u, pbe1);
     if (tgt.depth_fmt != DepthFormat::kNone) {
-        // RGXFWIF_3DREGISTERS: ISP_ZLSCTL at s3DRegs+0x50 (payload 0x60),
-        // ISP_ZLOAD_STORE_BASE at payload 0x68.
         const uint32_t tx = (tgt.depth_width + 15u) / 16u;
         const uint32_t ty = (tgt.depth_height + 15u) / 16u;
-        uint64_t zls = (uint64_t{tx - 1u} << 3u) | (uint64_t{ty - 1u} << 27u);
         uint32_t zfmt = 0u; // F32Z
         if (tgt.depth_fmt == DepthFormat::kZ24Unorm) zfmt = 1u;      // 24BITINT
         else if (tgt.depth_fmt == DepthFormat::kZ16Unorm) zfmt = 2u; // 16BITINT
-        zls |= (uint64_t{zfmt} << 23u) | (uint64_t{zfmt} << 25u);
-        zls |= (uint64_t{1} << 15u) | (uint64_t{1} << 19u); // zloaden/zstoreen
-        zls |= (uint64_t{1} << 1u) | (uint64_t{1} << 2u);   // forcezload/forcezstore
-        wr64(ccb3d, base + 0x60u, zls);
+        const bool packed_stencil = tgt.depth_fmt == DepthFormat::kZ24Unorm;
+        wr64(ccb3d, base + 0x60u, zls_word(tx, ty, zfmt, packed_stencil));
         wr64(ccb3d, base + 0x68u, tgt.depth_va);
-        wr64(ccb3d, base + 0x70u, 0u);
-        wr32(ccb3d, base + 0x130u, 0x00000080u); // RENDERFLAGS_DEPTHBUFFER
+        wr64(ccb3d, base + 0x70u, packed_stencil ? tgt.depth_va : 0u);
+        wr32(ccb3d, base + 0x130u,
+             packed_stencil ? 0x00000180u : 0x00000080u); // RENDERFLAGS_DEPTHBUFFER [+ STENCIL]
         wr32(ccb3d, base + 0x134u, 0u);
+        wr32(ccb3d, base + 0x138u, 0u); // ui32SLSStride
     }
     // Mirror PDS_PR_BGND into PDS_BGND for the minimal firmware path.
     __builtin_memcpy(ccb3d + base + 0x100u, ccb3d + base + 0x118u, 24u);
@@ -478,11 +503,13 @@ void dump_hwr_diag(abi::IoRing& ring, const RogueDevice& d) {
     }
 }
 
-bool kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
-                   uint32_t cw_off, uint32_t ufo_off, uint32_t ufo_val,
-                   bool is_ta, const char* name) {
+enum class KickResult { kOk, kReset, kFailed };
+
+KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
+                         uint32_t cw_off, uint32_t ufo_off, uint32_t ufo_val,
+                         bool is_ta, const char* name) {
     wr32(d.aux, ufo_off, kUfoSentinel);
-    if (!flush_range(d.aux + ufo_off, 4u)) return false;
+    if (!flush_range(d.aux + ufo_off, 4u)) return KickResult::kFailed;
     if (is_ta) program_cs_regs(d);
     rt::program_bases();
     const uint32_t resets_before = rogue_reset_count();
@@ -498,7 +525,7 @@ bool kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
     if (!rogue_kccb_submit(ring, cmd, sizeof(cmd), 500u, &slot, &rtn)) {
         usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" kick failed")
             .s(" slot=").u(slot).s(" rtn=0x").x(rtn);
-        return false;
+        return KickResult::kFailed;
     }
     uint32_t ufo = 0, ms = 0;
     for (;;) {
@@ -530,10 +557,8 @@ bool kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
             .s(" usc0=0x").x(static_cast<uint32_t>(read_cr64(d, fw::kRegUscCodeBase0) >> 32))
             .x(static_cast<uint32_t>(read_cr64(d, fw::kRegUscCodeBase0)));
         dump_hwr_diag(ring, d);
-        return false;
+        return resets_after != resets_before ? KickResult::kReset : KickResult::kFailed;
     }
-    // Wait for the firmware to consume the whole render-context CCB block
-    // before reinitialising the render context for the next draw.
     const uint32_t ctl_off = is_ta ? kTaCtlOff : k3dCtlOff;
     bool ctl_done = false;
     for (uint32_t w = 0; w <= 200u; ++w) {
@@ -551,10 +576,8 @@ bool kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
         const uint32_t dep = rd32(d.aux, ctl_off + fw::kFwCccbCtlDepOffset);
         usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" ctl wait failed")
             .s(" ro=").u(ro).s(" dep=").u(dep).s(" want=").u(cw_off);
-        return false;
+        return KickResult::kFailed;
     }
-    // The firmware clears the PDS/USC execution-base CRs after its post-job
-    // context restore; wait for that before the next host rewrite/reinit.
     if (d.mmio_va) {
         bool restored = false;
         for (uint32_t w = 0; w <= 200u; ++w) {
@@ -570,10 +593,8 @@ bool kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
         if (!restored)
             usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" restore wait timeout");
     }
-    // Let the post-job restore finish completely before the next job rewrites
-    // the execution bases and render contexts.
-    usr::sleep_ms(ring, 5u);
-    return true;
+    usr::sleep_ms(ring, 10u);
+    return KickResult::kOk;
 }
 
 uint32_t input_count(const usc::FragProgram& frag) {
@@ -617,33 +638,33 @@ void write_vdm(const Dma& gen, uint32_t index_count, const usc::FragProgram& fra
     const uint32_t unified = (dwords + 3u) / 4u;
     const uint32_t w5 = (max_inst << 25u) | ((unified & 0x1ffu) << 10u) | (1u << 6u) | 2u;
     const uint32_t w[] = {
-        0x00001302u, 0x00017004u,
+        // Main PPP state update: 21 words (two more than the captured
+        // baseline for TA_STATE_ISPDBSC and TA_STATE_PDS_TEXTUREDATABASE) at
+        // General+0x17004.
+        0x00001502u, 0x00017004u,
         0x4c000000u | (cam_size << 7u), 0x00004400u, 0x00004420u,
         out_count,
         w5,
         (0x78020602u & ~0xffu) | (static_cast<uint32_t>(kGenIbVa >> 32) & 0xffu),
         static_cast<uint32_t>(kGenIbVa),
         index_count,
-        0x00000302u, 0x00017050u,
+        // Secondary 3-word PPP update (TA_STATE_TERMINATE0/1) at
+        // General+0x17058, shifted after the inserted ISPDBSC and
+        // TEXTUREDATABASE words.
+        0x00000302u, 0x00017058u,
         0xc0000000u,
     };
     for (uint32_t i = 0; i < 13u; ++i) wr32(gen.cpu, kGenVdmOff + i * 4u, w[i]);
 }
 
-uint64_t tex_image_word0(const Target& tgt) {
-    const uint64_t swiz0 = tgt.bgra ? 2u : 0u;
-    const uint64_t swiz1 = 1u;
-    const uint64_t swiz2 = tgt.bgra ? 0u : 2u;
-    const uint64_t swiz3 = 3u;
-    return 4ull | (swiz3 << 5) | (swiz2 << 8) | (swiz1 << 11) | (swiz0 << 14) |
-           (12ull << 27) | (uint64_t{tgt.width - 1u} << 34u) |
-           (uint64_t{tgt.height - 1u} << 48u);
+uint64_t target_tex_image_word0(const Target& tgt) {
+    return tex_image_word0(tgt.width, tgt.height, kTexFmtU8U8U8U8,
+                           tgt.bgra ? kTexSwizSrc2 : kTexSwizSrc0, kTexSwizSrc1,
+                           tgt.bgra ? kTexSwizSrc0 : kTexSwizSrc2, kTexSwizSrc3);
 }
 
-uint64_t tex_image_word1(const Target& tgt) {
-    const uint64_t stride = tgt.pitch / 4u - 1u;
-    const uint64_t addr_field = ((tgt.gpu_va >> 2u) & ((uint64_t{1} << 38u) - 1u)) << 16u;
-    return (uint64_t{1} << 60u) | (uint64_t{1} << 59u) | addr_field | (stride & 0x7fffull);
+uint64_t target_tex_image_word1(const Target& tgt) {
+    return tex_image_word1(tgt.pitch / 4u, tgt.gpu_va, true, 1u);
 }
 
 void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
@@ -654,13 +675,16 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     wr32(usc.cpu, 0x486u, pbe_state_word0(tgt.gpu_va));
     wr32(usc.cpu, 0x498u, pbe_state_word1(tgt.gpu_va));
     // Background/load-op texture state samples the target surface itself.
-    wr64(usc.cpu, 0x550u, tex_image_word0(tgt));
-    wr64(usc.cpu, 0x558u, tex_image_word1(tgt));
+    wr64(usc.cpu, 0x550u, target_tex_image_word0(tgt));
+    wr64(usc.cpu, 0x558u, target_tex_image_word1(tgt));
     // Vertex fetch points at the runtime vertex arena.
     store_pds_prog(pds.cpu, 0x400u, pds::vertex_passthrough(0x18000u, kGenVbVa, vertex_dwords(frag)));
     // Triangle pixel kick and non-perspective Gouraud coefficient program.
     store_pds_prog(pds.cpu, 0x0a0u, pds::pixel_kick(0x19000u, frag.temps));
     store_pds_prog(pds.cpu, 0x0d0u, pds::coeff_program(input_count(frag), frag.perspective));
+    // Texture-state PDS data block and static UniTex fetch code.
+    store_pds_prog(pds.cpu, kPdsTexDataOff, pds::texture_state_data(kGenTexStateVa), false);
+    store_pds_prog(pds.cpu, kPdsUniTexOff, pds::texture_unitex_code(), true);
     {
         const uint32_t nin = input_count(frag);
         const uint32_t dwords = vertex_dwords(frag);
@@ -690,8 +714,56 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     for (uint32_t i = 0; i < frag.bytes; ++i)
         usc.cpu[0x1000u + i] = frag.code[i];
 
-    // PPP state (captured baseline patched for the 4-component varying and target).
+    // PPP state (captured baseline patched for the 4-component varying, target,
+    // scissor and texture state).  Insert TA_STATE_ISPDBSC right after the ISP
+    // state words and, after VARYINGBASE, insert TA_STATE_PDS_TEXTUREDATABASE,
+    // shifting the remaining fields by one dword each.  The secondary
+    // terminate update moves from +0x50 to +0x58 (main update: 21 words).
     copy_blob(gen.cpu, kGenPppOff, 0x1000u, cap::kCapPpp, cap::kCapPpp_size);
+    for (uint32_t off = 0x54u;; off -= 4u) {
+        wr32(gen.cpu, kGenPppOff + off + 4u, rd32(gen.cpu, kGenPppOff + off));
+        if (off == 0x1cu) break;
+    }
+    wr32(gen.cpu, kGenPppOff + kPppIspDbscOff, 0u); // TA_STATE_ISPDBSC: scindex=0, dbindex=0
+    for (uint32_t off = 0x5cu;; off -= 4u) {
+        wr32(gen.cpu, kGenPppOff + off + 4u, rd32(gen.cpu, kGenPppOff + off));
+        if (off == kPppPdsTextureDataBaseOff) break;
+    }
+    // Set pres_ispctl_dbsc (header bit 5) and pres_pds_state_ptr2 (header bit
+    // 8), plus TA_STATE_ISPCTL.scenable.
+    wr32(gen.cpu, kGenPppOff + kPppHeaderOff,
+         rd32(gen.cpu, kGenPppOff + kPppHeaderOff) |
+             kPppHeaderPresIspDbsc | kPppHeaderPresPdsStatePtr2);
+    wr32(gen.cpu, kGenPppOff + kPppIspCtlOff,
+         rd32(gen.cpu, kGenPppOff + kPppIspCtlOff) | (1u << 16u));
+
+    // Shared image/sampler state block in General heap, 32 bytes per sampler
+    // unit: sampler at sh0 (two qwords) and image at sh4 (two qwords) for unit
+    // 0, then sh8/sh12 for unit 1.  Always store a valid image state (the
+    // target image when no sampler is active).
+    const uint64_t target_img0 = target_tex_image_word0(tgt);
+    const uint64_t target_img1 = target_tex_image_word1(tgt);
+    for (uint32_t u = 0; u < usc::kMaxTextureUnits; ++u) {
+        const TextureState& tx = tgt.tex[u];
+        const uint32_t off = kGenTexStateOff + u * 0x20u;
+        wr64(gen.cpu, off + 0x00u, tx.enabled ? tx.sampler_word0 : 0u);
+        wr64(gen.cpu, off + 0x08u, tx.enabled ? tx.sampler_word1 : 0u);
+        wr64(gen.cpu, off + 0x10u, tx.enabled ? tx.image_word0 : target_img0);
+        wr64(gen.cpu, off + 0x18u, tx.enabled ? tx.image_word1 : target_img1);
+    }
+
+    const uint32_t clip_x = tgt.clip_w ? tgt.clip_x : 0u;
+    const uint32_t clip_y = tgt.clip_h ? tgt.clip_y : 0u;
+    const uint32_t clip_w = tgt.clip_w ? tgt.clip_w : tgt.width;
+    const uint32_t clip_h = tgt.clip_h ? tgt.clip_h : tgt.height;
+    wr32(gen.cpu, kGenScissorOff, scissor_word0(clip_x, clip_x + clip_w));
+    wr32(gen.cpu, kGenScissorOff + 4u, scissor_word1(clip_y, clip_y + clip_h));
+
+    // PDS state pointers into the PDS heap (pds.cpu maps PDS heap +0x4000).
+    wr32(gen.cpu, kGenPppOff + kPppPdsTexUnicodeBaseOff, kPdsPageOff + kPdsUniTexOff);
+    wr32(gen.cpu, kGenPppOff + kPppPdsVaryingBaseOff, kPdsPageOff + 0x0d0u);
+    wr32(gen.cpu, kGenPppOff + kPppPdsTextureDataBaseOff, kPdsPageOff + kPdsTexDataOff);
+
     const uint32_t nin = input_count(frag);
     const uint32_t out_count = vertex_dwords(frag) + (frag.perspective ? 1u : 0u);
     const uint32_t niter = nin + (frag.perspective ? 1u : 0u);
@@ -699,22 +771,44 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     const uint32_t pds_vary_field = coeff_dwords / 4u;
     const uint32_t coeff_regs = (frag.perspective ? 4u : 0u) + 16u * nin;
     const uint32_t usc_vary_field = (coeff_regs + 15u) / 16u;
-    wr32(gen.cpu, kGenPppOff + 0x24u, ((pds_vary_field & 0x3fu) << 10u) |
-                                      ((usc_vary_field & 0x3fu) << 4u));
-    wr32(gen.cpu, kGenPppOff + 0x38u, out_count << 24u); // OUTPUT_SEL vtxsize
-    wr32(gen.cpu, kGenPppOff + 0x3cu, out_count - 4u);   // TA_STATE_VARYING0 f32_linear
+    // The fragment texture state program loads 8 shared dwords per sampler
+    // unit (sampler s0..s3 + image s4..s7).  The 0xff9-style size field needs
+    // one unit per shared dword on this core (values below the loaded size
+    // corrupt the sampler state when the background/load-op shader is also
+    // active).
+    const bool frag_textured = frag.uses_texture;
+    wr32(gen.cpu, kGenPppOff + kPppPdsSizeInfo1Off,
+         ((pds_vary_field & 0x3fu) << 10u) |
+             ((usc_vary_field & 0x3fu) << 4u) |
+             ((frag_textured ? 1u : 0u) << kPppSizeInfoTextureStateShift) | 1u);
+    wr32(gen.cpu, kGenPppOff + kPppPdsSizeInfo2Off,
+         (frag_textured ? 8u * usc::kMaxTextureUnits : 0u) << kPppSizeInfo2UscSharedShift);
+    wr32(gen.cpu, kGenPppOff + kPppRegionClip0Off, region_clip0(clip_x, clip_w));
+    wr32(gen.cpu, kGenPppOff + kPppRegionClip1Off, region_clip1(clip_y, clip_h));
+    wr32(gen.cpu, kGenPppOff + kPppOutputSelOff, out_count << 24u); // OUTPUT_SEL vtxsize
+    wr32(gen.cpu, kGenPppOff + kPppVarying0Off, out_count - 4u);    // TA_STATE_VARYING0 f32_linear
     // PPP state data starts at +0x04: header +0x04, ISPCTL +0x08,
-    // front ISPA +0x0c, front ISPB +0x10, back ISPA +0x14, back ISPB +0x18.
-    uint32_t ispa = 0x002e0000u; // ALWAYS, depth write disabled
-    if (tgt.depth_fmt != DepthFormat::kNone && tgt.depth_test) {
-        ispa = (uint32_t{tgt.depth_func & 7u} << 17u) |
-               (tgt.depth_write ? 0u : (1u << 21u));
-    }
-    wr32(gen.cpu, kGenPppOff + 0x0cu, ispa);
-    wr32(gen.cpu, kGenPppOff + 0x14u, ispa);
+    // front ISPA +0x0c, front ISPB +0x10, back ISPA +0x14, back ISPB +0x18,
+    // ISPDBSC +0x1c, PDS shaderbase +0x20, texunicodebase +0x24,
+    // sizeinfo1/2 +0x28/+0x2c, varyingbase +0x30, texturedatabase +0x34,
+    // region clip +0x38/+0x3c, output selects +0x40, varying words
+    // +0x44..+0x4c, PPP control +0x50, stream out +0x54, terminate header
+    // +0x58 and terminate words +0x5c/+0x60.
+    const uint32_t ispa = ispa_word(tgt.depth_func,
+                                    tgt.depth_fmt != DepthFormat::kNone && tgt.depth_test,
+                                    tgt.depth_write,
+                                    tgt.stencil_test ? tgt.stencil_ref : 0);
+    wr32(gen.cpu, kGenPppOff + kPppFrontIspaOff, ispa);
+    wr32(gen.cpu, kGenPppOff + kPppBackIspaOff, ispa);
+    const uint32_t ispb = tgt.stencil_test
+                              ? ispb_word(tgt.stencil_func, tgt.stencil_fail, tgt.stencil_zfail,
+                                          tgt.stencil_zpass, tgt.stencil_mask, tgt.stencil_wmask)
+                              : kIspbStencilOff;
+    wr32(gen.cpu, kGenPppOff + kPppFrontIspbOff, ispb);
+    wr32(gen.cpu, kGenPppOff + kPppBackIspbOff, ispb);
     const PppTerminate term = ppp_terminate(tgt.width, tgt.height);
-    wr32(gen.cpu, kGenPppOff + 0x54u, term.word0);
-    wr32(gen.cpu, kGenPppOff + 0x58u, term.word1);
+    wr32(gen.cpu, kGenPppOff + kPppTerminate0Off, term.word0);
+    wr32(gen.cpu, kGenPppOff + kPppTerminate1Off, term.word1);
 }
 
 bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, const Dma& ib,
@@ -729,7 +823,9 @@ bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, c
            flush_range(usc_static.cpu, 8u) &&
            flush_range(gen.cpu + 0x2000u, 8u) &&
            flush_range(gen.cpu + kGenVdmOff, 0x40u) &&
-           flush_range(gen.cpu + kGenPppOff, 0x60u) &&
+           flush_range(gen.cpu + kGenPppOff, kPppBytes) &&
+           flush_range(gen.cpu + kGenTexStateOff, 32u * usc::kMaxTextureUnits) &&
+           flush_range(gen.cpu + kGenScissorOff, 8u) &&
            flush_range(gen.cpu + kFreelistTableOff, 3u * mmu::kPageSize) &&
            flush_range(vb.cpu, vertex_count * vertex_stride(frag)) &&
            flush_range(ib.cpu, vertex_count * 2u);
@@ -829,10 +925,13 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
     if (vertex_count == 0 || vertex_count > kMaxVertices || (vertex_count % 3u) != 0u) return false;
     if (tgt.width == 0 || tgt.height == 0 || tgt.width > 4096u || tgt.height > 4096u) return false;
     if (tgt.pitch == 0 || (tgt.pitch & 7u) != 0u || tgt.pitch < tgt.width * 4u) return false;
+    if (tgt.clip_w && (tgt.clip_x > tgt.width || tgt.clip_w > tgt.width - tgt.clip_x)) return false;
+    if (tgt.clip_h && (tgt.clip_y > tgt.height || tgt.clip_h > tgt.height - tgt.clip_y)) return false;
     if ((tgt.gpu_va & 3u) != 0u || (tgt.gpu_va >> 40) != 0u) return false;
     if (frag.bytes == 0 || frag.bytes > usc::FragProgram::kMaxBytes) return false;
+    if (tgt.stencil_test && tgt.depth_fmt != DepthFormat::kZ24Unorm) return false;
     if (tgt.depth_fmt != DepthFormat::kNone) {
-        if (!tgt.depth_test) return false;
+        if (!tgt.depth_test && !tgt.stencil_test) return false;
         if ((tgt.depth_va & 15u) != 0u || (tgt.depth_va >> 40) != 0u) return false;
         if (tgt.depth_width == 0 || tgt.depth_height == 0 ||
             tgt.depth_width > 4096u || tgt.depth_height > 4096u) return false;
@@ -852,60 +951,74 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
         log_rt("target buffers too small", rgn_bytes, tpc_bytes);
         return false;
     }
-    copy_static_per_draw(d, g_r.gen, g_r.pds, g_r.usc, g_r.pdcs, g_r.usccs,
-                         g_r.halt, g_r.usc_static);
-    setup_aux(d, g_r.gen, tgt);
-    write_ppp(g_r.gen, g_r.pds, g_r.usc, tgt, frag);
     const uint32_t vstride = vertex_stride(frag);
     if (input_count(frag) > 1u && !extra_inputs) return false;
     if (static_cast<uint64_t>(vertex_count) * vstride > g_r.vb.bytes()) return false;
-    write_vdm(g_r.gen, vertex_count, frag);
-    write_geometry(g_r.vb, g_r.ib, vertices, vertex_count, frag, extra_inputs);
-    __builtin_memset(g_r.rgn.cpu, 0, rgn_bytes);
-    __builtin_memset(g_r.tpc.cpu, 0, tpc_bytes);
-    if (!flush_range(g_r.rgn.cpu, rgn_bytes) || !flush_range(g_r.tpc.cpu, tpc_bytes)) {
-        log_rt("target buffer flush failed");
-        ++g_r.failures;
-        g_r.hw_lost = true;
-        return false;
-    }
-    if (!flush_draw_resources(d, g_r.gen, g_r.vb, g_r.ib, g_r.pds, g_r.usc, g_r.pdcs, g_r.usccs,
-                              g_r.halt, g_r.usc_static, vertex_count, frag)) {
-        log_rt("resource flush failed");
-        ++g_r.failures;
-        g_r.hw_lost = true;
-        return false;
-    }
     // Callers flush CPU-written ranges before submitting (host_to_gpu targets
     // are written by the GPU through SLC-bypassing PTEs); CPU visibility of
     // the results is established by the pipe resolve hook on readback.
     (void)target_bytes;
-    if (!rt::slc_flush_inval()) {
-        log_rt("SLC flush/inval failed");
-        ++g_r.failures;
-        g_r.hw_lost = true;
-        return false;
+    constexpr uint32_t kMaxAttempts = 4u;
+    for (uint32_t attempt = 0;; ++attempt) {
+        copy_static_per_draw(d, g_r.gen, g_r.pds, g_r.usc, g_r.pdcs, g_r.usccs,
+                             g_r.halt, g_r.usc_static);
+        setup_aux(d, g_r.gen, tgt);
+        write_ppp(g_r.gen, g_r.pds, g_r.usc, tgt, frag);
+        write_vdm(g_r.gen, vertex_count, frag);
+        write_geometry(g_r.vb, g_r.ib, vertices, vertex_count, frag, extra_inputs);
+        __builtin_memset(g_r.rgn.cpu, 0, rgn_bytes);
+        __builtin_memset(g_r.tpc.cpu, 0, tpc_bytes);
+        if (!flush_range(g_r.rgn.cpu, rgn_bytes) || !flush_range(g_r.tpc.cpu, tpc_bytes)) {
+            log_rt("target buffer flush failed");
+            ++g_r.failures;
+            g_r.hw_lost = true;
+            return false;
+        }
+        if (!flush_draw_resources(d, g_r.gen, g_r.vb, g_r.ib, g_r.pds, g_r.usc, g_r.pdcs, g_r.usccs,
+                                  g_r.halt, g_r.usc_static, vertex_count, frag)) {
+            log_rt("resource flush failed");
+            ++g_r.failures;
+            g_r.hw_lost = true;
+            return false;
+        }
+        if (!rt::slc_flush_inval()) {
+            log_rt("SLC flush/inval failed");
+            ++g_r.failures;
+            g_r.hw_lost = true;
+            return false;
+        }
+        const KickResult ta = kick_and_wait(ring, d, aux_fw(kRenderCtxOff), 0x68u,
+                                            kTaUfoOff, kTaUfoVal, true, "ta");
+        if (ta != KickResult::kOk) {
+            if (ta == KickResult::kReset && attempt + 1u < kMaxAttempts) {
+                ++g_r.retries;
+                usr::sleep_ms(ring, 5u);
+                continue;
+            }
+            ++g_r.failures;
+            g_r.hw_lost = true;
+            return false;
+        }
+        const KickResult d3 = kick_and_wait(ring, d, aux_fw(kRenderCtxOff + fw::kFwCommonCtxSize),
+                                            0x168u, k3dUfoOff, k3dUfoVal, false, "3d");
+        if (d3 != KickResult::kOk) {
+            if (d3 == KickResult::kReset && attempt + 1u < kMaxAttempts) {
+                ++g_r.retries;
+                usr::sleep_ms(ring, 5u);
+                continue;
+            }
+            ++g_r.failures;
+            g_r.hw_lost = true;
+            return false;
+        }
+        ++g_r.draws;
+        return true;
     }
-    const bool ok_ta = kick_and_wait(ring, d, aux_fw(kRenderCtxOff), 0x68u,
-                                     kTaUfoOff, kTaUfoVal, true, "ta");
-    if (!ok_ta) {
-        ++g_r.failures;
-        g_r.hw_lost = true;
-        return false;
-    }
-    const bool ok_3d = kick_and_wait(ring, d, aux_fw(kRenderCtxOff + fw::kFwCommonCtxSize), 0x168u,
-                                     k3dUfoOff, k3dUfoVal, false, "3d");
-    if (!ok_3d) {
-        ++g_r.failures;
-        g_r.hw_lost = true;
-        return false;
-    }
-    ++g_r.draws;
-    return true;
 }
 
 uint32_t draw_count() { return g_r.draws; }
 uint32_t failure_count() { return g_r.failures; }
+uint32_t retry_count() { return g_r.retries; }
 
 bool selftest(abi::IoRing& ring) {
     if (!init(ring)) return false;
@@ -1085,24 +1198,113 @@ bool selftest(abi::IoRing& ring) {
             const bool s4 = submit(nt, frag, nv, 3u);
             (void)rt::flush_gpu_range(gvad, half * 2u);
             const uint32_t p4 = pxs[32u * W + 32u], d4 = dps[32u * W + 32u];
-            const bool good = s1 && s2 && s3 && s4 &&
+            uint32_t changed = 0, first_i = 0, first_v = 0;
+            uint32_t hi_bad = 0;
+            for (uint32_t i = 0; i < W * H; ++i) {
+                if (dps[i] != 0x5AFFFFFFu) { if (!changed) { first_i = i; first_v = dps[i]; } ++changed; }
+                if ((dps[i] >> 24u) != 0x5Au && !hi_bad) hi_bad = i + 1u;
+            }
+            const bool hi_ok = hi_bad == 0u && changed > 0u && changed < W * H;
+            const bool good = s1 && s2 && s3 && s4 && hi_ok &&
                               p1 == 0xffff0000u && (d1 & 0xffffffu) == 0x00800000u &&
                               p2 == 0xffff0000u && d2 == d1 &&
                               p3 == 0xff00ff00u && (d3 & 0xffffffu) == 0x00400000u &&
                               p4 == 0xff00ff00u && d4 == d3;
-            uint32_t changed = 0, first_i = 0, first_v = 0;
-            for (uint32_t i = 0; i < W * H; ++i)
-                if (dps[i] != 0x5AFFFFFFu) { if (!changed) { first_i = i; first_v = dps[i]; } ++changed; }
             usr::KlogLine(ring).s("[pvr-rogue] raster depth=").s(good ? "ok" : "BAD")
                 .s(" sub=").s(s1 ? "1" : "0").s(s2 ? "1" : "0").s(s3 ? "1" : "0")
                 .s(" p1=0x").x(p1).s(" p2=0x").x(p2).s(" p3=0x").x(p3)
                 .s(" d1=0x").x(d1).s(" d2=0x").x(d2).s(" d3=0x").x(d3)
                 .s(" p4=0x").x(p4).s(" d4=0x").x(d4)
-                .s(" chg=").u(changed).s(" fi=").u(first_i).s(" fv=0x").x(first_v);
+                .s(" chg=").u(changed).s(" fi=").u(first_i).s(" fv=0x").x(first_v)
+                .s(" hi=").s(hi_bad ? "BAD" : "ok");
             if (!good) ok = false;
             rt::sys_give(offd);
         } else {
             usr::KlogLine(ring).s("[pvr-rogue] raster depth alloc failed");
+            ok = false;
+        }
+    }
+    // Packed Z24S8 stencil: ALWAYS/REPLACE write, EQUAL gate and fail op.
+    {
+        const uint32_t W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t half = pitch * H;
+        uint64_t offs = 0;
+        uint8_t* cpus = nullptr;
+        uint64_t gvas = 0;
+        const bool alloc = rt::sys_take(half * 2u, offs, cpus) &&
+                           rt::host_to_gpu(reinterpret_cast<uintptr_t>(cpus), half * 2u, gvas);
+        if (alloc) {
+            volatile uint32_t* pxs = reinterpret_cast<volatile uint32_t*>(cpus);
+            volatile uint32_t* dps = reinterpret_cast<volatile uint32_t*>(cpus + half);
+            for (uint32_t i = 0; i < W * H; ++i) {
+                pxs[i] = 0xA1B2C3D4u;
+                dps[i] = 0x00FFFFFFu; // depth 1.0, stencil 0
+            }
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(gvas, half * 2u);
+            const float tri[3][2] = {{8, 8}, {56, 8}, {32, 56}};
+            const float green[4] = {0, 1, 0, 1}, red[4] = {1, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
+            auto draw_st = [&](bool full, const float color[4], uint8_t func, uint8_t fail,
+                               uint8_t zfail, uint8_t zpass, uint8_t ref) {
+                gpu::sw::RasterVertex sv[6]{};
+                const uint32_t n = full ? 6u : 3u;
+                const float quad[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                          {float(W), float(H)}, {0, float(H)}, {0, 0}};
+                for (uint32_t k = 0; k < n; ++k) {
+                    sv[k].x = full ? quad[k][0] : tri[k][0];
+                    sv[k].y = full ? quad[k][1] : tri[k][1];
+                    sv[k].z = 0.5f;
+                    sv[k].inv_w = 1.0f;
+                    for (uint32_t j = 0; j < 4u; ++j) sv[k].value[j] = color[j];
+                }
+                Target st{gvas, W, H, pitch, true};
+                st.depth_va = gvas + half;
+                st.depth_width = W; st.depth_height = H; st.depth_pitch = pitch;
+                st.depth_fmt = DepthFormat::kZ24Unorm;
+                st.depth_test = false; st.depth_write = false;
+                st.stencil_test = true;
+                st.stencil_func = func; st.stencil_fail = fail;
+                st.stencil_zfail = zfail; st.stencil_zpass = zpass;
+                st.stencil_ref = ref; st.stencil_mask = 0xff; st.stencil_wmask = 0xff;
+                return submit(st, frag, sv, n);
+            };
+            // ALWAYS / zpass REPLACE 1 inside the triangle.
+            const bool s1 = draw_st(false, green, 7u, 0u, 0u, 2u, 1u);
+            (void)rt::flush_gpu_range(gvas, half * 2u);
+            const uint32_t pin1 = pxs[20u * W + 32u], pout1 = pxs[4u * W + 4u];
+            const uint32_t din1 = dps[20u * W + 32u], dout1 = dps[4u * W + 4u];
+            // EQUAL 1 / KEEP: only the triangle interior gets red.
+            const bool s2 = draw_st(true, red, 2u, 0u, 0u, 0u, 1u);
+            (void)rt::flush_gpu_range(gvas, half * 2u);
+            const uint32_t pin2 = pxs[20u * W + 32u], pout2 = pxs[4u * W + 4u];
+            // EQUAL 2 / fail REPLACE 2: all fail the test, stencil becomes 2, colour stays.
+            const bool s3 = draw_st(true, blue, 2u, 2u, 0u, 0u, 2u);
+            (void)rt::flush_gpu_range(gvas, half * 2u);
+            const uint32_t pin3 = pxs[20u * W + 32u], pout3 = pxs[4u * W + 4u];
+            const uint32_t din3 = dps[20u * W + 32u], dout3 = dps[4u * W + 4u];
+            // EQUAL 2 / KEEP: now all pass and turn blue.
+            const bool s4 = draw_st(true, blue, 2u, 0u, 0u, 0u, 2u);
+            (void)rt::flush_gpu_range(gvas, half * 2u);
+            const uint32_t pin4 = pxs[20u * W + 32u], pout4 = pxs[4u * W + 4u];
+            const bool good = s1 && s2 && s3 && s4 &&
+                              pin1 == 0xff00ff00u && pout1 == 0xA1B2C3D4u &&
+                              (din1 >> 24) == 1u && (dout1 >> 24) == 0u &&
+                              pin2 == 0xffff0000u && pout2 == 0xA1B2C3D4u &&
+                              pin3 == 0xffff0000u && pout3 == 0xA1B2C3D4u &&
+                              (din3 >> 24) == 2u && (dout3 >> 24) == 2u &&
+                              pin4 == 0xff0000ffu && pout4 == 0xff0000ffu;
+            usr::KlogLine(ring).s("[pvr-rogue] raster stencil=").s(good ? "ok" : "BAD")
+                .s(" sub=").s(s1 ? "1" : "0").s(s2 ? "1" : "0").s(s3 ? "1" : "0")
+                .s(" pin1=0x").x(pin1).s(" pout1=0x").x(pout1)
+                .s(" din1=0x").x(din1).s(" dout1=0x").x(dout1)
+                .s(" pin2=0x").x(pin2).s(" pout2=0x").x(pout2)
+                .s(" pin3=0x").x(pin3).s(" pout3=0x").x(pout3)
+                .s(" din3=0x").x(din3).s(" dout3=0x").x(dout3)
+                .s(" pin4=0x").x(pin4).s(" pout4=0x").x(pout4);
+            if (!good) ok = false;
+            rt::sys_give(offs);
+        } else {
+            usr::KlogLine(ring).s("[pvr-rogue] raster stencil alloc failed");
             ok = false;
         }
     }
@@ -1267,6 +1469,597 @@ bool selftest(abi::IoRing& ring) {
                 if (!good2n) ok = false;
                 rt::sys_give(offp);
             } else { ok = false; }
+        }
+    }
+    // Single 2D RGBA8 linear texture: 16x16 with four 8x8 colour quadrants,
+    // sampled by a compiled fragment IR (sampler + kTex + kMul) through the
+    // shared PDS texture-state block.
+    {
+        const uint32_t TW = 16u, TH = 16u, TPITCH = TW * 4u;
+        const uint32_t W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t src_bytes = TPITCH * TH, bytes = pitch * H;
+        uint64_t soff = 0, toff = 0;
+        uint8_t* scpu = nullptr;
+        uint8_t* tcpu = nullptr;
+        uint64_t sgva = 0, tgva = 0;
+        const bool alloc = rt::sys_take(src_bytes, soff, scpu) &&
+                           rt::sys_take(bytes, toff, tcpu) &&
+                           rt::host_to_gpu(reinterpret_cast<uintptr_t>(scpu), src_bytes, sgva) &&
+                           rt::host_to_gpu(reinterpret_cast<uintptr_t>(tcpu), bytes, tgva);
+        if (alloc) {
+            volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(scpu);
+            volatile uint32_t* tp = reinterpret_cast<volatile uint32_t*>(tcpu);
+            for (uint32_t y = 0; y < TH; ++y)
+                for (uint32_t x = 0; x < TW; ++x)
+                    sp[y * TW + x] = (y < 8u ? (x < 8u ? 0xff0000ffu : 0xff00ff00u)
+                                             : (x < 8u ? 0xffff0000u : 0xffffffffu));
+            for (uint32_t i = 0; i < W * H; ++i) tp[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(sgva, src_bytes);
+            (void)rt::flush_gpu_range(tgva, bytes);
+
+            gpu::shader::Module tm;
+            tm.stage = gpu::shader::Stage::kFragment;
+            const uint32_t uv = tm.input(gpu::shader::Sem::kTexCoord, 0);
+            const uint32_t tout = tm.output(gpu::shader::Sem::kColor, 0);
+            tm.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+            const uint32_t ts = tm.temp();
+            auto& texop = tm.emit(gpu::shader::Op::kTex, gpu::shader::rdst(ts),
+                                  gpu::shader::isrc(uv));
+            texop.unit = 0;
+            texop.target = gpu::shader::TexTarget::k2D;
+            const uint32_t one = tm.imm_f(1.0f, 1.0f, 1.0f, 1.0f);
+            const uint32_t tm2 = tm.temp();
+            tm.emit(gpu::shader::Op::kMul, gpu::shader::rdst(tm2),
+                    gpu::shader::rsrc(ts), gpu::shader::msrc(one));
+            tm.emit(gpu::shader::Op::kMov, gpu::shader::odst(tout),
+                    gpu::shader::rsrc(tm2));
+            usc::FragProgram tf{};
+            const bool comp = !tm.failed() && usc::compile_fragment(tm, tf, false) &&
+                              tf.uses_texture && tf.texture_unit == 0u && tf.input_count == 1u;
+            if (!comp) {
+                usr::KlogLine(ring).s("[pvr-rogue] raster tex=compile fail");
+                ok = false;
+            } else {
+                gpu::sw::RasterVertex qv[6]{};
+                const float qp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                        {float(W), float(H)}, {0, float(H)}, {0, 0}};
+                for (uint32_t i = 0; i < 6u; ++i) {
+                    qv[i].x = qp[i][0];
+                    qv[i].y = qp[i][1];
+                    qv[i].z = 0.5f;
+                    qv[i].inv_w = 1.0f;
+                    qv[i].value[0] = qp[i][0] / float(W);
+                    qv[i].value[1] = qp[i][1] / float(H);
+                    qv[i].value[2] = 0.0f;
+                    qv[i].value[3] = 1.0f;
+                }
+                TextureState tsx{};
+                tsx.enabled = true;
+                tsx.image_word0 = tex_image_word0(TW, TH, kTexFmtU8U8U8U8,
+                                                  kTexSwizSrc0, kTexSwizSrc1,
+                                                  kTexSwizSrc2, kTexSwizSrc3);
+                tsx.image_word1 = tex_image_word1(TPITCH / 4u, sgva, true, 1u);
+                tsx.sampler_word0 = tex_sampler_word0(kTexSamplerZeroBias, 0u, 0u,
+                                                      kTexFilterPoint, kTexFilterPoint,
+                                                      0u, kTexWrapClampToEdge,
+                                                      kTexWrapClampToEdge);
+                tsx.sampler_word1 = 0u;
+                Target tt{tgva, W, H, pitch, false};
+                tt.tex[0] = tsx;
+                const bool sub = submit(tt, tf, qv, 6u);
+                (void)rt::flush_gpu_range(tgva, bytes);
+                const auto at = [&](uint32_t x, uint32_t y) {
+                    return tp[uint32_t{y} * W + x];
+                };
+                uint32_t bad = 0;
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) {
+                        const uint32_t want = (y < 32u ? (x < 32u ? 0xff0000ffu : 0xff00ff00u)
+                                                       : (x < 32u ? 0xffff0000u : 0xffffffffu));
+                        if (at(x, y) != want) ++bad;
+                    }
+                const bool good = sub && bad == 0u;
+                usr::KlogLine(ring).s("[pvr-rogue] raster tex=")
+                    .s(good ? "ok" : "BAD")
+                    .s(sub ? " sub=ok" : " sub=fail")
+                    .s(" bad=").u(bad);
+                if (!good) ok = false;
+            }
+            rt::sys_give(soff);
+            rt::sys_give(toff);
+        } else {
+            if (scpu) rt::sys_give(soff);
+            if (tcpu) rt::sys_give(toff);
+            usr::KlogLine(ring).s("[pvr-rogue] raster tex alloc failed");
+            ok = false;
+        }
+    }
+    // Constant fragment shader with no varying inputs (inactive/dummy slot).
+    {
+        const uint32_t W = 32u, H = 32u, pitch = W * 4u, bytes = pitch * H;
+        uint64_t offn = 0; uint8_t* cpun = nullptr; uint64_t gvan = 0;
+        if (rt::sys_take(bytes, offn, cpun) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(cpun), bytes, gvan)) {
+            volatile uint32_t* pxn = reinterpret_cast<volatile uint32_t*>(cpun);
+            for (uint32_t i = 0; i < W * H; ++i) pxn[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(gvan, bytes);
+            gpu::shader::Module m0;
+            m0.stage = gpu::shader::Stage::kFragment;
+            const uint32_t o0 = m0.output(gpu::shader::Sem::kColor, 0);
+            const uint32_t c0 = m0.imm_f(0.25f, 0.5f, 0.75f, 1.0f);
+            m0.emit(gpu::shader::Op::kMov, gpu::shader::odst(o0), gpu::shader::msrc(c0));
+            usc::FragProgram p0{};
+            const bool comp = !m0.failed() && usc::compile_fragment(m0, p0, false) &&
+                              p0.input_count == 0u;
+            gpu::sw::RasterVertex v0[6]{};
+            const float p0p[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                     {float(W), float(H)}, {0, float(H)}, {0, 0}};
+            for (uint32_t i = 0; i < 6u; ++i) {
+                v0[i].x = p0p[i][0]; v0[i].y = p0p[i][1];
+                v0[i].z = 0.5f; v0[i].inv_w = 1.0f;
+            }
+            Target tn{gvan, W, H, pitch, false};
+            const bool sub = comp && submit(tn, p0, v0, 6u);
+            (void)rt::flush_gpu_range(gvan, bytes);
+            const uint32_t got = pxn[(H / 2u) * W + W / 2u];
+            const bool good = sub && got == 0xffbf8040u;
+            usr::KlogLine(ring).s("[pvr-rogue] raster noinput=").s(good ? "ok" : "BAD")
+                .s(sub ? " sub=ok" : " sub=fail")
+                .s(comp ? "" : " compile=fail")
+                .s(" got=0x").x(got).s(" want=0xffbf8040");
+            if (!good) ok = false;
+            rt::sys_give(offn);
+        } else {
+            ok = false;
+        }
+    }
+    // 16-bit texture formats: R5G6B5, A4R4G4B4 and A1R5G5B5.
+    {
+        const uint32_t TW = 16u, TH = 16u, TPITCH = TW * 2u;
+        const uint32_t W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t sbytes = TPITCH * TH, tbytes = pitch * H;
+        uint64_t soff = 0, toff = 0;
+        uint8_t* scpu = nullptr; uint8_t* tcpu = nullptr;
+        uint64_t sgva = 0, tgva = 0;
+        if (rt::sys_take(sbytes, soff, scpu) && rt::sys_take(tbytes, toff, tcpu) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(scpu), sbytes, sgva) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(tcpu), tbytes, tgva)) {
+            volatile uint16_t* sp16 = reinterpret_cast<volatile uint16_t*>(scpu);
+            volatile uint32_t* tp16 = reinterpret_cast<volatile uint32_t*>(tcpu);
+            gpu::shader::Module tm16;
+            tm16.stage = gpu::shader::Stage::kFragment;
+            const uint32_t uv = tm16.input(gpu::shader::Sem::kTexCoord, 0);
+            const uint32_t tout = tm16.output(gpu::shader::Sem::kColor, 0);
+            tm16.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+            const uint32_t ts = tm16.temp();
+            auto& texop = tm16.emit(gpu::shader::Op::kTex, gpu::shader::rdst(ts),
+                                    gpu::shader::isrc(uv));
+            texop.unit = 0; texop.target = gpu::shader::TexTarget::k2D;
+            tm16.emit(gpu::shader::Op::kMov, gpu::shader::odst(tout), gpu::shader::rsrc(ts));
+            usc::FragProgram tf16{};
+            const bool comp = !tm16.failed() && usc::compile_fragment(tm16, tf16, false) &&
+                              tf16.uses_texture && tf16.texture_unit == 0u;
+            const auto word = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+                return (a << 24u) | (b << 16u) | (g << 8u) | r;
+            };
+            uint32_t bad = 0, cases = 0; bool subok = true;
+            auto run_case = [&](const char* tag, uint32_t hw_fmt, bool alpha_msb,
+                                const uint32_t swiz[4], const uint16_t src_q[4],
+                                const uint32_t want_q[4]) {
+                ++cases;
+                for (uint32_t y = 0; y < TH; ++y)
+                    for (uint32_t x = 0; x < TW; ++x)
+                        sp16[y * TW + x] = src_q[(y < 8u ? 0u : 2u) + (x < 8u ? 0u : 1u)];
+                asm volatile("fence iorw, iorw" ::: "memory");
+                (void)rt::flush_gpu_range(sgva, sbytes);
+                for (uint32_t i = 0; i < W * H; ++i) tp16[i] = 0xA1B2C3D4u;
+                asm volatile("fence iorw, iorw" ::: "memory");
+                (void)rt::flush_gpu_range(tgva, tbytes);
+                gpu::sw::RasterVertex qv[6]{};
+                const float qp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                        {float(W), float(H)}, {0, float(H)}, {0, 0}};
+                for (uint32_t i = 0; i < 6u; ++i) {
+                    qv[i].x = qp[i][0]; qv[i].y = qp[i][1];
+                    qv[i].z = 0.5f; qv[i].inv_w = 1.0f;
+                    qv[i].value[0] = qp[i][0] / float(W);
+                    qv[i].value[1] = qp[i][1] / float(H);
+                    qv[i].value[2] = 0.5f; qv[i].value[3] = 0.5f;
+                }
+                TextureState tsx{};
+                tsx.enabled = true;
+                tsx.image_word0 = tex_image_word0(TW, TH, hw_fmt,
+                                                  swiz[0], swiz[1], swiz[2], swiz[3]);
+                tsx.image_word1 = tex_image_word1(TPITCH / 2u, sgva, alpha_msb, 1u);
+                tsx.sampler_word0 = tex_sampler_word0(kTexSamplerZeroBias, 0u, 0u,
+                                                      kTexFilterPoint, kTexFilterPoint,
+                                                      0u, kTexWrapClampToEdge,
+                                                      kTexWrapClampToEdge);
+                tsx.sampler_word1 = 0u;
+                Target tt{tgva, W, H, pitch, false};
+                tt.tex[0] = tsx;
+                const bool sub = comp && submit(tt, tf16, qv, 6u);
+                subok = subok && sub;
+                (void)rt::flush_gpu_range(tgva, tbytes);
+                uint32_t cbad = 0;
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) {
+                        const uint32_t got = tp16[y * W + x];
+                        const uint32_t want = want_q[(y < 32u ? 0u : 2u) + (x < 32u ? 0u : 1u)];
+                        if (got != want) ++cbad;
+                    }
+                bad += cbad;
+                usr::KlogLine(ring).s("[pvr-rogue] raster tex16 ").s(tag)
+                    .s(cbad == 0u ? "=ok" : "=BAD").s(" bad=").u(cbad);
+                (void)word;
+            };
+            static const uint32_t sw_rgb[4] = {kTexSwizSrc2, kTexSwizSrc1, kTexSwizSrc0, kTexSwizOne};
+            static const uint32_t sw_rgba[4] = {kTexSwizSrc2, kTexSwizSrc1, kTexSwizSrc0, kTexSwizSrc3};
+            {
+                const uint16_t sq[4] = {0xFFE0u, 0x001Fu, 0xFFFFu, 0xF800u}; // yel, blue, white, red
+                const uint32_t wq[4] = {
+                    word(255, 255, 0, 255), word(0, 0, 255, 255),
+                    word(255, 255, 255, 255), word(255, 0, 0, 255)};
+                run_case("rgb565", kTexFmtR5G6B5, false, sw_rgb, sq, wq);
+            }
+            {
+                const uint16_t sq[4] = {0xFF00u, 0xF0F0u, 0xF00Fu, 0x8FFFu};
+                const uint32_t wq[4] = {
+                    word(255, 0, 0, 255), word(0, 255, 0, 255),
+                    word(0, 0, 255, 255), word(255, 255, 255, 136)};
+                run_case("rgba4", kTexFmtA4R4G4B4, true, sw_rgba, sq, wq);
+            }
+            {
+                const uint16_t sq[4] = {0xFC00u, 0x83E0u, 0x801Fu, 0x7FFFu};
+                const uint32_t wq[4] = {
+                    word(255, 0, 0, 255), word(0, 255, 0, 255),
+                    word(0, 0, 255, 255), word(255, 255, 255, 0)};
+                run_case("rgb5a1", kTexFmtA1R5G5B5, true, sw_rgba, sq, wq);
+            }
+            const bool good = comp && subok && bad == 0u;
+            usr::KlogLine(ring).s("[pvr-rogue] raster tex16=").s(good ? "ok" : "BAD")
+                .s(subok ? " sub=ok" : " sub=fail").s(comp ? "" : " compile=fail")
+                .s(" cases=").u(cases).s(" bad=").u(bad);
+            if (!good) ok = false;
+            rt::sys_give(soff);
+            rt::sys_give(toff);
+        } else {
+            ok = false;
+        }
+    }
+    // Two 2D float samplers bound to units 0 and 1, multiplied together.
+    {
+        const uint32_t TW = 16u, TH = 16u, TPITCH = TW * 4u;
+        const uint32_t W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t sbytes = TPITCH * TH, tbytes = pitch * H;
+        uint64_t s0off = 0, s1off = 0, toff = 0;
+        uint8_t *s0cpu = nullptr, *s1cpu = nullptr, *tcpu = nullptr;
+        uint64_t s0gva = 0, s1gva = 0, tgva = 0;
+        if (rt::sys_take(sbytes, s0off, s0cpu) && rt::sys_take(sbytes, s1off, s1cpu) &&
+            rt::sys_take(tbytes, toff, tcpu) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(s0cpu), sbytes, s0gva) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(s1cpu), sbytes, s1gva) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(tcpu), tbytes, tgva)) {
+            volatile uint32_t* s0p = reinterpret_cast<volatile uint32_t*>(s0cpu);
+            volatile uint32_t* s1p = reinterpret_cast<volatile uint32_t*>(s1cpu);
+            volatile uint32_t* tp = reinterpret_cast<volatile uint32_t*>(tcpu);
+            for (uint32_t y = 0; y < TH; ++y)
+                for (uint32_t x = 0; x < TW; ++x) {
+                    s0p[y * TW + x] = (y < 8u ? (x < 8u ? 0xff0000ffu : 0xff00ff00u)
+                                              : (x < 8u ? 0xffff0000u : 0xffffffffu));
+                    s1p[y * TW + x] = 0xff808080u;
+                }
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(s0gva, sbytes);
+            (void)rt::flush_gpu_range(s1gva, sbytes);
+            for (uint32_t i = 0; i < W * H; ++i) tp[i] = 0xA1B2C3D4u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            (void)rt::flush_gpu_range(tgva, tbytes);
+            gpu::shader::Module m2t;
+            m2t.stage = gpu::shader::Stage::kFragment;
+            const uint32_t uv = m2t.input(gpu::shader::Sem::kTexCoord, 0);
+            const uint32_t out2 = m2t.output(gpu::shader::Sem::kColor, 0);
+            m2t.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+            m2t.sampler(1, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+            const uint32_t t0 = m2t.temp(), t1 = m2t.temp(), tm2 = m2t.temp();
+            auto& op0 = m2t.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t0), gpu::shader::isrc(uv));
+            op0.unit = 0; op0.target = gpu::shader::TexTarget::k2D;
+            auto& op1 = m2t.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t1), gpu::shader::isrc(uv));
+            op1.unit = 1; op1.target = gpu::shader::TexTarget::k2D;
+            m2t.emit(gpu::shader::Op::kMul, gpu::shader::rdst(tm2),
+                     gpu::shader::rsrc(t0), gpu::shader::rsrc(t1));
+            m2t.emit(gpu::shader::Op::kMov, gpu::shader::odst(out2), gpu::shader::rsrc(tm2));
+            usc::FragProgram tf2{};
+            const bool comp = !m2t.failed() && usc::compile_fragment(m2t, tf2, false) &&
+                              tf2.uses_texture && tf2.texture_mask == 0x3u;
+            gpu::sw::RasterVertex qv[6]{};
+            const float qp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                    {float(W), float(H)}, {0, float(H)}, {0, 0}};
+            for (uint32_t i = 0; i < 6u; ++i) {
+                qv[i].x = qp[i][0]; qv[i].y = qp[i][1];
+                qv[i].z = 0.5f; qv[i].inv_w = 1.0f;
+                qv[i].value[0] = qp[i][0] / float(W);
+                qv[i].value[1] = qp[i][1] / float(H);
+                qv[i].value[2] = 0.5f; qv[i].value[3] = 0.5f;
+            }
+            TextureState tsx{};
+            tsx.enabled = true;
+            tsx.image_word0 = tex_image_word0(TW, TH, kTexFmtU8U8U8U8,
+                                              kTexSwizSrc0, kTexSwizSrc1,
+                                              kTexSwizSrc2, kTexSwizSrc3);
+            tsx.sampler_word0 = tex_sampler_word0(kTexSamplerZeroBias, 0u, 0u,
+                                                  kTexFilterPoint, kTexFilterPoint,
+                                                  0u, kTexWrapClampToEdge,
+                                                  kTexWrapClampToEdge);
+            tsx.sampler_word1 = 0u;
+            Target tt{tgva, W, H, pitch, false};
+            tsx.image_word1 = tex_image_word1(TPITCH / 4u, s0gva, true, 1u);
+            tt.tex[0] = tsx;
+            tsx.image_word1 = tex_image_word1(TPITCH / 4u, s1gva, true, 1u);
+            tt.tex[1] = tsx;
+            const bool sub = comp && submit(tt, tf2, qv, 6u);
+            (void)rt::flush_gpu_range(tgva, tbytes);
+            const uint32_t want_q[4] = {0xff000080u, 0xff008000u, 0xff800000u, 0xff808080u};
+            uint32_t bad = 0;
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) {
+                    const uint32_t got = tp[y * W + x];
+                    const uint32_t want = want_q[(y < 32u ? 0u : 2u) + (x < 32u ? 0u : 1u)];
+                    bool close = true;
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        const int ga = int((got >> (8u * c)) & 0xffu);
+                        const int wa = int((want >> (8u * c)) & 0xffu);
+                        const int d = ga > wa ? ga - wa : wa - ga;
+                        if (d > 2) close = false;
+                    }
+                    if (!close) ++bad;
+                }
+            const bool good = sub && bad == 0u;
+            usr::KlogLine(ring).s("[pvr-rogue] raster mtex=").s(good ? "ok" : "BAD")
+                .s(sub ? " sub=ok" : " sub=fail")
+                .s(comp ? "" : " compile=fail").s(" bad=").u(bad);
+            if (!good) ok = false;
+            rt::sys_give(s0off);
+            rt::sys_give(s1off);
+            rt::sys_give(toff);
+        } else {
+            usr::KlogLine(ring).s("[pvr-rogue] raster mtex alloc failed");
+            ok = false;
+        }
+    }
+    // Fixed-function blending and colour mask lowered into the fragment
+    // program (PIXOUT preload via unpck.u8888, scalar blend math, pack).
+    {
+        const uint32_t W = 64u, H = 64u, pitch = W * 4u;
+        const uint32_t bytes = pitch * H;
+        uint64_t offb = 0;
+        uint8_t* cpub = nullptr;
+        uint64_t gvab = 0;
+        if (rt::sys_take(bytes, offb, cpub) &&
+            rt::host_to_gpu(reinterpret_cast<uintptr_t>(cpub), bytes, gvab)) {
+            volatile uint32_t* pxb = reinterpret_cast<volatile uint32_t*>(cpub);
+            const uint32_t fill = 0xC0804020u; // R=0x20 G=0x40 B=0x80 A=0xc0
+            float df[4];
+            for (uint32_t c = 0; c < 4u; ++c)
+                df[c] = static_cast<float>((fill >> (8u * c)) & 0xffu) / 255.0f;
+            struct BC {
+                const char* tag;
+                usc::FragBlend fb;
+                float src[4];
+            };
+            BC cases[16]{};
+            uint32_t nc = 0;
+            const auto plain = [] {
+                usc::FragBlend f{};
+                f.color_mask = 0xfu;
+                return f;
+            };
+            const auto blend = [&](const char* tag, usc::FragBlend f,
+                                   float r, float g, float b, float a) {
+                f.enable = true;
+                BC& c = cases[nc++];
+                c.tag = tag; c.fb = f;
+                c.src[0] = r; c.src[1] = g; c.src[2] = b; c.src[3] = a;
+            };
+            {
+                // SRC_ALPHA / 1-SRC_ALPHA over.
+                usc::FragBlend f = plain();
+                f.src_rgb = 6; f.dst_rgb = 7; f.src_a = 6; f.dst_a = 7;
+                blend("alpha_over", f, 0.75f, 0.5f, 0.25f, 0.5f);
+            }
+            {
+                // Additive ONE / ONE.
+                usc::FragBlend f = plain();
+                f.src_rgb = 1; f.dst_rgb = 1; f.src_a = 1; f.dst_a = 1;
+                blend("additive", f, 0.25f, 0.75f, 0.5f, 0.25f);
+            }
+            {
+                // DST_COLOR / SRC_COLOR multiplicative.
+                usc::FragBlend f = plain();
+                f.src_rgb = 4; f.dst_rgb = 2; f.src_a = 4; f.dst_a = 2;
+                blend("mul2x", f, 0.5f, 0.25f, 0.75f, 0.5f);
+            }
+            {
+                // Subtract with distinct source/destination factors.
+                usc::FragBlend f = plain();
+                f.src_rgb = 6; f.dst_rgb = 9; f.eq_rgb = 1;
+                f.src_a = 1; f.dst_a = 12; f.eq_a = 1;
+                f.color[0] = 0.25f; f.color[1] = 0.5f;
+                f.color[2] = 0.75f; f.color[3] = 0.4f;
+                blend("subtract", f, 0.75f, 0.5f, 0.25f, 0.5f);
+            }
+            {
+                // Reverse subtract with distinct factors.
+                usc::FragBlend f = plain();
+                f.src_rgb = 1; f.dst_rgb = 4; f.eq_rgb = 2;
+                f.src_a = 6; f.dst_a = 1; f.eq_a = 2;
+                blend("revsub", f, 0.75f, 0.5f, 0.25f, 0.5f);
+            }
+            {
+                // Min / Max ignore blend factors.
+                usc::FragBlend f = plain();
+                f.eq_rgb = 3; f.eq_a = 3;
+                f.src_rgb = 6; f.dst_rgb = 0; f.src_a = 6; f.dst_a = 0;
+                blend("min", f, 0.75f, 0.25f, 0.5f, 0.5f);
+            }
+            {
+                usc::FragBlend f = plain();
+                f.eq_rgb = 4; f.eq_a = 4;
+                f.src_rgb = 6; f.dst_rgb = 0; f.src_a = 6; f.dst_a = 0;
+                blend("max", f, 0.75f, 0.25f, 0.5f, 0.5f);
+            }
+            {
+                // Constant colour/alpha blend factors.
+                usc::FragBlend f = plain();
+                f.src_rgb = 10; f.dst_rgb = 11;
+                f.src_a = 12; f.dst_a = 13;
+                f.color[0] = 0.25f; f.color[1] = 0.5f;
+                f.color[2] = 0.75f; f.color[3] = 0.6f;
+                blend("const", f, 0.75f, 0.5f, 0.25f, 0.5f);
+            }
+            {
+                // SRC_ALPHA_SATURATE source colour with ONE destination.
+                usc::FragBlend f = plain();
+                f.src_rgb = 14; f.dst_rgb = 1; f.src_a = 1; f.dst_a = 0;
+                blend("sat", f, 0.75f, 0.5f, 0.25f, 0.5f);
+            }
+            {
+                // Colour mask only: R and B preserve destination.
+                usc::FragBlend f = plain();
+                f.color_mask = 0x5;
+                BC& c = cases[nc++];
+                c.tag = "mask"; c.fb = f;
+                c.src[0] = 0.75f; c.src[1] = 0.5f; c.src[2] = 0.25f; c.src[3] = 0.5f;
+            }
+            {
+                // Blending with a partial colour mask.
+                usc::FragBlend f = plain();
+                f.src_rgb = 6; f.dst_rgb = 7; f.src_a = 6; f.dst_a = 7;
+                f.color_mask = 0xa;
+                blend("blend_mask", f, 0.75f, 0.5f, 0.25f, 0.5f);
+            }
+            {
+                // Blend enabled with every channel masked off.
+                usc::FragBlend f = plain();
+                f.src_rgb = 1; f.dst_rgb = 0; f.src_a = 1; f.dst_a = 0;
+                f.color_mask = 0x0;
+                blend("mask_zero", f, 0.75f, 0.5f, 0.25f, 0.5f);
+            }
+            const auto fac = [&](const BC& bc, uint32_t f, uint32_t c) -> float {
+                const float* s = bc.src;
+                switch (f) {
+                case 0: return 0.0f;
+                case 1: return 1.0f;
+                case 2: return s[c];
+                case 3: return 1.0f - s[c];
+                case 4: return df[c];
+                case 5: return 1.0f - df[c];
+                case 6: return s[3];
+                case 7: return 1.0f - s[3];
+                case 8: return df[3];
+                case 9: return 1.0f - df[3];
+                case 10: return bc.fb.color[c];
+                case 11: return 1.0f - bc.fb.color[c];
+                case 12: return bc.fb.color[3];
+                case 13: return 1.0f - bc.fb.color[3];
+                case 14:
+                    if (c == 3u) return 1.0f;
+                    return s[3] < (1.0f - df[3]) ? s[3] : (1.0f - df[3]);
+                default: return 0.0f;
+                }
+            };
+            const auto expect = [&](const BC& bc) -> uint32_t {
+                uint32_t out = 0;
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    const uint32_t db = (fill >> (8u * c)) & 0xffu;
+                    uint32_t ob = db;
+                    if (bc.fb.color_mask & (1u << c)) {
+                        float v = 0.0f;
+                        if (!bc.fb.enable) {
+                            v = bc.src[c];
+                        } else {
+                            const uint32_t eq = c == 3u ? bc.fb.eq_a : bc.fb.eq_rgb;
+                            if (eq == 3u) {
+                                const float a = bc.src[c], b = df[c];
+                                v = a < b ? a : b;
+                            } else if (eq == 4u) {
+                                const float a = bc.src[c], b = df[c];
+                                v = a > b ? a : b;
+                            } else {
+                                const uint32_t sfc = c == 3u ? bc.fb.src_a : bc.fb.src_rgb;
+                                const uint32_t dfc = c == 3u ? bc.fb.dst_a : bc.fb.dst_rgb;
+                                const float sf = fac(bc, sfc, c);
+                                const float dff = fac(bc, dfc, c);
+                                if (eq == 0u) v = bc.src[c] * sf + df[c] * dff;
+                                else if (eq == 1u) v = bc.src[c] * sf - df[c] * dff;
+                                else v = df[c] * dff - bc.src[c] * sf;
+                            }
+                        }
+                        if (v < 0.0f) v = 0.0f;
+                        if (v > 1.0f) v = 1.0f;
+                        ob = static_cast<uint32_t>(v * 255.0f + 0.5f);
+                    }
+                    out |= ob << (8u * c);
+                }
+                return out;
+            };
+            uint32_t bad = 0, badgot = 0, badwant = 0;
+            const char* badtag = "";
+            bool badsub = false;
+            bool badcomp = false;
+            gpu::sw::RasterVertex bv[6]{};
+            const float bp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},
+                                    {float(W), float(H)}, {0, float(H)}, {0, 0}};
+            for (uint32_t ci = 0; ci < nc; ++ci) {
+                const BC& bc = cases[ci];
+                for (uint32_t i = 0; i < W * H; ++i) pxb[i] = fill;
+                asm volatile("fence iorw, iorw" ::: "memory");
+                (void)rt::flush_gpu_range(gvab, bytes);
+                for (uint32_t i = 0; i < 6u; ++i) {
+                    bv[i].x = bp[i][0]; bv[i].y = bp[i][1];
+                    bv[i].z = 0.5f; bv[i].inv_w = 1.0f;
+                    for (uint32_t c = 0; c < 4u; ++c) bv[i].value[c] = bc.src[c];
+                }
+                usc::FragProgram pf{};
+                const bool comp = usc::compile_fragment(m, pf, false, bc.fb);
+                if (!comp) {
+                    ++bad;
+                    if (!badcomp) { badcomp = true; badtag = bc.tag; }
+                    continue;
+                }
+                Target bt{gvab, W, H, pitch, false};
+                const bool sub = submit(bt, pf, bv, 6u);
+                (void)rt::flush_gpu_range(gvab, bytes);
+                const uint32_t got = pxb[(H / 2u) * W + W / 2u];
+                const uint32_t want = expect(bc);
+                bool close = true;
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    const int ga = int((got >> (8u * c)) & 0xffu);
+                    const int wa = int((want >> (8u * c)) & 0xffu);
+                    const int d = ga > wa ? ga - wa : wa - ga;
+                    if (d > 2) close = false;
+                }
+                if (!sub || !close) {
+                    ++bad;
+                    if (badgot == 0 && badwant == 0 && badtag[0] == 0) {
+                        badtag = bc.tag; badgot = got; badwant = want;
+                        if (!sub) badsub = true;
+                    }
+                }
+            }
+            usr::KlogLine(ring).s("[pvr-rogue] raster blend=").s(bad == 0u ? "ok" : "BAD")
+                .s(" cases=").u(nc).s(" bad=").u(bad);
+            if (bad != 0u) {
+                usr::KlogLine(ring).s("[pvr-rogue] raster blend fail tag=").s(badtag)
+                    .s(" got=0x").x(badgot).s(" want=0x").x(badwant)
+                    .s(badcomp ? " compile" : (badsub ? " submit" : " pixel"));
+            }
+            if (bad != 0u) ok = false;
+            rt::sys_give(offb);
+        } else {
+            usr::KlogLine(ring).s("[pvr-rogue] raster blend alloc failed");
+            ok = false;
         }
     }
     if (!ok) g_r.hw_lost = true;

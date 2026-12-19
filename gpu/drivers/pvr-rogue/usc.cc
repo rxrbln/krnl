@@ -109,14 +109,83 @@ uint32_t enc_end_vert(uint8_t* out) {
     return 8;
 }
 
-uint32_t enc_wdf(uint8_t* out, uint32_t drc) {
-    // BXE WDF is a 4-byte instruction (vendor shader stream packs it
-    // compactly; no padding word after it).
+uint32_t enc_wdf(uint8_t* out, uint32_t drc, uint32_t pad) {
+    // BXE WDF is a 4-byte control instruction group; a trailing pco align
+    // pad (0xf0 | pad/2, then 0xff bytes) is folded into the group length.
     static constexpr uint8_t kBase[4] = {0x02, 0x80, 0x6a, 0xff};
+    if (pad > 14u || (pad & 1u)) pad = 0u;
     copy_base(out, kBase, 4);
     // DRC is bit 47 in the 8-byte Mesa layout -> bit 7 of byte 2 here.
     if (drc & 1u) out[2] |= 0x80u;
+    if (pad) {
+        out[0] = static_cast<uint8_t>((4u + pad) / 2u);
+        out[4] = static_cast<uint8_t>(0xf0u | (pad / 2u));
+        for (uint32_t i = 1u; i < pad; ++i) out[4u + i] = 0xffu;
+        return 4u + pad;
+    }
     return 4;
+}
+
+uint32_t enc_smp2d(uint8_t* out, Reg dst, uint32_t drc, Reg coord, Reg image,
+                   Reg sampler, uint32_t channels, bool fcnorm, bool nncoords) {
+    (void)drc; // only DRC 0 is encoded in this first-milestone form
+    // Lower sources use the 3-byte-bank / 8-bit-index three-source variant
+    // (I_THREE_LO_3B8I_2B8I_3B8I_3M): s0=image, s1=coordinates, s2=sampler.
+    // Upper sources use s3=const0 and s4=result; 1-bit bank/5-bit index when
+    // the result fits (captured form), else the 2-bit bank/7-bit index form.
+    if (drc || image.num > 255u || coord.num > 255u || sampler.num > 255u ||
+        image.bank > 7u || coord.bank > 7u || sampler.bank > 7u)
+        return 0u;
+    const bool upper_short = dst.bank <= 1u && dst.num <= 31u;
+    if (!upper_short && (dst.bank > 3u || dst.num > 127u)) return 0u;
+    if (channels < 1u || channels > 4u) return 0u;
+
+    uint8_t b[14]{};
+    // Two-byte main instruction-group header: da=5 (2 header + 3 backend),
+    // oporg=be (2), total length 14 bytes => 7 words. Both upper variants
+    // total 14 bytes (with/without the odd-length 0xff word pad).
+    b[0] = 0x57u;
+    b[1] = 0x20u;
+
+    // Backend instruction bytes (3 bytes of the EXTAB/EXTABC smp form).
+    b[2] = static_cast<uint8_t>(0xe4u | (fcnorm ? 0x10u : 0u)); // dma/smp op, DRC 0
+    b[3] = static_cast<uint8_t>(0x10u | (2u << 5u) | ((channels - 1u) << 2u)); // 2D, chan
+    b[4] = static_cast<uint8_t>(nncoords ? 0x08u : 0u); // all other flags 0
+
+    // Lower sources (5 bytes): ext0/ext1/ext2=1, ext4=0, sel=0, mux=0.
+    const uint32_t sb0 = image.bank, n0 = image.num;
+    const uint32_t sb1 = coord.bank, n1 = coord.num;
+    const uint32_t sb2 = sampler.bank, n2 = sampler.num;
+    b[5] = static_cast<uint8_t>(0x80u | ((sb0 & 1u) << 6u) | (n0 & 0x3fu));
+    b[6] = static_cast<uint8_t>(0x40u | ((sb1 & 1u) << 5u) | (n1 & 0x1fu));
+    b[7] = static_cast<uint8_t>(0x80u | (((sb0 >> 1u) & 1u) << 4u) |
+                                (((sb1 >> 1u) & 1u) << 3u) |
+                                (((n0 >> 6u) & 1u) << 2u) | ((n1 >> 5u) & 3u));
+    b[8] = static_cast<uint8_t>(((sb2 & 3u) << 6u) | (n2 & 0x3fu));
+    b[9] = static_cast<uint8_t>((((sb2 >> 2u) & 1u) << 7u) |
+                                (((n2 >> 6u) & 3u) << 5u) |
+                                (((sb0 >> 2u) & 1u) << 3u) |
+                                (((n0 >> 7u) & 1u) << 1u) |
+                                ((n1 >> 7u) & 1u));
+
+    // Upper sources: s3 = const 0 (bank 0, num 0), s4 = destination.
+    uint32_t at = 10u;
+    if (upper_short) {
+        b[at++] = 0x80u; // ext0=1, sb3=0, n3=0
+        b[at++] = static_cast<uint8_t>(0x80u | ((dst.bank & 1u) << 5u) |
+                                       (dst.num & 0x1fu));
+        b[at++] = 0x00u; // iss: is1..is5 select ft0/ft1 defaults
+        b[at++] = 0xffu; // odd-length word padding
+    } else {
+        b[at++] = 0x80u; // ext0=1, sb3=0, n3=0
+        b[at++] = static_cast<uint8_t>(0xc0u | ((dst.bank & 1u) << 5u) |
+                                       (dst.num & 0x1fu));
+        b[at++] = static_cast<uint8_t>((((dst.bank >> 1u) & 1u) << 3u) |
+                                       (((dst.num >> 5u) & 3u)));
+        b[at++] = 0x00u; // iss
+    }
+    copy_base(out, b, at);
+    return at;
 }
 
 uint32_t enc_ditr(uint8_t* out, Reg dst, uint32_t drc, Reg coeff, uint32_t count,
@@ -179,6 +248,15 @@ uint32_t enc_pack_u8888(uint8_t* out, Reg dst, Reg src) {
     return 16;
 }
 
+uint32_t enc_unpck_u8888(uint8_t* out, Reg dst) {
+    if (dst.bank != 1u || dst.num > 63u) return 0u;
+    static constexpr uint8_t kBase[16] = {0x38, 0x8a, 0x06, 0x9c, 0x20, 0x20, 0x00, 0x00,
+                                          0x00, 0xff, 0xf3, 0xff, 0xff, 0xff, 0xff, 0xff};
+    copy_base(out, kBase, 16);
+    out[8] = static_cast<uint8_t>(0x40u | dst.num);
+    return 16;
+}
+
 uint32_t enc_mov(uint8_t* out, Reg dst, Reg src, bool olchk) {
     static constexpr uint8_t kBase[16] = {0x48, 0x42, 0xd0, 0x3f, 0x87, 0x80, 0x00, 0x00,
                                           0x00, 0x00, 0x80, 0x00, 0xf2, 0xff, 0xff, 0xff};
@@ -198,11 +276,16 @@ uint32_t enc_mov_imm(uint8_t* out, Reg dst, uint32_t imm) {
     return 16;
 }
 
-uint32_t enc_fma(uint8_t* out, Reg dst, Reg s0, Reg s1, Reg s2, bool sat) {
+uint32_t enc_fma(uint8_t* out, Reg dst, Reg s0, Reg s1, Reg s2, bool sat,
+                 bool s0_neg, bool s0_abs) {
     static constexpr uint8_t kBase[16] = {0x28, 0x02, 0xd0, 0x00, 0x80, 0x40, 0x80, 0x00,
                                           0x00, 0x00, 0x00, 0x80, 0x00, 0xff, 0xf1, 0xff};
     copy_base(out, kBase, 16);
     if (sat) distribute(1u, kFmaSat, 1, 16, out);
+    // Source 0 modifiers occupy free bits in the first FMA encoding word
+    // (disassembled by the vendor oracle as fmad ..., s0.neg.abs).
+    if (s0_abs) out[2] |= 0x04u;
+    if (s0_neg) out[2] |= 0x08u;
     distribute(reg311(dst), kFmaDst, 5, 16, out);
     distribute(reg38(s0), kFmaS0, 6, 16, out);
     distribute(reg28(s1), kFmaS1, 5, 16, out);
@@ -229,12 +312,18 @@ constexpr uint32_t kMaxTempRegs = 240u;
 struct Compiler {
     const gpu::shader::Module& ir;
     FragProgram& out;
+    const FragBlend& blend;
     uint8_t temp_map[kMaxIrTemps][4]{};
     bool input_loaded[4][4]{};
     uint8_t input_temp[4][4]{};
     uint32_t next_temp = 4;
     uint32_t out_written = 0;
     bool failed = false;
+    uint8_t one_tmp = 0xffu, zero_tmp = 0xffu;
+    static constexpr uint32_t kBlendConstCache = 8u;
+    uint32_t blend_const_bits[kBlendConstCache]{};
+    uint8_t blend_const_tmp[kBlendConstCache]{};
+    uint32_t blend_const_n = 0;
 
     bool init() {
         for (uint32_t i = 0; i < kMaxIrTemps; ++i)
@@ -349,6 +438,36 @@ struct Compiler {
         return true;
     }
 
+    bool const_temp(uint32_t bits, uint8_t& slot) {
+        if (slot != 0xffu) return true;
+        Reg r{};
+        if (!materialize_imm(bits, r)) return false;
+        if (!to_temp(r, r)) return false;
+        if (r.bank != 1u) {
+            fail("constant materialization");
+            return false;
+        }
+        slot = static_cast<uint8_t>(r.num);
+        return true;
+    }
+
+    bool apply_src_modifiers(Reg raw, bool neg, bool abs, Reg& result) {
+        if (!neg && !abs) {
+            result = raw;
+            return true;
+        }
+        if (!to_temp(raw, raw)) return false;
+        if (!const_temp(0x3f800000u, one_tmp) || !const_temp(0u, zero_tmp)) return false;
+        const uint8_t t = alloc_temp();
+        if (t == 0xffu) return false;
+        uint8_t ins[16];
+        const uint32_t n = enc_fma(ins, temp(t), raw, temp(one_tmp), temp(zero_tmp),
+                                   false, neg, abs);
+        if (!emit(ins, n)) return false;
+        result = temp(t);
+        return true;
+    }
+
     bool resolve_src(const gpu::shader::Src& s, uint32_t dst_comp, Reg& result) {
         if (s.rel != gpu::shader::kNoRel || s.buf != 0u) {
             fail("relative/array source");
@@ -365,23 +484,19 @@ struct Compiler {
                 return false;
             }
             uint32_t bits = ir.imm[s.index * 4u + lane];
-            if (s.neg) bits ^= 0x80000000u;
             if (s.abs) bits &= 0x7fffffffu;
+            if (s.neg) bits ^= 0x80000000u;
             return materialize_imm(bits, result);
         }
-        if (s.neg || s.abs) {
-            fail("negated/absolute source operand");
-            return false;
-        }
+        Reg raw{};
         if (s.file == gpu::shader::File::kInput) {
             if (s.index >= ir.inputs.size() || s.index >= 4u) {
                 fail("bad shader input");
                 return false;
             }
             const uint32_t vcomp = swz_lane(s, dst_comp);
-            return load_input_component(s.index, vcomp, result);
-        }
-        if (s.file == gpu::shader::File::kTemp) {
+            if (!load_input_component(s.index, vcomp, raw)) return false;
+        } else if (s.file == gpu::shader::File::kTemp) {
             if (s.index >= kMaxIrTemps) {
                 fail("temp index out of range");
                 return false;
@@ -391,11 +506,102 @@ struct Compiler {
                 fail("read of undefined temp component");
                 return false;
             }
-            result = temp(temp_map[s.index][comp]);
-            return true;
+            raw = temp(temp_map[s.index][comp]);
+        } else {
+            fail("unsupported source file");
+            return false;
         }
-        fail("unsupported source file");
-        return false;
+        return apply_src_modifiers(raw, s.neg, s.abs, result);
+    }
+
+    bool load_tex_coords(const gpu::shader::Src& s, uint8_t& base) {
+        Reg rx{}, ry{};
+        if (!resolve_src(s, 0u, rx) || !resolve_src(s, 1u, ry)) return false;
+        const uint8_t cx = alloc_temp();
+        if (cx == 0xffu) return false;
+        const uint8_t cy = alloc_temp();
+        if (cy == 0xffu) return false;
+        if (cy != cx + 1u) {
+            fail("temp allocation");
+            return false;
+        }
+        uint8_t ins[16];
+        if (!(rx.bank == 1u && rx.num == cx)) {
+            const uint32_t n = enc_mov(ins, temp(cx), rx);
+            if (!emit(ins, n)) return false;
+        }
+        if (!(ry.bank == 1u && ry.num == cy)) {
+            const uint32_t n = enc_mov(ins, temp(cy), ry);
+            if (!emit(ins, n)) return false;
+        }
+        base = cx;
+        return true;
+    }
+
+    bool emit_tex(const gpu::shader::Inst& in) {
+        const gpu::shader::Sampler* sm = nullptr;
+        for (const auto& s : ir.samplers)
+            if (s.unit == in.unit) { sm = &s; break; }
+        if (!sm) {
+            fail("unsupported texture target or unit");
+            return false;
+        }
+        if (sm->target != gpu::shader::TexTarget::k2D ||
+            sm->ret != gpu::shader::TexRet::kFloat) {
+            fail("unsupported sampler target or return type");
+            return false;
+        }
+        if (in.target != gpu::shader::TexTarget::k2D || in.unit >= kMaxTextureUnits) {
+            fail("unsupported texture target or unit");
+            return false;
+        }
+        if (in.offset[0] || in.offset[1] || in.offset[2]) {
+            fail("texture offset unsupported");
+            return false;
+        }
+        if (in.dst.file != gpu::shader::File::kTemp || in.dst.mask != 0xfu ||
+            in.dst.sat || in.dst.rel != gpu::shader::kNoRel ||
+            in.dst.index >= kMaxIrTemps) {
+            fail("unsupported texture destination");
+            return false;
+        }
+        if (in.src[0].file == gpu::shader::File::kNone) {
+            fail("missing texture coordinates");
+            return false;
+        }
+        uint8_t coord_base = 0;
+        if (!load_tex_coords(in.src[0], coord_base)) return false;
+        uint8_t res_base = alloc_temp();
+        if (res_base == 0xffu) return false;
+        for (uint32_t c = 1u; c < 4u; ++c) {
+            const uint8_t t = alloc_temp();
+            if (t == 0xffu) return false;
+            if (t != res_base + c) {
+                fail("temp allocation");
+                return false;
+            }
+        }
+        uint8_t ins[32]{};
+        const uint32_t shared_base = sm->unit * 8u;
+        const uint32_t n = enc_smp2d(ins, temp(res_base), 0u, temp(coord_base),
+                                     shared(shared_base + 4u), shared(shared_base),
+                                     4u, true, false);
+        if (!n) {
+            fail("texture temporary register out of range");
+            return false;
+        }
+        if (!emit(ins, n)) return false;
+        // Align the next instruction group to 8 bytes, folding pco-style
+        // padding into the WDF group length.
+        const uint32_t pad = (8u - ((out.bytes + 4u) & 7u)) & 7u;
+        const uint32_t wn = enc_wdf(ins, 0u, pad);
+        if (!emit(ins, wn)) return false;
+        for (uint32_t c = 0; c < 4u; ++c)
+            temp_map[in.dst.index][c] = static_cast<uint8_t>(res_base + c);
+        out.uses_texture = true;
+        out.texture_unit = sm->unit;
+        out.texture_mask |= 1u << sm->unit;
+        return true;
     }
 
     bool resolve_dst(const gpu::shader::Dst& d, uint32_t comp, bool sat, Reg& result,
@@ -564,6 +770,184 @@ struct Compiler {
         return true;
     }
 
+    bool emit_u32(uint8_t* ins, uint32_t n) { return n && emit(ins, n); }
+
+    bool blend_const_temp(float value, uint8_t& out_t) {
+        uint32_t bits = 0;
+        __builtin_memcpy(&bits, &value, 4u);
+        for (uint32_t i = 0; i < blend_const_n; ++i)
+            if (blend_const_bits[i] == bits) {
+                out_t = blend_const_tmp[i];
+                return true;
+            }
+        if (blend_const_n >= kBlendConstCache) {
+            fail("too many blend constants");
+            return false;
+        }
+        Reg r{};
+        if (!materialize_imm(bits, r) || !to_temp(r, r) || r.bank != 1u) {
+            fail("blend constant");
+            return false;
+        }
+        blend_const_bits[blend_const_n] = bits;
+        blend_const_tmp[blend_const_n] = static_cast<uint8_t>(r.num);
+        ++blend_const_n;
+        out_t = static_cast<uint8_t>(r.num);
+        return true;
+    }
+
+    bool blend_one_minus(uint8_t src_t, uint8_t one_t, uint8_t& out_t) {
+        const uint8_t t = alloc_temp();
+        if (t == 0xffu) return false;
+        uint8_t ins[16];
+        const uint32_t n = enc_fma(ins, temp(t), temp(src_t), temp(one_t), temp(one_t),
+                                   false, true, false);
+        if (!emit(ins, n)) return false;
+        out_t = t;
+        return true;
+    }
+
+    bool blend_factor(uint32_t factor, uint32_t c, uint8_t dst_base,
+                      uint8_t one_t, uint8_t& out_t) {
+        const uint8_t src_c = static_cast<uint8_t>(c);
+        const uint8_t dst_c = static_cast<uint8_t>(dst_base + c);
+        switch (factor) {
+        case 0: out_t = zero_tmp; return true;                   // Zero
+        case 1: out_t = one_t; return true;                      // One
+        case 2: out_t = src_c; return true;                      // SrcColor
+        case 3: return blend_one_minus(src_c, one_t, out_t);     // OneMinusSrcColor
+        case 4: out_t = dst_c; return true;                      // DstColor
+        case 5: return blend_one_minus(dst_c, one_t, out_t);     // OneMinusDstColor
+        case 6: out_t = 3u; return true;                         // SrcAlpha
+        case 7: return blend_one_minus(3u, one_t, out_t);        // OneMinusSrcAlpha
+        case 8: out_t = static_cast<uint8_t>(dst_base + 3u); return true; // DstAlpha
+        case 9: return blend_one_minus(static_cast<uint8_t>(dst_base + 3u), one_t, out_t);
+        case 10: return blend_const_temp(blend.color[c], out_t); // ConstColor
+        case 11: {
+            uint8_t v = 0;
+            if (!blend_const_temp(blend.color[c], v)) return false;
+            return blend_one_minus(v, one_t, out_t);
+        }
+        case 12: return blend_const_temp(blend.color[3], out_t); // ConstAlpha
+        case 13: {
+            uint8_t v = 0;
+            if (!blend_const_temp(blend.color[3], v)) return false;
+            return blend_one_minus(v, one_t, out_t);
+        }
+        case 14: { // SrcAlphaSaturate
+            if (c == 3u) { out_t = one_t; return true; }
+            uint8_t inv_da = 0, v = 0;
+            if (!blend_one_minus(static_cast<uint8_t>(dst_base + 3u), one_t, inv_da))
+                return false;
+            v = alloc_temp();
+            if (v == 0xffu) return false;
+            uint8_t ins[16];
+            const uint32_t n = enc_min(ins, temp(v), temp(3u), temp(inv_da));
+            if (!emit(ins, n)) return false;
+            out_t = v;
+            return true;
+        }
+        default:
+            fail("unsupported blend factor");
+            return false;
+        }
+    }
+
+    bool emit_blend() {
+        if (!blend.active()) return true;
+        // Keep the four destination registers as a 4-aligned temp group.
+        const uint32_t base = (next_temp + 3u) & ~3u;
+        if (base > 63u || base + 4u >= kMaxTempRegs) {
+            fail("blend temp range");
+            return false;
+        }
+        next_temp = base;
+        for (uint32_t i = 0; i < 4u; ++i)
+            if (alloc_temp() == 0xffu) return false;
+        {
+            uint8_t ins[16];
+            const uint32_t n0 = enc_unpck_u8888(ins, temp(static_cast<uint16_t>(base)));
+            if (!n0 || !emit(ins, n0)) {
+                fail("blend unpack");
+                return false;
+            }
+        }
+        uint8_t one_t = 0xffu, zero_t = 0xffu;
+        if (!const_temp(0x3f800000u, one_t) || !const_temp(0u, zero_t)) return false;
+        zero_tmp = zero_t;
+        const uint32_t src_rgb = blend.src_rgb, dst_rgb = blend.dst_rgb, eq_rgb = blend.eq_rgb;
+        const uint32_t src_a = blend.src_a, dst_a = blend.dst_a, eq_a = blend.eq_a;
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const uint32_t mask_bit = 1u << c;
+            if (!(blend.color_mask & mask_bit)) {
+                uint8_t ins[16];
+                const uint32_t n = enc_mov(ins, temp(static_cast<uint16_t>(c)),
+                                           temp(static_cast<uint16_t>(base + c)));
+                if (!emit(ins, n)) return false;
+                continue;
+            }
+            if (!blend.enable) {
+                // Color mask only: keep the original source component in r[c].
+                continue;
+            }
+            const uint32_t sf_factor = c == 3u ? src_a : src_rgb;
+            const uint32_t df_factor = c == 3u ? dst_a : dst_rgb;
+            const uint32_t eq = c == 3u ? eq_a : eq_rgb;
+            uint8_t ins[16];
+            uint8_t result = 0;
+            if (eq == 3u || eq == 4u) { // Min / Max
+                result = alloc_temp();
+                if (result == 0xffu) return false;
+                const uint32_t n = eq == 3u
+                    ? enc_min(ins, temp(result), temp(static_cast<uint16_t>(c)),
+                              temp(static_cast<uint16_t>(base + c)))
+                    : enc_max(ins, temp(result), temp(static_cast<uint16_t>(c)),
+                              temp(static_cast<uint16_t>(base + c)));
+                if (!emit(ins, n)) return false;
+            } else {
+                uint8_t sf = 0, df = 0;
+                if (!blend_factor(sf_factor, c, static_cast<uint8_t>(base), one_t, sf) ||
+                    !blend_factor(df_factor, c, static_cast<uint8_t>(base), one_t, df))
+                    return false;
+                if (eq == 0u) { // Add: dst*df + src*sf
+                    const uint8_t ps = alloc_temp();
+                    if (ps == 0xffu) return false;
+                    uint32_t n = enc_mul(ins, temp(ps), temp(static_cast<uint16_t>(c)), temp(sf));
+                    if (!emit(ins, n)) return false;
+                    result = alloc_temp();
+                    if (result == 0xffu) return false;
+                    n = enc_fma(ins, temp(result), temp(static_cast<uint16_t>(base + c)),
+                                temp(df), temp(ps));
+                    if (!emit(ins, n)) return false;
+                } else if (eq == 1u || eq == 2u) { // Subtract / ReverseSubtract
+                    // Add: src*sf + dst*df; Subtract: src*sf - dst*df;
+                    // ReverseSubtract: dst*df - src*sf.
+                    const bool rev = eq == 2u;
+                    const uint32_t a = rev ? static_cast<uint32_t>(base + c) : c;
+                    const uint32_t af = rev ? df : sf;
+                    const uint32_t b = rev ? c : static_cast<uint32_t>(base + c);
+                    const uint32_t bf = rev ? sf : df;
+                    const uint8_t neg = alloc_temp();
+                    if (neg == 0xffu) return false;
+                    uint32_t n = enc_fma(ins, temp(neg), temp(static_cast<uint16_t>(b)),
+                                         temp(bf), temp(zero_t), false, true, false);
+                    if (!emit(ins, n)) return false;
+                    result = alloc_temp();
+                    if (result == 0xffu) return false;
+                    n = enc_fma(ins, temp(result), temp(static_cast<uint16_t>(a)),
+                                temp(af), temp(neg));
+                    if (!emit(ins, n)) return false;
+                } else {
+                    fail("unsupported blend equation");
+                    return false;
+                }
+            }
+            const uint32_t nm = enc_mov(ins, temp(static_cast<uint16_t>(c)), temp(result));
+            if (!emit(ins, nm)) return false;
+        }
+        return true;
+    }
+
     bool run() {
         if (ir.stage != gpu::shader::Stage::kFragment) {
             fail("not a fragment shader");
@@ -579,9 +963,25 @@ struct Compiler {
             return false;
         }
         out.input_count = static_cast<uint32_t>(ir.inputs.size());
-        if (!ir.arrays.empty() || !ir.sbufs.empty() || !ir.images.empty() || !ir.samplers.empty()) {
+        if (!ir.arrays.empty() || !ir.sbufs.empty() || !ir.images.empty()) {
             fail("unsupported shader resources");
             return false;
+        }
+        if (ir.samplers.size() > kMaxTextureUnits) {
+            fail("multiple samplers");
+            return false;
+        }
+        for (const gpu::shader::Sampler& sm : ir.samplers) {
+            if (sm.target != gpu::shader::TexTarget::k2D ||
+                sm.ret != gpu::shader::TexRet::kFloat) {
+                fail("unsupported sampler target or return type");
+                return false;
+            }
+            if (sm.unit >= kMaxTextureUnits) {
+                fail("fragment sampler unit");
+                return false;
+            }
+            out.texture_unit = sm.unit;
         }
         if (ir.temps > kMaxIrTemps) {
             fail("too many IR temps");
@@ -606,6 +1006,9 @@ struct Compiler {
             case gpu::shader::Op::kAdd:
                 if (!emit_ternary(ins.op, ins.dst, ins.src[0], ins.src[1], ins.src[2])) return false;
                 break;
+            case gpu::shader::Op::kTex:
+                if (!emit_tex(ins)) return false;
+                break;
             default:
                 fail("unsupported shader op");
                 return false;
@@ -616,6 +1019,7 @@ struct Compiler {
             fail("fragment output components not all written");
             return false;
         }
+        if (!emit_blend()) return false;
         // Output components live in the consecutive scalar temps r0..r3;
         // pack.u8888 packs four consecutive scalar registers (repeat 4).
         const uint8_t pack_t = alloc_temp();
@@ -642,10 +1046,11 @@ struct Compiler {
 
 } // namespace
 
-bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool perspective) {
+bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool perspective,
+                      const FragBlend& blend) {
     out = {};
     out.perspective = perspective;
-    Compiler c{ir, out};
+    Compiler c{ir, out, blend};
     c.init();
     return c.run();
 }
