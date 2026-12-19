@@ -876,6 +876,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty, stencil_dirty;
     CullMode  cull_mode;
     uint32_t  active_tex_unit, client_tex_unit;
+    GLint     lock_first, lock_count; // EXT_compiled_vertex_array, zero count when unlocked
     uint32_t  bound_vbo, bound_ibo, active_prog, bound_fbo, read_fbo, bound_rbo;
     uint32_t  bound_pack_buf, bound_unpack_buf; // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
     size_t    pack_at, pack_bytes;              // what the current pack operation may write of its buffer
@@ -1498,6 +1499,7 @@ struct SavedClientAttrib {
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
     uint32_t        client_tex_unit, bound_vbo, bound_ibo, bound_vao, restart_index;
+    GLint           lock_first, lock_count;
     bool            vao_apple, restart, restart_fixed;
     uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };

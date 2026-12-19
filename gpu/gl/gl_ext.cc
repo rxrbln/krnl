@@ -22,6 +22,7 @@ struct Ext {
 constexpr Ext kExts[] = {
     // First the ones old games look for: they copy only the start of the string
     {"GL_ARB_multitexture", kNone, true},
+    {"GL_EXT_compiled_vertex_array", kNone, true},
     {"GL_ARB_texture_compression", kGlsl, true},
     {"GL_EXT_texture_compression_s3tc", kGlsl},
     {"GL_EXT_texture_filter_anisotropic", kAniso},
