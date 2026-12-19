@@ -142,6 +142,10 @@ def test_guest(command):
                     raise RuntimeError("guest exited after its first prompt")
             check("capturetest", b"Packet capture passed")
             check("seq 1 3", rb"1\n2\n3\n")
+            # Exercise the boot filter even when PATH prefers the disk utilities.
+            check("cat /ext2/etc/seq.txt | /boot/grep 100000", rb"\n100000\n", codes=(0, 0))
+            check("seq 1 1000 | /boot/grep 9 | wc -l", rb"\n *271\n", codes=(0, 0, 0))
+            check(r"seq 1 1000 | tr '\n' x | /boot/grep 999x1000 | wc -c", rb"\n *3893\n", codes=(0, 0, 0, 0))
             check("ls /", rb"\bext2/", codes=())
             listing = check("ls /ext2/bin", rb"\[sh\] .*\bawk\b", rb"\byes\b", codes=())
             if any(len(row) > 79 for row in listing.splitlines()):

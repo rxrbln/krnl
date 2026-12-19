@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "libc/string.h"
-#include "libc/unistd.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
 
 namespace {
 
@@ -22,33 +23,22 @@ extern "C" int main(int argc, char** argv) {
     const char* pat = (argc >= 2) ? argv[1] : ((argc == 1) ? argv[0] : "");
     const size_t pat_len = strlen(pat);
 
-    char in[256];
-    size_t in_len = 0;
+    char* line = nullptr;
+    size_t capacity = 0;
+    int status = 0;
     for (;;) {
-        const ssize_t n = read(0, in + in_len, sizeof(in) - 1 - in_len);
-        if (n <= 0) break;
-        in_len += static_cast<size_t>(n);
-        if (in_len + 1 >= sizeof(in)) break;
-    }
-    in[in_len] = '\0';
-
-    char out[256];
-    size_t out_len = 0, line_start = 0;
-    for (size_t i = 0; i <= in_len; ++i) {
-        if (i == in_len || in[i] == '\n') {
-            const size_t llen = i - line_start;
-            if (llen > 0 && contains(in + line_start, llen, pat, pat_len)) {
-                if (out_len > 0 && out_len + 1 < sizeof(out)) out[out_len++] = '\n';
-                for (size_t k = 0; k < llen && out_len + 1 < sizeof(out); ++k) {
-                    out[out_len++] = in[line_start + k];
-                }
-            }
-            line_start = i + 1;
+        const ssize_t n = getline(&line, &capacity, stdin);
+        if (n < 0) {
+            if (!feof(stdin) || ferror(stdin)) status = 2;
+            break;
+        }
+        const size_t len = static_cast<size_t>(n);
+        const size_t text_len = len - (line[len - 1] == '\n');
+        if (contains(line, text_len, pat, pat_len) && fwrite(line, 1, len, stdout) != len) {
+            status = 2;
+            break;
         }
     }
-
-    if (out_len > 0) write(1, out, out_len);
-    close(0);
-    close(1);
-    return 0;
+    free(line);
+    return status;
 }
