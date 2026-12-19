@@ -330,6 +330,40 @@ void refusals(Client& c) {
     c.close(ha), c.close(hb), c.close(buf.handle);
 }
 
+// An unsuccessful conversion must leave the original layout usable. Once
+// successful, even a different view of the BO must see the same linear data.
+void multisample(Client& c) {
+    const auto caps = g_card.pipe_caps;
+    g_card.pipe_caps = [](fb::FbDev*, abi::PipeCaps& c) { c.sample_counts = 1 | 4; };
+    g_card.pipe_ms_linearize = [](fb::FbDev*, const P::Texture&) { return false; };
+    set_mode(kOwnLayout);
+    abi::DrmReq req{};
+    req.flags = abi::kGemFlagTexture, req.width = 64, req.height = 32, req.depth = 2, req.pitch = 4;
+    req.target = static_cast<uint32_t>(abi::PipeTexTarget::k2DArray);
+    req.fmt = static_cast<uint32_t>(PipeFmt::kZ32FloatS8X24Uint);
+    const auto bo = c.create(req);
+    const auto view = [&](gpusrv::BoView& v, gpusrv::BoUse use = gpusrv::BoUse::kGeneral) {
+        return gpusrv::bo_view(&g_card, bo.handle, {mock::g_kernel.files[c.pid]}, v, use);
+    };
+    gpusrv::BoView before, after;
+    constexpr auto linear = gpusrv::BoUse::kLinear;
+    check(view(before) && before.tex.driver_layout && before.size >= 64 * 32 * 2 * 4 * 8, "space for packed MS planes");
+    check(!view(after, linear) && view(after) && after.tex.driver_layout && after.tex.serial == before.tex.serial,
+          "failed conversion keeps the tiled layout");
+    g_card.pipe_ms_linearize = [](fb::FbDev*, const P::Texture& t) {
+        if (t.samples != 4 || t.depth != 2 || t.mem.size < P::linear_offset(t, 1, 0)) return false;
+        memset(vram() + t.mem.vram, 42, P::linear_offset(t, 1, 0));
+        return true;
+    };
+    check(view(after, linear) && !after.tex.driver_layout && after.tex.serial != before.tex.serial &&
+          after.cpu[64 * 32 * 2 * 4 * 8 - 1] == 42, "linear conversion publishes all planes and invalidates views");
+    g_card.pipe_ms_linearize = [](fb::FbDev*, const P::Texture&) { return false; };
+    check(view(before, linear) && !before.tex.driver_layout && before.tex.serial == after.tex.serial, "convert only once");
+    c.close(bo.handle);
+    g_card.pipe_ms_linearize = nullptr;
+    g_card.pipe_caps = caps;
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -371,7 +405,7 @@ int main() {
         if (padded(m))
             for (int i = 0; i < 60; ++i) pixels(c, rng, false);
     }
-    reads(c, rng), refusals(c);
+    reads(c, rng), refusals(c), multisample(c);
     printf("copy_test: %d checks, %d failed, %d + %d copies by the driver\n", g_checks, g_failed, g_linear, g_rows);
     fflush(stdout);
     _Exit(g_failed != 0);

@@ -652,6 +652,14 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
         finish_flip(dev);
     if (!raster_attachment && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
+    if (use == BoUse::kLinear && bo.tex.driver_layout && bo.tex.samples > 1 && dev->pipe_ms_linearize) {
+        auto t = bo.tex;
+        t.mem = {bo.vram_off, bo.size};
+        if (!bo.in_vram || !dev->pipe_ms_linearize(dev, t)) return false;
+        bo.tex.driver_layout = false;
+        bo.tex.serial = ++g_tex_serial;
+        pipe_bo_invalidated();
+    }
     // Only a vertex or index fetch is guaranteed read-only. Revoke on
     // every other view, including storage, copies and ordinary BO writes.
     // Tokens are service-wide and never follow recycled handles or pages.
@@ -1865,6 +1873,11 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     const bool tile = g_tile_tex || !dev->linear_tex || t.samples > 1;
     bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size && tile ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
+    if (t.driver_layout && t.samples > 1 && dev->pipe_ms_linearize) {
+        // A tiled depth/stencil pair can be smaller than packed linear texels.
+        const uint64_t linear = gpu::pipe::linear_offset(t, t.levels, 0);
+        if (bytes < linear) bytes = linear;
+    }
     if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw && !dev->pipe_ms_linear))) return false;
     if (!t.driver_layout) {
         t.row_align = dev->pipe_draw && !fixed ? dev->pipe_tex_row_align : 0;

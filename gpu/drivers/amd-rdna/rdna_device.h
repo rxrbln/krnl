@@ -12,6 +12,7 @@
 #include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/common/gpu_util.h"
+#include "drivers/common/wc_read.h"
 #include "drivers/fb_drv.h"
 
 namespace fb::rdna {
@@ -56,7 +57,7 @@ struct Device {
     uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0, prims_generated = 0;
     int64_t ia_verts_adj = 0, ia_prims_adj = 0, vs_inv_adj = 0;
     const char* graphics_info = "offline";
-    bool native_msaa = false; // GFX10.3 allocation policy for new textures
+    bool native_msaa = true; // GFX10.3 allocation policy for new textures
     ComputeShader fill, copy;
     ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
     gpu::pipe::Surface cached_z{};
@@ -129,8 +130,25 @@ struct Device {
 
 const char* attach_compute(Device& d);
 void attach_raster(Device& d);
+// Read completed GPU writes through the WC aperture when available.
+inline void readback(const Device& d, void* dst, const uint8_t* src, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (d.base.hw_read_rect == wc_read_rect && !(reinterpret_cast<uintptr_t>(src) & 15u)) {
+        const uint32_t n = bytes & ~15u;
+        wc_copy_aligned(dst, src, n);
+        dst = static_cast<uint8_t*>(dst) + n;
+        src += n;
+        bytes -= n;
+    }
+#else
+    (void)d;
+#endif
+    __builtin_memcpy(dst, src, bytes);
+}
+
 // pipe_draw hooks with hardware-mode VRAM offsets; requires the graphics ring.
 void attach_pipe3d(Device& d);
+bool linearize_ms(FbDev* self, const gpu::pipe::Texture& t);
 // Server-visible VRAM: the gap between the front buffer and the lowest private allocation.
 void expose_vram(Device& d);
 gpu::pipe::Shader* graphics_create(Device& d, const gpu::shader::Module& ir);

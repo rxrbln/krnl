@@ -329,6 +329,9 @@ struct FbDev {
     // 2D commands of gpu-srv on the pipe hooks. Row pitch multiple for linear colour targets, 0 = 2D runs without the pipe.
     uint32_t pipe_2d_pitch = 0;
     bool pipe_tex_linear = false; // samples textures with Texture::pitch at that multiple (else gpu-srv copies sources)
+    // Optional one-way conversion for software fallback. Preserve all layers
+    // and samples in tightly packed linear planes, or leave the BO unchanged.
+    bool (*pipe_ms_linearize)(FbDev*, const gpu::pipe::Texture&) = nullptr;
     bool pipe_ms_linear = false; // gpu-srv may allocate linear multisample planes for software fallback
     // Linear pipe textures gpu-srv allocates (not Vulkan linear images): rows of every level padded to a multiple of
     // this, as Texture::row_align; 0 = tight. A multiple of every texel size (16). The driver then takes its layout

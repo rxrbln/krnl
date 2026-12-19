@@ -4,6 +4,7 @@
 #include "drivers/amd-rdna/rdna_depth.h"
 #include "drivers/amd-rdna/rdna_format.h"
 #include "core/mem.h"
+#include "core/util/sw_fmt.h"
 #include "core/shader/linear_image.h"
 #include "drivers/common/linear_blit.h"
 
@@ -258,7 +259,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     d.invalidate();
     for (const Range& r : layout.ranges) {
         const uint32_t bytes = r.fmt == abi::PipeFmt::kNone ? r.size & ~3u : r.size;
-        if (!r.direct && r.writes && bytes) __builtin_memcpy(reinterpret_cast<void*>(r.ptr), cpu + r.off, bytes);
+        if (!r.direct && r.writes && bytes) readback(d, reinterpret_cast<void*>(r.ptr), cpu + r.off, bytes);
     }
     return true;
 }
@@ -509,6 +510,101 @@ bool stencil_store(Device& d, const P::Surface& zs, uint32_t tiled_offset) {
     dp.groups[0] = (zs.width + 7u) / 8u;
     dp.groups[1] = (zs.height + 7u) / 8u;
     return launch(d, cs, local, l, dp, nullptr, nullptr, tsharp);
+}
+
+// The texture unit knows the sample swizzle, including pipe and layer XORs.
+// Unpack one band at a time so the staging allocation fits the compute arena.
+static bool ms_fetch(Isa isa, uint32_t words, ComputeShader& cs) {
+    using namespace gpu::shader;
+    Module m;
+    m.stage = Stage::kCompute;
+    m.local_size[0] = m.local_size[1] = 8;
+    m.cbuf(0, 1);
+    m.sbuf(0, true);
+    m.sampler(0, TexTarget::k2DMSArray, TexRet::kUint);
+    const auto id = m.input(Sem::kGlobalId);
+    const auto x = isrc(id, swz_rep(0)), y = isrc(id, swz_rep(1));
+    const auto param = [](uint8_t c) { return csrc(0, 0, swz_rep(c)); };
+    const auto xy = m.temp(), addr = m.temp(), val = m.temp();
+    m.emit(Op::kULt, rdst(addr, 1), x, param(0));
+    m.emit(Op::kIf, {}, rsrc(addr));
+    m.emit(Op::kMov, rdst(xy, 1), x);
+    m.emit(Op::kIAdd, rdst(xy, 2), y, param(1));
+    m.emit(Op::kMov, rdst(xy, 4), param(3));
+    auto& tx = m.emit(Op::kTxf, rdst(val), rsrc(xy), param(2));
+    tx.target = TexTarget::k2DMSArray;
+    m.emit(Op::kIMul, rdst(addr, 1), y, param(0));
+    m.emit(Op::kIAdd, rdst(addr, 1), rsrc(addr), x);
+    m.emit(Op::kIMul, rdst(addr, 1), rsrc(addr), msrc(m.imm_u(words * 4, 0, 0, 0)));
+    Dst dst{};
+    dst.mask = (1u << words) - 1;
+    m.emit(Op::kStG, dst, rsrc(addr), rsrc(val));
+    m.emit(Op::kEndIf);
+    return !m.failed() && compile_compute(isa, m, cs);
+}
+
+bool linearize_ms(FbDev* self, const P::Texture& t) {
+    using F = abi::PipeFmt;
+    auto& d = *reinterpret_cast<Device*>(self);
+    const uint64_t ptr = host_address(d, t.mem.vram);
+    const uint64_t bytes = P::linear_offset(t, 1, 0);
+    if (!d.queue.ready || !t.driver_layout || t.samples <= 1 || t.levels != 1 || !bytes || bytes > t.mem.size ||
+        bytes > UINT32_MAX ||
+        !d.resident(ptr, t.mem.size) || (d.wait_gfx && !d.wait_gfx(d))) return false;
+    // Keep the original BO intact until every sample and aspect has been read.
+    gpu::Vec<uint8_t> linear, band;
+    if (!linear.resize(bytes)) return false;
+    const uint32_t cpp = P::fmt_info(t.fmt).bytes;
+    const bool packed = t.fmt == F::kZ24UnormS8Uint, wide = t.fmt == F::kZ32FloatS8X24Uint;
+    for (unsigned aspect = 0; aspect < (packed || wide ? 2u : 1u); ++aspect) {
+        auto view = t;
+        view.target = abi::PipeTexTarget::k2DMSArray;
+        view.layers = t.depth;
+        view.stencil = aspect != 0 || t.fmt == F::kS8Uint;
+        const uint32_t words = cpp > 4 && !wide ? cpp / 4 : 1;
+        if (!view.stencil && P::fmt_info(t.fmt).kind != P::kDepth) {
+            // Preserve bits across views, including floating-point NaNs.
+            view.fmt = cpp == 1 ? F::kR8Uint : cpp == 2 ? F::kR16Uint : cpp == 4 ? F::kR32Uint :
+                       cpp == 8 ? F::kR32G32Uint : F::kR32G32B32A32Uint;
+        }
+        ComputeShader cs;
+        if (!ms_fetch(d.isa, words, cs)) return false;
+        const uint32_t row = t.width * 4 * words, rows = (kArena / 2) / row;
+        if (!band.resize(row * (rows < t.height ? rows : t.height))) return false;
+        const char* why = nullptr;
+        ImageView iv;
+        if (!image_descriptor(d.isa, view, d.mc + ptr - d.vram, iv, why)) return false;
+        for (uint32_t layer = 0; layer < t.depth; ++layer) {
+            for (uint32_t s = 0; s < t.samples; ++s) {
+                for (uint32_t y = 0; y < t.height; y += rows) {
+                    const uint32_t n = rows < t.height - y ? rows : t.height - y;
+                    const uint32_t params[] = {abi::cpu_to_le32(t.width), abi::cpu_to_le32(y), abi::cpu_to_le32(s), abi::cpu_to_le32(layer)};
+                    Layout l;
+                    if (!l.reserve(cs) || !l.add(0, reinterpret_cast<uintptr_t>(band.data()), row * n, true) ||
+                        !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(params), sizeof(params), false)) return false;
+                    l.img_units = 1, l.img_table_off = l.end;
+                    if (l.end + 256u > kArena) return false;
+                    const uint32_t local[] = {8, 8, 1};
+                    P::Dispatch dp;
+                    dp.groups[0] = (t.width + 7) / 8, dp.groups[1] = (n + 7) / 8;
+                    if (!launch(d, cs, local, l, dp, nullptr, nullptr, iv.words)) return false;
+                    auto* dst = linear.data() + ((layer * t.samples + s) * t.height + y) * t.width * cpp;
+                    if (!packed && !wide && cpp >= 4) __builtin_memcpy(dst, band.data(), row * n);
+                    else for (uint32_t i = 0; i < n * t.width; ++i, dst += cpp) {
+                        const uint32_t v = abi::rd_le32(band.data() + 4 * i);
+                        if (aspect) dst[packed ? 3 : 4] = static_cast<uint8_t>(v);
+                        else if (packed) abi::wr_le32(dst, gpu::sw::unorm24(__builtin_bit_cast(float, v)));
+                        else if (wide) abi::wr_le64(dst, v);
+                        else if (t.fmt == F::kZ16Unorm) abi::wr_le16(dst, gpu::sw::unorm(__builtin_bit_cast(float, v), 65535));
+                        else __builtin_memcpy(dst, band.data() + 4 * i, cpp);
+                    }
+                }
+            }
+        }
+    }
+    __builtin_memcpy(reinterpret_cast<void*>(ptr), linear.data(), bytes);
+    d.flush();
+    return true;
 }
 
 void depth_discard(Device& d) {

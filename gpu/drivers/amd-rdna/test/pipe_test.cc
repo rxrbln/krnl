@@ -11,6 +11,13 @@
 namespace fb::rdna {
 
 static void staging() {
+    Device defaults{};
+    assert(defaults.native_msaa);
+    for (uint32_t words = 1; words <= 4; words *= 2) {
+        ComputeShader cs;
+        assert(ms_fetch(Isa::kGfx103, words, cs));
+        assert(!cs.code.empty());
+    }
     Layout a;
     assert(!a.add(0, 0, 1, false));
     assert(!a.add(0, UINTPTR_MAX - 1, 2, true));
@@ -178,6 +185,12 @@ static void readback() {
     assert(b.hw_read_rect(&b, 16, 16, 32, 4, 1, 4, 2, out));
     for (unsigned i = 0; i < 4; ++i) assert(out[i] == 20 + i && out[4+i] == 28 + i);
     assert(!out[8]);
+    Device d{};
+    d.base.hw_read_rect = b.hw_read_rect;
+    // A compute readback may end partway through a WC line.
+    readback(d, out, reinterpret_cast<const uint8_t*>(pixels + 4), 7 * sizeof(*out));
+    for (unsigned i = 0; i < 7; ++i) assert(out[i] == 4 + i);
+    assert(out[7] == 31 && !out[8]);
 }
 } // namespace fb::rdna
 

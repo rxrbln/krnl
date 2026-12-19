@@ -71,21 +71,6 @@ struct Frame {
     }
 };
 
-void readback(const Device& d, void* dst, const uint8_t* src, uint32_t bytes) {
-#if defined(__x86_64__)
-    if (d.base.hw_read_rect == wc_read_rect && !(reinterpret_cast<uintptr_t>(src) & 15u)) {
-        const uint32_t n = bytes & ~15u;
-        wc_copy_aligned(dst, src, n);
-        dst = static_cast<uint8_t*>(dst) + n;
-        src += n;
-        bytes -= n;
-    }
-#else
-    (void)d;
-#endif
-    __builtin_memcpy(dst, src, bytes);
-}
-
 Result clear(FbDev* self, const P::State& st, const P::Clear& op) {
     auto& d = *reinterpret_cast<Device*>(self);
     if (!d.queue.ready || !self->hw_fill_area || P::target_samples(st) != 1 || st.scissor_en)

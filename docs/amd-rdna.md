@@ -267,19 +267,17 @@ Check for `gfx=pipe_draw`. The server grows its VRAM heap on attachment.
 Clients read capabilities and layouts at open. Setting `pipe3d` to zero
 does not detach the backend.
 
-GFX10.3 keeps multisample images linear by default for software fallback.
-To try native 2×, 4× and 8× MSAA, enable it before starting a graphics client.
+GFX10.3 uses native 2×, 4× and 8× MSAA by default for supported
+multisample images. The driver allocates 64 KiB tiles for these images.
+Storage images stay linear. If a draw, clear or blit requires software
+access, the driver copies every layer and sample into linear planes,
+including both aspects of packed depth/stencil images. The image stays
+linear for its remaining lifetime. This transition can be expensive.
 
-```sh
-echo set msaa 1 > /dev/fb0/ctl
-```
-
-This selects 64 KiB tiled layouts for supported new multisample images.
-Storage images stay linear. The software renderer cannot access tiled
-samples, so workloads that require software draws or transfers can fail
-in this mode. Keep the default for OpenGL. Close the client and run
-`echo set msaa 0 > /dev/fb0/ctl` to restore linear allocation. Neither
-setting converts existing buffers. GFX11 keeps its existing layout policy.
+Use `echo set msaa 0 > /dev/fb0/ctl` before starting a client to request
+linear allocation, or `echo set msaa 1 > /dev/fb0/ctl` to restore native
+allocation. The switch affects new allocations only. GFX11 keeps its
+existing layout policy.
 
 Memory offsets are relative to the front buffer (hardware mode,
 `host_address`). Shader objects carry a

@@ -2155,22 +2155,23 @@ const PixelShader* ms_resolve_ps(Device& d, uint32_t kind, uint64_t& mc_out) {
         S::Module ir;
         ir.stage = S::Stage::kFragment;
         ir.cbuf(0, 1);
-        ir.sampler(0, S::TexTarget::k2DMS);
+        ir.sampler(0, S::TexTarget::k2DMSArray);
         const auto in = ir.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
         const auto coord = ir.temp();
         ir.emit(S::Op::kFloor, S::rdst(coord, 3), S::isrc(in));
         ir.emit(S::Op::kF2I, S::rdst(coord, 3), S::rsrc(coord));
+        ir.emit(S::Op::kMov, S::rdst(coord, 4), S::csrc(0, 0, S::swz_rep(1)));
         if (kind == 4) {
             const auto out = ir.output(S::Sem::kDepth, 0);
             const auto v = ir.temp();
             auto& tx = ir.emit(S::Op::kTxf, S::rdst(v, 1), S::rsrc(coord), S::csrc(0, 0));
-            tx.unit = 0, tx.target = S::TexTarget::k2DMS;
+            tx.unit = 0, tx.target = S::TexTarget::k2DMSArray;
             ir.emit(S::Op::kMov, S::odst(out, 1), S::rsrc(v));
         } else if (kind == 3) {
             const auto out = ir.output(S::Sem::kColor, 0);
             const auto v = ir.temp();
             auto& tx = ir.emit(S::Op::kTxf, S::rdst(v, 15), S::rsrc(coord), S::csrc(0, 0));
-            tx.unit = 0, tx.target = S::TexTarget::k2DMS;
+            tx.unit = 0, tx.target = S::TexTarget::k2DMSArray;
             ir.emit(S::Op::kMov, S::odst(out, 15), S::rsrc(v));
         } else {
             const uint32_t ns = 2u << kind;
@@ -2179,7 +2180,7 @@ const PixelShader* ms_resolve_ps(Device& d, uint32_t kind, uint64_t& mc_out) {
             for (uint32_t s = 0; s < ns; ++s) {
                 auto& tx = ir.emit(S::Op::kTxf, S::rdst(s == 0 ? acc : tmp, 15), S::rsrc(coord),
                                    S::msrc(ir.imm_u(s, 0, 0, 0)));
-                tx.unit = 0, tx.target = S::TexTarget::k2DMS;
+                tx.unit = 0, tx.target = S::TexTarget::k2DMSArray;
                 if (s > 0) ir.emit(S::Op::kAdd, S::rdst(acc, 15), S::rsrc(acc), S::rsrc(tmp));
             }
             const float inv = 1.0f / static_cast<float>(ns);
@@ -2352,13 +2353,13 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
         pso = ms_resolve_ps(d, kind, ps_mc);
         if (!pso) return false;
     }
-    // Source T# as k2DMS (raw for identical sRGB N->N copy)
+    // Source T# as k2DMSArray (raw for identical sRGB N->N copy)
     const bool raw_srgb = !is_depth && to_ms && ds.fmt == ss.fmt && P::fmt_info(ss.fmt).srgb;
     const F sfmt = !raw_srgb ? ss.fmt : ss.fmt == F::kB8G8R8A8Srgb ? F::kB8G8R8A8Unorm : F::kR8G8B8A8Unorm;
     P::Texture stex{};
-    stex.mem = ss.mem, stex.fmt = sfmt, stex.target = abi::PipeTexTarget::k2DMS;
+    stex.mem = ss.mem, stex.fmt = sfmt, stex.target = abi::PipeTexTarget::k2DMSArray;
     stex.width = ss.tex_width, stex.height = ss.tex_height, stex.depth = ss.depth, stex.levels = 1;
-    stex.samples = ss.samples, stex.driver_layout = true, stex.first_layer = ss.layer, stex.layers = 1;
+    stex.samples = ss.samples, stex.driver_layout = true, stex.layers = ss.depth;
     for (uint8_t c = 0; c < 4; ++c) stex.swizzle[c] = c;
     ImageView iv;
     const char* why = nullptr;
@@ -2430,7 +2431,7 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
         __builtin_memset(ip, 0, kImageStride);
         for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(ip + 4 * i, iv.words[i]);
         abi::wr_le32(cp, pass);
-        abi::wr_le32(cp + 4, 0), abi::wr_le32(cp + 8, 0), abi::wr_le32(cp + 12, 0);
+        abi::wr_le32(cp + 4, ss.layer), abi::wr_le32(cp + 8, 0), abi::wr_le32(cp + 12, 0);
         __builtin_memset(cbt, 0, 16 * P::kMaxCbufs);
         raw_descriptor(d.isa, cbt, cb_mc, 16);
         s.vs = d.solid_vs_mc, s.ps = ps_mc, s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
@@ -2455,8 +2456,7 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
 
 uint64_t pipe_tex_size(FbDev* self, const P::Texture& t) {
     if (t.samples <= 1) return 0;
-    // Software draws and storage images need linear samples. Only opt in
-    // to tiled allocations when all users can stay on the hardware path.
+    // Storage access requires linear samples from the outset.
     const auto& d = *reinterpret_cast<Device*>(self);
     if (d.isa == Isa::kGfx103 && (!d.native_msaa || (t.use & abi::kTexUseStorage))) return 0;
     const bool ms_t = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray ||
@@ -2710,6 +2710,7 @@ void attach_pipe3d(Device& d) {
     b.pipe_2d_pitch = 256;
     b.pipe_tex_linear = true;
     b.pipe_ms_linear = d.isa == Isa::kGfx103;
+    if (b.pipe_ms_linear) b.pipe_ms_linearize = linearize_ms;
     b.pipe_cpu_upload = true;
     b.tex_pitch_align = 256;
     b.pipe_tex_row_align = 256; // the CB and texture unit take linear rows at 256 bytes

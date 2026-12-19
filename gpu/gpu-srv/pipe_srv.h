@@ -31,7 +31,7 @@ struct FileId {
 };
 
 // Implemented by the server core (BO table owner).
-enum class BoUse { kGeneral, kRasterAttachment, kGeometry };
+enum class BoUse { kGeneral, kRasterAttachment, kGeometry, kLinear };
 bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use = BoUse::kGeneral);
 
 // Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
