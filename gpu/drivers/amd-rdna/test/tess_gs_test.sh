@@ -32,6 +32,7 @@ def to_ops(blob):
 # 1. Merged LS-HS: saves s2/s3/s4, runs LS -> LDS -> barrier -> HS -> offchip + TF ring.
 ops = to_ops(lshs)
 assert ops[0:3] == ["s_mov_b32 s64, s2", "s_mov_b32 s65, s3", "s_mov_b32 s66, s4"], ops[:5]
+assert "v_mbcnt_lo_u32_b32 v19, -1, 0" in ops
 assert "ds_write_b32 v11, v10" in ops and "s_barrier" in ops
 assert any(op.startswith("buffer_store_dword") and "s66 offen glc" in op for op in ops)
 assert ops[-1] == "s_endpgm"
@@ -48,6 +49,7 @@ assert ops[-1] == "s_endpgm"
 for blob in (esgs1, esgs2, esgs3):
     ops = to_ops(blob)
     assert ops[0:4] == ["s_mov_b32 s66, s2", "s_mov_b32 s65, s3", "s_bfe_u32 s67, s3, 0x80010", "s_mov_b32 s64, s4"], ops[:5]
+    assert "v_mbcnt_lo_u32_b32 v20, -1, 0" in ops
     assert "s_barrier" in ops
     assert "s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)" in ops
     assert "s_sendmsg sendmsg(MSG_GS, GS_OP_CUT, 0)" in ops

@@ -1154,7 +1154,7 @@ bool compile_lshs(Isa target, const gpu::pipe::State& st, const S::Module& vs_ir
     ls.v2_imm(And, FirstTemp + 1, 0xffu, 1); // rel_patch
     ls.v2_imm(UShr, FirstTemp + 2, 8u, 1);
     ls.v2_imm(And, FirstTemp + 2, 0xffu, FirstTemp + 2); // inv_id
-    ls.word(0xd7650000u | (FirstTemp + 3)); ls.word(0x020100c1u); // V_MBCNT_LO_U32_B32 lane_id, -1, 0
+    ls.lane_id(FirstTemp + 3);
     ls.copy(3, 4); // ls_instance_id -> v3
     ls.copy(0, 2); // ls_vertex_id -> v0
 
@@ -1555,7 +1555,7 @@ bool compile_esgs(Isa target, const gpu::pipe::State& st, const S::Module& es_ir
     es.copy(FirstTemp + 1, 1); // vtx2 | (vtx3 << 16)
     es.copy(FirstTemp + 2, 2); // gs_prim_id
     es.copy(FirstTemp + 3, 4); // vtx4 | (vtx5 << 16)
-    es.word(0xd7650000u | (FirstTemp + 4)); es.word(0x020100c1u); // V_MBCNT_LO_U32_B32 lane_id, -1, 0
+    es.lane_id(FirstTemp + 4);
     if (tl) {
         for (uint32_t k = 0; k < 4u; ++k) es.copy(FirstTemp + 8u + k, 5u + k); // u, v, rel_patch, patch_id
     } else {

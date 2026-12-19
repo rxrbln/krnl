@@ -55,6 +55,12 @@ struct Encoder {
         if (gfx11()) n = (op < ILt ? 16u : op < ULt ? 64u : 72u) + (op & 15u);
         word(0x7c000000u | n << 17 | b << 9 | a);
     }
+    // Wave32 lane index plus base. V_MBCNT_LO_U32_B32 has two sources:
+    // leave SRC2 clear, even when SRC1 is the inline zero selector.
+    void lane_id(uint32_t dst, uint32_t base = kZero) {
+        word((gfx11() ? 0xd71f0000u : 0xd7650000u) | dst);
+        word(base << 9 | kMinusOne);
+    }
     void mul_lo(uint32_t dst, uint32_t a, uint32_t b) {
         word((gfx11() ? 0xd72c0000u : 0xd5690000u) | dst);
         word(v(b) << 9 | a);
@@ -212,7 +218,7 @@ struct Encoder {
         smov(kExec, 4);
         const uint32_t pos_dw = 2u + (pos1 ? 2u : 0u) + (pos2 ? 2u : 0u);
         word(0xbfa50000u | (3u + pos_dw + 2 * count)); // S_CBRANCH_EXECZ to S_ENDPGM
-        word(0xd71f0000u | tmp); word(0x02000cc1u); // V_MBCNT_LO_U32_B32 tmp, -1, s6
+        lane_id(tmp, 6); // s6 holds the wave base
         for (uint32_t n = 0; n < count; ++n) {
             word(0xe0740000u | 16 * n); // BUFFER_STORE_B128 IDXEN, swizzled by the V#
             word(0x05800000u | (kRingDesc / 4) << 16 | params[n] << 8 | tmp); // SOFFSET = s5
