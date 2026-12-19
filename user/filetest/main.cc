@@ -475,6 +475,14 @@ void sizes(const char* dir) {
     check(ftruncate(b, 700) == 0 && lseek(a, 0, SEEK_END) == 700 && ftruncate(a, 2500) == 0 && zeros(b, 700, 1800), "ftruncate", errno);
     check(pread(b, &c, 1, 699) == 1 && c == 'x', "what ftruncate leaves", c);
     check(lseek(a, 5000, SEEK_SET) == 5000 && write(a, "y", 1) == 1 && zeros(b, 700, 4300) && read(b, &c, 1) == 1 && c == 'y', "write behind the end", c);
+    // A sparse ext2 file crosses the old 28-bit stat reply boundary without filling the disk.
+    if (strncmp(dir, "/ext2/", 6) == 0) {
+        constexpr off_t at = 1u << 28;
+        struct stat st{};
+        check(pwrite(a, "z", 1, at) == 1 && stat(path, &st) == 0 && st.st_size == at + 1 &&
+              fstat(b, &st) == 0 && st.st_size == at + 1 && lseek(b, 0, SEEK_END) == at + 1 &&
+              pread(b, &c, 1, at) == 1 && c == 'z', "ext2 size beyond 256 MiB", errno);
+    }
     const int d = open(path, O_RDWR | O_TRUNC);
     check(lseek(a, 0, SEEK_END) == 0 && read(a, &c, 1) == 0 && write(a, "new", 3) == 3 && holds(path, "new"), "file emptied by another open", d);
     close(d);

@@ -1575,6 +1575,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) continue;
 
         int32_t reply_status = abi::kErrOk;
+        uint32_t stat_high = 0;
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
@@ -2279,6 +2280,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const uint32_t kind = type == ext2::kSIfdir ? 2u : type == ext2::kSIflnk ? 3u : 1u;
                 abi::StatInfo st{};
                 st.size = size;
+                stat_high = size >> 28;
                 st.kind = kind;
                 if (!is_path_shm && msg.shm_id != 0) {
                     if (msg.shm_offset > 4096u || sizeof(abi::StatInfo) > 4096u - msg.shm_offset || !client_page) {
@@ -2310,8 +2312,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ch->err = 0;
         }
 
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                           0, 0, static_cast<uint32_t>(reply_status), 104));
+        auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 104);
+        if (stat_high) {
+            reply.aux[0] = abi::kReplyStat;
+            reply.aux[1] = stat_high;
+        }
+        usr::ring_call(ring, reply);
         if (ending) usr::exit(ring, 0);
     }
 }

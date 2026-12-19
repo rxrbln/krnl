@@ -343,6 +343,8 @@ inline constexpr uint64_t kReplyWorking = 2u;
 // kIpcReply aux[0] = kReplyPassFd: transfer server's local cap fd in aux[1] into client's fd table;
 // the new client fd + 1 is returned in Cqe::flags (0 if none).
 inline constexpr uint64_t kReplyPassFd = 3u;
+// kStat keeps kind and low 28 size bits in status. aux[1] supplies the remaining four size bits.
+inline constexpr uint64_t kReplyStat = 4u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 struct StatInfo {
