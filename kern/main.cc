@@ -11234,13 +11234,15 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static uint64_t second = 0;
                 static uint32_t exits = 0;
                 KlogBuf log;
-                if (g_timer_ticks / 100u != second) {
+                const uint64_t ticks = g_timer_ticks;
+                const uint64_t now = sizeof(uintptr_t) == 8 ? ticks / 100u : abi::divmod_u64_u32(ticks, 100u);
+                if (now != second) {
                     if (exits > kExitLinesPerSecond) {
                         log.puts("[kern] ");
                         log.put_uint(exits - kExitLinesPerSecond);
                         log.puts(" more tasks exited\n");
                     }
-                    second = g_timer_ticks / 100u;
+                    second = now;
                     exits = 0;
                 }
                 if (++exits <= kExitLinesPerSecond) {

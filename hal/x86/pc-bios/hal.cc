@@ -905,7 +905,7 @@ void init_up_vdso_tsc() {
     if (g_cpu.count() != 1u || !ref_active() || hal::cmdline_has(g_cmdline, "notsc")) return;
     const hal::x86::CpuIdent id = hal::x86::identify(hal::x86::native_source());
     if ((id.leaf1_edx & (1u << 4)) == 0u) return;
-    const uint32_t target_ticks = static_cast<uint32_t>(ref_freq_hz() / 100u); // ~10 ms
+    const uint32_t target_ticks = static_cast<uint32_t>(abi::divmod_u64_u32(ref_freq_hz(), 100u)); // ~10 ms
     const uint64_t t0 = g_clock_hw.reference();
     const uint64_t c0 = g_clock_hw.cycles();
     uint64_t t1 = t0;
