@@ -142,7 +142,11 @@ def test_guest(command):
                     raise RuntimeError("guest exited after its first prompt")
             check("capturetest", b"Packet capture passed")
             check("seq 1 3", rb"1\n2\n3\n")
-            check("ls /", rb"\bext2/", codes=())
+            # Exercise the boot filter even when PATH prefers the disk utilities.
+            check("cat /ext2/etc/seq.txt | /boot/grep 100000", rb"\n100000\n", codes=(0, 0))
+            check("seq 1 1000 | /boot/grep 9 | wc -l", rb"\n *271\n", codes=(0, 0, 0))
+            check(r"seq 1 1000 | tr '\n' x | /boot/grep 999x1000 | wc -c", rb"\n *3893\n", codes=(0, 0, 0, 0))
+            root_dirs = check("ls /", rb"\bext2/", codes=()).partition(b"[sh] ")[2].split()
             listing = check("ls /ext2/bin", rb"\[sh\] .*\bawk\b", rb"\byes\b", codes=())
             if any(len(row) > 79 for row in listing.splitlines()):
                 raise RuntimeError(f"ls exceeded the console width: {listing!r}")
@@ -154,14 +158,21 @@ def test_guest(command):
             check("ls /ext2/bin | wc -l", rb"(?m)^ *%d$" % count, codes=(0, 0))
             check("true && ls /ext2/missing || echo failed", b"ENOENT", rb"\[sh\] failed\n", codes=())
             check("false || ls / && echo listed", rb"\[sh\] listed\n", codes=())
-            check_tabs(b"ls /", b"ls /boot/", b"ls /dev/", b"ls /etc/", b"ls /ext2/")
-            check_tabs(b"ls /b", b"ls /boot/", b"ls /boot/init")
+            check_tabs(b"ls /", *(b"ls /" + name for name in sorted(root_dirs)[:4]))
+            # Create entries out of order, then cycle through the directory and wrap.
+            check("mkdir /ext2/tmp/tab", codes=())
+            for name in ("zulu", "2two", "alpha.txt", "1one"):
+                check(f"echo x > /ext2/tmp/tab/{name}", codes=())
+            check("mkdir /ext2/tmp/tab/alpha", codes=())
+            check_tabs(b"ls /ext2/tmp/ta", b"ls /ext2/tmp/tab/", b"ls /ext2/tmp/tab/1one",
+                       b"ls /ext2/tmp/tab/2two", b"ls /ext2/tmp/tab/alpha/", b"ls /ext2/tmp/tab/alpha.txt",
+                       b"ls /ext2/tmp/tab/zulu", b"ls /ext2/tmp/tab/1one")
             check_tabs(b"ls /ext2/bin/x", b"ls /ext2/bin/xargs", b"ls /ext2/bin/xxd", b"ls /ext2/bin/xargs")
             check_tabs(b"ls", b"ls", b"lspci", b"ls")
             # Typing into a selected directory starts a fresh completion.
-            send(b"ls /\t")
+            send(b"ls /b\t")
             receive(5, b"\x1b[K")
-            check_tabs(b"i", b"ls /boot/init")
+            check_tabs(b"ini", b"ls /boot/init")
             # /tmp only serves /tmp/note. The shell provides a writable TMPDIR on ext2.
             check('echo "blah blah" > /tmp/afile', b"/tmp/afile: no such file or directory", codes=())
             check("echo $?", rb"\[sh\] 1\n", codes=())

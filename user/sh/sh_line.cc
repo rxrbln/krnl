@@ -870,6 +870,28 @@ bool sh_completion_separator(char c) {
     return sh_space(c) || sh_command_separator(c) || c == '<' || c == '>';
 }
 
+// Keep filesystem matches in byte order regardless of readdir order. Commands
+// retain builtin and PATH precedence. A trailing slash only marks a directory.
+static void add_completion(usr::Vec<char>& matches, const char* name, size_t size, bool command) {
+    const size_t len = size - (name[size - 1] == '/');
+    size_t at = 0;
+    while (at < matches.size()) {
+        const char* other = matches.data() + at;
+        const size_t n = usr::cstr_len(other);
+        const size_t other_len = n - (other[n - 1] == '/');
+        const int cmp = __builtin_memcmp(name, other, len < other_len ? len : other_len);
+        if (!cmp && len == other_len) return;
+        if (!command && (cmp < 0 || (!cmp && len < other_len))) break;
+        at += n + 1;
+    }
+    const size_t old_size = matches.size();
+    if (!matches.resize(old_size + size + 1)) return;
+    char* dst = matches.data() + at;
+    __builtin_memmove(dst + size + 1, dst, old_size - at);
+    __builtin_memcpy(dst, name, size);
+    dst[size] = '\0';
+}
+
 [[gnu::noinline]] size_t read_interactive_line(abi::IoRing& ring, int32_t cons_fd, const char* ctl_path,
                                                uint32_t shm_id, char* shm_buf, const char* prompt,
                                                ShBuf& line) {
@@ -962,19 +984,7 @@ bool sh_completion_separator(char c) {
                     if ((command && directory) || (followed_by_slash && !directory)) continue;
                     if (followed_by_slash) --size;
 
-                    bool duplicate = false;
-                    for (size_t at = 0; at < matches.size();) {
-                        const size_t existing = usr::cstr_len(matches.data() + at);
-                        if (existing == size && __builtin_memcmp(matches.data() + at, name, size) == 0) {
-                            duplicate = true;
-                            break;
-                        }
-                        at += existing + 1;
-                    }
-                    if (!duplicate && matches.reserve(matches.size() + size + 1)) {
-                        matches.append(name, size);
-                        matches.push('\0');
-                    }
+                    if (size) add_completion(matches, name, size, command);
                 }
             };
             auto append_dir = [&](const char* dir) {
