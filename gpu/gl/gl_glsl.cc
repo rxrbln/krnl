@@ -268,6 +268,7 @@ struct GlslState {
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
     NameTable<Mirror> mirrors{}; // per GL buffer
     uint32_t spare_count = 0;
+    bool trying_spare = false, no_spares = false;
     uint32_t buf_seq = 0;
     Vec<IdxRange> idx_ranges; // open-addressed by buffer range, power-of-two size
     uint32_t idx_used = 0;
@@ -1915,13 +1916,17 @@ abi::PipeFmt float_fmt(uint32_t n) {
     return f[n - 1];
 }
 
-void release_mirror(Mirror& m) {
+void release_spares(Mirror& m) {
     if (auto* r = m.spares) {
         for (uint32_t i = 0; i < r->count; ++i) gem_close(r->handles[i]);
         S()->spare_count -= r->count;
         gpu::destroy(r);
         m.spares = nullptr;
     }
+}
+
+void release_mirror(Mirror& m) {
+    release_spares(m);
     gem_close(m.handle);
 }
 
@@ -1932,6 +1937,7 @@ void release_mirror(Mirror& m) {
 void rename_mirror(Mirror& m) {
     constexpr uint32_t kBudget = 128;
     GlslState* st = S();
+    if (st->no_spares) return;
     if (!m.spares && st->spare_count < kBudget) m.spares = gpu::make<MirrorRing>();
     auto* r = m.spares;
     if (!r) return;
@@ -1939,7 +1945,10 @@ void rename_mirror(Mirror& m) {
         abi::DrmReq req{};
         req.flags = abi::kGemFlagBuffer;
         req.width = m.bytes;
-        if (const uint32_t h = gem_create(req)) {
+        st->trying_spare = true;
+        const uint32_t h = gem_create(req);
+        st->trying_spare = false;
+        if (h) {
             ++st->spare_count;
             r->handles[r->count++] = m.handle;
             m.handle = h;
@@ -3935,6 +3944,15 @@ bool glsl_init() {
     if (!hw_fixed(g)) arb_init(caps);
     g.version = device_version();
     if (g.version >= 40u) o.max_version = g.version * 10u;
+    return true;
+}
+
+// On a failed allocation, give the application back the entire quota.
+bool glsl_trim_spares() {
+    GlslState* st = S();
+    if (!st || st->trying_spare || !st->spare_count) return false;
+    st->no_spares = true;
+    st->mirrors.each([](uint32_t, Mirror& m) { release_spares(m); });
     return true;
 }
 

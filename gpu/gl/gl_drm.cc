@@ -44,6 +44,8 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
     if (resp_out) {
         auto* db = reinterpret_cast<uint8_t*>(resp_out);
         for (size_t i = 0; i < sizeof(abi::DrmResp); ++i) db[i] = static_cast<uint8_t>(g.shm_buf[i]);
+        if (resp_out->status == abi::kErrNoMem && req.op == static_cast<uint32_t>(abi::DrmOp::kGemCreate) && glsl_trim_spares())
+            return drm_call(req, resp_out);
         return resp_out->status == 0;
     }
     return true;

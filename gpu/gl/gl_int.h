@@ -1731,6 +1731,7 @@ void glsl_arb_forget(const ArbProg& p); // drops pipeline programs built from p 
 // GLSL programs on the programmable pipeline (gl_glsl.cc)
 bool glsl_init();
 void glsl_shutdown();
+bool glsl_trim_spares();
 bool glsl_active();
 bool units_invalid(); // the program in use reads one unit through samplers of different types
 // Program pipeline objects (gl_sso.cc) and the programs in them
