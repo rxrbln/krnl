@@ -196,6 +196,12 @@ int32_t scanout_frame(Task* t, const abi::Sqe& sqe) {
     return ok ? abi::kErrOk : abi::kErrPerm;
 }
 
+static void release_boot_screen() {
+    if (!g_hal->console_release_screen) return;
+    kern::SpinLockGuard guard(g_klog_lock);
+    g_hal->console_release_screen();
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapScanout) return scanout_frame(t, sqe);
     if (sqe.op_flags == abi::kDevMapPlatform || sqe.op_flags == abi::kDevMapMediaPresent) {
@@ -474,6 +480,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
                     return abi::kErrPerm;
                 }
+                // Native display drivers can take over the boot framebuffer through a PCI BAR.
+                if (d.cls == abi::kPciClassDisplay && info.fb_boot_off != ~0ull) {
+                    const uint64_t mapped = info.bar[info.fb_boot_bar].map_size;
+                    const uint64_t bytes = uint64_t{info.fb_boot_pitch} * info.fb_boot_height;
+                    if (bytes && info.fb_boot_off < mapped && bytes <= mapped - info.fb_boot_off)
+                        release_boot_screen();
+                }
                 return abi::kErrOk;
             }
         }
@@ -646,10 +659,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, len)) {
             return abi::kErrPerm;
         }
-        if (info.present && g_hal->console_release_screen) {
-            kern::SpinLockGuard guard(g_klog_lock);
-            g_hal->console_release_screen();
-        }
+        if (info.present) release_boot_screen();
         return abi::kErrOk;
     }
 
