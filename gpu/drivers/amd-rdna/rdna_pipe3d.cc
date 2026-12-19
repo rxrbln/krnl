@@ -2662,7 +2662,16 @@ P::Shader* graphics_create(Device& d, const S::Module& ir) {
     return reinterpret_cast<P::Shader*>(p);
 }
 
-void graphics_destroy(P::Shader* sh) { gpu::destroy(prog(sh)); }
+void graphics_destroy(P::Shader* sh) {
+    // Merged variants borrow the stage IR pointers as keys. Evict them
+    // before any of those addresses can be reused for a different shader.
+    const auto* ir = prog(sh)->ir;
+    for (auto& e : g_tess_cache.entries)
+        if (e.vs_ir == ir || e.tcs_ir == ir || e.tes_ir == ir) e = {};
+    for (auto& e : g_gs_cache.entries)
+        if (e.vs_ir == ir || e.tcs_ir == ir || e.tes_ir == ir || e.gs_ir == ir) e = {};
+    gpu::destroy(prog(sh));
+}
 
 void attach_pipe3d(Device& d) {
     if (!d.code) {
