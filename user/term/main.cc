@@ -580,7 +580,7 @@ void log_rows(const char* buf, size_t end) {
             g_row_dirty[r] = 1;
         }
     };
-    row(top, " Kernel log", 11, 0, 6);
+    row(top, " System log", 11, 0, 6);
     uint32_t r = g_grid_rows;
     if (end && buf[end - 1] == '\n') --end;
     while (end && r > top + 1) {

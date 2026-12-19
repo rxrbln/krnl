@@ -123,7 +123,8 @@ public:
 
     int run() {
         usr::init_heap(&ring_);
-        log_fd_ = open("/dev/cons", abi::kOpenWrite);
+        log_fd_ = open("/dev/klog", abi::kOpenWrite);
+        if (log_fd_ < 0) log_fd_ = open("/dev/cons", abi::kOpenWrite);
         ticks_fd_ = open("/dev/ticks", abi::kOpenRead);
         if (!configure()) {
             log("rshd: remote login disabled (no rshd.password= on kernel command line)\n");

@@ -477,6 +477,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     g_ring = &ring;
     g = gpu::make<State>();
     if (!g) usr::exit(ring, 1);
+    g_cons = usr::p9_open(ring, "/dev/klog", abi::kOpenWrite);
     for (uint32_t t = 0; t < 100u && g_cons < 0; ++t) g_cons = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     i2c::clock_init(ring);
 
