@@ -610,9 +610,18 @@ bool linearize_ms(FbDev* self, const P::Texture& t) {
 void depth_discard(Device& d) {
     d.cached_z = {};
     d.z_dirty = false;
-    d.s_cached = false;
+    d.cached_s = {};
     d.s_dirty = false;
     d.s_offset = 0;
+}
+
+// The depth attachment can remain bound while the stencil image changes.
+bool stencil_resolve(Device& d) {
+    const bool ok = !d.s_dirty || (d.queue.ready && stencil_store(d, d.cached_s, d.s_offset));
+    d.cached_s = {};
+    d.s_dirty = false;
+    d.s_offset = 0;
+    return ok;
 }
 
 // A failed writeback loses the tiles' contents rather than keeping the
@@ -625,15 +634,33 @@ bool depth_resolve(Device& d) {
              depth_convert(d, d.cached_z, d.render, layout, true);
         if (ok) ++d.z_stores;
     }
-    if (ok && d.s_dirty && d.s_cached) ok = d.queue.ready && stencil_store(d, d.cached_z, d.s_offset);
+    if (!stencil_resolve(d)) ok = false;
     depth_discard(d);
     return ok;
 }
 
+static bool overlaps(const P::Surface& surface, uintptr_t start, uint64_t size) {
+    if (!size || !surface.valid()) return false;
+    const auto& m = surface.mem;
+    return start <= m.vram ? m.vram - start < size : start - m.vram < m.size;
+}
+
 bool depth_overlaps(const Device& d, uintptr_t start, uint64_t size) {
-    const auto& z = d.cached_z.mem;
-    if (!size || !d.cached_z.valid()) return false;
-    return start <= z.vram ? z.vram - start < size : start - z.vram < z.size;
+    return overlaps(d.cached_z, start, size) || overlaps(d.cached_s, start, size);
+}
+
+void depth_invalidate(Device& d, uintptr_t start, uint64_t size) {
+    if (overlaps(d.cached_s, start, size)) {
+        d.cached_s = {};
+        d.s_dirty = false;
+        d.s_offset = 0;
+    }
+    if (overlaps(d.cached_z, start, size)) {
+        // Stencil tiles follow depth in the arena. Save a surviving stencil
+        // image before its tiles become available for the next allocation.
+        (void)stencil_resolve(d);
+        depth_discard(d);
+    }
 }
 
 bool depth_resolve_host(Device& d, uintptr_t start, uint64_t size) {

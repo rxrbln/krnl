@@ -960,6 +960,16 @@ void stencil_image() {
     check(with(same) < 0 && with(kPipeNone) >= 0, "two images need the feature");
     g_card.pipe_caps = [](fb::FbDev*, abi::PipeCaps& k) { gpu::sw::sw_pipe_caps(k), k.features2 |= abi::kPipeFeat2StencilTarget; };
     check(with(same) >= 0, "two images of one size");
+    // Force a software clear. The other aspect of each packed image must survive.
+    auto* depth = at(bo(z).vram_off);
+    auto* stencil = at(bo(same).vram_off);
+    abi::wr_le32(depth, 0xab123456);
+    abi::wr_le32(stencil, 0xcd654321);
+    g_no_clear = true;
+    const uint32_t mask = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+    check(c.submit(GpuCmdOp::kPipeClear, {mask, 0, 0, 0, 0, 0x3f800000, 0x35}) >= 0, "clear two images");
+    g_no_clear = false;
+    check(abi::rd_le32(depth) == 0xabffffff && abi::rd_le32(stencil) == 0x35654321, "independent depth and stencil clears");
     check(with(zs(128, 128, abi::kGemFlagDepth24S8)) < 0 && with(zs(256, 64, abi::kGemFlagDepth24S8)) < 0 && with(zs(512, 128, abi::kGemFlagDepth24S8)) < 0, "stencil of another size");
     check(with(zs(256, 128, abi::kGemFlagDepth)) < 0, "an image without stencil");
     g_card.pipe_caps = caps, c.leave();

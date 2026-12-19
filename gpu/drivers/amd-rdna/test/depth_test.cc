@@ -12,6 +12,7 @@
 namespace fb::rdna {
 static uint32_t dispatches = 0;
 static bool fail = false;
+static uint64_t stencil_dst = 0;
 
 bool queue_dispatch(Device& d, Queue&, const QueueDispatch& job) {
     ++dispatches;
@@ -24,7 +25,8 @@ bool queue_dispatch(Device& d, Queue&, const QueueDispatch& job) {
     }
     assert(linear >= d.mc && linear + abi::rd_le32(table + 8) <= d.mc + d.bytes);
     if (job.local[0] == 8) {
-        assert(abi::rd_le64(table + 16) == d.mc + d.render);
+        if (job.user_count == 10) stencil_dst = linear;
+        else assert(abi::rd_le64(table + 16) == d.mc + d.render);
         assert(job.local[1] == 8 && job.groups[0] == 17 && job.groups[1] == 17);
     } else assert(job.local[0] == 64 && job.groups[0] == 3 && job.groups[1] == 133);
     return !fail;
@@ -195,11 +197,27 @@ void ownership() {
     assert(depth_resolve_host(d, a.mem.vram, a.mem.size) && !d.z_dirty && !d.cached_z.valid());
     fail = false;
     assert(dispatches == 13 && d.z_stores == 1);
+    // Two images share the tile arena. Dropping stencil leaves depth
+    // resident. Dropping depth writes back a surviving stencil image.
+    assert(depth_clear_tiles(d, a, 0));
+    d.render_bytes += 65536; // one more tile for stencil
+    d.cached_s = b, d.s_dirty = true, d.s_offset = d.render + layout.bytes;
+    assert(depth_overlaps(d, b.mem.vram + 4, 1));
+    depth_invalidate(d, b.mem.vram, b.mem.size);
+    assert(depth_resident(d, a) && d.z_dirty && !d.cached_s.valid() && !d.s_dirty && !stencil_dst);
+    d.cached_s = b, d.s_dirty = true, d.s_offset = d.render + layout.bytes;
+    assert(stencil_resolve(d) && stencil_dst == d.mc + b.mem.vram - d.vram);
+    assert(depth_resident(d, a) && d.z_dirty && !depth_overlaps(d, b.mem.vram, b.mem.size));
+    stencil_dst = 0;
+    d.cached_s = b, d.s_dirty = true, d.s_offset = d.render + layout.bytes;
+    depth_invalidate(d, a.mem.vram, a.mem.size);
+    assert(!d.cached_z.valid() && !d.cached_s.valid() && stencil_dst == d.mc + b.mem.vram - d.vram);
+    const uint32_t before = dispatches;
     b.mem.vram = d.vram + d.bytes;
     assert(!depth_acquire(d, b, layout) && !depth_fill(d, b, 0, 0xffffff));
     --a.mem.size;
     a.mem.size -= (stride - w) * 4;
-    assert(!depth_acquire(d, a, layout) && dispatches == 13);
+    assert(!depth_acquire(d, a, layout) && dispatches == before);
 }
 } // namespace
 

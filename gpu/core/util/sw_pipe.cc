@@ -124,19 +124,24 @@ struct Rt {
     RtFn store; // logic op: packs the fragment colour before combining it with the framebuffer bits
 };
 
+// Offset of the stencil in a texel
+uint32_t stencil_byte(PipeFmt f) { return f == PipeFmt::kZ32FloatS8X24Uint ? 4u : 3u; }
+
 struct Ds;
-using DsFn = uint32_t (*)(const Ds& ds, uint8_t* px, uint32_t pitch, const float z[4], uint32_t mask, bool front);
-struct Ds {
+using DsFn = uint32_t (*)(const Ds& ds, int32_t qx, int32_t qy, const float z[4], uint32_t mask, bool front);
+struct DsPlane {
     uint8_t *base, *base0;
     uint64_t layer_stride;
     uint32_t pitch, bpp;
-    PipeFmt fmt;
+    uint8_t* at(int32_t x, int32_t y) const { return base + uint64_t(y) * pitch + uint64_t(x) * bpp; }
+};
+struct Ds {
+    DsPlane z, separate;
     bool test, write, stencil, bounds;
     PipeCompare zfunc;
     float zmin, zmax;
     pipe::Stencil face[2]; // front, back
     DsFn quad;
-    uint8_t* at(int32_t x, int32_t y) const { return base + uint64_t(y) * pitch + uint64_t(x) * bpp; }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -170,13 +175,16 @@ inline uint32_t stencil_op(PipeStencilOp op, uint32_t s, uint32_t ref) {
     }
 }
 
-template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* px, uint32_t pitch, const float z[4], uint32_t mask, bool front) {
+template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, int32_t qx, int32_t qy, const float z[4], uint32_t mask, bool front) {
+    uint8_t* px = ds.z.at(qx, qy);
+    const uint32_t pitch = ds.z.pitch;
     constexpr bool kFloatS8 = Z == PipeFmt::kZ32FloatS8X24Uint, kFloat = Z == PipeFmt::kZ32Float || kFloatS8;
+    uint8_t* sx = ds.separate.base ? ds.separate.at(qx, qy) : nullptr;
     const pipe::Stencil& sf = ds.face[front ? 0 : 1];
     uint32_t pass = 0;
     for (uint32_t l = 0; l < 4; ++l) {
         if (!(mask >> l & 1)) continue;
-        uint8_t* p = quad_px(px, pitch, ds.bpp, l);
+        uint8_t* p = quad_px(px, pitch, ds.z.bpp, l);
         uint32_t zi = 0, zs = 0, sv = 0, word = 0;
         float zf = 0.0f, zsf = 0.0f;
         if constexpr (Z == PipeFmt::kZ16Unorm) {
@@ -188,6 +196,8 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* px, uint32_t pitch,
             zf = z[l], zsf = ldf(p);
             if constexpr (kFloatS8) sv = p[4];
         }
+        uint8_t* sp = sx ? quad_px(sx, ds.separate.pitch, ds.separate.bpp, l) : nullptr;
+        if (sp) sv = *sp;
         if (ds.bounds) { // the stored depth, before the stencil test and without its updates
             float zb;
             if constexpr (Z == PipeFmt::kZ16Unorm) zb = static_cast<float>(zs) / 65535.0f;
@@ -211,15 +221,16 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* px, uint32_t pitch,
         }
         if (ok && ds.stencil) nsv = stencil_op(sf.zpass, sv, sf.ref);
         const bool wz = ok && ds.test && ds.write;
+        const uint8_t s2 = static_cast<uint8_t>((sv & ~uint32_t{sf.writemask}) | (nsv & sf.writemask));
+        if (sp && s2 != sv) *sp = s2;
         if constexpr (Z == PipeFmt::kZ16Unorm) {
             if (wz) st16(p, static_cast<uint16_t>(zi));
         } else if constexpr (Z == PipeFmt::kZ24UnormS8Uint) {
-            const uint32_t s2 = (sv & ~uint32_t{sf.writemask}) | (nsv & sf.writemask);
-            const uint32_t nw = (wz ? zi : zs) | (s2 & 255) << 24;
+            const uint32_t nw = (wz ? zi : zs) | (sp ? word & 0xff000000u : uint32_t{s2} << 24);
             if (nw != word) st32(p, nw);
         } else {
             if (wz) stf(p, zf);
-            if constexpr (kFloatS8) p[4] = static_cast<uint8_t>((sv & ~uint32_t{sf.writemask}) | (nsv & sf.writemask));
+            if (kFloatS8 && !sp) p[4] = s2;
         }
         if (ok) pass |= 1u << l;
     }
@@ -265,7 +276,9 @@ inline void store_px(uint8_t* px, uint32_t pitch, uint32_t mask, VU v) {
 }
 
 // Depth test alone, for the formats of 32-bit words
-template <PipeFmt Z> uint32_t z_quad(const Ds& ds, uint8_t* px, uint32_t pitch, const float z[4], uint32_t mask, bool) {
+template <PipeFmt Z> uint32_t z_quad(const Ds& ds, int32_t qx, int32_t qy, const float z[4], uint32_t mask, bool) {
+    uint8_t* px = ds.z.at(qx, qy);
+    const uint32_t pitch = ds.z.pitch;
     VF zf;
     __builtin_memcpy(&zf, z, 16);
     const VU w = load_px(px, pitch, mask);
@@ -827,11 +840,21 @@ bool Ctx::setup_targets() {
         if (surface_extent(s.zs, vram_size, bpp, w, h)) {
             any = true;
             fbw = w < fbw ? w : fbw, fbh = h < fbh ? h : fbh;
-            ds.base = ds.base0 = mem_at(vram, s.zs.mem.vram), ds.layer_stride = s.zs.layer_stride;
-            limit_layers(s.zs);
-            ds.pitch = s.zs.pitch, ds.bpp = bpp, ds.fmt = s.zs.fmt;
+            auto plane = [&](const pipe::Surface& a, uint32_t offset) {
+                limit_layers(a);
+                auto* base = mem_at(vram, a.mem.vram) + offset;
+                return DsPlane{base, base, a.layer_stride, a.pitch, pipe::fmt_info(a.fmt).bytes};
+            };
+            ds.z = plane(s.zs, 0);
             ds.test = s.ds.depth_test, ds.write = s.ds.depth_write, ds.zfunc = s.ds.depth_func;
-            ds.stencil = s.ds.stencil && pipe::fmt_has_stencil(s.zs.fmt);
+            ds.stencil = s.ds.stencil && pipe::fmt_has_stencil(pipe::stencil_target(s).fmt);
+            ds.separate = {};
+            if (ds.stencil && s.stencil.valid()) {
+                const auto& a = s.stencil;
+                if (!surface_extent(a, vram_size, pipe::fmt_info(a.fmt).bytes, w, h)) return false;
+                fbw = w < fbw ? w : fbw, fbh = h < fbh ? h : fbh;
+                ds.separate = plane(a, stencil_byte(a.fmt));
+            }
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
             ds.bounds = s.ds.bounds, ds.zmin = s.ds.zmin, ds.zmax = s.ds.zmax;
             ds.quad = select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
@@ -1443,7 +1466,10 @@ bool Ctx::to_layer(uint32_t l) {
     if (l >= layers) return layers == 1;
     cur_layer = l;
     for (uint32_t i = 0; i < nrt; ++i) rt[i].base = rt[i].base0 + l * rt[i].layer_stride;
-    ds.base = ds.base0 + l * ds.layer_stride;
+    if (ds_on) {
+        ds.z.base = ds.z.base0 + l * ds.z.layer_stride;
+        if (ds.separate.base0) ds.separate.base = ds.separate.base0 + l * ds.separate.layer_stride;
+    }
     return true;
 }
 
@@ -2229,7 +2255,7 @@ uint32_t Ctx::depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mas
     __builtin_memcpy(&v, z, 16);
     v = vclamp(v, splat(views[cur_view].zlo), splat(views[cur_view].zhi));
     __builtin_memcpy(in, &v, 16);
-    return ds.quad(ds, ds.at(qx, qy), ds.pitch, in, mask, front);
+    return ds.quad(ds, qx, qy, in, mask, front);
 }
 
 // Coverage and the early tests of a quad
@@ -2616,6 +2642,7 @@ bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, cons
     for (uint32_t i = 0; i < n && ok; ++i) {
         for (uint32_t k = 0; k < st.ncolor; ++k) s->color[k] = pipe::sample_plane(st.color[k], i);
         s->zs = pipe::sample_plane(st.zs, i);
+        s->stencil = pipe::sample_plane(st.stencil, i);
         if (!(mask >> i & 1)) s->rs.flags |= abi::kPipeRsDiscard;
         else s->rs.flags = st.rs.flags;
         ok = draw_pass(vram, vram_size, *s, draw, samples, i ? nullptr : prims, fs_count, i, n, progress);
@@ -2725,8 +2752,6 @@ double depth_load(PipeFmt f, const uint8_t* p) {
     __builtin_memcpy(&v, p, 4);
     return v < 0.0f ? 0.0 : v > 1.0f ? 1.0 : v;
 }
-// Offset of the stencil in a texel
-uint32_t stencil_byte(PipeFmt f) { return f == PipeFmt::kZ32FloatS8X24Uint ? 4u : 3u; }
 void depth_store(PipeFmt f, uint8_t* p, double v) {
     if (f == PipeFmt::kZ16Unorm) {
         const uint32_t z = static_cast<uint32_t>(v * 65535.0 + 0.5);
@@ -2893,6 +2918,7 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
         for (uint32_t i = 0; i < n && ok; ++i) {
             for (uint32_t k = 0; k < st.ncolor; ++k) s->color[k] = pipe::sample_plane(st.color[k], i);
             s->zs = pipe::sample_plane(st.zs, i);
+            s->stencil = pipe::sample_plane(st.stencil, i);
             ok = sw_pipe_clear(vram, vram_size, *s, clear);
         }
         gpu::destroy(s);
@@ -2919,12 +2945,10 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
             fill_rows(mem_at(vram, s.mem.vram), s.pitch, clear_rect(st, w, h), bpp, px, wm, full);
         }
     }
-    const pipe::Surface& z = st.zs;
-    int32_t w, h;
-    const uint32_t zb = pipe::fmt_info(z.fmt).bytes;
-    if ((clear.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) && select_ds(z.fmt) && surface_extent(z, vram_size, zb, w, h)) {
-        const bool cd = (clear.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
-        const uint8_t smask = (clear.mask & abi::kPipeClearStencil) ? (nomask ? 0xff : st.ds.front.writemask) : 0;
+    auto clear_zs = [&](const pipe::Surface& z, bool cd, uint8_t smask) {
+        int32_t w, h;
+        const uint32_t zb = pipe::fmt_info(z.fmt).bytes;
+        if ((!cd && !smask) || !select_ds(z.fmt) || !surface_extent(z, vram_size, zb, w, h)) return;
         uint8_t px[8] = {}, wm[8] = {};
         const float d = fm::clamp(clear.depth, 0.0f, 1.0f);
         if (z.fmt == PipeFmt::kZ16Unorm) {
@@ -2941,7 +2965,11 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
         bool full = true, any = false;
         for (uint32_t k = 0; k < zb; ++k) full &= wm[k] == 0xff, any |= wm[k] != 0;
         if (any) fill_rows(mem_at(vram, z.mem.vram), z.pitch, clear_rect(st, w, h), zb, px, wm, full);
-    }
+    };
+    const bool cd = (clear.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
+    const uint8_t smask = (clear.mask & abi::kPipeClearStencil) ? (nomask ? 0xff : st.ds.front.writemask) : 0;
+    clear_zs(st.zs, cd, st.stencil.valid() ? 0 : smask);
+    if (st.stencil.valid()) clear_zs(st.stencil, false, smask);
     return true;
 }
 

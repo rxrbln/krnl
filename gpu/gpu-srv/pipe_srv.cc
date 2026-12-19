@@ -344,7 +344,7 @@ bool sw_linear(const pipe::Surface& s) { return !s.valid() || (s.pitch && !s.dri
 bool sw_targets_linear(const pipe::State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!sw_linear(st.color[i])) return false;
-    return sw_linear(st.zs) && !st.stencil.valid();
+    return sw_linear(st.zs) && sw_linear(st.stencil);
 }
 bool sw_linear(const pipe::State& st) {
     if (!sw_targets_linear(st)) return false;
@@ -788,7 +788,9 @@ int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw,
         st.stencil = {};
         if (pc.stencil_h != kPipeNone) {
             const pipe::Surface &z = st.zs, &s = st.stencil;
-            if (!z.valid() || !surface(dev, file, pc.stencil_h, true, pc.stencil_level, pc.stencil_layer, st.stencil) || !pipe::fmt_has_stencil(s.fmt) ||
+            if (!z.valid() || !surface(dev, file, pc.stencil_h, true, pc.stencil_level, pc.stencil_layer, st.stencil,
+                                       PipeFmt::kNone, hw_mode(dev) && dev->pipe_resolve_host, force_sw) ||
+                !pipe::fmt_has_stencil(s.fmt) ||
                 s.width != z.width || s.height != z.height || s.samples != z.samples || s.layers != z.layers)
                 return abi::kErrInval;
         }
@@ -1591,7 +1593,8 @@ bool resolve_host_targets(fb::FbDev* dev, const pipe::State& st) {
             if (c.valid() && !dev->pipe_resolve_host(dev, c.mem.vram, c.mem.size)) return false;
         }
     }
-    return !st.zs.valid() || dev->pipe_resolve_host(dev, st.zs.mem.vram, st.zs.mem.size);
+    if (st.zs.valid() && !dev->pipe_resolve_host(dev, st.zs.mem.vram, st.zs.mem.size)) return false;
+    return !st.stencil.valid() || dev->pipe_resolve_host(dev, st.stencil.mem.vram, st.stencil.mem.size);
 }
 
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& d, uint32_t& budget) {
@@ -1701,7 +1704,7 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
         };
         for (uint32_t i = 0; i < st.ncolor; ++i)
             if (!linear(st.color[i], pc.color_h[i], false)) return abi::kErrInval;
-        if (!linear(st.zs, pc.zs_h, true)) return abi::kErrInval;
+        if (!linear(st.zs, pc.zs_h, true) || !linear(st.stencil, pc.stencil_h, true)) return abi::kErrInval;
     }
     // A clear never reads shader bindings left over from an earlier draw.
     if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_targets_linear(st))) || !g_sw_backend.clear)

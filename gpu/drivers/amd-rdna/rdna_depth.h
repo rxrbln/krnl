@@ -21,7 +21,10 @@ bool depth_fill(Device& d, const gpu::pipe::Surface& zs, uint32_t value, uint32_
 bool depth_resident(const Device& d, const gpu::pipe::Surface& zs);
 bool depth_clear_tiles(Device& d, const gpu::pipe::Surface& zs, uint32_t bits);
 bool depth_acquire(Device& d, const gpu::pipe::Surface& zs, const DepthLayout& layout);
+bool stencil_resolve(Device& d);
 bool depth_resolve(Device& d);
+// A freed or overwritten attachment may have a live partner in a different BO.
+void depth_invalidate(Device& d, uintptr_t start, uint64_t size);
 void depth_discard(Device& d);
 bool depth_overlaps(const Device& d, uintptr_t start, uint64_t size);
 // Host access never fails: a lost writeback discards the cached tiles.

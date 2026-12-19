@@ -60,8 +60,8 @@ struct Device {
     bool native_msaa = true; // GFX10.3 allocation policy for new textures
     ComputeShader fill, copy;
     ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
-    gpu::pipe::Surface cached_z{};
-    bool z_dirty = false, s_cached = false, s_dirty = false;
+    gpu::pipe::Surface cached_z{}, cached_s{};
+    bool z_dirty = false, s_dirty = false;
     uint32_t s_offset = 0;
     uint32_t z_queued = 0, z_loads = 0, z_stores = 0, z_idle = 0, z_host = 0;
     uint32_t hubp = 0, boot_flip = 0, flip_timeouts = 0;
@@ -135,7 +135,11 @@ inline void readback(const Device& d, void* dst, const uint8_t* src, uint32_t by
 #if defined(__x86_64__)
     if (d.base.hw_read_rect == wc_read_rect && !(reinterpret_cast<uintptr_t>(src) & 15u)) {
         const uint32_t n = bytes & ~15u;
+        // Order streaming WC loads after the completion fence. Otherwise a
+        // reused compute buffer can return lines from the preceding dispatch.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         wc_copy_aligned(dst, src, n);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         dst = static_cast<uint8_t*>(dst) + n;
         src += n;
         bytes -= n;
