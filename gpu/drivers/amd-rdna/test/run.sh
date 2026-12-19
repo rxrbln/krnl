@@ -23,6 +23,7 @@ build_test gfx_ring "$drv"/rdna_gfx_ring.cc
 build_test draw "$drv"/rdna_draw.cc
 build_test format "$drv"/rdna_format.cc gpu/core/pipe.cc
 build_test pipe "$drv"/rdna_cg.cc "$drv"/rdna_format.cc gpu/core/shader/ir.cc gpu/core/pipe.cc
+build_test plan
 "$drv"/test/cg_test.sh
 "$drv"/test/graphics_test.sh
 "$drv"/test/vertex_test.sh

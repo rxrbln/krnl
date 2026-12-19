@@ -730,11 +730,28 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     return pl.vs ? nullptr : why;
 }
 
+// gpu-srv serializes draws. Draw::supported covers exactly the draw just
+// checked, including the lifetime of its shader variants. A query change
+// clears the mark, and separate 2D probes never set it on their draws.
+struct PendingPlan {
+    const P::State* state = nullptr;
+    Plan plan;
+
+    bool take(const P::State& st, const P::Draw& draw, Plan& out) {
+        const bool hit = draw.supported && state == &st;
+        state = nullptr;
+        if (hit) out = plan;
+        return hit;
+    }
+};
+constinit PendingPlan g_pending{};
+
 bool supported(FbDev* self, const P::State& st, const P::Draw& draw) {
     auto& d = *reinterpret_cast<Device*>(self);
-    Plan pl;
-    const char* why = plan_draw(d, st, draw, pl);
+    g_pending = {};
+    const char* why = plan_draw(d, st, draw, g_pending.plan);
     if (why) self->pipe_reason = why;
+    else g_pending.state = &st;
     return !why;
 }
 
@@ -828,7 +845,7 @@ bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, u
     if (stage == 0 && ir.samplers.empty()) return true;
     uint32_t units = 1;
     for (const auto& s : ir.samplers)
-        if (s.unit + 1 > units) units = s.unit + 1;
+        if (s.unit + 1u > units) units = s.unit + 1;
     auto* t = f.alloc(uint64_t{kImageStride} * units, table);
     if (!t) return false;
     __builtin_memset(t, 0, kImageStride * units);
@@ -1095,9 +1112,11 @@ void track_draw(GfxRing& ring, const P::State& st, const P::Draw& draw) {
 bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     auto& d = *reinterpret_cast<Device*>(self);
     Plan pl;
-    if (const char* why = plan_draw(d, st, draw, pl)) {
-        self->pipe_reason = why;
-        return false;
+    if (!g_pending.take(st, draw, pl) || !d.gfx.ready) {
+        if (const char* why = plan_draw(d, st, draw, pl)) {
+            self->pipe_reason = why;
+            return false;
+        }
     }
     if (pl.noop || !draw.count || !draw.instances) {
         ++d.hw_noop;
