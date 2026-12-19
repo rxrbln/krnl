@@ -34,7 +34,7 @@ void vf2_delay_ms(uint32_t ms) {
 // Write back the SiFive JH7110 L2 cache lines covering [start, start+bytes) so the
 // DC8200 scanout engine sees what the CPU wrote to the framebuffer.
 void vf2_flush_l2(uintptr_t start, size_t bytes) {
-    volatile uint64_t* flush64 = reinterpret_cast<volatile uint64_t*>(0x2010000ULL + 0x200u);
+    volatile uint64_t* flush64 = reinterpret_cast<volatile uint64_t*>(riscv::phys_ptr(0x2010000ULL + 0x200u));
     const uintptr_t end = start + bytes;
     if (bytes == 0) return;
     asm volatile("fence iorw, iorw" ::: "memory");
@@ -68,7 +68,7 @@ void vf2_draw_boot_logo(hal::PhysAddr fb_phys, uint32_t width, uint32_t height, 
     const uint32_t lw = rd32(p + 4), lh = rd32(p + 8);
     if (lw == 0 || lh == 0 || lw > width || lh > height) return;
 
-    uint32_t* fb = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(fb_phys));
+    uint32_t* fb = reinterpret_cast<uint32_t*>(riscv::phys_ptr(static_cast<uintptr_t>(fb_phys)));
     const uint32_t pitch_px = pitch / 4u;
     for (uint32_t y = 0; y < height; ++y) {
         uint32_t* row = fb + static_cast<size_t>(y) * pitch_px;
@@ -105,9 +105,9 @@ void vf2_draw_boot_logo(hal::PhysAddr fb_phys, uint32_t width, uint32_t height, 
 // clock divider (PLL2/11 = 108 MHz), the INNO HDMI TX PLL and both blocks' timing
 // registers for native 1280x1024@60 (VESA DMT).  Returns true if changed.
 bool vf2_set_display_1280x1024() {
-    volatile uint32_t* dc = reinterpret_cast<volatile uint32_t*>(0x29400000ULL);
-    volatile uint32_t* hdmi = reinterpret_cast<volatile uint32_t*>(0x29590000ULL);
-    volatile uint32_t* vout = reinterpret_cast<volatile uint32_t*>(0x295c0000ULL);
+    volatile uint32_t* dc = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x29400000ULL));
+    volatile uint32_t* hdmi = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x29590000ULL));
+    volatile uint32_t* vout = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x295c0000ULL));
     if (dc[0x1400 / 4] < 0x40000000u || (dc[0x1400 / 4] & 0xFFFu) != 0 ||
         dc[0x1408 / 4] != 1920u * 4u) {
         return false;
@@ -193,7 +193,7 @@ void vf2_node(const hal::fdt::Node& n, riscv::Platform& hw) {
     // U-Boot `pci enum` initializes the host, PHY, clocks and ATRs before `go`.
     // Only touch the ECAM when the data link is already up: a read through an
     // uninitialized PLDA ATR can stall the AXI bus forever.
-    const uint32_t link = *reinterpret_cast<volatile uint32_t*>(kSysconPcie0 + 0x1b8u);
+    const uint32_t link = *reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kSysconPcie0 + 0x1b8u));
     if (n.get_reg(0, addr, size) && addr == 0x940000000ULL && size >= (2ULL << 20) && (link & (1u << 5)) != 0) {
         hw.ecam_base = static_cast<uintptr_t>(addr);
         const uint64_t buses = size >> 20;
@@ -204,8 +204,8 @@ void vf2_node(const hal::fdt::Node& n, riscv::Platform& hw) {
 bool vf2_gpu_probe() {
     constexpr uintptr_t kSyscrg = 0x13020000ULL;
     constexpr uintptr_t kPmu = 0x17030000ULL;
-    volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(kSyscrg);
-    volatile uint32_t* pmu = reinterpret_cast<volatile uint32_t*>(kPmu);
+    volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kSyscrg));
+    volatile uint32_t* pmu = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kPmu));
     // Clock gates in enable order: NOC_BUS_GPU_AXI, GPU_APB, GPU_RTC_TOGGLE,
     // GPU_CORE_CLK, GPU_SYS_CLK. Only bit 31 is touched; muxes and dividers stay.
     constexpr uint32_t kClockOffsets[5] = {0xC8u, 0xC0u, 0xC4u, 0xB8u, 0xBCu};
@@ -297,8 +297,8 @@ void vf2_devices(hal::BootInfo& boot) {
 void vf2_reboot() {
     // OpenSBI's JH7110 cold reboot writes both the AXP15060 power-off and reset
     // bits, which powers the board off instead. Use the JH7110 watchdog reset.
-    volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(0x13020000ULL);
-    volatile uint32_t* wdt = reinterpret_cast<volatile uint32_t*>(0x13070000ULL);
+    volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x13020000ULL));
+    volatile uint32_t* wdt = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x13070000ULL));
     syscrg[122] = syscrg[122] | 0x80000000u; // WDT APB clock gate
     syscrg[123] = syscrg[123] | 0x80000000u; // WDT core clock gate
     constexpr uint32_t kRstMask = (1u << 13) | (1u << 14); // WDT APB/CORE resets (group 3)
@@ -321,7 +321,7 @@ bool vf2_pci_addr_valid(uint8_t bus, uint8_t slot) {
 bool vf2_framebuffer(hal::MemMap& mem, riscv::BootFb& fb) {
     const bool changed = vf2_set_display_1280x1024();
     if (changed) fb.reconfigured = true;
-    volatile uint32_t* dc = reinterpret_cast<volatile uint32_t*>(0x29400000ULL);
+    volatile uint32_t* dc = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x29400000ULL));
     const uint32_t base = dc[0x1400 / 4];
     const uint32_t stride = dc[0x1408 / 4];
     if (base >= 0x40000000u && (base & 0xFFFu) == 0 && stride == 1280u * 4u) {

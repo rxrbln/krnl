@@ -272,8 +272,8 @@ void map_ram() {
     if (uoff && (uoff & (kGiga - 1u)) == 0 && (first & (kGiga - 1u)) == 0 && (end & (kGiga - 1u)) == 0) {
         for (uint64_t pa = first; pa < end; pa += kGiga) {
             const uint64_t alias = pa + uoff;
-            if (alias < kIdentityMax && (alias >> 30) < 512 && !g_kern_l2[alias >> 30])
-                g_kern_l2[alias >> 30] = make_pte(alias, ram_flags);
+            if (alias < kIdentityMax && (alias >> 30) < 512 && !g_direct_l2[alias >> 30])
+                g_direct_l2[alias >> 30] = make_pte(alias, ram_flags);
         }
     }
 }
