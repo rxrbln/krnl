@@ -182,6 +182,7 @@ struct BootInfo {
     const char* arch_name;
     const char* platform_name;
     PhysAddr fb_phys = 0;      // Boot/firmware-initialized linear framebuffer PA (or 0)
+    PhysAddr fb_uncached_phys = 0; // Optional uncached alias physical address of the same framebuffer
     uint64_t fb_dma = 0;       // Bus address for the platform GPU, 0 unless reserved and DMA-safe
     PhysAddr fb_spares = 0;    // Two reserved page-rounded frames with identity DMA addressing
     uint32_t fb_spare_bytes = 0; // Per frame, including any padding the GPU needs
@@ -335,6 +336,8 @@ struct HalOps {
     void (*phys_zero)(PhysAddr pa, size_t len);
     // Makes all CPUs fetch the code now in memory; null where the hardware does that.
     void (*icache_sync)(PhysAddr pa, size_t len) = nullptr;
+    // Writes back CPU data cache lines covering a physical range before a non-coherent device reads it.
+    void (*cache_clean)(PhysAddr pa, size_t len) = nullptr;
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);
 

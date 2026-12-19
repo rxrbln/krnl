@@ -610,13 +610,15 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             g_boot->fb_pitch >= g_boot->fb_width * 4u) {
             const uint64_t page_sz = g_boot->page_size;
             const hal::PhysAddr fb_pa = g_boot->fb_phys & ~(page_sz - 1u);
+            const hal::PhysAddr fb_map_pa = (g_boot->fb_uncached_phys ? g_boot->fb_uncached_phys : g_boot->fb_phys) &
+                                            ~(page_sz - 1u);
             const uint64_t sub = g_boot->fb_phys - fb_pa;
             uint64_t bytes = (sub + static_cast<uint64_t>(g_boot->fb_pitch) * g_boot->fb_height + page_sz - 1u) & ~(page_sz - 1u);
             hal::VirtAddr fb_va = 0;
-            int32_t fb_rc = dev_map_alloc(t, fb_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
+            int32_t fb_rc = dev_map_alloc(t, fb_map_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
             while (fb_rc != abi::kErrOk && bytes > page_sz) {
                 bytes = (bytes >> 1) & ~(page_sz - 1u);
-                fb_rc = dev_map_alloc(t, fb_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
+                fb_rc = dev_map_alloc(t, fb_map_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
             }
             if (fb_rc != abi::kErrOk || bytes <= sub) {
                 return abi::kErrNoMem;
@@ -1830,6 +1832,47 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
 int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
     if (!g_hal->aspace_query_page) return abi::kErrOk;
     const uint32_t page_sz = g_boot->page_size;
+    if (sqe.op_flags == abi::kAdvCacheFlush) {
+        if (!g_hal->cache_clean) return abi::kErrNotImpl;
+        if (sqe.len == 0) return abi::kErrInval;
+        const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
+        if (start_va + static_cast<uint64_t>(sqe.len) < start_va) return abi::kErrInval;
+        const hal::VirtAddr end_va = start_va + static_cast<uint64_t>(sqe.len);
+        const bool release_lock = __atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u;
+        hal::VirtAddr page = start_va & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+        while (page < end_va) {
+            hal::PhysAddr pa = 0;
+            if (!g_hal->aspace_query_page(t->aspace, page, &pa, nullptr) || pa == 0) return abi::kErrNoEnt;
+            const hal::VirtAddr run_va = page;
+            const hal::PhysAddr run_pa = pa;
+            hal::VirtAddr next = page + page_sz;
+            hal::PhysAddr next_pa = pa + page_sz;
+            while (next < end_va) {
+                hal::PhysAddr npa = 0;
+                if (!g_hal->aspace_query_page(t->aspace, next, &npa, nullptr) || npa == 0) return abi::kErrNoEnt;
+                if (npa != next_pa) break;
+                next += page_sz;
+                next_pa += page_sz;
+            }
+            const hal::VirtAddr lo = run_va < start_va ? start_va : run_va;
+            const hal::VirtAddr hi = next > end_va ? end_va : next;
+            const hal::PhysAddr flush_pa = run_pa + (lo - run_va);
+            const uint64_t flush_len = static_cast<uint64_t>(hi - lo);
+            const uint64_t fb_alias = g_boot->fb_uncached_phys;
+            const uint64_t fb_span = fb_alias ? ((static_cast<uint64_t>(g_boot->fb_pitch) * g_boot->fb_height + page_sz - 1u) &
+                                                 ~(static_cast<uint64_t>(page_sz) - 1u)) : 0;
+            const bool uncached_alias = fb_alias != 0 && flush_pa >= fb_alias && flush_pa + flush_len <= fb_alias + fb_span;
+            if (!uncached_alias) {
+                // Cache maintenance can take milliseconds for a full screen. Do not
+                // hold the global kernel lock while it runs: RT timer wakeups need it.
+                if (release_lock) kern_lock_release();
+                g_hal->cache_clean(flush_pa, static_cast<size_t>(flush_len));
+                if (release_lock) kern_lock_acquire();
+            }
+            page = next;
+        }
+        return abi::kErrOk;
+    }
     if (sqe.len == 0 || (sqe.addr & (page_sz - 1u)) != 0) return abi::kErrInval;
     const uint64_t aligned_len64 = (static_cast<uint64_t>(sqe.len) + page_sz - 1ULL) & ~(static_cast<uint64_t>(page_sz) - 1ULL);
     if (aligned_len64 == 0 || aligned_len64 > g_boot->user_vsize) return abi::kErrInval;

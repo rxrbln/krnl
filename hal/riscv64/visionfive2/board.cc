@@ -2,7 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/platform.h"
 #include "../common/platform.h"
+#include "../../common/cmdline.h"
 #include "../../common/percpu.h"
 
 extern "C" {
@@ -14,6 +16,9 @@ namespace {
 
 constexpr uint64_t kJh7110TimerHz = 4'000'000;
 constexpr uintptr_t kSysconPcie0 = 0x10240000ULL;
+
+hal::PlatformDevice g_vf2_platform_devices[1]{};
+uint32_t g_vf2_platform_device_count = 0;
 
 uint64_t vf2_timer_now() {
     uint64_t t;
@@ -31,11 +36,24 @@ void vf2_delay_ms(uint32_t ms) {
 void vf2_flush_l2(uintptr_t start, size_t bytes) {
     volatile uint64_t* flush64 = reinterpret_cast<volatile uint64_t*>(0x2010000ULL + 0x200u);
     const uintptr_t end = start + bytes;
+    if (bytes == 0) return;
     asm volatile("fence iorw, iorw" ::: "memory");
     for (uintptr_t line = start & ~uintptr_t{63}; line < end; line += 64) {
         *flush64 = line;
+        // Each FLUSH64 command must complete before the next is written.
         asm volatile("fence iorw, iorw" ::: "memory");
     }
+}
+
+void vf2_cache_clean(hal::PhysAddr pa, size_t bytes) {
+    // U74's L1 D-cache is write-back and the ccache FLUSH64 command only
+    // writes back the shared L2. Sweep a scratch buffer larger than L1 so
+    // dirty framebuffer lines are evicted into L2 first, then clean L2.
+    static volatile uint8_t l1_evict[512u * 1024u];
+    for (size_t i = 0; i < sizeof(l1_evict); i += 8) {
+        l1_evict[i] = static_cast<uint8_t>(l1_evict[i] + 1u);
+    }
+    vf2_flush_l2(static_cast<uintptr_t>(pa), bytes);
 }
 
 void vf2_draw_boot_logo(hal::PhysAddr fb_phys, uint32_t width, uint32_t height, uint32_t pitch) {
@@ -183,6 +201,73 @@ void vf2_node(const hal::fdt::Node& n, riscv::Platform& hw) {
     }
 }
 
+bool vf2_gpu_probe() {
+    constexpr uintptr_t kSyscrg = 0x13020000ULL;
+    constexpr uintptr_t kPmu = 0x17030000ULL;
+    volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(kSyscrg);
+    volatile uint32_t* pmu = reinterpret_cast<volatile uint32_t*>(kPmu);
+    // Clock gates in enable order: NOC_BUS_GPU_AXI, GPU_APB, GPU_RTC_TOGGLE,
+    // GPU_CORE_CLK, GPU_SYS_CLK. Only bit 31 is touched; muxes and dividers stay.
+    constexpr uint32_t kClockOffsets[5] = {0xC8u, 0xC0u, 0xC4u, 0xB8u, 0xBCu};
+    constexpr uint32_t kResetAssert = 0x2F8u;
+    constexpr uint32_t kResetStatus = 0x308u;
+    constexpr uint32_t kResetBits = (1u << 21) | (1u << 22);
+    constexpr uint32_t kGpuAPower = 1u << 2;
+
+    // Snapshot everything before any write so a failed probe can roll back.
+    uint32_t clocks[5];
+    for (uint32_t i = 0; i < 5; ++i) clocks[i] = syscrg[kClockOffsets[i] / 4u];
+    const uint32_t reset_prior = syscrg[kResetAssert / 4u];
+    const bool pmu_was_on = (pmu[0x80u / 4u] & kGpuAPower) != 0;
+
+    bool ok = true;
+    if (!pmu_was_on) {
+        pmu[0x0Cu / 4u] = kGpuAPower;
+        pmu[0x44u / 4u] = 0xFFu;
+        pmu[0x44u / 4u] = 0x05u;
+        pmu[0x44u / 4u] = 0x50u;
+        asm volatile("fence iorw, iorw" ::: "memory");
+        const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+        while ((pmu[0x80u / 4u] & kGpuAPower) == 0 &&
+               static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+        if ((pmu[0x80u / 4u] & kGpuAPower) == 0) ok = false;
+    }
+
+    if (ok) {
+        for (uint32_t i = 0; i < 5; ++i) {
+            const uint32_t index = kClockOffsets[i] / 4u;
+            syscrg[index] = syscrg[index] | 0x80000000u;
+        }
+        asm volatile("fence iorw, iorw" ::: "memory");
+
+        // Deassert APB/DOMA together in one read-modify-write.  As in the
+        // JH7110 reset driver, the status bits are set once the resets are
+        // released (opposite polarity to the assert register).
+        syscrg[kResetAssert / 4u] = syscrg[kResetAssert / 4u] & ~kResetBits;
+        const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+        while ((syscrg[kResetStatus / 4u] & kResetBits) != kResetBits &&
+               static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+        if ((syscrg[kResetStatus / 4u] & kResetBits) != kResetBits) ok = false;
+    }
+
+    if (!ok) {
+        syscrg[kResetAssert / 4u] = reset_prior;
+        for (uint32_t i = 0; i < 5; ++i) syscrg[kClockOffsets[i] / 4u] = clocks[i];
+        if (!pmu_was_on) {
+            pmu[0x10u / 4u] = kGpuAPower;
+            pmu[0x44u / 4u] = 0xFFu;
+            pmu[0x44u / 4u] = 0x0Au;
+            pmu[0x44u / 4u] = 0xA0u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+            while ((pmu[0x80u / 4u] & kGpuAPower) != 0 &&
+                   static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+        }
+    }
+    asm volatile("fence iorw, iorw" ::: "memory");
+    return ok;
+}
+
 void vf2_devices(hal::BootInfo& boot) {
     boot.net_mmio_phys = 0x16030000ULL; // GMAC0
     boot.net_irq = 7;                   // GMAC0 macirq
@@ -192,6 +277,21 @@ void vf2_devices(hal::BootInfo& boot) {
     boot.blk_irq = 75;                  // SDIO1 IRQ
     boot.blk_mmio_len = 0x10000;
     boot.blk_kind = abi::kBlkKindStarFiveMmc;
+
+    const char* const cmdline = boot.cmdline;
+    if (cmdline && (hal::cmdline_has(cmdline, "vf2.gpu=1") || hal::cmdline_has(cmdline, "vf2.gpu"))) {
+        if (vf2_gpu_probe()) {
+            g_vf2_platform_devices[0] = {};
+            g_vf2_platform_devices[0].phys = 0x18000000ULL;
+            g_vf2_platform_devices[0].size = 0x100000u;
+            g_vf2_platform_devices[0].irq = 82;
+            g_vf2_platform_devices[0].kind = abi::kPlatformPvrRogue;
+            g_vf2_platform_devices[0].clock_khz = 0;
+            g_vf2_platform_device_count = 1;
+            boot.platform_devices = g_vf2_platform_devices;
+            boot.platform_device_count = g_vf2_platform_device_count;
+        }
+    }
 }
 
 void vf2_reboot() {
@@ -226,6 +326,9 @@ bool vf2_framebuffer(hal::MemMap& mem, riscv::BootFb& fb) {
     const uint32_t stride = dc[0x1408 / 4];
     if (base >= 0x40000000u && (base & 0xFFFu) == 0 && stride == 1280u * 4u) {
         fb.phys = base;
+        // JH7110 maps RAM uncached at physical + 0x4_00000000; use it for
+        // CPU framebuffer mappings so scanout sees writes without flush races.
+        fb.uncached_phys = fb.phys + 0x400000000ULL;
         fb.width = 1280;
         fb.height = 1024;
         fb.pitch = stride;
@@ -250,6 +353,7 @@ constinit const riscv::Board riscv::kBoard{
     .devices = vf2_devices,
     .rtc_secs = nullptr,
     .framebuffer = vf2_framebuffer,
+    .cache_clean = vf2_cache_clean,
     .pci_addr_valid = vf2_pci_addr_valid,
     .reboot = vf2_reboot,
     .hide_pci_rc_bars = true,

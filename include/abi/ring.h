@@ -196,6 +196,7 @@ enum AdviseOp : uint32_t {
     kAdvDontNeed = 1, // Release resident anonymous pages back to PMM (re-fault as zero)
     kAdvWillNeed = 2, // Prefault lazy pages into physical memory
     kAdvSync     = 3, // Flush dirty MAP_SHARED file-backed pages
+    kAdvCacheFlush = 4, // Write back CPU cache for mapped pages/devices that scanout reads directly
 };
 
 // A read of length 0 on a disk writes out what blk-srv has cached of it; at this position (aux[1]) the drive does it with its own cache, too.

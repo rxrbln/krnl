@@ -2183,6 +2183,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mali400.o \
 	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_mali_bifrost.o \
+	$(USER_DIR)/fb_pvr_rogue.o \
+	$(USER_DIR)/fb_pvr_rogue_boot.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
@@ -2336,6 +2338,14 @@ $(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc gpu/drivers/mali-bifrost/bifrost_regs.h gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue.o: gpu/drivers/pvr-rogue/driver.cc gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/regs.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_boot.o: gpu/drivers/pvr-rogue/boot.cc gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/fw_image.h gpu/drivers/pvr-rogue/regs.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/read_all.h user/common/vec.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

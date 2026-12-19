@@ -731,6 +731,7 @@ uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi)
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc) return kCapBlk;
+    if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
 }
 

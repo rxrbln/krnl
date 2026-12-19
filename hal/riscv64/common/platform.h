@@ -68,6 +68,7 @@ struct Platform {
 
 struct BootFb {
     hal::PhysAddr phys = 0;
+    hal::PhysAddr uncached_phys = 0; // optional uncached alias for CPU mappings
     uint32_t width = 0, height = 0, pitch = 0, bpp = 0;
     bool reconfigured = false;
     const char* note = nullptr;
@@ -81,6 +82,7 @@ struct Board {
     void (*devices)(hal::BootInfo& boot);    // enters them; may be null
     uint64_t (*rtc_secs)();                  // Unix time; null without a clock
     bool (*framebuffer)(hal::MemMap& mem, BootFb& fb) = nullptr; // reconfigure/describe the firmware framebuffer
+    void (*cache_clean)(hal::PhysAddr pa, size_t len) = nullptr; // write back CPU cache for scanout/device reads
     bool (*pci_addr_valid)(uint8_t bus, uint8_t slot) = nullptr; // false where an ECAM access would hang
     void (*reboot)() = nullptr;              // board reset; null: SBI SRST or power-off
     bool hide_pci_rc_bars = false;           // the ECAM host bridge exposes non-resource BAR0/1
