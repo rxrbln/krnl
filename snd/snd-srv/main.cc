@@ -48,6 +48,7 @@ struct CardState {
     snd::SndDev* drv = nullptr;
     int32_t      ep_pcm = -1;
     int32_t      ep_cap = -1;
+    bool         capture_open = false;
     int32_t      ep_ctl = -1;
     uint8_t      volume = 80;
     uint8_t      mute = 0;
@@ -138,7 +139,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             char cap_path[32] = "/dev/snd/pcmC0D0c";
             cap_path[13] = static_cast<char>('0' + i);
             cards[i].ep_cap = usr::ring_call(ring, usr::make_sqe(
-                abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(cap_path), 17, 0,
+                abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(cap_path), 17, probed[i]->stop_capture ? abi::kServeOpenNotify : 0u,
                 static_cast<uint64_t>(260 + i)));
         }
     }
@@ -194,7 +195,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (ep == cards[i].ep_ctl) { ctl_idx = static_cast<int32_t>(i); break; }
         }
 
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+        if (cap_idx >= 0 && cards[cap_idx].drv->stop_capture) {
+            auto* capture = &cards[cap_idx];
+            auto* drv = capture->drv;
+            const auto op = static_cast<abi::OpCode>(msg.op);
+            if (op == abi::OpCode::kClose) {
+                drv->stop_capture(drv, ring);
+                capture->capture_open = false;
+                continue;
+            }
+            if (msg.client_uid != 0) reply_code = abi::kErrPerm;
+            else if (op == abi::OpCode::kOpen) {
+                if (msg.file_offset & abi::kOpenWrite) reply_code = abi::kErrInval;
+                else if (capture->capture_open) reply_code = abi::kErrBusy;
+                else capture->capture_open = true, reply_code = 1;
+            } else if (op == abi::OpCode::kRead && buf && capture->capture_open && msg.fid == 1) {
+                reply_code = drv->read_pcm(drv, ring, buf, msg.len);
+                if (reply_code > 0) capture->frames_recorded += reply_code / 4;
+            } else reply_code = abi::kErrInval;
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (cap_idx >= 0 && buf && msg.len > 0) {
                 CardState& c = cards[cap_idx];
                 int32_t got = 0;
@@ -210,7 +229,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_code = got;
             } else if (ctl_idx >= 0 && buf) {
                 const CardState& c = cards[ctl_idx];
-                char out[192]{};
+                char out[512]{};
                 size_t p = 0;
                 p = usr::append_str(out, p, "card=");
                 p = usr::append_uint(out, p, static_cast<uint32_t>(ctl_idx));
@@ -241,6 +260,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     p = usr::append_uint(out, p, static_cast<uint32_t>(c.frames_recorded));
                 }
                 p = usr::append_str(out, p, "\n");
+                if (!c.drv->inputs.empty()) {
+                    p = usr::append_str(out, p, "capture=48000/2/16 input=");
+                    p = usr::append_uint(out, p, c.drv->input);
+                    p = usr::append_str(out, p, " boost_db=");
+                    p = usr::append_uint(out, p, c.drv->boost_db);
+                    for (size_t i = 0; i < c.drv->inputs.size() && p + 32 < sizeof(out); ++i) {
+                        const auto& src = c.drv->inputs[i];
+                        p = usr::append_str(out, p, "\n");
+                        p = usr::append_uint(out, p, i);
+                        p = usr::append_str(out, p, src.mic ? " mic" : " line");
+                        if (src.location == 1 || src.location == 2)
+                            p = usr::append_str(out, p, src.location == 1 ? " rear" : " front");
+                        p = usr::append_str(out, p, " pin=");
+                        p = usr::append_uint(out, p, src.pin);
+                    }
+                    p = usr::append_str(out, p, "\n");
+                }
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_opl3 && opl3 && buf) {
                 char out[128]{};
@@ -270,11 +306,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_code = abi::kErrInval;
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+            if (ctl_idx >= 0 && !msg.shm_id && msg.len <= sizeof(msg.data)) buf = msg.data;
             if (pcm_idx >= 0 && buf && msg.len > 0) {
                 reply_code = write_pcm(cards[pcm_idx], ring, reinterpret_cast<const uint8_t*>(buf), msg.len);
             } else if (ctl_idx >= 0 && buf && msg.len > 0) {
                 CardState& c = cards[ctl_idx];
-                if (starts_with(buf, msg.len, "beep")) {
+                if (starts_with(buf, msg.len, "input ") || starts_with(buf, msg.len, "boost ")) {
+                    const bool boost = buf[0] == 'b';
+                    size_t pos = 6;
+                    const uint32_t value = parse_dec(buf, msg.len, pos);
+                    if (msg.client_uid) reply_code = abi::kErrPerm;
+                    else if (c.capture_open) reply_code = abi::kErrBusy;
+                    else if (c.drv->inputs.empty() || pos == 6 || pos > 9 || buf[6] == ' ' ||
+                             (pos != msg.len && !(pos + 1 == msg.len && buf[pos] == '\n')) ||
+                             (boost ? value > 30 : value >= c.drv->inputs.size())) reply_code = abi::kErrInval;
+                    else {
+                        (boost ? c.drv->boost_db : c.drv->input) = static_cast<uint8_t>(value);
+                        reply_code = static_cast<int32_t>(msg.len);
+                    }
+                } else if (starts_with(buf, msg.len, "beep")) {
                     play_synth_tone(c, ring, 440u, 40u);
                     reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "vol ")) {

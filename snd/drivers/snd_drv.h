@@ -13,6 +13,7 @@
 #include "abi/ring.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
+#include "common/vec.h"
 
 namespace snd {
 
@@ -26,6 +27,12 @@ struct SndDev {
     uint64_t    frames_played = 0u;
     uint64_t    frames_recorded = 0u;
     uint32_t    underruns = 0u; // times that playback had to wait for data
+
+    // Optional capture, fixed at 48 kHz stereo S16LE. Input numbers index the discovered pins.
+    struct Input { uint8_t pin, location; bool mic; };
+    usr::Vec<Input> inputs{};
+    uint8_t input = 0, boost_db = 0;
+    void (*stop_capture)(SndDev*, abi::IoRing&) = nullptr;
 
     // Write interleaved little-endian PCM bytes to hardware; returns bytes accepted, less when there is no room, or <0 on error.
     int32_t (*write_pcm)(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) = nullptr;
