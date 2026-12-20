@@ -6,6 +6,7 @@
 #include "drivers/pvr-rogue/pipe.h"
 #include "abi/endian.h"
 #include "core/util/sw_pipe.h"
+#include "core/shader/fmath.h"
 #include "drivers/fb_drv.h"
 #include "drivers/pvr-rogue/rt.h"
 #include "drivers/pvr-rogue/raster.h"
@@ -14,6 +15,8 @@
 namespace {
 
 namespace P = gpu::pipe;
+constexpr bool kEnableGpuClear = true;
+constexpr bool kEnableGpuPresent = true;
 using Result = fb::FbDev::RasterResult;
 
 bool clear_surface_supported(const P::State& st, const P::Surface& s) {
@@ -267,6 +270,93 @@ bool close_f(float a, float b) {
     return d <= 1e-5f * (m > 1.0f ? m : 1.0f);
 }
 
+struct ScreenCopy {
+    bool ready = false;
+    uint64_t gpu_va = 0;
+    uint32_t width = 0, height = 0, pitch = 0;
+};
+ScreenCopy g_screen{};
+
+bool build_copy_program(pvr::rogue::usc::FragProgram& out) {
+    gpu::shader::Module tm;
+    tm.stage = gpu::shader::Stage::kFragment;
+    const uint32_t uv = tm.input(gpu::shader::Sem::kTexCoord, 0);
+    const uint32_t tout = tm.output(gpu::shader::Sem::kColor, 0);
+    tm.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat);
+    const uint32_t ts = tm.temp();
+    auto& texop = tm.emit(gpu::shader::Op::kTex, gpu::shader::rdst(ts),
+                          gpu::shader::isrc(uv));
+    texop.unit = 0;
+    texop.target = gpu::shader::TexTarget::k2D;
+    const uint32_t one = tm.imm_f(1.0f, 1.0f, 1.0f, 1.0f);
+    const uint32_t tm2 = tm.temp();
+    tm.emit(gpu::shader::Op::kMul, gpu::shader::rdst(tm2),
+            gpu::shader::rsrc(ts), gpu::shader::msrc(one));
+    tm.emit(gpu::shader::Op::kMov, gpu::shader::odst(tout),
+            gpu::shader::rsrc(tm2));
+    out = {};
+    return !tm.failed() && pvr::rogue::usc::compile_fragment(tm, out, false) &&
+           out.uses_texture && out.texture_unit == 0u && out.input_count == 1u;
+}
+
+bool build_clear_program(bool write_color, pvr::rogue::usc::FragProgram& out) {
+    gpu::shader::Module m;
+    m.stage = gpu::shader::Stage::kFragment;
+    const uint32_t in = m.input(gpu::shader::Sem::kColor, 0);
+    const uint32_t o = m.output(gpu::shader::Sem::kColor, 0);
+    m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), gpu::shader::isrc(in));
+    pvr::rogue::usc::FragBlend blend{};
+    blend.color_mask = write_color ? 0xfu : 0u;
+    out = {};
+    return !m.failed() && pvr::rogue::usc::compile_fragment(m, out, false, blend) &&
+           out.input_count == 1u;
+}
+
+Result hook_present(fb::FbDev* self, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+    if (!g_screen.ready || !self || !pvr::rogue::raster::ready()) return Result::kDeclined;
+    if (r.x != 0u || r.y != 0u || r.w != g_screen.width || r.h != g_screen.height ||
+        pitch != g_screen.pitch) return Result::kDeclined;
+    const uint64_t bytes = uint64_t{pitch} * g_screen.height;
+    uint64_t src_gva = 0;
+    if (!pvr::rogue::rt::host_to_gpu(start, bytes, src_gva)) return Result::kDeclined;
+    if ((src_gva & 3u) != 0u || (src_gva >> 40) != 0u) return Result::kDeclined;
+    static pvr::rogue::usc::FragProgram copy_frag{};
+    static bool copy_compiled = false;
+    if (!copy_compiled) copy_compiled = build_copy_program(copy_frag);
+    if (!copy_compiled) return Result::kDeclined;
+    gpu::sw::RasterVertex qv[6]{};
+    const float qp[6][2] = {{0.0f, 0.0f}, {float(g_screen.width), 0.0f},
+                            {float(g_screen.width), float(g_screen.height)},
+                            {float(g_screen.width), float(g_screen.height)},
+                            {0.0f, float(g_screen.height)}, {0.0f, 0.0f}};
+    for (uint32_t i = 0; i < 6u; ++i) {
+        qv[i].x = qp[i][0];
+        qv[i].y = qp[i][1];
+        qv[i].z = 0.5f;
+        qv[i].inv_w = 1.0f;
+        qv[i].value[0] = qp[i][0] / float(g_screen.width);
+        qv[i].value[1] = qp[i][1] / float(g_screen.height);
+        qv[i].value[2] = 0.0f;
+        qv[i].value[3] = 1.0f;
+    }
+    pvr::rogue::raster::TextureState ts{};
+    ts.enabled = true;
+    ts.image_word0 = pvr::rogue::tex_image_word0(
+        g_screen.width, g_screen.height, pvr::rogue::kTexFmtU8U8U8U8,
+        pvr::rogue::kTexSwizSrc0, pvr::rogue::kTexSwizSrc1,
+        pvr::rogue::kTexSwizSrc2, pvr::rogue::kTexSwizSrc3);
+    ts.image_word1 = pvr::rogue::tex_image_word1(g_screen.pitch / 4u, src_gva, true, 1u);
+    ts.sampler_word0 = pvr::rogue::tex_sampler_word0(
+        pvr::rogue::kTexSamplerZeroBias, 0u, 0u,
+        pvr::rogue::kTexFilterPoint, pvr::rogue::kTexFilterPoint,
+        0u, pvr::rogue::kTexWrapClampToEdge, pvr::rogue::kTexWrapClampToEdge);
+    pvr::rogue::raster::Target dst{g_screen.gpu_va, g_screen.width, g_screen.height,
+                                   g_screen.pitch, false};
+    dst.tex[0] = ts;
+    if (!pvr::rogue::raster::submit(dst, copy_frag, qv, 6u)) return Result::kFailed;
+    return Result::kSubmitted;
+}
+
 bool draw_vertices_supported(const gpu::sw::RasterVertex* v, uint32_t n,
                              const float* extra, uint32_t nin) {
     if (nin > 1u) {
@@ -400,10 +490,41 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
         batch.clip.x > s.width || batch.clip.w > s.width - batch.clip.x ||
         batch.clip.y > s.height || batch.clip.h > s.height - batch.clip.y)
         return decline("scissor or clipping");
-    tgt.clip_x = batch.clip.x;
-    tgt.clip_y = batch.clip.y;
-    tgt.clip_w = batch.clip.w;
-    tgt.clip_h = batch.clip.h;
+    // Rasterize only the tile range any generated vertex can touch; the
+    // per-pixel shader still preserves uncovered pixels in that range.
+    float min_x = batch.vertices[0].x, max_x = min_x;
+    float min_y = batch.vertices[0].y, max_y = min_y;
+    for (const auto& v : batch.vertices) {
+        if (v.x < min_x) min_x = v.x;
+        if (v.x > max_x) max_x = v.x;
+        if (v.y < min_y) min_y = v.y;
+        if (v.y > max_y) max_y = v.y;
+    }
+    const int32_t clip_x0 = static_cast<int32_t>(batch.clip.x);
+    const int32_t clip_y0 = static_cast<int32_t>(batch.clip.y);
+    const int32_t clip_x1 = clip_x0 + static_cast<int32_t>(batch.clip.w);
+    const int32_t clip_y1 = clip_y0 + static_cast<int32_t>(batch.clip.h);
+    const float lim_x0 = static_cast<float>(clip_x0 - 2);
+    const float lim_x1 = static_cast<float>(clip_x1 + 2);
+    const float lim_y0 = static_cast<float>(clip_y0 - 2);
+    const float lim_y1 = static_cast<float>(clip_y1 + 2);
+    min_x = min_x < lim_x0 ? lim_x0 : (min_x > lim_x1 ? lim_x1 : min_x);
+    max_x = max_x < lim_x0 ? lim_x0 : (max_x > lim_x1 ? lim_x1 : max_x);
+    min_y = min_y < lim_y0 ? lim_y0 : (min_y > lim_y1 ? lim_y1 : min_y);
+    max_y = max_y < lim_y0 ? lim_y0 : (max_y > lim_y1 ? lim_y1 : max_y);
+    int32_t bx0 = gpu::fmath::ifloor(min_x) - 2;
+    int32_t bx1 = gpu::fmath::ifloor(max_x) + 4;
+    int32_t by0 = gpu::fmath::ifloor(min_y) - 2;
+    int32_t by1 = gpu::fmath::ifloor(max_y) + 4;
+    if (bx0 < clip_x0) bx0 = clip_x0;
+    if (bx1 > clip_x1) bx1 = clip_x1;
+    if (by0 < clip_y0) by0 = clip_y0;
+    if (by1 > clip_y1) by1 = clip_y1;
+    if (bx0 >= bx1 || by0 >= by1) return Result::kSubmitted;
+    tgt.clip_x = static_cast<uint32_t>(bx0);
+    tgt.clip_y = static_cast<uint32_t>(by0);
+    tgt.clip_w = static_cast<uint32_t>(bx1 - bx0);
+    tgt.clip_h = static_cast<uint32_t>(by1 - by0);
     const uint32_t nverts = static_cast<uint32_t>(batch.vertices.size());
     if ((nverts % 3u) != 0u || nverts > pvr::rogue::raster::kMaxVertices) return decline("vertex batch size");
     const float* extra = nin > 1u ? batch.extra.data() : nullptr;
@@ -447,16 +568,16 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         if (st.ncolor != 1u) return decline("multiple render targets");
         if (!clear_surface_supported(st, st.color[0])) return decline("clear target layout or format");
     }
-    // Validate a depth/stencil clear before any side effects.  The RGB clear
-    // goes through TQ_3D; depth/stencil are cleared through the host mapping.
+    // Validate a depth/stencil clear before any side effects.
     pvr::rogue::raster::DepthFormat zfmt = pvr::rogue::raster::DepthFormat::kNone;
     const P::Surface* zs = nullptr;
+    uint64_t zgva = 0;
     uint32_t clipx = 0, clipy = 0, clipw = 0, cliph = 0;
     const bool cd = (bits & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
     const uint8_t smask = (bits & abi::kPipeClearStencil)
                               ? (nomask ? 0xff : st.ds.front.writemask)
                               : 0;
-    if (cd || smask) {
+    if ((bits & abi::kPipeClearDepth) || smask) {
         if (st.stencil.valid()) return decline("separate stencil target");
         const P::Surface& z = st.zs;
         if (!z.valid() || z.samples != 1u || z.tiling || z.driver_zs) return decline("depth clear target");
@@ -471,7 +592,6 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         if (z.width == 0u || z.height == 0u || z.pitch < z.width * bpp || (z.pitch % bpp) != 0u)
             return decline("depth clear layout");
         const uint64_t bytes = uint64_t{z.pitch} * z.height;
-        uint64_t zgva = 0;
         if (z.mem.vram == 0u || z.mem.size < bytes || !pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, zgva))
             return decline("depth clear mapping");
         uint32_t x0 = 0, y0 = 0, x1 = z.width, y1 = z.height;
@@ -490,21 +610,108 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
             zs = &z;
         }
     }
-    if (bits & abi::kPipeClearColor) {
-        const P::Surface& s = st.color[0];
+    const bool want_color = (bits & abi::kPipeClearColor) != 0u;
+    const bool want_depth = cd && zs != nullptr;
+    if (!want_color && !want_depth && smask == 0u) return Result::kSubmitted;
+
+    // Prefer one full-screen hardware raster draw for the colour and depth
+    // clear (the TQ_3D colour clear stays as a fallback).
+    const P::Surface& cs = st.color[0];
+    bool gpu_clear = kEnableGpuClear && pvr::rogue::raster::ready() && st.ncolor == 1u &&
+                     smask == 0u && clear_surface_supported(st, cs) &&
+                     cs.width <= 4096u && cs.height <= 4096u;
+    if (want_depth && smask == 0u) {
+        const P::Surface& z = *zs;
+        const uint32_t dbpp = zfmt == pvr::rogue::raster::DepthFormat::kZ16Unorm ? 2u : 4u;
+        if (z.width != cs.width || z.height != cs.height ||
+            (z.width & 15u) != 0u || (z.height & 15u) != 0u ||
+            z.pitch != z.width * dbpp || (zgva & 15u) != 0u || (zgva >> 40) != 0u)
+            gpu_clear = false;
+    }
+    if (gpu_clear) {
+        uint64_t cgva = 0;
+        const uint64_t cbytes = uint64_t{cs.pitch} * cs.height;
+        if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, cbytes, cgva)) return decline("clear target mapping");
+        static pvr::rogue::usc::FragProgram clear_color_frag{}, clear_depth_frag{};
+        static bool color_compiled = false, depth_compiled = false;
+        if (!color_compiled) color_compiled = build_clear_program(true, clear_color_frag);
+        if (!depth_compiled) depth_compiled = build_clear_program(false, clear_depth_frag);
+        const pvr::rogue::usc::FragProgram& frag = want_color ? clear_color_frag : clear_depth_frag;
+        if ((want_color && !color_compiled) || (!want_color && !depth_compiled))
+            return decline("clear shader");
+        pvr::rogue::raster::Target tgt{cgva, cs.width, cs.height, cs.pitch,
+                                       cs.fmt == abi::PipeFmt::kB8G8R8A8Unorm};
+        if (want_depth) {
+            const P::Surface& z = *zs;
+            const float d = close_f(c.depth, c.depth)
+                ? (c.depth < 0.0f ? 0.0f : c.depth > 1.0f ? 1.0f : c.depth) : 0.0f;
+            tgt.depth_va = zgva;
+            tgt.depth_width = z.width;
+            tgt.depth_height = z.height;
+            tgt.depth_pitch = z.pitch;
+            tgt.depth_fmt = zfmt;
+            tgt.depth_test = true;
+            tgt.depth_write = true;
+            tgt.depth_func = 7u; // ALWAYS: overwrite depth, preserving packed stencil
+            tgt.clip_x = clipx;
+            tgt.clip_y = clipy;
+            tgt.clip_w = clipw;
+            tgt.clip_h = cliph;
+            gpu::sw::RasterVertex qv[6]{};
+            const float qp[6][2] = {{0.0f, 0.0f}, {float(tgt.width), 0.0f},
+                                    {float(tgt.width), float(tgt.height)},
+                                    {float(tgt.width), float(tgt.height)},
+                                    {0.0f, float(tgt.height)}, {0.0f, 0.0f}};
+            const float col[4] = {want_color ? c.color[0] : 0.0f,
+                                  want_color ? c.color[1] : 0.0f,
+                                  want_color ? c.color[2] : 0.0f,
+                                  want_color ? c.color[3] : 1.0f};
+            for (uint32_t i = 0; i < 6u; ++i) {
+                qv[i].x = qp[i][0];
+                qv[i].y = qp[i][1];
+                qv[i].z = d;
+                qv[i].inv_w = 1.0f;
+                for (uint32_t k = 0; k < 4u; ++k) qv[i].value[k] = col[k];
+            }
+            if (!pvr::rogue::raster::submit(tgt, frag, qv, 6u)) {
+                self->pipe_reason = "raster clear failed";
+                return Result::kFailed;
+            }
+            return Result::kSubmitted;
+        }
+        gpu::sw::RasterVertex qv[6]{};
+        const float qp[6][2] = {{0.0f, 0.0f}, {float(tgt.width), 0.0f},
+                                {float(tgt.width), float(tgt.height)},
+                                {float(tgt.width), float(tgt.height)},
+                                {0.0f, float(tgt.height)}, {0.0f, 0.0f}};
+        for (uint32_t i = 0; i < 6u; ++i) {
+            qv[i].x = qp[i][0];
+            qv[i].y = qp[i][1];
+            qv[i].z = 0.5f;
+            qv[i].inv_w = 1.0f;
+            for (uint32_t k = 0; k < 4u; ++k) qv[i].value[k] = c.color[k];
+        }
+        if (!pvr::rogue::raster::submit(tgt, frag, qv, 6u)) {
+            self->pipe_reason = "raster clear failed";
+            return Result::kFailed;
+        }
+        return Result::kSubmitted;
+    }
+
+    if (want_color) {
         uint8_t px[16]{};
-        if (!gpu::sw::sw_pack_clear(s.fmt, c, px)) return decline("clear format pack");
+        if (!gpu::sw::sw_pack_clear(cs.fmt, c, px)) return decline("clear format pack");
         uint32_t word = 0;
         __builtin_memcpy(&word, px, sizeof(word));
-        const uint64_t bytes = uint64_t{s.pitch} * s.height;
+        const uint64_t bytes = uint64_t{cs.pitch} * cs.height;
         uint64_t gva = 0;
-        if (!pvr::rogue::rt::host_to_gpu(s.mem.vram, bytes, gva)) return decline("clear target mapping");
-        if (!pvr::rogue::rt::submit_clear_rgba8(gva, s.width, s.height, s.pitch, word)) {
+        if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, bytes, gva)) return decline("clear target mapping");
+        if (!pvr::rogue::rt::submit_clear_rgba8(gva, cs.width, cs.height, cs.pitch, word)) {
             self->pipe_reason = "TQ_3D clear failed";
             return Result::kFailed;
         }
     }
-    if (zs) {
+    if (zs && (want_depth || smask)) {
         const P::Surface& z = *zs;
         const float d = close_f(c.depth, c.depth) ? (c.depth < 0.0f ? 0.0f : c.depth > 1.0f ? 1.0f : c.depth) : 0.0f;
         uint8_t* const base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(z.mem.vram));
@@ -513,7 +720,6 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         if (zfmt == pvr::rogue::raster::DepthFormat::kZ24Unorm || zfmt == pvr::rogue::raster::DepthFormat::kZ32Float) {
             const float dc = d <= 0.0f ? 0.0f : d >= 1.0f ? 1.0f : d;
             if (zfmt == pvr::rogue::raster::DepthFormat::kZ24Unorm)
-                // Use double: in float, 16777215.0f + 0.5f rounds up to 2^24 and masks to 0.
                 bits24 = static_cast<uint32_t>(static_cast<double>(dc) * 16777215.0 + 0.5) & 0xffffffu;
             else {
                 volatile float fd = dc;
@@ -547,17 +753,15 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         if (clipw && cliph && zfmt == pvr::rogue::raster::DepthFormat::kZ24Unorm)
             __builtin_memcpy(&wfirst, base + uint64_t{clipy} * z.pitch + uint64_t{clipx} * 4u, 4u);
         const uint64_t bytes = uint64_t{z.pitch} * z.height;
-        uint64_t zgva = 0;
-        if (!pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, zgva) ||
-            !pvr::rogue::rt::flush_gpu_range(zgva, bytes)) {
+        uint64_t gva = 0;
+        if (!pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, gva) ||
+            !pvr::rogue::rt::flush_gpu_range(gva, bytes)) {
             self->pipe_reason = "depth clear flush failed";
             return Result::kFailed;
         }
     }
     return Result::kSubmitted;
 }
-
-
 
 bool hook_flush(fb::FbDev*, bool) {
     pvr::rogue::rt::wait_idle();
@@ -643,6 +847,24 @@ void pipe_attach(fb::FbDev& display) {
     display.hw_sys_unmap       = hook_sys_unmap;
     display.hw_wait_idle       = hook_wait_idle;
     display.hw_stop            = hook_stop;
+    g_screen = {};
+    if (display.fb_dma && display.pixels && display.bpp == 32u &&
+        display.width && display.height && display.width <= 4096u && display.height <= 4096u &&
+        display.pitch >= display.width * 4u && (display.pitch & 7u) == 0u) {
+        const uint64_t bytes = uint64_t{display.pitch} * display.height;
+        uint64_t off = 0, gva = 0;
+        if (bytes <= display.fb_bytes &&
+            rt::sys_map_phys(display.fb_dma, bytes,
+                             reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(display.pixels)), off, gva)) {
+            (void)rt::mmu_sync_cache();
+            g_screen.ready = true;
+            g_screen.gpu_va = gva;
+            g_screen.width = display.width;
+            g_screen.height = display.height;
+            g_screen.pitch = display.pitch;
+        }
+    }
+    display.pipe_raster_present = kEnableGpuPresent && g_screen.ready ? hook_present : nullptr;
     display.sys_used           = 0;
     display.sys_max_addr       = uint64_t{1} << 40;
     display.sys_reach          = rt::sys_va_size();

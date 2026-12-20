@@ -1179,6 +1179,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .platform_name = riscv::kBoard.name,
         .fb_phys = boot_fb.phys ? boot_fb.phys : (g_fdt_fb.found ? g_fdt_fb.base : 0),
         .fb_uncached_phys = boot_fb.phys ? boot_fb.uncached_phys : 0,
+        .fb_dma = boot_fb.phys,
         .fb_width = boot_fb.phys ? boot_fb.width : g_fdt_fb.width,
         .fb_height = boot_fb.phys ? boot_fb.height : g_fdt_fb.height,
         .fb_pitch = boot_fb.phys ? boot_fb.pitch : g_fdt_fb.stride,

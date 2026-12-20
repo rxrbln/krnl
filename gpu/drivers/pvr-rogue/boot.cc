@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/endian.h"
+#include "abi/vdso.h"
 #include "common/klog.h"
 #include "common/read_all.h"
+#include "common/ring_client.h"
 #include "drivers/pvr-rogue/boot.h"
 #include "drivers/pvr-rogue/fw_defs.h"
 #include "drivers/pvr-rogue/fw_image.h"
@@ -122,7 +124,7 @@ bool alloc_dma(abi::IoRing& ring, DmaBlock& block, uint32_t pages, uint64_t tag)
     uint64_t pa = 0;
     uint64_t va = 0;
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0,
-                               pages * fw::kBlockSize, 0, tag);
+                               pages * fw::kBlockSize, abi::kDmaWc, tag);
     q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
     q.aux[1] = reinterpret_cast<uintptr_t>(&va);
     q.aux[2] = 0;
@@ -136,13 +138,11 @@ bool alloc_dma(abi::IoRing& ring, DmaBlock& block, uint32_t pages, uint64_t tag)
 }
 
 bool flush_range(abi::IoRing& ring, const void* va, size_t bytes) {
+    (void)ring;
     if (!va || bytes == 0) return true;
+    // PVR DMA allocations are mapped uncached (kDmaWc); only order CPU writes.
     asm volatile("fence iorw, iorw" ::: "memory");
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kAdvise, 0,
-                               reinterpret_cast<uintptr_t>(va),
-                               static_cast<uint32_t>(bytes),
-                               abi::kAdvCacheFlush, 0);
-    return usr::ring_call(ring, q) == abi::kErrOk;
+    return true;
 }
 
 bool load_shader_memory(abi::IoRing& ring, const uint8_t* data, size_t bytes,
@@ -249,7 +249,7 @@ void start_mips_gpu(abi::IoRing& ring, const Mmio& mmio, uint64_t boot_code_pa,
     // because the BXE-4-32 SLC line is 512 bits (< 1024 bits).
     uint32_t slc = mmio.rd32(fw::kRegSlcCtrlMisc);
     slc = fw::kSlcCtrlMiscAddrDecodePvrHash1 |
-          (slc & fw::kSlcCtrlMiscPsgHazard) |
+          fw::kSlcCtrlMiscPsgHazard |
           fw::kSlcCtrlMiscBypassBurstCombiner;
     mmio.wr32(fw::kRegSlcCtrlMisc, slc);
     const uint32_t slc_rb = mmio.rd32(fw::kRegSlcCtrlMisc);
@@ -421,32 +421,54 @@ KccbResult kccb_submit(abi::IoRing& ring, const uint8_t* cmd_data, uint32_t cmd_
 
     uint32_t elapsed = 0;
     bool irq_checked = false;
-    for (;;) {
-        (void)flush_range(ring, g_ram.kccb_rtn + write_off * 4u, 4u);
-        out.rtn = volatile_get32(g_ram.kccb_rtn, write_off * 4u);
-        (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
-        out.rd = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlReadOffset);
-        const bool done = (out.rtn & fw::kKccbRtnCmdExecuted) || out.rd == next;
-        if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u) {
-            // Leave the level asserted briefly so the PLIC can deliver it,
-            // then consume the claim and clear the wrapper event.
-            if (!irq_checked) {
-                usr::sleep_ms(ring, 1u);
-                irq_checked = true;
-            }
-            if (g_ram.irq_claim_rc == 0) {
-                const int32_t p = usr::ring_call(ring, usr::make_sqe(
-                    abi::OpCode::kIrqPoll, g_ram.irq, 0, 0, 0, 0x7212));
-                if (p > 0) {
-                    ++out.irq_polls;
-                    out.irq_fired = true;
+    {
+        auto now_us = [&]() -> uint64_t {
+            uint64_t us = 0;
+            if (abi::vdso_monotonic_us(&us)) return us;
+            return usr::clock_us(ring);
+        };
+        const uint64_t t0 = now_us();
+        uint64_t last_progress = t0;
+        uint64_t irq_wait_until = 0;
+        for (;;) {
+            (void)flush_range(ring, g_ram.kccb_rtn + write_off * 4u, 4u);
+            out.rtn = volatile_get32(g_ram.kccb_rtn, write_off * 4u);
+            (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
+            out.rd = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlReadOffset);
+            const bool done = (out.rtn & fw::kKccbRtnCmdExecuted) || out.rd == next;
+            const uint64_t now = now_us();
+            if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u) {
+                // Leave the level asserted briefly so the PLIC can deliver it,
+                // then consume the claim and clear the wrapper event.
+                if (!irq_checked) {
+                    irq_wait_until = now + 50u;
+                    irq_checked = true;
+                } else if (now >= irq_wait_until) {
+                    if (g_ram.irq_claim_rc == 0) {
+                        const int32_t p = usr::ring_call(ring, usr::make_sqe(
+                            abi::OpCode::kIrqPoll, g_ram.irq, 0, 0, 0, 0x7212));
+                        if (p > 0) {
+                            ++out.irq_polls;
+                            out.irq_fired = true;
+                        }
+                    }
+                    (void)clear_mips_irq(mmio);
                 }
             }
-            (void)clear_mips_irq(mmio);
+            if (done) {
+                elapsed = static_cast<uint32_t>((now - t0) / 1000u);
+                break;
+            }
+            if (now - t0 >= uint64_t{timeout_ms} * 1000u) {
+                elapsed = timeout_ms;
+                break;
+            }
+            if (now - last_progress >= 100000u) {
+                last_progress = now;
+                usr::still_working(ring);
+            }
+            asm volatile("" ::: "memory");
         }
-        if (done || elapsed >= timeout_ms) break;
-        usr::sleep_ms(ring, 1u);
-        ++elapsed;
     }
     out.poll_ms = elapsed;
     out.consumed = out.rd == next;
@@ -697,7 +719,7 @@ void runtime_phase3(abi::IoRing& ring, BootStatus& st) {
     (void)flush_range(ring, ccb, 0x40u);
     (void)flush_range(ring, aux + fw::kAuxKickUfo, 4u);
     (void)flush_range(ring, ccb_ctl, fw::kFwCccbCtlSize);
-
+    program_exec_bases(Mmio{g_ram.mmio_va});
     uint8_t cmd[fw::kKccbCmdSize]{};
     put32(cmd, 0, fw::kKccbCmdKick);
     put32(cmd, fw::kKccbKickContextOffset, aux_fw(fw::kAuxFwTdmCtx));
@@ -1298,7 +1320,6 @@ void runtime_phase4(abi::IoRing& ring, BootStatus& st) {
                 const uint32_t scr0 = mmio.rd32(0x1A00u);
                 mmio.wr32(0x1A00u, 0x12345678u);
                 const uint32_t scr1 = mmio.rd32(0x1A00u);
-                mmio.wr32(0x3800u, 0x00200001u);
                 const uint32_t slc2 = mmio.rd32(0x3800u);
                 usr::KlogLine(ring).s("[pvr-rogue] phase4 probe")
                     .s(" scr_b=0x").x(scr0)
@@ -1471,7 +1492,6 @@ void runtime_phase4(abi::IoRing& ring, BootStatus& st) {
     ccb_dep = volatile_get32(ccb_ctl, fw::kFwCccbCtlDepOffset);
     ufo = volatile_get32(aux, fw::kAuxClearUfo);
     fwccb_drain(ring);
-
     (void)flush_range(ring, g_ram.test_buf.va, 1024u);
     uint32_t word0 = 0;
     uint32_t mismatches = 0;
@@ -2331,7 +2351,6 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
         .s(" os_state=").u(st.conn_os_state)
         .s(" irq=").u(irq);
     g_ram.booted = true;
-
     runtime_health_check(ring, st);
     runtime_phase2(ring, st);
     runtime_phase3(ring, st);

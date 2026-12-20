@@ -20,6 +20,7 @@ uint64_t sys_size_for(uint64_t off);
 bool sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu);
 void sys_give(uint64_t off);
 bool sys_map(const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off);
+bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uint64_t& gpu_va);
 void sys_unmap(uint64_t off);
 
 // Translate a host pointer inside a mapped BO to its GPU device VA.
@@ -27,6 +28,7 @@ bool host_to_gpu(uintptr_t host, uint64_t bytes, uint64_t& gpu);
 bool flush_gpu_range(uint64_t gpu_va, uint64_t bytes);
 bool flush_cpu(const void* va, size_t bytes);
 bool mmu_sync_cache();
+bool mmu_pending();
 bool slc_flush_inval();
 void program_bases();
 

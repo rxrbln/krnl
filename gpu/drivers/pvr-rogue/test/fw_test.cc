@@ -150,7 +150,7 @@ void test_constants() {
     static_assert(fw::kSysDataFwFaults == 3536u && fw::kSysDataHwrStateFlags == 3560u);
     static_assert(fw::kSysDataHwrCrPollAddr == 3540u && fw::kSysDataHwrCrPollMask == 3544u &&
                   fw::kSysDataHwrCrPollCount == 3548u);
-    static_assert(fw::kSysDataConfigFlagsValue == 0x00020010u && fw::kDefaultActivePmLatencyMs == 100u);
+    static_assert(fw::kSysDataConfigFlagsValue == 0u && fw::kDefaultActivePmLatencyMs == 100u);
     static_assert(fw::kTraceBufSize == 448u && fw::kTraceBufLogType == 0u && fw::kTraceBufSpaces == 8u);
     static_assert(fw::kTraceBufSizeDwords == 440u && fw::kTraceBufFlags == 444u);
     static_assert(fw::kTraceSpaceSize == 432u && fw::kTraceSpaceFwBuffer == 8u && fw::kTraceSpaceHostBuffer == 16u);

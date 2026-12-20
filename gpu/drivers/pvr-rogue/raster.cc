@@ -4,6 +4,7 @@
 
 #include "drivers/pvr-rogue/raster.h"
 #include "abi/endian.h"
+#include "abi/vdso.h"
 #include "common/klog.h"
 #include "common/ring_client.h"
 #include "drivers/pvr-rogue/boot.h"
@@ -19,7 +20,6 @@
 namespace pvr::rogue::raster {
 
 namespace {
-
 constexpr uint64_t kGeneralVa = 0x0000000200000000ULL;
 constexpr uint32_t kPcIndex = 8u; // (kGeneralVa >> 30) & 0x3ff
 static_assert(((kGeneralVa >> 30) & 0x3ffu) == kPcIndex);
@@ -144,7 +144,7 @@ bool flush_range(const void* va, size_t bytes) {
 bool alloc_dma(abi::IoRing& ring, uint32_t pages, uint32_t tag, Dma& out) {
     uint64_t pa = 0, va = 0;
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0,
-                               pages * mmu::kPageSize, 0, tag);
+                               pages * mmu::kPageSize, abi::kDmaWc, tag);
     q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
     q.aux[1] = reinterpret_cast<uintptr_t>(&va);
     q.aux[2] = 0;
@@ -284,17 +284,14 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
         fill_common_context(rc + fw::kFwCommonCtxSize, k3dCtlOff, k3dCcbOff, k3dStateOff,
                             fw::kFwDm3D, 3u);
         uint8_t* const st = rc + 0x160u;
-        for (uint32_t core = 0; core < 2u; ++core) {
-            uint8_t* const core_st = st + core * 0xb8u;
-            // Each GEOM core needs its own VDM/TA context state buffers and a
-            // valid VDM resume buffer (vendor allocates distinct 256-byte state
-            // blocks; a zero resume address faults at VA 0 on context restore).
-            const uint64_t vdm_base = kGenVdmStateVa + uint64_t{core} * 0x200ULL;
-            const uint64_t vdm_resume = vdm_base + 0x100ULL;
-            const uint64_t ta_base = kGenTaStateVa + uint64_t{core} * 0x100ULL;
-            wr64(core_st, 0x00u, vdm_base);
-            wr64(core_st, 0x08u, vdm_resume);
-            wr64(core_st, 0x10u, ta_base);
+        // Match Mesa static render context state: only GEOM core 0 has
+        // context-switch state, VDM resume address is zero, and VDM/TA state
+        // buffers are separately allocated 16-byte-aligned buffers.
+        {
+            uint8_t* const core_st = st;
+            wr64(core_st, 0x00u, kGenVdmStateVa);
+            // +0x08 VDM_CONTEXT_STATE_RESUME_ADDR intentionally zero
+            wr64(core_st, 0x10u, kGenTaStateVa);
             for (uint32_t slot = 0; slot < 2u; ++slot) {
                 uint8_t* const cs = core_st + 0x18u + slot * 0x50u;
                 wr64(cs, 0x00u, (uint64_t{cs::kSrStoreTask0Hi} << 32) | cs::kSrStoreTask0Lo);
@@ -499,7 +496,8 @@ void dump_hwr_diag(abi::IoRing& ring, const RogueDevice& d) {
             .s(" event=0x").x(rd32(hwr, base + 64u))
             .s(" rec=0x").x(rd32(hwr, base + 68u))
             .s(" d0=0x").x(rd32(hwr, base + 4u)).x(rd32(hwr, base + 0u))
-            .s(" d1=0x").x(rd32(hwr, base + 12u)).x(rd32(hwr, base + 8u));
+            .s(" d1=0x").x(rd32(hwr, base + 12u)).x(rd32(hwr, base + 8u))
+            .s(" d2=0x").x(rd32(hwr, base + 20u)).x(rd32(hwr, base + 16u));
     }
 }
 
@@ -508,6 +506,9 @@ enum class KickResult { kOk, kReset, kFailed };
 KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
                          uint32_t cw_off, uint32_t ufo_off, uint32_t ufo_val,
                          bool is_ta, const char* name) {
+    constexpr uint32_t kCleanupOff = kHwrtOff + 0xc0u;
+    (void)flush_range(d.aux + kCleanupOff, 8u);
+    const uint32_t cleanup_before = rd32(d.aux, kCleanupOff + 4u);
     wr32(d.aux, ufo_off, kUfoSentinel);
     if (!flush_range(d.aux + ufo_off, 4u)) return KickResult::kFailed;
     if (is_ta) program_cs_regs(d);
@@ -527,14 +528,29 @@ KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_f
             .s(" slot=").u(slot).s(" rtn=0x").x(rtn);
         return KickResult::kFailed;
     }
+    auto now_us = [&]() -> uint64_t {
+        uint64_t us = 0;
+        if (abi::vdso_monotonic_us(&us)) return us;
+        return usr::clock_us(ring);
+    };
     uint32_t ufo = 0, ms = 0;
-    for (;;) {
-        if (!flush_range(d.aux + ufo_off, 4u)) break;
-        ufo = rd32(d.aux, ufo_off);
-        if (ufo == ufo_val || ms >= 1000u) break;
-        if ((ms % 100u) == 99u) usr::still_working(ring);
-        usr::sleep_ms(ring, 1u);
-        ++ms;
+    {
+        const uint64_t t0 = now_us();
+        uint64_t last_work = t0;
+        for (;;) {
+            if (!flush_range(d.aux + ufo_off, 4u)) break;
+            ufo = rd32(d.aux, ufo_off);
+            if (ufo == ufo_val) break;
+            const uint64_t now = now_us();
+            if (now - t0 >= 1000000u) { ms = 1000u; break; }
+            if (now - last_work >= 100000u) {
+                last_work = now;
+                ms = static_cast<uint32_t>((now - t0) / 1000u);
+                usr::still_working(ring);
+            }
+            asm volatile("" ::: "memory");
+        }
+        if (ufo == ufo_val) ms = static_cast<uint32_t>((now_us() - t0) / 1000u);
     }
     rogue_fwccb_drain(ring);
     const uint64_t pds_after_kick = read_cr64(d, fw::kRegPdsExecBase);
@@ -561,15 +577,19 @@ KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_f
     }
     const uint32_t ctl_off = is_ta ? kTaCtlOff : k3dCtlOff;
     bool ctl_done = false;
-    for (uint32_t w = 0; w <= 200u; ++w) {
-        if (!flush_range(d.aux + ctl_off, 16u)) break;
-        const uint32_t ro = rd32(d.aux, ctl_off + fw::kFwCccbCtlReadOffset);
-        const uint32_t dep = rd32(d.aux, ctl_off + fw::kFwCccbCtlDepOffset);
-        if (ro == cw_off && dep == cw_off) {
-            ctl_done = true;
-            break;
+    {
+        const uint64_t t0 = now_us();
+        for (;;) {
+            if (!flush_range(d.aux + ctl_off, 16u)) break;
+            const uint32_t ro = rd32(d.aux, ctl_off + fw::kFwCccbCtlReadOffset);
+            const uint32_t dep = rd32(d.aux, ctl_off + fw::kFwCccbCtlDepOffset);
+            if (ro == cw_off && dep == cw_off) {
+                ctl_done = true;
+                break;
+            }
+            if (now_us() - t0 >= 200000u) break;
+            asm volatile("" ::: "memory");
         }
-        usr::sleep_ms(ring, 1u);
     }
     if (!ctl_done) {
         const uint32_t ro = rd32(d.aux, ctl_off + fw::kFwCccbCtlReadOffset);
@@ -578,22 +598,23 @@ KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_f
             .s(" ro=").u(ro).s(" dep=").u(dep).s(" want=").u(cw_off);
         return KickResult::kFailed;
     }
-    if (d.mmio_va) {
-        bool restored = false;
-        for (uint32_t w = 0; w <= 200u; ++w) {
-            if (read_cr64(d, fw::kRegPdsExecBase) == 0u &&
-                read_cr64(d, fw::kRegUscCodeBase0) == 0u &&
-                read_cr64(d, fw::kRegUscCodeBase1) == 0u &&
-                read_cr64(d, fw::kRegUscCodeBase2) == 0u) {
-                restored = true;
+    {
+        bool done = false;
+        const uint64_t t0 = now_us();
+        for (;;) {
+            (void)flush_range(d.aux + kCleanupOff, 8u);
+            if (static_cast<uint32_t>(rd32(d.aux, kCleanupOff + 4u) - cleanup_before) >= 1u) {
+                done = true;
                 break;
             }
-            usr::sleep_ms(ring, 1u);
+            if (now_us() - t0 >= 1000000u) break;
+            asm volatile("" ::: "memory");
         }
-        if (!restored)
-            usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" restore wait timeout");
+        if (!done) {
+            usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" cleanup wait timeout");
+            return KickResult::kFailed;
+        }
     }
-    usr::sleep_ms(ring, 10u);
     return KickResult::kOk;
 }
 
@@ -909,8 +930,41 @@ bool init(abi::IoRing& ring) {
         log_rt("slc/mmu sync failed", slc_ok ? 1u : 0u, mmu_ok ? 1u : 0u);
         return false;
     }
+    if (d->mmio_va) {
+        // Firmware GPUInit leaves these sampling control registers set to the
+        // half-pixel offset values (0x88, 1, 0x88); clear them so raster
+        // sampling matches the pixel centres the pipeline expects.
+        auto wrr = [&](uint32_t off, uint32_t v) {
+            *reinterpret_cast<volatile uint32_t*>(reinterpret_cast<volatile uint8_t*>(d->mmio_va) + off) =
+                abi::cpu_to_le32(v);
+        };
+        wrr(0x0c78u, 0u);
+        wrr(0x0708u, 0u);
+        wrr(0x0fa0u, 0u);
+        asm volatile("fence iorw, iorw" ::: "memory");
+    }
     g_r.ready = true;
     return true;
+}
+
+static void sync_ta_pm_state(const RogueDevice& d) {
+    if (!d.mmio_va || !d.aux) return;
+    auto rr64 = [&](uint32_t off) -> uint64_t {
+        return abi::le64_to_cpu(*reinterpret_cast<volatile uint64_t*>(d.mmio_va + off));
+    };
+    auto wr64r = [&](uint32_t off, uint64_t v) {
+        *reinterpret_cast<volatile uint64_t*>(d.mmio_va + off) = abi::cpu_to_le64(v);
+    };
+    const uint64_t vce = rr64(0x1248u), te = rr64(0x1250u), al = rr64(0x1260u);
+    uint8_t* const hw = d.aux + kHwrtOff;
+    wr64(hw, 0x08u, vce);
+    wr64(hw, 0x18u, te);
+    wr64(hw, 0x28u, al);
+    (void)flush_range(hw, 0x30u);
+    wr64r(0x1268u, vce);
+    wr64r(0x1270u, te);
+    wr64r(0x1280u, al);
+    asm volatile("fence iorw, iorw" ::: "memory");
 }
 
 bool ready() { return g_r.ready && !g_r.hw_lost; }
@@ -922,6 +976,12 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
             const float* extra_inputs) {
     if (!ready() || !g_r.dev || !g_r.ring || !vertices) return false;
     abi::IoRing& ring = *g_r.ring;
+    if (rt::mmu_pending() && !rt::mmu_sync_cache()) {
+        log_rt("mmu sync before draw failed");
+        ++g_r.failures;
+        g_r.hw_lost = true;
+        return false;
+    }
     if (vertex_count == 0 || vertex_count > kMaxVertices || (vertex_count % 3u) != 0u) return false;
     if (tgt.width == 0 || tgt.height == 0 || tgt.width > 4096u || tgt.height > 4096u) return false;
     if (tgt.pitch == 0 || (tgt.pitch & 7u) != 0u || tgt.pitch < tgt.width * 4u) return false;
@@ -999,6 +1059,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
             g_r.hw_lost = true;
             return false;
         }
+        sync_ta_pm_state(d);
         const KickResult d3 = kick_and_wait(ring, d, aux_fw(kRenderCtxOff + fw::kFwCommonCtxSize),
                                             0x168u, k3dUfoOff, k3dUfoVal, false, "3d");
         if (d3 != KickResult::kOk) {

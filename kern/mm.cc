@@ -842,11 +842,14 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (pa == 0) {
         return abi::kErrNoMem;
     }
+    const bool want_wc = (sqe.op_flags & abi::kDmaWc) != 0u;
+    const uint32_t map_flags = hal::kMapRead | hal::kMapWrite |
+        (want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u);
     for (size_t i = 0; i < num_pages; ++i) {
         const hal::PhysAddr p = pa + static_cast<hal::PhysAddr>(i) * page_sz;
         const hal::VirtAddr v = base_va + static_cast<hal::VirtAddr>(i) * page_sz;
         g_hal->phys_zero(p, page_sz);
-        if (!g_hal->aspace_map_page(t->aspace, v, p, hal::kMapRead | hal::kMapWrite)) {
+        if (!g_hal->aspace_map_page(t->aspace, v, p, map_flags)) {
             for (size_t j = 0; j < i; ++j) {
                 g_hal->aspace_map_page(t->aspace, base_va + static_cast<hal::VirtAddr>(j) * page_sz, 0, 0);
             }
@@ -855,6 +858,12 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
             }
             return abi::kErrInval;
         }
+    }
+    // Uncached/write-combining DMA pages were zeroed through the cached direct
+    // map above.  Flush those lines before the user or a device uses the alias,
+    // or a later L1 eviction could overwrite device output with zeros.
+    if (want_wc && g_boot->uncached_ram_size != 0 && g_hal->cache_clean) {
+        g_hal->cache_clean(pa, num_pages * static_cast<size_t>(page_sz));
     }
     for (size_t i = 0; i < num_pages; ++i) {
         owned.push(g_pmm,

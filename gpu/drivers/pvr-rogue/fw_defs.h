@@ -378,15 +378,13 @@ constexpr uint32_t kSysDataPowIdle = 3u;
 constexpr uint32_t kSysDataHwrCrPollAddr = 3540u; // offset 0xdd4 from struct base
 constexpr uint32_t kSysDataHwrCrPollMask = 3544u;
 constexpr uint32_t kSysDataHwrCrPollCount = 3548u;
-// RGXFWIF_INICFG bits used by the firmware GPU power-on path. The host must
-// enable POW_RASCALDUST (the DDK's StarFive system layer enables RD power
-// islanding); with flags=0 the firmware never brings up the RASCAL/DUST
-// domains and its HWR idle poll on SIDEKICK_IDLE/SLC_IDLE times out.
+// System config flags left clear so the firmware runs its full GPUInit path
+// (RGXFWIF_INICFG_POW_RASCALDUST, bit 4, selects the alternate RD power path
+// that skips GPUInit and leaves context state handling to the host).
 constexpr uint32_t kInicfgPowRascalDust = 0x00000010u;
 constexpr uint32_t kInicfgDisableClkGating = 0x00000100u;
 constexpr uint32_t kInicfgCtxSwitchProfileMedium = 0x00020000u;
-constexpr uint32_t kSysDataConfigFlagsValue =
-    kInicfgPowRascalDust | kInicfgCtxSwitchProfileMedium;
+constexpr uint32_t kSysDataConfigFlagsValue = 0u;
 constexpr uint32_t kDefaultActivePmLatencyMs = 100u;
 
 constexpr uint32_t kTraceBufSize = 448u;

@@ -27,6 +27,7 @@ inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single page
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
 inline constexpr uint32_t kShmPublic = 4u; // kShmCreate op_flags: any task that knows the id may map it
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
+inline constexpr uint32_t kDmaWc = 1u << 2; // kDmaAlloc op_flags: map write-combining/uncached for DMA coherence
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {
@@ -56,6 +57,7 @@ enum class OpCode : uint8_t {
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps len bytes of contiguous DMA memory at addr, writes uint64_t phys to aux[0];
                      // addr 0 = kernel first fit, uint64_t VA to aux[1]; aux[2] = highest end address (0 = any)
+                     // kDmaWc: map the CPU view uncached/write-combining (no cache maintenance before device access)
                      // kDmaIsa: below 16 MiB, within 64 KiB. kDmaShm: pins shm `handle` until kShmUnmap or exit, phys of
                      // byte `offset`, len ends in that page. kDmaShmPages: the same for whole pages, aux[0] = uint64_t[len / page]
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id

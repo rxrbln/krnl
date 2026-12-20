@@ -49,8 +49,8 @@ void vf2_cache_clean(hal::PhysAddr pa, size_t bytes) {
     // U74's L1 D-cache is write-back and the ccache FLUSH64 command only
     // writes back the shared L2. Sweep a scratch buffer larger than L1 so
     // dirty framebuffer lines are evicted into L2 first, then clean L2.
-    static volatile uint8_t l1_evict[512u * 1024u];
-    for (size_t i = 0; i < sizeof(l1_evict); i += 8) {
+    static volatile uint8_t l1_evict[64u * 1024u];
+    for (size_t i = 0; i < sizeof(l1_evict); i += 64) {
         l1_evict[i] = static_cast<uint8_t>(l1_evict[i] + 1u);
     }
     vf2_flush_l2(static_cast<uintptr_t>(pa), bytes);

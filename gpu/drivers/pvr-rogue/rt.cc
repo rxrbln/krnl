@@ -40,6 +40,8 @@ struct SysMap {
     uint32_t pages = 0;
     uint32_t shm_id = 0;
     bool shared = false;
+    bool uncached = false;
+    bool hidden = false; // GPU-visible mapping not resolvable from host pointers (scanout)
 };
 
 struct Runtime {
@@ -85,6 +87,14 @@ void wr64(uint8_t* p, uint32_t off, uint64_t v) {
 }
 
 bool flush_range(abi::IoRing& ring, const void* va, size_t bytes) {
+    (void)ring;
+    if (!va || bytes == 0) return true;
+    // PVR DMA and sys_take buffers are mapped uncached; order CPU accesses only.
+    asm volatile("fence iorw, iorw" ::: "memory");
+    return true;
+}
+
+bool flush_cached_range(abi::IoRing& ring, const void* va, size_t bytes) {
     if (!va || bytes == 0) return true;
     asm volatile("fence iorw, iorw" ::: "memory");
     abi::Sqe q = usr::make_sqe(abi::OpCode::kAdvise, 0,
@@ -119,7 +129,7 @@ uint64_t read_cr64(const RogueDevice& d, uint32_t off) {
 
 bool alloc_page(DmaPage& out, uint32_t tag) {
     uint64_t pa = 0, va = 0;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, mmu::kPageSize, 0, tag);
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, mmu::kPageSize, abi::kDmaWc, tag);
     q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
     q.aux[1] = reinterpret_cast<uintptr_t>(&va);
     q.aux[2] = 0;
@@ -310,6 +320,7 @@ bool flush_cpu(const void* va, size_t bytes) {
 }
 
 bool mmu_sync_cache() { return sync_mmu(); }
+bool mmu_pending() { return g_rt.mmu_dirty; }
 
 bool slc_flush_inval() {
     if (!g_rt.ready || !g_rt.ring) return false;
@@ -394,6 +405,7 @@ bool sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
     m.pages = pages;
     m.shm_id = static_cast<uint32_t>(id);
     m.shared = false;
+    m.uncached = true;
     if (!g_rt.maps.push(m)) {
         unmap_pages(first, pages);
         free_va(first, pages);
@@ -462,12 +474,58 @@ bool sys_map(const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, u
     m.off = uint64_t{first} * mmu::kPageSize;
     m.pages = pages;
     m.shared = true;
+    m.uncached = false;
     if (!g_rt.maps.push(m)) {
         unmap_pages(first, pages);
         free_va(first, pages);
         return false;
     }
     off = m.off;
+    return true;
+}
+
+bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uint64_t& gpu_va) {
+    if (!g_rt.ready || g_rt.hw_lost || !cpu || bus == 0 || bytes == 0 ||
+        (bus & (mmu::kPageSize - 1u)) != 0) return false;
+    const uint64_t size = (bytes + mmu::kPageSize - 1u) & ~uint64_t{mmu::kPageSize - 1u};
+    if (size == 0 || size > kSysVaSize) return false;
+    const uint32_t pages = static_cast<uint32_t>(size / mmu::kPageSize);
+    uint32_t first = 0;
+    if (!alloc_va(pages, first)) return false;
+    bool ok = true;
+    for (uint32_t at = 0; ok && at < pages; ) {
+        uint64_t pas[abi::kDmaAllocMaxPages]{};
+        uint32_t batch = pages - at;
+        if (batch > abi::kDmaAllocMaxPages) batch = abi::kDmaAllocMaxPages;
+        for (uint32_t j = 0; j < batch; ++j) {
+            const uint64_t a = bus + uint64_t{at + j} * mmu::kPageSize;
+            if (a == 0 || (a >> 40) != 0u) { ok = false; break; }
+            pas[j] = a;
+        }
+        if (ok) ok = map_pages(first + at, batch, pas);
+        at += batch;
+    }
+    if (!ok) {
+        unmap_pages(first, pages);
+        free_va(first, pages);
+        return false;
+    }
+    SysMap m{};
+    m.cpu = cpu;
+    m.size = size;
+    m.gpu_va = kSysVaBase + uint64_t{first} * mmu::kPageSize;
+    m.off = uint64_t{first} * mmu::kPageSize;
+    m.pages = pages;
+    m.shared = true;
+    m.uncached = true;
+    m.hidden = true;
+    if (!g_rt.maps.push(m)) {
+        unmap_pages(first, pages);
+        free_va(first, pages);
+        return false;
+    }
+    off = m.off;
+    gpu_va = m.gpu_va;
     return true;
 }
 
@@ -487,6 +545,7 @@ bool host_to_gpu(uintptr_t host, uint64_t bytes, uint64_t& gpu) {
     if (!g_rt.ready) return false;
     for (size_t i = 0; i < g_rt.maps.size(); ++i) {
         const SysMap& m = g_rt.maps[i];
+        if (m.hidden) continue;
         const uintptr_t base = reinterpret_cast<uintptr_t>(m.cpu);
         if (host < base) continue;
         const uint64_t delta = host - base;
@@ -504,7 +563,11 @@ bool flush_gpu_range(uint64_t gpu_va, uint64_t bytes) {
         if (gpu_va < m.gpu_va) continue;
         const uint64_t delta = gpu_va - m.gpu_va;
         if (delta > m.size || bytes > m.size - delta) continue;
-        return flush_range(*g_rt.ring, m.cpu + delta, static_cast<size_t>(bytes));
+        if (m.uncached) {
+            asm volatile("fence iorw, iorw" ::: "memory");
+            return true;
+        }
+        return flush_cached_range(*g_rt.ring, m.cpu + delta, static_cast<size_t>(bytes));
     }
     return false;
 }
@@ -676,31 +739,6 @@ bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
             usr::sleep_ms(ring, 1u);
         }
         (void)flush_gpu_range(gpu_va, uint64_t{pitch_bytes} * height);
-        // Wait for the firmware's post-job context state restore, which clears the
-        // PDS/USC execution base registers after the UFO.  If the next job writes
-        // them while that restore is still pending, the firmware clears them again
-        // after the host write and the next PDS/USC fetch faults at address 0.
-        if (d.mmio_va) {
-            uint32_t wait_ms = 0;
-            for (; wait_ms <= 200u; ++wait_ms) {
-                if (read_cr64(d, fw::kRegPdsExecBase) == 0u &&
-                    read_cr64(d, fw::kRegUscCodeBase0) == 0u &&
-                    read_cr64(d, fw::kRegUscCodeBase1) == 0u &&
-                    read_cr64(d, fw::kRegUscCodeBase2) == 0u)
-                    break;
-                usr::sleep_ms(ring, 1u);
-            }
-            if (wait_ms > 200u) {
-                usr::KlogLine(ring).s("[pvr-rogue] rt clear cr wait timeout")
-                    .s(" pds=0x").x(static_cast<uint32_t>(read_cr64(d, fw::kRegPdsExecBase) >> 32))
-                    .x(static_cast<uint32_t>(read_cr64(d, fw::kRegPdsExecBase)))
-                    .s(" usc0=0x").x(static_cast<uint32_t>(read_cr64(d, fw::kRegUscCodeBase0) >> 32))
-                    .x(static_cast<uint32_t>(read_cr64(d, fw::kRegUscCodeBase0)));
-            }
-        }
-        // Let the post-job restore finish completely before the next job rewrites
-        // the execution bases and render contexts.
-        usr::sleep_ms(ring, 5u);
         ++g_rt.clears;
         ++g_rt.completed;
         return true;
