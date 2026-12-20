@@ -26,6 +26,7 @@ struct AhciPrdtEntry {
     uint32_t dbc;   // Byte count - 1 (bits 21:0)
 };
 
+constexpr uint32_t kLinkEvents = (1u << 16) | (1u << 26); // PxSERR.DIAG.N and X
 constexpr size_t kAhciMaxPrdt = 16;
 
 struct AhciCmdTable {
@@ -35,8 +36,12 @@ struct AhciCmdTable {
     AhciPrdtEntry prdt[kAhciMaxPrdt];
 };
 
+struct ControllerId { uint16_t vendor, device; };
+
 struct AhciDev {
     BlkDev base;
+    uint32_t index = 0;
+    ControllerId controller{};
     uintptr_t abar = 0;
     uintptr_t port = 0;
     DmaMem    mem;
@@ -65,8 +70,6 @@ constexpr uint32_t kBounceOff = 0x1000;
 
 constexpr uint32_t kSataSigAta   = 0x00000101u;
 constexpr uint32_t kSataSigAtapi = 0xEB140101u;
-constexpr uint32_t kSataSigSemb  = 0xC33C0101u;
-constexpr uint32_t kSataSigPm    = 0x96690101u;
 
 // PxIS fatal error bits: TFES (30), HBFS (29), HBDS (28), IFS (27)
 constexpr uint32_t kPxIsErrMask = (1u << 30) | (1u << 29) | (1u << 28) | (1u << 27);
@@ -116,9 +119,9 @@ bool ahci_recover(AhciDev* d, abi::IoRing& ring) {
         if (!stopped && !ahci_stop_port(d->port, ring)) return false;
         a_w32(d->port + 0x18, a_r32(d->port + 0x18) | (1u << 4));
     }
+    a_w32(d->port + 0x30, ~kLinkEvents);
     a_w32(d->port + 0x10, 0xFFFFFFFFu);
-    a_w32(d->port + 0x30, 0xFFFFFFFFu);
-    const uint32_t gis = a_r32(d->abar + 0x08);
+    const uint32_t gis = a_r32(d->abar + 0x08) & (1u << d->index);
     if (gis != 0) a_w32(d->abar + 0x08, gis);
     return ahci_start_port(d->port, ring);
 }
@@ -175,7 +178,7 @@ bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write,
         const uint32_t is = a_r32(d->port + 0x10);
         if (is == 0) return;
         a_w32(d->port + 0x10, is);
-        a_w32(d->abar + 0x08, a_r32(d->abar + 0x08));
+        a_w32(d->abar + 0x08, 1u << d->index);
         seen |= is;
     };
     const bool ended = wait_done(ring, &d->base.irq, kIoTimeoutMs,
@@ -272,52 +275,17 @@ void ahci_release(BlkDev* self, abi::IoRing& ring) {
         a_w32(d->port + 0x14, 0u); // PxIE
         stopped = ahci_stop_port(d->port, ring);
         a_w32(d->port + 0x10, 0xFFFFFFFFu);
+        a_w32(d->abar + 0x08, 1u << d->index);
     }
     if (stopped) d->mem.free(ring);
     usr::destroy(d);
 }
 
-// Each controller gets its own instance; a failed probe stops the engine before returning.
-AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d) {
-    d.abar = abi::pci_bar_va(pinfo, 5);
-
-    const uint32_t ghc = a_r32(d.abar + 0x04);
-    if (ghc == 0xFFFFFFFFu) return nullptr;
-
-    // Enable AHCI mode (GHC.AE = bit 31).
-    a_w32(d.abar + 0x04, ghc | (1u << 31));
-
-    // Find first implemented port with an active SATA disk (0x00000101), or fallback to SATA ATAPI (0xEB140101).
-    const uint32_t pi = a_r32(d.abar + 0x0C);
-    if (pi == 0 || pi == 0xFFFFFFFFu) return nullptr;
-    uintptr_t found_port = 0;
-    uintptr_t atapi_port = 0;
-    for (uint32_t i = 0; i < 32; ++i) {
-        if ((pi & (1u << i)) == 0) continue;
-        const uintptr_t p = d.abar + 0x100u + static_cast<uintptr_t>(i) * 0x80u;
-        if (!ahci_port_link_active(p)) continue;
-        const uint32_t sig = a_r32(p + 0x24);
-        if (sig == kSataSigSemb || sig == kSataSigPm) continue;
-        if (a_r32(p + 0x20) == 0xFFFFFFFFu) continue;
-        if (sig == kSataSigAta && !found_port) { found_port = p; break; }
-        if (sig == kSataSigAtapi && !atapi_port) atapi_port = p;
-    }
-    if (found_port == 0 && atapi_port == 0) return nullptr;
-    d.port = found_port ? found_port : atapi_port;
-    const bool is_atapi = (found_port == 0);
-
-    // Every port stops before DMA is on: the firmware may have left others running.
-    for (uint32_t i = 0; i < 32; ++i) {
-        const uintptr_t p = d.abar + 0x100u + static_cast<uintptr_t>(i) * 0x80u;
-        if ((pi >> i & 1u) && (a_r32(p + 0x18) & kPortRunning) && !ahci_stop_port(p, ring)) return nullptr;
-    }
-    usr::pci_dma_on(ring, pinfo);
-
-    d.base.dma32 = (a_r32(d.abar) & (1u << 31)) == 0; // CAP.S64A
-    if (!d.mem.alloc(ring, 8192, d.base.dma32 ? kDma32 : 0u)) return nullptr;
+bool ahci_configure(AhciDev& d, abi::IoRing& ring) {
+    // Empty sockets need no DMA memory until a drive appears.
+    if (!d.mem.bytes && !d.mem.alloc(ring, 8192, d.base.dma32 ? kDma32 : 0u)) return false;
     d.dma_va = d.mem.va;
     d.dma_pa = d.mem.pa;
-
     a_w32(d.port + 0x00, static_cast<uint32_t>((d.dma_pa + kClbOff) & 0xFFFFFFFFu));
     a_w32(d.port + 0x04, static_cast<uint32_t>((d.dma_pa + kClbOff) >> 32));
     a_w32(d.port + 0x08, static_cast<uint32_t>((d.dma_pa + kFbOff) & 0xFFFFFFFFu));
@@ -325,42 +293,47 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     a_w32(d.port + 0x10, 0xFFFFFFFFu); // Clear PxIS
     a_w32(d.port + 0x30, 0xFFFFFFFFu); // Clear PxSERR
 
-    // Enable port D2H FIS interrupt (PxIE.DHRE) and global AHCI interrupt (GHC.IE)
-    a_w32(d.port + 0x14, 1u);
-    a_w32(d.abar + 0x04, a_r32(d.abar + 0x04) | (1u << 1));
+    a_w32(d.port + 0x14, 1u); // PxIE.DHRE
+    return true;
+}
 
+AhciDev* ahci_activate(AhciDev& d, abi::IoRing& ring) {
+    [[maybe_unused]] const auto& pinfo = d.controller;
     // Start FIS receive (FRE) and Command List processing (ST).
     if (!ahci_start_port(d.port, ring)) return nullptr;
 
+    return &d;
+}
+
+// TRIM belongs to the current disk. Never inherit it from the previous occupant.
+void ahci_identify(AhciDev& d, abi::IoRing& ring) {
+    d.base.discard = nullptr;
+    const SgSeg id_seg{d.dma_pa + kBounceOff, 512u};
+    if (!ahci_command(&d, ring, 0xECu, false, 0, 0, &id_seg, 1u)) return;
+    const auto* idw = reinterpret_cast<const volatile uint16_t*>(d.dma_va + kBounceOff);
+    if (abi::le16_to_cpu(idw[169]) & 1u) d.base.discard = ahci_discard;
+}
+
+bool ahci_attach(abi::IoRing& ring, AhciDev& d, bool active, bool is_atapi) {
+    d.base.dma32 = (a_r32(d.abar) & (1u << 31)) == 0; // CAP.S64A
+    if (active && !ahci_configure(d, ring)) return false;
+    if (active && !ahci_activate(d, ring)) return false;
+    d.base.release = ahci_release;
     if (is_atapi) {
         // Set PxCMD.ATAPI (bit 24) and mark for ATAPI HBA wrapper in probe_ahci_pci.
         a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 24));
         d.base.name = "ahci-atapi";
-        d.base.irq.claim(ring, pinfo.irq);
-        d.base.release = ahci_release;
-        return &d;
+        return true;
     }
-    // IDENTIFY DEVICE (0xEC): check word 169 bit 0 for ATA DATA SET MANAGEMENT TRIM support.
-    bool has_trim = false;
-    {
-        const SgSeg id_seg{d.dma_pa + kBounceOff, 512u};
-        if (ahci_command(&d, ring, 0xECu, false, 0, 0, &id_seg, 1u)) {
-            const auto* idw = reinterpret_cast<const volatile uint16_t*>(d.dma_va + kBounceOff);
-            has_trim = (abi::le16_to_cpu(idw[169]) & 0x0001u) != 0u;
-        }
-    }
-
+    if (active) ahci_identify(d, ring);
     d.base.name = "ahci-sata";
-    d.base.irq.claim(ring, pinfo.irq);
     d.base.max_dma_bytes = 65536u;
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;
     d.base.io_direct_batch = ahci_io_direct_batch;
     d.base.io_direct_sg = ahci_io_direct_sg;
     d.base.sync = ahci_sync;
-    if (has_trim) d.base.discard = ahci_discard;
-    d.base.release = ahci_release;
-    return &d;
+    return true;
 }
 
 struct AhciAtapiHba {
@@ -420,7 +393,7 @@ bool ahci_atapi_exec_cdb(scsi::ScsiHba* self, abi::IoRing& ring, uint8_t target,
         const uint32_t is = a_r32(d->port + 0x10);
         if (is == 0) return;
         a_w32(d->port + 0x10, is);
-        a_w32(d->abar + 0x08, a_r32(d->abar + 0x08));
+        a_w32(d->abar + 0x08, 1u << d->index);
         seen |= is;
     };
     const bool ended = wait_done(ring, &d->base.irq, kIoTimeoutMs,
@@ -446,18 +419,20 @@ void ahci_atapi_release(scsi::ScsiHba* self, abi::IoRing& ring) {
     usr::destroy(h);
 }
 
-} // namespace
-
-BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (abi::pci_bar_va(pinfo, 5) == 0) return nullptr; // BAR5 = ABAR
-    usr::init_heap(&ring);
+BlkDev* probe_port(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const IrqLine& irq,
+                   uint32_t index, bool active, bool atapi) {
     auto* d = usr::make<AhciDev>();
     if (!d) return nullptr;
-    if (!ahci_attach(ring, pinfo, *d)) {
+    d->abar = abi::pci_bar_va(pinfo, 5);
+    d->index = index;
+    d->controller = {pinfo.vendor, pinfo.device};
+    d->port = d->abar + 0x100u + index * 0x80u;
+    d->base.irq = irq;
+    if (!ahci_attach(ring, *d, active, atapi)) {
         ahci_release(&d->base, ring);
         return nullptr;
     }
-    if (d->base.name && d->base.name[5] == 'a') { // "ahci-atapi"
+    if (atapi) {
         auto* hba = usr::make<AhciAtapiHba>();
         if (!hba || !hba->bounce.alloc(ring, 32768u, d->base.dma32 ? kDma32 : 0u)) {
             if (hba) usr::destroy(hba);
@@ -476,6 +451,75 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return scsi::attach_scsi_adapter(&hba->base, ring);
     }
     return &d->base;
+}
+
+} // namespace
+
+// Claim the controller interrupt once. blk-srv serializes requests, but every
+// port owns its command list, received FIS area and hotplug state.
+bool probe_ahci_ports(abi::IoRing& ring, const abi::PciDevInfo& info, usr::Vec<BlkDev*>& out, AhciProbe mode, uint32_t claimed) {
+    const uintptr_t abar = abi::pci_bar_va(info, 5);
+    if (!abar) return false;
+    const uint32_t ghc = a_r32(abar + 0x04);
+    if (ghc == 0xFFFFFFFFu) return false;
+    if (!claimed) a_w32(abar + 0x04, ghc | (1u << 31));
+    const uint32_t pi = a_r32(abar + 0x0C);
+    if (!pi || pi == 0xFFFFFFFFu) return false;
+    uint32_t ata = 0, atapi = 0, unsupported = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uintptr_t p = abar + 0x100u + i * 0x80u;
+        if (!(pi & ~claimed & (1u << i)) || !ahci_port_link_active(p)) continue;
+        const uint32_t sig = a_r32(p + 0x24);
+        if (sig == kSataSigAta) ata |= 1u << i;
+        if (sig == kSataSigAtapi) atapi |= 1u << i;
+        // Leave enclosure bridges and port multipliers alone.
+        if (sig == 0xC33C0101u || sig == 0x96690101u) unsupported |= 1u << i;
+    }
+    const uint32_t vacant = pi & ~(claimed | ata | atapi | unsupported);
+    const bool empty = mode == AhciProbe::Empty;
+    if (empty ? !vacant : !(ata | atapi)) return false;
+
+    // Stop firmware engines once, before any sibling can start using DMA.
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uintptr_t p = abar + 0x100u + i * 0x80u;
+        if (!(pi & ~claimed & (1u << i))) continue;
+        if ((a_r32(p + 0x18) & kPortRunning) && !ahci_stop_port(p, ring)) return false;
+        a_w32(p + 0x14, 0u);
+    }
+    IrqLine irq;
+    if (!claimed) {
+        usr::pci_dma_on(ring, info);
+        irq.claim(ring, info.irq);
+        a_w32(abar + 0x04, a_r32(abar + 0x04) | (1u << 1));
+        usr::KlogLine(ring).s("ahci: ").x(info.vendor).s(":").x(info.device).s(" ports ").x(pi);
+    } else {
+        const uint32_t bdf = abi::pci_encode_bdf(info.bus, info.slot, info.func);
+        for (const BlkDev* dev : out) if (dev->pci_bdf == bdf) irq = dev->irq;
+    }
+
+    const uint32_t groups[] = {ata, atapi, vacant};
+    const size_t start = out.size();
+    for (unsigned group = empty ? 2u : 0u; group < (empty ? 3u : 2u); ++group) {
+        const uint32_t mask = groups[group];
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t bit = 1u << i;
+            if (!(mask & bit)) continue;
+            BlkDev* dev = probe_port(ring, info, irq, i, (ata | atapi) & bit, atapi & bit);
+            if (!dev) continue;
+            dev->ahci_port = bit;
+            dev->irq = irq;
+            if (!out.push(dev)) dev->release(dev, ring);
+            else if (mode == AhciProbe::First) return true;
+        }
+    }
+    return out.size() != start;
+}
+
+// The isolated raw-block server exports only /dev/rawblk0.
+BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    usr::init_heap(&ring);
+    usr::Vec<BlkDev*> devices;
+    return probe_ahci_ports(ring, pinfo, devices, AhciProbe::First, 0) ? devices[0] : nullptr;
 }
 
 } // namespace blk

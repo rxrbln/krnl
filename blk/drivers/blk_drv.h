@@ -45,6 +45,7 @@ struct BlkDev {
     const char* name = nullptr;
     IrqLine irq;
     uint32_t pci_bdf = kNoPci; // pci_encode_bdf() of the controller
+    uint32_t ahci_port = 0; // bit for this socket, zero for non-AHCI devices
     uint32_t usb_id = 0;  // device of the USB service, which can be unplugged
     uint32_t sector_size = 512u;    // native logical sector size (512, 2048, or 4096 bytes)
     uint32_t max_dma_bytes = 4096u;
@@ -166,6 +167,8 @@ BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+enum class AhciProbe { First, Active, Empty };
+bool probe_ahci_ports(abi::IoRing& ring, const abi::PciDevInfo& info, usr::Vec<BlkDev*>& out, AhciProbe mode, uint32_t claimed);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
