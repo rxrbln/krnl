@@ -2519,10 +2519,14 @@ test-sdl: sdl-test-images
 test-sdl-smoke: sdl-test-images
 	python3 scripts/test-sdl.py smoke
 
-$(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) $(LIBC_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+# gldemo enters through _start without libc TLS. Supply sqrtf directly
+# on PowerPC CPUs where the compiler lowers square roots to a call.
+GLDEMO_MATH_OBJ := $(if $(filter ppc ppc64,$(ARCH)),$(USER_DIR)/libc_math.o)
+$(USER_DIR)/gldemo.elf: Makefile
+$(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) $(GLDEMO_MATH_OBJ) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIB) $(GLDEMO_MATH_OBJ) $(USER_LIB)
 
 $(USER_DIR)/glgears.elf: user/glgears/main.cc user/glgears/reference.h include/GL/gl.h gpu/gl/gl.h user/common/math.h $(ABI_HDRS) $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
