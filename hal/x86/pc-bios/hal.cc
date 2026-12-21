@@ -56,12 +56,14 @@ constexpr uint16_t kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uintptr_t kPhysMapBase    = 0xC0000000u; // PD[768]: higher-half kernel + direct map
-constexpr uint32_t  kPhysMapSize    = 0x38000000u; // 896 MiB direct-mapped physical RAM (0xC0000000..0xF7FFFFFF)
 constexpr uintptr_t kUserVirtBase   = 0x10000000u; // Per-process user window base (matches user32.ld)
 constexpr uint32_t kAcpiWindowPde   = 0x83u; // Present | RW | PS (4 MiB), not global
 constexpr size_t    kUserVirtSize   = 0x70000000u; // 1.75 GiB per-process user window (0x10000000..0x80000000)
 constexpr uintptr_t kDevVirtBase    = kUserVirtBase + kUserVirtSize; // Device-mapping window (0x80000000..0xC0000000)
 constexpr uintptr_t kEcamWinVa      = 0xFE800000u;  // PDE 1018: per-access 4 MiB ECAM window (Ring 0 only)
+// Use every full supervisor PDE below ECAM for the permanent RAM map (1000 MiB).
+constexpr uint32_t  kPhysMapSize    = kEcamWinVa - kPhysMapBase;
+static_assert((kPhysMapSize & 0x3FFFFFu) == 0);
 constexpr size_t    kDevVirtSize    = kPhysMapBase - kDevVirtBase;    // 0x80000000..0xC0000000 (1 GiB)
 
 inline uintptr_t phys_ptr(hal::PhysAddr pa) {
@@ -528,12 +530,10 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                     uint64_t end = e->addr + e->len;
                     if (end > kPhysMapSize) {
                         g_mem_beyond_window += end - (e->addr > kPhysMapSize ? e->addr : kPhysMapSize);
-                        end = kPhysMapSize; // Clamp to 896 MiB Ring-0 direct-map window
+                        end = kPhysMapSize;
                     }
-                    if (end > resv_end) {
-                        uint64_t base = e->addr < resv_end ? resv_end : e->addr;
-                        g_mem.add(base, end - base);
-                    }
+                    const uint64_t base = e->addr < resv_end ? resv_end : e->addr;
+                    if (end > base) g_mem.add(base, end - base);
                 }
                 off += e->size + sizeof(e->size);
             }
@@ -609,7 +609,7 @@ void init_paging_pse() {
     const bool has_pge = (edx & (1u << 13)) != 0;
     const uint32_t gbit = has_pge ? kPdeGlobal : 0u;
 
-    // Map [0xC0000000, 0xF8000000) -> [0, 896 MiB) as Ring-0-only 4 MiB PSE+Global pages.
+    // Map [kPhysMapBase, kEcamWinVa) with supervisor-only 4 MiB pages.
     for (uint32_t i = 0; i < 1024; ++i) g_kern_pd[i] = 0;
     for (uint32_t i = 0; i < (kPhysMapSize >> 22); ++i) {
         g_kern_pd[(kPhysMapBase >> 22) + i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M | gbit;
@@ -1376,7 +1376,11 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s(g_lapic.x2apic() ? " x2apic=on\n" : " x2apic=off\n");
     }
     if (g_mem_beyond_window != 0) {
-        r.s("[hal] RAM beyond the identity window, unused MiB: ").u(static_cast<uint32_t>(g_mem_beyond_window >> 20)).s("\n");
+        const auto src = hal::x86::native_source();
+        const auto id = hal::x86::identify(src);
+        const bool lm = id.max_ext >= 0x80000001u && (src.cpuid(src.ctx, 0x80000001u, 0).d & (1u << 29));
+        r.s("[hal] RAM beyond the direct map, unused MiB: ").u(static_cast<uint32_t>(g_mem_beyond_window >> 20))
+            .s(lm ? " (long mode available)\n" : " (no long mode)\n");
     }
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
     if (g_pm_timer.active) {
@@ -2135,11 +2139,12 @@ void acpi_window_unmap(uint32_t end) {
 
 extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
     serial_init();
-    discover_multiboot_memory(multiboot_magic, multiboot_info);
     init_cpu_record(g_cpu[0], 0, 0);
     load_gdt_and_tss(g_cpu[0]);
     crumbs_report_and_arm();
     init_paging_pse();
+    // MemMap can allocate its own storage above the 128 MiB bootstrap mapping.
+    discover_multiboot_memory(multiboot_magic, multiboot_info);
     // Temporarily identity-map [0..4 MiB) so acpi_find_rsdp_bios() can scan EBDA & 0xE0000..0xFFFFF.
     g_kern_pd[0] = kAcpiWindowPde;
     asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
