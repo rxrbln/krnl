@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/klog.h"
+#include "common/read_all.h"
 #include "drivers/nic.h"
 
 namespace net {
@@ -175,9 +176,41 @@ bool load_station(Atl1c& d, uint32_t& low, uint16_t& high) {
     usr::sleep_ms(*d.ring, 1);
     constexpr uint32_t reload = 1u << 11;
     d.write(kTwiCtrl, d.read(kTwiCtrl) | reload);
+    // A posted start may not be visible immediately. Wait before polling
+    // and let the station registers settle after restoring the OTP clock.
+    (void)d.read(kTwiCtrl);
+    usr::sleep_ms(*d.ring, 10);
     const bool loaded = d.wait_clear(kTwiCtrl, reload, 100);
     d.write(kOtpCtrl, otp);
+    (void)d.read(kOtpCtrl);
+    usr::sleep_ms(*d.ring, 1);
     return loaded && read_station(d, low, high);
+}
+
+// Some machines supply the station address only during PXE. Accept a
+// machine-local fallback for one PCI function, never overriding valid NVM.
+// atl=BBBB:MMMMMMMMMMMM uses packed hex BDF and the six MAC octets.
+bool fallback_station(Atl1c& d, uint32_t bdf, uint32_t& low, uint16_t& high) {
+    usr::Vec<char> line;
+    if (!usr::read_all(*d.ring, "/proc/cmdline", line)) return false;
+    for (const char* p = line.data(); *p;) {
+        if (*p <= ' ') { ++p; continue; }
+        const char* start = p;
+        while (*p > ' ') ++p;
+        if (p - start != 21 || __builtin_memcmp(start, "atl=", 4) || start[8] != ':' ||
+            usr::pci_parse_hex(start + 4, 4) != bdf) continue;
+        for (unsigned i = 0; i < 6; ++i) {
+            const uint32_t byte = usr::pci_parse_hex(start + 9 + 2 * i, 2);
+            if (byte > 255) return false;
+            d.base.mac[i] = static_cast<uint8_t>(byte);
+        }
+        const auto* m = d.base.mac;
+        if (!nic_mac_valid(m)) return false;
+        high = (uint16_t(m[0]) << 8) | m[1];
+        low = (uint32_t(m[2]) << 24) | (uint32_t(m[3]) << 16) | (uint32_t(m[4]) << 8) | m[5];
+        return true;
+    }
+    return false;
 }
 
 bool stop_engines(const Atl1c& d) {
@@ -389,9 +422,13 @@ NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         usr::KlogLine(ring).s("atl1c: controller reset timed out");
         return nullptr;
     }
+    const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     if (!firmware_mac && !load_station(d, mac_low, mac_high)) {
-        usr::KlogLine(ring).s("atl1c: no valid station address");
-        return nullptr;
+        if (!fallback_station(d, bdf, mac_low, mac_high)) {
+            usr::KlogLine(ring).s("atl1c: no valid station address");
+            return nullptr;
+        }
+        usr::KlogLine(ring).s("atl1c: using configured station address");
     }
     if (!start_phy(d)) {
         usr::KlogLine(ring).s("atl1c: PHY initialization failed");
@@ -408,7 +445,6 @@ NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                          .u(d.dma != nullptr).s(" ").u(d.rx_buf != nullptr).s(" ").u(d.tx_buf != nullptr);
         return nullptr;
     }
-    const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     const uint8_t pcie = usr::pci_find_cap(ring, bdf, abi::kPciCapIdExp);
     uint16_t link_ctrl = 0;
     if (pcie) (void)usr::pci_cfg_read16(ring, bdf, pcie + 0x10u, &link_ctrl);
