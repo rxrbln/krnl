@@ -294,9 +294,72 @@ void vf2_devices(hal::BootInfo& boot) {
     }
 }
 
+// The JH7110 BootROM does not power-cycle the microSD card on a warm reset and
+// fails to re-read the SPL (dwmci_s: Response Timeout) if the kernel leaves the
+// card in 4-bit transfer mode.  Put the card back into its idle 1-bit state at
+// the 400 kHz identification clock and reset the SDIO1 controller before
+// triggering the watchdog.
+void vf2_sdio_idle() {
+    volatile uint32_t* const sdio =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x16020000ULL));
+    constexpr uint32_t kCtrl = 0x000u, kPwren = 0x004u, kClkdiv = 0x008u,
+                       kClksrc = 0x00cu, kClkena = 0x010u, kCtype = 0x018u,
+                       kCmdarg = 0x028u, kCmd = 0x02cu, kRintsts = 0x044u,
+                       kStatus = 0x048u, kUhsReg = 0x074u;
+    constexpr uint32_t kCtrlResetAll = 1u | 2u | 4u; // controller, FIFO, DMA
+    constexpr uint32_t kCmdStart = 1u << 31u, kCmdUseHold = 1u << 29u,
+                       kCmdUpdClk = 1u << 21u, kCmdSendInit = 1u << 15u,
+                       kCmdPrvDatWait = 1u << 13u;
+    constexpr uint32_t kRintCdone = 1u << 2u;
+    constexpr uint32_t kCmdErr = (1u << 8u) | (1u << 6u) | (1u << 1u); // RTO, RCRC, RE
+    constexpr uint32_t kStatusBusy = 1u << 9u;
+    constexpr uint32_t kClkenEnable = 1u, kClkenLowPwr = 1u << 16u;
+
+    auto wait_clear = [&](uint32_t off, uint32_t mask, uint32_t ms) {
+        const uint64_t end = vf2_timer_now() + kJh7110TimerHz * ms / 1000u;
+        while ((sdio[off / 4u] & mask) != 0u &&
+               static_cast<int64_t>(end - vf2_timer_now()) > 0) {}
+    };
+    auto update_clock = [&] {
+        sdio[kCmd / 4u] = kCmdPrvDatWait | kCmdUpdClk | kCmdStart;
+        wait_clear(kCmd, kCmdStart, 5u);
+    };
+
+    wait_clear(kStatus, kStatusBusy, 5u); // let a previous transfer finish
+    sdio[kClkena / 4u] = 0u;
+    sdio[kCtrl / 4u] = kCtrlResetAll;
+    wait_clear(kCtrl, kCtrlResetAll, 10u);
+
+    sdio[kPwren / 4u] = 1u;
+    sdio[kClksrc / 4u] = 0u;
+    sdio[kClkdiv / 4u] = 63u; // 50 MHz / (2 * 64) = 390 kHz identification clock
+    update_clock();
+    sdio[kClkena / 4u] = kClkenEnable | kClkenLowPwr;
+    update_clock();
+
+    sdio[kCtype / 4u] = 0u; // 1-bit bus
+    sdio[kUhsReg / 4u] = 0u;
+    vf2_delay_ms(2u); // like the block driver, let the card see a stable clock
+    sdio[kCmdarg / 4u] = 0u;
+    sdio[kRintsts / 4u] = 0xffffffffu;
+    // CMD0 (GO_IDLE_STATE) with SEND_INIT supplies the 80 initialization clocks
+    // and resets the card from 4-bit transfer to its idle 1-bit state.
+    sdio[kCmd / 4u] = kCmdStart | kCmdUseHold | kCmdPrvDatWait | kCmdSendInit;
+    const uint64_t end = vf2_timer_now() + kJh7110TimerHz / 20u; // 50 ms
+    while ((sdio[kRintsts / 4u] & (kRintCdone | kCmdErr)) == 0u &&
+           static_cast<int64_t>(end - vf2_timer_now()) > 0) {}
+    sdio[kRintsts / 4u] = 0xffffffffu;
+
+    sdio[kClkena / 4u] = 0u;
+    sdio[kCtrl / 4u] = kCtrlResetAll;
+    wait_clear(kCtrl, kCtrlResetAll, 10u);
+    asm volatile("fence iorw, iorw" ::: "memory");
+}
+
 void vf2_reboot() {
     // OpenSBI's JH7110 cold reboot writes both the AXP15060 power-off and reset
     // bits, which powers the board off instead. Use the JH7110 watchdog reset.
+    vf2_sdio_idle();
     volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x13020000ULL));
     volatile uint32_t* wdt = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x13070000ULL));
     syscrg[122] = syscrg[122] | 0x80000000u; // WDT APB clock gate

@@ -421,54 +421,36 @@ KccbResult kccb_submit(abi::IoRing& ring, const uint8_t* cmd_data, uint32_t cmd_
 
     uint32_t elapsed = 0;
     bool irq_checked = false;
-    {
-        auto now_us = [&]() -> uint64_t {
-            uint64_t us = 0;
-            if (abi::vdso_monotonic_us(&us)) return us;
-            return usr::clock_us(ring);
-        };
-        const uint64_t t0 = now_us();
-        uint64_t last_progress = t0;
-        uint64_t irq_wait_until = 0;
-        for (;;) {
-            (void)flush_range(ring, g_ram.kccb_rtn + write_off * 4u, 4u);
-            out.rtn = volatile_get32(g_ram.kccb_rtn, write_off * 4u);
-            (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
-            out.rd = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlReadOffset);
-            const bool done = (out.rtn & fw::kKccbRtnCmdExecuted) || out.rd == next;
-            const uint64_t now = now_us();
-            if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u) {
-                // Leave the level asserted briefly so the PLIC can deliver it,
-                // then consume the claim and clear the wrapper event.
-                if (!irq_checked) {
-                    irq_wait_until = now + 50u;
-                    irq_checked = true;
-                } else if (now >= irq_wait_until) {
-                    if (g_ram.irq_claim_rc == 0) {
-                        const int32_t p = usr::ring_call(ring, usr::make_sqe(
-                            abi::OpCode::kIrqPoll, g_ram.irq, 0, 0, 0, 0x7212));
-                        if (p > 0) {
-                            ++out.irq_polls;
-                            out.irq_fired = true;
-                        }
-                    }
-                    (void)clear_mips_irq(mmio);
+    // Note: poll in 1 ms steps.  A tight busy-poll observes the firmware's
+    // KCCB read-offset advance before the command has actually finished and
+    // races subsequent TA/3D jobs (observed as context resets/faults at
+    // 0x10000/0x4080).
+    for (;;) {
+        (void)flush_range(ring, g_ram.kccb_rtn + write_off * 4u, 4u);
+        out.rtn = volatile_get32(g_ram.kccb_rtn, write_off * 4u);
+        (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
+        out.rd = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlReadOffset);
+        const bool done = (out.rtn & fw::kKccbRtnCmdExecuted) || out.rd == next;
+        if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u) {
+            // Leave the level asserted briefly so the PLIC can deliver it,
+            // then consume the claim and clear the wrapper event.
+            if (!irq_checked) {
+                usr::sleep_ms(ring, 1u);
+                irq_checked = true;
+            }
+            if (g_ram.irq_claim_rc == 0) {
+                const int32_t p = usr::ring_call(ring, usr::make_sqe(
+                    abi::OpCode::kIrqPoll, g_ram.irq, 0, 0, 0, 0x7212));
+                if (p > 0) {
+                    ++out.irq_polls;
+                    out.irq_fired = true;
                 }
             }
-            if (done) {
-                elapsed = static_cast<uint32_t>((now - t0) / 1000u);
-                break;
-            }
-            if (now - t0 >= uint64_t{timeout_ms} * 1000u) {
-                elapsed = timeout_ms;
-                break;
-            }
-            if (now - last_progress >= 100000u) {
-                last_progress = now;
-                usr::still_working(ring);
-            }
-            asm volatile("" ::: "memory");
+            (void)clear_mips_irq(mmio);
         }
+        if (done || elapsed >= timeout_ms) break;
+        usr::sleep_ms(ring, 1u);
+        ++elapsed;
     }
     out.poll_ms = elapsed;
     out.consumed = out.rd == next;

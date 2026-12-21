@@ -269,15 +269,13 @@ clear:
 4. Waits for the UPDATE completion and checks the 16x16 RGBA8 target buffer
    (GPU VA `0x100080000`): all 256 words must equal `0xff4080ff`.
 
-`RGXFWIF_SYSDATA.ui32ConfigFlags` is left clear so the firmware runs its full
-`GPUInit` sequence.  Enabling `RGXFWIF_INICFG_POW_RASCALDUST` (`0x10`, plus
-the DDK default `CTXSWITCH_PROFILE_MEDIUM` `0x20000`) sets firmware global
-`g168c` bit 16 and selects the alternate RD power path, which skips `GPUInit`,
-clears the PDS/USC execution-base registers after each job and leaves the
-sampling control registers with a half-pixel offset.  The first bring-up used
-`0x20010`; that path avoids the GPU init sequence but cannot be mixed with the
-persistent TA/3D raster path.  The firmware timeout tracker fields are at
-SYSDATA offsets `0xdd4`/`0xdd8`/`0xddc`.
+`RGXFWIF_SYSDATA.ui32ConfigFlags` must enable `RGXFWIF_INICFG_POW_RASCALDUST`
+(`0x10`) together with the DDK default `CTXSWITCH_PROFILE_MEDIUM` (`0x20000`,
+so `0x20010`).  With the flags left clear the firmware does not bring up the
+RASCAL/DUST GPU core: the GPU core registers read back as zero, the Phase 4
+clear fails with a context reset (`fwccb ctxreset id=1`, `fault=0x10000`) and
+the runtime self-test disables the hardware pipe.  The firmware timeout
+tracker fields are at SYSDATA offsets `0xdd4`/`0xdd8`/`0xddc`.
 
 Hardware validation on VisionFive 2 (hot-reloaded `gpu-srv`, opt-in
 `vf2.gpu=1` boot):
