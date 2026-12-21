@@ -787,6 +787,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     app_s(" shown="), app_u(g_scanout), app_s(":"), app_u(g_scanout_pitch ? g_scanout_pitch : dev->pitch);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
+                    app_s(" blank="), app_u(pnvtime::blanks);
+                    app_s(" timeout="), app_u(pnvtime::timeouts);
+#ifdef FB_TNL_PACKED_TRANSFORMS
+                    app_s(" mvp4="), app_u(fb::tnl::jit_batches);
+#endif
+                    app_s(" pnvopt="), app_u(pnvtime::options);
+                    if (pnvtime::s.armed || pnvtime::s.frame) {
+                        const auto& stats = pnvtime::s;
+                        app_s(" frame="), app_u(stats.frame), app_s(" us="), app_u(stats.elapsed);
+                        for (unsigned i = 0; i < pnvtime::Count; ++i) {
+                            app_s(pnvtime::labels[i]), app_u(stats.ticks[i]), app_s("/"), app_u(stats.calls[i]);
+                        }
+                        if (stats.frame == 960) {
+                            app_s(" p50="), app_u(pnvtime::intervals[449]);
+                            app_s(" p95="), app_u(pnvtime::intervals[854]);
+                            app_s(" p99="), app_u(pnvtime::intervals[890]);
+                            for (unsigned i = 0; i < 16 && fb::i915::idle_calls[i]; ++i) {
+                                app_s(" wait="), app_u(i), app_s("/"),
+                                    app_u(fb::i915::idle_calls[i]), app_s("/"), app_u(fb::i915::idle_ticks[i]);
+                            }
+                        }
+                        app_s(" hit="), app_u(pnvtime::cached), app_s(" reads="), app_u(pnvtime::reads);
+                        app_s(" blocked="), app_u(pnvtime::blocked), app_s(" poll="), app_u(pnvtime::blocked_ticks);
+                        app_s(" fast="), app_u(stats.fast), app_s(" slow="), app_u(stats.slow), app_s(" direct="), app_u(stats.direct);
+                    }
                     if (dev->high_end > dev->high_start) {
                         app_s(" high_total_kib="), app_u((dev->high_end - dev->high_start) >> 10);
                         app_s(" bo_high_kib="), app_u(g_high_bytes >> 10);
@@ -957,6 +982,33 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (ep == ep_ctl && buf && msg.len > 0 && dev) {
                 if (!can_access_scanout(msg.client_id, msg.client_uid)) {
                     reply_code = abi::kErrPerm;
+                } else if (starts_with(buf, msg.len, "pnvopt ")) {
+                    size_t pos = 7;
+                    const auto bits = parse_dec(buf, msg.len, &pos);
+                    if (pos > 7 && bits <= 1023 && !pnvtime::s.armed) {
+                        gpusrv::gpu_wait_idle(dev);
+                        if (fb::i915::pineview_options(dev, bits & 1, bits & 2)) {
+#ifdef FB_TNL_PACKED_TRANSFORMS
+                            fb::tnl::jit_transform = (bits & 32) != 0;
+                            fb::tnl::simd_transform = (bits & 4) != 0;
+#endif
+                            fb::i915::pnv_upload = (bits & 8) != 0;
+                            pnvtime::options = bits;
+                            reply_code = static_cast<int32_t>(msg.len);
+                        } else reply_code = abi::kErrInval;
+                    } else reply_code = abi::kErrInval;
+                } else if (starts_with(buf, msg.len, "pnvprofile ")) {
+                    for (unsigned i = 0; i < 16; ++i) {
+                        fb::i915::idle_pc[i] = fb::i915::idle_calls[i] = fb::i915::idle_ticks[i] = 0;
+                    }
+#ifdef FB_TNL_PACKED_TRANSFORMS
+                    fb::tnl::jit_batches = 0;
+#endif
+                    pnvtime::s = {};
+                    pnvtime::cached = pnvtime::reads = pnvtime::blocked = pnvtime::blocked_ticks = 0;
+                    pnvtime::cache_head = msg.len > 11 && (buf[11] == '2' || buf[11] == '3');
+                    pnvtime::s.armed = msg.len > 11 && (buf[11] == '1' || buf[11] == '3');
+                    reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "hw3d ")) {
                     size_t pos = 5;
                     const uint32_t v = parse_dec(buf, msg.len, &pos);

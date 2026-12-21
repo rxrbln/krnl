@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "pnv_profile.h"
 #include "drivers/common/tnl.h"
 #include "drivers/common/x86_simd.h"
 
@@ -1249,6 +1250,10 @@ void Engine::put(uint32_t id, bool last) {
 
 Result Engine::run(uint32_t& budget) {
     if (!setup()) return Result::kFailed;
+    if (pnvtime::s.running) {
+        (fast_shade ? pnvtime::s.fast : pnvtime::s.slow)++;
+        if (direct) ++pnvtime::s.direct;
+    }
     if (direct_nothing) return Result::kDone;
     Cursor& c = *at;
     if (d->prim == PipePrim::kTriangles && fast_shade && direct && direct_simple_uv &&
@@ -1340,6 +1345,7 @@ uint32_t tex_units(const pipe::State& st) {
 }
 
 Result draw(FbDev* dev, const pipe::State& st, const pipe::Draw& d, Cursor& at, uint32_t& budget) {
+    pnvtime::Scope timing(pnvtime::Geometry);
     if (!dev->draw_tris || !st.ff || d.prim > PipePrim::kPolygon || (d.indexed && !st.ib.index_bytes)) return Result::kFailed;
     if (!d.count || at.instance >= d.instances || (st.rs.flags & abi::kPipeRsDiscard)) return Result::kDone;
     if (!g_engine && !(g_engine = gpu::make<Engine>())) return Result::kFailed;

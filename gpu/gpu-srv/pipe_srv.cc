@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "pnv_profile.h"
 #include "gpu-srv/pipe_srv.h"
 #include "gpu-srv/color_view.h"
 #include "core/mem.h"
@@ -1604,6 +1605,7 @@ abi::PipePrim gs_draw_prim(shader::GsPrim in, abi::PipePrim prim) {
 
 // Runs up to budget vertices of pc.draw from pc.at on
 int32_t fixed_draw(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budget) {
+    pnvtime::Scope timing(pnvtime::Fixed);
     if (const int32_t r = resolve(dev, pc, file, true, pc.draw.indexed)) return r;
     pc.st.fs_ir = pc.fixed_fs;
     if (dev->fixed_fragment_ok) {
