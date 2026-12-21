@@ -639,6 +639,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             width = r.width;
             height = r.height;
             pitch = (r.pitch >= width * 4u) ? r.pitch : (width * 4u);
+            // On small fixed displays, use the implicit scanout for text.
+            // Leave the front BO available for a fullscreen GL page flip.
+            if (!watch_modes && (r.caps & abi::kDrmCapHwScanout) &&
+                (r.caps & abi::kDrmCap3dAccel) && r.size < uint64_t{pitch} * height * 4u) {
+                drm_ok = true;
+                return;
+            }
             abi::DrmReq gc{};
             gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
             gc.flags = abi::kGemFlagScanout | abi::kGemFlagVram;

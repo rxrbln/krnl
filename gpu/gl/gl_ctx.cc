@@ -1452,6 +1452,14 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         g.win_w = want_w < res.width || wide ? want_w : res.width;
         g.win_h = win_h > 0 ? static_cast<uint32_t>(win_h) : res.height;
         g.width = wide ? (want_w + 63u) & ~63u : res.width, g.height = g.win_h > res.height ? g.win_h : res.height;
+        // Preserve the presentation origin. On Pineview a 4096-byte pitch
+        // also stalls rendering to smaller windows even with ample VRAM.
+        const bool pineview = !__builtin_memcmp(res.driver, "intel-pnv", sizeof("intel-pnv"));
+        if (double_buffer && (res.caps & abi::kDrmCap3dAccel) && g.win_w < res.width &&
+            (pineview || res.size < uint64_t{res.pitch} * res.height * 4u)) {
+            const uint32_t aligned = (g.win_w + 63u) & ~63u;
+            if (aligned < res.width) g.width = aligned;
+        }
     }
     g.caps   = res.caps;
     for (size_t i = 0; i < sizeof(g.driver); ++i) g.driver[i] = res.driver[i];
