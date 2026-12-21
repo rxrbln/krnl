@@ -783,6 +783,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  z_bo, cur_buf;
     bool      deferred_mailbox;      // request extra frames on the first unsynchronized swap
     uint32_t  mailbox_bo;           // second spare for a display latch plus one waiting frame
+    bool padded_swap;
     uint32_t  spare_bo;             // previous front, reserved while a buffered swap completes
     bool      double_buf;
     bool      covers;               // the window is at least as large as the screen: presents may flip

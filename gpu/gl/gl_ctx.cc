@@ -1411,7 +1411,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
 
     // The window is the bottom left of buffers with the screen's pitch, so GL and buffer rows flip alike;
     // a window larger than the screen makes them larger, in width only with the pipe and in steps of 256 bytes
-    bool wide = false;
+    bool wide = false, padded = false;
     if (g.wm_active) {
         uint32_t req_w = win_w > 0 ? static_cast<uint32_t>(win_w) : 0u;
         uint32_t req_h = win_h > 0 ? static_cast<uint32_t>(win_h) : 0u;
@@ -1454,6 +1454,14 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         g.width = wide ? (want_w + 63u) & ~63u : res.width, g.height = g.win_h > res.height ? g.win_h : res.height;
     }
     g.caps   = res.caps;
+    // Keep the 1024 visible pixels, but avoid a page-sized render pitch.
+    // Only the private BO is wider. The window and the console stay packed.
+    if (!g.wm_active && double_buffer && (res.caps & abi::kDrmCap3dAccel) &&
+        !__builtin_memcmp(res.driver, "intel-pnv", sizeof("intel-pnv")) &&
+        g.width == 1024 && res.width == 1024 && !wide) {
+        g.width += 64;
+        padded = true;
+    }
     for (size_t i = 0; i < sizeof(g.driver); ++i) g.driver[i] = res.driver[i];
     g.vp = ViewportState{0.0f, static_cast<float>(g.height - g.win_h), static_cast<float>(g.win_w),
                          static_cast<float>(g.win_h), 0.0f, 1.0f};
@@ -1488,7 +1496,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.covers = !g.wm_active && g.win_w >= res.width && g.win_h >= res.height;
     // A partial window can have screen-sized backing buffers. Keep those
     // out of reserved scanout memory so the tile renderer can copy them.
-    const bool scanout = !g.wm_active && color_bpp == 32u && (g.covers || !(g.caps & abi::kDrmCapPrivateWindow));
+    const bool scanout = !padded && !g.wm_active && color_bpp == 32u && (g.covers || !(g.caps & abi::kDrmCapPrivateWindow));
     const bool direct = scanout && accelerated && !wide && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
     // The framebuffer itself is linear: windows that flip leave it alone when others are faster
     const bool framebuffer = direct && !(double_buffer && (g.caps & abi::kDrmCapTileScanout));
@@ -1554,6 +1562,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         abi::DrmResp spare{};
         if (!g.deferred_mailbox && drm_call(gc, &spare)) g.spare_bo = spare.handle;
     }
+    g.padded_swap = padded && g.covers && g.double_buf && color_bpp == 32 && g.height == 600;
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
     const VersionRequest want = g_attribs;
@@ -1681,6 +1690,17 @@ void glSwapBuffers(bool vsync) {
         wm_pump_events(g);
         return;
     }
+    // Defer the extra private target until a synchronized swap is requested.
+    if (vsync && g.padded_swap && !g.spare_bo) {
+        abi::DrmReq gc{};
+        gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+        gc.width = g.width; gc.height = g.height; gc.bpp = 32;
+        gc.flags = abi::kGemFlagVram;
+        gc.x = abi::kTexUseTarget;
+        abi::DrmResp spare{};
+        if (drm_call(gc, &spare) && spare.handle) g.spare_bo = spare.handle;
+        else g.padded_swap = false;
+    }
     if (!vsync && g.deferred_mailbox) {
         // Require real scanout storage. A private fallback cannot be flipped.
         g.deferred_mailbox = false;
@@ -1697,7 +1717,7 @@ void glSwapBuffers(bool vsync) {
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
     cs_push(g.bo[g.cur_buf]);
     push_window(g);
-    const bool buffered = !vsync && g.spare_bo;
+    const bool buffered = g.spare_bo && (g.padded_swap ? vsync : !vsync);
     uint32_t flags = vsync ? abi::kPageFlipFlagVsync : 0u;
     if (buffered) flags |= abi::kPageFlipFlagBuffered;
     const bool mailbox = buffered && g.mailbox_bo;
