@@ -811,6 +811,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         app_s(" hit="), app_u(pnvtime::cached), app_s(" reads="), app_u(pnvtime::reads);
                         app_s(" blocked="), app_u(pnvtime::blocked), app_s(" poll="), app_u(pnvtime::blocked_ticks);
                         app_s(" fast="), app_u(stats.fast), app_s(" slow="), app_u(stats.slow), app_s(" direct="), app_u(stats.direct);
+                        app_s(" ring_bytes="), app_u(stats.ring_bytes);
+                        app_s(" vb_draw="), app_u(stats.vbo_draws), app_s(" vb_bytes="), app_u(stats.vbo_bytes);
+                        app_s(" vb_inline="), app_u(stats.vbo_inline), app_s(" vb_reused="), app_u(stats.vbo_reused);
+                        app_s(" vb_wait="), app_u(stats.vertex_waits);
+                        app_s(" state_hits="), app_u(stats.state_hits), app_s(" state_saved="), app_u(stats.state_saved);
+                        app_s(" state_bytes="), app_u(stats.state_emitted);
+                        app_s(" fp_hits="), app_u(stats.fp_hits), app_s(" fp_misses="), app_u(stats.fp_misses);
+                        app_s(" fp_saved="), app_u(stats.fp_saved);
+                        app_s(" fp_declines=");
+                        for (unsigned i = 0; i < 8; ++i) {
+                            if (i) app_s("/");
+                            app_u(stats.fp_declines[i]);
+                        }
                     }
                     if (dev->high_end > dev->high_start) {
                         app_s(" high_total_kib="), app_u((dev->high_end - dev->high_start) >> 10);
@@ -985,7 +998,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (starts_with(buf, msg.len, "pnvopt ")) {
                     size_t pos = 7;
                     const auto bits = parse_dec(buf, msg.len, &pos);
-                    if (pos > 7 && bits <= 1023 && !pnvtime::s.armed) {
+                    if (pos > 7 && bits <= 65535 && !pnvtime::s.armed) {
                         gpusrv::gpu_wait_idle(dev);
                         if (fb::i915::pineview_options(dev, bits & 1, bits & 2)) {
 #ifdef FB_TNL_PACKED_TRANSFORMS

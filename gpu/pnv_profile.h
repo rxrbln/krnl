@@ -10,6 +10,9 @@ inline constexpr const char* labels[] = {" misc=", " cs=", " fixed=", " tnl=", "
 struct Stats {
     uint64_t ticks[Count]{}, calls[Count]{};
     uint64_t last{}, elapsed{}, fast{}, slow{}, direct{};
+    uint64_t ring_bytes{}, vbo_draws{}, vbo_bytes{}, vbo_inline{}, vbo_reused{}, vertex_waits{};
+    uint64_t state_hits{}, state_saved{}, state_emitted{};
+    uint64_t fp_hits{}, fp_misses{}, fp_saved{}, fp_declines[8]{};
     uint32_t frame{};
     Zone active{};
     bool armed{}, running{};
