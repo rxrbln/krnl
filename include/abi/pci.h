@@ -183,6 +183,7 @@ constexpr uint16_t kPciVendAgere    = 0x11C1u; // Agere / LSI
 constexpr uint16_t kPciVendRicoh    = 0x1180u; // Ricoh
 constexpr uint16_t kPciVendBroadcom = 0x14E4u;
 constexpr uint16_t kPciVendAtheros  = 0x168Cu; // Atheros / Qualcomm Atheros
+constexpr uint16_t kPciVendAttansic = 0x1969u; // Attansic / Atheros wired Ethernet
 constexpr uint16_t kPciVendMarvell  = 0x11ABu; // Marvell Technology Group
 constexpr uint16_t kPciVendSis      = 0x1039u; // Silicon Integrated Systems
 constexpr uint16_t kPciVendWinbond  = 0x1050u;
@@ -309,6 +310,8 @@ constexpr uint16_t kPciDevMarvell88E8072   = 0x436Cu; // Marvell Yukon-2 Extreme
 constexpr uint16_t kPciDevMarvell88E8057   = 0x4380u; // Marvell Yukon-2 Optima (Sony VAIO P)
 constexpr uint16_t kPciDevMarvell88E8059   = 0x4381u; // Marvell Yukon-2 Optima 2
 constexpr uint16_t kPciDevAtherosAr928x    = 0x002Au; // Atheros AR928X / AR9280 Merlin PCIe Wi-Fi
+constexpr uint16_t kPciDevAtherosAr8132    = 0x1062u; // L2C Fast Ethernet
+constexpr uint16_t kPciDevAtherosAr8131    = 0x1063u; // L1C Gigabit Ethernet
 constexpr uint16_t kPciDev3Com3c905B       = 0x9055u; // 3Com 3c905B-TX Cyclone
 constexpr uint16_t kPciDev3Com3c905BCombo  = 0x9058u; // 3Com 3c905B-Combo
 constexpr uint16_t kPciDev3Com3c905BFx     = 0x905Au; // 3Com 3c905B-FX
@@ -573,6 +576,13 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevBcm57786:
             case kPciDevBcm57791:
             case kPciDevBcm57795:    return "tg3";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendAttansic) {
+        switch (device) {
+            case kPciDevAtherosAr8132: return "atheros-ar8132";
+            case kPciDevAtherosAr8131: return "atheros-ar8131";
             default: break;
         }
     }

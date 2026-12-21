@@ -250,6 +250,7 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_orinoco_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_airport_macio(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

@@ -95,6 +95,8 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8072,   probe_sky2_pci},
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8057,   probe_sky2_pci},
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8059,   probe_sky2_pci},
+    {abi::kPciVendAttansic, abi::kPciDevAtherosAr8132,     probe_atl1c_pci},
+    {abi::kPciVendAttansic, abi::kPciDevAtherosAr8131,     probe_atl1c_pci},
     {abi::kPciVendAtheros,  abi::kPciDevAtherosAr928x,     probe_ath9k_pci},
     {abi::kPciVendIntersil, abi::kPciDevIntersilPrism25,   probe_orinoco_pci},
     {abi::kPciVendIntersil, abi::kPciDevIntersilPrism25M,  probe_orinoco_pci},
