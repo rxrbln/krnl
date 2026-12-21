@@ -57,6 +57,9 @@ inline int32_t call(const abi::Sqe& q) {
     pass(1);
     auto* at = reinterpret_cast<char*>(static_cast<uintptr_t>(q.addr));
     switch (static_cast<abi::OpCode>(q.opcode)) {
+    case abi::OpCode::kClock:
+        *reinterpret_cast<abi::ClockTime*>(at) = {now_us / 1000000, static_cast<uint32_t>(now_us % 1000000) * 1000, 0};
+        return 0;
     case abi::OpCode::kYield: pass(5); return 0;
     case abi::OpCode::kIrqClaim: return 0;
     case abi::OpCode::kDevMap: return q.op_flags == abi::kDevMapPciDmaOn ? (dma_on = true, 0) : abi::kErrInval;

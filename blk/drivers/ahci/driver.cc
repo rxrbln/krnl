@@ -93,9 +93,29 @@ bool ahci_stop_port(uintptr_t port, abi::IoRing& ring) {
 
 bool ahci_start_port(uintptr_t port, abi::IoRing& ring) {
     // BSY and DRQ must be clear before ST; after a reset the drive may still spin up.
-    if (!wait_done(ring, nullptr, 10000u, [&] {
-            return (a_r32(port + 0x18) & (1u << 15)) == 0 && (a_r32(port + 0x20) & 0x88u) == 0;
-        })) return false;
+    if (!wait_done(ring, nullptr, 500u, [&] { return !(a_r32(port + 0x18) & (1u << 15)); })) return false;
+
+    // Firmware may leave aggressive power management enabled. We cannot
+    // wake a link in Slumber, so keep the PHY active while using this port.
+    const uint32_t cmd = a_r32(port + 0x18);
+    if (cmd & (1u << 26)) {
+        a_w32(port + 0x18, cmd & ~((1u << 26) | (1u << 27))); // ALPE, ASP
+        a_w32(port + 0x2C, a_r32(port + 0x2C) | 0x300u); // inhibit Partial and Slumber
+    }
+
+    // On ICH7 the task file can retain BSY until a fresh status FIS arrives.
+    // Allow reception early in that case, keeping the command list stopped.
+    if (a_r32(port + 0x20) & 0x88u) {
+        a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 4));
+        if (!wait_done(ring, nullptr, 10000u, [&] { return !(a_r32(port + 0x20) & 0x88u); })) {
+            const uint32_t ssts = a_r32(port + 0x28);
+            usr::KlogLine(ring).s("ahci: port busy, SSTS ").x(ssts)
+                .s(" DET ").u(ssts & 15u).s(" IPM ").u((ssts >> 8) & 15u)
+                .s(", SCTL ").x(a_r32(port + 0x2C)).s(", SERR ").x(a_r32(port + 0x30))
+                .s(", CMD ").x(a_r32(port + 0x18)).s(", SIG ").x(a_r32(port + 0x24)).s(", TFD ").x(a_r32(port + 0x20));
+            return false;
+        }
+    }
     a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 4)); // FRE
     (void)wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & (1u << 14)) != 0; });
     a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 0)); // ST
