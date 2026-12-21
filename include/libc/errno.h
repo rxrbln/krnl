@@ -45,6 +45,7 @@ int* __errno_location(void) __attribute__((const)); // of the calling thread
 #define ERANGE       34
 #define EDEADLK      35
 #define ENAMETOOLONG 36
+#define ENOLCK       37
 #define ENOSYS       38
 #define ENOTEMPTY    39
 #define EOVERFLOW    75

@@ -7,6 +7,7 @@
 #include "libc/sys/wait.h"
 #include "libc/sys/uio.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/time.h"
 #include "libc/sys/socket.h"
 #include "libc/dirent.h"
 #include "libc/string.h"
@@ -645,6 +646,21 @@ bool krnl_libc::wait_ready(int fd, uint16_t events, uint16_t* now) {
     return waited;
 }
 
+int32_t krnl_libc::file_control(int fd, const char* path, abi::FileControl op, void* data, size_t bytes) {
+    if (bytes > 4096) return abi::kErrInval;
+    if (!t_page.ensure(4096)) return abi::kErrNoMem;
+    const bool output = op == abi::FileControl::kStat || op == abi::FileControl::kLstat || op == abi::FileControl::kReadlink;
+    if (bytes && !output) memcpy(t_page.data, data, bytes);
+    auto sq = usr::make_sqe(abi::OpCode::kFileControl, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(path),
+                            path ? static_cast<uint32_t>(strlen(path)) : 0, static_cast<uint32_t>(op), 11);
+    sq.aux[0] = t_page.id;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r < 0) return r;
+    if (op == abi::FileControl::kReadlink && static_cast<size_t>(r) < bytes) bytes = r;
+    if (bytes && (output || op == abi::FileControl::kGetLock)) memcpy(data, t_page.data, bytes);
+    return op == abi::FileControl::kReadlink ? static_cast<int32_t>(bytes) : r;
+}
+
 int32_t krnl_libc::file_status(int fd, uint32_t flags) {
     if (fd < 0) return abi::kErrBadFd;
     return usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kFileStatus, static_cast<uint32_t>(fd), 0, 0, flags, 2));
@@ -950,7 +966,60 @@ int ftruncate(int fd, off_t length) {
     return r < 0 ? static_cast<int>(io_result(r)) : 0;
 }
 
+int fchmod(int fd, mode_t mode) {
+    abi::FileAttributes a{};
+    a.mode = mode;
+    return io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChmod, &a, sizeof(a)));
+}
+
+int fchown(int fd, uid_t uid, gid_t gid) {
+    abi::FileAttributes a{};
+    a.uid = uid;
+    a.gid = gid;
+    return io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChown, &a, sizeof(a)));
+}
+
+ssize_t readlink(const char* path, char* buf, size_t size) {
+    if (!path || !buf || !size) { errno = EINVAL; return -1; }
+    return io_result(krnl_libc::file_control(-1, path, abi::FileControl::kReadlink, buf, size < 4096 ? size : 4096));
+}
+
+int utimes(const char* path, const struct timeval times[2]) {
+    if (!path) { errno = EINVAL; return -1; }
+    abi::FileAttributes a{};
+    if (times) {
+        for (int i = 0; i < 2; ++i) {
+            if (times[i].tv_usec < 0 || times[i].tv_usec >= 1000000) { errno = EINVAL; return -1; }
+            if (times[i].tv_sec < 0 || times[i].tv_sec > UINT32_MAX) { errno = EOVERFLOW; return -1; }
+        }
+        a.atime = times[0].tv_sec;
+        a.mtime = times[1].tv_sec;
+    } else a.atime = a.mtime = time(nullptr);
+    return io_result(krnl_libc::file_control(-1, path, abi::FileControl::kSetTimes, &a, sizeof(a)));
+}
+
 static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullptr) {
+    abi::FileAttributes a{};
+    const auto op = sqe.op_flags & abi::kStatNoFollow ? abi::FileControl::kLstat : abi::FileControl::kStat;
+    const int32_t dev = krnl_libc::file_control(sqe.handle, reinterpret_cast<const char*>(sqe.addr), op, &a, sizeof(a));
+    *st = {};
+    if (dev > 0) {
+        st->st_dev = dev;
+        st->st_ino = a.inode;
+        st->st_mode = a.mode;
+        st->st_size = a.size;
+        st->st_blocks = a.blocks;
+        st->st_blksize = a.block_size;
+        st->st_nlink = a.links;
+        st->st_uid = a.uid;
+        st->st_gid = a.gid;
+        st->st_atime = a.atime;
+        st->st_mtime = a.mtime;
+        st->st_ctime = a.ctime;
+        if (kind) *kind = S_ISDIR(a.mode) ? 2 : 1;
+        return 0;
+    }
+    if (dev != abi::kErrNotImpl) return io_result(dev == 0 ? abi::kErrIo : dev);
     abi::StatInfo ki{};
     abi::Sqe sq = sqe;
     sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
@@ -959,6 +1028,8 @@ static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullpt
         errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
         return -1;
     }
+    st->st_nlink = 1;
+    st->st_blksize = 4096;
     st->st_ino = ki.inode;
     st->st_mode = (ki.kind == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
     st->st_size = ki.size;
@@ -982,7 +1053,11 @@ int fstat(int fd, struct stat* st) {
     return 0;
 }
 
-int lstat(const char* path, struct stat* st) { return stat(path, st); }
+int lstat(const char* path, struct stat* st) {
+    if (!path || !st) { errno = EINVAL; return -1; }
+    return stat_of(usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                 static_cast<uint32_t>(strlen(path)), abi::kStatNoFollow, 11), st);
+}
 
 ssize_t pread(int fd, void* buf, size_t count, size_t offset) {
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
@@ -1980,7 +2055,10 @@ int chmod(const char* path, uint32_t mode) {
 
 static constexpr const char* kSyncCtl[] = {"/ext2/.ctl", "/fat/.ctl"}; // those that are there
 
-int fsync(int /*fd*/) {
+int fsync(int fd) {
+    const int32_t r = krnl_libc::file_control(fd, nullptr, abi::FileControl::kSync, nullptr, 0);
+    if (r != abi::kErrNotImpl) return io_result(r);
+    // Legacy filesystems have a mount-wide sync command only.
     bool ok = true;
     for (const char* ctl : kSyncCtl)
         if (write_ctl_cmd(ctl, "sync") != 0 && errno == EIO) ok = false;
@@ -2095,6 +2173,7 @@ unsigned int sleep(unsigned int seconds) {
 }
 
 void* mmap(void* /*addr*/, size_t length, int prot, int flags, int /*fd*/, off_t /*offset*/) {
+    if (!(flags & MAP_ANONYMOUS)) { errno = ENOTSUP; return MAP_FAILED; }
     if (length == 0) return MAP_FAILED;
     const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
     if (aligned < length || aligned > 0xFFFFFFFFu) { // the length of a request has 32 bits

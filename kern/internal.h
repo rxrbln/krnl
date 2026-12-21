@@ -496,6 +496,7 @@ struct ServiceEndpoint {
     bool open_notify; // exact-path server that tracks opens (kServeOpenNotify)
     bool streaming;   // kServeStreaming
     bool polls;       // kServePoll
+    bool file_control; // kServeFileControl
     bool files;       // kServeFiles
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
@@ -1230,7 +1231,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
 int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i);
 int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flags, const char* sub, size_t sub_len, uint32_t fid,
-                     bool* should_resched);
+                     bool* should_resched, uint32_t payload = 0);
 int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool* should_resched);
 int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched);

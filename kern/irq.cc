@@ -238,6 +238,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_irq_poll(t, sqe);
         case abi::OpCode::kIrqWait:
             return handle_irq_wait(t, sqe, should_resched);
+        case abi::OpCode::kDropLocks:
+            return abi::kErrInval;
+        case abi::OpCode::kFileControl:
+            return handle_prefix_meta_op(t, sqe, abi::OpCode::kFileControl, should_resched);
         case abi::OpCode::kStat:
             return handle_prefix_meta_op(t, sqe, abi::OpCode::kStat, should_resched);
         case abi::OpCode::kMkdir:

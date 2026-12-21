@@ -33,6 +33,7 @@ typedef struct {
 #define FD_CLR(fd, set)   ((set)->bits[(fd) / 32] &= ~(1u << ((fd) & 31)))
 #define FD_ISSET(fd, set) (((set)->bits[(fd) / 32] >> ((fd) & 31)) & 1u)
 
+int utimes(const char* path, const struct timeval times[2]);
 int gettimeofday(struct timeval* tv, struct timezone* tz);
 int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struct timeval* timeout);
 

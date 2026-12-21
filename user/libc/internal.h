@@ -96,6 +96,7 @@ bool wait_ready(int fd, uint16_t events, uint16_t* now = nullptr);
 // With kSqeFlagNonBlock it does not wait, with `wait_here` it waits instead of the server, unless the file is non-blocking.
 int32_t file_call(abi::Sqe sq, bool wait_here = false);
 int dup_from(int fd, int lowest, bool close_on_exec = false); // F_DUPFD
+int32_t file_control(int fd, const char* path, abi::FileControl op, void* data, size_t bytes);
 int32_t file_status(int fd, uint32_t flags); // kFileStatus
 
 } // namespace krnl_libc

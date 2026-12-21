@@ -533,6 +533,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.streaming = (sqe.op_flags & abi::kServeStreaming) != 0;
     svc.open_notify = notify;
     svc.polls = (sqe.op_flags & abi::kServePoll) != 0;
+    svc.file_control = (sqe.op_flags & abi::kServeFileControl) != 0;
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
     svc.fs_space = (sqe.op_flags & abi::kServeFsSpace) != 0;
     svc.read_only = (sqe.op_flags & abi::kServeReadOnly) != 0;
@@ -582,6 +583,8 @@ void notify_service_close(Task& t, size_t fd_idx) {
     if (!server) return;
     const ServiceEndpoint& svc = *server;
     if (svc.is_prefix || svc.open_notify) { // the fid belongs to one open, also across tasks
+        if (!last && svc.file_control && fd.server_fid)
+            (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kDropLocks, t.pid, fd.server_fid, 0, t.uid, t.gid});
         if (!last || fd.server_fid == 0) return;
     } else {
         for (size_t fi = 0; fi < t.fds.size(); ++fi) {
@@ -589,7 +592,7 @@ void notify_service_close(Task& t, size_t fd_idx) {
             if (fi != fd_idx && service_of(e) == server && e.server_fid == fd.server_fid) return;
         }
     }
-    (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kClose, t.id, fd.server_fid, 0, t.uid, t.gid});
+    (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kClose, svc.file_control ? t.pid : t.id, fd.server_fid, 0, t.uid, t.gid});
 }
 
 // Closes what a descriptor names; tasks that poll it look again.

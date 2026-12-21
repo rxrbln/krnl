@@ -136,6 +136,8 @@ enum class OpCode : uint8_t {
     kKexec = 67,       // init with kCapSuper, op_flags = KexecOp. Staging copies the entire image from addr/len.
     kCap        = 68,  // Kernel-enforced capability descriptors (op_flags = CapOp: kCapMint, kCapInspect)
     kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
+    kFileControl = 70, // FileControl in op_flags, path or fd as for kStat, aux[0] = 4 KiB data SHM
+    kDropLocks   = 71, // kernel to filesystem only: client closed a descriptor but the fid remains open
 };
 
 enum CapOp : uint32_t {
@@ -177,6 +179,7 @@ enum ServeFlags : uint32_t {
                       // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
                       // one; requests may have kIpcFlagNonBlock
     kServeFsSpace = 128u, // serves a binary FsSpace record at /.fsinfo relative to the mount, aux[0] = FsType
+    kServeFileControl = 512u, // accepts kFileControl and releases process locks on kClose and kDropLocks
     kServeReadOnly = 256u, // the mounted filesystem is read-only
     kServeFiles = 64u, // a file system: its files have a size and a position. kStat with a fid asks for the open file,
                        // writes with kIpcFlagAppend go to its end
@@ -357,6 +360,22 @@ inline constexpr uint64_t kReplyPassFd = 3u;
 // kStat keeps kind and low 28 size bits in status. aux[1] supplies the remaining four size bits.
 inline constexpr uint64_t kReplyStat = 4u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
+
+// The payload SHM id travels in the high half of IpcMsg::file_offset, leaving
+// shm_id available for long paths. The low half carries the operation.
+// Stat and Lstat return the mount id and fill FileAttributes. Readlink returns
+// the byte count and raw target. GetLock and SetLock exchange FileLock.
+enum class FileControl : uint32_t {
+    kStat, kLstat, kReadlink, kSetTimes, kChmod, kChown, kSync, kGetLock, kSetLock
+};
+struct FileAttributes {
+    uint32_t inode, mode, size, blocks, block_size, links, uid, gid;
+    uint32_t atime, mtime, ctime;
+};
+struct FileLock {
+    uint64_t first, last; // inclusive offsets, INT64_MAX for the rest of the file
+    uint32_t type, pid;   // 0 read, 1 write, 2 unlock. pid is output only
+};
 
 struct StatInfo {
     uint32_t inode;

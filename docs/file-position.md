@@ -45,3 +45,26 @@ into the orphan list of the super block, so that the next mount releases it if t
 stopped before. On `/fat` its clusters stay allocated in that case. If a process ends while a server still opens a file
 for it, the kernel closes that file when the answer comes. `filetest --hold FILE...` deletes files it has open and
 waits, to test this.
+
+## File attributes and byte-range locks
+
+On ext2, libc uses `kFileControl` for inode attributes, `readlink`, `utimes`,
+`fchmod`, `fchown`, `fsync` and record locks. The server advertises
+`kServeFileControl`. Paths use the usual mount and namespace lookup. Descriptor
+requests use the open fid, even after a rename. The kernel supplies the device
+number for `stat` and `fstat` from the mount. The server supplies the inode
+number and other attributes. Timestamps have one-second resolution.
+An `fsync` flushes the volume of that fid, including the drive cache.
+
+The server serializes `F_GETLK` and `F_SETLK` on each inode. Locks are advisory,
+belong to the process and may extend beyond EOF. A zero length covers the rest
+of the file, including future growth. Closing any descriptor for the inode
+drops the process's locks. The kernel sends `kDropLocks` when another descriptor
+still holds the fid, and `kClose` on the final close. A fork shares descriptors
+and leaves the locks with the parent. For `F_SETLKW`, libc retries conflicts
+after a short sleep. It does not detect deadlocks.
+
+SQLite's standard `unix` VFS can use regular database files on ext2 with the
+default rollback journal. Keep memory mapping disabled and use a rollback
+journal mode such as `DELETE`. WAL needs shared file mappings. libc rejects
+file-backed `mmap` requests with `ENOTSUP`.

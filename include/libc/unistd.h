@@ -60,6 +60,8 @@ int     isatty(int fd);
 int     access(const char* path, int mode);
 int     chdir(const char* path);
 char*   getcwd(char* buf, size_t size);
+int     fchown(int fd, uid_t uid, gid_t gid);
+ssize_t readlink(const char* path, char* buf, size_t size);
 int     unlink(const char* path);
 int     rmdir(const char* path);
 int     rename(const char* oldpath, const char* newpath);

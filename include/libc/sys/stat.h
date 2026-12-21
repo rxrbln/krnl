@@ -47,6 +47,7 @@ typedef int64_t time_t;
 
 struct stat {
     uint32_t        st_ino;
+    uint32_t        st_dev, st_nlink, st_uid, st_gid, st_blksize;
     uint32_t        st_mode;
     uint32_t        st_size;
     uint32_t        st_blocks;
@@ -59,6 +60,7 @@ struct stat {
 #define st_mtime st_mtim.tv_sec
 #define st_ctime st_ctim.tv_sec
 
+int fchmod(int fd, mode_t mode);
 int stat(const char* path, struct stat* st);
 int fstat(int fd, struct stat* st);
 int lstat(const char* path, struct stat* st);

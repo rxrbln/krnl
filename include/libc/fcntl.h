@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "sys/types.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -36,6 +37,17 @@ typedef intptr_t ssize_t;
 #define F_GETFL     3
 #define F_SETFL     4
 #define F_DUPFD_CLOEXEC 5
+#define F_GETLK 6
+#define F_SETLK 7
+#define F_SETLKW 8
+#define F_RDLCK 0
+#define F_WRLCK 1
+#define F_UNLCK 2
+struct flock {
+    short l_type, l_whence;
+    off_t l_start, l_len;
+    pid_t l_pid;
+};
 #define FD_CLOEXEC  1
 
 int     open(const char* path, int flags, ...);

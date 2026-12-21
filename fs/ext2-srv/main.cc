@@ -1658,6 +1658,7 @@ struct Ext2Fs {
 
 struct OpenFid {
     bool used;
+    bool readable;
     bool writable;
     uint32_t ino;
     uint32_t next_off; // end of the last read, to detect sequential reads
@@ -1668,6 +1669,130 @@ constexpr uint32_t kCtlFid = 0x7FFFFFFFu; // above all open files
 constexpr uint32_t kStatFsFid = 0x7FFFFFFEu;
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
+
+// The server serializes all requests for a volume. Locks belong to processes,
+// not fids. Replacing part of a lock preserves both outside fragments.
+struct RecordLock {
+    uint32_t inode, owner, type;
+    uint64_t first, last;
+};
+using Locks = usr::Vec<RecordLock>;
+
+void drop_locks(Locks& locks, uint32_t ino, uint32_t pid) {
+    for (size_t i = locks.size(); i--;) {
+        if (locks[i].inode == ino && locks[i].owner == pid) {
+            locks[i] = locks[locks.size() - 1];
+            locks.pop();
+        }
+    }
+}
+
+int32_t record_lock(Locks& locks, uint32_t ino, uint32_t pid, abi::FileLock& q, bool query) {
+    if (q.first > q.last || q.last > INT64_MAX || q.type > 2 || (query && q.type == 2)) return abi::kErrInval;
+    for (size_t i = 0; i < locks.size(); ++i) {
+        const auto& l = locks[i];
+        if (l.inode != ino || l.owner == pid || q.last < l.first || q.first > l.last) continue;
+        if (q.type == 2 || (!q.type && !l.type)) continue;
+        if (!query) return abi::kErrWouldBlock;
+        q = {l.first, l.last, l.type, l.owner};
+        return 0;
+    }
+    if (query) {
+        q.type = 2;
+        return 0;
+    }
+    // At most one old range splits. Reserve before changing anything.
+    if (!locks.reserve(locks.size() + 2)) return abi::kErrNoMem;
+    for (size_t i = locks.size(); i--;) {
+        auto& l = locks[i];
+        if (l.inode != ino || l.owner != pid || q.last < l.first || q.first > l.last) continue;
+        if (l.first < q.first) {
+            if (l.last > q.last) locks.push({ino, pid, l.type, q.last + 1, l.last});
+            l.last = q.first - 1;
+        } else if (l.last > q.last) {
+            l.first = q.last + 1;
+        } else {
+            l = locks[locks.size() - 1];
+            locks.pop();
+        }
+    }
+    if (q.type == 2) return 0;
+    // Adjacent ranges of the same type form one lock, including after a downgrade.
+    for (size_t i = locks.size(); i--;) {
+        const auto& l = locks[i];
+        if (l.inode != ino || l.owner != pid || l.type != q.type) continue;
+        if (l.last + 1 == q.first) q.first = l.first;
+        else if (q.last + 1 == l.first) q.last = l.last;
+        else continue;
+        locks[i] = locks[locks.size() - 1];
+        locks.pop();
+    }
+    locks.push({ino, pid, q.type, q.first, q.last});
+    return 0;
+}
+
+int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    using Op = abi::FileControl;
+    const auto op = static_cast<Op>(static_cast<uint32_t>(msg.file_offset));
+    const uint32_t id = static_cast<uint32_t>(msg.file_offset >> 32);
+    char* page = usr::map_client_shm<kExt2ClientWindow>(ring, id, 0, 4096);
+    if (!page) return abi::kErrInval;
+    uint32_t ino;
+    if (msg.fid) {
+        if (msg.fid == kCtlFid || msg.fid == kStatFsFid || msg.fid == usr::kFsSpaceFid) return abi::kErrNotImpl;
+        if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
+        ino = g_fids[msg.fid - 1].ino;
+    } else {
+        if (op != Op::kStat && op != Op::kLstat && op != Op::kReadlink && op != Op::kSetTimes) return abi::kErrInval;
+        usr::IpcPathView path(ring, msg);
+        if (!path.ok()) return abi::kErrInval;
+        ino = fs.resolve_path(path.data(), path.len(), op != Op::kLstat && op != Op::kReadlink);
+        if (!ino) return abi::kErrNoEnt;
+    }
+    if (op == Op::kSync) return fs.fsync_all() ? 0 : abi::kErrIo;
+    if (op == Op::kGetLock || op == Op::kSetLock) {
+        abi::FileLock q;
+        __builtin_memcpy(&q, page, sizeof(q));
+        const auto& file = g_fids[msg.fid - 1];
+        if (op == Op::kSetLock && ((!q.type && !file.readable) || (q.type == 1 && !file.writable)))
+            return abi::kErrBadFd;
+        const int32_t rc = record_lock(locks, ino, msg.client_id, q, op == Op::kGetLock);
+        if (!rc && op == Op::kGetLock) __builtin_memcpy(page, &q, sizeof(q));
+        return rc;
+    }
+    uint8_t raw[128];
+    if (!fs.read_inode(ino, raw)) return abi::kErrIo;
+    const uint16_t mode = rd_le16(raw + ext2::kInoMode);
+    const uint16_t uid = rd_le16(raw + ext2::kInoUid), gid = rd_le16(raw + ext2::kInoGid);
+    if (op == Op::kReadlink) return fs.read_link(raw, page, 4096);
+    if (op == Op::kStat || op == Op::kLstat) {
+        const abi::FileAttributes a{ino, mode, rd_le32(raw + ext2::kInoSize), rd_le32(raw + ext2::kInoBlocks),
+            fs.block_size, rd_le16(raw + ext2::kInoLinksCount), uid, gid,
+            rd_le32(raw + ext2::kInoAtime), rd_le32(raw + ext2::kInoMtime), rd_le32(raw + ext2::kInoCtime)};
+        __builtin_memcpy(page, &a, sizeof(a));
+        return 0;
+    }
+    if (msg.client_uid && msg.client_uid != uid) return abi::kErrPerm;
+    abi::FileAttributes a;
+    __builtin_memcpy(&a, page, sizeof(a));
+    if (op == Op::kChmod) {
+        wr_le16(raw + ext2::kInoMode, (mode & ext2::kSIfmt) | (a.mode & 0777u));
+    } else if (op == Op::kChown) {
+        if (a.uid == UINT32_MAX) a.uid = uid;
+        if (a.gid == UINT32_MAX) a.gid = gid;
+        if (a.uid > UINT16_MAX || a.gid > UINT16_MAX) return abi::kErrInval;
+        if (msg.client_uid && (a.uid != uid || (a.gid != gid && a.gid != msg.client_gid))) return abi::kErrPerm;
+        wr_le16(raw + ext2::kInoUid, a.uid);
+        wr_le16(raw + ext2::kInoGid, a.gid);
+        wr_le16(raw + ext2::kInoMode, mode & ~06000u);
+    } else if (op == Op::kSetTimes) {
+        wr_le32(raw + ext2::kInoAtime, a.atime);
+        wr_le32(raw + ext2::kInoMtime, a.mtime);
+    } else return abi::kErrInval;
+    if (!fs.begin_write()) return abi::kErrPerm;
+    wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
+    return fs.write_inode(ino, raw) ? 0 : abi::kErrIo;
+}
 
 bool is_open(uint32_t ino, bool deleted) {
     bool found = false;
@@ -1729,10 +1854,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
+        abi::kServeFileControl | abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
     serve.aux[0] = static_cast<uint32_t>(abi::FsType::kExt2);
     const int32_t ep_root = usr::ring_call(ring, serve);
 
+    Locks locks;
     abi::IpcMsg msg;
     for (bool ending = false;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
@@ -1843,6 +1969,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = abi::kErrNoMem;
                         } else {
                             g_fids[slot].used = true;
+                            g_fids[slot].readable = (msg.file_offset & abi::kOpenRead) != 0;
                             g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0;
                             g_fids[slot].ino = ino;
                             g_fids[slot].next_off = 0;
@@ -2244,9 +2371,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
                 }
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
+            reply_status = file_control(fs, locks, ring, msg);
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kClose) || op == static_cast<uint32_t>(abi::OpCode::kDropLocks)) {
             const uint32_t fid = msg.fid;
-            close_file(fs, fid);
+            if (g_fids.open(fid)) drop_locks(locks, g_fids[fid - 1].ino, msg.client_id);
+            if (op == static_cast<uint32_t>(abi::OpCode::kClose)) close_file(fs, fid);
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             usr::IpcPathView pv(ring, msg);

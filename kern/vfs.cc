@@ -729,8 +729,12 @@ int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i) {
 
 // Asks a server about a path below it, or about its open file fid; the call waits for the reply.
 int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flags, const char* sub, size_t sub_len, uint32_t fid,
-                     bool* should_resched) {
+                     bool* should_resched, uint32_t payload) {
     ServiceEndpoint& svc = g_services[svc_idx];
+    if (op == abi::OpCode::kFileControl) {
+        if (!svc.file_control || svc.remote_cpu) return abi::kErrNotImpl;
+        if (!validate_shm_range(payload, 0, 4096)) return abi::kErrInval;
+    }
     if (!svc.room()) return wait_service_space(t, svc_idx, op, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
@@ -739,6 +743,11 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
     msg.file_offset = op_flags;
+    if (op == abi::OpCode::kFileControl) {
+        shm_grant(svc.owner_task_idx, payload);
+        msg.file_offset |= static_cast<uint64_t>(payload) << 32;
+        t->pending_ipc_svc = svc_idx;
+    }
     msg.op = static_cast<uint32_t>(op);
     msg.fid = fid;
     if (fid == 0 && !fill_ipc_path(t, svc, msg, sub, sub_len)) {
@@ -774,11 +783,21 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         const int32_t st = t->pending_ipc_status;
+        if (op == abi::OpCode::kFileControl && st == 0 &&
+            sqe.op_flags <= static_cast<uint32_t>(abi::FileControl::kLstat))
+            return static_cast<int32_t>(t->pending_ipc_svc + 1); // device identity within this boot
         if (op == abi::OpCode::kStat && st >= 0) {
             const uint32_t u = static_cast<uint32_t>(st), size = (u & 0x0FFFFFFFu) | t->pending_stat_high;
             return put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
         }
         return st;
+    }
+    if (op == abi::OpCode::kFileControl && sqe.addr == 0) {
+        if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
+        const FdEntry& fd = process_of(t).fds[sqe.handle];
+        if (!service_of(fd) || !fd.server_fid) return abi::kErrNotImpl;
+        return send_meta_op(t, fd.service_idx, op, sqe.op_flags, nullptr, 0, fd.server_fid, should_resched,
+                            static_cast<uint32_t>(sqe.aux[0]));
     }
     if (op == abi::OpCode::kStat && sqe.addr == 0) return stat_open_file(t, sqe, should_resched);
     kern::String raw_path;
@@ -807,6 +826,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         const auto out = static_cast<hal::VirtAddr>(sqe.aux[0]);
         return copy_to_user(out, mount.data(), mount.size() + 1) ? abi::kErrOk : abi::kErrPerm;
     }
+    if (best_svc < 0 && op == abi::OpCode::kFileControl) return abi::kErrNotImpl;
     if (best_svc < 0)
         return op == abi::OpCode::kStat ? builtin_path(t, sqe, path, plen, true) : abi::kErrNoEnt;
     const ServiceEndpoint& svc = g_services[best_svc];
@@ -814,7 +834,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     const bool is_root = (plen == best_len);
     if (op == abi::OpCode::kStat && is_root && !svc.files) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     return send_meta_op(t, static_cast<uint32_t>(best_svc), op, sqe.op_flags, is_root ? "." : path + best_len + 1,
-                        is_root ? 1u : plen - best_len - 1, 0, should_resched);
+                        is_root ? 1u : plen - best_len - 1, 0, should_resched, static_cast<uint32_t>(sqe.aux[0]));
 }
 
 int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {

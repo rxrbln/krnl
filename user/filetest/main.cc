@@ -18,6 +18,7 @@
 #include "libc/sys/select.h"
 #include "libc/sys/uio.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/time.h"
 #include "libc/sys/wait.h"
 #include "libc/termios.h"
 #include "libc/unistd.h"
@@ -109,6 +110,59 @@ void sockets(int n) {
 constexpr size_t kLarge = 10000;
 
 bool fails(ssize_t r, int error) { return r == -1 && errno == error; }
+
+void metadata_and_locks() {
+    constexpr char path[] = "/ext2/tmp/record.lock", link[] = "/ext2/tmp/record.link";
+    const int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    check(fd >= 0, "create lock file", fd);
+    if (fd < 0) return;
+    const timeval times[] = {{123456, 0}, {234567, 0}};
+    struct stat a{}, b{};
+    check(fchmod(fd, 0600) == 0 && fchown(fd, getuid(), getgid()) == 0 && utimes(path, times) == 0 &&
+          stat(path, &a) == 0 && fstat(fd, &b) == 0 && a.st_dev && a.st_dev == b.st_dev && a.st_ino &&
+          a.st_ino == b.st_ino && a.st_nlink == 1 && a.st_blksize && (a.st_mode & 0777) == 0600 &&
+          b.st_atime == 123456 && b.st_mtime == 234567, "file attributes", fd);
+    char target[8] = {};
+    unlink(link);
+    check(symlink("record.lock", link) == 0 && lstat(link, &b) == 0 && S_ISLNK(b.st_mode) &&
+          stat(link, &b) == 0 && b.st_ino == a.st_ino && readlink(link, target, 6) == 6 &&
+          memcmp(target, "record", 6) == 0 && fails(readlink(path, target, sizeof(target)), EINVAL), "readlink", fd);
+    unlink(link);
+
+    // SQLite's locking bytes are beyond EOF. Split an exclusive range,
+    // then check the hole and both fragments from another process.
+    constexpr off_t start = 0x40000000;
+    struct flock range{F_WRLCK, SEEK_SET, start, 512, 0};
+    check(fcntl(fd, F_SETLK, &range) == 0, "write lock", fd);
+    range = {F_UNLCK, SEEK_SET, start + 1, 1, 0};
+    check(fcntl(fd, F_SETLK, &range) == 0, "split lock", fd);
+    const pid_t owner = getpid();
+    const pid_t child = fork();
+    if (child == 0) {
+        const int other = open(path, O_RDWR);
+        struct flock q{F_RDLCK, SEEK_SET, start, 1, 0};
+        if (fcntl(other, F_GETLK, &q) || q.l_type != F_WRLCK || q.l_pid != owner || q.l_len != 1) _exit(1);
+        q = {F_WRLCK, SEEK_SET, start + 1, 1, 0};
+        if (fcntl(other, F_SETLK, &q)) _exit(2);
+        q.l_start++;
+        if (!fails(fcntl(other, F_SETLK, &q), EAGAIN)) _exit(3);
+        _exit(0);
+    }
+    int status = -1;
+    check(child > 0 && waitpid(child, &status, 0) == child && !status, "conflicting lock", status);
+    const int copy = dup(fd);
+    check(copy >= 0 && close(copy) == 0, "close duplicate", copy);
+    const pid_t next = fork();
+    if (next == 0) {
+        struct flock q{F_WRLCK, SEEK_SET, 0, 0, 0};
+        _exit(fcntl(fd, F_SETLK, &q) != 0);
+    }
+    check(next > 0 && waitpid(next, &status, 0) == next && !status, "release on close", status);
+    range = {F_WRLCK, SEEK_SET, 0, 0, 0};
+    check(fcntl(fd, F_SETLK, &range) == 0 && fsync(fd) == 0, "release on exit", fd);
+    check(unlink(path) == 0 && fstat(fd, &a) == 0 && !a.st_nlink, "unlinked inode", fd);
+    close(fd);
+}
 
 void large() {
     static char out[kLarge], in[kLarge + 1];
@@ -985,6 +1039,7 @@ extern "C" int main(int argc, char** argv) {
     const int nf = argc > 1 ? atoi(argv[1]) : 400, np = argc > 2 ? atoi(argv[2]) : 150;
     const int fd = open(kFile, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     check(fd >= 0 && write(fd, kText, 16) == 16 && close(fd) == 0, "create", fd);
+    metadata_and_locks();
     files(nf);
     pipes(np);
     sockets(4);

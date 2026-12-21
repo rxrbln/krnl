@@ -371,6 +371,52 @@ static int terminal_error(int32_t status) {
     return -1;
 }
 
+static int record_lock(int fd, int cmd, struct flock* lock) {
+    if (!lock) { errno = EFAULT; return -1; }
+    if (lock->l_type < F_RDLCK || lock->l_type > F_UNLCK) { errno = EINVAL; return -1; }
+    off_t base = 0;
+    if (lock->l_whence == SEEK_CUR) {
+        base = lseek(fd, 0, SEEK_CUR);
+        if (base < 0) return -1;
+    } else if (lock->l_whence == SEEK_END) {
+        struct stat st;
+        if (fstat(fd, &st)) return -1;
+        base = st.st_size;
+    } else if (lock->l_whence != SEEK_SET) { errno = EINVAL; return -1; }
+    off_t first, last = INT64_MAX;
+    const off_t len = lock->l_len;
+    if (__builtin_add_overflow(base, lock->l_start, &first)) { errno = EOVERFLOW; return -1; }
+    if (first < 0) { errno = EINVAL; return -1; }
+    if (len < 0) {
+        last = first - 1;
+        first += len;
+        if (first < 0) { errno = EINVAL; return -1; }
+    } else if (len && __builtin_add_overflow(first, len - 1, &last)) { errno = EOVERFLOW; return -1; }
+    abi::FileLock q{static_cast<uint64_t>(first), static_cast<uint64_t>(last), static_cast<uint32_t>(lock->l_type), 0};
+    const auto op = cmd == F_GETLK ? abi::FileControl::kGetLock : abi::FileControl::kSetLock;
+    for (;;) {
+        const int32_t r = krnl_libc::file_control(fd, nullptr, op, &q, sizeof(q));
+        if (r == 0) break;
+        if (r == abi::kErrWouldBlock && cmd == F_SETLKW) {
+            if (usleep(10000)) return -1;
+            continue;
+        }
+        errno = r == abi::kErrWouldBlock ? EAGAIN : r == abi::kErrNoMem ? ENOLCK :
+                r == abi::kErrBadFd ? EBADF : r == abi::kErrIntr ? EINTR : r == abi::kErrNotImpl ? ENOTSUP : EINVAL;
+        return -1;
+    }
+    if (cmd == F_GETLK) {
+        lock->l_type = q.type;
+        if (q.type != F_UNLCK) {
+            lock->l_whence = SEEK_SET;
+            lock->l_start = q.first;
+            lock->l_len = q.last == INT64_MAX ? 0 : q.last - q.first + 1;
+            lock->l_pid = q.pid;
+        }
+    }
+    return 0;
+}
+
 int fcntl(int fd, int cmd, ...) {
     static_assert(O_RDWR == (abi::kOpenRead | abi::kOpenWrite) && O_APPEND == abi::kOpenAppend);
     const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
@@ -380,6 +426,11 @@ int fcntl(int fd, int cmd, ...) {
     }
     va_list ap;
     va_start(ap, cmd);
+    if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) {
+        auto* lock = va_arg(ap, struct flock*);
+        va_end(ap);
+        return record_lock(fd, cmd, lock);
+    }
     const int arg = cmd == F_SETFL || cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_SETFD ? va_arg(ap, int) : 0;
     va_end(ap);
     const int access = krnl_libc::is_sock(fd) ? O_RDWR : status & (O_RDWR | O_APPEND);
