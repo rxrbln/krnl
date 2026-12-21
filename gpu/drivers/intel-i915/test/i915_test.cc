@@ -213,13 +213,13 @@ void test_pineview_accel() {
           !pineview_copy_area(&fb, dst, {fb.vram_bytes, 64, 0, 0}, 1, 2, 4), "reject unsafe area copies");
 #if defined(__x86_64__)
     {
-        uint32_t gtt[pnv::limit]{};
+        uint32_t gtt[pnv::extended]{};
         pci.vendor = 0x8086, pci.device = 0xa011, pci.slot = 2;
         auto& a = pci.bar[2];
         a.size = a.map_size = pnv::limit * pnv::page;
         a.va = reinterpret_cast<uintptr_t>(fb.pixels);
         a.flags = abi::kPciBarMapped;
-        bar.size = bar.map_size = sizeof(gtt);
+        bar.size = bar.map_size = pnv::limit * 4;
         bar.va = d.gtt_va = reinterpret_cast<uintptr_t>(gtt);
         g_emu.reg[kRegPgetblCtl] = 1;
         constexpr uint32_t bsm = 0x7f800000, start = pnv::first;
@@ -232,6 +232,15 @@ void test_pineview_accel() {
         --bar.map_size;
         check(!pnv::space(d, pci, bsm), "short PTE BAR for expansion");
         ++bar.map_size;
+        check(!pnv::space(d, pci, bsm, pnv::extended), "extended mapping requires both larger BARs");
+        bar.size = bar.map_size = sizeof(gtt);
+        a.size = a.map_size = pnv::extended * pnv::page;
+        d.gtt_max_entries = pnv::extended;
+        check(pnv::space(d, pci, bsm, pnv::extended) == 14336, "extended aperture capacity");
+        check(!pnv::space(d, pci, bsm, pnv::extended + 1), "refuse unapproved extent");
+        --a.map_size;
+        check(!pnv::space(d, pci, bsm, pnv::extended) && pnv::space(d, pci, bsm) == 6144, "fall back to bounded aperture");
+        ++a.map_size;
         uint32_t before[] = {~0u, 0, 0x40080000};
         for (unsigned i = 0; i < 3; ++i) gtt[start + i] = before[i];
         uint64_t pa[] = {0x400000, 0x100000, pnv::top};

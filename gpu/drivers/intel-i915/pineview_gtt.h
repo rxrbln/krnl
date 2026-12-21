@@ -26,34 +26,35 @@ template<size_t N> static bool pineview_requested(abi::IoRing& ring, const char 
 }
 
 namespace pnv {
-constexpr uint32_t page = 4096, first = 2048, limit = 8192;
+constexpr uint32_t page = 4096, first = 2048, limit = 8192, extended = 16384;
 constexpr uint64_t top = 1ull << 32;
 
 // As in Linux intel-gtt.c (intel_fake_agp_insert_entries), the driver
 // owns entries beyond stolen memory once it owns the display and ring.
 // The firmware has left arbitrary bits here. Never use them as addresses.
 // Require the exact tested 8 MiB layout, including both reserved pages.
-static uint32_t space(const I915Dev& d, const abi::PciDevInfo& pci, uint32_t bsm) {
+static uint32_t space(const I915Dev& d, const abi::PciDevInfo& pci, uint32_t bsm, uint32_t end = limit) {
+    if (end != limit && end != extended) return 0;
     if (pci.vendor != 0x8086 || pci.device != 0xa011 || pci.bus || pci.slot != 2 || pci.func ||
-        !d.gtt_va || d.gtt_valid_pages != first - 2 || d.gtt_max_entries < limit ||
+        !d.gtt_va || d.gtt_valid_pages != first - 2 || d.gtt_max_entries < end ||
         !abi::pci_bar_is_mem(pci, 2) || !abi::pci_bar_is_mem(pci, 3) ||
         !d.base.pixels || abi::pci_bar_va(pci, 2) != reinterpret_cast<uintptr_t>(d.base.pixels) ||
         abi::pci_bar_va(pci, 3) != d.gtt_va) return 0;
     const auto& a = pci.bar[2];
     const auto& t = pci.bar[3];
-    if (a.size < limit * page || a.map_size < limit * page ||
-        t.size < limit * 4 || t.map_size < limit * 4 || (t.flags & abi::kPciBarWc)) return 0;
+    if (a.size < end * page || a.map_size < end * page ||
+        t.size < end * 4 || t.map_size < end * 4 || (t.flags & abi::kPciBarWc)) return 0;
     if (bsm != 0x7f800000 || r32(d.mmio, kRegPgetblCtl) != 1 ||
         mmio_r32(d.gtt_va, 0) != (bsm | kGttPteValid) ||
         mmio_r32(d.gtt_va, (first - 2) * 4) != 0x7fffe001 ||
         mmio_r32(d.gtt_va, (first - 1) * 4)) return 0;
-    return limit - first;
+    return end - first;
 }
 
 // Read each posted write back through the separate PTE BAR. Pineview uses
 // i965 PTE encoding (Linux intel-gtt.c), here restricted to low 32-bit DMA.
 static bool install(I915Dev& d, const uint64_t* pa, uint32_t n, const uint32_t* before) {
-    if (!n || n > limit - first || first + n > d.gtt_max_entries) return false;
+    if (!n || n > extended - first || first + n > d.gtt_max_entries) return false;
     for (uint32_t i = 0; i < n; ++i)
         if (mmio_r32(d.gtt_va, (first + i) * 4) != before[i] || !pa[i] || pa[i] >= top || (pa[i] & (page - 1))) return false;
     for (uint32_t i = 0; i < n; ++i) {
@@ -97,11 +98,12 @@ static bool verify(I915Dev& d, uint32_t n) {
     return ok;
 }
 
-static const char* expand(I915Dev& d, const abi::PciDevInfo& pci) {
+static const char* expand(I915Dev& d, const abi::PciDevInfo& pci, bool large) {
     uint32_t bsm = 0;
     const auto bdf = abi::pci_encode_bdf(0, 2, 0);
     if (!usr::pci_cfg_read32(*d.ring, bdf, 0x5c, &bsm)) return "BSM unavailable";
-    const uint32_t n = space(d, pci, bsm);
+    uint32_t n = large ? space(d, pci, bsm, extended) : 0;
+    if (!n) n = space(d, pci, bsm);
     if (!n || !d.ring_ready || !d.base.hw_3d_accel) return "preflight refused";
     const Pipe other = d.display_plane == Pipe::kA ? Pipe::kB : Pipe::kA;
     if ((r32(d.mmio, dsp_cntr_reg(other)) & kDspPlaneEnable) ||

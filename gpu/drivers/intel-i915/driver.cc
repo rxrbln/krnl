@@ -563,7 +563,15 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         pineview_accel(&d, fp);
 #if defined(__x86_64__)
         if (pineview_requested(ring, "pnv_gtt")) {
-            const char* result = pnv::expand(d, pinfo);
+            const bool large = pineview_requested(ring, "pnv_gtt64");
+            if (large) {
+                const auto& a = pinfo.bar[2];
+                const auto& t = pinfo.bar[3];
+                if (a.map_size >= pnv::extended * pnv::page && a.size >= pnv::extended * pnv::page &&
+                    t.map_size >= pnv::extended * 4u && t.size >= pnv::extended * 4u)
+                    d.gtt_max_entries = pnv::extended;
+            }
+            const char* result = pnv::expand(d, pinfo, large);
             const size_t start = d.base.vram_heap_start ? d.base.vram_heap_start : d.base.fb_bytes;
             usr::KlogLine(ring).s("[i915] pnv_gtt ").s(result).s(" heap KiB ").u((d.base.vram_bytes - start + (d.base.vram_low_end ? d.base.vram_low_end - d.base.fb_bytes : 0)) / 1024u);
         }
