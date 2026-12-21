@@ -1,4 +1,5 @@
 // Atheros AR8131 (L1C) and AR8132 (L2C) PCIe Ethernet
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/klog.h"
