@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "pnv_profile.h"
 #include "abi/drm.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
@@ -238,6 +239,12 @@ struct I915Dev {
     uint32_t     ring_bytes = kRingBytes;
     uint32_t     last_head = ~0u;
     uint32_t     ring_tail = 0; // Byte offset into the command ring (always 4-byte aligned, 8-byte on commit)
+    uint32_t     published_tail = 0;
+    static constexpr uint32_t kVertexSlabs = 16, kVertexBytes = 64u << 10;
+    uint32_t vertex_base = 0, vertex_slot = 0, vertex_used = 0;
+    uint64_t vertex_fence[kVertexSlabs]{};
+    bool vertex_probe = false, vertex_indexed = false;
+    uint32_t vertex_probe_draws = 0;
     uint64_t     fence_seq = 0; // HWS receives only the low word
     bool         fence_at_tail = false;
     bool         pnv_batch = false;
@@ -553,6 +560,12 @@ inline PsSrc ps_src_zero() {
     return PsSrc{kPsRegR, 0u, kPsSwizZero, kPsSwizZero, kPsSwizZero, kPsSwizZero};
 }
 
+} // namespace fb::i915
+
+#include "pineview_vertex.h"
+
+namespace fb::i915 {
+
 // Triangles of verts vertices. vertex(i, put) puts the dwords of one.
 template <typename F>
 bool i915_pipe_tris(I915Dev* d, const Commands& c, uint32_t vtx_dwords, uint32_t verts, F&& vertex) {
@@ -563,6 +576,14 @@ bool i915_pipe_tris(I915Dev* d, const Commands& c, uint32_t vtx_dwords, uint32_t
     const uint32_t most = limit / vtx_dwords / 3u * 3u;
     for (uint32_t done = 0; done < verts;) {
         const uint32_t n = verts - done < most ? verts - done : most;
+        if (d->vertex_base && (pnvtime::options & 1024u)) {
+            if (pineview_vertices(d, c, state, vtx_dwords, done, n, vertex)) {
+                done += n;
+                continue;
+            }
+            if (!d->ring_ready) return pipe_decline(d->base, "draw: vertex stream stopped");
+            if (pnvtime::s.running) ++pnvtime::s.vbo_inline;
+        }
         if (!i915_ring_wait_space(d, state + 1u + n * vtx_dwords)) return pipe_decline(d->base, "draw: no ring");
         i915_pipe_state(d, c); // again after each wait, which can end in a reset
         i915_ring_emit(d, k3dCmdPrimitive | (n * vtx_dwords - 1u));

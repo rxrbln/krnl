@@ -146,7 +146,7 @@ void i915_ring_reset(I915Dev* d) {
     w32(mmio, kRegMiMode, kMiModeMaskStopRing); // Clear STOP_RING
 
     d->last_head = ~0u;
-    d->ring_tail = 0u;
+    d->ring_tail = d->published_tail = 0u;
     d->last_engine = 0u;
     i915_invalidate_cache(d);
     if (d->irq_claimed) {
@@ -197,7 +197,7 @@ bool i915_ring_init(I915Dev* d) {
     }
 
     d->last_head = ~0u;
-    d->ring_tail = 0u;
+    d->ring_tail = d->published_tail = 0u;
     d->fence_seq = 0u;
     d->fence_at_tail = false;
     d->last_engine = 0u;
@@ -274,6 +274,10 @@ void i915_ring_commit(I915Dev* d) {
     }
     i915_mb();
     w32(d->mmio, kRegPrb0Tail, d->ring_tail & (d->ring_bytes - 1u));
+    // Count all published commands including alignment and fence packets.
+    if (pnvtime::s.running)
+        pnvtime::s.ring_bytes += (d->ring_tail - d->published_tail) & (d->ring_bytes - 1u);
+    d->published_tail = d->ring_tail;
 }
 
 // Sequence numbers are published by the command streamer only after
@@ -482,6 +486,36 @@ static bool pineview_test_3d(I915Dev* d, uint32_t test) {
     }
     return true;
 }
+
+#if defined(__x86_64__)
+static void pineview_vertex_probe(I915Dev* d) {
+    auto& fb = d->base;
+    constexpr uint32_t reserve = I915Dev::kVertexSlabs * I915Dev::kVertexBytes;
+    if (!d->ring_ready || !fb.hw_3d_accel || !fb.vram_heap_start || !fb.pixels ||
+        fb.vram_bytes > (1u << 28) || fb.vram_bytes < fb.vram_heap_start + 2u * reserve ||
+        (fb.vram_bytes & 4095u) || d->vertex_base) return;
+    // Only GTT pages already pinned and checked with the page-tag test.
+    // Reserve before publishing the heap, even if the subsequent probe fails.
+    fb.vram_bytes -= reserve;
+    d->vertex_base = static_cast<uint32_t>(fb.vram_bytes);
+    const uint32_t test = d->vertex_base - 4096u;
+    const auto saved = pnvtime::options;
+    d->vertex_probe = true;
+    pnvtime::options = 1024u;
+    const bool sequential = pineview_test_3d(d, test) && d->vertex_probe_draws == 3;
+    if (sequential) {
+        d->vertex_indexed = true;
+        d->vertex_probe_draws = 0;
+        pnvtime::options |= 8192u;
+        d->vertex_indexed = pineview_test_3d(d, test) && d->vertex_probe_draws == 3;
+    }
+    d->vertex_probe = false;
+    pnvtime::options = saved;
+    if (!sequential || !d->ring_ready) d->vertex_base = 0;
+    if (d->ring) usr::KlogLine(*d->ring).s("[i915] pnv_vbo sequential ").u(sequential)
+        .s(" indexed ").u(d->vertex_indexed);
+}
+#endif
 
 static void pineview_accel(I915Dev* d, bool fp = false) {
     auto& fb = d->base;
@@ -747,6 +781,7 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             }
             const char* result = pnv::expand(d, pinfo, large);
             if (pineview_requested(ring, "pnv_stage")) pineview_upload_init(&d.base);
+            if (pineview_requested(ring, "pnv_vbo")) pineview_vertex_probe(&d);
             const size_t start = d.base.vram_heap_start ? d.base.vram_heap_start : d.base.fb_bytes;
             usr::KlogLine(ring).s("[i915] pnv_gtt ").s(result).s(" heap KiB ").u((d.base.vram_bytes - start + (d.base.vram_low_end ? d.base.vram_low_end - d.base.fb_bytes : 0)) / 1024u);
         }
