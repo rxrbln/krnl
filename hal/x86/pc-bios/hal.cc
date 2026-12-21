@@ -1467,7 +1467,8 @@ volatile uint32_t* ecam_map(uint8_t bus, uint8_t slot, uint8_t func, uint16_t of
     while (__atomic_exchange_n(&g_ecam_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
     uint32_t cr3 = 0;
     asm volatile("mov %%cr3, %0" : "=r"(cr3));
-    auto* pd = reinterpret_cast<volatile uint32_t*>(cr3 & ~0xFFFu);
+    // CR3 contains a physical address; the active directory is accessible through the direct map.
+    auto* pd = reinterpret_cast<volatile uint32_t*>(phys_ptr(cr3 & ~0xFFFu));
     pd[kEcamPdeIdx] = (static_cast<uint32_t>(pa) & ~0x3FFFFFu) | (1u << 0) | (1u << 1) | (1u << 4) | (1u << 7);
     const uintptr_t va = kEcamWinVa + (static_cast<uint32_t>(pa) & 0x3FFFFFu);
     asm volatile("invlpg (%0)" : : "r"(va) : "memory");
