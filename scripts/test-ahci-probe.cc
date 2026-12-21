@@ -1,4 +1,5 @@
 // Host test for AHCI port startup with a memory-backed BAR.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // c++ -std=c++20 -O2 -ffunction-sections -Wl,--gc-sections -Iinclude -Iuser -Iblk scripts/test-ahci-probe.cc -o build/test-ahci-probe
 
