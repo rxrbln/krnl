@@ -89,5 +89,63 @@ int main() {
     for (unsigned i = 1; i < 13; ++i) live.emit(sh::Op::kAdd, sh::rdst(0), sh::rsrc(0), sh::rsrc(i));
     live.emit(sh::Op::kMov, sh::odst(0), sh::rsrc(0));
     reject(live, "register pressure");
+    auto direct = module();
+    direct.emit(sh::Op::kTxp, sh::odst(0), sh::isrc(direct.input(sh::Sem::kTexCoord)));
+    reject(direct, "texture");
+    pnvtime::options = 4096;
+    pnvtime::s.running = true;
+    assert(execute(direct).c[0] == 1);
+    assert(execute(direct).c[0] == 1);
+    assert(pnvtime::s.fp_misses == 1 && pnvtime::s.fp_hits == 1 && pnvtime::s.fp_saved == 1);
+    // A shader object and its code allocation may be modified in place.
+    direct.code[0].unit = 1;
+    reject(direct, "texture");
+    direct.code[0].unit = 0;
+    direct.inputs[1].index = 1;
+    reject(direct, "varying");
+    direct.inputs[1].index = 0;
+    direct.code[0].op = sh::Op::kDiv;
+    reject(direct, "opcode");
+    assert(pnvtime::s.fp_declines[6] && pnvtime::s.fp_declines[3] && pnvtime::s.fp_declines[2]);
+
+    auto masked = module();
+    masked.temp();
+    masked.emit(sh::Op::kMov, sh::rdst(0), sh::isrc(0));
+    masked.emit(sh::Op::kTxp, sh::rdst(0, 3), sh::isrc(masked.input(sh::Sem::kTexCoord)));
+    masked.code.back().dst.sat = true;
+    masked.emit(sh::Op::kMov, sh::odst(0), sh::rsrc(0));
+    const auto rgba = execute(masked);
+    assert(rgba.c[0] == 1 && rgba.c[1] == 0 && rgba.c[2] == .25 && rgba.c[3] == .125);
+
+    auto folded = module();
+    folded.temp();
+    folded.emit(sh::Op::kMul, sh::rdst(0), sh::isrc(0), sh::msrc(folded.imm_f(2, 2, 2, 2)));
+    folded.emit(sh::Op::kMov, sh::odst(0), sh::rsrc(0));
+    Commands opt;
+    assert(lower_fragment(opt, 1, folded, nullptr, 0));
+    assert(opt.n - opt.begin(kProgram) == 1 + 3 * 4); // 3 declarations + MUL
+    assert(execute(folded).c[0] == .25);
+    folded.imm[0] = fb::i915::fm::bits(4.f);
+    const auto hits = pnvtime::s.fp_hits;
+    assert(execute(folded).c[0] == .5 && pnvtime::s.fp_hits == hits + 1);
+    folded.code.back().src[0] = sh::neg(sh::rsrc(0));
+    assert(execute(folded).c[0] == 0); // Output clamps negative values.
+    folded.code.back().dst.sat = true;
+    assert(execute(folded).c[0] == 0);
+
+    auto dynamic = module();
+    dynamic.emit(sh::Op::kMov, sh::odst(0), sh::csrc(0, 0));
+    float env[1][4] = {{1, 2, 3, 4}};
+    Commands first, second;
+    assert(lower_fragment(first, 1, dynamic, env, 1));
+    env[0][0] = 9;
+    second.put(0x1234);
+    second.close(kSamplers);
+    assert(lower_fragment(second, 1, dynamic, env, 1));
+    assert(first.same(second, kProgram) && !first.same(second, kConstants));
+    assert(second.dw[0] == 0x1234 && second.dw[3] == fb::i915::fm::bits(9.f));
+    reject(dynamic, "constant index");
+    pnvtime::options = 0;
+    reject(masked, "texture");
     puts("Pineview fragment lowering passed");
 }
