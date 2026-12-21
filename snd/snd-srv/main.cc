@@ -277,6 +277,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (starts_with(buf, msg.len, "beep")) {
                     play_synth_tone(c, ring, 440u, 40u);
                     reply_code = static_cast<int32_t>(msg.len);
+                } else if (msg.len == 6 && starts_with(buf, msg.len, "toggle")) {
+                    c.mute = !c.mute;
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else if ((msg.len == 6 && starts_with(buf, msg.len, "louder")) ||
+                           (msg.len == 7 && starts_with(buf, msg.len, "quieter"))) {
+                    const int v = c.volume + (buf[0] == 'l' ? 5 : -5);
+                    c.volume = static_cast<uint8_t>(v < 0 ? 0 : v > 100 ? 100 : v);
+                    if (c.drv && c.drv->set_volume) c.drv->set_volume(c.drv, c.volume);
+                    reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "vol ")) {
                     size_t pos = 4;
                     const uint32_t v = parse_dec(buf, msg.len, pos);

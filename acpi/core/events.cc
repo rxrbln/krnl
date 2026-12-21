@@ -111,7 +111,10 @@ void Events::queries() {
         const uint8_t q = ec_.query(m_);
         if (!q) break;
         const char name[5] = {'_', 'Q', "0123456789ABCDEF"[q >> 4], "0123456789ABCDEF"[q & 15], 0};
-        if (Node* const n = a_.child(ec_.node, name)) (void)a_.eval(n);
+        if (Node* const n = a_.child(ec_.node, name)) {
+            (void)a_.eval(n);
+            if (after_query) after_query(q, a_.error());
+        }
     }
 }
 

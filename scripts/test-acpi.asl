@@ -19,6 +19,13 @@ DefinitionBlock ("", "DSDT", 2, "KRNL", "ECTEST", 1)
     Method (_Q1A) { LOG = LOG * 16 + 0xA BIT3 = 1 }
     Method (RD) { Return (TMP0) }
   }
+  Device (\_SB.HKEY) {
+    Name (_HID, "KRNL0004")
+    Name (LEVL, 5)
+    Method (PBLG) { Increment (LEVL) Return (LEVL) }
+    Method (PBLS, 1) { LEVL = Arg0 }
+    Method (_BQC) { Return (LEVL) }
+  }
   Name (RSRC, Buffer () { 0x4C, 0x49, 0x4F, 0x4E, 5 })
   Name (RINT, 5)
   Method (PUT, 2) { Arg0 = Arg1 }

@@ -15,6 +15,9 @@ using Text = usr::Vec<char>;
 void add_text(Text& t, const char* s);
 void add_path(Text& t, const Node* n); // "\_SB_.PCI0" without the padding of short names
 
+// List brightness and hotkey interfaces without running any of the methods.
+void display_methods(Text& t, const Aml& a, const Node* n);
+
 // _STA, or present and working without it.
 uint32_t status(Aml& a, Node* n);
 // Adds an id ("PNP0C09") given as an EISA number or a string; false for other values.

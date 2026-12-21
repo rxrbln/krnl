@@ -66,6 +66,31 @@ acpi eval '\_SB.PCI0.ABCD' 3 text @00ff   # integer, string and buffer arguments
 acpi event
 ```
 
+## Eee PC panel brightness
+
+Run `acpi brightness` as root to read `\_SB.PCI0.VGA.LCDD` and record the current level.
+Use `acpi brightness up`, `acpi brightness down` or `acpi brightness LEVEL`.
+Each change uses `_BCM` and checks `_BQC`. Normally the first two entries of
+`_BCL` give the power defaults and the remaining entries list the choices.
+
+The tested 1001P firmware uses indices 0 through 15 for both commands despite
+advertising percentages. From level 5, verify that one step up gives 6 and
+restore the original level with `acpi brightness 5`. On this DSDT, an out-of-range
+index in `BLCS` can abort `_Q0B` and `_Q0D` before the firmware sends a notification.
+The ACPI service handles that specific failure and publishes the LCD event.
+Use the watcher alone to verify this automatic path.
+
+Run one foreground listener at a time. Start with `acpi brightness watch` and press
+brightness up and down separately. This reads notifications without setting brightness.
+If the firmware changes the level, leave it in control. Otherwise, if both presses
+produce events, stop the watcher and run `acpi brightness hotkeys`. Check for one
+step per press. Stop with Ctrl-C and restore the recorded level.
+
+The listener follows the first brightness source, LCDD or the Eee PC WMI event GUID
+on `\AMW0`. It waits 50 ms before reading the panel and switches to watching if
+the level already changed. It leaves firmware event routing untouched. If no events
+arrive, use `acpi event` to inspect raw notifications and the manual commands above.
+
 ## Batteries and AC adapters
 
 `acpi-battery-drv` (`acpi/drivers/battery`) serves `/dev/battery`, one line for each adapter and battery:
@@ -151,3 +176,19 @@ Events:
 - On a Surface Pro 3 (Haswell, control method battery) and a MacBook Air (Sandy Bridge, Smart Battery through `acpi-ec`)
   the battery driver reports what the firmware and the battery return. The MacBook Air also noticed the unplugged adapter
   and the discharge. Open: charging, unplugging the Surface, sleep.
+
+### Eee PC 1001P volume keys
+
+For the matching ASUS DSDT and embedded controller, the ACPI service
+publishes one button event after each volume query. The button driver
+sends the corresponding command to /dev/snd/controlC0 when available.
+
+| EC method | Event | Mixer command | Effect |
+| --- | --- | --- | --- |
+| _Q15 | button/mute | toggle | Invert mute |
+| _Q17 | button/voldown | quieter | Lower volume by 5, down to 0 |
+| _Q19 | button/volup | louder | Raise volume by 5, up to 100 |
+
+The mixer applies each change to the current value in one write. Adjusting
+the volume preserves mute. The button driver sends the exact command bytes
+without a trailing newline.

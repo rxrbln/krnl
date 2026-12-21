@@ -1,4 +1,4 @@
-// Power button: turns the machine off when the firmware or the fixed hardware reports a press
+// Handle firmware power and volume button events
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -40,6 +40,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
         for (const char *p = page.data(), *const stop = p + n; p < stop;) {
             const char* end = p;
             while (end < stop && *end != '\n') ++end;
+            const char* key = starts(p, end, "button/mute") ? "toggle" :
+                              starts(p, end, "button/voldown") ? "quieter" :
+                              starts(p, end, "button/volup") ? "louder" : nullptr;
+            if (key && value(p, end) == kPressed) {
+                const int32_t fd = usr::p9_open(ring, "/dev/snd/controlC0", abi::kOpenWrite);
+                if (fd >= 0) {
+                    (void)usr::write(ring, fd, key, usr::cstr_len(key));
+                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
+                }
+            }
             bool power = starts(p, end, "button/power");
             for (const char* q = buttons.begin(); q < buttons.end(); q += usr::cstr_len(q) + 1) power |= starts(p, end, q);
             if (power && value(p, end) == kPressed) {

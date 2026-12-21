@@ -11,6 +11,17 @@ void add_text(Text& t, const char* s) {
     while (*s) t.push(*s++);
 }
 
+void display_methods(Text& t, const Aml& a, const Node* n) {
+    // Standard video extensions and the Eee PC hotkey device.
+    static constexpr const char* names[] = {"_BCL", "_BCM", "_BQC", "_DOS", "PBLG", "PBLS"};
+    for (const char* name : names) {
+        const Node* const m = a.child(n, name);
+        if (!m || m->obj->type != Type::kMethod) continue;
+        if (t.size()) t.push(' ');
+        add_text(t, name);
+    }
+}
+
 void add_path(Text& t, const Node* n) {
     if (!n->parent) return (void)t.push('\\');
     if (n->parent->parent) {

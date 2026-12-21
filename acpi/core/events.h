@@ -18,6 +18,7 @@ public:
         : a_(a), m_(m), f_(f), ec_(ec), button_(button) {}
 
     bool take_hardware(); // from the firmware: the OS gets the events from here on
+    void (*after_query)(uint8_t query, const char* error) = nullptr;
     bool enable();        // finds the handlers and turns their events on
     void handle();        // after an SCI: everything that is pending
     uint32_t count() const { return static_cast<uint32_t>(gpes_.size()); }

@@ -5,6 +5,8 @@
 //
 // test-acpi TABLE: TABLE is test-acpi.asl compiled with iasl.
 
+#include "acpi/client/brightness.h"
+#include "acpi/core/eee_panel.h"
 #include "acpi/core/events.h"
 #include "acpi/core/pci_routes.h"
 #include "hal/common/x86_idle.h"
@@ -120,8 +122,14 @@ static void test_events(Aml& a) {
     h.ram[0x11] = 0x34, h.ram[0x12] = 0x12;
     uint64_t v = 0;
     CHECK(a.eval_int(a.find("\\_SB.EC0.RD"), &v) && v == 0x1234 && h.maxlock >= 1 && h.locks == 0);
+    static std::vector<uint8_t> queries;
+    e.after_query = [](uint8_t q, const char* error) {
+        CHECK(!error);
+        queries.push_back(q);
+    };
     h.q = {0x05, 0x1A};
     e.handle();
+    CHECK(queries.size() == 2 && queries[0] == 0x05 && queries[1] == 0x1A);
     CHECK(h.q.empty() && h.notes.size() == 1 && h.notes[0] == 0x1234 && h.ram[0x13] == 0x08);
     h.sts |= 1u << 5 | 1u << 8;
     e.handle();
@@ -135,9 +143,70 @@ static void test_events(Aml& a) {
     CHECK(h.en == kOn && h.locks == 0);
 }
 
+static void test_brightness() {
+    uint8_t header[] = "DSDT\x96\x8c\0\0\2\x93" "A1414\0A1414000\0\0\0\0";
+    CHECK(eee_indexed_panel(header, sizeof(header)));
+    CHECK(!eee_indexed_panel(header, 27));
+    header[9] ^= 1;
+    CHECK(!eee_indexed_panel(header, sizeof(header)));
+    CHECK(eee_panel_step(0x0d, 5) == 6 && eee_panel_step(0x0b, 6) == 5);
+    CHECK(eee_panel_step(0x0b, 0) < 0 && eee_panel_step(0x0d, 15) < 0);
+    CHECK(eee_panel_step(0x0d, 100) < 0 && eee_panel_step(0x11, 5) < 0);
+    Writer bcl;
+    bcl.package(16);
+    for (int v : {51, 47, 42, 38, 34, 30, 27, 25, 22, 20, 16, 13, 10, 8, 5, 1}) bcl.num(v);
+    Brightness levels;
+    CHECK(levels.load({bcl.out.data(), bcl.out.size()}));
+    CHECK(!levels.supported[51] && !levels.supported[47]);
+    CHECK(levels.step(5, 1) == 8 && levels.step(5, -1) == 1);
+    CHECK(levels.step(42, 1) == 42 && levels.step(1, -1) == 1);
+    Brightness bad;
+    CHECK(!bad.load({bcl.out.data(), bcl.out.size() - 1}));
+    Writer invalid;
+    invalid.package(3).num(1).num(2).num(101);
+    CHECK(!bad.load({invalid.out.data(), invalid.out.size()}));
+
+    uint8_t descriptor[20] = {0x72, 0x0f, 0xbc, 0xab, 0xa1, 0x8e, 0xd1, 0x11, 0, 0xa0,
+                              0xc9, 6, 0x29, 0x10, 0, 0, 0xd2, 0, 1, 8};
+    const auto event = [&] {
+        Writer w;
+        w.data(abi::kAcpiBuffer, descriptor, sizeof(descriptor));
+        return eeepc_event({w.out.data(), w.out.size()});
+    };
+    CHECK(event() == 0xd2);
+    descriptor[19] = 0;
+    CHECK(event() == -1);
+    descriptor[19] = 8;
+    descriptor[0] ^= 1;
+    CHECK(event() == -1);
+
+    uint64_t code = 0;
+    const auto parse = [&](const char* line) { return notification(line, line + strlen(line), "\\AMW0", code); };
+    CHECK(parse("\\AMW0 0xd2") && code == 0xd2);
+    CHECK(!parse("\\AMW01 0xd2") && !parse("\\AMW0 0x1d2") && !parse("\\AMW0 0x") && !parse("\\AMW0 0xdg"));
+    BrightnessKeys keys{5, true};
+    CHECK(keys.target(levels, true, 0x88, 5) == 5 && keys.source == -1);
+    CHECK(keys.target(levels, true, 0x12, 5) == 8);
+    keys.last = 8;
+    CHECK(keys.target(levels, false, 0x86, 8) == 8); // second source
+    CHECK(keys.target(levels, true, 0x21, 8) == 5);
+    CHECK(keys.target(levels, true, 0x21, 5) == 5 && !keys.apply); // BIOS stepped
+    keys.last = 5;
+    CHECK(keys.target(levels, true, 0x12, 5) == 5);
+    BrightnessKeys video{5, true}, watch{5, false};
+    CHECK(video.target(levels, false, 0x87, 5) == 1 && watch.target(levels, false, 0x86, 5) == 5);
+}
+
 static void test_devices(Aml& a) {
     Node* const d = a.find("\\_SB.DEV0");
     CHECK(d && has_id(a, d, "KRNL0001") && has_id(a, d, "PNP0C02") && has_id(a, d, "KRNL0002") && !has_id(a, d, "PNP0C03"));
+    Text methods;
+    display_methods(methods, a, d);
+    CHECK(!methods.size());
+    display_methods(methods, a, a.find("\\_SB.HKEY"));
+    CHECK(std::string(methods.data(), methods.size()) == "_BQC PBLG PBLS");
+    uint64_t level = 0;
+    CHECK(a.eval_int(a.find("\\_SB.HKEY.LEVL"), &level) && level == 5);
     const Ptr crs = a.eval(a.child(d, "_CRS"));
     std::string got;
     CHECK(crs && each_resource(crs->bytes.data(), crs->bytes.size(), [&](const Resource& r) {
@@ -277,6 +346,7 @@ int main(int argc, char** argv) {
     }
     test_osi();
     test_idle();
+    test_brightness();
     fails += test_cpu_speed();
     printf("%s test-acpi: %d failed\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;

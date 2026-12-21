@@ -7,6 +7,7 @@
 #include "acpi/client/value.h"
 #include "acpi/core/aml_util.h"
 #include "acpi/core/events.h"
+#include "acpi/core/eee_panel.h"
 #include "acpi/core/pci_routes.h"
 #include "user/common/klog.h"
 #include "user/common/read_all.h"
@@ -275,9 +276,48 @@ void Service::start() {
         if (hw.ec.present()) connect(hw.ec.node, kEmbeddedControl);
     }
     route_interrupts();
+    // The 1001P's BLCS compares CBLV with BBPS. With CBLV=100 there
+    // is no match and AML Index fails before the brightness Notify.
+    if (const Table* t = table("DSDT"); t && eee_indexed_panel(t->data, t->len) &&
+        hw.ec.node && hw.ec.node == aml.find("\\_SB.PCI0.SBRG.EC0")) {
+        events.after_query = [](uint8_t q, const char* error) {
+            // The 1001P DSDT sends these EC keys to both ATK and WMI.
+            // Report each once even when WMI notifications are disabled.
+            if (q == 0x15 || q == 0x17 || q == 0x19) {
+                Text line;
+                add_text(line, q == 0x15 ? "button/mute 0x80\n" :
+                               q == 0x17 ? "button/voldown 0x80\n" : "button/volup 0x80\n");
+                g->publish(line);
+                return;
+            }
+            if (!error || (q != 0x0b && q != 0x0d) || usr::cstr_len(error) != 5 || __builtin_memcmp(error, "index", 5)) return;
+            Aml& a = g->aml;
+            Node* panel = a.find("\\_SB.PCI0.VGA.LCDD");
+            uint64_t level;
+            if (!panel || !a.eval_int(a.child(panel, "_BQC"), &level)) return;
+            const int next = eee_panel_step(q, level);
+            if (next < 0) return;
+            const Ptr arg = a.make_int(next);
+            if (!arg) return;
+            (void)a.eval(a.child(panel, "_BCM"), &arg, 1);
+            if (a.error()) return;
+            Text line;
+            add_text(line, "Eee LCD brightness "), num(line, level), add_text(line, " -> "), num(line, next);
+            g->log(line);
+            Service::on_notify(panel, q == 0x0d ? 0x86 : 0x87);
+        };
+    }
     if (ours) (void)events.enable();
 
-    each_device(aml, aml.root(), [this](Node*, uint32_t) { ++device_count; });
+    each_device(aml, aml.root(), [this](Node* n, uint32_t) {
+        ++device_count;
+        Text methods;
+        display_methods(methods, aml, n);
+        if (!methods.size()) return;
+        Text line;
+        add_path(line, n), add_text(line, " methods: "), line.append(methods.data(), methods.size());
+        log(line);
+    });
     uint32_t ssdts = 0;
     for (const Table& t : tables) ssdts += !__builtin_memcmp(t.data, "SSDT", 4);
     Text l;
