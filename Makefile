@@ -1988,6 +1988,8 @@ RIVR_JIT_CXXFLAGS := $(filter-out -std=c++20 -Werror,$(USER_CXXFLAGS)) -std=c++1
                      -Iinclude/c++ -Iinclude/libc -Irivr -Irivr/comp -D$(RIVR_JIT_DEFINE) -DRIVR_NO_FRONT -DRIVR_NO_DLOPEN \
                      -Wno-unused-parameter -Wno-error
 GPU_JIT_FLAGS := -DGPU_HAVE_RIVR_JIT=1 -Iinclude/c++ -Iinclude/libc -isystem rivr -isystem rivr/comp
+# The JIT links libc, so gpu-srv needs CRT startup to initialize TLS before probing.
+$(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -DGPU_LIBC_ENTRY
 
 $(RIVR_JIT_DIR)/%.o: rivr/%.cc
 	@mkdir -p $(dir $@)

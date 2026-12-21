@@ -594,7 +594,11 @@ uint64_t g_vram_heap_base = 0;
 
 using namespace gpusrv_int;
 
+#if defined(GPU_LIBC_ENTRY)
+extern "C" int main(int, char**) {
+#else
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+#endif
     abi::IoRing ring;
     usr::ring_init(ring);
     g_ring = &ring;
