@@ -311,20 +311,40 @@ void engine_hw_init(Engine& e) {
     wr(e, kEmr, ~1u);
 }
 
-// MCR multicast write on MTL+: hold the steering semaphore with the multicast bit set (xe_gt_mcr.c:700-895).
-void mcr_multicast_write(Device& d, uint32_t reg, uint32_t v) {
+// MCR multicast access on MTL+: hold the steering semaphore with multicast, instance 0 (xe_gt_mcr.c:700-895).
+void mcr_lock(Device& d) {
     (void)d.wait(0xfd0, 1, 1, 100); // STEER_SEMAPHORE
     d.wr(0xfd4, 1u << 31);          // MTL_MCR_SELECTOR: multicast
+}
+void mcr_unlock(Device& d) { d.wr(0xfd0, 1); }
+
+void mcr_multicast_write(Device& d, uint32_t reg, uint32_t v) {
+    mcr_lock(d);
     d.wr(reg, v);
-    d.wr(0xfd0, 1);
+    mcr_unlock(d);
+}
+
+uint32_t mcr_multicast_read(Device& d, uint32_t reg) {
+    mcr_lock(d);
+    const uint32_t v = d.rd(reg);
+    mcr_unlock(d);
+    return v;
 }
 
 // LNCFCMOCS, which the render domain reset clears (intel_mocs.c:615-684)
-void l3_mocs(Device& d) {
+bool l3_mocs(Device& d) {
     if (d.bmg) { // Xe2: GLOB_MOCS (MCR), 16 entries; UC is index 3, unused entries take index 4 (xe_mocs.c)
         static constexpr uint32_t kMocs[] = {0x00C, 0x10C, 0x130, 0x13C, 0x100};
-        for (uint32_t i = 0; i < 16; ++i) mcr_multicast_write(d, 0x4000 + 4 * i, i < 5 ? kMocs[i] : kMocs[4]);
-        return;
+        uint32_t bad = ~0u, got = 0;
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint32_t want = i < 5 ? kMocs[i] : kMocs[4];
+            mcr_multicast_write(d, 0x4000 + 4 * i, want);
+            const uint32_t v = mcr_multicast_read(d, 0x4000 + 4 * i);
+            if (v != want && bad == ~0u) bad = i, got = v;
+        }
+        if (bad == ~0u) return true;
+        d.log("gt: GLOBAL_MOCS readback mismatch at ", bad, " read ", got);
+        return false;
     }
     auto l3cc = [](uint32_t idx, uint32_t unused) {
         for (const auto& e : tables::kDg1Mocs)
@@ -333,6 +353,7 @@ void l3_mocs(Device& d) {
     };
     const uint32_t unused = l3cc(5, 0); // unused entries take entry 5 (L/gt/intel_mocs.c:474-480)
     for (uint32_t i = 0; i < 32; ++i) d.wr(kLncfMocs + 4 * i, l3cc(2 * i + 1, unused) << 16 | l3cc(2 * i, unused));
+    return true;
 }
 
 void pause_us(Device& d, uint32_t us) {
@@ -394,7 +415,7 @@ bool engine_reset(Engine& e) {
         e.tail = e.touched = e.half = e.open = e.half_seqno[0] = e.half_seqno[1] = 0;
         e.pending = e.active = false, e.first = true;
         ++e.resets;
-        if (e.kind == EngineKind::kRender) l3_mocs(d);
+        if (e.kind == EngineKind::kRender) (void)l3_mocs(d);
         lrc_init(e);
         engine_hw_init(e);
         seed_ring(e);
@@ -735,23 +756,32 @@ bool engines_stop(Device& d) {
 // GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS/GLOBAL_MOCS and the PPGTT.
 bool gt_init(Device& d) {
     if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
+    bool pat_mocs_ok = true;
     if (d.bmg) {
         // Xe2 PAT entries 0..31 (xe_pat.c xe2_pat_table; MCR registers, entries 16..19 reserved).
         static constexpr uint32_t kPatXe2[] = {
             0x00C, 0x00E, 0x00F, 0x03C, 0x032, 0x03E, 0x41C, 0x033, 0x030, 0x20C, 0x230, 0x61C, 0x23C, 0x000, 0x200, 0x614,
             0x000, 0x000, 0x000, 0x000, 0x04C, 0x24C, 0x04E, 0x04F, 0x08C, 0x28C, 0x08E, 0x08F, 0x0CC, 0x2CC, 0x0CE, 0x0CF};
+        uint32_t bad = ~0u, got = 0;
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t addr = i < 8 ? 0x4800 + i * 4 : 0x4848 + (i - 8) * 4;
             mcr_multicast_write(d, addr, kPatXe2[i]);
+            const uint32_t v = mcr_multicast_read(d, addr);
+            if (v != kPatXe2[i] && bad == ~0u) bad = i, got = v;
         }
         // Page-table access and ATS PAT modes (xe_pat.c xe2_pat_pta / xe2_pat_ats)
         mcr_multicast_write(d, 0x4820, 0x00C);
-        mcr_multicast_write(d, 0x47fc, 0x00F);
+        mcr_multicast_write(d, 0x47fc, 0x00F); // PAT_ATS reads back 0x3 on B70 even after writing 0 or 0xF
+        const uint32_t pta = mcr_multicast_read(d, 0x4820);
+        if (bad != ~0u) d.log("gt: PAT readback mismatch at ", bad, " read ", got);
+        if (pta != 0x00C) d.log("gt: PAT_PTA readback mismatch read ", pta);
+        pat_mocs_ok = bad == ~0u && pta == 0x00C;
     } else {
         static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
         for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
     }
-    l3_mocs(d);
+    if (!l3_mocs(d)) pat_mocs_ok = false;
+    if (d.bmg && pat_mocs_ok) d.log("gt: PAT/MOCS readback ok");
     if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->root = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
