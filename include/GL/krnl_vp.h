@@ -1,4 +1,5 @@
 // Private CPU vertex stage for clients supplying arrays to the fixed-function GL path.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <stdint.h>

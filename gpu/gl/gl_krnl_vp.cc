@@ -1,4 +1,5 @@
 // Execute ARB vertex assembly on a CPU before submitting fixed-function geometry.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "GL/krnl_vp.h"
 #include "core/mem.h"

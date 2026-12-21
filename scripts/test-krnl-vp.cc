@@ -1,4 +1,5 @@
 // Host test of the private CPU vertex stage.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "GL/krnl_vp.h"
 #include <cassert>
