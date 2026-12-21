@@ -557,12 +557,34 @@ static void pineview_accel(I915Dev* d, bool fp = false) {
 }
 
 // --- KMS Display Modesetting, Page Flip & VBLANK ---
+// A sub-window cannot replace the whole scanout. On explicit VSync,
+// let the rendering finish before starting the copy at a fresh vblank.
+void pineview_sync_copy(FbDev* self) {
+    auto* d = &g_i915;
+    if (self != &d->base || d->gen != I915Gen::kPnv || !d->lvds_active || !d->ring_ready || !d->ring) return;
+    i915_wait_idle(self);
+    if (!d->ring_ready) return;
+    using namespace intel_disp;
+    if (!(disp_r32(d->mmio, pipe_conf_reg(d->display_pipe)) & kPipeConfEnable)) return;
+    const auto reg = pipe_stat_reg(d->display_pipe);
+    disp_w32(d->mmio, reg, (disp_r32(d->mmio, reg) & 0xffff0000u) | kPipeStatVblank);
+    const auto begin = usr::clock_us(*d->ring);
+    for (unsigned i = 0; i < 400000; ++i) {
+        if (disp_r32(d->mmio, reg) & kPipeStatVblank) {
+            ++pnvtime::blanks;
+            return;
+        }
+        if (!(i & 1023) && usr::clock_us(*d->ring) - begin > 25000) break;
+    }
+    ++pnvtime::timeouts;
+}
 
-bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
+static bool scanout_pitch(FbDev* self, uint32_t vram_off, uint32_t stride, bool vsync) {
     auto* d = reinterpret_cast<I915Dev*>(self);
     if (d->gen == I915Gen::kPnv &&
         ((vram_off & 63u) || (vram_off && vram_off < self->fb_bytes && self->vram_low_end) ||
-         uint64_t{vram_off} + self->fb_bytes > vram_end(*self, vram_off))) return false;
+         uint64_t{vram_off} + self->fb_bytes > vram_end(*self, vram_off) ||
+         uint64_t{vram_off} + uint64_t{stride} * self->height > vram_end(*self, vram_off))) return false;
     // The plane register is independent of the render ring. A queued
     // flush alone cannot guarantee the pixels are ready at the next latch.
     if (d->gen == I915Gen::kPnv && d->lvds_active && d->last_engine) {
@@ -574,9 +596,65 @@ bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
         i915_ring_commit(d);
         d->last_engine = 0u;
     }
+    // On the internal panel the stride latches with the next plane base.
+    if (d->gen == I915Gen::kPnv && d->lvds_active) {
+        const auto reg = intel_disp::dsp_stride_reg(d->display_plane);
+        if (intel_disp::disp_r32(d->mmio, reg) != stride) {
+            intel_disp::disp_w32(d->mmio, reg, stride);
+            vsync = true;
+        }
+    }
     d->scanout_vram_off = intel_disp::set_plane_scanout(d->mmio, d->display_plane, vram_off, false,
                                                         d->gen == I915Gen::kG33);
     if (vsync) intel_disp::wait_vblank(d->mmio, d->display_pipe);
+    return true;
+}
+
+bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
+    return scanout_pitch(self, vram_off, self->pitch, vsync);
+}
+
+static uint64_t latch_begin;
+
+bool pineview_latch_pending() {
+    using namespace intel_disp;
+    auto& d = g_i915;
+    return !(disp_r32(d.mmio, pipe_stat_reg(d.display_pipe)) & kPipeStatVblank) &&
+           usr::clock_us(*d.ring) - latch_begin < 25000;
+}
+
+bool pineview_finish_latch() {
+    using namespace intel_disp;
+    auto& d = g_i915;
+    const auto reg = pipe_stat_reg(d.display_pipe);
+    for (unsigned i = 0; i < 400000; ++i) {
+        if (disp_r32(d.mmio, reg) & kPipeStatVblank) {
+            ++pnvtime::blanks;
+            return true;
+        }
+        if (!(i & 1023) && usr::clock_us(*d.ring) - latch_begin >= 25000) break;
+    }
+    ++pnvtime::timeouts;
+    return false;
+}
+
+bool pineview_padded_flip(FbDev* self, uint64_t off, bool queue = false) {
+    const auto& d = g_i915;
+    if (self != &d.base || d.gen != I915Gen::kPnv || !d.lvds_active || !d.ring_ready ||
+        self->width != 1024 || self->height != 600 || self->pitch != 4096 ||
+        !self->vram_heap_start || off < self->fb_bytes || off > 0xffffffffu) return false;
+    using namespace intel_disp;
+    if (!queue) return scanout_pitch(self, static_cast<uint32_t>(off), 4352, true);
+    // Program only after render completion. Stride transitions stay synchronous.
+    if (!d.ring || disp_r32(d.mmio, dsp_stride_reg(d.display_plane)) != 4352 ||
+        !(disp_r32(d.mmio, pipe_conf_reg(d.display_pipe)) & kPipeConfEnable) ||
+        !scanout_pitch(self, static_cast<uint32_t>(off), 4352, false)) return false;
+    // The base write was posted above. Clear any stale edge now. If we
+    // raced a blank we conservatively hold both surfaces one extra refresh.
+    const auto reg = pipe_stat_reg(d.display_pipe);
+    disp_w32(d.mmio, reg, (disp_r32(d.mmio, reg) & 0xffff0000u) | kPipeStatVblank);
+    (void)disp_r32(d.mmio, reg);
+    latch_begin = usr::clock_us(*d.ring);
     return true;
 }
 

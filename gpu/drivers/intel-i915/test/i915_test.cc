@@ -6,7 +6,13 @@
 #define main fixed_main
 #include "gpu-srv/test/fixed_test.cc"
 #undef main
+namespace usr {
+static uint64_t test_time;
+static uint64_t test_clock_us(abi::IoRing&) { return test_time; }
+}
+#define clock_us test_clock_us
 #include "drivers/intel-i915/driver.cc"
+#undef clock_us
 #include "drivers/intel-i915/i915_display.cc"
 #include "drivers/intel-i915/i915_2d.cc"
 #include "drivers/intel-i915/i915_3d.cc"
@@ -359,6 +365,36 @@ void test_pineview_lvds() {
                   !disp_r32(d.mmio, dsp_surf_reg(plane)) &&
                   disp_r32(d.mmio, pipe_stat_reg(pipe)) == kPipeStatVblank, "flip and vblank");
             d.lvds_active = d.ring_ready = true;
+            d.base.vram_heap_start = 8u << 20;
+            d.base.vram_low_end = 7u << 20;
+            d.base.vram_bytes = 32u << 20;
+            check(!pineview_padded_flip(&d.base, 0) && !pineview_padded_flip(&d.base, 6u << 20),
+                  "reject console and stolen-memory boundary crossings");
+            static abi::IoRing mock_ring{};
+            d.ring = &mock_ring;
+            check(!pineview_padded_flip(&d.base, 3u << 20, true), "first stride change must wait");
+            for (unsigned at : {3u << 20, 8u << 20}) {
+                check(pineview_padded_flip(&d.base, at) && disp_r32(d.mmio, dsp_stride_reg(plane)) == 4352 &&
+                      disp_r32(d.mmio, dsp_addr_reg(plane)) == at, "padded scanout in either heap");
+                const auto next = at == (3u << 20) ? (8u << 20) : (3u << 20);
+                usr::test_time = 100;
+                disp_w32(d.mmio, pipe_stat_reg(pipe), 0x10000);
+                check(pineview_padded_flip(&d.base, next, true) &&
+                      disp_r32(d.mmio, dsp_addr_reg(plane)) == next &&
+                      disp_r32(d.mmio, pipe_stat_reg(pipe)) == (0x10000 | kPipeStatVblank),
+                      "queue next surface and preserve interrupt enables");
+                // The register mock is plain memory. Model W1C and a later blank.
+                disp_w32(d.mmio, pipe_stat_reg(pipe), 0x10000);
+                check(pineview_latch_pending(), "hold both surfaces until latch");
+                disp_w32(d.mmio, pipe_stat_reg(pipe), 0x10000 | kPipeStatVblank);
+                check(!pineview_latch_pending() && pineview_finish_latch(), "retire without clearing a completed blank");
+                disp_w32(d.mmio, pipe_stat_reg(pipe), 0x10000);
+                usr::test_time += 25000;
+                check(!pineview_latch_pending() && !pineview_finish_latch(), "expire a missing blank");
+                check(i915_hw_set_scanout(&d.base, 0, true) && disp_r32(d.mmio, dsp_stride_reg(plane)) == 4096,
+                      "restore console pitch");
+            }
+            d.ring = nullptr;
             static uint32_t commands[32769];
             d.ring_va = reinterpret_cast<uintptr_t>(commands);
             for (unsigned bytes : {32768u, 65536u, 131072u}) {

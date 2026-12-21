@@ -2,13 +2,26 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "pnv_profile.h"
 #include "srv_internal.h"
+namespace fb::i915 {
+void pineview_sync_copy(FbDev*);
+bool pineview_padded_flip(FbDev*, uint64_t, bool);
+bool pineview_finish_latch();
+}
 
 namespace gpusrv_int {
 
 
 // Makes the display read a surface; false if it cannot
 bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
+    if (vsync && (pnvtime::options & 64) && !s.color.tiling && s.is_vram && s.bpp == 32 &&
+        s.stride == 1088 && s.width >= 1024 && s.height == 600 && s.size >= 4352u * 600u &&
+        fb::i915::pineview_padded_flip(dev, s.vram_off, false)) {
+        g_scanout = static_cast<uint32_t>(s.vram_off);
+        g_scanout_pitch = 4352;
+        return true;
+    }
     if (!s.color.tiling) return flippable(dev, s) && set_scanout(dev, s.vram_off, vsync);
     if (!s.color.shows || s.width != dev->width || s.height < dev->height || !dev->color_show(dev, s.color, vsync)) return false;
     g_scanout = static_cast<uint32_t>(s.vram_off), g_scanout_pitch = s.color.pitch;
@@ -18,6 +31,10 @@ bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
 // Flips to a surface if it may, or copies w x h pixels from (sx, sy) to (x, y) on the screen
 int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const SurfaceView& src, bool may_flip, bool vsync, uint32_t x,
                 uint32_t y, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    if (pnvtime::s.armed) {
+        pnvtime::present(usr::clock_us(*g_ring));
+    }
+    pnvtime::Scope timing(pnvtime::Present);
     // A partial present can use retained GPU tiles even on a display
     // with page flips. A flip needs the complete image in its own BO.
     if (src.raster_present) {
@@ -48,6 +65,7 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
         if (!gpusrv::bo_view(dev, cctx.shown, cctx.file, shown)) return abi::kErrInval;
         if (const int32_t r = gpusrv::blit_2d(dev, dv, shown, 0, 0, 0, 0, dev->width, dev->height)) return r;
     }
+    if (vsync && !back && (pnvtime::options & 16)) fb::i915::pineview_sync_copy(dev);
     const int32_t r = gpusrv::blit_2d(dev, dv, sv, x, y, sx, sy, w, h);
     if (!r && back && set_scanout(dev, 0u, vsync)) note_shown(cctx, abi::kDrmHandleScanout);
     return r;
@@ -69,6 +87,18 @@ void retire_flip(fb::FbDev* dev) {
     }
     const WorkScope scope(dev, c.losses);
     const uint32_t off = static_cast<uint32_t>(g_flip.src.vram_off);
+    if (g_flip.padded) {
+        if (!fb::i915::pineview_finish_latch()) {
+            if (set_scanout(dev, 0, true)) note_shown(c, abi::kDrmHandleScanout);
+            c.flip_error = abi::kErrIo;
+            return;
+        }
+        g_scanout = off;
+        g_scanout_pitch = 4352;
+        ++g_flips;
+        note_shown(c, g_flip.handle);
+        return;
+    }
     // A zero token denotes a display latch already armed at submission.
     const bool shown = g_flip.fence ? dev->hw_flip_fenced(dev, off, g_flip.fence)
                                     : dev->hw_set_scanout(dev, off, false);
@@ -440,6 +470,7 @@ bool tex_downsample(fb::FbDev* dev, const SurfaceView& t, uint32_t lvl, bool& sy
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
 int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared,
                    uint32_t cs_shm_id, uint64_t cs_shm_base_off) {
+    pnvtime::Scope timing(pnvtime::Commands);
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
     if (process_refused(cctx.client_pid)) return abi::kErrReset;
     const bool lost = file_lost(dev, cctx); // only freeing, queries and the display go on
@@ -569,9 +600,19 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
                     if (mailbox && !flip_pending(dev)) retire_flip(dev);
                     queued = g_flip.client || dev->hw_queue_scanout(dev, static_cast<uint32_t>(src.vram_off));
                 }
-                if (fence || queued) {
+                bool padded = false;
+                if (whole && !lost && vsync && (pnvtime::options & 320) == 320 &&
+                    words >= 7 && (arg(6) & abi::kPageFlipFlagBuffered) && off + words * 4u == cs_bytes &&
+                    !src.raster_present && !src.color.tiling && src.is_vram && src.bpp == 32 &&
+                    src.stride == 1088 && src.width >= 1024 && src.height == 600 && src.size >= 4352u * 600u) {
+                    const auto start = pnvtime::s.armed ? usr::clock_us(*g_ring) : 0;
+                    pnvtime::Scope timer(pnvtime::Present);
+                    padded = fb::i915::pineview_padded_flip(dev, src.vram_off, true);
+                    if (padded && start) pnvtime::present(start);
+                }
+                if (fence || queued || padded) {
                     BufferedFlip& slot = g_flip.client ? g_mailbox : g_flip;
-                    slot = {&cctx, arg(1), src, fence, gpusrv::g_pipe_hw_draws, false};
+                    slot = {&cctx, arg(1), src, fence, gpusrv::g_pipe_hw_draws, false, padded};
                     // Recheck even unchanged bindings for front-buffer aliases.
                     if (cctx.pipe) gpusrv::pipe_invalidate_draw(*cctx.pipe);
                     if (flip_pending(dev)) ++g_flip_waits;

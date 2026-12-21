@@ -2,7 +2,16 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "pnv_profile.h"
 #include "srv_internal.h"
+#include "drivers/common/tnl.h"
+namespace fb::i915 {
+bool pineview_options(FbDev*, bool, bool);
+extern bool pnv_upload;
+bool pineview_latch_pending();
+extern uintptr_t idle_pc[16];
+extern uint64_t idle_ticks[16], idle_calls[16];
+}
 
 namespace gpusrv_int {
 
@@ -358,6 +367,7 @@ bool mailbox_supported(const fb::FbDev* dev) {
 }
 
 bool flip_pending(fb::FbDev* dev) {
+    if (g_flip.padded) return fb::i915::pineview_latch_pending();
     return g_flip.fence ? !dev->hw_fence_passed(dev, g_flip.fence) : dev->hw_scanout_pending(dev);
 }
 uint32_t g_scanout;         // video memory offset the display reads
@@ -893,6 +903,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t surf_bytes = dev->fb_bytes;
                     uint32_t active_vram = 0u;
                     const GemBo* tiled = nullptr;
+                    uint64_t active_size = 0;
                     bool in_vram = true;
                     if (g_active_crtc_handle != abi::kDrmHandleScanout) {
                         for (size_t i = 0; i < g_gem_bos.size(); ++i) {
@@ -901,6 +912,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 g_gem_bos[i].pixels) {
                                 base = reinterpret_cast<const volatile uint8_t*>(g_gem_bos[i].pixels);
                                 active_vram = g_gem_bos[i].vram_off;
+                                active_size = g_gem_bos[i].size;
                                 in_vram = g_gem_bos[i].in_vram;
                                 if (g_gem_bos[i].size < surf_bytes) surf_bytes = g_gem_bos[i].size;
                                 break;
@@ -920,9 +932,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         gpusrv::BoView rows;
                         rows.cpu = const_cast<uint8_t*>(base), rows.vram = active_vram, rows.size = surf_bytes, rows.in_vram = in_vram && !dev->hw_lost;
-                        const bool ok = !n || (tiled ? color_rows(dev, *tiled, off, n, buf)
-                            : buf_read(dev, rows, static_cast<uint32_t>(off), static_cast<uint32_t>(n), reinterpret_cast<uint8_t*>(buf)));
-                        reply_code = ok ? static_cast<int32_t>(n) : abi::kErrIo;
+                        if (!tiled && g_scanout_pitch > dev->pitch && dev->pitch && active_vram == g_scanout && active_size) {
+                            // /dev/fb0 exposes packed visible rows even for a padded scanout.
+                            rows.size = active_size;
+                            size_t copied = 0;
+                            while (copied < n) {
+                                const auto pos = off + copied, col = pos % dev->pitch;
+                                const auto source = pos / dev->pitch * g_scanout_pitch + col;
+                                const auto part = n - copied < dev->pitch - col ? n - copied : dev->pitch - col;
+                                if (source + part > active_size || !buf_read(dev, rows, source, part,
+                                    reinterpret_cast<uint8_t*>(buf) + copied)) break;
+                                copied += part;
+                            }
+                            reply_code = copied == n ? static_cast<int32_t>(n) : abi::kErrIo;
+                        } else {
+                            const bool ok = !n || (tiled ? color_rows(dev, *tiled, off, n, buf)
+                                : buf_read(dev, rows, static_cast<uint32_t>(off), static_cast<uint32_t>(n), reinterpret_cast<uint8_t*>(buf)));
+                            reply_code = ok ? static_cast<int32_t>(n) : abi::kErrIo;
+                        }
                     }
                 }
             }

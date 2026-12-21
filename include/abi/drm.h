@@ -122,7 +122,11 @@ enum : uint32_t {
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
 
-// End-of-stream, full-screen, non-vsync kPresent. Success acknowledges submission.
+// End-of-stream, full-screen kPresent. Success acknowledges submission.
+// Normally used without Vsync. On supported Pineview targets, combining
+// Buffered and Vsync permits a queued, VBlank-latched swap. The client
+// must use the same third-buffer discipline even if the server falls back
+// to a synchronous swap. Vsync alone always requests a blocking swap.
 // The next stream may render a third image. The previous front becomes
 // reusable when the next present is acknowledged. Reads of the display,
 // front-buffer access and closing the file retire pending presentation.

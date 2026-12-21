@@ -140,6 +140,7 @@ struct BufferedFlip {
     SurfaceView src;
     uint64_t fence, draws;
     bool overlapped;
+    bool padded = false;
 };
 extern BufferedFlip g_flip, g_mailbox;
 
