@@ -10,6 +10,7 @@
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_vlen.h"
 
 #include <atomic>
 #include <stddef.h>
@@ -223,9 +224,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         B.condBr(B.op2(::Op::Eq, IT_W, maskArg, B.c64(0xf)), bSimd, bScalar);
 
         B.bb = bSimd;
-        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bSimd, IRFunc::zeroLoc, B.c64(4));
-        vl->imm = 4;
-        B.add(vl);
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vloadF = [&](::Inst* addr) {
             ::Inst* i = f->newInst(::Op::VLoad, IT_VF32, bSimd, IRFunc::zeroLoc, addr, vl);
             i->size = 4;
@@ -461,9 +460,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         B.storeRaw(8, zScratch, row0);
         B.storeRaw(8, B.ptrAdd(zScratch, 8), row1);
 
-        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bSimd, IRFunc::zeroLoc, B.c64(4));
-        vl->imm = 4;
-        B.add(vl);
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vload = [&](IType ty, ::Inst* addr) {
             ::Inst* i = f->newInst(::Op::VLoad, ty, bSimd, IRFunc::zeroLoc, addr, vl);
             i->size = 4;
@@ -749,9 +746,7 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
     ::Inst* gOff64 = B.op2(::Op::Shl, IT_W, gVal, B.c64(6));
 
     if (use_vec) {
-        ::Inst* vl = f->newInst(::Op::VLen, IT_W, B.bb, IRFunc::zeroLoc, B.c64(4));
-        vl->imm = 4;
-        B.add(vl);
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vload = [&](::Inst* addr) {
             ::Inst* i = f->newInst(::Op::VLoad, IT_VF32, B.bb, IRFunc::zeroLoc, addr, vl);
             i->size = 4;

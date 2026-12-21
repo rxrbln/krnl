@@ -16,6 +16,7 @@
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_vlen.h"
 
 #include <atomic>
 #include <stddef.h>
@@ -391,9 +392,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     if (simdOver4) {
         Block* bVLoop = f->newBlock();
         Block* bVBody = f->newBlock();
-        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c(4));
-        vl->imm = 4;
-        B.add(vl);
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vsplat = [&](int64_t val) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, B.c(val))); };
         ::Inst* vFF = vsplat(0xff);
         ::Inst* v128 = vsplat(128);
@@ -627,6 +626,81 @@ static RawCacheEntry gFillCache[5];
 static RawCacheEntry gCopyCache;
 } // namespace
 
+// rivr expands MemCopy and MemSet with VLen even on fixed-width SIMD.
+// Share the explicit full-vector loop and scalar tail for those byte rows.
+static void emit_row(Builder& B, const Target& T, uint8_t bytes, ::Inst* dstArg, ::Inst* src,
+                     ::Inst* pxArg, ::Inst* cntArg) {
+    auto* f = B.f;
+    const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16;
+    if (bytes == 1 && (!useVec || T.vec.partial || !(T.features & FT_MISALIGNED) || T.bigEndian)) {
+        B.add(f->newInst(src ? ::Op::MemCopy : ::Op::MemSet, IT_VOID, B.bb, IRFunc::zeroLoc,
+                         dstArg, src ? src : pxArg, cntArg));
+        B.add(f->newInst(::Op::Ret, IT_VOID, B.bb));
+        return;
+    }
+    const unsigned shift = bytes == 4 ? 2 : bytes == 2 ? 1 : 0;
+    auto offset = [&](::Inst* idx) { return shift ? B.op2(::Op::Shl, idx, B.c(shift)) : idx; };
+    ::Inst* n = src ? cntArg : B.op2(::Op::And, cntArg, B.c(0xffffffffll));
+    ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
+    B.storeRaw(sizeof(size_t), iSlot, B.c(0));
+
+    Block* bVecLoop = nullptr;
+    Block* bScalarLoop = f->newBlock();
+    Block* bScalarBody = f->newBlock();
+    Block* bExit = f->newBlock();
+
+    if (useVec) {
+        ::Inst* px32 = pxArg;
+        if (!src && bytes < 4) {
+            const auto mask = bytes == 1 ? 0xff : 0xffff;
+            const auto repeat = bytes == 1 ? 0x01010101 : 0x00010001;
+            px32 = B.op2(::Op::Mul, B.op2(::Op::And, pxArg, B.c(mask)), B.c(repeat));
+        }
+        const uint32_t perVec = 16 / bytes;
+        bVecLoop = f->newBlock();
+        Block* bVecBody = f->newBlock();
+        B.br(bVecLoop);
+
+        B.bb = bVecLoop;
+        ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
+        ::Inst* rem = B.op2(::Op::Sub, n, idx);
+        B.condBr(B.op2(::Op::LeU, B.c(perVec), rem), bVecBody, bScalarLoop);
+
+        B.bb = bVecBody;
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
+        ::Inst* off = offset(idx);
+        ::Inst* vpx;
+        if (src) {
+            vpx = f->newInst(::Op::VLoad, IT_V32, bVecBody, IRFunc::zeroLoc, B.op2(::Op::Add, src, off), vl);
+            vpx->size = 4;
+            B.add(vpx);
+        } else {
+            vpx = B.add(f->newInst(::Op::VSplat, IT_V32, bVecBody, IRFunc::zeroLoc, px32));
+        }
+        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVecBody, IRFunc::zeroLoc, B.op2(::Op::Add, dstArg, off), vpx, vl);
+        vst->size = 4;
+        B.add(vst);
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(perVec)));
+        B.br(bVecLoop);
+    } else {
+        B.br(bScalarLoop);
+    }
+
+    B.bb = bScalarLoop;
+    ::Inst* idxS = B.loadRaw(sizeof(size_t), iSlot);
+    B.condBr(B.op2(::Op::LtU, idxS, n), bScalarBody, bExit);
+
+    B.bb = bScalarBody;
+    ::Inst* offS = offset(idxS);
+    ::Inst* px = src ? B.loadRaw(1, B.op2(::Op::Add, src, offS)) : pxArg;
+    B.storeRaw(bytes, B.op2(::Op::Add, dstArg, offS), px);
+    B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idxS, B.c(1)));
+    B.br(bScalarLoop);
+
+    B.bb = bExit;
+    B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
+}
+
 FillRowFn lookup_fill(uint8_t bytes) {
     if (bytes != 1 && bytes != 2 && bytes != 4) return nullptr;
     while (gCacheLock.test_and_set(std::memory_order_acquire))
@@ -668,64 +742,7 @@ FillRowFn lookup_fill(uint8_t bytes) {
     ::Inst* cntArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     cntArg->imm = 2;
 
-    if (bytes == 1) {
-        ::Inst* ms = f->newInst(::Op::MemSet, IT_VOID, bEntry, IRFunc::zeroLoc, dstArg, pxArg, cntArg);
-        B.add(ms);
-        B.add(f->newInst(::Op::Ret, IT_VOID, bEntry));
-    } else {
-        ::Inst* px32 = bytes == 2
-                           ? B.op2(::Op::Or, B.op2(::Op::And, pxArg, B.c(0xffff)),
-                                   B.op2(::Op::Shl, B.op2(::Op::And, pxArg, B.c(0xffff)), B.c(16)))
-                           : pxArg;
-        ::Inst* n = B.op2(::Op::And, cntArg, B.c(0xffffffffll));
-        ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
-        B.storeRaw(sizeof(size_t), iSlot, B.c(0));
-
-        Block* bVecLoop = nullptr;
-        Block* bScalarLoop = f->newBlock();
-        Block* bScalarBody = f->newBlock();
-        Block* bExit = f->newBlock();
-
-        const bool useVec = (T->features & FT_VEC) && T->vec.width(IT_V32) == 16;
-        if (useVec) {
-            const uint32_t perVec = 16 / bytes;
-            bVecLoop = f->newBlock();
-            Block* bVecBody = f->newBlock();
-            B.br(bVecLoop);
-
-            B.bb = bVecLoop;
-            ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
-            ::Inst* rem = B.op2(::Op::Sub, n, idx);
-            B.condBr(B.op2(::Op::LeU, B.c(perVec), rem), bVecBody, bScalarLoop);
-
-            B.bb = bVecBody;
-            ::Inst* vl = f->newInst(::Op::VLen, IT_W, bVecBody, IRFunc::zeroLoc, B.c(4));
-            vl->imm = 4;
-            B.add(vl);
-            ::Inst* vpx = B.add(f->newInst(::Op::VSplat, IT_V32, bVecBody, IRFunc::zeroLoc, px32));
-            ::Inst* off = bytes == 4 ? B.op2(::Op::Shl, idx, B.c(2)) : B.op2(::Op::Shl, idx, B.c(1));
-            ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVecBody, IRFunc::zeroLoc, B.op2(::Op::Add, dstArg, off), vpx, vl);
-            vst->size = 4;
-            B.add(vst);
-            B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(perVec)));
-            B.br(bVecLoop);
-        } else {
-            B.br(bScalarLoop);
-        }
-
-        B.bb = bScalarLoop;
-        ::Inst* idxS = B.loadRaw(sizeof(size_t), iSlot);
-        B.condBr(B.op2(::Op::LtU, idxS, n), bScalarBody, bExit);
-
-        B.bb = bScalarBody;
-        ::Inst* offS = bytes == 4 ? B.op2(::Op::Shl, idxS, B.c(2)) : B.op2(::Op::Shl, idxS, B.c(1));
-        B.storeRaw(bytes, B.op2(::Op::Add, dstArg, offS), pxArg);
-        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idxS, B.c(1)));
-        B.br(bScalarLoop);
-
-        B.bb = bExit;
-        B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
-    }
+    emit_row(B, *T, bytes, dstArg, nullptr, pxArg, cntArg);
 
     CompileOptions opt;
     opt.optLevel = 2;
@@ -777,9 +794,7 @@ CopyRowFn lookup_copy() {
     srcArg->imm = 1;
     ::Inst* lenArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     lenArg->imm = 2;
-    // rivr's expandMemCopy lowers Op::MemCopy to a 16-byte SIMD VLoad/VStore loop + byte tail.
-    B.add(f->newInst(::Op::MemCopy, IT_VOID, bEntry, IRFunc::zeroLoc, dstArg, srcArg, lenArg));
-    B.add(f->newInst(::Op::Ret, IT_VOID, bEntry));
+    emit_row(B, *T, 1, dstArg, srcArg, nullptr, lenArg);
 
     CompileOptions opt;
     opt.optLevel = 2;

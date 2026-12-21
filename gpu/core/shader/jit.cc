@@ -22,6 +22,7 @@
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_vlen.h"
 
 #include <atomic>
 #include <stddef.h>
@@ -371,7 +372,7 @@ struct Lane4 {
 struct Builder {
     IRFunc* f;
     Block* bb;
-    bool use_vec;
+    bool use_vec, partial;
     ::Inst* vl = nullptr;
     ::Inst* scratch = nullptr;
 
@@ -410,11 +411,7 @@ struct Builder {
         i->imm = idx;
         return add(i);
     }
-    ::Inst* vlen4() {
-        ::Inst* i = f->newInst(::Op::VLen, IT_W, bb, IRFunc::zeroLoc, c64(4));
-        i->imm = 4;
-        return add(i);
-    }
+    ::Inst* vlen4() { return jit_vlen4(*this, partial); }
     Lane4 splatF(::Inst* sc) {
         Lane4 r;
         if (use_vec) r.v[0] = op1(::Op::VSplat, IT_VF32, sc);
@@ -606,7 +603,7 @@ struct Builder {
     }
 };
 
-static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, const Module& m,
+static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -653,7 +650,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, c
         for (uint32_t i = 0; i < num_barriers; ++i) barrierResume[i] = f->newBlock();
     }
 
-    Builder B{f, bEntry, use_vec, nullptr, nullptr};
+    Builder B{f, bEntry, use_vec, partial};
     ::Inst* ctxPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     ctxPtr->imm = 0;
 
@@ -1940,7 +1937,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
 
     const bool is64 = T->wordBits() == 64;
-    if (!emit_shader(M, use_vec, has_fround, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
