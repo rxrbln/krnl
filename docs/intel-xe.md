@@ -1,7 +1,8 @@
 # Intel Xe-LP discrete (DG1) driver: design notes
 
 Design notes for the krnl `intel-xe` driver (`gpu/drivers/intel-xe`). The DG1 has no option ROM with a GOP
-driver, so the driver performs a full display cold init.
+driver, so the driver performs a full display cold init. Battlemage (Xe2 / BMG) bring-up differences are in
+[Battlemage (Xe2_HPG)](#battlemage-xe2_hpg) below.
 
 Citations point at the read-only reference trees:
 
@@ -977,6 +978,46 @@ but the card keeps every limit. Largest errors of `glsuite --precision 64` on a 
 These are samples and no proof. Should another card exceed a limit: a Newton step for `inversesqrt()` takes 5 instructions more,
 10 with a test that keeps the results for 0 and infinity, and `log2()` from the exponent and a polynomial of the mantissa 32 more.
 The exponent plus LOG of the mantissa does not suffice, as its absolute error of 2^-21 is 4 ulp for results between 1 and 2.
+
+## Battlemage (Xe2_HPG)
+
+Working status 2026-12-21 (QEMU with the real B70 PF passed through; real-hardware display not yet):
+
+- **PCI IDs:** `8086:E212` (Arc Pro B50) and `8086:E223` (Arc Pro B70), GMD_ID `0x05008000` (graphics 20.02 Xe2_HPG).
+  The native driver is probed by default. If the UEFI GOP framebuffer is on this GPU but cannot be adopted (see
+  Display), the probe declines so gpu-srv keeps its `boot-fb`; `intel_xe_bmg=1` forces headless takeover.
+- **PF/VF:** `VF_CAP` (`0x1901f8` bit 0) detects a VF. VFs skip pcode, `LMEM_INIT` and forcewake register access.
+  Engine bring-up is exercised on the PF only; the VF needs the GuC-relay path and is untested.
+- **Forcewake:** GT ack moved to `0xDFC`, first GT has only GT+Render domains (`kFwGt`, `kFwRender`).
+- **GGTT:** heap starts at 4 MiB (WOPCM); LMEM GGTT PTEs select PAT index 2 (`WB`) with bit 53. Flushes also
+  use the GuC TLB invalidation descriptor (`0xCF80` bit 6, `0xCF7C` bit 0) when GuC is not running.
+- **PPGTT (5-level!):** Linux's `bmg_desc` has `vm_max_level = 4` even with `va_bits = 48`, so the hardware walk
+  starts at an extra top level: L4 root indexed by VA bits 56:48, then L3 47:39, L2 38:30, L1 29:21 (2 MiB huge
+  leaf) and L0 20:12. Forgetting the root level makes every PPGTT access hang the engine. Leaf PTEs carry
+  `LM`/DM bit 11 and PAT index 3 (bits 3 and 4); non-leaf entries carry PAT0/1 too. The root pointer in
+  `CTX_PDP0` (0x274/0x270) is a PDE: `present | RW | PAT3`.
+- **PAT / MOCS:** PAT has 32 MCR entries (`0x4800..0x481C`, `0x4848..0x48A4`; 16..19 reserved zero), plus
+  `PAT_PTA` at `0x4820`, `PAT_ATS` at `0x47FC`. MCR writes take `STEER_SEMAPHORE` (`0xFD0`) and set
+  `MTL_MCR_SELECTOR` (`0xFD4` bit 31) for multicast. `GLOBAL_MOCS` (`0x4000..0x403C`) has 16 entries (UC index 3,
+  unused entries index 4). `CMD_CCTL` and `BLIT_CCTL` default MOCS index 3.
+- **LRC:** Xe2 layouts in `xe_tables.h` (`kXe2{Rcs,Bcs,Xcs}Offsets`), RCS 4 pages, BCS 2 pages. Exec list descriptors
+  have no class/instance on Xe2; the 16-bit SW context ID is at bit 39 (first context is 2). The ring starts with
+  `MI_ARB_ON_OFF | MI_ARB_ENABLE` (also re-seeded after an engine reset). `CTX_ASID` stays 0 for normal VMs.
+- **BCS0 blitter:** Xe2 has 16-dword `XY_FAST_COLOR_BLT` (depth bits 19:21, MOCS bits 27:24, pitch-1) and
+  `MEM_COPY` (`0x5A`, matrix copy, independent byte pitches, MOCS bits 31:28 / 6:3) instead of
+  `XY_FAST_COPY_BLT`; linear fills and copies use these. `XY_BLOCK_COPY_BLT` for tiles is unimplemented on Xe2
+  (Tile4; Y-tile does not exist), so `blt_tiled` stays false on BMG. BCS0 self-tests pass.
+- **RCS0:** self-test and batch execution pass, and reset works. The DG1 3D pipeline state does not complete a
+  primitive on Xe2 (the end-of-batch `PIPE_CONTROL` stalls waiting for the draw), so `render_init`/`rect_init`
+  are skipped on BMG and `gpu-srv` reports `3d sw` and uses its software 3D backend (`glgears --verify` passes).
+  Native Xe2 3D state is the next big piece.
+- **Display:** The DG1 `Xe2_LPD` display core differences are not implemented yet. When the UEFI GOP
+  framebuffer is inside BAR2 (`PciDevInfo.fb_boot_off`, `fb_boot_bar == 2`), the driver looks up the GGTT
+  run the firmware plane scans out, reserves that GGTT range and the matching VRAM pool, and draws into the
+  firmware framebuffer (`gop-fb` in the info line); otherwise it runs headless at 1920x1080. The GOP mode is
+  fixed. No DP/HDMI modeset, page flip or hardware cursor on BMG yet.
+- **Memory:** BAR2 is mapped write-combining; `wmb()` plus a register write (`VF_CAP`) flushes WC writes before
+  submitting. The pool is capped at 256 MiB (208 MiB usable) because GGTT mapping programs one PTE per 4 KiB page.
 
 ## Hardware status
 

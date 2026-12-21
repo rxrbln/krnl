@@ -26,6 +26,9 @@ inline constexpr uint32_t kSoPrimStorageNeeded0 = 0x5240; // like the one before
 inline constexpr uint32_t kForcewakeMt = 0xa188;              // sanity_check_mmio_access() (intel_uncore.c:2501-2526)
 inline constexpr uint32_t kForcewakeRender = 0xa278, kForcewakeAckRender = 0x0d84;
 inline constexpr uint32_t kForcewakeGt = 0xa188, kForcewakeAckGt = 0x130044;
+inline constexpr uint32_t kForcewakeAckGtMtl = 0x0dfc;        // Xe2/MTL+: FORCEWAKE_ACK_GT_MTL (xe_gt_regs.h:50)
+// SR-IOV VF capability register (xe_regs.h:64, xe_sriov.c:42)
+inline constexpr uint32_t kVfCap = 0x1901f8, kVfCapVf = bit(0);
 inline constexpr uint32_t kForcewakeVdbox0 = 0xa540, kForcewakeAckVdbox0 = 0x0d50;
 inline constexpr uint32_t kForcewakeVdbox2 = 0xa548, kForcewakeAckVdbox2 = 0x0d58;
 inline constexpr uint32_t kForcewakeVebox0 = 0xa560, kForcewakeAckVebox0 = 0x0d70;

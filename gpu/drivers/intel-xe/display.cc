@@ -101,6 +101,14 @@ bool apply_mode(Device& d, Output* o, const ModeTiming& m) {
 
 bool set_mode_hook(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     Device& d = dev(self);
+    if (d.bmg) { // no Xe2 display modeset yet: firmware framebuffer resolution is fixed, otherwise headless
+        if (bpp != 32) return false;
+        if (d.gop_fb) return width == self->width && height == self->height;
+        if (!width || !height || width > kMaxHeadless || height > kMaxHeadless) return false;
+        ModeTiming m;
+        m.hdisplay = static_cast<uint16_t>(width), m.vdisplay = static_cast<uint16_t>(height);
+        return apply_mode(d, nullptr, m);
+    }
     Display& ds = disp(d);
     if (bpp != 32) return false;
     Output* o = ds.active ? ds.active : detect_output(d); // a monitor may be connected by now
@@ -143,6 +151,24 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 
 // Cold display init. Without a monitor the GPU works on a framebuffer nobody sees; setting a mode looks for one again.
 bool display_init(Device& d) {
+    if (d.bmg) { // Xe2 LPD display core differs from DG1; use the firmware framebuffer or stay headless
+        d.disp = gpu::make<Display>();
+        if (!d.disp) return d.fail("display: out of memory");
+        if (d.gop_fb) {
+            FbDev& b = d.base;
+            b.width = d.gop_w, b.height = d.gop_h, b.pitch = d.gop_pitch, b.bpp = 32;
+            b.fb_bytes = static_cast<size_t>(d.gop_pitch) * d.gop_h;
+            auto* px = reinterpret_cast<volatile uint64_t*>(cpu_ptr(d, d.scanout.lmem));
+            for (size_t i = 0, n = b.fb_bytes / 8; i < n; ++i) px[i] = 0;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            d.wr(reg::kVfCap, 0); // flush write-combining writes before the display fetches the framebuffer
+            d.log("display: firmware framebuffer ", b.width, " x ", b.height);
+            return true;
+        }
+        ModeTiming m;
+        m.hdisplay = 1920, m.vdisplay = 1080;
+        return apply_mode(d, nullptr, m);
+    }
     d.disp = gpu::make<Display>();
     if (!d.disp) return d.fail("display: out of memory");
     Display& ds = disp(d);
@@ -162,14 +188,15 @@ bool display_init(Device& d) {
     return apply_mode(d, use, m);
 }
 
-bool display_connected(const Device& d) { return d.disp && d.disp->active; }
+bool display_connected(const Device& d) { return d.disp && (d.disp->active || d.gop_fb); }
 
 void display_hook(Device& d) {
     FbDev& b = d.base;
     b.hw_set_mode = set_mode_hook;
-    b.hw_set_scanout = set_scanout_hook;
+    // The firmware GOP plane is fixed at the start of the pool: present via copies instead of flips.
+    if (!d.gop_fb) b.hw_set_scanout = set_scanout_hook;
     b.scanout_align = kScanoutAlign;
-    b.hw_cursor = true;
+    b.hw_cursor = d.disp && d.disp->cursor.mem;
     b.hw_cursor_set = cursor_set_hook;
     b.hw_cursor_move = cursor_move_hook;
 }

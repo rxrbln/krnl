@@ -52,8 +52,30 @@ void emit_color_blt(Device& d, uint64_t base, uint32_t pitch, uint32_t x, uint32
     ring_emit(d, c);
 }
 
+// Xe2 MEM_COPY (0x5a): byte-granular matrix copy with source/destination pitches (xe_migrate.c emit_mem_copy).
+// Xe2 removed XY_FAST_COPY_BLT; MOCS index 3 is XE2 UC (xe_mocs.c Battlemage).
+void emit_mem_copy(Device& d, uint32_t cpp, uint64_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint64_t src,
+                   uint32_t spitch, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    const uint64_t s = src + uint64_t{sy} * spitch + uint64_t{sx} * cpp;
+    const uint64_t t = dst + uint64_t{dy} * dpitch + uint64_t{dx} * cpp;
+    ring_emit(d, 0x56820008u); // MEM_COPY_CMD | MEM_COPY_MATRIX_COPY | (10 - 2)
+    ring_emit(d, w * cpp - 1);
+    ring_emit(d, h - 1);
+    ring_emit(d, spitch - 1);
+    ring_emit(d, dpitch - 1);
+    ring_emit(d, static_cast<uint32_t>(s));
+    ring_emit(d, static_cast<uint32_t>(s >> 32));
+    ring_emit(d, static_cast<uint32_t>(t));
+    ring_emit(d, static_cast<uint32_t>(t >> 32));
+    ring_emit(d, 3u << 28 | 3u << 3); // source/destination MOCS index 3
+}
+
 void emit_fast_copy(Device& d, uint64_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint64_t src, uint32_t spitch,
                     uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    if (d.bmg) {
+        emit_mem_copy(d, 4, dst, dpitch, dx, dy, src, spitch, sx, sy, w, h);
+        return;
+    }
     ring_emit(d, kXyFastCopyBlt);
     ring_emit(d, kBltDepth32 | dpitch);
     ring_emit(d, dy << 16 | dx);
@@ -72,6 +94,21 @@ uint32_t depth_code(uint32_t cpp) { return (cpp == 16 ? 5u : static_cast<uint32_
 uint32_t surf_dword(const BltSurf& s) { return kBltMocs | (s.tiled_y ? 1u << 30 | (s.pitch / 4 - 1) : s.pitch - 1); }
 
 void emit_fast_color(Device& d, uint32_t cpp, const BltSurf& to, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
+    if (d.bmg) { // Xe2 XY_FAST_COLOR_BLT is 16 dwords; MOCS index in 27:24, depth in 19:21
+        ring_emit(d, (2u << 29 | 0x44u << 22) | depth_code(cpp) | (16 - 2));
+        ring_emit(d, (3u << 24) | ((to.pitch - 1) & 0x3ffffu)); // linear (Tile4 not implemented yet)
+        ring_emit(d, y << 16 | x);
+        ring_emit(d, (y + h) << 16 | (x + w));
+        ring_emit(d, static_cast<uint32_t>(to.addr));
+        ring_emit(d, static_cast<uint32_t>(to.addr >> 32));
+        ring_emit(d, 0); // offsets, destination target memory = local
+        ring_emit(d, c);
+        ring_emit(d, 0);
+        ring_emit(d, 0);
+        ring_emit(d, 0);
+        for (uint32_t i = 0; i < 5; ++i) ring_emit(d, 0);
+        return;
+    }
     ring_emit(d, kXyFastColorBlt | depth_code(cpp));
     ring_emit(d, surf_dword(to));
     ring_emit(d, y << 16 | x);
@@ -84,6 +121,10 @@ void emit_fast_color(Device& d, uint32_t cpp, const BltSurf& to, uint32_t x, uin
 
 void emit_block_copy(Device& d, uint32_t cpp, const BltSurf& to, uint32_t dx, uint32_t dy, const BltSurf& from, uint32_t sx,
                      uint32_t sy, uint32_t w, uint32_t h) {
+    if (d.bmg && !to.tiled_y && !from.tiled_y) {
+        emit_mem_copy(d, cpp, to.addr, to.pitch, dx, dy, from.addr, from.pitch, sx, sy, w, h);
+        return;
+    }
     const uint64_t dst = to.addr, src = from.addr;
     ring_emit(d, kXyBlockCopyBlt | depth_code(cpp));
     ring_emit(d, surf_dword(to));
@@ -115,9 +156,10 @@ bool wide_ok(const Device& d, uint64_t off, uint32_t pitch, uint32_t x, uint32_t
 
 bool fill(Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
     if (!rect_ok(d, cpp, off, pitch, x, y, w, h)) return false;
-    if (!ring_begin(d, cpp == 4 ? 7 : 11)) return false;
+    const uint32_t cmds = d.bmg ? 16 : (cpp == 4 ? 7 : 11); // Xe2 XY_FAST_COLOR_BLT is 16 dwords
+    if (!ring_begin(d, cmds)) return false;
     emit_invalidate(d);
-    if (cpp == 4 && !d.blt_fast32) emit_color_blt(d, d.scanout.gtt + off, pitch, x, y, w, h, c);
+    if (cpp == 4 && !d.blt_fast32 && !d.bmg) emit_color_blt(d, d.scanout.gtt + off, pitch, x, y, w, h, c);
     else emit_fast_color(d, cpp, {d.scanout.gtt + off, pitch}, x, y, w, h, c);
     return emit_fini(d);
 }
@@ -283,7 +325,8 @@ bool first_request(Device& d) {
     emit_invalidate(d);
     ring_emit(d, kMiLri1);
     ring_emit(d, kBlitCctl);
-    ring_emit(d, 1u << 1 << 8 | 1u << 1); // BLIT_CCTL_MOCS(1, 1)
+    // BLIT_CCTL MOCS index: DG1 UC is 1, Xe2 UC is 3 (xe_mocs.c)
+    ring_emit(d, d.bmg ? (3u << 1 << 8 | 3u << 1) : (1u << 1 << 8 | 1u << 1));
     ring_emit(d, kMiNoop);
     return emit_fini(d) && wait_idle(d);
 }
@@ -374,6 +417,7 @@ bool tiled_test(Device& d, uint32_t cpp) {
 
 bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32_t dy, const BltSurf& src, uint32_t sx,
               uint32_t sy, uint32_t w, uint32_t h) {
+    if (d.bmg && (dst.tiled_y || src.tiled_y)) return false; // no Y-tile blits on Xe2 yet
     if (!w || !h || dst.pitch > kMaxBlockPitch || src.pitch > kMaxBlockPitch || (dst.addr | src.addr) & 63 || dx + w > kMaxPos ||
         sx + w > kMaxPos || dy + h > kMaxPos || sy + h > kMaxPos)
         return false;
@@ -397,7 +441,8 @@ bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32
 }
 
 bool blt_fill(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel) {
-    if (!w || !h || dst.pitch > kMaxBlockPitch || dst.addr & 63 || x + w > kMaxPos || y + h > kMaxPos || !ring_begin(d, 11)) return false;
+    const uint32_t cmds = d.bmg ? 16 : 11;
+    if (!w || !h || dst.pitch > kMaxBlockPitch || dst.addr & 63 || x + w > kMaxPos || y + h > kMaxPos || !ring_begin(d, cmds)) return false;
     emit_invalidate(d);
     emit_fast_color(d, bytes, dst, x, y, w, h, pixel);
     return emit_fini(d);
@@ -407,7 +452,9 @@ bool blt_init(Device& d) {
     auto* e = gpu::make<Engine>();
     if (!e) return d.fail("blt: out of memory");
     e->name = "bcs0", e->kind = EngineKind::kCopy, e->base = kBase, e->tlb_inv = kBltTlbInv;
-    e->offsets = tables::kGen12XcsOffsets, e->lrc_pages = kLrcPages, e->ring_bytes = kRingBytes;
+    e->offsets = d.bmg ? tables::kXe2BcsOffsets : tables::kGen12XcsOffsets;
+    e->lrc_pages = d.bmg ? 2 : kLrcPages; // Xe2: PPHWSP + 1 state page (xe_gt_lrc_size)
+    e->ring_bytes = kRingBytes;
     e->setup = first_request;
     d.bcs = e;
     if (!engine_start(d, *e)) return false;
@@ -418,8 +465,9 @@ bool blt_init(Device& d) {
     }
     d.blt_narrow = fast_test(d, 1) && fast_test(d, 2);
     d.blt_fast32 = true, d.blt_fast32 = fast_test(d, 4);
-    d.blt_tiled = true;
-    for (uint32_t cpp = 1; cpp <= 16; cpp *= 2) d.blt_tiled = d.blt_tiled && tiled_test(d, cpp);
+    d.blt_tiled = !d.bmg; // Xe2 tiling support (Tile4) not implemented yet
+    if (!d.bmg)
+        for (uint32_t cpp = 1; cpp <= 16; cpp *= 2) d.blt_tiled = d.blt_tiled && tiled_test(d, cpp);
     if (!e->ok) return d.fail("blt: fast colour or block copy commands did not complete");
     d.log("blt: BCS0 up, self-test ok, seqno ", e->seqno);
     return true;

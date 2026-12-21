@@ -64,6 +64,37 @@ public:
         return 0;
     }
 
+    // Remove [base, base + size) from the free list (e.g. a firmware framebuffer kept for scanout).
+    void reserve(uint64_t base, uint64_t size) {
+        if (!size) return;
+        const uint64_t end = base + size;
+        for (Node** pp = &free_; *pp;) {
+            Node* n = *pp;
+            const uint64_t nb = n->base, ne = nb + n->size;
+            if (ne <= base || nb >= end) {
+                pp = &n->next;
+                continue;
+            }
+            if (nb < base && end < ne) { // split into a head and a tail
+                Node* tail = make(end, ne - end, n->next);
+                if (!tail) return;
+                n->size = base - nb;
+                n->next = tail;
+                pp = &tail->next;
+            } else if (nb < base) {
+                n->size = base - nb;
+                pp = &n->next;
+            } else if (end < ne) {
+                n->base = end;
+                n->size = ne - end;
+                pp = &n->next;
+            } else {
+                *pp = n->next;
+                usr::free(n);
+            }
+        }
+    }
+
     // Remove any free space below new_base (e.g. when a mode switch grows the front buffer).
     void reserve_below(uint64_t new_base) {
         while (free_ && free_->base < new_base) {

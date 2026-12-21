@@ -189,7 +189,9 @@ bool rcs_init(Device& d) {
     auto* e = gpu::make<Engine>();
     if (!e) return d.fail("rcs: out of memory");
     e->name = "rcs0", e->kind = EngineKind::kRender, e->base = T::RENDER_RING_BASE, e->tlb_inv = T::GEN12_GFX_TLB_INV_CR;
-    e->offsets = tables::kGen12RcsOffsets, e->lrc_pages = kLrcPages, e->ring_bytes = kRingBytes;
+    e->offsets = d.bmg ? tables::kXe2RcsOffsets : tables::kGen12RcsOffsets;
+    e->lrc_pages = d.bmg ? 4 : kLrcPages; // Xe2: PPHWSP + 3 state pages (xe_gt_lrc_size)
+    e->ring_bytes = kRingBytes;
     e->setup = first_request;
     d.rcs = e;
     if (!engine_start(d, *e)) return false;

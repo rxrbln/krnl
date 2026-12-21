@@ -51,6 +51,10 @@ struct Device {
     Sys sys;
     uint16_t devid = 0;
     uint32_t bdf = 0; // PCI address
+    bool bmg = false; // Battlemage (Xe2, 20.x): MTL+ forcewake ack, different engines/display
+    bool vf = false;  // SR-IOV VF: no pcode/forcewake access (Linux IS_SRIOV_VF)
+    bool gop_fb = false; // scans out the firmware GOP framebuffer inside BAR2 (no Xe2 modeset yet)
+    uint32_t gop_w = 0, gop_h = 0, gop_pitch = 0;
     volatile uint8_t* lmem_cpu = nullptr; // BAR2, CPU view of LMEM [0, lmem_bar)
     uint64_t lmem_end = 0;  // end of usable LMEM; above lmem_bar only the GPU reaches it
     uint64_t lmem_bar = 0;                // CPU-mapped bytes of BAR2
@@ -134,6 +138,7 @@ bool ggtt_init(Device& d, uint64_t gsm_bytes);
 Mem lmem_alloc(Device& d, uint64_t size, uint64_t align, bool cpu_visible);
 void lmem_free(Device& d, Mem& m);
 bool ggtt_map(Device& d, Mem& m, uint64_t align = kPage);
+bool ggtt_map_at(Device& d, Mem& m); // map at the preset m.gtt
 void ggtt_flush(Device& d);
 [[nodiscard]] inline volatile uint8_t* cpu_ptr(const Device& d, uint64_t lmem) { return d.lmem_cpu + lmem; }
 Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible); // from the driver's share, mapped

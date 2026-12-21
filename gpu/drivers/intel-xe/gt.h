@@ -21,11 +21,14 @@ inline constexpr uint32_t kMiFlushDw = 0x13000002, kFlushStoreIndex = 1u << 21, 
 inline constexpr uint32_t kFlushOpStoreDw = 1u << 14, kFlushUseGtt = 1u << 2;
 
 struct PpgttPdp;
+struct PpgttPml4;
 
-// 4-level PPGTT shared by every context; GPU VA = GGTT address of each mapping.
+// PPGTT shared by every context; GPU VA = GGTT address of each mapping.
+// DG1 is 4-level (root = L3); Battlemage is 5-level (root = L4, vm_max_level = 4).
 struct Ppgtt {
-    Mem pml4;
-    PpgttPdp* pdp[512]{};
+    Mem root;
+    PpgttPml4* l3[512]{}; // BMG: L4 entries (VA bits 56:48) -> L3 directories
+    PpgttPdp* pdp[512]{}; // DG1: L3 entries (VA bits 47:39) -> PDP directories
 };
 
 enum class EngineKind : uint8_t { kRender, kCopy };

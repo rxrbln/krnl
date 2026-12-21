@@ -36,11 +36,15 @@ constexpr FwRegs kFwRegs[kFwDomains] = {
 };
 static_assert(tables::kFwRender == kFwRender && tables::kFwGt == kFwGt && tables::kFwVebox0 == kFwVebox0);
 
+uint32_t fw_ack(const Device& d, uint32_t dom) {
+    return dom == 1 && d.bmg ? reg::kForcewakeAckGtMtl : kFwRegs[dom].ack; // xe_force_wake_init_gt()
+}
+
 constexpr uint32_t masked_en(uint32_t b) { return b << 16 | b; }
 constexpr uint32_t masked_dis(uint32_t b) { return b << 16; }
 
 bool wait_ack(const Device& d, uint32_t dom, uint32_t bit, bool set) {
-    return d.wait(kFwRegs[dom].ack, bit, set ? bit : 0, reg::kForcewakeAckTimeoutMs * 1000);
+    return d.wait(fw_ack(d, dom), bit, set ? bit : 0, reg::kForcewakeAckTimeoutMs * 1000);
 }
 
 // fw_domain_wait_ack_with_fallback(): kick the ack state machine with the fallback bit (intel_uncore.c:212-251).
@@ -51,7 +55,7 @@ bool wait_ack_fallback(const Device& d, uint32_t dom, bool set) {
         d.wr(kFwRegs[dom].set, masked_en(reg::kForcewakeKernelFallback));
         d.delay_us(10 * pass);
         (void)wait_ack(d, dom, reg::kForcewakeKernelFallback, true);
-        const bool ok = ((d.rd(kFwRegs[dom].ack) & reg::kForcewakeKernel) != 0) == set;
+        const bool ok = ((d.rd(fw_ack(d, dom)) & reg::kForcewakeKernel) != 0) == set;
         d.wr(kFwRegs[dom].set, masked_dis(reg::kForcewakeKernelFallback));
         if (ok) return true;
     }
@@ -92,15 +96,18 @@ uint32_t fw_domains_for(uint32_t reg) {
 // Domains of the DG1 engines RCS, BCS, VCS0, VCS2, VECS0 (i915_pci.c:666-668), reset without waiting for acks
 // (WaRsClearFWBitsAtReset, fw_domain_reset() intel_uncore.c:138-151).
 void fw_init(Device& d) {
-    d.fw_present = kFwRender | kFwGt | kFwVdbox0 | kFwVdbox2 | kFwVebox0;
+    // The primary GT on Battlemage has only RCS/BCS/CCS; media is a separate GT at 0x380000.
+    d.fw_present = d.bmg ? (kFwRender | kFwGt) : (kFwRender | kFwGt | kFwVdbox0 | kFwVdbox2 | kFwVebox0);
+    if (d.vf) d.fw_present = 0; // Linux xe skips all forcewake register access on VFs
     for (uint32_t i = 0; i < kFwDomains; ++i) {
         d.fw_count[i] = 0;
-        d.wr(kFwRegs[i].set, masked_dis(0xefff));
+        if (d.fw_present & (1u << i)) d.wr(kFwRegs[i].set, masked_dis(0xefff));
     }
 }
 
 // fw_domains_get_with_fallback(): request all domains, then wait for every ack (intel_uncore.c:332-352).
 bool fw_get(Device& d, uint32_t domains) {
+    if (d.vf) return true; // __domain_ctl/__domain_wait are no-ops for VFs
     uint32_t wake = 0;
     for (uint32_t i = 0; i < kFwDomains; ++i)
         if ((domains & d.fw_present & (1u << i)) && d.fw_count[i]++ == 0) wake |= 1u << i;
@@ -120,6 +127,7 @@ bool fw_get(Device& d, uint32_t domains) {
 }
 
 void fw_put(Device& d, uint32_t domains) {
+    if (d.vf) return;
     for (uint32_t i = 0; i < kFwDomains; ++i)
         if ((domains & d.fw_present & (1u << i)) && d.fw_count[i] && --d.fw_count[i] == 0)
             d.wr(kFwRegs[i].set, masked_dis(reg::kForcewakeKernel));

@@ -10,7 +10,8 @@
 
 namespace fb::xe {
 
-// PPGTT directories below the PML4: 512 entries per 4 KiB table (gen8 format).
+// PPGTT directories below the root: 512 entries per 4 KiB table (gen8 format).
+// DG1 is 4-level (root = L3, bits 47:39); Battlemage is 5-level (root = L4, bits 56:48, then L3).
 struct PpgttPd {
     Mem mem;
     Mem pt[512];
@@ -19,13 +20,18 @@ struct PpgttPdp {
     Mem mem;
     PpgttPd* pd[512];
 };
+struct PpgttPml4 {
+    Mem mem;
+    PpgttPdp* pdp[512];
+};
 
 namespace {
 
 namespace T = tables::i915;
 
 // Engine registers relative to the engine base (L/gt/intel_engine_regs.h).
-constexpr uint32_t kRingHead = 0x34, kHwsPga = 0x80, kHwstam = 0x98, kMiMode = 0x9c, kEir = 0xb0, kEmr = 0xb4;
+constexpr uint32_t kRingTail = 0x30, kRingHead = 0x34, kRingCtl = 0x3c;
+constexpr uint32_t kHwsPga = 0x80, kHwstam = 0x98, kMiMode = 0x9c, kEir = 0xb0, kEmr = 0xb4;
 constexpr uint32_t kEsr = 0xb8, kCmdCctl = 0xc4, kExeclistStatusLo = 0x234, kRingMode = 0x29c, kCsbPtr = 0x3a0;
 constexpr uint32_t kActhd = 0x74, kElsq = 0x510, kElCtrl = 0x550, kCsbMmio0 = 0x370, kCsbMmio6 = 0x3c0;
 constexpr uint32_t kResetCtl = 0xd0, kResetRequest = 1, kResetReady = 2, kResetCatError = 4;
@@ -65,31 +71,45 @@ void wr_entry(Device& d, const Mem& table, uint32_t idx, uint64_t v) {
     put(p + 1, static_cast<uint32_t>(v >> 32));
 }
 
-// Walk and populate PML4 -> PDP -> PD -> PT for one 4 KiB page, or down to the PD for a 2 MiB one; pte 0 clears.
+// Walk and populate (L4 ->) L3 -> PDP -> PD -> PT for one 4 KiB page, or down to the PD for a 2 MiB one; pte 0 clears.
 bool set_pte(Device& d, uint64_t va, uint64_t pte, bool big) {
     Ppgtt& g = *d.ppgtt;
-    const uint32_t i4 = va >> 39 & 511, i3 = va >> 30 & 511, i2 = va >> 21 & 511, i1 = va >> 12 & 511;
-    PpgttPdp*& pdp = g.pdp[i4];
+    const uint32_t i5 = va >> 48 & 511, i4 = va >> 39 & 511, i3 = va >> 30 & 511, i2 = va >> 21 & 511,
+                   i1 = va >> 12 & 511;
+    // Xe2 non-leaf PDE/PDP entries carry PAT index 3 (XE_CACHE_NONE) in the PDE PAT0/1 bits (xe_vm.c:1433-1441).
+    const uint64_t pde_flags = kPteRw | kPteP | (d.bmg ? kPtePat3 : 0);
+    // Xe2 (Battlemage, vm_max_level = 4) has a fifth top level indexed by VA bits 56:48.
+    PpgttPml4* pml4 = nullptr;
+    if (d.bmg) {
+        PpgttPml4*& parent = g.l3[i5];
+        if (!parent) {
+            if (!pte) return true;
+            if (!(parent = gpu::make<PpgttPml4>()) || !(parent->mem = table_page(d))) return false;
+            wr_entry(d, g.root, i5, parent->mem.lmem | pde_flags);
+        }
+        pml4 = parent;
+    }
+    PpgttPdp*& pdp = d.bmg ? pml4->pdp[i4] : g.pdp[i4];
     if (!pdp) {
         if (!pte) return true;
         if (!(pdp = gpu::make<PpgttPdp>()) || !(pdp->mem = table_page(d))) return false;
-        wr_entry(d, g.pml4, i4, pdp->mem.lmem | kPteRw | kPteP);
+        wr_entry(d, d.bmg ? pml4->mem : g.root, i4, pdp->mem.lmem | pde_flags);
     }
     PpgttPd*& pd = pdp->pd[i3];
     if (!pd) {
         if (!pte) return true;
         if (!(pd = gpu::make<PpgttPd>()) || !(pd->mem = table_page(d))) return false;
-        wr_entry(d, pdp->mem, i3, pd->mem.lmem | kPteRw | kPteP);
+        wr_entry(d, pdp->mem, i3, pd->mem.lmem | pde_flags);
     }
     Mem& pt = pd->pt[i2];
     if (big) { // a table from earlier small pages of this range comes back when the large one goes
-        wr_entry(d, pd->mem, i2, pte ? pte | kPdePs2M : pt ? pt.lmem | kPteRw | kPteP : 0);
+        wr_entry(d, pd->mem, i2, pte ? pte | kPdePs2M : pt ? pt.lmem | pde_flags : 0);
         return true;
     }
     if (!pt) {
         if (!pte) return true;
         if (!(pt = table_page(d))) return false;
-        wr_entry(d, pd->mem, i2, pt.lmem | kPteRw | kPteP);
+        wr_entry(d, pd->mem, i2, pt.lmem | pde_flags);
     }
     wr_entry(d, pt, i1, pte);
     return true;
@@ -125,13 +145,18 @@ void wr(Engine& e, uint32_t r, uint32_t v) { e.d->wr(e.base + r, v); }
 
 // reset_csb_pointers() (L/gt/intel_execlists_submission.c:2804-2843).
 void csb_reset(Engine& e) {
+    Device& d = *e.d;
     const uint32_t reset = kCsbEntries - 1;
-    wr(e, kCsbPtr, 0xffffu << 16 | reset << 8 | reset);
-    (void)rd(e, kCsbPtr);
+    if (!d.bmg) { // 0x3a0 is not the Xe2 CSB pointer (readback 0xf00f); leave it alone for now
+        wr(e, kCsbPtr, 0xffffu << 16 | reset << 8 | reset);
+        (void)rd(e, kCsbPtr);
+    }
     put(hws(e) + kHwsCsbWrite, reset);
     for (uint32_t i = 0; i < kCsbEntries * 2; ++i) hws(e)[kHwsCsb + i] = ~0u;
-    wr(e, kCsbPtr, 0xffffu << 16 | reset << 8 | reset);
-    (void)rd(e, kCsbPtr);
+    if (!d.bmg) {
+        wr(e, kCsbPtr, 0xffffu << 16 | reset << 8 | reset);
+        (void)rd(e, kCsbPtr);
+    }
     e.csb_head = reset;
 }
 
@@ -188,9 +213,20 @@ bool submit(Engine& e) {
     if (e.pending) return false;
     put(lrc_regs(e) + kCtxRingTail + 1, e.tail);
     wmb();
+    // xe_device_wmb(): on discrete GPUs wmb() alone does not flush WC writes to LMEM, a register write does.
+    if (d.bmg) d.wr(reg::kVfCap, 0);
     const uint32_t cls = e.kind == EngineKind::kRender ? kRenderClass : kCopyClass;
-    const uint64_t desc = (e.lrc.gtt & 0xfffff000u) | 0x18 | 0x100 | 1 | (e.first ? 4u : 0u) |
-                          static_cast<uint64_t>(e.ctx_id << 5 | 0u << 16 | cls << 29) << 32;
+    uint64_t desc;
+    if (d.bmg) {
+        // Xe2: no class/instance in the descriptor, SW context ID at bit 39 (xe_execlist.c:39).
+        desc = (e.lrc.gtt & 0xfffff000u) | 0x18 | 0x100 | 1 |
+               (static_cast<uint64_t>(e.ctx_id + 1) << 39); // xe_execlist.c: first ctx id is 2
+        wr(e, kHwsPga, static_cast<uint32_t>(e.hwsp.gtt));
+        (void)rd(e, kHwsPga);
+    } else {
+        desc = (e.lrc.gtt & 0xfffff000u) | 0x18 | 0x100 | 1 | (e.first ? 4u : 0u) |
+               static_cast<uint64_t>(e.ctx_id << 5 | 0u << 16 | cls << 29) << 32;
+    }
     e.first = false;
     wr(e, kElsq + 8, 0);
     wr(e, kElsq + 12, 0);
@@ -248,8 +284,9 @@ void lrc_init(Engine& e) {
     put(regs + kCtxRingTail + 1, 0);
     put(regs + kCtxRingStart + 1, static_cast<uint32_t>(e.ring.gtt));
     put(regs + kCtxRingCtl + 1, static_cast<uint32_t>(e.ring_bytes - kPage) | 1);
-    put(regs + kCtxPdp0Udw + 1, static_cast<uint32_t>(d.ppgtt->pml4.lmem >> 32));
-    put(regs + kCtxPdp0Ldw + 1, static_cast<uint32_t>(d.ppgtt->pml4.lmem));
+    put(regs + kCtxPdp0Udw + 1, static_cast<uint32_t>(d.ppgtt->root.lmem >> 32));
+    // Xe2 expects a PDE (present|RW|PAT) in CTX_PDP0 (xe_vm_pdp4_descriptor / xelp_pde_encode_bo).
+    put(regs + kCtxPdp0Ldw + 1, static_cast<uint32_t>(d.ppgtt->root.lmem) | (d.bmg ? kPteRw | kPteP | kPtePat3 : 0u));
     put(regs + kCtxMiMode + 1, reg::masked_dis(kStopRing));
     // RPCS: one slice, slice power gating only on gen12 (intel_sseu_make_rpcs(), gen12_sseu_info_init()).
     if (e.kind == EngineKind::kRender)
@@ -259,7 +296,9 @@ void lrc_init(Engine& e) {
 // execlists engine resume (L/gt/intel_execlists_submission.c:2854-2963) and engine_fake_wa_init CMD_CCTL.
 void engine_hw_init(Engine& e) {
     Device& d = *e.d;
-    wr(e, kCmdCctl, reg::masked_field(0x3fff, 1u << 1 << 7 | 1u << 1)); // default MOCS index 1 (UC)
+    // default MOCS index: DG1 UC is 1, Xe2 UC is 3
+    wr(e, kCmdCctl, reg::masked_field(0x3fff, d.bmg ? (3u << 8 | 3u << 1) : (1u << 1 << 7 | 1u << 1)));
+    if (d.bmg) wr(e, e.base + 0xd4, reg::masked_en(1u << 7)); // CSFE_CHICKEN1 Priority_Mem_Read
     csb_reset(e);
     wr(e, kHwstam, ~0u);
     wr(e, kRingMode, reg::masked_en(kDisableLegacyMode));
@@ -272,8 +311,21 @@ void engine_hw_init(Engine& e) {
     wr(e, kEmr, ~1u);
 }
 
+// MCR multicast write on MTL+: hold the steering semaphore with the multicast bit set (xe_gt_mcr.c:700-895).
+void mcr_multicast_write(Device& d, uint32_t reg, uint32_t v) {
+    (void)d.wait(0xfd0, 1, 1, 100); // STEER_SEMAPHORE
+    d.wr(0xfd4, 1u << 31);          // MTL_MCR_SELECTOR: multicast
+    d.wr(reg, v);
+    d.wr(0xfd0, 1);
+}
+
 // LNCFCMOCS, which the render domain reset clears (intel_mocs.c:615-684)
 void l3_mocs(Device& d) {
+    if (d.bmg) { // Xe2: GLOB_MOCS (MCR), 16 entries; UC is index 3, unused entries take index 4 (xe_mocs.c)
+        static constexpr uint32_t kMocs[] = {0x00C, 0x10C, 0x130, 0x13C, 0x100};
+        for (uint32_t i = 0; i < 16; ++i) mcr_multicast_write(d, 0x4000 + 4 * i, i < 5 ? kMocs[i] : kMocs[4]);
+        return;
+    }
     auto l3cc = [](uint32_t idx, uint32_t unused) {
         for (const auto& e : tables::kDg1Mocs)
             if (e.index == idx) return e.l3cc;
@@ -320,6 +372,13 @@ bool domain_reset(Device& d, EngineKind kind, uint32_t base, const char* name) {
     return ok;
 }
 
+// xe_lrc_ctx_init(): the ring starts with MI_ARB_ON_OFF | MI_ARB_ENABLE.
+void seed_ring(Engine& e) {
+    if (!e.d->bmg) return;
+    ring_emit(e, kMiArbOnOff | 1);
+    ring_emit(e, kMiNoop);
+}
+
 // Recovers an engine whose request does not complete: reset, then a new context. Unfinished requests are lost and
 // count as complete.
 bool engine_reset(Engine& e) {
@@ -338,6 +397,7 @@ bool engine_reset(Engine& e) {
         if (e.kind == EngineKind::kRender) l3_mocs(d);
         lrc_init(e);
         engine_hw_init(e);
+        seed_ring(e);
         engine_tlb_invalidate(e);
         e.ok = true;
         ok = e.setup(d);
@@ -473,11 +533,29 @@ uint32_t seqno_done(Engine& e) {
 
 void engine_dump(Engine& e) {
     Device& d = *e.d;
+    if (d.bmg) {
+        d.log(e.name, ~0ull, ": ELSP lo ", rd(e, kElsq));
+        d.log(e.name, ~0ull, ": ELSP hi ", rd(e, kElsq + 4));
+        d.log(e.name, ~0ull, ": CUR_LRCA ", rd(e, 0x240));
+        d.log(e.name, ~0ull, ": HWS_PGA ", rd(e, kHwsPga));
+        d.log(e.name, ~0ull, ": ring ctl ", rd(e, kRingCtl));
+        d.log(e.name, ~0ull, ": ring tail ", rd(e, kRingTail));
+        d.log(e.name, ~0ull, ": ring start ", rd(e, 0x38));
+        d.log(e.name, ~0ull, ": hws10 ", (uint64_t{ld(hws(e) + kHwsCsb + 1)} << 32) | ld(hws(e) + kHwsCsb));
+        d.log(e.name, ~0ull, ": hwsw ", ld(hws(e) + kHwsCsbWrite));
+        d.log(e.name, ~0ull, ": fault ", d.rd(0xcec4));
+        d.log(e.name, ~0ull, ": fault d0 ", d.rd(0xceb8));
+        d.log(e.name, ~0ull, ": fault d1 ", d.rd(0xcebc));
+        d.log(e.name, ~0ull, ": IPEHR ", rd(e, 0x68));
+        d.log(e.name, ~0ull, ": DMA_FADD ", rd(e, 0x78));
+        d.log(e.name, ~0ull, ": CSPTR ", rd(e, 0x3a0));
+    }
     d.log(e.name, ~0ull, ": HEAD ", rd(e, kRingHead));
     d.log(e.name, ~0ull, ": ACTHD ", rd(e, kActhd));
     d.log(e.name, ~0ull, ": EIR ", rd(e, kEir));
     d.log(e.name, ~0ull, ": ESR ", rd(e, kEsr));
     d.log(e.name, ~0ull, ": EXECLIST_STATUS ", rd(e, kExeclistStatusLo));
+    d.log(e.name, ~0ull, ": EXECLIST_STATUS_HI ", rd(e, kExeclistStatusLo + 4));
     d.log(e.name, ~0ull, ": seqno ", ld(hws(e) + kHwsSeqno));
 }
 
@@ -642,17 +720,39 @@ void gt_set_max_clock(Device& d) {
 bool engines_stop(Device& d) {
     const FwGuard fw(d, kFwGt | kFwRender);
     if (!fw.ok()) return false;
+    if (d.bmg) { // xe do_gt_reset(): GRDOM_FULL clears GuC/boot-firmware engine state too
+        d.wr(kGdrst, 1);
+        if (!d.wait(kGdrst, 1, 0, 5000)) {
+            d.log("gt: full reset timeout, GDRST ", d.rd(kGdrst));
+            return false;
+        }
+        return true;
+    }
     const bool rcs = domain_reset(d, EngineKind::kRender, T::RENDER_RING_BASE, "rcs0");
     return domain_reset(d, EngineKind::kCopy, kBcsBase, "bcs0") && rcs;
 }
 
-// GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS and the PPGTT.
+// GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS/GLOBAL_MOCS and the PPGTT.
 bool gt_init(Device& d) {
     if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
-    static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
-    for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
+    if (d.bmg) {
+        // Xe2 PAT entries 0..31 (xe_pat.c xe2_pat_table; MCR registers, entries 16..19 reserved).
+        static constexpr uint32_t kPatXe2[] = {
+            0x00C, 0x00E, 0x00F, 0x03C, 0x032, 0x03E, 0x41C, 0x033, 0x030, 0x20C, 0x230, 0x61C, 0x23C, 0x000, 0x200, 0x614,
+            0x000, 0x000, 0x000, 0x000, 0x04C, 0x24C, 0x04E, 0x04F, 0x08C, 0x28C, 0x08E, 0x08F, 0x0CC, 0x2CC, 0x0CE, 0x0CF};
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t addr = i < 8 ? 0x4800 + i * 4 : 0x4848 + (i - 8) * 4;
+            mcr_multicast_write(d, addr, kPatXe2[i]);
+        }
+        // Page-table access and ATS PAT modes (xe_pat.c xe2_pat_pta / xe2_pat_ats)
+        mcr_multicast_write(d, 0x4820, 0x00C);
+        mcr_multicast_write(d, 0x47fc, 0x00F);
+    } else {
+        static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
+        for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
+    }
     l3_mocs(d);
-    if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->pml4 = table_page(d))) return d.fail("gt: PPGTT allocation failed");
+    if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->root = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
     gt_set_max_clock(d);
@@ -672,6 +772,7 @@ bool engine_start(Device& d, Engine& e) {
     if (!ggtt_map(d, e.hwsp) || !ggtt_map(d, e.ring) || !ggtt_map(d, e.lrc)) return d.fail("engine: GGTT mapping failed");
     lrc_init(e);
     engine_hw_init(e);
+    seed_ring(e);
     engine_tlb_invalidate(e);
     e.ok = true;
     return true;

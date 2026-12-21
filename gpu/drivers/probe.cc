@@ -128,6 +128,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendIntel, 0x4905u, probe_intel_xe_pci}, {abi::kPciVendIntel, 0x4906u, probe_intel_xe_pci},
     {abi::kPciVendIntel, 0x4907u, probe_intel_xe_pci}, {abi::kPciVendIntel, 0x4908u, probe_intel_xe_pci},
     {abi::kPciVendIntel, 0x4909u, probe_intel_xe_pci},
+    // Intel Battlemage G21/G31 (Xe2 discrete): Arc Pro B50 0xE212, Arc Pro B70 0xE223.
+    {abi::kPciVendIntel, 0xE212u, probe_intel_xe_pci}, {abi::kPciVendIntel, 0xE223u, probe_intel_xe_pci},
     {abi::kPciVendVirtio, abi::kPciDevVirtioGpuModern, probe_virtio_gpu_pci},
 };
 
@@ -166,6 +168,9 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
     // Prefetchable BARs are VRAM apertures: map them write-combining (VirtIO keeps its config BAR uncached).
     q.aux[1] = (parse_hex_n(ln + 8, 4) == abi::kPciVendVirtio) ? 0u : (1u << abi::kPciNumBars) - 1u;
+    // Intel Xe: BAR0 holds registers and the GGTT PTE array and must stay uncached (Linux maps MMIO UC);
+    // BAR2 is the prefetchable LMEM aperture and stays write-combining.
+    if (probe == probe_intel_xe_pci) q.aux[1] = 1u << 2;
     // Pineview has registers in BAR0 and page table entries in BAR3. Only the aperture allows combined writes.
     const uint32_t pnv_dev = parse_hex_n(ln + 13, 4);
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
@@ -192,12 +197,16 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
+        bool bmg = false;
         for (size_t i = 0; i < count; ++i) {
             const auto& drv = table[i];
             if (drv.vendor == vend && drv.device == did) {
                 if (FbDev* d = map_and_probe(ring, ln, drv.probe)) return d;
+                // Battlemage must never fall through to the legacy integrated Intel display driver.
+                if (vend == abi::kPciVendIntel && (did == 0xE212u || did == 0xE223u)) bmg = true;
             }
         }
+        if (bmg) continue;
         if (table == kNativeGpuDrivers && vend == abi::kPciVendAti && abi::pci_is_amd_gcn(did)) {
             if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
         }
