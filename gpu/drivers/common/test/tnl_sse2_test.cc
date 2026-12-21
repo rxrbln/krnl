@@ -1,3 +1,4 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // clang++ -O2 -std=c++20 -Igpu gpu/drivers/common/test/tnl_sse2_test.cc -o /tmp/tnl-test
 #include "drivers/common/tnl_sse2.h"
