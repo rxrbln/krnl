@@ -253,13 +253,13 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
-            return handle_map(t, sqe);
+            return handle_map(t, sqe, should_resched);
         case abi::OpCode::kUnmap:
             return handle_unmap(t, sqe);
         case abi::OpCode::kRemap:
             return handle_remap(t, sqe);
         case abi::OpCode::kAdvise:
-            return handle_advise(t, sqe);
+            return handle_advise(t, sqe, should_resched);
         case abi::OpCode::kPipe:
             return handle_pipe(t, sqe);
         case abi::OpCode::kSocketPair:

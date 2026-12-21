@@ -224,7 +224,7 @@ uint32_t new_req_id() {
     return id;
 }
 
-bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high) {
+bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high, const abi::Sqe* reply) {
     if (i >= g_task_count) return false;
     Task& t = g_tasks[i];
     if (t.state != TaskState::kBlocked || (caller_owner != kReqOwnerAny && t.blocked_req_owner != caller_owner)) return false;
@@ -242,6 +242,8 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         return true;
     }
     if (t.blocked_req_id != req_id) return false;
+    if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kMap) && reply_status >= 0)
+        reply_status = reply ? install_file_pages(t, *reply) : abi::kErrIo;
     t.set_state(TaskState::kRunnable);
     t.blocked_req_id = 0;
     t.blocked_req_owner = 0;
@@ -307,14 +309,14 @@ void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owne
     }
 }
 
-void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high) {
+void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high, const abi::Sqe* reply) {
     if (req_id == 0) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
     if (sender.req_id == req_id) {
-        if (finish_request(sender.slot, req_id, reply_status, caller_owner, pass_cap, stat_high)) return;
+        if (finish_request(sender.slot, req_id, reply_status, caller_owner, pass_cap, stat_high, reply)) return;
     } else {
         for (uint32_t i : tasks_in(TaskState::kBlocked)) {
-            if (finish_request(i, req_id, reply_status, caller_owner, pass_cap, stat_high)) return;
+            if (finish_request(i, req_id, reply_status, caller_owner, pass_cap, stat_high, reply)) return;
         }
     }
     close_lost_open(req_id, reply_status, caller_owner);
@@ -533,6 +535,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.streaming = (sqe.op_flags & abi::kServeStreaming) != 0;
     svc.open_notify = notify;
     svc.polls = (sqe.op_flags & abi::kServePoll) != 0;
+    svc.maps = (sqe.op_flags & abi::kServeMap) != 0;
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
     svc.fs_space = (sqe.op_flags & abi::kServeFsSpace) != 0;
     svc.read_only = (sqe.op_flags & abi::kServeReadOnly) != 0;
@@ -961,7 +964,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     }
     ++g_ipc_replies;
     wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(process_idx()), pass_cap,
-                     sqe.aux[0] == abi::kReplyStat ? static_cast<uint32_t>(sqe.aux[1]) << 28 : 0);
+                     sqe.aux[0] == abi::kReplyStat ? static_cast<uint32_t>(sqe.aux[1]) << 28 : 0, &sqe);
     return abi::kErrOk;
 }
 

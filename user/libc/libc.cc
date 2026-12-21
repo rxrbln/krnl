@@ -2100,24 +2100,70 @@ unsigned int sleep(unsigned int seconds) {
     return 0;
 }
 
-void* mmap(void* /*addr*/, size_t length, int prot, int flags, int /*fd*/, off_t /*offset*/) {
-    if (length == 0) return MAP_FAILED;
-    const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
-    if (aligned < length || aligned > 0xFFFFFFFFu) { // the length of a request has 32 bits
-        errno = ENOMEM;
+void* mmap(void* /*addr*/, size_t length, int prot, int flags, int fd, off_t offset) {
+    const bool file = !(flags & MAP_ANONYMOUS), shared = flags & MAP_SHARED;
+    const size_t page = sysconf(_SC_PAGESIZE);
+    if (!length || shared == !!(flags & MAP_PRIVATE) || (file && (offset < 0 || (offset & (page - 1))))) {
+        errno = EINVAL;
         return MAP_FAILED;
     }
-    uint32_t kprot = 0;
-    if (prot & PROT_READ)  kprot |= abi::kProtRead;
-    if (prot & PROT_WRITE) kprot |= abi::kProtWrite;
-    if (prot & PROT_EXEC)  kprot |= abi::kProtExec;
-    // Private anonymous memory is demand-zero: pages are allocated on first touch.
-    kprot |= (flags & MAP_SHARED) ? abi::kMapShared : abi::kMapLazy;
+    if (file && ((flags & MAP_FIXED) || !(prot & PROT_READ) || (prot & PROT_EXEC))) {
+        errno = ENOTSUP;
+        return MAP_FAILED;
+    }
+    if (length > UINT32_MAX - (page - 1) || (file && static_cast<uint64_t>(offset) + length > (1ull << 32))) {
+        errno = EOVERFLOW;
+        return MAP_FAILED;
+    }
+    const size_t aligned = (length + page - 1) & ~(page - 1);
+    uint32_t kprot = (prot & PROT_READ ? abi::kProtRead : 0u) | (prot & PROT_WRITE ? abi::kProtWrite : 0u) |
+                     (prot & PROT_EXEC ? abi::kProtExec : 0u);
+    if (file && !shared) kprot |= abi::kProtWrite;
+    kprot |= shared ? abi::kMapShared : abi::kMapLazy;
+    if (file && shared) kprot |= abi::kMapFile;
     uint64_t va = 0;
-    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(aligned), kprot, 250);
+    auto mp = usr::make_sqe(abi::OpCode::kMap, file ? static_cast<uint32_t>(fd) : 0, 0, aligned, kprot, 250);
     mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
-    if (usr::ring_call(libc_ring(), mp) != 0 || va == 0) return MAP_FAILED;
-    return reinterpret_cast<void*>(static_cast<uintptr_t>(va));
+    mp.aux[1] = file ? offset : 0;
+    const int32_t r = ring_call_retry(libc_ring(), mp);
+    if (r || !va) {
+        errno = r == abi::kErrPerm ? EACCES : r == abi::kErrBadFd ? EBADF : r == abi::kErrInval ? EINVAL :
+                r == abi::kErrNotImpl ? ENOTSUP : r == abi::kErrIo ? EIO : ENOMEM;
+        return MAP_FAILED;
+    }
+    auto* result = reinterpret_cast<char*>(static_cast<uintptr_t>(va));
+    // Private file mappings start as a snapshot. pread preserves the file position.
+    if (file && !shared) {
+        size_t done = 0;
+        while (done < length) {
+            const ssize_t n = pread(fd, result + done, length - done, offset + done);
+            if (n <= 0) {
+                if (n < 0 || !done || done <= aligned - page) {
+                    const int e = n < 0 ? errno : EINVAL;
+                    munmap(result, length);
+                    errno = e;
+                    return MAP_FAILED;
+                }
+                break;
+            }
+            done += n;
+        }
+        if (!(prot & PROT_WRITE) && mprotect(result, length, prot)) {
+            munmap(result, length);
+            return MAP_FAILED;
+        }
+    }
+    return result;
+}
+
+int msync(void* addr, size_t length, int flags) {
+    if (!addr || !length || length > UINT32_MAX || (flags != MS_SYNC && flags != MS_ASYNC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    // Both modes can complete synchronously.
+    auto sq = usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(addr), length, abi::kAdvSync, 253);
+    return io_result(ring_call_retry(libc_ring(), sq));
 }
 
 int munmap(void* addr, size_t length) {

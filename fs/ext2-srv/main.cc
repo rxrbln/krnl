@@ -1388,7 +1388,161 @@ struct Ext2Fs {
         return cur;
     }
 
+    int32_t write_file(uint32_t ino, uint8_t ino_raw[128], uint32_t foff, const char* src, size_t wlen) {
+        int32_t reply_status = abi::kErrOk;
+        if (wlen > UINT32_MAX - foff) return abi::kErrTooBig;
+        size_t written = 0;
+        while (written < wlen) {
+            const uint32_t cur = foff + static_cast<uint32_t>(written);
+            const uint32_t lbn = cur / block_size;
+            const uint32_t boff = cur % block_size;
+            size_t chunk = block_size - boff;
+            if (chunk > wlen - written) chunk = wlen - written;
+            uint32_t phys;
+            if (!get_inode_block(ino_raw, lbn, phys)) {
+                reply_status = abi::kErrIo;
+                break;
+            }
+            bool is_new = false;
+            if (phys == 0) {
+                phys = alloc_block();
+                if (phys == 0 || !set_inode_block(ino, ino_raw, lbn, phys)) {
+                    reply_status = abi::kErrNoMem;
+                    break;
+                }
+                wr_le32(ino_raw + ext2::kInoBlocks, rd_le32(ino_raw + ext2::kInoBlocks) + sec_per_blk);
+                is_new = true;
+            }
+            uint8_t* cblk = cache_acquire_for_write(phys, !is_new);
+            if (!cblk) {
+                reply_status = abi::kErrInval;
+                break;
+            }
+            if (is_new) {
+                for (uint32_t k = 0; k < block_size; ++k) cblk[k] = 0;
+            }
+            for (size_t i = 0; i < chunk; ++i) {
+                cblk[boff + i] = static_cast<uint8_t>(src[written + i]);
+            }
+            written += chunk;
+        }
+        const uint32_t end_off = foff + static_cast<uint32_t>(written);
+        if (end_off > rd_le32(ino_raw + ext2::kInoSize)) {
+            wr_le32(ino_raw + ext2::kInoSize, end_off);
+        }
+        const uint32_t now = read_rtc_epoch(*ring);
+        wr_le32(ino_raw + ext2::kInoCtime, now);
+        wr_le32(ino_raw + ext2::kInoMtime, now);
+        if (!write_inode(ino, ino_raw)) return abi::kErrIo;
+        return written ? static_cast<int32_t>(written) : reply_status;
+    }
+
+    struct Page {
+        uint32_t ino, offset, id;
+        char* data;
+        bool writable;
+    };
+    usr::Vec<Page> pages;
+    uint32_t page_size = 0;
+
+    // Keep one frame per (inode, page offset), including overlapping maps.
+    size_t first_page(uint32_t ino, uint32_t offset) const {
+        size_t lo = 0, hi = pages.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            const Page& p = pages[mid];
+            if (p.ino < ino || (p.ino == ino && p.offset < offset)) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    int32_t map_file(uint32_t ino, const abi::IpcMsg& msg, usr::Vec<uint32_t>& ids) {
+        uint8_t raw[128];
+        if (!read_inode(ino, raw)) return abi::kErrIo;
+        const bool write = msg.file_offset & 1;
+        const uint32_t start = static_cast<uint32_t>(msg.file_offset) & ~1u;
+        page_size = static_cast<uint32_t>(msg.file_offset >> 32);
+        if ((rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt) != ext2::kSIfreg ||
+            !page_size || !msg.len || msg.len % page_size || start % page_size ||
+            start + static_cast<uint64_t>(msg.len) - page_size >= rd_le32(raw + ext2::kInoSize)) return abi::kErrInval;
+        if (!ids.reserve(msg.len / page_size)) return abi::kErrNoMem;
+        uint32_t next = start;
+        for (uint32_t j = 0; j < msg.len; j += page_size) {
+            const uint32_t at = start + j;
+            const size_t i = first_page(ino, at);
+            if (i == pages.size() || pages[i].ino != ino || pages[i].offset != at) {
+                if (!pages.reserve(pages.size() + 1)) return abi::kErrNoMem;
+                const int32_t id = usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, page_size,
+                                                                      abi::kShmPrivate, 0));
+                if (id <= 0) return abi::kErrNoMem;
+                char* data = reinterpret_cast<char*>(usr::shm_map(*ring, id, page_size));
+                if (!data || read_file(raw, at, data, page_size, next) < 0) {
+                    usr::shm_unmap(*ring, id);
+                    return data ? abi::kErrIo : abi::kErrNoMem;
+                }
+                pages.push({});
+                for (size_t k = pages.size() - 1; k > i; --k) pages[k] = pages[k - 1];
+                pages[i] = {ino, at, static_cast<uint32_t>(id), data, false};
+            }
+            pages[i].writable |= write;
+            ids.push(pages[i].id);
+        }
+        return 0;
+    }
+
+    // Ordinary I/O sees mapped stores immediately. Only copy the intersection
+    // on writes so unrelated stores to the same page are preserved.
+    void mapped_io(uint32_t ino, uint32_t off, size_t len, char* dst, const char* src) {
+        if (pages.empty() || !len) return;
+        for (size_t i = first_page(ino, off & ~(page_size - 1)); i < pages.size(); ++i) {
+            auto& p = pages[i];
+            if (p.ino != ino || static_cast<uint64_t>(p.offset) >= static_cast<uint64_t>(off) + len) break;
+            const uint32_t from = p.offset < off ? off - p.offset : 0;
+            const uint32_t pos = p.offset + from - off;
+            const size_t n = len - pos < page_size - from ? len - pos : page_size - from;
+            if (dst) __builtin_memcpy(dst + pos, p.data + from, n);
+            else if (src) __builtin_memcpy(p.data + from, src + pos, n);
+            else __builtin_memset(p.data + from, 0, n);
+        }
+    }
+
+    // The last unlink and close may precede munmap. Clients retain their
+    // frames but the server must not write them back to a reused inode.
+    void forget_pages(uint32_t ino) {
+        size_t kept = 0;
+        for (const auto& p : pages) {
+            if (p.ino == ino) usr::shm_unmap(*ring, p.id);
+            else pages[kept++] = p;
+        }
+        pages.resize(kept);
+    }
+
+    bool flush_pages(bool idle_only) {
+        bool ok = true;
+        size_t kept = 0;
+        for (const auto& p : pages) {
+            const bool idle = usr::shm_unmap(*ring, p.id, abi::kShmPageBusy) == 0;
+            bool release = idle;
+            if (p.writable && (idle || !idle_only)) {
+                uint8_t raw[128];
+                if (!read_inode(p.ino, raw)) ok = release = false;
+                else {
+                    const uint32_t size = rd_le32(raw + ext2::kInoSize);
+                    const uint32_t n = p.offset >= size ? 0 : size - p.offset < page_size ? size - p.offset : page_size;
+                    if (n && write_file(p.ino, raw, p.offset, p.data, n) != static_cast<int32_t>(n))
+                        ok = release = false;
+                }
+            }
+            if (release) usr::shm_unmap(*ring, p.id);
+            else pages[kept++] = p;
+        }
+        pages.resize(kept);
+        return ok;
+    }
+
     bool fsync_all() {
+        if (!flush_pages(false)) return false;
         flush_trim();
         bool ok = !sb_gd_dirty || flush_super_and_gd();
         if (!blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
@@ -1658,6 +1812,7 @@ struct Ext2Fs {
 
 struct OpenFid {
     bool used;
+    bool readable;
     bool writable;
     uint32_t ino;
     uint32_t next_off; // end of the last read, to detect sequential reads
@@ -1682,14 +1837,20 @@ bool is_open(uint32_t ino, bool deleted) {
 // After the last link is gone: those who have the file open keep it.
 void drop_inode(Ext2Fs& fs, uint32_t ino, uint8_t raw[128]) {
     if (is_open(ino, true)) (void)fs.orphan_add(ino, raw);
-    else fs.release_inode(ino, raw);
+    else {
+        fs.forget_pages(ino);
+        fs.release_inode(ino, raw);
+    }
 }
 
 void close_file(Ext2Fs& fs, uint32_t fid) {
     if (!g_fids.open(fid)) return;
     const OpenFid f = g_fids[fid - 1u];
     g_fids.close(fid);
-    if (f.deleted && !is_open(f.ino, false)) fs.orphan_release(f.ino);
+    if (f.deleted && !is_open(f.ino, false)) {
+        fs.forget_pages(f.ino);
+        fs.orphan_release(f.ino);
+    }
 }
 
 bool is_dot_or_dotdot(const char* s, size_t n) {
@@ -1729,10 +1890,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
+        abi::kServeMap | abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
     serve.aux[0] = static_cast<uint32_t>(abi::FsType::kExt2);
     const int32_t ep_root = usr::ring_call(ring, serve);
 
+    usr::Vec<uint32_t> map_ids;
     abi::IpcMsg msg;
     for (bool ending = false;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
@@ -1767,6 +1929,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if ((op == static_cast<uint32_t>(abi::OpCode::kMkdir) || op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
                     op == static_cast<uint32_t>(abi::OpCode::kRename)) && !fs.begin_write()) {
             reply_status = abi::kErrPerm;
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kMap)) {
+            map_ids.clear();
+            if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
+            else {
+                const auto& file = g_fids[msg.fid - 1];
+                if (!file.readable || ((msg.file_offset & 1) && !file.writable)) reply_status = abi::kErrPerm;
+                else reply_status = fs.map_file(file.ino, msg, map_ids);
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kAdvise)) {
+            reply_status = fs.fsync_all() ? 0 : abi::kErrIo;
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kUnmap)) {
+            fs.flush_pages(true);
+            continue;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             usr::IpcPathView pv(ring, msg);
             if (!pv.ok()) {
@@ -1834,6 +2009,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if ((msg.file_offset & abi::kOpenTrunc) != 0 && (msg.file_offset & abi::kOpenWrite) != 0) {
                             uint8_t traw[128];
                             if (fs.read_inode(ino, traw) && (rd_le16(traw + ext2::kInoMode) & ext2::kSIfmt) == ext2::kSIfreg) {
+                                fs.mapped_io(ino, 0, rd_le32(traw + ext2::kInoSize), nullptr, nullptr);
                                 fs.free_inode_blocks(traw);
                                 fs.settle_released(fs.write_inode(ino, traw));
                             }
@@ -1843,6 +2019,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = abi::kErrNoMem;
                         } else {
                             g_fids[slot].used = true;
+                            g_fids[slot].readable = (msg.file_offset & abi::kOpenRead) != 0;
                             g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0;
                             g_fids[slot].ino = ino;
                             g_fids[slot].next_off = 0;
@@ -1932,6 +2109,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_status = fs.read_file(ino_raw, msg.file_offset, dst + msg.shm_offset, msg.len,
                                                     g_fids[fid - 1].next_off);
+                        if (reply_status > 0) fs.mapped_io(g_fids[fid - 1].ino, msg.file_offset, reply_status,
+                                                           dst + msg.shm_offset, nullptr);
                     }
                 }
             }
@@ -1944,10 +2123,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const uint32_t ino = g_fids[fid - 1].ino;
                 if (!fs.read_inode(ino, raw) || (rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt) != ext2::kSIfreg) {
                     reply_status = abi::kErrInval;
-                } else if (!fs.resize_inode(raw, msg.file_offset)) {
-                    fs.settle_released(false);
-                    reply_status = abi::kErrNotImpl;
                 } else {
+                    const uint32_t old = rd_le32(raw + ext2::kInoSize);
+                    if (!fs.resize_inode(raw, msg.file_offset)) {
+                        fs.settle_released(false);
+                        reply_status = abi::kErrNotImpl;
+                        goto send_reply;
+                    }
+                    if (old > msg.file_offset) fs.mapped_io(ino, msg.file_offset, old - msg.file_offset, nullptr, nullptr);
                     const uint32_t now = read_rtc_epoch(ring);
                     wr_le32(raw + ext2::kInoCtime, now);
                     wr_le32(raw + ext2::kInoMtime, now);
@@ -1977,7 +2160,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     io_error = !ok_ctl;
                 } else if (usr::str_eq(cmd, clen, "unmount")) {
                     // Only init can give up the root volume during an orderly reboot.
-                    bool in_use = (args.root && msg.client_id != 0) || !args.dev;
+                    bool in_use = !fs.pages.empty() || (args.root && msg.client_id != 0) || !args.dev;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
                     if (msg.client_uid != 0) perm_denied = true;
                     else if (in_use) busy = true;
@@ -2198,50 +2381,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         wlen = sizeof(msg.data);
                     }
                     const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? rd_le32(ino_raw + ext2::kInoSize) : msg.file_offset;
-                    size_t written = 0;
-                    while (written < wlen) {
-                        const uint32_t cur = foff + static_cast<uint32_t>(written);
-                        const uint32_t lbn = cur / fs.block_size;
-                        const uint32_t boff = cur % fs.block_size;
-                        size_t chunk = fs.block_size - boff;
-                        if (chunk > wlen - written) chunk = wlen - written;
-                        uint32_t phys;
-                        if (!fs.get_inode_block(ino_raw, lbn, phys)) {
-                            reply_status = abi::kErrIo;
-                            break;
-                        }
-                        bool is_new = false;
-                        if (phys == 0) {
-                            phys = fs.alloc_block();
-                            if (phys == 0 || !fs.set_inode_block(ino, ino_raw, lbn, phys)) {
-                                reply_status = abi::kErrNoMem;
-                                break;
-                            }
-                            wr_le32(ino_raw + ext2::kInoBlocks, rd_le32(ino_raw + ext2::kInoBlocks) + fs.sec_per_blk);
-                            is_new = true;
-                        }
-                        uint8_t* cblk = fs.cache_acquire_for_write(phys, !is_new);
-                        if (!cblk) {
-                            reply_status = abi::kErrInval;
-                            break;
-                        }
-                        if (is_new) {
-                            for (uint32_t k = 0; k < fs.block_size; ++k) cblk[k] = 0;
-                        }
-                        for (size_t i = 0; i < chunk; ++i) {
-                            cblk[boff + i] = static_cast<uint8_t>(src[written + i]);
-                        }
-                        written += chunk;
-                    }
-                    const uint32_t end_off = foff + static_cast<uint32_t>(written);
-                    if (end_off > rd_le32(ino_raw + ext2::kInoSize)) {
-                        wr_le32(ino_raw + ext2::kInoSize, end_off);
-                    }
-                    const uint32_t now = read_rtc_epoch(ring);
-                    wr_le32(ino_raw + ext2::kInoCtime, now);
-                    wr_le32(ino_raw + ext2::kInoMtime, now);
-                    fs.write_inode(ino, ino_raw);
-                    if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
+                    reply_status = fs.write_file(ino, ino_raw, foff, src, wlen);
+                    if (reply_status > 0) fs.mapped_io(ino, foff, reply_status, nullptr, src);
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
@@ -2477,11 +2618,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 104);
+        if (op == static_cast<uint32_t>(abi::OpCode::kMap) && reply_status == 0) {
+            reply.addr = reinterpret_cast<uintptr_t>(map_ids.data());
+            reply.len = static_cast<uint32_t>(map_ids.size());
+        }
         if (stat_high) {
             reply.aux[0] = abi::kReplyStat;
             reply.aux[1] = stat_high;
         }
         usr::ring_call(ring, reply);
+        if (op == static_cast<uint32_t>(abi::OpCode::kMap) && reply_status < 0) fs.flush_pages(true);
         if (ending) usr::exit(ring, 0);
     }
 }

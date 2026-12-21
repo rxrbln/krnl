@@ -12,18 +12,21 @@
 
 namespace kern {
 
-enum class VmaKind : uint8_t { kFree = 0, kAnon = 1, kFile = 2 };
+enum class VmaKind : uint8_t { kFree = 0, kAnon = 1, kFile = 2, kMapped = 3 };
 
 struct Vma {
     VmaKind       kind;
     uint8_t       flags;     // hal::kMapRead/Write/Exec | kPageFlagLazy | kPageFlagShared | kPageFlagCow
     uint8_t       has_guard; // 1 = unmapped guard page at [end, end + page_sz)
     static constexpr uint32_t kNoFd = 0xFFFFFFFFu;
+    // kMapped holds a filesystem endpoint and epoch in svc_fd and mod_idx,
+    // independent of descriptor reuse. The physical pages have their own pins.
     uint32_t      svc_fd;    // open VFS service fd for kFile (kNoFd = boot module / none)
     uint32_t      file_off;  // byte offset into backing file / boot module
     uint32_t      mod_idx;   // g_boot->modules index (for boot module kFile, 0xFFFFFFFF otherwise)
     hal::VirtAddr start;     // inclusive page-aligned VA
     hal::VirtAddr end;       // exclusive page-aligned VA
+    bool writable_file = false;
 };
 
 // A process's reference to one SHM object: a mapping, the creator/DMA pin reference, or both.

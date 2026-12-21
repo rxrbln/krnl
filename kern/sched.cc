@@ -999,8 +999,9 @@ void free_task_vmas(Task& t, hal::AspaceId aspace) {
             }
         }
     }
-    t.vm.vmas.clear();
     flush_deferred();
+    for (const Vma& v : t.vm.vmas) file_pages_released(v);
+    t.vm.vmas.clear();
 }
 
 void reap_task(Task& child) {

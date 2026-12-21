@@ -45,3 +45,19 @@ into the orphan list of the super block, so that the next mount releases it if t
 stopped before. On `/fat` its clusters stay allocated in that case. If a process ends while a server still opens a file
 for it, the kernel closes that file when the answer comes. `filetest --hold FILE...` deletes files it has open and
 waits, to test this.
+
+## File mappings
+
+For a shared file mapping, ext2-srv returns one private SHM id per page in
+the reply to `kMap`. The kernel checks ownership and pins the frames directly
+in the caller's VMAs. Aliases and forked processes share the same frames.
+A mapping follows the inode across close and rename. Reads and writes to
+the file also see mapped data. The last unmap or process exit lets the
+server write back and discard unused pages. `msync` and `fsync` flush the volume.
+Both `MS_SYNC` and `MS_ASYNC` currently wait for the flush.
+
+Mapping is eager. Private mappings copy the initial file contents with
+`pread`. Shared mappings require a server advertising `kServeMap`. Each
+page must start before EOF. Truncation clears discarded bytes in existing
+mappings without raising SIGBUS. Executable and fixed file mappings are
+unsupported. `filetest` and `vmmtest` exercise these paths.

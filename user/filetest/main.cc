@@ -110,6 +110,55 @@ constexpr size_t kLarge = 10000;
 
 bool fails(ssize_t r, int error) { return r == -1 && errno == error; }
 
+void mapped_files() {
+    constexpr char path[] = "/ext2/tmp/filetest.map";
+    const size_t page = sysconf(_SC_PAGESIZE);
+    const int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    check(fd >= 0 && ftruncate(fd, 2 * page) == 0 && pwrite(fd, "a", 1, page) == 1, "map setup", fd);
+    if (fd < 0) return;
+    const int rd = open(path, O_RDONLY);
+    const int rw = PROT_READ | PROT_WRITE;
+    check(mmap(nullptr, page, rw, MAP_SHARED, rd, 0) == MAP_FAILED && errno == EACCES, "read-only mapping rights", rd);
+    check(mmap(nullptr, page, rw, MAP_SHARED, fd, 1) == MAP_FAILED && errno == EINVAL, "unaligned mapping", fd);
+    auto* a = static_cast<char*>(mmap(nullptr, 2 * page, rw, MAP_SHARED, fd, 0));
+    auto* b = static_cast<char*>(mmap(nullptr, page, PROT_READ, MAP_SHARED, rd, page));
+    auto* c = static_cast<char*>(mmap(nullptr, page, rw, MAP_PRIVATE, rd, page));
+    check(a != MAP_FAILED && b != MAP_FAILED && c != MAP_FAILED, "file mmap", errno);
+    if (a != MAP_FAILED && b != MAP_FAILED && c != MAP_FAILED) {
+        check(a[page] == 'a' && *b == 'a' && *c == 'a', "map contents", fd);
+        *c = 'p';
+        a[page] = 'b';
+        char value = 0;
+        check(*b == 'b' && pread(fd, &value, 1, page) == 1 && value == 'b', "mapped read", fd);
+        check(pwrite(fd, "c", 1, page) == 1 && *b == 'c' && *c == 'p', "mapped write", fd);
+        check(mprotect(b, page, rw) == -1 && errno == EACCES, "read-only alias", rd);
+        const pid_t child = fork();
+        if (!child) {
+            const int other = open(path, O_RDWR);
+            auto* x = static_cast<char*>(mmap(nullptr, page, rw, MAP_SHARED, other, page));
+            if (x == MAP_FAILED || *x != 'c') _exit(1);
+            *x = 'd';
+            _exit(0);
+        }
+        int status = -1;
+        check(child > 0 && waitpid(child, &status, 0) == child && !status && *b == 'd', "shared file after fork", status);
+    }
+    close(rd);
+    close(fd);
+    if (b != MAP_FAILED) munmap(b, page);
+    if (c != MAP_FAILED) munmap(c, page);
+    if (a != MAP_FAILED) {
+        check(munmap(a, page) == 0, "partial unmap", errno);
+        a[page] = 'e';
+        check(msync(a + page, page, MS_SYNC) == 0 && munmap(a + page, page) == 0, "sync after close", errno);
+        const int in = open(path, O_RDONLY);
+        char value = 0;
+        check(in >= 0 && pread(in, &value, 1, page) == 1 && value == 'e', "mapped writeback", in);
+        close(in);
+    }
+    unlink(path);
+}
+
 void large() {
     static char out[kLarge], in[kLarge + 1];
     for (size_t i = 0; i < kLarge; ++i) out[i] = static_cast<char>(i % 64 == 63 ? '\n' : 'a' + i / 64 % 26);
@@ -985,6 +1034,7 @@ extern "C" int main(int argc, char** argv) {
     const int nf = argc > 1 ? atoi(argv[1]) : 400, np = argc > 2 ? atoi(argv[2]) : 150;
     const int fd = open(kFile, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     check(fd >= 0 && write(fd, kText, 16) == 16 && close(fd) == 0, "create", fd);
+    mapped_files();
     files(nf);
     pipes(np);
     sockets(4);

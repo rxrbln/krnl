@@ -105,38 +105,35 @@ fn isize main() {
         i64 mfd = krnl_open(wb_path, O_RDWR);
         if mfd >= 0 {
             u64 vva = 0;
-            i64 rm = krnl_ring_call(OP_MAP, mfd as u32, 0, 4096,
-                                    PROT_R | PROT_W | MAP_SHARED | MAP_FILE,
+            i64 rm = KRNL_ERR_AGAIN;
+            while (rm == KRNL_ERR_AGAIN)
+                rm = krnl_ring_call(OP_MAP, mfd as u32, 0, 4096, PROT_R | PROT_W | MAP_SHARED | MAP_FILE,
                                     0, (&vva) as usize as u64, 0, 0);
             if rm == 0 && vva != 0 {
                 *u8 vp = vva as usize as *u8;
-                i64 rd = krnl_read(mfd, vp, 13);
-                if rd >= 4 && vp[0] == 'I' && vp[1] == 'N' && vp[2] == 'I' && vp[3] == 'T' {
+                if vp[0] == 'I' && vp[1] == 'N' && vp[2] == 'I' && vp[3] == 'T' {
                     *u8 new_s = "MSYNC-OK!\n";
                     for (usize i = 0; i < 10; i += 1) {
                         vp[i] = new_s[i];
                     }
-                    u64 meta = 0;
-                    i64 rs = krnl_ring_call(OP_ADVISE, 0, vva, 4096, ADV_SYNC,
-                                            0, (&meta) as usize as u64, 0, 0);
-                    i64 sync_fd = (meta >> 32) as i64;
-                    i64 sync_off = (meta & 0xFFFFFFFF) as i64;
-                    if rs == mfd && sync_fd == mfd && sync_off == 0 {
-                        krnl_lseek(sync_fd, sync_off, 0);
-                        krnl_write(sync_fd, vp, 10);
-                    }
+                    i64 rs = KRNL_ERR_AGAIN;
+                    while (rs == KRNL_ERR_AGAIN)
+                        rs = krnl_ring_call(OP_ADVISE, 0, vva, 4096, ADV_SYNC);
+                    vfs_ok = rs == 0;
                 }
                 krnl_ring_call(OP_UNMAP, 0, vva, 4096, 0);
             }
             krnl_close(mfd);
 
             // Reopen and verify writeback persisted on VFS server
+            bool synced = vfs_ok;
+            vfs_ok = false;
             i64 vfd = krnl_open(wb_path, O_RDONLY);
             if vfd >= 0 {
                 [16]u8 vbuf;
                 i64 vr = krnl_read(vfd, &vbuf[0], 10);
                 krnl_close(vfd);
-                if vr >= 9 && vbuf[0] == 'M' && vbuf[1] == 'S' && vbuf[2] == 'Y' &&
+                if synced && vr >= 9 && vbuf[0] == 'M' && vbuf[1] == 'S' && vbuf[2] == 'Y' &&
                    vbuf[3] == 'N' && vbuf[4] == 'C' && vbuf[5] == '-' &&
                    vbuf[6] == 'O' && vbuf[7] == 'K' && vbuf[8] == '!' {
                     vfs_ok = true;

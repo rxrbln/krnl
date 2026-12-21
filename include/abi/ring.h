@@ -24,6 +24,8 @@ inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeo
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
 inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
+inline constexpr uint32_t kShmPrivate = 4u; // kShmCreate: no implicit grant to a server's last client
+inline constexpr uint32_t kShmPageBusy = 2u; // kShmUnmap: query only, is a file mapping holding the page?
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
 inline constexpr uint32_t kDmaWc = 1u << 2; // kDmaAlloc op_flags: map write-combining/uncached for DMA coherence
@@ -177,6 +179,8 @@ enum ServeFlags : uint32_t {
                       // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
                       // one; requests may have kIpcFlagNonBlock
     kServeFsSpace = 128u, // serves a binary FsSpace record at /.fsinfo relative to the mount, aux[0] = FsType
+    kServeMap = 1024u, // kMap: fid, len in bytes, file_offset = offset | write bit, page size in high half.
+                         // Reply addr points to len (reply count) single-page SHM ids. kAdvise syncs, kUnmap drops idle pages.
     kServeReadOnly = 256u, // the mounted filesystem is read-only
     kServeFiles = 64u, // a file system: its files have a size and a position. kStat with a fid asks for the open file,
                        // writes with kIpcFlagAppend go to its end
