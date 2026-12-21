@@ -1,4 +1,5 @@
 // Host-only packet accounting and frame assembly tests.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // c++ -std=c++20 -Iinclude -Iuser -Iusb -ffunction-sections -Wl,--gc-sections scripts/test-uvc-packets.cc -o /tmp/test-uvc-packets
 #define _start uvc_service_entry
