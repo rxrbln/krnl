@@ -1,4 +1,5 @@
 // Intel Gen3 indirect triangle lists for the Pineview fixed-function pipe.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 

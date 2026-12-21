@@ -1,3 +1,4 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // Host-only command tests. Build with -Iinclude -Iuser -Igpu -Ii2c.
 #include "drivers/intel-i915/i915_internal.h"
