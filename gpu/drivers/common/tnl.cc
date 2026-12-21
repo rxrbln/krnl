@@ -1339,6 +1339,14 @@ uint32_t tex_units(const pipe::State& st) {
     return m;
 }
 
+void forget(const pipe::State& st) {
+    if (g_engine && g_engine->last_st == &st) {
+        g_engine->last_st = nullptr;
+        g_engine->last_ff = nullptr;
+        g_engine->last_dev = nullptr;
+    }
+}
+
 Result draw(FbDev* dev, const pipe::State& st, const pipe::Draw& d, Cursor& at, uint32_t& budget) {
     if (!dev->draw_tris || !st.ff || d.prim > PipePrim::kPolygon || (d.indexed && !st.ib.index_bytes)) return Result::kFailed;
     if (!d.count || at.instance >= d.instances || (st.rs.flags & abi::kPipeRsDiscard)) return Result::kDone;

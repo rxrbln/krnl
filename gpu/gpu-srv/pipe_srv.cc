@@ -2039,6 +2039,7 @@ void pipe_reap(fb::FbDev* dev, bool all) {
 
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     if (!pc) return;
+    fb::tnl::forget(pc->st);
     const uint64_t token = pc->shaders.empty() ? 0 : release_token(dev);
     for (ShaderObj& s : pc->shaders) shader_retire(dev, s, token);
     for (PassControl& p : pc->pass) shader_retire(dev, p.obj, token);
