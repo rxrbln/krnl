@@ -371,6 +371,16 @@ void list_devices(usr::Vec<char>& out) {
             (void)out.push(':');
             add(out, d->claims[i].name);
         }
+        // Claims can be empty when a class service is stopped. Report the
+        // cached descriptors separately, without issuing device requests.
+        bool first = true;
+        each_default_interface(d, [&](uint8_t iface, uint8_t cls, uint8_t sub) {
+            add(out, first ? " classes=" : ",");
+            first = false;
+            add_num(out, iface);
+            (void)out.push(':');
+            add_hex(out, (cls << 8) | sub);
+        });
         (void)out.push('\n');
     }
 }

@@ -34,7 +34,43 @@ struct KeyboardState {
     void feed_set1(uint8_t sc, const EventSink& sink);
 };
 
+struct SynapticsInfo {
+    const char* state = nullptr;
+    uint32_t id = 0, caps = 0, ext = 0;
+    bool valid = false, has_ext = false, restored = false;
+
+    bool multifinger() const { return valid && (caps & 0x800002u) == 0x800002u; }
+    bool advanced() const { return has_ext && (ext & (1u << 19)); }
+    bool image_sensor() const { return has_ext && (ext & (1u << 11)); }
+};
+
+int32_t probe_synaptics(const EventSink& sink);
+
+struct SynTrial {
+    bool active = false, pending = false, started = false;
+    bool saved_valid = false, changed = false, pressure = false;
+    uint8_t mode = 0, index = 0, w = 0, contacts = 0;
+    uint64_t deadline = 0;
+    uint32_t saved = 0, single = 0, two = 0, three_plus = 0;
+    uint32_t secondary = 0, contact2 = 0, contact3 = 0, bad = 0;
+};
+
+int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel);
+
+struct Ps2AuxStats {
+    SynTrial trial{};
+    SynapticsInfo syn{};
+    bool ack = false;
+    bool stream_ack = false;
+    uint32_t packets = 0;
+    uint32_t bytes = 0;
+    uint32_t errors = 0;
+    uint32_t unsynced = 0;
+    uint32_t moves = 0;
+};
+
 struct HidDev {
+    const Ps2AuxStats* ps2_aux = nullptr;
     const char* name = nullptr;
     bool hw_present = false;
     uint32_t kbd_irq = 0;

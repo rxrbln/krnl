@@ -59,19 +59,14 @@ bool ps2_wait_out_full() {
     return false;
 }
 
-// Reads the answer to an enable command; true once the device has acknowledged it.
-bool ps2_acked(uint8_t aux) {
-    for (int i = 0; i < 16 && ps2_wait_out_full(); ++i) {
-        const uint8_t st = inb(kPs2Stat), d = inb(kPs2Data);
-        if ((st & 0x20u) == aux && d == 0xFAu) return true;
-    }
-    return false;
-}
 #endif
 
 struct Ps2Dev {
     HidDev base;
     KeyboardState keyboard;
+    Ps2AuxStats aux;
+    uint8_t injected_idx = 0;
+    uint8_t injected_pkt[3]{};
     uint8_t mouse_pkt[3]{};
     uint8_t mouse_idx = 0;
     uint8_t mouse_btns = 0;
@@ -81,13 +76,38 @@ struct Ps2Dev {
 };
 
 #if defined(__i386__) || defined(__x86_64__)
-void ps2_set_leds(uint8_t leds) {
+void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink);
+
+// Keyboard LED commands share the output buffer with live mouse reports.
+template <class Read> bool wait_ack(uint8_t aux, Ps2Dev* d, const EventSink* sink, Read read) {
+    uint8_t st, data;
+    for (int i = 0; i < 16 && read(st, data); ++i) {
+        if ((st & 0x20u) == aux) {
+            if (st & 0xC0u) return false;
+            if (data == 0xFAu) return true;
+            if (data == 0xFEu) return false;
+        } else if (d && sink && (st & 0x20u)) {
+            aux_byte(d, st, data, *sink);
+        }
+    }
+    return false;
+}
+
+bool ps2_acked(uint8_t aux, Ps2Dev* d = nullptr, const EventSink* sink = nullptr) {
+    return wait_ack(aux, d, sink, [](uint8_t& st, uint8_t& data) {
+        if (!ps2_wait_out_full()) return false;
+        st = inb(kPs2Stat);
+        data = inb(kPs2Data);
+        return true;
+    });
+}
+
+void ps2_set_leds(Ps2Dev* d, const EventSink& sink) {
     if (!ps2_wait_in_clear()) return;
     outb(kPs2Data, 0xEDu);
-    (void)ps2_acked(0u);
-    if (!ps2_wait_in_clear()) return;
-    outb(kPs2Data, leds & 0x07u);
-    (void)ps2_acked(0u);
+    if (!ps2_acked(0u, d, &sink) || !ps2_wait_in_clear()) return;
+    outb(kPs2Data, d->leds & 0x07u);
+    (void)ps2_acked(0u, d, &sink);
 }
 #endif
 
@@ -147,28 +167,35 @@ void ps2_feed_scancode(HidDev* self, uint8_t sc, const EventSink& sink) {
         else if (sc == 0x3Au) bit = 0x04u; // Caps Lock
         if (bit) {
             d->leds ^= bit;
-            ps2_set_leds(d->leds);
+            ps2_set_leds(d, sink);
         }
     }
 #endif
     d->keyboard.feed_set1(sc, sink);
 }
 
-void ps2_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
-    auto* d = reinterpret_cast<Ps2Dev*>(self);
+void mouse_byte(Ps2Dev* d, uint8_t b, const EventSink& sink, bool hardware) {
+    // A hidctl injection may arrive halfway through a hardware packet.
+    auto& idx = hardware ? d->mouse_idx : d->injected_idx;
+    auto* pkt = hardware ? d->mouse_pkt : d->injected_pkt;
     // Byte 0 of a standard 3-byte PS/2 mouse packet always has bit 3 set.
-    if (d->mouse_idx == 0 && (b & 0x08u) == 0) return;
-    d->mouse_pkt[d->mouse_idx++] = b;
-    if (d->mouse_idx < 3) return;
-    d->mouse_idx = 0;
+    if (idx == 0 && (b & 0x08u) == 0) {
+        if (hardware) ++d->aux.unsynced;
+        return;
+    }
+    pkt[idx++] = b;
+    if (idx < 3) return;
+    idx = 0;
+    if (hardware) ++d->aux.packets;
 
-    const uint8_t flags = d->mouse_pkt[0];
-    int32_t dx = static_cast<int32_t>(d->mouse_pkt[1]);
-    int32_t dy = static_cast<int32_t>(d->mouse_pkt[2]);
+    const uint8_t flags = pkt[0];
+    int32_t dx = static_cast<int32_t>(pkt[1]);
+    int32_t dy = static_cast<int32_t>(pkt[2]);
     if ((flags & 0x10u) != 0) dx -= 256;
     if ((flags & 0x20u) != 0) dy -= 256;
     dy = -dy; // Convert PS/2 upward-Y to screen downward-Y
 
+    if (hardware && (dx || dy)) ++d->aux.moves;
     if (dx != 0 && sink.push_mouse) {
         sink.push_mouse(sink.ctx, abi::InputEvent{
             static_cast<uint16_t>(abi::InputEvType::kRel), 0, dx, 0, 0, 0
@@ -192,6 +219,217 @@ void ps2_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
     }
 }
 
+void ps2_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
+    mouse_byte(reinterpret_cast<Ps2Dev*>(self), b, sink, false);
+}
+
+#if defined(__i386__) || defined(__x86_64__)
+// Keep only classification bits, never a packet or position.
+void count_report(SynTrial& t, uint8_t b) {
+    if ((t.index == 0 && (b & 0xC8) != 0x80) || (t.index == 3 && (b & 0xC8) != 0xC0)) {
+        ++t.bad;
+        t.index = 0;
+        return;
+    }
+    switch (t.index++) {
+    case 0: t.w = ((b & 0x30) >> 2) | ((b & 4) >> 1); break;
+    case 1: t.contacts = t.w == 2 && b <= 5 ? b : 0; break;
+    case 2: t.pressure = b > 0; break;
+    case 3: t.w |= (b & 4) >> 2; break;
+    case 5:
+        t.index = 0;
+        if (t.w == 2) {
+            if ((b & 0x30) == 0x10) ++t.secondary;
+            else if ((b & 0x30) == 0x20) {
+                if (t.contacts == 2) ++t.contact2;
+                if (t.contacts == 3) ++t.contact3;
+            }
+        } else if (t.pressure) {
+            if (t.w == 0) ++t.two;
+            else if (t.w == 1) ++t.three_plus;
+            else if (t.w >= 4) ++t.single;
+        }
+        break;
+    }
+}
+
+void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink) {
+    ++d->aux.bytes;
+    if (status & 0xC0u) {
+        ++d->aux.errors;
+        d->aux.trial.index = 0;
+        d->mouse_idx = 0;
+        return;
+    }
+    if (d->aux.trial.active) count_report(d->aux.trial, b);
+    else if (!d->aux.trial.pending) mouse_byte(d, b, sink, true);
+}
+
+// Enable reporting alone does not switch a device out of remote mode.
+template <class Command> void start_mouse(Ps2AuxStats& aux, Command command) {
+    aux.stream_ack = command(0xEAu);
+    aux.ack = command(0xF4u);
+}
+
+template <class Send, class Receive>
+struct SynCommands {
+    Send send;
+    Receive receive;
+
+    bool status(uint32_t& word) {
+        if (!send(0xE9)) return false;
+        uint32_t value = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            uint8_t b;
+            if (!receive(b)) return false;
+            value = (value << 8) | b;
+        }
+        word = value;
+        return true;
+    }
+    bool slice(uint8_t value) {
+        if (!send(0xE6)) return false;
+        for (int shift = 6; shift >= 0; shift -= 2)
+            if (!send(0xE8) || !send((value >> shift) & 3u)) return false;
+        return true;
+    }
+    bool query(uint8_t selector, uint32_t& word) { return slice(selector) && status(word); }
+    bool set(uint8_t value, uint8_t rate) { return slice(value) && send(0xF3) && send(rate); }
+    bool settings(uint32_t saved) {
+        const bool resolution = send(0xE8) && send((saved >> 8) & 3u);
+        return send((saved & 0x100000u) ? 0xE7 : 0xE6) && resolution;
+    }
+
+    bool finish(Ps2AuxStats& aux) {
+        auto& t = aux.trial;
+        t.active = false;
+        t.index = 0;
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            bool ok = send(0xF5);
+            if (t.changed) {
+                uint32_t modes;
+                ok = set(t.mode, 0x14) && query(1, modes) && (modes >> 8) == 0x3B47 &&
+                     (modes & 255) == t.mode && ok;
+            }
+            if (t.saved_valid && !settings(t.saved)) ok = false;
+            start_mouse(aux, send);
+            if (ok && aux.stream_ack && aux.ack) {
+                t.pending = false;
+                aux.syn.restored = true;
+                return true;
+            }
+        }
+        return false; // suppress unverified input until another cancel succeeds
+    }
+
+    void expire(Ps2AuxStats& aux, bool clock_ok, uint64_t now) {
+        if (aux.trial.active && (!clock_ok || now >= aux.trial.deadline)) finish(aux);
+    }
+
+    bool begin(Ps2AuxStats& aux, uint64_t now) {
+        auto& t = aux.trial;
+        const auto& s = aux.syn;
+        if (t.pending || !s.restored || !s.valid || !s.has_ext || s.id != 0x024717 ||
+            s.caps != 0xD04731 || s.ext != 0x0A0000) return false;
+        t = {};
+        t.pending = true;
+        aux.syn.restored = false;
+        uint32_t modes, model, id;
+        if (send(0xF5) && status(t.saved) && ((t.saved >> 8) & 255) <= 3) {
+            t.saved_valid = true;
+            // Firmware 7.2 still has the legacy mode query signature.
+            if (query(0, id) && id == s.id && query(3, model) && (model & 0x80) &&
+                query(1, modes) && (modes >> 8) == 0x3B47 && !(modes & 0x80)) {
+                t.mode = static_cast<uint8_t>(modes);
+                t.changed = true; // even a lost final ACK can leave absolute mode set
+                // Absolute, disable firmware gestures, W. Then enable AGM.
+                if (set(0x85, 0x14) && set(3, 0xC8) && send(0xF4)) {
+                    t.active = t.started = true;
+                    t.deadline = now + 15000000;
+                    return true;
+                }
+            }
+        }
+        finish(aux);
+        return false;
+    }
+};
+
+// Synaptics encodes a read selector in four Set Resolution parameters.
+// Never issue Set Sample Rate (would commit a mode), reset or enable absolute input.
+template <class Send, class Receive>
+void read_synaptics(Ps2AuxStats& aux, Send send, Receive receive) {
+    auto& result = aux.syn;
+    result = {};
+    SynCommands io{send, receive};
+    auto identify = [&]() -> const char* {
+        if (!io.query(0, result.id)) return "identify_io";
+        if ((result.id & 0xFF00u) != 0x4700u) return "unknown";
+        if (!io.query(2, result.caps)) return "caps_io";
+        const unsigned version = ((result.id & 15u) << 8) | (result.id >> 16);
+        if (version < 0x705 && (result.caps & 0xFF00u) != 0x4700u) return "invalid";
+        result.valid = true;
+        if ((result.caps & 0x800000u) && ((result.caps >> 20) & 7u) >= 4u) {
+            if (!io.query(0x0C, result.ext)) return "ext_io";
+            result.has_ext = true;
+        }
+        return "ok";
+    };
+
+    // Pause the known relative stream. Save standard PS/2 settings before
+    // touching resolution or scaling, even on a non-Synaptics mouse.
+    uint32_t saved = 0;
+    bool restored = true;
+    if (!send(0xF5)) result.state = "pause_io";
+    else if (!io.status(saved) || ((saved >> 8) & 255u) > 3u) result.state = "status_io";
+    else {
+        result.state = identify();
+        restored = io.settings(saved) || io.settings(saved);
+    }
+    // Also run on partial replies and lost ACKs. Keep both ACKs observable.
+    start_mouse(aux, send);
+    if (!aux.stream_ack || !aux.ack) start_mouse(aux, send);
+    result.restored = restored && aux.stream_ack && aux.ack;
+}
+
+auto syn_port(Ps2Dev& d, const EventSink& sink) {
+    auto receive = [&d, &sink](uint8_t& b) {
+        for (int i = 0; i < 16 && ps2_wait_out_full(); ++i) {
+            const uint8_t st = inb(kPs2Stat), data = inb(kPs2Data);
+            if (st & 0x20u) {
+                if (st & 0xC0u) return false;
+                b = data;
+                return true;
+            }
+            // Keep typing functional without issuing nested LED commands.
+            if (!(st & 0xC0u)) d.keyboard.feed_set1(data, sink);
+        }
+        return false;
+    };
+    auto send = [receive](uint8_t cmd) {
+        if (!ps2_wait_in_clear()) return false;
+        outb(kPs2Cmd, 0xD4);
+        if (!ps2_wait_in_clear()) return false;
+        outb(kPs2Data, cmd);
+        uint8_t b;
+        for (int i = 0; i < 16 && receive(b); ++i) {
+            if (b == 0xFA) return true;
+            if (b == 0xFE) return false;
+        }
+        return false;
+    };
+    return SynCommands{send, receive};
+}
+
+bool trial_time(abi::IoRing& ring, uint64_t& now) {
+    uint64_t sec;
+    uint32_t ns;
+    if (!usr::clock_monotonic(ring, &sec, &ns)) return false;
+    now = sec * 1000000u + ns / 1000u;
+    return true;
+}
+#endif
+
 void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
 #if defined(__i386__) || defined(__x86_64__)
     if (!self->hw_present) return;
@@ -201,18 +439,19 @@ void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     };
     take(self->kbd_irq, d->kbd_silent);
     take(self->mouse_irq, d->mouse_silent);
-    self->poll_ms = d->kbd_silent || d->mouse_silent ? 10u : 0u;
+    if (d->aux.trial.active) {
+        uint64_t now = 0;
+        const bool ok = trial_time(ring, now);
+        syn_port(*d, sink).expire(d->aux, ok, now);
+    }
+    self->poll_ms = d->kbd_silent || d->mouse_silent || d->aux.trial.active ? 10u : 0u;
     for (int limit = 0; limit < 32; ++limit) {
         const uint8_t st = inb(kPs2Stat);
         if (st == 0xFFu || (st & 0x01u) == 0) break;
         const uint8_t data = inb(kPs2Data);
-        if ((st & 0xC0u) != 0) {
-            d->mouse_idx = 0;
-            continue; // Discard parity/timeout error byte and resync mouse packet
-        }
         if ((st & 0x20u) != 0) {
-            ps2_feed_mouse_byte(self, data, sink);
-        } else {
+            aux_byte(d, st, data, sink);
+        } else if (!(st & 0xC0u)) {
             ps2_feed_scancode(self, data, sink);
         }
     }
@@ -222,6 +461,39 @@ void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
 }
 
 } // namespace
+
+int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel) {
+#if defined(__i386__) || defined(__x86_64__)
+    auto& d = g_ps2;
+    auto io = syn_port(d, sink);
+    if (cancel) {
+        if (!d.aux.trial.pending) return 0;
+        return io.finish(d.aux) ? 0 : abi::kErrIo;
+    }
+    uint64_t now;
+    if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || d.mouse_btns ||
+        (inb(kPs2Stat) & 1u) || !trial_time(ring, now)) return abi::kErrBusy;
+    return io.begin(d.aux, now) ? 0 : abi::kErrIo;
+#else
+    (void)ring; (void)sink; (void)cancel;
+    return abi::kErrInval;
+#endif
+}
+
+int32_t probe_synaptics(const EventSink& sink) {
+#if defined(__i386__) || defined(__x86_64__)
+    auto& d = g_ps2;
+    if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || (inb(kPs2Stat) & 1u))
+        return abi::kErrBusy;
+    if (d.aux.trial.pending) return abi::kErrBusy;
+    auto io = syn_port(d, sink);
+    read_synaptics(d.aux, io.send, io.receive);
+    return d.aux.syn.restored ? 0 : abi::kErrIo;
+#else
+    (void)sink;
+    return abi::kErrInval;
+#endif
+}
 
 HidDev* probe_ps2(abi::IoRing& ring) {
     g_ps2 = Ps2Dev{};
@@ -262,19 +534,20 @@ HidDev* probe_ps2(abi::IoRing& ring) {
             }
         }
     }
-    // Sends 0xF4 (enable scanning or data reporting). The answer also raises the interrupt, which poll_hw looks for.
-    auto enable = [&](uint32_t irq, uint8_t aux, bool& silent) {
+    auto command = [&](uint32_t irq, uint8_t aux, uint8_t cmd) {
         if (irq) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq, 0, 0, 0, 121));
-        if (!ps2_wait_in_clear()) return;
+        if (!ps2_wait_in_clear()) return false;
         if (aux) {
             outb(kPs2Cmd, 0xD4);
-            if (!ps2_wait_in_clear()) return;
+            if (!ps2_wait_in_clear()) return false;
         }
-        outb(kPs2Data, 0xF4);
-        silent = ps2_acked(aux);
+        outb(kPs2Data, cmd);
+        return ps2_acked(aux);
     };
-    enable(g_ps2.base.kbd_irq, 0u, g_ps2.kbd_silent);
-    enable(g_ps2.base.mouse_irq, 0x20u, g_ps2.mouse_silent);
+    (void)command(g_ps2.base.kbd_irq, 0u, 0xF4u);
+    start_mouse(g_ps2.aux, [&](uint8_t cmd) { return command(g_ps2.base.mouse_irq, 0x20u, cmd); });
+    g_ps2.mouse_silent = g_ps2.aux.ack;
+    g_ps2.base.ps2_aux = &g_ps2.aux;
     // Keep polling keyboard until a real IRQ 1 wakeup arrives (some laptop ECs drop the 0xF4 ACK).
     g_ps2.kbd_silent = true;
     g_ps2.base.poll_ms = 10u;

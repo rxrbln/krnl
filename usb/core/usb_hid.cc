@@ -202,6 +202,7 @@ hid::HidDev* probe_usb_hid(abi::IoRing& ring) {
     d = UsbHidDev{};
     find_devices(&d);
     d.ps2_fb               = hid::probe_ps2(ring);
+    d.base.ps2_aux         = d.ps2_fb->ps2_aux;
     d.base.name            = "usb-hid";
     d.base.hw_present      = true;
     d.base.poll_ms         = d.ps2_fb->poll_ms;

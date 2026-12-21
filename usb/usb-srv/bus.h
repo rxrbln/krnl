@@ -40,6 +40,19 @@ struct Device {
     UsbPipe   status{};               // hub: status change endpoint
 };
 
+template <class F> void each_descriptor(const Device* d, F&& f) {
+    const uint8_t* c = d->config.data();
+    for (size_t off = 0, n = d->config.size(); off + 2u <= n && c[off] >= 2u && off + c[off] <= n; off += c[off]) f(c + off, c[off]);
+}
+
+// Only alternate setting zero describes the default interface. Other settings
+// often repeat the same class for every supported streaming bandwidth.
+template <class F> void each_default_interface(const Device* d, F&& f) {
+    each_descriptor(d, [&](const uint8_t* e, uint8_t n) {
+        if (e[1] == kDescInterface && n >= 9u && e[3] == 0) f(e[2], e[5], e[6]);
+    });
+}
+
 extern abi::IoRing g_ring;
 extern Host* g_hosts;
 extern Device* g_devices; // oldest first

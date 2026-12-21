@@ -45,11 +45,6 @@ bool read_config(const Device& d, uint8_t index, usr::Vec<uint8_t>* out) {
     return n >= 9 && out->resize(static_cast<size_t>(n));
 }
 
-template <class F> void each_descriptor(const Device* d, F&& f) {
-    const uint8_t* c = d->config.data();
-    for (size_t off = 0, n = d->config.size(); off + 2u <= n && c[off] >= 2u && off + c[off] <= n; off += c[off]) f(c + off, c[off]);
-}
-
 void remove(Device* d) {
     for (Device* c = g_devices; c;) {
         if (c->parent != d) {

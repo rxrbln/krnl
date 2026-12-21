@@ -1,0 +1,235 @@
+// Host-only tests of cached interface enumeration and PS/2 packet accounting.
+// SPDX-License-Identifier: GPL-2.0-only
+// clang++ -std=c++20 -Iinclude -Iuser -Iusb -Ihid -ffunction-sections -Wl,--gc-sections scripts/test-usb-ps2.cc -o /tmp/test-usb-ps2
+
+#include "usb-srv/bus.h"
+#include "drivers/ps2/driver.cc"
+#include <cassert>
+#include <cstdlib>
+
+void* usr::malloc(size_t n) { return ::malloc(n); }
+void usr::free(void* p) { ::free(p); }
+
+// Scripted PS/2 transport. Status uses 2:1 scaling and resolution 2.
+struct SynDevice {
+    uint32_t words[4] = {0x100264, 0x054707, 0xC00002, 0x080800};
+    uint8_t sent[64]{};
+    unsigned count = 0, bytes = 0;
+    int fail_send = -1, fail_read = -1, always_fail = -1;
+    hid::Ps2AuxStats aux{};
+
+    void run() {
+        hid::read_synaptics(aux, [&](uint8_t cmd) {
+            assert(count < sizeof(sent) && cmd != 0xF3 && cmd != 0xFF);
+            sent[count++] = cmd;
+            return cmd != always_fail && static_cast<int>(count - 1) != fail_send;
+        }, [&](uint8_t& byte) {
+            if (static_cast<int>(bytes) == fail_read) return false;
+            assert(bytes < 12);
+            byte = words[bytes / 3] >> (16 - (bytes % 3) * 8);
+            ++bytes;
+            return true;
+        });
+        assert(count >= 3 && sent[0] == 0xF5 && sent[count - 2] == 0xEA && sent[count - 1] == 0xF4);
+    }
+};
+
+void test_synaptics() {
+    SynDevice full;
+    full.run();
+    const auto& s = full.aux.syn;
+    assert(s.restored && s.multifinger() && s.image_sensor() && s.advanced());
+    const uint8_t expected[] = {
+        0xF5, 0xE9,
+        0xE6, 0xE8, 0, 0xE8, 0, 0xE8, 0, 0xE8, 0, 0xE9,
+        0xE6, 0xE8, 0, 0xE8, 0, 0xE8, 0, 0xE8, 2, 0xE9,
+        0xE6, 0xE8, 0, 0xE8, 0, 0xE8, 3, 0xE8, 0, 0xE9,
+        0xE8, 2, 0xE7, 0xEA, 0xF4
+    };
+    assert(full.count == sizeof(expected) && !__builtin_memcmp(full.sent, expected, sizeof(expected)));
+
+    SynDevice basic;
+    basic.words[2] = 0xB00002; // only three extended requests
+    basic.run();
+    assert(basic.bytes == 9 && basic.aux.syn.multifinger() && !basic.aux.syn.has_ext);
+    SynDevice legacy;
+    legacy.words[1] = 0x044707;
+    legacy.run();
+    assert(!legacy.aux.syn.valid && legacy.bytes == 9);
+    SynDevice mouse;
+    mouse.words[1] = 0x000064;
+    mouse.run();
+    assert(mouse.bytes == 6 && !mouse.aux.syn.valid && mouse.aux.syn.restored);
+    SynDevice separate;
+    separate.words[3] = 0x080000;
+    separate.run();
+    assert(separate.aux.syn.advanced() && !separate.aux.syn.image_sensor());
+
+    for (int i = 0; i < 12; ++i) {
+        SynDevice partial;
+        partial.fail_read = i;
+        partial.run();
+        assert(partial.aux.syn.restored && !partial.aux.syn.has_ext);
+        assert(partial.aux.syn.valid == (i >= 9));
+    }
+    for (int i = 0; i < static_cast<int>(sizeof(expected)); ++i) {
+        SynDevice lost;
+        lost.fail_send = i;
+        lost.run();
+        assert(lost.aux.syn.restored);
+        assert(lost.aux.syn.has_ext == (i >= 32));
+    }
+    SynDevice blocked;
+    blocked.always_fail = 0xF4;
+    blocked.run();
+    assert(!blocked.aux.syn.restored && !blocked.aux.ack && blocked.count == 39);
+    SynDevice scaling;
+    scaling.always_fail = 0xE7;
+    scaling.run();
+    assert(!scaling.aux.syn.restored && scaling.aux.ack);
+}
+
+void test_trial() {
+    hid::Ps2Dev ps{};
+    auto& a = ps.aux;
+    auto& t = a.trial;
+    a.syn = {"ok", 0x024717, 0xD04731, 0x0A0000, true, true, true};
+    uint8_t sent[256]{};
+    unsigned n = 0, offset = 0;
+    int fail = -1;
+    uint32_t words[] = {0x100264, 0x024717, 0x000080, 0x3B4740, 0x3B4740};
+    auto send = [&](uint8_t b) {
+        assert(n < sizeof(sent));
+        sent[n++] = b;
+        return static_cast<int>(n - 1) != fail;
+    };
+    auto receive = [&](uint8_t& b) {
+        unsigned i = offset / 3;
+        b = words[i > 4 ? 4 : i] >> (16 - (offset % 3) * 8);
+        ++offset;
+        return true;
+    };
+    hid::SynCommands io{send, receive};
+    a.syn.id = 0;
+    assert(!io.begin(a, 100) && !n);
+    a.syn.id = words[1];
+    assert(io.begin(a, 100) && t.active && !a.syn.restored);
+    const uint8_t enter[] = {
+        0xE6, 0xE8, 2, 0xE8, 0, 0xE8, 1, 0xE8, 1, 0xF3, 0x14,
+        0xE6, 0xE8, 0, 0xE8, 0, 0xE8, 0, 0xE8, 3, 0xF3, 0xC8, 0xF4
+    };
+    assert(n == 32 + sizeof(enter) && !__builtin_memcmp(sent + 32, enter, sizeof(enter)));
+    assert(!io.begin(a, 200) && t.deadline == 15000100);
+
+    hid::EventSink sink{};
+    sink.push_mouse = [](void*, const abi::InputEvent&) { assert(false); };
+    auto packet = [&](uint8_t first, uint8_t second, uint8_t z, uint8_t fourth, uint8_t last) {
+        const uint8_t bytes[] = {first, second, z, fourth, 0, last};
+        for (auto b : bytes) hid::aux_byte(&ps, 0x21, b, sink);
+    };
+    packet(0x90, 0, 50, 0xC0, 0);
+    packet(0x80, 0, 50, 0xC0, 0);
+    packet(0x80, 0, 50, 0xC4, 0);
+    packet(0x80, 0, 0, 0xC4, 0); // no pressure
+    packet(0x84, 0, 0, 0xC0, 0x10);
+    packet(0x84, 2, 0, 0xC0, 0x20);
+    packet(0x84, 3, 0, 0xC0, 0x20);
+    packet(0x84, 3, 0, 0xC4, 0x20); // W=3, not AGM
+    hid::aux_byte(&ps, 0x21, 0, sink);
+    assert(t.bad == 1 && t.single == 1 && t.two == 1 && t.three_plus == 1);
+    assert(t.secondary == 1 && t.contact2 == 1 && t.contact3 == 1 && !a.packets);
+    io.expire(a, true, 15000099);
+    assert(t.active);
+    io.expire(a, true, 15000100);
+    assert(a.syn.restored && !t.pending && !t.active && t.two == 1);
+    const uint8_t exit[] = {
+        0xF5, 0xE6, 0xE8, 1, 0xE8, 0, 0xE8, 0, 0xE8, 0, 0xF3, 0x14,
+        0xE6, 0xE8, 0, 0xE8, 0, 0xE8, 0, 0xE8, 1, 0xE9,
+        0xE8, 2, 0xE7, 0xEA, 0xF4
+    };
+    assert(n == 55 + sizeof(exit) && !__builtin_memcmp(sent + 55, exit, sizeof(exit)));
+
+    for (fail = 32; fail < 82; ++fail) {
+        n = offset = 0;
+        const bool started = io.begin(a, 1);
+        assert(started == (fail >= 55));
+        if (started) assert(io.finish(a)); // early cancel and retry lost ACK
+        assert(a.syn.restored && !t.pending);
+    }
+    n = offset = 0;
+    fail = -1;
+    assert(io.begin(a, 1));
+    words[4] = 0x3B4785; // device still absolute
+    io.expire(a, false, 0); // clock unavailable
+    assert(!a.syn.restored && t.pending && !t.active);
+    packet(0x80, 0, 50, 0xC0, 0);
+    assert(!a.packets && !t.two);
+    words[4] = 0x3B4740;
+    assert(io.finish(a) && a.syn.restored);
+    n = offset = 0;
+    words[2] = 0; // old packet format
+    assert(!io.begin(a, 1) && a.syn.restored && !t.changed);
+}
+
+int main() {
+    test_trial();
+    test_synaptics();
+    usb::Device dev{};
+    const uint8_t cfg[] = {
+        9, 2, 46, 0, 2, 1, 0, 128, 50,
+        9, 4, 0, 0, 1, 14, 1, 0, 0,
+        9, 4, 1, 0, 0, 14, 2, 0, 0,
+        9, 4, 1, 1, 1, 14, 2, 0, 0,
+        4, 4, 2, 0, // short interface
+        9, 4, 3, 0, 1, 14, // truncated descriptor
+    };
+    assert(dev.config.append(cfg, sizeof(cfg)));
+    unsigned seen = 0;
+    usb::each_default_interface(&dev, [&](uint8_t iface, uint8_t cls, uint8_t sub) {
+        assert(iface == seen && cls == 14 && sub == seen + 1);
+        ++seen;
+    });
+    assert(seen == 2 && dev.claims.empty());
+
+    hid::Ps2Dev ps{};
+    int x = 0;
+    hid::EventSink sink{};
+    sink.ctx = &x;
+    sink.push_mouse = [](void* ctx, const abi::InputEvent& event) {
+        assert(event.type == 2 && event.code == 0);
+        *static_cast<int*>(ctx) += event.value;
+    };
+    unsigned commands = 0;
+    hid::start_mouse(ps.aux, [&](uint8_t cmd) {
+        assert(cmd == (commands == 0 ? 0xEA : 0xF4));
+        ++commands;
+        return cmd == 0xF4; // still enable reports if stream selection fails
+    });
+    assert(commands == 2 && !ps.aux.stream_ack && ps.aux.ack);
+
+    hid::aux_byte(&ps, 0x21, 0, sink); // no sync bit
+    hid::aux_byte(&ps, 0x21, 8, sink);
+    hid::ps2_feed_mouse_byte(&ps.base, 8, sink);
+    hid::ps2_feed_mouse_byte(&ps.base, 3, sink);
+    hid::ps2_feed_mouse_byte(&ps.base, 0, sink);
+    assert(!ps.aux.packets && x == 3);
+    // The remaining movement bytes arrive during a keyboard LED command.
+    const uint8_t replies[][2] = {{0x21, 2}, {0x21, 0}, {0x01, 0xFA}};
+    unsigned index = 0;
+    assert(hid::wait_ack(0, &ps, &sink, [&](uint8_t& st, uint8_t& data) {
+        if (index == 3) return false;
+        st = replies[index][0];
+        data = replies[index++][1];
+        return true;
+    }));
+    assert(ps.aux.packets == 1 && x == 5 && ps.aux.moves == 1);
+    assert(ps.aux.bytes == 4 && ps.aux.unsynced == 1);
+
+    hid::aux_byte(&ps, 0x21, 8, sink);
+    hid::aux_byte(&ps, 0xA1, 1, sink); // parity error discards partial packet
+    hid::aux_byte(&ps, 0x21, 8, sink);
+    hid::aux_byte(&ps, 0x21, 0, sink);
+    hid::aux_byte(&ps, 0x21, 0, sink);
+    assert(ps.aux.errors == 1 && ps.aux.bytes == 9);
+    assert(ps.aux.packets == 2 && ps.aux.moves == 1 && x == 5);
+}
