@@ -893,17 +893,96 @@ bool i915_targets(const I915Dev* d, const pipe::Surface& color, const pipe::Surf
     c.close(kTargets);
     return true;
 }
+// The shader selects the active units. Keep the last installed table
+// through untextured draws. If any live entry differs, reload the complete
+// active table so the map and sampler masks always cover the program.
+static bool table_installed(I915Dev::Table& table, const uint32_t* packet) {
+    const uint32_t mask = packet[1];
+    const uint32_t* words = packet + 2;
+    bool same = !(mask & ~table.mask);
+    for (unsigned u = 0; u < kUnits; ++u) {
+        if (!(mask & (1u << u))) continue;
+        if (!same || __builtin_memcmp(table.words[u], words, 12)) {
+            __builtin_memcpy(table.words[u], words, 12);
+            same = false;
+        }
+        words += 3;
+    }
+    if (!same) table.mask = mask;
+    return same;
+}
+
+static void changed_immediate(I915Dev* d, const uint32_t* p, const uint32_t* prev) {
+    // immediate_state packs S2..S6 in order. S0/S1 are vertex-buffer state.
+    uint32_t load = 0, n = 0;
+    for (unsigned i = 0; i < 5; ++i)
+        if (p[i + 1] != prev[i + 1]) load |= kI1LoadS2 << i, ++n;
+    if (!n) return;
+    i915_ring_emit(d, k3dCmdLoadStateImm1 | load | (n - 1u));
+    for (unsigned i = 0; i < 5; ++i)
+        if (load & (kI1LoadS2 << i)) i915_ring_emit(d, p[i + 1]);
+}
+
+static void changed_dynamic(I915Dev* d, const uint32_t* p, const uint32_t* prev) {
+    // Match dynamic_state's packet boundaries, including the two-word
+    // blend colour and stipple commands and the three-word scissor rectangle.
+    constexpr unsigned lengths[] = {1, 1, 1, 2, 1, 2, 1, 3};
+    for (unsigned n : lengths) {
+        if (__builtin_memcmp(p, prev, n * 4u))
+            for (unsigned i = 0; i < n; ++i) i915_ring_emit(d, p[i]);
+        p += n;
+        prev += n;
+    }
+}
+
 void i915_pipe_state(I915Dev* d, const Commands& c) {
     const bool all = !d->pipe_valid;
-    // the old target may be a texture now
-    if (all || d->last_engine != 2u || !c.same(d->pipe_state, kTargets)) i915_ring_emit(d, kMiFlush);
-    i915_invalidate_cache(d);
+    const bool compact = d->gen == I915Gen::kPnv && (pnvtime::options & 2048u);
+    const auto start = d->ring_tail;
+    const auto& old = d->pipe_state;
+    const bool targets = all || !c.same(old, kTargets);
+    // The old target may be a texture now. Do not drop engine transitions.
+    if (targets || d->last_engine != 2u) i915_ring_emit(d, kMiFlush);
+    if (all || !compact) {
+        i915_invalidate_cache(d);
+        d->tables[0].mask = d->tables[1].mask = 0;
+    }
     if (all)
         for (const uint32_t v : kInvariant) i915_ring_emit(d, v);
-    for (uint32_t g = 0; g < kGroups; ++g)
-        if (all || !c.same(d->pipe_state, g))
-            for (uint32_t i = c.begin(g); i < c.end[g]; ++i) i915_ring_emit(d, c.dw[i]);
-    d->pipe_state = c, d->pipe_valid = true, d->last_engine = 2u;
+    uint32_t saved = 0;
+    bool changed = false;
+    for (uint32_t g = 0; g < kGroups; ++g) {
+        if (g == kTargets ? !targets : !all && c.same(old, g)) continue;
+        changed = true;
+        const auto* p = c.dw + c.begin(g);
+        const uint32_t n = c.end[g] - c.begin(g);
+        if (!n) continue;
+        const auto before = d->ring_tail;
+        if (compact && (g == kMaps || g == kSamplers) && table_installed(d->tables[g - kMaps], p)) {
+            saved += n * 4u;
+            continue;
+        }
+        if (compact && !all && g == kImmediate && n == 6 && old.end[g] - old.begin(g) == n)
+            changed_immediate(d, p, old.dw + old.begin(g));
+        else if (compact && !all && g == kDynamic && n == 12 && old.end[g] - old.begin(g) == n)
+            changed_dynamic(d, p, old.dw + old.begin(g));
+        else
+            for (uint32_t i = 0; i < n; ++i) i915_ring_emit(d, p[i]);
+        saved += n * 4u - ((d->ring_tail - before) & (d->ring_bytes - 1u));
+    }
+    if (pnvtime::s.running) {
+        pnvtime::s.state_saved += saved;
+        pnvtime::s.state_emitted += (d->ring_tail - start) & (d->ring_bytes - 1u);
+        if (d->ring_tail == start) ++pnvtime::s.state_hits;
+    }
+    if (!compact) d->pipe_state = c;
+    else if (changed) {
+        __builtin_memcpy(d->pipe_state.dw, c.dw, c.n * 4u);
+        __builtin_memcpy(d->pipe_state.end, c.end, sizeof(c.end));
+        d->pipe_state.n = c.n;
+    }
+    d->pipe_valid = true;
+    d->last_engine = 2u;
 }
 
 // Colour, depth and stencil as one rectangle of the 3D engine, with all masks

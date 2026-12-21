@@ -328,6 +328,57 @@ void test_pineview_accel() {
           !fb.hw_3d_accel && !fb.draw_tris && !fb.pipe_caps && !fb.pipe_clear, "retire stalled ring");
 }
 
+void test_pineview_state() {
+    using namespace fb::i915;
+    auto d = std::make_unique<I915Dev>();
+    uint32_t ring[1024]{};
+    d->ring_va = reinterpret_cast<uintptr_t>(ring);
+    d->ring_bytes = sizeof(ring);
+    d->gen = I915Gen::kPnv;
+    const auto options = pnvtime::options;
+    pnvtime::options = 2048u;
+    Fragment f;
+    VertexFormat v;
+    P::Rect clip{0, 0, 100, 100};
+    auto draw = [&](uint32_t mask, uint32_t addr) {
+        Commands c;
+        c.close(kTargets);
+        immediate_state(v, f, c);
+        dynamic_state(f, clip, c);
+        for (Group g : {kMaps, kSamplers}) {
+            if (mask) {
+                const unsigned n = mask == 3 ? 6 : 3;
+                c.put((g == kMaps ? k3dCmdMapState : k3dCmdSamplerState) | n);
+                c.put(mask);
+                for (unsigned u = 0; u < 2; ++u)
+                    if (mask & (1u << u)) {
+                        c.put(g == kMaps ? addr + u * 4096 : 0), c.put(u * 2), c.put(0);
+                    }
+            }
+            c.close(g);
+        }
+        c.close(kConstants), c.close(kProgram);
+        const uint32_t before = d->ring_tail;
+        i915_pipe_state(d.get(), c);
+        return ((d->ring_tail - before) & (d->ring_bytes - 1u)) / 4;
+    };
+    const unsigned full = draw(3, 0);
+    check(full == sizeof(kInvariant) / 4 + 1 + 6 + 12 + 16, "full Pineview state");
+    check(draw(3, 0) == 0 && draw(0, 0) == 0 && draw(2, 0) == 0, "reuse tables through empty draw and subset");
+    check(draw(3, 4096) == 8, "texture change keeps matching samplers");
+    clip.x = 1;
+    check(draw(3, 4096) == 3, "update only scissor rectangle");
+    f.s5 ^= 1u;
+    d->ring_tail = sizeof(ring) - 4;
+    check(draw(3, 4096) == 2 && abi::le32_to_cpu(ring[1023]) == (k3dCmdLoadStateImm1 | kI1LoadS5) &&
+          abi::le32_to_cpu(ring[0]) == f.s5, "single immediate word across ring wrap");
+    d->last_engine = 1;
+    check(draw(3, 4096) == 1 && abi::le32_to_cpu(ring[1]) == kMiFlush, "preserve BLT transition flush");
+    i915_invalidate_cache(d.get());
+    check(draw(3, 4096) == full, "replay all state after invalidation");
+    pnvtime::options = options;
+}
+
 void test_pineview_lvds() {
     using namespace fb::i915;
     static uint32_t regs[0x80000 / 4];
@@ -518,6 +569,7 @@ int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    test_pineview_state();
     test_pineview_lvds();
     test_pineview_fitter();
     test_fragment_limits();

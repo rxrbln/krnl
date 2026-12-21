@@ -302,6 +302,11 @@ struct I915Dev {
     // What the pipe commands sent last
     bool         pipe_valid = false;
     Commands     pipe_state;
+    // Map and sampler tables persist across draws whose shaders do not sample.
+    struct Table {
+        uint32_t mask = 0;
+        uint32_t words[kUnits][3]{};
+    } tables[2];
 };
 
 struct PsSrc {
