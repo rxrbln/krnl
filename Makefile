@@ -2360,6 +2360,8 @@ $(USER_DIR)/fb_xe_eu_%.o: gpu/drivers/intel-xe/eu/%.cc $(XE_EU_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
+$(USER_DIR)/fb_common_tnl.o: private USER_CXXFLAGS += $(GPU_JIT_FLAGS)
+$(USER_DIR)/fb_common_tnl.o: gpu/drivers/common/tnl_jit.h gpu/drivers/common/tnl_sse2.h
 $(USER_DIR)/fb_common_tnl.o: gpu/drivers/common/tnl.cc gpu/drivers/common/tnl.h $(FB_DRV_H)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@

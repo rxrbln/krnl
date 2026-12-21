@@ -11,6 +11,11 @@ struct FbDev;
 }
 
 namespace fb::tnl {
+// Optional fast paths. A display driver opts in after probing the device.
+#define FB_TNL_PACKED_TRANSFORMS 1
+inline bool simd_transform = false;
+inline bool jit_transform = false;
+inline uint64_t jit_batches = 0;
 
 // Farthest vertices in pixels beyond the edges of the target, whatever the client asks for: 1024 for filled polygons,
 // 1057 for lines (half of pipe::kMaxLineWidth and the shift of their ends more), 2049 for points (half of

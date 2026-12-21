@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/common/tnl.h"
+#include "drivers/common/tnl_sse2.h"
+#include "drivers/common/tnl_jit.h"
 #include "drivers/common/x86_simd.h"
 
 #include "core/mem.h"
@@ -102,6 +104,15 @@ struct Engine {
     float eff_cx = 0, eff_cy = 0, eff_sz = 0, eff_cz = 0;
     float lim[4]; // x from, to, y from, to: the part of the view volume that is drawn, normalized
     simd::VpSimd vp_simd;
+#if defined(__x86_64__) && defined(__SSE2__)
+    PackedViewport packed_vp;
+#ifdef TNL_RIVR_MVP
+    mvp_jit::Kernel transform4 = nullptr;
+    uint32_t transform_first = 0;
+    bool transform_valid = false;
+    float transform_clip[16];
+#endif
+#endif
     bool direct_baked_xy = false, direct_baked_z = false, direct_simple_uv = false, direct_no_repeat = false, direct_nothing = false;
     float point_size, clamped_psize, line_width;
     uint32_t clamped_psize_bits = 0x3f800000u;
@@ -355,6 +366,16 @@ bool Engine::setup() {
     } else {
         eff_cx = cx, eff_cy = cy, eff_sz = sz, eff_cz = cz;
     }
+#if defined(__x86_64__) && defined(__SSE2__)
+#ifdef TNL_RIVR_MVP
+    transform_valid = false;
+    transform4 = jit_transform && fast_shade && d->count >= 4 && pos.base &&
+                 pos.floats == 3 && !pos.divisor ? mvp_jit::lookup(pos.stride) : nullptr;
+#endif
+    if ((simd_transform || jit_transform) && fast_shade)
+        packed_vp = PackedViewport{{lim[0], lim[2], half_z ? 0.0f : -1.0f, 0.0f}, {lim[1], lim[3], 1.0f, 1.0f},
+                     {sx, sy, eff_sz, 0.0f}, {eff_cx, eff_cy, eff_cz, 0.0f}};
+#endif
     vp_simd.bias[0] = eff_cx, vp_simd.bias[1] = eff_cy;
     vp_simd.z_sb[0] = eff_sz, vp_simd.z_sb[1] = eff_cz;
     const size_t nv = size_t{kCache + kScratch} * vstride, no = size_t{kBatchVerts} * ostride;
@@ -547,6 +568,33 @@ void Engine::shade_fast(uint32_t id, TV* v) {
     }
     const bool use_dnow = simd::caps().dnow;
     uint32_t code = 0u;
+    bool projected = use_dnow;
+#if defined(__x86_64__) && defined(__SSE2__)
+    if (simd_transform || jit_transform) {
+#ifdef TNL_RIVR_MVP
+        // Indexed triangles can reuse a contiguous block too. Bound speculative
+        // lanes by the supplied index range and independently by the actual
+        // vertex allocation. Only the requested lane can affect the draw.
+        if (transform4 && (!transform_valid || id - transform_first >= 4)) {
+            const uint64_t off = uint64_t{id} * pos.stride;
+            const int64_t index = int64_t{id} - d->base_vertex;
+            const bool in_range = d->indexed ? index >= d->min_index && index + 3 <= d->max_index
+                                             : id >= d->first && id - d->first <= d->count - 4;
+            if (id <= 0xfffffffcu && in_range && off + 3u * pos.stride + 12u <= pos.size) {
+                transform4(mvp.m, pos.base + off, transform_clip);
+                ++jit_batches;
+                transform_valid = true;
+                transform_first = id;
+            }
+        }
+        if (transform4 && transform_valid && id - transform_first < 4) {
+            __builtin_memcpy(v->clip, transform_clip + 4 * (id - transform_first), sizeof(v->clip));
+            projected = packed_vp.viewport(PackedViewport::column(v->clip), v->win);
+        } else
+#endif
+        projected = packed_vp.project(mvp.m, psrc, v->clip, v->win);
+    } else
+#endif
     if (use_dnow) {
         code = simd::mul3_win_3dnow(mvp.m, psrc, &vp_simd, v->clip, v->win);
     } else {
@@ -605,7 +653,7 @@ void Engine::shade_fast(uint32_t id, TV* v) {
     __builtin_memcpy(&v->psize, &clamped_psize_bits, 4u);
     v->edge = true;
     v->packed = packed;
-    if (!use_dnow) {
+    if (!projected) {
         const float* c = v->clip;
         const float w = c[3];
         if (!((half_z ? c[2] : c[2] + w) >= 0.0f)) code |= 1u << 0;
