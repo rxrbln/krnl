@@ -183,8 +183,8 @@ struct TextOut {
         if (pos + 1u < cap) buf[pos++] = ch;
         if (cap) buf[pos] = '\0';
     }
-    void u(uint32_t v) {
-        char tmp[16];
+    void u(uint64_t v) {
+        char tmp[24];
         const size_t n = usr::append_uint(tmp, 0, v);
         for (size_t i = 0; i < n && pos + 1u < cap; ++i) buf[pos++] = tmp[i];
         if (cap) buf[pos] = '\0';
@@ -261,6 +261,7 @@ struct UvcDevice {
     uint32_t     pkts_rx = 0;
     uint32_t     pkts_err = 0;
     uint64_t     bytes_rx = 0;
+    uint32_t     payload_packets = 0, eof_packets = 0, fid_changes = 0, max_packet = 0;
 
     char         text_buf[4096]{};
 
@@ -601,7 +602,7 @@ struct UvcDevice {
         bool valid = true;
         if (ready_fmt == PixelFormat::kYuy2 || ready_fmt == PixelFormat::kUyvy) {
             const uint32_t expect = static_cast<uint32_t>(fr.width) * fr.height * 2u;
-            if (work_len < expect / 2u) valid = false;
+            if (work_len < expect) valid = false;
         } else if (ready_fmt == PixelFormat::kMjpeg) {
             if (work_len < 4u || work_buf[0] != 0xFFu || work_buf[1] != 0xD8u) valid = false;
         }
@@ -618,6 +619,7 @@ struct UvcDevice {
     void process_packet(const uint8_t* pkt, uint32_t len) {
         ++pkts_rx;
         bytes_rx += len;
+        if (len > max_packet) max_packet = len;
         if (len < 2u) return;
         const uint8_t hlen = pkt[0];
         const uint8_t hinfo = pkt[1];
@@ -629,7 +631,10 @@ struct UvcDevice {
         const bool eof = (hinfo & kUvcHdrEof) != 0u;
         const bool err = (hinfo & kUvcHdrErr) != 0u;
 
+        if (len > hlen) ++payload_packets;
+        if (eof) ++eof_packets;
         if (have_fid && fid != cur_fid) {
+            ++fid_changes;
             commit_frame();
             work_len = 0;
             cur_err = false;
@@ -671,12 +676,18 @@ struct UvcDevice {
         }
     }
 
+    uint32_t capture_timeout_ms() const {
+        // The 1001P's IMC webcam can send only 12-byte UVC headers
+        // for longer than 2.5 seconds before a full VGA frame arrives.
+        return vendor == 0x13d3 && product == 0x5119 ? 6000u : 2500u;
+    }
+
     bool capture_one() {
         const bool was_streaming = streaming;
         if (!was_streaming && !start_stream()) return false;
         const uint32_t start_seq = frames_ok;
         const uint32_t t0 = now_ms(*ring);
-        while (frames_ok == start_seq && (now_ms(*ring) - t0) < 2500u) {
+        while (frames_ok == start_seq && (now_ms(*ring) - t0) < capture_timeout_ms()) {
             poll_stream();
             if (frames_ok != start_seq) break;
             const uint32_t seen = usb::client_arm();
@@ -754,11 +765,18 @@ struct UvcDevice {
             t.c(' '); t.u(fr.width); t.c('x'); t.u(fr.height);
             t.c('@'); t.u(sel_interval ? (10000000u / sel_interval) : 0u);
         }
+        if (sel_frame < frame_count) { t.s(" index="); t.u(frames[sel_frame].frame_index); }
         t.s(" alt="); t.u(active_alt);
         t.s("\nstats frames="); t.u(frames_ok);
         t.s(" drop="); t.u(frames_drop);
         t.s(" pkts="); t.u(pkts_rx);
         t.s(" err="); t.u(pkts_err);
+        t.s(" bytes="); t.u(bytes_rx);
+        t.s(" max_packet="); t.u(max_packet);
+        t.s(" payload_packets="); t.u(payload_packets);
+        t.s(" eof="); t.u(eof_packets);
+        t.s(" fid_changes="); t.u(fid_changes);
+        t.s(" pending="); t.u(work_len);
         t.s(" last_bytes="); t.u(ready_len);
         if (ready_len > 0u && (ready_fmt == PixelFormat::kYuy2 || ready_fmt == PixelFormat::kUyvy)) {
             uint64_t ysum = 0;
