@@ -506,6 +506,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // Only root= names a disk to mount; otherwise /ext2 is in memory.
     VolumeArgs root_args, nfs_args;
+    bool vga_console = false;
     bool pine_graphical = false;
     bool pine_audio = false;
     {
@@ -518,6 +519,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (p != line.data() && p[-1] != ' ') continue;
                 if (starts_with(p, "root=")) root = p + 5;
                 if (starts_with(p, "nfs=")) nfs = p + 4;
+                if (starts_with(p, "console=vga") && (!p[11] || p[11] == ' ' || p[11] == '\n'))
+                    vga_console = true;
                 if (board_usb && starts_with(p, "pine.gui=1") && (!p[10] || p[10] == ' ' || p[10] == '\n'))
                     pine_graphical = true;
                 if (board_usb && starts_with(p, "pine.audio=1") && (!p[12] || p[12] == ' ' || p[12] == '\n'))
@@ -551,9 +554,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
     // If no display device is available (e.g. legacy VGA text mode), fall back to sh on /dev/cons.
 #ifdef KRNL_GUI
-    const bool graphical = true;
+    const bool graphical = !vga_console;
 #else
-    const bool graphical = pine_graphical;
+    const bool graphical = pine_graphical && !vga_console;
 #endif
     bool terminal_started = false;
     if (graphical) {
@@ -574,7 +577,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             gpu.pid = -1;
         }
     }
-#if !defined(KRNL_GUI) && defined(KRNL_INTERACTIVE)
+#if defined(KRNL_INTERACTIVE) || defined(KRNL_GUI)
     if (!terminal_started && daemons[5].pid < 0)
         daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
 #endif

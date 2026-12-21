@@ -6,6 +6,7 @@
 #include "abi/vdso.h"
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
+#include "../../common/x86_vga.h"
 #include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/x86_fault.h"
@@ -241,6 +242,8 @@ bool irq_enable(hal::IrqId irq) {
 }
 
 bool g_has_com1 = false;
+bool g_vga_console = false;
+hal::x86::VgaText<0xB8000u> g_vga;
 bool g_boot_efi = false;
 uint64_t g_gop_fb_phys = 0;
 uint32_t g_gop_fb_w = 0, g_gop_fb_h = 0, g_gop_fb_pitch = 0, g_gop_fb_bpp = 0;
@@ -253,7 +256,7 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
 
 void serial_init() {
-    if (hal::cmdline_has(g_cmdline, "noserial") || hal::cmdline_has(g_cmdline, "console=fb")) {
+    if (g_vga_console || hal::cmdline_has(g_cmdline, "noserial") || hal::cmdline_has(g_cmdline, "console=fb")) {
         g_has_com1 = false;
         return;
     }
@@ -2222,6 +2225,11 @@ void early_fb_clear_row(volatile uint8_t* fb, uint32_t y) {
 }
 
 void early_fb_putc(char c) {
+    if (g_vga_console) {
+        g_vga.putc(c);
+        g_vga.update_cursor(outb);
+        return;
+    }
     const uint64_t va = (g_early_fb_va != 0) ? g_early_fb_va
                       : ((g_gop_fb_phys != 0 && g_gop_fb_phys < 0x1000000000ULL) ? g_gop_fb_phys : 0ULL);
     if (va == 0 || g_gop_fb_w < 8 || g_gop_fb_h < 8 || g_gop_fb_pitch < g_gop_fb_w * 4u) {
@@ -2444,10 +2452,13 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 #define KRNL_GIT_REV "unknown"
 #endif
 
+    // Only the legacy BIOS text path may use the VGA aperture and CRT ports.
+    g_vga_console = !g_boot_efi && !g_gop_fb_phys && hal::cmdline_has(g_cmdline, "console=vga");
     serial_init();
     init_cpu_record(g_cpu[0], 0, 0);
     load_gdt_and_tss(g_cpu[0]);
     init_paging();
+    if (g_vga_console) g_vga.clear();
     {
         const char* s = "[hal] krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") paging ready (";
         while (*s) console_putc(*s++);
@@ -2631,7 +2642,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .cmdline = g_cmdline,
         .acpi_bsp_apic_id = boot_apic_id(),
 #ifndef KRNL_GUI
-        .console_flags = g_gop_fb_phys ? abi::kConsoleScreenKeyboard : 0u,
+        .console_flags = (g_gop_fb_phys || g_vga_console) ? abi::kConsoleScreenKeyboard : 0u,
+#else
+        .console_flags = g_vga_console ? abi::kConsoleScreenKeyboard : 0u,
 #endif
     };
 

@@ -4,9 +4,11 @@
 
 #include "hal/hal.h"
 #include "abi/vdso.h"
+#include "abi/ring.h"
 #include "../../common/x86_fault.h"
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
+#include "../../common/x86_vga.h"
 #include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -88,85 +90,7 @@ inline void outw(uint16_t port, uint16_t val) {
 
 inline void io_wait() { outb(0x80, 0); }
 
-constexpr uintptr_t kVgaTextBase = kPhysMapBase + 0xB8000u;
-constexpr uint32_t  kVgaCols = 80;
-constexpr uint32_t  kVgaRows = 25;
-uint32_t g_vga_row = 0;
-uint32_t g_vga_col = 0;
-uint8_t  g_vga_esc = 0;  // 0=normal, 1=got ESC, 2=in CSI
-uint32_t g_vga_csi_n = 0;
-bool     g_vga_csi_has = false;
-
-void vga_putc(char c) {
-    auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
-    if (g_vga_esc == 1) {
-        if (c == '[') { g_vga_esc = 2; g_vga_csi_n = 0; g_vga_csi_has = false; return; }
-        g_vga_esc = 0;
-    } else if (g_vga_esc == 2) {
-        if (c >= '0' && c <= '9') {
-            g_vga_csi_n = g_vga_csi_n * 10u + static_cast<uint32_t>(c - '0');
-            g_vga_csi_has = true;
-            return;
-        }
-        if (c == ';' || c == '?') return;
-        const uint32_t n = g_vga_csi_has && g_vga_csi_n ? g_vga_csi_n : 1u;
-        g_vga_esc = 0;
-        if (c == 'K') {
-            for (uint32_t col = g_vga_col; col < kVgaCols; ++col) vga[g_vga_row * kVgaCols + col] = 0x0720u;
-        } else if (c == 'D') {
-            g_vga_col = (g_vga_col > n) ? (g_vga_col - n) : 0u;
-        } else if (c == 'C') {
-            g_vga_col = (g_vga_col + n < kVgaCols) ? (g_vga_col + n) : (kVgaCols - 1u);
-        } else if (c == 'H' || c == 'f') {
-            g_vga_row = 0; g_vga_col = 0;
-        } else if (c == 'J' && g_vga_csi_n == 2u) {
-            for (uint32_t i = 0; i < kVgaCols * kVgaRows; ++i) vga[i] = 0x0720u;
-            g_vga_row = 0; g_vga_col = 0;
-        }
-        return;
-    }
-    if (c == '\x1b') {
-        g_vga_esc = 1;
-        return;
-    }
-    if (c == '\r') {
-        g_vga_col = 0;
-        return;
-    }
-    if (c == '\n') {
-        g_vga_col = 0;
-        ++g_vga_row;
-    } else if (c == '\b') {
-        if (g_vga_col > 0) --g_vga_col;
-        return;
-    } else if (c >= 0x20 && c < 0x7F) {
-        vga[g_vga_row * kVgaCols + g_vga_col] = static_cast<uint16_t>(0x0700u | static_cast<uint8_t>(c));
-        ++g_vga_col;
-        if (g_vga_col >= kVgaCols) {
-            g_vga_col = 0;
-            ++g_vga_row;
-        }
-    }
-    if (g_vga_row >= kVgaRows) {
-        for (uint32_t r = 1; r < kVgaRows; ++r) {
-            for (uint32_t col = 0; col < kVgaCols; ++col) {
-                vga[(r - 1) * kVgaCols + col] = vga[r * kVgaCols + col];
-            }
-        }
-        for (uint32_t col = 0; col < kVgaCols; ++col) {
-            vga[(kVgaRows - 1) * kVgaCols + col] = 0x0720u;
-        }
-        g_vga_row = kVgaRows - 1;
-    }
-}
-
-void vga_update_cursor() {
-    const uint16_t pos = static_cast<uint16_t>(g_vga_row * kVgaCols + g_vga_col);
-    outb(0x3D4u, 0x0Eu);
-    outb(0x3D5u, static_cast<uint8_t>(pos >> 8));
-    outb(0x3D4u, 0x0Fu);
-    outb(0x3D5u, static_cast<uint8_t>(pos & 0xFFu));
-}
+hal::x86::VgaText<kPhysMapBase + 0xB8000u> g_vga;
 
 void serial_init() {
     outb(kCom1 + 1, 0x00);
@@ -176,11 +100,8 @@ void serial_init() {
     outb(kCom1 + 3, 0x03);
     outb(kCom1 + 2, 0xC7);
     outb(kCom1 + 4, 0x0B);
-    auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
-    for (uint32_t i = 0; i < kVgaCols * kVgaRows; ++i) vga[i] = 0x0720u;
-    g_vga_row = 0;
-    g_vga_col = 0;
-    vga_update_cursor();
+    g_vga.clear();
+    g_vga.update_cursor(outb);
 }
 
 void serial_putc_raw(char c) {
@@ -191,22 +112,22 @@ void serial_putc_raw(char c) {
 void console_putc(char c) {
     if (c == '\n') serial_putc_raw('\r');
     serial_putc_raw(c);
-    vga_putc(c);
-    vga_update_cursor();
+    g_vga.putc(c);
+    g_vga.update_cursor(outb);
 }
 
 void console_write(const char* str, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         if (str[i] == '\n') serial_putc_raw('\r');
         serial_putc_raw(str[i]);
-        vga_putc(str[i]);
+        g_vga.putc(str[i]);
     }
-    vga_update_cursor();
+    g_vga.update_cursor(outb);
 }
 
 void console_write_screen(const char* str, size_t len) {
-    for (size_t i = 0; i < len; ++i) vga_putc(str[i]);
-    vga_update_cursor();
+    for (size_t i = 0; i < len; ++i) g_vga.putc(str[i]);
+    g_vga.update_cursor(outb);
 }
 
 struct [[gnu::packed]] GdtEntry {
@@ -2272,6 +2193,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
 
     (void)&probe_virtio_pci_io;
 
+    const bool vga_console = g_vbe_fb_phys == 0 && hal::cmdline_has(g_cmdline, "console=vga");
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
@@ -2287,9 +2209,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
         .idle_ticks = !ref_active(),
-        .console_kind = 3, // kConsoleCom1Io
-        .console_io_port = kCom1,
-        .console_irq = 4,
+        .console_kind = vga_console ? 0u : abi::kConsoleCom1Io,
+        .console_io_port = vga_console ? 0u : kCom1,
+        .console_irq = vga_console ? 0u : 4u,
         .reserved_pad = 0,
         .console_phys = 0,
         .blk_mmio_phys = 0,
@@ -2324,6 +2246,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .acpi_rsdp = g_acpi.rsdp,
         .cmdline = g_cmdline,
         .acpi_bsp_apic_id = g_cpu[0].hw_id,
+        .console_flags = vga_console ? abi::kConsoleScreenKeyboard : 0u,
     };
 
     kern_main(ops, boot);
