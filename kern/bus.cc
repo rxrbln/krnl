@@ -744,6 +744,11 @@ bool va_range_conflict(const Task& m, hal::VirtAddr va, hal::VirtAddr bytes, hal
     }
     if (const kern::ShmRef* r = m.vm.shm_overlap(va, end, page_sz)) {
         *next = kern::VmMap::shm_extent_end(*r, page_sz);
+        // File mappings can place thousands of single-page SHMs side by side.
+        // Skip adjacent mappings in one pass instead of restarting the search
+        // for each page. SHMs are ordered by id, so a gap still needs a retry.
+        for (const auto& adj : m.vm.shms)
+            if (adj.va == *next) *next = kern::VmMap::shm_extent_end(adj, page_sz);
         return true;
     }
     if (dev_va_overlaps(m.aspace, va, bytes, next)) return true;
