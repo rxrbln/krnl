@@ -207,3 +207,18 @@ void clock_init(abi::IoRing&) {}
 #include "gpu-srv/drm_ctl.cc"
 #undef _start
 #undef vdso_monotonic_timespec
+
+#ifndef GPU_TEST_REAL_I915
+// This server has no Pineview display. Decline device-specific operations
+// so the tests exercise the generic presentation and scheduling paths.
+namespace fb::i915 {
+bool pnv_upload;
+uintptr_t idle_pc[16];
+uint64_t idle_ticks[16], idle_calls[16];
+bool pineview_options(FbDev*, bool, bool, bool) { return false; }
+void pineview_sync_copy(FbDev*) {}
+bool pineview_padded_flip(FbDev*, uint64_t, bool) { return false; }
+bool pineview_finish_latch() { return false; }
+bool pineview_latch_pending() { return false; }
+} // namespace fb::i915
+#endif

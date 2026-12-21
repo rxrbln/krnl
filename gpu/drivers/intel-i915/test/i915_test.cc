@@ -3,6 +3,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#define GPU_TEST_REAL_I915
 #define main fixed_main
 #include "gpu-srv/test/fixed_test.cc"
 #undef main
