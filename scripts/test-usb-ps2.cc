@@ -1,4 +1,5 @@
 // Host-only tests of cached interface enumeration and PS/2 packet accounting.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // clang++ -std=c++20 -Iinclude -Iuser -Iusb -Ihid -ffunction-sections -Wl,--gc-sections scripts/test-usb-ps2.cc -o /tmp/test-usb-ps2
 
