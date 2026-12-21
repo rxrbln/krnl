@@ -987,7 +987,8 @@ static bool draw_batch(FbDev* self, const pipe::State& st, const tnl::Batch& b, 
     };
     tables(k3dCmdMapState, maps, kMaps), tables(k3dCmdSamplerState, samplers, kSamplers);
     if (m) {
-        if (!lower_fragment(c, units, *m, constants, count)) return pipe_decline(*self, "draw: fragment program");
+        const char* reason = nullptr;
+        if (!lower_fragment(c, units, *m, constants, count, &reason)) return pipe_decline(*self, reason);
     } else {
         fragment_constants(st, units, c), c.close(kConstants);
         fragment_program(st, units, projected, c), c.close(kProgram);
