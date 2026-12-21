@@ -2004,7 +2004,7 @@ endif
 
 GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h \
 	user/common/session.h user/common/lock.h user/common/tlsf.h user/common/ring_client.h user/common/shm_map.h include/libc/setjmp.h include/usr/usr.h
-FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
+FB_DRV_H := gpu/pnv_profile.h gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
 GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_fragtest.o $(USER_DIR)/gpu_shader_doubles.o \
 	$(USER_DIR)/gpu_shader_interp.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_shader_jit.o) $(USER_DIR)/gpu_pipe.o \
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_sw_pipe_rast_jit.o) $(USER_DIR)/gpu_sw_pipe_blit.o \

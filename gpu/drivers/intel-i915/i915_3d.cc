@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "pnv_profile.h"
 #include "i915_internal.h"
 #include "fragment.h"
 #include "core/mem.h"
@@ -939,6 +940,7 @@ bool i915_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
 
 static bool draw_batch(FbDev* self, const pipe::State& st, const tnl::Batch& b, const gpu::shader::Module* m,
                        const float (*constants)[4], uint32_t count) {
+    pnvtime::Scope timing(pnvtime::Driver);
     auto* d = reinterpret_cast<I915Dev*>(self);
     const pipe::Surface none{};
     const pipe::Fixed& ff = *st.ff;
@@ -1127,9 +1129,66 @@ bool i915_tex_rows(I915Dev* d, const pipe::Texture& t, uint32_t level, uint32_t 
     return true;
 }
 
+bool pnv_upload = false;
+
+// Called at probe only, after GTT verification and before the BO heap is
+// published. Leave the stolen region, HWS, guard and ring untouched.
+void pineview_upload_init(FbDev* self) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    constexpr size_t reserve = I915Dev::kUploadSlots * I915Dev::kUploadBytes;
+    if (d->gen != I915Gen::kPnv || !d->ring_ready || !d->lvds_active || d->upload_base ||
+        !self->vram_heap_start || self->vram_bytes <= self->vram_heap_start ||
+        self->vram_bytes - self->vram_heap_start < 2 * reserve || (self->vram_bytes & 4095u)) return;
+    self->vram_bytes -= reserve;
+    d->upload_base = static_cast<uint32_t>(self->vram_bytes);
+}
+
+// The caller has validated the texture box. A detached source slot lets the
+// CPU copy immediately while older draws still sample the previous contents.
+// Ring order and the 3D/BLT flushes protect both sides of the overwrite.
+static bool stage_upload(I915Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer,
+                         uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) {
+    if (!d->upload_base || !d->ring_ready || !w || !h || t.target != PipeTexTarget::k2D || layer ||
+        t.samples > 1 || level >= t.levels || level >= 32 || !data) return false;
+    const Layout l(t, true);
+    const uint32_t width = t.width >> level ? t.width >> level : 1u;
+    const uint32_t height = t.height >> level ? t.height >> level : 1u;
+    const auto end = vram_end(d->base, t.mem.vram);
+    if (l.block != 1 || !l.bytes || l.bytes > 4 || w > width || x > width - w || h > height || y > height - h ||
+        t.mem.vram >= end || l.size() > end - t.mem.vram || l.pitch >= 0x8000u) return false;
+    // Use a byte-exact XRGB+alpha BLT, grouping aligned sub-dword pixels.
+    const uint32_t row = w * l.bytes;
+    const uint64_t dst = t.mem.vram + l.offset(level, 0);
+    if (((dst | row | (x * l.bytes)) & 3u) || !row || h > I915Dev::kUploadBytes / row) return false;
+    const uint32_t slot = d->upload_next;
+    const uint64_t old = d->upload_fence[slot];
+    if (old && !pineview_passed(&d->base, old)) return false;
+    if (!i915_ring_wait_space(d, 10u)) return false;
+    const uint32_t src = d->upload_base + slot * I915Dev::kUploadBytes;
+    __builtin_memcpy(const_cast<uint32_t*>(d->base.pixels) + src / 4u, data, row * h);
+    i915_mb();
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush), d->cache_valid = false;
+    i915_ring_emit(d, kXySrcCopyBlt | kBltWriteRgb | kBltWriteAlpha | 6u);
+    i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | l.pitch);
+    i915_ring_emit(d, y << 16 | (x * l.bytes / 4u));
+    i915_ring_emit(d, (y + h) << 16 | ((x + w) * l.bytes / 4u));
+    i915_ring_emit(d, static_cast<uint32_t>(dst));
+    i915_ring_emit(d, 0);
+    i915_ring_emit(d, row);
+    i915_ring_emit(d, src);
+    i915_ring_commit(d);
+    d->last_engine = 1u;
+    d->upload_fence[slot] = submit_fence(d);
+    d->upload_next = (slot + 1u) % I915Dev::kUploadSlots;
+    return d->upload_fence[slot] != 0;
+}
+
 // The flush of the wait is followed by another one before the next draw, which then reads the texture again
 bool i915_pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                          const void* data) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    if (pnv_upload && stage_upload(d, t, level, layer, x, y, w, h, data)) return true;
+    if (d->upload_base && !d->ring_ready) return false;
     i915_wait_idle(self);
     return i915_tex_rows(reinterpret_cast<I915Dev*>(self), t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
 }

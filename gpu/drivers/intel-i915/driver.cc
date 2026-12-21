@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "pnv_profile.h"
 #include "i915_internal.h"
 #include "fragment.h"
 #include "common/klog.h"
@@ -94,6 +95,8 @@ static void pineview_stop(I915Dev* d) {
     w32(d->mmio, kRegPrb0Ctl, 0u);
     (void)r32(d->mmio, kRegPrb0Ctl);
     d->ring_ready = false;
+    // Quarantine outstanding allocations if completion can no longer be proved.
+    if (d->base.hw_fence) d->base.hw_lost = true;
     d->base.hw_3d_accel = false;
     d->base.draw_tris = nullptr;
     d->base.pipe_caps = nullptr;
@@ -131,7 +134,7 @@ void i915_ring_reset(I915Dev* d) {
     w32(mmio, kRegPrb0Head, 0u);
     w32(mmio, kRegPrb0Tail, 0u);
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
-    for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = 0u;
+    for (uint32_t i = 0; i < d->ring_bytes / 4u; ++i) rb[i] = 0u;
     i915_mb();
 
     w32(mmio, kRegHwsPga, d->hws_addr);
@@ -139,9 +142,10 @@ void i915_ring_reset(I915Dev* d) {
     w32(mmio, kRegPrb0Head, 0u);
     w32(mmio, kRegPrb0Tail, 0u);
     // PRB0_CTL: bits 20:12 = (ring_pages - 1) << 12 = (8 - 1) << 12 = 0x7000, bit 0 = RING_VALID
-    w32(mmio, kRegPrb0Ctl, ((kRingBytes - 4096u) & 0x001FF000u) | kPrb0CtlValid);
+    w32(mmio, kRegPrb0Ctl, ((d->ring_bytes - 4096u) & 0x001FF000u) | kPrb0CtlValid);
     w32(mmio, kRegMiMode, kMiModeMaskStopRing); // Clear STOP_RING
 
+    d->last_head = ~0u;
     d->ring_tail = 0u;
     d->last_engine = 0u;
     i915_invalidate_cache(d);
@@ -168,7 +172,7 @@ bool i915_ring_init(I915Dev* d) {
         for (uint32_t i = 0; i < kDmaTotalBytes; ++i) z[i] = 0u;
     }
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
-    for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = 0u;
+    for (uint32_t i = 0; i < d->ring_bytes / 4u; ++i) rb[i] = 0u;
     auto* hws = reinterpret_cast<volatile uint32_t*>(d->hws_va);
     for (uint32_t i = 0; i < kHwsBytes / 4u; ++i) hws[i] = 0u;
     i915_mb();
@@ -179,7 +183,7 @@ bool i915_ring_init(I915Dev* d) {
     w32(mmio, kRegPrb0Tail, 0u);
     w32(mmio, kRegHwsPga, d->hws_addr);
     w32(mmio, kRegPrb0Start, d->ring_gtt_off & ~0xFFFu);
-    w32(mmio, kRegPrb0Ctl, ((kRingBytes - 4096u) & 0x001FF000u) | kPrb0CtlValid);
+    w32(mmio, kRegPrb0Ctl, ((d->ring_bytes - 4096u) & 0x001FF000u) | kPrb0CtlValid);
     w32(mmio, kRegMiMode, kMiModeMaskStopRing); // Ensure ring is running
 
     if (d->irq_claimed) {
@@ -192,24 +196,50 @@ bool i915_ring_init(I915Dev* d) {
         w32(mmio, kRegIer, 0u);
     }
 
+    d->last_head = ~0u;
     d->ring_tail = 0u;
     d->fence_seq = 0u;
+    d->fence_at_tail = false;
     d->last_engine = 0u;
     i915_invalidate_cache(d);
     d->ring_ready = true;
     return true;
 }
 
+// Keep the hardware wrap mask intact. Reserve extra slack to bound
+// render-ahead on a 128 KiB ring without changing any packet boundaries.
+static uint32_t ring_slack(const I915Dev* d) {
+    if (d->gen != I915Gen::kPnv || d->ring_bytes != (128u << 10)) return 0;
+    const bool half = pnvtime::options & 512u;
+    const bool limit = pnvtime::options & 128u;
+    return (half ? (limit ? 64u : 48u) : (limit ? 32u : 0u)) << 10;
+}
+
 bool i915_ring_wait_space(I915Dev* d, uint32_t need_dwords) {
+    pnvtime::Scope timing(pnvtime::Space);
     if (!d->ring_ready) return false;
-    const uint32_t need_bytes = (need_dwords << 2) + 64u;
-    if (need_bytes >= kRingBytes) return false;
+    if (need_dwords >= d->ring_bytes / 4u) return false;
+    uint32_t need_bytes = (need_dwords << 2) + 64u;
+    if (need_bytes >= d->ring_bytes) return false;
+    const uint32_t slack = ring_slack(d);
+    // A single larger legal packet can still make progress on an empty ring.
+    if (slack && need_bytes + slack < d->ring_bytes) need_bytes += slack;
+
+    // The hardware consumer only advances. With a single producer and
+    // the 64-byte guard, a previously observed head is a conservative
+    // boundary until a read refreshes it. Discard the hint on reset.
+    if (pnvtime::cache_head && d->gen == I915Gen::kPnv && d->last_head != ~0u &&
+        ((d->last_head - d->ring_tail) & (d->ring_bytes - 1u)) >= need_bytes) {
+        if (pnvtime::s.running) ++pnvtime::cached;
+        return true;
+    }
+    pnvtime::Poll polling;
 
     const uintptr_t mmio = d->mmio;
     const bool panel = d->gen == I915Gen::kPnv && d->lvds_active && d->ring;
     uint32_t previous = ~0u;
     for (uint32_t spin = 0; spin < 400000u; ++spin) {
-        const uint32_t head = r32(mmio, kRegPrb0Head) & kRingMask;
+        const uint32_t head = r32(mmio, kRegPrb0Head) & (d->ring_bytes - 1u);
         // Sleep only on stalled work. A 10 ms tick dwarfs a normal draw.
         if (panel && !(spin % 32768u)) {
             if (previous == head) usr::sleep_ms(*d->ring, 10);
@@ -217,8 +247,16 @@ bool i915_ring_wait_space(I915Dev* d, uint32_t need_dwords) {
         }
         const uint32_t free_bytes = (head > d->ring_tail)
             ? (head - d->ring_tail)
-            : (kRingBytes - d->ring_tail + head);
-        if (free_bytes >= need_bytes) return true;
+            : (d->ring_bytes - d->ring_tail + head);
+        if (pnvtime::s.running) ++pnvtime::reads;
+        if (free_bytes >= need_bytes) {
+            d->last_head = head;
+            return true;
+        }
+        if (!spin && pnvtime::s.running) {
+            ++pnvtime::blocked;
+            polling.since = pnvtime::now();
+        }
     }
     if (panel) usr::KlogLine(*d->ring).s("[i915] ring space timeout, tail ").u(d->ring_tail).s(" head ").u(r32(mmio, kRegPrb0Head));
     // Ring stalled: soft-reset to recover cleanly instead of wedging.
@@ -227,32 +265,82 @@ bool i915_ring_wait_space(I915Dev* d, uint32_t need_dwords) {
 }
 
 void i915_ring_commit(I915Dev* d) {
+    pnvtime::Scope timing(pnvtime::Commit);
     if (!d->ring_ready) return;
+    d->fence_at_tail = false;
     // PRB0_TAIL must be QWORD (8-byte) aligned.
     if ((d->ring_tail & 7u) != 0u) {
         i915_ring_emit(d, kMiNoop);
     }
     i915_mb();
-    w32(d->mmio, kRegPrb0Tail, d->ring_tail & kRingMask);
+    w32(d->mmio, kRegPrb0Tail, d->ring_tail & (d->ring_bytes - 1u));
 }
 
-void i915_wait_idle(FbDev* self) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    if (!d->ring_ready) return;
-
-    const uint32_t target_seq = ++d->fence_seq;
-    if (target_seq == 0u) d->fence_seq = 1u;
-    const uint32_t seq = d->fence_seq;
-
-    if (!i915_ring_wait_space(d, 8u)) return;
+// Sequence numbers are published by the command streamer only after
+// MI_FLUSH. PRB0_HEAD alone says nothing about retirement of pixel writes.
+uint64_t submit_fence(I915Dev* d) {
+    if (!d->ring_ready || d->base.hw_lost) return 0;
+    if (d->base.hw_fence && d->fence_at_tail) return d->fence_seq;
+    if (!i915_ring_wait_space(d, 8u)) return 0;
+    if (!static_cast<uint32_t>(++d->fence_seq)) ++d->fence_seq;
     i915_ring_emit(d, kMiFlush);
     i915_ring_emit(d, kMiStoreDataIndex);
     i915_ring_emit(d, kHwsFenceIdx << 2);
-    i915_ring_emit(d, seq);
-    if (d->irq_claimed) {
-        i915_ring_emit(d, kMiUserInterrupt);
-    }
+    i915_ring_emit(d, static_cast<uint32_t>(d->fence_seq));
+    if (d->irq_claimed) i915_ring_emit(d, kMiUserInterrupt);
     i915_ring_commit(d);
+    d->fence_at_tail = true;
+    // Leave last_engine intact until completion: scanout must still wait.
+    return d->fence_seq;
+}
+
+bool pineview_passed(FbDev* self, uint64_t token) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    if (!d->ring_ready || self->hw_lost || !token || token > d->fence_seq) return false;
+    auto* hws = reinterpret_cast<volatile uint32_t*>(d->hws_va);
+    i915_mb();
+    const uint32_t done = abi::le32_to_cpu(hws[kHwsFenceIdx]);
+    // Outstanding markers fit in one ring. Recover the full sequence even
+    // when the hardware counter has wrapped since the caller took its token.
+    const uint32_t pending = static_cast<uint32_t>(d->fence_seq) - done;
+    return d->fence_seq - token >= pending;
+}
+
+bool pineview_options(FbDev* self, bool async, bool batch) {
+    auto& d = g_i915;
+    if (self != &d.base || d.gen != I915Gen::kPnv || !d.lvds_active || !d.ring_ready || self->hw_lost) return false;
+    if (!async && self->hw_fence) {
+        i915_wait_idle(self); // finish all outstanding tokens before removing their test
+        if (!d.ring_ready) return false;
+    }
+    d.pnv_batch = batch;
+    self->hw_fence = async ? +[](FbDev* fb) { return submit_fence(reinterpret_cast<I915Dev*>(fb)); } : nullptr;
+    self->hw_fence_passed = async ? pineview_passed : nullptr;
+    return true;
+}
+
+uintptr_t idle_pc[16];
+uint64_t idle_calls[16], idle_ticks[16];
+struct IdleCaller {
+    uintptr_t pc;
+    uint64_t start = pnvtime::s.running ? pnvtime::now() : 0;
+    ~IdleCaller() {
+        if (!start) return;
+        uint64_t elapsed = pnvtime::now() - start;
+        unsigned i = 0;
+        while (i < 15 && idle_pc[i] && idle_pc[i] != pc) ++i;
+        idle_pc[i] = i == 15 ? ~uintptr_t{0} : pc;
+        ++idle_calls[i];
+        idle_ticks[i] += elapsed;
+    }
+};
+
+void i915_wait_idle(FbDev* self) {
+    pnvtime::Scope timing(pnvtime::Idle);
+    IdleCaller caller{reinterpret_cast<uintptr_t>(__builtin_return_address(0))};
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    const uint32_t seq = static_cast<uint32_t>(submit_fence(d));
+    if (!seq) return;
     d->last_engine = 0u;
 
     auto* hws = reinterpret_cast<volatile uint32_t*>(d->hws_va);
@@ -398,13 +486,13 @@ static bool pineview_test_3d(I915Dev* d, uint32_t test) {
 static void pineview_accel(I915Dev* d, bool fp = false) {
     auto& fb = d->base;
     const uint32_t end = d->gtt_valid_pages * 4096u;
-    constexpr uint32_t reserve = kRingBytes + kHwsBytes + 4096u;
+    const uint32_t reserve = d->ring_bytes + kHwsBytes + 4096u;
     if (end < reserve || end - reserve < fb.fb_bytes || (r32(d->mmio, kRegPrb0Ctl) & kPrb0CtlValid)) return;
 
     // No system DMA, IRQ or cursor setup. Keep the ring and HWS in
     // separate verified pages beyond both the scanout and our test page.
     const uintptr_t va = reinterpret_cast<uintptr_t>(fb.pixels);
-    d->ring_gtt_off = end - kRingBytes;
+    d->ring_gtt_off = end - d->ring_bytes;
     d->ring_va = va + d->ring_gtt_off;
     i915_place_status_page(d, va, d->ring_gtt_off - kHwsBytes);
     const uint32_t test = end - reserve;
@@ -469,6 +557,7 @@ static void pineview_accel(I915Dev* d, bool fp = false) {
 }
 
 // --- KMS Display Modesetting, Page Flip & VBLANK ---
+
 bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<I915Dev*>(self);
     if (d->gen == I915Gen::kPnv &&
@@ -559,9 +648,16 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         bool fp = false;
 #if defined(__x86_64__)
         fp = pineview_requested(ring, "pnv_fp");
+        if (pineview_requested(ring, "pnv_ring128")) d.ring_bytes = 128u << 10;
+        else if (pineview_requested(ring, "pnv_ring64")) d.ring_bytes = 64u << 10;
 #endif
         pineview_accel(&d, fp);
+        usr::KlogLine(ring).s("[i915] command ring KiB ").u(d.ring_bytes >> 10);
 #if defined(__x86_64__)
+        const bool async = pineview_requested(ring, "pnv_async");
+        const bool batch = pineview_requested(ring, "pnv_batch");
+        if ((async || batch) && pineview_options(&d.base, async, batch))
+            usr::KlogLine(ring).s("[i915] async ").u(async).s(" batch ").u(batch);
         if (pineview_requested(ring, "pnv_gtt")) {
             const bool large = pineview_requested(ring, "pnv_gtt64");
             if (large) {
@@ -572,6 +668,7 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                     d.gtt_max_entries = pnv::extended;
             }
             const char* result = pnv::expand(d, pinfo, large);
+            if (pineview_requested(ring, "pnv_stage")) pineview_upload_init(&d.base);
             const size_t start = d.base.vram_heap_start ? d.base.vram_heap_start : d.base.fb_bytes;
             usr::KlogLine(ring).s("[i915] pnv_gtt ").s(result).s(" heap KiB ").u((d.base.vram_bytes - start + (d.base.vram_low_end ? d.base.vram_low_end - d.base.fb_bytes : 0)) / 1024u);
         }

@@ -235,8 +235,15 @@ struct I915Dev {
     uintptr_t    hws_va = 0;
     uint32_t     hws_addr = 0; // physical before the G33, then of the graphics memory
     uint32_t     ring_gtt_off = 0;
-    uint32_t     ring_tail = 0; // Byte offset into 32 KiB ring (always 4-byte aligned, 8-byte on commit)
-    uint32_t     fence_seq = 0;
+    uint32_t     ring_bytes = kRingBytes;
+    uint32_t     last_head = ~0u;
+    uint32_t     ring_tail = 0; // Byte offset into the command ring (always 4-byte aligned, 8-byte on commit)
+    uint64_t     fence_seq = 0; // HWS receives only the low word
+    bool         fence_at_tail = false;
+    bool         pnv_batch = false;
+    static constexpr uint32_t kUploadSlots = 4, kUploadBytes = 64u << 10;
+    uint32_t upload_base = 0, upload_next = 0;
+    uint64_t upload_fence[kUploadSlots]{};
     uint32_t     ring_reset_count = 0;
     uint8_t      last_engine = 0; // 0=flushed, 1=2D blitter, 2=3D pipeline
 
@@ -381,6 +388,10 @@ bool i915_ring_init(I915Dev* d);
 bool i915_ring_wait_space(I915Dev* d, uint32_t need_dwords);
 void i915_ring_commit(I915Dev* d);
 void i915_wait_idle(FbDev* self);
+uint64_t submit_fence(I915Dev*);
+bool pineview_passed(FbDev*, uint64_t);
+extern bool pnv_upload;
+void pineview_upload_init(FbDev*);
 bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool i915_adopt_pineview_lvds(I915Dev* d);
 bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
@@ -494,7 +505,7 @@ inline bool is_g33_or_pnv(I915Gen gen) {
 inline void i915_ring_emit(I915Dev* d, uint32_t dw) {
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     rb[d->ring_tail >> 2] = abi::cpu_to_le32(dw);
-    d->ring_tail = (d->ring_tail + 4u) & kRingMask;
+    d->ring_tail = (d->ring_tail + 4u) & (d->ring_bytes - 1u);
 }
 
 // --- Gen3 3D State & Programmable Pixel Shader Emission ---
@@ -540,10 +551,14 @@ inline PsSrc ps_src_zero() {
 // Triangles of verts vertices. vertex(i, put) puts the dwords of one.
 template <typename F>
 bool i915_pipe_tris(I915Dev* d, const Commands& c, uint32_t vtx_dwords, uint32_t verts, F&& vertex) {
-    const uint32_t most = kRingDwords / 2u / vtx_dwords / 3u * 3u;
+    // The state cache can only reduce the packet size. Budget the actual
+    // state, a possible invariant replay and flush, even on the first draw.
+    const uint32_t state = d->pnv_batch ? c.n + sizeof(kInvariant) / 4u + 1u : kPipeStateDwords;
+    const uint32_t limit = d->pnv_batch ? kRingDwords * 3u / 4u : kRingDwords / 2u;
+    const uint32_t most = limit / vtx_dwords / 3u * 3u;
     for (uint32_t done = 0; done < verts;) {
         const uint32_t n = verts - done < most ? verts - done : most;
-        if (!i915_ring_wait_space(d, kPipeStateDwords + 1u + n * vtx_dwords)) return pipe_decline(d->base, "draw: no ring");
+        if (!i915_ring_wait_space(d, state + 1u + n * vtx_dwords)) return pipe_decline(d->base, "draw: no ring");
         i915_pipe_state(d, c); // again after each wait, which can end in a reset
         i915_ring_emit(d, k3dCmdPrimitive | (n * vtx_dwords - 1u));
         auto put = [d](uint32_t v) { i915_ring_emit(d, v); };

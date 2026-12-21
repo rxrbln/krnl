@@ -200,13 +200,20 @@ void test_pineview_accel() {
     uint32_t off, pitch;
     surface.mem.vram = fb.vram_bytes - 64u;
     check(!i915_surface(&d, surface, off, pitch), "reject target over reserved pages");
+    check(!fb.hw_fence && !fb.hw_fence_passed && !d.pnv_batch, "asynchronous mode initially off");
+    check(pineview_options(&fb, true, true) && fb.hw_fence && fb.hw_fence_passed && d.pnv_batch, "enable asynchronous mode");
     check(pineview_fragment_test(&d, fb.fb_bytes), "dependent ARB pixel shader");
     auto* pixels = fb.pixels;
     pixels[1024] = 0xff123456;
     pixels[1024 + 16] = 0xff654321;
     const fb::Area dst{0, 128, 2, 1}, src{4096, 64, 0, 0};
     check(fb.hw_copy_area && fb.hw_copy_area(&fb, dst, src, 1, 2, 4), "copy between different strides");
+    const auto mark = fb.hw_fence(&fb);
+    const auto kicks = g_emu.kicks;
+    check(mark && fb.hw_fence_passed(&fb, mark) && fb.hw_fence(&fb) == mark && g_emu.kicks == kicks, "coalesced fence");
+    check(d.last_engine != 0, "fence submission must not tell scanout to skip its wait");
     i915_wait_idle(&fb);
+    check(g_emu.kicks == kicks, "idle uses pending fence");
     check(pixels[34] == 0xff123456 && pixels[66] == 0xff654321, "independent BLT pitches");
     check(!pineview_copy_area(&fb, dst, src, 1, 2, 2) && !pineview_copy_area(&fb, dst, dst, 1, 2, 4) &&
           !pineview_copy_area(&fb, dst, src, 17, 2, 4) &&
@@ -273,9 +280,44 @@ void test_pineview_accel() {
         d.gtt_va = 0, d.gtt_valid_pages = 640;
     }
 #endif
+    {
+        const size_t old = fb.vram_bytes;
+        pineview_upload_init(&fb);
+        check(!d.upload_base && fb.vram_bytes == old, "no staging below expanded GTT");
+        fb.vram_heap_start = 8u << 20, fb.vram_low_end = old, fb.vram_bytes = kVramBytes;
+        pineview_upload_init(&fb);
+        check(d.upload_base == kVramBytes - (256u << 10) && fb.vram_bytes == d.upload_base, "reserve staging slots");
+        P::Texture t{};
+        t.fmt = PipeFmt::kB8G8R8A8Unorm, t.target = PipeTexTarget::k2D;
+        t.width = t.height = 32, t.depth = 1, t.levels = 2;
+        t.mem = {fb.vram_heap_start, 8192};
+        uint32_t data[16]{}, read[16]{};
+        pnv_upload = true;
+        const auto before = g_emu.blits;
+        for (unsigned i = 0; i < 6; ++i) {
+            for (unsigned j = 0; j < 16; ++j) data[j] = i * 256 + j;
+            check(i915_pipe_tex_write(&fb, t, 1, 0, 3, 4, 8, 2, data), "stage partial mip");
+        }
+        check(g_emu.blits == before + 6 && d.upload_next == 2, "rotate staging slots");
+        check(i915_pipe_tex_read(&fb, t, 1, 0, 3, 4, 8, 2, read) && !memcmp(data, read, sizeof(data)), "staged data");
+        d.upload_fence[d.upload_next] = d.fence_seq + 1;
+        check(i915_pipe_tex_write(&fb, t, 1, 0, 3, 4, 8, 2, read) && g_emu.blits == before + 6, "busy staging falls back");
+        pnv_upload = false;
+        fb.vram_bytes = old, fb.vram_heap_start = fb.vram_low_end = 0;
+    }
+    d.fence_seq = 0xffffffffu;
+    d.fence_at_tail = false;
+    const auto wrapped = fb.hw_fence(&fb);
+    check(wrapped == 0x100000001ull && fb.hw_fence_passed(&fb, wrapped) && fb.hw_fence_passed(&fb, mark), "HWS wrap");
+    check(pineview_options(&fb, false, false) && !fb.hw_fence && !fb.hw_fence_passed && !d.pnv_batch, "disable asynchronous mode");
+    check(pineview_options(&fb, true, false), "re-enable fences only");
     g_emu.reg[kRegPrb0Ctl] = 0; // suppress execution of the next fence
+    d.fence_at_tail = false;
+    const auto pending = fb.hw_fence(&fb);
+    check(pending && !fb.hw_fence_passed(&fb, pending), "unretired work");
     d.last_engine = 2;
     check(!i915_hw_set_scanout(&fb, 4096u, true), "reject flip on unfinished rendering");
+    check(fb.hw_lost && !fb.hw_fence_passed(&fb, pending), "lost ring must not recycle pending allocations");
     check(!d.ring_ready && !fb.hw_2d_accel && !fb.hw_fill_rect && !fb.hw_blit_2d && !fb.hw_copy_area && !fb.hw_wait_idle &&
           !fb.hw_3d_accel && !fb.draw_tris && !fb.pipe_caps && !fb.pipe_clear, "retire stalled ring");
 }
@@ -316,6 +358,27 @@ void test_pineview_lvds() {
             check(disp_r32(d.mmio, dsp_addr_reg(plane)) == 0x300000u &&
                   !disp_r32(d.mmio, dsp_surf_reg(plane)) &&
                   disp_r32(d.mmio, pipe_stat_reg(pipe)) == kPipeStatVblank, "flip and vblank");
+            d.lvds_active = d.ring_ready = true;
+            static uint32_t commands[32769];
+            d.ring_va = reinterpret_cast<uintptr_t>(commands);
+            for (unsigned bytes : {32768u, 65536u, 131072u}) {
+                d.ring_bytes = bytes;
+                const auto saved_options = pnvtime::options;
+                for (unsigned opt : {0u, 128u, 512u, 640u}) {
+                    pnvtime::options = opt;
+                    const unsigned kb = opt == 640 ? 64 : opt == 512 ? 48 : opt == 128 ? 32 : 0;
+                    check(ring_slack(&d) == (bytes == 131072 ? kb * 1024 : 0), "Pineview render-ahead limit");
+                    check(!i915_ring_wait_space(&d, ~0u), "reject overflowing ring request");
+                }
+                pnvtime::options = saved_options;
+                d.ring_tail = bytes - 4;
+                commands[bytes / 4] = 0x1234;
+                i915_ring_emit(&d, 88);
+                i915_ring_emit(&d, 99);
+                check(d.ring_tail == 4 && commands[0] == abi::cpu_to_le32(99) &&
+                      commands[bytes / 4 - 1] == abi::cpu_to_le32(88) && commands[bytes / 4] == 0x1234,
+                      "wrap within reserved ring");
+            }
             d.cursor_ready = true;
             i915_hw_cursor_move(&d.base, 12, 34, true);
             check(disp_r32(d.mmio, cur_pos_reg(pipe)) == ((34u << 16) | 12u), "panel cursor");
