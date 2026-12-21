@@ -1005,8 +1005,10 @@ Working status 2026-12-21 (QEMU with the real B70 PF passed through; real-hardwa
   `MI_ARB_ON_OFF | MI_ARB_ENABLE` (also re-seeded after an engine reset). `CTX_ASID` stays 0 for normal VMs.
 - **BCS0 blitter:** Xe2 has 16-dword `XY_FAST_COLOR_BLT` (depth bits 19:21, MOCS bits 27:24, pitch-1) and
   `MEM_COPY` (`0x5A`, matrix copy, independent byte pitches, MOCS bits 31:28 / 6:3) instead of
-  `XY_FAST_COPY_BLT`; linear fills and copies use these. `XY_BLOCK_COPY_BLT` for tiles is unimplemented on Xe2
-  (Tile4; Y-tile does not exist), so `blt_tiled` stays false on BMG. BCS0 self-tests pass.
+  `XY_FAST_COPY_BLT`; linear fills and copies use these. Tiling is Tile4 (no Y-tile): fills use the 16-dword
+  `XY_FAST_COLOR_BLT` with tiling 2 and pitch in dwords, and tiled/mixed copies use the Xe2 22-dword
+  `XY_BLOCK_COPY_BLT` with 2D surface state fields (width/height, qpitch, HALIGN/VALIGN). Linear copies still use
+  `MEM_COPY`. The BCS0 self-test covers linear and Tile4 fills/copies for 8..128 bpp. BCS0 self-tests pass.
 - **RCS0:** self-test and batch execution pass, and reset works. The DG1 3D pipeline state does not complete a
   primitive on Xe2 (the end-of-batch `PIPE_CONTROL` stalls waiting for the draw), so `render_init`/`rect_init`
   are skipped on BMG and `gpu-srv` reports `3d sw` and uses its software 3D backend (`glgears --verify` passes).
