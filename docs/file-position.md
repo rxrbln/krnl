@@ -61,3 +61,11 @@ Mapping is eager. Private mappings copy the initial file contents with
 page must start before EOF. Truncation clears discarded bytes in existing
 mappings without raising SIGBUS. Executable and fixed file mappings are
 unsupported. `filetest` and `vmmtest` exercise these paths.
+
+Run `/boot/filetest` to check mapped file truncation and regrowth, unlink
+and replacement, concurrent writers, and cleanup after process exit.
+For a larger run, `/boot/filetest --mmap-stress` maps 4096 pages in each
+of four successive children (16 MiB per child on a 4 KiB page system).
+The test checks writeback and samples `shm_pages` in `/proc/meminfo` before,
+during and after mapping. Run on a quiet guest because this counter is
+system-wide.

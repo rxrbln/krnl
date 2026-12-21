@@ -110,6 +110,118 @@ constexpr size_t kLarge = 10000;
 
 bool fails(ssize_t r, int error) { return r == -1 && errno == error; }
 
+void mapped_lifetime() {
+    constexpr char path[] = "/ext2/tmp/filetest.lifetime";
+    const size_t page = sysconf(_SC_PAGESIZE);
+    const int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) return check(false, "create mapped file", errno);
+    check(ftruncate(fd, 2 * page) == 0, "size mapped file", errno);
+    auto* p = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    if (p != MAP_FAILED) {
+        p[0] = 'a';
+        p[page - 1] = p[page] = p[2 * page - 1] = 'b';
+        check(ftruncate(fd, page - 1) == 0 && p[0] == 'a' && !p[page - 1] && !p[page] && !p[2 * page - 1],
+              "truncate clears mapped tail", errno);
+        check(msync(p, 2 * page, MS_SYNC) == 0 && lseek(fd, 0, SEEK_END) == static_cast<off_t>(page - 1),
+              "sync preserves truncated size", errno);
+        char c = 'x';
+        check(ftruncate(fd, 2 * page) == 0 && pread(fd, &c, 1, page) == 1 && !c && !p[page],
+              "regrow without stale data", errno);
+        check(unlink(path) == 0, "unlink mapped file", errno);
+        p[0] = 'c';
+        check(pread(fd, &c, 1, 0) == 1 && c == 'c', "unlinked mapped inode", errno);
+        close(fd);
+        // A new file may reuse the inode. Late stores must stay on the old frames.
+        const int other = open(path, O_CREAT | O_EXCL | O_RDWR, 0644);
+        check(other >= 0 && write(other, "d", 1) == 1 && p[0] == 'c', "replace mapped file", errno);
+        p[0] = 'e';
+        check(msync(p, 2 * page, MS_SYNC) == 0, "sync detached mapping", errno);
+        check(munmap(p, 2 * page) == 0 && pread(other, &c, 1, 0) == 1 && c == 'd', "replacement unchanged", errno);
+        if (other >= 0) close(other);
+    } else {
+        check(false, "map lifetime", errno);
+        close(fd);
+    }
+    unlink(path);
+}
+
+void mapped_writers(int fd, size_t page) {
+    auto* p = static_cast<char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    if (p == MAP_FAILED) return check(false, "map writers", errno);
+    int ready[2];
+    if (pipe(ready) == 0) {
+        const pid_t child = fork();
+        if (!child) {
+            close(ready[0]);
+            if (write(ready[1], "x", 1) != 1) _exit(1);
+            for (size_t i = 1; i < page; i += 2) p[i] = 'b';
+            _exit(msync(p, page, MS_SYNC) != 0);
+        }
+        close(ready[1]);
+        char token;
+        check(read(ready[0], &token, 1) == 1, "start mapped writers", errno);
+        close(ready[0]);
+        for (size_t i = 0; i < page; i += 2) p[i] = 'a';
+        int status = -1;
+        check(child > 0 && waitpid(child, &status, 0) == child && !status, "mapped writer exit", status);
+    } else check(false, "mapped writer pipe", errno);
+    check(msync(p, page, MS_SYNC) == 0, "sync writers", errno);
+    check(munmap(p, page) == 0, "unmap writers", errno);
+    char buf[256];
+    for (size_t off = 0; off < page; off += sizeof(buf)) {
+        if (pread(fd, buf, sizeof(buf), off) != sizeof(buf)) return check(false, "read writers", off);
+        for (size_t i = 0; i < sizeof(buf); ++i)
+            if (buf[i] != (i % 2 ? 'b' : 'a')) return check(false, "lost mapped write", off + i);
+    }
+}
+
+int shm_pages() {
+    char buf[512];
+    const ssize_t n = readfile(AT_FDCWD, "/proc/meminfo", buf, sizeof(buf) - 1, 0);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    const char* field = strstr(buf, " shm_pages=");
+    return field ? atoi(field + sizeof(" shm_pages=") - 1) : -1;
+}
+
+void mapped_exit(int count) {
+    constexpr char path[] = "/ext2/tmp/filetest.exit";
+    const size_t page = sysconf(_SC_PAGESIZE);
+    const int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) return check(false, "create exit file", errno);
+    // Keep the file sparse. Each child pins a batch of distinct frames and
+    // dirties just one. Leave both mappings live at exit, without msync.
+    check(ftruncate(fd, count * page) == 0, "size exit file", errno);
+    mapped_writers(fd, page);
+    const int before = shm_pages();
+    check(before >= 0, "read SHM usage", before);
+    for (int round = 0; round < 4; ++round) {
+        const pid_t child = fork();
+        if (!child) {
+            auto* p = static_cast<char*>(mmap(nullptr, count * page, PROT_READ, MAP_SHARED, fd, 0));
+            auto* q = static_cast<char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+            if (p == MAP_FAILED || q == MAP_FAILED) _exit(1);
+            if (shm_pages() < before + count / 2) _exit(2);
+            for (int i = 1; i < count; ++i) if (p[i * page]) _exit(3);
+            q[0] = '0' + round;
+            _exit(p[0] != q[0]);
+        }
+        int status = -1;
+        check(child > 0 && waitpid(child, &status, 0) == child && !status, "exit with live mappings", status);
+        char c;
+        check(pread(fd, &c, 1, 0) == 1 && c == '0' + round, "exit writeback", round);
+        // Release notifications are asynchronous. Allow unrelated SHM activity.
+        int after = shm_pages();
+        for (int i = 0; i < 100 && after > before + 16; ++i) {
+            usleep(10000);
+            after = shm_pages();
+        }
+        check(after >= 0 && after <= before + 16, "release mapped frames on exit", after);
+    }
+    close(fd);
+    unlink(path);
+}
+
 void mapped_files() {
     constexpr char path[] = "/ext2/tmp/filetest.map";
     const size_t page = sysconf(_SC_PAGESIZE);
@@ -1007,6 +1119,11 @@ int serial_resize() {
 
 // filetest [files] [pipes], --directory for the checks of one file system, or --hold; with --after-exec, --arguments, --copy, --wait and --line it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--mmap-stress") == 0) {
+        mapped_exit(4096);
+        printf("[filetest] mmap stress (4 x 4096 pages) failed=%d\n", g_bad);
+        return g_bad ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--serial") == 0) return serial_terminal();
     if (argc > 1 && strcmp(argv[1], "--serial-resize") == 0) return serial_resize();
     if (argc > 1 && strcmp(argv[1], "--tty") == 0) {
@@ -1035,6 +1152,8 @@ extern "C" int main(int argc, char** argv) {
     const int fd = open(kFile, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     check(fd >= 0 && write(fd, kText, 16) == 16 && close(fd) == 0, "create", fd);
     mapped_files();
+    mapped_lifetime();
+    mapped_exit(256);
     files(nf);
     pipes(np);
     sockets(4);
