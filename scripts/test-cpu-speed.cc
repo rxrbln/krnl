@@ -542,7 +542,8 @@ struct Machine4 {
     Processors processors;
     FirmwarePerf control{client, m.access(), counters};
     acpi::Fadt fadt;
-    CpuFacts facts{CpuFacts::Vendor::kIntel, 6, 23, 10, true, false, false, true, true};
+    CpuFacts facts{.vendor = CpuFacts::Vendor::kIntel, .family = 6, .model = 23, .stepping = 10,
+                   .perf_ctl = true, .steady_tsc = true, .steady_clock = true};
     usr::Vec<char> pcct;
     uint64_t busy[4]{}, idle[4]{}, brief[4]{};
 
@@ -696,7 +697,8 @@ static void test_control() {
     {   // Zen 1: each CPU for itself, whatever _PSD says. Zen 3 and later follow it.
         Machine4 t;
         t.pss(kMsr, {{3000, 10, 0, 0}, {2000, 10, 1, 1}, {1000, 10, 2, 2}});
-        t.facts = {CpuFacts::Vendor::kAmd, 0x17, 1, 1, false, true, false, true, true};
+        t.facts = {.vendor = CpuFacts::Vendor::kAmd, .family = 0x17, .model = 1, .stepping = 1,
+                   .hw_pstates = true, .steady_tsc = true, .steady_clock = true};
         const auto all = [&] {
             std::string s;
             for (uint32_t i = 0; i < 4; ++i) s += std::to_string(t.m.msrs[{i, 0xC0010062}]) + " ";

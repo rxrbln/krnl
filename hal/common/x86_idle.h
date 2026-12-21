@@ -66,6 +66,7 @@ public:
         if (use == Use::kForceMwait) substates_ |= 0x10u;
         if ((substates_ & 0xF0u) == 0) return;
         mwait_ok_ = true;
+        atom_c2_ = fam6 && id.model == 0x1C && !deep_ok_ && masked_wakes_ && hint_ok(0x10);
         count_ = 0;
         const MwaitTable* t = fam6 && masked_wakes_ && deep_ok_ ? find(id.model) : nullptr;
         if (!t) {
@@ -91,6 +92,18 @@ public:
             if (s.latency_us <= states_[i].info.latency_us) return false;
         }
         add(s.name, s.method == IdleStateSpec::kMwait ? Kind::kMwait : Kind::kIoPort, s.arg, s.latency_us, s.residency_us);
+        return true;
+    }
+
+    // Only with an independent clock and a tested broadcast alarm. The
+    // firmware's 1 us would sort before C1. Allow for Atom C2 exit and
+    // amortize the extra PIT programming over at least a millisecond.
+    bool atom_c2_capable() const { return atom_c2_; }
+    bool add_atom_c2(const IdleStateSpec& s) {
+        if (!atom_c2_ || count_ != 1 ||
+            !s.deep || s.method != IdleStateSpec::kMwait || s.arg != 0x10 ||
+            s.name[0] != 'C' || s.name[1] != '2' || s.name[2] || s.latency_us != 1) return false;
+        add("C2", Kind::kMwait, 0x10, 20, 1000);
         return true;
     }
 
@@ -165,6 +178,7 @@ private:
     State states_[kMax]{};
     uint32_t count_ = 0;
     uint32_t substates_ = 0;
+    bool atom_c2_ = false;
     bool deep_ok_ = false, mwait_ok_ = false, masked_wakes_ = false, flush_first_ = false, c1e_stops_timer_ = false, known_ = false;
 };
 

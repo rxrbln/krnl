@@ -14,6 +14,7 @@
 #include "../../common/report.h"
 #include "../../common/x86_clock.h"
 #include "../../common/x86_idle.h"
+#include "../../common/x86_idle_alarm.h"
 #include "../../common/x86_ioapic.h"
 #include "../../common/x86_stopwatch.h"
 #include "../../common/x86_timer.h"
@@ -337,6 +338,7 @@ struct alignas(4096) Cpu {
     hal::AspaceId loaded_aspace; // address space in CR3
     hal::TlbGenerations tlb;
     bool tss_io_open;
+    uint64_t timer_deadline; // absolute HPET ticks for Atom C2
     uint64_t clock_checked; // of CycleClock::check()
     hal::x86::MsiVectors msi;
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
@@ -1123,6 +1125,7 @@ void timer_set_next(uint64_t deadline_ticks) {
     const uint64_t now = timer_now();
     const uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1ULL;
     if (g_lapic_timer.active() && !(g_clock_from_pit && this_cpu().id == 0)) {
+        this_cpu().timer_deadline = deadline_ticks;
         g_lapic_timer.set(delta);
         return;
     }
@@ -1143,6 +1146,58 @@ void pit_stop() {
     outb(kPitCmd, 0x30);
     outb(kPitCh0, 0);
     outb(kPitCh0, 0);
+}
+
+// IRQ0 is routed to CPU 0. Only use the otherwise idle PIT when the
+// LAPIC is the event timer and HPET is the actual system clock.
+hal::x86::IdleStates g_idle;
+bool g_atom_probe = false;
+uint32_t g_atom_verified = 0;
+kern::SpinLock g_alarm_lock;
+hal::x86::IdleAlarm g_alarm;
+
+void pit_alarm(uint32_t count) {
+    outb(kPitCmd, 0x30);
+    outb(kPitCh0, static_cast<uint8_t>(count));
+    outb(kPitCh0, static_cast<uint8_t>(count >> 8));
+}
+
+void probe_atom_alarm() {
+    if (!hal::cmdline_has(g_cmdline, "atom_c2") || !g_hpet.active || g_clock.active() ||
+        !g_lapic_timer.active() || !g_ioapic.active() || g_cpu.count() != 2) return;
+    if (!g_idle.atom_c2_capable()) return;
+    g_atom_probe = true;
+    pit_alarm(1193);
+}
+
+void arm_backup(uint64_t now) {
+    const uint64_t at = g_alarm.armed;
+    const uint32_t count = hal::hpet_delta_to_pit(at > now ? at - now : 1, g_hpet);
+    pit_alarm(count < 16 ? 16 : count);
+}
+
+void ipi_send(hal::CpuId target_cpu);
+
+void atom_alarm_irq() {
+    // The first IRQ may be pending from boot. Require a fresh one-shot
+    // before the CPU power driver can register a state that needs IRQ0.
+    static bool first = true;
+    if (first) {
+        first = false;
+        pit_alarm(1193);
+        return;
+    }
+    uint32_t due;
+    {
+        kern::SpinLockGuard guard(g_alarm_lock);
+        __atomic_store_n(&g_atom_verified, 1u, __ATOMIC_RELEASE);
+        const uint64_t now = timer_now();
+        due = g_alarm.interrupt(now);
+        if (g_alarm.armed) arm_backup(now);
+    }
+    // IRQ0 itself wakes CPU 0. The regular wake IPI breaks CPU 1's
+    // interruptible MWAIT even if it is pending before MONITOR.
+    if (due & 2u) ipi_send(1);
 }
 
 uint64_t rtc_read_epoch() {
@@ -1663,6 +1718,8 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s("[hal] ").s(g_fb_source).s(" framebuffer at ").x(g_gop_fb_phys).s(" ").u(g_gop_fb_w).s("x").u(g_gop_fb_h);
         r.s(" pitch=").u(g_gop_fb_pitch).s("\n");
     }
+    if (hal::cmdline_has(g_cmdline, "atom_c2"))
+        r.s(g_atom_probe ? "[hal] atom_c2: probing PIT IRQ0 with HPET timekeeping\n" : "[hal] atom_c2: prerequisites unavailable\n");
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
     r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
@@ -1678,14 +1735,38 @@ void wait_for_interrupt() {
     asm volatile("sti; hlt; cli" ::: "memory");
 }
 
-hal::x86::IdleStates g_idle;
 hal::x86::IdleStates::Use idle_use() {
     using Use = hal::x86::IdleStates::Use;
     return hal::cmdline_has(g_cmdline, "nomwait") ? Use::kNoMwait : hal::cmdline_has(g_cmdline, "mwait") ? Use::kForceMwait : Use::kAuto;
 }
 bool idle_state(uint32_t idx, hal::IdleState* out) { return g_idle.get(idx, out); }
-void idle_enter(uint32_t idx, const volatile uint32_t* wake) { g_idle.enter(idx, wake); }
-bool idle_state_add(const hal::IdleStateSpec& spec) { return g_idle.add_firmware(spec); }
+void idle_enter(uint32_t idx, const volatile uint32_t* wake) {
+    if (idx != 1 || !__atomic_load_n(&g_atom_verified, __ATOMIC_ACQUIRE)) return g_idle.enter(idx, wake);
+    Cpu& me = this_cpu();
+    bool expired;
+    {
+        kern::SpinLockGuard guard(g_alarm_lock);
+        const uint64_t now = timer_now();
+        expired = me.timer_deadline <= now;
+        if (!expired && g_alarm.join(me.id, me.timer_deadline)) arm_backup(now);
+    }
+    if (expired) {
+        asm volatile("sti; nop; cli" ::: "memory"); // allow a pending local timer to run
+        return;
+    }
+    g_idle.enter(idx, wake);
+    {
+        kern::SpinLockGuard guard(g_alarm_lock);
+        g_alarm.leave(me.id);
+    }
+    // Even an unrelated early wake may have lost LAPIC ticks. An interrupt
+    // inside enter() may already have installed a new deadline.
+    timer_set_next(me.timer_deadline);
+}
+bool idle_state_add(const hal::IdleStateSpec& spec) {
+    if (__atomic_load_n(&g_atom_verified, __ATOMIC_ACQUIRE) && g_idle.add_atom_c2(spec)) return true;
+    return g_idle.add_firmware(spec);
+}
 
 [[noreturn]] void shutdown() {
     if (g_acpi.pm1a_cnt != 0) {
@@ -2354,6 +2435,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         g_pit_ticks += g_pit_armed_delta;
         if (g_ioapic.active()) g_lapic.eoi();
         else outb(kPic1Cmd, 0x20);
+        if (g_atom_probe) atom_alarm_irq();
         if ((g_clock_from_pit || !g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
         return 0;
@@ -2480,6 +2562,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     g_gs_base_ready = true;
     init_cpu_records();
     init_ioapic();
+    probe_atom_alarm();
     take_boot_services_memory();
     if (g_boot_efi) remember_efi_ram();
 

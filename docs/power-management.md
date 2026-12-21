@@ -33,7 +33,7 @@ wait, so a service can look at the load periodically without waking an idle mach
 - **Waking without an interrupt:** `MWAIT` watches `PerCpu::need_resched`, so a CPU in such a state is woken
   by a write instead of an IPI.
 - **Deep states on x86** need a local APIC timer that keeps running (ARAT) and an invariant cycle counter.
-  Without them only `C1` or `HLT` is used.
+  Without them only `C1` or `HLT` is used by default.
 - **aarch64:** states that every CPU lists. Those with `local-timer-stop` need an `always-on` timer. The HAL
   saves and restores the registers of a CPU that is powered down. A state the firmware refuses becomes `WFI`.
 
@@ -53,6 +53,25 @@ A driver adds a state by writing an `abi::IdleStateSpec` there (superuser).
 
 Boot options on x86 (see `timekeeping.md` for the clock): `nomwait` uses `HLT` only, `mwait` uses `MWAIT` although CPUID does not list its states
 (QEMU).
+
+### Testing Atom C2 on x86_64
+
+The experimental boot option `atom_c2` is for two logical CPUs on Intel family 6 model 0x1c.
+It requires HPET timekeeping, a working LAPIC timer, an I/O APIC and two PIT interrupts
+before CPU power setup. CPUID must advertise the MWAIT hint and interrupt break with
+interrupts masked. Only the firmware C2 entry with hint 0x10 and 1 us latency qualifies.
+The policy uses a 20 us exit latency and a 1 ms minimum residency to cover timer setup.
+
+Channel 0 of the PIT backs up the earliest sleeping CPU deadline. IRQ0 wakes CPU 0 and
+sends a wake IPI for a due CPU 1. Every return from C2 resets the local timer from
+the current absolute deadline, including returns caused by other interrupts.
+
+First record `/proc/cpuidle` and `/proc/uptime` without the option. For one boot add
+`atom_c2`, check for HPET, two online CPUs and C2 in `/proc/cpuidle`. Compare repeated
+short sleeps and several seconds of idle with an external clock. Confirm both CPUs
+keep waking and handling work after idle, then repeat under load. The counts record
+requests to MWAIT, not measured hardware residency. Remove the option to restore
+the default. Keep a recovery boot available in case the chipset loses IRQ0 in C2.
 
 ## CPU speed
 

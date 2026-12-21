@@ -30,6 +30,7 @@ struct CpuFacts {
     bool k6_powernow = false; // AMD K6-2+/K6-III+ PowerNow! (MSR_K6_EPMR)
     bool steady_tsc = false; // counts at the same rate in all P-states
     bool steady_clock = false; // the clock of the kernel does, set by the driver
+    bool arat = false, invariant_tsc = false; // raw CPUID bits required for deep idle
 };
 CpuFacts cpu_facts();
 

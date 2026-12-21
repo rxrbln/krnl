@@ -105,10 +105,14 @@ CpuFacts cpu_facts() {
         if (f.family == 6 || f.family == 15) f.model |= a >> 12 & 0xF0;
         if (f.family == 15) f.family += a >> 20 & 0xFF;
     }
+    if (last >= 6) {
+        __cpuid(6, a, b, c, d);
+        f.arat = a & 4u;
+    }
     __cpuid(0x80000000u, a, b, c, d);
     if (a >= 0x80000007u) __cpuid(0x80000007u, a, b, c, d);
     else d = 0;
-    f.steady_tsc = d & 1u << 8;
+    f.steady_tsc = f.invariant_tsc = d & 1u << 8;
     if (f.vendor == CpuFacts::Vendor::kIntel) {
         f.perf_ctl = features & 1u << 7;
         // Older ones without the CPUID bit: Core, and Pentium 4 since model 3.

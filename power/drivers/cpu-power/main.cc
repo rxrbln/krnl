@@ -309,6 +309,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
         if (control.problem()) line.s(" (").s(control.problem()).s(")");
         line.s(", ").u(states.found).s(" idle states from the firmware, ").u(states.used).s(" used");
     }
+#if defined(__i386__) || defined(__x86_64__)
+    if (states.found != states.used) {
+        const auto& s = states.first_skipped;
+        usr::KlogLine line(ring);
+        line.s("[cpu-power] skipped ").s(s.name).s(s.method == abi::IdleStateSpec::kMwait ? " MWAIT 0x" : " port 0x").x(s.arg);
+        line.s(", latency ").u(s.latency_us).s(" us");
+        if (s.deep && (!facts.arat || !facts.invariant_tsc))
+            line.s(", deep idle blocked (ARAT=").u(facts.arat).s(", invariant TSC=").u(facts.invariant_tsc).s(")");
+    }
+#endif
     if (control.method() == power::Method::kNone) usr::exit(ring, 0);
     static Events events;
     events.processors = &processors;

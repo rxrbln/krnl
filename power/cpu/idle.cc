@@ -32,8 +32,8 @@ bool entry(const Item& reg, Spec& s) {
 }
 
 void add(abi::IoRing& ring, int32_t fd, const Spec& s, IdleCount& n) {
-    ++n.found;
-    n.used += usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(&s), sizeof(s), 0, 6)) == sizeof(s);
+    const auto write = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(&s), sizeof(s), 0, 6);
+    n.record(s, usr::ring_call(ring, write) == sizeof(s));
 }
 
 uint32_t micro(uint64_t v) { return v < 1'000'000 ? static_cast<uint32_t>(v) : 1'000'000; }
