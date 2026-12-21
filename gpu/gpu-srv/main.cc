@@ -775,6 +775,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (const GemBo& bo : g_gem_bos) tiled += bo.used && bo.color.tiling;
                         app_s(" tiled="), app_u(tiled);
                     }
+                    uint64_t available, largest;
+                    uint32_t spans;
+                    g_vram_heap.free_stats(available, largest, spans);
+                    app_s(" free_kib="), app_u(available >> 10);
+                    app_s(" max_kib="), app_u(largest >> 10);
+                    app_s(" spans="), app_u(spans);
                     app_s(" shown="), app_u(g_scanout), app_s(":"), app_u(g_scanout_pitch ? g_scanout_pitch : dev->pitch);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
                     if (dev->high_end > dev->high_start) {

@@ -30,6 +30,15 @@ public:
         return free_ != nullptr;
     }
 
+    void free_stats(uint64_t& total, uint64_t& largest, uint32_t& spans) const {
+        total = largest = spans = 0;
+        for (auto* n = free_; n; n = n->next) {
+            total += n->size;
+            if (n->size > largest) largest = n->size;
+            ++spans;
+        }
+    }
+
     // Returns the range start, or 0 on failure (address 0 is never handed out).
     [[nodiscard]] uint64_t alloc(uint64_t size, uint64_t align = 4096) {
         size = (size + 255) & ~uint64_t{255};
