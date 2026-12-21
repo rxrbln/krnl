@@ -156,6 +156,7 @@ struct HdaDev : SndDev {
     usr::Vec<uint8_t> dacs{};
     usr::Vec<HdaOutPin> hp_pins{};  // jack-detectable headphone output pins
     usr::Vec<HdaOutPin> spk_pins{}; // internal speaker / fixed output pins
+    bool shared_eapd = false;
     int8_t     jack_state = -1;     // -1 = unknown, 0 = speakers, 1 = headphones
     bool       jack_dirty = false;  // unsolicited jack event seen in RIRB
     uint64_t   jack_us = 0;         // last jack-sense check timestamp
@@ -237,12 +238,12 @@ void hda_update_jack(HdaDev* d) {
     for (size_t i = 0; i < d->spk_pins.size(); ++i) {
         const HdaOutPin& p = d->spk_pins[i];
         (void)hda_verb(d, d->cad, p.nid, 0x707u, hp_plugged ? 0x00u : 0x40u, nullptr);
-        if (p.has_eapd) (void)hda_verb(d, d->cad, p.nid, 0x70Cu, hp_plugged ? 0x00u : 0x02u, nullptr);
+        if (p.has_eapd) (void)hda_verb(d, d->cad, p.nid, 0x70Cu, hp_plugged && !d->shared_eapd ? 0x00u : 0x02u, nullptr);
     }
     for (size_t i = 0; i < d->hp_pins.size(); ++i) {
         const HdaOutPin& p = d->hp_pins[i];
         (void)hda_verb(d, d->cad, p.nid, 0x707u, hp_plugged ? (p.hp_amp ? 0xC0u : 0x40u) : 0x00u, nullptr);
-        if (p.has_eapd) (void)hda_verb(d, d->cad, p.nid, 0x70Cu, hp_plugged ? 0x02u : 0x00u, nullptr);
+        if (p.has_eapd) (void)hda_verb(d, d->cad, p.nid, 0x70Cu, hp_plugged || d->shared_eapd ? 0x02u : 0x00u, nullptr);
     }
 }
 
@@ -425,6 +426,10 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
     }
     uint32_t codec = 0, board = 0;
     if (param(0u, 0x00u, codec) && hda_verb(d, cad, afg, 0xF20u, 0u, &board)) {
+        // The 1001P shares amplifier power across pins 0x14 and 0x15.
+        // Switch paths with pin control only. Turning off either EAPD
+        // also silences the other pin.
+        d->shared_eapd = codec == 0x10ec0269u && board == 0x104383ceu;
         for (const HdaAmpPins& a : kHdaAmpPins) {
             if (a.codec != codec || a.board != board >> 16) continue;
             (void)hda_verb(d, cad, afg, 0x716u, a.pins, nullptr); // used
@@ -443,6 +448,7 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
     if (!d->outputs || d->dacs.failed()) return false;
     if (!d->isd) return true;
 
+    bool mic_plugged = false;
     // Keep one analog path per input pin. Leave bias and capture DMA off until the first read.
     CaptureRoute path{};
     const auto walk = [&](auto&& self, const HdaWidget& w, size_t depth) -> void {
@@ -461,8 +467,11 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
             const bool present = (w.pcaps & (1u << 2)) && !(w.pcfg & (1u << 8)) &&
                                  hda_verb(d, cad, w.nid, 0xF09, 0, &sense) && (sense >> 31);
             if (d->routes.push(path) && d->inputs.push({w.nid, location, type == 10}) &&
-                type == 10 && (present || !d->inputs[d->input].mic))
+                type == 10 && (present || !d->inputs[d->input].mic ||
+                               (d->shared_eapd && !mic_plugged && w.nid == 0x12))) {
                 d->input = static_cast<uint8_t>(d->inputs.size() - 1);
+                mic_plugged = present;
+            }
             return;
         }
         if (depth && w.wtype != 2 && w.wtype != 3) return;

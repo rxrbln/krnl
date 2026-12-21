@@ -69,3 +69,10 @@ should produce two silent files and play 144,000 frames each. Switch to
 `hda-duplex` to check line-in or `hda-output` to check that the capture
 device is absent. Testing analog bias, jack wiring and hardware gain
 requires a real codec and microphone.
+
+## ASUS Eee PC 1001P
+
+On the ALC269 with subsystem 1043:83ce, the headphone and speaker pins
+share amplifier power. Both EAPD controls stay enabled while pin control
+selects the audible output. At probe time the driver prefers the built-in
+microphone (node 0x12) unless it detects an external microphone.
