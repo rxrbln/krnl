@@ -6,7 +6,7 @@
 #include "srv_internal.h"
 #include "drivers/common/tnl.h"
 namespace fb::i915 {
-bool pineview_options(FbDev*, bool, bool);
+bool pineview_options(FbDev*, bool, bool, bool);
 extern bool pnv_upload;
 bool pineview_latch_pending();
 extern uintptr_t idle_pc[16];
@@ -998,14 +998,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (starts_with(buf, msg.len, "pnvopt ")) {
                     size_t pos = 7;
                     const auto bits = parse_dec(buf, msg.len, &pos);
-                    if (pos > 7 && bits <= 65535 && !pnvtime::s.armed) {
+                    // Bits 16..20 cap queued work in ms for asynchronous
+                    // vertex buffers. Zero keeps the normal scheduler policy.
+                    const auto ms = bits >> 16;
+                    if (pos > 7 && ms < 30 && (!ms || ((bits & 1u) && (bits & 1024u))) && !pnvtime::s.armed) {
                         gpusrv::gpu_wait_idle(dev);
-                        if (fb::i915::pineview_options(dev, bits & 1, bits & 2)) {
+                        if (fb::i915::pineview_options(dev, bits & 1, bits & 2, ms != 0)) {
 #ifdef FB_TNL_PACKED_TRANSFORMS
                             fb::tnl::jit_transform = (bits & 32) != 0;
                             fb::tnl::simd_transform = (bits & 4) != 0;
 #endif
                             fb::i915::pnv_upload = (bits & 8) != 0;
+                            g_pace.client_limit(ms * 1000000u);
                             pnvtime::options = bits;
                             reply_code = static_cast<int32_t>(msg.len);
                         } else reply_code = abi::kErrInval;

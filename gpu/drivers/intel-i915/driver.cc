@@ -310,9 +310,10 @@ bool pineview_passed(FbDev* self, uint64_t token) {
     return d->fence_seq - token >= pending;
 }
 
-bool pineview_options(FbDev* self, bool async, bool batch) {
+bool pineview_options(FbDev* self, bool async, bool batch, bool require_vertices = false) {
     auto& d = g_i915;
     if (self != &d.base || d.gen != I915Gen::kPnv || !d.lvds_active || !d.ring_ready || self->hw_lost) return false;
+    if (require_vertices && !d.vertex_base) return false;
     if (!async && self->hw_fence) {
         i915_wait_idle(self); // finish all outstanding tokens before removing their test
         if (!d.ring_ready) return false;

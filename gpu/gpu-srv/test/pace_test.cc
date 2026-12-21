@@ -50,6 +50,23 @@ struct Sim {
     }
 };
 
+void client_limit() {
+    Sim s;
+    Pace::Client c;
+    // Model a known draw cost without depending on the estimator warmup.
+    auto& draw = c.kind[static_cast<size_t>(WorkKind::kDraw)];
+    draw.start = 0, draw.count = 1, draw.time = 12 * kMs;
+    c.fresh.all = c.fresh.n[static_cast<size_t>(WorkKind::kDraw)] = 1;
+    check(s.pace.ready(c), "normal allowance");
+    s.pace.client_limit(12 * kMs);
+    check(!s.pace.ready(c), "hold at ceiling");
+    s.pace.client_limit(0);
+    check(s.pace.ready(c), "restore normal allowance");
+    s.pace.client_limit(2 * Pace::kLimit);
+    draw.time = Pace::kLimit;
+    check(!s.pace.ready(c), "never exceed fair share");
+}
+
 void one_client() {
     for (uint64_t cost : {13 * kMs, 2 * kMs, 200 * kUs, 5 * kUs, 100 * kMs}) {
         Sim s;
@@ -206,6 +223,7 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
 }
 
 int main() {
+    client_limit();
     one_client();
     change();
     two_clients();

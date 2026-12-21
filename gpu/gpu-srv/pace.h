@@ -53,6 +53,11 @@ public:
 
     static bool works(const fb::FbDev* dev) { return dev->hw_fence && dev->hw_fence_passed && !dev->hw_lost; }
 
+    // Some drivers can queue far more geometry than fits in their command
+    // ring. Cap a client's estimated work without increasing its fair share.
+    // Zero restores the normal limit. Outstanding marks remain valid.
+    void client_limit(uint64_t ns) { ceiling_ = ns && ns < kLimit ? ns : kLimit; }
+
     // Whether c may give the GPU another command now: it has nothing unfinished or less than its share. Clock and fences
     // are only asked when that is in doubt or the work since the last fence is worth one.
     template <class Clock> bool next(fb::FbDev* dev, Client& c, WorkKind kind, Clock&& clock) {
@@ -122,7 +127,10 @@ private:
             if (const auto& [time, count, start] = c.kind[k]; w.n[k]) t += w.n[k] * (time + start * kLimit) / (count + start);
         return t;
     }
-    double share(const Client& c) const { return static_cast<double>(kLimit) / (busy_ + !c.queued.all); }
+    double share(const Client& c) const {
+        const double fair = static_cast<double>(kLimit) / (busy_ + !c.queued.all);
+        return fair < ceiling_ ? fair : ceiling_;
+    }
 
     void mark(fb::FbDev* dev, Client& c, uint64_t now) {
         if (!c.fresh.all) return;
@@ -152,6 +160,7 @@ private:
     size_t first_ = 0;
     uint64_t finished_ = 0, polled_ = 0; // when the last fence passed, as far as seen, and the last look
     uint64_t looked_ = 0; // when the driver last had to
+    uint64_t ceiling_ = kLimit;
     uint32_t busy_ = 0; // clients with unfinished work
 };
 

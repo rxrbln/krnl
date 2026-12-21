@@ -207,6 +207,7 @@ void test_pineview_accel() {
     surface.mem.vram = fb.vram_bytes - 64u;
     check(!i915_surface(&d, surface, off, pitch), "reject target over reserved pages");
     check(!fb.hw_fence && !fb.hw_fence_passed && !d.pnv_batch, "asynchronous mode initially off");
+    check(!pineview_options(&fb, true, true, true) && !fb.hw_fence, "paced vertices require a successful probe");
     check(pineview_options(&fb, true, true) && fb.hw_fence && fb.hw_fence_passed && d.pnv_batch, "enable asynchronous mode");
     check(pineview_fragment_test(&d, fb.fb_bytes), "dependent ARB pixel shader");
     auto* pixels = fb.pixels;
