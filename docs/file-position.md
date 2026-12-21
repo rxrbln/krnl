@@ -54,7 +54,9 @@ On ext2, libc uses `kFileControl` for inode attributes, `readlink`, `utimes`,
 requests use the open fid, even after a rename. The kernel supplies the device
 number for `stat` and `fstat` from the mount. The server supplies the inode
 number and other attributes. Timestamps have one-second resolution.
-An `fsync` flushes the volume of that fid, including the drive cache.
+`fsync` writes back shared mappings of the open inode, then flushes the
+volume's block cache and the drive cache. Other inodes' live mappings
+are left alone.
 
 The server serializes `F_GETLK` and `F_SETLK` on each inode. Locks are advisory,
 belong to the process and may extend beyond EOF. A zero length covers the rest
@@ -71,7 +73,8 @@ the reply to `kMap`. The kernel checks ownership and pins the frames directly
 in the caller's VMAs. Aliases and forked processes share the same frames.
 A mapping follows the inode across close and rename. Reads and writes to
 the file also see mapped data. The last unmap or process exit lets the
-server write back and discard unused pages. `msync` and `fsync` flush the volume.
+server write back and discard unused pages. `msync` flushes all mapped
+pages on the volume.
 Both `MS_SYNC` and `MS_ASYNC` currently wait for the flush.
 
 Mapping is eager. Private mappings copy the initial file contents with

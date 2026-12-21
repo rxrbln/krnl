@@ -276,6 +276,45 @@ void mapped_exit(int count) {
     unlink(path);
 }
 
+void mapped_fsync() {
+    // Reads also see unflushed mappings. Count allocated blocks on sparse
+    // files to distinguish writeback from a read through the mapping.
+    const size_t page = sysconf(_SC_PAGESIZE);
+    const char* paths[] = {"/ext2/tmp/filetest.sync-a", "/ext2/tmp/filetest.sync-b"};
+    int fd[2];
+    char* data[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        fd[i] = open(paths[i], O_CREAT | O_TRUNC | O_RDWR, 0644);
+        if (fd[i] < 0 || ftruncate(fd[i], page) != 0) {
+            check(false, "create sparse file", i);
+            continue;
+        }
+        data[i] = static_cast<char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd[i], 0));
+        if (data[i] == MAP_FAILED) {
+            check(false, "map sparse file", i);
+            data[i] = nullptr;
+            continue;
+        }
+        data[i][0] = 'a' + i;
+    }
+    if (data[0] && data[1]) {
+        struct stat st{};
+        check(fstat(fd[1], &st) == 0 && st.st_blocks == 0, "mapped file starts sparse", fd[1]);
+        check(fsync(fd[0]) == 0 && fstat(fd[0], &st) == 0 && st.st_blocks > 0, "fsync mapped inode", fd[0]);
+        check(fstat(fd[1], &st) == 0 && st.st_blocks == 0, "fsync leaves other mapping sparse", fd[1]);
+        check(fsync(fd[1]) == 0 && fstat(fd[1], &st) == 0 && st.st_blocks > 0, "fsync second mapping", fd[1]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (data[i]) {
+            check(munmap(data[i], page) == 0, "unmap synced file", i);
+            char c;
+            check(pread(fd[i], &c, 1, 0) == 1 && c == 'a' + i, "synced mapped contents", i);
+        }
+        if (fd[i] >= 0) close(fd[i]);
+        unlink(paths[i]);
+    }
+}
+
 void mapped_files() {
     constexpr char path[] = "/ext2/tmp/filetest.map";
     const size_t page = sysconf(_SC_PAGESIZE);
@@ -1207,6 +1246,7 @@ extern "C" int main(int argc, char** argv) {
     check(fd >= 0 && write(fd, kText, 16) == 16 && close(fd) == 0, "create", fd);
     metadata_and_locks();
     mapped_files();
+    mapped_fsync();
     mapped_lifetime();
     mapped_exit(256);
     files(nf);

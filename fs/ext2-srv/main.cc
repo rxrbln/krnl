@@ -1518,10 +1518,16 @@ struct Ext2Fs {
         pages.resize(kept);
     }
 
-    bool flush_pages(bool idle_only) {
+    bool flush_pages(bool idle_only, uint32_t ino = 0) {
         bool ok = true;
         size_t kept = 0;
         for (const auto& p : pages) {
+            // An fsync on one file must not copy a concurrently changing
+            // shared mapping from another inode into the block cache.
+            if (ino && p.ino != ino) {
+                pages[kept++] = p;
+                continue;
+            }
             const bool idle = usr::shm_unmap(*ring, p.id, abi::kShmPageBusy) == 0;
             bool release = idle;
             if (p.writable && (idle || !idle_only)) {
@@ -1541,8 +1547,8 @@ struct Ext2Fs {
         return ok;
     }
 
-    bool fsync_all() {
-        if (!flush_pages(false)) return false;
+    bool fsync_all(uint32_t ino = 0) {
+        if (!flush_pages(false, ino)) return false;
         flush_trim();
         bool ok = !sb_gd_dirty || flush_super_and_gd();
         if (!blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
@@ -1903,7 +1909,7 @@ int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::Ipc
         ino = fs.resolve_path(path.data(), path.len(), op != Op::kLstat && op != Op::kReadlink);
         if (!ino) return abi::kErrNoEnt;
     }
-    if (op == Op::kSync) return fs.fsync_all() ? 0 : abi::kErrIo;
+    if (op == Op::kSync) return fs.fsync_all(ino) ? 0 : abi::kErrIo;
     if (op == Op::kGetLock || op == Op::kSetLock) {
         abi::FileLock q;
         __builtin_memcpy(&q, page, sizeof(q));
