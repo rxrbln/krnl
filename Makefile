@@ -2044,7 +2044,9 @@ $(USER_DIR)/gpu_srv_sw.o: gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/pipe_srv.h gpu/g
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
+$(USER_DIR)/gl_arb.o $(PIC_DIR)/gl_arb.o: include/GL/krnl_fp.h
 GPU_CORE_OBJS := \
+	$(USER_DIR)/gpu_shader_arb.o \
 	$(GPU_SHADER_OBJS) \
 	$(USER_DIR)/gpu_ir_opt.o \
 	$(USER_DIR)/gpu_ir_ff.o \

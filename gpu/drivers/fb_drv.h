@@ -137,6 +137,7 @@ struct FbDev {
     }
     size_t scanout_span = 0; // bytes between those frames, including padding for tiled renderers
     size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
+    size_t vram_low_end = 0; // optional first-fit BO range [fb_bytes, low_end) below a reserved gap
     size_t vram_heap_start = 0; // first usable BO offset beyond any driver reservation
 
     // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv).
@@ -423,6 +424,7 @@ struct FbDev {
     // sample such a texture), vertex, index and constant buffers are not in VRAM.
     // Fixed-function devices with hardware vertex processing consume the original draw.
     bool (*draw_fixed)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
+    bool (*fixed_fragment_ok)(const gpu::shader::Module&, const float (*)[4], uint32_t) = nullptr;
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
     // Optional direct vertex DMA streaming for filled triangles (bypasses intermediate Batch buffer).
     // Returns true if direct mode is active; sets `nothing` if draw is culled/empty, `failed` if HW cannot draw it.

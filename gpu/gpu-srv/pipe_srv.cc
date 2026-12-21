@@ -220,6 +220,9 @@ struct TexCopy {
 struct PipeClient {
     pipe::State st;
     Losses* losses = nullptr;
+    shader::Module* fixed_fs = nullptr;
+    float fixed_env[6][4]{};
+    uint32_t fixed_count = 0;
     bool fixed = false; // drives PipeLevel::kFixed
     pipe::Fixed ff;
     pipe::Draw draw;    // the fixed-function draw that is not finished
@@ -1602,6 +1605,12 @@ abi::PipePrim gs_draw_prim(shader::GsPrim in, abi::PipePrim prim) {
 // Runs up to budget vertices of pc.draw from pc.at on
 int32_t fixed_draw(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budget) {
     if (const int32_t r = resolve(dev, pc, file, true, pc.draw.indexed)) return r;
+    pc.st.fs_ir = pc.fixed_fs;
+    if (dev->fixed_fragment_ok) {
+        auto& cb = pc.st.cb[1][0];
+        cb.cpu = pc.fixed_fs ? reinterpret_cast<const uint8_t*>(pc.fixed_env) : nullptr;
+        cb.bytes = pc.fixed_count * 16;
+    }
     pc.st.sync_gens();
     reason_clear(dev);
     if (dev->draw_fixed) {
@@ -2043,6 +2052,7 @@ void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     for (ShaderObj& s : pc->shaders) shader_retire(dev, s, token);
     for (PassControl& p : pc->pass) shader_retire(dev, p.obj, token);
     for (QueryObj* q : pc->queries) query_free(dev, *pc, q);
+    destroy(pc->fixed_fs);
     destroy(pc);
 }
 
@@ -2303,6 +2313,31 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
     pipe::State& st = pc.st;
     if (op >= GpuCmdOp::kPipeShaderCreate && pc.fixed && needs_shaders(op)) return abi::kErrNotImpl;
     switch (op) {
+    case GpuCmdOp::kPipeFixedFragment: {
+        if (!pc.fixed || !dev->fixed_fragment_ok) return abi::kErrNotImpl;
+        const uint32_t n = arg(1), slots = arg(2);
+        if (n > 16384 || slots > 6 || (!n && slots) || words != 3 + slots * 4 + (n + 3) / 4)
+            return abi::kErrInval;
+        float env[6][4]{};
+        for (uint32_t i = 0; i < slots * 4; ++i)
+            if (!finite(env[i / 4][i % 4] = argf(3 + i))) return abi::kErrInval;
+        shader::Module* m = nullptr;
+        if (n) {
+            if (!(m = make<shader::Module>())) return abi::kErrNoMem;
+            if (!shader::deserialize(cmd + 12 + slots * 16, n, *m) ||
+                !m->arrays.empty() || !m->images.empty() || !m->sbufs.empty() ||
+                m->cbufs.size() > 1 || (!m->cbufs.empty() && (m->cbufs[0].binding || m->cbufs[0].vec4s > slots)) ||
+                !dev->fixed_fragment_ok(*m, env, slots)) return destroy(m), abi::kErrInval;
+        }
+        st.fs_ir = nullptr;
+        destroy(pc.fixed_fs);
+        pc.fixed_fs = m;
+        pc.fixed_count = slots;
+        __builtin_memcpy(pc.fixed_env, env, sizeof(env));
+        st.dirty |= pipe::kDirtyShaders | pipe::kDirtyCbufs;
+        pc.resolved_draw = false;
+        return 0;
+    }
     case GpuCmdOp::kPipeSetMatrix:
     case GpuCmdOp::kPipeSetClipPlane:
     case GpuCmdOp::kPipeSetLighting:

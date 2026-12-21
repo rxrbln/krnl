@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "i915_internal.h"
+#include "fragment.h"
+#include "core/mem.h"
+#include "core/shader/arb.h"
 
 namespace fb::i915 {
 
@@ -839,6 +842,9 @@ bool i915_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id) {
 // Address of the first pixel of a surface and its pitch in bytes
 bool i915_surface(const I915Dev* d, const pipe::Surface& s, uint32_t& off, uint32_t& pitch) {
     uint64_t at = s.mem.vram;
+    const uint64_t end = vram_end(d->base, at);
+    if (d->gen == I915Gen::kPnv && d->lvds_active &&
+        (at >= end || s.mem.size > end - at)) return false;
     pitch = s.pitch;
     if (!s.pitch) {
         pipe::Texture t;
@@ -846,8 +852,13 @@ bool i915_surface(const I915Dev* d, const pipe::Surface& s, uint32_t& off, uint3
         const Layout layout(t, d->gen != I915Gen::kI915);
         at += layout.offset(s.level, s.layer), pitch = layout.pitch;
     }
+    if (d->gen == I915Gen::kPnv && d->lvds_active) {
+        const uint32_t row = s.width * pipe::fmt_info(s.fmt).bytes;
+        if (!s.width || !s.height || row > pitch || at < s.mem.vram ||
+            at - s.mem.vram + uint64_t{pitch} * (s.height - 1u) + row > s.mem.size) return false;
+    }
     off = static_cast<uint32_t>(at);
-    return !(pitch & 3u) && pitch <= kMaxPitch && s.width <= kMaxDim && s.height <= kMaxDim && at + uint64_t{pitch} * s.height <= d->base.vram_bytes;
+    return !(pitch & 3u) && pitch <= kMaxPitch && s.width <= kMaxDim && s.height <= kMaxDim && at + uint64_t{pitch} * s.height <= end;
 }
 
 // Part of a w x h target inside the scissor, false: none
@@ -926,7 +937,8 @@ bool i915_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     });
 }
 
-bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+static bool draw_batch(FbDev* self, const pipe::State& st, const tnl::Batch& b, const gpu::shader::Module* m,
+                       const float (*constants)[4], uint32_t count) {
     auto* d = reinterpret_cast<I915Dev*>(self);
     const pipe::Surface none{};
     const pipe::Fixed& ff = *st.ff;
@@ -936,6 +948,7 @@ bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     if (!i915_clip_rect(st, size.w, size.h, clip)) return true;
 
     uint32_t units = tnl::tex_units(st), components[kUnits] = {}, projected = 0;
+    if (m && (units >> kUnits || ff.fog != abi::PipeFog::kOff || st.ncolor != 1)) return false;
     if (units >> kUnits) note(self, "another texture unit"), units &= (1u << kUnits) - 1u;
     VertexFormat v;
     const bool sum = pipe::color_sum(ff), fog = ff.fog != abi::PipeFog::kOff;
@@ -945,14 +958,22 @@ bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (!(units >> u & 1u)) continue;
         const pipe::TexBinding& tb = st.tex[1][u];
+        if (m && (u >= b.units || !texture_ok(tb.tex) || tb.tex.target != PipeTexTarget::k2D)) return false;
         if (!texture_ok(tb.tex)) {
             note(self, "texture of this size or format"), units &= ~(1u << u);
             continue;
         }
+        if (d->gen == I915Gen::kPnv && d->lvds_active) {
+            const auto& mem = tb.tex.mem;
+            const uint64_t bytes = i915_pipe_tex_size(self, tb.tex);
+            const uint64_t end = vram_end(*self, mem.vram);
+            if (!bytes || bytes > mem.size || mem.vram >= end || bytes > end - mem.vram)
+                return pipe_decline(*self, "draw: texture backing");
+        }
         const bool cube = tb.tex.target == PipeTexTarget::kCube;
         bool q = false;
         for (uint32_t i = 0; i < b.verts && !q && !cube; ++i) q = b.tex(i, u)[3] != 1.0f;
-        components[u] = q ? 4u : coords(tb.tex.target), projected |= uint32_t{q} << u;
+        components[u] = m || q ? 4u : coords(tb.tex.target), projected |= uint32_t{q} << u;
         v.texture(u, components[u]);
         texture_state(self, tb, u, d->gen != I915Gen::kI915, maps + n, samplers + n), n += 3u;
     }
@@ -965,8 +986,12 @@ bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         c.close(g);
     };
     tables(k3dCmdMapState, maps, kMaps), tables(k3dCmdSamplerState, samplers, kSamplers);
-    fragment_constants(st, units, c), c.close(kConstants);
-    fragment_program(st, units, projected, c), c.close(kProgram);
+    if (m) {
+        if (!lower_fragment(c, units, *m, constants, count)) return pipe_decline(*self, "draw: fragment program");
+    } else {
+        fragment_constants(st, units, c), c.close(kConstants);
+        fragment_program(st, units, projected, c), c.close(kProgram);
+    }
 
     return i915_pipe_tris(d, c, v.dwords, b.verts, [&](uint32_t i, auto& put) {
         const tnl::Vertex& t = b.vertex(i);
@@ -976,6 +1001,94 @@ bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         for (uint32_t u = 0; u < kUnits; ++u)
             for (uint32_t k = 0; k < components[u]; ++k) put(fm::bits(b.tex(i, u)[k]));
     });
+}
+
+// Test a dependent two-sampler lookup followed by modulation in the scratch page.
+// The red lookup offsets U into the green half. Both direct coordinates hit blue.
+bool pineview_fragment_test(I915Dev* d, uint32_t test) {
+    namespace sh = gpu::shader;
+    auto& fb = d->base;
+    if (!d->ring_ready || d->gen != I915Gen::kPnv || (test & 4095u) ||
+        uint64_t{test} + 4096u > fb.vram_bytes) return false;
+    static constexpr char code[] =
+        "!!ARBfp1.0\nTEMP lookup, sample;\n"
+        "TEX lookup, fragment.texcoord[1], texture[1], 2D;\n"
+        "MAD lookup, lookup, program.env[0].w, fragment.texcoord[0];\n"
+        "TEX sample, lookup, texture[0], 2D;\n"
+        "MUL result.color, sample, program.env[1];\nEND";
+    struct Probe {
+        pipe::State st;
+        pipe::Fixed ff;
+        sh::arb::Program fp;
+    };
+    auto* p = gpu::make<Probe>();
+    if (!p) return false;
+    auto& st = p->st;
+    st.ff = &p->ff;
+    st.ncolor = 1;
+    auto& color = st.color[0];
+    color.mem = {test, 1024};
+    color.width = color.height = color.tex_width = color.tex_height = 16;
+    color.pitch = 64;
+    color.fmt = PipeFmt::kB8G8R8A8Unorm;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& u = p->ff.unit[i];
+        u.flags = abi::kPipeEnvEnable;
+        u.env.operand_a[0] = static_cast<uint32_t>(PipeEnvOperand::kAlpha);
+        auto& tex = st.tex[1][i].tex;
+        tex.mem = {test + 1024u * (1u + i), 1024};
+        tex.width = tex.height = 16;
+        tex.fmt = color.fmt;
+        tex.driver_layout = true;
+    }
+    struct Point {
+        tnl::Vertex v;
+        float uv[8] = {0.25f, 0.25f, 0, 1, 0.25f, 0.25f, 0, 1};
+    };
+    Point tri[] = {{{0, 0, 0, 1, 0xffffffffu, 0}}, {{16, 0, 0, 1, 0xffffffffu, 0}}, {{0, 16, 0, 1, 0xffffffffu, 0}}};
+    const tnl::Batch b{reinterpret_cast<const float*>(tri), sizeof(Point) / sizeof(float), 3, 2};
+    auto* pixels = fb.pixels + test / 4u;
+    for (unsigned i = 0; i < 256; ++i) {
+        pixels[i] = 0x12345678u;
+        pixels[768 + i] = 0x12345678u;
+        pixels[256 + i] = i % 16 < 8 ? 0xff0000ffu : 0xff00ff00u;
+        pixels[512 + i] = 0xffff0000u;
+    }
+    i915_mb();
+    const float env[2][4] = {{0, 0, 0, 0.5f}, {1, 1, 1, 0}};
+    st.fs_ir = &p->fp.m;
+    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(env);
+    st.cb[1][0].bytes = sizeof(env);
+    const bool ok = sh::arb::compile(sh::Stage::kFragment, code, sizeof(code) - 1, {}, p->fp) &&
+                    i915_draw_tris(&fb, st, b);
+    i915_wait_idle(&fb);
+    gpu::destroy(p);
+    i915_invalidate_cache(d);
+    if (!ok || !d->ring_ready) return false;
+    for (unsigned i = 0; i < 256; ++i) {
+        const unsigned sum = i / 16 + i % 16;
+        if (pixels[768 + i] != 0x12345678u || pixels[512 + i] != 0xffff0000u ||
+            pixels[256 + i] != (i % 16 < 8 ? 0xff0000ffu : 0xff00ff00u) ||
+            (sum != 15 && pixels[i] != (sum < 15 ? 0x0000ff00u : 0x12345678u))) return false;
+    }
+    return true;
+}
+
+bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    if (st.fs_ir && st.ff) {
+        const auto& cb = st.cb[1][0];
+        if ((cb.bytes & 15u) || (cb.bytes && (!cb.cpu || (reinterpret_cast<uintptr_t>(cb.cpu) & 3u)))) return false;
+        return i915_draw_fragment(self, st, b, *st.fs_ir, reinterpret_cast<const float (*)[4]>(cb.cpu), cb.bytes / 16u);
+    }
+    return draw_batch(self, st, b, nullptr, nullptr, 0);
+}
+
+bool i915_draw_fragment(FbDev* self, const pipe::State& st, const tnl::Batch& b, const gpu::shader::Module& m,
+                        const float (*constants)[4], uint32_t count) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    if (d->gen != I915Gen::kPnv || !d->ring_ready || !st.ff || !b.data || b.units > kUnits ||
+        b.stride < sizeof(tnl::Vertex) / sizeof(float) + b.units * 4u || b.verts % 3u) return false;
+    return draw_batch(self, st, b, &m, constants, count);
 }
 
 uint64_t i915_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
@@ -1004,7 +1117,8 @@ bool i915_tex_rows(I915Dev* d, const pipe::Texture& t, uint32_t level, uint32_t 
                    uint8_t* data, bool write) {
     const Layout layout(t, d->gen != I915Gen::kI915);
     const uint32_t row = (w + layout.block - 1u) / layout.block * layout.bytes, rows = (h + layout.block - 1u) / layout.block;
-    if (t.mem.vram + layout.size() > d->base.vram_bytes) return false;
+    const uint64_t end = vram_end(d->base, t.mem.vram);
+    if (t.mem.vram >= end || layout.size() > end - t.mem.vram) return false;
     auto* at = const_cast<uint8_t*>(reinterpret_cast<volatile uint8_t*>(d->base.pixels)) + t.mem.vram + layout.offset(level, layer)
                + y / layout.block * layout.pitch + x / layout.block * layout.bytes;
     for (uint32_t j = 0; j < rows; ++j, data += row, at += layout.pitch) __builtin_memcpy(write ? at : data, write ? data : at, row);

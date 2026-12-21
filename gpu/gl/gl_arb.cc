@@ -3,6 +3,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "gl/gl_int.h"
+#include <GL/krnl_fp.h>
 #include "core/mem.h"
 
 using namespace glint;
@@ -361,4 +362,52 @@ int glint::arb_state(GLenum pname, GLfloat* p) {
 const char* glint::arb_error_string() {
     const ArbState* st = A();
     return st ? st->err.data() : nullptr;
+}
+
+
+extern "C" int krnlFPBind(const char* source, unsigned bytes, const float (*env)[4], unsigned count) {
+    auto& g = ctx();
+    if (!hw_fixed(g) || !(g.pipe_caps.fixed_flags & abi::kPipeFixedFragment) ||
+        bytes > 16384 || count > 6 || (count && !env) || (!source != !bytes) || (!bytes && count)) return 0;
+    gpu::Vec<uint8_t> wire;
+    float constants[6][4]{};
+    uint32_t slots = 0;
+    if (bytes) {
+        arb::Limits lim;
+        lim.instructions = lim.alu = lim.tex = 64;
+        lim.temps = 12;
+        lim.params = lim.param_slots = lim.env = 6;
+        lim.tex_units = lim.tex_coords = 4;
+        arb::Program fp;
+        if (!arb::compile(gpu::shader::Stage::kFragment, source, bytes, lim, fp) ||
+            fp.fog != arb::Fog::kNone || fp.params.size() > 6 ||
+            !gpu::shader::serialize(fp.m, wire) || wire.size() > 16384) return 0;
+        for (const auto& p : fp.params) {
+            const float* v = p.v;
+            if (p.kind == arb::ParamKind::kEnv && p.index < count) v = env[p.index];
+            else if (p.kind != arb::ParamKind::kConst) return 0;
+            __builtin_memcpy(constants[slots++], v, 16);
+        }
+    }
+    flush_tris();
+    if (g.last_error != GL_NO_ERROR) return 0;
+    const uint32_t n = wire.size(), words = 3 + slots * 4 + (n + 3) / 4;
+    if (words * 4 > kGlCsBytes) return 0;
+    cs_reserve(words * 4);
+    cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPipeFixedFragment, words));
+    cs_push(n);
+    cs_push(slots);
+    for (uint32_t i = 0; i < slots; ++i)
+        for (float v : constants[i]) {
+            uint32_t bits;
+            __builtin_memcpy(&bits, &v, 4);
+            cs_push(bits);
+        }
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint8_t b[4]{};
+        __builtin_memcpy(b, wire.data() + i, n - i < 4 ? n - i : 4);
+        cs_push(abi::rd_le32(b));
+    }
+    flush_cs(true);
+    return g.last_error == GL_NO_ERROR;
 }

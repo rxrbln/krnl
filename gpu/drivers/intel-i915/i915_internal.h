@@ -21,6 +21,15 @@
 
 namespace fb::i915 {
 
+// A Pineview heap above stolen memory leaves the ring, HWS and guard
+// between scanout and BOs. An operation must fit wholly in either region.
+inline uint64_t vram_end(const FbDev& fb, uint64_t offset) {
+    if (offset >= fb.vram_heap_start) return fb.vram_bytes;
+    if (offset < fb.fb_bytes) return fb.fb_bytes;
+    return fb.vram_low_end;
+}
+
+
 
 using namespace i915;
 using namespace intel_disp;
@@ -237,6 +246,8 @@ struct I915Dev {
     uint32_t     cursor_hot_x = 0, cursor_hot_y = 0;
     bool         cursor_ready = false;
     bool         cursor_visible = false;
+    Pipe         display_pipe = Pipe::kA;
+    Pipe         display_plane = Pipe::kA;
     bool         lvds_active = false;
     bool         sdvob_active = false;
     bool         sdvoc_active = false;
@@ -371,12 +382,14 @@ bool i915_ring_wait_space(I915Dev* d, uint32_t need_dwords);
 void i915_ring_commit(I915Dev* d);
 void i915_wait_idle(FbDev* self);
 bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
+bool i915_adopt_pineview_lvds(I915Dev* d);
 bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
 uint32_t i915_cursor_hw_base(const I915Dev* d);
 bool i915_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool i915_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
 bool i915_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+bool pineview_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes);
 bool i915_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
                      uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 bool i915_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
@@ -451,6 +464,9 @@ bool i915_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r
 bool i915_targets(const I915Dev* d, const pipe::Surface& color, const pipe::Surface& zs, pipe::Rect& size, Commands& c);
 void i915_pipe_state(I915Dev* d, const Commands& c);
 bool i915_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c);
+bool pineview_fragment_test(I915Dev* d, uint32_t test);
+bool i915_draw_fragment(FbDev* self, const pipe::State& st, const tnl::Batch& b, const gpu::shader::Module& m,
+                        const float (*constants)[4], uint32_t count);
 bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b);
 uint64_t i915_pipe_tex_size(FbDev* self, const pipe::Texture& t);
 bool i915_tex_rows(I915Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

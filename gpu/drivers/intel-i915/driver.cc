@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "i915_internal.h"
+#include "fragment.h"
+#include "common/klog.h"
 #include "drivers/common/legacy_3d.h"
+#include "core/mem.h"
 
 namespace fb::i915 {
 
@@ -62,8 +65,57 @@ uint32_t i915_gtt_count_valid_pages(const I915Dev* d, uint32_t max_pages) {
     return intel_disp::count_valid_gtt_pages(d->gtt_va, d->gtt_max_entries, max_pages);
 }
 
+// Pineview has a separate GTT BAR and no software PGETBL_CTL enable bit.
+// Accept only the linear prefix of firmware mappings. A valid PTE may still
+// point to a shared scratch page, so leave the last page out at a break.
+static uint32_t pineview_pages(I915Dev* d, const abi::PciDevInfo& pci, size_t aperture) {
+    if (!abi::pci_bar_is_mem(pci, 3)) return 0;
+    d->gtt_va = abi::pci_bar_va(pci, 3);
+    if (!d->gtt_va || (d->gtt_va & 3u)) return 0;
+    const auto& bar = pci.bar[3];
+    const uint64_t bytes = bar.map_size < bar.size ? bar.map_size : bar.size;
+    const uint32_t limit = static_cast<uint32_t>(aperture / 4096u);
+    d->gtt_max_entries = bytes / 4 < limit ? static_cast<uint32_t>(bytes / 4) : limit;
+    uint64_t next = 0;
+    uint32_t i = 0;
+    for (; i < d->gtt_max_entries; ++i) {
+        const uint32_t pte = mmio_r32(d->gtt_va, i * 4u);
+        const uint64_t phys = (pte & 0xfffff000u) | (static_cast<uint64_t>(pte & 0xf0u) << 28);
+        if (!(pte & kGttPteValid) || pte == ~0u || !phys || (i && phys != next)) break;
+        next = phys + 4096u;
+    }
+    return i ? i - 1u : 0u;
+}
+
+static void pineview_stop(I915Dev* d) {
+    w32(d->mmio, kRegMiMode, kMiModeMaskStopRing | kMiModeStopRing);
+    for (unsigned i = 0; i < 100000u; ++i)
+        if (r32(d->mmio, kRegMiMode) & kMiModeIdle) break;
+    w32(d->mmio, kRegPrb0Ctl, 0u);
+    (void)r32(d->mmio, kRegPrb0Ctl);
+    d->ring_ready = false;
+    d->base.hw_3d_accel = false;
+    d->base.draw_tris = nullptr;
+    d->base.pipe_caps = nullptr;
+    d->base.pipe_fmt_caps = nullptr;
+    d->base.pipe_clear = nullptr;
+    d->base.pipe_blit = nullptr;
+    d->base.pipe_tex_size = nullptr;
+    d->base.pipe_tex_read = nullptr;
+    d->base.pipe_tex_write = nullptr;
+    d->base.hw_2d_accel = false;
+    d->base.hw_fill_rect = nullptr;
+    d->base.hw_blit_2d = nullptr;
+    d->base.hw_copy_area = nullptr;
+    d->base.hw_wait_idle = nullptr;
+}
+
 // --- Primary Ring Buffer (PRB0) Management ---
 void i915_ring_reset(I915Dev* d) {
+    if (d->gen == I915Gen::kPnv && d->lvds_active) {
+        pineview_stop(d);
+        return;
+    }
     if (!d->dma_va || !d->ring_va) return;
     const uintptr_t mmio = d->mmio;
     ++d->ring_reset_count;
@@ -109,9 +161,12 @@ void i915_place_status_page(I915Dev* d, uintptr_t aperture_va, uint32_t gtt_off)
 }
 
 bool i915_ring_init(I915Dev* d) {
-    if (!d->dma_va || !d->dma_pa || !d->ring_va || !d->hws_va) return false;
-    auto* z = reinterpret_cast<uint8_t*>(d->dma_va);
-    for (uint32_t i = 0; i < kDmaTotalBytes; ++i) z[i] = 0u;
+    if (!d->ring_va || !d->hws_va) return false;
+    if (d->gen != I915Gen::kPnv || !d->lvds_active) {
+        if (!d->dma_va || !d->dma_pa) return false;
+        auto* z = reinterpret_cast<uint8_t*>(d->dma_va);
+        for (uint32_t i = 0; i < kDmaTotalBytes; ++i) z[i] = 0u;
+    }
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = 0u;
     auto* hws = reinterpret_cast<volatile uint32_t*>(d->hws_va);
@@ -151,16 +206,24 @@ bool i915_ring_wait_space(I915Dev* d, uint32_t need_dwords) {
     if (need_bytes >= kRingBytes) return false;
 
     const uintptr_t mmio = d->mmio;
+    const bool panel = d->gen == I915Gen::kPnv && d->lvds_active && d->ring;
+    uint32_t previous = ~0u;
     for (uint32_t spin = 0; spin < 400000u; ++spin) {
         const uint32_t head = r32(mmio, kRegPrb0Head) & kRingMask;
+        // Sleep only on stalled work. A 10 ms tick dwarfs a normal draw.
+        if (panel && !(spin % 32768u)) {
+            if (previous == head) usr::sleep_ms(*d->ring, 10);
+            previous = head;
+        }
         const uint32_t free_bytes = (head > d->ring_tail)
             ? (head - d->ring_tail)
             : (kRingBytes - d->ring_tail + head);
         if (free_bytes >= need_bytes) return true;
     }
+    if (panel) usr::KlogLine(*d->ring).s("[i915] ring space timeout, tail ").u(d->ring_tail).s(" head ").u(r32(mmio, kRegPrb0Head));
     // Ring stalled: soft-reset to recover cleanly instead of wedging.
     i915_ring_reset(d);
-    return true;
+    return d->ring_ready;
 }
 
 void i915_ring_commit(I915Dev* d) {
@@ -221,6 +284,16 @@ void i915_wait_idle(FbDev* self) {
         }
     }
 
+    // Pineview polls without a user interrupt. A full frame can outlast
+    // the spin budget, especially when moving from 1 GHz to 1.67 GHz.
+    if (d->gen == I915Gen::kPnv && d->lvds_active && d->ring && !d->irq_claimed) {
+        for (unsigned retry = 0; retry < 50; ++retry) {
+            usr::sleep_ms(*d->ring, 10);
+            i915_mb();
+            if (static_cast<int32_t>(abi::le32_to_cpu(hws[kHwsFenceIdx]) - seq) >= 0) return;
+        }
+    }
+
     // Fallback poll before soft reset
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
         i915_mb();
@@ -228,28 +301,205 @@ void i915_wait_idle(FbDev* self) {
         if (static_cast<int32_t>(hws_seq - seq) >= 0) return;
     }
 
+    if (d->gen == I915Gen::kPnv && d->ring)
+        usr::KlogLine(*d->ring).s("[i915] fence timeout, tail ").u(d->ring_tail).s(" head ").u(r32(mmio, kRegPrb0Head)).s(" sequence ").u(seq);
     i915_ring_reset(d);
+}
+
+// XY BLT pitches are signed 16-bit byte counts. Keep both endpoints
+// representable and prevent a wrapped coordinate from reaching the ring.
+static bool pineview_rect(size_t bytes, uint32_t off, uint32_t pitch, uint32_t x,
+                          uint32_t y, uint32_t w, uint32_t h) {
+    return !(off & 3u) && pitch && pitch < 8192u && x < pitch && w <= pitch - x &&
+           y < 32768u && h <= 32767u - y && uint64_t{off} + (y + h) * pitch * 4u <= bytes;
+}
+
+static bool pineview_fill(FbDev* fb, uint32_t dst, uint32_t pitch, uint32_t x, uint32_t y,
+                          uint32_t w, uint32_t h, uint32_t color) {
+    return pineview_rect(vram_end(*fb, dst), dst, pitch, x, y, w, h) &&
+           i915_hw_fill_rect(fb, dst, pitch, x, y, w, h, color);
+}
+
+static bool pineview_copy(FbDev* fb, uint32_t dst, uint32_t src, uint32_t pitch, uint32_t dx,
+                          uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    return pineview_rect(vram_end(*fb, dst), dst, pitch, dx, dy, w, h) &&
+           pineview_rect(vram_end(*fb, src), src, pitch, sx, sy, w, h) &&
+           i915_hw_blit_2d(fb, dst, src, pitch, dx, dy, sx, sy, w, h);
+}
+
+// Exercise the same fixed-function commands as gpu-srv, in the page reserved
+// for the BLT probe. Four 1 KiB regions hold colour, depth, texture and a guard.
+static bool pineview_test_3d(I915Dev* d, uint32_t test) {
+    auto& fb = d->base;
+    struct Probe {
+        pipe::State st;
+        pipe::Fixed ff;
+    };
+    auto* p = gpu::make<Probe>();
+    if (!p) return false;
+    auto& st = p->st;
+    st.ff = &p->ff;
+    st.ncolor = 1;
+    auto& color = st.color[0];
+    color.mem = {test, 1024};
+    color.width = color.height = color.tex_width = color.tex_height = 16;
+    color.pitch = 64;
+    color.fmt = PipeFmt::kB8G8R8A8Unorm;
+    st.zs = color;
+    st.zs.mem.vram += 1024;
+    st.zs.fmt = PipeFmt::kZ24UnormS8Uint;
+    st.ds.depth_test = st.ds.depth_write = true;
+    pipe::Clear clear;
+    clear.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+    clear.color[2] = clear.color[3] = 1.0f;
+
+    auto* pixels = fb.pixels + test / 4u;
+    for (unsigned i = 0; i < 1024; ++i) pixels[i] = i >= 512 && i < 768 ? 0xff00ff00u : 0x12345678u;
+    i915_mb();
+    auto& unit = p->ff.unit[0];
+    unit.flags = abi::kPipeEnvEnable;
+    unit.env.operand_a[0] = static_cast<uint32_t>(PipeEnvOperand::kAlpha);
+    auto& tex = st.tex[1][0].tex;
+    tex.mem = {test + 2048u, 1024};
+    tex.width = tex.height = 16;
+    tex.fmt = color.fmt;
+    tex.driver_layout = true;
+    struct Point {
+        tnl::Vertex v;
+        float uv[4] = {0.5f, 0.5f, 0.0f, 1.0f};
+    };
+    Point tri[] = {{{0, 0, 0, 1, 0xffff0000u, 0}},
+                   {{16, 0, 0, 1, 0xffff0000u, 0}},
+                   {{0, 16, 0, 1, 0xffff0000u, 0}}};
+    const tnl::Batch batch{reinterpret_cast<const float*>(tri), sizeof(Point) / sizeof(float), 3, 1};
+    // Green from the sampler, then a farther red triangle that must fail depth.
+    bool ok = i915_pipe_clear(&fb, st, clear) && i915_draw_tris(&fb, st, batch);
+    unit.flags = 0;
+    for (auto& point : tri) point.v.z = 0.5f;
+    ok = ok && i915_draw_tris(&fb, st, batch);
+    i915_wait_idle(&fb);
+    gpu::destroy(p);
+    i915_invalidate_cache(d);
+    if (!ok || !d->ring_ready) return false;
+    for (unsigned i = 0; i < 256; ++i) {
+        if (pixels[512 + i] != 0xff00ff00u || pixels[768 + i] != 0x12345678u) {
+            pineview_stop(d);
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < 256; ++i) {
+        const unsigned sum = i / 16 + i % 16;
+        if (sum != 15 && pixels[i] != (sum < 15 ? 0xff00ff00u : 0xff0000ffu)) return false;
+        if (sum != 15 && pixels[256 + i] != (sum < 15 ? 0u : 0x00ffffffu)) return false;
+    }
+    return true;
+}
+
+static void pineview_accel(I915Dev* d, bool fp = false) {
+    auto& fb = d->base;
+    const uint32_t end = d->gtt_valid_pages * 4096u;
+    constexpr uint32_t reserve = kRingBytes + kHwsBytes + 4096u;
+    if (end < reserve || end - reserve < fb.fb_bytes || (r32(d->mmio, kRegPrb0Ctl) & kPrb0CtlValid)) return;
+
+    // No system DMA, IRQ or cursor setup. Keep the ring and HWS in
+    // separate verified pages beyond both the scanout and our test page.
+    const uintptr_t va = reinterpret_cast<uintptr_t>(fb.pixels);
+    d->ring_gtt_off = end - kRingBytes;
+    d->ring_va = va + d->ring_gtt_off;
+    i915_place_status_page(d, va, d->ring_gtt_off - kHwsBytes);
+    const uint32_t test = end - reserve;
+    auto* pixels = fb.pixels + test / 4u;
+    // Check that all reserved pages actually retain distinct writes through
+    // GMADR before asking the command streamer to fetch from them.
+    for (uint32_t i = 0; i < reserve / 4096u; ++i) pixels[i * 1024u] = 0x12345678u + i;
+    i915_mb();
+    for (uint32_t i = 0; i < reserve / 4096u; ++i)
+        if (pixels[i * 1024u] != 0x12345678u + i) return;
+    pixels[0] = 0u;
+    pixels[16] = 0u;
+    pixels[1] = 0x12345678u;
+    pixels[17] = 0x12345678u;
+    i915_mb();
+    fb.vram_bytes = test + 4096u;
+    constexpr uint32_t color = 0xff936ac5u;
+    if (i915_ring_init(d) && pineview_fill(&fb, test, 16, 0, 0, 1, 1, color) &&
+        pineview_copy(&fb, test, test, 16, 0, 1, 0, 0, 1, 1)) {
+        i915_wait_idle(&fb);
+        if (d->ring_ready && pixels[0] == color && pixels[16] == color &&
+            pixels[1] == 0x12345678u && pixels[17] == 0x12345678u) {
+            const bool fixed = pineview_test_3d(d, test);
+            const bool programmable = fp && fixed && d->ring_ready && pineview_fragment_test(d, test);
+            if (fp && d->ring) usr::KlogLine(*d->ring).s("[i915] pnv_fp ").s(programmable ? "verified" : "failed");
+            if (!d->ring_ready) {
+                fb.vram_bytes = fb.fb_bytes;
+                return;
+            }
+            fb.vram_bytes = test;
+            if (fixed) {
+                i915_init_pipe(fb);
+                if (programmable) {
+                    fb.pipe_caps = [](FbDev* dev, abi::PipeCaps& caps) {
+                        i915_pipe_caps(dev, caps);
+                        caps.fixed_flags |= abi::kPipeFixedFragment;
+                    };
+                    fb.fixed_fragment_ok = [](const gpu::shader::Module& m, const float (*env)[4], uint32_t n) {
+                        Commands c;
+                        uint32_t units = 0;
+                        for (const auto& s : m.samplers) {
+                            if (s.unit >= kUnits || s.target != gpu::shader::TexTarget::k2D ||
+                                s.ret != gpu::shader::TexRet::kFloat) return false;
+                            units |= 1u << s.unit;
+                        }
+                        return lower_fragment(c, units, m, env, n);
+                    };
+                }
+                fb.hw_set_scanout = i915_hw_set_scanout;
+                fb.hw_3d_accel = true;
+            }
+            fb.hw_fill_rect = pineview_fill;
+            fb.hw_blit_2d = pineview_copy;
+            fb.hw_copy_area = pineview_copy_area;
+            fb.hw_wait_idle = i915_wait_idle;
+            fb.hw_2d_accel = true;
+            return;
+        }
+    }
+    if (d->ring_ready) pineview_stop(d);
+    fb.vram_bytes = fb.fb_bytes;
 }
 
 // --- KMS Display Modesetting, Page Flip & VBLANK ---
 bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<I915Dev*>(self);
+    if (d->gen == I915Gen::kPnv &&
+        ((vram_off & 63u) || (vram_off && vram_off < self->fb_bytes && self->vram_low_end) ||
+         uint64_t{vram_off} + self->fb_bytes > vram_end(*self, vram_off))) return false;
+    // The plane register is independent of the render ring. A queued
+    // flush alone cannot guarantee the pixels are ready at the next latch.
+    if (d->gen == I915Gen::kPnv && d->lvds_active && d->last_engine) {
+        i915_wait_idle(self);
+        if (!d->ring_ready && vram_off) return false;
+    }
     if (d->ring_ready && d->last_engine != 0u && i915_ring_wait_space(d, 4u)) {
         i915_ring_emit(d, kMiFlush);
         i915_ring_commit(d);
         d->last_engine = 0u;
     }
-    d->scanout_vram_off = intel_disp::set_plane_scanout(d->mmio, Pipe::kA, vram_off, vsync, is_g33_or_pnv(d->gen));
+    d->scanout_vram_off = intel_disp::set_plane_scanout(d->mmio, d->display_plane, vram_off, false,
+                                                        d->gen == I915Gen::kG33);
+    if (vsync) intel_disp::wait_vblank(d->mmio, d->display_pipe);
     return true;
 }
 
 } // namespace fb::i915
 
+#include "pineview_gtt.h"
+
 namespace fb {
 using namespace i915;
 
 FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    // BAR0 = MMADR (MMIO, plus the GTT on G33/Pineview), BAR2 = GMADR graphics aperture.
+    // BAR0 = MMADR (MMIO, plus the GTT on G33), BAR2 = GMADR graphics aperture.
     if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 2) == 0) return nullptr;
 
     I915Dev& d = g_i915;
@@ -267,9 +517,12 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     constexpr size_t kCursorReserveBytes = 16384u;
     constexpr size_t kTailReserveBytes = kHwsBytes + kRingBytes + kCursorReserveBytes;
 
+    d.lvds_active = (r32(d.mmio, kRegLvds) & kLvdsPortEn) != 0u;
+    const bool pineview_panel = d.gen == I915Gen::kPnv && d.lvds_active;
+
     // Verify GTT enable status via PGETBL_CTL and clamp usable VRAM if readable GTT has <32 MiB valid.
     d.gtt_enabled = (r32(d.mmio, kRegPgetblCtl) & kPgetblEnabled) != 0u;
-    if (is_g33_or_pnv(d.gen)) {
+    if (!pineview_panel && is_g33_or_pnv(d.gen)) {
         const uintptr_t mapped_bar0 = static_cast<uintptr_t>(pinfo.bar[0].map_size);
         if (mapped_bar0 > kGttMmioOffG33) {
             d.gtt_va = d.mmio + kGttMmioOffG33;
@@ -290,13 +543,34 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    // Record BIOS-active LVDS / SDVO / HDMI outputs.
-    d.lvds_active  = (r32(d.mmio, kRegLvds) & kLvdsPortEn) != 0u;
+    // Record BIOS-active SDVO / HDMI outputs.
     d.sdvob_active = (r32(d.mmio, kRegSdvob) & (kSdvoEnable | kSdvoDetected)) != 0u;
     d.sdvoc_active = (r32(d.mmio, kRegSdvoc) & (kSdvoEnable | kSdvoDetected)) != 0u;
 
     d.base.name        = name;
     d.base.hw_present  = true;
+    if (pineview_panel) {
+        d.gtt_valid_pages = pineview_pages(&d, pinfo, total_vram_bytes);
+        d.gtt_enabled = d.gtt_valid_pages != 0;
+        d.base.pixels = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 2));
+        d.base.vram_bytes = total_vram_bytes - kTailReserveBytes;
+        if (!i915_adopt_pineview_lvds(&d)) return nullptr;
+        d.base.vram_bytes = d.base.fb_bytes;
+        bool fp = false;
+#if defined(__x86_64__)
+        fp = pineview_requested(ring, "pnv_fp");
+#endif
+        pineview_accel(&d, fp);
+#if defined(__x86_64__)
+        if (pineview_requested(ring, "pnv_gtt")) {
+            const char* result = pnv::expand(d, pinfo);
+            const size_t start = d.base.vram_heap_start ? d.base.vram_heap_start : d.base.fb_bytes;
+            usr::KlogLine(ring).s("[i915] pnv_gtt ").s(result).s(" heap KiB ").u((d.base.vram_bytes - start + (d.base.vram_low_end ? d.base.vram_low_end - d.base.fb_bytes : 0)) / 1024u);
+        }
+#endif
+        usr::KlogLine(ring).s("[i915] verified GTT pages ").u(d.gtt_valid_pages).s(" BAR3 bytes ").u(pinfo.bar[3].map_size).s(" 2D ").u(d.base.hw_2d_accel).s(" 3D fixed ").u(d.base.hw_3d_accel);
+        return &d.base;
+    }
     d.base.hw_2d_accel = true;
     d.base.hw_3d_accel = true;
     d.base.hw_warp1    = true;

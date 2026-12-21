@@ -58,6 +58,7 @@ inline constexpr uint32_t kDevMapPciIntx     = 12; // aux[0]=bdf: MSI/MSI-X off,
 inline constexpr uint32_t kDevMapPciRoutes   = 15; // addr/len=PciIrqRoute[]: all INTx routes, in place of earlier ones (kCapSuper)
 // aux[0]=bdf, from its driver: the device does no DMA now, which frees the memory kept from an earlier driver. For devices that
 // ignore the bus master bit, aux[1]=1: if the caller ends before it calls again with 0, its DMA memory is kept until the next call.
+// aux[1]=2: like 1 but fail with kErrBusy rather than releasing any existing retention.
 inline constexpr uint32_t kDevMapPciDmaKeep  = 16;
 // aux[0]=bdf, from its driver: lets the device do DMA. Only after a reset of the device, which an earlier driver or the firmware
 // may have left running with memory that is in use for something else now. Displays may do DMA from the start.

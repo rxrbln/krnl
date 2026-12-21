@@ -7,32 +7,44 @@
 namespace fb::i915 {
 
 
-bool i915_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
-                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+static bool copy32(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h) {
     auto* d = reinterpret_cast<I915Dev*>(self);
-    if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
-    const uint32_t pitch_bytes = pitch_px * 4u;
-    if (pitch_bytes > 0xFFFFu) return false;
-    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(dy + h) * pitch_bytes > d->base.vram_bytes) {
-        return false;
-    }
-    if (static_cast<uint64_t>(src_vram_off) + static_cast<uint64_t>(sy + h) * pitch_bytes > d->base.vram_bytes) {
-        return false;
-    }
-
+    if (!d->ring_ready || !w || !h) return false;
+    const auto valid = [&](const Area& a) {
+        return a.off <= 0xffffffffu && !(a.off & 3u) && !(a.pitch & 3u) && a.pitch < 32768u &&
+               a.x < a.pitch / 4u && w <= a.pitch / 4u - a.x && a.y < 32768u && h <= 32767u - a.y &&
+               a.off + uint64_t{a.y + h} * a.pitch <= vram_end(*self, a.off);
+    };
+    if (!valid(dst) || !valid(src)) return false;
+    const uint32_t dx = dst.x, dy = dst.y, sx = src.x, sy = src.y;
     if (!i915_ring_wait_space(d, 10u)) return false;
     if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
     i915_ring_emit(d, kXySrcCopyBlt | kBltWriteRgb | kBltWriteAlpha | 6u);
-    i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (pitch_bytes & 0xFFFFu));
+    i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (dst.pitch));
     i915_ring_emit(d, (dy << 16) | (dx & 0xFFFFu));
     i915_ring_emit(d, ((dy + h) << 16) | ((dx + w) & 0xFFFFu));
-    i915_ring_emit(d, dst_vram_off);
+    i915_ring_emit(d, static_cast<uint32_t>(dst.off));
     i915_ring_emit(d, (sy << 16) | (sx & 0xFFFFu));
-    i915_ring_emit(d, pitch_bytes & 0xFFFFu);
-    i915_ring_emit(d, src_vram_off);
+    i915_ring_emit(d, src.pitch);
+    i915_ring_emit(d, static_cast<uint32_t>(src.off));
     i915_ring_commit(d);
     d->last_engine = 1u;
     return true;
+}
+
+bool pineview_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
+    // Different strides are safe for disjoint allocations. Leave aliasing to the CPU.
+    if (bytes != 4u || dst.off > 0xffffffffu || src.off > 0xffffffffu ||
+        dst.y > 32767u || src.y > 32767u || h > 32767u) return false;
+    if (dst.off < src.off + uint64_t{src.y + h} * src.pitch &&
+        src.off < dst.off + uint64_t{dst.y + h} * dst.pitch) return false;
+    return copy32(self, dst, src, w, h);
+}
+
+bool i915_hw_blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px,
+                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    if (pitch_px >= 8192u) return false;
+    return copy32(self, {dst, pitch_px * 4u, dx, dy}, {src, pitch_px * 4u, sx, sy}, w, h);
 }
 
 bool i915_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,

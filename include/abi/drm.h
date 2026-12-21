@@ -382,6 +382,7 @@ enum class GpuCmdOp : uint16_t {
                                   //  without it or beyond n they get number 0
     kPipeSetTessellation = 0x022E, // [hdr, patch vertices (1..max_patch_vertices), default outer levels (4), inner (2)
                                   //  (f32)]: kPipeFeat2Tessellation
+    kPipeFixedFragment = 0x022F, // [hdr, IR bytes, vec4 count, constants, padded serialized IR]. Zero sizes unbind.
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
     // kPipeSetSampler addresses the compute shader. Commands run in order: the writes of a dispatch, and of the
     // shaders of a draw, are visible to every later command.
@@ -622,6 +623,7 @@ constexpr uint32_t kPipeFixedLogicOp     = 1u << 2;
 constexpr uint32_t kPipeFixedPolyStipple = 1u << 3; // any pattern
 constexpr uint32_t kPipeFixedColorMask   = 1u << 4;
 constexpr uint32_t kPipeFixedTwoStencil  = 1u << 5; // stencil state for back faces of its own
+constexpr uint32_t kPipeFixedFragment    = 1u << 7; // bounded fragment IR on the fixed T&L path
 constexpr uint32_t kPipeFixedRect        = 1u << 6; // PipeTexTarget::kRect without kPipeFeatNpot
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).

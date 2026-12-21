@@ -38,6 +38,7 @@ bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t bpp) {
     if (!g_vram_heap_end || !w || !h) return true;
     const uint64_t pitch = ((uint64_t{w} + 63u) & ~uint64_t{63}) * (bpp / 8u);
     const uint64_t need = (pitch * h + 4095u) & ~uint64_t{4095};
+    if (dev->vram_low_end && need > dev->vram_low_end) return false;
     if (need <= g_vram_heap_base) return true;
     if (g_retiring.size()) vram_reap(dev, true);
     for (const GemBo& bo : g_gem_bos) {
@@ -69,6 +70,13 @@ bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
         g_vram_heap_base = base;
         g_vram_heap_end = base;
         if (total > base && !g_vram_heap.init(base, total - base)) return false;
+        // A driver may reserve a hole for its ring between two usable ranges.
+        // Keep the lower, firmware-backed range first in the sorted free list.
+        const uint64_t low = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
+        if (dev->vram_low_end > low && dev->vram_low_end < base && !(dev->vram_low_end & 4095u)) {
+            g_vram_heap.release(low, dev->vram_low_end - low);
+            g_vram_heap_base = low;
+        }
         g_vram_heap_end = total > base ? total : base;
     } else if (const uint64_t more = total > g_vram_heap_end ? (total - g_vram_heap_end) & ~uint64_t{255} : 0) {
         g_vram_heap.release(g_vram_heap_end, more);

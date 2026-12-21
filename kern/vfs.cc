@@ -922,7 +922,8 @@ int32_t set_dma_keep(const Task& t, const abi::Sqe& sqe) {
     for (PciDevice& d : g_pci_devs) {
         if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
         if (t.pid == 0 || (t.pid != d.owner_pid && t.pid != d.dma_pid)) return abi::kErrPerm;
-        if (sqe.aux[1] > 1) return abi::kErrInval;
+        if (sqe.aux[1] > 2) return abi::kErrInval;
+        if (sqe.aux[1] == 2 && d.dma_keep) return abi::kErrBusy;
         dma_forget(d);
         if (sqe.aux[1] == 0) return abi::kErrOk;
         size_t i = 0;

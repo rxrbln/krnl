@@ -3,9 +3,121 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "i915_internal.h"
+#include "common/klog.h"
 
 namespace fb::i915 {
 
+// Gen3 has a single fitter on Pipe B. The active fields of HTOTAL and
+// VTOTAL describe the panel, whereas PIPEBSRC can still be VGA text size.
+static void pineview_native_panel(I915Dev* d, Pipe plane, ActivePipeInfo& src) {
+    const uintptr_t mmio = d->mmio;
+    const uint32_t fit = disp_r32(mmio, kRegPfitCtrl);
+    const uint32_t ht = disp_r32(mmio, kRegHTotalB);
+    const uint32_t vt = disp_r32(mmio, kRegVTotalB);
+    const uint32_t w = (ht & 0xffffu) + 1u, h = (vt & 0xffffu) + 1u;
+    const uint32_t conf = disp_r32(mmio, kRegPipeBConf);
+    if (!(fit & kPfitEnable) || !(conf & kPipeConfEnable) ||
+        !(disp_r32(mmio, kRegDpllB) & kDpllVcoEnable) ||
+        w < src.width || h < src.height || (w == src.width && h == src.height) ||
+        w > 2048u || h > 2048u || (ht >> 16) < w || (vt >> 16) < h ||
+        (ht >> 16) > 4095u || (vt >> 16) > 4095u ||
+        ((w + 15u) & ~15u) * 4u * h > d->base.vram_bytes) return;
+
+    const Pipe other = plane == Pipe::kA ? Pipe::kB : Pipe::kA;
+    const uint32_t routed = kDspPlaneEnable | kDspPlanePipeBSel;
+    if ((disp_r32(mmio, dsp_cntr_reg(other)) & routed) == routed) return;
+
+    // Latch the plane disable before stopping the pipe. The caller sets
+    // up the selected plane again even if we keep the scaled source.
+    const uint32_t ctrl = disp_r32(mmio, dsp_cntr_reg(plane));
+    if (ctrl & kDspPlaneEnable) {
+        disp_w32(mmio, dsp_cntr_reg(plane), ctrl & ~kDspPlaneEnable);
+        disp_w32(mmio, dsp_addr_reg(plane), disp_r32(mmio, dsp_addr_reg(plane)));
+    }
+    wait_vblank(mmio, Pipe::kB);
+    disp_w32(mmio, kRegPipeBConf, conf & ~kPipeConfEnable);
+    // PIPECONF state is Gen4+. On Gen3 wait for the scanline to stop.
+    constexpr uintptr_t kPipeBDsl = 0x71000;
+    uint32_t line = disp_r32(mmio, kPipeBDsl);
+    for (unsigned i = 0; i < 50; ++i) {
+        if (d->ring) usr::sleep_ms(*d->ring, 1u);
+        const uint32_t next = disp_r32(mmio, kPipeBDsl);
+        if (line == next && !(disp_r32(mmio, kRegPipeBConf) & kPipeConfEnable)) {
+            const uint32_t old = disp_r32(mmio, kRegPipeBSrc);
+            const uint32_t native = ((w - 1u) << 16) | (h - 1u);
+            disp_w32(mmio, kRegPfitCtrl, fit & ~kPfitEnable);
+            disp_w32(mmio, kRegPipeBSrc, native);
+            if (disp_r32(mmio, kRegPipeBSrc) == native &&
+                !(disp_r32(mmio, kRegPfitCtrl) & kPfitEnable)) {
+                src.width = w;
+                src.height = h;
+            } else {
+                disp_w32(mmio, kRegPipeBSrc, old);
+                disp_w32(mmio, kRegPfitCtrl, fit);
+            }
+            break;
+        }
+        line = next;
+    }
+    disp_w32(mmio, kRegPipeBConf, conf);
+    (void)disp_r32(mmio, kRegPipeBConf);
+}
+
+// Keep the firmware panel clock, timings and power sequencing.
+bool i915_adopt_pineview_lvds(I915Dev* d) {
+    const uintptr_t mmio = d->mmio;
+    const uint32_t lvds = disp_r32(mmio, kRegLvds);
+    if (!(lvds & kLvdsPortEn)) return false;
+    const Pipe pipe = (lvds & kLvdsPipeBSel) ? Pipe::kB : Pipe::kA;
+    auto src = read_active_pipe(mmio, pipe);
+    if (d->ring) usr::KlogLine(*d->ring).s("pnv: LVDS ").x(lvds).s(" src ").x(disp_r32(mmio, pipe_src_reg(pipe)))
+        .s(" ht ").x(disp_r32(mmio, htotal_reg(pipe))).s(" vt ").x(disp_r32(mmio, vtotal_reg(pipe)))
+        .s(" fit ").x(disp_r32(mmio, kRegPfitCtrl)).s(" gtt ").x(disp_r32(mmio, kRegPgetblCtl));
+    if (!src.enabled || src.width < 320u || src.height < 200u ||
+        src.width > 2048u || src.height > 2048u) return false;
+    if (((src.width + 15u) & ~15u) * 4u * src.height > d->base.vram_bytes) return false;
+
+    // Gen3 planes can be routed independently. Prefer an existing plane
+    // feeding this pipe, otherwise take a disabled plane.
+    const uint32_t route = pipe == Pipe::kB ? kDspPlanePipeBSel : 0u;
+    const Pipe other = pipe == Pipe::kB ? Pipe::kA : Pipe::kB;
+    const uint32_t mask = kDspPlaneEnable | kDspPlanePipeBSel;
+    const uint32_t a = disp_r32(mmio, dsp_cntr_reg(pipe));
+    const uint32_t b = disp_r32(mmio, dsp_cntr_reg(other));
+    Pipe plane = pipe;
+    if ((a & mask) != (kDspPlaneEnable | route)) {
+        if ((b & mask) == (kDspPlaneEnable | route)) plane = other;
+        else if (a & kDspPlaneEnable) {
+            if (b & kDspPlaneEnable) return false;
+            plane = other;
+        }
+    }
+
+    disp_w32(mmio, kRegVgaCntrl, disp_r32(mmio, kRegVgaCntrl) | kVgaDispDisable);
+    if (pipe == Pipe::kB) pineview_native_panel(d, plane, src);
+    const uint32_t pitch = ((src.width + 15u) & ~15u) * 4u;
+    disp_w32(mmio, dsp_pos_reg(plane), 0u);
+    disp_w32(mmio, dsp_size_reg(plane), ((src.height - 1u) << 16) | (src.width - 1u));
+    disp_w32(mmio, dsp_stride_reg(plane), pitch);
+    disp_w32(mmio, dsp_cntr_reg(plane), kDspPlaneEnable | kDspPlaneBgrx888 | route);
+    // Pineview latches plane changes through DSPADDR, without a Gen4 DSPSURF.
+    d->scanout_vram_off = set_plane_scanout(mmio, plane, 0u, false, false);
+    d->display_pipe = pipe;
+    d->display_plane = plane;
+    d->base.width = src.width;
+    d->base.height = src.height;
+    d->base.pitch = pitch;
+    d->base.bpp = 32u;
+    d->base.fb_bytes = static_cast<size_t>(pitch) * src.height;
+    if (d->ring) {
+        usr::KlogLine(*d->ring).s("[i915] LVDS pipe ").s(pipe == Pipe::kB ? "B " : "A ")
+            .u(src.width).s("x").u(src.height).s(" pfit=").x(disp_r32(mmio, kRegPfitCtrl), 8)
+            .s(" htotal=").x(disp_r32(mmio, htotal_reg(pipe)), 8)
+            .s(" vtotal=").x(disp_r32(mmio, vtotal_reg(pipe)), 8);
+    }
+    d->base.hw_set_mode = nullptr;
+    return true;
+}
 
 bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     if (bpp != 32u) return false;
@@ -144,8 +256,8 @@ bool i915_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, 
     d->cursor_ready = true;
 
     if (d->cursor_visible) {
-        w32(d->mmio, kRegCurACntr, kCurModeArgb64x64);
-        w32(d->mmio, kRegCurABase, i915_cursor_hw_base(d));
+        w32(d->mmio, cur_cntr_reg(d->display_pipe), cursor_cntr_val(d->display_pipe, true));
+        w32(d->mmio, cur_base_reg(d->display_pipe), i915_cursor_hw_base(d));
     }
     return true;
 }
@@ -154,7 +266,7 @@ bool i915_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     auto* d = reinterpret_cast<I915Dev*>(self);
     if (!d->cursor_ready) return false;
     const uint32_t pos = intel_disp::encode_cursor_pos(x, y, d->cursor_hot_x, d->cursor_hot_y);
-    intel_disp::set_cursor_hw(d->mmio, Pipe::kA, visible, i915_cursor_hw_base(d), pos);
+    intel_disp::set_cursor_hw(d->mmio, d->display_pipe, visible, i915_cursor_hw_base(d), pos);
     d->cursor_visible = visible;
     return true;
 }

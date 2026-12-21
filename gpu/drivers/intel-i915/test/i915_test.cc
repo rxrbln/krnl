@@ -19,10 +19,18 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 }
 
 static emu::Card g_emu;
+enum class ProbeFault { None, Pixel, Guard, Fence };
+static ProbeFault fault = ProbeFault::None;
 
 namespace fb::i915 {
 uint32_t r32(uintptr_t, uintptr_t off) { return g_emu.read(static_cast<uint32_t>(off)); }
-void w32(uintptr_t, uintptr_t off, uint32_t v) { g_emu.write(static_cast<uint32_t>(off), v); }
+void w32(uintptr_t, uintptr_t off, uint32_t v) {
+    if (fault != ProbeFault::None && off == kRegPrb0Tail && g_i915.fence_seq == 2) {
+        if (fault == ProbeFault::Fence) return;
+        g_emu.vram[g_i915.hws_addr - 4096 + (fault == ProbeFault::Guard ? 3072 : 0)] ^= 1;
+    }
+    g_emu.write(static_cast<uint32_t>(off), v);
+}
 } // namespace fb::i915
 
 namespace {
@@ -42,7 +50,7 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
     card.execute(c.dw, at), card.execute(c.dw + at, c.n - at);
     emu::Color t[11] = {};
     t[fb::i915::kTDiffuse] = primary;
-    out = card.shader.run(t, card.constants, card.constants_set, [tex](uint32_t unit, uint32_t, bool) { return tex[unit]; });
+    out = card.shader.run(t, card.constants, card.constants_set, [tex](uint32_t unit, uint32_t, bool, const auto*) { return tex[unit]; });
     return ok && card.shader.declared_s == units;
 }
 
@@ -81,6 +89,272 @@ void open_gpu(Chip chip) {
         snprintf(s, sizeof(s), "%lu triangles, %lu commands, %lu ring writes, %lu fills, %lu copies", n(g_emu.triangles), n(g_emu.packets), n(g_emu.kicks), n(g_emu.fills), n(g_emu.blits));
         return std::string(s);
     };
+}
+
+void test_fragment_limits() {
+    namespace sh = gpu::shader;
+    using namespace fb::i915;
+    sh::arb::Program fp;
+    constexpr char code[] = "!!ARBfp1.0\nTEMP r; TEX r, fragment.texcoord[0], texture[0], 2D; "
+                            "MUL result.color, r, program.env[0]; END";
+    const float env[1][4] = {{1, 1, 1, 1}};
+    if (!sh::arb::compile(sh::Stage::kFragment, code, sizeof(code) - 1, {}, fp)) {
+        check(false, "parse probe program");
+        return;
+    }
+    auto& m = fp.m;
+    auto accepts = [&](uint32_t units, uint32_t count) {
+        Commands c;
+        return lower_fragment(c, units, m, env, count);
+    };
+    check(accepts(1, 1), "one sampler and constant");
+    check(!accepts(0, 1) && !accepts(1, 0) && !accepts(1, kConsts + 1), "unbound inputs and constants");
+    auto& i = m.code[0];
+    const auto saved = i;
+    i.unit = 32;
+    check(!accepts(1, 1), "invalid sampler index");
+    i = saved, i.dst.index = 12;
+    check(!accepts(1, 1), "invalid temporary");
+    i = saved, i.src[0] = sh::rsrc(0);
+    check(!accepts(1, 1), "unwritten texture coordinates");
+    i = saved, i.src[0].rel = 0;
+    check(!accepts(1, 1), "relative address");
+    i = saved, i.op = sh::Op::kTxb;
+    check(!accepts(1, 1), "unsupported instruction");
+    i = saved, m.code.back().dst.mask = 7;
+    check(!accepts(1, 1), "partial colour");
+}
+
+void test_pineview_accel() {
+    using namespace fb::i915;
+    abi::PciDevInfo pci{};
+    auto& d = g_i915;
+    d = I915Dev{};
+    uint32_t ptes[6] = {0x100001, 0x101001, 0x102001, 0x103001, 0x103001, 0x103001};
+    auto& bar = pci.bar[3];
+    bar.size = bar.map_size = sizeof(ptes);
+    bar.va = reinterpret_cast<uintptr_t>(ptes);
+    check(!pineview_pages(&d, pci, kVramBytes), "no BAR3 mapping");
+    bar.flags = abi::kPciBarMapped;
+    check(pineview_pages(&d, pci, kVramBytes) == 3, "exclude shared scratch");
+    bar.map_size = 8;
+    check(pineview_pages(&d, pci, kVramBytes) == 1, "short GTT mapping");
+    bar.map_size = bar.size;
+    check(pineview_pages(&d, pci, 8192) == 1, "short aperture");
+    for (uint32_t bad : {0u, 0x100001u, 0x102011u, ~0u}) {
+        ptes[2] = bad;
+        check(pineview_pages(&d, pci, kVramBytes) == 1, "stop at invalid or nonlinear PTE");
+    }
+
+    auto& fb = d.base;
+    auto reset = [&] {
+        g_emu = emu::Card{};
+        g_emu.vram.assign(kVramBytes, 0xab);
+        g_emu.status_in_gtt = true;
+        g_emu.i945 = true;
+        g_emu.error = [](const std::string& s) { check(false, "Pineview: %s", s.c_str()); };
+        d = I915Dev{};
+        d.gen = I915Gen::kPnv;
+        d.lvds_active = true;
+        d.gtt_valid_pages = 640;
+        fb.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data());
+        fb.fb_bytes = fb.vram_bytes = 4096u * 600u;
+    };
+    reset();
+    d.gtt_valid_pages = 609;
+    pineview_accel(&d);
+    check(!d.ring_ready && !fb.hw_2d_accel && !g_emu.kicks, "short backing");
+    d.gtt_valid_pages = 640;
+    g_emu.reg[kRegPrb0Ctl] = kPrb0CtlValid;
+    pineview_accel(&d);
+    check(!fb.hw_2d_accel && !g_emu.kicks && g_emu.reg[kRegPrb0Ctl], "preserve active ring");
+    for (ProbeFault f : {ProbeFault::Pixel, ProbeFault::Guard, ProbeFault::Fence}) {
+        fault = f;
+        reset();
+        pineview_accel(&d);
+        check(!fb.hw_3d_accel && !fb.draw_tris && !fb.pipe_caps, "reject failed 3D probe");
+        if (f == ProbeFault::Pixel) {
+            check(fb.hw_2d_accel && fb.hw_fill_rect && d.ring_ready, "retain 2D after pixel mismatch");
+        } else {
+            check(!fb.hw_2d_accel && !d.ring_ready && fb.vram_bytes == fb.fb_bytes, "unsafe ring disabled");
+        }
+    }
+    fault = ProbeFault::None;
+    reset();
+    pineview_accel(&d);
+    check(d.ring_ready && fb.hw_2d_accel && fb.hw_fill_rect && fb.hw_blit_2d && fb.hw_wait_idle &&
+          fb.hw_set_scanout && fb.hw_3d_accel && fb.draw_tris && fb.pipe_clear && !fb.hw_cursor && !fb.hw_blit_mono1bpp && !d.dma_va, "verified fixed pipe and BLTs");
+    check(g_emu.fills == 1 && g_emu.blits == 1 && d.fence_seq == 2 && g_emu.triangles == 4 && fb.vram_bytes == 630u * 4096u &&
+          fb.pixels[fb.fb_bytes / 4 - 1] == 0xababababu && fb.pixels[640u * 1024u] == 0xababababu,
+          "offscreen test and reserved pages");
+    check(!pineview_fill(&fb, 0, 8192, 0, 0, 1, 1, 0) &&
+          !pineview_copy(&fb, 0, 0, 16, 0, 0, 0, ~0u, 1, 1) &&
+          !pineview_fill(&fb, fb.vram_bytes - 64, 16, 15, 0, 2, 1, 0), "reject unsafe BLTs");
+    abi::PipeCaps caps{};
+    if (fb.pipe_caps) fb.pipe_caps(&fb, caps);
+    check(caps.level == static_cast<uint32_t>(abi::PipeLevel::kFixed) && (caps.features & abi::kPipeFeatHw),
+          "advertise fixed-function hardware");
+    P::Surface surface{};
+    surface.fmt = PipeFmt::kB8G8R8A8Unorm;
+    surface.width = surface.height = 16, surface.pitch = 64, surface.mem.size = 1024;
+    uint32_t off, pitch;
+    surface.mem.vram = fb.vram_bytes - 64u;
+    check(!i915_surface(&d, surface, off, pitch), "reject target over reserved pages");
+    check(pineview_fragment_test(&d, fb.fb_bytes), "dependent ARB pixel shader");
+    auto* pixels = fb.pixels;
+    pixels[1024] = 0xff123456;
+    pixels[1024 + 16] = 0xff654321;
+    const fb::Area dst{0, 128, 2, 1}, src{4096, 64, 0, 0};
+    check(fb.hw_copy_area && fb.hw_copy_area(&fb, dst, src, 1, 2, 4), "copy between different strides");
+    i915_wait_idle(&fb);
+    check(pixels[34] == 0xff123456 && pixels[66] == 0xff654321, "independent BLT pitches");
+    check(!pineview_copy_area(&fb, dst, src, 1, 2, 2) && !pineview_copy_area(&fb, dst, dst, 1, 2, 4) &&
+          !pineview_copy_area(&fb, dst, src, 17, 2, 4) &&
+          !pineview_copy_area(&fb, dst, {fb.vram_bytes, 64, 0, 0}, 1, 2, 4), "reject unsafe area copies");
+#if defined(__x86_64__)
+    {
+        uint32_t gtt[pnv::limit]{};
+        pci.vendor = 0x8086, pci.device = 0xa011, pci.slot = 2;
+        auto& a = pci.bar[2];
+        a.size = a.map_size = pnv::limit * pnv::page;
+        a.va = reinterpret_cast<uintptr_t>(fb.pixels);
+        a.flags = abi::kPciBarMapped;
+        bar.size = bar.map_size = sizeof(gtt);
+        bar.va = d.gtt_va = reinterpret_cast<uintptr_t>(gtt);
+        g_emu.reg[kRegPgetblCtl] = 1;
+        constexpr uint32_t bsm = 0x7f800000, start = pnv::first;
+        for (uint32_t i = 0; i < start - 1; ++i) gtt[i] = bsm + i * 4096 + 1;
+        d.gtt_valid_pages = pineview_pages(&d, pci, a.size);
+        check(pnv::space(d, pci, bsm) == 6144 && !pnv::space(d, pci, bsm + 4096), "validate stolen layout");
+        --a.map_size;
+        check(!pnv::space(d, pci, bsm), "short aperture for expansion");
+        ++a.map_size;
+        --bar.map_size;
+        check(!pnv::space(d, pci, bsm), "short PTE BAR for expansion");
+        ++bar.map_size;
+        uint32_t before[] = {~0u, 0, 0x40080000};
+        for (unsigned i = 0; i < 3; ++i) gtt[start + i] = before[i];
+        uint64_t pa[] = {0x400000, 0x100000, pnv::top};
+        check(!pnv::install(d, pa, 3, before) && gtt[start] == ~0u, "reject high DMA before writing");
+        pa[2] = 0x202001;
+        check(!pnv::install(d, pa, 3, before) && gtt[start] == ~0u, "reject unaligned DMA");
+        pa[2] = 0x202000;
+        ++gtt[start + 2];
+        check(!pnv::install(d, pa, 3, before) && gtt[start] == ~0u, "reject racing PTE update");
+        --gtt[start + 2];
+        check(pnv::install(d, pa, 3, before) && gtt[start - 2] == 0x7fffe001 && !gtt[start - 1] &&
+              gtt[start] == 0x400001 && gtt[start + 1] == 0x100001 && gtt[start + 2] == 0x202001 &&
+              !gtt[start + 3], "map only owned pages");
+        const auto old = fb.vram_bytes;
+        check(!pnv::verify(d, 8) && !fb.vram_heap_start && fb.vram_bytes == old, "reject stale translation");
+        for (unsigned i = 0; i < 8; ++i) {
+            auto* page = pixels + (start + i) * 1024;
+            page[0] = pnv::tag(i);
+            page[1] = 0;
+            page[2] = 0;
+        }
+        check(pnv::verify(d, 8) && fb.vram_heap_start == 8u << 20 && fb.vram_bytes == (start + 8) * 4096,
+              "verify CPU and BLT before publishing heap");
+        surface.mem.vram = old;
+        check(!i915_surface(&d, surface, off, pitch) && !pineview_fill(&fb, old, 16, 0, 0, 1, 1, 0) &&
+              !pineview_copy(&fb, 0, fb.fb_bytes - 64, 16, 0, 0, 0, 0, 1, 2) &&
+              !i915_hw_set_scanout(&fb, old, false), "protect ring and gap");
+        check(fb.vram_low_end == old && pineview_fill(&fb, old - 4096, 16, 0, 0, 1, 1, 0), "retain lower heap");
+        fb.vram_bytes = old, fb.vram_heap_start = fb.vram_low_end = 0;
+        d.gtt_va = 0, d.gtt_valid_pages = 640;
+    }
+#endif
+    g_emu.reg[kRegPrb0Ctl] = 0; // suppress execution of the next fence
+    d.last_engine = 2;
+    check(!i915_hw_set_scanout(&fb, 4096u, true), "reject flip on unfinished rendering");
+    check(!d.ring_ready && !fb.hw_2d_accel && !fb.hw_fill_rect && !fb.hw_blit_2d && !fb.hw_copy_area && !fb.hw_wait_idle &&
+          !fb.hw_3d_accel && !fb.draw_tris && !fb.pipe_caps && !fb.pipe_clear, "retire stalled ring");
+}
+
+void test_pineview_lvds() {
+    using namespace fb::i915;
+    static uint32_t regs[0x80000 / 4];
+    for (Pipe pipe : {Pipe::kA, Pipe::kB}) {
+        for (Pipe plane : {Pipe::kA, Pipe::kB}) {
+            std::fill(std::begin(regs), std::end(regs), 0u);
+            auto& d = g_i915;
+            d = I915Dev{};
+            d.gen = I915Gen::kPnv;
+            d.mmio = reinterpret_cast<uintptr_t>(regs);
+            d.base.hw_set_mode = i915_hw_set_mode;
+            const uint32_t lvds = kLvdsPortEn | (pipe == Pipe::kB ? kLvdsPipeBSel : 0u) | 3u;
+            const uint32_t route = pipe == Pipe::kB ? kDspPlanePipeBSel : 0u;
+            disp_w32(d.mmio, kRegLvds, lvds);
+            disp_w32(d.mmio, pipe_src_reg(pipe), (1023u << 16) | 599u);
+            check(!i915_adopt_pineview_lvds(&d), "reject inactive pipe");
+            disp_w32(d.mmio, pipe_conf_reg(pipe), kPipeConfEnable);
+            disp_w32(d.mmio, dpll_reg(pipe), 0xabcdef01u);
+            if (plane != pipe) disp_w32(d.mmio, dsp_cntr_reg(plane), kDspPlaneEnable | route);
+            d.base.vram_bytes = 4096u * 600u - 1u;
+            check(!i915_adopt_pineview_lvds(&d) && !disp_r32(d.mmio, kRegVgaCntrl), "keep VGA on failure");
+            d.base.vram_bytes = kVramBytes;
+            check(i915_adopt_pineview_lvds(&d), "adopt Pineview LVDS");
+            check(d.base.width == 1024 && d.base.height == 600 && d.base.pitch == 4096 &&
+                  d.base.fb_bytes == 4096u * 600u && !d.base.hw_set_mode, "fixed panel mode");
+            check(disp_r32(d.mmio, kRegLvds) == lvds && disp_r32(d.mmio, dpll_reg(pipe)) == 0xabcdef01u &&
+                  disp_r32(d.mmio, kRegVgaCntrl) == kVgaDispDisable, "preserve panel clock and routing");
+            check(disp_r32(d.mmio, dsp_size_reg(plane)) == ((599u << 16) | 1023u) &&
+                  disp_r32(d.mmio, dsp_cntr_reg(plane)) == (kDspPlaneEnable | kDspPlaneBgrx888 | route),
+                  "plane size and routing");
+            check(!i915_hw_set_scanout(&d.base, 1u, false) &&
+                  !i915_hw_set_scanout(&d.base, 0xffffffc0u, false), "reject unsafe scanout");
+            i915_hw_set_scanout(&d.base, 0x300000u, true);
+            check(disp_r32(d.mmio, dsp_addr_reg(plane)) == 0x300000u &&
+                  !disp_r32(d.mmio, dsp_surf_reg(plane)) &&
+                  disp_r32(d.mmio, pipe_stat_reg(pipe)) == kPipeStatVblank, "flip and vblank");
+            d.cursor_ready = true;
+            i915_hw_cursor_move(&d.base, 12, 34, true);
+            check(disp_r32(d.mmio, cur_pos_reg(pipe)) == ((34u << 16) | 12u), "panel cursor");
+        }
+    }
+}
+
+// VGA text scaled to the panel by firmware. Only a valid Pipe B fitter
+// configuration may change the source dimensions.
+void test_pineview_fitter() {
+    using namespace fb::i915;
+    static uint32_t regs[0x80000 / 4];
+    enum Case { kVga, kCrossedPlane, kNoFitter, kPipeA, kBadTotal, kNoClock, kSmallVram, kTwoPlanes };
+    for (Case c : {kVga, kCrossedPlane, kNoFitter, kPipeA, kBadTotal, kNoClock, kSmallVram, kTwoPlanes}) {
+        std::fill(std::begin(regs), std::end(regs), 0u);
+        auto& d = g_i915;
+        d = I915Dev{};
+        d.gen = I915Gen::kPnv;
+        d.mmio = reinterpret_cast<uintptr_t>(regs);
+        d.base.vram_bytes = c == kSmallVram ? 4096u * 600u - 1u : kVramBytes;
+        const Pipe pipe = c == kPipeA ? Pipe::kA : Pipe::kB;
+        const uint32_t conf = kPipeConfEnable | 0x40u;
+        const uint32_t fit = (c == kNoFitter ? 0u : kPfitEnable) | 8u;
+        const uint32_t ht = ((c == kBadTotal ? 1000u : 1343u) << 16) | 1023u;
+        const uint32_t vt = (634u << 16) | 599u;
+        const uint32_t vga = (639u << 16) | 399u;
+        disp_w32(d.mmio, kRegLvds, kLvdsPortEn | (pipe == Pipe::kB ? kLvdsPipeBSel : 0u));
+        disp_w32(d.mmio, pipe_src_reg(pipe), vga);
+        disp_w32(d.mmio, pipe_conf_reg(pipe), conf);
+        disp_w32(d.mmio, dpll_reg(pipe), c == kNoClock ? 0u : kDpllVcoEnable);
+        disp_w32(d.mmio, htotal_reg(pipe), ht);
+        disp_w32(d.mmio, vtotal_reg(pipe), vt);
+        disp_w32(d.mmio, kRegPfitCtrl, fit);
+        if (c == kCrossedPlane || c == kTwoPlanes)
+            disp_w32(d.mmio, kRegDspACntr, kDspPlaneEnable | kDspPlanePipeBSel);
+        if (c == kTwoPlanes) disp_w32(d.mmio, kRegDspBCntr, kDspPlaneEnable | kDspPlanePipeBSel);
+        const bool native = c == kVga || c == kCrossedPlane;
+        check(i915_adopt_pineview_lvds(&d), "adopt scaled panel %d", c);
+        check(d.base.width == (native ? 1024u : 640u) && d.base.height == (native ? 600u : 400u) &&
+              d.base.pitch == d.base.width * 4u && d.base.fb_bytes == d.base.pitch * d.base.height,
+              "panel geometry %d", c);
+        check(disp_r32(d.mmio, pipe_src_reg(pipe)) == (native ? (1023u << 16) + 599u : vga) &&
+              disp_r32(d.mmio, kRegPfitCtrl) == (native ? 8u : fit), "fitter and source %d", c);
+        check(disp_r32(d.mmio, pipe_conf_reg(pipe)) == conf && disp_r32(d.mmio, htotal_reg(pipe)) == ht &&
+              disp_r32(d.mmio, vtotal_reg(pipe)) == vt, "preserve firmware timings %d", c);
+        check(disp_r32(d.mmio, dsp_stride_reg(c == kCrossedPlane ? Pipe::kA : pipe)) == d.base.pitch,
+              "selected plane stride %d", c);
+    }
 }
 
 // The fence arrives where the chip writes its status page, also after a reset of the ring
@@ -136,6 +410,10 @@ int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    test_pineview_lvds();
+    test_pineview_fitter();
+    test_fragment_limits();
+    test_pineview_accel();
     open_gpu(kI915), test_env(20);
     for (int chip = 0; chip < kChips; ++chip) {
         open_gpu(static_cast<Chip>(chip));

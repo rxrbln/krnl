@@ -48,7 +48,7 @@ struct Shader {
         if (alu > 64 || tex > 32 || dcl > 27 || dw.size() % 3 || dw.empty()) fail("program of %u arithmetic and %u texture instructions", alu, tex);
     }
     // t: interpolated registers, sample: unit, register of the coordinates, projected
-    Color run(const Color* t, const Color* constants, uint32_t have, const std::function<Color(uint32_t, uint32_t, bool)>& sample) const {
+    Color run(const Color* t, const Color* constants, uint32_t have, const std::function<Color(uint32_t, uint32_t, bool, const Color*)>& sample) const {
         Color r[16] = {}, out = {};
         uint32_t written[16] = {}, out_mask = 0;
         for (size_t i = 0; i + 2 < dw.size(); i += 3) {
@@ -58,8 +58,8 @@ struct Shader {
             uint32_t mask = a0 >> 10 & 15;
             if (op == 0x15 || op == 0x16) {
                 const uint32_t unit = a0 & 15, ct = a1 >> 24 & 7, cn = a1 >> 17 & 15;
-                if (ct != 1 || !(declared_t >> cn & 1) || !(declared_s >> unit & 1) || dt) return fail("texture instruction %x %x", a0, a1), out;
-                v = sample(unit, cn, op == 0x16), mask = 15;
+                if ((ct == 0 ? (written[cn] & 3) != 3 : ct != 1 || !(declared_t >> cn & 1)) || !(declared_s >> unit & 1) || dt) return fail("texture instruction %x %x", a0, a1), out;
+                v = sample(unit, cn, op == 0x16, ct ? nullptr : &r[cn]), mask = 15;
             } else {
                 int constant = -1;
                 auto src = [&](uint32_t type, uint32_t nr, uint32_t sel) {
@@ -598,10 +598,16 @@ struct Card {
                 for (int i = 0; i < 3; ++i) // colours and fog are linear on the screen
                     for (int r = 8; r < 11; ++r)
                         for (int k = 0; k < 4; ++k) t[r].c[k] += w[i] * v[i].t[r].c[k];
-                auto texture = [&](uint32_t unit, uint32_t reg, bool project) {
+                auto texture = [&](uint32_t unit, uint32_t reg, bool project, const Color* dependent) {
                     double c[4][3];
                     const int qx = x & ~1, qy = y & ~1;
                     const double at[4][2] = {{x + 0.5, y + 0.5}, {qx + 0.5, qy + 0.5}, {qx + 1.5, qy + 0.5}, {qx + 0.5, qy + 1.5}};
+                    // The dependent-read probe has constant coordinates and no mipmaps.
+                    if (dependent) {
+                        for (auto& row : c)
+                            for (unsigned k = 0; k < 3; ++k) row[k] = dependent->c[k];
+                        return sample(unit, c);
+                    }
                     for (int i = 0; i < 4; ++i) {
                         double pw[3], o[4] = {}, d = 0;
                         weights(at[i][0], at[i][1], pw);
@@ -614,6 +620,15 @@ struct Card {
                     }
                     return sample(unit, c);
                 };
+                for (unsigned u = 0; u < 8; ++u) {
+                    double denom = 0;
+                    for (unsigned j = 0; j < 3; ++j) {
+                        const double f = w[j] * v[j].w;
+                        denom += f;
+                        for (unsigned k = 0; k < 4; ++k) t[u].c[k] += f * v[j].t[u].c[k];
+                    }
+                    for (unsigned k = 0; k < 4; ++k) t[u].c[k] /= denom;
+                }
                 const Color c = shader.run(t, constants, constants_set, texture);
                 shade(x, y, w[0] * v[0].z + w[1] * v[1].z + w[2] * v[2].z, c, area > 0);
             }
