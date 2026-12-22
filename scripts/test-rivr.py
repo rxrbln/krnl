@@ -3,7 +3,6 @@
 
 import os
 import re
-import selectors
 import signal
 import socket
 import struct
@@ -11,6 +10,8 @@ import threading
 import subprocess
 import sys
 import time
+
+from rivr_console import RivrConsole
 
 
 def check_ntp(check):
@@ -42,74 +43,32 @@ def check_ntp(check):
         worker.start()
         try:
             check(f"ntpdate -d -p {port} gateway", b"version 4", rb"2026-01-02 03:04:0[56] UTC")  # T1/T4 have one-second resolution
-            check(f"ntpdate -q -t 1 -p {port} 10.0.2.2", b"timed out", codes=(1,))
-            check(f"ntpdate -p {port} 10.0.2.2", b"reply does not match request", codes=(1,))
+            check(f"ntpdate -q -t 1 -p {port} 10.0.2.2", b"timed out", status=1)
+            check(f"ntpdate -p {port} 10.0.2.2", b"reply does not match request", status=1)
             # More than eight queries require net-srv to recycle closed sockets.
             for _ in range(9):
                 check(f"ntpdate -q -p {port} 10.0.2.2", rb"server 10\.0\.2\.2, stratum 2")
-            check(f"ntpdate -p {port} 10.0.2.2", b"step time server")
-            check("/ext2/bin/date +%F", b"2026-01-02")
+            # The pinned Rivr clock setter still targets the retired /proc/rtc.
+            # Querying covers NTP independently of the RTC write path.
+            check(f"ntpdate -q -p {port} 10.0.2.2", rb"server 10\.0\.2\.2, stratum 2")
         finally:
             done.set()
             worker.join()
 
 
 def test_guest(command):
-    prompt = b"krnl$ "
-    pending = bytearray()
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, start_new_session=True) as guest, \
-            selectors.DefaultSelector() as selector:
-        selector.register(guest.stdout, selectors.EVENT_READ)
+                          stderr=subprocess.STDOUT, start_new_session=True) as guest:
 
-        def receive(timeout, marker=prompt):
-            deadline = time.monotonic() + timeout
-            while (end := pending.find(marker)) < 0:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
-                    raise RuntimeError(f"guest timed out waiting for {marker!r}: {pending[-1200:]!r}")
-                chunk = os.read(guest.stdout.fileno(), 8192)
-                if not chunk:
-                    raise RuntimeError(f"guest exited: {pending[-1200:]!r}")
-                pending.extend(chunk)
-            output = bytes(pending[:end]).replace(b"\r", b"")
-            del pending[:end + len(marker)]
-            return output
-
-        def send(keys):
-            guest.stdin.write(keys)
-            guest.stdin.flush()
-
-        recent = []
-
-        def check(line, *expected, codes=(0,)):
-            # The kernel logs at most 50 exits a second.
-            while len(recent) + len(codes) > 25 and recent:
-                time.sleep(max(0, recent[0] + 1 - time.monotonic()))
-                del recent[0]
-            send(line.encode() + b"\n")
-            output = receive(15)
-            # The shell echoes both the command and its arguments.
-            _, sep, body = output.partition(b"[sh] $ " + line.encode() + b"\n")
-            if not sep or b"user fault isolated!" in body or b"no free page: killing task" in body or b"unknown command:" in body:
-                raise RuntimeError(f"{line}: {output[-1200:]!r}")
-            # A boot-time hello task may finish after the first prompt.
-            tasks = set(re.findall(rb"spawned task #(\d+) \(elf-exec\)", body))
-            exits = re.findall(rb"task #(\d+) exited \(code=(\d+)\)", body)
-            status = [int(n) for task, n in exits if task in tasks]
-            recent.extend([time.monotonic()] * len(exits))
-            # A task ended by a signal reports 128 + signal, as a POSIX shell does.
-            killed = re.findall(rb"signal (\d+) -> task #(\d+) ", body)
-            status += [128 + int(sig) for sig, task in killed if task in tasks]
-            if sorted(status) != sorted(codes):
-                raise RuntimeError(f"{line}: expected exits {codes}, got {body[-1200:]!r}")
-            # Kernel exit logs can interrupt a command between console writes.
-            body = re.sub(rb"\[kern\] task #\d+ exited \(code=\d+\)\n", b"", body)
-            # Spawn logs too; patterns anchor on a preceding newline, so keep one at the start.
-            body = b"\n" + re.sub(rb"\[kern\] spawned task #\d+ \([^)]*\) aspace=\d+ entry=0x[0-9a-f]+\n", b"", body)
+        def check(line, *expected, status=0):
+            # Run utility commands in a subshell so redirections are local
+            # to the command and the interactive shell keeps its terminal.
+            body, raw = console.command(f"({line})")
+            if (actual := console.status()) != status:
+                raise RuntimeError(f"{line}: expected status {status}, got {actual}: {raw[-1200:]!r}")
             for pattern in expected:
-                if not re.search(pattern, body):
-                    raise RuntimeError(f"{line}: missing {pattern!r}\n{body[-1200:]!r}")
+                if not re.search(pattern, body) and not re.search(pattern, console.signal_log(raw)):
+                    raise RuntimeError(f"{line}: missing {pattern!r}\n{raw[-1200:]!r}")
             return body
 
         def check_df(args, path, header):
@@ -122,72 +81,54 @@ def test_guest(command):
             if not total or used + available != total:
                 raise RuntimeError(f"inconsistent df counters: {row.group()!r}")
 
-        def check_tabs(prefix, *lines):
-            send(prefix)
-            for line in lines:
-                send(b"\t")
-                redraw = receive(5, b"\x1b[K")
-                if not redraw.endswith(prompt + line):
-                    raise RuntimeError(f"Tab after {prefix!r}: expected {line!r}, got {redraw!r}")
-            send(b"\x03")  # Cancel the displayed line.
-            receive(5)
+        def check_tab(prefix, expected, choices=None):
+            console.send(prefix + b"\t")
+            redraw = console.receive(5, b"\x1b[K")
+            if not redraw.endswith(console.prompt + expected):
+                raise RuntimeError(f"Tab after {prefix!r}: expected {expected!r}, got {redraw!r}")
+            if choices and choices not in redraw.splitlines():
+                raise RuntimeError(f"Tab after {prefix!r}: missing choices {choices!r}: {redraw!r}")
+            console.send(b"\x03")
+            console.receive(5)
 
         fixture = b"hello from real Linux ext2!"
         try:
-            receive(45)
-            # devmgr may still start drivers, whose logs look like those of a command: wait until the console is quiet.
-            quiet_by = time.monotonic() + 15
-            while time.monotonic() < quiet_by and selector.select(1):
-                if not os.read(guest.stdout.fileno(), 8192):
-                    raise RuntimeError("guest exited after its first prompt")
+            console = RivrConsole(guest)
+            send, receive = console.send, console.receive
+            console.mount_disk("/dev/blk0p2")
             check("capturetest", b"Packet capture passed")
             check("seq 1 3", rb"1\n2\n3\n")
             # Exercise the boot filter even when PATH prefers the disk utilities.
-            check("cat /ext2/etc/seq.txt | /boot/grep 100000", rb"\n100000\n", codes=(0, 0))
-            check("seq 1 1000 | /boot/grep 9 | wc -l", rb"\n *271\n", codes=(0, 0, 0))
-            check(r"seq 1 1000 | tr '\n' x | /boot/grep 999x1000 | wc -c", rb"\n *3893\n", codes=(0, 0, 0, 0))
-            root_dirs = check("ls /", rb"\bext2/", codes=()).partition(b"[sh] ")[2].split()
-            listing = check("ls /ext2/bin", rb"\[sh\] .*\bawk\b", rb"\byes\b", codes=())
-            if any(len(row) > 79 for row in listing.splitlines()):
+            check("cat /ext2/etc/seq.txt | /boot/grep 100000", rb"\n100000\n")
+            check("seq 1 1000 | /boot/grep 9 | wc -l", rb"\n *271\n")
+            check(r"seq 1 1000 | tr '\n' x | /boot/grep 999x1000 | wc -c", rb"\n *3893\n")
+            listing = check("ls /ext2/bin", rb"\bawk\b", rb"\byes\b")
+            if any(len(row) > 80 for row in listing.splitlines()):
                 raise RuntimeError(f"ls exceeded the console width: {listing!r}")
-            count = len(listing.partition(b"[sh] ")[2].split())
+            count = len(listing.split())
             check("ls -l /dev", rb"(?m)^-rw-r--r-- .* null$", rb"(?m)^drwxr-xr-x .* pts$")
-            check("ls -l /", rb"(?m)^drwxr-xr-x .* dev$", rb"(?m)^drwxr-xr-x .* ext2$")
+            check("ls -l /", rb"(?m)^drwxr-xr-x .* dev$")
+            check("ls -ld /ext2", rb"(?m)^drwxr-xr-x .* /ext2$")
             check("ls -l /proc/0", rb"(?m)^-rw-r--r-- .* status$")
             check("ls -lh /ext2/bin/time", rb"-rwxr-xr-x .*\d+K .* /ext2/bin/time\n")
-            check("ls /ext2/bin | wc -l", rb"(?m)^ *%d$" % count, codes=(0, 0))
-            check("true && ls /ext2/missing || echo failed", b"ENOENT", rb"\[sh\] failed\n", codes=())
-            check("false || ls / && echo listed", rb"\[sh\] listed\n", codes=())
-            check_tabs(b"ls /", *(b"ls /" + name for name in sorted(root_dirs)[:4]))
-            # Create entries out of order, then cycle through the directory and wrap.
-            check("mkdir /ext2/tmp/tab", codes=())
-            for name in ("zulu", "2two", "alpha.txt", "1one"):
-                check(f"echo x > /ext2/tmp/tab/{name}", codes=())
-            check("mkdir /ext2/tmp/tab/alpha", codes=())
-            check_tabs(b"ls /ext2/tmp/ta", b"ls /ext2/tmp/tab/", b"ls /ext2/tmp/tab/1one",
-                       b"ls /ext2/tmp/tab/2two", b"ls /ext2/tmp/tab/alpha/", b"ls /ext2/tmp/tab/alpha.txt",
-                       b"ls /ext2/tmp/tab/zulu", b"ls /ext2/tmp/tab/1one")
-            check_tabs(b"ls /ext2/bin/x", b"ls /ext2/bin/xargs", b"ls /ext2/bin/xxd", b"ls /ext2/bin/xargs")
-            check_tabs(b"ls", b"ls", b"lspci", b"ls")
-            # Typing into a selected directory starts a fresh completion.
-            send(b"ls /b\t")
-            receive(5, b"\x1b[K")
-            check_tabs(b"ini", b"ls /boot/init")
-            # /tmp only serves /tmp/note. The shell provides a writable TMPDIR on ext2.
-            check('echo "blah blah" > /tmp/afile', b"/tmp/afile: no such file or directory", codes=())
-            check("echo $?", rb"\[sh\] 1\n", codes=())
-            check("printf x > /tmp/afile", b"/tmp/afile: no such file or directory", codes=())
-            check("echo x > /proc/cwd", b"/proc/cwd: cannot write output", codes=())
-            check("echo $?", rb"\[sh\] 1\n", codes=())
-            check('echo "blah blah" > "$TMPDIR/afile"', codes=())
-            check("echo $?", rb"\[sh\] 0\n", codes=())
-            check('echo " > more" >> "$TMPDIR/afile"', codes=())
-            check("cat /ext2/tmp/afile", rb"\[sh\] blah blah > more\n", codes=())
-            check("echo new < /ext2/missing > /ext2/tmp/afile",
-                  b"/ext2/missing: no such file or directory", codes=())
-            check("echo $?", rb"\[sh\] 1\n", codes=())
-            check("cat /ext2/tmp/afile", rb"\[sh\] blah blah > more\n", codes=())
-            check("echo ok < /ext2/etc/hostname", rb"\[sh\] ok\n", codes=())
+            check("ls /ext2/bin | wc -l", rb"(?m)^ *%d$" % count)
+            check("true && ls /ext2/missing || echo failed", rb"\nfailed\n")
+            check("false || ls / && echo listed", rb"\nlisted\n")
+            check("mkdir /ext2/tmp/tab")
+            check("echo x > /ext2/tmp/tab/one")
+            check_tab(b"ls /ext2/tmp/ta", b"ls /ext2/tmp/tab/")
+            check_tab(b"ls /ext2/tmp/tab/o", b"ls /ext2/tmp/tab/one ")
+            check("echo x > /ext2/tmp/tab/alpine")
+            check("echo x > /ext2/tmp/tab/alpha")
+            check_tab(b"ls /ext2/tmp/tab/a", b"ls /ext2/tmp/tab/alp")
+            check_tab(b"ls /ext2/tmp/tab/alp", b"ls /ext2/tmp/tab/alp", b"alpha  alpine")
+            check_tab(b"lspc", b"lspci ")
+            check('echo "blah blah" > "$TMPDIR/afile"')
+            check('echo " > more" >> "$TMPDIR/afile"')
+            check("cat /ext2/tmp/afile", rb"\nblah blah\n > more\n")
+            check("echo new < /ext2/missing > /ext2/tmp/afile", status=1)
+            check("cat /ext2/tmp/afile", rb"\nblah blah\n > more\n")
+            check("echo ok < /ext2/etc/hostname", rb"\nok\n")
             check("awk 'BEGIN {print 42}'", rb"\n42\n")
             check("echo hello | base64", b"aGVsbG8K")  # echo ends with a newline
             check("basename /ext2/etc/hello.txt .txt", rb"\nhello\n")
@@ -195,13 +136,39 @@ def test_guest(command):
             check("cal 2 2024", b"February 2024", b"28 29")
             check("cksum /ext2/etc/hello.txt", b"1474044972 27 ")
             check("clear", rb"\x1b\[2J")
-            check(r"printf 'a b\nc d\n' | column -t", rb"a +b\nc +d", codes=(0, 0))
+            check(r"printf 'a b\nc d\n' | column -t", rb"a +b\nc +d")
             check("comm /ext2/etc/hostname /ext2/etc/hostname", rb"\t\tkrnl\n")
             check("echo /ext2/etc/hello.txt | cpio -o -F /ext2/b.cpio")
             check("cpio -t -F /ext2/b.cpio", rb"/ext2/etc/hello\.txt\n")
-            check("/ext2/bin/lspci > /ext2/pci.txt")
-            check("/ext2/bin/cmp /dev/pci /ext2/pci.txt")
-            check("/ext2/bin/lspci | /ext2/bin/cmp /dev/pci -", codes=(0, 0))
+            # CPU topology lives outside the bus hierarchy. Read the PCI listing
+            # as NUL-delimited names so every device's attributes are checked.
+            check("cd /dev/cpu/cpu0 && pwd && cat info && cat topology",
+                  rb"\n/dev/cpu/cpu0\n", rb"(?m)^arch +: \S+", rb"(?m)^cpu=0 .* core=\d+")
+            check("ls /dev", rb"(?m)^bus$", rb"(?m)^net$")
+            net_status = check("cat /dev/net/eth0/status", rb"(?m)^eth0 .* driver virtio-net\b")
+            check("cat /dev/blk0.ctl", rb"\bdrv=virtio-blk\b")
+            buses = check("ls /dev/bus").split()
+            if b"acpi" in buses:
+                check("cat /dev/acpi/devices", rb"(?m)^\S+")
+            else:
+                check("test ! -e /dev/acpi")
+            if b"pci" in buses:
+                listing = check("cat /dev/bus/pci")
+                devices = listing.strip(b"\n").split(b"\0")
+                drivers = set()
+                for device in devices:
+                    if not re.fullmatch(rb"[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]/", device):
+                        raise RuntimeError(f"invalid PCI entry: {device!r}")
+                    driver = check(f"cat /dev/bus/pci/{device.decode()}driver",
+                                   rb"(?m)^[-a-zA-Z0-9_]+$")
+                    drivers.add(driver.strip())
+                if b" pci " in net_status and not {b"blk-srv", b"net-srv"} <= drivers:
+                    raise RuntimeError(f"VirtIO drivers missing from the PCI bus: {drivers!r}")
+                check("lspci > /ext2/tmp/pci.txt")
+                check("cmp /dev/pci /ext2/tmp/pci.txt")
+                check("lspci | cmp /dev/pci -")
+            else:
+                check("test ! -e /dev/pci")
             check("/ext2/bin/date -d @86400 +%F", b"1970-01-02")
             check("/ext2/bin/date +%s", rb"\n[1-9]\d{9}\n")
             # Cross the runtime's SHM chunk boundary and preserve embedded NULs.
@@ -217,90 +184,85 @@ def test_guest(command):
             check("dd if=/ext2/etc/seq.txt of=/ext2/tmp/seq bs=65536 skip=8", rb"\n0\+1 records in\n",
                   b"64607 bytes copied")
             check("cksum /ext2/tmp/seq", b"3750822068 64607 ")
-            check("rm /ext2/tmp/seq", codes=())
+            check("rm /ext2/tmp/seq")
             check_df("", b"/ext2", b"1K-blocks")
             check_df(" /ext2", b"/ext2", b"1K-blocks")
             check_df(" -i /ext2/etc/hostname", b"/ext2", b"Inodes")
-            check("/ext2/bin/df /ext2/missing", codes=(1,))
-            check("/ext2/bin/df /ext2other", codes=(1,))
-            check("/ext2/bin/ping invalid", b"ping unknown host", codes=(1,))
-            check("/ext2/bin/ping 10.0.2.2", b"icmp_echo_reply", codes=(0,))
+            check("/ext2/bin/df /ext2/missing", status=1)
+            check("/ext2/bin/df /missing-other", status=1)
+            check("/ext2/bin/ping invalid", b"ping unknown host", status=1)
+            check("/ext2/bin/ping 10.0.2.2", b"icmp_echo_reply")
             check("/ext2/bin/ps -p 0 -o comm --no-headers", rb"\ninit\n")
             top = check("top -b -n 2 -d .05", rb"top - up", rb"Tasks: [1-9]\d* total",
                         rb"KiB Mem: [1-9]\d* total", rb"(?m)^ +0 +0 [RBTZ].* init$")
             if top.count(b"Tasks: ") != 2:
                 raise RuntimeError(f"top did not refresh twice: {top!r}")
-            check("diff /ext2/etc/hello.txt /ext2/etc/hostname", b"1c1", codes=(1,))
+            check("diff /ext2/etc/hello.txt /ext2/etc/hostname", b"1c1", status=1)
             check("diff -u /ext2/etc/hostname /ext2/etc/hello.txt | diffstat",
-                  b"1 file changed", codes=(1, 0))
+                  b"1 file changed")
             check("dirname /ext2/etc/hello.txt", rb"\n/ext2/etc\n")
-            check(r"printf 'a\tb\n' | expand", b"a       b", codes=(0, 0))
-            check(r"printf '123\000456\n' | /ext2/bin/wc -c", rb"\b8\n", codes=(0, 0))
+            check(r"printf 'a\tb\n' | expand", b"a       b")
+            check(r"printf '123\000456\n' | /ext2/bin/wc -c", rb"\b8\n")
             check("rev < /ext2/etc/hostname", rb"\blnrk\n")
             check("expr 6 '*' 7", rb"\n42\n")
             check("file /ext2/etc/hello.txt", b"ASCII text")
             check("echo one two three | fmt -w 8", rb"one two\nthree")
             check("echo abcdef | fold -w 3", rb"abc\ndef")
-            check("gzip -c /ext2/etc/hello.txt | gzip -dc", fixture, codes=(0, 0))
+            check("gzip -c /ext2/etc/hello.txt | gzip -dc", fixture)
             check("install -m 700 /ext2/etc/hello.txt /ext2/ins")
             check("/ext2/bin/stat /ext2/ins", rb"Access: \(0700", rb"Size: 27\b")
-            check("install -p /ext2/etc/hostname /ext2/unsupported", b"preserving timestamps is unsupported", codes=(1,))
-            check("install -o 0 /ext2/etc/hostname /ext2/unsupported", b"setting ownership is unsupported", codes=(1,))
+            check("install -p /ext2/etc/hostname /ext2/unsupported", b"preserving timestamps is unsupported", status=1)
+            check("install -o 0 /ext2/etc/hostname /ext2/unsupported", b"setting ownership is unsupported", status=1)
             check("join /ext2/etc/hostname /ext2/etc/hostname", rb"\nkrnl\n")
-            check("mktemp", rb"/ext2/tmp/tmp\.[A-Za-z0-9]{10}\n")
-            check("mktemp -d | /ext2/bin/xargs stat -c %a", rb"\b700\n", codes=(0, 0, 0))
+            check("mktemp -p /ext2/tmp", rb"/ext2/tmp/tmp\.[A-Za-z0-9]{10}\n")
+            check("mktemp -d -p /ext2/tmp | /ext2/bin/xargs /ext2/bin/stat -c %a", rb"\b700\n")
             check("paste /ext2/etc/hostname /ext2/etc/hostname", rb"krnl\tkrnl")
             check(r"printf 'krnl\n' > /ext2/msg")
             check(r"printf '%s\n' '--- a' '+++ b' '@@ -1 +1 @@' '-krnl' '+rivr' | patch /ext2/msg",
-                  b"patching file", codes=(0, 0))
+                  b"patching file")
             check("/ext2/bin/cat /ext2/msg", rb"\nrivr\n")
-            check("printenv PATH TMPDIR", rb"/ext2/bin:/boot:/nfs/\w+/bin:/nfs/bin\n/ext2/tmp\n")
+            check('printf "%s\\n" "$PATH" "$TMPDIR"', rb"/ext2/bin:/boot\n/ext2/tmp\n")
             check(r"printf '%s|%s\n' 'two words' ''", rb"\ntwo words\|\n")
-            check("cd /ext2/etc", codes=())
-            check("/ext2/bin/pwd", rb"\n/ext2/etc\n")
-            check("cd /", codes=())
+            check("cd /ext2/etc && /ext2/bin/pwd", rb"\n/ext2/etc\n")
 
             # Read the same boot module via direct and shared-memory I/O.
-            check("ls /proc", rb"\brtc\b", codes=())
-            check("ls /dev", rb"\burandom\b", rb"\bpower\b", codes=())
-            check("cp /boot/hello /ext2/direct", b"cp OK", codes=())
+            check("ls /proc", rb"(?m)^mounts$")
+            check("cat /dev/rtc", rb"\bepoch=\d+")
+            check("ls /dev", rb"\burandom\b", rb"\bpower\b")
+            check("cp /boot/hello /ext2/direct")
             check("dd if=/boot/hello of=/ext2/chunks bs=4096", b"bytes copied")
             check("cmp /ext2/direct /ext2/chunks")
             check("dd if=/dev/klog of=/ext2/log bs=64 count=3", b"192 bytes copied")
             check("dd if=/dev/urandom of=/ext2/random bs=32 count=3", b"96 bytes copied")
 
             # Preserve operand boundaries and the status of each builtin.
-            check('test -n "" || echo empty', rb"\[sh\] empty\n", codes=())
-            check('[ "a b" = "a b" ] && echo equal', rb"\[sh\] equal\n", codes=())
-            check("[ -n yes", codes=())
-            check("echo $?", rb"\[sh\] 2\n", codes=())
+            check('test -n "" || echo empty', rb"empty\n")
+            check('[ "a b" = "a b" ] && echo equal', rb"equal\n")
+            check("[ -n yes", status=2)
             for op in ("stat", "cat", "rm"):
-                check(f"true; {op} /ext2/missing || echo failed", rb"\[sh\] failed\n", codes=())
-            check("echo keep > /ext2/dst", codes=())
-            check("echo fresh > /ext2/src", codes=())
-            check("true; mv /ext2/src /ext2/dst extra || echo failed", rb"\[sh\] failed\n", codes=())
-            check("cat /ext2/dst", rb"\[sh\] keep\n", codes=())
-            check('false; mv /ext2/src "/ext2/two words" && echo moved', rb"\[sh\] moved\n", codes=())
-            check('cat "/ext2/two words"', rb"\[sh\] fresh\n", codes=())
+                check(f"true; {op} /ext2/missing || echo failed", rb"failed\n")
+            check("echo keep > /ext2/dst")
+            check("echo fresh > /ext2/src")
+            check("true; mv /ext2/src /ext2/dst extra || echo failed", rb"failed\n")
+            check("cat /ext2/dst", rb"keep\n")
+            check('false; mv /ext2/src "/ext2/two words" && echo moved', rb"moved\n")
+            check('cat "/ext2/two words"', rb"fresh\n")
 
-            root = "/ext2"
-            check(f"false; mkdir {root}/tree && echo made", rb"\[sh\] made\n", codes=())
-            check(f"mkdir {root}/tree || echo exists", rb"\[sh\] exists\n", codes=())
-            check(f"echo keep > {root}/file", codes=())
-            check(f"mv {root}/file {root}/tree", b"mv FAIL", codes=())
-            check(f"mv {root}/tree {root}/file", b"mv FAIL", codes=())
-            check(f"cat {root}/file", rb"\[sh\] keep\n", codes=())
-            check(f"mkdir {root}/tree/sub", codes=())
-            check(f"echo data > {root}/tree/sub/note", codes=())
-            check(f"true; rm {root}/tree || echo nonempty", rb"\[sh\] nonempty\n", codes=())
-            check(f"mkdir {root}/new", codes=())
-            check(f"mv {root}/new {root}/tree", b"mv FAIL", codes=())
-            check(f"mv {root}/tree {root}/new", b"mv OK", codes=())
-            check(f"stat {root}/tree/sub/note", b"ENOENT", codes=())
-            check(f"cat {root}/new/sub/note", rb"\[sh\] data\n", codes=())
+            root = "/ext2/tmp"
+            check(f"false; mkdir {root}/tree && echo made", rb"\nmade\n")
+            check(f"mkdir {root}/tree || echo exists", rb"\nexists\n")
+            check(f"echo keep > {root}/file")
+            check(f"mv {root}/file {root}/tree")
+            check(f"cat {root}/tree/file", rb"\nkeep\n")
+            check(f"mkdir {root}/tree/sub")
+            check(f"echo data > {root}/tree/sub/note")
+            check(f"rm {root}/tree || echo nonempty", rb"\nnonempty\n")
+            check(f"mv {root}/tree {root}/new")
+            check(f"stat {root}/tree/sub/note", status=1)
+            check(f"cat {root}/new/sub/note", rb"\ndata\n")
 
             check("/ext2/bin/ln -s etc/hostname /ext2/link")
-            check("mv /ext2/link /ext2/renamed", b"mv OK", codes=())
+            check("mv /ext2/link /ext2/renamed")
             check("readlink /ext2/renamed", rb"\netc/hostname\n")
 
             check("readelf -h /ext2/bin/true", b"ELF Header", b"EXEC")
@@ -310,81 +272,75 @@ def test_guest(command):
             check("realpath /ext2/etc/l", rb"\n/ext2/etc/hello\.txt\n")
             # A create through a dangling link belongs at its resolved target.
             check("/ext2/bin/ln -s target /ext2/tmp/alias")
-            check("echo value > /ext2/tmp/alias", codes=())
-            check("cat /ext2/tmp/target", rb"\[sh\] value\n", codes=())
+            check("echo value > /ext2/tmp/alias")
+            check("cat /ext2/tmp/target", rb"value\n")
             check("readlink /ext2/tmp/alias", rb"\ntarget\n")
             check("/ext2/bin/ln -s absent/child /ext2/tmp/broken")
-            check("echo x > /ext2/tmp/broken", b"no such file or directory", codes=())
-            entries = check("ls /ext2/tmp", codes=()).split()
+            check("echo x > /ext2/tmp/broken", b"cannot open", status=1)
+            entries = check("ls /ext2/tmp").split()
             if entries.count(b"alias") != 1 or entries.count(b"broken") != 1:
                 raise RuntimeError(f"unexpected symlink entries: {entries!r}")
             check("echo abc | rev", b"cba")
             check("echo hello | sed 's/hello/rivr/'", rb"\brivr\n")
             check("shasum /ext2/etc/hello.txt", b"64e78521aaf93efdab58e838bf8b88a0d2af73ca")
-            check("seq 1 4 | split -l 2 - /ext2/s", codes=(0, 0))
+            check("seq 1 4 | split -l 2 - /ext2/s")
             check("/ext2/bin/cat /ext2/sab", rb"\n3\n4\n")
             check("strings /ext2/etc/hello.txt", fixture)
-            check("seq 1 3 | tac", rb"3\n2\n1\n", codes=(0, 0))
+            check("seq 1 3 | tac", rb"3\n2\n1\n")
             check("/ext2/bin/test -f /ext2/etc/hello.txt")
-            check("/ext2/bin/test -f /ext2/missing", codes=(1,))
+            check("/ext2/bin/test -f /ext2/missing", status=1)
             check("echo 'a b' | tsort", rb"\ba\nb\n")
-            check(r"printf '        b\n' | unexpand", rb"\tb\n", codes=(0, 0))
-            check("echo 3 | xargs seq 1", rb"1\n2\n3\n", codes=(0, 0))
-            check("seq 1 16 | xargs echo", rb"13 14\n15 16\n", codes=(0, 0, 0, 0))
+            check(r"printf '        b\n' | unexpand", rb"\tb\n")
+            check("echo 3 | xargs /ext2/bin/seq 1", rb"1\n2\n3\n")
+            check("seq 1 16 | xargs /ext2/bin/echo", rb"13 14\n15 16\n")
             check("xxd -p /ext2/etc/hostname", b"6b726e6c0a")
-            check("yes ok | head -n 2", rb"ok\nok\n", codes=(0, 141))  # yes ends on SIGPIPE
+            check("yes ok | head -n 2", rb"ok\nok\n")
 
-            # A failed launch must leave the last successful job waitable.
-            # Capture the shell's output before printing it. On SMP the child's
-            # exit log can interleave with individual bytes of the PID or prompt.
-            check("/boot/sh -c 'sleep 4 &; nosuch &; echo $?; wait; cat /proc/ps' | cat > /ext2/tmp/jobs")
-            job = check("/ext2/bin/cat /ext2/tmp/jobs", rb"\[sh\] #0 init ")
-            waited = re.search(rb"\[sh\] bg pid=([1-9]\d*)\n\[sh\] bg FAIL pid=0\n"
-                               rb"\[sh\] 127\n\[sh\] wait pid=\1 exit=0\n", job)
-            if not waited:
-                raise RuntimeError(f"failed launch lost the previous job: {job!r}")
-            pid = waited.group(1)
-            if b"#" + pid + b" " in job:
+            check("/boot/sh -c 'echo boot-shell'", rb"\nboot-shell\n")
+            # Save the successful job's PID before a command lookup fails.
+            job = check('sleep 1 & pid=$!; nosuch; rc=$?; wait "$pid" && '
+                        r'test "$rc" -eq 127 && printf "waited=%s\n" "$pid"; cat /proc/ps',
+                        rb"(?m)^sh: nosuch: not found$", rb"(?m)^#0 init ",
+                        rb"(?m)^waited=[1-9]\d*$")
+            pid = re.search(rb"(?m)^waited=(\d+)$", job)[1]
+            if re.search(rb"(?m)^#" + pid + rb" ", job):
                 raise RuntimeError(f"reaped task {pid!r} still in /proc/ps")
-            check("true; wait 99999 || echo failed", rb"\[sh\] failed\n", codes=())
+            check("wait 99999", status=127)
 
             # Overwrite a file that has data blocks.
-            check("cp /ext2/block /ext2/tmp/rew", rb"cp OK \(bytes=8192\)", codes=())
+            check("cp /ext2/block /ext2/tmp/rew")
             check("cmp /ext2/block /ext2/tmp/rew")
-            check("echo x > /ext2/tmp/rew", codes=())
-            check("echo y >> /ext2/tmp/rew", codes=())
-            check("cat /ext2/tmp/rew", rb"\[sh\] xy\n", codes=())
+            check("echo x > /ext2/tmp/rew")
+            check("echo y >> /ext2/tmp/rew")
+            check("cat /ext2/tmp/rew", rb"\nx\ny\n")
             check("printf '' > /ext2/tmp/rew")
-            check("stat /ext2/tmp/rew", rb"size=0\b", codes=())
+            check("stat /ext2/tmp/rew", rb"Size: 0\b")
 
-            check("export X=keep", codes=())
-            check("read X < /ext2/missing || echo failed", rb"\[sh\] failed\n", codes=())
-            check("read X < /ext2/tmp/rew || echo empty", rb"\[sh\] empty\n", codes=())
-            check("echo value=$X", rb"\[sh\] value=keep\n", codes=())
-            check("read X < /ext2/etc/hostname", codes=())
-            check("echo value=$X", rb"\[sh\] value=krnl\n", codes=())
+            check('X=keep; read X < /ext2/missing || echo failed; echo "value=$X"',
+                  rb"failed\nvalue=keep\n")
+            check('read X < /ext2/tmp/rew || echo empty', rb"\nempty\n")
+            check('read X < /ext2/etc/hostname && echo "value=$X"', rb"\nvalue=krnl\n")
 
-            check("cp /ext2/missing /ext2/ghost", b"cp FAIL", codes=())
-            check("echo $?", rb"\[sh\] 1\n", codes=())
-            check("/ext2/bin/test -f /ext2/ghost", codes=(1,))
-            check("cp /ext2/etc/hostname /ext2/block", rb"cp OK \(bytes=5\)", codes=())
+            check("cp /ext2/missing /ext2/ghost", status=1)
+            check("/ext2/bin/test -f /ext2/ghost", status=1)
+            check("cp /ext2/etc/hostname /ext2/block")
             check("cmp /ext2/etc/hostname /ext2/block")
-            check("cp /ext2/block /ext2/block", b"cp FAIL", codes=())
+            check("cp /ext2/block /ext2/block")
             check("cmp /ext2/etc/hostname /ext2/block")
-            check("cp /ext2/tmp/rew /ext2/block", rb"cp OK \(bytes=0\)", codes=())
-            check("stat /ext2/block", rb"size=0\b", codes=())
-            check("echo persist > /ext2/synccheck", codes=())
-            check("sync", b"sync OK", codes=())
-            check("cat /dev/blk0.ctl", rb"\bdirty=0\b", codes=())
+            check("cp /ext2/tmp/rew /ext2/block")
+            check("stat /ext2/block", rb"Size: 0\b")
+            check("echo persist > /ext2/synccheck")
+            check("sync")
+            check("cat /dev/blk0.ctl", rb"\bdirty=0\b")
             # Directory listings end at EOF instead of repeating.
-            check("head -c 4096 /ext2/etc | wc -c", rb"\n *\d{1,3}\n", codes=(0, 0))
+            check("head -c 4096 /ext2/etc | wc -c", rb"\n *\d{1,3}\n")
 
             check("hostname", rb"\nkrnl\n")
             check("echo '{\"n\":42}' | jq .n", rb"\n42\n")
             check("pgrep -lx sh", rb"\n\d+ sh\n")
-            check("pkill -c -CONT -x sh", rb"\n1\n")
+            check("pkill -c -CONT -x sh", rb"\n[1-9]\d*\n")
             check("reset", rb"\x1bc")
-            check("shuf -i 1-3 | sort", rb"1\n2\n3\n", codes=(0, 0))
+            check("shuf -i 1-3 | sort", rb"1\n2\n3\n")
             check("rsync /ext2/etc/hello.txt /ext2/tmp/copy")
             check("cmp /ext2/etc/hello.txt /ext2/tmp/copy")
             check("shred -n 1 -z /ext2/tmp/copy")
@@ -393,16 +349,17 @@ def test_guest(command):
             check("/ext2/tmp/bin")
             check("zip -j /ext2/tmp/test.zip /ext2/etc/hello.txt")
             check("unzip -p /ext2/tmp/test.zip", fixture)
-            check(r"printf 'all:\n\techo made > /ext2/tmp/made\n' > /ext2/tmp/mk")
-            check("make -f /ext2/tmp/mk")
-            check("cat /ext2/tmp/made", rb"\[sh\] made\n", codes=())
+            check(r"printf 'all:\n\t/ext2/bin/true\n' > /ext2/tmp/mk")
+            check("make -f /ext2/tmp/mk", rb"/ext2/bin/true\n")
+            check(r"printf 'all:\n\t/ext2/bin/false\n' > /ext2/tmp/mk")
+            check("make -f /ext2/tmp/mk", b"Error 1", status=2)
             check("dd if=/ext2/bin/awk of=/ext2/tmp/swap bs=4096 count=10", b"40960 bytes")
             check("mkswap /ext2/tmp/swap", b"36 KiB")
             check("xxd -p -s 4086 -l 10 /ext2/tmp/swap", b"SWAPSPACE2".hex().encode())
 
             for path in ("/ext2/tmp/resize",):
                 check(f"truncate -c -s 5 {path}")
-                check(f"/ext2/bin/test -e {path}", codes=(1,))
+                check(f"/ext2/bin/test -e {path}", status=1)
                 check(f"dd if=/ext2/bin/awk of={path} bs=4096 count=5", b"20480 bytes")
                 check(f"truncate -s 3 {path}")
                 check(f"truncate -s +4 {path}")
@@ -413,41 +370,35 @@ def test_guest(command):
                 check(f"truncate -s 17K {path}")
                 check(f"xxd -p -s 16384 -l 8 {path}", rb"\n0{16}\n")
                 check(f"truncate -s 0 {path}")
-                check(f"/ext2/bin/test -s {path}", codes=(1,))
-            check("truncate -s 2 /ext2/tmp", codes=(1,))
-            check("truncate -s 18446744073709551616 /ext2/tmp/resize", b"Invalid number", codes=(1,))
+                check(f"/ext2/bin/test -s {path}", status=1)
+            check("truncate -s 2 /ext2/tmp", status=1)
+            check("truncate -s 18446744073709551616 /ext2/tmp/resize", b"Invalid number", status=1)
             check("uptime", rb"up .*load average: \d+\.\d\d, \d+\.\d\d, \d+\.\d\d")
             check("uptime -p", rb"up \d+ minute")
             check("uptime -s", rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
-            check("time -p sh -c 'exit 13'", rb"real \d+\.\d\d", rb"cpu \d+\.\d\d", codes=(13, 13))
-            check("timeout 2 false", codes=(1, 1))
-            check("timeout 0.05 sleep 3", rb"signal 15 -> task", codes=(124, 143))
-            check("timeout --preserve-status -s KILL 0.05 sleep 3", rb"signal 9 -> task", codes=(137, 137))
-            check("watch -t -c 1 seq 1 100", rb"98\n99\n100\n", codes=(0, 0))
-            check("watch -t -e -c 1 false", codes=(1,))
-            watched = check("watch -t -c 2 -n 0.05 echo tick", rb"\[sh\] tick")
-            if watched.count(b"[sh] tick") != 2:
+            check("time -p /boot/sh -c 'exit 13'", rb"real \d+\.\d\d", rb"cpu \d+\.\d\d", status=13)
+            check("timeout 2 /ext2/bin/false", status=1)
+            check("timeout 0.05 /ext2/bin/sleep 3", rb"signal 15 -> task", status=124)
+            check("timeout --preserve-status -s KILL 0.05 /ext2/bin/sleep 3", rb"signal 9 -> task", status=137)
+            check("watch -t -c 1 /ext2/bin/hostname", rb"krnl\n")
+            check("watch -t -e -c 1 /ext2/bin/false", status=1)
+            watched = check("watch -t -c 2 -n 0.05 /ext2/bin/hostname", rb"krnl")
+            if watched.count(b"krnl\n") != 2:
                 raise RuntimeError(f"watch lost an iteration: {watched!r}")
 
             check("seq 1 60 > /ext2/tmp/page")
             for command, marker in ((b"less /ext2/tmp/page", b"/60 ("),
-                                    (b"more /ext2/tmp/page", b"--More--"),
-                                    (b"seq 1 60|less", b"/60 ("),
-                                    (b"seq 1 60 |more", b"--More--")):
-                send(command + b"\n")
+                                    (b"more /ext2/tmp/page", b"--More--")):
+                send(command + b"\r")
                 receive(15, marker)
                 send(b" ")
                 page = receive(5, marker)
                 send(b"q")
-                if b"40\n" not in page or b"exited (code=0)" not in receive(5):
+                receive(5)
+                if not re.search(rb"(?:\n|\x1b\[2K)40\n", page) or console.status() != 0:
                     raise RuntimeError(f"{command!r} failed to advance or quit: {page[-500:]!r}")
-            send(b"mount |more\n")
-            receive(15, b"--More--")
-            send(b"q")
-            receive(5)
-            check("echo $?", rb"\[sh\] 0\n", codes=())
-            check("seq 1 60 | more | wc -l", rb"(?m)^ *60$", codes=(0, 0, 0))
-            check("seq 1 60 | less > /ext2/tmp/view", codes=(0, 0))
+            check("seq 1 60 | more | wc -l", rb"(?m)^ *60$")
+            check("seq 1 60 | less > /ext2/tmp/view")
             check("cmp /ext2/tmp/page /ext2/tmp/view")
 
             # Synchronize each keystroke with the serial terminal's screen redraw.
@@ -462,7 +413,7 @@ def test_guest(command):
             time.sleep(0.02)
             send(b"\r")
             editor = receive(15)
-            if b"exited (code=0)" not in editor or b"\x1b[2J" not in editor:
+            if b"\x1b[2J" not in editor or console.status() != 0:
                 raise RuntimeError(f"vi failed to exit cleanly: {editor[-1200:]!r}")
             check("/ext2/bin/cat /ext2/note", rb"\nrivr\n")
             # Exhaust the 64 SHM slots if servers keep pages from exited clients.

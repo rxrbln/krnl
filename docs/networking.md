@@ -170,7 +170,8 @@ To test in a disposable x86_64 guest, run the following from the repository root
 uses QEMU, mke2fs and debugfs, and verifies the saved files with host tcpdump when installed.
 
 ```sh
-make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_tcpdump.elf
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage \
+    build/x86_64/user/ext2_{cat,kill,ping,sync,tcpdump}.elf
 python3 scripts/test-tcpdump.py
 ```
 

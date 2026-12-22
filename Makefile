@@ -1256,7 +1256,7 @@ ifneq ($(ARCH),mips64)
 comma := ,
 test-rivr:
 	$(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) $(TARGET) $(RIVR_TEST_DISK)
-	+python3 scripts/test-rivr.py $(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) \
+	+python3 scripts/test-rivr.py $(MAKE) --no-print-directory INTERACTIVE=1 CMDLINE= DISK_IMG=$(RIVR_TEST_DISK) \
 		'QEMUFLAGS=$(subst file=$(DISK_IMG),snapshot=on$(comma)file=$(RIVR_TEST_DISK),$(QEMUFLAGS))' run
 endif
 

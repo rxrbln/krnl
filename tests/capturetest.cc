@@ -1,4 +1,4 @@
-// Guest regression checks for /net/<interface>/capture on the test-rivr disk.
+// Guest regression checks for /dev/net/<interface>/capture on the test-rivr disk.
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/capture.h"

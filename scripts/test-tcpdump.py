@@ -7,13 +7,14 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
-import select
 import socket
 import shutil
 import struct
 import subprocess
 import tempfile
 import time
+
+from rivr_console import RivrConsole
 
 
 def fixtures(root):
@@ -67,23 +68,23 @@ def isolated_driver(nic):
 
 
 def guest(vm, upstream, wire, nic, isolated):
-    def command(line, *expected, wait_for=None, prompt=True):
+    console = RivrConsole(vm)
+    console.mount_disk("/dev/blk0")
+
+    def command(line, *expected, wait_for=None, status=None):
         if line:
-            vm.stdin.write(line.encode() + b"\r")
-            vm.stdin.flush()
-        body = bytearray()
-        deadline = time.monotonic() + 25
-        while (prompt and b"krnl$ " not in body) or (wait_for and wait_for not in body):
-            left = deadline - time.monotonic()
-            if left <= 0 or not select.select([vm.stdout], [], [], left)[0]:
-                raise TimeoutError(f"{line}: {body[-800:]!r}")
-            data = os.read(vm.stdout.fileno(), 8192)
-            if not data:
-                raise RuntimeError(f"guest exited: {body[-800:]!r}")
-            body.extend(data)
+            console.send(line.encode() + b"\r")
+        body = b""
+        if wait_for:
+            body = console.receive(25, wait_for) + wait_for
+        if console.prompt + b"\x1b[K" not in body:
+            body += console.receive(25)
+        body = re.sub(rb"\[kern\] [^\n]*\n", b"", body)
         for token in expected:
             if token not in body:
                 raise RuntimeError(f"{line}: missing {token!r} in {body!r}")
+        if status is not None and (actual := console.status()) != status:
+            raise RuntimeError(f"{line}: expected status {status}, got {actual}: {body!r}")
         return body
 
     def wait_until(line, token):
@@ -93,22 +94,21 @@ def guest(vm, upstream, wire, nic, isolated):
                 raise TimeoutError(f"{line}: {body!r}")
             time.sleep(0.1)
 
-    command("")
     if nic.startswith("usb-"):
-        command("cat /net/eth0/status", b"driver " + nic.encode())
+        command("cat /dev/net/eth0/status", b"driver " + nic.encode())
     if isolated:
         bus = "usb"
         if not nic.startswith("usb-"):
-            info = command("cat /net/eth0/status", b" pci ")
+            info = command("cat /dev/net/eth0/status", b" pci ")
             bus = re.search(rb" pci (\S+)", info)[1].decode()
         caps = "" if bus == "usb" else " srv"
-        command("echo detach eth0 > /net/ctl")
-        command(f"echo spawn {bus} {isolated_driver(nic)}{caps} > /dev/drivers")
+        command("(echo detach eth0 > /dev/net/ctl)")
+        command(f"(echo spawn {bus} {isolated_driver(nic)}{caps} > /dev/drivers)")
         wait_until("cat /dev/ether0/addr", b"52:54:00:12:34:56")
         command("capturetest --isolated", b"Isolated control passed")
-        command("echo scan > /net/ctl")
-        wait_until("cat /net/eth0/status", b"inet 10.0.2.15/")
-        command("cat /net/eth0/status", b"driver ether-ipc")
+        command("(echo scan > /dev/net/ctl)")
+        wait_until("cat /dev/net/eth0/status", b"inet 10.0.2.15/")
+        command("cat /dev/net/eth0/status", b"driver ether-ipc")
     # A local socket on the QEMU hub supplies fixed test frames. No host
     # interface, bridge or elevated host privileges are involved.
     def send_frame(mac, seq):
@@ -120,7 +120,7 @@ def guest(vm, upstream, wire, nic, isolated):
     def status(readers):
         deadline = time.monotonic() + 3
         while True:
-            body = command("cat /net/eth0/status", b" frames ")
+            body = command("cat /dev/net/eth0/status", b" frames ")
             count = re.search(rb"promisc readers (\d+)", body)
             if (int(count[1]) if count else 0) == readers and b"reset pending" not in body:
                 return int(re.search(rb"rx (\d+) frames", body)[1])
@@ -138,10 +138,10 @@ def guest(vm, upstream, wire, nic, isolated):
             raise RuntimeError("receive filter was not restored on controller exit")
 
     if upstream:
-        command("tcpdump --version", b"tcpdump version 4.99.7", b"libpcap version 1.11.1", b"krnl /net")
+        command("tcpdump --version", b"tcpdump version 4.99.7", b"libpcap version 1.11.1", b"krnl /dev/net")
         command("tcpdump -D", b".eth0 ", b".lo ")
-        command("tcpdump -p -i missing", b"No such device", b"code=1")
-        command("tcpdump -Z nobody -D", b"-Z is not supported", b"code=1")
+        command("tcpdump -p -i missing", b"No such device", status=1)
+        command("tcpdump -Z nobody -D", b"-Z is not supported", status=1)
         command("tcpdump -nn -r /ext2/test.pcapng arp", b"ARP, Request who-has 192.0.2.2")
         command('tcpdump -nn -r /ext2/test.pcap "ip6 and host ::1"', b"ICMP6, echo request")
         command('tcpdump -nn -r /ext2/test.pcap "vlan and udp dst port domain"', b"test.example.")
@@ -150,7 +150,7 @@ def guest(vm, upstream, wire, nic, isolated):
         if filtered.count(b"00:00:01.") != 2:
             raise RuntimeError(f"unexpected BPF result: {filtered!r}")
         for path in ("bad", "short"):
-            command("tcpdump -nn -r /ext2/" + path, b"pcap_loop:", b"code=1")
+            command("tcpdump -nn -r /ext2/" + path, b"pcap_loop:", status=1)
         command('tcpdump -p -i eth0 -Q in -nn -c 1 "icmp and host 10.0.2.2" &', wait_for=b"snapshot length")
         command("ping 10.0.2.2", b"ICMP echo reply", wait_for=b"1 packet captured")
         command("wait")
@@ -165,16 +165,16 @@ def guest(vm, upstream, wire, nic, isolated):
         first = command("tcpdump -c 1 -r /ext2/test.pcap tcp", b"TCP Flags")
         if first.count(b"TCP Flags") != 1:
             raise RuntimeError(f"count ignored: {first!r}")
-        command("tcpdump -r /ext2/test.pcap port 65536", b"usage:", b"code=1")
+        command("tcpdump -r /ext2/test.pcap port 65536", b"usage:", status=1)
         for path in ("bad", "short"):
-            command("tcpdump -r /ext2/" + path, b"invalid, truncated", b"code=1")
+            command("tcpdump -r /ext2/" + path, b"invalid, truncated", status=1)
 
-    command("tcpdump -i lo -nn -c 2 icmp &", b"bg pid=", wait_for=b"snapshot length 65535")
+    command("tcpdump -i lo -nn -c 2 icmp &", wait_for=b"snapshot length 65535")
     command("ping 127.0.0.1", b"ICMP echo request", b"ICMP echo reply", wait_for=b"2 packets captured")
     command("wait")
     for interface, target in (("lo", "127.0.0.1"), ("eth0", "10.0.2.2")):
         path = f"/ext2/{interface}.pcap"
-        command(f"tcpdump -i {interface} -s 48 -c 2 -w {path} icmp &", b"bg pid=", wait_for=b"snapshot length 48")
+        command(f"tcpdump -i {interface} -s 48 -c 2 -w {path} icmp &", wait_for=b"snapshot length 48")
         command("ping " + target, b"icmp_echo_reply", wait_for=b"2 packets captured")
         command("wait")
         replay = command(f"tcpdump -nn -X -r {path}", b"ICMP echo request", b"ICMP echo reply", b"0x0000")
@@ -183,7 +183,7 @@ def guest(vm, upstream, wire, nic, isolated):
 
     for name, flag, count in (("normal", "-p", 1), ("both", "", 2), ("one", "", 1)):
         command(f"tcpdump {flag} -i eth0 -nn -c {count} -w /ext2/{name}.pcap udp dst port 45678 &",
-                b"bg pid=", wait_for=b"snapshot length")
+                wait_for=b"snapshot length")
     status(2)
     send_frame(other, 1)
     status(1)
@@ -197,14 +197,10 @@ def guest(vm, upstream, wire, nic, isolated):
     command("wait")
     if status(0) - before >= 8:
         raise RuntimeError("receive filter was not restored")
-    command("tcpdump -i eth0 -nn udp dst port 45678", wait_for=b"snapshot length", prompt=False)
-    # The child can print before the shell has handed it the foreground terminal.
-    time.sleep(0.3)
-    vm.stdin.write(b"\x03")
-    vm.stdin.flush()
-    command("", b"0 packets captured", b"code=0")
+    command("exec tcpdump -i eth0 -nn udp dst port 45678 &", wait_for=b"snapshot length")
+    command('pid=$!; kill -INT "$pid" && wait "$pid"', b"0 packets captured", status=0)
     status(0)
-    command("sync", b"sync OK")
+    command("sync", status=0)
 
 
 def test(directory, nic, upstream, isolated):
@@ -212,6 +208,8 @@ def test(directory, nic, upstream, isolated):
     (root / "bin").mkdir(parents=True)
     binary = "ports/build/x86_64/tcpdump/tcpdump" if upstream else "build/x86_64/user/ext2_tcpdump.elf"
     shutil.copy(binary, root / "bin/tcpdump")
+    for utility in ("cat", "kill", "ping", "sync"):
+        shutil.copy(f"build/x86_64/user/ext2_{utility}.elf", root / "bin" / utility)
     if isolated:
         driver = isolated_driver(nic)
         shutil.copy("build/x86_64/user/ext2_capturetest.elf", root / "bin/capturetest")
@@ -225,7 +223,7 @@ def test(directory, nic, upstream, isolated):
             "-serial", "stdio", "-monitor", "none", "-no-reboot",
             "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-pci,drive=hd0,disable-modern=on",
             "-netdev", "user,id=user0", "-netdev", "hubport,id=slirp,hubid=0,netdev=user0",
-            "-kernel", "build/x86_64-efi/krnl.bzImage", "-append", "root=/dev/blk0"]
+            "-kernel", "build/x86_64-efi/krnl.bzImage", "-append", ""]
     wire, peer = socket.socketpair()
     with wire, peer, ExitStack() as stack:
         adapter = None
