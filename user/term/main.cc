@@ -5,6 +5,7 @@
 #include "abi/drm.h"
 #include "abi/endian.h"
 #include "abi/input.h"
+#include "abi/tty.h"
 #include "common/ring_client.h"
 #include "common/terminal_input.h"
 #include "usr/usr.h"
@@ -718,6 +719,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_ctl),
                                            reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 19));
     }
+    auto publish_size = [&] {
+        if (pty_m < 0) return;
+        const abi::TtyWindow window{static_cast<uint16_t>(g_grid_rows), static_cast<uint16_t>(g_grid_cols),
+                                    static_cast<uint16_t>(width), static_cast<uint16_t>(height)};
+        __builtin_memcpy(shm_buf, &window, sizeof(window));
+        auto sq = usr::make_sqe(abi::OpCode::kTtyControl, static_cast<uint32_t>(pty_m), 0, sizeof(window),
+                                static_cast<uint32_t>(abi::TtyControl::kSetWindow), 20);
+        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        sq.aux[0] = static_cast<uint32_t>(shm_id);
+        (void)usr::call_service(ring, sq);
+    };
+    if (!once_mode) publish_size();
     int32_t sh_pid = -1;
     if (!once_mode && pty_m >= 0) {
         static constexpr char kShMod[]  = "sh";
@@ -1119,6 +1132,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             running = false;
             return;
         }
+        publish_size();
         if (have_bar) update_bar();
         cursor_drawn = false;
         ts.cy = g_cur_row * g_font_h;
