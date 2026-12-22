@@ -81,15 +81,26 @@ def test_guest(command):
             if not total or used + available != total:
                 raise RuntimeError(f"inconsistent df counters: {row.group()!r}")
 
-        def check_tab(prefix, expected, choices=None):
-            console.send(prefix + b"\t")
-            redraw = console.receive(5, b"\x1b[K")
-            if not redraw.endswith(console.prompt + expected):
-                raise RuntimeError(f"Tab after {prefix!r}: expected {expected!r}, got {redraw!r}")
-            if choices and choices not in redraw.splitlines():
-                raise RuntimeError(f"Tab after {prefix!r}: missing choices {choices!r}: {redraw!r}")
+        def check_tab(prefix, *lines, legacy=None):
+            console.send(prefix)
+            cycling = True
+            for index, expected in enumerate(lines):
+                console.send(b"\t")
+                redraw = console.receive(5, b"\x1b[K")
+                # The pinned shell expands the common prefix, then lists choices.
+                if index == 0 and legacy and redraw.endswith(console.prompt + legacy[0]):
+                    common, choices = legacy
+                    console.send(b"\t")
+                    listing = console.receive(5, b"\x1b[K")
+                    if choices not in listing.splitlines() or not listing.endswith(console.prompt + common):
+                        raise RuntimeError(f"Tab after {common!r}: unexpected choices {listing!r}")
+                    cycling = False
+                    break
+                if not redraw.endswith(console.prompt + expected):
+                    raise RuntimeError(f"Tab after {prefix!r}: expected {expected!r}, got {redraw!r}")
             console.send(b"\x03")
             console.receive(5)
+            return cycling
 
         fixture = b"hello from real Linux ext2!"
         try:
@@ -120,8 +131,10 @@ def test_guest(command):
             check_tab(b"ls /ext2/tmp/tab/o", b"ls /ext2/tmp/tab/one ")
             check("echo x > /ext2/tmp/tab/alpine")
             check("echo x > /ext2/tmp/tab/alpha")
-            check_tab(b"ls /ext2/tmp/tab/a", b"ls /ext2/tmp/tab/alp")
-            check_tab(b"ls /ext2/tmp/tab/alp", b"ls /ext2/tmp/tab/alp", b"alpha  alpine")
+            if check_tab(b"ls /ext2/tmp/tab/a", b"ls /ext2/tmp/tab/alpha", b"ls /ext2/tmp/tab/alpine",
+                         b"ls /ext2/tmp/tab/alpha", legacy=(b"ls /ext2/tmp/tab/alp", b"alpha  alpine")):
+                check_tab(b"cat /dev/net/", b"cat /dev/net/arp", b"cat /dev/net/ctl", b"cat /dev/net/dhcp")
+                check_tab(b"cat /dev/net/ip", b"cat /dev/net/ip", b"cat /dev/net/ip6", b"cat /dev/net/ip")
             check_tab(b"lspc", b"lspci ")
             check('echo "blah blah" > "$TMPDIR/afile"')
             check('echo " > more" >> "$TMPDIR/afile"')
@@ -292,7 +305,8 @@ def test_guest(command):
             check("echo 'a b' | tsort", rb"\ba\nb\n")
             check(r"printf '        b\n' | unexpand", rb"\tb\n")
             check("echo 3 | xargs /ext2/bin/seq 1", rb"1\n2\n3\n")
-            check("seq 1 16 | xargs /ext2/bin/echo", rb"13 14\n15 16\n")
+            # Fixed-size argv splits after 14 operands. Dynamic argv fits all 16.
+            check("seq 1 16 | xargs /ext2/bin/echo", rb"\n1 2 3 4 5 6 7 8 9 10 11 12 13 14[ \n]15 16\n")
             check("xxd -p /ext2/etc/hostname", b"6b726e6c0a")
             check("yes ok | head -n 2", rb"ok\nok\n")
 
