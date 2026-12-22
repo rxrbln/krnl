@@ -1310,13 +1310,17 @@ struct dirent* readdir(DIR* d) {
         ++d->pos;
     }
     if (d->pos >= d->len) return nullptr;
-    size_t k = 0;
+    const size_t start = d->pos;
     while (d->pos < d->len && d->buf[d->pos] != '\0') {
-        if (k + 1 < sizeof(d->ent.d_name)) d->ent.d_name[k++] = d->buf[d->pos];
         ++d->pos;
     }
-    d->ent.d_name[k] = '\0';
-    d->ent.d_type = (k > 0 && d->ent.d_name[k - 1] == '/') ? DT_DIR : DT_REG;
+    // The listing encodes directories with a trailing slash.
+    const bool is_dir = d->buf[d->pos - 1] == '/';
+    size_t len = d->pos - start - (is_dir ? 1u : 0u);
+    if (len >= sizeof(d->ent.d_name)) len = sizeof(d->ent.d_name) - 1;
+    memcpy(d->ent.d_name, d->buf + start, len);
+    d->ent.d_name[len] = '\0';
+    d->ent.d_type = is_dir ? DT_DIR : DT_REG;
     return &d->ent;
 }
 
