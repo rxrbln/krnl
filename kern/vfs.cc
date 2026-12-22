@@ -1450,7 +1450,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     msg.client_id = t->pid;
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
-    msg.file_offset = op_flags;
+    msg.file_offset = op == abi::OpCode::kStat ? op_flags & abi::kStatNoFollow : op_flags;
     if (op == abi::OpCode::kFileControl) {
         shm_grant(svc.owner_task_idx, payload);
         msg.file_offset |= static_cast<uint64_t>(payload) << 32;
@@ -1516,7 +1516,10 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
             return static_cast<int32_t>(t->pending_ipc_svc + 1); // device identity within this boot
         if (op == abi::OpCode::kStat && st >= 0) {
             const uint32_t u = static_cast<uint32_t>(st), size = (u & 0x0FFFFFFFu) | t->pending_stat_high;
-            return put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
+            const int32_t rc = put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
+            if (rc == 0 && (sqe.op_flags & abi::kStatMode) && (t->pending_stat_mode & abi::kStatModeValid))
+                return t->pending_stat_mode;
+            return rc;
         }
         return st;
     }

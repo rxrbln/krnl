@@ -255,6 +255,8 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         t.pending_ipc_done = true;
         t.pending_ipc_status = reply_status;
         t.pending_stat_high = stat_high;
+        t.pending_stat_mode = reply && reply->aux[0] == abi::kReplyStat
+            ? static_cast<uint16_t>(reply->aux[2] & (abi::kStatModeValid | 07777u)) : 0;
         t.pending_ipc_flags = 0;
         if (pass_cap != 0) {
             const int32_t nfd = alloc_fd(&t, FdKind::kCap, pass_cap, abi::kOpenCloseOnExec, 0, 0);

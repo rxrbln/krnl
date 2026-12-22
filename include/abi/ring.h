@@ -257,6 +257,10 @@ inline constexpr uint32_t kCreateModeMask = 0777u;
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
 // kStat on a path: writes its resolved filesystem mount point (including NUL) to aux[0], of capacity aux[1].
 inline constexpr uint32_t kStatMount = 1u << 1;
+// Opt in to a positive success result when the server supplies permissions.
+// A zero result still means success with no mode information.
+inline constexpr uint32_t kStatMode = 1u << 2;
+inline constexpr uint32_t kStatModeValid = 1u << 12; // low 12 bits are POSIX permissions
 
 inline constexpr bool must_create(uint32_t flags) {
     return (flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive);
@@ -362,6 +366,7 @@ inline constexpr uint64_t kReplyWorking = 2u;
 // the new client fd + 1 is returned in Cqe::flags (0 if none).
 inline constexpr uint64_t kReplyPassFd = 3u;
 // kStat keeps kind and low 28 size bits in status. aux[1] supplies the remaining four size bits.
+// Optional aux[2] = kStatModeValid | permissions, including for mode 0000.
 inline constexpr uint64_t kReplyStat = 4u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 

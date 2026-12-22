@@ -584,6 +584,7 @@ struct Task {
     Vma pending_map;
     bool pending_map_choose_va;
     uint32_t pending_stat_high;
+    uint16_t pending_stat_mode;
     uint32_t pending_ipc_flags;
     uint32_t cqe_flags;
     uint16_t pending_ipc_svc;
