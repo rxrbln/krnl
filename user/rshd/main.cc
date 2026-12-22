@@ -506,11 +506,19 @@ private:
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 2u, 4);
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
         sp.aux[1] = usr::cstr_len(args);
+        const int32_t slave = open(args + n, abi::kOpenRead | abi::kOpenWrite);
+        if (slave < 0) {
+            fail_session(s, "cannot open pseudo-terminal slave");
+            return;
+        }
+        sp.op_flags |= abi::kSpawnTty;
+        sp.offset = slave;
         // sh --pty does not use descriptor 0 or pass it on, so the pipe hangs up when sh ends.
         int32_t ends[2] = {-1, -1};
         const int32_t made = usr::pipe(ring_, ends);
         sp.aux[2] = abi::spawn_stdio(ends[1], -1);
         const int32_t pid = made < 0 ? made : usr::ring_call(ring_, sp);
+        usr::close(ring_, slave);
         if (ends[1] >= 0) usr::close(ring_, ends[1]);
         s.exit_fd = ends[0];
         if (pid < 0) {

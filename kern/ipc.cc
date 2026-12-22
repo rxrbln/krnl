@@ -254,6 +254,9 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         t.blocked_needs_reply = false;
         t.pending_ipc_done = true;
         t.pending_ipc_status = reply_status;
+        if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen))
+            t.pending_tty_generation = reply && reply->aux[0] == abi::kReplyTerminal
+                ? static_cast<uint32_t>(reply->aux[1]) : 0;
         t.pending_stat_high = stat_high;
         t.pending_ipc_flags = 0;
         if (pass_cap != 0) {
@@ -607,7 +610,9 @@ void notify_service_close(Task& t, size_t fd_idx) {
             if (fi != fd_idx && service_of(e) == server && e.server_fid == fd.server_fid) return;
         }
     }
-    (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kClose, svc.file_control ? t.pid : t.id, fd.server_fid, 0, t.uid, t.gid});
+    // Different opens of the same PTY end share a fid but have separate poll tokens.
+    (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kClose, svc.file_control ? t.pid : t.id,
+                                               fd.server_fid, svc.polls ? fd.file : 0, t.uid, t.gid});
 }
 
 // Closes what a descriptor names; tasks that poll it look again.

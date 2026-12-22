@@ -844,7 +844,7 @@ int open(const char* path, int flags, ...) {
         return static_cast<int>(r);
     }
     errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE :
-            r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : ENOENT;
+            r == abi::kErrNoXio ? ENXIO : r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : ENOENT;
     return -1;
 }
 

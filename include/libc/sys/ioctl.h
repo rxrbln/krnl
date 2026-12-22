@@ -12,6 +12,8 @@ extern "C" {
 
 #define TIOCGWINSZ    0x5413u
 #define TIOCSWINSZ    0x5414u
+#define TIOCSCTTY     0x540eu
+#define TIOCNOTTY     0x5422u
 
 struct winsize {
     uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel;

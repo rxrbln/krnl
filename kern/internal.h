@@ -368,6 +368,12 @@ struct FdEntry {
     uint32_t server_fid;
     uint32_t file; // entry of g_open_files once it is needed, 0 before
     uint32_t epoch; // of the server, see service_of()
+    uint32_t tty_generation = 0; // nonzero only for a controllable slave
+};
+
+// Weak identity, not an open file. It must not keep a PTY alive after logout.
+struct ControllingTty {
+    uint32_t service, epoch, fid, generation;
 };
 
 // What a kServePoll server told about a file.
@@ -543,6 +549,7 @@ struct Task {
     bool cpu_probe_restore = false;
     hal::AspaceId aspace;
     FdTable fds;
+    ControllingTty ctty{}; // process leader only
     uint32_t ns; // entry of g_namespaces, 0 = only the global binds
     kern::PageArray owned;
     hal::VirtAddr pinned_ring_va;
@@ -589,6 +596,7 @@ struct Task {
     uint16_t pending_ipc_svc;
     uint8_t pending_ipc_op;
     uint32_t pending_open_flags, pending_open_epoch;
+    uint32_t pending_tty_generation;
     uint32_t pending_path_shm;
     int32_t chain_fd_plus1;
     int32_t chain_err;
@@ -1095,6 +1103,7 @@ hal::Word pc_caller(hal::Word fp);
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags);
 void tlb_shootdown_broadcast(uint32_t aspace);
 ServiceEndpoint* service_of(const FdEntry& fd);
+int32_t controlling_tty(Task& process, uint64_t fd, ControllingTty& out);
 int32_t no_service(const FdEntry& fd);
 void service_drained(size_t idx);
 Pipe* active_pipe(uint32_t idx);
@@ -1226,7 +1235,7 @@ bool fill_ipc_rename_paths(Task* t, const ServiceEndpoint& svc, abi::IpcMsg& msg
 bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::String& out);
 bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& out);
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
-                     bool* should_resched);
+                     bool* should_resched, const ControllingTty* tty = nullptr);
 struct BuiltinEntry {
     FdKind kind = FdKind::kNone;
     uint32_t fid = 0;

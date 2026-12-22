@@ -1017,6 +1017,14 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 
 ## 34. Terminals, Pipelines & Storage Robustness (PRs #14–#24)
 
+- **Controlling terminal**: Opening `/dev/tty` uses the caller's terminal independently of
+  descriptors 0–2. The shell launcher sets `kSpawnTty` with the read/write terminal fd in
+  `offset`. Ordinary spawns and forks inherit the association, exec preserves it, and
+  `kSpawnDetach` clears it for a new child. A process can attach or detach with
+  `TIOCSCTTY` or `TIOCNOTTY` on the terminal. This is per process, without POSIX job control.
+  The association does not hold a slave open. The kernel checks the server epoch and
+  cons-srv checks the PTY generation and hangup state before each reopen. A missing or
+  revoked terminal gives `ENXIO`. Use `/dev/cons` for the system console.
 - **Terminal query** (`abi::OpCode::kIsatty` = 53, `abi::kServeTerminal`): servers registered with
   `kServeTerminal` answer `kIsatty` per descriptor (PTY slave 1, master 0; console and UART 1). The kernel
   answers 0 for files, pipes and services without the flag, and 1 for the unbound stdio of a console

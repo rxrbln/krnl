@@ -1013,6 +1013,59 @@ bool wait_window_change() {
     return g_winches == 1;
 }
 
+// Run with all standard streams redirected. Only the controlling terminal
+// identifies the right slave, including across a fork followed by exec.
+int check_ctty(bool detached) {
+    const int fd = open("/dev/tty", O_RDWR);
+    if (detached) {
+        if (fd < 0) return errno == ENXIO ? 0 : 1;
+        close(fd);
+        return 1;
+    }
+    if (fd < 0 || !isatty(fd) || (fcntl(fd, F_GETFL) & O_NONBLOCK)) return 2;
+    if (write(fd, "T", 1) != 1 || ioctl(fd, TIOCNOTTY) != 0) return 3;
+    close(fd);
+    return check_ctty(true);
+}
+
+void controlling_terminal(int master, int slave, int ctl) {
+    check(ioctl(master, TIOCSCTTY, 0) == -1 && errno == ENOTTY &&
+          ioctl(ctl, TIOCSCTTY, 0) == -1 && errno == ENOTTY, "reject master and control", master);
+    check(ioctl(slave, TIOCSCTTY, 0) == 0, "attach slave", slave);
+    int ends[2];
+    if (pipe(ends) < 0) return check(false, "ctty pipe", errno);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (dup2(ends[0], 0) != 0 || dup2(ends[1], 1) != 1 || dup2(ends[1], 2) != 2) _exit(99);
+        close(master);
+        close(slave);
+        close(ctl);
+        char* const args[] = {const_cast<char*>("filetest"), const_cast<char*>("--ctty"), nullptr};
+        execv(kProgram, args);
+        _exit(100);
+    }
+    int status = -1;
+    char c = 0;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0 &&
+          read(master, &c, 1) == 1 && c == 'T', "controlling tty after fork and exec", status);
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const char* args = mode == 2 ? "filetest --detached" : "filetest --ctty";
+        const uint32_t flags = mode == 2 ? abi::kSpawnDetach : mode == 1 ? abi::kSpawnTty : 0;
+        auto sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>("filetest"), 8, flags, 0);
+        sp.offset = slave;
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+        sp.aux[1] = strlen(args);
+        sp.aux[2] = abi::spawn_stdio(ends[0], ends[1], ends[1]);
+        const int child = usr::ring_call(ring, sp);
+        check(child > 0 && waitpid(child, &status, 0) == child && status == 0 &&
+              (mode == 2 || (read(master, &c, 1) == 1 && c == 'T')), "spawn controlling tty", mode);
+    }
+    close(ends[0]);
+    close(ends[1]);
+}
+
 void terminals() {
     char buf[80]{};
     const int ctl = open("/dev/pts/ptmx", O_RDWR);
@@ -1123,10 +1176,22 @@ void terminals() {
         close(other_master);
         check(poll(&p, 1, 0) == 0, "other master close leaves the PTY open", slave);
     }
+    // Reopening and closing the same slave must leave the poll above subscribed.
+    const int previous = open("/dev/tty", O_RDWR);
+    controlling_terminal(master, slave, ctl);
     close(master);
+    check(check_ctty(true) == 0, "hangup revokes controlling tty", index);
     check(poll(&p, 1, 100) == 1 && (p.revents & POLLHUP) && read(slave, buf, sizeof(buf)) == 0, "PTY hangup", slave);
     close(slave);
     close(ctl);
+    const int next = open("/dev/pts/ptmx", O_RDWR);
+    check(next >= 0 && read(next, buf, sizeof(buf) - 1) >= 5 && atoi(buf + 4) == index &&
+          check_ctty(true) == 0, "reused PTY does not inherit controlling tty", index);
+    if (next >= 0) close(next);
+    if (previous >= 0) {
+        check(ioctl(previous, TIOCSCTTY, 0) == 0, "restore controlling tty", previous);
+        close(previous);
+    }
 }
 
 int serial_terminal() {
@@ -1180,6 +1245,8 @@ extern "C" int main(int argc, char** argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--serial") == 0) return serial_terminal();
     if (argc > 1 && strcmp(argv[1], "--serial-resize") == 0) return serial_resize();
+    if (argc > 1 && strcmp(argv[1], "--ctty") == 0) return check_ctty(false);
+    if (argc > 1 && strcmp(argv[1], "--detached") == 0) return check_ctty(true);
     if (argc > 1 && strcmp(argv[1], "--tty") == 0) {
         terminals();
         printf(g_bad ? "[filetest] POSIX tty FAIL\n" : "[filetest] POSIX tty OK\n");

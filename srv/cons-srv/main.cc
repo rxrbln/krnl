@@ -516,7 +516,15 @@ public:
                 });
         }
         report();
-        if (!parked) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, status, 103));
+        if (!parked) {
+            auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, status, 103);
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen) && static_cast<int32_t>(status) > 0 &&
+                (status - 1u) % 3u == kSlave) {
+                reply.aux[0] = abi::kReplyTerminal;
+                reply.aux[1] = ptys_[(status - 1u) / 3u]->generation;
+            }
+            usr::ring_call(*ring_, reply);
+        }
         signal(resize_pid, abi::kSigWinch);
     }
 
@@ -589,10 +597,12 @@ private:
         ParkedReads readers; // of the slave
         uint32_t idx = 0, fg_pid = 0, owner = 0;
         uint32_t opens[3]{};
+        uint32_t generation = 1;
         Terminal tty{};
         bool hup = false, used = false, fixed = false;
 
         void reset() {
+            if (++generation == 0) ++generation;
             m2s.clear();
             m2s.set_raw(false);
             s2m.clear();
@@ -629,6 +639,16 @@ private:
     }
 
     uint32_t open(const abi::IpcMsg& msg) {
+        // A controlling terminal is a weak reference. Validate and acquire
+        // the slave in one operation, before its slot can be reused.
+        if (msg.fid) {
+            const uint32_t idx = (msg.fid - 1u) / 3u;
+            if (idx >= ptys_.size() || msg.fid != fid(idx, kSlave)) return abi::kErrNoXio;
+            Pty& p = *ptys_[idx];
+            if (!p.used || p.hup || p.generation != (msg.file_offset >> 32)) return abi::kErrNoXio;
+            ++p.opens[kSlave];
+            return msg.fid;
+        }
         const char* path = msg.data;
         const size_t len = (msg.len < sizeof(msg.data)) ? msg.len : sizeof(msg.data);
         auto is = [&](size_t off, const char* w) {
@@ -841,7 +861,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (dev.io_port != 0) (void)parport::probe(lp0);
 
     // Per-port UART driver instances (/dev/ttyS0..3 and /dev/ttyS0ctl..3ctl).
-    // uarts[0] is backed by the primary console UART (also aliased at /dev/cons and /dev/tty).
+    // uarts[0] is backed by the primary console UART (/dev/cons; the VFS resolves /dev/tty per process).
     constexpr uint32_t kRxLimit = 4096;    // one client SHM page: the longest line a read can return
     constexpr uint32_t kStageLimit = 4096; // received during transmit, before the line discipline ran
     constexpr size_t kMaxUarts = 4;

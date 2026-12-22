@@ -460,7 +460,7 @@ bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& o
 
 // Queues kOpen for sub on a service and blocks the task until its reply (fid or error).
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
-                     bool* should_resched) {
+                     bool* should_resched, const ControllingTty* tty) {
     ServiceEndpoint& svc = g_services[svc_idx];
     if (!svc.room()) return wait_service_space(t, svc_idx, abi::OpCode::kOpen, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
@@ -471,7 +471,10 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
     msg.file_offset = sqe.op_flags & ~abi::kOpenCloseOnExec;
-    msg.fid = 0;
+    if (tty) {
+        msg.fid = tty->fid;
+        msg.file_offset |= static_cast<uint64_t>(tty->generation) << 32;
+    }
     if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
         return abi::kErrNoMem;
     }
@@ -1376,6 +1379,18 @@ int32_t prefix_service(const char* resolved, size_t resolved_len) {
     return best_svc;
 }
 
+int32_t controlling_tty(Task& process, uint64_t fd, ControllingTty& out) {
+    if (fd > UINT32_MAX || !process.fds.open(static_cast<uint32_t>(fd))) return abi::kErrBadFd;
+    const FdEntry& entry = process.fds[static_cast<uint32_t>(fd)];
+    const ServiceEndpoint* svc = service_of(entry);
+    if (!svc || !svc->terminal || ((svc->is_prefix || svc->open_notify) && !entry.tty_generation))
+        return abi::kErrNotTty;
+    constexpr uint32_t rw = abi::kOpenRead | abi::kOpenWrite;
+    if ((entry.flags & rw) != rw) return abi::kErrPerm;
+    out = {entry.service_idx, entry.epoch, entry.server_fid, entry.tty_generation};
+    return abi::kErrOk;
+}
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
@@ -1383,6 +1398,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                          : alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
                                     static_cast<uint32_t>(t->pending_ipc_status), t->pending_open_epoch);
         if (fd < 0) give_up_open(*t);
+        else process_of(t).fds[fd].tty_generation = t->pending_tty_generation;
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         return fd;
@@ -1398,6 +1414,18 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     const char* resolved = norm_path.c_str();
     const size_t resolved_len = norm_path.size();
+
+    // Resolve after namespace translation, before the console alias. A new
+    // open has independent status flags even when all three streams are pipes.
+    if (str_eq(resolved, resolved_len, "/dev/tty")) {
+        const ControllingTty& tty = process_of(t).ctty;
+        if (!tty.epoch || tty.service >= g_services.size()) return abi::kErrNoXio;
+        const ServiceEndpoint& svc = g_services[tty.service];
+        if (!svc.active || !svc.terminal || svc.epoch != tty.epoch) return abi::kErrNoXio;
+        if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
+        if (tty.generation) return forward_open(t, tty.service, ".", 1, sqe, should_resched, &tty);
+        return alloc_fd(t, FdKind::kService, tty.service, sqe.op_flags, 0, tty.epoch);
+    }
 
     // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /tmp/note).
     for (size_t i = 0; i < g_services.size(); ++i) {
@@ -3344,6 +3372,17 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const auto op = static_cast<abi::OpCode>(sqe.opcode);
     const bool probe = op == abi::OpCode::kIsatty;
     Task& m = process_of(t);
+    if (!probe && sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kSetControlling))
+        return controlling_tty(m, sqe.handle, m.ctty);
+    if (!probe && sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kDetachControlling)) {
+        ControllingTty tty{};
+        const int32_t rc = controlling_tty(m, sqe.handle, tty);
+        if (rc < 0) return rc;
+        if (tty.service != m.ctty.service || tty.epoch != m.ctty.epoch ||
+            tty.fid != m.ctty.fid || tty.generation != m.ctty.generation) return abi::kErrNotTty;
+        m.ctty = {};
+        return abi::kErrOk;
+    }
     // Unbound standard descriptors of disk executables fall back to /dev/cons.
     if (!m.fds.open(sqe.handle)) {
         const bool implicit_console = probe && !(sqe.op_flags & abi::kIsattyPosix) && m.reserve_stdio && sqe.handle < 3;

@@ -1481,6 +1481,14 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
+    ControllingTty tty = process_of(caller).ctty;
+    if (sqe.op_flags & abi::kSpawnTty) {
+        if (sqe.op_flags & abi::kSpawnDetach) return abi::kErrInval;
+        const int32_t rc = controlling_tty(process_of(caller), sqe.offset, tty);
+        if (rc < 0) return rc;
+    } else if (sqe.op_flags & abi::kSpawnDetach) {
+        tty = {};
+    }
     DynamicElfStage elf_stage;
     char name[32];
     if (from_elf_buf) {
@@ -1528,6 +1536,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
 
     Task* child = find_task_by_id(new_id);
     if (child) {
+        child->ctty = tty;
         // Optional stdio inheritance: bit 32 enables fd 0 (bits 16-31) and fd 1 (bits 0-15),
         // bit 33 enables fd 2 (bits 48-63). Pipe/socket ends take a reference per inherited fd.
         auto inherit_fd = [&](size_t child_fd, uint32_t parent_fd) {
@@ -2089,6 +2098,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         return fork_failed("strings or files", *parent);
     }
     child.reserve_stdio = parent->reserve_stdio;
+    child.ctty = parent->ctty;
     child.pending_path_shm = 0;
     share_ns(child, parent);
     for (size_t i = 0; i < parent->fds.size(); ++i) {

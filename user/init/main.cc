@@ -598,7 +598,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t cfd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
         abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSuper | abi::kCapSpawn | abi::kCapBind,
                                     reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 0, 11);
-        if (cfd >= 0) s2.aux[2] = abi::spawn_stdio(cfd, cfd, cfd);
+        if (cfd >= 0) {
+            s2.aux[2] = abi::spawn_stdio(cfd, cfd, cfd);
+            s2.op_flags |= abi::kSpawnTty;
+            s2.offset = cfd;
+        }
         (void)usr::ring_call(ring, s2);
         if (cfd >= 0) usr::close(ring, cfd);
     }

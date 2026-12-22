@@ -726,7 +726,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     sizeof(kShMod) - 1, 2u, 27);
         sp.aux[0] = reinterpret_cast<uintptr_t>(kShArgs);
         sp.aux[1] = sizeof(kShArgs) - 1;
-        sh_pid = usr::ring_call(ring, sp);
+        const int32_t slave = open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100);
+        if (slave >= 0) {
+            sp.op_flags |= abi::kSpawnTty;
+            sp.offset = slave;
+            sh_pid = usr::ring_call(ring, sp);
+            close_fd(ring, slave);
+        }
     }
 
     int32_t mx = static_cast<int32_t>(width / 2);

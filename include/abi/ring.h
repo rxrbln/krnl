@@ -294,6 +294,10 @@ inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapSer
 // back from /proc/argv; /proc/args keeps the legacy space-joined text form.
 inline constexpr uint32_t kSpawnArgv = 1u << 12;
 inline constexpr uint32_t kSpawnStopped = 1u << 13; // op_flags bit: the child first runs after kSignal with kSigCont
+// Inherit the controlling terminal independently of stdio unless explicitly
+// changed. kSpawnTty takes a read/write terminal descriptor in Sqe::offset.
+inline constexpr uint32_t kSpawnTty = 1u << 14;
+inline constexpr uint32_t kSpawnDetach = 1u << 15;
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;
@@ -363,6 +367,9 @@ inline constexpr uint64_t kReplyWorking = 2u;
 inline constexpr uint64_t kReplyPassFd = 3u;
 // kStat keeps kind and low 28 size bits in status. aux[1] supplies the remaining four size bits.
 inline constexpr uint64_t kReplyStat = 4u;
+// Terminal kOpen: aux[1] gives a nonzero generation for a controllable slave.
+// Reopen sends the original fid and generation in the high half of file_offset.
+inline constexpr uint64_t kReplyTerminal = 5u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 // The payload SHM id travels in the high half of IpcMsg::file_offset, leaving
@@ -507,6 +514,7 @@ enum ErrCode : int32_t {
     kErrIntr     = -12, // a signal handler ran during the wait (EINTR)
     kErrWouldBlock = -13, // the file is non-blocking and the operation would have to wait
     kErrNotTty   = -14,
+    kErrNoXio    = -15, // no controlling terminal (ENXIO)
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
     kErrTimedOut = -110,
 };

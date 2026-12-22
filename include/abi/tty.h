@@ -13,6 +13,8 @@ enum class TtyControl : uint32_t {
     kSetAttributesFlush,
     kGetWindow,
     kSetWindow,
+    kSetControlling,
+    kDetachControlling,
 };
 
 enum TtyLocalFlags : uint32_t {

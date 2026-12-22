@@ -360,6 +360,7 @@ static int terminal_error(int32_t status) {
     switch (status) {
         case abi::kErrBadFd: errno = EBADF; break;
         case abi::kErrNotTty: errno = ENOTTY; break;
+        case abi::kErrPerm: errno = EPERM; break;
         case abi::kErrInval: errno = EINVAL; break;
         case abi::kErrNotImpl: errno = ENOTSUP; break;
         case abi::kErrNoMem: errno = ENOMEM; break;
@@ -454,6 +455,10 @@ int fcntl(int fd, int cmd, ...) {
 }
 
 int ioctl(int fd, unsigned long request, ...) {
+    if (request == TIOCSCTTY || request == TIOCNOTTY) {
+        const auto cmd = request == TIOCSCTTY ? abi::TtyControl::kSetControlling : abi::TtyControl::kDetachControlling;
+        return terminal_error(krnl_libc::tty_control(fd, cmd, nullptr, 0));
+    }
     if (request != TIOCGWINSZ && request != TIOCSWINSZ && request != FIONBIO) {
         const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
         return terminal_error(status < 0 ? status : abi::kErrNotTty);

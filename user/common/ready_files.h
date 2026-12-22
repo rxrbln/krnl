@@ -32,7 +32,8 @@ public:
     }
     void closed(const abi::IpcMsg& m) {
         for (size_t i = files_.size(); i > 0; --i)
-            if (files_[i - 1u].endpoint == msg_endpoint(m) && files_[i - 1u].fid == m.fid) drop(i - 1u);
+            if (files_[i - 1u].endpoint == msg_endpoint(m) && files_[i - 1u].fid == m.fid &&
+                files_[i - 1u].token == m.file_offset) drop(i - 1u);
     }
     // events(endpoint, fid) is asked for the files that `which(endpoint, fid)` selects.
     template <class Events, class Which> void update(abi::IoRing& ring, Events events, Which which) {
