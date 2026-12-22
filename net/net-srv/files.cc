@@ -594,20 +594,36 @@ void wifi_status_text(Iface* i, Text& t) {
 }
 
 void listing(const Session* s, Text& t) {
+    // Directory reads use NUL separators, including between numbered conversations.
+    auto entry = [&](const char* name) -> Text& {
+        if (t.v.size()) t.bytes("\0", 1);
+        return t.str(name);
+    };
     if (s->file == File::kRoot) {
-        for (const Entry& e : kRootFiles) t.str(e.name).str(" ");
-        for (const Iface* i : g_ifaces) t.str(i->name).str("/ ");
-        t.str("tcp/ udp/");
+        for (const Entry& e : kRootFiles) entry(e.name);
+        for (const Iface* i : g_ifaces) entry(i->name).str("/");
+        entry("tcp/");
+        entry("udp/");
     } else if (s->file == File::kIfDir) {
         const Iface* i = iface_named(s->name, usr::cstr_len(s->name));
-        t.str(i && i->kind == IfKind::kWifi ? "addr capture ctl scan status" : "addr capture ctl status");
+        entry("addr");
+        entry("capture");
+        entry("ctl");
+        if (i && i->kind == IfKind::kWifi) entry("scan");
+        entry("status");
     } else if (s->file == File::kConvDir) {
-        t.str(s->tcp ? "ctl data listen local remote" : "ctl data local remote");
+        entry("ctl");
+        entry("data");
+        if (s->tcp) entry("listen");
+        entry("local");
+        entry("remote");
     } else {
         const bool tcp = s->file == File::kTcpDir;
-        t.str(tcp ? "clone" : "clone datagram");
+        entry("clone");
+        if (!tcp) entry("datagram");
         const size_t n = tcp ? g_tcp.size() : g_udp.size();
-        for (size_t k = 0; k < n; ++k) if (tcp ? g_tcp[k] != nullptr : g_udp[k] != nullptr) t.str(" ").num(k).str("/");
+        for (size_t k = 0; k < n; ++k)
+            if (tcp ? g_tcp[k] != nullptr : g_udp[k] != nullptr) t.bytes("\0", 1).num(k).str("/");
     }
 }
 
