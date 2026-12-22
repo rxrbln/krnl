@@ -47,6 +47,7 @@ On `riscv64`, krnl preserves all 32 vector registers and vector control state ac
 
 ```sh
 make test                      # Host unit tests + multi-arch smoke suite
+make ARCH=x86 test-rivr        # Guest utilities, including POSIX cases when supplied by Rivr
 make ARCH=x86_64 run-sh        # Interactive shell over serial console
 make ARCH=aarch64 PLATFORM=pine-a64-plus  # Board-specific image build
 ```

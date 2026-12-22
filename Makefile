@@ -506,6 +506,8 @@ EXT2_CXX_TOOLS := arecord df top dmesg env fetch httpd ifconfig tcpdump lspci se
 
 ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
 TESTS_RIVR_TOOLS += udptest
+RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
+$(RIVR_TEST_DISK): $(RIVR_POSIX_CASES)
 EXT2_CXX_TOOLS += capturetest
 endif
 
@@ -786,6 +788,9 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHA
 	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
 	@seq 1 100000 > $(IMAGE_DIR)/ext2root/etc/seq.txt
+ifneq ($(RIVR_POSIX_CASES),)
+	@cp $(RIVR_POSIX_CASES) $(IMAGE_DIR)/ext2root/etc/posix.sh
+endif
 	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > $(IMAGE_DIR)/ext2root/etc/rc
 	@set -e; for tool in $(EXT2_TOOLS); do \
 		cp $(USER_DIR)/ext2_$$tool.elf $(IMAGE_DIR)/ext2root/bin/$$tool; \
