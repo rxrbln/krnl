@@ -191,7 +191,7 @@ bool is_ancestor(uint32_t anc, uint32_t node) {
     return false;
 }
 
-void init_tree(bool is_root) {
+void init_tree(bool is_root, bool nfs) {
     g_nodes[0] = Node{};
     g_nodes[0].used = true;
     g_nodes[0].is_dir = true;
@@ -206,6 +206,7 @@ void init_tree(bool is_root) {
             const uint32_t ino = alloc_node(1u, d, usr::cstr_len(d), true);
             if (usr::str_eq(d, "tmp")) tmp_ino = ino;
         }
+        if (nfs) (void)alloc_node(1u, "nfs", 3u, true);
         if (tmp_ino) (void)alloc_node(tmp_ino, "note", 4u, false, true);
     } else {
         (void)alloc_node(1u, "note", 4u, false, true);
@@ -219,6 +220,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
     usr::init_heap(&ring);
 
+    bool nfs = false;
     char mount_at[64] = "/";
     {
         usr::Vec<char> args;
@@ -228,11 +230,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (n > 0u && n < sizeof(mount_at) && args[0] == '/') {
                 for (size_t i = 0; i < n; ++i) mount_at[i] = args[i];
                 mount_at[n] = '\0';
+                // Init requests a mount point only when booting with nfs=.
+                nfs = usr::str_eq(args.data() + n, " nfs");
             }
         }
     }
     const bool is_root = usr::str_eq(mount_at, "/");
-    init_tree(is_root);
+    init_tree(is_root, nfs);
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0,
                                reinterpret_cast<uintptr_t>(mount_at),

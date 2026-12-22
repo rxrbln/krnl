@@ -500,7 +500,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     // When root= is given, ext2-srv mounts at "/" and tmpfs-srv mounts at "/tmp".
     // Without root=, tmpfs-srv mounts at "/" (with /boot zero-copy bootfs, /dev, /proc, /tmp).
-    svcs[3].args = root_len ? "/tmp" : "/";
+    svcs[3].args = root_len ? "/tmp" : (nfs_len ? "/ nfs" : "/");
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
     svcs[0].pid = spawn_with_caps(ring, svcs[0].name, svcs[0].caps, abi::kSpawnServer);
