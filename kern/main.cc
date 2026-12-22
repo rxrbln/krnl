@@ -46,6 +46,26 @@ uint32_t g_load_due = 500;    // tick of the next load sample
 // Runnable tasks, sampled every five seconds in units of 1/2048 task.
 uint32_t g_load_avg[3]{};
 uint64_t g_rtc_base_secs = 0;
+
+// Signed seconds added to a board's RTC at boot. Never alter the hardware clock.
+static int32_t rtc_offset(const char* cmd) {
+    constexpr char key[] = "rtc.offset=";
+    while (cmd && *cmd) {
+        while (*cmd == ' ' || *cmd == '\t') ++cmd;
+        const char* p = cmd;
+        while (*cmd && *cmd != ' ' && *cmd != '\t') ++cmd;
+        if (cmd - p < static_cast<int>(sizeof(key)) || __builtin_memcmp(p, key, sizeof(key) - 1)) continue;
+        p += sizeof(key) - 1;
+        const bool negative = *p == '-';
+        if (negative || *p == '+') ++p;
+        if (p == cmd) continue;
+        int32_t seconds = 0;
+        while (p < cmd && *p >= '0' && *p <= '9' && seconds <= 86400)
+            seconds = seconds * 10 + (*p++ - '0');
+        if (p == cmd && seconds <= 86400) return negative ? -seconds : seconds;
+    }
+    return 0;
+}
 // Guarded by g_shm_lock. All slots below g_shm_free_hint are in use, so ids stay dense.
 kern::Vec<ShmObject> g_shm;
 size_t g_shm_free_hint = 0;
@@ -1519,6 +1539,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_clock_start = ops.timer_now();
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
+    const int32_t correction = rtc_offset(boot.cmdline);
+    if (g_rtc_base_secs && (correction >= 0 || g_rtc_base_secs > static_cast<uint32_t>(-correction)))
+        g_rtc_base_secs += correction;
 
     kwrite("[kern] krnl booting on %s (%u-bit) / %s " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n",
            boot.arch_name, boot.word_bits, boot.platform_name);

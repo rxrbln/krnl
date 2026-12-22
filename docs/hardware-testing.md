@@ -291,3 +291,12 @@ A fault the kernel cannot continue from is printed on the console and stops that
 
 In QEMU the faults can be raised from outside: `mce 0 2 0xbe00000000000135 5 0x1000 0x8c` and `nmi` in the monitor,
 page and double faults by setting `$rip` and `$rsp` in gdb while a CPU is in the kernel.
+
+## Correcting a board's RTC at boot
+
+For a board with a known fixed clock error, add `rtc.offset=<seconds>` to
+its kernel command line. The signed decimal value is added once to the RTC
+reading at startup. For example, `rtc.offset=-3600` corrects a clock one
+hour ahead of UTC. The kernel ignores malformed values and offsets outside
+±86400 seconds. It leaves the hardware clock unchanged. Remove the option
+when the RTC is corrected. This does not compensate for drift.
