@@ -1032,6 +1032,9 @@ static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullpt
     if (dev != abi::kErrNotImpl && dev != abi::kErrNoMem) return static_cast<int>(io_result(dev == 0 ? abi::kErrIo : dev));
     abi::StatInfo ki{};
     abi::Sqe sq = sqe;
+    abi::ClockTime mtime{};
+    sq.op_flags |= abi::kStatMtime;
+    sq.aux[1] = reinterpret_cast<uintptr_t>(&mtime);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r < 0) {
@@ -1040,6 +1043,8 @@ static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullpt
     }
     st->st_nlink = 1;
     st->st_blksize = 4096;
+    st->st_mtim.tv_sec = mtime.sec;
+    st->st_mtim.tv_nsec = mtime.nsec;
     st->st_ino = ki.inode;
     st->st_mode = (ki.kind == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
     st->st_size = ki.size;

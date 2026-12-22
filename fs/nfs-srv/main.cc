@@ -207,6 +207,7 @@ constexpr uint32_t kNf4Reg            = 1u;
 constexpr uint32_t kNf4Dir            = 2u;
 constexpr uint32_t kFattrTypeBit      = 1u << 1; // FATTR4_TYPE (1)
 constexpr uint32_t kFattrSizeBit      = 1u << 4; // FATTR4_SIZE (4)
+constexpr uint32_t kFattrMtimeBit     = 1u << 21; // FATTR4_TIME_MODIFY (53)
 constexpr uint32_t kFattrModeBit      = 1u << 1; // word1 bit 1 = FATTR4_MODE (33)
 
 constexpr uint32_t kOpenAccessRead    = 1u;
@@ -972,15 +973,22 @@ struct NfsClient {
         return true;
     }
 
-    // Helper: parse GETATTR(TYPE|SIZE) response payload
-    bool parse_getattr(XdrDec& dec, uint32_t* out_type, uint64_t* out_size) {
+    // Extra GETATTR values follow TYPE and SIZE in attribute number order.
+    // The view borrows the current RPC reply until the next request.
+    struct StatAttrs {
+        uint32_t mask = 0; // bitmap word 1, narrowed to the returned attributes
+        XdrDec values{nullptr, 0};
+    };
+
+    bool parse_getattr(XdrDec& dec, uint32_t* out_type, uint64_t* out_size, StatAttrs* attrs = nullptr) {
         if (dec.get_u32() != kOpGetAttr || dec.get_u32() != kNfs4Ok) return false;
         const uint32_t bmlen = dec.get_u32();
         if (!dec.ok || bmlen > 16u) return false;
-        uint32_t bm0 = 0;
+        uint32_t bm0 = 0, bm1 = 0;
         for (uint32_t i = 0; i < bmlen && dec.ok; ++i) {
             const uint32_t w = dec.get_u32();
             if (i == 0) bm0 = w;
+            if (i == 1) bm1 = w;
         }
         const uint32_t attr_len = dec.get_u32();
         const size_t attr_start = dec.pos;
@@ -989,7 +997,12 @@ struct NfsClient {
         if (bm0 & kFattrTypeBit) ftype = dec.get_u32();
         if (bm0 & kFattrSizeBit) fsize = dec.get_u64();
         const size_t consumed = dec.pos - attr_start;
-        if (!dec.ok || consumed > attr_len) return false;
+        if (!dec.ok || consumed > attr_len || attr_len > dec.len - attr_start) return false;
+        if (attrs) {
+            if (bm1 & ~attrs->mask) return false;
+            attrs->mask = bm1;
+            attrs->values = XdrDec(dec.buf + dec.pos, attr_len - consumed);
+        }
         if (consumed < attr_len) dec.skip(attr_len - consumed);
         else {
             const size_t pad = (4u - (attr_len & 3u)) & 3u;
@@ -1002,7 +1015,7 @@ struct NfsClient {
 
     // Lookup path relative to root_fh and optionally fetch FH + TYPE + SIZE
     bool lookup_path(abi::IoRing& ring, const char* path, size_t plen,
-                     NfsFh* out_fh, uint32_t* out_type, uint64_t* out_size) {
+                     NfsFh* out_fh, uint32_t* out_type, uint64_t* out_size, StatAttrs* attrs = nullptr) {
         if (!mounted) return false;
         uint32_t comps = 0;
         size_t pos = 0;
@@ -1014,7 +1027,7 @@ struct NfsClient {
             if (pos - s == 1u && path[s] == '.') continue;
             ++comps;
         }
-        const uint32_t nops = 2u + comps + (out_fh ? 1u : 0u) + ((out_type || out_size) ? 1u : 0u);
+        const uint32_t nops = 2u + comps + (out_fh ? 1u : 0u) + ((out_type || out_size || attrs) ? 1u : 0u);
         XdrEnc enc = begin_compound(nops);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -1030,10 +1043,11 @@ struct NfsClient {
             enc.put_str(path + s, pos - s);
         }
         if (out_fh) enc.put_u32(kOpGetFh);
-        if (out_type || out_size) {
+        if (out_type || out_size || attrs) {
             enc.put_u32(kOpGetAttr);
-            enc.put_u32(1u);
+            enc.put_u32(attrs ? 2u : 1u);
             enc.put_u32(kFattrTypeBit | kFattrSizeBit);
+            if (attrs) enc.put_u32(attrs->mask);
         }
 
         XdrDec dec(nullptr, 0);
@@ -1049,28 +1063,29 @@ struct NfsClient {
             out_fh->len = dec.get_opaque(out_fh->data, sizeof(out_fh->data));
             if (!dec.ok || out_fh->len == 0 || out_fh->len > kMaxFhLen) return false;
         }
-        if (out_type || out_size) {
-            if (!parse_getattr(dec, out_type, out_size)) return false;
+        if (out_type || out_size || attrs) {
+            if (!parse_getattr(dec, out_type, out_size, attrs)) return false;
         }
         return dec.ok;
     }
 
-    bool getattr(abi::IoRing& ring, const NfsFh& fh, uint32_t* out_type, uint64_t* out_size) {
+    bool getattr(abi::IoRing& ring, const NfsFh& fh, uint32_t* out_type, uint64_t* out_size, StatAttrs* attrs = nullptr) {
         if (!mounted || fh.len == 0) return false;
         XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
         enc.put_opaque(fh.data, fh.len);
         enc.put_u32(kOpGetAttr);
-        enc.put_u32(1u);
+        enc.put_u32(attrs ? 2u : 1u);
         enc.put_u32(kFattrTypeBit | kFattrSizeBit);
+        if (attrs) enc.put_u32(attrs->mask);
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
         if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
         if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
-        return parse_getattr(dec, out_type, out_size);
+        return parse_getattr(dec, out_type, out_size, attrs);
     }
 
     // OPEN file (existing or create) in parent dir FH
@@ -1467,6 +1482,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const uint32_t op = msg.op;
         int32_t reply_status = abi::kErrOk;
+        auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 263);
         g_nfs.cur_uid = msg.client_uid;
         g_nfs.cur_gid = msg.client_gid;
 
@@ -1749,20 +1765,32 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 g_fids.close(fid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
+            NfsClient::StatAttrs attrs;
             usr::IpcPathView pv(ring, msg);
             uint32_t ftype = kNf4Reg;
+            attrs.mask |= kFattrMtimeBit;
             uint64_t fsize = 0;
-            const bool found = msg.fid != 0 ? g_fids.open(msg.fid) && g_nfs.getattr(ring, g_fids[msg.fid - 1].fh, &ftype, &fsize)
-                                            : pv.ok() && g_nfs.lookup_path(ring, pv.data(), pv.len(), nullptr, &ftype, &fsize);
+            const bool found = msg.fid != 0 ? g_fids.open(msg.fid) && g_nfs.getattr(ring, g_fids[msg.fid - 1].fh, &ftype, &fsize, &attrs)
+                                            : pv.ok() && g_nfs.lookup_path(ring, pv.data(), pv.len(), nullptr, &ftype, &fsize, &attrs);
             if (!found) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = (ftype == kNf4Dir) ? 2u : 1u;
                 const uint32_t sz32 = (kind == 2u) ? 0u : static_cast<uint32_t>(fsize);
+                reply.aux[0] = abi::kReplyStat;
+                reply.aux[1] = sz32 >> 28;
                 abi::StatInfo st{};
                 st.kind = kind;
                 st.size = sz32;
                 st.blocks = (sz32 + 511u) / 512u;
+                if (attrs.mask & kFattrMtimeBit) {
+                    const uint64_t sec = attrs.values.get_u64();
+                    const uint32_t nsec = attrs.values.get_u32();
+                    if (!attrs.values.ok || nsec >= 1000000000u) { reply_status = abi::kErrIo; goto send_reply; }
+                    reply.aux[1] |= abi::kReplyStatMtime;
+                    reply.offset = sec;
+                    reply.len = nsec;
+                }
                 if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) {
@@ -1833,7 +1861,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 chain->fid = static_cast<uint32_t>(reply_status);
             }
         }
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                           0, 0, static_cast<uint32_t>(reply_status), 263));
+        reply.op_flags = static_cast<uint32_t>(reply_status);
+        usr::ring_call(ring, reply);
     }
 }

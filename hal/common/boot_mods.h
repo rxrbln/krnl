@@ -27,6 +27,9 @@ extern const uint8_t g_mod_wc_start[];
 extern const uint8_t g_mod_wc_end[];
 extern const uint8_t g_mod_vmtest_start[];
 extern const uint8_t g_mod_vmtest_end[];
+#ifdef KRNL_POSIX_SHELL
+extern const uint8_t g_mod_stat_start[], g_mod_stat_end[];
+#endif
 extern const uint8_t g_mod_grep_start[];
 extern const uint8_t g_mod_grep_end[];
 extern const uint8_t g_mod_head_start[];
@@ -154,6 +157,9 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("sh",        g_mod_sh_start,        g_mod_sh_end);
     add("wc",        g_mod_wc_start,        g_mod_wc_end);
     add("vmtest",    g_mod_vmtest_start,    g_mod_vmtest_end);
+#ifdef KRNL_POSIX_SHELL
+    add("stat", g_mod_stat_start, g_mod_stat_end);
+#endif
     add("grep",      g_mod_grep_start,      g_mod_grep_end);
     add("head",      g_mod_head_start,      g_mod_head_end);
     add("hexdump",   g_mod_hexdump_start,   g_mod_hexdump_end);

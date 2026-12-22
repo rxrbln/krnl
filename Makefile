@@ -514,6 +514,10 @@ EXT2_CXX_TOOLS += acpi cpupower powerstat
 endif
 
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
+ifneq ($(RIVR_SHELL),)
+USER_ELFS += $(USER_DIR)/ext2_stat.elf
+endif
+
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
@@ -2844,6 +2848,7 @@ $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(KERN_DIR)/vfs.o: private CXXFLAGS += -DKRNL_BUILD_EPOCH=$(or $(SOURCE_DATE_EPOCH),$(shell date +%s))ULL
 $(KERN_DIR)/vfs.o: kern/vfs.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

@@ -254,6 +254,11 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         t.blocked_needs_reply = false;
         t.pending_ipc_done = true;
         t.pending_ipc_status = reply_status;
+        if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
+            t.pending_mtime = {};
+            if (reply && reply->aux[0] == abi::kReplyStat && (reply->aux[1] & abi::kReplyStatMtime) && reply->len < 1000000000u)
+                t.pending_mtime = {reply->offset, reply->len, 0};
+        }
         t.pending_stat_high = stat_high;
         t.pending_ipc_flags = 0;
         if (pass_cap != 0) {

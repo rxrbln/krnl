@@ -78,6 +78,15 @@ g_mod_init_start:
     .incbin "init.elf"
 g_mod_init_end:
 
+#ifdef KRNL_POSIX_SHELL
+.balign 16
+.global g_mod_stat_start
+.global g_mod_stat_end
+g_mod_stat_start:
+    .incbin "ext2_stat.elf"
+g_mod_stat_end:
+#endif
+
 .balign 16
 .global g_mod_grep_start
 .global g_mod_grep_end

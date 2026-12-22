@@ -161,6 +161,7 @@ struct ClockTime {
 
 enum ClockOp : uint32_t {
     kClockRead       = 0, // addr -> abi::ClockTime {sec, nsec}
+    kClockRealtime   = 3, // UTC, including /dev/rtc adjustments
     kClockScaleBegin = 1, // kCapSuper: pause vDSO TSC before a CPU frequency change
     kClockScaleEnd   = 2, // kCapSuper: aux[0]=new_mhz, aux[1]=nominal_mhz -> re-anchor & rescale vDSO TSC
 };
@@ -255,6 +256,8 @@ inline constexpr uint32_t kCreateMode = 1u << 6;
 inline constexpr uint32_t kCreateModeShift = 8;
 inline constexpr uint32_t kCreateModeMask = 0777u;
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
+// Optional aux[1] points to a ClockTime for mtime. Keeps the original StatInfo size.
+inline constexpr uint32_t kStatMtime = 1u << 3;
 // kStat on a path: writes its resolved filesystem mount point (including NUL) to aux[0], of capacity aux[1].
 inline constexpr uint32_t kStatMount = 1u << 1;
 
@@ -363,6 +366,8 @@ inline constexpr uint64_t kReplyWorking = 2u;
 inline constexpr uint64_t kReplyPassFd = 3u;
 // kStat keeps kind and low 28 size bits in status. aux[1] supplies the remaining four size bits.
 inline constexpr uint64_t kReplyStat = 4u;
+// Bit 4 of aux[1] indicates mtime in offset (seconds) and len (nanoseconds).
+inline constexpr uint32_t kReplyStatMtime = 1u << 4;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 // The payload SHM id travels in the high half of IpcMsg::file_offset, leaving

@@ -31,6 +31,12 @@
 A file system registers with `kServeFiles`. It then gets
 
 - `kStat` with a `fid` instead of a path. The reply is the same.
+  A server with a modification time sets `kReplyStatMtime` in `aux[1]` of
+  its `kReplyStat` reply and supplies Unix seconds in `offset` and nanoseconds
+  in `len`. Callers request this with `kStatMtime` and an `abi::ClockTime`
+  pointer in `aux[1]`. Zero-initialize the output for older kernels.
+  Embedded programs use the kernel build time and synthetic entries use
+  the boot time.
 - `kIpcFlagAppend` in `reserved` of writes to files opened with `kOpenAppend`: the data goes to the end of the file,
   whatever `file_offset` is. Appends of several open files do not overwrite each other. A `write()` of more than
   2 KiB is several requests, between which others can append.

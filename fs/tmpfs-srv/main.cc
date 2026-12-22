@@ -16,7 +16,15 @@ constexpr uint32_t kNameMax  = 64u;
 constexpr uint32_t kBlockSz  = 4096u;
 constexpr uint32_t kMaxBlocks = 4096u; // 16 MiB reported capacity
 
+abi::ClockTime now(abi::IoRing& ring) {
+    abi::ClockTime ct{};
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&ct),
+                                       sizeof(ct), abi::kClockRealtime, 105));
+    return ct;
+}
+
 struct Node {
+    abi::ClockTime mtime{};
     bool     used = false;
     bool     is_dir = false;
     bool     is_note = false;
@@ -64,6 +72,12 @@ uint32_t alloc_node(uint32_t parent, const char* name, size_t len, bool is_dir, 
         }
     }
     return 0u;
+}
+
+uint32_t create_node(abi::IoRing& ring, uint32_t parent, const char* name, size_t len, bool is_dir) {
+    const uint32_t ino = alloc_node(parent, name, len, is_dir);
+    if (ino) g_nodes[ino - 1u].mtime = g_nodes[parent - 1u].mtime = now(ring);
+    return ino;
 }
 
 void free_node(uint32_t ino) {
@@ -234,6 +248,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const bool is_root = usr::str_eq(mount_at, "/");
     init_tree(is_root);
 
+    // All entries in the initial tree share the mount time.
+    const auto mounted = now(ring);
+    for (auto& node : g_nodes)
+        if (node.used) node.mtime = mounted;
+
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0,
                                reinterpret_cast<uintptr_t>(mount_at),
                                static_cast<uint32_t>(usr::cstr_len(mount_at)),
@@ -252,6 +271,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         int32_t reply_status = abi::kErrInval;
         uint32_t stat_high = 0u;
+        const abi::ClockTime* mtime = nullptr;
         const uint32_t op = msg.op;
         const bool is_path_shm = (msg.reserved & abi::kIpcFlagPathShm) != 0u;
         char* client_page = is_path_shm
@@ -276,7 +296,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrExists;
                 } else {
                     if (ino == 0u && create && missing.parent != 0u) {
-                        ino = alloc_node(missing.parent, missing.name, missing.len, false);
+                        ino = create_node(ring, missing.parent, missing.name, missing.len, false);
                     }
                     if (ino == 0u) {
                         reply_status = create && missing.parent != 0u ? abi::kErrNoMem : abi::kErrNoEnt;
@@ -284,6 +304,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         Node& n = g_nodes[ino - 1u];
                         if ((msg.file_offset & abi::kOpenTrunc) != 0u && (msg.file_offset & abi::kOpenWrite) != 0u && !n.is_dir) {
                             n.size = 0u;
+                            n.mtime = now(ring);
                         }
                         const int32_t slot = g_fids.free_slot();
                         if (slot < 0) {
@@ -346,7 +367,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (!ensure_capacity(n, off + nbytes)) {
                             reply_status = abi::kErrNoMem;
                         } else {
-                            if (nbytes) __builtin_memcpy(n.data + off, src, nbytes);
+                            if (nbytes) {
+                                __builtin_memcpy(n.data + off, src, nbytes);
+                                n.mtime = now(ring);
+                            }
                             if (off + nbytes > n.size) n.size = off + nbytes;
                             reply_status = static_cast<int32_t>(nbytes);
                             // Fault-injection hook for watchdog crash-recovery testing on /tmp/note.
@@ -369,7 +393,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (dir_lookup(parent, leaf, leaf_len) != 0u) {
                 reply_status = abi::kErrExists;
             } else {
-                reply_status = alloc_node(parent, leaf, leaf_len, true) ? abi::kErrOk : abi::kErrNoMem;
+                reply_status = create_node(ring, parent, leaf, leaf_len, true) ? abi::kErrOk : abi::kErrNoMem;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
             usr::IpcPathView pv(ring, msg);
@@ -382,6 +406,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (g_nodes[ino - 1u].is_dir && dir_has_children(ino)) {
                     reply_status = abi::kErrBusy;
                 } else {
+                    g_nodes[g_nodes[ino - 1u].parent - 1u].mtime = now(ring);
                     free_node(ino);
                     reply_status = abi::kErrOk;
                 }
@@ -415,6 +440,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         if (dst_ino != 0u) free_node(dst_ino);
                         Node& n = g_nodes[ino - 1u];
+                        g_nodes[sp - 1u].mtime = g_nodes[dp - 1u].mtime = now(ring);
                         n.parent = dp;
                         n.name_len = static_cast<uint32_t>(dleaf_len);
                         for (size_t k = 0; k < dleaf_len; ++k) n.name[k] = dleaf[k];
@@ -434,6 +460,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const Node& n = g_nodes[ino - 1u];
                 const uint32_t kind = n.is_dir ? 2u : 1u;
                 const uint32_t size = static_cast<uint32_t>(n.size);
+                mtime = &n.mtime;
                 stat_high = size >> 28;
                 abi::StatInfo st{};
                 st.size = size;
@@ -454,9 +481,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 104);
-        if (stat_high) {
+        if (mtime) {
             reply.aux[0] = abi::kReplyStat;
-            reply.aux[1] = stat_high;
+            reply.aux[1] = stat_high | abi::kReplyStatMtime;
+            reply.offset = mtime->sec;
+            reply.len = mtime->nsec;
         }
         usr::ring_call(ring, reply);
     }

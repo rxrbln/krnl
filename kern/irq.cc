@@ -355,6 +355,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (g_hal->clock_rescale) g_hal->clock_rescale(new_mhz, nom_mhz);
                 return abi::kErrOk;
             }
+            if (sqe.op_flags == abi::kClockRealtime) {
+                const abi::ClockTime ct = realtime();
+                return sqe.addr && copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct)) ? abi::kErrOk : abi::kErrInval;
+            }
             if (sqe.op_flags != abi::kClockRead || sqe.addr == 0u) return abi::kErrInval;
             abi::ClockTime ct{};
             timer_to_timespec(g_hal->timer_now(), &ct.sec, &ct.nsec);

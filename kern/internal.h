@@ -583,6 +583,7 @@ struct Task {
     int32_t pending_ipc_status;
     Vma pending_map;
     bool pending_map_choose_va;
+    abi::ClockTime pending_mtime;
     uint32_t pending_stat_high;
     uint32_t pending_ipc_flags;
     uint32_t cqe_flags;
@@ -912,6 +913,13 @@ extern uint64_t g_alarm_at;
 extern uint32_t g_load_due;
 extern uint32_t g_load_avg[3];
 extern uint64_t g_rtc_base_secs;
+extern uint64_t g_boot_epoch;
+inline abi::ClockTime realtime() {
+    const uint64_t ticks = g_timer_ticks;
+    if (!g_rtc_base_secs)
+        return {g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL, 0, 0};
+    return {g_rtc_base_secs + ticks / 100u, static_cast<uint32_t>(ticks % 100u) * 10000000u, 0};
+}
 extern kern::Vec<ShmObject> g_shm;
 extern size_t g_shm_free_hint;
 extern uint32_t g_zero_copy_writes;
@@ -1239,7 +1247,7 @@ int32_t prefix_service(const char* resolved, size_t resolved_len);
 bool is_kernel_mount_path(const char* p, size_t len);
 void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len);
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched);
-int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
+int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
 int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i);
 int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flags, const char* sub, size_t sub_len, uint32_t fid,
                      bool* should_resched, uint32_t payload = 0);
