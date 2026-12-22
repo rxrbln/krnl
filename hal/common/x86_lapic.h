@@ -58,6 +58,7 @@ public:
     void eoi() const { if (base_ != 0) write(kEoi, 0); }
 
     void ipi(uint32_t apic_id, uint8_t vector) const { command(apic_id, 0x4000u | vector); }
+    void nmi(uint32_t apic_id) const { command(apic_id, 0x4400u); }
     void init_assert(uint32_t apic_id) const { command(apic_id, 0xC500u); }
     void init_deassert(uint32_t apic_id) const { command(apic_id, 0x8500u); }
     void startup(uint32_t apic_id, uint8_t page) const { command(apic_id, 0x4600u | page); }

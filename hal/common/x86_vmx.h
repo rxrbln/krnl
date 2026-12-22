@@ -179,6 +179,11 @@ struct IntelVmx {
         asm volatile("vmxon %1; setna %0" : "=rm"(err) : "m"(pa) : "cc", "memory");
         return err == 0;
     }
+    static void leave_cpu() {
+        uint64_t cr4;
+        asm volatile("vmxoff; mov %%cr4, %0" : "=r"(cr4) : : "cc", "memory");
+        asm volatile("mov %0, %%cr4" : : "r"(cr4 & ~(1ULL << 13)) : "memory");
+    }
     static inline bool vmclear(uint64_t pa) {
         uint8_t err = 0;
         asm volatile("vmclear %1; setna %0" : "=rm"(err) : "m"(pa) : "cc", "memory");

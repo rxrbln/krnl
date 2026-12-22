@@ -341,6 +341,7 @@ struct alignas(4096) Cpu {
     hal::AspaceId loaded_aspace; // address space in CR3
     hal::TlbGenerations tlb;
     bool tss_io_open;
+    bool vmx_active;
     uint64_t timer_deadline; // absolute HPET ticks for Atom C2
     uint64_t clock_checked; // of CycleClock::check()
     hal::x86::MsiVectors msi;
@@ -2085,6 +2086,27 @@ void remember_efi_ram() {
     remember_ram(image, image + size);
 }
 
+// VMX root blocks INIT on the APs and forbids clearing CR0.PG on the boot CPU.
+// The APs can be waiting for the kernel lock with maskable interrupts off.
+bool g_kexec_stop_vmx = false;
+
+void stop_vmx_for_kexec() {
+    if (!g_intel_vmx.available) return;
+    __atomic_store_n(&g_kexec_stop_vmx, true, __ATOMIC_RELEASE);
+    for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+        if (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE))
+            g_lapic.nmi(g_cpu[c].hw_id);
+    }
+    hal::x86::Stopwatch watch(g_hpet);
+    for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+        while (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) {
+            if (watch.us() >= 1000000u) reboot();
+            asm volatile("pause");
+        }
+    }
+    hal::x86::IntelVmx::leave_cpu();
+}
+
 bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     if (g_boot_ram_full || !g_boot_ram_count || g_acpi.pci_segments || g_acpi.rsdp >= (1ULL << 32)) return false;
     if (g_unreachable_cpus || g_vtd_unreachable || (g_cpu.count() > 1 && !g_lapic.active())) return false;
@@ -2125,6 +2147,7 @@ bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
 
     asm volatile("cli" ::: "memory");
     if (!stop_firmware_dma()) reboot();
+    stop_vmx_for_kexec();
     outb(0x21, 0xff);
     outb(0xa1, 0xff);
     if (g_ioapic.active())
@@ -2382,7 +2405,8 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     if (g_amd_svm.available) {
         g_amd_svm.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
     } else if (g_intel_vmx.available) {
-        (void)g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
+        const bool active = g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
+        __atomic_store_n(&cpu->vmx_active, active, __ATOMIC_RELEASE);
     }
     g_clock.compare(false);
     entry(cpu->id);
@@ -2413,6 +2437,13 @@ extern "C" [[noreturn]] void hal_fatal_handler(const TrapFrame64* frame) {
     for (uint32_t c = 0; c < g_cpu.count(); ++c) {
         const uintptr_t lo = reinterpret_cast<uintptr_t>(&g_cpu[c].fault_stack[0]);
         if (at >= lo && at < lo + sizeof(Cpu::fault_stack)) cpu = c;
+    }
+    if (frame->vector == hal::x86::kVecNmi && cpu != 0 &&
+        __atomic_load_n(&g_kexec_stop_vmx, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_cpu[cpu].vmx_active, __ATOMIC_ACQUIRE)) {
+        hal::x86::IntelVmx::leave_cpu();
+        __atomic_store_n(&g_cpu[cpu].vmx_active, false, __ATOMIC_RELEASE);
+        halt();
     }
     report_kernel_fault(*frame, cpu);
     halt();
