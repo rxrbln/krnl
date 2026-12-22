@@ -157,7 +157,7 @@ def test_guest(command):
             # as NUL-delimited names so every device's attributes are checked.
             check("cd /dev/cpu/cpu0 && pwd && cat info && cat topology",
                   rb"\n/dev/cpu/cpu0\n", rb"(?m)^arch +: \S+", rb"(?m)^cpu=0 .* core=\d+")
-            check("ls /dev", rb"(?m)^bus$", rb"(?m)^net$")
+            check("ls -1 /dev", rb"(?m)^bus$", rb"(?m)^net$")
             net_status = check("cat /dev/net/eth0/status", rb"(?m)^eth0 .* driver virtio-net\b")
             check("cat /dev/blk0.ctl", rb"\bdrv=virtio-blk\b")
             buses = check("ls /dev/bus").split()
@@ -239,7 +239,7 @@ def test_guest(command):
             check("cd /ext2/etc && /ext2/bin/pwd", rb"\n/ext2/etc\n")
 
             # Read the same boot module via direct and shared-memory I/O.
-            check("ls /proc", rb"(?m)^mounts$")
+            check("ls -1 /proc", rb"(?m)^mounts$")
             check("cat /dev/rtc", rb"\bepoch=\d+")
             check("ls /dev", rb"\burandom\b", rb"\bpower\b")
             check("cp /boot/hello /ext2/direct")
