@@ -7,6 +7,12 @@
 #include "hal/hal.h"
 
 extern "C" {
+#ifdef KRNL_BOOT_TOOLS
+#define DECLARE_TOOL(name) extern const uint8_t g_mod_##name##_start[], g_mod_##name##_end[];
+KRNL_BOOT_TOOLS(DECLARE_TOOL)
+DECLARE_TOOL(sysinfo)
+#undef DECLARE_TOOL
+#endif
 extern const uint8_t g_mod_init_start[];
 extern const uint8_t g_mod_init_end[];
 extern const uint8_t g_mod_cons_srv_start[];
@@ -212,6 +218,17 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("acpi-button-drv", g_mod_acpi_button_drv_start, g_mod_acpi_button_drv_end);
     add("acpi-battery-drv", g_mod_acpi_battery_drv_start, g_mod_acpi_battery_drv_end);
     add("cpu-power-drv", g_mod_cpu_power_drv_start, g_mod_cpu_power_drv_end);
+#endif
+#ifdef KRNL_BOOT_TOOLS
+#define ADD_TOOL(name) add(#name, g_mod_##name##_start, g_mod_##name##_end);
+    KRNL_BOOT_TOOLS(ADD_TOOL)
+#undef ADD_TOOL
+#define ADD_SYSINFO(name) add(#name, g_mod_sysinfo_start, g_mod_sysinfo_end);
+    KRNL_SYSINFO_TOOLS(ADD_SYSINFO)
+#undef ADD_SYSINFO
+    add("free", g_mod_sysinfo_start, g_mod_sysinfo_end);
+    add("halt", g_mod_poweroff_start, g_mod_poweroff_end);
+    add("shutdown", g_mod_poweroff_start, g_mod_poweroff_end);
 #endif
     return n;
 }

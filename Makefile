@@ -491,6 +491,17 @@ EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
 
+# Keep the disk and boot versions of each command identical.
+SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
+ifneq ($(INTERACTIVE)$(GUI),00)
+ifneq ($(RIVR_TARGET),)
+BOOT_TOOLS := ps top uptime dmesg reboot poweroff
+USER_ELFS += $(BOOT_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/ext2_sysinfo.elf
+BOOT_TOOL_FLAGS := '-DKRNL_BOOT_TOOLS(X)=$(foreach cmd,$(BOOT_TOOLS),X($(cmd)))' \
+                   '-DKRNL_SYSINFO_TOOLS(X)=$(foreach cmd,$(SYSINFO_TOOLS),X($(cmd)))'
+endif
+endif
+
 RIVR_TOOLS := \
 	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut date dd \
 	diff diffstat dirname du echo ed expand expr false file find fmt fold free grep gzip head \
@@ -502,7 +513,7 @@ RIVR_TOOLS := \
 KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsusb
 TESTS_RIVR_TOOLS := cryptotest vmmtest
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
-EXT2_CXX_TOOLS := arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
 ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
 TESTS_RIVR_TOOLS += udptest
@@ -1759,6 +1770,10 @@ $(USER_DIR)/ext2_rvvtest.elf: tests/rvvtest.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_rvvtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_rvvtest.o $(LIBC_LIB)
 
+$(USER_DIR)/ext2_sysinfo.elf: user/common/ring_client.h $(ABI_HDRS)
+$(SYSINFO_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_sysinfo.elf
+	cp $< $@
+
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
@@ -2799,6 +2814,10 @@ $(USER_DIR)/xferbench.elf: $(XFER_OBJS) $(USER_GL_LIBS) $(USER_VK_LIB) $(LIBC_LI
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
+$(BUILD_DIR)/hal/hal.o: private CXXFLAGS += $(BOOT_TOOL_FLAGS)
+$(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += $(BOOT_TOOL_FLAGS)
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/.interactive_mode
+
 BOOT_ELFS := $(patsubst $(USER_DIR)/%,$(USER_DIR)/boot/%,$(USER_ELFS))
 $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 	@mkdir -p $(dir $@)

@@ -29,6 +29,16 @@ g_mod_net_srv_start:
     .incbin "net-srv.elf"
 g_mod_net_srv_end:
 
+#ifdef KRNL_BOOT_TOOLS
+#define TOOL_FILE(file) #file
+#define EMBED_TOOL(name) .balign 16 ; .global g_mod_##name##_start ; .global g_mod_##name##_end ; \
+    g_mod_##name##_start: ; .incbin TOOL_FILE(ext2_##name.elf) ; g_mod_##name##_end: ;
+KRNL_BOOT_TOOLS(EMBED_TOOL)
+EMBED_TOOL(sysinfo)
+#undef EMBED_TOOL
+#undef TOOL_FILE
+#endif
+
 .balign 16
 .global g_mod_hello_start
 .global g_mod_hello_end
