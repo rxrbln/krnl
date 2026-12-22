@@ -1097,7 +1097,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     int32_t r = 1;
     for (;;) {
         drain_klog();
-        drain_keyboard();
+        // Leave HID events for the graphical terminal when nobody is reading the console.
+        if (!uarts[0].parked.empty() || input_polled(uarts[0]) || uarts[0].fg_pid != 0) drain_keyboard();
         // Poll UART RX on all present ports even while no task is reading so Ctrl-C
         // terminates the running foreground process immediately and secondary ports don't overrun.
         bool parked = false;
@@ -1356,6 +1357,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
                     reply_status = static_cast<uint32_t>(abi::kErrInval);
                 } else {
+                    if (&u == &uarts[0]) drain_keyboard();
                     drain_uart_rx(u);
                     // Interactive reads wait for input in order, without holding up other clients.
                     const bool waits = !u.rx.ready() || !u.parked.empty();

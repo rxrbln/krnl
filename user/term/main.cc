@@ -720,13 +720,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     int32_t sh_pid = -1;
     if (!once_mode && pty_m >= 0) {
-        static constexpr char kShMod[]  = "sh";
-        static constexpr char kShArgs[] = "sh --pty /dev/pts/0/slave";
+        static constexpr char kShMod[] = "sh";
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
                                     sizeof(kShMod) - 1, 2u, 27);
+#ifdef KRNL_POSIX_SHELL
+        const int32_t slave = open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100);
+        if (slave >= 0) {
+            sp.aux[2] = abi::spawn_stdio(slave, slave, slave);
+            sh_pid = usr::ring_call(ring, sp);
+            close_fd(ring, slave);
+        }
+#else
+        static constexpr char kShArgs[] = "sh --pty /dev/pts/0/slave";
         sp.aux[0] = reinterpret_cast<uintptr_t>(kShArgs);
         sp.aux[1] = sizeof(kShArgs) - 1;
         sh_pid = usr::ring_call(ring, sp);
+#endif
     }
 
     int32_t mx = static_cast<int32_t>(width / 2);

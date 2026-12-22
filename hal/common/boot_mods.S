@@ -43,6 +43,22 @@ g_mod_sh_start:
     .incbin "sh.elf"
 g_mod_sh_end:
 
+#if defined(KRNL_POSIX_SHELL)
+.balign 16
+.global g_mod_ls_start
+.global g_mod_ls_end
+g_mod_ls_start:
+    .incbin "ext2_ls.elf"
+g_mod_ls_end:
+
+.balign 16
+.global g_mod_cat_start
+.global g_mod_cat_end
+g_mod_cat_start:
+    .incbin "ext2_cat.elf"
+g_mod_cat_end:
+#endif
+
 .balign 16
 .global g_mod_tmpfs_srv_start
 .global g_mod_tmpfs_srv_end

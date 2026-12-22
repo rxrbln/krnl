@@ -100,7 +100,7 @@ struct Session {
     bool in_cr = false, out_cr = false, pty_idle = false, pty_gone = false, echo_refused = false, sga_refused = false;
     uint32_t conn = 0, tries = 0, pty = 0;
     int32_t data_fd = -1, master_fd = -1, sh_pid = -1, exit_code = -1;
-    int32_t exit_fd = -1; // a pipe of which sh alone has the other end
+    int32_t sh_status_fd = -1;
     uint64_t deadline = 0;
     char peer[48]{};
     char line[128]{};
@@ -249,12 +249,15 @@ private:
         auto when = [](bool on, uint32_t event) { return on ? event : 0u; };
         constexpr uint64_t kNever = ~uint64_t{0};
         uint64_t end = kNever;
+        bool missing_status = false;
         add(listen_fd_, abi::kPollIn);
         for (const Session* s : sessions_) {
             add(s->data_fd, when(s->reads_net(), abi::kPollIn) | when(!s->to_net.empty(), abi::kPollOut));
             if (s->has_shell() && !s->pty_gone)
                 add(s->master_fd, when(s->to_net.size() < kBacklog, abi::kPollIn) | when(!s->to_pty.empty() && s->sh_pid >= 0, abi::kPollOut));
-            add(s->exit_fd, abi::kPollIn);
+            // Process status is always readable; wait only for its hangup on exit.
+            if (s->sh_status_fd >= 0) (void)polled_.push({s->sh_status_fd, 0, 0});
+            else if (s->sh_pid >= 0) missing_status = true;
             if (s->has_deadline() && s->deadline < end) end = s->deadline;
         }
         uint32_t ms = abi::kPollForever;
@@ -262,6 +265,7 @@ private:
             const uint64_t t = now();
             ms = end > t ? static_cast<uint32_t>((end - t) * kTickMs) : 0;
         }
+        if (missing_status && ms > 500) ms = 500;
         if (polled_.failed()) ms = kTickMs; // without memory for all of them
         (void)usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(polled_.data()),
                                                   static_cast<uint32_t>(polled_.size()), ms, 10));
@@ -484,7 +488,7 @@ private:
 
     void start_shell(Session& s) {
         const int32_t cfd = open("/dev/pts/ptmx", abi::kOpenRead | abi::kOpenWrite);
-        char st[64], path[48], args[64];
+        char st[64], path[48];
         if (cfd < 0 || shm_read(cfd, st, sizeof(st) - 1) <= 0 || !prefix(st, "pty=")) {
             if (cfd >= 0) usr::close(ring_, cfd);
             fail_session(s, "no pseudo-terminal available");
@@ -499,26 +503,34 @@ private:
             fail_session(s, "cannot open pseudo-terminal");
             return;
         }
-        const size_t n = usr::append_str(args, 0, "sh --pty ");
-        make_path(args + n, "/dev/pts/", s.pty, "slave");
         static constexpr char kSh[] = "sh";
         // A requested mask of ~0 hands the login shell exactly rshd's own capabilities.
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 2u, 4);
+#ifdef KRNL_POSIX_SHELL
+        make_path(path, "/dev/pts/", s.pty, "slave");
+        const int32_t slave = open(path, abi::kOpenRead | abi::kOpenWrite);
+        if (slave < 0) {
+            fail_session(s, "cannot open pseudo-terminal slave");
+            return;
+        }
+        sp.aux[2] = abi::spawn_stdio(slave, slave, slave);
+        const int32_t pid = usr::ring_call(ring_, sp);
+        usr::close(ring_, slave);
+#else
+        char args[64];
+        const size_t n = usr::append_str(args, 0, "sh --pty ");
+        make_path(args + n, "/dev/pts/", s.pty, "slave");
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
         sp.aux[1] = usr::cstr_len(args);
-        // sh --pty does not use descriptor 0 or pass it on, so the pipe hangs up when sh ends.
-        int32_t ends[2] = {-1, -1};
-        const int32_t made = usr::pipe(ring_, ends);
-        sp.aux[2] = abi::spawn_stdio(ends[1], -1);
-        const int32_t pid = made < 0 ? made : usr::ring_call(ring_, sp);
-        if (ends[1] >= 0) usr::close(ring_, ends[1]);
-        s.exit_fd = ends[0];
+        const int32_t pid = usr::ring_call(ring_, sp);
+#endif
         if (pid < 0) {
-            close_fd(s.exit_fd);
             fail_session(s, "cannot start sh");
             return;
         }
         s.sh_pid = pid;
+        make_path(path, "/proc/", static_cast<uint32_t>(pid), "status");
+        s.sh_status_fd = open(path, abi::kOpenRead);
         s.state = Session::State::kShell;
         log_peer("[rshd] login from ", s, "");
         log_num(" pty=", s.pty, "");
@@ -584,7 +596,7 @@ private:
         if (w == abi::kErrAgain) return;
         s.exit_code = w;
         s.sh_pid = -1;
-        close_fd(s.exit_fd);
+        close_fd(s.sh_status_fd);
         if (s.state == Session::State::kShell) {
             s.state = Session::State::kDrain;
             s.deadline = now() + kFlushTimeout;

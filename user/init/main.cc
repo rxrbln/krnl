@@ -502,6 +502,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Without root=, tmpfs-srv mounts at "/" (with /boot zero-copy bootfs, /dev, /proc, /tmp).
     svcs[3].args = root_len ? "/tmp" : "/";
 
+#ifdef KRNL_POSIX_SHELL
+    // Login and console shells inherit the system path from init.
+    static constexpr char kShellEnv[] = "PATH=/bin:/ext2/bin:/boot:/nfs/" KRNL_USER_ARCH "/bin:/nfs/bin";
+    const int32_t env_fd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
+    if (env_fd >= 0) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(env_fd),
+                                                 reinterpret_cast<uintptr_t>(kShellEnv), sizeof(kShellEnv), 0, 10));
+        usr::close(ring, env_fd);
+    }
+#endif
+
     // 1. Bring up core user-space servers with least-privilege capability delegation.
     svcs[0].pid = spawn_with_caps(ring, svcs[0].name, svcs[0].caps, abi::kSpawnServer);
     // Further spawn messages share the UART with the console startup banner.

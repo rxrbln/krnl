@@ -23,6 +23,10 @@ extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 extern const uint8_t g_mod_sh_start[];
 extern const uint8_t g_mod_sh_end[];
+#if defined(KRNL_POSIX_SHELL)
+extern const uint8_t g_mod_ls_start[], g_mod_ls_end[];
+extern const uint8_t g_mod_cat_start[], g_mod_cat_end[];
+#endif
 extern const uint8_t g_mod_wc_start[];
 extern const uint8_t g_mod_wc_end[];
 extern const uint8_t g_mod_vmtest_start[];
@@ -152,6 +156,10 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("usb-srv", g_mod_usb_srv_start, g_mod_usb_srv_end);
     add("hello",     g_mod_hello_start,     g_mod_hello_end);
     add("sh",        g_mod_sh_start,        g_mod_sh_end);
+#if defined(KRNL_POSIX_SHELL)
+    add("ls",        g_mod_ls_start,        g_mod_ls_end);
+    add("cat",       g_mod_cat_start,       g_mod_cat_end);
+#endif
     add("wc",        g_mod_wc_start,        g_mod_wc_end);
     add("vmtest",    g_mod_vmtest_start,    g_mod_vmtest_end);
     add("grep",      g_mod_grep_start,      g_mod_grep_end);

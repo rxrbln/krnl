@@ -373,6 +373,9 @@ ifeq ($(GUI),1)
 USER_CXXFLAGS += -DKRNL_GUI=1
 endif
 
+RIVR_SHELL := $(if $(filter-out 00,$(INTERACTIVE)$(GUI)),$(RIVR_TARGET))
+RIVR_SHELL_FLAGS := $(if $(RIVR_SHELL),-DKRNL_POSIX_SHELL=1)
+
 KERN_OBJS := \
 	$(KERN_DIR)/mem.o \
 	$(KERN_DIR)/pmm.o \
@@ -455,6 +458,10 @@ USER_ELFS := \
 	$(USER_DIR)/gldemo.elf \
 	$(USER_DIR)/glgears.elf \
 	$(USER_DIR)/vkdemo.elf
+
+ifneq ($(RIVR_SHELL),)
+USER_ELFS += $(USER_DIR)/ext2_ls.elf $(USER_DIR)/ext2_cat.elf
+endif
 
 ifeq ($(ARCH),sparc)
 # SPARC32 sun4m omits PCI 3D GPU modules from the compact boot image.
@@ -1249,7 +1256,7 @@ run-pxe: pxe-stage
 $(USER_DIR)/.interactive_mode: FORCE
 	@mkdir -p $(dir $@)
 	@prev=$$(cat $@ 2>/dev/null || true); \
-	if [ "$$prev" != "$(INTERACTIVE):$(GUI)" ]; then echo "$(INTERACTIVE):$(GUI)" > $@; fi
+	if [ "$$prev" != "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" ]; then echo "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" > $@; fi
 
 ifneq ($(ARCH),mips64)
 .PHONY: test-rivr
@@ -1301,7 +1308,7 @@ $(USER_DIR)/vmtest.elf: tests/vmtest/main.cc user/common/ring_client.h user/comm
 
 $(USER_DIR)/init.elf: user/init/main.cc user/common/klog.h user/common/volume.h user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
+	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -DKRNL_USER_ARCH=\"$(ARCH)\" -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
 
 $(USER_DIR)/grep.elf: user/grep/main.cc $(LIBC_LIB) $(USER_LD)
@@ -1324,9 +1331,9 @@ $(USER_DIR)/httpd.elf: user/httpd/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/httpd/main.cc -o $(USER_DIR)/httpd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/httpd.o $(LIBC_LIB)
 
-$(USER_DIR)/rshd.elf: user/rshd/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/rshd.elf: user/rshd/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/rshd/main.cc -o $(USER_DIR)/rshd.o
+	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -c user/rshd/main.cc -o $(USER_DIR)/rshd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/rshd.o $(USER_LIB)
 
 $(USER_DIR)/tail.elf: user/tail/main.cc $(LIBC_LIB) $(USER_LD)
@@ -1594,17 +1601,12 @@ rivr/build/rivr: rivr/Makefile $(RIVR_SOURCES)
 RIVR_RUNTIME_DEPS := rivr/build/rivr $(RIVR_LIBS)
 
 # Ship Rivr POSIX sh as default /boot/sh for interactive/GUI boots; keep C++ user/sh (shtest.elf) for headless self-tests.
-ifneq ($(INTERACTIVE)$(GUI),00)
-ifneq ($(RIVR_TARGET),)
+ifneq ($(RIVR_SHELL),)
 $(USER_DIR)/sh.elf: rivr/tests/tools/sh.rv $(RIVR_RUNTIME_DEPS) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
+	rivr/build/rivr --target $(RIVR_SHELL) -Os $< -o $@
 else
-$(USER_DIR)/sh.elf: $(USER_DIR)/shtest.elf
-	cp -f $< $@
-endif
-else
-$(USER_DIR)/sh.elf: $(USER_DIR)/shtest.elf
+$(USER_DIR)/sh.elf: $(USER_DIR)/shtest.elf $(USER_DIR)/.interactive_mode
 	cp -f $< $@
 endif
 
@@ -2607,9 +2609,9 @@ $(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GP
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(if $(RIVR_JIT_BACKEND),$(LIBCXX_LIB)) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/term.elf: user/term/main.cc $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/terminal_input.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/term.elf: user/term/main.cc $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/terminal_input.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/term/main.cc -o $(USER_DIR)/term.o
+	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -c user/term/main.cc -o $(USER_DIR)/term.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/term.o $(USER_LIB)
 
 $(USER_DIR)/tri3d.elf: user/tri3d/main.cc $(ABI_HDRS) user/common/math.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
@@ -2804,9 +2806,9 @@ $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 	@mkdir -p $(dir $@)
 	@if [ -s $< ]; then $(BOOT_STRIP) -o $@ $<; else cp $< $@; fi
 
-$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf
+$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -c $< -o $@
+	$(AS) $(ASFLAGS) $(RIVR_SHELL_FLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -c $< -o $@
 
 $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
@@ -2818,9 +2820,9 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/common/*.h include/hal/*.h include/abi/*.h)
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/common/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
 KERN_HDRS := $(wildcard kern/*.h include/hal/*.h include/abi/*.h)
