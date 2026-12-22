@@ -1,0 +1,28 @@
+// Request a kernel handoff through init.
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.fs;
+
+fn isize main(isize argc, **u8 argv) {
+    if argc != 2 || argv[1][0] != '/' {
+        fprintf(stderr, "usage: kexec /path/to/image\n");
+        return 1;
+    }
+    // init accepts a single request of up to 255 bytes without a newline.
+    [256]u8 request;
+    if strlen(argv[1]) > 249 {
+        fprintf(stderr, "kexec: image path too long\n");
+        return 1;
+    }
+    isize n = snprintf(&request[0], sizeof(request), "kexec %s", argv[1]);
+    i64 fd = open("/proc/svc", O_WRONLY);
+    if fd < 0 {
+        fprintf(stderr, "kexec: cannot open /proc/svc (%d)\n", fd);
+        return 1;
+    }
+    i64 rc = write(fd, &request[0], n as i64);
+    close(fd);
+    fprintf(stderr, "kexec failed (%d)\n", rc);
+    1
+}

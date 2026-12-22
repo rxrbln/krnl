@@ -500,6 +500,9 @@ RIVR_TOOLS := \
 	strip sync tac tail tar tee telnet test time timeout touch tr tree true truncate tsort \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
 KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsusb
+ifneq ($(filter x86_64 aarch64,$(ARCH)),)
+KRNL_RIVR_TOOLS += kexec
+endif
 TESTS_RIVR_TOOLS := cryptotest vmmtest
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
 EXT2_CXX_TOOLS := arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
