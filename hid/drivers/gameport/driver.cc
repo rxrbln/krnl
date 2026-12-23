@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/hid_drv.h"
+#include "probe.h"
 #include "common/klog.h"
 
 namespace hid {
@@ -125,18 +126,8 @@ void gp_poll(GameportDev*, const EventSink& sink) {
 }
 
 bool detect_gameport(uint16_t port) {
-    // An unpopulated ISA port floats to 0xFF and never drops its axis bits after a trigger write.
-    const uint8_t before = inb(port);
-    if (before == 0xFFu) {
-        outb(port, 0x00u);
-        uint8_t dropped = 0x0Fu;
-        for (uint32_t i = 0; i < 2048u; ++i) {
-            dropped &= (inb(port) & 0x0Fu);
-            if (dropped != 0x0Fu) return true; // At least one axis one-shot transitioned
-        }
-        return false;
-    }
-    return true;
+    outb(port, 0x00u);
+    return gameport_discharge([&] { return inb(port); });
 }
 
 #endif

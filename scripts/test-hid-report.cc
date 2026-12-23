@@ -6,6 +6,7 @@
 // every truncation and random changes of them, and feeds random reports (build with -fsanitize=address,undefined).
 
 #include "core/hid_input.h"
+#include "drivers/gameport/probe.h"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -42,6 +43,19 @@ void expect(const char* what, const std::string& got, const std::string& want) {
     const bool ok = got == want;
     g_failed += !ok;
     std::cout << (ok ? "ok   " : "FAIL ") << what << (ok ? "" : ": got \"" + got + "\", want \"" + want + "\"") << "\n";
+}
+
+void gameport() {
+    const auto probe = [](const Bytes& samples) {
+        size_t i = 0;
+        return hid::gameport_discharge([&] { return i < samples.size() ? samples[i++] : samples.back(); }) ? "yes" : "no";
+    };
+    expect("gameport stuck low", probe({0x00}), "no");
+    expect("gameport floating", probe({0xff}), "no");
+    expect("gameport static axes", probe({0xf3}), "no");
+    expect("gameport buttons only", probe({0xff, 0x0f}), "no");
+    expect("gameport single axis", probe({0xf8, 0xf8, 0xf0}), "yes");
+    expect("gameport partial discharge", probe({0xff, 0xff, 0xfd}), "yes");
 }
 
 struct Device {
@@ -235,6 +249,7 @@ int main(int argc, char** argv) {
     touch();
     pen();
     ignored();
+    gameport();
     std::cout << (g_failed ? "FAILED" : "PASS") << "\n";
     return g_failed ? 1 : 0;
 }

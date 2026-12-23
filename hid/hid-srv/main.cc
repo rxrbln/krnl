@@ -195,7 +195,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 recv.aux[0] = abi::kIrqAny;
             }
         }
-        if (gp && gp->poll) {
+        // Joystick reads sample directly. Only keyboard readers need periodic events.
+        if (kbd_clients && gp && gp->poll) {
             gp->poll(gp, sink);
             if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
                 recv.op_flags |= abi::kIpcRecvTimeout;
@@ -367,13 +368,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
-        if (gp && gp->poll) {
-            gp->poll(gp, sink);
-            if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
-                recv.op_flags |= abi::kIpcRecvTimeout;
-                recv.aux[1] = 20u;
-            }
-        }
         polled.update(ring, events_of);
         usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 105));
