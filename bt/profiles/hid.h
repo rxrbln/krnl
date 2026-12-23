@@ -26,6 +26,17 @@ constexpr uint8_t kHidThdrDataInput      = 0xA1u;
 constexpr uint8_t kHidThdrDataOutput     = 0xA2u;
 constexpr uint8_t kHidThdrDataFeature    = 0xA3u;
 
+// Classic Xbox HID input report 1. Keep the button mask in wire order.
+struct XboxPad {
+    uint16_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    uint16_t lt = 0, rt = 0;
+    uint8_t hat = 0;
+    uint32_t buttons = 0;
+    uint32_t reports = 0;
+
+    bool receive(const uint8_t* data, size_t len);
+};
+
 enum class HidProtocol : uint8_t {
     kBoot   = 0,
     kReport = 1,

@@ -1764,6 +1764,46 @@ void test_btmtk_driver() {
     CHECK(mock.chunk_flags.empty());
 }
 
+void test_xbox_pad() {
+    bt::XboxPad pad{};
+    // Classic HIDP interrupt packet captured with both sticks at rest.
+    uint8_t data[] = {0xa1, 1, 0x2e, 0x80, 0x2f, 0x7d, 0x4e, 0x82, 0xfd, 0x80,
+                      0, 0, 0, 0, 0, 0, 0};
+    CHECK(pad.receive(data, sizeof(data)));
+    CHECK(pad.x1 == 0x802e && pad.y1 == 0x7d2f);
+    CHECK(pad.x2 == 0x824e && pad.y2 == 0x80fd);
+    CHECK(!pad.buttons && !pad.hat && !pad.lt && !pad.rt);
+    CHECK(!pad.receive(nullptr, sizeof(data)));
+    for (size_t n = 0; n < sizeof(data); ++n) CHECK(!pad.receive(data, n));
+    const uint8_t battery[] = {0xa1, 4, 0x87};
+    CHECK(!pad.receive(battery, sizeof(battery)));
+    data[0] = 0xa2;
+    CHECK(!pad.receive(data, sizeof(data)));
+    data[0] = 0xa1;
+    data[1] = 2;
+    CHECK(!pad.receive(data, sizeof(data)));
+    CHECK(pad.reports == 1 && pad.x1 == 0x802e);
+    data[1] = 1;
+    for (unsigned button = 1; button <= 0x20; button <<= 1) {
+        data[15] = button;
+        CHECK(pad.receive(data, sizeof(data)) && pad.buttons == button);
+    }
+    data[15] = 0;
+    data[14] = 1;
+    CHECK(pad.receive(data, sizeof(data)) && pad.hat == 1 && pad.buttons == 0);
+    const uint8_t stick[] = {0xa1, 1, 0xaa, 0x85, 0xd8, 0x7e, 0x85, 0x3d, 0, 0,
+                             0, 0, 0, 0, 0, 0, 0};
+    CHECK(pad.receive(stick, sizeof(stick)));
+    CHECK(pad.x2 == 15749 && pad.y2 == 0 && pad.hat == 0);
+    uint8_t extended[19] = {0xa1, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 0,
+                            0xff, 3, 0, 2, 8, 1, 2, 1};
+    CHECK(!pad.receive(extended, sizeof(extended)));
+    CHECK(pad.receive(extended, 18));
+    CHECK(pad.lt == 1023 && pad.rt == 512 && pad.y1 == 65535);
+    CHECK(pad.buttons == 0x10201 && pad.hat == 8);
+    CHECK(pad.receive(stick, sizeof(stick)) && pad.buttons == 0 && pad.lt == 0 && pad.rt == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1772,6 +1812,7 @@ int main() {
     test_security_classic_and_ble_smp();
     test_sdp_and_gatt();
     test_hid_classic_and_hogp();
+    test_xbox_pad();
     test_sbc_and_a2dp();
     test_aptx_codec();
     test_a2dp_multi_sep_aptx();

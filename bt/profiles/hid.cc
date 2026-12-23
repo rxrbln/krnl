@@ -19,6 +19,27 @@ bool key_in_array(uint8_t key, const uint8_t keys[6]) {
 
 } // namespace
 
+bool XboxPad::receive(const uint8_t* data, size_t len) {
+    // HIDP DATA/Input, report ID, four little-endian axes, two 10-bit
+    // triggers, hat, two button bytes and an optional consumer control.
+    if (!data || (len != 17 && len != 18) || data[0] != kHidThdrDataInput || data[1] != 1)
+        return false;
+    auto word = [data](size_t pos) -> uint16_t {
+        return static_cast<uint16_t>(data[pos] | (data[pos + 1] << 8));
+    };
+    x1 = word(2);
+    y1 = word(4);
+    x2 = word(6);
+    y2 = word(8);
+    lt = word(10) & 0x03ffu;
+    rt = word(12) & 0x03ffu;
+    hat = data[14] & 0x0fu;
+    buttons = word(15);
+    if (len == 18) buttons |= static_cast<uint32_t>(data[17]) << 16;
+    ++reports;
+    return true;
+}
+
 void HidHost::reset() {
     prev_mods_ = 0;
     for (int i = 0; i < 6; ++i) prev_keys_[i] = 0;
