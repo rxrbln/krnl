@@ -32,6 +32,7 @@ PciProbe intel_probe_for(uint16_t device) {
 }
 
 constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
+    {abi::kPciVendIntel, 0x3ea0u, probe_intel_gen9_panel},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG400,      probe_matrox_mga_pci},
     {abi::kPciVendNumber9, abi::kPciDevNumber9I128T2r4, probe_number9_i128_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG550,      probe_matrox_mga_pci},
@@ -316,7 +317,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     q.aux[1] = (parse_hex_n(ln + 8, 4) == abi::kPciVendVirtio) ? 0u : (1u << abi::kPciNumBars) - 1u;
     // Intel Xe: BAR0 holds registers and the GGTT PTE array and must stay uncached (Linux maps MMIO UC);
     // BAR2 is the prefetchable LMEM aperture and stays write-combining.
-    if (probe == probe_intel_xe_pci) q.aux[1] = 1u << 2;
+    if (probe == probe_intel_xe_pci || probe == probe_intel_gen9_panel) q.aux[1] = 1u << 2;
     // Pineview has registers in BAR0 and page table entries in BAR3. Only the aperture allows combined writes.
     const uint32_t pnv_dev = parse_hex_n(ln + 13, 4);
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;

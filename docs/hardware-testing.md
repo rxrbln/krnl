@@ -53,6 +53,33 @@ mode alone. Keep it within the first 127 bytes of the kernel command line.
 On x86_64 check the VBE framebuffer line in `dmesg` and the active mode in
 `cat /dev/fb0/ctl` after starting `gpu-srv`. UEFI uses its own graphics path.
 
+### Whiskey Lake internal panel
+
+On Intel `8086:3ea0`, `intel-gen9-panel` can switch a firmware-scaled
+1024×768 linear framebuffer to 1920×1080 on a matching 2080×1142 total
+eDP timing. It checks the existing graphics translation table, plane and
+scaler before switching. Other layouts keep the firmware mode. The driver
+does not retrain the panel.
+
+Check `cat /dev/fb0/modes` and `cat /dev/fb0/ctl`. When both modes are
+listed, use `echo mode 1024 768 32 > /dev/fb0/ctl` and then
+`echo mode 1920 1080 32 > /dev/fb0/ctl`. Check that the frame counter
+advances and that `scaler` changes from 1 to 0. The `hpd` letters name
+asserted hotplug pins. They do not identify an HDMI sink. If brightness
+is reported, `echo set brightness 75 > /dev/fb0/ctl` adjusts it (5–100%).
+
+### Whiskey Lake HDMI mirror
+
+Use a 1080p60-capable HDMI sink on DDI B with the native 1920×1080
+panel layout above. Run `echo set hdmi 1 > /dev/fb0/ctl` or append
+`gen9_hdmi=1` to the boot command line with the cable connected.
+Check `hdmi=1`, advancing `hdmi_frames` and a matching image on both
+screens. Use `echo set hdmi 0 > /dev/fb0/ctl` before changing modes.
+The driver checks hotplug, the firmware buffer allocation and idle
+pipe B and DPLL1 before enabling the mirror. It sends video only,
+with fixed timings and no EDID negotiation. After kexec the driver
+recognizes the active mirror and can disable it again.
+
 ### Worktrees
 
 Work on a topic in its own git worktree, not in the primary checkout, which other sessions may be

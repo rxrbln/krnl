@@ -2488,7 +2488,7 @@ MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
-	$(USER_DIR)/fb_boot.o \
+	$(USER_DIR)/fb_gen9.o $(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_bcm_vc4.o \
 	$(SUN_FFB_OBJS) \
 	$(USER_DIR)/fb_sunxi_de2.o \
@@ -2751,6 +2751,10 @@ $(USER_DIR)/gpu_sw_rast.o: gpu/core/util/sw_rast.cc gpu/core/util/sw_rast.h gpu/
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/gpu_prim_aa.o: gpu/core/util/prim_aa.cc gpu/core/util/prim_aa.h $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_gen9.o: gpu/drivers/intel-gen9/driver.cc user/common/read_all.h $(FB_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

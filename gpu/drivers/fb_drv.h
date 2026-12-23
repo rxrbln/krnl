@@ -517,6 +517,7 @@ inline void pipe_cpu_done(const FbDev& b, const char* why, uint32_t val = FbDev:
     b.pipe_reason = why, b.pipe_reason_val = val, b.pipe_reason_sw = true;
 }
 
+FbDev* probe_intel_gen9_panel(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
