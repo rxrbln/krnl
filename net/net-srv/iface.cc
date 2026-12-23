@@ -64,6 +64,15 @@ void send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
     if (total < kMinFrame) {
         if (len1) { copy_bytes(frame_hdr + hdr_len, p1, len1); hdr_len += len1; p1 = nullptr; len1 = 0; }
         if (len2) { copy_bytes(frame_hdr + hdr_len, p2, len2); hdr_len += len2; p2 = nullptr; len2 = 0; }
+        // Some NICs (including QEMU e1000e) derive the transport length
+        // from the padded frame. Finish the seeded checksum before padding.
+        if (offload && (offload->flags & TxOffload::kCsumL4)) {
+            uint8_t* l4 = frame_hdr + offload->csum_start;
+            uint16_t sum = csum_end(csum_add(0, l4, total - offload->csum_start));
+            if (!sum && (offload->flags & TxOffload::kUdp)) sum = 0xffffu;
+            csum_store(l4 + offload->csum_offset, sum);
+            offload = nullptr;
+        }
         while (hdr_len < kMinFrame) frame_hdr[hdr_len++] = 0;
         total = kMinFrame;
     }
