@@ -739,7 +739,10 @@ int32_t net_command(Words& w) {
     const char* p;
     size_t n;
     if (w.next_is("scan")) {
-        scan_nics();
+        if (w.next(&p, &n)) {
+            if (n != 7 || p[2] != ':' || p[5] != '.') return abi::kErrInval;
+            scan_nics(p);
+        } else scan_nics();
         return abi::kErrOk;
     }
     if (w.next_is("detach")) {

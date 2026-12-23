@@ -371,6 +371,7 @@ constexpr uint16_t kPciDevRtl8167          = 0x8167u; // RTL8169SC/8110SC GbE
 constexpr uint16_t kPciDevRtl8125          = 0x8125u; // RTL8125 PCIe 2.5GbE
 constexpr uint16_t kPciDevRtl8126          = 0x8126u; // RTL8126 PCIe 5GbE
 constexpr uint16_t kPciDevRtl8127          = 0x8127u; // RTL8127 PCIe 10GbE
+constexpr uint16_t kPciDevBcm5709          = 0x1639u; // NetXtreme II copper
 constexpr uint16_t kPciDevBcm57761         = 0x16B0u; // Broadcom NetXtreme PCIe GbE, BCM57765 family
 constexpr uint16_t kPciDevBcm57762         = 0x1682u; // Apple Thunderbolt to Gigabit Ethernet adapter
 constexpr uint16_t kPciDevBcm57765         = 0x16B4u;
@@ -693,6 +694,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendBroadcom) {
         switch (device) {
+            case kPciDevBcm5709:      return "bcm5709";
             case kPciDevBcm57761:
             case kPciDevBcm57762:
             case kPciDevBcm57765:

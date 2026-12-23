@@ -272,11 +272,11 @@ bool ifaces_init() {
            iface_add_addr(lo, one, 128, Origin::kKernel, kForever);
 }
 
-void scan_nics() {
+void scan_nics(const char* pci_slot) {
     Vec<NicDev*> nics;
     for (const Iface* i : g_ifaces) if (i->nic && !nics.push(i->nic)) return;
     const size_t known = nics.size();
-    probe_nics(g_ring, g_pid, nics);
+    probe_nics(g_ring, g_pid, nics, pci_slot);
     for (size_t i = known; i < nics.size(); ++i) new_iface(nics[i]);
 }
 

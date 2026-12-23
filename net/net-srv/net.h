@@ -172,7 +172,7 @@ constexpr size_t kEthHdr = 14;
 constexpr size_t kMinFrame = 60;
 
 bool ifaces_init();
-void scan_nics();
+void scan_nics(const char* pci_slot = nullptr);
 void check_hotplug(); // USB adapters that came or went
 bool iface_remove(Iface* ifc);
 Iface* iface_named(const char* s, size_t n); // by name or PCI address

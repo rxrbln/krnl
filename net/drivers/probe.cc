@@ -72,6 +72,7 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendApple,   abi::kPciDevAppleSungem2,    probe_sungem_pci},
     {abi::kPciVendApple,   abi::kPciDevAppleK2Gmac,     probe_sungem_pci},
     {abi::kPciVendSgi,     abi::kPciDevSgiIoc3,         probe_ioc3_eth_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm5709,          probe_bnx2_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm57761,         probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm57762,         probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm57765,         probe_tg3_pci},
@@ -225,9 +226,13 @@ struct Scan {
             }
         }
         abi::PciDevInfo pinfo{};
-        if (!probe_fn || !usr::pci_driver_is(row.line, row.len, "none") || usr::pci_map(ring, row.bdf, &pinfo) != 0 || pinfo.owner_pid) return;
+        // devmgr can assign an adapter to this server before its firmware is
+        // mounted. Only adopt our own binding, never another driver's port.
+        const bool assigned = probe_fn == probe_bnx2_pci && usr::pci_driver_is(row.line, row.len, "net-srv");
+        if (!probe_fn || (!assigned && !usr::pci_driver_is(row.line, row.len, "none"))) return;
+        if (usr::pci_map(ring, row.bdf, &pinfo) != 0 || (pinfo.owner_pid && pinfo.owner_pid != pid)) return;
         if (platform_bdf == row.bdf + 1u) return;
-        if (usr::pci_bind(ring, row.line, "net-srv", pid) < 0) return;
+        if ((!assigned || !pinfo.owner_pid) && usr::pci_bind(ring, row.line, "net-srv", pid) < 0) return;
         pinfo.owner_pid = pid;
         if (NicDev* n = probe_fn(ring, pinfo)) add(n, NicBus::kPci, row.bdf);
         else usr::pci_unbind(ring, row.line);
@@ -267,18 +272,30 @@ void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics) {
     usb_nics(scan, 0u);
 }
 
-void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
+void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot) {
     constexpr uint32_t kServiceMs = 10000;
     usr::init_heap(&ring);
     Scan scan{ring, pid, nics};
-    g_usb = usb_choice(ring);
-    g_usb_seen = g_usb_generation = 0; // also those given up meanwhile
     usr::Vec<char> list;
     const bool have_list = usr::read_all(ring, "/dev/pci", list);
+    // Firmware-backed adapters can be started individually after mounting root.
+    if (pci_slot) {
+        if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) {
+            if (__builtin_memcmp(r.line, pci_slot, 7) != 0) return true;
+            if (!scan.known(NicBus::kPci, r.bdf)) scan.pci(r);
+            return false;
+        });
+        return;
+    }
+    g_usb = usb_choice(ring);
+    g_usb_seen = g_usb_generation = 0; // also those given up meanwhile
     if (g_usb.first) usb_nics(scan, kServiceMs);
     scan.platform();
     scan.onchip();
-    if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) { scan.pci(r); return true; });
+    if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) {
+        if (r.vendor != abi::kPciVendBroadcom || r.device != abi::kPciDevBcm5709) scan.pci(r);
+        return true;
+    });
     scan.isolated();
     if (nics.empty()) {
         if (NicDev* n = probe_ne2k_isa(ring)) scan.add(n, NicBus::kPlatform, 1u);
