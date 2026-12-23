@@ -353,10 +353,15 @@ struct XhciHcd {
             if (interval > 15u) interval = 15u;
             if (s.speed_id < 3u) interval = interval < 3u ? 3u : interval > 10u ? 10u : interval;
         }
-        const uint32_t burst = s.speed_id >= 4u ? p->max_burst : 0u;
+        // High-speed isochronous wMaxPacketSize encodes additional
+        // transactions per microframe separately from the packet size.
+        const bool hs_iso = s.speed_id == 3u && p->is_isoc;
+        const uint32_t mps = hs_iso ? p->max_pkt & 0x7ffu : p->max_pkt;
+        const uint32_t burst = hs_iso ? (p->max_pkt >> 11) & 3u : s.speed_id >= 4u ? p->max_burst : 0u;
+        if (hs_iso && (!mps || mps > 1024u || burst == 3u)) return false;
         const uint32_t type = (p->is_isoc ? 1u : p->is_intr ? 3u : 2u) + (p->is_in ? 4u : 0u);
-        const uint32_t esit = p->is_intr || p->is_isoc ? p->max_pkt * (burst + 1u) : 0u;
-        ep_ctx(dci, type, p->max_pkt, burst, interval, p->hc_pa, esit ? p->max_pkt : p->buf_size, esit);
+        const uint32_t esit = p->is_intr || p->is_isoc ? mps * (burst + 1u) : 0u;
+        ep_ctx(dci, type, mps, burst, interval, p->hc_pa, esit ? mps : p->buf_size, esit);
         if (p->streams) { // linear array of 2^(MaxPStreams + 1) contexts instead of a ring
             uint32_t* c = in_ctx(dci + 1u);
             c[0] |= abi::cpu_to_le32((static_cast<uint32_t>(__builtin_ctz(l.contexts)) - 1u) << 10 | 1u << 15);
