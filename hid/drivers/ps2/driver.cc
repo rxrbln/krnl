@@ -148,7 +148,8 @@ void KeyboardState::feed_set1(uint8_t sc, const EventSink& sink) {
     }
     abi::InputEvent ev{};
     ev.type = static_cast<uint16_t>(abi::InputEvType::kKey);
-    ev.code = code;
+    const uint16_t extended = 0xe000u | code;
+    ev.code = is_e0 && speaker_key(extended) ? extended : code;
     ev.value = release ? 0 : 1;
     ev.ascii = static_cast<uint8_t>(ch);
     ev.mods = mods;

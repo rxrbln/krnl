@@ -12,6 +12,13 @@
 
 namespace hid {
 
+// Keep the E0 prefix for media keys. Their low bytes alone are D, C and B.
+constexpr uint16_t kSpeakerMute = 0xe020, kVolumeDown = 0xe02e, kVolumeUp = 0xe030;
+
+inline bool speaker_key(uint16_t code) {
+    return code == kSpeakerMute || code == kVolumeDown || code == kVolumeUp;
+}
+
 struct EventSink {
     void (*push_kbd)(void* ctx, const abi::InputEvent& ev) = nullptr;
     void (*push_mouse)(void* ctx, const abi::InputEvent& ev) = nullptr;

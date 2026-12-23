@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <cassert>
+#include <initializer_list>
 #include "common/terminal_input.h"
 #include "drivers/ps2/driver.cc"
 #include "drivers/virtio-input/driver.cc"
@@ -58,6 +59,15 @@ void check_set1(hid::HidDev* dev, void (*feed)(hid::HidDev*, uint8_t, const hid:
     check_pair(events, send, 0x2a, 0x36, abi::kModShift);
     check_pair(events, send, 0x1d, 0xe01d, abi::kModCtrl);
     check_pair(events, send, 0x38, 0xe038, abi::kModAlt);
+    for (const unsigned code : {0xe020u, 0xe02eu, 0xe030u}) {
+        send(code, true);
+        assert(events.key.code == code && events.key.value == 1 && !events.key.ascii);
+        send(code, false);
+        assert(events.key.code == code && events.key.value == 0);
+        send(code & 0xff, true);
+        assert(!hid::speaker_key(events.key.code) && events.key.ascii);
+        send(code & 0xff, false);
+    }
     const unsigned count = events.keys;
     send(0xe02a, true); // Fake Shift in PrintScreen.
     assert(events.keys == count);

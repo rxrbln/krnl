@@ -66,6 +66,20 @@ acpi eval '\_SB.PCI0.ABCD' 3 text @00ff   # integer, string and buffer arguments
 acpi event
 ```
 
+## Laptop hotkeys
+
+For a PS/2 keyboard sending extended Set-1 codes, E0 2E and E0 30
+adjust the first sound card by five percentage points. E0 20 toggles
+mute once per press. Check `vol` and `mute` in `cat /dev/snd/controlC0`.
+The ordinary D, C and B codes have no E0 prefix and stay keyboard input.
+
+Use `acpi event` to check for brightness notifications. The button
+driver handles 0x86 (up) and 0x87 (down) from a device providing
+`_BCL` levels. It steps the brightness reported by `/dev/fb0/ctl` by
+five percentage points within 5–100%. This needs a graphics driver
+that exposes the brightness control. A keyboard that produces neither
+notification needs a separate source of key direction.
+
 ## Eee PC panel brightness
 
 Run `acpi brightness` as root to read `\_SB.PCI0.VGA.LCDD` and record the current level.

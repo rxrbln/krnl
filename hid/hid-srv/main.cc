@@ -59,11 +59,18 @@ struct EventQueue {
 struct HidState {
     EventQueue<64> kbd;
     EventQueue<64> mouse;
+    EventQueue<16> media;
+    bool mute_down = false;
     abi::InputEvent held_key{};
 };
 
 void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
     auto& state = *static_cast<HidState*>(ctx);
+    if (hid::speaker_key(ev.code)) {
+        if (ev.value == 1 && (ev.code != hid::kSpeakerMute || !state.mute_down)) state.media.push(ev);
+        if (ev.code == hid::kSpeakerMute) state.mute_down = ev.value != 0;
+        return;
+    }
     if (ev.value == 1) state.held_key = ev;
     else if (ev.value == 0 && (ev.code == state.held_key.code || ev.mods != state.held_key.mods)) state.held_key = {};
     state.kbd.push(ev);
@@ -178,6 +185,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     };
     for (;;) {
+        // Finish the input request before calling another service.
+        abi::InputEvent key{};
+        while (state.media.pop_bytes(reinterpret_cast<char*>(&key), sizeof(key))) {
+            const char* cmd = key.code == hid::kSpeakerMute ? "toggle" :
+                              key.code == hid::kVolumeDown ? "quieter" : "louder";
+            const int32_t fd = usr::p9_open(ring, "/dev/snd/controlC0", abi::kOpenWrite);
+            if (fd >= 0) {
+                (void)usr::write(ring, fd, cmd, usr::cstr_len(cmd));
+                (void)usr::close(ring, fd);
+            }
+        }
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (hw_poll) {
             if (drv->event) {
@@ -187,6 +205,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             drv->poll_hw(drv, ring, sink);
             forward_to_cons();
+            if (state.media.count()) continue;
             if (drv->poll_ms) { // the driver sees by itself which interrupts arrive
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = drv->poll_ms;
