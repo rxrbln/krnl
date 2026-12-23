@@ -36,29 +36,53 @@ struct Controller {
 
     bool start(abi::IoRing& ring, const abi::PciDevInfo& p) {
         base = abi::pci_bar_va(p, 0);
+        usr::KlogLine log(ring);
+        log.s("ciss: bar0 mapped=").x(static_cast<uint32_t>(p.bar[0].map_size));
         if (!base || !abi::pci_bar_is_mem(p, 0) || p.bar[0].map_size < kTableOffset + 4) return false;
-        if (!wait_done(ring, nullptr, 5000, [&] { return reg(base, kReady) == 0xffff0000; })) return false;
+        if (!wait_done(ring, nullptr, 5000, [&] { return reg(base, kReady) == 0xffff0000; })) {
+            log.s(" firmware not ready, scratchpad=").x(reg(base, kReady));
+            return false;
+        }
         const unsigned selector = reg(base, kTableBar) & 0xffff;
         const uint32_t off = reg(base, kTableOffset);
+        log.s(" selector=").x(selector, 4).s(" offset=").x(off);
         if (selector < 0x10 || selector > 0x24 || ((selector | off) & 3)) return false;
         const unsigned bar = (selector - 0x10) / 4;
         const uintptr_t va = abi::pci_bar_va(p, bar);
+        log.s(" mapped=").x(static_cast<uint32_t>(p.bar[bar].map_size));
         if (!va || !abi::pci_bar_is_mem(p, bar) || uint64_t(off) + 36 > p.bar[bar].map_size) return false;
         const uintptr_t cfg = va + off;
-        if (reg(cfg, 0) != 0x53534943 || !(reg(cfg, 8) & kSimple) || (reg(base, kDoorbell) & 1)) return false;
-        if (!dma.alloc(ring, 2 * kData, kDma32) || dma.pa > kDma32 - 2 * kData || (dma.pa & 31)) return false;
+        log.s(" signature=").x(reg(cfg, 0)).s(" support=").x(reg(cfg, 8)).s(" doorbell=").x(reg(base, kDoorbell));
+        if (reg(cfg, 0) != 0x53534943 || !(reg(cfg, 8) & kSimple)) return false;
+        if (!dma.alloc(ring, 2 * kData, kDma32) || dma.pa > kDma32 - 2 * kData || (dma.pa & 31)) {
+            log.s(" DMA32 allocation failed");
+            return false;
+        }
         // Negotiate transport only. No controller reset or array configuration.
         reg(base, kMask) = 8;
+        usr::pci_dma_on(ring, p);
+        uint16_t command = 0;
+        if (!usr::pci_cfg_read16(ring, abi::pci_encode_bdf(p.bus, p.slot, p.func), abi::kPciRegCommand, &command) ||
+            !(command & abi::kPciCmdBusMaster)) {
+            log.s(" bus mastering disabled");
+            return false;
+        }
+        // The P410i can present ChangeReq already set after firmware handoff.
+        // Check acknowledgement of our own request before submitting any I/O.
         reg(cfg, 16) = kSimple;
         reg(cfg, 20) = 0;
         blk_mb();
         reg(base, kDoorbell) = 1;
-        if (!wait_done(ring, nullptr, 5000, [&] { return !(reg(base, kDoorbell) & 1); }) ||
-            !(reg(cfg, 12) & kSimple) || !reg(cfg, 32) || reg(base, kReply) != kEmpty) return false;
-        usr::pci_dma_on(ring, p);
-        uint16_t command = 0;
-        return usr::pci_cfg_read16(ring, abi::pci_encode_bdf(p.bus, p.slot, p.func), abi::kPciRegCommand, &command) &&
-               (command & abi::kPciCmdBusMaster);
+        const bool ack = wait_done(ring, nullptr, 5000, [&] { return !(reg(base, kDoorbell) & 1); });
+        const uint32_t active = reg(cfg, 12), slots = reg(cfg, 32);
+        log.s(" ack=").u(ack).s(" active=").x(active).s(" slots=").u(slots);
+        if (!ack || !(active & kSimple) || !slots) return false;
+        const uint32_t reply = reg(base, kReply);
+        if (reply != kEmpty) {
+            log.s(" pending reply=").x(reply);
+            return false;
+        }
+        return true;
     }
 
     uint32_t run(abi::IoRing& ring, Op op, uint64_t lun, uint64_t lba = 0, uint32_t count = 0, uint32_t block = 0) {
