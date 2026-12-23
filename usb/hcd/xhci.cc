@@ -439,6 +439,8 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
         *out_speed = s.speed_id >= 4u ? UsbSpeed::kSuper : s.speed_id == 3u ? UsbSpeed::kHigh
                    : s.speed_id == 2u ? UsbSpeed::kLow : UsbSpeed::kFull;
     }
+    // Address Device sends SET_ADDRESS here, before the bus layer waits for reset recovery.
+    if (!usb3) usb_sleep_ms(*hcd->ring, 10u);
     if (x->attach(s)) return true;
     x->retry_port = port + 1u;
     return false;
