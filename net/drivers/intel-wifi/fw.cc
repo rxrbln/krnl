@@ -136,7 +136,7 @@ bool append_section(FwSection* secs, size_t& count, const uint8_t* data,
     return true;
 }
 
-bool handle_sec_tlv(FwSection* secs, size_t& count, bool& in_umac, bool& in_paging,
+bool handle_sec_tlv(FwPaging& paging, FwSection* secs, size_t& count, bool& in_umac, bool& in_paging,
                     const uint8_t* tlv_data, uint32_t tlv_len) {
     if (tlv_len < 4u) return false;
     const uint32_t sec_offset = read_le32(tlv_data);
@@ -151,7 +151,12 @@ bool handle_sec_tlv(FwSection* secs, size_t& count, bool& in_umac, bool& in_pagi
         in_paging = true;
         return true;
     }
-    if (in_paging || sec_len == 0u) {
+    if (in_paging) {
+        if (sec_offset == 0x440000u) paging.css = {sec_data, sec_len, sec_offset, false};
+        if (sec_offset == 0x1000000u) paging.pages = {sec_data, sec_len, sec_offset, false};
+        return true;
+    }
+    if (sec_len == 0u) {
         return true;
     }
     return append_section(secs, count, sec_data, sec_len, sec_offset, in_umac);
@@ -160,6 +165,8 @@ bool handle_sec_tlv(FwSection* secs, size_t& count, bool& in_umac, bool& in_pagi
 void clear_parsed_fields(FwImage& img) {
     img.human_ver[0] = '\0';
     img.ucode_ver = 0u;
+    img.init_paging = img.rt_paging = {};
+    img.paging_size = 0;
     img.phy_cfg = 0u;
     img.flags = 0u;
     img.num_cpus = 1u;
@@ -255,14 +262,14 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
             break;
         case kTlvSecRt:
         case kTlvSecureSecRt:
-            if (!handle_sec_tlv(img.rt_secs, img.rt_sec_count, rt_in_umac, rt_in_paging, tlv_data, tlv_len)) {
+            if (!handle_sec_tlv(img.rt_paging, img.rt_secs, img.rt_sec_count, rt_in_umac, rt_in_paging, tlv_data, tlv_len)) {
                 return false;
             }
             has_mvm_sec = true;
             break;
         case kTlvSecInit:
         case kTlvSecureSecInit:
-            if (!handle_sec_tlv(img.init_secs, img.init_sec_count, init_in_umac, init_in_paging, tlv_data, tlv_len)) {
+            if (!handle_sec_tlv(img.init_paging, img.init_secs, img.init_sec_count, init_in_umac, init_in_paging, tlv_data, tlv_len)) {
                 return false;
             }
             if (img.init_sec_count > 0u) img.has_init = true;
@@ -271,6 +278,16 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
         case kTlvSecRtUsniffer:
             if (tlv_len < 4u) return false;
             // Optional sniffer runtime image; ignored during normal operation.
+            break;
+        case kTlvDefCalib:
+            if (tlv_len == 12u && read_le32(tlv_data) <= 1u) {
+                auto& image = read_le32(tlv_data) ? img.init_paging : img.rt_paging;
+                image.flow = read_le32(tlv_data + 4);
+                image.event = read_le32(tlv_data + 8);
+            }
+            break;
+        case kTlvPaging:
+            if (tlv_len == 4u) img.paging_size = read_le32(tlv_data);
             break;
         case kTlvPhySku:
             if (tlv_len != 4u) return false;
@@ -364,8 +381,6 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
         case kTlvWowlanData:
         case kTlvSecWowlan:
         case kTlvSecureSecWowlan:
-        case kTlvDefCalib:
-        case kTlvPaging:
         default:
             // Ignored or optional TLVs.
             break;

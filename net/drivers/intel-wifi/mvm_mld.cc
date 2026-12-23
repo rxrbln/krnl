@@ -895,6 +895,8 @@ constexpr uint8_t kBcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 struct MvmMldDev {
     IwlTrans        trans{};
     const ChipInfo* chip = nullptr;
+    uint16_t        nvm_freqs[sizeof(kFreqsDual) / sizeof(kFreqsDual[0])]{};
+    size_t          nvm_freq_count = 0;
     uint8_t         mac[6]{};
     uint8_t         cur_bssid[6]{};
     uint16_t        cur_freq_mhz = 2412u;
@@ -923,6 +925,11 @@ struct MvmMldDev {
     uint8_t         lq_color = 0;
     bool            mld_mac_v4 = false;
     bool            mld_sta_v3 = true;
+
+    // INIT PHY database notifications replayed in type order at runtime.
+    usr::Vec<uint8_t> phy_db;
+    bool phy_db_error = false;
+    bool collect_phy_db = false;
 
     // Boot / async notification state
     volatile bool   got_alive = false;
@@ -1022,10 +1029,22 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
                 d->alive_ok = (status == kAliveStatusOk);
                 if (flags & kAliveFlgRfKill) d->trans.rf_killed = true;
             } else {
-                d->alive_ok = true;
+                d->alive_ok = !d->chip->is_8265();
             }
             d->got_alive = true;
             d->trans.fw_alive = d->alive_ok;
+            break;
+        }
+        case kCmdCalibResPhyDb: {
+            if (!d->collect_phy_db) break;
+            const size_t pos = d->phy_db.size();
+            const size_t n = pkt.payload_len >= 4 ? 4u + abi::rd_le16(pkt.payload + 2) : 0;
+            if (!n || n > pkt.payload_len || n >= k8265CmdSize - 4u || pos + n > 128 * 1024 ||
+                !d->phy_db.resize(pos + n)) {
+                d->phy_db_error = true;
+                break;
+            }
+            __builtin_memcpy(d->phy_db.data() + pos, pkt.payload, n);
             break;
         }
         case kCmdInitComplete:
@@ -1080,7 +1099,6 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             }
             break;
         case kCmdReplyError:
-        case kCmdCalibResPhyDb:
         case kCmdStatisticsNotif:
         case kCmdMissedBeaconsNotif:
         case kCmdMfuartLoadNotif:
@@ -1223,6 +1241,96 @@ void query_nvm_get_info(MvmMldDev* d) {
     }
 }
 
+bool read_8265_channels(MvmMldDev* d) {
+    NvmAccessCmd reg{};
+    reg.type = abi::cpu_to_le16(3); // regulatory section
+    reg.length = abi::cpu_to_le16(128);
+    uint8_t response[sizeof(NvmAccessRespHdr) + 128]{};
+    uint32_t size = sizeof(response);
+    if (!d->trans.send_cmd(kCmdNvmAccess, &reg, sizeof(reg), response, &size) ||
+        size < sizeof(NvmAccessRespHdr) || abi::rd_le16(response + 6) != 0) return false;
+    const uint32_t len = abi::rd_le16(response + 2);
+    if (len > size - sizeof(NvmAccessRespHdr)) return false;
+    const auto* flags = response + sizeof(NvmAccessRespHdr);
+    for (uint16_t freq : kFreqsDual) {
+        const unsigned ch = freq_to_channel(freq);
+        // NVM includes ch 14 and reserved slots between 64 and 100.
+        const unsigned idx = ch < 14 ? ch - 1 : ch < 149 ? 14 + (ch - 36) / 4 : 42 + (ch - 149) / 4;
+        if (idx >= len / 2) continue;
+        const uint16_t f = abi::rd_le16(flags + 2 * idx);
+        if ((f & 1u) && (ch > 14 || (f & 8u))) d->nvm_freqs[d->nvm_freq_count++] = freq;
+    }
+    return d->nvm_freq_count != 0;
+}
+
+bool prepare_8265(MvmMldDev* d, const FwImage& fw) {
+    auto& tr = d->trans;
+    const uint32_t phy = fw.phy_cfg;
+    const uint32_t radio = ((phy & 3u) << 10) | ((phy & 12u) << 12) | ((phy & 48u) << 8);
+    w32(tr.mmio, kCsrHwIfConfig, (r32(tr.mmio, kCsrHwIfConfig) & ~0xFF0Fu) |
+                                 radio | ((tr.hw_rev & 3u) << 2));
+    return tr.alloc_rings();
+}
+
+bool boot_8265_image(MvmMldDev* d, const FwImage& fw, FwImgKind kind) {
+    auto& tr = d->trans;
+    const bool init = kind == FwImgKind::kInit;
+    const auto& image = init ? fw.init_paging : fw.rt_paging;
+    if (!image.css.len || image.css.len > 4096 || !image.pages.len ||
+        image.pages.len != fw.paging_size || (fw.paging_size & 4095u)) return false;
+    d->got_alive = false;
+    d->alive_ok = false;
+    if (!tr.start_fw(fw, kind) || !d->got_alive || !d->alive_ok) return false;
+    usr::KlogLine(*tr.ring).s("iwlwifi: 8265 ALIVE ").s(init ? "INIT" : "REGULAR");
+
+    // The first page authenticates the image. The remaining pages are
+    // addressed in 32 KiB blocks and must remain mapped until reset.
+    const uint32_t blocks = (fw.paging_size - 1u) / 32768u + 1u;
+    if (blocks > 32 || 4096u + blocks * 32768u > tr.fw_dma_bytes || (tr.fw_dma_pa & 4095u)) return false;
+    __builtin_memset(tr.fw_dma_va, 0, tr.fw_dma_bytes);
+    __builtin_memcpy(tr.fw_dma_va, image.css.data, image.css.len);
+    __builtin_memcpy(tr.fw_dma_va + 4096, image.pages.data, image.pages.len);
+    uint32_t pages[36]{};
+    pages[0] = abi::cpu_to_le32(0x300u | (((fw.paging_size - 1u) / 4096u) % 8u + 1u));
+    pages[1] = abi::cpu_to_le32(15);
+    pages[2] = abi::cpu_to_le32(blocks);
+    pages[3] = abi::cpu_to_le32(tr.fw_dma_pa >> 12);
+    for (unsigned i = 0; i < blocks; ++i)
+        pages[4 + i] = abi::cpu_to_le32((tr.fw_dma_pa >> 12) + 1u + i * 8u);
+    if (!tr.send_cmd(0x014F, pages, sizeof(pages))) return false;
+
+    if (init) {
+        if (!tr.read_eeprom_mac(d->mac) || !read_8265_channels(d)) return false;
+    }
+    if (!(r32(tr.mmio, kCsrGpCntrl) & kCsrGpHwRfKillSw)) return false;
+    const uint32_t ant = abi::cpu_to_le32(d->valid_tx_ant);
+    if (!tr.send_cmd(kCmdTxAntConfig, &ant, sizeof(ant))) return false;
+    if (!init) {
+        for (unsigned type = 1; type <= 5; ++type) {
+            for (size_t pos = 0; pos < d->phy_db.size();) {
+                const auto* data = d->phy_db.data() + pos;
+                const uint32_t len = 4u + abi::rd_le16(data + 2);
+                if (abi::rd_le16(data) == type && !tr.send_cmd(0x6C, data, len)) return false;
+                pos += len;
+            }
+        }
+    }
+    const PhyCfgCmdV1 cfg{abi::cpu_to_le32(fw.phy_cfg), abi::cpu_to_le32(image.flow),
+                          abi::cpu_to_le32(image.event)};
+    d->collect_phy_db = init;
+    if (!tr.send_cmd(kCmdPhyConfig, &cfg, sizeof(cfg))) return false;
+    if (init) {
+        const bool done = wait_for_notif(d, &d->got_init_complete, 2000);
+        d->collect_phy_db = false;
+        usr::KlogLine(*tr.ring).s("iwlwifi: calibration done=").u(done).s(" bytes=").u(d->phy_db.size()).s(" error=").u(d->phy_db_error);
+        return done && !d->phy_db_error && !d->phy_db.empty();
+    }
+    d->phy_db.reset();
+    DqaEnableCmd dqa{};
+    dqa.cmd_queue = abi::cpu_to_le32(tr.txq[0].hw_qid);
+    return tr.send_cmd(make_cmd_id(kGrpDataPath, kDpDqaEnable), &dqa, sizeof(dqa));
+}
+
 bool boot_firmware(MvmMldDev* d, const FwImage& fw) {
     // Derive initial valid antenna masks from firmware TLV phy_cfg if present
     const uint8_t fw_tx_ant = static_cast<uint8_t>((fw.phy_cfg >> 16) & 0x07u);
@@ -1230,6 +1338,14 @@ bool boot_firmware(MvmMldDev* d, const FwImage& fw) {
     if (fw_tx_ant) d->valid_tx_ant = fw_tx_ant;
     if (fw_rx_ant) d->valid_rx_ant = fw_rx_ant;
 
+    if (d->chip->is_8265()) {
+        if (!fw.has_init || fw.num_cpus != 2 || !fw.phy_cfg || !prepare_8265(d, fw) ||
+            !boot_8265_image(d, fw, FwImgKind::kInit)) return false;
+        d->trans.apm_stop();
+        // Reset destroys FH state. Reuse the mappings but reset descriptor
+        // contents, consumer indices and queue bases before loading runtime.
+        return d->trans.apm_init() && prepare_8265(d, fw) && boot_8265_image(d, fw, FwImgKind::kRegular);
+    }
     if (fw.has_init) {
         // Split INIT + REGULAR firmware (Gen 1: 7000/8000/9000)
         d->got_alive = false;
@@ -1600,7 +1716,14 @@ bool mvm_send_binding(MvmMldDev* d, uint32_t action) {
     return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdBindingContext), &cmd.v1, sizeof(BindingCmdV1));
 }
 
-void mvm_send_time_quota(MvmMldDev* d) {
+bool mvm_send_time_quota(MvmMldDev* d) {
+    if (d->chip->is_8265()) {
+        // API 36 has a fourth (low-latency) dword in each quota.
+        struct Quota { TimeQuotaDataV1 quota; uint32_t low_latency; } quotas[4]{};
+        quotas[0].quota.quota = abi::cpu_to_le32(128u);
+        for (unsigned i = 1; i < 4; ++i) quotas[i].quota.id_and_color = abi::cpu_to_le32(kCtxtInvalid);
+        return d->trans.send_cmd(kCmdTimeQuota, quotas, sizeof(quotas));
+    }
     TimeQuotaCmdV1 cmd{};
     cmd.quotas[0].id_and_color = abi::cpu_to_le32(0u);
     cmd.quotas[0].quota        = abi::cpu_to_le32(128u);
@@ -1608,14 +1731,14 @@ void mvm_send_time_quota(MvmMldDev* d) {
     for (int i = 1; i < 4; ++i) {
         cmd.quotas[i].id_and_color = abi::cpu_to_le32(kCtxtInvalid);
     }
-    (void)d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdTimeQuota), &cmd, sizeof(cmd));
+    return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdTimeQuota), &cmd, sizeof(cmd));
 }
 
 bool mvm_add_sta(MvmMldDev* d, uint8_t sta_id, const uint8_t addr[6], uint8_t sta_type, bool modify) {
     const uint32_t qmask = (d->chip->trans == TransGen::kGen1)
                                ? (1u << d->trans.txq[1].hw_qid)
                                : 0u;
-    if (d->chip->trans >= TransGen::kGen2 || d->chip->use_tfh) {
+    if (d->chip->trans >= TransGen::kGen2 || d->chip->use_tfh || d->chip->is_8265()) {
         AddStaCmdV10 cmd{};
         cmd.add_modify     = modify ? kStaModeModify : kStaModeAdd;
         cmd.tid_disable_tx = abi::cpu_to_le16(0xFFFFu);
@@ -1624,6 +1747,7 @@ bool mvm_add_sta(MvmMldDev* d, uint8_t sta_id, const uint8_t addr[6], uint8_t st
         cmd.sta_id         = sta_id;
         cmd.modify_mask    = modify ? kStaModifyQueues : 0u;
         cmd.station_type   = sta_type;
+        if (d->chip->is_8265()) cmd.station_flags_msk = abi::cpu_to_le32(0x3C000000u);
         cmd.tfd_queue_msk  = abi::cpu_to_le32(qmask);
         if (d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdAddSta), &cmd, sizeof(cmd))) {
             return true;
@@ -1750,7 +1874,8 @@ bool mvm_configure_tx_queue(MvmMldDev* d) {
     if (d->chip->trans == TransGen::kGen1) {
         ScdTxqCfgCmd cmd{};
         cmd.token     = 0u;
-        cmd.sta_id    = kStaIdBcast;
+        cmd.sta_id    = d->chip->is_8265() ? kStaIdAp : kStaIdBcast;
+        if (d->chip->is_8265()) w32(d->trans.mmio, kHbusTargWptr, d->trans.txq[1].hw_qid << 8);
         cmd.tid       = kTidNonQos;
         cmd.scd_queue = static_cast<uint8_t>(d->trans.txq[1].hw_qid);
         cmd.action    = kScdCfgEnableQueue;
@@ -1881,7 +2006,7 @@ void mld_remove_sta(MvmMldDev* d, uint32_t sta_id) {
 // Unified Radio Context Bringup (MVM + MLD)
 // =========================================================================
 bool bringup_radio_contexts(MvmMldDev* d) {
-    d->cur_freq_mhz = kFreqs2Ghz[0]; // 2412 MHz (ch 1)
+    d->cur_freq_mhz = d->nvm_freq_count ? d->nvm_freqs[0] : kFreqs2Ghz[0];
     if (phy_ctxt_apply(d, d->cur_freq_mhz, kCtxtActionAdd)) {
         d->phy_added = true;
     }
@@ -1905,6 +2030,13 @@ bool bringup_radio_contexts(MvmMldDev* d) {
             (void)configure_tx_queue_gen2_plus(d, 1u, 1u << kStaIdBcast, kTidNonQos);
         }
         return d->phy_added || d->mac_added;
+    }
+
+    if (d->chip->is_8265()) {
+        if (!d->phy_added || !mvm_configure_tx_queue(d)) return false;
+        d->mac_added = mvm_send_mac_ctx(d, kCtxtActionAdd);
+        d->binding_added = d->mac_added && mvm_send_binding(d, kCtxtActionAdd);
+        return d->binding_added && mvm_send_time_quota(d);
     }
 
     // MVM path (Gen 1/2/3)
@@ -1933,7 +2065,12 @@ bool mvm_mld_set_freq(void* ctx, uint16_t freq_mhz) {
     if (freq_mhz >= 5925u && !d->chip->has_6ghz) return false;
     if (freq_mhz >= 4800u && freq_mhz < 5925u && !d->chip->has_5ghz) return false;
 
-    const bool unassoc_scan = (!d->associated && !nic_mac_valid(d->cur_bssid));
+    if (d->nvm_freq_count) {
+        size_t i = 0;
+        while (i < d->nvm_freq_count && d->nvm_freqs[i] != freq_mhz) ++i;
+        if (i == d->nvm_freq_count) return false;
+    }
+    const bool unassoc_scan = !d->chip->is_8265() && !d->associated && !nic_mac_valid(d->cur_bssid);
     if (freq_mhz == d->cur_freq_mhz && d->phy_added) {
         // Still start/refresh scan dwell Time Event when WifiSta starts scanning on the current channel
         if (unassoc_scan && d->radio_on && d->mac_added) {
@@ -1978,6 +2115,20 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
 
     const bool valid = nic_mac_valid(bssid);
     if (!valid) {
+        // WifiSta queues DEAUTH immediately before clearing the BSSID.
+        // Give queue 5 a bounded chance to finish before removing its station.
+        if (d->chip->is_8265() && d->ap_sta_added) {
+            auto& tr = d->trans;
+            const auto& q = tr.txq[1];
+            for (unsigned ms = 0; ms < 50 && q.read_ptr != q.write_ptr; ++ms) {
+                RxPacket pkt{};
+                for (unsigned i = 0; i < kRxRingCount && tr.pop_rx(pkt); ++i) {
+                    handle_notif(d, pkt);
+                    tr.repost_rx(pkt.slot);
+                }
+                if (q.read_ptr != q.write_ptr) usr::sleep_ms(*tr.ring, 1);
+            }
+        }
         // Teardown AP STA & per-STA TXQ (entering disconnect or scan)
         d->associated = false;
         d->rate_scale_ready = false;
@@ -2049,6 +2200,11 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
         d->ap_txq_ready = configure_tx_queue_gen2_plus(d, 2u, 1u << kStaIdAp, kTidNonQos);
     }
 
+    if (d->chip->is_8265()) {
+        if (d->ap_sta_added) mvm_start_time_event(d, 900u, 0u);
+        return;
+    }
+
     // Protect Auth / Assoc / 4-way handshake for ~2.5s so firmware stays awake on-channel
     start_channel_protection(d, 2500u);
 }
@@ -2056,6 +2212,9 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
 void mvm_mld_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return;
+    // WifiSta selects the filter before AUTH. No association ID has been
+    // negotiated yet, so leave the 8265 MAC in its unassociated context.
+    if (d->chip->is_8265()) return;
     d->promisc_mgmt = promisc_mgmt;
 
     const bool have_bssid = nic_mac_valid(d->cur_bssid);
@@ -2126,6 +2285,8 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
     const bool is_bcast = (frame[4] & 1u) != 0u;
     const bool have_bssid = nic_mac_valid(d->cur_bssid);
     const bool is_ap_unicast = (!is_bcast && have_bssid);
+    // DQA queue 5 belongs to the selected AP. Scan passively until ADD_STA.
+    if (d->chip->is_8265() && (!d->ap_sta_added || __builtin_memcmp(frame + 4, d->cur_bssid, 6))) return false;
     const bool use_data_rate = (!is_mgmt && is_ap_unicast && d->associated);
     const bool use_fw_rs     = (use_data_rate && d->rate_scale_ready);
 
@@ -2157,6 +2318,12 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
         hdr.data_retry_limit   = is_mgmt ? 7u : 15u;
         hdr.tid_tspec          = is_mgmt ? kTidMgmt : kTidNonQos;
         hdr.pm_frame_timeout   = abi::cpu_to_le16(is_mgmt ? 2u : 0u);
+        if (d->chip->is_8265()) {
+            hdr.offload_assist = 0;
+            hdr.rts_retry_limit = hdr.data_retry_limit = 7;
+            hdr.tid_tspec = 0;
+            hdr.pm_frame_timeout = abi::cpu_to_le16(is_mgmt ? 3u : 0u);
+        }
         ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len), txq_idx);
     } else if (d->chip->trans == TransGen::kGen2) {
         // Gen 2 (22000/AX200): iwl_tx_cmd_v9
@@ -2276,6 +2443,15 @@ bool mvm_mld_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                 *token_out = pkt.slot;
                 return true;
             }
+            // Short CTS/ACK control frames are valid, but WifiSta only
+            // consumes management and data. Do not count these as bad MPDUs.
+            if (d->chip->is_8265() && pkt.payload_len >= 18 && abi::rd_le16(pkt.payload) == 10) {
+                const auto fc = pkt.payload[4];
+                if (fc == 0xC4 || fc == 0xD4) {
+                    d->trans.repost_rx(pkt.slot);
+                    continue;
+                }
+            }
             ++d->rx_err;
             d->trans.repost_rx(pkt.slot);
             continue;
@@ -2394,6 +2570,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     };
 
     d->chip   = &chip;
+    if (chip.is_8265()) d->promisc_mgmt = false;
     d->is_mld = (chip.family == Family::kMld);
 
     d->trans.ring         = &ring;
@@ -2425,9 +2602,9 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     d->trans.wide_cmd = (chip.trans >= TransGen::kGen2 || chip.family == Family::kMld || fw.uses_wide_cmd);
 
     // Initial PRPH/OTP MAC attempt (may succeed immediately on Gen 2/3/4)
-    (void)d->trans.read_eeprom_mac(d->mac);
+    if (!chip.is_8265()) (void)d->trans.read_eeprom_mac(d->mac);
 
-    if (!d->trans.alloc_rings()) {
+    if (!chip.is_8265() && !d->trans.alloc_rings()) {
         usr::KlogLine(ring).s("iwlwifi: alloc_rings failed for ").s(chip.name);
         return fail_cleanup();
     }
@@ -2445,7 +2622,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     __builtin_memcpy(d->trans.mac, d->mac, 6);
 
     // Bring up PHY context, MAC/Link context, broadcast & AP stations, and data TX queue
-    (void)bringup_radio_contexts(d);
+    if (!bringup_radio_contexts(d) && chip.is_8265()) return fail_cleanup();
 
     // Construct WifiRadio and create NicDev
     wifi::WifiRadio radio{};
@@ -2454,7 +2631,10 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     radio.caps = wifi::kWifiCap2Ghz |
                  (chip.has_5ghz ? wifi::kWifiCap5Ghz : 0u) |
                  (chip.has_6ghz ? wifi::kWifiCap6Ghz : 0u);
-    if (chip.has_6ghz) {
+    if (d->nvm_freq_count) {
+        radio.freqs = d->nvm_freqs;
+        radio.freq_count = d->nvm_freq_count;
+    } else if (chip.has_6ghz) {
         radio.freqs      = kFreqsTri;
         radio.freq_count = sizeof(kFreqsTri) / sizeof(kFreqsTri[0]);
     } else if (chip.has_5ghz) {
@@ -2491,6 +2671,13 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     tmp_nic->dma = nullptr;
     usr::free(tmp_nic);
     d->trans.nic = nic;
+    if (chip.is_8265() && nic->irq_id) {
+        // The command and firmware paths poll before wifi_create_nic claims
+        // the line. Wake net-srv for RX (including TX replies) only after
+        // ownership is established. A failed claim leaves polling enabled.
+        d->trans.ack_irq();
+        w32(mmio, kCsrIntMask, kCsrIntBitFhRx | kCsrIntBitSwRx | kCsrIntBitRxPeriodic);
+    }
 
     usr::KlogLine(ring).s(d->is_mld ? "iwlmld: " : "iwlmvm: ").s(chip.name)
                        .s(" gen=").u(static_cast<uint32_t>(chip.trans))
@@ -2500,7 +2687,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
                        .s(" ant=").u(d->valid_tx_ant).s("/").u(d->valid_rx_ant)
                        .s(" 5g=").u(chip.has_5ghz ? 1u : 0u)
                        .s(" 6g=").u(chip.has_6ghz ? 1u : 0u)
-                       .s(" irq=").u(pinfo.irq);
+                       .s(" irq=").u(nic->irq_id);
     return nic;
 }
 

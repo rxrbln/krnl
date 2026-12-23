@@ -57,6 +57,8 @@ struct ChipInfo {
     uint8_t     is_cnvi  : 1;
     uint8_t     use_tfh  : 1;
     uint8_t     pad      : 4;
+
+    bool is_8265() const { return device_id == 0x24FDu; }
 };
 
 // Chip lookup & CNVi/RF-ID firmware resolution (implemented in chips.cc)
@@ -260,7 +262,14 @@ enum class FwImgKind : uint8_t {
     kInit    = 1, // Calibration/Init uCode (INIT)
 };
 
+struct FwPaging {
+    FwSection css{}, pages{};
+    uint32_t flow = 0, event = 0;
+};
+
 struct FwImage {
+    FwPaging init_paging{}, rt_paging{};
+    uint32_t paging_size = 0;
     usr::Vec<char> raw;       // owned file bytes
     usr::Vec<char> pnvm_raw;  // optional PNVM file bytes (Gen 3/4)
     char           filename[96]{};
@@ -283,6 +292,8 @@ struct FwImage {
     FwSection      boot_sec{};  // Legacy boot section (4965/5000)
 
     void reset() {
+        init_paging = rt_paging = {};
+        paging_size = 0;
         raw.clear();
         pnvm_raw.clear();
         filename[0] = '\0';
@@ -313,6 +324,7 @@ constexpr uint32_t kRxRingCount     = 64u;
 constexpr uint32_t kTxRingCount     = 64u;
 constexpr uint32_t kRxBufSize       = 4096u;
 constexpr uint32_t kTxBufSize       = 2048u;
+constexpr uint32_t k8265CmdSize     = 4096u; // PHY DB records exceed 2 KiB, TFD length is 12 bits
 constexpr uint32_t kCmdMaxPayload   = 1024u;
 
 // Command ID packing: group in bits 8..15, opcode in bits 0..7
@@ -377,6 +389,9 @@ struct IwlTrans {
     uint64_t        bc_tbl2_pa = 0;
     uint8_t*        ctxt_va = nullptr;   // Gen 2/3/4 Context Info / PRPH scratch
     uint64_t        ctxt_pa = 0;
+    uint8_t*        keep_warm_va = nullptr;
+    uint64_t        keep_warm_pa = 0;
+    uint32_t        rx_offset = 0; // Next packed packet in the current Gen 1 buffer
     uint8_t*        fw_dma_va = nullptr; // Contiguous DMA staging for firmware sections
     uint64_t        fw_dma_pa = 0;
     size_t          fw_dma_bytes = 0;

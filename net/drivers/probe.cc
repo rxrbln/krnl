@@ -266,7 +266,7 @@ struct Scan {
         abi::PciDevInfo pinfo{};
         // devmgr can assign an adapter to this server before its firmware is
         // mounted. Only adopt our own binding, never another driver's port.
-        const bool assigned = probe_fn == probe_bnx2_pci && usr::pci_driver_is(row.line, row.len, "net-srv");
+        const bool assigned = (probe_fn == probe_bnx2_pci || (probe_fn == probe_intel_wifi_pci && row.device == 0x24FDu)) && usr::pci_driver_is(row.line, row.len, "net-srv");
         if (!probe_fn || (!assigned && !usr::pci_driver_is(row.line, row.len, "none"))) return;
         if (usr::pci_map(ring, row.bdf, &pinfo) != 0 || (pinfo.owner_pid && pinfo.owner_pid != pid)) return;
         if (platform_bdf == row.bdf + 1u) return;

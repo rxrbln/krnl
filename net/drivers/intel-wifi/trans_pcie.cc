@@ -106,6 +106,8 @@ constexpr uint32_t kFhTfdibCtrl1Ch9            = 0x1900u + 8u * kFhSrvcChnl + 4u
 constexpr uint32_t kFhSrvcChnlSramAddrCh9      = 0x19C8u;
 constexpr uint32_t kFhUcodeLoadStatus          = 0x1AF0u;
 constexpr uint32_t kFhTssrTxStatusReg          = 0x1EB0u;
+constexpr uint32_t kFhKeepWarm                = 0x197Cu;
+constexpr uint32_t k8265Chunk                 = 32768u;
 constexpr uint32_t kFhTbMaxLen                 = 0x20000u;
 constexpr uint32_t kFwMemExtStart              = 0x40000u;
 constexpr uint32_t kFwMemExtEnd                = 0x57FFFu;
@@ -469,12 +471,15 @@ bool write_targ_mem_direct(IwlTrans& tr, uint32_t dst_addr, const uint8_t* src, 
 
 bool upload_gen1_section(IwlTrans& tr, const FwSection& sec) {
     if (!sec.data || sec.len == 0u) return true;
+    if (sec.len - 1u > 0xFFFFFFFFu - sec.offset) return false;
 
-    for (uint32_t off = 0u; off < sec.len; off += kFhTbMaxLen) {
+    const bool ac8265 = tr.chip->is_8265();
+    const uint32_t limit = ac8265 ? k8265Chunk : kFhTbMaxLen;
+    for (uint32_t off = 0u; off < sec.len;) {
         const uint32_t remain = sec.len - off;
-        const uint32_t chunk = (remain > kFhTbMaxLen) ? kFhTbMaxLen : remain;
+        const uint32_t chunk = (remain > limit) ? limit : remain;
         const uint32_t dst_addr = sec.offset + off;
-        const bool ext_addr = (dst_addr >= kFwMemExtStart && dst_addr <= kFwMemExtEnd);
+        const bool ext_addr = !ac8265 && (dst_addr >= kFwMemExtStart && dst_addr <= kFwMemExtEnd);
 
         if (ext_addr) {
             const uint32_t chick = tr.read_prph(kPrphLmpmChick);
@@ -511,7 +516,8 @@ bool upload_gen1_section(IwlTrans& tr, const FwSection& sec) {
                 const uint32_t inta = r32(tr.mmio, kCsrInt);
                 const uint32_t fh = r32(tr.mmio, kCsrFhIntStatus);
                 if (is_hw_error_val(inta)) break;
-                if ((inta & kCsrIntBitFhTx) != 0u || (fh & 0x3u) != 0u) {
+                if (ac8265 && (inta & (kCsrIntBitSwErr | kCsrIntBitHwErr))) return false;
+                if ((inta & kCsrIntBitFhTx) != 0u || (!ac8265 && (fh & 0x3u) != 0u)) {
                     w32(tr.mmio, kCsrFhIntStatus, fh);
                     w32(tr.mmio, kCsrInt, kCsrIntBitFhTx);
                     dma_ok = true;
@@ -522,7 +528,7 @@ bool upload_gen1_section(IwlTrans& tr, const FwSection& sec) {
         }
 
         // Fallback to direct SRAM target memory write (3945/legacy or FH ch9 timeout)
-        if (!dma_ok) {
+        if (!dma_ok && !ac8265) {
             dma_ok = write_targ_mem_direct(tr, dst_addr, sec.data + off, chunk);
         }
 
@@ -532,12 +538,33 @@ bool upload_gen1_section(IwlTrans& tr, const FwSection& sec) {
         }
 
         if (!dma_ok) return false;
+        off += chunk;
     }
 
     return true;
 }
 
 void init_gen1_scd(IwlTrans& tr) {
+    if (tr.chip->is_8265()) {
+        // Clear SCD contexts, then activate only the DQA command FIFO.
+        const uint32_t base = tr.read_prph(0xA02C00u);
+        w32(tr.mmio, kHbusTargMemWaddr, base + 0x600u);
+        for (unsigned i = 0; i < 0x208; i += 4) w32(tr.mmio, kHbusTargMemWdat, 0u);
+        tr.write_prph(kPrphScdDramBase, static_cast<uint32_t>(tr.bc_tbl_pa >> 10));
+        tr.write_prph(kPrphScdChainextEn, 0u);
+        write_tx_wptr_hw(tr.mmio, tr.chip, 0, 0);
+        tr.write_prph(kPrphScdQueueStatusBase, 1u << 19);
+        tr.write_prph(0xA02E48u, tr.read_prph(0xA02E48u) & ~1u);
+        tr.write_prph(kPrphScdQueueRdptrBase, 0u);
+        w32(tr.mmio, kHbusTargMemWaddr, base + 0x604u);
+        w32(tr.mmio, kHbusTargMemWdat, 0x400040u);
+        tr.write_prph(kPrphScdQueueStatusBase, 0x017F001Fu);
+        tr.write_prph(kPrphScdEnCtrl, tr.read_prph(kPrphScdEnCtrl) | 1u);
+        tr.write_prph(kPrphScdTxfact, 0xFFu);
+        for (unsigned ch = 0; ch < 8; ++ch) w32(tr.mmio, kFhTcsrChnlTxCfgBase + ch * 32u, 0x80000008u);
+        set_bits(tr.mmio, 0x1E98u, 2u);
+        return;
+    }
     if (tr.bc_tbl_pa != 0u) {
         tr.write_prph(kPrphScdDramBase, static_cast<uint32_t>(tr.bc_tbl_pa >> 10));
     }
@@ -600,7 +627,9 @@ bool IwlTrans::grab_nic_access() {
 }
 
 void IwlTrans::release_nic_access() {
-    if (!mmio) return;
+    // The 8265 needs MAC access held across service-channel DMA and command polling.
+    // apm_stop() drops the request after stopping the bus master.
+    if (!mmio || (chip && chip->is_8265())) return;
     if (is_gen4(chip)) {
         clear_bits(mmio, kCsrGpCntrl, kCsrGpBzMacAccessReq);
     } else {
@@ -676,6 +705,11 @@ bool IwlTrans::read_eeprom_mac(uint8_t out_mac[6]) {
         return false;
     }
 
+    if (chip->is_8265()) {
+        // WFPM is populated by INIT firmware.
+        return try_mac_pair(read_prph(kPrphWfpmMacAddr0), read_prph(kPrphWfpmMacAddr1), out_mac);
+    }
+
     // Gen 1 (3945 / 4965 / 1000-6000 DVM / 7000-9000 MVM)
     bool sem_acquired = false;
     for (uint32_t tries = 0u; tries < 5u; ++tries) {
@@ -734,6 +768,26 @@ bool IwlTrans::read_eeprom_mac(uint8_t out_mac[6]) {
 
 bool IwlTrans::apm_init() {
     if (!mmio) return false;
+
+    if (chip && chip->is_8265()) {
+        set_bits(mmio, kCsrHwIfConfig, kCsrHwIfPciOwnSet);
+        if (!poll_bit(mmio, kCsrHwIfConfig, kCsrHwIfPciOwnSet, kCsrHwIfPciOwnSet, 10000u)) return false;
+        set_bits(mmio, kCsrMboxSetReg, kCsrMboxOsAlive);
+        w32(mmio, kCsrReset, kCsrResetSwReset);
+        usr::sleep_ms(*ring, 5);
+        w32(mmio, kCsrIntMask, 0u);
+        set_bits(mmio, kCsrGioChickenBits, kCsrGioChickenL1aNoL0sRx);
+        set_bits(mmio, kCsrDbgHpetMemReg, kCsrDbgHpetMemVal);
+        set_bits(mmio, kCsrHwIfConfig, kCsrHwIfHapWake);
+        set_bits(mmio, kCsrGpCntrl, kCsrGpInitDone);
+        if (!poll_bit(mmio, kCsrGpCntrl, kCsrGpMacClockReady, kCsrGpMacClockReady, 50000u)) return false;
+        set_bits(mmio, kCsrGpCntrl, kCsrGpMacAccessReq);
+        usr::sleep_ms(*ring, 1);
+        if (!grab_nic_access()) return false;
+        hw_rev = r32(mmio, kCsrHwRev);
+        rf_killed = !(r32(mmio, kCsrGpCntrl) & kCsrGpHwRfKillSw);
+        return true;
+    }
 
     // Request PCI ownership from ME/AMT if supported
     set_bits(mmio, kCsrHwIfConfig, kCsrHwIfPciOwnSet);
@@ -845,6 +899,12 @@ bool IwlTrans::alloc_rings() {
     txq[0].hw_qid = gen2 ? kCmdQueueGen2 : kCmdQueueGen1;
     txq[1].hw_qid = gen2 ? kDataQueueGen2 : kDataQueueGen1;
     txq[2].hw_qid = gen2 ? (kDataQueueGen2 + 1u) : 0u;
+    if (chip->is_8265()) {
+        txq[0].hw_qid = 0; // DQA command queue
+        txq[1].hw_qid = 5;
+        if (!alloc_or_zero_dma(nic, *ring, keep_warm_va, keep_warm_pa, 4096u)) return false;
+    }
+    rx_offset = 0;
     wide_cmd = gen2;
 
     // RX BD ring (4 KiB covers Gen 1 4B*64, Gen 2 8B*64, Gen 3/4 16B*64)
@@ -872,7 +932,8 @@ bool IwlTrans::alloc_rings() {
         if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, tfd_ring_bytes)) {
             return false;
         }
-        if (!alloc_or_zero_dma(nic, *ring, txq[q].bufs_va, txq[q].bufs_pa, kTxRingCount * kTxBufSize)) {
+        const uint32_t stride = q == 0 && chip->is_8265() ? k8265CmdSize : kTxBufSize;
+        if (!alloc_or_zero_dma(nic, *ring, txq[q].bufs_va, txq[q].bufs_pa, kTxRingCount * stride)) {
             return false;
         }
         txq[q].write_ptr = 0u;
@@ -934,6 +995,12 @@ bool IwlTrans::alloc_rings() {
     if (!mmio) return true;
 
     if (!gen2) {
+        if (chip->is_8265()) {
+            write_prph(kPrphScdTxfact, 0u);
+            w32(mmio, kFhKeepWarm, static_cast<uint32_t>(keep_warm_pa >> 4));
+            write_prph(kPrphScdGpCtrl, read_prph(kPrphScdGpCtrl) | kPrphScdGpCtrlAutoActive | 1u);
+            set_bits(mmio, kCsrMacShadowRegCtrl, 0x800FFFFFu);
+        }
         // Program Gen 1 FH RX & TX ring base pointers
         if (grab_nic_access()) {
             w32(mmio, kFhMemRcsrChnl0Cfg, 0u);
@@ -1002,6 +1069,8 @@ void IwlTrans::free_rings() {
     bc_tbl2_pa = 0u;
     ctxt_va = nullptr;
     ctxt_pa = 0u;
+    keep_warm_va = nullptr;
+    keep_warm_pa = 0;
     fw_dma_va = nullptr;
     fw_dma_pa = 0u;
     fw_dma_bytes = 0u;
@@ -1019,7 +1088,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
     const size_t sec_count = use_init ? fw.init_sec_count : fw.rt_sec_count;
     if (sec_count == 0u) return false;
 
-    wide_cmd = fw.uses_wide_cmd || is_gen2_plus(chip);
+    wide_cmd = !chip->is_8265() && (fw.uses_wide_cmd || is_gen2_plus(chip));
     fw_alive = false;
 
     // Clear RF-kill / command-blocked handshake flags & pending interrupts
@@ -1030,14 +1099,20 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
     w32(mmio, kCsrFhIntStatus, 0xFFFFFFFFu);
 
     if (chip->trans == TransGen::kGen1) {
-        // Ensure 128 KiB staging buffer for FH DMA channel 9 chunks
-        if (!fw_dma_va || fw_dma_bytes < kFhTbMaxLen) {
+        // After ALIVE the 8265 reuses the staging allocation for CSS + paging.
+        if (chip->is_8265() && (!fw.paging_size || fw.paging_size > 32u * k8265Chunk)) return false;
+        const uint32_t stage_bytes = chip->is_8265() ? 4096u + align_up(fw.paging_size, k8265Chunk) : kFhTbMaxLen;
+        if (chip->is_8265()) {
+            w32(mmio, kCsrUcodeDrvGp1Clr, kCsrUcodeSwRfKill);
+            w32(mmio, kCsrUcodeDrvGp1Clr, kCsrUcodeSwRfKill);
+        }
+        if (!fw_dma_va || fw_dma_bytes < stage_bytes) {
             uint64_t pa = 0u;
-            const uintptr_t ptr = nic_dma_alloc(nic, *ring, kFhTbMaxLen, &pa, kDma32);
+            const uintptr_t ptr = nic_dma_alloc(nic, *ring, stage_bytes, &pa, kDma32);
             if (!ptr) return false;
             fw_dma_va = reinterpret_cast<uint8_t*>(ptr);
             fw_dma_pa = pa;
-            fw_dma_bytes = kFhTbMaxLen;
+            fw_dma_bytes = stage_bytes;
         }
 
         const bool dual_cpu_8000 = (chip->family == Family::kMvm && fw.num_cpus >= 2u);
@@ -1050,6 +1125,11 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
             uint32_t load_status = 0u;
             for (size_t i = 0u; i < sec_count; ++i) {
                 if (!secs[i].data || secs[i].len == 0u) continue;
+                if (chip->is_8265() && secs[i].is_umac && umac_mask == 1u) {
+                    // Signal LMAC completion before writing any UMAC sections.
+                    load_status = 0xFFFFu;
+                    w32(mmio, kFhUcodeLoadStatus, load_status);
+                }
                 if (!upload_gen1_section(*this, secs[i])) return false;
 
                 if (!secs[i].is_umac) {
@@ -1065,7 +1145,8 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
                 }
             }
 
-            w32(mmio, kCsrIntMask, kCsrIntIniMask);
+            // Keep the 8265 masked until both images are up and the IRQ is claimed.
+            if (!chip->is_8265()) w32(mmio, kCsrIntMask, kCsrIntIniMask);
             if (grab_nic_access()) {
                 w32(mmio, kFhUcodeLoadStatus, 0xFFFFFFFFu);
                 release_nic_access();
@@ -1287,7 +1368,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
             return false;
         }
 
-        if ((inta & kCsrIntBitAlive) != 0u) {
+        if (!chip->is_8265() && (inta & kCsrIntBitAlive) != 0u) {
             w32(mmio, kCsrInt, kCsrIntBitAlive);
             fw_alive = true;
             break;
@@ -1308,7 +1389,8 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         if (inta != 0u) {
             w32(mmio, kCsrInt, inta);
         }
-        delay_us(1000u);
+        if (chip->is_8265()) usr::sleep_ms(*ring, 1);
+        else delay_us(1000u);
     }
 
     if (!fw_alive) return false;
@@ -1354,7 +1436,8 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         ++cmd_err;
         return false;
     }
-    if (hdr_size + len > kTxBufSize) {
+    const uint32_t stride = chip->is_8265() ? k8265CmdSize : kTxBufSize;
+    if (len > stride - hdr_size || (chip->is_8265() && len + hdr_size >= k8265CmdSize)) {
         ++cmd_err;
         return false;
     }
@@ -1367,8 +1450,8 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     const uint16_t seq = static_cast<uint16_t>(((q.hw_qid & 0x1Fu) << 8) | (hw_idx & 0xFFu));
     q.seq = seq;
 
-    uint8_t* buf = q.bufs_va + buf_idx * kTxBufSize;
-    const uint64_t buf_pa = q.bufs_pa + static_cast<uint64_t>(buf_idx) * kTxBufSize;
+    uint8_t* buf = q.bufs_va + buf_idx * stride;
+    const uint64_t buf_pa = q.bufs_pa + static_cast<uint64_t>(buf_idx) * stride;
 
     if (use_wide) {
         buf[0] = opcode;
@@ -1459,6 +1542,9 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         return true;
     }
 
+    if (chip->is_8265()) {
+        usr::KlogLine(*ring).s("iwlwifi: command timeout ").x(cmd_id, 4);
+    }
     ++cmd_err;
     return false;
 }
@@ -1589,7 +1675,27 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             abi::wr_le16(tfd->tbs[tb_idx].hi_n_len, hi_n_len);
         };
 
-        if (chip && chip->family == Family::kIwl3945) {
+        if (chip->is_8265()) {
+            // API 36 fetches the scratch area first, then the rest of the
+            // command and MAC header, followed by the payload.
+            if (frame_len < 2 || hdr_len != 56u) return false;
+            const uint32_t mac_len = wifi::ieee80211_hdr_len(abi::rd_le16(frame80211));
+            if (mac_len > frame_len) return false;
+            const uint32_t padded = align_up(mac_len, 4u);
+            if (total_len + padded - mac_len > kTxBufSize) return false;
+            if (padded != mac_len) {
+                __builtin_memset(buf + 60 + mac_len, 0, padded - mac_len);
+                nic_fast_copy(buf + 60 + padded, frame80211 + mac_len, frame_len - mac_len);
+                abi::wr_le16(buf + 6, 1u << 13);
+            }
+            set_gen1_tb(0, buf_pa, 16);
+            set_gen1_tb(1, buf_pa + 16, 44 + padded);
+            tfd->num_tbs = 2;
+            if (frame_len > mac_len) {
+                set_gen1_tb(2, buf_pa + 60 + padded, frame_len - mac_len);
+                tfd->num_tbs = 3;
+            }
+        } else if (chip && chip->family == Family::kIwl3945) {
             // 3945: TB0 = 4B cmd_hdr + il3945_tx_cmd + dword-aligned MAC header, TB1 = payload
             // (Linux iwlegacy/3945-mac.c il3945_tx_skb).
             uint32_t first_len = total_len;
@@ -1691,17 +1797,20 @@ bool IwlTrans::pop_rx(RxPacket& out) {
         }
     }
 
-    rx_read = (ring_idx + 1u) & (kRxRingCount - 1u);
-
-    const uint8_t* pkt = rx_bufs_va + slot * kRxBufSize;
+    const uint8_t* pkt = rx_bufs_va + slot * kRxBufSize + rx_offset;
+    const uint32_t available = kRxBufSize - rx_offset;
     const uint32_t len_n_flags = abi::rd_le32(pkt);
-    if (len_n_flags == kFhRscsrFrameInvalid) {
-        repost_rx(slot);
-        return false;
-    }
-
     const uint32_t frame_len = len_n_flags & kFhRscsrFrameSizeMask;
-    if (frame_len < 4u || (frame_len + 4u) > kRxBufSize) {
+    const uint32_t next = rx_offset + align_up(frame_len + 4u, 64u);
+    rx_offset = 0;
+    // FH can pack several notifications into one RBD. Keep hardware ownership
+    // withheld until the consumer has finished with the final payload.
+    if (chip->is_8265() && frame_len >= 4u && next + 8u <= kRxBufSize) {
+        const uint32_t len = abi::rd_le32(rx_bufs_va + slot * kRxBufSize + next) & kFhRscsrFrameSizeMask;
+        if (len >= 4u && next + 4u + len <= kRxBufSize) rx_offset = next;
+    }
+    if (!rx_offset) rx_read = (ring_idx + 1u) & (kRxRingCount - 1u);
+    if (len_n_flags == kFhRscsrFrameInvalid || frame_len < 4u || frame_len + 4u > available) {
         repost_rx(slot);
         return false;
     }
@@ -1720,9 +1829,11 @@ bool IwlTrans::pop_rx(RxPacket& out) {
 
 void IwlTrans::repost_rx(uint32_t slot) {
     if (slot >= kRxRingCount || !rx_bd_va || !rx_bufs_va) return;
+    if (rx_offset && slot == rx_read) return;
 
     const uint64_t buf_pa = rx_bufs_pa + static_cast<uint64_t>(slot) * kRxBufSize;
-    abi::wr_le32(rx_bufs_va + slot * kRxBufSize, kFhRscsrFrameInvalid);
+    if (chip->is_8265()) __builtin_memset(rx_bufs_va + slot * kRxBufSize, 0, kRxBufSize);
+    else abi::wr_le32(rx_bufs_va + slot * kRxBufSize, kFhRscsrFrameInvalid);
 
     const uint32_t bd_idx = rx_write & (kRxRingCount - 1u);
     if (is_gen3_plus(chip)) {
@@ -1765,7 +1876,7 @@ void IwlTrans::ack_irq() {
 void IwlTrans::tx_poll() {
     if (!mmio || !fw_alive) return;
 
-    if (!is_gen2_plus(chip) && txq[1].read_ptr != txq[1].write_ptr) {
+    if (!is_gen2_plus(chip) && !chip->is_8265() && txq[1].read_ptr != txq[1].write_ptr) {
         const uint32_t rd = read_prph(kPrphScdQueueRdptrBase + 4u * txq[1].hw_qid);
         if (!is_hw_error_val(rd)) {
             txq[1].read_ptr = rd & (kGen1HwTfdCount - 1u);
