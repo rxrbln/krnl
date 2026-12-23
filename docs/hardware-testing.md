@@ -245,6 +245,19 @@ the DG1 as a display, so nothing is on the screen before `gpu-srv` runs, and onl
 The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs every register it changes
 (`DESIGN.md`). An `INTERACTIVE=1` build starts neither `gpu-srv` nor `nfs-srv`: use `svc start`.
 
+### HP EliteBook 1040 G4 touchpad
+
+Check `cat /dev/drivers` for `i2c-srv` on 00:15.0 and 00:15.1
+(8086:9d60 and 8086:9d61). Both report PCI class 11:80 and can start
+with memory decoding off. Check `cat /dev/i2c/ctl` for two DesignWare
+adapters and `dmesg` for the ALPS 044e:120a Precision Touchpad at 0x2c.
+
+Check `/dev/mouse` for relative X and Y motion, a left press and release
+per physical click, and vertical wheel events during two-finger scrolling.
+A two-finger tap should right-click. Scrolling should not. The touchpad
+sends one contact per report, so losing the first packet of a scan can
+leave a second packet with a live finger and a zero contact count.
+
 ### The Surface Pro 3
 
 | | |

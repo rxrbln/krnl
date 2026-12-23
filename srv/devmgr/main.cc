@@ -727,7 +727,9 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
         const uint8_t cls = static_cast<uint8_t>(cls16);
         const uint8_t sub = static_cast<uint8_t>(sub16);
         const bool off = (sen[0] == '0' && sen[1] == '\0');
-        ModInfo* m = off ? nullptr : reg.match_pci(vend, dev, cls, sub, false);
+        ModInfo* m = reg.match_pci(vend, dev, cls, sub, false);
+        // Binding enables BAR decoding. Only wake an explicitly matched I2C controller.
+        if (off && (!m || !m->auto_bind || !usr::str_eq(m->role, "i2c") || reg.pci_score(*m, vend, dev, cls, sub) != 4)) m = nullptr;
 
         const char* drv_name = m ? m->name : "none";
         bool bound = m && usr::str_eq(sdrv, m->name);
@@ -755,7 +757,7 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
         }
 
         report << bdf << ' ' << abi::pci_device_name(vend, dev, cls, sub);
-        if (off) {
+        if (off && !bound) {
             report << " enabled=0\n";
             return;
         }

@@ -164,6 +164,29 @@ void touch() {
     expect("finger vanishes", two(finger(true, 6, 0, 0), none, 1), "btn0=0");
 }
 
+void hybrid_touchpad() {
+    // One contact per packet, with scan time and contact count as on the ALPS 044e:120a.
+    Device d({0x05, 0x0D, 0x09, 5, 0xA1, 1, 0x85, 8, 0x09, 0x22, 0xA1, 2,
+              0x15, 0, 0x25, 1, 0x09, 0x47, 0x09, 0x42, 0x95, 2, 0x75, 1, 0x81, 2,
+              0x95, 1, 0x75, 3, 0x25, 5, 0x09, 0x51, 0x81, 2, 0x81, 3,
+              0x05, 1, 0x26, 0xE8, 3, 0x75, 16, 0x09, 0x30, 0x81, 2, 0x09, 0x31, 0x81, 2, 0xC0,
+              0x05, 0x0D, 0x09, 0x56, 0x81, 2, 0x09, 0x54, 0x25, 5, 0x75, 8, 0x81, 2, 0xC0});
+    auto finger = [&](uint8_t flags, uint8_t y, uint8_t scan, uint8_t count) {
+        return d.send({8, flags, 100, 0, y, 0, scan, 0, count});
+    };
+    expect("hybrid first finger", finger(3, 200, 1, 2), "");
+    expect("hybrid second finger", finger(7, 200, 1, 0), "");
+    expect("missing first packet is not a tap", finger(7, 180, 2, 0), "");
+    expect("incomplete frame", finger(3, 200, 3, 2), "");
+    expect("different scans stay separate", finger(7, 30, 4, 0), "");
+    expect("resume scrolling", finger(3, 120, 5, 2), "");
+    expect("one vertical tick", finger(7, 120, 5, 0), "rel2=1");
+    expect("lift after scroll", finger(0, 0, 6, 0), "");
+    expect("tap begins", finger(3, 100, 7, 2), "");
+    expect("tap second finger", finger(7, 100, 7, 0), "");
+    expect("two-finger tap", finger(0, 0, 8, 0), "btn1=1 btn1=0");
+}
+
 void pen() {
     Device d({0x05, 0x0D, 0x09, 2, 0xA1, 1, 0x09, 0x20, 0xA1, 0, 0x09, 0x42, 0x09, 0x44, 0x09, 0x32, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 3, 0x81, 2,
               0x95, 5, 0x81, 3, 0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x25, 100, 0x75, 8, 0x95, 2, 0x81, 2, 0xC0, 0xC0});
@@ -247,6 +270,7 @@ int main(int argc, char** argv) {
     mouse();
     tablet();
     touch();
+    hybrid_touchpad();
     pen();
     ignored();
     gameport();

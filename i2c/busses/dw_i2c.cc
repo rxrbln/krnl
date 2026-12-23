@@ -425,13 +425,14 @@ size_t probe_dw_i2c(abi::IoRing& /*ring*/, const abi::PlatformDevInfo& dev, Vec<
 }
 
 size_t probe_dw_i2c_pci(PciFn& fn, Vec<SmbusHost*>& out) {
-    if (fn.info.cls != 0x0Cu || fn.info.sub != 0x80u) return 0;
+    const bool lpss = intel_lpss_i2c(fn.info.vendor, fn.info.device);
+    if ((fn.info.cls != 0x0Cu && !(lpss && fn.info.cls == 0x11u)) || fn.info.sub != 0x80u) return 0;
     const uintptr_t va = abi::pci_bar_va(fn.info, 0);
     if (!va || fn.info.bar[0].size < kRegCompType + 4u) return 0;
     if (already_registered(out, va)) return 0;
 
-    // Enable PCI Memory Space + Bus Master (safe even if already enabled by firmware).
-    if (fn.ring) usr::pci_dma_on(*fn.ring, fn.bdf);
+    // PCI binding already enables memory decoding. These LPSS hosts use programmed I/O only.
+    if (!lpss && fn.ring) usr::pci_dma_on(*fn.ring, fn.bdf);
 
     // Intel LPSS PCI DesignWare I2C controllers hold the core in reset at private register +0x204.
     constexpr uint32_t kLpssPrivResets = 0x204u;

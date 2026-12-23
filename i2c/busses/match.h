@@ -13,6 +13,11 @@ inline constexpr uint16_t kPciVendorIntel = 0x8086;
 inline constexpr uint16_t kPciVendorAli   = 0x10B9;
 inline constexpr uint16_t kPciDeviceAliM7101 = 0x7101;
 
+// Sunrise Point-LP Serial IO I2C can report class 11:80 instead of 0c:80.
+inline constexpr bool intel_lpss_i2c(uint16_t vendor, uint16_t device) {
+    return vendor == kPciVendorIntel && (device == 0x9d60 || device == 0x9d61);
+}
+
 inline bool ali15x3_lookup(uint16_t vendor, uint16_t device) {
     return vendor == kPciVendorAli && device == kPciDeviceAliM7101;
 }

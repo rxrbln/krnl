@@ -64,6 +64,7 @@ bool known(const Vec<SmbusHost*>& hosts, uint32_t bdf) {
 }
 
 bool is_pci_dw_i2c_row(const usr::PciRow& row) {
+    if (intel_lpss_i2c(row.vendor, row.device)) return true;
     if (row.vendor != kPciVendorIntel && row.vendor != 0x1022u) return false;
     constexpr char kClsTag[] = "cls=0c:80";
     for (size_t k = 17; k + sizeof(kClsTag) - 1u <= row.len; ++k) {

@@ -466,9 +466,16 @@ void Input::touchpad_report(uint8_t id, const EventSink& sink) {
         if (cnt > 0) {
             tp_pending_ = static_cast<uint32_t>(cnt);
             tp_frame_count_ = 0;
-        } else if (tp_pending_ == 0) {
-            // Count == 0 with nothing pending means all fingers lifted.
-            tp_frame_count_ = 0;
+        } else {
+            // A hybrid frame can lose its first report between I2C polls.
+            // Never join contacts from different scans or turn an orphan
+            // continuation with a live finger into a lift (a false tap).
+            if (tp_pending_ && tp_scan_time_val_ != kNone && now_[tp_scan_time_val_] != last_[tp_scan_time_val_])
+                tp_pending_ = tp_frame_count_ = 0;
+            if (!tp_pending_) {
+                for (const Contact& c : tp_contacts_) if (c.id == id && now_[c.tip]) return;
+                tp_frame_count_ = 0;
+            }
         }
     } else {
         tp_frame_count_ = 0;
