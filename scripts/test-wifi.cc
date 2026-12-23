@@ -662,6 +662,105 @@ void test_passive_dual_band() {
     }
 }
 
+void test_block_ack() {
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 1}, ap[6] = {2, 0, 0, 0, 0, 2};
+    WifiSta sta;
+    MockRadio mr;
+    BlockAck ba{};
+    uint32_t rng = 123;
+    init_sta(sta, mr, rng, mac);
+    std::memcpy(sta.bssid, ap, 6);
+    sta.state = WifiState::kConnected;
+    sta.phy = Phy::Vht;
+    sta.radio.ba = &ba;
+    sta.radio.configure_ba = [](void*, bool, uint16_t, unsigned) { return true; };
+    sta.tick(1);
+    CHECK(ba.pending && mr.tx_log.size() == 1);
+    auto f = mr.tx_log.back().data;
+    CHECK(f.size() == 33 && f[24] == 3 && f[25] == 0);
+    std::memcpy(f.data() + 4, mac, 6);
+    std::memcpy(f.data() + 10, ap, 6);
+    auto send = [&]() { sta.rx_80211_frame(f.data(), f.size(), -40, 2); };
+    f[25] = 1;
+    wr_le16(f.data() + 27, 0);
+    wr_le16(f.data() + 29, 0x402);
+    ++f[26];
+    send();
+    CHECK(!ba.tx && ba.pending);
+    --f[26];
+    send();
+    CHECK(ba.tx && !ba.pending);
+    f[25] = 0;
+    wr_le16(f.data() + 27, 0x406); // unsupported TID
+    wr_le16(f.data() + 31, 4094 << 4);
+    send();
+    CHECK(!ba.rx && mr.tx_log.back().data[27] == 37);
+    wr_le16(f.data() + 27, 0x402);
+    send();
+    CHECK(ba.rx && ba.head == 4094);
+    auto data = [&](unsigned seq, uint32_t now) {
+        uint8_t llc[] = {0xaa, 0xaa, 3, 0, 0, 0, 8, 0, static_cast<uint8_t>(seq)};
+        auto frame = make_ap_data_plain(ap, mac, ap, llc, sizeof(llc), true);
+        wr_le16(frame.data() + 22, seq << 4);
+        sta.rx_80211_frame(frame.data(), frame.size(), -40, now);
+    };
+    auto pop = [&](unsigned seq) {
+        const volatile uint8_t* frame;
+        uint32_t len, token;
+        CHECK(sta.rx_eth_pop(&frame, &len, &token) && len == 15 && frame[14] == (seq & 255));
+    };
+    data(0, 10);
+    data(4095, 11);
+    data(4095, 12);
+    CHECK(!sta.rx_eth_has_pending());
+    data(4094, 13);
+    pop(4094);
+    pop(4095);
+    pop(0);
+    data(4095, 14);
+    data(2, 15);
+    sta.tick(64);
+    CHECK(!sta.rx_eth_has_pending());
+    sta.tick(65);
+    pop(2);
+    data(5, 66);
+    auto bar = f;
+    bar[0] = 0x84;
+    wr_le16(bar.data() + 16, 4);
+    wr_le16(bar.data() + 18, 5 << 4);
+    sta.rx_80211_frame(bar.data(), 20, -40, 67);
+    pop(5);
+    f[25] = 2;
+    wr_le16(f.data() + 26, 0x800);
+    send();
+    CHECK(!ba.rx && ba.tx);
+    // An AP may offer a smaller receive window than the hardware limit.
+    f[25] = 0;
+    wr_le16(f.data() + 27, (4 << 6) | 2);
+    wr_le16(f.data() + 31, 10 << 4);
+    send();
+    CHECK(ba.rx && ba.rx_window == 4);
+    data(11, 70);
+    data(14, 71);
+    pop(11);
+    CHECK(ba.head == 12);
+    sta.disconnect();
+    CHECK(!ba.tx && !ba.rx && !ba.requested);
+    sta.state = WifiState::kConnected;
+    std::memcpy(sta.bssid, ap, 6);
+    sta.tick(100);
+    CHECK(ba.pending);
+    sta.tick(601);
+    CHECK(!ba.tx && !ba.pending);
+    f[25] = 1;
+    f[26] = ba.token;
+    wr_le16(f.data() + 27, 0);
+    wr_le16(f.data() + 29, 0x402);
+    wr_le16(f.data() + 31, 0);
+    sta.rx_80211_frame(f.data(), f.size(), -40, 602);
+    CHECK(!ba.tx);
+}
+
 void test_ht_amsdu() {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
     const uint8_t ap[6] = {2, 0, 0, 0, 0, 2};
@@ -829,6 +928,7 @@ int main() {
     test_5ghz_ap();
     test_disassoc_during_auth();
     test_ht_amsdu();
+    test_block_ack();
     test_passive_dual_band();
     std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

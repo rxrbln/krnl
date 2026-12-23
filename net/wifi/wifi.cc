@@ -762,6 +762,92 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
     }
 }
 
+void handle_data(WifiSta*, const uint8_t*, size_t, uint32_t);
+
+// Sequence numbers are 12-bit. Release holes on a window move, then drain
+// contiguous MPDUs in sequence order before the normal CCMP replay checks.
+void ba_advance(WifiSta* s, unsigned count, uint32_t now) {
+    auto& ba = *s->radio.ba;
+    while (count || ba.slots[ba.head % ba.window].len) {
+        auto& slot = ba.slots[ba.head % ba.window];
+        if (slot.len) {
+            handle_data(s, slot.data, slot.len, now);
+            slot.len = 0;
+        }
+        ba.head = (ba.head + 1) & 4095;
+        if (count) --count;
+    }
+}
+
+void ba_stop(WifiSta* s, bool tx) {
+    auto& ba = *s->radio.ba;
+    bool& active = tx ? ba.tx : ba.rx;
+    if (active) s->radio.configure_ba(s->radio.ctx, tx, 0, 0);
+    active = false;
+    if (tx) ba.pending = false;
+    else for (auto& slot : ba.slots) slot.len = 0;
+}
+
+void ba_reset(WifiSta* s) {
+    if (!s->radio.ba) return;
+    ba_stop(s, true);
+    ba_stop(s, false);
+    s->radio.ba->requested = false;
+}
+
+bool ba_action(WifiSta* s, uint8_t action, uint8_t token, uint16_t status, uint16_t params) {
+    uint8_t f[33]{};
+    build_mgmt_hdr(s, f, 0xd0, s->bssid, s->bssid);
+    f[24] = 3;
+    f[25] = action;
+    f[26] = token;
+    if (!action) {
+        wr_le16(f + 27, params);
+        wr_le16(f + 31, s->qos_seq << 4);
+    } else if (action == 1) {
+        wr_le16(f + 27, status);
+        wr_le16(f + 29, params);
+    } else {
+        wr_le16(f + 26, params);
+        wr_le16(f + 28, status);
+    }
+    if (!s->radio.tx_80211(s->radio.ctx, f, action == 2 ? 30 : 33, true)) return false;
+    ++s->tx_mgmt;
+    return true;
+}
+
+void ba_receive(WifiSta* s, const uint8_t* f, size_t len, uint32_t now) {
+    auto& ba = *s->radio.ba;
+    if (len < 30 || f[24] != 3 || __builtin_memcmp(f + 10, s->bssid, 6)) return;
+    if (f[25] == 2) {
+        const unsigned params = rd_le16(f + 26);
+        if (!(params >> 12)) ba_stop(s, !(params & 0x800));
+        return;
+    }
+    if (len < 33 || f[25] > 1) return;
+    const unsigned params = rd_le16(f + (f[25] ? 29 : 27));
+    const unsigned tid = (params >> 2) & 15;
+    const unsigned size = params >> 6;
+    if (!f[25]) {
+        const unsigned win = size && size < ba.window ? size : ba.window;
+        bool accept = false;
+        if (!tid && (params & 2) && !(rd_le16(f + 31) & 15)) {
+            ba_stop(s, false);
+            ba.rx_window = win;
+            ba.head = rd_le16(f + 31) >> 4;
+            accept = ba.rx = s->radio.configure_ba(s->radio.ctx, false, ba.head, win);
+        }
+        if (!ba_action(s, 1, f[26], accept ? 0 : 37, (win << 6) | (tid << 2) | 2) && accept)
+            ba_stop(s, false);
+    } else if (ba.pending && !tid && f[26] == ba.token && !time_due(now, ba.deadline)) {
+        ba.pending = false;
+        if (rd_le16(f + 27)) return;
+        if ((params & 2) && size >= 2 && !rd_le16(f + 31))
+            ba.tx = s->radio.configure_ba(s->radio.ctx, true, s->qos_seq & 4095, size < ba.window ? size : ba.window);
+        if (!ba.tx) ba_action(s, 2, 0, 37, 0x800);
+    }
+}
+
 void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uint32_t now_ms) {
     if (len < 24) return;
     ++s->rx_mgmt;
@@ -775,6 +861,10 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
     if (__builtin_memcmp(f + 4, s->radio.mac, 6) != 0) return;
     if (__builtin_memcmp(f + 16, s->bssid, 6) != 0) return;
 
+    if (subtype == 0xd0 && s->radio.ba && s->phy != Phy::Legacy && s->state == WifiState::kConnected) {
+        ba_receive(s, f, len, now_ms);
+        return;
+    }
     if (subtype == kFcAuth && s->state == WifiState::kAuth && len >= 30) {
         const uint16_t alg = rd_le16(f + 24);
         const uint16_t seq = rd_le16(f + 26);
@@ -833,6 +923,7 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             s->state == WifiState::kAssoc || s->state == WifiState::kAuth) {
             s->ptk_valid = false;
             s->gtk_valid = false;
+            ba_reset(s);
             s->last_error = "deauth";
             s->state = WifiState::kError;
         }
@@ -992,6 +1083,7 @@ void WifiSta::init(const WifiRadio& r, bool (*rng)(void*, uint8_t*, size_t), voi
 int32_t WifiSta::start_scan(uint32_t now_ms) {
     if (!radio_on) return -1;
     if (state == WifiState::kConnected) return 0; // avoid interrupting active link unless disconnected first
+    ba_reset(this);
     bss_count = 0;
     scan_idx = 0;
     state = WifiState::kScanning;
@@ -1010,6 +1102,7 @@ static void prepare_connect(WifiSta* s) {
         s->state == WifiState::kAssoc || s->state == WifiState::kAuth) {
         send_deauth(s, 3);
     }
+    ba_reset(s);
     s->aggregate_len = s->subframes = 0;
     s->phy = Phy::Legacy;
     s->state = WifiState::kIdle;
@@ -1085,6 +1178,7 @@ int32_t WifiSta::connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* p
 }
 
 int32_t WifiSta::disconnect() {
+    ba_reset(this);
     aggregate_len = subframes = 0;
     if (state == WifiState::kConnected || state == WifiState::kHandshake ||
         state == WifiState::kAssoc || state == WifiState::kAuth) {
@@ -1118,6 +1212,26 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
     last_now_ms = now_ms;
     poll_rx(now_ms);
 
+    if (radio.ba && state == WifiState::kConnected && phy != Phy::Legacy) {
+        auto& ba = *radio.ba;
+        if (!ba.requested) {
+            ba.requested = true;
+            if (!++ba.token) ++ba.token;
+            ba.pending = ba_action(this, 0, ba.token, 0, (ba.window << 6) | 2);
+            ba.deadline = now_ms + 500;
+        }
+        if (ba.pending && time_due(now_ms, ba.deadline)) ba.pending = false;
+        if (ba.rx) {
+            for (unsigned i = 1; i < ba.window; ++i) {
+                auto& slot = ba.slots[(ba.head + i) % ba.window];
+                if (slot.len && time_due(now_ms, slot.arrival + 50)) {
+                    ba_advance(this, i, now_ms);
+                    break;
+                }
+            }
+        }
+        return ba.rx || ba.pending ? 10 : 0;
+    }
     if (state == WifiState::kScanning) {
         if (!time_due(now_ms, scan_next_ms)) return scan_next_ms - now_ms;
         while (++scan_idx < radio.freq_count) {
@@ -1204,6 +1318,31 @@ void WifiSta::rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm,
     if (len < 16) return;
     const uint16_t fc = rd_le16(frame);
     const uint16_t type = fc & kFcTypeMask;
+    if (radio.ba && radio.ba->rx && state == WifiState::kConnected &&
+        !__builtin_memcmp(frame + 4, radio.mac, 6) && !__builtin_memcmp(frame + 10, bssid, 6)) {
+        auto& ba = *radio.ba;
+        const bool bar = (fc & 0xfc) == 0x84 && len >= 20 && !(rd_le16(frame + 16) & 0xf002);
+        const bool data = (fc & (kFcTypeMask | kFcSubtypeMask | kFcToDs | kFcFromDs)) ==
+                          (kFcTypeData | kFcQosData | kFcFromDs) && len >= 26 && !(frame[24] & 15);
+        if (data && ((fc & kFcMoreFrag) || (frame[22] & 15) ||
+            (active_sec != WifiSec::kOpen && !(fc & kFcProtected)))) return;
+        if (bar || data) {
+            const unsigned seq = rd_le16(frame + (bar ? 18 : 22)) >> 4;
+            const unsigned delta = (seq - ba.head) & 4095;
+            if (delta >= 2048) return;
+            if (bar) { ba_advance(this, delta, now_ms); return; }
+            auto& slot = ba.slots[seq % ba.window];
+            if (len > sizeof(slot.data)) return;
+            if (delta >= ba.rx_window) ba_advance(this, delta - ba.rx_window + 1, now_ms);
+            if (slot.len) return;
+            __builtin_memcpy(slot.data, frame, len);
+            slot.len = len;
+            slot.arrival = now_ms;
+            ++ba.rx_frames;
+            ba_advance(this, 0, now_ms);
+            return;
+        }
+    }
     if (type == kFcTypeMgmt) {
         handle_mgmt(this, frame, len, rssi_dbm, now_ms);
     } else if (type == kFcTypeData) {
@@ -1246,7 +1385,7 @@ bool WifiSta::flush_tx() {
 
 bool WifiSta::tx_eth(const uint8_t* eth_frame, size_t len) {
     if (state != WifiState::kConnected || !eth_frame || len < 14u || len > 1518u) return false;
-    if (phy != Phy::Legacy && !(eth_frame[0] & 1) && !__builtin_memcmp(eth_frame + 6, radio.mac, 6) &&
+    if (!(radio.ba && radio.ba->tx) && phy != Phy::Legacy && !(eth_frame[0] & 1) && !__builtin_memcmp(eth_frame + 6, radio.mac, 6) &&
         rd_be16(eth_frame + 12) != kEtherTypeEapol) {
         size_t start = (aggregate_len + 3) & ~size_t{3};
         if (start + len + 8 > kAmsduMax || subframes == 8) {
@@ -1339,6 +1478,12 @@ void WifiSta::get_status(WifiStatus* out) const {
         append(phy == Phy::Vht ? "VHT20" : phy == Phy::Ht ? "HT20" : "legacy");
         append(" tx_amsdu="); number(tx_amsdu);
         append(" rx_amsdu="); number(rx_amsdu);
+        if (radio.ba) {
+            append(" ba="); append(radio.ba->tx ? "T" : "-"); append(radio.ba->rx ? "R" : "-");
+            append(" ampdu="); number(radio.ba->tx_batches);
+            append(" ack="); number(radio.ba->notifications);
+            append(" reorder="); number(radio.ba->rx_frames);
+        }
         if (radio.diag) {
             char detail[sizeof(out->hw_diag)]{};
             radio.diag(radio.ctx, detail, sizeof(detail));
@@ -1550,6 +1695,7 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
     if (radio.set_phy) w->base.tx_kick = [](NicDev* n) {
         auto& sta = reinterpret_cast<WifiNic*>(n)->sta;
         (void)sta.flush_tx();
+        if (sta.radio.kick_ba) sta.radio.kick_ba(sta.radio.ctx);
     };
     w->base.rx_has_pending = wnic_rx_has_pending;
     w->base.rx_pop = wnic_rx_pop;

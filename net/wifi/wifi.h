@@ -66,6 +66,23 @@ constexpr uint32_t kWifiCapFullmac  = 1u << 4; // firmware-managed MLME (reserve
 // all 802.11 MLME, scanning, security negotiation, and software crypto live in WifiSta.
 enum class Phy : uint8_t { Legacy, Ht, Vht };
 
+// One immediate Block Ack agreement per direction for best-effort (TID 0).
+// Storage belongs to the radio so legacy drivers pay no reorder-buffer cost.
+struct BlockAck {
+    static constexpr unsigned window = 16;
+    struct Slot {
+        uint16_t len;
+        uint32_t arrival;
+        uint8_t data[3900];
+    } slots[window]{};
+    uint16_t head = 0;
+    unsigned rx_window = window;
+    bool rx = false, tx = false, requested = false, pending = false;
+    uint8_t token = 0;
+    uint32_t deadline = 0;
+    uint32_t tx_batches = 0, rx_frames = 0, notifications = 0;
+};
+
 struct WifiRadio {
     const char*     name = nullptr;
     uint8_t         mac[6]{};
@@ -92,13 +109,16 @@ struct WifiRadio {
     uint16_t (*tx_rate)(void* ctx) = nullptr;
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
     void (*set_phy)(void* ctx, Phy mode) = nullptr;
+    BlockAck* ba = nullptr;
+    bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
+    void (*kick_ba)(void* ctx) = nullptr;
     bool prefer_5ghz = false;
     bool passive_scan = false; // only join recently observed, on-channel beacons
 };
 
 constexpr size_t kMaxBss      = 32;
 constexpr size_t kAmsduMax = 3839;
-constexpr size_t kEthRxSlots  = 16;
+constexpr size_t kEthRxSlots  = 32; // room for a complete BA window plus pending packets
 constexpr size_t kEthMaxFrame = 1536;
 
 // Internal BSS entry with full cipher/RSN metadata for automatic security negotiation.
