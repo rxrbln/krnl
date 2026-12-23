@@ -745,6 +745,10 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             s->state_deadline_ms = now_ms + kEapolTimeoutMs;
         }
     } else if (subtype == kFcDeauth || subtype == kFcDisassoc) {
+        // A reason-8 disassociation can finish the previous session while
+        // the new authentication is pending. Keep its bounded retry timer.
+        if (s->state == WifiState::kAuth && subtype == kFcDisassoc &&
+            len >= 26 && rd_le16(f + 24) == 8) return;
         if (s->state == WifiState::kConnected || s->state == WifiState::kHandshake ||
             s->state == WifiState::kAssoc || s->state == WifiState::kAuth) {
             s->ptk_valid = false;

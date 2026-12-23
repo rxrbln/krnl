@@ -301,6 +301,13 @@ void test_open_ap() {
     CHECK((rd_le16(mr.tx_log[0].data.data()) & (kFcTypeMask | kFcSubtypeMask)) == (kFcTypeMgmt | kFcAuth));
     CHECK(rd_le16(mr.tx_log[0].data.data() + 24) == kAuthOpen);
 
+    // A warm reboot can leave an old association on the AP.
+    auto leave = make_auth_resp(bssid, sta_mac, 8, 0, 0);
+    leave.resize(26);
+    wr_le16(leave.data(), kFcTypeMgmt | kFcDisassoc);
+    sta.rx_80211_frame(leave.data(), leave.size(), -48, 205);
+    CHECK(sta.state == WifiState::kAuth);
+
     // AP sends Auth Resp
     auto ar = make_auth_resp(bssid, sta_mac, kAuthOpen, 2, 0);
     sta.rx_80211_frame(ar.data(), ar.size(), -48, 210);
@@ -682,6 +689,37 @@ void test_5ghz_ap() {
     CHECK(found_5g_rates && !found_ext_rates);
 }
 
+void test_disassoc_during_auth() {
+    const uint8_t mac[6] = {2, 1, 2, 3, 4, 5}, ap[6] = {2, 6, 7, 8, 9, 10};
+    uint32_t rng = 42;
+    MockRadio mr;
+    WifiSta sta;
+    init_sta(sta, mr, rng, mac);
+    auto beacon = make_beacon(ap, "Cafe", 6, false, false);
+    sta.rx_80211_frame(beacon.data(), beacon.size(), -42, 100);
+    auto join = [&]() { return sta.connect_open(reinterpret_cast<const uint8_t*>("Cafe"), 4, 200); };
+    CHECK(join() == 0);
+    auto frame = make_auth_resp(ap, mac, kAuthOpen, 2, 0);
+    frame.resize(26);
+    wr_le16(frame.data(), kFcDisassoc);
+    wr_le16(frame.data() + 24, 8);
+    const auto deadline = sta.state_deadline_ms;
+    const auto sent = mr.tx_log.size();
+    sta.rx_80211_frame(frame.data(), frame.size(), -42, 210);
+    CHECK(sta.state == WifiState::kAuth && sta.state_deadline_ms == deadline);
+    sta.tick(deadline);
+    CHECK(mr.tx_log.size() == sent + 1 && sta.retries == 1);
+    auto auth = make_auth_resp(ap, mac, kAuthOpen, 2, 0);
+    sta.rx_80211_frame(auth.data(), auth.size(), -42, deadline + 1);
+    CHECK(sta.state == WifiState::kAssoc);
+    sta.rx_80211_frame(frame.data(), frame.size(), -42, deadline + 2);
+    CHECK(sta.state == WifiState::kError);
+    CHECK(join() == 0);
+    wr_le16(frame.data(), kFcDeauth);
+    sta.rx_80211_frame(frame.data(), frame.size(), -42, 210);
+    CHECK(sta.state == WifiState::kError);
+}
+
 } // namespace
 
 int main() {
@@ -691,6 +729,7 @@ int main() {
     test_wpa2_psk_ccmp();
     test_no_random();
     test_5ghz_ap();
+    test_disassoc_during_auth();
     std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
