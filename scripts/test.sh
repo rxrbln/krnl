@@ -614,6 +614,12 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=a
 build/test-cpu-power
 rm -f build/test-cpu-power
 
+echo "=== Intel last-level cache counters (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -Iinclude -I. -o build/test-llc scripts/test-llc.cc
+build/test-llc
+rm -f build/test-llc
+
 echo "=== x86 system clock from the cycle counters (host) ==="
 g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -pthread -o build/test-clock scripts/test-clock.cc
 build/test-clock

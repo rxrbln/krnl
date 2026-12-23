@@ -19,6 +19,7 @@
 #include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/x86_fault.h"
+#include "../../common/x86_llc.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
@@ -2756,6 +2757,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .boot_report = boot_report,
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .cpu_reg_write = hal::x86::cpu_reg_write_op,
+        .llc = hal::x86::llc_op,
         .sideband_read = hal::x86::sideband_read_op,
         .pci_host_info = hal::x86::pci_host_info_op,
         .pci_host_window = hal::x86::pci_host_window_op,

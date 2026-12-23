@@ -1523,6 +1523,24 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         char cmd[32]{};
         size_t clen = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, clen)) return abi::kErrInval;
+        if (str_starts_with(cmd, clen, "llc")) {
+            if (sqe.len != clen) return abi::kErrInval;
+            const bool start = str_starts_with(cmd, clen, "llc on ");
+            if (!start && !str_starts_with(cmd, clen, "llc off ")) return abi::kErrInval;
+            size_t i = start ? 7 : 8;
+            if (clen && cmd[clen - 1] == '\n') --clen;
+            if (i >= clen) return abi::kErrInval;
+            uint64_t cpu = 0;
+            for (; i < clen; ++i) {
+                if (cmd[i] < '0' || cmd[i] > '9') return abi::kErrInval;
+                cpu = cpu * 10 + static_cast<unsigned>(cmd[i] - '0');
+                if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
+            }
+            uint64_t val = 0;
+            const int32_t rc = cpu_reg_on(static_cast<hal::CpuId>(cpu), 0, &val, false,
+                                          start ? hal::LlcOp::kStart : hal::LlcOp::kStop);
+            return rc < 0 ? rc : static_cast<int32_t>(sqe.len);
+        }
         auto stop_sampling = [] {
             __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
             while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the ring
@@ -2024,6 +2042,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u it=%u wake=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
                     g_per_cpu[c].ipi_count, idle ? 1u : 0u, idle_ticks, g_per_cpu[c].wakeups);
+            const auto& llc = g_per_cpu[c].llc;
+            if ((t->uid == 0 || (t->caps & kCapSuper)) && __atomic_load_n(&g_per_cpu[c].llc_active, __ATOMIC_ACQUIRE)) {
+                uint64_t val = 0;
+                const int32_t rc = cpu_reg_on(c, 0, &val, false, hal::LlcOp::kRead);
+                if (rc < 0) {
+                    out.fmt("llc cpu=%u error=%d\n", c, rc);
+                    continue;
+                }
+                out.fmt("llc cpu=%u refs=%llu misses=%llu", c,
+                        static_cast<unsigned long long>(llc.refs), static_cast<unsigned long long>(llc.misses));
+                if (llc.refs && llc.misses <= ~uint64_t{0} / 10000)
+                    out.fmt(" miss_bp=%llu", static_cast<unsigned long long>(llc.misses * 10000 / llc.refs));
+                out.fmt("\n");
+            }
         }
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;

@@ -225,6 +225,33 @@ HW_HOST=192.168.1.56 scripts/hw-serial.sh 30 "cat /dev/fb0/ctl"
   `/dev/klog`: a lost GPU channel is not seen over telnet.
 - The shell prompt is `$ ` instead of `krnl$ `; `HW_UNTIL` works as before.
 
+### Last-level cache counters on Intel x86_64
+
+With uid 0 or `kCapSuper`, select the logical CPU used by the workload. For example, on
+the i5-2500K, run the following commands around work pinned to CPU 2.
+
+```sh
+echo "llc on 2" > /proc/perf
+cat /proc/perf
+# Run the pinned workload here.
+cat /proc/perf
+echo "llc off 2" > /proc/perf
+```
+
+The `llc cpu=2` line gives cumulative `refs` and `misses` since enable and the miss
+fraction in basis points (`miss_bp=1203` means 12.03%). The rate is omitted when the
+denominator is zero or the scaling would overflow. For an interval, subtract both
+counts before dividing. A read leaves the event counters running. Stop them when
+finished. These commands are independent of the PC sampler.
+
+The counters include user-mode activity from every task running on that CPU.
+On Sandy Bridge, [Intel's event table](https://github.com/intel/perfmon/blob/main/SNB/events/sandybridge_core.json)
+describes `LONGEST_LAT_CACHE.REFERENCE` and `LONGEST_LAT_CACHE.MISS` as core demand
+requests to the last-level cache. Hardware prefetching can affect both counts.
+The HAL checks CPUID leaf 0xA for both architectural events and requires unused
+event selectors 0 and 1. It leaves the counter values in place and measures deltas
+modulo the reported width. Keep intervals shorter than one counter wrap.
+
 ### The DG1 machine
 
 | | |

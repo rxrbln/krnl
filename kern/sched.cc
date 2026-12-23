@@ -1000,19 +1000,22 @@ void schedule_next() {
 int32_t hw_reg_status(int32_t rc) {
     switch (rc) {
     case hal::kHwRegOk:     return abi::kErrOk;
+    case hal::kHwRegBusy:   return abi::kErrBusy;
     case hal::kHwRegDenied: return abi::kErrPerm;
     case hal::kHwRegFault:  return abi::kErrIo;
     default:                return abi::kErrNotImpl;
     }
 }
 
-// Runs the HAL CPU register read on `cpu`: directly, or by IPI into its PerCpu mailbox.
-int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write) {
-    if (write ? !g_hal->cpu_reg_write : !g_hal->cpu_reg_read) return abi::kErrNotImpl;
+// Runs a HAL register operation locally or by IPI into the CPU's mailbox.
+int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write, hal::LlcOp llc) {
+    const bool cache = llc != hal::LlcOp::kNone;
+    if (cache ? !g_hal->llc : (write ? !g_hal->cpu_reg_write : !g_hal->cpu_reg_read)) return abi::kErrNotImpl;
     if (!g_online_cpus.test(cpu)) {
         return abi::kErrNoEnt;
     }
     const hal::CpuId me = current_cpu();
+    if (cpu == me && cache) return hw_reg_status(llc_local(g_per_cpu[cpu], llc));
     if (cpu == me) return hw_reg_status(write ? g_hal->cpu_reg_write(reg, *val) : g_hal->cpu_reg_read(reg, val));
     if (!g_hal->ipi_send) return abi::kErrNotImpl;
     auto poll = [me]() {
@@ -1021,6 +1024,11 @@ int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write) {
     };
     g_cpu_reg_lock.lock_polling(poll);
     PerCpu& pc = g_per_cpu[cpu];
+    if (__atomic_load_n(&pc.reg_ack_seq, __ATOMIC_ACQUIRE) != pc.reg_req_seq) {
+        g_cpu_reg_lock.unlock();
+        return abi::kErrBusy; // the last request timed out and still owns the mailbox
+    }
+    pc.llc_op = llc;
     pc.reg_num = reg, pc.reg_write = write, pc.reg_val = *val;
     const uint32_t seq = pc.reg_req_seq + 1u;
     __atomic_store_n(&pc.reg_req_seq, seq, __ATOMIC_RELEASE);
