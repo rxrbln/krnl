@@ -48,6 +48,7 @@ int32_t probe_synaptics(const EventSink& sink);
 
 struct SynTrial {
     bool active = false, pending = false, started = false;
+    bool pointer = false; // persistent clickpad mode, separate from the timed capture
     bool saved_valid = false, changed = false, pressure = false;
     uint8_t mode = 0, index = 0, w = 0, contacts = 0;
     uint64_t deadline = 0;
@@ -55,7 +56,7 @@ struct SynTrial {
     uint32_t secondary = 0, contact2 = 0, contact3 = 0, bad = 0;
 };
 
-int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel);
+int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool pointer = false);
 
 struct Ps2AuxStats {
     SynTrial trial{};

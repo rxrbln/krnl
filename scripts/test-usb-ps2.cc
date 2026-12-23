@@ -170,6 +170,42 @@ void test_trial() {
     n = offset = 0;
     words[2] = 0; // old packet format
     assert(!io.begin(a, 1) && a.syn.restored && !t.changed);
+
+    // SYN3098 uses a board ID in query 1. Only the requested pointer
+    // mode may use it, and it must remain active past the trial timeout.
+    n = offset = 0;
+    assert(!io.begin(a, 100, true) && !n);
+    a.syn = {"ok", 0x10471A, 0xF00423, 0x12E800, true, true, true};
+    words[1] = a.syn.id;
+    words[2] = 0x80;
+    words[3] = words[4] = 0x123440;
+    assert(!io.begin(a, 100) && !n);
+    assert(io.begin(a, 100, true) && n == 44 && sent[43] == 0xF4);
+    io.expire(a, true, 16000000);
+    assert(t.active && t.pointer);
+
+    struct Output { abi::InputEvent events[10]; unsigned count; } out{};
+    sink.ctx = &out;
+    sink.push_mouse = [](void* ctx, const abi::InputEvent& ev) {
+        auto& o = *static_cast<Output*>(ctx);
+        assert(o.count < 10);
+        o.events[o.count++] = ev;
+    };
+    packet(0x90, 0x77, 50, 0xC0, 20);
+    packet(0x90, 0x77, 50, 0xC0, 22);
+    packet(0x90, 0x77, 50, 0xC0, 25);
+    assert(out.count == 1 && out.events[0].code == 1 && out.events[0].value == -1);
+    packet(0x90, 0x77, 0, 0xC0, 0);
+    packet(0x80, 0x77, 50, 0xC0, 30);
+    packet(0x80, 0x77, 50, 0xC0, 130);
+    assert(out.count == 2 && out.events[1].code == 2 && out.events[1].value == 1);
+    packet(0x80, 0x77, 50, 0xC1, 130);
+    packet(0x90, 0x77, 50, 0xC1, 130);
+    packet(0x90, 0x77, 0, 0xC0, 0);
+    assert(out.count == 4 && out.events[2].type == static_cast<uint16_t>(abi::InputEvType::kBtn));
+    assert(out.events[2].code == 1 && out.events[2].value == 1);
+    assert(out.events[3].code == 1 && out.events[3].value == 0);
+    assert(io.finish(a) && a.syn.restored && !t.active && !t.pending);
 }
 
 int main() {

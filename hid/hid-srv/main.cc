@@ -6,6 +6,7 @@
 #include "abi/modinfo.h"
 #include "common/open_files.h"
 #include "common/ready_files.h"
+#include "common/read_all.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"
 
@@ -19,6 +20,18 @@ KRNL_MATCH_DT("rk-gamepad");
 namespace {
 
 usr::ShmVaMap g_shm;
+
+// Do not send Synaptics extension commands to arbitrary PS/2 mice.
+// The driver also verifies the device identity before changing modes.
+bool has_syn3098(abi::IoRing& ring) {
+    usr::Vec<char> devices;
+    if (!usr::read_all(ring, "/dev/acpi/devices", devices)) return false;
+    constexpr char tag[] = " hid=SYN3098 ";
+    for (size_t i = 0; i + sizeof(tag) <= devices.size(); ++i) {
+        if (!__builtin_memcmp(devices.data() + i, tag, sizeof(tag) - 1)) return true;
+    }
+    return false;
+}
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
     if (off > 4096u || len > 4096u - off) return nullptr;
@@ -113,6 +126,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     hid::GameportDev* gp = hid::probe_gameport_isa(ring);
     HidState state{};
     const hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state};
+
+    if (drv && drv->ps2_aux && has_syn3098(ring) && hid::probe_synaptics(sink) == 0)
+        (void)hid::syn_trial(ring, sink, false, true);
 
     static constexpr char kKbdPath[]   = "/dev/kbd";
     static constexpr char kMousePath[] = "/dev/mouse";
@@ -316,8 +332,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const char* st = t.active ? "active" : t.pending ? "restore_failed" :
                                          t.started ? "done" : "setup_failed";
                         p = usr::fmt_append(
-                            out, p, "\nsyntest=%s single=%u two=%u three_plus=%u agm_secondary=%u agm_two=%u agm_three=%u bad=%u",
-                            st, t.single, t.two, t.three_plus, t.secondary, t.contact2, t.contact3, t.bad);
+                            out, p, "\n%s=%s single=%u two=%u three_plus=%u agm_secondary=%u agm_two=%u agm_three=%u bad=%u",
+                            t.pointer ? "synpad" : "syntest", st, t.single, t.two, t.three_plus, t.secondary, t.contact2, t.contact3, t.bad);
                     }
                 }
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
@@ -327,18 +343,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 // Commands: "sc <hex> ..." (inject PS/2 Set-1 scancodes)
                 //           "ms <b0> <b1> <b2>" (inject 3-byte PS/2 mouse packet)
                 //           "synprobe" (query capabilities once, cache in hidctl)
+                //           "synpad" (SYN3098 pointer mode after synprobe)
                 //           "syntest" (15 seconds of counts), "synstop" (restore now)
                 auto cmd = [&](const char* name) {
                     const size_t len = usr::cstr_len(name);
                     return (msg.len == len || (msg.len == len + 1 && buf[len] == '\n')) &&
                            starts_with(buf, msg.len, name);
                 };
-                if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synstop"))) {
+                if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
                     if (msg.client_uid != 0) {
                         reply_code = abi::kErrPerm;
                     } else {
                         const int32_t rc = cmd("synprobe") ? hid::probe_synaptics(sink) :
-                                           hid::syn_trial(ring, sink, cmd("synstop"));
+                                           hid::syn_trial(ring, sink, cmd("synstop"), cmd("synpad"));
                         reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
                     }
                 } else if (starts_with(buf, msg.len, "sc ") && drv && drv->feed_scancode) {

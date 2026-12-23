@@ -65,6 +65,11 @@ struct Ps2Dev {
     HidDev base;
     KeyboardState keyboard;
     Ps2AuxStats aux;
+    struct {
+        uint8_t report[6]{};
+        uint8_t fingers = 0, button = 0;
+        int x = 0, y = 0, rx = 0, ry = 0;
+    } pad;
     uint8_t injected_idx = 0;
     uint8_t injected_pkt[3]{};
     uint8_t mouse_pkt[3]{};
@@ -253,15 +258,70 @@ void count_report(SynTrial& t, uint8_t b) {
     }
 }
 
+// Synaptics new-format absolute packets. Keep fractional movement between
+// reports but restart the baseline whenever the contact count changes.
+void pad_report(Ps2Dev& d, const EventSink& sink) {
+    auto& pad = d.pad;
+    const auto* b = pad.report;
+    const unsigned w = ((b[0] & 0x30) >> 2) | ((b[0] & 4) >> 1) | ((b[3] & 4) >> 2);
+    if (w == 2 || w == 3) return; // auxiliary and pass-through packets
+    ++d.aux.packets;
+    const int x = ((b[3] & 16) << 8) | ((b[1] & 15) << 8) | b[4];
+    const int y = ((b[3] & 32) << 7) | ((b[1] & 240) << 4) | b[5];
+    const uint8_t fingers = !b[2] ? 0 : w == 0 ? 2 : w == 1 ? 3 : 1;
+    auto emit = [&](abi::InputEvType type, uint16_t code, int value) {
+        if (sink.push_mouse) sink.push_mouse(sink.ctx, abi::InputEvent{
+            static_cast<uint16_t>(type), code, value, 0, 0, 0});
+    };
+    // The physical switch is encoded as a mismatch of the two L bits.
+    // Latch the chosen button through drag and release.
+    const bool down = (b[0] ^ b[3]) & 1;
+    if (down && !pad.button) {
+        pad.button = fingers == 2 ? 2 : 1;
+        emit(abi::InputEvType::kBtn, pad.button - 1, 1);
+    } else if (!down && pad.button) {
+        emit(abi::InputEvType::kBtn, pad.button - 1, 0);
+        pad.button = 0;
+    }
+    const int dx = x - pad.x, dy = y - pad.y;
+    if (pad.fingers != fingers || dx > 800 || dx < -800 || dy > 800 || dy < -800) {
+        pad.rx = pad.ry = 0;
+    } else if (fingers == 1 || fingers == 2) {
+        auto axis = [&](int& rem, int delta, int scale, uint16_t code) {
+            rem += delta;
+            if (rem / scale) {
+                emit(abi::InputEvType::kRel, code, rem / scale);
+                rem %= scale;
+                ++d.aux.moves;
+            }
+        };
+        if (fingers == 1) {
+            axis(pad.rx, dx, 5, 0);
+            axis(pad.ry, -dy, 5, 1);
+        } else if (!down) axis(pad.ry, dy, 100, 2);
+    }
+    pad.fingers = fingers;
+    pad.x = x;
+    pad.y = y;
+}
+
 void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink) {
     ++d->aux.bytes;
     if (status & 0xC0u) {
         ++d->aux.errors;
+        d->pad.fingers = 0;
         d->aux.trial.index = 0;
         d->mouse_idx = 0;
         return;
     }
-    if (d->aux.trial.active) count_report(d->aux.trial, b);
+    auto& t = d->aux.trial;
+    if (t.active && t.pointer) {
+        const unsigned index = t.index;
+        count_report(t, b);
+        d->pad.report[index] = b;
+        if (index == 5) pad_report(*d, sink);
+        else if (!t.index) d->pad.fingers = 0;
+    } else if (t.active) count_report(t, b);
     else if (!d->aux.trial.pending) mouse_byte(d, b, sink, true);
 }
 
@@ -308,7 +368,7 @@ struct SynCommands {
             bool ok = send(0xF5);
             if (t.changed) {
                 uint32_t modes;
-                ok = set(t.mode, 0x14) && query(1, modes) && (modes >> 8) == 0x3B47 &&
+                ok = set(t.mode, 0x14) && query(1, modes) && (t.pointer || (modes >> 8) == 0x3B47) &&
                      (modes & 255) == t.mode && ok;
             }
             if (t.saved_valid && !settings(t.saved)) ok = false;
@@ -323,27 +383,32 @@ struct SynCommands {
     }
 
     void expire(Ps2AuxStats& aux, bool clock_ok, uint64_t now) {
-        if (aux.trial.active && (!clock_ok || now >= aux.trial.deadline)) finish(aux);
+        if (aux.trial.active && !aux.trial.pointer && (!clock_ok || now >= aux.trial.deadline)) finish(aux);
     }
 
-    bool begin(Ps2AuxStats& aux, uint64_t now) {
+    bool begin(Ps2AuxStats& aux, uint64_t now, bool pointer = false) {
         auto& t = aux.trial;
         const auto& s = aux.syn;
-        if (t.pending || !s.restored || !s.valid || !s.has_ext || s.id != 0x024717 ||
-            s.caps != 0xD04731 || s.ext != 0x0A0000) return false;
+        if (t.pending || !s.restored || !s.valid || !s.has_ext) return false;
+        if (pointer) {
+            // SYN3098: newer firmware puts a board ID in the upper bytes
+            // of query 1. Its low byte still carries the operating mode.
+            if (s.id != 0x10471A || s.caps != 0xF00423 || s.ext != 0x12E800) return false;
+        } else if (s.id != 0x024717 || s.caps != 0xD04731 || s.ext != 0x0A0000) return false;
         t = {};
         t.pending = true;
+        t.pointer = pointer;
         aux.syn.restored = false;
         uint32_t modes, model, id;
         if (send(0xF5) && status(t.saved) && ((t.saved >> 8) & 255) <= 3) {
             t.saved_valid = true;
             // Firmware 7.2 still has the legacy mode query signature.
             if (query(0, id) && id == s.id && query(3, model) && (model & 0x80) &&
-                query(1, modes) && (modes >> 8) == 0x3B47 && !(modes & 0x80)) {
+                query(1, modes) && (t.pointer || (modes >> 8) == 0x3B47) && !(modes & 0x80)) {
                 t.mode = static_cast<uint8_t>(modes);
                 t.changed = true; // even a lost final ACK can leave absolute mode set
-                // Absolute, disable firmware gestures, W. Then enable AGM.
-                if (set(0x85, 0x14) && set(3, 0xC8) && send(0xF4)) {
+                // Absolute, disable firmware gestures, W. Only the timed trial requests AGM.
+                if (set(0x85, 0x14) && (pointer || set(3, 0xC8)) && send(0xF4)) {
                     t.active = t.started = true;
                     t.deadline = now + 15000000;
                     return true;
@@ -439,7 +504,7 @@ void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     };
     take(self->kbd_irq, d->kbd_silent);
     take(self->mouse_irq, d->mouse_silent);
-    if (d->aux.trial.active) {
+    if (d->aux.trial.active && !d->aux.trial.pointer) {
         uint64_t now = 0;
         const bool ok = trial_time(ring, now);
         syn_port(*d, sink).expire(d->aux, ok, now);
@@ -462,20 +527,24 @@ void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
 
 } // namespace
 
-int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel) {
+int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool pointer) {
 #if defined(__i386__) || defined(__x86_64__)
     auto& d = g_ps2;
     auto io = syn_port(d, sink);
     if (cancel) {
         if (!d.aux.trial.pending) return 0;
+        if (d.pad.button && sink.push_mouse)
+            sink.push_mouse(sink.ctx, abi::InputEvent{static_cast<uint16_t>(abi::InputEvType::kBtn),
+                static_cast<uint16_t>(d.pad.button - 1), 0, 0, 0, 0});
+        d.pad = {};
         return io.finish(d.aux) ? 0 : abi::kErrIo;
     }
     uint64_t now;
     if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || d.mouse_btns ||
         (inb(kPs2Stat) & 1u) || !trial_time(ring, now)) return abi::kErrBusy;
-    return io.begin(d.aux, now) ? 0 : abi::kErrIo;
+    return io.begin(d.aux, now, pointer) ? 0 : abi::kErrIo;
 #else
-    (void)ring; (void)sink; (void)cancel;
+    (void)ring; (void)sink; (void)cancel; (void)pointer;
     return abi::kErrInval;
 #endif
 }
