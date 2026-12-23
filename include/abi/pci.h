@@ -270,6 +270,8 @@ constexpr uint16_t kPciDevVirtioInpModern  = 0x1052u;
 // Common QEMU / PC / PowerMac PCI Device IDs
 constexpr uint16_t kPciDevIntelE1000       = 0x100Eu;
 constexpr uint16_t kPciDevIntelE1000e      = 0x10D3u;
+constexpr uint16_t kPciDevIntel82576       = 0x10C9u;
+constexpr uint16_t kPciDevIntel82580       = 0x150Eu;
 constexpr uint16_t kPciDevIntel82579V      = 0x1503u;
 constexpr uint16_t kPciDevIntelE100        = 0x1229u; // Intel PRO/100 (82557/82558/82559, QEMU i82559b)
 constexpr uint16_t kPciDevIntelE100ER      = 0x1209u; // Intel 82559ER (QEMU i82559er)
@@ -600,6 +602,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         switch (device) {
             case kPciDevIntelE1000:     return "intel-e1000";
             case kPciDevIntelE1000e:    return "intel-e1000e";
+            case kPciDevIntel82576:     return "intel-82576";
+            case kPciDevIntel82580:     return "intel-82580";
             case kPciDevIntel82579V:    return "intel-82579v";
             case kPciDevIntelI440FX:    return "i440fx-host";
             case kPciDevIntelPiix3Isa:  return "piix3-isa";

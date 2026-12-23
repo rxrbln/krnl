@@ -27,6 +27,8 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, probe_virtio_net_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     probe_e1000_pci},
+    {abi::kPciVendIntel,   abi::kPciDevIntel82576,      probe_e1000_pci},
+    {abi::kPciVendIntel,   abi::kPciDevIntel82580,      probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntel82579V,     probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE100,       probe_e100_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE100ER,     probe_e100_pci},
