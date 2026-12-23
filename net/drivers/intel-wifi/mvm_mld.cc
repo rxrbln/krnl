@@ -901,7 +901,13 @@ struct Ac8265 {
     uint8_t sent[2][kTxRingCount]{};
     bool dirty = false;
 
-    uint32_t mcs_flag() const { return phy == wifi::Phy::Vht ? 1u << 26 : 1u << 8; }
+    wifi::Channel channel{};
+    uint8_t single_ant = 1;
+    uint32_t fw_tx = 0, fw_rx = 0, pending_rx = 0, rx80 = 0;
+
+    uint32_t word(unsigned index) const {
+        return ac8265::rate_word(phy == wifi::Phy::Vht, index, channel.width, single_ant);
+    }
 
     // A BA bitmap describes retransmissions, not descriptor ownership. The
     // scheduler SSN is the first entry still owned by firmware.
@@ -922,6 +928,7 @@ struct MvmMldDev {
     IwlTrans        trans{};
     const ChipInfo* chip = nullptr;
     uint16_t        nvm_freqs[sizeof(kFreqsDual) / sizeof(kFreqsDual[0])]{};
+    uint16_t        nvm_flags[sizeof(kFreqsDual) / sizeof(kFreqsDual[0])]{};
     size_t          nvm_freq_count = 0;
     uint8_t         mac[6]{};
     uint8_t         cur_bssid[6]{};
@@ -1079,6 +1086,8 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
         case kCmdTx: {
             if (d->ac && pkt.payload_len >= 44) {
                 auto& ac = *d->ac;
+                const uint32_t rate = abi::rd_le32(pkt.payload + 4);
+                if (rate & ((1u << 26) | (1u << 8))) ac.fw_tx = rate;
                 const unsigned qid = (pkt.seq >> 8) & 31u;
                 const auto* end = pkt.payload + pkt.payload_len;
                 const bool ack = end[-8] == 1 || end[-8] == 2;
@@ -1139,6 +1148,8 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             break;
         case kCmdRxPhy:
             if (pkt.payload && pkt.payload_len >= sizeof(RxPhyInfo)) {
+                const uint32_t rate = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, rate_n_flags));
+                if (d->ac) d->ac->pending_rx = rate;
                 const uint32_t energy = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, non_cfg_phy) + 4u);
                 d->last_phy_rssi = decode_rssi_dbm(static_cast<uint8_t>(energy & 0xFFu),
                                                    static_cast<uint8_t>((energy >> 8) & 0xFFu));
@@ -1305,7 +1316,10 @@ bool read_8265_channels(MvmMldDev* d) {
         const unsigned idx = ch < 14 ? ch - 1 : ch < 149 ? 14 + (ch - 36) / 4 : 42 + (ch - 149) / 4;
         if (idx >= len / 2) continue;
         const uint16_t f = abi::rd_le16(flags + 2 * idx);
-        if ((f & 1u) && (ch > 14 || (f & 8u))) d->nvm_freqs[d->nvm_freq_count++] = freq;
+        if ((f & 1u) && (ch > 14 || (f & 8u))) {
+            d->nvm_flags[d->nvm_freq_count] = f;
+            d->nvm_freqs[d->nvm_freq_count++] = freq;
+        }
     }
     return d->nvm_freq_count != 0;
 }
@@ -1460,7 +1474,8 @@ bool boot_firmware(MvmMldDev* d, const FwImage& fw) {
 // =========================================================================
 // Shared PHY Context (PHY_CONTEXT_CMD = 0x08)
 // =========================================================================
-bool phy_ctxt_apply(MvmMldDev* d, uint16_t freq_mhz, uint32_t action) {
+bool phy_ctxt_apply(MvmMldDev* d, uint16_t freq_mhz, uint32_t action,
+                    const wifi::Channel& channel = {}) {
     const uint8_t ch = freq_to_channel(freq_mhz);
     if (ch == 0u) return false;
     const uint8_t fw_band = freq_to_fw_band(freq_mhz);
@@ -1493,8 +1508,9 @@ bool phy_ctxt_apply(MvmMldDev* d, uint16_t freq_mhz, uint32_t action) {
     cmd1.tx_param_color   = 0u;
     cmd1.band             = fw_band;
     cmd1.channel          = ch;
-    cmd1.width            = kPhyChannelMode20;
-    cmd1.ctrl_pos         = 0u;
+    cmd1.width            = ac8265::width_code(channel.width);
+    const int center = channel.width == 80 ? channel.center80 : ch + 2 * channel.secondary;
+    cmd1.ctrl_pos         = channel.width == 20 ? 0 : ac8265::ctrl_pos(ch, center);
     cmd1.txchain_info     = abi::cpu_to_le32(d->valid_tx_ant);
     cmd1.rxchain_info     = abi::cpu_to_le32(rxchain);
     cmd1.acquisition_data = 0u;
@@ -2118,7 +2134,7 @@ bool mvm_mld_set_freq(void* ctx, uint16_t freq_mhz) {
         if (i == d->nvm_freq_count) return false;
     }
     const bool unassoc_scan = !d->chip->is_8265() && !d->associated && !nic_mac_valid(d->cur_bssid);
-    if (freq_mhz == d->cur_freq_mhz && d->phy_added) {
+    if (freq_mhz == d->cur_freq_mhz && d->phy_added && (!d->ac || d->ac->channel.width == 20)) {
         // Still start/refresh scan dwell Time Event when WifiSta starts scanning on the current channel
         if (unassoc_scan && d->radio_on && d->mac_added) {
             start_channel_protection(d, 180u);
@@ -2138,6 +2154,7 @@ bool mvm_mld_set_freq(void* ctx, uint16_t freq_mhz) {
     }
 
     d->phy_added = true;
+    if (d->ac) d->ac->channel = {};
     d->cur_freq_mhz = freq_mhz;
 
     if (d->is_mld && d->link_added && band_changed) {
@@ -2326,15 +2343,16 @@ bool program_8265_rates(MvmMldDev* d) {
     const unsigned mcs = ac.rate.index;
     if (ac.programmed == mcs) return true;
     LqCmd cmd{};
-    cmd.single_stream_ant_msk = 1;
-    cmd.dual_stream_ant_msk = 3;
+    cmd.single_stream_ant_msk = ac.single_ant;
+    cmd.dual_stream_ant_msk = d->valid_tx_ant & 3;
     cmd.agg_time_limit = abi::cpu_to_le16(4000);
     cmd.agg_disable_start_th = 3;
     cmd.agg_frame_cnt_limit = ac.limit;
     for (unsigned i = 0; i < 16; ++i) {
         const unsigned step = i / 3;
-        const unsigned code = step <= mcs ? ac.mcs_flag() | (mcs - step) : ac8265::kPlcp[ac.base_rate];
-        cmd.rs_table[i] = abi::cpu_to_le32(kRateMcsAntA | code);
+        if (step <= mcs && mcs - step >= 8) ++cmd.mimo_delim;
+        const uint32_t basic = (ac.single_ant << 14) | ac8265::kPlcp[ac.base_rate];
+        cmd.rs_table[i] = abi::cpu_to_le32(step <= mcs ? ac.word(mcs - step) : basic);
     }
     if (!d->trans.send_cmd(kCmdLq, &cmd, sizeof(cmd))) return false;
     ac.programmed = mcs;
@@ -2458,9 +2476,9 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
             if (qos) tx_flags |= 1u << 20;
             const bool basic = is_mgmt || (!qos && ac.phy != wifi::Phy::Legacy);
             const uint8_t selected = basic ? ac.base_rate : aggregate ? ac.programmed : ac.rate.index;
-            const uint32_t code = qos ? ac.mcs_flag() | selected : ac8265::kPlcp[selected];
+            const uint32_t code = qos ? ac.word(selected) : (ac.single_ant << 14) | ac8265::kPlcp[selected];
             ac.sent[txq_idx - 1][q.write_ptr % kTxRingCount] = basic ? 0xff : selected;
-            hdr.rate_n_flags = abi::cpu_to_le32(kRateMcsAntA | code);
+            hdr.rate_n_flags = abi::cpu_to_le32(code);
             hdr.tx_flags = abi::cpu_to_le32(tx_flags);
             hdr.offload_assist = 0;
             hdr.rts_retry_limit = hdr.data_retry_limit = 7;
@@ -2520,6 +2538,13 @@ bool decode_rx_mpdu(MvmMldDev* d, const RxPacket& pkt,
             return false;
         }
         *frame_out = pkt.payload + sizeof(RxMpduResStart);
+        const auto* frame = *frame_out;
+        if (d->ac && (d->ac->pending_rx & ((1u << 26) | (1u << 8))) &&
+            (frame[0] & 12) == 8 && !__builtin_memcmp(frame + 4, d->mac, 6) &&
+            !__builtin_memcmp(frame + 10, d->cur_bssid, 6)) {
+            d->ac->fw_rx = d->ac->pending_rx;
+            if (((d->ac->fw_rx >> 11) & 3) == 2) ++d->ac->rx80;
+        }
         *len_out   = byte_cnt;
         *rssi_out  = d->last_phy_rssi;
         return true;
@@ -2640,6 +2665,23 @@ void mvm_mld_diag(void* ctx, char* buf, size_t max_len) {
     };
 
     app_s(d->is_mld ? "iwlmld" : "iwlmvm");
+    if (d->ac && d->ac->phy != wifi::Phy::Legacy && d->ap_sta_added) {
+        auto show = [&](const char* label, uint32_t rate) {
+            if (!rate) return;
+            app_s(label);
+            app_s((rate & (1u << 26)) ? "V" : "H");
+            app_u(20u << ((rate >> 11) & 3));
+            app_s("x"); app_u(1 + ((rate >> ((rate & (1u << 26)) ? 4 : 3)) & 3));
+            app_s("/"); app_u(rate & ((rate & (1u << 26)) ? 15 : 7));
+        };
+        show(" txphy=", d->ac->fw_tx);
+        show(" rxphy=", d->ac->fw_rx);
+        app_s(" cmd="); app_u(d->trans.cmd_ok); app_s("/"); app_u(d->trans.cmd_err);
+        app_s(" rx80="); app_u(d->ac->rx80);
+        app_s(" rxerr="); app_u(d->rx_err);
+        buf[n] = '\0';
+        return;
+    }
     app_s(" g"); app_u(static_cast<uint32_t>(d->chip->trans));
     app_s(" api="); app_u(d->fw_api_ver);
     app_s(" rx="); app_u(d->rx_ok); app_s("/"); app_u(d->rx_err);
@@ -2804,15 +2846,36 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
             ac.base_rate = ac.rate.index;
             __builtin_memset(ac.sent, 0xff, sizeof(ac.sent));
         };
-        radio.set_phy = [](void* ctx, wifi::Phy mode) {
-            auto& ac = *static_cast<MvmMldDev*>(ctx)->ac;
+        d->ac->single_ant = (d->valid_tx_ant & 1) ? 1 : 2;
+        radio.limit_channel = [](void* ctx, uint16_t freq, wifi::Channel& ch) {
+            const auto* dev = static_cast<MvmMldDev*>(ctx);
+            ac8265::limit_channel(ch, freq, dev->valid_tx_ant & dev->valid_rx_ant,
+                                  dev->nvm_freqs, dev->nvm_flags, dev->nvm_freq_count);
+        };
+        radio.set_phy = [](void* ctx, wifi::Phy mode, const wifi::Channel& ch) {
+            auto* dev = static_cast<MvmMldDev*>(ctx);
+            auto& ac = *dev->ac;
+            if (ch.width != 20 && !phy_ctxt_apply(dev, dev->cur_freq_mhz, kCtxtActionModify, ch)) return false;
+            ac.channel = ch;
+            if (ch.width != 20 || ch.streams != 1) {
+                AddStaCmdV10 sta{};
+                sta.add_modify = kStaModeModify;
+                sta.sta_id = kStaIdAp;
+                sta.station_flags_msk = abi::cpu_to_le32(0x3c000000u);
+                sta.station_flags = abi::cpu_to_le32((ac8265::width_code(ch.width) << 26) |
+                                                     ((ch.streams - 1u) << 28));
+                if (!dev->trans.send_cmd(kCmdAddSta, &sta, sizeof(sta))) return false;
+            }
             ac.phy = mode;
-            if (mode != wifi::Phy::Legacy) ac.rate.reset(0xff);
+            ac.fw_tx = ac.fw_rx = ac.rx80 = 0;
+            ac.programmed = 0xff;
+            if (mode != wifi::Phy::Legacy) ac.rate.reset(ch.streams == 2 ? 0xfff : 0xff);
+            return true;
         };
         radio.tx_rate = [](void* ctx) -> uint16_t {
             const auto& ac = *static_cast<MvmMldDev*>(ctx)->ac;
-            constexpr uint8_t mcs_mbps[] = {6, 13, 19, 26, 39, 52, 58, 65};
-            return (ac.phy == wifi::Phy::Legacy ? ac8265::kMbps : mcs_mbps)[ac.rate.index];
+            return ac.phy == wifi::Phy::Legacy ? ac8265::kMbps[ac.rate.index]
+                                                : ac8265::mbps(ac.rate.index, ac.channel.width);
         };
     }
     radio.irq            = pinfo.irq;

@@ -634,6 +634,26 @@ void test_no_random() {
 void test_rate_8265() {
     using namespace net::iwl::ac8265;
     RateControl r;
+    CHECK(ctrl_pos(149, 155) == 1 && ctrl_pos(153, 155) == 0);
+    CHECK(ctrl_pos(157, 155) == 4 && ctrl_pos(161, 155) == 5);
+    CHECK(rate_word(true, 11, 80, 1) == 0x0400d017);
+    CHECK(rate_word(false, 11, 40, 1) == 0xc90f);
+    CHECK(rate_word(false, 7, 20, 2) == 0x8107);
+    CHECK(mbps(11, 80) == 585 && mbps(11, 40) == 270 && mbps(11, 20) == 130);
+    r.reset(0xfff);
+    for (unsigned i = 0; i < 88; ++i) r.complete(r.index, true, 0);
+    CHECK(r.index == 11);
+    for (unsigned i = 0; i < 4; ++i) r.complete(r.index, false, 0);
+    CHECK(r.index == 7);
+    const uint16_t freqs[] = {5745, 5765, 5785, 5805};
+    const uint16_t flags[] = {0x7c1, 0x7c1, 0x7c1, 0x7c1};
+    Channel ch{80, 2, 1, 155};
+    limit_channel(ch, 5745, 3, freqs, flags, 4);
+    CHECK(ch.width == 80 && ch.streams == 2);
+    limit_channel(ch, 5745, 1, freqs, flags, 3);
+    CHECK(ch.width == 40 && ch.streams == 1);
+    limit_channel(ch, 5745, 3, freqs, flags, 1);
+    CHECK(ch.width == 20);
     r.reset(0x95); // 6, 12, 24, 54
     for (int i = 0; i < 7; ++i) r.complete(0, true, 0);
     CHECK(r.index == 0);
@@ -788,6 +808,58 @@ void test_block_ack() {
     CHECK(!ba.tx);
 }
 
+void test_wide_channels() {
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+    const uint8_t ap[6] = {2, 0, 0, 0, 0, 2};
+    struct Case {
+        uint8_t primary, op, center, smps, reply_map, width, streams;
+        uint8_t reply_op = 0xff;
+    };
+    constexpr Case cases[] = {
+        {149, 5, 155, 12, 0xf0, 80, 2}, {161, 7, 155, 12, 0xf0, 80, 2},
+        {149, 5, 155, 12, 0xfc, 80, 1}, {149, 5, 155, 0, 0xf0, 80, 1},
+        {149, 5, 42, 12, 0xf0, 40, 2}, {149, 7, 155, 12, 0xf0, 20, 2},
+        {149, 5, 155, 12, 0xf0, 20, 2, 0}, // narrower association reply
+        {4, 5, 0, 12, 0xf0, 40, 2}, {4, 7, 0, 12, 0xf0, 20, 2},
+    };
+    for (auto c : cases) {
+        MockRadio mr;
+        WifiSta sta;
+        uint32_t rng = 123;
+        init_sta(sta, mr, rng, mac);
+        sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
+        CHECK(sta.set_freq_mhz(c.primary == 4 ? 2427 : 5000 + 5 * c.primary) == 0);
+        auto beacon = make_beacon(ap, "test", c.primary, false, false);
+        auto reply = make_assoc_resp(ap, mac, 0, 3);
+        for (auto* frame : {&beacon, &reply}) {
+            uint8_t ht[28] = {45, 26, uint8_t(2 | c.smps), 0, 0, 0xff, 0xff};
+            uint8_t op[24] = {61, 22, c.primary, c.op};
+            if (frame == &reply && c.reply_op != 0xff) op[3] = c.reply_op;
+            uint8_t map = frame == &reply ? c.reply_map : 0xf0;
+            frame->insert(frame->end(), ht, ht + sizeof(ht));
+            frame->insert(frame->end(), op, op + sizeof(op));
+            frame->insert(frame->end(), {191, 12, 0, 0, 0, 0, map, 0xff, 0, 0, map, 0xff, 0, 0});
+            frame->insert(frame->end(), {192, 5, 1, c.center, 0, 0xfc, 0xff});
+            frame->insert(frame->end(), {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0});
+        }
+        sta.rx_80211_frame(beacon.data(), beacon.size(), -40, 1);
+        CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("test"), 4, 2) == 0);
+        auto auth = make_auth_resp(ap, mac, kAuthOpen, 2, 0);
+        sta.rx_80211_frame(auth.data(), auth.size(), -40, 3);
+        const auto& req = mr.tx_log.back().data;
+        for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
+            if (req[i] == 45) CHECK(bool(req[i + 2] & 2) == (c.width >= 40 || c.reply_op == 0));
+            if (req[i] == 191) {
+                CHECK(req[i + 6] == (c.smps ? 0xf0 : 0xfc) && req[i + 10] == req[i + 6]);
+                CHECK(bool(req[i + 2] & 32) == (c.width == 80 || c.reply_op == 0));
+            }
+        }
+        sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
+        CHECK(sta.state == WifiState::kConnected);
+        CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
+    }
+}
+
 void test_ht_amsdu() {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
     const uint8_t ap[6] = {2, 0, 0, 0, 0, 2};
@@ -796,7 +868,7 @@ void test_ht_amsdu() {
         WifiSta sta;
         uint32_t rng = 123;
         init_sta(sta, mr, rng, mac);
-        sta.radio.set_phy = [](void*, Phy) {};
+        sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
         const bool five = mode == Phy::Vht;
         CHECK(sta.set_freq_mhz(five ? 5745 : 2427) == 0);
         auto beacon = make_beacon(ap, "test", five ? 149 : 4, false, false);
@@ -954,6 +1026,7 @@ int main() {
     test_no_random();
     test_5ghz_ap();
     test_disassoc_during_auth();
+    test_wide_channels();
     test_ht_amsdu();
     test_block_ack();
     test_rate_8265();

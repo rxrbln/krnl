@@ -66,6 +66,13 @@ constexpr uint32_t kWifiCapFullmac  = 1u << 4; // firmware-managed MLME (reserve
 // all 802.11 MLME, scanning, security negotiation, and software crypto live in WifiSta.
 enum class Phy : uint8_t { Legacy, Ht, Vht };
 
+struct Channel {
+    uint8_t width = 20;
+    uint8_t streams = 1;
+    int8_t secondary = 0; // direction of the secondary 20 MHz channel
+    uint8_t center80 = 0;
+};
+
 // One immediate Block Ack agreement per direction for best-effort (TID 0).
 // Storage belongs to the radio so legacy drivers pay no reorder-buffer cost.
 struct BlockAck {
@@ -108,7 +115,8 @@ struct WifiRadio {
     void (*destroy)(void* ctx) = nullptr;
     uint16_t (*tx_rate)(void* ctx) = nullptr;
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
-    void (*set_phy)(void* ctx, Phy mode) = nullptr;
+    void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
+    bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;
@@ -125,6 +133,7 @@ constexpr size_t kEthMaxFrame = 1536;
 struct BssEntry {
     WifiBss    info{};
     Phy phy = Phy::Legacy;
+    Channel channel{};
     uint8_t    ofdm_rates = 0; // bits in order of increasing legacy OFDM rate
     WifiCipher group_cipher = WifiCipher::kNone;
     WifiCipher rsn_pairwise = WifiCipher::kNone;
@@ -176,6 +185,7 @@ struct WifiSta {
     bool       use_wpa2 = false;
     bool       wep_shared_key = false;
     Phy phy = Phy::Legacy;
+    Channel channel{};
     uint8_t aggregate[kAmsduMax]{};
     size_t aggregate_len = 0;
     unsigned subframes = 0;

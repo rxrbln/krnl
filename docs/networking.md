@@ -320,9 +320,16 @@ When choosing between matching networks, it adds 6 dB to the score of a
 5 GHz AP at −67 dBm or better, increasing to 15 dB at −50 dBm or better.
 The reported signal strength is unchanged.
 
-On open and WPA2-CCMP networks with WMM, the 8265 negotiates HT20 or,
-on 5 GHz, VHT20. Both use one stream, a long guard interval and MCS 0–7
-(6.5–65 Mb/s). Other connections use the peer's legacy OFDM rates.
+On open and WPA2-CCMP networks with WMM, the 8265 supports HT20/40
+and, on 5 GHz, VHT20/40/80. The AP's operation elements and the card's
+channel permissions limit the width. Two streams require both antenna
+chains, compatible MCS maps and disabled spatial multiplexing power save
+at the AP. Other connections can use one stream or legacy OFDM.
+
+Transmit rate selection uses long guard intervals and starts at one
+stream, MCS 0–7. It then probes two streams at MCS 4–7 per stream,
+up to 270 Mb/s at 40 MHz and 585 Mb/s at 80 MHz. The 8265 also
+advertises short guard interval reception at 80 MHz.
 Eight clean completions trigger a faster probe. A failed probe or
 repeated retries lower the rate. Management uses the lowest common OFDM rate.
 
@@ -333,6 +340,11 @@ agreement the stack can instead combine up to eight unicast Ethernet
 packets in a single A-MSDU of at most 3839 bytes.
 
 In the status file, `tx_rate` is the selected PHY rate in whole Mb/s.
+`VHT80 nss=2` describes the negotiated limits. The latest firmware
+reports appear as `txphy` and `rxphy`. For example, `V80x2/7` means
+VHT, 80 MHz, two streams and MCS 7 per stream. H denotes HT. For
+aggregates the transmit report gives the initial rate. `rx80` counts
+80 MHz unicast data frames from the AP since association.
 `ba=TR` means both transmit and receive agreements are active.
 `ampdu` counts multi-frame transmit completions, `ack` counts firmware
 Block Ack notifications, and `reorder` counts frames entering the receive

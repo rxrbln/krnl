@@ -217,23 +217,62 @@ void send_auth(WifiSta* s, uint16_t alg, uint16_t seq, const uint8_t* challenge,
     if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, 24u + plen, true)) ++s->tx_mgmt;
 }
 
-// Single spatial stream, 20 MHz, long guard interval. Require WMM and
-// bidirectional support for MCS 0–7 before switching to QoS data.
-Phy peer_phy(const uint8_t* ies, size_t len, bool five) {
+// Require WMM and bidirectional support for MCS 0–7 before switching to QoS data.
+Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
+    channel = {};
+    const bool five = freq >= 5000;
+    const int primary = freq_to_channel(freq);
+    const uint8_t *cap = nullptr, *op = nullptr, *vht_op = nullptr;
+    bool vht_two = false;
     bool ht = false, vht = false, wmm = false;
     while (len >= 2) {
         unsigned n = ies[1];
         if (n + 2 > len) return Phy::Legacy;
         const auto* body = ies + 2;
-        if (ies[0] == 45 && n == 26) ht = body[3] == 0xff;
-        if (ies[0] == 191 && n == 12) vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
+        if (ies[0] == 45 && n == 26) {
+            cap = body;
+            ht = body[3] == 0xff;
+        }
+        if (ies[0] == 61 && n == 22) op = body;
+        if (ies[0] == 192 && n == 5) vht_op = body;
+        if (ies[0] == 191 && n == 12) {
+            vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
+            vht_two = (body[4] & 12) != 12 && (body[8] & 12) != 12;
+        }
         if (ies[0] == 221 && n >= 7 && body[0] == 0 && body[1] == 0x50 &&
             body[2] == 0xf2 && body[3] == 2 && body[4] <= 1 && body[5] == 1) wmm = true;
         ies += n + 2;
         len -= n + 2;
     }
     if (len || !ht || !wmm) return Phy::Legacy;
-    return five && vht ? Phy::Vht : Phy::Ht;
+    const Phy mode = five && vht ? Phy::Vht : Phy::Ht;
+    // Require disabled SM power save and symmetric support for MCS 0-7.
+    if ((cap[0] & 12) == 12 && cap[4] == 0xff && (cap[15] & 3) != 3 &&
+        (mode != Phy::Vht || vht_two)) channel.streams = 2;
+
+    if (!op || op[0] != primary || !(cap[0] & 2) || (cap[1] & 0x40) || !(op[1] & 4)) return mode;
+    const int side = op[1] & 3;
+    if (side != 1 && side != 3) return mode;
+    const int dir = side == 1 ? 1 : -1;
+    if (!five) {
+        if (primary < 1 || primary > 13 || primary + 4 * dir < 1 || primary + 4 * dir > 13) return mode;
+        channel.secondary = dir;
+        channel.width = 40;
+        return mode;
+    }
+    // Each 80 MHz block has two fixed primary/secondary pairs.
+    constexpr int centers[] = {42, 58, 106, 122, 138, 155};
+    for (int center : centers) {
+        const int delta = center - primary;
+        if (delta != 6 * dir && delta != -2 * dir) continue;
+        channel.secondary = dir;
+        channel.width = 40;
+        if (mode == Phy::Vht && vht_op && vht_op[0] == 1 && vht_op[1] == center && !vht_op[2]) {
+            channel.center80 = center;
+            channel.width = 80;
+        }
+    }
+    return mode;
 }
 
 void send_assoc_req(WifiSta* s) {
@@ -269,13 +308,20 @@ void send_assoc_req(WifiSta* s) {
         pos += s->sec_ie_len;
     }
     if (s->phy != Phy::Legacy) {
-        // Static SM power save, one receive stream, 8 KiB A-MPDU limit.
+        // Advertise only usable widths and chains, with an 8 KiB A-MPDU limit.
         uint8_t ht[28] = {45, 26, 0, 0, 0x1c, 0xff};
+        if (s->channel.width >= 40) ht[2] |= 2;
+        if (s->channel.streams == 2) {
+            ht[2] |= 12; // disable SM power save
+            ht[6] = 0xff;
+        }
         ht[17] = 1; // TX MCS set defined, equal to RX
         __builtin_memcpy(f + pos, ht, sizeof(ht));
         pos += sizeof(ht);
         if (s->phy == Phy::Vht) {
-            constexpr uint8_t vht[] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0};
+            uint8_t vht[] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0};
+            if (s->channel.width == 80) vht[2] = 1u << 5; // can receive short GI at 80 MHz
+            if (s->channel.streams == 2) vht[6] = vht[10] = 0xf0;
             __builtin_memcpy(f + pos, vht, sizeof(vht));
             pos += sizeof(vht);
         }
@@ -610,6 +656,11 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
     }
     s->phy = s->radio.set_phy && (s->active_sec == WifiSec::kOpen ||
         (s->active_sec == WifiSec::kWpa2 && s->pairwise_cipher == WifiCipher::kCcmp)) ? b.phy : Phy::Legacy;
+    s->channel = s->phy == Phy::Legacy ? Channel{} : b.channel;
+    if (s->radio.limit_channel) s->radio.limit_channel(s->radio.ctx, s->cur_freq_mhz, s->channel);
+    // VHT implies 80 MHz receive capability. If local restrictions rule
+    // out the advertised block, join as HT on the permitted primary pair.
+    if (b.channel.width == 80 && s->channel.width < 80 && s->phy == Phy::Vht) s->phy = Phy::Ht;
     if (s->radio.set_ofdm_rates) s->radio.set_ofdm_rates(s->radio.ctx, b.ofdm_rates);
     if (s->radio.set_bssid) s->radio.set_bssid(s->radio.ctx, s->bssid);
     if (s->radio.set_filter) s->radio.set_filter(s->radio.ctx, false);
@@ -726,7 +777,7 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
         __builtin_memcpy(e.info.ssid, ssid, ssid_len);
     }
     const uint16_t freq = ds_ch ? channel_to_freq(ds_ch, freq_to_band(s->cur_freq_mhz)) : s->cur_freq_mhz;
-    if (s->radio.set_phy) e.phy = peer_phy(f + 36, len - 36, freq >= 5000);
+    if (s->radio.set_phy) e.phy = peer_phy(f + 36, len - 36, freq, e.channel);
     e.ofdm_rates = ofdm_rates;
     e.info.freq_mhz = freq ? freq : s->cur_freq_mhz;
     e.info.channel = ds_ch ? ds_ch : freq_to_channel(e.info.freq_mhz);
@@ -902,9 +953,19 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             return;
         }
         if (s->radio.set_phy) {
-            const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz >= 5000);
+            Channel accepted{};
+            const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz, accepted);
             if (reply < s->phy) s->phy = reply;
-            s->radio.set_phy(s->radio.ctx, s->phy);
+            auto& ch = s->channel;
+            if (accepted.streams < ch.streams) ch.streams = accepted.streams;
+            if (accepted.width < ch.width) ch.width = accepted.width;
+            if (accepted.secondary != ch.secondary) ch.width = 20;
+            if (ch.width == 80 && accepted.center80 != ch.center80) ch.width = 40;
+            if (!s->radio.set_phy(s->radio.ctx, s->phy, ch)) {
+                s->state = WifiState::kError;
+                s->last_error = "phy";
+                return;
+            }
         }
         s->assoc_id = rd_le16(f + 28) & 0x3FFFu;
         if (s->active_sec == WifiSec::kOpen || s->active_sec == WifiSec::kWep) {
@@ -1105,6 +1166,7 @@ static void prepare_connect(WifiSta* s) {
     ba_reset(s);
     s->aggregate_len = s->subframes = 0;
     s->phy = Phy::Legacy;
+    s->channel = {};
     s->state = WifiState::kIdle;
     s->last_error = nullptr;
     s->ptk_valid = false;
@@ -1475,7 +1537,11 @@ void WifiSta::get_status(WifiStatus* out) const {
             do { digits[size++] = '0' + n % 10; n /= 10; } while (n);
             while (size && p < end) *p++ = digits[--size];
         };
-        append(phy == Phy::Vht ? "VHT20" : phy == Phy::Ht ? "HT20" : "legacy");
+        append(phy == Phy::Vht ? "VHT" : phy == Phy::Ht ? "HT" : "legacy");
+        if (phy != Phy::Legacy) {
+            number(channel.width);
+            append(" nss="); number(channel.streams);
+        }
         append(" tx_amsdu="); number(tx_amsdu);
         append(" rx_amsdu="); number(rx_amsdu);
         if (radio.ba) {
