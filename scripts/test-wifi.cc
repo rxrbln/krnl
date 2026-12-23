@@ -13,6 +13,7 @@
 #include "crypto/aes_modes.h"
 #include "crypto/hmac.h"
 #include "crypto/sha1.h"
+#include "drivers/intel-wifi/rate_8265.h"
 #include "wifi/crypto.h"
 #include "wifi/ieee80211.h"
 #include "wifi/wifi.h"
@@ -630,6 +631,32 @@ void test_no_random() {
 
 // --- 6. 5 GHz (802.11a/n HT20) Scan + OFDM Rates + Assoc ---
 
+void test_rate_8265() {
+    using namespace net::iwl::ac8265;
+    RateControl r;
+    r.reset(0x95); // 6, 12, 24, 54
+    for (int i = 0; i < 7; ++i) r.complete(0, true, 0);
+    CHECK(r.index == 0);
+    r.complete(0, true, 0);
+    CHECK(r.index == 2);
+    r.complete(0, false, 7); // stale completion from the previous rate
+    CHECK(r.index == 2);
+    r.complete(2, true, 3); // first faster probe needed retries
+    CHECK(r.index == 0);
+    for (int i = 0; i < 40; ++i) r.complete(r.index, true, 0);
+    CHECK(kMbps[r.index] == 54);
+    r.complete(7, true, 2);
+    CHECK(r.index == 7);
+    r.complete(7, true, 2);
+    CHECK(r.index == 4);
+    r.complete(4, false, 7);
+    CHECK(r.index == 2);
+    r.reset(0x10);
+    for (int i = 0; i < 16; ++i) r.complete(4, true, 0);
+    r.complete(4, false, 7);
+    CHECK(r.index == 4);
+}
+
 void test_passive_dual_band() {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
     const uint8_t low[6] = {2, 0, 0, 0, 0, 2};
@@ -929,6 +956,7 @@ int main() {
     test_disassoc_during_auth();
     test_ht_amsdu();
     test_block_ack();
+    test_rate_8265();
     test_passive_dual_band();
     std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
