@@ -170,6 +170,12 @@ bool Service::load() {
 void Service::run_init(Node* from) {
     for (Node* n = from->child; n; n = n->next) {
         const Type t = n->obj->type;
+        // Predefined scopes such as _SB contain devices but have no _STA.
+        // The root and _SB initializers already ran before this walk.
+        if (t == Type::kScope) {
+            run_init(n);
+            continue;
+        }
         if (t != Type::kDevice && t != Type::kProcessor && t != Type::kThermal) continue;
         const uint32_t s = status(aml, n);
         Node* const ini = aml.child(n, "_INI");
