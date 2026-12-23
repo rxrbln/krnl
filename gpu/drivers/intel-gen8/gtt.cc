@@ -200,9 +200,14 @@ bool ppgtt_init(Device& d) {
     t->d = &d;
     const PtSource src{t, table_get, table_flush};
     if (!d.ppgtt.init(src, scratch_pte(d), kPteP | kPteRw)) return d.fail("ppgtt: out of memory");
-    for (uint64_t at = 0; at < d.gtt_size; at += kPage)
-        if (const uint64_t v = get_ggtt(d, at); v != scratch_pte(d) && v & kPteP && !d.ppgtt.map(at, v))
-            return d.fail("ppgtt: out of memory");
+    for (uint64_t at = 0; at < d.gtt_size; at += kPage) {
+        uint64_t v = get_ggtt(d, at);
+        if (v == scratch_pte(d) || !(v & kPteP)) continue;
+        // Firmware GGTT entries can lack the PPGTT write bit. Only the
+        // framebuffer taken over by this driver needs write access.
+        if (at >= d.pool && at - d.pool < d.fb_bytes) v |= kPteRw;
+        if (!d.ppgtt.map(at, v)) return d.fail("ppgtt: out of memory");
+    }
     d.log("ppgtt: tables ", d.ppgtt.pages());
     return true;
 }

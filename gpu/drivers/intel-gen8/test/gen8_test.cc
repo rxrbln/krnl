@@ -173,6 +173,14 @@ struct Gpu {
         aperture();
         pat_init(d);
         CHECK(ppgtt_init(d));
+        if (p == Platform::kCfl) {
+            for (uint64_t at = kFb; at < kFb + d.fb_bytes; at += kPage) {
+                const uint64_t fw = d.mmio.rd64(d.pte_base + at / kPage * 8);
+                CHECK(!(fw & kPteRw));
+                CHECK(d.ppgtt.lookup(at) == (fw | kPteRw));
+            }
+            CHECK(!(d.ppgtt.lookup(24u << 20) & kPteRw));
+        }
         CHECK(blt_init(d));
         auto* rcs = gpu::make<Engine>();
         rcs->name = "rcs", rcs->cls = EngineClass::kRender, rcs->base = reg::kRcsBase, rcs->reset = reg::kGdrstRender;
@@ -197,7 +205,9 @@ struct Gpu {
         const uint32_t n = (kPitch * kH + kPage - 1) / kPage;
         std::vector<uint64_t> bus(n);
         CHECK(d.sys.dma_alloc(n, bus.data()) != nullptr);
-        for (uint32_t i = 0; i < n; ++i) d.mmio.wr64(d.pte_base + (kFb / kPage + i) * 8, pte(bus[i], false));
+        // The Whiskey Lake firmware leaves bit 1 clear in its GGTT entries.
+        auto fw_pte = [&](uint64_t addr) { return d.chip.platform == Platform::kCfl ? addr | kPteP : pte(addr, false); };
+        for (uint32_t i = 0; i < n; ++i) d.mmio.wr64(d.pte_base + (kFb / kPage + i) * 8, fw_pte(bus[i]));
         const bool gen9 = d.gen9();
         Model::at(reg::kPlaneCtl) = reg::kPlaneEnable | (gen9 ? reg::kFmtXrgb8888Gen9 : reg::kFmtXrgb8888Gen8);
         Model::at(reg::kPlaneSurf) = kFb;
@@ -219,7 +229,7 @@ struct Gpu {
         }
         Model::at(reg::kPlaneCtl + reg::kPipeStride) = reg::kPlaneEnable; // another pipe shows memory at 24 MiB
         Model::at(reg::kPlaneSurf + reg::kPipeStride) = 24u << 20;
-        d.mmio.wr64(d.pte_base + (24u << 20) / kPage * 8, pte(bus[0], false));
+        d.mmio.wr64(d.pte_base + (24u << 20) / kPage * 8, fw_pte(bus[0]));
         Model::at(reg::kPlaneStride + reg::kPipeStride) = gen9 ? kPitch / 64 : kPitch;
         Model::at(reg::kPipeSrc + reg::kPipeStride) = (kW - 1) << 16 | (kH - 1);
     }
@@ -735,6 +745,7 @@ int main() {
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);
+    test_gpu(Platform::kCfl, 0x3ea0);
     test_gpu(Platform::kIcl, 0x8a52);
     printf("%s: %u errors\n", g_card.errors ? "FAIL" : "ok", g_card.errors);
     return g_card.errors != 0;
