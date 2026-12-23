@@ -15,6 +15,12 @@ namespace hid {
 // Keep the E0 prefix for media keys. Their low bytes alone are D, C and B.
 constexpr uint16_t kSpeakerMute = 0xe020, kVolumeDown = 0xe02e, kVolumeUp = 0xe030;
 
+constexpr uint16_t kBrightnessDown = 0xe012, kBrightnessUp = 0xe017;
+
+inline int brightness_direction(uint16_t code) {
+    return code == kBrightnessDown ? -1 : code == kBrightnessUp ? 1 : 0;
+}
+
 inline bool speaker_key(uint16_t code) {
     return code == kSpeakerMute || code == kVolumeDown || code == kVolumeUp;
 }
@@ -28,6 +34,7 @@ struct EventSink {
 struct KeyboardState {
     // Track each side independently, even when the device repeats a key press.
     uint8_t left = 0, right = 0;
+    bool hp_brightness = false;
     bool ext_e0 = false;
     uint8_t ext_e1_skip = 0;
 

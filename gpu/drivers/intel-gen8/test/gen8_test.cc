@@ -902,6 +902,35 @@ void edp_panel() {
     Model::at(reg::kPpDivisor) = 0x4af00u << 8 | 6;
 }
 
+void test_panel_pwm() {
+    SklFw f(Platform::kKbl, 0x5916, 0, reg::kDdiModeDpSst, make_edid_modes({k1080}, false), 675);
+    edp_panel();
+    status_hooks(f.d);
+    Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable;
+    Model::at(reg::kPwmCtl) = reg::kPwmEnable;
+    constexpr uint32_t period = 7500u << 16;
+    Model::at(reg::kPwmPeriodDuty) = period | 7500;
+    auto set = [&](uint32_t level) { return f.d.hw_set(&f.d, "brightness", 10, level); };
+    CHECK(set(30) && Model::at(reg::kPwmPeriodDuty) == (period | 2250));
+    CHECK(set(70) && Model::at(reg::kPwmPeriodDuty) == (period | 5250));
+    CHECK(!set(0) && !set(101) && !f.d.hw_set(&f.d, "other", 5, 50));
+    CHECK(Model::at(reg::kPwmPeriodDuty) == (period | 5250));
+    CHECK(set(100) && Model::at(reg::kPwmPeriodDuty) == (period | 7500));
+    Model::at(reg::kPwmCtl) = 0;
+    CHECK(!set(50));
+    Model::at(reg::kPwmCtl) = reg::kPwmEnable;
+    Model::at(reg::kDdiFuncCtlEdp) = 0;
+    CHECK(!set(50));
+    Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable;
+    Model::at(reg::kPwmPeriodDuty) = 0;
+    CHECK(!set(50));
+    Model::at(reg::kPwmPeriodDuty) = period | 7501;
+    CHECK(!set(50));
+    Model::at(reg::kPwmPeriodDuty) = period | 7500;
+    f.d.chip.device = 0x5912;
+    CHECK(!set(50) && Model::at(reg::kPwmPeriodDuty) == (period | 7500));
+}
+
 // Panel power and backlight around the mode set (BDW vol 11 p.102-105, SKL vol 12 p.111-113), given the log
 template <class F> void check_edp_panel(F& f) {
     const size_t bl_off = f.at(reg::kPpControl, reg::kPpBacklight, 0), plane_off = f.at(reg::kPlaneCtl, ~0u, 0);
@@ -1212,6 +1241,7 @@ int main() {
     test_modeset_dp();
     test_skl_wm();
     test_skl_latency();
+    test_panel_pwm();
     test_skl_tmds(true);
     test_skl_tmds(false);
     test_skl_dp();

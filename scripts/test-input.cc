@@ -98,6 +98,30 @@ int main() {
     check_set1(&ps2.base, hid::ps2_feed_scancode);
     check_set1(&virtio.base, hid::vinp_feed_scancode);
 
+    // Only the HP panel quirk gives these extended codes a brightness action.
+    char header[] = "DSDT......HPQOEM8417    ";
+    assert(hid::hp_panel_keys(header, 24) && !hid::hp_panel_keys(header, 23));
+    header[19] = '8';
+    assert(!hid::hp_panel_keys(header, 24));
+    {
+        Events panel;
+        const auto input = panel.sink();
+        for (const uint8_t code : {0x12, 0x17}) {
+            for (bool hp : {false, true}) {
+                ps2.keyboard.hp_brightness = hp;
+                for (uint8_t release : {0, 0x80}) {
+                    ps2.keyboard.feed_set1(0xe0, input);
+                    ps2.keyboard.feed_set1(code | release, input);
+                    assert(!panel.key.ascii && panel.key.value == !release);
+                    assert(hid::brightness_direction(panel.key.code) == (hp ? (code == 0x12 ? -1 : 1) : 0));
+                    ps2.keyboard.feed_set1(code | release, input);
+                    assert(panel.key.code == code && panel.key.ascii == (code == 0x12 ? 'e' : 'i'));
+                    assert(!hid::brightness_direction(panel.key.code));
+                }
+            }
+        }
+    }
+
     Events events;
     const auto sink = events.sink();
     auto send = [&](unsigned code, bool down) {

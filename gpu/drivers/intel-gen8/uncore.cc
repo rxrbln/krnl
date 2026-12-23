@@ -26,6 +26,25 @@ template <class... T> void add(gpu::Vec<char>& out, const char* key, T... value)
     (void)out.append(buf, n);
 }
 
+// Only adjust a running firmware-configured panel. Leave frequency, polarity and power alone.
+uint32_t panel_pwm(const Device& d) {
+    if (d.chip.device != 0x5916 || !(d.rd(reg::kDdiFuncCtlEdp) & reg::kDdiFuncEnable) ||
+        !(d.rd(reg::kPpControl) & reg::kPpBacklight) || !(d.rd(reg::kPwmCtl) & reg::kPwmEnable)) return 0;
+    const uint32_t pwm = d.rd(reg::kPwmPeriodDuty);
+    return pwm != ~0u && (pwm & 0xffff) <= (pwm >> 16) ? pwm : 0;
+}
+
+bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
+    if (len != 10 || __builtin_memcmp(key, "brightness", 10) || !value || value > 100) return false;
+    Device& d = dev(self);
+    const uint32_t pwm = panel_pwm(d);
+    if (!pwm) return false;
+    const uint32_t duty = ((pwm >> 16) * value + 50) / 100;
+    const uint32_t next = (pwm & 0xffff0000) | (duty ? duty : 1);
+    d.wr(reg::kPwmPeriodDuty, next);
+    return d.rd(reg::kPwmPeriodDuty) == next;
+}
+
 void status_hook(FbDev* self, gpu::Vec<char>& out) {
     Device& d = dev(self);
     (void)out.append(" pipe=", 6);
@@ -42,6 +61,10 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     }
     add(out, " ppgtt_tables=", d.ppgtt.pages());
     add(out, " plane_offset=", d.shown);
+    if (const uint32_t pwm = panel_pwm(d)) {
+        const uint32_t period = pwm >> 16;
+        add(out, " brightness=", ((pwm & 0xffff) * 100 + period / 2) / period);
+    }
 }
 
 } // namespace
@@ -73,6 +96,6 @@ void Device::sleep() const {
     awake = false;
 }
 
-void status_hooks(Device& d) { d.hw_status = status_hook; }
+void status_hooks(Device& d) { d.hw_status = status_hook, d.hw_set = set_hook; }
 
 } // namespace fb::gen8

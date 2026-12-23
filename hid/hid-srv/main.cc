@@ -6,7 +6,7 @@
 #include "abi/modinfo.h"
 #include "common/open_files.h"
 #include "common/ready_files.h"
-#include "common/read_all.h"
+#include "common/brightness.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"
 
@@ -81,7 +81,7 @@ struct HidState {
 
 void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
     auto& state = *static_cast<HidState*>(ctx);
-    if (hid::speaker_key(ev.code)) {
+    if (hid::speaker_key(ev.code) || hid::brightness_direction(ev.code)) {
         if (ev.value == 1 && (ev.code != hid::kSpeakerMute || !state.mute_down)) state.media.push(ev);
         if (ev.code == hid::kSpeakerMute) state.mute_down = ev.value != 0;
         return;
@@ -206,6 +206,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // Finish the input request before calling another service.
         abi::InputEvent key{};
         while (state.media.pop_bytes(reinterpret_cast<char*>(&key), sizeof(key))) {
+            if (const int direction = hid::brightness_direction(key.code)) {
+                usr::step_brightness(ring, direction);
+                continue;
+            }
             const char* cmd = key.code == hid::kSpeakerMute ? "toggle" :
                               key.code == hid::kVolumeDown ? "quieter" : "louder";
             const int32_t fd = usr::p9_open(ring, "/dev/snd/controlC0", abi::kOpenWrite);

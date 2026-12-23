@@ -81,6 +81,25 @@ five percentage points within 5–100%. This needs a graphics driver
 that exposes the brightness control. A keyboard that produces neither
 notification needs a separate source of key direction.
 
+## Intel HD Graphics 620 panel brightness
+
+On the HP EliteBook 1040 G4 (8086:5916), start `gpu-srv` if it is not
+already running. Read `brightness=` from `cat /dev/fb0/ctl` and record
+the original value. Use `echo set brightness 60 > /dev/fb0/ctl` to set
+60%, then repeat with the original value to restore it. The driver
+accepts 1–100% when the eDP panel and its firmware-configured PWM are
+active. It changes only the duty cycle. On this laptop ACPI `_BQC`
+echoed the level requested through `_BCM` even when the screen stayed
+at full brightness.
+
+On the 1040 G4 with DSDT OEM ID `HPQOEM` and table ID `8417`, the
+keyboard sends extended Set-1 codes E0 12 (down) and E0 17 (up).
+The HID service steps the backlight by five percentage points per
+press within 5–100%. Plain E and I stay keyboard input. From 100%, four
+down presses and one up press should give 85%. For a more visible test,
+start at 30% and press up ten times to reach 80%. Restore the original
+level after testing.
+
 ## Eee PC panel brightness
 
 Run `acpi brightness` as root to read `\_SB.PCI0.VGA.LCDD` and record the current level.

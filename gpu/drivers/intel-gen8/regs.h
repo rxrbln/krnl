@@ -153,6 +153,8 @@ constexpr uint32_t dpclka_off(uint32_t port) { return 1u << (10 + port); }
 inline constexpr uint32_t kPpStatus = 0xc7200, kPpControl = 0xc7204, kPpOnDelays = 0xc7208, kPpOffDelays = 0xc720c;
 inline constexpr uint32_t kPpDivisor = 0xc7210, kPpOn = 1u << 0, kPpBacklight = 1u << 2;
 inline constexpr uint32_t kPpStatusOn = 1u << 31, kPpSeqMask = 3u << 28, kPpSeqDown = 2u << 28;
+// Kaby Lake PCH PWM: period in the upper half, duty cycle in the lower half.
+inline constexpr uint32_t kPwmCtl = 0xc8250, kPwmPeriodDuty = 0xc8254, kPwmEnable = 1u << 31;
 // Cannon Point and later PCHs (CFL, ICL) have no PP_DIVISOR: T12 is PP_CONTROL 8:4 (i915 intel_pps.c:518-523, 1393-1398)
 inline constexpr uint32_t kPpCycleShift = 4;
 

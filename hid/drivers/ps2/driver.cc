@@ -170,7 +170,8 @@ void KeyboardState::feed_set1(uint8_t sc, const EventSink& sink) {
     abi::InputEvent ev{};
     ev.type = static_cast<uint16_t>(abi::InputEvType::kKey);
     const uint16_t extended = 0xe000u | code;
-    ev.code = is_e0 && speaker_key(extended) ? extended : code;
+    const bool media = speaker_key(extended) || (hp_brightness && brightness_direction(extended));
+    ev.code = is_e0 && media ? extended : code;
     ev.value = release ? 0 : 1;
     ev.ascii = static_cast<uint8_t>(ch);
     ev.mods = mods;
@@ -563,6 +564,11 @@ int32_t probe_synaptics(const EventSink& sink) {
     return d.aux.syn.restored ? 0 : abi::kErrIo;
 }
 
+// The EliteBook 1040 G4 reports the two brightness keys as vendor Set-1 codes.
+inline bool hp_panel_keys(const char* header, int32_t n) {
+    return n >= 24 && !__builtin_memcmp(header, "DSDT", 4) && !__builtin_memcmp(header + 10, "HPQOEM8417    ", 14);
+}
+
 HidDev* probe_ps2(abi::IoRing& ring) {
     g_ps2 = Ps2Dev{};
     g_ps2.base.name = "ps2-i8042";
@@ -591,6 +597,15 @@ HidDev* probe_ps2(abi::IoRing& ring) {
 #endif
     }
     if (g_io.status() == 0xFFu) return &g_ps2.base; // no controller
+    if (translate) {
+        const int32_t dsdt = usr::p9_open(ring, "/dev/acpi/tables/DSDT", abi::kOpenRead);
+        if (dsdt >= 0) {
+            usr::SharedPage page(ring);
+            const int32_t n = page.read(dsdt, 0, true, 24);
+            g_ps2.keyboard.hp_brightness = hp_panel_keys(page.data(), n);
+            (void)usr::close(ring, dsdt);
+        }
+    }
     // Flush any stale bytes from i8042 output buffer.
     for (int i = 0; i < 16 && (g_io.status() & kPs2StatOutFull) != 0; ++i) {
         (void)g_io.data();
