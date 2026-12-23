@@ -3,12 +3,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/usb-net.h"
+#include "common/klog.h"
 
 namespace net {
 namespace {
 
+// PXE can leave the RTL8153 receive path gated even after USB reset.
+// PLA_MISC_1 (0xe85a) is byte 2 of the aligned register transfer.
+void rtl8153_enable_rx(UsbNet* d) {
+    constexpr uint16_t pla = 0x100, misc = 0xe858, byte2 = 0x44;
+    constexpr uint8_t rxdy_gated = 0x08;
+    uint8_t data[4]{};
+    auto read = [&]() { return usb_net_request(d, 0xc0, 5, misc, pla, data, sizeof(data)) == 4; };
+    if (!read() || !(data[2] & rxdy_gated)) return;
+    data[2] &= ~rxdy_gated;
+    const bool ok = usb_net_request(d, 0x40, 5, misc, pla | byte2, data, sizeof(data)) >= 0 &&
+                    read() && !(data[2] & rxdy_gated);
+    usr::KlogLine(*d->ring).s(ok ? "rtl RX gate cleared" : "rtl RX gate clear failed");
+}
+
 bool ecm_start(UsbNet* d) {
     usb_net_cdc_start_filter(d); // optional: devices without a filter pass everything and may stall it
+    const auto& dev = usb::client_device(d->hcd);
+    if (dev.vendor == 0x0bda && dev.product == 0x8153 && dev.speed == usb::UsbSpeed::kSuper)
+        rtl8153_enable_rx(d);
     return true;
 }
 
