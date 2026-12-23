@@ -100,6 +100,9 @@ extern const uint8_t g_mod_hid_srv_start[];
 extern const uint8_t g_mod_hid_srv_end[];
 extern const uint8_t g_mod_snd_srv_start[];
 extern const uint8_t g_mod_snd_srv_end[];
+#ifdef KRNL_SOF_CNL
+extern const uint8_t g_mod_sof_cnl_start[], g_mod_sof_cnl_end[];
+#endif
 extern const uint8_t g_mod_bt_srv_start[];
 extern const uint8_t g_mod_bt_srv_end[];
 extern const uint8_t g_mod_uvc_srv_start[];
@@ -204,6 +207,9 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("devmgr",    g_mod_devmgr_start,    g_mod_devmgr_end);
     add("hid-srv",   g_mod_hid_srv_start,   g_mod_hid_srv_end);
     add("snd-srv",   g_mod_snd_srv_start,   g_mod_snd_srv_end);
+#ifdef KRNL_SOF_CNL
+    add("sof-cnl.ri", g_mod_sof_cnl_start, g_mod_sof_cnl_end);
+#endif
     add("bt-srv",    g_mod_bt_srv_start,    g_mod_bt_srv_end);
     add("uvc-srv",   g_mod_uvc_srv_start,   g_mod_uvc_srv_end);
     add("i2c-srv",   g_mod_i2c_srv_start,   g_mod_i2c_srv_end);

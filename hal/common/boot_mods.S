@@ -333,6 +333,15 @@ g_mod_snd_srv_start:
     .incbin "snd-srv.elf"
 g_mod_snd_srv_end:
 
+#ifdef KRNL_SOF_CNL
+.balign 16
+.global g_mod_sof_cnl_start
+.global g_mod_sof_cnl_end
+g_mod_sof_cnl_start:
+    .incbin "sof-cnl.ri"
+g_mod_sof_cnl_end:
+#endif
+
 .balign 16
 .global g_mod_bt_srv_start
 .global g_mod_bt_srv_end

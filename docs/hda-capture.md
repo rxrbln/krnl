@@ -17,6 +17,23 @@ before `mic` or `line` selects the input. The pin number is the codec node
 ID in decimal. Front and rear labels come from the firmware configuration
 and do not indicate whether a plug is present.
 
+## Intel Cannon Lake-LP internal array
+
+For the HP EliteBook x360 1040 G6 with controller `8086:9dc8`, supply Intel's
+signed SOF IPC3 file when building the x86_64 image. For example, with
+Debian's `firmware-sof-signed` package installed, run
+
+```sh
+make ARCH=x86_64 INTERACTIVE=1 GUI=1 SOF_CNL_FW=/lib/firmware/intel/sof/sof-cnl.ri build/x86_64-efi/krnl.bzImage
+```
+
+Keep the option on subsequent builds. Omitting it removes the firmware
+from the image. The firmware is a separate boot module. The driver checks
+the ACPI NHLT for a four-channel 48 kHz array of type 0x0d and configures
+the DSP directly. It uses the first microphone pair for stereo recording.
+A successful probe selects `mic internal pin=0` by default. Select the
+headset jack with its input number as shown in the control file.
+
 ## Boot settings
 
 Add `hda.pin=24 hda.boost=20 hda.volume=35` to the kernel command line

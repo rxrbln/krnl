@@ -72,7 +72,7 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
             SndDev* d = nullptr;
             size_t added = 0;
             if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                if (pass == 0) d = probe_hda_pci(ring, pinfo);
+                if (is_hda_pci(pinfo)) d = probe_hda_pci(ring, pinfo);
                 else if (pinfo.vendor == abi::kPciVendSgi && pinfo.device == abi::kPciDevSgiRad1) {
                     added = probe_rad1_pci(ring, pinfo, out + found, max_cards - found);
                 } else d = probe_ac97_pci(ring, pinfo);

@@ -252,7 +252,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         c.drv->input, c.drv->boost_db);
                     for (size_t i = 0; i < c.drv->inputs.size() && p + 32 < sizeof(out); ++i) {
                         const auto& src = c.drv->inputs[i];
-                        const char* loc = src.location == 1 ? " rear" : src.location == 2 ? " front" : "";
+                        const char* loc = src.location == 0x10 ? " internal" : src.location == 1 ? " rear" : src.location == 2 ? " front" : "";
                         p = usr::fmt_append(out, p, "\n%zu %s%s pin=%u",
                                             i, src.mic ? "mic" : "line", loc, static_cast<unsigned>(src.pin));
                     }

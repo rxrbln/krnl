@@ -71,6 +71,12 @@ struct MidiDev {
 };
 
 constexpr size_t kMaxSndCards = 8;
+// Cannon Lake-LP can expose its HDA controller as multimedia audio when
+// the DSP is enabled. Only match that device in the AC'97 subclass.
+inline bool is_hda_pci(const abi::PciDevInfo& p) {
+    return p.cls == abi::kPciClassMultimedia &&
+           (p.sub == abi::kPciSubHda || (p.sub == 0x01u && p.vendor == abi::kPciVendIntel && p.device == 0x9dc8u));
+}
 
 size_t   probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards);
 SndDev*  probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
