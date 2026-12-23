@@ -217,6 +217,25 @@ void send_auth(WifiSta* s, uint16_t alg, uint16_t seq, const uint8_t* challenge,
     if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, 24u + plen, true)) ++s->tx_mgmt;
 }
 
+// Single spatial stream, 20 MHz, long guard interval. Require WMM and
+// bidirectional support for MCS 0–7 before switching to QoS data.
+Phy peer_phy(const uint8_t* ies, size_t len, bool five) {
+    bool ht = false, vht = false, wmm = false;
+    while (len >= 2) {
+        unsigned n = ies[1];
+        if (n + 2 > len) return Phy::Legacy;
+        const auto* body = ies + 2;
+        if (ies[0] == 45 && n == 26) ht = body[3] == 0xff;
+        if (ies[0] == 191 && n == 12) vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
+        if (ies[0] == 221 && n >= 7 && body[0] == 0 && body[1] == 0x50 &&
+            body[2] == 0xf2 && body[3] == 2 && body[4] <= 1 && body[5] == 1) wmm = true;
+        ies += n + 2;
+        len -= n + 2;
+    }
+    if (len || !ht || !wmm) return Phy::Legacy;
+    return five && vht ? Phy::Vht : Phy::Ht;
+}
+
 void send_assoc_req(WifiSta* s) {
     uint8_t f[256];
     build_mgmt_hdr(s, f, kFcTypeMgmt | kFcAssocReq, s->bssid, s->bssid);
@@ -249,6 +268,21 @@ void send_assoc_req(WifiSta* s) {
         __builtin_memcpy(f + pos, s->sec_ie, s->sec_ie_len);
         pos += s->sec_ie_len;
     }
+    if (s->phy != Phy::Legacy) {
+        // Static SM power save, one receive stream, 8 KiB A-MPDU limit.
+        uint8_t ht[28] = {45, 26, 0, 0, 0x1c, 0xff};
+        ht[17] = 1; // TX MCS set defined, equal to RX
+        __builtin_memcpy(f + pos, ht, sizeof(ht));
+        pos += sizeof(ht);
+        if (s->phy == Phy::Vht) {
+            constexpr uint8_t vht[] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0};
+            __builtin_memcpy(f + pos, vht, sizeof(vht));
+            pos += sizeof(vht);
+        }
+        constexpr uint8_t wmm[] = {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0};
+        __builtin_memcpy(f + pos, wmm, sizeof(wmm));
+        pos += sizeof(wmm);
+    }
     if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, pos, true)) ++s->tx_mgmt;
 }
 
@@ -261,20 +295,26 @@ void send_deauth(WifiSta* s, uint16_t reason) {
 }
 
 bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
-                     const uint8_t* plain, size_t plain_len, bool encrypt) {
-    if (!s->radio.tx_80211 || plain_len > 1600u) return false;
-    uint8_t frame[24 + 20 + 1600];
-    const uint16_t fc = static_cast<uint16_t>(kFcTypeData | kFcData | kFcToDs | (encrypt ? kFcProtected : 0u));
+                     const uint8_t* plain, size_t plain_len, bool encrypt, bool amsdu = false) {
+    if (!s->radio.tx_80211 || plain_len > kAmsduMax) return false;
+    const bool qos = s->phy != Phy::Legacy && s->state == WifiState::kConnected;
+    const unsigned header = qos ? 26 : 24;
+    uint8_t frame[26 + 20 + kAmsduMax];
+    if (qos) {
+        frame[24] = amsdu ? 0x80 : 0;
+        frame[25] = 0;
+    }
+    const uint16_t fc = static_cast<uint16_t>(kFcTypeData | (qos ? kFcQosData : kFcData) | kFcToDs | (encrypt ? kFcProtected : 0u));
     wr_le16(frame + 0, fc);
     wr_le16(frame + 2, 0);
     __builtin_memcpy(frame + 4, s->bssid, 6); // A1 = BSSID
     __builtin_memcpy(frame + 10, sa, 6);      // A2 = SA
     __builtin_memcpy(frame + 16, da, 6);      // A3 = DA
-    wr_le16(frame + 22, static_cast<uint16_t>((s->tx_seq++ & 0x0FFFu) << 4));
+    wr_le16(frame + 22, static_cast<uint16_t>(((qos ? s->qos_seq : s->tx_seq++) & 0x0FFFu) << 4));
 
     size_t body_len = 0;
     if (!encrypt) {
-        __builtin_memcpy(frame + 24, plain, plain_len);
+        __builtin_memcpy(frame + header, plain, plain_len);
         body_len = plain_len;
     } else if (s->active_sec == WifiSec::kWep) {
         uint8_t iv[3] = {
@@ -283,13 +323,13 @@ bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
             static_cast<uint8_t>(s->wep_iv >> 16),
         };
         ++s->wep_iv;
-        body_len = wep_encrypt(s->wep_key, s->wep_key_len, 0, iv, plain, plain_len, frame + 24);
+        body_len = wep_encrypt(s->wep_key, s->wep_key_len, 0, iv, plain, plain_len, frame + header);
     } else if (s->pairwise_cipher == WifiCipher::kCcmp && s->ptk_valid) {
-        body_len = ccmp_encrypt_frame(s->ptk + 32, 0, s->tx_pn++, frame, 24, plain, plain_len, frame + 24);
+        body_len = ccmp_encrypt_frame(s->ptk + 32, 0, s->tx_pn++, frame, header, plain, plain_len, frame + header);
     } else if (s->pairwise_cipher == WifiCipher::kTkip && s->ptk_valid) {
         // PTK[32..47] = TK, PTK[56..63] = STA->AP TX Michael MIC key
         body_len = tkip_encrypt_frame(s->ptk + 32, s->ptk + 56, 0, s->tx_pn++,
-                                      sa, da, sa, 0, plain, plain_len, frame + 24);
+                                      sa, da, sa, 0, plain, plain_len, frame + header);
     } else {
         ++s->tx_crypto_err;
         return false;
@@ -299,7 +339,9 @@ bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
         return false;
     }
     ++s->tx_frames;
-    return s->radio.tx_80211(s->radio.ctx, frame, 24u + body_len, false);
+    const bool sent = s->radio.tx_80211(s->radio.ctx, frame, header + body_len, false);
+    if (sent && qos) ++s->qos_seq;
+    return sent;
 }
 
 void compute_eapol_mic(uint16_t key_ver, const uint8_t kck[16], const uint8_t* eapol, size_t len, uint8_t mic_out[16]) {
@@ -566,6 +608,8 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
         s->last_error = "channel";
         return;
     }
+    s->phy = s->radio.set_phy && (s->active_sec == WifiSec::kOpen ||
+        (s->active_sec == WifiSec::kWpa2 && s->pairwise_cipher == WifiCipher::kCcmp)) ? b.phy : Phy::Legacy;
     if (s->radio.set_ofdm_rates) s->radio.set_ofdm_rates(s->radio.ctx, b.ofdm_rates);
     if (s->radio.set_bssid) s->radio.set_bssid(s->radio.ctx, s->bssid);
     if (s->radio.set_filter) s->radio.set_filter(s->radio.ctx, false);
@@ -682,6 +726,7 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
         __builtin_memcpy(e.info.ssid, ssid, ssid_len);
     }
     const uint16_t freq = ds_ch ? channel_to_freq(ds_ch, freq_to_band(s->cur_freq_mhz)) : s->cur_freq_mhz;
+    if (s->radio.set_phy) e.phy = peer_phy(f + 36, len - 36, freq >= 5000);
     e.ofdm_rates = ofdm_rates;
     e.info.freq_mhz = freq ? freq : s->cur_freq_mhz;
     e.info.channel = ds_ch ? ds_ch : freq_to_channel(e.info.freq_mhz);
@@ -766,6 +811,11 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             s->state = WifiState::kError;
             return;
         }
+        if (s->radio.set_phy) {
+            const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz >= 5000);
+            if (reply < s->phy) s->phy = reply;
+            s->radio.set_phy(s->radio.ctx, s->phy);
+        }
         s->assoc_id = rd_le16(f + 28) & 0x3FFFu;
         if (s->active_sec == WifiSec::kOpen || s->active_sec == WifiSec::kWep) {
             s->state = WifiState::kConnected;
@@ -789,6 +839,32 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
     }
 }
 
+// Stage the entire aggregate before publishing any slots. Reject nested
+// control traffic, foreign destinations and an LLC header posing as a DA.
+void receive_amsdu(WifiSta* s, const uint8_t* p, size_t left) {
+    if (!left || left > kAmsduMax) return;
+    uint8_t tail = s->eth_rx_tail;
+    while (left) {
+        if (left < 22 || __builtin_memcmp(p, kLlcSnapHdr, 6) == 0 ||
+            __builtin_memcmp(p, s->radio.mac, 6) || (p[6] & 1)) return;
+        const unsigned n = rd_be16(p + 12);
+        if (n < 8 || n > left - 14 || rd_be16(p + 20) == kEtherTypeEapol) return;
+        const uint8_t next = (tail + 1) & (kEthRxSlots - 1);
+        if (next == s->eth_rx_head) return;
+        const size_t len = WifiSta::llc_to_eth(p, p + 6, p + 14, n, s->eth_rx_buf[tail], kEthMaxFrame, nullptr);
+        if (!len) return;
+        s->eth_rx_len[tail] = len;
+        tail = next;
+        if (left == n + 14) break;
+        const unsigned span = (n + 17) & ~3u;
+        if (span >= left) return;
+        left -= span;
+        p += span;
+    }
+    s->eth_rx_tail = tail;
+    ++s->rx_amsdu;
+}
+
 void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
     if (s->state != WifiState::kConnected && s->state != WifiState::kHandshake) return;
     if (len < 24) return;
@@ -809,7 +885,7 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
 
     const uint8_t* body = f + hdr_len;
     size_t body_len = len - hdr_len;
-    uint8_t plain_buf[1600];
+    uint8_t plain_buf[kAmsduMax + 16];
     const uint8_t* plain = body;
     size_t plain_len = body_len;
 
@@ -862,6 +938,12 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
         plain = plain_buf;
     }
 
+    if (subtype == kFcQosData && (f[24] & 0x80)) {
+        if (s->phy == Phy::Legacy || s->state != WifiState::kConnected || is_group ||
+            (fc & kFcMoreFrag) || (f[22] & 15) || (s->active_sec != WifiSec::kOpen && !(fc & kFcProtected))) return;
+        receive_amsdu(s, plain, plain_len);
+        return;
+    }
     // Check LLC/SNAP header
     if (plain_len < 8u || __builtin_memcmp(plain, kLlcSnapHdr, 6) != 0) return;
     const uint16_t ethertype = rd_be16(plain + 6);
@@ -928,6 +1010,8 @@ static void prepare_connect(WifiSta* s) {
         s->state == WifiState::kAssoc || s->state == WifiState::kAuth) {
         send_deauth(s, 3);
     }
+    s->aggregate_len = s->subframes = 0;
+    s->phy = Phy::Legacy;
     s->state = WifiState::kIdle;
     s->last_error = nullptr;
     s->ptk_valid = false;
@@ -1001,6 +1085,7 @@ int32_t WifiSta::connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* p
 }
 
 int32_t WifiSta::disconnect() {
+    aggregate_len = subframes = 0;
     if (state == WifiState::kConnected || state == WifiState::kHandshake ||
         state == WifiState::kAssoc || state == WifiState::kAuth) {
         send_deauth(this, 3);
@@ -1145,8 +1230,40 @@ size_t WifiSta::llc_to_eth(const uint8_t da[6], const uint8_t sa[6], const uint8
     return eth_len;
 }
 
+bool WifiSta::flush_tx() {
+    if (!subframes) return true;
+    const bool multi = subframes > 1;
+    const size_t len = aggregate_len;
+    aggregate_len = subframes = 0;
+    if (state != WifiState::kConnected || phy == Phy::Legacy) return false;
+    // A single MSDU uses the normal QoS header. Aggregates use the BSSID
+    // in address 3 and carry each Ethernet DA/SA in a subframe header.
+    const bool ok = send_data_80211(this, multi ? bssid : aggregate, radio.mac,
+        aggregate + (multi ? 0 : 14), multi ? len : len - 14, active_sec != WifiSec::kOpen, multi);
+    if (multi && ok) ++tx_amsdu;
+    return ok;
+}
+
 bool WifiSta::tx_eth(const uint8_t* eth_frame, size_t len) {
     if (state != WifiState::kConnected || !eth_frame || len < 14u || len > 1518u) return false;
+    if (phy != Phy::Legacy && !(eth_frame[0] & 1) && !__builtin_memcmp(eth_frame + 6, radio.mac, 6) &&
+        rd_be16(eth_frame + 12) != kEtherTypeEapol) {
+        size_t start = (aggregate_len + 3) & ~size_t{3};
+        if (start + len + 8 > kAmsduMax || subframes == 8) {
+            if (!flush_tx()) return false;
+            start = 0;
+        }
+        __builtin_memset(aggregate + aggregate_len, 0, start - aggregate_len);
+        uint8_t* dst = aggregate + start;
+        __builtin_memcpy(dst, eth_frame, 12);
+        const size_t n = eth_to_80211_plain(eth_frame, len, dst + 14, kAmsduMax - start - 14);
+        if (!n) return false;
+        wr_be16(dst + 12, n);
+        aggregate_len = start + 14 + n;
+        ++subframes;
+        return true;
+    }
+    if (!flush_tx()) return false;
     uint8_t llc[1536];
     const size_t llc_len = eth_to_80211_plain(eth_frame, len, llc, sizeof(llc));
     if (!llc_len) return false;
@@ -1199,7 +1316,7 @@ void WifiSta::get_status(WifiStatus* out) const {
     out->rssi_dbm = rssi_dbm;
     out->sec = active_sec;
     out->cipher = pairwise_cipher;
-    out->tx_rate_mbps = (state == WifiState::kConnected) ? 54u : 0u;
+    out->tx_rate_mbps = (state == WifiState::kConnected) ? (radio.tx_rate ? radio.tx_rate(radio.ctx) : 54u) : 0u;
     out->radio_on = radio_on;
     out->auto_reconnect = auto_reconnect;
     out->tx_frames = tx_frames;
@@ -1209,7 +1326,27 @@ void WifiSta::get_status(WifiStatus* out) const {
     out->tx_crypto_err = tx_crypto_err;
     out->rx_crypto_err = rx_crypto_err;
     out->hw_diag[0] = '\0';
-    if (radio.diag) radio.diag(radio.ctx, out->hw_diag, sizeof(out->hw_diag));
+    if (radio.set_phy && state == WifiState::kConnected) {
+        char* p = out->hw_diag;
+        const auto* end = p + sizeof(out->hw_diag) - 1;
+        auto append = [&](const char* str) { while (*str && p < end) *p++ = *str++; };
+        auto number = [&](uint32_t n) {
+            char digits[10];
+            unsigned size = 0;
+            do { digits[size++] = '0' + n % 10; n /= 10; } while (n);
+            while (size && p < end) *p++ = digits[--size];
+        };
+        append(phy == Phy::Vht ? "VHT20" : phy == Phy::Ht ? "HT20" : "legacy");
+        append(" tx_amsdu="); number(tx_amsdu);
+        append(" rx_amsdu="); number(rx_amsdu);
+        if (radio.diag) {
+            char detail[sizeof(out->hw_diag)]{};
+            radio.diag(radio.ctx, detail, sizeof(detail));
+            append(" ");
+            append(detail);
+        }
+        *p = 0;
+    } else if (radio.diag) radio.diag(radio.ctx, out->hw_diag, sizeof(out->hw_diag));
 }
 
 const char* wifi_state_str(WifiState s) {
@@ -1410,6 +1547,10 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
     w->base.wifi = &kWifiOps;
     w->base.rx_ring_size = kEthRxSlots;
     w->base.tx_frame = wnic_tx_frame;
+    if (radio.set_phy) w->base.tx_kick = [](NicDev* n) {
+        auto& sta = reinterpret_cast<WifiNic*>(n)->sta;
+        (void)sta.flush_tx();
+    };
     w->base.rx_has_pending = wnic_rx_has_pending;
     w->base.rx_pop = wnic_rx_pop;
     w->base.rx_repost = wnic_rx_repost;

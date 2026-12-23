@@ -64,6 +64,8 @@ constexpr uint32_t kWifiCapFullmac  = 1u << 4; // firmware-managed MLME (reserve
 // Minimal, orthogonal hardware driver interface.
 // Drivers only implement radio primitives (freq, BSSID/filter, raw 802.11 TX/RX);
 // all 802.11 MLME, scanning, security negotiation, and software crypto live in WifiSta.
+enum class Phy : uint8_t { Legacy, Ht, Vht };
+
 struct WifiRadio {
     const char*     name = nullptr;
     uint8_t         mac[6]{};
@@ -87,18 +89,22 @@ struct WifiRadio {
     void (*diag)(void* ctx, char* buf, size_t max_len) = nullptr; // optional one-line hardware diag
     void (*stop)(void* ctx) = nullptr;
     void (*destroy)(void* ctx) = nullptr;
+    uint16_t (*tx_rate)(void* ctx) = nullptr;
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
+    void (*set_phy)(void* ctx, Phy mode) = nullptr;
     bool prefer_5ghz = false;
     bool passive_scan = false; // only join recently observed, on-channel beacons
 };
 
 constexpr size_t kMaxBss      = 32;
+constexpr size_t kAmsduMax = 3839;
 constexpr size_t kEthRxSlots  = 16;
 constexpr size_t kEthMaxFrame = 1536;
 
 // Internal BSS entry with full cipher/RSN metadata for automatic security negotiation.
 struct BssEntry {
     WifiBss    info{};
+    Phy phy = Phy::Legacy;
     uint8_t    ofdm_rates = 0; // bits in order of increasing legacy OFDM rate
     WifiCipher group_cipher = WifiCipher::kNone;
     WifiCipher rsn_pairwise = WifiCipher::kNone;
@@ -149,6 +155,12 @@ struct WifiSta {
     WifiCipher group_cipher = WifiCipher::kNone;
     bool       use_wpa2 = false;
     bool       wep_shared_key = false;
+    Phy phy = Phy::Legacy;
+    uint8_t aggregate[kAmsduMax]{};
+    size_t aggregate_len = 0;
+    unsigned subframes = 0;
+    uint32_t tx_amsdu = 0, rx_amsdu = 0;
+    uint16_t qos_seq = 0;
     uint16_t   tx_seq = 0;
     uint32_t   state_deadline_ms = 0;
     uint8_t    retries = 0;
@@ -206,6 +218,7 @@ struct WifiSta {
     // Feeds a single received 802.11 frame directly (useful for radio poll & host tests).
     void rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm, uint32_t now_ms);
     // Sends an 802.3 Ethernet frame (encapsulates to 802.11 + encrypts).
+    bool flush_tx();
     bool tx_eth(const uint8_t* eth_frame, size_t len);
 
     bool rx_eth_has_pending() const { return eth_rx_head != eth_rx_tail; }

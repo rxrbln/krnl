@@ -662,6 +662,71 @@ void test_passive_dual_band() {
     }
 }
 
+void test_ht_amsdu() {
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+    const uint8_t ap[6] = {2, 0, 0, 0, 0, 2};
+    for (Phy mode : {Phy::Legacy, Phy::Ht, Phy::Vht}) {
+        MockRadio mr;
+        WifiSta sta;
+        uint32_t rng = 123;
+        init_sta(sta, mr, rng, mac);
+        sta.radio.set_phy = [](void*, Phy) {};
+        const bool five = mode == Phy::Vht;
+        CHECK(sta.set_freq_mhz(five ? 5745 : 2427) == 0);
+        auto beacon = make_beacon(ap, "test", five ? 149 : 4, false, false);
+        auto reply = make_assoc_resp(ap, mac, 0, 3);
+        uint8_t ht[28] = {45, 26, 0, 0, 0, 0xff};
+        uint8_t vht[14] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff};
+        for (auto* frame : {&beacon, &reply}) {
+            frame->insert(frame->end(), ht, ht + sizeof(ht));
+            frame->insert(frame->end(), vht, vht + sizeof(vht));
+            if (mode != Phy::Legacy) frame->insert(frame->end(), {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0});
+        }
+        sta.rx_80211_frame(beacon.data(), beacon.size(), -40, 1);
+        CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("test"), 4, 2) == 0);
+        auto auth = make_auth_resp(ap, mac, kAuthOpen, 2, 0);
+        sta.rx_80211_frame(auth.data(), auth.size(), -40, 3);
+        const auto& req = mr.tx_log.back().data;
+        bool sent_ht = false, sent_vht = false;
+        for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
+            sent_ht |= req[i] == 45 && req[i + 1] == 26;
+            sent_vht |= req[i] == 191 && req[i + 1] == 12;
+        }
+        CHECK(sent_ht == (mode != Phy::Legacy) && sent_vht == five);
+        sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
+        CHECK(sta.state == WifiState::kConnected && sta.phy == mode);
+        if (mode == Phy::Legacy) continue;
+
+        mr.tx_log.clear();
+        std::vector<uint8_t> eth(1515, 0);
+        std::memcpy(eth.data(), ap, 6);
+        std::memcpy(eth.data() + 6, mac, 6);
+        eth[12] = 8;
+        CHECK(sta.tx_eth(eth.data(), eth.size()));
+        eth[14] = 42;
+        CHECK(sta.tx_eth(eth.data(), eth.size()));
+        CHECK(mr.tx_log.empty() && sta.flush_tx() && mr.tx_log.size() == 1);
+        const auto& tx = mr.tx_log.back().data;
+        CHECK(tx.size() == 26 + 1524 + 1523 && tx[24] == 0x80 && tx[26 + 1523] == 0);
+        std::vector<uint8_t> body(tx.begin() + 26, tx.end());
+        for (unsigned offset : {0u, 1524u}) {
+            std::memcpy(body.data() + offset, mac, 6);
+            std::memcpy(body.data() + offset + 6, ap, 6);
+        }
+        auto rx = make_ap_data_plain(ap, mac, ap, body.data(), body.size(), true);
+        rx[24] = 0x80;
+        sta.rx_80211_frame(rx.data(), rx.size() - 1, -40, 5);
+        CHECK(!sta.rx_eth_has_pending()); // malformed last subframe cannot publish the first
+        sta.rx_80211_frame(rx.data(), rx.size(), -40, 6);
+        const volatile uint8_t* frame;
+        uint32_t len, token;
+        CHECK(sta.rx_eth_pop(&frame, &len, &token) && len == eth.size() && frame[14] == 0);
+        CHECK(sta.rx_eth_pop(&frame, &len, &token) && len == eth.size() && frame[14] == 42);
+        CHECK(sta.rx_amsdu == 1 && sta.tx_amsdu == 1);
+        CHECK(sta.tx_eth(eth.data(), eth.size()) && sta.flush_tx() && mr.tx_log.back().data[24] == 0);
+    }
+}
+
 void test_5ghz_ap() {
     const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
     const uint8_t bssid[6]   = {0xDE, 0xAD, 0xBE, 0xEF, 0x51, 0x80};
@@ -763,6 +828,7 @@ int main() {
     test_no_random();
     test_5ghz_ap();
     test_disassoc_during_auth();
+    test_ht_amsdu();
     test_passive_dual_band();
     std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
