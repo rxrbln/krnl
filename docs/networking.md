@@ -320,19 +320,25 @@ frames.
 
 ## Broadcom BCM5709 copper Ethernet
 
-Place the following files from linux-firmware in `/lib/firmware/bnx2/` on
-the root filesystem before probing a port.
+The bnx2 driver discovers all BCM5709 copper ports at boot. It loads code
+into volatile memory on the NIC each time the controller resets. This does
+not flash the adapter. The firmware files come from linux-firmware (also
+available in Debian's firmware-bnx2 package).
+
+For a self-contained boot image, pass `BNX2_FIRMWARE_DIR=/path/to/bnx2` to
+make. Use a directory containing all three uncompressed files below. The
+build checks their SHA-256 digests and embeds them in net-srv so the ports
+can start before the root filesystem mounts. No download is performed.
 
 - `bnx2-mips-09-6.2.1b.fw`
-- `bnx2-rv2p-09-6.0.17.fw` (use `bnx2-rv2p-09ax-6.0.17.fw` for A0 and A1)
+- `bnx2-rv2p-09-6.0.17.fw`
+- `bnx2-rv2p-09ax-6.0.17.fw` (A0 and A1 revisions)
 
-After the root filesystem is mounted, use `lspci` to find the PCI address
-of each port. For example, to attach the port at 03:00.0, run
+By default net-srv reads the MIPS file and the matching RV2P file from
+`/lib/firmware/bnx2/`. If the MIPS file is unavailable at boot, net-srv
+checks every 500 ms for up to 30 seconds while serving other interfaces.
+Use embedded firmware when the network is needed to mount the root.
 
-```sh
-echo scan 03:00.0 > /dev/net/ctl
-ifconfig
-```
-
-Repeat the scan with each desired PCI address. Use `dmesg | grep bnx2`
-to check firmware loading and initialization.
+Check `ifconfig` and `dmesg | grep bnx2` after boot. If you install firmware
+later, run `echo scan > /dev/net/ctl` to retry discovery or use a PCI
+address from `lspci` to retry one port, e.g. `echo scan 03:00.0 > /dev/net/ctl`.

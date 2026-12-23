@@ -317,11 +317,29 @@ bool allocate(Device& d, abi::IoRing& ring) {
     return true;
 }
 
+#include "bnx2_firmware.h"
+
+#ifndef KRNL_BNX2_EMBEDDED
+constexpr char kMipsPath[] = "/lib/firmware/bnx2/bnx2-mips-09-6.2.1b.fw";
+
 bool firmware(abi::IoRing& ring, const char* path, bool mips, usr::Vec<char>& data) {
     return usr::read_all(ring, path, data) &&
            valid_image(reinterpret_cast<const uint8_t*>(data.data()), data.size() - 1, mips);
 }
+#endif
 } // namespace
+
+bool bnx2_firmware_ready(abi::IoRing& ring) {
+#ifdef KRNL_BNX2_EMBEDDED
+    (void)ring;
+    return true;
+#else
+    const int32_t fd = usr::p9_open(ring, kMipsPath, abi::kOpenRead);
+    if (fd < 0) return false;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 108));
+    return true;
+#endif
+}
 
 NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     if (p.vendor != abi::kPciVendBroadcom || p.device != abi::kPciDevBcm5709 || abi::is_big_endian()) return nullptr;
@@ -341,13 +359,24 @@ NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
         log.s(" invalid chip or MCP shared memory");
         return nullptr;
     }
+#ifdef KRNL_BNX2_EMBEDDED
+    const bool early = early_revision(d.chip);
+    const uint8_t* mips_data = mips;
+    const uint8_t* rv_data = early ? rv_ax : rv;
+    if (!valid_image(mips_data, sizeof(mips), true) ||
+        !valid_image(rv_data, early ? sizeof(rv_ax) : sizeof(rv), false)) return nullptr;
+    log.s(" embedded firmware");
+#else
     usr::Vec<char> mips, rv;
-    if (!firmware(ring, "/lib/firmware/bnx2/bnx2-mips-09-6.2.1b.fw", true, mips) ||
+    if (!firmware(ring, kMipsPath, true, mips) ||
         !firmware(ring, early_revision(d.chip) ? "/lib/firmware/bnx2/bnx2-rv2p-09ax-6.0.17.fw" :
                   "/lib/firmware/bnx2/bnx2-rv2p-09-6.0.17.fw", false, rv)) {
         log.s(" firmware missing or invalid");
         return nullptr;
     }
+    const auto* mips_data = reinterpret_cast<const uint8_t*>(mips.data());
+    const auto* rv_data = reinterpret_cast<const uint8_t*>(rv.data());
+#endif
     abi::wr_be16(d.base.mac, static_cast<uint16_t>(d.port.mac_hi));
     abi::wr_be32(d.base.mac + 2, d.port.mac_lo);
     if (!allocate(d, ring)) {
@@ -363,7 +392,7 @@ NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
         log.s(" context setup failed");
         return nullptr;
     }
-    d.load(reinterpret_cast<const uint8_t*>(mips.data()), reinterpret_cast<const uint8_t*>(rv.data()));
+    d.load(mips_data, rv_data);
     d.configure();
     usr::pci_dma_on(ring, p);
     uint16_t command = 0;

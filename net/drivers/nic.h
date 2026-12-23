@@ -250,6 +250,7 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_ioc3_eth_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool bnx2_firmware_ready(abi::IoRing& ring);
 NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -261,7 +262,9 @@ NicDev* probe_orinoco_pcmcia(abi::IoRing& ring, const abi::PciDevInfo& bridge);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB adapters come last, or first if the kernel
 // command line has "net=usb" or "net=<USB driver>"; the USB service is waited for if there is no other NIC.
-void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot);
+// Returns true if BCM5709 ports are waiting for the root filesystem.
+bool probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot);
+bool retry_bnx2(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics);
 // Appends USB adapters that were plugged in since the last call; cheap if there was no change.
 void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics);
 

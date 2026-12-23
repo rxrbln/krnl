@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pci_client.h"
+#include "common/klog.h"
 #include "net.h"
 
 namespace net {
@@ -10,6 +11,9 @@ namespace net {
 Vec<Iface*> g_ifaces;
 
 namespace {
+
+uint32_t bnx2_retry_at, bnx2_deadline;
+bool bnx2_pending;
 
 constexpr uint16_t kTypeIp4 = 0x0800, kTypeArp = 0x0806, kTypeIp6 = 0x86DD;
 constexpr uint32_t kLinkPoll = 500, kRetry = 1000, kFresh = 60000, kIdle = 600000;
@@ -272,15 +276,34 @@ bool ifaces_init() {
            iface_add_addr(lo, one, 128, Origin::kKernel, kForever);
 }
 
-void scan_nics(const char* pci_slot) {
+static void discover(const char* pci_slot, bool retry) {
     Vec<NicDev*> nics;
     for (const Iface* i : g_ifaces) if (i->nic && !nics.push(i->nic)) return;
     const size_t known = nics.size();
-    probe_nics(g_ring, g_pid, nics, pci_slot);
+    const bool pending = retry ? retry_bnx2(g_ring, g_pid, nics) : probe_nics(g_ring, g_pid, nics, pci_slot);
+    if (!pci_slot) {
+        bnx2_pending = pending;
+        if (pending) {
+            if (!retry) bnx2_deadline = g_now + 30000;
+            bnx2_retry_at = g_now + 500;
+            wake_at(bnx2_retry_at);
+        }
+    }
     for (size_t i = known; i < nics.size(); ++i) new_iface(nics[i]);
 }
 
+void scan_nics(const char* pci_slot) {
+    discover(pci_slot, false);
+}
+
 void check_hotplug() {
+    if (bnx2_pending) {
+        if (due(bnx2_deadline)) {
+            bnx2_pending = false;
+            usr::KlogLine(g_ring).s("bnx2: missing /lib/firmware/bnx2 firmware, install and rescan");
+        } else if (due(bnx2_retry_at)) discover(nullptr, true);
+        else wake_at(bnx2_retry_at);
+    }
     for (size_t i = g_ifaces.size(); i-- > 0;) {
         NicDev* nic = g_ifaces[i]->nic;
         if (nic && nic->removed && nic->removed(nic)) (void)iface_remove(g_ifaces[i]);

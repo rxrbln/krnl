@@ -1366,7 +1366,15 @@ $(USER_DIR)/net_wifi.o: net/wifi/wifi.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_bnx2.o: net/drivers/bnx2/boot.h net/drivers/bnx2/regs.h net/drivers/bnx2/queue.h user/common/read_all.h
+# Keep the default build firmware-free. Regenerate when switching directories,
+# replacing a blob or turning embedding off in an incremental build.
+$(USER_DIR)/bnx2_firmware.h: net/drivers/bnx2/embed.py FORCE
+	@mkdir -p $(dir $@)
+	@python3 $< "$(BNX2_FIRMWARE_DIR)" > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+$(USER_DIR)/net_bnx2.o: private USER_CXXFLAGS += -I$(USER_DIR)
+$(USER_DIR)/net_bnx2.o: $(USER_DIR)/bnx2_firmware.h net/drivers/bnx2/boot.h net/drivers/bnx2/regs.h net/drivers/bnx2/queue.h user/common/read_all.h
 $(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
 

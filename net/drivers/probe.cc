@@ -239,6 +239,26 @@ struct Scan {
     }
 };
 
+bool is_bnx2(const usr::PciRow& r) {
+    return r.vendor == abi::kPciVendBroadcom && r.device == abi::kPciDevBcm5709;
+}
+
+// Only defer while waiting for files. Never reset a failed device repeatedly.
+bool bnx2_ports(Scan& scan, const char* list, bool ready = false) {
+    bool pending = false;
+    usr::for_each_pci_row(list, [&](const usr::PciRow& r) {
+        if (!is_bnx2(r) || scan.known(NicBus::kPci, r.bdf)) return true;
+        if (!ready && !bnx2_firmware_ready(scan.ring)) {
+            pending = true;
+            return false;
+        }
+        ready = true;
+        scan.pci(r);
+        return true;
+    });
+    return pending;
+}
+
 UsbChoice g_usb;
 uint32_t g_usb_seen = 0, g_usb_generation = 0; // last device looked at, device list it was in
 
@@ -272,7 +292,14 @@ void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics) {
     usb_nics(scan, 0u);
 }
 
-void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot) {
+bool retry_bnx2(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
+    Scan scan{ring, pid, nics};
+    usr::Vec<char> list;
+    if (!bnx2_firmware_ready(ring)) return true;
+    return !usr::read_all(ring, "/dev/pci", list) || bnx2_ports(scan, list.data(), true);
+}
+
+bool probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot) {
     constexpr uint32_t kServiceMs = 10000;
     usr::init_heap(&ring);
     Scan scan{ring, pid, nics};
@@ -285,7 +312,7 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const 
             if (!scan.known(NicBus::kPci, r.bdf)) scan.pci(r);
             return false;
         });
-        return;
+        return false;
     }
     g_usb = usb_choice(ring);
     g_usb_seen = g_usb_generation = 0; // also those given up meanwhile
@@ -293,14 +320,17 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const 
     scan.platform();
     scan.onchip();
     if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) {
-        if (r.vendor != abi::kPciVendBroadcom || r.device != abi::kPciDevBcm5709) scan.pci(r);
+        if (!is_bnx2(r) && !scan.known(NicBus::kPci, r.bdf)) scan.pci(r);
         return true;
     });
+    // Keep existing PCI interface numbering stable even with bundled firmware.
+    const bool deferred = have_list && bnx2_ports(scan, list.data());
     scan.isolated();
     if (nics.empty()) {
         if (NicDev* n = probe_ne2k_isa(ring)) scan.add(n, NicBus::kPlatform, 1u);
     }
-    usb_nics(scan, nics.empty() ? kServiceMs : 0u);
+    usb_nics(scan, nics.empty() && !deferred ? kServiceMs : 0u);
+    return deferred;
 }
 
 } // namespace net
