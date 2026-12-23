@@ -1,6 +1,7 @@
 // Host test with synthetic registers, DMA and a volatile controller cache.
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/blk_drv.h"
+#include "protocol.h"
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -15,38 +16,49 @@ namespace {
 constexpr uint64_t first = 0xfffffffeULL;
 constexpr uint32_t sector = 512, pa = 0x1234000;
 uint32_t mmio[64];
-uint8_t dma[8192], cache[8192], disk[8192];
+constexpr unsigned stride = ciss::kData + ciss::kPayload;
+uint8_t buffers[ciss::kDepth][stride], cache[ciss::kBatch], disk[ciss::kBatch];
+unsigned pending;
+bool duplicate;
+unsigned fail_slot = ciss::kDepth;
 bool fail, timeout, wrong_tag;
 unsigned submissions;
 
 void complete() {
-    assert(mmio[0x40 / 4] == pa);
+    // The last request register write identifies the highest posted
+    // slot. Return completion tags in reverse order.
+    if (!pending) pending = (mmio[0x40 / 4] - pa) / stride + 1;
+    assert(pending <= ciss::kDepth);
+    const unsigned index = --pending;
+    const bool error = fail || index == fail_slot;
+    auto* dma = buffers[index];
     ++submissions;
     auto* data = dma + 4096;
     const auto* cdb = dma + 24;
     const uint32_t bytes = abi::rd_le32(dma + 60);
     const uint64_t lun = abi::rd_le64(dma + 12);
-    assert(abi::rd_le64(dma + 52) == pa + 4096);
+    assert(abi::rd_le64(dma + 52) == pa + index * stride + 4096);
     if (cdb[0] == 0x27) {
         assert(!lun && cdb[6] == 0xc2 && bytes == 4 && !abi::rd_le32(data));
         assert(dma[21] == 0x60);
-        if (!fail) std::memcpy(disk, cache, sizeof(cache));
+        if (!error) std::memcpy(disk, cache, sizeof(cache));
     } else {
         assert(lun == 0x40000001);
         const bool wide = cdb[0] == 0x8a || cdb[0] == 0x88;
         const uint64_t lba = wide ? abi::rd_be64(cdb + 2) : abi::rd_be32(cdb + 2);
         const uint32_t n = wide ? abi::rd_be32(cdb + 10) : abi::rd_be16(cdb + 7);
-        assert(lba >= first && lba < first + 16 && n && n <= first + 16 - lba && bytes == n * sector);
+        assert(lba >= first && lba < first + 128 && n && n <= first + 128 - lba && bytes == n * sector);
         auto* at = cache + (lba - first) * sector;
         if (cdb[0] == 0x2a || cdb[0] == 0x8a) {
             assert(dma[21] == 0x60);
-            if (!fail) std::memcpy(at, data, bytes);
+            if (!error) std::memcpy(at, data, bytes);
         } else {
             assert((cdb[0] == 0x28 || cdb[0] == 0x88) && dma[21] == 0xa0);
             std::memcpy(data, at, bytes);
         }
     }
-    mmio[0x44 / 4] = abi::rd_le32(dma + 4) + (wrong_tag ? 32 : 0) + (fail ? 2 : 0);
+    if (duplicate && !index) return;
+    mmio[0x44 / 4] = abi::rd_le32(dma + 4) + (wrong_tag ? 32 : 0) + (error ? 2 : 0);
 }
 } // namespace
 
@@ -66,7 +78,9 @@ int main() {
     using namespace blk;
     static abi::IoRing ring{};
     Controller ctl;
-    ctl.dma = {reinterpret_cast<uintptr_t>(dma), pa, sizeof(dma)};
+    ctl.depth = ciss::kDepth;
+    for (unsigned i = 0; i < ctl.depth; ++i)
+        ctl.queue[i].dma = {reinterpret_cast<uintptr_t>(buffers[i]), pa + i * stride, stride};
     ctl.base = reinterpret_cast<uintptr_t>(mmio);
     Volume v{};
     v.ctl = &ctl;
@@ -106,6 +120,37 @@ int main() {
     assert(!disk[10 * sector]);
     assert(read_volume(&d, ring, first + 1, output, sizeof(output)));
     assert(!std::memcmp(input, output, sizeof(input)));
+    d.sectors = first + 128;
+    char batch[ciss::kBatch], result[ciss::kBatch];
+    for (unsigned i = 0; i < sizeof(batch); ++i) batch[i] = static_cast<char>(i + i / 4096);
+    const auto start = submissions;
+    ctl.tag = 0xffffffc0u;
+    assert(d.write_sector(&d, ring, first, batch, sizeof(batch)));
+    assert(submissions == start + 4 && !pending && ctl.peak_write == 4);
+    assert(d.sync(&d, ring) && !std::memcmp(batch, disk, sizeof(batch)));
+    assert(read_volume(&d, ring, first, result, sizeof(result)));
+    assert(ctl.peak_read == 4 && !std::memcmp(batch, result, sizeof(batch)));
+    std::memset(result, 0, sizeof(result));
+    assert(read_volume(&d, ring, first, result, ciss::kPayload + 1));
+    assert(!std::memcmp(batch, result, ciss::kPayload + 1) && !result[ciss::kPayload + 1]);
+    fail_slot = 2; // Other completions must still be consumed.
+    result[0] = 42;
+    assert(!read_volume(&d, ring, first, result, sizeof(result)));
+    assert(!pending && !ctl.stopped && result[0] == 42);
+    assert(!d.write_sector(&d, ring, first, batch, sizeof(batch)));
+    assert(!pending && !ctl.stopped);
+    fail_slot = ciss::kDepth;
+    assert(d.sync(&d, ring));
+    ctl.depth = 1;
+    ctl.payload = 4096;
+    assert(!d.write_sector(&d, ring, first, batch, 8192));
+    assert(read_volume(&d, ring, first, result, 4096));
+    ctl.depth = ciss::kDepth;
+    ctl.payload = ciss::kPayload;
+    duplicate = true;
+    assert(!read_volume(&d, ring, first, result, sizeof(result)) && ctl.stopped);
+    duplicate = false;
+    ctl.stopped = false;
     wrong_tag = true;
     assert(!d.sync(&d, ring) && ctl.stopped);
     const auto before = submissions;

@@ -1,7 +1,14 @@
 # HP Smart Array G6 (103c:323a)
 
-The driver uses the CISS simple transport with a single polled request per
-controller. It reports up to 64 logical volumes with 512-byte or 4096-byte
+The driver uses the CISS simple transport with polled completions.
+Each block request can post up to four independent 16 KiB DMA commands
+before waiting. The commands cover adjacent, non-overlapping sectors.
+The driver matches replies by tag and drains the batch before returning,
+including on short transfers and command errors. Flush commands run alone.
+Queue depth is limited by the controller and available DMA32 memory.
+If a 16 KiB payload cannot be allocated, the driver tries 4 KiB payloads.
+
+It reports up to 64 logical volumes with 512-byte or 4096-byte
 sectors. All volumes are read-only by default. There is no discard,
 passthrough, array management or physical disk interface. A timeout or
 mismatched completion stops controller I/O and reserves the DMA pages
@@ -28,7 +35,7 @@ valuable data. Confirm the selected mode in the kernel log. The global
 
 The driver requires a successful controller-wide BMIC cache flush before
 enabling writes. It sends aligned WRITE(10) or WRITE(16) requests of up
-to 4096 bytes. The block server handles partial-sector updates and calls
+to 16 KiB. The block server handles partial-sector updates and calls
 the controller flush operation on sync. Short transfers and controller
 errors fail the request. A successful write alone does not imply durability.
 
@@ -44,6 +51,7 @@ g++ -std=c++20 -O2 -Wall -Werror -DKRNL_HOST_TEST -ffunction-sections -fdata-sec
 ```
 
 The second test exercises the driver callbacks with simulated DMA, completion
-registers and a volatile disk cache. Physical write validation is pending.
+registers and a volatile disk cache. It returns replies in reverse order,
+including across tag wrap, and tests duplicate replies and partial failures.
 On disposable hardware, verify checksums after sync and a fresh boot in
 read-only mode, including sectors adjacent to the test range.

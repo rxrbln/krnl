@@ -33,7 +33,7 @@ int main() {
     assert(prepare(cmd, pa, tag, Op::Read, lun, 0, 1, 4096) == 4096);
     assert(!prepare(cmd, pa, tag, Op::Read, 0, 0, 1, 512));
     assert(!prepare(cmd, pa, tag, Op::Read, lun, UINT64_MAX, 2, 512));
-    assert(!prepare(cmd, pa, tag, Op::Read, lun, 0, 9, 512));
+    assert(!prepare(cmd, pa, tag, Op::Read, lun, 0, 33, 512));
     assert(!prepare(cmd, pa, tag, Op::Read, lun, 0, 0, 512));
     assert(!prepare(cmd, pa, tag, static_cast<Op>(0x2a), lun, 1, 1, 512));
     assert(!prepare(cmd, pa, tag, static_cast<Op>(0x8a), lun, 1, 1, 512));
@@ -57,7 +57,9 @@ int main() {
     assert(!write_count(100, 4096, 0, 512));
     assert(!write_count(100, 512, 0, 513));
     assert(!write_count(100, 512, 0, 0));
-    assert(!write_count(100, 512, 0, 8192));
+    assert(write_count(128, 512, 0, kBatch) == 128);
+    assert(!write_count(129, 512, 0, kBatch + 512));
+    assert(prepare(cmd, pa, tag, Op::Write, lun, 1, 32, 512) == kPayload);
 
     assert(prepare(cmd, pa, tag, Op::Write, lun, 7, 8, 512) == 4096);
     check(0x2a, 10, 4096, lun, 0x60);
@@ -70,13 +72,13 @@ int main() {
     assert(prepare(cmd, pa, tag, Op::Flush, 0) == 4);
     check(0x27, 12, 4, 0, 0x60);
     assert(cmd[30] == 0xc2 && abi::rd_be16(cmd + 31) == 4);
-    uint8_t bounce[kData]{};
-    char payload[kData]{};
-    for (unsigned i = 0; i < kData; ++i) payload[i] = static_cast<char>(i + 1);
-    assert(!stage_data(bounce, Op::Write, kData, nullptr));
+    uint8_t bounce[kPayload]{};
+    char payload[kPayload]{};
+    for (unsigned i = 0; i < kPayload; ++i) payload[i] = static_cast<char>(i + 1);
+    assert(!stage_data(bounce, Op::Write, kPayload, nullptr));
     assert(!stage_data(bounce, Op::Flush, 4, payload));
-    assert(stage_data(bounce, Op::Write, kData, payload));
-    assert(!__builtin_memcmp(bounce, payload, kData));
+    assert(stage_data(bounce, Op::Write, kPayload, payload));
+    assert(!__builtin_memcmp(bounce, payload, kPayload));
     assert(stage_data(bounce, Op::Flush, 4, nullptr));
     assert(abi::rd_le32(bounce) == 0);
 

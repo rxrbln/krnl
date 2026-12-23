@@ -7,6 +7,7 @@
 namespace blk::ciss {
 
 constexpr uint32_t kData = 4096, kError = 128, kErrorBytes = 48, kMaxLuns = 64;
+constexpr uint32_t kPayload = 16384, kDepth = 4, kBatch = kPayload * kDepth;
 constexpr uint32_t kReportBytes = 8 + 8 * kMaxLuns;
 enum class Op { Report, Capacity10, Capacity16, Read, Write, Flush };
 
@@ -14,7 +15,7 @@ inline bool logical(uint64_t lun) {
     return (lun >> 30) == 1; // logical addressing, no physical target or nested LUN
 }
 
-// One 32-bit DMA allocation: command and error record, then a page for data.
+// One 32-bit DMA allocation: command and error record, then a private data buffer.
 // There is intentionally no caller-supplied opcode, CDB, direction or DMA target.
 inline uint32_t prepare(uint8_t* cmd, uint32_t pa, uint32_t tag, Op op, uint64_t lun,
                         uint64_t lba = 0, uint32_t count = 0, uint32_t block = 0) {
@@ -52,7 +53,7 @@ inline uint32_t prepare(uint8_t* cmd, uint32_t pa, uint32_t tag, Op op, uint64_t
         break;
     case Op::Read:
     case Op::Write:
-        if ((block != 512 && block != 4096) || !count || count > kData / block ||
+        if ((block != 512 && block != 4096) || !count || count > kPayload / block ||
             lba > UINT64_MAX - (count - 1)) return 0;
         bytes = count * block;
         if (lba + count - 1 <= UINT32_MAX) {
@@ -105,13 +106,13 @@ inline bool write_selected(const char* line, const char* bdf, uint64_t lun) {
 // The block server handles byte-granular writes with read/modify/write.
 // Never round a partial write up or accept a request crossing the volume.
 inline uint32_t write_count(uint64_t sectors, uint32_t block, uint64_t lba, size_t len) {
-    if ((block != 512 && block != 4096) || !len || len > kData || len % block || lba >= sectors) return 0;
+    if ((block != 512 && block != 4096) || !len || len > kBatch || len % block || lba >= sectors) return 0;
     const uint32_t count = static_cast<uint32_t>(len / block);
     return count <= sectors - lba ? count : 0;
 }
 
 inline bool stage_data(uint8_t* data, Op op, uint32_t bytes, const char* input) {
-    if (!bytes || bytes > kData || (op == Op::Write) != (input != nullptr)) return false;
+    if (!bytes || bytes > kPayload || (op == Op::Write) != (input != nullptr)) return false;
     if (input) __builtin_memcpy(data, input, bytes);
     else __builtin_memset(data, 0, bytes);
     return true;

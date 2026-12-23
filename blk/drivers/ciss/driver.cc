@@ -18,22 +18,38 @@ volatile uint32_t& reg(uintptr_t base, unsigned offset) {
     return *reinterpret_cast<volatile uint32_t*>(base + offset);
 }
 
-// blk-srv dispatches synchronously. All logical volumes share one command slot.
+// blk-srv serializes requests across volumes. Within a request, each
+// non-overlapping slice has a private command, error record and DMA buffer.
+struct Slot {
+    DmaMem dma;
+    uint32_t tag = 0, bytes = 0;
+
+    uint8_t* command() const { return reinterpret_cast<uint8_t*>(dma.va); }
+    uint8_t* data() const { return command() + kData; }
+    bool allocate(abi::IoRing& ring, uint32_t payload) {
+        const uint32_t bytes_needed = kData + payload;
+        if (dma.alloc(ring, bytes_needed, kDma32) && dma.pa <= kDma32 - bytes_needed && !(dma.pa & 31)) return true;
+        dma.free(ring);
+        return false;
+    }
+};
+
 struct Controller {
     uintptr_t base = 0;
-    DmaMem dma;
-    uint32_t tag = 0;
+    Slot queue[kDepth];
+    uint32_t tag = 0, depth = 1, payload = kPayload;
+    uint32_t peak_read = 0, peak_write = 0;
     unsigned refs = 1;
     bool stopped = false;
 
     void put(abi::IoRing& ring) {
         if (--refs) return;
         // A timed-out command may still DMA. Never recycle its pages.
-        if (!stopped) dma.free(ring);
+        if (!stopped) for (auto& slot : queue) slot.dma.free(ring);
         usr::destroy(this);
     }
 
-    uint8_t* data() { return reinterpret_cast<uint8_t*>(dma.va + kData); }
+    uint8_t* data() { return queue[0].data(); }
 
     bool start(abi::IoRing& ring, const abi::PciDevInfo& p) {
         base = abi::pci_bar_va(p, 0);
@@ -55,7 +71,8 @@ struct Controller {
         const uintptr_t cfg = va + off;
         log.s(" signature=").x(reg(cfg, 0)).s(" support=").x(reg(cfg, 8)).s(" doorbell=").x(reg(base, kDoorbell));
         if (reg(cfg, 0) != 0x53534943 || !(reg(cfg, 8) & kSimple)) return false;
-        if (!dma.alloc(ring, 2 * kData, kDma32) || dma.pa > kDma32 - 2 * kData || (dma.pa & 31)) {
+        if (!queue[0].allocate(ring, payload)) payload = 4096;
+        if (!queue[0].dma.bytes && !queue[0].allocate(ring, payload)) {
             log.s(" DMA32 allocation failed");
             return false;
         }
@@ -83,29 +100,63 @@ struct Controller {
             log.s(" pending reply=").x(reply);
             return false;
         }
+        while (depth < slots && depth < kDepth && queue[depth].allocate(ring, payload)) ++depth;
+        log.s(" depth=").u(depth).s(" payload=").u(payload);
         return true;
     }
 
     uint32_t run(abi::IoRing& ring, Op op, uint64_t lun, uint64_t lba = 0, uint32_t count = 0, uint32_t block = 0,
                  const char* input = nullptr) {
         if (stopped) return 0;
-        auto* cmd = reinterpret_cast<uint8_t*>(dma.va);
-        tag += 32;
-        const uint32_t bytes = prepare(cmd, static_cast<uint32_t>(dma.pa), tag, op, lun, lba, count, block);
-        if (!stage_data(data(), op, bytes, input)) return 0;
+        // Prepare the entire batch before posting any write. Management and
+        // cache flush commands always run alone after the prior batch drains.
+        const bool io = op == Op::Read || op == Op::Write;
+        if (io && ((block != 512 && block != 4096) || !count || count > depth * payload / block ||
+                   lba > UINT64_MAX - (count - 1))) return 0;
+        uint32_t n = 0, total = 0;
+        do {
+            Slot& slot = queue[n++];
+            const uint32_t chunk = io && count > payload / block ? payload / block : count;
+            tag += 32;
+            slot.tag = tag;
+            slot.bytes = prepare(slot.command(), static_cast<uint32_t>(slot.dma.pa), tag, op, lun, lba, chunk, block);
+            if (!stage_data(slot.data(), op, slot.bytes, input ? input + total : nullptr)) return 0;
+            total += slot.bytes;
+            count -= chunk;
+            lba += chunk;
+        } while (count);
+
         blk_mb();
-        reg(base, kRequest) = static_cast<uint32_t>(dma.pa);
-        uint32_t reply = kEmpty;
-        if (!wait_done(ring, nullptr, kIoTimeoutMs, [&] { reply = reg(base, kReply); return reply != kEmpty; }) ||
-            (reply & ~3u) != tag) {
-            stopped = true;
-            usr::KlogLine(ring).s("ciss: stopped, unexpected completion or timeout, reply=").x(reply);
-            return 0;
+        for (uint32_t i = 0; i < n; ++i) reg(base, kRequest) = static_cast<uint32_t>(queue[i].dma.pa);
+
+        uint32_t pending = (1u << n) - 1, completed = 0;
+        while (pending) {
+            uint32_t reply = kEmpty;
+            wait_done(ring, nullptr, kIoTimeoutMs, [&] { reply = reg(base, kReply); return reply != kEmpty; });
+            uint32_t i = 0;
+            while (i < n && queue[i].tag != (reply & ~3u)) ++i;
+            if (reply == kEmpty || i == n || !(pending & (1u << i))) {
+                stopped = true;
+                usr::KlogLine(ring).s("ciss: stopped, unexpected completion or timeout, reply=").x(reply);
+                return 0;
+            }
+            pending &= ~(1u << i);
+            blk_mb();
+            const auto& slot = queue[i];
+            const auto* cmd = slot.command();
+            const uint32_t got = transferred(cmd + kError, reply, op, slot.bytes);
+            // Even on a command error drain siblings before reusing any slot.
+            if (!got) usr::KlogLine(ring).s("ciss: failed opcode=").x(cmd[24]).s(" status=").x(abi::rd_le16(cmd + kError + 2));
+            completed += got;
         }
-        blk_mb();
-        const uint32_t got = transferred(cmd + kError, reply, op, bytes);
-        if (!got) usr::KlogLine(ring).s("ciss: failed opcode=").x(cmd[24]).s(" status=").x(abi::rd_le16(cmd + kError + 2));
-        return got;
+        if (io && completed == total) {
+            uint32_t& peak = op == Op::Read ? peak_read : peak_write;
+            if (n > peak) {
+                peak = n;
+                usr::KlogLine(ring).s(op == Op::Read ? "ciss: read" : "ciss: write").s(" commands=").u(n).s(" bytes=").u(total);
+            }
+        }
+        return completed;
     }
 };
 
@@ -123,11 +174,19 @@ void release(BlkDev* dev, abi::IoRing& ring) {
 
 bool read_volume(BlkDev* dev, abi::IoRing& ring, uint64_t lba, char* out, size_t len) {
     auto& v = *reinterpret_cast<Volume*>(dev);
-    if (!out || !len || len > kData || lba >= dev->sectors) return false;
+    if (!out || !len || len > v.ctl->depth * v.ctl->payload || lba >= dev->sectors) return false;
     const uint32_t block = dev->sector_size;
     const uint32_t count = static_cast<uint32_t>((len + block - 1) / block);
     if (count > dev->sectors - lba || v.ctl->run(ring, Op::Read, v.lun, lba, count, block) != count * block) return false;
-    __builtin_memcpy(out, v.ctl->data(), len);
+    // Copy only after every slice succeeded, in LBA order even for
+    // out-of-order completions. The final read may end mid-sector.
+    for (uint32_t i = 0; len; ++i) {
+        const auto& slot = v.ctl->queue[i];
+        const size_t bytes = len < slot.bytes ? len : slot.bytes;
+        __builtin_memcpy(out, slot.data(), bytes);
+        out += bytes;
+        len -= bytes;
+    }
     return true;
 }
 
@@ -172,7 +231,7 @@ Volume* volume(abi::IoRing& ring, Controller& ctl, uint64_t lun) {
     v->dev.name = "ciss";
     v->dev.sector_size = block;
     v->dev.sectors = last + 1;
-    v->dev.max_copy_bytes = kData;
+    v->dev.max_copy_bytes = ctl.depth * ctl.payload;
     v->dev.read_sector = read_volume;
     v->dev.release = release;
     return v;
