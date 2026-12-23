@@ -87,6 +87,9 @@ struct WifiRadio {
     void (*diag)(void* ctx, char* buf, size_t max_len) = nullptr; // optional one-line hardware diag
     void (*stop)(void* ctx) = nullptr;
     void (*destroy)(void* ctx) = nullptr;
+    void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
+    bool prefer_5ghz = false;
+    bool passive_scan = false; // only join recently observed, on-channel beacons
 };
 
 constexpr size_t kMaxBss      = 32;
@@ -96,6 +99,7 @@ constexpr size_t kEthMaxFrame = 1536;
 // Internal BSS entry with full cipher/RSN metadata for automatic security negotiation.
 struct BssEntry {
     WifiBss    info{};
+    uint8_t    ofdm_rates = 0; // bits in order of increasing legacy OFDM rate
     WifiCipher group_cipher = WifiCipher::kNone;
     WifiCipher rsn_pairwise = WifiCipher::kNone;
     WifiCipher rsn_group    = WifiCipher::kNone;

@@ -561,7 +561,12 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
         }
     }
 
-    if (s->radio.set_freq) s->radio.set_freq(s->radio.ctx, s->cur_freq_mhz);
+    if (s->radio.set_freq && !s->radio.set_freq(s->radio.ctx, s->cur_freq_mhz)) {
+        s->state = WifiState::kError;
+        s->last_error = "channel";
+        return;
+    }
+    if (s->radio.set_ofdm_rates) s->radio.set_ofdm_rates(s->radio.ctx, b.ofdm_rates);
     if (s->radio.set_bssid) s->radio.set_bssid(s->radio.ctx, s->bssid);
     if (s->radio.set_filter) s->radio.set_filter(s->radio.ctx, false);
 
@@ -574,13 +579,28 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
 // The AP gives up soon when message 1 of the handshake is not answered.
 bool can_handshake(WifiSta* s) { return s->target_auth != TargetAuth::kWpa || fill_random(s, s->snonce, 32); }
 
-const BssEntry* find_best_bss(const WifiSta* s, const uint8_t* ssid, size_t ssid_len) {
+const BssEntry* find_best_bss(const WifiSta* s, const uint8_t* ssid, size_t ssid_len, uint32_t now_ms) {
     const BssEntry* best = nullptr;
+    auto score = [&](const WifiBss& b) {
+        // Prefer a strong 5 GHz AP when both bands have similar signal.
+        const bool prefer = s->radio.prefer_5ghz && b.signal_dbm >= -67 && freq_to_band(b.freq_mhz) == WifiBand::k5Ghz;
+        // At close range either band has ample signal. Avoid letting a
+        // few dB of additional 2.4 GHz power hide the VHT-capable band.
+        return b.signal_dbm + (prefer ? (b.signal_dbm >= -50 ? 15 : 6) : 0);
+    };
     for (size_t i = 0; i < s->bss_count; ++i) {
         const BssEntry& b = s->bss[i];
         if (b.info.ssid_len != ssid_len) continue;
         if (__builtin_memcmp(b.info.ssid, ssid, ssid_len) != 0) continue;
-        if (!best || b.info.signal_dbm > best->info.signal_dbm) best = &b;
+        if (s->radio.passive_scan && now_ms - b.last_seen_ms > 30000) continue;
+        if (s->radio.set_ofdm_rates && !b.ofdm_rates) continue;
+        if (s->radio.prefer_5ghz) {
+            // A band preference must not select a different security mode.
+            const auto auth = (b.has_wpa || b.has_rsn) ? TargetAuth::kWpa :
+                              b.info.secure ? TargetAuth::kWep : TargetAuth::kOpen;
+            if (auth != s->target_auth) continue;
+        }
+        if (!best || score(b.info) > score(best->info)) best = &b;
     }
     return best;
 }
@@ -597,7 +617,7 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
 
     uint8_t ssid[32]{};
     uint8_t ssid_len = 0;
-    uint8_t ds_ch = 0;
+    uint8_t ds_ch = 0, ofdm_rates = 0;
     bool has_rsn = false, has_wpa = false;
     WifiCipher rsn_pw = WifiCipher::kNone, rsn_grp = WifiCipher::kNone;
     WifiCipher wpa_pw = WifiCipher::kNone, wpa_grp = WifiCipher::kNone;
@@ -611,6 +631,11 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
         if (id == kIeSsid && ilen <= 32) {
             ssid_len = ilen;
             if (ilen) __builtin_memcpy(ssid, body, ilen);
+        } else if (id == kIeSuppRates || id == kIeExtSuppRates) {
+            constexpr uint8_t rates[] = {12, 18, 24, 36, 48, 72, 96, 108}; // half-Mbps units
+            for (unsigned i = 0; i < ilen; ++i)
+                for (unsigned j = 0; j < sizeof(rates); ++j)
+                    if ((body[i] & 0x7f) == rates[j]) ofdm_rates |= 1u << j;
         } else if (id == kIeDsParamSet && ilen == 1) {
             ds_ch = body[0];
         } else if (id == kIeRsn && ilen >= 6) {
@@ -622,6 +647,10 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
         }
         pos += 2u + ilen;
     }
+
+    // Do not use an adjacent channel's weak copy of a beacon to authorize
+    // a passive join or overwrite the AP's on-channel signal measurement.
+    if (s->radio.passive_scan && ds_ch && ds_ch != freq_to_channel(s->cur_freq_mhz)) return;
 
     // Find existing entry by BSSID or allocate/replace weakest
     size_t idx = s->bss_count;
@@ -653,6 +682,7 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
         __builtin_memcpy(e.info.ssid, ssid, ssid_len);
     }
     const uint16_t freq = ds_ch ? channel_to_freq(ds_ch, freq_to_band(s->cur_freq_mhz)) : s->cur_freq_mhz;
+    e.ofdm_rates = ofdm_rates;
     e.info.freq_mhz = freq ? freq : s->cur_freq_mhz;
     e.info.channel = ds_ch ? ds_ch : freq_to_channel(e.info.freq_mhz);
     e.info.signal_dbm = rssi_dbm;
@@ -693,7 +723,7 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
     const uint16_t fc = rd_le16(f);
     const uint16_t subtype = fc & kFcSubtypeMask;
     if (subtype == kFcBeacon || subtype == kFcProbeResp) {
-        handle_beacon_or_probe(s, f, len, rssi_dbm, now_ms);
+        if (!s->radio.passive_scan || subtype == kFcBeacon) handle_beacon_or_probe(s, f, len, rssi_dbm, now_ms);
         return;
     }
     // Remaining management frames must be addressed to us from our target BSSID
@@ -888,7 +918,7 @@ int32_t WifiSta::start_scan(uint32_t now_ms) {
     if (radio.set_bssid) radio.set_bssid(radio.ctx, kZeroMac);
     if (radio.set_filter) radio.set_filter(radio.ctx, true);
     if (radio.set_freq) radio.set_freq(radio.ctx, cur_freq_mhz);
-    send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
+    if (!radio.passive_scan) send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
     scan_next_ms = now_ms + kScanDwellMs;
     return 0;
 }
@@ -916,7 +946,7 @@ int32_t WifiSta::connect_open(const uint8_t* ssid, size_t ssid_len, uint32_t now
     __builtin_memcpy(target_ssid, ssid, ssid_len);
     have_pmk = false;
     wep_key_len = 0;
-    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len)) {
+    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len, now_ms)) {
         pending_connect = false;
         begin_connect_to_bss(this, *b, now_ms);
     } else {
@@ -936,7 +966,7 @@ int32_t WifiSta::connect_wep(const uint8_t* ssid, size_t ssid_len, const uint8_t
     __builtin_memcpy(wep_key, key, key_len);
     wep_key_len = key_len;
     have_pmk = false;
-    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len)) {
+    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len, now_ms)) {
         pending_connect = false;
         begin_connect_to_bss(this, *b, now_ms);
     } else {
@@ -960,7 +990,7 @@ int32_t WifiSta::connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* p
     __builtin_memcpy(target_ssid, ssid, ssid_len);
     have_pmk = true;
     wep_key_len = 0;
-    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len); b && can_handshake(this)) {
+    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len, now_ms); b && can_handshake(this)) {
         pending_connect = false;
         begin_connect_to_bss(this, *b, now_ms);
     } else {
@@ -1009,7 +1039,7 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
             const uint16_t next_freq = radio.freqs[scan_idx];
             if (radio.set_freq && !radio.set_freq(radio.ctx, next_freq)) continue;
             cur_freq_mhz = next_freq;
-            send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
+            if (!radio.passive_scan) send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
             scan_next_ms = now_ms + kScanDwellMs;
             return kScanDwellMs;
         }
@@ -1022,7 +1052,7 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
         if (radio.set_filter) radio.set_filter(radio.ctx, false);
         if (pending_connect) {
             pending_connect = false;
-            if (const BssEntry* b = find_best_bss(this, target_ssid, target_ssid_len)) {
+            if (const BssEntry* b = find_best_bss(this, target_ssid, target_ssid_len, now_ms)) {
                 begin_connect_to_bss(this, *b, now_ms);
                 return kAuthTimeoutMs;
             }

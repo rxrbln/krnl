@@ -137,6 +137,7 @@ struct MockRadio {
     uint16_t cur_freq = 2412;
     uint8_t  bssid[6]{};
     bool     promisc_mgmt = false;
+    uint8_t  rates = 0;
     std::vector<Frame> tx_log;
 
     static bool set_freq(void* ctx, uint16_t f) { static_cast<MockRadio*>(ctx)->cur_freq = f; return true; }
@@ -629,6 +630,38 @@ void test_no_random() {
 
 // --- 6. 5 GHz (802.11a/n HT20) Scan + OFDM Rates + Assoc ---
 
+void test_passive_dual_band() {
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+    const uint8_t low[6] = {2, 0, 0, 0, 0, 2};
+    const uint8_t high[6] = {2, 0, 0, 0, 0, 3};
+    for (int signal : {-34, -49, -75}) {
+        MockRadio mr;
+        WifiSta sta;
+        uint32_t rng = 123;
+        init_sta(sta, mr, rng, mac);
+        sta.radio.passive_scan = sta.radio.prefer_5ghz = true;
+        sta.radio.set_ofdm_rates = [](void* ctx, uint8_t mask) { static_cast<MockRadio*>(ctx)->rates = mask; };
+        auto a = make_beacon(low, "dual", 4, false, false);
+        auto b = make_beacon(high, "dual", 149, false, false);
+        a.insert(a.end(), {kIeSuppRates, 2, 0x82, 12});
+        b.insert(b.end(), {kIeSuppRates, 2, 0x8c, 0x98, kIeExtSuppRates, 2, 48, 108});
+        CHECK(sta.set_freq_mhz(2427) == 0);
+        sta.rx_80211_frame(a.data(), a.size(), signal == -34 ? -24 : -46, 100);
+        sta.rx_80211_frame(b.data(), b.size(), signal, 101);
+        CHECK(sta.bss_count == 1);
+        CHECK(sta.set_freq_mhz(5745) == 0);
+        sta.rx_80211_frame(b.data(), b.size(), signal, 102);
+        const auto* ssid = reinterpret_cast<const uint8_t*>("dual");
+        CHECK(sta.connect_open(ssid, 4, 200) == 0);
+        CHECK(mr.cur_freq == (signal >= -49 ? 5745 : 2427));
+        CHECK(mr.rates == (signal >= -49 ? 0x95 : 1));
+        sta.disconnect();
+        mr.tx_log.clear();
+        CHECK(sta.connect_open(ssid, 4, 31000) == 0);
+        CHECK(sta.state == WifiState::kScanning && mr.tx_log.empty());
+    }
+}
+
 void test_5ghz_ap() {
     const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
     const uint8_t bssid[6]   = {0xDE, 0xAD, 0xBE, 0xEF, 0x51, 0x80};
@@ -730,6 +763,7 @@ int main() {
     test_no_random();
     test_5ghz_ap();
     test_disassoc_during_auth();
+    test_passive_dual_band();
     std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
