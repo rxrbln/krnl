@@ -83,6 +83,8 @@ public:
     bool        remove_bond(const BdAddr& addr);
     const Bond* bonds() const { return bonds_; }
     size_t      bond_count() const;
+    unsigned revision() const { return revision_; }
+    void clear_bonds() { for (auto& b : bonds_) b = Bond{}; ++revision_; }
 
     // Initiate BLE Legacy Just-Works SMP pairing (initiator role)
     bool pair_le(uint16_t conn_handle, const BdAddr& local_addr,
@@ -136,6 +138,7 @@ private:
     char     default_pin_[17] = "0000";
     uint8_t  default_pin_len_ = 4;
     Bond     bonds_[kMaxBonds]{};
+    unsigned revision_ = 0;
     LeSession le_{};
     RandomFn  random_ = nullptr;
     void*     random_ctx_ = nullptr;

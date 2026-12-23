@@ -17,6 +17,9 @@ constexpr uint16_t kHciOpInquiryCancel           = 0x0402u;
 constexpr uint16_t kHciOpCreateConnection        = 0x0405u;
 constexpr uint16_t kHciOpDisconnect              = 0x0406u;
 constexpr uint16_t kHciOpAcceptConnectionReq     = 0x0409u;
+constexpr uint16_t kHciOpRejectConnectionReq     = 0x040Au;
+constexpr uint16_t kHciOpIoCapReqNegReply        = 0x0434u;
+constexpr uint16_t kHciOpWriteScanEnable         = 0x0C1Au;
 constexpr uint16_t kHciOpLinkKeyReqReply         = 0x040Bu;
 constexpr uint16_t kHciOpLinkKeyReqNegReply      = 0x040Cu;
 constexpr uint16_t kHciOpPinCodeReqReply         = 0x040Du;
@@ -121,6 +124,8 @@ public:
 
     struct Callbacks {
         void (*on_ready)(void* ctx) = nullptr;
+        void (*on_encrypted)(void* ctx) = nullptr;
+        bool (*allow_incoming)(void* ctx, const BdAddr& peer) = nullptr;
         void (*on_device_found)(void* ctx, const DeviceInfo& dev) = nullptr;
         void (*on_connected)(void* ctx, const Connection& conn) = nullptr;
         void (*on_disconnected)(void* ctx, uint16_t conn_handle, uint8_t reason) = nullptr;

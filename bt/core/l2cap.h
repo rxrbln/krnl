@@ -29,6 +29,7 @@ struct L2capCallbacks {
     void (*on_data)(void* ctx, uint16_t local_cid, const uint8_t* data, size_t len) = nullptr;
     void (*on_close)(void* ctx, uint16_t local_cid) = nullptr;
     void* ctx = nullptr;
+    bool (*accept)(void* ctx, uint16_t handle, uint16_t psm) = nullptr;
 };
 
 using FixedCidFn = void (*)(void* ctx, uint16_t conn_handle,

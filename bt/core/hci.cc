@@ -629,7 +629,16 @@ void Hci::handle_event(const uint8_t* pkt, size_t len, uint32_t now_ms) {
             const BdAddr addr = read_bdaddr(p);
             const uint8_t link_type = p[9];
             if (link_type == 0x01u) { // ACL connection
-                accept_connection_request(addr, 0x01u);
+                if (!cb_.allow_incoming || cb_.allow_incoming(cb_.ctx, addr)) {
+                    // On a bonded HID reconnect, request the central role.
+                    // Xbox waits for the role switch before opening its channels.
+                    accept_connection_request(addr, cb_.allow_incoming ? 0x00u : 0x01u);
+                } else {
+                    uint8_t reject[7]{};
+                    write_bdaddr(reject, addr);
+                    reject[6] = 0x0f; // Unacceptable BD_ADDR
+                    send_cmd(kHciOpRejectConnectionReq, reject, sizeof(reject));
+                }
             }
         }
         break;
@@ -647,6 +656,7 @@ void Hci::handle_event(const uint8_t* pkt, size_t len, uint32_t now_ms) {
             if (Connection* c = find_conn_mut(handle)) {
                 if (status == 0) c->encrypted = (enabled != 0);
             }
+            if (!status && enabled && cb_.on_encrypted) cb_.on_encrypted(cb_.ctx);
             if (sec_.on_encryption_change) {
                 sec_.on_encryption_change(sec_.ctx, status, handle, enabled);
             }

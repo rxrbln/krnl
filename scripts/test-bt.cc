@@ -11,6 +11,7 @@
 #include "bt/core/l2cap.h"
 #include "bt/core/sdp.h"
 #include "bt/core/smp.h"
+#include "bt/core/bond_store.h"
 #include "bt/drivers/btmtk.h"
 #include "bt/profiles/a2dp.h"
 #include "bt/profiles/aptx.h"
@@ -1765,8 +1766,96 @@ void test_btmtk_driver() {
 }
 
 } // namespace
+void test_bond_store() {
+    bt::BdAddr local{{1}}, other{{2}}, peer{{3}}, restored{};
+    bt::SmpManager smp{}, fresh{};
+    bt::SmpManager::Bond b{};
+    b.addr = peer;
+    b.key[15] = 42;
+    CHECK(smp.store_bond(b));
+    b.is_le = true;
+    b.rand[7] = 37;
+    b.ediv = 0xabcd;
+    CHECK(smp.store_bond(b));
+    bt::BondStore file{};
+    auto profile = bt::BondStore::None;
+    auto n = file.encode(smp, local, peer, bt::BondStore::Hid);
+    CHECK(!file.decode(n - 1, fresh, local, restored, profile));
+    CHECK(!file.decode(n, fresh, other, restored, profile));
+    file.bytes[bt::BondStore::header + bt::BondStore::record] = 0;
+    CHECK(!file.decode(n, fresh, local, restored, profile));
+    CHECK(fresh.bond_count() == 0);
+    file.bytes[bt::BondStore::header + bt::BondStore::record] = 1;
+    CHECK(file.decode(n, fresh, local, restored, profile));
+    CHECK(profile == bt::BondStore::Hid && restored == peer);
+    auto* le = fresh.find_bond(peer, true);
+    auto* classic = fresh.find_bond(peer, false);
+    CHECK(le && le->rand[7] == 37 && le->ediv == 0xabcd);
+    CHECK(classic && classic->key[15] == 42);
+    MockHciTransport tr;
+    bt::Hci hci(&tr);
+    init_hci(tr, hci);
+    bt::ClassicReconnect rc{restored, profile};
+    rc.listen(hci, fresh);
+    CHECK(rc.listening && rc.allow(fresh, peer) && !rc.allow(fresh, other));
+    auto* scan = tr.last_cmd(bt::kHciOpWriteScanEnable);
+    CHECK(scan && scan->size() == 4 && scan->back() == 2);
+    struct Context { bt::ClassicReconnect& rc; bt::SmpManager& smp; } ctx{rc, fresh};
+    bt::Hci::Callbacks callbacks{};
+    callbacks.ctx = &ctx;
+    callbacks.allow_incoming = [](void* raw, const bt::BdAddr& addr) {
+        auto* ctx = static_cast<Context*>(raw);
+        return ctx->rc.allow(ctx->smp, addr);
+    };
+    hci.set_callbacks(callbacks);
+    for (auto addr : {other, peer}) {
+        std::vector<uint8_t> evt{bt::kHciEvtConnRequest, 10};
+        evt.insert(evt.end(), addr.b, addr.b + 6);
+        evt.insert(evt.end(), {0, 0, 0, 1});
+        tr.rx_events.push_back(evt);
+        hci.poll(90);
+        CHECK(tr.last_cmd(addr == peer ? bt::kHciOpAcceptConnectionReq : bt::kHciOpRejectConnectionReq));
+        if (addr == peer) {
+            const auto* accept = tr.last_cmd(bt::kHciOpAcceptConnectionReq);
+            CHECK(accept && accept->size() == 10 && accept->back() == 0);
+        }
+    }
+    inject_classic_conn(tr, hci, 0, peer);
+    auto* c = hci.find_connection(0);
+    CHECK(c && rc.connected(hci, fresh, *c));
+    CHECK(tr.last_cmd(bt::kHciOpSetConnEncryption));
+    bt::L2cap channels(&hci);
+    bt::L2capCallbacks listener{};
+    listener.ctx = &hci;
+    listener.accept = [](void* ctx, uint16_t handle, uint16_t) {
+        auto* link = static_cast<bt::Hci*>(ctx)->find_connection(handle);
+        return link && link->encrypted && handle == 0;
+    };
+    CHECK(channels.register_psm(bt::kPsmHidCtrl, listener));
+    const uint8_t request[] = {8,0, 1,0, bt::kL2capConnReq,1, 4,0, 0x11,0, 0x42,0};
+    channels.on_acl_rx(0, request, sizeof(request));
+    CHECK(!channels.find_channel(bt::L2cap::kBaseDynCid));
+    CHECK(!rc.ready(hci, fresh));
+    tr.rx_events.push_back({bt::kHciEvtEncryptionChange, 4, 0, 0, 0, 1});
+    hci.poll(120);
+    CHECK(rc.ready(hci, fresh));
+    channels.on_acl_rx(0, request, sizeof(request));
+    CHECK(channels.find_channel(bt::L2cap::kBaseDynCid));
+    channels.on_acl_rx(0, request, sizeof(request));
+    CHECK(!channels.find_channel(bt::L2cap::kBaseDynCid + 1));
+    CHECK(!rc.ready(hci, fresh));
+    CHECK(fresh.remove_bond(peer));
+    rc.listen(hci, fresh);
+    CHECK(!rc.listening && !rc.allow(fresh, peer));
+    n = file.encode(fresh, local, peer, profile);
+    smp.clear_bonds();
+    CHECK(file.decode(n, smp, local, restored, profile));
+    CHECK(!smp.bond_count() && profile == bt::BondStore::None);
+}
+
 
 int main() {
+    test_bond_store();
     test_hci_init_and_discovery();
     test_l2cap_and_acl_frag();
     test_security_classic_and_ble_smp();

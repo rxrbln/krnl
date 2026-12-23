@@ -315,6 +315,12 @@ void L2cap::handle_conn_req(uint16_t conn_handle, uint8_t id, const uint8_t* p, 
     }
 
     uint8_t rsp[8];
+    if (listener && listener->cb.accept) {
+        if (!listener->cb.accept(listener->cb.ctx, conn_handle, psm)) listener = nullptr;
+        for (const auto& c : channels_)
+            if (c.state != ChannelState::kClosed && c.conn_handle == conn_handle && c.psm == psm)
+                listener = nullptr;
+    }
     if (!listener) {
         put_le16(rsp + 0, 0x0000u); // Dest CID
         put_le16(rsp + 2, scid);    // Source CID

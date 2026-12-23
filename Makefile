@@ -2605,6 +2605,7 @@ BT_HDRS := \
 	bt/core/hci.h \
 	bt/core/l2cap.h \
 	bt/core/smp.h \
+	bt/core/bond_store.h \
 	bt/core/sdp.h \
 	bt/core/gatt.h \
 	bt/profiles/hid.h \

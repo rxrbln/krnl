@@ -174,6 +174,7 @@ bool SmpManager::store_bond(const Bond& b) {
         if (bonds_[i].valid && bonds_[i].addr == b.addr && bonds_[i].is_le == b.is_le) {
             bonds_[i] = b;
             bonds_[i].valid = true;
+            ++revision_;
             return true;
         }
     }
@@ -181,6 +182,7 @@ bool SmpManager::store_bond(const Bond& b) {
         if (!bonds_[i].valid) {
             bonds_[i] = b;
             bonds_[i].valid = true;
+            ++revision_;
             return true;
         }
     }
@@ -195,6 +197,7 @@ bool SmpManager::remove_bond(const BdAddr& addr) {
             removed = true;
         }
     }
+    if (removed) ++revision_;
     return removed;
 }
 
@@ -210,7 +213,7 @@ size_t SmpManager::bond_count() const {
 
 void SmpManager::on_pin_code_request(const BdAddr& addr) {
     if (!hci_) return;
-    if (default_pin_len_ > 0) {
+    if (!find_bond(addr, false) && default_pin_len_ > 0) {
         hci_->send_pin_reply(addr, default_pin_, default_pin_len_);
     } else {
         hci_->send_pin_neg_reply(addr);
@@ -239,6 +242,14 @@ void SmpManager::on_link_key_notification(const BdAddr& addr, const uint8_t key[
 
 void SmpManager::on_io_capability_request(const BdAddr& addr) {
     if (!hci_) return;
+    if (find_bond(addr, false)) {
+        // A reconnect must use the stored key. Require unpair before replacing it.
+        uint8_t deny[7]{};
+        copy_bytes(deny, addr.b, 6);
+        deny[6] = 0x18; // Pairing not allowed
+        hci_->send_cmd(kHciOpIoCapReqNegReply, deny, sizeof(deny));
+        return;
+    }
     // IO_Capability = 0x03 (NoInputNoOutput -> Just Works)
     // OOB_Data_Present = 0x00 (Not present)
     // Authentication_Requirements = 0x04 (MITM Not Required - General Bonding)
@@ -247,7 +258,7 @@ void SmpManager::on_io_capability_request(const BdAddr& addr) {
 
 void SmpManager::on_user_confirmation_request(const BdAddr& addr, uint32_t /*numeric_value*/) {
     if (!hci_) return;
-    hci_->send_user_confirm_reply(addr, true);
+    hci_->send_user_confirm_reply(addr, !find_bond(addr, false));
 }
 
 void SmpManager::on_simple_pairing_complete(uint8_t status, const BdAddr& addr) {
