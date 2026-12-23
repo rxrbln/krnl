@@ -23,6 +23,7 @@ struct EventSink {
     void (*push_kbd)(void* ctx, const abi::InputEvent& ev) = nullptr;
     void (*push_mouse)(void* ctx, const abi::InputEvent& ev) = nullptr;
     void* ctx = nullptr;
+    bool pointer_open = true;
 };
 
 struct KeyboardState {

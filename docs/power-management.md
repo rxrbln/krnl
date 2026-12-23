@@ -235,3 +235,17 @@ over about 0.2 s, in MHz:
 | powersave | 3864 to 3865 | 3854 |
 
 Idle for 20 s it had 73 wakeups per second over all CPUs, which were busy for 0.21 % of the time of one CPU.
+
+## I²C pointer polling
+
+With no application holding `/dev/mouse` open, the HID service reads each
+pointer-only I²C device at most once per 100 ms. Opening the device restores
+normal polling. A device with keyboard, consumer key or system key input
+keeps its normal polling rate even when no pointer reader is present.
+
+On an HP EliteBook 1040 with an i7-7600U, compare three five-second
+`powerstat` samples per interval with the mouse closed, open, open and
+closed on one boot. The median package power was 2.48 W with a reader
+and 1.88 W without one. Median package C2 residency rose from 54.6% to
+86.2%. Package C3 through C10 stayed at zero. These readings cover the
+processor package only.

@@ -233,6 +233,7 @@ bool Input::init(const uint8_t* desc, size_t len) {
         for (const KeyOf& k : kConsumerKeys) keys |= r.min <= usage(kPageConsumer, k.usage) && r.max >= usage(kPageConsumer, k.usage);
         for (const KeyOf& k : kSystemKeys) keys |= r.min <= usage(kPageDesktop, k.usage) && r.max >= usage(kPageDesktop, k.usage);
     }
+    has_keys_ = keys;
     return keys || pointer_;
 }
 

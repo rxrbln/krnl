@@ -134,7 +134,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     hid::HidDev* drv = hid::probe_hid(ring);
     hid::GameportDev* gp = hid::probe_gameport_isa(ring);
     HidState state{};
-    const hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state};
+    hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state, false};
 
     if (drv && drv->ps2_aux && has_syn3098(ring) && hid::probe_synaptics(sink) == 0)
         (void)hid::syn_trial(ring, sink, false, true);
@@ -165,7 +165,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
-    uint32_t kbd_clients = 0;
+    uint32_t kbd_clients = 0, mouse_clients = 0;
     int32_t consctl_fd = -1;
     const auto forward_to_cons = [&]() {
         if (kbd_clients != 0 || state.kbd.count() == 0) return;
@@ -260,6 +260,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             polled.closed(msg);
             readers.close(msg.fid);
             if (ep == ep_kbd && kbd_clients > 0) --kbd_clients;
+            if (ep == ep_mouse && mouse_clients) sink.pointer_open = --mouse_clients != 0;
             if (queue.owner == msg.fid) {
                 queue.owner = 0;
                 queue.head = queue.tail; // Do not deliver leftover input to the terminal.
@@ -276,6 +277,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_code = slot + 1;
                 if (exclusive) queue.owner = static_cast<uint32_t>(reply_code);
                 if (ep == ep_kbd) ++kbd_clients;
+                else { ++mouse_clients; sink.pointer_open = true; }
             } else {
                 reply_code = abi::kErrNoMem;
             }

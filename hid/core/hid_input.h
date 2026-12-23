@@ -21,6 +21,7 @@ public:
 
     bool keyboard() const { return keyboard_; }
     bool pointer() const { return pointer_; }
+    bool pointer_only() const { return pointer_ && !has_keys_; }
     bool touchpad() const { return touchpad_; }
     const ReportMap& map() const { return map_; }
 
@@ -111,7 +112,7 @@ private:
     // Keyboard state
     uint8_t  mod_keys_ = 0;                     // Left Control .. Right GUI
     bool     caps_ = false, num_ = true;
-    bool     keyboard_ = false, pointer_ = false, touchpad_ = false;
+    bool     has_keys_ = false, keyboard_ = false, pointer_ = false, touchpad_ = false;
 };
 
 } // namespace hid

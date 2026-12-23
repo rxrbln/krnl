@@ -66,6 +66,7 @@ struct I2cHidInst {
     Input        input{};
     uint8_t      pkt_buf[128]{};
     uint32_t     read_errs = 0;
+    uint64_t     next_idle_read = 0;
     bool         active = false;
 };
 
@@ -313,11 +314,24 @@ bool attach_i2c_hid(abi::IoRing& ring, uint32_t bus_idx, uint16_t addr, uint16_t
     return true;
 }
 
-void i2c_hid_poll_hw(HidDev* self, abi::IoRing& /*ring*/, const EventSink& sink) {
+void i2c_hid_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     auto* drv = reinterpret_cast<I2cHidDriver*>(self);
     for (size_t i = 0; i < drv->count; ++i) {
         I2cHidInst& inst = drv->devs[i];
         if (!inst.active || !inst.client) continue;
+        // Keep draining pointer reports without doing a synchronous I2C transfer
+        // on every HID wakeup when no application is reading the pointer.
+        if (!sink.pointer_open && inst.input.pointer_only()) {
+            uint64_t sec;
+            uint32_t ns;
+            if (usr::clock_monotonic(ring, &sec, &ns)) {
+                const uint64_t ms = sec * 1000 + ns / 1000000;
+                if (ms < inst.next_idle_read) continue;
+                inst.next_idle_read = ms + 100;
+            }
+        } else {
+            inst.next_idle_read = 0;
+        }
         uint16_t read_len = inst.desc.max_input_length;
         if (read_len > sizeof(inst.pkt_buf)) read_len = static_cast<uint16_t>(sizeof(inst.pkt_buf));
 
