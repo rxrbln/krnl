@@ -1222,6 +1222,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_sunxi_mmc.o \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
+	$(USER_DIR)/blk_ciss.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_floppy.o \
 	$(USER_DIR)/scsi_core.o \
@@ -1276,6 +1277,10 @@ $(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc $(BLK_DRV_H) user/common/kl
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_ciss.o: blk/drivers/ciss/driver.cc blk/drivers/ciss/protocol.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 

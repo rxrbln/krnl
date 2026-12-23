@@ -206,6 +206,7 @@ enum class AhciProbe { First, Active, Empty };
 bool probe_ahci_ports(abi::IoRing& ring, const abi::PciDevInfo& info, usr::Vec<BlkDev*>& out, AhciProbe mode, uint32_t claimed);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+void probe_ciss(abi::IoRing& ring, const abi::PciDevInfo& p, usr::Vec<BlkDev*>& out);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_floppy_isa(abi::IoRing& ring);
 

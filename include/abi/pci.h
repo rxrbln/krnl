@@ -231,6 +231,7 @@ constexpr uint16_t kPciVendRendition = 0x1163u;
 constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
 constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
 constexpr uint16_t kPciVendHp       = 0x103Cu;
+constexpr uint16_t kPciDevHpSmartArrayG6 = 0x323Au;
 constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
 constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller

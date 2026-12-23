@@ -118,6 +118,14 @@ struct Finder {
         usr::for_each_pci_row(p, [&](const usr::PciRow& r) {
             if (full()) return false;
             if (r.len < 27 || in_use(r.bdf)) return true;
+            if (r.vendor == abi::kPciVendHp && r.device == abi::kPciDevHpSmartArrayG6) {
+                if (!by_id) return true;
+                abi::PciDevInfo info{};
+                if (usr::pci_map(ring, r.bdf, &info) == 0 &&
+                    (info.owner_pid == pid || (!info.owner_pid && usr::pci_bind(ring, r.line, "blk-srv", pid) >= 0)))
+                    probe_ciss(ring, info, *out);
+                return true;
+            }
             const PciBlkDriverEntry* exact = nullptr;
             for (const PciBlkDriverEntry& e : kPciBlkDrivers) if (e.vendor == r.vendor && e.device == r.device) exact = &e;
             if (exact) {
