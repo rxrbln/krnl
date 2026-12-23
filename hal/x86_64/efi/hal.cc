@@ -2323,12 +2323,80 @@ bool g_early_fb_cleared = false;
 extern "C" const uint8_t g_mod_font8x8_start[];
 extern "C" const uint8_t g_mod_font8x8_end[];
 
-void early_fb_clear_row(volatile uint8_t* fb, uint32_t y) {
+void early_fb_clear_cells(volatile uint8_t* fb, uint32_t y, uint32_t first_x, uint32_t end_x) {
     const uint32_t bg = 0x00101820u;
     for (uint32_t r = 0; r < 8 && y + r < g_gop_fb_h; ++r) {
         auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(y + r) * g_gop_fb_pitch);
-        for (uint32_t x = 0; x < g_gop_fb_w; ++x) row[x] = bg;
+        for (uint32_t x = first_x; x < end_x; ++x) row[x] = bg;
     }
+}
+
+void early_fb_clear_row(volatile uint8_t* fb, uint32_t y) {
+    early_fb_clear_cells(fb, y, 0, g_gop_fb_w);
+}
+
+void early_fb_clear_screen(volatile uint8_t* fb) {
+    for (uint32_t y = 0; y < g_gop_fb_h; y += 8) early_fb_clear_row(fb, y);
+}
+
+bool early_fb_escape(volatile uint8_t* fb, char c) {
+    enum class State : uint8_t { kText, kEscape, kCsi };
+    static State state = State::kText;
+    static uint32_t params[2]{};
+    static unsigned param = 0;
+    static bool ignore = false;
+    if (c == '\x1b') {
+        state = State::kEscape;
+        return true;
+    }
+    if (state == State::kText) return false;
+    if (state == State::kEscape) {
+        state = c == '[' ? State::kCsi : State::kText;
+        params[0] = params[1] = 0;
+        param = 0;
+        ignore = false;
+        return true;
+    }
+    if (c >= '0' && c <= '9') {
+        if (!ignore && params[param] < 10000u)
+            params[param] = params[param] * 10u + static_cast<uint32_t>(c - '0');
+        return true;
+    }
+    if (c == ';' && param == 0) {
+        param = 1;
+        return true;
+    }
+    if (c >= ' ' && c < '@') {
+        ignore = true;
+        return true;
+    }
+    state = State::kText;
+    if (ignore) return true;
+
+    const uint32_t last_x = (g_gop_fb_w / 8u - 1u) * 8u;
+    const uint32_t last_y = (g_gop_fb_h / 8u - 1u) * 8u;
+    const uint32_t step = (params[0] ? params[0] : 1u) * 8u;
+    auto min = [](uint32_t a, uint32_t b) { return a < b ? a : b; };
+    switch (c) {
+        case 'K':
+            if (params[0] == 0) early_fb_clear_cells(fb, g_early_fb_y, g_early_fb_x, g_gop_fb_w);
+            if (params[0] == 1) early_fb_clear_cells(fb, g_early_fb_y, 0, g_early_fb_x + 8u);
+            if (params[0] == 2) early_fb_clear_row(fb, g_early_fb_y);
+            break;
+        case 'A': g_early_fb_y -= min(g_early_fb_y, step); break;
+        case 'B': g_early_fb_y = min(g_early_fb_y + step, last_y); break;
+        case 'C': g_early_fb_x = min(g_early_fb_x + step, last_x); break;
+        case 'D': g_early_fb_x -= min(g_early_fb_x, step); break;
+        case 'H':
+        case 'f':
+            g_early_fb_y = min(params[0] ? (params[0] - 1u) * 8u : 0u, last_y);
+            g_early_fb_x = min(params[1] ? (params[1] - 1u) * 8u : 0u, last_x);
+            break;
+        case 'J':
+            if (params[0] == 2) early_fb_clear_screen(fb);
+            break;
+    }
+    return true;
 }
 
 void early_fb_putc(char c) {
@@ -2345,13 +2413,11 @@ void early_fb_putc(char c) {
     auto* fb = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va));
     if (!g_early_fb_cleared) {
         g_early_fb_cleared = true;
-        const uint32_t bg = 0x00101820u;
-        for (uint32_t y = 0; y < g_gop_fb_h; ++y) {
-            auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(y) * g_gop_fb_pitch);
-            for (uint32_t x = 0; x < g_gop_fb_w; ++x) row[x] = bg;
-        }
+        early_fb_clear_screen(fb);
     }
+    if (early_fb_escape(fb, c)) return;
     if (c == '\r') { g_early_fb_x = 0; return; }
+    if (c == '\b') { if (g_early_fb_x >= 8) g_early_fb_x -= 8; return; }
     if (c == '\n') {
         g_early_fb_x = 0;
         g_early_fb_y += 8;
@@ -2359,7 +2425,6 @@ void early_fb_putc(char c) {
         early_fb_clear_row(fb, g_early_fb_y);
         return;
     }
-    if (g_early_fb_x == 0 && g_early_fb_y == 0) early_fb_clear_row(fb, 0);
     const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
     const size_t font_len = static_cast<size_t>(g_mod_font8x8_end - g_mod_font8x8_start);
     const size_t n_glyphs = (font_len > 4u) ? ((font_len - 4u) / 8u) : 0u;
