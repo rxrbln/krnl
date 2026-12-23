@@ -1280,7 +1280,7 @@ $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_ciss.o: blk/drivers/ciss/driver.cc blk/drivers/ciss/protocol.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/blk_ciss.o: blk/drivers/ciss/driver.cc blk/drivers/ciss/protocol.h user/common/read_all.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 

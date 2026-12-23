@@ -1,9 +1,10 @@
-// HP Smart Array G6 (103c:323a), polled CISS simple transport, read only.
+// HP Smart Array G6 (103c:323a), polled CISS simple transport, read-only by default.
 // Register reference: Linux drivers/scsi/hpsa.h and hpsa.c (SA5).
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/blk_drv.h"
 #include "protocol.h"
 #include "common/klog.h"
+#include "common/read_all.h"
 
 namespace blk {
 namespace {
@@ -85,13 +86,13 @@ struct Controller {
         return true;
     }
 
-    uint32_t run(abi::IoRing& ring, Op op, uint64_t lun, uint64_t lba = 0, uint32_t count = 0, uint32_t block = 0) {
+    uint32_t run(abi::IoRing& ring, Op op, uint64_t lun, uint64_t lba = 0, uint32_t count = 0, uint32_t block = 0,
+                 const char* input = nullptr) {
         if (stopped) return 0;
         auto* cmd = reinterpret_cast<uint8_t*>(dma.va);
         tag += 32;
         const uint32_t bytes = prepare(cmd, static_cast<uint32_t>(dma.pa), tag, op, lun, lba, count, block);
-        if (!bytes) return 0;
-        __builtin_memset(data(), 0, bytes);
+        if (!stage_data(data(), op, bytes, input)) return 0;
         blk_mb();
         reg(base, kRequest) = static_cast<uint32_t>(dma.pa);
         uint32_t reply = kEmpty;
@@ -128,6 +129,29 @@ bool read_volume(BlkDev* dev, abi::IoRing& ring, uint64_t lba, char* out, size_t
     if (count > dev->sectors - lba || v.ctl->run(ring, Op::Read, v.lun, lba, count, block) != count * block) return false;
     __builtin_memcpy(out, v.ctl->data(), len);
     return true;
+}
+
+bool write_volume(BlkDev* dev, abi::IoRing& ring, uint64_t lba, const char* in, size_t len) {
+    auto& v = *reinterpret_cast<Volume*>(dev);
+    const uint32_t count = write_count(dev->sectors, dev->sector_size, lba, len);
+    return in && count && v.ctl->run(ring, Op::Write, v.lun, lba, count, dev->sector_size, in) == len;
+}
+
+bool sync_volume(BlkDev* dev, abi::IoRing& ring) {
+    return reinterpret_cast<Volume*>(dev)->ctl->run(ring, Op::Flush, 0) == 4;
+}
+
+void configure_access(Volume& v, abi::IoRing& ring, const char* options, const char* address) {
+    usr::KlogLine mode(ring);
+    mode.s("ciss: ").s(address).s(" lun=").x(static_cast<uint32_t>(v.lun));
+    if (ciss::write_selected(options, address, v.lun)) {
+        // Fail closed if the controller cannot complete a cache flush.
+        if (sync_volume(&v.dev, ring)) {
+            v.dev.sync = sync_volume;
+            v.dev.write_sector = write_volume;
+        } else mode.s(" flush probe failed");
+    }
+    mode.s(v.dev.write_sector ? " read-write" : " read-only");
 }
 
 Volume* volume(abi::IoRing& ring, Controller& ctl, uint64_t lun) {
@@ -171,11 +195,19 @@ void probe_ciss(abi::IoRing& ring, const abi::PciDevInfo& p, usr::Vec<BlkDev*>& 
         const uint32_t bytes = ctl->run(ring, ciss::Op::Report, 0);
         const uint32_t n = ciss::parse_luns(ctl->data(), bytes, luns);
         log.s(" logical=").u(n);
+        char address[8];
+        usr::pci_format_bdf(address, bdf);
+        usr::Vec<char> line;
+        const char* options = usr::read_all(ring, "/proc/cmdline", line) ? line.data() : nullptr;
         for (uint32_t i = 0; i < n && !ctl->stopped; ++i) {
             Volume* v = volume(ring, *ctl, luns[i]);
             if (!v) continue;
             v->dev.pci_bdf = bdf;
-            if (!out.push(&v->dev)) release(&v->dev, ring);
+            if (!out.push(&v->dev)) {
+                release(&v->dev, ring);
+                continue;
+            }
+            configure_access(*v, ring, options, address);
         }
         if (ctl->stopped) {
             while (out.size() > first) {
@@ -183,7 +215,7 @@ void probe_ciss(abi::IoRing& ring, const abi::PciDevInfo& p, usr::Vec<BlkDev*>& 
                 out.pop();
             }
         }
-        log.s(" read-only=").u(static_cast<uint32_t>(out.size() - first));
+        log.s(" registered=").u(static_cast<uint32_t>(out.size() - first));
     } else log.s(" simple transport unavailable");
     ctl->put(ring);
 }
