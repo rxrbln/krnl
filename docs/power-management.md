@@ -178,9 +178,14 @@ It shows the power of the package, the cores and graphics in watts, the share of
 deepest package state the firmware allows. "other" is the time in C0 and C1. The counters are read before and after and nothing runs in
 between, so the measurement wakes no CPU. With a remote shell open, its own traffic counts.
 
-`intel-power` (`hwmon/drivers/intel-power`) reads the registers. Supported are the client CPUs of Sandy Bridge, Ivy Bridge and Haswell; which
-counters and which codes of the limit they have follows Linux's `turbostat` and `rapl`. Package C8 to C10 exist on Haswell ULT only. The
-energy counters have 32 bits: at 15 W they start over after about 70 minutes, and a longer measurement would be wrong. Only the superuser
+`intel-power` (`hwmon/drivers/intel-power`) reads the registers. It supports Sandy Bridge, Ivy Bridge and Haswell client CPUs
+and Kaby Lake mobile (family 6, model 0x8e). The counter lists and idle limits follow Linux's `turbostat` and `rapl`.
+Haswell ULT and Kaby Lake mobile expose package C8 to C10 counters. On the HP EliteBook 1040 G4 (i7-7600U),
+the DRAM energy counter stayed at zero during a memory workload, so the model 0x8e profile omits DRAM.
+Package watts measure the processor package. They exclude the screen and other system loads.
+
+The 32-bit energy counters wrap at an interval that depends on the energy unit and power draw. At 15 W this takes
+about 73 minutes with `shift=16` or 4 hours 51 minutes with `shift=14`. Keep sample intervals shorter than one wrap. Only the superuser
 may read them, because precise energy values tell what other programs compute.
 
 `power limits` are those of the package (register 0x610): limit 1 for the average over seconds, limit 2 for a short time. They are what the

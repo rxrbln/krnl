@@ -43,6 +43,22 @@ int main() {
                               " limit=c7 locked=1 demote=c1,c3 undemote=c1,c3");
     CHECK(package(0x45, m) == "package=0 cpu=2 tsc=1000 c2=1 c3=2 c6=3 c7=4 c8=5 c9=6 c10=7 shift=16 e_package=8 e_cores=9 e_graphics=10"
                               " e_dram=11 tdp_mw=17000 limit=c7 locked=1 demote=c1,c3 undemote=c1,c3");
+    // Kaby Lake mobile has package C8-C10. The i7-7600U DRAM counter
+    // remained zero under load, so only report package, cores and graphics.
+    CHECK(package(0x8E, m) == "package=0 cpu=2 tsc=1000 c2=1 c3=2 c6=3 c7=4 c8=5 c9=6 c10=7 shift=16 e_package=8 e_cores=9 e_graphics=10"
+                              " tdp_mw=17000 limit=c7 locked=1 demote=c1,c3 undemote=c1,c3");
+    CHECK(package(0x8E, {{0x606, 0xA0E03}, {0x611, 42}, {0xE2, 0x8008}, {0x690, 1}}) ==
+          "package=0 cpu=2 shift=14 e_package=42 limit=unlimited locked=1");
+    cpu::CpuModel mobile{};
+    mobile.vendor = cpu::Vendor::kIntel, mobile.family = 6, mobile.model = 0x8E;
+    if (const PowerModel* p = find_model(mobile)) {
+        Msrs core = {{0x10, 1000}, {0x3FC, 10}, {0x3FD, 20}, {0x3FE, 30}};
+        std::string line;
+        format_core(*p, read_msr, &core, 1, 1, append, &line);
+        CHECK(line == "core=1 cpu=1 tsc=1000 c3=10 c6=20 c7=30");
+    }
+    mobile.vendor = cpu::Vendor::kAmd;
+    CHECK(!find_model(mobile));
     // The same code stands for different states: 2 is C6 without retention on Sandy Bridge and C3 on Haswell.
     CHECK(package(0x2A, {{0xE2, 2}}) == "package=0 cpu=2 limit=c6n locked=0" && package(0x3C, {{0xE2, 2}}) == "package=0 cpu=2 limit=c3 locked=0");
     CHECK(package(0x2A, {{0xE2, 7}}) == "package=0 cpu=2 limit=unlimited locked=0" && package(0x3C, {{0xE2, 8}}) == "package=0 cpu=2 limit=unlimited locked=0");

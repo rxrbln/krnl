@@ -36,6 +36,7 @@ constexpr PowerModel kModels[] = {
     {0x63C, kStatesC7, kCoreStates, kEnergyDram, kLimitsHsw, kReasonsHsw},  // Haswell
     {0x645, kStatesC10, kCoreStates, kEnergyDram, kLimitsHsw, kReasonsHsw}, // Haswell ULT
     {0x646, kStatesC7, kCoreStates, kEnergyDram, kLimitsHsw, kReasonsHsw},  // Haswell with Iris Pro
+    {0x68E, kStatesC10, kCoreStates, kEnergy, kLimitsHsw, kNoReasons},     // Kaby Lake mobile
 };
 
 struct Out {
