@@ -2212,7 +2212,7 @@ $(USER_DIR)/ext2_i2c%.elf: user/ext2bin/i2c%.cc user/ext2bin/i2c_client.h $(ABI_
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_i2c$*.o $(LIBC_LIB)
 
 # Decode logic, provider runtime and servers of intel-temp, amd-temp and intel-power (x86 only)
-HWMON_CPU_HDRS := hwmon/core/hwmon.h hwmon/cpu/cpu_model.h hwmon/cpu/provider.h hwmon/cpu/topology.h $(ABI_HDRS)
+HWMON_CPU_HDRS := user/common/cpu_topology.h user/common/read_all.h user/common/vec.h hwmon/core/hwmon.h hwmon/cpu/cpu_model.h hwmon/cpu/provider.h hwmon/cpu/topology.h $(ABI_HDRS)
 HWMON_CPU_OBJS := $(USER_DIR)/hwmon_cpu_provider.o $(HWMON_OBJS)
 
 $(USER_DIR)/hwmon_cpu_%.o: hwmon/cpu/%.cc hwmon/cpu/%.h $(HWMON_CPU_HDRS) hwmon/cpu/intel_temp_tables.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h user/common/shm_map.h
@@ -2229,7 +2229,7 @@ $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/ma
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(USER_DIR)/hwmon_cpu_$(subst -,_,$*).o $(HWMON_CPU_OBJS) $(USER_LIB)
 
 # ACPI: interpreter and event core, service, client library and drivers. Objects are named by their directory.
-ACPI_HDRS := $(wildcard acpi/*/*.h power/cpu/*.h) user/common/vec.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+ACPI_HDRS := user/common/cpu_topology.h $(wildcard acpi/*/*.h power/cpu/*.h) user/common/vec.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 ACPI_CORE_OBJS := $(patsubst acpi/core/%.cc,$(USER_DIR)/acpi_core_%.o,$(wildcard acpi/core/*.cc))
 POWER_CPU_OBJS := $(patsubst power/cpu/%.cc,$(USER_DIR)/power_cpu_%.o,$(wildcard power/cpu/*.cc))
 ACPI_CLIENT_OBJS := $(USER_DIR)/acpi_client_client.o $(USER_DIR)/acpi_core_device.o $(USER_DIR)/acpi_core_aml.o $(USER_DIR)/acpi_core_aml_data.o

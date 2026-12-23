@@ -1,4 +1,4 @@
-// intel-temp zones from /proc/cputopo: logical dies with one representative CPU per core
+// CPU sensor zones from per-CPU topology: logical dies with one representative CPU per core
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -28,24 +28,6 @@ struct Zones {
     Zone*    zone = nullptr;
     uint32_t count = 0;
 };
-
-// Splits /proc/cputopo text into a CpuTopo array sized by its line count.
-inline abi::CpuTopo* parse_cputopo(const char* text, size_t len, Alloc alloc, size_t* count) {
-    size_t lines = 0;
-    for (size_t i = 0; i < len; ++i) lines += text[i] == '\n' ? 1u : 0u;
-    if (len && text[len - 1] != '\n') ++lines;
-    *count = 0;
-    if (lines == 0) return nullptr;
-    auto* out = static_cast<abi::CpuTopo*>(alloc(lines * sizeof(abi::CpuTopo)));
-    if (!out) return nullptr;
-    for (size_t i = 0; i < len;) {
-        size_t e = i;
-        while (e < len && text[e] != '\n') ++e;
-        if (abi::parse_cpu_topo(text + i, e - i, &out[*count])) ++*count;
-        i = e + 1;
-    }
-    return out;
-}
 
 // Groups CPUs into zones (one per die) and cores; one allocation, sized by the CPU list.
 inline bool build_zones(const abi::CpuTopo* cpus, size_t n, Alloc alloc, Zones* out) {

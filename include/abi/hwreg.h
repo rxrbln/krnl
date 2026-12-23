@@ -1,4 +1,4 @@
-// Read-only hardware monitoring register ABI: kDevMap ops, sideband spaces and /dev/cpu/topology
+// Read-only hardware monitoring register ABI: kDevMap ops, sideband spaces and /dev/cpu/cpuN/topology
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -26,7 +26,6 @@ enum SidebandSpace : uint32_t {
 };
 
 // One line per online CPU: "cpu=N hwid=0xA package=P die=D core=C thread=T node=M"
-inline constexpr char kCpuTopoPath[] = "/dev/cpu/topology";
 
 struct CpuTopo {
     uint32_t cpu = 0;
@@ -38,7 +37,7 @@ struct CpuTopo {
     uint32_t node = 0;
 };
 
-// Parses one /dev/cpu/topology line of n bytes; unknown keys are skipped.
+// Parses one /dev/cpu/cpuN/topology line of n bytes; unknown keys are skipped.
 inline bool parse_cpu_topo(const char* s, size_t n, CpuTopo* out) {
     *out = CpuTopo{};
     bool have_cpu = false;

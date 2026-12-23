@@ -588,7 +588,7 @@ void each_dir_entry(abi::IoRing& ring, const char* dir, F&& fn) {
 
 void append_cpu_report(abi::IoRing& ring, Registry& reg, Report& report) {
     char vend[32]{};
-    if (!read_attr(ring, "/dev/bus/cpu", "cpu0", "vendor", vend, sizeof(vend))) return;
+    if (!read_attr(ring, "/dev/cpu", "cpu0", "vendor", vend, sizeof(vend))) return;
     const size_t vlen = usr::cstr_len(vend);
 
     for (size_t i = 0; i < reg.mods.size(); ++i) {

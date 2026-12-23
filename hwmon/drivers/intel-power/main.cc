@@ -6,6 +6,8 @@
 #include "cpu/intel_power.h"
 #include "cpu/provider.h"
 #include "cpu/topology.h"
+#include "common/cpu_topology.h"
+#include "common/read_all.h"
 #include "usr/usr.h"
 
 KRNL_MOD_NAME("intel-power-drv");
@@ -47,15 +49,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cpu::log(g_rt, l.s("[intel-power] no counters known for family ").u(m.family).s(" model ").hex(m.model));
         cpu::exit(g_rt, 0);
     }
-    size_t len = 0, ncpu = 0;
-    char* text = cpu::read_text(g_rt, abi::kCpuTopoPath, &len);
-    abi::CpuTopo* cpus = text ? cpu::parse_cputopo(text, len, usr::malloc, &ncpu) : nullptr;
-    if (!cpus || !cpu::build_zones(cpus, ncpu, usr::malloc, &g_zones)) {
-        cpu::log(g_rt, l.s("[intel-power] cannot read ").s(abi::kCpuTopoPath));
+    usr::Vec<abi::CpuTopo> cpus;
+    const bool ok = usr::read_topology(cpus, [](const char* path, usr::Vec<char>& one) {
+        return usr::read_all(g_rt.ring, path, one);
+    });
+    if (!ok || !cpu::build_zones(cpus.data(), cpus.size(), usr::malloc, &g_zones)) {
+        cpu::log(g_rt, l.s("[intel-power] cannot read CPU topology"));
         cpu::exit(g_rt, 1);
     }
-    usr::free(text);
-    usr::free(cpus);
     cpu::log(g_rt, l.s("[intel-power] ").u(g_zones.count).s(" package(s)"));
     // Precise energy readings tell what other programs compute, so they are not for everybody.
     cpu::serve(g_rt, "/dev/intel-power", {counters, nullptr, true});

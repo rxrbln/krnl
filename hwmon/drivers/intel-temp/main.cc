@@ -6,6 +6,8 @@
 #include "cpu/intel_temp.h"
 #include "cpu/provider.h"
 #include "cpu/topology.h"
+#include "common/cpu_topology.h"
+#include "common/read_all.h"
 #include "usr/usr.h"
 
 KRNL_MOD_NAME("intel-temp-drv");
@@ -116,15 +118,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cpu::exit(g_rt, 0);
     }
 
-    size_t len = 0, ncpu = 0;
-    char* text = cpu::read_text(g_rt, abi::kCpuTopoPath, &len);
-    abi::CpuTopo* cpus = text ? cpu::parse_cputopo(text, len, usr::malloc, &ncpu) : nullptr;
+    usr::Vec<abi::CpuTopo> cpus;
+    const bool ok = usr::read_topology(cpus, [](const char* path, usr::Vec<char>& one) {
+        return usr::read_all(g_rt.ring, path, one);
+    });
     cpu::Zones zones;
-    if (!cpus || !cpu::build_zones(cpus, ncpu, usr::malloc, &zones)) {
-        cpu::log(g_rt, l.s("[intel-temp] cannot read ").s(abi::kCpuTopoPath));
+    if (!ok || !cpu::build_zones(cpus.data(), cpus.size(), usr::malloc, &zones)) {
+        cpu::log(g_rt, l.s("[intel-temp] cannot read CPU topology"));
         cpu::exit(g_rt, 1);
     }
-    usr::free(text);
 
     g_access = access();
     const Access& a = g_access;
@@ -167,7 +169,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         sensors += z->nch;
     }
     usr::free(zones.zone);
-    usr::free(cpus);
     l.s("[intel-temp] ").s(g_model.brand).s(": ").u(reg.size()).s(" package(s), ").u(sensors).s(" sensor(s)");
     cpu::log(g_rt, l);
     if (reg.size() == 0) cpu::exit(g_rt, 0);
