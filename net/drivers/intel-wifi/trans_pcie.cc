@@ -902,6 +902,7 @@ bool IwlTrans::alloc_rings() {
     if (chip->is_8265()) {
         txq[0].hw_qid = 0; // DQA command queue
         txq[1].hw_qid = 5;
+        txq[2].hw_qid = 10; // DQA best-effort aggregation
         if (!alloc_or_zero_dma(nic, *ring, keep_warm_va, keep_warm_pa, 4096u)) return false;
     }
     rx_offset = 0;
@@ -927,12 +928,12 @@ bool IwlTrans::alloc_rings() {
     // Gen 1 HW expects 256 * 128B = 32 KiB TFD ring; Gen 2+ TFH uses kTxRingCount * 256B = 16 KiB
     const uint32_t tfd_ring_bytes = tfh ? (kTxRingCount * static_cast<uint32_t>(sizeof(TfhTfd)))
                                         : (kGen1HwTfdCount * static_cast<uint32_t>(sizeof(Gen1Tfd)));
-    const uint32_t num_txq = gen2 ? 3u : 2u;
+    const uint32_t num_txq = (gen2 || chip->is_8265()) ? 3u : 2u;
     for (uint32_t q = 0u; q < num_txq; ++q) {
         if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, tfd_ring_bytes)) {
             return false;
         }
-        const uint32_t stride = q == 0 && chip->is_8265() ? k8265CmdSize : kTxBufSize;
+        const uint32_t stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
         if (!alloc_or_zero_dma(nic, *ring, txq[q].bufs_va, txq[q].bufs_pa, kTxRingCount * stride)) {
             return false;
         }
@@ -940,7 +941,7 @@ bool IwlTrans::alloc_rings() {
         txq[q].read_ptr = 0u;
         txq[q].seq = 0u;
     }
-    if (!gen2) {
+    if (num_txq < 3) {
         txq[2].tfd_va = nullptr;
         txq[2].tfd_pa = 0u;
         txq[2].bufs_va = nullptr;
@@ -1023,8 +1024,8 @@ bool IwlTrans::alloc_rings() {
             w32(mmio, kFhMemRcsrChnl0Cfg, rx_cfg);
 
             // Program TX circular buffer base pointers for cmd and data queues
-            w32(mmio, kFhMemCbBCBase + 4u * txq[0].hw_qid, static_cast<uint32_t>(txq[0].tfd_pa >> 8));
-            w32(mmio, kFhMemCbBCBase + 4u * txq[1].hw_qid, static_cast<uint32_t>(txq[1].tfd_pa >> 8));
+            for (unsigned q = 0; q < num_txq; ++q)
+                w32(mmio, kFhMemCbBCBase + 4u * txq[q].hw_qid, static_cast<uint32_t>(txq[q].tfd_pa >> 8));
             release_nic_access();
         }
 
@@ -1436,8 +1437,8 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         ++cmd_err;
         return false;
     }
-    const uint32_t stride = chip->is_8265() ? k8265CmdSize : kTxBufSize;
-    if (len > stride - hdr_size || (chip->is_8265() && len + hdr_size >= k8265CmdSize)) {
+    const uint32_t stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
+    if (len > stride - hdr_size || (chip->is_8265() && len + hdr_size >= k8265BufferSize)) {
         ++cmd_err;
         return false;
     }
@@ -1585,7 +1586,8 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                              const uint8_t* frame80211, uint32_t frame_len,
                              uint32_t txq_idx) {
     if (!mmio || !tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
-    if (hdr_len > kTxBufSize - 4u || frame_len > kTxBufSize - 4u - hdr_len) return false;
+    const uint32_t stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
+    if (hdr_len > stride - 4u || frame_len > stride - 4u - hdr_len) return false;
 
     if (txq_idx != 1u && txq_idx != 2u) {
         txq_idx = 1u;
@@ -1626,8 +1628,8 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     const uint32_t hw_idx = q.write_ptr & ring_mask;
     const uint32_t buf_idx = hw_idx & (kTxRingCount - 1u);
 
-    uint8_t* buf = q.bufs_va + buf_idx * kTxBufSize;
-    const uint64_t buf_pa = q.bufs_pa + static_cast<uint64_t>(buf_idx) * kTxBufSize;
+    uint8_t* buf = q.bufs_va + buf_idx * stride;
+    const uint64_t buf_pa = q.bufs_pa + static_cast<uint64_t>(buf_idx) * stride;
 
     // Prepend 4-byte iwl_cmd_header: cmd=TX_CMD (0x1C), flags/group=0, le16 sequence
     // Matches Linux QUEUE_TO_SEQ(txq->id) | INDEX_TO_SEQ(idx) in fw/api/cmdhdr.h
@@ -1682,7 +1684,7 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             const uint32_t mac_len = wifi::ieee80211_hdr_len(abi::rd_le16(frame80211));
             if (mac_len > frame_len) return false;
             const uint32_t padded = align_up(mac_len, 4u);
-            if (total_len + padded - mac_len > kTxBufSize) return false;
+            if (total_len + padded - mac_len > stride) return false;
             if (padded != mac_len) {
                 __builtin_memset(buf + 60 + mac_len, 0, padded - mac_len);
                 nic_fast_copy(buf + 60 + padded, frame80211 + mac_len, frame_len - mac_len);
@@ -1758,7 +1760,8 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     nic_dma_wmb();
     q.write_ptr = (hw_idx + 1u) & ring_mask;
     q.seq = seq;
-    write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
+    // Publish a batch of aggregate descriptors together at net-srv's TX kick.
+    if (!(chip->is_8265() && txq_idx == 2u)) write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
     ++tx_pkts;
     return true;
 }

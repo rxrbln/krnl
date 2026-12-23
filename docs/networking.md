@@ -304,17 +304,40 @@ probes. Lost, duplicated and reordered segments are covered by the router test b
 
 ## 5. Wi-Fi
 
-The interface model has room for wireless cards, but **no wireless driver exists yet and this part is
-untested**. A driver fills in `NicDev::wifi` (`WifiOps` in `net/drivers/nic.h`): `scan`, `bss`, `join`,
-`leave`. `link_up` reports the association, so DHCP, SLAAC and the routes follow it like a cable.
+The Intel Wireless-AC 8265 (`8086:24fd`, `iwlmvm`) uses API 36 firmware.
+If the firmware becomes available after the initial probe, place
+`iwlwifi-8265-36.ucode` in `/lib/firmware` and rescan the devices.
 
 ```
-echo 'scan' > /dev/net/wlan0/ctl; cat /dev/net/wlan0/scan
-echo 'join <ssid> <passphrase>' > /net/wlan0/ctl          # "leave"
+echo scan > /dev/net/ctl
+echo scan > /dev/net/wlan0/ctl
+cat /dev/net/wlan0/scan
+cat /dev/net/wlan0/status
 ```
 
-Still to be written with the first driver: firmware loading, 802.11 management frames and the WPA2/WPA3
-handshake, unless the card does them in its firmware.
+The driver scans passively on channels allowed by the regulatory NVM.
+When choosing between matching networks, it adds 6 dB to the score of a
+5 GHz AP at −67 dBm or better, increasing to 15 dB at −50 dBm or better.
+The reported signal strength is unchanged.
+
+On open and WPA2-CCMP networks with WMM, the 8265 negotiates HT20 or,
+on 5 GHz, VHT20. Both use one stream, a long guard interval and MCS 0–7
+(6.5–65 Mb/s). Other connections use the peer's legacy OFDM rates.
+Eight clean completions trigger a faster probe. A failed probe or
+repeated retries lower the rate. Management uses the lowest common OFDM rate.
+
+The station requests immediate Block Ack for best-effort traffic (TID 0).
+It reorders up to 16 frames and skips missing sequence numbers after 50 ms.
+Firmware can combine multiple MPDUs from a transmit batch. Without a TX
+agreement the stack can instead combine up to eight unicast Ethernet
+packets in a single A-MSDU of at most 3839 bytes.
+
+In the status file, `tx_rate` is the selected PHY rate in whole Mb/s.
+`ba=TR` means both transmit and receive agreements are active.
+`ampdu` counts multi-frame transmit completions, `ack` counts firmware
+Block Ack notifications, and `reorder` counts frames entering the receive
+window. A single ping at a time may leave both `ampdu` and `ack` at zero.
+`tx_amsdu` and `rx_amsdu` count assembled and received A-MSDUs.
 
 ## 6. WireGuard
 

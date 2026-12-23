@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/intel-wifi/common.h"
+#include "drivers/intel-wifi/rate_8265.h"
 
 namespace net::iwl {
 namespace {
@@ -892,7 +893,32 @@ static_assert(sizeof(RxMpduDescV3) == 64);
 // =========================================================================
 constexpr uint8_t kBcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
+struct Ac8265 {
+    wifi::BlockAck ba{};
+    ac8265::RateControl rate{};
+    wifi::Phy phy = wifi::Phy::Legacy;
+    uint8_t base_rate = 0, programmed = 0xff, limit = 0;
+    uint8_t sent[2][kTxRingCount]{};
+    bool dirty = false;
+
+    uint32_t mcs_flag() const { return phy == wifi::Phy::Vht ? 1u << 26 : 1u << 8; }
+
+    // A BA bitmap describes retransmissions, not descriptor ownership. The
+    // scheduler SSN is the first entry still owned by firmware.
+    unsigned reclaim(IwlTrans::TxQueue& q, uint8_t next, bool ack, unsigned retries) {
+        const uint8_t count = next - q.read_ptr;
+        if (count > uint8_t(q.write_ptr - q.read_ptr)) return 0;
+        while (q.read_ptr != next) {
+            rate.complete(sent[1][q.read_ptr % kTxRingCount], ack, retries);
+            q.read_ptr = (q.read_ptr + 1) & 255u;
+        }
+        return count;
+    }
+};
+
 struct MvmMldDev {
+    Ac8265* ac = nullptr;
+    ~MvmMldDev() { if (ac) { ac->~Ac8265(); usr::free(ac); } }
     IwlTrans        trans{};
     const ChipInfo* chip = nullptr;
     uint16_t        nvm_freqs[sizeof(kFreqsDual) / sizeof(kFreqsDual[0])]{};
@@ -1039,7 +1065,7 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             if (!d->collect_phy_db) break;
             const size_t pos = d->phy_db.size();
             const size_t n = pkt.payload_len >= 4 ? 4u + abi::rd_le16(pkt.payload + 2) : 0;
-            if (!n || n > pkt.payload_len || n >= k8265CmdSize - 4u || pos + n > 128 * 1024 ||
+            if (!n || n > pkt.payload_len || n >= k8265BufferSize - 4u || pos + n > 128 * 1024 ||
                 !d->phy_db.resize(pos + n)) {
                 d->phy_db_error = true;
                 break;
@@ -1051,6 +1077,21 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             d->got_init_complete = true;
             break;
         case kCmdTx: {
+            if (d->ac && pkt.payload_len >= 44) {
+                auto& ac = *d->ac;
+                const unsigned qid = (pkt.seq >> 8) & 31u;
+                const auto* end = pkt.payload + pkt.payload_len;
+                const bool ack = end[-8] == 1 || end[-8] == 2;
+                if (qid == d->trans.txq[2].hw_qid) {
+                    if (pkt.payload[0] > 1) ++ac.ba.tx_batches;
+                    else d->tx_done += ac.reclaim(d->trans.txq[2], end[-4], ack, pkt.payload[3]);
+                    break;
+                }
+                auto& q = d->trans.txq[1];
+                if (qid != q.hw_qid) break;
+                if (uint8_t(pkt.seq - q.read_ptr) < uint8_t(q.write_ptr - q.read_ptr))
+                    ac.rate.complete(ac.sent[0][pkt.seq % kTxRingCount], ack, pkt.payload[3]);
+            }
             ++d->tx_done;
             uint32_t txq_idx = 1u;
             if (d->chip && d->chip->trans >= TransGen::kGen2 && d->ap_txq_ready) {
@@ -1071,7 +1112,13 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             break;
         }
         case kCmdBaNotif:
-            ++d->tx_done;
+            if (d->ac && pkt.payload_len >= 26 && pkt.payload[8] == kStaIdAp && !pkt.payload[9] &&
+                abi::rd_le16(pkt.payload + 20) == d->trans.txq[2].hw_qid) {
+                ++d->ac->ba.notifications;
+                unsigned sent = pkt.payload[24], acked = pkt.payload[25];
+                d->tx_done += d->ac->reclaim(d->trans.txq[2], pkt.payload[22], acked != 0,
+                                             sent > acked ? sent - acked : 0);
+            } else if (!d->ac) ++d->tx_done;
             break;
         case kCmdTimeEventNotif:
             if (pkt.payload && pkt.payload_len >= sizeof(TimeEventNotif)) {
@@ -2274,9 +2321,89 @@ bool mvm_mld_set_radio(void* ctx, bool on) {
     return true;
 }
 
+bool program_8265_rates(MvmMldDev* d) {
+    auto& ac = *d->ac;
+    const unsigned mcs = ac.rate.index;
+    if (ac.programmed == mcs) return true;
+    LqCmd cmd{};
+    cmd.single_stream_ant_msk = 1;
+    cmd.dual_stream_ant_msk = 3;
+    cmd.agg_time_limit = abi::cpu_to_le16(4000);
+    cmd.agg_disable_start_th = 3;
+    cmd.agg_frame_cnt_limit = ac.limit;
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned step = i / 3;
+        const unsigned code = step <= mcs ? ac.mcs_flag() | (mcs - step) : ac8265::kPlcp[ac.base_rate];
+        cmd.rs_table[i] = abi::cpu_to_le32(kRateMcsAntA | code);
+    }
+    if (!d->trans.send_cmd(kCmdLq, &cmd, sizeof(cmd))) return false;
+    ac.programmed = mcs;
+    return true;
+}
+
+void kick_8265(void* ctx) {
+    auto* d = static_cast<MvmMldDev*>(ctx);
+    if (!d->ac->dirty) return;
+    auto& q = d->trans.txq[2];
+    nic_dma_wmb();
+    w32(d->trans.mmio, kHbusTargWptr, (q.hw_qid << 8) | q.write_ptr);
+    d->ac->dirty = false;
+}
+
+bool configure_8265_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
+    auto* d = static_cast<MvmMldDev*>(ctx);
+    if (!d->ap_sta_added || win > wifi::BlockAck::window) return false;
+    auto& ac = *d->ac;
+    auto& tr = d->trans;
+    AddStaCmdV10 sta{};
+    sta.add_modify = kStaModeModify;
+    if (!tx) {
+        sta.modify_mask = win ? 8 : 16; // add/remove immediate BA, TID zero
+        sta.add_immediate_ba_ssn = abi::cpu_to_le16(ssn);
+        sta.rx_ba_window = abi::cpu_to_le16(win);
+        return tr.send_cmd(kCmdAddSta, &sta, sizeof(sta));
+    }
+    auto& q = tr.txq[2];
+    ScdTxqCfgCmd cfg{};
+    cfg.scd_queue = q.hw_qid;
+    if (win) {
+        ac.limit = win;
+        ac.programmed = 0xff;
+        q.read_ptr = q.write_ptr = ssn & 255u;
+        w32(tr.mmio, kHbusTargWptr, (q.hw_qid << 8) | q.write_ptr);
+        cfg.action = kScdCfgEnableQueue;
+        cfg.aggregate = 1;
+        cfg.tx_fifo = kMvmTxFifoBe;
+        cfg.window = win;
+        cfg.ssn = abi::cpu_to_le16(ssn);
+        if (!tr.send_cmd(kCmdScdQueueCfg, &cfg, sizeof(cfg))) return false;
+    } else {
+        kick_8265(d);
+        for (unsigned ms = 0; ms < 250 && q.read_ptr != q.write_ptr; ++ms) {
+            RxPacket pkt{};
+            for (unsigned i = 0; i < kRxRingCount && tr.pop_rx(pkt); ++i) {
+                handle_notif(d, pkt);
+                tr.repost_rx(pkt.slot);
+            }
+            if (q.read_ptr != q.write_ptr) usr::sleep_ms(*tr.ring, 1);
+        }
+    }
+    // API 36 requires the queue to remain mapped until SCD disable.
+    sta.modify_mask = 0x82;
+    sta.tid_disable_tx = abi::cpu_to_le16(win ? 0xfffe : 0xffff);
+    sta.tfd_queue_msk = abi::cpu_to_le32((1u << tr.txq[1].hw_qid) | (1u << q.hw_qid));
+    sta.station_flags = abi::cpu_to_le32(7u << 23);
+    sta.station_flags_msk = abi::cpu_to_le32((7u << 23) | (7u << 19));
+    bool ok = tr.send_cmd(kCmdAddSta, &sta, sizeof(sta));
+    if (win && ok) return true;
+    cfg = {};
+    cfg.scd_queue = q.hw_qid;
+    return tr.send_cmd(kCmdScdQueueCfg, &cfg, sizeof(cfg)) && ok;
+}
+
 bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (!d || !d->radio_on || !frame || len < 16u || len > kTxBufSize - 64u) return false;
+    if (!d || !d->radio_on || !frame || len < 16u || len > (d->ac ? k8265BufferSize : kTxBufSize) - 64u) return false;
 
     const uint16_t fc = abi::rd_le16(frame);
     const size_t mac_hdr_len = wifi::ieee80211_hdr_len(fc);
@@ -2290,10 +2417,11 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
     const bool use_data_rate = (!is_mgmt && is_ap_unicast && d->associated);
     const bool use_fw_rs     = (use_data_rate && d->rate_scale_ready);
 
-    // Route Gen 2/3/4 unicast AP traffic to per-STA txq[2]; bcast/mgmt & Gen 1 use txq[1]
-    const uint32_t txq_idx = (d->chip->trans >= TransGen::kGen2 && is_ap_unicast && d->ap_txq_ready)
-                                 ? 2u
-                                 : 1u;
+    // Queue 2 carries 8265 aggregates or Gen 2+ per-station data.
+    const bool qos = d->ac && !is_mgmt && (fc & 0x80u);
+    const bool aggregate = qos && d->ac->ba.tx;
+    const bool per_sta = d->chip->trans >= TransGen::kGen2 && is_ap_unicast && d->ap_txq_ready;
+    const uint32_t txq_idx = (aggregate || per_sta) ? 2u : 1u;
     const uint32_t rate_n_flags = use_fw_rs
                                       ? 0u
                                       : make_tx_rate_n_flags(*d->chip, d->cur_freq_mhz,
@@ -2319,6 +2447,21 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
         hdr.tid_tspec          = is_mgmt ? kTidMgmt : kTidNonQos;
         hdr.pm_frame_timeout   = abi::cpu_to_le16(is_mgmt ? 2u : 0u);
         if (d->chip->is_8265()) {
+            auto& ac = *d->ac;
+            auto& q = d->trans.txq[txq_idx];
+            if (aggregate) {
+                if (uint8_t(q.write_ptr - q.read_ptr) >= ac.limit ||
+                    uint8_t(abi::rd_le16(frame + 22) >> 4) != q.write_ptr) return false;
+                if (!ac.dirty && !program_8265_rates(d)) return false;
+                tx_flags |= kTxCmdFlgStaRate | (1u << 19);
+            }
+            if (qos) tx_flags |= 1u << 20;
+            const bool basic = is_mgmt || (!qos && ac.phy != wifi::Phy::Legacy);
+            const uint8_t selected = basic ? ac.base_rate : aggregate ? ac.programmed : ac.rate.index;
+            const uint32_t code = qos ? ac.mcs_flag() | selected : ac8265::kPlcp[selected];
+            ac.sent[txq_idx - 1][q.write_ptr % kTxRingCount] = basic ? 0xff : selected;
+            hdr.rate_n_flags = abi::cpu_to_le32(kRateMcsAntA | code);
+            hdr.tx_flags = abi::cpu_to_le32(tx_flags);
             hdr.offload_assist = 0;
             hdr.rts_retry_limit = hdr.data_retry_limit = 7;
             hdr.tid_tspec = 0;
@@ -2349,6 +2492,7 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
         ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len), txq_idx);
     }
 
+    if (ok && aggregate) d->ac->dirty = true;
     if (ok) ++d->tx_sub;
     return ok;
 }
@@ -2643,6 +2787,33 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     } else {
         radio.freqs      = kFreqs2Ghz;
         radio.freq_count = sizeof(kFreqs2Ghz) / sizeof(kFreqs2Ghz[0]);
+    }
+    if (chip.is_8265()) {
+        auto* mem = usr::malloc(sizeof(Ac8265));
+        if (!mem) return fail_cleanup();
+        d->ac = new (mem) Ac8265{};
+        radio.ba = &d->ac->ba;
+        radio.configure_ba = configure_8265_ba;
+        radio.kick_ba = kick_8265;
+        radio.prefer_5ghz = true;
+        radio.passive_scan = true;
+        radio.set_ofdm_rates = [](void* ctx, uint8_t mask) {
+            auto& ac = *static_cast<MvmMldDev*>(ctx)->ac;
+            ac.phy = wifi::Phy::Legacy;
+            ac.rate.reset(mask);
+            ac.base_rate = ac.rate.index;
+            __builtin_memset(ac.sent, 0xff, sizeof(ac.sent));
+        };
+        radio.set_phy = [](void* ctx, wifi::Phy mode) {
+            auto& ac = *static_cast<MvmMldDev*>(ctx)->ac;
+            ac.phy = mode;
+            if (mode != wifi::Phy::Legacy) ac.rate.reset(0xff);
+        };
+        radio.tx_rate = [](void* ctx) -> uint16_t {
+            const auto& ac = *static_cast<MvmMldDev*>(ctx)->ac;
+            constexpr uint8_t mcs_mbps[] = {6, 13, 19, 26, 39, 52, 58, 65};
+            return (ac.phy == wifi::Phy::Legacy ? ac8265::kMbps : mcs_mbps)[ac.rate.index];
+        };
     }
     radio.irq            = pinfo.irq;
     radio.ctx            = d;

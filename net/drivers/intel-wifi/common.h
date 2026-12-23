@@ -324,7 +324,7 @@ constexpr uint32_t kRxRingCount     = 64u;
 constexpr uint32_t kTxRingCount     = 64u;
 constexpr uint32_t kRxBufSize       = 4096u;
 constexpr uint32_t kTxBufSize       = 2048u;
-constexpr uint32_t k8265CmdSize     = 4096u; // PHY DB records exceed 2 KiB, TFD length is 12 bits
+constexpr uint32_t k8265BufferSize     = 4096u; // PHY DB records exceed 2 KiB, TFD length is 12 bits
 constexpr uint32_t kCmdMaxPayload   = 1024u;
 
 // Command ID packing: group in bits 8..15, opcode in bits 0..7
@@ -371,7 +371,7 @@ struct IwlTrans {
     uint32_t        rx_read = 0;
     uint32_t        rx_write = 0;
 
-    // Three TX queues: [0] = command queue, [1] = bcast/mgmt TX queue, [2] = AP data TX queue (Gen 2+)
+    // Three TX queues: [0] = command queue, [1] = bcast/mgmt TX queue, [2] = 8265 aggregate or Gen 2+ AP data queue
     struct TxQueue {
         uint8_t* tfd_va = nullptr;
         uint64_t tfd_pa = 0;
