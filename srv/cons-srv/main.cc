@@ -234,8 +234,15 @@ bool g_com1_absent = false;
 
 void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len, ByteQueue* rx_stage = nullptr) {
     if ((dev.kind == 0 || g_com1_absent) && g_klog_fd >= 0 && g_cons_ring && len > 0) {
-        (void)usr::ring_call(*g_cons_ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
-                                                         reinterpret_cast<uintptr_t>(s), len, 0, 29));
+        // /dev/klog accepts only a bufferful at a time, even for a single TTY write.
+        while (len) {
+            const auto sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
+                                           reinterpret_cast<uintptr_t>(s), len, 0, 29);
+            const int32_t n = usr::ring_call(*g_cons_ring, sqe);
+            if (n <= 0 || static_cast<size_t>(n) > len) break;
+            s += n;
+            len -= static_cast<size_t>(n);
+        }
         return;
     }
     for (size_t i = 0; i < len; ++i) {
