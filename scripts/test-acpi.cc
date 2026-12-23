@@ -5,6 +5,7 @@
 //
 // test-acpi TABLE: TABLE is test-acpi.asl compiled with iasl.
 
+#include <cstring>
 #include "acpi/client/brightness.h"
 #include "acpi/core/eee_panel.h"
 #include "acpi/core/events.h"
@@ -12,7 +13,6 @@
 #include "hal/common/x86_idle.h"
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <deque>
 #include <fstream>
 #include <iterator>

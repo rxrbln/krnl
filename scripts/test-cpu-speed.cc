@@ -4,10 +4,10 @@
 //
 // A part of test-acpi. The ACPI client and the cycle counters are replaced, everything else is the code of the driver.
 
+#include <cstring>
 #include "hal/common/x86_pstate.h"
 #include "power/cpu/firmware.h"
 #include <cstdio>
-#include <cstring>
 #include <functional>
 #include <map>
 #include <string>
@@ -750,7 +750,24 @@ static void test_control() {
     }
 }
 
+static void test_topology() {
+    usr::Vec<abi::CpuTopo> topo;
+    unsigned i = 0;
+    CHECK(read_topology(topo, [&](const char* path, usr::Vec<char>& one) {
+        CHECK(path == "/dev/cpu/cpu" + std::to_string(i) + "/topology");
+        one.clear();
+        if (i == 4) return false;
+        const std::string line = "cpu=" + std::to_string(i) + " hwid=0x" + std::to_string(2 * i) + " package=" + std::to_string(i / 2) + "\n";
+        ++i;
+        return one.append(line.c_str(), line.size() + 1);
+    }));
+    CHECK(topo.size() == 4);
+    for (size_t j = 0; j < topo.size(); ++j)
+        CHECK(topo[j].cpu == j && topo[j].hw_id == 2 * j && topo[j].package == j / 2);
+}
+
 int test_cpu_speed() {
+    test_topology();
     test_registers();
     test_channels();
     test_cpc();

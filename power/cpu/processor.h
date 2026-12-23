@@ -4,9 +4,25 @@
 
 #pragma once
 
+#include "abi/hwreg.h"
 #include "acpi/client/client.h"
 
 namespace power {
+
+// Each topology node has its own terminating NUL.
+template <class Read> bool read_topology(usr::Vec<abi::CpuTopo>& topo, const Read& read) {
+    usr::Vec<char> one;
+    for (uint32_t idx = 0;; ++idx) {
+        char path[48];
+        size_t pos = usr::append_str(path, 0, "/dev/cpu/cpu");
+        pos = usr::append_uint(path, pos, idx);
+        pos = usr::append_str(path, pos, "/topology");
+        path[pos] = '\0';
+        if (!read(path, one)) return !one.failed();
+        abi::CpuTopo t;
+        if (abi::parse_cpu_topo(one.data(), one.size(), &t) && !topo.push(t)) return false;
+    }
+}
 
 struct Processor {
     static constexpr uint32_t kUnknown = ~0u;
