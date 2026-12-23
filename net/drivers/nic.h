@@ -55,6 +55,9 @@ struct WifiStatus {
     uint32_t   rx_mgmt = 0;
     uint32_t   tx_crypto_err = 0;
     uint32_t   rx_crypto_err = 0;
+    uint32_t   rx_group_pn = 0, rx_unicast_pn = 0;
+    uint32_t   rx_group_invalid = 0, rx_unicast_invalid = 0;
+    uint32_t   rx_group_ok = 0;
     char       hw_diag[160]{};
 };
 

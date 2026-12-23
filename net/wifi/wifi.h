@@ -47,6 +47,9 @@ struct WifiStatus {
     uint32_t   rx_mgmt = 0;
     uint32_t   tx_crypto_err = 0;
     uint32_t   rx_crypto_err = 0;
+    uint32_t   rx_group_pn = 0, rx_unicast_pn = 0;
+    uint32_t   rx_group_invalid = 0, rx_unicast_invalid = 0;
+    uint32_t   rx_group_ok = 0;
     char       hw_diag[160]{};
 };
 } // namespace net
@@ -85,6 +88,7 @@ struct BlockAck {
     uint16_t head = 0;
     unsigned rx_window = window;
     bool rx = false, tx = false, requested = false, pending = false;
+    bool tx_amsdu = false;
     uint8_t token = 0;
     uint32_t deadline = 0;
     uint32_t tx_batches = 0, rx_frames = 0, notifications = 0;
@@ -223,6 +227,9 @@ struct WifiSta {
     uint32_t   rx_mgmt = 0;
     uint32_t   tx_crypto_err = 0;
     uint32_t   rx_crypto_err = 0;
+    uint32_t   rx_group_pn = 0, rx_unicast_pn = 0;
+    uint32_t   rx_group_invalid = 0, rx_unicast_invalid = 0;
+    uint32_t   rx_group_ok = 0;
     uint32_t   last_now_ms = 0;
 
     // Decrypted 802.3 Ethernet RX queue

@@ -594,6 +594,11 @@ void wifi_status_text(Iface* i, Text& t) {
      .str("rx_mgmt=").num(st.rx_mgmt).str("\n")
      .str("tx_crypto_err=").num(st.tx_crypto_err).str("\n")
      .str("rx_crypto_err=").num(st.rx_crypto_err).str("\n");
+    if (st.rx_crypto_err) {
+        t.str("rx_group_ok=").num(st.rx_group_ok).str("\n");
+        t.str("rx_replay_group=").num(st.rx_group_pn).str(" replay_unicast=").num(st.rx_unicast_pn)
+         .str(" invalid_group=").num(st.rx_group_invalid).str(" invalid_unicast=").num(st.rx_unicast_invalid).str("\n");
+    }
     if (st.hw_diag[0]) t.str("hw_diag=").str(st.hw_diag).str("\n");
 }
 

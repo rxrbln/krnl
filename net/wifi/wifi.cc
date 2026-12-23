@@ -835,7 +835,7 @@ void ba_stop(WifiSta* s, bool tx) {
     bool& active = tx ? ba.tx : ba.rx;
     if (active) s->radio.configure_ba(s->radio.ctx, tx, 0, 0);
     active = false;
-    if (tx) ba.pending = false;
+    if (tx) ba.pending = ba.tx_amsdu = false;
     else for (auto& slot : ba.slots) slot.len = 0;
 }
 
@@ -895,6 +895,7 @@ void ba_receive(WifiSta* s, const uint8_t* f, size_t len, uint32_t now) {
         if (rd_le16(f + 27)) return;
         if ((params & 2) && size >= 2 && !rd_le16(f + 31))
             ba.tx = s->radio.configure_ba(s->radio.ctx, true, s->qos_seq & 4095, size < ba.window ? size : ba.window);
+        ba.tx_amsdu = ba.tx && (params & 1);
         if (!ba.tx) ba_action(s, 2, 0, 37, 0x800);
     }
 }
@@ -1068,13 +1069,19 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
             if (plain_len > 0) {
                 // Replay protection (per-TID for unicast QoS/non-QoS per IEEE 802.11i)
                 if (is_group) {
-                    if (s->rx_pn_group_init && pn <= s->rx_pn_group) { ++s->rx_crypto_err; return; }
+                    if (s->rx_pn_group_init && pn <= s->rx_pn_group) {
+                        ++s->rx_group_pn;
+                        ++s->rx_crypto_err;
+                        return;
+                    }
                     s->rx_pn_group = pn;
+                    ++s->rx_group_ok;
                     s->rx_pn_group_init = true;
                 } else {
                     const uint8_t tid = static_cast<uint8_t>(prio & 0x0Fu);
                     const uint16_t bit = static_cast<uint16_t>(1u << tid);
                     if ((s->rx_pn_unicast_init_mask & bit) != 0 && pn <= s->rx_pn_unicast[tid]) {
+                        ++s->rx_unicast_pn;
                         ++s->rx_crypto_err;
                         return;
                     }
@@ -1084,6 +1091,8 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
             }
         }
         if (plain_len == 0) {
+            if (is_group) ++s->rx_group_invalid;
+            else ++s->rx_unicast_invalid;
             ++s->rx_crypto_err;
             return;
         }
@@ -1279,7 +1288,8 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
         if (!ba.requested) {
             ba.requested = true;
             if (!++ba.token) ++ba.token;
-            ba.pending = ba_action(this, 0, ba.token, 0, (ba.window << 6) | 2);
+            // Request immediate BA and permission to send A-MSDUs (bit 0).
+            ba.pending = ba_action(this, 0, ba.token, 0, (ba.window << 6) | 3);
             ba.deadline = now_ms + 500;
         }
         if (ba.pending && time_due(now_ms, ba.deadline)) ba.pending = false;
@@ -1367,6 +1377,10 @@ void WifiSta::poll_rx(uint32_t now_ms) {
     last_now_ms = now_ms;
     if (!radio.rx_80211) return;
     for (uint32_t budget = 0; budget < 32u; ++budget) {
+        // A missing MPDU can release a whole Block Ack window at once.
+        const unsigned queued = (eth_rx_tail - eth_rx_head) & (kEthRxSlots - 1);
+        const unsigned reserve = radio.ba && radio.ba->rx ? radio.ba->rx_window : 1;
+        if (queued + reserve >= kEthRxSlots) break;
         const uint8_t* frame = nullptr;
         uint32_t len = 0, token = 0;
         int16_t rssi = -60;
@@ -1447,7 +1461,9 @@ bool WifiSta::flush_tx() {
 
 bool WifiSta::tx_eth(const uint8_t* eth_frame, size_t len) {
     if (state != WifiState::kConnected || !eth_frame || len < 14u || len > 1518u) return false;
-    if (!(radio.ba && radio.ba->tx) && phy != Phy::Legacy && !(eth_frame[0] & 1) && !__builtin_memcmp(eth_frame + 6, radio.mac, 6) &&
+    // Keep small packets (including TCP ACKs) independent on the BA queue.
+    const bool allow_amsdu = !radio.ba || !radio.ba->tx || (radio.ba->tx_amsdu && len >= 1024);
+    if (allow_amsdu && phy != Phy::Legacy && !(eth_frame[0] & 1) && !__builtin_memcmp(eth_frame + 6, radio.mac, 6) &&
         rd_be16(eth_frame + 12) != kEtherTypeEapol) {
         size_t start = (aggregate_len + 3) & ~size_t{3};
         if (start + len + 8 > kAmsduMax || subframes == 8) {
@@ -1526,6 +1542,11 @@ void WifiSta::get_status(WifiStatus* out) const {
     out->rx_mgmt = rx_mgmt;
     out->tx_crypto_err = tx_crypto_err;
     out->rx_crypto_err = rx_crypto_err;
+    out->rx_group_pn = rx_group_pn;
+    out->rx_unicast_pn = rx_unicast_pn;
+    out->rx_group_invalid = rx_group_invalid;
+    out->rx_group_ok = rx_group_ok;
+    out->rx_unicast_invalid = rx_unicast_invalid;
     out->hw_diag[0] = '\0';
     if (radio.set_phy && state == WifiState::kConnected) {
         char* p = out->hw_diag;

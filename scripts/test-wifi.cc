@@ -550,12 +550,33 @@ void test_wpa2_psk_ccmp() {
     sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 252);
     CHECK(!sta.rx_eth_has_pending() && sta.rx_crypto_err == err_before + 1);
 
+    CHECK(sta.rx_unicast_pn == 1 && sta.rx_unicast_invalid == 0);
+
     // Broadcast CCMP Data RX encrypted with GTK (e.g. ARP request / DHCP broadcast)
     const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     llc_rx[6] = 0x08; llc_rx[7] = 0x06; llc_rx[8] = 0xCC;
     auto rx_gtk = make_ap_data_ccmp(bssid, bcast, bssid, gtk, 1, 10, llc_rx, sizeof(llc_rx), false, 0);
     sta.rx_80211_frame(rx_gtk.data(), rx_gtk.size(), -42, 253);
     CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 60 && eth_rx[0] == 0xFF && eth_rx[14] == 0xCC);
+
+    CHECK(sta.rx_group_ok == 1);
+    sta.rx_80211_frame(rx_gtk.data(), rx_gtk.size(), -42, 254);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_group_pn == 1);
+    rx_gtk.back() ^= 1;
+    sta.rx_80211_frame(rx_gtk.data(), rx_gtk.size(), -42, 255);
+    WifiStatus status{};
+    sta.get_status(&status);
+    CHECK(!sta.rx_eth_has_pending() && status.rx_group_invalid == 1 && status.rx_group_ok == 1);
+    CHECK(status.rx_group_pn == 1 && status.rx_unicast_pn == 1 && !status.rx_unicast_invalid);
+
+    // Match the non-QoS group frame shape seen on the 8265, including More Data.
+    uint8_t group_llc[208]{};
+    std::memcpy(group_llc, llc_rx, sizeof(llc_rx));
+    auto group = make_ap_data_ccmp(bssid, bcast, bssid, gtk, 1, 11, group_llc, sizeof(group_llc));
+    group[1] |= 0x20;
+    CHECK(group.size() == 24 + 224 && rd_le16(group.data()) == 0x6208);
+    sta.rx_80211_frame(group.data(), group.size(), -42, 256);
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 214 && sta.rx_group_ok == 2);
 
     // Reconnect while connected to an uncached AP2 -> must deauth & scan!
     CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("OtherAP"), 7, 300) == 0);
@@ -709,6 +730,48 @@ void test_passive_dual_band() {
     }
 }
 
+void test_rx_burst() {
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 1}, ap[6] = {2, 0, 0, 0, 0, 2};
+    const uint8_t llc[] = {0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0};
+    struct Burst {
+        std::vector<uint8_t> frame;
+        unsigned consumed = 0;
+    } burst{make_ap_data_plain(ap, mac, ap, llc, sizeof(llc), true)};
+    WifiSta sta;
+    MockRadio mr;
+    uint32_t rng = 123;
+    init_sta(sta, mr, rng, mac);
+    std::memcpy(sta.bssid, ap, 6);
+    sta.state = WifiState::kConnected;
+    sta.radio.ctx = &burst;
+    sta.radio.rx_80211 = [](void* ctx, const uint8_t** f, uint32_t* n, int16_t*, uint32_t*) {
+        auto& b = *static_cast<Burst*>(ctx);
+        if (b.consumed == 96) return false;
+        wr_le16(b.frame.data() + 22, b.consumed << 4);
+        b.frame.back() = b.consumed++;
+        *f = b.frame.data();
+        *n = b.frame.size();
+        return true;
+    };
+    BlockAck ba{};
+    ba.rx = true;
+    sta.radio.ba = &ba;
+    sta.poll_rx(0);
+    CHECK(burst.consumed == kEthRxSlots - ba.rx_window);
+    // Disable reordering with packets still queued. Only the ring sentinel
+    // needs to remain free once the agreement is gone.
+    ba.rx = false;
+    sta.poll_rx(1);
+    CHECK(burst.consumed == kEthRxSlots - 1);
+    for (unsigned i = 0; i < 96; ++i) {
+        sta.poll_rx(i + 2);
+        const volatile uint8_t* frame;
+        uint32_t len, token;
+        CHECK(sta.rx_eth_pop(&frame, &len, &token) && len == 15 && frame[14] == i);
+    }
+    CHECK(!sta.rx_eth_has_pending() && burst.consumed == 96);
+}
+
 void test_block_ack() {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1}, ap[6] = {2, 0, 0, 0, 0, 2};
     WifiSta sta;
@@ -736,7 +799,13 @@ void test_block_ack() {
     CHECK(!ba.tx && ba.pending);
     --f[26];
     send();
-    CHECK(ba.tx && !ba.pending);
+    CHECK(ba.tx && !ba.pending && !ba.tx_amsdu);
+    uint8_t eth[1514]{};
+    std::memcpy(eth, ap, 6);
+    std::memcpy(eth + 6, mac, 6);
+    eth[12] = 8;
+    CHECK(sta.tx_eth(eth, sizeof(eth)) && !sta.subframes);
+    CHECK(!(mr.tx_log.back().data[24] & 0x80));
     f[25] = 0;
     wr_le16(f.data() + 27, 0x406); // unsupported TID
     wr_le16(f.data() + 31, 4094 << 4);
@@ -806,6 +875,22 @@ void test_block_ack() {
     wr_le16(f.data() + 31, 0);
     sta.rx_80211_frame(f.data(), f.size(), -40, 602);
     CHECK(!ba.tx);
+
+    sta.disconnect();
+    sta.state = WifiState::kConnected;
+    std::memcpy(sta.bssid, ap, 6);
+    sta.phy = Phy::Vht;
+    sta.tick(700);
+    CHECK(ba.pending && (mr.tx_log.back().data[27] & 1));
+    f[26] = ba.token;
+    wr_le16(f.data() + 29, 0x403);
+    sta.rx_80211_frame(f.data(), f.size(), -40, 701);
+    CHECK(ba.tx && ba.tx_amsdu);
+    CHECK(sta.tx_eth(eth, 60) && !sta.subframes);
+    CHECK(sta.tx_eth(eth, sizeof(eth)) && sta.tx_eth(eth, sizeof(eth)));
+    CHECK(sta.flush_tx() && (mr.tx_log.back().data[24] & 0x80));
+    sta.disconnect();
+    CHECK(!ba.tx && !ba.tx_amsdu);
 }
 
 void test_wide_channels() {
@@ -1028,6 +1113,7 @@ int main() {
     test_disassoc_during_auth();
     test_wide_channels();
     test_ht_amsdu();
+    test_rx_burst();
     test_block_ack();
     test_rate_8265();
     test_passive_dual_band();

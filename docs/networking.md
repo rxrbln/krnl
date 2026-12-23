@@ -335,9 +335,12 @@ repeated retries lower the rate. Management uses the lowest common OFDM rate.
 
 The station requests immediate Block Ack for best-effort traffic (TID 0).
 It reorders up to 16 frames and skips missing sequence numbers after 50 ms.
-Firmware can combine multiple MPDUs from a transmit batch. Without a TX
-agreement the stack can instead combine up to eight unicast Ethernet
-packets in a single A-MSDU of at most 3839 bytes.
+Firmware can combine multiple MPDUs from a transmit batch. If the AP
+accepts the A-MSDU bit in the transmit Block Ack agreement, the station
+can also combine unicast Ethernet frames of at least 1024 bytes within
+each MPDU. Smaller packets, including TCP ACKs, stay independent on this
+queue. Without a transmit agreement the stack can combine up to eight
+unicast Ethernet packets in a single A-MSDU of at most 3839 bytes.
 
 In the status file, `tx_rate` is the selected PHY rate in whole Mb/s.
 `VHT80 nss=2` describes the negotiated limits. The latest firmware
@@ -350,6 +353,12 @@ aggregates the transmit report gives the initial rate. `rx80` counts
 Block Ack notifications, and `reorder` counts frames entering the receive
 window. A single ping at a time may leave both `ampdu` and `ack` at zero.
 `tx_amsdu` and `rx_amsdu` count assembled and received A-MSDUs.
+
+When `rx_crypto_err` is nonzero, the software station reports accepted
+protected group frames in `rx_group_ok`. The `rx_replay_group` and
+`replay_unicast` counters count frames rejected by packet-number checks.
+`invalid_group` and `invalid_unicast` count failures to open protected
+data frames. Handshake errors also contribute to the total.
 
 ## 6. WireGuard
 
