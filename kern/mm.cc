@@ -506,6 +506,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     pci_enable_bridges(d);
                     info.irq = g_hal->msi_free && pci_configure_msi(g_pci_devs[i]) ? d.irq : 0;
                 }
+                info.msix_enabled = d.msi_enabled && info.irq < g_irq_lines.size() && g_irq_lines[info.irq].msi == kMsiX;
                 // SMBus hosts (PIIX4 PM function, AMD FCH) and CardBus bridges decode I/O ports outside standard BARs.
                 const bool owned_smbus = d.owner_pid != 0 && d.owner_pid == t->pid &&
                     ((d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u));

@@ -70,6 +70,8 @@ struct NvmeDev {
     uint32_t  lba_shift = 9;  // log2(sector_size): 9 = 512 B, 12 = 4096 B
     uint32_t  io_timeouts = 0;
     bool      running = false;
+    bool      msix = false;
+    bool      poll_only = false;
     NvmeQueue admin, io;
     DmaMem    mem;
     uintptr_t data_va = 0, prp_va = 0;
@@ -156,7 +158,7 @@ bool nvme_execute(NvmeDev* d, abi::IoRing& ring, NvmeQueue& q, uint32_t ms) {
     q.failed = false;
     blk_mb();
     nv_w32(d->mmio, nvme_doorbell(d, q, false), q.tail);
-    return wait_done(ring, &q == &d->io ? &d->base.irq : nullptr, ms, [&] { return nvme_reap(d, ring, q); }) && !q.failed;
+    return wait_done(ring, &q == &d->io && !d->poll_only ? &d->base.irq : nullptr, ms, [&] { return nvme_reap(d, ring, q); }) && !q.failed;
 }
 
 bool nvme_wait_ready(NvmeDev* d, abi::IoRing& ring, bool ready) {
@@ -223,10 +225,10 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
     (void)nvme_execute(d, ring, d->admin, kIoTimeoutMs);
 
     NvmeSqe cq{};
-    cq.cdw0  = 0x05u; // create completion queue 1, contiguous and with interrupts
+    cq.cdw0  = 0x05u; // create contiguous completion queue 1
     cq.prp1  = d->io.cq_pa;
     cq.cdw10 = ((kQDepth - 1u) << 16) | 1u;
-    cq.cdw11 = 3u;
+    cq.cdw11 = d->poll_only ? 1u : 3u;
     (void)nvme_post(d->admin, cq);
     if (!nvme_execute(d, ring, d->admin, kIoTimeoutMs)) return false;
     NvmeSqe sq{};
@@ -237,7 +239,8 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
     (void)nvme_post(d->admin, sq);
     if (!nvme_execute(d, ring, d->admin, kIoTimeoutMs)) return false;
 
-    nv_w32(d->mmio, kRegIntmc, 1u);
+    // MSI-X uses its vector table for masking. INTMC is undefined in that mode.
+    if (!d->msix && !d->poll_only) nv_w32(d->mmio, kRegIntmc, 1u);
     d->running = true;
     return true;
 }
@@ -461,6 +464,9 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!dev) return nullptr;
     NvmeDev& d = *dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
+    d.msix = pinfo.msix_enabled;
+    // If MSI-X could not be routed, keep H10 I/O working without completion interrupts.
+    d.poll_only = !d.msix && pinfo.vendor == abi::kPciVendIntel && pinfo.device == abi::kPciDevIntelOptaneH10;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.dstrd_bytes = 4u << (static_cast<uint32_t>(cap >> 32) & 0xFu);
     const uint32_t to = static_cast<uint32_t>(cap >> 24) & 0xFFu; // CAP.TO, in units of 500 ms
@@ -513,7 +519,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.name = "nvme-pci";
     d.base.max_dma_bytes = kMaxDmaBytes;
     d.base.max_copy_bytes = 4096u;
-    d.base.irq.claim(ring, pinfo.irq);
+    if (!d.poll_only) d.base.irq.claim(ring, pinfo.irq);
     d.base.read_sector = nvme_read_sector;
     d.base.write_sector = nvme_write_sector;
     d.base.io_direct_batch = nvme_io_direct_batch;

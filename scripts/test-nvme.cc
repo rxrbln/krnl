@@ -33,6 +33,7 @@ struct Controller {
     uint64_t ready_at = 0, ready_takes = 1000;
     std::function<uint64_t()> latency = [] { return uint64_t{20}; }; // ~0 = never
     bool enabled = false, dead = false;
+    uint32_t cq_flags = 0;
     unsigned resets = 0, stale = 0, flushes = 0, shutdowns = 0;
 
     static uint32_t& reg(uintptr_t at) { return regs[at / 4u]; }
@@ -99,7 +100,13 @@ struct Controller {
             running.erase(running.begin() + static_cast<long>(i));
             const auto cid = static_cast<uint16_t>(c.q.cdw0 >> 16);
             if (c.sq == 0) {
-                ((c.q.cdw0 & 0xFFu) == 5u ? queues[1].cq : queues[1].sq) = c.q.prp1;
+                const auto op = c.q.cdw0 & 0xFFu;
+                if (op == 5u) {
+                    queues[1].cq = c.q.prp1;
+                    cq_flags = c.q.cdw11;
+                } else if (op == 1u) {
+                    queues[1].sq = c.q.prp1;
+                }
                 complete(0, cid, 0);
                 continue;
             }
@@ -121,6 +128,13 @@ std::vector<uint8_t> noise(size_t n) {
 int main() {
     abi::IoRing ring{};
     usr::ring_init(ring);
+    // The default fake reader returns a clock sample on every read. Simulate an absent /proc/cmdline.
+    fake::handler = [](const abi::Sqe& q, int32_t& result) {
+        if (static_cast<abi::OpCode>(q.opcode) != abi::OpCode::kOpen ||
+            std::string(reinterpret_cast<const char*>(q.addr), q.len) != "/proc/cmdline") return false;
+        result = abi::kErrNoEnt;
+        return true;
+    };
     fake::device = [] { nvme.step(); };
     const uint64_t cap = 15u | uint64_t{20} << 24; // 16 entries, ready within 10 s
     regs[0] = static_cast<uint32_t>(cap);
@@ -136,6 +150,7 @@ int main() {
     blk::BlkDev* d = blk::probe_nvme_pci(ring, pci);
     CHECK(d != nullptr);
     if (!d) return fake::result("nvme");
+    CHECK(nvme.cq_flags == 3 && regs[0x10 / 4] == 1);
     CHECK(nvme.resets == 1);
     nvme.resets = 0;
     nvme.ready_takes = 1000;
@@ -228,5 +243,25 @@ int main() {
     CHECK(second->sync(second, ring) && nvme.flushes == 1);
     second->release(second, ring);
     CHECK(nvme.shutdowns == 1 && !nvme.enabled && fake::dma_bytes == before);
+    // Both H10 functions use MSI-X when routed, otherwise the I/O CQ must not raise interrupts.
+    pci.vendor = abi::kPciVendIntel;
+    pci.device = abi::kPciDevIntelOptaneH10;
+    for (bool msix : {false, true}) {
+        nvme = Controller{};
+        for (auto& r : regs) r = 0;
+        regs[0] = static_cast<uint32_t>(cap);
+        pci.msix_enabled = msix;
+        auto* disk = blk::probe_nvme_pci(ring, pci);
+        CHECK(disk != nullptr);
+        if (!disk) return fake::result("nvme");
+        CHECK(nvme.cq_flags == (msix ? 3u : 1u));
+        CHECK(regs[0x10 / 4] == 0);
+        CHECK(disk->irq.id == (msix ? pci.irq : 0u));
+        char sector[512]{};
+        CHECK(disk->read_sector(disk, ring, 0, sector, sizeof(sector)));
+        CHECK(disk->read_sector(disk, ring, 1, sector, sizeof(sector)));
+        disk->release(disk, ring);
+        CHECK(fake::dma_bytes == before);
+    }
     return fake::result("nvme");
 }

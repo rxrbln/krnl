@@ -127,7 +127,8 @@ struct PciDevInfo {
     uint8_t  rev;
     uint8_t  present;
     uint8_t  fb_boot_bar;    // BAR holding the firmware framebuffer (valid if fb_boot_off != ~0)
-    uint8_t  pad[3];
+    uint8_t  msix_enabled; // the assigned interrupt uses MSI-X
+    uint8_t  pad[2];
     uint32_t irq;            // 0 = none
     uint32_t owner_pid;
     PciBar   bar[kPciNumBars];
@@ -295,6 +296,7 @@ constexpr uint16_t kPciDevIntelI440FX      = 0x1237u;
 constexpr uint16_t kPciDevIntelPiix3Isa    = 0x7000u;
 constexpr uint16_t kPciDevIntelPiix3Ide    = 0x7010u;
 constexpr uint16_t kPciDevIntelPiix4Acpi   = 0x7113u;
+constexpr uint16_t kPciDevIntelOptaneH10   = 0x0975u;
 constexpr uint16_t kPciDevIntelIch9Ahci    = 0x2922u;
 constexpr uint16_t kPciDevIntelIchAc97     = 0x2415u; // Intel 82801AA AC'97 Audio (QEMU -device AC97)
 constexpr uint16_t kPciDevIntelIch2Ac97    = 0x2445u; // Intel 82801BA/BAM AC'97 Audio

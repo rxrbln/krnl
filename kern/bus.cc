@@ -54,7 +54,10 @@ bool pci_configure_msi(PciDevice& d) {
         return false;
     }
     hal::MsiRoute route{};
-    if (d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+    // The Optane side of the H10 stops completing reads with MSI. Both functions share a PCI ID.
+    const bool h10 = d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelOptaneH10;
+    const bool has_msi = d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u;
+    if (has_msi && !h10) {
         const uint32_t mc = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap) >> 16;
         const bool is64 = (mc & (1u << 7)) != 0u;
         if (!alloc_msi(&route)) return false;
@@ -119,6 +122,11 @@ bool pci_configure_msi(PciDevice& d) {
             const uint32_t new_cmd = (cmd & 0xFFFFu) | abi::kPciCmdMemSpace | (1u << 10);
             g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, new_cmd);
             d.cmd = static_cast<uint16_t>(new_cmd);
+            if (has_msi) {
+                const uint32_t v = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap);
+                if (v & (1u << 16)) g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, v & ~(1u << 16));
+            }
+            ent[3] = 1u; // mask vector 0 while updating its address and data
             ent[0] = static_cast<uint32_t>(route.addr);
             ent[1] = static_cast<uint32_t>(route.addr >> 32);
             ent[2] = route.data;
