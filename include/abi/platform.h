@@ -36,6 +36,9 @@ inline constexpr uint32_t kDevMapPlatformRegion = 25;
 // addr/len = PlatformCall. The HAL decides per device kind which ops exist and checks their arguments.
 inline constexpr uint32_t kDevMapPlatformCall = 27;
 inline constexpr uint32_t kPlatformCallDataMax = 512;
+// Firmware backlight, console servers only. aux[0] selects the operation.
+inline constexpr uint32_t kDevMapConsolePanel = 29;
+inline constexpr uint32_t kPanelProbe = 0, kPanelBlank = 1, kPanelWake = 2;
 inline constexpr uint32_t kDtNamesMax = 256;           // aux[2] stays below it
 inline constexpr uint32_t kDtNotPlatform = 0xFFFFFFFFu; // DtPhandleTarget::dev_index of other nodes
 enum PlatformDeviceKind : uint32_t {

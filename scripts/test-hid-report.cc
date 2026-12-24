@@ -6,6 +6,8 @@
 // every truncation and random changes of them, and feeds random reports (build with -fsanitize=address,undefined).
 
 #include "core/hid_input.h"
+#include "hid-srv/display_idle.h"
+#include "../kern/console_panel.h"
 #include "drivers/gameport/probe.h"
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +45,50 @@ void expect(const char* what, const std::string& got, const std::string& want) {
     const bool ok = got == want;
     g_failed += !ok;
     std::cout << (ok ? "ok   " : "FAIL ") << what << (ok ? "" : ": got \"" + got + "\", want \"" + want + "\"") << "\n";
+}
+
+void display_idle() {
+    using Type = abi::InputEvType;
+    auto check = [](const char* name, bool ok) { expect(name, ok ? "yes" : "no", "yes"); };
+    for (uint32_t initial : {0xabcd0007u, 0x67u}) {
+        uint32_t edp = 0x82000002, control = initial;
+        kern_int::ConsolePanel panel{&edp, &control};
+        hid::DisplayIdle idle;
+        auto set = [&](bool dark) { return dark ? panel.blank(13) : panel.wake(); };
+        auto event = [&](Type type, int value) { idle.input({static_cast<uint16_t>(type), 0, value, 0, 0, 0}); };
+        const uint64_t base = 0xffffffffull - 100;
+        check("idle: 10 minutes", idle.update(base, set) == 600000);
+        event(Type::kSync, 0);
+        event(Type::kRel, 0);
+        check("idle: no spurious activity", idle.update(base + 599999, set) == 1 && control == initial);
+        check("idle: backlight only", !idle.update(base + 600000, set) && control == (initial & ~4u));
+        check("idle: stays off", !idle.update(base + 700000, set) && idle.dark);
+        event(Type::kKey, 1);
+        check("idle: key wake", idle.update(base + 700001, set) == 600000 && control == initial);
+        check("idle: configure", idle.configure("3\n", 2) && idle.update(0, set) == 3000);
+        check("idle: invalid input", !idle.configure("86401", 5) && !idle.configure("-1", 2) &&
+              !idle.configure("\n", 1) && !idle.configure("1x", 2) && idle.seconds == 3);
+        for (auto type : {Type::kRel, Type::kAbs, Type::kBtn}) {
+            event(type, 1);
+            check("idle: restart", idle.update(2000, set) == 3000 && idle.update(4000, set) == 1000);
+            idle.update(5000, set);
+            event(type, 1);
+            check("idle: pointer wake", idle.update(5100, set) == 3000 && control == initial);
+        }
+        idle.update(8100, set);
+        event(Type::kKey, 0);
+        check("idle: retry failed wake", idle.update(8200, [](bool) { return false; }) == 100 && idle.dark);
+        check("idle: retry succeeds", idle.update(8300, set) == 3000 && !idle.dark);
+        idle.update(11300, set);
+        check("idle: disable wakes", idle.configure("0", 1) && !idle.update(11400, set) && control == initial);
+        check("idle: disabled", !idle.update(9999999, set) && control == initial);
+        check("idle: owner exit", panel.blank(13) && panel.owner == 13 && panel.wake() && !panel.owner && control == initial);
+        control &= ~4u;
+        check("idle: leave pre-existing darkness alone", !panel.blank(13) && panel.wake() && !(control & 4));
+        control = initial;
+        edp = 0;
+        check("idle: no eDP", !panel.blank(13) && control == initial);
+    }
 }
 
 void gameport() {
@@ -278,6 +324,7 @@ int main(int argc, char** argv) {
     pen();
     ignored();
     gameport();
+    display_idle();
     std::cout << (g_failed ? "FAILED" : "PASS") << "\n";
     return g_failed ? 1 : 0;
 }

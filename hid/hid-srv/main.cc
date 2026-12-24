@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/input.h"
+#include "abi/platform.h"
+#include "display_idle.h"
 #include "abi/modinfo.h"
 #include "common/open_files.h"
 #include "common/ready_files.h"
@@ -73,6 +75,7 @@ struct EventQueue {
 };
 
 struct HidState {
+    hid::DisplayIdle display;
     EventQueue<64> kbd;
     EventQueue<64> mouse;
     EventQueue<16> media;
@@ -82,6 +85,7 @@ struct HidState {
 
 void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
     auto& state = *static_cast<HidState*>(ctx);
+    state.display.input(ev);
     if (hid::speaker_key(ev.code) || hid::brightness_direction(ev.code)) {
         if (ev.value == 1 && (ev.code != hid::kSpeakerMute || !state.mute_down)) state.media.push(ev);
         if (ev.code == hid::kSpeakerMute) state.mute_down = ev.value != 0;
@@ -93,7 +97,9 @@ void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
 }
 
 void sink_push_mouse(void* ctx, const abi::InputEvent& ev) {
-    static_cast<HidState*>(ctx)->mouse.push(ev);
+    auto& state = *static_cast<HidState*>(ctx);
+    state.display.input(ev);
+    state.mouse.push(ev);
 }
 
 bool parse_hex_byte(const char* s, size_t len, size_t* pos, uint8_t* out) {
@@ -166,6 +172,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
+    auto panel = [&](uint32_t op) {
+        auto q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapConsolePanel, 107);
+        q.aux[0] = op;
+        return usr::ring_call(ring, q) == 0;
+    };
+    const bool have_panel = hw_poll && panel(abi::kPanelProbe);
+    auto& idle = state.display;
     uint32_t kbd_clients = 0, mouse_clients = 0;
     int32_t consctl_fd = -1;
     const auto forward_to_cons = [&]() {
@@ -226,10 +239,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         // Joystick reads sample directly. Only keyboard readers need periodic events.
         if (kbd_clients && gp && gp->poll) {
+            const bool activity = idle.activity;
             gp->poll(gp, sink);
+            idle.activity = activity; // gameport buttons can also emit terminal keys
             if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = 20u;
+            }
+        }
+        // Share the driver's wait. Queues, remote output and status reads do not restart the timer.
+        if (have_panel && (idle.seconds || idle.dark)) {
+            uint64_t sec;
+            uint32_t ns;
+            if (usr::clock_monotonic(ring, &sec, &ns)) {
+                const uint32_t delay = idle.update(sec * 1000 + ns / 1000000, [&](bool dark) {
+                    return panel(dark ? abi::kPanelBlank : abi::kPanelWake);
+                });
+                if (delay && (!(recv.op_flags & abi::kIpcRecvTimeout) || delay < recv.aux[1])) {
+                    recv.op_flags |= abi::kIpcRecvTimeout;
+                    recv.aux[1] = delay;
+                }
             }
         }
         polled.update(ring, events_of);
@@ -308,7 +337,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_js && gp && buf) {
+                const bool activity = idle.activity;
                 if (gp->poll) gp->poll(gp, sink);
+                idle.activity = activity;
                 char out[128];
                 const size_t p = usr::fmt_buf(
                     out, "drv=%s io=0x%x btn=0x%x x1=%u y1=%u x2=%u y2=%u\n",
@@ -326,6 +357,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     static_cast<unsigned>(state.kbd.count()),
                     static_cast<unsigned>(state.mouse.count()),
                     drv ? drv->kbd_irq : 0u, drv ? drv->mouse_irq : 0u, drv ? drv->poll_ms : 0u);
+                if (have_panel) p = usr::fmt_append(out, p, " blank_s=%u backlight=%s", idle.seconds, idle.dark ? "off" : "on");
                 if (drv && drv->ps2_aux) {
                     p = usr::fmt_append(
                         out, p, " aux_ack=%u aux_packets=%u aux_stream_ack=%u aux_bytes=%u aux_errors=%u aux_unsynced=%u aux_moves=%u",
@@ -367,7 +399,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     return (msg.len == len || (msg.len == len + 1 && buf[len] == '\n')) &&
                            starts_with(buf, msg.len, name);
                 };
-                if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
+                if (starts_with(buf, msg.len, "blank ") || cmd("wake")) {
+                    if (msg.client_uid != 0) reply_code = abi::kErrPerm;
+                    else if (!have_panel) reply_code = abi::kErrNotImpl;
+                    else if (!cmd("wake") && !idle.configure(buf + 6, msg.len - 6)) reply_code = abi::kErrInval;
+                    else {
+                        idle.activity = true;
+                        reply_code = static_cast<int32_t>(msg.len);
+                    }
+                } else if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
                     if (msg.client_uid != 0) {
                         reply_code = abi::kErrPerm;
                     } else {

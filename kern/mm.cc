@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "console_panel.h"
 
 namespace kern_int {
 
@@ -323,7 +324,36 @@ static int32_t lookup_rc(hal::fdt::Lookup rc) {
          : rc == hal::fdt::Lookup::kMalformed ? abi::kErrInval : abi::kErrNoEnt;
 }
 
+// Only the firmware console may blank an unclaimed eDP panel. Remember who
+// cleared the backlight bit so a dead input server cannot strand a dark screen.
+static ConsolePanel panel;
+
+static int32_t console_panel(Task* t, uint64_t op) {
+    constexpr uint32_t caps = kCapConsole | kCapServer;
+    if ((t->caps & caps) != caps) return abi::kErrPerm;
+    if (panel.owner && panel.owner != t->pid) return abi::kErrBusy;
+    if (op == abi::kPanelWake) return panel.wake() ? 0 : abi::kErrIo;
+    if (op != abi::kPanelProbe && op != abi::kPanelBlank) return abi::kErrInval;
+    if (!g_boot->fb_phys || !g_hal->map_mmio) return abi::kErrNotImpl;
+    for (const auto& d : g_pci_devs) {
+        if (d.bus || d.slot != 2 || d.func || d.cls != abi::kPciClassDisplay || d.vendor != abi::kPciVendIntel ||
+            (d.device != 0x5916 && d.device != 0x3ea0)) continue;
+        if (d.owner_pid || d.dma_pid) return abi::kErrBusy;
+        const auto& bar = d.bars[0];
+        if (!bar.addr || (bar.flags & abi::kPciBarIo) || bar.size < 0xc8000 || !(d.cmd & abi::kPciCmdMemSpace))
+            return abi::kErrNotImpl;
+        const auto base = g_boot->pci_mem_phys + bar.addr;
+        if (!panel.edp) panel.edp = static_cast<volatile uint32_t*>(g_hal->map_mmio(base + ConsolePanel::kEdp, 4));
+        if (!panel.control) panel.control = static_cast<volatile uint32_t*>(g_hal->map_mmio(base + ConsolePanel::kControl, 4));
+        if (!panel.ready()) return abi::kErrNotImpl;
+        if (op == abi::kPanelProbe) return 0;
+        return panel.blank(t->pid) ? 0 : abi::kErrIo;
+    }
+    return abi::kErrNotImpl;
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kDevMapConsolePanel) return console_panel(t, sqe.aux[0]);
     if (sqe.op_flags == abi::kDevMapDtProp || sqe.op_flags == abi::kDevMapDtPhandle) return dt_prop_op(t, sqe);
     if (sqe.op_flags == abi::kDevMapGpuTlbi) return gpu_tlbi_op(t, sqe);
     if (sqe.op_flags == abi::kDevMapPlatformCall) return platform_call_op(t, sqe);
@@ -453,6 +483,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
+                if (sqe.op_flags == 3 && d.cls == abi::kPciClassDisplay && !panel.wake()) return abi::kErrIo;
                 if (sqe.op_flags == abi::kDevMapPciDmaOn) return pci_start_dma(g_pci_devs[i]);
                 if (sqe.op_flags == 4) {
                     if (sqe.len < sizeof(uint32_t) || !g_hal->pci_read32) return abi::kErrInval;
@@ -1606,6 +1637,7 @@ hal::VirtAddr default_mmap_base() {
 // devmgr only considers unbound functions for automatic driver startup.
 void release_pci_bindings(uint32_t pid) {
     if (pid == 0) return;
+    if (pid == panel.owner) (void)panel.wake();
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
         PciDevice& d = g_pci_devs[i];
         const bool bound = d.owner_pid == pid;
