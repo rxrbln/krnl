@@ -865,6 +865,76 @@ void test_skl_wm() {
     CHECK(!skl_watermarks(lat, m, 10, w)); // level 0 needs 10 blocks below the allocation
 }
 
+// Firmware linear scanout, both direct and upscaled. The model latches the surface at 60 Hz.
+void test_firmware_wm(bool scaled) {
+    g_card.regs.assign(g_card.regs.size(), 0);
+    g_card.step = 100;
+    Model m(false);
+    Device d;
+    auto at = Model::at;
+    at(0x41000) = 1u << 31;
+    at(reg::kDdiFuncCtlEdp) = 0x82000002;
+    at(reg::kPipeConf + reg::kTransEdp) = 0xc0000000;
+    at(reg::kHtotal + reg::kTransEdp) = scaled ? 0x8c9077f : 0x81f077f;
+    at(reg::kVtotal + reg::kTransEdp) = scaled ? 0x46b0437 : 0x4750437;
+    at(reg::kPlaneCtl) = reg::kPlaneEnable | reg::kFmtXrgb8888Gen9;
+    at(reg::kPsCtrl) = 0x90800000;
+    at(reg::kPsWinSize) = 1920u << 16 | 1080;
+    at(reg::kPlaneStride) = scaled ? 64 : 120;
+    at(reg::kPlaneSize) = scaled ? 0x2ff03ff : 0x437077f;
+    at(reg::kPipeSrc) = scaled ? 0x3ff02ff : 0x77f0437;
+    at(reg::kPlaneBufCfg) = 445u << 16;
+    at(reg::kWmLinetime) = scaled ? 118 : 117;
+    at(reg::kPlaneSurf) = at(reg::kPlaneSurfLive) = 0x40000;
+    at(reg::kPlaneWm) = 0x80004004;
+    for (unsigned i = 1; i < 8; ++i) at(reg::kPlaneWm + 4 * i) = 0x4007;
+    m.live_flags = 32;
+    m.lat_sets[0] = 0x1e1a1100;
+    m.lat_sets[1] = 0x61514b3d;
+    wm::Plan plan;
+    using Result = wm::Plan::Result;
+    CHECK(plan.prepare(d));
+    CHECK(plan.target[0] == 0x80004004 && plan.target[1] == (scaled ? 0x80008014u : 0x80008018u));
+    CHECK(plan.target[7] == (scaled ? 0x8001c041u : 0x8001c071u));
+    m.logging = true;
+    CHECK(plan.apply(d) == Result::Applied && plan.matches(d, plan.target));
+    CHECK(m.log.size() == 8 && m.log.back().first == reg::kPlaneSurf && m.log.back().second == 0x40000);
+    for (unsigned i = 0; i < 7 && i < m.log.size(); ++i) CHECK(m.log[i].first == reg::kPlaneWm + 4 * (i + 1));
+    CHECK(!wm::Plan{}.prepare(d));
+    CHECK(plan.restore(d) && plan.matches(d, plan.original));
+    m.log.clear();
+    at(reg::kPsWinSize) = 640u << 16 | 480;
+    CHECK(!plan.prepare(d) && m.log.empty());
+    at(reg::kPsWinSize) = 1920u << 16 | 1080;
+    at(reg::kCurCntr) = 7;
+    CHECK(plan.apply(d) == Result::Skipped && !plan.prepare(d) && m.log.empty());
+    at(reg::kCurCntr) = 0;
+    at(reg::kPlaneBufCfg) = 7u << 16;
+    CHECK(!plan.prepare(d));
+    at(reg::kPlaneBufCfg) = 445u << 16;
+    at(reg::kPcodeMailbox) = reg::kPcodeBusy;
+    CHECK(!plan.prepare(d));
+    at(reg::kPcodeMailbox) = 0;
+    at(reg::kWmLinetime) = 100;
+    CHECK(!plan.prepare(d));
+    at(reg::kWmLinetime) = scaled ? 118 : 117;
+    CHECK(plan.prepare(d));
+    // Drop one watermark write. Verification must put the original table back.
+    g_card.written = [](uint32_t r, uint32_t v) {
+        if (r == reg::kPlaneWm + 4 && (v & reg::kSklWmEnable)) Model::at(r) = 0;
+        Model::self->written(r, v);
+    };
+    CHECK(plan.apply(d) == Result::Restored && plan.matches(d, plan.original));
+    g_card.written = [](uint32_t r, uint32_t v) { Model::self->written(r, v); };
+    d.chip.device = scaled ? 0x5916 : 0x3ea0;
+    d.chip.platform = scaled ? Platform::kKbl : Platform::kCfl;
+    d.info_hw = &platform_info(d.chip.platform);
+    d.disp.mode = ~0u;
+    display_hooks(d);
+    CHECK(plan.matches(d, plan.target));
+    g_card.step = 0;
+}
+
 // SKL memory latencies over the mailbox: level 5 reads 0, so 5-7 are invalid; level 0 reads 0, so 2 us more each
 void test_skl_latency() {
     g_card.regs.assign(g_card.regs.size(), 0);
@@ -1348,6 +1418,8 @@ int main() {
     test_modeset_tmds(false);
     test_modeset_dp();
     test_skl_wm();
+    test_firmware_wm(false);
+    test_firmware_wm(true);
     test_skl_latency();
     test_panel_pwm();
     test_skl_tmds(true);

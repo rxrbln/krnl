@@ -16,23 +16,7 @@ namespace {
 constexpr uint32_t kDdbBlocks = 892;          // vol 12 p.164: blocks 0-891 for the driver
 constexpr uint32_t kCursorBlocks = 32;        // p.165 single pipe
 constexpr uint32_t kMinBlocks = 8;            // linear and X tiled planes
-constexpr uint32_t kMaxLines = 31;            // p.194
-constexpr uint32_t kSagvBlock10 = 300;        // p.200: 30 us
-constexpr uint32_t kPcodeUs = 150, kSagvUs = 1000, kLatencyUs = 100; // p.198-199
 constexpr uint32_t kLockUs = 5000;            // the PRM gives no lock timeout
-
-uint64_t ceil_div(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
-
-// One GT driver mailbox command, data0 in and out; false on a timeout or an error code
-bool pcode(Device& d, uint32_t cmd, uint32_t& data0, uint32_t timeout_us) {
-    if (!d.wait(reg::kPcodeMailbox, reg::kPcodeBusy, 0, kPcodeUs)) return false;
-    d.wr(reg::kPcodeData0, data0);
-    d.wr(reg::kPcodeData1, 0);
-    d.wr(reg::kPcodeMailbox, reg::kPcodeBusy | cmd);
-    if (!d.wait(reg::kPcodeMailbox, reg::kPcodeBusy, 0, timeout_us) || d.rd(reg::kPcodeMailbox)) return false;
-    data0 = d.rd(reg::kPcodeData0);
-    return true;
-}
 
 // A DPLL that another enabled DDI takes its clock from
 bool dpll_used(const Device& d, uint32_t n, uint32_t port) {
@@ -44,66 +28,29 @@ bool dpll_used(const Device& d, uint32_t n, uint32_t port) {
 
 } // namespace
 
-// Vol 12 p.193-195 for one linear XRGB8888 plane of the mode's width: levels in 0.1 us, 0 invalid from level 1 up
 bool skl_watermarks(const uint16_t lat10[8], const modes::ModeTiming& m, uint32_t alloc, SklWm& out) {
-    out = {};
-    if (!m.clock || !m.htotal || !m.hdisplay) return false;
-    out.linetime = static_cast<uint32_t>(ceil_div(uint64_t{m.htotal} * 8000, m.clock));
-    if (out.linetime > 0x1ff) out.linetime = 0x1ff;
-    const uint64_t bpl = ceil_div(uint64_t{m.hdisplay} * 4, 512);
-    uint64_t blocks0 = 0, lines0 = 0;
-    for (uint32_t l = 0; l < 8; ++l) {
-        if (l && !lat10[l]) break;
-        // method 1 = lat * rate * 4 / 512 as num1 / kDen1, method 2 = ceil(lat * rate / htotal) * blocks per line
-        constexpr uint64_t kDen1 = 512 * 10000;
-        const uint64_t num1 = uint64_t{lat10[l]} * m.clock * 4;
-        const uint64_t m2 = ceil_div(uint64_t{lat10[l]} * m.clock, uint64_t{10000} * m.htotal) * bpl;
-        uint64_t blocks, lines;
-        if (alloc >= bpl && m2 * kDen1 < num1) blocks = m2 + 1, lines = ceil_div(m2, bpl);
-        else blocks = ceil_div(num1, kDen1) + 1, lines = ceil_div(num1, kDen1 * bpl);
-        if (l) {
-            ++blocks;
-            if (blocks < blocks0) blocks = blocks0;
-            if (lines < lines0) lines = lines0;
-        } else {
-            blocks0 = blocks, lines0 = lines;
-        }
-        if (blocks >= alloc || lines > kMaxLines) break;
-        out.level[l] = reg::kSklWmEnable | static_cast<uint32_t>(lines) << reg::kSklWmLinesShift | static_cast<uint32_t>(blocks);
-        if (lat10[l] >= kSagvBlock10) out.sagv = true;
-    }
-    return out.level[0] != 0;
+    return wm::linear(lat10, m.clock, m.htotal, m.hdisplay, alloc, out);
 }
 
-// Memory latencies from the mailbox (vol 12 p.199-200), with 2 us more on each valid level when level 0 reads 0
 bool skl_latencies(Device& d, uint16_t lat10[8]) {
-    for (uint32_t set = 0; set < 2; ++set) {
-        uint32_t v = set;
-        if (!pcode(d, reg::kPcodeReadLatency, v, kLatencyUs)) return false;
-        for (uint32_t i = 0; i < 4; ++i) lat10[set * 4 + i] = static_cast<uint16_t>((v >> i * 8 & 0xff) * 10);
-    }
-    uint32_t valid = 1; // a level of 0 from 1 up makes it and all above invalid
-    while (valid < 8 && lat10[valid]) ++valid;
-    const uint16_t add = lat10[0] ? 0 : 20;
-    for (uint32_t l = 0; l < 8; ++l) lat10[l] = l < valid ? static_cast<uint16_t>(lat10[l] + add) : 0;
-    return true;
+    return wm::latencies(d, lat10);
 }
 
 // Off before planes that cannot hide its 30 us block time, else on (vol 12 p.197-198)
 void skl_sagv(Device& d, bool on) {
     if (on) {
         uint32_t v = 3;
-        if (d.wait(reg::kPcodeMailbox, reg::kPcodeBusy, 0, kPcodeUs)) {
+        if (d.wait(reg::kPcodeMailbox, reg::kPcodeBusy, 0, wm::kPcodeUs)) {
             d.wr(reg::kPcodeData0, v);
             d.wr(reg::kPcodeData1, 0);
             d.wr(reg::kPcodeMailbox, reg::kPcodeBusy | reg::kPcodeSagv); // no wait for completion
         }
         return;
     }
-    const uint64_t end = d.sys.now_us() + kSagvUs;
+    const uint64_t end = d.sys.now_us() + wm::kSagvUs;
     do {
         uint32_t v = 0;
-        if (pcode(d, reg::kPcodeSagv, v, kPcodeUs) && (v & 1)) return;
+        if (wm::pcode(d, reg::kPcodeSagv, v, wm::kPcodeUs) && (v & 1)) return;
     } while (d.sys.now_us() < end);
     d.log("modeset: SAGV did not disable");
 }

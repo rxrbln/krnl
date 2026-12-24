@@ -400,6 +400,15 @@ void display_dp(Device& d) {
 
 void display_hooks(Device& d) {
     if (d.chip.platform == Platform::kChv) return chv_display_hooks(d);
+    if (wm::supported(d.chip.device) && !d.disp.pipe) {
+        wm::Plan plan;
+        if (plan.prepare(d)) {
+            const auto result = plan.apply(d);
+            if (result == wm::Plan::Result::Applied) d.log("display: enabled low power watermarks");
+            if (result == wm::Plan::Result::Restored) d.log("display: restored firmware watermarks after failed verification");
+            if (result == wm::Plan::Result::RestoreFailed) d.log("display: watermark restore not verified");
+        }
+    }
     if (d.disp.mode == reg::kDdiModeHdmi || d.disp.mode == reg::kDdiModeDvi) display_edid(d, intel::kGmbusPch, ddc_pin(d, d.disp.port));
     else if (d.disp.mode == reg::kDdiModeDpSst) display_dp(d);
     if (!d.disp.edid.empty() && !modes::edid_parse(d.disp.edid.data(), d.disp.edid.size(), d.disp.info)) d.disp.info.valid = false;

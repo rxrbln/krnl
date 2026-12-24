@@ -15,6 +15,7 @@
 #include "drivers/intel-common/io.h"
 #include "core/mem.h"
 #include "ids.h"
+#include "watermarks.h"
 #include "ppgtt.h"
 #include "topology.h"
 
@@ -120,13 +121,6 @@ struct BdwWm {
     uint32_t pipe = 0;      // WM_PIPE
     uint32_t lp[3]{};       // WM_LP1-3, 0 if disabled
     uint32_t linetime = 0;  // WM_LINETIME
-};
-
-// SKL watermarks of one universal plane (SKL vol 12 p.192-199)
-struct SklWm {
-    uint32_t level[8]{};    // PLANE_WM levels 0-7
-    uint32_t linetime = 0;  // WM_LINETIME
-    bool sagv = false;      // a level of at least the SAGV block time is enabled
 };
 
 struct Device : FbDev, intel::Io {

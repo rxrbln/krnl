@@ -708,6 +708,9 @@ SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
 ifneq ($(INTERACTIVE)$(GUI),00)
 ifneq ($(RIVR_TARGET),)
 BOOT_TOOLS := ps top uptime dmesg reboot poweroff login
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+BOOT_TOOLS += intelwm
+endif
 USER_ELFS += $(BOOT_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/ext2_sysinfo.elf
 BOOT_TOOL_FLAGS := '-DKRNL_BOOT_TOOLS(X)=$(foreach cmd,$(BOOT_TOOLS),X($(cmd)))' \
                    '-DKRNL_SYSINFO_TOOLS(X)=$(foreach cmd,$(SYSINFO_TOOLS),X($(cmd)))'
@@ -751,6 +754,7 @@ endif
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
+EXT2_CXX_TOOLS += intelwm
 endif
 ifneq ($(filter riscv64 aarch64,$(ARCH)),)
 EXT2_CXX_TOOLS += vrtl
@@ -2171,6 +2175,11 @@ $(USER_DIR)/ext2_powerstat.elf: user/ext2bin/powerstat.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_powerstat.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_powerstat.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_intelwm.elf: user/ext2bin/intelwm.cc gpu/drivers/intel-gen8/watermarks.h gpu/drivers/intel-gen8/regs.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_intelwm.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_intelwm.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2_lspci.elf: user/ext2bin/lspci.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

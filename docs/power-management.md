@@ -166,6 +166,35 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
   path was tested by turning CPUs off and on again at its entry.
 - HWP and the CPPC registers have not run on real hardware yet.
 
+## Intel Gen9 firmware display watermarks
+
+On Intel 5916 and 3ea0, the Gen9 driver checks the inherited display when it takes over.
+If firmware enabled only watermark level 0, higher levels can let the package stay idle
+longer between display fetches. The driver reads the memory latency table through PCODE,
+checks the line time against frame timestamps, and calculates levels that fit the existing
+display buffer. It keeps level 0, re-arms the same surface and checks the result after two
+frame boundaries. A failed check triggers restoration if the mode is still unchanged.
+
+This path supports a single progressive eDP panel on pipe A with one linear XRGB8888
+plane, including pipe upscaling. It skips legacy VGA, downscaling, active cursor or
+overlay planes and existing low power watermarks. It leaves the backlight, timings,
+buffer allocation and memory frequency policy alone.
+
+For the firmware framebuffer console, run the x86 tool from a privileged shell before
+starting a graphics server. Use a separate session for each command because `exec`
+replaces the shell.
+
+```sh
+exec /boot/intelwm         # inspect the proposed table without programming the plane
+exec /boot/intelwm test    # enable for 12 seconds, then restore
+exec /boot/intelwm apply   # leave enabled for this mode
+```
+
+Keep the console and mode unchanged during the test. Let the command finish so it can
+restore the table. To measure the effect, start `powerstat 10` in another session one
+second into the test, then compare with idle samples before and after it. A firmware
+reboot normally resets the table. A kexec handoff can retain it.
+
 ## Power and idle states: `powerstat`
 
 ```sh
