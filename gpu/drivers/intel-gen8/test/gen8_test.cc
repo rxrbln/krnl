@@ -185,9 +185,11 @@ struct Gpu {
                 CHECK(!(fw & kPteRw));
                 CHECK(d.ppgtt.lookup(at) == pte(fw & kPteAddr, false));
             }
-            const uint64_t at = kFb + d.fb_bytes;
-            const uint64_t sys = d.mmio.rd64(d.pte_base + at / kPage * 8);
-            CHECK(sys == pte(sys, false) && d.ppgtt.lookup(at) == pte(sys, true));
+            // Every pool page is eligible for direct scanout, including tiled shadows.
+            for (uint64_t at = kFb + d.fb_bytes; at < kFb + d.vram_bytes; at += kPage) {
+                const uint64_t sys = d.mmio.rd64(d.pte_base + at / kPage * 8);
+                CHECK(sys == pte(sys, false) && d.ppgtt.lookup(at) == sys);
+            }
             CHECK(!(d.ppgtt.lookup(24u << 20) & kPteRw));
         }
         CHECK(blt_init(d));

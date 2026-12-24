@@ -203,17 +203,12 @@ bool ppgtt_init(Device& d) {
     for (uint64_t at = 0; at < d.gtt_size; at += kPage) {
         uint64_t v = get_ggtt(d, at);
         if (v == scratch_pte(d) || !(v & kPteP)) continue;
-        // Firmware GGTT entries can lack the PPGTT write bit. Only the
-        // framebuffer taken over by this driver needs write access.
-        // On Gen9 the display can see stale lines with the firmware's
-        // cache bits. Keep those pages uncached even when
-        // a smaller mode later returns part of the framebuffer to the pool.
+        // Firmware entries may lack write permission. On Gen9 the display
+        // can miss dirty LLC lines, so use uncached pages for the boot
+        // surface and retain the uncached pool mappings from pool_init().
+        // Both linear buffers and Y-tiled render targets can reach the plane.
         if (at >= d.pool && at - d.pool < d.fb_bytes)
             v = d.verx10() == 90 ? pte(v, false) : v | kPteRw;
-        // Only driver-allocated system RAM can use the shared LLC. Keep
-        // the global aperture mapping and unrelated firmware entries intact.
-        else if (d.verx10() == 90 && d.info_hw->llc && at >= d.pool && at - d.pool < d.vram_bytes)
-            v = pte(v, true);
         if (!d.ppgtt.map(at, v)) return d.fail("ppgtt: out of memory");
     }
     d.log("ppgtt: tables ", d.ppgtt.pages());
