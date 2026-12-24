@@ -278,6 +278,12 @@ inline bool msr_counts_power(uint32_t msr) {
     }
 }
 
+// Package interrupt response time limits on Kaby Lake and Whiskey Lake mobile.
+inline bool irtl_allowed(const CpuIdent& id, uint32_t msr) {
+    return id.vendor == Vendor::kIntel && id.family == 6 && id.model == 0x8E &&
+           ((msr >= 0x60A && msr <= 0x60C) || (msr >= 0x633 && msr <= 0x635));
+}
+
 // MSRs that hardware monitoring and power management drivers may read.
 inline bool msr_allowed(uint32_t msr) {
     if (msr_writable(msr) || msr_counts_power(msr)) return true;

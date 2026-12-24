@@ -37,6 +37,26 @@ static std::string package(uint32_t model, Msrs m) {
 }
 
 int main() {
+    hal::x86::CpuIdent id{};
+    id.vendor = hal::x86::Vendor::kIntel;
+    id.family = 6;
+    id.model = 0x8E;
+    for (uint32_t msr : {0x60Au, 0x60Bu, 0x60Cu, 0x633u, 0x634u, 0x635u}) {
+        CHECK(hal::x86::irtl_allowed(id, msr));
+        CHECK(!hal::x86::msr_writable(msr) && !hal::x86::msr_allowed(msr));
+        auto other = id;
+        other.model = 0x9E;
+        CHECK(!hal::x86::irtl_allowed(other, msr));
+        other = id;
+        other.family = 15;
+        CHECK(!hal::x86::irtl_allowed(other, msr));
+        other = id;
+        other.vendor = hal::x86::Vendor::kAmd;
+        CHECK(!hal::x86::irtl_allowed(other, msr));
+    }
+    for (uint32_t msr : {0x609u, 0x60Du, 0x632u, 0x636u})
+        CHECK(!hal::x86::irtl_allowed(id, msr));
+
     Msrs m = {{0x10, 1000}, {0x60D, 1}, {0x3F8, 2}, {0x3F9, 3}, {0x3FA, 4}, {0x630, 5}, {0x631, 6}, {0x632, 7}, {0x606, 0xA1003},
               {0x611, 0xFFFFFFFF00000008}, {0x639, 9}, {0x641, 10}, {0x619, 11}, {0x614, 136}, {0xE2, 0x1E008004}};
     CHECK(package(0x2A, m) == "package=0 cpu=2 tsc=1000 c2=1 c3=2 c6=3 c7=4 shift=16 e_package=8 e_cores=9 e_graphics=10 tdp_mw=17000"

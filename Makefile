@@ -750,6 +750,7 @@ TESTS_RIVR_TOOLS :=
 endif
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
+EXT2_CXX_TOOLS += pmcstat
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
 ifneq ($(filter riscv64 aarch64,$(ARCH)),)
@@ -2167,10 +2168,10 @@ $(BENCH_ELFS): $(USER_DIR)/%.elf: user/bench/%.cc user/bench/bench_util.h user/c
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*.o $(LIBC_LIB)
 
-$(USER_DIR)/ext2_powerstat.elf: user/ext2bin/powerstat.cc $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/ext2_powerstat.elf $(USER_DIR)/ext2_pmcstat.elf: $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_powerstat.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_powerstat.o $(LIBC_LIB)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_$*.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2_lspci.elf: user/ext2bin/lspci.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

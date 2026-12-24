@@ -46,7 +46,7 @@ inline bool cpu_topology_op(CpuTopology* out) {
 }
 
 inline int32_t cpu_reg_read_op(uint32_t reg, uint64_t* out) {
-    if (!msr_allowed(reg)) return kHwRegDenied;
+    if (!msr_allowed(reg) && !irtl_allowed(identify(native_source()), reg)) return kHwRegDenied;
     if (!cpu_has_msr()) return kHwRegAbsent;
     return hal_rdmsr_safe(reg, out) == 0 ? kHwRegOk : kHwRegFault;
 }

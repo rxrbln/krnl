@@ -254,3 +254,44 @@ closed on one boot. The median package power was 2.48 W with a reader
 and 1.88 W without one. Median package C2 residency rose from 54.6% to
 86.2%. Package C3 through C10 stayed at zero. These readings cover the
 processor package only.
+
+## Intel PCH idle diagnostics with pmcstat
+
+Build with `make ARCH=x86_64 build/x86_64/user/ext2_pmcstat.elf`.
+Use a separate privileged login shell. An ordinary child loses the supervisor
+capability needed for PCI configuration reads and device mapping. The following
+command replaces the shell and ends that session after the snapshot.
+
+```sh
+exec /ext2/bin/pmcstat -q
+```
+
+Omit `-q` for an immediate snapshot. With `-q` the tool waits two seconds
+before sampling so that traffic from typing the command can subside. It
+reads the PMC without writing registers, changing the LTR ignore mask or
+arming the SLP_S0 debug latch.
+
+The supported LPC IDs are 8086:9d4e (Sunrise Point family, also check the
+8086:9d21 PMC PWRMBASE) and 8086:9d84 (Cannon Point, check the ACPI LPIT
+system memory counter). Both must confirm a PWRM base of 0xfe000000.
+
+- Each device's snoop and non-snoop latency tolerance reports are in
+  nanoseconds. A smaller value is more restrictive. `none` means no request,
+  zero is a valid request and `invalid` means a reserved scale.
+- The platform and aggregate words are raw. Do not infer a device latency
+  from them. A nonzero `ltr_ignore` mask means some requests may be ignored.
+- `ppfear` shows power gate acknowledgements for selected PCH domains.
+  An enabled domain alone does not identify a package C-state blocker.
+- `slp_s0_ticks` counts low-power S0 residency. The additional Cannon Point
+  debug bits may be stale or unlatched. Use `powerstat` for CPU package
+  residency and compare repeated samples before attributing a limit.
+
+On Intel family 6 model 0x8E, pmcstat also reads the package interrupt
+response time limits (IRTL) through CPU 0. Each line gives the package
+state, MSR number, raw value and limit in nanoseconds. Bit 15 enables
+the limit. Bits 9:0 give the count and bits 12:10 select a unit of
+1, 32, 1024, 32768, 1048576 or 33554432 ns. A disabled limit differs
+from a valid zero. Reserved units print as invalid. An unavailable read
+reports the kernel error, including -4 on older kernels that deny access.
+These limits inform package idle decisions. They do not measure wake
+latency or identify which device prevented a transition.
