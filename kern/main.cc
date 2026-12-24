@@ -218,9 +218,6 @@ kern::Vec<PciDevice> g_pci_devs;
 
 kern::CpuSet g_online_cpus; // CPUs the scheduler uses
 
-// Firmware left a small MMIO BAR0 unassigned (addr == 0): place it in the legacy 0xE0000000 window.
-uint64_t g_pci_mmio_next = 0xE0000000ULL;
-
 kern::Vec<DtBusDev> g_dt_bus_devs;
 uint32_t g_dt_node_count    = 0;
 

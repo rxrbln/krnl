@@ -116,6 +116,7 @@ struct Topology {
     void (*on_write)(void* ctx, const CfgChange& c);
     void (*on_result)(void* ctx, const AssignResult& r);
     void*        ctx;
+    bool         fallback = false; // legacy aperture, small BAR0 only
 };
 
 // Place every memory BAR the firmware left at 0 and open the windows of all bridges above it.

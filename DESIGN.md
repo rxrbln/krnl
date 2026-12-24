@@ -641,7 +641,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - The HAL reports the ranges the CPU routes to PCI (`pci_host_window`; x86_64: the AMD Zen data fabric MMIO sets at D18F0x200, `hal/common/amd_df.h`) and the ranges in use inside them (`pci_host_reserved`: ECAM, fixed platform devices, EFI memory map).
   - BARs are placed largest first: 64-bit prefetchable above 4 GiB, prefetchable below 4 GiB, then the 32-bit window. The windows of all bridges on the path are opened or extended; nothing that already has an address moves.
   - Every register is read back. A placement that does not stick is rolled back on the whole path.
-  - Without host windows (other CPUs, other HALs) only the former small-BAR0 placement at `0xE0000000` applies.
+  - Without a host window description, only memory BAR0 up to 16 MiB is eligible. Search `0xE0000000–0xEFFFFFFF` after enumeration, respecting existing BARs, bridge windows and platform reservations without expanding bridge windows.
   - Every change is logged: `[kern] pci write bb:ss.f +0xREG OLD -> NEW ok`, the result as `barN SIZE assigned ADDR` or the reason it was not, plus `pci host window`, `pci host reserved` and `bridge bus=.. mem=.. pref=..` lines. BARs still at 0 show `,unassigned`.
 - **Logging**: one `[kern] pci bb:ss.f vvvv:dddd barN=ADDR/SIZE,mem64,pref ... pcie rebar@0x...` line per function with BARs. The size of the kernel log follows the RAM (section 37). `/dev/klog` is writable, so servers can log into it.
 - **Remaining work**:

@@ -293,6 +293,7 @@ public:
             for (size_t n = 0; n < t_.count; ++n) {
                 for (uint32_t b = 0; b < abi::kPciNumBars; ++b) {
                     const Bar& x = t_.nodes[n].bars[b];
+                    if (t_.fallback && (b != 0 || x.size > 0x01000000u)) continue;
                     if ((x.flags & abi::kPciBarIo) != 0u || x.size == 0u || x.addr != 0u || x.size > psize) continue;
                     if (x.size == psize && (n < pn || (n == pn && b <= pb))) continue;
                     if (x.size > bsize) bn = n, bb = b, bsize = x.size;
@@ -353,6 +354,8 @@ private:
         *growth = 0;
         for (int32_t p = t_.nodes[leaf].parent; p >= 0; p = t_.nodes[p].parent) {
             const Range w = window(static_cast<size_t>(p), pref);
+            // A guessed aperture is no authority to expand a bridge window.
+            if (t_.fallback && !w.contains(a, size)) return *hit = kNoRange, false;
             const Range h = hull(w, r);
             if (h.base < host.base || h.limit > host.limit) return *hit = kNoRange, false;
             if (empty(w)) {

@@ -162,20 +162,6 @@ void pci_release_usb_msi(PciDevice& d, Task& owner) {
     d.msi_enabled = 0;
 }
 
-void pci_assign_unset_bar0(PciDevice& d) {
-    kern::pci::Bar& b = d.bars[0];
-    if ((b.flags & abi::kPciBarIo) != 0u || b.addr != 0 || b.size == 0 || b.size > 0x01000000u || !g_hal->pci_write32) return;
-    const uint64_t assigned = (g_pci_mmio_next + b.size - 1u) & ~(b.size - 1u);
-    if (assigned + b.size > 0xF0000000ULL) return;
-    g_pci_mmio_next = assigned + b.size;
-    const uint32_t lo = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegBar0);
-    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar0, static_cast<uint32_t>(assigned) | (lo & 0xFu));
-    if (b.flags & abi::kPciBarMem64) g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar1, static_cast<uint32_t>(assigned >> 32));
-    d.cmd = static_cast<uint16_t>(d.cmd | abi::kPciCmdMemSpace);
-    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
-    b.addr = assigned;
-}
-
 void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const kern::pci::Bar* hot_bars = nullptr) {
     if (!g_hal || !g_hal->pci_read32) return;
     for (uint8_t slot = 0; slot < 32; ++slot) {
@@ -233,8 +219,6 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
             d.hdr_type      = hdr_type;
             if (only < 0) {
                 kern::pci::probe_bars(*g_hal, kern::pci::Bdf{bus, slot, func}, hdr_type, d.bars);
-                hal::PciHostWindow hw{};
-                if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
             } else if (hot_bars) {
                 for (size_t n = 0; n < abi::kPciNumBars; ++n) d.bars[n] = hot_bars[n];
             }
@@ -285,7 +269,6 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
                     if (types[b] == all_types && types[b] & 1u << abi::kVirtioPciCapCommonCfg) d.virtio = virtio[b];
             }
             if (only >= 0) d.irq = 0; // Wait for D0 and BAR restoration at mapping time.
-            else (void)pci_configure_msi(d);
 
             if (d.pcie_cap != 0) {
                 d.rebar_cap = kern::pci::find_ext_cap(*g_hal, kern::pci::Bdf{bus, slot, func}, abi::kPciExtCapIdRebar);
@@ -501,15 +484,30 @@ void pci_log_assign(void*, const kern::pci::AssignResult& r) {
     kwrite_buf(out.data(), out.size());
 }
 
+// Preserve the legacy BAR0 enable step so devmgr can discover the newly assigned device.
+void pci_finish_fallback(void* ctx, const kern::pci::AssignResult& r) {
+    if (r.status == kern::pci::AssignResult::kAssigned) {
+        PciDevice& d = g_pci_devs[r.node];
+        const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+        g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd | abi::kPciCmdMemSpace);
+        d.cmd = static_cast<uint16_t>(g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand));
+    }
+    pci_log_assign(ctx, r);
+}
+
 // Assign memory BARs the firmware left at 0 inside the ranges the host bridge routes to PCI.
 void pci_assign_bars() {
     kern::Vec<kern::pci::Range> host, reserved;
     kern::Vec<kern::pci::Node> nodes;
     hal::PciHostWindow w{};
     bool ok = true;
+    bool fallback = true;
     for (uint32_t i = 0; g_hal->pci_host_window && g_hal->pci_host_window(i, &w); ++i) {
+        fallback = false;
         if (w.enabled && w.base <= w.limit) ok = host.push_back({w.base, w.limit}) && ok;
     }
+    // With no host description, search the legacy aperture only after all BARs and windows are known.
+    if (fallback) ok = host.push_back({0xE0000000ull, 0xEFFFFFFFull});
     uint64_t base = 0, limit = 0;
     for (uint32_t i = 0; !host.empty() && g_hal->pci_host_reserved && g_hal->pci_host_reserved(i, &base, &limit); ++i) {
         for (const kern::pci::Range& h : host) {
@@ -524,7 +522,8 @@ void pci_assign_bars() {
     for (PciDevice& d : g_pci_devs) ok = nodes.push_back({{d.bus, d.slot, d.func}, d.parent, d.hdr_type, d.bars}) && ok;
     if (ok) {
         kern::pci::assign_unset_bars(*g_hal, {nodes.begin(), nodes.size(), host.begin(), host.size(), reserved.begin(),
-                                              reserved.size(), pci_log_write, pci_log_assign, nullptr});
+                                              reserved.size(), pci_log_write, fallback ? pci_finish_fallback : pci_log_assign,
+                                              nullptr, fallback});
     } else {
         kwrite("[kern] pci: out of memory, unassigned BARs left alone\n");
     }
@@ -656,6 +655,8 @@ void enumerate_pci_bus() {
 #endif
     pci_log_host();
     pci_assign_bars();
+    // MSI-X tables can live in a BAR that was unassigned during enumeration.
+    for (PciDevice& d : g_pci_devs) (void)pci_configure_msi(d);
     pci_resize_bars();
     pci_log_links();
     pci_log_devices();
