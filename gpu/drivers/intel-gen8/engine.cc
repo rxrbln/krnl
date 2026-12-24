@@ -77,6 +77,7 @@ uint64_t descriptor(const Engine& e) {
 // Element 0 only. The engine takes the tail from the image, also when the context still runs (lite restore).
 void submit(Engine& e) {
     Device& d = *e.d;
+    if (e.render()) d.request_render_clock();
     put(e, kCtxTail, e.tail);
     const uint32_t ctl = reg::kCtxInhibitSyncSwitch | reg::kCtxRestoreInhibit;
     put(e, kCtxControl, e.restore ? intel::masked_en(reg::kCtxInhibitSyncSwitch) | intel::masked_dis(reg::kCtxRestoreInhibit)

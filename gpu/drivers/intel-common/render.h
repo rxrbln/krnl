@@ -326,6 +326,7 @@ struct Shadow {
     bool w_tiled = false;
     bool linear = false; // layers of pixels above HwCaps::max_tiled_bytes
     bool src_valid = true;    // the linear source holds the current data
+    bool scanout = false, detached = false; // display still owns the tiles after the source goes away
     bool shadow_valid = false;
     uint32_t last_use = 0;    // draw serial, for eviction
     uint32_t small_reads = 0; // since the last write (colour)
@@ -552,7 +553,7 @@ void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear 
 // A target that is a shadow has the newest texels, also after the draw sampled them from the linear range
 void shadow_drawn(Device& d, const HwSurf& target);
 void stencil_wrote(Device& d, const gpu::pipe::Mem& m);               // in the driver's layout, also by draws
-bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next
+bool before_gpu_read(Device& d, const gpu::pipe::Mem& m, bool scanout = false);             // linear range read by the GPU next
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current

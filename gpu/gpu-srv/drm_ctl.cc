@@ -696,7 +696,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 ((dev->pipe_draw || dev->pipe_raster) ? abi::kDrmCapPipeHw : 0u) | abi::kDrmCapComposite |
                 (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
                 (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u) |
-                (has_color_layout(dev) && g_tile_scanout ? abi::kDrmCapTileScanout : 0u) |
+                ((dev->scanout_y_align || (has_color_layout(dev) && g_tile_scanout)) ? abi::kDrmCapTileScanout : 0u) |
                 (dev->hw_set_mode ? abi::kDrmCapModeset : 0u) |
                 (dev->hw_venus ? abi::kDrmCapVenus : 0u);
     const char* dname = dev->name ? dev->name : "none";
@@ -704,7 +704,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
 
     const WorkScope scope(dev, cctx.losses);
     const auto op = static_cast<abi::DrmOp>(req.op);
-    if (op != abi::DrmOp::kCsSubmit) finish_flip(dev);
+    // A query reads the client's GPU timeline, without touching scanout.
+    // Draining both mailbox slots here makes stream reuse wait for vblank.
+    const bool query = op == abi::DrmOp::kPipeQuery && g_flip.client == &cctx && dev->scanout_mailbox;
+    if (op != abi::DrmOp::kCsSubmit && !query) finish_flip(dev);
     if (op == abi::DrmOp::kCsSubmit && cctx.flip_error) {
         resp.status = cctx.flip_error;
         cctx.flip_error = 0;

@@ -361,7 +361,7 @@ uint64_t g_overlap, g_two_frames;
 uint64_t g_dropped = 0;
 
 bool mailbox_supported(const fb::FbDev* dev) {
-    return dev->hw_queue_scanout && (dev->scanout_count >= 4 || dev->hw_scanout_frame);
+    return dev->hw_queue_scanout && (dev->scanout_count >= 4 || dev->hw_scanout_frame || dev->scanout_mailbox);
 }
 
 bool flip_pending(fb::FbDev* dev) {

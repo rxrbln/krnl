@@ -42,6 +42,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     }
     add(out, " ppgtt_tables=", d.ppgtt.pages());
     add(out, " plane_offset=", d.shown);
+    if (d.scanout_y_align) add(out, " tiled_flips=", d.tiled_flips);
 }
 
 } // namespace
@@ -66,8 +67,24 @@ bool Device::wake() const {
     return false;
 }
 
+// Gen9 Core RP0 and RPn use 50 MHz units. The software request uses
+// thirds of that step. Leave low-power parts on their firmware policy.
+void Device::request_render_clock() {
+    if (rp_active || (chip.platform != Platform::kSkl && chip.platform != Platform::kKbl && chip.platform != Platform::kCfl)) return;
+    const uint32_t cap = rd(reg::kRpStateCap);
+    const uint32_t top = cap & 0xff, low = (cap >> 16) & 0xff;
+    if (!low || low > top || top * 3 > 0x1ff) return;
+    rp_saved = rd(reg::kRpnswreq);
+    wr(reg::kRpnswreq, (top * 3) << 23);
+    rp_active = true;
+}
+
 void Device::sleep() const {
     if (!awake) return;
+    if (rp_active) {
+        wr(reg::kRpnswreq, rp_saved);
+        rp_active = false;
+    }
     (void)request(*this, fw2_req, fw2_ack, false);
     (void)request(*this, fw_req, fw_ack, false);
     awake = false;

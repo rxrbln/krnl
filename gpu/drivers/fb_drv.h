@@ -202,6 +202,8 @@ struct FbDev {
     // A display-side fence. Queue a completed frame, poll the latch, then
     // retire it with hw_set_scanout on the same offset before reusing either BO.
     bool (*hw_queue_scanout)(FbDev* self, uint32_t vram_off) = nullptr;
+    uint32_t scanout_y_align = 0; // optional direct Y-tiled scanout of display-sized colour shadows
+    bool scanout_mailbox = false; // dynamically allocated scanout buffers can also retain a replacement
     bool (*hw_scanout_pending)(FbDev* self) = nullptr;
     // Immediately latch a buffer after its nonzero hw_fence token passes.
     // Subsequent rendering may be in flight, but must leave this buffer alone.

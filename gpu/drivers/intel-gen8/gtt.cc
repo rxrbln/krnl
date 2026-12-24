@@ -206,10 +206,14 @@ bool ppgtt_init(Device& d) {
         // Firmware GGTT entries can lack the PPGTT write bit. Only the
         // framebuffer taken over by this driver needs write access.
         // On Gen9 the display can see stale lines with the firmware's
-        // cache bits. Match the uncached PPGTT mappings of the rest of
-        // the scanout pool, including pages reused after a smaller mode.
+        // cache bits. Keep those pages uncached even when
+        // a smaller mode later returns part of the framebuffer to the pool.
         if (at >= d.pool && at - d.pool < d.fb_bytes)
             v = d.verx10() == 90 ? pte(v, false) : v | kPteRw;
+        // Only driver-allocated system RAM can use the shared LLC. Keep
+        // the global aperture mapping and unrelated firmware entries intact.
+        else if (d.verx10() == 90 && d.info_hw->llc && at >= d.pool && at - d.pool < d.vram_bytes)
+            v = pte(v, true);
         if (!d.ppgtt.map(at, v)) return d.fail("ppgtt: out of memory");
     }
     d.log("ppgtt: tables ", d.ppgtt.pages());

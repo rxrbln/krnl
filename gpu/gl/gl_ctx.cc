@@ -763,7 +763,10 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // Another client may hold the fixed framebuffer. Private linear
     // scanout buffers can still flip, and glFlush still presents GL_FRONT.
     // The low-memory retry above drops the scanout hint.
-    if (g.double_buf && framebuffer && (gc.x & abi::kTexUseScanout) && (g.caps & abi::kDrmCapBufferedFlip)) {
+    // Tiled mailbox drivers can flip private buffers. Keep the linear boot
+    // framebuffer out of that rotation, including both deferred spares.
+    const bool tiled_mailbox = direct && (g.caps & abi::kDrmCapTileScanout) && (g.caps & abi::kDrmCapMailbox);
+    if (g.double_buf && (framebuffer || tiled_mailbox) && (gc.x & abi::kTexUseScanout) && (g.caps & abi::kDrmCapBufferedFlip)) {
         g.deferred_mailbox = (g.caps & abi::kDrmCapMailbox) != 0;
         abi::DrmResp spare{};
         if (!g.deferred_mailbox && drm_call(gc, &spare)) g.spare_bo = spare.handle;
@@ -911,7 +914,7 @@ void glSwapBuffers(bool vsync) {
         abi::DrmReq gc{};
         gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
         gc.width = g.width; gc.height = g.height; gc.bpp = 32;
-        gc.flags = abi::kGemFlagVram | abi::kGemFlagScanout;
+        gc.flags = abi::kGemFlagVram | ((g.caps & abi::kDrmCapTileScanout) ? 0u : abi::kGemFlagScanout);
         gc.x = abi::kTexUseTarget | abi::kTexUseScanout;
         abi::DrmResp spare{}, extra{};
         if (drm_call(gc, &spare) && (g.spare_bo = spare.handle) && drm_call(gc, &extra))

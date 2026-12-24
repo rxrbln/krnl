@@ -474,7 +474,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         segments([&](uint32_t, uint32_t k) { st->prims += prim_count(prim, k); });
         if (!st->prims) return;
     }
-    const bool stream_ib = !g.bound_ibo || ib == 1;
+    const bool stream_ib = !g.bound_ibo || ib == 1 || stream_input(g.bound_ibo, uint64_t{n} * ib);
     if (!prepare(mode, lo + bv, hi + bv, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
     if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, rc);

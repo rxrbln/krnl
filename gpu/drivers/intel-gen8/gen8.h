@@ -55,6 +55,7 @@ struct SysMap {
 
 struct Device;
 struct Render;
+struct Shadow;
 
 enum class EngineClass : uint8_t { kRender = 0, kCopy = 3 }; // ICL context ID engine class (vol 2d CONTEXT_DESCRIPTOR)
 
@@ -148,10 +149,15 @@ struct Device : FbDev, intel::Io {
     Render* r3d = nullptr;          // 3D pipeline state (pipe hooks)
     bool blt_tiled = false;         // copies from and to Y tiles passed their self-test
     Display disp;
+    Shadow *live_tile = nullptr, *armed_tile = nullptr;
+    uint64_t tiled_flips = 0;
+    uint32_t linear_wm[8]{};
     uint64_t queued = ~0ull;        // pool offset armed for a buffered flip
     uint64_t shown = 0;             // pool offset on the screen
     uint32_t fw_req = 0, fw_ack = 0, fw2_req = 0, fw2_ack = 0; // forcewake: GT (BDW, SKL+ GTI), render or CHV media
     mutable bool awake = false;
+    mutable bool rp_active = false;
+    mutable uint32_t rp_saved = 0;
     uint32_t ctx_count = 0;         // context IDs handed out
     uint32_t lrc_pages = 0;         // of the render context
     char info[256]{};
@@ -174,6 +180,7 @@ struct Device : FbDev, intel::Io {
         return wait_for([&] { return (rd(r) & mask) == val; }, timeout_us);
     }
     bool wake() const;  // uncore.cc
+    void request_render_clock();
     void sleep() const; // lets the GT power down
 
     static constexpr uint32_t kGtEndReg = 0x40000;

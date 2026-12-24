@@ -11,8 +11,8 @@
 //  - depth and stencil shadows are written by draws and clears: the linear texels are then stale and are
 //    written back before anything else reads or writes the source (CPU, software pipe, sampling, copies);
 //  - colour targets draw several times faster into Y tiles. With HwCaps::color_shadows a full clear starts a tiled shadow, so
-//    texels are never uploaded; blits, sampling and pixel reads use it directly. The first write back ends it until the next
-//    full clear. Without, only targets with several layers have one: linear rows of layers cannot be drawn to at once.
+//    blits, sampling and pixel reads use it directly. Mailbox back buffers can start with an upload instead, preserving
+//    pixels on a partial draw. A display resolve keeps their tiles valid until a write to the linear surface.
 // UNVERIFIED: shadow level / slice render targets assume linear surfaces accept any 64-byte aligned base address.
 
 #include "render.h"
@@ -74,6 +74,7 @@ namespace {
 
 void shadow_free(Device& d, Shadow* s) {
     if (!s) return;
+    if (s->scanout) return void(s->detached = true);
     if (s->mem) mem_free(d, s->mem);
     gpu::destroy(s);
 }
@@ -125,11 +126,11 @@ bool copy_target(Device& d, const Shadow& s, bool upload) {
 }
 
 // Y-tiled shadow -> its channels of the linear texels.
-bool resolve(Device& d, Shadow& s) {
+bool resolve(Device& d, Shadow& s, bool scanout = false) {
     if (s.src_valid) return true;
     if (!copy_target(d, s, false)) return false;
     s.src_valid = true;
-    if (s.kind == ShadowKind::kColor && s.layers == 1) s.shadow_valid = false; // linear until the next full clear
+    if (s.kind == ShadowKind::kColor && s.layers == 1 && !scanout) s.shadow_valid = false;
     for (Shadow* t : d.r3d->shadows)
         if ((t->kind == ShadowKind::kTexture || t->kind == ShadowKind::kColor || t->kind == s.kind) && t != &s && t->src_valid &&
             overlaps(t->src, s.src))
@@ -171,7 +172,7 @@ bool evict(Device& d, bool pooled = false) {
     Render& r = *d.r3d;
     size_t victim = r.shadows.size();
     for (size_t k = 0; k < r.shadows.size(); ++k)
-        if (r.shadows[k]->last_use != r.serial && (!pooled || r.shadows[k]->mem.pooled) &&
+        if (!r.shadows[k]->scanout && r.shadows[k]->last_use != r.serial && (!pooled || r.shadows[k]->mem.pooled) &&
             (victim == r.shadows.size() || r.shadows[k]->last_use < r.shadows[victim]->last_use))
             victim = k;
     if (victim == r.shadows.size() || !resolve(d, *r.shadows[victim])) return false;
@@ -188,9 +189,13 @@ Mem pool_alloc(Device& d, uint64_t bytes) {
     return pool_mem(d, off, bytes);
 }
 
-Shadow* create(Device& d, const P::Mem& src, uint64_t bytes, bool stencil = false) {
+Shadow* create(Device& d, const P::Mem& src, uint64_t bytes, bool stencil = false, uint32_t alignment = 0) {
     Render& r = *d.r3d;
-    Mem m = driver_alloc(d, bytes);
+    Mem m;
+    uint64_t off;
+    FbDev& fb = fbdev(d);
+    if (alignment && fb.vram_take && fb.vram_take(&fb, bytes, alignment, off)) m = pool_mem(d, off, bytes);
+    else m = driver_alloc(d, bytes);
     if (!m) return nullptr;
     auto* s = gpu::make<Shadow>();
     if (!s || !r.shadows.push(s)) {
@@ -216,9 +221,9 @@ void drop(Device& d, Shadow* s) {
 }
 
 // Writes the shadows overlapping m back into linear memory.
-bool resolve_range(Device& d, const P::Mem& m, const Shadow* except = nullptr) {
+bool resolve_range(Device& d, const P::Mem& m, const Shadow* except = nullptr, bool scanout = false) {
     for (Shadow* s : d.r3d->shadows)
-        if (s != except && !s->src_valid && overlaps(s->src, m) && !resolve(d, *s)) return false;
+        if (s != except && !s->src_valid && overlaps(s->src, m) && !resolve(d, *s, scanout)) return false;
     return true;
 }
 
@@ -240,7 +245,11 @@ Shadow* create_tiled(Device& d, const P::Surface& z, ShadowKind kind, uint32_t b
     const bool w = kStencilW && kind == ShadowKind::kStencil;
     const uint32_t pitch = w ? align(z.width, 64) * 2 : align(z.width * bytes, 128), rows = target_rows(d, kind, z.height);
     const uint32_t all = z.layers > 1 ? rows * z.layers : z.height;
-    Shadow* s = create(d, z.mem, uint64_t{pitch} * (w ? align(all, 64) / 2 : align(all, 32)));
+    const FbDev& fb = fbdev(d);
+    const bool screen = kind == ShadowKind::kColor && z.layers == 1 && bytes == 4 && z.width == fb.width &&
+                        z.height == fb.height && z.pitch == fb.pitch && z.mem.vram;
+    Shadow* s = create(d, z.mem, uint64_t{pitch} * (w ? align(all, 64) / 2 : align(all, 32)), false,
+                       screen ? fb.scanout_y_align : 0);
     if (!s) return nullptr;
     s->fmt = z.fmt, s->width = z.width, s->height = z.height, s->src_pitch = z.pitch;
     s->pitch = pitch, s->kind = kind, s->w_tiled = w;
@@ -381,8 +390,10 @@ bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
     const bool fits = t && same_target(*t, s) && P::fmt_info(t->fmt).bytes == bytes;
     const bool layered = s.layers > 1; // the surface state needs aligned rows between layers: always in Y tiles
     const HwCaps& hw = hw_caps(d);
+    const bool back = fbdev(d).scanout_mailbox && s.width == fbdev(d).width && s.height == fbdev(d).height &&
+                      s.pitch == fbdev(d).pitch && s.mem.vram != 0;
     const bool tiled = (layered || (hw.color_shadows && bytes <= hw.max_tiled_bytes && worth_tiling(d, s))) &&
-                       fmt_uint_alias(bytes) != kNoSurfaceFormat && (layered || discard || (fits && t->shadow_valid));
+                       fmt_uint_alias(bytes) != kNoSurfaceFormat && (layered || back || discard || (fits && t->shadow_valid));
     if (layered && !tiled) return false;
     out = rt_surf(d, s);
     if (!resolve_range(d, s.mem, tiled && fits ? t : nullptr)) return false;
@@ -391,7 +402,7 @@ bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
         if (t) drop(d, t);
         if (!(t = create_tiled(d, s, ShadowKind::kColor, bytes))) return !layered; // no memory: linear
     }
-    if (layered && !discard && !t->shadow_valid && !upload_target(d, *t)) return false;
+    if (!discard && !t->shadow_valid && !upload_target(d, *t)) return false;
     t->last_use = d.r3d->serial;
     t->shadow_valid = true, t->src_valid = false, t->small_reads = 0;
     out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = !t->linear;
@@ -603,7 +614,7 @@ void shadows_free(Device& d, const P::Mem& m) {
     }
 }
 
-bool before_gpu_read(Device& d, const P::Mem& m) { return resolve_range(d, m); }
+bool before_gpu_read(Device& d, const P::Mem& m, bool scanout) { return resolve_range(d, m, nullptr, scanout); }
 
 bool before_gpu_write(Device& d, const P::Mem& m) { return resolve_range(d, m); }
 

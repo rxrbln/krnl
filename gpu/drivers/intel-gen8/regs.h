@@ -19,6 +19,9 @@ inline constexpr uint32_t kFwRender = 0xa278, kFwRenderAck = 0x0d84; // SKL+
 inline constexpr uint32_t kFwChvRender = 0x1300b0, kFwChvRenderAck = 0x1300b4;
 inline constexpr uint32_t kFwChvMedia = 0x1300b8, kFwChvMediaAck = 0x1300bc;
 
+// Gen9 Core GT frequency request and fused limits
+inline constexpr uint32_t kRpStateCap = 0x145998, kRpnswreq = 0xa008;
+
 // GT: reset, page tables
 inline constexpr uint32_t kGdrst = 0x941c, kGdrstRender = 1u << 1, kGdrstBlt = 1u << 3; // vol 2c GDRST
 inline constexpr uint32_t kGdrstBltIcl = 1u << 2; // the ICL PRM text lacks GDRST, DG1 vol 2c has this layout
@@ -84,6 +87,7 @@ inline constexpr uint32_t kPlaneCtl = 0x70180, kPlaneStride = 0x70188, kPlaneSur
 inline constexpr uint32_t kPlaneOffset = 0x701a4, kPlaneSize = 0x70190, kPipeSrc = 0x6001c, kPipeConf = 0x70008;
 inline constexpr uint32_t kPlaneEnable = 1u << 31;
 inline constexpr uint32_t kDspTiledGen8 = 1u << 10, kDspFormatGen8 = 0xfu << 26;        // DSPCNTR
+inline constexpr uint32_t kPlaneYGen9 = 4u << 10;
 inline constexpr uint32_t kPlaneTilingGen9 = 7u << 10, kPlaneFormatGen9 = 0xfu << 24;   // PLANE_CTL
 inline constexpr uint32_t kFmtXrgb8888Gen8 = 6u << 26, kFmtXrgb8888Gen9 = 4u << 24;
 inline constexpr uint32_t kFrameCount = 0x70040, kPlanePos = 0x7018c; // PIPE_FRMCNT, PLANE_POS

@@ -247,6 +247,7 @@ struct GlslState {
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0, stream_shm_id = 0;
     uint32_t stream_slice = 0;
     bool stream_fenced[kStreamSlices]{};
+    bool stream_draw_tried = false;
     uint8_t* stream_cpu = nullptr;
     uint32_t probe_h = 0, probe_bytes = 0; // outputs of raster_vertex_gpu
     uint32_t instances = 1; // of the draw being emitted
@@ -611,6 +612,7 @@ void release_spares(Mirror& m);
 void release_mirror(Mirror& m);
 void rename_mirror(Mirror& m);
 uint32_t mirror(uint32_t id, size_t at = 0, size_t n = ~size_t{0});
+bool stream_input(uint32_t id, uint64_t bytes);
 bool stream_reserve(uint32_t bytes);
 uint32_t stream_put(const void* data, uint32_t n);
 bool stream_alloc_direct(uint32_t n, uint32_t& off, uint8_t*& dst);

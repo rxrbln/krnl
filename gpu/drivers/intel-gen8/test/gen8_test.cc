@@ -24,7 +24,7 @@ bool engine_order(Device& d, Engine& next) {
 bool gpu_idle(Device& d) { return (!d.bcs || !d.bcs->ok || engine_idle(*d.bcs)) && (!d.rcs || !d.rcs->ok || engine_idle(*d.rcs)); }
 static gpu::pipe::Mem read_range;
 static bool reject_read;
-bool before_gpu_read(Device&, const gpu::pipe::Mem& m) {
+bool before_gpu_read(Device&, const gpu::pipe::Mem& m, bool) {
     read_range = m;
     return !reject_read;
 }
@@ -185,6 +185,9 @@ struct Gpu {
                 CHECK(!(fw & kPteRw));
                 CHECK(d.ppgtt.lookup(at) == pte(fw & kPteAddr, false));
             }
+            const uint64_t at = kFb + d.fb_bytes;
+            const uint64_t sys = d.mmio.rd64(d.pte_base + at / kPage * 8);
+            CHECK(sys == pte(sys, false) && d.ppgtt.lookup(at) == pte(sys, true));
             CHECK(!(d.ppgtt.lookup(24u << 20) & kPteRw));
         }
         CHECK(blt_init(d));
@@ -306,6 +309,40 @@ void test_modes(Gpu& g) {
             CHECK(d.hw_queue_scanout(&d, 0) && d.hw_scanout_pending(&d));
             CHECK(d.hw_set_scanout(&d, 0, false) && !d.shown);
             CHECK(Model::at(reg::kPlaneSurfLive) == (d.pool | g.model.live_flags));
+            Model::at(reg::kPlaneBufCfg) = 511u << 16;
+            Model::at(reg::kPlaneWm) = reg::kSklWmEnable | 1;
+            Shadow tile{};
+            tile.kind = ShadowKind::kColor;
+            tile.fmt = abi::PipeFmt::kB8G8R8A8Unorm;
+            tile.src = {off, d.fb_bytes};
+            tile.width = d.width, tile.height = d.height;
+            tile.src_pitch = tile.pitch = d.pitch;
+            tile.mem = pool_mem(d, 2u << 20, d.pitch * 224);
+            tile.shadow_valid = true;
+            CHECK(render.shadows.push(&tile));
+            reject_read = true;
+            CHECK(d.hw_queue_scanout(&d, off) && tile.scanout);
+            CHECK(Model::at(reg::kPlaneSurf) == tile.mem.gtt && Model::at(reg::kPlaneStride) == d.pitch / 128);
+            CHECK((Model::at(reg::kPlaneCtl) & reg::kPlaneTilingGen9) == reg::kPlaneYGen9);
+            CHECK((Model::at(reg::kPlaneWm) & 1023) == 25);
+            CHECK(d.hw_set_scanout(&d, off, false) && d.tiled_flips == 1 && tile.scanout);
+            reject_read = false;
+            CHECK(d.hw_queue_scanout(&d, 0) && tile.scanout);
+            CHECK(d.hw_set_scanout(&d, 0, false) && !tile.scanout);
+            CHECK(!(Model::at(reg::kPlaneCtl) & reg::kPlaneTilingGen9) && Model::at(reg::kPlaneStride) == d.pitch / 64);
+            CHECK(Model::at(reg::kPlaneWm) == (reg::kSklWmEnable | 1));
+            tile.mem.gtt += kPage; // unaligned tiles must resolve to linear
+            CHECK(d.hw_queue_scanout(&d, off) && !tile.scanout && Model::at(reg::kPlaneSurf) == d.pool + off);
+            CHECK(d.hw_set_scanout(&d, off, false) && d.tiled_flips == 1);
+            CHECK(d.hw_set_scanout(&d, 0, false));
+            tile.mem.gtt -= kPage;
+            CHECK(d.hw_queue_scanout(&d, off) && tile.scanout);
+            CHECK(d.hw_set_scanout(&d, 0, true) && !tile.scanout && !d.live_tile && !d.armed_tile);
+            CHECK(Model::at(reg::kPlaneSurfLive) == (d.pool | g.model.live_flags));
+            Model::at(reg::kPlaneBufCfg) = 10u << 16; // insufficient display buffer
+            CHECK(d.hw_queue_scanout(&d, off) && !tile.scanout);
+            CHECK(d.hw_set_scanout(&d, off, false) && d.hw_set_scanout(&d, 0, false));
+            render.shadows.pop();
         }
         d.r3d = nullptr;
         g.model.live_flags = 0;
@@ -467,6 +504,19 @@ void test_gpu(Platform p, uint16_t device) {
     CHECK(d.vram_bytes > Gpu::kPitch * Gpu::kH && d.vram_bytes <= 24u << 20); // ends where the other plane reads
     CHECK(d.bcs->ok && d.rcs->ok);
     if (!d.bcs->ok || !d.rcs->ok) return;
+
+    Model::at(reg::kRpStateCap) = 0x60617;
+    Model::at(reg::kRpnswreq) = 6u << 23;
+    d.request_render_clock();
+    d.request_render_clock(); // a second submit must preserve the original request
+    const bool core9 = p == Platform::kCfl || p == Platform::kSkl;
+    CHECK(Model::at(reg::kRpnswreq) == ((core9 ? 69u : 6u) << 23));
+    d.sleep();
+    CHECK(Model::at(reg::kRpnswreq) == (6u << 23));
+    Model::at(reg::kRpStateCap) = 0xffffffff;
+    d.request_render_clock();
+    CHECK(Model::at(reg::kRpnswreq) == (6u << 23));
+    CHECK(d.wake());
 
     // the EDID of the sink on the transcoder's port; over AUX A for the ICL panel
     const auto& want = p == Platform::kBdw ? g.model.sinks.ddc[5] : g.model.sinks.ddc[4];

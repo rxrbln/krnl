@@ -942,6 +942,27 @@ void primitive_restart() {
 }
 
 // State created, filled and read without a binding
+// Dynamic replacements and buffer bindings share a constant slot. Returning
+// to the same static buffer must rebind it even when its handle is unchanged.
+void uniform_replacement() {
+    const GLuint p = program(kVs, "#version 150\nlayout(std140) uniform B { vec4 v; }; out vec4 o; void main() { o = v; }");
+    GLuint u[2];
+    glGenBuffers(2, u);
+    glUseProgram(p);
+    glEnable(GL_SCISSOR_TEST);
+    for (int i = 0; i < 4; ++i) {
+        const GLfloat v[] = {i * 0.25f, 0.5f, 1, 1};
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, u[i == 1 || i == 2]);
+        if (i < 3) glBufferData(GL_UNIFORM_BUFFER, sizeof(v), v, i ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+        glScissor(i * 8, 0, 8, kN);
+        draw();
+    }
+    glDisable(GL_SCISSOR_TEST);
+    read();
+    for (int i = 0; i < 4; ++i) expect(i * 8 + 4, 4, i == 3 ? 0 : i * 0.25f, 0.5f, 1);
+    glDeleteBuffers(2, u), glDeleteProgram(p);
+}
+
 void direct_state() {
     static GLfloat texel[8][8][4];
     for (int i = 0; i < 64; ++i) texel[i / 8][i % 8][0] = static_cast<float>(i) / 64, texel[i / 8][i % 8][1] = 1, texel[i / 8][i % 8][2] = 0.5f;
@@ -983,6 +1004,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glDisable(GL_DEPTH_TEST), glDisable(GL_SCISSOR_TEST), glDisable(GL_BLEND), glDisable(GL_CULL_FACE), glDisable(GL_STENCIL_TEST);
     while (glGetError()) {}
+    run("uniform_replacement", uniform_replacement, "GL_ARB_uniform_buffer_object");
     run("GL_ARB_texture_view", [] { texture_view(), view_bits(); });
     run("GL_ARB_copy_image", copy_clear);
     const char* need = "GL_ARB_texture_view"; // the first missing one of all that the next two tests use

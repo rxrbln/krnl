@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gen8.h"
+#include "core/mem.h"
 #include "regs.h"
 #include "drivers/intel-common/render.h"
 #include "drivers/intel-common/ddi.h"
@@ -18,6 +19,8 @@ constexpr uint32_t kSurfAlignGen9 = 256 * 1024; // SKL, ICL PLANE_SURF: linear a
 
 uint32_t rd(const Device& d, uint32_t r) { return d.rd(r + d.disp.pipe); }
 void wr(const Device& d, uint32_t r, uint32_t v) { d.wr(r + d.disp.pipe, v); }
+
+void restore_watermarks(Device& d);
 
 void wait_surface(Device& d, uint32_t surf, uint32_t timeout_us) {
     // PLANE_SURFLIVE can report low bits (0x20 on CFL) outside the page address.
@@ -95,6 +98,10 @@ void program(Device& d, uint32_t w, uint32_t h, uint32_t pitch) {
         d.wr(reg::kPsWinSize + sc, size); // arms the scaler
         wr(d, reg::kPlaneSize, (h - 1) << 16 | (w - 1));
         wr(d, reg::kPlanePos, 0);
+        if (d.live_tile) {
+            restore_watermarks(d);
+            wr(d, reg::kPlaneCtl, rd(d, reg::kPlaneCtl) & ~reg::kPlaneTilingGen9);
+        }
         wr(d, reg::kPlaneStride, pitch / 64);
     } else {
         d.wr(reg::kPfCtl + sc, scale ? reg::kScalerEnable | s.pipe / reg::kPipeStride << 29 : 0);
@@ -106,7 +113,36 @@ void program(Device& d, uint32_t w, uint32_t h, uint32_t pitch) {
     wr(d, reg::kPlaneSurf, d.pool); // arms the plane
 }
 
+void retire_tile(Device& d);
+
+void restore_watermarks(Device& d) {
+    for (unsigned l = 0; l < 8; ++l) wr(d, reg::kPlaneWm + l * 4, d.linear_wm[l]);
+}
+
+// Gen9 fetches Y tiles in groups of four lines, doubled for the memory
+// bandwidth workaround. Keep the existing latency allowance and account
+// for an extra group at low power levels (display WA 1126).
+bool tile_watermarks(Device& d) {
+    const uint32_t cfg = rd(d, reg::kPlaneBufCfg);
+    const uint32_t start = cfg & 1023, end = (cfg >> 16) & 1023;
+    const uint32_t bpl = (d.width * 4 + 511) / 512;
+    uint32_t wm[8]{};
+    for (unsigned l = 0; l < 8; ++l) {
+        const uint32_t old = d.linear_wm[l] = rd(d, reg::kPlaneWm + l * 4);
+        if (!(old & reg::kSklWmEnable)) continue;
+        const uint32_t lines = (old >> reg::kSklWmLinesShift) & 31;
+        const uint32_t need = (lines < 8 ? 8 : lines) + (l ? 8 : 0);
+        const uint32_t blocks = need * bpl + 1;
+        if (need > 31 || start + blocks > end || blocks < (old & 1023)) return false;
+        wm[l] = reg::kSklWmEnable | (need << reg::kSklWmLinesShift) | blocks;
+    }
+    if (!wm[0]) return false;
+    for (unsigned l = 0; l < 8; ++l) wr(d, reg::kPlaneWm + l * 4, wm[l]);
+    return true;
+}
+
 bool show_size(Device& d, uint32_t w, uint32_t h) {
+    if (d.armed_tile) return false;
     Display& s = d.disp;
     const uint32_t pitch = (w * 4 + 63) & ~63u;
     const bool scale = w != s.active_w || h != s.active_h;
@@ -125,6 +161,10 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     d.width = w, d.height = h, d.pitch = pitch, d.fb_bytes = size_t{pitch} * h;
     s.width = w, s.height = h, s.stride = pitch, d.shown = 0;
     wait_surface(d, d.pool, 2 * kFrameUs);
+    if (d.live_tile) {
+        if ((rd(d, reg::kPlaneSurfLive) & ~(kPage - 1)) != d.pool) return d.hw_lost = true, false;
+        retire_tile(d);
+    }
     return true;
 }
 
@@ -196,13 +236,53 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     }
 }
 
-bool arm_surface(Device& d, uint32_t vram_off) {
+// The service tracks the linear BO. The plane may instead latch its current
+// Y-tiled render target. Keep both allocations pinned across the vblank.
+Shadow* scanout_tile(Device& d, uint32_t off) {
+    if (!d.scanout_y_align || !off || !d.r3d || d.bpp != 32 || d.fmt != abi::Fmt2d::kXrgb8888) return nullptr;
+    for (Shadow* s : d.r3d->shadows) {
+        if (s->kind != ShadowKind::kColor || s->src.vram != off || !s->shadow_valid || s->linear || s->scanout ||
+            (s->fmt != abi::PipeFmt::kB8G8R8A8Unorm && s->fmt != abi::PipeFmt::kB8G8R8A8Srgb) ||
+            s->layers != 1 || !s->mem.pooled || s->mem.gtt % d.scanout_y_align || s->width != d.width ||
+            s->height != d.height || s->src_pitch != d.pitch || s->pitch != ((d.width * 4 + 127) & ~127u) ||
+            s->mem.size < uint64_t{s->pitch} * ((d.height + 31) & ~31u)) continue;
+        return s;
+    }
+    return nullptr;
+}
+
+void retire_tile(Device& d) {
+    Shadow* old = d.live_tile;
+    d.live_tile = d.armed_tile;
+    d.armed_tile = nullptr;
+    if (d.live_tile) ++d.tiled_flips;
+    if (!old) return;
+    old->scanout = false;
+    if (old->detached) {
+        mem_free(d, old->mem);
+        gpu::destroy(old);
+    }
+}
+
+uint32_t plane_address(const Device& d, uint32_t off) {
+    return d.armed_tile ? d.armed_tile->mem.gtt : d.pool + off;
+}
+
+bool arm_surface(Device& d, uint32_t vram_off, bool buffered = false) {
     if (vram_off % d.scanout_align || vram_off > d.vram_bytes || d.fb_bytes > d.vram_bytes - vram_off) return false;
-    // The plane reads linear rows. Resolve just this buffer's tiled colour
-    // shadow and finish the copy before arming the flip, as on Gen6.
-    if (d.r3d && !before_gpu_read(d, {vram_off, d.fb_bytes})) return false;
+    Shadow* tile = buffered ? scanout_tile(d, vram_off) : nullptr;
+    if (!tile && d.r3d && !before_gpu_read(d, {vram_off, d.fb_bytes}, d.scanout_mailbox)) return false;
     if (!gpu_idle(d)) return false;
-    wr(d, reg::kPlaneSurf, d.pool + vram_off);
+    if (tile && !d.live_tile && !tile_watermarks(d)) return arm_surface(d, vram_off);
+    if (!tile && d.live_tile) restore_watermarks(d);
+    if (tile) tile->scanout = true;
+    d.armed_tile = tile;
+    if (tile || d.live_tile) {
+        // Linear stride counts cache lines, Y stride counts 128-byte tiles.
+        wr(d, reg::kPlaneStride, tile ? tile->pitch / 128 : d.pitch / 64);
+        wr(d, reg::kPlaneCtl, (rd(d, reg::kPlaneCtl) & ~reg::kPlaneTilingGen9) | (tile ? reg::kPlaneYGen9 : 0));
+    }
+    wr(d, reg::kPlaneSurf, plane_address(d, vram_off));
     return true;
 }
 
@@ -210,26 +290,35 @@ bool arm_surface(Device& d, uint32_t vram_off) {
 // into a third buffer while the plane waits for the next vertical blank.
 bool queue_scanout(FbDev* self, uint32_t off) {
     Device& d = dev(self);
-    if (d.queued != ~0ull || !arm_surface(d, off)) return false;
+    if (d.queued != ~0ull || !arm_surface(d, off, true)) return false;
     d.queued = off;
     return true;
 }
 
 bool scanout_pending(FbDev* self) {
     Device& d = dev(self);
-    return d.queued != ~0ull && (rd(d, reg::kPlaneSurfLive) & ~(kPage - 1)) != d.pool + d.queued;
+    return d.queued != ~0ull && (rd(d, reg::kPlaneSurfLive) & ~(kPage - 1)) != plane_address(d, d.queued);
 }
 
 bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
     Device& d = dev(self);
+    // A lost client or shutdown can request the boot surface before the
+    // queued tile has latched. Retire it first so neither pin is lost.
+    if (d.armed_tile && d.queued != vram_off) {
+        if (d.queued == ~0ull || !set_scanout_hook(self, static_cast<uint32_t>(d.queued), false)) return false;
+    }
     // Retirement must not drain unrelated draws from the following frame.
     if (d.queued != vram_off && !arm_surface(d, vram_off)) return false;
-    const uint32_t surf = d.pool + vram_off;
+    const uint32_t surf = plane_address(d, vram_off);
     d.queued = ~0ull;
     d.shown = vram_off;
     // Gen9 latches SURF at vblank even for interval zero. With only two
     // buffers the client can start drawing into the old front on return.
     if (vsync || d.verx10() == 90) wait_surface(d, surf, kFrameUs);
+    if (d.live_tile || d.armed_tile) {
+        if ((rd(d, reg::kPlaneSurfLive) & ~(kPage - 1)) != surf) return d.hw_lost = true, false;
+        retire_tile(d);
+    }
     return true;
 }
 
@@ -318,6 +407,8 @@ void display_hooks(Device& d) {
     d.hw_set_scanout = set_scanout_hook;
     if (d.verx10() == 90) {
         d.hw_queue_scanout = queue_scanout;
+        d.scanout_mailbox = true;
+        if (d.info_hw->llc) d.scanout_y_align = 1u << 20;
         d.hw_scanout_pending = scanout_pending;
     }
     const Display& s = d.disp;

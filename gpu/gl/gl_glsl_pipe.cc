@@ -606,6 +606,27 @@ void emit_block_buffers(const ProgObj& p) {
         const sl::UniformBlock& b = src.prg.blocks[i];
         const GlUboBinding& u = g.ubo.bind[src.block_bind[i]];
         const size_t room = ubo_range(u);
+        // Keep small CPU replacements with the draw. Use the same cache key as
+        // a buffer binding so changing either the bytes or the source rebinds it.
+        constexpr uint32_t limit = 2048;
+        const size_t n = room < b.size ? room : b.size;
+        const GlBuffer* gb = n && n <= limit && (g.caps & abi::kDrmCapMailbox) ? find_buf(g, u.buf) : nullptr;
+        const Mirror* m = gb ? S()->mirrors.find(u.buf) : nullptr;
+        if (m && m->dirty && !m->gpu && gb->ptr && !gb->mapped && gb->usage == GL_DYNAMIC_DRAW) {
+            uint32_t data[4 + limit / 4];
+            const uint32_t words = 4 + (n + 3) / 4;
+            hdr(data, GpuCmdOp::kPipeSetConstants, words);
+            data[3] = n;
+            data[words - 1] = 0;
+            __builtin_memcpy(data + 4, gb->ptr + u.off, n);
+            for (uint32_t ls = 0; ls < sl::kLinkStages; ++ls) {
+                const uint32_t at = b.cbuf[ls], s = bind_stage(src, ls);
+                if (!at) continue;
+                data[1] = pipe_stage(s), data[2] = at;
+                emit(kKeyUbo + s * gpu::pipe::kMaxCbufs + at, data, words);
+            }
+            continue;
+        }
         const uint32_t h = room ? mirror(u.buf, u.off, room < b.size ? room : b.size) : 0u;
         for (uint32_t ls = 0; ls < sl::kLinkStages; ++ls) {
             const uint32_t at = b.cbuf[ls], s = bind_stage(src, ls);
@@ -748,6 +769,9 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
         const uint64_t end = uint64_t{b.s.stride} * (uint64_t{b.lo} + b.n - 1u) + elem_bytes(b.s.size < 1 ? 1 : b.s.size, b.s.type);
         const GlBuffer* vb = b.s.vbo ? find_buf(g, b.s.vbo) : nullptr;
         if (b.s.size < 1 || b.s.words() > 4u || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return void(usable = false);
+        // The validated CPU range can use client-array packing, including
+        // coalescing interleaved attributes into one copy.
+        if (vb && !first && stream_input(b.s.vbo, end)) b.s.vbo = 0;
         b.fmt = direct_fmt(b.s);
         b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u) && b.s.stride <= kMaxVertexStride;
     });

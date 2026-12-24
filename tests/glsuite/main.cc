@@ -1733,16 +1733,17 @@ extern "C" int main(int argc, char** argv) {
             for (int i = 0; i < kDraws; ++i) {
                 const GLfloat x = i * 4.0f;
                 const GLfloat v[] = {x, 0, x + 4, 0, x + 4, 8, x, 8};
-                const GLushort idx[] = {0, 1, 2, 0, 2, 3};
+                // Alternate direct and streamed indices, skipping a degenerate prefix.
+                const GLushort idx[] = {0, 0, 0, 1, 2, 0, 2, 3};
                 glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STREAM_DRAW);
-                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_DYNAMIC_DRAW);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, i & 1 ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
                 glColor3ub(static_cast<GLubyte>(5 * i), 255, 0);
-                glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+                glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(2 * sizeof(GLushort)));
             }
             const GLfloat right[] = {kDraws * 4 + 4, 0, kDraws * 4 + 4, 8};
             glBufferSubData(GL_ARRAY_BUFFER, 2 * sizeof(GLfloat), sizeof(right), right);
             glColor3ub(0, 0, 255);
-            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(2 * sizeof(GLushort)));
             uint8_t row[kDraws + 1][4][4]{};
             glReadPixels(0, 3, 4 * (kDraws + 1), 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
             bool valid = true;

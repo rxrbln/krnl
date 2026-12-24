@@ -21,7 +21,7 @@ bool fb::xe::Sys::getenv_log() { return ::getenv("CHV_LOG") != nullptr; }
 
 // CHV uses its own plane hooks and never enters the shared render path.
 namespace fb::gen8 {
-bool before_gpu_read(Device&, const gpu::pipe::Mem&) { abort(); }
+bool before_gpu_read(Device&, const gpu::pipe::Mem&, bool) { abort(); }
 bool gpu_idle(Device&) { abort(); }
 } // namespace fb::gen8
 

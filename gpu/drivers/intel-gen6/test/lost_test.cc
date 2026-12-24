@@ -237,7 +237,7 @@ bool Io::fail(const char*) { return false; }
 
 // The parts of the driver that are not under test
 namespace fb::gen6 {
-bool before_gpu_read(Device&, const gpu::pipe::Mem&) { return true; }
+bool before_gpu_read(Device&, const gpu::pipe::Mem&, bool) { return true; }
 bool before_gpu_write(Device&, const gpu::pipe::Mem&) { return true; }
 bool before_cpu_access(Device&, const gpu::pipe::Mem&, bool) { return true; }
 void shadows_gpu_wrote(Device&, const gpu::pipe::Mem&) {}
