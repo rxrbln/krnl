@@ -244,7 +244,13 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
 
 // Runs the posted reads and writes. After the time limit only a reset makes sure that the device leaves the buffers alone.
 bool nvme_execute_io(NvmeDev* d, abi::IoRing& ring) {
-    if (nvme_execute(d, ring, d->io, kIoTimeoutMs)) {
+    const uint16_t phase = d->io.phase;
+    const bool ok = nvme_execute(d, ring, d->io, kIoTimeoutMs);
+    // Fast completions bypass IrqWait. A batch is smaller than the queue, so a phase
+    // change marks one wrap. Consume the pending IRQ then, once the batch has drained.
+    if (!d->io.pending && d->base.irq.id && d->io.phase != phase)
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq.id, 0, 0, 0, 0));
+    if (ok) {
         d->io_timeouts = 0;
         return true;
     }
