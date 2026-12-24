@@ -918,18 +918,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
         if (!once_mode && sh_pid > 0 && pty_m >= 0) {
-            shm_buf[512] = '\0';
-            abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_m), 0, 240, 0, 28);
+            // Consume one bounded batch per input poll. A full-screen update can be
+            // tens of KiB. Each term_write repaints all the rows it touched.
+            constexpr uint32_t capacity = abi::kDrmShmMaxBytes;
+            abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_m), 0, capacity, 0, 28);
             mrd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // idle: 0, so the cursor keeps blinking
             mrd.aux[0] = static_cast<uint32_t>(shm_id);
-            mrd.offset = 512;
             int32_t pn = abi::kErrAgain;
             while (pn == abi::kErrAgain) pn = usr::ring_call(ring, mrd);
-            if (pn > 0) {
-                if (pn > 240) pn = 240;
-                char pty_out[244];
-                for (int32_t k = 0; k < pn; ++k) pty_out[k] = shm_buf[512 + k];
-                pty_out[pn] = '\0';
+            if (pn > 0 && static_cast<uint32_t>(pn) <= capacity) {
+                // CSI 2J and text submissions reuse shm_buf. Keep unread input
+                // off the stack and ignore NUL padding inside a batch.
+                static char pty_out[capacity + 1];
+                size_t used = 0;
+                for (int32_t k = 0; k < pn; ++k)
+                    if (shm_buf[k]) pty_out[used++] = shm_buf[k];
+                pty_out[used] = '\0';
                 term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
                            width, height, pitch, ts, pty_out);
             }

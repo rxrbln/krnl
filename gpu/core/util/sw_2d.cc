@@ -353,7 +353,11 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
     if (!n) return;
     // Hoist JIT span lookups out of the per-glyph loop (eliminates per-glyph cache lock).
     const uint16_t bgFlag = background ? static_cast<uint16_t>(jit::kFlagTextBg) : uint16_t{0};
-    const jit::SpanFn spanMask = jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt,
+    // The masked foreground over an opaque background covers every pixel.
+    // Avoid reading the scanout (often uncached VRAM) just to blend it away.
+    bool opaque = background;
+    for (size_t i = 0; opaque && i < n; ++i) opaque = (g[i].bg >> 24) == 255;
+    const jit::SpanFn spanMask = jit::lookup_or_compile(opaque ? CompOp::kSrc : CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt,
                                                         static_cast<uint16_t>(jit::kFlagHasMask | bgFlag));
     const jit::SpanFn spanBlank = background ? jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, bgFlag) : nullptr;
     auto draw_glyph = [&](Glyph gl) {
