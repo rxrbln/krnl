@@ -2736,6 +2736,14 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             case abi::TtyControl::kSetAttributesFlush: bytes = sizeof(abi::TtyAttributes); break;
             case abi::TtyControl::kGetWindow:
             case abi::TtyControl::kSetWindow: bytes = sizeof(abi::TtyWindow); break;
+            case abi::TtyControl::kSetForeground: {
+                if (sqe.offset > UINT32_MAX) return abi::kErrInval;
+                if (sqe.offset) {
+                    Task* child = find_task_by_id(static_cast<uint32_t>(sqe.offset));
+                    if (!child || child->is_thread || child->parent_tid != t->pid) return abi::kErrPerm;
+                }
+                break;
+            }
             case abi::TtyControl::kSetOwner:
                 if (t->uid != 0) return abi::kErrPerm;
                 bytes = sizeof(uint32_t);
@@ -2757,6 +2765,10 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.op = sqe.opcode;
     msg.fid = fd.server_fid;
     msg.file_offset = sqe.op_flags;
+    if (!probe && sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kSetForeground)) {
+        const uint32_t pid = static_cast<uint32_t>(sqe.offset);
+        __builtin_memcpy(msg.data, &pid, sizeof(pid));
+    }
     if (bytes) {
         msg.len = bytes;
         msg.shm_id = static_cast<uint32_t>(sqe.aux[0]);
