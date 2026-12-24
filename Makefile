@@ -586,7 +586,7 @@ USER_ELFS := \
 	$(USER_DIR)/hello_rivr.elf \
 	$(USER_DIR)/httpd.elf \
 	$(USER_DIR)/rshd.elf \
-	$(USER_DIR)/tail.elf \
+	$(USER_DIR)/$(if $(RIVR_SHELL),ext2_tail,tail).elf \
 	$(USER_DIR)/syslogd.elf \
 	$(USER_DIR)/nc.elf \
 	$(USER_DIR)/pietest.elf \

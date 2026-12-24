@@ -164,7 +164,11 @@ g_mod_rshd_end:
 .global g_mod_tail_start
 .global g_mod_tail_end
 g_mod_tail_start:
+#if defined(KRNL_POSIX_SHELL)
+    .incbin "ext2_tail.elf"
+#else
     .incbin "tail.elf"
+#endif
 g_mod_tail_end:
 
 .balign 8
