@@ -43,6 +43,27 @@ int main() {
     sw2d::Quad q;
     q.w = kW, q.h = kH;
     for (sw2d::Axis* a : {q.s, q.m}) a[0].u0 = a[1].u0 = 0.5, a[0].hi = kW, a[1].hi = kH;
+    // Drawing an opaque cell alone can skip destination reads. A translucent
+    // neighbour forces the whole batch through Over. Both must agree.
+    for (const Fmt2d mask : {Fmt2d::kA1, Fmt2d::kA8}) {
+        uint8_t together[sizeof(dst)];
+        const sw2d::Glyph cells[] = {
+            {0, 0, 3, kH, 0, 0, 0x804080ff, 0xff204080},
+            {3, 0, 3, kH, 3, 0, 0xffffffff, 0x60204080},
+        };
+        constexpr auto fmt = Fmt2d::kArgb8888;
+        memcpy(together, src, sizeof(src));
+        memcpy(dst, src, sizeof(src));
+        const auto atlas = surf(msk, mask);
+        sw2d::text(surf(together, fmt), atlas, true, cells, 2);
+        for (const auto& cell : cells) sw2d::text(surf(dst, fmt), atlas, true, &cell, 1);
+        check(!memcmp(together, dst, sizeof(dst)), "batched text", 0, fmt, mask, true);
+        memset(dst, 0, sizeof(dst));
+        sw2d::text(surf(dst, fmt), atlas, true, cells, 2);
+        const size_t half = cells[0].w * fmt2d(fmt).bytes();
+        check(!memcmp(together, dst, half), "opaque cell replaces destination", 0, fmt, mask, true);
+        check(memcmp(together + half, dst + half, half) != 0, "translucent cell blends", 0, fmt, mask, true);
+    }
     for (uint32_t op = 0; op < static_cast<uint32_t>(CompOp::kCount); ++op)
         for (uint32_t df = 1; df < static_cast<uint32_t>(Fmt2d::kCount); ++df) {
             const Fmt2d d = static_cast<Fmt2d>(df);
