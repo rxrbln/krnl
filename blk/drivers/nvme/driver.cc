@@ -163,7 +163,7 @@ bool nvme_wait_ready(NvmeDev* d, abi::IoRing& ring, bool ready) {
     uint32_t csts = 0;
     wait_done(ring, nullptr, d->ready_ms, [&] {
         csts = nv_r32(d->mmio, kRegCsts);
-        return ((csts & kCstsReady) != 0) == ready || (ready && (csts & kCstsFatal) != 0);
+        return csts == ~0u || ((csts & kCstsReady) != 0) == ready || (ready && (csts & kCstsFatal) != 0);
     });
     return csts != ~0u && ((csts & kCstsReady) != 0) == ready;
 }
@@ -182,6 +182,7 @@ void nvme_clear_queue(NvmeQueue& q) {
 bool nvme_stop(NvmeDev* d, abi::IoRing& ring) {
     d->running = false;
     const uint32_t cc = nv_r32(d->mmio, kRegCc);
+    if (cc == ~0u) return false;
     if ((cc & kCcEnable) != 0) {
         (void)nvme_wait_ready(d, ring, true); // it must not be disabled while it starts
         nv_w32(d->mmio, kRegCc, cc & ~(kCcEnable | kCcShutdown));
@@ -249,6 +250,13 @@ bool nvme_execute_io(NvmeDev* d, abi::IoRing& ring) {
         return true;
     }
     if (d->io.pending == 0) return false;
+    // An all-ones status means the registers are inaccessible. Do not
+    // try to reset the controller or reuse its outstanding DMA buffers.
+    if (nv_r32(d->mmio, kRegCsts) == ~0u) {
+        d->running = false;
+        usr::KlogLine(ring).s("nvme: controller ").x(d->bdf).s(" inaccessible after I/O timeout, taking it offline");
+        return false;
+    }
     ++d->io_timeouts;
     if (d->io_timeouts >= 2u) {
         usr::KlogLine(ring).s("nvme: repeated timeouts, taking controller offline");
