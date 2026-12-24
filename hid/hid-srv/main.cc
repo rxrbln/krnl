@@ -8,6 +8,7 @@
 #include "common/ready_files.h"
 #include "common/read_all.h"
 #include "common/ring_client.h"
+#include "common/terminal_input.h"
 #include "drivers/hid_drv.h"
 
 KRNL_MOD_NAME("hid-srv");
@@ -179,23 +180,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::InputEvent ev{};
         while (n + 4u <= 64u && state.kbd.pop_bytes(reinterpret_cast<char*>(&ev), sizeof(ev)) == sizeof(ev)) {
             if (ev.value != 1) continue;
-            char ch = static_cast<char>(ev.ascii);
-            if ((ev.mods & abi::kModCtrl) && ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 1);
-            else if ((ev.mods & abi::kModCtrl) && ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 1);
-            if (ch != 0) {
-                buf[7u + n++] = ch;
-            } else {
-                switch (ev.code) {
-                    case 0x48u: emit("\x1b[A", 3); break; // Up
-                    case 0x50u: emit("\x1b[B", 3); break; // Down
-                    case 0x4Du: emit("\x1b[C", 3); break; // Right
-                    case 0x4Bu: emit("\x1b[D", 3); break; // Left
-                    case 0x47u: emit("\x1b[H", 3); break; // Home
-                    case 0x4Fu: emit("\x1b[F", 3); break; // End
-                    case 0x53u: emit("\x1b[3~", 4); break; // Delete
-                    default: break;
-                }
-            }
+            if (const char* seq = usr::terminal_key_sequence(ev))
+                emit(seq, usr::cstr_len(seq));
+            else if (ev.ascii)
+                buf[7u + n++] = usr::terminal_ascii(ev);
         }
         if (n > 0 && consctl_fd >= 0) {
             (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(consctl_fd),

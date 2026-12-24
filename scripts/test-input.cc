@@ -68,6 +68,12 @@ void check_set1(hid::HidDev* dev, void (*feed)(hid::HidDev*, uint8_t, const hid:
         assert(!hid::speaker_key(events.key.code) && events.key.ascii);
         send(code & 0xff, false);
     }
+    send(0xe047, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[H"));
+    send(0xe047, false);
+    send(0xe04f, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[F"));
+    send(0xe04f, false);
     const unsigned count = events.keys;
     send(0xe02a, true); // Fake Shift in PrintScreen.
     assert(events.keys == count);
@@ -92,6 +98,13 @@ int main() {
     assert(!__builtin_strcmp(usr::terminal_key_sequence(0x4b), "\x1b[D"));
     assert(!__builtin_strcmp(usr::terminal_key_sequence(106), "\x1b[C"));
     assert(!usr::terminal_key_sequence(0));
+    key.ascii = 'r';
+    assert(usr::terminal_ascii(key) == 18);
+    key.ascii = '\t';
+    key.mods = 0;
+    assert(!usr::terminal_key_sequence(key));
+    key.mods = abi::kModShift;
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(key), "\x1b[Z"));
 
     hid::Ps2Dev ps2{};
     hid::VirtioInputDev virtio{};
@@ -116,6 +129,13 @@ int main() {
     assert(events.key.mods == abi::kModShift);
     send(54, false);
     assert(events.key.mods == 0);
+
+    send(102, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[H"));
+    send(102, false);
+    send(107, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[F"));
+    send(107, false);
 
     // evdev REL_WHEEL is 8. Axis 2 is REL_Z and must not become wheel motion.
     hid::translate_evdev(&virtio, 2, 2, 1, sink);

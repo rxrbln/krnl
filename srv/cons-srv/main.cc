@@ -1217,12 +1217,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (int32_t i = 0; n > 0 && i < n / static_cast<int32_t>(sizeof(*keys)); ++i) {
             const auto& key = keys[i];
             if (key.type != static_cast<uint16_t>(abi::InputEvType::kKey) || key.value != 1) continue;
-            if (!key.ascii) {
-                const char* sequence = usr::terminal_key_sequence(key.code);
-                if (sequence) uarts[0].rx.push_key_sequence(sequence, usr::cstr_len(sequence));
-                continue;
-            }
-            rx_input(uarts[0], usr::terminal_ascii(key));
+            if (const char* sequence = usr::terminal_key_sequence(key))
+                uarts[0].rx.push_key_sequence(sequence, usr::cstr_len(sequence));
+            else if (key.ascii)
+                rx_input(uarts[0], usr::terminal_ascii(key));
         }
     };
 

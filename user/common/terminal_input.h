@@ -20,9 +20,16 @@ inline const char* terminal_key_sequence(uint16_t code) {
     case 0x50: case 108: return "\x1b[B";  // Down
     case 0x4d: case 106: return "\x1b[C";  // Right
     case 0x4b: case 105: return "\x1b[D";  // Left
+    case 0x47: case 102: return "\x1b[H";  // Home
+    case 0x4f: case 107: return "\x1b[F";  // End
     case 0x53: case 111: return "\x1b[3~"; // Delete
     default: return nullptr;
     }
+}
+
+inline const char* terminal_key_sequence(const abi::InputEvent& key) {
+    if (key.ascii == '\t' && (key.mods & abi::kModShift)) return "\x1b[Z";
+    return key.ascii ? nullptr : terminal_key_sequence(key.code);
 }
 
 } // namespace usr

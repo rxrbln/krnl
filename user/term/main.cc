@@ -841,10 +841,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                  reinterpret_cast<uintptr_t>(bytes), len, 0, 25)) == static_cast<int32_t>(len);
     };
     auto write_key = [&](const abi::InputEvent& key) {
-        if (key.ascii == 0) {
-            const char* seq = usr::terminal_key_sequence(key.code);
-            return seq && write_pty_key(seq, usr::cstr_len(seq));
-        }
+        if (const char* seq = usr::terminal_key_sequence(key))
+            return write_pty_key(seq, usr::cstr_len(seq));
+        if (!key.ascii) return false;
         const char ch = usr::terminal_ascii(key);
         if (once_mode) {
             if (ch == '\b' || ch == 127) {

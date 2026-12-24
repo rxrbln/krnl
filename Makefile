@@ -2595,6 +2595,7 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc user/common/open_files.h user/commo
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(HID_DRV_OBJS) $(USER_LIB)
+$(USER_DIR)/hid-srv.elf: user/common/terminal_input.h
 
 SND_DRV_OBJS := \
 	$(USER_DIR)/snd_probe.o \
