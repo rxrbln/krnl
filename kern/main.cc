@@ -99,15 +99,24 @@ size_t klog_copy(char* dst, uint64_t seq, size_t cap) {
     return n;
 }
 
+static constexpr char kKlogGap[] = "\n[kern] a part of the log is missing here\n";
+
+// The length visible through /dev/klog, including the boot prefix and any gap.
+// The caller holds g_klog_lock.
+uint64_t klog_size() {
+    const uint64_t first = klog_first();
+    if (first <= g_klog_kept) return g_klog_seq;
+    return g_klog_kept + sizeof(kKlogGap) - 1u + (g_klog_seq - first);
+}
+
 // What /dev/klog has at off: the start of the boot also when the ring has lost it, then a line that says so, then the ring.
 size_t klog_read(char* dst, uint64_t off, size_t cap) {
-    static constexpr char kGap[] = "\n[kern] a part of the log is missing here\n";
     const uint64_t first = klog_first();
     const bool gap = first > g_klog_kept;
-    const uint64_t head = gap ? g_klog_kept + sizeof(kGap) - 1u : g_klog_kept < g_klog_seq ? g_klog_kept : g_klog_seq;
+    const uint64_t head = gap ? g_klog_kept + sizeof(kKlogGap) - 1u : g_klog_kept < g_klog_seq ? g_klog_kept : g_klog_seq;
     if (off >= head) return klog_copy(dst, gap ? first + off - head : off, cap);
     size_t n = 0;
-    for (; n < cap && off + n < head; ++n) dst[n] = off + n < g_klog_kept ? g_klog_boot[off + n] : kGap[off + n - g_klog_kept];
+    for (; n < cap && off + n < head; ++n) dst[n] = off + n < g_klog_kept ? g_klog_boot[off + n] : kKlogGap[off + n - g_klog_kept];
     return n;
 }
 

@@ -1113,6 +1113,7 @@ IrqClaim* irq_claim(uint64_t irq, uint32_t slot);
 extern size_t g_klog_cap;
 uint64_t klog_first();
 size_t klog_copy(char* dst, uint64_t seq, size_t cap);
+uint64_t klog_size();
 size_t klog_read(char* dst, uint64_t off, size_t cap);
 void kwrite_buf(const char* s, size_t len);
 size_t kcons_take_locked(char* dst, size_t cap);

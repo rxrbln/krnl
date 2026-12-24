@@ -555,6 +555,10 @@ bool has_size(const BuiltinEntry& e) {
 
 uint32_t size_of(const BuiltinEntry& e) {
     if (e.kind == FdKind::kService) return e.fid; // device_server_reply()
+    if (e.kind == FdKind::kDevKlog) {
+        kern::SpinLockGuard guard(g_klog_lock);
+        return static_cast<uint32_t>(klog_size());
+    }
     if (!has_size(e)) return 0;
     if (e.kind == FdKind::kBootElf) return static_cast<uint32_t>(g_boot->modules[e.fid].size);
     if (e.kind == FdKind::kDevDtProp) return e.fid;
@@ -602,7 +606,8 @@ int32_t not_creatable(const char* path, size_t len) {
 int32_t stat_entry(const abi::Sqe& sqe, const BuiltinEntry& e, uint32_t inode) {
     const abi::ClockTime time{time_of(e), 0, 0};
     const uint32_t size = size_of(e);
-    const abi::StatInfo info{.inode = inode, .kind = e.is_dir() ? 2u : has_size(e) ? 1u : 4u, .size = size, .blocks = size / 512u + (size % 512u != 0)};
+    const uint32_t blocks = e.kind == FdKind::kDevKlog ? 0 : size / 512u + (size % 512u != 0);
+    const abi::StatInfo info{.inode = inode, .kind = e.is_dir() ? 2u : has_size(e) ? 1u : 4u, .size = size, .blocks = blocks};
     if ((sqe.op_flags & abi::kStatMtime) != 0 &&
         (!sqe.aux[1] || !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &time, sizeof(time)))) return abi::kErrPerm;
     if (sqe.aux[0] != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &info, sizeof(info))) return abi::kErrPerm;

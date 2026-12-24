@@ -1107,10 +1107,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ptys.init(ring);
 
     // From here the kernel hands its log lines to us instead of writing the UART itself.
-    // When output mirrors to /dev/klog (absent COM1 or HAL console), leave /dev/kcons unopened to avoid a loop.
+    // A screen console can display terminal output without adding it to the log.
     const bool screen_keyboard = dev.flags & abi::kConsoleScreenKeyboard;
-    const int32_t kcons_fd = (g_klog_fd >= 0) ? -1 : usr::p9_open(ring, "/dev/kcons",
+    const int32_t kcons_fd = (g_klog_fd >= 0 && !screen_keyboard) ? -1 : usr::p9_open(ring, "/dev/kcons",
         abi::kOpenRead | (screen_keyboard ? abi::kOpenWrite : 0u));
+    if (kcons_fd >= 0 && g_klog_fd >= 0) {
+        (void)usr::close(ring, g_klog_fd);
+        g_klog_fd = -1;
+    }
     auto write_screen = [&](const char* text, size_t n) {
         if (!screen_keyboard || kcons_fd < 0) return;
         while (n) {
