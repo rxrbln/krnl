@@ -46,6 +46,14 @@ if [[ $INTEL_PCI == 1 ]]; then
 elif [[ $ONLY == 0 ]]; then
     TARGETS=(riscv64 riscv32 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
 fi
+if [[ $SMP == 1 && $ONLY == 1 ]]; then
+    for arch in "${TARGETS[@]}"; do
+        case $arch in
+        riscv64|riscv32|aarch64|x86_64) ;;
+        *) echo "$0: --smp has no run with more CPUs for $arch" >&2; exit 2 ;;
+        esac
+    done
+fi
 
 test_arch() {
     local arch=$1 cpus=${2:-2}
@@ -408,7 +416,52 @@ if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
     fi
     echo "PASS (x86_64-efi-nx)"
 fi
+smp_many() {
+# CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
+# Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
+ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
+while read -r arch cpus cores limit args; do
+    [[ " ${TARGETS[*]} " == *" ${arch} "* ]] || continue
+    echo "=== Testing ${cpus} CPUs (${arch}) ==="
+    rm -f build/test-disk.img
+    # The self-test kernel: test-swap.py leaves the interactive one behind
+    make -s ARCH="$arch" DISK_IMG=build/test-disk.img all build/test-disk.img
+    blk="virtio-blk-device" net="virtio-net-device" boot=()
+    case $arch in
+    x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
+    x86_64)
+        blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
+        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
+    *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
+    esac
+    qemu=qemu-system-$arch
+    [[ $arch == x86 ]] && qemu=qemu-system-i386
+    # shellcheck disable=SC2086
+    many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
+        -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
+        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+    pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
+          '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
+    if [[ $cores != 0 ]]; then
+        pats+=("\[smp\] smt: cores=${cores} threads=${cpus}" '\[sh\] smt_place OK')
+    fi
+    if [[ $args == *"-cpu max"* && $arch == x86_64 ]]; then
+        pats+=("\[acpi\] madt cpus=${cpus} .*x2apic=on")
+    fi
+    for pat in "${pats[@]}"; do
+        if ! grep -Eq "${pat}" <<<"${many_out}"; then
+            echo "FAIL (${arch} ${cpus} CPUs): missing expected pattern: ${pat}"
+            echo "${many_out}"
+            exit 1
+        fi
+    done
+    echo "PASS (${arch} ${cpus} CPUs)"
+done <<'ROWS'
+x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
+ROWS
+}
 if [[ $ONLY == 1 ]]; then
+    [[ $SMP == 1 ]] && smp_many
     exit 0
 fi
 
@@ -564,46 +617,7 @@ if [[ $INTEL_PCI == 1 ]]; then
 fi
 
 if [[ $SMP == 1 ]]; then
-# CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
-# Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
-ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
-while read -r arch cpus cores limit args; do
-    echo "=== Testing ${cpus} CPUs (${arch}) ==="
-    rm -f build/test-disk.img
-    make -s ARCH="$arch" DISK_IMG=build/test-disk.img build/test-disk.img
-    blk="virtio-blk-device" net="virtio-net-device" boot=()
-    case $arch in
-    x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
-    x86_64)
-        blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
-        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
-    *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
-    esac
-    qemu=qemu-system-$arch
-    [[ $arch == x86 ]] && qemu=qemu-system-i386
-    # shellcheck disable=SC2086
-    many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
-        -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
-        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
-    pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
-          '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
-    if [[ $cores != 0 ]]; then
-        pats+=("\[smp\] smt: cores=${cores} threads=${cpus}" '\[sh\] smt_place OK')
-    fi
-    if [[ $args == *"-cpu max"* && $arch == x86_64 ]]; then
-        pats+=("\[acpi\] madt cpus=${cpus} .*x2apic=on")
-    fi
-    for pat in "${pats[@]}"; do
-        if ! grep -Eq "${pat}" <<<"${many_out}"; then
-            echo "FAIL (${arch} ${cpus} CPUs): missing expected pattern: ${pat}"
-            echo "${many_out}"
-            exit 1
-        fi
-    done
-    echo "PASS (${arch} ${cpus} CPUs)"
-done <<'ROWS'
-x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
-ROWS
+    smp_many
 fi
 
 # Root on other disks than virtio; the size of an SD card is a power of two
