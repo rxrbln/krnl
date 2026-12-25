@@ -16,7 +16,8 @@ Vec<Udp*> g_socks;
 
 bool port_used(uint16_t port, const Ip& ip, const Udp* except) {
     for (const Udp* u : g_socks)
-        if (u != except && u->lport == port && (u->local.any() || ip.any() || u->local == ip)) return true;
+        if (u != except && u->lport == port &&
+            !(except && except->records && u->records && u->local.v4() != ip.v4()) && (u->local.any() || ip.any() || u->local == ip)) return true;
     return false;
 }
 
@@ -114,6 +115,7 @@ void udp_free(Udp* u) {
 }
 
 int32_t udp_bind(Udp* u, const Ip& ip, uint16_t port) {
+    if (u->records && u->local.v4() != ip.v4()) return abi::kErrInval;
     if (!ip.any() && !iface_of(ip)) return abi::kErrInval;
     if (port_used(port ? port : u->lport, ip, u)) return abi::kErrExists;
     if (port) u->lport = port;
@@ -172,6 +174,7 @@ void udp_input(const Rx& rx, const uint8_t* d, size_t len) {
     for (size_t i = 0; i < g_socks.size(); ++i) {
         Udp* u = g_socks[i];
         if (u->lport != dport || (u->ifc && !rx.ifc->loopback() && u->ifc != rx.ifc)) continue;
+        if (u->records && u->local.v4() != rx.src.v4()) continue;
         if (u->connected && (u->rport != sport || !(u->remote == rx.src))) continue;
         if (rx.group) { // every listener gets a copy
             if (u->local.any() || iface_of(u->local) == rx.ifc) found = true, deliver(u, rx, sport, d + kHdr, ulen - kHdr);

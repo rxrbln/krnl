@@ -346,7 +346,7 @@ struct Dgram {
 struct Udp {
     uint32_t id = 0;
     uint32_t open = 0; // files, one bit per kind
-    bool records = false; // /net/udp/datagram
+    bool records = false; // family-specific /net/udp/datagram or datagram6
     bool broadcast = false;
     bool nonblock = false;
     bool connected = false;
@@ -384,8 +384,8 @@ enum class TcpState : uint8_t {
 
 Conn* tcp_create();
 void tcp_release(Conn* c); // the files are closed: sends what is queued, then goes away
-int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc);
-int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port);
+int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc, const Ip& local);
+int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port, bool single_family);
 Conn* tcp_accept(Conn* c);
 void tcp_shutdown(Conn* c);
 void tcp_abort(Conn* c);

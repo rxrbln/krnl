@@ -73,7 +73,7 @@ big, and fragments IPv4 without the DF bit. Rules for what may pass are describe
 | `/net/ip`, `/net/ip6`, `/net/mac`, `/net/dhcp` | summary of the interface with the default route |
 | `/net/ping`, `/net/ping6`, `/net/dns`, `/net/ntp`, `/net/tftp` | write a request, read the answer |
 | `/net/tcp/clone`, `/net/tcp/N/{ctl,data,listen,local,remote}` | TCP connections |
-| `/net/udp/clone`, `/net/udp/N/*`, `/net/udp/datagram` | UDP conversations and datagram sockets |
+| `/net/udp/clone`, `/net/udp/N/*`, `/net/udp/datagram`, `/net/udp/datagram6` | UDP conversations and datagram sockets |
 
 `irq <line> wakeups <n> missed <m>` in the interface state: how often an interrupt ended a wait of `net-srv`, and how
 often a wait of at least 50 ms timed out although a frame was there. After three missed ones without an interrupt between
@@ -86,6 +86,30 @@ ends that.
   a write of no bytes to `data` does the same for room to write. rivr builds `poll` on it, libc uses [kPoll](poll.md).
 - These files have no size. `kStat` reports them as kind 4 (`include/abi/ring.h`), so that a reader does not
   stop at a size of 0.
+
+### POSIX sockets
+
+Libc supports `AF_INET` and `AF_INET6` for TCP and UDP. IPv6 sockets are IPv6-only.
+Bind separate sockets to listen on both families on the same port. TCP uses
+`announce addr!port single-family` and can select a source with `connect addr!port!localport local addr`.
+Use `inet_pton` and `inet_ntop` for numeric addresses. `getifaddrs` returns both families.
+
+`sendmsg` gathers the vectors into one UDP datagram. `recvmsg` scatters one datagram,
+discards excess bytes and sets `MSG_TRUNC` if the buffers were too short. Passing
+`MSG_TRUNC` as an input flag returns the original length. Both calls support
+`MSG_DONTWAIT`. TCP calls can return a partial byte count. Ancillary messages,
+`MSG_PEEK`, mapped IPv4 destinations, nonzero scope IDs and flow information are unsupported.
+
+UDP records start with 4 address bytes on `datagram` or 16 on `datagram6`, followed by
+a two-byte port. Read or write just these fields to query or bind the local endpoint.
+Data records append a two-byte length and the payload. All fields use network byte order.
+
+Run the loopback tests from the repository root with QEMU and e2fsprogs installed.
+
+```sh
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_sockettest.elf
+python3 scripts/test-sockets.py
+```
 
 ### Ethernet ports and bridges
 

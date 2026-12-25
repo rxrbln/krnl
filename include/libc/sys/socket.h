@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "libc/unistd.h"
+#include "libc/sys/uio.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,7 @@ typedef uint16_t sa_family_t;
 #define SO_SNDBUF    7
 
 #define MSG_PEEK     0x02
+#define MSG_TRUNC    0x20
 #define MSG_DONTWAIT 0x40
 
 #define SHUT_RD   0
@@ -47,7 +49,8 @@ struct sockaddr {
 
 struct sockaddr_storage {
     uint16_t ss_family;
-    char     __ss_pad[126];
+    char     __ss_pad[122];
+    uint32_t __ss_align;
 };
 
 struct in_addr {
@@ -61,6 +64,18 @@ struct sockaddr_in {
     uint8_t        sin_zero[8];
 };
 
+struct msghdr {
+    void* msg_name;
+    socklen_t msg_namelen;
+    struct iovec* msg_iov;
+    int msg_iovlen;
+    void* msg_control;
+    socklen_t msg_controllen;
+    int msg_flags;
+};
+
+ssize_t sendmsg(int sockfd, const struct msghdr* msg, int flags);
+ssize_t recvmsg(int sockfd, struct msghdr* msg, int flags);
 int     socket(int domain, int type, int protocol);
 int     bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen);
 int     listen(int sockfd, int backlog);

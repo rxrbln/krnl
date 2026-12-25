@@ -1499,7 +1499,7 @@ $(USER_DIR)/libc_scanf.o: user/libc/scanf.cc user/libc/fltconv.h include/libc/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h include/libc/termios.h include/libc/sys/ioctl.h $(ABI_HDRS)
+$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/common/ipv6.h user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h include/libc/termios.h include/libc/sys/ioctl.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -1861,6 +1861,7 @@ $(USER_DIR)/e1000-drv.elf $(USER_DIR)/virtio-net-drv.elf $(USB_NET_DRVS:%=$(USER
 
 NET_SRV_OBJS := $(patsubst net/net-srv/%.cc,$(USER_DIR)/net-srv/%.o,$(wildcard net/net-srv/*.cc))
 
+$(USER_DIR)/net-srv/addr.o: user/common/ipv6.h
 $(USER_DIR)/net-srv/main.o: user/common/stop.h user/common/lru_cache.h
 $(USER_DIR)/net-srv/%.o: net/net-srv/%.cc $(wildcard net/net-srv/*.h) $(NET_HDRS)
 	@mkdir -p $(dir $@)
@@ -2044,6 +2045,11 @@ $(USER_DIR)/debugtest.elf: tests/debugtest/main.cc user/libdbg/dbg.h user/common
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c tests/debugtest/main.cc -o $(USER_DIR)/debugtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/debugtest.o $(DBG_LIB) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/ext2_sockettest.elf: tests/sockettest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $(USER_DIR)/ext2_sockettest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_sockettest.o $(LIBC_LIB)
 
 $(USER_DIR)/polltest.elf: tests/polltest/main.cc include/libc/pthread.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

@@ -9,6 +9,7 @@ namespace net {
 struct Conn {
     TcpState state = TcpState::kClosed;
     int32_t err = abi::kErrOk;
+    bool single_family = false;
     bool used = false;     // connected or announced before
     bool released = false; // no files: what arrives is discarded
     bool builtin = false;  // the web server of 127.0.0.1
@@ -129,7 +130,7 @@ Conn* lookup(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) 
 }
 
 Conn* listener(const Ip& ip, uint16_t port) {
-    for (Conn* c : g_listen) if (c->lport == port && (c->local.any() || c->local == ip)) return c;
+    for (Conn* c : g_listen) if (c->lport == port && (!c->single_family || c->local.v4() == ip.v4()) && (c->local.any() || c->local == ip)) return c;
     return nullptr;
 }
 
@@ -743,11 +744,12 @@ void tcp_release(Conn* c) {
     if (c->state != TcpState::kFinWait2) tcp_shutdown(c);
 }
 
-int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc) {
+int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc, const Ip& local) {
     if (c->state != TcpState::kClosed) return abi::kErrBusy;
     if (!port || ip.any() || ip.multicast() || ip.broadcast()) return abi::kErrInval;
     Hop hop;
-    if (!route_find(ip, Ip{}, ifc, &hop)) return abi::kErrNoEnt;
+    if (!local.any() && (local.v4() != ip.v4() || !iface_of(local))) return abi::kErrInval;
+    if (!route_find(ip, local, ifc, &hop)) return abi::kErrNoEnt;
     drop_buffers(c);
     Conn fresh;
     fresh.dirty = c->dirty;
@@ -780,11 +782,12 @@ int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface*
     return abi::kErrOk;
 }
 
-int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port) {
+int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port, bool single_family) {
     if (c->state != TcpState::kClosed) return abi::kErrBusy;
     if (!ip.any() && !iface_of(ip)) return abi::kErrInval;
     const auto taken = [&](uint16_t p) {
-        for (const Conn* l : g_listen) if (l->lport == p && (l->local.any() || ip.any() || l->local == ip)) return true;
+        for (const Conn* l : g_listen) if (l->lport == p &&
+            !(single_family && l->single_family && l->local.v4() != ip.v4()) && (l->local.any() || ip.any() || l->local == ip)) return true;
         return false;
     };
     for (uint32_t tries = 0; !port && tries < 4u * kPorts; ++tries) {
@@ -797,6 +800,7 @@ int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port) {
     c->err = abi::kErrOk;
     c->local = ip;
     c->lport = port;
+    c->single_family = single_family;
     c->state = TcpState::kListen;
     return abi::kErrOk;
 }
