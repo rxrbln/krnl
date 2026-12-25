@@ -670,6 +670,10 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=a
     -fno-sanitize-recover=undefined -Iinclude -I. -o build/test-llc scripts/test-llc.cc
 build/test-llc
 rm -f build/test-llc
+g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -o build/test-pmu-report scripts/test-pmu-report.cc scripts/pmu-report-data.cc
+build/test-pmu-report
+rm -f build/test-pmu-report
 
 echo "=== Kernel-only AMD K7 SYSCFG and IORR allow-list (host) ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -I. \
