@@ -1423,7 +1423,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
 // =========================================================================
 
 bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
-                        uint8_t* resp_out, uint32_t* resp_len_out, uint32_t timeout_ms) {
+                        uint8_t* resp_out, uint32_t* resp_len_out, uint32_t timeout_ms, bool async) {
     if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va) {
         ++cmd_err;
         return false;
@@ -1488,15 +1488,19 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         tfd->num_tbs = 1u;
     }
 
-    waiting_cmd = true;
-    wait_seq = seq;
-    cmd_replied = false;
-    cmd_resp_len = 0u;
+    if (!async) {
+        waiting_cmd = true;
+        wait_seq = seq;
+        cmd_replied = false;
+        cmd_resp_len = 0u;
+    }
 
     nic_dma_wmb();
     q.write_ptr = (hw_idx + 1u) & (hw_ring_size - 1u);
     write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
 
+    // Asynchronous replies are reclaimed by the normal notification handler.
+    if (async) return true;
     const uint32_t max_iters = (timeout_ms == 0u) ? 1u : (timeout_ms * 10u);
     for (uint32_t iter = 0u; iter < max_iters; ++iter) {
         while (rx_has_pending()) {

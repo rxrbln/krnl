@@ -1055,6 +1055,15 @@ void fill_default_edca(AcQos ac[5], bool is_mld, TransGen trans) {
 // Async Firmware Notification Handler
 // =========================================================================
 void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
+    // A later synchronous command can also deliver the outstanding LQ reply.
+    if (pkt.group_id == kGrpLegacy && pkt.cmd_id == kCmdLq && d->chip->is_7260()) {
+        auto& q = d->trans.txq[0];
+        if (q.read_ptr != q.write_ptr && pkt.seq == ((q.hw_qid << 8) | q.read_ptr)) {
+            q.read_ptr = (q.read_ptr + 1) & 255u;
+            ++d->trans.cmd_ok;
+        }
+        return;
+    }
     ++d->notif_cnt;
 
     if (pkt.group_id == kGrpLegacy) {
@@ -2361,6 +2370,12 @@ bool program_gen1_rates(MvmMldDev* d) {
     auto& ac = *d->ac;
     const unsigned mcs = ac.rate.index;
     if (ac.programmed == mcs) return true;
+    // Install the first table before TX. Subsequent 7260 updates can use
+    // the old table until the new one takes effect. Leave MPDUs in the
+    // normal RX path and coalesce changes while one update is in flight.
+    const bool async = d->chip->is_7260() && ac.programmed != 0xff;
+    const auto& q = d->trans.txq[0];
+    if (async && q.read_ptr != q.write_ptr) return true;
     LqCmd cmd{};
     cmd.single_stream_ant_msk = ac.single_ant;
     cmd.dual_stream_ant_msk = d->valid_tx_ant & 3;
@@ -2373,7 +2388,7 @@ bool program_gen1_rates(MvmMldDev* d) {
         const uint32_t basic = (ac.single_ant << 14) | ac8265::kPlcp[ac.base_rate];
         cmd.rs_table[i] = abi::cpu_to_le32(step <= mcs ? ac.word(mcs - step) : basic);
     }
-    if (!d->trans.send_cmd(kCmdLq, &cmd, sizeof(cmd))) return false;
+    if (!d->trans.send_cmd(kCmdLq, &cmd, sizeof(cmd), nullptr, nullptr, 500u, async)) return false;
     ac.programmed = mcs;
     return true;
 }
