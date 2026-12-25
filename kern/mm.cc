@@ -1864,7 +1864,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return 0;
     }
     const CallPin out(t, static_cast<hal::VirtAddr>(sqe.aux[0]), sizeof(uint64_t));
-    if (!out.ok()) return abi::kErrPerm;
+    if (!out.ok()) return out.err();
     const uint32_t page_sz = g_boot->page_size;
     const bool use_vma = (g_hal->aspace_query_page != nullptr);
     const uint64_t max_map_len = static_cast<uint64_t>(g_boot->user_vsize);
@@ -2288,7 +2288,7 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
 
     const hal::VirtAddr old_va = static_cast<hal::VirtAddr>(sqe.addr);
     const CallPin out(t, static_cast<hal::VirtAddr>(sqe.aux[1]), sizeof(uint64_t));
-    if (!out.ok()) return abi::kErrPerm;
+    if (!out.ok()) return out.err();
     kern::VmMap& vm = process_of(t).vm;
     Vma* v = vm.find(old_va);
     if (!v || v->start != old_va || static_cast<size_t>(v->end - v->start) != old_bytes) return abi::kErrInval;
@@ -2787,8 +2787,16 @@ bool fault_was_raced(Task* t, hal::VirtAddr page_va) {
 
 CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
     if (va == 0) return;
-    ok_ = len <= g_boot->page_size && t->call_pin_va == 0 && fault_user_range(t, va, len, true);
-    if (!ok_) return;
+    // A thread runs one call at a time and each handler pins once with a fixed size: else a kernel bug, not the caller's
+    if (len > g_boot->page_size || t->call_pin_va != 0) {
+        klog_fmt_unlocked_kern("[kern] BUG: CallPin of task #%u: %u bytes, %s\n", t->id, static_cast<unsigned>(len), t->call_pin_va ? "nested" : "over a page");
+        err_ = abi::kErrBusy;
+        return;
+    }
+    if (!fault_user_range(t, va, len, true)) {
+        err_ = abi::kErrPerm;
+        return;
+    }
     t->call_pin_va = va;
     t->call_pin_len = static_cast<uint32_t>(len);
     held_ = true;

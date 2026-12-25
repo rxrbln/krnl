@@ -1616,15 +1616,17 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
 
 // Where a call writes its result after an effect that it would repeat if made again: faulted in for writing before
 // the effect and kept from swapping out until the call returns. Up to a page, so a result across a page boundary
-// pins both pages; va 0 is no result.
+// pins both pages; va 0 is no result. The victim scan checks the pins of all threads of the address space.
 class CallPin {
 public:
     CallPin(Task* t, hal::VirtAddr va, size_t len);
     ~CallPin();
-    bool ok() const { return ok_; }
+    bool ok() const { return err_ == abi::kErrOk; }
+    int32_t err() const { return err_; }
 private:
     Task* t_;
-    bool held_ = false, ok_ = true;
+    bool held_ = false;
+    int32_t err_ = abi::kErrOk;
 };
 int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched);
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);

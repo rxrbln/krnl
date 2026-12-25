@@ -1283,7 +1283,8 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
     const bool irqchip = g_vms[vm_id].irqchip, resumed = irqchip && v.resumer == t->slot + 1u;
     abi::VmRun run{};
     const CallPin out(t, addr, sizeof(run)); // the exit goes there after the guest ran, without g_kern_lock
-    if (addr == 0 || !out.ok() || !copy_from_user(&run, addr, sizeof(run))) return abi::kErrPerm;
+    if (!out.ok()) return out.err();
+    if (addr == 0 || !copy_from_user(&run, addr, sizeof(run))) return abi::kErrPerm;
     ++g_vms[vm_id].refs;
     v.running = true;
     v.resumer = 0;
