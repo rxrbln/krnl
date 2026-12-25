@@ -363,6 +363,7 @@ bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
     __builtin_memcpy(frame + 16, da, 6);      // A3 = DA
     wr_le16(frame + 22, static_cast<uint16_t>(((qos ? s->qos_seq : s->tx_seq++) & 0x0FFFu) << 4));
 
+    const uint8_t* tx_key = nullptr;
     size_t body_len = 0;
     if (!encrypt) {
         __builtin_memcpy(frame + header, plain, plain_len);
@@ -376,7 +377,17 @@ bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
         ++s->wep_iv;
         body_len = wep_encrypt(s->wep_key, s->wep_key_len, 0, iv, plain, plain_len, frame + header);
     } else if (s->pairwise_cipher == WifiCipher::kCcmp && s->ptk_valid) {
-        body_len = ccmp_encrypt_frame(s->ptk + 32, 0, s->tx_pn++, frame, header, plain, plain_len, frame + header);
+        if (s->tx_pn >= (1ull << 48)) return false;
+        const uint64_t pn = s->tx_pn++;
+        if (s->radio.tx_ccmp) {
+            tx_key = s->ptk + 32;
+            const unsigned iv = s->radio.firmware_pn ? 0u : 8u;
+            if (iv) ccmp_header(frame + header, 0, pn);
+            __builtin_memcpy(frame + header + iv, plain, plain_len);
+            body_len = plain_len + iv;
+        } else {
+            body_len = ccmp_encrypt_frame(s->ptk + 32, 0, pn, frame, header, plain, plain_len, frame + header);
+        }
     } else if (s->pairwise_cipher == WifiCipher::kTkip && s->ptk_valid) {
         // PTK[32..47] = TK, PTK[56..63] = STA->AP TX Michael MIC key
         body_len = tkip_encrypt_frame(s->ptk + 32, s->ptk + 56, 0, s->tx_pn++,
@@ -390,7 +401,8 @@ bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
         return false;
     }
     ++s->tx_frames;
-    const bool sent = s->radio.tx_80211(s->radio.ctx, frame, header + body_len, false);
+    const bool sent = tx_key ? s->radio.tx_ccmp(s->radio.ctx, frame, header + body_len, tx_key)
+                             : s->radio.tx_80211(s->radio.ctx, frame, header + body_len, false);
     if (sent && qos) ++s->qos_seq;
     return sent;
 }
@@ -459,7 +471,12 @@ struct GroupKey {
 };
 
 bool install_key(WifiSta* s, bool group, uint64_t rx_pn) {
-    if (!s->radio.fullmac) return true;
+    if (!s->radio.fullmac) {
+        if (group || !s->radio.set_rx_ccmp || s->pairwise_cipher != WifiCipher::kCcmp) return true;
+        // Never deliver buffered plaintext from a previous pairwise key.
+        if (s->radio.ba) for (auto& slot : s->radio.ba->slots) slot.len = 0;
+        return s->radio.set_rx_ccmp(s->radio.ctx, s->ptk + 32);
+    }
     const WifiCipher cipher = group ? s->group_cipher : s->pairwise_cipher;
     const FullmacKey key{cipher, group ? s->gtk_id : uint8_t{0}, group ? nullptr : s->bssid, group ? s->gtk : s->ptk + 32,
                          cipher == WifiCipher::kTkip ? size_t{32} : size_t{16}, rx_pn};
@@ -869,7 +886,7 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
     store_bss(s, f + 16, rd_le16(f + 24 + 10), s->cur_freq_mhz, f + 36, len - 36, rssi_dbm, now_ms);
 }
 
-void handle_data(WifiSta*, const uint8_t*, size_t, uint32_t);
+void handle_data(WifiSta*, const uint8_t*, size_t, uint32_t, bool);
 
 // Sequence numbers are 12-bit. Release holes on a window move, then drain
 // contiguous MPDUs in sequence order before the normal CCMP replay checks.
@@ -878,7 +895,7 @@ void ba_advance(WifiSta* s, unsigned count, uint32_t now) {
     while (count || ba.slots[ba.head % ba.window].len) {
         auto& slot = ba.slots[ba.head % ba.window];
         if (slot.len) {
-            handle_data(s, slot.data, slot.len, now);
+            handle_data(s, slot.data, slot.len, now, slot.ccmp_verified);
             slot.len = 0;
         }
         ba.head = (ba.head + 1) & 4095;
@@ -1077,7 +1094,7 @@ void receive_amsdu(WifiSta* s, const uint8_t* p, size_t left) {
     ++s->rx_amsdu;
 }
 
-void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
+void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms, bool verified) {
     if (s->state != WifiState::kConnected && s->state != WifiState::kHandshake) return;
     if (len < 24) return;
     const uint16_t fc = rd_le16(f);
@@ -1101,6 +1118,8 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
     const uint8_t* plain = body;
     size_t plain_len = body_len;
 
+    if (verified && (!(fc & kFcProtected) || is_group || s->pairwise_cipher != WifiCipher::kCcmp ||
+                     s->active_sec == WifiSec::kWep)) return;
     if (fc & kFcProtected) {
         if (body_len > sizeof(plain_buf)) return;
         const bool is_qos = (fc & 0x0080u) != 0;
@@ -1116,7 +1135,15 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
             uint8_t kid = 0;
             if (cipher == WifiCipher::kCcmp) {
                 const uint8_t* tk = is_group ? s->gtk : (s->ptk + 32);
-                plain_len = ccmp_decrypt_frame(tk, f, hdr_len, body, body_len, plain_buf, &pn, &kid);
+                if (verified) {
+                    const unsigned overhead = s->radio.rx_mic_stripped ? 8u : 16u;
+                    if (body_len <= overhead || body[2] || body[3] != 0x20) return;
+                    pn = ccmp_pn(body);
+                    plain = body + 8;
+                    plain_len = body_len - overhead;
+                } else {
+                    plain_len = ccmp_decrypt_frame(tk, f, hdr_len, body, body_len, plain_buf, &pn, &kid);
+                }
             } else if (cipher == WifiCipher::kTkip) {
                 const uint8_t* tk = is_group ? s->gtk : (s->ptk + 32);
                 // PTK[48..55] = AP->STA RX Michael MIC key; GTK[16..23] = group RX MIC key
@@ -1155,7 +1182,7 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
             ++s->rx_crypto_err;
             return;
         }
-        plain = plain_buf;
+        if (!verified) plain = plain_buf;
     }
 
     if (subtype == kFcQosData && (f[24] & 0x80)) {
@@ -1474,7 +1501,15 @@ void WifiSta::poll_rx(uint32_t now_ms) {
         uint32_t len = 0, token = 0;
         int16_t rssi = -60;
         if (!radio.rx_80211(radio.ctx, &frame, &len, &rssi, &token)) break;
-        if (frame && len >= 16) rx_80211_frame(frame, len, rssi, now_ms);
+        if (frame && len >= 16) {
+            const auto crypto = radio.rx_crypto ? radio.rx_crypto(radio.ctx, frame, len) : RxCrypto::Software;
+            if (crypto != RxCrypto::Reject)
+                rx_80211_frame(frame, len, rssi, now_ms, crypto == RxCrypto::CcmpVerified);
+            else {
+                ++rx_crypto_err;
+                ++rx_unicast_invalid;
+            }
+        }
         if (radio.rx_repost) radio.rx_repost(radio.ctx, token);
     }
 }
@@ -1515,7 +1550,7 @@ void WifiSta::fullmac_rx_eth(const uint8_t* frame, size_t len) {
     ++rx_frames;
 }
 
-void WifiSta::rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm, uint32_t now_ms) {
+void WifiSta::rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm, uint32_t now_ms, bool verified) {
     if (len < 16) return;
     const uint16_t fc = rd_le16(frame);
     const uint16_t type = fc & kFcTypeMask;
@@ -1538,6 +1573,7 @@ void WifiSta::rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm,
             if (slot.len) return;
             __builtin_memcpy(slot.data, frame, len);
             slot.len = len;
+            slot.ccmp_verified = verified;
             slot.arrival = now_ms;
             ++ba.rx_frames;
             ba_advance(this, 0, now_ms);
@@ -1547,7 +1583,7 @@ void WifiSta::rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm,
     if (type == kFcTypeMgmt) {
         handle_mgmt(this, frame, len, rssi_dbm, now_ms);
     } else if (type == kFcTypeData) {
-        handle_data(this, frame, len, now_ms);
+        handle_data(this, frame, len, now_ms, verified);
     }
 }
 

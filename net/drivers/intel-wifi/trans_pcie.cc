@@ -1534,6 +1534,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     waiting_cmd = false;
 
     if (cmd_replied) {
+        if (cmd_id == kCmdAddStaKey) __builtin_memset(buf + hdr_size, 0, len);
         ++cmd_ok;
         if (resp_out && resp_len_out) {
             const uint32_t cap = *resp_len_out;
@@ -1583,6 +1584,8 @@ void IwlTrans::reclaim_tx(uint32_t txq_idx, uint16_t seq_or_idx) {
     const uint32_t completed_idx = static_cast<uint32_t>(seq_or_idx & 0xFFu) & ring_mask;
     const uint32_t dist = (completed_idx - q.read_ptr) & ring_mask;
     if (dist < pending) {
+        if (chip->is_7260() && txq_idx == 1)
+            for (unsigned i = 0; i <= dist; ++i) q.clear_tx_key(q.read_ptr + i);
         q.read_ptr = (completed_idx + 1u) & ring_mask;
     }
 }
@@ -1746,6 +1749,8 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
         } else {
             const uint32_t q_base = q.hw_qid * kGen1BcEntriesPerQueue;
             uint32_t gen1_bc = frame_len + 8u; // 4B FCS + 4B delimiter
+            if (chip->is_7260() && hdr_len == 56u && buf[4 + 17] == kTxSecCcmp)
+                gen1_bc += 8u; // Firmware appends the MIC.
             if (chip && chip->family == Family::kMvm) {
                 gen1_bc = (gen1_bc + 3u) >> 2; // 7000/8000/9000 use dwords
             }

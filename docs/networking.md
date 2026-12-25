@@ -332,15 +332,23 @@ probes. Lost, duplicated and reordered segments are covered by the router test b
 
 ## 5. Wi-Fi
 
+The Intel Wireless-AC 8265 (`8086:24fd`, `iwlmvm`) uses API 36 firmware.
 The Intel Dual Band Wireless-AC 7260 (`8086:08b1`, `8086:08b2`) looks for
 `iwlwifi-7260-17.ucode` first, then tries APIs 16 through 14. The 8265
-(`8086:24fd`) uses `iwlwifi-8265-36.ucode`. For each filename the driver
+uses `iwlwifi-8265-36.ucode`. For each filename the driver
 checks `/nfs/firmware`, `/lib/firmware` and `/ext2/lib/firmware` in order.
 
 The 7260 boots its INIT image to read the MAC address and channel table
 and collect calibration data. After a reset the driver loads the regular
 image and restores calibration. Look for `7260 ALIVE INIT` and
 `7260 ALIVE REGULAR` in `dmesg`.
+
+With API 17 the 7260 encrypts and authenticates pairwise CCMP traffic in
+hardware. The station checks packet numbers after reordering and validates
+group traffic in software. Earlier firmware versions use software CCMP.
+In `hw_diag`, `ccmp_tx` counts submissions and `ccmp_rx` counts frames
+verified by hardware. The `bad` and `sw` counters track rejected frames
+and pairwise frames passed to software for authentication.
 
 If the firmware becomes available after the initial probe, rescan the
 adapter using its slot from `/dev/pci` (here `08:00.0`). Check that the
