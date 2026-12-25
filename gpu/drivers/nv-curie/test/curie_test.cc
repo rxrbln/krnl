@@ -162,6 +162,10 @@ std::vector<uint8_t> make_rom(const Board& bd) {
 
 C::CurieDev& dev() { return C::g_curie; }
 
+// Z compression words of the tile regions in PFB and PGRAPH of NV43 and G71 (nouveau fb nv41.c:30, gr nv40.c:173,
+// gr/regs.h:209-273); NV34 and C51 have none (fb nv10, nv44; gr nv20 without them on NV34, nv44)
+constexpr uint32_t kZcompWords[] = {0x100700, 0x4009c0, 0x4069c0, 0x400e00, 0x4068c0};
+
 bool open(const Board& bd, emu::DdcSlave& mon) {
     g_emu = emu::Card{};
     g_emu.chipset = bd.chipset;
@@ -173,6 +177,8 @@ bool open(const Board& bd, emu::DdcSlave& mon) {
     g_emu.reg[C::kPmcUnits / 4] = 0x00000f03;
     if (bd.rom) g_emu.bios = make_rom(bd);
     g_emu.reg[0x001850 / 4] = g_emu.reg[0x088050 / 4] = 1; // ROM shadow on, as after reset
+    for (const uint32_t z : kZcompWords) // Z compression a previous driver left on
+        for (uint32_t i = 0; i < 15; ++i) g_emu.reg[z / 4 + i] = 0x80000000u | i;
     g_emu.head[0].cr[0x52] = 0x40;
     mon = emu::DdcSlave{};
     g_emu.ddc.clear();
@@ -217,6 +223,15 @@ void test_board(const Board& bd) {
     fb::FbDev& b = d.base;
     check(bd.rom ? g_emu.prom_reads > 0 : g_emu.prom_reads == 0, "VBIOS reads %u", static_cast<uint32_t>(g_emu.prom_reads));
     check(g_emu.reg[(bd.chipset < 0x40 ? 0x001850 : 0x088050) / 4] & 1, "ROM shadow restored");
+    // the NV41 and NV47 sets of NV43 (12 regions) and G71 (15) cleared
+    const std::vector<uint32_t> zc = bd.chipset == 0x43 ? std::vector<uint32_t>{0x100700, 0x4009c0, 0x4069c0}
+                                     : bd.chipset == 0x49 ? std::vector<uint32_t>{0x100700, 0x400e00, 0x4068c0}
+                                                          : std::vector<uint32_t>{};
+    for (const uint32_t z : zc) {
+        uint32_t left = 0;
+        for (uint32_t i = 0; i < (bd.chipset == 0x49 ? 15u : 12u); ++i) left += g_emu.reg[z / 4 + i] != 0;
+        check(!left, "Z compression at %x: %u regions left on", z, left);
+    }
     // the monitor's mode at 32 bpp, on the output its connector has
     const uint32_t want_w = bd.dtd == kDtd1280 ? 1280 : 1024, want_h = bd.dtd == kDtd1280 ? 1024 : 768;
     const uint32_t want_khz = bd.dtd == kDtd1280 ? 108000 : 65000;

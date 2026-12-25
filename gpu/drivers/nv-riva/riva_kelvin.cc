@@ -7,6 +7,7 @@
 #include "drivers/nv-riva/riva_kelvin_regs.h"
 #include "drivers/nv-riva/riva_layout.h"
 #include "drivers/nv-riva/riva_tcl.h"
+#include "drivers/nv-common/nv_tile.h"
 
 namespace fb::riva {
 
@@ -526,13 +527,9 @@ void kelvin_pgraph(RivaDev* d) {
     wr(d, 0x400820, 0), wr(d, 0x400824, 0), wr(d, 0x400864, vramsz - 1), wr(d, 0x400868, vramsz - 1);
     wr(d, 0x400b20, 0), wr(d, 0x400b04, ~0u);
     wr(d, kGrClipMinX, 0), wr(d, kGrClipMinY, 0), wr(d, kGrClipMaxX, 0x7fff), wr(d, kGrClipMaxY, 0x7fff);
-    for (uint32_t i = 0; i < kTileRegions; ++i) {
-        const uint32_t addr = rd(d, kPfbTile + 16 * i), limit = rd(d, kPfbTileLimit + 16 * i), pitch = rd(d, kPfbTileSize + 16 * i);
-        const uint32_t zcomp = rd(d, kPfbZcomp + 4 * i);
-        wr(d, kGrTileLimit20 + 16 * i, limit), wr(d, kGrTileSize20 + 16 * i, pitch), wr(d, kGrTile20 + 16 * i, addr);
-        kelvin::rdi(d, kRdiTileLimit + 4 * i, limit), kelvin::rdi(d, kRdiTileSize + 4 * i, pitch), kelvin::rdi(d, kRdiTile + 4 * i, addr);
-        wr(d, kGrZcomp20 + 4 * i, zcomp), kelvin::rdi(d, kRdiZcomp + 4 * i, zcomp);
-    }
+    const nv::TileRegs t = nv::tile_regs(d->chipset);
+    for (uint32_t i = 0; i < t.regions; ++i)
+        nv::tile_set_gr(d, t, i, rd(d, t.pfb + 16 * i), rd(d, t.pfb + 16 * i + 4), rd(d, t.pfb + 16 * i + 8), rd(d, t.pfb_zcomp + 4 * i));
 }
 
 // The 3D state of the channel as nouveau_vieux's nv20_hwctx_init sends it; objects for notifies, fences, queries

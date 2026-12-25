@@ -11,6 +11,7 @@
 
 #include "common/klog.h"
 #include "common/pci_client.h"
+#include "drivers/nv-common/nv_tile.h"
 #include "drivers/nv-common/pll.h"
 
 #include "core/mem.h"
@@ -164,35 +165,11 @@ void init_objects(CurieDev* d) {
     for (uint32_t o = kObjDma3d; o <= kObjQuery; ++o) ramht_insert(d, kHandle + o, (is_nv40(d) ? 0 : kCtxValid) | obj_at(d, o) >> 4);
 }
 
-// Tile regions as nouveau's FB and PGRAPH implementations count and copy them: 8 at 0x100240 on NV3x, NV40 and NV45,
-// 12 at 0x100600 on NV41 to NV43, NV44, NV4A and C51, 15 on G70 to G73, C61 and the MCP7x IGPs
-uint32_t tile_regions(uint32_t c) {
-    if (c < 0x41 || c == 0x45) return 8;
-    return c == 0x46 || c == 0x47 || c == 0x49 || c == 0x4b || c == 0x4c || (c & 0xf0) == 0x60 ? 15 : 12;
-}
-
-// One region in PFB and in the PGRAPH copies (nv20_gr_tile, nv40_gr_tile, nv44_gr_tile); z compression stays off
-void set_tile(CurieDev* d, uint32_t i, uint32_t addr, uint32_t limit, uint32_t pitch) {
-    const uint32_t c = d->chipset;
-    const uint32_t pfb = d->tile_regions == 8 ? kPfbTileNv30 : kPfbTileNv41;
-    auto three = [&](uint32_t base) { wr(d, base + 4 + 16 * i, limit), wr(d, base + 8 + 16 * i, pitch), wr(d, base + 16 * i, addr); };
-    three(pfb);
-    (void)rd(d, pfb + 16 * i);
-    if (!is_nv40(d)) {
-        three(kGrTile);
-        static constexpr uint32_t kRdi[3] = {0x00ea0030, 0x00ea0050, 0x00ea0010};
-        const uint32_t v[3] = {limit, pitch, addr};
-        for (uint32_t k = 0; k < 3; ++k) wr(d, kGrRdiIndex, kRdi[k] + 4 * i), wr(d, kGrRdiData, v[k]);
-        return;
-    }
-    const bool nv47 = c == 0x46 || c == 0x47 || c == 0x49 || c == 0x4b || c == 0x4c || (c & 0xf0) == 0x60;
-    three(nv47 ? kGrTileNv47 : kGrTile);
-    if (c != 0x44 && c != 0x4a) three(kGrTile1);
-}
-
+// Tile regions (nv_tile.h) all off; Z compression too
 void init_tiles(CurieDev* d) {
-    d->tile_regions = tile_regions(d->chipset);
-    for (uint32_t i = 0; i < d->tile_regions; ++i) set_tile(d, i, 0, 0, 0);
+    const nv::TileRegs t = nv::tile_regs(d->chipset);
+    d->tile_regions = t.regions;
+    for (uint32_t i = 0; i < t.regions; ++i) nv::tile_set(d, t, i, 0, 0, 0, 0);
 }
 
 // The NV4x context program first, no context loaded (nv40.c:295-300)

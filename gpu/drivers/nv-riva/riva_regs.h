@@ -13,11 +13,9 @@ using namespace nv04; // channel 0, its push buffer and the 2D objects
 // BAR0 units
 constexpr uint32_t kPfbBoot0 = 0x100000, kPfbCfg0 = 0x100200, kPfbCfg1 = 0x100204, kPfbTile = 0x100240;
 // Tile regions (nouveau fb nv10/nv20, gr nv10/nv20): 16 bytes apart, Z compression 4 apart
-constexpr uint32_t kPfbTileLimit = 0x100244, kPfbTileSize = 0x100248, kPfbZcomp = 0x100300;
-constexpr uint32_t kGrTile10 = 0x400b00, kGrTileLimit10 = 0x400b04, kGrTileSize10 = 0x400b08;
-constexpr uint32_t kGrTile20 = 0x400900, kGrTileLimit20 = 0x400904, kGrTileSize20 = 0x400908, kGrZcomp20 = 0x400980;
+constexpr uint32_t kPfbZcomp = 0x100300;
+constexpr uint32_t kGrTile10 = 0x400b00, kGrTile20 = 0x400900, kGrZcomp20 = 0x400980; // PGRAPH copies (nv_tile.h)
 constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754;
-constexpr uint32_t kRdiTile = 0x00ea0010, kRdiTileLimit = 0x00ea0030, kRdiTileSize = 0x00ea0050, kRdiZcomp = 0x00ea0090;
 constexpr uint32_t kTileValid10 = 0x80000000u, kTileValid20 = 1, kTileComp20 = 2, kTileRegions = 8;
 constexpr uint32_t kPfbZcompTags = 0x100320; // the last tag of Z compression (nouveau nv20_fb_tags)
 // Z compression word: NV20 enable, Z24S8 and the first tag; NV25 Z16 or Z24S8 and the first tag

@@ -10,6 +10,7 @@
 #include "drivers/nv-riva/riva_internal.h"
 
 #include "drivers/common/fixed_util.h"
+#include "drivers/nv-common/nv_tile.h"
 
 namespace fb::riva {
 
@@ -20,20 +21,10 @@ constexpr uint32_t kTileAlign = 16384;
 bool tiles(const RivaDev* d) { return d->chipset >= 0x10 && d->chipset < 0x30; }
 bool nv20(const RivaDev* d) { return d->chipset >= 0x20; }
 
-// Region registers of PFB and the copy PGRAPH keeps, as nouveau programs them with the engine idle
+// Region registers of PFB and the copies PGRAPH keeps (nv_tile.h), with the engine idle
 void program(RivaDev* d, uint32_t i, uint32_t addr, uint32_t limit, uint32_t pitch, uint32_t zcomp) {
     riva_wait_idle(&d->base);
-    wr(d, kPfbTileLimit + i * 16, limit), wr(d, kPfbTileSize + i * 16, pitch), wr(d, kPfbTile + i * 16, addr);
-    (void)rd(d, kPfbTile + i * 16);
-    if (!nv20(d)) {
-        wr(d, kGrTileLimit10 + i * 16, limit), wr(d, kGrTileSize10 + i * 16, pitch), wr(d, kGrTile10 + i * 16, addr);
-        return;
-    }
-    wr(d, kPfbZcomp + i * 4, zcomp);
-    wr(d, kGrTileLimit20 + i * 16, limit), wr(d, kGrTileSize20 + i * 16, pitch), wr(d, kGrTile20 + i * 16, addr);
-    const uint32_t rdi[4][2] = {{kRdiTileLimit, limit}, {kRdiTileSize, pitch}, {kRdiTile, addr}, {kRdiZcomp, zcomp}};
-    for (const auto& r : rdi) wr(d, kGrRdiIndex, r[0] + 4 * i), wr(d, kGrRdiData, r[1]);
-    wr(d, kGrZcomp20 + i * 4, zcomp);
+    nv::tile_set(d, nv::tile_regs(d->chipset), i, addr, limit, pitch, zcomp);
 }
 
 // Z compression of a depth buffer as nouveau's nv20/nv25 fb tile_comp: one tag per 64 bytes and memory partition,
