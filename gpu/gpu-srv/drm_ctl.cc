@@ -215,7 +215,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     return bytes && bytes <= kMaxBoBytes;
 }
 
-static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t align = 4096) {
+static uint64_t high_reserve(fb::FbDev* dev, uint64_t bytes, uint64_t align) {
     const uint64_t start = dev->high_start, end = dev->high_end;
     if (!dev->high_write || !dev->high_read || (!dev->pipe_draw && !dev->draw_tris) || dev->hw_lost ||
         start < dev->vram_bytes || !start || end <= start || bytes > UINT32_MAX) return 0;
@@ -225,13 +225,18 @@ static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t align = 4096
             (split < end && !g_high[1].init(split, end - split))) return 0;
         g_high_ready = true;
     }
-    auto take = [&] {
-        const uint64_t upper = g_high[1].alloc(bytes, align);
-        return upper ? upper : g_high[0].alloc(bytes, align);
-    };
+    const uint64_t upper = g_high[1].alloc(bytes, align);
+    return upper ? upper : g_high[0].alloc(bytes, align);
+}
+
+uint64_t high_take(fb::FbDev* dev, uint64_t bytes) {
+    return high_reserve(dev, bytes, 4096);
+}
+
+static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t align = 4096) {
     vram_reap(dev, false);
-    uint64_t off = take();
-    if (!off && g_retiring.size()) vram_reap(dev, true), off = take();
+    uint64_t off = high_reserve(dev, bytes, align);
+    if (!off && g_retiring.size()) vram_reap(dev, true), off = high_reserve(dev, bytes, align);
     return off;
 }
 

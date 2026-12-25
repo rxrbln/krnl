@@ -9,6 +9,7 @@
 #include "pnv_profile.h"
 #include "srv_internal.h"
 #include "audio_node.h"
+#include "video/decode.h"
 #include "drivers/common/tnl.h"
 
 KRNL_MOD_NAME("gpu-srv");
@@ -609,6 +610,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
     }
     if (dev && scope.console) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, 6, 0)); // the kernel stops drawing
+    if (dev) {
+        dev->high_take = high_take;
+        dev->high_give = [](fb::FbDev*, uint64_t off, uint64_t bytes) {
+            g_high[off >= kFourGiB].release(off, bytes);
+        };
+    }
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
     if (dev) g_tile_scanout = dev->tile_scanout;
     if (dev && (!dev->depth() || gpu::fmt2d(dev->fmt).bpp != dev->bpp) && !dev->set_depth(dev->bpp)) dev = nullptr;
@@ -674,6 +681,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // A quiet client must still get its last frame. A timeout falls
         // through to the driver's bounded fence wait, including hang recovery.
         held |= g_flip.client != nullptr;
+        if (dev && dev->video && dev->video->reap) held |= dev->video->reap(dev->video->device);
         awake = (awake || busy) && dev && dev->hw_rest;
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
