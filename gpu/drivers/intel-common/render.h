@@ -44,6 +44,7 @@ struct HwCaps {
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool vertex_storage = true;  // not only fragment programs do and read them
     bool early_rejects = false;  // fragments that fail the depth test never run, unless the shader writes their depth
+    bool late_sample_count = false; // PS_DEPTH_COUNT omits discards even with early depth/stencil tests
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool etc2 = false;           // ETC2 and EAC textures

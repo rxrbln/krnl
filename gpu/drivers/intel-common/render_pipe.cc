@@ -190,7 +190,10 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     if (ok && key.borders) ok = S::int_tex_borders(*from, key.border, eu::kMaxTexUnits, bordered), from = &bordered;
     if (ok && key.pass) ok = eu::stream_pass(*from, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m), from = &m;
     if (ok && key.own_depth) ok = S::write_own_depth(*from, m), from = &m;
-    if (ok && key.tests.on) ok = S::test_fragments(*from, key.tests, m), from = &m;
+    if (ok && key.tests.on) {
+        ok = S::test_fragments(*from, key.tests, m), from = &m;
+        if (hw_caps(d).late_sample_count && key.tests.count) m.early_depth = true;
+    }
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.alpha_to_coverage = key.a0;
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
@@ -731,6 +734,14 @@ static_assert(S::test_state_vec4s(abi::kPipeMaxViewports) == eu::kTestVec4s);
 // after one that discards, against the order of the API
 S::FragmentTests shader_tests(const Device& d, const P::State& st, const eu::Program& fs) {
     S::FragmentTests t;
+    // Haswell applies depth and stencil early but its counter sees the shader's discard.
+    // Count the surviving inputs before the shader instead, retaining fixed-function tests.
+    if (hw_caps(d).late_sample_count && fs.early_tests && fs.kills && st.count_samples && d.r3d->query[kCountSamples]) {
+        t.on = t.early = t.count = true;
+        t.unit = kTestUnit, t.state = eu::kDriverCb, t.first = eu::kTestState;
+        t.samples = static_cast<uint8_t>(P::target_samples(st));
+        return t;
+    }
     if (!hw_caps(d).early_rejects || !(fs.stores || fs.early_tests)) return t;
     constexpr abi::PipeCompare kAlways = abi::PipeCompare::kAlways;
     const P::DepthStencil& ds = st.ds;
@@ -831,7 +842,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     }
     if (st.fs && st.fs_ir) fkey.tests = shader_tests(d, st, any_program(ps(st.fs)));
     const S::FragmentTests& in_shader = fkey.tests;
-    if (in_shader.on) {
+    if (in_shader.on && !hw_caps(d).late_sample_count) {
         const uint32_t end = s.stage[1].image_end;
         eu::ImageAccess& a = images[1].access[kTestUnit];
         const bool apart = in_shader.depth_bits == 32 && has_stencil(st.zs);

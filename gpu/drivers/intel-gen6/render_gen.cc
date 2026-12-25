@@ -14,7 +14,7 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : d.hsw() ? hsw
 
 const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
-                                      .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .sample_shading = true,
+                                      .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .late_sample_count = true, .sample_shading = true,
                                       .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true, .stencil_target = true,
                                       .doubles = true, .double_fma = true, .statistics = true, .ps_count_shift = 2,
                                       .tessellation = true, .tess_domain = true, .vertex_streams = gpu::shader::kMaxVertexStreams,
@@ -45,7 +45,7 @@ const HwCaps& hw_caps(const Device& d) {
     // with all ones (volume 2 part 1, 3DSTATE_INDEX_BUFFER), no command streamer math for indirect counts, 16 samplers
     constexpr auto ivb = [](HwCaps c, uint32_t threads) {
         c.max_units = 16, c.surface_swizzle = c.int_borders = c.any_restart = c.cs_indirect = false;
-        c.tessellation = c.tess_domain = false, c.ps_count_shift = 0, c.cs_threads = threads;
+        c.late_sample_count = c.tessellation = c.tess_domain = false, c.ps_count_shift = 0, c.cs_threads = threads;
         return c;
     };
     static constexpr HwCaps kGen70Gt1 = ivb(kGen75, 36), kGen70 = ivb(kGen75, 64); // max_cs_threads of the GT

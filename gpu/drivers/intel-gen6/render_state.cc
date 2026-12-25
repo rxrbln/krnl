@@ -786,6 +786,14 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
     vst.StatisticsEnable = s.statistics;
     put_cmd(b, vst);
     store_counts(b, s, false);
+    // The shader adds to the second value. Clear both halves before reusing a query slot.
+    if (s.passed.gtt) {
+        PIPE_CONTROL zero;
+        zero.CommandStreamerStallEnable = zero.DCFlushEnable = true;
+        zero.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
+        flush(b, zero, s.passed.gtt), flush(b, zero, s.passed.gtt + 8);
+        load_mem(b, kEndOfPipeReg, s.passed.gtt + 8);
+    }
     T3DPRIMITIVE p;
     p.PrimitiveTopologyType = op ? _3DPRIM_RECTLIST : topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
