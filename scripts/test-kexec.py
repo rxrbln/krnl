@@ -197,6 +197,9 @@ if __name__ == "__main__":
         parser.error("--el2 requires --arm64")
     if not options.build:
         options.build = Path("build/aarch64-qemu-virt" if options.arm64 else "build/x86-pc-bios" if options.x86 else "build/x86_64-efi")
+        # Its own INTERACTIVE=1 build: another test may have left the selftest kernel there
+        arch = "aarch64" if options.arm64 else "x86" if options.x86 else "x86_64"
+        subprocess.run(["nice", "-n", "10", "make", "--no-print-directory", "-j4", f"ARCH={arch}", "INTERACTIVE=1", "GUI=0", "all"], check=True, stdout=subprocess.DEVNULL)
     with tempfile.TemporaryDirectory() as work:
         test(options.build, options.ovmf, Path(work), options.q35, options.arm64, options.linux, options.el2, options.x86, options.old)
     print("PASS kexec")
