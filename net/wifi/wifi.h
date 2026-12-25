@@ -73,8 +73,8 @@ struct Channel {
     uint8_t width = 20;
     uint8_t streams = 1;
     int8_t secondary = 0; // direction of the secondary 20 MHz channel
-    uint8_t center80 = 0;
     bool large_mpdu = false;
+    uint8_t center80 = 0;
 };
 
 // One immediate Block Ack agreement per direction for best-effort (TID 0).
@@ -164,13 +164,13 @@ struct WifiRadio {
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
     void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
     bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
+    bool ampdu_64k = false;
+    bool large_amsdu_tx = false;
+    bool (*tx_busy)(void* ctx) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;
     bool prefer_5ghz = false;
-    bool ampdu_64k = false;
-    bool large_amsdu_tx = false;
-    bool (*tx_busy)(void* ctx) = nullptr;
     bool passive_scan = false; // only join recently observed, on-channel beacons
     const FullmacOps* fullmac = nullptr; // instead of the functions for 802.11 frames and channels
 };
