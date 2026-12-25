@@ -193,7 +193,16 @@ bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, V
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return why = "draw: stream output", false;
     if (st.ncolor > kTargets) return why = "draw: render targets", false;
     for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (!st.color[i].valid() || !cb_format(st.color[i].fmt)) return why = "draw: colour target", false;
+        if (!st.color[i].valid() || !target_fmt(st.color[i].fmt, d->is_r500)) return why = "draw: colour target", false;
+    // float targets: no logic op, blending of FP16 only and of all targets alike (one COMB_FCN clamps or not)
+    bool fl = false, fixed = false;
+    for (uint32_t i = 0; i < st.ncolor; ++i) (float_target(st.color[i].fmt) ? fl : fixed) = true;
+    if (fl && st.blend[0].logic) return why = "draw: logic op on a float target", false;
+    if (fl && st.blend[0].enable && !st.blend[0].logic) {
+        if (fixed) return why = "draw: blending of float and fixed-point targets", false;
+        for (uint32_t i = 0; i < st.ncolor; ++i)
+            if (st.color[i].fmt == PipeFmt::kR32G32B32A32Float) return why = "draw: blending of an FP32 target", false;
+    }
     if (st.zs.valid() && !depth_fmt(st.zs.fmt)) return why = "draw: depth format", false;
     if (st.views > 1) return why = "draw: viewports", false;
     // alpha to one after alpha to mask: the FG takes alpha from the program for both (r3xx FG_ALPHA_FUNC)
@@ -361,7 +370,6 @@ bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char
     pl.fb = {0, 0, w, h};
     fill_consts(st, pl.fb, p, pl);
     if (!p.prog.ok || !program_regs(d, p.prog, r)) return why = "draw: fragment program", false;
-    for (uint32_t i = 1; i < st.ncolor; ++i) r[kUsOutFmt0 + i] = us_out_fmt(st.color[i].fmt);
     if (p.depth) r[kUsWFmt] = 1u, r[kFgDepthSrc] = 1u; // W24 from the shader (r3xx US_W_FMT, FG_DEPTH_SRC)
     fragment_regs(d, st, st.ncolor != 0, r, polygons(prim));
     if (zs.valid()) {

@@ -32,7 +32,7 @@ bool target_of(const R300Dev* d, const pipe::Surface& s, Target& t) {
     t.off = static_cast<uint32_t>(s.mem.vram);
     if (s.driver_zs || s.tiling) {
         if (s.tiling && s.tiling != kTilingMacroMicro) return false;
-        t.pitch = s.driver_zs ? zs_row(s.pitch) : s.pitch, t.macro = t.micro = true;
+        t.pitch = s.driver_zs ? zs_row(s.pitch) : s.pitch, t.macro = true, t.micro = s.driver_zs || cpp <= 4u; // Layout::micro
     } else if (s.pitch) {
         // linear Z24S8 rows, which others read as PipeFmt::kZ24UnormS8Uint
         if (s.fmt == PipeFmt::kZ24UnormS8Uint) return false;
@@ -69,13 +69,14 @@ bool target_regs(const R300Dev* d, const pipe::Surface* color, uint32_t n, const
     for (uint32_t i = 0; i < (n ? n : 1u); ++i) {
         if (i < n) {
             const pipe::Surface& c = color[i];
-            format = cb_format(c.fmt), cpp = pipe::fmt_info(c.fmt).bytes;
+            format = target_fmt(c.fmt, d->is_r500) ? cb_format(c.fmt) : 0u, cpp = pipe::fmt_info(c.fmt).bytes;
             if (!format) return pipe_decline(d->base, "draw: colour format", static_cast<uint32_t>(c.fmt));
             if (!target_of(d, c, t)) return pipe_decline(d->base, "draw: colour buffer", c.width);
         }
         r[kColorOffset + i] = d->mc_fb_base + t.off;
         r[kColorPitch + i] = t.pitch / cpp | (t.macro ? kColorTile : 0u) | (t.micro ? kColorMicroTile : 0u) | format << 21;
     }
+    for (uint32_t i = 0; i < kTargets; ++i) r[kUsOutFmt0 + i] = i < n ? us_out_fmt(color[i].fmt) : i ? kUsOutUnused : kUsOutBgra8;
     return true;
 }
 bool target_regs(const R300Dev* d, const pipe::Surface& color, const pipe::Surface& zs, Regs& r) {
@@ -155,8 +156,6 @@ bool program_regs(R300Dev* d, const us::Program& p, Regs& r) {
     auto put = [&](uint32_t v) { ok &= u.push(v); };
     const uint32_t nconst = static_cast<uint32_t>(p.consts.size() / 4u);
     r[kUsPixsize] = p.temps ? p.temps - 1u : 0u;
-    r[kUsOutFmt0] = us_out_fmt(PipeFmt::kB8G8R8A8Unorm);
-    for (uint32_t i = 1; i < 4; ++i) r[kUsOutFmt0 + i] = 15u;
     if (d->is_r500) {
         if (!us::encode_r500(p, g.words)) return pipe_decline(d->base, "draw: fragment program", static_cast<uint32_t>(p.alu.size()));
         const uint32_t n = static_cast<uint32_t>(g.words.size() / 6u);
@@ -207,20 +206,25 @@ void face_stencil(const pipe::State& st, Regs& r, bool back) {
 void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r, bool faces, bool back) {
     const pipe::Blend& b = st.blend[0];
     const PipeFmt cf = color ? st.color[0].fmt : PipeFmt::kNone;
-    const bool dst_alpha = cf == PipeFmt::kB8G8R8A8Unorm || cf == PipeFmt::kB5G5R5A1Unorm || cf == PipeFmt::kB4G4R4A4Unorm;
+    const bool fl = float_target(cf);
+    const bool dst_alpha = cf == PipeFmt::kB8G8R8A8Unorm || cf == PipeFmt::kB5G5R5A1Unorm || cf == PipeFmt::kB4G4R4A4Unorm || fl;
     if (color && b.logic) {
         r[kRopCntl] = kRopEnable | logic_rop(b.logic_op) << 8;
     } else if (color && b.enable) {
         const bool sep = b.src_a != b.src_rgb || b.dst_a != b.dst_rgb || b.eq_a != b.eq_rgb;
-        r[kBlendCntl] = kBlendEnable | kBlendReadEnable | (sep ? kBlendSepAlpha : 0u) | blend_word(b.src_rgb, b.dst_rgb, b.eq_rgb, dst_alpha);
-        r[kAblendCntl] = blend_word(b.src_a, b.dst_a, b.eq_a, dst_alpha);
+        r[kBlendCntl] = kBlendEnable | kBlendReadEnable | (sep ? kBlendSepAlpha : 0u) | blend_word(b.src_rgb, b.dst_rgb, b.eq_rgb, dst_alpha, fl);
+        r[kAblendCntl] = blend_word(b.src_a, b.dst_a, b.eq_a, dst_alpha, fl);
     }
     const uint32_t m = color ? b.color_mask : 0u;
-    r[kChannelMask] = (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u);
+    r[kChannelMask] = channel_mask(m, cf);
     const float* k = st.blend_color;
     r[kConstColor] = pack_constant(k);
     auto fix10 = [](float v) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 1.0f) * 1023.0f)); };
     r[kConstAr] = fix10(k[0]) | fix10(k[3]) << 16, r[kConstGb] = fix10(k[2]) | fix10(k[1]) << 16;
+    if (fl) { // "0.10 fixed or FP16" (r5xx RB3D_CONSTANT_COLOR_AR, _GB), unclamped for a float target
+        auto h = [](float v) { return uint32_t{::gpu::sw::f2h(v)}; };
+        r[kConstAr] = h(k[0]) | h(k[3]) << 16, r[kConstGb] = h(k[2]) | h(k[1]) << 16;
+    }
     // depth and stencil
     const bool z24 = st.zs.fmt == PipeFmt::kZ24UnormS8Uint;
     r[kZsCntl] = 7u | 7u << 3;
@@ -591,6 +595,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     if (!clip_rect(st, w, h, clip)) return failed = false;
     if (zs.valid()) hyperz_begin(d, zs);
     Regs& r = dr.regs;
+    if (color.valid() && float_target(color.fmt)) return pipe_decline(d->base, "draw: fixed-function float target");
     base_regs(d, clip, r);
     if (!target_regs(d, color, zs, r)) return false;
     failed = false;
@@ -667,7 +672,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     R300Pipe& g = *d->pipe;
     const bool all = c.mask & abi::kPipeClearNoMasks;
     const pipe::Surface &zs = st.zs, none{}, &cs = st.ncolor ? st.color[0] : none;
-    const bool color = (c.mask & abi::kPipeClearColor) && cs.valid() && cb_format(cs.fmt);
+    const bool color = (c.mask & abi::kPipeClearColor) && cs.valid() && target_fmt(cs.fmt, d->is_r500);
     bool z = (c.mask & abi::kPipeClearDepth) && zs.valid() && (all || st.ds.depth_write);
     uint32_t planes = zs.fmt == PipeFmt::kZ24UnormS8Uint && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
     if ((c.mask & abi::kPipeClearColor) && cs.valid() && !color) return pipe_decline(*self, "clear: colour format", static_cast<uint32_t>(cs.fmt));
@@ -703,11 +708,11 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         us::Program& p = g.prog;
         copy_program(p, us::cnst(0));
         float k[4];
-        for (uint32_t i = 0; i < 4; ++i) k[i] = fm::clamp(c.color[i], 0.0f, 1.0f);
+        for (uint32_t i = 0; i < 4; ++i) k[i] = color && float_target(cs.fmt) ? c.color[i] : fm::clamp(c.color[i], 0.0f, 1.0f);
         (void)p.add_const(k);
         if (!program_regs(d, p, r)) return false;
         const uint32_t m = color ? (all ? 15u : st.blend[0].color_mask) : 0u;
-        r[kChannelMask] = (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u);
+        r[kChannelMask] = channel_mask(m, cs.fmt);
         r[kZsCntl] = 7u | 7u << 3 | 2u << 9; // always pass, replace the stencil
         r[kZbCntl] = (z ? kZbZ | kZbZWrite : 0u) | (planes ? kZbStencil : 0u);
         r[kStencilRef] = c.stencil | 255u << 8 | planes << 16;
@@ -741,7 +746,7 @@ bool pipe_blit(FbDev* self, const pipe::Surface& dzs, const pipe::Rect& drr, con
         hyperz_cpu(d, ds.mem.vram, ds.mem.size ? ds.mem.size : uint64_t{ds.pitch} * ds.height, true);
         ds.fmt = ss.fmt = PipeFmt::kB8G8R8A8Unorm;
     }
-    if (ds.fmt != ss.fmt || drr.w != sr.w || drr.h != sr.h || !cb_format(ds.fmt) || !sampled_fmt(ss.fmt, d->is_r500))
+    if (ds.fmt != ss.fmt || drr.w != sr.w || drr.h != sr.h || !cb_format(ds.fmt) || float_target(ds.fmt) || !sampled_fmt(ss.fmt, d->is_r500))
         return pipe_decline(*self, "blit: scaled or converting");
     // into a subsample buffer every sample of a pixel takes the texel (GL 4.6 18.3.2); colour only, the ZB's layout differs
     if (ss.samples > 1 || (ds.samples > 1 && dzs.fmt != ds.fmt)) return pipe_decline(*self, "blit: subsample buffer");
@@ -927,11 +932,11 @@ bool pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t
 // Colour buffers in macro tiles of micro tiles when the texture unit takes them so, too
 bool color_layout(FbDev* self, ColorSurf& c) {
     const auto* d = reinterpret_cast<const R300Dev*>(self);
-    if (!cb_format(c.fmt) || !c.width || !c.height || c.width > max_dim(d) || c.height > max_dim(d)) return false;
+    if (!target_fmt(c.fmt, d->is_r500) || !c.width || !c.height || c.width > max_dim(d) || c.height > max_dim(d)) return false;
     pipe::Texture t;
     t.fmt = c.fmt, t.width = c.width, t.height = c.height, t.target = PipeTexTarget::kRect;
     const Layout l = layout_of(d, t);
-    if (!l.macro(0) || !l.micro) return false;
+    if (!l.macro(0) || (!l.micro && l.cpp <= 4u)) return false; // 64 and 128 bits: macro tiles of rows
     c.tiling = kTilingMacroMicro, c.pitch = l.pitch(0), c.align = 4096;
     c.bytes = align_to(uint64_t{l.size()}, 4096u);
     c.shows = false;
@@ -944,7 +949,7 @@ bool color_cpu_begin(FbDev* self, const ColorSurf& s, const pipe::Rect& r, bool,
     auto* d = reinterpret_cast<R300Dev*>(self);
     if (s.tiling != kTilingMacroMicro || s.vram_off + s.bytes > d->base.vram_bytes) return false;
     r300_hw_wait_idle(self);
-    hdp_map(d, static_cast<uint32_t>(s.vram_off), static_cast<uint32_t>(s.bytes), s.pitch, true);
+    hdp_map(d, static_cast<uint32_t>(s.vram_off), static_cast<uint32_t>(s.bytes), s.pitch, pipe::fmt_info(s.fmt).bytes <= 4u);
     out.at = const_cast<uint8_t*>(reinterpret_cast<volatile uint8_t*>(d->base.pixels)) + s.vram_off + uint64_t{r.y} * s.pitch +
              r.x * pipe::fmt_info(s.fmt).bytes;
     out.pitch = s.pitch;
@@ -1055,7 +1060,8 @@ bool hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
 uint32_t pipe_fmt_caps(FbDev* self, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
     if (sampled_fmt(f, reinterpret_cast<const R300Dev*>(self)->is_r500)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
-    if (cb_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend | (pipe::fmt_info(f).bytes == 4u ? abi::kFmtCapMultisample : 0u);
+    if (target_fmt(f, reinterpret_cast<const R300Dev*>(self)->is_r500))
+        c |= abi::kFmtCapRender | (f != PipeFmt::kR32G32B32A32Float ? abi::kFmtCapBlend : 0u) | (pipe::fmt_info(f).bytes == 4u ? abi::kFmtCapMultisample : 0u);
     return depth_fmt(f) ? c | abi::kFmtCapRender | abi::kFmtCapMultisample : c;
 }
 

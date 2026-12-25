@@ -2488,6 +2488,82 @@ struct Card {
         const uint32_t rpitch = (rp & 0x3ffe) * 4;
         store(R(0x4e80) + tile_at(uint64_t(y) * rpitch + uint64_t(x) * 4, rpitch, cp >> 16 & 1, (cp >> 17 & 3) != 0), o, 4), color_dirty = true;
     }
+    // IEEE half of v, rounded to nearest even; the CB has no Inf and NaN (r5xx 10.1.17), which the model refuses
+    uint16_t to_half(double v) {
+        if (!std::isfinite(v) || std::fabs(v) >= 65520) return fail("FP16 target value %x out of range", static_cast<uint32_t>(static_cast<int32_t>(v))), 0;
+        const uint16_t s = v < 0 ? 0x8000 : 0;
+        const double a = std::fabs(v);
+        if (a < std::ldexp(1, -14)) return static_cast<uint16_t>(s | static_cast<uint16_t>(std::nearbyint(a * std::ldexp(1, 24))));
+        int e;
+        const double m = std::frexp(a, &e); // a = m 2^e, m in [0.5, 1)
+        uint32_t q = static_cast<uint32_t>(std::nearbyint(m * 2048)); // 11 bits
+        if (q == 2048) q = 1024, ++e;
+        return static_cast<uint16_t>(s | static_cast<uint32_t>(e + 14) << 10 | (q - 1024));
+    }
+    void fragment_float(int x, int y, const Vec4& c, uint32_t cp, uint32_t cf, uint32_t of, uint32_t n, uint32_t pitch, uint32_t mask) {
+        if (cp >> 17 & 3) return fail("micro tiles of a float target, RB3D_COLORPITCH0 %x", cp);
+        const bool h = cf == 10;
+        static constexpr int kComp[4] = {3, 0, 1, 2}; // selects A, R, G, B
+        double src[4], dst[4], k[4], o[4];
+        uint8_t px[16];
+        for (uint32_t p = 0; p < n; p += 8) memcpy(px + p, &vram[place(R(0x4e28) + tile_at(uint64_t(y) * pitch + uint64_t(x) * n + p, pitch, cp >> 16 & 1, false), 8)], 8);
+        for (int i = 0; i < 4; ++i) {
+            src[i] = c.v[kComp[of >> (8 + 2 * i) & 3]];
+            if (h) {
+                uint16_t v;
+                memcpy(&v, px + 2 * i, 2), dst[i] = half(v);
+            } else {
+                float v;
+                memcpy(&v, px + 4 * i, 4), dst[i] = v;
+            }
+        }
+        // the constant in FP16 for an FP16 target: red, alpha in AR, blue, green in GB; C0 to C3 are R, G, B, A
+        const uint32_t ar = R(0x4ef8), gb = R(0x4efc);
+        k[0] = half(ar & 0xffff), k[1] = half(gb >> 16), k[2] = half(gb & 0xffff), k[3] = half(ar >> 16);
+        for (int i = 0; i < 4; ++i) o[i] = src[i];
+        const uint32_t bc = R(0x4e04);
+        if (bc & 1) {
+            if (!h) return fail("blending of an ARGB32323232 target, %x", bc);
+            if (!(bc & 4)) return fail("blending without reading the target, %x", bc);
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t b = i == 3 && (bc & 2) ? R(0x4e08) : bc, sf = b >> 16 & 63, df = b >> 24 & 63, fcn = b >> 12 & 7;
+                auto fa = [&](uint32_t fi) {
+                    if (fi == 42) return i == 3 ? 1.0 : std::min(src[3], 1 - dst[3]);
+                    if (fi >= 43 && fi <= 46) return fi == 43 ? k[i] : fi == 44 ? 1 - k[i] : fi == 45 ? k[3] : 1 - k[3];
+                    if (fi < 32 || fi > 41) return fail("blend factor %u", fi), 0.0;
+                    const double kF[10] = {0, 1, src[i], 1 - src[i], dst[i], 1 - dst[i], src[3], 1 - src[3], dst[3], 1 - dst[3]};
+                    return kF[fi - 32];
+                };
+                const double a = src[i] * fa(sf), d = dst[i] * fa(df);
+                switch (fcn) {
+                case 0: o[i] = sat(a + d); break;
+                case 1: o[i] = a + d; break;
+                case 2: o[i] = sat(a - d); break;
+                case 3: o[i] = a - d; break;
+                case 4: o[i] = std::min(src[i], dst[i]); break;
+                case 5: o[i] = std::max(src[i], dst[i]); break;
+                case 6: o[i] = sat(d - a); break;
+                default: o[i] = d - a; break;
+                }
+            }
+        }
+        if (R(0x4e18) & 4) return fail("logic op on a float target, RB3D_ROPCNTL %x", R(0x4e18));
+        for (int i = 0; i < 4; ++i) {
+            if (!(mask >> i & 1)) continue;
+            if (h) {
+                const uint16_t v = to_half(o[i]);
+                memcpy(px + 2 * i, &v, 2);
+            } else {
+                const float v = static_cast<float>(o[i]);
+                memcpy(px + 4 * i, &v, 4);
+            }
+        }
+        for (uint32_t p = 0; p < n; p += 8) {
+            const uint64_t a = R(0x4e28) + tile_at(uint64_t(y) * pitch + uint64_t(x) * n + p, pitch, cp >> 16 & 1, false);
+            memcpy(&vram[place(a, 8)], px + p, 8), drawn_lo = std::min(drawn_lo, a), drawn_hi = std::max(drawn_hi, a + 8);
+        }
+        hdp_stale = true, ++pixels, color_dirty = true;
+    }
     void fragment(int x, int y, double z01, const Vec4& c, uint32_t sample = 0) {
         const uint32_t ns = aa_samples();
         if (R(0x4e88) & 1) return resolve(x, y, sample);
@@ -2534,9 +2610,13 @@ struct Card {
         const uint32_t mask = R(0x4e0c) & 15;
         if (!mask || (R(0x46a4) & 31) == 15) return; // the CB discards the quads; target A unused
         const uint32_t cp = R(0x4e38), cf = cp >> 21 & 15, of = R(0x46a4);
-        const uint32_t n = cf == 6 ? 4 : cf == 3 || cf == 4 || cf == 15 ? 2 : 0, pitch = (cp & 0x3ffe) * n;
+        // ARGB16161616 and ARGB32323232: floats of C0 to C3 of C4_16_FP and C4_32_FP, blending FP16 only (r5xx 10.1.17)
+        const bool fl = cf == 10 || cf == 7;
+        const uint32_t n = cf == 6 ? 4 : cf == 3 || cf == 4 || cf == 15 ? 2 : cf == 10 ? 8 : cf == 7 ? 16 : 0, pitch = (cp & 0x3ffe) * n;
         if (!n || !pitch || (cp & 0xfe1c0001u)) return fail("RB3D_COLORPITCH0 %x", cp);
-        if ((of & 31) || (of >> 16)) return fail("US_OUT_FMT_0 %x", of);
+        if (fl && !r500()) return fail("float target before the R5xx, RB3D_COLORPITCH0 %x", cp);
+        if ((of & 31) != (cf == 10 ? 18u : cf == 7 ? 21u : 0u) || (of >> 16)) return fail("US_OUT_FMT_0 %x", of);
+        if (fl) return fragment_float(x, y, c, cp, cf, of, n, pitch, mask);
         if (ns > 1 && cf != 6) return fail("AA of a colour format below 32 bits (r5xx 10.8.1), RB3D_COLORPITCH0 %x", cp);
         const uint64_t at = R(0x4e28) + (ns > 1 ? sample_at(x, y, sample, ns, pitch, n)
                                                 : tile_at(uint64_t(y) * pitch + uint64_t(x) * n, pitch, cp >> 16 & 1, (cp >> 17 & 3) != 0));

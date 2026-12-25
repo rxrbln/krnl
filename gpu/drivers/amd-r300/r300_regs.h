@@ -144,6 +144,9 @@ constexpr uint32_t kR500MaxInst = 512, kR500Temps = 128, kR500Consts = 256;
 constexpr uint32_t kUsVectorConst = 1u << 16; // GA_US_VECTOR_INDEX.TYPE
 // US_OUT_FMT: C4_8 with components B, G, R, A (Mesa r300_texture.c:786-797 for BGRA formats)
 constexpr uint32_t kUsOutBgra8 = 3u << 8 | 2u << 10 | 1u << 12 | 0u << 14;
+// C4_16_FP and C4_32_FP with components R, G, B, A (r3xx US_OUT_FMT 18, 21), target unused
+constexpr uint32_t kUsOutRgba16f = 18u | 1u << 8 | 2u << 10 | 3u << 12 | 0u << 14, kUsOutRgba32f = 21u | 1u << 8 | 2u << 10 | 3u << 12 | 0u << 14;
+constexpr uint32_t kUsOutUnused = 15u;
 
 // --- FG (r5xx 11.3) ---
 constexpr uintptr_t kRegFgFogBlend = 0x4bc0, kRegFgAlphaFunc = 0x4bd4, kRegFgDepthSrc = 0x4bd8;
@@ -162,6 +165,7 @@ constexpr uint32_t kDcFlushFree = 2u | 2u << 2; // DC_FLUSH and DC_FREE of 3D da
 // RB3D_COLORPITCH
 constexpr uint32_t kColorTile = 1u << 16, kColorMicroTile = 1u << 17, kColorSquare = 2u << 17;
 constexpr uint32_t kCb1555 = 3, kCb565 = 4, kCb8888 = 6, kCb4444 = 15;
+constexpr uint32_t kCb32323232 = 7, kCb16161616 = 10; // ARGB32323232, ARGB16161616: R5xx floats (r5xx 10.1.17)
 
 // --- ZB (r5xx 11.12) ---
 constexpr uintptr_t kRegZbCntl = 0x4f00, kRegZbZStencilCntl = 0x4f04, kRegZbStencilRefMask = 0x4f08;

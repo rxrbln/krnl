@@ -1492,6 +1492,139 @@ void test_float_tex(CardKind kind) {
     }
 }
 
+// The bytes of a colour buffer: the card's through the driver's CPU view of its tiles, the reference's linear
+std::vector<uint8_t> raw_pixels(const P::Surface& s, bool card) {
+    const uint32_t n = P::fmt_info(s.fmt).bytes;
+    std::vector<uint8_t> raw(size_t{s.width} * s.height * n);
+    if (card && s.tiling) {
+        const fb::ColorSurf c = color_surf(s);
+        const P::Rect r{0, 0, s.width, s.height};
+        fb::CpuRows v;
+        if (!check(dev()->color_cpu_begin(dev(), c, r, true, v), "reading a float target")) return raw;
+        for (uint32_t y = 0; y < s.height; ++y) memcpy(&raw[size_t{y} * s.width * n], v.at + size_t{y} * v.pitch, s.width * n);
+        dev()->color_cpu_end(dev(), c, r, false);
+        return raw;
+    }
+    const P::Surface l = card ? s : soft::tight(s);
+    for (uint32_t y = 0; y < s.height; ++y) memcpy(&raw[size_t{y} * s.width * n], (card ? vram().data() : ref_bytes()) + l.mem.vram + y * l.pitch, s.width * n);
+    return raw;
+}
+
+// Float targets of the R5xx: RGBA16F with blending without clamps, RGBA32F without blending (r5xx 10.1.17), in macro
+// tiles; clears and draws of values beyond [0, 1] against the software pipe; the R300 and R420 offer none
+void test_float_rt(CardKind kind) {
+    open_card(kind);
+    fb::r300::r300_init_programmable(&g_r300);
+    const bool r5xx = kind == kRv515 || kind == kR520;
+    const uint32_t c16 = dev()->pipe_fmt_caps(dev(), PipeFmt::kR16G16B16A16Float), c32 = dev()->pipe_fmt_caps(dev(), PipeFmt::kR32G32B32A32Float);
+    check(!(c16 & abi::kFmtCapRender) == !r5xx && !(c16 & abi::kFmtCapBlend) == !r5xx && !(c32 & abi::kFmtCapRender) == !r5xx && !(c32 & abi::kFmtCapBlend) &&
+              !(c16 & abi::kFmtCapMultisample) && !(c32 & abi::kFmtCapMultisample),
+          "%s: float target caps %x %x", kCard[kind].name, c16, c32);
+    if (!r5xx) return;
+    constexpr uint32_t kVbAt = 10u << 20, kF = 16;
+    const std::unique_ptr<soft::Prog> pr = soft::build(kProgVs, "void main() { gl_FragColor = gl_TexCoord[0] * 2.0 - 1.0; }");
+    P::Shader* hw[2] = {dev()->pipe_shader_create(dev(), pr->p.vs), dev()->pipe_shader_create(dev(), pr->p.fs)};
+    void* sw[2] = {gpusrv::g_sw_backend.shader_create(pr->p.vs), gpusrv::g_sw_backend.shader_create(pr->p.fs)};
+    if (!check(hw[0] && hw[1] && sw[0] && sw[1], "%s: float target shaders", kCard[kind].name)) return;
+    auto f = std::make_unique<P::Fixed>();
+    using BF = abi::PipeBlendFactor;
+    constexpr BF kFactors[15] = {BF::kZero, BF::kOne, BF::kSrcColor, BF::kOneMinusSrcColor, BF::kDstColor, BF::kOneMinusDstColor, BF::kSrcAlpha,
+                                 BF::kOneMinusSrcAlpha, BF::kDstAlpha, BF::kOneMinusDstAlpha, BF::kConstColor, BF::kOneMinusConstColor,
+                                 BF::kConstAlpha, BF::kOneMinusConstAlpha, BF::kSrcAlphaSaturate};
+    for (uint32_t round = 0; round < 24; ++round) {
+        const PipeFmt tf = round % 3 == 2 ? PipeFmt::kR32G32B32A32Float : PipeFmt::kR16G16B16A16Float;
+        const bool h = tf == PipeFmt::kR16G16B16A16Float;
+        g_where = std::string(kCard[kind].name) + ", float target " + std::to_string(static_cast<uint32_t>(tf)) + ", round " + std::to_string(round);
+        const CaseStream stream(g_where);
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ff = nullptr, st->ncolor = 1, st->color[0] = window(tf, kColorAt), st->vp = {0, 0, kW, kH, 0, 1};
+        check(st->color[0].tiling != 0, "%s: float target in tiles", g_where.c_str());
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        for (float& v : c.color) v = frnd(-3, 3);
+        check(clear_both(*st, c), "%s: clear", g_where.c_str());
+        P::Blend& b = st->blend[0];
+        b.enable = h && rnd(4) != 0;
+        if (b.enable) {
+            b.src_rgb = kFactors[rnd(15)], b.dst_rgb = kFactors[rnd(14)], b.src_a = kFactors[rnd(15)], b.dst_a = kFactors[rnd(14)];
+            b.eq_rgb = static_cast<abi::PipeBlendEq>(rnd(5)), b.eq_a = static_cast<abi::PipeBlendEq>(rnd(5));
+            // RB3D_CONSTANT_COLOR_AR, _GB hold FP16 for an FP16 target
+            for (float& v : st->blend_color) v = ::gpu::sw::h2f(::gpu::sw::f2h(frnd(-1, 2)));
+        }
+        b.color_mask = static_cast<uint8_t>(rnd(3) ? 15 : rnd(16));
+        // two triangles over the target, the second blending onto the first, each of one colour in [-2, 4]: the
+        // model's interpolators differ from the software pipe's in the last bits
+        std::vector<float> data(6 * kF, 0.0f);
+        constexpr float kAt[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+        float col[2][4];
+        for (auto& cv : col)
+            for (float& v : cv) v = frnd(-0.5f, 2.5f);
+        for (int i = 0; i < 6; ++i) {
+            float* o = &data[size_t(i) * kF];
+            o[0] = kAt[i % 3][0], o[1] = kAt[i % 3][1], o[3] = 1;
+            for (int k = 4; k < 8; ++k) o[k] = 1;
+            for (int k = 8; k < 12; ++k) o[k] = col[i / 3][k - 8];
+        }
+        memcpy(g_emu.vram.data() + kVbAt, data.data(), data.size() * 4);
+        st->nattrib = 4;
+        for (uint32_t a = 0; a < 4; ++a) st->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+        st->vs = hw[0], st->fs = hw[1], st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
+        st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
+        P::Draw d;
+        d.prim = PipePrim::kTriangles, d.count = 6;
+        if (!check(dev()->pipe_draw(dev(), *st, d), "%s: draw", g_where.c_str())) continue;
+        auto rs = std::make_unique<P::State>(*st);
+        const auto base = reinterpret_cast<uintptr_t>(g_mem);
+        rs->color[0] = soft::tight(st->color[0]), rs->color[0].mem.vram += base;
+        rs->vs = static_cast<P::Shader*>(sw[0]), rs->fs = static_cast<P::Shader*>(sw[1]);
+        rs->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
+        check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
+        g_rig.finish();
+        const std::vector<uint8_t> got = raw_pixels(st->color[0], true), want = raw_pixels(st->color[0], false);
+        // FP16: within two steps of the half (the model rounds the exact result, the software pipe a float's); FP32 1e-5
+        uint32_t bad = 0;
+        double worst = 0;
+        for (size_t i = 0; i < got.size() / (h ? 2 : 4); ++i) {
+            double g, w, tol;
+            if (h) {
+                uint16_t a, e;
+                memcpy(&a, &got[i * 2], 2), memcpy(&e, &want[i * 2], 2);
+                g = ::gpu::sw::h2f(a), w = ::gpu::sw::h2f(e), tol = std::max(std::ldexp(std::fabs(w), -9), std::ldexp(1.0, -20));
+            } else {
+                float a, e;
+                memcpy(&a, &got[i * 4], 4), memcpy(&e, &want[i * 4], 4);
+                g = a, w = e, tol = std::max(std::fabs(w) * 1e-5, 1e-6);
+            }
+            const double err = std::fabs(g - w);
+            if (!(err <= tol)) {
+                if (++bad <= 4 && getenv("R300_DIFF")) printf("  pixel %zu comp %zu: %g want %g\n", i / 4 % kW, i % 4, g, w);
+                worst = std::max(worst, err);
+            }
+        }
+        if (bad && getenv("R300_DIFF"))
+            printf("  blend %d %u %u %u / %u %u %u mask %x k %g %g %g %g col %g %g %g %g / %g %g %g %g clear %g %g %g %g\n", b.enable, unsigned(b.src_rgb), unsigned(b.dst_rgb), unsigned(b.eq_rgb), unsigned(b.src_a),
+                   unsigned(b.dst_a), unsigned(b.eq_a), b.color_mask, st->blend_color[0], st->blend_color[1], st->blend_color[2], st->blend_color[3], col[0][0], col[0][1], col[0][2], col[0][3], col[1][0], col[1][1], col[1][2], col[1][3], c.color[0], c.color[1], c.color[2], c.color[3]);
+        check(!bad, "%s: %u components differ, by up to %g", g_where.c_str(), bad, worst);
+        (void)stream;
+    }
+    // declined: blending of an FP32 target, logic op on a float target
+    for (uint32_t i = 0; i < 2; ++i) {
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ff = nullptr, st->ncolor = 1, st->color[0] = window(i ? PipeFmt::kR16G16B16A16Float : PipeFmt::kR32G32B32A32Float, kColorAt), st->vp = {0, 0, kW, kH, 0, 1};
+        if (i) st->blend[0].logic = true, st->blend[0].logic_op = abi::PipeLogicOp::kXor;
+        else st->blend[0].enable = true, st->blend[0].dst_rgb = abi::PipeBlendFactor::kOne;
+        st->nattrib = 4;
+        for (uint32_t a = 0; a < 4; ++a) st->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+        st->vs = hw[0], st->fs = hw[1], st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
+        st->vb[0] = {{kVbAt, 6 * kF * 4}, kF * 4, 0};
+        P::Draw d;
+        d.prim = PipePrim::kTriangles, d.count = 3;
+        check(!dev()->pipe_draw(dev(), *st, d), "%s: float target draw %u declined", kCard[kind].name, i);
+    }
+    for (P::Shader* hp : hw) dev()->pipe_shader_destroy(dev(), hp);
+    for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
+}
+
 // The copies of driver layouts through pipe_tex_read and pipe_tex_write
 uint32_t g_tex_copies;
 decltype(fb::FbDev::pipe_tex_read) g_tex_read;
@@ -1858,6 +1991,7 @@ int main(int argc, char** argv) {
     for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_msaa(k);
     for (const CardKind k : {kR300, kR420, kRv515, kR520}) test_rgtc(k);
     for (const CardKind k : {kR300, kR420, kRv515, kR520}) test_float_tex(k);
+    for (const CardKind k : {kR300, kR420, kRv515, kR520}) test_float_rt(k);
     test_vertex_caps();
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {

@@ -24,7 +24,7 @@ using namespace fb::fixed;
 
 constexpr uint32_t kUnits = 8, kRsSlots = 8;
 constexpr uint32_t kTexUnits = 16, kTargets = 4; // of the programmable draws
-// ColorSurf::tiling and Texture::tiling of buffers in macro tiles of micro tiles
+// ColorSurf::tiling and Texture::tiling of buffers in macro tiles, of micro tiles for 16 and 32 bits (Layout::micro)
 constexpr uint32_t kTilingMacroMicro = 1;
 
 // --- Texture and target layout (r5xx 2 and 4, Mesa r300_texture_desc.c:25-300) ---
@@ -76,9 +76,15 @@ inline uint32_t cb_format(PipeFmt f) {
     case PipeFmt::kB5G6R5Unorm: return kCb565;
     case PipeFmt::kB5G5R5A1Unorm: return kCb1555;
     case PipeFmt::kB4G4R4A4Unorm: return kCb4444;
+    case PipeFmt::kR16G16B16A16Float: return kCb16161616;
+    case PipeFmt::kR32G32B32A32Float: return kCb32323232;
     default: return 0;
     }
 }
+// The float targets: the R5xx's, FP16 with blending, FP32 without ("Only a 4 component (ARGB16161616) format is
+// supported" for blending, r5xx 10.1.17)
+inline bool float_target(PipeFmt f) { return f == PipeFmt::kR16G16B16A16Float || f == PipeFmt::kR32G32B32A32Float; }
+inline bool target_fmt(PipeFmt f, bool r500) { return cb_format(f) && (r500 || !float_target(f)); }
 inline bool depth_fmt(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
 
 // Bytes of a row of the zs layout for rows of pitch bytes: whole tiles of 128 bytes
@@ -489,15 +495,21 @@ inline uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha) {
     if (f == F::kSrcAlphaSaturate) return 42u;
     return i <= static_cast<uint32_t>(F::kOneMinusDstAlpha) ? 32u + i : 33u + i; // constants at 43 to 46
 }
-inline uint32_t blend_fcn(abi::PipeBlendEq e) {
-    constexpr uint8_t kFcn[5] = {0, 2, 6, 4, 5}; // add, src - dst, dst - src, min, max: all clamped
-    return kFcn[static_cast<uint32_t>(e) % 5u];
+// float targets: the functions without clamp (r5xx RB3D_BLENDCNTL.COMB_FCN)
+inline uint32_t blend_fcn(abi::PipeBlendEq e, bool unclamped = false) {
+    constexpr uint8_t kFcn[2][5] = {{0, 2, 6, 4, 5}, {1, 3, 7, 4, 5}}; // add, src - dst, dst - src, min, max
+    return kFcn[unclamped][static_cast<uint32_t>(e) % 5u];
 }
-inline uint32_t blend_word(abi::PipeBlendFactor src, abi::PipeBlendFactor dst, abi::PipeBlendEq eq, bool dst_alpha) {
-    return blend_fcn(eq) << 12 | blend_factor(src, dst_alpha) << 16 | blend_factor(dst, dst_alpha) << 24;
+inline uint32_t blend_word(abi::PipeBlendFactor src, abi::PipeBlendFactor dst, abi::PipeBlendEq eq, bool dst_alpha, bool unclamped = false) {
+    return blend_fcn(eq, unclamped) << 12 | blend_factor(src, dst_alpha) << 16 | blend_factor(dst, dst_alpha) << 24;
 }
 
-// US_OUT_FMT of a target: C4_8 with the components in memory order
-inline uint32_t us_out_fmt(PipeFmt) { return kUsOutBgra8; }
+// RB3D_COLOR_CHANNEL_MASK of GL's mask (red bit 0): BLUE_MASK to ALPHA_MASK are C0 to C3 in memory, R, G, B, A of
+// the float targets (UNVERIFIED: the r5xx manual names the bits by colour only)
+inline uint32_t channel_mask(uint32_t m, PipeFmt f) { return float_target(f) ? m & 15u : (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u); }
+// US_OUT_FMT of a target: C4_8, C4_16_FP or C4_32_FP with the components in memory order
+inline uint32_t us_out_fmt(PipeFmt f) {
+    return f == PipeFmt::kR16G16B16A16Float ? kUsOutRgba16f : f == PipeFmt::kR32G32B32A32Float ? kUsOutRgba32f : kUsOutBgra8;
+}
 
 } // namespace fb::r300
