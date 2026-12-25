@@ -594,6 +594,7 @@ USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
 ifeq ($(GUI),1)
 USER_CXXFLAGS += -DKRNL_GUI=1
+$(BUILD_DIR)/hal/hal.o: private CXXFLAGS += -DKRNL_GUI=1
 endif
 
 # rivr programs for the CPU baseline of the C++ user code
