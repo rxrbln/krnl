@@ -378,6 +378,7 @@ struct IwlTrans {
         uint8_t* bufs_va = nullptr;
         uint64_t bufs_pa = 0;
         uint32_t hw_qid = 0;
+        uint32_t stride = kTxBufSize;
         uint32_t write_ptr = 0;
         uint32_t read_ptr = 0;
         uint16_t seq = 0;

@@ -73,6 +73,7 @@ struct Channel {
     uint8_t streams = 1;
     int8_t secondary = 0; // direction of the secondary 20 MHz channel
     uint8_t center80 = 0;
+    bool large_mpdu = false;
 };
 
 // One immediate Block Ack agreement per direction for best-effort (TID 0).
@@ -159,12 +160,16 @@ struct WifiRadio {
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;
     bool prefer_5ghz = false;
+    bool ampdu_64k = false;
+    bool large_amsdu_tx = false;
+    bool (*tx_busy)(void* ctx) = nullptr;
     bool passive_scan = false; // only join recently observed, on-channel beacons
     const FullmacOps* fullmac = nullptr; // instead of the functions for 802.11 frames and channels
 };
 
 constexpr size_t kMaxBss      = 32;
 constexpr size_t kAmsduMax = 3839;
+constexpr size_t kLargeAmsdu = 7935;
 constexpr size_t kEthRxSlots  = 32; // room for a complete BA window plus pending packets
 constexpr size_t kEthMaxFrame = 1536;
 
@@ -226,8 +231,9 @@ struct WifiSta {
     bool       wep_shared_key = false;
     Phy phy = Phy::Legacy;
     Channel channel{};
-    uint8_t aggregate[kAmsduMax]{};
+    uint8_t aggregate[kLargeAmsdu]{};
     size_t aggregate_len = 0;
+    uint32_t aggregate_since = 0;
     unsigned subframes = 0;
     uint32_t tx_amsdu = 0, rx_amsdu = 0;
     uint16_t qos_seq = 0;

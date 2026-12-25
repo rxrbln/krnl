@@ -896,11 +896,13 @@ bool IwlTrans::alloc_rings() {
     const bool gen3 = is_gen3_plus(chip);
     const bool tfh = uses_tfh(chip);
 
+    for (auto& q : txq) q.stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
     txq[0].hw_qid = gen2 ? kCmdQueueGen2 : kCmdQueueGen1;
     txq[1].hw_qid = gen2 ? kDataQueueGen2 : kDataQueueGen1;
     txq[2].hw_qid = gen2 ? (kDataQueueGen2 + 1u) : 0u;
     if (chip->is_8265()) {
         txq[0].hw_qid = 0; // DQA command queue
+        txq[1].stride = txq[2].stride = 8192u; // Large VHT A-MSDUs
         txq[1].hw_qid = 5;
         txq[2].hw_qid = 10; // DQA best-effort aggregation
         if (!alloc_or_zero_dma(nic, *ring, keep_warm_va, keep_warm_pa, 4096u)) return false;
@@ -933,7 +935,7 @@ bool IwlTrans::alloc_rings() {
         if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, tfd_ring_bytes)) {
             return false;
         }
-        const uint32_t stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
+        const uint32_t stride = txq[q].stride;
         if (!alloc_or_zero_dma(nic, *ring, txq[q].bufs_va, txq[q].bufs_pa, kTxRingCount * stride)) {
             return false;
         }
@@ -1437,7 +1439,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         ++cmd_err;
         return false;
     }
-    const uint32_t stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
+    const uint32_t stride = txq[0].stride;
     if (len > stride - hdr_size || (chip->is_8265() && len + hdr_size >= k8265BufferSize)) {
         ++cmd_err;
         return false;
@@ -1586,9 +1588,6 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                              const uint8_t* frame80211, uint32_t frame_len,
                              uint32_t txq_idx) {
     if (!mmio || !tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
-    const uint32_t stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
-    if (hdr_len > stride - 4u || frame_len > stride - 4u - hdr_len) return false;
-
     if (txq_idx != 1u && txq_idx != 2u) {
         txq_idx = 1u;
     }
@@ -1598,6 +1597,9 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
 
     TxQueue& q = txq[txq_idx];
     if (!q.tfd_va || !q.bufs_va) return false;
+
+    const uint32_t stride = q.stride;
+    if (hdr_len > stride - 4u || frame_len > stride - 4u - hdr_len) return false;
 
     const bool tfh = uses_tfh(chip);
     const uint32_t hw_ring_size = tfh ? kTxRingCount : kGen1HwTfdCount;
@@ -1694,8 +1696,18 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             set_gen1_tb(1, buf_pa + 16, 44 + padded);
             tfd->num_tbs = 2;
             if (frame_len > mac_len) {
-                set_gen1_tb(2, buf_pa + 60 + padded, frame_len - mac_len);
+                // Each Gen 1 transfer buffer has a 12-bit byte count. Split
+                // large A-MSDUs at a page boundary without splitting the MPDU.
+                const uint32_t offset = 60 + padded;
+                const uint32_t payload = frame_len - mac_len;
+                const uint32_t first = payload > 4095 ? 4096 - offset : payload;
+                set_gen1_tb(2, buf_pa + offset, first);
                 tfd->num_tbs = 3;
+                if (payload > first) {
+                    if (payload - first > 4095) return false;
+                    set_gen1_tb(3, buf_pa + 4096, payload - first);
+                    tfd->num_tbs = 4;
+                }
             }
         } else if (chip && chip->family == Family::kIwl3945) {
             // 3945: TB0 = 4B cmd_hdr + il3945_tx_cmd + dword-aligned MAC header, TB1 = payload
