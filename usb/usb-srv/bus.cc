@@ -17,7 +17,7 @@ namespace {
 
 uint32_t g_next_id = 1;
 
-constexpr uint16_t kPortConnection = 0, kPortReset = 4, kPortPower = 8; // hub port features
+constexpr uint16_t kPortConnection = 0, kPortEnable = 1, kPortReset = 4, kPortPower = 8; // hub port features
 constexpr uint8_t kMaxDepth = 5;
 constexpr const char* kSpeedNames[] = {"low", "full", "high", "super"};
 
@@ -221,6 +221,9 @@ void hub_port(Device* hub, uint32_t port) {
         const PortReset r = hub_port_reset(hub, port, &speed);
         if (r == PortReset::kGone || (r == PortReset::kReady && attach(hub->host, hub, static_cast<uint8_t>(port - 1u), speed))) return;
     }
+    // A failed device may still answer at address zero when the next port resets.
+    // USB 2.0 hubs let us disable the port without removing power.
+    if (hub->dev.speed != UsbSpeed::kSuper) (void)port_feature(hub, false, kPortEnable, port);
 }
 
 void hub_start(Device* d) {
