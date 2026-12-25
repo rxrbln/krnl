@@ -1,4 +1,4 @@
-// vrtl: shared Linux user-space ABI (ELF loader, stack/auxv, and syscall emulation for x86/x86-64/AArch64/RISC-V)
+// vrtl: shared Linux user-space ABI (ELF loader, stack/auxv, and syscall emulation for x86/x86-64/AArch64/RISC-V/PPC64)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,7 +11,7 @@
 
 namespace vrtl {
 
-enum class LinuxArch : uint8_t { kNone, kX86_64, kI386, kAArch64, kRiscv64 };
+enum class LinuxArch : uint8_t { kNone, kX86_64, kI386, kAArch64, kRiscv64, kPpc64 };
 
 class LinuxAbi {
 public:
@@ -28,6 +28,7 @@ public:
 
     uint8_t* host_base() const { return _host_base; }
     uint64_t arena_size() const { return _arena_size; }
+    uint64_t ppc_toc() const { return _ppc_toc; }
     bool stopped() const { return _stopped; }
     int exit_code() const { return _exit_code; }
     bool take_code_dirty() {
@@ -40,16 +41,19 @@ public:
     // - generic: asm-generic 64-bit table (AArch64 + RISC-V 64)
     // - x86_64: Linux x86-64 table (updates fs_base/gs_base on arch_prctl)
     // - i386: Linux i386 table (updates 3-slot TLS GDT entries 12..14 on set_thread_area)
+    // - ppc64: Linux PowerPC 64 table (ppc64 big-endian and ppc64le little-endian)
     int64_t syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
     int64_t syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
                            uint64_t& fs_base, uint64_t& gs_base);
     int64_t syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
+    int64_t syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
     bool i386_tls(uint16_t sel, uint64_t& base, uint32_t& limit) const;
 
 private:
     struct LoadedElf {
         uint64_t entry = 0, phdr = 0, load_bias = 0, min_va = ~0ull, max_va = 0;
+        uint32_t elf_flags = 0;
         uint16_t phent = 0, phnum = 0;
         std::string interp{};
     };
@@ -86,6 +90,7 @@ private:
     uint64_t _arena_size = 0;
     uint64_t _brk_start = 0, _brk_cur = 0, _brk_limit = 0;
     uint64_t _mmap_top = 0;
+    uint64_t _ppc_toc = 0;
     uint64_t _tls_base[3]{};
     uint32_t _tls_limit[3]{};
     bool _tls_valid[3]{};

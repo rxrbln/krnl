@@ -830,7 +830,7 @@ ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += pmcstat intelwm
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
-ifneq ($(filter riscv64 aarch64,$(ARCH)),)
+ifneq ($(filter riscv64 aarch64 ppc64 ppc64le,$(ARCH)),)
 EXT2_CXX_TOOLS += vrtl
 endif
 ifeq ($(ARCH),i860)
@@ -2659,7 +2659,7 @@ $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec
 
 # Each architecture has its machine in a directory of its own; top-level files are shared.
 # On AArch64 we also include the x86 PC/DOS/interpreter/RIR JIT stack so DOS programs run via RIR.
-VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)
+VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)$(if $(filter ppc64 ppc64le,$(ARCH)),ppc64)
 ifeq ($(VRTL_MACHINE),arm64)
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out user/vrtl/x86/main.cc user/vrtl/x86/load.cc user/vrtl/x86/container.cc,$(wildcard user/vrtl/x86/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
 else ifneq ($(VRTL_MACHINE),)
@@ -2668,7 +2668,7 @@ else
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/x86/*.cc)
 endif
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(VRTL_SRCS))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -c $< -o $@
 

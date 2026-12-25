@@ -1,4 +1,4 @@
-// vrtl: shared Linux user-space ABI (ELF loader, stack/auxv, and syscall emulation for x86/x86-64/AArch64/RISC-V)
+// vrtl: shared Linux user-space ABI (ELF loader, stack/auxv, and syscall emulation for x86/x86-64/AArch64/RISC-V/PPC64)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -32,7 +32,7 @@ constexpr uint64_t page_down(uint64_t x) { return x & ~(kPage - 1u); }
 constexpr uint64_t page_up(uint64_t x) { return (x + kPage - 1u) & ~(kPage - 1u); }
 
 constexpr uint8_t kElfClass32 = 1, kElfClass64 = 2;
-constexpr uint16_t kEtExec = 2, kEtDyn = 3, kEm386 = 3, kEmX86_64 = 62, kEmAArch64 = 183, kEmRiscv = 243;
+constexpr uint16_t kEtExec = 2, kEtDyn = 3, kEm386 = 3, kEmPpc64 = 21, kEmX86_64 = 62, kEmAArch64 = 183, kEmRiscv = 243;
 constexpr uint32_t kPtLoad = 1, kPtInterp = 3, kPtPhdr = 6;
 constexpr uint32_t kLinuxMapFixed = 0x10u, kLinuxMapAnon = 0x20u;
 
@@ -237,6 +237,7 @@ uint16_t elf_machine_for(LinuxArch a) {
     case LinuxArch::kI386: return kEm386;
     case LinuxArch::kAArch64: return kEmAArch64;
     case LinuxArch::kRiscv64: return kEmRiscv;
+    case LinuxArch::kPpc64: return kEmPpc64;
     default: return 0;
     }
 }
@@ -247,6 +248,11 @@ const char* platform_for(LinuxArch a) {
     case LinuxArch::kI386: return "i686";
     case LinuxArch::kAArch64: return "aarch64";
     case LinuxArch::kRiscv64: return "riscv64";
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    case LinuxArch::kPpc64: return "ppc64";
+#else
+    case LinuxArch::kPpc64: return "ppc64le";
+#endif
     default: return "unknown";
     }
 }
@@ -257,6 +263,7 @@ uint64_t hwcap_for(LinuxArch a) {
     case LinuxArch::kI386: return 0x078BFBFDu; // FPU/TSC/CMOV/MMX/FXSR/SSE/SSE2
     case LinuxArch::kAArch64: return 3u;       // FP | ASIMD
     case LinuxArch::kRiscv64: return 0x112Du;  // IMAFDC
+    case LinuxArch::kPpc64: return 0x5C000080u; // PPC_FEATURE_64 | HAS_ALTIVEC | HAS_FPU | HAS_MMU | HAS_VSX
     default: return 0;
     }
 }
@@ -279,14 +286,22 @@ LinuxArch LinuxAbi::probe_elf(const char* path) {
     uint8_t h[20]{};
     const ssize_t n = read(fd, h, sizeof(h));
     close(fd);
-    if (n < 20 || h[0] != 0x7F || h[1] != 'E' || h[2] != 'L' || h[3] != 'F' || h[5] != 1) return LinuxArch::kNone;
+    if (n < 20 || h[0] != 0x7F || h[1] != 'E' || h[2] != 'L' || h[3] != 'F') return LinuxArch::kNone;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (h[5] != 2) return LinuxArch::kNone;
+    const uint16_t type = static_cast<uint16_t>((h[16] << 8) | h[17]);
+    const uint16_t mach = static_cast<uint16_t>((h[18] << 8) | h[19]);
+#else
+    if (h[5] != 1) return LinuxArch::kNone;
     const uint16_t type = static_cast<uint16_t>(h[16] | (h[17] << 8));
     const uint16_t mach = static_cast<uint16_t>(h[18] | (h[19] << 8));
+#endif
     if (type != kEtExec && type != kEtDyn) return LinuxArch::kNone;
     if (h[4] == kElfClass64) {
         if (mach == kEmX86_64) return LinuxArch::kX86_64;
         if (mach == kEmAArch64) return LinuxArch::kAArch64;
         if (mach == kEmRiscv) return LinuxArch::kRiscv64;
+        if (mach == kEmPpc64) return LinuxArch::kPpc64;
     } else if (h[4] == kElfClass32 && mach == kEm386) {
         return LinuxArch::kI386;
     }
@@ -328,15 +343,16 @@ bool LinuxAbi::load_elf(const char* path, uint64_t base_hint, LoadedElf& out) {
     if (elf64 != _mode64) return close(fd), false;
     const uint16_t want_mach = elf_machine_for(_arch);
     uint16_t type = 0, phnum = 0, phent = 0;
+    uint32_t eflags = 0;
     uint64_t phoff = 0, entry = 0;
     if (elf64) {
         Elf64Ehdr eh{};
         if (!read_all(fd, &eh, sizeof(eh), 0) || eh.machine != want_mach) return close(fd), false;
-        type = eh.type, phnum = eh.phnum, phent = eh.phentsize, phoff = eh.phoff, entry = eh.entry;
+        type = eh.type, phnum = eh.phnum, phent = eh.phentsize, phoff = eh.phoff, entry = eh.entry, eflags = eh.flags;
     } else {
         Elf32Ehdr eh{};
         if (!read_all(fd, &eh, sizeof(eh), 0) || eh.machine != want_mach) return close(fd), false;
-        type = eh.type, phnum = eh.phnum, phent = eh.phentsize, phoff = eh.phoff, entry = eh.entry;
+        type = eh.type, phnum = eh.phnum, phent = eh.phentsize, phoff = eh.phoff, entry = eh.entry, eflags = eh.flags;
     }
     struct Seg {
         uint32_t type, flags;
@@ -398,7 +414,7 @@ bool LinuxAbi::load_elf(const char* path, uint64_t base_hint, LoadedElf& out) {
     close(fd);
     out.entry = bias + entry, out.phdr = phdr_va, out.load_bias = bias;
     out.min_va = bias + page_down(min_va), out.max_va = bias + page_up(max_va);
-    out.phent = phent, out.phnum = phnum;
+    out.elf_flags = eflags, out.phent = phent, out.phnum = phnum;
     return true;
 }
 
@@ -467,6 +483,7 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
     const uint64_t main_hint = !_host_base ? 0x550000000000ull : (_arena_size >= (256ull << 20) ? 0x04000000ull : 0x01000000ull);
     if (!load_elf(path, main_hint, main_elf)) return fprintf(stderr, "vrtl: failed to load ELF %s\n", path), false;
     uint64_t entry = main_elf.entry, interp_base = 0;
+    uint32_t entry_flags = main_elf.elf_flags;
     if (!main_elf.interp.empty()) {
         const std::string ipath = resolve_path(main_elf.interp.c_str());
         const uint64_t ihint = !_host_base ? 0x7F0000000000ull : (_arena_size >= (256ull << 20) ? 0x10000000ull : 0x02000000ull);
@@ -476,6 +493,14 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
         }
         entry = interp_elf.entry;
         interp_base = interp_elf.load_bias;
+        entry_flags = interp_elf.elf_flags;
+    }
+    _ppc_toc = 0;
+    if (_arch == LinuxArch::kPpc64 && (entry_flags & 3u) != 2u) {
+        // ELFv1 (classic big-endian PPC64): e_entry points to an OPD descriptor {code_addr, toc_r2, env_r11}.
+        uint64_t opd[2]{};
+        memcpy(opd, guest_ptr(entry), sizeof(opd));
+        entry = opd[0], _ppc_toc = opd[1];
     }
 
     constexpr uint64_t kStackSize = 8ull << 20;
@@ -630,13 +655,13 @@ int64_t LinuxAbi::sys_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_l
 }
 
 int64_t LinuxAbi::sys_ioctl(int fd, uint32_t cmd, uint64_t arg) {
-    if (cmd == 0x5401u) {
+    if (cmd == 0x5401u || cmd == 0x402C7413u) { // TCGETS (x86/generic + PowerPC)
         termios t{};
         if (tcgetattr(fd, &t) < 0) return -ENOTTY;
         if (arg) memset(guest_ptr(arg), 0, 36);
         return 0;
     }
-    if (cmd == 0x5413u) {
+    if (cmd == 0x5413u || cmd == 0x40087468u) { // TIOCGWINSZ (x86/generic + PowerPC)
         winsize ws{25, 80, 0, 0};
         if (ioctl(fd, TIOCGWINSZ, &ws) < 0) return -ENOTTY;
         if (arg) memcpy(guest_ptr(arg), &ws, sizeof(ws));
@@ -646,11 +671,12 @@ int64_t LinuxAbi::sys_ioctl(int fd, uint32_t cmd, uint64_t arg) {
 }
 
 int64_t LinuxAbi::sys_fcntl(int fd, int cmd, uint64_t arg) {
+    const bool alt_open_bits = _arch == LinuxArch::kAArch64 || _arch == LinuxArch::kPpc64;
     if (cmd == 0) return ret_errno(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
     if (cmd == 1) return ret_errno(fcntl(fd, F_GETFD));
     if (cmd == 2) return ret_errno(fcntl(fd, F_SETFD, static_cast<int>(arg)));
     if (cmd == 3) return ret_errno(fcntl(fd, F_GETFL));
-    if (cmd == 4) return ret_errno(fcntl(fd, F_SETFL, translate_open_flags(static_cast<uint32_t>(arg), _arch == LinuxArch::kAArch64)));
+    if (cmd == 4) return ret_errno(fcntl(fd, F_SETFL, translate_open_flags(static_cast<uint32_t>(arg), alt_open_bits)));
     if (cmd == 1030) return ret_errno(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
     return -EINVAL;
 }
@@ -745,7 +771,7 @@ int64_t LinuxAbi::sys_readlinkat(int32_t dfd, uint64_t path_va, uint64_t buf_va,
 // Linux asm-generic 64-bit syscall table (AArch64 + RISC-V 64)
 int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     auto cstr = [&](uint64_t p) -> const char* { return p ? reinterpret_cast<const char*>(guest_ptr(p)) : nullptr; };
-    const bool aa64 = _arch == LinuxArch::kAArch64;
+    const bool aa64 = _arch == LinuxArch::kAArch64 || _arch == LinuxArch::kPpc64;
     switch (nr) {
     case 17: { // getcwd
         if (!a1) return -EINVAL;
@@ -1122,6 +1148,103 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 386: return -ENOSYS;
     case 403: return sys_clock_get(false, a0, a1, true);
     case 406: return sys_clock_get(true, a0, a1, true);
+    default: return -ENOSYS;
+    }
+}
+
+int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    auto cstr = [&](uint64_t va) -> const char* { return va ? reinterpret_cast<const char*>(guest_ptr(va)) : nullptr; };
+    switch (nr) {
+    case 1: return syscall_generic(93, a0, 0, 0, 0, 0, 0);                                     // exit
+    case 3: return syscall_generic(63, a0, a1, a2, 0, 0, 0);                                   // read
+    case 4: return syscall_generic(64, a0, a1, a2, 0, 0, 0);                                   // write
+    case 5: return ret_errno(open(resolve_path(cstr(a0)).c_str(), translate_open_flags(static_cast<uint32_t>(a1), true), static_cast<mode_t>(a2)));
+    case 6: return syscall_generic(57, a0, 0, 0, 0, 0, 0);                                     // close
+    case 10: return ret_errno(unlink(cstr(a0)));
+    case 12: return ret_errno(chdir(cstr(a0)));
+    case 13: { // time
+        timespec ts{};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        const int64_t sec = static_cast<int64_t>(ts.tv_sec);
+        if (a0) memcpy(guest_ptr(a0), &sec, sizeof(sec));
+        return sec;
+    }
+    case 19: return syscall_generic(62, a0, a1, a2, 0, 0, 0);                                  // lseek
+    case 20: case 64: case 207: return static_cast<int64_t>(getpid());                         // getpid / getppid / gettid
+    case 24: return static_cast<int64_t>(getuid());
+    case 33: return ret_errno(access(resolve_path(cstr(a0)).c_str(), static_cast<int>(a1)));
+    case 38: return ret_errno(rename(cstr(a0), cstr(a1)));
+    case 39: return ret_errno(mkdir(cstr(a0), static_cast<mode_t>(a1)));
+    case 40: return ret_errno(rmdir(cstr(a0)));
+    case 41: return syscall_generic(23, a0, 0, 0, 0, 0, 0);                                    // dup
+    case 42: return syscall_generic(59, a0, 0, 0, 0, 0, 0);                                    // pipe
+    case 45: return sys_brk(a0);
+    case 47: return static_cast<int64_t>(getgid());
+    case 49: return static_cast<int64_t>(geteuid());
+    case 50: return static_cast<int64_t>(getegid());
+    case 54: return sys_ioctl(static_cast<int>(a0), static_cast<uint32_t>(a1), a2);
+    case 55: return sys_fcntl(static_cast<int>(a0), static_cast<int>(a1), a2);
+    case 63: return ret_errno(dup2(static_cast<int>(a0), static_cast<int>(a1)));
+    case 78: return syscall_generic(169, a0, a1, 0, 0, 0, 0);                                  // gettimeofday
+    case 85: return sys_readlinkat(-100, a0, a1, static_cast<size_t>(a2));
+    case 90: return sys_mmap(a0, a1, static_cast<int>(a2), static_cast<int>(a3), static_cast<int>(static_cast<int32_t>(a4)), a5);
+    case 91: return sys_munmap(a0, a1);
+    case 93: return ret_errno(ftruncate(static_cast<int>(a0), static_cast<off_t>(a1)));
+    case 106: case 107: case 108: { // stat / lstat / fstat (144-byte LinuxStatX64 matches PPC64 struct stat)
+        struct stat st{};
+        const int rc = nr == 108 ? fstat(static_cast<int>(a0), &st)
+                     : nr == 107 ? lstat(resolve_path(cstr(a0)).c_str(), &st)
+                                 : stat(resolve_path(cstr(a0)).c_str(), &st);
+        if (rc < 0) return ret_errno(rc);
+        LinuxStatX64 ls{};
+        fill_stat_x64(ls, st);
+        memcpy(guest_ptr(a1), &ls, sizeof(ls));
+        return 0;
+    }
+    case 122: return sys_uname(a0, platform_for(_arch));
+    case 125: return sys_mprotect(a0, a1, static_cast<int>(a2));
+    case 145: return sys_readv_writev(false, static_cast<int>(a0), a1, static_cast<int>(a2));
+    case 146: return sys_readv_writev(true, static_cast<int>(a0), a1, static_cast<int>(a2));
+    case 162: return syscall_generic(101, a0, a1, 0, 0, 0, 0);                                 // nanosleep
+    case 163: return sys_mremap(a0, a1, a2, a3, a4);
+    case 167: return syscall_generic(73, a0, a1, a2, 0, 0, 0);                                 // poll
+    case 173: case 174: case 185: case 205: case 221: case 300: return 0;                      // signals, madvise, futex, robust_list
+    case 179: return syscall_generic(67, a0, a1, a2, a3, 0, 0);                                // pread64
+    case 180: return syscall_generic(68, a0, a1, a2, a3, 0, 0);                                // pwrite64
+    case 182: return syscall_generic(17, a0, a1, 0, 0, 0, 0);                                  // getcwd
+    case 190: return syscall_generic(261, 0, a0, 0, a1, 0, 0);                                 // ugetrlimit
+    case 202: return syscall_generic(61, a0, a1, a2, 0, 0, 0);                                 // getdents64
+    case 232: return static_cast<int64_t>(getpid());                                           // set_tid_address
+    case 234: return syscall_generic(94, a0, 0, 0, 0, 0, 0);                                   // exit_group
+    case 246: return sys_clock_get(false, a0, a1, true);
+    case 247: return sys_clock_get(true, a0, a1, true);
+    case 286: return syscall_generic(56, a0, a1, a2, a3, 0, 0);                                // openat
+    case 287: return syscall_generic(34, a0, a1, a2, 0, 0, 0);                                 // mkdirat
+    case 291: { // newfstatat (144-byte PPC64 struct stat)
+        const int dfd = host_dirfd(static_cast<int32_t>(a0));
+        const char* p = cstr(a1);
+        struct stat st{};
+        int rc = -1;
+        if ((a3 & 0x1000u) && (!p || !*p)) rc = fstat(dfd, &st);
+        else if (dfd == AT_FDCWD) {
+            const std::string rp = resolve_path(p);
+            rc = (a3 & 0x100u) ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st);
+        } else return -ENOSYS;
+        if (rc < 0) return ret_errno(rc);
+        LinuxStatX64 ls{};
+        fill_stat_x64(ls, st);
+        memcpy(guest_ptr(a2), &ls, sizeof(ls));
+        return 0;
+    }
+    case 292: return syscall_generic(35, a0, a1, a2, 0, 0, 0);                                 // unlinkat
+    case 293: return host_dirfd(static_cast<int32_t>(a0)) == AT_FDCWD && host_dirfd(static_cast<int32_t>(a2)) == AT_FDCWD ? ret_errno(rename(cstr(a1), cstr(a3))) : -ENOSYS;
+    case 296: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, static_cast<size_t>(a3));
+    case 297: case 439: return syscall_generic(48, a0, a1, a2, 0, 0, 0);                       // faccessat / faccessat2
+    case 316: return syscall_generic(24, a0, a1, a2, 0, 0, 0);                                 // dup3
+    case 317: return syscall_generic(59, a0, a1, 0, 0, 0, 0);                                  // pipe2
+    case 325: return syscall_generic(261, a0, a1, a2, a3, 0, 0);                               // prlimit64
+    case 359: return sys_getrandom(a0, static_cast<size_t>(a1));
+    case 383: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);
     default: return -ENOSYS;
     }
 }
