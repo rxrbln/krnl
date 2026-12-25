@@ -76,6 +76,8 @@ struct E1000Dev {
     uint32_t  rx_cur = 0;
     abi::IoRing* ipc = nullptr;
     bool      pch = false;
+    bool      i218 = false;
+    bool      gigabit = false;
     bool      i82580 = false;
     bool      last_link = false;
     uint32_t  bdf = 0;
@@ -189,6 +191,34 @@ bool pch_k1_workaround(uintptr_t mmio, abi::IoRing& ring) {
     const bool ok = pch_slow_mdio(mmio, ring) && pch_phy_update(mmio, ring, 770, 17, kK1Enable, 0);
     pch_release_phy(mmio);
     return ok;
+}
+
+// Lynx Point-LP can lose DMA completions at 1 Gbit/s. Hold the PLL
+// clock while linked at that speed, briefly suspending K1 for the change.
+bool i218_link_clock(uintptr_t mmio, abi::IoRing& ring, uint32_t status) {
+    constexpr uintptr_t kFextNvm6 = 0x10, kKmrnCtrlSta = 0x34;
+    constexpr uint32_t kRequestPll = 1u << 8;
+    constexpr uint32_t kK1Config = 7u << 16, kRead = 1u << 21, kEnable = 2u;
+    const uint32_t ext = e_r32(mmio, kFextNvm6);
+    if ((status & (kLinkUp | kGigabit)) != (kLinkUp | kGigabit)) {
+        e_w32(mmio, kFextNvm6, ext & ~kRequestPll);
+        return true;
+    }
+    if (!pch_claim_phy(mmio, ring, 10)) return false;
+    e_w32(mmio, kKmrnCtrlSta, kK1Config | kRead);
+    e1000_sleep(ring, 1);
+    const uint32_t config = e_r32(mmio, kKmrnCtrlSta) & 0xffffu;
+    if (config == 0xffffu) {
+        pch_release_phy(mmio);
+        return false;
+    }
+    e_w32(mmio, kKmrnCtrlSta, kK1Config | (config & ~kEnable));
+    e1000_sleep(ring, 1);
+    e_w32(mmio, kFextNvm6, ext | kRequestPll);
+    e_w32(mmio, kKmrnCtrlSta, kK1Config | config);
+    e1000_sleep(ring, 1);
+    pch_release_phy(mmio);
+    return true;
 }
 
 bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
@@ -687,6 +717,27 @@ bool i82577_link_up(NicDev* self) {
     return up;
 }
 
+bool i218_link_up(NicDev* self) {
+    auto* d = reinterpret_cast<E1000Dev*>(self);
+    const uint32_t status = e_r32(d->mmio, kStatus);
+    const bool up = (status & kLinkUp) != 0u;
+    const bool gigabit = up && (status & kGigabit);
+    if (up != d->last_link || gigabit != d->gigabit) {
+        d->gigabit = gigabit;
+        d->last_link = up;
+        d->k1_set = false;
+        usr::KlogLine(*d->ipc).s(up ? "i218-lm: link up status=" : "i218-lm: link down status=").x(status);
+    }
+    if (!d->k1_set) {
+        d->k1_set = i218_link_clock(d->mmio, *d->ipc, status);
+        if (!d->k1_set && !d->k1_logged) {
+            d->k1_logged = true;
+            usr::KlogLine(*d->ipc).s("i218-lm: cannot configure link clock");
+        }
+    }
+    return up;
+}
+
 bool e1000_link_up(NicDev* self) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
     const bool up = (e_r32(d->mmio, kStatus) & kLinkUp) != 0u;
@@ -720,7 +771,8 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.pch = pch;
     d.ipc = &ring;
     d.i82577 = pinfo.device == abi::kPciDevIntel82577LM;
-    const bool integrated = pch || d.i82577;
+    d.i218 = pinfo.device == abi::kPciDevIntelI218LM;
+    const bool integrated = pch || d.i82577 || d.i218;
     if (igb) {
         if (!igb_reset(d.mmio, ring)) return nullptr;
         d.i82580 = pinfo.device == abi::kPciDevIntel82580;
@@ -888,6 +940,9 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.name = "82577lm";
         d.base.offloads = kNicOffloadRxCsum;
         d.base.link_up = i82577_link_up;
+    } else if (d.i218) {
+        d.base.name = "i218-lm";
+        d.base.link_up = i218_link_up;
     } else if (igb) {
         d.base.name = pinfo.device == abi::kPciDevIntel82580 ? "82580" : "82576";
         if (pinfo.device == abi::kPciDevIntel82580) {

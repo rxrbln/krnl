@@ -312,6 +312,7 @@ constexpr uint16_t kPciDevIntel82576       = 0x10C9u;
 constexpr uint16_t kPciDevIntel82580       = 0x150Eu;
 constexpr uint16_t kPciDevIntel82577LM     = 0x10EAu;
 constexpr uint16_t kPciDevIntel82579V      = 0x1503u;
+constexpr uint16_t kPciDevIntelI218LM      = 0x155Au;
 constexpr uint16_t kPciDevIntelE100        = 0x1229u; // Intel PRO/100 (82557/82558/82559, QEMU i82559b)
 constexpr uint16_t kPciDevIntelE100ER      = 0x1209u; // Intel 82559ER (QEMU i82559er)
 constexpr uint16_t kPciDevIntelE100_1029   = 0x1029u; // Intel 82559
@@ -658,6 +659,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevIntel82580:     return "intel-82580";
             case kPciDevIntel82577LM:   return "intel-82577lm";
             case kPciDevIntel82579V:    return "intel-82579v";
+            case kPciDevIntelI218LM:    return "intel-i218-lm";
             case kPciDevIntelI440FX:    return "i440fx-host";
             case kPciDevIntelPiix3Isa:  return "piix3-isa";
             case kPciDevIntelPiix3Ide:  return "piix3-ide";
