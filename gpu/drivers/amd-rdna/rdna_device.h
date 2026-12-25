@@ -10,6 +10,8 @@
 #include "drivers/amd-rdna/rdna_regs.h"
 #include "drivers/amd-rdna/rdna_discovery.h"
 #include "drivers/amd-rdna/rdna_fw.h"
+#include "drivers/amd-rdna/rdna_vcn.h"
+#include "video/convert.h"
 #include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/common/gpu_util.h"
@@ -34,6 +36,7 @@ struct ShaderBase {
 
 struct Device {
     FbDev base;
+    Vcn vcn;
     Gart gart;
     Queue queue;
     GfxRing gfx;
@@ -63,6 +66,7 @@ struct Device {
     int64_t ia_verts_adj = 0, ia_prims_adj = 0, vs_inv_adj = 0;
     const char* graphics_info = "offline";
     bool native_msaa = true; // GFX10.3 allocation policy for new textures
+    ComputeShader conversion[2 * gpu::video::Conversion::formats];
     ComputeShader fill, copy, stream_cs;
     gpu::Vec<uint8_t> stream_key;
     ComputeShader depth_load[4], depth_store[4], depth_mask, depth_blit, stencil_store_cs[2];
@@ -107,7 +111,19 @@ struct Device {
     uint64_t buffer_address(uint64_t off) const {
         return gpu_address(reinterpret_cast<uintptr_t>(base.pixels) - vram + off);
     }
+    bool outside_video(uint64_t off, uint64_t size) const {
+        const auto& enc = vcn.enc;
+        if (enc.bytes && off < enc.offset + enc.bytes && (off >= enc.offset || size > enc.offset - off)) return false;
+        for (const auto& s : vcn.streams) {
+            if (!s.bytes) continue;
+            const uint64_t start = s.start - (reinterpret_cast<uintptr_t>(base.pixels) - vram);
+            if (off < start + s.bytes && (off >= start || size > start - off)) return false;
+            if (s.high && off < s.high + s.mem.dpb_bytes && (off >= s.high || size > s.high - off)) return false;
+        }
+        return true;
+    }
     bool gpu_range(uint64_t off, uint64_t size) const {
+        if (vcn.requested && !outside_video(off, size)) return false;
         return (off < base.vram_bytes && size <= base.vram_bytes - off) || high_range(off, size) || gart.host(off, size);
     }
 
@@ -115,7 +131,8 @@ struct Device {
     // The gap before high VRAM contains firmware and private allocations.
     bool resident(uint64_t ptr, uint64_t size) const {
         const uintptr_t start = reinterpret_cast<uintptr_t>(base.pixels);
-        return start && ptr >= start && ptr - start < base.vram_bytes && size <= base.vram_bytes - (ptr - start);
+        return start && ptr >= start && ptr - start < base.vram_bytes && size <= base.vram_bytes - (ptr - start) &&
+               (!vcn.requested || outside_video(ptr - start, size));
     }
 
     // Tiling is fixed for this device. Sample it at pipe attachment so
