@@ -9,14 +9,14 @@ the GPU path is enabled only with `vf2.gpu=1` on the kernel command line.
 
 ## Board connection helpers
 
-The board runs its own `sh` on port 2222 with `none` authentication, and its
-`sshd`/`scp` implementation requires legacy SCP (`-O`):
+The board runs its own `sh` on port 2222 with `none` authentication. `scp` and `sftp`
+need `sftp-server` in `/bin` of the board:
 
 ```sh
 BOARD=root@192.168.10.210
 SSH=(ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
      -o PreferredAuthentications=none -o ConnectTimeout=10 "$BOARD")
-SCP=(scp -O -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+SCP=(scp -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
      -o PreferredAuthentications=none)
 ```
 

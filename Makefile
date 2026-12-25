@@ -796,7 +796,7 @@ RIVR_TOOLS := \
 	diff diffstat dirname du echo ed expand expr false file find fmt fold free grep gzip head \
 	hexdump hostname install join jq kill killall less ln ls make mkdir mkswap mktemp more mount mv nc ntpdate \
 	paste patch pgrep pkill printenv printf ps pwd readelf readlink realpath reset rev rm \
-	rmdir rsync rurl scp sed seq sh shasum shred shuf sleep sort split ssh sshd stat strings \
+	rmdir rsync rurl scp sed seq sftp-server sh shasum shred shuf sleep sort split ssh sshd stat strings \
 	strip sync tac tail tar tee telnet test time timeout touch tr tree true truncate tsort \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
 KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsusb
