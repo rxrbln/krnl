@@ -213,9 +213,48 @@ void test_threads() {
     CHECK(back == 0);
 }
 
+// Which CPUs may use their counter on 32-bit x86, two of them running
+struct CpuModel {
+    uint32_t signature, power; // leaf 1 EAX, leaf 8000_0007 EDX
+    static hal::x86::CpuidRegs cpuid(void* ctx, uint32_t leaf, uint32_t) {
+        const CpuModel& m = *static_cast<const CpuModel*>(ctx);
+        hal::x86::CpuidRegs r{};
+        if (leaf == 0) r.a = 10u, r.b = 0x756E6547u, r.d = 0x49656E69u, r.c = 0x6C65746Eu; // GenuineIntel
+        else if (leaf == 1) r.a = m.signature, r.d = 1u << 4 | 1u << 26;
+        else if (leaf == 0x80000000u) r.a = 0x80000008u;
+        else if (leaf == 0x80000007u) r.d = m.power;
+        return r;
+    }
+};
+
+bool selected(CpuModel m, const char* cmdline) {
+    hal::HpetState hpet{};
+    hpet.active = true;
+    const hal::PmTimerState pm{};
+    hal::x86::TscAndRef hw{hpet, pm};
+    hal::x86::TscRefClock clock{hw};
+    hal::x86::CpuidSource src{};
+    src.cpuid = CpuModel::cpuid, src.ctx = &m;
+    const bool use = hal::x86::use_cycles_ref(clock, hw, src, cmdline, 2);
+    CHECK(source_is(clock, use || !strcmp(cmdline, "notsc") ? "hpet" : "hpet, cycle counter not invariant"));
+    return use;
+}
+
+void test_selection() {
+    CHECK(selected({0x106C2, 0}, ""));       // Atom Z530
+    CHECK(!selected({0x106C2, 0}, "notsc"));
+    CHECK(selected({0x006FB, 0}, ""));       // Core 2
+    CHECK(selected({0x00F41, 0}, ""));       // Pentium 4 Prescott
+    CHECK(!selected({0x00F29, 0}, ""));      // Pentium 4 Northwood
+    CHECK(!selected({0x006D8, 0}, ""));      // Pentium M
+    CHECK(selected({0x006D8, 0}, "tsc"));
+    CHECK(selected({0x006D8, 0x100}, ""));
+}
+
 } // namespace
 
 int main() {
+    test_selection();
     test_rate();
     test_unusable();
     for (int64_t skew : {50'000'000LL, -50'000'000LL, 3'493'000'000LL * 3600, -3'493'000'000LL * 100, -3'000'000'000LL}) test_drift(skew);
