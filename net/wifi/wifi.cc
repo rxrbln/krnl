@@ -320,12 +320,12 @@ void send_assoc_req(WifiSta* s) {
     if (s->phy != Phy::Legacy) {
         // Advertise only usable widths and chains.
         uint8_t ht[28] = {45, 26, static_cast<uint8_t>(s->radio.ht_caps), static_cast<uint8_t>(s->radio.ht_caps >> 8), s->radio.ampdu, 0xff};
-        if (s->radio.ampdu_64k) ht[4] = 3 | (5 << 2); // 64 KiB, 4 us spacing
         if (s->channel.width >= 40) ht[2] |= 2;
         if (s->channel.streams == 2) {
             ht[2] |= 12; // disable SM power save
             ht[6] = 0xff;
         }
+        if (s->radio.ampdu_64k) ht[4] = 3 | (5 << 2); // 64 KiB, 4 us spacing
         ht[17] = 1; // TX MCS set defined, equal to RX
         __builtin_memcpy(f + pos, ht, sizeof(ht));
         pos += sizeof(ht);

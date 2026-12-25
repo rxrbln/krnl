@@ -167,6 +167,9 @@ struct WifiRadio {
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
     void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
     bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
+    bool ampdu_64k = false;
+    bool large_amsdu_tx = false;
+    bool (*tx_busy)(void* ctx) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;
@@ -176,9 +179,6 @@ struct WifiRadio {
     bool ofdm_only = false;  // cannot join an 802.11b access point
     bool prefer_5ghz = false;
     bool hears_beacons = false; // passes on every beacon of the own access point, silence means that it is gone
-    bool ampdu_64k = false;
-    bool large_amsdu_tx = false;
-    bool (*tx_busy)(void* ctx) = nullptr;
     bool passive_scan = false; // only join recently observed, on-channel beacons
     const FullmacOps* fullmac = nullptr; // instead of the functions for 802.11 frames and channels
 };

@@ -743,7 +743,7 @@ void test_rate_8265() {
     CHECK(r.index == 7);
     const uint16_t freqs[] = {5745, 5765, 5785, 5805};
     const uint16_t flags[] = {0x7c1, 0x7c1, 0x7c1, 0x7c1};
-    Channel ch{80, 2, 1, 155};
+    Channel ch{.width = 80, .streams = 2, .secondary = 1, .center80 = 155};
     limit_channel(ch, 5745, 3, freqs, flags, 4);
     CHECK(ch.width == 80 && ch.streams == 2);
     limit_channel(ch, 5745, 1, freqs, flags, 3);
