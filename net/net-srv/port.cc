@@ -166,6 +166,7 @@ int32_t bridge_add(const char* name, size_t n) {
 
 int32_t bridge_join(Iface* wire, Iface* sw) {
     if (wire->kind != IfKind::kWired || sw->kind != IfKind::kBridge || wire->ports) return abi::kErrInval;
+    if (wire->vlans) return abi::kErrBusy;
     if (wire->master == sw) return abi::kErrOk;
     if (wire->master) return abi::kErrBusy;
     const int32_t rc = iface_promisc(wire, true);
@@ -207,6 +208,7 @@ void bridge_text(const Iface* ifc, Text& out) {
 // --- Ports ---
 
 int32_t port_open(Iface* ifc, Port** out) {
+    if (ifc->vlans) return abi::kErrBusy;
     // An access point takes only the address that associated; a wire of a bridge has its ports there.
     if ((ifc->kind != IfKind::kWired && ifc->kind != IfKind::kBridge) || ifc->master) return abi::kErrNotImpl;
     Port* p = make<Port>();

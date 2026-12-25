@@ -2128,6 +2128,11 @@ $(USER_DIR)/threadtest.elf: tests/threadtest/main.cc user/common/session.h user/
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/threadtest/main.cc -o $(USER_DIR)/threadtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB) $(USER_LIB)
 
+$(USER_DIR)/ext2_vlanprobe.elf: tests/vlanprobe.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $(USER_DIR)/ext2_vlanprobe.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_vlanprobe.o $(LIBC_LIB)
+
 $(USER_DIR)/debugtest.elf: tests/debugtest/main.cc user/libdbg/dbg.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c tests/debugtest/main.cc -o $(USER_DIR)/debugtest.o

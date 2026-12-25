@@ -108,6 +108,7 @@ struct NicDev {
     NicBus bus = NicBus::kPlatform;
     uint32_t unit = 0; // PCI address (pci_encode_bdf), number of the isolated /dev/etherN or id of the USB device
     uint8_t mac[6]{};
+    bool vlan_mtu = false; // accepts four extra bytes on the wire
     uint16_t mtu = 1500;
     uint32_t offloads = 0;         // kNicOffload* capability bitmask
     uint32_t max_tso = 0;          // max TCP payload per TSO superframe (0 = TSO unsupported)

@@ -159,6 +159,7 @@ void frame_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
     if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
     if (len <= kEthHdr) return;
     Iface* const sw = ifc->master ? ifc->master : ifc;
+    if (rd_be16(f + 12) == 0x8100 && !ifc->master && !ifc->ports) return vlan_input(ifc, f, len);
     if (sw->bridges() && !bridge_forward(sw, f, len, nullptr, ifc)) return;
     if (sw != ifc) {
         ++sw->rx_frames;
@@ -275,6 +276,7 @@ bool poll_loopback() {
 } // namespace
 
 void link_changed(Iface* ifc) {
+    if (ifc->vlans) vlan_link(ifc);
     flush_neighs(ifc);
     if (!ifc->online()) {
         iface_drop(ifc, Origin::kRouter);
@@ -298,6 +300,15 @@ void iface_input(Iface* ifc, const uint8_t* frame, size_t len) { local_input(ifc
 void iface_output(Iface* ifc, uint8_t* frame, size_t len) {
     ++ifc->tx_frames;
     ifc->tx_bytes += len;
+    if (ifc->parent) {
+        if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
+        frame = vlan_tag(ifc, frame, len);
+        if (!frame) return;
+        ifc = ifc->parent;
+        len += 4;
+        ++ifc->tx_frames;
+        ifc->tx_bytes += len;
+    }
     if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
     ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
 }
@@ -382,6 +393,7 @@ void check_hotplug() {
 bool iface_remove(Iface* ifc) {
     if (ifc->loopback()) return false;
     dhcp_stop(ifc);
+    vlan_detach(ifc);
     dhcp_free(ifc);
     tcp_detach(ifc);
     udp_detach(ifc);

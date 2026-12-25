@@ -554,6 +554,13 @@ void test_datagrams(const char* a, const char* b) {
     pass_time(100000000);
     CHECK(load(kStateful));
     CHECK(!wan(udp(b, 53, a, 4000)) && lan(udp(a, 4000, b, 53)) && has(connections(), "unanswered expires 30\n"));
+    // An identical tuple arriving through a different VLAN is a new flow.
+    g_wan->vlan_zone = 1;
+    CHECK(!wan(udp(b, 53, a, 4000)));
+    CHECK(lan(udp(a, 4000, b, 53)) && wan(udp(b, 53, a, 4000)));
+    g_wan->vlan_zone = 2;
+    CHECK(!wan(udp(b, 53, a, 4000)));
+    g_wan->vlan_zone = 0;
     CHECK(!wan(udp(b, 54, a, 4000)) && wan(udp(b, 53, a, 4000)) && has(connections(), " answered expires 180\n"));
     pass_time(179000);
     CHECK(lan(udp(a, 4000, b, 53)));
@@ -594,6 +601,9 @@ void test_fragments(const char* a, const char* b, const char* us) {
     CHECK(load("forward drop proto udp dport 53\nforward drop proto tcp dport 23\nin drop proto udp dport 53\nin drop proto tcp dport 23\n"));
     const Pkt good = udp(a, 9, b, 54, 3000), bad = udp(a, 9, b, 53, 3000);
     CHECK(lan(good.piece(0, 1400, 1)) && lan(good.piece(1400, 2800, 1)) && lan(good.piece(2800, 3008, 1)));
+    g_lan->vlan_zone = 1;
+    CHECK(!lan(good.piece(1400, 2800, 1))); // no first fragment on this VLAN
+    g_lan->vlan_zone = 0;
     CHECK(!lan(bad.piece(0, 1400, 2)) && !lan(bad.piece(1400, 2800, 2)) && !lan(bad.piece(2800, 3008, 2)));
     // The others wait for the first and follow it, or go with it.
     CHECK(!lan(good.piece(2800, 3008, 3)) && !lan(good.piece(1400, 2800, 3)) && lan(good.piece(0, 1400, 3)) && g_sent.size() == 3);

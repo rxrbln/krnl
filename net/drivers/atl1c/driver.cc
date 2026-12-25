@@ -414,6 +414,7 @@ NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.mmio = mmio;
     d.ring = &ring;
     d.gigabit = pinfo.device == abi::kPciDevAtherosAr8131;
+    d.base.vlan_mtu = true;
     d.base.name = "atl1c";
 
     uint32_t mac_low;

@@ -484,7 +484,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
 // --- Texts ---
 
 void status_text(Iface* i, Text& t) {
-    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard", "bridge"};
+    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard", "bridge", "vlan"};
     static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router", "peer"};
     t.str(i->name).str(" ").str(kKinds[static_cast<size_t>(i->kind)]);
     if (i->nic) {
@@ -498,6 +498,7 @@ void status_text(Iface* i, Text& t) {
     }
     if (i->kind == IfKind::kBridge) t.str(" mac ").mac(i->mac);
     t.str(" mtu ").num(i->mtu4).str(i->up ? " up" : " down").str(i->link ? " link\n" : " no link\n");
+    if (i->parent) t.str("  vlan ").num(i->vid).str(" parent ").str(i->parent->name).str(" mac ").mac(i->mac).str("\n");
     bridge_text(i, t);
     if (i->promisc_readers) t.str("  promisc readers ").num(i->promisc_readers).str("\n");
     if (i->restore_filter) t.str("  promisc reset pending\n");
@@ -517,6 +518,7 @@ void status_text(Iface* i, Text& t) {
         for (const Ip& s : i->dns) t.str(" ").ip(s);
         t.str("\n");
     }
+    if (i->dropped) t.str("  dropped ").num(i->dropped).str("\n");
     t.str("  rx ").num(i->rx_frames).str(" frames ").num(i->rx_bytes).str(" bytes, tx ").num(i->tx_frames).str(" frames ");
     t.num(i->tx_bytes).str(" bytes");
     if (i->nic) t.str(", overflows ").num(i->nic->rx_overflows);
@@ -767,6 +769,7 @@ int32_t route_command(Words& w) {
 int32_t net_command(Words& w) {
     const char* p;
     size_t n;
+    if (w.next_is("vlan")) return vlan_command(w);
     if (w.next_is("scan")) {
         if (w.next(&p, &n)) {
             if (n != 7 || p[2] != ':' || p[5] != '.') return abi::kErrInval;
