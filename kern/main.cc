@@ -918,7 +918,7 @@ bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t proc
     return head_ok && copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
 }
 
-intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
+intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
     Task* t = current_task();
 
     // The completions are written after the calls ran: a ring that cannot take them would have its calls made again.
@@ -929,8 +929,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         if (!fault_user_range(t, ring_user_addr, sizeof(abi::IoRing), true)) {
             int32_t res = abi::kErrPerm;
             if (!swap_repeat_call(t, res)) return res;
-            if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&t->ctx, 0);
-            schedule_next(); // enters again once the page is there
+            resched = RingResched::kSwitch; // enters again once the page is there
             return 0;
         }
         k_ring = resolve_pinned_ring(t, ring_user_addr);
@@ -1099,13 +1098,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 break;
             }
         }
-        if (should_resched) {
-            if (g_hal->ctx_set_retval) {
-                g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
-            }
-            deliver_pending_signal(*t); // one that came while the call was entered ends its wait
-            schedule_next();
-        }
+        if (should_resched) resched = RingResched::kSignalThenSwitch;
         return static_cast<intptr_t>(processed);
     }
 
@@ -1207,13 +1200,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         write_ring_batch(ring_user_addr, ring, processed);
         g_hal->aspace_switch(t->aspace);
     }
-    if (should_resched) {
-        if (g_hal->ctx_set_retval) {
-            g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
-        }
-        deliver_pending_signal(*t);
-        schedule_next();
-    }
+    if (should_resched) resched = RingResched::kSignalThenSwitch;
     return static_cast<intptr_t>(processed);
 }
 

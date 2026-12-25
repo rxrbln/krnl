@@ -129,6 +129,46 @@ extern "C" int main(int argc, char** argv) {
                there ? static_cast<long long>(st.st_size) : -1ll);
         return !there || st.st_size != 0;
     }
+    if (argc >= 3 && !strcmp(argv[1], "ringwait")) { // <block|signal|ipc> [file]: each entry returns the completions it posted
+        static abi::IoRing ring;
+        static volatile sig_atomic_t got;
+        usr::ring_init(ring);
+        const bool sig = !strcmp(argv[2], "signal"), ipc = !strcmp(argv[2], "ipc");
+        int p[2] = {-1, -1};
+        const int null_fd = ::open("/dev/null", O_WRONLY);
+        const int rfd = ipc ? (argc == 4 ? ::open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1) : (pipe(p) == 0 ? p[0] : -1);
+        if (null_fd < 0 || rfd < 0) return printf("ringwait: no files\n"), 1;
+        if (sig) signal(SIGALRM, [](int) { got = 1; });
+        const pid_t self = getpid();
+        if (!ipc && fork() == 0) { // the read waits for this child
+            usleep(200000);
+            if (sig) kill(self, SIGALRM), usleep(200000);
+            _exit(::write(p[1], "z", 1) == 1 ? 0 : 1);
+        }
+        static char buf[4];
+        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(null_fd), reinterpret_cast<uintptr_t>("w"), 1, 0, 1));
+        // ipc: a write that waits for the file server's reply
+        abi::Sqe rd = usr::make_sqe(ipc ? abi::OpCode::kWrite : abi::OpCode::kRead, static_cast<uint32_t>(rfd),
+                                    reinterpret_cast<uintptr_t>(ipc ? "x" : buf), 1, 0, 2);
+        if (ipc) rd.flags = abi::kSqeFlagWaitReply;
+        usr::ring_push(ring, rd);
+        int entries = 0, wrong = 0;
+        int32_t read_res = abi::kErrAgain;
+        while (read_res == abi::kErrAgain && entries < 64) { // a read that has to wait completes with kErrAgain, then is made again
+            const uint32_t cq0 = ring.cq_tail;
+            const intptr_t r = abi::sys_ring_enter(&ring, 0);
+            const uint32_t posted = ring.cq_tail - cq0;
+            if (entries < 4) printf("ringwait: enter %d, %u posted%s\n", static_cast<int>(r), posted, got ? ", after the handler" : "");
+            wrong += r != static_cast<intptr_t>(posted);
+            ++entries;
+            for (; ring.cq_head != ring.cq_tail; ++ring.cq_head)
+                if (ring.cq[ring.cq_head & abi::kRingMask].user_data == 2) read_res = ring.cq[ring.cq_head & abi::kRingMask].result;
+            if (read_res == abi::kErrAgain) usr::ring_push(ring, rd);
+        }
+        if (!ipc) wait(nullptr);
+        printf("ringwait %s: %d entries, %d wrong, read %d%s\n", argv[2], entries, wrong, static_cast<int>(read_res), sig && !got ? ", no signal" : "");
+        return wrong != 0 || read_res != 1 || (sig && !got);
+    }
     if (argc == 2 && !strcmp(argv[1], "outro")) { // results that go to a read-only page: the call fails before its effect
         static abi::IoRing ring;
         usr::ring_init(ring);

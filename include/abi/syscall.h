@@ -8,6 +8,8 @@
 
 namespace abi {
 
+// Returns the completions this entry posted to the CQ, also when it waited, the task was switched or a signal handler
+// ran first; a negative kErr for a ring it cannot use. After kSigReturn: the result of the interrupted call.
 inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
 #if defined(__riscv)
     register uintptr_t a0 asm("a0") = reinterpret_cast<uintptr_t>(ring);

@@ -683,6 +683,7 @@ struct Task {
     hal::VirtAddr sig_stack_top;
     uint32_t pending_sig_mask;
     bool in_signal;
+    bool ring_result_due; // in ring_enter before on_syscall() stored its result: schedule_next() reports a switch
     uint32_t held_file; // entry of g_open_files whose position it holds; signals wait
     hal::TaskContext saved_sig_ctx;
     uint64_t saved_sleep_until;     // of the call that the signal interrupted
@@ -1601,7 +1602,9 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
                           bool* should_resched, bool* retry_in_place);
 int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending);
 bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t processed);
-intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr);
+// What on_syscall() does after it stored the result: handlers never switch away themselves.
+enum class RingResched : uint8_t { kNone, kSwitch, kSignalThenSwitch };
+intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched);
 void expire_deadlines(bool busy);
 void log_clock_source();
 void sample_load();
