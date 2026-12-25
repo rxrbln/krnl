@@ -3,9 +3,106 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "srv_internal.h"
+#include "video/decode.h"
+#include "video/encode.h"
+#include "video/convert.h"
 
 namespace gpusrv_int {
 
+static uint32_t video_caps(const gpu::video::Decoder& d) {
+    return (d.jpeg_slots ? abi::kDrmCapJpeg : 0u) |
+           (d.av1_slots && d.av1_mono ? abi::kDrmCapAv1Mono : 0u) |
+           (d.h264_slots ? abi::kDrmCapH264 : 0u) |
+           (d.hevc_slots ? abi::kDrmCapHevc : 0u) |
+           (d.av1_slots ? abi::kDrmCapAv1 : 0u) |
+           (d.hevc_slots && d.hevc10 ? abi::kDrmCapHevcP010 : 0u) |
+           (d.av1_slots && d.av1_10 ? abi::kDrmCapAv1P010 : 0u);
+}
+
+static void describe_video(const gpu::video::Result& result, abi::DrmResp& resp) {
+    const auto& h = result.frame;
+    resp.fence_seq = result.sequence;
+    resp.handle = result.depth ? result.depth : result.duration_us;
+    resp.width = h.visible_width;
+    resp.height = h.visible_height;
+    resp.pitch = h.row_bytes();
+    resp.video_format = h.native();
+    resp.bpp = h.bits_per_pixel();
+    resp.size = h.packed_size();
+}
+
+static int32_t convert_rgb(fb::FbDev* dev, DrmClientCtx& cctx, const abi::DrmReq& req, abi::DrmResp& resp) {
+    if (!dev->rgb_to_yuv) return abi::kErrNotImpl;
+    if (!req.handle || !req.x || req.x == req.handle || (req.flags & ~abi::kRgbFullRange)) return abi::kErrInval;
+    const auto* src = gem_find(req.handle);
+    const auto* dst = gem_find(req.x);
+    if (!src || !dst || !bo_accessible(*src, cctx.file) || !bo_accessible(*dst, cctx.file)) return abi::kErrPerm;
+    if (!dst->in_vram || !(dst->flags & abi::kGemFlagBuffer) || (dst->flags & abi::kGemFlagTexture) ||
+        dst->color.tiling || (src->fmt != abi::Fmt2d::kXrgb8888 && src->fmt != abi::Fmt2d::kArgb8888) ||
+        (src->flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture))) return abi::kErrInval;
+    SurfaceView surface{};
+    if (!resolve_surface(dev, req.handle, &surface, cctx.file) || !surface.is_vram || surface.color.tiling ||
+        surface.bpp != 32 || !valid_surface_bounds(dev, surface)) return abi::kErrInval;
+    gpu::video::FrameInfo h{};
+    gpu::video::Conversion job{};
+    const auto fmt = static_cast<abi::VideoFormat>(req.fmt);
+    if (!job.from_rgb(h, fmt, surface.width, surface.height, surface.stride * 4,
+                      req.y ? req.y : 2, req.flags & abi::kRgbFullRange) || job.output > dst->size)
+        return abi::kErrInval;
+    if (!dev->rgb_to_yuv(dev, surface.vram_off, dst->vram_off, job)) return abi::kErrIo;
+    resp.width = surface.width;
+    resp.height = surface.height;
+    resp.video_format = fmt;
+    resp.bpp = h.bits_per_pixel();
+    resp.pitch = job.yuv.pitch;
+    resp.size = job.output;
+    return 0;
+}
+
+static int32_t receive_video(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx,
+                             const abi::DrmReq& req, abi::DrmResp& resp) {
+    if (!dev->video) return abi::kErrNotImpl;
+    if (req.flags & ~(abi::kVideoDrain | abi::kVideoXrgb)) return abi::kErrInval;
+    const bool xrgb = req.flags & abi::kVideoXrgb;
+    if ((xrgb || req.x) && (req.cs_bytes || req.cs_shm_id || req.cs_shm_off)) return abi::kErrInval;
+    gpu::video::Output out;
+    uint32_t bytes = req.cs_bytes;
+    if (xrgb) {
+        SurfaceView surface{};
+        bool denied = false;
+        if (!resolve_surface(dev, req.x, &surface, cctx.file, &denied))
+            return denied ? abi::kErrPerm : abi::kErrInval;
+        if (!surface.is_vram || surface.color.tiling || surface.bpp != 32 ||
+            !valid_surface_bounds(dev, surface)) return abi::kErrInval;
+        if (req.x) {
+            const auto* bo = gem_find(req.x);
+            if (!bo || (bo->fmt != abi::Fmt2d::kXrgb8888 && bo->fmt != abi::Fmt2d::kArgb8888))
+                return abi::kErrInval;
+        }
+        out.gpu = surface.vram_off;
+        out.pitch = surface.stride * 4;
+        out.width = surface.width;
+        out.height = surface.height;
+    } else if (req.x) {
+        const auto* bo = gem_find(req.x);
+        if (!bo || !bo_accessible(*bo, cctx.file)) return abi::kErrPerm;
+        if (!(bo->flags & abi::kGemFlagBuffer) || (bo->flags & abi::kGemFlagTexture) ||
+            bo->color.tiling) return abi::kErrInval;
+        bytes = bo->size;
+        if (bo->in_vram) out.gpu = bo->vram_off;
+        else if (bo->shared && bo->pixels)
+            out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo->pixels));
+        else return abi::kErrInval;
+    } else if (bytes) {
+        int32_t status;
+        out.cpu = client_data(ring, cctx, req, bytes, status);
+        if (!out.cpu) return status;
+    }
+    gpu::video::Result result{};
+    int rc = dev->video->receive(&cctx, req.handle, out, bytes, req.flags & abi::kVideoDrain, result);
+    if (!rc) describe_video(result, resp);
+    return rc;
+}
 
 // Returns retired ranges, in the order of their tokens, to the heap: those whose token passed, all of them when `all`
 // (waiting for the GPU). While the driver has no ring none: the GPU may still use them until it has a new one.
@@ -650,6 +747,7 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     while (at < g_drm_clients.size() && !(g_drm_clients[at]->file == file)) ++at;
     if (at == g_drm_clients.size()) return;
     DrmClientCtx* c = g_drm_clients[at];
+    if (dev && dev->video) dev->video->release(c);
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
         if (g_gem_bos[i].used && bo_accessible(g_gem_bos[i], file)) gem_close(ring, dev, file, g_gem_bos[i].handle);
     if (c->pipe) gpusrv::pipe_client_destroy(dev, c->pipe);
@@ -710,6 +808,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
                 (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u) |
                 ((dev->scanout_y_align || (has_color_layout(dev) && g_tile_scanout)) ? abi::kDrmCapTileScanout : 0u) |
+                (dev->rgb_to_yuv ? abi::kDrmCapRgbToYuv : 0u) |
+                (dev->video ? video_caps(*dev->video) : 0u) |
                 (dev->hw_set_mode ? abi::kDrmCapModeset : 0u) |
                 (dev->hw_venus ? abi::kDrmCapVenus : 0u);
     const char* dname = dev->name ? dev->name : "none";
@@ -720,7 +820,11 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     // A query reads the client's GPU timeline, without touching scanout.
     // Draining both mailbox slots here makes stream reuse wait for vblank.
     const bool query = op == abi::DrmOp::kPipeQuery && g_flip.client == &cctx && dev->scanout_mailbox;
-    if (op != abi::DrmOp::kCsSubmit && !query) finish_flip(dev);
+    const bool submit_video = op == abi::DrmOp::kH264Submit || op == abi::DrmOp::kHevcSubmit ||
+                              op == abi::DrmOp::kAv1Submit || op == abi::DrmOp::kJpegSubmit;
+    if (op != abi::DrmOp::kCsSubmit && !query && !submit_video && op != abi::DrmOp::kH264Encode &&
+        (op != abi::DrmOp::kVideoReceive || (req.flags & abi::kVideoXrgb)))
+        finish_flip(dev);
     if (op == abi::DrmOp::kCsSubmit && cctx.flip_error) {
         resp.status = cctx.flip_error;
         cctx.flip_error = 0;
@@ -734,6 +838,31 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         resp.size = static_cast<uint32_t>(vram_total(dev));
         resp.vram_off = static_cast<uint32_t>(gpusrv::SharedBufs::client_limit(dev) >> 20);
         resp.fence_seq = g_drm_fence_seq;
+    } else if (op == abi::DrmOp::kH264Encode) {
+        const auto* enc = dev->encoder;
+        if (!enc || !enc->encode) resp.status = abi::kErrNotImpl;
+        else if (req.flags || req.fmt != uint32_t(abi::VideoFormat::NV12)) resp.status = abi::kErrInval;
+        else if (!req.cs_shm_id && !req.cs_bytes && !req.width && !req.height) {
+            resp.handle = enc->height_align;
+            resp.status = 0;
+        } else if (auto* data = client_data(ring, cctx, req, req.cs_bytes, resp.status)) {
+            resp.status = enc->submit(data, req.cs_bytes, req.width, req.height, req.x, resp.size);
+        }
+    } else if (op == abi::DrmOp::kRgbToYuv) {
+        resp.status = convert_rgb(dev, cctx, req, resp);
+    } else if (submit_video) {
+        if (!dev->video) resp.status = abi::kErrNotImpl;
+        else if (auto* data = client_data(ring, cctx, req, req.cs_bytes, resp.status)) {
+            gpu::video::Result result{};
+            resp.status = dev->video->decode(&cctx, data, req.cs_bytes, result,
+                op == abi::DrmOp::kJpegSubmit ? gpu::video::Codec::Jpeg :
+                op == abi::DrmOp::kHevcSubmit ? gpu::video::Codec::Hevc :
+                op == abi::DrmOp::kAv1Submit ? gpu::video::Codec::Av1 : gpu::video::Codec::H264,
+                req.flags & abi::kVideoAllowP010, req.flags & abi::kVideoAllowMono);
+            if (!resp.status) describe_video(result, resp);
+        }
+    } else if (op == abi::DrmOp::kVideoReceive) {
+        resp.status = receive_video(ring, dev, cctx, req, resp);
     } else if (op == abi::DrmOp::kGemCreate) {
         gem_create(ring, dev, cctx, req, resp);
     } else if (op == abi::DrmOp::kGemClose) {

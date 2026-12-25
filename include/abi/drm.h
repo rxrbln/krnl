@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "video.h"
 
 namespace abi {
 
@@ -37,6 +38,13 @@ enum class DrmOp : uint32_t {
     kGemImport    = 17, // Importer passes capability fd via kSqeFlagPassFd -> grants access, returns handle + BO geometry
     kVenusInfo    = 18, // Write VenusInfo to client SHM (cs_shm_id, cs_shm_off) when kDrmCapVenus is set
     kVenusExec    = 19, // Execute Venus wire command stream (cs_bytes in client SHM); if flags&1 copy reply (up to width bytes) back
+    kH264Submit   = 20, // cs_shm_id/off/bytes: one Annex B access unit. Returns fence_seq, visible geometry, native output size and suggested queue depth in handle.
+    kVideoReceive = 21, // handle=0 for display order or oldest fence_seq for decode order. Returns delivered fence_seq and nominal frame duration (us, 0 if unknown) in handle.
+    kHevcSubmit   = 22, // One Annex B HEVC Main access unit, same fields as kH264Submit.
+    kAv1Submit    = 23, // One low-overhead AV1 Main frame, without container headers.
+    kJpegSubmit   = 24, // One complete baseline JPEG, including SOI and EOI.
+    kRgbToYuv     = 25, // handle = linear XRGB/ARGB source, x = buffer destination, fmt = VideoFormat, y = matrix.
+    kH264Encode   = 26, // No SHM queries height alignment in handle. Otherwise width, height, x=QP, cs_bytes=input+output capacity. Returns size.
 };
 
 // kFormatCaps flags of one PipeFmt
@@ -72,6 +80,15 @@ constexpr uint32_t kDrmCapPrivateWindow = 1u << 20; // Partial presents can copy
 constexpr uint32_t kDrmCapMailbox = 1u << 21; // Four scanout buffers with replaceable pending presentation
 constexpr uint32_t kDrmCapModeset = 1u << 22; // The driver can change the display mode at runtime
 constexpr uint32_t kDrmCapVenus   = 1u << 23; // VirtIO-GPU Venus (Vulkan command passthrough) available
+constexpr uint32_t kDrmCapH264 = 1u << 24; // Progressive 8-bit 4:2:0 H.264, including B pictures and multiple slices.
+constexpr uint32_t kDrmCapHevc = 1u << 25;
+constexpr uint32_t kDrmCapAv1 = 1u << 26;
+constexpr uint32_t kDrmCapHevcP010 = 1u << 27;
+constexpr uint32_t kDrmCapAv1P010 = 1u << 28;
+constexpr uint32_t kDrmCapJpeg = 1u << 29;
+constexpr uint32_t kDrmCapAv1Mono = 1u << 30;
+constexpr uint32_t kDrmCapRgbToYuv = 1u << 31;
+constexpr uint32_t kRgbFullRange = 1u << 0; // kRgbToYuv only. Default is limited range.
 
 struct VenusInfo {
     uint32_t wire_format_version = 0;
@@ -126,6 +143,14 @@ constexpr uint32_t kTexUseScanout = 1u << 4; // displayed
 constexpr uint32_t kTexUseAll     = (1u << 5) - 1;
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
+// Submit flag. Permit 10-bit streams and P010 output (MSB-aligned LE words).
+// Video replies identify the native layout in video_format and give pitch and size in bytes.
+constexpr uint32_t kVideoAllowP010 = 1u << 2;
+constexpr uint32_t kVideoAllowMono = 1u << 3; // AV1 submit accepts native Y8.
+// kVideoReceive: native frame to linear GEM buffer x, else SHM, or discard with zero bytes.
+// kErrAgain while more input or hardware completion is needed.
+constexpr uint32_t kVideoDrain = 1u << 0; // End of stream: release remaining pictures in display order.
+constexpr uint32_t kVideoXrgb = 1u << 1; // Convert and scale into linear XRGB surface x (0 = authorized scanout).
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
 
 // End-of-stream, full-screen kPresent. Success acknowledges submission.
@@ -186,8 +211,10 @@ struct alignas(8) DrmResp {
     uint32_t pitch;      // Bytes per scanline
     uint32_t bpp;        // Bits per pixel
     uint32_t size;       // BO size in bytes or total VRAM bytes; kCsSubmit: how often the client lost work (DrmResetStatus)
-    uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap), 0: the BO is not shared
-                         // kGetResources, kModeSetCrtc: Fmt2d of the screen (bpp 16 is kRgb565 or kXrgb1555)
+    union {
+        uint32_t shm_id; // Shared BO id, or screen Fmt2d for kGetResources and kModeSetCrtc.
+        VideoFormat video_format; // Native layout for video replies.
+    };
     uint32_t caps;       // kDrmCap* bitmask
     uint32_t vram_off;   // Offset in hardware VRAM for kGemFlagVram BO
                          // kGetResources with kDrmCapShmBuffer: MiB of shared buffers that one client may have
