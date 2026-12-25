@@ -66,6 +66,7 @@ constexpr uint32_t kWifiCapHwCrypto = 1u << 3; // hardware crypto offload (reser
 // Minimal, orthogonal hardware driver interface.
 // Drivers only implement radio primitives (freq, BSSID/filter, raw 802.11 TX/RX);
 // all 802.11 MLME, scanning, security negotiation, and software crypto live in WifiSta.
+enum class RxCrypto : uint8_t { Software, CcmpVerified, Reject };
 enum class Phy : uint8_t { Legacy, Ht, Vht };
 
 struct Channel {
@@ -82,6 +83,7 @@ struct BlockAck {
     static constexpr unsigned window = 16;
     struct Slot {
         uint16_t len;
+        bool ccmp_verified;
         uint32_t arrival;
         uint8_t data[3900];
     } slots[window]{};
@@ -143,10 +145,16 @@ struct WifiRadio {
     void (*set_bssid)(void* ctx, const uint8_t bssid[6]) = nullptr;
     void (*set_filter)(void* ctx, bool promisc_mgmt) = nullptr;
     bool (*set_radio)(void* ctx, bool on) = nullptr; // optional
+    bool firmware_pn = false; // Firmware supplies the CCMP header and advances the TX packet number.
+    bool rx_mic_stripped = false; // Only for verified pairwise CCMP frames.
+    bool (*tx_ccmp)(void* ctx, const uint8_t* frame, size_t len, const uint8_t tk[16]) = nullptr;
     bool (*tx_80211)(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) = nullptr;
     bool (*rx_has_pending)(void* ctx) = nullptr;
     bool (*rx_80211)(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                      int16_t* rssi_dbm_out, uint32_t* token_out) = nullptr;
+    bool (*set_rx_ccmp)(void* ctx, const uint8_t tk[16]) = nullptr;
+    // Called only on the original receive buffer before repost or reordering.
+    RxCrypto (*rx_crypto)(void* ctx, const uint8_t* frame, size_t len) = nullptr;
     void (*rx_repost)(void* ctx, uint32_t token) = nullptr;
     void (*ack_irq)(void* ctx) = nullptr;
     void (*tx_poll)(void* ctx) = nullptr;
@@ -302,7 +310,7 @@ struct WifiSta {
     // Drains pending 802.11 frames from the radio.
     void poll_rx(uint32_t now_ms);
     // Feeds a single received 802.11 frame directly (useful for radio poll & host tests).
-    void rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm, uint32_t now_ms);
+    void rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm, uint32_t now_ms, bool ccmp_verified = false);
     // Sends an 802.3 Ethernet frame (encapsulates to 802.11 + encrypts).
     bool flush_tx();
     bool tx_eth(const uint8_t* eth_frame, size_t len);

@@ -1532,6 +1532,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     waiting_cmd = false;
 
     if (cmd_replied) {
+        if (cmd_id == kCmdAddStaKey) __builtin_memset(buf + hdr_size, 0, len);
         ++cmd_ok;
         if (resp_out && resp_len_out) {
             const uint32_t cap = *resp_len_out;

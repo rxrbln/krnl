@@ -18,6 +18,9 @@ void wpa_derive_ptk(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t sp
                     const uint8_t anonce[32], const uint8_t snonce[32],
                     uint8_t* ptk_out, size_t ptk_len);
 
+uint64_t ccmp_pn(const uint8_t in[8]);
+void ccmp_header(uint8_t out[8], uint8_t key_id, uint64_t pn);
+
 // IEEE 802.11i CCMP frame helpers:
 // `hdr` is the 802.11 MAC header (24, 26, 30, or 32 bytes) with Protected bit already set.
 // `out` must have room for `8 + plain_len + 8` bytes (CCMP hdr + ciphertext + 8-byte MIC).

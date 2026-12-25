@@ -960,6 +960,9 @@ struct MvmMldDev {
     bool            binding_added = false;
     bool            bcast_sta_added = false;
     bool            ap_sta_added = false;
+    bool            ccmp_key = false;
+    uint32_t        rx_status = 0;
+    unsigned        hw_tx = 0, hw_rx = 0, rejected = 0, software = 0;
     bool            ap_txq_ready = false;
     bool            rate_scale_ready = false;
     bool            use_scd_cfg_v3 = false;
@@ -1583,10 +1586,11 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     cmd.cck_rates  = abi::cpu_to_le32(0x0Fu); // 1, 2, 5.5, 11 Mbps
     cmd.ofdm_rates = abi::cpu_to_le32(0x15u); // 6, 12, 24 Mbps mandatory
 
-    // Software crypto: disable HW decryption so krnl's WifiSta handles WEP/TKIP/CCMP
+    // Group frames continue through software authentication.
     uint32_t f = kMacFilterAcceptGrp | kMacFilterDisDecrypt | kMacFilterDisGrpDecr |
                  kMacFilterInBeacon | kMacFilterInCtrlMgmt;
 
+    if (d->ccmp_key) f &= ~kMacFilterDisDecrypt;
     if (d->promisc_mgmt) f |= kMacFilterInPromisc;
     if (!d->radio_on) f = 0u;
     cmd.filter_flags = abi::cpu_to_le32(f);
@@ -1882,7 +1886,22 @@ bool mvm_add_sta(MvmMldDev* d, uint8_t sta_id, const uint8_t addr[6], uint8_t st
     return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdAddSta), &cmd7, sizeof(cmd7));
 }
 
+// Reserve key slot zero for the associated AP's pairwise CCMP key.
+bool set_pairwise_key(MvmMldDev* d, const uint8_t* tk) {
+    uint8_t cmd[76]{kStaIdAp, 0}; // ADD_STA_KEY version 3
+    abi::wr_le16(cmd + 2, (1u << 3) | (tk ? 2u : 1u << 11));
+    if (tk) __builtin_memcpy(cmd + 4, tk, 16);
+    uint8_t status[4]{};
+    uint32_t len = sizeof(status);
+    const bool ok = d->trans.send_cmd(kCmdAddStaKey, cmd, sizeof(cmd), status, &len) &&
+                    len == sizeof(status) && status[0] == 1;
+    __builtin_memset(cmd, 0, sizeof(cmd));
+    d->ccmp_key = ok && tk;
+    return ok;
+}
+
 void mvm_remove_sta(MvmMldDev* d, uint8_t sta_id) {
+    if (sta_id == kStaIdAp && d->ccmp_key) (void)set_pairwise_key(d, nullptr);
     RemoveStaCmd cmd{};
     cmd.sta_id = sta_id;
     (void)d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdRemoveSta), &cmd, sizeof(cmd));
@@ -2501,7 +2520,7 @@ bool configure_mvm_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     return tr.send_cmd(kCmdScdQueueCfg, &cfg, sizeof(cfg)) && ok;
 }
 
-bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
+bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt, const uint8_t* tk) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d || !d->radio_on || !frame || len < 16u || len > d->trans.txq[2].stride - 64u) return false;
 
@@ -2583,7 +2602,7 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
         TxCmdGen2 hdr{};
         hdr.len            = abi::cpu_to_le16(static_cast<uint16_t>(len));
         hdr.offload_assist = abi::cpu_to_le16(static_cast<uint16_t>(offload_assist));
-        uint32_t flags     = static_cast<uint32_t>(kTxCmdFlagsEncDis);
+        uint32_t flags     = tk ? 0u : static_cast<uint32_t>(kTxCmdFlagsEncDis);
         if (!use_fw_rs) flags |= kTxCmdFlagsCmdRate;
         if (is_mgmt) flags |= kTxCmdFlagsHighPri;
         hdr.flags          = abi::cpu_to_le32(flags);
@@ -2603,6 +2622,7 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
     }
 
     if (ok && aggregate) d->ac->dirty = true;
+    if (ok && tk) ++d->hw_tx;
     if (ok) ++d->tx_sub;
     return ok;
 }
@@ -2651,6 +2671,7 @@ bool decode_rx_mpdu(MvmMldDev* d, const RxPacket& pkt,
     const uint8_t mac_flags1 = pkt.payload[2u];
     const uint8_t mac_flags2 = pkt.payload[3u];
     const uint32_t status    = abi::rd_le32(pkt.payload + 12u);
+    d->rx_status = status;
 
     if ((status & (kRxStatusCrcOk | kRxStatusOverrunOk)) != (kRxStatusCrcOk | kRxStatusOverrunOk)) {
         return false;
@@ -2662,7 +2683,9 @@ bool decode_rx_mpdu(MvmMldDev* d, const RxPacket& pkt,
 
     const uint8_t* raw = pkt.payload + desc_size;
     const uint16_t fc = abi::rd_le16(raw);
-    const size_t hdrlen = wifi::ieee80211_hdr_len(fc);
+    // MQ inserts alignment padding after the IV of a decrypted frame.
+    const size_t hdrlen = wifi::ieee80211_hdr_len(fc) +
+                          (d->ccmp_key && ccmp_verified(status) ? 8u : 0u);
     const uint32_t pad_len = (mac_flags2 & kRxMflg2Pad) ? 2u : 0u;
     const uint32_t mic_crc_len = static_cast<uint32_t>((mac_flags1 & kRxMflg1MicCrcMask) >> 3);
 
@@ -2674,7 +2697,7 @@ bool decode_rx_mpdu(MvmMldDev* d, const RxPacket& pkt,
     if (out_len < 16u || out_len > kRxBufSize) return false;
 
     if (pad_len != 0u) {
-        // Firmware inserted 2-byte alignment pad immediately after 802.11 header
+        // Remove the alignment pad while retaining the replay counter.
         __builtin_memcpy(d->rx_unpad_buf, raw, hdrlen);
         const uint32_t tail = out_len - static_cast<uint32_t>(hdrlen);
         if (tail > 0u) {
@@ -2785,6 +2808,12 @@ void mvm_mld_diag(void* ctx, char* buf, size_t max_len) {
     };
 
     app_s(d->is_mld ? "iwlmld" : "iwlmvm");
+    if (d->ccmp_key || d->hw_tx) {
+        app_s(" ccmp_tx="); app_u(d->hw_tx);
+        app_s(" ccmp_rx="); app_u(d->hw_rx);
+        app_s(" bad="); app_u(d->rejected);
+        app_s(" sw="); app_u(d->software);
+    }
     if (d->ac && d->ac->phy != wifi::Phy::Legacy && d->ap_sta_added) {
         auto show = [&](const char* label, uint32_t rate) {
             if (!rate) return;
@@ -3062,7 +3091,35 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     radio.set_bssid      = mvm_mld_set_bssid;
     radio.set_filter     = mvm_mld_set_filter;
     radio.set_radio      = mvm_mld_set_radio;
-    radio.tx_80211       = mvm_mld_tx_80211;
+    radio.tx_80211 = [](void* ctx, const uint8_t* f, size_t len, bool mgmt) {
+        return mvm_mld_tx_80211(ctx, f, len, mgmt, nullptr);
+    };
+    if (chip.is_ax200() && d->fw_api_ver == 77) {
+        radio.firmware_pn = radio.rx_mic_stripped = true;
+        radio.set_rx_ccmp = [](void* ctx, const uint8_t* tk) {
+            auto* dev = static_cast<MvmMldDev*>(ctx);
+            return dev->ap_sta_added && set_pairwise_key(dev, tk) && mvm_send_mac_ctx(dev, kCtxtActionModify);
+        };
+        radio.rx_crypto = [](void* ctx, const uint8_t* f, size_t) {
+            auto& dev = *static_cast<MvmMldDev*>(ctx);
+            if (!dev.ccmp_key || (f[4] & 1) || !(f[1] & 0x40) || (f[0] & 12) != 8)
+                return wifi::RxCrypto::Software;
+            if (!(dev.rx_status & (0xfu << 8))) {
+                ++dev.software;
+                return wifi::RxCrypto::Software;
+            }
+            if (!ccmp_verified(dev.rx_status)) {
+                ++dev.rejected;
+                return wifi::RxCrypto::Reject;
+            }
+            ++dev.hw_rx;
+            return wifi::RxCrypto::CcmpVerified;
+        };
+        radio.tx_ccmp = [](void* ctx, const uint8_t* f, size_t len, const uint8_t* tk) {
+            auto* dev = static_cast<MvmMldDev*>(ctx);
+            return dev->ccmp_key && mvm_mld_tx_80211(ctx, f, len, false, tk);
+        };
+    }
     radio.rx_has_pending = mvm_mld_rx_has_pending;
     radio.rx_80211       = mvm_mld_rx_80211;
     radio.rx_repost      = mvm_mld_rx_repost;
