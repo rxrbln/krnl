@@ -1487,11 +1487,27 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
             const int32_t fpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/bin/httpd",
                                                    "/bin/httpd 8083 --once");
             if (fpid > 0) {
-                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 253));
+                // httpd listens some time after its spawn: retry a refused connect, bounded, to tell that from a failure.
+                static constexpr uint32_t kFetchTries = 50;
                 char fcap[128]{};
-                const int32_t frc = exec_file_elf(ring, shm_id, shm_buf, "/bin/fetch",
-                                                  "/bin/fetch http://localhost:8083/etc/hello.txt -o /fetched.txt",
-                                                  fcap, sizeof(fcap));
+                int32_t frc = -1;
+                uint32_t tries = 0;
+                while (tries < kFetchTries) {
+                    ++tries;
+                    fcap[0] = '\0';
+                    frc = exec_file_elf(ring, shm_id, shm_buf, "/bin/fetch",
+                                        "/bin/fetch http://localhost:8083/etc/hello.txt -o /fetched.txt",
+                                        fcap, sizeof(fcap));
+                    if (frc == 0 || !has_sub(fcap, "fetch: connect failed")) break;
+                    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 253));
+                }
+                if (frc != 0 && tries == kFetchTries && has_sub(fcap, "fetch: connect failed")) {
+                    char msg[64] = "[sh] fetch: httpd not listening after ";
+                    size_t n = usr::append_uint(msg, usr::cstr_len(msg), tries);
+                    static constexpr char kTail[] = " tries\n";
+                    for (size_t i = 0; i < sizeof(kTail); ++i) msg[n + i] = kTail[i];
+                    sh_print(ring, cons_fd, shm_id, shm_buf, msg);
+                }
                 if (frc != 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(fpid), 0, 0, abi::kSigKill, 254));
                 const int32_t hrc2 = wait_retry(ring, fpid);
                 char fcat[128]{};
