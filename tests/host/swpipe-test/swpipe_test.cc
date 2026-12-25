@@ -1608,6 +1608,36 @@ static void test_grid_cut() {
 // and polygon outlines with ends anywhere, so that the fragments of a segment are not its rounded length. sub: the
 // stippled lines on a card's grid of sub per pixel (Raster::subpixel_bits), the dashes of Params::subpixels cut near the
 // grid on the line between the snapped ends, which must light the same fragments with the same pattern bits
+// Raster::snap_floor: vertices truncated onto the grid of subpixel_bits, toward -inf, instead of rounded. A rectangle
+// from x = 10.57 (84.56 eighths) covers pixel column 10 with its left edge on 10.5 when truncated, not on 10.625
+static void test_snap_floor() {
+    namespace gr = geom_rules;
+    CHECKM(gr::snap_floor(10.57f, 3) == 84 * 32 && gr::snap(10.57f, 3) == 85 * 32 && gr::snap_floor(-0.01f, 3) == -32 && gr::snap(-0.01f, 3) == 0 &&
+               gr::snap_floor(9.999999f, 3) == 79 * 32 && gr::snap_floor(10.0f, 3) == 80 * 32,
+           "snap_floor %d %d %d %d", gr::snap_floor(10.57f, 3), gr::snap_floor(-0.01f, 3), gr::snap_floor(9.999999f, 3), gr::snap_floor(10.0f, 3));
+    // negative window coordinates (guard band, viewport partly off the target) floor away from zero, exact ones stay
+    CHECKM(gr::snap_floor(-100.3f, 3) == -803 * 32 && gr::snap_floor(-2.0f, 3) == -16 * 32 && gr::snap_floor(-1000.99f, 4) == -16016 * 16 &&
+               gr::snap(-100.3f, 3) == -802 * 32,
+           "snap_floor negative %d %d %d", gr::snap_floor(-100.3f, 3), gr::snap_floor(-2.0f, 3), gr::snap_floor(-1000.99f, 4));
+    constexpr uint32_t kW = 32, kH = 8;
+    Scene sc(kW, kH, PipeFmt::kR32Float);
+    sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
+    const float x0 = 10.57f / (kW / 2) - 1, x1 = 20.0f / (kW / 2) - 1;
+    sc.verts({x0, -1, 0, 1, x1, -1, 0, 1, x0, 1, 0, 1, x1, -1, 0, 1, x1, 1, 0, 1, x0, 1, 0, 1}, 1);
+    sc.st.rs.subpixel_bits = 3;
+    bool col[2], next[2];
+    for (const uint32_t fl : {0u, 1u}) {
+        sc.st.rs.snap_floor = fl;
+        sc.clear(0, 0, 0, 0);
+        CHECK(sc.draw(abi::PipePrim::kTriangles, 6));
+        float o[4], p[4];
+        sc.c(10, 4, o), sc.c(11, 4, p);
+        col[fl] = o[0] == 1, next[fl] = p[0] == 1;
+    }
+    sc.st.rs.subpixel_bits = 0, sc.st.rs.snap_floor = 0;
+    CHECKM(!col[0] && col[1] && next[0] && next[1], "column 10 rounded %d truncated %d, column 11 %d %d", col[0], col[1], next[0], next[1]);
+}
+
 static void test_stipple_paths(uint32_t sub) {
     constexpr uint32_t kW = 256, kH = 128;
     Scene sc(kW, kH, PipeFmt::kR32Float);
@@ -3189,6 +3219,7 @@ int main(int argc, char** argv) {
     test_clip_paths();
     test_poly_mode_paths();
     test_grid_cut();
+    test_snap_floor();
     test_stipple_paths(0);
     test_stipple_paths(16);
     test_quad_prims(false);

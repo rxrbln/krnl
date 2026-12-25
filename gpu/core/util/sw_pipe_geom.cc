@@ -856,14 +856,14 @@ void Ctx::point_prim(int32_t i0) {
 // A window coordinate on the card's grid (grid_bits()), as polygon() snaps its vertices; else unchanged
 float Ctx::on_grid(float w) const {
     const uint32_t bits = grid_bits();
-    return bits && bits < kSubBits ? static_cast<float>(gr::snap(w, bits)) / kSub : w;
+    return bits && bits < kSubBits ? static_cast<float>(grid_snap(w, bits)) / kSub : w;
 }
 
 void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov) {
     int32_t* X = snap.data();
     int32_t* Y = X + n;
-    if (const uint32_t bits = grid_bits(); bits && bits < kSubBits) { // to the nearest point of the card's grid
-        for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0], bits), Y[i] = gr::snap(pv[i]->win[1], bits);
+    if (const uint32_t bits = grid_bits(); bits && bits < kSubBits) { // to the nearest (or the lower) point of the card's grid
+        for (uint32_t i = 0; i < n; ++i) X[i] = grid_snap(pv[i]->win[0], bits), Y[i] = grid_snap(pv[i]->win[1], bits);
     } else {
         for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0]), Y[i] = gr::snap(pv[i]->win[1]);
     }

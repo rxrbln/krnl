@@ -120,6 +120,9 @@ void open_card(CardKind k) {
     g_rig.caps = {};
     r.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [k] { open_card(k); };
+    // SE_CNTL truncates vertices to 1/8 pixel after the driver's +1/8 (kSubpixel), tested at centres + 0.625: truncation
+    // of the positions themselves at the GL centres
+    g_rig.subpixel_bits = 3, g_rig.subpixel_floor = true;
     if (r200) {
         g_rig.units = 6, g_rig.bias_below = g_rig.bias_above = 256, g_rig.cube_levels = true, g_rig.fragment = fragment_r200;
         g_rig.dot3_alpha_scale = true;

@@ -375,6 +375,7 @@ struct Ctx {
     float on_grid(float w) const;
     // subpixel bits of the card's grid: the raster batch's, else rs.subpixel_bits
     uint32_t grid_bits() const { return batch && batch->subpixel_bits ? batch->subpixel_bits : st->rs.subpixel_bits; }
+    int32_t grid_snap(float w, uint32_t bits) const { return st->rs.snap_floor ? gr::snap_floor(w, bits) : gr::snap(w, bits); }
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);

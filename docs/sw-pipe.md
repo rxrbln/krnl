@@ -97,6 +97,8 @@ Corrected on 2026-12-24 (commits name the section):
 Choices the specifications leave open:
 - Window coordinates are snapped to 1/256 pixel (SUBPIXEL_BITS 8). Facing, culling, coverage and the depth slope come
   from the snapped positions; a driver's coarser grid (`pipe::Raster::subpixel_bits`) replaces it.
+- Rig-only knobs of `pipe::Raster`: `subpixel_bits`, `snap_floor`, `line_major` and `line_back` describe a card's
+  rasterizer for the reference of its rig. libGL, libvk and gpu-srv never set them, so they never change the GL result.
 - Rig knob `pipe::Raster::line_major` (1: aliased line inputs and depth at the major axis coordinate's t instead of
   equation 14.5): models a card whose line quad corners carry their end vertex's values (amd-r600 pipe test, the R6xx
   PA as its model has it; UNVERIFIED, the R6xx documents say nothing on line attributes). libGL, libvk and gpu-srv
@@ -111,6 +113,10 @@ Choices the specifications leave open:
   A pixel centre on an edge of the parallelogram is in when the edge's inward normal points along the major direction
   (the start in, the end out, sides by their slope), else the top-left rule decides: the limit of moving both ends
   back along the major axis, without moving any centre off an edge it does not lie on.
+- Rig knob `pipe::Raster::snap_floor` (1: vertices truncated toward -inf onto the `subpixel_bits` grid instead of
+  rounded to the nearest point, negative coordinates too): the grid of a card set to truncate (radeon's SE_CNTL
+  ROUND_MODE_TRUNC, rage128's setup). A driver's own vertex bias (radeon's +1/8) stays in the driver; the knob models
+  only the truncation.
 - Rig knob `pipe::Raster::line_back` (1: both ends 1/256 pixel back along the major axis and the top-left rule on every
   edge): the lines of a driver that draws them as triangles of a top-left rasterizer on the same grid (vmware-svga's
   GS). libGL, libvk and gpu-srv never set it.

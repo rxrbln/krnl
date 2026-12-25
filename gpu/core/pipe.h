@@ -293,6 +293,9 @@ struct Raster {
     uint32_t coord_row = abi::kPipeNone; // target row FragCoord.y counts from, kPipeNone: the edge
     uint16_t line_factor = 1, line_pattern = 0xffff; // kPipeSetStipple
     uint32_t subpixel_bits = 0; // software pipe: polygon, line and point vertices on a card's grid of 2^-bits pixel (1 - 7), 0: 1/256
+    // software pipe, 1: vertices truncated (toward -inf) onto that grid instead of rounded to the nearest point, a
+    // card's convention; a rig-only knob, libGL, libvk and gpu-srv never set it (docs/sw-pipe.md)
+    uint32_t snap_floor = 0;
     // software pipe, 1: aliased line inputs and depth by the major axis coordinate, a card's convention instead of
     // GL 4.6 equation 14.5; a rig-only knob, libGL, libvk and gpu-srv never set it (docs/sw-pipe.md)
     uint32_t line_major = 0;

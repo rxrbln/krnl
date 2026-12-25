@@ -18,6 +18,10 @@ inline int32_t snap(float w) { return fmath::iround(fmath::clamp(w, -kSnapMax, k
 inline int32_t snap(float w, uint32_t bits) {
     return fmath::iround(fmath::clamp(w, -kSnapMax, kSnapMax) * static_cast<float>(1 << bits)) * (1 << (kSubBits - static_cast<int32_t>(bits)));
 }
+// The same grid, truncated toward -inf
+inline int32_t snap_floor(float w, uint32_t bits) {
+    return static_cast<int32_t>(fmath::floor(fmath::clamp(w, -kSnapMax, kSnapMax) * static_cast<float>(1 << bits))) * (1 << (kSubBits - static_cast<int32_t>(bits)));
+}
 
 // Twice the signed area of the fan of n snapped vertices (y down: negative is counter-clockwise), bi the first vertex
 // of its triangle (0, bi, bi + 1) of the largest area
