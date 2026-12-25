@@ -40,7 +40,7 @@ public:
 
 private:
     bool open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h);
-    void fit(Picture& p) const;
+    void fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const;
     void connect(); // to the desktop, if there is one
     bool fail();
     bool draw(const Picture& p);

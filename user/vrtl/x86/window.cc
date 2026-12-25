@@ -42,7 +42,7 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     connect();
     _width = width, _height = height;
     // Without a desktop, let gpu-srv scale directly from the unscaled VGA surface (4x-9x less SHM upload traffic!).
-    _gpu_scale = _session < 0 && (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w < width || surf_h < height);
+    _gpu_scale = _session < 0 && (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w != width || surf_h != height);
     _surf_w = _gpu_scale ? surf_w : width;
     _surf_h = _gpu_scale ? surf_h : height;
     if (!(_surface = _drm.create(kFormat, _surf_w, _surf_h))) return false;
@@ -67,12 +67,30 @@ void Window::hide() {
     _session = -1, _window = _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
 }
 
-// A window has the usual size of the mode; without a desktop the picture fills the display as far as whole pixels do.
-void Window::fit(Picture& p) const {
-    if (!_drm.width || !p.width || !p.height || !p.sx || !p.sy) return;
+// A window has the usual size of the mode; without a desktop and with kComposite, scales aspect-preserving to fullscreen.
+void Window::fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const {
+    if (!_drm.width || !p.width || !p.height || !p.sx || !p.sy) {
+        out_w = p.width * p.sx, out_h = p.height * p.sy;
+        return;
+    }
+    if (_session < 0 && (_drm.caps & abi::kDrmCapComposite)) {
+        const uint32_t nom_w = p.width * p.sx, nom_h = p.height * p.sy;
+        // Classic VGA modes (320x200, 640x350, 640x400, 720x400) were displayed at 4:3 on CRTs.
+        const bool crt43 = (nom_w == 640u && (nom_h == 350u || nom_h == 400u)) || (nom_w == 720u && nom_h == 400u);
+        const uint32_t aw = crt43 ? 4u : nom_w, ah = crt43 ? 3u : nom_h;
+        if (uint64_t{_drm.width} * ah > uint64_t{_drm.height} * aw) {
+            out_h = _drm.height;
+            out_w = static_cast<uint32_t>(uint64_t{_drm.height} * aw / ah);
+        } else {
+            out_w = _drm.width;
+            out_h = static_cast<uint32_t>(uint64_t{_drm.width} * ah / aw);
+        }
+        return;
+    }
     while ((p.width * p.sx > _drm.width || p.height * p.sy > _drm.height) && (p.sx > 1 || p.sy > 1)) p.sx = (p.sx + 1u) / 2u, p.sy = (p.sy + 1u) / 2u;
     const uint32_t x = _drm.width / (p.width * p.sx), y = _drm.height / (p.height * p.sy), n = x < y ? x : y;
     if (_session < 0 && n > 1) p.sx *= n, p.sy *= n;
+    out_w = p.width * p.sx, out_h = p.height * p.sy;
 }
 
 // Uploads the rows that differ from the last frame directly into bulk SHM (1 IPC round-trip per frame).
@@ -144,15 +162,18 @@ bool Window::draw(const Picture& p) {
     if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
     const uint32_t w = _width < _drm.width ? _width : _drm.width, h = _height < _drm.height ? _height : _drm.height;
     const uint32_t x = (_drm.width - w) / 2u, y0 = (_drm.height - h) / 2u;
-    const uint32_t dy = dirty_y0 * p.sy, dh = (dirty_y1 * p.sy < h ? dirty_y1 * p.sy : h) - (dy < h ? dy : h);
+    const uint32_t dy0 = _gpu_scale ? static_cast<uint32_t>(uint64_t{dirty_y0} * h / p.height) : dirty_y0 * p.sy;
+    const uint32_t dy1_raw = _gpu_scale ? static_cast<uint32_t>((uint64_t{dirty_y1} * h + p.height - 1u) / p.height) : dirty_y1 * p.sy;
+    const uint32_t dy = dy0 < h ? dy0 : h, dy1 = dy1_raw < h ? dy1_raw : h, dh = dy1 > dy ? dy1 - dy : 0u;
     if (dh) {
         if (_gpu_scale) {
-            const uint32_t src_h = (dh + p.sy - 1u) / p.sy;
-            const uint32_t src_w = (w + p.sx - 1u) / p.sx;
+            const bool hw_linear = (_drm.caps & abi::kDrmCapCompositeHw) != 0 && ((w % p.width) != 0 || (h % p.height) != 0);
+            const uint32_t flags = hw_linear ? abi::kCompLinear : 0u;
+            // Clip to the dirty band while passing the full quad so sub-pixel sampling stays exact across partial updates.
             _drm.begin(abi::GpuCmdOp::kComposite);
-            _drm.put(abi::kDrmHandleScanout, _surface, abi::kPipeNone, static_cast<uint32_t>(abi::CompOp::kSrc), 0u, 0u, 0xffffffffu,
+            _drm.put(abi::kDrmHandleScanout, _surface, abi::kPipeNone, static_cast<uint32_t>(abi::CompOp::kSrc), flags, 0u, 0xffffffffu,
                      x, y0 + dy, w, dh);
-            _drm.put(x, y0 + dy, w, dh, 0u, dirty_y0, src_w, src_h);
+            _drm.put(x, y0, w, h, 0u, 0u, p.width, p.height);
             _drm.end();
         } else {
             _drm.begin(abi::GpuCmdOp::kBlit2d);
@@ -169,11 +190,12 @@ bool Window::draw(const Picture& p) {
 bool Window::show(Picture& p) {
     if (_failed || !_drm.open(2u << 20)) return fail();
     if (!_surface) connect();
-    fit(p);
-    const uint32_t width = p.width * p.sx, height = p.height * p.sy;
+    uint32_t width = 0, height = 0;
+    fit(p, width, height);
     if (!width || !height) return true;
-    const uint32_t want_sw = (_session < 0 && (_drm.caps & abi::kDrmCapComposite) && (p.sx > 1 || p.sy > 1)) ? p.width : width;
-    const uint32_t want_sh = (_session < 0 && (_drm.caps & abi::kDrmCapComposite) && (p.sx > 1 || p.sy > 1)) ? p.height : height;
+    const bool want_gpu_scale = _session < 0 && (_drm.caps & abi::kDrmCapComposite) != 0 && (p.width != width || p.height != height);
+    const uint32_t want_sw = want_gpu_scale ? p.width : width;
+    const uint32_t want_sh = want_gpu_scale ? p.height : height;
     return (((_surface && width == _width && height == _height && want_sw == _surf_w && want_sh == _surf_h) ||
              open(width, height, p.width, p.height)) &&
             draw(p)) ||
