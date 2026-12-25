@@ -332,6 +332,16 @@ constexpr uint16_t make_cmd_id(uint8_t group, uint8_t cmd) {
     return static_cast<uint16_t>((static_cast<uint16_t>(group) << 8) | cmd);
 }
 
+constexpr uint8_t kCmdAddStaKey = 0x17;
+constexpr uint8_t kTxSecCcmp = 2;
+
+// Require the AP station, a valid CCMP key, successful decryption and a verified MIC.
+constexpr bool ccmp_verified(uint32_t status) {
+    constexpr uint32_t required = (1u << 2) | (1u << 3) | (1u << 6) | (1u << 11);
+    return (status & (required | (7u << 8) | (31u << 24))) == (required | (2u << 8));
+}
+static_assert(ccmp_verified(0xa5f) && !ccmp_verified(0xa1f) && !ccmp_verified(0x25f));
+
 struct RxPacket {
     uint8_t        group_id = 0;
     uint8_t        cmd_id = 0;
@@ -382,6 +392,11 @@ struct IwlTrans {
         uint32_t write_ptr = 0;
         uint32_t read_ptr = 0;
         uint16_t seq = 0;
+
+        void clear_tx_key(unsigned index) {
+            auto* buf = bufs_va + (index % kTxRingCount) * stride;
+            if (buf[4 + 17] == kTxSecCcmp) __builtin_memset(buf + 4 + 20, 0, 16);
+        }
     };
     TxQueue         txq[3]{};
     uint8_t*        bc_tbl_va = nullptr;
