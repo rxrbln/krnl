@@ -11,7 +11,7 @@
 
 KRNL_MOD_NAME("acpi-battery-drv");
 KRNL_MOD_ROLE("battery");
-KRNL_MOD_CAPS("server");
+KRNL_MOD_CAPS("server,super"); // /dev/acpi/eval runs firmware methods, including _PSR and _BST.
 KRNL_MOD_AUTO(1);
 KRNL_MATCH_ACPI("ACPI0003");
 KRNL_MATCH_ACPI("PNP0C0A");

@@ -296,8 +296,9 @@ def test_files(g):
     g.check("usertest mask 0x1b0 write /dev/drivers 'spawn usb parport-drv'", False, f"write: {-4}")
     g.check("usertest write /dev/drivers 'spawn usb ../bin/sh'", False, f"write: {-4}")
     g.check("su ann -c 'usertest write /dev/drivers acpi'", False, f"write: {-4}")
-    g.check("su ann -c 'usertest write /dev/drivers \"spawn usb acpi-battery-drv\"'", False, f"write: {-4}")
-    g.check("usertest write /dev/drivers 'spawn usb acpi-battery-drv'", True, "write: 26")  # uid 0, role caps only
+    g.check("su ann -c 'usertest write /dev/drivers \"spawn usb bt-srv\"'", False, f"write: {-4}")
+    g.check("usertest write /dev/drivers 'spawn usb acpi-battery-drv'", False, f"write: {-4}")
+    g.check("usertest write /dev/drivers 'spawn usb bt-srv'", True, "write: 16")  # uid 0, role caps only
     # Privileged drivers (privilege caps or a bound device) come from the boot modules; only a writer with kCapSuper
     # (the builtin echo of the root shell) takes a binary of /drv instead, and devmgr logs it
     g.check("usertest write /dev/drivers 'spawn 00:00.0 e1000-drv srv'", False,
