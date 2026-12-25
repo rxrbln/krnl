@@ -41,6 +41,7 @@ struct Vtx {
 struct Stats {
     uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0, instanced = 0;
     uint32_t counted = 0; // stippled with kLineCountVarying
+    uint32_t strips = 0, strips_smooth = 0, strip_loops = 0, strip_restarts = 0; // LineVs::strip_count
     uint32_t indexed = 0, restarts = 0;
     uint32_t gs = 0, gs_clipped = 0, gs_dropped = 0, gs_differ = 0;
     uint32_t gs_smooth = 0, gs_smooth_differ = 0, gs_smooth_worst = 0; // line_gs() quads // geometry shader strips through line_gs()
@@ -102,7 +103,8 @@ struct Directed {
     std::vector<std::array<float, 4>> pos;
 };
 
-void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
+// strips: stippled strips and loops with LineVs::strip_count, all inputs from memory
+void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr, bool strips = false) {
     auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
     auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
     std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
@@ -129,10 +131,10 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     st.rs.flags = (rnd(4) == 0 ? abi::kPipeRsFlatFirst : 0u) | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) |
                   (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u);
     const uint32_t pk = rnd(3);
-    const abi::PipePrim prim = dir ? dir->prim : pk == 0 ? abi::PipePrim::kLines : pk == 1 ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop;
+    const abi::PipePrim prim = strips ? (pk == 2 ? abi::PipePrim::kLineLoop : abi::PipePrim::kLineStrip) : dir ? dir->prim : pk == 0 ? abi::PipePrim::kLines : pk == 1 ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop;
     // smooth (lines, strips, loops), stippled (lines), both (lines)
     const uint32_t kind = prim == abi::PipePrim::kLines ? rnd(3) : 0;
-    const bool smooth = dir ? dir->smooth : kind != 1, stipple = dir ? dir->stipple : kind != 0;
+    const bool smooth = strips ? rnd(2) == 0 : dir ? dir->smooth : kind != 1, stipple = strips || (dir ? dir->stipple : kind != 0);
     // the quads' depth is off by up to 2^-7 where their corners snap: segments of a strip that fold back onto each
     // other would decide a depth test by it
     if (smooth && prim != abi::PipePrim::kLines) st.ds.depth_func = abi::PipeCompare::kAlways;
@@ -225,7 +227,7 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     check(gpu::sw::sw_pipe_clear(got.data(), got.size(), st, cl), "clear");
     // a counter start of m pattern units (kLineCountVarying) is the pattern rotated by m in the reference
     const uint16_t pattern = st.rs.line_pattern;
-    const uint32_t m = stipple && rnd(2) ? 1 + rnd(15) : 0;
+    const uint32_t m = stipple && !strips && rnd(2) ? 1 + rnd(15) : 0;
     stats.counted += m != 0;
     st.rs.line_pattern = static_cast<uint16_t>((pattern >> m | pattern << (16 - m)) & 0xffff);
     check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), st, dr), "reference draw");
@@ -240,7 +242,13 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     lo.zclamped = true;
     lo.flat = flat ? 1u << 2 : 0u; // the VS's third output, generic 1
     lo.same = divisor ? 1u << 1 : 0u; // the second input, generic 1
-    if (indexed) {
+    const bool pulled = indexed || strips;
+    lo.strip_count = strips;
+    if (strips) {
+        ++stats.strips, stats.strips_smooth += smooth, stats.strip_loops += prim == abi::PipePrim::kLineLoop;
+        stats.strip_restarts += indexed && st.ib.restart;
+    }
+    if (pulled) {
         lo.pull.index_bytes = static_cast<uint8_t>(nb), lo.pull.index_unit = 0, lo.pull.restart = st.ib.restart;
         lo.pull.attribs = divisor ? 1u : 3u, lo.pull.unit[0] = lo.pull.unit[1] = 1;
         lo.pull.fmt[0] = lo.pull.fmt[1] = F::kR32G32B32A32Float;
@@ -249,7 +257,7 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     }
     S::Module xvs, xfs;
     uint16_t fb = 0;
-    if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb, m != 0)) {
+    if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb, m != 0 || strips)) {
         check(false, "line modules");
         return;
     }
@@ -263,8 +271,8 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     uint32_t* vp = vpv.data();
     uint32_t fp[20];
     U::line_vs_params(st.vp, st.rs.line_width, vp);
-    if (indexed) {
-        vp[8] = 0, vp[9] = static_cast<uint32_t>(dr.base_vertex), vp[10] = st.ib.restart_index;
+    if (pulled) {
+        vp[8] = 0, vp[9] = static_cast<uint32_t>(dr.base_vertex), vp[10] = st.ib.restart_index, vp[11] = dr.first;
         for (uint32_t j = 0; j < (divisor ? 1u : 2u); ++j) vp[12 + 4 * j] = 16 * j, vp[13 + 4 * j] = stride, vp[14 + 4 * j] = nv - 1;
     }
     U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fp);
@@ -298,7 +306,7 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     xs.nattrib = 7;
     if (divisor) xs.attrib[1] = {1, 5, F::kR32G32B32A32Float, 0}, xs.attrib[3] = xs.attrib[6], --xs.nattrib;
     // pulled: the corner, the positions, the instance's colour
-    if (indexed) {
+    if (pulled) {
         xs.attrib[0] = xs.attrib[4], xs.attrib[2] = xs.attrib[5], xs.attrib[3] = xs.attrib[6], xs.nattrib = 4;
         if (!divisor) xs.attrib[1] = xs.attrib[2], xs.attrib[2] = xs.attrib[3], xs.nattrib = 3;
     }
@@ -789,10 +797,14 @@ int main(int argc, char** argv) {
     directed(rng, st);
     for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st);
     for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st, true);
+    Stats ss; // the strip counts apart
+    for (uint32_t i = 0; i < n / 2; ++i) scene(rng, ss, nullptr, true);
     std::printf("scenes %u (smooth %u, stippled %u, both %u, counted %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u "
                 "pixels apart, at most %u\n",
                 st.scenes, st.smooth, st.stipple, st.both, st.counted, st.clipped, st.instanced, st.indexed, st.restarts, st.differ,
                 st.pixels, st.worst);
+    std::printf("stippled strips %u (smooth %u, loops %u, restarted %u, beyond the view %u, instanced %u): %u pixels apart, at most %u\n",
+                ss.strips, ss.strips_smooth, ss.strip_loops, ss.strip_restarts, ss.clipped, ss.instanced, ss.differ, ss.worst);
     std::printf("geometry shader strips %u, smooth %u (beyond the view %u, vertices dropped %u): %u pixels apart, smooth %u, at most %u\n",
                 st.gs, st.gs_smooth, st.gs_clipped, st.gs_dropped, st.gs_differ, st.gs_smooth_differ, st.gs_smooth_worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);

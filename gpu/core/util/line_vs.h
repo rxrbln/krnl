@@ -50,11 +50,16 @@ struct LineVs {
     uint16_t binding = 0;             // constant buffer of line_vs_params()
     uint64_t same = 0;                // inputs (bit per input of the user's module) the end reads at the start's location
     LinePull pull;
+    // Stippled strips and loops: kLineCountVarying (for line_fs(count)) of the strip's segments before, each earlier
+    // vertex of the strip run through the user's code, O(n^2) runs for a strip of n vertices. Needs the pull of every
+    // generic input that is not in same; the strip begins at the draw's first position (vec4 2 .w) or after a restart
+    bool strip_count = false;
 };
 
 // Formats of LinePull::fmt: vertex formats of 8, 16 and 32-bit components, no packed formats
 bool line_pull_format(abi::PipeFmt f);
-// Constant vec4s of line_vs(o): with a pull, vec4 2 = (index byte offset, base vertex, restart index, 0) as integers,
+// Constant vec4s of line_vs(o): with a pull, vec4 2 = (index byte offset, base vertex, restart index, the draw's first
+// position for strip_count) as integers,
 // vec4 3 + j = (byte offset, stride, last vertex) of the j-th location of attribs: vertices past the last one (restart
 // indices among them) read the last
 uint32_t line_vs_vec4s(const LineVs& o);

@@ -335,6 +335,30 @@ uint32_t quad_corner(S::Module& m, const Clip& cl, uint32_t e, uint32_t k, S::Sr
     return p;
 }
 
+// cnt.c += the stipple counter's steps over the clipped segment w (start .xy, end .zw): with quad its length (the
+// software pipe's smooth lines), else its major axis pixels (geom_rules line_span); a and p are scratch
+void seg_count(S::Module& m, uint32_t w, bool quad, uint32_t a, uint32_t p, uint32_t cnt, uint8_t c) {
+    const S::Src cs = rs(cnt, c);
+    const S::Dst cd = S::rdst(cnt, static_cast<uint8_t>(1u << c));
+    m.emit(Op::kAdd, S::rdst(a, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
+    if (quad) {
+        m.emit(Op::kDp2, S::rdst(a, 0x1), S::rsrc(a), S::rsrc(a));
+        m.emit(Op::kSqrt, S::rdst(a, 0x2), rs(a, 0));
+        m.emit(Op::kAdd, cd, cs, rs(a, 1));
+        return;
+    }
+    m.emit(Op::kSlt, S::rdst(a, 0x4), S::abs(rs(a, 0)), S::abs(rs(a, 1)));
+    m.emit(Op::kSel, S::rdst(p, 0x3), rs(a, 2), S::rsrc(w, S::swz(1, 3, 1, 3)), S::rsrc(w, S::swz(0, 2, 0, 2)));
+    m.emit(Op::kSlt, S::rdst(a, 0x1), rs(p, 0), rs(p, 1));
+    m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::msrc(m.imm_f(-0.5f, -0.5f, -0.5f, -0.5f)));
+    m.emit(Op::kCeil, S::rdst(p, 0xc), S::rsrc(p, S::swz(0, 1, 0, 1)));
+    m.emit(Op::kFloor, S::rdst(p, 0x3), S::rsrc(p));
+    m.emit(Op::kAdd, S::rdst(a, 0x2), rs(p, 3), S::neg(rs(p, 2)));
+    m.emit(Op::kAdd, S::rdst(a, 0x4), rs(p, 0), S::neg(rs(p, 1)));
+    m.emit(Op::kSel, S::rdst(a, 0x2), rs(a, 0), rs(a, 1), rs(a, 2));
+    m.emit(Op::kAdd, cd, cs, rs(a, 1));
+}
+
 // dst = the value of a / b at the quad corner of q (quad_corner), perspective-correct unless noperspective
 void quad_value(S::Module& m, const Clip& cl, uint32_t q, S::Dst dst, S::Src a, S::Src b, bool noperspective) {
     const uint8_t mask = dst.mask;
@@ -342,6 +366,84 @@ void quad_value(S::Module& m, const Clip& cl, uint32_t q, S::Dst dst, S::Src a, 
     lerp_at(m, cl.x, cl.t, cl.c, a, b, 1, cl.hi, mask);
     m.emit(Op::kAdd, S::rdst(cl.x, mask), S::rsrc(cl.c), S::neg(S::rsrc(cl.r)));
     m.emit(Op::kMad, dst, S::rsrc(cl.x), rs(q, noperspective ? 0 : 2), S::rsrc(cl.r));
+}
+
+
+// kLineCountVarying of a segment: back from its start to the strip's first vertex (the draw's first position or the
+// vertex after a restart index), each earlier vertex run through the user's code at temps T3, the counter steps of
+// its segments summed (seg_count); O(n^2) runs for a strip of n vertices
+bool strip_count(const S::Module& vs, const LineVs& o, S::Module& m, uint32_t T3, uint32_t ps, const gpu::Vec<S::Src>& amap, S::Src pa,
+                 S::Src c0) {
+    const LinePull& pl = o.pull;
+    const S::Src c2 = S::csrc(o.binding, kLineVsVec4s);
+    const uint32_t out = m.output(S::Sem::kGeneric, kLineCountVarying, 0x1);
+    const uint32_t sc = m.temp(), nx = m.temp(), vk = m.temp(), a = m.temp(), p = m.temp();
+    Clip cl = clip_temps(m);
+    gpu::Vec<S::Src> map;
+    gpu::Vec<uint32_t> outs;
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < vs.outputs.size(); ++i) {
+        if (vs.outputs[i].sem == S::Sem::kPosition) pos = i;
+        if (!outs.push(m.temp())) return false;
+    }
+    // the pulled attributes of each location into a temp of its own
+    uint32_t at[pipe::kMaxAttribs];
+    for (uint32_t l = 0; l < pipe::kMaxAttribs; ++l) at[l] = pl.attribs >> l & 1 ? m.temp() : S::kNoRel;
+    for (uint32_t i = 0; i < vs.inputs.size(); ++i) {
+        const S::Io& io = vs.inputs[i];
+        S::Src s = amap[i];
+        if (io.sem == S::Sem::kVertexId) s = rs(vk, 0);
+        else if (io.sem == S::Sem::kGeneric && io.index < pipe::kMaxAttribs && at[io.index] != S::kNoRel) s = S::rsrc(at[io.index]);
+        if (!map.push(s)) return false;
+    }
+    const uint32_t k = m.imm_f(0.0f, 0.5f, 0.0f, 0.0f);
+    m.emit(Op::kMov, S::rdst(sc, 0x1), S::msrc(k, S::swz_rep(0)));
+    m.emit(Op::kMov, S::rdst(sc, 0x2), rs(ps, 0));
+    m.emit(Op::kMov, S::rdst(nx), pa);
+    m.emit(Op::kLoop);
+    m.emit(Op::kIAdd, S::rdst(sc, 0x2), rs(sc, 1), S::msrc(m.imm_u(~0u, ~0u, ~0u, ~0u), S::swz_rep(0)));
+    m.emit(Op::kILt, S::rdst(a, 0x1), rs(sc, 1), S::swizzled(c2, S::swz_rep(3)));
+    m.emit(Op::kIf, {}, rs(a, 0));
+    m.emit(Op::kBreak);
+    m.emit(Op::kEndIf);
+    if (pl.index_bytes) {
+        const uint32_t ki = m.imm_u(pl.index_bytes == 4 ? 2 : pl.index_bytes - 1, ~3u, 3, pl.index_bytes == 1 ? 0xff : 0xffff);
+        m.emit(Op::kShl, S::rdst(a, 0x1), rs(sc, 1), S::msrc(ki, S::swz_rep(0)));
+        m.emit(Op::kIAdd, S::rdst(a, 0x1), rs(a, 0), S::swizzled(c2, S::swz_rep(0)));
+        if (pl.index_bytes != 4) {
+            m.emit(Op::kAnd, S::rdst(a, 0x2), rs(a, 0), S::msrc(ki, S::swz_rep(2)));
+            m.emit(Op::kShl, S::rdst(a, 0x2), rs(a, 1), S::msrc(m.imm_u(3, 3, 3, 3), S::swz_rep(0)));
+            m.emit(Op::kAnd, S::rdst(a, 0x1), rs(a, 0), S::msrc(ki, S::swz_rep(1)));
+        }
+        m.emit(Op::kLdG, S::rdst(vk, 0x1), rs(a, 0)).unit = pl.index_unit;
+        if (pl.index_bytes != 4) {
+            m.emit(Op::kUShr, S::rdst(vk, 0x1), rs(vk, 0), rs(a, 1));
+            m.emit(Op::kAnd, S::rdst(vk, 0x1), rs(vk, 0), S::msrc(ki, S::swz_rep(3)));
+        }
+        if (pl.restart) {
+            m.emit(Op::kIEq, S::rdst(a, 0x1), rs(vk, 0), S::swizzled(c2, S::swz_rep(2)));
+            m.emit(Op::kIf, {}, rs(a, 0));
+            m.emit(Op::kBreak);
+            m.emit(Op::kEndIf);
+        }
+        m.emit(Op::kIAdd, S::rdst(vk, 0x1), rs(vk, 0), S::swizzled(c2, S::swz_rep(1)));
+    } else {
+        m.emit(Op::kMov, S::rdst(vk, 0x1), rs(sc, 1));
+    }
+    uint32_t j = 0;
+    for (uint32_t l = 0; l < pipe::kMaxAttribs; ++l)
+        if (at[l] != S::kNoRel && !pull_attr(m, pl.fmt[l], pl.unit[l], rs(vk, 0), S::csrc(o.binding, kLineVsVec4s + 1 + j++), at[l]))
+            return false;
+    if (!inline_run(vs, m, T3, map, outs)) return false;
+    clip_segment(m, cl, S::rsrc(outs[pos]), S::rsrc(nx), c0, o.zclip, o.halfz, o.subpixel_bits);
+    m.emit(Op::kSlt, S::rdst(a, 0x1), rs(cl.rj, 0), S::msrc(k, S::swz_rep(1)));
+    m.emit(Op::kIf, {}, rs(a, 0));
+    seg_count(m, cl.w, o.quad, a, p, sc, 0);
+    m.emit(Op::kEndIf);
+    m.emit(Op::kMov, S::rdst(nx), S::rsrc(outs[pos]));
+    m.emit(Op::kEndLoop);
+    m.emit(Op::kMov, S::odst(out, 0x1), rs(sc, 0));
+    return !m.failed();
 }
 
 } // namespace
@@ -386,11 +488,24 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
         if (s == S::Sem::kGeneric && vs.outputs[i].index == kLineSegVarying) return false;
         if (s == S::Sem::kPosition) pos = i;
     }
-    if (pos == S::kNoRel || vs.outputs.size() + 1 > S::kMaxIo || vs.inputs.size() * 2 + 1 > S::kMaxIo) return false;
+    if (pos == S::kNoRel || vs.outputs.size() + (o.strip_count ? 2 : 1) > S::kMaxIo || vs.inputs.size() * 2 + 1 > S::kMaxIo) return false;
+    // the strip's earlier vertices: every generic input from memory, or the same at both ends
+    if (o.strip_count) {
+        if (!pull) return false;
+        for (uint32_t i = 0; i < vs.inputs.size(); ++i) {
+            const S::Io& io = vs.inputs[i];
+            if (io.sem == S::Sem::kGeneric && !(io.index < pipe::kMaxAttribs && (pl.attribs >> io.index & 1)) && !(i < 64 && (o.same >> i & 1)))
+                return false;
+        }
+    }
     // the end's run has temps and arrays of its own
     const uint32_t T = vs.temps;
     m.temp(T);
     for (const S::TempArray& a : vs.arrays) m.array(a.first + T, a.len);
+    // and the runs over the strip's earlier vertices
+    const uint32_t T3 = o.strip_count ? m.temp(T) : 0;
+    if (o.strip_count)
+        for (const S::TempArray& a : vs.arrays) m.array(a.first + T3, a.len);
     // the inputs anew: generic ones at the start's and the end's location, the ids
     gpu::Vec<S::Src> amap, bmap;
     gpu::Vec<uint32_t> oa, ob;
@@ -419,9 +534,11 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
     // the ids as integers; indexed: t = the indices' vertices, rr.x = 1.0 where an end is at the restart index
     const uint32_t rr = pl.restart && pl.index_bytes ? m.temp() : S::kNoRel;
     if (pull) m.cbuf(o.binding, line_vs_vec4s(o));
+    const uint32_t ps = o.strip_count ? m.temp() : S::kNoRel; // .x the start's position in the draw
     if (vid[0] != S::kNoRel) {
         const uint32_t t = m.temp();
         for (uint32_t e = 0; e < 2; ++e) m.emit(Op::kF2I, S::rdst(t, static_cast<uint8_t>(1u << e)), S::isrc(vid[e], S::swz_rep(0)));
+        if (ps != S::kNoRel) m.emit(Op::kMov, S::rdst(ps, 0x1), rs(t, 0));
         if (pl.index_bytes) {
             const S::Src c2 = S::csrc(o.binding, kLineVsVec4s);
             const uint32_t a = m.temp(), sh = m.temp(), d = m.temp();
@@ -488,6 +605,7 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
     clip_segment(m, cl, pa, pb, c0, o.zclip, o.halfz, o.subpixel_bits);
     const uint32_t x = cl.x, rj = cl.rj, w = cl.w;
     m.emit(Op::kMov, S::odst(seg), S::rsrc(w));
+    if (o.strip_count && !strip_count(vs, o, m, T3, ps, amap, pa, c0)) return false;
 
     // corner: e.x end, e.y side (quads: c = end + 2 side), as booleans
     const uint32_t e = m.temp();
@@ -560,7 +678,6 @@ bool line_gs(const S::Module& in, const LineGs& o, S::Module& m) {
     Clip cl = clip_temps(m);
     const uint32_t k01 = m.imm_f(0.0f, 1.0f, 0.5f, -0.5f), kn = m.imm_f(static_cast<float>(nv), 0.0f, 0.0f, 0.0f);
     const S::Src zero = S::msrc(k01, S::swz_rep(0)), one = S::msrc(k01, S::swz_rep(1)), half = S::msrc(k01, S::swz_rep(2));
-    const S::Src mhalf = S::msrc(k01, S::swz_rep(3));
     m.emit(Op::kMov, S::rdst(v, 0x7), zero);
     auto outs = [&](uint32_t from) {
         for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMov, S::odst(i, gs->outputs[i].mask), S::rsrc(from + i));
@@ -619,11 +736,7 @@ bool line_gs(const S::Module& in, const LineGs& o, S::Module& m) {
                 m.emit(Op::kAdd, S::rdst(cc, 0x1), rs(cc, 0), one);
                 m.emit(Op::kEndLoop);
                 m.emit(Op::kEndPrim);
-                // the counter goes on by the segment's length
-                m.emit(Op::kAdd, S::rdst(a, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
-                m.emit(Op::kDp2, S::rdst(a, 0x1), S::rsrc(a), S::rsrc(a));
-                m.emit(Op::kSqrt, S::rdst(a, 0x2), rs(a, 0));
-                m.emit(Op::kAdd, S::rdst(v, 0x2), rs(v, 1), rs(a, 1));
+                seg_count(m, w, true, a, p, v, 1);
                 m.emit(Op::kEndIf);
                 m.emit(Op::kEndIf);
                 for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMov, S::rdst(prev + i), S::rsrc(cur + i));
@@ -634,18 +747,7 @@ bool line_gs(const S::Module& in, const LineGs& o, S::Module& m) {
             outs(prev);
             outs(cur);
             m.emit(Op::kEndPrim);
-            // the counter goes on by the segment's major axis pixels (geom_rules line_span)
-            m.emit(Op::kAdd, S::rdst(a, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
-            m.emit(Op::kSlt, S::rdst(a, 0x4), S::abs(rs(a, 0)), S::abs(rs(a, 1)));
-            m.emit(Op::kSel, S::rdst(p, 0x3), rs(a, 2), S::rsrc(w, S::swz(1, 3, 1, 3)), S::rsrc(w, S::swz(0, 2, 0, 2)));
-            m.emit(Op::kSlt, S::rdst(a, 0x1), rs(p, 0), rs(p, 1));
-            m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), mhalf);
-            m.emit(Op::kCeil, S::rdst(p, 0xc), S::rsrc(p, S::swz(0, 1, 0, 1)));
-            m.emit(Op::kFloor, S::rdst(p, 0x3), S::rsrc(p));
-            m.emit(Op::kAdd, S::rdst(a, 0x2), rs(p, 3), S::neg(rs(p, 2)));
-            m.emit(Op::kAdd, S::rdst(a, 0x4), rs(p, 0), S::neg(rs(p, 1)));
-            m.emit(Op::kSel, S::rdst(a, 0x2), rs(a, 0), rs(a, 1), rs(a, 2));
-            m.emit(Op::kAdd, S::rdst(v, 0x2), rs(v, 1), rs(a, 1));
+            seg_count(m, w, false, a, p, v, 1);
             m.emit(Op::kEndIf);
             m.emit(Op::kEndIf);
             for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMov, S::rdst(prev + i), S::rsrc(cur + i));
