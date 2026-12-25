@@ -87,6 +87,11 @@ test_arch() {
     fi
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
+    if grep -q '\[kern\] BUG:' <<<"${out}"; then
+        echo "FAIL (${arch}): kernel bug: $(grep -m1 '\[kern\] BUG:' <<<"${out}")"
+        echo "${out}"
+        exit 1
+    fi
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
     local missing=""
     # The fault and the watchdog must refer to the server started by restarttest.
@@ -239,9 +244,12 @@ test_arch() {
           "${arch}" == mips* && "${arch}" != "mips64" ]]; then
         # Both CPUs now run the same scheduler. Check the boot-time IPI
         # test and actual user-mode activity on CPU 1 via /proc/perf.
+        local probe_pattern='cpu1 t='
+        [[ $arch == x86_64 ]] && probe_pattern="\\[sh\\] cpu_probe OK \\(cpus=${cpus}\\)"
         for pattern in \
             "$smp_pattern" \
-            'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]'
+            'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]' \
+            "$probe_pattern"
         do
             if ! grep -Eq "${pattern}" <<<"${sh_out}" && ! grep -Eq "${pattern}" <<<"${out}"; then
                 echo "FAIL (${arch}): missing SMP evidence: ${pattern}"

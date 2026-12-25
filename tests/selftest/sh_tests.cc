@@ -1800,6 +1800,38 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                         }
                         vdev_ok = (n_ok && z_ok && u_ok && c_ok);
                     }
+#if defined(__x86_64__) || defined(__i386__)
+                    { // a read of /dev/cpu/cpuN/info moves the caller to CPU N and runs again there: apic_id is N's
+                        uint32_t cpus = 0, wrong = 0;
+                        for (;; ++cpus) {
+                            char path[32] = "/dev/cpu/cpu";
+                            path[usr::append_uint(path, usr::cstr_len(path), cpus)] = '\0';
+                            const size_t plen = usr::cstr_len(path);
+                            for (size_t k = 0; k < sizeof("/info"); ++k) path[plen + k] = "/info"[k];
+                            const int32_t pfd = usr::p9_open(ring, path, abi::kOpenRead);
+                            if (pfd < 0) break;
+                            static char info[4096];
+                            size_t got = 0;
+                            for (int32_t r; got + 1 < sizeof(info) && (r = usr::p9_read(ring, pfd, info + got, sizeof(info) - 1 - got)) > 0;)
+                                got += static_cast<size_t>(r);
+                            usr::close(ring, pfd);
+                            info[got] = '\0';
+                            char want[24] = "apic_id: ";
+                            const size_t wl = usr::append_uint(want, usr::cstr_len(want), cpus);
+                            want[wl] = '\n', want[wl + 1] = '\0';
+                            bool found = false;
+                            for (size_t k = 0; !found && info[k] != '\0'; ++k) found = starts_with(info + k, want);
+                            wrong += !found;
+                        }
+                        char line[64] = "[sh] cpu_probe ";
+                        size_t n = usr::cstr_len(line);
+                        const char* verdict = wrong == 0 && cpus > 0 ? "OK (cpus=" : "FAIL (cpus=";
+                        while (*verdict) line[n++] = *verdict++;
+                        n = usr::append_uint(line, n, cpus);
+                        line[n++] = ')', line[n++] = '\n', line[n] = '\0';
+                        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+                    }
+#endif
                     diag_ok = (dmr == 0 && tpr == 0 && frr == 0 && acpi_ok && vdev_ok &&
                                dm[0] != '\0' && tp[0] != '\0' && fr[0] != '\0');
                 }

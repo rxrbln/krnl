@@ -67,6 +67,8 @@ class RivrConsole:
             self.pending.extend(data)
         body = bytes(self.pending[:end])
         del self.pending[:end + len(marker)]
+        if b"[kern] BUG:" in body: # the kernel found a broken invariant: every test that reads the console fails
+            raise RuntimeError(f"kernel bug: {body[-1200:]!r}")
         return body.replace(b"\r", b"")
 
     def command(self, line, timeout=15):
