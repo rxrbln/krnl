@@ -89,6 +89,7 @@ static_assert(kPacketPoolBytes <= abi::kDmaAllocMaxPages * 4096u);
 
 struct Atl1c {
     NicDev base;
+    LinkMode negotiated{};
     uintptr_t mmio = 0;
     abi::IoRing* ring = nullptr;
     Rings* dma = nullptr;
@@ -295,6 +296,7 @@ void program_rings(const Atl1c& d, uint32_t pa, uint32_t rx_pa, uint32_t tx_pa, 
 bool link_up(NicDev* self) {
     auto& d = *reinterpret_cast<Atl1c*>(self);
     if (d.faulted) return false;
+    d.negotiated = {};
     uint32_t mode = 0;
     // PHY link is latched low, so read twice to sample the current link.
     if (mdio(d, kPhyStatus, kMdioRead) >= 0) {
@@ -304,6 +306,7 @@ bool link_up(NicDev* self) {
             const uint32_t speed = resolved & kPhySpeedMask;
             if (speed < kPhySpeed1000 || (speed == kPhySpeed1000 && d.gigabit)) {
                 mode = kMacEnable | (speed == kPhySpeed1000 ? kMac1000 : kMac10Or100);
+                d.negotiated = {speed == kPhySpeed1000 ? 1000u : speed ? 100u : 10u, (resolved & kPhyFullDuplex) != 0};
                 if (resolved & kPhyFullDuplex) mode |= kMacFullDuplex;
             }
         }
@@ -464,6 +467,7 @@ NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_repost = rx_repost;
     d.base.ack_irq = ack_irq;
     d.base.link_up = link_up;
+    d.base.link_mode = [](NicDev* self) { return reinterpret_cast<Atl1c*>(self)->negotiated; };
     d.base.set_promisc = set_promisc;
     d.base.stop = stop;
     d.base.rx_ring_size = kRingSize;

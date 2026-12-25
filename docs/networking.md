@@ -7,6 +7,8 @@ that grow with their use.
 | File | Contents |
 |------|----------|
 | `iface.cc` | interfaces, link state, addresses, neighbour table |
+| `bond.cc` | Ethernet bond membership and active-backup selection |
+| `lacp.cc` | LACP negotiation, aggregator selection and Marker responses |
 | `route.cc` | routing table and source address selection |
 | `ip.cc` | IPv4 and IPv6 input, output, fragments, forwarding, ICMP |
 | `ndp.cc`, `dhcp.cc` | neighbour discovery and SLAAC, DHCPv4 per interface |
@@ -39,6 +41,136 @@ echo 'down' > /net/eth1/ctl                # "up", "dhcp"
 echo 'detach eth1' > /net/ctl              # hands the card back, for example to an isolated driver
 ifconfig eth1 add 10.1.0.1/24              # the same commands through ifconfig
 ```
+
+### Active-backup bonding
+
+Connect two wired ports to the same LAN on ordinary switch ports. Leave switch-side aggregation
+disabled. One port carries traffic at a time. Adding a port stops its independent IP configuration
+and releases its DHCP lease, so use a local console when changing the interface used for remote access.
+
+```
+echo 'bond create bond0 active-backup' > /net/ctl
+echo 'addport eth0' > /net/bond0/ctl
+echo 'addport eth1' > /net/bond0/ctl
+echo 'up' > /net/bond0/ctl
+cat /net/bond0/status
+```
+
+Bonds start down with DHCP enabled. For static addressing use the usual `static` and `add` commands
+on the bond before bringing it up. The first member supplies the basis for a locally administered
+MAC that stays with the bond until destruction. The active port keeps its role until it loses carrier
+or leaves. Carrier is polled every 500 ms. If another port has link, the bond retains its addresses
+and routes and sends gratuitous ARP and IPv6 multicast listener reports through that port. A failure
+beyond the local link that leaves carrier up does not trigger failover.
+
+A physical interface can belong to one bond or bridge at a time. Close any Ethernet
+station ports and detach the interface from its bridge before adding it to a bond.
+Bond interfaces and their members do not expose station ports.
+
+Members must support a 1500-byte MTU, carrier reporting and either a programmable MAC (e1000 or bnx2)
+or promiscuous reception with software destination filtering. Isolated drivers currently expose
+device presence only and cannot join. Physical capture streams show traffic on each port.
+The bond capture shows traffic through the selected port.
+
+```
+echo 'delport eth1' > /net/bond0/ctl
+echo 'bond destroy bond0' > /net/ctl
+```
+
+Removing a port restores its receive filter and previous administrative state. Destruction releases
+all remaining ports. A port that used DHCP requests a lease again when it comes up.
+
+To run the two-port failover test with QEMU on x86_64, use a fresh interactive build.
+
+```
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_cat.elf build/x86_64/user/ext2_ping.elf
+python3 scripts/test-bond.py
+```
+
+### 802.3ad bonding
+
+Configure both switch ports in the same dynamic LAG, then create the bond on the host.
+The ports must report negotiated speed and full duplex. The in-process e1000, bnx2 (BCM5709 copper), tg3 and atl1c drivers
+provide this information. Adding a port releases its standalone DHCP lease.
+
+```
+echo 'bond create bond0 802.3ad' > /net/ctl
+echo 'addport eth0' > /net/bond0/ctl
+echo 'addport eth1' > /net/bond0/ctl
+echo 'lacp active' > /net/bond0/ctl
+echo 'lacprate fast' > /net/bond0/ctl
+echo 'hash layer2+3' > /net/bond0/ctl
+echo 'minlinks 1' > /net/bond0/ctl
+echo 'up' > /net/bond0/ctl
+cat /net/bond0/status
+```
+
+Set activity and timeout while the bond is down. Active and fast are the defaults.
+Passive waits for an active peer. Fast requests one-second partner transmissions and
+expires after three seconds of silence. Slow requests 30-second transmissions and
+expires after 90 seconds. The partner's timeout request controls our transmit interval.
+
+Only ports of equal speed with the same partner system and key can join one aggregator.
+Status shows each partner port, synchronization and the collecting and distributing flags.
+Data reception requires synchronization and a matching partner view of our port. Transmission
+also requires the partner to be collecting. Set `minlinks` while down to require a minimum number
+of distributing ports before the bond reports carrier (default 1). Falling below this threshold
+stops data traffic while negotiation continues. Status lists eligible transmit ports after `tx`
+and per-member data frames and bytes since joining. Physical counters and captures also include
+slow protocol frames.
+
+Choose a transmit policy while the bond is down. The switch chooses the inbound link independently.
+
+| Command | Fields used for selection |
+|---------|---------------------------|
+| `hash layer2` | Source and destination MAC addresses |
+| `hash layer2+3` (default) | MAC addresses and IPv4 or IPv6 addresses |
+| `hash layer3+4` | IP addresses, plus protocol and ports for locally generated TCP and UDP |
+
+Non-IP frames use the MAC pair. For locally generated traffic, `layer3+4` computes the flow
+hash before IP fragmentation and keeps it with every fragment, including packets queued during
+neighbour resolution. The member is chosen at transmission so a failed port can be replaced.
+Forwarded traffic always uses the IP pair under this policy because a router can receive later
+fragments before the transport header. Forwarded flows between the same two addresses share
+one member. IPv6 hop-by-hop, routing and destination options are skipped when locating ports.
+Other extension headers use addresses only.
+
+Rendezvous hashing assigns each flow to one distributing member. Losing a member moves only
+its flows while the remaining members stay eligible. A single TCP connection normally uses
+one link. Use multiple flows to exercise aggregate bandwidth.
+
+Use `delport` and `bond destroy` as for active-backup. Removing a synchronized
+member or bringing down or destroying its bond sends a final LACPDU on each
+affected live port with synchronization, collecting and distributing cleared.
+If the frame is lost, the peer may keep forwarding until its timeout expires.
+
+After the interactive build above,
+build the guest UDP sender and run the scripted peer and host parsing tests.
+
+```
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/ext2_bondsend.elf
+python3 scripts/test-lacp.py
+g++ -std=c++20 -Iinclude -Inet scripts/test-bond-hash.cc -o build/test-bond-hash
+build/test-bond-hash
+```
+
+On a Linux x86_64 host with KVM, TAP, bonding and iproute2, build the extra UDP
+test utility and run the Linux peer test from the repository root.
+
+```
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/ext2_nc.elf
+scripts/test-bond-linux.sh
+```
+
+The test exercises IPv4 UDP with libc `sendto` and `recvfrom`, Rivr datagram sockets and
+the disk version of `nc -u` in both sender and listener modes. It verifies a single TCP
+connection across successive cable pulls and checks IPv6 after a complete outage.
+It reports the median of three samples for each throughput measurement.
+It uses sudo to configure a temporary network namespace and drops
+privileges before starting QEMU. The Linux peer uses `layer2+3` to spread ICMP traffic from
+16 source addresses. Each TAP is limited to 10 Mbit/s toward the guest. The test measures
+confirmed ICMP payload and checks ordered UDP delivery in the unrestricted reverse direction,
+first with one port and then with two. It leaves both ports active until the guest exits.
 
 ## 2. Routing
 

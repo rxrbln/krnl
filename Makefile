@@ -2603,6 +2603,11 @@ $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: private USER_CX
 $(USER_DIR)/ext2_tcpdump.elf $(USER_DIR)/ext2_fw.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
 
+$(USER_DIR)/ext2_bondsend.elf: tests/bondsend.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $(USER_DIR)/ext2_bondsend.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_bondsend.o $(LIBC_LIB)
+
 $(USER_DIR)/ext2_capturetest.elf: tests/capturetest.cc user/common/ring_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_capturetest.o

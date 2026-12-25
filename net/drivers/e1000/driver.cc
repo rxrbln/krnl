@@ -688,6 +688,22 @@ void e1000_ack_irq(NicDev* self) {
     (void)e_r32(d->mmio, 0x00C0); // ICR read-to-clear
 }
 
+LinkMode e1000_link_mode(NicDev* self) {
+    const uint32_t status = e_r32(reinterpret_cast<E1000Dev*>(self)->mmio, kStatus);
+    if (status == ~0u || !(status & kLinkUp)) return {};
+    const uint32_t speed = (status >> 6) & 3u;
+    return {speed == 0 ? 10u : speed == 1 ? 100u : 1000u, (status & 1u) != 0};
+}
+
+int32_t e1000_set_mac(NicDev* self, const uint8_t mac[6]) {
+    const auto mmio = reinterpret_cast<E1000Dev*>(self)->mmio;
+    const uint32_t lo = abi::rd_le32(mac), hi = abi::rd_le16(mac + 4) | kAddressValid;
+    e_w32(mmio, kRah, 0);
+    e_w32(mmio, kRal, lo);
+    e_w32(mmio, kRah, hi);
+    return e_r32(mmio, kRal) == lo && e_r32(mmio, kRah) == hi ? abi::kErrOk : abi::kErrIo;
+}
+
 int32_t e1000_set_promisc(NicDev* self, abi::IoRing&, bool on) {
     const auto mmio = reinterpret_cast<E1000Dev*>(self)->mmio;
     const uint32_t ctrl = e_r32(mmio, kRxCtrl);
@@ -935,6 +951,8 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_repost = e1000_rx_repost;
     d.base.ack_irq = e1000_ack_irq;
     d.base.link_up = e1000_link_up;
+    d.base.link_mode = e1000_link_mode;
+    d.base.set_mac = e1000_set_mac;
     d.base.set_promisc = e1000_set_promisc;
     if (integrated) d.base.stop = e1000_pch_stop;
     if (d.i82577) {

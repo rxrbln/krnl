@@ -10,6 +10,7 @@
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "drivers/nic.h"
+#include "bond_hash.h"
 
 namespace net {
 
@@ -134,12 +135,43 @@ struct Station {
 };
 struct WgTunnel;
 
+struct Iface;
+// The 14 identity bytes of an LACP information TLV, in network order, then state.
+struct LacpInfo {
+    uint8_t id[14]{};
+    uint8_t state = 0;
+};
+
+enum class LacpRx : uint8_t { kDisabled, kExpired, kDefaulted, kCurrent };
+
+struct LacpPort {
+    LacpInfo actor, partner;
+    LacpRx rx = LacpRx::kDisabled;
+    uint32_t expires = 0, periodic = 0, tx_after = 0, attach_at = 0;
+    bool matched = false, attached = false, pending = false;
+};
+
+struct Bond : NicDev {
+    bool lacp = false, passive = false, fast = true;
+    BondHash hash = BondHash::kLayer23;
+    uint32_t min_links = 1, distributing = 0;
+    Vec<Iface*> ports;
+    Iface* selected = nullptr;
+    bool initialized = false;
+};
+
 struct Iface {
     char name[16]{};
     IfKind kind = IfKind::kWired;
     uint32_t unit = 0;
     NicDev* nic = nullptr;       // null for the loopback and tunnels
     WgTunnel* tunnel = nullptr;
+    Bond* bond = nullptr; // virtual NIC, owned by this interface
+    LacpPort lacp;
+    uint64_t bond_tx_frames = 0, bond_tx_bytes = 0; // data since joining, excluding slow protocols
+    bool was_up = false;
+    uint32_t saved_mtu4 = 0, saved_mtu6 = 0;
+    bool restore_mac = false;
     uint8_t mac[6]{};
     uint32_t mtu = 1500;  // of the hardware
     uint32_t mtu4 = 1500; // as configured by DHCP or a command
@@ -172,6 +204,9 @@ struct Iface {
     uint32_t active = 0;  // last frame received
     uint64_t rx_frames = 0, rx_bytes = 0, tx_frames = 0, tx_bytes = 0, dropped = 0;
     uint32_t rx6 = 0, tx6 = 0, ndp = 0;
+    bool allows_ports() const {
+        return (kind == IfKind::kWired || kind == IfKind::kBridge) && !vlans && !master && !bond_master && !bond;
+    }
     bool online() const { return up && link; }
     bool watched() const { return captures || ports || master; } // whole frames with checksums are needed
     bool ether() const { return nic || parent || kind == IfKind::kBridge; } // has Ethernet frames and neighbors
@@ -183,7 +218,7 @@ struct Iface {
 
 int32_t iface_promisc(Iface* ifc, bool on); // counts its users
 void iface_input(Iface* ifc, const uint8_t* frame, size_t len);
-void iface_output(Iface* ifc, uint8_t* frame, size_t len); // to its hardware as it is, at least kMinFrame
+void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow = {}); // to its hardware as it is, at least kMinFrame
 void link_changed(Iface* ifc);
 int32_t vlan_command(Words& w);
 void vlan_link(Iface* parent);
@@ -212,6 +247,19 @@ uint32_t port_events(const Port* p);
 int32_t port_read(Port* p, uint8_t* dst, size_t n);
 int32_t port_write(Port* p, const uint8_t* src, size_t n);
 
+int32_t bond_create(const char* name, size_t n, bool lacp);
+void lacp_update(Iface* master);
+void lacp_withdraw(Iface* port);
+Iface* lacp_tx_port(const Bond* b, const uint8_t* frame, size_t len, BondFlow flow);
+void bond_tx(const Bond* b, const uint8_t* frame, size_t len, BondFlow flow);
+void lacp_input(Iface* port, const uint8_t* frame, size_t len);
+void lacp_status(const Iface* master, Text& t);
+bool lacp_collecting(const Iface* port);
+void port_tx(Iface* port, const uint8_t* frame, size_t len);
+int32_t bond_port(Iface* master, Iface* port, bool add);
+void bond_select(Iface* master);
+void bond_changed(Iface* master, bool carrier);
+
 // --- Per-open capture streams (capture.cc) ---
 
 int32_t capture_open(Iface* ifc, Capture** out);
@@ -225,9 +273,10 @@ int32_t capture_read(Capture* c, uint8_t* dst, size_t n);
 struct Packet { // a packet kept for later
     Packet* next;
     size_t len;
+    BondFlow flow;
     alignas(8) uint8_t frame[];
 };
-Packet* keep_packet(const uint8_t* pkt, size_t len); // a copy of an IP packet, at frame + kEthHdr
+Packet* keep_packet(const uint8_t* pkt, size_t len, BondFlow flow = {}); // a copy of an IP packet, at frame + kEthHdr
 
 extern Vec<Iface*> g_ifaces; // [0] is the loopback interface
 constexpr size_t kEthHdr = 14;
@@ -253,7 +302,7 @@ void note_wakeup(bool expired, uint32_t timeout); // after a wait without a mess
 
 // `pkt` is an IP packet with kEthHdr writable bytes before it and room for a minimum frame.
 bool link_broadcast(const Iface* ifc, const Ip& ip); // all hosts, or all of a subnet of the link
-bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len);
+bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len, BondFlow flow = {});
 // Zero-copy scatter-gather TX; `pkt_hdr` has kEthHdr writable bytes before it and >= kMinFrame total buffer room.
 bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_len,
                      const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,

@@ -52,8 +52,16 @@ void header6(uint8_t* p, const Ip& src, const Ip& dst, uint8_t proto, size_t pay
     __builtin_memcpy(p + 24, dst.b, 16);
 }
 
+// Both transmit buffers reserve a writable Ethernet header before the IP packet.
+BondFlow datagram_flow(const Iface* ifc, uint8_t* pkt, size_t len, bool forwarded) {
+    const Iface* lower = ifc->parent ? ifc->parent : ifc;
+    if (!lower->bond || lower->bond->hash != BondHash::kLayer34) return {};
+    wr_be16(pkt - 2, (pkt[0] >> 4) == 4 ? 0x0800 : 0x86dd);
+    return {bond_flow(BondHash::kLayer34, pkt - kEthHdr, len + kEthHdr, forwarded, ifc->vid), true};
+}
+
 // Sends an IPv4 packet in pieces; `pkt` keeps its own offset and flags, as when it was a fragment already.
-bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu) {
+bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu, BondFlow flow) {
     const size_t hl = (pkt[0] & 15u) * 4u;
     const uint16_t field = rd_be16(pkt + 6);
     const size_t step = (mtu - hl) & ~size_t{7};
@@ -67,12 +75,12 @@ bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_
         const uint16_t more = at + n < len ? 0x2000u : field & 0x2000u;
         wr_be16(out + 6, static_cast<uint16_t>(((field & 0x1FFFu) + (at - hl) / 8u) | more));
         seal4(out);
-        ok &= link_output(ifc, next, out, hl + n);
+        ok &= link_output(ifc, next, out, hl + n, flow);
     }
     return ok;
 }
 
-bool fragment6(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu) {
+bool fragment6(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu, BondFlow flow) {
     const size_t step = (mtu - kHdr6 - kFragHdr) & ~size_t{7};
     uint8_t* out = g_frag_tx + kEthHdr;
     const uint32_t ident = ++g_ident6;
@@ -87,7 +95,7 @@ bool fragment6(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_
         wr_be16(out + kHdr6 + 2, static_cast<uint16_t>((at - kHdr6) | (at + n < len ? 1u : 0u)));
         wr_be32(out + kHdr6 + 4, ident);
         copy_bytes(out + kHdr6 + kFragHdr, pkt + at, n);
-        ok &= link_output(ifc, next, out, kHdr6 + kFragHdr + n);
+        ok &= link_output(ifc, next, out, kHdr6 + kFragHdr + n, flow);
     }
     return ok;
 }
@@ -253,8 +261,9 @@ void relay(const Rx& rx, const Hop& hop) {
         --p[7];
     }
     ++g_stats.forwarded;
-    if (rx.pkt_len > mtu) (void)fragment4(hop.ifc, hop.next, p, rx.pkt_len, mtu);
-    else (void)link_output(hop.ifc, hop.next, p, rx.pkt_len);
+    const BondFlow flow = datagram_flow(hop.ifc, p, rx.pkt_len, true);
+    if (rx.pkt_len > mtu) (void)fragment4(hop.ifc, hop.next, p, rx.pkt_len, mtu, flow);
+    else (void)link_output(hop.ifc, hop.next, p, rx.pkt_len, flow);
 }
 
 Rx rx_of(Iface* ifc, const uint8_t* p, size_t len) {
@@ -371,7 +380,8 @@ bool ip_output_at(const Hop& hop, const Ip& dst, uint8_t proto, uint8_t* l4, siz
     const size_t mtu = hop.ifc->ip_mtu(v4);
     if (total <= mtu) return link_output(hop.ifc, hop.next, p, total);
     if (dont_fragment) return false;
-    return v4 ? fragment4(hop.ifc, hop.next, p, total, mtu) : fragment6(hop.ifc, hop.next, p, total, mtu);
+    const BondFlow flow = datagram_flow(hop.ifc, p, total, false);
+    return v4 ? fragment4(hop.ifc, hop.next, p, total, mtu, flow) : fragment6(hop.ifc, hop.next, p, total, mtu, flow);
 }
 
 bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,

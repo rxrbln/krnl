@@ -103,6 +103,11 @@ struct TxOffload {
     uint16_t csum_offset = 0; // offset of checksum field from csum_start (16 TCP, 6 UDP)
 };
 
+struct LinkMode {
+    uint32_t mbps;
+    bool full_duplex;
+};
+
 struct NicDev {
     const char* name = nullptr;
     NicBus bus = NicBus::kPlatform;
@@ -148,6 +153,10 @@ struct NicDev {
     void (*tx_poll)(NicDev* self) = nullptr;
     // Optional: carrier, or association of a wireless NIC; a NIC that cannot tell counts as connected.
     bool (*link_up)(NicDev* self) = nullptr;
+    // Optional negotiated mode while carrier is up. Zero speed means unknown.
+    LinkMode (*link_mode)(NicDev* self) = nullptr;
+    // Override the receive address. Keep mac[] as the permanent address for restoration.
+    int32_t (*set_mac)(NicDev* self, const uint8_t mac[6]) = nullptr;
     // Optional: change unicast reception while retaining broadcast and multicast.
     int32_t (*set_promisc)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
     // Optional: stops the hardware and gives up what the driver holds besides its DMA memory.
