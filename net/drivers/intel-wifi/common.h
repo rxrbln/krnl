@@ -59,6 +59,7 @@ struct ChipInfo {
     uint8_t     pad      : 4;
 
     bool is_8265() const { return device_id == 0x24FDu; }
+    bool is_ax200() const { return device_id == 0x2723u; }
 };
 
 // Chip lookup & CNVi/RF-ID firmware resolution (implemented in chips.cc)
@@ -264,6 +265,8 @@ enum class FwImgKind : uint8_t {
 
 struct FwPaging {
     FwSection css{}, pages{};
+    // Gen2 self-load uses one address per paging TLV, including the CSS.
+    usr::Vec<FwSection> sections;
     uint32_t flow = 0, event = 0;
 };
 
@@ -283,6 +286,9 @@ struct FwImage {
     bool           has_init = false;
     bool           is_gen2_fw = false;
     bool           uses_wide_cmd = false;
+    uint8_t        phy_context_ver = 0;
+    uint8_t        scd_queue_ver = 0;
+    bool           dynamic_quota = false;
 
     FwSection      rt_secs[kMaxFwSections]{};
     size_t         rt_sec_count = 0;
@@ -292,8 +298,11 @@ struct FwImage {
     FwSection      boot_sec{};  // Legacy boot section (4965/5000)
 
     void reset() {
-        init_paging = rt_paging = {};
+        init_paging = {};
+        rt_paging = {};
         paging_size = 0;
+        phy_context_ver = scd_queue_ver = 0;
+        dynamic_quota = false;
         raw.clear();
         pnvm_raw.clear();
         filename[0] = '\0';
@@ -368,6 +377,7 @@ struct IwlTrans {
     uint64_t        rx_stts_pa = 0;
     uint8_t*        rx_bufs_va = nullptr;
     uint64_t        rx_bufs_pa = 0;
+    uint32_t        rx_count = kRxRingCount;
     uint32_t        rx_read = 0;
     uint32_t        rx_write = 0;
 
@@ -378,6 +388,7 @@ struct IwlTrans {
         uint8_t* bufs_va = nullptr;
         uint64_t bufs_pa = 0;
         uint32_t hw_qid = 0;
+        uint32_t stride = kTxBufSize;
         uint32_t write_ptr = 0;
         uint32_t read_ptr = 0;
         uint16_t seq = 0;
@@ -409,6 +420,7 @@ struct IwlTrans {
     uint32_t        tx_pkts = 0;
     uint32_t        cmd_ok = 0;
     uint32_t        cmd_err = 0;
+    bool            cmd_stalled = false;
 
     // Async notification callback invoked during poll_rx / send_cmd wait
     void (*on_notif)(void* ctx, const RxPacket& pkt) = nullptr;
