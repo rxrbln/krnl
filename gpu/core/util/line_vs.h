@@ -94,9 +94,10 @@ struct LineGs {
 };
 bool line_gs(const gpu::shader::Module& gs, const LineGs& o, gpu::shader::Module& out);
 // For line_gs() without a geometry stage: the geometry module that passes each segment of a vertex stage with
-// outputs vs_out on as a strip of its two ends, with prim_id the primitive id too. False for layer and viewport outputs,
-// which a driver whose vertex stage writes them (kPipeFeat2VertexLayer) would pass on instead.
-bool line_pass_gs(const gpu::Vec<gpu::shader::Io>& vs_out, bool prim_id, gpu::shader::Module& m);
+// outputs vs_out on as a strip of its two ends, with prim_id the primitive id too; adj: of lines with adjacency, whose
+// outer vertices it drops as GL draws them without a geometry stage. False for layer and viewport outputs, which a
+// driver whose vertex stage writes them (kPipeFeat2VertexLayer) would pass on instead.
+bool line_pass_gs(const gpu::Vec<gpu::shader::Io>& vs_out, bool prim_id, gpu::shader::Module& m, bool adj = false);
 
 // vec4 0-3: the 16 stipple pattern bits as 0.0 / 1.0, vec4 4 = (factor, 1 / factor, half width, 0); factor at least 1
 void line_fs_params(uint32_t factor, uint32_t pattern, float width, uint32_t* w);

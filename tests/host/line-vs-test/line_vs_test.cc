@@ -45,7 +45,8 @@ struct Stats {
     uint32_t indexed = 0, restarts = 0;
     uint32_t gs = 0, gs_clipped = 0, gs_dropped = 0, gs_differ = 0;
     uint32_t gs_smooth = 0, gs_smooth_differ = 0, gs_smooth_worst = 0; // line_gs() quads
-    uint32_t pass = 0, pass_smooth = 0, pass_differ = 0, pass_worst = 0; // line_pass_gs() without a geometry shader // geometry shader strips through line_gs()
+    uint32_t pass = 0, pass_smooth = 0, pass_differ = 0, pass_worst = 0; // line_pass_gs() without a geometry shader
+    uint32_t adj = 0, adj_smooth = 0, adj_differ = 0, adj_worst = 0;     // the same of lines with adjacency
 };
 
 // VS: position from attribute 0, colour from attribute 1 scaled by a uniform and a branch; FS: the colour, a flat
@@ -682,7 +683,7 @@ void pulls(std::mt19937& rng) {
 // segments with EndPrim between, vertices past max_vertices, some beyond the view; smooth: the quads of line_gs() and
 // line_fs(quad), stippled or not, a flat output from the provoking vertex; pass: the vertex stage's lines, strips and
 // loops through line_pass_gs() against the software pipe's lines without a geometry shader
-void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false, bool pass = false) {
+void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false, bool pass = false, bool adj = false) {
     auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
     auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
     std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
@@ -691,9 +692,10 @@ void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false, bool pass = 
     st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = kW * 4, st.ncolor = 1;
     st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
     st.rs.subpixel_bits = 4;
-    const abi::PipePrim prim = pass ? (rnd(3) == 0 ? abi::PipePrim::kLines : rnd(2) ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop)
-                                    : abi::PipePrim::kLines;
-    const bool stipple = (!smooth || rnd(2)) && prim == abi::PipePrim::kLines;
+    const abi::PipePrim prim = adj    ? (rnd(2) ? abi::PipePrim::kLinesAdj : abi::PipePrim::kLineStripAdj)
+                               : pass ? (rnd(3) == 0 ? abi::PipePrim::kLines : rnd(2) ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop)
+                                      : abi::PipePrim::kLines;
+    const bool stipple = (!smooth || rnd(2)) && (prim == abi::PipePrim::kLines || prim == abi::PipePrim::kLinesAdj);
     st.rs.flags = (stipple ? abi::kPipeRsLineStipple : 0u) | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) |
                   (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u) | (smooth ? abi::kPipeRsLineSmooth : 0u) |
                   (smooth && rnd(3) == 0 ? abi::kPipeRsFlatFirst : 0u);
@@ -736,7 +738,7 @@ void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false, bool pass = 
         if (rnd(4) == 0) gs.emit(S::Op::kEndPrim);
     }
     gs.emit(S::Op::kRet);
-    const uint32_t nv = 2 * (1 + rnd(4));
+    const uint32_t nv = adj ? 4 * (1 + rnd(2)) : 2 * (1 + rnd(4));
     std::vector<Vtx> v(nv);
     for (Vtx& x : v) {
         const float m = far ? 1.4f : 0.7f;
@@ -750,9 +752,9 @@ void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false, bool pass = 
     st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
     st.vs_ir = &vs, st.gs_ir = pass ? nullptr : &gs, st.fs_ir = &fs;
     S::Module pgs;
-    if (pass && !U::line_pass_gs(vs.outputs, false, pgs)) return check(false, "pass-through module");
+    if (pass && !U::line_pass_gs(vs.outputs, false, pgs, adj)) return check(false, "pass-through module");
     P::Draw dr;
-    dr.prim = prim, dr.count = pass ? 2 + rnd(nv - 1) : nv;
+    dr.prim = prim, dr.count = adj ? (prim == abi::PipePrim::kLinesAdj ? 4 * (1 + rnd(nv / 4)) : 4 + rnd(nv - 3)) : pass ? 2 + rnd(nv - 1) : nv;
     P::Clear cl;
     cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
     check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), st, cl) && gpu::sw::sw_pipe_clear(got.data(), got.size(), st, cl), "gs clear");
@@ -783,7 +785,8 @@ void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false, bool pass = 
         }
         if (!ok) bad += 1, first = first == ~0u ? i : first;
     }
-    if (pass) ++stats.pass, stats.pass_smooth += smooth, stats.pass_differ += bad, stats.pass_worst = std::max(stats.pass_worst, bad);
+    if (adj) ++stats.adj, stats.adj_smooth += smooth, stats.adj_differ += bad, stats.adj_worst = std::max(stats.adj_worst, bad);
+    else if (pass) ++stats.pass, stats.pass_smooth += smooth, stats.pass_differ += bad, stats.pass_worst = std::max(stats.pass_worst, bad);
     else if (smooth) ++stats.gs_smooth, stats.gs_smooth_differ += bad, stats.gs_smooth_worst = std::max(stats.gs_smooth_worst, bad);
     else ++stats.gs, stats.gs_differ += bad;
     check(bad <= (smooth ? 4u : 0u), "line_gs strips match", bad, first);
@@ -810,6 +813,7 @@ int main(int argc, char** argv) {
     Stats ss; // the strip counts apart
     for (uint32_t i = 0; i < n / 2; ++i) scene(rng, ss, nullptr, true);
     for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st, rnd_bit(rng), true);
+    for (uint32_t i = 0; i < n / 4; ++i) gs_scene(rng, st, rnd_bit(rng), true, true);
     std::printf("scenes %u (smooth %u, stippled %u, both %u, counted %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u "
                 "pixels apart, at most %u\n",
                 st.scenes, st.smooth, st.stipple, st.both, st.counted, st.clipped, st.instanced, st.indexed, st.restarts, st.differ,
@@ -817,6 +821,8 @@ int main(int argc, char** argv) {
     std::printf("stippled strips %u (smooth %u, loops %u, restarted %u, beyond the view %u, instanced %u): %u pixels apart, at most %u\n",
                 ss.strips, ss.strips_smooth, ss.strip_loops, ss.strip_restarts, ss.clipped, ss.instanced, ss.differ, ss.worst);
     std::printf("pass-through strips %u (smooth %u): %u pixels apart, at most %u\n", st.pass, st.pass_smooth, st.pass_differ, st.pass_worst);
+    std::printf("pass-through lines with adjacency %u (smooth %u): %u pixels apart, at most %u\n", st.adj, st.adj_smooth, st.adj_differ,
+                st.adj_worst);
     std::printf("geometry shader strips %u, smooth %u (beyond the view %u, vertices dropped %u): %u pixels apart, smooth %u, at most %u\n",
                 st.gs, st.gs_smooth, st.gs_clipped, st.gs_dropped, st.gs_differ, st.gs_smooth_differ, st.gs_smooth_worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
