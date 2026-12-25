@@ -1107,7 +1107,9 @@ struct Ext2Fs {
         return true;
     }
 
-    int32_t read_file(const uint8_t ino_raw[128], uint32_t foff, char* dst, size_t len, uint32_t& next_off) {
+    int32_t read_file(const uint8_t ino_raw[128], uint64_t offset, char* dst, size_t len, uint32_t& next_off) {
+        if (offset > UINT32_MAX) return 0; // sizes have 32 bits here
+        const uint32_t foff = static_cast<uint32_t>(offset);
         const uint32_t fsize = rd_le32(ino_raw + ext2::kInoSize);
         size_t to_read = (foff < fsize) ? (fsize - foff) : 0u;
         if (to_read > len) to_read = len;
@@ -1807,9 +1809,10 @@ struct Ext2Fs {
         return static_cast<int32_t>(copied);
     }
 
-    int32_t write_file(uint32_t ino, uint8_t ino_raw[128], uint32_t foff, const char* src, size_t wlen) {
+    int32_t write_file(uint32_t ino, uint8_t ino_raw[128], uint64_t offset, const char* src, size_t wlen) {
         int32_t reply_status = abi::kErrOk;
-        if (wlen > UINT32_MAX - foff) return abi::kErrTooBig;
+        if (offset > UINT32_MAX || wlen > UINT32_MAX - offset) return abi::kErrTooBig;
+        const uint32_t foff = static_cast<uint32_t>(offset);
         const bool can_bulk = !g_use_mem_disk && run_buf && !read_only;
         const uint32_t max_bulk_blocks = kExt2RunBytes / block_size;
         constexpr size_t kMaxExtents = abi::kRingCapacity - 1u;
@@ -2963,7 +2966,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         wlen = sizeof(msg.data);
                     }
                     const uint32_t old_size = rd_le32(ino_raw + ext2::kInoSize);
-                    const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? old_size : msg.file_offset;
+                    const uint64_t foff = (msg.reserved & abi::kIpcFlagAppend) ? old_size : msg.file_offset;
                     reply_status = fs.write_file(ino, ino_raw, foff, src, wlen);
                     if (reply_status > 0) {
                         if (foff > old_size) fs.mapped_io(ino, old_size, foff - old_size, nullptr, nullptr);
