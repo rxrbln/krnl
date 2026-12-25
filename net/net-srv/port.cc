@@ -167,7 +167,7 @@ int32_t bridge_add(const char* name, size_t n) {
 int32_t bridge_join(Iface* wire, Iface* sw) {
     if (wire->kind != IfKind::kWired || sw->kind != IfKind::kBridge || wire->ports) return abi::kErrInval;
     if (wire->master == sw) return abi::kErrOk;
-    if (wire->master) return abi::kErrBusy;
+    if (wire->master || wire->bond_master || wire->bond) return abi::kErrBusy;
     const int32_t rc = iface_promisc(wire, true);
     if (rc != abi::kErrOk) return rc;
     dhcp_stop(wire);
@@ -208,7 +208,7 @@ void bridge_text(const Iface* ifc, Text& out) {
 
 int32_t port_open(Iface* ifc, Port** out) {
     // An access point takes only the address that associated; a wire of a bridge has its ports there.
-    if ((ifc->kind != IfKind::kWired && ifc->kind != IfKind::kBridge) || ifc->master) return abi::kErrNotImpl;
+    if (!ifc->allows_ports()) return abi::kErrNotImpl;
     Port* p = make<Port>();
     if (!p) return abi::kErrNoMem;
     const int32_t rc = listen_to_all(ifc, true);

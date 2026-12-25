@@ -14,6 +14,25 @@ int main() {
     static abi::IoRing ring{};
     d.mmio = reinterpret_cast<uintptr_t>(mmio);
     d.status = status;
+    d.base.mac[0] = 0xe8;
+    d.base.mac[5] = 0x2a;
+    const uint8_t bond_mac[] = {0xae, 0x16, 0x2d, 0x9b, 0x6f, 0x52};
+    assert(set_mac(&d.base, bond_mac) == abi::kErrOk);
+    assert(d.read(EMAC_MAC_MATCH0) == 0xae16 && d.read(EMAC_MAC_MATCH1) == 0x2d9b6f52);
+    assert(set_mac(&d.base, d.base.mac) == abi::kErrOk);
+    assert(d.read(EMAC_MAC_MATCH0) == 0xe800 && d.read(EMAC_MAC_MATCH1) == 0x2a);
+    auto check = [&](unsigned gig, unsigned partner, unsigned speed, bool full, unsigned port) {
+        const auto mode = d.apply_link(gig, partner);
+        assert(mode.mbps == speed && mode.full_duplex == full);
+        assert((d.read(EMAC_MODE) & EMAC_MODE_PORT) == port);
+        assert(bool(d.read(EMAC_MODE) & EMAC_MODE_HALF_DUPLEX) == !full);
+    };
+    check(0, 0x20, 10, false, EMAC_MODE_PORT_MII_10M);
+    check(0, 0x60, 10, true, EMAC_MODE_PORT_MII_10M);
+    check(0, 0xe0, 100, false, EMAC_MODE_PORT_MII);
+    check(0, 0x1e0, 100, true, EMAC_MODE_PORT_MII);
+    check(0x800, 0x1e0, 1000, true, EMAC_MODE_PORT_GMII);
+    assert(!d.apply_link(0, 0).mbps);
     d.rearm(true);
     assert(mmio[0x84 / 4] == 0x10000);
     status[27] = 0xffff;

@@ -140,6 +140,7 @@ struct Tg3 {
     bool use_msi = false;
     bool gigabit = true;
     bool link = false;
+    LinkMode negotiated{};
     bool failed = false;       // could not be restarted
     uint32_t mac_mode = 0, rx_mode = 0, tx_mode = 0;
     DmaBuf rings{}, tx_bufs{};
@@ -374,6 +375,7 @@ bool tg3_link_up(NicDev* self) {
     const uint32_t speed = up ? d.phy_rd(kPhyAuxStatus) >> 8 & 7u : 0; // 1-2: 10, 3-5: 100, 6-7: 1000 MBit/s
     const bool gigabit = speed >= 6, half = speed == 1 || speed == 3 || speed == 6;
     d.link = speed != 0;
+    d.negotiated = {gigabit ? 1000u : speed >= 3 ? 100u : speed ? 10u : 0u, d.link && !half};
     if (d.link != was) {
         usr::KlogLine log(*d.ipc);
         log.s("tg3: link ").s(up ? "up, " : "down");
@@ -777,6 +779,7 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.ack_irq        = tg3_ack_irq;
     d.base.set_promisc    = tg3_set_promisc;
     d.base.link_up        = tg3_link_up;
+    d.base.link_mode      = [](NicDev* self) { return dev(self).negotiated; };
     d.base.stop           = tg3_stop;
     open_irq(d);
     {

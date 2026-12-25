@@ -22,7 +22,7 @@ struct Device {
     uint32_t chip;
     uint16_t sequence, pulse, acknowledged;
     uint64_t last_poll;
-    bool carrier;
+    LinkMode negotiated;
     Queue tx, rx;
     uint64_t rings, status_pa, context;
     volatile uint16_t* status;
@@ -227,20 +227,28 @@ struct Device {
                mdio(9, gig, true) && mdio(0, restart, true);
     }
 
-    bool update_link() {
+    LinkMode apply_link(uint16_t gig, uint16_t partner) {
+        // start_phy advertises 1000/full and both duplex modes at 100 and 10.
+        LinkMode link{};
+        if (gig & 0x800) link = {1000, true};
+        else if (partner & 0x180) link = {100, (partner & 0x100) != 0};
+        else if (partner & 0x60) link = {10, (partner & 0x40) != 0};
+        else return {};
+        uint32_t mode = read(EMAC_MODE) & ~(EMAC_MODE_PORT | EMAC_MODE_HALF_DUPLEX | EMAC_MODE_MAC_LOOP |
+                                           EMAC_MODE_FORCE_LINK | EMAC_MODE_25G_MODE);
+        mode |= link.mbps == 1000 ? EMAC_MODE_PORT_GMII : link.mbps == 100 ? EMAC_MODE_PORT_MII : EMAC_MODE_PORT_MII_10M;
+        if (!link.full_duplex) mode |= EMAC_MODE_HALF_DUPLEX;
+        write(EMAC_TX_LENGTHS, 0x2620);
+        write(EMAC_MODE, mode);
+        return link;
+    }
+
+    LinkMode update_link() {
         uint16_t bmsr = 0, partner = 0, gig = 0;
         // BMSR link status latches low until read.
         if (!mdio(1, bmsr) || !mdio(1, bmsr) || (bmsr & 0x24) != 0x24 || bmsr == 0xffff ||
-            !mdio(10, gig) || !mdio(5, partner)) return false;
-        uint32_t mode = read(EMAC_MODE) & ~(EMAC_MODE_PORT | EMAC_MODE_HALF_DUPLEX | EMAC_MODE_MAC_LOOP |
-                                           EMAC_MODE_FORCE_LINK | EMAC_MODE_25G_MODE);
-        if (gig & 0x800) mode |= EMAC_MODE_PORT_GMII;
-        else if (partner & 0x180) mode |= EMAC_MODE_PORT_MII | ((partner & 0x100) ? 0 : EMAC_MODE_HALF_DUPLEX);
-        else if (partner & 0x60) mode |= EMAC_MODE_PORT_MII_10M | ((partner & 0x40) ? 0 : EMAC_MODE_HALF_DUPLEX);
-        else return false;
-        write(EMAC_TX_LENGTHS, 0x2620);
-        write(EMAC_MODE, mode);
-        return true;
+            !mdio(10, gig) || !mdio(5, partner)) return {};
+        return apply_link(gig, partner);
     }
 
     void service() {
@@ -250,9 +258,18 @@ struct Device {
         put(port.shared + DRV_PULSE_MB, ++pulse & DRV_PULSE_SEQ_MASK);
         // Refresh the status block even if the interrupt mask suppresses coalescing.
         if (!base.irq_id || base.irq_wait_broken) write(HC_COMMAND, HC_COMMAND_COAL_NOW_WO_INT);
-        carrier = update_link();
+        negotiated = update_link();
     }
 };
+
+int32_t set_mac(NicDev* nic, const uint8_t mac[6]) {
+    auto& d = *reinterpret_cast<Device*>(nic);
+    // Only change the live unicast filter. The bond restores nic->mac on detach.
+    const uint32_t hi = abi::rd_be16(mac), lo = abi::rd_be32(mac + 2);
+    d.write(EMAC_MAC_MATCH0, hi);
+    d.write(EMAC_MAC_MATCH1, lo);
+    return (d.read(EMAC_MAC_MATCH0) & 0xffff) == hi && d.read(EMAC_MAC_MATCH1) == lo ? abi::kErrOk : abi::kErrIo;
+}
 
 void transmit(NicDev* nic, abi::IoRing&, const uint8_t* frame, size_t len) {
     auto& d = *reinterpret_cast<Device*>(nic);
@@ -431,8 +448,10 @@ NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     d.base.link_up = [](NicDev* nic) {
         auto& dev = *reinterpret_cast<Device*>(nic);
         dev.service();
-        return dev.carrier;
+        return dev.negotiated.mbps != 0;
     };
+    d.base.link_mode = [](NicDev* nic) { return reinterpret_cast<Device*>(nic)->negotiated; };
+    d.base.set_mac = set_mac;
     d.base.stop = stop;
     if (nic_claim_irq(&d.base, ring, p.irq)) {
         d.base.ack_irq = [](NicDev* nic) { reinterpret_cast<Device*>(nic)->rearm(); };

@@ -494,6 +494,19 @@ void status_text(Iface* i, Text& t) {
     if (i->kind == IfKind::kBridge) t.str(" mac ").mac(i->mac);
     t.str(" mtu ").num(i->mtu4).str(i->up ? " up" : " down").str(i->link ? " link\n" : " no link\n");
     bridge_text(i, t);
+
+    if (i->bond && i->bond->lacp) lacp_status(i, t);
+    else if (i->bond) {
+        t.str("  active ").str(i->bond->selected ? i->bond->selected->name : "none").str(" ports");
+        for (Iface* port : i->bond->ports) t.str(" ").str(port->name);
+        t.str("\n");
+    }
+    if (i->bond_master) t.str("  member of ").str(i->bond_master->name).str("\n");
+    if (i->restore_mac) t.str("  mac reset pending\n");
+    if (i->link && i->nic && i->nic->link_mode) {
+        const LinkMode mode = i->nic->link_mode(i->nic);
+        if (mode.mbps) t.str("  speed ").num(mode.mbps).str(mode.full_duplex ? " Mbps full\n" : " Mbps half\n");
+    }
     if (i->promisc_readers) t.str("  promisc readers ").num(i->promisc_readers).str("\n");
     if (i->restore_filter) t.str("  promisc reset pending\n");
     for (const IfAddr& a : i->addrs) {
@@ -514,9 +527,9 @@ void status_text(Iface* i, Text& t) {
     }
     t.str("  rx ").num(i->rx_frames).str(" frames ").num(i->rx_bytes).str(" bytes, tx ").num(i->tx_frames).str(" frames ");
     t.num(i->tx_bytes).str(" bytes");
-    if (i->nic) t.str(", overflows ").num(i->nic->rx_overflows);
+    if (i->nic && !i->bond) t.str(", overflows ").num(i->nic->rx_overflows);
     t.str("\n");
-    if (i->nic) {
+    if (i->nic && !i->bond) {
         t.str("  irq ").num(i->nic->irq_id).str(" wakeups ").num(i->nic->irq_wakeups).str(" missed ").num(i->nic->irq_timeouts);
         t.str(i->nic->irq_wait_broken ? " polled\n" : "\n");
     }
@@ -622,7 +635,7 @@ void listing(const Session* s, Text& t) {
         entry("capture");
         entry("ctl");
         if (i && i->tunnel) entry("peers");
-        if (i && (i->kind == IfKind::kWired || i->kind == IfKind::kBridge)) entry("port");
+        if (i && i->allows_ports()) entry("port");
         if (i && i->kind == IfKind::kWifi) entry("scan");
         entry("status");
     } else if (s->file == File::kConvDir) {
@@ -748,6 +761,7 @@ int32_t route_command(Words& w) {
         if (!w.next(&p, &n)) return abi::kErrInval;
         if (is_via ? !parse_ip(p, n, &via) : is_dev ? !(ifc = iface_named(p, n)) : !is_metric || !parse_num(p, n, kForever - 1, &metric)) return abi::kErrInval;
     }
+    if (ifc && ifc->bond_master) return abi::kErrBusy;
     if (!add) return route_del(dst, bits, ifc, via.any() ? nullptr : &via) ? abi::kErrOk : abi::kErrNoEnt;
     if (!via.any()) {
         if (via.v4() != dst.v4()) return abi::kErrInval;
@@ -782,6 +796,19 @@ int32_t net_command(Words& w) {
         if (add) return bridge_add(p, n);
         Iface* i = iface_named(p, n);
         return !i ? abi::kErrNoEnt : i->kind == IfKind::kBridge && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (w.next_is("bond")) {
+        const bool create = w.next_is("create");
+        if (!create && !w.next_is("destroy")) return abi::kErrInval;
+        if (!w.next(&p, &n)) return abi::kErrInval;
+        const bool lacp = create && w.next_is("802.3ad");
+        if (create && !lacp && !w.next_is("active-backup")) return abi::kErrInval;
+        const char* extra;
+        size_t len;
+        if (w.next(&extra, &len)) return abi::kErrInval;
+        if (create) return bond_create(p, n, lacp);
+        Iface* i = iface_named(p, n);
+        return i && i->bond && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
     }
     if (w.next_is("detach")) {
         Iface* i = w.next(&p, &n) ? iface_named(p, n) : nullptr;
@@ -939,6 +966,52 @@ int32_t wifi_command(Iface* i, Words& w) {
 int32_t iface_command(Iface* i, Words& w) {
     if (!i) return abi::kErrNoEnt;
     if (i->loopback()) return abi::kErrPerm;
+    if (i->bond_master) return abi::kErrBusy;
+    if (i->bond && i->bond->lacp) {
+        const bool hash = w.next_is("hash");
+        if (hash || w.next_is("minlinks")) {
+            const char* value;
+            size_t len;
+            if (!w.next(&value, &len)) return abi::kErrInval;
+            const char* extra;
+            size_t n;
+            if (w.next(&extra, &n)) return abi::kErrInval;
+            if (i->up) return abi::kErrBusy;
+            if (hash) {
+                if (word_is(value, len, "layer2")) i->bond->hash = BondHash::kLayer2;
+                else if (word_is(value, len, "layer2+3")) i->bond->hash = BondHash::kLayer23;
+                else if (word_is(value, len, "layer3+4")) i->bond->hash = BondHash::kLayer34;
+                else return abi::kErrInval;
+            } else {
+                uint32_t count;
+                if (!parse_num(value, len, 65535, &count) || !count) return abi::kErrInval;
+                i->bond->min_links = count;
+            }
+            return abi::kErrOk;
+        }
+        const bool rate = w.next_is("lacprate");
+        if (rate || w.next_is("lacp")) {
+            const bool value = w.next_is(rate ? "fast" : "passive");
+            if (!value && !w.next_is(rate ? "slow" : "active")) return abi::kErrInval;
+            const char* extra;
+            size_t len;
+            if (w.next(&extra, &len)) return abi::kErrInval;
+            if (i->up) return abi::kErrBusy;
+            (rate ? i->bond->fast : i->bond->passive) = value;
+            return abi::kErrOk;
+        }
+    }
+    if (i->bond) {
+        const bool add = w.next_is("addport");
+        if (add || w.next_is("delport")) {
+            const char* name;
+            size_t len;
+            if (!w.next(&name, &len)) return abi::kErrInval;
+            Iface* port = iface_named(name, len);
+            if (w.next(&name, &len)) return abi::kErrInval;
+            return bond_port(i, port, add);
+        }
+    }
     const char* p;
     size_t n;
     Ip ip;
