@@ -57,4 +57,24 @@ using CopyRowFn = void (*)(volatile uint8_t* dst, const volatile uint8_t* src, s
 FillRowFn lookup_fill(uint8_t bytes);
 CopyRowFn lookup_copy();
 
+// Separable bilinear helpers (L1 strip-tiled horizontal lerp + 1:1 SIMD vertical blend / Over).
+struct HLerpArgs {
+    uint32_t* dst;
+    const volatile uint8_t* src;
+    int64_t u0, du;
+    int32_t lo, hi;
+    uint32_t n;
+};
+struct VBlendArgs {
+    volatile uint8_t* dst;
+    const uint32_t* row0;
+    const uint32_t* row1;
+    uint32_t yf;
+    uint32_t n;
+};
+using HLerpFn = void (*)(const HLerpArgs* args);
+using VBlendFn = void (*)(const VBlendArgs* args);
+HLerpFn lookup_hlerp(bool srcHasA, bool inBounds);
+VBlendFn lookup_vblend(abi::CompOp op, bool dstHasA);
+
 } // namespace gpu::sw2d::jit

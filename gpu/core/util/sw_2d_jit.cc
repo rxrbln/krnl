@@ -297,6 +297,134 @@ static ::Inst* blend_chan(Builder& B, ::Inst* s, Factor fs_kind, ::Inst* fs, ::I
     return B.select(over, B.c(255), res);
 }
 
+static ::Inst* swar_over_scalar(Builder& B, ::Inst* spx, ::Inst* dpx, bool dstHasA, ::Inst* cFF, ::Inst* c80, ::Inst* c01) {
+    ::Inst* sa = B.op2(::Op::ShrL, spx, B.c(24));
+    ::Inst* invA = B.op2(::Op::Sub, B.c(255), sa);
+    auto blendPair = [&](::Inst* sPair, ::Inst* dPair) -> ::Inst* {
+        ::Inst* t = B.op2(::Op::Add, B.op2(::Op::Mul, dPair, invA), c80);
+        ::Inst* scaled = B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, t, B.op2(::Op::And, B.op2(::Op::ShrL, t, B.c(8)), cFF)), B.c(8)), cFF);
+        ::Inst* sum = B.op2(::Op::Add, sPair, scaled);
+        ::Inst* ov = B.op2(::Op::And, sum, c01);
+        ::Inst* sat = B.op2(::Op::Sub, ov, B.op2(::Op::ShrL, ov, B.c(8)));
+        return B.op2(::Op::And, B.op2(::Op::Or, sum, sat), cFF);
+    };
+    ::Inst* outRB = blendPair(B.op2(::Op::And, spx, cFF), B.op2(::Op::And, dpx, cFF));
+    ::Inst* outAG = blendPair(B.op2(::Op::And, B.op2(::Op::ShrL, spx, B.c(8)), cFF),
+                              B.op2(::Op::And, B.op2(::Op::ShrL, dpx, B.c(8)), cFF));
+    if (!dstHasA) outAG = B.op2(::Op::And, outAG, B.c(0xff));
+    return B.op2(::Op::Or, outRB, B.op2(::Op::Shl, outAG, B.c(8)));
+}
+
+// 64-bit 4-channel-in-1-GPR SWAR layout: 0x00AA00GG00RR00BB (16 bits per channel, zero cross-lane carry).
+static ::Inst* swar64_unpack(Builder& B, ::Inst* px, ::Inst* cLoM, ::Inst* cHiM) {
+    return B.op2(::Op::Or, B.op2(::Op::And, px, cLoM), B.op2(::Op::Shl, B.op2(::Op::And, px, cHiM), B.c(24)));
+}
+
+static ::Inst* swar64_pack(Builder& B, ::Inst* g, bool keepA, ::Inst* cLoM, ::Inst* cHiM) {
+    ::Inst* hi = B.op2(::Op::ShrL, g, B.c(24));
+    return B.op2(::Op::Or, B.op2(::Op::And, g, cLoM), B.op2(::Op::And, hi, keepA ? cHiM : B.c(0x0000ff00)));
+}
+
+static ::Inst* swar64_over_unpacked(Builder& B, ::Inst* s64, ::Inst* sa, ::Inst* dpx, bool dstHasA, ::Inst* cM64,
+                                    ::Inst* c80_64, ::Inst* c01_64, ::Inst* cLoM, ::Inst* cHiM) {
+    ::Inst* invA = B.op2(::Op::Sub, B.c(255), sa);
+    ::Inst* d64 = swar64_unpack(B, dpx, cLoM, cHiM);
+    ::Inst* t = B.op2(::Op::Add, B.op2(::Op::Mul, d64, invA), c80_64);
+    ::Inst* scaled = B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, t, B.op2(::Op::And, B.op2(::Op::ShrL, t, B.c(8)), cM64)), B.c(8)), cM64);
+    ::Inst* sum = B.op2(::Op::Add, s64, scaled);
+    ::Inst* ov = B.op2(::Op::And, sum, c01_64);
+    ::Inst* sat = B.op2(::Op::Sub, ov, B.op2(::Op::ShrL, ov, B.c(8)));
+    ::Inst* out64 = B.op2(::Op::And, B.op2(::Op::Or, sum, sat), cM64);
+    return swar64_pack(B, out64, dstHasA, cLoM, cHiM);
+}
+
+static ::Inst* swar64_over(Builder& B, ::Inst* spx, ::Inst* dpx, bool dstHasA, ::Inst* cM64, ::Inst* c80_64,
+                           ::Inst* c01_64, ::Inst* cLoM, ::Inst* cHiM) {
+    return swar64_over_unpacked(B, swar64_unpack(B, spx, cLoM, cHiM), B.op2(::Op::ShrL, spx, B.c(24)), dpx, dstHasA,
+                                cM64, c80_64, c01_64, cLoM, cHiM);
+}
+
+static ::Inst* swar64_bilin_unpacked(Builder& B, ::Inst* p0, ::Inst* p1, ::Inst* p2, ::Inst* p3, ::Inst* xf, ::Inst* yf,
+                                     ::Inst* iyf, ::Inst* cM64, ::Inst* c80_64, ::Inst* cLoM, ::Inst* cHiM) {
+    ::Inst* ixf = B.op2(::Op::Sub, B.c(256), xf);
+    auto mixH = [&](::Inst* a, ::Inst* b) {
+        ::Inst* s = B.op2(::Op::Add, B.op2(::Op::Mul, swar64_unpack(B, a, cLoM, cHiM), ixf),
+                          B.op2(::Op::Mul, swar64_unpack(B, b, cLoM, cHiM), xf));
+        return B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, s, c80_64), B.c(8)), cM64);
+    };
+    ::Inst* h0 = mixH(p0, p1);
+    ::Inst* h1 = mixH(p2, p3);
+    ::Inst* v = B.op2(::Op::Add, B.op2(::Op::Mul, h0, iyf), B.op2(::Op::Mul, h1, yf));
+    return B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, v, c80_64), B.c(8)), cM64);
+}
+
+// Fast 12-op 4-pixel SIMD Over using IT_V16 PMULLW + IT_V8 PADDUSB (x86/i386 SSE2+ and ARM64 NEON).
+static ::Inst* swar_over_vec4_v16(Builder& B, ::Inst* vs, ::Inst* vd, bool dstHasA, ::Inst* vFF, ::Inst* v00FF,
+                                  ::Inst* v16_128, ::Inst* v00FFFFFF) {
+    auto vop2 = [&](u8 ty, ::Op o, ::Inst* a, ::Inst* b) {
+        return B.add(B.f->newInst(o, ty, B.bb, IRFunc::zeroLoc, a, b));
+    };
+    auto bcast = [&](u8 ty, ::Inst* a) {
+        return B.add(B.f->newInst(::Op::Bitcast, ty, B.bb, IRFunc::zeroLoc, a));
+    };
+    ::Inst* sa32 = vop2(IT_V32, ::Op::ShrL, vs, B.c(24));
+    ::Inst* inv32 = vop2(IT_V32, ::Op::Sub, vFF, sa32);
+    ::Inst* inv16 = bcast(IT_V16, vop2(IT_V32, ::Op::Or, inv32, vop2(IT_V32, ::Op::Shl, inv32, B.c(16))));
+    auto scale16 = [&](::Inst* dPair32) -> ::Inst* {
+        ::Inst* d16 = bcast(IT_V16, dPair32);
+        ::Inst* t = vop2(IT_V16, ::Op::Add, vop2(IT_V16, ::Op::Mul, d16, inv16), v16_128);
+        ::Inst* s = vop2(IT_V16, ::Op::ShrL, vop2(IT_V16, ::Op::Add, t, vop2(IT_V16, ::Op::ShrL, t, B.c(8))), B.c(8));
+        return bcast(IT_V32, s);
+    };
+    ::Inst* scRB = scale16(vop2(IT_V32, ::Op::And, vd, v00FF));
+    ::Inst* scAG = scale16(vop2(IT_V32, ::Op::And, vop2(IT_V32, ::Op::ShrL, vd, B.c(8)), v00FF));
+    ::Inst* dstScaled = vop2(IT_V32, ::Op::Or, scRB, vop2(IT_V32, ::Op::Shl, scAG, B.c(8)));
+    ::Inst* out32 = bcast(IT_V32, vop2(IT_V8, ::Op::UAddSat, bcast(IT_V8, vs), bcast(IT_V8, dstScaled)));
+    if (!dstHasA) out32 = vop2(IT_V32, ::Op::And, out32, v00FFFFFF);
+    return out32;
+}
+
+static ::Inst* swar_over_vec4_v32(Builder& B, ::Inst* vs, ::Inst* vd, bool dstHasA, ::Inst* vFF, ::Inst* v00FF,
+                                  ::Inst* v0080, ::Inst* v0100, ::Inst* v0000FF) {
+    auto vop2 = [&](::Op o, ::Inst* a, ::Inst* b) { return B.add(B.f->newInst(o, IT_V32, B.bb, IRFunc::zeroLoc, a, b)); };
+    ::Inst* sa = vop2(::Op::ShrL, vs, B.c(24));
+    ::Inst* invA = vop2(::Op::Sub, vFF, sa);
+    auto blendPair = [&](::Inst* sPair, ::Inst* dPair) -> ::Inst* {
+        ::Inst* t = vop2(::Op::Add, vop2(::Op::Mul, dPair, invA), v0080);
+        ::Inst* scaled = vop2(::Op::And, vop2(::Op::ShrL, vop2(::Op::Add, t, vop2(::Op::And, vop2(::Op::ShrL, t, B.c(8)), v00FF)), B.c(8)), v00FF);
+        ::Inst* sum = vop2(::Op::Add, sPair, scaled);
+        ::Inst* ov = vop2(::Op::And, sum, v0100);
+        ::Inst* sat = vop2(::Op::Sub, ov, vop2(::Op::ShrL, ov, B.c(8)));
+        return vop2(::Op::And, vop2(::Op::Or, sum, sat), v00FF);
+    };
+    ::Inst* outRB = blendPair(vop2(::Op::And, vs, v00FF), vop2(::Op::And, vd, v00FF));
+    ::Inst* outAG = blendPair(vop2(::Op::And, vop2(::Op::ShrL, vs, B.c(8)), v00FF),
+                              vop2(::Op::And, vop2(::Op::ShrL, vd, B.c(8)), v00FF));
+    if (!dstHasA) outAG = vop2(::Op::And, outAG, v0000FF);
+    return vop2(::Op::Or, outRB, vop2(::Op::Shl, outAG, B.c(8)));
+}
+
+static ::Inst* swar_bilin_scalar(Builder& B, ::Inst* p0, ::Inst* p1, ::Inst* p2, ::Inst* p3, ::Inst* xf, ::Inst* yf, ::Inst* iyf,
+                                 bool srcHasA, bool dstHasA, bool clearPad, ::Inst* cFF, ::Inst* c80) {
+    ::Inst* ixf = B.op2(::Op::Sub, B.c(256), xf);
+    auto mixH = [&](::Inst* a, ::Inst* b) {
+        ::Inst* sum = B.op2(::Op::Add, B.op2(::Op::Mul, a, ixf), B.op2(::Op::Mul, b, xf));
+        return B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, sum, c80), B.c(8)), cFF);
+    };
+    auto mixV = [&](::Inst* a, ::Inst* b) {
+        ::Inst* sum = B.op2(::Op::Add, B.op2(::Op::Mul, a, iyf), B.op2(::Op::Mul, b, yf));
+        return B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, sum, c80), B.c(8)), cFF);
+    };
+    auto rb = [&](::Inst* p) { return B.op2(::Op::And, p, cFF); };
+    auto ag = [&](::Inst* p) { return B.op2(::Op::And, B.op2(::Op::ShrL, p, B.c(8)), cFF); };
+    ::Inst* rRB = mixV(mixH(rb(p0), rb(p1)), mixH(rb(p2), rb(p3)));
+    ::Inst* rAG = mixV(mixH(ag(p0), ag(p1)), mixH(ag(p2), ag(p3)));
+    if (clearPad && !dstHasA) rAG = B.op2(::Op::And, rAG, B.c(0xff));
+    ::Inst* res = B.op2(::Op::Or, rRB, B.op2(::Op::Shl, rAG, B.c(8)));
+    if (!srcHasA && dstHasA) res = B.op2(::Op::Or, res, B.c(static_cast<i64>(0xff000000u)));
+    return res;
+}
+
 static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt,
                          uint16_t flags) {
     const Fmt2dInfo& df = fmt2d(dst_fmt);
@@ -313,6 +441,9 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     const bool textBg = (flags & kFlagTextBg) != 0;
     const bool srcInBounds = (flags & kFlagSrcInBounds) != 0;
     const bool mskInBounds = (flags & kFlagMskInBounds) != 0;
+    const bool is64 = T.wordBits() >= 64;
+    const u8 fpBytes = is64 ? 8 : 4;
+    const i64 fpOff = (!is64 && T.bigEndian) ? 4 : 0;
 
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern("sw2d_span");
@@ -349,13 +480,13 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     ::Inst* srcX0 = (hasSrc && sf.bpp == 1 && !srcSampled && !srcLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, src_x0))) : nullptr;
     ::Inst* mskX0 = (hasMask && mf.bpp == 1 && !mskSampled && !mskLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, msk_x0))) : nullptr;
 
-    // 16.16 fixed-point horizontal stepping (direct induction from idx, no loop-carried slot!).
+    // 16.16 fixed-point horizontal stepping (loop-carried accumulator avoids per-pixel multiplies!).
     const bool useSrcFp = hasSrc && (srcSampled || srcLinear);
     const bool useMskFp = hasMask && (mskSampled || mskLinear);
     ::Inst *sU0 = nullptr, *sDu = nullptr, *sLoFp = nullptr, *sHiFp = nullptr, *sHiMax = nullptr;
     if (useSrcFp) {
-        sU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, s_u0)), true);
-        sDu = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, s_du)), true);
+        sU0 = B.loadRaw(fpBytes, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_u0) + fpOff), true);
+        sDu = B.loadRaw(fpBytes, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_du) + fpOff), true);
         ::Inst* sLo = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_lo)), true);
         sHiMax = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_hi)), true);
         sLoFp = B.op2(::Op::Shl, sLo, B.c(16));
@@ -363,8 +494,8 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     }
     ::Inst *mU0 = nullptr, *mDu = nullptr, *mLoFp = nullptr, *mHiFp = nullptr, *mHiMax = nullptr;
     if (useMskFp) {
-        mU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, m_u0)), true);
-        mDu = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, m_du)), true);
+        mU0 = B.loadRaw(fpBytes, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_u0) + fpOff), true);
+        mDu = B.loadRaw(fpBytes, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_du) + fpOff), true);
         ::Inst* mLo = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_lo)), true);
         mHiMax = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_hi)), true);
         mLoFp = B.op2(::Op::Shl, mLo, B.c(16));
@@ -381,67 +512,181 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
 
     ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
     B.storeRaw(sizeof(size_t), iSlot, B.c(0));
+    ::Inst* sUSlot = useSrcFp ? B.slot(sizeof(size_t), sizeof(size_t)) : nullptr;
+    if (sUSlot) B.storeRaw(sizeof(size_t), sUSlot, sU0);
+    ::Inst* mUSlot = useMskFp ? B.slot(sizeof(size_t), sizeof(size_t)) : nullptr;
+    if (mUSlot) B.storeRaw(sizeof(size_t), mUSlot, mU0);
 
-    // Explicit 4-pixel IT_V32 SIMD fast path for 1:1 premultiplied ARGB8888 Over ARGB8888/XRGB8888.
-    const bool simdOver4 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16 && !T.bigEndian &&
-                           op == CompOp::kOver && hasSrc && !hasMask && !modColor && !straightSrc &&
-                           !srcSampled && !srcLinear && !textBg &&
-                           (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888) &&
-                           src_fmt == Fmt2d::kArgb8888;
-    // Explicit 4-pixel IT_V32 SIMD fast path for 1:1 A8 glyph/mask Over ARGB8888/XRGB8888 with 4-byte zero-skip.
-    const bool simdText4 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16 && !T.bigEndian &&
-                           op == CompOp::kOver && !hasSrc && hasMask && !mskSampled && !mskLinear && !textBg &&
-                           mask_fmt == Fmt2d::kA8 &&
-                           (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888);
-    // Explicit 4-pixel IT_V32 SIMD fast path for in-bounds 1-pass bilinear ARGB8888/XRGB8888 -> ARGB8888/XRGB8888.
-    const bool simdBilin4 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16 && !T.bigEndian &&
-                            op == CompOp::kSrc && hasSrc && srcLinear && srcInBounds && !hasMask && !modColor &&
-                            !straightSrc && !textBg &&
-                            (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888) &&
-                            (src_fmt == Fmt2d::kArgb8888 || src_fmt == Fmt2d::kXrgb8888);
-    if (simdOver4) {
+    const bool hasVec16 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16 && !T.bigEndian;
+    // Vector-to-vector Bitcast (IT_V32 <-> IT_V16 <-> IT_V8) is supported on i386 (3), x86-64 (62), and AArch64 (183).
+    const bool useVecV16 = hasVec16 && (T.elfMachine == 3 || T.elfMachine == 62 || T.elfMachine == 183) &&
+                           T.vec.width(IT_V16) == 16 && T.vec.width(IT_V8) == 16 &&
+                           (T.vec.caps[1] & VC_MUL) && (T.vec.caps[0] & VC_USAT);
+    const bool isDst8888 = dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888;
+    const bool isSrc8888 = src_fmt == Fmt2d::kArgb8888 || src_fmt == Fmt2d::kXrgb8888;
+    const bool dstHasA = dst_fmt == Fmt2d::kArgb8888;
+    const bool srcHasA = src_fmt == Fmt2d::kArgb8888;
+
+    // Fast path 1: Raw-pixel nearest scaling (kSrc, same layout, zero unpack/pack, 2x doubling + 4x unrolled).
+    const bool fastNearest = op == CompOp::kSrc && hasSrc && srcSampled && !srcLinear && !hasMask && !modColor &&
+                             !straightSrc && !textBg && fmt2d_same_layout(dst_fmt, src_fmt) && (!df.a.bits || sf.a.bits);
+    // Fast path 2: 4-pixel SIMD Over (1:1 only; scaled Over runs in zero-STLF-stall GPR SWAR!).
+    const bool swarOver = !T.bigEndian && op == CompOp::kOver && hasSrc && !hasMask && !modColor && !straightSrc &&
+                          !srcLinear && !textBg && isDst8888 && srcHasA;
+    const bool simdOver4 = hasVec16 && swarOver && !srcSampled;
+    // Fast path 3: 4-pixel SIMD Text/Mask Over (A8 -> 8888).
+    const bool simdText4 = hasVec16 && op == CompOp::kOver && !hasSrc && hasMask && !mskSampled && !mskLinear &&
+                           !textBg && mask_fmt == Fmt2d::kA8 && isDst8888;
+    // Fast path 4: Zero-STLF-stall GPR SWAR Bilinear (64-bit 4-ch-in-1-GPR / 32-bit 2-ch) for BOTH kSrc and kOver.
+    const bool swarBilin = !T.bigEndian && (op == CompOp::kSrc || (op == CompOp::kOver && srcHasA)) && hasSrc &&
+                           srcLinear && !hasMask && !modColor && !straightSrc && !textBg && isDst8888 && isSrc8888;
+
+    ::Inst* c00FF = (swarOver || swarBilin || simdText4) ? B.c(0x00ff00ff) : nullptr;
+    ::Inst* c0080 = (swarOver || swarBilin || simdText4) ? B.c(0x00800080) : nullptr;
+    ::Inst* c0100 = (swarOver || swarBilin || simdText4) ? B.c(0x01000100) : nullptr;
+    ::Inst* c00FFFFFF = (swarOver || swarBilin || simdText4) ? B.c(0x00ffffff) : nullptr;
+    ::Inst* cFF000000 = (swarOver || simdOver4) ? B.c(static_cast<i64>(0xff000000u)) : nullptr;
+    ::Inst* cM64 = (is64 && (swarOver || swarBilin || simdText4)) ? B.c(static_cast<i64>(0x00ff00ff00ff00ffull)) : nullptr;
+    ::Inst* c80_64 = (is64 && (swarOver || swarBilin || simdText4)) ? B.c(static_cast<i64>(0x0080008000800080ull)) : nullptr;
+    ::Inst* c01_64 = (is64 && (swarOver || swarBilin || simdText4)) ? B.c(static_cast<i64>(0x0100010001000100ull)) : nullptr;
+    ::Inst* cHiM = (is64 && (swarOver || swarBilin || simdText4)) ? B.c(static_cast<i64>(0xff00ff00u)) : nullptr;
+    ::Inst* iyF = swarBilin ? B.op2(::Op::Sub, B.c(256), syF) : nullptr;
+
+    if (fastNearest) {
+        if (srcInBounds && df.bytes() == 4) {
+            // Check for exact 2x horizontal integer upscale: sDu == 0x8000 && (sU0 & 0xffff) < 0x8000.
+            Block* bCheck2x = f->newBlock(nullptr);
+            Block* b2xLoop = f->newBlock(nullptr);
+            Block* b2xBody = f->newBlock(nullptr);
+            Block* b4Loop = f->newBlock(nullptr);
+            Block* b4Body = f->newBlock(nullptr);
+            ::Inst* is2x = B.op2(::Op::And, B.op2(::Op::Eq, sDu, B.c(0x8000)),
+                                 B.op2(::Op::LtU, B.op2(::Op::And, sU0, B.c(0xffff)), B.c(0x8000)));
+            B.condBr(is2x, bCheck2x, b4Loop);
+
+            B.bb = bCheck2x;
+            ::Inst* sxSlot = B.slot(sizeof(size_t), sizeof(size_t));
+            B.storeRaw(sizeof(size_t), sxSlot, B.op2(::Op::ShrA, sU0, B.c(16)));
+            B.br(b2xLoop);
+
+            B.bb = b2xLoop;
+            ::Inst* vi2 = B.loadRaw(sizeof(size_t), iSlot);
+            B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi2, B.c(8)), nWord), b2xBody, bLoop);
+
+            B.bb = b2xBody;
+            ::Inst* sx = B.loadRaw(sizeof(size_t), sxSlot);
+            ::Inst* sBase = B.op2(::Op::Add, src0Row, B.op2(::Op::Shl, sx, B.c(2)));
+            ::Inst* dBase = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, vi2, B.c(2)));
+            for (int k = 0; k < 4; ++k) {
+                ::Inst* px = B.loadRaw(4, B.ptrAdd(sBase, k * 4));
+                if (is64) {
+                    ::Inst* pair = B.op2(::Op::Or, px, B.op2(::Op::Shl, px, B.c(32)));
+                    B.storeRaw(8, B.ptrAdd(dBase, k * 8), pair);
+                } else {
+                    B.storeRaw(4, B.ptrAdd(dBase, k * 8), px);
+                    B.storeRaw(4, B.ptrAdd(dBase, k * 8 + 4), px);
+                }
+            }
+            B.storeRaw(sizeof(size_t), sxSlot, B.op2(::Op::Add, sx, B.c(4)));
+            B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi2, B.c(8)));
+            B.storeRaw(sizeof(size_t), sUSlot, B.op2(::Op::Add, B.loadRaw(sizeof(size_t), sUSlot), B.c(0x40000)));
+            B.br(b2xLoop);
+
+            // General 4x-unrolled in-bounds 32bpp nearest scaling (3x, arbitrary ratios, zero mul!).
+            B.bb = b4Loop;
+            ::Inst* vi4 = B.loadRaw(sizeof(size_t), iSlot);
+            B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi4, B.c(4)), nWord), b4Body, bLoop);
+
+            B.bb = b4Body;
+            ::Inst* u = B.loadRaw(sizeof(size_t), sUSlot);
+            ::Inst* dBase4 = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, vi4, B.c(2)));
+            for (int k = 0; k < 4; ++k) {
+                ::Inst* ik = B.op2(::Op::ShrA, u, B.c(16));
+                ::Inst* px = B.loadRaw(4, B.op2(::Op::Add, src0Row, B.op2(::Op::Shl, ik, B.c(2))));
+                B.storeRaw(4, B.ptrAdd(dBase4, k * 4), px);
+                u = B.op2(::Op::Add, u, sDu);
+            }
+            B.storeRaw(sizeof(size_t), sUSlot, u);
+            B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi4, B.c(4)));
+            B.br(b4Loop);
+        } else {
+            B.br(bLoop);
+        }
+    } else if (simdOver4) {
         Block* bVLoop = f->newBlock(nullptr);
-        Block* bVBody = f->newBlock(nullptr);
+        Block* bVCheck = f->newBlock(nullptr);
+        Block* bVNonZero = f->newBlock(nullptr);
+        Block* bVOpaque = f->newBlock(nullptr);
+        Block* bVBlend = f->newBlock(nullptr);
+        Block* bVNext = f->newBlock(nullptr);
         ::Inst* vl = jit_vlen4(B, T.vec.partial);
-        auto vsplat = [&](int64_t val) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, B.c(val))); };
-        ::Inst* vFF = vsplat(0xff);
-        ::Inst* v128 = vsplat(128);
+        auto vsplat32 = [&](int64_t val) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, B.c(val))); };
+        auto vsplat16 = [&](int64_t val) { return B.add(f->newInst(::Op::VSplat, IT_V16, bEntry, IRFunc::zeroLoc, B.c(val))); };
+        ::Inst* vFF = vsplat32(0xff);
+        ::Inst* v00FF = vsplat32(0x00ff00ff);
+        ::Inst* v16_128 = useVecV16 ? vsplat16(128) : nullptr;
+        ::Inst* v0080 = useVecV16 ? nullptr : vsplat32(0x00800080);
+        ::Inst* v0100 = useVecV16 ? nullptr : vsplat32(0x01000100);
+        ::Inst* v0000FF = (!useVecV16 && !dstHasA) ? vsplat32(0xff) : nullptr;
+        ::Inst* v00FFFFFF = dstHasA ? nullptr : vsplat32(0x00ffffff);
+        ::Inst* cA64 = is64 ? B.c(static_cast<i64>(0xff000000ff000000ull)) : nullptr;
         B.br(bVLoop);
 
         B.bb = bVLoop;
         ::Inst* vi = B.loadRaw(sizeof(size_t), iSlot);
-        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), nWord), bVBody, bLoop);
+        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), nWord), bVCheck, bLoop);
 
-        B.bb = bVBody;
+        B.bb = bVCheck;
         ::Inst* off = B.op2(::Op::Shl, vi, B.c(2));
         ::Inst* dAddr = B.op2(::Op::Add, dstRow, off);
         ::Inst* sAddr = B.op2(::Op::Add, src0Row, off);
-        ::Inst* vs = f->newInst(::Op::VLoad, IT_V32, bVBody, IRFunc::zeroLoc, sAddr, vl);
+        ::Inst *aOr = nullptr, *aAnd = nullptr;
+        if (is64) {
+            ::Inst* w0 = B.loadRaw(8, sAddr);
+            ::Inst* w1 = B.loadRaw(8, B.ptrAdd(sAddr, 8));
+            aOr = B.op2(::Op::Or, w0, w1);
+            aAnd = B.op2(::Op::And, B.op2(::Op::And, w0, w1), cA64);
+        } else {
+            ::Inst* w0 = B.loadRaw(4, sAddr);
+            ::Inst* w1 = B.loadRaw(4, B.ptrAdd(sAddr, 4));
+            ::Inst* w2 = B.loadRaw(4, B.ptrAdd(sAddr, 8));
+            ::Inst* w3 = B.loadRaw(4, B.ptrAdd(sAddr, 12));
+            aOr = B.op2(::Op::Or, B.op2(::Op::Or, w0, w1), B.op2(::Op::Or, w2, w3));
+            aAnd = B.op2(::Op::And, B.op2(::Op::And, B.op2(::Op::And, w0, w1), B.op2(::Op::And, w2, w3)), cFF000000);
+        }
+        // All 4 pixels completely zero (transparent) -> skip slow VRAM read & write!
+        B.condBr(B.op2(::Op::Eq, aOr, B.c(0)), bVNext, bVNonZero);
+
+        B.bb = bVNonZero;
+        ::Inst* allOpaque = B.op2(::Op::Eq, aAnd, is64 ? cA64 : cFF000000);
+        // All 4 pixels opaque -> store directly without reading VRAM!
+        B.condBr(allOpaque, bVOpaque, bVBlend);
+
+        B.bb = bVOpaque;
+        ::Inst* vsOp = f->newInst(::Op::VLoad, IT_V32, bVOpaque, IRFunc::zeroLoc, sAddr, vl);
+        vsOp->size = 4;
+        B.add(vsOp);
+        ::Inst* vOpOut = dstHasA ? vsOp : B.add(f->newInst(::Op::And, IT_V32, bVOpaque, IRFunc::zeroLoc, vsOp, v00FFFFFF));
+        ::Inst* vstOp = f->newInst(::Op::VStore, IT_VOID, bVOpaque, IRFunc::zeroLoc, dAddr, vOpOut, vl);
+        vstOp->size = 4;
+        B.add(vstOp);
+        B.br(bVNext);
+
+        B.bb = bVBlend;
+        ::Inst* vs = f->newInst(::Op::VLoad, IT_V32, bVBlend, IRFunc::zeroLoc, sAddr, vl);
         vs->size = 4;
         B.add(vs);
-        ::Inst* vd = f->newInst(::Op::VLoad, IT_V32, bVBody, IRFunc::zeroLoc, dAddr, vl);
+        ::Inst* vd = f->newInst(::Op::VLoad, IT_V32, bVBlend, IRFunc::zeroLoc, dAddr, vl);
         vd->size = 4;
         B.add(vd);
-        auto vop2 = [&](::Op o, ::Inst* a, ::Inst* b) { return B.add(f->newInst(o, IT_V32, bVBody, IRFunc::zeroLoc, a, b)); };
-        ::Inst* sa = vop2(::Op::ShrL, vs, B.c(24));
-        ::Inst* invA = vop2(::Op::Sub, vFF, sa);
-        ::Inst* vOut = nullptr;
-        const int nch = dst_fmt == Fmt2d::kArgb8888 ? 4 : 3;
-        for (int c = 0; c < nch; ++c) {
-            const int sh = c * 8;
-            ::Inst* sc = sh ? vop2(::Op::And, vop2(::Op::ShrL, vs, B.c(sh)), vFF) : vop2(::Op::And, vs, vFF);
-            ::Inst* dc = sh ? vop2(::Op::And, vop2(::Op::ShrL, vd, B.c(sh)), vFF) : vop2(::Op::And, vd, vFF);
-            ::Inst* t = vop2(::Op::Add, vop2(::Op::Mul, dc, invA), v128);
-            ::Inst* scaled = vop2(::Op::ShrL, vop2(::Op::Add, t, vop2(::Op::ShrL, t, B.c(8))), B.c(8));
-            ::Inst* sum = vop2(::Op::Add, sc, scaled);
-            ::Inst* over = vop2(::Op::LtS, vFF, sum);
-            ::Inst* clamped = B.add(f->newInst(::Op::Select, IT_V32, bVBody, IRFunc::zeroLoc, over, vFF, sum));
-            ::Inst* placed = sh ? vop2(::Op::Shl, clamped, B.c(sh)) : clamped;
-            vOut = c == 0 ? placed : vop2(::Op::Or, vOut, placed);
-        }
-        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVBody, IRFunc::zeroLoc, dAddr, vOut, vl);
+        ::Inst* vOut = useVecV16 ? swar_over_vec4_v16(B, vs, vd, dstHasA, vFF, v00FF, v16_128, v00FFFFFF)
+                                 : swar_over_vec4_v32(B, vs, vd, dstHasA, vFF, v00FF, v0080, v0100, v0000FF);
+        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVBlend, IRFunc::zeroLoc, dAddr, vOut, vl);
         vst->size = 4;
         B.add(vst);
+        B.br(bVNext);
+
+        B.bb = bVNext;
         B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
         B.br(bVLoop);
     } else if (simdText4) {
@@ -452,9 +697,18 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         Block* bTNext = f->newBlock(nullptr);
         ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vsplat = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
+        auto vsplat16 = [&](int64_t val) { return B.add(f->newInst(::Op::VSplat, IT_V16, bEntry, IRFunc::zeroLoc, B.c(val))); };
         ::Inst* vFF = vsplat(B.c(0xff));
-        ::Inst* v128 = vsplat(B.c(128));
-        ::Inst* vCol[4] = {vsplat(col.b), vsplat(col.g), vsplat(col.r), vsplat(col.a)};
+        ::Inst* v00FF = vsplat(B.c(0x00ff00ff));
+        ::Inst* v16_128 = useVecV16 ? vsplat16(128) : nullptr;
+        ::Inst* v0080 = vsplat(B.c(0x00800080));
+        ::Inst* v0100 = useVecV16 ? nullptr : vsplat(B.c(0x01000100));
+        ::Inst* v0000FF = (!useVecV16 && !dstHasA) ? vsplat(B.c(0xff)) : nullptr;
+        ::Inst* v00FFFFFF = (useVecV16 && !dstHasA) ? vsplat(B.c(0x00ffffff)) : nullptr;
+        ::Inst* vColRB = vsplat(B.op2(::Op::And, colWord, c00FF));
+        ::Inst* vColAG = vsplat(B.op2(::Op::And, B.op2(::Op::ShrL, colWord, B.c(8)), c00FF));
+        ::Inst* colRB = B.op2(::Op::And, colWord, c00FF);
+        ::Inst* colAG = B.op2(::Op::And, B.op2(::Op::ShrL, colWord, B.c(8)), c00FF);
         ::Inst* mScratch = B.slot(16, 16);
         B.br(bTLoop);
 
@@ -474,7 +728,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
                                 B.c(static_cast<i64>(0x80808080u)));
         B.condBr(B.op2(::Op::Eq, hasZero, B.c(0)), bTBlend, bTSparse);
 
-        // Sparse edge: only blend the non-zero bytes of the 4-byte chunk.
+        // Sparse edge: only blend the non-zero bytes of the 4-byte chunk via SWAR.
         B.bb = bTSparse;
         for (int k = 0; k < 4; ++k) {
             Block* bDo = f->newBlock(nullptr);
@@ -484,16 +738,16 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
             B.condBr(B.op2(::Op::Ne, ma, B.c(0)), bDo, bSk);
             B.bb = bDo;
             ::Inst* idxK = k ? B.op2(::Op::Add, vi, B.c(k)) : vi;
-            RGBA s = {B.mul255(col.r, ma), B.mul255(col.g, ma), B.mul255(col.b, ma), B.mul255(col.a, ma)};
-            RGBA dv = unpack_px(B, B.loadPixel(dstRow, idxK, df), df);
-            ::Inst* inv = B.op2(::Op::Sub, B.c(255), s.a);
-            RGBA out = {
-                blend_chan(B, s.r, Factor::kOne, B.c(255), dv.r, Factor::kInvAlpha, inv),
-                blend_chan(B, s.g, Factor::kOne, B.c(255), dv.g, Factor::kInvAlpha, inv),
-                blend_chan(B, s.b, Factor::kOne, B.c(255), dv.b, Factor::kInvAlpha, inv),
-                dst_fmt == Fmt2d::kArgb8888 ? blend_chan(B, s.a, Factor::kOne, B.c(255), dv.a, Factor::kInvAlpha, inv) : B.c(255),
-            };
-            B.storePixel(dstRow, idxK, pack_px(B, out, df), df);
+            ::Inst* tRB = B.op2(::Op::Add, B.op2(::Op::Mul, colRB, ma), c0080);
+            ::Inst* sRB = B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, tRB, B.op2(::Op::And, B.op2(::Op::ShrL, tRB, B.c(8)), c00FF)), B.c(8)), c00FF);
+            ::Inst* tAG = B.op2(::Op::Add, B.op2(::Op::Mul, colAG, ma), c0080);
+            ::Inst* sAG = B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, tAG, B.op2(::Op::And, B.op2(::Op::ShrL, tAG, B.c(8)), c00FF)), B.c(8)), c00FF);
+            ::Inst* spx = B.op2(::Op::Or, sRB, B.op2(::Op::Shl, sAG, B.c(8)));
+            ::Inst* dAddrK = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, idxK, B.c(2)));
+            ::Inst* dpx = B.loadRaw(4, dAddrK);
+            ::Inst* outPx = is64 ? swar64_over(B, spx, dpx, dstHasA, cM64, c80_64, c01_64, c00FF, cHiM)
+                                 : swar_over_scalar(B, spx, dpx, dstHasA, c00FF, c0080, c0100);
+            B.storeRaw(4, dAddrK, outPx);
             B.br(bSk);
             B.bb = bSk;
         }
@@ -512,24 +766,13 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         vd->size = 4;
         B.add(vd);
         auto vop2 = [&](::Op o, ::Inst* a, ::Inst* b) { return B.add(f->newInst(o, IT_V32, bTBlend, IRFunc::zeroLoc, a, b)); };
-        auto vmul255 = [&](::Inst* a, ::Inst* b) {
-            ::Inst* t = vop2(::Op::Add, vop2(::Op::Mul, a, b), v128);
-            return vop2(::Op::ShrL, vop2(::Op::Add, t, vop2(::Op::ShrL, t, B.c(8))), B.c(8));
+        auto vmulPair = [&](::Inst* pair, ::Inst* w) {
+            ::Inst* t = vop2(::Op::Add, vop2(::Op::Mul, pair, w), v0080);
+            return vop2(::Op::And, vop2(::Op::ShrL, vop2(::Op::Add, t, vop2(::Op::And, vop2(::Op::ShrL, t, B.c(8)), v00FF)), B.c(8)), v00FF);
         };
-        ::Inst* sa = vmul255(vCol[3], vMa);
-        ::Inst* invA = vop2(::Op::Sub, vFF, sa);
-        ::Inst* vOut = nullptr;
-        const int nch = dst_fmt == Fmt2d::kArgb8888 ? 4 : 3;
-        for (int c = 0; c < nch; ++c) {
-            const int sh = c * 8;
-            ::Inst* sc = vmul255(vCol[c], vMa);
-            ::Inst* dc = sh ? vop2(::Op::And, vop2(::Op::ShrL, vd, B.c(sh)), vFF) : vop2(::Op::And, vd, vFF);
-            ::Inst* sum = vop2(::Op::Add, sc, vmul255(dc, invA));
-            ::Inst* over = vop2(::Op::LtS, vFF, sum);
-            ::Inst* clamped = B.add(f->newInst(::Op::Select, IT_V32, bTBlend, IRFunc::zeroLoc, over, vFF, sum));
-            ::Inst* placed = sh ? vop2(::Op::Shl, clamped, B.c(sh)) : clamped;
-            vOut = c == 0 ? placed : vop2(::Op::Or, vOut, placed);
-        }
+        ::Inst* vs = vop2(::Op::Or, vmulPair(vColRB, vMa), vop2(::Op::Shl, vmulPair(vColAG, vMa), B.c(8)));
+        ::Inst* vOut = useVecV16 ? swar_over_vec4_v16(B, vs, vd, dstHasA, vFF, v00FF, v16_128, v00FFFFFF)
+                                 : swar_over_vec4_v32(B, vs, vd, dstHasA, vFF, v00FF, v0080, v0100, v0000FF);
         ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bTBlend, IRFunc::zeroLoc, dAddr, vOut, vl);
         vst->size = 4;
         B.add(vst);
@@ -538,83 +781,6 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         B.bb = bTNext;
         B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
         B.br(bTLoop);
-    } else if (simdBilin4) {
-        Block* bBLoop = f->newBlock(nullptr);
-        Block* bBBody = f->newBlock(nullptr);
-        ::Inst* vl = jit_vlen4(B, T.vec.partial);
-        auto vsplat = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
-        ::Inst* vFF = vsplat(B.c(0xff));
-        ::Inst* v256 = vsplat(B.c(256));
-        ::Inst* vHalf = vsplat(B.c(0x8000));
-        ::Inst* vyf = vsplat(syF);
-        ::Inst* viyf = vsplat(B.op2(::Op::Sub, B.c(256), syF));
-        ::Inst* p0Slot = B.slot(16, 16);
-        ::Inst* p1Slot = B.slot(16, 16);
-        ::Inst* p2Slot = B.slot(16, 16);
-        ::Inst* p3Slot = B.slot(16, 16);
-        ::Inst* xfSlot = B.slot(16, 16);
-        B.br(bBLoop);
-
-        B.bb = bBLoop;
-        ::Inst* vi = B.loadRaw(sizeof(size_t), iSlot);
-        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), nWord), bBBody, bLoop);
-
-        B.bb = bBBody;
-        ::Inst* uk = B.op2(::Op::Add, sU0, B.op2(::Op::Mul, vi, sDu));
-        for (int k = 0; k < 4; ++k) {
-            if (k) uk = B.op2(::Op::Add, uk, sDu);
-            ::Inst* qk = B.op2(::Op::ShrA, B.op2(::Op::Add, uk, B.c(0x80)), B.c(8));
-            ::Inst* ik = B.op2(::Op::ShrA, qk, B.c(8));
-            ::Inst* off = B.op2(::Op::Shl, ik, B.c(2));
-            ::Inst* xfk = B.op2(::Op::And, qk, B.c(0xff));
-            // Single 64-bit load fetches adjacent (p0, p1) from row0 and (p2, p3) from row1.
-            ::Inst* pair0 = B.loadRaw(8, B.op2(::Op::Add, src0Row, off));
-            ::Inst* pair1 = B.loadRaw(8, B.op2(::Op::Add, src1Row, off));
-            B.storeRaw(4, B.ptrAdd(p0Slot, k * 4), pair0);
-            B.storeRaw(4, B.ptrAdd(p1Slot, k * 4), B.op2(::Op::ShrL, pair0, B.c(32)));
-            B.storeRaw(4, B.ptrAdd(p2Slot, k * 4), pair1);
-            B.storeRaw(4, B.ptrAdd(p3Slot, k * 4), B.op2(::Op::ShrL, pair1, B.c(32)));
-            B.storeRaw(4, B.ptrAdd(xfSlot, k * 4), xfk);
-        }
-        auto vld = [&](::Inst* addr) {
-            ::Inst* ld = f->newInst(::Op::VLoad, IT_V32, bBBody, IRFunc::zeroLoc, addr, vl);
-            ld->size = 4;
-            return B.add(ld);
-        };
-        auto vop2 = [&](::Op o, ::Inst* a, ::Inst* b) { return B.add(f->newInst(o, IT_V32, bBBody, IRFunc::zeroLoc, a, b)); };
-        ::Inst* vp0 = vld(p0Slot);
-        ::Inst* vp1 = vld(p1Slot);
-        ::Inst* vp2 = vld(p2Slot);
-        ::Inst* vp3 = vld(p3Slot);
-        ::Inst* vxf = vld(xfSlot);
-        ::Inst* vixf = vop2(::Op::Sub, v256, vxf);
-        ::Inst* vw0 = vop2(::Op::Mul, vixf, viyf);
-        ::Inst* vw1 = vop2(::Op::Mul, vxf, viyf);
-        ::Inst* vw2 = vop2(::Op::Mul, vixf, vyf);
-        ::Inst* vw3 = vop2(::Op::Mul, vxf, vyf);
-        ::Inst* vOut = nullptr;
-        const bool srcHasA = src_fmt == Fmt2d::kArgb8888;
-        const int nch = (dst_fmt == Fmt2d::kArgb8888 && srcHasA) ? 4 : 3;
-        for (int c = 0; c < nch; ++c) {
-            const int sh = c * 8;
-            auto ch = [&](::Inst* v) { return sh ? vop2(::Op::And, vop2(::Op::ShrL, v, B.c(sh)), vFF) : vop2(::Op::And, v, vFF); };
-            ::Inst* acc = vHalf;
-            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp0), vw0));
-            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp1), vw1));
-            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp2), vw2));
-            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp3), vw3));
-            ::Inst* res = vop2(::Op::ShrL, acc, B.c(16));
-            ::Inst* placed = sh ? vop2(::Op::Shl, res, B.c(sh)) : res;
-            vOut = c == 0 ? placed : vop2(::Op::Or, vOut, placed);
-        }
-        if (dst_fmt == Fmt2d::kArgb8888 && !srcHasA)
-            vOut = vop2(::Op::Or, vOut, vsplat(B.c(static_cast<i64>(0xff000000u))));
-        ::Inst* dAddr = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, vi, B.c(2)));
-        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bBBody, IRFunc::zeroLoc, dAddr, vOut, vl);
-        vst->size = 4;
-        B.add(vst);
-        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
-        B.br(bBLoop);
     } else {
         B.br(bLoop);
     }
@@ -626,13 +792,97 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     B.bb = bBody;
     if (solidPacked) {
         B.storePixel(dstRow, idx, solidPacked, df);
+    } else if (fastNearest) {
+        ::Inst* uFp = B.loadRaw(sizeof(size_t), sUSlot);
+        ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
+        B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, false, srcInBounds, i0, i1, xf);
+        B.storeRaw(sizeof(size_t), sUSlot, B.op2(::Op::Add, uFp, sDu));
+        B.storePixel(dstRow, idx, B.loadPixel(src0Row, i0, sf), df);
+    } else if (swarOver) {
+        ::Inst* spx = nullptr;
+        if (srcSampled) {
+            ::Inst* uFp = B.loadRaw(sizeof(size_t), sUSlot);
+            ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
+            B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, false, srcInBounds, i0, i1, xf);
+            B.storeRaw(sizeof(size_t), sUSlot, B.op2(::Op::Add, uFp, sDu));
+            spx = B.loadRaw(4, B.op2(::Op::Add, src0Row, B.op2(::Op::Shl, i0, B.c(2))));
+        } else {
+            spx = B.loadRaw(4, B.op2(::Op::Add, src0Row, B.op2(::Op::Shl, idx, B.c(2))));
+        }
+        Block* bNonZero = f->newBlock(nullptr);
+        Block* bOpaque = f->newBlock(nullptr);
+        Block* bBlend = f->newBlock(nullptr);
+        Block* bNext = f->newBlock(nullptr);
+        B.condBr(B.op2(::Op::Eq, spx, B.c(0)), bNext, bNonZero);
+
+        B.bb = bNonZero;
+        ::Inst* sa = B.op2(::Op::ShrL, spx, B.c(24));
+        B.condBr(B.op2(::Op::Eq, sa, B.c(255)), bOpaque, bBlend);
+
+        B.bb = bOpaque;
+        ::Inst* dAddrO = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, idx, B.c(2)));
+        B.storeRaw(4, dAddrO, dstHasA ? spx : B.op2(::Op::And, spx, c00FFFFFF));
+        B.br(bNext);
+
+        B.bb = bBlend;
+        ::Inst* dAddrB = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, idx, B.c(2)));
+        ::Inst* dpx = B.loadRaw(4, dAddrB);
+        ::Inst* outPx = is64 ? swar64_over(B, spx, dpx, dstHasA, cM64, c80_64, c01_64, c00FF, cHiM)
+                             : swar_over_scalar(B, spx, dpx, dstHasA, c00FF, c0080, c0100);
+        B.storeRaw(4, dAddrB, outPx);
+        B.br(bNext);
+
+        B.bb = bNext;
+    } else if (swarBilin) {
+        ::Inst* uFp = B.loadRaw(sizeof(size_t), sUSlot);
+        ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
+        B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, true, srcInBounds, i0, i1, xf);
+        B.storeRaw(sizeof(size_t), sUSlot, B.op2(::Op::Add, uFp, sDu));
+        ::Inst* off0 = B.op2(::Op::Shl, i0, B.c(2));
+        ::Inst *p0 = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
+        if (is64 && srcInBounds) {
+            ::Inst* pair0 = B.loadRaw(8, B.op2(::Op::Add, src0Row, off0));
+            ::Inst* pair1 = B.loadRaw(8, B.op2(::Op::Add, src1Row, off0));
+            p0 = pair0;
+            p1 = B.op2(::Op::ShrL, pair0, B.c(32));
+            p2 = pair1;
+            p3 = B.op2(::Op::ShrL, pair1, B.c(32));
+        } else {
+            ::Inst* off1 = B.op2(::Op::Shl, i1, B.c(2));
+            p0 = B.loadRaw(4, B.op2(::Op::Add, src0Row, off0));
+            p1 = B.loadRaw(4, B.op2(::Op::Add, src0Row, off1));
+            p2 = B.loadRaw(4, B.op2(::Op::Add, src1Row, off0));
+            p3 = B.loadRaw(4, B.op2(::Op::Add, src1Row, off1));
+        }
+        ::Inst* dAddr = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, idx, B.c(2)));
+        if (is64) {
+            ::Inst* s64 = swar64_bilin_unpacked(B, p0, p1, p2, p3, xf, syF, iyF, cM64, c80_64, c00FF, cHiM);
+            if (op == CompOp::kOver) {
+                ::Inst* dpx = B.loadRaw(4, dAddr);
+                ::Inst* sa = B.op2(::Op::ShrL, s64, B.c(48));
+                B.storeRaw(4, dAddr, swar64_over_unpacked(B, s64, sa, dpx, dstHasA, cM64, c80_64, c01_64, c00FF, cHiM));
+            } else {
+                ::Inst* spx = swar64_pack(B, s64, dstHasA, c00FF, cHiM);
+                if (!srcHasA && dstHasA) spx = B.op2(::Op::Or, spx, B.c(static_cast<i64>(0xff000000u)));
+                B.storeRaw(4, dAddr, spx);
+            }
+        } else {
+            ::Inst* spx = swar_bilin_scalar(B, p0, p1, p2, p3, xf, syF, iyF, srcHasA, dstHasA, op == CompOp::kSrc, c00FF, c0080);
+            if (op == CompOp::kOver) {
+                ::Inst* dpx = B.loadRaw(4, dAddr);
+                B.storeRaw(4, dAddr, swar_over_scalar(B, spx, dpx, dstHasA, c00FF, c0080, c0100));
+            } else {
+                B.storeRaw(4, dAddr, spx);
+            }
+        }
     } else {
         RGBA s = col;
         if (hasSrc) {
             if (useSrcFp) {
-                ::Inst* uFp = B.op2(::Op::Add, sU0, B.op2(::Op::Mul, idx, sDu));
+                ::Inst* uFp = B.loadRaw(sizeof(size_t), sUSlot);
                 ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
                 B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, srcLinear, srcInBounds, i0, i1, xf);
+                B.storeRaw(sizeof(size_t), sUSlot, B.op2(::Op::Add, uFp, sDu));
                 if (srcLinear) s = read_bilinear_fp(B, src0Row, src1Row, i0, i1, xf, syF, sf);
                 else s = unpack_px(B, B.loadPixel(src0Row, i0, sf), sf);
             } else {
@@ -655,9 +905,10 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         if (hasMask) {
             ::Inst* ma = nullptr;
             if (useMskFp) {
-                ::Inst* uFp = B.op2(::Op::Add, mU0, B.op2(::Op::Mul, idx, mDu));
+                ::Inst* uFp = B.loadRaw(sizeof(size_t), mUSlot);
                 ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
                 B.fixedTap(uFp, mLoFp, mHiFp, mHiMax, mskLinear, mskInBounds, i0, i1, xf);
+                B.storeRaw(sizeof(size_t), mUSlot, B.op2(::Op::Add, uFp, mDu));
                 if (mskLinear) ma = read_bilinear_fp(B, msk0Row, msk1Row, i0, i1, xf, myF, mf).a;
                 else ma = unpack_px(B, B.loadPixel(msk0Row, i0, mf), mf).a;
             } else {
@@ -846,6 +1097,293 @@ FillRowFn lookup_fill(uint8_t bytes) {
 CopyRowFn lookup_copy() {
     return reinterpret_cast<CopyRowFn>(gRowCache.get(kCopyKey, "sw2d_copy_row", [](IRModule& M, const Target& T) {
         return emit_row_fn(M, T, "sw2d_copy_row", 1, true);
+    }));
+}
+
+namespace {
+
+bool emit_hlerp_ir(IRModule& M, const Target& T, bool srcHasA, bool inBounds) {
+    if (T.bigEndian) return false;
+    const bool is64 = T.wordBits() >= 64;
+    const u8 fpBytes = is64 ? 8 : 4;
+
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw2d_hlerp");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    f->paramTy.push(IT_W);
+    f->nparams = 1;
+    M.funcs.push(f);
+
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
+
+    Builder B{f, bEntry, false};
+    ::Inst* args = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    args->imm = 0;
+    ::Inst* dst = B.loadRaw(sizeof(void*), B.ptrAdd(args, offsetof(HLerpArgs, dst)));
+    ::Inst* src = B.loadRaw(sizeof(void*), B.ptrAdd(args, offsetof(HLerpArgs, src)));
+    ::Inst* u0 = B.loadRaw(fpBytes, B.ptrAdd(args, offsetof(HLerpArgs, u0)), true);
+    ::Inst* du = B.loadRaw(fpBytes, B.ptrAdd(args, offsetof(HLerpArgs, du)), true);
+    ::Inst* loFp = inBounds ? nullptr : B.op2(::Op::Shl, B.loadRaw(4, B.ptrAdd(args, offsetof(HLerpArgs, lo)), true), B.c(16));
+    ::Inst* hiMax = inBounds ? nullptr : B.loadRaw(4, B.ptrAdd(args, offsetof(HLerpArgs, hi)), true);
+    ::Inst* hiFp = inBounds ? nullptr : B.op2(::Op::Shl, B.op2(::Op::Sub, hiMax, B.c(1)), B.c(16));
+    ::Inst* n = B.loadRaw(4, B.ptrAdd(args, offsetof(HLerpArgs, n)));
+
+    ::Inst* c00FF = B.c(0x00ff00ff);
+    ::Inst* c0080 = B.c(0x00800080);
+    ::Inst* cM64 = is64 ? B.c(static_cast<i64>(0x00ff00ff00ff00ffull)) : nullptr;
+    ::Inst* c80_64 = is64 ? B.c(static_cast<i64>(0x0080008000800080ull)) : nullptr;
+    ::Inst* cHiM = is64 ? B.c(static_cast<i64>(0xff00ff00u)) : nullptr;
+    ::Inst* cOpaqueA = !srcHasA ? B.c(static_cast<i64>(0xff000000u)) : nullptr;
+
+    ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
+    ::Inst* uSlot = B.slot(sizeof(size_t), sizeof(size_t));
+    B.storeRaw(sizeof(size_t), iSlot, B.c(0));
+    B.storeRaw(sizeof(size_t), uSlot, u0);
+
+    auto emit_one = [&](::Inst* u, ::Inst*& outU) -> ::Inst* {
+        ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
+        B.fixedTap(u, loFp, hiFp, hiMax, true, inBounds, i0, i1, xf);
+        outU = B.op2(::Op::Add, u, du);
+        ::Inst* off0 = B.op2(::Op::Shl, i0, B.c(2));
+        ::Inst *p0 = nullptr, *p1 = nullptr;
+        if (is64 && inBounds) {
+            ::Inst* pair = B.loadRaw(8, B.op2(::Op::Add, src, off0));
+            p0 = pair;
+            p1 = B.op2(::Op::ShrL, pair, B.c(32));
+        } else {
+            p0 = B.loadRaw(4, B.op2(::Op::Add, src, off0));
+            p1 = B.loadRaw(4, B.op2(::Op::Add, src, B.op2(::Op::Shl, i1, B.c(2))));
+        }
+        ::Inst* ixf = B.op2(::Op::Sub, B.c(256), xf);
+        ::Inst* outPx = nullptr;
+        if (is64) {
+            ::Inst* s = B.op2(::Op::Add, B.op2(::Op::Mul, swar64_unpack(B, p0, c00FF, cHiM), ixf),
+                              B.op2(::Op::Mul, swar64_unpack(B, p1, c00FF, cHiM), xf));
+            ::Inst* r = B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, s, c80_64), B.c(8)), cM64);
+            outPx = swar64_pack(B, r, srcHasA, c00FF, cHiM);
+        } else {
+            auto mix = [&](::Inst* a, ::Inst* b) {
+                ::Inst* s = B.op2(::Op::Add, B.op2(::Op::Mul, a, ixf), B.op2(::Op::Mul, b, xf));
+                return B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, s, c0080), B.c(8)), c00FF);
+            };
+            ::Inst* rb = mix(B.op2(::Op::And, p0, c00FF), B.op2(::Op::And, p1, c00FF));
+            ::Inst* ag = mix(B.op2(::Op::And, B.op2(::Op::ShrL, p0, B.c(8)), c00FF),
+                             B.op2(::Op::And, B.op2(::Op::ShrL, p1, B.c(8)), c00FF));
+            if (!srcHasA) ag = B.op2(::Op::And, ag, B.c(0xff));
+            outPx = B.op2(::Op::Or, rb, B.op2(::Op::Shl, ag, B.c(8)));
+        }
+        if (cOpaqueA) outPx = B.op2(::Op::Or, outPx, cOpaqueA);
+        return outPx;
+    };
+
+    if (inBounds) {
+        Block* bU4Loop = f->newBlock(nullptr);
+        Block* bU4Body = f->newBlock(nullptr);
+        B.br(bU4Loop);
+
+        B.bb = bU4Loop;
+        ::Inst* vi = B.loadRaw(sizeof(size_t), iSlot);
+        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), n), bU4Body, bLoop);
+
+        B.bb = bU4Body;
+        ::Inst* u = B.loadRaw(sizeof(size_t), uSlot);
+        ::Inst* dBase = B.op2(::Op::Add, dst, B.op2(::Op::Shl, vi, B.c(2)));
+        for (int k = 0; k < 4; ++k) {
+            ::Inst* px = emit_one(u, u);
+            B.storeRaw(4, B.ptrAdd(dBase, k * 4), px);
+        }
+        B.storeRaw(sizeof(size_t), uSlot, u);
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
+        B.br(bU4Loop);
+    } else {
+        B.br(bLoop);
+    }
+
+    B.bb = bLoop;
+    ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
+    B.condBr(B.op2(::Op::LtU, idx, n), bBody, bExit);
+
+    B.bb = bBody;
+    ::Inst* u = B.loadRaw(sizeof(size_t), uSlot);
+    ::Inst* outPx = emit_one(u, u);
+    B.storeRaw(sizeof(size_t), uSlot, u);
+    B.storeRaw(4, B.op2(::Op::Add, dst, B.op2(::Op::Shl, idx, B.c(2))), outPx);
+    B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(1)));
+    B.br(bLoop);
+
+    B.bb = bExit;
+    B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
+    return true;
+}
+
+bool emit_vblend_ir(IRModule& M, const Target& T, CompOp op, bool dstHasA) {
+    if (T.bigEndian) return false;
+    const bool is64 = T.wordBits() >= 64;
+    const bool isOver = op == CompOp::kOver;
+    const bool hasVec16 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16;
+    const bool useVecV16 = hasVec16 && (T.elfMachine == 3 || T.elfMachine == 62 || T.elfMachine == 183) &&
+                           T.vec.width(IT_V16) == 16 && T.vec.width(IT_V8) == 16 &&
+                           (T.vec.caps[1] & VC_MUL) && (T.vec.caps[0] & VC_USAT);
+
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw2d_vblend");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    f->paramTy.push(IT_W);
+    f->nparams = 1;
+    M.funcs.push(f);
+
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
+
+    Builder B{f, bEntry, false};
+    ::Inst* args = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    args->imm = 0;
+    ::Inst* dst = B.loadRaw(sizeof(void*), B.ptrAdd(args, offsetof(VBlendArgs, dst)));
+    ::Inst* row0 = B.loadRaw(sizeof(void*), B.ptrAdd(args, offsetof(VBlendArgs, row0)));
+    ::Inst* row1 = B.loadRaw(sizeof(void*), B.ptrAdd(args, offsetof(VBlendArgs, row1)));
+    ::Inst* yf = B.loadRaw(4, B.ptrAdd(args, offsetof(VBlendArgs, yf)));
+    ::Inst* iyf = B.op2(::Op::Sub, B.c(256), yf);
+    ::Inst* n = B.loadRaw(4, B.ptrAdd(args, offsetof(VBlendArgs, n)));
+
+    ::Inst* c00FF = B.c(0x00ff00ff);
+    ::Inst* c0080 = B.c(0x00800080);
+    ::Inst* c0100 = B.c(0x01000100);
+    ::Inst* cM64 = is64 ? B.c(static_cast<i64>(0x00ff00ff00ff00ffull)) : nullptr;
+    ::Inst* c80_64 = is64 ? B.c(static_cast<i64>(0x0080008000800080ull)) : nullptr;
+    ::Inst* c01_64 = is64 ? B.c(static_cast<i64>(0x0100010001000100ull)) : nullptr;
+    ::Inst* cHiM = is64 ? B.c(static_cast<i64>(0xff00ff00u)) : nullptr;
+
+    ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
+    B.storeRaw(sizeof(size_t), iSlot, B.c(0));
+
+    if (useVecV16) {
+        Block* bVLoop = f->newBlock(nullptr);
+        Block* bVBody = f->newBlock(nullptr);
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
+        auto vsplat32 = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
+        auto vsplat16 = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V16, bEntry, IRFunc::zeroLoc, sc)); };
+        ::Inst* vFF = isOver ? vsplat32(B.c(0xff)) : nullptr;
+        ::Inst* v00FF = vsplat32(B.c(0x00ff00ff));
+        ::Inst* v16_128 = vsplat16(B.c(128));
+        ::Inst* v16_yf = vsplat16(yf);
+        ::Inst* v16_iyf = vsplat16(iyf);
+        ::Inst* v00FFFFFF = dstHasA ? nullptr : vsplat32(B.c(0x00ffffff));
+        B.br(bVLoop);
+
+        B.bb = bVLoop;
+        ::Inst* vi = B.loadRaw(sizeof(size_t), iSlot);
+        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), n), bVBody, bLoop);
+
+        B.bb = bVBody;
+        auto vop2 = [&](u8 ty, ::Op o, ::Inst* a, ::Inst* b) {
+            return B.add(f->newInst(o, ty, bVBody, IRFunc::zeroLoc, a, b));
+        };
+        auto bcast = [&](u8 ty, ::Inst* a) {
+            return B.add(f->newInst(::Op::Bitcast, ty, bVBody, IRFunc::zeroLoc, a));
+        };
+        auto vld = [&](::Inst* addr) {
+            ::Inst* ld = f->newInst(::Op::VLoad, IT_V32, bVBody, IRFunc::zeroLoc, addr, vl);
+            ld->size = 4;
+            return B.add(ld);
+        };
+        ::Inst* off = B.op2(::Op::Shl, vi, B.c(2));
+        ::Inst* vr0 = vld(B.op2(::Op::Add, row0, off));
+        ::Inst* vr1 = vld(B.op2(::Op::Add, row1, off));
+        auto lerp16 = [&](::Inst* a32, ::Inst* b32) {
+            ::Inst* s = vop2(IT_V16, ::Op::Add, vop2(IT_V16, ::Op::Mul, bcast(IT_V16, a32), v16_iyf),
+                             vop2(IT_V16, ::Op::Mul, bcast(IT_V16, b32), v16_yf));
+            return bcast(IT_V32, vop2(IT_V16, ::Op::ShrL, vop2(IT_V16, ::Op::Add, s, v16_128), B.c(8)));
+        };
+        ::Inst* rRB = lerp16(vop2(IT_V32, ::Op::And, vr0, v00FF), vop2(IT_V32, ::Op::And, vr1, v00FF));
+        ::Inst* rAG = lerp16(vop2(IT_V32, ::Op::And, vop2(IT_V32, ::Op::ShrL, vr0, B.c(8)), v00FF),
+                             vop2(IT_V32, ::Op::And, vop2(IT_V32, ::Op::ShrL, vr1, B.c(8)), v00FF));
+        ::Inst* vs = vop2(IT_V32, ::Op::Or, rRB, vop2(IT_V32, ::Op::Shl, rAG, B.c(8)));
+        ::Inst* dAddr = B.op2(::Op::Add, dst, off);
+        ::Inst* vOut = vs;
+        if (isOver) {
+            ::Inst* vd = vld(dAddr);
+            vOut = swar_over_vec4_v16(B, vs, vd, dstHasA, vFF, v00FF, v16_128, v00FFFFFF);
+        } else if (!dstHasA) {
+            vOut = vop2(IT_V32, ::Op::And, vs, v00FFFFFF);
+        }
+        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVBody, IRFunc::zeroLoc, dAddr, vOut, vl);
+        vst->size = 4;
+        B.add(vst);
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
+        B.br(bVLoop);
+    } else {
+        B.br(bLoop);
+    }
+
+    B.bb = bLoop;
+    ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
+    B.condBr(B.op2(::Op::LtU, idx, n), bBody, bExit);
+
+    B.bb = bBody;
+    ::Inst* off = B.op2(::Op::Shl, idx, B.c(2));
+    ::Inst* p0 = B.loadRaw(4, B.op2(::Op::Add, row0, off));
+    ::Inst* p1 = B.loadRaw(4, B.op2(::Op::Add, row1, off));
+    ::Inst* dAddr = B.op2(::Op::Add, dst, off);
+    if (is64) {
+        ::Inst* s = B.op2(::Op::Add, B.op2(::Op::Mul, swar64_unpack(B, p0, c00FF, cHiM), iyf),
+                          B.op2(::Op::Mul, swar64_unpack(B, p1, c00FF, cHiM), yf));
+        ::Inst* r64 = B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, s, c80_64), B.c(8)), cM64);
+        if (isOver) {
+            ::Inst* dpx = B.loadRaw(4, dAddr);
+            ::Inst* sa = B.op2(::Op::ShrL, r64, B.c(48));
+            B.storeRaw(4, dAddr, swar64_over_unpacked(B, r64, sa, dpx, dstHasA, cM64, c80_64, c01_64, c00FF, cHiM));
+        } else {
+            B.storeRaw(4, dAddr, swar64_pack(B, r64, dstHasA, c00FF, cHiM));
+        }
+    } else {
+        auto mix = [&](::Inst* a, ::Inst* b) {
+            ::Inst* s = B.op2(::Op::Add, B.op2(::Op::Mul, a, iyf), B.op2(::Op::Mul, b, yf));
+            return B.op2(::Op::And, B.op2(::Op::ShrL, B.op2(::Op::Add, s, c0080), B.c(8)), c00FF);
+        };
+        ::Inst* rb = mix(B.op2(::Op::And, p0, c00FF), B.op2(::Op::And, p1, c00FF));
+        ::Inst* ag = mix(B.op2(::Op::And, B.op2(::Op::ShrL, p0, B.c(8)), c00FF),
+                         B.op2(::Op::And, B.op2(::Op::ShrL, p1, B.c(8)), c00FF));
+        if (!isOver && !dstHasA) ag = B.op2(::Op::And, ag, B.c(0xff));
+        ::Inst* spx = B.op2(::Op::Or, rb, B.op2(::Op::Shl, ag, B.c(8)));
+        if (isOver) {
+            ::Inst* dpx = B.loadRaw(4, dAddr);
+            B.storeRaw(4, dAddr, swar_over_scalar(B, spx, dpx, dstHasA, c00FF, c0080, c0100));
+        } else {
+            B.storeRaw(4, dAddr, spx);
+        }
+    }
+    B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(1)));
+    B.br(bLoop);
+
+    B.bb = bExit;
+    B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
+    return true;
+}
+
+} // namespace
+
+HLerpFn lookup_hlerp(bool srcHasA, bool inBounds) {
+    const uint64_t key = (4ull << 48) | (uint64_t{srcHasA} << 1) | uint64_t{inBounds};
+    return reinterpret_cast<HLerpFn>(gCache.get(key, "sw2d_hlerp", [=](IRModule& M, const Target& T) {
+        return emit_hlerp_ir(M, T, srcHasA, inBounds);
+    }));
+}
+
+VBlendFn lookup_vblend(CompOp op, bool dstHasA) {
+    const uint64_t key = (5ull << 48) | (static_cast<uint64_t>(op) << 1) | uint64_t{dstHasA};
+    return reinterpret_cast<VBlendFn>(gCache.get(key, "sw2d_vblend", [=](IRModule& M, const Target& T) {
+        return emit_vblend_ir(M, T, op, dstHasA);
     }));
 }
 
