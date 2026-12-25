@@ -104,6 +104,30 @@ struct Ctx {
     bool none = false;
 };
 
+// Combiner stages of the two units; one constant colour for both. Unit 1 alone runs in the first stage: one rounding
+// less of the primary colour
+void combiners(const FbDev* dev, const pipe::Fixed& f, uint32_t units, Ctx& c) {
+    bool constant[2] = {};
+    for (uint32_t s = 0; s < 2; ++s) {
+        const uint32_t u = (units & 3u) == 2u ? s + 1 : s;
+        Combiner cb{dev, s, u};
+        if (u > 1 || !(units >> u & 1u)) {
+            const uint32_t pass = (s ? kCbPrevious : kCbPrimary) << 2 | (kCbZero << 2 | kCbInverse) << 8 | kCbZero << 18 | kCbZero << 26 | kCbMapIdentity;
+            c.comb_a[s] = c.comb_c[s] = pass;
+            continue;
+        }
+        const abi::PipeTexEnv& e = f.unit[u].env;
+        c.comb_c[s] = cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false);
+        c.comb_a[s] = cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true);
+        if (!cb.ok) note(dev, "texture environment");
+        for (uint32_t k = 0; k < 4; ++k)
+            constant[u] |= (c.comb_c[s] >> (8 * k + 2) & 7u) == kCbConstant || (c.comb_a[s] >> (8 * k + 2) & 7u) == kCbConstant;
+    }
+    if (constant[0] && constant[1] && fixed::pack_constant(f.unit[0].env.constant) != fixed::pack_constant(f.unit[1].env.constant))
+        note(dev, "texture environment colour of each unit");
+    c.factor = fixed::pack_constant(f.unit[constant[0] || !constant[1] ? 0 : 1].env.constant);
+}
+
 uint32_t blend_code(PipeBlendFactor f) {
     switch (f) {
     case PipeBlendFactor::kZero: return 1;
@@ -258,29 +282,9 @@ bool build(RivaDev* d, const pipe::State& st, Ctx& c, bool touch = true) {
         c.blend |= kBlFog, c.fog = fixed::pack_constant(fog);
     }
 
-    // Combiner stages of the two units; one constant colour for both
     const uint32_t units = tnl::tex_units(st);
     if (units & ~3u) note(dev, "texture units");
-    bool constant[2] = {};
-    // unit 1 alone runs in the first stage: one rounding less of the primary colour
-    for (uint32_t s = 0; s < 2; ++s) {
-        const uint32_t u = (units & 3u) == 2u ? s + 1 : s;
-        Combiner cb{dev, s, u};
-        if (u > 1 || !(units >> u & 1u)) {
-            const uint32_t pass = (s ? kCbPrevious : kCbPrimary) << 2 | (kCbZero << 2 | kCbInverse) << 8 | kCbZero << 18 | kCbZero << 26 | kCbMapIdentity;
-            c.comb_a[s] = c.comb_c[s] = pass;
-            continue;
-        }
-        const abi::PipeTexEnv& e = f.unit[u].env;
-        c.comb_c[s] = cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false);
-        c.comb_a[s] = cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true);
-        if (!cb.ok) note(dev, "texture environment");
-        for (uint32_t k = 0; k < 4; ++k)
-            constant[u] |= (c.comb_c[s] >> (8 * k + 2) & 7u) == kCbConstant || (c.comb_a[s] >> (8 * k + 2) & 7u) == kCbConstant;
-    }
-    if (constant[0] && constant[1] && fixed::pack_constant(f.unit[0].env.constant) != fixed::pack_constant(f.unit[1].env.constant))
-        note(dev, "texture environment colour of each unit");
-    c.factor = fixed::pack_constant(f.unit[constant[0] || !constant[1] ? 0 : 1].env.constant);
+    combiners(dev, f, units, c);
     c.units = units & 3u;
     bool tex_bound = false;
     for (uint32_t s = 0; s < 2; ++s)
@@ -381,6 +385,13 @@ bool clear_tris(RivaDev* d, const pipe::State& st, const pipe::Clear& clr, bool 
 bool riva_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) { return riva_clear(self, st, clr, clear_tris); }
 
 } // namespace
+
+void nv04_combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods) {
+    Ctx c;
+    combiners(dev, f, units & 3u, c);
+    for (uint32_t s = 0; s < 2; ++s) methods[tri_combine_a(s) / 4] = c.comb_a[s], methods[tri_combine_c(s) / 4] = c.comb_c[s];
+    methods[kTriFactor / 4] = c.factor;
+}
 
 // The state of a clear by two triangles: depth ALWAYS, stencil REPLACE, the colour as vertex colour, no blending;
 // data holds the six vertices of b

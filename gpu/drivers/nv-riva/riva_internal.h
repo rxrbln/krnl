@@ -122,6 +122,7 @@ void kelvin_pipe(FbDev& b);
 uint32_t kelvin_hierz_bytes(const RivaDev* d);
 
 // The register combiner words the draw path emits for the environment of the units, into methods[method / 4]
+void nv04_combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods);
 namespace celsius {
 void combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods);
 }

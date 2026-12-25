@@ -98,6 +98,49 @@ template <class M> bool fragment_tcl(M& md, void (*methods)(const fb::FbDev*, co
     return true;
 }
 
+// NV04: the combiner words of the draw path through the model's two stages, each rounded to 8 bits
+bool fragment_nv04(const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+    std::vector<uint32_t> m(0x400 / 4);
+    R::nv04_combiner_methods(dev(), *st.ff, units, m.data());
+    using Rgba = emu::Card::Rgba;
+    auto to8 = [](const emu::Color& c) {
+        Rgba o;
+        for (int k = 0; k < 4; ++k) o.c[k] = static_cast<uint32_t>(std::lround(c.c[k] * 255));
+        return o;
+    };
+    Rgba src[8] = {}, c = to8(primary);
+    src[R::kCbConstant] = emu::Card::argb(m[R::kTriFactor / 4]), src[R::kCbPrimary] = c;
+    src[R::kCbTexture0] = to8(tex[0]), src[R::kCbTexture1] = to8(tex[1]);
+    double prim[4];
+    for (int k = 0; k < 4; ++k) prim[k] = c.c[k];
+    for (uint32_t s = 0; s < 2; ++s) {
+        src[R::kCbPrevious] = c;
+        for (int k = 0; k < 3; ++k) c.c[k] = g_emu.combine(m[R::tri_combine_c(s) / 4], s, k, src, prim);
+        c.c[3] = g_emu.combine(m[R::tri_combine_a(s) / 4], s, 3, src, prim);
+    }
+    for (int k = 0; k < 4; ++k) out.c[k] = c.c[k] / 255.0;
+    return true;
+}
+
+// NV04: COMBINE_COLOR and COMBINE_ALPHA make MAP(a0 a1 + a2 a3) of ZERO, CONSTANT (one COMBINE_FACTOR for both
+// stages), PRIMARY, PREVIOUS, TEXTURE0 and 1, each inverted or (colour) its alpha; MAP identity, x2, x4, -0.5 and
+// (x - 0.5) x 2 (nv4_3d.xml:39-56, 271-297): no SUBTRACT, DOT3, ADD_SIGNED at x4, nor two units of two constants
+bool env_noted_nv04(const P::Fixed& f, uint32_t units) {
+    bool constant[2] = {};
+    for (uint32_t u = 0; u < 2; ++u) {
+        if (!(units >> u & 1)) continue;
+        const abi::PipeTexEnv& e = f.unit[u].env;
+        for (int a = 0; a < 2; ++a) {
+            const auto op = static_cast<PipeEnvOp>(a ? e.op_a : e.op_rgb);
+            const uint32_t shift = a ? e.shift_a : e.shift_rgb, *src = a ? e.src_a : e.src_rgb;
+            if (op == PipeEnvOp::kSubtract || op == PipeEnvOp::kDot3Rgb || op == PipeEnvOp::kDot3Rgba || (op == PipeEnvOp::kAddSigned && shift == 2)) return true;
+            const uint32_t n = op == PipeEnvOp::kReplace ? 1 : op == PipeEnvOp::kInterpolate ? 3 : 2;
+            for (uint32_t k = 0; k < n; ++k) constant[u] |= src[k] == static_cast<uint32_t>(abi::PipeEnvSrc::kConstant);
+        }
+    }
+    return constant[0] && constant[1] && argb(f.unit[0].env.constant) != argb(f.unit[1].env.constant);
+}
+
 void open_card() {
     g_nv03 = g_chipset == 0x03;
     if (g_nv03) return open_nv3();
@@ -153,7 +196,10 @@ void open_card() {
     };
     // each combiner stage rounds its registers to 1/255; INTERPOLATE at scale 4 in the last of four stages takes the
     // earlier stages' rounding eight times: 6.3/255 measured (300 rounds), a step more
-    g_rig.place = nullptr, g_rig.fragment = nullptr, g_rig.env_error = 7.3 / 255;
+    g_rig.place = nullptr, g_rig.fragment = fragment_nv04, g_rig.env_noted = env_noted_nv04, g_rig.env_error = 7.3 / 255;
+    // NV04: the first stage's 8 bit result in both products of the second at scale 4: 4.2/255 measured, a step more
+    if (g_chipset < 0x10) g_rig.env_error = 5.2 / 255;
+    if (celsius() || kelvin()) g_rig.env_noted = nullptr; // every environment exact
     if (celsius()) { // two units with register combiners, every environment, a colour each
         g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
         // GL_CLAMP takes a border colour celsius has none of; the model sums the colours after the interpolators rounded them
@@ -572,7 +618,7 @@ int main(int argc, char** argv) {
         run("render to texture", [rounds] { test_render_to_texture(rounds); }), run("pictures", pictures);
         run("largest level", test_max_lod);
         if (kelvin()) run("DOT3_RGBA alpha", test_dot3_alpha);
-        if (celsius() || kelvin()) run("environments", [rounds] { test_env(std::max(rounds / 25, 2u)); });
+        run("environments", [rounds] { test_env(std::max(rounds / 25, 2u)); });
         if (g_count_notes) printf("%s notes:\n", card_name()), print_notes();
     }
     printf("RIVA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
