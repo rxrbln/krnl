@@ -307,6 +307,16 @@ bool build(RivaDev* d, const pipe::State& st, Ctx& c, bool touch = true) {
     return true;
 }
 
+template <class Put> void rc_emit(const Ctx& c, Put put) {
+    put(kv::kRcInAlpha, c.rc_in_a, kv::kMaxCombiners);
+    put(kv::kRcFinal0, c.rc_final, 2);
+    put(kv::kRcConstColor0, c.rc_const, kv::kMaxCombiners);
+    put(kv::kRcOutAlpha, c.rc_out_a, kv::kMaxCombiners);
+    put(kv::kRcInRgb, c.rc_in_rgb, kv::kMaxCombiners);
+    put(kv::kRcOutRgb, c.rc_out_rgb, kv::kMaxCombiners);
+    put(kv::kRcEnable, &c.rc_enable, 1);
+}
+
 void emit_target(RivaDev* d, const Ctx& c) {
     kn(d, kv::kRtHoriz, c.rt, 6);
     k1(d, kv::kClipHoriz, c.clip_h), k1(d, kv::kClipVert, c.clip_v);
@@ -345,13 +355,7 @@ void emit(RivaDev* d, const Ctx& c) {
         k1(d, kv::tex_filter(u), o.filter), k1(d, kv::tex_border(u), o.border);
     }
     k1(d, kv::kTexShaderOp, c.shader_op);
-    kn(d, kv::kRcInAlpha, c.rc_in_a, kv::kMaxCombiners);
-    kn(d, kv::kRcFinal0, c.rc_final, 2);
-    kn(d, kv::kRcConstColor0, c.rc_const, kv::kMaxCombiners);
-    kn(d, kv::kRcOutAlpha, c.rc_out_a, kv::kMaxCombiners);
-    kn(d, kv::kRcInRgb, c.rc_in_rgb, kv::kMaxCombiners);
-    kn(d, kv::kRcOutRgb, c.rc_out_rgb, kv::kMaxCombiners);
-    k1(d, kv::kRcEnable, c.rc_enable);
+    rc_emit(c, [d](uint32_t m, const uint32_t* v, uint32_t n) { kn(d, m, v, n); });
 }
 
 // Window positions times w through the identity: the engine divides and interpolates with w
@@ -478,6 +482,13 @@ bool kelvin_fixed_exact(FbDev* self, const pipe::State& st) {
 }
 
 } // namespace
+
+void combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods) {
+    Ctx c;
+    c.fog_on = f.fog != abi::PipeFog::kOff;
+    combiners(dev, f, units, pipe::color_sum(f), c);
+    rc_emit(c, [methods](uint32_t m, const uint32_t* v, uint32_t n) { __builtin_memcpy(methods + m / 4, v, n * 4); });
+}
 } // namespace kelvin
 
 uint32_t kelvin_hierz_bytes(const RivaDev* d) {

@@ -79,6 +79,25 @@ const char* card_name() {
 }
 void open_nv3();
 
+// test_env: the combiner words the draw path emits, through the class model's stages and final combiner
+template <class M> bool fragment_tcl(M& md, void (*methods)(const fb::FbDev*, const P::Fixed&, uint32_t, uint32_t*), const P::State& st, uint32_t units,
+                                     const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+    md.c = &g_emu;
+    std::fill(md.m.begin(), md.m.end(), 0u);
+    methods(dev(), *st.ff, units, md.m.data());
+    if (!md.combiners_ok()) return false;
+    typename M::Regs g;
+    for (int k = 0; k < 4; ++k) {
+        g.r[emu::TC::kRcPrimary].c[k] = primary.c[k];
+        for (uint32_t u = 0; u < g_rig.units; ++u) g.r[emu::TC::kRcTexture0 + u].c[k] = tex[u].c[k];
+    }
+    md.combine(g);
+    double o[4];
+    md.final(g, o);
+    for (int k = 0; k < 4; ++k) out.c[k] = o[k];
+    return true;
+}
+
 void open_card() {
     g_nv03 = g_chipset == 0x03;
     if (g_nv03) return open_nv3();
@@ -132,7 +151,9 @@ void open_card() {
                 if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
         }
     };
-    g_rig.place = nullptr;
+    // each combiner stage rounds its registers to 1/255; INTERPOLATE at scale 4 in the last of four stages takes the
+    // earlier stages' rounding eight times: 6.3/255 measured (300 rounds), a step more
+    g_rig.place = nullptr, g_rig.fragment = nullptr, g_rig.env_error = 7.3 / 255;
     if (celsius()) { // two units with register combiners, every environment, a colour each
         g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
         // GL_CLAMP takes a border colour celsius has none of; the model sums the colours after the interpolators rounded them
@@ -145,6 +166,10 @@ void open_card() {
             }
             if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
         };
+        g_rig.fragment = [](const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+            static emu::Celsius md;
+            return fragment_tcl(md, R::celsius::combiner_methods, st, units, primary, tex, out);
+        };
     }
     if (kelvin()) { // four units with register combiners, every environment, a colour each, the polygon stipple
         g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16, g_rig.cube_levels = true;
@@ -156,6 +181,10 @@ void open_card() {
         // a depth buffer keeps its format, as gpu-srv allocates them: Z16 apart from the compressed Z24S8 one
         g_rig.place = [](P::Surface& s) {
             if (s.fmt == PipeFmt::kZ16Unorm && s.mem.vram == g_rig.depth_at) s.mem.vram += 1u << 20;
+        };
+        g_rig.fragment = [](const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+            static emu::Kelvin md;
+            return fragment_tcl(md, R::kelvin::combiner_methods, st, units, primary, tex, out);
         };
     }
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
@@ -524,6 +553,7 @@ int main(int argc, char** argv) {
         run("render to texture", [rounds] { test_render_to_texture(rounds); }), run("pictures", pictures);
         run("largest level", test_max_lod);
         if (kelvin()) run("DOT3_RGBA alpha", test_dot3_alpha);
+        if (celsius() || kelvin()) run("environments", [rounds] { test_env(std::max(rounds / 25, 2u)); });
         if (g_count_notes) printf("%s notes:\n", card_name()), print_notes();
     }
     printf("RIVA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);

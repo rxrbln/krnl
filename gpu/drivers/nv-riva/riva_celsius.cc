@@ -390,6 +390,13 @@ void idle(RivaDev* d) {
 }
 
 } // namespace
+
+void combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods) {
+    Ctx c;
+    c.fog_on = f.fog != abi::PipeFog::kOff;
+    combiners(dev, f, units, pipe::color_sum(f), c);
+    __builtin_memcpy(methods + tcl::kRcInAlpha / 4, c.rc, sizeof(c.rc));
+}
 } // namespace celsius
 
 // nouveau's nv10_gr_init, the context of a new channel (nv10_gr_chan_new) in the registers, as no switch loads it
