@@ -597,6 +597,62 @@ void test_wpa2_psk_ccmp() {
     dlen = ccmp_decrypt_frame(ap_ptk + 32, next_tx.data(), 24, next_tx.data() + 24, next_tx.size() - 24, ap_dec, &tx_pn, nullptr);
     CHECK(dlen == 54 && tx_pn == 2);
 
+    // Offload owns only the cipher and MIC. Packet numbers still belong to the station.
+    sta.radio.tx_ccmp = [](void* ctx, const uint8_t* f, size_t n, const uint8_t* tk) {
+        CHECK(tk && n == 24 + 8 + 54 && (f[1] & 0x40));
+        CHECK(ccmp_pn(f + 24) == 3 && f[27] == 0x20);
+        CHECK(!std::memcmp(f + 32, kLlcSnapHdr, 6));
+        return MockRadio::tx_80211(ctx, f, n, false);
+    };
+    CHECK(sta.tx_eth(eth_tx, 60));
+    const auto ntx = mr.tx_log.size();
+    sta.radio.tx_ccmp = [](void*, const uint8_t*, size_t, const uint8_t*) { return false; };
+    CHECK(!sta.tx_eth(eth_tx, 60) && mr.tx_log.size() == ntx && sta.tx_pn == 5);
+    sta.radio.tx_ccmp = nullptr;
+    // AX200 firmware inserts both the packet number and the MIC.
+    sta.radio.firmware_pn = true;
+    sta.radio.tx_ccmp = [](void*, const uint8_t* f, size_t n, const uint8_t* tk) {
+        CHECK(tk && n == 24 + 54 && (f[1] & 0x40) && !std::memcmp(f + 24, kLlcSnapHdr, 6));
+        return true;
+    };
+    CHECK(sta.tx_eth(eth_tx, 60));
+    sta.radio.tx_ccmp = nullptr;
+    sta.radio.firmware_pn = false;
+
+    // Firmware leaves the IV and MIC in place around the verified plaintext.
+    ccmp_header(rx_tid0.data() + 26, 0, 51);
+    std::memcpy(rx_tid0.data() + 34, llc_rx, sizeof(llc_rx));
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 260);
+    CHECK(!sta.rx_eth_has_pending());
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 261, true);
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 60 && eth_rx[14] == 0xCC);
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 262, true);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_pn_unicast[0] == 51);
+
+    // A verified MPDU queued behind a software-decrypted one retains its own status.
+    BlockAck reorder{};
+    reorder.rx = true;
+    sta.radio.ba = &reorder;
+    wr_le16(rx_tid0.data() + 22, 1 << 4);
+    ccmp_header(rx_tid0.data() + 26, 0, 53);
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 263, true);
+    CHECK(!sta.rx_eth_has_pending());
+    auto first = make_ap_data_ccmp(bssid, sta_mac, bssid, ap_ptk + 32, 0, 52, llc_rx, sizeof(llc_rx), true, 0);
+    wr_le16(first.data() + 22, 0);
+    sta.rx_80211_frame(first.data(), first.size(), -42, 264);
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok));
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && sta.rx_pn_unicast[0] == 53);
+    sta.radio.ba = nullptr;
+
+    // MQ strips the MIC but retains the packet number for replay protection.
+    sta.radio.rx_mic_stripped = true;
+    ccmp_header(rx_tid0.data() + 26, 0, 54);
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size() - 8, -42, 265, true);
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 60);
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size() - 8, -42, 266, true);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_pn_unicast[0] == 54);
+    sta.radio.rx_mic_stripped = false;
+
     // Reconnect while connected to an uncached AP2 -> must deauth & scan!
     CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("OtherAP"), 7, 300) == 0);
     CHECK(sta.state == WifiState::kScanning);

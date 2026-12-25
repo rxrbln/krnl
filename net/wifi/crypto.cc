@@ -192,14 +192,7 @@ void wpa_derive_ptk(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t sp
 
 // --- CCMP ---
 
-size_t ccmp_encrypt_frame(const uint8_t tk[16], uint8_t key_id, uint64_t pn,
-                          const uint8_t* hdr, size_t hdr_len,
-                          const uint8_t* plain, size_t plain_len,
-                          uint8_t* out) {
-    uint8_t aad[30], nonce[13];
-    const size_t aad_len = build_ccmp_aad_nonce(hdr, hdr_len, pn, aad, nonce);
-    if (!aad_len) return 0;
-
+void ccmp_header(uint8_t out[8], uint8_t key_id, uint64_t pn) {
     // 8-byte CCMP header
     out[0] = static_cast<uint8_t>(pn);
     out[1] = static_cast<uint8_t>(pn >> 8);
@@ -209,9 +202,28 @@ size_t ccmp_encrypt_frame(const uint8_t tk[16], uint8_t key_id, uint64_t pn,
     out[5] = static_cast<uint8_t>(pn >> 24);
     out[6] = static_cast<uint8_t>(pn >> 32);
     out[7] = static_cast<uint8_t>(pn >> 40);
+}
 
+size_t ccmp_encrypt_frame(const uint8_t tk[16], uint8_t key_id, uint64_t pn,
+                          const uint8_t* hdr, size_t hdr_len,
+                          const uint8_t* plain, size_t plain_len,
+                          uint8_t* out) {
+    uint8_t aad[30], nonce[13];
+    const size_t aad_len = build_ccmp_aad_nonce(hdr, hdr_len, pn, aad, nonce);
+    if (!aad_len) return 0;
+
+    ccmp_header(out, key_id, pn);
     if (!CcmpCipher(tk).seal(out + 8, out + 8 + plain_len, nonce, aad, aad_len, plain, plain_len)) return 0;
     return 8u + plain_len + 8u;
+}
+
+uint64_t ccmp_pn(const uint8_t in[8]) {
+    return static_cast<uint64_t>(in[0]) |
+           (static_cast<uint64_t>(in[1]) << 8) |
+           (static_cast<uint64_t>(in[4]) << 16) |
+           (static_cast<uint64_t>(in[5]) << 24) |
+           (static_cast<uint64_t>(in[6]) << 32) |
+           (static_cast<uint64_t>(in[7]) << 40);
 }
 
 size_t ccmp_decrypt_frame(const uint8_t tk[16],
@@ -219,12 +231,7 @@ size_t ccmp_decrypt_frame(const uint8_t tk[16],
                           const uint8_t* in, size_t in_len,
                           uint8_t* plain_out, uint64_t* pn_out, uint8_t* key_id_out) {
     if (in_len < 16u || (in[3] & 0x20u) == 0) return 0; // must have ExtIV
-    const uint64_t pn = static_cast<uint64_t>(in[0]) |
-                        (static_cast<uint64_t>(in[1]) << 8) |
-                        (static_cast<uint64_t>(in[4]) << 16) |
-                        (static_cast<uint64_t>(in[5]) << 24) |
-                        (static_cast<uint64_t>(in[6]) << 32) |
-                        (static_cast<uint64_t>(in[7]) << 40);
+    const uint64_t pn = ccmp_pn(in);
     if (pn_out) *pn_out = pn;
     if (key_id_out) *key_id_out = static_cast<uint8_t>((in[3] >> 6) & 3u);
 
