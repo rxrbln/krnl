@@ -1,27 +1,26 @@
-// Text console on a 32 bpp boot framebuffer: the embedded 8x8 font at double height, CSI cursor commands
+// Text console on a 32 bpp boot framebuffer: the embedded 8x8 font at double height
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
+#include "ansi_text.h"
 #include "boot_mods.h"
-#include "boot_text.h"
 
 namespace hal {
 
-struct FbText {
+struct FbText : AnsiText<FbText> {
+    static constexpr uint32_t kCellWidth = 8, kCellHeight = 16;
+
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t stride = 0; // in pixels
     uint32_t fg = 0x00f0f4ff;
     volatile uint32_t* pixels = nullptr;
-    uint32_t x = 0;
-    uint32_t y = 0;
-    enum class Escape { Text, Esc, Csi, Unsupported } escape = Escape::Text;
-    utf8::Decoder text;
-    uint32_t parameter = 0;
-    bool has_parameter = false;
     uint32_t dirty_top = ~0u, dirty_bottom = 0; // rows changed since take_dirty(), for consoles that copy the frame
+
+    uint32_t columns() const { return width / kCellWidth; }
+    uint32_t rows() const { return height / kCellHeight; }
 
     void mark(uint32_t top, uint32_t bottom) {
         if (top < dirty_top) dirty_top = top;
@@ -42,86 +41,61 @@ struct FbText {
 
     void clear(uint32_t top, uint32_t bottom, uint32_t left, uint32_t right) {
         mark(top, bottom);
-        for (uint32_t row = top; row < bottom; ++row)
-            for (uint32_t col = left; col < right; ++col)
-                pixels[row * stride + col] = 0;
+        for (uint32_t y = top; y < bottom; ++y)
+            for (uint32_t x = left; x < right; ++x)
+                pixels[y * stride + x] = 0;
     }
 
-    void next_line() {
-        x = 0;
-        y += 16;
-        // Keep the first line visible so a KVM user can distinguish krnl from the boot loader.
-        if (y + 16 > height) y = height >= 32 ? 16 : 0;
-        clear(y, y + 16, 0, width);
+    void erase(uint32_t row, uint32_t from, uint32_t to) {
+        clear(row * kCellHeight, (row + 1u) * kCellHeight, from * kCellWidth, to < columns() ? to * kCellWidth : width);
     }
 
-    void csi(char command) {
-        const uint32_t distance = (parameter ? parameter : 1u) * 8u;
-        const uint32_t right_edge = width & ~7u;
-        switch (command) {
-        case 'C': x += distance < right_edge - x ? distance : right_edge - x; break;
-        case 'D': x -= distance < x ? distance : x; break;
-        case 'H': if (!has_parameter) x = y = 0; break;
-        case 'J': if (parameter == 2) clear(0, height, 0, width); break;
-        case 'K':
-            if (parameter == 0) clear(y, y + 16, x, width);
-            else if (parameter == 1) clear(y, y + 16, 0, x < right_edge ? x + 8u : width);
-            else if (parameter == 2) clear(y, y + 16, 0, width);
-            break;
-        }
+    // Reading a framebuffer is slow, so the text goes on at the top instead of moving up.
+    // Keep the first line visible so a KVM user can distinguish krnl from the boot loader.
+    uint32_t advance() {
+        const uint32_t row = rows() > 1u ? 1u : 0u;
+        erase(row, 0, columns());
+        return row;
     }
 
-    // Shell redraws use CSI. Keep the parser state across writes to /dev/kcons.
-    bool consume_escape(char c) {
-        if (c == '\x1b') {
-            escape = Escape::Esc;
-            return true;
-        }
-        if (escape == Escape::Text) return false;
-        if (escape == Escape::Esc) {
-            escape = c == '[' ? Escape::Csi : Escape::Text;
-            parameter = 0;
-            has_parameter = false;
-            return true;
-        }
-        if (c >= '@' && c <= '~') {
-            if (escape == Escape::Csi) csi(c);
-            escape = Escape::Text;
-        } else if (c >= '0' && c <= '9' && escape == Escape::Csi) {
-            if (parameter < 4096) parameter = parameter * 10u + static_cast<uint32_t>(c - '0');
-            has_parameter = true;
-        } else if (c >= ' ' && c <= '?') {
-            escape = Escape::Unsupported;
-        } else {
-            escape = Escape::Text;
-            return false;
-        }
-        return true;
+    // Colors of VGA text; the plain one is fg.
+    uint32_t rgb(uint32_t color) const {
+        if (color == kPlain) return fg;
+        const uint32_t on = color & 8u ? 0xFFu : 0xAAu, off = color & 8u ? 0x55u : 0u;
+        return (color & 4u ? on : off) << 16 | (color & 2u ? on : off) << 8 | (color & 1u ? on : off);
     }
 
-    void put(char c) {
-        if (!pixels || consume_escape(c)) return;
-        if (c == '\r') { x = 0; return; }
-        if (c == '\n') { next_line(); return; }
-        if (c == '\b') { if (x >= 8) x -= 8; return; }
-        if (static_cast<uint8_t>(c) >= ' ') text_cells(text, c, [&](uint8_t code) { cell(code); });
+    void draw(uint32_t row, uint32_t col, uint8_t code, uint8_t attribute) {
+        const uint32_t ink = rgb(attribute & 15u), paper = attribute >> 4 ? rgb(attribute >> 4) : 0u;
+        const uint32_t top = row * kCellHeight, left = col * kCellWidth;
+        const uint8_t* glyph = g_mod_font8x8_start + 4 + code * 8; // PSF1
+        mark(top, top + kCellHeight);
+        for (uint32_t y = 0; y < kCellHeight; ++y)
+            for (uint32_t x = 0; x < kCellWidth; ++x)
+                pixels[(top + y) * stride + left + x] = glyph[y / 2] & (0x80u >> x) ? ink : paper;
     }
 
-    void cell(uint8_t code) {
-        if (x + 8 > width) next_line();
-
-        // The embedded 8x8 font is PSF1. Double its height for HDMI text.
-        const uint8_t* glyph = g_mod_font8x8_start + 4 + code * 8;
-        mark(y, y + 16);
-        for (uint32_t row = 0; row < 16; ++row)
-            for (uint32_t col = 0; col < 8; ++col)
-                pixels[(y + row) * stride + x + col] = glyph[row / 2] & (0x80u >> col) ? fg : 0;
-        x += 8;
+    // Draws or removes the cursor, an underline.
+    void invert_cursor() {
+        const uint32_t bottom = (row + 1u) * kCellHeight;
+        mark(bottom - 2u, bottom);
+        for (uint32_t y = bottom - 2u; y < bottom; ++y)
+            for (uint32_t x = 0; x < kCellWidth; ++x) {
+                volatile uint32_t& pixel = pixels[y * stride + col * kCellWidth + x];
+                pixel = pixel ^ fg;
+            }
     }
 
     void write(const char* str, size_t len) {
-        for (size_t i = 0; i < len; ++i) put(str[i]);
+        if (!pixels || !columns() || !rows()) return;
+        if (cursor_drawn) invert_cursor();
+        for (size_t i = 0; i < len; ++i) feed(str[i]);
+        cursor_drawn = cursor_visible;
+        if (cursor_drawn) invert_cursor();
     }
+
+private:
+    bool cursor_drawn = false;
 };
 
 } // namespace hal

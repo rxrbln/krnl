@@ -327,7 +327,9 @@ void test_dirty() {
     t.write("ab", 2);
     expect("text row", t.take_dirty(top, bottom) && top == 0 && bottom == 16, 1);
     t.write("\nc", 2);
-    expect("next row", t.take_dirty(top, bottom) && top == 16 && bottom == 32, 1);
+    expect("next row", t.take_dirty(top, bottom) && top == 14 && bottom == 32, 1); // and the cursor that was above
+    t.write("d", 1);
+    expect("same row", t.take_dirty(top, bottom) && top == 16 && bottom == 32, 1);
 }
 
 // The RSX driver's mode choice by size and its DRM list
