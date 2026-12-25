@@ -1504,6 +1504,27 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
     return emit_read_span(sqe, reinterpret_cast<const uint8_t*>(data) + file_off, data_len - file_off, nul_terminate_shm);
 }
 
+struct PmuGroup {
+    hal::PmuOp op;
+    const char* name;
+    const char* fields[hal::PmuCounters::kPorts];
+};
+
+constexpr PmuGroup pmu_groups[] = {
+    {hal::PmuOp::kFrontend, "frontend", {"icache_misses", "mite_uops", "dsb_uops", "undelivered_slots"}},
+    {hal::PmuOp::kMemory, "memory", {"l1d_replacements", "l2_fills", "dtlb_load_walks", "l2_stall_cycles"}},
+    {hal::PmuOp::kExecution, "execution", {"retired_uops", "issued_uops", "resource_stalls", "divider_cycles"}},
+    {hal::PmuOp::kBranch, "branch", {"cond_branches", "cond_misses", "indirect_misp_exec", "return_misp_exec"}},
+    {hal::PmuOp::kSimd, "simd", {"fp32_128_issued", "fp64_128_issued", "fp32_256_issued", "fp64_256_issued"}},
+    {hal::PmuOp::kFp32, "fp32", {"fp32_scalar_issued", "fp32_128_issued", "fp32_256_issued", "fp_assist_cycles"}},
+    {hal::PmuOp::kFp64, "fp64", {"fp64_scalar_issued", "fp64_128_issued", "fp64_256_issued", "fp_assist_cycles"}},
+    {hal::PmuOp::kAlignment, "alignment", {"split_loads", "split_stores", "store_forward_blocks", "address_aliases"}},
+    {hal::PmuOp::kRecovery, "recovery", {"dsb_mite_penalty_cycles", "recovery_cycles", "memory_order_clears", "ms_uops"}},
+    {hal::PmuOp::kTransitions, "transitions", {"avx_to_sse", "sse_to_avx", "fp_assist_cycles", "avx_store_assists"}},
+    {hal::PmuOp::kPorts, "ports", {"port0_cycles", "port1_cycles", "port2_cycles", "port3_cycles", "port4_cycles", "port5_cycles"}},
+    {hal::PmuOp::kMlp, "mlp", {"offcore_outstanding_raw", "offcore_demand_reads", "l1d_miss_cycles", "fill_buffer_full_cycles"}},
+};
+
 // First bytes of a write to a virtual file, from the caller's buffer or its shared-memory segment.
 bool write_payload(Task* t, const abi::Sqe& sqe, char* buf, size_t cap, size_t& n) {
     n = sqe.len < cap ? sqe.len : cap;
@@ -1577,22 +1598,32 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         char cmd[32]{};
         size_t clen = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, clen)) return abi::kErrInval;
-        if (str_starts_with(cmd, clen, "llc")) {
+        const bool full = str_starts_with(cmd, clen, "pmu");
+        if (full || str_starts_with(cmd, clen, "llc")) {
             if (sqe.len != clen) return abi::kErrInval;
-            const bool start = str_starts_with(cmd, clen, "llc on ");
-            if (!start && !str_starts_with(cmd, clen, "llc off ")) return abi::kErrInval;
+            const bool start = str_starts_with(cmd, clen, full ? "pmu on " : "llc on ");
+            if (!start && !str_starts_with(cmd, clen, full ? "pmu off " : "llc off ")) return abi::kErrInval;
             size_t i = start ? 7 : 8;
             if (clen && cmd[clen - 1] == '\n') --clen;
-            if (i >= clen) return abi::kErrInval;
+            if (i >= clen || cmd[i] == ' ') return abi::kErrInval;
             uint64_t cpu = 0;
-            for (; i < clen; ++i) {
+            for (; i < clen && cmd[i] != ' '; ++i) {
                 if (cmd[i] < '0' || cmd[i] > '9') return abi::kErrInval;
                 cpu = cpu * 10 + static_cast<unsigned>(cmd[i] - '0');
                 if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
             }
             uint64_t val = 0;
-            const int32_t rc = cpu_reg_on(static_cast<hal::CpuId>(cpu), 0, &val, false,
-                                          start ? hal::LlcOp::kStart : hal::LlcOp::kStop);
+            using Op = hal::PmuOp;
+            auto op = full ? (start ? Op::kStart : Op::kStop) : (start ? Op::kStartLlc : Op::kStopLlc);
+            if (i < clen) {
+                if (!full || !start) return abi::kErrInval;
+                ++i;
+                op = Op::kNone;
+                for (const auto& group : pmu_groups)
+                    if (str_eq(cmd + i, clen - i, group.name)) op = group.op;
+                if (op == Op::kNone) return abi::kErrInval;
+            }
+            const int32_t rc = cpu_reg_on(static_cast<hal::CpuId>(cpu), 0, &val, false, op);
             return rc < 0 ? rc : static_cast<int32_t>(sqe.len);
         }
         auto stop_sampling = [] {
@@ -2097,18 +2128,36 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u it=%u wake=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
                     g_per_cpu[c].ipi_count, idle ? 1u : 0u, idle_ticks, g_per_cpu[c].wakeups);
-            const auto& llc = g_per_cpu[c].llc;
-            if ((t->uid == 0 || (t->caps & kCapSuper)) && __atomic_load_n(&g_per_cpu[c].llc_active, __ATOMIC_ACQUIRE)) {
+            if ((t->uid == 0 || (t->caps & kCapSuper)) && __atomic_load_n(&g_per_cpu[c].pmu_active, __ATOMIC_ACQUIRE)) {
                 uint64_t val = 0;
-                const int32_t rc = cpu_reg_on(c, 0, &val, false, hal::LlcOp::kRead);
+                const int32_t rc = cpu_reg_on(c, 0, &val, false, hal::PmuOp::kRead);
+                using P = hal::PmuCounters;
+                const auto& pmu = g_per_cpu[c].pmu;
+                const char* name = pmu.fixed_mask ? "pmu" : "llc";
                 if (rc < 0) {
-                    out.fmt("llc cpu=%u error=%d\n", c, rc);
+                    out.fmt("%s cpu=%u error=%d\n", name, c, rc);
                     continue;
                 }
-                out.fmt("llc cpu=%u refs=%llu misses=%llu", c,
-                        static_cast<unsigned long long>(llc.refs), static_cast<unsigned long long>(llc.misses));
-                if (llc.refs && llc.misses <= ~uint64_t{0} / 10000)
-                    out.fmt(" miss_bp=%llu", static_cast<unsigned long long>(llc.misses * 10000 / llc.refs));
+                auto count = [&](P::Index i) { return static_cast<unsigned long long>(pmu.value[i]); };
+                out.fmt("%s cpu=%u", name, c);
+                if (pmu.group == hal::PmuOp::kStartLlc || pmu.group == hal::PmuOp::kStart) {
+                    const auto refs = count(P::kRefs), misses = count(P::kMisses);
+                    out.fmt(" refs=%llu misses=%llu", refs, misses);
+                    if (refs && misses <= ~uint64_t{0} / 10000)
+                        out.fmt(" miss_bp=%llu", misses * 10000 / refs);
+                } else {
+                    for (const auto& group : pmu_groups) {
+                        if (group.op != pmu.group) continue;
+                        out.fmt(" group=%s", group.name);
+                        for (unsigned i = 0; i < P::selectors(group.op); ++i)
+                            out.fmt(" %s=%llu", group.fields[i], static_cast<unsigned long long>(pmu.value[i]));
+                    }
+                }
+                if (pmu.fixed_mask)
+                    out.fmt(" instructions=%llu cycles=%llu ref_cycles=%llu",
+                            count(P::kInstructions), count(P::kCycles), count(P::kRefCycles));
+                if (pmu.group == hal::PmuOp::kStart)
+                    out.fmt(" branches=%llu branch_misses=%llu", count(P::kBranches), count(P::kMispredicts));
                 out.fmt("\n");
             }
         }
