@@ -784,8 +784,9 @@ bool swap_repeat_call(Task* t, int32_t& result) {
         return false;
     }
     swap_leave_call();
-    if (miss == CopyMiss::kSwappedOut) return swap_begin_fault_in(t, t->swap_wait_va);
-    return swap_wait_reclaim(t) || g_pmm.free_pages() != 0;
+    const bool again = miss == CopyMiss::kSwappedOut ? swap_begin_fault_in(t, t->swap_wait_va) : swap_wait_reclaim(t) || g_pmm.free_pages() != 0;
+    if (!again) end_hold(*t); // a kFilePosition set kept it for the repeat
+    return again;
 }
 
 // For a call that failed for want of free pages: true if swapping frees one, now or once the task has waited.

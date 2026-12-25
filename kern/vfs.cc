@@ -2995,7 +2995,8 @@ int32_t handle_file_position(Task* t, const abi::Sqe& sqe, bool* should_resched)
     uint64_t position = 0;
     const bool got = copy_from_user(&position, static_cast<hal::VirtAddr>(sqe.addr), sizeof(position));
     if (got) f->position = position;
-    end_hold(*t);
+    // made again once its page is in, it keeps the hold: swap_repeat_call() ends it if not
+    if (got || t->copy_miss == CopyMiss::kNone || t->copy_miss == CopyMiss::kLost) end_hold(*t);
     return got ? abi::kErrOk : abi::kErrPerm;
 }
 
