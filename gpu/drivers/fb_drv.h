@@ -14,6 +14,8 @@
 #include "core/vec.h"
 #include "drivers/probe_scope.h"
 
+namespace gpu::video { struct Decoder; struct Encoder; struct Conversion; }
+
 namespace fb {
 
 namespace tnl {
@@ -259,6 +261,8 @@ struct FbDev {
     uint32_t bo_place_kinds = kBoPlaceAll; // 1 << BoKind that hw_bo_place is asked for; the others come from gpu-srv's heap
     // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range. With high_write and high_read it holds
     // sampled textures: those of pipe_draw drivers, and the driver-layout textures of draw_tris drivers.
+    uint64_t (*high_take)(FbDev*, uint64_t bytes) = nullptr;
+    void (*high_give)(FbDev*, uint64_t off, uint64_t bytes) = nullptr;
     uint64_t high_start = 0, high_end = 0;
     // Null source clears the range before first use.
     bool (*high_write)(FbDev*, uint64_t off, const void* src, uint32_t bytes) = nullptr;
@@ -475,6 +479,9 @@ struct FbDev {
     // Optional hardware mouse cursor hooks (64x64 ARGB8888; nullptr = built-in arrow).
     bool (*hw_cursor_set)(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) = nullptr;
     bool (*hw_cursor_move)(FbDev* self, int32_t x, int32_t y, bool visible) = nullptr;
+    bool (*rgb_to_yuv)(FbDev*, uint64_t src, uint64_t dst, const gpu::video::Conversion&) = nullptr;
+    gpu::video::Decoder* video = nullptr;
+    gpu::video::Encoder* encoder = nullptr;
 };
 
 // Declines a pipe operation with the reason gpu-srv reports (FbDev::pipe_reason); returns false.

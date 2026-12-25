@@ -278,6 +278,7 @@ void vram_mode_commit(fb::FbDev* dev);
 uint64_t mode_bytes(const fb::FbDev* dev, uint32_t w, uint32_t h); // the frame at the smallest depth the driver has
 // Mode at a depth of FbDev::depths (0: the current one); false leaves the screen as it was
 bool set_mode(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth);
+uint64_t high_take(fb::FbDev*, uint64_t bytes);
 bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off);
 void vram_give(fb::FbDev*, uint64_t off, uint64_t bytes);
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va);
