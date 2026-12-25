@@ -11,7 +11,7 @@ namespace {
 
 // EXECLIST CONTEXT (Ring): context control, ring head, tail, start, control, batch and second level batch state
 constexpr uint16_t kRing[] = {0x244, 0x034, 0x030, 0x038, 0x03c, 0x168, 0x140, 0x110, 0x11c, 0x114, 0x118};
-// BB_PER_CTX_PTR, INDIRECT_CTX, INDIRECT_CTX_OFFSET: RCS from Gen8 on, BCS from Gen9 on; then CCID on the ICL RCS
+// BB_PER_CTX_PTR, INDIRECT_CTX, INDIRECT_CTX_OFFSET: RCS from Gen8 on, BCS and VCS from Gen9 on; then CCID on the ICL RCS
 constexpr uint16_t kIndirect[] = {0x1c0, 0x1c4, 0x1c8, 0x180};
 // EXECLIST CONTEXT (PPGTT Base): CTX_TIMESTAMP, PDP3_UDW .. PDP0_LDW
 constexpr uint16_t kPpgtt[] = {0x3a8, 0x28c, 0x288, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};

@@ -6,6 +6,7 @@
 #include "drivers/intel-common/ddi.h"
 #include "drivers/intel-common/render.h"
 #include "drivers/intel-gen8/pll.h"
+#include "drivers/intel-gen8/vcs.h"
 
 #include <stdlib.h>
 
@@ -161,7 +162,7 @@ struct Gpu {
     uint32_t told = 0;
     static inline Gpu* self = nullptr;
 
-    Gpu(Platform p, uint16_t device) : model(platform_info(p).verx10 >= 110) {
+    Gpu(Platform p, uint16_t device, bool video = false) : model(platform_info(p).verx10 >= 110) {
         model.gen9_wa = platform_info(p).verx10 == 90;
         self = this;
         g_card.regs.assign(g_card.regs.size(), 0);
@@ -169,6 +170,7 @@ struct Gpu {
         d.info_hw = &platform_info(p);
         d.pte_base = Card::kPteBase;
         d.lrc_pages = d.info_hw->lrc_pages;
+        d.video_requested = video;
         CHECK(forcewake_init(d));
         CHECK(gtt_init(d, p == Platform::kChv ? 3u << 8 : 3u << 6, 0x7b000001));
         CHECK(d.gtt_size == 4ull << 30);
@@ -495,6 +497,45 @@ void test_blt_tiled(Gpu& g) {
     ds.tiling = kTilesY, ds.mem.size = uint64_t{kTp} * 32; // the rectangle leaves the BO
     CHECK(!blt_blit(d, ds, {4, 30, 10, 12}, ss, {2, 3, 10, 12}));
     CHECK(g.model.eng[1].swctrl == 0);
+}
+
+void test_vcs() {
+    Gpu g(Platform::kKbl, 0x5916, true);
+    Device& d = g.d;
+    CHECK(Model::at(0x0d88) & 1);
+    CHECK(vcs_start(d));
+    if (!d.vcs || !d.vcs->ok) return;
+    Mem batch;
+    CHECK(sysmem_alloc(d, batch, kPage));
+    if (!batch) return;
+    Model::wr32(batch.cpu, reg::kMiBatchEnd);
+    d.sleep();
+    CHECK(!(Model::at(0x0d88) & 1));
+    uint32_t fence = 0;
+    g.model.defer = true;
+    // Decode without a render submission must raise the GT clock on its own.
+    Model::at(reg::kRpStateCap) = 0x60617;
+    Model::at(reg::kRpnswreq) = 6u << 23;
+    CHECK(!vcs_submit(d, batch.gtt + 4, fence));
+    CHECK(Model::at(reg::kRpnswreq) == (6u << 23));
+    CHECK(vcs_submit(d, batch.gtt, fence));
+    CHECK(Model::at(reg::kRpnswreq) == (69u << 23));
+    CHECK((Model::at(0x0d88) & 1) && vcs_poll(d, fence) == abi::kErrAgain);
+    g.model.run_queued();
+    CHECK(vcs_poll(d, fence) == 0 && g.model.eng[2].submits == 2);
+
+    d.sleep();
+    CHECK(Model::at(reg::kRpnswreq) == (6u << 23));
+
+    // A stalled decoder must not complete its outstanding fence or reset the copy and render queues.
+    g.model.eng[2].hung = true;
+    g_card.step = 2000;
+    CHECK(vcs_submit(d, batch.gtt, fence));
+    CHECK(!engine_idle(*d.vcs) && vcs_poll(d, fence) == abi::kErrIo);
+    CHECK(!d.hw_lost && !g.told && d.rcs->ok && d.bcs->ok && d.vcs->resets == 1);
+    g_card.step = 0;
+    CHECK(engines_stop(d));
+    d.sleep();
 }
 
 void test_gpu(Platform p, uint16_t device) {
@@ -1436,6 +1477,7 @@ int main() {
     test_icl_dp();
     test_icl_edp();
     test_icl_pipe_c();
+    test_vcs();
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);

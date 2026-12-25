@@ -40,7 +40,7 @@ struct ModelEngine {
 // Decodes MI, PIPE_CONTROL and blitter commands; anything else counts as an error
 struct Model {
     static inline Model* self = nullptr;
-    ModelEngine eng[2];
+    ModelEngine eng[3];
     bool icl = false;
     bool gen9_wa = false;
     bool defer = false;       // the engine takes submissions on the next tick only
@@ -52,6 +52,7 @@ struct Model {
         self = this;
         eng[0].base = reg::kRcsBase, eng[0].domain = reg::kGdrstRender;
         eng[1].base = reg::kBcsBase, eng[1].domain = icl ? reg::kGdrstBltIcl : reg::kGdrstBlt;
+        eng[2].base = 0x12000, eng[2].domain = icl ? 0 : 1u << 2; // KBL VCS0
         for (ModelEngine& e : eng) e.icl = icl;
         g_card.written = [](uint32_t r, uint32_t v) { self->written(r, v); };
         g_card.tick = [] { self->run_queued(), self->frame(); };
@@ -117,8 +118,8 @@ struct Model {
         if (r == reg::kPcodeData1) CHECK(v == 0), data1_set = true; // the high operand, never a command
         if (r == reg::kPcodeMailbox && (v & reg::kPcodeBusy)) pcode(v & 0xff);
         if (r >= 0x64000 && r < 0x64500 && (r & 0xff) == 0) at(r) = (v & ~(1u << 7)) | (v & 1u << 31 ? 0 : 1u << 7);
-        if (r == reg::kFwMt || r == reg::kFwRender || r == reg::kFwChvRender || r == reg::kFwChvMedia) {
-            const uint32_t ack = r == reg::kFwMt ? reg::kFwMtAck : r == reg::kFwRender ? reg::kFwRenderAck : r + 4;
+        if (r == 0xa270 || r == reg::kFwMt || r == reg::kFwRender || r == reg::kFwChvRender || r == reg::kFwChvMedia) {
+            const uint32_t ack = r == 0xa270 ? 0x0d88 : r == reg::kFwMt ? reg::kFwMtAck : r == reg::kFwRender ? reg::kFwRenderAck : r + 4;
             at(ack) = (at(ack) & ~(v >> 16)) | (v & v >> 16 & 0xffff);
         }
         if (r == reg::kGdrst && v) return gdrst(v);
@@ -178,7 +179,7 @@ struct Model {
         pending_desc[&e - eng] = desc;
         if (!defer) run_queued();
     }
-    uint64_t pending_desc[2]{};
+    uint64_t pending_desc[3]{};
 
     // 60 Hz on every pipe; the double buffered plane address latches at the frame's start
     static constexpr uint64_t kFrameUs = 16667;
@@ -285,6 +286,7 @@ struct Model {
             if (op == 0) return 1;
             if (op == 0x26) { // MI_FLUSH_DW, 4 dwords with 32-bit data
                 CHECK((h & 0x3f) == 2);
+                if (e.base == 0x12000 && (h & reg::kFlushTlb)) CHECK(h & (1u << 7)); // MI_INVALIDATE_BSD
                 e.unflushed = false;
                 if ((h >> 14 & 3) == 1) store(dw(1) & 4, pml4, (dw(1) & ~7u) | uint64_t{dw(2) & 0xffff} << 32, dw(3));
                 return 4;

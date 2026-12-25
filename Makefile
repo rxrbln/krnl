@@ -3255,9 +3255,9 @@ GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 # fb_intel_io.o comes with GEN6_OBJS
-GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver uncore topology gtt ppgtt lrc engine blt display display_ddi display_skl display_icl display_chv dpio_chv pll \
+GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver vcs avc_packets avc_pak video_decode video_encode video_output uncore topology gtt ppgtt lrc engine blt display display_ddi display_skl display_icl display_chv dpio_chv pll \
 	layout rcs render_state render_depth render_compute $(INTEL_RENDER))
-GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/ddi.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-common/wrpll.h gpu/drivers/intel-common/wrpll_tables.h gpu/drivers/common/mode.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
+GEN8_HDRS := $(wildcard gpu/video/*.h) user/common/cmdline.h $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/ddi.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-common/wrpll.h gpu/drivers/intel-common/wrpll_tables.h gpu/drivers/common/mode.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
 	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
 	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
 

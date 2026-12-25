@@ -9,6 +9,7 @@ namespace fb::gen8 {
 
 namespace {
 
+constexpr uint32_t kFwMedia = 0xa270, kFwMediaAck = 0x0d88; // Gen9
 constexpr uint32_t kAckUs = 50000;
 constexpr uint32_t kFwBit = 1u << 0; // the driver's thread bit in the request registers
 
@@ -49,7 +50,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     Device& d = dev(self);
     (void)out.append(" pipe=", 6);
     (void)out.push(static_cast<char>('A' + d.disp.index));
-    const Engine* const engines[] = {d.rcs, d.bcs};
+    const Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (const Engine* e : engines) {
         if (!e) continue;
         (void)out.push(' '), (void)out.append(e->name, 3);
@@ -70,7 +71,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
 
 } // namespace
 
-// Gen8 has one domain for the GT; from Gen9 on render and the rest (GTI, blitter) are apart, CHV splits render and media.
+// Gen8 has one domain for the GT; Gen9 separates render, media and GTI/blitter, CHV splits render and media.
 bool forcewake_init(Device& d) {
     if (d.chip.platform == Platform::kChv) {
         d.fw_req = reg::kFwChvRender, d.fw_ack = reg::kFwChvRenderAck;
@@ -85,8 +86,10 @@ bool forcewake_init(Device& d) {
 
 bool Device::wake() const {
     awake = true; // the requests below are not GT registers
-    if (request(*this, fw_req, fw_ack, true) && request(*this, fw2_req, fw2_ack, true)) return true;
+    if (request(*this, fw_req, fw_ack, true) && request(*this, fw2_req, fw2_ack, true) &&
+        (!video_requested || request(*this, kFwMedia, kFwMediaAck, true))) return true;
     log("forcewake: request not acknowledged ", fw_req);
+    if (video_requested) sleep(); // a failed media request must not leave VCS marked awake
     return false;
 }
 
@@ -108,6 +111,7 @@ void Device::sleep() const {
         wr(reg::kRpnswreq, rp_saved);
         rp_active = false;
     }
+    if (video_requested) (void)request(*this, kFwMedia, kFwMediaAck, false);
     (void)request(*this, fw2_req, fw2_ack, false);
     (void)request(*this, fw_req, fw_ack, false);
     awake = false;

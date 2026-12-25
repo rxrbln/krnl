@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gen8.h"
+#include "common/cmdline.h"
+#include "video_decode.h"
 #include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "common/lru_cache.h"
@@ -101,7 +103,7 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
 void stop_hook(FbDev* self) {
     Device& d = dev(self);
     const bool shown = !d.hw_set_scanout || d.hw_set_scanout(self, 0, true);
-    Engine* const engines[] = {d.rcs, d.bcs};
+    Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);
     d.sleep();
@@ -124,6 +126,7 @@ FbDev* probe_intel_gen8_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.tag = "[intel-gen8] ";
     d.info_hw = &platform_info(id.platform);
     d.chip = {pinfo.device, id.platform, id.listed, d.info_hw->name};
+    d.video_requested = pinfo.device == 0x5916 && usr::cmdline_has(ring, "intel.vcs=1");
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     if (!start(ring, d, pinfo)) return nullptr; // its memory may be in the GTT already
     d.name = "intel-gen8";
@@ -139,6 +142,7 @@ FbDev* probe_intel_gen8_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (d.lrc_pages != d.info_hw->lrc_pages) d.log("rcs: context pages ", d.lrc_pages);
     fence_hooks(d), sys_hooks(d), status_hooks(d), display_hooks(d);
     render_start(d);
+    if (d.video_requested) add(d, video_start(d) ? " vcs ok" : " vcs unavailable");
     d.hw_info = d.info;
     d.hw_stop = stop_hook;
     return dp;
