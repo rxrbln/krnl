@@ -120,6 +120,12 @@ public:
     JitState::Dispatch* dispatch_table() { return _dispatch; }
     static uint32_t dispatch_index(uint64_t rip) { return static_cast<uint32_t>((rip ^ (rip >> JitState::kDispatchShift)) & (JitState::kDispatchSize - 1u)); }
     void clear_dispatch();
+    void set_dispatch(uint64_t rip, uintptr_t tag, void (*code)(JitState*)) {
+        JitState::Dispatch& d = _dispatch[dispatch_index(rip)];
+        if (d.tag == tag && d.code == code) return;
+        d = {tag, code};
+        if (_dispatched.size() < kMaxDispatched) _dispatched.push_back(rip);
+    }
     void (**alloc_link(uint64_t target_rip))(JitState*);
     void unlink_rip(uint64_t rip);
     void evict_dispatch(const Region& r) {
@@ -148,10 +154,7 @@ public:
         if (e.gen != _code_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _code_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
         if (r->tier == 1 && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
         if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 256u) return nullptr; // recompile with inline slow calls via enter()
-        JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
-        d.tag = shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip));
-        d.code = r->code;
-        _dispatch_dirty = true;
+        set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
         state.budget = budget_val;
         state.retry = 0;
@@ -262,7 +265,9 @@ private:
     JitState::Dispatch _dispatch[JitState::kDispatchSize]{};
     std::vector<DispatchCtx> _dispatch_ctxs{};
     uint32_t _next_dispatch_id = 1;
-    bool _dispatch_64 = false, _dispatch_dirty = false;
+    bool _dispatch_64 = false;
+    static constexpr size_t kMaxDispatched = JitState::kDispatchSize / 8u;
+    std::vector<uint64_t> _dispatched{}; // entries to clear, all of them if it is full
     std::vector<std::unique_ptr<Region>> _regions{};
     std::vector<Region*> _region_ht{};
     std::unordered_set<uint64_t> _patched{};

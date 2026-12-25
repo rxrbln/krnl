@@ -72,11 +72,14 @@ const uint8_t* Jit::page_map(uint64_t ram_size) {
 }
 
 void Jit::clear_dispatch() {
-    if (_dispatch_dirty) {
+    if (_dispatched.size() < kMaxDispatched) {
+        // Links lead to code that was in the table only.
+        for (const uint64_t rip : _dispatched) _dispatch[dispatch_index(rip)] = JitState::Dispatch{}, unlink_rip(rip);
+    } else {
         for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
         for (auto& slot : _link_pool) slot = nullptr;
-        _dispatch_dirty = false;
     }
+    _dispatched.clear();
     _dispatch_ctxs.clear();
     _next_dispatch_id = 1;
 }
@@ -127,10 +130,7 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
 void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
     const uintptr_t tag = dispatch_tag_for(r.base, cs_limit, r.shape);
     _i._state.dispatch_tag = tag;
-    JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
-    d.tag = r.shape.mode == 8 ? static_cast<uintptr_t>(r.rip) : (tag | static_cast<uintptr_t>(r.rip));
-    d.code = r.code;
-    _dispatch_dirty = true;
+    set_dispatch(r.rip, r.shape.mode == 8 ? static_cast<uintptr_t>(r.rip) : (tag | static_cast<uintptr_t>(r.rip)), r.code);
 }
 
 void Jit::clear() {
