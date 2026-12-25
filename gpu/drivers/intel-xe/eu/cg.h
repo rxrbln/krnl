@@ -40,6 +40,7 @@ struct Gen; // gen.h
 //    invocation n runs on channel n % simd of thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface
 //    instead, what generations before Gfx9 take, whose typed messages read too few formats.
 // Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
+//  - Pulled constant buffers are R32G32B32A32_UINT buffer surfaces with a pitch of 16 bytes.
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
 //  - HS: also compiled for the domain and the spacing of the evaluation shader; SINGLE_PATCH dispatch, Program::gs_invocations

@@ -102,7 +102,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     r.pack(p);
 }
 
-// RAW buffer surface for pulled constants (isl_buffer_fill_state with stride 1)
+// RAW buffer surface for storage, scratch and Ivy Bridge pulled constants (isl_buffer_fill_state with stride 1)
 void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     constexpr uint32_t kRaw = 511;
     const uint32_t a = (bytes + 3) & ~3u;

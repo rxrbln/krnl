@@ -149,8 +149,8 @@ const char* Isel::plan_constants() {
     return nullptr;
 }
 
-// Constant buffer vec4 through an untyped surface read (Gfx12 varying pull constant path), or a texel fetch on Gfx6; lanes
-// get their own offsets, so uniform and relative accesses share it. Indices outside the declaration read 0.
+// Each lane reads a constant buffer vec4, with 0 outside the declaration. Gfx6 and Haswell use a texel fetch.
+// Haswell sets ConvertDC_UC, so untyped reads bypass the L3 cache even when every lane reads the same vec4.
 Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
     for (const Pulled& e : pulled)
         if (e.buf == s.buf && e.index == s.index && e.rel == s.rel && e.rel_comp == s.rel_comp) return e.c[comp];
@@ -172,7 +172,7 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
         emit(Op::kAdd, typed(idx, Type::kD), vreg(temp_v(s.rel, s.rel_comp & 3), Type::kD),
              imm(s.index, Type::kD));
     }
-    const bool texel = g.verx10 < 70;
+    const bool texel = g.verx10 < 70 || g.verx10 == 75;
     const Opnd off = texel ? idx : vtmp(Type::kUD);
     if (!texel && idx.r.is_imm()) emit(Op::kMov, off, imm(idx.r.imm * 16, Type::kUD));
     else if (!texel) emit(Op::kShl, off, idx, imm(4, Type::kUD));

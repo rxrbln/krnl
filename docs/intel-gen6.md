@@ -402,6 +402,9 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
     9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. Programs at all announced
     limits at once need entries of 10, 305, 10 and 409 rows (VS, HS, DS, GS), which just fit on GT1. Larger ones together would
     be refused (`UrbSplit::fits`).
+- Haswell reads pulled constants with sampler LD from a buffer of R32G32B32A32_UINT texels. Each index selects one
+  16-byte vector. The L3 partition in `l3_partitions()` gives ways to read-only data and sets `ConvertDC_UC`, so
+  repeated untyped data port reads of the same constant miss out on that cache. Storage and scratch still use raw buffers.
 - Scratch memory on Haswell is a raw buffer in the binding table of the stage, entry 240 (`eu::kBtScratch`), not the stateless
   surface of index 255. The PRM allows that one (volume 7, Stateless Model), but byte scattered reads on it now and then used the
   surface state behind entry 255 of the table instead of the base in their header:

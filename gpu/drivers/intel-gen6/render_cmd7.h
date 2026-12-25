@@ -74,7 +74,18 @@ bool scratch_surface(const Render& r, Batch& b, const eu::Program& p, ScratchSta
 struct Hw {
     static constexpr uint32_t kSurf = 32, kAddr = 4;
     static constexpr auto surf = fill_surface;
-    static constexpr auto raw = fill_raw, storage = fill_raw;
+    static constexpr auto storage = fill_raw;
+    static void raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
+#if GEN6_VERX10 == 75
+        HwSurf h;
+        // Isel::pulled_comp reads one vec4 per sampler LD. Keep all four dwords bit-exact.
+        h.type = kSurftypeBuffer, h.format = fmt_uint_alias(16), h.integer = true;
+        h.addr = addr, h.pitch = 16, h.width = (bytes + 15) / 16;
+        fill_surface(p, h, false);
+#else
+        fill_raw(p, addr, bytes);
+#endif
+    }
     static constexpr auto sampler = fill_sampler;
     static constexpr auto border = border_color;
 };

@@ -963,6 +963,26 @@ void uniform_replacement() {
     glDeleteBuffers(2, u), glDeleteProgram(p);
 }
 
+// Different lanes read different records, including both ends of the block. Replace the contents between draws.
+void uniform_indexed() {
+    const GLuint p = program(kVs, "#version 150\nstruct S { uvec4 a; vec4 b; }; layout(std140) uniform B { S v[32]; }; out vec4 o;\n"
+        "void main() { int i = int(gl_FragCoord.x); uvec4 a = v[i].a; vec4 b = v[31-i].b;"
+        "o = all(equal(a, uvec4(uint(i), 0x80000000u, 0x7fc00001u, 0xffffffffu))) ? b : vec4(0); }");
+    struct Record { GLuint a[4]; GLfloat b[4]; } v[32];
+    GLuint u;
+    glGenBuffers(1, &u), glBindBufferBase(GL_UNIFORM_BUFFER, 0, u);
+    glUseProgram(p);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (GLuint i = 0; i < 32; ++i)
+            v[i] = {{i, 0x80000000u, 0x7fc00001u, 0xffffffffu}, {i / 32.0f, pass * 0.5f, 1, 1}};
+        if (!pass) glBufferData(GL_UNIFORM_BUFFER, sizeof(v), v, GL_DYNAMIC_DRAW);
+        else glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(v), v);
+        draw(), read();
+        for (int i = 0; i < 32; ++i) expect(i, 4, (31 - i) / 32.0f, pass * 0.5f, 1);
+    }
+    glDeleteBuffers(1, &u), glDeleteProgram(p);
+}
+
 void direct_state() {
     static GLfloat texel[8][8][4];
     for (int i = 0; i < 64; ++i) texel[i / 8][i % 8][0] = static_cast<float>(i) / 64, texel[i / 8][i % 8][1] = 1, texel[i / 8][i % 8][2] = 0.5f;
@@ -1004,6 +1024,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glDisable(GL_DEPTH_TEST), glDisable(GL_SCISSOR_TEST), glDisable(GL_BLEND), glDisable(GL_CULL_FACE), glDisable(GL_STENCIL_TEST);
     while (glGetError()) {}
+    run("uniform_indexed", uniform_indexed, "GL_ARB_uniform_buffer_object");
     run("uniform_replacement", uniform_replacement, "GL_ARB_uniform_buffer_object");
     run("GL_ARB_texture_view", [] { texture_view(), view_bits(); });
     run("GL_ARB_copy_image", copy_clear);
