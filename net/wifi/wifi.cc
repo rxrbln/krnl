@@ -244,6 +244,7 @@ Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
         if (ies[0] == 192 && n == 5) vht_op = body;
         if (ies[0] == 191 && n == 12) {
             vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
+            channel.large_mpdu = (body[0] & 3) == 1 || (body[0] & 3) == 2;
             vht_two = (body[4] & 12) != 12 && (body[8] & 12) != 12;
         }
         if (ies[0] == 221 && n >= 7 && body[0] == 0 && body[1] == 0x50 &&
@@ -319,6 +320,7 @@ void send_assoc_req(WifiSta* s) {
     if (s->phy != Phy::Legacy) {
         // Advertise only usable widths and chains.
         uint8_t ht[28] = {45, 26, static_cast<uint8_t>(s->radio.ht_caps), static_cast<uint8_t>(s->radio.ht_caps >> 8), s->radio.ampdu, 0xff};
+        if (s->radio.ampdu_64k) ht[4] = 3 | (5 << 2); // 64 KiB, 4 us spacing
         if (s->channel.width >= 40) ht[2] |= 2;
         if (s->channel.streams == 2) {
             ht[2] |= 12; // disable SM power save
@@ -329,6 +331,7 @@ void send_assoc_req(WifiSta* s) {
         pos += sizeof(ht);
         if (s->phy == Phy::Vht) {
             uint8_t vht[] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0};
+            if (s->radio.ampdu_64k) vht[4] = 3 << 3; // max A-MPDU exponent
             if (s->channel.width == 80) vht[2] = 1u << 5; // can receive short GI at 80 MHz
             if (s->channel.streams == 2) vht[6] = vht[10] = 0xf0;
             __builtin_memcpy(f + pos, vht, sizeof(vht));
@@ -352,10 +355,10 @@ void send_deauth(WifiSta* s, uint16_t reason) {
 
 bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
                      const uint8_t* plain, size_t plain_len, bool encrypt, bool amsdu = false) {
-    if (!s->radio.tx_80211 || plain_len > kAmsduMax) return false;
+    if (!s->radio.tx_80211 || plain_len > (s->channel.large_mpdu ? kLargeAmsdu : kAmsduMax)) return false;
     const bool qos = s->phy != Phy::Legacy && s->state == WifiState::kConnected;
     const unsigned header = qos ? 26 : 24;
-    uint8_t frame[26 + 20 + kAmsduMax];
+    uint8_t frame[26 + 20 + kLargeAmsdu];
     if (qos) {
         frame[24] = amsdu ? 0x80 : 0;
         frame[25] = 0;
@@ -1020,6 +1023,7 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz, accepted);
             if (reply < s->phy) s->phy = reply;
             auto& ch = s->channel;
+            ch.large_mpdu = ch.large_mpdu && accepted.large_mpdu && s->phy == Phy::Vht && s->radio.large_amsdu_tx;
             if (accepted.streams < ch.streams) ch.streams = accepted.streams;
             if (accepted.width < ch.width) ch.width = accepted.width;
             if (accepted.secondary != ch.secondary) ch.width = 20;
@@ -1660,15 +1664,17 @@ bool WifiSta::tx_eth(const uint8_t* eth_frame, size_t len) {
     const bool allow_amsdu = !radio.ba || !radio.ba->tx || (radio.ba->tx_amsdu && len >= 1024);
     if (allow_amsdu && phy != Phy::Legacy && !(eth_frame[0] & 1) && !__builtin_memcmp(eth_frame + 6, radio.mac, 6) &&
         rd_be16(eth_frame + 12) != kEtherTypeEapol) {
+        const size_t limit = channel.large_mpdu ? kLargeAmsdu : kAmsduMax;
         size_t start = (aggregate_len + 3) & ~size_t{3};
-        if (start + len + 8 > kAmsduMax || subframes == 8) {
+        if (start + len + 8 > limit || subframes == 8) {
             if (!flush_tx()) return false;
             start = 0;
         }
+        if (!subframes) aggregate_since = last_now_ms;
         __builtin_memset(aggregate + aggregate_len, 0, start - aggregate_len);
         uint8_t* dst = aggregate + start;
         __builtin_memcpy(dst, eth_frame, 12);
-        const size_t n = eth_to_80211_plain(eth_frame, len, dst + 14, kAmsduMax - start - 14);
+        const size_t n = eth_to_80211_plain(eth_frame, len, dst + 14, limit - start - 14);
         if (!n) return false;
         wr_be16(dst + 12, n);
         aggregate_len = start + 14 + n;
@@ -1758,6 +1764,7 @@ void WifiSta::get_status(WifiStatus* out) const {
             number(channel.width);
             append(" nss="); number(channel.streams);
         }
+        if (channel.large_mpdu) append(" amsdu_max=7935");
         append(" tx_amsdu="); number(tx_amsdu);
         append(" rx_amsdu="); number(rx_amsdu);
         if (radio.ba) {
@@ -1978,6 +1985,14 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
     w->base.tx_frame = wnic_tx_frame;
     if (radio.set_phy) w->base.tx_kick = [](NicDev* n) {
         auto& sta = reinterpret_cast<WifiNic*>(n)->sta;
+        // While earlier frames are in flight, let the next completion or write
+        // fill a partial bulk A-MSDU. Never hold small ACKs or an idle queue.
+        if (sta.channel.large_mpdu && sta.aggregate_len >= 1024 && sta.aggregate_len + 1526 <= kLargeAmsdu &&
+            sta.last_now_ms == sta.aggregate_since && sta.radio.tx_busy && sta.radio.tx_busy(sta.radio.ctx)) {
+            // A deferred partial frame must not hold up already queued MPDUs.
+            if (sta.radio.kick_ba) sta.radio.kick_ba(sta.radio.ctx);
+            return;
+        }
         (void)sta.flush_tx();
         if (sta.radio.kick_ba) sta.radio.kick_ba(sta.radio.ctx);
     };

@@ -1010,6 +1010,7 @@ void test_ht_radio() {
 void test_ht_amsdu() {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
     const uint8_t ap[6] = {2, 0, 0, 0, 0, 2};
+    for (int large : {0, 1, 2})
     for (Phy mode : {Phy::Legacy, Phy::Ht, Phy::Vht}) {
         MockRadio mr;
         WifiSta sta;
@@ -1017,6 +1018,7 @@ void test_ht_amsdu() {
         init_sta(sta, mr, rng, mac);
         sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
         const bool five = mode == Phy::Vht;
+        sta.radio.large_amsdu_tx = sta.radio.ampdu_64k = large != 0;
         CHECK(sta.set_freq_mhz(five ? 5745 : 2427) == 0);
         auto beacon = make_beacon(ap, "test", five ? 149 : 4, false, false);
         auto reply = make_assoc_resp(ap, mac, 0, 3);
@@ -1024,6 +1026,7 @@ void test_ht_amsdu() {
         uint8_t vht[14] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff};
         for (auto* frame : {&beacon, &reply}) {
             frame->insert(frame->end(), ht, ht + sizeof(ht));
+            vht[2] = (large == 2 && frame == &reply) ? 0 : 1;
             frame->insert(frame->end(), vht, vht + sizeof(vht));
             if (mode != Phy::Legacy) frame->insert(frame->end(), {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0});
         }
@@ -1034,12 +1037,16 @@ void test_ht_amsdu() {
         const auto& req = mr.tx_log.back().data;
         bool sent_ht = false, sent_vht = false;
         for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
+            if (req[i] == 45 && req[i + 1] == 26) CHECK(req[i + 4] == (large ? 23 : 28));
+            if (req[i] == 191 && req[i + 1] == 12) CHECK((req[i + 4] & 56) == (large ? 24 : 0));
             sent_ht |= req[i] == 45 && req[i + 1] == 26;
             sent_vht |= req[i] == 191 && req[i + 1] == 12;
         }
         CHECK(sent_ht == (mode != Phy::Legacy) && sent_vht == five);
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
         CHECK(sta.state == WifiState::kConnected && sta.phy == mode);
+        const bool enabled = five && large == 1;
+        CHECK(sta.channel.large_mpdu == enabled);
         if (mode == Phy::Legacy) continue;
 
         mr.tx_log.clear();
@@ -1069,6 +1076,11 @@ void test_ht_amsdu() {
         CHECK(sta.rx_eth_pop(&frame, &len, &token) && len == eth.size() && frame[14] == 42);
         CHECK(sta.rx_amsdu == 1 && sta.tx_amsdu == 1);
         CHECK(sta.tx_eth(eth.data(), eth.size()) && sta.flush_tx() && mr.tx_log.back().data[24] == 0);
+        mr.tx_log.clear();
+        for (unsigned n = 0; n < 5; ++n) CHECK(sta.tx_eth(eth.data(), eth.size()));
+        CHECK(sta.flush_tx());
+        CHECK(mr.tx_log.size() == (enabled ? 1u : 3u));
+        if (enabled) CHECK(mr.tx_log.front().data.size() == 26 + 4 * 1524 + 1523);
     }
 }
 

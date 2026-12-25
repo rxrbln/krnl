@@ -2421,7 +2421,7 @@ bool configure_8265_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
 
 bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (!d || !d->radio_on || !frame || len < 16u || len > (d->ac ? k8265BufferSize : kTxBufSize) - 64u) return false;
+    if (!d || !d->radio_on || !frame || len < 16u || len > d->trans.txq[2].stride - 64u) return false;
 
     const uint16_t fc = abi::rd_le16(frame);
     const size_t mac_hdr_len = wifi::ieee80211_hdr_len(fc);
@@ -2837,6 +2837,13 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         radio.ba = &d->ac->ba;
         radio.configure_ba = configure_8265_ba;
         radio.kick_ba = kick_8265;
+        // Keep the 8 KiB receive limit and 16 us spacing on API 36.
+        radio.large_amsdu_tx = true;
+        radio.tx_busy = [](void* ctx) {
+            auto* dev = static_cast<MvmMldDev*>(ctx);
+            const auto& q = dev->trans.txq[dev->ac->ba.tx ? 2 : 1];
+            return uint8_t(q.write_ptr - q.read_ptr) >= 4;
+        };
         radio.prefer_5ghz = true;
         radio.passive_scan = true;
         radio.ofdm_only = true;
