@@ -265,32 +265,110 @@ HW_HOST=192.168.1.56 scripts/hw-serial.sh 30 "cat /dev/fb0/ctl"
   `/dev/klog`: a lost GPU channel is not seen over telnet.
 - The shell prompt is `$ ` instead of `krnl$ `; `HW_UNTIL` works as before.
 
-### Last-level cache counters on Intel x86_64
+### Hardware performance counters on Intel x86_64
 
-With uid 0 or `kCapSuper`, select the logical CPU used by the workload. For example, on
-the i5-2500K, run the following commands around work pinned to CPU 2.
+With uid 0 or `kCapSuper`, select the logical CPU used by the workload. For example,
+on the i5-2500K, run these commands around work pinned to CPU 2.
 
 ```sh
-echo "llc on 2" > /proc/perf
+echo "pmu on 2" > /proc/perf
 cat /proc/perf
 # Run the pinned workload here.
 cat /proc/perf
-echo "llc off 2" > /proc/perf
+echo "pmu off 2" > /proc/perf
 ```
 
-The `llc cpu=2` line gives cumulative `refs` and `misses` since enable and the miss
-fraction in basis points (`miss_bp=1203` means 12.03%). The rate is omitted when the
-denominator is zero or the scaling would overflow. For an interval, subtract both
-counts before dividing. A read leaves the event counters running. Stop them when
-finished. These commands are independent of the PC sampler.
+Check that both reads return a `pmu cpu=2` line. Reads leave counting active.
+Subtract the first snapshot from the second **before** computing ratios.
+Skip ratios with zero denominators.
+
+| Field | User-mode event |
+|---|---|
+| `instructions` | Retired instructions |
+| `cycles` | Unhalted core cycles at the actual clock rate |
+| `ref_cycles` | Unhalted reference cycles at the TSC rate |
+| `branches` | Retired branches |
+| `branch_misses` | Retired mispredicted branches |
+| `refs` | Last-level cache references |
+| `misses` | Last-level cache misses |
+
+IPC is instructions / cycles. On Sandy Bridge, average active MHz is TSC MHz
+times cycles / ref_cycles. Divide branch_misses by branches for the branch
+miss fraction, and multiply misses / instructions by 1000 for LLC misses per
+thousand instructions. Divide cycles by the workload's operation count for
+cycles per operation.
+
+The default group needs four free programmable selectors, three free fixed
+counters and the architectural events advertised by CPUID leaf 0xA.
+For just the cache events, use `llc on 2` and `llc off 2` instead. This
+requires only selectors 0 and 1 and produces the original `llc cpu=2` line.
+The two groups are mutually exclusive on the same CPU. Stop with the same
+command family that started the counters. Both modes include the cumulative
+cache miss fraction in basis points (`miss_bp=1203` means 12.03%) when the
+denominator is nonzero and scaling fits. Both work independently of PC sampling.
 
 The counters include user-mode activity from every task running on that CPU.
 On Sandy Bridge, [Intel's event table](https://github.com/intel/perfmon/blob/main/SNB/events/sandybridge_core.json)
 describes `LONGEST_LAT_CACHE.REFERENCE` and `LONGEST_LAT_CACHE.MISS` as core demand
 requests to the last-level cache. Hardware prefetching can affect both counts.
-The HAL checks CPUID leaf 0xA for both architectural events and requires unused
-event selectors 0 and 1. It leaves the counter values in place and measures deltas
-modulo the reported width. Keep intervals shorter than one counter wrap.
+The HAL leaves counter values in place and measures deltas modulo each bank's
+reported width. Stop and restart before a counter wraps over a full range.
+
+#### Sandy Bridge groups
+
+On Intel family 6 model 0x2A (including the i5-2500K), append a group name
+to the start command. For example, `echo "pmu on 2 frontend" > /proc/perf`
+produces a `pmu cpu=2 group=frontend` line. Use the same two reads and
+`pmu off 2` as above. All groups retain `instructions`, `cycles` and
+`ref_cycles`. The programmable events depend on the group.
+
+| Group | Fields in counter order | Interpretation |
+|---|---|---|
+| `frontend` | `icache_misses`, `mite_uops`, `dsb_uops`, `undelivered_slots` | Instruction fetch misses, decoded and cached micro-ops delivered to the queue, and unused delivery slots when the backend could accept work |
+| `memory` | `l1d_replacements`, `l2_fills`, `dtlb_load_walks`, `l2_stall_cycles` | L1 data line replacements, L2 lines filled, completed load page walks, and cycles without dispatch while an L2 demand load miss is pending |
+| `execution` | `retired_uops`, `issued_uops`, `resource_stalls`, `divider_cycles` | Retired and issued micro-ops, cycles stalled for resources, and cycles with the divider active |
+| `branch` | `cond_branches`, `cond_misses`, `indirect_misp_exec`, `return_misp_exec` | Retired conditional branches and mispredictions, speculative mispredictions of indirect jumps/calls and of taken near returns |
+| `simd` | `fp32_128_issued`, `fp64_128_issued`, `fp32_256_issued`, `fp64_256_issued` | Packed FP computational micro-ops by precision and vector width |
+| `fp32` | `fp32_scalar_issued`, `fp32_128_issued`, `fp32_256_issued`, `fp_assist_cycles` | Single-precision computational micro-ops and cycles with any FP assist |
+| `fp64` | `fp64_scalar_issued`, `fp64_128_issued`, `fp64_256_issued`, `fp_assist_cycles` | Double-precision computational micro-ops and cycles with any FP assist |
+| `alignment` | `split_loads`, `split_stores`, `store_forward_blocks`, `address_aliases` | Retired load and store micro-ops crossing cache lines, loads blocked by a prior store and partial address matches |
+| `recovery` | `dsb_mite_penalty_cycles`, `recovery_cycles`, `memory_order_clears`, `ms_uops` | Decoder switch penalty cycles, recovery cycles, clears due to memory ordering and micro-ops delivered while the microcode sequencer is active |
+| `transitions` | `avx_to_sse`, `sse_to_avx`, `fp_assist_cycles`, `avx_store_assists` | Penalized transitions between AVX-256 and legacy SSE, cycles with FP assists and AVX store assists |
+| `ports` | `port0_cycles` through `port5_cycles` | Dispatch activity on each of the six execution ports in the same interval |
+| `mlp` | `offcore_outstanding_raw`, `offcore_demand_reads`, `l1d_miss_cycles`, `fill_buffer_full_cycles` | Raw outstanding demand read event, demand read requests to the uncore, accumulated L1 data miss duration and cycles blocked by unavailable fill buffers |
+
+`ports` uses six programmable counters and the three fixed counters. It fails
+if CPUID reports fewer than six selectors or any required selector is busy.
+Port activity includes speculative work and different ports can dispatch
+in the same cycle. Partial address matches can recur for a single load.
+They do not count page crossings.
+
+For `mlp`, divide the change in `l1d_miss_cycles` by the change in `cycles`
+to estimate the average number of outstanding L1 data misses. Overlapping
+misses accumulate independently, so this ratio can exceed one. The L1
+event must run on PMC2. Treat `offcore_outstanding_raw` (60H/01H) as
+diagnostic only. It overstated concurrency on a dependent pointer chain
+on the i5-2500K. Do not derive a parallelism ratio from it.
+
+The `simd`, `fp32`, `fp64` and `transitions` groups require AVX.
+Events 10H and 11H count issued FP micro-ops. Replays on a cache miss
+and speculative work can inflate counts.
+Use them to identify vectorization and estimate FP work in known arithmetic
+loops. For packed arithmetic, multiply each count by the vector width
+divided by its element width. Scalar arithmetic contributes one per count.
+These groups exclude integer SIMD and x87. FP assist cycles cover all
+precisions. The packed events overlap between groups, so never sum passes.
+
+Divide `cond_misses` by `cond_branches` for the retired conditional miss rate.
+The two execution-time branch events include speculative work and cannot be
+added to the retired count. Cache line traffic can include prefetches. It is
+only a proxy for demand misses. A delivery slot is one micro-op opportunity,
+with up to four per cycle. The decoder and micro-op cache are two of several
+delivery sources.
+
+Only one group may run per logical CPU. Different CPUs can use different
+groups concurrently. Other CPU models reject these model-specific groups
+before programming any register.
 
 ### The DG1 machine
 
