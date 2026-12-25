@@ -52,8 +52,9 @@ public:
     }
     void close() {
         if (fd_ >= 0) (void)ring_call(ring_, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd_), 0, 0, 0, 2));
-        if (buf_) shm_unmap(ring_, static_cast<uint32_t>(shm_));
-        fd_ = -1, buf_ = nullptr;
+        if (shm_ > 0) shm_unmap(ring_, static_cast<uint32_t>(shm_));
+        fd_ = shm_ = -1, buf_ = nullptr;
+        pos_ = start_ = 0;
     }
 
     // 2D surface; 0 on failure.
@@ -175,21 +176,28 @@ public:
 
     // Sends q, with the command stream behind it, and waits for the answer.
     int32_t call(const abi::DrmReq& q, abi::DrmResp& r) {
-        __builtin_memcpy(buf_, &q, sizeof(q));
+        return call_shm(q, r, buf_, static_cast<uint32_t>(shm_));
+    }
+
+    // Use the payload's mapping for IPC so gpu-srv gets access to it.
+    // Reserve a request/reply prefix before the caller's payload.
+    int32_t call_shm(const abi::DrmReq& q, abi::DrmResp& r, uint8_t* message, uint32_t id) {
+        if (fd_ < 0 || !message || !id) return abi::kErrBadFd;
+        __builtin_memcpy(message, &q, sizeof(q));
         const uint32_t stream = q.op == static_cast<uint32_t>(abi::DrmOp::kCsSubmit) ? q.cs_bytes : 0;
-        int32_t n = transfer(abi::OpCode::kWrite, static_cast<uint32_t>(sizeof(q)) + stream);
+        int32_t n = transfer(abi::OpCode::kWrite, static_cast<uint32_t>(sizeof(q)) + stream, id);
         if (n < 0) return n;
-        n = transfer(abi::OpCode::kRead, sizeof(r));
+        n = transfer(abi::OpCode::kRead, sizeof(r), id);
         if (n < static_cast<int32_t>(sizeof(r))) return n < 0 ? n : abi::kErrIo;
-        __builtin_memcpy(&r, buf_, sizeof(r));
+        __builtin_memcpy(&r, message, sizeof(r));
         return r.status;
     }
 
 private:
     uint8_t* cs() const { return buf_ + sizeof(abi::DrmReq); }
-    int32_t transfer(abi::OpCode op, uint32_t bytes) {
+    int32_t transfer(abi::OpCode op, uint32_t bytes, uint32_t id) {
         abi::Sqe s = make_sqe(op, static_cast<uint32_t>(fd_), 0, bytes, 0, 3);
-        s.flags = abi::kSqeFlagShm, s.aux[0] = static_cast<uint32_t>(shm_);
+        s.flags = abi::kSqeFlagShm, s.aux[0] = id;
         int32_t r;
         do r = ring_call(ring_, s);
         while (r == abi::kErrAgain);
