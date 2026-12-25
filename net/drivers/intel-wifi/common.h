@@ -443,7 +443,7 @@ struct IwlTrans {
     bool     start_fw(const FwImage& fw, FwImgKind kind);
     bool     send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
                       uint8_t* resp_out = nullptr, uint32_t* resp_len_out = nullptr,
-                      uint32_t timeout_ms = 500u);
+                      uint32_t timeout_ms = 500u, bool async = false);
     bool     send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                            const uint8_t* frame80211, uint32_t frame_len,
                            uint32_t txq_idx = 1u);
