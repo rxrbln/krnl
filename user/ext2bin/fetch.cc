@@ -97,7 +97,7 @@ extern "C" int main(int argc, char** argv) {
     if (connect(s, reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin)) != 0) {
         close(s);
         fprintf(stderr, "fetch: connect failed\n");
-        return 1;
+        return 7; // like curl: no connection, so a caller can tell it from other failures
     }
 
     char req[256]{};

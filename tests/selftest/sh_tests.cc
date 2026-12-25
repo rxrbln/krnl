@@ -1487,7 +1487,8 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
             const int32_t fpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/bin/httpd",
                                                    "/bin/httpd 8083 --once");
             if (fpid > 0) {
-                // httpd listens some time after its spawn: retry a refused connect, bounded, to tell that from a failure.
+                // httpd listens some time after its spawn: retry a refused connect (exit 7), bounded, to tell that from a failure.
+                static constexpr int32_t kNoConnection = 7;
                 static constexpr uint32_t kFetchTries = 50;
                 char fcap[128]{};
                 int32_t frc = -1;
@@ -1498,10 +1499,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                     frc = exec_file_elf(ring, shm_id, shm_buf, "/bin/fetch",
                                         "/bin/fetch http://localhost:8083/etc/hello.txt -o /fetched.txt",
                                         fcap, sizeof(fcap));
-                    if (frc == 0 || !has_sub(fcap, "fetch: connect failed")) break;
+                    if (frc != kNoConnection) break;
                     (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 253));
                 }
-                if (frc != 0 && tries == kFetchTries && has_sub(fcap, "fetch: connect failed")) {
+                if (frc == kNoConnection) {
                     char msg[64] = "[sh] fetch: httpd not listening after ";
                     size_t n = usr::append_uint(msg, usr::cstr_len(msg), tries);
                     static constexpr char kTail[] = " tries\n";
