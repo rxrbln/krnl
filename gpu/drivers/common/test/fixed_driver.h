@@ -108,6 +108,8 @@ struct Rig {
     bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
     bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
     bool edge_neighbours = false; // a differing pixel passes with the card's colour at one of its 8 neighbours in the reference: rasterizers without exact edges
+    // test_smooth draws but does not compare, for this reason: edges coarser than tnl's one-pixel coverage ramps
+    std::string smooth_uncompared;
     bool flat_hue = false; // random triangles of one hue and alpha with an intensity per vertex: cards that shade a base colour by one intensity
     std::function<std::vector<uint32_t>(const P::Surface&)> zs_pixels; // the card's depth for drivers with no readback of it
     // the texels of a level as the card stores them, for cards whose texture memory the CPU cannot read
@@ -959,6 +961,7 @@ void test_smooth(uint32_t rounds) {
             for (const std::string& n : g_notes) others.insert(n);
             continue;
         }
+        if (!g_rig.smooth_uncompared.empty()) continue;
         ++compared;
         fb::tnl::Batch all = g_tnl_last;
         all.data = g_tnl_tris.data(), all.verts = static_cast<uint32_t>(g_tnl_tris.size() / std::max(all.stride, 1u));
@@ -976,6 +979,7 @@ void test_smooth(uint32_t rounds) {
     }
     std::string modes;
     for (const std::string& n : others) modes += (modes.empty() ? ", not compared where the card noted: " : ", ") + n;
+    if (!g_rig.smooth_uncompared.empty()) modes += ", not compared: " + g_rig.smooth_uncompared;
     printf("%-18s %u scenes of smooth lines and points, %u compared, largest difference %u%s\n", g_rig.name.c_str(), rounds, compared, worst, modes.c_str());
 }
 
