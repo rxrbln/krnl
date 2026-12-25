@@ -37,6 +37,7 @@ public:
     const Jit& jit() const { return _jit; }
     Jit& jit() { return _jit; }
     JitState& state() { return _state; }
+    bool if_flag() const { return (_g.rflags & 0x200ull) != 0; }
 
 private:
     friend class Jit;

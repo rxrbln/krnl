@@ -1019,9 +1019,39 @@ static void emit_row(Builder& B, const Target& T, uint8_t bytes, ::Inst* dstArg,
             px32 = B.op2(::Op::Mul, B.op2(::Op::And, pxArg, B.c(mask)), B.c(repeat));
         }
         const uint32_t perVec = 16 / bytes;
+        const uint32_t perLine = perVec * 4; // 64 bytes = 1 cache line / WC burst
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
+        ::Inst* vFill = src ? nullptr : B.add(f->newInst(::Op::VSplat, IT_V32, B.bb, IRFunc::zeroLoc, px32));
+
+        Block* bLineLoop = f->newBlock(nullptr);
+        Block* bLineBody = f->newBlock(nullptr);
         bVecLoop = f->newBlock(nullptr);
         Block* bVecBody = f->newBlock(nullptr);
-        B.br(bVecLoop);
+        B.br(bLineLoop);
+
+        // 4x-unrolled 64-byte SIMD burst loop (ideal for WC VRAM writes and L1 row copies).
+        B.bb = bLineLoop;
+        ::Inst* idx4 = B.loadRaw(sizeof(size_t), iSlot);
+        ::Inst* rem4 = B.op2(::Op::Sub, n, idx4);
+        B.condBr(B.op2(::Op::LeU, B.c(perLine), rem4), bLineBody, bVecLoop);
+
+        B.bb = bLineBody;
+        ::Inst* off4 = offset(idx4);
+        ::Inst* dPtr4 = B.op2(::Op::Add, dstArg, off4);
+        ::Inst* sPtr4 = src ? B.op2(::Op::Add, src, off4) : nullptr;
+        for (int k = 0; k < 4; ++k) {
+            ::Inst* vpx = vFill;
+            if (src) {
+                vpx = f->newInst(::Op::VLoad, IT_V32, bLineBody, IRFunc::zeroLoc, B.ptrAdd(sPtr4, k * 16), vl);
+                vpx->size = 4;
+                B.add(vpx);
+            }
+            ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bLineBody, IRFunc::zeroLoc, B.ptrAdd(dPtr4, k * 16), vpx, vl);
+            vst->size = 4;
+            B.add(vst);
+        }
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx4, B.c(perLine)));
+        B.br(bLineLoop);
 
         B.bb = bVecLoop;
         ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
@@ -1029,15 +1059,12 @@ static void emit_row(Builder& B, const Target& T, uint8_t bytes, ::Inst* dstArg,
         B.condBr(B.op2(::Op::LeU, B.c(perVec), rem), bVecBody, bScalarLoop);
 
         B.bb = bVecBody;
-        ::Inst* vl = jit_vlen4(B, T.vec.partial);
         ::Inst* off = offset(idx);
-        ::Inst* vpx;
+        ::Inst* vpx = vFill;
         if (src) {
             vpx = f->newInst(::Op::VLoad, IT_V32, bVecBody, IRFunc::zeroLoc, B.op2(::Op::Add, src, off), vl);
             vpx->size = 4;
             B.add(vpx);
-        } else {
-            vpx = B.add(f->newInst(::Op::VSplat, IT_V32, bVecBody, IRFunc::zeroLoc, px32));
         }
         ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVecBody, IRFunc::zeroLoc, B.op2(::Op::Add, dstArg, off), vpx, vl);
         vst->size = 4;

@@ -2081,6 +2081,53 @@ void dispatch_deferred_irq(Cpu& me, uint32_t vector) {
     }
 }
 
+// Fast-path ring-3 protected-mode #GP(0) for STI and scalar IN/OUT (avoids kVmGetRegs + interpreter + kVmSetRegs on every port I/O in DPMI/DOOM).
+// Returns: 0 = fallback to kVmExitFault, 1 = handled in-kernel (continue running), 2 = filled out with kVmExitIo (return to caller).
+uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
+    if (vm.regs.eflags & hw::kEflagsTf) return 0u;
+    const abi::VmSeg cs = vm_segment(vm, vm.regs.cs);
+    if (!(cs.attrib & 0x80u) || !(cs.attrib & 8u) || vm.regs.eip > cs.limit) return 0u;
+    auto read_code = [&](uint32_t off, uint8_t& b) -> bool {
+        if (off > cs.limit - vm.regs.eip) return false;
+        const uint64_t lin64 = cs.base + vm.regs.eip + off;
+        if (lin64 >= kVmLdt) return false;
+        const uint32_t lin = static_cast<uint32_t>(lin64);
+        const uint32_t* pte = vm_pte(vm, lin);
+        if (!pte || !(*pte & kPteP)) return false;
+        b = reinterpret_cast<const uint8_t*>(phys_ptr(*pte & ~0xFFFu))[lin & 0xFFFu];
+        return true;
+    };
+    const bool d32 = (cs.attrib & hw::kSegDefault32) != 0;
+    uint8_t op = 0;
+    uint32_t len = 0;
+    if (!read_code(len++, op)) return 0u;
+    if (op == 0xFBu) { // STI
+        vm.vif = true;
+        vm.regs.eip = (vm.regs.eip + 1u) & (d32 ? ~0u : 0xFFFFu);
+        return 1u;
+    }
+    const bool has66 = (op == 0x66u);
+    if (has66 && !read_code(len++, op)) return 0u;
+    const bool io = (op >= 0xE4u && op <= 0xE7u) || (op >= 0xECu && op <= 0xEFu);
+    if (!io) return 0u;
+    uint32_t port = vm.regs.edx & 0xFFFFu;
+    if (op < 0xE8u) {
+        uint8_t imm = 0;
+        if (!read_code(len++, imm)) return 0u;
+        port = imm;
+    }
+    const uint32_t slot = (d32 != has66) ? 4u : 2u;
+    *out = abi::VmExit{};
+    out->reason = abi::kVmExitIo;
+    out->io_is_in = (op & 2u) ? 0u : 1u;
+    out->io_size = static_cast<uint8_t>((op & 1u) ? slot : 1u);
+    out->io_port = port;
+    out->io_data = out->io_size == 4u ? vm.regs.eax : vm.regs.eax & ((1u << (out->io_size * 8u)) - 1u);
+    out->insn_len = static_cast<uint8_t>(len);
+    vm.regs.eip = (vm.regs.eip + len) & (d32 ? ~0u : 0xFFFFu);
+    return 2u;
+}
+
 // Runs the guest up to an exit for the caller, with interrupts of the host open.
 bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
     Cpu& me = this_cpu();
@@ -2139,6 +2186,11 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             return true;
         }
         if (!real && f->vector != kVecPf && f->vector != kVecMf) {
+            if (f->vector == kVecGp && f->error_code == 0u) {
+                const uint32_t emu = vm86_emulate_pm_gp(vm, out);
+                if (emu == 1u) continue;
+                if (emu == 2u) return true;
+            }
             out->reason = abi::kVmExitFault;
             out->mmio_gpa = f->vector;
             out->vendor_info1 = f->error_code;

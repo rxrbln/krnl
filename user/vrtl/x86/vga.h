@@ -64,6 +64,8 @@ public:
     uint8_t load(uint32_t at);
     void store(uint32_t at, uint8_t v);
     void store_bytes(uint32_t at, uint32_t n, uint64_t v);
+    void store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size);
+    void store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes);
     void unchain(const uint8_t* from); // the planes take over the linear memory
     void chain(uint8_t* to) const;
     void clear_planes() { _cells.assign(_cells.size(), 0), ++_dirty_gen; }
@@ -107,7 +109,7 @@ private:
     struct Beam {
         uint64_t line_ns, shown_ns, frame_ns;
         uint32_t total, shown, retrace, retrace_end; // lines
-        uint32_t line_ns32, shown_ns32, shown_end_ns, retrace_start_ns, retrace_end_ns;
+        uint32_t line_ns32, line_rcp, shown_ns32, shown_end_ns, retrace_start_ns, retrace_end_ns;
     };
     uint32_t color(uint8_t dac) const;
     uint32_t palette(uint32_t attribute) const;

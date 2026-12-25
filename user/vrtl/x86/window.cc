@@ -25,20 +25,24 @@ int32_t Window::request(abi::WmOp op, int32_t pass_fd) {
     s.flags = abi::kSqeFlagWaitReply;
     if (pass_fd >= 0) s.flags |= abi::kSqeFlagPassFd, s.aux[2] = static_cast<uint32_t>(pass_fd);
     int32_t r;
-    do r = usr::ring_call(_ring, s);
+    do r = usr::ring_call(_present_ring, s);
     while (r == abi::kErrAgain);
     return r;
 }
 
 void Window::connect() {
     if (_session >= 0) return;
-    do _session = usr::p9_open(_ring, "/wm/session", abi::kOpenRead | abi::kOpenWrite);
-    while (_session == abi::kErrAgain);
+    int32_t sess = -1;
+    do sess = usr::p9_open(_present_ring, "/wm/session", abi::kOpenRead | abi::kOpenWrite);
+    while (sess == abi::kErrAgain);
+    Guard guard(_session_mutex);
+    _session = sess;
+    _wm_session = sess;
 }
 
 bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h) {
-    auto close_fd = [this](int32_t fd) { usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1)); };
-    hide();
+    auto close_fd = [this](int32_t fd) { usr::ring_call(_present_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1)); };
+    close_drm();
     connect();
     _width = width, _height = height;
     // Without a desktop, let gpu-srv scale directly from the unscaled VGA surface (4x-9x less SHM upload traffic!).
@@ -57,14 +61,43 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     if (id > 0) _window = static_cast<uint32_t>(id);
     const bool ok = id > 0 && buffer >= 0 && request(abi::WmOp::kAttachBuffer, buffer) == 0;
     if (buffer >= 0) close_fd(buffer);
+    if (ok) {
+        Guard guard(_session_mutex);
+        _wm_session = _session;
+        __atomic_store_n(&_wm_window, _window, __ATOMIC_RELEASE);
+    }
     return ok;
 }
 
-void Window::hide() {
-    if (_window) request(abi::WmOp::kDestroyWindow);
-    if (_session >= 0) usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_session), 0, 0, 0, 1));
+void Window::close_drm() {
+    {
+        Guard guard(_session_mutex);
+        __atomic_store_n(&_wm_window, 0u, __ATOMIC_RELEASE);
+        _wm_session = -1;
+        if (_window) request(abi::WmOp::kDestroyWindow);
+        if (_session >= 0) usr::ring_call(_present_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_session), 0, 0, 0, 1));
+        _session = -1, _window = 0;
+    }
     _drm.destroy(_surface);
-    _session = -1, _window = _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
+    _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
+}
+
+void Window::hide() {
+    bool join = false;
+    {
+        Guard guard(_mutex);
+        __atomic_store_n(&_shown_flag, false, __ATOMIC_RELEASE);
+        _has_pending = false;
+        if (_started) _quit = true, join = true;
+    }
+    if (join) {
+        _wake.signal();
+        _thread.join();
+    } else {
+        close_drm();
+    }
+    Guard guard(_mutex);
+    _quit = false;
 }
 
 // A window has the usual size of the mode; without a desktop and with kComposite, scales aspect-preserving to fullscreen.
@@ -187,8 +220,8 @@ bool Window::draw(const Picture& p) {
     return _drm.submit() == 0;
 }
 
-bool Window::show(Picture& p) {
-    if (_failed || !_drm.open(2u << 20)) return fail();
+bool Window::present_one(Picture& p) {
+    if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE) || !_drm.open(2u << 20)) return fail();
     if (!_surface) connect();
     uint32_t width = 0, height = 0;
     fit(p, width, height);
@@ -202,10 +235,62 @@ bool Window::show(Picture& p) {
            fail();
 }
 
+void Window::present_loop() {
+    Picture cur{};
+    for (;;) {
+        const uint32_t seen = _wake.count();
+        {
+            Guard guard(_mutex);
+            if (_quit) break;
+            if (!_has_pending) {
+                // Unlock before waiting on futex.
+            } else {
+                cur.width = _pending.width, cur.height = _pending.height, cur.sx = _pending.sx, cur.sy = _pending.sy;
+                cur.pixels.swap(_pending.pixels);
+                _has_pending = false;
+                goto have_frame;
+            }
+        }
+        _wake.wait(seen);
+        continue;
+    have_frame:
+        const bool ok = present_one(cur);
+        Guard guard(_mutex);
+        _last_sx = cur.sx, _last_sy = cur.sy;
+        if (!ok) __atomic_store_n(&_shown_flag, false, __ATOMIC_RELEASE);
+    }
+    close_drm();
+    Guard guard(_mutex);
+    _started = false;
+}
+
+bool Window::show(Picture& p) {
+    if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
+    bool run_sync = false;
+    {
+        Guard guard(_mutex);
+        if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
+        _pending.width = p.width, _pending.height = p.height, _pending.sx = p.sx, _pending.sy = p.sy;
+        _pending.pixels.resize(p.pixels.size());
+        if (!p.pixels.empty()) memcpy(_pending.pixels.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+        _has_pending = true;
+        __atomic_store_n(&_shown_flag, true, __ATOMIC_RELEASE);
+        if (_last_sx && _last_sy) p.sx = _last_sx, p.sy = _last_sy;
+        if (!_started) {
+            _quit = false;
+            _started = _thread.start<Window, &Window::present_loop>(*this);
+            if (!_started) run_sync = true, _has_pending = false;
+        }
+    }
+    if (run_sync) return present_one(p);
+    _wake.signal(1);
+    return true;
+}
+
 bool Window::fail() {
-    hide();
-    if (!_failed) fputs("\r\nvrtl: cannot show the screen: is gpu-srv running?\r\n", stderr);
-    _failed = true;
+    close_drm();
+    if (!__atomic_exchange_n(&_failed, true, __ATOMIC_ACQ_REL)) fputs("\r\nvrtl: cannot show the screen: is gpu-srv running?\r\n", stderr);
+    __atomic_store_n(&_shown_flag, false, __ATOMIC_RELEASE);
     return false;
 }
 

@@ -300,7 +300,7 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     }
     if (_machine.port_io(port, input, in.size, v)) flush();
     if (input) set_reg(kAx, in.size, true, v);
-    _device = Vga::has(port);
+    _device = Vga::has(port) || (_machine.has_sound() && Sb16::is_opl(port));
     return true;
 }
 
@@ -324,12 +324,16 @@ uint32_t Interpreter::plane_run(const Insn& in, bool from, uint32_t most) {
     _ok = true; // what fails does so again in a single round
     if (!run) return 0;
     const uint32_t to_at = static_cast<uint32_t>(t->gpa + target % kPage - Vga::kWindow), from_at = static_cast<uint32_t>(source % kPage);
-    const uint64_t value = reg(kAx, in.size, true);
-    for (uint32_t i = 0; i < n * in.size; i += in.size) {
-        uint8_t bytes[8];
-        for (uint32_t b = 0; b < in.size; ++b)
-            bytes[b] = !from ? static_cast<uint8_t>(value >> b * 8u) : s->planes ? s->planes->load(static_cast<uint32_t>(s->gpa - Vga::kWindow) + from_at + i + b) : s->host[from_at + i + b];
-        for (uint32_t b = 0; b < in.size; ++b) t->planes->store(to_at + i + b, bytes[b]);
+    if (!from) {
+        t->planes->store_fill(to_at, static_cast<uint32_t>(n), reg(kAx, in.size, true), in.size);
+    } else if (s->host) {
+        t->planes->store_copy(to_at, s->host + from_at, static_cast<uint32_t>(n * in.size));
+    } else {
+        for (uint32_t i = 0; i < n * in.size; i += in.size) {
+            uint8_t bytes[8];
+            for (uint32_t b = 0; b < in.size; ++b) bytes[b] = s->planes->load(static_cast<uint32_t>(s->gpa - Vga::kWindow) + from_at + i + b);
+            for (uint32_t b = 0; b < in.size; ++b) t->planes->store(to_at + i + b, bytes[b]);
+        }
     }
     _device = true;
     if (from) set_reg(kSi, in.address, true, si + n * in.size);

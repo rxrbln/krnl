@@ -90,6 +90,72 @@ void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
     for (uint32_t b = 0; b < n; ++b) store(at + b, static_cast<uint8_t>(v >> (b * 8u)));
 }
 
+void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size) {
+    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
+        const uint8_t map = _seq[kVgaSeqMap] & 15u;
+        if (!map) return;
+        const uint32_t total = count * size, mask = static_cast<uint32_t>(_cells.size()) - 1u;
+        uint32_t base = at + _bank * kPlane;
+        if (map == 0x0Fu && size == 1u) {
+            const uint32_t rep = repeat(static_cast<uint8_t>(value));
+            uint32_t* const c = _cells.data();
+            for (uint32_t i = 0; i < total; ++i) c[(base + i) & mask] = rep;
+            ++_dirty_gen;
+            return;
+        }
+        if ((map & (map - 1u)) == 0 && (base & mask) + total <= _cells.size()) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[base & mask]) + __builtin_ctz(map);
+            uint8_t pat[8];
+            for (uint32_t b = 0; b < size; ++b) pat[b] = static_cast<uint8_t>(value >> (b * 8u));
+            for (uint32_t i = 0; i < count; ++i)
+                for (uint32_t b = 0; b < size; ++b, dst += 4u) *dst = pat[b];
+            ++_dirty_gen;
+            return;
+        }
+        const uint32_t written = planes(map), keep = ~written;
+        uint32_t pat[8];
+        for (uint32_t b = 0; b < size; ++b) pat[b] = repeat(static_cast<uint8_t>(value >> (b * 8u))) & written;
+        uint32_t* const c = _cells.data();
+        for (uint32_t i = 0; i < count; ++i, base += size)
+            for (uint32_t b = 0; b < size; ++b) {
+                uint32_t& cell = c[(base + b) & mask];
+                cell = (cell & keep) | pat[b];
+            }
+        ++_dirty_gen;
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        for (uint32_t b = 0; b < size; ++b) store(at + i * size + b, static_cast<uint8_t>(value >> (b * 8u)));
+}
+
+void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
+    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
+        const uint8_t map = _seq[kVgaSeqMap] & 15u;
+        if (!map) return;
+        const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
+        const uint32_t base = at + _bank * kPlane;
+        if ((map & (map - 1u)) == 0 && (base & mask) + total_bytes <= _cells.size()) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[base & mask]) + __builtin_ctz(map);
+            for (uint32_t i = 0; i < total_bytes; ++i, dst += 4u) *dst = src[i];
+            ++_dirty_gen;
+            return;
+        }
+        const uint32_t written = planes(map), keep = ~written;
+        uint32_t* const c = _cells.data();
+        if (map == 0x0Fu) {
+            for (uint32_t i = 0; i < total_bytes; ++i) c[(base + i) & mask] = repeat(src[i]);
+        } else {
+            for (uint32_t i = 0; i < total_bytes; ++i) {
+                uint32_t& cell = c[(base + i) & mask];
+                cell = (cell & keep) | (repeat(src[i]) & written);
+            }
+        }
+        ++_dirty_gen;
+        return;
+    }
+    for (uint32_t i = 0; i < total_bytes; ++i) store(at + i, src[i]);
+}
+
 // With chain 4 the low bits of an address select the plane and are 0 in the plane's address.
 void Vga::unchain(const uint8_t* from) {
     for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(&_cells[i], from + i, 4);

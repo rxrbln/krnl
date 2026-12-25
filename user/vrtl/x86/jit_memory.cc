@@ -111,7 +111,8 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
     const bool bail = !(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail);
-    const bool vga = (_shape.direct & 4u) && (_shape.flat >> seg & 1u) && (bytes == 1 || bytes == 2 || bytes == 4);
+    const bool flat = (_shape.flat >> seg & 1u) != 0;
+    const bool vga = (_shape.direct & 4u) && (bytes == 1 || bytes == 2 || bytes == 4);
     if (bail && !vga) return _b.store(bytes, access(seg, offset, bytes, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.store(bytes, access(seg, offset, bytes, true, slow), v);
@@ -119,9 +120,16 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
     _b.bb = slow;
     if (vga) {
         const uint32_t lim_idx = bytes == 1 ? 0 : bytes == 2 ? 1 : 2;
-        const Value ofs = _b.zext(_b.op(::Op::Sub, offset, _b.c(Vga::kWindow)), 4);
-        const Value lim = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + lim_idx * 4u)));
         Block *const vga_fast = _b.block(), *const call_slow = bail ? retry() : _b.block();
+        Value va = offset;
+        if (!flat) {
+            Block* const seg_ok = _b.block();
+            _b.br(is(::Op::LtU, offset, _seg_store_end[seg]), seg_ok, call_slow, RirBuilder::kLikely);
+            _b.bb = seg_ok;
+            va = _b.sum(offset, _seg_base[seg]);
+        }
+        const Value ofs = _b.zext(_b.op(::Op::Sub, va, _b.c(Vga::kWindow)), 4);
+        const Value lim = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + lim_idx * 4u)));
         _b.br(is(::Op::LtU, ofs, lim), vga_fast, call_slow, RirBuilder::kLikely);
         _b.bb = vga_fast;
         const Value base = _b.load(sizeof(uintptr_t), _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, base))));

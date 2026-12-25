@@ -17,11 +17,12 @@ Vga::Beam Vga::beam() const {
     const uint32_t columns = _crtc[kVgaCrtcTotal] + 5u > 100u ? 100u : _crtc[kVgaCrtcTotal] + 5u; // wider ones have a faster clock
     Beam b{.line_ns = columns * dots * 1'000'000u / khz, .shown_ns = 0, .frame_ns = 0, .total = (_crtc[kVgaCrtcLineTotal] | (over & 1u) << 8 | (over & 0x20u) << 4) + 2u, .shown = lines(),
            .retrace = _crtc[kVgaCrtcRetrace] | (over & 4u) << 6 | (over & 0x80u) << 2, .retrace_end = 0,
-           .line_ns32 = 0, .shown_ns32 = 0, .shown_end_ns = 0, .retrace_start_ns = 0, .retrace_end_ns = 0};
+           .line_ns32 = 0, .line_rcp = 0, .shown_ns32 = 0, .shown_end_ns = 0, .retrace_start_ns = 0, .retrace_end_ns = 0};
     b.shown_ns = b.line_ns * 4u / 5u;
     b.frame_ns = b.line_ns * b.total;
     b.retrace_end = b.retrace + ((_crtc[kVgaCrtcRetraceEnd] - b.retrace) & 15u);
     b.line_ns32 = static_cast<uint32_t>(b.line_ns);
+    b.line_rcp = b.line_ns32 > 1u ? static_cast<uint32_t>((1ull << 32) / b.line_ns32) : 0u;
     b.shown_ns32 = static_cast<uint32_t>(b.shown_ns);
     b.shown_end_ns = static_cast<uint32_t>(b.line_ns * b.shown);
     b.retrace_start_ns = static_cast<uint32_t>(b.line_ns * b.retrace);
@@ -47,7 +48,9 @@ uint8_t Vga::status(uint64_t now) const {
     const uint32_t t = static_cast<uint32_t>(d);
     if (t >= b.retrace_start_ns && t < b.retrace_end_ns) return kVgaStatusBlank | kVgaStatusRetrace;
     if (t >= b.shown_end_ns) return kVgaStatusBlank;
-    return t % b.line_ns32 >= b.shown_ns32 ? kVgaStatusBlank : 0;
+    uint32_t rem = b.line_rcp ? t - static_cast<uint32_t>((uint64_t{t} * b.line_rcp) >> 32) * b.line_ns32 : (b.line_ns32 ? t % b.line_ns32 : 0u);
+    if (rem >= b.line_ns32) rem -= b.line_ns32;
+    return rem >= b.shown_ns32 ? kVgaStatusBlank : 0;
 }
 
 uint64_t Vga::retrace(uint64_t now) const {

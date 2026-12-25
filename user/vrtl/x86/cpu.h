@@ -75,7 +75,7 @@ private:
     Lapic _lapic;
     Interpreter _interpreter{_machine, *this};
     Thread _thread;
-    uint32_t _state = kBusy, _signals = 0, _asked = 0;
+    uint32_t _state = kBusy, _signals = 0, _asked = 0, _vga_status_polls = 0;
     bool _stopped = false; // waits for a startup message
     bool _halted = false, _dead = false;
     uint64_t _misc_enable = 0, _pat = 0x0007040600070406ull;

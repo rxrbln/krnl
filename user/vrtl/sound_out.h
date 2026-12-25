@@ -23,7 +23,7 @@ public:
     uint32_t frames_in(uint64_t ns);
 
 private:
-    static constexpr uint32_t kStartMs = 60, kLeastMs = 10, kMostMs = 90; // that are queued
+    static constexpr uint32_t kStartMs = 80, kLeastMs = 25, kMostMs = 120; // that are queued
     static constexpr uint32_t kFrame = 4;
     uint32_t bytes(uint32_t ms) const { return _rate * ms / 1000u * kFrame; }
 

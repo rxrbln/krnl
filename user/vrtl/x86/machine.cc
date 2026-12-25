@@ -237,7 +237,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
         if (!port_byte(p, in, b)) continue;
         if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
         if (Vga::has(p)) vga_touched = true;
-        else other_touched = true;
+        else if (!(in && _sound && Sb16::is_opl(p) && !_sound->opl_timers_active())) other_touched = true;
         if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
         if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
         if (!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || (_sound && Sb16::has(p)))) deadline_touched = true;
@@ -270,6 +270,10 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (_sound && Sb16::has(port)) {
+        if (in && Sb16::is_opl(port) && !_sound->opl_timers_active()) {
+            v = 0;
+            return true;
+        }
         _sound->io(port, in, v, now_ns());
         return true;
     }

@@ -161,6 +161,7 @@ bool Cpu::run(abi::x86::VmRun& r) {
 bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
     const abi::x86::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
+    if (ex.reason != abi::kVmExitIo || !ex.io_is_in || ex.io_port != hw::kVgaStatus) _vga_status_polls = 0;
     switch (ex.reason) {
     case abi::kVmExitIntr:
         return true;
@@ -170,25 +171,46 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         r.event = abi::x86::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
         return true;
     case abi::kVmExitIo: {
-        if (!ex.io_size) return r.exit.irq_ready = 0, _interpreter.run(until);
+        if (!ex.io_size) {
+            const bool ran = _interpreter.run(until);
+            r.exit.irq_ready = ran && _interpreter.if_flag() ? 1u : 0u;
+            return ran;
+        }
         if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
             if (ex.io_port == kFirmwarePort) firmware->service(_machine, regs);
             else firmware->video_service(_machine, regs, static_cast<uint8_t>(ex.io_data));
-            r.exit.irq_ready = 0;
+            r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
             return set_regs(regs);
         }
         uint32_t v = ex.io_data;
         _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
         if (!ex.io_is_in) {
-            // Coalesce VGA DAC palette bursts (0x3C9) and Mode X plane switches (0x3C4/0x3C5) on HW VMs to avoid
-            // bouncing back out of the kernel on every byte or right before the following 0xA0000 Mode X store.
-            if (!_vm.software() && firmware && (ex.io_port == hw::kVgaDacData || ((ex.io_port == hw::kVgaSeqIndex || ex.io_port == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes)))
-                r.exit.irq_ready = 0, _interpreter.run(until);
+            // Coalesce VGA DAC palette bursts (0x3C9), Mode X plane switches (0x3C4/0x3C5), and AdLib/OPL write+delay
+            // bursts (0x388/0x389/0x220..0x229) on HW VMs to avoid bouncing through the kernel on every byte/poll.
+            const bool coalesce_vga = ex.io_port == hw::kVgaDacData ||
+                                      ((ex.io_port == hw::kVgaSeqIndex || ex.io_port == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
+            const bool coalesce_opl = _machine.has_sound() && Sb16::is_opl(static_cast<uint16_t>(ex.io_port));
+            if (!_vm.software() && firmware && (coalesce_vga || coalesce_opl)) {
+                if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                else r.exit.irq_ready = 0;
+            }
             return true;
         }
         const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
+        if (!_vm.software() && firmware && ex.io_port == hw::kVgaStatus && ++_vga_status_polls >= 2u) {
+            abi::x86::VmRegs regs{};
+            if (get_regs(regs)) {
+                regs.rax = (regs.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
+                if (set_regs(regs)) {
+                    _vga_status_polls = 0;
+                    if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                    else r.exit.irq_ready = 0;
+                    return true;
+                }
+            }
+        }
         r.rax = (r.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
         r.flags |= abi::x86::kVmRunGprs;
         return true;
@@ -224,13 +246,19 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         return true;
     }
     case abi::kVmExitMmio:
-        r.exit.irq_ready = 0; // the kernel tells after the instructions done here
-        if (device(ex.mmio_gpa) && _interpreter.run(until)) return true;
+        if (device(ex.mmio_gpa) && _interpreter.run(until)) {
+            r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+            return true;
+        }
+        r.exit.irq_ready = 0;
         return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitFault:
-        r.exit.irq_ready = 0;
         // Ports and flags
-        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(until)) return true;
+        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(until)) {
+            r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+            return true;
+        }
+        r.exit.irq_ready = 0;
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitVmmcall: // KVM's, of which there are none
         r.rax = static_cast<uint64_t>(-int64_t{kKvmErrNoCall});
