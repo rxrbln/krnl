@@ -373,6 +373,9 @@ void output(Conn* c) {
         if (n && n < avail && n < c->mss && off && n < c->max_wnd / 2) break;
         const bool fin = c->fin_queued && off + n == c->slen && c->nxt != fin_at + 1 && n <= c->mss;
         if (!n && !fin) break;
+        // ACK processing will resume output. Keep the first segment and
+        // retransmissions eligible so progress never depends on a new ACK.
+        if (n && off && !retx && nic && nic->tx_congested && nic->tx_congested(nic)) break;
         const uint32_t end = c->nxt + n + (fin ? 1 : 0);
         if (retx) c->resent += 1;
         send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)), &hop,

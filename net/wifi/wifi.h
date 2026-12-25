@@ -164,6 +164,7 @@ struct WifiRadio {
     bool ampdu_64k = false;
     bool large_amsdu_tx = false;
     bool (*tx_busy)(void* ctx) = nullptr;
+    bool (*tx_congested)(void* ctx) = nullptr;
     bool passive_scan = false; // only join recently observed, on-channel beacons
     bool prefer_strong_5ghz = false;
     void (*set_aid)(void* ctx, uint16_t aid) = nullptr;

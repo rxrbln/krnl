@@ -2982,6 +2982,12 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
             const auto& q = static_cast<MvmMldDev*>(ctx)->trans.txq[2];
             return uint8_t(q.write_ptr - q.read_ptr) >= 4;
         };
+        // Leave space for a pending A-MSDU and control traffic. At the
+        // hard limit the transport would poll completions inside TX.
+        radio.tx_congested = [](void* ctx) {
+            const auto& q = static_cast<MvmMldDev*>(ctx)->trans.txq[2];
+            return uint8_t(q.write_ptr - q.read_ptr) >= kTxRingCount - 16;
+        };
         // API 77 owns TX BA negotiation. Use host A-MSDUs and RX BA only.
         radio.ba->rx_only = true;
         radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MvmMldDev*>(ctx)->aid = aid; };

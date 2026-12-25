@@ -1915,6 +1915,10 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
     w->base.wifi = &kWifiOps;
     w->base.rx_ring_size = kEthRxSlots;
     w->base.tx_frame = wnic_tx_frame;
+    if (radio.tx_congested) w->base.tx_congested = [](const NicDev* n) {
+        const auto& r = reinterpret_cast<const WifiNic*>(n)->sta.radio;
+        return r.tx_congested(r.ctx);
+    };
     if (radio.set_phy) w->base.tx_kick = [](NicDev* n) {
         auto& sta = reinterpret_cast<WifiNic*>(n)->sta;
         // While earlier frames are in flight, let the next completion or write
