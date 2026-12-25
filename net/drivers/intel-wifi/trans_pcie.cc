@@ -1421,13 +1421,13 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
 
 bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
                         uint8_t* resp_out, uint32_t* resp_len_out, uint32_t timeout_ms) {
-    // A timed-out command still owns its descriptor. Do not keep blocking
-    // the shared network service on every remaining channel of a scan.
-    if (cmd_stalled) return false;
     if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va) {
         ++cmd_err;
         return false;
     }
+    // A timed-out command still owns its descriptor. Do not keep blocking
+    // the shared network service on every remaining channel of a scan.
+    if (cmd_stalled) return false;
 
     const uint8_t group_id = static_cast<uint8_t>((cmd_id >> 8) & 0xFFu);
     const uint8_t opcode = static_cast<uint8_t>(cmd_id & 0xFFu);

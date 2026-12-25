@@ -960,6 +960,7 @@ struct MvmMldDev {
     bool            binding_added = false;
     bool            bcast_sta_added = false;
     bool            ap_sta_added = false;
+    uint8_t         sta_key_size = 0; // Zero keeps pairwise crypto in software.
     bool            ccmp_key = false;
     uint32_t        rx_status = 0;
     unsigned        hw_tx = 0, hw_rx = 0, rejected = 0, software = 0;
@@ -1589,7 +1590,6 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     // Group frames continue through software authentication.
     uint32_t f = kMacFilterAcceptGrp | kMacFilterDisDecrypt | kMacFilterDisGrpDecr |
                  kMacFilterInBeacon | kMacFilterInCtrlMgmt;
-
     if (d->ccmp_key) f &= ~kMacFilterDisDecrypt;
     if (d->promisc_mgmt) f |= kMacFilterInPromisc;
     if (!d->radio_on) f = 0u;
@@ -1888,12 +1888,13 @@ bool mvm_add_sta(MvmMldDev* d, uint8_t sta_id, const uint8_t addr[6], uint8_t st
 
 // Reserve key slot zero for the associated AP's pairwise CCMP key.
 bool set_pairwise_key(MvmMldDev* d, const uint8_t* tk) {
-    uint8_t cmd[76]{kStaIdAp, 0}; // ADD_STA_KEY version 3
+    uint8_t cmd[76]{kStaIdAp, 0};
+    if (!d->sta_key_size || d->sta_key_size > sizeof(cmd)) return false;
     abi::wr_le16(cmd + 2, (1u << 3) | (tk ? 2u : 1u << 11));
     if (tk) __builtin_memcpy(cmd + 4, tk, 16);
     uint8_t status[4]{};
     uint32_t len = sizeof(status);
-    const bool ok = d->trans.send_cmd(kCmdAddStaKey, cmd, sizeof(cmd), status, &len) &&
+    const bool ok = d->trans.send_cmd(kCmdAddStaKey, cmd, d->sta_key_size, status, &len) &&
                     len == sizeof(status) && status[0] == 1;
     __builtin_memset(cmd, 0, sizeof(cmd));
     d->ccmp_key = ok && tk;
@@ -3004,6 +3005,10 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         if (!mem) return fail_cleanup();
         radio.ba = d->ax_ba = new (mem) wifi::BlockAck{};
         radio.configure_ba = configure_mvm_ba;
+        if (d->fw_api_ver == 77) {
+            d->sta_key_size = 76; // ADD_STA_KEY v3
+            radio.firmware_pn = radio.rx_mic_stripped = true;
+        }
         radio.prefer_strong_5ghz = true;
         radio.ampdu_64k = true;
         radio.large_amsdu_tx = true;
@@ -3094,8 +3099,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     radio.tx_80211 = [](void* ctx, const uint8_t* f, size_t len, bool mgmt) {
         return mvm_mld_tx_80211(ctx, f, len, mgmt, nullptr);
     };
-    if (chip.is_ax200() && d->fw_api_ver == 77) {
-        radio.firmware_pn = radio.rx_mic_stripped = true;
+    if (d->sta_key_size) {
         radio.set_rx_ccmp = [](void* ctx, const uint8_t* tk) {
             auto* dev = static_cast<MvmMldDev*>(ctx);
             return dev->ap_sta_added && set_pairwise_key(dev, tk) && mvm_send_mac_ctx(dev, kCtxtActionModify);

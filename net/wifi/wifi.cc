@@ -311,14 +311,14 @@ void send_assoc_req(WifiSta* s) {
         pos += s->sec_ie_len;
     }
     if (s->phy != Phy::Legacy) {
-        // Advertise only usable widths and chains, defaulting to an 8 KiB A-MPDU limit.
+        // Advertise only usable widths and chains, with an 8 KiB A-MPDU limit.
         uint8_t ht[28] = {45, 26, 0, 0, 0x1c, 0xff};
-        if (s->radio.ampdu_64k) ht[4] = 3 | (5 << 2); // 64 KiB, 4 us spacing
         if (s->channel.width >= 40) ht[2] |= 2;
         if (s->channel.streams == 2) {
             ht[2] |= 12; // disable SM power save
             ht[6] = 0xff;
         }
+        if (s->radio.ampdu_64k) ht[4] = 3 | (5 << 2); // 64 KiB, 4 us spacing
         ht[17] = 1; // TX MCS set defined, equal to RX
         __builtin_memcpy(f + pos, ht, sizeof(ht));
         pos += sizeof(ht);
