@@ -186,7 +186,8 @@ void smu_init_navi23(Device& d) {
     if (!send(0x13, 0)) return; // TransferTableDram2Smu(TABLE_PPTABLE)
     s.dpm_step = 3;
     if (!send(0x36, 0)) return; // RunDcBtc
-    const uint64_t mask = s.board_features & kPolicy;
+    // Only opt into multimedia power management with VCN firmware loaded.
+    const uint64_t mask = s.board_features & (kPolicy | (d.vcn.firmware ? 1ull << 22 : 0));
     s.dpm_step = 4;
     if (!send(kAllowedHigh, static_cast<uint32_t>(mask >> 32)) ||
         !send(kAllowedLow, static_cast<uint32_t>(mask))) return;

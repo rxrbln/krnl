@@ -22,6 +22,10 @@ build_test queue "$drv"/rdna_queue.cc
 build_test gfx11 "$drv"/rdna_gfx11.cc
 build_test smu "$drv"/rdna_smu.cc "$drv"/rdna_gfx11.cc "$drv"/rdna_discovery.cc
 build_test gfx_ring "$drv"/rdna_gfx_ring.cc
+build_test enc_packets "$drv"/rdna_enc_packets.cc gpu/video/avc_headers.cc gpu/video/annexb.cc gpu/video/h264.cc
+build_test enc_ring "$drv"/rdna_jpeg.cc "$drv"/rdna_enc_packets.cc "$drv"/rdna_vcn_packets.cc \
+    "$drv"/rdna_av1.cc "$drv"/rdna_av1_cdf.cc "$drv"/rdna_hevc.cc \
+    gpu/video/avc_headers.cc gpu/video/encode.cc gpu/video/decode.cc
 build_test draw "$drv"/rdna_draw.cc
 build_test format "$drv"/rdna_format.cc gpu/core/pipe.cc
 build_test pipe "$drv"/rdna_cg.cc "$drv"/rdna_format.cc "$drv"/rdna_draw.cc gpu/core/shader/ir.cc gpu/core/shader/doubles.cc \

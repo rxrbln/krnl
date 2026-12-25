@@ -447,6 +447,51 @@ bool depth_program(Device& d, ComputeShader& cs, depth::OpKind kind, bool packed
 }
 } // namespace
 
+// Source is an absolute VRAM offset, either a private decoded picture
+// or a validated GEM surface. Destination is always a client BO offset.
+static bool convert(Device& d, uint64_t src, uint64_t dst, const gpu::video::Conversion& job) {
+    if (!d.queue.ready || ((src | dst) & 3) || !d.gpu_range(dst, job.output)) return false;
+    const uint64_t origin = reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram;
+    auto& cs = d.conversion[job.key()];
+    if (cs.code.empty()) {
+        S::Module ir;
+        if (!job.build(ir) || !compile_compute(d.isa, ir, cs)) return false;
+    }
+    const auto params = job.to_rgb ? reinterpret_cast<uintptr_t>(&job.rgb_out) : reinterpret_cast<uintptr_t>(&job.yuv);
+    Layout layout;
+    if (!layout.reserve(cs) || !layout.add(P::kMaxStorageBufs, params, sizeof(job.yuv), false)) return false;
+    layout.ranges[0] = {0, job.output, origin + dst, true, true};
+    layout.ranges[1] = {0, job.input, src, false, true};
+    const uint32_t local[] = {job.threads, 1, 1};
+    P::Dispatch dp;
+    dp.groups[0] = job.groups_x;
+    dp.groups[1] = job.groups_y;
+    return launch(d, cs, local, layout, dp);
+}
+
+static bool rgb_to_yuv(FbDev* self, uint64_t src, uint64_t dst, const gpu::video::Conversion& job) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (!d.gpu_range(src, job.input) || !d.gpu_range(dst, job.output) ||
+        (src < dst + job.output && dst < src + job.input)) return false;
+    return convert(d, reinterpret_cast<uintptr_t>(self->pixels) - d.vram + src, dst, job);
+}
+
+bool video_output(Device& d, uint32_t src, uint32_t stride, gpu::video::Output out, const gpu::video::FrameInfo& h) {
+    if (out.width) {
+        gpu::video::Conversion job{};
+        return job.present(h, stride, out.width, out.height, out.pitch) && convert(d, src, out.gpu, job);
+    }
+    if (!d.queue.ready || !d.base.hw_copy_area || ((out.gpu | h.row_bytes()) & 3) ||
+        !d.gpu_range(out.gpu, h.packed_size())) return false;
+    const uint64_t dst = reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram + out.gpu;
+    return h.copy_planes(stride, [&](uint32_t from, uint32_t to, uint32_t bytes, uint32_t rows) {
+        Layout layout;
+        layout.ranges[0] = {0, rows * bytes, dst + to, true, true};
+        layout.ranges[1] = {0, rows * stride, src + from, false, true};
+        return dispatch_blit(d, layout, bytes / 4, rows, bytes, stride, 0);
+    });
+}
+
 // Default control shader, triangle domain. Assemble a row per generated
 // triangle. The GPU evaluates all three control points, the domain shader
 // and the final geometry shader, then emits both ordered output streams.
@@ -1161,6 +1206,7 @@ const char* attach_compute(Device& d) {
         c.max_cs_shared = 65536;
         c.max_cs_storage_bufs = P::kMaxStorageBufs;
     };
+    if (d.isa == Isa::kGfx103) b.rgb_to_yuv = rgb_to_yuv;
     b.pipe_compute_host = true;
     b.pipe_shader_create = create;
     b.pipe_shader_destroy = [](FbDev*, P::Shader* sh) {

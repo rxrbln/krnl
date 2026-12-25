@@ -6,6 +6,8 @@
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/amd-rdna/rdna_fw.h"
 #include "drivers/common/wc_read.h"
+#include "common/cmdline.h"
+#include "drivers/amd-rdna/rdna_vcn_packets.h"
 
 namespace fb {
 namespace rdna {
@@ -196,6 +198,22 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         }
         hex(" smu_ver=", d.smu.version);
         hex(" mp1_base=", d.ip.base(kHwMp1, 0));
+        if (d.vcn.requested) {
+            hex(" vcn_stage=", d.vcn.stage);
+            hex(" vcn_base=", d.vcn.base);
+            hex(" vcn_ver=", d.ip.version(kHwVcn));
+            hex(" vcn_lost=", d.vcn.lost);
+            hex(" vcn_enc_stage=", d.vcn.enc.stage);
+            hex(" vcn_enc_kib=", d.vcn.enc.bytes >> 10);
+            hex(" jpeg_stage=", d.vcn.jpeg.stage);
+            uint32_t visible = 0, high = 0;
+            for (const auto& s : d.vcn.streams) {
+                visible += s.bytes;
+                if (s.high) high += s.mem.dpb_bytes;
+            }
+            hex(" vcn_session_kib=", visible >> 10);
+            hex(" vcn_high_kib=", high >> 10);
+        }
         hex(" mp1_ver=", d.ip.version(kHwMp1));
         hex(" smu_if=", d.smu.driver_if);
         hex(" smu_scpm=", d.smu.scpm);
@@ -368,6 +386,10 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     // Keep the PSP, its command pages and trusted memory separate from
     // the queue across gpu-srv restarts, regardless of the TOC's size.
     const uint32_t firmware_floor = d.bytes - (32u << 20);
+#if defined(__x86_64__)
+    d.vcn.requested = chip.id == abi::kPciDevAmdNavi23 && visible - front_end >= (64u << 20) + vcn::allocation_bytes &&
+                      usr::cmdline_has(*d.ring, "rdna.vcn=1");
+#endif
     bool fresh = false;
     if (gfx11) {
         // The GC is powered by the SMU GFX IMU feature and accessible after
@@ -406,6 +428,16 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     }
     d.floor = static_cast<uint32_t>(front_end);
     d.bytes = firmware_floor;
+    // Reserve the same region on server restart, even if VCN cannot be reattached.
+    if (d.vcn.requested) {
+        d.vcn.allocation = d.alloc(vcn::allocation_bytes, 65536);
+        if (!d.vcn.allocation) return "VCN allocation";
+        // On server restart a previous instance may still own DMA ranges
+        // in either heap. Do not expose them without a fresh firmware boot.
+        if (!d.vcn.firmware && *reinterpret_cast<volatile uint32_t*>(
+                d.vram + d.vcn.allocation + vcn::live) == vcn::live_magic)
+            return "VCN sessions still live";
+    }
     if (gfx11) {
         if (const char* why = gfx11_init(d, fresh)) return why;
         dcn_init(d, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram));
@@ -423,6 +455,7 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
             if (d.ip.parse(bin.data(), kDiscoveryBytes)) smu_init_navi23(d);
         }
     }
+    if (d.vcn.requested) vcn_start(d);
     dcn_attach_cursor(d);
     // Expose only the gap between the front buffer and the lowest private
     // allocation. All BO offsets used by the server are relative to pixels.

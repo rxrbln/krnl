@@ -27,8 +27,8 @@ struct Bytes {
 // The PSP loads IP images in AMD's AMDGPU_UCODE_ID order (amdgpu_ucode.h),
 // used here as the rank. Interleaved code and stack images of the RS64
 // command processors make the order independent of the file order.
-enum Part { kSos, kSmc, kSdma, kCe, kPfp, kMe, kMec, kRlc, kImu, kMes, kMesKiq, kParts };
-constexpr const char* kNames[kParts] = {"sos", "smc", "sdma", "ce", "pfp", "me", "mec", "rlc", "imu", "mes", "mes1"};
+enum Part { kSos, kSmc, kSdma, kCe, kPfp, kMe, kMec, kRlc, kImu, kMes, kMesKiq, kVcn, kParts };
+constexpr const char* kNames[kParts] = {"sos", "smc", "sdma", "ce", "pfp", "me", "mec", "rlc", "imu", "mes", "mes1", "vcn"};
 
 struct Payload {
     uint32_t rank, type;
@@ -144,6 +144,8 @@ struct Images {
                 if ((version != 2u && version != 0x10002u) || header.size < 44u) return false;
                 smu = data;
                 return true;
+            case kVcn:
+                return version == 1 && file.word(3) == 3 && add(40, 13, data, "VCN");
             case kSdma:
                 if (version == 2u && header.size >= 56u)
                     return add(9, 71, file.slice(file.word(6), header.word(9)), "SDMA TH0") &&
@@ -306,9 +308,14 @@ struct Psp {
             error = image.name;
             upload(image.data);
             if (!submit(6, dev.mc + staging, image.data.size, image.type)) return false;
+            if (image.type == 13) dev.vcn.firmware = true;
         }
         error = "PSP RLC autoload";
         if (!submit(0x21)) return false;
+        if (dev.vcn.firmware) {
+            dev.vcn.psp_queue = queue;
+            dev.vcn.psp_seq = seq;
+        }
         error = nullptr;
         return true;
     }
@@ -355,6 +362,10 @@ bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]
     }
     if (dev.isa != Isa::kGfx11) {
         if (!prefix || usr::cstr_len(prefix) >= sizeof(names[0].chip)) return false;
+        if (dev.vcn.requested) {
+            copy_name(names[kVcn].chip, prefix);
+            copy_name(names[kVcn].part, kNames[kVcn]);
+        }
         for (unsigned i = 0; i <= kRlc; ++i) {
             copy_name(names[i].chip, prefix);
             copy_name(names[i].part, kNames[i]);
@@ -381,6 +392,13 @@ bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]
 
 } // namespace
 
+bool vcn_load_sram(Device& dev, uint64_t address, uint32_t size) {
+    Psp psp{dev};
+    psp.queue = dev.vcn.psp_queue;
+    psp.seq = dev.vcn.psp_seq;
+    return psp.queue && psp.submit(6, address, size, 49); // GFX_FW_TYPE_VCN0_RAM
+}
+
 bool firmware_resident(Device& dev) {
     const uint32_t alive = dev.read(dev.regs.psp + kAlive);
     if ((!dev.apu && (!alive || alive == UINT32_MAX)) ||
@@ -397,10 +415,11 @@ bool firmware_resident(Device& dev) {
     auto addr = [](const volatile uint32_t* p) {
         return abi::le32_to_cpu(p[0]) | (uint64_t{abi::le32_to_cpu(p[1])} << 32);
     };
-    // The last submitted command must be the successful RLC autoload.
+    // Only a cold boot with VCN enabled can follow RLC autoload with VCN0_RAM.
+    const bool vcn = dev.vcn.requested && abi::le32_to_cpu(cmd[2]) == 6 && abi::le32_to_cpu(cmd[10]) == 49;
     return addr(last) == base + kPage && addr(last + 3) == base + 2 * kPage &&
            abi::le32_to_cpu(last[5]) == wptr / 16 && last[5] == words[2 * kPage / 4] &&
-           abi::le32_to_cpu(cmd[2]) == 0x21 && cmd[kStatus] == 0;
+           (vcn || abi::le32_to_cpu(cmd[2]) == 0x21) && cmd[kStatus] == 0;
 }
 
 namespace {
@@ -420,10 +439,12 @@ bool firmware(Device& dev, const char* prefix, CpStarts& starts, const char*& er
         size_t size = 0;
         if (!reader.load(names[i].chip, names[i].part, &files.raw[i], &size) &&
             (!names[i].fallback || !reader.load(names[i].chip, names[i].fallback, &files.raw[i], &size))) {
+            if (i == kVcn) continue;
             error = "missing firmware";
             return false;
         }
         if (!images.parse(static_cast<Part>(i), {files.raw[i], static_cast<uint32_t>(size)})) {
+            if (i == kVcn) continue;
             error = "invalid firmware";
             return false;
         }
