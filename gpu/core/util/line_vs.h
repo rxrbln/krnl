@@ -99,6 +99,55 @@ bool line_gs(const gpu::shader::Module& gs, const LineGs& o, gpu::shader::Module
 // driver whose vertex stage writes them (kPipeFeat2VertexLayer) would pass on instead.
 bool line_pass_gs(const gpu::Vec<gpu::shader::Io>& vs_out, bool prim_id, gpu::shader::Module& m, bool adj = false);
 
+// Polygon modes LINE and POINT from a geometry stage's triangles (outline_gs). Generic outputs it reads and drops: the
+// position of the vertex in the draw (.x, float) for the inner edges of quads and polygons and the first vertex
+// convention of strips and fans, and the edge flag (.x non-zero: the edge from the vertex is a boundary edge)
+inline constexpr uint8_t kOutlinePosVarying = 0xfc, kOutlineEdgeVarying = 0xfb;
+inline constexpr uint32_t kOutlineVec4s = 5;
+inline constexpr float kOutlineGuard = 65536.0f; // as the software pipe's: window coordinates stay in float range
+
+// kQuads: line_gs()'s quads of the boundary edges (line_fs(quad, count)); kLines: each boundary edge a strip of two
+// vertices with kLineSegVarying and kLineCountVarying (line_fs(count) for stipple, else the rasterizer's lines);
+// kPoints: the vertices starting a boundary edge
+enum class OutlineMode : uint8_t { kQuads, kLines, kPoints };
+// The draw's primitive, for the boundary edges: every edge of a triangle; of the two triangles of a quad (and of a
+// quad strip's quads) and of a polygon's fan only those between neighbours in the primitive (kOutlinePosVarying)
+enum class OutlinePrim : uint8_t { kTriangles, kQuads, kQuadStrip, kPolygon };
+// The provoking vertex of flat outputs: the triangle's last or first in the output strip, or by kOutlinePosVarying the
+// first vertex convention of strips (the lowest position) and fans (the middle one)
+enum class OutlineProvoke : uint8_t { kLast, kFirst, kFirstMin, kFirstMid };
+
+// Geometry module of gs (triangle strips out) for polygon modes LINE and POINT: each triangle clipped as GL clips
+// polygons (GL 2.1 section 2.12: view volume, near and far planes with zclip, w > 0; edges along the planes are
+// boundary edges, cut edges keep their flags) in the software pipe's order (guard band, near, far, w; then faced by
+// its window area, zero area a back face, culled to the faces drawn and offset by the slope of its largest fan
+// triangle from vertex 0; then the view's sides), its boundary edges or vertices from vertex 0 on: the triangle's
+// first vertex, the provoking one in the first vertex convention, while it is kept. The stipple counter
+// (kLineCountVarying) restarts per triangle and runs on over skipped edges. Outputs keep the values at the clipped
+// vertices (linear in clip space), flat ones the provoking vertex's. False for other output primitives, output reads,
+// relative output addressing, too many outputs or vertices.
+struct OutlineGs {
+    OutlineMode mode = OutlineMode::kQuads;
+    OutlinePrim prim = OutlinePrim::kTriangles;
+    OutlineProvoke provoke = OutlineProvoke::kLast;
+    bool front = true, back = true;   // faces drawn
+    bool front_positive = false;      // front faces have a positive area in the window space of the constants
+    bool halfz = false, zclip = true; // as LineVs; drawn with depth clamp, as the outline is clipped and offset
+    bool offset = false;
+    uint64_t flat = 0;                // outputs (bit per output of gs) flat
+    uint32_t subpixel_bits = 4;       // as LineVs
+    uint16_t binding = 0;             // constants of outline_params()
+};
+// vec4 0, 1 = line_vs_params(); vec4 2 = (depth scale, depth centre, offset factor, offset units); vec4 3 = (r, the
+// window depth of one unit, 0 for float depth; offset clamp; vertices of a polygon; 0); vec4 4 = the guard band
+// (x low, x high, y low, y high) in normalized coordinates: kOutlineGuard pixels around the viewport's centre
+void outline_params(const pipe::Viewport& vp, float width, const pipe::Raster& rs, float r, uint32_t polygon_vertices,
+                    uint32_t* w);
+bool outline_gs(const gpu::shader::Module& gs, const OutlineGs& o, gpu::shader::Module& out);
+// For outline_gs() without a geometry stage: each triangle of a vertex stage with outputs vs_out as a strip of its
+// three vertices (adj: vertices 0, 2 and 4 of triangles with adjacency), with prim_id the primitive id too
+bool tri_pass_gs(const gpu::Vec<gpu::shader::Io>& vs_out, bool prim_id, gpu::shader::Module& m, bool adj = false);
+
 // vec4 0-3: the 16 stipple pattern bits as 0.0 / 1.0, vec4 4 = (factor, 1 / factor, half width, 0); factor at least 1
 void line_fs_params(uint32_t factor, uint32_t pattern, float width, uint32_t* w);
 
