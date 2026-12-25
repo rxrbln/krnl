@@ -67,7 +67,8 @@ private:
         uint64_t since_us = 0;
     } _reading;
     void answer_reading(abi::IoRing& ring, int32_t status);
-    uint64_t _frames = 0, _recorded = 0;
+    uint64_t _frames = 0, _recorded = 0, _poll_due_us = 0;
+    uint32_t _poll_ms = 0;
 };
 
 } // namespace snd

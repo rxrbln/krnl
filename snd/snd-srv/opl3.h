@@ -56,8 +56,9 @@ private:
 
     Operator _ops[kOperators]{}; // modulator and carrier of each channel
     Channel _channels[kChannels]{};
+    uint64_t _active_mask = 0; // bitmask of operators with keys != 0 or envelope < kOff
     uint32_t _count = 0, _noise = 1;
-    uint32_t _tremolo = 0, _vibrato = 0; // where these oscillators are
+    uint32_t _tremolo = 0, _trem_idx = 0, _vibrato = 0; // where these oscillators are
     uint8_t _four = 0, _rhythm = 0;
     bool _new = false, _split = false, _deep_tremolo = false, _deep_vibrato = false;
 };
