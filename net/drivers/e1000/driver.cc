@@ -1,4 +1,4 @@
-// Intel e1000 / 8254x, PCH and 82576/82580 Gigabit Ethernet driver
+// Intel e1000 / 8254x, 82579V and 82576/82580 Gigabit Ethernet driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -28,7 +28,7 @@ constexpr uintptr_t kFextNvm4 = 0x0024;
 constexpr uintptr_t kRal = 0x5400, kRah = 0x5404;
 constexpr uint32_t kRxAllUnicast = 1u << 3, kRxAllMulticast = 1u << 4;
 constexpr uint32_t kMasterDisable = 1u << 2, kLinkReset = 1u << 3, kSetLinkUp = 1u << 6;
-constexpr uint32_t kForceSpeed = 1u << 11, kForceSpeedDuplex = kForceSpeed | (1u << 12), kMacReset = 1u << 26;
+constexpr uint32_t kForceSpeedDuplex = (1u << 11) | (1u << 12), kMacReset = 1u << 26;
 constexpr uint32_t kLinkUp = 1u << 1, kGigabit = 1u << 7, kMasterPending = 1u << 19;
 constexpr uint32_t kSwFlag = 1u << 5, kAddressValid = 1u << 31;
 constexpr uint32_t kDriverLoaded = 1u << 28;
@@ -75,13 +75,13 @@ struct E1000Dev {
     uint8_t   tx_ctx_cmd = 0;
     uint32_t  rx_cur = 0;
     abi::IoRing* ipc = nullptr;
-    bool      i82577 = false;
-    bool      i82579 = false;
+    bool      pch = false;
     bool      i82580 = false;
     bool      last_link = false;
     uint32_t  bdf = 0;
     bool      k1_set = false;    // the workaround is in place for this link
     bool      k1_logged = false;
+    bool      i82577 = false;
     uint32_t  pch1_link = 0;
     bool      pch1_k1_known = false;
     bool      pch1_k1_default = false;
@@ -191,6 +191,34 @@ bool pch_k1_workaround(uintptr_t mmio, abi::IoRing& ring) {
     return ok;
 }
 
+bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
+    const uint32_t ral = e_r32(mmio, kRal);
+    const uint32_t rah = e_r32(mmio, kRah);
+    // Leave the PHY and its firmware-loaded settings intact across the MAC reset, which also drops the flag.
+    if (!pch_claim_phy(mmio, ring, 1000)) usr::KlogLine(ring).s("e1000-pch: the firmware keeps the PHY, resetting anyway");
+    e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMacReset);
+    e1000_sleep(ring, 20);
+    const uint32_t ctrl = e_r32(mmio, kCtrl);
+    if (ctrl & kMacReset) return false;
+    e_w32(mmio, kCtrl, (ctrl & ~(kMasterDisable | kLinkReset | kForceSpeedDuplex)) | kSetLinkUp);
+    e_w32(mmio, kIntrClear, 0xFFFFFFFFu);
+
+    if (!(e_r32(mmio, kRah) & kAddressValid) && (rah & kAddressValid)) {
+        e_w32(mmio, kRal, ral);
+        e_w32(mmio, kRah, rah);
+    }
+    // Match the legacy receive descriptors and keep ICR reads from auto-masking interrupts.
+    e_w32(mmio, kRxFilterCtrl, e_r32(mmio, kRxFilterCtrl) & ~(1u << 15));
+    e_w32(mmio, kCtrlExt, e_r32(mmio, kCtrlExt) & ~(1u << 27));
+    return true;
+}
+
+void e1000_pch_stop(NicDev* self, abi::IoRing& ring) {
+    auto& d = *reinterpret_cast<E1000Dev*>(self);
+    pch_quiesce(d.mmio, ring);
+    if (d.i82577) e_w32(d.mmio, kCtrlExt, e_r32(d.mmio, kCtrlExt) & ~kDriverLoaded);
+}
+
 // The 82577 can stall on a link transition with K1 enabled at gigabit speed.
 // Preserve the firmware setting for lower speeds and update PHY stall control on both edges.
 bool i82577_link_workaround(E1000Dev& d, uint32_t link) {
@@ -216,7 +244,7 @@ bool i82577_link_workaround(E1000Dev& d, uint32_t link) {
             e_w32(mmio, kKmrnCtrlSta, kK1Config | next);
             e1000_sleep(ring, 1);
             // Latch the new K1 state with a temporary MAC speed override.
-            constexpr uint32_t kSpeed = 3u << 8, kSpeedBypass = 1u << 15;
+            constexpr uint32_t kForceSpeed = 1u << 11, kSpeed = 3u << 8, kSpeedBypass = 1u << 15;
             const uint32_t ctrl = e_r32(mmio, kCtrl), ctrl_ext = e_r32(mmio, kCtrlExt);
             e_w32(mmio, kCtrl, (ctrl & ~kSpeed) | kForceSpeed);
             e_w32(mmio, kCtrlExt, ctrl_ext | kSpeedBypass);
@@ -230,44 +258,6 @@ bool i82577_link_workaround(E1000Dev& d, uint32_t link) {
     }
     pch_release_phy(mmio);
     return ok;
-}
-
-bool pch_reset(uintptr_t mmio, abi::IoRing& ring, bool i82577) {
-    pch_quiesce(mmio, ring);
-    // Restore the PCH1 packet buffer split before reset, including after a PXE boot.
-    if (i82577) e_w32(mmio, 0x1000, 26u); // PBA, KiB allocated to receive
-    const uint32_t ral = e_r32(mmio, kRal);
-    const uint32_t rah = e_r32(mmio, kRah);
-    // Leave the PHY and its firmware-loaded settings intact across the MAC reset, which also drops the flag.
-    if (!pch_claim_phy(mmio, ring, 1000)) usr::KlogLine(ring).s("e1000-pch: the firmware keeps the PHY, resetting anyway");
-    e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMacReset);
-    e1000_sleep(ring, 20);
-    const uint32_t ctrl = e_r32(mmio, kCtrl);
-    if (ctrl & kMacReset) return false;
-    e_w32(mmio, kCtrl, (ctrl & ~(kMasterDisable | kLinkReset | kForceSpeedDuplex)) | kSetLinkUp);
-    e_w32(mmio, kIntrClear, 0xFFFFFFFFu);
-
-    if (!(e_r32(mmio, kRah) & kAddressValid) && (rah & kAddressValid)) {
-        e_w32(mmio, kRal, ral);
-        e_w32(mmio, kRah, rah);
-    }
-    // Match the legacy receive descriptors and keep ICR reads from auto-masking interrupts.
-    e_w32(mmio, kRxFilterCtrl, e_r32(mmio, kRxFilterCtrl) & ~(1u << 15));
-    e_w32(mmio, kCtrlExt, e_r32(mmio, kCtrlExt) & ~(1u << 27));
-    if (i82577) {
-        // Let the MAC reject line noise as bad CRCs and set the PHY bias workaround.
-        constexpr uintptr_t kCrcOffset = 0x5F50, kAnalogBias = 0x3004;
-        e_w32(mmio, kCrcOffset, 0x65656565u);
-        e_w32(mmio, kAnalogBias, e_r32(mmio, kAnalogBias) | 0x00050000u);
-    }
-    pch_start_link(mmio, ring);
-    return true;
-}
-
-void e1000_pch_stop(NicDev* self, abi::IoRing& ring) {
-    auto& d = *reinterpret_cast<E1000Dev*>(self);
-    pch_quiesce(d.mmio, ring);
-    if (d.i82577) e_w32(d.mmio, kCtrlExt, e_r32(d.mmio, kCtrlExt) & ~kDriverLoaded);
 }
 
 void i82577_init_tx(uintptr_t mmio) {
@@ -677,33 +667,36 @@ int32_t e1000_set_promisc(NicDev* self, abi::IoRing&, bool on) {
     return after != ~0u && ((after & kRxAllUnicast) != 0) == on ? abi::kErrOk : abi::kErrIo;
 }
 
-bool e1000_link_up(NicDev* self) {
+bool i82577_link_up(NicDev* self) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
     const uint32_t status = e_r32(d->mmio, kStatus);
     const bool up = (status & kLinkUp) != 0u;
-    if (d->i82577) {
-        const uint32_t link = up ? status & (kLinkUp | kGigabit) : 0u;
-        if (!d->k1_set || link != d->pch1_link) {
-            d->pch1_link = link;
-            d->k1_set = i82577_link_workaround(*d, link);
-            if (up) {
-                e_w32(d->mmio, kTxCtrl, e_r32(d->mmio, kTxCtrl) | (1u << 1));
-                (void)e_r32(d->mmio, kStatus);
-            }
-            if (!d->k1_set && !d->k1_logged) {
-                d->k1_logged = true;
-                usr::KlogLine(*d->ipc).s("82577lm: cannot apply PHY link workaround");
-            }
+    const uint32_t link = up ? status & (kLinkUp | kGigabit) : 0u;
+    if (!d->k1_set || link != d->pch1_link) {
+        d->pch1_link = link;
+        d->k1_set = i82577_link_workaround(*d, link);
+        if (up) {
+            e_w32(d->mmio, kTxCtrl, e_r32(d->mmio, kTxCtrl) | (1u << 1));
+            (void)e_r32(d->mmio, kStatus);
         }
-        return up;
+        if (!d->k1_set && !d->k1_logged) {
+            d->k1_logged = true;
+            usr::KlogLine(*d->ipc).s("82577lm: cannot apply PHY link workaround");
+        }
     }
+    return up;
+}
+
+bool e1000_link_up(NicDev* self) {
+    auto* d = reinterpret_cast<E1000Dev*>(self);
+    const bool up = (e_r32(d->mmio, kStatus) & kLinkUp) != 0u;
     if (d->i82580 && up != d->last_link) {
         d->last_link = up;
         usr::KlogLine(*d->ipc).s("igb: bdf=").x(d->bdf, 4).s(up ? " link up status=" : " link down status=").x(e_r32(d->mmio, kStatus));
     }
     if (!up) {
         d->k1_set = false;
-    } else if (d->i82579 && !d->k1_set) { // tried again at the next poll
+    } else if (d->pch && !d->k1_set) { // tried again at the next poll
         d->k1_set = pch_k1_workaround(d->mmio, *d->ipc);
         if (!d->k1_set && !d->k1_logged) {
             d->k1_logged = true;
@@ -722,18 +715,29 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     E1000Dev& d = *probe.dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
-    d.i82577 = pinfo.device == abi::kPciDevIntel82577LM;
-    d.i82579 = pinfo.device == abi::kPciDevIntel82579V;
-    const bool pch = d.i82577 || d.i82579;
+    const bool pch = pinfo.device == abi::kPciDevIntel82579V;
     const bool igb = pinfo.device == abi::kPciDevIntel82576 || pinfo.device == abi::kPciDevIntel82580;
+    d.pch = pch;
     d.ipc = &ring;
+    d.i82577 = pinfo.device == abi::kPciDevIntel82577LM;
+    const bool integrated = pch || d.i82577;
     if (igb) {
         if (!igb_reset(d.mmio, ring)) return nullptr;
         d.i82580 = pinfo.device == abi::kPciDevIntel82580;
         d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         if (!igb_start_link(d, ring)) usr::KlogLine(ring).s("igb: PHY autonegotiation unavailable");
-    } else if (pch) {
-        if (!pch_reset(d.mmio, ring, d.i82577)) return nullptr;
+    } else if (integrated) {
+        pch_quiesce(d.mmio, ring);
+        // Restore the PCH1 packet buffer split before reset, including after a PXE boot.
+        if (d.i82577) e_w32(d.mmio, 0x1000, 26u); // PBA, KiB allocated to receive
+        if (!pch_reset(d.mmio, ring)) return nullptr;
+        if (d.i82577) {
+            // Reject line noise as bad CRCs and apply the PHY bias workaround.
+            constexpr uintptr_t kCrcOffset = 0x5F50, kAnalogBias = 0x3004;
+            e_w32(d.mmio, kCrcOffset, 0x65656565u);
+            e_w32(d.mmio, kAnalogBias, e_r32(d.mmio, kAnalogBias) | 0x00050000u);
+        }
+        pch_start_link(d.mmio, ring);
     } else {
         e_w32(d.mmio, kIntrClear, 0xFFFFFFFFu);
         e_w32(d.mmio, kRxCtrl, 0);
@@ -750,7 +754,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t ral = e_r32(d.mmio, kRal);
     const uint32_t rah = e_r32(d.mmio, kRah);
     // The integrated MAC gets its address from chipset flash, unlike the discrete EEPROM parts.
-    if ((pch || igb) && (!(rah & kAddressValid) || (ral & 1u) || !(ral | (rah & 0xFFFFu)))) return nullptr;
+    if ((integrated || igb) && (!(rah & kAddressValid) || (ral & 1u) || !(ral | (rah & 0xFFFFu)))) return nullptr;
     d.base.mac[0] = static_cast<uint8_t>(ral & 0xFFu);
     d.base.mac[1] = static_cast<uint8_t>((ral >> 8) & 0xFFu);
     d.base.mac[2] = static_cast<uint8_t>((ral >> 16) & 0xFFu);
@@ -795,7 +799,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x2808, d.rx_ring_size * sizeof(E1000RxDesc));
     e_w32(d.mmio, 0x2810, 0);
     // Program the exact address even when the MAC came from the EEPROM fallback.
-    if (!pch) {
+    if (!integrated) {
         e_w32(d.mmio, kRal, abi::rd_le32(d.base.mac));
         e_w32(d.mmio, kRah, abi::rd_le16(d.base.mac + 4) | kAddressValid);
     }
@@ -842,16 +846,20 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         nic_mb();
         e_w32(d.mmio, 0x2818, d.rx_ring_size - 1u);
     }
+    // Let the PCH MAC fetch more than one transmit request at a time (TCTL.MULR).
+    constexpr uint32_t kMultipleRequests = 1u << 28;
+    constexpr uint32_t kRetryLateCollision = 1u << 24, kTxEnable = 1u << 1;
+    uint32_t tctl = (1u << 3) | (0x10u << 4) | (0x40u << 12);
+    if (integrated) tctl |= kMultipleRequests;
     if (d.i82577) {
         i82577_init_tx(d.mmio);
         i82577_take_ownership(d.mmio);
+        // PCH1 enables transmission after the link workaround.
+        tctl |= kRetryLateCollision;
+    } else {
+        tctl |= kTxEnable;
     }
-    // Let the PCH MACs fetch more than one transmit request at a time (TCTL.MULR).
-    constexpr uint32_t kMultipleRequests = 1u << 28, kRetryLateCollision = 1u << 24;
-    const uint32_t tx_options = (pch ? kMultipleRequests : 0u) | (d.i82577 ? kRetryLateCollision : 0u);
-    // PCH1 starts the transmitter after the MAC/PHY link workaround.
-    const uint32_t enable = d.i82577 ? 0u : (1u << 1);
-    e_w32(d.mmio, kTxCtrl, enable | (1u << 3) | (0x10u << 4) | (0x40u << 12) | tx_options);
+    e_w32(d.mmio, kTxCtrl, tctl);
     e_w32(d.mmio, 0x0410, 10u | (8u << 10) | (6u << 20));
 
     e_w32(d.mmio, 0x00C4, 0);
@@ -860,14 +868,13 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x5000, (1u << 8) | (1u << 9)); // RXCSUM: IPOFLD | TUOFLD
     (void)e_r32(d.mmio, 0x00C0);
 
-    d.base.name = d.i82577 ? "82577lm" : (d.i82579 ? "82579v" : "e1000");
+    d.base.name = pch ? "82579v" : "e1000";
     d.base.rx_ring_size = d.rx_ring_size;
     d.base.needs_rx_poll_sleep = true;
-    d.base.offloads = kNicOffloadRxCsum;
-    if (!d.i82577) d.base.offloads |= kNicOffloadTxCsum4 | kNicOffloadTxCsum6;
+    d.base.offloads = kNicOffloadTxCsum4 | kNicOffloadTxCsum6 | kNicOffloadRxCsum;
     d.base.tx_frame = e1000_tx_frame;
     d.base.tx_frame_iov = e1000_tx_frame_iov;
-    d.base.tx_frame_direct = pch ? nullptr : e1000_tx_frame_direct;
+    d.base.tx_frame_direct = integrated ? nullptr : e1000_tx_frame_direct;
     d.base.tx_kick = e1000_tx_kick;
     d.base.rx_kick = e1000_rx_kick;
     d.base.rx_has_pending = e1000_rx_has_pending;
@@ -876,8 +883,12 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.ack_irq = e1000_ack_irq;
     d.base.link_up = e1000_link_up;
     d.base.set_promisc = e1000_set_promisc;
-    if (pch) d.base.stop = e1000_pch_stop;
-    if (igb) {
+    if (integrated) d.base.stop = e1000_pch_stop;
+    if (d.i82577) {
+        d.base.name = "82577lm";
+        d.base.offloads = kNicOffloadRxCsum;
+        d.base.link_up = i82577_link_up;
+    } else if (igb) {
         d.base.name = pinfo.device == abi::kPciDevIntel82580 ? "82580" : "82576";
         if (pinfo.device == abi::kPciDevIntel82580) {
             const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
@@ -901,7 +912,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if (d.i82580) e_w32(d.mmio, kCtrlExt, e_r32(d.mmio, kCtrlExt) | (1u << 28));
     }
     const bool irq_claimed = nic_claim_irq(&d.base, ring, pinfo.irq);
-    if (irq_claimed || (!pch && !igb)) e_w32(d.mmio, kIntrMask, (1u << 7) | (1u << 6) | (1u << 2));
+    if (irq_claimed || (!integrated && !igb)) e_w32(d.mmio, kIntrMask, (1u << 7) | (1u << 6) | (1u << 2));
     return probe.done();
 }
 
