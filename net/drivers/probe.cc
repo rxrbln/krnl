@@ -30,6 +30,7 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendIntel,   abi::kPciDevIntel82576,      probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntel82580,      probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntel82579V,     probe_e1000_pci},
+    {abi::kPciVendIntel,   abi::kPciDevIntelI218LM,     probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE100,       probe_e100_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE100ER,     probe_e100_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE100_1029,  probe_e100_pci},
@@ -279,7 +280,10 @@ struct Scan {
         abi::PciDevInfo pinfo{};
         // devmgr can assign an adapter to this server before its firmware is
         // mounted. Only adopt our own binding, never another driver's port.
-        const bool assigned = (probe_fn == probe_bnx2_pci || (probe_fn == probe_intel_wifi_pci && row.device == 0x24FDu)) && usr::pci_driver_is(row.line, row.len, "net-srv");
+        const bool assigned = (probe_fn == probe_bnx2_pci ||
+                               (probe_fn == probe_intel_wifi_pci && row.device == 0x24FDu) ||
+                               (probe_fn == probe_e1000_pci && row.device == abi::kPciDevIntelI218LM)) &&
+                              usr::pci_driver_is(row.line, row.len, "net-srv");
         if (!probe_fn || (!assigned && !usr::pci_driver_is(row.line, row.len, "none"))) return;
         if (usr::pci_map(ring, row.bdf, &pinfo) != 0 || (pinfo.owner_pid && pinfo.owner_pid != pid)) return;
         if (platform_bdf == row.bdf + 1u) return;

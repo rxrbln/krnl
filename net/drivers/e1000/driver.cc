@@ -1,4 +1,4 @@
-// Intel e1000 / 8254x, 82579V and 82576/82580 Gigabit Ethernet driver
+// Intel e1000 / 8254x, 82579V/I218-LM and 82576/82580 Gigabit Ethernet driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -20,7 +20,7 @@ constexpr uint32_t kBufStride   = 2048u; // Matches RCTL.BSIZE = 00 (2048 B RX b
 constexpr uint32_t kTxBufStride = 1536u; // >= 1514 B Ethernet TX frame
 constexpr uint32_t kTxPktBytes  = kTxDescCount * kTxBufStride;
 
-// The PCH2 MAC shares the e1000 descriptor layout but has its own reset and PHY controls.
+// The PCH MAC shares the e1000 descriptor layout but has its own reset and PHY controls.
 constexpr uintptr_t kCtrl = 0x0000, kStatus = 0x0008, kCtrlExt = 0x0018, kMdic = 0x0020;
 constexpr uintptr_t kIntrMask = 0x00D0, kIntrClear = 0x00D8, kExtCnfCtrl = 0x0F00;
 constexpr uintptr_t kRxCtrl = 0x0100, kTxCtrl = 0x0400, kRxFilterCtrl = 0x5008;
@@ -29,7 +29,7 @@ constexpr uintptr_t kRal = 0x5400, kRah = 0x5404;
 constexpr uint32_t kRxAllUnicast = 1u << 3, kRxAllMulticast = 1u << 4;
 constexpr uint32_t kMasterDisable = 1u << 2, kLinkReset = 1u << 3, kSetLinkUp = 1u << 6;
 constexpr uint32_t kForceSpeedDuplex = (1u << 11) | (1u << 12), kMacReset = 1u << 26;
-constexpr uint32_t kLinkUp = 1u << 1, kMasterPending = 1u << 19;
+constexpr uint32_t kLinkUp = 1u << 1, kGigabit = 1u << 7, kMasterPending = 1u << 19;
 constexpr uint32_t kSwFlag = 1u << 5, kAddressValid = 1u << 31;
 
 struct E1000RxDesc {
@@ -74,7 +74,9 @@ struct E1000Dev {
     uint8_t   tx_ctx_cmd = 0;
     uint32_t  rx_cur = 0;
     abi::IoRing* ipc = nullptr;
-    bool      pch = false;
+    bool      i82579 = false;
+    bool      i218 = false;
+    bool      gigabit = false;
     bool      i82580 = false;
     bool      last_link = false;
     uint32_t  bdf = 0;
@@ -104,7 +106,7 @@ void pch_quiesce(uintptr_t mmio, abi::IoRing& ring) {
         if (!(e_r32(mmio, kStatus) & kMasterPending)) return;
         e1000_sleep(ring, 1);
     }
-    usr::KlogLine(ring).s("82579v: DMA still pending, status ").x(e_r32(mmio, kStatus));
+    usr::KlogLine(ring).s("e1000-pch: DMA still pending, status ").x(e_r32(mmio, kStatus));
 }
 
 // The flag shared with the management firmware guards the PHY and the reset.
@@ -156,7 +158,7 @@ bool pch_slow_mdio(uintptr_t mmio, abi::IoRing& ring) { return pch_phy_update(mm
 void pch_start_link(uintptr_t mmio, abi::IoRing& ring) {
     if (e_r32(mmio, kStatus) & kLinkUp) return;
     if (!pch_claim_phy(mmio, ring, 1000)) {
-        usr::KlogLine(ring).s("82579v: the firmware keeps the PHY, control ").x(e_r32(mmio, kExtCnfCtrl));
+        usr::KlogLine(ring).s("e1000-pch: the firmware keeps the PHY, control ").x(e_r32(mmio, kExtCnfCtrl));
         return;
     }
     constexpr uint16_t kAutoNegotiate = 1u << 12, kRestartNegotiation = 1u << 9;
@@ -168,7 +170,7 @@ void pch_start_link(uintptr_t mmio, abi::IoRing& ring) {
         control = static_cast<uint16_t>((control & ~(kPowerDown | kIsolate)) | kAutoNegotiate | kRestartNegotiation);
         ok = intel_mdic(mmio, ring, 2, 0, true, control);
     }
-    if (!ok) usr::KlogLine(ring).s("82579v: the PHY does not answer, mdic ").x(e_r32(mmio, kMdic));
+    if (!ok) usr::KlogLine(ring).s("e1000-pch: the PHY does not answer, mdic ").x(e_r32(mmio, kMdic));
     pch_release_phy(mmio);
 }
 
@@ -186,12 +188,40 @@ bool pch_k1_workaround(uintptr_t mmio, abi::IoRing& ring) {
     return ok;
 }
 
+// Lynx Point-LP can lose DMA completions at 1 Gbit/s. Hold the PLL
+// clock while linked at that speed, briefly suspending K1 for the change.
+bool i218_link_clock(uintptr_t mmio, abi::IoRing& ring, uint32_t status) {
+    constexpr uintptr_t kFextNvm6 = 0x10, kKmrnCtrlSta = 0x34;
+    constexpr uint32_t kRequestPll = 1u << 8;
+    constexpr uint32_t kK1Config = 7u << 16, kRead = 1u << 21, kEnable = 2u;
+    const uint32_t ext = e_r32(mmio, kFextNvm6);
+    if ((status & (kLinkUp | kGigabit)) != (kLinkUp | kGigabit)) {
+        e_w32(mmio, kFextNvm6, ext & ~kRequestPll);
+        return true;
+    }
+    if (!pch_claim_phy(mmio, ring, 10)) return false;
+    e_w32(mmio, kKmrnCtrlSta, kK1Config | kRead);
+    e1000_sleep(ring, 1);
+    const uint32_t config = e_r32(mmio, kKmrnCtrlSta) & 0xffffu;
+    if (config == 0xffffu) {
+        pch_release_phy(mmio);
+        return false;
+    }
+    e_w32(mmio, kKmrnCtrlSta, kK1Config | (config & ~kEnable));
+    e1000_sleep(ring, 1);
+    e_w32(mmio, kFextNvm6, ext | kRequestPll);
+    e_w32(mmio, kKmrnCtrlSta, kK1Config | config);
+    e1000_sleep(ring, 1);
+    pch_release_phy(mmio);
+    return true;
+}
+
 bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
     pch_quiesce(mmio, ring);
     const uint32_t ral = e_r32(mmio, kRal);
     const uint32_t rah = e_r32(mmio, kRah);
     // Leave the PHY and its firmware-loaded settings intact across the MAC reset, which also drops the flag.
-    if (!pch_claim_phy(mmio, ring, 1000)) usr::KlogLine(ring).s("82579v: the firmware keeps the PHY, resetting anyway");
+    if (!pch_claim_phy(mmio, ring, 1000)) usr::KlogLine(ring).s("e1000-pch: the firmware keeps the PHY, resetting anyway");
     e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMacReset);
     e1000_sleep(ring, 20);
     const uint32_t ctrl = e_r32(mmio, kCtrl);
@@ -599,14 +629,32 @@ int32_t e1000_set_promisc(NicDev* self, abi::IoRing&, bool on) {
 
 bool e1000_link_up(NicDev* self) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
-    const bool up = (e_r32(d->mmio, kStatus) & kLinkUp) != 0u;
+    const uint32_t status = e_r32(d->mmio, kStatus);
+    const bool up = (status & kLinkUp) != 0u;
+    if (d->i218) {
+        const bool gigabit = up && (status & kGigabit);
+        if (up != d->last_link || gigabit != d->gigabit) {
+            d->gigabit = gigabit;
+            d->last_link = up;
+            d->k1_set = false;
+            usr::KlogLine(*d->ipc).s(up ? "i218-lm: link up status=" : "i218-lm: link down status=").x(status);
+        }
+        if (!d->k1_set) {
+            d->k1_set = i218_link_clock(d->mmio, *d->ipc, status);
+            if (!d->k1_set && !d->k1_logged) {
+                d->k1_logged = true;
+                usr::KlogLine(*d->ipc).s("i218-lm: cannot configure link clock");
+            }
+        }
+        return up;
+    }
     if (d->i82580 && up != d->last_link) {
         d->last_link = up;
         usr::KlogLine(*d->ipc).s("igb: bdf=").x(d->bdf, 4).s(up ? " link up status=" : " link down status=").x(e_r32(d->mmio, kStatus));
     }
     if (!up) {
         d->k1_set = false;
-    } else if (d->pch && !d->k1_set) { // tried again at the next poll
+    } else if (d->i82579 && !d->k1_set) { // tried again at the next poll
         d->k1_set = pch_k1_workaround(d->mmio, *d->ipc);
         if (!d->k1_set && !d->k1_logged) {
             d->k1_logged = true;
@@ -625,9 +673,10 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     E1000Dev& d = *probe.dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
-    const bool pch = pinfo.device == abi::kPciDevIntel82579V;
+    d.i82579 = pinfo.device == abi::kPciDevIntel82579V;
+    d.i218 = pinfo.device == abi::kPciDevIntelI218LM;
+    const bool pch = d.i82579 || d.i218;
     const bool igb = pinfo.device == abi::kPciDevIntel82576 || pinfo.device == abi::kPciDevIntel82580;
-    d.pch = pch;
     d.ipc = &ring;
     if (igb) {
         if (!igb_reset(d.mmio, ring)) return nullptr;
@@ -744,7 +793,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         nic_mb();
         e_w32(d.mmio, 0x2818, d.rx_ring_size - 1u);
     }
-    // Let the 82579V fetch more than one transmit request at a time (TCTL.MULR).
+    // Let the PCH MAC fetch more than one transmit request at a time (TCTL.MULR).
     constexpr uint32_t kMultipleRequests = 1u << 28;
     e_w32(d.mmio, kTxCtrl, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12) | (pch ? kMultipleRequests : 0u));
     e_w32(d.mmio, 0x0410, 10u | (8u << 10) | (6u << 20));
@@ -755,7 +804,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x5000, (1u << 8) | (1u << 9)); // RXCSUM: IPOFLD | TUOFLD
     (void)e_r32(d.mmio, 0x00C0);
 
-    d.base.name = pch ? "82579v" : "e1000";
+    d.base.name = d.i218 ? "i218-lm" : (d.i82579 ? "82579v" : "e1000");
     d.base.rx_ring_size = d.rx_ring_size;
     d.base.needs_rx_poll_sleep = true;
     d.base.offloads = kNicOffloadTxCsum4 | kNicOffloadTxCsum6 | kNicOffloadRxCsum;
