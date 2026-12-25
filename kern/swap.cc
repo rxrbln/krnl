@@ -206,7 +206,8 @@ bool task_is_swappable(const Task& p) {
 bool page_is_ring_pinned(const Task& p, hal::VirtAddr page_va, uint32_t page_sz) {
     const hal::VirtAddr mask = ~static_cast<hal::VirtAddr>(page_sz - 1u);
     const auto entered = [&](const Task& th) {
-        return th.entered_ring_va != 0 && th.entered_ring_va < page_va + page_sz && page_va < th.entered_ring_va + sizeof(abi::IoRing);
+        return (th.entered_ring_va != 0 && th.entered_ring_va < page_va + page_sz && page_va < th.entered_ring_va + sizeof(abi::IoRing)) ||
+               (th.call_pin_va != 0 && th.call_pin_va < page_va + page_sz && page_va < th.call_pin_va + th.call_pin_len);
     };
     if ((p.pinned_ring_va != 0 && (p.pinned_ring_va & mask) == page_va) || entered(p)) return true;
     for (uint32_t at = p.thread_first; at != 0;) {

@@ -2010,6 +2010,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrAgain;
         }
         const bool use_shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        const CallPin passed(t, fd.kind == FdKind::kSocket && !use_shm ? static_cast<hal::VirtAddr>(sqe.aux[0]) : 0, sizeof(uint32_t));
+        if (!passed.ok()) return abi::kErrPerm;
         hal::VirtAddr dst_va = static_cast<hal::VirtAddr>(sqe.addr);
         uint32_t n = sqe.len;
         if (use_shm) {

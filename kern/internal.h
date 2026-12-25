@@ -594,6 +594,8 @@ struct Task {
     kern::PageArray owned;
     hal::VirtAddr pinned_ring_va;
     hal::VirtAddr entered_ring_va; // of an unpinned ring while its calls run: not swapped out
+    hal::VirtAddr call_pin_va;     // a result the current call writes after its effect (CallPin): not swapped out
+    uint32_t call_pin_len;
     abi::IoRing* pinned_ring_ptr;
     char name[16];
     // Runtime-sized per-task strings (released by release_task_strings()):
@@ -1610,6 +1612,19 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
 constexpr uint32_t kExitNoMemory = 128u + abi::kSigKill;
 bool fault_was_raced(Task* t, hal::VirtAddr page_va);
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
+
+// Where a call writes its result after an effect that it would repeat if made again: faulted in for writing before
+// the effect and kept from swapping out until the call returns. Up to a page, so a result across a page boundary
+// pins both pages; va 0 is no result.
+class CallPin {
+public:
+    CallPin(Task* t, hal::VirtAddr va, size_t len);
+    ~CallPin();
+    bool ok() const { return ok_; }
+private:
+    Task* t_;
+    bool held_ = false, ok_ = true;
+};
 int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched);
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);
 bool swap_wait_reclaim(Task* t);

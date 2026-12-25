@@ -129,6 +129,43 @@ extern "C" int main(int argc, char** argv) {
                there ? static_cast<long long>(st.st_size) : -1ll);
         return !there || st.st_size != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "outro")) { // results that go to a read-only page: the call fails before its effect
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+        const auto map = [&](uint64_t at, uint32_t prot, uint64_t out) {
+            abi::Sqe m = usr::make_sqe(abi::OpCode::kMap, 0, at, page, prot | abi::kMapLazy, 1);
+            m.aux[0] = out;
+            return usr::ring_call(ring, m);
+        };
+        uint64_t ro = 0, fixed = 0, got = 0;
+        if (map(0, abi::kProtRead, reinterpret_cast<uintptr_t>(&ro)) != 0 || map(0, abi::kProtRead | abi::kProtWrite, reinterpret_cast<uintptr_t>(&fixed)) != 0 ||
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, fixed, page, 0, 2)) != 0) return printf("outro: no pages\n"), 1;
+        // kMap at a fixed address: no mapping stays there
+        const int32_t map_bad = map(fixed, abi::kProtRead | abi::kProtWrite, ro);
+        const int32_t map_again = map(fixed, abi::kProtRead | abi::kProtWrite, reinterpret_cast<uintptr_t>(&got));
+        // kRemap of it: it keeps its size
+        abi::Sqe r = usr::make_sqe(abi::OpCode::kRemap, 0, fixed, page, 0, 3);
+        r.aux[0] = 2u * page;
+        r.aux[1] = ro;
+        const int32_t remap_bad = usr::ring_call(ring, r);
+        r.aux[1] = reinterpret_cast<uintptr_t>(&got);
+        const int32_t remap_again = usr::ring_call(ring, r);
+        // a socket read, the id of a passed SHM to the read-only page: the byte stays
+        int32_t s[2] = {-1, -1};
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSocketPair, 0, reinterpret_cast<uintptr_t>(s), sizeof(s), 0, 4)) != 0 ||
+            ::write(s[0], "x", 1) != 1) return printf("outro: no socket\n"), 1;
+        static char c;
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(s[1]), reinterpret_cast<uintptr_t>(&c), 1, 0, 5);
+        rd.aux[0] = ro;
+        const int32_t read_bad = usr::ring_call(ring, rd);
+        rd.aux[0] = 0;
+        // a second byte, so a lost first one shows as "y" instead of a read that waits
+        if (::write(s[0], "y", 1) != 1) return printf("outro: no socket\n"), 1;
+        const int32_t read_again = usr::ring_call(ring, rd);
+        printf("outro: map %d %d, remap %d %d, read %d %d %c\n", map_bad, map_again, remap_bad, remap_again, read_bad, read_again, c);
+        return !(map_bad < 0 && map_again == 0 && remap_bad < 0 && remap_again == 0 && read_bad < 0 && read_again == 1 && c == 'x');
+    }
     if (argc == 2 && !strcmp(argv[1], "caps")) { // its own caps, as /proc shows them
         char path[32], text[512];
         snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(getpid()));

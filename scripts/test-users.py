@@ -263,6 +263,8 @@ def test_files(g):
     g.user("ann", "usertest family", True, "family: parent=OK sibling=OK")
     # completions that cannot be written: the calls of the ring do not run, not twice
     g.check("usertest ringro /tmp/ringro", True, "the write ran 0 times")
+    # results that cannot be written: kMap, kRemap and a socket read fail before their effect
+    g.check("usertest outro", True, "outro: map -4 0, remap -4 0, read -4 1 x")
     g.user("ann", "dbg -c c /bin/env", True, "ended, code 0")
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)

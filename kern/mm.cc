@@ -1863,6 +1863,8 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return 0;
     }
+    const CallPin out(t, static_cast<hal::VirtAddr>(sqe.aux[0]), sizeof(uint64_t));
+    if (!out.ok()) return abi::kErrPerm;
     const uint32_t page_sz = g_boot->page_size;
     const bool use_vma = (g_hal->aspace_query_page != nullptr);
     const uint64_t max_map_len = static_cast<uint64_t>(g_boot->user_vsize);
@@ -2285,6 +2287,8 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
     const size_t new_bytes = static_cast<size_t>(new_bytes64);
 
     const hal::VirtAddr old_va = static_cast<hal::VirtAddr>(sqe.addr);
+    const CallPin out(t, static_cast<hal::VirtAddr>(sqe.aux[1]), sizeof(uint64_t));
+    if (!out.ok()) return abi::kErrPerm;
     kern::VmMap& vm = process_of(t).vm;
     Vma* v = vm.find(old_va);
     if (!v || v->start != old_va || static_cast<size_t>(v->end - v->start) != old_bytes) return abi::kErrInval;
@@ -2779,6 +2783,19 @@ bool fault_was_raced(Task* t, hal::VirtAddr page_va) {
     t->raced_page = page_va;
     t->raced_changes = changes;
     return g_hal->aspace_map_page(t->aspace, page_va, pa, flags); // drops the old translation
+}
+
+CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
+    if (va == 0) return;
+    ok_ = len <= g_boot->page_size && t->call_pin_va == 0 && fault_user_range(t, va, len, true);
+    if (!ok_) return;
+    t->call_pin_va = va;
+    t->call_pin_len = static_cast<uint32_t>(len);
+    held_ = true;
+}
+
+CallPin::~CallPin() {
+    if (held_) t_->call_pin_va = 0, t_->call_pin_len = 0;
 }
 
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
