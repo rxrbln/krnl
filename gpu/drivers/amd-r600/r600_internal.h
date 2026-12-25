@@ -159,6 +159,11 @@ struct R600Dev {
         bool compressed; // drawn since the last SPECIAL_EXPAND_SAMPLES
     };
     gpu::Vec<MsReady> ms_ready;
+    struct StippleTex { // polygon stipple textures (prim_aa stipple_texels), one per pattern for the driver's life
+        uint32_t rows[32];
+        uint64_t off;
+    };
+    gpu::Vec<StippleTex> stipple_tex;
     uint64_t dummy_mask = 0, dummy_mask_bytes = 0; // CMASK and FMASK of R6xx resolve destinations
     // Geometry shader rings (SQ_ESGS_RING_*, SQ_GSVS_RING_*): VRAM offsets and bytes, none before the first use
     uint64_t esgs_ring = 0, esgs_bytes = 0, gsvs_ring = 0, gsvs_bytes = 0;

@@ -34,7 +34,8 @@ constexpr uint32_t kVsInstanceBase = kVsGsvsRing + 3; // {first instance} of dra
 constexpr uint32_t kVsEdgeFlags = kVsGsvsRing + 4;    // the edge flag bytes (pipe::EdgeFlags)
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
-constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2, kFsAlphaCoverage = 4, kFsLine = 8, kFsLineQuad = 16;
+constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2, kFsAlphaCoverage = 4, kFsLine = 8, kFsLineQuad = 16, kFsPointAa = 32,
+                   kFsPolyStipple = 64;
 
 // One compiled variant of a shader in VRAM (FbDev::vram_take)
 struct Program {
@@ -50,6 +51,7 @@ struct Program {
     bool inst_base = false;       // VS key: CompileOptions::instance_base
     bool edges = false;           // VS key: CompileOptions::edge_resource
     uint32_t key = 0;             // FS key
+    uint8_t stipple_unit = 0;     // kFsPolyStipple: the sampler unit of the stipple texture
     uint8_t grid = 0;             // VS and copy shader key: CompileOptions::point_grid
 };
 
@@ -422,14 +424,18 @@ Program* fs_program(R600Dev* d, Shader* sh, const S::Module& m, uint32_t key, co
         if (p->key == key) return p;
     CompileOptions o;
     fs_options(o, key);
-    // the segments of line_gs(): stippled, the counter from kLineCountVarying, quads covered
-    S::Module lm;
+    // the segments of line_gs(): stippled, the counter from kLineCountVarying, quads covered; smooth points covered;
+    // polygons stippled
+    namespace U = gpu::core::util;
+    S::Module vm;
     uint16_t lb = 0;
-    if ((key & kFsLine) && !gpu::core::util::line_fs(m, key & kFsLineQuad, true, lm, &lb, true))
-        return why = "line fragment shader", nullptr;
-    Program* p = build(d, key & kFsLine ? lm : m, o, why);
+    uint8_t unit = 0;
+    if ((key & kFsLine) && !U::line_fs(m, key & kFsLineQuad, true, vm, &lb, true)) return why = "line fragment shader", nullptr;
+    if ((key & kFsPointAa) && !U::point_aa_fs(m, vm)) return why = "smooth point fragment shader", nullptr;
+    if ((key & kFsPolyStipple) && !U::poly_stipple_fs(m, vm, kProgUnits, &unit)) return why = "polygon stipple fragment shader", nullptr;
+    Program* p = build(d, key & (kFsLine | kFsPointAa | kFsPolyStipple) ? vm : m, o, why);
     if (!p) return nullptr;
-    p->key = key;
+    p->key = key, p->stipple_unit = unit;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
     return p;
 }
@@ -556,11 +562,29 @@ abi::PipePrim raster_prim(const P::State& st, abi::PipePrim p) {
                                                                                     : abi::PipePrim::kTriangleStrip;
 }
 
+bool both_faces(const P::State& st, abi::PipePolyMode m) { return st.rs.poly_front == m && st.rs.poly_back == m; }
+
+// Smooth points (GL 2.1 section 3.4.2), points of polygons too: the PA's sprite squares, whose PointCoord gives
+// point_aa_fs() the coverage; multisampled ones stay round points of the shader
+bool smooth_points(const P::State& st, const P::Draw& draw) {
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    if (!(st.rs.flags & abi::kPipeRsPointSmooth) || (st.rs.flags & abi::kPipeRsDiscard) ||
+        (rp != abi::PipePrim::kPoints && !(filled(rp) && both_faces(st, abi::PipePolyMode::kPoint))))
+        return false;
+    return !(st.rs.flags & abi::kPipeRsMultisample) || P::target_samples(st) <= 1;
+}
+
+// Polygon stipple (GL 2.1 section 3.5.6) of filled polygons by poly_stipple_fs() and a texture of the pattern
+bool poly_stipple(const P::State& st, const P::Draw& draw) {
+    return (st.rs.flags & abi::kPipeRsPolyStipple) && !(st.rs.flags & abi::kPipeRsDiscard) && filled(raster_prim(st, draw.prim)) &&
+           both_faces(st, abi::PipePolyMode::kFill);
+}
+
 // Points without sprite rules (GL 2.1 3.4.1) by the shader before the PA, which draws squares of any size and centre;
 // multisampled ones are round in GL 2.1 3.3.3, which the PA cannot draw (docs/R600.md); m: the VS or GS
 uint8_t point_grid(const P::State& st, const P::Draw& draw, const S::Module& m) {
     const uint32_t fl = st.rs.flags;
-    if (raster_prim(st, draw.prim) != abi::PipePrim::kPoints || (fl & abi::kPipeRsPointSprite)) return 0;
+    if (raster_prim(st, draw.prim) != abi::PipePrim::kPoints || (fl & abi::kPipeRsPointSprite) || smooth_points(st, draw)) return 0;
     if ((fl & abi::kPipeRsMultisample) && P::target_samples(st) > 1) return 0;
     if (fl & abi::kPipeRsProgPointSize)
         for (const S::Io& io : m.outputs)
@@ -717,11 +741,10 @@ bool buffer_unit(R600Dev* d, const P::Texture& t, Unit& u, uint32_t* drv) {
 
 // cube: bit 0 cube maps filtered per face, bit 1 across faces (linear filters only, TA_CNTL_AUX of the draw);
 // drv: the stage's driver constants, sized by info
-bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, const ShaderInfo& info, Unit* u, uint32_t& cube,
-                   uint32_t* drv) {
+bool prepare_units(R600Dev* d, const P::TexBinding* tex, const ShaderInfo& info, Unit* u, uint32_t& cube, uint32_t* drv) {
     for (uint32_t i = 0; i < kProgUnits; ++i) {
         if (!(info.samplers >> i & 1)) continue;
-        const P::TexBinding& tb = st.tex[stage][i];
+        const P::TexBinding& tb = tex[i];
         const bool buffer = info.tex_buffers >> i & 1;
         if (!tb.bound() || buffer != (tb.tex.target == abi::PipeTexTarget::kBuffer))
             return pipe_decline(d->base, "draw: texture", i);
@@ -1442,8 +1465,13 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (st.so.decl[i].stream || st.so.decl[i].buffer >= st.so.nbuf) return pipe_decline(*self, "draw: vertex stream");
     if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
-    const uint32_t odd = abi::kPipeRsPointSmooth | abi::kPipeRsPolyStipple;
-    if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth points or polygon stipple");
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    if ((st.rs.flags & abi::kPipeRsPointSmooth) && filled(rp) && !both_faces(st, abi::PipePolyMode::kPoint) &&
+        (st.rs.poly_front == abi::PipePolyMode::kPoint || st.rs.poly_back == abi::PipePolyMode::kPoint))
+        return pipe_decline(*self, "draw: smooth points of polygons with other faces");
+    if ((st.rs.flags & abi::kPipeRsPolyStipple) && filled(rp) && !both_faces(st, abi::PipePolyMode::kFill) &&
+        (st.rs.poly_front == abi::PipePolyMode::kFill || st.rs.poly_back == abi::PipePolyMode::kFill))
+        return pipe_decline(*self, "draw: polygon stipple with line or point faces");
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
     // one target with dual source factors (MAX_DUAL_SOURCE_DRAW_BUFFERS), libGL refuses others
     for (uint32_t i = 1; i < P::kMaxTargets; ++i)
@@ -1458,6 +1486,30 @@ bool prog_draw_supported(FbDev* self, const P::State& st, const P::Draw& draw) {
     if (!state_supported(self, st, draw)) return false;
     Frame f;
     return prepare_frame(dev_of(self), st, f);
+}
+
+// The 32 x 32 R8 texture of a stipple pattern, nearest and repeated, written once
+bool stipple_binding(R600Dev* d, const uint32_t (&pattern)[32], P::TexBinding& b) {
+    b = P::TexBinding{};
+    P::Texture& t = b.tex;
+    t.fmt = PipeFmt::kR8Unorm, t.target = abi::PipeTexTarget::k2D, t.width = t.height = 32, t.driver_layout = true;
+    b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+    b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kRepeat;
+    t.mem.size = prog_tex_size(&d->base, t);
+    for (const R600Dev::StippleTex& s : d->stipple_tex)
+        if (!__builtin_memcmp(s.rows, pattern, sizeof(s.rows))) return t.mem.vram = s.off, true;
+    R600Dev::StippleTex s;
+    __builtin_memcpy(s.rows, pattern, sizeof(s.rows));
+    const uint64_t align = d->base.pipe_tex_align ? d->base.pipe_tex_align(&d->base, t) : 4096;
+    if (!t.mem.size || !d->base.vram_take || !d->base.vram_take(&d->base, t.mem.size, align ? align : 4096, s.off)) return false;
+    t.mem.vram = s.off;
+    uint8_t texels[32 * 32];
+    gpu::core::util::stipple_texels(pattern, texels);
+    if (!d->base.pipe_tex_write(&d->base, t, 0, 0, 0, 0, 32, 32, texels) || !d->stipple_tex.push(s)) {
+        retire_later(d, s.off, t.mem.size);
+        return false;
+    }
+    return true;
 }
 
 // The row transform of kFragCoord: the height of the first target, else of the depth buffer
@@ -1550,7 +1602,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (gsh && !st.gs_ir) return pipe_decline(*self, "draw: geometry shader without its module");
     const uint32_t lk = gsh && gsh->line ? kFsLine | (gsh->line_key & 4 ? kFsLineQuad : 0u) : 0u;
     const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u) |
-                         (ns > 1 && st.ms.alpha_to_one && st.ms.alpha_to_coverage ? kFsAlphaCoverage : 0u) | lk;
+                         (ns > 1 && st.ms.alpha_to_one && st.ms.alpha_to_coverage ? kFsAlphaCoverage : 0u) | lk |
+                         (smooth_points(st, draw) ? kFsPointAa : 0u) | (poly_stipple(st, draw) ? kFsPolyStipple : 0u);
     const uint8_t grid = point_grid(st, draw, gsh ? *st.gs_ir : *st.vs_ir);
     const bool per_instance = !gsh && draw.instances > 1 && stipple_lines(st, draw);
     const bool edges = !gsh && edge_flags(st, draw);
@@ -1580,8 +1633,16 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (!vdrv.resize(vs->info.driver_vec4s * 4) || !fdrv.resize(fs->info.driver_vec4s * 4) ||
         !gdrv.resize(gp ? gp->info.driver_vec4s * 4 : 0))
         return pipe_decline(*self, "draw: memory");
-    if (!prepare_units(d, st, 0, vs->info, vu, cube, vdrv.data()) || !prepare_units(d, st, 1, fs->info, fu, cube, fdrv.data()) ||
-        (gp && !prepare_units(d, st, P::kStageGs, gp->info, gu, cube, gdrv.data())))
+    // the stipple texture at the unit poly_stipple_fs() chose
+    P::TexBinding ftex[kProgUnits];
+    const P::TexBinding* ft = st.tex[1];
+    if (fs->key & kFsPolyStipple) {
+        for (uint32_t i = 0; i < kProgUnits; ++i) ftex[i] = st.tex[1][i];
+        if (!stipple_binding(d, st.rs.poly_stipple, ftex[fs->stipple_unit])) return pipe_decline(*self, "draw: polygon stipple texture");
+        ft = ftex;
+    }
+    if (!prepare_units(d, st.tex[0], vs->info, vu, cube, vdrv.data()) || !prepare_units(d, ft, fs->info, fu, cube, fdrv.data()) ||
+        (gp && !prepare_units(d, st.tex[P::kStageGs], gp->info, gu, cube, gdrv.data())))
         return false;
     if (cube == 3) { // one TA_CNTL_AUX for the draw: the cube maps asking for seamless filtering are filtered per face
         Unit* const stages[] = {vu, fu, gu};

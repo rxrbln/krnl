@@ -930,6 +930,103 @@ void case_line_smooth() {
     }
 }
 
+// Smooth points: point_aa_fs() on the PA's sprite squares, alone and blended, from the program's size, of polygons drawn as
+// points; smooth points with filled faces are declined. Sizes on the PA's 1/8 pixel steps (PA_SU_POINT_SIZE 12.4 half
+// sizes); polygons inside the view volume, as the model draws points at the unclipped vertices only (emu.h triangle())
+void case_point_smooth() {
+    g_where += ", smooth points";
+    Prog pr, pp;
+    if (!program(pr, kVsColor, kFsColor) ||
+        !program(pp, "#version 130\nin vec4 pos; in vec4 col; out vec4 v;\n"
+                 "void main() { v = col; gl_Position = pos; gl_PointSize = floor(8.0 + 72.0 * col.w) / 8.0; }\n",
+                 kFsColor))
+        return;
+    for (uint32_t k = 0; k < 4; ++k) {
+        Scene sc;
+        sc.prog = k == 3 ? &pp : &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t i = 0; i < 18; ++i) {
+            float x, y;
+            const float e = k == 2 ? 2.0f : -4.0f;
+            ndc(frand(e, 64.0f - e), frand(e, 48.0f - e), 64, 48, x, y);
+            pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f});
+            col.push_back(rnd() | 0x40000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor, {0.2f, 0.1f, 0.4f, 1});
+        sc.st.rs.flags |= abi::kPipeRsPointSmooth | (k == 3 ? abi::kPipeRsProgPointSize : 0u);
+        sc.st.rs.point_size = static_cast<float>(8 + rnd() % 88) / 8.0f;
+        P::Blend& b = sc.st.blend[0];
+        b.enable = k > 0;
+        b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+        if (k == 2) {
+            sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kPoint;
+            sc.draw(PipePrim::kTriangles, 18);
+        } else {
+            sc.draw(PipePrim::kPoints, 18);
+        }
+        char what[96];
+        snprintf(what, sizeof(what), "smooth points %g%s%s", static_cast<double>(sc.st.rs.point_size), k ? ", blended" : "",
+                 k == 2 ? ", polygons" : k == 3 ? ", program size" : "");
+        // unblended: a fragment of coverage near 0 at the circle, alpha 0 in the software pipe, may be left out
+        compare(sc, what, k ? 0 : 4);
+        if (k == 2) {
+            sc.st.rs.poly_back = abi::PipePolyMode::kFill;
+            P::Draw dr;
+            dr.prim = PipePrim::kTriangles, dr.count = 3;
+            P::State a, rb;
+            sc.states(a, rb);
+            check(!dev()->pipe_draw_supported(dev(), a, dr), "smooth points with filled faces declined");
+        }
+    }
+}
+
+// Polygon stipple: poly_stipple_fs() and a texture of the pattern, two patterns, rows from the top and (FragCoord lower
+// left) from the bottom, with depth; line faces with stipple are declined
+void case_poly_stipple() {
+    g_where += ", polygon stipple";
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    for (uint32_t k = 0; k < 3; ++k) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        const Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+        sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t i = 0; i < 3 * 10; ++i) {
+            const float w = frand(0.6f, 1.8f);
+            pos.insert(pos.end(), {frand(-1.2f, 1.2f) * w, frand(-1.2f, 1.2f) * w, frand(-0.9f, 0.9f) * w, w});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        sc.st.rs.flags |= abi::kPipeRsPolyStipple | (k == 1 ? abi::kPipeRsFragCoordLowerLeft : 0u);
+        for (uint32_t r = 0; r < 32; ++r) sc.st.rs.poly_stipple[r] = rnd();
+        sc.draw(PipePrim::kTriangles, 15);
+        if (k == 2)
+            for (uint32_t r = 0; r < 32; ++r) sc.st.rs.poly_stipple[r] = 0x0f0f0f0fu << (r & 3);
+        sc.draw(PipePrim::kTriangleStrip, 15, 15);
+        char what[96];
+        snprintf(what, sizeof(what), "polygon stipple%s", k == 1 ? ", rows from the bottom" : k == 2 ? ", two patterns" : "");
+        compare(sc, what);
+        if (k == 2) {
+            sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+            P::Draw dr;
+            dr.prim = PipePrim::kTriangles, dr.count = 3;
+            P::State a, rb;
+            sc.states(a, rb);
+            check(!dev()->pipe_draw_supported(dev(), a, dr), "polygon stipple with line faces declined");
+        }
+    }
+}
+
 void case_line_stipple() {
     g_where += ", line stipple";
     Prog pr;
@@ -3359,6 +3456,8 @@ int main(int argc, char** argv) {
             run(case_line_stipple);
             run(case_edge_flags);
             run(case_line_smooth);
+            run(case_point_smooth);
+            run(case_poly_stipple);
             run(case_instancing);
             run(case_uniforms);
             run(case_textures);
