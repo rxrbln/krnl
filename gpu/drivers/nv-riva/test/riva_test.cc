@@ -386,7 +386,7 @@ void test_tiles() {
         return;
     }
     const bool laid = fbd->color_layout(fbd, c);
-    check(laid && c.tiling == R::kTilingRegion && c.pitch == 1280 && !(c.bytes % (32 * c.pitch)) && c.bytes >= c.pitch * c.height,
+    check(laid && c.tiling == R::kTilingRegion && c.pitch == 1280 && !(c.bytes % (32 * c.pitch)) && !(c.bytes % 16384) && c.bytes >= c.pitch * c.height,
           "layout %u %u", c.pitch, static_cast<uint32_t>(c.bytes));
     constexpr uint32_t kBufs = 10;
     std::vector<fb::ColorSurf> bufs(kBufs, c);
@@ -421,9 +421,16 @@ void test_tiles() {
         fbd->color_cpu_end(fbd, bufs[i], all, false);
         return ok;
     };
-    for (uint32_t i = 0; i < kBufs; ++i) bufs[i].vram_off = 0x400000 + i * fb::fixed::align_to(c.bytes, 16384), use(i, i);
+    // memory after a buffer stays linear: the eighth region ends where its buffer does
+    const uint64_t step = fb::fixed::align_to(c.bytes, 16384), gap = 0x400000 + 7 * step + c.bytes, gap_end = 0x400000 + 8 * step;
+    auto pattern = [](uint64_t i) { return static_cast<uint8_t>(i * 7 + i / 251); }; // not periodic in the model's 256 byte shift
+    for (uint64_t i = gap; i < gap_end; ++i) g_emu.vram[i] = pattern(i);
+    for (uint32_t i = 0; i < kBufs; ++i) bufs[i].vram_off = 0x400000 + i * step, use(i, i);
     check(g_riva.tile_used == 0xff && g_emu.tiles_on == 8, "regions %x, %u turned on", g_riva.tile_used, static_cast<uint32_t>(g_emu.tiles_on));
     for (uint32_t i = 0; i < kBufs; ++i) check(same(i), "buffer %u", i);
+    bool linear = true;
+    for (uint64_t i = gap; i < gap_end; ++i) linear &= g_emu.vram[i] == pattern(i);
+    check(linear, "%u bytes after a tiled buffer", static_cast<uint32_t>(gap_end - gap));
     // gpu-srv clears a new buffer before it hands it out
     fbd->hw_vram_free(fbd, bufs[3].vram_off, bufs[3].bytes), fbd->hw_vram_free(fbd, bufs[8].vram_off, bufs[8].bytes);
     memset(&g_emu.vram[bufs[3].vram_off], 0, bufs[3].bytes), memset(&g_emu.vram[bufs[8].vram_off], 0, bufs[8].bytes);
@@ -431,6 +438,18 @@ void test_tiles() {
     check(g_riva.tile_used == 0xff && g_emu.tiles_on == 9, "regions after free %x", g_riva.tile_used);
     for (uint32_t i = 0; i < kBufs; ++i) check(same(i), "buffer %u after a free", i);
     g_rig.finish();
+    // the model takes pitches FACTOR << SHIFT of PFB TILE STATUS only, 13 from NV25 (nv10_pfb.xml)
+    uint32_t refused = 0;
+    g_emu.error = [&refused](const std::string& e) { refused += e.find("tile region") != std::string::npos; };
+    const uint32_t r7 = R::kPfbTile + 7 * 16, on = g_chipset >= 0x20 ? R::kTileValid20 : R::kTileValid10;
+    auto region = [&](uint32_t pitch) {
+        const uint32_t was = refused;
+        g_emu.write(r7, 0), g_emu.write(r7 + 4, 0x8fffff), g_emu.write(r7 + 8, pitch), g_emu.write(r7, 0x800000 | on);
+        return refused == was;
+    };
+    const bool p9 = region(9 << 8), p13 = region(13 << 8), p7 = region(7 << 9);
+    open_card();
+    check(!p9 && p13 == (g_chipset >= 0x25) && p7, "model pitches 9, 13, 14 x 256: %u %u %u", p9, p13, p7);
 }
 #include "drivers/nv-riva/test/nv3_test.h"
 

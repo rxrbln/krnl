@@ -98,8 +98,9 @@ uint32_t tile_pitch(const RivaDev* d, uint32_t row_bytes) {
 
 uint64_t tile_bytes(const RivaDev* d, uint32_t pitch, uint32_t height) {
     if (!tiles(d)) return uint64_t{pitch} * height;
+    // whole bands, and whole 16 KiB: LIMIT keeps bits 14 and up (nv10_pfb.xml), the region runs on to there
     const uint64_t band = uint64_t{pitch} * (nv20(d) ? 64 : 32), bands = (uint64_t{pitch} * height + band - 1) / band;
-    return fixed::align_to(bands * band, 4096);
+    return (bands * band) % kTileAlign ? (bands + 1) * band : bands * band;
 }
 
 void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32_t zeta) {
@@ -107,7 +108,8 @@ void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32
     for (size_t i = 0; i < d->tiled.size(); ++i)
         if (off < uint64_t{d->tiled[i].off} + d->tiled[i].bytes && d->tiled[i].off < off + bytes) return;
     TiledRange t{static_cast<uint32_t>(off), static_cast<uint32_t>(bytes), -1};
-    const bool fits = !(off % kTileAlign) && !(bytes % (uint64_t{pitch} * (nv20(d) ? 64 : 32))) && off + bytes <= d->vram && pitch == tile_pitch(d, pitch);
+    const bool fits = !(off % kTileAlign) && !(bytes % kTileAlign) && !(bytes % (uint64_t{pitch} * (nv20(d) ? 64 : 32))) && off + bytes <= d->vram &&
+                      pitch == tile_pitch(d, pitch);
     for (int i = 0; fits && i < static_cast<int>(kTileRegions) && t.region < 0; ++i)
         if (!(d->tile_used >> i & 1u)) t.region = i;
     const uint32_t zcomp = t.region >= 0 && zeta && nv20(d) ? zcomp_word(d, t, zeta) : 0u;

@@ -85,20 +85,26 @@ struct Card : Nv04_2d<Card> {
             std::copy(row.begin(), row.end(), vram.begin() + static_cast<long>(at));
         }
     }
+    // nv10_pfb.xml: BASE and the inclusive LIMIT from bit 14 (NV1x to bit 26), so a region ends on a 16 KiB boundary;
+    // PITCH bits 8-15, which STATUS decodes as FACTOR 1, 3, 5, 7 (13 from NV25) << SHIFT
+    uint32_t tile_mask() const { return chipset >= 0x20 ? 0xffffc000u : 0x07ffc000u; }
+    uint32_t tile_limit(uint32_t limit) const { return (limit & tile_mask()) | 0x3fffu; }
+    bool tile_pitch_ok(uint32_t pitch) const {
+        if (!pitch || (pitch & ~0xff00u)) return false;
+        uint32_t f = pitch >> 8;
+        while (!(f & 1)) f >>= 1;
+        return f == 1 || f == 3 || f == 5 || f == 7 || (f == 13 && chipset >= 0x25);
+    }
     void tile(uint32_t off, uint32_t v) {
-        const uint32_t i = (off - R::kPfbTile) / 16, old = reg[off / 4], limit = reg[off / 4 + 1], pitch = reg[off / 4 + 2];
+        const uint32_t i = (off - R::kPfbTile) / 16, old = reg[off / 4], limit = tile_limit(reg[off / 4 + 1]), pitch = reg[off / 4 + 2];
         if (busy) fail("tile region %u changed while the engine runs", i);
-        const uint32_t addr = v & 0x7fffc000u;
-        if (tile_on(old) && old != v) tile_move(old & 0x7fffc000u, limit, pitch);
+        const uint32_t addr = v & tile_mask(), flags = chipset >= 0x20 ? 3u : 0x80000000u;
+        if (tile_on(old) && old != v) tile_move(old & tile_mask(), limit, pitch);
         if (!tile_on(v) || old == v) return;
-        uint32_t a = 256;
-        while (a * 2 <= pitch / 4) a *= 2;
-        const uint64_t band = uint64_t{pitch} * (chipset >= 0x20 ? 64 : 32), size = uint64_t{limit} + 1 - addr;
-        if ((v & ~0x80000003u) != addr || !pitch || pitch % a || limit < addr || size % band || limit >= vram.size() - R::kRaminReserve)
-            fail("tile region %u: %x", i, v);
+        if ((v & ~flags) != addr || !tile_pitch_ok(pitch) || limit < addr || limit >= vram.size() - R::kRaminReserve) fail("tile region %u: %x", i, v);
         for (uint32_t j = 0; j < R::kTileRegions; ++j) {
             const uint32_t* o = &reg[(R::kPfbTile + 16 * j) / 4];
-            if (j != i && tile_on(o[0]) && (o[0] & 0x7fffc000u) <= limit && addr <= o[1]) fail("tile regions %u and %u overlap", i, j);
+            if (j != i && tile_on(o[0]) && (o[0] & tile_mask()) <= limit && addr <= tile_limit(o[1])) fail("tile regions %u and %u overlap", i, j);
         }
         tile_move(addr, limit, pitch);
         ++tiles_on;
@@ -106,7 +112,7 @@ struct Card : Nv04_2d<Card> {
     // NV2x Z compression of a region: the format and the tags it takes, within those of PFB and apart from the others
     uint32_t zcomp_tags(uint32_t i) const {
         const uint32_t* t = &reg[(R::kPfbTile + 16 * i) / 4];
-        const uint32_t parts = (reg[R::kPfbCfg0 / 4] & 3) + 1, size = t[1] + 1 - (t[0] & 0x7fffc000u);
+        const uint32_t parts = (reg[R::kPfbCfg0 / 4] & 3) + 1, size = t[1] + 1 - (t[0] & tile_mask());
         return ((size + 63) / 64 / parts + 63) & ~63u;
     }
     uint32_t zcomp_tag(uint32_t v) const { return v & (chipset >= 0x25 ? 0x000fffffu : 0x03ffffffu); }
@@ -131,7 +137,7 @@ struct Card : Nv04_2d<Card> {
         if (chipset < 0x20) return true;
         for (uint32_t i = 0; i < R::kTileRegions; ++i) {
             const uint32_t* t = &reg[(R::kPfbTile + 16 * i) / 4];
-            if (!(t[0] & R::kTileValid20) || off < (t[0] & 0x7fffc000u) || off > t[1]) continue;
+            if (!(t[0] & R::kTileValid20) || off < (t[0] & tile_mask()) || off > tile_limit(t[1])) continue;
             if (!(t[0] & R::kTileComp20)) return true;
             const uint32_t v = reg[(R::kPfbZcomp + 4 * i) / 4];
             return zeta && z24 == (chipset >= 0x25 ? (v & R::kZcompZ24s8_25) != 0 : (v & R::kZcompZ24s8_20) != 0);
