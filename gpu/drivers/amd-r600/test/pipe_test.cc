@@ -877,6 +877,59 @@ void case_primitives() {
 
 // Line stipple: lists (the counter restarts per line), strips and loops (it goes on), the adjacency kinds as their
 // main vertices, widths 1-3, factors 1-256; inside the viewport, off the pixel grid
+// Smooth lines as line_gs() quads: lists, strips and loops of the vertex shader alone (line_pass_gs), stippled lists, a
+// flat varying, blending; a geometry shader's strips, stippled
+void case_line_smooth() {
+    g_where += ", smooth lines";
+    Prog pr, pg;
+    const char* vs = "#version 150\nin vec4 pos; in vec4 col; out vec4 vc; flat out float fl;\n"
+                     "void main() { vc = col; fl = col.z; gl_Position = pos; }\n";
+    const char* fs = "#version 150\nin vec4 vc; flat in float fl; out vec4 c;\nvoid main() { c = vec4(vc.x + 0.25 * fl, vc.yzw); }\n";
+    if (!program(pr, vs, fs, nullptr, 150) ||
+        !program(pg, vs, "#version 150\nin vec4 gvc; flat in float gfl; out vec4 c;\nvoid main() { c = vec4(gvc.x + 0.25 * gfl, gvc.yzw); }\n",
+                 "#version 150\nlayout(lines) in; layout(line_strip, max_vertices = 6) out;\nin vec4 vc[]; flat in float fl[];\n"
+                 "out vec4 gvc; flat out float gfl;\n"
+                 "void main() { for (int s = 0; s < 2; ++s) { for (int i = 0; i < 3; ++i) { int j = (s + i) % 2; gvc = vc[j]; gfl = fl[j];\n"
+                 "  gl_Position = gl_in[j].gl_Position + vec4(0.03 * float(i) - 0.03, 0.04 * float(s) - 0.02 * float(i), 0.0, 0.0);\n"
+                 "  EmitVertex(); }\n  EndPrimitive(); } }\n"))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 48; ++i) {
+        float x, y;
+        ndc(frand(2.0f, 62.0f), frand(2.0f, 46.0f), 64, 48, x, y);
+        pos.insert(pos.end(), {x, y, frand(-0.5f, 0.5f), 1.0f});
+        col.push_back(rnd() | 0x80000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.rs.flags |= abi::kPipeRsLineSmooth;
+    P::Blend& b = sc.st.blend[0];
+    for (uint32_t k = 0; k < 4; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        b.enable = k != 0, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha;
+        b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+        sc.st.rs.line_width = 0.5f + frand(0.0f, 5.0f);
+        sc.st.rs.flags = (sc.st.rs.flags & ~abi::kPipeRsFlatFirst) | (k == 3 ? abi::kPipeRsFlatFirst : 0u);
+        sc.prog = &pr;
+        sc.st.rs.flags &= ~abi::kPipeRsLineStipple;
+        sc.draw(PipePrim::kLineStrip, 6, 10), sc.draw(PipePrim::kLineLoop, 5, 16);
+        sc.st.rs.flags |= k & 1 ? abi::kPipeRsLineStipple : 0u;
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1), sc.st.rs.line_factor = static_cast<uint16_t>(1 + rnd() % 4);
+        sc.draw(PipePrim::kLines, 10, 0);
+        sc.prog = &pg;
+        sc.draw(PipePrim::kLines, 8, 24);
+        char what[96];
+        snprintf(what, sizeof(what), "smooth lines width %g%s%s", static_cast<double>(sc.st.rs.line_width), k & 1 ? ", stippled" : "",
+                 k == 3 ? ", first provokes" : "");
+        // unblended: a fragment of coverage near 0 at a quad edge, alpha 0 in the software pipe, may be left out
+        compare(sc, what, k ? 0 : 4);
+    }
+}
+
 void case_line_stipple() {
     g_where += ", line stipple";
     Prog pr;
@@ -3305,6 +3358,7 @@ int main(int argc, char** argv) {
             run(case_line_params);
             run(case_line_stipple);
             run(case_edge_flags);
+            run(case_line_smooth);
             run(case_instancing);
             run(case_uniforms);
             run(case_textures);
