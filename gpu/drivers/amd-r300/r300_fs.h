@@ -21,6 +21,8 @@ enum : uint8_t { kStippleNone, kStippleLine, kStipplePoly };
 // (PipeMipFilter), axes whose taps outside read the border, axes of GL_CLAMP (coordinates clamped to [0, 1] first)
 constexpr uint16_t kFeOn = 1, kFeMagLin = 2, kFeMinLin = 4;
 constexpr uint32_t kFeMipShift = 3, kFeBorderShift = 5, kFeClampShift = 8;
+// cube maps: the wraps of s and t in two bits each, kFeEdge also for border and GL_CLAMP
+constexpr uint32_t kFeWrapShift = 11, kFeEdge = 0, kFeRepeat = 1, kFeMirror = 2, kFeMirrorEdge = 3;
 
 // Draw state the code depends on
 struct Key {

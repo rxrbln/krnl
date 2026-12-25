@@ -667,9 +667,68 @@ struct Compiler {
         CRef d = inl(4);   // relative to the first level
         bool first = true; // d is 0: the sizes are constants
     };
+    // A cube map face per pixel: the major axis M (signed, of the face), the axes S, T of sc and tc (GL 2.1 table
+    // 3.21), 1 / (2 |ma|) and the face coordinates sc / |ma|, tc / |ma| in x, y
+    struct Face {
+        Vs ma, sa, ta, n;
+        CRef half_inv;
+    };
+    // Ties go to x before y before z as in the software pipe's cube_face(); r without modifier
+    Face cube_face(const Vs& r) {
+        const Vs one = splat(inl(6)), zero = splat(inl(4));
+        Vs ar = r;
+        ar.mod = us::kAbs;
+        const Vs d = diff(pick(ar, 0, 0, 1, 1), pick(ar, 1, 2, 2, 2), 7); // |x| - |y|, |x| - |z|, |y| - |z|
+        const CRef gx = res1(us::kMin, splat(d.c[0]), splat(d.c[1]));
+        const CRef wx = res1(us::kCmp, one, zero, splat(gx)), wyz = res1(us::kCmp, one, zero, splat(d.c[2]));
+        const CRef wy = res1(us::kMad, splat(wx, us::kNeg), splat(wyz), splat(wyz));
+        Vs w = zero;
+        w.c[0] = wx, w.c[1] = wy, w.c[2] = res1(us::kMad, splat(res1(us::kMad, splat(wx), one, splat(wy))), splat(inl(6), us::kNeg), one);
+        Face f;
+        f.ma = res(us::kMad, 7, false, w, res(us::kCmp, 7, false, one, splat(inl(6), us::kNeg), r), zero);
+        // S = (wy + wz sz, 0, -wx sx), T = (0, wy - 1, wy sy)
+        Vs sy = zero, ty = zero;
+        sy.c[0] = wy, ty.c[1] = wy, ty.c[2] = f.ma.c[1];
+        f.sa = res(us::kMad, 7, false, pick(f.ma, 2, 1, 0, 3), vconst(1, 0, -1, 0), sy);
+        f.ta = res(us::kMad, 7, false, ty, one, vconst(0, -1, 0, 0));
+        const CRef inv = scalar(us::kRcp, dot(us::kDp3, r, f.ma), us::kNop);
+        f.half_inv = res1(us::kMad, splat(inv), splat(inl(5)), zero);
+        Vs dt = zero;
+        dt.c[0] = dot(us::kDp3, r, f.sa), dt.c[1] = dot(us::kDp3, r, f.ta);
+        f.n = res(us::kMad, 3, false, dt, splat(inv), zero);
+        return f;
+    }
+    // The wraps of the taps' centres c of a cube face (Key::femu kFeWrapShift) in the face, on the taps of axis k in
+    // the components of mask k; rz the reciprocal sizes there
+    Vs cube_wrap(const Vs& c, const Vs& rz, uint8_t unit, const uint8_t mask[2]) {
+        const Vs one = splat(inl(6)), zero = splat(inl(4));
+        Vs r = c;
+        for (uint8_t k = 0; k < 2; ++k) {
+            const uint32_t mode = key.femu[unit] >> (kFeWrapShift + 2 * k) & 3u;
+            const uint8_t mk = mask[k];
+            const Vs hi = res(us::kMad, mk, false, rz, splat(inl(5), us::kNeg), one); // the last centre, 1 - 1/(2 size)
+            Vs v;
+            if (mode == kFeRepeat) {
+                v = res(us::kFrc, mk, false, c);
+            } else if (mode == kFeMirror) { // 1 - 2 |frc(c / 2) - 1/2|
+                Vs g = res(us::kMad, mk, false, res(us::kFrc, mk, false, res(us::kMad, mk, false, c, splat(inl(5)), zero)), one, splat(inl(5), us::kNeg));
+                g.mod = us::kAbs;
+                v = res(us::kMad, mk, false, g, splat(vconst(2, 2, 2, 2).c[0], us::kNeg), one);
+            } else {
+                Vs a = c;
+                if (mode == kFeMirrorEdge) a.mod = us::kAbs;
+                const Vs lo = mode == kFeMirrorEdge ? a : res(us::kMax, mk, false, a, res(us::kMad, mk, false, rz, splat(inl(5)), zero));
+                v = res(us::kMin, mk, false, lo, hi);
+            }
+            for (uint8_t j = 0; j < 4; ++j)
+                if (mk >> j & 1u) r.c[j] = v.c[j];
+        }
+        return r;
+    }
     // Taps of one level, point sampled at their centres: GL 4.6 8.14.2 (equations 8.11 to 8.13) on coordinates s in
-    // texels of the first level (rect) or normalized; with taps outside the border axes the border colour
-    Vs filter_level(const S::Inst& in, const Vs& s, uint8_t n, bool rect, const Level& lv, bool linear) {
+    // texels of the first level (rect) or normalized; with taps outside the border axes the border colour; on cube
+    // faces the taps are directions through their centres, which the TX's face selection keeps on the face
+    Vs filter_level(const S::Inst& in, const Vs& s, uint8_t n, bool rect, const Level& lv, bool linear, const Face* cube = nullptr) {
         const uint8_t unit = in.unit, fe = static_cast<uint8_t>(key.femu[unit] >> kFeBorderShift & 7u);
         const uint8_t clampax = linear ? static_cast<uint8_t>(key.femu[unit] >> kFeClampShift & 7u) : 0u;
         const uint8_t border = fe | clampax, m = static_cast<uint8_t>((1u << n) - 1u);
@@ -719,6 +778,10 @@ struct Compiler {
                 w = res(us::kMad, vm, false, w, inside, zero);
             }
             q[r] = w;
+            if (cube) { // the centres wrapped on the face, then in [-1, 1]
+                const uint8_t mk[2] = {static_cast<uint8_t>(taps == 2 ? 3u : 1u), static_cast<uint8_t>(taps == 2 ? 12u : 2u)};
+                cc[r] = res(us::kMad, vm, false, cube_wrap(cc[r], rv, unit, mk), splat(vconst(2, 2, 2, 2).c[0]), splat(inl(6), us::kNeg));
+            }
         }
         // tap t: bit k selects i0 + 1 on axis k
         const uint32_t ntaps = 1u << (linear ? n : 0);
@@ -732,9 +795,10 @@ struct Compiler {
                 co.c[k] = cc[r].c[j], wt[k] = q[r].c[j];
             }
             if (n == 1) co.c[1] = inl(5);
+            if (cube) co = res(us::kMad, 7, false, splat(co.c[0]), cube->sa, res(us::kMad, 7, false, splat(co.c[1]), cube->ta, cube->ma));
             const bool txl = !lv.first || (key.femu[unit] >> kFeMipShift & 3u);
             if (txl) co.c[3] = lv.d;
-            const uint8_t need = static_cast<uint8_t>((n == 1 ? 3u : m) | (txl ? 8u : 0u));
+            const uint8_t need = static_cast<uint8_t>((n == 1 ? 3u : cube ? 7u : m) | (txl ? 8u : 0u));
             const uint32_t d = tex_inst(txl ? uint8_t{5} : uint8_t{us::kTexLd}, unit, coord_reg(co, need), rect);
             Vs tv;
             for (uint8_t k = 0; k < 4; ++k) tv.c[k] = vref(d, k);
@@ -756,26 +820,43 @@ struct Compiler {
     }
     // A float texture the TX only point samples (r5xx 1.2): LOD, levels and filters of GL 4.6 8.14 in the program,
     // as the software pipe's select_levels(); the scale factor is the exact one of equation 8.7 (sw_tex.cc lod_from)
+    // Cube maps filter within the face (GL 2.1 3.8.6, without TEXTURE_CUBE_MAP_SEAMLESS) and take the LOD of its
+    // coordinates by the quotient rule (GL 4.6 8.13), the derivatives of the direction from the quad
     bool filtered(const S::Inst& in, uint32_t at, uint8_t n, bool shadow) {
         const uint16_t fe = key.femu[in.unit];
         if (shadow) return fail("depth compare of a float texture");
-        if (in.target == S::TexTarget::kCube) return fail("filtered float cube map");
-        const bool rect = in.target == S::TexTarget::kRect;
-        const uint8_t m = static_cast<uint8_t>((1u << n) - 1u);
+        const bool rect = in.target == S::TexTarget::kRect, cube = in.target == S::TexTarget::kCube;
         const Vs one = splat(inl(6)), zero = splat(inl(4));
-        Vs s = arg(in.src[0], static_cast<uint8_t>(m | (in.op == Op::kTxp ? 8u : 0u)));
-        if (in.op == Op::kTxp) s = res(us::kMad, m, false, pick(s, 0, 1, 2, 2), splat(scalar(us::kRcp, s.c[3], s.mod)), zero);
-        else s = plain(s, m);
+        Vs s = arg(in.src[0], static_cast<uint8_t>(((1u << n) - 1u) | (in.op == Op::kTxp ? 8u : 0u)));
+        if (in.op == Op::kTxp) s = res(us::kMad, 7, false, pick(s, 0, 1, 2, 2), splat(scalar(us::kRcp, s.c[3], s.mod)), zero);
+        else s = plain(s, static_cast<uint8_t>((1u << n) - 1u));
+        Face face;
+        const Vs dir = s;
+        if (cube) face = cube_face(dir), s = res(us::kMad, 3, false, face.n, splat(inl(5)), splat(inl(5))), n = 2;
+        const uint8_t m = static_cast<uint8_t>((1u << n) - 1u);
+        const Face* cf = cube ? &face : nullptr;
         const uint32_t mip = fe >> kFeMipShift & 3u;
         const bool mag_lin = fe & kFeMagLin, min_lin = fe & kFeMinLin;
         out.units |= static_cast<uint16_t>(1u << in.unit), out.emulated |= static_cast<uint16_t>(1u << in.unit);
-        if (!mip && mag_lin == min_lin) return define(in, at, filter_level(in, s, n, rect, Level{}, mag_lin), kFloat);
+        if (!mip && mag_lin == min_lin) return define(in, at, filter_level(in, s, n, rect, Level{}, mag_lin, cf), kFloat);
         if (in.op == Op::kTxl && !key.r500) return fail("explicit level of detail");
         const Vs lod = tex_const(ConstKind::kTexLod, in.unit);
         CRef lam;
         if (in.op == Op::kTxl) {
             const Vs l = arg(in.src[1], 1);
             lam = plain(l, 1).c[0];
+        } else if (cube) { // ds = (dsc - sc dma) / (2 |ma|) of the direction's derivative on the face's axes
+            const CRef hs = res1(us::kMad, splat(face.half_inv), splat(tex_const(ConstKind::kTexSize, in.unit).c[0]), zero);
+            CRef r2[2];
+            for (uint8_t y = 0; y < 2; ++y) {
+                Vs dd = zero, ab = zero, nn = face.n;
+                for (uint8_t k = 0; k < 3; ++k) dd.c[k] = derivative(y, dir.c[k], dir.mod);
+                ab.c[0] = dot(us::kDp3, dd, face.sa), ab.c[1] = dot(us::kDp3, dd, face.ta), nn.mod = us::kNeg;
+                Vs g = res(us::kMad, 3, false, res(us::kMad, 3, false, nn, splat(dot(us::kDp3, dd, face.ma)), ab), splat(hs), zero);
+                g.c[2] = inl(4);
+                r2[y] = dot(us::kDp3, g, g);
+            }
+            lam = res1(us::kMad, splat(scalar(us::kLn2, res1(us::kMax, splat(r2[0]), splat(r2[1])), us::kNop)), splat(inl(5)), zero);
         } else {
             const Vs sz = tex_const(ConstKind::kTexSize, in.unit);
             const Vs p = rect ? s : res(us::kMad, m, false, s, sz, zero);
@@ -794,20 +875,20 @@ struct Compiler {
         if (mip == 1) { // the nearest level: ceil(lambda + 1/2) - 1 (equation 8.14)
             const CRef c = ceil_of(splat(res1(us::kMad, splat(lm), one, splat(inl(5)))), 1).c[0];
             const CRef d = res1(us::kMin, splat(res1(us::kMax, splat(res1(us::kMad, splat(c), one, splat(inl(6), us::kNeg))), zero)), splat(maxd));
-            rmin = filter_level(in, s, n, rect, Level{d, false}, min_lin);
+            rmin = filter_level(in, s, n, rect, Level{d, false}, min_lin, cf);
         } else if (mip == 2) { // the two levels around lambda
             const CRef fl = res1(us::kMin, splat(res1(us::kMax, splat(lm), zero)), splat(maxd));
             const CRef fr = res1(us::kFrc, splat(fl));
             const CRef d0 = res1(us::kMad, splat(fr), splat(inl(6), us::kNeg), splat(fl));
             const CRef d1 = res1(us::kMin, splat(res1(us::kMad, splat(d0), one, one)), splat(maxd));
-            const Vs r0 = filter_level(in, s, n, rect, Level{d0, false}, min_lin), r1 = filter_level(in, s, n, rect, Level{d1, false}, min_lin);
+            const Vs r0 = filter_level(in, s, n, rect, Level{d0, false}, min_lin, cf), r1 = filter_level(in, s, n, rect, Level{d1, false}, min_lin, cf);
             rmin = res(us::kMad, 15, false, diff(r1, r0, 15), splat(fr), r0);
         } else {
-            rmin = filter_level(in, s, n, rect, Level{}, min_lin);
+            rmin = filter_level(in, s, n, rect, Level{}, min_lin, cf);
         }
         if (mag_lin == min_lin) return define(in, at, rmin, kFloat);
         // magnification where the LOD is not above 0
-        const Vs rmag = filter_level(in, s, n, rect, Level{}, mag_lin);
+        const Vs rmag = filter_level(in, s, n, rect, Level{}, mag_lin, cf);
         return define(in, at, res(us::kCmp, 15, false, rmag, rmin, splat(lm, us::kNeg)), kFloat);
     }
     bool texture(const S::Inst& in, uint32_t at) {

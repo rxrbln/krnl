@@ -403,7 +403,11 @@ inline uint16_t float_emu(const pipe::TexBinding& b) {
         clamp |= (s.wrap[k] == abi::PipeWrap::kClamp ? 1u : 0u) << k;
     }
     if (!lin && !border) return 0;
-    return static_cast<uint16_t>(fs::kFeOn | (s.mag == abi::PipeFilter::kLinear ? fs::kFeMagLin : 0u) |
+    uint32_t wraps = 0;
+    for (uint32_t k = 0; k < 2 && b.tex.target == PipeTexTarget::kCube; ++k)
+        wraps |= (s.wrap[k] == abi::PipeWrap::kRepeat ? fs::kFeRepeat : s.wrap[k] == abi::PipeWrap::kMirroredRepeat ? fs::kFeMirror
+                  : s.wrap[k] == abi::PipeWrap::kMirrorClampToEdge ? fs::kFeMirrorEdge : fs::kFeEdge) << (fs::kFeWrapShift + 2 * k);
+    return static_cast<uint16_t>(wraps | fs::kFeOn | (s.mag == abi::PipeFilter::kLinear ? fs::kFeMagLin : 0u) |
                                  (s.min == abi::PipeFilter::kLinear ? fs::kFeMinLin : 0u) | mip << fs::kFeMipShift |
                                  border << fs::kFeBorderShift | clamp << fs::kFeClampShift);
 }
