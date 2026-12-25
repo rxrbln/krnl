@@ -23,6 +23,13 @@ inline void ring_init(abi::IoRing& ring) {
     ring.mask = abi::kRingMask;
 }
 
+// Enters the kernel. On an error the calls it did not take are dropped, so none runs later unasked.
+inline intptr_t ring_enter(abi::IoRing& ring) {
+    const intptr_t r = abi::sys_ring_enter(&ring, 0);
+    if (r < 0) ring.sq_tail = ring.sq_head;
+    return r;
+}
+
 inline void ring_push(abi::IoRing& ring, const abi::Sqe& sqe) {
     const uint32_t tail = ring.sq_tail;
     abi::Sqe& dst = ring.sq[tail & ring.mask];
@@ -96,7 +103,7 @@ inline abi::Sqe with_mode(abi::Sqe serve, uint32_t mode, uint32_t gid = 0) {
 inline int32_t ring_call_cqe(abi::IoRing& ring, const abi::Sqe& sqe, uint32_t* out_flags) {
     ring_push(ring, sqe);
     do {
-        abi::sys_ring_enter(&ring, 0);
+        if (const intptr_t r = ring_enter(ring); r < 0) return static_cast<int32_t>(r);
         abi::Cqe cqe;
         if (ring_pop_cqe(ring, cqe)) {
             if (out_flags) *out_flags = cqe.flags;
@@ -257,7 +264,7 @@ private:
 inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, const abi::Sqe* reply) {
     if (reply) ring_push(ring, *reply);
     ring_push(ring, recv);
-    abi::sys_ring_enter(&ring, 0);
+    if (const intptr_t r = ring_enter(ring); r < 0) return static_cast<int32_t>(r);
     int32_t recv_res = abi::kErrAgain;
     abi::Cqe cqe;
     while (ring_pop_cqe(ring, cqe)) {
@@ -361,7 +368,10 @@ inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
         size_t got = 0;
         bool ok = true;
         while (got < n) {
-            abi::sys_ring_enter(&ring, 0);
+            if (const intptr_t r = ring_enter(ring); r < 0) {
+                if (err) *err = static_cast<int32_t>(r);
+                return false;
+            }
             abi::Cqe cqe;
             while (ring_pop_cqe(ring, cqe)) {
                 if (cqe.user_data >= kTagBase && cqe.user_data < kTagBase + n) {

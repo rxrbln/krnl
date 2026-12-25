@@ -35,7 +35,7 @@ int32_t read_in_batch(abi::IoRing& ring, uint32_t shm, const char* path, uint32_
     for (const abi::Sqe& s : sq) usr::ring_push(ring, s);
     int32_t result = abi::kErrIo;
     for (int done = 0; done < 3;) {
-        abi::sys_ring_enter(&ring, 0);
+        if (const intptr_t r = usr::ring_enter(ring); r < 0) return static_cast<int32_t>(r);
         for (abi::Cqe c; usr::ring_pop_cqe(ring, c); ++done) if (c.user_data == 2) result = c.result;
     }
     return result;
