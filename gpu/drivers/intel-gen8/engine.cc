@@ -5,6 +5,7 @@
 #include "gen8.h"
 #include "lrc.h"
 #include "regs.h"
+#include "vcs.h"
 
 namespace fb::gen8 {
 
@@ -141,8 +142,12 @@ void emit_invalidate(Engine& e) {
         if (e.d->verx10() == 90) pipe_control(e, 0);
         pipe_control(e, kPcCsStall | kPcTlbInvalidate | kPcInstInvalidate | kPcTexInvalidate | kPcVfInvalidate |
                      kPcConstInvalidate | kPcStateInvalidate | kPcWriteImm | kPcGgtt, hws_gtt(e, kHwsScratch));
-    } else
-        flush_dw(e, kFlushTlb | kFlushStore, hws_gtt(e, kHwsScratch), 0), ring_put(e, kMiNoop), ring_put(e, kMiNoop);
+    } else {
+        constexpr uint32_t kInvalidateBsd = 1u << 7;
+        const uint32_t bsd = e.cls == EngineClass::kVideo ? kInvalidateBsd : 0;
+        flush_dw(e, kFlushTlb | kFlushStore | bsd, hws_gtt(e, kHwsScratch), 0);
+        ring_put(e, kMiNoop), ring_put(e, kMiNoop);
+    }
     e.stale_tlb = false;
 }
 
@@ -157,7 +162,7 @@ void emit_fence(Engine& e) {
     } else if (e.render())
         pipe_control(e, kPcCsStall | kPcRtFlush | kPcDepthCacheFlush | kPcDcFlush | kPcWriteImm | kPcGgtt,
                      hws_gtt(e, kHwsSeqno), e.seqno);
-    else
+    else // On VCS, MI_FLUSH_DW drains the decode pipeline before storing the fence.
         flush_dw(e, kFlushStore, hws_gtt(e, kHwsSeqno), e.seqno);
 }
 
@@ -265,6 +270,12 @@ bool recover(Engine& e) {
     dump(e);
     e.ok = false;
     ++e.resets;
+    if (e.cls == EngineClass::kVideo) {
+        // The decoder owns its buffers and fences independently of the render and copy queues.
+        if (!reset(d, e.base, e.reset)) d.log("vcs: reset timed out");
+        d.log("vcs: disabled");
+        return false;
+    }
     e.watch.restart();
     if (e.dirty) ++e.seqno, e.dirty = false;
     const uint32_t hung = seqno_done(e) + 1, last = e.seqno;
@@ -284,8 +295,9 @@ bool recover(Engine& e) {
 bool engines_stop(Device& d) {
     bool stopped = true;
     const uint32_t blt = d.icl() ? reg::kGdrstBltIcl : reg::kGdrstBlt;
-    const uint32_t engines[][2] = {{reg::kRcsBase, reg::kGdrstRender}, {reg::kBcsBase, blt}};
+    const uint32_t engines[][2] = {{reg::kRcsBase, reg::kGdrstRender}, {reg::kBcsBase, blt}, {kVcsBase, kGdrstMedia}};
     for (const auto& [base, domain] : engines) {
+        if (base == kVcsBase && !d.video_requested) continue;
         d.wr(base + reg::kMiMode, intel::masked_en(reg::kStopRing));
         const bool idle = d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, kResetUs);
         const bool done = reset(d, base, domain); // an idle engine keeps state, too
@@ -368,7 +380,7 @@ bool engines_return(Device& d) {
 }
 
 void engine_tlb_invalidate(Device& d) {
-    Engine* const engines[] = {d.rcs, d.bcs};
+    Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines) if (e) e->stale_tlb = true;
 }
 
@@ -383,7 +395,7 @@ bool request_batch(Engine& e, uint64_t va) {
 
 bool engine_start(Device& d, Engine& e) {
     e.d = &d;
-    const uint32_t pages = e.render() ? d.lrc_pages : 2; // copy engine: PPHWSP and ring context (vol 3)
+    const uint32_t pages = e.render() ? d.lrc_pages : 2; // copy and video engines: PPHWSP and ring context (vol 3)
     if (!sysmem_alloc(d, e.ring, kRingBytes) || !sysmem_alloc(d, e.hws, kPage) || !sysmem_alloc(d, e.lrc, uint64_t{pages} * kPage))
         return d.fail("engine: out of memory");
     const uint32_t id = ++d.ctx_count;
@@ -413,12 +425,12 @@ void fence_hooks(Device& d) {
     };
     d.hw_wait_idle = [](FbDev* self) {
         Device& dv = dev(self);
-        Engine* const engines[] = {dv.rcs, dv.bcs};
+        Engine* const engines[] = {dv.rcs, dv.bcs, dv.vcs};
         for (Engine* e : engines) if (e) (void)engine_idle(*e);
     };
     d.hw_rest = [](FbDev* self) {
         Device& dv = dev(self);
-        Engine* const engines[] = {dv.rcs, dv.bcs};
+        Engine* const engines[] = {dv.rcs, dv.bcs, dv.vcs};
         for (Engine* e : engines) if (e && e->ok && !engine_poll(*e, request_seqno(*e))) return false;
         dv.sleep();
         return true;

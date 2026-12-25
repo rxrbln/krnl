@@ -58,7 +58,7 @@ struct Device;
 struct Render;
 struct Shadow;
 
-enum class EngineClass : uint8_t { kRender = 0, kCopy = 3 }; // ICL context ID engine class (vol 2d CONTEXT_DESCRIPTOR)
+enum class EngineClass : uint8_t { kRender = 0, kVideo = 1, kCopy = 3 }; // ICL context ID engine class (vol 2d CONTEXT_DESCRIPTOR)
 
 // Where the commands of a fence start in the ring
 struct RingMark {
@@ -140,6 +140,8 @@ struct Device : FbDev, intel::Io {
     Ppgtt ppgtt;
     Engine* rcs = nullptr;
     Engine* bcs = nullptr;
+    Engine* vcs = nullptr;
+    bool video_requested = false;
     Render* r3d = nullptr;          // 3D pipeline state (pipe hooks)
     bool blt_tiled = false;         // copies from and to Y tiles passed their self-test
     Display disp;
