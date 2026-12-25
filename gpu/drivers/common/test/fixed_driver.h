@@ -115,6 +115,8 @@ struct Rig {
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
     std::function<bool(const P::State&, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out)> fragment;
+    // test_env: the environments of the units the card is to note, which it then skips; null: every one exact
+    std::function<bool(const P::Fixed&, uint32_t units)> env_noted;
     std::function<uint64_t()> old_hooks; // draws with the triangle commands, returns a hash of the picture
     std::function<std::string()> counts;
 } g_rig;
@@ -228,15 +230,25 @@ void test_env(uint32_t rounds) {
     if (jumping()) return;
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
-    uint32_t all = 0;
+    uint32_t all = 0, skipped = 0;
     double worst = 0;
     auto run = [&](uint32_t units, uint32_t stage) {
         const abi::PipeTexEnv& e = f->unit[stage].env;
+        auto report = [&](const char* what) {
+            check(false, "unit %u of %u: rgb op %u src %u %u %u operand %u %u %u shift %u, alpha op %u src %u %u %u operand %u %u %u shift %u: %s", stage, units,
+                  e.op_rgb, e.src_rgb[0], e.src_rgb[1], e.src_rgb[2], e.operand_rgb[0], e.operand_rgb[1], e.operand_rgb[2], e.shift_rgb, e.op_a, e.src_a[0], e.src_a[1],
+                  e.src_a[2], e.operand_a[0], e.operand_a[1], e.operand_a[2], e.shift_a, what);
+        };
         g_notes.clear(), ++all;
         for (uint32_t i = 0; i < rounds; ++i) {
             emu::Color src[8 + soft::kUnits] = {{}, {}, random_color()}, want = src[2], got;
             for (uint32_t u = 0; u < g_rig.units; ++u) src[8 + u] = random_color();
             const bool ok = g_rig.fragment(*st, units, src[2], src + 8, got);
+            if (g_rig.env_noted && !i) {
+                const bool noted = !g_notes.empty(), listed = g_rig.env_noted(*f, units);
+                if (noted != listed) return report(noted ? "noted, not in the rig's list" : "in the rig's list, not noted");
+                if (noted) return void(++skipped);
+            }
             for (uint32_t s = 0; s < g_rig.units; ++s) {
                 if (!(units >> s & 1)) continue;
                 src[0] = src[8 + s], src[1] = emu::unpack(argb(f->unit[s].env.constant)), src[3] = want;
@@ -248,10 +260,9 @@ void test_env(uint32_t rounds) {
             for (int k = 0; k < 4; ++k) err = std::max(err, std::fabs(got.c[k] - want.c[k]));
             worst = std::max(worst, err);
             if (err > g_rig.env_error) {
-                check(false, "unit %u of %u: rgb op %u src %u %u %u operand %u %u %u shift %u, alpha op %u src %u %u %u operand %u %u %u shift %u: error %g", stage,
-                      units, e.op_rgb, e.src_rgb[0], e.src_rgb[1], e.src_rgb[2], e.operand_rgb[0], e.operand_rgb[1], e.operand_rgb[2], e.shift_rgb, e.op_a, e.src_a[0],
-                      e.src_a[1], e.src_a[2], e.operand_a[0], e.operand_a[1], e.operand_a[2], e.shift_a, err);
-                return;
+                char what[32];
+                snprintf(what, sizeof(what), "error %g", err);
+                return report(what);
             }
         }
         ++g_pass;
@@ -275,7 +286,8 @@ void test_env(uint32_t rounds) {
                     run(units, stage);
                 }
         }
-    printf("%u environments, largest error %.3g\n", all, worst);
+    if (g_rig.env_noted) printf("%u environments, %u noted ones skipped, largest error %.3g\n", all, skipped, worst);
+    else printf("%u environments, largest error %.3g\n", all, worst);
 }
 
 // --- pictures ---
