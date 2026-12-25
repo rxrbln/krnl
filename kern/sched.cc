@@ -1882,8 +1882,10 @@ void leave_signal(Task& t) {
 
 int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle, sig = sqe.op_flags;
-    if (target_id == 0 || sig == 0 || sig > 31) return abi::kErrInval;
+    if (target_id == 0 || sig > 31) return abi::kErrInval;
     Task* found = find_task_by_id(target_id);
+    // Signal 0 only checks for the process and the permission.
+    if (sig == 0 && found && found->pid == caller->pid) return abi::kErrOk;
     if (found == caller) { // a handler runs when the system call returns
         const hal::VirtAddr handler = sig == abi::kSigKill ? abi::kSigDfl : process_of(caller).sig_handlers[sig];
         if (handler == abi::kSigDfl) deliver_signal(caller->slot, sig), *should_resched = !caller->runnable();
@@ -1909,7 +1911,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
         t.parent_tid != caller->pid && t.uid != caller->uid) {
         return abi::kErrPerm;
     }
-    if (t.state == TaskState::kExited) return abi::kErrOk;
+    if (sig == 0 || t.state == TaskState::kExited) return abi::kErrOk;
     deliver_signal(t.slot, sig);
     return abi::kErrOk;
 }
