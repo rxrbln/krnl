@@ -886,6 +886,17 @@ void fs_early_tests() {
             glDeleteProgram(p);
         }
     glDisable(GL_DEPTH_TEST), glDisable(GL_STENCIL_TEST), glClearDepth(1), glClearStencil(0), glStencilFunc(GL_ALWAYS, 0, ~0u), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    // Mix normal and early counts in one query. Only the late discard removes samples.
+    char body[128];
+    snprintf(body, sizeof body, "out vec4 o; void main() { if (gl_FragCoord.x < %d.0) discard; o = vec4(1); }", kN / 2);
+    char src[256];
+    snprintf(src, sizeof src, "layout(early_fragment_tests) in;\n%s", body);
+    const GLuint late = pipeline(nullptr, body), early = pipeline(nullptr, src);
+    glBeginQuery(GL_SAMPLES_PASSED, q);
+    glUseProgram(late), draw(), glUseProgram(early), draw(), draw(), glUseProgram(late), draw();
+    glEndQuery(GL_SAMPLES_PASSED), glGetQueryObjectuiv(q, GL_QUERY_RESULT, &passed);
+    that(passed == 3 * kN * kN, "mixed early and late sample count");
+    glDeleteProgram(early), glDeleteProgram(late);
     glDeleteQueries(1, &q);
 }
 

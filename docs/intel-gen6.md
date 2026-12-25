@@ -435,6 +435,10 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
     set it: a draw that reads or writes what an earlier one of the batch wrote starts a new batch, behind a flush.
   - `Early Depth/Stencil Control` is `EDSC_PREPS` with `early_fragment_tests`, and `EDSC_PSEXEC` for others that store: they
     run for pixels that fail the tests, too.
+  - On Haswell HD 4400, `PS_DEPTH_COUNT` omits samples discarded by the shader even with `EDSC_PREPS`.
+    With an active occlusion query and an early-test shader that can discard, the shader counts samples at entry
+    in a separate query slot. Depth and stencil stay in hardware. `glsuite --gl43 fs_early_tests` checks both
+    discarded samples and a query spanning draws with early and late tests.
   - Vertex and geometry threads hold two vertices or primitives, four channels each, and all four have the same values. The
     first channel stores for them and its answer goes to the others. The VS unit switches off the half without a vertex in the
     execution mask (7, "Vertex Shader Stage"), the GS unit in its dispatch mask (2b, `3DSTATE_GS`, Dispatch Mode).
