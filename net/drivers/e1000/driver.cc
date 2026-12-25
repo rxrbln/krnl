@@ -1,4 +1,4 @@
-// Intel e1000 / 8254x, 82579V and 82576/82580 Gigabit Ethernet driver
+// Intel e1000 / 8254x, PCH and 82576/82580 Gigabit Ethernet driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -20,7 +20,7 @@ constexpr uint32_t kBufStride   = 2048u; // Matches RCTL.BSIZE = 00 (2048 B RX b
 constexpr uint32_t kTxBufStride = 1536u; // >= 1514 B Ethernet TX frame
 constexpr uint32_t kTxPktBytes  = kTxDescCount * kTxBufStride;
 
-// The PCH2 MAC shares the e1000 descriptor layout but has its own reset and PHY controls.
+// The PCH MAC shares the e1000 descriptor layout but has its own reset and PHY controls.
 constexpr uintptr_t kCtrl = 0x0000, kStatus = 0x0008, kCtrlExt = 0x0018, kMdic = 0x0020;
 constexpr uintptr_t kIntrMask = 0x00D0, kIntrClear = 0x00D8, kExtCnfCtrl = 0x0F00;
 constexpr uintptr_t kRxCtrl = 0x0100, kTxCtrl = 0x0400, kRxFilterCtrl = 0x5008;
@@ -28,9 +28,10 @@ constexpr uintptr_t kFextNvm4 = 0x0024;
 constexpr uintptr_t kRal = 0x5400, kRah = 0x5404;
 constexpr uint32_t kRxAllUnicast = 1u << 3, kRxAllMulticast = 1u << 4;
 constexpr uint32_t kMasterDisable = 1u << 2, kLinkReset = 1u << 3, kSetLinkUp = 1u << 6;
-constexpr uint32_t kForceSpeedDuplex = (1u << 11) | (1u << 12), kMacReset = 1u << 26;
-constexpr uint32_t kLinkUp = 1u << 1, kMasterPending = 1u << 19;
+constexpr uint32_t kForceSpeed = 1u << 11, kForceSpeedDuplex = kForceSpeed | (1u << 12), kMacReset = 1u << 26;
+constexpr uint32_t kLinkUp = 1u << 1, kGigabit = 1u << 7, kMasterPending = 1u << 19;
 constexpr uint32_t kSwFlag = 1u << 5, kAddressValid = 1u << 31;
+constexpr uint32_t kDriverLoaded = 1u << 28;
 
 struct E1000RxDesc {
     uint64_t addr;
@@ -74,12 +75,16 @@ struct E1000Dev {
     uint8_t   tx_ctx_cmd = 0;
     uint32_t  rx_cur = 0;
     abi::IoRing* ipc = nullptr;
-    bool      pch = false;
+    bool      i82577 = false;
+    bool      i82579 = false;
     bool      i82580 = false;
     bool      last_link = false;
     uint32_t  bdf = 0;
     bool      k1_set = false;    // the workaround is in place for this link
     bool      k1_logged = false;
+    uint32_t  pch1_link = 0;
+    bool      pch1_k1_known = false;
+    bool      pch1_k1_default = false;
 };
 
 inline uint32_t e_r32(uintptr_t mmio, uintptr_t off) {
@@ -104,7 +109,7 @@ void pch_quiesce(uintptr_t mmio, abi::IoRing& ring) {
         if (!(e_r32(mmio, kStatus) & kMasterPending)) return;
         e1000_sleep(ring, 1);
     }
-    usr::KlogLine(ring).s("82579v: DMA still pending, status ").x(e_r32(mmio, kStatus));
+    usr::KlogLine(ring).s("e1000-pch: DMA still pending, status ").x(e_r32(mmio, kStatus));
 }
 
 // The flag shared with the management firmware guards the PHY and the reset.
@@ -156,7 +161,7 @@ bool pch_slow_mdio(uintptr_t mmio, abi::IoRing& ring) { return pch_phy_update(mm
 void pch_start_link(uintptr_t mmio, abi::IoRing& ring) {
     if (e_r32(mmio, kStatus) & kLinkUp) return;
     if (!pch_claim_phy(mmio, ring, 1000)) {
-        usr::KlogLine(ring).s("82579v: the firmware keeps the PHY, control ").x(e_r32(mmio, kExtCnfCtrl));
+        usr::KlogLine(ring).s("e1000-pch: the firmware keeps the PHY, control ").x(e_r32(mmio, kExtCnfCtrl));
         return;
     }
     constexpr uint16_t kAutoNegotiate = 1u << 12, kRestartNegotiation = 1u << 9;
@@ -168,7 +173,7 @@ void pch_start_link(uintptr_t mmio, abi::IoRing& ring) {
         control = static_cast<uint16_t>((control & ~(kPowerDown | kIsolate)) | kAutoNegotiate | kRestartNegotiation);
         ok = intel_mdic(mmio, ring, 2, 0, true, control);
     }
-    if (!ok) usr::KlogLine(ring).s("82579v: the PHY does not answer, mdic ").x(e_r32(mmio, kMdic));
+    if (!ok) usr::KlogLine(ring).s("e1000-pch: the PHY does not answer, mdic ").x(e_r32(mmio, kMdic));
     pch_release_phy(mmio);
 }
 
@@ -186,12 +191,55 @@ bool pch_k1_workaround(uintptr_t mmio, abi::IoRing& ring) {
     return ok;
 }
 
-bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
+// The 82577 can stall on a link transition with K1 enabled at gigabit speed.
+// Preserve the firmware setting for lower speeds and update PHY stall control on both edges.
+bool i82577_link_workaround(E1000Dev& d, uint32_t link) {
+    const uintptr_t mmio = d.mmio;
+    auto& ring = *d.ipc;
+    if (!pch_claim_phy(mmio, ring, 10)) return false;
+    constexpr uintptr_t kKmrnCtrlSta = 0x0034;
+    constexpr uint32_t kK1Config = 7u << 16, kRead = 1u << 21, kEnable = 2u;
+    const bool up = (link & kLinkUp) != 0;
+    bool ok = pch_slow_mdio(mmio, ring) && pch_phy_update(mmio, ring, 770, 19, 0xFFFFu, up ? 0x0100u : 0x4100u);
+    if (ok) {
+        e_w32(mmio, kKmrnCtrlSta, kK1Config | kRead);
+        e1000_sleep(ring, 1);
+        const uint32_t config = e_r32(mmio, kKmrnCtrlSta) & 0xFFFFu;
+        ok = config != 0xFFFFu;
+        if (ok) {
+            if (!d.pch1_k1_known) {
+                d.pch1_k1_default = (config & kEnable) != 0;
+                d.pch1_k1_known = true;
+            }
+            const uint32_t next = (config & ~kEnable) | (d.pch1_k1_default && !(link & kGigabit) ? kEnable : 0u);
+            // Relatch on every link transition, even when firmware left the desired K1 bit set.
+            e_w32(mmio, kKmrnCtrlSta, kK1Config | next);
+            e1000_sleep(ring, 1);
+            // Latch the new K1 state with a temporary MAC speed override.
+            constexpr uint32_t kSpeed = 3u << 8, kSpeedBypass = 1u << 15;
+            const uint32_t ctrl = e_r32(mmio, kCtrl), ctrl_ext = e_r32(mmio, kCtrlExt);
+            e_w32(mmio, kCtrl, (ctrl & ~kSpeed) | kForceSpeed);
+            e_w32(mmio, kCtrlExt, ctrl_ext | kSpeedBypass);
+            (void)e_r32(mmio, kStatus);
+            e1000_sleep(ring, 1);
+            e_w32(mmio, kCtrl, ctrl);
+            e_w32(mmio, kCtrlExt, ctrl_ext);
+            (void)e_r32(mmio, kStatus);
+            e1000_sleep(ring, 1);
+        }
+    }
+    pch_release_phy(mmio);
+    return ok;
+}
+
+bool pch_reset(uintptr_t mmio, abi::IoRing& ring, bool i82577) {
     pch_quiesce(mmio, ring);
+    // Restore the PCH1 packet buffer split before reset, including after a PXE boot.
+    if (i82577) e_w32(mmio, 0x1000, 26u); // PBA, KiB allocated to receive
     const uint32_t ral = e_r32(mmio, kRal);
     const uint32_t rah = e_r32(mmio, kRah);
     // Leave the PHY and its firmware-loaded settings intact across the MAC reset, which also drops the flag.
-    if (!pch_claim_phy(mmio, ring, 1000)) usr::KlogLine(ring).s("82579v: the firmware keeps the PHY, resetting anyway");
+    if (!pch_claim_phy(mmio, ring, 1000)) usr::KlogLine(ring).s("e1000-pch: the firmware keeps the PHY, resetting anyway");
     e_w32(mmio, kCtrl, e_r32(mmio, kCtrl) | kMacReset);
     e1000_sleep(ring, 20);
     const uint32_t ctrl = e_r32(mmio, kCtrl);
@@ -206,12 +254,44 @@ bool pch_reset(uintptr_t mmio, abi::IoRing& ring) {
     // Match the legacy receive descriptors and keep ICR reads from auto-masking interrupts.
     e_w32(mmio, kRxFilterCtrl, e_r32(mmio, kRxFilterCtrl) & ~(1u << 15));
     e_w32(mmio, kCtrlExt, e_r32(mmio, kCtrlExt) & ~(1u << 27));
+    if (i82577) {
+        // Let the MAC reject line noise as bad CRCs and set the PHY bias workaround.
+        constexpr uintptr_t kCrcOffset = 0x5F50, kAnalogBias = 0x3004;
+        e_w32(mmio, kCrcOffset, 0x65656565u);
+        e_w32(mmio, kAnalogBias, e_r32(mmio, kAnalogBias) | 0x00050000u);
+    }
     pch_start_link(mmio, ring);
     return true;
 }
 
 void e1000_pch_stop(NicDev* self, abi::IoRing& ring) {
-    pch_quiesce(reinterpret_cast<E1000Dev*>(self)->mmio, ring);
+    auto& d = *reinterpret_cast<E1000Dev*>(self);
+    pch_quiesce(d.mmio, ring);
+    if (d.i82577) e_w32(d.mmio, kCtrlExt, e_r32(d.mmio, kCtrlExt) & ~kDriverLoaded);
+}
+
+void i82577_init_tx(uintptr_t mmio) {
+    constexpr uintptr_t kTxdctl0 = 0x3828, kTxdctl1 = 0x3928, kTarc0 = 0x3840, kTarc1 = 0x3940;
+    constexpr uint32_t kDescriptorThresholds = 0x003F003Fu;
+    constexpr uint32_t kFullWriteback = (1u << 24) | (1u << 16);
+    constexpr uint32_t kRequiredTxdctl = 1u << 22, kPrefetch = 31u;
+    const uint32_t txdctl = (e_r32(mmio, kTxdctl0) & ~kDescriptorThresholds) |
+                             kFullWriteback | kRequiredTxdctl | kPrefetch;
+    // The PCH MAC requires matching descriptor controls and arbitration even with only queue 0 in use.
+    e_w32(mmio, kTxdctl0, txdctl);
+    e_w32(mmio, kTxdctl1, txdctl);
+    e_w32(mmio, kTarc0, e_r32(mmio, kTarc0) | (1u << 23) | (1u << 24) | (1u << 26) | (1u << 27));
+    // TARC1 bit 28 must be clear when TCTL.MULR is enabled.
+    e_w32(mmio, kTarc1, (e_r32(mmio, kTarc1) & ~(1u << 28)) | (1u << 24) | (1u << 26) | (1u << 30));
+}
+
+void i82577_take_ownership(uintptr_t mmio) {
+    constexpr uintptr_t kWakeControl = 0x5800, kGcr = 0x5B00;
+    // Use coherent DMA for descriptor reads, writebacks and packet data.
+    e_w32(mmio, kGcr, e_r32(mmio, kGcr) & ~0x3Fu);
+    constexpr uint32_t kDisableRelaxedOrdering = 1u << 17, kRequiredCtrlExt = 1u << 22;
+    e_w32(mmio, kCtrlExt, e_r32(mmio, kCtrlExt) | kDriverLoaded | kDisableRelaxedOrdering | kRequiredCtrlExt);
+    e_w32(mmio, kWakeControl, 0);
 }
 
 // One queue per PCI function. CTRL.RST resets this port only, unlike DEV_RST.
@@ -599,14 +679,31 @@ int32_t e1000_set_promisc(NicDev* self, abi::IoRing&, bool on) {
 
 bool e1000_link_up(NicDev* self) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
-    const bool up = (e_r32(d->mmio, kStatus) & kLinkUp) != 0u;
+    const uint32_t status = e_r32(d->mmio, kStatus);
+    const bool up = (status & kLinkUp) != 0u;
+    if (d->i82577) {
+        const uint32_t link = up ? status & (kLinkUp | kGigabit) : 0u;
+        if (!d->k1_set || link != d->pch1_link) {
+            d->pch1_link = link;
+            d->k1_set = i82577_link_workaround(*d, link);
+            if (up) {
+                e_w32(d->mmio, kTxCtrl, e_r32(d->mmio, kTxCtrl) | (1u << 1));
+                (void)e_r32(d->mmio, kStatus);
+            }
+            if (!d->k1_set && !d->k1_logged) {
+                d->k1_logged = true;
+                usr::KlogLine(*d->ipc).s("82577lm: cannot apply PHY link workaround");
+            }
+        }
+        return up;
+    }
     if (d->i82580 && up != d->last_link) {
         d->last_link = up;
         usr::KlogLine(*d->ipc).s("igb: bdf=").x(d->bdf, 4).s(up ? " link up status=" : " link down status=").x(e_r32(d->mmio, kStatus));
     }
     if (!up) {
         d->k1_set = false;
-    } else if (d->pch && !d->k1_set) { // tried again at the next poll
+    } else if (d->i82579 && !d->k1_set) { // tried again at the next poll
         d->k1_set = pch_k1_workaround(d->mmio, *d->ipc);
         if (!d->k1_set && !d->k1_logged) {
             d->k1_logged = true;
@@ -625,9 +722,10 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     E1000Dev& d = *probe.dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
 
-    const bool pch = pinfo.device == abi::kPciDevIntel82579V;
+    d.i82577 = pinfo.device == abi::kPciDevIntel82577LM;
+    d.i82579 = pinfo.device == abi::kPciDevIntel82579V;
+    const bool pch = d.i82577 || d.i82579;
     const bool igb = pinfo.device == abi::kPciDevIntel82576 || pinfo.device == abi::kPciDevIntel82580;
-    d.pch = pch;
     d.ipc = &ring;
     if (igb) {
         if (!igb_reset(d.mmio, ring)) return nullptr;
@@ -635,7 +733,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         if (!igb_start_link(d, ring)) usr::KlogLine(ring).s("igb: PHY autonegotiation unavailable");
     } else if (pch) {
-        if (!pch_reset(d.mmio, ring)) return nullptr;
+        if (!pch_reset(d.mmio, ring, d.i82577)) return nullptr;
     } else {
         e_w32(d.mmio, kIntrClear, 0xFFFFFFFFu);
         e_w32(d.mmio, kRxCtrl, 0);
@@ -744,9 +842,16 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         nic_mb();
         e_w32(d.mmio, 0x2818, d.rx_ring_size - 1u);
     }
-    // Let the 82579V fetch more than one transmit request at a time (TCTL.MULR).
-    constexpr uint32_t kMultipleRequests = 1u << 28;
-    e_w32(d.mmio, kTxCtrl, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12) | (pch ? kMultipleRequests : 0u));
+    if (d.i82577) {
+        i82577_init_tx(d.mmio);
+        i82577_take_ownership(d.mmio);
+    }
+    // Let the PCH MACs fetch more than one transmit request at a time (TCTL.MULR).
+    constexpr uint32_t kMultipleRequests = 1u << 28, kRetryLateCollision = 1u << 24;
+    const uint32_t tx_options = (pch ? kMultipleRequests : 0u) | (d.i82577 ? kRetryLateCollision : 0u);
+    // PCH1 starts the transmitter after the MAC/PHY link workaround.
+    const uint32_t enable = d.i82577 ? 0u : (1u << 1);
+    e_w32(d.mmio, kTxCtrl, enable | (1u << 3) | (0x10u << 4) | (0x40u << 12) | tx_options);
     e_w32(d.mmio, 0x0410, 10u | (8u << 10) | (6u << 20));
 
     e_w32(d.mmio, 0x00C4, 0);
@@ -755,10 +860,11 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x5000, (1u << 8) | (1u << 9)); // RXCSUM: IPOFLD | TUOFLD
     (void)e_r32(d.mmio, 0x00C0);
 
-    d.base.name = pch ? "82579v" : "e1000";
+    d.base.name = d.i82577 ? "82577lm" : (d.i82579 ? "82579v" : "e1000");
     d.base.rx_ring_size = d.rx_ring_size;
     d.base.needs_rx_poll_sleep = true;
-    d.base.offloads = kNicOffloadTxCsum4 | kNicOffloadTxCsum6 | kNicOffloadRxCsum;
+    d.base.offloads = kNicOffloadRxCsum;
+    if (!d.i82577) d.base.offloads |= kNicOffloadTxCsum4 | kNicOffloadTxCsum6;
     d.base.tx_frame = e1000_tx_frame;
     d.base.tx_frame_iov = e1000_tx_frame_iov;
     d.base.tx_frame_direct = pch ? nullptr : e1000_tx_frame_direct;
