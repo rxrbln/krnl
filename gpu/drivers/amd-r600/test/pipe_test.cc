@@ -920,6 +920,7 @@ void case_line_smooth() {
         sc.st.rs.flags |= k & 1 ? abi::kPipeRsLineStipple : 0u;
         sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1), sc.st.rs.line_factor = static_cast<uint16_t>(1 + rnd() % 4);
         sc.draw(PipePrim::kLines, 10, 0);
+        sc.draw(k & 1 ? PipePrim::kLinesAdj : PipePrim::kLineStripAdj, 8, 32); // GL draws the inner vertices
         sc.prog = &pg;
         sc.draw(PipePrim::kLines, 8, 24);
         char what[96];
@@ -1841,7 +1842,8 @@ void case_clipping() {
 
 // Stream output of a draw into two buffers, one not 256-byte aligned, components moved down in the second,
 // appended over two draws until the buffers are full; primitives generated and written as queries. Variant 1
-// discards the primitives in the rasterizer, variant 2 has an empty scissor
+// discards the primitives in the rasterizer, variant 2 has an empty scissor, variant 3 draws smooth lines (line_draw after
+// a pass for the stream output)
 void stream_out_scene(Prog& pr, const S::Module& last, PipePrim prim, uint32_t variant, const std::vector<float>& pos,
                       const std::vector<float>& col) {
     Scene sc;
@@ -1862,6 +1864,7 @@ void stream_out_scene(Prog& pr, const S::Module& last, PipePrim prim, uint32_t v
     sc.st.so.nbuf = 2, sc.st.so.ndecl = 4, sc.st.so.decl = decl;
     if (variant == 1) sc.st.rs.flags |= abi::kPipeRsFlatFirst | abi::kPipeRsDiscard;
     if (variant == 2) sc.st.scissor_en = true, sc.st.scissor = {3, 3, 0, 0};
+    if (variant == 3) sc.st.rs.flags |= abi::kPipeRsLineSmooth, sc.st.rs.line_width = 2.5f;
     P::Query* q[2] = {dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsGenerated, 0),
                       dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsWritten, 0)};
     if (!check(q[0] && q[1], "primitive queries declined")) return;
@@ -1918,7 +1921,7 @@ void case_stream_out() {
     const PipePrim prims[] = {PipePrim::kPoints, PipePrim::kLines, PipePrim::kLineStrip, PipePrim::kLineLoop,
                               PipePrim::kTriangles, PipePrim::kTriangleStrip, PipePrim::kTriangleFan};
     for (PipePrim prim : prims)
-        for (uint32_t variant = 0; variant < 3; ++variant) {
+        for (uint32_t variant = 0; variant < (prim == PipePrim::kLines || prim == PipePrim::kLineStrip ? 4u : 3u); ++variant) {
             char name[80];
             snprintf(name, sizeof(name), ", stream out of primitive %u variant %u", static_cast<uint32_t>(prim), variant);
             g_where = base + name;

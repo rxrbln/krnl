@@ -64,7 +64,7 @@ struct Shader {
     S::Module copy;          // GS: its copy shader
     gpu::Vec<Shader*> lines; // VS and GS: line_gs() variants (line_draw), by line_key and line_flat
     bool line = false;       // such a variant, with its module in ir
-    uint8_t line_key = 0;    // bit 0 half z, bit 1 z clip, bit 2 quads, bit 3 the first end provokes
+    uint8_t line_key = 0;    // bit 0 half z, bit 1 z clip, bit 2 quads, bit 3 the first end provokes, bit 4 adjacency
     uint64_t line_flat = 0;
     uint16_t line_binding = 0; // its constants of line_vs_params()
     S::Module ir;
@@ -1381,9 +1381,12 @@ bool stipple_lines(const P::State& st, const P::Draw& draw) {
 }
 
 // The line_gs() variant of geometry module m (a user's or line_pass_gs()) that owner keeps
-Shader* line_strips(R600Dev* d, Shader* owner, const S::Module& m, const P::State& st, bool quad, uint64_t flat, const char*& why) {
+// adj: line_pass_gs() of lines with adjacency
+Shader* line_strips(R600Dev* d, Shader* owner, const S::Module& m, const P::State& st, bool quad, uint64_t flat, bool adj,
+                    const char*& why) {
     const uint8_t key = static_cast<uint8_t>((st.rs.flags & abi::kPipeRsClipHalfZ ? 1u : 0u) | (st.rs.flags & abi::kPipeRsDepthClamp ? 0u : 2u) |
-                                             (quad ? 4u : 0u) | (quad && (st.rs.flags & abi::kPipeRsFlatFirst) ? 8u : 0u));
+                                             (quad ? 4u : 0u) | (quad && (st.rs.flags & abi::kPipeRsFlatFirst) ? 8u : 0u) |
+                                             (adj ? 16u : 0u));
     for (Shader* l : owner->lines)
         if (l->line_key == key && l->line_flat == flat) return l;
     gpu::core::util::LineGs o;
@@ -1428,18 +1431,15 @@ bool smooth_lines(const P::State& st, const P::Draw& draw) {
 // geometry shader strips, whose counter PA_SC_LINE_STIPPLE AUTO_RESET_CNTL cannot restart per strip
 uint32_t line_route(const P::State& st, const P::Draw& draw) {
     if (smooth_lines(st, draw)) return 2;
-    return st.gs && stipple_lines(st, draw) ? 1 : 0;
+    return st.gs && stipple_lines(st, draw) && !(st.rs.flags & abi::kPipeRsDiscard) ? 1 : 0;
 }
 
 bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
     using Pr = abi::PipePrim;
     if (smooth_lines(st, draw)) {
         // the VGT hands a geometry shader one segment at a time: the count across a strip needs line_vs pulls
-        if (!st.gs && (st.rs.flags & abi::kPipeRsLineStipple) && draw.prim != Pr::kLines)
+        if (!st.gs && (st.rs.flags & abi::kPipeRsLineStipple) && draw.prim != Pr::kLines && draw.prim != Pr::kLinesAdj)
             return pipe_decline(*self, "draw: stippled smooth line strips need line_vs pulls");
-        if (!st.gs && (draw.prim == Pr::kLinesAdj || draw.prim == Pr::kLineStripAdj))
-            return pipe_decline(*self, "draw: smooth lines with adjacency");
-        if (st.so.nbuf || st.count_prims) return pipe_decline(*self, "draw: smooth lines with stream output or primitive counts");
     }
     if ((st.rs.flags & abi::kPipeRsLineSmooth) && filled(raster_prim(st, draw.prim)) &&
         (st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine))
@@ -1531,10 +1531,12 @@ bool line_draw(FbDev* self, const P::State& st, const P::Draw& draw, bool quad) 
     R600Dev* d = dev_of(self);
     const char* why = nullptr;
     S::Module pass;
-    if (!st.gs && !U::line_pass_gs(st.vs_ir->outputs, reads_prim_id(*st.fs_ir), pass)) return pipe_decline(*self, "draw: line geometry shader");
+    const bool adj = !st.gs && (draw.prim == abi::PipePrim::kLinesAdj || draw.prim == abi::PipePrim::kLineStripAdj);
+    if (!st.gs && !U::line_pass_gs(st.vs_ir->outputs, reads_prim_id(*st.fs_ir), pass, adj))
+        return pipe_decline(*self, "draw: line geometry shader");
     const S::Module& m = st.gs ? *st.gs_ir : pass;
     const uint64_t flat = quad ? U::line_aa_flat(m.outputs, st.fs_ir->inputs, st.rs.flags) : 0;
-    Shader* l = line_strips(d, reinterpret_cast<Shader*>(st.gs ? st.gs : st.vs), m, st, quad, flat, why);
+    Shader* l = line_strips(d, reinterpret_cast<Shader*>(st.gs ? st.gs : st.vs), m, st, quad, flat, adj, why);
     if (!l) return pipe_decline(*self, why);
     uint16_t fb = 0; // line_fs()'s binding, the first free one
     for (const S::ConstBuf& cb : st.fs_ir->cbufs)
@@ -1564,7 +1566,15 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     R600Dev* d = dev_of(self);
     if (!d->ready) return false;
     if (!draw.supported && !state_supported(self, st, draw)) return false;
-    if (const uint32_t route = line_route(st, draw)) return line_draw(self, st, draw, route == 2);
+    if (const uint32_t route = line_route(st, draw)) {
+        if (!st.so.nbuf && !st.count_prims) return line_draw(self, st, draw, route == 2);
+        // stream output and primitive counts of the draw as it is, rasterizer discard on; then the lines without them
+        P::State as = st;
+        as.rs.flags |= abi::kPipeRsDiscard;
+        if (!prog_draw(self, as, draw)) return false;
+        as.rs.flags = st.rs.flags, as.so.nbuf = 0, as.count_prims = false;
+        return line_draw(self, as, draw, route == 2);
+    }
     retire(d);
     struct Mark { // the vertex area keeps what this draw stages
         R600Dev* d;
