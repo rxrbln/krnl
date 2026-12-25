@@ -232,6 +232,7 @@ struct BtService {
             auto* s = static_cast<BtService*>(ctx);
             char addr_str[18]{};
             bt::format_bdaddr(s->hci.local_addr(), addr_str);
+            s->transport.start_acl_rx();
             s->restore_bonds(addr_str);
             usr::KlogLine(*s->ring).s("bt-srv: hci0 ready addr=").s(addr_str)
                 .s(" acl_mtu=").u(s->hci.acl_mtu())
