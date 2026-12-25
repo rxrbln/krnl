@@ -1042,18 +1042,19 @@ struct Card {
         const uint32_t f0 = R(0x4400 + 4 * u), f1 = R(0x4440 + 4 * u), fm0 = R(0x4480 + 4 * u), fm1 = R(0x44c0 + 4 * u), fm2 = R(0x4500 + 4 * u), off = R(0x4540 + 4 * u);
         t.f0 = f0, t.f1 = f1, t.fmt = fm1 & 31, t.border = R(0x45c0 + 4 * u), t.msb = fm2 >> 14 & 1;
         // X16, Y16X16, 24_8 of the R5xx (r5xx TX_FORMAT1.TXFORMAT)
-        static constexpr int8_t kCpp[32] = {1, 2, -1, 2, 4, -1, 2, -1, -1, -1, 2, 2, 4, -1, -1, 8, 16, 16};
+        // 16f to 32f_32f_32f_32f at 24 to 29
+        static constexpr int8_t kCpp[32] = {1, 2, -1, 2, 4, -1, 2, -1, -1, -1, 2, 2, 4, -1, -1, 8, 16, 16, -1, -1, -1, -1, -1, -1, 2, 4, 8, 4, 8, 16, -1, -1};
         if (t.msb && (!r500() || (t.fmt != 6 && t.fmt != 5))) return fail("unit %u: texture format %u with TXFORMAT_MSB", u, t.fmt), false;
         // ATI1N (5 with TXFORMAT_MSB) and ATI2N (31): blocks of 8 and 16 bytes, R5xx only (r5xx TX_FORMAT1.TXFORMAT)
         const bool ati = (t.msb && t.fmt == 5) || t.fmt == 31;
         if (t.fmt == 31 && !r500()) return fail("unit %u: ATI2N before the R5xx", u), false;
-        if (!ati && (t.fmt >= 18 || kCpp[t.fmt] < 0)) return fail("unit %u: texture format %u", u, t.fmt), false;
-        t.block = t.fmt >= 15 || ati ? 4 : 1, t.cpp = ati ? (t.fmt == 31 ? 16u : 8u) : t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
+        if (!ati && kCpp[t.fmt] < 0) return fail("unit %u: texture format %u", u, t.fmt), false;
+        t.block = (t.fmt >= 15 && t.fmt <= 17) || ati ? 4 : 1, t.cpp = ati ? (t.fmt == 31 ? 16u : 8u) : t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
         t.sign = fm1 >> 5 & 15;
         if (t.sign & ~(ati ? (t.fmt == 31 ? 3u : 1u) : 0u)) return fail("unit %u: SIGNED_COMP %x", u, t.sign), false;
         // "Only apply to 8bit or less components"
         t.gamma = fm1 >> 21 & 1;
-        if (t.gamma && (t.msb || t.fmt == 1 || t.fmt == 4)) return fail("unit %u: GAMMA with texture format %u", u, t.fmt), false;
+        if (t.gamma && (t.msb || t.fmt == 1 || t.fmt == 4 || is_float(t))) return fail("unit %u: GAMMA with texture format %u", u, t.fmt), false;
         for (int k = 0; k < 4; ++k) t.sel[k] = fm1 >> (k == 3 ? 9 : 12 + 3 * k) & 7;
         const uint32_t coord = fm1 >> 25 & 3;
         if (coord == 3) return fail("unit %u: TX_FORMAT1 %x", u, fm1), false;
@@ -1110,8 +1111,28 @@ struct Card {
         const double r = s == 0 ? e0 : s == 1 ? e1 : e0 > e1 ? ((8 - s) * e0 + (s - 1) * e1) / 7.0 : s == 6 ? lo : s == 7 ? hi : ((6 - s) * e0 + (s - 1) * e1) / 5.0;
         return r / hi;
     }
+    static bool is_float(const Unit& t) { return !t.msb && t.fmt >= 24 && t.fmt <= 29; }
+    static double half(uint16_t h) {
+        const int e = h >> 10 & 31, m = h & 1023;
+        const double v = e == 0 ? std::ldexp(m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(1024 + m, e - 25);
+        return h >> 15 ? -v : v;
+    }
     Color decode(const Unit& t, const uint8_t* p, bool border) {
         double c[4] = {0, 0, 0, 0};
+        if (is_float(t)) { // 16f to 32f_32f_32f_32f: components from the low bits, IEEE half and single
+            if (border) return fail("the border of float texture format %u, which the driver substitutes", t.fmt), select(t, c);
+            const uint32_t n = t.fmt % 3 == 0 ? 1 : t.fmt % 3 == 1 ? 2 : 4;
+            for (uint32_t k = 0; k < n; ++k) {
+                if (t.fmt <= 26) {
+                    uint16_t h;
+                    memcpy(&h, p + 2 * k, 2), c[k] = half(h);
+                } else {
+                    float f;
+                    memcpy(&f, p + 4 * k, 4), c[k] = f;
+                }
+            }
+            return select(t, c);
+        }
         if (border && t.block > 1 && (t.msb || t.fmt == 31)) { // the border of ATI1N and ATI2N (UNVERIFIED, tx_border)
             if (t.fmt == 31) {
                 for (int k = 0; k < 2; ++k) c[k] = t.sign ? std::max(static_cast<int8_t>(p[k]) / 127.0, -1.0) : p[k] / 255.0;
@@ -1172,6 +1193,14 @@ struct Card {
         }
         const uint64_t lin = uint64_t(y / static_cast<int>(t.block)) * t.pitch[level] + uint64_t(x / static_cast<int>(t.block)) * t.cpp;
         const uint64_t at = t.base + t.off[level] + uint64_t(face) * t.face[level] + tile_at(lin, t.pitch[level], t.macro[level], t.micro);
+        if (t.block == 1 && t.cpp > 8) { // 128 bits in 8-byte pieces, as tile_at orders them for the CPU's view (UNVERIFIED)
+            uint8_t b[16];
+            for (uint32_t h = 0; h < t.cpp; h += 8) {
+                const uint64_t ah = t.base + t.off[level] + uint64_t(face) * t.face[level] + tile_at(lin + h, t.pitch[level], t.macro[level], t.micro);
+                memcpy(b + h, &vram[place(ah, 8)], 8);
+            }
+            return decode(t, b, false);
+        }
         if (t.block == 1) return decode(t, &vram[place(at, t.cpp)], false);
         if (t.msb || t.fmt == 31) {
             const uint8_t* b = &vram[place(at, t.cpp)];
@@ -1275,6 +1304,7 @@ struct Card {
         const double last = t.levels - 1;
         const uint32_t mag = t.f0 >> 9 & 3, min = t.f0 >> 11 & 3, mip = t.f0 >> 13 & 3;
         if (!mag || mag == 3 || !min || min == 3 || mip == 3) return fail("unit %u: filters of TX_FILTER0 %x", u, t.f0);
+        if (is_float(t) && (mag == 2 || min == 2 || mip == 2)) return fail("unit %u: a filter of float format %u, which the TX has not (r5xx 1.2)", u, t.fmt);
         for (int l = 0; l < kLanes; ++l) {
             const double ld = lod[l];
             Color r;

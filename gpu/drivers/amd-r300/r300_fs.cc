@@ -640,6 +640,176 @@ struct Compiler {
         const Vs c = res(us::kCmp, mask, false, t, shadow_const(unit, 2), splat(dif));
         return res(us::kMad, mask, false, splat(dz), shadow_const(unit, 3), c);
     }
+    // --- textures the program filters (Key::femu) ---
+    // Constant `index` of kind on unit as a vector
+    Vs tex_const(ConstKind kind, uint8_t unit, uint32_t index = 0) {
+        Const c;
+        c.kind = kind, c.unit = unit, c.index = index;
+        const uint32_t slot = const_slot(c);
+        Vs v;
+        for (uint8_t k = 0; k < 4; ++k) v.c[k] = {kC, k, slot};
+        return v;
+    }
+    Vs vconst(float x, float y, float z, float w) {
+        Const c;
+        c.imm[0] = x, c.imm[1] = y, c.imm[2] = z, c.imm[3] = w;
+        const uint32_t slot = const_slot(c);
+        Vs v;
+        for (uint8_t k = 0; k < 4; ++k) v.c[k] = {kC, k, slot};
+        return v;
+    }
+    static Vs pick(const Vs& v, uint8_t x, uint8_t y, uint8_t z, uint8_t w) {
+        Vs r;
+        r.c[0] = v.c[x], r.c[1] = v.c[y], r.c[2] = v.c[z], r.c[3] = v.c[w], r.mod = v.mod;
+        return r;
+    }
+    struct Level {
+        CRef d = inl(4);   // relative to the first level
+        bool first = true; // d is 0: the sizes are constants
+    };
+    // Taps of one level, point sampled at their centres: GL 4.6 8.14.2 (equations 8.11 to 8.13) on coordinates s in
+    // texels of the first level (rect) or normalized; with taps outside the border axes the border colour
+    Vs filter_level(const S::Inst& in, const Vs& s, uint8_t n, bool rect, const Level& lv, bool linear) {
+        const uint8_t unit = in.unit, fe = static_cast<uint8_t>(key.femu[unit] >> kFeBorderShift & 7u);
+        const uint8_t clampax = linear ? static_cast<uint8_t>(key.femu[unit] >> kFeClampShift & 7u) : 0u;
+        const uint8_t border = fe | clampax, m = static_cast<uint8_t>((1u << n) - 1u);
+        const Vs one = splat(inl(6)), zero = splat(inl(4));
+        Vs sz = tex_const(ConstKind::kTexSize, unit), rz = tex_const(ConstKind::kTexSize, unit, 1);
+        if (!lv.first && !rect) { // max(floor((size + 1/2) 2^-d), 1), the size of level d at least 2^-13 from a step
+            const CRef e = scalar(us::kEx2, lv.d, us::kNeg);
+            const Vs h = res(us::kMad, m, false, sz, splat(e), splat(res1(us::kMad, splat(e), splat(inl(5)), zero)));
+            sz = res(us::kMax, m, false, floor_of(h, m), one);
+            for (uint8_t k = 0; k < n; ++k) rz.c[k] = scalar(us::kRcp, sz.c[k], us::kNop);
+        }
+        // GL_CLAMP: the coordinate in [0, 1] (rectangles: [0, size]) first
+        Vs c = s;
+        if (clampax) {
+            Vs lo = s, hi = s;
+            for (uint8_t k = 0; k < n; ++k)
+                if (clampax >> k & 1u) lo.c[k] = inl(4), hi.c[k] = rect ? sz.c[k] : inl(6);
+            c = res(us::kMin, m, false, res(us::kMax, m, false, s, lo), hi);
+        }
+        const Vs u = rect ? c : res(us::kMad, m, false, c, sz, zero);
+        const Vs ul = linear ? res(us::kMad, m, false, u, one, splat(inl(5), us::kNeg)) : u;
+        const Vs a = res(us::kFrc, m, false, ul);
+        const Vs i0 = res(us::kMad, m, false, a, splat(inl(6), us::kNeg), ul);
+        // per axis k: components 2k, 2k + 1 of i (i0, i0 + 1), of the tap weights q (1 - a, a), of the centres
+        const uint8_t taps = linear ? 2 : 1, ax2 = n > 2 ? 2 : n; // axes 0, 1 in register one, axis 2 in register two
+        Vs iv[2], q[2], cc[2];
+        for (uint8_t r = 0; r < (n > 2 ? 2 : 1); ++r) {
+            const uint8_t k0 = r ? 2 : 0, kn = r ? 1 : ax2, vm = static_cast<uint8_t>((1u << (kn * taps)) - 1u);
+            auto spread = [&](const Vs& v) { return taps == 2 ? pick(v, k0, k0, kn > 1 ? 1 : k0, kn > 1 ? 1 : k0) : pick(v, k0, kn > 1 ? 1 : k0, k0, k0); };
+            const Vs ofs = taps == 2 ? vconst(0, 1, 0, 1) : zero;
+            iv[r] = taps == 2 ? res(us::kMad, vm, false, spread(i0), one, ofs) : spread(i0);
+            Vs rv = spread(rz);
+            cc[r] = rect ? res(us::kMad, vm, false, iv[r], one, splat(inl(5)))
+                         : res(us::kMad, vm, false, iv[r], rv, res(us::kMad, vm, false, rv, splat(inl(5)), zero));
+            Vs w = one;
+            if (linear) w = res(us::kMad, vm, false, spread(a), vconst(-1, 1, -1, 1), vconst(1, 0, 1, 0));
+            Vs inside = one;
+            uint8_t bm = 0;
+            for (uint8_t k = 0; k < kn; ++k)
+                if (border >> (k0 + k) & 1u) bm |= static_cast<uint8_t>((taps == 2 ? 3u : 1u) << (k * taps));
+            if (bm) { // 0 <= i <= size - 1
+                const Vs g = res(us::kCmp, bm, false, one, zero, iv[r]);
+                const Vs lim = res(us::kMad, bm, false, spread(sz), one, splat(inl(6), us::kNeg));
+                const Vs in = res(us::kCmp, bm, false, g, zero, diff(lim, iv[r], bm));
+                for (uint8_t k = 0; k < 4; ++k)
+                    if (bm >> k & 1u) inside.c[k] = in.c[k];
+                w = res(us::kMad, vm, false, w, inside, zero);
+            }
+            q[r] = w;
+        }
+        // tap t: bit k selects i0 + 1 on axis k
+        const uint32_t ntaps = 1u << (linear ? n : 0);
+        Vs acc;
+        CRef wsum[3];
+        for (uint32_t t = 0; t < ntaps; ++t) {
+            Vs co = splat(inl(5));
+            CRef wt[3];
+            for (uint8_t k = 0; k < n; ++k) {
+                const uint8_t r = k > 1 ? 1 : 0, j = static_cast<uint8_t>((r ? 0 : k) * taps + (t >> k & 1u));
+                co.c[k] = cc[r].c[j], wt[k] = q[r].c[j];
+            }
+            if (n == 1) co.c[1] = inl(5);
+            const bool txl = !lv.first || (key.femu[unit] >> kFeMipShift & 3u);
+            if (txl) co.c[3] = lv.d;
+            const uint8_t need = static_cast<uint8_t>((n == 1 ? 3u : m) | (txl ? 8u : 0u));
+            const uint32_t d = tex_inst(txl ? uint8_t{5} : uint8_t{us::kTexLd}, unit, coord_reg(co, need), rect);
+            Vs tv;
+            for (uint8_t k = 0; k < 4; ++k) tv.c[k] = vref(d, k);
+            if (!linear && !border) return tv;
+            CRef wgt = linear || border ? wt[0] : inl(6);
+            for (uint8_t k = 1; k < n; ++k) wgt = res1(us::kMad, splat(wgt), splat(wt[k]), zero);
+            acc = t ? res(us::kMad, 15, false, tv, splat(wgt), acc) : res(us::kMad, 15, false, tv, splat(wgt), zero);
+        }
+        if (!border) return acc;
+        // the border colour weighs what the taps outside left: 1 - the product over the axes of their weights' sums
+        for (uint8_t k = 0; k < n; ++k) {
+            const uint8_t r = k > 1 ? 1 : 0, j = static_cast<uint8_t>((r ? 0 : k) * taps);
+            wsum[k] = taps == 2 ? res1(us::kMad, splat(q[r].c[j]), one, splat(q[r].c[j + 1])) : q[r].c[j];
+        }
+        CRef tot = wsum[0];
+        for (uint8_t k = 1; k < n; ++k) tot = res1(us::kMad, splat(tot), splat(wsum[k]), zero);
+        const CRef left = res1(us::kMad, splat(tot), splat(inl(6), us::kNeg), splat(inl(6)));
+        return res(us::kMad, 15, false, tex_const(ConstKind::kTexBorder, unit), splat(left), acc);
+    }
+    // A float texture the TX only point samples (r5xx 1.2): LOD, levels and filters of GL 4.6 8.14 in the program,
+    // as the software pipe's select_levels(); the scale factor is the exact one of equation 8.7 (sw_tex.cc lod_from)
+    bool filtered(const S::Inst& in, uint32_t at, uint8_t n, bool shadow) {
+        const uint16_t fe = key.femu[in.unit];
+        if (shadow) return fail("depth compare of a float texture");
+        if (in.target == S::TexTarget::kCube) return fail("filtered float cube map");
+        const bool rect = in.target == S::TexTarget::kRect;
+        const uint8_t m = static_cast<uint8_t>((1u << n) - 1u);
+        const Vs one = splat(inl(6)), zero = splat(inl(4));
+        Vs s = arg(in.src[0], static_cast<uint8_t>(m | (in.op == Op::kTxp ? 8u : 0u)));
+        if (in.op == Op::kTxp) s = res(us::kMad, m, false, pick(s, 0, 1, 2, 2), splat(scalar(us::kRcp, s.c[3], s.mod)), zero);
+        else s = plain(s, m);
+        const uint32_t mip = fe >> kFeMipShift & 3u;
+        const bool mag_lin = fe & kFeMagLin, min_lin = fe & kFeMinLin;
+        out.units |= static_cast<uint16_t>(1u << in.unit), out.emulated |= static_cast<uint16_t>(1u << in.unit);
+        if (!mip && mag_lin == min_lin) return define(in, at, filter_level(in, s, n, rect, Level{}, mag_lin), kFloat);
+        if (in.op == Op::kTxl && !key.r500) return fail("explicit level of detail");
+        const Vs lod = tex_const(ConstKind::kTexLod, in.unit);
+        CRef lam;
+        if (in.op == Op::kTxl) {
+            const Vs l = arg(in.src[1], 1);
+            lam = plain(l, 1).c[0];
+        } else {
+            const Vs sz = tex_const(ConstKind::kTexSize, in.unit);
+            const Vs p = rect ? s : res(us::kMad, m, false, s, sz, zero);
+            Vs dx = zero, dy = zero;
+            for (uint8_t k = 0; k < n; ++k) dx.c[k] = derivative(false, p.c[k], p.mod), dy.c[k] = derivative(true, p.c[k], p.mod);
+            const CRef r2 = res1(us::kMax, splat(dot(us::kDp3, dx, dx)), splat(dot(us::kDp3, dy, dy)));
+            lam = res1(us::kMad, splat(scalar(us::kLn2, r2, us::kNop)), splat(inl(5)), zero);
+        }
+        // bias: sampler + shader, clamped to the limit (GL 4.6 equation 8.6); the LOD clamped to [min, max]
+        CRef b = lod.c[2];
+        if (in.op == Op::kTxb) b = res1(us::kMad, arg(in.src[1], 1), one, splat(lod.c[2]));
+        b = res1(us::kMax, splat(res1(us::kMin, splat(b), splat(lod.c[3]))), splat(lod.c[3], us::kNeg));
+        const CRef lm = res1(us::kMin, splat(res1(us::kMax, splat(res1(us::kMad, splat(lam), one, splat(b))), splat(lod.c[0]))), splat(lod.c[1]));
+        const CRef maxd = tex_const(ConstKind::kTexSize, in.unit).c[3];
+        Vs rmin;
+        if (mip == 1) { // the nearest level: ceil(lambda + 1/2) - 1 (equation 8.14)
+            const CRef c = ceil_of(splat(res1(us::kMad, splat(lm), one, splat(inl(5)))), 1).c[0];
+            const CRef d = res1(us::kMin, splat(res1(us::kMax, splat(res1(us::kMad, splat(c), one, splat(inl(6), us::kNeg))), zero)), splat(maxd));
+            rmin = filter_level(in, s, n, rect, Level{d, false}, min_lin);
+        } else if (mip == 2) { // the two levels around lambda
+            const CRef fl = res1(us::kMin, splat(res1(us::kMax, splat(lm), zero)), splat(maxd));
+            const CRef fr = res1(us::kFrc, splat(fl));
+            const CRef d0 = res1(us::kMad, splat(fr), splat(inl(6), us::kNeg), splat(fl));
+            const CRef d1 = res1(us::kMin, splat(res1(us::kMad, splat(d0), one, one)), splat(maxd));
+            const Vs r0 = filter_level(in, s, n, rect, Level{d0, false}, min_lin), r1 = filter_level(in, s, n, rect, Level{d1, false}, min_lin);
+            rmin = res(us::kMad, 15, false, diff(r1, r0, 15), splat(fr), r0);
+        } else {
+            rmin = filter_level(in, s, n, rect, Level{}, min_lin);
+        }
+        if (mag_lin == min_lin) return define(in, at, rmin, kFloat);
+        // magnification where the LOD is not above 0
+        const Vs rmag = filter_level(in, s, n, rect, Level{}, mag_lin);
+        return define(in, at, res(us::kCmp, 15, false, rmag, rmin, splat(lm, us::kNeg)), kFloat);
+    }
     bool texture(const S::Inst& in, uint32_t at) {
         if (in.unit >= kUnits) return fail("texture unit");
         if (S::has_tex_offset(in)) return fail("texel offsets");
@@ -655,6 +825,7 @@ struct Compiler {
         }
         for (const S::Sampler& s : m.samplers)
             if (s.unit == in.unit && s.ret != S::TexRet::kFloat) return fail("integer texture");
+        if (key.femu[in.unit]) return filtered(in, at, n, shadow);
         uint8_t top = us::kTexLd;
         Vs c = arg(in.src[0], static_cast<uint8_t>((1u << n) - 1u) | (in.op == Op::kTxp ? 8u : 0u));
         if (n == 1) c.c[1] = inl(5);

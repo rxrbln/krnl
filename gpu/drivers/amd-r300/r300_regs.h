@@ -123,6 +123,8 @@ constexpr uint32_t kTxI8 = 0, kTx16 = 1, kTx16_16 = 4, kTx565 = 6, kTx4444 = 10,
 constexpr uint32_t kTx24_8 = 6, kTxFormatMsb = 1u << 14; // R5xx: TX_FMT_24_8 with TX_FORMAT2.TXFORMAT_MSB
 // R5xx: TX_FMT_ATI1N (3_3_2 with TXFORMAT_MSB) and TX_FMT_ATI2N, TX_FORMAT1.SIGNED_COMP0-3 (r5xx TX_FORMAT1)
 constexpr uint32_t kTxAti1n = 5, kTxAti2n = 31, kTxSignedComp0 = 1u << 5;
+// 16f, 16f_16f, 16f_16f_16f_16f, 32f, 32f_32f, 32f_32f_32f_32f (r3xx and r5xx TX_FORMAT1.TXFORMAT 24 to 29)
+constexpr uint32_t kTx16f = 24, kTx16f2 = 25, kTx16f4 = 26, kTx32f = 27, kTx32f2 = 28, kTx32f4 = 29;
 constexpr uint32_t kTxDxt1 = 15, kTxDxt3 = 16, kTxDxt5 = 17; // reserved in the manual, UNVERIFIED (Mesa r300_reg.h:1538-1540)
 constexpr uint32_t kTx3d = 1u << 25, kTxCube = 2u << 25; // TX_FORMAT1.TEX_COORD_TYPE
 constexpr uint32_t kTxGamma = 1u << 21; // TX_FORMAT1.GAMMA: "remove gamma from texture before passing to shader"

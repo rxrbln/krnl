@@ -601,7 +601,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (!(units >> u & 1u)) continue;
         const pipe::TexBinding& tb = st.tex[1][u];
-        if (!texture_ok(tb, max_dim(d), d->pipe->npot_mips, d->is_r500)) {
+        if (!texture_ok(tb, max_dim(d), d->pipe->npot_mips, d->is_r500) || float_fmt(tb.tex.fmt)) { // floats: programs only
             note(&d->base, "texture of this size or format"), units &= ~(1u << u);
             continue;
         }

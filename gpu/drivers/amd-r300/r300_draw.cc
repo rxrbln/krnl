@@ -97,6 +97,9 @@ fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim, bool cpu)
     while (k.stipple_unit < kTexUnits && (used >> k.stipple_unit & 1u)) ++k.stipple_unit;
     if (k.stipple_unit == kTexUnits) k.stipple = fs::kStippleNone, k.stipple_unit = 0;
     if (k.stipple == fs::kStippleNone) k.stipple_unit = 0;
+    if (d->is_r500)
+        for (const S::Sampler& s : st.fs_ir->samplers)
+            if (s.unit < fs::kUnits) k.femu[s.unit] = float_emu(st.tex[pipe::kStageFs][s.unit]);
     if (d->chip->vert_fpus) k.clip = static_cast<uint8_t>(st.rs.clip_mask); // the CPU's vertex stage clips itself
     k.depth_clamp = f & abi::kPipeRsDepthClamp;
     // offset the SU cannot do: clamped, or into the program's depth with depth clamp; filled faces only
@@ -254,6 +257,31 @@ void fill_consts(const pipe::State& st, const pipe::Rect& fb, fs::Program& p, co
             }
             break;
         }
+        case fs::ConstKind::kTexSize: {
+            const pipe::TexBinding& b = st.tex[pipe::kStageFs][c.unit];
+            uint32_t first, last;
+            tx_levels_emu(b, first, last);
+            const float e[3] = {static_cast<float>(Layout::dim(b.tex.width, first)), static_cast<float>(Layout::dim(b.tex.height, first)),
+                                static_cast<float>(b.tex.target == PipeTexTarget::k3D ? Layout::dim(b.tex.depth, first) : 1u)};
+            for (uint32_t i = 0; i < 3; ++i) k[i] = c.index ? 1.0f / e[i] : e[i];
+            k[3] = c.index ? 0.0f : static_cast<float>(last - first);
+            break;
+        }
+        case fs::ConstKind::kTexLod: {
+            const pipe::Sampler& s = st.tex[pipe::kStageFs][c.unit].samp;
+            k[0] = s.min_lod, k[1] = s.max_lod, k[2] = s.lod_bias, k[3] = s.max_lod_bias;
+            break;
+        }
+        case fs::ConstKind::kTexBorder: {
+            const pipe::TexBinding& b = st.tex[pipe::kStageFs][c.unit];
+            float v[4];
+            pipe::fmt_border(b.tex.fmt, b.samp.border, v);
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint8_t z = b.tex.swizzle[i];
+                k[i] = z <= abi::kPipeSwzA ? v[z] : z == abi::kPipeSwz1 ? 1.0f : 0.0f;
+            }
+            break;
+        }
         case fs::ConstKind::kDepthRange: {
             const float n = st.rs.flags & abi::kPipeRsClipHalfZ ? pl.tz : pl.tz - pl.sz, f = pl.tz + pl.sz;
             k[0] = n < f ? n : f, k[1] = n < f ? f : n;
@@ -320,7 +348,7 @@ bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char
         const pipe::TexBinding stb = stipple ? stipple_texture(d, st, pl.v->key.stipple == fs::kStipplePoly) : pipe::TexBinding{};
         const pipe::TexBinding& tb = stipple ? stb : st.tex[pipe::kStageFs][u];
         if (!stipple) hyperz_texture(d, tb.tex);
-        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d), d->is_r500, p.shadow >> u & 1u);
+        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d), d->is_r500, p.shadow >> u & 1u, p.emulated >> u & 1u);
         r.unit(u, kTxFilter0) = t.filter0, r.unit(u, kTxFilter1) = t.filter1, r.unit(u, kTxFormat0) = t.format0;
         r.unit(u, kTxFormat1) = t.format1, r.unit(u, kTxFormat2) = t.format2, r.unit(u, kTxOffsetReg) = t.offset;
         r.unit(u, kTxBorder) = t.border, r.unit(u, kUsFormat) = t.us_format;
