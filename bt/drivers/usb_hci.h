@@ -35,6 +35,7 @@ public:
     // Verify the currently attached USB device is still present; detaches if unplugged.
     // Returns true if still connected.
     bool check_present();
+    void start_acl_rx();
 
     // Release pipes, interface, and USB device handle.
     void detach();

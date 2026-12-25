@@ -379,9 +379,6 @@ bool UsbHciTransport::open_device(const abi::UsbDevInfo& info, const BtEndpoints
     for (uint32_t i = 0; i < kIntrSlots; ++i) {
         (void)usb::usb_pipe_submit(hcd, &intr_pipe_, i, intr_pipe_.max_pkt);
     }
-    for (uint32_t i = 0; i < kBulkInSlots; ++i) {
-        (void)usb::usb_pipe_submit(hcd, &bulk_in_pipe_, i, bulk_in_pipe_.max_pkt);
-    }
 
     hcd_        = hcd;
     dev_id_     = info.id;
@@ -393,7 +390,17 @@ bool UsbHciTransport::open_device(const abi::UsbDevInfo& info, const BtEndpoints
     acl_len_    = 0;
     is_mtk_     = is_mtk;
     up_         = true;
+    // The Intel 7260 can stall HCI Reset with bulk IN already pending.
+    // Its command replies arrive on the interrupt pipe until HCI is ready.
+    if (vendor_ != 0x8087u || product_ != 0x07dcu) start_acl_rx();
     return true;
+}
+
+void UsbHciTransport::start_acl_rx() {
+    if (!is_up() || bulk_in_pipe_.head != bulk_in_pipe_.tail) return;
+    for (uint32_t i = 0; i < kBulkInSlots; ++i) {
+        (void)usb::usb_pipe_submit(hcd_, &bulk_in_pipe_, i, bulk_in_pipe_.max_pkt);
+    }
 }
 
 bool UsbHciTransport::probe() {
