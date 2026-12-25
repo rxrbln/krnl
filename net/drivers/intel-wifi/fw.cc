@@ -197,6 +197,7 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
     img.ucode_ver = read_le32(buf + 72u);
     // offset 76: build (u32), offset 80: ignore (u64)
 
+    bool has_cpu_count = false;
     bool rt_in_umac = false;
     bool rt_in_paging = false;
     bool init_in_umac = false;
@@ -299,6 +300,7 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
                 const uint32_t cpus = read_le32(tlv_data);
                 if (cpus < 1u || cpus > 4u) return false;
                 img.num_cpus = cpus;
+                has_cpu_count = true;
             }
             break;
         case kTlvApiChangesSet:
@@ -391,7 +393,9 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
     if (pos != size) return false;
     if (img.rt_sec_count == 0u) return false;
 
-    if ((rt_in_umac || init_in_umac) && img.num_cpus < 2u) {
+    // The single-CPU 7260 also ends its images with a CPU separator.
+    // Only infer the count when the firmware omits NUM_OF_CPU.
+    if (!has_cpu_count && (rt_in_umac || init_in_umac)) {
         img.num_cpus = 2u;
     }
 

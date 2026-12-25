@@ -135,6 +135,7 @@ struct Frame {
 };
 
 struct MockRadio {
+    unsigned tx_window = 0, aid = 0;
     uint16_t cur_freq = 2412;
     uint8_t  bssid[6]{};
     bool     promisc_mgmt = false;
@@ -797,7 +798,10 @@ void test_block_ack() {
     sta.state = WifiState::kConnected;
     sta.phy = Phy::Vht;
     sta.radio.ba = &ba;
-    sta.radio.configure_ba = [](void*, bool, uint16_t, unsigned) { return true; };
+    sta.radio.configure_ba = [](void* ctx, bool tx, uint16_t, unsigned win) {
+        if (tx) static_cast<MockRadio*>(ctx)->tx_window = win;
+        return true;
+    };
     sta.tick(1);
     CHECK(ba.pending && mr.tx_log.size() == 1);
     auto f = mr.tx_log.back().data;
@@ -894,12 +898,14 @@ void test_block_ack() {
     sta.state = WifiState::kConnected;
     std::memcpy(sta.bssid, ap, 6);
     sta.phy = Phy::Vht;
+    ba.tx_window = 48;
     sta.tick(700);
+    CHECK((rd_le16(mr.tx_log.back().data.data() + 27) >> 6) == 48);
     CHECK(ba.pending && (mr.tx_log.back().data[27] & 1));
     f[26] = ba.token;
-    wr_le16(f.data() + 29, 0x403);
+    wr_le16(f.data() + 29, (64 << 6) | 3);
     sta.rx_80211_frame(f.data(), f.size(), -40, 701);
-    CHECK(ba.tx && ba.tx_amsdu);
+    CHECK(ba.tx && ba.tx_amsdu && mr.tx_window == 48 && ba.window == 16);
     CHECK(sta.tx_eth(eth, 60) && !sta.subframes);
     CHECK(sta.tx_eth(eth, sizeof(eth)) && sta.tx_eth(eth, sizeof(eth)));
     CHECK(sta.flush_tx() && (mr.tx_log.back().data[24] & 0x80));
@@ -926,12 +932,14 @@ void test_wide_channels() {
         WifiSta sta;
         uint32_t rng = 123;
         init_sta(sta, mr, rng, mac);
+        sta.radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MockRadio*>(ctx)->aid = aid; };
         sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
         CHECK(sta.set_freq_mhz(c.primary == 4 ? 2427 : 5000 + 5 * c.primary) == 0);
         auto beacon = make_beacon(ap, "test", c.primary, false, false);
         auto reply = make_assoc_resp(ap, mac, 0, 3);
         for (auto* frame : {&beacon, &reply}) {
             uint8_t ht[28] = {45, 26, uint8_t(2 | c.smps), 0, 0, 0xff, 0xff};
+            if (frame == &reply) ht[4] = 3 | (5 << 2);
             uint8_t op[24] = {61, 22, c.primary, c.op};
             if (frame == &reply && c.reply_op != 0xff) op[3] = c.reply_op;
             uint8_t map = frame == &reply ? c.reply_map : 0xf0;
@@ -955,6 +963,7 @@ void test_wide_channels() {
         }
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
         CHECK(sta.state == WifiState::kConnected);
+        CHECK(mr.aid == 3 && sta.channel.ampdu_exponent == 3 && sta.channel.mpdu_spacing == 5);
         CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
     }
 }

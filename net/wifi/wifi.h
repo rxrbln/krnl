@@ -73,6 +73,7 @@ struct Channel {
     uint8_t streams = 1;
     int8_t secondary = 0; // direction of the secondary 20 MHz channel
     uint8_t center80 = 0;
+    uint8_t ampdu_exponent = 0, mpdu_spacing = 7; // Peer HT receive limits
 };
 
 // One immediate Block Ack agreement per direction for best-effort (TID 0).
@@ -86,6 +87,7 @@ struct BlockAck {
     } slots[window]{};
     uint16_t head = 0;
     unsigned rx_window = window;
+    unsigned tx_window = window;
     bool rx = false, tx = false, requested = false, pending = false;
     bool tx_amsdu = false;
     uint8_t token = 0;
@@ -155,6 +157,7 @@ struct WifiRadio {
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
     void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
     bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
+    void (*set_aid)(void* ctx, uint16_t aid) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;

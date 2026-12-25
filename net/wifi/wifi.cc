@@ -247,6 +247,8 @@ Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
         len -= n + 2;
     }
     if (len || !ht || !wmm) return Phy::Legacy;
+    channel.ampdu_exponent = cap[2] & 3;
+    channel.mpdu_spacing = (cap[2] >> 2) & 7;
     const Phy mode = five && vht ? Phy::Vht : Phy::Ht;
     // Require disabled SM power save and symmetric support for MCS 0-7.
     if ((cap[0] & 12) == 12 && cap[4] == 0xff && (cap[15] & 3) != 3 &&
@@ -948,7 +950,7 @@ void ba_receive(WifiSta* s, const uint8_t* f, size_t len, uint32_t now) {
         ba.pending = false;
         if (rd_le16(f + 27)) return;
         if ((params & 2) && size >= 2 && !rd_le16(f + 31))
-            ba.tx = s->radio.configure_ba(s->radio.ctx, true, s->qos_seq & 4095, size < ba.window ? size : ba.window);
+            ba.tx = s->radio.configure_ba(s->radio.ctx, true, s->qos_seq & 4095, size < ba.tx_window ? size : ba.tx_window);
         ba.tx_amsdu = ba.tx && (params & 1);
         if (!ba.tx) ba_action(s, 2, 0, 37, 0x800);
     }
@@ -1012,6 +1014,8 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz, accepted);
             if (reply < s->phy) s->phy = reply;
             auto& ch = s->channel;
+            ch.ampdu_exponent = accepted.ampdu_exponent;
+            ch.mpdu_spacing = accepted.mpdu_spacing;
             if (accepted.streams < ch.streams) ch.streams = accepted.streams;
             if (accepted.width < ch.width) ch.width = accepted.width;
             if (accepted.secondary != ch.secondary) ch.width = 20;
@@ -1023,6 +1027,7 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             }
         }
         s->assoc_id = rd_le16(f + 28) & 0x3FFFu;
+        if (s->radio.set_aid) s->radio.set_aid(s->radio.ctx, s->assoc_id);
         if (s->active_sec == WifiSec::kOpen || s->active_sec == WifiSec::kWep) {
             s->state = WifiState::kConnected;
             s->last_error = nullptr;
@@ -1394,7 +1399,7 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
             ba.requested = true;
             if (!++ba.token) ++ba.token;
             // Request immediate BA and permission to send A-MSDUs (bit 0).
-            ba.pending = ba_action(this, 0, ba.token, 0, (ba.window << 6) | 3);
+            ba.pending = ba_action(this, 0, ba.token, 0, (ba.tx_window << 6) | 3);
             ba.deadline = now_ms + 500;
         }
         if (ba.pending && time_due(now_ms, ba.deadline)) ba.pending = false;

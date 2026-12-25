@@ -58,7 +58,9 @@ struct ChipInfo {
     uint8_t     use_tfh  : 1;
     uint8_t     pad      : 4;
 
+    bool is_7260() const { return device_id == 0x08B1u || device_id == 0x08B2u; }
     bool is_8265() const { return device_id == 0x24FDu; }
+    bool uses_split_init() const { return is_7260() || is_8265(); }
 };
 
 // Chip lookup & CNVi/RF-ID firmware resolution (implemented in chips.cc)
@@ -332,6 +334,9 @@ constexpr uint16_t make_cmd_id(uint8_t group, uint8_t cmd) {
     return static_cast<uint16_t>((static_cast<uint16_t>(group) << 8) | cmd);
 }
 
+constexpr uint32_t kRxStatusCrcOk     = 1u << 0;
+constexpr uint32_t kRxStatusOverrunOk = 1u << 1;
+
 struct RxPacket {
     uint8_t        group_id = 0;
     uint8_t        cmd_id = 0;
@@ -339,6 +344,16 @@ struct RxPacket {
     const uint8_t* payload = nullptr;
     uint32_t       payload_len = 0;
     uint32_t       slot = 0;
+
+    // Legacy FH notifications have a four-byte MPDU header, then the frame
+    // without FCS, followed by a little-endian receive status word.
+    bool gen1_short_control() const {
+        constexpr unsigned header = 4, frame = 10;
+        if (!payload || payload_len < header + frame + 4 || abi::rd_le16(payload) != frame) return false;
+        const auto fc = payload[header];
+        constexpr uint32_t good = kRxStatusCrcOk | kRxStatusOverrunOk;
+        return (fc == 0xC4 || fc == 0xD4) && (abi::rd_le32(payload + header + frame) & good) == good;
+    }
 };
 
 // =========================================================================
