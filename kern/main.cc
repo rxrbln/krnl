@@ -165,6 +165,12 @@ size_t kcons_take_locked(char* dst, size_t cap) {
     return n;
 }
 
+// Bytes taken that could not be handed out: the next read gets them again
+void kcons_give_back_locked(size_t n) {
+    g_kcons_cursor -= n;
+    __atomic_store_n(&g_kcons_pending, 1u, __ATOMIC_RELEASE);
+}
+
 // The owner went away: the kernel prints what it left and writes directly again.
 void kcons_release(int32_t owner_id) {
     kern::SpinLockGuard guard(g_klog_lock);

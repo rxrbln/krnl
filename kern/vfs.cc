@@ -2309,8 +2309,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 n = kcons_take_locked(tmp, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
             }
             if (n == 0) break;
-            if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
-            else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
+            if (shm) {
+                shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
+            } else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) {
+                kern::SpinLockGuard klg(g_klog_lock);
+                kcons_give_back_locked(n);
+                return done > 0 ? static_cast<int32_t>(done) : abi::kErrPerm;
+            }
             done += n;
         }
         return static_cast<int32_t>(done);

@@ -1141,6 +1141,7 @@ uint64_t klog_size();
 size_t klog_read(char* dst, uint64_t off, size_t cap);
 void kwrite_buf(const char* s, size_t len);
 size_t kcons_take_locked(char* dst, size_t cap);
+void kcons_give_back_locked(size_t n);
 void kcons_release(int32_t owner_id);
 void kcons_reclaim();
 [[gnu::format(printf, 1, 2)]] void kwrite(const char* fmt, ...);
