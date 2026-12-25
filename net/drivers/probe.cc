@@ -284,14 +284,20 @@ struct Scan {
                 }
             }
         }
-        abi::PciDevInfo pinfo{};
+        if (probe_fn == probe_e1000_pci && row.device == abi::kPciDevIntel82577LM &&
+            usr::pci_driver_is(row.line, row.len, "net-srv")) {
+            bind_pci(row, probe_fn, true);
+            return;
+        }
         // devmgr can assign an adapter to this server before its firmware is
         // mounted. Only adopt our own binding, never another driver's port.
-        const bool assigned = (probe_fn == probe_bnx2_pci ||
-                               (probe_fn == probe_intel_wifi_pci && row.device == 0x24FDu) ||
-                               (probe_fn == probe_e1000_pci && row.device == abi::kPciDevIntel82577LM)) &&
-                              usr::pci_driver_is(row.line, row.len, "net-srv");
+        const bool assigned = (probe_fn == probe_bnx2_pci || (probe_fn == probe_intel_wifi_pci && row.device == 0x24FDu)) && usr::pci_driver_is(row.line, row.len, "net-srv");
         if (!probe_fn || (!assigned && !usr::pci_driver_is(row.line, row.len, "none"))) return;
+        bind_pci(row, probe_fn, assigned);
+    }
+
+    void bind_pci(const usr::PciRow& row, decltype(PciNicDriverEntry::probe) probe_fn, bool assigned) {
+        abi::PciDevInfo pinfo{};
         if (usr::pci_map(ring, row.bdf, &pinfo) != 0 || (pinfo.owner_pid && pinfo.owner_pid != pid)) return;
         if (platform_bdf == row.bdf + 1u) return;
         if ((!assigned || !pinfo.owner_pid) && usr::pci_bind(ring, row.line, "net-srv", pid) < 0) return;
