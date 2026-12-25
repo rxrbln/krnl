@@ -1279,7 +1279,9 @@ else
 EXT2_SHARED_LIBS :=
 EXT2_DYN_BINS :=
 endif
-$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_SRV_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_TARGET),$(USER_DIR)/rivr_native.elf)
+# BCM5709 copper runtime firmware. Keep the notice beside the unmodified images.
+BNX2_FILES := $(addprefix lib/firmware/bnx2/,LICENSE bnx2-mips-09-6.2.1b.fw bnx2-rv2p-09-6.0.17.fw bnx2-rv2p-09ax-6.0.17.fw)
+$(DISK_IMG): Makefile $(BNX2_FILES) $(EXT2_BIN_ELFS) $(EXT2_SRV_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_TARGET),$(USER_DIR)/rivr_native.elf)
 	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/var/tmp $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
@@ -1340,6 +1342,8 @@ endif
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
 	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS) $(APPLE_SMC_DRVS) $(BCM_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/console8x16.psf $(IMAGE_DIR)/ext2root/etc/console8x16.psf
+	@mkdir -p $(IMAGE_DIR)/ext2root/lib/firmware/bnx2
+	@cp $(BNX2_FILES) $(IMAGE_DIR)/ext2root/lib/firmware/bnx2/
 	@/sbin/mke2fs -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
@@ -1903,7 +1907,7 @@ $(USER_DIR)/net_wifi.o: net/wifi/wifi.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-# Keep the default build firmware-free. Regenerate when switching directories,
+# Keep the default kernel free of embedded firmware. Regenerate when switching directories,
 # replacing a blob or turning embedding off in an incremental build.
 $(USER_DIR)/bnx2_firmware.h: net/drivers/bnx2/embed.py FORCE
 	@mkdir -p $(dir $@)
@@ -4600,8 +4604,9 @@ $(KERN_LIB): $(KERN_OBJS)
 
 NFS_DIR ?= /mnt
 
-deploy-nfs: all $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf)
-	@mkdir -p $(NFS_DIR)/$(ARCH)/bin
+deploy-nfs: all $(BNX2_FILES) $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf)
+	@mkdir -p $(NFS_DIR)/$(ARCH)/bin $(NFS_DIR)/$(ARCH)/lib/firmware/bnx2
+	@cp $(BNX2_FILES) $(NFS_DIR)/$(ARCH)/lib/firmware/bnx2/
 	@if [ -f $(BUILD_DIR)/krnl.elf ]; then cp $(BUILD_DIR)/krnl.elf $(NFS_DIR)/$(ARCH)/krnl.elf; fi
 	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
 	@if [ -f $(BUILD_DIR)/krnl64.elf ]; then cp $(BUILD_DIR)/krnl64.elf $(NFS_DIR)/$(ARCH)/krnl64.elf; fi

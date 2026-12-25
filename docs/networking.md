@@ -831,10 +831,12 @@ python3 scripts/test-firewall.py
 
 The bnx2 driver discovers all BCM5709 copper ports at boot. It loads code
 into volatile memory on the NIC each time the controller resets. This does
-not flash the adapter. The firmware files come from linux-firmware (also
-available in Debian's firmware-bnx2 package).
+not flash the adapter. The ext2 disk image and `deploy-nfs` install the three
+files and Broadcom notice in `/lib/firmware/bnx2/`. The copies in this tree
+come from Debian's firmware-bnx2 20250410-2 (linux-firmware). Keep the
+[notice](../lib/firmware/bnx2/LICENSE) with any redistributed firmware.
 
-For a self-contained boot image, pass `BNX2_FIRMWARE_DIR=/path/to/bnx2` to
+For a self-contained boot image, pass `BNX2_FIRMWARE_DIR=lib/firmware/bnx2` to
 make. Use a directory containing all three uncompressed files below. The
 build checks their SHA-256 digests and embeds them in net-srv so the ports
 can start before the root filesystem mounts. No download is performed.
