@@ -766,6 +766,27 @@ bool line_gs(const S::Module& in, const LineGs& o, S::Module& m) {
     return !m.failed();
 }
 
+bool line_pass_gs(const gpu::Vec<S::Io>& vs_out, bool prim_id, S::Module& m) {
+    m = S::Module{};
+    m.stage = S::Stage::kGeometry, m.gs_in = S::GsPrim::kLines, m.gs_out = S::GsPrim::kLines, m.gs_max_vertices = 2;
+    if (vs_out.size() + (prim_id ? 1 : 0) > S::kMaxIo) return false;
+    gpu::Vec<uint32_t> ins, outs;
+    for (const S::Io& io : vs_out) {
+        if (io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) return false;
+        if (!ins.push(m.input(io.sem, io.index, io.interp, io.mask)) || !outs.push(m.output(io.sem, io.index, io.mask))) return false;
+    }
+    const uint32_t pi = prim_id ? m.input(S::Sem::kPrimitiveId, 0, S::Interp::kFlat, 0x1) : 0;
+    const uint32_t po = prim_id ? m.output(S::Sem::kPrimitiveId, 0, 0x1) : 0;
+    for (uint32_t v = 0; v < 2; ++v) {
+        for (uint32_t i = 0; i < ins.size(); ++i) m.emit(Op::kMov, S::odst(outs[i], vs_out[i].mask), S::gsrc(v, ins[i]));
+        if (prim_id) m.emit(Op::kMov, S::odst(po, 0x1), S::isrc(pi, S::swz_rep(0)));
+        m.emit(Op::kEmit);
+    }
+    m.emit(Op::kEndPrim);
+    m.emit(Op::kRet);
+    return !m.failed();
+}
+
 void line_fs_params(uint32_t factor, uint32_t pattern, float width, uint32_t* w) {
     const uint32_t f = factor ? factor : 1u;
     for (uint32_t i = 0; i < 16; ++i) w[i] = bits(pattern >> i & 1u ? 1.0f : 0.0f);
