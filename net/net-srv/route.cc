@@ -28,7 +28,8 @@ bool pick_source(const Iface* ifc, const Ip& dst, const Ip& next, Ip* out) {
 bool set_source(const Iface* ifc, const Ip& dst, const Ip& src, Hop* h, bool tunnels) {
     if (!src.any()) h->src = src;
     else if (!pick_source(ifc, dst, h->next, &h->src)) { // an address of another interface reaches us, too
-        for (const Iface* i : g_ifaces) if (!i->loopback() && (tunnels || !i->tunnel) && i->online() && pick_source(i, dst, h->next, &h->src)) return true;
+        if (ifc->parent) return false;
+        for (const Iface* i : g_ifaces) if (!i->parent && !i->loopback() && (tunnels || !i->tunnel) && i->online() && pick_source(i, dst, h->next, &h->src)) return true;
         return false;
     }
     return true;
@@ -60,7 +61,7 @@ bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels
         if (!best->via.any()) h.next = best->via;
     } else if (dst.multicast() || dst.broadcast()) { // stays on one link: that of the source or the preferred one
         for (Iface* i : g_ifaces) {
-            if (!i->nic || !i->online() || (ifc && i != ifc)) continue;
+            if ((!i->nic && !i->parent) || !i->online() || (ifc && i != ifc)) continue;
             const bool own = !src.any() && owns(i, src);
             if (!h.ifc || (own != best_own ? own : i->metric() < h.ifc->metric())) h.ifc = i, best_own = own;
         }

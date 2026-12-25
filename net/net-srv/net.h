@@ -107,7 +107,7 @@ private:
 
 // --- Interfaces and neighbours (iface.cc) ---
 
-enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWireguard, kBridge };
+enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWireguard, kBridge, kVlan };
 enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter, kPeer };
 
 struct IfAddr {
@@ -153,6 +153,11 @@ struct Iface {
     DhcpLease* dhcp = nullptr;
     Capture* captures = nullptr;
     Port* ports = nullptr;
+    Iface* bond_master = nullptr; // member of this bond
+    Iface* parent = nullptr; // VLAN lower interface
+    Iface* vlans = nullptr;
+    Iface* vlan_next = nullptr;
+    uint16_t vid = 0;
     Iface* master = nullptr; // the bridge this interface is the wire of
     Vec<Station> stations;   // of a bridge: a hash table by the address
     size_t station_count = 0;
@@ -163,12 +168,13 @@ struct Iface {
     bool slaac = false;
     uint32_t link_at = 0; // next carrier check
     uint32_t created = 0;
+    uint32_t vlan_zone = 0; // distinct across parents and interface recreation
     uint32_t active = 0;  // last frame received
     uint64_t rx_frames = 0, rx_bytes = 0, tx_frames = 0, tx_bytes = 0, dropped = 0;
     uint32_t rx6 = 0, tx6 = 0, ndp = 0;
     bool online() const { return up && link; }
     bool watched() const { return captures || ports || master; } // whole frames with checksums are needed
-    bool ether() const { return nic || kind == IfKind::kBridge; } // has Ethernet frames and neighbors
+    bool ether() const { return nic || parent || kind == IfKind::kBridge; } // has Ethernet frames and neighbors
     bool bridges() const { return ports || kind == IfKind::kBridge; }
     bool loopback() const { return kind == IfKind::kLoopback; }
     uint32_t metric() const { return loopback() ? 0u : (tunnel ? 50u : kind == IfKind::kWifi ? 600u : 100u) + unit; }
@@ -179,6 +185,11 @@ int32_t iface_promisc(Iface* ifc, bool on); // counts its users
 void iface_input(Iface* ifc, const uint8_t* frame, size_t len);
 void iface_output(Iface* ifc, uint8_t* frame, size_t len); // to its hardware as it is, at least kMinFrame
 void link_changed(Iface* ifc);
+int32_t vlan_command(Words& w);
+void vlan_link(Iface* parent);
+void vlan_detach(Iface* i);
+void vlan_input(Iface* parent, const uint8_t* frame, size_t len);
+uint8_t* vlan_tag(Iface* i, const uint8_t* frame, size_t len);
 
 // --- Ethernet ports, one for each open file (port.cc) ---
 

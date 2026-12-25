@@ -14,9 +14,18 @@ struct Key { // the end with the lower address and port first, so that both dire
     uint8_t a[16], b[16];
     uint16_t aport, bport;
     uint8_t proto, sub;
+    uint16_t reserved = 0;
+    uint32_t zone_a, zone_b;
+
+    void zones(const Seen& p, bool swapped) {
+        const uint32_t in = p.in ? p.in->vlan_zone : 0;
+        const uint32_t out = p.out ? p.out->vlan_zone : 0;
+        zone_a = swapped ? out : in;
+        zone_b = swapped ? in : out;
+    }
     bool operator==(const Key& o) const { return !__builtin_memcmp(this, &o, sizeof(Key)); }
 };
-static_assert(sizeof(Key) == 38);
+static_assert(sizeof(Key) == 48);
 
 struct Side { // of a TCP connection
     uint32_t end = 0;    // after the last byte sent
@@ -66,9 +75,9 @@ Packet* g_released = nullptr;
 bool before(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) < 0; }
 
 Flow*& bucket(const Key& k) {
-    uint64_t w[5]{};
+    uint64_t w[sizeof(Key) / sizeof(uint64_t)];
     __builtin_memcpy(w, &k, sizeof(k));
-    return g_table[static_cast<size_t>(crypto::siphash<1, 3>(g_key, w, 5)) & (g_table.size() - 1)];
+    return g_table[static_cast<size_t>(crypto::siphash<1, 3>(g_key, w, sizeof(w) / sizeof(w[0]))) & (g_table.size() - 1)];
 }
 
 Flow* lookup(const Key& k) {
@@ -182,6 +191,7 @@ bool key_of(const Seen& p, Key* k) {
     __builtin_memcpy(k->b, swapped ? p.src.b : p.dst.b, 16);
     k->aport = swapped ? p.dport : p.sport;
     k->bport = swapped ? p.sport : p.dport;
+    k->zones(p, swapped);
     k->proto = p.proto;
     k->sub = p.icmp() ? asks(p) != swapped ? 1 : 2 : 0; // which end asks
     return swapped;
@@ -192,6 +202,7 @@ Key fragment_key(const Seen& p, const Headers& h) {
     __builtin_memcpy(k.a, p.src.b, 16);
     __builtin_memcpy(k.b, p.dst.b, 16);
     k.aport = static_cast<uint16_t>(h.ident >> 16), k.bport = static_cast<uint16_t>(h.ident);
+    k.zones(p, false);
     k.proto = kNextFrag;
     k.sub = p.v4 ? p.proto : 0; // of IPv6 only the first fragment tells the protocol
     return k;
@@ -322,6 +333,7 @@ Track track_find(const Seen& p) {
         Headers h;
         if (!h.read(q, n) || h.offset || ((q[0] >> 4) == 4) != p.v4) return t;
         Seen s;
+        s.in = p.out, s.out = p.in; // the quoted packet went the other way
         s.v4 = p.v4;
         s.src = ip_from(q + (p.v4 ? 12 : 8), p.v4), s.dst = ip_from(q + (p.v4 ? 16 : 24), p.v4);
         s.proto = h.proto;

@@ -278,7 +278,7 @@ void refuse(const Rx& rx, const Seen& p) {
 
 // Neighbour discovery and multicast listener queries for ourselves, with the hop limit that proves they are from the link
 bool from_link(const Rx& rx, const Seen& p) {
-    if (p.v4 || !p.icmp() || !rx.ifc->nic || p.l4[1]) return false;
+    if (p.v4 || !p.icmp() || !rx.ifc->ether() || p.l4[1]) return false;
     return (p.l4[0] >= 133 && p.l4[0] <= 136 && rx.ttl == 255) || (p.l4[0] == 130 && rx.ttl == 1 && rx.src.link_local());
 }
 

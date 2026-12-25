@@ -214,7 +214,7 @@ bool vnet_tx_frame_iov(NicDev* self, abi::IoRing& ring,
     const size_t total = hdr_len + len1 + len2;
     if (total == 0 || d->tx_slots == 0) return false;
 
-    const bool use_tso = (total > 1514u);
+    const bool use_tso = total > (offload ? 1514u : 1518u);
     if (use_tso) {
         if (d->tso_slots == 0 || total + d->hdr_len > kTsoBufStride) return false;
         vnet_reap_tx(d);
@@ -431,6 +431,7 @@ int32_t vnet_set_promisc(NicDev* self, abi::IoRing& ring, bool on) {
 }
 
 void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
+    d.base.vlan_mtu = true;
     d.base.name = "virtio-net";
     d.base.needs_rx_poll_sleep = false;
     d.base.offloads = (d.has_csum ? (kNicOffloadTxCsum4 | kNicOffloadTxCsum6) : 0u) |

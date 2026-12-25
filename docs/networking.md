@@ -117,6 +117,48 @@ wire the bridge is a network of this computer alone, which `forward on` and rout
 bridge tells its ports, stations and wires. There is no spanning tree: two wires of one bridge must not reach the same
 network. Wireless interfaces cannot be wires, as an access point takes only the address that associated.
 
+### IEEE 802.1Q VLANs
+
+Use a wired trunk and configure the switch to carry the same tagged VLANs.
+The parent continues to handle untagged traffic. A VLAN interface shares its
+parent's MAC and carrier, starts down with DHCP off, and has its own addresses,
+neighbours, routes, firewall interface name, packet capture and counters.
+
+```sh
+echo 'vlan create eth0.100 eth0 100' > /net/ctl
+echo 'add 192.0.2.1/24' > /net/eth0.100/ctl
+echo 'add 2001:db8:1::1/64' > /net/eth0.100/ctl
+echo up > /net/eth0.100/ctl
+echo 'vlan create eth0.200 eth0 200' > /net/ctl
+echo dhcp > /net/eth0.200/ctl
+echo up > /net/eth0.200/ctl
+cat /net/eth0.200/status
+echo 'vlan destroy eth0.100' > /net/ctl
+```
+
+Use the exact name `parent.VID` (up to 15 characters), with a decimal VID
+from 1 through 4094. IPv6 router discovery runs on link-up. Use the child
+name in routes and firewall rules, for example `in drop iif eth0.200`.
+Sockets use the normal routing table. Use distinct subnets for distinct VLANs.
+Forwarding between them requires IP forwarding and is subject to the firewall.
+Removing the parent also removes its VLANs.
+
+The parent capture includes the tag. The child capture shows ordinary Ethernet
+frames. Priority-only frames (VID 0) go to the parent. Unknown VIDs, stacked
+tags and frames for a down VLAN are discarded. Egress uses PCP and DEI zero.
+Ethernet drivers declaring room for the tag retain up to a 1500-byte IP MTU.
+Other drivers reserve four bytes from the parent MTU. Bridged interfaces and
+interfaces with open station ports cannot be used as VLAN parents.
+
+Run the Linux interoperability test on a KVM host with QEMU, iproute2, dnsmasq,
+ping, e2fsprogs and passwordless sudo for namespace setup. The test creates
+disposable TAP devices and runs the guest as the invoking user.
+
+```sh
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{cat,ping,vlanprobe}.elf
+scripts/test-vlan.sh wired
+```
+
 ### Packet capture
 
 #### Architecture

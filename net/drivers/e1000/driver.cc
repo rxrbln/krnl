@@ -757,6 +757,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     d.base.name = pch ? "82579v" : "e1000";
     d.base.rx_ring_size = d.rx_ring_size;
+    d.base.vlan_mtu = true;
     d.base.needs_rx_poll_sleep = true;
     d.base.offloads = kNicOffloadTxCsum4 | kNicOffloadTxCsum6 | kNicOffloadRxCsum;
     d.base.tx_frame = e1000_tx_frame;

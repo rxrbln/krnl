@@ -600,7 +600,7 @@ bool tg3_tx_frame_iov(NicDev* self, abi::IoRing& ring,
                       const TxOffload* /*offload*/) {
     Tg3& d = dev(self);
     const size_t len = hdr_len + len1 + len2;
-    if (!d.link || !len || len > d.base.mtu + 14u) return false;
+    if (!d.link || !len || len > d.base.mtu + 18u) return false;
     if (!tx_slot(d)) { restart(d, ring); return false; }
     const uint32_t off = d.tx_prod % kTxBufs * kTxBufSize;
     auto* dst = reinterpret_cast<uint8_t*>(d.tx_bufs.va + off);
@@ -764,6 +764,7 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     const bool irq = nic_claim_irq(&d.base, ring, pinfo.irq);
+    d.base.vlan_mtu = true;
     d.base.name           = "tg3";
     d.base.rx_ring_size   = d.rx_count();
     d.base.needs_rx_poll_sleep = true;

@@ -125,7 +125,7 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
     size_t i = 0;
     for (; i < g_parts.size(); ++i) {
         const Reassembly* r = g_parts[i];
-        if (r->ident == ident && r->proto == rx.proto && r->src == rx.src && r->dst == rx.dst) break;
+        if (r->ifc == rx.ifc && r->ident == ident && r->proto == rx.proto && r->src == rx.src && r->dst == rx.dst) break;
     }
     if (i == g_parts.size()) {
         Reassembly* n = make<Reassembly>();
@@ -286,7 +286,13 @@ void forward(const Rx& rx) {
 bool for_us(const Iface* ifc, const Ip& dst) {
     if (ifc->loopback()) return true;
     if (dst.loopback()) return false;
-    return dst.multicast() || iface_of(dst) || link_broadcast(ifc, dst);
+    if (dst.multicast() || link_broadcast(ifc, dst)) return true;
+    const Iface* owner = iface_of(dst);
+    if (!owner || owner == ifc) return owner != nullptr;
+    if (!ifc->parent && !owner->parent) return true;
+    // Multiple VLANs may share an EUI-64 link-local address.
+    for (const IfAddr& a : ifc->addrs) if (a.ip == dst) return true;
+    return false;
 }
 
 void input4(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) {
