@@ -4,6 +4,7 @@
 
 #include "libc/sys/socket.h"
 #include "libc/errno.h"
+#include "libc/arpa/inet.h"
 #include "libc/fcntl.h"
 #include "libc/ifaddrs.h"
 #include "libc/net/if.h"
@@ -17,12 +18,30 @@
 #include "../common/ring_client.h"
 #include "internal.h"
 
+namespace {
+struct Endpoint {
+    sa_family_t family;
+    uint16_t port;
+    uint8_t ip[16];
+
+    size_t bytes() const { return family == AF_INET ? 4u : 16u; }
+    void pack(char* p) const {
+        memcpy(p, ip, bytes());
+        memcpy(p + bytes(), &port, 2);
+    }
+    void unpack(const char* p) {
+        memcpy(ip, p, bytes());
+        memcpy(&port, p + bytes(), 2);
+    }
+};
+}
+
 struct krnl_libc::Sock {
     bool udp, connecting;
     uint32_t id; // of the TCP conversation
     enum : uint8_t { kIdle, kListening, kOpen } state; // what fd refers to: a TCP clone, listen or data file
     int error;
-    sockaddr_in local, peer;
+    Endpoint local, peer;
 };
 
 namespace {
@@ -30,7 +49,7 @@ namespace {
 using krnl_libc::ring;
 using krnl_libc::Sock;
 
-constexpr uint32_t kShmSize = 65536; // holds the largest IPv4 datagram
+constexpr uint32_t kShmSize = 65536; // holds the largest UDP record
 __thread uint32_t t_shm;
 __thread char* t_buf;
 
@@ -82,10 +101,10 @@ public:
     Sock& operator*() const { return *file_->sock; }
 };
 
-Sock* new_sock() {
+Sock* new_sock(sa_family_t family) {
     auto* s = static_cast<Sock*>(calloc(1, sizeof(Sock)));
     if (!s) return nullptr;
-    s->local.sin_family = s->peer.sin_family = AF_INET;
+    s->local.family = s->peer.family = family;
     return s;
 }
 
@@ -154,45 +173,62 @@ bool read_leaf(const Sock& s, const char* leaf, char* text, size_t cap, bool non
     return true;
 }
 
-const char* format(const sockaddr_in& a, char* out, size_t cap) {
-    const uint32_t ip = abi::be32_to_cpu(a.sin_addr.s_addr);
-    snprintf(out, cap, "%u.%u.%u.%u!%u", ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u, static_cast<unsigned>(abi::be16_to_cpu(a.sin_port)));
+const char* format(const Endpoint& a, char* out, size_t cap) {
+    char ip[INET6_ADDRSTRLEN];
+    inet_ntop(a.family, a.ip, ip, sizeof(ip));
+    snprintf(out, cap, "%s!%u", ip, static_cast<unsigned>(ntohs(a.port)));
     return out;
 }
 
-bool parse_ip4(const char*& p, uint32_t* ip) {
-    *ip = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (*p < '0' || *p > '9') return false;
-        char* end;
-        const unsigned long v = strtoul(p, &end, 10);
-        if (v > 255 || (i < 3 && *end != '.')) return false;
-        *ip = (*ip << 8) | static_cast<uint32_t>(v);
-        p = end + (i < 3);
-    }
+bool parse(char* text, Endpoint* a) {
+    char* sep = strchr(text, '!');
+    if (!sep) return false;
+    *sep++ = 0;
+    if (inet_pton(a->family, text, a->ip) != 1) return false;
+    a->port = htons(static_cast<uint16_t>(atoi(sep)));
     return true;
 }
 
-// "a.b.c.d!port" of the files local and remote
-bool parse(const char* text, sockaddr_in* a) {
-    uint32_t ip;
-    if (!parse_ip4(text, &ip) || *text != '!') return false;
-    a->sin_addr.s_addr = abi::cpu_to_be32(ip);
-    a->sin_port = abi::cpu_to_be16(static_cast<uint16_t>(atoi(text + 1)));
-    return true;
-}
-
-int give(const sockaddr_in& a, struct sockaddr* addr, socklen_t* len) {
+int give(const Endpoint& a, sockaddr* addr, socklen_t* len) {
     if (!addr || !len) return 0;
-    memcpy(addr, &a, *len < sizeof(a) ? *len : sizeof(a));
-    *len = sizeof(a);
+    const auto copy = [&](const auto& value) {
+        memcpy(addr, &value, *len < sizeof(value) ? *len : sizeof(value));
+        *len = sizeof(value);
+    };
+    if (a.family == AF_INET) {
+        sockaddr_in v{AF_INET, a.port, {}, {}};
+        memcpy(&v.sin_addr, a.ip, 4);
+        copy(v);
+    } else {
+        sockaddr_in6 v{AF_INET6, a.port, 0, {}, 0};
+        memcpy(&v.sin6_addr, a.ip, 16);
+        copy(v);
+    }
     return 0;
 }
 
-bool take(const struct sockaddr* addr, socklen_t len, sockaddr_in* a) {
-    if (!addr || len < sizeof(*a)) return fail(EINVAL), false;
-    memcpy(a, addr, sizeof(*a));
-    if (a->sin_family != AF_INET) return fail(EAFNOSUPPORT), false;
+bool take(const sockaddr* addr, socklen_t len, Endpoint* a) {
+    if (!addr || len < sizeof(sa_family_t)) return fail(EINVAL), false;
+    sa_family_t family;
+    memcpy(&family, addr, sizeof(family));
+    if (family != a->family) return fail(EAFNOSUPPORT), false;
+    if (family == AF_INET) {
+        sockaddr_in v;
+        if (len < sizeof(v)) return fail(EINVAL), false;
+        memcpy(&v, addr, sizeof(v));
+        memcpy(a->ip, &v.sin_addr, 4);
+        a->port = v.sin_port;
+    } else {
+        sockaddr_in6 v;
+        if (len < sizeof(v)) return fail(EINVAL), false;
+        memcpy(&v, addr, sizeof(v));
+        if (v.sin6_scope_id || v.sin6_flowinfo) return fail(EOPNOTSUPP), false;
+        // net-srv uses the mapped prefix internally for IPv4.
+        static constexpr uint8_t mapped[12] = {0,0,0,0,0,0,0,0,0,0,255,255};
+        if (!memcmp(v.sin6_addr.s6_addr, mapped, sizeof(mapped))) return fail(EAFNOSUPPORT), false;
+        memcpy(a->ip, &v.sin6_addr, 16);
+        a->port = v.sin6_port;
+    }
     return true;
 }
 
@@ -206,33 +242,39 @@ bool settled(Sock& s) {
     return true;
 }
 
-int32_t send_record(const SockRef& s, const void* buf, size_t len, const sockaddr_in& to) {
-    if (len > kShmSize - 8u) return fail(EMSGSIZE);
-    const uint16_t n = abi::cpu_to_be16(static_cast<uint16_t>(len));
-    memcpy(t_buf, &to.sin_addr, 4);
-    memcpy(t_buf + 4, &to.sin_port, 2);
-    memcpy(t_buf + 6, &n, 2);
-    memcpy(t_buf + 8, buf, len);
-    const int32_t r = transfer(abi::OpCode::kWrite, s.fd, len + 8);
-    return r < 0 ? fail_status(r) : static_cast<int32_t>(len);
-}
+// Walk the vectors without modifying them. TCP may accept only part of a chunk.
+struct Vectors {
+    const iovec* vec;
+    int count;
+    size_t offset = 0, length = 0;
 
-ssize_t receive_record(const SockRef& s, void* buf, size_t len, bool nonblock, sockaddr_in* from) {
-    for (;;) {
-        const int32_t r = transfer(abi::OpCode::kRead, s.fd, kShmSize, nonblock);
-        if (r < 0) return fail_status(r);
-        if (r >= 8) {
-            memcpy(&from->sin_addr, t_buf, 4);
-            memcpy(&from->sin_port, t_buf + 4, 2);
-            if (s->peer.sin_port && (s->peer.sin_port != from->sin_port || s->peer.sin_addr.s_addr != from->sin_addr.s_addr)) continue;
-            const size_t n = static_cast<size_t>(r) - 8u < len ? static_cast<size_t>(r) - 8u : len;
-            memcpy(buf, t_buf + 8, n);
-            return static_cast<ssize_t>(n);
+    bool validate() {
+        if (count < 0 || count > IOV_MAX) return fail(EMSGSIZE), false;
+        if (count && !vec) return fail(EFAULT), false;
+        for (int i = 0; i < count; ++i) {
+            if (vec[i].iov_len > SSIZE_MAX - length) return fail(EMSGSIZE), false;
+            if (vec[i].iov_len && !vec[i].iov_base) return fail(EFAULT), false;
+            length += vec[i].iov_len;
         }
-        (void)krnl_libc::wait_ready(s.fd, abi::kPollIn);
+        return true;
     }
-}
 
+    void copy(char* p, size_t n, bool sending) {
+        while (n) {
+            const size_t left = vec->iov_len - offset;
+            const size_t chunk = n < left ? n : left;
+            if (chunk) {
+                auto* data = static_cast<char*>(vec->iov_base) + offset;
+                if (sending) memcpy(p, data, chunk);
+                else memcpy(data, p, chunk);
+                p += chunk;
+                n -= chunk;
+                offset += chunk;
+            }
+            if (offset == vec->iov_len) ++vec, offset = 0;
+        }
+    }
+};
 }
 
 namespace krnl_libc {
@@ -247,15 +289,15 @@ void sock_release_buffer(bool unmap) {
 extern "C" {
 
 int socket(int domain, int type, int /*protocol*/) {
-    if (domain != AF_INET) return fail(EAFNOSUPPORT);
+    if (domain != AF_INET && domain != AF_INET6) return fail(EAFNOSUPPORT);
     const int flags = type & kSockFlags;
     type &= ~kSockFlags;
     if (type != SOCK_STREAM && type != SOCK_DGRAM) return fail(EINVAL);
     if (!shm()) return fail(ENOMEM);
-    Sock* const s = new_sock();
+    Sock* const s = new_sock(static_cast<sa_family_t>(domain));
     if (!s) return fail(ENOMEM);
     s->udp = type == SOCK_DGRAM;
-    const int fd = s->udp ? open("/dev/net/udp/datagram", O_RDWR | flags) : open("/dev/net/tcp/clone", O_RDONLY | flags);
+    const int fd = s->udp ? open(domain == AF_INET ? "/dev/net/udp/datagram" : "/dev/net/udp/datagram6", O_RDWR | flags) : open("/dev/net/tcp/clone", O_RDONLY | flags);
     if (fd < 0) return drop_sock(s, fd, EMFILE);
     if (s->udp) {
         s->state = Sock::kOpen;
@@ -269,13 +311,13 @@ int socket(int domain, int type, int /*protocol*/) {
 
 int bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
     const SockRef s(sockfd);
-    sockaddr_in a;
-    if (!s || !take(addr, addrlen, &a)) return -1;
+    if (!s) return -1;
+    Endpoint a = s->local;
+    if (!take(addr, addrlen, &a)) return -1;
     if (s->udp) {
         if (!shm()) return fail(ENOMEM);
-        memcpy(t_buf, &a.sin_addr, 4);
-        memcpy(t_buf + 4, &a.sin_port, 2);
-        const int32_t r = transfer(abi::OpCode::kWrite, s.fd, 6);
+        a.pack(t_buf);
+        const int32_t r = transfer(abi::OpCode::kWrite, s.fd, a.bytes() + 2);
         if (r < 0) return r == abi::kErrInval ? fail(EADDRNOTAVAIL) : fail_status(r);
     }
     s->local = a; // TCP takes the port with listen or connect
@@ -287,9 +329,8 @@ int listen(int sockfd, int /*backlog*/) {
     if (!s) return -1;
     if (s->udp) return fail(EOPNOTSUPP);
     if (s->state != Sock::kIdle) return s->state == Sock::kListening ? 0 : fail(EINVAL);
-    char where[32], cmd[48];
-    const char* at = format(s->local, where, sizeof(where));
-    snprintf(cmd, sizeof(cmd), "announce %s%s", s->local.sin_addr.s_addr ? "" : "*", s->local.sin_addr.s_addr ? at : strchr(at, '!'));
+    char where[56], cmd[96];
+    snprintf(cmd, sizeof(cmd), "announce %s single-family", format(s->local, where, sizeof(where)));
     const int32_t r = command(*s, cmd);
     if (r < 0) return r == abi::kErrInval ? fail(EADDRNOTAVAIL) : fail_status(r);
     return switch_to(s, "listen", O_RDONLY, Sock::kListening) ? 0 : -1;
@@ -311,7 +352,7 @@ int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
         if (!(events & abi::kPollIn)) return fail(EINVAL);
     }
     const uint32_t id = static_cast<uint32_t>(atoi(t_buf));
-    Sock* const s = new_sock();
+    Sock* const s = new_sock(l->local.family);
     if (!s) return fail(ENOMEM);
     s->id = id;
     const int fd = open_leaf(*s, "data", O_RDWR | flags);
@@ -325,19 +366,22 @@ int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
 
 int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
     const SockRef s(sockfd);
-    sockaddr_in a;
-    if (!s || !take(addr, addrlen, &a)) return -1;
+    if (!s) return -1;
+    Endpoint a = s->local;
+    if (!take(addr, addrlen, &a)) return -1;
     if (s->udp) {
         s->peer = a;
         return 0;
     }
     if (s->connecting) return settled(*s) ? (s->error ? fail(s->error) : 0) : fail(EINPROGRESS);
     if (s->state != Sock::kIdle) return fail(EISCONN);
-    char where[32], cmd[64];
-    snprintf(cmd, sizeof(cmd), "connect %s", format(a, where, sizeof(where)));
-    if (s->local.sin_port) snprintf(cmd + strlen(cmd), sizeof(cmd) - strlen(cmd), "!%u", static_cast<unsigned>(abi::be16_to_cpu(s->local.sin_port)));
+    char where[56], local[INET6_ADDRSTRLEN], cmd[128];
+    inet_ntop(s->local.family, s->local.ip, local, sizeof(local));
+    snprintf(cmd, sizeof(cmd), "connect %s!%u local %s", format(a, where, sizeof(where)),
+             static_cast<unsigned>(ntohs(s->local.port)), local);
     const bool nonblock = is_nonblock(s.fd);
     const int32_t r = command(*s, cmd, nonblock);
+    if (r == abi::kErrInval) return fail(EADDRNOTAVAIL);
     if (r < 0) return r == abi::kErrReset ? fail(ECONNREFUSED) : fail_status(r);
     s->peer = a;
     if (!switch_to(s, "data", O_RDWR, Sock::kOpen)) return -1;
@@ -345,52 +389,98 @@ int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
     return nonblock ? fail(EINPROGRESS) : 0;
 }
 
-ssize_t sendto(int sockfd, const void* buf, size_t len, int flags, const struct sockaddr* dest_addr, socklen_t addrlen) {
+ssize_t sendmsg(int sockfd, const msghdr* msg, int flags) {
     const SockRef s(sockfd);
     if (!s) return -1;
+    if (!msg) return fail(EFAULT);
+    if (msg->msg_controllen || (flags & ~MSG_DONTWAIT)) return fail(EOPNOTSUPP);
+    Vectors v{msg->msg_iov, msg->msg_iovlen};
+    if (!v.validate()) return -1;
     if (!shm()) return fail(ENOMEM);
+    const bool nonblock = flags & MSG_DONTWAIT;
     if (s->udp) {
-        sockaddr_in to = s->peer;
-        if (dest_addr && !take(dest_addr, addrlen, &to)) return -1;
-        return to.sin_port ? send_record(s, buf, len, to) : fail(ENOTCONN);
+        Endpoint to = s->peer;
+        if (msg->msg_name && !take(static_cast<const sockaddr*>(msg->msg_name), msg->msg_namelen, &to)) return -1;
+        if (!to.port) return fail(ENOTCONN);
+        if (v.length > 65535u - 48u) return fail(EMSGSIZE);
+        const size_t header = to.bytes() + 4;
+        to.pack(t_buf);
+        const uint16_t n = htons(static_cast<uint16_t>(v.length));
+        memcpy(t_buf + header - 2, &n, 2);
+        v.copy(t_buf + header, v.length, true);
+        const int32_t r = transfer(abi::OpCode::kWrite, s.fd, header + v.length, nonblock);
+        return r < 0 ? fail_status(r) : static_cast<ssize_t>(v.length);
     }
     if (s->state != Sock::kOpen) return fail(ENOTCONN);
-    const auto* p = static_cast<const char*>(buf);
     size_t done = 0;
-    while (done < len) {
-        const size_t n = len - done < kShmSize ? len - done : kShmSize;
-        memcpy(t_buf, p + done, n);
-        const int32_t r = transfer(abi::OpCode::kWrite, s.fd, n, flags & MSG_DONTWAIT);
+    while (done < v.length) {
+        const size_t n = v.length - done < kShmSize ? v.length - done : kShmSize;
+        v.copy(t_buf, n, true);
+        const int32_t r = transfer(abi::OpCode::kWrite, s.fd, n, nonblock);
         if (r < 0) return done ? static_cast<ssize_t>(done) : r == abi::kErrReset ? fail(EPIPE) : fail_status(r);
         done += static_cast<size_t>(r);
+        if (static_cast<size_t>(r) < n) break;
     }
     return static_cast<ssize_t>(done);
 }
 
+ssize_t sendto(int sockfd, const void* buf, size_t len, int flags, const sockaddr* dest_addr, socklen_t addrlen) {
+    iovec v{const_cast<void*>(buf), len};
+    const msghdr msg{const_cast<sockaddr*>(dest_addr), addrlen, &v, 1, nullptr, 0, 0};
+    return sendmsg(sockfd, &msg, flags);
+}
+
 ssize_t send(int sockfd, const void* buf, size_t len, int flags) { return sendto(sockfd, buf, len, flags, nullptr, 0); }
 
-ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags, struct sockaddr* src_addr, socklen_t* addrlen) {
+ssize_t recvmsg(int sockfd, msghdr* msg, int flags) {
     const SockRef s(sockfd);
     if (!s) return -1;
-    if (flags & MSG_PEEK) return fail(EOPNOTSUPP);
+    if (!msg) return fail(EFAULT);
+    if (flags & ~(MSG_DONTWAIT | MSG_TRUNC)) return fail(EOPNOTSUPP);
+    Vectors v{msg->msg_iov, msg->msg_iovlen};
+    if (!v.validate()) return -1;
     if (!shm()) return fail(ENOMEM);
     const bool nonblock = flags & MSG_DONTWAIT;
+    Endpoint from = s->peer;
+    size_t header = 0, available = 0;
     if (s->udp) {
-        sockaddr_in from{};
-        from.sin_family = AF_INET;
-        const ssize_t n = receive_record(s, buf, len, nonblock, &from);
-        if (n >= 0) give(from, src_addr, addrlen);
-        return n;
+        header = from.bytes() + 4;
+        for (;;) {
+            const int32_t r = transfer(abi::OpCode::kRead, s.fd, kShmSize, nonblock);
+            if (r < 0) return fail_status(r);
+            if (!r) {
+                if (nonblock) return fail(EAGAIN);
+                (void)krnl_libc::wait_ready(s.fd, abi::kPollIn);
+                continue;
+            }
+            if (static_cast<size_t>(r) < header) return fail(EIO);
+            from.unpack(t_buf);
+            if (s->peer.port && (s->peer.port != from.port || memcmp(s->peer.ip, from.ip, from.bytes()))) continue;
+            available = static_cast<size_t>(r) - header;
+            break;
+        }
+    } else {
+        if (s->state != Sock::kOpen) return fail(ENOTCONN);
+        const size_t want = v.length < kShmSize ? v.length : kShmSize;
+        const int32_t r = want ? transfer(abi::OpCode::kRead, s.fd, want, nonblock) : 0;
+        if (r < 0 && r != abi::kErrReset) return fail_status(r);
+        if (r > 0) available = static_cast<size_t>(r);
     }
-    if (s->state != Sock::kOpen) return fail(ENOTCONN);
-    if (!len) return 0;
-    const size_t want = len < kShmSize ? len : kShmSize;
-    const int32_t r = transfer(abi::OpCode::kRead, s.fd, want, nonblock);
-    if (r < 0 && r != abi::kErrReset) return fail_status(r);
-    if (r <= 0) return 0; // the stream ended
-    memcpy(buf, t_buf, static_cast<size_t>(r));
-    give(s->peer, src_addr, addrlen);
-    return r;
+    const size_t n = available < v.length ? available : v.length;
+    v.copy(t_buf + header, n, false);
+    msg->msg_flags = n < available ? MSG_TRUNC : 0;
+    msg->msg_controllen = 0;
+    if (msg->msg_name) give(from, static_cast<sockaddr*>(msg->msg_name), &msg->msg_namelen);
+    else msg->msg_namelen = 0;
+    return static_cast<ssize_t>(flags & MSG_TRUNC ? available : n);
+}
+
+ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags, sockaddr* src_addr, socklen_t* addrlen) {
+    iovec v{buf, len};
+    msghdr msg{src_addr, src_addr && addrlen ? *addrlen : 0, &v, 1, nullptr, 0, 0};
+    const ssize_t n = recvmsg(sockfd, &msg, flags);
+    if (n >= 0 && src_addr && addrlen) *addrlen = msg.msg_namelen;
+    return n;
 }
 
 ssize_t recv(int sockfd, void* buf, size_t len, int flags) { return recvfrom(sockfd, buf, len, flags, nullptr, nullptr); }
@@ -401,10 +491,13 @@ int getsockname(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     if (!shm()) return fail(ENOMEM);
     char text[64];
     if (!s->udp) {
-        if (read_leaf(*s, "local", text, sizeof(text))) (void)parse(text, &s->local);
-    } else if (transfer(abi::OpCode::kRead, s.fd, 6) == 6) {
-        memcpy(&s->local.sin_addr, t_buf, 4);
-        memcpy(&s->local.sin_port, t_buf + 4, 2);
+        if (s->state != Sock::kIdle && read_leaf(*s, "local", text, sizeof(text))) (void)parse(text, &s->local);
+    } else {
+        const size_t size = s->local.bytes() + 2;
+        const int32_t r = transfer(abi::OpCode::kRead, s.fd, size);
+        if (r < 0) return fail_status(r);
+        if (static_cast<size_t>(r) != size) return fail(EIO);
+        s->local.unpack(t_buf);
     }
     return give(s->local, addr, addrlen);
 }
@@ -412,12 +505,18 @@ int getsockname(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
 int getpeername(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     const SockRef s(sockfd);
     if (!s) return -1;
-    return s->peer.sin_port ? give(s->peer, addr, addrlen) : fail(ENOTCONN);
+    return s->peer.port ? give(s->peer, addr, addrlen) : fail(ENOTCONN);
 }
 
 int setsockopt(int sockfd, int level, int optname, const void* optval, socklen_t optlen) {
     const SockRef s(sockfd);
     if (!s) return -1;
+    if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY) {
+        if (s->local.family != AF_INET6 || !optval || optlen < sizeof(int)) return fail(EINVAL);
+        int on;
+        memcpy(&on, optval, sizeof(on));
+        return on ? 0 : fail(EOPNOTSUPP);
+    }
     if (level != SOL_SOCKET || optname != SO_BROADCAST || !s->udp) return 0; // the others change nothing here
     if (!optval || optlen < sizeof(int) || !shm()) return fail(EINVAL);
     int on;
@@ -432,7 +531,10 @@ int getsockopt(int sockfd, int level, int optname, void* optval, socklen_t* optl
     if (!s) return -1;
     if (!optval || !optlen || *optlen < sizeof(int)) return fail(EINVAL);
     int v = 0;
-    if (level == SOL_SOCKET && optname == SO_ERROR) {
+    if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY) {
+        if (s->local.family != AF_INET6) return fail(EINVAL);
+        v = 1;
+    } else if (level == SOL_SOCKET && optname == SO_ERROR) {
         (void)settled(*s);
         v = s->error;
         s->error = 0;
@@ -462,7 +564,8 @@ void freeifaddrs(struct ifaddrs* ifa) {
 int getifaddrs(struct ifaddrs** ifap) {
     struct Entry {
         struct ifaddrs ifa;
-        sockaddr_in addr, mask, broadcast;
+        union Address { sockaddr_in v4; sockaddr_in6 v6; } addr, mask;
+        sockaddr_in broadcast;
         char name[IFNAMSIZ];
     };
     if (!ifap) return fail(EINVAL);
@@ -498,24 +601,32 @@ int getifaddrs(struct ifaddrs** ifap) {
             flags = strstr(line, " up ") ? IFF_UP : 0;
             if (!strstr(line, " no link")) flags |= IFF_RUNNING;
             flags |= strncmp(line + n, " loopback", 9) ? IFF_BROADCAST : IFF_LOOPBACK;
-        } else if (strncmp(line, "  inet ", 7) == 0) {
-            const char* p = line + 7;
-            uint32_t ip;
-            const bool ok = parse_ip4(p, &ip) && *p == '/';
-            auto* e = ok ? static_cast<Entry*>(calloc(1, sizeof(Entry))) : nullptr;
+        } else if (!strncmp(line, "  inet ", 7) || !strncmp(line, "  inet6 ", 8)) {
+            const bool v6 = line[6] == '6';
+            char* ip = line + (v6 ? 8 : 7);
+            char* slash = strchr(ip, '/');
+            const int bits = slash ? atoi(slash + 1) : -1;
+            if (slash) *slash = 0;
+            auto* e = bits >= 0 && bits <= (v6 ? 128 : 32) ? static_cast<Entry*>(calloc(1, sizeof(Entry))) : nullptr;
             if (e) {
-                const int bits = atoi(p + 1);
-                const uint32_t mask = bits ? ~0u << (32 - bits) : 0;
-                e->addr.sin_family = e->mask.sin_family = e->broadcast.sin_family = AF_INET;
-                e->addr.sin_addr.s_addr = abi::cpu_to_be32(ip);
-                e->mask.sin_addr.s_addr = abi::cpu_to_be32(mask);
-                e->broadcast.sin_addr.s_addr = abi::cpu_to_be32(ip | ~mask);
+                if (v6) {
+                    e->addr.v6.sin6_family = e->mask.v6.sin6_family = AF_INET6;
+                    if (inet_pton(AF_INET6, ip, &e->addr.v6.sin6_addr) != 1) { free(e); line = next; continue; }
+                    for (int i = 0; i < bits; ++i)
+                        e->mask.v6.sin6_addr.s6_addr[i / 8] |= static_cast<uint8_t>(128u >> (i % 8));
+                } else {
+                    e->addr.v4.sin_family = e->mask.v4.sin_family = e->broadcast.sin_family = AF_INET;
+                    if (inet_pton(AF_INET, ip, &e->addr.v4.sin_addr) != 1) { free(e); line = next; continue; }
+                    const uint32_t mask = bits ? htonl(~0u << (32 - bits)) : 0;
+                    e->mask.v4.sin_addr.s_addr = mask;
+                    e->broadcast.sin_addr.s_addr = e->addr.v4.sin_addr.s_addr | ~mask;
+                    if (flags & IFF_BROADCAST) e->ifa.ifa_broadaddr = reinterpret_cast<sockaddr*>(&e->broadcast);
+                }
                 memcpy(e->name, name, sizeof(name));
                 e->ifa.ifa_name = e->name;
                 e->ifa.ifa_flags = flags;
                 e->ifa.ifa_addr = reinterpret_cast<struct sockaddr*>(&e->addr);
                 e->ifa.ifa_netmask = reinterpret_cast<struct sockaddr*>(&e->mask);
-                if (flags & IFF_BROADCAST) e->ifa.ifa_broadaddr = reinterpret_cast<struct sockaddr*>(&e->broadcast);
                 *tail = &e->ifa;
                 tail = &e->ifa.ifa_next;
             }

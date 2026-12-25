@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net.h"
+#include "common/ipv6.h"
 #include "common/memops.h"
 
 namespace net {
@@ -87,22 +88,7 @@ Text& Text::ip(const Ip& a) {
         }
         return *this;
     }
-    size_t at = 8, run = 1;
-    for (size_t i = 0; i < 8; ++i) {
-        size_t n = 0;
-        while (i + n < 8 && !rd_be16(a.b + 2 * (i + n))) ++n;
-        if (n > run) at = i, run = n;
-    }
-    for (size_t i = 0; i < 8; ++i) {
-        if (i == at) {
-            str("::");
-            i += run - 1;
-            continue;
-        }
-        if (i && i != at + run) str(":");
-        const uint32_t g = rd_be16(a.b + 2 * i);
-        hex(g, g > 0xFFFu ? 4 : g > 0xFFu ? 3 : g > 0xFu ? 2 : 1);
-    }
+    usr::format_ip6(a.b, [&](char c) { (void)v.push(c); });
     return *this;
 }
 
@@ -178,40 +164,13 @@ bool parse_ip4(const char* s, size_t n, Ip* out) {
 
 bool parse_ip(const char* s, size_t n, Ip* out) {
     if (parse_ip4(s, n, out)) return true;
-    uint16_t g[8]{};
-    size_t count = 0, gap = 8, i = 0;
-    if (n >= 2 && s[0] == ':' && s[1] == ':') gap = 0, i = 2;
-    while (i < n) {
-        if (count == 8) return false;
-        size_t e = i;
-        uint32_t v = 0;
-        for (; e < n && s[e] != ':' && s[e] != '.'; ++e) {
-            const char c = s[e];
-            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-            if (d < 0 || e - i == 4) return false;
-            v = (v << 4) | static_cast<uint32_t>(d);
-        }
-        if (e < n && s[e] == '.') { // the last 32 bits as an IPv4 address
-            Ip tail;
-            if (count > 6 || !parse_ip4(s + i, n - i, &tail)) return false;
-            g[count++] = rd_be16(tail.b + 12);
-            g[count++] = rd_be16(tail.b + 14);
-            break;
-        }
-        if (e == i) return false;
-        g[count++] = static_cast<uint16_t>(v);
-        if (e == n) break;
-        i = e + 1;
-        if (i == n) return false;
-        if (s[i] == ':') {
-            if (gap != 8) return false;
-            gap = count;
-            ++i;
-        }
-    }
-    if (gap == 8 ? count != 8 : count >= 8) return false;
     Ip a;
-    for (size_t k = 0; k < count; ++k) wr_be16(a.b + 2 * (k < gap ? k : 8 - count + k), g[k]);
+    if (!usr::parse_ip6(s, n, a.b, [](const char* p, size_t len, uint8_t* tail) {
+        Ip ip;
+        if (!parse_ip4(p, len, &ip)) return false;
+        for (size_t i = 0; i < 4; ++i) tail[i] = ip.b[12 + i];
+        return true;
+    })) return false;
     *out = a;
     return true;
 }

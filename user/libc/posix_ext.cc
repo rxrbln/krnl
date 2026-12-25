@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "common/ipv6.h"
 #include "common/ring_client.h"
 #include "abi/syscall.h"
 #include "abi/vdso.h"
@@ -594,8 +595,10 @@ int inet_aton(const char* cp, struct in_addr* inp) {
     for (int i = 0; i < 4; ++i) {
         if (!isdigit(static_cast<unsigned char>(*p))) return 0;
         uint32_t v = 0;
-        while (isdigit(static_cast<unsigned char>(*p))) { v = v * 10u + static_cast<uint32_t>(*p++ - '0'); }
-        if (v > 255u) return 0;
+        while (isdigit(static_cast<unsigned char>(*p))) {
+            v = v * 10u + static_cast<uint32_t>(*p++ - '0');
+            if (v > 255u) return 0;
+        }
         parts[i] = v;
         if (i < 3) { if (*p++ != '.') return 0; }
     }
@@ -615,15 +618,43 @@ char* inet_ntoa(struct in_addr in) {
     return const_cast<char*>(inet_ntop(AF_INET, &in, buf, sizeof(buf)));
 }
 
+const in6_addr in6addr_any = IN6ADDR_ANY_INIT;
+const in6_addr in6addr_loopback = IN6ADDR_LOOPBACK_INIT;
+
 int inet_pton(int af, const char* src, void* dst) {
-    if (af != AF_INET || !src || !dst) return 0;
-    return inet_aton(src, static_cast<struct in_addr*>(dst));
+    if (!src || !dst) return 0;
+    if (af == AF_INET) {
+        in_addr ip;
+        if (!inet_aton(src, &ip)) return 0;
+        memcpy(dst, &ip, sizeof(ip));
+        return 1;
+    }
+    if (af != AF_INET6) { errno = EAFNOSUPPORT; return -1; }
+    return usr::parse_ip6(src, strlen(src), static_cast<uint8_t*>(dst),
+        [](const char* p, size_t n, uint8_t* tail) {
+            in_addr addr;
+            if (n >= INET_ADDRSTRLEN || !inet_aton(p, &addr)) return false;
+            memcpy(tail, &addr, 4);
+            return true;
+        });
 }
 
 const char* inet_ntop(int af, const void* src, char* dst, socklen_t size) {
-    if (af != AF_INET || !src || !dst || size < 16) return nullptr;
-    const uint32_t h = ntohl(static_cast<const struct in_addr*>(src)->s_addr);
-    snprintf(dst, size, "%u.%u.%u.%u", h >> 24, (h >> 16) & 0xFFu, (h >> 8) & 0xFFu, h & 0xFFu);
+    if (!src || !dst) return nullptr;
+    char text[INET6_ADDRSTRLEN];
+    if (af == AF_INET) {
+        uint32_t ip;
+        memcpy(&ip, src, sizeof(ip));
+        const uint32_t h = ntohl(ip);
+        snprintf(text, sizeof(text), "%u.%u.%u.%u", h >> 24, (h >> 16) & 255u, (h >> 8) & 255u, h & 255u);
+    } else if (af == AF_INET6) {
+        char* p = text;
+        usr::format_ip6(static_cast<const uint8_t*>(src), [&](char c) { *p++ = c; });
+        *p = 0;
+    } else { errno = EAFNOSUPPORT; return nullptr; }
+    const size_t n = strlen(text) + 1;
+    if (n > size) { errno = ENOSPC; return nullptr; }
+    memcpy(dst, text, n);
     return dst;
 }
 

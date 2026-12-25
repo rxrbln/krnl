@@ -16,7 +16,7 @@ constexpr uint32_t kReadMs = 1000, kConfigMs = 8000, kUnopenedMs = 60000;
 constexpr size_t kMaxIds = 1u << 16;
 
 enum Class : uint32_t { kTcp = 1, kUdp = 2, kSession = 3 };
-enum Leaf : uint32_t { kClone = 1, kCtl, kData, kListen, kRemote, kLocal, kRecords };
+enum Leaf : uint32_t { kClone = 1, kCtl, kData, kListen, kRemote, kLocal, kRecords, kRecords6 };
 
 constexpr uint32_t make_fid(Class c, uint32_t id, uint32_t leaf) { return (c << 24) | (id << 8) | leaf; }
 
@@ -201,7 +201,9 @@ int32_t tcp_command(Request& r, TcpDir* d) {
     if (w.next_is("connect")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc) || !port) return abi::kErrInval;
         if (!d->c && !(d->c = tcp_create())) return abi::kErrNoMem;
-        const int32_t e = tcp_connect(d->c, ip, port, lport, ifc);
+        Ip local;
+        if (w.next_is("local") && (!w.next(&p, &pn) || !parse_ip(p, pn, &local))) return abi::kErrInval;
+        const int32_t e = tcp_connect(d->c, ip, port, lport, ifc, local);
         d->waiting = e == abi::kErrNoEnt && iface_configuring() && waits(r, kConfigMs);
         if (d->waiting) return kPend;
         if (e < 0) return e;
@@ -211,7 +213,7 @@ int32_t tcp_command(Request& r, TcpDir* d) {
     if (w.next_is("announce")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc)) return abi::kErrInval;
         if (!d->c && !(d->c = tcp_create())) return abi::kErrNoMem;
-        const int32_t e = tcp_listen(d->c, ip, port);
+        const int32_t e = tcp_listen(d->c, ip, port, w.next_is("single-family"));
         return e < 0 ? e : done;
     }
     if (w.next_is("nonblock")) {
@@ -369,7 +371,8 @@ int32_t udp_command(const abi::IpcMsg& m, Udp* u) {
     return done;
 }
 
-// Records of /net/udp/datagram: 1 byte = allow broadcasts, 6 bytes = bind, else address, port, length and payload.
+// datagram / datagram6 use 4 / 16 address bytes, then a big-endian port.
+// Data records append a big-endian length and one payload.
 int32_t write_record(const abi::IpcMsg& m, Udp* u) {
     size_t n = 0;
     auto* d = reinterpret_cast<const uint8_t*>(source(m, &n));
@@ -378,45 +381,46 @@ int32_t write_record(const abi::IpcMsg& m, Udp* u) {
         u->broadcast = d[0] != 0;
         return 1;
     }
-    if (n < 6) return abi::kErrInval;
-    const Ip ip = ip_from(d, true);
-    const uint16_t port = rd_be16(d + 4);
-    if (n == 6) {
+    const bool v4 = u->local.v4();
+    const size_t bytes = u->local.wire_len();
+    if (n < bytes + 2) return abi::kErrInval;
+    const Ip ip = ip_from(d, v4);
+    if (ip.v4() != v4) return abi::kErrInval;
+    const uint16_t port = rd_be16(d + bytes);
+    if (n == bytes + 2) {
         const int32_t e = udp_bind(u, ip, port);
-        return e < 0 ? e : 6;
+        return e < 0 ? e : static_cast<int32_t>(n);
     }
-    if (n < 8 || n - 8 != rd_be16(d + 6)) return abi::kErrInval;
-    const int32_t e = udp_send(u, ip, port, d + 8, n - 8);
+    const size_t header = bytes + 4;
+    if (n < header || n - header != rd_be16(d + bytes + 2)) return abi::kErrInval;
+    const int32_t e = udp_send(u, ip, port, d + header, n - header);
     return e < 0 ? e : static_cast<int32_t>(n);
-}
-
-const Dgram* next_record(Udp* u) {
-    while (u->head && !u->head->src.v4()) udp_pop(u); // the format holds IPv4 only
-    return u->head;
 }
 
 int32_t read_record(const abi::IpcMsg& m, Udp* u) {
     uint8_t* out = payload(m);
     if (!out) return abi::kErrInval;
-    if (m.len == 6) {
-        wr_be32(out, u->local.any() ? 0 : u->local.host4());
-        wr_be16(out + 4, u->lport);
-        return 6;
+    const uint32_t bytes = static_cast<uint32_t>(u->local.wire_len());
+    if (m.len == bytes + 2) {
+        copy_bytes(out, u->local.wire(), bytes);
+        wr_be16(out + bytes, u->lport);
+        return static_cast<int32_t>(m.len);
     }
-    const Dgram* g = next_record(u);
+    const Dgram* g = u->head;
     if (!g) return usr::msg_nonblock(m) ? int32_t{abi::kErrWouldBlock} : 0;
-    if (m.len == 1) { // only asks
+    if (m.len == 1) {
         out[0] = 1;
         return 1;
     }
-    if (m.len < 8) return abi::kErrInval;
-    const uint32_t n = g->len < m.len - 8 ? g->len : m.len - 8;
-    wr_be32(out, g->src.host4());
-    wr_be16(out + 4, g->port);
-    wr_be16(out + 6, static_cast<uint16_t>(n));
-    copy_bytes(out + 8, g->data, n);
+    const uint32_t header = bytes + 4;
+    if (m.len < header) return abi::kErrInval;
+    const uint32_t n = g->len < m.len - header ? g->len : m.len - header;
+    copy_bytes(out, g->src.wire(), bytes);
+    wr_be16(out + bytes, g->port);
+    wr_be16(out + bytes + 2, static_cast<uint16_t>(n));
+    copy_bytes(out + header, g->data, n);
     udp_pop(u);
-    return static_cast<int32_t>(8 + n);
+    return static_cast<int32_t>(header + n);
 }
 
 int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
@@ -429,7 +433,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
         return abi::kErrOk;
     }
     if (m.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-        if (leaf == kRecords) return write_record(m, u);
+        if (leaf == kRecords || leaf == kRecords6) return write_record(m, u);
         if (leaf == kCtl) return udp_command(m, u);
         if (leaf != kData) return abi::kErrPerm;
         size_t n = 0;
@@ -440,6 +444,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
     Text t;
     switch (leaf) {
     case kRecords:
+    case kRecords6:
         return read_record(m, u);
     case kData: {
         if (!m.len) return u->head || u->refused ? 1 : 0;
@@ -634,7 +639,7 @@ void listing(const Session* s, Text& t) {
     } else {
         const bool tcp = s->file == File::kTcpDir;
         entry("clone");
-        if (!tcp) entry("datagram");
+        if (!tcp) { entry("datagram"); entry("datagram6"); }
         const size_t n = tcp ? g_tcp.size() : g_udp.size();
         for (size_t k = 0; k < n; ++k)
             if (tcp ? g_tcp[k] != nullptr : g_udp[k] != nullptr) t.bytes("\0", 1).num(k).str("/");
@@ -1119,6 +1124,7 @@ bool lookup(const char* p, size_t n, Name* out) {
         out->text = false;
         out->cls = tcp ? kTcp : kUdp;
         out->leaf = word_is(rest, rn, "clone") ? kClone : !tcp && word_is(rest, rn, "datagram") ? kRecords : 0;
+        if (!tcp && word_is(rest, rn, "datagram6")) out->leaf = kRecords6;
         if (out->leaf) return true;
         size_t k = 0;
         while (k < rn && rest[k] != '/') ++k;
@@ -1148,6 +1154,8 @@ int32_t open_clone(Class cls, uint32_t leaf) {
         id = new_tcp(tcp_create());
         if (id >= 0) g_tcp[static_cast<uint32_t>(id)]->open = 1u << leaf, g_tcp[static_cast<uint32_t>(id)]->in_use = true;
     } else if (Udp* u = udp_create()) {
+        u->records = leaf == kRecords || leaf == kRecords6;
+        if (leaf == kRecords) u->local = ip4(0);
         id = take_slot(g_udp, u);
         if (id < 0) udp_free(u);
         else u->open = 1u << leaf;
@@ -1181,7 +1189,7 @@ int32_t open_file(const abi::IpcMsg& m) {
         if (f.ifc) __builtin_memcpy(s->name, f.ifc->name, sizeof(s->name));
         return static_cast<int32_t>(make_fid(kSession, static_cast<uint32_t>(id), 1));
     }
-    if (f.leaf == kClone || f.leaf == kRecords) return open_clone(f.cls, f.leaf);
+    if (f.leaf == kClone || f.leaf == kRecords || f.leaf == kRecords6) return open_clone(f.cls, f.leaf);
     if (f.cls == kTcp) {
         g_tcp[f.id]->open |= 1u << f.leaf;
         g_tcp[f.id]->in_use |= f.leaf == kData;
@@ -1219,7 +1227,7 @@ uint32_t events_of(uint32_t /*endpoint*/, uint32_t fid) {
     case kUdp: {
         Udp* u = slot(g_udp, id);
         if (!u) return abi::kPollHup;
-        if (leaf == kRecords ? !next_record(u) : leaf == kData && !u->head && !u->refused) events = abi::kPollOut;
+        if (u->records ? !u->head : leaf == kData && !u->head && !u->refused) events = abi::kPollOut;
         return events;
     }
     case kSession: {
