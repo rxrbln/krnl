@@ -1632,8 +1632,11 @@ Region* Interpreter::region(Cached& c, bool backedge) {
 bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     const uint64_t rip = _g.rip;
     const int32_t start = _jit.budget();
+    const auto* const vga_d = static_cast<const Vga::Direct*>(_state.vga_direct);
+    if (vga_d && vga_d->dirty) vga_d->dirty = 0, _machine.vga().note_dirty();
     _pf_fault = false;
     r.code(&_state);
+    if (vga_d && vga_d->dirty) _device = true;
     const Region* const last_region = _state.region;
     _state.region = nullptr;
     if (_state.retry && !_pf_fault) {

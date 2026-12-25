@@ -112,9 +112,21 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
         return 0;
     }
     if constexpr (sizeof(uintptr_t) < 8) {
-        if (_dispatch_ctxs.empty() || _dispatch_ctxs[0].base != base || _dispatch_ctxs[0].limit != limit || !(_dispatch_ctxs[0].shape == shape)) {
+        // Pack up to 62 active contexts into top 6 bits of the 32-bit tag when all RIPs stay below 64 MiB
+        // (covers 16-bit real mode segments and 32-bit DOS/DPMI guests without clearing dispatch on CS switches).
+        const bool packable = !(_i._g.cr0 & hw::kCr0Pg) && (shape.mode == 2 || (shape.mode == 4 && _i._machine.vm().ram_size() <= (64ull << 20) && base == 0));
+        if (packable && (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu)) {
+            for (const DispatchCtx& c : _dispatch_ctxs)
+                if (c.base == base && c.limit == limit && c.shape == shape) return static_cast<uintptr_t>(c.id) << 26;
+            if (_dispatch_ctxs.size() < 62u) {
+                const uint32_t id = static_cast<uint32_t>(_dispatch_ctxs.size());
+                _dispatch_ctxs.push_back({base, limit, id, shape});
+                return static_cast<uintptr_t>(id) << 26;
+            }
+        }
+        if (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu || _dispatch_ctxs[0].base != base || _dispatch_ctxs[0].limit != limit || !(_dispatch_ctxs[0].shape == shape)) {
             clear_dispatch();
-            _dispatch_ctxs.push_back({base, limit, 0, shape});
+            _dispatch_ctxs.push_back({base, limit, 0xFFFFFFFFu, shape});
         }
         return 0;
     } else {
@@ -215,15 +227,14 @@ Region* Jit::translate(uint64_t va) {
             return nullptr;
         }
         keep_code(r);
-        const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
-        const bool ok = compile(r, level, level == 2u ? &_hot_arena : &_cold_arena, this);
+        const bool ok = compile(r, 0u, &_cold_arena, this);
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
             r.wait = 16;
             return nullptr;
         }
-        r.tier = level == 2u ? 2 : 1, r.entries = 0, r.executed = 0;
+        r.tier = 1, r.entries = 0, r.executed = 0;
         ++_translate_gen;
         _cache[cache_index(k)] = {k, cr3, &r, _code_gen};
         return &r;
@@ -231,13 +242,12 @@ Region* Jit::translate(uint64_t va) {
     if (_regions.size() >= kMaxRegions) clear();
     auto r = std::make_unique<Region>();
     r->rip = _i._g.rip, r->base = k.base, r->gpa_page = k.gpa_page, r->shape = k.shape;
-    const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
-    if (!explore(*r, level == 2u ? kRegionInsns : kTier1Insns)) return nullptr;
+    if (!explore(*r, kTier1Insns)) return nullptr;
     keep_code(*r);
-    const bool ok = compile(*r, level, level == 2u ? &_hot_arena : &_cold_arena, this);
+    const bool ok = compile(*r, 0u, &_cold_arena, this);
     ++(ok ? _counts.translated : _counts.failed);
     if (!ok) return nullptr;
-    r->tier = level == 2u ? 2 : 1, r->entries = 0, r->executed = 0;
+    r->tier = 1, r->entries = 0, r->executed = 0;
     ++_translate_gen;
     Region* const ptr = r.get();
     _regions.push_back(std::move(r));

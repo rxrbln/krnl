@@ -16,21 +16,38 @@ Vga::Beam Vga::beam() const {
     const uint8_t over = _crtc[kVgaCrtcOverflow];
     const uint32_t columns = _crtc[kVgaCrtcTotal] + 5u > 100u ? 100u : _crtc[kVgaCrtcTotal] + 5u; // wider ones have a faster clock
     Beam b{.line_ns = columns * dots * 1'000'000u / khz, .shown_ns = 0, .frame_ns = 0, .total = (_crtc[kVgaCrtcLineTotal] | (over & 1u) << 8 | (over & 0x20u) << 4) + 2u, .shown = lines(),
-           .retrace = _crtc[kVgaCrtcRetrace] | (over & 4u) << 6 | (over & 0x80u) << 2, .retrace_end = 0};
+           .retrace = _crtc[kVgaCrtcRetrace] | (over & 4u) << 6 | (over & 0x80u) << 2, .retrace_end = 0,
+           .line_ns32 = 0, .shown_ns32 = 0, .shown_end_ns = 0, .retrace_start_ns = 0, .retrace_end_ns = 0};
     b.shown_ns = b.line_ns * 4u / 5u;
     b.frame_ns = b.line_ns * b.total;
     b.retrace_end = b.retrace + ((_crtc[kVgaCrtcRetraceEnd] - b.retrace) & 15u);
+    b.line_ns32 = static_cast<uint32_t>(b.line_ns);
+    b.shown_ns32 = static_cast<uint32_t>(b.shown_ns);
+    b.shown_end_ns = static_cast<uint32_t>(b.line_ns * b.shown);
+    b.retrace_start_ns = static_cast<uint32_t>(b.line_ns * b.retrace);
+    b.retrace_end_ns = static_cast<uint32_t>(b.line_ns * b.retrace_end);
     return b;
 }
 
-void Vga::update_beam() { _beam = beam(); }
+void Vga::update_beam() { _beam = beam(), _frame_base = 0; }
 
 uint8_t Vga::status(uint64_t now) const {
     const Beam& b = _beam;
     if (!b.frame_ns) return 0;
-    const uint64_t t = now % b.frame_ns, line = t / b.line_ns;
-    if (line >= b.retrace && line < b.retrace_end) return kVgaStatusBlank | kVgaStatusRetrace;
-    return line >= b.shown || t % b.line_ns >= b.shown_ns ? kVgaStatusBlank : 0;
+    uint64_t d = now - _frame_base;
+    if (d >= b.frame_ns) {
+        if (d < b.frame_ns * 2u) {
+            _frame_base += b.frame_ns;
+            d -= b.frame_ns;
+        } else {
+            d = now % b.frame_ns;
+            _frame_base = now - d;
+        }
+    }
+    const uint32_t t = static_cast<uint32_t>(d);
+    if (t >= b.retrace_start_ns && t < b.retrace_end_ns) return kVgaStatusBlank | kVgaStatusRetrace;
+    if (t >= b.shown_end_ns) return kVgaStatusBlank;
+    return t % b.line_ns32 >= b.shown_ns32 ? kVgaStatusBlank : 0;
 }
 
 uint64_t Vga::retrace(uint64_t now) const {
@@ -96,7 +113,9 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
             return;
         }
         reg(_crtc, kVgaCrtcRegs, _crtc_index);
-        if (!in) update_beam();
+        if (!in && (_crtc_index == kVgaCrtcTotal || _crtc_index == kVgaCrtcLineTotal || _crtc_index == kVgaCrtcOverflow ||
+                    _crtc_index == kVgaCrtcRetrace || _crtc_index == kVgaCrtcRetraceEnd || _crtc_index == kVgaCrtcLines))
+            update_beam();
         return;
     case kVgaStatus:
         if (in) v = status(now), _attr_data = false;

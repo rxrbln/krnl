@@ -147,7 +147,7 @@ Block* Lowering::shared_chain() {
         const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(JitState::kDispatchShift))), _b.c(JitState::kDispatchSize - 1u));
         const Value entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
         const Value tag = _b.load(sizeof(uintptr_t), entry);
-        const Value want = _mode64 ? rip : (_b.wide ? _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : rip);
+        const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
         _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
         _b.bb = hit;
         const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
@@ -228,7 +228,7 @@ void Lowering::leave(Value rip, uint32_t chain_cost) {
             entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
         }
         const Value tag = _b.load(sizeof(uintptr_t), entry);
-        const Value want = _mode64 ? rip : (_b.wide ? _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : rip);
+        const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
         _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
         _b.bb = hit;
         const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
@@ -375,7 +375,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, to, _b.op(::Op::ShrL, to, _b.c(JitState::kDispatchShift))), _b.c(JitState::kDispatchSize - 1u));
             const Value entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
             const Value tag = _b.load(sizeof(uintptr_t), entry);
-            const Value want = _mode64 ? to : (_b.wide ? _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : to);
+            const Value want = _mode64 ? to : _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
             _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
             _b.bb = hit;
             const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));

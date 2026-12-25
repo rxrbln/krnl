@@ -39,7 +39,7 @@ public:
     }
 
 private:
-    bool open(uint32_t width, uint32_t height);
+    bool open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h);
     void fit(Picture& p) const;
     void connect(); // to the desktop, if there is one
     bool fail();
@@ -50,9 +50,9 @@ private:
     usr::Drm2d _drm;
     usr::SharedPage _page; // for events
     const char* _title;
-    bool _failed = false, _fresh = false;
+    bool _failed = false, _fresh = false, _gpu_scale = false;
     int32_t _session = -1;
-    uint32_t _window = 0, _surface = 0, _width = 0, _height = 0;
+    uint32_t _window = 0, _surface = 0, _width = 0, _height = 0, _surf_w = 0, _surf_h = 0;
     std::vector<uint32_t> _shown{}, _scaled{};
 };
 

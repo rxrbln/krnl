@@ -84,12 +84,40 @@ void Vga::render_256(Vm& vm, Picture& p) const {
     uint32_t colors[256], *to = p.pixels.data();
     for (uint32_t i = 0; i < 256; ++i) colors[i] = color(static_cast<uint8_t>(i));
     const uint8_t* const linear = view() == View::kChained ? vm.at(kWindow, kPlane) : nullptr;
-    const uint32_t s = shift();
+    const uint32_t s = shift(), cmask = static_cast<uint32_t>(_cells.size()) - 1u;
+    const uint32_t* const cell_data = _cells.data();
     for (uint32_t y = 0; y < p.height; ++y) {
         const Row r = row(y, p.sy, 1);
-        for (uint32_t x = r.pan / 2u, end = x + p.width; x < end; ++x) {
+        const uint32_t x0 = r.pan / 2u;
+        if (!x0 && !linear && s == 0 && (p.width & 3u) == 0) {
+            // Mode X fast path: 1 cell load -> 4 sequential pixels (zero div/mod/branch per pixel).
+            const uint32_t n4 = p.width >> 2;
+            uint32_t idx = r.address & cmask;
+            for (uint32_t i = 0; i < n4; ++i, idx = (idx + 1u) & cmask, to += 4u) {
+                const uint32_t c = cell_data[idx];
+                to[0] = colors[c & 0xFFu];
+                to[1] = colors[(c >> 8) & 0xFFu];
+                to[2] = colors[(c >> 16) & 0xFFu];
+                to[3] = colors[c >> 24];
+            }
+            continue;
+        }
+        if (!x0 && linear && s == 2 && ((r.address << 2) & 0xFFFFu) + p.width <= kPlane) {
+            // Mode 13h fast path: sequential linear framebuffer lookup.
+            const uint8_t* const src = linear + ((r.address << 2) & 0xFFFFu);
+            uint32_t x = 0;
+            for (; x + 4u <= p.width; x += 4u, to += 4u) {
+                to[0] = colors[src[x]];
+                to[1] = colors[src[x + 1u]];
+                to[2] = colors[src[x + 2u]];
+                to[3] = colors[src[x + 3u]];
+            }
+            for (; x < p.width; ++x) *to++ = colors[src[x]];
+            continue;
+        }
+        for (uint32_t x = x0, end = x + p.width; x < end; ++x) {
             const uint32_t at = cells((r.address + x / 4u) << s);
-            *to++ = colors[linear ? linear[(at & 0xFFFCu) + x % 4u] : _cells[at] >> x % 4u * 8u & 0xFFu];
+            *to++ = colors[linear ? linear[(at & 0xFFFCu) + x % 4u] : cell_data[at] >> x % 4u * 8u & 0xFFu];
         }
     }
 }
@@ -97,8 +125,32 @@ void Vga::render_256(Vm& vm, Picture& p) const {
 namespace {
 
 uint64_t mix_bytes(uint64_t h, const void* data, size_t len) {
-    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
     const uint8_t* p = static_cast<const uint8_t*>(data);
+    if constexpr (sizeof(uintptr_t) < 8) {
+        // Native 32-bit mixing avoids software 64-bit multiplies on 32-bit CPUs (e.g. Atom Z530).
+        uint32_t lo = static_cast<uint32_t>(h), hi = static_cast<uint32_t>(h >> 32);
+        while (len >= 8) {
+            uint32_t w0, w1;
+            __builtin_memcpy(&w0, p, 4);
+            __builtin_memcpy(&w1, p + 4, 4);
+            lo = (lo ^ w0) * 0x9E3779B1u;
+            hi = (hi ^ w1) * 0x85EBCA77u;
+            p += 8, len -= 8;
+        }
+        if (len >= 4) {
+            uint32_t w0;
+            __builtin_memcpy(&w0, p, 4);
+            lo = (lo ^ w0) * 0x9E3779B1u;
+            p += 4, len -= 4;
+        }
+        if (len) {
+            uint32_t w = 0;
+            __builtin_memcpy(&w, p, len);
+            hi = (hi ^ w) * 0x85EBCA77u;
+        }
+        return static_cast<uint64_t>(hi ^ (hi >> 16)) << 32 | (lo ^ (lo >> 16));
+    }
+    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
     while (len >= 8) {
         uint64_t w;
         __builtin_memcpy(&w, p, 8);
@@ -165,7 +217,14 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
     const bool planar = !_vbe.mode() && graphics() && view() == View::kPlanes && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga));
     const uint64_t reg_h = reg_fingerprint();
-    if (planar && !force && !p.pixels.empty() && gen == _last_gen && reg_h == _last_reg_hash) return false;
+    if (planar) {
+        if (!force && !p.pixels.empty() && gen == _last_gen && reg_h == _last_reg_hash) return false;
+        // Planar memory only changes via tracked VGA writes: skip hashing all 256 KiB of _cells.
+        _last_gen = gen, _last_reg_hash = reg_h;
+        render(vm, now, p);
+        _last_width = p.width, _last_height = p.height;
+        return true;
+    }
     const uint64_t h = fingerprint(vm, now, reg_h);
     const bool same = !force && !p.pixels.empty() && reg_h == _last_reg_hash && h == _last_hash;
     _last_gen = gen, _last_reg_hash = reg_h, _last_hash = h;

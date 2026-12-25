@@ -181,7 +181,13 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         }
         uint32_t v = ex.io_data;
         _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
-        if (!ex.io_is_in) return true;
+        if (!ex.io_is_in) {
+            // Coalesce VGA DAC palette bursts (0x3C9) and Mode X plane switches (0x3C4/0x3C5) on HW VMs to avoid
+            // bouncing back out of the kernel on every byte or right before the following 0xA0000 Mode X store.
+            if (!_vm.software() && firmware && (ex.io_port == hw::kVgaDacData || ((ex.io_port == hw::kVgaSeqIndex || ex.io_port == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes)))
+                r.exit.irq_ready = 0, _interpreter.run(until);
+            return true;
+        }
         const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
         r.rax = (r.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
         r.flags |= abi::x86::kVmRunGprs;

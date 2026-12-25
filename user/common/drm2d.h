@@ -24,6 +24,8 @@ class Drm2d {
 public:
     static constexpr uint32_t kMaxWords = (abi::kDrmShmMaxBytes - sizeof(abi::DrmReq)) / 4;
 
+    static constexpr uint32_t kMaxCmdBytes = (0xFFFFu - 9u) * 4u; // 16-bit gpu_cmd_hdr word count limit
+
     uint32_t width = 0, height = 0, pitch = 0, caps = 0;
     abi::Fmt2d fmt = abi::Fmt2d::kXrgb8888; // of the screen
     char driver[17]{};
@@ -33,11 +35,19 @@ public:
     Drm2d& operator=(const Drm2d&) = delete;
     ~Drm2d() { close(); }
 
-    bool open() {
+    bool open(uint32_t shm_bytes = abi::kDrmShmMaxBytes) {
         if (fd_ >= 0) return true;
-        shm_ = ring_call(ring_, make_sqe(abi::OpCode::kShmCreate, 0, 0, abi::kDrmShmMaxBytes, 0, 1));
-        buf_ = shm_ > 0 ? reinterpret_cast<uint8_t*>(shm_map(ring_, static_cast<uint32_t>(shm_), abi::kDrmShmMaxBytes)) : nullptr;
+        if (shm_bytes < abi::kDrmShmMaxBytes) shm_bytes = abi::kDrmShmMaxBytes;
+        if (shm_bytes > abi::kDrmShmBulkBytes) shm_bytes = abi::kDrmShmBulkBytes;
+        shm_ = ring_call(ring_, make_sqe(abi::OpCode::kShmCreate, 0, 0, shm_bytes, 0, 1));
+        if (shm_ <= 0 && shm_bytes > abi::kDrmShmMaxBytes) {
+            shm_bytes = abi::kDrmShmMaxBytes;
+            shm_ = ring_call(ring_, make_sqe(abi::OpCode::kShmCreate, 0, 0, shm_bytes, 0, 1));
+        }
+        buf_ = shm_ > 0 ? reinterpret_cast<uint8_t*>(shm_map(ring_, static_cast<uint32_t>(shm_), shm_bytes)) : nullptr;
         if (!buf_) return false;
+        shm_bytes_ = shm_bytes;
+        max_words_ = (shm_bytes_ - static_cast<uint32_t>(sizeof(abi::DrmReq))) / 4u;
         const GpuPaths paths(gpu_card(ring_));
         do fd_ = p9_open(ring_, paths.drm, abi::kOpenRead | abi::kOpenWrite);
         while (fd_ == abi::kErrAgain);
@@ -118,42 +128,62 @@ public:
 
     void begin(abi::GpuCmdOp op) { op_ = op, start_ = pos_, put(0); }
     void put(uint32_t v) {
-        if (pos_ < kMaxWords) abi::wr_le32(cs() + pos_ * 4, v);
+        if (pos_ < max_words_) abi::wr_le32(cs() + pos_ * 4, v);
         ++pos_;
     }
     template <class... T> void put(uint32_t v, T... more) { put(v), put(static_cast<uint32_t>(more)...); }
     void end() {
-        if (pos_ <= kMaxWords) abi::wr_le32(cs() + start_ * 4, abi::gpu_cmd_hdr(op_, static_cast<uint16_t>(pos_ - start_)));
+        if (pos_ <= max_words_) abi::wr_le32(cs() + start_ * 4, abi::gpu_cmd_hdr(op_, static_cast<uint16_t>(pos_ - start_)));
     }
-    uint32_t room() const { return pos_ < kMaxWords ? kMaxWords - pos_ : 0; }
+    uint32_t room() const { return pos_ < max_words_ ? max_words_ - pos_ : 0; }
 
     // Runs the commands built so far; 0 or a negative error.
     int32_t submit() {
         const uint32_t n = pos_;
         pos_ = 0;
         if (!n || fd_ < 0) return n ? abi::kErrInval : 0;
-        if (n > kMaxWords) return abi::kErrNoMem;
+        if (n > max_words_) return abi::kErrNoMem;
         abi::DrmReq q{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), q.cs_bytes = n * 4;
         abi::DrmResp r{};
         return call(q, r);
     }
 
+    // Reserves a kTexWrite command directly in the SHM command stream (flushing prior commands if needed).
+    // Caller writes `h` packed rows into the returned pointer; `h` is clamped to fit kMaxCmdBytes/SHM and aligned to h_align.
+    uint8_t* begin_tex_write(uint32_t handle, abi::Fmt2d f, uint32_t x, uint32_t y, uint32_t w, uint32_t& h, uint32_t h_align = 1) {
+        const uint32_t row = fmt2d_row(f, w);
+        const uint32_t cap_bytes = max_words_ > 32u ? (max_words_ - 32u) * 4u : 0u;
+        const uint32_t cmd_limit = cap_bytes < kMaxCmdBytes ? cap_bytes : kMaxCmdBytes;
+        uint32_t max_h = row ? cmd_limit / row : 0u;
+        if (h_align > 1u) max_h -= max_h % h_align;
+        if (!max_h) return nullptr;
+        if (h > max_h) h = max_h;
+        const uint32_t bytes = row * h, words = 8u + (bytes + 3u) / 4u;
+        if (room() < words + 24u && submit() != 0) return nullptr;
+        begin(abi::GpuCmdOp::kTexWrite);
+        put(handle, 0u, 0u, x, y, w, h);
+        uint8_t* const dst = cs() + pos_ * 4u;
+        pos_ += (bytes + 3u) / 4u;
+        end();
+        return dst;
+    }
+
     // Uploads and reads pixels in the surface's own format; pitch in bytes of the client rows. kA1: x and w multiples of 8.
     bool write(uint32_t handle, abi::Fmt2d f, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* rows, uint32_t pitch) {
-        const uint32_t row = fmt2d_row(f, w), band = row ? (kMaxWords - 8) * 4 / row : 0;
-        if (!band || submit() != 0) return false;
-        for (uint32_t at = 0; at < h; at += band) {
-            const uint32_t n = h - at < band ? h - at : band, bytes = row * n;
-            begin(abi::GpuCmdOp::kTexWrite);
-            put(handle, 0u, 0u, x, y + at, w, n);
-            for (uint32_t i = 0; i < n; ++i)
-                __builtin_memcpy(cs() + 32 + i * row, static_cast<const uint8_t*>(rows) + (at + i) * pitch, row);
-            pos_ += (bytes + 3) / 4;
-            end();
-            if (submit() != 0) return false;
+        const uint32_t row = fmt2d_row(f, w);
+        if (!row) return false;
+        for (uint32_t at = 0; at < h;) {
+            uint32_t n = h - at;
+            uint8_t* const dst = begin_tex_write(handle, f, x, y + at, w, n);
+            if (!dst) return false;
+            if (pitch == row) __builtin_memcpy(dst, static_cast<const uint8_t*>(rows) + at * pitch, row * n);
+            else
+                for (uint32_t i = 0; i < n; ++i)
+                    __builtin_memcpy(dst + i * row, static_cast<const uint8_t*>(rows) + (at + i) * pitch, row);
+            at += n;
         }
-        return true;
+        return submit() == 0;
     }
     bool read(uint32_t handle, abi::Fmt2d f, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* rows, uint32_t pitch) {
         constexpr uint32_t kAt = 128;
@@ -199,6 +229,7 @@ private:
     abi::IoRing& ring_;
     int32_t fd_ = -1, shm_ = -1;
     uint8_t* buf_ = nullptr;
+    uint32_t shm_bytes_ = 0, max_words_ = kMaxWords;
     abi::GpuCmdOp op_{};
     uint32_t pos_ = 0, start_ = 0;
 };

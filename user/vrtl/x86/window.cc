@@ -36,12 +36,16 @@ void Window::connect() {
     while (_session == abi::kErrAgain);
 }
 
-bool Window::open(uint32_t width, uint32_t height) {
+bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h) {
     auto close_fd = [this](int32_t fd) { usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1)); };
     hide();
     connect();
     _width = width, _height = height;
-    if (!(_surface = _drm.create(kFormat, width, height))) return false;
+    // Without a desktop, let gpu-srv scale directly from the unscaled VGA surface (4x-9x less SHM upload traffic!).
+    _gpu_scale = _session < 0 && (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w < width || surf_h < height);
+    _surf_w = _gpu_scale ? surf_w : width;
+    _surf_h = _gpu_scale ? surf_h : height;
+    if (!(_surface = _drm.create(kFormat, _surf_w, _surf_h))) return false;
     _fresh = true;
     if (_session < 0) { // no desktop
         _drm.begin(abi::GpuCmdOp::kFillRect);
@@ -60,7 +64,7 @@ void Window::hide() {
     if (_window) request(abi::WmOp::kDestroyWindow);
     if (_session >= 0) usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_session), 0, 0, 0, 1));
     _drm.destroy(_surface);
-    _session = -1, _window = _surface = _width = _height = 0;
+    _session = -1, _window = _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
 }
 
 // A window has the usual size of the mode; without a desktop the picture fills the display as far as whole pixels do.
@@ -71,12 +75,14 @@ void Window::fit(Picture& p) const {
     if (_session < 0 && n > 1) p.sx *= n, p.sy *= n;
 }
 
-// Uploads the rows that differ from the last frame.
+// Uploads the rows that differ from the last frame directly into bulk SHM (1 IPC round-trip per frame).
 bool Window::draw(const Picture& p) {
     if (_fresh || _shown.size() != p.pixels.size()) _shown.assign(p.pixels.size(), ~0u);
     _fresh = false;
     bool any = false;
-    const size_t row_bytes = p.width * sizeof(uint32_t);
+    uint32_t dirty_y0 = p.height, dirty_y1 = 0;
+    const uint32_t ux = _gpu_scale ? 1u : p.sx, uy = _gpu_scale ? 1u : p.sy;
+    const size_t row_bytes = p.width * sizeof(uint32_t), dst_row_bytes = _surf_w * sizeof(uint32_t);
     auto same = [&](uint32_t y) { return !memcmp(&_shown[size_t{y} * p.width], &p.pixels[size_t{y} * p.width], row_bytes); };
     for (uint32_t y = 0; y < p.height; ++y) {
         if (same(y)) continue;
@@ -84,41 +90,94 @@ bool Window::draw(const Picture& p) {
         while (end < p.height && !same(end)) ++end;
         const size_t from = size_t{y} * p.width, count = size_t{end - y} * p.width;
         memcpy(&_shown[from], &p.pixels[from], count * sizeof(uint32_t));
-        const uint32_t* rows = &p.pixels[from];
-        if (p.sx != 1 || p.sy != 1) {
-            _scaled.resize(count * p.sx * p.sy);
-            uint32_t* to = _scaled.data();
-            for (uint32_t r = y; r < end; ++r) {
-                const uint32_t* row = to;
+        if (y < dirty_y0) dirty_y0 = y;
+        if (end > dirty_y1) dirty_y1 = end;
+        for (uint32_t cur = y; cur < end;) {
+            uint32_t out_h = (end - cur) * uy;
+            uint8_t* const raw = _drm.begin_tex_write(_surface, kFormat, 0, cur * uy, _surf_w, out_h, uy);
+            if (!raw) {
+                // Single scaled source row exceeds one kTexWrite band; fall back to chunked write.
+                _scaled.resize(size_t{_surf_w} * uy);
+                uint32_t* to = _scaled.data();
+                const uint32_t* const src = &p.pixels[size_t{cur} * p.width];
                 for (uint32_t x = 0; x < p.width; ++x)
-                    for (uint32_t i = 0; i < p.sx; ++i) *to++ = p.pixels[size_t{r} * p.width + x];
-                for (uint32_t i = 1; i < p.sy; ++i, to += _width) memcpy(to, row, _width * sizeof(uint32_t));
+                    for (uint32_t i = 0; i < ux; ++i) *to++ = src[x];
+                for (uint32_t i = 1; i < uy; ++i, to += _surf_w) memcpy(to, _scaled.data(), dst_row_bytes);
+                if (!_drm.write(_surface, kFormat, 0, cur * uy, _surf_w, uy, _scaled.data(), static_cast<uint32_t>(dst_row_bytes))) return false;
+                ++cur;
+                continue;
             }
-            rows = _scaled.data();
+            const uint32_t src_rows = out_h / uy;
+            uint32_t* to = reinterpret_cast<uint32_t*>(raw);
+            const uint32_t stop_r = cur + src_rows;
+            if (ux == 1 && uy == 1) {
+                memcpy(to, &p.pixels[size_t{cur} * p.width], size_t{src_rows} * row_bytes);
+            } else if (ux == 2) {
+                for (uint32_t r = cur; r < stop_r; ++r) {
+                    const uint32_t* const src = &p.pixels[size_t{r} * p.width];
+                    uint32_t* const row0 = to;
+                    uint32_t x = 0;
+                    for (; x + 4u <= p.width; x += 4u, to += 8u) {
+                        const uint32_t c0 = src[x], c1 = src[x + 1u], c2 = src[x + 2u], c3 = src[x + 3u];
+                        to[0] = c0, to[1] = c0, to[2] = c1, to[3] = c1, to[4] = c2, to[5] = c2, to[6] = c3, to[7] = c3;
+                    }
+                    for (; x < p.width; ++x, to += 2u) to[0] = to[1] = src[x];
+                    for (uint32_t i = 1; i < uy; ++i, to += _surf_w) memcpy(to, row0, dst_row_bytes);
+                }
+            } else {
+                for (uint32_t r = cur; r < stop_r; ++r) {
+                    const uint32_t* const src = &p.pixels[size_t{r} * p.width];
+                    uint32_t* const row0 = to;
+                    if (ux == 1) memcpy(to, src, row_bytes), to += _surf_w;
+                    else
+                        for (uint32_t x = 0; x < p.width; ++x)
+                            for (uint32_t i = 0; i < ux; ++i) *to++ = src[x];
+                    for (uint32_t i = 1; i < uy; ++i, to += _surf_w) memcpy(to, row0, dst_row_bytes);
+                }
+            }
+            cur = stop_r;
         }
-        if (!_drm.write(_surface, kFormat, 0, y * p.sy, _width, (end - y) * p.sy, rows, _width * 4u)) return false;
         any = true;
         y = end;
     }
     if (!any) return true;
-    if (_window) return request(abi::WmOp::kCommit) == 0;
-    const uint32_t w = _width < _drm.width ? _width : _drm.width, h = _height < _drm.height ? _height : _drm.height, x = (_drm.width - w) / 2u, y = (_drm.height - h) / 2u;
-    _drm.begin(abi::GpuCmdOp::kBlit2d);
-    _drm.put(abi::kDrmHandleScanout, _surface, x, y, 0u, 0u, w, h);
-    _drm.end();
-    _drm.begin(abi::GpuCmdOp::kPresent);
-    _drm.put(abi::kDrmHandleScanout, x, y, w, h, 0u);
-    _drm.end();
+    if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
+    const uint32_t w = _width < _drm.width ? _width : _drm.width, h = _height < _drm.height ? _height : _drm.height;
+    const uint32_t x = (_drm.width - w) / 2u, y0 = (_drm.height - h) / 2u;
+    const uint32_t dy = dirty_y0 * p.sy, dh = (dirty_y1 * p.sy < h ? dirty_y1 * p.sy : h) - (dy < h ? dy : h);
+    if (dh) {
+        if (_gpu_scale) {
+            const uint32_t src_h = (dh + p.sy - 1u) / p.sy;
+            const uint32_t src_w = (w + p.sx - 1u) / p.sx;
+            _drm.begin(abi::GpuCmdOp::kComposite);
+            _drm.put(abi::kDrmHandleScanout, _surface, abi::kPipeNone, static_cast<uint32_t>(abi::CompOp::kSrc), 0u, 0u, 0xffffffffu,
+                     x, y0 + dy, w, dh);
+            _drm.put(x, y0 + dy, w, dh, 0u, dirty_y0, src_w, src_h);
+            _drm.end();
+        } else {
+            _drm.begin(abi::GpuCmdOp::kBlit2d);
+            _drm.put(abi::kDrmHandleScanout, _surface, x, y0 + dy, 0u, dy, w, dh);
+            _drm.end();
+        }
+        _drm.begin(abi::GpuCmdOp::kPresent);
+        _drm.put(abi::kDrmHandleScanout, x, y0 + dy, w, dh, 0u);
+        _drm.end();
+    }
     return _drm.submit() == 0;
 }
 
 bool Window::show(Picture& p) {
-    if (_failed || !_drm.open()) return fail();
+    if (_failed || !_drm.open(2u << 20)) return fail();
     if (!_surface) connect();
     fit(p);
     const uint32_t width = p.width * p.sx, height = p.height * p.sy;
     if (!width || !height) return true;
-    return (((_surface && width == _width && height == _height) || open(width, height)) && draw(p)) || fail();
+    const uint32_t want_sw = (_session < 0 && (_drm.caps & abi::kDrmCapComposite) && (p.sx > 1 || p.sy > 1)) ? p.width : width;
+    const uint32_t want_sh = (_session < 0 && (_drm.caps & abi::kDrmCapComposite) && (p.sx > 1 || p.sy > 1)) ? p.height : height;
+    return (((_surface && width == _width && height == _height && want_sw == _surf_w && want_sh == _surf_h) ||
+             open(width, height, p.width, p.height)) &&
+            draw(p)) ||
+           fail();
 }
 
 bool Window::fail() {

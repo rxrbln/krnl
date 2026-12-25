@@ -21,7 +21,7 @@ class Machine;
 
 class Interpreter {
 public:
-    static constexpr uint32_t kHot = 2048, kSoftHot = 160; // times until an instruction's region is translated
+    static constexpr uint32_t kHot = 256, kSoftHot = 160; // times until an instruction's region is translated
 
     Interpreter(Machine& machine, Cpu& cpu, uint32_t hot = kHot) : _machine(machine), _cpu(cpu), _hot(hot) { _state.interpreter = this; } // hot 0: never
 

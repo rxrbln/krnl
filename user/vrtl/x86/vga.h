@@ -57,6 +57,7 @@ public:
         mutable uint32_t dirty = 0;   // set to 1 by JIT inline Mode X stores
     };
     const Direct* direct() const { return &_direct; }
+    void note_dirty() const { ++_dirty_gen; }
     void update_direct();
     void set_bank(uint32_t bank) { _bank = bank, ++_dirty_gen, update_direct(); }
     uint32_t plane_bytes() const { return static_cast<uint32_t>(_cells.size()); }
@@ -101,6 +102,7 @@ private:
     struct Beam {
         uint64_t line_ns, shown_ns, frame_ns;
         uint32_t total, shown, retrace, retrace_end; // lines
+        uint32_t line_ns32, shown_ns32, shown_end_ns, retrace_start_ns, retrace_end_ns;
     };
     uint32_t color(uint8_t dac) const;
     uint32_t palette(uint32_t attribute) const;
@@ -132,6 +134,7 @@ private:
     mutable uint32_t _dirty_gen = 1;
     Direct _direct{};
     Beam _beam{};
+    mutable uint64_t _frame_base = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0, _last_width = 0, _last_height = 0;
     mutable std::vector<uint32_t> _line_buf;
