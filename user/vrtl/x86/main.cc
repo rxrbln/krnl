@@ -51,8 +51,8 @@ int usage(FILE* to) {
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "      --screen auto|none          auto has a graphics card with keyboard and mouse if the host has a display\n"
           "DOS programs:\n"
-          "      --screen auto|window|term|none   auto has a window for graphics only, term draws text modes on the\n"
-          "                                  terminal and has a window for graphics\n"
+          "      --screen auto|window|term|none   auto shows graphics and text-mode menus on the GPU (or terminal\n"
+          "                                  fallback); term draws all text modes on the terminal\n"
           "      --ems MIB                   expanded memory (8), 0: none\n",
           to);
     return to == stdout ? 0 : 2;
@@ -76,7 +76,7 @@ extern "C" int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
     GuestSpec spec;
-    bool window = true, window_text = false, term = false, jit = true;
+    bool window = true, window_text = false, term = false, jit = true, custom_mib = false;
     unsigned long mib = 128, cpus = 1, ems = 8;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
@@ -90,7 +90,8 @@ extern "C" int main(int argc, char** argv) {
         else if (is("sysroot")) sysroot = value;
         else if (parse_switch(name, "jit", jit) || spec.parse(name, value)) continue;
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
-        else if ((is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems))) continue;
+        else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) custom_mib = true;
+        else if ((is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems))) continue;
         else return bad_option(name, value), 2;
     }
     if ((kernel == nullptr) == (optind == argc)) return usage(stderr);
@@ -122,16 +123,20 @@ extern "C" int main(int argc, char** argv) {
             fprintf(stderr, "vrtl: program %s\n", Machine::stop_name(stop));
             return 1;
         }
+        // Default DOS RAM to 32 MiB (plenty for DOS/DPMI and keeps 32-bit multi-context JIT chaining active).
+        const unsigned long dos_mib = custom_mib ? mib : 32ul;
         abi::VmCaps caps{};
         const bool extended = !Vm::query(caps) || caps.backend == abi::kVmBackendNone || (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));
-        if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory, true)) return 1;
+        if (!vm.create(extended ? static_cast<uint64_t>(dos_mib) << 20 : kRealMemory, true)) return 1;
         PciBus none;
         Dos dos(vm, console);
         for (const char* disk : spec.disks)
             if (!dos.add_disk(disk)) return 1;
-        VgaScreen graphics(vm.ring(), argv[optind], window_text);
-        TermScreen text(console);
-        Screens screen(term ? &text : nullptr, &graphics);
+        const bool auto_mode = window && !window_text && !term;
+        const bool auto_gpu = auto_mode && Window::possible(vm.ring());
+        VgaScreen graphics(vm.ring(), argv[optind], window_text, auto_gpu);
+        TermScreen text(console, auto_mode && !auto_gpu);
+        Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
         if (spec.sound && Sb16::available()) machine.add_sound();

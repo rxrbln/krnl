@@ -11,10 +11,13 @@ namespace vrtl {
 
 class VgaScreen : public Screen {
 public:
-    // With text also the text modes are shown.
-    VgaScreen(abi::IoRing& ring, const char* title, bool text) : _window(ring, title), _text(text) {}
+    // With text all text modes are shown; with auto_text full-screen TUI/menus show automatically.
+    VgaScreen(abi::IoRing& ring, const char* title, bool text, bool auto_text = false)
+        : _window(ring, title), _text(text), _auto_text(auto_text) {}
 
-    bool shows(const Vga& vga) const override { return !_window.failed() && (_text || vga.graphics()); }
+    bool shows(const Vga& vga) const override {
+        return !_window.failed() && (_text || vga.graphics() || (_auto_text && vga.text_active()));
+    }
     void frame(Machine& machine, uint64_t now) override;
     void hide() override {
         if (_window.shown()) _window.hide();
@@ -25,7 +28,7 @@ private:
     bool show(Machine& machine, bool changed);
 
     Window _window;
-    bool _text;
+    bool _text, _auto_text;
     Picture _picture{}, _with_pointer{};
     int32_t _pointer[2] = {-1, -1}; // where it is drawn
     uint32_t _buttons = 0;

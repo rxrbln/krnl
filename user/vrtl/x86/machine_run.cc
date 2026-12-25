@@ -55,7 +55,11 @@ void Machine::take_input(int ms) {
     if (_console.quit()) stop(Stop::kQuit);
 }
 
-void Machine::show_frame(uint64_t now) {
+void Machine::show_frame(uint64_t now, bool force_poll) {
+    if (_screen && !_vga.graphics() && !_vga.text_active() && (force_poll || now >= _next_text_poll)) {
+        _vga.poll_text(_vm);
+        _next_text_poll = now + kFrameNs;
+    }
     if (!screen_shown()) {
         if (_next_frame != kNever) {
             _screen->hide();
@@ -72,7 +76,7 @@ void Machine::show_frame(uint64_t now) {
 void Machine::wait() {
     flush_output();
     for (uint64_t now = now_ns(); !stopped(); now = now_ns()) {
-        show_frame(now);
+        show_frame(now, true);
         uint64_t due = 0;
         if (tick(now, due)) return;
         due = min(due, _next_frame);

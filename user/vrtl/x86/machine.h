@@ -136,7 +136,7 @@ private:
     void run_alone();
     void run_cpus();
     void take_input(int ms); // waiting for it up to ms (-1: until there is some)
-    void show_frame(uint64_t now);
+    void show_frame(uint64_t now, bool force_poll = false);
     bool in_window(uint64_t gpa) const { return _view == Vga::View::kPlanes && gpa - Vga::kWindow < Vga::kPlane; }
     bool port_byte(uint16_t port, bool in, uint8_t& v);
     bool power_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
@@ -168,7 +168,7 @@ private:
     bool _apic = false, _pic_pending = false, _tick_pending = true, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;
-    uint64_t _next_frame = kNever;
+    uint64_t _next_frame = kNever, _next_text_poll = 0;
     alignas(8) uint64_t _next_tick_ns = 0;
     uint32_t _tsc_khz = 0;
     KvmClock _clock;

@@ -12,10 +12,10 @@ namespace vrtl {
 // Characters as UTF-8 in the 16 colors of the terminal: a palette that a program has changed does not show.
 class TermScreen : public Screen {
 public:
-    explicit TermScreen(Console& console) : _console(console) {}
+    explicit TermScreen(Console& console, bool auto_text = false) : _console(console), _auto_text(auto_text) {}
     ~TermScreen() override;
 
-    bool shows(const Vga& vga) const override { return !vga.graphics(); }
+    bool shows(const Vga& vga) const override { return !vga.graphics() && (!_auto_text || vga.text_active()); }
     void frame(Machine& machine, uint64_t now) override;
 
 private:
@@ -30,7 +30,7 @@ private:
     std::vector<uint16_t> _shown{};
     uint32_t _columns = 0, _rows = 0, _row = kNone, _column = kNone; // the last two: where the terminal writes next
     uint32_t _attribute = kNone, _cursor = kNone;
-    bool _used = false;
+    bool _used = false, _auto_text = false;
 };
 
 } // namespace vrtl

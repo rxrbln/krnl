@@ -46,6 +46,37 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
 
 void Vga::text_size(uint32_t& columns, uint32_t& rows) const { columns = _crtc[kVgaCrtcColumns] + 1u, rows = lines() / doubled() / scans(); }
 
+void Vga::sync_text_shadow(Vm& vm) {
+    if (graphics()) return;
+    _text_shadow_base = base();
+    const uint8_t* const mem = vm.at(_text_shadow_base, 0x8000u);
+    if (!mem) return;
+    _text_shadow.assign(mem, mem + 0x8000u);
+}
+
+void Vga::sync_text_byte(uint32_t addr, uint8_t v) {
+    if (_text_shadow.size() < 0x8000u || addr < _text_shadow_base || addr - _text_shadow_base >= 0x8000u) return;
+    _text_shadow[addr - _text_shadow_base] = v;
+}
+
+bool Vga::poll_text(Vm& vm) {
+    if (_text_active || graphics() || _text_shadow.size() < 0x8000u) return _text_active;
+    uint32_t cols = 0, rws = 0;
+    text_size(cols, rws);
+    const uint32_t bytes = cols * rws * 2u;
+    const uint32_t cur_base = base();
+    if (!bytes || bytes > 0x8000u || cur_base != _text_shadow_base) return false;
+    const uint8_t* const mem = vm.at(cur_base, 0x8000u);
+    if (!mem) return false;
+    const uint32_t start_off = (start() * 2u) & 0x7FFFu;
+    if (start_off + bytes <= 0x8000u) {
+        if (memcmp(mem + start_off, _text_shadow.data() + start_off, bytes) != 0) _text_active = true;
+    } else if (memcmp(mem, _text_shadow.data(), 0x8000u) != 0) {
+        _text_active = true;
+    }
+    return _text_active;
+}
+
 void Vga::text(Vm& vm, Text& t) const {
     const uint32_t height = scans(), step = doubled(), cursor = static_cast<uint32_t>(_crtc[kVgaCrtcCursorHigh]) << 8 | _crtc[kVgaCrtcCursorLow];
     text_size(t.columns, t.rows);

@@ -210,15 +210,17 @@ extern "C" int main(int argc, char** argv) {
             fprintf(stderr, "vrtl: program %s\n", stop_name(stop));
             return 1;
         }
-        const uint64_t bytes = static_cast<uint64_t>(memory_set ? mib : 16) << 20;
+        const uint64_t bytes = static_cast<uint64_t>(memory_set ? mib : 32) << 20;
         if (!vm.create_software(bytes)) return 1;
         PciBus none;
         Dos dos(vm, console);
         for (const char* disk : spec.disks)
             if (!dos.add_disk(disk)) return 1;
-        VgaScreen graphics(vm.ring(), argv[optind], window_text);
-        TermScreen text(console);
-        Screens screen(term ? &text : nullptr, &graphics);
+        const bool auto_mode = window && !window_text && !term;
+        const bool auto_gpu = auto_mode && Window::possible(vm.ring());
+        VgaScreen graphics(vm.ring(), argv[optind], window_text, auto_gpu);
+        TermScreen text(console, auto_mode && !auto_gpu);
+        Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
         if (spec.sound && Sb16::available()) machine.add_sound();

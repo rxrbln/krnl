@@ -72,6 +72,11 @@ public:
     void set_pixel(uint32_t cell, uint32_t bit, uint8_t color);
 
     bool graphics() const { return _gc[hw::kVgaGcMisc] & hw::kVgaGcGraphics; }
+    bool text_active() const { return _text_active; }
+    void mark_text_active() { _text_active = true; }
+    void sync_text_shadow(Vm& vm);
+    void sync_text_byte(uint32_t addr, uint8_t v);
+    bool poll_text(Vm& vm);
     void render(Vm& vm, uint64_t now, Picture& p) const;
     bool render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force = false) const;
     // The screen of a text mode: the character of each cell with its attribute above, and the cursor if it is shown
@@ -138,6 +143,9 @@ private:
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0, _last_width = 0, _last_height = 0;
     mutable std::vector<uint32_t> _line_buf;
+    std::vector<uint8_t> _text_shadow;
+    uint32_t _text_shadow_base = 0;
+    bool _text_active = false;
     Vbe _vbe{};
 };
 
