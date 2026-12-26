@@ -85,6 +85,10 @@ Decided by the maintainer on 2026-12-24.
 - **Built only on the arches of their platforms**: SoC and machine-specific display drivers and render engines (Broadcom, Allwinner, Rockchip, Mali, Adreno, Tegra, Sun FFB, NuBus, NeXT, X68030, SGI, MAGIC Station II) are compiled into gpu-srv and probed only on the architectures that have a HAL for boards with that hardware. `FB_PLATFORM_<arch>` in the Makefile names them. Each driver defines `FB_OBJS_<driver>` and its probe.cc entry: `FB_PROBE_<driver>` for a display, `X(kind,probe)`, or `FB_RENDER_<driver>` for a render engine, `X(attach,displays)`. Apple DCP and AGX only list their objects: gpu-srv main.cc probes them through weak symbols. A new board on another arch adds the driver to that arch's list.
 - **Bus drivers stay generic**: PCI drivers, virtio-gpu, bochs-vbe and boot-fb are built on every arch with the bus.
 
+## Vendor Firmware
+Decided by the maintainer on 2026-12-26.
+- **Redistributable vendor firmware is welcome in-tree**: Keeping vendor firmware binaries alongside their redistribution `LICENSE`/`LICENCE` file under `lib/firmware/` (installed into root/ext2/NFS images or bundled for boot when a driver requires firmware before storage is mounted) is permitted for this project so supported hardware works out of the box.
+
 ## Memory, Buffers & Dynamic Scaling
 - **Avoid statically sized buffers**: Do not bake large fixed-size arrays (e.g. static `.bss` ring buffers, socket/RPC buffers, caches, or formatted-string scratch buffers) into the kernel, servers, or drivers.
 - **Scale dynamically to system resources & hardware capabilities**: Size DMA/descriptor rings, I/O windows, block/page caches, and SHM/socket buffers dynamically at runtime using `kMap` / `kDmaAlloc` / `kShmCreate` (or `kern::String` / dynamic allocators) based on available system RAM, `user_vsize`, and queried hardware capabilities (e.g., NIC/NVMe/VirtIO/AHCI queue depths, maximum transfer sizes, and negotiated protocol limits) rather than hardcoded compile-time constants.
