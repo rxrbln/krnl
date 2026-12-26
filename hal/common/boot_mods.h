@@ -111,6 +111,10 @@ extern const uint8_t g_mod_snd_srv_end[];
 #ifdef KRNL_SOF_CNL
 extern const uint8_t g_mod_sof_cnl_start[], g_mod_sof_cnl_end[];
 #endif
+#if defined(__x86_64__)
+extern const uint8_t g_mod_iwlwifi_7260_start[], g_mod_iwlwifi_7260_end[];
+extern const uint8_t g_mod_iwlwifi_licence_start[], g_mod_iwlwifi_licence_end[];
+#endif
 extern const uint8_t g_mod_bt_srv_start[];
 extern const uint8_t g_mod_bt_srv_end[];
 extern const uint8_t g_mod_uvc_srv_start[];
@@ -217,6 +221,10 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("snd-srv",   g_mod_snd_srv_start,   g_mod_snd_srv_end);
 #ifdef KRNL_SOF_CNL
     add("sof-cnl.ri", g_mod_sof_cnl_start, g_mod_sof_cnl_end);
+#endif
+#if defined(__x86_64__)
+    add("iwlwifi-7260-17.ucode", g_mod_iwlwifi_7260_start, g_mod_iwlwifi_7260_end);
+    add("LICENCE.iwlwifi_firmware", g_mod_iwlwifi_licence_start, g_mod_iwlwifi_licence_end);
 #endif
     add("bt-srv",    g_mod_bt_srv_start,    g_mod_bt_srv_end);
     add("uvc-srv",   g_mod_uvc_srv_start,   g_mod_uvc_srv_end);

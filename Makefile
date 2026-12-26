@@ -4490,8 +4490,10 @@ $(USER_DIR)/xferbench.elf: $(XFER_OBJS) $(USER_GL_LIBS) $(USER_VK_LIB) $(LIBC_LI
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
-# Optional Intel-signed DSP firmware. Track both replacement and removal.
 ifeq ($(ARCH),x86_64)
+$(BUILD_DIR)/hal/boot_mods.o: lib/firmware/iwlwifi-7260-17.ucode lib/firmware/LICENCE.iwlwifi_firmware
+
+# Optional Intel-signed DSP firmware. Track both replacement and removal.
 $(USER_DIR)/boot/sof-cnl.ri: FORCE
 	@mkdir -p $(dir $@)
 	@if [ -n "$(SOF_CNL_FW)" ]; then \
