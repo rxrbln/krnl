@@ -2984,6 +2984,11 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         return fail_cleanup();
     }
 
+    // The 8265 reports TX completions through RX. With the IRQ claimed,
+    // ack_irq already reads CSR_INT and clears the TX causes on every arm.
+    // Keep tx_poll for the fallback where the line could not be claimed.
+    if (chip.is_8265() && nic->irq_id) nic->tx_poll = nullptr;
+
     // Transfer DMA allocation list from tmp_nic to the real NicDev
     nic->dma = tmp_nic->dma;
     tmp_nic->dma = nullptr;
