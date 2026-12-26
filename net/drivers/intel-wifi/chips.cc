@@ -98,10 +98,10 @@ constexpr uint16_t kVendorIntel = 0x8086u;
 constexpr ChipInfo make_chip(uint16_t dev_id, const char* name, Family fam, TransGen trans,
                              const char* fw_pre, uint8_t api_min, uint8_t api_max,
                              const char* pnvm_pre, uint8_t has_5g, uint8_t has_6g,
-                             uint8_t cnvi, uint8_t tfh) {
+                             uint8_t cnvi, uint8_t tfh, bool mvm_aggregation = false) {
     return ChipInfo{
         dev_id, name, fam, trans, fw_pre, api_min, api_max, pnvm_pre,
-        has_5g, has_6g, cnvi, tfh, 0u,
+        has_5g, has_6g, cnvi, tfh, mvm_aggregation, 0u,
     };
 }
 
@@ -198,7 +198,7 @@ constexpr ChipInfo kChips[] = {
     // ---------------------------------------------------------------------
     // 4b. iwlwifi MVM Gen 2 (22000 / AX200 / Qu / QuZ, TFH + Context Info v1)
     // ---------------------------------------------------------------------
-    make_chip(0x2723u, "Intel Wi-Fi 6 AX200",                 Family::kMvm, TransGen::kGen2, "iwlwifi-cc-a0-",         59u, 77u, nullptr, 1u, 0u, 0u, 1u),
+    make_chip(0x2723u, "Intel Wi-Fi 6 AX200",                 Family::kMvm, TransGen::kGen2, "iwlwifi-cc-a0-",         59u, 77u, nullptr, 1u, 0u, 0u, 1u, true),
     make_chip(0x02F0u, "Intel Wi-Fi 6 AX201 (CML-LP)",        Family::kMvm, TransGen::kGen2, "iwlwifi-QuZ-a0-hr-b0-",  59u, 77u, nullptr, 1u, 0u, 1u, 1u),
     make_chip(0x06F0u, "Intel Wi-Fi 6 AX201 (CML-H)",         Family::kMvm, TransGen::kGen2, "iwlwifi-QuZ-a0-hr-b0-",  59u, 77u, nullptr, 1u, 0u, 1u, 1u),
     make_chip(0x34F0u, "Intel Wi-Fi 6 AX201 (ICL-LP)",        Family::kMvm, TransGen::kGen2, "iwlwifi-Qu-c0-hr-b0-",   59u, 77u, nullptr, 1u, 0u, 1u, 1u),

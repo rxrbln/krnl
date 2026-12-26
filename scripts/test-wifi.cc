@@ -135,6 +135,7 @@ struct Frame {
 };
 
 struct MockRadio {
+    unsigned aid = 0;
     uint16_t cur_freq = 2412;
     uint8_t  bssid[6]{};
     bool     promisc_mgmt = false;
@@ -985,6 +986,22 @@ void test_block_ack() {
     CHECK(sta.flush_tx() && (mr.tx_log.back().data[24] & 0x80));
     sta.disconnect();
     CHECK(!ba.tx && !ba.tx_amsdu);
+
+    // A fixed TX queue must not prevent accepting an incoming ADDBA.
+    ba.rx_only = true;
+    std::memcpy(sta.bssid, ap, 6);
+    sta.state = WifiState::kConnected;
+    sta.phy = Phy::Vht;
+    const auto before = mr.tx_log.size();
+    sta.tick(800);
+    CHECK(!ba.requested && !ba.pending && mr.tx_log.size() == before);
+    f[25] = 0;
+    wr_le16(f.data() + 27, 0x402);
+    wr_le16(f.data() + 31, 8 << 4);
+    sta.rx_80211_frame(f.data(), f.size(), -40, 801);
+    CHECK(ba.rx && !ba.tx && ba.head == 8 && mr.tx_log.back().data[27] == 0);
+    sta.disconnect();
+    CHECK(!ba.rx && ba.rx_only);
 }
 
 void test_wide_channels() {
@@ -1001,23 +1018,30 @@ void test_wide_channels() {
         {149, 5, 155, 12, 0xf0, 20, 2, 0}, // narrower association reply
         {4, 5, 0, 12, 0xf0, 40, 2}, {4, 7, 0, 12, 0xf0, 20, 2},
     };
+    for (bool mcs9 : {false, true})
     for (auto c : cases) {
         MockRadio mr;
         WifiSta sta;
         uint32_t rng = 123;
         init_sta(sta, mr, rng, mac);
+        sta.radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MockRadio*>(ctx)->aid = aid; };
         sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
+        sta.radio.ampdu_64k = true;
+        sta.radio.vht_tx_mcs9 = mcs9;
         CHECK(sta.set_freq_mhz(c.primary == 4 ? 2427 : 5000 + 5 * c.primary) == 0);
         auto beacon = make_beacon(ap, "test", c.primary, false, false);
         auto reply = make_assoc_resp(ap, mac, 0, 3);
         for (auto* frame : {&beacon, &reply}) {
             uint8_t ht[28] = {45, 26, uint8_t(2 | c.smps), 0, 0, 0xff, 0xff};
+            if (frame == &reply) ht[4] = 3 | (5 << 2);
             uint8_t op[24] = {61, 22, c.primary, c.op};
             if (frame == &reply && c.reply_op != 0xff) op[3] = c.reply_op;
             uint8_t map = frame == &reply ? c.reply_map : 0xf0;
             frame->insert(frame->end(), ht, ht + sizeof(ht));
             frame->insert(frame->end(), op, op + sizeof(op));
-            frame->insert(frame->end(), {191, 12, 0, 0, 0, 0, map, 0xff, 0, 0, map, 0xff, 0, 0});
+            // Beacon offers exponent 7. The association response limits it to 1.
+            const uint8_t high = frame == &reply ? 0 : 3;
+            frame->insert(frame->end(), {191, 12, 0, 0, 0x80, high, map, 0xff, 0, 0, map, 0xff, 0, 0});
             frame->insert(frame->end(), {192, 5, 1, c.center, 0, 0xfc, 0xff});
             frame->insert(frame->end(), {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0});
         }
@@ -1029,12 +1053,17 @@ void test_wide_channels() {
         for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
             if (req[i] == 45) CHECK(bool(req[i + 2] & 2) == (c.width >= 40 || c.reply_op == 0));
             if (req[i] == 191) {
-                CHECK(req[i + 6] == (c.smps ? 0xf0 : 0xfc) && req[i + 10] == req[i + 6]);
+                // A wider receive window must not imply MCS 8/9 transmit support.
+                const bool fast = mcs9 && (c.width == 80 || c.reply_op == 0);
+                CHECK(req[i + 6] == (c.smps ? 0xf0 : 0xfc));
+                CHECK(req[i + 10] == (fast ? (c.smps ? 0xfa : 0xfe) : req[i + 6]));
+                CHECK(req[i + 4] == 0x80 && req[i + 5] == 1);
                 CHECK(bool(req[i + 2] & 32) == (c.width == 80 || c.reply_op == 0));
             }
         }
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
         CHECK(sta.state == WifiState::kConnected);
+        CHECK(mr.aid == 3);
         CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
     }
 }
@@ -1073,6 +1102,7 @@ void test_ht_amsdu() {
         const auto& req = mr.tx_log.back().data;
         bool sent_ht = false, sent_vht = false;
         for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
+            if (req[i] == 45 && req[i + 1] == 26) CHECK(req[i + 4] == (large ? 23 : 28));
             sent_ht |= req[i] == 45 && req[i + 1] == 26;
             if (req[i] == 191 && req[i + 1] == 12) {
                 const uint32_t caps = uint32_t(req[i + 2]) | (uint32_t(req[i + 3]) << 8) |
@@ -1087,13 +1117,13 @@ void test_ht_amsdu() {
         CHECK(sta.state == WifiState::kConnected && sta.phy == mode);
         const bool enabled = five && large == 1;
         CHECK(sta.channel.large_mpdu == enabled);
+        if (mode == Phy::Legacy) continue;
         if (five) {
             CHECK(sta.channel.sgi80 == (large != 2));
             CHECK(sta.channel.ldpc == (large != 2));
             CHECK(sta.channel.vht_mcs[0] == (large == 2 ? 1 : 2));
             CHECK(sta.channel.vht_ampdu_exponent == (large == 2 ? 3 : 7));
         }
-        if (mode == Phy::Legacy) continue;
 
         mr.tx_log.clear();
         std::vector<uint8_t> eth(1515, 0);

@@ -238,16 +238,16 @@ Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
         if (ies[0] == 61 && n == 22) op = body;
         if (ies[0] == 192 && n == 5) vht_op = body;
         if (ies[0] == 191 && n == 12) {
-            vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
             channel.large_mpdu = (body[0] & 3) == 1 || (body[0] & 3) == 2;
+            vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
+            channel.vht_ampdu_exponent = ((body[2] >> 7) | (body[3] << 1)) & 7;
+            vht_two = (body[4] & 12) != 12 && (body[8] & 12) != 12;
             for (unsigned i = 0; i < 2; ++i) {
                 const unsigned mcs = (body[4] >> (2 * i)) & 3;
                 channel.vht_mcs[i] = mcs == 3 ? 0 : mcs;
             }
-            channel.vht_ampdu_exponent = ((body[2] >> 7) | (body[3] << 1)) & 7;
             channel.sgi80 = body[0] & 32;
             channel.ldpc = body[0] & 16;
-            vht_two = (body[4] & 12) != 12 && (body[8] & 12) != 12;
         }
         if (ies[0] == 221 && n >= 7 && body[0] == 0 && body[1] == 0x50 &&
             body[2] == 0xf2 && body[3] == 2 && body[4] <= 1 && body[5] == 1) wmm = true;
@@ -338,7 +338,7 @@ void send_assoc_req(WifiSta* s) {
             }
             if (s->channel.width == 80) vht[2] = 1u << 5; // can receive short GI at 80 MHz
             if (s->channel.streams == 2) vht[6] = vht[10] = 0xf0;
-            if (s->radio.ampdu_64k && s->channel.width == 80) {
+            if (s->radio.vht_tx_mcs9 && s->channel.width == 80) {
                 vht[10] = s->channel.streams == 2 ? 0xfa : 0xfe;
             }
             __builtin_memcpy(f + pos, vht, sizeof(vht));
@@ -1048,16 +1048,16 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz, accepted);
             if (reply < s->phy) s->phy = reply;
             auto& ch = s->channel;
+            if (ch.vht_ampdu_exponent > accepted.vht_ampdu_exponent) ch.vht_ampdu_exponent = accepted.vht_ampdu_exponent;
+            if (accepted.streams < ch.streams) ch.streams = accepted.streams;
             for (unsigned i = 0; i < 2; ++i)
                 if (ch.vht_mcs[i] > accepted.vht_mcs[i]) ch.vht_mcs[i] = accepted.vht_mcs[i];
-            if (ch.vht_ampdu_exponent > accepted.vht_ampdu_exponent) ch.vht_ampdu_exponent = accepted.vht_ampdu_exponent;
             ch.sgi80 &= accepted.sgi80;
             ch.ldpc &= accepted.ldpc;
-            ch.large_mpdu = ch.large_mpdu && accepted.large_mpdu && s->phy == Phy::Vht && s->radio.large_amsdu_tx;
-            if (accepted.streams < ch.streams) ch.streams = accepted.streams;
             if (accepted.width < ch.width) ch.width = accepted.width;
             if (accepted.secondary != ch.secondary) ch.width = 20;
             if (ch.width == 80 && accepted.center80 != ch.center80) ch.width = 40;
+            ch.large_mpdu = ch.large_mpdu && accepted.large_mpdu && s->phy == Phy::Vht && s->radio.large_amsdu_tx;
             if (!s->radio.set_phy(s->radio.ctx, s->phy, ch)) {
                 s->state = WifiState::kError;
                 s->last_error = "phy";
@@ -1975,10 +1975,6 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
         const auto& r = reinterpret_cast<const WifiNic*>(n)->sta.radio;
         return r.ba && r.ba->rx && r.tx_pending(r.ctx);
     };
-    if (radio.tx_congested) w->base.tx_congested = [](const NicDev* n) {
-        const auto& r = reinterpret_cast<const WifiNic*>(n)->sta.radio;
-        return r.tx_congested(r.ctx);
-    };
     if (radio.set_phy) w->base.tx_kick = [](NicDev* n) {
         auto& sta = reinterpret_cast<WifiNic*>(n)->sta;
         // While earlier frames are in flight, let the next completion or write
@@ -1991,6 +1987,10 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
         }
         (void)sta.flush_tx();
         if (sta.radio.kick_ba) sta.radio.kick_ba(sta.radio.ctx);
+    };
+    if (radio.tx_congested) w->base.tx_congested = [](const NicDev* n) {
+        const auto& r = reinterpret_cast<const WifiNic*>(n)->sta.radio;
+        return r.tx_congested(r.ctx);
     };
     w->base.rx_has_pending = wnic_rx_has_pending;
     w->base.rx_pop = wnic_rx_pop;

@@ -70,14 +70,14 @@ enum class RxCrypto : uint8_t { Software, CcmpVerified, Reject };
 enum class Phy : uint8_t { Legacy, Ht, Vht };
 
 struct Channel {
-    uint8_t width = 20;
-    uint8_t streams = 1;
-    int8_t secondary = 0; // direction of the secondary 20 MHz channel
-    bool large_mpdu = false;
     uint8_t vht_mcs[2]{};
-    uint8_t vht_ampdu_exponent = 0;
     bool sgi80 = false;
     bool ldpc = false;
+    uint8_t width = 20;
+    bool large_mpdu = false;
+    uint8_t streams = 1;
+    int8_t secondary = 0; // direction of the secondary 20 MHz channel
+    uint8_t vht_ampdu_exponent = 0;
     uint8_t center80 = 0;
 };
 
@@ -168,6 +168,7 @@ struct WifiRadio {
 
     bool (*set_freq)(void* ctx, uint16_t freq_mhz) = nullptr;
     void (*set_bssid)(void* ctx, const uint8_t bssid[6]) = nullptr;
+    void (*set_aid)(void* ctx, uint16_t aid) = nullptr;
     void (*set_filter)(void* ctx, bool promisc_mgmt) = nullptr;
     bool (*set_radio)(void* ctx, bool on) = nullptr; // optional
     bool firmware_pn = false; // Firmware supplies the CCMP header and advances the TX packet number.
@@ -188,11 +189,12 @@ struct WifiRadio {
     void (*destroy)(void* ctx) = nullptr;
     uint16_t (*tx_rate)(void* ctx) = nullptr;
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
-    void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
-    bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
-    bool ampdu_64k = false;
     bool large_amsdu_tx = false;
     bool (*tx_busy)(void* ctx) = nullptr;
+    void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
+    bool vht_tx_mcs9 = false;
+    bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
+    bool ampdu_64k = false;
     bool (*tx_pending)(void* ctx) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
@@ -201,13 +203,12 @@ struct WifiRadio {
     bool passive_scan = false; // only join recently observed, on-channel beacons
     bool prefer_strong_5ghz = false;
     bool (*tx_congested)(void* ctx) = nullptr;
-    void (*set_aid)(void* ctx, uint16_t aid) = nullptr;
     const FullmacOps* fullmac = nullptr; // instead of the functions for 802.11 frames and channels
 };
 
 constexpr size_t kMaxBss      = 32;
-constexpr size_t kAmsduMax = 3839;
 constexpr size_t kLargeAmsdu = 7935;
+constexpr size_t kAmsduMax = 3839;
 
 // Internal BSS entry with full cipher/RSN metadata for automatic security negotiation.
 struct BssEntry {

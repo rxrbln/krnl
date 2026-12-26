@@ -924,22 +924,22 @@ struct Ac8265 {
 };
 
 struct MvmMldDev {
+    Ac8265* ac = nullptr;
+    ~MvmMldDev() { if (ac) { ac->~Ac8265(); usr::free(ac); } }
+    IwlTrans        trans{};
     struct AxBlockAck : wifi::BlockAck {
         Extension storage{};
         AxBlockAck() { extra = &storage; }
     };
-    AxBlockAck* ax_ba = nullptr;
-    wifi::Phy ax_phy = wifi::Phy::Legacy;
-    wifi::Channel ax_channel{};
-    ac8265::RateControl ax_rate{};
-    uint8_t ax_sent[kTxRingCount]{};
-    uint32_t ax_last_rate = 0;
-    Ac8265* ac = nullptr;
-    ~MvmMldDev() {
-        if (ax_ba) usr::free(ax_ba);
-        if (ac) { ac->~Ac8265(); usr::free(ac); }
-    }
-    IwlTrans        trans{};
+    struct AxState {
+        AxBlockAck* ba = nullptr;
+        wifi::Phy phy = wifi::Phy::Legacy;
+        wifi::Channel channel{};
+        ac8265::RateControl rate{};
+        uint8_t sent[kTxRingCount]{};
+        uint32_t last_rate = 0;
+        ~AxState() { if (ba) usr::free(ba); }
+    } ax;
     const ChipInfo* chip = nullptr;
     uint16_t        nvm_freqs[sizeof(kFreqsDual) / sizeof(kFreqsDual[0])]{};
     uint16_t        nvm_flags[sizeof(kFreqsDual) / sizeof(kFreqsDual[0])]{};
@@ -956,8 +956,9 @@ struct MvmMldDev {
     bool            promisc_mgmt = true;
     bool            radio_on = true;
     bool            associated = false;
-    uint16_t aid = 0;
-    MacDataSta timing{};
+    uint16_t        aid = 0;
+    uint32_t        rx_gp2 = 0;
+    MacDataSta      timing{};
     bool            phy_added = false;
     bool            mac_added = false;
     bool            link_added = false;
@@ -1106,11 +1107,11 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             d->got_init_complete = true;
             break;
         case kCmdTx: {
-            if (d->chip->is_ax200() && pkt.payload_len >= 44 && d->ax_phy != wifi::Phy::Legacy &&
+            if (d->chip->is_ax200() && pkt.payload_len >= 44 && d->ax.phy != wifi::Phy::Legacy &&
                 ((pkt.seq >> 8) & 31) == d->trans.txq[2].hw_qid) {
                 const uint8_t status = pkt.payload[pkt.payload_len - 8];
-                if (d->rate_scale_ready) d->ax_last_rate = abi::rd_le32(pkt.payload + 4);
-                else d->ax_rate.complete(d->ax_sent[pkt.seq % kTxRingCount], status == 1 || status == 2, pkt.payload[3]);
+                if (d->rate_scale_ready) d->ax.last_rate = abi::rd_le32(pkt.payload + 4);
+                else d->ax.rate.complete(d->ax.sent[pkt.seq % kTxRingCount], status == 1 || status == 2, pkt.payload[3]);
             }
             if (d->ac && pkt.payload_len >= 44) {
                 auto& ac = *d->ac;
@@ -1149,7 +1150,7 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             break;
         }
         case kCmdBaNotif:
-            if (d->ax_ba && d->chip->is_ax200()) {
+            if (d->ax.ba && d->chip->is_ax200()) {
                 // API 77 compressed BA v5 reports the next TFD to reclaim per queue.
                 const auto* p = pkt.payload;
                 if (!p || pkt.payload_len < 32 || p[4] != kStaIdAp) break;
@@ -1164,10 +1165,10 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
                     const uint8_t used = end - q.read_ptr;
                     if (!used || used > uint8_t(q.write_ptr - q.read_ptr)) continue;
                     d->trans.reclaim_tx(2, uint8_t(end - 1u));
-                    d->ax_last_rate = abi::rd_le32(p + 24);
+                    d->ax.last_rate = abi::rd_le32(p + 24);
                     d->tx_done += used;
-                    ++d->ax_ba->notifications;
-                    if (used > 1) ++d->ax_ba->tx_batches;
+                    ++d->ax.ba->notifications;
+                    if (used > 1) ++d->ax.ba->tx_batches;
                 }
                 break;
             }
@@ -1623,7 +1624,8 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     if (!d->radio_on) f = 0u;
     cmd.filter_flags = abi::cpu_to_le32(f);
 
-    cmd.qos_flags = abi::cpu_to_le32(kMacQosFlgUpdateEdca | (d->chip->is_ax200() ? 2u : 0u));
+    const bool beacon_timing = d->chip->mvm_aggregation && !d->chip->is_8265();
+    cmd.qos_flags = abi::cpu_to_le32(kMacQosFlgUpdateEdca | (beacon_timing ? 2u : 0u));
     fill_default_edca(cmd.ac, false, d->chip->trans);
 
     cmd.sta.is_assoc      = abi::cpu_to_le32(d->associated ? 1u : 0u);
@@ -1632,7 +1634,7 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     cmd.sta.listen_interval = abi::cpu_to_le32(1u);
     cmd.sta.assoc_id      = abi::cpu_to_le32(d->associated ? 1u : 0u);
 
-    if (d->chip->is_ax200() && d->associated) cmd.sta = d->timing;
+    if (d->timing.is_assoc && d->associated) cmd.sta = d->timing;
     return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdMacContext), &cmd, sizeof(cmd));
 }
 
@@ -1831,19 +1833,19 @@ bool send_tlc_config(MvmMldDev* d, uint8_t sta_id) {
     cmd4.mode         = kTlcModeNonHt;
     cmd4.chains       = chains;
     cmd4.non_ht_rates = abi::cpu_to_le16(non_ht);
-    if (d->chip->is_ax200() && d->ax_phy != wifi::Phy::Legacy) {
-        cmd4.max_ch_width = ac8265::width_code(d->ax_channel.width);
-        cmd4.mode = d->ax_phy == wifi::Phy::Vht ? 2 : 1;
+    if (d->chip->is_ax200() && d->ax.phy != wifi::Phy::Legacy) {
+        cmd4.max_ch_width = ac8265::width_code(d->ax.channel.width);
+        cmd4.mode = d->ax.phy == wifi::Phy::Vht ? 2 : 1;
         cmd4.ht_rates[0][0] = abi::cpu_to_le16(0xff);
-        if (d->ax_channel.streams == 2) cmd4.ht_rates[1][0] = abi::cpu_to_le16(0xff);
-        if (d->ax_phy == wifi::Phy::Vht && d->ax_channel.width == 80) {
-            const auto& ch = d->ax_channel;
+        if (d->ax.channel.streams == 2) cmd4.ht_rates[1][0] = abi::cpu_to_le16(0xff);
+        if (d->ax.phy == wifi::Phy::Vht && d->ax.channel.width == 80) {
+            const auto& ch = d->ax.channel;
             for (unsigned i = 0; i < ch.streams; ++i)
                 cmd4.ht_rates[i][0] = abi::cpu_to_le16((1u << (8 + ch.vht_mcs[i])) - 1);
             if (ch.sgi80) cmd4.sgi_ch_width_supp = 4;
             if (ch.ldpc) cmd4.flags = abi::cpu_to_le16(2);
         }
-        cmd4.max_mpdu_len = abi::cpu_to_le16(d->ax_channel.large_mpdu ? 7991 : 3895);
+        cmd4.max_mpdu_len = abi::cpu_to_le16(d->ax.channel.large_mpdu ? 7991 : 3895);
         return d->trans.send_cmd(cid, &cmd4, sizeof(cmd4));
     }
     if (d->trans.send_cmd(cid, &cmd4, sizeof(cmd4))) {
@@ -2259,7 +2261,7 @@ bool mvm_mld_set_freq(void* ctx, uint16_t freq_mhz) {
         if (i == d->nvm_freq_count) return false;
     }
     const bool unassoc_scan = !d->chip->is_8265() && !d->associated && !nic_mac_valid(d->cur_bssid);
-    if (freq_mhz == d->cur_freq_mhz && d->phy_added && d->ax_channel.width == 20 &&
+    if (freq_mhz == d->cur_freq_mhz && d->phy_added && d->ax.channel.width == 20 &&
         (!d->ac || d->ac->channel.width == 20)) {
         // Still start/refresh scan dwell Time Event when WifiSta starts scanning on the current channel
         if (unassoc_scan && d->radio_on && d->mac_added) {
@@ -2281,7 +2283,7 @@ bool mvm_mld_set_freq(void* ctx, uint16_t freq_mhz) {
 
     d->phy_added = true;
     if (d->ac) d->ac->channel = {};
-    d->ax_channel = {};
+    d->ax.channel = {};
     d->cur_freq_mhz = freq_mhz;
 
     if (d->is_mld && d->link_added && band_changed) {
@@ -2304,6 +2306,8 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d || !bssid) return;
 
+    d->aid = 0;
+    d->timing = {};
     const bool valid = nic_mac_valid(bssid);
     if (!valid) {
         // WifiSta queues DEAUTH immediately before clearing the BSSID.
@@ -2321,8 +2325,6 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
             }
         }
         // Teardown AP STA & per-STA TXQ (entering disconnect or scan)
-        d->aid = 0;
-        d->timing = {};
         d->associated = false;
         d->rate_scale_ready = false;
         stop_channel_protection(d);
@@ -2369,9 +2371,7 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
         d->ap_sta_added = false;
     }
 
-    d->aid = 0;
-    d->timing = {};
-    d->ax_phy = wifi::Phy::Legacy;
+    d->ax.phy = wifi::Phy::Legacy;
     __builtin_memcpy(d->cur_bssid, bssid, 6);
     d->associated = false;
     d->rate_scale_ready = false;
@@ -2413,8 +2413,8 @@ void mvm_mld_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return;
     // WifiSta selects the filter before AUTH. No association ID has been
-    // negotiated yet. AX200 uses the response AID and the next TIM beacon.
-    if (d->chip->is_8265() || d->chip->is_ax200()) return;
+    // negotiated yet, so wait for the response AID and the next TIM beacon.
+    if (d->ac || d->chip->mvm_aggregation) return;
     d->promisc_mgmt = promisc_mgmt;
 
     const bool have_bssid = nic_mac_valid(d->cur_bssid);
@@ -2504,29 +2504,19 @@ void kick_8265(void* ctx) {
     d->ac->dirty = false;
 }
 
-bool configure_mvm_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
+bool configure_8265_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (!d->ap_sta_added || win > (d->ax_ba ? d->ax_ba->capacity() : wifi::BlockAck::window)) return false;
+    if (!d->ap_sta_added || win > wifi::BlockAck::window) return false;
+    auto& ac = *d->ac;
     auto& tr = d->trans;
     AddStaCmdV10 sta{};
     sta.add_modify = kStaModeModify;
     if (!tx) {
-        if (d->chip->is_ax200()) {
-            // RX_BAID_ALLOCATION_CONFIG_CMD v2, AP station mask, TID 0.
-            uint32_t cmd[4]{abi::cpu_to_le32(win ? 0 : 2), abi::cpu_to_le32(1u << kStaIdAp), 0,
-                            abi::cpu_to_le32(ssn | (win << 16))};
-            uint8_t id[4]{};
-            uint32_t len = sizeof(id);
-            return tr.send_cmd(make_cmd_id(kGrpDataPath, 0x16), cmd, sizeof(cmd), id, &len) &&
-                   (!win || (len >= 4 && abi::rd_le32(id) < 32));
-        }
         sta.modify_mask = win ? 8 : 16; // add/remove immediate BA, TID zero
         sta.add_immediate_ba_ssn = abi::cpu_to_le16(ssn);
         sta.rx_ba_window = abi::cpu_to_le16(win);
         return tr.send_cmd(kCmdAddSta, &sta, sizeof(sta));
     }
-    if (!d->ac) return false;
-    auto& ac = *d->ac;
     auto& q = tr.txq[2];
     ScdTxqCfgCmd cfg{};
     cfg.scd_queue = q.hw_qid;
@@ -2576,12 +2566,12 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
     const bool is_bcast = (frame[4] & 1u) != 0u;
     const bool have_bssid = nic_mac_valid(d->cur_bssid);
     const bool is_ap_unicast = (!is_bcast && have_bssid);
-    // DQA queue 5 belongs to the selected AP. Scan passively until ADD_STA.
-    if (d->chip->is_8265() && (!d->ap_sta_added || __builtin_memcmp(frame + 4, d->cur_bssid, 6))) return false;
-    const bool use_data_rate = (!is_mgmt && is_ap_unicast && (d->associated || (d->chip->is_ax200() && d->aid)));
-    const bool use_fw_rs     = use_data_rate && d->rate_scale_ready && (!d->ax_ba || (fc & 0x80u));
+    // Wait for ADD_STA before sending to the selected AP.
+    if (d->ac && (!d->ap_sta_added || __builtin_memcmp(frame + 4, d->cur_bssid, 6))) return false;
+    const bool ax = d->chip->is_ax200() && d->chip->mvm_aggregation;
+    const bool use_data_rate = !is_mgmt && is_ap_unicast && (d->associated || (ax && d->aid));
+    const bool use_fw_rs = use_data_rate && !d->ac && d->rate_scale_ready && (!ax || (fc & 0x80u));
 
-    // Queue 2 carries 8265 aggregates or Gen 2+ per-station data.
     const bool qos = d->ac && !is_mgmt && (fc & 0x80u);
     const bool aggregate = qos && d->ac->ba.tx;
     const bool per_sta = d->chip->trans >= TransGen::kGen2 && is_ap_unicast && d->ap_txq_ready;
@@ -2593,12 +2583,12 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
                                       ? 0u
                                       : make_tx_rate_n_flags(*d->chip, d->cur_freq_mhz,
                                                              d->valid_tx_ant, use_data_rate);
-    if (ax_data && use_data_rate && !use_fw_rs && d->ax_phy != wifi::Phy::Legacy) {
-        const unsigned i = d->ax_rate.index;
-        rate_n_flags = ((d->ax_phy == wifi::Phy::Vht ? 3u : 2u) << 8) |
-                       (i < 8 ? i : 16 + i - 4) | (ac8265::width_code(d->ax_channel.width) << 11) |
+    if (ax_data && use_data_rate && !use_fw_rs && d->ax.phy != wifi::Phy::Legacy) {
+        const unsigned i = d->ax.rate.index;
+        rate_n_flags = ((d->ax.phy == wifi::Phy::Vht ? 3u : 2u) << 8) |
+                       (i < 8 ? i : 16 + i - 4) | (ac8265::width_code(d->ax.channel.width) << 11) |
                        ((i < 8 ? (d->valid_tx_ant & -d->valid_tx_ant) : 3u) << 14);
-        d->ax_sent[d->trans.txq[txq_idx].write_ptr % kTxRingCount] = i;
+        d->ax.sent[d->trans.txq[txq_idx].write_ptr % kTxRingCount] = i;
     }
     uint32_t offload_assist = static_cast<uint32_t>((mac_hdr_len / 2u) << kTxOffldMhSizeShift);
     // An A-MSDU immediately follows the QoS header. Pad ordinary QoS data
@@ -2771,15 +2761,16 @@ bool mvm_mld_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
 
         if (pkt.group_id == kGrpLegacy && pkt.cmd_id == kCmdRxMpdu) {
             if (decode_rx_mpdu(d, pkt, frame_out, len_out, rssi_dbm_out)) {
-                if (d->chip->is_ax200() && d->aid && !d->associated && *len_out >= 36 &&
+                if (d->aid && !d->associated && *len_out >= 36 &&
                     (*frame_out)[0] == 0x80 && !__builtin_memcmp(*frame_out + 16, d->cur_bssid, 6)) {
                     const auto* b = *frame_out;
                     for (size_t i = 36; i + 2 <= *len_out; i += 2 + b[i+1]) {
                         if (i + 2 + b[i+1] > *len_out) break;
                         if (b[i] != 5 || b[i+1] < 4 || !b[i+3]) continue;
                         const uint32_t interval = abi::rd_le16(b + 32);
-                        const uint32_t delta = interval * b[i+2] * 1024;
-                        const uint32_t gp2 = abi::rd_le32(pkt.payload + offsetof(RxMpduDescV1, gp2_on_air_rise));
+                        if (!interval || b[i+2] >= b[i+3]) break;
+                        const uint32_t delta = interval * b[i+2] * 1024u;
+                        const uint32_t gp2 = d->ac ? d->rx_gp2 : abi::rd_le32(pkt.payload + offsetof(RxMpduDescV1, gp2_on_air_rise));
                         auto& t = d->timing;
                         t.bi = abi::cpu_to_le32(interval);
                         t.dtim_interval = abi::cpu_to_le32(interval * b[i+3]);
@@ -2823,8 +2814,8 @@ void mvm_mld_rx_repost(void* ctx, uint32_t token) {
     // Return the beacon buffer before submitting a synchronous command.
     if (d->timing.is_assoc && !d->associated) {
         d->associated = true;
-        if (mvm_send_mac_ctx(d, kCtxtActionModify)) stop_channel_protection(d);
-        else d->associated = false;
+        if (!mvm_send_mac_ctx(d, kCtxtActionModify)) d->associated = false;
+        else if (!d->ac) stop_channel_protection(d);
     }
 }
 
@@ -3039,17 +3030,17 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
                                                      ((ch.streams - 1u) << 28));
                 if (!dev->trans.send_cmd(kCmdAddSta, &sta, sizeof(sta))) return false;
             }
-            dev->ax_channel = ch;
-            dev->ax_phy = mode;
-            dev->ax_last_rate = 0;
+            dev->ax.channel = ch;
+            dev->ax.phy = mode;
+            dev->ax.last_rate = 0;
             dev->rate_scale_ready = mode != wifi::Phy::Legacy && dev->fw_api_ver == 77 && send_tlc_config(dev, kStaIdAp);
-            dev->ax_rate.reset(ch.streams == 2 ? 0xfff : 0xff);
+            dev->ax.rate.reset(ch.streams == 2 ? 0xfff : 0xff);
             return true;
         };
         radio.tx_rate = [](void* ctx) -> uint16_t {
             const auto* dev = static_cast<MvmMldDev*>(ctx);
             // Gen2 TX responses and compressed BA carry the firmware rate in v2 format.
-            const auto rate = dev->ax_last_rate;
+            const auto rate = dev->ax.last_rate;
             if (dev->rate_scale_ready && rate) {
                 const unsigned mod = (rate >> 8) & 7, width = (rate >> 11) & 7, mcs = rate & 15;
                 if ((mod == 2 || mod == 3) && width < 3 && mcs <= 9) {
@@ -3063,18 +3054,29 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
                 }
                 if (mod == 1) return ac8265::kMbps[rate & 7];
             }
-            return dev->ax_phy == wifi::Phy::Legacy ? 24 : ac8265::mbps(dev->ax_rate.index, dev->ax_channel.width);
+            return dev->ax.phy == wifi::Phy::Legacy ? 24 : ac8265::mbps(dev->ax.rate.index, dev->ax.channel.width);
         };
         auto* mem = usr::malloc(sizeof(MvmMldDev::AxBlockAck));
         if (!mem) return fail_cleanup();
-        radio.ba = d->ax_ba = new (mem) MvmMldDev::AxBlockAck{};
-        radio.configure_ba = configure_mvm_ba;
+        radio.ba = d->ax.ba = new (mem) MvmMldDev::AxBlockAck{};
+        radio.configure_ba = [](void* ctx, bool tx, uint16_t ssn, unsigned win) {
+            auto* dev = static_cast<MvmMldDev*>(ctx);
+            if (tx || !dev->ap_sta_added || !dev->trans.fw_alive || win > dev->ax.ba->capacity()) return false;
+            // RX_BAID_ALLOCATION_CONFIG_CMD v2, AP station mask, TID 0.
+            uint32_t cmd[4]{abi::cpu_to_le32(win ? 0 : 2), abi::cpu_to_le32(1u << kStaIdAp), 0,
+                            abi::cpu_to_le32(ssn | (win << 16))};
+            uint8_t id[4]{};
+            uint32_t len = sizeof(id);
+            return dev->trans.send_cmd(make_cmd_id(kGrpDataPath, 0x16), cmd, sizeof(cmd), id, &len) &&
+                   (!win || (len >= 4 && abi::rd_le32(id) < 32));
+        };
         if (d->fw_api_ver == 77) {
             d->sta_key_size = 76; // ADD_STA_KEY v3
             radio.firmware_pn = radio.rx_mic_stripped = true;
         }
         radio.prefer_strong_5ghz = true;
         radio.ampdu_64k = true;
+        radio.vht_tx_mcs9 = true;
         radio.large_amsdu_tx = true;
         radio.tx_busy = [](void* ctx) {
             const auto& q = static_cast<MvmMldDev*>(ctx)->trans.txq[2];
@@ -3115,7 +3117,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         if (!mem) return fail_cleanup();
         d->ac = new (mem) Ac8265{};
         radio.ba = &d->ac->ba;
-        radio.configure_ba = configure_mvm_ba;
+        radio.configure_ba = configure_8265_ba;
         radio.kick_ba = kick_8265;
         radio.prefer_5ghz = true;
         radio.passive_scan = true;

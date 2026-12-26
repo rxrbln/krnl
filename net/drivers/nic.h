@@ -127,8 +127,6 @@ struct NicDev {
     // Opt in to a larger receive window and short cumulative ACK batches
     // while the data queue still has outstanding frames.
     bool (*defer_bulk_ack)(const NicDev* self) = nullptr;
-    // Optional hint to pause new bulk TCP data while the NIC drains.
-    bool (*tx_congested)(const NicDev* self) = nullptr;
     void (*tx_frame)(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) = nullptr;
     // Optional zero-copy scatter-gather TX with hardware CSUM/TSO offload: hdr + p1 + p2 copied directly to DMA.
     bool (*tx_frame_iov)(NicDev* self, abi::IoRing& ring,
@@ -137,6 +135,8 @@ struct NicDev {
                          const uint8_t* p2, size_t len2,
                          const TxOffload* offload) = nullptr;
     bool (*tx_frame_direct)(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) = nullptr;
+    // Optional hint to pause new bulk TCP data while the NIC drains.
+    bool (*tx_congested)(const NicDev* self) = nullptr;
     // Optional batched doorbells: called once after a burst of tx_frame* / rx_repost calls.
     void (*tx_kick)(NicDev* self) = nullptr;
     void (*rx_kick)(NicDev* self) = nullptr;

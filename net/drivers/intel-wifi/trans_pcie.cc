@@ -895,8 +895,9 @@ bool IwlTrans::alloc_rings() {
     const bool gen2 = is_gen2_plus(chip);
     const bool gen3 = is_gen3_plus(chip);
     const bool tfh = uses_tfh(chip);
+    watch_fw = watch_fw || chip->mvm_aggregation;
 
-    for (auto& q : txq) q.stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
+    for (auto& q : txq) q.stride = chip->uses_split_init() ? k8265BufferSize : kTxBufSize;
     txq[0].hw_qid = gen2 ? kCmdQueueGen2 : kCmdQueueGen1;
     txq[1].hw_qid = gen2 ? kDataQueueGen2 : kDataQueueGen1;
     txq[2].hw_qid = gen2 ? (kDataQueueGen2 + 1u) : 0u;
@@ -1422,7 +1423,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
 
 bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
                         uint8_t* resp_out, uint32_t* resp_len_out, uint32_t timeout_ms) {
-    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va || (chip->is_ax200() && !fw_alive)) {
+    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va) {
         ++cmd_err;
         return false;
     }
@@ -1430,6 +1431,10 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     // the shared network service on every remaining channel of a scan.
     if (cmd_stalled) return false;
 
+    if (watch_fw && !fw_alive) {
+        ++cmd_err;
+        return false;
+    }
     const uint8_t group_id = static_cast<uint8_t>((cmd_id >> 8) & 0xFFu);
     const uint8_t opcode = static_cast<uint8_t>(cmd_id & 0xFFu);
     const bool use_wide = wide_cmd || group_id != 0u;
@@ -1440,7 +1445,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         return false;
     }
     const uint32_t stride = txq[0].stride;
-    if (len > stride - hdr_size || (chip->is_8265() && len + hdr_size >= k8265BufferSize)) {
+    if (len > stride - hdr_size || (chip->uses_split_init() && len + hdr_size >= k8265BufferSize)) {
         ++cmd_err;
         return false;
     }
@@ -1527,7 +1532,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         if (cmd_replied) break;
 
         ack_irq();
-        if (chip->is_ax200() && !fw_alive) {
+        if (watch_fw && !fw_alive) {
             waiting_cmd = false;
             ++cmd_err;
             return false;
@@ -1553,10 +1558,10 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         return true;
     }
 
-    if (chip->is_ax200()) cmd_stalled = true;
-    if (chip->is_8265() || chip->is_ax200()) {
+    if (chip->is_8265() || chip->mvm_aggregation) {
         usr::KlogLine(*ring).s("iwlwifi: command timeout ").x(cmd_id, 4);
     }
+    if (chip->is_ax200()) cmd_stalled = true;
     ++cmd_err;
     return false;
 }
@@ -1597,10 +1602,10 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                              const uint8_t* frame80211, uint32_t frame_len,
                              uint32_t txq_idx) {
     if (!mmio || !tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
-    if (chip->is_ax200() && !fw_alive) return false;
     if (txq_idx != 1u && txq_idx != 2u) {
         txq_idx = 1u;
     }
+    if (watch_fw && !fw_alive) return false;
     if (txq_idx == 2u && (!txq[2].tfd_va || !txq[2].bufs_va)) {
         txq_idx = 1u;
     }
@@ -1838,7 +1843,7 @@ bool IwlTrans::pop_rx(RxPacket& out) {
     rx_offset = 0;
     // FH can pack several notifications into one RBD. Keep hardware ownership
     // withheld until the consumer has finished with the final payload.
-    if ((chip->is_ax200() || chip->is_8265()) && frame_len >= 4u && next + 8u <= kRxBufSize) {
+    if ((chip->is_8265() || chip->mvm_aggregation) && frame_len >= 4u && next + 8u <= kRxBufSize) {
         const uint32_t len = abi::rd_le32(rx_bufs_va + slot * kRxBufSize + next) & kFhRscsrFrameSizeMask;
         if (len >= 4u && next + 4u + len <= kRxBufSize) rx_offset = next;
     }
@@ -1865,7 +1870,7 @@ void IwlTrans::repost_rx(uint32_t slot) {
     if (rx_offset && (chip->is_ax200() || slot == rx_read)) return;
 
     const uint64_t buf_pa = rx_bufs_pa + static_cast<uint64_t>(slot) * kRxBufSize;
-    if (chip->is_8265() || chip->is_ax200()) __builtin_memset(rx_bufs_va + slot * kRxBufSize, 0, kRxBufSize);
+    if (chip->is_8265() || chip->mvm_aggregation) __builtin_memset(rx_bufs_va + slot * kRxBufSize, 0, kRxBufSize);
     else abi::wr_le32(rx_bufs_va + slot * kRxBufSize, kFhRscsrFrameInvalid);
 
     const uint32_t bd_idx = rx_write & (rx_count - 1u);
@@ -1898,14 +1903,12 @@ void IwlTrans::ack_irq() {
     const uint32_t inta = r32(mmio, kCsrInt);
     const uint32_t fh = r32(mmio, kCsrFhIntStatus);
     if (inta != 0u && !is_hw_error_val(inta)) {
-        // A fatal interrupt stops the command and data queues until the
-        // next ALIVE. Don't submit more work or time out on teardown.
-        if (chip->is_ax200() && fw_alive && (inta & (kCsrIntBitSwErr | kCsrIntBitHwErr))) {
-            fw_alive = false;
-            usr::KlogLine(*ring).s("iwlwifi: AX200 firmware error ").x(inta);
-        }
         w32(mmio, kCsrInt, inta);
         ++irq_count;
+        if (fw_alive && (inta & (kCsrIntBitSwErr | kCsrIntBitHwErr)) && watch_fw) {
+            fw_alive = false;
+            usr::KlogLine(*ring).s("iwlwifi: ").s(chip->name).s(" firmware error ").x(inta);
+        }
     }
     if (fh != 0u && !is_hw_error_val(fh)) {
         w32(mmio, kCsrFhIntStatus, fh);

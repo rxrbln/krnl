@@ -56,9 +56,12 @@ struct ChipInfo {
     uint8_t     has_6ghz : 1;
     uint8_t     is_cnvi  : 1;
     uint8_t     use_tfh  : 1;
-    uint8_t     pad      : 4;
+    uint8_t     mvm_aggregation : 1;
+    uint8_t     pad      : 3;
 
+    bool uses_split_init() const { return is_8265() || (is_7260() && mvm_aggregation); }
     bool is_8265() const { return device_id == 0x24FDu; }
+    bool is_7260() const { return device_id == 0x08B1u || device_id == 0x08B2u; }
     bool is_ax200() const { return device_id == 0x2723u; }
 };
 
@@ -376,6 +379,7 @@ struct IwlTrans {
     uint8_t         mac[6]{};
     bool            rf_killed = false;
     bool            fw_alive = false;
+    bool            watch_fw = false; // Stop queue submissions after a fatal firmware interrupt.
     bool            wide_cmd = false;
 
     // DMA rings (allocated via nic_dma_alloc)
