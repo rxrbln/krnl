@@ -1,5 +1,8 @@
 # Bluetooth bonds
 
+Graphical and interactive boots start `bt-srv` when USB enumeration finds
+a Bluetooth interface.
+
 Run control commands as root. After pairing, check the bond list with
 `cat /dev/bt/hci0/devices`. Use `echo unpair <address> > /dev/bt/hci0/ctl`
 with the peer address substituted to remove its Classic and LE keys. Unpair

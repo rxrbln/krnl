@@ -277,6 +277,26 @@ bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
     return false;
 }
 
+#if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
+bool has_usb_bluetooth(abi::IoRing& ring) {
+    usr::Vec<char> devices;
+    if (!usr::read_all(ring, "/dev/usb/devices", devices)) return false;
+    const char* entry = devices.data();
+    while (*entry) {
+        if (starts_with(entry, " classes=")) {
+            entry += sizeof(" classes=") - 1;
+            for (; *entry && *entry != '\n'; ++entry) {
+                if (starts_with(entry, ":e001") &&
+                    (!entry[5] || entry[5] == ',' || entry[5] == '\n')) return true;
+            }
+        } else {
+            ++entry;
+        }
+    }
+    return false;
+}
+#endif
+
 #ifdef KRNL_POSIX_SHELL
 constexpr bool kPosixShell = true; // the shell that a login starts
 #else
@@ -1011,6 +1031,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
     if (daemons[4].pid >= 0) wait_for_service(ring, "/dev/drivers", daemons[4].pid);
     (void)file_contains(ring, "/dev/drivers", "\n");
+    if (usb.pid >= 0) {
+        wait_for_service(ring, "/dev/usb/devices");
+        if (has_usb_bluetooth(ring)) {
+            ManagedSvc& bt = daemons[13];
+            bt.pid = spawn_with_caps(ring, bt.name, bt.caps, abi::kSpawnServer);
+        }
+    }
 #endif
     if (pine_audio
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
@@ -1052,6 +1079,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             supervise_daemon(ring, daemons[2], restarts);
             supervise_daemon(ring, auth, restarts);
             supervise_daemon(ring, usb, restarts);
+            supervise_daemon(ring, daemons[13], restarts);
             for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts); // also reaps one without a driver
             continue;
         }
