@@ -181,7 +181,8 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
 }
 
 bool Interpreter::raise_fault(uint32_t vec, bool has_err, uint32_t err) {
-    if (!_machine.vm().software() || !(_g.cr0 & kCr0Pe) || (_machine.firmware() && _machine.firmware()->linux_user())) return false;
+    if (!_machine.vm().software() || (_machine.firmware() && _machine.firmware()->linux_user())) return false;
+    if (!(_g.cr0 & kCr0Pe) && has_err) return false;
     _fault = true, _fault_vec = vec, _fault_has_err = has_err, _fault_err = err;
     return false;
 }
@@ -1769,6 +1770,22 @@ bool Interpreter::run(uint64_t until, bool masked) {
                             _fault = false;
                             if (deliver_pm(vec, has_err, err, _g.rip)) {
                                 any = true, probe_jit = true;
+                                continue;
+                            }
+                        }
+                    } else if (continuous && !(_g.cr0 & kCr0Pe) && _fault) {
+                        const uint32_t vec = _fault_vec;
+                        _fault = false, _ok = true;
+                        const uint16_t to_ip = static_cast<uint16_t>(load(vec * 4u, 2));
+                        const uint16_t to_cs = static_cast<uint16_t>(load(vec * 4u + 2u, 2));
+                        if (to_ip | to_cs) {
+                            push(2, _g.rflags & 0xFFFFu);
+                            push(2, _g.cs.selector);
+                            push(2, _g.rip & 0xFFFFu);
+                            if (_ok && load_seg(kCs, to_cs)) {
+                                _g.rflags &= ~(kEflagsIf | kEflagsTf);
+                                _g.rip = to_ip;
+                                any = true, probe_jit = true, _last = true;
                                 continue;
                             }
                         }
