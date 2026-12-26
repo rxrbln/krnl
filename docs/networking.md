@@ -336,7 +336,12 @@ The Intel Wireless-AC 8265 (`8086:24fd`, `iwlmvm`) uses API 36 firmware.
 The Intel Dual Band Wireless-AC 7260 (`8086:08b1`, `8086:08b2`) looks for
 `iwlwifi-7260-17.ucode` first, then tries APIs 16 through 14. The 8265
 uses `iwlwifi-8265-36.ucode`. For each filename the driver
-checks `/nfs/firmware`, `/lib/firmware` and `/ext2/lib/firmware` in order.
+checks `/nfs/firmware`, `/lib/firmware`, `/ext2/lib/firmware` and `/boot` in order.
+The x86-64 boot images include Intel 7260 API 17 firmware in `/boot`, so the
+7260 can start from a standalone PXE boot. The unmodified firmware is version
+17.bfb58538.0 from [linux-firmware 20251125](https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware.git/+/refs/tags/20251125/intel/iwlwifi/iwlwifi-7260-17.ucode).
+The image carries the [Intel redistribution notice](../lib/firmware/LICENCE.iwlwifi_firmware)
+at `/boot/LICENCE.iwlwifi_firmware`.
 
 The 7260 boots its INIT image to read the MAC address and channel table
 and collect calibration data. After a reset the driver loads the regular

@@ -29,6 +29,21 @@ g_mod_net_srv_start:
     .incbin "net-srv.elf"
 g_mod_net_srv_end:
 
+#if defined(__x86_64__)
+.balign 16
+.global g_mod_iwlwifi_7260_start
+.global g_mod_iwlwifi_7260_end
+g_mod_iwlwifi_7260_start:
+    .incbin "lib/firmware/iwlwifi-7260-17.ucode"
+g_mod_iwlwifi_7260_end:
+
+.global g_mod_iwlwifi_licence_start
+.global g_mod_iwlwifi_licence_end
+g_mod_iwlwifi_licence_start:
+    .incbin "lib/firmware/LICENCE.iwlwifi_firmware"
+g_mod_iwlwifi_licence_end:
+#endif
+
 #ifdef KRNL_BOOT_TOOLS
 #define TOOL_FILE(file) #file
 #ifdef __hppa__

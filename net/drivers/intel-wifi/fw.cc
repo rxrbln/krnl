@@ -512,6 +512,7 @@ bool load_fw_file(abi::IoRing& ring, const char* filename, usr::Vec<char>& out) 
         "/nfs/firmware/",
         "/lib/firmware/",
         "/ext2/lib/firmware/",
+        "/boot/",
     };
 
     char path[160];
