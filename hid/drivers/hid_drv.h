@@ -54,12 +54,14 @@ struct SynapticsInfo {
     uint32_t id = 0, caps = 0, ext = 0;
     bool valid = false, has_ext = false, restored = false;
 
+    bool syn3027() const { return valid && has_ext && id == 0x014718 && caps == 0xD00123 && ext == 0x027C00; }
     bool multifinger() const { return valid && (caps & 0x800002u) == 0x800002u; }
     bool advanced() const { return has_ext && (ext & (1u << 19)); }
     bool image_sensor() const { return has_ext && (ext & (1u << 11)); }
 };
 
 int32_t probe_synaptics(const EventSink& sink);
+void start_syn3027(abi::IoRing& ring, const EventSink& sink);
 
 struct SynTrial {
     bool active = false, pending = false, started = false;
@@ -75,6 +77,9 @@ int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool po
 
 struct Ps2AuxStats {
     SynTrial trial{};
+    bool mux = false;
+    uint32_t stick = 0, scroll = 0, horizontal = 0, left = 0, right = 0;
+    uint32_t taps[3]{};
     SynapticsInfo syn{};
     bool ack = false;
     bool stream_ack = false;
