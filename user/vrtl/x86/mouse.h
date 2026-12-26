@@ -19,6 +19,9 @@ public:
     void install(); // its code in the ROM, and the vector of its interrupt
     void call(Machine& machine, abi::x86::VmRegs& g);      // INT 33h
     void interrupt(Machine& machine, abi::x86::VmRegs& g); // the OUT of its interrupt handler: sets up the call of the program's
+    void set_callback(uint16_t mask, uint16_t segment, uint16_t offset);
+    void save_state(uint32_t linear_at) const;
+    void restore_state(uint32_t linear_at);
     // From the screen: where the pointer is in a picture of that size, and the buttons that are down
     void moved(Machine& machine, int32_t x, int32_t y, uint32_t width, uint32_t height, uint32_t buttons);
     // Where to draw the pointer in such a picture; false: it is hidden

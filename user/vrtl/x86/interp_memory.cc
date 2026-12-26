@@ -159,10 +159,12 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
     if (_machine.firmware() && _machine.firmware()->linux_user()) return (s.base + offset) & 0xFFFFFFFFu;
     constexpr uint16_t kPresent = 0x80, kCode = 8, kDown = 4, kAccess = 2; // writable data, readable code
     const bool real = !(_g.cr0 & kCr0Pe) || (_g.rflags & kEflagsVm), code = s.attrib & kCode;
+    const bool was_ok = _ok;
     if (!real && (!(s.attrib & kPresent) || (write ? code || !(s.attrib & kAccess) : code && !(s.attrib & kAccess)))) _ok = false;
     const uint64_t last = offset + bytes - 1u;
     if (!real && !code && (s.attrib & kDown)) _ok = _ok && offset > s.limit && last <= (s.attrib & kSegDefault32 ? 0xFFFFFFFFu : 0xFFFFu);
     else _ok = _ok && last <= s.limit;
+    if (was_ok && !_ok && !real) raise_fault(seg == kSs ? 12u : kVecGp, true, 0);
     return (s.base + offset) & 0xFFFFFFFFu;
 }
 

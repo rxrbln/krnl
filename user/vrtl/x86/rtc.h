@@ -10,6 +10,7 @@ namespace vrtl {
 
 class Rtc {
 public:
+    void set_memory(uint64_t ram_bytes);
     void io(uint16_t port, bool in, uint8_t& v);
 
 private:

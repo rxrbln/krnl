@@ -91,6 +91,15 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         set_regs(g);
         r.rip = g.rip;
     };
+    if ((g.cr0 & kCr0Pe) && _machine.firmware() && !_machine.firmware()->linux_user()) {
+        uint32_t vec = 0, err = 0;
+        if (_interpreter.take_fault(vec, err)) {
+            r.exit.reason = abi::kVmExitFault;
+            r.exit.mmio_gpa = vec;
+            r.exit.vendor_info1 = err;
+            return true;
+        }
+    }
     if (p) {
         if ((g.cr0 & kCr0Pe) && _machine.firmware() && !_machine.firmware()->linux_user()) {
             // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.

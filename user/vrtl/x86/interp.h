@@ -38,6 +38,11 @@ public:
     Jit& jit() { return _jit; }
     JitState& state() { return _state; }
     bool if_flag() const { return (_g.rflags & 0x200ull) != 0; }
+    bool take_fault(uint32_t& vec, uint32_t& err) {
+        if (!_fault) return false;
+        _fault = false, vec = _fault_vec, err = _fault_err;
+        return true;
+    }
 
 private:
     friend class Jit;

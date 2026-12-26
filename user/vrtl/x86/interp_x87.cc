@@ -308,6 +308,8 @@ bool Interpreter::step_x87(const Insn& in) {
             _x87.clear_exceptions(); // FNCLEX
         } else if (reg == 4 && rm == 3) {
             _x87.reset(); // FNINIT
+        } else if (reg == 4 && (rm == 0 || rm == 1 || rm == 4)) {
+            // FNENI (DB E0), FNDISI (DB E1), FNSETPM (DB E4): legacy 8087/287 NOPs on 387+
         } else if (reg == 5 || reg == 6) {
             set_eflags_cc(_g.rflags, _x87.reg(0), _x87.reg(rm)); // FUCOMI / FCOMI
         } else {

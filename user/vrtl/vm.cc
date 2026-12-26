@@ -147,8 +147,10 @@ bool Vm::set_regs(const abi::x86::VmRegs& r) {
     abi::x86::VmSeg* const segs[] = {&_soft_regs.cs, &_soft_regs.ds, &_soft_regs.es, &_soft_regs.ss, &_soft_regs.fs, &_soft_regs.gs};
     if (_soft_regs.cr0 & hw::kCr0Pe) {
         if (!_ldt.empty()) {
-            for (abi::x86::VmSeg* s : segs)
-                if ((s->selector & 4u) && !decode_ldt(s->selector, *s)) *s = {s->selector, 0, 0, 0};
+            for (abi::x86::VmSeg* s : segs) {
+                if ((s->selector & 0xFFFCu) == 0x0040u) *s = {s->selector, static_cast<uint16_t>(hw::kSegData16 | 0x60u), 0xFFFFu, 0x400u};
+                else if ((s->selector & 4u) && !decode_ldt(s->selector, *s)) *s = {s->selector, 0, 0, 0};
+            }
         }
     } else {
         for (abi::x86::VmSeg* s : segs)

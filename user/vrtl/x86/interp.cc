@@ -92,6 +92,10 @@ bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16) {
         return true;
     }
     if ((sel & 4u) && _machine.firmware()) return _machine.vm().decode_ldt(sel, out);
+    if ((sel & 0xFFFCu) == 0x0040u && _machine.firmware() && !_machine.firmware()->linux_user()) {
+        out = {sel, static_cast<uint16_t>(kSegData16 | 0x60u), 0xFFFFu, 0x400u}; // DPMI BIOS Data Area selector 0040h
+        return true;
+    }
     const abi::x86::VmSeg& tbl = (sel & 4u) ? _g.ldtr : _g.gdtr;
     const uint32_t off = sel & 0xFFF8u;
     const bool lma = (_g.efer & kEferLma) != 0;
@@ -120,8 +124,8 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
     if (_g.cr0 & kCr0Pe) {
         if (!_machine.vm().software()) return false;
         const bool lma = (_g.efer & kEferLma) != 0;
-        if (seg == kCs && (sel & 0xFFFCu) == 0) return false;
-        if (seg == kSs && (sel & 0xFFFCu) == 0 && !lma) return false;
+        if (seg == kCs && (sel & 0xFFFCu) == 0) return raise_fault(kVecGp, true, 0);
+        if (seg == kSs && (sel & 0xFFFCu) == 0 && !lma) return raise_fault(kVecGp, true, 0);
         if (_machine.firmware() && _machine.firmware()->linux_user() && _machine.firmware()->user_segment(sel, next)) {
             if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
             *s[seg] = next;
@@ -132,7 +136,7 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
             }
             return true;
         }
-        if (!read_desc(sel, next)) return false;
+        if (!read_desc(sel, next)) return raise_fault(kVecGp, true, sel & 0xFFFCu);
         if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
         *s[seg] = next;
         if (seg == kCs) {
@@ -158,7 +162,7 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
             if (limit < kMost) return 0u;
             linear(seg, 0, 1, write);
             const bool ok = _ok;
-            _ok = true;
+            _ok = true, _fault = false;
             return ok ? static_cast<uint32_t>(limit - (kMost - 2u)) : 0u;
         };
         JitState::Segment& js = _state.segments[seg];
@@ -177,7 +181,7 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
 }
 
 bool Interpreter::raise_fault(uint32_t vec, bool has_err, uint32_t err) {
-    if (!_machine.vm().software() || _machine.firmware() || !(_g.cr0 & kCr0Pe)) return false;
+    if (!_machine.vm().software() || !(_g.cr0 & kCr0Pe) || (_machine.firmware() && _machine.firmware()->linux_user())) return false;
     _fault = true, _fault_vec = vec, _fault_has_err = has_err, _fault_err = err;
     return false;
 }
@@ -295,7 +299,8 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     uint32_t v = static_cast<uint32_t>(_g.rax & low(in.size));
     if (port == kVideoPort && !input && _machine.firmware()) {
         _machine.firmware()->video_service(_machine, _g, static_cast<uint8_t>(v));
-        flush();
+        flush_tlb();
+        if (_jit.has_code_bytes(Vga::kWindow, Vbe::kBank)) _jit.invalidate_code();
         return true;
     }
     if (_machine.port_io(port, input, in.size, v)) flush();
@@ -1560,7 +1565,7 @@ void Interpreter::set_shape() {
             if (limit < kMost) return 0u;
             linear(static_cast<Seg>(i), 0, 1, write); // the rights, and segments that grow down fail
             const bool ok = _ok;
-            _ok = true;
+            _ok = true, _fault = false;
             return ok ? static_cast<uint32_t>(limit - (kMost - 2u)) : 0u;
         };
         JitState::Segment& s = _state.segments[i];
@@ -1659,9 +1664,17 @@ bool Interpreter::run(uint64_t until, bool masked) {
     const bool ring3 = (_g.cr0 & kCr0Pe) && (_g.ss.attrib >> 5 & 3u) == 3 && ports_allowed();
     _insns.resize(kInsns);
     const uint32_t map_gen = _machine.vm().map_generation();
-    if (_pages[0].empty() || (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen) {
+    const bool paging_changed = ((_g.cr0 ^ _tlb_cr0) & (kCr0Pg | kCr0Wp)) != 0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer;
+    if (_pages[0].empty() || (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) || paging_changed) {
         _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer;
         flush();
+    } else if (map_gen != _tlb_map_gen) {
+        _tlb_cr0 = _g.cr0;
+        flush_tlb();
+        if (!_machine.vm().software() || _jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
+    } else if (_g.cr0 != _tlb_cr0) {
+        _tlb_cr0 = _g.cr0;
+        if (!_machine.vm().software()) _jit.invalidate_code();
     } else if (!_machine.vm().software()) {
         _jit.invalidate_code();
     }

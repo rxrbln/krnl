@@ -45,6 +45,7 @@ void Dpmi::enter(abi::x86::VmRegs& g) {
     _real_stack = g.es.selector, _psp = _dos.psp();
     _table.assign(kFirstSelector, 0), _used.assign(kFirstSelector, 0);
     _memory.free_all(HighMemory::kDpmi), _saved.clear();
+    _mouse_handler = {}, _mouse_mask = 0;
     for (Callback& c : _callbacks) c = {};
     for (uint32_t i = 0; i < std::size(_vectors); ++i) _vectors[i] = {kHostSelector, kDpmiHalts + i};
     for (uint32_t i = 0; i < std::size(_exceptions); ++i) _exceptions[i] = {kHostSelector, kDpmiHalts + kDefaultException + i};
@@ -79,6 +80,7 @@ void Dpmi::stub(abi::x86::VmRegs& g, uint32_t index) {
     if (!_active) return;
     if (index == kToProtected) return switch_mode(g, true);
     if (index == kRealReturn) return real_return(g);
+    if (index == kMouseCallback) return mouse_callback(g);
     if (index >= kFirstCallback && index < kFirstCallback + kDpmiCallbacks) callback(g, index - kFirstCallback);
 }
 
@@ -95,6 +97,8 @@ void Dpmi::end(abi::x86::VmRegs& g, uint8_t code) {
     _vm.put(linear(_psp, kPspEnv), _environment);
     _active = false;
     _saved.clear();
+    _mouse_handler = {}, _mouse_mask = 0;
+    if (Mouse* const m = _dos.mouse()) m->set_callback(0, 0, 0);
     g.ds = g.es = g.fs = g.gs = segment(_psp);
     g.rflags = kEflagsFixed;
     enter_real(g, kRom, 0x21 * kStub, true);

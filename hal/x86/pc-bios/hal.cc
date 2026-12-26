@@ -1841,6 +1841,7 @@ bool vm86_set_descriptor_op(Vm86Vm& vm, uint32_t index, uint64_t d) {
 
 // A selector as the CPU has it loaded; without attributes if it would not load
 abi::VmSeg vm_segment(const Vm86Vm& vm, uint32_t selector) {
+    if ((selector & 0xFFFCu) == 0x0040u) return {static_cast<uint16_t>(selector), 0x00F3u, 0xFFFFu, 0x400u}; // DPMI BDA 0040h
     abi::VmSeg s{static_cast<uint16_t>(selector), 0, 0, 0};
     const uint64_t* p = (selector & 7u) == 7u ? vm_descriptor(vm, (selector & 0xFFFFu) >> 3) : nullptr;
     if (!p) return s;
@@ -2238,12 +2239,16 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     ctx_store(me.ctx);
     fpu_restore(vm.fpu);
     vm_fast_syscall(false);
+    static_assert(kGdtTls * 8u == 0x40u);
+    const GdtEntry saved_gdt8 = me.gdt[kGdtTls];
+    if (vm.protected_mode) set_gdt_entry(me.gdt[kGdtTls], 0x400u, 0xFFFFu, 0xF2u, 0x00u); // DPMI BDA selector 0040h
     if (vm.descriptors) {
         set_gdt_entry(me.gdt[kGdtLdt], kVmLdt, vm.descriptors * 8u - 1u, 0x82, 0x00);
         asm volatile("lldt %w0" : : "r"(kGdtLdt * 8u));
     }
     const bool ok = vm86_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, &run->exit);
     if (vm.descriptors) asm volatile("lldt %w0" : : "r"(0u));
+    if (vm.protected_mode) me.gdt[kGdtTls] = saved_gdt8;
     vm_fast_syscall(true);
     fpu_save(vm.fpu);
     ctx_load(me.ctx);

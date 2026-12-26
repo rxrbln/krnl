@@ -39,9 +39,9 @@ public:
     bool takes(uint32_t vector) const { return _protected || (_active && _vectors[vector].selector != kHostSelector); }
 
 private:
-    enum Stub : uint32_t { kEnter, kToProtected, kRealReturn, kSaveState, kFirstCallback };
-    enum Halt : uint32_t { kDefault, kReturn = 256, kExceptionReturn, kToReal, kSaveProtected, kDefaultException };
-    enum class Kind : uint8_t { kReflected, kCalled, kRealInterrupt, kInterrupt, kException, kCallback };
+    enum Stub : uint32_t { kEnter, kToProtected, kRealReturn, kSaveState, kMouseCallback, kFirstCallback };
+    enum Halt : uint32_t { kDefault, kReturn = 256, kExceptionReturn, kToReal, kSaveProtected, kMouseReturn, kDefaultException };
+    enum class Kind : uint8_t { kReflected, kCalled, kRealInterrupt, kInterrupt, kException, kCallback, kMouseCallback };
     static constexpr uint16_t kHostSelector = 1 << 3 | 7;
     static constexpr uint32_t kFirstSelector = 16, kSelectors = 8192;
     static constexpr uint32_t kSlices = 12, kRealSlice = 0x400, kLockedSlice = 0x1000; // stacks for calls into the other mode
@@ -104,6 +104,7 @@ private:
     void real_return(abi::x86::VmRegs& g);
     void protected_return(abi::x86::VmRegs& g, bool exception);
     void callback(abi::x86::VmRegs& g, uint32_t index);
+    void mouse_callback(abi::x86::VmRegs& g);
     void default_handler(abi::x86::VmRegs& g, uint32_t vector);
     void exception(abi::x86::VmRegs& g, uint32_t vector, uint32_t error);
     void switch_mode(abi::x86::VmRegs& g, bool to_protected);
@@ -120,9 +121,9 @@ private:
     std::vector<uint8_t> _used;
     HighMemory& _memory;
     std::vector<Saved> _saved;
-    Address _vectors[256], _exceptions[32];
+    Address _vectors[256], _exceptions[32], _mouse_handler{};
     Callback _callbacks[kDpmiCallbacks];
-    uint16_t _real_stack = 0, _locked = 0; // segment and selector
+    uint16_t _real_stack = 0, _locked = 0, _mouse_mask = 0; // segment, selector, mouse event mask
     uint32_t _locked_base = 0;
     uint16_t _environment = 0, _psp = 0;
 };

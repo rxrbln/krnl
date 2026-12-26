@@ -65,9 +65,11 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
     uint32_t width = 0, height = 0, cell = 0;
     size(machine, width, height, cell);
     if (!picture_width || !picture_height) return;
+    const uint32_t range_x = _s.max_x >= static_cast<int32_t>(width) ? static_cast<uint32_t>(_s.max_x) + 1u : width;
+    const uint32_t range_y = _s.max_y >= static_cast<int32_t>(height) ? static_cast<uint32_t>(_s.max_y) + 1u : height;
     const int16_t old_x = _s.x, old_y = _s.y;
-    _s.x = static_cast<int16_t>(x * static_cast<int32_t>(width) / static_cast<int32_t>(picture_width));
-    _s.y = static_cast<int16_t>(y * static_cast<int32_t>(height) / static_cast<int32_t>(picture_height));
+    _s.x = static_cast<int16_t>(x * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width));
+    _s.y = static_cast<int16_t>(y * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height));
     clamp();
     const int32_t dx = (_s.x - old_x) * _s.ratio_x / 8, dy = (_s.y - old_y) * _s.ratio_y / 8;
     _s.motion_x = static_cast<int16_t>(_s.motion_x + dx), _s.motion_y = static_cast<int16_t>(_s.motion_y + dy);
@@ -100,8 +102,20 @@ bool Mouse::pointer(Machine& machine, uint32_t picture_width, uint32_t picture_h
     uint32_t width = 0, height = 0, cell = 0;
     size(machine, width, height, cell);
     if (_s.hidden || !width || !height) return false;
-    x = _s.x * static_cast<int32_t>(picture_width) / static_cast<int32_t>(width), y = _s.y * static_cast<int32_t>(picture_height) / static_cast<int32_t>(height);
+    const uint32_t range_x = _s.max_x >= static_cast<int32_t>(width) ? static_cast<uint32_t>(_s.max_x) + 1u : width;
+    const uint32_t range_y = _s.max_y >= static_cast<int32_t>(height) ? static_cast<uint32_t>(_s.max_y) + 1u : height;
+    x = _s.x * static_cast<int32_t>(picture_width) / static_cast<int32_t>(range_x), y = _s.y * static_cast<int32_t>(picture_height) / static_cast<int32_t>(range_y);
     return true;
+}
+
+void Mouse::set_callback(uint16_t mask, uint16_t segment, uint16_t offset) {
+    _s.mask = mask, _s.handler[0] = offset, _s.handler[1] = segment;
+}
+
+void Mouse::save_state(uint32_t linear_at) const { _vm.put(linear_at, _s); }
+
+void Mouse::restore_state(uint32_t linear_at) {
+    if (_vm.at(linear_at, sizeof(State))) _s = _vm.get<State>(linear_at);
 }
 
 void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
