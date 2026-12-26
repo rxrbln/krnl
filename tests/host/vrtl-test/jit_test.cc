@@ -8,9 +8,16 @@
 #include "hw/x86_regs.h"
 #include "vrtl/linux_abi.h"
 #include "vrtl/x86/dos.h"
+#include "vrtl/x86/mouse.h"
+#include "vrtl/x86/pit.h"
+#include "vrtl/x86/rtc.h"
+#include "vrtl/x86/xms.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <random>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1523,6 +1530,441 @@ bool test_jit_seg_limit_8byte() {
     return run_once(false, interp_ecx) && run_once(true, jit_ecx) && interp_ecx == 100u && jit_ecx == 100u;
 }
 
+// Perf/JIT regression: BSF/BSR + JZ/JNZ fusion, packed FP SSE (ADDPS/MULPS/SUBPD/SQRTPD), and 64-bit DIV/IDIV.
+bool test_jit_div64_bsf_packed_sse() {
+    auto run_bsf_sse = [](bool jit_on, uint32_t& out_a, uint32_t& out_b, float (&out_f)[4], double (&out_d)[2], Jit::Counts& counts) -> bool {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(jit_on);
+        uint8_t* const ram = vm.ram_at(0, 2u << 20);
+        const float fa[4] = {1.5f, 2.0f, 3.25f, 4.0f};
+        const float fb[4] = {0.5f, 3.0f, 1.75f, 2.0f};
+        const double da[2] = {16.0, 25.0};
+        const double db[2] = {7.0, 9.0};
+        memcpy(ram + 0x2000, fa, sizeof(fa));
+        memcpy(ram + 0x2010, fb, sizeof(fb));
+        memcpy(ram + 0x2020, da, sizeof(da));
+        memcpy(ram + 0x2030, db, sizeof(db));
+        // 32-bit flat loop (400 iters):
+        //   mov ecx, 400; xor eax, eax; xor ebx, ebx
+        // loop:
+        //   mov edx, 0x00108000; bsf esi, edx; jz skip1; add eax, esi
+        // skip1:
+        //   xor edx, edx; bsr edi, edx; jnz skip2; inc ebx
+        // skip2:
+        //   movups xmm0, [0x2000]; addps xmm0, [0x2010]; mulps xmm0, [0x2010]; movups [0x2040], xmm0
+        //   movupd xmm1, [0x2020]; subpd xmm1, [0x2030]; sqrtpd xmm1, xmm1; movupd [0x2050], xmm1
+        //   dec ecx; jnz loop; hlt
+        static constexpr uint8_t kCodeBytes[] = {
+            0xB9, 0x90, 0x01, 0x00, 0x00,                   // mov ecx, 400
+            0x31, 0xC0, 0x31, 0xDB,                         // xor eax, eax; xor ebx, ebx
+            // loop (offset 9):
+            0xBA, 0x00, 0x80, 0x10, 0x00,                   // mov edx, 0x00108000 (bit 15 lowest)
+            0x0F, 0xBC, 0xF2,                               // bsf esi, edx -> 15, ZF=0
+            0x74, 0x02,                                     // jz +2
+            0x01, 0xF0,                                     // add eax, esi
+            0x31, 0xD2,                                     // xor edx, edx
+            0x0F, 0xBD, 0xFA,                               // bsr edi, edx -> ZF=1
+            0x75, 0x01,                                     // jnz +1
+            0x43,                                           // inc ebx
+            0x0F, 0x10, 0x05, 0x00, 0x20, 0x00, 0x00,       // movups xmm0, [0x2000]
+            0x0F, 0x58, 0x05, 0x10, 0x20, 0x00, 0x00,       // addps xmm0, [0x2010]
+            0x0F, 0x59, 0x05, 0x10, 0x20, 0x00, 0x00,       // mulps xmm0, [0x2010]
+            0x0F, 0x11, 0x05, 0x40, 0x20, 0x00, 0x00,       // movups [0x2040], xmm0
+            0x66, 0x0F, 0x10, 0x0D, 0x20, 0x20, 0x00, 0x00, // movupd xmm1, [0x2020]
+            0x66, 0x0F, 0x5C, 0x0D, 0x30, 0x20, 0x00, 0x00, // subpd xmm1, [0x2030]
+            0x66, 0x0F, 0x51, 0xC9,                         // sqrtpd xmm1, xmm1
+            0x66, 0x0F, 0x11, 0x0D, 0x50, 0x20, 0x00, 0x00, // movupd [0x2050], xmm1
+            0x49,                                           // dec ecx
+            0x75, 0xB1,                                     // jnz -79 -> offset 9
+            0xF4                                            // hlt
+        };
+        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        abi::x86::VmRegs g{};
+        g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+        g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+        g.cr4 = hw::kCr4Osfxsr;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = hw::kEflagsFixed;
+        vm.set_regs(g);
+        const Machine::Stop stop = machine.run();
+        vm.get_regs(g);
+        counts = machine.cpu(0).interpreter().jit().counts();
+        out_a = static_cast<uint32_t>(g.rax);
+        out_b = static_cast<uint32_t>(g.rbx);
+        memcpy(out_f, ram + 0x2040, sizeof(out_f));
+        memcpy(out_d, ram + 0x2050, sizeof(out_d));
+        return stop == Machine::Stop::kHalted;
+    };
+    uint32_t ia = 0, ib = 0, ja = 0, jb = 0;
+    float if4[4]{}, jf4[4]{};
+    double id2[2]{}, jd2[2]{};
+    Jit::Counts ic{}, jc{};
+    if (!run_bsf_sse(false, ia, ib, if4, id2, ic) || !run_bsf_sse(true, ja, jb, jf4, jd2, jc)) return false;
+    if (ia != 6000u || ib != 400u || ja != ia || jb != ib) {
+        printf("  bsf fail: ia=%u ib=%u ja=%u jb=%u\n", ia, ib, ja, jb);
+        return false;
+    }
+    if (memcmp(if4, jf4, sizeof(if4)) != 0 || memcmp(id2, jd2, sizeof(id2)) != 0) {
+        printf("  sse mismatch: f=%f/%f %f/%f d=%f/%f %f/%f\n", if4[0], jf4[0], if4[1], jf4[1], id2[0], jd2[0], id2[1], jd2[1]);
+        return false;
+    }
+    if (jf4[0] != 1.0f || jf4[1] != 15.0f || jd2[0] != 3.0 || jd2[1] != 4.0) {
+        printf("  sse val fail: f=%f %f d=%f %f\n", jf4[0], jf4[1], jd2[0], jd2[1]);
+        return false;
+    }
+    if (!jc.translated || !jc.entered) {
+        printf("  bsf/sse jit not entered: tr=%u ent=%llu\n", jc.translated, static_cast<unsigned long long>(jc.entered));
+        return false;
+    }
+
+    if constexpr (sizeof(uintptr_t) == 8) {
+        // 64-bit DIV/IDIV in long mode
+        auto run_div64 = [](bool jit_on, uint64_t& q_u, uint64_t& r_u, int64_t& q_s, int64_t& r_s, Jit::Counts& counts) -> bool {
+            Vm vm;
+            Console console;
+            PciBus pci;
+            if (!vm.create_software(2u << 20, true)) return false;
+            Machine machine(vm, console, pci);
+            machine.translate(jit_on);
+            uint8_t* const ram = vm.ram_at(0, 2u << 20);
+            setup_pml4(ram);
+            uint8_t kCode64[] = {
+                0x48, 0xC7, 0xC1, 0x90, 0x01, 0x00, 0x00,                         // mov rcx, 400
+                0x49, 0xC7, 0xC0, 0x07, 0xCA, 0x9A, 0x3B,                         // mov r8, 1000000007
+                // loop (offset 14):
+                0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,                               // mov rax, imm64 (u_num) at +16
+                0x48, 0x31, 0xD2,                                                 // xor rdx, rdx
+                0x49, 0xF7, 0xF0,                                                 // div r8
+                0x49, 0x89, 0xC1,                                                 // mov r9, rax
+                0x49, 0x89, 0xD2,                                                 // mov r10, rdx
+                0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,                               // mov rax, imm64 (s_num) at +38
+                0x48, 0x99,                                                       // cqo
+                0x49, 0xF7, 0xF8,                                                 // idiv r8
+                0x49, 0x89, 0xC3,                                                 // mov r11, rax
+                0x49, 0x89, 0xD4,                                                 // mov r12, rdx
+                0x48, 0xFF, 0xC9,                                                 // dec rcx
+                0x75, 0xD0,                                                       // jnz -48 -> offset 14
+                0xF4                                                              // hlt
+            };
+            const uint64_t u_num = 0x0000123456789ABCull;
+            const int64_t s_num = -9876543210123LL;
+            memcpy(kCode64 + 16, &u_num, 8);
+            memcpy(kCode64 + 38, &s_num, 8);
+            memcpy(ram + kCode, kCode64, sizeof(kCode64));
+            abi::x86::VmRegs g{};
+            g.cs = {0x08, hw::kSegCode64, 0xFFFFFFFFu, 0};
+            g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+            g.cr0 = hw::kCr0Pe | hw::kCr0Pg | hw::kCr0Et;
+            g.cr3 = kPml4;
+            g.cr4 = hw::kCr4Pae | hw::kCr4Osfxsr;
+            g.efer = hw::kEferLme | hw::kEferLma;
+            g.rip = kCode;
+            g.rsp = 0x7000;
+            g.rflags = hw::kEflagsFixed;
+            vm.set_regs(g);
+            const Machine::Stop stop = machine.run();
+            vm.get_regs(g);
+            counts = machine.cpu(0).interpreter().jit().counts();
+            q_u = g.r9, r_u = g.r10, q_s = static_cast<int64_t>(g.r11), r_s = static_cast<int64_t>(g.r12);
+            return stop == Machine::Stop::kHalted;
+        };
+        uint64_t iqu = 0, iru = 0, jqu = 0, jru = 0;
+        int64_t iqs = 0, irs = 0, jqs = 0, jrs = 0;
+        Jit::Counts dc1{}, dc2{};
+        if (!run_div64(false, iqu, iru, iqs, irs, dc1) || !run_div64(true, jqu, jru, jqs, jrs, dc2)) return false;
+        const uint64_t exp_qu = 0x0000123456789ABCull / 1000000007ull;
+        const uint64_t exp_ru = 0x0000123456789ABCull % 1000000007ull;
+        const int64_t exp_qs = -9876543210123LL / 1000000007LL;
+        const int64_t exp_rs = -9876543210123LL % 1000000007LL;
+        if (jqu != exp_qu || jru != exp_ru || jqs != exp_qs || jrs != exp_rs) {
+            printf("  div64 val fail: u=%llu/%llu s=%lld/%lld\n", static_cast<unsigned long long>(jqu), static_cast<unsigned long long>(jru),
+                   static_cast<long long>(jqs), static_cast<long long>(jrs));
+            return false;
+        }
+        if (iqu != jqu || iru != jru || iqs != jqs || irs != jrs || !dc2.translated || !dc2.entered) {
+            printf("  div64 jit fail: tr=%u ent=%llu\n", dc2.translated, static_cast<unsigned long long>(dc2.entered));
+            return false;
+        }
+    }
+    return true;
+}
+
+// Retro feature regression: true 64-bit MMX registers aliased to x87 ST(0..7) + EMMS tag clearing.
+bool test_mmx_x87_aliasing() {
+    auto run_once = [](bool jit_on, uint64_t& out_mm, uint16_t& tag_after_mmx, uint16_t& tag_after_emms) -> bool {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(jit_on);
+        uint8_t* const ram = vm.ram_at(0, 2u << 20);
+        const uint64_t v0 = 0x0000000300000005ull;
+        const uint64_t v1 = 0x0000000400000007ull;
+        memcpy(ram + 0x2000, &v0, 8);
+        memcpy(ram + 0x2008, &v1, 8);
+        // movq mm0, [0x2000]; paddd mm0, [0x2008]; movq [0x2010], mm0
+        // fnstenv [0x2020] (offset +8 = tag word -> 0x0000)
+        // emms
+        // fnstenv [0x2040] (offset +8 = tag word -> 0xFFFF)
+        // hlt
+        static constexpr uint8_t kCodeBytes[] = {
+            0x0F, 0x6F, 0x05, 0x00, 0x20, 0x00, 0x00, // movq mm0, [0x2000]
+            0x0F, 0xFE, 0x05, 0x08, 0x20, 0x00, 0x00, // paddd mm0, [0x2008]
+            0x0F, 0x7F, 0x05, 0x10, 0x20, 0x00, 0x00, // movq [0x2010], mm0
+            0xD9, 0x35, 0x20, 0x20, 0x00, 0x00,       // fnstenv [0x2020]
+            0x0F, 0x77,                               // emms
+            0xD9, 0x35, 0x40, 0x20, 0x00, 0x00,       // fnstenv [0x2040]
+            0xF4                                      // hlt
+        };
+        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        abi::x86::VmRegs g{};
+        g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+        g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = hw::kEflagsFixed;
+        vm.set_regs(g);
+        const Machine::Stop stop = machine.run();
+        memcpy(&out_mm, ram + 0x2010, 8);
+        memcpy(&tag_after_mmx, ram + 0x2028, 2);
+        memcpy(&tag_after_emms, ram + 0x2048, 2);
+        return stop == Machine::Stop::kHalted;
+    };
+    uint64_t om1 = 0, om2 = 0;
+    uint16_t tm1 = 0, te1 = 0, tm2 = 0, te2 = 0;
+    if (!run_once(false, om1, tm1, te1) || !run_once(true, om2, tm2, te2)) return false;
+    return om1 == 0x000000070000000Cull && om2 == om1 && tm1 == 0x0000u && tm2 == 0x0000u && te1 == 0xFFFFu && te2 == 0xFFFFu;
+}
+
+// Retro feature regression: CMOS RTC periodic IRQ 8, PC speaker synthesis, custom INT 33h mouse cursor, XMS UMBs.
+bool test_retro_hw_rtc_pit_mouse_xms() {
+    // 1) CMOS RTC periodic IRQ 8 (1024 Hz = rate 6)
+    {
+        Rtc rtc;
+        uint8_t idx = 0x0Au, val = 0x26u; // Reg A: 1024 Hz
+        rtc.io(0x70, false, idx, 1000);
+        rtc.io(0x71, false, val, 1000);
+        idx = 0x0Bu, val = 0x42u; // Reg B: PIE=1, 24h
+        rtc.io(0x70, false, idx, 1000);
+        rtc.io(0x71, false, val, 1000);
+        const uint64_t due = rtc.next_irq();
+        if (due == kNever || due <= 1000 || rtc.irq()) return false;
+        if (!rtc.tick(due) || !rtc.irq()) return false;
+        idx = 0x0Cu;
+        uint8_t reg_c = 0;
+        rtc.io(0x70, false, idx, due);
+        rtc.io(0x71, true, reg_c, due);
+        if ((reg_c & 0xC0u) != 0xC0u || rtc.irq()) return false;
+    }
+    // 2) PC speaker PIT channel 2 square wave
+    {
+        Pit pit;
+        uint8_t cmd = 0xB6u; // ch2, lobyte/hibyte, mode 3 square wave
+        pit.io(0x43, false, cmd, 1000);
+        uint8_t lo = 0xA8u, hi = 0x04u; // reload=1192 (~1000 Hz, period ~1ms)
+        pit.io(0x42, false, lo, 1000);
+        pit.io(0x42, false, hi, 1000);
+        uint8_t p61 = 0x03u; // gate2 + speaker data
+        pit.io(0x61, false, p61, 1000);
+        if (!pit.speaker_on()) return false;
+        const int32_t s1 = pit.speaker_sample(1000 + 100'000); // first half -> +3600
+        const int32_t s2 = pit.speaker_sample(1000 + 700'000); // second half -> -3600
+        if (s1 <= 0 || s2 >= 0 || s1 != -s2) return false;
+    }
+    // 3) Custom INT 33h cursor (09h) + exclusion rect (10h) + XMS UMBs (10h/11h/12h)
+    {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(4u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        Mouse mouse(vm);
+        mouse.install();
+        abi::x86::VmRegs g{};
+        g.rax = 0x0000;
+        mouse.call(machine, g); // reset
+        g.rax = 0x0001;
+        mouse.call(machine, g); // show
+        // Set custom 16x16 cursor masks at 0x2000 (ES=0x0200, DX=0)
+        uint16_t masks[32]{};
+        for (int i = 0; i < 16; ++i) masks[i] = 0xFFFFu, masks[16 + i] = static_cast<uint16_t>(1u << i);
+        memcpy(vm.ram_at(0x2000, sizeof(masks)), masks, sizeof(masks));
+        g.rax = 0x0009, g.rbx = 3, g.rcx = 5, g.rdx = 0, g.es = {0x0200, hw::kSegData16, 0xFFFFu, 0x2000u};
+        mouse.call(machine, g);
+        int16_t hx = 0, hy = 0;
+        uint16_t sm[16]{}, cm[16]{};
+        if (!mouse.custom_cursor(hx, hy, sm, cm) || hx != 3 || hy != 5 || cm[7] != 0x0080u) return false;
+        // Exclusion rect (100,50)-(200,100)
+        g.rax = 0x0010, g.rcx = 100, g.rdx = 50, g.rsi = 200, g.rdi = 100;
+        mouse.call(machine, g);
+        int32_t px = 0, py = 0;
+        mouse.moved(machine, 150, 75, 640, 200, 0);
+        if (mouse.pointer(machine, 640, 200, px, py)) return false; // hidden on entering exclusion rect
+        g.rax = 0x0001;
+        mouse.call(machine, g); // show again per INT 33h AX=10h semantics
+        mouse.moved(machine, 10, 10, 640, 200, 0);
+        if (!mouse.pointer(machine, 640, 200, px, py)) return false; // visible again
+
+        // XMS UMBs: allocate 0x0400 paragraphs (16 KiB), resize to 0x0800 (32 KiB), free, re-alloc full 0x1000 (64 KiB)
+        HighMemory hm(vm);
+        Xms xms(vm, hm);
+        xms.install();
+        abi::x86::VmRegs xr{};
+        xr.rax = 0x1000, xr.rdx = 0x0400;
+        xms.call(xr);
+        if ((xr.rax & 0xFFFFu) != 1u || (xr.rbx & 0xFFFFu) != 0xE000u) return false;
+        const uint16_t seg = static_cast<uint16_t>(xr.rbx);
+        xr.rax = 0x1200, xr.rbx = 0x0800, xr.rdx = seg;
+        xms.call(xr);
+        if ((xr.rax & 0xFFFFu) != 1u) return false;
+        xr.rax = 0x1100, xr.rdx = seg;
+        xms.call(xr);
+        if ((xr.rax & 0xFFFFu) != 1u) return false;
+        // Request too much (0x2000 > 0x1000) -> fails with BL=0xB0, DX=0x1000
+        xr.rax = 0x1000, xr.rdx = 0x2000;
+        xms.call(xr);
+        if ((xr.rax & 0xFFFFu) != 0u || (xr.rbx & 0xFFu) != 0xB0u || (xr.rdx & 0xFFFFu) != 0x1000u) return false;
+    }
+    return true;
+}
+
+// Modern Linux/container regression: 64-bit PCI BAR1+BAR2 relocation > 4 GiB + LinuxAbi sockets/epoll/select/ppoll/mremap.
+bool test_pci_bar64_and_linux_abi_io() {
+    // 1) 64-bit PCI BAR1+BAR2 relocation above 4 GiB
+    {
+        struct DummySink : IrqSink {
+            void message(uint64_t, uint32_t) override {}
+            void lines_changed() override {}
+        } sink;
+        struct DummyPci : PciDevice {
+            uint32_t reg = 0xCAFEBABEu;
+            DummyPci() : PciDevice({0x1AF4, 0x1040, 0x0001, 0x00, 0x00}, 0x20, 0x1000, 1) {}
+            void port_io(uint32_t, bool, uint32_t, uint32_t&) override {}
+            void memory_io(uint32_t at, bool in, uint32_t, uint32_t& v) override {
+                if (at == 0) {
+                    if (in) v = reg;
+                    else reg = v;
+                }
+            }
+        } dev;
+        PciBus pci;
+        if (!pci.add(dev)) return false;
+        pci.connect(sink);
+        uint32_t bar1 = 0;
+        pci.ecam((1u << 15) + 0x14u, true, 4, bar1);
+        if ((bar1 & 0x0Fu) != 0x04u) return false; // 64-bit memory BAR type
+        // Relocate BAR1+BAR2 to 0x10_1000_0000ull
+        uint32_t lo = 0x10000000u, hi = 0x00000010u, cmd = 0x0003u;
+        pci.ecam((1u << 15) + 0x14u, false, 4, lo);
+        pci.ecam((1u << 15) + 0x18u, false, 4, hi);
+        pci.ecam((1u << 15) + 0x04u, false, 4, cmd);
+        uint32_t read_back = 0;
+        if (!pci.memory(0x1010000000ull, true, 4, read_back) || read_back != 0xCAFEBABEu) return false;
+        uint32_t wr = 0x12345678u;
+        if (!pci.memory(0x1010000000ull, false, 4, wr)) return false;
+        if (!pci.memory(0x1010000000ull, true, 4, read_back) || read_back != 0x12345678u) return false;
+    }
+    // 2) LinuxAbi socket + pipe2 + epoll + select + ppoll + mremap MREMAP_FIXED overlap check
+    {
+        char root_tpl[] = "/tmp/vrtl_abi_io_XXXXXX";
+        char* const root = mkdtemp(root_tpl);
+        if (!root) return false;
+        const std::string elf_path = std::string(root) + "/tiny.elf";
+        std::vector<uint8_t> elf(4096, 0);
+        const LinuxArch arch = sizeof(uintptr_t) == 8 ? LinuxArch::kX86_64 : LinuxArch::kI386;
+        if constexpr (sizeof(uintptr_t) == 8) {
+            struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+            struct { uint32_t type, flags; uint64_t off, va, pa, filesz, memsz, align; } ph{};
+            eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 2, eh.id[5] = 1, eh.id[6] = 1;
+            eh.type = 3, eh.mach = 62, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 64, eh.ehsz = 64, eh.phent = 56, eh.phnum = 1;
+            ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
+            memcpy(elf.data(), &eh, sizeof(eh));
+            memcpy(elf.data() + 64, &ph, sizeof(ph));
+        } else {
+            struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver, entry, phoff, shoff, flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+            struct { uint32_t type, off, va, pa, filesz, memsz, flags, align; } ph{};
+            eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 1, eh.id[5] = 1, eh.id[6] = 1;
+            eh.type = 3, eh.mach = 3, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 52, eh.ehsz = 52, eh.phent = 32, eh.phnum = 1;
+            ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
+            memcpy(elf.data(), &eh, sizeof(eh));
+            memcpy(elf.data() + 52, &ph, sizeof(ph));
+        }
+        bool ok = false;
+        const int efd = open(elf_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0700);
+        if (efd >= 0 && write(efd, elf.data(), elf.size()) == static_cast<ssize_t>(elf.size())) {
+            close(efd);
+            LinuxAbi abi;
+            char arg0[] = "tiny.elf";
+            char* argv_arr[] = {arg0, nullptr};
+            uint64_t entry = 0, sp = 0;
+            if (abi.load(arch, elf_path.c_str(), 1, argv_arr, nullptr, nullptr, 0, 0, entry, sp)) {
+                auto call = [&](uint64_t nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0, uint64_t a5 = 0) {
+                    return abi.syscall_generic(nr, a0, a1, a2, a3, a4, a5);
+                };
+                const int64_t buf_va = call(222, 0, 8192, 3, 0x22, static_cast<uint64_t>(-1ll), 0);
+                uint8_t* const buf = abi.host_base() + static_cast<uintptr_t>(buf_va);
+                // MREMAP_FIXED overlapping source must fail with -EINVAL
+                const int64_t bad_remap = call(216, static_cast<uint64_t>(buf_va), 8192, 16384, 3 /* MAYMOVE|FIXED */, static_cast<uint64_t>(buf_va + 4096));
+                // UDP socket with Linux SOCK_NONBLOCK (04000) bound to 0.0.0.0:0 + getsockname
+                const int64_t sfd = call(198, AF_INET, SOCK_DGRAM | 00004000, 0);
+                sockaddr_in sin{};
+                sin.sin_family = AF_INET;
+                sin.sin_addr.s_addr = htonl(INADDR_ANY);
+                sin.sin_port = 0;
+                memcpy(buf, &sin, sizeof(sin));
+                const int64_t brc = sfd >= 3 ? call(200, static_cast<uint64_t>(sfd), static_cast<uint64_t>(buf_va), sizeof(sin)) : -1;
+                uint32_t slen = sizeof(sin);
+                memcpy(buf + 64, &slen, 4);
+                const int64_t gnrc = brc == 0 ? call(204, static_cast<uint64_t>(sfd), static_cast<uint64_t>(buf_va), static_cast<uint64_t>(buf_va + 64)) : -1;
+                memcpy(&sin, buf, sizeof(sin));
+                if (sfd >= 3) (void)call(57, static_cast<uint64_t>(sfd));
+                // Pipe + epoll_create1 + epoll_ctl + epoll_wait + pselect6 + ppoll (works even without loopback)
+                const int64_t prc = call(59, static_cast<uint64_t>(buf_va + 96), 0);
+                int32_t pf[2]{-1, -1};
+                memcpy(pf, buf + 96, sizeof(pf));
+                const int64_t epfd = call(20, 0);
+                struct [[gnu::packed]] EpEvX86 { uint32_t ev; uint64_t data; } ev_in{1u /* EPOLLIN */, 0xDEADBEEF12345678ull};
+                memcpy(buf + 128, &ev_in, sizeof(ev_in));
+                const int64_t ctl = (epfd >= 3 && prc == 0) ? call(21, static_cast<uint64_t>(epfd), 1, static_cast<uint64_t>(pf[0]), static_cast<uint64_t>(buf_va + 128)) : -1;
+                memcpy(buf + 256, "ping", 4);
+                const int64_t wr = prc == 0 ? call(64, static_cast<uint64_t>(pf[1]), static_cast<uint64_t>(buf_va + 256), 4) : -1;
+                const int64_t n_ep = ctl == 0 ? call(22, static_cast<uint64_t>(epfd), static_cast<uint64_t>(buf_va + 384), 4, 50) : -1;
+                EpEvX86 ev_out{};
+                memcpy(&ev_out, buf + 384, sizeof(ev_out));
+                memset(buf + 512, 0, 128);
+                if (pf[0] >= 0) buf[512 + (pf[0] >> 3)] = static_cast<uint8_t>(1u << (pf[0] & 7));
+                int64_t ts[2] = {0, 50'000'000};
+                memcpy(buf + 640, ts, sizeof(ts));
+                const int64_t n_sel = pf[0] >= 0 ? call(72, static_cast<uint64_t>(pf[0] + 1), static_cast<uint64_t>(buf_va + 512), 0, 0, static_cast<uint64_t>(buf_va + 640)) : -1;
+                pollfd pfd{pf[0], POLLIN, 0};
+                memcpy(buf + 704, &pfd, sizeof(pfd));
+                const int64_t n_pp = pf[0] >= 0 ? call(73, static_cast<uint64_t>(buf_va + 704), 1, static_cast<uint64_t>(buf_va + 640)) : -1;
+                const int64_t rd = pf[0] >= 0 ? call(63, static_cast<uint64_t>(pf[0]), static_cast<uint64_t>(buf_va + 768), 16) : -1;
+                if (epfd >= 3) (void)call(57, static_cast<uint64_t>(epfd));
+                if (pf[0] >= 0) (void)call(57, static_cast<uint64_t>(pf[0]));
+                if (pf[1] >= 0) (void)call(57, static_cast<uint64_t>(pf[1]));
+                ok = (bad_remap == -EINVAL) && (brc == 0) && (gnrc == 0) && (sin.sin_port != 0) && (wr == 4) &&
+                     (n_ep == 1) && (ev_out.ev & 1u) && (ev_out.data == 0xDEADBEEF12345678ull) &&
+                     (n_sel == 1) && (n_pp == 1) && (rd == 4) && (memcmp(buf + 768, "ping", 4) == 0);
+            }
+        } else if (efd >= 0) {
+            close(efd);
+        }
+        (void)unlink(elf_path.c_str());
+        (void)rmdir(root);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1582,6 +2024,10 @@ int main(int argc, char** argv) {
         if (!test_linux_abi_hardening()) printf("linux_abi bounds / sysroot / fd security: FAILED\n"), ++failed;
         if (!test_x87_fist_and_fild64_jit()) printf("x87 FIST/FISTP/FILD64 JIT: FAILED\n"), ++failed;
         if (!test_jit_seg_limit_8byte()) printf("jit 8-byte segment limit security: FAILED\n"), ++failed;
+        if (!test_jit_div64_bsf_packed_sse()) printf("jit 64-bit DIV/BSF/packed SSE: FAILED\n"), ++failed;
+        if (!test_mmx_x87_aliasing()) printf("mmx x87 aliasing / EMMS: FAILED\n"), ++failed;
+        if (!test_retro_hw_rtc_pit_mouse_xms()) printf("retro hw (RTC IRQ8/speaker/cursor/UMB): FAILED\n"), ++failed;
+        if (!test_pci_bar64_and_linux_abi_io()) printf("pci 64-bit BAR / linux_abi sockets+epoll+select: FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};
