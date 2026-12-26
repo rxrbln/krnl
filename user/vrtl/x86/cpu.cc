@@ -280,7 +280,7 @@ bool Cpu::run(abi::x86::VmRun& r) {
 bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
     const abi::x86::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
-    if (ex.reason != abi::kVmExitIo || !ex.io_is_in || ex.io_port != hw::kVgaStatus) _vga_status_polls = 0;
+    if (ex.reason != abi::kVmExitIntr && (ex.reason != abi::kVmExitIo || !ex.io_is_in || ex.io_port != hw::kVgaStatus)) _vga_status_polls = 0;
     switch (ex.reason) {
     case abi::kVmExitIntr:
         return true;
@@ -330,12 +330,16 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             return true;
         }
         const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
-        if (!_vm.software() && firmware && ex.io_port == hw::kVgaStatus && ++_vga_status_polls >= 2u) {
+        const bool coalesce_in = !_vm.software() && firmware &&
+            ((ex.io_port == hw::kVgaStatus && ++_vga_status_polls >= 2u) ||
+             (_machine.has_sound() && ex.io_port == Sb16::kBase + 0x0Cu));
+        if (coalesce_in) {
             abi::x86::VmRegs regs{};
             if (get_regs(regs)) {
                 regs.rax = (regs.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
                 if (set_regs(regs)) {
-                    _vga_status_polls = 0;
+                    if (ex.io_port == hw::kVgaStatus) _vga_status_polls = 0;
+                    if (_stats) ++_stats->interp_runs;
                     if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                     return true;
                 }

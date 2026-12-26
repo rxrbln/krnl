@@ -60,6 +60,8 @@ extern char hal_ap_trampoline_start[];
 extern char hal_ap_trampoline_end[];
 }
 
+struct Vm86Vm;
+
 namespace {
 
 using namespace hw;
@@ -167,9 +169,11 @@ struct [[gnu::packed]] Tss32 {
 };
 struct [[gnu::packed]] IoTss32 {
     Tss32   cpu;
-    uint8_t iomap[8193]; // task_grant_io; the byte after the map denies, as the SDM asks
+    uint8_t iomap[8193];        // task_grant_io; the byte after the map denies, as the SDM asks
     uint8_t iomap_ranges[8193]; // aspace_io_allow, loaded per address space
+    uint8_t vm86_irb[32];       // 256-bit Software Interrupt Redirection Bitmap for CR4.VME (at sizeof(IoTss32) - 32)
 };
+static_assert(sizeof(IoTss32) <= 0xFFFFu);
 
 // GDT slots, the same in every CPU's own table.
 enum : uint32_t { kGdtTss = 5, kGdtDfTss, kGdtCpuId, kGdtTls, kGdtLdt, kGdtEspFix, kGdtSlots };
@@ -204,6 +208,8 @@ struct alignas(64) Cpu {
     uint32_t vm86_pending[8]; // bitmask of host IRQ vectors EOI'd during VM86 runs, awaiting kernel callbacks
     uint32_t vm86_guest_pc;
     uint32_t vm86_guest_cs;
+    Vm86Vm* fpu_vm;
+    volatile uint32_t fpu_flush_req;
     hal::Word irq_pc;
     hal::Word irq_fp;
     uint8_t irq_mode; // 0 = none, 1 = user, 2 = kernel, 3 = guest
@@ -226,6 +232,7 @@ uint32_t g_lapic_base = 0;
 uint32_t g_ioapic_base = 0;
 hal::x86::IoApic g_ioapic{};
 uint32_t g_bsp_cr4_bits = 0x00000010u;
+bool g_has_vme = false;
 bool g_has_fxsr = false;
 uint64_t g_xsave_mask = 0;
 bool g_has_xsaveopt = false;
@@ -371,6 +378,11 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     for (uint16_t p = kCmosIndex; p <= kCmosData; ++p) deny(p);
     for (uint16_t p = kPic2Cmd; p <= kPic2Data; ++p) deny(p);
     for (uint16_t p = kPciConfigAddr; p <= kPciConfigEnd; ++p) deny(p); // PCI config & reset (0xCF9)
+    // CR4.VME IRB: 0 = hardware real-mode IVT delivery, 1 = trap #GP to monitor (DPMI-hookable 1Ch/23h/24h).
+    __builtin_memset(c.tss.vm86_irb, 0, sizeof(c.tss.vm86_irb));
+    c.tss.vm86_irb[0x1Cu >> 3] |= static_cast<uint8_t>(1u << (0x1Cu & 7u));
+    c.tss.vm86_irb[0x23u >> 3] |= static_cast<uint8_t>(1u << (0x23u & 7u));
+    c.tss.vm86_irb[0x24u >> 3] |= static_cast<uint8_t>(1u << (0x24u & 7u));
     c.tss.cpu.iomap_base = static_cast<uint16_t>(sizeof(IoTss32));
 
     c.df_tss.ss0 = c.df_tss.ss = c.df_tss.ds = c.df_tss.es = c.df_tss.fs = c.df_tss.gs = 0x10;
@@ -620,6 +632,10 @@ void init_paging_pse() {
     if (max_leaf >= 1u) {
         uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
         asm volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
+        if (d1 & (1u << 1)) { // CPUID.1:EDX[1] = VME (Virtual-8086 Mode Extensions)
+            g_has_vme = true;
+            cr4_bits |= static_cast<uint32_t>(hw::kCr4Vme);
+        }
         if ((d1 & (1u << 24)) && (d1 & (1u << 25))) { // FXSR + SSE
             g_has_fxsr = true;
             cr4_bits |= (1u << 9) | (1u << 10); // CR4.OSFXSR | OSXMMEXCPT
@@ -1240,8 +1256,25 @@ void fpu_restore(const uint8_t* area) {
     }
 }
 
+inline void cr0_set_ts(bool on) {
+    if (on) {
+        uint32_t c;
+        asm volatile("mov %%cr0, %0; or $8, %0; mov %0, %%cr0" : "=&r"(c) :: "memory");
+    } else {
+        asm volatile("clts" ::: "memory");
+    }
+}
+
+void (*g_vm86_fpu_flush)(Cpu& me, bool restore_host) = nullptr;
+
 void ctx_store(hal::TaskContext* ctx) {
-    if (!ctx || this_cpu().ctx != ctx) return;
+    Cpu& me = this_cpu();
+    if (!ctx || me.ctx != ctx) return;
+    if (me.fpu_vm && g_vm86_fpu_flush) {
+        // Host ctx->fpu was already saved when me.fpu_vm took hardware FPU ownership (CR0.TS stayed 1 in ring 3).
+        g_vm86_fpu_flush(me, false);
+        return;
+    }
     if (g_xsave_mask && !ctx->fpu_valid) {
         for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
     }
@@ -1250,10 +1283,12 @@ void ctx_store(hal::TaskContext* ctx) {
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
-    if (!ctx || this_cpu().ctx != ctx) return;
+    Cpu& me = this_cpu();
+    if (!ctx || me.ctx != ctx) return;
+    if (me.fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(me, false);
     fpu_restore(ctx->fpu_valid ? ctx->fpu : nullptr);
     // %gs is loaded with the frame
-    set_gdt_entry(this_cpu().gdt[kGdtTls], static_cast<uint32_t>(ctx->tls), 0xFFFFF, 0xF2, 0xCF);
+    set_gdt_entry(me.gdt[kGdtTls], static_cast<uint32_t>(ctx->tls), 0xFFFFF, 0xF2, 0xCF);
 }
 
 void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
@@ -1792,10 +1827,55 @@ struct Vm86Vm : hal::Vm, hal::Vcpu { // with one CPU
     uint32_t  cr0 = hw::kCr0Et;       // real-mode shadow CR0 (PE=0)
     bool      protected_mode = false; // in ring 3, with addresses as paged below kVmLdt
     uint32_t  descriptors = 0;        // room in the LDT
+    volatile int32_t fpu_cpu = -1;    // CPU holding this VM's live FPU state lazily, or -1
     Vm86EntryRegs regs{};
     alignas(64) uint8_t fpu[sizeof(hal::TaskContext::fpu)]{};
 };
 Vm86Vm g_vm86_vms[kMaxVm86Vms]{};
+
+void vm86_fpu_flush_local(Cpu& me, bool restore_host) {
+    Vm86Vm* const vm = me.fpu_vm;
+    if (!vm) return;
+    cr0_set_ts(false);
+    fpu_save(vm->fpu);
+    me.fpu_vm = nullptr;
+    __atomic_store_n(&vm->fpu_cpu, -1, __ATOMIC_RELEASE);
+    if (restore_host && me.ctx) fpu_restore(me.ctx->fpu_valid ? me.ctx->fpu : nullptr);
+}
+
+void vm86_fpu_poll(Cpu& me) {
+    if (__atomic_load_n(&me.fpu_flush_req, __ATOMIC_ACQUIRE)) {
+        vm86_fpu_flush_local(me, true);
+        __atomic_store_n(&me.fpu_flush_req, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+void vm86_fpu_flush_cpu(int32_t target_cpu) {
+    if (target_cpu < 0) return;
+    Cpu& me = this_cpu();
+    if (static_cast<uint32_t>(target_cpu) == me.id) {
+        vm86_fpu_flush_local(me, true);
+        return;
+    }
+    if (!g_cpu.has(static_cast<uint32_t>(target_cpu))) return;
+    Cpu& dst = g_cpu[static_cast<uint32_t>(target_cpu)];
+    uint32_t expected = 0;
+    while (!__atomic_compare_exchange_n(&dst.fpu_flush_req, &expected, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        expected = 0;
+        vm86_fpu_poll(me);
+        asm volatile("pause");
+    }
+    ipi_send(static_cast<uint32_t>(target_cpu));
+    uint32_t spins = 0;
+    while (__atomic_load_n(&dst.fpu_flush_req, __ATOMIC_ACQUIRE) != 0) {
+        vm86_fpu_poll(me);
+        asm volatile("pause");
+        if (++spins == 100000u) {
+            spins = 0;
+            ipi_send(static_cast<uint32_t>(target_cpu));
+        }
+    }
+}
 
 namespace {
 void vm86_set_kernel_pde(size_t i, uint32_t pde) {
@@ -1947,6 +2027,8 @@ Vm86Vm* vm86_create_op() {
 }
 
 void vm86_destroy_op(Vm86Vm& vm) {
+    const int32_t owner = __atomic_load_n(&vm.fpu_cpu, __ATOMIC_ACQUIRE);
+    if (owner >= 0) vm86_fpu_flush_cpu(owner);
     spin_lock(g_kpd_lock);
     vm.used = false;
     spin_unlock(g_kpd_lock);
@@ -2256,7 +2338,12 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
         me.tss.cpu.iomap_base = static_cast<uint16_t>(sizeof(IoTss32)); // block direct I/O in VM86
         me.vm86_host_cr3 = host_cr3;
 
-        vm.regs.eflags = (vm.regs.eflags & kEflagsRing3) | kEflagsFixed | kEflagsIf | (real ? kEflagsVm : 0u);
+        uint32_t enter_eflags = (vm.regs.eflags & kEflagsRing3) | kEflagsFixed | kEflagsIf | (real ? kEflagsVm : 0u);
+        if (real && g_has_vme) {
+            if (vm.vif) enter_eflags |= static_cast<uint32_t>(hw::kEflagsVif);
+            if (window && !vm.vif) enter_eflags |= static_cast<uint32_t>(hw::kEflagsVip);
+        }
+        vm.regs.eflags = enter_eflags;
         uint32_t espfix_ss = 0;
         if (!real && !(vm_segment(vm, vm.regs.ss).attrib & hw::kSegDefault32)) {
             // IRETD to a 16-bit ring-3 SS keeps ESP[31:16] from ring-0 ESP (Intel IA-32 espfix32):
@@ -2287,6 +2374,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
         vm.regs.ds  = (real ? f->vm86_ds : f->ds) & 0xFFFFu;
         vm.regs.fs  = (real ? f->vm86_fs : f->fs) & 0xFFFFu;
         vm.regs.gs  = (real ? f->vm86_gs : f->gs) & 0xFFFFu;
+        if (real && g_has_vme) vm.vif = (f->eflags & hw::kEflagsVif) != 0;
         vm.regs.eflags = (f->eflags & kEflagsRing3) | kEflagsFixed | kEflagsIf | (real ? kEflagsVm : 0u);
 
         if (f->vector == kVecSyscall && !real) { // the gate that ring 3 may use: tell it like the other INT n
@@ -2359,8 +2447,19 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
         if (!vm86_reflect(vm, run->event & 0xFFu)) return false;
     }
     Cpu& me = this_cpu();
-    ctx_store(me.ctx);
-    fpu_restore(vm.fpu);
+    if (me.fpu_vm == &vm) {
+        // Fast path: hardware FPU already holds vm.fpu and host ctx->fpu is saved.
+        cr0_set_ts(false);
+    } else {
+        const int32_t owner = __atomic_load_n(&vm.fpu_cpu, __ATOMIC_ACQUIRE);
+        if (owner >= 0 && owner != static_cast<int32_t>(me.id)) vm86_fpu_flush_cpu(owner);
+        if (me.fpu_vm) vm86_fpu_flush_local(me, false);
+        else ctx_store(me.ctx);
+        fpu_restore(vm.fpu);
+        g_vm86_fpu_flush = vm86_fpu_flush_local;
+        me.fpu_vm = &vm;
+        __atomic_store_n(&vm.fpu_cpu, static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
+    }
     vm_fast_syscall(false);
     static_assert(kGdtTls * 8u == 0x40u);
     const GdtEntry saved_gdt8 = me.gdt[kGdtTls];
@@ -2373,8 +2472,8 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     if (vm.descriptors) asm volatile("lldt %w0" : : "r"(0u));
     if (vm.protected_mode) me.gdt[kGdtTls] = saved_gdt8;
     vm_fast_syscall(true);
-    fpu_save(vm.fpu);
-    ctx_load(me.ctx);
+    // Keep vm.fpu resident lazily; CR0.TS traps #NM if host userspace touches x87/SSE before next kVmRun.
+    cr0_set_ts(true);
     run->rax = vm.regs.eax; run->rbx = vm.regs.ebx; run->rcx = vm.regs.ecx; run->rdx = vm.regs.edx;
     run->rip = vm.regs.eip;
     run->rflags = (vm.regs.eflags & ~static_cast<uint32_t>(kEflagsIf | kEflagsVm)) | (vm.vif ? kEflagsIf : 0u);
@@ -2387,6 +2486,7 @@ using hal::x86::IntelVmx;
 
 void vmx_poll_cpu() {
     Cpu& me = this_cpu();
+    vm86_fpu_poll(me);
     const uint64_t req = __atomic_load_n(&me.vmcs_clear_req, __ATOMIC_ACQUIRE);
     if (req == 0) return;
     if (me.vmx_active) {
@@ -2722,6 +2822,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             }
             if (from_user && me.task) *frame = *me.task;
         }
+        return;
+    }
+
+    if (frame->vector == hw::kVecNm && me.fpu_vm) {
+        vm86_fpu_flush_local(me, true);
         return;
     }
 

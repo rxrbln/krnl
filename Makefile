@@ -839,7 +839,7 @@ ifeq ($(ARCH),i860)
 EXT2_CXX_TOOLS += fptest
 endif
 
-EXT2_CXX_TOOLS += trace perf
+EXT2_CXX_TOOLS += trace perf midplay
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
@@ -2729,6 +2729,11 @@ $(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.
 
 $(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(SNDSYNTH_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(SNDSYNTH_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/ext2_midplay.elf: user/ext2bin/midplay.cc include/snd/synth_plugin.h user/common/pcm_stream.h $(SNDSYNTH_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_midplay.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_midplay.o $(SNDSYNTH_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

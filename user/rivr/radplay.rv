@@ -10,6 +10,7 @@ import std.vector;
 import std.args;
 import std.errno;
 import std.time;
+import std.proc;
 
 // By the file format in the manual of the tracker (RAD.HTML)
 
@@ -696,22 +697,56 @@ fn bool dump_tune(*Tune t) {
     w.err == 0
 }
 
+fn i64 open_opl_synth(*i64 child_pid) {
+    [2]i32 fds;
+    if (pipe(&fds[0]) < 0) return -1;
+    i64 pid = fork();
+    if (pid < 0) {
+        close(fds[0] as i64);
+        close(fds[1] as i64);
+        return -1;
+    }
+    if (pid == 0) {
+        close(fds[1] as i64);
+        dup2(fds[0] as i64, 0);
+        close(fds[0] as i64);
+        [4]*u8 argv;
+        argv[0] = "/bin/midplay";
+        argv[1] = "--opl";
+        argv[2] = if (o.quiet) "-q" else null;
+        argv[3] = null;
+        [1]*u8 envp;
+        envp[0] = null;
+        execve("/bin/midplay", &argv[0], &envp[0]);
+        exit(127);
+    }
+    close(fds[0] as i64);
+    *child_pid = pid;
+    fds[1] as i64
+}
+
 fn bool play_tune(*u8 name, *Tune t) {
+    i64 child = -1;
     i64 fd = open(DEVICE, O_RDWR);
     if fd < 0 {
-        fprintf(stderr, "radplay: %s: %s\n", DEVICE, strerror(fd));
-        return false;
+        fd = open_opl_synth(&child);
+        if fd < 0 {
+            fprintf(stderr, "radplay: %s unavailable and /bin/midplay --opl failed\n", DEVICE);
+            return false;
+        }
     }
     if !o.quiet {
-        [128]u8 chip;
-        i64 n = read(fd, &chip[0], sizeof(chip) - 1);
-        chip[max(n, 0) as isize] = 0;
         Writer w(1);
         w.put(name);
         w.put(": ");
         w.bytes(&t.bytes[t.title], t.title_end - t.title);
         w.put("\n");
-        w.put(&chip[0]);
+        if child < 0 {
+            [128]u8 chip;
+            i64 n = read(fd, &chip[0], sizeof(chip) - 1);
+            chip[max(n, 0) as isize] = 0;
+            w.put(&chip[0]);
+        }
     }
     i64 begin = now_ns() / 1000, ticks = 0, writes = 0, late = 0;
     i64 end = if (o.seconds > 0) o.seconds * 1000000 / t.tick_us else -1;
@@ -731,6 +766,10 @@ fn bool play_tune(*u8 name, *Tune t) {
     t.start();  // silence
     if (ok) ok = send(fd, &t.out, begin + ticks * t.tick_us);
     close(fd);
+    if child >= 0 {
+        i32 st = 0;
+        waitpid(child, &st, 0);
+    }
     if (!ok) fprintf(stderr, "radplay: %s: write error\n", DEVICE);
     else if (!o.quiet) printf("%d ticks in %d ms, %d register writes, %d late\n", ticks, now_ns() / 1000000 - begin / 1000, writes, late);
     ok
