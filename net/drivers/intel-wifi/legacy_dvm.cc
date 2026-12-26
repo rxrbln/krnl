@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/intel-wifi/common.h"
+#include "drivers/intel-wifi/rate_8265.h"
 
 namespace net::iwl {
 namespace {
@@ -63,6 +64,11 @@ constexpr uint32_t kRxonFlgAutoDetect    = 1u << 2;
 constexpr uint32_t kRxonFlgTggProtect    = 1u << 3;
 constexpr uint32_t kRxonFlgShortSlot     = 1u << 4;
 constexpr uint32_t kRxonFlgTsf2Host      = 1u << 15;
+constexpr uint32_t kRxonFlgPrimaryHigh   = 1u << 22;
+constexpr uint32_t kRxonFlgMixed40       = 2u << 25;
+constexpr uint32_t kStaHt40              = 1u << 21;
+constexpr uint32_t kStaDisableMimo       = 1u << 22;
+constexpr uint32_t kRateMcsShortGi       = 1u << 13;
 
 // RXON filter flags
 constexpr uint32_t kRxonFilterPromisc        = 1u << 0;
@@ -84,6 +90,7 @@ constexpr uint32_t kTxCmdFlgStaRate      = 1u << 4; // TX_CMD_FLG_STA_RATE_MSK (
 constexpr uint32_t kTxCmdFlgSeqCtl       = 1u << 13;
 constexpr uint32_t kTxCmdFlgMoreFrag     = 1u << 14;
 constexpr uint32_t kTxCmdFlgMhPad        = 1u << 20;
+constexpr uint32_t kTxCmdFlgAggCcmp      = 1u << 22;
 
 // Rate PLCP & rate_n_flags bits (verified against Linux dvm/commands.h & iwlegacy/commands.h)
 constexpr uint8_t  kRate1mPlcp           = 10u;   // 1 Mbps CCK
@@ -610,11 +617,17 @@ struct LegacyDvmDev {
     uint8_t  cur_bssid[6]{};
     bool     has_bssid = false;
     bool     associated = false;
+    uint16_t aid = 0;
+    bool     ht = false;
+    wifi::Channel channel{};
+    uint32_t last_tx_rate = 0;
     uint16_t cur_freq_mhz = 2412u;
     bool     promisc_mgmt = true;
     bool     radio_on = true;
     bool     rxon_active = false;
     bool     ap_sta_added = false;
+    bool ccmp_key = false;
+    uint32_t rx_status = 0, ccmp_tx = 0, ccmp_rx = 0, ccmp_reject = 0;
     uint8_t  bcast_sta_id = kDvmBroadcastId;
     uint8_t  valid_tx_ant = 0x03u;
     uint8_t  valid_rx_ant = 0x03u;
@@ -644,7 +657,17 @@ struct LegacyDvmDev {
     uint32_t hw_tx_err = 0;
     uint32_t fw_err_cnt = 0;
     uint32_t notif_cnt = 0;
+    wifi::BlockAck* ba = nullptr;
+    uint32_t ba_sent = 0, ba_acked = 0;
+    ac8265::RateControl rate{};
+    unsigned programmed_rate = 0;
+    unsigned batch_rate = 0;
+    unsigned agg_limit = 0;
+    bool agg_dirty = false;
+    ~LegacyDvmDev() { if (ba) usr::free(ba); }
 };
+
+#include "dvm_ba.inc"
 
 // =========================================================================
 // Helpers
@@ -789,14 +812,48 @@ void handle_notif(LegacyDvmDev* d, const RxPacket& pkt) {
         }
         break;
     }
+    case kCmdCompressedBa: {
+        if (!d->ba || !pkt.payload || pkt.payload_len < 28u || pkt.payload[8] != kApStaId ||
+            pkt.payload[9] != 0 || abi::rd_le16(pkt.payload + 20) != d->trans.txq[2].hw_qid) break;
+        ++d->ba->notifications;
+        // Retry attempts in this BA and descriptors retired by the scheduler
+        // cover different intervals. Only single-frame responses give final status.
+        dvm_complete(d, pkt.payload[22]);
+        d->ba_sent += pkt.payload[24];
+        d->ba_acked += pkt.payload[25];
+        const unsigned sent = pkt.payload[24], acked = pkt.payload[25];
+        if (d->agg_limit && sent && acked <= sent) {
+            // A BA covers a variable number of frames. Treat a quarter or
+            // more missing as heavy retries, and probe up on clean batches.
+            const unsigned retries = acked == sent ? 0 : (sent - acked) * 4 >= sent ? 2 : 1;
+            d->rate.complete(d->batch_rate, acked != 0, retries);
+        }
+        break;
+    }
     case kCmdTx: {
-        d->trans.reclaim_tx(1u, pkt.seq);
+        if (d->ba && ((pkt.seq >> 8) & 31u) == d->trans.txq[2].hw_qid) {
+            if (!pkt.payload || pkt.payload_len < 40u) break;
+            d->last_tx_rate = abi::rd_le32(pkt.payload + 4);
+            if (pkt.payload[0] > 1) {
+                ++d->ba->tx_batches;
+                const unsigned mcs = d->last_tx_rate & 0xffu;
+                d->batch_rate = mcs >= 12 ? mcs - 4 : mcs;
+                break; // Wait for the compressed BA before recycling descriptors.
+            }
+            if (!dvm_complete(d, pkt.payload[36])) break;
+        } else {
+            d->trans.reclaim_tx(1u, pkt.seq);
+        }
         if (pkt.payload) {
             uint32_t st = 0;
             if (d->chip->family == Family::kIwl3945 && pkt.payload_len >= 12u) {
                 st = abi::rd_le32(pkt.payload + 8u) & kTxStatusMask;
+            } else if (d->chip->is_6300() && pkt.payload_len >= 36u) {
+                st = abi::rd_le16(pkt.payload + 32u) & kTxStatusMask;
+                if (st == kTxStatusSuccess || st == kTxStatusDirectDone)
+                    d->last_tx_rate = abi::rd_le32(pkt.payload + 4u);
             } else if (pkt.payload_len >= 32u) {
-                // iwlagn_tx_resp / il4965_tx_resp: status sits at offset 28..31
+                // il4965_tx_resp: status sits at offset 28..31
                 st = abi::rd_le32(pkt.payload + 28u) & kTxStatusMask;
             }
             if (st == kTxStatusSuccess || st == kTxStatusDirectDone) ++d->hw_tx_ok;
@@ -811,7 +868,6 @@ void handle_notif(LegacyDvmDev* d, const RxPacket& pkt) {
     case kCmdStatisticsNotif:
     case kCmdBeaconNotif:
     case kCmdMissedBeacons:
-    case kCmdCompressedBa:
     default:
         break;
     }
@@ -910,7 +966,7 @@ bool send_tx_power(LegacyDvmDev* d) {
 
 bool send_qos_params(LegacyDvmDev* d) {
     IwlQosParamCmd cmd{};
-    cmd.qos_flags = abi::cpu_to_le32(kQosParamFlgUpdateEdca);
+    cmd.qos_flags = abi::cpu_to_le32(kQosParamFlgUpdateEdca | (d->ht ? 2u : 0u));
     // Standard 802.11 EDCA defaults: BK (0), BE (1), VI (2), VO (3)
     const uint16_t cw_min[4] = { 15u, 15u, 7u, 3u };
     const uint16_t cw_max[4] = { 1023u, 1023u, 15u, 7u };
@@ -1025,7 +1081,7 @@ bool send_sensitivity_init(LegacyDvmDev* d) {
     return d->trans.send_cmd(make_cmd_id(0, kCmdSensitivity), &cmd, sizeof(cmd));
 }
 
-bool send_link_quality(LegacyDvmDev* d, uint8_t sta_id) {
+bool send_link_quality(LegacyDvmDev* d, uint8_t sta_id, bool async) {
     if (d->chip->family == Family::kIwl3945) return true;
 
     const bool is_24g = d->cur_freq_mhz < 4800u;
@@ -1052,7 +1108,7 @@ bool send_link_quality(LegacyDvmDev* d, uint8_t sta_id) {
     lq.general_params.dual_stream_ant_msk = dual;
     lq.agg_params.agg_time_limit = abi::cpu_to_le16(4000u);
     lq.agg_params.agg_dis_start_th = 3u;
-    lq.agg_params.agg_frame_cnt_limit = 1u; // no aggregation
+    lq.agg_params.agg_frame_cnt_limit = sta_id == kApStaId && d->agg_limit ? d->agg_limit : 1u;
 
     // 2.4 GHz descending fallback: 54->48->36->24->18->12->11->5.5->2->1 Mbps
     static constexpr uint32_t kRates24g[10] = {
@@ -1084,7 +1140,18 @@ bool send_link_quality(LegacyDvmDev* d, uint8_t sta_id) {
                                     ? (static_cast<uint32_t>(kRate1mPlcp) | kRateMcsCckMsk)
                                     : static_cast<uint32_t>(kRate6mPlcp);
 
-    for (size_t i = 0; i < 16u; ++i) {
+    for (unsigned i = 0; i < 16u; ++i) {
+        if (d->ht && !is_bcast && i < 12) {
+            // DVM and Gen 1 MVM share HT rate words. Fill the retries
+            // below the selected rate, ending with legacy fallback.
+            const unsigned top = d->rate.index;
+            const unsigned index = top - i * top / 11;
+            uint32_t word = ac8265::rate_word(false, index, d->channel.width, ant1);
+            if (index >= 8) ++lq.general_params.mimo_delimiter;
+            if (!i && d->channel.width == 40 && d->channel.short_gi40) word |= kRateMcsShortGi;
+            lq.rs_table[i] = abi::cpu_to_le32(word);
+            continue;
+        }
         uint32_t base_rnf = basic_rate;
         if (!is_bcast) {
             if (is_24g) {
@@ -1097,7 +1164,10 @@ bool send_link_quality(LegacyDvmDev* d, uint8_t sta_id) {
         lq.rs_table[i] = abi::cpu_to_le32(base_rnf | ant_flags);
     }
 
-    return d->trans.send_cmd(make_cmd_id(0, kCmdTxLinkQuality), &lq, sizeof(lq));
+    if (!d->trans.send_cmd(make_cmd_id(0, kCmdTxLinkQuality), &lq, sizeof(lq),
+                           nullptr, nullptr, 500u, async)) return false;
+    if (!is_bcast) d->programmed_rate = d->rate.index;
+    return true;
 }
 
 bool send_add_sta(LegacyDvmDev* d, uint8_t sta_id, const uint8_t addr[6]) {
@@ -1119,18 +1189,25 @@ bool send_add_sta(LegacyDvmDev* d, uint8_t sta_id, const uint8_t addr[6]) {
         IwlDvmAddStaCmd cmd{};
         __builtin_memcpy(cmd.sta.addr, addr, 6);
         cmd.sta.sta_id = sta_id;
+        if (sta_id == kApStaId && d->ht) {
+            const auto& ch = d->channel;
+            cmd.station_flags = abi::cpu_to_le32((ch.ampdu_exponent << 19) | (ch.mpdu_spacing << 23) |
+                (ch.width == 40 ? kStaHt40 : 0u) | (ch.streams == 1 ? kStaDisableMimo : 0u));
+        }
         ok = d->trans.send_cmd(make_cmd_id(0, kCmdAddSta), &cmd, sizeof(cmd), resp, &resp_len);
     }
-    if (!ok) return false;
-    (void)send_link_quality(d, sta_id);
-    return true;
+    if (!ok || (d->chip->is_6300() && (!resp_len || !(resp[0] & 1u)))) return false;
+    const bool configured = send_link_quality(d, sta_id);
+    return configured || !d->chip->is_6300();
 }
 
 uint16_t build_rx_chain(const LegacyDvmDev* d) {
     const uint8_t valid = d->valid_rx_ant ? d->valid_rx_ant : 0x03u;
     uint8_t active_cnt = popcount_ant(valid);
     if (active_cnt > 2u) active_cnt = 2u;
-    const uint8_t idle_cnt = 1u;
+    // The 6300 is kept awake in CAM. Leave both chains receiving so an
+    // incoming two-stream PPDU can be decoded without a wakeup transition.
+    const uint8_t idle_cnt = d->ht ? d->channel.streams : 1u;
 
     uint16_t rx_chain = static_cast<uint16_t>(valid << kRxonRxChainValidPos);
     rx_chain |= static_cast<uint16_t>(active_cnt << kRxonRxChainMimoCntPos);
@@ -1143,6 +1220,10 @@ bool send_rxon_cmd(LegacyDvmDev* d, bool assoc) {
     const bool is_24g = d->cur_freq_mhz < 4800u;
 
     uint32_t flags = kRxonFlgTsf2Host;
+    if (d->ht && d->channel.width == 40) {
+        flags |= kRxonFlgMixed40;
+        if (d->channel.secondary < 0) flags |= kRxonFlgPrimaryHigh;
+    }
     if (is_24g) {
         flags |= kRxonFlgBand24g | kRxonFlgAutoDetect;
         if (assoc) flags |= kRxonFlgTggProtect;
@@ -1150,9 +1231,10 @@ bool send_rxon_cmd(LegacyDvmDev* d, bool assoc) {
         flags |= kRxonFlgShortSlot;
     }
 
-    // Software crypto (WifiSta) handles WEP/TKIP/CCMP, so disable HW decryption.
+    // Only the associated 6300 AP station gets a pairwise hardware key.
     uint32_t filter = kRxonFilterAcceptGrp | kRxonFilterDisDecrypt | kRxonFilterDisGrpDecrypt |
                       kRxonFilterBconAware;
+    if (assoc && d->chip->is_6300()) filter &= ~kRxonFilterDisDecrypt;
     if (d->promisc_mgmt) {
         filter |= kRxonFilterPromisc | kRxonFilterCtl2Host;
     }
@@ -1169,7 +1251,7 @@ bool send_rxon_cmd(LegacyDvmDev* d, bool assoc) {
     rxon.air_propagation = 0;
     rxon.ofdm_basic_rates = 0x15u; // 6, 12, 24 Mbps mandatory OFDM
     rxon.cck_basic_rates = 0x0Fu;  // 1, 2, 5.5, 11 Mbps CCK
-    rxon.assoc_id = 0;
+    rxon.assoc_id = abi::cpu_to_le16(assoc ? d->aid : 0u);
     rxon.flags = abi::cpu_to_le32(flags);
     rxon.filter_flags = abi::cpu_to_le32(filter);
     rxon.channel = abi::cpu_to_le16(ch);
@@ -1193,16 +1275,18 @@ bool send_rxon_cmd(LegacyDvmDev* d, bool assoc) {
 bool commit_rxon(LegacyDvmDev* d) {
     if (!d->radio_on || d->trans.rf_killed || !d->trans.fw_alive) return false;
 
+    d->ccmp_key = false;
     // Step 1: Unassociated RXON tunes channel/band/BSSID and resets station table cleanly.
     if (!send_rxon_cmd(d, false)) return false;
 
     // Step 2: Re-populate broadcast station (and AP station if BSSID is set).
     static constexpr uint8_t kBcastMac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    (void)send_add_sta(d, d->bcast_sta_id, kBcastMac);
+    if (!send_add_sta(d, d->bcast_sta_id, kBcastMac) && d->chip->is_6300()) return false;
 
     d->ap_sta_added = false;
     if (d->has_bssid) {
         d->ap_sta_added = send_add_sta(d, kApStaId, d->cur_bssid);
+        if (!d->ap_sta_added && d->chip->is_6300()) return false;
     }
 
     // Step 3: Program QoS EDCA parameters.
@@ -1212,7 +1296,7 @@ bool commit_rxon(LegacyDvmDev* d) {
     //         and refresh the AP station's multi-rate Link Quality table.
     if (d->associated && d->has_bssid) {
         (void)send_rxon_timing(d);
-        (void)send_rxon_cmd(d, true);
+        if (!send_rxon_cmd(d, true) && d->chip->is_6300()) return false;
         if (d->ap_sta_added) {
             (void)send_link_quality(d, kApStaId);
         }
@@ -1228,6 +1312,14 @@ bool commit_rxon(LegacyDvmDev* d) {
 // =========================================================================
 // Firmware Boot Sequence (Two-Stage for 4965/DVM with INIT, Single-Stage for 3945)
 // =========================================================================
+// Both images need the board-specific oscillator trim before starting the radio.
+bool send_crystal_calibration(LegacyDvmDev* d) {
+    if (!d->trans.crystal_valid) return false;
+    constexpr uint8_t kCrystalOpcode = 15u;
+    const uint8_t crystal[] = {kCrystalOpcode, 0u, 1u, 1u, d->trans.crystal_caps[0], d->trans.crystal_caps[1], 0u, 0u};
+    return d->trans.send_cmd(kCmdPhyCalib, crystal, sizeof(crystal));
+}
+
 bool boot_firmware(LegacyDvmDev* d) {
     d->trans.fw_alive = false;
     d->rxon_active = false;
@@ -1250,8 +1342,13 @@ bool boot_firmware(LegacyDvmDev* d) {
         }
 
         if (d->chip->family == Family::kDvm) {
+            if (d->chip->is_6300()) {
+                IwlWimaxCoexCmd coex{};
+                if (!d->trans.send_cmd(kCmdCoexPrioTable, &coex, sizeof(coex)) ||
+                    !send_crystal_calibration(d)) return false;
+            }
             IwlCalibCfgCmd ccfg{};
-            const uint32_t all = abi::cpu_to_le32(kCalibInitCfgAll);
+            const uint32_t all = abi::cpu_to_le32(d->chip->is_6300() ? 0xFFFFFFFFu : kCalibInitCfgAll);
             ccfg.ucd_calib_cfg.once.is_enable = all;
             ccfg.ucd_calib_cfg.once.start = all;
             ccfg.ucd_calib_cfg.once.send_res = all;
@@ -1260,10 +1357,14 @@ bool boot_firmware(LegacyDvmDev* d) {
             (void)wait_rx_event(d, 2500u, [&]() { return d->calib_complete; });
         }
         d->collecting_calib = false;
+        if (d->chip->is_6300() && (!d->calib_complete || !d->calib_count)) return false;
 
         // Reset NIC cleanly before launching runtime uCode
-        d->trans.apm_stop();
+        const bool stopped = d->trans.apm_stop();
+        if (d->chip->is_6300() && !stopped) return false;
         if (!d->trans.apm_init()) return false;
+        // Reset clears the flow handler registers. Reuse the existing DMA allocations.
+        if (d->chip->is_6300() && !d->trans.alloc_rings()) return false;
     }
 
     // Runtime uCode load (single-stage for 3945 or stage 2 for 4965/DVM)
@@ -1291,6 +1392,8 @@ bool boot_firmware(LegacyDvmDev* d) {
         IwlWimaxCoexCmd coex{};
         (void)d->trans.send_cmd(make_cmd_id(0, kCmdCoexPrioTable), &coex, sizeof(coex));
 
+        if (d->chip->is_6300() && !send_crystal_calibration(d)) return false;
+
         // Replay INIT calibration results to runtime uCode
         for (size_t i = 0; i < d->calib_count; ++i) {
             if (!d->calib[i].data.empty()) {
@@ -1306,8 +1409,14 @@ bool boot_firmware(LegacyDvmDev* d) {
 
     (void)send_power_table_cam(d);
     (void)send_led_state(d, true);
-    (void)commit_rxon(d);
+    const bool tuned = commit_rxon(d);
+    if (d->chip->is_6300() && !tuned) return false;
     (void)send_sensitivity_init(d);
+    if (d->chip->is_6300()) {
+        d->trans.ack_irq();
+        w32(d->trans.mmio, kCsrIntMask, kCsrIntBitFhRx | kCsrIntBitSwRx | kCsrIntBitRxPeriodic |
+            kCsrIntBitSwErr | kCsrIntBitHwErr);
+    }
     return true;
 }
 
@@ -1337,6 +1446,10 @@ void iwl_set_bssid(void* ctx, const uint8_t bssid[6]) {
         }
         return;
     }
+    d->aid = 0;
+    d->ht = false;
+    d->channel = {};
+    d->last_tx_rate = 0;
     if (valid) {
         __builtin_memcpy(d->cur_bssid, bssid, 6);
         d->has_bssid = true;
@@ -1354,13 +1467,58 @@ void iwl_set_bssid(void* ctx, const uint8_t bssid[6]) {
 void iwl_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<LegacyDvmDev*>(ctx);
     if (!d) return;
-    const bool want_assoc = !promisc_mgmt && d->has_bssid;
+    const bool want_assoc = !promisc_mgmt && d->has_bssid && (!d->chip->is_6300() || d->aid);
     if (d->promisc_mgmt == promisc_mgmt && d->associated == want_assoc) return;
     d->promisc_mgmt = promisc_mgmt;
     d->associated = want_assoc;
     if (d->radio_on && !d->trans.rf_killed && d->trans.fw_alive) {
         (void)commit_rxon(d);
     }
+}
+
+void limit_6300_channel(void* ctx, uint16_t freq, wifi::Channel& ch) {
+    const auto* d = static_cast<LegacyDvmDev*>(ctx);
+    if ((d->valid_rx_ant & d->valid_tx_ant & 3u) != 3u) ch.streams = 1;
+    if (ch.width < 40 || !ch.secondary) {
+        ch.width = 20;
+        return;
+    }
+    // Band 6 and 7 EEPROM entries refer to the lower channel of each pair.
+    constexpr uint8_t lower_channels[] = {1, 2, 3, 4, 5, 6, 7, 36, 44, 52, 60, 100, 108, 116, 124, 132, 149, 157};
+    const int lower = freq_to_channel(freq) - (ch.secondary < 0 ? 4 : 0);
+    ch.width = 20;
+    for (unsigned i = 0; i < sizeof(lower_channels); ++i) {
+        if (lower == lower_channels[i] && (d->trans.ht40_pairs & (1u << i))) ch.width = 40;
+    }
+}
+
+bool set_6300_phy(void* ctx, wifi::Phy mode, const wifi::Channel& ch) {
+    auto* d = static_cast<LegacyDvmDev*>(ctx);
+    if (!d->has_bssid || !d->aid) return false;
+    d->ht = mode == wifi::Phy::Ht;
+    d->channel = d->ht ? ch : wifi::Channel{};
+    d->rate.reset(ch.streams == 2 ? 0xfff : 0xff);
+    d->rate.index = ch.streams == 2 ? 11 : 7;
+    d->associated = true;
+    d->last_tx_rate = 0;
+    return commit_rxon(d);
+}
+
+uint16_t tx_rate_6300(void* ctx) {
+    const auto* d = static_cast<LegacyDvmDev*>(ctx);
+    const uint32_t word = d->last_tx_rate;
+    if (!(word & (1u << 8))) {
+        if (word & kRateMcsCckMsk) return (word & 0xffu) / 10;
+        for (unsigned i = 0; i < 8; ++i)
+            if ((word & 0xffu) == ac8265::kPlcp[i]) return ac8265::kMbps[i];
+        return 0;
+    }
+    const unsigned streams = ((word >> 3) & 3u) + 1u;
+    const unsigned width = word & (1u << 11) ? 40 : 20;
+    const unsigned mbps = streams == 2 && (word & 7u) >= 4
+        ? ac8265::mbps((word & 7u) + 4, width)
+        : ac8265::mbps(word & 7u, width) * streams;
+    return word & kRateMcsShortGi ? (mbps * 10u + 4u) / 9u : mbps;
 }
 
 bool iwl_set_radio(void* ctx, bool on) {
@@ -1373,6 +1531,7 @@ bool iwl_set_radio(void* ctx, bool on) {
             (void)send_led_state(d, false);
         }
         d->rxon_active = false;
+        d->ccmp_key = false;
         d->trans.apm_stop();
         d->trans.fw_alive = false;
         return true;
@@ -1381,10 +1540,44 @@ bool iwl_set_radio(void* ctx, bool on) {
     return boot_firmware(d);
 }
 
-bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
+// Slot zero belongs to the AP. Unassociated RXON clears the station table.
+bool set_6300_key(void* ctx, const uint8_t* tk) {
+    auto* d = static_cast<LegacyDvmDev*>(ctx);
+    d->ccmp_key = false;
+    if (!tk || !d->associated || !d->ap_sta_added || !d->trans.fw_alive) return false;
+    IwlDvmAddStaCmd cmd{};
+    cmd.mode = 1; // Modify existing station.
+    __builtin_memcpy(cmd.sta.addr, d->cur_bssid, 6);
+    cmd.sta.sta_id = kApStaId;
+    cmd.sta.modify_mask = 1; // Modify key only.
+    cmd.key.base.key_flags = abi::cpu_to_le16(2u | (1u << 3)); // CCMP, mapped
+    __builtin_memcpy(cmd.key.base.key, tk, 16);
+    uint8_t status = 0;
+    uint32_t len = sizeof(status);
+    const bool ok = d->trans.send_cmd(kCmdAddSta, &cmd, sizeof(cmd), &status, &len);
+    for (volatile uint8_t& byte : cmd.key.base.key) byte = 0;
+    d->ccmp_key = ok && len && status == 1;
+    return d->ccmp_key;
+}
+
+wifi::RxCrypto rx_6300_crypto(void* ctx, const uint8_t* f, size_t) {
+    auto& d = *static_cast<LegacyDvmDev*>(ctx);
+    constexpr uint32_t kDecrypted = 1u << 11;
+    if ((f[4] & 1) || !(f[1] & 0x40) || (f[0] & 12) != 8 || !(d.rx_status & kDecrypted))
+        return wifi::RxCrypto::Software;
+    if (!d.ccmp_key || !ccmp_verified(d.rx_status)) {
+        ++d.ccmp_reject;
+        return wifi::RxCrypto::Reject;
+    }
+    ++d.ccmp_rx;
+    return wifi::RxCrypto::CcmpVerified;
+}
+
+bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt, const uint8_t* tk) {
     auto* d = static_cast<LegacyDvmDev*>(ctx);
     if (!d || !d->radio_on || d->trans.rf_killed || !d->trans.fw_alive) return false;
-    if (!frame || len < 16u || len > 2346u) return false;
+    constexpr size_t kHtFrameLimit = wifi::kAmsduMax + 26u + 16u; // QoS MAC header and CCMP overhead
+    if (!frame || len < 16u || len > (d->ht ? kHtFrameLimit : 2346u)) return false;
 
     const uint16_t fc = abi::rd_le16(frame);
     const bool is_data = (fc & wifi::kFcTypeMask) == wifi::kFcTypeData;
@@ -1396,12 +1589,14 @@ bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
     const bool is_assoc_ucast_data =
         !is_mgmt && is_data && !is_mcast && d->associated && d->has_bssid && d->ap_sta_added;
 
-    uint32_t tx_flags = kTxCmdFlgSeqCtl;
+    const bool qos = d->ht && is_data && (fc & wifi::kFcQosData) && len >= 26;
+    // WifiSta owns QoS sequence numbers, including the BA starting sequence.
+    uint32_t tx_flags = qos ? 0u : kTxCmdFlgSeqCtl;
     if (!is_mcast) tx_flags |= kTxCmdFlgAck;
     if ((fc & wifi::kFcMoreFrag) != 0u) tx_flags |= kTxCmdFlgMoreFrag;
 
     // 4965/DVM/3945 expect DWORD-aligned payload after 26/30-byte MAC headers with MH_PAD set.
-    uint8_t pad_buf[2400];
+    uint8_t pad_buf[kHtFrameLimit + 2u];
     const uint8_t* tx_frame = frame;
     uint32_t tx_frame_len = static_cast<uint32_t>(len);
     const size_t mac_hdr_len = wifi::ieee80211_hdr_len(fc);
@@ -1435,7 +1630,7 @@ bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
         ok = d->trans.send_tx_frame(&tx, sizeof(tx), tx_frame, tx_frame_len);
     } else {
         if (is_assoc_ucast_data) {
-            // Let firmware walk the AP station's multi-rate LQ fallback table (up to 54 Mbps).
+            // Let firmware walk the AP station's multi-rate LQ fallback table.
             tx_flags |= kTxCmdFlgStaRate;
         }
         const uint8_t ant1 = first_antenna_bit(d->valid_tx_ant);
@@ -1459,10 +1654,30 @@ bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
         tx.dram_msb_ptr = 0;
         tx.rts_retry_limit = 60u;
         tx.data_retry_limit = is_mgmt ? 7u : 15u;
-        tx.tid_tspec = kTidNonQos;
+        const bool aggregate = qos && is_assoc_ucast_data && d->ba && d->ba->tx;
+        if (aggregate) {
+            if (!d->agg_dirty && d->programmed_rate != d->rate.index)
+                (void)send_link_quality(d, kApStaId, true);
+            const auto& q = d->trans.txq[2];
+            if (uint8_t(q.write_ptr - q.read_ptr) >= d->agg_limit ||
+                uint8_t(abi::rd_le16(frame + 22) >> 4) != q.write_ptr) return false;
+        }
+        if (tk) {
+            if (!d->ccmp_key || !is_assoc_ucast_data) return false;
+            // DVM requires the aggregate CCMP flag on the scheduler queue.
+            if (aggregate) tx.tx_flags |= abi::cpu_to_le32(kTxCmdFlgAggCcmp);
+            tx.sec_ctl = kTxSecCcmp;
+            __builtin_memcpy(tx.key, tk, sizeof(tx.key));
+        }
+        tx.tid_tspec = qos ? (frame[24] & 15u) : kTidNonQos;
         tx.pm_frame_timeout = abi::cpu_to_le16(is_mgmt ? 3u : 0u);
         tx.driver_txop = 0;
-        ok = d->trans.send_tx_frame(&tx, sizeof(tx), tx_frame, tx_frame_len);
+        ok = d->trans.send_tx_frame(&tx, sizeof(tx), tx_frame, tx_frame_len, aggregate ? 2 : 1);
+        if (tk) {
+            for (volatile uint8_t& byte : tx.key) byte = 0;
+            if (ok) ++d->ccmp_tx;
+        }
+        if (aggregate && ok) d->agg_dirty = true;
     }
 
     if (ok) ++d->hw_tx_sub;
@@ -1558,6 +1773,7 @@ bool iwl_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                            : calc_rssi_dvm(&d->last_phy_res);
             }
             ++d->hw_rx_ok;
+            d->rx_status = status;
             *frame_out = pkt.payload + frame_off;
             *len_out = frame_len;
             *rssi_dbm_out = rssi;
@@ -1597,6 +1813,7 @@ bool iwl_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                                      ? calc_rssi_4965(&phy)
                                      : calc_rssi_dvm(&phy);
             ++d->hw_rx_ok;
+            d->rx_status = status;
             *frame_out = pkt.payload + frame_off;
             *len_out = frame_len;
             *rssi_dbm_out = rssi;
@@ -1656,6 +1873,14 @@ void iwl_diag(void* ctx, char* buf, size_t max_len) {
     app_s(" rx="); app_u(d->hw_rx_ok); app_s("/"); app_u(d->hw_rx_crc);
     app_s(" tx="); app_u(d->hw_tx_sub); app_s("/"); app_u(d->hw_tx_ok); app_s("/"); app_u(d->hw_tx_err);
     app_s(" cmd="); app_u(d->trans.cmd_ok); app_s("/"); app_u(d->trans.cmd_err);
+    if (d->chip->is_6300()) {
+        app_s(" ccmp_tx="); app_u(d->ccmp_tx);
+        app_s(" ccmp_rx="); app_u(d->ccmp_rx);
+        app_s(" reject="); app_u(d->ccmp_reject);
+        app_s(" ba_tx="); app_u(d->ba_sent); app_s("/"); app_u(d->ba_acked);
+        app_s(" q="); app_u(uint8_t(d->trans.txq[1].write_ptr - d->trans.txq[1].read_ptr));
+        app_s("/"); app_u(uint8_t(d->trans.txq[2].write_ptr - d->trans.txq[2].read_ptr));
+    }
     app_s(" err="); app_u(d->fw_err_cnt);
     buf[n] = '\0';
 }
@@ -1759,18 +1984,37 @@ NicDev* probe_legacy_dvm(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const 
         radio.freqs = kFreqs2Ghz;
         radio.freq_count = sizeof(kFreqs2Ghz) / sizeof(kFreqs2Ghz[0]);
     }
+    // The 6300 locks TX on passive channels until it hears traffic.
+    radio.passive_scan = chip.is_6300();
+    if (chip.is_6300()) {
+        dvm_setup_ba(d, radio);
+        radio.max_phy = wifi::Phy::Ht;
+        radio.ht_caps = (1u << 5) | (1u << 6); // Receive short GI at 20 and 40 MHz
+        radio.prefer_5ghz = true;
+        radio.limit_channel = limit_6300_channel;
+        radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<LegacyDvmDev*>(ctx)->aid = aid; };
+        radio.set_phy = set_6300_phy;
+        radio.tx_rate = tx_rate_6300;
+        radio.set_rx_ccmp = set_6300_key;
+        radio.rx_crypto = rx_6300_crypto;
+        radio.tx_ccmp = [](void* ctx, const uint8_t* f, size_t len, const uint8_t* tk) {
+            return iwl_tx_80211(ctx, f, len, false, tk);
+        };
+    }
     radio.irq = pinfo.irq;
     radio.ctx = d;
     radio.set_freq = iwl_set_freq;
     radio.set_bssid = iwl_set_bssid;
     radio.set_filter = iwl_set_filter;
     radio.set_radio = iwl_set_radio;
-    radio.tx_80211 = iwl_tx_80211;
+    radio.tx_80211 = [](void* ctx, const uint8_t* f, size_t len, bool mgmt) {
+        return iwl_tx_80211(ctx, f, len, mgmt, nullptr);
+    };
     radio.rx_has_pending = iwl_rx_has_pending;
     radio.rx_80211 = iwl_rx_80211;
     radio.rx_repost = iwl_rx_repost;
     radio.ack_irq = iwl_ack_irq;
-    radio.tx_poll = iwl_tx_poll;
+    radio.tx_poll = chip.is_6300() ? nullptr : iwl_tx_poll;
     radio.diag = iwl_diag;
     radio.stop = iwl_stop;
     radio.destroy = iwl_destroy;
@@ -1784,6 +2028,7 @@ NicDev* probe_legacy_dvm(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const 
     }
     d->nic = nic;
     d->trans.nic = nic;
+    if (chip.is_6300() && nic->irq_id) nic->tx_poll = nullptr;
 
     if (!d->trans.alloc_rings()) {
         usr::KlogLine(ring).s("iwl: ").s(chip.name).s(" alloc_rings failed");

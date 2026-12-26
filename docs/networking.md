@@ -575,6 +575,37 @@ switch is off.
 descriptors, with those of Linux 7.3. It also runs the rings on a model of the DMA engines with an access point that
 loses frames. `linux_ref.sh` there renews the comparison from a Linux source tree.
 
+### Intel Centrino Ultimate-N 6300
+
+The 6300 (`8086:4238` and `8086:422b`) uses `iwldvm`. The x86-64 image includes
+`/boot/iwlwifi-6000-4.ucode`, version 9.221.4.1 from Debian's `firmware-iwlwifi`
+20250410-2, and the [Intel redistribution notice](../lib/firmware/LICENCE.iwlwifi_firmware).
+The driver reads the crystal trim from EEPROM, calibrates with the INIT image
+and restores the results after starting the runtime image. Scans listen for
+beacons on 2.4 and 5 GHz. Use the Wi-Fi commands above to join a visible network.
+
+The 6300 prefers 5 GHz and supports 802.11n with up to two spatial streams.
+It uses 40 MHz only for channel pairs allowed by EEPROM and negotiated with
+the access point. The driver adapts the transmit rate using Block Ack feedback.
+It uses the shared software receive reorder window and A-MSDU packing, with
+a dedicated DVM scheduler queue for best-effort A-MPDU traffic. The transmit
+queue applies backpressure at 44 pending aggregate frames or the negotiated
+window if smaller. The regular queue keeps a 16-frame threshold.
+
+The 6300 offloads pairwise CCMP in both directions. The station supplies the
+transmit packet number and checks receive replay counters after reordering.
+The driver requires a valid station, key, decryption result and MIC before
+accepting firmware plaintext. Group keys stay in software. The DVM counters
+`ccmp_tx` and `ccmp_rx` count submitted and verified hardware frames.
+`reject` counts failed hardware receive checks.
+
+In `/dev/net/wlan0/status`, `hw_diag` shows the channel width, stream count
+and Block Ack state (`ba=TR` for both directions). The DVM `tx` fields count
+all submissions, successful single-frame responses and failed single-frame
+responses. The separate `ba_tx` fields count aggregate attempts and frames
+acknowledged by compressed Block Ack reports. Retries can contribute more
+than once. The `q` fields show regular and aggregate queue occupancy.
+
 ### Intel Wireless-AC 8265
 
 The Intel Wireless-AC 8265 (`8086:24fd`, `iwlmvm`) uses API 36 firmware.

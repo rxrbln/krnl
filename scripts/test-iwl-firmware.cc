@@ -10,6 +10,20 @@ void free(void* p) { std::free(p); }
 }
 
 int main() {
+    // The 6300 scheduler has 256 descriptors backed by a smaller DMA pool.
+    // Retiring a wrapped aggregate must clear only the matching CCMP key.
+    net::iwl::IwlTrans::TxQueue queue{};
+    uint8_t slots[2][64]{};
+    queue.bufs_va = &slots[0][0];
+    queue.stride = sizeof(slots[0]);
+    for (auto& slot : slots) {
+        slot[4 + 17] = net::iwl::kTxSecCcmp;
+        __builtin_memset(slot + 4 + 20, 0x55, 16);
+    }
+    queue.clear_tx_key(net::iwl::kTxRingCount + 1);
+    for (unsigned i = 24; i < 40; ++i) assert(slots[0][i] == 0x55 && !slots[1][i]);
+    assert(slots[1][21] == net::iwl::kTxSecCcmp);
+
     net::iwl::FwImage fw;
     auto word = [&](uint32_t n) {
         for (unsigned i = 0; i < 4; ++i) assert(fw.raw.push(static_cast<char>(n >> (8 * i))));

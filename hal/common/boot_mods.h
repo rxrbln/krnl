@@ -112,6 +112,7 @@ extern const uint8_t g_mod_snd_srv_end[];
 extern const uint8_t g_mod_sof_cnl_start[], g_mod_sof_cnl_end[];
 #endif
 #if defined(__x86_64__)
+extern const uint8_t g_mod_iwlwifi_6000_start[], g_mod_iwlwifi_6000_end[];
 extern const uint8_t g_mod_iwlwifi_7260_start[], g_mod_iwlwifi_7260_end[];
 extern const uint8_t g_mod_iwlwifi_licence_start[], g_mod_iwlwifi_licence_end[];
 #endif
@@ -223,6 +224,7 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("sof-cnl.ri", g_mod_sof_cnl_start, g_mod_sof_cnl_end);
 #endif
 #if defined(__x86_64__)
+    add("iwlwifi-6000-4.ucode", g_mod_iwlwifi_6000_start, g_mod_iwlwifi_6000_end);
     add("iwlwifi-7260-17.ucode", g_mod_iwlwifi_7260_start, g_mod_iwlwifi_7260_end);
     add("LICENCE.iwlwifi_firmware", g_mod_iwlwifi_licence_start, g_mod_iwlwifi_licence_end);
 #endif

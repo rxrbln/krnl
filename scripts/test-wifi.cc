@@ -1083,7 +1083,7 @@ void test_wide_channels() {
 }
 
 // A radio without VHT joins an 802.11ac access point with 40 MHz and tells what it can do.
-void test_ht_radio() {
+void test_ht_radio(bool short_gi) {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
     const uint8_t ap[6] = {2, 0, 0, 0, 0, 2};
     MockRadio mr;
@@ -1092,17 +1092,21 @@ void test_ht_radio() {
     init_sta(sta, mr, rng, mac);
     static Channel used;
     static Phy used_phy;
+    static uint16_t aid;
+    aid = 0;
+    sta.radio.set_aid = [](void*, uint16_t value) { aid = value; };
     used = {};
     sta.radio.max_phy = Phy::Ht;
     sta.radio.ht_caps = 0x1140;
     sta.radio.ampdu = 0x1b;
     sta.radio.limit_channel = [](void*, uint16_t, Channel& ch) { if (ch.width > 40) ch.width = 40; };
-    sta.radio.set_phy = [](void*, Phy mode, const Channel& ch) { used_phy = mode; used = ch; return true; };
+    sta.radio.set_phy = [](void*, Phy mode, const Channel& ch) { CHECK(aid == 3); used_phy = mode; used = ch; return true; };
     CHECK(sta.set_freq_mhz(5745) == 0);
     auto beacon = make_beacon(ap, "test", 149, false, false);
     auto reply = make_assoc_resp(ap, mac, 0, 3);
     for (auto* frame : {&beacon, &reply}) {
         uint8_t ht[28] = {45, 26, 0x4e, 0, 0x17, 0xff, 0xff}, op[24] = {61, 22, 149, 5};
+        if (frame == &reply && !short_gi) ht[2] &= ~0x40;
         frame->insert(frame->end(), ht, ht + sizeof(ht));
         frame->insert(frame->end(), op, op + sizeof(op));
         frame->insert(frame->end(), {191, 12, 0, 0, 0, 0, 0xf0, 0xff, 0, 0, 0xf0, 0xff, 0, 0});
@@ -1122,7 +1126,7 @@ void test_ht_radio() {
     CHECK(ht == 1);
     sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
     CHECK(sta.state == WifiState::kConnected && sta.phy == Phy::Ht && used_phy == Phy::Ht);
-    CHECK(used.width == 40 && used.secondary == 1 && used.streams == 2 && used.short_gi40 && used.ampdu == 0x17);
+    CHECK(used.width == 40 && used.secondary == 1 && used.streams == 2 && used.short_gi40 == short_gi && used.ampdu == 0x17);
 }
 
 void test_ht_amsdu() {
@@ -1468,7 +1472,8 @@ int main() {
     test_5ghz_ap();
     test_disassoc_during_auth();
     test_wide_channels();
-    test_ht_radio();
+    test_ht_radio(true);
+    test_ht_radio(false);
     test_ht_amsdu();
     test_rx_burst(false);
     test_rx_burst(true);

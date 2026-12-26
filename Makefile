@@ -1923,6 +1923,7 @@ $(ATH9K_OBJS): $(USER_DIR)/net_ath9k_%.o: net/drivers/ath9k/%.cc $(NET_HDRS)
 
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
 
+$(USER_DIR)/net_intel_wifi_legacy_dvm.o: net/drivers/intel-wifi/dvm_ba.inc net/drivers/intel-wifi/rate_8265.h
 $(INTEL_WIFI_OBJS): $(USER_DIR)/net_intel_wifi_%.o: net/drivers/intel-wifi/%.cc net/drivers/intel-wifi/common.h $(NET_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
@@ -4491,7 +4492,7 @@ $(USER_DIR)/xferbench.elf: $(XFER_OBJS) $(USER_GL_LIBS) $(USER_VK_LIB) $(LIBC_LI
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
 ifeq ($(ARCH),x86_64)
-$(BUILD_DIR)/hal/boot_mods.o: lib/firmware/iwlwifi-7260-17.ucode lib/firmware/LICENCE.iwlwifi_firmware
+$(BUILD_DIR)/hal/boot_mods.o: lib/firmware/iwlwifi-6000-4.ucode lib/firmware/iwlwifi-7260-17.ucode lib/firmware/LICENCE.iwlwifi_firmware
 
 # Optional Intel-signed DSP firmware. Track both replacement and removal.
 $(USER_DIR)/boot/sof-cnl.ri: FORCE

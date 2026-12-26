@@ -1056,6 +1056,9 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             s->state = WifiState::kError;
             return;
         }
+        // DVM commits the association ID and negotiated PHY in the same RXON.
+        s->assoc_id = rd_le16(f + 28) & 0x3FFFu;
+        if (s->radio.set_aid) s->radio.set_aid(s->radio.ctx, s->assoc_id);
         if (s->radio.set_phy) {
             Channel accepted{};
             const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz, accepted);
@@ -1066,6 +1069,7 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             for (unsigned i = 0; i < 2; ++i)
                 if (ch.vht_mcs[i] > accepted.vht_mcs[i]) ch.vht_mcs[i] = accepted.vht_mcs[i];
             ch.sgi80 &= accepted.sgi80;
+            ch.short_gi40 &= accepted.short_gi40;
             ch.ldpc &= accepted.ldpc;
             if (accepted.width < ch.width) ch.width = accepted.width;
             if (accepted.secondary != ch.secondary) ch.width = 20;
@@ -1079,8 +1083,6 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
                 return;
             }
         }
-        s->assoc_id = rd_le16(f + 28) & 0x3FFFu;
-        if (s->radio.set_aid) s->radio.set_aid(s->radio.ctx, s->assoc_id);
         if (s->active_sec == WifiSec::kOpen || s->active_sec == WifiSec::kWep) {
             s->state = WifiState::kConnected;
             s->last_error = nullptr;
