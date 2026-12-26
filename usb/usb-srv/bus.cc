@@ -337,6 +337,21 @@ bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location, uint32_t pc
     return true;
 }
 
+// Lynx Point-LP can leave full-speed devices behind the EHCI rate-matching
+// hub. Route only firmware-approved ports, before either host enumerates.
+void route_lynx_point_usb2(uint32_t bdf) {
+    constexpr uint16_t kUsb2Route = 0xd0, kUsb2Mask = 0xd4;
+    uint32_t mask = 0;
+    if (!usr::pci_cfg_read32(g_ring, bdf, kUsb2Mask, &mask) || !mask || mask == 0xffffffffu) return;
+    uint32_t actual = 0;
+    if (!usr::pci_cfg_write_masked(g_ring, bdf, kUsb2Route, mask, mask) ||
+        !usr::pci_cfg_read32(g_ring, bdf, kUsb2Route, &actual) || (actual & mask) != mask) {
+        usr::KlogLine(g_ring).s("usb: failed to route Lynx Point-LP USB2 ports to xHCI");
+        return;
+    }
+    usr::KlogLine(g_ring).s("usb: Lynx Point-LP USB2 ports routed to xHCI: ").x(mask);
+}
+
 void add_host(uint32_t bdf, uint32_t pid, bool added = false) {
     abi::PciDevInfo info{};
     if (usr::pci_map(g_ring, bdf, &info) != 0 || (info.owner_pid && info.owner_pid != pid)) return;
@@ -348,7 +363,12 @@ void add_host(uint32_t bdf, uint32_t pid, bool added = false) {
                 : info.prog_if == kProgIfOhci ? probe_ohci_pci(g_ring, info)
                 : info.prog_if == kProgIfUhci ? probe_uhci_pci(g_ring, info) : nullptr;
     const bool removable = added || (info.vendor == 0x8086 && info.device == 0x15d4);
-    if (!add_controller(hcd, info.irq, row, removable ? bdf + 1u : 0u)) (void)usr::pci_unbind(g_ring, row);
+    if (!add_controller(hcd, info.irq, row, removable ? bdf + 1u : 0u)) {
+        (void)usr::pci_unbind(g_ring, row);
+        return;
+    }
+    if (!added && info.vendor == 0x8086 && info.device == 0x9c31 && info.prog_if == kProgIfXhci)
+        route_lynx_point_usb2(bdf);
 }
 
 void platform_hosts(uint32_t kind) {
