@@ -986,6 +986,78 @@ bool test_sb16_dma_id_and_probe() {
     return run_once(false) && run_once(true);
 }
 
+// Directed regression test for Unreal Mode (flat real mode: SPEEDSYS):
+// enters PM, loads 4 GiB descriptors into DS/ES, returns to real mode, reloads DS/ES=0 (must keep 4 GiB limit),
+// and accesses memory above 1 MiB via 32-bit SIB addressing (mov eax, [esi+ecx*8]) and REP MOVSD.
+bool test_unreal_mode() {
+    auto run_once = [](bool use_jit) -> bool {
+        constexpr uint32_t kMem = 2u << 20; // 2 MiB
+        Vm vm{};
+        Console console{};
+        PciBus pci{};
+        if (!vm.create_software(kMem)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(use_jit);
+        uint8_t* const ram = vm.at(0, kMem);
+        memset(ram, 0, kMem);
+
+        // GDT at 0x0500: entry 0 = null, entry 1 (sel 0x08) = flat 4 GiB data (base 0, limit 0xFFFFF, 4K, RW)
+        const uint64_t gdt[2] = {0ull, 0x00CF92000000FFFFull};
+        memcpy(ram + 0x0500, gdt, sizeof(gdt));
+        const struct __attribute__((packed)) { uint16_t lim; uint32_t base; } gdtr{15u, 0x0500u};
+        memcpy(ram + 0x0520, &gdtr, sizeof(gdtr));
+
+        // Seed 16 bytes at 0x110000 (above 1 MiB)
+        const uint32_t src_words[4] = {0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
+        memcpy(ram + 0x110000, src_words, sizeof(src_words));
+
+        // Real-mode code at 0000:1000:
+        static constexpr uint8_t kUnrealCode[] = {
+            0x0F, 0x01, 0x16, 0x20, 0x05,       // lgdt [0x0520]
+            0x0F, 0x20, 0xC0,                   // mov eax, cr0
+            0x0C, 0x01,                         // or al, 1
+            0x0F, 0x22, 0xC0,                   // mov cr0, eax (PE=1)
+            0xB9, 0x08, 0x00,                   // mov cx, 8
+            0x8E, 0xD9,                         // mov ds, cx (4 GiB limit)
+            0x8E, 0xC1,                         // mov es, cx (4 GiB limit)
+            0x24, 0xFE,                         // and al, 0xFE
+            0x0F, 0x22, 0xC0,                   // mov cr0, eax (PE=0 -> Unreal Mode)
+            0x31, 0xC0,                         // xor ax, ax
+            0x8E, 0xD8,                         // mov ds, ax (must preserve 4 GiB limit!)
+            0x8E, 0xC0,                         // mov es, ax (must preserve 4 GiB limit!)
+            // SIB read above 1 MiB: esi = 0x00310000, ecx = 0xFFFC0000 -> esi + ecx*8 = 0x00110000
+            0x66, 0xBE, 0x00, 0x00, 0x31, 0x00, // mov esi, 0x00310000
+            0x66, 0xB9, 0x00, 0x00, 0xFC, 0xFF, // mov ecx, 0xFFFC0000
+            0x66, 0x67, 0x8B, 0x04, 0xCE,       // mov eax, [esi + ecx*8] -> 0x11223344
+            0x66, 0xA3, 0x00, 0x20,             // mov [0x2000], eax
+            // REP MOVSD 4 dwords from 0x110000 to 0x120000
+            0xFC,                               // cld
+            0x66, 0xBE, 0x00, 0x00, 0x11, 0x00, // mov esi, 0x00110000
+            0x66, 0xBF, 0x00, 0x00, 0x12, 0x00, // mov edi, 0x00120000
+            0x66, 0xB9, 0x04, 0x00, 0x00, 0x00, // mov ecx, 4
+            0xF3, 0x66, 0x67, 0xA5,             // rep movsd
+            0xFA, 0xF4                          // cli; hlt
+        };
+        memcpy(ram + kCode, kUnrealCode, sizeof(kUnrealCode));
+
+        abi::x86::VmRegs g{};
+        g.cs = {0, 0x9B, 0xFFFF, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0, 0x93, 0xFFFF, 0};
+        g.cr0 = 0x10;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = 0x2;
+        vm.set_regs(g);
+
+        const Machine::Stop stop = machine.run();
+        uint32_t got = 0;
+        memcpy(&got, ram + 0x2000, sizeof(got));
+        return stop == Machine::Stop::kHalted && got == 0x11223344u &&
+               !memcmp(ram + 0x120000, src_words, sizeof(src_words));
+    };
+    return run_once(false) && run_once(true);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1037,6 +1109,7 @@ int main(int argc, char** argv) {
     {
         if (!test_x87_bcd()) printf("x87 FBLD/FBSTP directed: FAILED\n"), ++failed;
         if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
+        if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

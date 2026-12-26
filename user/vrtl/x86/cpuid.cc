@@ -204,7 +204,9 @@ bool Cpu::msr_io(uint32_t index, bool read, uint64_t& v, abi::x86::VmRegs& g) {
         if (read) v = kArchCapNoPageSizeMc;
         return true;
     case kMsrMiscEnable: return rw(_misc_enable);
-    default: return false;
+    default:
+        if (read && _machine.firmware() && !_machine.firmware()->linux_user()) return v = 0, true; // DOS CPU probes (e.g. SPEEDSYS)
+        return false;
     }
 }
 

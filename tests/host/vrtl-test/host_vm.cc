@@ -84,8 +84,11 @@ bool Vm::set_regs(const abi::x86::VmRegs& r) {
             }
         }
     } else {
-        for (abi::x86::VmSeg* s : segs)
-            *s = {s->selector, static_cast<uint16_t>(s == &_soft_regs.cs ? hw::kSegCode16 : hw::kSegData16), 0xFFFF, static_cast<uint64_t>(s->selector) << 4};
+        for (abi::x86::VmSeg* s : segs) {
+            const bool unreal = s != &_soft_regs.cs && s->limit > 0xFFFFu;
+            *s = {s->selector, unreal ? s->attrib : static_cast<uint16_t>(s == &_soft_regs.cs ? hw::kSegCode16 : hw::kSegData16),
+                  unreal ? s->limit : 0xFFFFu, static_cast<uint64_t>(s->selector) << 4};
+        }
     }
     return true;
 }

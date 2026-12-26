@@ -35,6 +35,7 @@ int usage(FILE* to) {
           "  -m, --memory MIB\n"
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux x86/x86-64 ELFs\n"
           "      --no-jit                    interpret what the CPU cannot run, do not translate it\n"
+          "      --software                  run in the software CPU/JIT instead of hardware virtualization (e.g. for unreal mode)\n"
           "      --sound auto|none           auto has a sound card if the host has one\n"
           "  -d, --disk FILE[,ro]            an image or block device: a VirtIO disk of a kernel, a hard disk of INT 13h\n"
           "  -h, --help\n"
@@ -59,7 +60,7 @@ int usage(FILE* to) {
 }
 
 constexpr option kOptions[] = {
-    {"memory", required_argument, nullptr, 'm'}, {"jit", no_argument, nullptr, 0},           {"no-jit", no_argument, nullptr, 0},       {"help", no_argument, nullptr, 'h'},
+    {"memory", required_argument, nullptr, 'm'}, {"jit", no_argument, nullptr, 0},           {"no-jit", no_argument, nullptr, 0},       {"software", no_argument, nullptr, 0},       {"help", no_argument, nullptr, 'h'},
     {"kernel", required_argument, nullptr, 'k'}, {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
     {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
@@ -76,7 +77,7 @@ extern "C" int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
     GuestSpec spec;
-    bool window = true, window_text = false, term = false, jit = true, custom_mib = false;
+    bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false;
     unsigned long mib = 128, cpus = 1, ems = 8;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
@@ -88,6 +89,7 @@ extern "C" int main(int argc, char** argv) {
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
         else if (is("sysroot")) sysroot = value;
+        else if (is("software")) software = true;
         else if (parse_switch(name, "jit", jit) || spec.parse(name, value)) continue;
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
         else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) custom_mib = true;
@@ -126,8 +128,9 @@ extern "C" int main(int argc, char** argv) {
         // Default DOS RAM to 32 MiB (plenty for DOS/DPMI and keeps 32-bit multi-context JIT chaining active).
         const unsigned long dos_mib = custom_mib ? mib : 32ul;
         abi::VmCaps caps{};
-        const bool extended = !Vm::query(caps) || caps.backend == abi::kVmBackendNone || (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));
-        if (!vm.create(extended ? static_cast<uint64_t>(dos_mib) << 20 : kRealMemory, true)) return 1;
+        const bool extended = software || !Vm::query(caps) || caps.backend == abi::kVmBackendNone || (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));
+        const uint64_t dos_bytes = extended ? static_cast<uint64_t>(dos_mib) << 20 : kRealMemory;
+        if (!(software ? vm.create_software(dos_bytes, true) : vm.create(dos_bytes, true))) return 1;
         PciBus none;
         Dos dos(vm, console);
         for (const char* disk : spec.disks)

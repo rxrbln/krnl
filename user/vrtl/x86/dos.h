@@ -43,7 +43,10 @@ protected:
     static void set16(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); }
     static void set_low(uint64_t& r, uint32_t v) { r = (r & ~0xFFull) | (v & 0xFFu); }
     static void set_high(uint64_t& r, uint32_t v) { r = (r & ~0xFF00ull) | (v & 0xFFu) << 8; }
-    static void set_seg(abi::x86::VmSeg& s, uint16_t seg) { s = {seg, hw::kSegData16, 0xFFFF, static_cast<uint64_t>(seg) << 4}; }
+    static void set_seg(abi::x86::VmSeg& s, uint16_t seg) {
+        const bool unreal = s.limit > 0xFFFFu;
+        s = {seg, unreal ? s.attrib : hw::kSegData16, unreal ? s.limit : 0xFFFFu, static_cast<uint64_t>(seg) << 4};
+    }
     void set_flag(uint64_t flag, bool on); // of the caller, on its stack
 
     // Lets the caller wait for an interrupt and then call again.

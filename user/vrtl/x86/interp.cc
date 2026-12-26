@@ -145,7 +145,8 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         }
         if (seg == kSs) _stack = _mode == 8 ? 8 : (_g.ss.attrib & kSegDefault32) ? 4 : 2;
     } else {
-        next = {sel, static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), 0xFFFF, static_cast<uint64_t>(sel) << 4};
+        const bool unreal = seg != kCs && s[seg]->limit > 0xFFFFu;
+        next = {sel, unreal ? s[seg]->attrib : static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), unreal ? s[seg]->limit : 0xFFFFu, static_cast<uint64_t>(sel) << 4};
         if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
         *s[seg] = next;
         if (_shape.direct & 64u) {
