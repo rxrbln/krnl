@@ -21,8 +21,8 @@ public:
     static const char* stop_name(Stop s) { return vrtl::stop_name(s); }
 
     // Where things are, as far as it goes as on QEMU's virt machine, which kernels know
-    static constexpr uint64_t kRam = 0x40000000, kGicDistributor = 0x08000000, kGicCpu = 0x08010000, kGicRedistributors = 0x080A0000, kUart = 0x09000000;
-    static constexpr uint64_t kUartBytes = hw::kUartRegs, kEcam = 0x3F000000, kPorts = 0x3EFF0000;
+    static constexpr uint64_t kRam = 0x40000000, kGicDistributor = 0x08000000, kGicCpu = 0x08010000, kGicRedistributors = 0x080A0000, kUart = 0x09000000, kRtc = 0x09010000;
+    static constexpr uint64_t kUartBytes = hw::kUartRegs, kRtcBytes = 0x1000, kEcam = 0x3F000000, kPorts = 0x3EFF0000;
     static constexpr uint32_t kPciMemory = 0x10000000;
     static constexpr uint8_t kUartIrq = 33, kPciIrq = 35; // interrupts of the GIC, where the shared ones begin at 32
     static constexpr uint32_t kLines = 64;                // all of them

@@ -23,6 +23,8 @@ public:
     ~Nat() override;
 
     void allow_loopback(bool v = true) { _allow_loopback = v; }
+    void set_dns(uint32_t ip) { _host_dns = ip; }
+    static uint32_t parse_ipv4(const char* text);
     void set_now(uint64_t now) { _now = now; }
     void input(const uint8_t* frame, size_t n) override;
     void input_at(const uint8_t* frame, size_t n);
@@ -44,9 +46,15 @@ public:
     bool publish(int fd, uint16_t guest_port);
 
 private:
-    static constexpr size_t kMaxTcp = 256, kMaxUdp = 128;
+    static constexpr size_t kMaxTcp = 256, kMaxUdp = 128, kMaxIcmp = 16;
 
     struct Udp;
+    struct Icmp {
+        int fd = -1;
+        uint32_t remote = 0;
+        uint16_t guest_id = 0;
+        uint64_t used = 0;
+    };
     struct UdpPeer {
         uint32_t ip = 0;
         uint16_t port = 0;
@@ -101,6 +109,7 @@ private:
     uint32_t _host_dns = 0;
     size_t _polled_fds = 0;
     usr::Vec<Udp*> _udp;
+    usr::Vec<Icmp> _icmp;
     usr::Vec<Tcp*> _tcp;
     std::unordered_map<uint64_t, Udp*> _udp_map;
     std::unordered_map<uint16_t, Udp*> _udp_published;

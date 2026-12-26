@@ -22,7 +22,7 @@ public:
     static constexpr uint32_t kMaxLanes = 8;
 
     // On NATs with some ports of the host, or on an interface of it; nullptr if that does not work
-    static VirtioNet* user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<PublishedPort>& ports);
+    static VirtioNet* user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<PublishedPort>& ports, uint32_t dns_ip = 0);
     static VirtioNet* bridged(Vm& vm, const uint8_t* mac, const char* interface);
     ~VirtioNet() override;
 

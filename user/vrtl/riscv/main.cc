@@ -43,7 +43,7 @@ constexpr option kOptions[] = {
     {"memory", required_argument, nullptr, 'm'}, {"help", no_argument, nullptr, 'h'},         {"kernel", required_argument, nullptr, 'k'},
     {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
-    {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'},
+    {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'},
     {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"sysroot", required_argument, nullptr, 'L'},
     {nullptr, 0, nullptr, 0},
 };

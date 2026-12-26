@@ -6,6 +6,7 @@
 
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/time.h"
 
 namespace vrtl {
 
@@ -92,6 +93,11 @@ std::vector<uint8_t> Machine::device_tree(const char* cmdline, const Image& init
     t.property("interrupt-parent", {plic});
     t.end();
 
+    t.begin(node("rtc", kRtc));
+    t.property("compatible", "google,goldfish-rtc");
+    t.property("reg", {high(kRtc), low(kRtc), 0, static_cast<uint32_t>(kRtcBytes)});
+    t.end();
+
     describe_pci(t, kEcam, kPorts, [plic](std::vector<uint32_t>& map, uint32_t irq) { map.insert(map.end(), {plic, irq}); });
 
     t.end();
@@ -149,6 +155,16 @@ void Machine::update_lines() {
 uint64_t Machine::device(uint64_t gpa, bool write, uint32_t bytes, uint64_t v) {
     uint32_t word = static_cast<uint32_t>(v);
     if (gpa - kUart < kUartBytes) return uart_io(static_cast<uint32_t>(gpa - kUart), write, static_cast<uint8_t>(v));
+    if (gpa - kRtc < kRtcBytes) {
+        if (write) return 0;
+        const uint32_t off = static_cast<uint32_t>(gpa - kRtc);
+        timespec ts{};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        const uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
+        if (off == 0x00u) return static_cast<uint32_t>(ns);
+        if (off == 0x04u) return static_cast<uint32_t>(ns >> 32);
+        return 0;
+    }
     if (gpa - kPlic < kPlicBytes) {
         Guard guard(_mutex);
         if (bytes == 4) _plic.io(static_cast<uint32_t>(gpa - kPlic), !write, word);

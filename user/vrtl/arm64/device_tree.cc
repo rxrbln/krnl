@@ -81,6 +81,23 @@ std::vector<uint8_t> Machine::device_tree(const char* cmdline, const Image& init
     t.property("interrupts", {kFdtSpi, kUartIrq - kPrivate, kFdtLevelHigh});
     t.end();
 
+    constexpr uint32_t kApbClk = 2;
+    t.begin("apb-pclk");
+    t.property("compatible", "fixed-clock");
+    t.property("#clock-cells", {0});
+    t.property("clock-frequency", {24'000'000u});
+    t.property("clock-output-names", "clk24mhz");
+    t.property("phandle", {kApbClk});
+    t.end();
+
+    static constexpr char kRtcCompat[] = "arm,pl031\0arm,primecell";
+    t.begin(FdtWriter::node("pl031", kRtc));
+    t.bytes("compatible", kRtcCompat, sizeof(kRtcCompat));
+    t.property("reg", {high(kRtc), low(kRtc), 0, static_cast<uint32_t>(kRtcBytes)});
+    t.property("clocks", {kApbClk});
+    t.property("clock-names", "apb_pclk");
+    t.end();
+
     describe_pci(t, kEcam, kPorts, [](std::vector<uint32_t>& map, uint32_t irq) { map.insert(map.end(), {kGicHandle, kFdtSpi, irq - kPrivate, kFdtLevelHigh}); });
 
     t.end();

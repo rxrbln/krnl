@@ -199,7 +199,9 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
         _caps.backend = abi::kVmBackendVm86;
         _caps.caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
     }
-    if (bytes > _caps.max_gpa || base > _caps.max_gpa - bytes || bytes > ~size_t{0}) {
+    const bool split = base == 0 && bytes > kPciHole;
+    const uint64_t top_gpa = split ? kHighRam + (bytes - kPciHole) : base + bytes;
+    if (bytes > ~size_t{0} || top_gpa > _caps.max_gpa || (split && !(_caps.caps & abi::kVmCapLong64))) {
         fprintf(stderr, "vrtl: %s is limited to %llu KiB of memory\n", abi::vm_backend_name(_caps.backend), static_cast<unsigned long long>(_caps.max_gpa >> 10));
         return false;
     }
@@ -213,7 +215,16 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
     _ram = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<size_t>(bytes))) : nullptr;
     _shm = static_cast<uint32_t>(shm);
     _ram_base = base;
-    if (!_ram || !map(base, bytes, true)) {
+    bool mapped = _ram != nullptr;
+    if (mapped && split) {
+        abi::VmMapReq low_req{.gpa = 0, .size = kPciHole, .shm_id = _shm, .flags = abi::kVmMapWritable, .offset = 0};
+        abi::VmMapReq hi_req{.gpa = kHighRam, .size = bytes - kPciHole, .shm_id = _shm, .flags = abi::kVmMapWritable, .offset = kPciHole};
+        mapped = op(abi::kVmMapMem, &low_req) == 0 && op(abi::kVmMapMem, &hi_req) == 0;
+        if (mapped) __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
+    } else if (mapped) {
+        mapped = map(base, bytes, true);
+    }
+    if (!mapped) {
         fprintf(stderr, "vrtl: no memory for a guest of %llu KiB\n", static_cast<unsigned long long>(bytes >> 10));
         return false;
     }

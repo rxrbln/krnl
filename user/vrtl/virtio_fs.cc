@@ -332,9 +332,10 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         FuseMknodIn in{};
         ShareFilePtr f;
         if (!chain.get(kIn, in) || !names(chain, kIn + sizeof(in), name, 1)) return EINVAL;
-        if (!S_ISREG(in.mode)) return EPERM;
         if (chain.writable() < sizeof(FuseOutHeader) + sizeof(FuseEntryOut)) return EIO;
-        return entry(_share->create(h.nodeid, name[0], O_WRONLY | O_EXCL, in.mode, owner, id, st, f));
+        if (S_ISREG(in.mode)) return entry(_share->create(h.nodeid, name[0], O_WRONLY | O_EXCL, in.mode, owner, id, st, f));
+        if ((in.mode & 0170000u) == 0010000u || (in.mode & 0170000u) == 0140000u) return entry(_share->make_node(h.nodeid, name[0], in.mode, id, st));
+        return EPERM;
     }
     case kFuseCreate: {
         FuseCreateIn in{};
@@ -437,7 +438,37 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         out.frsize = out.bsize;
         return answer(out);
     }
-    case kFuseLink: return EPERM; // krnl has no call for them
+    case kFuseLink: {
+        struct { uint64_t oldnodeid; } in{};
+        if (!chain.get(kIn, in) || !names(chain, kIn + sizeof(in), name, 1)) return EINVAL;
+        if (chain.writable() < sizeof(FuseOutHeader) + sizeof(FuseEntryOut)) return EIO;
+        return entry(_share->hard_link(in.oldnodeid, h.nodeid, name[0], id, st));
+    }
+    case 34u: // FUSE_ACCESS
+        return 0;
+    case 43u: { // FUSE_FALLOCATE
+        struct { uint64_t fh, offset, length; uint32_t mode, pad; } in{};
+        if (!chain.get(kIn, in)) return EINVAL;
+        const ShareFilePtr f = file(in.fh);
+        if (!f || f->fd < 0) return EBADF;
+#if defined(__linux__)
+        if (in.mode == 0) {
+            const int rc = posix_fallocate(f->fd, static_cast<off_t>(in.offset), static_cast<off_t>(in.length));
+            return rc == 0 ? 0 : rc;
+        }
+#endif
+        return EOPNOTSUPP;
+    }
+    case 46u: { // FUSE_LSEEK
+        struct { uint64_t fh, offset; uint32_t whence, pad; } in{};
+        if (!chain.get(kIn, in)) return EINVAL;
+        const ShareFilePtr f = file(in.fh);
+        if (!f || f->fd < 0) return EBADF;
+        const off_t pos = lseek(f->fd, static_cast<off_t>(in.offset), static_cast<int>(in.whence));
+        if (pos < 0) return errno;
+        const uint64_t out_off = static_cast<uint64_t>(pos);
+        return answer(out_off);
+    }
     default: return ENOSYS; // the guest does not ask for this again
     }
 }

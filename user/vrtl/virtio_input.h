@@ -16,6 +16,7 @@ public:
 
     // From any thread: an event and the report that ends it. It is lost if the guest has no buffer.
     void send(uint16_t type, uint16_t code, uint32_t value);
+    void send_abs(uint32_t x, uint32_t y);
 
 private:
     void notify(uint32_t queue) override;

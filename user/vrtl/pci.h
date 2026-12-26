@@ -73,7 +73,7 @@ private:
     uint8_t _config[kConfigBytes]{};
     uint32_t _next_capability = 0x40, _last_capability = 0;
     uint32_t _ports, _memory, _table_at;
-    uint32_t _port_base = 0, _memory_base = 0; // where the device decodes, 0: nowhere
+    uint32_t _port_base = 0, _mem_lo = 0, _mem_hi = 0; // where the device decodes, 0: nowhere
     uint32_t _msix_at = 0;
     uint16_t _msix_control = 0;
     uint8_t _irq_line = 0;

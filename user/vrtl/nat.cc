@@ -15,26 +15,68 @@ namespace vrtl {
 
 namespace {
 
-// The name server that net-srv uses: "... dns=1.2.3.4"
-uint32_t find_dns() {
-    char text[512];
-    const int fd = open("/dev/net/ip", O_RDONLY);
-    const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1u) : -1;
-    if (fd >= 0) close(fd);
-    text[n > 0 ? n : 0] = 0;
-    const char* p = strstr(text, "dns=");
+uint32_t parse_ip(const char* p) {
     uint32_t ip = 0;
-    if (p) p += 4;
     for (int i = 0; p && i < 4; ++i) {
         char* end = nullptr;
-        ip = ip << 8 | (static_cast<uint32_t>(strtoul(p, &end, 10)) & 0xFFu);
-        if (end == p || (i < 3 && *end != '.')) return 0;
+        const unsigned long v = strtoul(p, &end, 10);
+        if (end == p || v > 255 || (i < 3 ? *end != '.' : (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n'))) return 0;
+        ip = ip << 8 | static_cast<uint32_t>(v);
         p = end + 1;
     }
     return ip;
 }
 
+// Name server: krnl "/dev/net/ip" ("... dns=1.2.3.4"), or Linux "/etc/resolv.conf" ("nameserver 1.2.3.4").
+uint32_t find_dns() {
+    char text[1024];
+    int fd = open("/dev/net/ip", O_RDONLY);
+    if (fd >= 0) {
+        const ssize_t n = read(fd, text, sizeof(text) - 1u);
+        close(fd);
+        text[n > 0 ? n : 0] = 0;
+        if (const char* p = strstr(text, "dns=")) {
+            if (const uint32_t ip = parse_ip(p + 4)) return ip;
+        }
+    }
+    fd = open("/etc/resolv.conf", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        const ssize_t n = read(fd, text, sizeof(text) - 1u);
+        close(fd);
+        text[n > 0 ? n : 0] = 0;
+        uint32_t fallback = 0;
+        for (const char* line = text; *line;) {
+            while (*line == ' ' || *line == '\t') ++line;
+            if (!strncmp(line, "nameserver", 10) && (line[10] == ' ' || line[10] == '\t')) {
+                const char* p = line + 10;
+                while (*p == ' ' || *p == '\t') ++p;
+                if (const uint32_t ip = parse_ip(p)) {
+                    if ((ip >> 24) != 127u) return ip;
+                    if (!fallback) fallback = ip;
+                }
+            }
+            const char* nl = strchr(line, '\n');
+            line = nl ? nl + 1 : line + strlen(line);
+        }
+        if (fallback) return fallback;
+    }
+    return 0;
+}
+
 } // namespace
+
+uint32_t Nat::parse_ipv4(const char* text) {
+    if (!text) return 0;
+    uint32_t ip = 0;
+    for (int i = 0; i < 4; ++i) {
+        char* end = nullptr;
+        const unsigned long v = strtoul(text, &end, 10);
+        if (end == text || v > 255 || *end != (i < 3 ? '.' : '\0')) return 0;
+        ip = ip << 8 | static_cast<uint32_t>(v);
+        text = end + 1;
+    }
+    return ip;
+}
 
 Nat::Nat(Link& link, const uint8_t* guest_mac, bool allow_loopback) : _link(link), _allow_loopback(allow_loopback) {
     memcpy(_guest_mac, guest_mac, sizeof(_guest_mac));
@@ -57,6 +99,9 @@ void Nat::reset() {
     _udp.resize(kept);
     _tcp_map.clear();
     for (Tcp* c : _tcp) c->close_socket(), delete c;
+    for (const Icmp& ic : _icmp)
+        if (ic.fd >= 0) close(ic.fd);
+    _icmp.clear();
     _tcp.clear(), _fragments.clear();
     _polled_fds = 0;
 }
@@ -172,13 +217,43 @@ bool Nat::send_ip(uint32_t src, uint8_t proto, const uint8_t* head, size_t head_
 }
 
 void Nat::icmp(const Packet& p) {
-    if (p.size < 8 || p.data[0] != 8 || (p.dst != kRouter && p.dst != kDns)) return; // only the router answers
-    uint8_t head[8];
-    memcpy(head, p.data, sizeof(head));
-    head[0] = 0;
-    wr_be16(head + 2, 0);
-    wr_be16(head + 2, fold(sum(p.data + 8, p.size - 8, sum(head, sizeof(head)))));
-    send_ip(p.dst, kIcmp, head, sizeof(head), p.data + 8, p.size - 8);
+    if (p.size < 8 || p.data[0] != 8) return;
+    if (p.dst == kRouter || p.dst == kDns) {
+        uint8_t head[8];
+        memcpy(head, p.data, sizeof(head));
+        head[0] = 0;
+        wr_be16(head + 2, 0);
+        wr_be16(head + 2, fold(sum(p.data + 8, p.size - 8, sum(head, sizeof(head)))));
+        send_ip(p.dst, kIcmp, head, sizeof(head), p.data + 8, p.size - 8);
+        return;
+    }
+    // Proxy external ICMP Echo via unprivileged IPPROTO_ICMP datagram sockets (Linux ping_group_range / krnl).
+    const uint32_t to = host_address(p.dst);
+    if (!to || (p.dst & ~0xFFu) == kNet || to == kBroadcast || to >> 28 == 14) return;
+    const uint16_t gid = rd_be16(p.data + 4);
+    Icmp* slot = nullptr;
+    for (Icmp& ic : _icmp)
+        if (ic.remote == p.dst && ic.guest_id == gid) { slot = &ic; break; }
+    if (!slot) {
+        if (_icmp.size() >= kMaxIcmp) {
+            size_t oldest = 0;
+            for (size_t i = 1; i < _icmp.size(); ++i)
+                if (_icmp[i].used < _icmp[oldest].used) oldest = i;
+            close(_icmp[oldest].fd);
+            _icmp[oldest] = _icmp[_icmp.size() - 1u];
+            _icmp.resize(_icmp.size() - 1u);
+        }
+        const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 1); // IPPROTO_ICMP = 1
+        if (fd < 0) return;
+        if (!_icmp.push({fd, p.dst, gid, _now})) {
+            close(fd);
+            return;
+        }
+        slot = &_icmp[_icmp.size() - 1u];
+    }
+    slot->used = _now;
+    const sockaddr_in a = address(to, 0);
+    sendto(slot->fd, p.data, p.size, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
 }
 
 void Nat::remove_dead() {
@@ -211,6 +286,7 @@ void Nat::flush() {
 void Nat::add_fds(usr::Vec<pollfd>& fds) {
     const size_t start = fds.size();
     for (const Udp* u : _udp) fds.push({u->fd, POLLIN, 0});
+    for (const Icmp& ic : _icmp) fds.push({ic.fd, POLLIN, 0});
     for (const Tcp* c : _tcp)
         if (c->events()) fds.push({c->fd, c->events(), 0});
     _polled_fds = fds.size() - start;
@@ -256,6 +332,27 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
         }
     }
     _udp.resize(kept);
+    size_t icmp_kept = 0;
+    for (size_t i = 0; i < _icmp.size(); ++i) {
+        Icmp& ic = _icmp[i];
+        const bool ready = fds < end && fds->fd == ic.fd && (fds++->revents != 0);
+        for (bool more = ready; more && _link.room();) {
+            const ssize_t n = recv(ic.fd, _buffer.data(), _buffer.size(), MSG_DONTWAIT);
+            more = n >= 8;
+            if (!more) break;
+            uint8_t head[8];
+            memcpy(head, _buffer.data(), 8);
+            head[0] = 0;
+            wr_be16(head + 2, 0);
+            wr_be16(head + 4, ic.guest_id); // restore guest's echo ID
+            wr_be16(head + 2, fold(sum(_buffer.data() + 8, static_cast<size_t>(n - 8), sum(head, 8))));
+            send_ip(ic.remote, kIcmp, head, 8, _buffer.data() + 8, static_cast<size_t>(n - 8));
+            ic.used = now;
+        }
+        if (now - ic.used > kUdpIdle) close(ic.fd);
+        else _icmp[icmp_kept++] = ic;
+    }
+    _icmp.resize(icmp_kept);
 #ifdef POLLERR
     constexpr short kPollErr = POLLERR | POLLNVAL;
 #else

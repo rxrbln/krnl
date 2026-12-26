@@ -534,6 +534,46 @@ int Share::make_directory(Id directory, std::string_view name, uint32_t mode, Ow
 #endif
 }
 
+int Share::make_node(Id directory, std::string_view name, uint32_t mode, Id& id, struct stat& st) {
+    if (_read_only) return EROFS;
+    if (!is_name(name)) return EINVAL;
+    const uint32_t ftype = mode & 0170000u;
+    if (ftype != 0010000u /* S_IFIFO */ && ftype != 0140000u /* S_IFSOCK */) return EPERM;
+#if defined(__linux__)
+    Paths paths(*this, true);
+    DirFdPtr dir;
+    if (const int error = dir_fd_of(directory, dir)) return error;
+    const std::string leaf(name);
+    if (mknodat(dir->fd, leaf.c_str(), ftype | (mode & kFilePermissions), 0) != 0) return errno;
+    if (fstatat(dir->fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return errno;
+    return enter_stat(directory, name, st, id);
+#else
+    (void)directory, (void)name, (void)mode, (void)id, (void)st;
+    return EPERM;
+#endif
+}
+
+int Share::hard_link(Id target_id, Id directory, std::string_view name, Id& id, struct stat& st) {
+    if (_read_only) return EROFS;
+    if (!is_name(name)) return EINVAL;
+#if defined(__linux__)
+    Paths paths(*this, true);
+    Id old_parent = kRoot;
+    std::string old_leaf;
+    if (const int error = locate(target_id, old_parent, old_leaf)) return error;
+    DirFdPtr old_dir, new_dir;
+    if (const int error = dir_fd_of(old_parent, old_dir)) return error;
+    if (const int error = dir_fd_of(directory, new_dir)) return error;
+    const std::string new_leaf(name);
+    if (linkat(old_dir->fd, old_leaf.c_str(), new_dir->fd, new_leaf.c_str(), 0) != 0) return errno;
+    if (fstatat(new_dir->fd, new_leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return errno;
+    return enter_stat(directory, name, st, id);
+#else
+    (void)target_id, (void)directory, (void)name, (void)id, (void)st;
+    return EPERM;
+#endif
+}
+
 int Share::make_link(Id directory, std::string_view name, const std::string& target, Id& id, struct stat& st) {
     if (_read_only) return EROFS;
     if (!is_name(name)) return EINVAL;

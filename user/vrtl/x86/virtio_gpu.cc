@@ -10,8 +10,15 @@ namespace vrtl {
 
 using namespace hw;
 
-VirtioGpu::VirtioGpu(Vm& vm, const char* title) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdGpu, kVirtioIdGpu, 0x03, 0x80, 1}, 0, kVgpuQueues), _window(_ring, title) {
+VirtioGpu::VirtioGpu(Vm& vm, const char* title) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdGpu, kVirtioIdGpu, 0x03, 0x80, 1}, kVgpuFeatEdid, kVgpuQueues), _window(_ring, title) {
     usr::ring_init(_ring);
+}
+
+void VirtioGpu::config_write(uint32_t at, uint32_t size, uint32_t v) {
+    if (at == offsetof(VgpuConfig, events_clear) && size == 4u) {
+        Guard guard(_mutex);
+        _config.events_read &= ~v;
+    }
 }
 
 // running() is false: the thread takes nothing more.
@@ -112,9 +119,36 @@ uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) 
     switch (h.type) {
     case kVgpuCmdGetDisplayInfo: {
         VgpuRespDisplayInfo info{};
-        info.pmodes[0] = {{0, 0, kWidth, kHeight}, 1, 0};
+        info.pmodes[0] = {{0, 0, _disp_w, _disp_h}, 1, 0};
         written = sizeof(info);
         return answer.put(0, info) ? uint32_t{kVgpuRespOkDisplayInfo} : uint32_t{kVgpuRespErrUnspec};
+    }
+    case kVgpuCmdGetEdid: {
+        VgpuGetEdid req{};
+        if (!chain.get(0, req) || req.scanout != 0) return kVgpuRespErrParameter;
+        VgpuRespEdid resp{};
+        resp.size = 128;
+        uint8_t* const ed = resp.edid;
+        static constexpr uint8_t kHeader[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+        memcpy(ed, kHeader, 8);
+        ed[8] = 0x5A, ed[9] = 0x52; // "VR" manufacturer ID
+        ed[10] = 0x01, ed[11] = 0x00, ed[16] = 1, ed[17] = 36; // 2026
+        ed[18] = 1, ed[19] = 4; // EDID 1.4
+        ed[20] = 0xA5, ed[21] = 34, ed[22] = 27, ed[23] = 120, ed[24] = 0x06; // digital, preferred timing
+        // Detailed Timing Descriptor #1 at byte 54 for _disp_w x _disp_h @ 60 Hz
+        const uint32_t ha = _disp_w, va = _disp_h, hb = 160, vb = 32;
+        const uint32_t pclk10k = ((ha + hb) * (va + vb) * 60u) / 10000u;
+        ed[54] = static_cast<uint8_t>(pclk10k), ed[55] = static_cast<uint8_t>(pclk10k >> 8);
+        ed[56] = static_cast<uint8_t>(ha), ed[57] = static_cast<uint8_t>(hb);
+        ed[58] = static_cast<uint8_t>(((ha >> 8) & 0x0Fu) << 4 | ((hb >> 8) & 0x0Fu));
+        ed[59] = static_cast<uint8_t>(va), ed[60] = static_cast<uint8_t>(vb);
+        ed[61] = static_cast<uint8_t>(((va >> 8) & 0x0Fu) << 4 | ((vb >> 8) & 0x0Fu));
+        ed[62] = 16, ed[63] = 32, ed[64] = 0x13, ed[66] = 80, ed[67] = 60, ed[71] = 0x1E;
+        uint8_t sum = 0;
+        for (uint32_t i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + ed[i]);
+        ed[127] = static_cast<uint8_t>(-sum);
+        written = sizeof(resp);
+        return answer.put(0, resp) ? uint32_t{kVgpuRespOkEdid} : uint32_t{kVgpuRespErrUnspec};
     }
     case kVgpuCmdResourceCreate2d: {
         VgpuResourceCreate2d c{};
@@ -369,9 +403,22 @@ void VirtioGpu::events() {
             break;
         case abi::WmEvType::kPointerMove: {
             const int32_t now[2] = {e.a, e.b};
-            for (uint16_t axis = 0; axis < 2 && _input; ++axis)
-                if (_pointer[axis] >= 0 && now[axis] != _pointer[axis]) _input->send(kInputRel, axis == 0 ? kInputRelX : kInputRelY, static_cast<uint32_t>(now[axis] - _pointer[axis]));
+            if (_input) {
+                const uint32_t w = _picture.width ? _picture.width : _disp_w, h = _picture.height ? _picture.height : _disp_h;
+                const uint32_t cx = now[0] < 0 ? 0u : static_cast<uint32_t>(now[0]) >= w ? w - 1u : static_cast<uint32_t>(now[0]);
+                const uint32_t cy = now[1] < 0 ? 0u : static_cast<uint32_t>(now[1]) >= h ? h - 1u : static_cast<uint32_t>(now[1]);
+                _input->send_abs(w > 1u ? cx * 32767u / (w - 1u) : 0u, h > 1u ? cy * 32767u / (h - 1u) : 0u);
+            }
             _pointer[0] = now[0], _pointer[1] = now[1];
+            break;
+        }
+        case abi::WmEvType::kResize: {
+            if (e.a >= 64 && e.b >= 64 && static_cast<uint32_t>(e.a) <= kMaxSide && static_cast<uint32_t>(e.b) <= kMaxSide &&
+                (static_cast<uint32_t>(e.a) != _disp_w || static_cast<uint32_t>(e.b) != _disp_h)) {
+                _disp_w = static_cast<uint32_t>(e.a), _disp_h = static_cast<uint32_t>(e.b);
+                _config.events_read |= 1u; // VIRTIO_GPU_EVENT_DISPLAY
+                config_changed();
+            }
             break;
         }
         case abi::WmEvType::kPointerBtn:

@@ -101,7 +101,7 @@ public:
     // Memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
     // The VGA, if the page at gpa has its planes and only one thread uses the machine: no lock is needed then.
     Vga* planes(uint64_t gpa) { return !_apic && in_window(gpa) ? &_vga : nullptr; }
-    bool device(uint64_t gpa) const { return in_window(gpa) || (gpa >= _vm.ram_size() && !_vm.at(gpa, 1)); }
+    bool device(uint64_t gpa) const { return in_window(gpa) || (gpa >= _vm.ram_low_size() && !_vm.at(gpa, 1)); }
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
     bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
@@ -189,7 +189,7 @@ private:
 };
 
 // Load a guest and set the registers for its entry; print why they cannot.
-constexpr unsigned long kMaxMib = 3072; // of RAM, below the PCI hole
+constexpr unsigned long kMaxMib = 65536; // up to 64 GiB (> 3 GiB splits RAM above the 3..4 GiB PCI hole)
 constexpr unsigned long kMaxCpus = 254; // with 8 bits of an APIC ID
 bool can_run_kernel(Vm& vm, uint32_t cpus); // prints why not
 bool load_kernel(Vm& vm, const Image& kernel, const Image& initrd, const char* cmdline);

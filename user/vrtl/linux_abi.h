@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -78,6 +79,24 @@ private:
     int64_t sys_dup2(int old_gfd, int new_gfd, bool cloexec, bool is_dup3);
     int64_t sys_pipe2(uint64_t fds_va, uint32_t flags, bool alt_bits);
     int64_t sys_poll(uint64_t fds_va, uint64_t nfds, int timeout);
+    int64_t sys_ppoll(uint64_t fds_va, uint64_t nfds, uint64_t ts_va, bool time64);
+    int64_t sys_select(int nfds, uint64_t r_va, uint64_t w_va, uint64_t e_va, uint64_t tv_va, bool is_pselect, bool time64);
+    int64_t sys_getdents64(int gfd, uint64_t buf_va, uint64_t count);
+    int64_t sys_socket(int domain, int type, int proto);
+    int64_t sys_bind_connect(bool is_connect, int gfd, uint64_t addr_va, uint32_t addrlen);
+    int64_t sys_listen(int gfd, int backlog);
+    int64_t sys_accept4(int gfd, uint64_t addr_va, uint64_t len_va, int flags);
+    int64_t sys_sendto(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint32_t addrlen);
+    int64_t sys_recvfrom(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint64_t len_va);
+    int64_t sys_shutdown(int gfd, int how);
+    int64_t sys_sockname(bool peer, int gfd, uint64_t addr_va, uint64_t len_va);
+    int64_t sys_setsockopt(int gfd, int level, int optname, uint64_t val_va, uint32_t optlen);
+    int64_t sys_getsockopt(int gfd, int level, int optname, uint64_t val_va, uint64_t len_va);
+    int64_t sys_epoll_create1(uint32_t flags);
+    int64_t sys_epoll_ctl(int epfd, int op, int fd, uint64_t ev_va);
+    int64_t sys_epoll_wait(int epfd, uint64_t evs_va, int maxevents, int timeout);
+    int64_t sys_eventfd2(uint32_t initval, uint32_t flags);
+    int64_t sys_kill(int pid, int sig);
     void note_exec_map(uint64_t start, uint64_t end);
     bool unmap_exec_overlap(uint64_t start, uint64_t end);
 
@@ -111,7 +130,22 @@ private:
     uint64_t _tls_base[3]{};
     uint32_t _tls_limit[3]{};
     bool _tls_valid[3]{};
+    struct EpollEntry {
+        uint32_t events = 0;
+        uint64_t data = 0;
+    };
+    struct EpollInst {
+        bool used = false;
+        std::unordered_map<int, EpollEntry> entries{};
+    };
+    struct DirState {
+        std::string host_path{};
+        void* dir = nullptr; // DIR*
+        uint64_t offset = 0;
+    };
     std::vector<int> _fds{};
+    std::vector<EpollInst> _epolls{};
+    std::unordered_map<int, DirState> _dirs{};
     std::vector<std::pair<uint64_t, uint64_t>> _free_maps{};
     std::vector<std::pair<uint64_t, uint64_t>> _exec_maps{};
     std::vector<std::pair<uint64_t, uint64_t>> _dirty_exec{};

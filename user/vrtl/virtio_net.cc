@@ -34,11 +34,12 @@ VirtioNet::~VirtioNet() {
 }
 
 // Nobody looks at the checksums of the guest, and the Nat takes and makes segments of any size.
-VirtioNet* VirtioNet::user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<PublishedPort>& ports) {
+VirtioNet* VirtioNet::user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<PublishedPort>& ports, uint32_t dns_ip) {
     if (lanes > kMaxLanes) lanes = kMaxLanes;
     VirtioNet* card = new VirtioNet(vm, lanes, kVirtioNetFCsum | kVirtioNetFGuestCsum | kVirtioNetFHostTso4 | kVirtioNetFGuestTso4, mac);
     for (uint32_t i = 0; i < lanes; ++i) {
         Nat* nat = new Nat(card->_lanes[i], mac);
+        if (dns_ip) nat->set_dns(dns_ip);
         card->_lanes[i].net = nat;
         card->_lanes[i].nat = nat;
     }

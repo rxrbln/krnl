@@ -24,9 +24,13 @@ public:
     bool create_software(uint64_t bytes, bool user = true); // userspace RAM and x86 registers, run by the interpreter and JIT
     bool software() const { return _software; }
 
+    static constexpr uint64_t kPciHole = 0xC0000000ull, kHighRam = 0x100000000ull;
+
     abi::IoRing& ring() { return _ring; } // of the process
     const abi::VmCaps& caps() const { return _caps; }
     uint64_t ram_size() const { return _ram_size; }
+    uint64_t ram_low_size() const { return _ram_base == 0 && _ram_size > kPciHole ? kPciHole : _ram_size; }
+    uint64_t ram_high_size() const { return _ram_base == 0 && _ram_size > kPciHole ? _ram_size - kPciHole : 0; }
     uint64_t ram_base() const { return _ram_base; }
 
     // Memory of a device that the guest can use like RAM
@@ -73,8 +77,14 @@ public:
         }
     }
     // Guest main RAM only (excludes device-shown regions such as VBE/EMS windows).
+    // Supports split x86 RAM (> 3 GiB): [0, 3 GiB) and [4 GiB, 4 GiB + (ram_size - 3 GiB)).
     uint8_t* ram_at(uint64_t gpa, uint64_t bytes) const {
-        return _ram && gpa >= _ram_base && bytes <= _ram_size && gpa - _ram_base <= _ram_size - bytes ? _ram + (gpa - _ram_base) : nullptr;
+        if (!_ram) return nullptr;
+        const uint64_t low = ram_low_size();
+        if (gpa >= _ram_base && bytes <= low && gpa - _ram_base <= low - bytes) return _ram + (gpa - _ram_base);
+        const uint64_t high = ram_high_size();
+        if (high && gpa >= kHighRam && bytes <= high && gpa - kHighRam <= high - bytes) return _ram + kPciHole + (gpa - kHighRam);
+        return nullptr;
     }
     bool copy_to(uint64_t gpa, const void* src, uint64_t bytes) {
         if (bytes == 0) return true;

@@ -24,6 +24,7 @@ public:
     void byte(uint32_t v) { _bytes.push(static_cast<uint8_t>(v)); }
     void word(uint32_t v) { byte(v), byte(v >> 8); }
     void dword(uint32_t v) { word(v), word(v >> 16); }
+    void qword(uint64_t v) { dword(static_cast<uint32_t>(v)), dword(static_cast<uint32_t>(v >> 32)); }
     void text(const char* s) {
         for (; *s; ++s) byte(static_cast<uint8_t>(*s));
     }
@@ -76,6 +77,12 @@ void aml_range(Bytes& to, Range type, uint32_t first, uint32_t last) {
     put(0), put(first), put(last), put(0), put(last - first + 1u);
 }
 
+void aml_qword_memory(Bytes& to, uint64_t first, uint64_t last) {
+    to.byte(0x8A), to.word(43);
+    to.byte(kRangeMemory), to.byte(0x0C), to.byte(0x01); // fixed, writable memory
+    to.qword(0), to.qword(first), to.qword(last), to.qword(0), to.qword(last - first + 1u);
+}
+
 // Power off, and the PCI bus with its address ranges and interrupts
 Bytes dsdt() {
     Bytes code, none, bridge, ranges, routes, b;
@@ -89,6 +96,7 @@ Bytes dsdt() {
     aml_range(ranges, kRangeIo, 0, kPciConfigAddr - 1u);
     aml_range(ranges, kRangeIo, kPciConfigEnd + 1u, 0xFFFF);
     aml_range(ranges, kRangeMemory, PciBus::kMemory, PciBus::kMemoryEnd - 1u);
+    aml_qword_memory(ranges, 0x1000000000ull, 0x10FFFFFFFFull); // 64-bit PCI MMIO window above RAM
     ranges.word(0x0079); // the end
     aml_integer(b, ranges.size()), b.add(ranges);
     aml_name(bridge, "_CRS"), bridge.byte(kAmlBuffer), aml_block(bridge, b);

@@ -12,7 +12,7 @@ namespace vrtl {
 using namespace hw;
 
 constexpr uint32_t kCommandBits = abi::kPciCmdIoSpace | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster | abi::kPciCmdIntxOff;
-constexpr uint32_t kStatusIntx = 1u << 3, kStatusCaps = 1u << 4, kBarIo = 1u, kPinA = 1u;
+constexpr uint32_t kStatusIntx = 1u << 3, kStatusCaps = 1u << 4, kBarIo = 1u, kBarMem64 = 4u, kPinA = 1u;
 constexpr uint8_t kIrqs[] = {11, 10, 9, 5};
 constexpr uint32_t kHostBridge = 0x12378086, kHostBridgeClass = 0x06000002; // as the 440FX
 constexpr uint32_t kPendingBits = 2048; // from the MSI-X table on
@@ -56,7 +56,8 @@ void PciDevice::config_write(uint32_t reg, uint32_t v, uint32_t mask) {
     v = (old & ~mask) | (v & mask);
     if (reg == abi::kPciRegCommand) set32(reg, (old & 0xFFFF0000u) | (v & kCommandBits));
     else if (reg == abi::kPciRegBar0) set32(reg, (v & 0xFFFFu & ~(_ports - 1u)) | kBarIo);
-    else if (reg == abi::kPciRegBar1) set32(reg, v & ~(_memory - 1u));
+    else if (reg == abi::kPciRegBar1) set32(reg, (v & ~(_memory - 1u)) | kBarMem64);
+    else if (reg == abi::kPciRegBar1 + 4u) set32(reg, v); // upper 32 bits of 64-bit BAR1
     else if (reg == abi::kPciRegIrq) set32(reg, (old & ~0xFFu) | (v & 0xFFu));
     else if (reg == _msix_at) {
         constexpr uint32_t kWritable = kMsixEnable | kMsixMaskAll;
@@ -67,7 +68,9 @@ void PciDevice::config_write(uint32_t reg, uint32_t v, uint32_t mask) {
     }
     const uint32_t command = get32(abi::kPciRegCommand);
     __atomic_store_n(&_port_base, command & abi::kPciCmdIoSpace ? get32(abi::kPciRegBar0) & ~kBarIo : 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&_memory_base, command & abi::kPciCmdMemSpace ? get32(abi::kPciRegBar1) : 0u, __ATOMIC_RELEASE);
+    const bool mem_on = (command & abi::kPciCmdMemSpace) != 0;
+    __atomic_store_n(&_mem_hi, mem_on ? get32(abi::kPciRegBar1 + 4u) : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&_mem_lo, mem_on ? get32(abi::kPciRegBar1) & ~0xFu : 0u, __ATOMIC_RELEASE);
 }
 
 void PciDevice::set_line(bool on) {
@@ -189,8 +192,10 @@ void PciBus::ecam(uint32_t at, bool in, uint32_t size, uint32_t& v) {
 
 bool PciBus::memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v) {
     for (PciDevice* d : _devices) {
-        const uint32_t base = __atomic_load_n(&d->_memory_base, __ATOMIC_ACQUIRE);
-        if (base == 0 || gpa - base >= d->_memory) continue;
+        const uint64_t lo = __atomic_load_n(&d->_mem_lo, __ATOMIC_ACQUIRE);
+        const uint64_t hi = __atomic_load_n(&d->_mem_hi, __ATOMIC_ACQUIRE);
+        const uint64_t base = (hi << 32) | lo;
+        if (base == 0 || gpa < base || gpa - base >= d->_memory) continue;
         const uint32_t at = static_cast<uint32_t>(gpa - base);
         at >= d->_table_at ? d->table_io(at - d->_table_at, in, size, v) : d->memory_io(at, in, size, v);
         return true;

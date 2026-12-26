@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "sound_in.h"
 #include "sound_out.h"
 #include "virtio.h"
 
@@ -11,13 +12,13 @@
 
 namespace vrtl {
 
-// It plays only. A single thread takes the requests and the samples.
+// Playback (streams 0..3) and capture (stream 4). A single thread takes requests and samples.
 class VirtioSound : public VirtioDevice {
 public:
     explicit VirtioSound(Vm& vm);
 
 private:
-    static constexpr uint32_t kStreams = 4;
+    static constexpr uint32_t kOutStreams = 4, kInStream = 4, kStreams = 5;
 
     // Samples of the guest, given back once the host has played them
     struct Buffer {
@@ -44,9 +45,10 @@ private:
     void give(uint32_t queue, const Chain& chain, size_t written);
     uint32_t request(const Chain& chain, Chain& answer, size_t& written);
     uint32_t set_params(const hw::VirtioSoundPcmParams& p, Stream& s);
-    void queue_samples(Chain& chain, uint32_t limit);
+    void queue_samples(Chain& chain, uint32_t limit, bool rx);
     void play(Stream& s);
-    void finish(Buffer& b, uint32_t status, uint32_t latency);
+    void capture(Stream& s);
+    void finish(Buffer& b, uint32_t status, uint32_t latency, bool rx = false);
     void release(Stream& s);
 
     hw::VirtioSoundConfig _config{0, kStreams, 0};
@@ -54,6 +56,7 @@ private:
     Thread _thread;
     Event _work;
     Mutex _mutex; // while the thread works
+    SoundIn _in;
     Stream _streams[kStreams];
 };
 

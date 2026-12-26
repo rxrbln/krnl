@@ -34,6 +34,7 @@ int usage(FILE* to) {
           "      --smp CPUS\n"
           "      --net user|none|bridge=INTERFACE  network, user by default\n"
           "      --mac ADDRESS                     of the network card\n"
+          "      --dns IP                          upstream IPv4 DNS server\n"
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "  -v, --volume DIRECTORY:PATH[,ro]      a directory of the host in the container\n"
           "  -e, --env NAME=VALUE\n"
@@ -43,6 +44,7 @@ int usage(FILE* to) {
           "  -t, --tty, --no-tty                   a terminal, by default if there is one\n"
           "      --keep                            changes go to the image, not to memory\n"
           "      --allow-bundle-mounts             allow absolute root.path and read-only bind mounts in config.json\n"
+          "      --allow-bundle-mounts-rw          also allow writable bind mounts in config.json\n"
           "      --kernel FILE, --initrd FILE\n"
           "      --verbose                         messages of the guest's kernel\n"
           "  -h, --help\n",
@@ -52,9 +54,11 @@ int usage(FILE* to) {
 
 constexpr option kOptions[] = {
     {"memory", required_argument, nullptr, 'm'}, {"smp", required_argument, nullptr, 0},      {"net", required_argument, nullptr, 0},     {"mac", required_argument, nullptr, 0},
+    {"dns", required_argument, nullptr, 0},
     {"publish", required_argument, nullptr, 'p'}, {"volume", required_argument, nullptr, 'v'}, {"env", required_argument, nullptr, 'e'},   {"user", required_argument, nullptr, 'u'},
     {"dir", required_argument, nullptr, 'w'},    {"hostname", required_argument, nullptr, 0}, {"tty", no_argument, nullptr, 't'},         {"no-tty", no_argument, nullptr, 0},
     {"keep", no_argument, nullptr, 0},           {"no-keep", no_argument, nullptr, 0},        {"allow-bundle-mounts", no_argument, nullptr, 0}, {"no-allow-bundle-mounts", no_argument, nullptr, 0},
+    {"allow-bundle-mounts-rw", no_argument, nullptr, 0}, {"no-allow-bundle-mounts-rw", no_argument, nullptr, 0},
     {"kernel", required_argument, nullptr, 0},   {"initrd", required_argument, nullptr, 0},
     {"verbose", no_argument, nullptr, 0},        {"no-verbose", no_argument, nullptr, 0},     {"help", no_argument, nullptr, 'h'},              {nullptr, 0, nullptr, 0},
 };
@@ -64,7 +68,7 @@ struct Container {
     NetSpec net;
     std::string image, root;
     const char *kernel = "/lib/vrtl/linux", *initrd = "/lib/vrtl/initrd";
-    bool help = false, verbose = false, tty = isatty(0) && isatty(1), keep = false, disk = false, allow_bundle_mounts = false;
+    bool help = false, verbose = false, tty = isatty(0) && isatty(1), keep = false, disk = false, allow_bundle_mounts = false, allow_bundle_mounts_rw = false, custom_mem = false;
     std::vector<ShareSpec> shares;
     Program program;
 
@@ -132,7 +136,8 @@ void Container::add_volume(const std::string& directory, const std::string& path
 bool Container::parse_option(const char* option, const char* value) {
     if (!strcmp(option, "memory")) {
         constexpr unsigned long kMinMib = 64;
-        return parse_number(option, value, kMinMib, kMaxMib, mib);
+        if (parse_number(option, value, kMinMib, kMaxMib, mib)) return custom_mem = true, true;
+        return false;
     }
     if (!strcmp(option, "smp")) return parse_number(option, value, 1, kMaxCpus, cpus);
     if (!strcmp(option, "volume")) {
@@ -155,7 +160,7 @@ bool Container::parse_option(const char* option, const char* value) {
     if (!strcmp(option, "initrd")) return initrd = value, true;
     if (!strcmp(option, "help")) return help = true;
     return parse_switch(option, "tty", tty) || parse_switch(option, "keep", keep) || parse_switch(option, "verbose", verbose) ||
-           parse_switch(option, "allow-bundle-mounts", allow_bundle_mounts) || net.parse(option, value);
+           parse_switch(option, "allow-bundle-mounts", allow_bundle_mounts) || parse_switch(option, "allow-bundle-mounts-rw", allow_bundle_mounts_rw) || net.parse(option, value);
 }
 
 bool Container::parse(int argc, char** argv) {
@@ -204,7 +209,24 @@ bool Container::read_bundle(const usr::Json& json) {
         if (has_nul(name)) return fputs("vrtl: invalid NUL byte in config.json\n", stderr), false;
         program.host_name = name;
     }
+    if (is_true(json.get(process, "noNewPrivileges"))) program.flags |= AGENT_NO_NEW_PRIVS;
     if (is_true(json.get(files, "readonly"))) program.flags |= AGENT_READ_ONLY;
+    if (const usr::Json::Node* res = json.get(json.get(config, "linux"), "resources")) {
+        uint64_t mem_lim = 0;
+        if (!custom_mem && usr::Json::number(json.get(json.get(res, "memory"), "limit"), mem_lim) && mem_lim >= (64ull << 20)) {
+            const unsigned long lim_mib = static_cast<unsigned long>(mem_lim >> 20);
+            mib = lim_mib < kMaxMib ? lim_mib : kMaxMib;
+        }
+        uint64_t quota = 0, period = 100000;
+        if (!cpus && usr::Json::number(json.get(json.get(res, "cpu"), "quota"), quota) && quota > 0) {
+            (void)usr::Json::number(json.get(json.get(res, "cpu"), "period"), period);
+            if (!period) period = 100000;
+            unsigned long want = static_cast<unsigned long>((quota + period - 1u) / period);
+            if (want < 1) want = 1;
+            if (want > kMaxCpus) want = kMaxCpus;
+            cpus = want;
+        }
+    }
     const std::string path = text(json.get(files, "path"));
     if (has_dotdot(path) || is_root_path(path) || (!allow_bundle_mounts && !path.empty() && path[0] == '/')) {
         fprintf(stderr, "vrtl: invalid root path in %s/config.json\n", image.c_str());
@@ -223,8 +245,8 @@ bool Container::read_bundle(const usr::Json& json) {
         fprintf(stderr, "vrtl: invalid root directory %s\n", root.c_str());
         return false;
     }
-    if (!allow_bundle_mounts) return true;
-    // Allow read-only bind mounts from config.json (no '..' traversal) only when --allow-bundle-mounts is passed.
+    if (!allow_bundle_mounts && !allow_bundle_mounts_rw) return true;
+    // Allow bind mounts from config.json (no '..' traversal); writable only when --allow-bundle-mounts-rw is passed.
     for (const auto* m = json.first(json.get(config, "mounts")); m; m = json.next(m)) {
         const std::string type = text(json.get(m, "type")), src = text(json.get(m, "source")), dst = text(json.get(m, "destination"));
         bool bind = type == "bind", ro = false;
@@ -233,8 +255,8 @@ bool Container::read_bundle(const usr::Json& json) {
             bind |= opt == "bind" || opt == "rbind";
             ro |= opt == "ro";
         }
-        if (!bind || !ro || src.empty() || has_dotdot(src) || dst.empty() || dst[0] != '/' || has_dotdot(dst)) continue;
-        add_volume(src, dst, true);
+        if (!bind || (!ro && !allow_bundle_mounts_rw) || src.empty() || has_dotdot(src) || dst.empty() || dst[0] != '/' || has_dotdot(dst)) continue;
+        add_volume(src, dst, ro);
     }
     return true;
 }

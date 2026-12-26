@@ -19,7 +19,7 @@ public:
     static const char* stop_name(Stop s) { return vrtl::stop_name(s); }
 
     // Where things are, as far as it goes as on QEMU's virt machine, which kernels know
-    static constexpr uint64_t kRam = 0x80000000, kPlic = 0x0C000000, kPlicBytes = 0x600000, kUart = 0x10000000, kUartBytes = 0x100;
+    static constexpr uint64_t kRam = 0x80000000, kPlic = 0x0C000000, kPlicBytes = 0x600000, kUart = 0x10000000, kUartBytes = 0x100, kRtc = 0x00101000, kRtcBytes = 0x1000;
     static constexpr uint64_t kEcam = 0x30000000, kPorts = 0x03000000;
     static constexpr uint32_t kPciMemory = 0x40000000;
     static constexpr uint8_t kUartIrq = 10, kPciIrq = 32;

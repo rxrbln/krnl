@@ -42,6 +42,7 @@ private:
     void notify(uint32_t /*queue*/) override { _work.signal(); }
     void reset() override;
     const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
+    void config_write(uint32_t at, uint32_t size, uint32_t v) override;
 
     void work();
     bool take(uint32_t queue, Chain& chain);
@@ -60,6 +61,7 @@ private:
     void events();
 
     hw::VgpuConfig _config{0, 0, 1, 0};
+    uint32_t _disp_w = kWidth, _disp_h = kHeight;
     abi::IoRing _ring; // of the thread
     Thread _thread;
     Event _work;

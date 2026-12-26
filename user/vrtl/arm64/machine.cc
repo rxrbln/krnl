@@ -6,6 +6,7 @@
 
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/time.h"
 
 namespace vrtl::arm64 {
 
@@ -84,6 +85,15 @@ void Machine::update_lines() {
 
 uint64_t Machine::device(uint64_t gpa, bool write, uint32_t bytes, uint64_t v) {
     if (gpa - kUart < kUartBytes) return uart_io(static_cast<uint32_t>(gpa - kUart), write, static_cast<uint8_t>(v));
+    if (gpa - kRtc < kRtcBytes) {
+        if (write) return 0;
+        static constexpr uint8_t kPl031Id[8] = {0x31, 0x10, 0x04, 0x00, 0x0D, 0xF0, 0x05, 0xB1};
+        const uint32_t off = static_cast<uint32_t>(gpa - kRtc);
+        if (off == 0x000u) return static_cast<uint32_t>(time(nullptr));
+        if (off == 0x00Cu) return 1u; // RTCCR enabled
+        if (off >= 0xFE0u && off < 0x1000u && (off & 3u) == 0u) return kPl031Id[(off - 0xFE0u) >> 2];
+        return 0;
+    }
     return pci_io(gpa, kEcam, kPorts, write, bytes, static_cast<uint32_t>(v));
 }
 

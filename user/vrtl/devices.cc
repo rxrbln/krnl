@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "devices.h"
+#include "nat.h"
 #include "sound_out.h"
 #include "virtio_9p.h"
 #include "virtio_balloon.h"
@@ -26,6 +27,7 @@ static constexpr char kBridge[] = "bridge=";
 
 bool NetSpec::parse(const char* option, const char* value) {
     if (!strcmp(option, "mac")) return (mac = value) != nullptr;
+    if (!strcmp(option, "dns")) return (dns = value) != nullptr;
     if (!strcmp(option, "net")) {
         const bool none = !strcmp(value, "none");
         if (!none && strcmp(value, "user") != 0 && strncmp(value, kBridge, sizeof(kBridge) - 1u) != 0) return false;
@@ -72,7 +74,14 @@ bool Devices::add_net(Vm& vm, NetSpec& spec, uint32_t cpus) {
         fprintf(stderr, "vrtl: %s is not an address of a network card\n", spec.mac);
         return false;
     }
-    if (spec.is_user()) return add(VirtioNet::user(vm, cpus, mac, spec.ports));
+    if (spec.is_user()) {
+        uint32_t dns_ip = 0;
+        if (spec.dns) {
+            dns_ip = Nat::parse_ipv4(spec.dns);
+            if (!dns_ip) return fprintf(stderr, "vrtl: %s is not a valid IPv4 DNS address\n", spec.dns), false;
+        }
+        return add(VirtioNet::user(vm, cpus, mac, spec.ports, dns_ip));
+    }
     if (!spec.mac) {
         const int fd = open("/dev/urandom", O_RDONLY);
         const bool ok = fd >= 0 && read(fd, mac + 3, 3) == 3;

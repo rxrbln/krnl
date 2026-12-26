@@ -11,6 +11,8 @@ namespace vrtl {
 using namespace hw;
 
 constexpr uint16_t kLastKey = 0x7F; // of a keyboard, in Linux's numbers
+constexpr uint16_t kInputAbs = 3, kInputAbsX = 0, kInputAbsY = 1, kInputRelWheel = 8;
+constexpr uint32_t kAbsMax = 32767;
 
 VirtioInput::VirtioInput(Vm& vm) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdInput, kVirtioIdInput, 0x09, 0x80, 1}, 0, kVirtioInputQueues) {}
 
@@ -44,7 +46,14 @@ void VirtioInput::answer() {
             for (uint32_t key = 1; key <= kLastKey; ++key) set(key);
             for (const uint32_t button : {kInputButtonLeft, kInputButtonRight, kInputButtonMiddle}) set(button);
         }
-        if (_config.subsel == kInputRel) set(kInputRelX), set(kInputRelY);
+        if (_config.subsel == kInputRel) set(kInputRelX), set(kInputRelY), set(kInputRelWheel);
+        if (_config.subsel == kInputAbs) set(kInputAbsX), set(kInputAbsY);
+        break;
+    case kVirtioInputAbsInfo:
+        if (_config.subsel == kInputAbsX || _config.subsel == kInputAbsY) {
+            const struct { uint32_t min, max, fuzz, flat, res; } info{0, kAbsMax, 0, 0, 0};
+            memcpy(_config.data, &info, n = sizeof(info));
+        }
         break;
     default: break;
     }
@@ -62,6 +71,12 @@ bool VirtioInput::put(const VirtioInputEvent& e) {
 void VirtioInput::send(uint16_t type, uint16_t code, uint32_t value) {
     Guard guard(queue(kVirtioInputEvents).mutex);
     if (!running() || !put({type, code, value}) || !put({kInputSyn, 0, 0})) return;
+    interrupt(kVirtioInputEvents);
+}
+
+void VirtioInput::send_abs(uint32_t x, uint32_t y) {
+    Guard guard(queue(kVirtioInputEvents).mutex);
+    if (!running() || !put({kInputAbs, kInputAbsX, x}) || !put({kInputAbs, kInputAbsY, y}) || !put({kInputSyn, 0, 0})) return;
     interrupt(kVirtioInputEvents);
 }
 

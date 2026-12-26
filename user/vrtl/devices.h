@@ -11,9 +11,9 @@
 
 namespace vrtl {
 
-// --net, --mac and --publish
+// --net, --mac, --dns and --publish
 struct NetSpec {
-    const char *kind = nullptr, *mac = nullptr; // none without a kind
+    const char *kind = nullptr, *mac = nullptr, *dns = nullptr; // none without a kind
     usr::Vec<PublishedPort> ports;
 
     bool parse(const char* option, const char* value); // false if it is another option or a wrong value

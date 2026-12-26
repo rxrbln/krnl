@@ -48,6 +48,7 @@ int usage(FILE* to) {
           "      --9p NAME=DIRECTORY[,ro]       by 9P\n"
           "      --net none|user|bridge=INTERFACE\n"
           "      --mac ADDRESS\n"
+          "      --dns IP                    upstream IPv4 DNS server for user networking\n"
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "      --screen auto|none          auto has a graphics card with keyboard and mouse if the host has a display\n"
@@ -68,7 +69,7 @@ constexpr option kOptions[] = {
     {"memory", required_argument, nullptr, 'm'}, {"jit", no_argument, nullptr, 0},           {"no-jit", no_argument, nullptr, 0},       {"software", no_argument, nullptr, 0},       {"help", no_argument, nullptr, 'h'},
     {"kernel", required_argument, nullptr, 'k'}, {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
-    {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
+    {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},    {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
     {"sound", required_argument, nullptr, 0},
     {"ems", required_argument, nullptr, 0},
     {"dpmi", required_argument, nullptr, 0},

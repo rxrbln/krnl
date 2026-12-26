@@ -84,7 +84,9 @@ public:
     int open(Id id, int flags, ShareFilePtr& file);        // or a directory
     int create(Id directory, std::string_view name, int flags, uint32_t mode, Owner owner, Id& id, struct stat& st, ShareFilePtr& file);
     int make_directory(Id directory, std::string_view name, uint32_t mode, Owner owner, Id& id, struct stat& st);
+    int make_node(Id directory, std::string_view name, uint32_t mode, Id& id, struct stat& st);
     int make_link(Id directory, std::string_view name, const std::string& target, Id& id, struct stat& st);
+    int hard_link(Id target_id, Id directory, std::string_view name, Id& id, struct stat& st);
     int read_link(Id id, std::string& target);
     int remove(Id directory, std::string_view name, bool is_directory);
     int rename(Id from, std::string_view name, Id to, std::string_view new_name, bool replace);

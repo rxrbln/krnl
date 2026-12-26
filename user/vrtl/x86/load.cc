@@ -90,7 +90,7 @@ static bool load_linux(Vm& vm, const Image& kernel, const Image& initrd, const c
     put32(kHdrCmdline, kCmdline);
     put32(kBpRsdp, kAcpiTables);
     if (initrd.size) {
-        uint64_t top = vm.ram_size();
+        uint64_t top = vm.ram_low_size();
         const uint64_t max = version >= 0x0203 ? load<uint32_t>(kernel, kHdrRamdiskMax) + 1ull : 0x38000000ull;
         if (top > max) top = max;
         const uint64_t start = initrd.size < top ? (top - initrd.size) & ~0xFFFull : 0;
@@ -100,9 +100,16 @@ static bool load_linux(Vm& vm, const Image& kernel, const Image& initrd, const c
         put32(kHdrRamdisk, start);
         put32(kHdrRamdiskSize, initrd.size);
     }
-    const E820Entry e820[] = {{0, kLowEnd, kE820Ram}, {kBiosStart, kHigh - kBiosStart, kE820Reserved}, {kHigh, vm.ram_size() - kHigh, kE820Ram}};
-    memcpy(bp + kBpE820, e820, sizeof(e820));
-    bp[kBpE820Count] = sizeof(e820) / sizeof(e820[0]);
+    const uint64_t low_ram = vm.ram_low_size(), high_ram = vm.ram_high_size();
+    E820Entry e820[4] = {
+        {0, kLowEnd, kE820Ram},
+        {kBiosStart, kHigh - kBiosStart, kE820Reserved},
+        {kHigh, low_ram - kHigh, kE820Ram},
+        {Vm::kHighRam, high_ram, kE820Ram},
+    };
+    const uint8_t e820_count = high_ram ? 4u : 3u;
+    memcpy(bp + kBpE820, e820, e820_count * sizeof(E820Entry));
+    bp[kBpE820Count] = e820_count;
     uint8_t* const cmd_dst = vm.at(kCmdline, kCmdlineMax);
     if (!cmd_dst) return fail("the guest has too little memory for the command line");
     strcpy(reinterpret_cast<char*>(cmd_dst), cmdline);
@@ -123,11 +130,12 @@ static bool load_multiboot(Vm& vm, const Image& kernel, const char* cmdline) {
         memset(to + ph.p_filesz, 0, ph.p_memsz - ph.p_filesz);
     }
     constexpr uint32_t kEntry = sizeof(MultibootMmapEntry) - sizeof(MultibootMmapEntry::size);
-    const MultibootMmapEntry mmap[] = {{kEntry, 0, kLowEnd, kE820Ram}, {kEntry, kHigh, vm.ram_size() - kHigh, kE820Ram}};
+    const uint64_t low_ram = vm.ram_low_size();
+    const MultibootMmapEntry mmap[] = {{kEntry, 0, kLowEnd, kE820Ram}, {kEntry, kHigh, low_ram - kHigh, kE820Ram}};
     MultibootInfo info{};
     info.flags = kMultibootMem | kMultibootCmdline | kMultibootMmap;
     info.mem_lower = kLowEnd >> 10;
-    info.mem_upper = static_cast<uint32_t>((vm.ram_size() - kHigh) >> 10);
+    info.mem_upper = static_cast<uint32_t>((low_ram - kHigh) >> 10);
     info.cmdline = kCmdline;
     info.mmap_length = sizeof(mmap);
     info.mmap_addr = kBootInfo + sizeof(info);

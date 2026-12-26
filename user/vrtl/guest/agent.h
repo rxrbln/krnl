@@ -30,10 +30,11 @@ struct AgentWindow {
 };
 
 enum AgentFlags {
-    AGENT_TTY = 1,       // a terminal, not pipes
-    AGENT_DISK = 2,      // the root is /dev/vda, not the virtio-fs "root"
-    AGENT_KEEP = 4,      // changes go to it, not to memory
-    AGENT_READ_ONLY = 8, // no changes at all
+    AGENT_TTY = 1,          // a terminal, not pipes
+    AGENT_DISK = 2,         // the root is /dev/vda, not the virtio-fs "root"
+    AGENT_KEEP = 4,         // changes go to it, not to memory
+    AGENT_READ_ONLY = 8,    // no changes at all
+    AGENT_NO_NEW_PRIVS = 16, // PR_SET_NO_NEW_PRIVS before exec
 };
 
 // Strings with a zero byte each follow: host name, directory, user, name and path and options ("ro" or none) of each

@@ -268,6 +268,14 @@ static void run(char **arguments, char *directory, char *user, uint32_t flags, u
     // Mounts of its own: init has to unmount the image at the end.
     if (syscall(__NR_unshare, CLONE_NEWNS) || chdir(ROOT) || mount(".", "/", 0, MS_MOVE, 0) || chroot(".") || chdir("/")) error = "cannot change to the image";
     mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, 0);
+    // Mask sensitive kernel /proc entries inside the container (OCI maskedPaths / readonlyPaths).
+    static const char *const kMasked[] = {"/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list", "/proc/sched_debug", "/proc/scsi"};
+    for (size_t i = 0; i < COUNT(kMasked); ++i) mount("/dev/null", kMasked[i], 0, MS_BIND, 0);
+    static const char *const kReadOnly[] = {"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"};
+    for (size_t i = 0; i < COUNT(kReadOnly); ++i) {
+        if (mount(kReadOnly[i], kReadOnly[i], 0, MS_BIND, 0) == 0)
+            mount(kReadOnly[i], kReadOnly[i], 0, MS_BIND | MS_REMOUNT | MS_RDONLY, 0);
+    }
     if (flags & AGENT_TTY) { // by a path that the program finds
         char path[32];
         snprintf(path, sizeof(path), "/dev/pts/%u", terminal);
@@ -278,6 +286,7 @@ static void run(char **arguments, char *directory, char *user, uint32_t flags, u
     }
     if (!error && (flags & AGENT_READ_ONLY) && mount(0, "/", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0)) error = "cannot remount root read-only";
     if (!error) error = become(user, flags & AGENT_TTY);
+    if (!error && (flags & AGENT_NO_NEW_PRIVS)) syscall(__NR_prctl, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0);
     if (!error && *directory && chdir(directory)) error = "cannot change to the directory";
     if (!error) {
         const char *path = variable("PATH"), *name = arguments[0];
