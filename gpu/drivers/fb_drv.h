@@ -138,6 +138,10 @@ struct FbDev {
     bool (*hw_set)(FbDev* self, const char* key, size_t len, uint32_t value) = nullptr;
     // Optional: no request came for a while, the driver may save power. False while the GPU still works: called again later.
     bool (*hw_rest)(FbDev* self) = nullptr;
+    // One-shot power deadline, independent of unrelated client traffic.
+    // Set to zero to cancel. The server clears it before calling the driver.
+    uint64_t power_deadline_us = 0;
+    void (*hw_power_timeout)(FbDev* self) = nullptr;
     // Optional: a line the driver claimed whose interrupt also ends gpu-srv's wait for requests; hw_irq then services
     // the device (hw_rest stays as the fallback poll)
     uint32_t wake_irq = 0;

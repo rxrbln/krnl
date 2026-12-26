@@ -1,5 +1,6 @@
 // AMD RDNA. Adopt the firmware's linear scanout and timings.
 // SPDX-License-Identifier: GPL-2.0-only
+#include "common/cmdline.h"
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_gfx11.h"
 #include "drivers/amd-rdna/rdna_smu.h"
@@ -169,6 +170,11 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         if (smu_metrics_navi23(d, m)) {
             hex(" gfx_mhz=", m.gfx_mhz);
             hex(" mem_mhz=", m.mem_mhz);
+            hex(" avg_mem_mhz=", m.avg_mem_mhz);
+            hex(" avg_fabric_mhz=", m.avg_fabric_mhz);
+            hex(" soc_mhz=", m.soc_mhz);
+            hex(" fabric_floor=", d.smu.fabric_floor);
+            hex(" soc_floor=", d.smu.soc_floor);
             hex(" gfx_busy=", m.busy_pct);
             hex(" socket_w=", m.socket_w);
             hex(" edge_c=", m.edge_c);
@@ -186,6 +192,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
             hex(" board_lo=", static_cast<uint32_t>(d.smu.board_features));
             hex(" board_hi=", static_cast<uint32_t>(d.smu.board_features >> 32));
             hex(" dpm_step=", d.smu.dpm_step);
+            hex(" mem_target=", d.smu.memory_target);
             hex(" ppt_id=", d.smu.boot.ppt_id);
             hex(" atom_pp=", d.smu.boot.powerplay);
             hex(" atom_dpm=", d.smu.boot.smc_dpm);
@@ -420,7 +427,14 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
         gpu::Vec<uint8_t> bin;
         if (bin.resize(kDiscoveryBytes)) {
             d.vram_read(usable - kDiscoveryOffset, bin.data(), kDiscoveryBytes);
-            if (d.ip.parse(bin.data(), kDiscoveryBytes)) smu_init_navi23(d);
+            if (d.ip.parse(bin.data(), kDiscoveryBytes)) {
+                if (d.smu.memory && !dcn_boot_plane(d)) {
+                    // Allow a pending firmware flip to retire, as for cursor attach.
+                    d.delay(20000);
+                    if (!dcn_boot_plane(d)) d.smu.memory = false;
+                }
+                smu_init_navi23(d);
+            }
         }
     }
     dcn_attach_cursor(d);
@@ -440,6 +454,10 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
     d.ring = &ring;
     d.isa = chip.isa;
 #if defined(__x86_64__)
+    if (chip.id == abi::kPciDevAmdNavi23)
+        smu_clock_policy(d.smu, p.rev, usr::cmdline_has(ring, "rdna.memory=1"),
+                         usr::cmdline_has(ring, "rdna.memory=0"), usr::cmdline_has(ring, "rdna.fabric=1"),
+                         usr::cmdline_has(ring, "rdna.fabric=0"));
     d.gart.supported = chip.id == abi::kPciDevAmdNavi23;
     d.gart.bdf = abi::pci_encode_bdf(p.bus, p.slot, p.func);
 #endif

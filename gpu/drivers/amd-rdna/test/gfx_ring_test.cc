@@ -8,6 +8,7 @@
 #include <cstdio>
 
 namespace fb::rdna {
+void smu_draw(Device&, uint64_t) {}
 namespace {
 alignas(4096) uint32_t vram[3 * 1024 * 1024 / 4];
 uint32_t mmio[0x10000], commands[kGfxMaxDwords];

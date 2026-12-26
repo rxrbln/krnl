@@ -517,7 +517,9 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
 
 bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, bool clear_state,
                            const DrawBatch* batch) {
-    return submit(d, r, pm4, count, clear_state, batch, nullptr, 0);
+    if (!submit(d, r, pm4, count, clear_state, batch, nullptr, 0)) return false;
+    if (clear_state && count > 2 && d.smu.memory_target) smu_draw(d, usr::clock_us(*d.ring));
+    return true;
 }
 
 // CP_SYNC orders the EOP fence after DMA. SRC_SEL=DATA can clear a BO

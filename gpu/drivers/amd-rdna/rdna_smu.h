@@ -19,6 +19,13 @@ bool atom_boot_info(const uint8_t* rom, uint32_t size, AtomBoot& out);
 
 struct SmuState {
     AtomBoot boot;
+    bool fabric = false, memory = false, memory_table = false;
+    bool rendering = false;
+    uint64_t draw_start = 0;
+    unsigned draws = 0;
+    uint32_t fabric_min = 0, fabric_boost = 0, fabric_floor = 0;
+    uint32_t memory_target = 0;
+    uint32_t soc_min = 0, soc_max = 0, soc_floor = 0;
     uint64_t board_features = 0;
     uint32_t board_w = 0, dpm_step = 0;
     uint32_t rom_signature = 0;
@@ -28,12 +35,22 @@ struct SmuState {
     uint32_t driver_if = 0, metrics = 0; // Navi 23 private VRAM offset
 };
 
+// PCI 73ff is shared with mobile and non-XT parts. Only revision C1
+// defaults to dynamic memory. UCLK transitions require fabric DPM.
+inline void smu_clock_policy(SmuState& s, uint8_t revision, bool memory_on, bool memory_off,
+                             bool fabric_on, bool fabric_off) {
+    s.memory = !fabric_off && !memory_off && (memory_on || revision == 0xc1);
+    s.fabric = !fabric_off && fabric_on;
+}
+
 struct SmuMetrics {
     uint32_t gfx_mhz, mem_mhz, busy_pct, socket_w, edge_c, hotspot_c;
+    uint32_t avg_mem_mhz, avg_fabric_mhz, soc_mhz;
 };
 
 // Use only a validated stock ROM table with its own board settings.
 bool smu_board_table(const uint8_t* rom, uint32_t size, SmuState& s, volatile uint32_t* dest);
+void smu_draw(Device& d, uint64_t now);
 void smu_init_navi23(Device& d);
 bool smu_metrics_navi23(Device& d, SmuMetrics& out);
 
