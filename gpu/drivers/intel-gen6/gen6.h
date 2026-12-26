@@ -164,6 +164,7 @@ struct Device : FbDev, intel::Io {
     gpu::Vec<SysMap> sys_maps;            // ascending offsets
     Engine* bcs = nullptr;
     Engine* rcs = nullptr;
+    Engine* vcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
     uint32_t gs_urb = 0;                  // Sandy Bridge: URB units from which on geometry shaders had entries, 0: none
     Display disp;
@@ -301,6 +302,11 @@ bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: w
 bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
 inline bool request_flush(Engine&) { return true; }
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); } // covers everything submitted
+
+// Haswell video. Only driver-built batches, complete on return.
+bool vcs_start(Device& d);
+bool vcs_submit(Device& d, uint32_t batch_gtt);
+bool video_start(Device& d);
 
 // rcs.cc
 inline constexpr uint32_t kPipeControlDwords = 4;

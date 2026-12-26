@@ -12,6 +12,9 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`). What Sandy
 Bridge can do after Intel's manual, with the state of the driver, is in [intel-gen6-prm.md](intel-gen6-prm.md).
 
+On Haswell ULT GT2 (`8086:0a16`), `intel.vcs=1` enables
+[hardware H.264 decode and IDR encode](intel-h264.md).
+
 ## Memory (`gtt.cc`)
 
 - BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half, mapped uncached (write-combining

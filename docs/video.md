@@ -200,7 +200,7 @@ ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v 300 \
 ## Hardware H.264 encoding
 
 Build the example with `make ARCH=x86_64 build/x86_64/user/ext2_h264enc.elf`.
-Start gpu-srv with the HD 620 backend enabled by `intel.vcs=1` or use a
+Start gpu-srv with [Intel video](intel-h264.md) enabled by `intel.vcs=1` or use a
 fresh Navi 23 boot with `rdna.vcn=1` and the VCN firmware. The example
 reads tightly packed 8-bit NV12 (Y, then interleaved UV) and writes an
 Annex B elementary stream. The last argument is QP, 1–51, default 26.

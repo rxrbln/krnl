@@ -111,7 +111,7 @@ void stop_hook(FbDev* self) {
     Device& d = dev(self);
     if (d.hw_cursor_move) (void)d.hw_cursor_move(self, 0, 0, false);
     const bool shown = !d.hw_set_scanout || d.hw_set_scanout(self, 0, true);
-    Engine* const engines[] = {d.rcs, d.bcs};
+    Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);
     fences_clear(d); // before the memory behind them has another owner
@@ -134,6 +134,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.sys.init(&ring);
     d.tag = "[intel-gen6] ";
     d.chip = chip;
+    if (pinfo.device == 0x0a16 && usr::cmdline_has(ring, "intel.vcs=1")) d.vcs = gpu::make<Engine>();
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     if (!start(ring, d, pinfo)) return nullptr; // its memory may be in the GTT already
     d.name = "intel-gen6";
@@ -149,6 +150,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
     render_start(d);
+    if (d.vcs && !video_start(d)) d.vcs->ok = false;
     work_hook(d), fence_hook(d), sys_hooks(d), color_hooks(d);
     d.hw_info = d.info;
     power_hook(d);

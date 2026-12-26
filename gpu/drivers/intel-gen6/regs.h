@@ -15,7 +15,7 @@ inline constexpr uint32_t kCfgRevision = 0x08, kCfgGmch = 0x50, kCfgBdsm = 0x5c;
 inline constexpr uint32_t kEcobus = 0xa180, kForcewakeMt = 0xa188, kForcewake = 0xa18c;
 inline constexpr uint32_t kForcewakeAckMt = 0x130040, kForcewakeAckHsw = 0x130044, kForcewakeAck = 0x130090;
 inline constexpr uint32_t kGtThreadStatus = 0x13805c, kGtFifoCtl = 0x120008;
-inline constexpr uint32_t kResetRender = 1u << 1, kResetBlt = 1u << 3; // in GDRST
+inline constexpr uint32_t kResetRender = 1u << 1, kResetMedia = 1u << 2, kResetBlt = 1u << 3; // in GDRST
 inline constexpr uint32_t kGdrst = 0x941c, kGfxFlushCntl = 0x101008, kStolenReserved = 0x1082c0;
 inline constexpr uint32_t kRpnSwReq = 0xa008, kRpDownTimeout = 0xa010, kRpIntLimits = 0xa014, kRpControl = 0xa024;
 inline constexpr uint32_t kRpIdleHyst = 0xa070, kRpStat = 0xa01c, kRpStateCap = 0x145998;
@@ -42,7 +42,7 @@ inline constexpr uint32_t kRcsBase = 0x2000, kVcsBase = 0x12000, kVecsBase = 0x1
 inline constexpr uint32_t kRingTail = 0x30, kRingHead = 0x34, kRingStart = 0x38, kRingCtl = 0x3c;
 inline constexpr uint32_t kIpeir = 0x64, kIpehr = 0x68, kInstdone = 0x6c, kActhd = 0x74, kHwstam = 0x98, kMiMode = 0x9c;
 inline constexpr uint32_t kImr = 0xa8, kEir = 0xb0, kInstpm = 0xc0;
-inline constexpr uint32_t kHwsPgaGen6 = 0x2080, kRcsHwsPgaGen7 = 0x4080, kBcsHwsPgaGen7 = 0x4280;
+inline constexpr uint32_t kHwsPgaGen6 = 0x2080, kRcsHwsPgaGen7 = 0x4080, kVcsHwsPgaGen7 = 0x4180, kBcsHwsPgaGen7 = 0x4280;
 inline constexpr uint32_t kRingValid = 1, kHeadAddr = 0x1ffffc, kStopRing = 1u << 8, kModeIdle = 1u << 9;
 inline constexpr uint32_t kSyncFlush = 1u << 5, kTlbInvalidate = 1u << 9;
 
@@ -53,7 +53,7 @@ inline constexpr uint32_t kSdeIer = 0xc400c, kIrqMaster = 1u << 31, kIrqRcs = 1u
 // Command streamer and blitter commands
 inline constexpr uint32_t kMiUserInterrupt = 0x2u << 23;
 inline constexpr uint32_t kMiNoop = 0, kMiStoreDwordIndex = 0x21u << 23 | 1, kMiFlushDw = 0x26u << 23 | 1;
-inline constexpr uint32_t kFlushInvalidateTlb = 1u << 18, kFlushStoreDw = 1u << 14, kFlushStoreIndex = 1u << 21, kFlushUseGtt = 1u << 2;
+inline constexpr uint32_t kFlushInvalidateBsd = 1u << 7, kFlushInvalidateTlb = 1u << 18, kFlushStoreDw = 1u << 14, kFlushStoreIndex = 1u << 21, kFlushUseGtt = 1u << 2;
 inline constexpr uint32_t kBatchStart = 0x31u << 23, kBatchEnd = 0xau << 23, kNoopWriteId = 1u << 22;
 inline constexpr uint32_t kBltRgba = 3u << 20;
 inline constexpr uint32_t kXyColorBlt = 2u << 29 | 0x50u << 22 | 4, kXySrcCopyBlt = 2u << 29 | 0x53u << 22 | 6;

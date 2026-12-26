@@ -1,5 +1,7 @@
+// Kaby Lake AVC encoding over VCS
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+
 #include "gen8.h"
 #include "avc_pak.h"
 #include "vcs.h"
@@ -15,10 +17,7 @@ int32_t encode_avc(void* opaque, const gpu::video::EncodeJob& job, uint32_t& wri
         sysmem_free(d, mem);
         return abi::kErrNoMem;
     }
-    auto* count = reinterpret_cast<volatile uint32_t*>(mem.cpu);
-    *count = 0;
-    __builtin_memset(mem.cpu + l.guard, 0xa5, 4096);
-    l.tile(mem.cpu, job);
+    l.prepare(mem.cpu, job);
     pak::Batch batch{reinterpret_cast<uint32_t*>(mem.cpu + l.batch)};
     batch.build(l, job, mem.gtt);
     wmb();
@@ -29,18 +28,7 @@ int32_t encode_avc(void* opaque, const gpu::video::EncodeJob& job, uint32_t& wri
     }
     // Keep mappings quarantined if hardware ownership is uncertain.
     if (!engine_wait(*d.vcs, fence) || vcs_poll(d, fence)) return abi::kErrIo;
-    uint32_t n = *count;
-    const auto* data = mem.cpu + l.stream;
-    int32_t rc = 0;
-    bool intact = true;
-    for (unsigned i = l.guard; i < l.bytes; ++i) intact &= mem.cpu[i] == 0xa5;
-    if (!intact || n > l.guard - l.stream) rc = abi::kErrIo;
-    else if (n > job.capacity) rc = abi::kErrTooBig;
-    else if (n < 16 || __builtin_memcmp(data, gpu::video::avc_aud, sizeof(gpu::video::avc_aud))) rc = abi::kErrIo;
-    else {
-        __builtin_memcpy(job.output, data, n);
-        written = n;
-    }
+    const int32_t rc = l.finish(mem.cpu, job, written);
     sysmem_free(d, mem);
     return rc;
 }

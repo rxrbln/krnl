@@ -1,9 +1,12 @@
+// Intel Y-tiled NV12 presentation through the compute pipeline
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-#include "gen8.h"
+
+#include "avc_layout.h"
+#include "core/mem.h"
 #include "video_output.h"
 
-namespace fb::gen8 {
+namespace fb::INTEL_NS {
 bool video_shader(gpu::shader::Module& m) {
     using namespace gpu::shader;
     using gpu::video::nv12::Builder;
@@ -22,7 +25,7 @@ bool video_present(Device& d, HwShader*& cs, bool& reading, uint64_t src, gpu::v
     nv::Params params{};
     if (!d.r3d || !d.r3d->ok || !d.rcs || !d.rcs->ok || (out.gpu & 3) ||
         !nv::setup(params, out.width, out.height, out.pitch, h.visible_width, h.visible_height,
-                   avc::pitch(layout), avc::uv_offset(layout), h.matrix, h.full_range)) return false;
+                   intel::avc::pitch(layout), intel::avc::uv_offset(layout), h.matrix, h.full_range)) return false;
     const gpu::pipe::Mem dst{out.gpu, uint64_t{out.height - 1} * out.pitch + 4 * out.width};
     if (dst.size > UINT32_MAX || !pool_has(d, dst.vram, dst.size)) return false;
     if (!cs) {
@@ -41,18 +44,18 @@ bool video_present(Device& d, HwShader*& cs, bool& reading, uint64_t src, gpu::v
     for (unsigned i = 0; i < 3; ++i) stage.driver[0][i] = s->groups[i];
     stage.cb[0] = {reinterpret_cast<const uint8_t*>(&params), 0, sizeof(params)};
     stage.buf[0] = {nullptr, pool_gtt(d) + dst.vram, uint32_t(dst.size)};
-    stage.buf[1] = {nullptr, src, avc::image(layout)};
+    stage.buf[1] = {nullptr, src, intel::avc::image(layout)};
     for (unsigned i = 0; i < 2; ++i) stage.driver[eu::kCsSizes][i] = stage.buf[i].bytes / 4;
     Batch b;
-    const auto resets = d.rcs->resets;
+    const auto resets = d.rcs->reset_log.count();
     const bool ok = emit_compute(d, b, *s) && render_submit(d, b);
     gpu::destroy(s);
     // Receive returns a ready-to-present BO and the next VCS submission may
     // immediately recycle this surface, so finish the RCS reads before return.
     // Submission may fail to record a batch that is already on the ring.
     reading = !render_idle(d);
-    if (reading || !ok || d.rcs->resets != resets) return false;
+    if (reading || !ok || d.rcs->reset_log.count() != resets) return false;
     shadows_gpu_wrote(d, dst);
     return true;
 }
-} // namespace fb::gen8
+} // namespace fb::INTEL_NS
