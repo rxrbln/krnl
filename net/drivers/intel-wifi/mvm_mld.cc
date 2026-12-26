@@ -924,11 +924,16 @@ struct Ac8265 {
 };
 
 struct MvmMldDev {
-    wifi::BlockAck* ax_ba = nullptr;
+    struct AxBlockAck : wifi::BlockAck {
+        Extension storage{};
+        AxBlockAck() { extra = &storage; }
+    };
+    AxBlockAck* ax_ba = nullptr;
     wifi::Phy ax_phy = wifi::Phy::Legacy;
     wifi::Channel ax_channel{};
     ac8265::RateControl ax_rate{};
     uint8_t ax_sent[kTxRingCount]{};
+    uint32_t ax_last_rate = 0;
     Ac8265* ac = nullptr;
     ~MvmMldDev() {
         if (ax_ba) usr::free(ax_ba);
@@ -1104,7 +1109,8 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             if (d->chip->is_ax200() && pkt.payload_len >= 44 && d->ax_phy != wifi::Phy::Legacy &&
                 ((pkt.seq >> 8) & 31) == d->trans.txq[2].hw_qid) {
                 const uint8_t status = pkt.payload[pkt.payload_len - 8];
-                d->ax_rate.complete(d->ax_sent[pkt.seq % kTxRingCount], status == 1 || status == 2, pkt.payload[3]);
+                if (d->rate_scale_ready) d->ax_last_rate = abi::rd_le32(pkt.payload + 4);
+                else d->ax_rate.complete(d->ax_sent[pkt.seq % kTxRingCount], status == 1 || status == 2, pkt.payload[3]);
             }
             if (d->ac && pkt.payload_len >= 44) {
                 auto& ac = *d->ac;
@@ -1143,6 +1149,28 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             break;
         }
         case kCmdBaNotif:
+            if (d->ax_ba && d->chip->is_ax200()) {
+                // API 77 compressed BA v5 reports the next TFD to reclaim per queue.
+                const auto* p = pkt.payload;
+                if (!p || pkt.payload_len < 32 || p[4] != kStaIdAp) break;
+                const unsigned count = abi::rd_le16(p + 28);
+                if (count > (pkt.payload_len - 32u) / 8u) break;
+                auto& q = d->trans.txq[2];
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto* t = p + 32 + 8 * i;
+                    if (abi::rd_le16(t) != q.hw_qid || t[5]) continue;
+                    const unsigned end = abi::rd_le16(t + 2);
+                    if (end >= 256) continue;
+                    const uint8_t used = end - q.read_ptr;
+                    if (!used || used > uint8_t(q.write_ptr - q.read_ptr)) continue;
+                    d->trans.reclaim_tx(2, uint8_t(end - 1u));
+                    d->ax_last_rate = abi::rd_le32(p + 24);
+                    d->tx_done += used;
+                    ++d->ax_ba->notifications;
+                    if (used > 1) ++d->ax_ba->tx_batches;
+                }
+                break;
+            }
             if (d->ac && pkt.payload_len >= 26 && pkt.payload[8] == kStaIdAp && !pkt.payload[9] &&
                 abi::rd_le16(pkt.payload + 20) == d->trans.txq[2].hw_qid) {
                 ++d->ac->ba.notifications;
@@ -1803,6 +1831,21 @@ bool send_tlc_config(MvmMldDev* d, uint8_t sta_id) {
     cmd4.mode         = kTlcModeNonHt;
     cmd4.chains       = chains;
     cmd4.non_ht_rates = abi::cpu_to_le16(non_ht);
+    if (d->chip->is_ax200() && d->ax_phy != wifi::Phy::Legacy) {
+        cmd4.max_ch_width = ac8265::width_code(d->ax_channel.width);
+        cmd4.mode = d->ax_phy == wifi::Phy::Vht ? 2 : 1;
+        cmd4.ht_rates[0][0] = abi::cpu_to_le16(0xff);
+        if (d->ax_channel.streams == 2) cmd4.ht_rates[1][0] = abi::cpu_to_le16(0xff);
+        if (d->ax_phy == wifi::Phy::Vht && d->ax_channel.width == 80) {
+            const auto& ch = d->ax_channel;
+            for (unsigned i = 0; i < ch.streams; ++i)
+                cmd4.ht_rates[i][0] = abi::cpu_to_le16((1u << (8 + ch.vht_mcs[i])) - 1);
+            if (ch.sgi80) cmd4.sgi_ch_width_supp = 4;
+            if (ch.ldpc) cmd4.flags = abi::cpu_to_le16(2);
+        }
+        cmd4.max_mpdu_len = abi::cpu_to_le16(d->ax_channel.large_mpdu ? 7991 : 3895);
+        return d->trans.send_cmd(cid, &cmd4, sizeof(cmd4));
+    }
     if (d->trans.send_cmd(cid, &cmd4, sizeof(cmd4))) {
         return true;
     }
@@ -1914,9 +1957,10 @@ bool configure_tx_queue_gen2_plus(MvmMldDev* d, uint32_t txq_idx, uint32_t sta_m
     const uint64_t bc_pa  = (txq_idx == 2u) ? d->trans.bc_tbl2_pa : d->trans.bc_tbl_pa;
     if (tfd_pa == 0u || bc_pa == 0u) return false;
 
-    // cb_size = log2(kTxRingCount) - 3; for 64 TFDs -> 6 - 3 = 3
+    // Firmware TX aggregation needs the full AX200 TID queue.
+    const unsigned descriptors = d->chip->is_ax200() && txq_idx == 2 ? 256 : kTxRingCount;
     uint32_t cb_exp = 0;
-    for (uint32_t n = kTxRingCount; n > 8u; n >>= 1) ++cb_exp;
+    for (uint32_t n = descriptors; n > 8u; n >>= 1) ++cb_exp;
 
     auto apply_rsp = [&](const uint8_t* resp, uint32_t resp_len) -> bool {
         if (resp_len >= sizeof(TxQueueCfgRsp)) {
@@ -2462,7 +2506,7 @@ void kick_8265(void* ctx) {
 
 bool configure_mvm_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (!d->ap_sta_added || win > wifi::BlockAck::window) return false;
+    if (!d->ap_sta_added || win > (d->ax_ba ? d->ax_ba->capacity() : wifi::BlockAck::window)) return false;
     auto& tr = d->trans;
     AddStaCmdV10 sta{};
     sta.add_modify = kStaModeModify;
@@ -2535,7 +2579,7 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
     // DQA queue 5 belongs to the selected AP. Scan passively until ADD_STA.
     if (d->chip->is_8265() && (!d->ap_sta_added || __builtin_memcmp(frame + 4, d->cur_bssid, 6))) return false;
     const bool use_data_rate = (!is_mgmt && is_ap_unicast && (d->associated || (d->chip->is_ax200() && d->aid)));
-    const bool use_fw_rs     = (use_data_rate && d->rate_scale_ready);
+    const bool use_fw_rs     = use_data_rate && d->rate_scale_ready && (!d->ax_ba || (fc & 0x80u));
 
     // Queue 2 carries 8265 aggregates or Gen 2+ per-station data.
     const bool qos = d->ac && !is_mgmt && (fc & 0x80u);
@@ -2549,14 +2593,17 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
                                       ? 0u
                                       : make_tx_rate_n_flags(*d->chip, d->cur_freq_mhz,
                                                              d->valid_tx_ant, use_data_rate);
-    if (ax_data && use_data_rate && d->ax_phy != wifi::Phy::Legacy) {
+    if (ax_data && use_data_rate && !use_fw_rs && d->ax_phy != wifi::Phy::Legacy) {
         const unsigned i = d->ax_rate.index;
         rate_n_flags = ((d->ax_phy == wifi::Phy::Vht ? 3u : 2u) << 8) |
                        (i < 8 ? i : 16 + i - 4) | (ac8265::width_code(d->ax_channel.width) << 11) |
                        ((i < 8 ? (d->valid_tx_ant & -d->valid_tx_ant) : 3u) << 14);
         d->ax_sent[d->trans.txq[txq_idx].write_ptr % kTxRingCount] = i;
     }
-    const uint32_t offload_assist = static_cast<uint32_t>((mac_hdr_len / 2u) << kTxOffldMhSizeShift);
+    uint32_t offload_assist = static_cast<uint32_t>((mac_hdr_len / 2u) << kTxOffldMhSizeShift);
+    // An A-MSDU immediately follows the QoS header. Pad ordinary QoS data
+    // to a dword boundary and tell the firmware to skip those two bytes.
+    if (ax_data && mac_hdr_len == 26) offload_assist |= (frame[24] & 0x80) ? 1u << 14 : 1u << 13;
 
     bool ok = false;
     if (d->chip->trans == TransGen::kGen1) {
@@ -2987,23 +3034,40 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
                 sta.sta_id = kStaIdAp;
                 sta.tid_disable_tx = abi::cpu_to_le16(0xffff);
                 sta.station_flags_msk = abi::cpu_to_le32(0x3c000000u | (7u << 19) | (7u << 23));
-                sta.station_flags = abi::cpu_to_le32((3u << 19) | (7u << 23) | (ac8265::width_code(ch.width) << 26) |
+                const unsigned exponent = mode == wifi::Phy::Vht && ch.vht_ampdu_exponent < 3 ? ch.vht_ampdu_exponent : 3u;
+                sta.station_flags = abi::cpu_to_le32((exponent << 19) | (7u << 23) | (ac8265::width_code(ch.width) << 26) |
                                                      ((ch.streams - 1u) << 28));
                 if (!dev->trans.send_cmd(kCmdAddSta, &sta, sizeof(sta))) return false;
             }
             dev->ax_channel = ch;
             dev->ax_phy = mode;
-            dev->rate_scale_ready = false;
+            dev->ax_last_rate = 0;
+            dev->rate_scale_ready = mode != wifi::Phy::Legacy && dev->fw_api_ver == 77 && send_tlc_config(dev, kStaIdAp);
             dev->ax_rate.reset(ch.streams == 2 ? 0xfff : 0xff);
             return true;
         };
         radio.tx_rate = [](void* ctx) -> uint16_t {
             const auto* dev = static_cast<MvmMldDev*>(ctx);
+            // Gen2 TX responses and compressed BA carry the firmware rate in v2 format.
+            const auto rate = dev->ax_last_rate;
+            if (dev->rate_scale_ready && rate) {
+                const unsigned mod = (rate >> 8) & 7, width = (rate >> 11) & 7, mcs = rate & 15;
+                if ((mod == 2 || mod == 3) && width < 3 && mcs <= 9) {
+                    constexpr unsigned quarters[][10] = {
+                        {26, 52, 78, 104, 156, 208, 234, 260, 312, 0},
+                        {54, 108, 162, 216, 324, 432, 486, 540, 648, 720},
+                        {117, 234, 351, 468, 702, 936, 1053, 1170, 1404, 1560},
+                    };
+                    const unsigned q = quarters[width][mcs] * (1 + ((rate >> 4) & 1));
+                    return (rate & (1u << 20)) ? (q * 10 + 18) / 36 : (q + 2) / 4;
+                }
+                if (mod == 1) return ac8265::kMbps[rate & 7];
+            }
             return dev->ax_phy == wifi::Phy::Legacy ? 24 : ac8265::mbps(dev->ax_rate.index, dev->ax_channel.width);
         };
-        auto* mem = usr::malloc(sizeof(wifi::BlockAck));
+        auto* mem = usr::malloc(sizeof(MvmMldDev::AxBlockAck));
         if (!mem) return fail_cleanup();
-        radio.ba = d->ax_ba = new (mem) wifi::BlockAck{};
+        radio.ba = d->ax_ba = new (mem) MvmMldDev::AxBlockAck{};
         radio.configure_ba = configure_mvm_ba;
         if (d->fw_api_ver == 77) {
             d->sta_key_size = 76; // ADD_STA_KEY v3
@@ -3016,13 +3080,17 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
             const auto& q = static_cast<MvmMldDev*>(ctx)->trans.txq[2];
             return uint8_t(q.write_ptr - q.read_ptr) >= 4;
         };
+        radio.tx_pending = [](void* ctx) {
+            const auto& q = static_cast<MvmMldDev*>(ctx)->trans.txq[2];
+            return q.write_ptr != q.read_ptr;
+        };
         // Leave space for a pending A-MSDU and control traffic. At the
         // hard limit the transport would poll completions inside TX.
         radio.tx_congested = [](void* ctx) {
             const auto& q = static_cast<MvmMldDev*>(ctx)->trans.txq[2];
             return uint8_t(q.write_ptr - q.read_ptr) >= kTxRingCount - 16;
         };
-        // API 77 owns TX BA negotiation. Use host A-MSDUs and RX BA only.
+        // Firmware manages TX BA. The host negotiates only RX BA.
         radio.ba->rx_only = true;
         radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MvmMldDev*>(ctx)->aid = aid; };
     }

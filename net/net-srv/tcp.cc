@@ -38,7 +38,7 @@ struct Conn {
     uint32_t irs = 0, rcv = 0, adv = 0; // `adv` = end of the window told to the peer
     Spans later;
     bool fin_known = false, peer_fin = false, ack_due = false;
-    uint8_t ack_segs = 0; // unacked in-order segments for RFC 5681 delayed ACK
+    uint8_t ack_segs = 0; // unacknowledged in-order segments
     uint32_t ack_at = 0;
     uint32_t fin_seq = 0;
     uint32_t die_at = 0; // of a released connection
@@ -402,7 +402,7 @@ void set_mss(Conn* c, uint32_t peer) {
 bool receive_buffer(Conn* c, const Hop& hop) {
     uint32_t want = kMaxRecv;
     if (hop.ifc->nic) {
-        want = 32768;
+        want = hop.ifc->nic->defer_bulk_ack && !kSmall ? 524288u : 32768u;
         while (want < kMaxRecv && want < hop.ifc->nic->rx_ring_size * 4096u) want *= 2;
     }
     for (; want >= 4096; want /= 2) {
@@ -532,7 +532,10 @@ void time_wait(Conn* c) {
     set_timer(c, c->local.loopback() ? 0 : kTimeWait);
 }
 
-void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n) {
+void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n, const NicDev* nic) {
+    // Coalesce across polls only during sustained, in-order Wi-Fi downloads.
+    const bool bulk = nic && nic->defer_bulk_ack && seq == c->rcv && c->rx >= 65536u && n >= 1200u &&
+                      nic->defer_bulk_ack(nic);
     c->rx += n;
     if (before(seq, c->rcv)) {
         const uint32_t old = c->rcv - seq;
@@ -559,13 +562,16 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n) {
     }
     if (!c->released) c->rlen += end - c->rcv;
     c->rcv = end;
-    if (filled) {
-        send_ack(c);
-    } else if (++c->ack_segs >= 2u) {
+    if (filled) return send_ack(c);
+    // Leave startup, short segments and tight windows on the normal policy.
+    // Continue bulk ACK batching for at most two ticks. Never slide its deadline.
+    const bool batch = bulk && room - n >= 16384u && (!c->ack_segs || (!due(c->ack_at) && c->ack_at - g_now <= 2u));
+    if (++c->ack_segs >= (batch ? 64u : 2u)) {
         c->ack_due = true;
     } else if (!c->ack_at) {
-        c->ack_at = g_now + 40u;
-        wake_at(c->ack_at);
+        c->ack_at = g_now + (batch ? 2u : 40u);
+        if (!c->ack_at) c->ack_due = true; // zero denotes an unarmed timer
+        else wake_at(c->ack_at);
     }
 }
 
@@ -707,7 +713,7 @@ void segment(Conn* c, const Rx& rx, uint32_t seq, uint32_t ack, uint8_t flags, u
         if (len) send_ack(c);
         return;
     }
-    if (n && !c->peer_fin) data_input(c, seq, d, n);
+    if (n && !c->peer_fin) data_input(c, seq, d, n, rx.ifc->nic);
     else if (n) send_ack(c);
     if (flags & kFin) {
         if (c->peer_fin) return send_ack(c);

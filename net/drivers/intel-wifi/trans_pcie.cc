@@ -933,7 +933,8 @@ bool IwlTrans::alloc_rings() {
                                         : (kGen1HwTfdCount * static_cast<uint32_t>(sizeof(Gen1Tfd)));
     const uint32_t num_txq = (gen2 || chip->is_8265()) ? 3u : 2u;
     for (uint32_t q = 0u; q < num_txq; ++q) {
-        if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, tfd_ring_bytes)) {
+        const auto bytes = chip->is_ax200() && q == 2 ? 256u * sizeof(TfhTfd) : tfd_ring_bytes;
+        if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, bytes)) {
             return false;
         }
         const uint32_t stride = txq[q].stride;
@@ -1633,6 +1634,9 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     const uint32_t hw_idx = q.write_ptr & ring_mask;
     const uint32_t buf_idx = hw_idx & (kTxRingCount - 1u);
 
+    // AX200 data descriptors and byte counts wrap at 256. The independent
+    // payload pool still wraps at 64, protected by the existing in-flight cap.
+    const uint32_t desc_idx = chip->is_ax200() && txq_idx == 2 ? hw_idx : buf_idx;
     uint8_t* buf = q.bufs_va + buf_idx * stride;
     const uint64_t buf_pa = q.bufs_pa + static_cast<uint64_t>(buf_idx) * stride;
 
@@ -1644,8 +1648,16 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     abi::wr_le16(buf + 2, seq);
 
     nic_fast_copy(buf + 4u, tx_hdr, hdr_len);
-    nic_fast_copy(buf + 4u + hdr_len, frame80211, frame_len);
-    const uint32_t total_len = 4u + hdr_len + frame_len;
+    const bool qos = chip->is_ax200() && txq_idx == 2 && hdr_len == 20 && frame_len > 26 &&
+                     (abi::rd_le16(buf + 6) & 0x6000);
+    const uint32_t pad = qos && (abi::rd_le16(buf + 6) & 0x2000) ? 2 : 0;
+    if (frame_len + pad > stride - 4u - hdr_len) return false;
+    if (pad) {
+        nic_fast_copy(buf + 4u + hdr_len, frame80211, 26);
+        abi::wr_le16(buf + 4u + hdr_len + 26, 0);
+        nic_fast_copy(buf + 4u + hdr_len + 28, frame80211 + 26, frame_len - 26);
+    } else nic_fast_copy(buf + 4u + hdr_len, frame80211, frame_len);
+    const uint32_t total_len = 4u + hdr_len + frame_len + pad;
 
     // On 4965 / DVM / Gen 1 MVM (7000/8000/9000), set tx_cmd dram_lsb_ptr/dram_msb_ptr
     // to point to the 4-byte scratch field at offsetof(tx_cmd, scratch) = 8 inside TB0.
@@ -1657,8 +1669,8 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
 
     if (tfh) {
         // Gen 2/3/4 TFH: TB0 = IWL_FIRST_TB_SIZE (20B: 4B cmd_hdr + 16B through dram_info),
-        // TB1 = remainder of tx_cmd + 802.11 MAC header + payload (Linux pcie/tx-gen2.c).
-        auto* tfd = reinterpret_cast<TfhTfd*>(q.tfd_va + buf_idx * sizeof(TfhTfd));
+        // AX200 QoS splits the payload into TB2. TB1 ends at the padded MAC header.
+        auto* tfd = reinterpret_cast<TfhTfd*>(q.tfd_va + desc_idx * sizeof(TfhTfd));
         __builtin_memset(tfd, 0, sizeof(*tfd));
         if (total_len > kIwlFirstTbSize) {
             abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(kIwlFirstTbSize));
@@ -1666,6 +1678,13 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             abi::wr_le16(tfd->tbs[1].tb_len, static_cast<uint16_t>(total_len - kIwlFirstTbSize));
             abi::wr_le64(tfd->tbs[1].addr, buf_pa + kIwlFirstTbSize);
             tfd->num_tbs = abi::cpu_to_le16(2u);
+            if (qos) {
+                const uint32_t off = 4u + hdr_len + 26 + pad;
+                abi::wr_le16(tfd->tbs[1].tb_len, off - kIwlFirstTbSize);
+                abi::wr_le16(tfd->tbs[2].tb_len, frame_len - 26);
+                abi::wr_le64(tfd->tbs[2].addr, buf_pa + off);
+                tfd->num_tbs = abi::cpu_to_le16(3u);
+            }
         } else {
             abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(total_len));
             abi::wr_le64(tfd->tbs[0].addr, buf_pa);
@@ -1742,7 +1761,7 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             abi::wr_le16(bc_va + hw_idx * 2u, ent);
         } else if (is_gen2_plus(chip)) {
             const uint16_t dwords = static_cast<uint16_t>(((bc + 3u) >> 2) & 0x0FFFu);
-            abi::wr_le16(bc_va + buf_idx * 2u, dwords);
+            abi::wr_le16(bc_va + desc_idx * 2u, dwords);
         } else {
             const uint32_t q_base = q.hw_qid * kGen1BcEntriesPerQueue;
             uint32_t gen1_bc = frame_len + 8u; // 4B FCS + 4B delimiter

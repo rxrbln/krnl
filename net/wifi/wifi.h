@@ -74,19 +74,44 @@ struct Channel {
     uint8_t streams = 1;
     int8_t secondary = 0; // direction of the secondary 20 MHz channel
     bool large_mpdu = false;
+    uint8_t vht_mcs[2]{};
+    uint8_t vht_ampdu_exponent = 0;
+    bool sgi80 = false;
+    bool ldpc = false;
     uint8_t center80 = 0;
 };
+
+constexpr size_t kEthRxSlots = 32;
+constexpr size_t kEthMaxFrame = 1536;
 
 // One immediate Block Ack agreement per direction for best-effort (TID 0).
 // Storage belongs to the radio so legacy drivers pay no reorder-buffer cost.
 struct BlockAck {
     static constexpr unsigned window = 16;
+    static constexpr unsigned max_window = 64;
     struct Slot {
         uint16_t len;
         bool ccmp_verified;
         uint32_t arrival;
         uint8_t data[3900];
     } slots[window]{};
+    // Only radios negotiating a larger receive window need the additional
+    // reorder slots and room to release a whole window into the Ethernet FIFO.
+    struct Extension {
+        Slot slots[max_window - window];
+        uint8_t frames[2 * max_window - kEthRxSlots][kEthMaxFrame];
+    };
+    Extension* extra = nullptr;
+    unsigned capacity() const { return extra ? max_window : window; }
+    Slot& slot(unsigned seq) {
+        const unsigned i = seq % capacity();
+        return i < window ? slots[i] : extra->slots[i - window];
+    }
+    void clear_rx() {
+        for (auto& s : slots) s.len = 0;
+        if (extra) for (auto& s : extra->slots) s.len = 0;
+    }
+
     uint16_t head = 0;
     unsigned rx_window = window;
     bool rx = false, tx = false, requested = false, pending = false;
@@ -168,6 +193,7 @@ struct WifiRadio {
     bool ampdu_64k = false;
     bool large_amsdu_tx = false;
     bool (*tx_busy)(void* ctx) = nullptr;
+    bool (*tx_pending)(void* ctx) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;
@@ -182,8 +208,6 @@ struct WifiRadio {
 constexpr size_t kMaxBss      = 32;
 constexpr size_t kAmsduMax = 3839;
 constexpr size_t kLargeAmsdu = 7935;
-constexpr size_t kEthRxSlots  = 32; // room for a complete BA window plus pending packets
-constexpr size_t kEthMaxFrame = 1536;
 
 // Internal BSS entry with full cipher/RSN metadata for automatic security negotiation.
 struct BssEntry {
@@ -288,8 +312,14 @@ struct WifiSta {
     uint32_t   last_now_ms = 0;
 
     // Decrypted 802.3 Ethernet RX queue
+    unsigned rx_slots() const {
+        return radio.ba && radio.ba->extra ? 2 * BlockAck::max_window : kEthRxSlots;
+    }
+    uint8_t* rx_buffer(unsigned i) {
+        return i < kEthRxSlots ? eth_rx_buf[i] : radio.ba->extra->frames[i - kEthRxSlots];
+    }
     uint8_t    eth_rx_buf[kEthRxSlots][kEthMaxFrame]{};
-    uint16_t   eth_rx_len[kEthRxSlots]{};
+    uint16_t   eth_rx_len[2 * BlockAck::max_window]{};
     uint8_t    eth_rx_head = 0;
     uint8_t    eth_rx_tail = 0;
 
@@ -324,7 +354,7 @@ struct WifiSta {
     void fullmac_scan_done() { scan_done = true; }
     void fullmac_joined();
     void fullmac_link_lost(const char* why);
-    bool fullmac_rx_room() const { return ((eth_rx_tail + 1u) & (kEthRxSlots - 1u)) != eth_rx_head; }
+    bool fullmac_rx_room() const { return ((eth_rx_tail + 1u) & (rx_slots() - 1u)) != eth_rx_head; }
     void fullmac_rx_eth(const uint8_t* frame, size_t len);
 
     bool link_up() const { return state == WifiState::kConnected; }

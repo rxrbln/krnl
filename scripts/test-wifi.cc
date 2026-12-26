@@ -801,7 +801,7 @@ void test_passive_dual_band() {
     }
 }
 
-void test_rx_burst() {
+void test_rx_burst(bool wide) {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1}, ap[6] = {2, 0, 0, 0, 0, 2};
     const uint8_t llc[] = {0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0};
     struct Burst {
@@ -817,7 +817,7 @@ void test_rx_burst() {
     sta.radio.ctx = &burst;
     sta.radio.rx_80211 = [](void* ctx, const uint8_t** f, uint32_t* n, int16_t*, uint32_t*) {
         auto& b = *static_cast<Burst*>(ctx);
-        if (b.consumed == 96) return false;
+        if (b.consumed == 192) return false;
         wr_le16(b.frame.data() + 22, b.consumed << 4);
         b.frame.back() = b.consumed++;
         *f = b.frame.data();
@@ -826,21 +826,26 @@ void test_rx_burst() {
     };
     BlockAck ba{};
     ba.rx = true;
+    BlockAck::Extension extra{};
+    if (wide) ba.extra = &extra;
+    ba.rx_window = ba.capacity();
+    CHECK(ba.rx_window == (wide ? 64u : 16u));
     sta.radio.ba = &ba;
-    sta.poll_rx(0);
-    CHECK(burst.consumed == kEthRxSlots - ba.rx_window);
+    // Each call consumes at most 32 descriptors. Fill to the reserve limit.
+    for (unsigned i = 0; i < 4; ++i) sta.poll_rx(0);
+    CHECK(burst.consumed == sta.rx_slots() - ba.rx_window);
     // Disable reordering with packets still queued. Only the ring sentinel
     // needs to remain free once the agreement is gone.
     ba.rx = false;
-    sta.poll_rx(1);
-    CHECK(burst.consumed == kEthRxSlots - 1);
-    for (unsigned i = 0; i < 96; ++i) {
+    for (unsigned i = 0; i < 4; ++i) sta.poll_rx(1);
+    CHECK(burst.consumed == sta.rx_slots() - 1);
+    for (unsigned i = 0; i < 192; ++i) {
         sta.poll_rx(i + 2);
         const volatile uint8_t* frame;
         uint32_t len, token;
         CHECK(sta.rx_eth_pop(&frame, &len, &token) && len == 15 && frame[14] == i);
     }
-    CHECK(!sta.rx_eth_has_pending() && burst.consumed == 96);
+    CHECK(!sta.rx_eth_has_pending() && burst.consumed == 192);
 }
 
 void test_block_ack() {
@@ -921,6 +926,24 @@ void test_block_ack() {
     wr_le16(f.data() + 26, 0x800);
     send();
     CHECK(!ba.rx && ba.tx);
+    // Negotiate the extended receive window, hold a full burst behind a
+    // hole across sequence wrap, then deliver it exactly once in order.
+    BlockAck::Extension extra{};
+    ba.extra = &extra;
+    f[25] = 0;
+    wr_le16(f.data() + 27, (64 << 6) | 2);
+    wr_le16(f.data() + 31, 4064 << 4);
+    send();
+    CHECK(ba.rx && ba.rx_window == 64);
+    for (unsigned i = 1; i < 64; ++i) data((4064 + i) & 4095, 68);
+    CHECK(!sta.rx_eth_has_pending());
+    data(4064, 69);
+    for (unsigned i = 0; i < 64; ++i) pop((4064 + i) & 4095);
+    CHECK(!sta.rx_eth_has_pending());
+    f[25] = 2;
+    wr_le16(f.data() + 26, 0x800);
+    send();
+
     // An AP may offer a smaller receive window than the hardware limit.
     f[25] = 0;
     wr_le16(f.data() + 27, (4 << 6) | 2);
@@ -1035,7 +1058,11 @@ void test_ht_amsdu() {
         uint8_t vht[14] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff};
         for (auto* frame : {&beacon, &reply}) {
             frame->insert(frame->end(), ht, ht + sizeof(ht));
-            vht[2] = (large == 2 && frame == &reply) ? 0 : 1;
+            const bool limited = large == 2 && frame == &reply;
+            vht[2] = limited ? 0 : 0x31;
+            vht[4] = 0x80;
+            vht[5] = limited ? 1 : 3;
+            vht[6] = limited ? 0xfd : 0xfe;
             frame->insert(frame->end(), vht, vht + sizeof(vht));
             if (mode != Phy::Legacy) frame->insert(frame->end(), {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0});
         }
@@ -1047,13 +1074,25 @@ void test_ht_amsdu() {
         bool sent_ht = false, sent_vht = false;
         for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
             sent_ht |= req[i] == 45 && req[i + 1] == 26;
-            sent_vht |= req[i] == 191 && req[i + 1] == 12;
+            if (req[i] == 191 && req[i + 1] == 12) {
+                const uint32_t caps = uint32_t(req[i + 2]) | (uint32_t(req[i + 3]) << 8) |
+                                      (uint32_t(req[i + 4]) << 16) | (uint32_t(req[i + 5]) << 24);
+                CHECK(((caps >> 23) & 7) == (large ? 3u : 0u));
+                CHECK((caps & (3u << 19)) == 0);
+                sent_vht = true;
+            }
         }
         CHECK(sent_ht == (mode != Phy::Legacy) && sent_vht == five);
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
         CHECK(sta.state == WifiState::kConnected && sta.phy == mode);
         const bool enabled = five && large == 1;
         CHECK(sta.channel.large_mpdu == enabled);
+        if (five) {
+            CHECK(sta.channel.sgi80 == (large != 2));
+            CHECK(sta.channel.ldpc == (large != 2));
+            CHECK(sta.channel.vht_mcs[0] == (large == 2 ? 1 : 2));
+            CHECK(sta.channel.vht_ampdu_exponent == (large == 2 ? 3 : 7));
+        }
         if (mode == Phy::Legacy) continue;
 
         mr.tx_log.clear();
@@ -1194,7 +1233,8 @@ int main() {
     test_disassoc_during_auth();
     test_wide_channels();
     test_ht_amsdu();
-    test_rx_burst();
+    test_rx_burst(false);
+    test_rx_burst(true);
     test_block_ack();
     test_rate_8265();
     test_passive_dual_band();
