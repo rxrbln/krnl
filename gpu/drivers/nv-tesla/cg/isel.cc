@@ -795,14 +795,20 @@ bool Isel::prepass() {
     for (uint32_t& v : tcanon_) v = kNoV;
     {
         for (uint8_t& x : in_nested_) x = 0;
+        // Only nested quad operations need inputs from lanes outside the branch.
+        // Otherwise let input_vreg interpolate in the using block, shortening live ranges.
+        bool needs_quad = false;
         int depth = 0;
         for (const Inst& in : m_.code) {
             if (in.op == Op::kEndIf || in.op == Op::kEndLoop) --depth;
+            if (depth && (op_info(in.op).cls == OpClass::kTex || in.op == Op::kDdx || in.op == Op::kDdy)) needs_quad = true;
             const uint32_t ns = op_info(in.op).srcs;
             for (uint32_t k = 0; k < ns && k < 3 && depth > 0; ++k)
                 if (in.src[k].file == File::kInput) in_nested_[in.src[k].index] = 1;
             if (in.op == Op::kIf || in.op == Op::kLoop) ++depth;
         }
+        if (fp_ && !needs_quad)
+            for (uint8_t& x : in_nested_) x = 0;
     }
     for (uint32_t& v : inv_) v = kNoV;
     for (uint32_t& v : outv_) v = vnew();
@@ -1316,6 +1322,14 @@ void Isel::exit_seq() {
 
 // lo32(a * b) from 24-bit products: a0 b0 + ((a1 b0 + a0 b1) << 24), a1 / b1 the top bytes
 void Isel::op_imul(uint32_t d, Val a, Val b) {
+    // The low 32 bits of a power-of-two product are a single shift, including signed overflow.
+    auto pow2 = [](Val v) { return v.k == kImm && v.v && !(v.v & (v.v - 1)); };
+    if (pow2(a) || pow2(b)) {
+        const Val x = reg(pow2(b) ? a : b, false);
+        const uint32_t shift = static_cast<uint32_t>(__builtin_ctz(pow2(b) ? b.v : a.v));
+        emit(shift_imm(0, rf(x), shift, false, false), vr(d), x);
+        return;
+    }
     a = reg(a, false), b = reg(b, false);
     const Val a1 = vr(vnew()), b1 = vr(vnew()), t = vr(vnew());
     emit(shift_imm(0, rf(a), 24, true, false), a1, a);
@@ -1575,7 +1589,22 @@ void Isel::alu(const Inst& in) {
             break;
         }
         case Op::kExp2: op_pre_sfu(d, kEx2, s0, sat); break;
-        case Op::kLog2: op_sfu(d, kLg2, s0, sat); break;
+        case Op::kLog2: {
+            // Near one, LG2's absolute error can put log(x) = LG2(x) * ln(2) over 3 ulp.
+            // Use LG2(x^4) / 4 for 1/4 <= x < 4. The unsigned range check leaves negative
+            // and exceptional inputs to LG2 and keeps both squares in the normal range.
+            const Val x = reg(s0, true), arg = vr(vnew());
+            const uint32_t off = vnew(), t = sat ? vnew() : d;
+            op_iadd(off, x, imm(f2u(0.25f)), true);
+            const uint8_t c = cnew();
+            op_iset(kZ, kLt, vr(off), imm(f2u(4.0f) - f2u(0.25f)), false, c);
+            mov_to(arg, x);
+            for (int i = 0; i < 2; ++i) emitp(fmul(0, 0, R(0), false), kSetTrue(c), arg, arg, arg);
+            op_sfu(t, kLg2, arg, false);
+            emitp(fmul(0, 0, R(0), false), kSetTrue(c), vr(t), vr(t), imm_reg(f2u(0.25f)));
+            if (sat) sat_to(d, vr(t));
+            break;
+        }
         case Op::kPow: { // ex2(lg2(x) * y): pow(x > 0, 0) = 1 and pow(0, y > 0) = 0 follow (IR: undefined otherwise)
             const uint32_t l = vnew(), mm = vnew();
             op_sfu(l, kLg2, s0, false);

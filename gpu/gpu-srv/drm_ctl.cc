@@ -696,7 +696,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->hw_set_scanout ? abi::kDrmCapHwScanout : 0u) |
                 (dev->scanout_dma && dev->pipe_raster_present ? abi::kDrmCapPrivateWindow : 0u) |
                 (mailbox_supported(dev) ? abi::kDrmCapMailbox : 0u) |
-                ((dev->hw_flip_fenced || dev->hw_queue_scanout) ? abi::kDrmCapBufferedFlip : 0u) |
+                ((dev->hw_flip_fenced || dev->hw_queue_scanout || dev->color_queue) ? abi::kDrmCapBufferedFlip : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_stencil  ? abi::kDrmCapStencil : 0u) |
                 (dev->hw_depth24  ? abi::kDrmCapDepth24 : 0u) |

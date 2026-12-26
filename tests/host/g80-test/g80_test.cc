@@ -1575,6 +1575,63 @@ static void api_checks() {
     CHECK(g80_compile(none, G80Options{}, p, &err) && p.result_count == 4 && p.insns >= 1, "empty fp");
 }
 
+static void nested_input_checks() {
+    for (bool derivative : {false, true}) {
+        Module m;
+        m.stage = Stage::kFragment;
+        const uint32_t in = m.input(Sem::kGeneric, 0), out = m.output(Sem::kColor, 0);
+        m.emit(Op::kIf, {}, rep(ir::csrc(0, 0), 0));
+        m.emit(derivative ? Op::kDdx : Op::kMov, ir::odst(out), ir::isrc(in));
+        m.emit(Op::kEndIf);
+        cg::Lir L;
+        G80Program p;
+        const char* err = cg::select(m, G80Options{}, L, p);
+        bool branched = false;
+        unsigned before = 0, after = 0;
+        for (const cg::LInst& i : L.code) {
+            if (i.kind == cg::Kind::kBra) branched = true;
+            if ((g80::lo(i.bits) >> 28) == 8 && (g80::hi(i.bits) & 0x20000))
+                ++(branched ? after : before);
+        }
+        CHECK(!err && branched && before == (derivative ? 4u : 0u) && after == (derivative ? 0u : 4u),
+              "nested input placement derivative=%d before=%u after=%u", derivative, before, after);
+    }
+}
+
+static void early_tex_checks() {
+    using namespace g80;
+    auto check = [](unsigned hazard, const char* name) {
+        cg::Lir L;
+        const uint32_t src = L.vreg(), dst = L.vreg(), coord = L.vreg(), tuple = L.vreg(4);
+        auto& mul = L.put(fmul(0, 0, R(0), false));
+        mul.defs = 1;
+        mul.slot[0].v = hazard == 3 ? tuple : dst;
+        mul.slot[1].v = hazard == 2 ? tuple : src;
+        mul.slot[2].v = src;
+        if (hazard == 4) mul.bits = cwrite(mul.bits, 0);
+        if (hazard == 5) L.place(L.label());
+        auto& mov = L.put(g80::mov(0, 0));
+        mov.defs = 1;
+        mov.partial = true;
+        mov.slot[0].v = tuple;
+        mov.slot[1].v = hazard == 1 ? dst : coord;
+        auto& fetch = L.put(tex(0, kTexAuto, 0, 2, 15, false));
+        fetch.defs = 1;
+        fetch.partial = true;
+        fetch.slot[0].v = tuple;
+        cg::early_tex(L);
+        CHECK(L.code[hazard ? 0 : 2].slot[1].v == (hazard == 2 ? tuple : src) &&
+              L.code[hazard ? L.code.size() - 1 : 1].bits == tex(0, kTexAuto, 0, 2, 15, false),
+              "early_tex %s", name);
+    };
+    check(0, "independent");
+    check(1, "coordinate reads product");
+    check(2, "product reads old tuple");
+    check(3, "overlapping writes");
+    check(4, "condition write");
+    check(5, "block boundary");
+}
+
 // RA invariants on LIR: tuple alignment and no overlapping registers for simultaneously live values
 static void ra_checks(const Module& m, const char* name, uint32_t max_gprs) {
     G80Options o;
@@ -3238,6 +3295,8 @@ static int ir_files(int n, char** paths) {
 int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "--ir")) return ir_files(argc - 2, argv + 2);
     golden_checks();
+    early_tex_checks();
+    nested_input_checks();
     api_checks();
     RunOpts o;
     std::vector<uint8_t> cb[16];
@@ -3287,6 +3346,17 @@ int main(int argc, char** argv) {
         RunOpts io = o;
         io.exact = true;
         diff_run(n, int_ops(k), gen_int, 64, io);
+    }
+    {
+        RunOpts io = o;
+        io.exact = true;
+        Module mul;
+        mul.stage = Stage::kVertex;
+        const auto a = ir::isrc(mul.input(Sem::kGeneric, 0));
+        const auto k = immu(mul, 1, 2, 1u << 24, 1u << 31);
+        mul.emit(Op::kIMul, ir::odst(mul.output(Sem::kGeneric, 0)), a, k);
+        mul.emit(Op::kIMul, ir::odst(mul.output(Sem::kGeneric, 1)), k, a);
+        diff_run("imul_pow2", mul, gen_int, 64, io);
     }
     {
         RunOpts io = o;

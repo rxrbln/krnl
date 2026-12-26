@@ -307,11 +307,15 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + __builtin_popcount(om & ((1u << (c % 4)) - 1)) : undef);
         ++clip_nr;
     }
-    // Two-sided: the back colours precede the front block at BFC0 (nv50_fp_linkage_validate)
+    // Flat colours follow the smooth inputs. Keep the back colours before the FP inputs
+    // and point FFC0 at the actual front colour block within them.
     const uint32_t bfc = m;
     for (size_t i = 0; two_side && i < fp.p.inputs.size(); ++i) {
         const G80Io& in = fp.p.inputs[i];
-        if (in.ir_index >= fp.io.size() || fp.io[in.ir_index].sem != S::Sem::kColor) break;
+        if (in.ir_index >= fp.io.size() || fp.io[in.ir_index].sem != S::Sem::kColor) {
+            if (m != bfc) break;
+            continue;
+        }
         const uint8_t idx = fp.io[in.ir_index].index;
         int o = vp_output(vp, S::Sem::kBackColor, idx);
         if (o < 0) o = vp_output(vp, S::Sem::kColor, idx);
@@ -319,14 +323,15 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
                      o >= 0 ? vp.p.outputs[o].slot : 0);
     }
     const uint32_t start = m;
-    uint32_t colr_nr = 0;
-    bool colors_first = true;
+    uint32_t ffc = start, colr_nr = 0;
     for (size_t i = 0; i < fp.p.inputs.size(); ++i) {
         const G80Io& in = fp.p.inputs[i];
         if (in.ir_index >= fp.io.size()) continue;
         const S::Io& io = fp.io[in.ir_index];
-        if (io.sem == S::Sem::kColor && colors_first) colr_nr += __builtin_popcount(in.mask);
-        else colors_first = false;
+        if (io.sem == S::Sem::kColor && (!colr_nr || m == ffc + colr_nr)) {
+            if (!colr_nr) ffc = m;
+            colr_nr += __builtin_popcount(in.mask);
+        }
         // Point sprites replace PointCoord s and t by the rasterizer's coordinates (nv50_sprite_coords_validate)
         if (io.sem == S::Sem::kPointCoord && (rs_flags & abi::kPipeRsPointSprite)) {
             uint32_t k = m;
@@ -403,7 +408,7 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     }
     words(map, m);
     // FFC0 == BFC0 keeps two-sided colour selection off
-    pb.mthd(k3d, mGpViewportIdEnable, vport >= 0 ? 1u : 0u, start | bfc << 8 | colr_nr << 16, clip_nr << 8 | 4, layerid, psiz);
+    pb.mthd(k3d, mGpViewportIdEnable, vport >= 0 ? 1u : 0u, ffc | (two_side ? bfc : ffc) << 8 | colr_nr << 16, clip_nr << 8 | 4, layerid, psiz);
     pb.mthd(k3d, mSemanticViewport, viewportid);
     pb.mthd(k3d, mLayer, layer >= 0 ? 1u << 16 : 0u);
     pb.mthd(k3d, mFpInterpolant, fp.p.interp_ctrl | start << 8);

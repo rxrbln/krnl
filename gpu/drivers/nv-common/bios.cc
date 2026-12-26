@@ -57,11 +57,11 @@ uint32_t find_str(const Bios& b, const uint8_t* s, uint32_t n) {
 }
 
 // Copies the image chain word by word; `rd(off)` returns the 32-bit little-endian ROM word at `off`.
-template <class Rd> bool shadow_from(Bios& b, Rd&& rd) {
+template <class Rd> bool shadow_from(Bios& b, Rd&& rd, uint64_t available = kRomWindow) {
     b.data.clear();
     auto fetch = [&](uint32_t upto) {
         upto = (upto + 3) & ~3u;
-        if (upto > kRomWindow) return false;
+        if (upto > kRomWindow || upto > available) return false;
         while (b.data.size() < upto) {
             const uint32_t v = rd(static_cast<uint32_t>(b.data.size()));
             const uint8_t w[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v >> 16),
@@ -136,8 +136,12 @@ bool bios_shadow(Gpu& g, Bios& b) {
     if (!(g.ops->rom_disp_check && (m.rd(0x022500) & 1)) && (ptr & 8) && (ptr & 3) == 1) {
         uint64_t addr = static_cast<uint64_t>(ptr & 0xffffff00u) << 8;
         if (!addr) addr = (static_cast<uint64_t>(m.rd(0x001700)) << 16) + 0xf0000;
-        if (addr + kRomWindow <= g.vram_size)
-            ok = shadow_from(b, [&](uint32_t off) { return g.pramin.rd32(addr + off); }) && bios_parse(b);
+        // A 64 KiB ROM can occupy the last 64 KiB of VRAM. Bound each fetch,
+        // not the whole 1 MiB aperture, by the bytes remaining at the pointer.
+        if (addr < g.vram_size) {
+            ok = shadow_from(b, [&](uint32_t off) { return g.pramin.rd32(addr + off); }, g.vram_size - addr)
+                 && bios_parse(b);
+        }
     }
     // PROM through BAR0 with the PCI ROM shadow disabled (nouveau shadowrom.c, pci/nv04.c, nv40.c); IFR images are
     // not handled; NV4x IGPs have none.

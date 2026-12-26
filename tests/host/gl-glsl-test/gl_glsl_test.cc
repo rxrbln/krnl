@@ -339,7 +339,7 @@ void flush_cs(bool, uint32_t* dropped) { // the commands run at once: none is dr
 
 void cs_reserve(size_t bytes) {
     if (ctx().imm_pending) glsl_imm_flush();
-    if (ctx().cs_pos + bytes > kGlCsBytes) flush_cs();
+    if (ctx().cs_pos + bytes > cs_capacity(ctx())) flush_cs();
 }
 
 void cs_push(uint32_t v) {
@@ -10477,6 +10477,36 @@ void test_compressed_cmds() {
     CHECK(krnl_gl_get_proc_address("glGetCompressedTexImageARB") == reinterpret_cast<void*>(&glGetCompressedTexImage));
 }
 
+// The inline array and small SHM windows retain the original command limit.
+void test_stream_window() {
+    GlContext& g = ctx();
+    const auto caps = g.caps;
+    const bool pending = g.cs_pending, core = g.core;
+    const auto size = g.shm_bytes;
+    char* const buf = g.shm_buf;
+    g.cs_pending = true;
+    g.core = false;
+    g.caps &= ~abi::kDrmCapShmBuffer;
+    g.shm_bytes = kStreamWindow - 1;
+    CHECK(cs_capacity(g) == kGlCsBytes);
+    g.shm_bytes = kStreamWindow;
+    CHECK(cs_capacity(g) == (has_glsl(g) ? kStreamWindow - 128u : kGlCsBytes));
+    g.core = true;
+    CHECK(cs_capacity(g) == kGlCsBytes);
+    g.core = false;
+    g.shm_buf = nullptr;
+    CHECK(cs_capacity(g) == kGlCsBytes);
+    g.shm_buf = buf;
+    g.caps |= abi::kDrmCapShmBuffer;
+    CHECK(cs_capacity(g) == kGlCsBytes);
+    g.caps = caps;
+    g.cs_pending = false;
+    CHECK(cs_capacity(g) == kGlCsBytes);
+    g.shm_bytes = size;
+    g.cs_pending = pending;
+    g.core = core;
+}
+
 // Begin/End draws with equal pipe state merge into one draw; a state change, a texture update or a read in
 // between keeps them apart and each draw renders with its own state and data
 void test_imm_batch() {
@@ -11703,6 +11733,7 @@ int main(int argc, char** argv) {
     test_point_sprite();
     test_point_attn();
     test_compressed_cmds();
+    test_stream_window();
     test_imm_batch();
     test_idx_range();
     test_gl4();

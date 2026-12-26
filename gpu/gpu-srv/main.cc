@@ -366,7 +366,7 @@ uint64_t g_overlap, g_two_frames;
 uint64_t g_dropped = 0;
 
 bool mailbox_supported(const fb::FbDev* dev) {
-    return dev->hw_queue_scanout && (dev->scanout_count >= 4 || dev->hw_scanout_frame || dev->scanout_mailbox);
+    return (dev->hw_queue_scanout || (dev->color_queue && dev->hw_set_scanout)) && (dev->scanout_count >= 4 || dev->hw_scanout_frame || dev->scanout_mailbox);
 }
 
 bool flip_pending(fb::FbDev* dev) {
@@ -793,7 +793,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     gpusrv::pipe_sw_stats(out);
                     app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
                     if (dev->pipe_raster_present) app_s(" raster_copies="), app_u(g_raster_copies);
-                    if (dev->hw_flip_fenced || dev->hw_queue_scanout) {
+                    if (dev->hw_flip_fenced || dev->hw_queue_scanout || dev->color_queue) {
                         app_s(" buffered="), app_u(g_buffered), app_s(" flip_waits="), app_u(g_flip_waits);
                         if (mailbox_supported(dev)) app_s(" dropped="), app_u(g_dropped);
                         if (dev->hw_scanout_frame)

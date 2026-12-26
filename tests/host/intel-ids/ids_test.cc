@@ -134,6 +134,7 @@ int main() {
     static constexpr uint16_t kI740Ids[] = {abi::kPciDevI740Agp, abi::kPciDevI740Pci};
     for (uint16_t id : kI740Ids) check(fb::wc_mask(0x8086, id, fb::probe_intel_i740_pci) == 1u, "i740 BAR1 uncached", id);
     check(fb::wc_mask(abi::kPciVendReal3d, abi::kPciDevI740Pci, fb::probe_intel_i740_pci) == 1u, "i740 PCI BAR1 uncached");
+    check(fb::wc_mask(abi::kPciVendNvidia, 0x0a6c, fb::nvidia_dispatch()) == 1u << 1, "GT218 BAR0 uncached, BAR1 write-combining");
     printf("%u listed table IDs, %u IDs claimed by a driver\n", listed, claimed);
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;

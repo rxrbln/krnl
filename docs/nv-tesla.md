@@ -77,7 +77,23 @@ Takeover of a VBIOS mode: the VESA BIOS scales its framebuffer to the monitor's 
 the fallback timing is the EDID or DMT mode for that size (`modes::mode_pick`); the EDID preferred mode
 is set first in either case.
 
-Cold start (no boot framebuffer): the first TMDS/CRT DCB output with a valid OR, a head and a monitor EDID
+A firmware-trained DisplayPort panel can stay on even without a boot framebuffer. The driver
+matches the armed SOR protocol and link to a DCB output, checks for a single allowed head and
+reconstructs its timing from the EVO registers. It changes the scanout surface at that resolution
+and checks the armed offset after the update. The firmware retains responsibility for link training
+and panel power. Other resolutions and inactive DP connectors are unsupported.
+
+On the HP EliteBook 8440p (GT218, 10de:0a6c) the PRAMIN image starts at 0x1ffe0000
+in 512 MiB of VRAM. The armed SOR control is 0x23801 while the assembly register is zero.
+The first update must submit the route along with the head timing and surface. The internal
+panel runs at 1600×900 with a 6400-byte pitch. Keep BAR0 uncached and enable write
+combining only on BAR1. Combining MMIO writes can lose PFIFO runlist updates and
+PGRAPH context program words. With ordered register access, GLGears verification
+and the TyrQuake GL1 demo1 timedemo both completed using hardware rendering.
+If the channel is lost, the terminal can still upload glyphs to a linear 2D surface
+in system memory.
+
+Cold start without a usable firmware DP route: the first TMDS/CRT DCB output with a valid OR, a head and a monitor EDID
 is lit; the EDID preferred mode is tried first, then every other EDID mode. No EDID → no cold display
 (the probe fails rather than guessing a mode).
 

@@ -3064,9 +3064,18 @@ int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budge
 
 uint32_t upload_head(GpuCmdOp op) { return op == GpuCmdOp::kBufWrite ? 4 : op == GpuCmdOp::kTexWrite ? 8 : 0; }
 
-int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint32_t words) {
+int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, const uint8_t* payload) {
     auto arg = [&](uint32_t i) { return i < words ? abi::rd_le32(cmd + i * 4) : 0u; };
     switch (abi::gpu_cmd_op(abi::rd_le32(cmd))) {
+    case GpuCmdOp::kTexWrite: {
+        // Text still needs its glyph atlas when the channel was lost during probe.
+        // Only linear system-memory 2D surfaces can be written without the GPU.
+        BoView v;
+        if (words < 8 || !bo_view(dev, arg(1), file, v) || !(v.flags & abi::kGemFlag2d) ||
+            v.fmt == abi::Fmt2d::kNative || !v.cpu || v.in_vram || v.tiled() || v.high || v.keyed)
+            return abi::kErrReset;
+        return surface_write(dev, v, cmd, words, payload ? payload : cmd + 32);
+    }
     case GpuCmdOp::kPipeShaderDestroy: return words >= 2 ? shader_destroy(dev, pc, arg(1)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryDestroy: return words >= 2 ? query_destroy(dev, pc, arg(1)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryBegin: {

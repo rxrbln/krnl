@@ -139,6 +139,7 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
         if (!e) e = cg::same_consts(L);
         if (!e) e = cg::coalesce(L, pass == 0);
         if (!e) e = cg::same_moves(L);
+        if (!e && !pass && m.stage == gpu::shader::Stage::kFragment) cg::early_tex(L);
         if (!e && m.stage == gpu::shader::Stage::kVertex) e = cg::fuse_outputs(L);
         if (!e) {
             e = cg::allocate(L, o.max_gprs, phys, p.alloc_temp, p.spills);

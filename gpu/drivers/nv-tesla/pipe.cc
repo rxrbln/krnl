@@ -172,8 +172,8 @@ bool so_keep(PipeCtx& c, const P::StreamOut& so) {
     return true;
 }
 
-// Pre-NVA0 stream output (Mesa nv50_stream_output_validate): every draw writes from the start of its ranges, and
-// PRIMITIVE_LIMIT stops it at the first primitive that does not fit in all of them.
+// Pre-NVA0 stream output (Mesa nv50_stream_output_validate): move the buffer starts past the vertices
+// already captured. PRIMITIVE_LIMIT stops the draw at the first primitive that does not fit in all of them.
 void emit_so(Device& d, Pb& pb, PipeCtx& c, const P::State& st, const P::Draw& dr) {
     if (!st.so.nbuf) return so_off(pb, c);
     pb.mthd(k3d, mStrmoutEnable, 0);
@@ -185,9 +185,11 @@ void emit_so(Device& d, Pb& pb, PipeCtx& c, const P::State& st, const P::Draw& d
     uint32_t prims = ~0u;
     for (uint32_t b = 0; b < st.so.nbuf; ++b) {
         const P::StreamBuffer& sb = st.so.buf[b];
-        const uint64_t va = va_of(d, sb.mem.vram);
-        const uint32_t stride = st.so.nbuf == 1 ? sb.stride : l.num[b] * 4;
-        const uint32_t size = sb.mem.size < 0xffffffffu ? static_cast<uint32_t>(sb.mem.size) : 0xffffffffu;
+        const uint32_t stride = sb.stride;
+        const uint64_t skip = st.so.append ? uint64_t{st.so.vertices[0]} * stride : 0;
+        const uint64_t va = va_of(d, sb.mem.vram + (skip < sb.mem.size ? skip : 0));
+        const uint64_t left = skip < sb.mem.size ? sb.mem.size - skip : 0;
+        const uint32_t size = left < 0xffffffffu ? static_cast<uint32_t>(left) : 0xffffffffu;
         const uint32_t fit = stride ? size / (stride * vpp) : 0; // stride < 0x800
         if (fit < prims) prims = fit;
         pb.mthd(k3d, mStrmoutAddress + b * 0x10, hi(va), lo(va), l.num[b]);
@@ -632,6 +634,16 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
     c.fb_w = t.w, c.fb_h = t.h;
     texel_targets(d, st);
     c.valid = c.busy3d = true;
+    if (st.so.nbuf) {
+        // A geometry shader may emit fewer vertices than its maximum, and the buffers can fill up.
+        // Advance this client's cursor by what STRMOUT actually wrote, including all instances.
+        if (!fence_wait(d, fence_emit(d))) return false;
+        const uint64_t written = nv::q_report_count(d, pq[1][1]) - nv::q_report_count(d, pq[1][0]);
+        const uint32_t start = st.so.append ? st.so.vertices[0] : 0;
+        const uint32_t vpp = so_verts(st, dr.prim);
+        if (!vpp || written > (~0u - start) / vpp) return no(d, "stream output position");
+        st.so.vertices[0] = start + static_cast<uint32_t>(written) * vpp;
+    }
     return true;
 }
 
@@ -859,9 +871,15 @@ bool time_get(Device& d, const QSlot& s) {
 
 // Report e (0 before, 1 after the draw) of each open primitive interval; the pair joins it with the draw's fence
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e) {
-    return nv::q_prims_report(
-        d, c, st, kQueryGetCounter, 2, pq, e, query_get, next_seq,
-        [](Device& dd, const char* msg) { return no(dd, msg); }, fence_done);
+    if (!nv::q_prims_report(d, c, st, kQueryGetCounter, 2, pq, e, query_get, next_seq,
+                            [](Device& dd, const char* msg) { return no(dd, msg); }, fence_done)) return false;
+    // Reuse the client's written-primitive query when active, otherwise reserve a pair of driver reports.
+    static_assert(kCounterType[1] == abi::PipeQueryType::kPrimsWritten);
+    if (!st.so.nbuf || pq[1][e].vram) return true;
+    QSlot& slot = c.so_count[e];
+    if (!slot.vram && !nv::q_slot_alloc(d, c, slot, fence_done)) return no(d, "stream output report slot");
+    pq[1][e] = slot;
+    return query_get(d, slot, kQueryGetCounter[1]);
 }
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
@@ -1108,6 +1126,11 @@ void pipe_hook(Device& d) {
     b.pipe_tex_views = true;
     b.color_layout = color_layout, b.color_show = color_show;
     b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
+    if (d.chipset == 0xa8) {
+        b.color_queue = color_queue;
+        b.hw_scanout_pending = [](FbDev* self) { return nv::disp_pending(dev(self)); };
+        b.scanout_mailbox = true;
+    }
     b.tile_scanout = true; // flips to block-linear buffers, verified on the G86
 }
 

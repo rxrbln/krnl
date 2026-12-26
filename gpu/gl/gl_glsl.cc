@@ -1508,6 +1508,11 @@ static bool allocate_stream(GlslState* st, uint32_t sz, bool shared_only) {
         shm_buf_unmap(st->stream_shm_id);
     }
     gem_close(st->stream_h);
+    // GEM creation has drained the command stream. Grow only for inline
+    // uploads on buffered displays. On failure the old window stays valid.
+    const GlContext& g = ctx();
+    if (!cpu && (g.spare_bo || g.deferred_mailbox) && inline_arrays(g))
+        (void)shm_reserve(kStreamWindow);
     st->stream_h = h, st->stream_bytes = sz, st->stream_pos = 0, st->stream_slice = 0;
     for (bool& f : st->stream_fenced) f = false;
     st->stream_shm_id = shm_id, st->stream_cpu = cpu;

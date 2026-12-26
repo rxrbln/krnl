@@ -938,14 +938,20 @@ void parts() {
 
 // DE2 accepts the address immediately and acknowledges it at the next
 // frame boundary. No GPU timeline is available for this kind of fence.
-void display_fence() {
+void display_fence(bool tiled) {
     Client c(47);
-    const uint32_t first = c.make(kW, kH, abi::kGemFlagVram);
-    const uint32_t second = c.make(kW, kH, abi::kGemFlagVram);
-    const uint32_t third = c.make(kW, kH, abi::kGemFlagVram);
+    const uint32_t use = tiled ? abi::kTexUseTarget | abi::kTexUseScanout : 0;
+    g_card.scanout_mailbox = true;
+    const uint32_t first = c.make(kW, kH, abi::kGemFlagVram, use);
+    const uint32_t second = c.make(kW, kH, abi::kGemFlagVram, use);
+    const uint32_t third = c.make(kW, kH, abi::kGemFlagVram, use);
     paint(first, 1), paint(second, 2), paint(third, 3);
     static uint32_t queued = 0;
-    g_card.hw_queue_scanout = [](fb::FbDev*, uint32_t off) {
+    if (tiled) g_card.color_queue = [](fb::FbDev*, const fb::ColorSurf& s) {
+        queued = s.vram_off;
+        return s.shows;
+    };
+    else g_card.hw_queue_scanout = [](fb::FbDev*, uint32_t off) {
         queued = off;
         return true;
     };
@@ -957,12 +963,17 @@ void display_fence() {
     check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, abi::kPageFlipFlagVsync}) >= 0 &&
           g_buffered == before + 1 && screen_is(2), "vsync bypasses queue");
     constexpr uint32_t kMailbox = abi::kPageFlipFlagBuffered | abi::kPageFlipFlagMailbox;
+    const auto dropped = g_dropped;
     check(c.submit(GpuCmdOp::kPresent, {first, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox arm first");
     check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox queue second");
     check(c.submit(GpuCmdOp::kPresent, {third, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox replace second");
+    check(queued == bo(first).vram_off && g_dropped == dropped + 1, "only the waiting frame is replaced");
     c.status(); // drain armed first + latest mailbox third
     check(queued == bo(third).vram_off && screen_is(3), "mailbox retired latest frame");
+    check(g_scanout_pitch == (tiled ? bo(third).color.pitch : 0), "mailbox keeps the displayed pitch");
     c.leave();
+    g_card.color_queue = nullptr;
+    g_card.scanout_mailbox = false;
     g_card.hw_queue_scanout = nullptr;
     g_card.hw_scanout_pending = nullptr;
 }
@@ -1050,8 +1061,8 @@ int main(int argc, char** argv) {
     std::thread(server_main, 0).detach();
     display();
     geometry_versions();
-    display_fence();
-    g_tile_scanout = true, parts(), fixed_layout();
+    display_fence(false);
+    g_tile_scanout = true, display_fence(true), parts(), fixed_layout();
     paths(), stencil_image(), tex_view_caps(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled

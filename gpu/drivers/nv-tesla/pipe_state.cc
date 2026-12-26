@@ -50,7 +50,7 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
     return true;
 }
 
-Prog* prog_create(Device& d, const S::Module& in, uint32_t targets, const nv::ImgFmt* img, uint32_t clamp) {
+Prog* prog_create(Device& d, const S::Module& in, uint32_t targets, const nv::ImgFmt* img, uint32_t clamp, bool flat) {
     const bool cs = in.stage == S::Stage::kCompute;
     if (cs && !d.accel->cp_ok) return no(d, "compute init"), nullptr;
     Prog* pr = gpu::make<Prog>();
@@ -68,6 +68,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets, const nv::Im
     o.max_local_bytes = kG80LocalMax;
     o.color0_broadcast = pr->color0_all = m.stage == S::Stage::kFragment && m.color0_all;
     o.targets = targets;
+    o.flatshade = flat;
     o.clamp_unorm = static_cast<uint8_t>(clamp), o.clamp_snorm = static_cast<uint8_t>(clamp >> 8);
     if (cs) {
         // Striped $r: a register of a warp takes half a 64-word group (envytools mp.xml LOC0), two warps share
@@ -83,6 +84,9 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets, const nv::Im
     o.image_fmt = img;
     ok = ok && g80_compile(m, o, pr->p, &err);
     pr->stage = m.stage;
+    if (ok && m.stage == S::Stage::kFragment)
+        for (const G80Io& v : pr->p.inputs)
+            if (!v.flat && m.inputs[v.ir_index].sem == S::Sem::kColor) pr->smooth_color = true;
     for (const S::Io& io : m.stage == S::Stage::kFragment ? m.inputs : m.outputs)
         if (ok && !pr->io.push(io)) ok = false, err = "out of memory";
     for (const S::Io& io : m.inputs)
@@ -112,12 +116,11 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets, const nv::Im
 // Interpolant slots the linkage needs: HPOS, clip distances, back colours, FP input components and the point size.
 bool linkage_fits(const Prog& vp, const Prog& fp, bool two_side) {
     uint32_t n = 4 + (vp.p.clip_mask || vp.p.cull_mask ? 8 : 0) + (vp.p.point_size ? 1 : 0);
-    bool colors = two_side;
     for (size_t i = 0; i < fp.p.inputs.size(); ++i) {
         const G80Io& in = fp.p.inputs[i];
         const uint32_t k = __builtin_popcount(in.mask);
-        colors = colors && in.ir_index < fp.io.size() && fp.io[in.ir_index].sem == S::Sem::kColor;
-        n += colors ? 2 * k : k;
+        const bool color = two_side && in.ir_index < fp.io.size() && fp.io[in.ir_index].sem == S::Sem::kColor;
+        n += color ? 2 * k : k;
     }
     return n <= kLinkSlots;
 }
@@ -253,7 +256,15 @@ const P::TexBinding& unit_binding(const P::State& st, const Prog& p, uint32_t s,
         tmp.tex = P::seam_texture(src.tex, sh), tmp.samp = P::seam_sampler(src.samp);
         return tmp;
     }
-    if (!(p.gather_mask >> u & 1)) return st.tex[kPipeStage[s]][p.unit_src[u]];
+    if (!(p.gather_mask >> u & 1)) {
+        const uint32_t src = p.unit_src[u];
+        const P::TexBinding& tb = st.tex[kPipeStage[s]][src];
+        if (src >= p.borders.size() || !p.borders[src].wrap) return tb;
+        tmp = tb;
+        for (auto& w : tmp.samp.wrap)
+            if (w == abi::PipeWrap::kClampToBorder) w = abi::PipeWrap::kClampToEdge;
+        return tmp;
+    }
     const P::TexBinding& src = st.tex[kPipeStage[s]][p.gather_src[u]];
     tmp.tex = src.tex, tmp.samp = P::gather_sampler(src.samp);
     return tmp;
@@ -270,25 +281,67 @@ bool resident(Device& d, const Prog* p) {
     return true;
 }
 
-// The draw's fragment program with the colour results of the targets in clamp clamped and with antialiased line
-// coverage for aa (variant_key), built on first use
-Prog* fp_variant(Device& d, const P::State& st, uint32_t clamp, bool aa) {
+// GT218 returns zero for integer border samples. Select the swizzled integer bits in the shader instead.
+uint32_t border_units(const Prog& fp, const P::State& st) {
+    uint32_t units = 0;
+    for (uint32_t m = fp.p.tex_mask; m; m &= m - 1) {
+        const uint32_t u = src_unit(fp, __builtin_ctz(m));
+        const P::TexBinding& tb = st.tex[P::kStageFs][u];
+        if (!tb.tex.stencil && !P::fmt_is_integer(tb.tex.fmt)) continue;
+        for (auto w : tb.samp.wrap)
+            if (w == abi::PipeWrap::kClampToBorder) units |= 1u << u;
+    }
+    return units;
+}
+
+// Cache fragment programs by output clamps, target count, line coverage, colour interpolation and borders.
+Prog* fp_variant(Device& d, const P::State& st, uint32_t clamp, bool aa, bool flat, uint32_t units) {
     Prog* fp = st.fs ? prog(st.fs) : nullptr;
     if (!fp || !st.fs_ir) return nullptr;
     const uint32_t targets = fp->color0_all && st.ncolor > 1 ? st.ncolor : 1;
-    const uint32_t key = clamp | targets << 16 | (aa ? kVariantLineAa : 0u);
-    for (Prog* v : fp->variants)
-        if (v->variant_key == key) return v;
-    S::Module lm;
+    const uint32_t key = clamp | targets << 16 | (aa ? kVariantLineAa : 0u) | (flat ? kVariantFlat : 0u);
+    const uint32_t count = units ? 32u - __builtin_clz(units) : 0u;
+    S::TexBorder borders[P::kMaxUnits];
+    for (uint32_t m = units; m; m &= m - 1) {
+        const uint32_t u = __builtin_ctz(m);
+        const P::TexBinding& tb = st.tex[P::kStageFs][u];
+        S::TexBorder& border = borders[u];
+        for (uint32_t k = 0; k < 3; ++k)
+            if (tb.samp.wrap[k] == abi::PipeWrap::kClampToBorder) border.wrap |= static_cast<uint8_t>(1u << k);
+        const uint32_t n = tb.tex.stencil ? 1 : P::fmt_info(tb.tex.fmt).comps;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t s = tb.tex.swizzle[c];
+            border.color[c] = s < n ? fu(tb.samp.border[s]) : s == abi::kPipeSwzA || s == abi::kPipeSwz1;
+        }
+    }
+    Prog** replace = nullptr;
+    for (Prog*& v : fp->variants) {
+        if (v->variant_key != key || v->borders.empty() != !count) continue;
+        uint32_t u = 0;
+        while (u < count && u < v->borders.size() && v->borders[u] == borders[u]) ++u;
+        if (u == count && u == v->borders.size()) return v;
+        replace = &v; // changing the border colour must not grow the cache without bound
+    }
+    S::Module lm, bm;
     uint16_t b = 0;
     if (aa && !line_aa_fs(*st.fs_ir, lm, &b)) return no(d, "line coverage program"), nullptr;
-    Prog* v = prog_create(d, aa ? lm : *st.fs_ir, targets, nullptr, clamp);
+    const S::Module& from = aa ? lm : *st.fs_ir;
+    if (count && !S::int_tex_borders(from, borders, count, bm)) return no(d, "integer border program"), nullptr;
+    Prog* v = prog_create(d, count ? bm : from, targets, nullptr, clamp, flat);
     if (!v) return nullptr;
     v->variant_key = key, v->color0_all = false, v->line_cb = aa ? b + 1u : 0u;
-    if (!fp->variants.push(v)) {
+    if (!v->borders.resize(count) || (!replace && !fp->variants.push(v))) {
         code_free(d, *v);
         gpu::destroy(v);
         return nullptr;
+    }
+    for (uint32_t u = 0; u < count; ++u) v->borders[u] = borders[u];
+    if (replace) {
+        PipeCtx& c = ctx(d);
+        if (c.last_fp == *replace) c.last_fp = nullptr;
+        code_free(d, **replace);
+        gpu::destroy(*replace);
+        *replace = v;
     }
     return v;
 }
@@ -297,7 +350,11 @@ const Prog* fp_for(Device& d, const P::State& st) {
     if (!st.fs) return null_fs(d);
     Prog* fp = prog(st.fs);
     const PipeCtx& c = ctx(d);
-    if (c.fp_clamp || c.fp_aa) return fp_variant(d, st, c.fp_clamp, c.fp_aa);
+    // SHADE_MODEL selects the provoking vertex, but a perspective INTERP still multiplies its colour by W.
+    // Compile flat colour loads while leaving texture coordinates perspective-correct.
+    const bool flat = fp->smooth_color && (st.rs.flags & abi::kPipeRsFlatShade);
+    const uint32_t units = d.chipset == 0xa8 ? border_units(*fp, st) : 0;
+    if (c.fp_clamp || c.fp_aa || flat || units) return fp_variant(d, st, c.fp_clamp, c.fp_aa, flat, units);
     if (!fp->color0_all || st.ncolor < 2 || st.ncolor > P::kMaxTargets) return fp;
     Prog*& v = fp->bcast[st.ncolor - 1];
     if (!v && st.fs_ir) v = prog_create(d, *st.fs_ir, st.ncolor);

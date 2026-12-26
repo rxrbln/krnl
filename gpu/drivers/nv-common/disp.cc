@@ -248,6 +248,11 @@ void war_3(Gpu& d, uint32_t sor) {
 void supervisor(Gpu& d, uint32_t pending) {
     Disp& s = D(d);
     const Mmio& m = d.mmio;
+    // The DP link is already trained. Never run the TMDS clock or link scripts for it.
+    if (s.dp_control) {
+        m.wr(0x610030, 0x80000000);
+        return;
+    }
     const uint32_t super = m.rd(0x610030);
     if (pending & 0x10) {
         for (uint32_t h = 0; h < kDispHeads; ++h) s.head_khz[h] = m.rd(head_mirror(h, 0x610ad0, false)) & 0x3fffff;
@@ -372,13 +377,14 @@ bool sync_wait(Gpu& d, uint32_t word) {
 }
 
 // UPDATE, optionally bracketed by the completion notifier (core507d_update / ntfy_wait_done).
-bool update(Gpu& d, bool wait) {
-    if (wait) {
+bool update(Gpu& d, bool wait, bool queue = false) {
+    const bool notify = wait || queue;
+    if (notify) {
         d.vwr32(D(d).sync.vram, 0);
         mthd(d, kNotifierCtl, kNotifyEnable);
     }
     mthd(d, kUpdate, 0);
-    if (wait) mthd(d, kNotifierCtl, 0);
+    if (notify) mthd(d, kNotifierCtl, 0);
     return kick(d) && (!wait || sync_wait(d, 0));
 }
 
@@ -444,6 +450,9 @@ bool disp_hw_init(Gpu& d) {
     m.wr(0x61002c, 0x00000370);
     m.wr(0x610028, 0x00000000);
 
+    // A firmware-trained DP link must keep its existing power state.
+    if (s.dp_control) return true;
+
     // nvkm_disp_init(): every OR's normal (attached) power state fully on.
     for (uint32_t i = 0; i < kDispDacs; ++i) {
         if (!(s.dac_mask & (1u << i))) continue;
@@ -494,6 +503,7 @@ int find_lit_output(Gpu& d) {
         else if (arm.proto_evo == 0) p = 0;
         else if (arm.proto_evo == 1 || arm.proto_evo == 2 || arm.proto_evo == 5) p = 1;
         else if (arm.proto_evo == 8 || arm.proto_evo == 9) p = 8;
+        if (o.type == kDcbDp && (!arm.link || (o.link && !(o.link & arm.link)))) continue;
         if (!arm.head || p != proto) continue;
         arm.outp = static_cast<int8_t>(i);
         if (best < 0) best = static_cast<int>(i);
@@ -579,6 +589,29 @@ bool boot_timing(Gpu& d, ModeTiming& t) {
     return t.clock != 0;
 }
 
+// Keep the firmware's DP transport (lanes, clock, transfer units and panel
+// power). Only adopt a live, unambiguous route and its exact armed raster.
+bool keep_dp(Gpu& d) {
+    Disp& s = D(d);
+    const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
+    bool sor = false;
+    uint32_t id = 0;
+    uint8_t proto = 0;
+    if (o.type != kDcbDp || !outp_ior(s, o, sor, id, proto)) return false;
+    const IorState& arm = s.sor_arm[id];
+    if (!arm.head || (arm.head & (arm.head - 1)) || !(o.heads & arm.head)) return false;
+    s.head = static_cast<uint32_t>(__builtin_ctz(arm.head));
+    ModeTiming t{};
+    EvoRaster r;
+    if (!boot_timing(d, t) || !evo_raster(t, r) || !t.hdisplay || !t.vdisplay) return false;
+    d.log("display: firmware DP width ", t.hdisplay, " height ", t.vdisplay);
+    s.mode = t;
+    s.surf = d.scanout_vram;
+    s.pitch = 0; // the firmware surface may be scaled or tiled, not a known linear fallback
+    s.dp_control = d.mmio.rd(s.cls->sor_state + id * 8 + 4);
+    return true;
+}
+
 // ---- head programming ----
 
 void push_cursor(Gpu& d, bool on) {
@@ -595,7 +628,6 @@ void push_cursor(Gpu& d, bool on) {
     }
 }
 
-// One core update per modeset, as nouveau does for non-DP outputs: OR control, then the head state.
 bool program(Gpu& d, const ModeTiming& t, uint64_t surf, uint32_t pitch) {
     Disp& s = D(d);
     const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
@@ -607,18 +639,24 @@ bool program(Gpu& d, const ModeTiming& t, uint64_t surf, uint32_t pitch) {
     if (!outp_ior(s, o, sor, id, proto)) return false;
     const uint32_t h = s.head, nh = (t.flags & kModeNHSync) ? 1 : 0, nv = (t.flags & kModeNVSync) ? 1 : 0;
 
-    // Software OR routing for the supervisor scripts (nvkm_outp_acquire / route).
-    IorState& asy = sor ? s.sor_asy[id] : s.dac_asy[id];
-    IorState& arm = sor ? s.sor_arm[id] : s.dac_arm[id];
-    asy.outp = arm.outp = static_cast<int8_t>(s.outp);
-
-    if (sor) {
-        uint32_t p = kProtoTmdsB;
-        if (o.link & 1) p = t.clock >= 165000 && o.duallink && !s.edid.hdmi ? kProtoDualTmds : kProtoTmdsA;
-        mthd(d, sor_ctrl(id), (1u << h) | p << 8 | nh << 12 | nv << 13);
+    // The armed SOR can be live while the assembly register is empty. Submit
+    // the entire firmware route, including DP protocol, sync polarity and depth.
+    if (s.dp_control) {
+        mthd(d, sor_ctrl(id), s.dp_control);
     } else {
-        mthd(d, dac_ctrl(id), 1u << h);
-        mthd(d, dac_pol(id), nh | nv << 1);
+        // Software OR routing for the supervisor scripts (nvkm_outp_acquire / route).
+        IorState& asy = sor ? s.sor_asy[id] : s.dac_asy[id];
+        IorState& arm = sor ? s.sor_arm[id] : s.dac_arm[id];
+        asy.outp = arm.outp = static_cast<int8_t>(s.outp);
+
+        if (sor) {
+            uint32_t p = kProtoTmdsB;
+            if (o.link & 1) p = t.clock >= 165000 && o.duallink && !s.edid.hdmi ? kProtoDualTmds : kProtoTmdsA;
+            mthd(d, sor_ctrl(id), (1u << h) | p << 8 | nh << 12 | nv << 13);
+        } else {
+            mthd(d, dac_ctrl(id), 1u << h);
+            mthd(d, dac_pol(id), nh | nv << 1);
+        }
     }
 
     const uint32_t wh = t.hdisplay | static_cast<uint32_t>(t.vdisplay) << 16;
@@ -644,12 +682,18 @@ bool program(Gpu& d, const ModeTiming& t, uint64_t surf, uint32_t pitch) {
     mthd(d, hm(h, kPointIn), 0);
     mthd(d, hm(h, kBaseUsage), 0);       // base channel unused: the core surface is scanned out
     mthd(d, hm(h, kOvlyUsage), 1u << 8); // BPP_16, not usable
-    mthd(d, hm(h, kDither), 0); // dithering disabled
+    if (!s.dp_control) mthd(d, hm(h, kDither), 0); // preserve DP dithering
     mthd(d, hm(h, kProcamp), 1024u << 8);
     mthd(d, hm(h, kLutLo), 0);
     if (s.cls->m827d) mthd(d, hm(h, kCtxDmaLut), 0);
     push_cursor(d, s.curs_on); // full head state on every modeset, as nv50_head_atomic_check() does
+    const uint32_t errors = s.errors;
     if (!update(d, true)) return false;
+    if (s.dp_control) {
+        const uint64_t armed = uint64_t{d.mmio.rd(head_mirror(s.head, 0x610a84, true))} << 8;
+        d.log("display: DP armed surface ", armed, " channel error ", s.last_error);
+        if (armed != surf || s.errors != errors) return false;
+    }
     s.mode = t;
     s.surf = surf;
     s.pitch = pitch;
@@ -775,10 +819,24 @@ void disp_scanout_status(Gpu& d, gpu::Vec<char>& out, bool (*copy)(Gpu& g, uint6
     (void)out.append(buf, n);
 }
 
-bool disp_flip(Gpu& d, uint64_t surf, uint32_t blocks, bool vsync) {
+bool disp_pending(Gpu& d) {
+    if (!D(d).flip_pending) return false;
+    service(d);
+    return !(d.vrd32(D(d).sync.vram) & 1u);
+}
+
+static bool finish_update(Gpu& d) {
+    if (!D(d).flip_pending) return true;
+    if (!sync_wait(d, 0)) return false;
+    D(d).flip_pending = false;
+    return true;
+}
+
+bool disp_flip(Gpu& d, uint64_t surf, uint32_t blocks, bool vsync, bool queue) {
     Disp& s = D(d);
     service(d);
     if (!s.evo || (surf & 0xff) || (blocks && (!s.cls->m827d || blocks > 0x3ff))) return false;
+    if (queue ? s.flip_pending : !finish_update(d)) return false;
     if (surf == s.surf && blocks == s.blocks && !vsync) return true;
     const uint32_t h = s.head;
     mthd(d, hm(h, kOffset), static_cast<uint32_t>(surf >> 8));
@@ -789,7 +847,12 @@ bool disp_flip(Gpu& d, uint64_t surf, uint32_t blocks, bool vsync) {
         mthd(d, hm(h, kCtxDmaIso), blocks ? kHandleVramBl : kHandleVram);
         push_cursor(d, s.curs_on); // a new ISO context DMA needs the cursor state again (head507d.c)
     }
-    if (!update(d, vsync)) return false;
+    // GT218 still scans the previous surface until EVO latches UPDATE. With only two
+    // buffers, returning at submission lets the next draw overwrite that live surface.
+    // Wait for the latch on buffer changes even when the client requested an async flip.
+    const bool retire = d.chipset == 0xa8 && (surf != s.surf || blocks != s.blocks);
+    if (!update(d, vsync || (retire && !queue), queue)) return false;
+    s.flip_pending = queue;
     s.surf = surf;
     s.blocks = blocks;
     return true;
@@ -798,9 +861,12 @@ bool disp_flip(Gpu& d, uint64_t surf, uint32_t blocks, bool vsync) {
 bool disp_set_mode(Gpu& d, uint32_t w, uint32_t h) {
     Disp& s = D(d);
     service(d);
-    if (!s.evo || s.outp < 0) return false;
+    if (!s.evo || s.outp < 0 || !finish_update(d)) return false;
     ModeTiming t;
-    if (!modes::mode_pick(s.edid.valid ? &s.edid : nullptr, w, h, max_clock(s), t)) {
+    if (s.dp_control) {
+        if (w != s.mode.hdisplay || h != s.mode.vdisplay) return false;
+        t = s.mode;
+    } else if (!modes::mode_pick(s.edid.valid ? &s.edid : nullptr, w, h, max_clock(s), t)) {
         // Without a listed timing only the current raster may be reprogrammed.
         if (w != s.mode.hdisplay || h != s.mode.vdisplay) return false;
         t = s.mode;
@@ -816,7 +882,7 @@ bool disp_set_mode(Gpu& d, uint32_t w, uint32_t h) {
     if (!same_layout) clear_fb(d, pitch, h);
     if (!program(d, t, d.scanout_vram, pitch)) {
         // Fail safe: put the previous configuration back.
-        if (old.clock) (void)program(d, old, old_surf, old_pitch);
+        if (old.clock && old_pitch) (void)program(d, old, old_surf, old_pitch);
         return false;
     }
     FbDev& b = d.base;
@@ -851,16 +917,18 @@ bool disp_init(Gpu& d, const DispClass& cls) {
     s.sor_mask = (m.rd(0x614004) & (cls.sors == 2 ? 0x03000000u : 0x0f000000u)) >> 24;
 
     s.outp = find_lit_output(d);
-    // Without a boot framebuffer (card POSTed by the driver, or an earlier instance of this driver left its own
-    // raster lit) a TMDS/CRT output with an EDID is lit, preferring the one already lit.
     const bool cold = !d.base.width;
     ModeTiming boot;
-    if (cold) {
+    s.dp_control = 0;
+    // A trained DP panel can be live even on a text-mode boot. Try it before
+    // searching for a TMDS/CRT monitor, which needs a readable EDID.
+    if (s.outp >= 0) (void)keep_dp(d);
+    if (!s.dp_control && cold) {
         if (!keep_lit_output(d) && !pick_cold_output(d)) return fail("no TMDS/CRT output with a monitor EDID");
         s.mode = ModeTiming{};
         s.surf = d.scanout_vram;
         s.pitch = 0;
-    } else {
+    } else if (!s.dp_control) {
         if (s.outp < 0) return fail("no active VBIOS output");
         const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
         if (o.type != kDcbTmds && o.type != kDcbAnalog) return fail("active output is not TMDS/CRT");
@@ -893,6 +961,13 @@ bool disp_init(Gpu& d, const DispClass& cls) {
     }
     (void)curs_init(d);
 
+    if (s.dp_control) {
+        if (disp_set_mode(d, s.mode.hdisplay, s.mode.vdisplay)) return true;
+        d.log("display: DP scanout failed, errors ", s.errors, " last method ", s.last_error);
+        core_fini(d);
+        return fail("DP surface takeover failed");
+    }
+
     // Take over with the EDID preferred mode when it fits, otherwise re-program the boot raster.
     for (size_t i = 0; i < s.edid.modes.size(); ++i) {
         const ModeTiming& p = s.edid.modes[i];
@@ -916,6 +991,21 @@ void disp_hook(Gpu& d) {
     FbDev& b = d.base;
     b.hw_set_mode = evo_set_mode;
     b.hw_set_scanout = evo_set_scanout;
+    if (d.disp->dp_control) {
+        // Without EDID the server would otherwise advertise generic VESA modes.
+        b.hw_get_modes = [](FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
+            const ModeTiming& t = D(dev(self)).mode;
+            abi::DrmModeInfo m{};
+            m.width = t.hdisplay, m.height = t.vdisplay;
+            m.refresh_hz = modes::mode_refresh(t), m.clock_khz = t.clock;
+            m.hsync_start = t.hsync_start, m.hsync_end = t.hsync_end, m.htotal = t.htotal;
+            m.vsync_start = t.vsync_start, m.vsync_end = t.vsync_end, m.vtotal = t.vtotal;
+            m.flags = abi::kDrmModeFlagPreferred |
+                      (t.flags & kModeNHSync ? abi::kDrmModeFlagNHSync : abi::kDrmModeFlagPHSync) |
+                      (t.flags & kModeNVSync ? abi::kDrmModeFlagNVSync : abi::kDrmModeFlagPVSync);
+            (void)out.push(m);
+        };
+    }
     if (d.disp->edid.valid && !d.disp->edid.raw.empty()) {
         b.edid_data = d.disp->edid.raw.data();
         b.edid_len  = d.disp->edid.raw.size();

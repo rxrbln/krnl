@@ -1879,6 +1879,22 @@ extern "C" int main(int argc, char** argv) {
                                           outline, first, px[0], px[1], px[2], e[0], e[1], e[2]);
                         ok = ok && good;
                     }
+            // The provoking vertex is behind the eye. Clipping must preserve its colour at every depth.
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glProvokingVertexEXT(GL_LAST_VERTEX_CONVENTION);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBegin(GL_TRIANGLES);
+            glColor3ub(255, 0, 0);
+            glVertex4f(100, 100, 0, 1);
+            glColor3ub(0, 255, 0);
+            glVertex4f(600, 200, 0, 2);
+            glColor3ub(64, 128, 192);
+            glVertex4f(-200, 100, 0, -1);
+            glEnd();
+            uint8_t lo[4] = {}, hi[4] = {};
+            glReadPixels(200, 120, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, lo);
+            glReadPixels(200, 300, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, hi);
+            check("flat_clipped_color", near_rgb(lo, 64, 128, 192, 2) && near_rgb(hi, 64, 128, 192, 2) && glGetError() == GL_NO_ERROR);
             glPopAttrib();
             glGetIntegerv(GL_PROVOKING_VERTEX, &v);
             glColor3f(1, 1, 1);
