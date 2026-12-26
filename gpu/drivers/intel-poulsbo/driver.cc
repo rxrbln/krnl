@@ -81,9 +81,16 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     d.base.hw_info        = "poulsbo-disp";
     d.base.pixels         = reinterpret_cast<volatile uint32_t*>(d.vram_va);
     d.base.vram_bytes     = vram_bytes;
-    d.base.hw_set_mode    = psb_hw_set_mode;
-    d.base.hw_set_scanout = psb_hw_set_scanout;
-    d.base.hw_wait_idle   = psb_wait_idle;
+    d.base.hw_set_mode         = psb_hw_set_mode;
+    d.base.hw_set_scanout      = psb_hw_set_scanout;
+    d.base.hw_crtc_count       = psb_crtc_count;
+    d.base.hw_crtc_info        = psb_crtc_info;
+    d.base.hw_crtc_get_modes   = psb_crtc_get_modes;
+    d.base.hw_crtc_get_edid    = psb_crtc_get_edid;
+    d.base.hw_crtc_set_mode    = psb_crtc_set_mode;
+    d.base.hw_crtc_set_scanout = psb_crtc_set_scanout;
+    d.base.hw_crtc_detect      = psb_crtc_detect;
+    d.base.hw_wait_idle        = psb_wait_idle;
     d.base.hw_flush       = psb_flush;
     d.base.hw_stop        = psb_stop;
     d.base.hw_status      = psb_hw_status;
@@ -110,6 +117,7 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
         psb_find_panel(d);
         d.base.hw_get_modes = psb_get_modes;
     }
+    psb_init_sdvo(d);
 
     // Bring up PowerVR SGX535 core (safe fallback to display-only if init fails).
     psb_init_sgx(d);

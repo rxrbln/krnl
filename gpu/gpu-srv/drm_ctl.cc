@@ -670,6 +670,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
             if (DrmClientCtx* c = find_drm_file(file)) c->shown = abi::kDrmHandleScanout;
             if (bo.in_vram) (void)set_scanout(dev, 0u, false);
         }
+        crtc_unbind_bo(dev, handle);
         // The GPU may still read or write the range; it is reused only once idle.
         const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
         bool deferred = false;
@@ -814,6 +815,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->rgb_to_yuv ? abi::kDrmCapRgbToYuv : 0u) |
                 (dev->video ? video_caps(*dev->video) : 0u) |
                 (dev->hw_set_mode ? abi::kDrmCapModeset : 0u) |
+                (crtc_count(dev) > 1u ? abi::kDrmCapMultiCrtc : 0u) |
                 (dev->hw_venus ? abi::kDrmCapVenus : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
@@ -928,6 +930,67 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             cctx.last_resp = resp;
             return;
         }
+        if (req.target >= crtc_count(dev)) {
+            resp.status = abi::kErrInval;
+            cctx.last_resp = resp;
+            return;
+        }
+        if (req.target > 0u) {
+            const uint32_t cid = req.target;
+            if ((req.flags & abi::kModeCrtcDisable) || (req.width == 0u && req.height == 0u && req.handle == 0u && !(req.flags & abi::kModeCrtcClone))) {
+                resp.status = crtc_set_secondary(dev, cid, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, false) ? 0 : abi::kErrInval;
+                if (resp.status == 0) resp.width = 0, resp.height = 0, resp.pitch = 0, resp.handle = 0, resp.fence_seq = ++g_drm_fence_seq;
+                cctx.last_resp = resp;
+                return;
+            }
+            const bool clone = (req.flags & abi::kModeCrtcClone) != 0u || req.handle == abi::kDrmHandleScanout;
+            const uint32_t bind_h = clone ? abi::kDrmHandleScanout : req.handle;
+            SurfaceView s{};
+            bool perm_denied = false;
+            if (!resolve_surface(dev, bind_h, &s, cctx.file, &perm_denied, true)) {
+                resp.status = perm_denied ? abi::kErrPerm : abi::kErrNoEnt;
+                cctx.last_resp = resp;
+                return;
+            }
+            if (!s.is_vram || s.color.tiling) {
+                resp.status = abi::kErrInval;
+                cctx.last_resp = resp;
+                return;
+            }
+            const uint32_t bpp_bytes = s.bpp >= 8u ? s.bpp / 8u : 4u;
+            const uint32_t spitch = s.stride * bpp_bytes;
+            const uint32_t depth = req.bpp ? req.bpp : dev->depth();
+            abi::DrmCrtcInfo ci{};
+            (void)crtc_info(dev, cid, ci);
+            const uint32_t mw = req.width ? req.width : (ci.width ? ci.width : (ci.preferred_w ? ci.preferred_w : s.width));
+            const uint32_t mh = req.height ? req.height : (ci.height ? ci.height : (ci.preferred_h ? ci.preferred_h : s.height));
+            if (req.x >= s.width || req.y >= s.height || mw > s.width - req.x || mh > s.height - req.y) {
+                resp.status = abi::kErrInval;
+                cctx.last_resp = resp;
+                return;
+            }
+            const uint64_t off64 = uint64_t{s.vram_off} + uint64_t{req.y} * spitch + uint64_t{req.x} * bpp_bytes;
+            if (off64 >= vram_total(dev)) {
+                resp.status = abi::kErrInval;
+                cctx.last_resp = resp;
+                return;
+            }
+            const uint32_t vram_off = static_cast<uint32_t>(off64);
+            note_cpu_client(dev, cctx, s);
+            if (!crtc_set_secondary(dev, cid, mw, mh, depth, bind_h, req.x, req.y, spitch, vram_off, clone)) {
+                resp.status = abi::kErrInval;
+                cctx.last_resp = resp;
+                return;
+            }
+            (void)crtc_info(dev, cid, ci);
+            resp.status = 0;
+            resp.width = ci.width, resp.height = ci.height, resp.pitch = ci.pitch, resp.bpp = ci.bpp;
+            resp.shm_id = static_cast<uint32_t>(dev->fmt);
+            resp.handle = bind_h;
+            resp.fence_seq = ++g_drm_fence_seq;
+            cctx.last_resp = resp;
+            return;
+        }
         const uint32_t depth = req.bpp ? req.bpp : dev->depth();
         if (req.width != 0 && req.height != 0 &&
             (req.width != dev->width || req.height != dev->height || depth != dev->depth()) && dev->hw_set_mode) {
@@ -960,6 +1023,52 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.status = perm_denied ? abi::kErrPerm : abi::kErrNoEnt;
         }
     } else if (op == abi::DrmOp::kPageFlip) {
+        if (req.target >= crtc_count(dev)) {
+            resp.status = abi::kErrInval;
+            cctx.last_resp = resp;
+            return;
+        }
+        if (req.target > 0u) {
+            if (!can_access_scanout(cctx.client_pid, cctx.client_uid)) {
+                resp.status = abi::kErrPerm;
+                cctx.last_resp = resp;
+                return;
+            }
+            SurfaceView src{};
+            bool perm_denied = false;
+            if (!resolve_surface(dev, req.handle, &src, cctx.file, &perm_denied, true, true)) {
+                resp.status = perm_denied ? abi::kErrPerm : abi::kErrNoEnt;
+                cctx.last_resp = resp;
+                return;
+            }
+            const uint32_t bpp_bytes = src.bpp >= 8u ? src.bpp / 8u : 4u;
+            const uint32_t spitch = src.stride * bpp_bytes;
+            const uint64_t off64 = uint64_t{src.vram_off} + uint64_t{req.y} * spitch + uint64_t{req.x} * bpp_bytes;
+            if (!src.is_vram || src.color.tiling || req.x >= src.width || req.y >= src.height ||
+                off64 >= vram_total(dev) || !dev->hw_crtc_set_scanout) {
+                resp.status = abi::kErrInval;
+                cctx.last_resp = resp;
+                return;
+            }
+            note_cpu_client(dev, cctx, src);
+            const uint32_t off = static_cast<uint32_t>(off64);
+            if (!dev->hw_crtc_set_scanout(dev, req.target, off, spitch, (req.flags & abi::kPageFlipFlagVsync) != 0u)) {
+                resp.status = abi::kErrIo;
+                cctx.last_resp = resp;
+                return;
+            }
+            if (req.target < g_crtcs.size()) {
+                g_crtcs[req.target].handle = req.handle;
+                g_crtcs[req.target].x = req.x, g_crtcs[req.target].y = req.y;
+                g_crtcs[req.target].scanout_off = off, g_crtcs[req.target].pitch = spitch;
+                g_crtcs[req.target].clone = (req.handle == abi::kDrmHandleScanout);
+            }
+            resp.status = 0;
+            resp.handle = req.handle;
+            resp.fence_seq = ++g_drm_fence_seq;
+            cctx.last_resp = resp;
+            return;
+        }
         SurfaceView dst{}, src{};
         bool perm_denied = false;
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.file, &perm_denied) &&
@@ -1214,7 +1323,32 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 }
             }
         }
+    } else if (op == abi::DrmOp::kModeGetCrtcs) {
+        gpu::Vec<abi::DrmCrtcInfo> crtcs;
+        const uint32_t n = crtc_count(dev);
+        for (uint32_t i = 0; i < n; ++i) {
+            abi::DrmCrtcInfo ci{};
+            if (crtc_info(dev, i, ci)) (void)crtcs.push(ci);
+        }
+        const uint32_t total_count = static_cast<uint32_t>(crtcs.size());
+        const uint32_t total_bytes = total_count * static_cast<uint32_t>(sizeof(abi::DrmCrtcInfo));
+        resp.handle = total_count;
+        if (req.cs_shm_id == 0u) {
+            resp.status = 0;
+            resp.size = total_bytes;
+        } else if (uint64_t avail; uint8_t* dst = client_data(ring, cctx, req, 0, resp.status, &avail)) {
+            const uint32_t cap = static_cast<uint32_t>(req.cs_bytes != 0u && req.cs_bytes < avail ? req.cs_bytes : avail);
+            const uint32_t ncopy = (total_bytes < cap) ? total_bytes : (cap - (cap % static_cast<uint32_t>(sizeof(abi::DrmCrtcInfo))));
+            const auto* src = reinterpret_cast<const uint8_t*>(crtcs.data());
+            for (uint32_t i = 0u; i < ncopy; ++i) dst[i] = src[i];
+            resp.size = ncopy;
+        }
     } else if (op == abi::DrmOp::kModeGetModes) {
+        if (req.target >= crtc_count(dev)) {
+            resp.status = abi::kErrInval;
+            cctx.last_resp = resp;
+            return;
+        }
         gpu::Vec<abi::DrmModeInfo> modes;
         auto push_unique = [&](const abi::DrmModeInfo& m) {
             for (const abi::DrmModeInfo& e : modes) {
@@ -1243,19 +1377,24 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             m.flags = fl;
             return m;
         };
-        if (dev->hw_get_modes) {
+        if (dev->hw_crtc_get_modes) {
+            dev->hw_crtc_get_modes(dev, req.target, modes);
+        } else if (req.target == 0u && dev->hw_get_modes) {
             dev->hw_get_modes(dev, modes);
         } else {
-            if (dev->edid_data && dev->edid_len >= 128u) {
+            const uint8_t* edid_ptr = req.target == 0u ? dev->edid_data : nullptr;
+            size_t edid_len = req.target == 0u ? dev->edid_len : 0u;
+            if (req.target > 0u && dev->hw_crtc_get_edid) (void)dev->hw_crtc_get_edid(dev, req.target, edid_ptr, edid_len);
+            if (edid_ptr && edid_len >= 128u) {
                 fb::modes::EdidInfo ei{};
-                if (fb::modes::edid_parse(dev->edid_data, dev->edid_len, ei) && ei.valid) {
+                if (fb::modes::edid_parse(edid_ptr, edid_len, ei) && ei.valid) {
                     for (const fb::modes::ModeTiming& t : ei.modes) {
                         const uint64_t need = mode_bytes(dev, t.hdisplay, t.vdisplay);
                         if (dev->vram_bytes == 0u || need <= dev->vram_bytes) push_unique(from_timing(t));
                     }
                 }
             }
-            if (dev->hw_set_mode) {
+            if ((req.target == 0u && dev->hw_set_mode) || (req.target > 0u && dev->hw_crtc_set_mode)) {
                 static constexpr uint32_t kStdModes[][2] = {
                     {1920u, 1080u}, {1600u, 1200u}, {1280u, 1024u}, {1280u, 800u},
                     {1280u, 720u},  {1024u, 768u},  {800u, 600u},   {640u, 480u},
@@ -1275,16 +1414,20 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 }
             }
         }
+        abi::DrmCrtcInfo cur_ci{};
+        (void)crtc_info(dev, req.target, cur_ci);
+        const uint32_t cur_w = req.target == 0u ? dev->width : cur_ci.width;
+        const uint32_t cur_h = req.target == 0u ? dev->height : cur_ci.height;
         bool found_cur = false;
         for (abi::DrmModeInfo& m : modes) {
-            if (!found_cur && m.width == dev->width && m.height == dev->height) {
+            if (!found_cur && cur_w != 0u && m.width == cur_w && m.height == cur_h) {
                 m.flags |= abi::kDrmModeFlagCurrent;
                 found_cur = true;
             }
         }
-        if (!found_cur && dev->width != 0u && dev->height != 0u) {
+        if (!found_cur && cur_w != 0u && cur_h != 0u) {
             abi::DrmModeInfo cur{};
-            cur.width = dev->width; cur.height = dev->height; cur.refresh_hz = 60u;
+            cur.width = cur_w; cur.height = cur_h; cur.refresh_hz = cur_ci.refresh_hz ? cur_ci.refresh_hz : 60u;
             cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() && !dev->hw_poll_display ? abi::kDrmModeFlagPreferred : 0u);
             (void)modes.push(cur);
         }
@@ -1302,7 +1445,15 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.size   = ncopy;
         }
     } else if (op == abi::DrmOp::kModeGetEdid) {
-        const uint32_t total = (dev->edid_data && dev->edid_len > 0u) ? static_cast<uint32_t>(dev->edid_len) : 0u;
+        if (req.target >= crtc_count(dev)) {
+            resp.status = abi::kErrInval;
+            cctx.last_resp = resp;
+            return;
+        }
+        const uint8_t* edid_ptr = req.target == 0u ? dev->edid_data : nullptr;
+        size_t edid_len = req.target == 0u ? dev->edid_len : 0u;
+        if (dev->hw_crtc_get_edid) (void)dev->hw_crtc_get_edid(dev, req.target, edid_ptr, edid_len);
+        const uint32_t total = (edid_ptr && edid_len > 0u) ? static_cast<uint32_t>(edid_len) : 0u;
         if (req.cs_shm_id == 0u || total == 0u) {
             resp.status = 0;
             resp.size   = total;
@@ -1310,7 +1461,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         } else if (uint64_t avail; uint8_t* dst = client_data(ring, cctx, req, 0, resp.status, &avail)) {
             const uint32_t cap = static_cast<uint32_t>(req.cs_bytes != 0u && req.cs_bytes < avail ? req.cs_bytes : avail);
             const uint32_t ncopy = (total < cap) ? total : cap;
-            for (uint32_t i = 0u; i < ncopy; ++i) dst[i] = dev->edid_data[i];
+            for (uint32_t i = 0u; i < ncopy; ++i) dst[i] = edid_ptr[i];
             resp.size   = total;
             resp.handle = ncopy;
         }

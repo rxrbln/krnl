@@ -115,6 +115,17 @@ struct CpuRows {
 
 enum class QueryState : uint8_t { kPending, kReady, kLost };
 
+// State of one CRTC/output for multi-CRTC drivers (FbDev::hw_crtc_*).
+struct CrtcState {
+    uint32_t id = 0;
+    uint32_t flags = 0; // abi::kCrtcFlag*
+    uint32_t width = 0, height = 0, pitch = 0, bpp = 32, refresh_hz = 0;
+    uint32_t preferred_w = 0, preferred_h = 0;
+    uint32_t scanout_off = 0;
+    abi::ConnectorKind connector = abi::ConnectorKind::kUnknown;
+    char name[12]{};
+};
+
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
@@ -214,6 +225,16 @@ struct FbDev {
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
     void (*hw_get_modes)(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
+    // Optional multi-CRTC hooks (nullptr = single-CRTC device using width/height/hw_set_mode/hw_set_scanout).
+    uint32_t (*hw_crtc_count)(FbDev* self) = nullptr;
+    bool (*hw_crtc_info)(FbDev* self, uint32_t crtc, CrtcState& out) = nullptr;
+    void (*hw_crtc_get_modes)(FbDev* self, uint32_t crtc, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
+    bool (*hw_crtc_get_edid)(FbDev* self, uint32_t crtc, const uint8_t*& data, size_t& len) = nullptr;
+    // width == 0 && height == 0 disables the CRTC; pitch == 0 picks the driver's default stride for width.
+    bool (*hw_crtc_set_mode)(FbDev* self, uint32_t crtc, uint32_t width, uint32_t height,
+                             uint32_t depth, uint32_t pitch, uint32_t vram_off) = nullptr;
+    bool (*hw_crtc_set_scanout)(FbDev* self, uint32_t crtc, uint32_t vram_off, uint32_t pitch, bool vsync) = nullptr;
+    bool (*hw_crtc_detect)(FbDev* self, uint32_t crtc) = nullptr;
     // The last client left: its last DRM file closed (also at the client's exit) after its objects were released, or the
     // last process that wrote /dev/fbN/data closed it, with no other client left. An add-on display gives the monitor
     // back; waits for the GPU no longer than hw_set_scanout.

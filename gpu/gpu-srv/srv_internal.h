@@ -181,6 +181,22 @@ extern uint32_t g_next_fid;
 extern uint32_t g_next_gem_handle;
 extern uint32_t g_active_crtc_handle;
 extern uint32_t g_drm_fence_seq;
+
+struct CrtcBinding {
+    uint32_t handle = 0; // bound GEM handle (0 = primary scanout)
+    uint32_t x = 0, y = 0;
+    uint32_t scanout_off = 0;
+    uint32_t pitch = 0;
+    bool     clone = false;
+};
+extern gpu::Vec<CrtcBinding> g_crtcs;
+
+uint32_t crtc_count(fb::FbDev* dev);
+bool crtc_info(fb::FbDev* dev, uint32_t crtc, abi::DrmCrtcInfo& out);
+bool crtc_set_secondary(fb::FbDev* dev, uint32_t crtc, uint32_t w, uint32_t h, uint32_t depth,
+                        uint32_t handle, uint32_t x, uint32_t y, uint32_t pitch, uint32_t vram_off, bool clone);
+void crtc_sync_clones(fb::FbDev* dev, uint32_t vram_off, uint32_t pitch, bool vsync);
+void crtc_unbind_bo(fb::FbDev* dev, uint32_t handle);
 extern uint32_t g_drm_master_pid;
 extern uint64_t g_bo_bytes[2], g_bo_peak[2];
 extern uint64_t g_shown_turn;

@@ -15,6 +15,13 @@ void psb_flush(FbDev* self) {
 
 void psb_stop(FbDev* self) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (d->sdvo.present && d->sdvo.enabled) {
+        PsbIo io{d->mmio, d->ring};
+        GpioI2cCtx sdvo_ctx{d->mmio, d->sdvo.i2c_gpio};
+        i2c::BitBang sdvo_bb;
+        edid_ddc_init(sdvo_bb, &kGpioI2cOps, &sdvo_ctx, "poulsbo SDVO");
+        sdvo_pipe_a_disable(io, sdvo_bb.ad, d->sdvo);
+    }
     d->sgx.stop();
     for (uint32_t i = 0; i < d->gtt_saved.size(); ++i) mmio_w32(d->gtt_va, uintptr_t{i} * 4u, d->gtt_saved[i]);
     if (d->gtt_saved.size()) (void)mmio_r32(d->gtt_va, (d->gtt_saved.size() - 1u) * 4u);
@@ -108,6 +115,7 @@ void psb_find_panel(PoulsboDev& d) {
             __builtin_memcpy(rom.data() + i, &v, 4);
         }
         if (vbt_panel(rom.data(), rom.size(), vbt)) d.panel = vbt.mode, d.panel_dither = vbt.dither, source = "video BIOS";
+        (void)vbt_sdvo(rom.data(), rom.size(), d.vbt_sdvo_info);
     }
 
     GpioI2cCtx ctx{d.mmio, kRegGpioC};
@@ -134,6 +142,244 @@ void psb_find_panel(PoulsboDev& d) {
     usr::KlogLine(*d.ring).s("[poulsbo] panel ").u(m.hdisplay).s("x").u(m.vdisplay).s(" from ").s(source).s(": ").u(m.clock).s(" kHz ")
         .u(m.hsync_start).s(" ").u(m.hsync_end).s(" ").u(m.htotal).s(" ").u(m.vsync_start).s(" ").u(m.vsync_end).s(" ").u(m.vtotal)
         .s(panel_running(io, m) ? ", firmware timing kept" : ", needs a mode set");
+}
+
+void psb_init_sdvo(PoulsboDev& d) {
+    PsbIo io{d.mmio, d.ring};
+    if (!d.vbt_sdvo_info.found) {
+        gpu::Vec<uint8_t> rom;
+        uint64_t va = 0;
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&va), sizeof(va), abi::kDevMapPhys, 112);
+        q.aux[0] = kVideoBios, q.aux[1] = kVideoBiosBytes;
+        if (usr::ring_call(*d.ring, q) == 0 && va && rom.resize(kVideoBiosBytes)) {
+            for (uint32_t i = 0; i < kVideoBiosBytes; i += 4u) {
+                const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(va) + i);
+                __builtin_memcpy(rom.data() + i, &v, 4);
+            }
+            (void)vbt_sdvo(rom.data(), rom.size(), d.vbt_sdvo_info);
+        }
+    }
+
+    d.sdvo = {};
+    const uintptr_t gpio = gmbus_pin_gpio(d.vbt_sdvo_info.i2c_pin);
+    d.sdvo.i2c_gpio = gpio ? gpio : kRegGpioE;
+    const uintptr_t crt_gpio = gmbus_pin_gpio(d.vbt_sdvo_info.crt_ddc_pin);
+    d.sdvo.crt_ddc_gpio = crt_gpio ? crt_gpio : kRegGpioA;
+    d.sdvo.ddc_bus = d.vbt_sdvo_info.ddc_bus ? d.vbt_sdvo_info.ddc_bus : 2u;
+    d.sdvo.target_addr = static_cast<uint8_t>(d.vbt_sdvo_info.target_addr >> 1);
+
+    GpioI2cCtx sdvo_ctx{d.mmio, d.sdvo.i2c_gpio};
+    i2c::BitBang sdvo_bb;
+    edid_ddc_init(sdvo_bb, &kGpioI2cOps, &sdvo_ctx, "poulsbo SDVO");
+
+    bool found = sdvo_probe(io, sdvo_bb.ad, d.sdvo);
+    if (!found && !d.vbt_sdvo_info.found) {
+        d.sdvo.target_addr = 0x72u >> 1;
+        found = sdvo_probe(io, sdvo_bb.ad, d.sdvo);
+    }
+    if (!found) {
+        usr::KlogLine(*d.ring).s("[poulsbo] no SDVO-B transmitter found");
+        return;
+    }
+
+    GpioI2cCtx crt_ctx{d.mmio, d.sdvo.crt_ddc_gpio};
+    i2c::BitBang crt_bb;
+    edid_ddc_init(crt_bb, &kGpioI2cOps, &crt_ctx, "poulsbo CRT DDC");
+    (void)sdvo_detect(io, sdvo_bb.ad, &crt_bb.ad, d.sdvo);
+
+    // Adopt Pipe A state if firmware already enabled SDVO-B on Pipe A.
+    const uint32_t sdvob = io.rd(kRegSdvob);
+    const ActivePipeInfo pipe_a = intel_disp::read_active_pipe(d.mmio, Pipe::kA);
+    if ((sdvob & kSdvoEnable) && !(sdvob & kSdvoPipeSelMask) && pipe_a.enabled && pipe_a.plane_enabled &&
+        pipe_a.width > 0u && pipe_a.height > 0u) {
+        d.sdvo.enabled = true;
+        d.sdvo.width = pipe_a.width;
+        d.sdvo.height = pipe_a.height;
+        d.sdvo.pitch = pipe_a.stride;
+        d.sdvo.scanout_off = pipe_a.surf_off;
+        d.sdvo.active_mode = live_timing(io, Pipe::kA);
+    }
+
+    usr::KlogLine(*d.ring)
+        .s("[poulsbo] sdvo ").s(d.sdvo.name)
+        .s(" addr=0x").x(d.sdvo.target_addr, 2)
+        .s(" id=0x").x(d.sdvo.caps.vendor_id, 2).s(":0x").x(d.sdvo.caps.device_id, 2)
+        .s(" out=0x").x(d.sdvo.output_flag, 4)
+        .s(" conn=").u(d.sdvo.connected ? 1u : 0u)
+        .s(" hdmi=").u(d.sdvo.has_hdmi_monitor ? 1u : 0u)
+        .s(" edid=").u(static_cast<uint32_t>(d.sdvo.edid.size()));
+}
+
+uint32_t psb_crtc_count(FbDev* self) {
+    const auto* d = reinterpret_cast<const PoulsboDev*>(self);
+    return (d->lvds_active && d->sdvo.present) ? 2u : 1u;
+}
+
+bool psb_crtc_info(FbDev* self, uint32_t crtc, CrtcState& out) {
+    const auto* d = reinterpret_cast<const PoulsboDev*>(self);
+    out = {};
+    if (crtc == 0u) {
+        out.id = 0u;
+        out.flags = abi::kCrtcFlagConnected | (self->width && self->height ? abi::kCrtcFlagEnabled : 0u) |
+                    abi::kCrtcFlagPrimary | abi::kCrtcFlagModeset;
+        out.width = self->width, out.height = self->height, out.pitch = self->pitch, out.bpp = self->bpp;
+        out.refresh_hz = d->panel.clock ? modes::mode_refresh(d->panel) : 60u;
+        out.preferred_w = d->panel.hdisplay ? d->panel.hdisplay : d->native_w;
+        out.preferred_h = d->panel.vdisplay ? d->panel.vdisplay : d->native_h;
+        out.scanout_off = d->scanout_vram_off;
+        out.connector = d->lvds_active ? abi::ConnectorKind::kLvds
+                      : (d->sdvo.present ? d->sdvo.connector : abi::ConnectorKind::kUnknown);
+        const char* nm = d->lvds_active ? "LVDS-1" : (d->sdvo.present ? d->sdvo.name : "DISP-0");
+        for (size_t i = 0; i + 1 < sizeof(out.name) && nm[i]; ++i) out.name[i] = nm[i];
+        return true;
+    }
+    if (crtc == 1u && d->lvds_active && d->sdvo.present) {
+        out.id = 1u;
+        out.flags = (d->sdvo.connected ? abi::kCrtcFlagConnected : 0u) |
+                    (d->sdvo.enabled ? abi::kCrtcFlagEnabled : 0u) | abi::kCrtcFlagModeset;
+        out.width = d->sdvo.width, out.height = d->sdvo.height, out.pitch = d->sdvo.pitch, out.bpp = 32u;
+        out.refresh_hz = d->sdvo.active_mode.clock ? modes::mode_refresh(d->sdvo.active_mode) : (d->sdvo.enabled ? 60u : 0u);
+        ModeTiming pref{};
+        if (d->sdvo.edid_info.valid && modes::mode_preferred(d->sdvo.edid_info, d->sdvo.clock_max_khz, pref)) {
+            out.preferred_w = pref.hdisplay;
+            out.preferred_h = pref.vdisplay;
+        }
+        out.scanout_off = d->sdvo.scanout_off;
+        out.connector = d->sdvo.connector;
+        __builtin_memcpy(out.name, d->sdvo.name, sizeof(out.name));
+        return true;
+    }
+    return false;
+}
+
+void psb_crtc_get_modes(FbDev* self, uint32_t crtc, gpu::Vec<abi::DrmModeInfo>& out) {
+    const auto* d = reinterpret_cast<const PoulsboDev*>(self);
+    if (crtc == 0u) return psb_get_modes(self, out);
+    if (crtc != 1u || !d->lvds_active || !d->sdvo.present) return;
+
+    auto push_unique = [&](const ModeTiming& t) {
+        if (!t.clock || t.clock < d->sdvo.clock_min_khz || t.clock > d->sdvo.clock_max_khz) return;
+        const uint32_t stride = ((t.hdisplay + 15u) & ~15u) * 4u;
+        if (uint64_t{stride} * t.vdisplay > self->vram_bytes) return;
+        SdvoPll pll{};
+        if (!sdvo_pll(t.clock, pll)) return;
+        const uint32_t hz = modes::mode_refresh(t);
+        for (const abi::DrmModeInfo& e : out) {
+            if (e.width == t.hdisplay && e.height == t.vdisplay && e.refresh_hz == hz) return;
+        }
+        abi::DrmModeInfo m{};
+        m.width = t.hdisplay, m.height = t.vdisplay, m.refresh_hz = hz, m.clock_khz = t.clock;
+        m.hsync_start = t.hsync_start, m.hsync_end = t.hsync_end, m.htotal = t.htotal;
+        m.vsync_start = t.vsync_start, m.vsync_end = t.vsync_end, m.vtotal = t.vtotal;
+        if (t.preferred) m.flags |= abi::kDrmModeFlagPreferred;
+        if (t.flags & modes::kModePHSync) m.flags |= abi::kDrmModeFlagPHSync;
+        if (t.flags & modes::kModeNHSync) m.flags |= abi::kDrmModeFlagNHSync;
+        if (t.flags & modes::kModePVSync) m.flags |= abi::kDrmModeFlagPVSync;
+        if (t.flags & modes::kModeNVSync) m.flags |= abi::kDrmModeFlagNVSync;
+        (void)out.push(m);
+    };
+    if (d->sdvo.edid_info.valid) {
+        for (const ModeTiming& t : d->sdvo.edid_info.modes) push_unique(t);
+    }
+    static constexpr uint16_t kStd[][2] = {
+        {1920, 1080}, {1600, 1200}, {1280, 1024}, {1280, 800}, {1280, 720}, {1024, 768}, {800, 600}, {640, 480},
+    };
+    for (const auto& wh : kStd) {
+        ModeTiming t{};
+        if ((modes::mode_dmt(wh[0], wh[1], 60u, false, t) || modes::mode_cvt(wh[0], wh[1], 60u, false, t)) &&
+            (!d->sdvo.edid_info.valid || modes::mode_in_range(d->sdvo.edid_info, t))) {
+            push_unique(t);
+        }
+    }
+}
+
+bool psb_crtc_get_edid(FbDev* self, uint32_t crtc, const uint8_t*& data, size_t& len) {
+    const auto* d = reinterpret_cast<const PoulsboDev*>(self);
+    data = nullptr, len = 0u;
+    if (crtc == 0u) {
+        if (d->edid.size()) data = d->edid.data(), len = d->edid.size();
+        return true;
+    }
+    if (crtc == 1u && d->lvds_active && d->sdvo.present) {
+        if (d->sdvo.edid.size()) data = d->sdvo.edid.data(), len = d->sdvo.edid.size();
+        return true;
+    }
+    return false;
+}
+
+bool psb_crtc_set_mode(FbDev* self, uint32_t crtc, uint32_t width, uint32_t height,
+                       uint32_t depth, uint32_t pitch, uint32_t vram_off) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (crtc == 0u) return psb_hw_set_mode(self, width, height, depth);
+    if (crtc != 1u || !d->lvds_active || !d->sdvo.present) return false;
+
+    PsbIo io{d->mmio, d->ring};
+    GpioI2cCtx sdvo_ctx{d->mmio, d->sdvo.i2c_gpio};
+    i2c::BitBang sdvo_bb;
+    edid_ddc_init(sdvo_bb, &kGpioI2cOps, &sdvo_ctx, "poulsbo SDVO");
+
+    if (width == 0u && height == 0u) {
+        sdvo_pipe_a_disable(io, sdvo_bb.ad, d->sdvo);
+        usr::KlogLine(*d->ring).s("[poulsbo] crtc1 ").s(d->sdvo.name).s(" disabled");
+        return true;
+    }
+    if (depth != 32u) return false;
+
+    ModeTiming m{};
+    const modes::EdidInfo* ei = d->sdvo.edid_info.valid ? &d->sdvo.edid_info : nullptr;
+    if (!modes::mode_pick(ei, width, height, d->sdvo.clock_max_khz, m)) {
+        if (!modes::mode_dmt(width, height, 60u, false, m) && !modes::mode_cvt(width, height, 60u, false, m)) return false;
+    }
+    if (m.clock < d->sdvo.clock_min_khz || m.clock > d->sdvo.clock_max_khz) return false;
+
+    const uint32_t stride = pitch ? ((pitch + 63u) & ~63u) : (((width + 15u) & ~15u) * 4u);
+    if (uint64_t{vram_off} + uint64_t{stride} * height > self->vram_bytes) return false;
+
+    psb_wait_idle(self);
+    if (!sdvo_pipe_a_set(io, sdvo_bb.ad, d->sdvo, m, stride, vram_off)) return false;
+    usr::KlogLine(*d->ring)
+        .s("[poulsbo] crtc1 ").s(d->sdvo.name).s(" ")
+        .u(width).s("x").u(height).s("@").u(modes::mode_refresh(m))
+        .s(" (").u(m.clock).s(" kHz) pitch=").u(d->sdvo.pitch)
+        .s(" off=0x").x(vram_off, 8);
+    return true;
+}
+
+bool psb_crtc_set_scanout(FbDev* self, uint32_t crtc, uint32_t vram_off, uint32_t pitch, bool vsync) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (crtc == 0u) return psb_hw_set_scanout(self, vram_off, vsync);
+    if (crtc != 1u || !d->lvds_active || !d->sdvo.present || !d->sdvo.enabled) return false;
+    const uint32_t stride = pitch ? ((pitch + 63u) & ~63u) : d->sdvo.pitch;
+    if (uint64_t{vram_off} + uint64_t{stride} * d->sdvo.height > self->vram_bytes) return false;
+
+    (void)d->sgx_pipe.flush_for_flip(vram_off);
+    if (d->sgx.twod_ready()) (void)d->sgx.twod_wait_idle();
+    if (stride != d->sdvo.pitch) {
+        disp_w32(d->mmio, kRegDspAStride, stride);
+        d->sdvo.pitch = stride;
+    }
+    d->sdvo.scanout_off = intel_disp::set_plane_scanout(d->mmio, Pipe::kA, vram_off, vsync, false);
+    return true;
+}
+
+bool psb_crtc_detect(FbDev* self, uint32_t crtc) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (crtc == 0u) return true;
+    if (crtc != 1u || !d->lvds_active || !d->sdvo.present) return false;
+
+    PsbIo io{d->mmio, d->ring};
+    GpioI2cCtx sdvo_ctx{d->mmio, d->sdvo.i2c_gpio};
+    GpioI2cCtx crt_ctx{d->mmio, d->sdvo.crt_ddc_gpio};
+    i2c::BitBang sdvo_bb, crt_bb;
+    edid_ddc_init(sdvo_bb, &kGpioI2cOps, &sdvo_ctx, "poulsbo SDVO");
+    edid_ddc_init(crt_bb, &kGpioI2cOps, &crt_ctx, "poulsbo CRT DDC");
+    (void)sdvo_detect(io, sdvo_bb.ad, &crt_bb.ad, d->sdvo);
+    usr::KlogLine(*d->ring)
+        .s("[poulsbo] detect ").s(d->sdvo.name)
+        .s(" conn=").u(d->sdvo.connected ? 1u : 0u)
+        .s(" hdmi=").u(d->sdvo.has_hdmi_monitor ? 1u : 0u)
+        .s(" edid=").u(static_cast<uint32_t>(d->sdvo.edid.size()));
+    return true;
 }
 
 void psb_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {

@@ -4,6 +4,7 @@
 
 #include "drivers/intel-poulsbo/gtt.h"
 #include "drivers/intel-poulsbo/panel.h"
+#include "drivers/intel-poulsbo/sdvo.h"
 #include "gpu/drivers/nvidia-tegra/test/host_alloc.h"
 #include "tests/host/edid_build.h"
 
@@ -31,6 +32,7 @@ struct Model {
             if (us >= power_at) r[reg] = r[kRegPpControl] & 1u ? r[reg] | kPpStatusOn : r[reg] & ~kPpStatusOn;
         }
         if (reg == kRegPipeBConf) return r[reg] | (on(reg) ? kPipeConfState : 0u);
+        if (reg == kRegPipeAConf) return r[reg] | (on(reg) ? kPipeConfState : 0u);
         return r[reg];
     }
     void wr(uintptr_t reg, uint32_t v) {
@@ -102,6 +104,279 @@ bool same(const Timing& a, const Timing& b, bool clock = true) {
     return a.hdisplay == b.hdisplay && a.hsync_start == b.hsync_start && a.hsync_end == b.hsync_end && a.htotal == b.htotal &&
            a.vdisplay == b.vdisplay && a.vsync_start == b.vsync_start && a.vsync_end == b.vsync_end && a.vtotal == b.vtotal &&
            (!clock || a.clock == b.clock);
+}
+
+// Simulated SDVO transmitter + DDC EEPROM behind an i2c::Adapter
+struct MockSdvoI2c {
+    uint8_t  addr = 0x38;
+    uint16_t output_flags = kSdvoOutTmds0;
+    uint16_t attached = kSdvoOutTmds0;
+    bool     hdmi_capable = true;
+    uint8_t  expected_ddc_bus = 2;
+    std::vector<uint8_t> edid;
+
+    uint8_t  args[8]{};
+    uint8_t  ret[8]{};
+    uint8_t  status = kSdvoStatusSuccess;
+    uint8_t  pending_left = 0;
+    uint8_t  bus_switch = 0;
+    uint8_t  encode = 0;
+    uint8_t  colorimetry = 0;
+    uint8_t  clock_mult = 0;
+    uint16_t active_outputs = 0;
+    uint16_t in0_map = 0;
+    uint8_t  in_dtd[16]{};
+    uint8_t  out_dtd[16]{};
+    uint8_t  hbuf_idx = 0;
+    uint8_t  hbuf_txrate = 0;
+    std::vector<uint8_t> hbuf;
+    uint8_t  edid_seg = 0;
+    i2c::Adapter ad{};
+
+    void exec_cmd(uint8_t op) {
+        status = kSdvoStatusSuccess;
+        pending_left = 1; // exercise PENDING polling once per command
+        std::memset(ret, 0, sizeof(ret));
+        switch (op) {
+        case kSdvoCmdGetDeviceCaps:
+            ret[0] = 0x02; ret[1] = 0x82; ret[2] = 0x01; ret[3] = 1; ret[4] = 1;
+            ret[5] = 0x41; // input0 + stall
+            ret[6] = static_cast<uint8_t>(output_flags & 0xFFu);
+            ret[7] = static_cast<uint8_t>(output_flags >> 8);
+            break;
+        case kSdvoCmdGetSuppEncode:
+            ret[0] = hdmi_capable ? 1u : 0u;
+            break;
+        case kSdvoCmdGetInputClockRange:
+            ret[0] = 0xC4; ret[1] = 0x09; // 2500 * 10 kHz = 25 MHz
+            ret[2] = 0x74; ret[3] = 0x40; // 16500 * 10 kHz = 165 MHz
+            break;
+        case kSdvoCmdGetAttachedDisplays:
+            ret[0] = static_cast<uint8_t>(attached & 0xFFu);
+            ret[1] = static_cast<uint8_t>(attached >> 8);
+            break;
+        case kSdvoCmdSetControlBusSwitch:
+            bus_switch = args[0];
+            pending_left = 0;
+            break;
+        case kSdvoCmdSetInOutMap:
+            in0_map = static_cast<uint16_t>(args[0] | (args[1] << 8));
+            break;
+        case kSdvoCmdSetActiveOutputs:
+            active_outputs = static_cast<uint16_t>(args[0] | (args[1] << 8));
+            break;
+        case kSdvoCmdSetOutputTimings1: std::memcpy(out_dtd, args, 8); break;
+        case kSdvoCmdSetOutputTimings2: std::memcpy(out_dtd + 8, args, 8); break;
+        case kSdvoCmdSetInputTimings1:  std::memcpy(in_dtd, args, 8); break;
+        case kSdvoCmdSetInputTimings2:  std::memcpy(in_dtd + 8, args, 8); break;
+        case kSdvoCmdSetEncode:         encode = args[0]; break;
+        case kSdvoCmdSetColorimetry:    colorimetry = args[0]; break;
+        case kSdvoCmdSetClockRateMult:  clock_mult = args[0]; break;
+        case kSdvoCmdGetTrainedInputs:  ret[0] = 0x01; break;
+        case kSdvoCmdSetHbufIndex:      hbuf_idx = args[0]; hbuf.clear(); break;
+        case kSdvoCmdGetHbufInfo:       ret[0] = 32; break;
+        case kSdvoCmdSetHbufData:       hbuf.insert(hbuf.end(), args, args + 8); break;
+        case kSdvoCmdSetHbufTxRate:     hbuf_txrate = args[0]; break;
+        case kSdvoCmdSetTargetInput:
+        case kSdvoCmdSetTargetOutput:
+            break;
+        default:
+            status = 2; // NOTSUPP
+            break;
+        }
+    }
+
+    static int32_t xfer(i2c::Adapter& a, i2c::Msg* msgs, size_t n) {
+        auto* m = static_cast<MockSdvoI2c*>(a.priv);
+        uint8_t last_reg = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& msg = msgs[i];
+            if (msg.addr == m->addr) {
+                if (msg.flags & abi::kI2cMsgRead) {
+                    if (msg.len != 1) return abi::kErrIo;
+                    if (last_reg == kSdvoI2cCmdStatus) {
+                        if (m->pending_left) --m->pending_left, msg.buf[0] = kSdvoStatusPending;
+                        else msg.buf[0] = m->status;
+                    } else if (last_reg >= kSdvoI2cReturn0 && last_reg < kSdvoI2cReturn0 + 8) {
+                        msg.buf[0] = m->ret[last_reg - kSdvoI2cReturn0];
+                    } else {
+                        msg.buf[0] = 0;
+                    }
+                } else {
+                    if (msg.len < 1) return abi::kErrIo;
+                    last_reg = msg.buf[0];
+                    if (msg.len == 2) {
+                        if (last_reg <= kSdvoI2cArg0) m->args[kSdvoI2cArg0 - last_reg] = msg.buf[1];
+                        else if (last_reg == kSdvoI2cOpcode) m->exec_cmd(msg.buf[1]);
+                    }
+                }
+            } else if (msg.addr == 0x30 && !(msg.flags & abi::kI2cMsgRead) && msg.len == 1) {
+                m->edid_seg = msg.buf[0];
+            } else if (msg.addr == fb::kEdidI2cAddr) {
+                if (m->bus_switch != m->expected_ddc_bus || m->edid.empty()) return abi::kErrIo;
+                if (!(msg.flags & abi::kI2cMsgRead)) {
+                    last_reg = msg.buf[0];
+                } else {
+                    const size_t off = size_t{m->edid_seg} * 256u + last_reg;
+                    if (off + msg.len > m->edid.size()) return abi::kErrIo;
+                    std::memcpy(msg.buf, m->edid.data() + off, msg.len);
+                    m->bus_switch = 0;
+                }
+            } else {
+                return abi::kErrIo;
+            }
+        }
+        return static_cast<int32_t>(n);
+    }
+
+    static constexpr i2c::AdapterOps kOps = {xfer, nullptr};
+    void init() { ad = {}, ad.ops = &kOps, ad.priv = this, ad.hw_func = abi::kI2cFuncI2c; }
+};
+
+std::vector<uint8_t> bios_with_sdvo(uint8_t target_addr, uint8_t i2c_pin, uint8_t ddc_pin, uint8_t crt_pin) {
+    std::vector<uint8_t> v(64, 0);
+    auto u16 = [&](uint32_t x) { v.push_back(x & 0xff), v.push_back(x >> 8 & 0xff); };
+    const char sig[] = "$VBT POULSBO-SCH    ", bdb[] = "BIOS_DATA_BLOCK ";
+    v.insert(v.end(), sig, sig + 20);
+    u16(100), u16(48), u16(0), u16(0), u16(48), u16(0);
+    v.resize(64 + 48);
+    const size_t start = v.size();
+    v.insert(v.end(), bdb, bdb + 16);
+    u16(134), u16(22), u16(0);
+    // Block 2 (BDB_GENERAL_DEFINITIONS): 5 header bytes + two 33-byte child devices
+    v.push_back(2), u16(5 + 2 * 33);
+    v.push_back(crt_pin), v.push_back(0), v.push_back(0), v.push_back(0), v.push_back(33);
+    std::vector<uint8_t> c0(33, 0), c1(33, 0);
+    c0[2] = 0x22; // LVDS child, skipped
+    c1[2] = 0x52, c1[3] = 0x60; // EFP DVI/HDMI
+    c1[16] = 1;                 // DEVICE_PORT_DVOB
+    c1[17] = i2c_pin;
+    c1[18] = target_addr;
+    c1[19] = ddc_pin;
+    v.insert(v.end(), c0.begin(), c0.end());
+    v.insert(v.end(), c1.begin(), c1.end());
+    v[start + 20] = (v.size() - start) & 0xff, v[start + 21] = uint8_t((v.size() - start) >> 8);
+    return v;
+}
+
+void test_sdvo_dual_head(std::mt19937& rnd) {
+    // 1. VBT Block 2 SDVO mapping parsing and bounds fuzzing
+    {
+        const auto rom = bios_with_sdvo(0x70, 5, 0x20, 2);
+        VbtSdvo vs{};
+        CHECK(vbt_sdvo(rom.data(), rom.size(), vs) && vs.found);
+        CHECK(vs.target_addr == 0x70 && vs.i2c_pin == 5 && vs.ddc_bus == 4 && vs.crt_ddc_pin == 2);
+        for (int i = 0; i < 200; ++i) {
+            std::vector<uint8_t> bad(rom.begin(), rom.begin() + rnd() % (rom.size() + 1));
+            for (unsigned k = rnd() % 4; k-- && !bad.empty();) bad[rnd() % bad.size()] = uint8_t(rnd());
+            VbtSdvo tmp{};
+            (void)vbt_sdvo(bad.data(), bad.size(), tmp);
+        }
+    }
+
+    // 2. SDVO/DAC PLL search across 25..165 MHz (4x / 2x / 1x pixel multipliers)
+    for (uint32_t khz = 25000; khz <= 165000; khz += 500) {
+        SdvoPll p{};
+        CHECK(sdvo_pll(khz, p));
+        const uint32_t want_mult = khz >= 100000 ? 1u : (khz >= 50000 ? 2u : 4u);
+        const uint32_t adj = khz * want_mult;
+        CHECK(p.mult == want_mult && (p.p2 == 5u || p.p2 == 10u));
+        CHECK(p.dot + adj / 50u >= adj && p.dot <= adj + adj / 50u);
+    }
+
+    // 3. Sony VAIO P: LVDS 1600x768 on Pipe B + SDVO-B VGA on Pipe A
+    {
+        Timing lvds_mode{}, vga_1024{}, vga_1280{};
+        CHECK(fb::modes::mode_cvt(1600, 768, 60, true, lvds_mode));
+        CHECK(fb::modes::mode_dmt(1024, 768, 60, false, vga_1024));
+        CHECK(fb::modes::mode_dmt(1280, 1024, 60, false, vga_1280));
+        auto vga_edid = edid_build::make_edid(vga_1024, vga_1280, false);
+        vga_edid[20] = 0x00; // analog VGA input
+        edid_build::checksum(vga_edid.data());
+
+        Model io;
+        io.firmware(lvds_mode, 1600, 768, false, false, false);
+        const auto pipe_b_before = io.r;
+
+        MockSdvoI2c dev;
+        dev.output_flags = kSdvoOutRgb0;
+        dev.attached = kSdvoOutRgb0;
+        dev.hdmi_capable = false;
+        dev.expected_ddc_bus = 2;
+        dev.edid = vga_edid;
+        dev.init();
+
+        SdvoState s{};
+        CHECK(sdvo_probe(io, dev.ad, s) && s.present);
+        CHECK(s.connector == abi::ConnectorKind::kVga && std::strcmp(s.name, "VGA-1") == 0 && !s.is_hdmi);
+        CHECK(sdvo_detect(io, dev.ad, nullptr, s) && s.connected && !s.has_hdmi_monitor && s.edid.size() == 128);
+
+        // Enable VGA at 1024x768 (65 MHz -> 2x pixel mult) and 1280x1024 (108 MHz -> 1x pixel mult)
+        CHECK(sdvo_pipe_a_set(io, dev.ad, s, vga_1024, 1600 * 4, 0x00100000u));
+        CHECK(s.enabled && s.width == 1024 && s.height == 768 && s.pitch == 1600 * 4 && s.scanout_off == 0x00100000u);
+        CHECK(dev.clock_mult == kSdvoMult2x && dev.active_outputs == kSdvoOutRgb0 && dev.in0_map == kSdvoOutRgb0);
+        CHECK(io.on(kRegPipeAConf) && io.on(kRegDspACntr) && io.on(kRegSdvob) && !(io.r[kRegSdvob] & kSdvoPipeSelMask));
+        CHECK(io.r[kRegDspAAddr] == 0x00100000u && io.r[kRegDspAStride] == 1600 * 4);
+
+        CHECK(sdvo_pipe_a_set(io, dev.ad, s, vga_1280, 0, 0x00400000u));
+        CHECK(dev.clock_mult == kSdvoMult1x && io.r[kRegDspAStride] == 1280 * 4);
+
+        // Pipe B / LVDS must remain completely untouched
+        for (uintptr_t reg : {kRegPipeBConf, kRegDpllB, kRegFpb0, kRegLvds, kRegPpControl, kRegDspBCntr, kRegDspBStride, kRegHTotalB, kRegVTotalB}) {
+            const uint32_t was = pipe_b_before.count(reg) ? pipe_b_before.at(reg) : 0u;
+            CHECK(io.r[reg] == was);
+        }
+
+        sdvo_pipe_a_disable(io, dev.ad, s);
+        CHECK(!s.enabled && !io.on(kRegPipeAConf) && !io.on(kRegDspACntr) && !io.on(kRegSdvob) && !io.on(kRegDpllA));
+        CHECK(dev.active_outputs == 0);
+        CHECK(io.on(kRegPipeBConf) && io.on(kRegDspBCntr) && io.on(kRegLvds));
+    }
+
+    // 4. Nokia Booklet 3G: LVDS 1280x720 on Pipe B + SDVO-B HDMI on Pipe A
+    {
+        Timing lvds_720{}, hdmi_1080{}, hdmi_720{};
+        CHECK(fb::modes::mode_cvt(1280, 720, 60, true, lvds_720));
+        CHECK(fb::modes::mode_dmt(1920, 1080, 60, false, hdmi_1080));
+        CHECK(fb::modes::mode_dmt(1280, 720, 60, false, hdmi_720));
+        const auto hdmi_edid = edid_build::make_edid(hdmi_1080, hdmi_720, true);
+
+        Model io;
+        io.firmware(lvds_720, 1280, 720, false, false, false);
+        const auto pipe_b_before = io.r;
+
+        MockSdvoI2c dev;
+        dev.output_flags = kSdvoOutTmds0;
+        dev.attached = kSdvoOutTmds0;
+        dev.hdmi_capable = true;
+        dev.expected_ddc_bus = 4; // test automatic DDC bus fallback from default 2 -> 4
+        dev.edid = hdmi_edid;
+        dev.init();
+
+        SdvoState s{};
+        CHECK(sdvo_probe(io, dev.ad, s) && s.present);
+        CHECK(s.connector == abi::ConnectorKind::kHdmi && std::strcmp(s.name, "HDMI-1") == 0 && s.is_hdmi);
+        CHECK(sdvo_detect(io, dev.ad, nullptr, s) && s.connected && s.has_hdmi_monitor && s.ddc_bus == 4 && s.edid.size() == 256);
+
+        // 1280x720@60Hz HDMI (74.25 MHz -> 2x mult, CEA VIC 4)
+        CHECK(sdvo_pipe_a_set(io, dev.ad, s, hdmi_720, 1280 * 4, 0u));
+        CHECK(dev.encode == kSdvoEncodeHdmi && dev.colorimetry == kSdvoColorimetryRgb256);
+        CHECK(dev.clock_mult == kSdvoMult2x && dev.hbuf_idx == kSdvoHbufIndexAvi && dev.hbuf_txrate == kSdvoHbufTxVsync);
+        CHECK(dev.hbuf.size() >= 17 && dev.hbuf[0] == 0x82u && dev.hbuf[7] == 4u);
+        uint8_t sum = 0;
+        for (int i = 0; i < 17; ++i) sum = static_cast<uint8_t>(sum + dev.hbuf[i]);
+        CHECK(sum == 0u);
+
+        // 1920x1080@60Hz HDMI (148.5 MHz -> 1x mult, CEA VIC 16)
+        CHECK(sdvo_pipe_a_set(io, dev.ad, s, hdmi_1080, 1920 * 4, 0x00800000u));
+        CHECK(dev.clock_mult == kSdvoMult1x && dev.hbuf[7] == 16u && io.r[kRegDspAAddr] == 0x00800000u);
+
+        // Pipe B / LVDS untouched
+        for (uintptr_t reg : {kRegPipeBConf, kRegDpllB, kRegFpb0, kRegLvds, kRegPpControl, kRegDspBCntr, kRegDspBStride, kRegHTotalB, kRegVTotalB}) {
+            const uint32_t was = pipe_b_before.count(reg) ? pipe_b_before.at(reg) : 0u;
+            CHECK(io.r[reg] == was);
+        }
+    }
 }
 
 } // namespace
@@ -194,6 +469,7 @@ int main() {
         for (uint32_t i = 0; i < table.size(); ++i) ok &= i < 0x7bfu ? table[i] == ((0x3f800000u + i * 4096u) | 1u) : table[i] == was[i];
         CHECK(ok);
     }
+    test_sdvo_dual_head(rnd);
     std::printf("panel_test: %u passed, %u failed\n", g_passed, g_failed);
     return g_failed != 0;
 }

@@ -45,6 +45,7 @@ enum class DrmOp : uint32_t {
     kJpegSubmit   = 24, // One complete baseline JPEG, including SOI and EOI.
     kRgbToYuv     = 25, // handle = linear XRGB/ARGB source, x = buffer destination, fmt = VideoFormat, y = matrix.
     kH264Encode   = 26, // No SHM queries height alignment in handle. Otherwise width, height, x=QP, cs_bytes=input+output capacity. Returns size.
+    kModeGetCrtcs = 27, // Write DrmCrtcInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
 };
 
 // kFormatCaps flags of one PipeFmt
@@ -64,6 +65,7 @@ constexpr uint32_t kDrmCapVramBo     = 1u << 1; // VRAM-backed scanout/offscreen
 constexpr uint32_t kDrmCapPageFlip   = 1u << 2; // KMS page flip & damage present
 constexpr uint32_t kDrmCap2dAccel    = 1u << 3; // 2D command stream (fill, blit, text)
 constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (VirGL/Matrox)
+constexpr uint32_t kDrmCapMultiCrtc  = 1u << 5; // Multiple display CRTCs via kModeGetCrtcs and DrmReq::target
 constexpr uint32_t kDrmCapPipe       = 1u << 9;  // Programmable pipeline commands (0x0200+), software fallback included
 constexpr uint32_t kDrmCapPipeHw     = 1u << 10; // Programmable pipeline executed by the GPU
 constexpr uint32_t kDrmCapStencil    = 1u << 8; // Hardware 24-bit Z + 8-bit stencil (Matrox G400/G450/G550)
@@ -174,6 +176,10 @@ constexpr uint32_t kReadPixelsRaw = 1u << 0;
 // file's sum differs, so a submission whose answer is not read still tells of lost work.
 constexpr uint32_t kCsSubmitLosses = 1u << 0;
 
+// kModeSetCrtc flags (DrmReq::flags)
+constexpr uint32_t kModeCrtcDisable = 1u << 0; // Turn off the target CRTC
+constexpr uint32_t kModeCrtcClone   = 1u << 1; // Mirror CRTC 0's active scanout onto the target CRTC
+
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;
 
@@ -195,7 +201,7 @@ struct alignas(8) DrmReq {
     uint32_t fmt;        // kGemFlagTexture: PipeFmt; kGemFlag2d: Fmt2d; colour buffers: 0 or the Fmt2d of a screen depth
     uint32_t levels;     // kGemFlagTexture: mip levels (0 = 1)
     uint32_t depth;      // kGemFlagTexture: depth or array layers (0 = 1); 6 * n for cube maps
-    uint32_t target;     // kGemFlagTexture: PipeTexTarget
+    uint32_t target;     // kGemFlagTexture: PipeTexTarget; KMS ops (kModeSetCrtc, kPageFlip, kModeGetModes, kModeGetEdid): CRTC index (0 = primary)
     uint32_t pitch;      // kGemFlag2d: row pitch in bytes, a multiple of the pixel size (0 = the server's choice)
                          // kGemFlagTexture: samples per texel (0 = 1), one of PipeCaps::sample_counts
 };
@@ -242,6 +248,44 @@ struct alignas(4) DrmModeInfo {
     uint16_t flags;      // kDrmModeFlag*
 };
 static_assert(sizeof(DrmModeInfo) == 32, "DrmModeInfo must be 32 bytes");
+
+enum class ConnectorKind : uint8_t {
+    kUnknown = 0,
+    kLvds    = 1,
+    kVga     = 2,
+    kDvi     = 3,
+    kHdmi    = 4,
+    kDp      = 5,
+    kEdp     = 6,
+    kTv      = 7,
+    kVirtual = 8,
+};
+
+// CRTC status flags for DrmCrtcInfo::flags
+constexpr uint32_t kCrtcFlagConnected = 1u << 0;
+constexpr uint32_t kCrtcFlagEnabled   = 1u << 1;
+constexpr uint32_t kCrtcFlagPrimary   = 1u << 2;
+constexpr uint32_t kCrtcFlagModeset   = 1u << 3;
+constexpr uint32_t kCrtcFlagClone     = 1u << 4;
+
+// Display CRTC/output descriptor returned by DrmOp::kModeGetCrtcs.
+struct alignas(4) DrmCrtcInfo {
+    uint32_t id;          // CRTC index (0 = primary)
+    uint32_t flags;       // kCrtcFlag*
+    uint32_t width;       // Active mode width (0 if disabled)
+    uint32_t height;      // Active mode height (0 if disabled)
+    uint32_t pitch;       // Active scanout pitch in bytes
+    uint32_t bpp;         // Active bits per pixel
+    uint32_t refresh_hz;  // Active refresh rate in Hz
+    uint32_t handle;      // Bound GEM handle (0 = primary scanout)
+    uint32_t x, y;        // Scanout origin in bound framebuffer
+    uint32_t preferred_w; // Preferred / EDID native width (0 if unknown)
+    uint32_t preferred_h; // Preferred / EDID native height (0 if unknown)
+    uint8_t  connector;   // ConnectorKind
+    uint8_t  pad[3];
+    char     name[12];    // Null-terminated short output name (e.g. "LVDS-1", "VGA-1", "HDMI-1")
+};
+static_assert(sizeof(DrmCrtcInfo) == 64, "DrmCrtcInfo must be 64 bytes");
 
 // GPU Command Stream opcodes (packed sequentially inside kDrmCsSubmit payload).
 // Every command starts with a 4-byte header: (op:u16, words:u16) where `words` is the

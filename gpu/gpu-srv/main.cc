@@ -226,6 +226,92 @@ bool shm_used_by_gem_bo(uint32_t shm_id) {
 }
 uint32_t     g_next_gem_handle = 1u, g_active_crtc_handle = abi::kDrmHandleScanout,
              g_drm_fence_seq = 0u, g_drm_master_pid = 0u;
+gpu::Vec<CrtcBinding> g_crtcs;
+
+static void ensure_crtcs(fb::FbDev* dev) {
+    const uint32_t n = crtc_count(dev);
+    if (g_crtcs.size() < n) (void)g_crtcs.resize(n);
+}
+
+uint32_t crtc_count(fb::FbDev* dev) {
+    if (!dev) return 0u;
+    const uint32_t n = dev->hw_crtc_count ? dev->hw_crtc_count(dev) : 1u;
+    return n ? n : 1u;
+}
+
+bool crtc_info(fb::FbDev* dev, uint32_t crtc, abi::DrmCrtcInfo& out) {
+    out = {};
+    const uint32_t n = crtc_count(dev);
+    if (!dev || crtc >= n) return false;
+    ensure_crtcs(dev);
+    if (dev->hw_crtc_info) {
+        fb::CrtcState st{};
+        if (!dev->hw_crtc_info(dev, crtc, st)) return false;
+        out.id = st.id, out.flags = st.flags;
+        out.width = st.width, out.height = st.height, out.pitch = st.pitch, out.bpp = st.bpp, out.refresh_hz = st.refresh_hz;
+        out.preferred_w = st.preferred_w, out.preferred_h = st.preferred_h;
+        out.connector = static_cast<uint8_t>(st.connector);
+        __builtin_memcpy(out.name, st.name, sizeof(out.name));
+    } else {
+        out.id = 0u;
+        out.flags = abi::kCrtcFlagConnected | (dev->width && dev->height ? abi::kCrtcFlagEnabled : 0u) |
+                    abi::kCrtcFlagPrimary | (dev->hw_set_mode ? abi::kCrtcFlagModeset : 0u);
+        out.width = dev->width, out.height = dev->height, out.pitch = dev->pitch, out.bpp = dev->bpp, out.refresh_hz = 60u;
+        out.preferred_w = dev->width, out.preferred_h = dev->height;
+        out.connector = static_cast<uint8_t>(abi::ConnectorKind::kUnknown);
+        __builtin_memcpy(out.name, "DISP-0", 7);
+    }
+    if (crtc == 0u) {
+        out.handle = g_active_crtc_handle;
+    } else if (crtc < g_crtcs.size()) {
+        out.handle = g_crtcs[crtc].handle;
+        out.x = g_crtcs[crtc].x, out.y = g_crtcs[crtc].y;
+        if (g_crtcs[crtc].clone && (out.flags & abi::kCrtcFlagEnabled)) out.flags |= abi::kCrtcFlagClone;
+    }
+    return true;
+}
+
+bool crtc_set_secondary(fb::FbDev* dev, uint32_t crtc, uint32_t w, uint32_t h, uint32_t depth,
+                        uint32_t handle, uint32_t x, uint32_t y, uint32_t pitch, uint32_t vram_off, bool clone) {
+    if (!dev || crtc == 0u || crtc >= crtc_count(dev) || !dev->hw_crtc_set_mode) return false;
+    ensure_crtcs(dev);
+    if (!dev->hw_crtc_set_mode(dev, crtc, w, h, depth, pitch, vram_off)) return false;
+    if (crtc < g_crtcs.size()) {
+        const bool enabled = w != 0u && h != 0u;
+        g_crtcs[crtc].handle = enabled ? handle : 0u;
+        g_crtcs[crtc].x = enabled ? x : 0u;
+        g_crtcs[crtc].y = enabled ? y : 0u;
+        g_crtcs[crtc].scanout_off = enabled ? vram_off : 0u;
+        g_crtcs[crtc].pitch = enabled ? pitch : 0u;
+        g_crtcs[crtc].clone = enabled && clone;
+    }
+    return true;
+}
+
+void crtc_sync_clones(fb::FbDev* dev, uint32_t vram_off, uint32_t pitch, bool vsync) {
+    if (!dev || !dev->hw_crtc_set_scanout) return;
+    const uint32_t bpp_bytes = dev->bpp >= 8u ? dev->bpp / 8u : 4u;
+    const uint32_t p = pitch ? pitch : dev->pitch;
+    for (uint32_t i = 1u; i < g_crtcs.size(); ++i) {
+        if (!g_crtcs[i].clone) continue;
+        const uint32_t off = vram_off + g_crtcs[i].y * p + g_crtcs[i].x * bpp_bytes;
+        if (dev->hw_crtc_set_scanout(dev, i, off, p, vsync)) g_crtcs[i].scanout_off = off, g_crtcs[i].pitch = p;
+    }
+}
+
+void crtc_unbind_bo(fb::FbDev* dev, uint32_t handle) {
+    if (!dev || !handle) return;
+    for (uint32_t i = 1u; i < g_crtcs.size(); ++i) {
+        if (g_crtcs[i].handle != handle) continue;
+        g_crtcs[i].handle = 0u, g_crtcs[i].x = 0u, g_crtcs[i].y = 0u;
+        if (dev->hw_crtc_set_scanout && dev->hw_crtc_set_scanout(dev, i, g_scanout, dev->pitch, false)) {
+            g_crtcs[i].scanout_off = g_scanout, g_crtcs[i].pitch = dev->pitch, g_crtcs[i].clone = true;
+        } else if (dev->hw_crtc_set_mode) {
+            (void)dev->hw_crtc_set_mode(dev, i, 0u, 0u, 0u, 0u, 0u);
+            g_crtcs[i].scanout_off = 0u, g_crtcs[i].pitch = 0u, g_crtcs[i].clone = false;
+        }
+    }
+}
 // Heap bytes of open BOs (VRAM, system memory) and their highest values since the start, for /dev/fb0/ctl
 uint64_t g_bo_bytes[2], g_bo_peak[2];
 
@@ -415,7 +501,10 @@ bool color_sys_take(abi::IoRing& ring, fb::FbDev* dev, abi::Fmt2d fmt, uint32_t 
 bool set_scanout(fb::FbDev* dev, uint64_t at, bool vsync) {
     const uint32_t off = static_cast<uint32_t>(at);
     const bool ok = at < vram_total(dev) && dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync); // no plane reads system pages
-    if (ok) g_scanout = off, g_scanout_pitch = 0;
+    if (ok) {
+        g_scanout = off, g_scanout_pitch = 0;
+        crtc_sync_clones(dev, off, dev->pitch, false);
+    }
     return ok;
 }
 
@@ -627,10 +716,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     const unsigned card = scope.card;
-    char fb_dir[24], ctl_path[32], data_path[32], modes_path[32], edid_path[32], drm_path[32];
+    char fb_dir[24], ctl_path[32], data_path[32], modes_path[32], edid_path[32], crtcs_path[32], drm_path[32];
     usr::fmt_append(fb_dir, 0, "/dev/fb%u", card);
     const size_t ctl_n = usr::fmt_append(ctl_path, 0, "%s/ctl", fb_dir), data_n = usr::fmt_append(data_path, 0, "%s/data", fb_dir);
     const size_t modes_n = usr::fmt_append(modes_path, 0, "%s/modes", fb_dir), edid_n = usr::fmt_append(edid_path, 0, "%s/edid", fb_dir);
+    const size_t crtcs_n = usr::fmt_append(crtcs_path, 0, "%s/crtcs", fb_dir);
     const size_t drm_n = usr::fmt_append(drm_path, 0, "/dev/dri/card%u", card);
     auto serve = [&](const char* path, size_t n, uint32_t flags, uint64_t tag) {
         return usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
@@ -641,6 +731,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_data = serve(data_path, data_n, 0, 101);
     const int32_t ep_modes = serve(modes_path, modes_n, 0, 106);
     const int32_t ep_edid = serve(edid_path, edid_n, 0, 107);
+    const int32_t ep_crtcs = serve(crtcs_path, crtcs_n, 0, 110);
     const int32_t ep_drm = serve(drm_path, drm_n, abi::kServeOpenNotify, 102);
     gpusrv::AudioNode audio;
     int32_t ep_audio = -1;
@@ -981,6 +1072,35 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const size_t n = (total - off < msg.len) ? (total - off) : msg.len;
                 for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(dev->edid_data[off + i]);
                 reply_code = static_cast<int32_t>(n);
+            } else if (ep == ep_crtcs && buf) {
+                gpu::Vec<char> txt;
+                auto app_s = [&](const char* s) { while (*s) (void)txt.push(*s++); };
+                auto app_u = [&](uint32_t v) {
+                    char tmp[16]{}; size_t n = usr::append_uint(tmp, 0, v);
+                    for (size_t i = 0; i < n; ++i) (void)txt.push(tmp[i]);
+                };
+                const uint32_t count = crtc_count(dev);
+                for (uint32_t i = 0; i < count; ++i) {
+                    abi::DrmCrtcInfo ci{};
+                    if (!crtc_info(dev, i, ci)) continue;
+                    app_u(ci.id), (void)txt.push(' '), app_s(ci.name[0] ? ci.name : "DISP");
+                    app_s((ci.flags & abi::kCrtcFlagConnected) ? " connected" : " disconnected");
+                    app_s((ci.flags & abi::kCrtcFlagEnabled) ? " enabled" : " disabled");
+                    if (ci.flags & abi::kCrtcFlagPrimary) app_s(" primary");
+                    if (ci.flags & abi::kCrtcFlagClone) app_s(" clone");
+                    app_s(" "), app_u(ci.width), (void)txt.push('x'), app_u(ci.height);
+                    (void)txt.push('@'), app_u(ci.refresh_hz ? ci.refresh_hz : 60u);
+                    app_s(" pitch="), app_u(ci.pitch);
+                    if (ci.preferred_w && ci.preferred_h)
+                        app_s(" pref="), app_u(ci.preferred_w), (void)txt.push('x'), app_u(ci.preferred_h);
+                    app_s(" bo="), app_u(ci.handle), (void)txt.push('+'), app_u(ci.x), (void)txt.push(','), app_u(ci.y);
+                    (void)txt.push('\n');
+                }
+                const size_t total = txt.size();
+                const size_t off = msg.file_offset < total ? static_cast<size_t>(msg.file_offset) : total;
+                const size_t n = (total - off < msg.len) ? (total - off) : msg.len;
+                for (size_t i = 0; i < n; ++i) buf[i] = txt[off + i];
+                reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_drm && buf) {
                 DrmClientCtx* cctx = drm_file_of(msg, reply_code);
                 if (cctx) {
@@ -1140,6 +1260,43 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_code = abi::kErrInval;
                     }
+                } else if (starts_with(buf, msg.len, "crtc ")) {
+                    size_t pos = 5;
+                    const uint32_t cid = parse_dec(buf, msg.len, &pos);
+                    while (pos < msg.len && buf[pos] == ' ') ++pos;
+                    const size_t rem = pos < msg.len ? msg.len - pos : 0u;
+                    bool ok = false;
+                    if (cid < crtc_count(dev)) {
+                        if (starts_with(buf + pos, rem, "detect")) {
+                            ok = dev->hw_crtc_detect ? dev->hw_crtc_detect(dev, cid) : true;
+                        } else if (starts_with(buf + pos, rem, "off")) {
+                            ok = cid > 0u && crtc_set_secondary(dev, cid, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, false);
+                        } else if (starts_with(buf + pos, rem, "clone")) {
+                            abi::DrmCrtcInfo ci{};
+                            if (cid > 0u && crtc_info(dev, cid, ci)) {
+                                // Prefer exact primary resolution for a 1:1 clone, else a smaller mode that fits.
+                                uint32_t cw = dev->width, ch = dev->height;
+                                if (!crtc_set_secondary(dev, cid, cw, ch, dev->depth(), 0u, 0u, 0u, dev->pitch, g_scanout, true)) {
+                                    cw = ci.preferred_w && ci.preferred_w <= dev->width ? ci.preferred_w : dev->width;
+                                    ch = ci.preferred_h && ci.preferred_h <= dev->height ? ci.preferred_h : dev->height;
+                                    ok = crtc_set_secondary(dev, cid, cw, ch, dev->depth(), 0u, 0u, 0u, dev->pitch, g_scanout, true);
+                                } else {
+                                    ok = true;
+                                }
+                            }
+                        } else {
+                            const uint32_t mw = parse_dec(buf, msg.len, &pos);
+                            const uint32_t mh = parse_dec(buf, msg.len, &pos);
+                            const uint32_t md = parse_dec(buf, msg.len, &pos);
+                            if (cid == 0u) {
+                                ok = set_mode(dev, mw, mh, md);
+                                if (ok) g_active_crtc_handle = 0u;
+                            } else if (mw && mh && mw <= dev->width && mh <= dev->height) {
+                                ok = crtc_set_secondary(dev, cid, mw, mh, md ? md : dev->depth(), 0u, 0u, 0u, dev->pitch, g_scanout, true);
+                            }
+                        }
+                    }
+                    reply_code = ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
                 } else if (starts_with(buf, msg.len, "cursor_shape ") || starts_with(buf, msg.len, "cursor ")) {
                     static uint8_t cur_asset[1280]{};
                     static size_t cur_asset_len = 0;

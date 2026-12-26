@@ -46,6 +46,10 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
     (void)out.fmt(" plane=%08x base=%08x stat=%08x pipeconf=%08x pfit=%08x pp=%08x pwm=%08x fw3=%08x first=%08x", io.rd(kRegDspBCntr),
                   io.rd(kRegDspBAddr), io.rd(pipe_stat_reg(Pipe::kB)), io.rd(kRegPipeBConf), io.rd(kRegPfitCtrl), io.rd(kRegPpStatus),
                   io.rd(kRegBlcPwm), io.rd(kRegFwBlc3), self->pixels[d->scanout_vram_off / 4u]);
+    if (d->sdvo.present) {
+        (void)out.fmt(" sdvo=%s:%s:%s:%ux%u", d->sdvo.name, d->sdvo.connected ? "conn" : "disc",
+                      d->sdvo.enabled ? "on" : "off", d->sdvo.width, d->sdvo.height);
+    }
     pvr::sgx::append_status(out, d->sgx, d->sgx_pipe);
 }
 

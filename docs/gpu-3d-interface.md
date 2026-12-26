@@ -1071,6 +1071,23 @@ Clients use card `GPU_CARD` from the environment, 0 without it: libGL, libvk, `D
 `/dev/dri/card$GPU_CARD` and `/dev/fb$GPU_CARD`. libGL uses wm-srv only on card 0, where the desktop is. Programs that
 follow the console, wm-srv among them, keep card 0. `GPU_CARD=1 gldemo` draws on the second card.
 
+### Multiple CRTCs per card
+
+Drivers that drive more than one display pipe implement `FbDev::hw_crtc_count`, `hw_crtc_info`, `hw_crtc_get_modes`,
+`hw_crtc_get_edid`, `hw_crtc_set_mode`, `hw_crtc_set_scanout` and `hw_crtc_detect` (`gpu/drivers/fb_drv.h`). When a
+driver reports more than one CRTC, `kGetResources` advertises `kDrmCapMultiCrtc`.
+
+- `DrmOp::kModeGetCrtcs` writes an array of `DrmCrtcInfo` (64 bytes each: id, connector kind, name, flags, active and
+  preferred geometry, bound GEM handle and scanout origin) into client SHM; single-CRTC drivers synthesize one entry for
+  CRTC 0.
+- `DrmReq::target` selects the CRTC index (`0` = primary) on `kModeGetModes`, `kModeGetEdid`, `kModeSetCrtc` and
+  `kPageFlip`. `kModeCrtcDisable` turns off a secondary CRTC; `kModeCrtcClone` (or `handle = 0`) mirrors CRTC 0's active
+  scanout and follows its page flips; binding a VRAM GEM BO with `(x, y)` drives an independent or extended viewport.
+- `/dev/fbN/crtcs` lists all CRTCs as text; `/dev/fbN/ctl` accepts `crtc <id> detect`, `crtc <id> clone`,
+  `crtc <id> <width> <height> [depth]` and `crtc <id> off`.
+- `intel-poulsbo` exposes CRTC 0 (built-in LVDS on Pipe B) and CRTC 1 (external SDVO-B on Pipe A: VGA on Sony VAIO P,
+  HDMI/DVI with CEA-861 AVI InfoFrames on Nokia Booklet 3G).
+
 ## Clients
 
 A client of gpu-srv is an open of `/dev/dri/cardN`, not a process. The server serves the path with `kServeOpenNotify`,

@@ -15,6 +15,7 @@
 #include "drivers/pvr-sgx/ring_host.h"
 #include "gtt.h"
 #include "panel.h"
+#include "sdvo.h"
 
 
 #pragma once
@@ -61,6 +62,10 @@ struct PoulsboDev {
     gpu::Vec<uint8_t> edid;
     uint32_t        scanout_vram_off = 0;
 
+    // External SDVO-B output on Pipe A (VGA on Sony VAIO P, HDMI on Nokia Booklet 3G)
+    VbtSdvo         vbt_sdvo_info{};
+    SdvoState       sdvo{};
+
     // Hardware 64x64 ARGB8888 cursor (Poulsbo requires physical address in CUR*BASE)
     uintptr_t       cursor_va = 0;
     uint32_t        cursor_pa = 0;
@@ -95,8 +100,17 @@ uint32_t psb_map_stolen(PoulsboDev& d, uint32_t bdf);
 bool psb_alloc_vram(PoulsboDev& d);
 void psb_log_display(PoulsboDev& d, const char* when);
 void psb_find_panel(PoulsboDev& d);
+void psb_init_sdvo(PoulsboDev& d);
 void psb_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
 bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
+uint32_t psb_crtc_count(FbDev* self);
+bool psb_crtc_info(FbDev* self, uint32_t crtc, CrtcState& out);
+void psb_crtc_get_modes(FbDev* self, uint32_t crtc, gpu::Vec<abi::DrmModeInfo>& out);
+bool psb_crtc_get_edid(FbDev* self, uint32_t crtc, const uint8_t*& data, size_t& len);
+bool psb_crtc_set_mode(FbDev* self, uint32_t crtc, uint32_t width, uint32_t height,
+                       uint32_t depth, uint32_t pitch, uint32_t vram_off);
+bool psb_crtc_set_scanout(FbDev* self, uint32_t crtc, uint32_t vram_off, uint32_t pitch, bool vsync);
+bool psb_crtc_detect(FbDev* self, uint32_t crtc);
 bool psb_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool psb_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
 bool psb_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
