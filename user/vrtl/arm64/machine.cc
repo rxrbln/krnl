@@ -40,8 +40,10 @@ bool Machine::load(const Image& kernel, const Image& initrd, const char* cmdline
         }
         if (magic != kImageMagicValue) return fputs("vrtl: the kernel is neither an ELF file nor an AArch64 Linux image\n", stderr), false;
         if (!bytes) offset = kOldTextOffset;
-        entry = kRam + offset, end = entry + (bytes > kernel.size ? bytes : kernel.size);
-        if (offset > _vm.ram_size() || !_vm.copy_to(entry, kernel.data, kernel.size)) return fputs("vrtl: the kernel does not fit the memory\n", stderr), false;
+        const uint64_t span = bytes > kernel.size ? bytes : kernel.size;
+        if (offset > _vm.ram_size() || span > _vm.ram_size() - offset) return fputs("vrtl: the kernel does not fit the memory\n", stderr), false;
+        entry = kRam + offset, end = entry + span;
+        if (!_vm.copy_to(entry, kernel.data, kernel.size)) return fputs("vrtl: the kernel does not fit the memory\n", stderr), false;
     }
     const std::vector<uint8_t> tree = device_tree(cmdline, initrd);
     uint64_t tree_at = 0;

@@ -499,14 +499,31 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             }
             return true;
         }
-        if (bytes != 4 || !_b.wide) return false;
-        // 32-bit DIV/IDIV on 64-bit host: EDX:EAX / divisor -> EAX = q, EDX = r; retry on div-by-zero or overflow.
-        const Value div_raw = get(place(in), 4, in.rex);
-        Block* const nz = _b.block();
-        _b.br(is(::Op::Eq, div_raw, _b.c(0)), retry(), nz, 1);
-        _b.bb = nz;
-        const Value num = _b.op(::Op::Or, reg(kAx, 4, true), _b.op(::Op::Shl, reg(kDx, 4, true), _b.c(32)));
+        if ((bytes != 4 && bytes != 8) || !_b.wide) return false;
         const bool sign = which == 7;
+        const Value div_raw = get(place(in), bytes, in.rex);
+        Block* const nz = _b.block();
+        _b.br(is(::Op::Eq, div_raw, bytes == 8 ? _b.c64(0) : _b.c(0)), retry(), nz, 1);
+        _b.bb = nz;
+        if (bytes == 8) {
+            // 64-bit DIV/IDIV fast path: RDX == 0 (unsigned) or RDX == sign-ext(RAX) (signed); retry on 128-bit or INT64_MIN / -1.
+            const Value lo = reg(kAx, 8, true), hi = reg(kDx, 8, true);
+            const Value fast = sign ? _b.op(::Op::And, is(::Op::Eq, hi, _b.op(::Op::ShrA, lo, _b.c(63))),
+                                            _b.op(::Op::Xor, _b.op(::Op::And, is(::Op::Eq, lo, _b.word(static_cast<intptr_t>(1ull << 63))),
+                                                                   is(::Op::Eq, div_raw, _b.word(-1))),
+                                                  _b.c(1)))
+                                    : is(::Op::Eq, hi, _b.c64(0));
+            Block* const ok = _b.block();
+            _b.br(fast, ok, retry(), RirBuilder::kLikely);
+            _b.bb = ok;
+            const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, lo, div_raw);
+            const Value r = _b.op(::Op::Sub, lo, _b.op(::Op::Mul, q, div_raw));
+            set_reg(kAx, 8, q, true);
+            set_reg(kDx, 8, r, true);
+            return true;
+        }
+        // 32-bit DIV/IDIV on 64-bit host: EDX:EAX / divisor -> EAX = q, EDX = r; retry on div-by-zero or overflow.
+        const Value num = _b.op(::Op::Or, reg(kAx, 4, true), _b.op(::Op::Shl, reg(kDx, 4, true), _b.c(32)));
         const Value den = sign ? _b.sext(div_raw, 4) : div_raw;
         if (sign) {
             // Avoid host INT64_MIN / -1 trap (cannot fit in 32-bit quotient anyway).
@@ -714,7 +731,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         const Value bit = op == 0xBC ? _b.op(::Op::Ctz, v, bits)
                                      : (in.rep == 0xF3 ? _b.op(::Op::Clz, v, bits) : _b.op(::Op::Sub, _b.c(bits - 1u), _b.op(::Op::Clz, v, bits)));
         const Value zres = in.rep == 0xF3 ? _b.c(bits) : gpr(in.reg);
-        set_reg(in.reg, gpr_bytes(), _b.select(is(::Op::Ne, v, _b.c(0)), _b.zext(bit, bytes), zres), true);
+        set_reg(in.reg, gpr_bytes(), _b.select(is(::Op::Ne, v, bytes == 8 ? _b.c64(0) : _b.c(0)), _b.zext(bit, bytes), zres), true);
         return true;
     }
     default: return (_shape.direct & 8u) && plain_sse(n);
@@ -732,7 +749,9 @@ bool Lowering::supports_sse(const Insn& in) const {
     if (op == 0x2E || op == 0x2F) return true;
     if ((op == 0x57 || (p66 && op == 0xEF)) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
     if (!_mode64) return false;
-    if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 || (op >= 0x54 && op <= 0x57) || (p66 && (op == 0x6F || op == 0x7F))) return true;
+    if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 || (op >= 0x54 && op <= 0x57) ||
+        op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F ||
+        (p66 && (op == 0x6F || op == 0x7F))) return true;
     if (!p66) return false;
     switch (op) {
     case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6A: // PUNPCK*
@@ -850,6 +869,24 @@ bool Lowering::plain_sse(const JitInsn& n) {
         if (_xmm_slot[r]) _b.fstore(8, _xmm_slot[r], _b.f64(0));
         else zero_q(xmm_off(r));
         zero_q(xmm_off(r) + 8u);
+        return true;
+    }
+    if (op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F) { // SQRT/ADD/MUL/SUB/MIN/DIV/MAX PS/PD
+        const bool pd = in.p66;
+        const uint32_t fb = pd ? 8u : 4u, lanes = pd ? 2u : 4u;
+        const u8 fty = pd ? IT_F64 : IT_F32;
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value dst = xmm_ptr(r);
+        const ::Op fo = op == 0x58 ? ::Op::FAdd : op == 0x59 ? ::Op::FMul : op == 0x5C ? ::Op::FSub :
+                        op == 0x5D ? ::Op::FMin : op == 0x5E ? ::Op::FDiv : ::Op::FMax;
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+            const uint32_t off = lane * fb;
+            const Value sp = off ? _b.at(src, off) : src;
+            const Value dp = off ? _b.at(dst, off) : dst;
+            const Value bv = _b.fload(fb, sp);
+            const Value rv = op == 0x51 ? _b.funary(::Op::FSqrt, bv, fty) : _b.fop(fo, _b.fload(fb, dp), bv, fty);
+            _b.fstore(fb, dp, rv);
+        }
         return true;
     }
     if (op == 0x74 || op == 0x75 || op == 0x76) { // PCMPEQB / W / D (64-bit SWAR)

@@ -24,9 +24,8 @@ void VirtioWorkers::work() {
     for (;;) {
         const uint32_t seen = _work.count();
         bool any = false;
-        for (uint32_t k = 0; k < nq; ++k) {
-            const uint32_t i = (start + k) % nq;
-            if (!take(i, chain)) continue;
+        auto drain = [&](uint32_t i) -> bool {
+            if (!take(i, chain)) return false;
             any = true;
             uint32_t pending = 0;
             for (;;) {
@@ -34,6 +33,16 @@ void VirtioWorkers::work() {
                 const size_t written = request(i, chain);
                 if (!finish_and_take(i, head, written, chain, pending)) break;
             }
+            return true;
+        };
+        uint32_t mask = nq <= 32u ? __atomic_exchange_n(&_notified, 0u, __ATOMIC_ACQ_REL) : 0u;
+        while (mask) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(mask));
+            mask &= mask - 1u;
+            if (i < nq) (void)drain(i);
+        }
+        if (!any) {
+            for (uint32_t k = 0; k < nq; ++k) (void)drain((start + k) % nq);
         }
         if (any) {
             start = (start + 1u) % nq;
@@ -70,8 +79,8 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
         Virtqueue& q = queue(i);
         Guard guard(q.mutex);
         q.put(_vm, head, written);
-        q.publish(_vm);
         if (++pending >= kMaxBatch) {
+            q.publish(_vm);
             interrupt(i);
             pending = 0;
         }
@@ -80,6 +89,7 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
             return true;
         }
         if (pending) {
+            q.publish(_vm);
             interrupt(i);
             pending = 0;
         }

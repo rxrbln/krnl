@@ -23,6 +23,10 @@ uint64_t low(uint32_t bytes) { return bytes == 8 ? ~0ull : (1ull << bytes * 8u) 
 
 #ifdef __SIZEOF_INT128__
 uint64_t udiv128_64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t& rem) {
+    if (!hi) {
+        rem = lo % d;
+        return lo / d;
+    }
     uint64_t q = 0, r = hi;
     for (uint32_t i = 0; i < 64; ++i) {
         const uint64_t carry = r >> 63;
@@ -1691,9 +1695,9 @@ bool Interpreter::run(uint64_t until, bool masked) {
         if (!_machine.vm().software() || _jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
     } else if (_g.cr0 != _tlb_cr0) {
         _tlb_cr0 = _g.cr0;
-        if (!_machine.vm().software()) _jit.invalidate_code();
+        if (!_machine.vm().software()) _jit.invalidate_verified();
     } else if (!_machine.vm().software()) {
-        _jit.invalidate_code();
+        _jit.invalidate_verified();
     }
     _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : _g.cs.attrib & kSegDefault32 ? 4 : 2;
     _stack = _mode == 8 ? 8 : _g.ss.attrib & kSegDefault32 ? 4 : 2;

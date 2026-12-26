@@ -331,14 +331,27 @@ int Share::locate(Id id, Id& directory, std::string& name) {
 }
 
 int Share::attributes(Id id, struct stat& st) {
-    std::string path;
     Paths paths(*this, false);
+#if defined(__linux__)
+    if (id == kRoot) return result(fstat(_root_fd, &st));
+    Id parent_id = kRoot;
+    std::string leaf;
+    const int error = locate(id, parent_id, leaf);
+    if (error != ENOENT) {
+        if (error) return error;
+        DirFdPtr dir;
+        if (const int derr = dir_fd_of(parent_id, dir)) return derr;
+        return result(fstatat(dir->fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW));
+    }
+#else
+    std::string path;
     const int error = path_of(id, path);
     if (error != ENOENT) {
         if (error) return error;
         if (const int sym_err = verify_no_symlinks(path, false)) return sym_err;
         return look(id, path, st);
     }
+#endif
     std::vector<std::weak_ptr<ShareFile>> files;
     {
         Guard guard(_mutex);
@@ -500,54 +513,102 @@ int Share::create(Id directory, std::string_view name, int flags, uint32_t mode,
 }
 
 int Share::make_directory(Id directory, std::string_view name, uint32_t mode, Owner /*owner*/, Id& id, struct stat& st) {
-    std::string path;
     if (_read_only) return EROFS;
+    if (!is_name(name)) return EINVAL;
     Paths paths(*this, true);
+#if defined(__linux__)
+    DirFdPtr dir;
+    if (const int error = dir_fd_of(directory, dir)) return error;
+    const std::string leaf(name);
+    if (mkdirat(dir->fd, leaf.c_str(), mode & kFilePermissions) != 0) return errno;
+    if ((mode & kDirPermissions) != (mode & kFilePermissions) && fchmodat(dir->fd, leaf.c_str(), mode & kDirPermissions, 0) != 0 && errno != ENOSYS) return errno;
+    if (fstatat(dir->fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return errno;
+    return enter_stat(directory, name, st, id);
+#else
+    std::string path;
     if (const int error = path_in(directory, name, path)) return error;
     if (const int error = verify_no_symlinks(path, false)) return error;
     if (mkdir(path.c_str(), mode & kFilePermissions) != 0) return errno;
     if ((mode & kDirPermissions) != (mode & kFilePermissions) && chmod(path.c_str(), mode & kDirPermissions) != 0 && errno != ENOSYS) return errno;
     return enter(directory, name, path, id, st);
+#endif
 }
 
 int Share::make_link(Id directory, std::string_view name, const std::string& target, Id& id, struct stat& st) {
-    std::string path;
     if (_read_only) return EROFS;
+    if (!is_name(name)) return EINVAL;
     Paths paths(*this, true);
+#if defined(__linux__)
+    DirFdPtr dir;
+    if (const int error = dir_fd_of(directory, dir)) return error;
+    const std::string leaf(name);
+    if (symlinkat(target.c_str(), dir->fd, leaf.c_str()) != 0) return errno;
+    if (fstatat(dir->fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return errno;
+    return enter_stat(directory, name, st, id);
+#else
+    std::string path;
     if (const int error = path_in(directory, name, path)) return error;
     if (const int error = verify_no_symlinks(path, false)) return error;
     if (symlink(target.c_str(), path.c_str()) != 0) return errno;
     return enter(directory, name, path, id, st);
+#endif
 }
 
 int Share::read_link(Id id, std::string& target) {
-    std::string path;
     Paths paths(*this, false);
+    target.resize(abi::kPathMax);
+#if defined(__linux__)
+    Id parent_id = kRoot;
+    std::string leaf;
+    if (const int error = locate(id, parent_id, leaf)) return error;
+    DirFdPtr dir;
+    if (const int error = dir_fd_of(parent_id, dir)) return error;
+    const ssize_t n = readlinkat(dir->fd, leaf.c_str(), target.data(), target.size());
+#else
+    std::string path;
     if (const int error = path_of(id, path)) return error;
     if (const int error = verify_no_symlinks(path, false)) return error;
-    target.resize(abi::kPathMax);
     const ssize_t n = readlink(path.c_str(), target.data(), target.size());
+#endif
     if (n < 0) return errno;
     target.resize(static_cast<size_t>(n));
     return 0;
 }
 
 int Share::remove(Id directory, std::string_view name, bool is_directory) {
-    std::string path;
     if (_read_only) return EROFS;
+    if (!is_name(name)) return EINVAL;
     Paths paths(*this, true);
+#if defined(__linux__)
+    DirFdPtr dir;
+    if (const int error = dir_fd_of(directory, dir)) return error;
+    const std::string leaf(name);
+    if (unlinkat(dir->fd, leaf.c_str(), is_directory ? AT_REMOVEDIR : 0) != 0) return errno;
+#else
+    std::string path;
     if (const int error = path_in(directory, name, path)) return error;
     if (const int error = verify_no_symlinks(path, false)) return error;
     if ((is_directory ? rmdir(path.c_str()) : unlink(path.c_str())) != 0) return errno;
+#endif
     detach(directory, name);
     return 0;
 }
 
 int Share::rename(Id from, std::string_view name, Id to, std::string_view new_name, bool replace) {
-    std::string old_path, new_path;
     struct stat st{};
     if (_read_only) return EROFS;
+    if (!is_name(name) || !is_name(new_name)) return EINVAL;
     Paths paths(*this, true);
+#if defined(__linux__)
+    if (from == to && name == new_name) return 0;
+    DirFdPtr old_dir, new_dir;
+    if (const int error = dir_fd_of(from, old_dir)) return error;
+    if (const int error = dir_fd_of(to, new_dir)) return error;
+    const std::string old_leaf(name), new_leaf(new_name);
+    if (!replace && fstatat(new_dir->fd, new_leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) return EEXIST;
+    if (renameat(old_dir->fd, old_leaf.c_str(), new_dir->fd, new_leaf.c_str()) != 0) return errno;
+#else
+    std::string old_path, new_path;
     if (const int error = path_in(from, name, old_path)) return error;
     if (const int error = path_in(to, new_name, new_path)) return error;
     if (const int error = verify_no_symlinks(old_path, false)) return error;
@@ -556,6 +617,7 @@ int Share::rename(Id from, std::string_view name, Id to, std::string_view new_na
     if (new_path.size() > old_path.size() && new_path[old_path.size()] == '/' && new_path.compare(0, old_path.size(), old_path) == 0) return EINVAL;
     if (!replace && lstat(new_path.c_str(), &st) == 0) return EEXIST;
     if (::rename(old_path.c_str(), new_path.c_str()) != 0) return errno;
+#endif
     detach(to, new_name);
     Id left = 0;
     {
@@ -592,8 +654,19 @@ int Share::list(Id id, const std::string& path, std::vector<ShareEntry>& entries
     entries.push_back({"..", st.st_ino, S_IFDIR});
     while (const dirent* e = readdir(d)) {
         if (!is_name(e->d_name)) continue;
-        const uint32_t mode = e->d_type == DT_DIR ? S_IFDIR : e->d_type == DT_REG ? S_IFREG : 0u;
-        entries.push_back({e->d_name, 0, mode});
+        uint32_t mode = e->d_type == DT_DIR ? S_IFDIR : e->d_type == DT_REG ? S_IFREG : 0u;
+        ino_t ino = 0;
+#if defined(__linux__)
+        if (!mode) {
+            if (e->d_type == DT_LNK) mode = S_IFLNK;
+            else if (e->d_type == DT_FIFO) mode = S_IFIFO;
+            else if (e->d_type == DT_SOCK) mode = S_IFSOCK;
+            else if (e->d_type == DT_CHR) mode = S_IFCHR;
+            else if (e->d_type == DT_BLK) mode = S_IFBLK;
+        }
+        if (mode) ino = e->d_ino;
+#endif
+        entries.push_back({e->d_name, ino, mode});
     }
     closedir(d);
     return 0;

@@ -679,6 +679,7 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
     _exit_code = 0;
     _free_maps.clear();
     _exec_maps.clear();
+    _dirty_exec.clear();
     if (_mode64 && !arena_base && sizeof(uintptr_t) < 8) return fprintf(stderr, "vrtl: 64-bit ELF requires a 64-bit host\n"), false;
 
     if (arena_base) {
@@ -749,9 +750,19 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
     fill_random(rand16, sizeof(rand16));
     uint64_t rand_va = 0, plat_va = 0, execfn_va = 0;
     const char* plat = platform_for(arch);
+    const char* execfn = path;
+    if (!_sysroot.empty()) {
+        if (strncmp(path, _sysroot.c_str(), _sysroot.size()) == 0 && (path[_sysroot.size()] == '/' || path[_sysroot.size()] == '\0'))
+            _exe_path = path[_sysroot.size()] ? std::string(path + _sysroot.size()) : std::string("/");
+        else {
+            const char* base = strrchr(path, '/');
+            _exe_path = std::string("/") + (base ? base + 1 : path);
+        }
+        execfn = _exe_path.c_str();
+    }
     if (!push_bytes(rand16, sizeof(rand16), rand_va) ||
         !push_bytes(plat, strlen(plat) + 1u, plat_va) ||
-        !push_bytes(path, strlen(path) + 1u, execfn_va)) return false;
+        !push_bytes(execfn, strlen(execfn) + 1u, execfn_va)) return false;
 
     std::vector<uint64_t> argv_vas, envp_vas;
     for (int i = 0; i < argc; ++i) {
@@ -840,8 +851,10 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
     bool fresh_zero = false;
     if (fixed && addr) {
         if (!_mode64) addr &= 0xFFFFFFFFu;
-        va = page_down(addr);
+        if (addr & (kPage - 1u)) return -EINVAL;
+        va = addr;
         if (!va || va > _arena_size || span > _arena_size - va) return -ENOMEM;
+        if (unmap_exec_overlap(va, va + span)) _code_dirty = true, _dirty_exec.push_back({va, va + span});
     } else {
         // First try to recycle a freed VA hole before growing _mmap_top downward.
         for (size_t i = 0; i < _free_maps.size(); ++i) {
@@ -877,6 +890,7 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
     if (prot & 4) {
         note_exec_map(va, va + span);
         _code_dirty = true;
+        _dirty_exec.push_back({va, va + span});
     }
     return static_cast<int64_t>(va);
 }
@@ -887,8 +901,11 @@ int64_t LinuxAbi::sys_munmap(uint64_t addr, uint64_t len) {
     uint64_t end = 0;
     const uint64_t start = page_down(addr);
     if (addr > ~uint64_t{0} - len || !page_up_checked(addr + len, end) || start >= _arena_size || end > _arena_size) return -EINVAL;
-    if (unmap_exec_overlap(start, end)) _code_dirty = true;
+    if (unmap_exec_overlap(start, end)) _code_dirty = true, _dirty_exec.push_back({start, end});
     if (start >= _mmap_top && end <= _mmap_hi && start < end) {
+#if defined(__linux__) && defined(MADV_DONTNEED)
+        if (_arena_mmap) (void)madvise(_host_base + static_cast<uintptr_t>(start), static_cast<size_t>(end - start), MADV_DONTNEED);
+#endif
         _free_maps.push_back({start, end});
         // Coalesce adjacent freed regions so repeated mmap/munmap doesn't fragment the arena.
         for (size_t i = _free_maps.size(); i > 1; --i) {
@@ -916,6 +933,7 @@ int64_t LinuxAbi::sys_mprotect(uint64_t addr, uint64_t len, int prot) {
     if (prot & 4) {
         note_exec_map(start, end);
         _code_dirty = true;
+        _dirty_exec.push_back({start, end});
     }
     return 0;
 }
@@ -928,6 +946,11 @@ int64_t LinuxAbi::sys_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_l
     if (!(flags & 1u)) return -ENOMEM;
     const uint8_t* const src = guest_slice(old_addr, old_len);
     if (!src) return -EFAULT;
+    if (flags & 2u) {
+        const uint64_t na = _mode64 ? new_addr : static_cast<uint32_t>(new_addr);
+        const uint64_t oa = _mode64 ? old_addr : static_cast<uint32_t>(old_addr);
+        if ((na & (kPage - 1u)) || (na < oa + old_span && oa < na + new_span)) return -EINVAL;
+    }
     const int64_t dst_va = sys_mmap((flags & 2u) ? new_addr : 0, new_len, 3, kLinuxMapAnon | ((flags & 2u) ? kLinuxMapFixed : 0), -1, 0);
     if (dst_va < 0) return dst_va;
     uint8_t* const dst = guest_slice(static_cast<uint64_t>(dst_va), old_len);
@@ -971,7 +994,7 @@ int64_t LinuxAbi::sys_fcntl(int fd, int cmd, uint64_t arg) {
     if (cmd == 1) return ret_errno(fcntl(hfd, F_GETFD));
     if (cmd == 2) return ret_errno(fcntl(hfd, F_SETFD, static_cast<int>(arg)));
     if (cmd == 3) return ret_errno(fcntl(hfd, F_GETFL));
-    if (cmd == 4) return ret_errno(fcntl(hfd, F_SETFL, translate_open_flags(static_cast<uint32_t>(arg), alt_open_bits)));
+    if (cmd == 4) return hfd <= 2 ? 0 : ret_errno(fcntl(hfd, F_SETFL, translate_open_flags(static_cast<uint32_t>(arg), alt_open_bits)));
     if (cmd == 1030) return sys_dup(fd, static_cast<int>(arg), true);
     return -EINVAL;
 }

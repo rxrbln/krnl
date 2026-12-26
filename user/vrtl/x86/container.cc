@@ -120,6 +120,8 @@ std::string text(const usr::Json::Node* v) {
     return s;
 }
 
+bool has_nul(const std::string& s) { return s.find('\0') != std::string::npos; }
+
 void Container::add_volume(const std::string& directory, const std::string& path, bool read_only) {
     char name[24];
     snprintf(name, sizeof(name), "volume%zu", shares.size());
@@ -174,12 +176,23 @@ bool Container::read_bundle(const usr::Json& json) {
     const usr::Json::Node *config = json.root(), *process = json.get(config, "process"), *user = json.get(process, "user"), *files = json.get(config, "root");
     auto is_true = [](const usr::Json::Node* v) { return v && v->type == usr::Json::Type::kBool && v->text[0] == 't'; };
     if (program.arguments.empty())
-        for (const auto* v = json.first(json.get(process, "args")); v; v = json.next(v)) program.arguments.push_back(text(v));
+        for (const auto* v = json.first(json.get(process, "args")); v; v = json.next(v)) {
+            const std::string s = text(v);
+            if (has_nul(s)) return fputs("vrtl: invalid NUL byte in config.json\n", stderr), false;
+            program.arguments.push_back(s);
+        }
     std::vector<std::string> variables;
-    for (const auto* v = json.first(json.get(process, "env")); v; v = json.next(v)) variables.push_back(text(v));
+    for (const auto* v = json.first(json.get(process, "env")); v; v = json.next(v)) {
+        const std::string s = text(v);
+        if (has_nul(s)) return fputs("vrtl: invalid NUL byte in config.json\n", stderr), false;
+        variables.push_back(s);
+    }
     variables.insert(variables.end(), program.variables.begin(), program.variables.end());
     program.variables = std::move(variables);
-    if (program.directory.empty()) program.directory = text(json.get(process, "cwd"));
+    if (program.directory.empty()) {
+        program.directory = text(json.get(process, "cwd"));
+        if (has_nul(program.directory)) return fputs("vrtl: invalid NUL byte in config.json\n", stderr), false;
+    }
     uint64_t uid = 0, gid = 0;
     if (program.user.empty() && usr::Json::number(json.get(user, "uid"), uid)) {
         char numbers[48];
@@ -187,7 +200,10 @@ bool Container::read_bundle(const usr::Json& json) {
         snprintf(numbers, sizeof(numbers), "%llu:%llu", static_cast<unsigned long long>(uid), static_cast<unsigned long long>(gid));
         program.user = numbers;
     }
-    if (const std::string name = text(json.get(config, "hostname")); !name.empty() && program.host_name == Program().host_name) program.host_name = name;
+    if (const std::string name = text(json.get(config, "hostname")); !name.empty() && program.host_name == Program().host_name) {
+        if (has_nul(name)) return fputs("vrtl: invalid NUL byte in config.json\n", stderr), false;
+        program.host_name = name;
+    }
     if (is_true(json.get(files, "readonly"))) program.flags |= AGENT_READ_ONLY;
     const std::string path = text(json.get(files, "path"));
     if (has_dotdot(path) || is_root_path(path) || (!allow_bundle_mounts && !path.empty() && path[0] == '/')) {

@@ -18,8 +18,10 @@ void Nat::send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* 
     wr_be16(h, sport), wr_be16(h + 2, dport);
     wr_be16(h + 4, static_cast<uint16_t>(all));
     wr_be16(h + 6, 0);
-    const uint16_t c = fold(sum(data, n, sum(h, sizeof(h), pseudo(src, dst, kUdpProto, all))));
-    wr_be16(h + 6, c ? c : 0xFFFFu);
+    if (!_link.completes_checksums()) {
+        const uint16_t c = fold(sum(data, n, sum(h, sizeof(h), pseudo(src, dst, kUdpProto, all))));
+        wr_be16(h + 6, c ? c : 0xFFFFu);
+    }
     send_ip(src, kUdpProto, h, sizeof(h), data, n, dst);
 }
 
@@ -43,6 +45,7 @@ void Nat::udp(const Packet& p) {
         if (const auto it = _udp_peers.find(sport); it != _udp_peers.end())
             pub_loopback = it->second.ip == kLoopback && it->second.port == dport;
     }
+    if (p.dst == kDns && dport != 53u) return;
     const uint32_t to = pub_loopback ? kLoopback : host_address(p.dst);
     if ((own && p.dst != kRouter && p.dst != kDns) || !to || to == kBroadcast || to >> 28 == 14) return; // no broadcasts and multicasts
     const uint32_t alias = own ? p.dst : 0;

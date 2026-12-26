@@ -174,10 +174,7 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
         more = running() && q.ask(_vm, true);
     }
     if (single_lane) return more;
-    struct Slice {
-        uint32_t start, len;
-    };
-    std::vector<Slice> remote[kMaxLanes];
+    for (uint32_t target = 0; target < _lane_count; ++target) lane.remote_scratch[target].clear();
     uint32_t start = 0;
     for (const uint32_t end : scratch.ends) {
         const uint8_t* const ptr = scratch.data.data() + start;
@@ -188,18 +185,18 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
             local_tx.data.insert(local_tx.data.end(), ptr, ptr + len);
             local_tx.ends.push_back(static_cast<uint32_t>(base + len));
         } else {
-            remote[target].push_back({start, len});
+            lane.remote_scratch[target].push_back({start, len});
         }
         start = end;
     }
     for (uint32_t target = 0; target < _lane_count; ++target) {
-        if (target == lane.index || remote[target].empty()) continue;
+        if (target == lane.index || lane.remote_scratch[target].empty()) continue;
         Lane& to = _lanes[target];
         bool wake = false;
         {
             Guard guard(to.tx_mutex);
             if (running()) {
-                for (const Slice& s : remote[target]) {
+                for (const Slice& s : lane.remote_scratch[target]) {
                     if (to.pending_tx.ends.size() >= Lane::kMaxPendingTx) break;
                     const uint8_t* const ptr = scratch.data.data() + s.start;
                     const size_t base = to.pending_tx.data.size();
@@ -328,7 +325,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
         }
         return at - start;
     };
-    for (;;) {
+    for (uint32_t tries = 0; tries < 2u; ++tries) {
         at = head;
         if (!q.pop(vm, first)) return false;
         used.clear();
@@ -353,7 +350,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
         if (at >= all) break;
         const uint16_t seen = q.popped();
         q.unpop(static_cast<uint16_t>(used.size()));
-        if (!dry || !q.ask_beyond(vm, seen)) return false;
+        if (!dry || !q.ask_beyond(vm, seen) || tries + 1u == 2u) return false;
     }
     VirtioNetHdr h{};
     if (f.checksum_at) {

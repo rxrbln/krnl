@@ -112,7 +112,9 @@ bool Machine::load(const Image& kernel, const Image& initrd, const char* cmdline
             memcpy(&bytes, kernel.data + kImageSize, sizeof(bytes));
         }
         if (magic != kImageMagicValue) return fputs("vrtl: the kernel is neither an ELF file nor a RISC-V Linux image\n", stderr), false;
-        entry = kRam + offset, end = entry + (bytes > kernel.size ? bytes : kernel.size);
+        const uint64_t span = bytes > kernel.size ? bytes : kernel.size;
+        if (offset > _vm.ram_size() || span > _vm.ram_size() - offset) return fputs("vrtl: the kernel does not fit the memory\n", stderr), false;
+        entry = kRam + offset, end = entry + span;
         if (!_vm.copy_to(entry, kernel.data, kernel.size)) return fputs("vrtl: the kernel does not fit the memory\n", stderr), false;
     }
     uint64_t tree_at = 0;

@@ -124,20 +124,27 @@ int32_t Machine::pic_ack() {
 
 void Machine::interrupt(const Interrupt& i, uint32_t shorthand, uint32_t from) {
     enum { kSelf = 1, kAll, kOthers };
-    for (Cpu* c : _cpus) {
-        const uint32_t id = c->lapic().id();
-        if (!(shorthand == kSelf ? id == from : shorthand == kAll || (shorthand == kOthers ? id != from : c->lapic().accepts(i.dest, i.logical)))) continue;
+    auto deliver = [&](Cpu* c) {
         switch (i.mode) {
         case kApicFixed:
         case kApicLowest:
             if (c->lapic().raise(i.vector, i.level)) c->signal();
-            if (i.mode == kApicLowest) return;
-            break;
+            return i.mode == kApicLowest;
         case kApicNmi: c->nmi(); break;
         case kApicInit: c->init(); break;
         case kApicStartup: c->startup(i.vector); break;
         default: break;
         }
+        return false;
+    };
+    if (!shorthand && !i.logical && i.dest < _cpus.size() && _cpus[i.dest]->lapic().id() == i.dest) {
+        (void)deliver(_cpus[i.dest]);
+        return;
+    }
+    for (Cpu* c : _cpus) {
+        const uint32_t id = c->lapic().id();
+        if (!(shorthand == kSelf ? id == from : shorthand == kAll || (shorthand == kOthers ? id != from : c->lapic().accepts(i.dest, i.logical)))) continue;
+        if (deliver(c)) return;
     }
 }
 
@@ -322,7 +329,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (Dma::has(port)) {
-        if (_sound) _sound->run(now_ns());
+        if (_sound && _sound->dma_active()) _sound->run(now_ns());
         _dma.io(port, in, v);
         return true;
     }

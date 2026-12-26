@@ -85,7 +85,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     auto reg = [&](uint8_t* regs, uint32_t count, uint8_t index) {
         if (index >= count) return;
         if (in) v = regs[index];
-        else if (regs[index] != v) regs[index] = v, ++_dirty_gen;
+        else if (regs[index] != v) regs[index] = v, ++_dirty_gen, ++_reg_gen;
     };
     switch (port) {
     case kVgaAttrIndex:
@@ -103,7 +103,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         return;
     case kVgaMiscWrite:
         if (in) v = 0x10; // a color monitor
-        else if (_misc != v) _misc = v, ++_dirty_gen, update_beam();
+        else if (_misc != v) _misc = v, ++_dirty_gen, ++_reg_gen, update_beam();
         return;
     case kVgaMiscRead:
         if (in) v = _misc;
@@ -126,7 +126,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         if (!in && _crtc_index <= kVgaCrtcOverflow && (_crtc[kVgaCrtcRetraceEnd] & kVgaCrtcProtect)) {
             if (_crtc_index == kVgaCrtcOverflow) {
                 const uint8_t next = static_cast<uint8_t>((_crtc[kVgaCrtcOverflow] & ~0x10u) | (v & 0x10u));
-                if (_crtc[kVgaCrtcOverflow] != next) _crtc[kVgaCrtcOverflow] = next, ++_dirty_gen, update_beam();
+                if (_crtc[kVgaCrtcOverflow] != next) _crtc[kVgaCrtcOverflow] = next, ++_dirty_gen, ++_reg_gen, update_beam();
             }
             return;
         }
@@ -138,7 +138,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     case kVgaStatus:
         if (in) v = status(now), _attr_data = false;
         return;
-    case kVgaDacMask: return in ? void(v = _dac_mask) : _dac_mask != v ? void((_dac_mask = v, ++_dirty_gen)) : void();
+    case kVgaDacMask: return in ? void(v = _dac_mask) : _dac_mask != v ? void((_dac_mask = v, ++_dirty_gen, ++_reg_gen, _dac_dirty = true)) : void();
     case kVgaDacRead:
         if (!in) _dac_read = v, _dac_part = 0;
         else v = 0;
@@ -154,7 +154,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
             v = part;
         } else {
             const uint8_t next = _dac_bits == 8 ? v : v & 0x3Fu;
-            if (part != next) part = next, ++_dirty_gen;
+            if (part != next) part = next, ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
         }
         if (++_dac_part == 3) _dac_part = 0, ++index;
         return;

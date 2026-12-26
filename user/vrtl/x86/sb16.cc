@@ -459,12 +459,15 @@ void Sb16::run(uint64_t now) {
     const bool single_active = _transfer.on && !_transfer.paused && !_transfer.automatic && _transfer.packed >= 1u;
     uint64_t dt = now - _time;
     uint32_t max_frames = ~0u;
+    bool ending = false;
     if (single_active) {
         const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
         const uint64_t end_dt = (bf * kNsPerSecond + _rate - 1u) / _rate;
-        if (dt > end_dt) dt = end_dt;
+        if (dt >= end_dt) dt = end_dt, ending = true;
         if (bf < ~0u) max_frames = static_cast<uint32_t>(bf);
     }
+    // Batch tiny non-ending intervals before advancing _out._rest to avoid frequent small host PCM IPC commits.
+    if (!ending && dt < (64ull * kNsPerSecond) / (_rate ? _rate : 22050u)) return;
     const uint32_t want = _out.frames_in(dt);
     const uint32_t todo = want < max_frames ? want : max_frames;
     int16_t samples[256 * 2];

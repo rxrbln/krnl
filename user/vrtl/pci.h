@@ -79,6 +79,7 @@ private:
     uint8_t _irq_line = 0;
     bool _line = false;
     Mutex _table_mutex;
+    uint32_t _table_seq = 0;
     usr::Vec<hw::MsixEntry> _table;
     usr::Vec<uint8_t> _pending; // vectors that came while masked
 };

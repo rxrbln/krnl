@@ -51,6 +51,7 @@ uint8_t Board::uart_io(uint32_t reg, bool write, uint8_t v) {
 }
 
 uint32_t Board::pci_io(uint64_t gpa, uint64_t ecam, uint64_t ports, bool write, uint32_t bytes, uint32_t v) {
+    if (!bytes || bytes > sizeof(v)) return 0;
     if (gpa - ecam < PciBus::kEcamBytes) {
         _pci.ecam(static_cast<uint32_t>(gpa - ecam), !write, bytes, v);
     } else if (gpa - ports < PciBus::kPortsEnd) {

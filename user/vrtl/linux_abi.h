@@ -34,7 +34,15 @@ public:
     bool take_code_dirty() {
         const bool d = _code_dirty;
         _code_dirty = false;
+        _dirty_exec.clear();
         return d;
+    }
+    bool take_dirty_exec(std::vector<std::pair<uint64_t, uint64_t>>& out) {
+        if (!_code_dirty) return false;
+        _code_dirty = false;
+        out.swap(_dirty_exec);
+        _dirty_exec.clear();
+        return true;
     }
 
     // Syscall dispatchers for each Linux ABI:
@@ -106,6 +114,7 @@ private:
     std::vector<int> _fds{};
     std::vector<std::pair<uint64_t, uint64_t>> _free_maps{};
     std::vector<std::pair<uint64_t, uint64_t>> _exec_maps{};
+    std::vector<std::pair<uint64_t, uint64_t>> _dirty_exec{};
     int _exit_code = 0;
 };
 

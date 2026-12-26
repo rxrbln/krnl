@@ -141,6 +141,7 @@ bool Vga::set_mode(uint8_t mode, uint32_t text_lines) {
     _attr_index = kVgaAttrOn, _attr_data = false;
     _dac_mask = 0xFF, _dac_part = 0, _dac_bits = 6;
     set_palette(_dac, m->dac);
+    ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
     update_direct();
     update_beam();
     if (graphics()) return true;
@@ -176,6 +177,7 @@ bool Vga::set_mode(Vm& vm, const VbeMode& mode) {
     }
     for (size_t n = kPlane; !text && n < size_t{columns} * lines; n *= 2)
         if (_cells.size() < n * 2u) _cells.assign(n * 2u, 0);
+    ++_dirty_gen, ++_reg_gen;
     return true;
 }
 
@@ -183,8 +185,12 @@ void Vga::set_dac_bits(uint32_t bits) {
     for (auto& c : _dac)
         for (uint8_t& v : c) v = static_cast<uint8_t>(bits > _dac_bits ? v << 2 | v >> 4 : bits < _dac_bits ? v >> 2 : v);
     _dac_bits = static_cast<uint8_t>(bits);
+    ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
 }
 
-void Vga::set_start(uint32_t at) { _start_high = at >> 16, _crtc[kVgaCrtcStartHigh] = static_cast<uint8_t>(at >> 8), _crtc[kVgaCrtcStartLow] = static_cast<uint8_t>(at); }
+void Vga::set_start(uint32_t at) {
+    _start_high = at >> 16, _crtc[kVgaCrtcStartHigh] = static_cast<uint8_t>(at >> 8), _crtc[kVgaCrtcStartLow] = static_cast<uint8_t>(at);
+    ++_dirty_gen, ++_reg_gen;
+}
 
 } // namespace vrtl

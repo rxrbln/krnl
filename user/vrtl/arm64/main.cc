@@ -65,7 +65,7 @@ constexpr option kOptions[] = {
 int run_linux_arm64(Vm& vm, const char* path, int argc, char* const* argv, const char* sysroot) {
     // Top 2 MiB is mapped EL1-only (AP=00): ARMv8 treats EL0-writable (AP=01) pages as implicitly PXN at EL1.
     constexpr uint64_t kReserved = 2u << 20;
-    const uint64_t ram_bytes = vm.ram_size();
+    const uint64_t ram_bytes = vm.ram_size() & ~(kReserved - 1u);
     uint8_t* const ram = vm.ram_at(0, ram_bytes);
     if (!ram || ram_bytes < (8u << 20)) return 1;
 
@@ -81,7 +81,8 @@ int run_linux_arm64(Vm& vm, const char* path, int argc, char* const* argv, const
     auto* l1 = reinterpret_cast<uint64_t*>(ram + l1_gpa);
     auto* l2 = reinterpret_cast<uint64_t*>(ram + l2_gpa);
     const uint64_t top_gib = top >> 30;
-    for (uint64_t i = 0; i < 4u; ++i) l1[i] = (i == top_gib) ? (l2_gpa | 0x3ull) : ((i << 30) | 0x741ull);
+    const uint64_t l1_count = top_gib + 1u > 4u ? (top_gib + 1u < 512u ? top_gib + 1u : 512u) : 4u;
+    for (uint64_t i = 0; i < l1_count; ++i) l1[i] = (i == top_gib) ? (l2_gpa | 0x3ull) : ((i << 30) | 0x741ull);
     const uint64_t gib_base = top_gib << 30;
     for (uint64_t j = 0; j < 512u; ++j) {
         const uint64_t addr = gib_base + (j << 21);

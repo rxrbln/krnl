@@ -76,6 +76,21 @@ void PciDevice::set_line(bool on) {
 
 void PciDevice::message(uint32_t vector) {
     if (vector >= _table.size()) return;
+    // Lock-free seqlock fast path for unmasked MSI-X delivery (avoids _table_mutex on every VirtIO/NVMe IRQ).
+    for (uint32_t tries = 0; tries < 4u; ++tries) {
+        const uint32_t seq0 = __atomic_load_n(&_table_seq, __ATOMIC_ACQUIRE);
+        if (seq0 & 1u) continue;
+        const uint16_t ctrl = __atomic_load_n(&_msix_control, __ATOMIC_ACQUIRE);
+        const uint32_t e_ctrl = __atomic_load_n(&_table[vector].control, __ATOMIC_RELAXED);
+        const uint32_t lo = __atomic_load_n(&_table[vector].address_low, __ATOMIC_RELAXED);
+        const uint32_t hi = __atomic_load_n(&_table[vector].address_high, __ATOMIC_RELAXED);
+        const uint32_t data = __atomic_load_n(&_table[vector].data, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&_table_seq, __ATOMIC_RELAXED) != seq0) continue;
+        if ((e_ctrl & kMsixEntryMasked) || (ctrl & (kMsixEnable | kMsixMaskAll)) != kMsixEnable) break;
+        _sink->message(static_cast<uint64_t>(hi) << 32 | lo, data);
+        return;
+    }
     MsixEntry e{};
     {
         Guard guard(_table_mutex);
@@ -113,7 +128,11 @@ void PciDevice::table_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
         Guard guard(_table_mutex);
         uint32_t& word = reinterpret_cast<uint32_t*>(&_table[at / sizeof(MsixEntry)])[at % sizeof(MsixEntry) / 4u];
         if (in) v = word;
-        else word = v;
+        else {
+            __atomic_add_fetch(&_table_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&word, v, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&_table_seq, 1u, __ATOMIC_RELEASE);
+        }
     }
     if (!in) send_pending();
 }

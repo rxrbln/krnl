@@ -180,7 +180,13 @@ int Virtio9p::walk(const Chain& chain, Reader& in, Writer& out) {
             std::string unused;
             Share::Id parent = Share::kRoot;
             if (at != Share::kRoot) error = _share->locate(at, parent, unused);
-            if (!error) error = _share->keep(parent) ? _share->attributes(next = parent, st) : ENOENT;
+            if (!error) {
+                if (!_share->keep(parent)) error = ENOENT;
+                else {
+                    error = _share->attributes(next = parent, st);
+                    if (error) _share->forget(parent);
+                }
+            }
         } else {
             error = _share->lookup(at, name, next, st);
         }

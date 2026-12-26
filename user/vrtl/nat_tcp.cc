@@ -87,11 +87,12 @@ void Nat::accept(int fd, uint16_t guest_port, uint32_t remote, uint16_t remote_p
 }
 
 bool Nat::open_tcp(const Packet& p) {
+    const uint16_t dport = rd_be16(p.data + 2);
+    if (p.dst == kDns && dport != 53u) return false;
     const uint32_t to = host_address(p.dst);
     if (!to || ((p.dst & ~0xFFu) == kNet && p.dst != kRouter && p.dst != kDns)) return false;
     const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
-    const uint16_t dport = rd_be16(p.data + 2);
     const sockaddr_in a = address(to, dport);
     if (connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0 && errno != EINPROGRESS) {
         close(fd);
@@ -194,15 +195,16 @@ void Nat::tcp_output(Tcp& c) {
     }
     // As long as they fit into the length of an IP packet, all segments go at once.
     size_t largest = _link.takes_segments() ? (0xFFFFu - kIpBytes - kTcpBytes) / c.mss * c.mss : c.mss;
-    while (_link.room()) {
+    for (;;) {
         const uint32_t sent = c.nxt - c.una;
         const size_t left = sent < c.to_guest.size() ? c.to_guest.size() - sent : 0;
         size_t n = left < largest ? left : largest;
         const size_t open = c.window > sent ? c.window - sent : c.retry ? 1u : 0u; // one byte asks for the window again
-        c.retry = false;
         if (n > open) n = open;
         const bool fin = c.host_eof && n == left && sent <= c.to_guest.size() && !c.fin_acked;
         if (!n && !fin) break;
+        if (!_link.room()) break;
+        c.retry = false;
         if (!tcp_segment(c, c.nxt, static_cast<uint8_t>(kAck | (n && n == left ? kPush : 0) | (fin ? kFin : 0)), c.to_guest.data() + sent, n)) {
             if (n <= c.mss) break;
             largest = c.mss; // the guest has few buffers

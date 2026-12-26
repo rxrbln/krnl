@@ -50,6 +50,14 @@ bool Session::open(Vsock& sockets, const Program& program) {
     int in[2], out[2];
     if (!_waker.open() || pipe(in) != 0) return perror("vrtl"), false;
     if (pipe(out) != 0) return perror("vrtl"), close(in[0]), close(in[1]), false;
+    auto has_nul = [](const std::string& s) { return s.find('\0') != std::string::npos; };
+    if (has_nul(program.host_name) || has_nul(program.directory) || has_nul(program.user)) return close(in[0]), close(in[1]), close(out[0]), close(out[1]), false;
+    for (const Program::Mount& m : program.mounts)
+        if (has_nul(m.share) || has_nul(m.path)) return close(in[0]), close(in[1]), close(out[0]), close(out[1]), false;
+    for (const std::string& s : program.arguments)
+        if (has_nul(s)) return close(in[0]), close(in[1]), close(out[0]), close(out[1]), false;
+    for (const std::string& s : program.variables)
+        if (has_nul(s)) return close(in[0]), close(in[1]), close(out[0]), close(out[1]), false;
     _from = in[0], _to = out[1];
     fcntl(_from, F_SETFL, O_NONBLOCK), fcntl(_to, F_SETFL, O_NONBLOCK);
     sockets.serve(AGENT_PORT, out[0], in[1]);

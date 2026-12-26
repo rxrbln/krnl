@@ -38,6 +38,9 @@ private:
         uint32_t remote;
         uint16_t remote_port;
     };
+    struct Slice {
+        uint32_t start, len;
+    };
     struct Lane final : Link {
         static constexpr size_t kMaxPendingTx = 256, kMaxPendingAccepts = 64;
 
@@ -51,6 +54,7 @@ private:
         Mutex tx_mutex; // for cross-lane pending_tx and pending_accepts
         TxBatch pending_tx;
         std::vector<PendingAccept> pending_accepts;
+        std::vector<Slice> remote_scratch[kMaxLanes];
         uint32_t resets = 0, sent_queues = 0;
         Chain first, more;
         usr::Vec<hw::VirtqUsedElem> used;

@@ -234,20 +234,32 @@ Value Lowering::offset(const Insn& in) {
     return _b.zext(a, in.address);
 }
 
+static bool is_u32(Value v) {
+    if (!v) return false;
+    if (v->op == ::Op::ZExt && v->imm <= 32) return true;
+    if (v->op == ::Op::Load && v->size <= 4) return true;
+    if (v->op == ::Op::And && v->args[1]->op == ::Op::Const && static_cast<uint64_t>(v->args[1]->imm) <= 0xFFFFFFFFull) return true;
+    return false;
+}
+
 static uint32_t max_u8(Value v, bool mode64) {
     if (!v) return 0xFFFFFFFFu;
-    if (v->op == ::Op::ZExt) return v->imm >= 32 ? max_u8(v->args[0], false) : (v->imm == 8 ? 255u : 0xFFFFFFFFu);
+    if (v->op == ::Op::ZExt) return v->imm == 8 ? 255u : (v->imm >= 32 ? max_u8(v->args[0], mode64) : 0xFFFFFFFFu);
     if (v->op == ::Op::And && v->args[1]->op == ::Op::Const) {
         if (static_cast<uint64_t>(v->args[1]->imm) <= 255u) return static_cast<uint32_t>(v->args[1]->imm);
         return max_u8(v->args[0], mode64);
     }
     if (v->op == ::Op::Load && v->size == 1) return 255u;
-    if (v->op == ::Op::ShrL && v->args[1]->op == ::Op::Const && v->args[1]->imm >= (mode64 ? 56 : 24)) return 255u;
+    if (v->op == ::Op::ShrL && v->args[1]->op == ::Op::Const) {
+        const int64_t sh = v->args[1]->imm;
+        if (sh >= (mode64 ? 56 : 24)) return 255u;
+        if (mode64 && sh >= 24 && is_u32(v->args[0])) return 255u;
+    }
     return 0xFFFFFFFFu;
 }
 
 Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
-    if ((_shape.direct & 19u) || in.mod == 3 || in.rip || in.address != _shape.mode || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
+    if ((_shape.direct & 3u) || in.mod == 3 || in.rip || in.address != _shape.mode || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
     const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
     const int64_t disp = in.disp;
@@ -285,7 +297,7 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
 
 Lowering::Place Lowering::place(const Insn& in, uint32_t rmw_bytes) {
     if (in.mod == 3) return {false, in.rm, kDs, nullptr, nullptr};
-    if (rmw_bytes && !(_shape.direct & 19u))
+    if (rmw_bytes && !(_shape.direct & 3u))
         if (const Value addr = cached_addr(in, rmw_bytes, true)) return {true, 0, in.seg, nullptr, addr};
     return {true, 0, in.seg, offset(in), nullptr};
 }

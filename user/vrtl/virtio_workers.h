@@ -20,7 +20,10 @@ protected:
 
 private:
     void start() override;
-    void notify(uint32_t /*queue*/) override { _work.signal(1); }
+    void notify(uint32_t queue) override {
+        if (queue < 32u) __atomic_or_fetch(&_notified, uint32_t{1} << queue, __ATOMIC_RELEASE);
+        _work.signal(1);
+    }
     void work();
     bool take(uint32_t queue, Chain& chain);
     bool finish_and_take(uint32_t queue, uint16_t head, size_t written, Chain& next, uint32_t& pending);
@@ -29,6 +32,7 @@ private:
     uint32_t* _queue_active;
     uint32_t _thread_count;
     Event _work;
+    uint32_t _notified = 0;
     uint32_t _idle = 0, _busy = 0, _worker_next = 0; // threads, requests, queue cursor
 };
 

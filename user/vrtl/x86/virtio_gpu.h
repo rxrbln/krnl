@@ -54,6 +54,8 @@ private:
     void cursor(const Chain& chain);
     bool read_backing(const Resource& r, uint64_t at, void* to, size_t n);
     Resource* resource(uint32_t id);
+    void mark_dirty(uint32_t y0, uint32_t y1);
+    void mark_dirty_all() { _dirty = true, _dirty_all = true; }
     void show();
     void events();
 
@@ -71,7 +73,10 @@ private:
     hw::VgpuRect _view{};
     Cursor _cursor;
     Picture _picture;
-    bool _dirty = false;
+    bool _dirty = false, _dirty_all = true;
+    uint32_t _dirty_y0 = ~0u, _dirty_y1 = 0;
+    uint32_t _last_cur_y0 = 0, _last_cur_y1 = 0;
+    bool _last_cur_shown = false;
     uint64_t _next_frame = 0;
     int32_t _pointer[2] = {-1, -1}; // where it was in the window
     std::vector<uint32_t> _row;

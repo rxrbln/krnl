@@ -127,20 +127,10 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p) const {
             if (x < w) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
             break;
         }
-        default: {
-            uint32_t x = 0;
-            for (; x + 4u <= w; x += 4u) {
-                uint32_t v[4];
-                memcpy(v, from + x * 4u, 16);
-                to[x] = v[0] & 0xFFFFFFu, to[x + 1u] = v[1] & 0xFFFFFFu;
-                to[x + 2u] = v[2] & 0xFFFFFFu, to[x + 3u] = v[3] & 0xFFFFFFu;
-            }
-            for (; x < w; ++x) {
-                uint32_t v;
-                memcpy(&v, from + x * 4u, 4);
-                to[x] = v & 0xFFFFFFu;
-            }
-        }
+        default:
+            memcpy(to, from, size_t{w} * 4u);
+            for (uint32_t x = 0; x < w; ++x) to[x] &= 0xFFFFFFu;
+            break;
         }
     }
 }

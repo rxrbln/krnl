@@ -241,7 +241,16 @@ bool Interpreter::step_x87(const Insn& in) {
             case 0x3A: _x87.reg(0) = sqrt(_x87.reg(0)); break;
             case 0x3B: { const double v = _x87.reg(0); _x87.reg(0) = sin(v); _x87.push(cos(v)); break; }
             case 0x3C: _x87.reg(0) = round_cw(_x87.reg(0), _x87.cw); break;
-            case 0x3D: _x87.reg(0) = ldexp(_x87.reg(0), static_cast<int>(trunc(_x87.reg(1)))); break;
+            case 0x3D: {
+                const double s = _x87.reg(1);
+                if (isnan(s)) _x87.reg(0) = NAN;
+                else {
+                    const double t = trunc(s);
+                    const int exp = t > 32768.0 ? 32768 : t < -32768.0 ? -32768 : static_cast<int>(t);
+                    _x87.reg(0) = ldexp(_x87.reg(0), exp);
+                }
+                break;
+            }
             case 0x3E: _x87.reg(0) = sin(_x87.reg(0)); break;
             case 0x3F: _x87.reg(0) = cos(_x87.reg(0)); break;
             default: return false;

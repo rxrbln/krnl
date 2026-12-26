@@ -72,7 +72,12 @@ bool LinuxUser::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode
                                                            static_cast<uint32_t>(regs.rdx), static_cast<uint32_t>(regs.rsi), static_cast<uint32_t>(regs.rdi),
                                                            static_cast<uint32_t>(regs.rbp)));
     }
-    if (_abi.take_code_dirty()) machine.cpu(0).interpreter().jit().invalidate_code();
+    std::vector<std::pair<uint64_t, uint64_t>> dirty;
+    if (_abi.take_dirty_exec(dirty)) {
+        Jit& jit = machine.cpu(0).interpreter().jit();
+        if (dirty.empty()) jit.invalidate_code();
+        else for (const auto& [start, end] : dirty) jit.invalidate_range(start, end - start);
+    }
     if (_abi.stopped()) {
         machine.stop(Machine::Stop::kPowerOff);
         return false;
@@ -91,9 +96,9 @@ int LinuxUser::run_hw(Vm& vm, const char* path, int argc, char* const* argv, cha
     uint64_t entry = 0, sp = 0;
     if (!abi.load(LinuxArch::kX86_64, path, argc, argv, envp, ram, ram_bytes, kReserved, entry, sp)) return 1;
 
-    // Top 16 KiB: PML4 (4K), PDPT with 4 x 1 GiB identity pages (4K), GDT (4K), SYSCALL bootstrap + VMMCALL/VMCALL stub (4K).
+    // Top 16 KiB: PML4 (4K), PDPT with 4 x 1 GiB identity pages (4K), GDT (4K), SYSCALL bootstrap + VMMCALL/VMCALL stub + 64-byte syscall slot (4K).
     const uint64_t top = ram_bytes - kReserved;
-    const uint64_t pml4_gpa = top, pdpt_gpa = top + 4096u, gdt_gpa = top + 8192u, stub_gpa = top + 12288u, lstar_gpa = stub_gpa + 64u;
+    const uint64_t pml4_gpa = top, pdpt_gpa = top + 4096u, gdt_gpa = top + 8192u, stub_gpa = top + 12288u, lstar_gpa = stub_gpa + 64u, slot_gpa = stub_gpa + 256u;
     memset(ram + top, 0, kReserved);
 
     auto* pml4 = reinterpret_cast<uint64_t*>(ram + pml4_gpa);
@@ -122,11 +127,26 @@ int LinuxUser::run_hw(Vm& vm, const char* path, int argc, char* const* argv, cha
     emit("\xB9\x84\x00\x00\xC0\x31\xC0\x31\xD2\x0F\x30\x31\xC9\xFF\x25\x00\x00\x00\x00", 19u);
     emit64(entry);
 
-    // LSTAR trampoline: VMMCALL (AMD SVM) or VMCALL (Intel VT-x)
-    uint8_t* ls = ram + lstar_gpa;
-    ls[0] = 0x0Fu;
-    ls[1] = 0x01u;
-    ls[2] = vm.caps().backend == abi::kVmBackendIntelVtx ? 0xC1u : 0xD9u;
+    // LSTAR trampoline: spill syscall args into guest slot_gpa, hypercall, reload RAX, and JMP RCX.
+    // Because SFMASK == 0 and none of these instructions touch RFLAGS, RFLAGS stays intact with zero kernel get_regs/set_regs.
+    p = ram + lstar_gpa;
+    auto emit_rip_mem = [&](uint8_t rex, uint8_t op, uint8_t modrm, uint32_t slot_idx) {
+        const uint8_t hdr[3] = {rex, op, modrm};
+        emit(hdr, 3u);
+        const uint64_t next_rip = static_cast<uint64_t>(p - ram) + 4u;
+        emit32(static_cast<uint32_t>(static_cast<int32_t>(slot_gpa + slot_idx * 8u - next_rip)));
+    };
+    emit_rip_mem(0x48u, 0x89u, 0x05u, 0u); // mov [slot+0], rax
+    emit_rip_mem(0x48u, 0x89u, 0x3Du, 1u); // mov [slot+8], rdi
+    emit_rip_mem(0x48u, 0x89u, 0x35u, 2u); // mov [slot+16], rsi
+    emit_rip_mem(0x48u, 0x89u, 0x15u, 3u); // mov [slot+24], rdx
+    emit_rip_mem(0x4Cu, 0x89u, 0x15u, 4u); // mov [slot+32], r10
+    emit_rip_mem(0x4Cu, 0x89u, 0x05u, 5u); // mov [slot+40], r8
+    emit_rip_mem(0x4Cu, 0x89u, 0x0Du, 6u); // mov [slot+48], r9
+    const uint8_t hcall[3] = {0x0Fu, 0x01u, static_cast<uint8_t>(vm.caps().backend == abi::kVmBackendIntelVtx ? 0xC1u : 0xD9u)};
+    emit(hcall, 3u);
+    emit_rip_mem(0x48u, 0x8Bu, 0x05u, 7u); // mov rax, [slot+56]
+    emit("\xFF\xE1", 2u);                  // jmp rcx
 
     abi::x86::VmRegs regs{};
     regs.rip = stub_gpa;
@@ -143,6 +163,8 @@ int LinuxUser::run_hw(Vm& vm, const char* path, int argc, char* const* argv, cha
     regs.gdtr = {0, 0, 0x0027u, gdt_gpa};
     if (!vm.set_regs(regs)) return fputs("vrtl: hardware VM rejected 64-bit Linux state\n", stderr), 1;
 
+    uint64_t fs_base = 0, gs_base = 0;
+    auto* const slot = reinterpret_cast<uint64_t*>(ram + slot_gpa);
     abi::x86::VmRun run{};
     for (;;) {
         const int32_t rc = vm.call(vm.ring(), abi::kVmRun, &run, 0);
@@ -152,13 +174,15 @@ int LinuxUser::run_hw(Vm& vm, const char* path, int argc, char* const* argv, cha
         case abi::kVmExitIntr:
             continue;
         case abi::kVmExitVmmcall: {
-            if (!vm.get_regs(regs)) return 1;
-            const int64_t ret = abi.syscall_x86_64(regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9, regs.fs.base, regs.gs.base);
+            const uint64_t old_fs = fs_base, old_gs = gs_base;
+            const int64_t ret = abi.syscall_x86_64(slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], fs_base, gs_base);
             if (abi.stopped()) return abi.exit_code();
-            regs.rax = static_cast<uint64_t>(ret);
-            regs.rip = regs.rcx;
-            regs.rflags = regs.r11 | hw::kEflagsFixed;
-            if (!vm.set_regs(regs)) return 1;
+            slot[7] = static_cast<uint64_t>(ret);
+            if (fs_base != old_fs || gs_base != old_gs) {
+                if (!vm.get_regs(regs)) return 1;
+                regs.fs.base = fs_base, regs.gs.base = gs_base;
+                if (!vm.set_regs(regs)) return 1;
+            }
             break;
         }
         case abi::kVmExitCpuid: {

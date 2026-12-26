@@ -204,12 +204,15 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         uint32_t v = ex.io_data;
         _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
         if (!ex.io_is_in) {
-            // Coalesce VGA DAC palette bursts (0x3C9), Mode X plane switches (0x3C4/0x3C5), and AdLib/OPL write+delay
-            // bursts (0x388/0x389/0x220..0x229) on HW VMs to avoid bouncing through the kernel on every byte/poll.
-            const bool coalesce_vga = ex.io_port == hw::kVgaDacWrite || ex.io_port == hw::kVgaDacData ||
-                                      ((ex.io_port == hw::kVgaSeqIndex || ex.io_port == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
-            const bool coalesce_opl = _machine.has_sound() && Sb16::is_opl(static_cast<uint16_t>(ex.io_port));
-            if (!_vm.software() && firmware && (coalesce_vga || coalesce_opl)) {
+            // Coalesce VGA DAC/Seq/CRTC/GC bursts, DMA programming, and SB16/OPL bursts on HW VMs to avoid
+            // kernel VM-exit roundtrips on every byte (now cheap since HW exits keep compiled JIT regions).
+            const uint16_t p = static_cast<uint16_t>(ex.io_port);
+            const bool coalesce_vga = p == hw::kVgaDacWrite || p == hw::kVgaDacData ||
+                                      p == hw::kVgaCrtcIndex || p == hw::kVgaCrtcData ||
+                                      p == hw::kVgaGcIndex || p == hw::kVgaGcData ||
+                                      ((p == hw::kVgaSeqIndex || p == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
+            const bool coalesce_snd = (_machine.has_sound() && (Sb16::has(p) || Dma::has(p)));
+            if (!_vm.software() && firmware && (coalesce_vga || coalesce_snd)) {
                 if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
             }
             return true;

@@ -69,7 +69,8 @@ void Vcpu::work() {
     const uint64_t hz = _vm.caps().counter_hz;
     constexpr uint64_t kSecond = 1'000'000'000;
     while (!_machine.stopped()) {
-        if (running()) set_timer(count());
+        const uint64_t now = running() ? count() : 0;
+        if (running()) set_timer(now);
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
         take_signals(r);
         if (!running()) {
@@ -78,7 +79,6 @@ void Vcpu::work() {
         }
         // Until the physical timer, if it is still to come; split so that no part overflows. The kernel holds the
         // call while the guest waits for an interrupt.
-        const uint64_t now = count();
         const uint64_t at = (_physical_control & (kTimerEnable | kTimerMask)) == kTimerEnable && !_physical_high ? _physical_at : kNever;
         const uint64_t left = at > now ? at - now : 0;
         const uint64_t ns = at == kNever || left / hz >= kNever / kSecond ? kNever : left / hz * kSecond + left % hz * kSecond / hz;

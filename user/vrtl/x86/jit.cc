@@ -79,6 +79,7 @@ void Jit::clear_dispatch() {
         for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
         for (auto& slot : _link_pool) slot = nullptr;
     }
+    clear_ics();
     _dispatched.clear();
     _dispatch_ctxs.clear();
     _has_last_dispatch = false;
@@ -156,11 +157,12 @@ void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
 }
 
 void Jit::clear() {
-    ++_code_gen;
+    ++_code_gen, ++_verified_gen;
     memset(_va_bloom, 0, sizeof(_va_bloom));
     memset(_code_va_bloom, 0, sizeof(_code_va_bloom));
     for (CacheEntry& e : _cache) e = CacheEntry{};
     clear_dispatch();
+    _ic_pool.clear();
     for (Interpreter::Cached& c : _i._insns) c.region = nullptr;
     _regions.clear();
     _region_ht.clear();
@@ -213,10 +215,10 @@ Region* Jit::find(uint64_t va) {
     const Key k = key(va);
     const uint64_t cr3 = active_cr3();
     CacheEntry& e = _cache[cache_index(k)];
-    if (e.gen == _code_gen && e.cr3 == cr3 && e.region && e.key == k) return e.region;
+    if (e.gen == _verified_gen && e.cr3 == cr3 && e.region && e.key == k) return e.region;
     Region* const found = ht_find(k);
     Region* const r = found && found->code ? found : nullptr;
-    if (r) e = {k, cr3, r, _code_gen};
+    if (r) e = {k, cr3, r, _verified_gen};
     return r;
 }
 
@@ -224,10 +226,11 @@ Region* Jit::translate(uint64_t va) {
     const Key k = key(va);
     if (k.shape.mode == 8 && sizeof(uintptr_t) < 8) return nullptr;
     const uint64_t cr3 = active_cr3();
+    if (_cold_arena.full()) clear();
     if (Region* const existing = ht_find(k)) {
         Region& r = *existing;
         if (r.code) {
-            _cache[cache_index(k)] = {k, cr3, &r, _code_gen};
+            _cache[cache_index(k)] = {k, cr3, &r, _verified_gen};
             return &r;
         }
         if (r.wait) return --r.wait, nullptr;
@@ -246,7 +249,7 @@ Region* Jit::translate(uint64_t va) {
         }
         r.tier = 1, r.entries = 0, r.executed = 0;
         ++_translate_gen;
-        _cache[cache_index(k)] = {k, cr3, &r, _code_gen};
+        _cache[cache_index(k)] = {k, cr3, &r, _verified_gen};
         return &r;
     }
     if (_regions.size() >= kMaxRegions) clear();
@@ -263,7 +266,7 @@ Region* Jit::translate(uint64_t va) {
     _regions.push_back(std::move(r));
     ht_insert(ptr);
     mark_va(va);
-    _cache[cache_index(k)] = {k, cr3, ptr, _code_gen};
+    _cache[cache_index(k)] = {k, cr3, ptr, _verified_gen};
     return ptr;
 }
 
@@ -597,10 +600,12 @@ bool Jit::enter(Region& r) {
     if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
     if (!r.no_bail && (r.shape.direct & 3u) == 3u && r.retries >= 256u) {
         r.no_bail = true;
+        evict_dispatch(r);
         const uint32_t level = r.tier == 2 ? 2u : 0u;
-        if (compile(r, level, level == 2u ? &_hot_arena : &_cold_arena, this)) {
+        CodeArena& arena = level == 2u ? _hot_arena : _cold_arena;
+        if (arena.full()) return clear(), false;
+        if (compile(r, level, &arena, this)) {
             ++_counts.translated;
-            unlink_rip(r.rip);
             r.verified_gen = 0;
         } else {
             r.drop();
@@ -611,9 +616,10 @@ bool Jit::enter(Region& r) {
         r.tier = 2;
         if (explore(r, kRegionInsns)) {
             keep_code(r);
+            evict_dispatch(r);
+            if (_hot_arena.full()) return clear(), false;
             if (compile(r, 2, &_hot_arena, this)) {
                 ++_counts.translated;
-                unlink_rip(r.rip);
                 r.verified_gen = 0;
                 if (!mode64 && r.last > _i._g.cs.limit) return false;
             } else {
@@ -622,9 +628,9 @@ bool Jit::enter(Region& r) {
             }
         }
     }
-    if (r.verified_gen != _code_gen) {
+    if (r.verified_gen != _verified_gen) {
         if (_i._machine.firmware() && _i._machine.firmware()->linux_user()) {
-            r.verified_gen = _code_gen, r.marked_gen = _code_gen;
+            r.verified_gen = _verified_gen, r.marked_gen = _code_gen;
         } else {
         bool non_global = false;
         const bool already_marked = r.marked_gen == _code_gen;
@@ -666,14 +672,14 @@ bool Jit::enter(Region& r) {
             r.in_non_global = true;
             _non_global_regions.push_back(&r);
         }
-        r.verified_gen = _code_gen, r.marked_gen = _code_gen;
+        r.verified_gen = _verified_gen, r.marked_gen = _code_gen;
         }
     }
     _i._state.region = &r;
     _i._state.budget = budget();
     _i._state.retry = 0;
     const Key k{r.base + r.rip, r.gpa_page, r.base, r.shape};
-    _cache[cache_index(k)] = {k, active_cr3(), &r, _code_gen};
+    _cache[cache_index(k)] = {k, active_cr3(), &r, _verified_gen};
     register_dispatch(r, _i._g.cs.limit);
     ++_counts.entered;
     return true;

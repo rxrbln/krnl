@@ -86,18 +86,20 @@ Flow flow(const Insn& in); // kStop: not for translated code
 uint64_t branch_target(const Insn& in, uint64_t rip);
 
 struct CodeArena {
-    static constexpr size_t kChunk = 65536;
+    static constexpr size_t kChunk = 65536, kMaxBytes = 64u << 20;
     struct Chunk {
         uint8_t* base = nullptr;
         size_t size = 0, used = 0;
         bool executable = false;
     };
     std::vector<Chunk> chunks{};
+    size_t total_bytes = 0;
     bool unavailable = false;
 
     ~CodeArena();
     uint8_t* alloc(size_t bytes, size_t align, Chunk*& out_chunk);
     bool seal(Chunk& chunk);
+    bool full() const { return total_bytes >= kMaxBytes; }
     void reset();
 };
 
@@ -128,12 +130,24 @@ public:
         d = {tag, code};
         if (_dispatched.size() < kMaxDispatched) _dispatched.push_back(rip);
     }
+    struct IcSlot {
+        uintptr_t tag = ~uintptr_t{0};
+        void (*code)(JitState*) = nullptr;
+    };
     void (**alloc_link(uint64_t target_rip))(JitState*);
+    IcSlot* alloc_ic() {
+        _ic_pool.push_back(IcSlot{});
+        return &_ic_pool.back();
+    }
+    void clear_ics() {
+        for (IcSlot& ic : _ic_pool) ic = IcSlot{};
+    }
     void unlink_rip(uint64_t rip);
     void evict_dispatch(const Region& r) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
         if (d.code == r.code) d = JitState::Dispatch{};
         unlink_rip(r.rip);
+        if (!_ic_pool.empty()) clear_ics();
     }
     static uint64_t tier2_threshold(const Region& r) { return r.has_loop ? kTier2LoopInsns : kTier2Insns; }
     void account(Region& entry, const Region* last, uint32_t insns) {
@@ -153,7 +167,7 @@ public:
     inline Region* enter_fast(uint64_t va, uint64_t base, const JitShape& shape, uint64_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
         const CacheEntry& e = _cache[cache_index(va, base)];
         Region* const r = e.region;
-        if (e.gen != _code_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _code_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
+        if (e.gen != _verified_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _verified_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
         if (r->tier == 1 && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
         if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 256u) return nullptr; // recompile with inline slow calls via enter()
         set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
@@ -170,9 +184,13 @@ public:
     void patched(uint64_t va) {
         if (_patched.size() < kMaxPatched) _patched.insert(va);
     }
+    void invalidate_verified() {
+        if (_regions.empty()) return;
+        ++_verified_gen, clear_dispatch();
+    }
     void invalidate_code() {
         if (_regions.empty()) return;
-        ++_code_gen, ++_counts.invalidations, clear_dispatch();
+        ++_code_gen, ++_verified_gen, ++_counts.invalidations, clear_dispatch();
         _code_vas.clear();
         _gpa_vas.clear();
         for (Region* const r : _non_global_regions) r->in_non_global = false;
@@ -223,7 +241,7 @@ public:
 
 private:
     static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kCacheSize = 8192;
-    static constexpr uint64_t kTier2LoopInsns = 1048576, kTier2Insns = 4194304;
+    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {
@@ -266,7 +284,7 @@ private:
 
     Interpreter& _i;
     Counts _counts{};
-    uint64_t _code_gen = 1;
+    uint64_t _code_gen = 1, _verified_gen = 1;
     uint32_t _translate_gen = 1;
     uint64_t _va_bloom[512]{};
     uint64_t _code_va_bloom[64]{};
@@ -296,6 +314,7 @@ private:
     std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};
     std::vector<Region*> _non_global_regions{};           // regions touching each physical page
     std::deque<void (*)(JitState*)> _link_pool{};
+    std::deque<IcSlot> _ic_pool{};
     std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
     std::unique_ptr<CompileCache> _compile_cache;

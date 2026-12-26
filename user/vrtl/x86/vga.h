@@ -31,12 +31,12 @@ public:
     bool set_mode(uint8_t mode, uint32_t text_lines = 400);
     bool set_mode(Vm& vm, const VbeMode& mode);
     void set_font(uint32_t height); // of 8, 14 or 16 lines, as the first one
-    void set_crtc(uint32_t reg, uint8_t v) { _crtc[reg] = v, ++_dirty_gen, update_beam(); }
-    void set_attr(uint32_t reg, uint8_t v) { _attr[reg] = v, ++_dirty_gen; }
-    void set_fonts(uint8_t v) { _seq[hw::kVgaSeqFont] = v, ++_dirty_gen; }
+    void set_crtc(uint32_t reg, uint8_t v) { _crtc[reg] = v, ++_dirty_gen, ++_reg_gen, update_beam(); }
+    void set_attr(uint32_t reg, uint8_t v) { _attr[reg] = v, ++_dirty_gen, ++_reg_gen; }
+    void set_fonts(uint8_t v) { _seq[hw::kVgaSeqFont] = v, ++_dirty_gen, ++_reg_gen; }
     uint8_t crtc(uint32_t reg) const { return _crtc[reg]; }
     uint8_t attr(uint32_t reg) const { return _attr[reg]; }
-    uint8_t (&dac(uint32_t i))[3] { return ++_dirty_gen, _dac[i & 0xFFu]; }
+    uint8_t (&dac(uint32_t i))[3] { return ++_dirty_gen, ++_reg_gen, _dac_dirty = true, _dac[i & 0xFFu]; }
     void set_dac_bits(uint32_t bits); // 6 or 8 for each color
     uint32_t dac_bits() const { return _dac_bits; }
     void set_glyph(uint32_t table, uint32_t c, uint32_t y, uint8_t v) { reinterpret_cast<uint8_t*>(&_cells[font(table) + (c & 0xFFu) * kGlyph + y])[2] = v, ++_dirty_gen; }
@@ -60,7 +60,7 @@ public:
     const Direct* direct() const { return &_direct; }
     void note_dirty() const { ++_dirty_gen; }
     void update_direct();
-    void set_bank(uint32_t bank) { _bank = bank, ++_dirty_gen, update_direct(); }
+    void set_bank(uint32_t bank) { _bank = bank, ++_dirty_gen, ++_reg_gen, update_direct(); }
     uint32_t plane_bytes() const { return static_cast<uint32_t>(_cells.size()); }
     uint8_t load(uint32_t at);
     void store(uint32_t at, uint8_t v);
@@ -98,7 +98,7 @@ public:
         f(_seq, sizeof(_seq)), f(_crtc, sizeof(_crtc)), f(_gc, sizeof(_gc)), f(_attr, sizeof(_attr)), f(_dac, sizeof(_dac));
         for (uint8_t* r : {&_seq_index, &_crtc_index, &_gc_index, &_attr_index, &_misc, &_dac_mask, &_dac_read, &_dac_write, &_dac_part}) f(r, sizeof(*r));
         _dac_part %= 3u;
-        ++_dirty_gen;
+        ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
         update_direct();
         update_beam();
     }
@@ -113,6 +113,7 @@ private:
         uint32_t line_ns32, line_rcp, shown_ns32, shown_end_ns, retrace_start_ns, retrace_end_ns;
     };
     uint32_t color(uint8_t dac) const;
+    const uint32_t (&dac_rgb() const)[256];
     uint32_t palette(uint32_t attribute) const;
     uint32_t base() const;
     static uint32_t font(uint32_t table) { return (table & 3u) * 0x4000u + (table >> 2 & 1u) * 0x2000u; }
@@ -139,12 +140,14 @@ private:
     uint8_t _dac[256][3]{}, _dac_mask = 0xFF, _dac_read = 0, _dac_write = 0, _dac_part = 0, _dac_bits = 6;
     std::vector<uint32_t> _cells; // the byte of each plane at one address, plane 0 lowest; fonts are in plane 2
     uint32_t _latch = 0, _bank = 0, _start_high = 0;
-    mutable uint32_t _dirty_gen = 1;
+    mutable uint32_t _dirty_gen = 1, _reg_gen = 1;
+    mutable uint32_t _dac_rgb[256]{};
+    mutable bool _dac_dirty = true;
     Direct _direct{};
     Beam _beam{};
     mutable uint64_t _frame_base = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
-    mutable uint32_t _last_gen = 0, _last_width = 0, _last_height = 0;
+    mutable uint32_t _last_gen = 0, _last_reg_gen = 0, _last_width = 0, _last_height = 0;
     mutable uint8_t _anim_streak = 0;
     mutable std::vector<uint32_t> _line_buf;
     std::vector<uint8_t> _text_shadow;

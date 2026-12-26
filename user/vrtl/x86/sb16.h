@@ -29,6 +29,7 @@ public:
                (port >= kBase && port < kBase + hw::kOplPorts) || (port == kBase + 8u || port == kBase + 9u);
     }
     bool opl_timers_active() const { return _opl.timers_active(); }
+    bool dma_active() const { return _active && _transfer.on && !_transfer.paused; }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
 
     // Plays until now. The next call is due when a block ends.

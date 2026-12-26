@@ -19,7 +19,14 @@ void VirtioGpu::reset() {
     Guard guard(_mutex);
     _resources.clear();
     _pixel_bytes = 0;
-    _scanout = 0, _cursor = {}, _dirty = true;
+    _scanout = 0, _cursor = {}, _last_cur_shown = false;
+    mark_dirty_all();
+}
+
+void VirtioGpu::mark_dirty(uint32_t y0, uint32_t y1) {
+    _dirty = true;
+    if (y0 < _dirty_y0) _dirty_y0 = y0;
+    if (y1 > _dirty_y1) _dirty_y1 = y1;
 }
 
 bool VirtioGpu::take(uint32_t i, Chain& chain) {
@@ -121,7 +128,7 @@ uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) 
         const size_t bytes = it->second.pixels.size() * sizeof(uint32_t);
         _pixel_bytes = _pixel_bytes >= bytes ? _pixel_bytes - bytes : 0;
         _resources.erase(it);
-        if (_scanout == u.resource_id) _scanout = 0, _dirty = true;
+        if (_scanout == u.resource_id) _scanout = 0, mark_dirty_all();
         return kVgpuRespOkNoData;
     }
     case kVgpuCmdSetScanout: {
@@ -131,7 +138,11 @@ uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) 
     case kVgpuCmdResourceFlush: {
         VgpuResourceFlush f{};
         if (!chain.get(0, f) || !resource(f.resource_id)) return kVgpuRespErrResource;
-        if (f.resource_id == _scanout) _dirty = true;
+        if (f.resource_id == _scanout) {
+            const uint32_t vy0 = f.r.y > _view.y ? f.r.y - _view.y : 0u;
+            const uint32_t vy1 = f.r.y + f.r.height > _view.y ? f.r.y + f.r.height - _view.y : 0u;
+            mark_dirty(vy0, vy1 < _view.height ? vy1 : _view.height);
+        }
         return kVgpuRespOkNoData;
     }
     case kVgpuCmdTransferToHost2d: {
@@ -260,7 +271,7 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
 
 uint32_t VirtioGpu::set_scanout(const VgpuSetScanout& s) {
     if (s.scanout_id) return kVgpuRespErrScanout;
-    _dirty = true;
+    mark_dirty_all();
     if (!s.resource_id) return _scanout = 0, kVgpuRespOkNoData;
     const Resource* const r = resource(s.resource_id);
     if (!r) return kVgpuRespErrResource;
@@ -272,30 +283,60 @@ uint32_t VirtioGpu::set_scanout(const VgpuSetScanout& s) {
 void VirtioGpu::cursor(const Chain& chain) {
     VgpuUpdateCursor c{};
     if (!chain.get(0, c) || c.pos.scanout_id) return;
-    _cursor.x = c.pos.x, _cursor.y = c.pos.y, _dirty = true;
-    if (c.hdr.type != kVgpuCmdUpdateCursor) return;
-    const Resource* const r = resource(c.resource_id);
-    _cursor.shown = r && r->width == kVgpuCursorSize && r->height == kVgpuCursorSize;
-    if (_cursor.shown) _cursor.pixels = r->pixels, _cursor.hot_x = c.hot_x, _cursor.hot_y = c.hot_y;
+    if (_last_cur_shown) mark_dirty(_last_cur_y0, _last_cur_y1);
+    _cursor.x = c.pos.x, _cursor.y = c.pos.y;
+    if (c.hdr.type == kVgpuCmdUpdateCursor) {
+        const Resource* const r = resource(c.resource_id);
+        _cursor.shown = r && r->width == kVgpuCursorSize && r->height == kVgpuCursorSize;
+        if (_cursor.shown) _cursor.pixels = r->pixels, _cursor.hot_x = c.hot_x, _cursor.hot_y = c.hot_y;
+    }
+    if (_cursor.shown) {
+        const int32_t top = static_cast<int32_t>(_cursor.y) - static_cast<int32_t>(_cursor.hot_y);
+        const int32_t bot = top + static_cast<int32_t>(kVgpuCursorSize);
+        const uint32_t cy0 = top > 0 ? static_cast<uint32_t>(top) : 0u;
+        const uint32_t cy1 = bot > 0 ? static_cast<uint32_t>(bot) : 0u;
+        mark_dirty(cy0, cy1 < _view.height ? cy1 : _view.height);
+    } else {
+        _dirty = true;
+    }
 }
 
 // --- The window ---
 
 void VirtioGpu::show() {
     _dirty = false;
+    const bool full = _dirty_all;
+    uint32_t y0 = full ? 0u : _dirty_y0, y1 = full ? _view.height : _dirty_y1;
+    _dirty_all = false, _dirty_y0 = ~0u, _dirty_y1 = 0;
     const Resource* const r = resource(_scanout);
     if (!r) {
         if (_window.shown()) _window.hide();
+        _last_cur_shown = false;
         return;
     }
     Picture& p = _picture;
+    const bool resized = p.width != _view.width || p.height != _view.height || p.pixels.size() != size_t{_view.width} * _view.height;
     p.width = _view.width, p.height = _view.height, p.sx = p.sy = 1;
-    p.pixels.resize(size_t{p.width} * p.height);
-    if (_view.x == 0 && p.width == r->width) {
-        memcpy(p.pixels.data(), &r->pixels[size_t{_view.y} * r->width], size_t{p.width} * p.height * sizeof(uint32_t));
-    } else {
-        for (uint32_t y = 0; y < p.height; ++y)
-            memcpy(&p.pixels[size_t{y} * p.width], &r->pixels[size_t{_view.y + y} * r->width + _view.x], size_t{p.width} * sizeof(uint32_t));
+    if (resized) p.pixels.resize(size_t{p.width} * p.height), y0 = 0, y1 = p.height;
+    if (_last_cur_shown) {
+        if (_last_cur_y0 < y0) y0 = _last_cur_y0;
+        if (_last_cur_y1 > y1) y1 = _last_cur_y1;
+    }
+    if (y1 > p.height) y1 = p.height;
+    if (y0 < y1) {
+        if (_view.x == 0 && p.width == r->width) {
+            memcpy(&p.pixels[size_t{y0} * p.width], &r->pixels[size_t{_view.y + y0} * r->width], size_t{p.width} * (y1 - y0) * sizeof(uint32_t));
+        } else {
+            for (uint32_t y = y0; y < y1; ++y)
+                memcpy(&p.pixels[size_t{y} * p.width], &r->pixels[size_t{_view.y + y} * r->width + _view.x], size_t{p.width} * sizeof(uint32_t));
+        }
+    }
+    _last_cur_shown = _cursor.shown;
+    if (_cursor.shown) {
+        const int32_t top = static_cast<int32_t>(_cursor.y) - static_cast<int32_t>(_cursor.hot_y);
+        const int32_t bot = top + static_cast<int32_t>(kVgpuCursorSize);
+        _last_cur_y0 = top > 0 ? static_cast<uint32_t>(top) : 0u;
+        _last_cur_y1 = bot > 0 ? (static_cast<uint32_t>(bot) < p.height ? static_cast<uint32_t>(bot) : p.height) : 0u;
     }
     for (uint32_t y = 0; _cursor.shown && y < kVgpuCursorSize; ++y) {
         for (uint32_t x = 0; x < kVgpuCursorSize; ++x) {
