@@ -157,6 +157,7 @@ constexpr uint64_t kDma32 = 1ULL << 32;
 
 // Zeroed contiguous memory of `nic` ending at or below `limit` (0 = anywhere); returns its VA or 0.
 uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = 0, bool wc = false);
+void nic_recycle_dma(NicDev* nic); // only after the device has stopped DMA
 void nic_free(NicDev* nic);
 bool nic_claim_irq(NicDev* nic, abi::IoRing& ring, uint32_t irq);
 

@@ -50,13 +50,17 @@ uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* 
     return b->va;
 }
 
-void nic_free(NicDev* nic) {
-    if (!nic) return;
+void nic_recycle_dma(NicDev* nic) {
     while (NicDma* b = nic->dma) {
         nic->dma = b->next;
         b->next = g_free_dma;
         g_free_dma = b;
     }
+}
+
+void nic_free(NicDev* nic) {
+    if (!nic) return;
+    nic_recycle_dma(nic);
     usr::free(nic);
 }
 

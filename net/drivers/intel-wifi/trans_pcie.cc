@@ -860,8 +860,9 @@ bool IwlTrans::apm_init() {
     return true;
 }
 
-void IwlTrans::apm_stop() {
-    if (!mmio) return;
+bool IwlTrans::apm_stop() {
+    if (!mmio) return false;
+    bool stopped;
 
     w32(mmio, kCsrIntMask, 0u);
     w32(mmio, kCsrInt, 0xFFFFFFFFu);
@@ -869,20 +870,21 @@ void IwlTrans::apm_stop() {
 
     if (is_gen4(chip)) {
         set_bits(mmio, kCsrGpCntrl, kCsrGpBusMasterDisReq);
-        poll_bit(mmio, kCsrGpCntrl, kCsrGpBusMasterDisStatus, kCsrGpBusMasterDisStatus, 1000u);
+        stopped = poll_bit(mmio, kCsrGpCntrl, kCsrGpBusMasterDisStatus, kCsrGpBusMasterDisStatus, 1000u);
         delay_us(10000u);
         set_bits(mmio, kCsrGpCntrl, kCsrGpSwReset);
         delay_us(10000u);
         clear_bits(mmio, kCsrGpCntrl, kCsrGpBzMacAccessReq | kCsrGpMacInit);
     } else {
         set_bits(mmio, kCsrReset, kCsrResetStopMaster);
-        poll_bit(mmio, kCsrReset, kCsrResetMasterDis, kCsrResetMasterDis, 1000u);
+        stopped = poll_bit(mmio, kCsrReset, kCsrResetMasterDis, kCsrResetMasterDis, 1000u);
         set_bits(mmio, kCsrReset, kCsrResetSwReset);
         delay_us(5000u);
         clear_bits(mmio, kCsrGpCntrl, kCsrGpMacAccessReq | kCsrGpInitDone);
     }
 
     fw_alive = false;
+    return stopped && !is_hw_error_val(r32(mmio, kCsrInt));
 }
 
 // =========================================================================
@@ -1423,7 +1425,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
 
 bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
                         uint8_t* resp_out, uint32_t* resp_len_out, uint32_t timeout_ms) {
-    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va) {
+    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va || (!fw_alive && chip->can_restart_fw())) {
         ++cmd_err;
         return false;
     }
@@ -1523,6 +1525,11 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         if (cmd_replied) break;
 
         ack_irq();
+        if (!fw_alive && chip->can_restart_fw()) {
+            waiting_cmd = false;
+            ++cmd_err;
+            return false;
+        }
         delay_us(100u);
     }
 
@@ -1586,6 +1593,7 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                              const uint8_t* frame80211, uint32_t frame_len,
                              uint32_t txq_idx) {
     if (!mmio || !tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
+    if (!fw_alive && chip->can_restart_fw()) return false;
     const uint32_t stride = chip->is_8265() ? k8265BufferSize : kTxBufSize;
     if (hdr_len > stride - 4u || frame_len > stride - 4u - hdr_len) return false;
 
@@ -1870,6 +1878,11 @@ void IwlTrans::ack_irq() {
     if (inta != 0u && !is_hw_error_val(inta)) {
         w32(mmio, kCsrInt, inta);
         ++irq_count;
+        // Stop queue submissions immediately. The station timer owns restart.
+        if (fw_alive && (inta & (kCsrIntBitSwErr | kCsrIntBitHwErr)) && chip->can_restart_fw()) {
+            fw_alive = false;
+            usr::KlogLine(*ring).s("iwlwifi: ").s(chip->name).s(" firmware error ").x(inta);
+        }
     }
     if (fh != 0u && !is_hw_error_val(fh)) {
         w32(mmio, kCsrFhIntStatus, fh);
@@ -1896,7 +1909,8 @@ void IwlTrans::tx_poll() {
     }
 }
 
-void IwlTrans::stop() {
+bool IwlTrans::stop() {
+    bool stopped = false;
     if (mmio) {
         w32(mmio, kCsrIntMask, 0u);
 
@@ -1925,7 +1939,7 @@ void IwlTrans::stop() {
             release_nic_access();
         }
 
-        apm_stop();
+        stopped = apm_stop();
     }
 
     free_rings();
@@ -1933,6 +1947,7 @@ void IwlTrans::stop() {
     cmd_replied = false;
     cmd_resp_len = 0u;
     fw_alive = false;
+    return stopped;
 }
 
 } // namespace net::iwl

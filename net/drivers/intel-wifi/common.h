@@ -58,7 +58,10 @@ struct ChipInfo {
     uint8_t     use_tfh  : 1;
     uint8_t     pad      : 4;
 
+    bool is_7260() const { return device_id == 0x08B1u || device_id == 0x08B2u; }
     bool is_8265() const { return device_id == 0x24FDu; }
+    bool is_ax200() const { return device_id == 0x2723u; }
+    bool can_restart_fw() const { return is_7260() || is_8265() || is_ax200(); }
 };
 
 // Chip lookup & CNVi/RF-ID firmware resolution (implemented in chips.cc)
@@ -421,7 +424,7 @@ struct IwlTrans {
     void     write_prph(uint32_t addr, uint32_t val);
     bool     read_eeprom_mac(uint8_t out_mac[6]);
     bool     apm_init();
-    void     apm_stop();
+    bool     apm_stop();
     bool     alloc_rings();
     void     free_rings();
     bool     start_fw(const FwImage& fw, FwImgKind kind);
@@ -437,7 +440,7 @@ struct IwlTrans {
     void     repost_rx(uint32_t slot);
     void     ack_irq();
     void     tx_poll();
-    void     stop();
+    bool     stop();
 };
 
 // =========================================================================
