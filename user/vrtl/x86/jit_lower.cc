@@ -345,7 +345,7 @@ Value Lowering::checked(Value rip, uint32_t bytes) {
 
 static Flow region_flow(const Insn& in) {
     if (in.op == 0xCD || in.op == 0xCF || in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)) return Flow::kLeave;
-    if (in.op == 0xFA || in.op == 0xFB || in.op == 0x9D || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E ||
+    if (in.op == 0xFA || in.op == 0xFB || in.op == 0x9D || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E || in.op == 0xC4 || in.op == 0xC5 ||
         (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) ||
         in.op == (kOp0F | 0x31) ||
         (in.op == (kOp0F | 0x01) && ((in.mod != 3 && (in.reg & 7u) == 7) || (in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))))
@@ -476,6 +476,7 @@ void Lowering::analyze() {
     };
 
     uint16_t used = 0, written = 0, xmm_sd_used = 0, xmm_sd_written = 0, xmm_other = 0;
+    uint8_t seg_written = 0;
     bool uses_mem = false, uses_flags = false, writes_flags = false, uses_x87 = false;
 
     struct Info {
@@ -602,8 +603,9 @@ void Lowering::analyze() {
                 }
             } else if (op2 == 0xA0 || op2 == 0xA8) { // PUSH FS / GS
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
-            } else if (op2 == 0xA1 || op2 == 0xA9) { // POP FS / GS (same-selector fast path)
+            } else if (op2 == 0xA1 || op2 == 0xA9) { // POP FS / GS
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+                seg_written |= 1u << (op2 == 0xA1 ? kFs : kGs);
             } else if (op2 == 0x0D || (op2 >= 0x18 && op2 <= 0x1F) || (op2 == 0xAE && in.mod == 3)) { // PREFETCH / multi-byte NOP / LFENCE / MFENCE / SFENCE
             } else if (op2 == 0xB0 || op2 == 0xB1) { // CMPXCHG
                 used |= gpr_bit(0, bytes, in.rex) | gpr_bit(in.reg, bytes, in.rex), written |= gpr_bit(0, bytes, in.rex);
@@ -654,10 +656,20 @@ void Lowering::analyze() {
             break;
         case 0x07: case 0x1F:
             used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+            seg_written |= 1u << (op == 0x07 ? kEs : kDs);
+            break;
+        case 0x8C:
+            if (in.mod == 3) written |= gpr_bit(in.rm, bytes, in.rex);
+            else uses_mem = true, inf.retry = true;
             break;
         case 0x8E:
             if (in.mod == 3) used |= gpr_bit(in.rm, 2, in.rex);
+            if (which < 6 && which != kCs && which != kSs) seg_written |= 1u << which;
             inf.retry = true;
+            break;
+        case 0xC4: case 0xC5:
+            written |= gpr_bit(in.reg, bytes, in.rex), uses_mem = true, inf.retry = true;
+            seg_written |= 1u << (op == 0xC4 ? kEs : kDs);
             break;
         case 0xEC: case 0xED:
             used |= 1u << 2, written |= 1u << 0, inf.retry = true;
@@ -883,6 +895,7 @@ void Lowering::analyze() {
 
     _used_gprs = static_cast<uint16_t>(used | written);
     _written_gprs = written;
+    _seg_written = (_shape.direct & 64u) ? seg_written : 0u;
     _xmm_slots_mask = _fast_tier ? 0u : static_cast<uint16_t>(xmm_sd_used & ~xmm_other);
     _xmm_slots_written = static_cast<uint16_t>(xmm_sd_written & _xmm_slots_mask);
     _uses_mem = uses_mem;
@@ -1056,7 +1069,7 @@ void Lowering::run() {
             for (uint32_t s = 0; s < 6; ++s) {
                 if (_shape.flat >> s & 1u) continue;
                 const size_t off = offsetof(JitState, segments) + s * sizeof(JitState::Segment);
-                _seg_base[s] = kept(4, off + offsetof(JitState::Segment, base));
+                if (!(_seg_written >> s & 1u)) _seg_base[s] = kept(4, off + offsetof(JitState::Segment, base));
                 if (!(_shape.direct & 16u)) {
                     _seg_load_end[s] = kept(4, off + offsetof(JitState::Segment, load_end));
                     _seg_store_end[s] = kept(4, off + offsetof(JitState::Segment, store_end));

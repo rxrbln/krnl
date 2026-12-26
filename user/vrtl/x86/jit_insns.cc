@@ -11,6 +11,25 @@ namespace vrtl {
 
 static constexpr uint8_t kAx = 0, kCx = 1, kDx = 2, kSp = 4, kBp = 5, kSi = 6, kDi = 7;
 
+void Lowering::set_real_seg(uint32_t seg, Value sel) {
+    constexpr size_t kSegOff[] = {offsetof(abi::x86::VmRegs, es), offsetof(abi::x86::VmRegs, cs), offsetof(abi::x86::VmRegs, ss),
+                                  offsetof(abi::x86::VmRegs, ds), offsetof(abi::x86::VmRegs, fs), offsetof(abi::x86::VmRegs, gs)};
+    const size_t vm_off = offsetof(JitState, g) + kSegOff[seg];
+    const Value s16 = _b.zext(sel, 2), base = _b.op(::Op::Shl, s16, _b.c(4));
+    keep(2, vm_off + offsetof(abi::x86::VmSeg, selector), s16);
+    keep(2, vm_off + offsetof(abi::x86::VmSeg, attrib), _b.c(hw::kSegData16));
+    keep(4, vm_off + offsetof(abi::x86::VmSeg, limit), _b.c(0xFFFFu));
+    if (_b.wide) {
+        keep(8, vm_off + offsetof(abi::x86::VmSeg, base), base);
+    } else {
+        keep(4, vm_off + offsetof(abi::x86::VmSeg, base), base);
+        keep(4, vm_off + offsetof(abi::x86::VmSeg, base) + 4u, _b.c(0));
+    }
+    keep(4, offsetof(JitState, segments) + seg * sizeof(JitState::Segment) + offsetof(JitState::Segment, base), base);
+    for (AddrCache& c : _env.addrs)
+        if (c.seg == seg) c = AddrCache{};
+}
+
 // Zero extended from the operand's size
 Value Lowering::immediate(const JitInsn& n, uint32_t bytes) {
     if (n.patched && n.in.imm_bytes) {
@@ -147,10 +166,23 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0x07: case 0x1F: {
         const size_t seg_off = op == 0x07 ? offsetof(abi::x86::VmRegs, es) : offsetof(abi::x86::VmRegs, ds);
         const Value sp = stack(0), sel = _b.zext(load(kSs, sp, bytes), 2);
+        if (_shape.direct & 64u) {
+            set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
+            set_real_seg(op == 0x07 ? kEs : kDs, sel);
+            return true;
+        }
         Block* const same = _b.block();
         _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + seg_off)), same, retry(), RirBuilder::kLikely);
         _b.bb = same;
         set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
+        return true;
+    }
+    case 0x8C: {
+        constexpr size_t kSegOff[] = {offsetof(abi::x86::VmRegs, es), offsetof(abi::x86::VmRegs, cs), offsetof(abi::x86::VmRegs, ss),
+                                      offsetof(abi::x86::VmRegs, ds), offsetof(abi::x86::VmRegs, fs), offsetof(abi::x86::VmRegs, gs)};
+        if (which >= 6) return false;
+        const uint32_t w = in.mod == 3 ? bytes : 2u;
+        put(place(in), w, kept(2, offsetof(JitState, g) + kSegOff[which]), in.rex);
         return true;
     }
     case 0x8E: {
@@ -158,9 +190,20 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
                                       offsetof(abi::x86::VmRegs, ds), offsetof(abi::x86::VmRegs, fs), offsetof(abi::x86::VmRegs, gs)};
         if (which >= 6 || which == 1 || which == 2) return false;
         const Value sel = get(place(in), 2, in.rex);
+        if (_shape.direct & 64u) {
+            set_real_seg(which, sel);
+            return true;
+        }
         Block* const same = _b.block();
         _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + kSegOff[which])), same, retry(), RirBuilder::kLikely);
         _b.bb = same;
+        return true;
+    }
+    case 0xC4: case 0xC5: {
+        if (!(_shape.direct & 64u) || in.mod == 3 || bytes != 2) return false;
+        const Value v = load(in.seg, offset(in), 4);
+        set_reg(in.reg, 2, _b.zext(v, 2), in.rex);
+        set_real_seg(op == 0xC4 ? kEs : kDs, _b.op(::Op::ShrL, v, _b.c(16)));
         return true;
     }
     case 0xEC: case 0xED: {
@@ -563,6 +606,11 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     case 0xA1: case 0xA9: {
         const size_t off = op == 0xA1 ? offsetof(abi::x86::VmRegs, fs) : offsetof(abi::x86::VmRegs, gs);
         const Value sp = stack(0), sel = _b.zext(load(kSs, sp, bytes), 2);
+        if (_shape.direct & 64u) {
+            set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
+            set_real_seg(op == 0xA1 ? kFs : kGs, sel);
+            return true;
+        }
         Block* const same = _b.block();
         _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + off)), same, retry(), RirBuilder::kLikely);
         _b.bb = same;

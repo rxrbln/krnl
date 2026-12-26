@@ -148,6 +148,11 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         next = {sel, static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), 0xFFFF, static_cast<uint64_t>(sel) << 4};
         if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
         *s[seg] = next;
+        if (_shape.direct & 64u) {
+            _state.segments[seg] = {static_cast<uint32_t>(next.base), 0xFFFDu, 0xFFFDu};
+            if (seg == kCs) _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, _shape);
+            return true;
+        }
     }
     if (_mode == 8) {
         if (_shape.mode != 8 || _shape.stack != 8) set_shape();
@@ -1238,7 +1243,7 @@ bool Interpreter::step(const Insn& in) {
         }
         if (!load_seg(kCs, to_cs)) return false;
         _g.rip = to_ip;
-        _last = true;
+        if (!_machine.vm().software()) _last = true;
         return true;
     }
     case 0x9E: {
@@ -1256,7 +1261,7 @@ bool Interpreter::step(const Insn& in) {
         const bool ring0 = !(_g.cr0 & kCr0Pe) || (_g.ss.attrib >> 5 & 3u) == 0;
         const uint64_t may = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsNt | 0x240000u | (ring0 ? kEflagsIopl : 0u), v = pop(n);
         _g.rflags = (_g.rflags & ~may) | (v & may);
-        if ((v & kEflagsIf) && (_machine.firmware() || !(_g.cr0 & kCr0Pe) || _machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
+        if ((v & kEflagsIf) && (!_machine.vm().software() || _machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
         break;
     }
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
@@ -1324,7 +1329,7 @@ bool Interpreter::step(const Insn& in) {
         if (op == 0xCA) set_reg(kSp, _stack, true, _g.rsp + (static_cast<uint64_t>(in.imm) & 0xFFFFu));
         if (!load_seg(kCs, to_cs)) return false;
         _g.rip = to_ip & low(n);
-        _last = true;
+        if (!_machine.vm().software()) _last = true;
         return true;
     }
     case 0xCC: case 0xCD: {
@@ -1379,7 +1384,7 @@ bool Interpreter::step(const Insn& in) {
         const uint64_t mask = Alu::kAll | kEflagsTf | kEflagsDf | kEflagsNt | 0x240000u | (old_cpl == 0 ? (kEflagsIf | kEflagsIopl) : 0u);
         _g.rflags = ((_g.rflags & ~mask) | (f & mask) | kEflagsFixed) & ~kEflagsVm;
         _g.rip = to_ip & low(n);
-        if (!(_g.cr0 & kCr0Pe) || _machine.firmware()) _last = true;
+        if (!_machine.vm().software()) _last = true;
         else if (!(old_flags & kEflagsIf) && (_g.rflags & kEflagsIf) && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
         return true;
     }
@@ -1431,7 +1436,7 @@ bool Interpreter::step(const Insn& in) {
     case 0xFA: case 0xFB:
         if (!ports_allowed()) return false; // needs the same rights
         _g.rflags = op == 0xFA ? _g.rflags & ~kEflagsIf : _g.rflags | kEflagsIf;
-        if (op == 0xFB && (_machine.firmware() || !(_g.cr0 & kCr0Pe) || _machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
+        if (op == 0xFB && (!_machine.vm().software() || _machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
         break;
     case 0xFC: _g.rflags &= ~kEflagsDf; break;
     case 0xFD: _g.rflags |= kEflagsDf; break;
@@ -1451,7 +1456,7 @@ bool Interpreter::step(const Insn& in) {
             }
             if (!load_seg(kCs, to_cs)) return false;
             _g.rip = to_ip & low(n);
-            _last = true;
+            if (!_machine.vm().software()) _last = true;
             return true;
         }
         const Operand o = operand(in, n, which < 2);
@@ -1560,8 +1565,16 @@ void Interpreter::set_shape() {
     JitShape shape{_mode, _stack, 0, 0};
     const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
     constexpr uint32_t kMost = 4;
+    const bool real = !(_g.cr0 & kCr0Pe);
+    bool real64k = real;
     for (uint32_t i = 0; i < 6; ++i) {
         const uint64_t limit = segments[i]->limit;
+        if (limit != 0xFFFFu) real64k = false;
+        JitState::Segment& s = _state.segments[i];
+        if (real && limit == 0xFFFFu) {
+            s = {static_cast<uint32_t>(segments[i]->base), 0xFFFDu, 0xFFFDu};
+            continue;
+        }
         auto end = [&](bool write) {
             if (limit < kMost) return 0u;
             linear(static_cast<Seg>(i), 0, 1, write); // the rights, and segments that grow down fail
@@ -1569,10 +1582,10 @@ void Interpreter::set_shape() {
             _ok = true, _fault = false;
             return ok ? static_cast<uint32_t>(limit - (kMost - 2u)) : 0u;
         };
-        JitState::Segment& s = _state.segments[i];
         s = {static_cast<uint32_t>(segments[i]->base), end(false), end(true)};
         if (s.base == 0 && limit == 0xFFFFFFFFu && s.load_end && s.store_end) shape.flat = static_cast<uint8_t>(shape.flat | 1u << i);
     }
+    if (real64k) shape.direct |= 64u;
     _state.direct_ram = nullptr;
     _state.direct_end = 0;
     _state.high_end = 0;

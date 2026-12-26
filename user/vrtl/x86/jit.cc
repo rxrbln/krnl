@@ -265,6 +265,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
     const bool mode64 = r.shape.mode == 8;
     const bool linux_user = _i._machine.firmware() && _i._machine.firmware()->linux_user();
     const bool fast_sys = (linux_user || (!(r.shape.direct & 3u) && !_i._machine.firmware())) && (r.shape.mode == 4 || mode64) && _i._machine.vm().software();
+    const bool real_mode = (r.shape.direct & 64u) != 0;
     r.insns.clear();
     std::unordered_map<uint64_t, uint32_t> at{};
     std::unordered_map<uint64_t, uint64_t> inlined_calls{}, inlined_rets{};
@@ -272,6 +273,11 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
     auto add_hot = [&](uint64_t target) { hot.push_back(target), all_leads.push_back(target); };
     auto add_cold = [&](uint64_t target) { cold.push_back(target), all_leads.push_back(target); };
     auto insn_flow = [&](const Insn& in) {
+        if (real_mode) {
+            if (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9)) return Flow::kPlain;
+            if (in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
+            if ((in.op == 0xC4 || in.op == 0xC5) && in.mod != 3 && in.size == 2) return Flow::kPlain;
+        }
         if (fast_sys) {
             if ((!mode64 && in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF || (mode64 && (in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)))) return Flow::kLeave;
             if (in.op == 0xFA || in.op == 0xFB) return Flow::kPlain;

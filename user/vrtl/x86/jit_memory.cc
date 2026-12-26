@@ -9,6 +9,10 @@
 
 namespace vrtl {
 
+Value Lowering::seg_base(Seg seg) {
+    return (_seg_written >> seg & 1u) ? kept(4, offsetof(JitState, segments) + seg * sizeof(JitState::Segment) + offsetof(JitState::Segment, base)) : _seg_base[seg];
+}
+
 // Goes to slow unless it is direct RAM (non-paged, SMC-safe) or RAM within one page that JitState::lines has.
 Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow) {
     if (_mode64) {
@@ -31,7 +35,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     }
     Value va = offset;
     if (_shape.direct & 16u) {
-        if (!(_shape.flat >> seg & 1u)) va = _b.sum(offset, _seg_base[seg]);
+        if (!(_shape.flat >> seg & 1u)) va = _b.sum(offset, seg_base(seg));
         return _b.op(::Op::Add, _direct_ram, _b.zext(va, 4));
     }
     if (!(_shape.flat >> seg & 1u)) {
@@ -39,7 +43,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         const Value end = write ? _seg_store_end[seg] : _seg_load_end[seg];
         _b.br(is(::Op::LtU, offset, end), inside, slow, RirBuilder::kLikely);
         _b.bb = inside;
-        va = _b.sum(offset, _seg_base[seg]);
+        va = _b.sum(offset, seg_base(seg));
     }
     if (_shape.mode == 4 && (_shape.direct & 3u) == 3u) {
         // 32-bit flat/DPMI code: direct RAM for BOTH [0, 0xA0000) AND [0x100000, ram_size); only VGA/ROM hole [0x9FFFD, 0x100000) goes to slow.
@@ -126,7 +130,7 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
             Block* const seg_ok = _b.block();
             _b.br(is(::Op::LtU, offset, _seg_store_end[seg]), seg_ok, call_slow, RirBuilder::kLikely);
             _b.bb = seg_ok;
-            va = _b.sum(offset, _seg_base[seg]);
+            va = _b.sum(offset, seg_base(seg));
         }
         const Value ofs = _b.zext(_b.op(::Op::Sub, va, _b.c(Vga::kWindow)), 4);
         const Value lim = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + lim_idx * 4u)));

@@ -109,6 +109,8 @@ private:
 
     // Memory (jit_memory.cc); it comes first in each instruction, which can be left there.
     Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
+    Value seg_base(Seg seg);
+    void set_real_seg(uint32_t seg, Value sel);
     Value load(Seg seg, Value offset, uint32_t bytes);
     void store(Seg seg, Value offset, uint32_t bytes, Value v);
     Value load_f64(Seg seg, Value offset);
@@ -179,6 +181,7 @@ private:
     Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
+    uint8_t _seg_written = 0;
     bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
