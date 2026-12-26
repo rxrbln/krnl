@@ -11,7 +11,7 @@ flags="-std=c++20 -ffp-contract=off -O2 -g -Wall -Wextra -fno-rtti -Iinclude -Iu
 objs=""
 for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/glsl/*.cc gpu/core/shader/spirv.cc gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_*.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc \
          gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc gpu/drivers/common/tnl.cc \
-         gpu/drivers/common/mode.cc gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/draw2d.cc gpu/gpu-srv/draw2d_fs.cc \
+         gpu/drivers/common/mode.cc gpu/video/*.cc gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/draw2d.cc gpu/gpu-srv/draw2d_fs.cc \
          gpu/gpu-srv/test/$test.cc; do
     host_obj "$f" ${CXX:-g++} $flags
     objs="$objs $host_o"

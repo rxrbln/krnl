@@ -19,6 +19,7 @@ unsigned completed;
 }
 
 static unsigned messages, last_msg, reject;
+bool video_output(Device&, uint32_t, uint32_t, gpu::video::Output, const gpu::video::FrameInfo&) { return false; }
 uint32_t smu_message(Device&, uint32_t msg, uint32_t, uint32_t* out) {
     ++messages;
     last_msg = msg;
