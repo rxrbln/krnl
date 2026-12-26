@@ -98,10 +98,10 @@ constexpr uint16_t kVendorIntel = 0x8086u;
 constexpr ChipInfo make_chip(uint16_t dev_id, const char* name, Family fam, TransGen trans,
                              const char* fw_pre, uint8_t api_min, uint8_t api_max,
                              const char* pnvm_pre, uint8_t has_5g, uint8_t has_6g,
-                             uint8_t cnvi, uint8_t tfh) {
+                             uint8_t cnvi, uint8_t tfh, bool mvm_aggregation = false) {
     return ChipInfo{
         dev_id, name, fam, trans, fw_pre, api_min, api_max, pnvm_pre,
-        has_5g, has_6g, cnvi, tfh, 0u,
+        has_5g, has_6g, cnvi, tfh, mvm_aggregation, 0u,
     };
 }
 
@@ -186,7 +186,7 @@ constexpr ChipInfo kChips[] = {
     make_chip(0x24F4u, "Intel Dual Band Wireless-AC 8260",    Family::kMvm, TransGen::kGen1, "iwlwifi-8000C-",           22u, 36u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x24F5u, "Intel Dual Band Wireless-AC 4165",    Family::kMvm, TransGen::kGen1, "iwlwifi-8000C-",           22u, 36u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x24F6u, "Intel Dual Band Wireless-AC 4165",    Family::kMvm, TransGen::kGen1, "iwlwifi-8000C-",           22u, 36u, nullptr, 1u, 0u, 0u, 0u),
-    make_chip(0x24FDu, "Intel Dual Band Wireless-AC 8265",    Family::kMvm, TransGen::kGen1, "iwlwifi-8265-",            22u, 36u, nullptr, 1u, 0u, 0u, 0u),
+    make_chip(0x24FDu, "Intel Dual Band Wireless-AC 8265",    Family::kMvm, TransGen::kGen1, "iwlwifi-8265-",            22u, 36u, nullptr, 1u, 0u, 0u, 0u, true),
     make_chip(0x2526u, "Intel Wireless-AC 9260",              Family::kMvm, TransGen::kGen1, "iwlwifi-9260-th-b0-jf-b0-", 30u, 46u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x271Bu, "Intel Wireless-AC 9260",              Family::kMvm, TransGen::kGen1, "iwlwifi-9260-th-b0-jf-b0-", 30u, 46u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x271Cu, "Intel Wireless-AC 9260",              Family::kMvm, TransGen::kGen1, "iwlwifi-9260-th-b0-jf-b0-", 30u, 46u, nullptr, 1u, 0u, 0u, 0u),

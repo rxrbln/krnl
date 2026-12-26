@@ -238,8 +238,8 @@ Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
         if (ies[0] == 61 && n == 22) op = body;
         if (ies[0] == 192 && n == 5) vht_op = body;
         if (ies[0] == 191 && n == 12) {
-            vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
             channel.large_mpdu = (body[0] & 3) == 1 || (body[0] & 3) == 2;
+            vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
             channel.vht_ampdu_exponent = ((body[2] >> 7) | (body[3] << 1)) & 7;
             vht_two = (body[4] & 12) != 12 && (body[8] & 12) != 12;
         }
@@ -334,6 +334,9 @@ void send_assoc_req(WifiSta* s) {
             }
             if (s->channel.width == 80) vht[2] = 1u << 5; // can receive short GI at 80 MHz
             if (s->channel.streams == 2) vht[6] = vht[10] = 0xf0;
+            if (s->radio.vht_tx_mcs9 && s->channel.width == 80) {
+                vht[10] = s->channel.streams == 2 ? 0xfa : 0xfe;
+            }
             __builtin_memcpy(f + pos, vht, sizeof(vht));
             pos += sizeof(vht);
         }
@@ -1041,13 +1044,13 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             if (reply < s->phy) s->phy = reply;
             auto& ch = s->channel;
             if (ch.vht_ampdu_exponent > accepted.vht_ampdu_exponent) ch.vht_ampdu_exponent = accepted.vht_ampdu_exponent;
-            ch.large_mpdu = ch.large_mpdu && accepted.large_mpdu && s->phy == Phy::Vht && s->radio.large_amsdu_tx;
-            ch.ampdu_exponent = accepted.ampdu_exponent;
-            ch.mpdu_spacing = accepted.mpdu_spacing;
             if (accepted.streams < ch.streams) ch.streams = accepted.streams;
             if (accepted.width < ch.width) ch.width = accepted.width;
             if (accepted.secondary != ch.secondary) ch.width = 20;
+            ch.ampdu_exponent = accepted.ampdu_exponent;
+            ch.mpdu_spacing = accepted.mpdu_spacing;
             if (ch.width == 80 && accepted.center80 != ch.center80) ch.width = 40;
+            ch.large_mpdu = ch.large_mpdu && accepted.large_mpdu && s->phy == Phy::Vht && s->radio.large_amsdu_tx;
             if (!s->radio.set_phy(s->radio.ctx, s->phy, ch)) {
                 s->state = WifiState::kError;
                 s->last_error = "phy";
