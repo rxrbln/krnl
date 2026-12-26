@@ -117,8 +117,8 @@ void Machine::run_alone() {
             else if (const uint32_t vector = static_cast<uint32_t>(pic_ack()); !cpu.interrupt(r, vector)) r.event = abi::x86::kVmEventIrq | vector;
         }
         until = min(until, min(next_input, _next_frame));
-        // With interrupts off the CPU would not tell about a POPF that opens them.
-        if (_firmware->protected_mode() && !r.exit.irq_ready && cpu.interpreter().run(until, true)) continue;
+        // On HW ring-3 (user32) with interrupts off, the CPU would not tell about a POPF that opens them.
+        if (!_vm.software() && _firmware->protected_mode() && !r.exit.irq_ready && cpu.interpreter().run(until, true)) continue;
         r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
         if (!cpu.run(r)) return stop(Stop::kError);
         r.flags = 0;

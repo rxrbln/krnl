@@ -46,6 +46,13 @@ struct JitState {
         void (*code)(JitState*) = nullptr;
     };
     static_assert(sizeof(Dispatch) == 2 * sizeof(uintptr_t));
+    // Return address predictor stack (16 entries = 256 B in L1): stores expected return tag + link-slot pointer.
+    static constexpr uint32_t kRasSize = 16;
+    struct RasEntry {
+        uintptr_t tag = ~uintptr_t{0};
+        void (**slot)(JitState*) = nullptr;
+    };
+    static_assert(sizeof(RasEntry) == 2 * sizeof(uintptr_t));
 
     struct alignas(16) Sse {
         uint64_t xmm[16][2]{};
@@ -75,6 +82,8 @@ struct JitState {
     const Region* region = nullptr; // that runs
     X87 x87{};
     Sse sse{};
+    RasEntry ras[kRasSize]{};
+    uint32_t ras_top = 0;
     uint32_t ng_count[2]{};
     uint16_t ng_slots[2][512]{};
     union {

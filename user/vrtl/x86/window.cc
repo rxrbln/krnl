@@ -82,7 +82,16 @@ void Window::close_drm() {
     _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
 }
 
+void Window::close_mouse() {
+    if (_mouse_fd >= 0) {
+        usr::ring_call(_event_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_mouse_fd), 0, 0, 0, 1));
+        _mouse_fd = -1;
+    }
+    _mouse_tried = _mouse_has_pos = false;
+}
+
 void Window::hide() {
+    close_mouse();
     bool join = false;
     {
         Guard guard(_mutex);
@@ -256,7 +265,8 @@ void Window::present_loop() {
     have_frame:
         const bool ok = present_one(cur);
         Guard guard(_mutex);
-        _last_sx = cur.sx, _last_sy = cur.sy;
+        _pic_w = cur.width, _pic_h = cur.height, _last_sx = cur.sx, _last_sy = cur.sy;
+        if (_free_pixels.capacity() < cur.pixels.capacity()) _free_pixels.swap(cur.pixels);
         if (!ok) __atomic_store_n(&_shown_flag, false, __ATOMIC_RELEASE);
     }
     close_drm();
@@ -264,15 +274,21 @@ void Window::present_loop() {
     _started = false;
 }
 
-bool Window::show(Picture& p) {
+bool Window::show(Picture& p, bool consume) {
     if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
     bool run_sync = false;
     {
         Guard guard(_mutex);
         if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
         _pending.width = p.width, _pending.height = p.height, _pending.sx = p.sx, _pending.sy = p.sy;
-        _pending.pixels.resize(p.pixels.size());
-        if (!p.pixels.empty()) memcpy(_pending.pixels.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+        _pic_w = p.width, _pic_h = p.height;
+        if (consume) {
+            _pending.pixels.swap(p.pixels);
+            if (!_free_pixels.empty() || _free_pixels.capacity() > p.pixels.capacity()) p.pixels.swap(_free_pixels);
+        } else {
+            _pending.pixels.resize(p.pixels.size());
+            if (!p.pixels.empty()) memcpy(_pending.pixels.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+        }
         _has_pending = true;
         __atomic_store_n(&_shown_flag, true, __ATOMIC_RELEASE);
         if (_last_sx && _last_sy) p.sx = _last_sx, p.sy = _last_sy;
@@ -282,7 +298,7 @@ bool Window::show(Picture& p) {
             if (!_started) run_sync = true, _has_pending = false;
         }
     }
-    if (run_sync) return present_one(p);
+    if (run_sync) return present_one(_pending);
     _wake.signal(1);
     return true;
 }

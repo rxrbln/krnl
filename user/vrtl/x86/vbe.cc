@@ -74,29 +74,73 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p) const {
     p.height = _mode->height;
     p.sx = p.sy = w <= 512 ? 2 : 1;
     p.pixels.resize(size_t{w} * p.height);
+    const uint8_t bits = _mode->bits;
+    if ((bits == 15 || bits == 16) && _lut_bits != bits) {
+        _lut16.resize(65536u);
+        const uint32_t green = bits == 15 ? 5u : 6u, gmask = (1u << green) - 1u;
+        auto wide = [](uint32_t v, uint32_t b) { return (v << (8u - b) | v >> (2u * b - 8u)) & 0xFFu; };
+        for (uint32_t v = 0; v < 65536u; ++v)
+            _lut16[v] = wide((v >> (5u + green)) & 31u, 5u) << 16 | wide((v >> 5u) & gmask, green) << 8 | wide(v & 31u, 5u);
+        _lut_bits = bits;
+    }
     uint32_t* to = p.pixels.data();
     for (uint32_t y = 0; y < p.height; ++y, to += w) {
         const uint8_t* from = _memory.host + _start + y * _pitch;
-        auto direct = [&](uint32_t green) { // 5 bits of blue, then green, then 5 of red
-            auto wide = [](uint32_t v, uint32_t bits) { return (v << (8u - bits) | v >> (2u * bits - 8u)) & 0xFFu; };
-            for (uint32_t x = 0; x < w; ++x) {
+        switch (bits) {
+        case 8: {
+            uint32_t x = 0;
+            for (; x + 4u <= w; x += 4u) {
+                to[x] = colors[from[x]];
+                to[x + 1u] = colors[from[x + 1u]];
+                to[x + 2u] = colors[from[x + 2u]];
+                to[x + 3u] = colors[from[x + 3u]];
+            }
+            for (; x < w; ++x) to[x] = colors[from[x]];
+            break;
+        }
+        case 15:
+        case 16: {
+            const uint32_t* const lut = _lut16.data();
+            uint32_t x = 0;
+            for (; x + 4u <= w; x += 4u) {
+                uint64_t q;
+                memcpy(&q, from + x * 2u, 8);
+                to[x] = lut[q & 0xFFFFu];
+                to[x + 1u] = lut[(q >> 16) & 0xFFFFu];
+                to[x + 2u] = lut[(q >> 32) & 0xFFFFu];
+                to[x + 3u] = lut[q >> 48];
+            }
+            for (; x < w; ++x) {
                 uint16_t v;
                 memcpy(&v, from + x * 2u, 2);
-                to[x] = wide(v >> (5u + green) & 31u, 5) << 16 | wide(v >> 5 & ((1u << green) - 1u), green) << 8 | wide(v & 31u, 5);
+                to[x] = lut[v];
             }
-        };
-        switch (_mode->bits) {
-        case 8:
-            for (uint32_t x = 0; x < w; ++x) to[x] = colors[from[x]];
             break;
-        case 15: direct(5); break;
-        case 16: direct(6); break;
-        case 24:
-            for (uint32_t x = 0; x < w; ++x, from += 3) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
+        }
+        case 24: {
+            uint32_t x = 0;
+            for (; x + 1u < w; ++x, from += 3) {
+                uint32_t v;
+                memcpy(&v, from, 4);
+                to[x] = v & 0xFFFFFFu;
+            }
+            if (x < w) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
             break;
-        default:
-            memcpy(to, from, w * 4u);
-            for (uint32_t x = 0; x < w; ++x) to[x] &= 0xFFFFFFu;
+        }
+        default: {
+            uint32_t x = 0;
+            for (; x + 4u <= w; x += 4u) {
+                uint32_t v[4];
+                memcpy(v, from + x * 4u, 16);
+                to[x] = v[0] & 0xFFFFFFu, to[x + 1u] = v[1] & 0xFFFFFFu;
+                to[x + 2u] = v[2] & 0xFFFFFFu, to[x + 3u] = v[3] & 0xFFFFFFu;
+            }
+            for (; x < w; ++x) {
+                uint32_t v;
+                memcpy(&v, from + x * 4u, 4);
+                to[x] = v & 0xFFFFFFu;
+            }
+        }
         }
     }
 }

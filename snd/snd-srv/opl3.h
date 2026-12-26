@@ -50,7 +50,7 @@ private:
     uint32_t next_phase(Operator& op, const Channel& c);
     int32_t play(Operator& op, uint32_t phase, int32_t modulation) const;
     int32_t play_feedback(uint32_t op, const Channel& c);
-    int32_t play_channel(uint32_t channel);
+    int32_t play_channel(uint32_t channel, bool is_four);
     int32_t play_rhythm();
     bool four(uint32_t channel) const { return channel % kBankChannels < 3u && (_four >> (channel / kBankChannels * 3u + channel % kBankChannels) & 1u); }
 

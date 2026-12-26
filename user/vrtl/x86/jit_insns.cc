@@ -587,7 +587,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     }
     case 0xA3: case 0xAB: case 0xB3: case 0xBB: case 0xBA: {
         // BT / BTS / BTR / BTC for register operands when flags are dead or only CF needed
-        if (in.mod != 3 || (bytes != 4 && bytes != 8)) return false;
+        if (in.mod != 3 || (bytes != 2 && bytes != 4 && bytes != 8)) return false;
         const uint32_t kind = op == 0xBA ? (in.reg & 7u) : ((op - 0xA3u) >> 3) + 4u;
         if (kind < 4 || kind > 7) return false;
         if (live_flags & ~kCf) return false;
@@ -595,9 +595,9 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         const Value a = reg(in.rm, bytes, in.rex);
         const Value bit = op == 0xBA ? _b.c(static_cast<uint32_t>(in.imm) & bmask) : _b.op(::Op::And, reg(in.reg, bytes, in.rex), _b.c(bmask));
         const Value mask = _b.op(::Op::Shl, _b.c(1), bit);
-        if (kind == 5) set_reg(in.rm, bytes, _b.op(::Op::Or, a, mask), in.rex);
+        if (kind == 5) set_reg(in.rm, bytes, _b.zext(_b.op(::Op::Or, a, mask), bytes), in.rex);
         else if (kind == 6) set_reg(in.rm, bytes, _b.op(::Op::And, a, _b.zext(_b.op(::Op::Not, mask), bytes)), in.rex);
-        else if (kind == 7) set_reg(in.rm, bytes, _b.op(::Op::Xor, a, mask), in.rex);
+        else if (kind == 7) set_reg(in.rm, bytes, _b.zext(_b.op(::Op::Xor, a, mask), bytes), in.rex);
         if (live_flags) {
             const Value cf = _b.op(::Op::And, _b.op(::Op::ShrL, a, bit), _b.c(1));
             set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), cf, nullptr, nullptr, nullptr});
@@ -1016,14 +1016,14 @@ bool Lowering::supports_x87(const Insn& in) {
         if (r <= 1) return true;
         {
             const uint32_t sub = r << 3 | rm;
-            return sub == 0x10 || sub == 0x20 || sub == 0x21 || sub == 0x24 || sub == 0x28 || sub == 0x2E || sub == 0x3A;
+            return sub == 0x10 || sub == 0x20 || sub == 0x21 || sub == 0x24 || (sub >= 0x28 && sub <= 0x2E) || sub == 0x3A;
         }
     case 0xDA: return mem || (r == 5 && rm == 1);
-    case 0xDB: return mem && r == 0;
+    case 0xDB: return (mem && r == 0) || (!mem && (r == 5 || r == 6));
     case 0xDC: return mem || (r != 2 && r != 3);
     case 0xDD: return mem ? (r == 0 || r == 2 || r == 3) : (r >= 2 && r <= 5);
     case 0xDE: return mem || (r == 3 && rm == 1) || (r != 2 && r != 3);
-    case 0xDF: return (mem && r == 0) || (!mem && r == 4 && rm == 0);
+    case 0xDF: return (mem && r == 0) || (!mem && ((r == 4 && rm == 0) || r == 5 || r == 6));
     default: return false;
     }
 }
@@ -1123,6 +1123,11 @@ bool Lowering::plain_x87(const JitInsn& n) {
             case 0x21: x87_set(0, _b.funary(::Op::FAbs, x87_get(0))); break;
             case 0x24: x87_cmp(x87_get(0), _b.f64(0)); break;
             case 0x28: x87_push(_b.f64(0x3FF0000000000000LL)); break;
+            case 0x29: x87_push(_b.f64(0x400A934F0979A371LL)); break; // log2(10)
+            case 0x2A: x87_push(_b.f64(0x3FF71547652B82FELL)); break; // log2(e)
+            case 0x2B: x87_push(_b.f64(0x400921FB54442D18LL)); break; // pi
+            case 0x2C: x87_push(_b.f64(0x3FD34413509F79FFLL)); break; // log10(2)
+            case 0x2D: x87_push(_b.f64(0x3FE62E42FEFA39EFLL)); break; // ln(2)
             case 0x2E: x87_push(_b.f64(0)); break;
             case 0x3A: x87_set(0, _b.funary(::Op::FSqrt, x87_get(0))); break;
             default: return false;
@@ -1144,7 +1149,18 @@ bool Lowering::plain_x87(const JitInsn& n) {
         }
         return true;
     case 0xDB:
-        x87_push(ld_i32());
+        if (mem) {
+            x87_push(ld_i32());
+        } else { // FUCOMI / FCOMI
+            const Value a = x87_get(0), b = x87_get(rm);
+            const Value lt = _b.fcmp(::Op::FLt, a, b), eq = _b.fcmp(::Op::FEq, a, b), gt = _b.fcmp(::Op::FLt, b, a);
+            const Value un = _b.op(::Op::Xor, _b.op(::Op::Or, _b.op(::Op::Or, lt, eq), gt), _b.c(1));
+            const Value cf = _b.op(::Op::Or, lt, un), zf = _b.op(::Op::Or, eq, un);
+            const Value fl = _b.op(::Op::Or, _b.op(::Op::Or, cf, _b.op(::Op::Shl, zf, _b.c(6))), _b.op(::Op::Shl, un, _b.c(2)));
+            const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+            keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
+            set_flags({});
+        }
         return true;
     case 0xDC:
         if (mem) {
@@ -1196,9 +1212,19 @@ bool Lowering::plain_x87(const JitInsn& n) {
     case 0xDF:
         if (mem) {
             x87_push(ld_i16());
-        } else { // FNSTSW AX
+        } else if (r == 4) { // FNSTSW AX
             sync_x87_top();
             set_reg(kAx, 2, kept(2, offsetof(JitState, x87) + offsetof(X87, sw)));
+        } else { // FUCOMIP / FCOMIP
+            const Value a = x87_get(0), b = x87_get(rm);
+            const Value lt = _b.fcmp(::Op::FLt, a, b), eq = _b.fcmp(::Op::FEq, a, b), gt = _b.fcmp(::Op::FLt, b, a);
+            const Value un = _b.op(::Op::Xor, _b.op(::Op::Or, _b.op(::Op::Or, lt, eq), gt), _b.c(1));
+            const Value cf = _b.op(::Op::Or, lt, un), zf = _b.op(::Op::Or, eq, un);
+            const Value fl = _b.op(::Op::Or, _b.op(::Op::Or, cf, _b.op(::Op::Shl, zf, _b.c(6))), _b.op(::Op::Shl, un, _b.c(2)));
+            const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+            keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
+            set_flags({});
+            x87_pop();
         }
         return true;
     default: return false;

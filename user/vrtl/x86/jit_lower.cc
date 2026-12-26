@@ -189,7 +189,7 @@ Block* Lowering::leaving(Value rip, bool retry, uint32_t chain_cost) {
     return leave_bb;
 }
 
-void Lowering::leave(Value rip, uint32_t chain_cost) {
+void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
     const Value rem = _b.op(::Op::Sub, _b.sext(load_budget(), 4), _b.c(chain_cost));
     store_budget(rem);
     if (_fast_tier) {
@@ -208,7 +208,29 @@ void Lowering::leave(Value rip, uint32_t chain_cost) {
         _b.ret();
     } else {
         Value link_addr = nullptr;
-        if (_jit && rip->op == ::Op::Const && (_shape.flat >> kCs & 1u)) {
+        Value ras_slot = nullptr;
+        const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
+        if (is_ret && (_shape.flat >> kCs & 1u)) {
+            const Value prev = _b.op(::Op::And, _b.op(::Op::Sub, kept(4, offsetof(JitState, ras_top)), _b.c(1)), _b.c(JitState::kRasSize - 1u));
+            keep(4, offsetof(JitState, ras_top), prev);
+            const Value ras_base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, ras)));
+            const Value ras_ent = _b.op(::Op::Add, ras_base, _b.op(::Op::Shl, prev, _b.c(_b.wide ? 4u : 3u)));
+            const Value ras_tag = _b.load(sizeof(uintptr_t), ras_ent);
+            Block *const tag_ok = _b.block(), *const ras_miss = _b.block(), *const ras_hit = _b.block(), *const slow_disp = _b.block();
+            _b.br(is(::Op::Eq, ras_tag, want), tag_ok, ras_miss, RirBuilder::kLikely);
+            _b.bb = tag_ok;
+            const Value sl = _b.load(sizeof(uintptr_t), _b.at(ras_ent, static_cast<uint32_t>(offsetof(JitState::RasEntry, slot))));
+            const Value rfn = _b.load(sizeof(uintptr_t), sl);
+            _b.br(is(::Op::Ne, rfn, _b.word(0)), ras_hit, slow_disp, RirBuilder::kLikely);
+            _b.bb = ras_hit;
+            _b.tail_call_ind(_calls.chain_sig, rfn, _state);
+            _b.bb = ras_miss;
+            _b.br(slow_disp);
+            _b.bb = slow_disp;
+            const Value phi_slot = _b.f->newInst(::Op::Phi, IT_W, slow_disp);
+            addArg(phi_slot, sl), addArg(phi_slot, _b.word(0));
+            ras_slot = _b.add(phi_slot);
+        } else if (_jit && rip->op == ::Op::Const && (_shape.flat >> kCs & 1u)) {
             link_addr = _b.word(reinterpret_cast<intptr_t>(_jit->alloc_link(const_rip)));
             const Value linked = _b.load(sizeof(uintptr_t), link_addr);
             Block *const fast_hit = _b.block(), *const slow_disp = _b.block();
@@ -228,11 +250,18 @@ void Lowering::leave(Value rip, uint32_t chain_cost) {
             entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
         }
         const Value tag = _b.load(sizeof(uintptr_t), entry);
-        const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
         _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
         _b.bb = hit;
         const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
         if (link_addr) _b.store(sizeof(uintptr_t), link_addr, fn);
+        if (ras_slot) {
+            Block *const fill = _b.block(), *const go = _b.block();
+            _b.br(is(::Op::Ne, ras_slot, _b.word(0)), fill, go, RirBuilder::kLikely);
+            _b.bb = fill;
+            _b.store(sizeof(uintptr_t), ras_slot, fn);
+            _b.br(go);
+            _b.bb = go;
+        }
         _b.tail_call_ind(_calls.chain_sig, fn, _state);
     }
     _b.bb = miss;
@@ -343,17 +372,34 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
         return _b.br(target(to, rip, cost));
     }
     case Flow::kLeave: {
+        auto push_ras = [&](uint64_t ret_rip) {
+            if (_fast_tier || !_jit || !(_shape.flat >> kCs & 1u)) return;
+            const Value top = kept(4, offsetof(JitState, ras_top));
+            const Value next_top = _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(1)), _b.c(JitState::kRasSize - 1u));
+            keep(4, offsetof(JitState, ras_top), next_top);
+            const Value ras_base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, ras)));
+            const Value ent = _b.op(::Op::Add, ras_base, _b.op(::Op::Shl, top, _b.c(_b.wide ? 4u : 3u)));
+            const Value rrip = rip_const(ret_rip);
+            const Value rtag = _mode64 ? rrip : _b.op(::Op::Or, rrip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
+            _b.store(sizeof(uintptr_t), ent, rtag);
+            _b.store(sizeof(uintptr_t), _b.at(ent, static_cast<uint32_t>(offsetof(JitState::RasEntry, slot))),
+                     _b.word(reinterpret_cast<intptr_t>(_jit->alloc_link(ret_rip))));
+        };
         if (in.op == 0xE8) {
             push(in.size, rip_const(b.next_rip));
             if (b.taken >= 0) {
                 if (joins(b.taken)) flush(_region.blocks[static_cast<uint32_t>(b.taken)].loop != 0 || _block_in_live[static_cast<uint32_t>(b.taken)] != 0);
                 return _b.br(target(b.taken, b.taken_rip, cost));
             }
+            push_ras(b.next_rip);
             return leave(rip_const(branch_target(in, n.rip)), cost);
         }
         if (in.op == 0xFF) {
             const Value to = checked(get(place(in), in.size, in.rex), in.size);
-            if (which == 2) push(in.size, rip_const(b.next_rip));
+            if (which == 2) {
+                push(in.size, rip_const(b.next_rip));
+                push_ras(b.next_rip);
+            }
             return leave(to, cost);
         }
         if (in.op == 0xCD || in.op == 0xCF || in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)) {
@@ -391,7 +437,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             if (joins(b.next)) flush();
             return _b.br(is(::Op::Eq, to, rip_const(b.next_rip)), target(b.next, b.next_rip, cost), leaving(to, false, cost), RirBuilder::kLikely);
         }
-        return leave(to, cost);
+        return leave(to, cost, true);
     }
     default: break;
     }
@@ -516,7 +562,7 @@ void Lowering::analyze() {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
                 used |= gpr_bit(in.reg, bytes, in.rex) | (1u << 1);
                 inf.conditional_step = true;
-            } else if ((op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || op2 == 0xBA) && in.mod == 3 && (bytes == 4 || bytes == 8)) {
+            } else if ((op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || op2 == 0xBA) && in.mod == 3 && (bytes == 2 || bytes == 4 || bytes == 8)) {
                 const uint32_t bkind = op2 == 0xBA ? (in.reg & 7u) : ((op2 - 0xA3u) >> 3) + 4u;
                 if (bkind >= 4 && bkind <= 7) {
                     used |= gpr_bit(in.rm, bytes, in.rex);
@@ -774,6 +820,7 @@ void Lowering::analyze() {
             if ((_shape.direct & 8u) && supports_x87(in)) {
                 uses_x87 = true;
                 if (op == 0xDF && in.mod == 3 && (in.reg & 7u) == 4 && (in.rm & 7u) == 0) used |= 1u, written |= 1u;
+                if ((op == 0xDB || op == 0xDF) && in.mod == 3 && ((in.reg & 7u) == 5 || (in.reg & 7u) == 6)) inf.writes = kAllFlags, writes_flags = true;
             } else {
                 fallback();
             }
@@ -896,14 +943,16 @@ void Lowering::block(uint32_t i) {
         _b.bb = on;
     }
     const uint32_t sw = _shape.stack;
-    const bool coalesce_stack = !(_shape.direct & 19u) && (sw == 4 || sw == 8) && (_shape.flat >> kSs & 1u);
+    const bool direct32_stack = (_shape.direct & 19u) == 3u && sw == 4 && (_shape.flat >> kSs & 1u);
+    const bool coalesce_stack = ((!(_shape.direct & 19u) && (sw == 4 || sw == 8)) || direct32_stack) && (_shape.flat >> kSs & 1u);
+    const uint32_t max_stack_run = direct32_stack ? 4u : 16u;
     for (uint32_t k = b.first; k < b.first + b.count; ++k) {
         const JitInsn& n = _region.insns[k];
         _insn = &n;
         if (coalesce_stack && n.in.size == sw && n.in.rm != 4 && (n.in.op >= 0x50 && n.in.op <= 0x5F)) {
             const bool is_push = n.in.op < 0x58;
             uint32_t m = 1;
-            while (k + m < b.first + b.count && m < 16) {
+            while (k + m < b.first + b.count && m < max_stack_run) {
                 const Insn& nx = _region.insns[k + m].in;
                 if (nx.size != sw || nx.rm == 4 || (is_push ? (nx.op < 0x50 || nx.op > 0x57) : (nx.op < 0x58 || nx.op > 0x5F))) break;
                 ++m;

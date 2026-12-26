@@ -82,6 +82,8 @@ void Jit::clear_dispatch() {
     _dispatched.clear();
     _dispatch_ctxs.clear();
     _next_dispatch_id = 1;
+    for (JitState::RasEntry& e : _i._state.ras) e = JitState::RasEntry{};
+    _i._state.ras_top = 0;
 }
 
 void (**Jit::alloc_link(uint64_t target_rip))(JitState*) {

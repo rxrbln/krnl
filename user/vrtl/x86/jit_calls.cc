@@ -111,7 +111,8 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
         constexpr uint32_t kBatch = 65536;
         uint32_t left = kBatch;
         while (left && (i._g.rcx & mask)) {
-            const uint32_t done = i.ram_run(in, from, left);
+            uint32_t done = i.ram_run(in, from, left);
+            if (!done) done = i.plane_run(in, from, left);
             if (!done) break;
             left -= done;
         }
@@ -185,7 +186,8 @@ uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
     s->io_val = v;
     i._device = Vga::has(p);
     if (changed) {
-        i.flush();
+        i.flush_tlb();
+        if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
         return s->retry = 0, 0;
     }
     return 1;
@@ -199,7 +201,8 @@ uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr
     const bool changed = i._machine.port_io(p, false, static_cast<uint32_t>(bytes), v);
     i._device = Vga::has(p);
     if (changed) {
-        i.flush();
+        i.flush_tlb();
+        if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
         return s->retry = 0, 0;
     }
     return 1;

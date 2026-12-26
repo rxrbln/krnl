@@ -371,6 +371,7 @@ void Sb16::make(int16_t* to, uint32_t frames) {
                 return static_cast<int16_t>((t.is_signed ? p[0] : p[0] ^ 0x80u) << 8);
             };
             const uint32_t step = t.wide ? 2u : 1u;
+            const int32_t g0 = _gain[0] >> 1, g1 = _gain[1] >> 1;
             const uint8_t* p = buf;
             for (uint32_t k = 0; k < got_frames; ++k) {
                 const int32_t left = decode(p);
@@ -378,8 +379,8 @@ void Sb16::make(int16_t* to, uint32_t frames) {
                 _level[0] = left;
                 _level[1] = t.stereo ? decode(p) : left;
                 if (t.stereo) p += step;
-                *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[0]) * _gain[0] >> 16);
-                *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[1]) * _gain[1] >> 16);
+                *to++ = static_cast<int16_t>((_level[0] * g0) >> 15);
+                *to++ = static_cast<int16_t>((_level[1] * g1) >> 15);
             }
             const uint32_t consumed_samples = got_frames * samples_per_frame;
             t.left -= consumed_samples;

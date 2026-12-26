@@ -7,6 +7,7 @@
 #include "vm.h"
 
 #include <stdint.h>
+#include <vector>
 
 namespace vrtl {
 
@@ -55,6 +56,8 @@ private:
     uint64_t _address = 0;
     const VbeMode* _mode = nullptr;
     uint32_t _pitch = 0, _start = 0, _dirty_gen = 0;
+    mutable std::vector<uint32_t> _lut16{};
+    mutable uint8_t _lut_bits = 0;
 };
 
 } // namespace vrtl

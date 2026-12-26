@@ -158,7 +158,7 @@ private:
     void block(uint32_t i);
     void end(const JitBlock& b, const JitInsn& n);
     bool joins(int32_t block) const { return block >= 0 && _region.blocks[static_cast<uint32_t>(block)].edges > 1; }
-    void leave(Value rip, uint32_t chain_cost);
+    void leave(Value rip, uint32_t chain_cost, bool is_ret = false);
     void leave_to(Value rip); // that is checked against the limit
     Value checked(Value rip, uint32_t bytes);
     Block* target(int32_t block, uint64_t rip, uint32_t chain_cost);
