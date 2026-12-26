@@ -32,10 +32,11 @@ constexpr uint32_t kRows = 3u << 29 | 0x7fu << 16 | 2; // of the model: rows of 
 struct Model {
     static inline Model* self = nullptr;
     Device d;
-    Engine rcs, bcs;
+    Engine rcs, bcs, vcs;
+    uint32_t video_batch = 0, invalidations = 0;
     Render render;
     std::vector<uint8_t> vram;
-    bool hung[2] = {};           // by engine; a reset that works ends it
+    bool hung[3] = {};           // by engine; a reset that works ends it
     uint32_t failing = 0;        // resets that do not end
     uint32_t deaf = 0;           // resets after which the engine still runs nothing
     uint32_t resets = 0, told = 0, told_down = 0;
@@ -58,7 +59,7 @@ struct Model {
     }
     ~Model() {
         g_card.written = nullptr;
-        for (Mem* m : {&rcs.ring, &rcs.hws, &bcs.ring, &bcs.hws, &bcs.empty_batch, &d.readback, &render.arena})
+        for (Mem* m : {&rcs.ring, &rcs.hws, &bcs.ring, &bcs.hws, &bcs.empty_batch, &vcs.ring, &vcs.hws, &d.readback, &render.arena})
             if (*m) sysmem_free(d, *m);
         d.gtt_heap.reset();
     }
@@ -68,13 +69,13 @@ struct Model {
         if (r == reg::kGdrst && v) {
             ++resets;
             if (failing) return void(--failing);
-            for (Engine* e : {&rcs, &bcs})
-                if (v & e->reset) hung[e == &bcs] = deaf != 0, reg_at(e->base + reg::kRingCtl) = 0;
+            for (Engine* e : {&rcs, &bcs, &vcs})
+                if (v & e->reset) hung[e == &vcs ? 2 : e == &bcs] = deaf != 0, reg_at(e->base + reg::kRingCtl) = 0;
             deaf -= deaf != 0;
             reg_at(r) = 0;
         }
-        for (Engine* e : {&rcs, &bcs})
-            if (r == e->base + reg::kRingTail && reg_at(e->base + reg::kRingCtl) & reg::kRingValid && !hung[e == &bcs]) run(*e, v);
+        for (Engine* e : {&rcs, &bcs, &vcs})
+            if (r == e->base + reg::kRingTail && reg_at(e->base + reg::kRingCtl) & reg::kRingValid && !hung[e == &vcs ? 2 : e == &bcs]) run(*e, v);
     }
     void run(Engine& e, uint32_t tail) {
         uint32_t& head = reg_at(e.base + reg::kRingHead);
@@ -84,6 +85,11 @@ struct Model {
             const uint32_t h = dw(0);
             const bool mi = h >> 29 == 0;
             const uint32_t n = mi ? (h >> 23 & 0x3f) < 0x10 ? 1 : (h & 0x3f) + 2 : (h & 0xff) + 2;
+            if (&e == &vcs) {
+                CHECK(mi);
+                if (h == reg::kMiBatchBufferStart) video_batch = dw(1);
+                if (h >> 23 == 0x26 && h & reg::kFlushInvalidateBsd) ++invalidations;
+            }
             if (h == reg::kMiStoreDwordIndex) status(dw(1), dw(2));
             else if (mi && h >> 23 == 0x26 && h & reg::kFlushStoreDw) status(dw(1) & ~7u, dw(2));
             else if (h == reg::kPipeControl4 && dw(1) & reg::kPcWrite) status(dw(2) & ~7u, dw(3));
@@ -146,6 +152,28 @@ void reads(Model& m, Read want) {
             CHECK(read(m, tiling, view, 64, 8) == want);
         }
     CHECK(read(m, kTilesY, true, 2, 2) == want); // without an engine
+}
+
+void video_reset() {
+    const Chip chip{0x0a16, 75, 2, "Haswell"};
+    Model m(chip);
+    auto& d = m.d;
+    CHECK(!vcs_submit(d, kPage));
+    d.vcs = &m.vcs;
+    CHECK(vcs_start(d) && seqno_done(m.vcs) == 1);
+    CHECK(Model::reg_at(reg::kVcsHwsPgaGen7) == m.vcs.hws.gtt);
+    CHECK(!vcs_submit(d, 0) && !vcs_submit(d, kPage + 4));
+    const auto before = m.invalidations;
+    for (unsigned i = 1; i <= 400; ++i) {
+        CHECK(vcs_submit(d, i * kPage));
+        CHECK(m.video_batch == i * kPage && m.invalidations == before + i);
+    }
+    m.hung[2] = true;
+    CHECK(!vcs_submit(d, kPage) && m.resets == 1 && m.told == 1 && !d.hw_lost);
+    CHECK(vcs_submit(d, kPage) && m.video_batch == kPage);
+    m.hung[2] = true, m.failing = 1;
+    CHECK(!vcs_submit(d, kPage) && m.vcs.lost && d.hw_lost);
+    CHECK(!vcs_submit(d, kPage));
 }
 
 void working_reset(const Chip& chip, bool blt) {
@@ -271,6 +299,7 @@ void watermarks(Device&, bool) {}
 
 int main() {
     uint32_t errors = 0;
+    video_reset(), errors += g_card.errors;
     for (const Chip& c : {Chip{0x0116, 60, 2, "Sandy Bridge"}, Chip{0x0a26, 75, 3, "Haswell"}}) {
         for (bool blt : {false, true}) {
             working_reset(c, blt), errors += g_card.errors;

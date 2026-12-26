@@ -28,6 +28,7 @@ void gtt_flush(Device& d) {
     d.wr(reg::kGfxFlushCntl, 1);
     (void)d.rd(reg::kGfxFlushCntl);
     if (d.bcs) d.bcs->stale_tlb = true;
+    if (d.vcs) d.vcs->stale_tlb = true;
     if (d.rcs) d.rcs->stale_tlb = true;
 }
 

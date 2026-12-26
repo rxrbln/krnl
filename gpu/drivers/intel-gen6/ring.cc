@@ -168,7 +168,7 @@ bool recover(Engine& e) {
     e.lost = !back;
     if (d.hw_lost) return false; // the server was told
     d.hw_lost = !back && d.gpu_reset;
-    if (d.gpu_reset) d.gpu_reset(&d, {back, true, e.render ? 0u : 1u, hung, last});
+    if (d.gpu_reset) d.gpu_reset(&d, {back, true, e.render ? 0u : e.base == reg::kVcsBase ? 2u : 1u, hung, last});
     return false;
 }
 
@@ -177,8 +177,10 @@ bool recover(Engine& e) {
 // An earlier instance of the driver may have left engines running on memory that is gone.
 bool engines_stop(Device& d) {
     bool stopped = true;
-    static constexpr uint32_t kEngines[][2] = {{reg::kRcsBase, reg::kResetRender}, {reg::kBcsBase, reg::kResetBlt}};
+    static constexpr uint32_t kEngines[][2] = {{reg::kRcsBase, reg::kResetRender}, {reg::kBcsBase, reg::kResetBlt},
+                                               {reg::kVcsBase, reg::kResetMedia}};
     for (const auto& [base, reset] : kEngines) {
+        if (base == reg::kVcsBase && !d.vcs) continue;
         // Shaders may still run when the ring is empty or disabled.
         d.wr(base + reg::kMiMode, intel::masked_en(reg::kStopRing));
         const bool idle = d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, 5000);
@@ -224,7 +226,8 @@ bool ring_begin(Engine& e, uint32_t dwords) {
     if (e.stale_tlb && e.render) {
         emit_invalidate(e);
     } else if (e.stale_tlb) {
-        ring_emit(e, reg::kMiFlushDw | reg::kFlushInvalidateTlb | reg::kFlushStoreDw | reg::kFlushStoreIndex);
+        const uint32_t bsd = e.base == reg::kVcsBase ? reg::kFlushInvalidateBsd : 0;
+        ring_emit(e, reg::kMiFlushDw | bsd | reg::kFlushInvalidateTlb | reg::kFlushStoreDw | reg::kFlushStoreIndex);
         ring_emit(e, kHwsScratch | reg::kFlushUseGtt);
         ring_emit(e, 0);
         ring_emit(e, e.d->snb() ? reg::kNoopWriteId : reg::kMiNoop);
@@ -261,7 +264,7 @@ bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>
 bool engine_wait(Engine& e, uint32_t seqno) {
     if (!e.ok || !close_fence(e, seqno)) return false;
     const auto wait = [&] {
-        if (e.d->irq.on) return irq_sleep(e, seqno, kHangLookUs);
+        if (e.d->irq.on && e.base != reg::kVcsBase) return irq_sleep(e, seqno, kHangLookUs);
         return e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs);
     };
     while (!wait())
@@ -285,7 +288,7 @@ bool engine_poll(Engine& e, uint32_t seqno) {
 bool engine_idle(Engine& e) { return engine_wait(e, request_seqno(e)); }
 
 bool engines_return(Device& d) {
-    Engine* const engines[] = {d.rcs, d.bcs};
+    Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines) {
         if (!e || (!e->ok && !e->lost)) continue;
         if (e->lost ? !restart(*e) : !engine_idle(*e)) return false;
@@ -325,6 +328,33 @@ bool engine_start(Device& d, Engine& e) {
     }
     e.ok = ring_start(e);
     return e.ok && (!e.setup || e.setup(d)) && engine_idle(e);
+}
+
+bool vcs_start(Device& d) {
+    Engine& e = *d.vcs;
+    e.name = "vcs", e.base = reg::kVcsBase, e.reset = reg::kResetMedia;
+    e.hws_pga = reg::kVcsHwsPgaGen7;
+    if (d.swizzled || !engine_start(d, e) || !ring_begin(e, 1)) return false;
+    ring_emit(e, reg::kMiNoop);
+    emit_fence(e);
+    ring_submit(e);
+    e.dirty = false;
+    return engine_finish(e, 100000);
+}
+
+bool vcs_submit(Device& d, uint32_t batch_gtt) {
+    if (!d.vcs || !d.vcs->ok || d.hw_lost || !batch_gtt || (batch_gtt & 7)) return false;
+    if (!d.power.awake && !d.wake()) return false;
+    Engine& e = *d.vcs;
+    // Also invalidate the BSD cache when reusing mappings for another picture.
+    e.stale_tlb = true;
+    if (!ring_begin(e, 2)) return false;
+    ring_emit(e, reg::kMiBatchBufferStart);
+    ring_emit(e, batch_gtt);
+    emit_fence(e);
+    ring_submit(e);
+    e.dirty = false;
+    return engine_finish(e, 1000000);
 }
 
 } // namespace fb::gen6

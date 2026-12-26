@@ -27,7 +27,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     (void)out.append(" pipe=", 6);
     (void)out.push(static_cast<char>('A' + d.disp.pipe / reg::kPipeStride));
     add(out, " scanline=", d.rd(reg::kScanline + d.disp.pipe) & 0x1fff);
-    const Engine* const engines[] = {d.rcs, d.bcs};
+    const Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (const Engine* e : engines) {
         if (!e) continue;
         (void)out.push(' '), (void)out.append(e->name, 3);
@@ -77,7 +77,7 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
 
 void sleep(Device& d) {
     // Sent again before the next command: the state of the pipeline is not kept while the GT sleeps.
-    Engine* const engines[] = {d.rcs, d.bcs};
+    Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines) if (e) e->setup_due = e->setup != nullptr;
     const intel::Io& io = d;
     (void)io.rd(reg::kRpnSwReq); // the queued writes are done
@@ -101,7 +101,7 @@ bool try_return(Device& d) {
 bool rest_hook(FbDev* self) {
     Device& d = dev(self);
     if (d.hw_lost) return !try_return(d);
-    Engine* const engines[] = {d.rcs, d.bcs};
+    Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines)
         if (e && !engine_poll(*e, request_seqno(*e))) return false;
     const bool may_sleep = d.power.rc6 && d.power.awake && rcs_park(d);
