@@ -71,10 +71,10 @@ enum class Phy : uint8_t { Legacy, Ht, Vht };
 
 struct Channel {
     uint8_t width = 20;
+    bool large_mpdu = false;
     uint8_t streams = 1;
     uint8_t ampdu_exponent = 0, mpdu_spacing = 7; // Peer HT receive limits
     int8_t secondary = 0; // direction of the secondary 20 MHz channel
-    bool large_mpdu = false;
     uint8_t vht_ampdu_exponent = 0;
     uint8_t center80 = 0;
     bool short_gi40 = false; // the peer receives the short guard interval at 40 MHz
@@ -189,11 +189,12 @@ struct WifiRadio {
     void (*destroy)(void* ctx) = nullptr;
     uint16_t (*tx_rate)(void* ctx) = nullptr;
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
-    void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
-    bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
-    bool ampdu_64k = false;
     bool large_amsdu_tx = false;
     bool (*tx_busy)(void* ctx) = nullptr;
+    void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
+    bool vht_tx_mcs9 = false;
+    bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
+    bool ampdu_64k = false;
     bool (*tx_pending)(void* ctx) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
@@ -209,8 +210,8 @@ struct WifiRadio {
 };
 
 constexpr size_t kMaxBss      = 32;
-constexpr size_t kAmsduMax = 3839;
 constexpr size_t kLargeAmsdu = 7935;
+constexpr size_t kAmsduMax = 3839;
 
 // Internal BSS entry with full cipher/RSN metadata for automatic security negotiation.
 struct BssEntry {

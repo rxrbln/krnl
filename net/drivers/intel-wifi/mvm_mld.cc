@@ -893,7 +893,7 @@ static_assert(sizeof(RxMpduDescV3) == 64);
 // =========================================================================
 constexpr uint8_t kBcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-struct Ac8265 {
+struct Gen1RateState {
     wifi::BlockAck ba{};
     wifi::BlockAck::Extension rx_storage{};
     ac8265::RateControl rate{};
@@ -930,8 +930,8 @@ struct Ac8265 {
 };
 
 struct MvmMldDev {
-    Ac8265* ac = nullptr;
-    ~MvmMldDev() { if (ac) { ac->~Ac8265(); usr::free(ac); } }
+    Gen1RateState* ac = nullptr;
+    ~MvmMldDev() { if (ac) { ac->~Gen1RateState(); usr::free(ac); } }
     IwlTrans        trans{};
     const ChipInfo* chip = nullptr;
     uint16_t        nvm_freqs[sizeof(kFreqsDual) / sizeof(kFreqsDual[0])]{};
@@ -1063,7 +1063,7 @@ void fill_default_edca(AcQos ac[5], bool is_mld, TransGen trans) {
 // =========================================================================
 void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
     // A later synchronous command can also deliver the outstanding LQ reply.
-    if (pkt.group_id == kGrpLegacy && pkt.cmd_id == kCmdLq && d->chip->is_8265()) {
+    if (pkt.group_id == kGrpLegacy && pkt.cmd_id == kCmdLq && d->chip->uses_split_init()) {
         auto& q = d->trans.txq[0];
         if (q.read_ptr != q.write_ptr && pkt.seq == ((q.hw_qid << 8) | q.read_ptr)) {
             q.read_ptr = (q.read_ptr + 1) & 255u;
@@ -2378,14 +2378,14 @@ bool mvm_mld_set_radio(void* ctx, bool on) {
     return true;
 }
 
-bool program_8265_rates(MvmMldDev* d) {
+bool program_gen1_rates(MvmMldDev* d) {
     auto& ac = *d->ac;
     const unsigned mcs = ac.rate.index;
     if (ac.programmed == mcs) return true;
-    // Install the first table before TX. Subsequent 8265 updates can use
+    // Install the first table before TX. Subsequent Gen 1 updates can use
     // the old table until the new one takes effect. Leave MPDUs in the
     // normal RX path and coalesce changes while one update is in flight.
-    const bool async = d->chip->is_8265() && ac.programmed != 0xff;
+    const bool async = d->chip->uses_split_init() && ac.programmed != 0xff;
     const auto& q = d->trans.txq[0];
     if (async && q.read_ptr != q.write_ptr) return true;
     LqCmd cmd{};
@@ -2405,7 +2405,7 @@ bool program_8265_rates(MvmMldDev* d) {
     return true;
 }
 
-void kick_8265(void* ctx) {
+void kick_gen1(void* ctx) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d->trans.fw_alive || !d->ac->dirty) return;
     auto& q = d->trans.txq[2];
@@ -2414,7 +2414,7 @@ void kick_8265(void* ctx) {
     d->ac->dirty = false;
 }
 
-bool configure_8265_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
+bool configure_gen1_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d->ac || !d->ap_sta_added || !d->trans.fw_alive) return false;
     const auto& ba = d->ac->ba;
@@ -2444,7 +2444,7 @@ bool configure_8265_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
         cfg.ssn = abi::cpu_to_le16(ssn);
         if (!tr.send_cmd(kCmdScdQueueCfg, &cfg, sizeof(cfg))) return false;
     } else {
-        kick_8265(d);
+        kick_gen1(d);
         for (unsigned ms = 0; ms < 250 && q.read_ptr != q.write_ptr; ++ms) {
             RxPacket pkt{};
             for (unsigned i = 0; i < kRxRingCount && tr.pop_rx(pkt); ++i) {
@@ -2522,8 +2522,9 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
             if (aggregate) {
                 if (uint8_t(q.write_ptr - q.read_ptr) >= ac.limit ||
                     uint8_t(abi::rd_le16(frame + 22) >> 4) != q.write_ptr) return false;
-                if (!ac.dirty && !program_8265_rates(d)) return false;
-                tx_flags |= kTxCmdFlgStaRate | (1u << 19);
+                if (!ac.dirty && !program_gen1_rates(d)) return false;
+                tx_flags |= kTxCmdFlgStaRate;
+                if (d->chip->is_8265()) tx_flags |= 1u << 19;
             }
             if (qos) tx_flags |= 1u << 20;
             const bool basic = is_mgmt || (!qos && ac.phy != wifi::Phy::Legacy);
@@ -2894,22 +2895,15 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         radio.freqs      = kFreqs2Ghz;
         radio.freq_count = sizeof(kFreqs2Ghz) / sizeof(kFreqs2Ghz[0]);
     }
-    if (chip.is_8265()) {
-        auto* mem = usr::malloc(sizeof(Ac8265));
+    if (chip.uses_split_init()) {
+        auto* mem = usr::malloc(sizeof(Gen1RateState));
         if (!mem) return fail_cleanup();
-        d->ac = new (mem) Ac8265{};
+        d->ac = new (mem) Gen1RateState{};
         radio.ba = &d->ac->ba;
-        radio.configure_ba = configure_8265_ba;
-        radio.kick_ba = kick_8265;
-        if (d->fw_api_ver == 36) d->sta_key_size = 64; // ADD_STA_KEY v1
-        radio.large_amsdu_tx = true;
-        radio.tx_busy = [](void* ctx) {
-            auto* dev = static_cast<MvmMldDev*>(ctx);
-            const auto& q = dev->trans.txq[dev->ac->ba.tx ? 2 : 1];
-            return uint8_t(q.write_ptr - q.read_ptr) >= 4;
-        };
+        radio.configure_ba = configure_gen1_ba;
+        radio.kick_ba = kick_gen1;
         radio.ba->extra = &d->ac->rx_storage;
-        radio.ba->tx_window = Ac8265::tx_window;
+        radio.ba->tx_window = Gen1RateState::tx_window;
         radio.ampdu_64k = true;
         radio.tx_pending = [](void* ctx) {
             auto* dev = static_cast<MvmMldDev*>(ctx);
@@ -2917,6 +2911,16 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
             return q.write_ptr != q.read_ptr;
         };
         radio.prefer_5ghz = true;
+        if (chip.is_8265()) {
+            if (d->fw_api_ver == 36) d->sta_key_size = 64;
+            radio.large_amsdu_tx = true;
+            radio.tx_busy = [](void* ctx) {
+                auto* dev = static_cast<MvmMldDev*>(ctx);
+                const auto& q = dev->trans.txq[dev->ac->ba.tx ? 2 : 1];
+                return uint8_t(q.write_ptr - q.read_ptr) >= 4;
+            };
+        }
+
         radio.passive_scan = true;
         radio.ofdm_only = true;
         radio.set_ofdm_rates = [](void* ctx, uint8_t mask) {

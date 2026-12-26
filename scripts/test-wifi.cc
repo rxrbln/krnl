@@ -1011,6 +1011,7 @@ void test_wide_channels() {
         {149, 5, 155, 12, 0xf0, 20, 2, 0}, // narrower association reply
         {4, 5, 0, 12, 0xf0, 40, 2}, {4, 7, 0, 12, 0xf0, 20, 2},
     };
+    for (bool mcs9 : {false, true})
     for (auto c : cases) {
         MockRadio mr;
         WifiSta sta;
@@ -1018,6 +1019,7 @@ void test_wide_channels() {
         init_sta(sta, mr, rng, mac);
         sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
         sta.radio.ampdu_64k = true;
+        sta.radio.vht_tx_mcs9 = mcs9;
         CHECK(sta.set_freq_mhz(c.primary == 4 ? 2427 : 5000 + 5 * c.primary) == 0);
         auto beacon = make_beacon(ap, "test", c.primary, false, false);
         auto reply = make_assoc_resp(ap, mac, 0, 3);
@@ -1044,16 +1046,17 @@ void test_wide_channels() {
             if (req[i] == 45) CHECK(bool(req[i + 2] & 2) == (c.width >= 40 || c.reply_op == 0));
             if (req[i] == 191) {
                 // A wider receive window must not imply MCS 8/9 transmit support.
+                const bool fast = mcs9 && (c.width == 80 || c.reply_op == 0);
                 CHECK(req[i + 6] == (c.smps ? 0xf0 : 0xfc));
-                CHECK(req[i + 10] == req[i + 6]);
+                CHECK(req[i + 10] == (fast ? (c.smps ? 0xfa : 0xfe) : req[i + 6]));
                 CHECK(req[i + 4] == 0x80 && req[i + 5] == 1);
                 CHECK(bool(req[i + 2] & 32) == (c.width == 80 || c.reply_op == 0));
             }
         }
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
-        CHECK(sta.state == WifiState::kConnected);
-        CHECK(sta.channel.ampdu_exponent == 3 && sta.channel.mpdu_spacing == 5);
         if (sta.phy == Phy::Vht) CHECK(sta.channel.vht_ampdu_exponent == 1);
+        CHECK(sta.channel.ampdu_exponent == 3 && sta.channel.mpdu_spacing == 5);
+        CHECK(sta.state == WifiState::kConnected);
         CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
     }
 }
@@ -1120,7 +1123,11 @@ void test_ht_amsdu() {
         uint8_t vht[14] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff};
         for (auto* frame : {&beacon, &reply}) {
             frame->insert(frame->end(), ht, ht + sizeof(ht));
-            vht[2] = (large == 2 && frame == &reply) ? 0 : 1;
+            const bool limited = large == 2 && frame == &reply;
+            vht[2] = limited ? 0 : 0x31;
+            vht[4] = 0x80;
+            vht[5] = limited ? 1 : 3;
+            vht[6] = limited ? 0xfd : 0xfe;
             frame->insert(frame->end(), vht, vht + sizeof(vht));
             if (mode != Phy::Legacy) frame->insert(frame->end(), {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0});
         }
@@ -1132,12 +1139,14 @@ void test_ht_amsdu() {
         bool sent_ht = false, sent_vht = false;
         for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
             if (req[i] == 45 && req[i + 1] == 26) CHECK(req[i + 4] == (large ? 23 : 28));
-            if (req[i] == 191 && req[i + 1] == 12) {
-                CHECK(req[i + 4] == (large ? 0x80 : 0));
-                CHECK(req[i + 5] == (large ? 1 : 0));
-            }
             sent_ht |= req[i] == 45 && req[i + 1] == 26;
-            sent_vht |= req[i] == 191 && req[i + 1] == 12;
+            if (req[i] == 191 && req[i + 1] == 12) {
+                const uint32_t caps = uint32_t(req[i + 2]) | (uint32_t(req[i + 3]) << 8) |
+                                      (uint32_t(req[i + 4]) << 16) | (uint32_t(req[i + 5]) << 24);
+                CHECK(((caps >> 23) & 7) == (large ? 3u : 0u));
+                CHECK((caps & (3u << 19)) == 0);
+                sent_vht = true;
+            }
         }
         CHECK(sent_ht == (mode != Phy::Legacy) && sent_vht == five);
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
