@@ -23,14 +23,31 @@ pane exits, they are killed, or the machine shuts down.
 After **Ctrl-b**, use **%** or **"** to split, **o** to select the next pane,
 **c** to make a window, **n** or **p** to change windows, and **x** or **&**
 to close the current pane or window. Press **Ctrl-b** twice to send a literal
-Ctrl-b. Each pane retains its visible grid, without scrollback. Resizing
-relays the new dimensions to the panes and can crop the grid. Use
+Ctrl-b. Resizing relays the new dimensions to the panes and can crop the grid. Use
 `-x cols -y rows` at creation to keep a fixed size.
 
 For example, `tmux new -d -s run -- /bin/sh -c 'make; exec /bin/sh'` leaves
 a shell open after the command finishes. Without that shell the session ends
 when the command exits. With redirected input or output, creation without
 `-d` retains the noninteractive screen snapshot mode.
+
+## Scrollback
+
+Press **Ctrl-b**, then **[** to browse the active pane. The status bar shows
+the distance from live output and the number of saved lines. For example,
+`[scroll 30/120]` means you are 30 lines above the bottom.
+
+| Keys | Action |
+| --- | --- |
+| ↑ / ↓ or `k` / `j` | Move one line up or down |
+| Page Up / Page Down or `b` / `f` | Move one page with one line of overlap |
+| Home / End or `g` / `G` | Jump to the oldest or newest line |
+| `q`, Enter or Ctrl-c | Return to live input |
+
+Each pane keeps up to 2,000 lines plus the visible screen. Jobs keep running
+while you browse. The view stays anchored until those lines expire. Detach
+and reattach preserve the position. Saved lines retain their original width
+and are clipped on narrower terminals. Closing a pane discards its history.
 
 ## Implementation and testing
 
@@ -50,4 +67,4 @@ the slave or `hangup` to stop the server.
 Run `python3 scripts/test-tmux.py` from the krnl checkout with the matching
 Rivr submodule, the x86-64 build tools, QEMU, OpenSSL and e2fsprogs. It builds
 an interactive guest, uses a disposable disk and tests serial and Telnet
-clients, UID separation, resize, redraw, job progress and process cleanup.
+clients, UID separation, resize, redraw, scrollback, job progress and process cleanup.

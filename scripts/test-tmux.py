@@ -53,6 +53,42 @@ def test(g, port):
     assert run(r"""tmux -x 12 -y 6 -s ä -n Köln -- /bin/sh -c 'printf "Grüße 日本語\ne\314\201tude\n\377a\303(\n日本\rx"' < /dev/null""") == (
         "Grüße 日本語\nétude\n�a�(\nx 本\n\n[ä] 0:Köln*")
 
+    # Five live rows. Overflow the ring while detached and inspect exact rows.
+    frame(b"tmux new -s hist -x 60 -y 6\r", b"[hist]", b"$ ")
+    console.send(b"sleep 1; seq 1 2020; echo ok > /tmp/seqdone\r")
+    detach()
+    wait_for("if test -f /tmp/seqdone; then cat /tmp/seqdone; fi", lambda out: out == "ok")
+    frame(b"tmux a -t hist\r", b"2020 ", b"[hist]")
+    frame(PREFIX + b"[g", b"[scroll 2000/2000]", b"\x1b[0m17 ", b"\x1b[5;1H21 ")
+    frame(b"\x1b[6~", b"[scroll 1996/2000]", b"\x1b[0m21 ")
+    frame(b"\x1b[B", b"[scroll 1995/2000]", b"\x1b[0m22 ")
+    frame(b"\x1b[A\x1b[5~", b"[scroll 2000/2000]", b"\x1b[0m17 ")
+    detach()
+    frame(b"tmux a -t hist\r", b"[scroll 2000/2000]", b"\x1b[0m17 ")
+    frame(PREFIX + b"%", b"|", b"17 ", b"$ ")
+    frame(b"seq 501 520\r", b"520 ", b"17 ")
+    frame(PREFIX + b"[g", b"[scroll 17/17]", b"501 ", b"17 ")
+    frame(b"q", b"520 ")
+    frame(b"sleep 1; seq 601 620\r", b"sleep 1")
+    frame(PREFIX + b"[g", b"[scroll 18/18]", b"501 ")
+    # Output continues to arrive, but the pane stays anchored at the oldest row.
+    frame(b"", b"[scroll 38/38]", b"501 ")
+    frame(b"G", b"[scroll 0/38]", b"620 ")
+    frame(b"q" + PREFIX + b"o", b"[scroll 2000/2000]", b"620 ")
+    frame(b"q", b"2020 ", b"620 ")
+    frame(b"echo BACK-$((4+5))\r", b"BACK-9")
+    detach()
+    run("tmux kill-session -t hist")
+    clean()
+
+    # A row that has left the grid keeps both its style and Unicode cells.
+    frame(b"tmux new -s style -x 60 -y 6\r", b"[style]", b"$ ")
+    frame("printf '\\033[31m日本 é\\033[0m\\n'; seq 11 30\r".encode(), b"30 ")
+    frame(PREFIX + b"[g", "\x1b[0;31m日本 é".encode())
+    detach()
+    run("tmux kill-session -t style")
+    clean()
+
     frame(b"tmux new -s work\r", b"[work]", b"$ ")
     frame(b"v=alive; sleep 1; echo JOB-$v; echo done > /tmp/finished\r", b"sleep 1")
     detach()
@@ -125,7 +161,7 @@ def test(g, port):
 
 
 def main():
-    users.TOOLS += ["tmux", "printf", "sleep", "echo", "test"]
+    users.TOOLS += ["tmux", "printf", "sleep", "echo", "test", "seq"]
     subprocess.run(["make", "-j6", "ARCH=x86_64", "INTERACTIVE=1", "build/x86_64-efi/krnl.bzImage",
                     "build/x86_64/user/e1000-drv.elf",
                     *(f"build/x86_64/user/ext2_{tool}.elf" for tool in users.TOOLS)], check=True, stdout=subprocess.DEVNULL)
