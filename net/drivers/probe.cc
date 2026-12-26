@@ -264,7 +264,9 @@ struct Scan {
     void pci(const usr::PciRow& row) {
         NicDev* (*probe_fn)(abi::IoRing&, const abi::PciDevInfo&) = nullptr;
         for (const auto& e : kPciNicDrivers) if (e.vendor == row.vendor && e.device == row.device) probe_fn = e.probe;
+        bool can_adopt = probe_fn == probe_bnx2_pci;
         if (!probe_fn && intel_wifi_claims(row.vendor, row.device)) probe_fn = probe_intel_wifi_pci;
+        if (probe_fn == probe_intel_wifi_pci && (row.device == 0x08B1u || row.device == 0x08B2u)) can_adopt = true;
         if (!probe_fn && brcmfmac_pci_claims(row.vendor, row.device)) probe_fn = probe_brcmfmac_pci;
         if (!probe_fn) {
             // Check for generic Yenta PCI-to-CardBus bridge (cls=06:07) hosting a 16-bit PCMCIA Orinoco/Prism2 card.
@@ -279,9 +281,7 @@ struct Scan {
         abi::PciDevInfo pinfo{};
         // devmgr can assign an adapter to this server before its firmware is
         // mounted. Only adopt our own binding, never another driver's port.
-        const bool assigned = (probe_fn == probe_bnx2_pci ||
-                               (probe_fn == probe_intel_wifi_pci &&
-                                (row.device == 0x08B1u || row.device == 0x08B2u || row.device == 0x24FDu))) &&
+        const bool assigned = (can_adopt || (probe_fn == probe_intel_wifi_pci && row.device == 0x24FDu)) &&
                               usr::pci_driver_is(row.line, row.len, "net-srv");
         if (!probe_fn || (!assigned && !usr::pci_driver_is(row.line, row.len, "none"))) return;
         if (usr::pci_map(ring, row.bdf, &pinfo) != 0 || (pinfo.owner_pid && pinfo.owner_pid != pid)) return;

@@ -135,11 +135,12 @@ struct Frame {
 };
 
 struct MockRadio {
-    unsigned tx_window = 0, aid = 0;
+    unsigned aid = 0;
     uint16_t cur_freq = 2412;
     uint8_t  bssid[6]{};
     bool     promisc_mgmt = false;
     uint8_t  rates = 0;
+    unsigned tx_window = 0;
     std::vector<Frame> tx_log;
 
     static bool set_freq(void* ctx, uint16_t f) { static_cast<MockRadio*>(ctx)->cur_freq = f; return true; }
@@ -1006,6 +1007,7 @@ void test_wide_channels() {
         {149, 5, 155, 12, 0xf0, 20, 2, 0}, // narrower association reply
         {4, 5, 0, 12, 0xf0, 40, 2}, {4, 7, 0, 12, 0xf0, 20, 2},
     };
+    for (bool mcs9 : {false, true})
     for (auto c : cases) {
         MockRadio mr;
         WifiSta sta;
@@ -1014,6 +1016,7 @@ void test_wide_channels() {
         sta.radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MockRadio*>(ctx)->aid = aid; };
         sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
         sta.radio.ampdu_64k = true;
+        sta.radio.vht_tx_mcs9 = mcs9;
         CHECK(sta.set_freq_mhz(c.primary == 4 ? 2427 : 5000 + 5 * c.primary) == 0);
         auto beacon = make_beacon(ap, "test", c.primary, false, false);
         auto reply = make_assoc_resp(ap, mac, 0, 3);
@@ -1040,18 +1043,19 @@ void test_wide_channels() {
             if (req[i] == 45) CHECK(bool(req[i + 2] & 2) == (c.width >= 40 || c.reply_op == 0));
             if (req[i] == 191) {
                 // A wider receive window must not imply MCS 8/9 transmit support.
+                const bool fast = mcs9 && (c.width == 80 || c.reply_op == 0);
                 CHECK(req[i + 6] == (c.smps ? 0xf0 : 0xfc));
-                CHECK(req[i + 10] == req[i + 6]);
+                CHECK(req[i + 10] == (fast ? (c.smps ? 0xfa : 0xfe) : req[i + 6]));
                 CHECK(req[i + 4] == 0x80 && req[i + 5] == 1);
                 CHECK(bool(req[i + 2] & 32) == (c.width == 80 || c.reply_op == 0));
             }
         }
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
-        CHECK(sta.state == WifiState::kConnected);
-        CHECK(sta.channel.ampdu_exponent == 3 && sta.channel.mpdu_spacing == 5);
         if (sta.phy == Phy::Vht) CHECK(sta.channel.vht_ampdu_exponent == 1);
-        CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
+        CHECK(sta.channel.ampdu_exponent == 3 && sta.channel.mpdu_spacing == 5);
+        CHECK(sta.state == WifiState::kConnected);
         CHECK(mr.aid == 3);
+        CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
     }
 }
 

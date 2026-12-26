@@ -904,7 +904,6 @@ struct Gen1RateState {
     uint8_t single_ant = 1;
     static constexpr unsigned tx_window = 48; // Leave headroom in the 64-entry software ring.
     static_assert(tx_window < kTxRingCount - 4);
-    uint32_t gp2 = 0;
     uint32_t fw_tx = 0, fw_rx = 0, pending_rx = 0, rx80 = 0;
 
     uint32_t word(unsigned index) const {
@@ -949,6 +948,7 @@ struct MvmMldDev {
     bool            radio_on = true;
     bool            associated = false;
     uint16_t        aid = 0;
+    uint32_t        rx_gp2 = 0;
     MacDataSta      timing{};
     bool            phy_added = false;
     bool            mac_added = false;
@@ -1065,7 +1065,7 @@ void fill_default_edca(AcQos ac[5], bool is_mld, TransGen trans) {
 // =========================================================================
 void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
     // A later synchronous command can also deliver the outstanding LQ reply.
-    if (pkt.group_id == kGrpLegacy && pkt.cmd_id == kCmdLq && d->chip->is_7260()) {
+    if (pkt.group_id == kGrpLegacy && pkt.cmd_id == kCmdLq && d->chip->uses_split_init()) {
         auto& q = d->trans.txq[0];
         if (q.read_ptr != q.write_ptr && pkt.seq == ((q.hw_qid << 8) | q.read_ptr)) {
             q.read_ptr = (q.read_ptr + 1) & 255u;
@@ -1143,8 +1143,8 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             break;
         }
         case kCmdBaNotif:
-            if (d->ac && d->trans.txq[2].tfd_va && pkt.payload_len >= 26 && pkt.payload[8] == kStaIdAp && !pkt.payload[9] &&
-                abi::rd_le16(pkt.payload + 20) == d->trans.txq[2].hw_qid) {
+            if (d->ac && pkt.payload_len >= 26 && pkt.payload[8] == kStaIdAp && !pkt.payload[9] &&
+                d->trans.txq[2].tfd_va && abi::rd_le16(pkt.payload + 20) == d->trans.txq[2].hw_qid) {
                 ++d->ac->ba.notifications;
                 unsigned sent = pkt.payload[24], acked = pkt.payload[25];
                 d->tx_done += d->ac->reclaim(d->trans.txq[2], pkt.payload[22], acked != 0,
@@ -1173,7 +1173,7 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
                 const uint32_t rate = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, rate_n_flags));
                 if (d->ac) {
                     d->ac->pending_rx = rate;
-                    d->ac->gp2 = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, system_timestamp));
+                    d->rx_gp2 = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, system_timestamp));
                 }
                 const uint32_t energy = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, non_cfg_phy) + 4u);
                 d->last_phy_rssi = decode_rssi_dbm(static_cast<uint8_t>(energy & 0xFFu),
@@ -1583,7 +1583,8 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     if (!d->radio_on) f = 0u;
     cmd.filter_flags = abi::cpu_to_le32(f);
 
-    cmd.qos_flags = abi::cpu_to_le32(kMacQosFlgUpdateEdca | (d->chip->is_7260() ? 2u : 0u));
+    const bool beacon_timing = d->chip->mvm_aggregation && !d->chip->is_8265();
+    cmd.qos_flags = abi::cpu_to_le32(kMacQosFlgUpdateEdca | (beacon_timing ? 2u : 0u));
     fill_default_edca(cmd.ac, false, d->chip->trans);
 
     cmd.sta.is_assoc      = abi::cpu_to_le32(d->associated ? 1u : 0u);
@@ -1591,8 +1592,8 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     cmd.sta.dtim_interval = abi::cpu_to_le32(d->associated ? 100u : 0u);
     cmd.sta.listen_interval = abi::cpu_to_le32(1u);
     cmd.sta.assoc_id      = abi::cpu_to_le32(d->associated ? 1u : 0u);
-    if (d->associated && d->timing.is_assoc) cmd.sta = d->timing;
 
+    if (d->timing.is_assoc && d->associated) cmd.sta = d->timing;
     return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdMacContext), &cmd, sizeof(cmd));
 }
 
@@ -2335,8 +2336,8 @@ void mvm_mld_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return;
     // WifiSta selects the filter before AUTH. No association ID has been
-    // negotiated yet, so leave the MAC in its unassociated context.
-    if (d->ac) return;
+    // negotiated yet, so wait for the response AID and the next TIM beacon.
+    if (d->ac || d->chip->mvm_aggregation) return;
     d->promisc_mgmt = promisc_mgmt;
 
     const bool have_bssid = nic_mac_valid(d->cur_bssid);
@@ -2400,10 +2401,10 @@ bool program_gen1_rates(MvmMldDev* d) {
     auto& ac = *d->ac;
     const unsigned mcs = ac.rate.index;
     if (ac.programmed == mcs) return true;
-    // Install the first table before TX. Subsequent 7260 updates can use
+    // Install the first table before TX. Subsequent Gen 1 updates can use
     // the old table until the new one takes effect. Leave MPDUs in the
     // normal RX path and coalesce changes while one update is in flight.
-    const bool async = d->chip->is_7260() && ac.programmed != 0xff;
+    const bool async = d->chip->uses_split_init() && ac.programmed != 0xff;
     const auto& q = d->trans.txq[0];
     if (async && q.read_ptr != q.write_ptr) return true;
     LqCmd cmd{};
@@ -2434,7 +2435,7 @@ void kick_gen1(void* ctx) {
 
 bool configure_gen1_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (!d->ac || !d->ap_sta_added) return false;
+    if (!d->ac || !d->ap_sta_added || !d->trans.fw_alive) return false;
     const auto& ba = d->ac->ba;
     if (win > (tx ? ba.tx_window : ba.capacity())) return false;
     auto& ac = *d->ac;
@@ -2509,10 +2510,10 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
     const bool is_ap_unicast = (!is_bcast && have_bssid);
     // Wait for ADD_STA before sending to the selected AP.
     if (d->ac && (!d->ap_sta_added || __builtin_memcmp(frame + 4, d->cur_bssid, 6))) return false;
-    const bool use_data_rate = (!is_mgmt && is_ap_unicast && d->associated);
-    const bool use_fw_rs     = (use_data_rate && !d->ac && d->rate_scale_ready);
+    const bool ax = d->chip->is_ax200() && d->chip->mvm_aggregation;
+    const bool use_data_rate = !is_mgmt && is_ap_unicast && (d->associated || (ax && d->aid));
+    const bool use_fw_rs = use_data_rate && !d->ac && d->rate_scale_ready && (!ax || (fc & 0x80u));
 
-    // Queue 2 carries Gen 1 aggregates or Gen 2+ per-station data.
     const bool qos = d->ac && !is_mgmt && (fc & 0x80u);
     const bool aggregate = qos && d->ac->ba.tx;
     const bool per_sta = d->chip->trans >= TransGen::kGen2 && is_ap_unicast && d->ap_txq_ready;
@@ -2701,7 +2702,7 @@ bool mvm_mld_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                         const uint32_t interval = abi::rd_le16(b + 32);
                         if (!interval || b[i+2] >= b[i+3]) break;
                         const uint32_t delta = interval * b[i+2] * 1024u;
-                        const uint32_t gp2 = d->ac->gp2;
+                        const uint32_t gp2 = d->ac ? d->rx_gp2 : abi::rd_le32(pkt.payload + offsetof(RxMpduDescV1, gp2_on_air_rise));
                         auto& t = d->timing;
                         t.bi = abi::cpu_to_le32(interval);
                         t.dtim_interval = abi::cpu_to_le32(interval * b[i+3]);
@@ -2739,10 +2740,11 @@ void mvm_mld_rx_repost(void* ctx, uint32_t token) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return;
     d->trans.repost_rx(token);
-    // API 17 sends single MPDUs until the MAC has valid association timing.
+    // Return the beacon buffer before submitting a synchronous command.
     if (d->timing.is_assoc && !d->associated) {
         d->associated = true;
         if (!mvm_send_mac_ctx(d, kCtxtActionModify)) d->associated = false;
+        else if (!d->ac) stop_channel_protection(d);
     }
 }
 
@@ -2954,10 +2956,6 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         radio.ba = &d->ac->ba;
         radio.configure_ba = configure_gen1_ba;
         radio.kick_ba = kick_gen1;
-        if (chip.is_7260()) {
-            if (d->fw_api_ver == 17) d->sta_key_size = 64; // ADD_STA_KEY v1
-            radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MvmMldDev*>(ctx)->aid = aid; };
-        }
         radio.ba->extra = &d->ac->rx_storage;
         radio.ba->tx_window = Gen1RateState::tx_window;
         radio.ampdu_64k = true;
@@ -2975,6 +2973,10 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
             ac.base_rate = ac.rate.index;
             __builtin_memset(ac.sent, 0xff, sizeof(ac.sent));
         };
+        if (chip.is_7260()) {
+            if (d->fw_api_ver == 17) d->sta_key_size = 64;
+            radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MvmMldDev*>(ctx)->aid = aid; };
+        }
         d->ac->single_ant = (d->valid_tx_ant & 1) ? 1 : 2;
         radio.limit_channel = [](void* ctx, uint16_t freq, wifi::Channel& ch) {
             const auto* dev = static_cast<MvmMldDev*>(ctx);
@@ -3067,7 +3069,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     tmp_nic->dma = nullptr;
     usr::free(tmp_nic);
     d->trans.nic = nic;
-    if (chip.uses_split_init() && nic->irq_id) {
+    if ((chip.is_7260() || chip.is_8265()) && nic->irq_id) {
         // The command and firmware paths poll before wifi_create_nic claims
         // the line. Wake net-srv for RX (including TX replies) only after
         // ownership is established. A failed claim leaves polling enabled.

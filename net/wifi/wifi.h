@@ -165,6 +165,7 @@ struct WifiRadio {
 
     bool (*set_freq)(void* ctx, uint16_t freq_mhz) = nullptr;
     void (*set_bssid)(void* ctx, const uint8_t bssid[6]) = nullptr;
+    void (*set_aid)(void* ctx, uint16_t aid) = nullptr;
     void (*set_filter)(void* ctx, bool promisc_mgmt) = nullptr;
     bool (*set_radio)(void* ctx, bool on) = nullptr; // optional
     bool firmware_pn = false; // Firmware supplies the CCMP header and advances the TX packet number.
@@ -186,9 +187,9 @@ struct WifiRadio {
     uint16_t (*tx_rate)(void* ctx) = nullptr;
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
     void (*limit_channel)(void* ctx, uint16_t freq, Channel& channel) = nullptr;
+    bool vht_tx_mcs9 = false;
     bool (*set_phy)(void* ctx, Phy mode, const Channel& channel) = nullptr;
     bool ampdu_64k = false;
-    void (*set_aid)(void* ctx, uint16_t aid) = nullptr;
     bool (*tx_pending)(void* ctx) = nullptr;
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;

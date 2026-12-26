@@ -56,11 +56,13 @@ struct ChipInfo {
     uint8_t     has_6ghz : 1;
     uint8_t     is_cnvi  : 1;
     uint8_t     use_tfh  : 1;
-    uint8_t     pad      : 4;
+    uint8_t     mvm_aggregation : 1;
+    uint8_t     pad      : 3;
 
-    bool is_7260() const { return device_id == 0x08B1u || device_id == 0x08B2u; }
+    bool uses_split_init() const { return is_8265() || (is_7260() && mvm_aggregation); }
     bool is_8265() const { return device_id == 0x24FDu; }
-    bool uses_split_init() const { return is_7260() || is_8265(); }
+    bool is_7260() const { return device_id == 0x08B1u || device_id == 0x08B2u; }
+    bool is_ax200() const { return device_id == 0x2723u; }
 };
 
 // Chip lookup & CNVi/RF-ID firmware resolution (implemented in chips.cc)
@@ -329,13 +331,13 @@ constexpr uint32_t kTxBufSize       = 2048u;
 constexpr uint32_t k8265BufferSize     = 4096u; // PHY DB records exceed 2 KiB, TFD length is 12 bits
 constexpr uint32_t kCmdMaxPayload   = 1024u;
 
+constexpr uint32_t kRxStatusCrcOk     = 1u << 0;
+constexpr uint32_t kRxStatusOverrunOk = 1u << 1;
+
 // Command ID packing: group in bits 8..15, opcode in bits 0..7
 constexpr uint16_t make_cmd_id(uint8_t group, uint8_t cmd) {
     return static_cast<uint16_t>((static_cast<uint16_t>(group) << 8) | cmd);
 }
-
-constexpr uint32_t kRxStatusCrcOk     = 1u << 0;
-constexpr uint32_t kRxStatusOverrunOk = 1u << 1;
 
 constexpr uint8_t kCmdAddStaKey = 0x17;
 constexpr uint8_t kTxSecCcmp = 2;
@@ -382,6 +384,7 @@ struct IwlTrans {
     uint8_t         mac[6]{};
     bool            rf_killed = false;
     bool            fw_alive = false;
+    bool            watch_fw = false; // Stop queue submissions after a fatal firmware interrupt.
     bool            wide_cmd = false;
 
     // DMA rings (allocated via nic_dma_alloc)
@@ -403,12 +406,13 @@ struct IwlTrans {
         uint8_t* bufs_va = nullptr;
         uint64_t bufs_pa = 0;
         uint32_t hw_qid = 0;
+        uint32_t stride = kTxBufSize;
         uint32_t write_ptr = 0;
         uint32_t read_ptr = 0;
         uint16_t seq = 0;
 
         void clear_tx_key(unsigned index) {
-            auto* buf = bufs_va + (index % kTxRingCount) * k8265BufferSize;
+            auto* buf = bufs_va + (index % kTxRingCount) * stride;
             if (buf[4 + 17] == kTxSecCcmp) __builtin_memset(buf + 4 + 20, 0, 16);
         }
     };

@@ -98,10 +98,10 @@ constexpr uint16_t kVendorIntel = 0x8086u;
 constexpr ChipInfo make_chip(uint16_t dev_id, const char* name, Family fam, TransGen trans,
                              const char* fw_pre, uint8_t api_min, uint8_t api_max,
                              const char* pnvm_pre, uint8_t has_5g, uint8_t has_6g,
-                             uint8_t cnvi, uint8_t tfh) {
+                             uint8_t cnvi, uint8_t tfh, bool mvm_aggregation = false) {
     return ChipInfo{
         dev_id, name, fam, trans, fw_pre, api_min, api_max, pnvm_pre,
-        has_5g, has_6g, cnvi, tfh, 0u,
+        has_5g, has_6g, cnvi, tfh, mvm_aggregation, 0u,
     };
 }
 
@@ -173,8 +173,8 @@ constexpr ChipInfo kChips[] = {
     // ---------------------------------------------------------------------
     // 4a. iwlwifi MVM Gen 1 FH (7000 / 8000 / 9000 series)
     // ---------------------------------------------------------------------
-    make_chip(0x08B1u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
-    make_chip(0x08B2u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
+    make_chip(0x08B1u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u, true),
+    make_chip(0x08B2u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u, true),
     make_chip(0x08B3u, "Intel Dual Band Wireless-AC 3160",    Family::kMvm, TransGen::kGen1, "iwlwifi-3160-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x08B4u, "Intel Dual Band Wireless-AC 3160",    Family::kMvm, TransGen::kGen1, "iwlwifi-3160-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x095Au, "Intel Dual Band Wireless-AC 7265",    Family::kMvm, TransGen::kGen1, "iwlwifi-7265D-",           22u, 29u, nullptr, 1u, 0u, 0u, 0u),
