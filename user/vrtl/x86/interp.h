@@ -76,7 +76,7 @@ private:
     };
 
     // Memory; these clear _ok where the CPU would fault.
-    uint8_t* user_ptr(uint64_t va) const;
+    uint8_t* user_ptr(uint64_t va, uint32_t bytes = 1) const;
     bool translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* flags = nullptr);
     const Page* page(uint64_t va, bool write);
     const Page* planes(uint64_t va, uint32_t bytes, bool write); // of an access that is all in the VGA's planes, else nullptr

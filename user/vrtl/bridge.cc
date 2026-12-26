@@ -9,6 +9,7 @@
 #include "common/shm_map.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/sched.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
@@ -46,7 +47,7 @@ int32_t Bridge::transfer(abi::OpCode op, uint32_t bytes) {
     sq.aux[0] = _shm;
     sq.offset = op == abi::OpCode::kRead ? kBatch : 0;
     int32_t r;
-    while ((r = usr::ring_call(_ring, sq)) == abi::kErrAgain) {}
+    while ((r = usr::ring_call(_ring, sq)) == abi::kErrAgain) sched_yield();
     return r;
 }
 

@@ -76,6 +76,10 @@ uint32_t Nat::host_address(uint32_t ip) {
 
 void Nat::input(const uint8_t* frame, size_t n) {
     _now = now_ns();
+    input_at(frame, n);
+}
+
+void Nat::input_at(const uint8_t* frame, size_t n) {
     if (n < kEthBytes) return;
     if (!(frame[6] & 1u)) memcpy(_guest_mac, frame + 6, sizeof(_guest_mac));
     const uint16_t type = rd_be16(frame + 12);

@@ -31,6 +31,7 @@ public:
     bool room(Machine&) const override { return false; }
     bool linux_user() const override { return true; }
     uint8_t* user_host_base() const override { return _abi.host_base(); }
+    uint64_t user_arena_size() const override { return _abi.arena_size(); }
     bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
     bool user_segment(uint16_t sel, abi::x86::VmSeg& out) const override;
 

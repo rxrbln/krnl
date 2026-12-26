@@ -36,6 +36,10 @@ bool PublishedPort::parse(const char* text) {
 
 bool PublishedPort::open() {
     fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        const int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    }
     const sockaddr_in a = vrtl::address(address, host);
     if (fd >= 0 && bind(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0 && (udp || listen(fd, 64) == 0)) return true;
     const int err = errno;

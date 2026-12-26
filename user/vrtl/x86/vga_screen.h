@@ -29,7 +29,7 @@ private:
 
     Window _window;
     bool _text, _auto_text, _consumed = false;
-    Picture _picture{}, _with_pointer{};
+    Picture _picture{};
     int32_t _pointer[2] = {-1, -1}; // where it is drawn
     uint32_t _buttons = 0;
 };

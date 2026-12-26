@@ -1056,7 +1056,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
     return true;
 }
 
-bool Lowering::supports_x87(const Insn& in) {
+bool Lowering::supports_x87(const Insn& in) const {
     const uint32_t op = in.op, r = in.reg & 7u, rm = in.rm & 7u;
     const bool mem = in.mod != 3;
     switch (op) {
@@ -1069,11 +1069,11 @@ bool Lowering::supports_x87(const Insn& in) {
             return sub == 0x10 || sub == 0x20 || sub == 0x21 || sub == 0x24 || (sub >= 0x28 && sub <= 0x2E) || sub == 0x3A;
         }
     case 0xDA: return mem || (r == 5 && rm == 1);
-    case 0xDB: return (mem && r == 0) || (!mem && (r == 5 || r == 6));
+    case 0xDB: return (mem && (r == 0 || r == 2 || r == 3)) || (!mem && (r == 5 || r == 6));
     case 0xDC: return mem || (r != 2 && r != 3);
     case 0xDD: return mem ? (r == 0 || r == 2 || r == 3) : (r >= 2 && r <= 5);
     case 0xDE: return mem || (r == 3 && rm == 1) || (r != 2 && r != 3);
-    case 0xDF: return (mem && r == 0) || (!mem && ((r == 4 && rm == 0) || r == 5 || r == 6));
+    case 0xDF: return (mem && (r == 0 || r == 2 || r == 3 || (_b.wide && (r == 5 || r == 7)))) || (!mem && ((r == 4 && rm == 0) || r == 5 || r == 6));
     default: return false;
     }
 }
@@ -1141,6 +1141,63 @@ bool Lowering::plain_x87(const JitInsn& n) {
     auto ld_f32 = [&]() -> Value { return _b.fconv(IT_F64, _b.bitcast(IT_F32, load(in.seg, offset(in), 4))); };
     auto ld_i32 = [&]() -> Value { return _b.itof(_b.sext(load(in.seg, offset(in), 4), 4)); };
     auto ld_i16 = [&]() -> Value { return _b.itof(_b.sext(load(in.seg, offset(in), 2), 2)); };
+    auto fist = [&](uint32_t bytes, bool pop) {
+        const Value v = x87_get(0);
+        const size_t cw_off = offsetof(JitState, x87) + offsetof(X87, cw);
+        const Value rc = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, cw_off), _b.c(10)), _b.c(3));
+        Block *const nearest_bb = _b.block(), *const not_nearest_bb = _b.block(), *const trunc_bb = _b.block(), *const convert_bb = _b.block();
+        _b.br(is(::Op::Eq, rc, _b.c(0)), nearest_bb, not_nearest_bb, RirBuilder::kLikely);
+        _b.bb = not_nearest_bb;
+        _b.br(is(::Op::Eq, rc, _b.c(3)), trunc_bb, retry(), RirBuilder::kLikely);
+        _b.bb = nearest_bb;
+        Value r_near = v;
+        {
+            Block *const neg_bb = _b.block(), *const pos_bb = _b.block(), *const near_done = _b.block();
+            if (bytes == 8) {
+                Block* const small_bb = _b.block();
+                _b.br(_b.fcmp(::Op::FLt, _b.funary(::Op::FAbs, v), _b.f64(0x4330000000000000LL)), small_bb, near_done, RirBuilder::kLikely);
+                _b.bb = small_bb;
+            }
+            _b.br(_b.fcmp(::Op::FLt, v, _b.f64(0)), neg_bb, pos_bb);
+            auto round_magic = [&](Value m) {
+                Value sum = _b.fop(::Op::FAdd, v, m);
+                if (!_b.wide) {
+                    _b.fstore(8, _x87_tmp_slot, sum); // force IEEE-754 double rounding on 80-bit x87 hosts
+                    sum = _b.fload(8, _x87_tmp_slot);
+                }
+                return _b.fop(::Op::FSub, sum, m);
+            };
+            _b.bb = neg_bb;
+            const Value rn = round_magic(_b.f64(static_cast<int64_t>(0xC330000000000000ULL)));
+            _b.br(near_done);
+            _b.bb = pos_bb;
+            const Value rp = round_magic(_b.f64(0x4330000000000000LL));
+            _b.br(near_done);
+            _b.bb = near_done;
+            const Value phi = _b.f->newInst(::Op::Phi, IT_F64, near_done);
+            if (bytes == 8) addArg(phi, v);
+            addArg(phi, rn), addArg(phi, rp);
+            r_near = _b.add(phi);
+        }
+        _b.br(convert_bb);
+        _b.bb = trunc_bb;
+        _b.br(convert_bb);
+        _b.bb = convert_bb;
+        const Value rv_inst = _b.f->newInst(::Op::Phi, IT_F64, convert_bb);
+        addArg(rv_inst, r_near), addArg(rv_inst, v);
+        const Value rv = _b.add(rv_inst);
+        const Value lo = _b.f64(bytes == 2 ? static_cast<int64_t>(0xC0E0000000000000ULL)
+                              : bytes == 4 ? static_cast<int64_t>(0xC1E0000000000000ULL)
+                                           : static_cast<int64_t>(0xC3E0000000000000ULL));
+        const Value hi = _b.f64(bytes == 2 ? static_cast<int64_t>(0x40E0000000000000ULL)
+                              : bytes == 4 ? static_cast<int64_t>(0x41E0000000000000ULL)
+                                           : static_cast<int64_t>(0x43E0000000000000ULL));
+        const Value ok = _b.op(::Op::And, _b.fcmp(::Op::FLe, lo, rv), _b.fcmp(::Op::FLt, rv, hi));
+        const Value indef = bytes == 2 ? _b.c(0x8000u) : bytes == 4 ? _b.c(0x80000000u) : _b.c64(0x8000000000000000ULL);
+        const Value iv = _b.select(ok, _b.ftoi(rv, bytes == 2 ? 4u : bytes), indef);
+        store(in.seg, offset(in), bytes, iv);
+        if (pop) x87_pop();
+    };
 
     switch (op) {
     case 0xD8: {
@@ -1200,7 +1257,8 @@ bool Lowering::plain_x87(const JitInsn& n) {
         return true;
     case 0xDB:
         if (mem) {
-            x87_push(ld_i32());
+            if (r == 0) x87_push(ld_i32());
+            else fist(4, r == 3);
         } else { // FUCOMI / FCOMI
             const Value a = x87_get(0), b = x87_get(rm);
             const Value lt = _b.fcmp(::Op::FLt, a, b), eq = _b.fcmp(::Op::FEq, a, b), gt = _b.fcmp(::Op::FLt, b, a);
@@ -1261,7 +1319,9 @@ bool Lowering::plain_x87(const JitInsn& n) {
         return true;
     case 0xDF:
         if (mem) {
-            x87_push(ld_i16());
+            if (r == 0) x87_push(ld_i16());
+            else if (r == 5) x87_push(_b.itof(load(in.seg, offset(in), 8)));
+            else fist(r == 7 ? 8u : 2u, r == 3 || r == 7);
         } else if (r == 4) { // FNSTSW AX
             sync_x87_top();
             set_reg(kAx, 2, kept(2, offsetof(JitState, x87) + offsetof(X87, sw)));

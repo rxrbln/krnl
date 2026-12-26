@@ -71,6 +71,7 @@ struct JitState {
     Line* lines = tlb[0];       // active CPL TLB (tlb[0]=supervisor, tlb[1]=user)
     Line64* lines64 = tlb64[0]; // active CPL 64-bit TLB (overlaid on tlb)
     uint8_t* direct_ram = nullptr;
+    uintptr_t arena_size = 0;          // guest arena limit in linux_user mode
     const uint8_t* code_map = nullptr; // 1 byte per 16 bytes of [0, ram_size), non-zero if code overlaps [va, va+3]
     const uint8_t* page_map = nullptr; // 1 byte per 16 bytes of [0, ram_size) for high RAM stores
     const void* vga_direct = nullptr;  // points to Vga::Direct when single-CPU Mode X inline writes allowed
@@ -86,6 +87,9 @@ struct JitState {
     uint32_t ras_top = 0;
     uint32_t ng_count[2]{};
     uint16_t ng_slots[2][512]{};
+    uint32_t dirty_count[2]{};
+    uint16_t dirty_slots[2][512]{};
+    bool tlb_ready = false, tlb_is64 = false;
     union {
         Line tlb[2][kLines]{};
         Line64 tlb64[2][kLines64];
@@ -96,14 +100,66 @@ struct JitState {
         lines = tlb[user ? 1 : 0];
         lines64 = tlb64[user ? 1 : 0];
     }
+    void note_dirty(uint32_t ring, uint32_t idx) {
+        const uint32_t n = dirty_count[ring];
+        if (n < 512u) dirty_slots[ring][n] = static_cast<uint16_t>(idx);
+        dirty_count[ring] = n + 1u;
+    }
     void note_non_global(uint32_t ring, uint32_t idx) {
         const uint32_t n = ng_count[ring];
         if (n < 512u) ng_slots[ring][n] = static_cast<uint16_t>(idx);
         ng_count[ring] = n + 1u;
     }
     void flush(bool mode64 = true) {
-        memset(tlb64, 0xFF, mode64 ? sizeof(tlb64) : sizeof(tlb));
+        if (!tlb_ready || tlb_is64 != mode64) {
+            memset(tlb64, 0xFF, mode64 ? sizeof(tlb64) : sizeof(tlb));
+            tlb_ready = true, tlb_is64 = mode64;
+            dirty_count[0] = dirty_count[1] = ng_count[0] = ng_count[1] = 0;
+            return;
+        }
+        if (!dirty_count[0] && !dirty_count[1]) return;
+        for (uint32_t r = 0; r < 2; ++r) {
+            const uint32_t n = dirty_count[r];
+            dirty_count[r] = 0;
+            if (!n) continue;
+            if (n <= 512u) {
+                if (mode64) {
+                    for (uint32_t k = 0; k < n; ++k) {
+                        Line64& l = tlb64[r][dirty_slots[r][k]];
+                        l.load = l.store = kNoPage64;
+                    }
+                } else {
+                    for (uint32_t k = 0; k < n; ++k) {
+                        Line& l = tlb[r][dirty_slots[r][k]];
+                        l.load = l.store = kNoPage;
+                    }
+                }
+            } else {
+                if (mode64) memset(tlb64[r], 0xFF, sizeof(tlb64[r]));
+                else memset(tlb[r], 0xFF, sizeof(tlb[r]));
+            }
+        }
         ng_count[0] = ng_count[1] = 0;
+    }
+    void clear_stores(bool mode64) {
+        if (!dirty_count[0] && !dirty_count[1]) return;
+        for (uint32_t r = 0; r < 2; ++r) {
+            const uint32_t n = dirty_count[r];
+            if (!n) continue;
+            if (n <= 512u) {
+                if (mode64) {
+                    for (uint32_t k = 0; k < n; ++k) tlb64[r][dirty_slots[r][k]].store = kNoPage64;
+                } else {
+                    for (uint32_t k = 0; k < n; ++k) tlb[r][dirty_slots[r][k]].store = kNoPage;
+                }
+            } else {
+                if (mode64) {
+                    for (Line64& l : tlb64[r]) l.store = kNoPage64;
+                } else {
+                    for (Line& l : tlb[r]) l.store = kNoPage;
+                }
+            }
+        }
     }
     void flush_non_global() {
         for (uint32_t r = 0; r < 2; ++r) {

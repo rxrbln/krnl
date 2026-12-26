@@ -1526,6 +1526,7 @@ void Interpreter::set_shape() {
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
         uint8_t* const base = _machine.firmware()->user_host_base();
         _state.direct_ram = base;
+        _state.arena_size = static_cast<uintptr_t>(_machine.firmware()->user_arena_size());
         _state.direct_end = 0;
         _state.high_end = 0;
         _state.code_map = nullptr;

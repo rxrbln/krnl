@@ -70,7 +70,15 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
     const uint8_t* p = nullptr;
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
         uint8_t* const base = _machine.firmware()->user_host_base();
-        p = long64 ? base + static_cast<uintptr_t>(va) : base + static_cast<uint32_t>(va);
+        const uint64_t limit = _machine.firmware()->user_arena_size();
+        const uint64_t eff = long64 ? va : static_cast<uint32_t>(va);
+        if (base && eff < limit) {
+            if (limit - eff >= 2u) p = base + static_cast<uintptr_t>(eff);
+            else {
+                insn_buf[0] = base[static_cast<uintptr_t>(eff)];
+                p = insn_buf;
+            }
+        }
     } else if (g.cr0 & kCr0Pg) {
         uint64_t gpa = 0;
         if (_interpreter.translate_va(va, gpa)) p = _vm.at(gpa, 2);
@@ -297,7 +305,7 @@ bool Cpu::interrupt(abi::x86::VmRun& r, uint32_t vector) {
     abi::x86::VmRegs regs{};
     if (!firmware || !firmware->takes(vector) || !flush_gprs(r) || !get_regs(regs)) return false;
     firmware->interrupt(regs, vector);
-    r.exit.irq_ready = 0;
+    r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
     return set_regs(regs);
 }
 
@@ -306,7 +314,7 @@ bool Cpu::fault(abi::x86::VmRun& r, uint32_t vector, uint32_t error) {
     abi::x86::VmRegs regs{};
     if (!firmware || !firmware->protected_mode() || !get_regs(regs)) return false;
     firmware->fault(regs, vector, error);
-    r.exit.irq_ready = 0;
+    r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
     return set_regs(regs);
 }
 

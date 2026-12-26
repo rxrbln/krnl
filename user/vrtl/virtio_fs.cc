@@ -47,20 +47,22 @@ bool names(const Chain& chain, size_t at, std::string* to, size_t count) {
 
 } // namespace
 
-VirtioFs* VirtioFs::open(Vm& vm, const ShareSpec& spec) {
+VirtioFs* VirtioFs::open(Vm& vm, const ShareSpec& spec, uint32_t queues) {
     if (spec.tag.size() > hw::kVirtioFsTagBytes) {
         fprintf(stderr, "vrtl: the name %s is too long for a shared directory\n", spec.tag.c_str());
         return nullptr;
     }
+    if (queues < 1u) queues = 1u;
+    if (queues > kMaxQueues) queues = kMaxQueues;
     Share* share = Share::open(spec);
-    return share ? new VirtioFs(vm, share, spec) : nullptr;
+    return share ? new VirtioFs(vm, share, spec, queues) : nullptr;
 }
 
-VirtioFs::VirtioFs(Vm& vm, Share* share, const ShareSpec& spec)
-    : VirtioWorkers(vm, {hw::kVirtioPciVendor, hw::kVirtioPciModern + hw::kVirtioIdFs, hw::kVirtioIdFs, 0x01, 0x80, 1}, 0, 2),
+VirtioFs::VirtioFs(Vm& vm, Share* share, const ShareSpec& spec, uint32_t queues)
+    : VirtioWorkers(vm, {hw::kVirtioPciVendor, hw::kVirtioPciModern + hw::kVirtioIdFs, hw::kVirtioIdFs, 0x01, 0x80, 1}, 0, 1u + queues, queues * 2u < 4u ? 4u : queues * 2u),
       _share(share), _valid(spec.unchanging ? 86400 : 1), _open_flags(spec.unchanging ? kFuseOpenKeepCache | kFuseOpenCacheDir | kFuseOpenNoFlush : 0) {
     memcpy(_config.tag, spec.tag.data(), spec.tag.size());
-    _config.request_queues = 1;
+    _config.request_queues = queues;
 }
 
 FuseEntryOut VirtioFs::entry_of(Share::Id id, const struct stat& st) const { return {id, 0, _valid, _valid, 0, 0, attributes_of(st)}; }

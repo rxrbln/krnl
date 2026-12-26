@@ -58,12 +58,20 @@ private:
         std::string interp{};
     };
 
-    uint8_t* guest_ptr(uint64_t va) const {
-        return _mode64 ? _host_base + static_cast<uintptr_t>(va) : _host_base + static_cast<uint32_t>(va);
-    }
-    bool map_guest(uint64_t va, uint64_t len, int prot);
+    uint8_t* guest_slice(uint64_t va, uint64_t len) const;
+    bool copy_guest_cstr(uint64_t va, std::string& out, size_t max_len = 4096) const;
+    bool resolve_path(const char* guest_path, std::string& out) const;
+    bool resolve_guest_path(uint64_t va, std::string& out) const;
     bool load_elf(const char* path, uint64_t base_hint, LoadedElf& out);
-    std::string resolve_path(const char* guest_path) const;
+    int to_host_fd(int gfd) const;
+    int alloc_guest_fd(int hfd, int min_fd = 0);
+    int64_t sys_close(int gfd);
+    int64_t sys_dup(int gfd, int min_fd = 0, bool cloexec = false);
+    int64_t sys_dup2(int old_gfd, int new_gfd, bool cloexec, bool is_dup3);
+    int64_t sys_pipe2(uint64_t fds_va, uint32_t flags, bool alt_bits);
+    int64_t sys_poll(uint64_t fds_va, uint64_t nfds, int timeout);
+    void note_exec_map(uint64_t start, uint64_t end);
+    bool unmap_exec_overlap(uint64_t start, uint64_t end);
 
     int64_t sys_brk(uint64_t addr);
     int64_t sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off);
@@ -81,6 +89,7 @@ private:
 
     LinuxArch _arch = LinuxArch::kNone;
     std::string _sysroot{};
+    std::string _guest_cwd{"/"};
     std::string _exe_path{};
     bool _mode64 = false;
     bool _arena_mmap = false;
@@ -89,12 +98,14 @@ private:
     uint8_t* _host_base = nullptr;
     uint64_t _arena_size = 0;
     uint64_t _brk_start = 0, _brk_cur = 0, _brk_limit = 0;
-    uint64_t _mmap_top = 0;
+    uint64_t _mmap_top = 0, _mmap_hi = 0, _mmap_touched = ~0ull;
     uint64_t _ppc_toc = 0;
     uint64_t _tls_base[3]{};
     uint32_t _tls_limit[3]{};
     bool _tls_valid[3]{};
-    std::vector<std::pair<void*, size_t>> _host_maps{};
+    std::vector<int> _fds{};
+    std::vector<std::pair<uint64_t, uint64_t>> _free_maps{};
+    std::vector<std::pair<uint64_t, uint64_t>> _exec_maps{};
     int _exit_code = 0;
 };
 

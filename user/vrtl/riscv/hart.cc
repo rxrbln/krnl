@@ -44,12 +44,17 @@ void Hart::fence(Hart& caller) {
     if (this == &caller) return;
     signal();
     constexpr uint64_t kPollNs = 100'000;
-    while (static_cast<int32_t>(__atomic_load_n(&_fenced, __ATOMIC_SEQ_CST) - want) < 0 && !_machine.stopped()) {
+    for (;;) {
+        const uint32_t cur = __atomic_load_n(&_fenced, __ATOMIC_SEQ_CST);
+        if (static_cast<int32_t>(cur - want) >= 0 || _machine.stopped()) break;
         // Two harts may wait for each other: the caller acknowledges here, and flushes when it runs again
         const uint32_t own = __atomic_load_n(&caller._fences, __ATOMIC_SEQ_CST);
-        if (own != caller._fenced) caller._flush = true;
-        __atomic_store_n(&caller._fenced, own, __ATOMIC_SEQ_CST);
-        futex_wait(_fenced, want - 1u, kPollNs);
+        if (own != caller._fenced) {
+            caller._flush = true;
+            __atomic_store_n(&caller._fenced, own, __ATOMIC_SEQ_CST);
+            futex_wake(caller._fenced);
+        }
+        futex_wait(_fenced, cur, kPollNs);
     }
 }
 

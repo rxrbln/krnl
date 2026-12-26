@@ -118,10 +118,12 @@ uint8_t Xms::resize(Handle& h, uint64_t kib) {
 }
 
 // Memory of a block, or with the handle 0 at a segment and offset
-uint8_t* Xms::place(uint16_t n, uint32_t offset, uint32_t bytes, uint8_t bad_handle, uint8_t& error) {
+uint8_t* Xms::place(uint16_t n, uint32_t offset, uint32_t bytes, uint8_t bad_handle, uint8_t& error, uint64_t* gpa_out) {
     if (!n) {
-        uint8_t* const p = _vm.at((offset >> 16 << 4) + (offset & 0xFFFFu), bytes);
+        const uint64_t gpa = (offset >> 16 << 4) + (offset & 0xFFFFu);
+        uint8_t* const p = _vm.at(gpa, bytes);
         if (!p) error = bad_handle + 1u; // the offset
+        else if (gpa_out) *gpa_out = gpa;
         return p;
     }
     const Handle* const h = handle(n);
@@ -129,15 +131,20 @@ uint8_t* Xms::place(uint16_t n, uint32_t offset, uint32_t bytes, uint8_t bad_han
     const uint64_t size = uint64_t{h->kib} << 10;
     if (offset > size) return error = bad_handle + 1u, nullptr;
     if (bytes > size - offset) return error = kBadLength, nullptr;
+    if (gpa_out) *gpa_out = h->base + offset;
     return bytes ? _vm.at(h->base + offset, bytes) : _vm.at(0, 0);
 }
 
 uint8_t Xms::move(const Move& m) {
     if (m.bytes & 1u) return kBadLength;
     uint8_t error = kOk;
+    uint64_t dst_gpa = 0;
     const uint8_t* const from = place(m.source, m.source_offset, m.bytes, kBadSourceHandle, error);
-    uint8_t* const to = from ? place(m.dest, m.dest_offset, m.bytes, kBadDestHandle, error) : nullptr;
-    if (to) memmove(to, from, m.bytes);
+    uint8_t* const to = from ? place(m.dest, m.dest_offset, m.bytes, kBadDestHandle, error, &dst_gpa) : nullptr;
+    if (to) {
+        memmove(to, from, m.bytes);
+        if (m.bytes) _dirty_gpa = dst_gpa, _dirty_bytes = m.bytes;
+    }
     return error;
 }
 

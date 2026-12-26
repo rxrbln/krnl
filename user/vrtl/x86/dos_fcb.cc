@@ -35,8 +35,18 @@ static_assert(sizeof(Fcb) == 37);
 
 std::string name_of(const char (&padded)[kName + kExtension]) {
     std::string s;
-    for (size_t i = 0; i < kName && padded[i] != ' '; ++i) s += padded[i];
-    for (size_t i = kName; i < sizeof(padded) && padded[i] != ' '; ++i) s += i == kName ? "." : "", s += padded[i];
+    auto push = [&](char c) -> bool {
+        if (c == '\0' || c == '/' || c == '\\' || c == ':') return false;
+        s += c;
+        return true;
+    };
+    for (size_t i = 0; i < kName && padded[i] != ' '; ++i)
+        if (!push(padded[i])) return {};
+    for (size_t i = kName; i < sizeof(padded) && padded[i] != ' '; ++i) {
+        if (i == kName) s += '.';
+        if (!push(padded[i])) return {};
+    }
+    if (s == "." || s == "..") return {};
     return s;
 }
 
@@ -102,7 +112,7 @@ void Dos::fcb() {
     case 0x23: {
         std::string path;
         struct stat st{};
-        if (host_path(name_of(f.name), path) != kOk || stat(path.c_str(), &st) != 0 || !f.record_size) return answer(kFailed);
+        if (host_path(name_of(f.name), path) != kOk || lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !f.record_size) return answer(kFailed);
         set_random(f, static_cast<uint32_t>((static_cast<uint64_t>(st.st_size) + f.record_size - 1u) / f.record_size));
         _vm.put(at, f);
         return answer(kDone);
@@ -141,6 +151,7 @@ uint8_t Dos::fcb_transfer(uint32_t at, uint32_t records, bool random, bool write
             memset(data + got, 0, uint64_t{done} * f.record_size - got); // the rest of a record
             status = got % f.record_size ? kPart : kNothing;
         }
+        if (done && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(linear(_dta[0], _dta[1]), uint64_t{done} * f.record_size);
     }
     if (!random || block) record += done;
     f.block = static_cast<uint16_t>(record / kBlockRecords), f.record = static_cast<uint8_t>(record % kBlockRecords);
@@ -199,6 +210,8 @@ uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
     for (const Entry& e : _listing) {
         if ((e.attribute & kDirectory) || !matches(f.name, e.name)) continue;
         const std::string from = directory + '/' + e.host;
+        struct stat st{};
+        if (lstat(from.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
         if (!rename_them) {
             any |= unlink(from.c_str()) == 0;
             continue;
@@ -209,8 +222,11 @@ uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
             if (pattern.padded[i] != '?') to.padded[i] = upper(pattern.padded[i]);
         std::string name = name_of(to.padded), path;
         for (char& c : name) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
-        if (name.empty() || host_path(name, path) == kOk) return kFailed; // there is such a file
-        if (rename(from.c_str(), (directory + '/' + name).c_str()) != 0) return kFailed;
+        if (name.empty() || name.find_first_of("/\\:") != std::string::npos || name == "." || name == "..") return kFailed;
+        if (host_path(name, path) != kNoFile) return kFailed; // exists or invalid path
+        const std::string dst = directory + '/' + name;
+        if (lstat(dst.c_str(), &st) == 0) return kFailed;
+        if (rename(from.c_str(), dst.c_str()) != 0) return kFailed;
         any = true;
     }
     return any ? kDone : kFailed;

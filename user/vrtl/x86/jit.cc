@@ -81,6 +81,7 @@ void Jit::clear_dispatch() {
     }
     _dispatched.clear();
     _dispatch_ctxs.clear();
+    _has_last_dispatch = false;
     _next_dispatch_id = 1;
     for (JitState::RasEntry& e : _i._state.ras) e = JitState::RasEntry{};
     _i._state.ras_top = 0;
@@ -99,6 +100,13 @@ void Jit::unlink_rip(uint64_t rip) {
 }
 
 uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape) {
+    if (_has_last_dispatch && _last_dispatch_ctx.base == base && _last_dispatch_ctx.limit == limit && _last_dispatch_ctx.shape == shape) return _last_dispatch_tag;
+    auto remember = [&](uintptr_t tag) {
+        _last_dispatch_ctx = {base, limit, 0, shape};
+        _last_dispatch_tag = tag;
+        _has_last_dispatch = true;
+        return tag;
+    };
     const bool mode64 = shape.mode == 8;
     if (mode64 != _dispatch_64) {
         clear_dispatch();
@@ -111,7 +119,7 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
             clear_dispatch();
             _dispatch_ctxs.push_back({0, 0, 0, shape});
         }
-        return 0;
+        return remember(0);
     }
     if constexpr (sizeof(uintptr_t) < 8) {
         // Pack up to 62 active contexts into top 6 bits of the 32-bit tag when all RIPs stay below 64 MiB
@@ -119,25 +127,25 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
         const bool packable = !(_i._g.cr0 & hw::kCr0Pg) && (shape.mode == 2 || (shape.mode == 4 && _i._machine.vm().ram_size() <= (64ull << 20) && base == 0));
         if (packable && (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu)) {
             for (const DispatchCtx& c : _dispatch_ctxs)
-                if (c.base == base && c.limit == limit && c.shape == shape) return static_cast<uintptr_t>(c.id) << 26;
+                if (c.base == base && c.limit == limit && c.shape == shape) return remember(static_cast<uintptr_t>(c.id) << 26);
             if (_dispatch_ctxs.size() < 62u) {
                 const uint32_t id = static_cast<uint32_t>(_dispatch_ctxs.size());
                 _dispatch_ctxs.push_back({base, limit, id, shape});
-                return static_cast<uintptr_t>(id) << 26;
+                return remember(static_cast<uintptr_t>(id) << 26);
             }
         }
         if (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu || _dispatch_ctxs[0].base != base || _dispatch_ctxs[0].limit != limit || !(_dispatch_ctxs[0].shape == shape)) {
             clear_dispatch();
             _dispatch_ctxs.push_back({base, limit, 0xFFFFFFFFu, shape});
         }
-        return 0;
+        return remember(0);
     } else {
         for (const DispatchCtx& c : _dispatch_ctxs)
-            if (c.base == base && c.limit == limit && c.shape == shape) return static_cast<uintptr_t>(c.id) << 32;
+            if (c.base == base && c.limit == limit && c.shape == shape) return remember(static_cast<uintptr_t>(c.id) << 32);
         if (_next_dispatch_id == 0xFFFFFFFEu) clear_dispatch();
         const uint32_t id = _next_dispatch_id++;
         _dispatch_ctxs.push_back({base, limit, id, shape});
-        return static_cast<uintptr_t>(id) << 32;
+        return remember(static_cast<uintptr_t>(id) << 32);
     }
 }
 
@@ -439,7 +447,7 @@ void Jit::mark_code_page(uint64_t gpa) {
     if (code_page(gpa)) return;
     if (page >= _code_pages.size()) _code_pages.resize(static_cast<size_t>(page + 1u));
     _code_pages[static_cast<size_t>(page)] = 1;
-    _i._state.flush();
+    _i._state.clear_stores((_i._g.efer & hw::kEferLma) != 0 || _i._mode == 8);
 }
 
 bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
@@ -628,7 +636,8 @@ bool Jit::enter(Region& r) {
             const bool same_gpa = already_marked && c.host && c.gpa == new_gpa;
             c.host = p->host + c.va % kPage;
             c.gpa = new_gpa;
-            if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
+            const bool trust_same = same_gpa && _i._machine.vm().software() && _i._machine.firmware();
+            if (!trust_same && memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
             const uint64_t va_pg = c.va >> JitState::kPageShift, gpa_pg = c.gpa >> JitState::kPageShift;
             if (!same_gpa) {
                 const auto [vit, ins] = _code_vas.emplace(va_pg, gpa_pg);

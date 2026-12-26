@@ -44,9 +44,10 @@ public:
     virtual bool takes(uint32_t /*vector*/) const { return false; }
     virtual void interrupt(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/) {}
     virtual void fault(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/, uint32_t /*error*/) {}
-    // Linux user-mode ABI: guest memory lives directly in host VA (64-bit) or a host arena (32-bit).
+    // Linux user-mode ABI: guest memory lives inside a bounded host arena.
     virtual bool linux_user() const { return false; }
     virtual uint8_t* user_host_base() const { return nullptr; }
+    virtual uint64_t user_arena_size() const { return 0; }
     virtual bool user_syscall(Machine& /*machine*/, abi::x86::VmRegs& /*regs*/, bool /*mode64*/) { return false; }
     virtual bool user_segment(uint16_t /*sel*/, abi::x86::VmSeg& /*out*/) const { return false; }
 

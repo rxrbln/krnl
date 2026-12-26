@@ -66,7 +66,7 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     auto dirty = [&] {
         if (_vm.software()) machine.cpu(0).interpreter().jit().invalidate_code();
     };
-    if (at >= kRomEms) return rom_call(at), dirty();
+    if (at >= kRomEms) return rom_call(at);
     if (at >= kDpmiStubs) return dpmi((at - kDpmiStubs) / kDpmiStub);
     if (at >= kHandlers) {
         if ((at - kHandlers) / kHandler == kKeyboard) return keyboard_irq();
@@ -80,15 +80,10 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     case 0x10: return video();
     case 0x11: return set16(regs.rax, bda<uint16_t>(kEquipment));
     case 0x12: return set16(regs.rax, bda<uint16_t>(kMemory));
-    case 0x13: return disk(), dirty();
+    case 0x13: return disk();
     case Mouse::kVector: return _mouse.call(machine, regs);
     case 0x14: return set_high(regs.rax, 0x80); // timeout
-    case 0x15: {
-        const bool move = ah() == 0x87;
-        system();
-        if (move) dirty();
-        return;
-    }
+    case 0x15: return system();
     case 0x16: {
         uint16_t code = 0;
         switch (ah() & 0xEFu) {
@@ -109,7 +104,7 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     default: {
         const uint8_t fn = ah();
         dos(vector);
-        if (vector == 0x21 && (fn == 0x3F || fn == 0x4B || fn == 0x14 || fn == 0x21 || fn == 0x27)) dirty();
+        if (vector == 0x21 && fn == 0x4B) dirty();
         return;
     }
     }
@@ -118,9 +113,6 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
 // --- Clock and system ---
 
 void Bios::clock() {
-    const time_t now = time(nullptr);
-    tm t{};
-    localtime_r(&now, &t);
     set_flag(kEflagsCf, false);
     switch (ah()) {
     case 0x00: {
@@ -129,8 +121,18 @@ void Bios::clock() {
         return set_low(_g->rax, 0);
     }
     case 0x01: return set_bda(kTicks, static_cast<uint32_t>(_g->rcx << 16) | static_cast<uint16_t>(_g->rdx));
-    case 0x02: return set16(_g->rcx, static_cast<uint32_t>(bcd(t.tm_hour) << 8 | bcd(t.tm_min))), set16(_g->rdx, static_cast<uint32_t>(bcd(t.tm_sec) << 8));
-    case 0x04: return set16(_g->rcx, static_cast<uint32_t>(bcd(19 + t.tm_year / 100) << 8 | bcd(t.tm_year % 100))), set16(_g->rdx, static_cast<uint32_t>(bcd(t.tm_mon + 1) << 8 | bcd(t.tm_mday)));
+    case 0x02: {
+        const time_t now = time(nullptr);
+        tm t{};
+        localtime_r(&now, &t);
+        return set16(_g->rcx, static_cast<uint32_t>(bcd(t.tm_hour) << 8 | bcd(t.tm_min))), set16(_g->rdx, static_cast<uint32_t>(bcd(t.tm_sec) << 8));
+    }
+    case 0x04: {
+        const time_t now = time(nullptr);
+        tm t{};
+        localtime_r(&now, &t);
+        return set16(_g->rcx, static_cast<uint32_t>(bcd(19 + t.tm_year / 100) << 8 | bcd(t.tm_year % 100))), set16(_g->rdx, static_cast<uint32_t>(bcd(t.tm_mon + 1) << 8 | bcd(t.tm_mday)));
+    }
     default: return set_flag(kEflagsCf, true);
     }
 }
@@ -139,9 +141,13 @@ void Bios::clock() {
 void Bios::move_block() {
     const uint32_t gdt = linear(_g->es.selector, _g->rsi), n = static_cast<uint16_t>(_g->rcx) * 2u;
     auto base = [&](uint32_t at) { return (_vm.get<uint32_t>(at + 2u) & 0xFFFFFFu) | static_cast<uint32_t>(_vm.get<uint8_t>(at + 7u)) << 24; };
+    const uint32_t dst_gpa = base(gdt + 0x18u);
     const uint8_t* from = _vm.at(base(gdt + 0x10u), n);
-    uint8_t* to = _vm.at(base(gdt + 0x18u), n);
-    if (from && to) memmove(to, from, n);
+    uint8_t* to = _vm.at(dst_gpa, n);
+    if (from && to) {
+        memmove(to, from, n);
+        if (_vm.software() && n) _machine->cpu(0).interpreter().jit().invalidate_range(dst_gpa, n);
+    }
     set_high(_g->rax, from && to ? 0 : 1);
     set_flag(kEflagsCf, !from || !to);
 }

@@ -133,7 +133,7 @@ uint32_t Bios::save_video(uint32_t at, bool save, bool restore) {
         const bool linear = mode && mode->linear() && vga.set_mode(_vm, *mode);
         if (linear) vbe.set_pitch(s.pitch), vbe.set_start(s.start);
         else vbe.leave();
-        vga.set_bank(linear && vbe.bytes() && s.bank >= vbe.bytes() / Vbe::kBank ? 0 : s.bank);
+        vga.set_bank(linear && vbe.bytes() && s.bank < vbe.bytes() / Vbe::kBank ? s.bank : 0u);
         if (s.dac_bits == 6 || s.dac_bits == 8) vga.set_dac_bits(s.dac_bits);
         _layout = linear ? Layout::kLinear : s.layout < static_cast<uint8_t>(Layout::kLinear) ? static_cast<Layout>(s.layout) : Layout::kText;
         if (linear) {

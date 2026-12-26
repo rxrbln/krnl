@@ -21,7 +21,13 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
             const size_t off = offsetof(JitState, g) + (seg == kFs ? offsetof(abi::x86::VmRegs, fs) : offsetof(abi::x86::VmRegs, gs)) + offsetof(abi::x86::VmSeg, base);
             va = _b.op(::Op::Add, offset, kept(8, off));
         }
-        if (_shape.direct & 16u) return (_shape.direct & 32u) ? _b.op(::Op::Add, _direct_ram, va) : va;
+        if (_shape.direct & 16u) {
+            Block* const in_arena = _b.block();
+            const Value lim = bytes == 1 ? _arena_size : _b.op(::Op::Sub, _arena_size, _b.c64(bytes - 1u));
+            _b.br(is(::Op::LtU, va, lim), in_arena, slow, RirBuilder::kLikely);
+            _b.bb = in_arena;
+            return (_shape.direct & 32u) ? _b.op(::Op::Add, _direct_ram, va) : va;
+        }
         static_assert(sizeof(JitState::Line64) == 32);
         const Value index = _b.op(::Op::And, _b.op(::Op::ShrL, va, _b.c(JitState::kPageShift - 5u)), _b.c((JitState::kLines64 - 1u) << 5));
         const Value line = _b.op(::Op::Add, _lines_base, index);
@@ -36,12 +42,25 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     Value va = offset;
     if (_shape.direct & 16u) {
         if (!(_shape.flat >> seg & 1u)) va = _b.sum(offset, seg_base(seg));
-        return _b.op(::Op::Add, _direct_ram, _b.zext(va, 4));
+        const Value va_w = _b.zext(va, 4);
+        Block* const in_arena = _b.block();
+        const Value lim = bytes == 1 ? _arena_size : _b.op(::Op::Sub, _arena_size, _b.word(bytes - 1u));
+        _b.br(is(::Op::LtU, va_w, lim), in_arena, slow, RirBuilder::kLikely);
+        _b.bb = in_arena;
+        return _b.op(::Op::Add, _direct_ram, va_w);
     }
     if (!(_shape.flat >> seg & 1u)) {
         Block* const inside = _b.block();
         const Value end = write ? _seg_store_end[seg] : _seg_load_end[seg];
-        _b.br(is(::Op::LtU, offset, end), inside, slow, RirBuilder::kLikely);
+        if (bytes <= 4) {
+            _b.br(is(::Op::LtU, offset, end), inside, slow, RirBuilder::kLikely);
+        } else {
+            Block* const no_wrap = _b.block();
+            const Value extra = _b.c(bytes - 4u);
+            _b.br(is(::Op::LtU, extra, end), no_wrap, slow, RirBuilder::kLikely);
+            _b.bb = no_wrap;
+            _b.br(is(::Op::LtU, offset, _b.op(::Op::Sub, end, extra)), inside, slow, RirBuilder::kLikely);
+        }
         _b.bb = inside;
         va = _b.sum(offset, seg_base(seg));
     }

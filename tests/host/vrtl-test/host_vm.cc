@@ -36,6 +36,7 @@ void Vm::hide(uint64_t gpa) {
         if (_shown[i].gpa == gpa) {
             for (uint32_t j = i + 1u; j < _shown_count; ++j) _shown[j - 1u] = _shown[j];
             --_shown_count;
+            _shown_seq += 2u;
             ++_map_gen;
             return;
         }
@@ -51,6 +52,7 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
     hide(gpa);
     if (_shown_count >= kMaxShown) return false;
     _shown[_shown_count++] = {gpa, bytes, m.host + offset};
+    _shown_seq += 2u;
     ++_map_gen;
     return true;
 }

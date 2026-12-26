@@ -19,6 +19,11 @@ public:
     bool installed() const { return _installed; }
     bool multiplex(abi::x86::VmRegs& g); // INT 2Fh; false: not for it
     void call(abi::x86::VmRegs& g);
+    bool take_dirty(uint64_t& gpa, uint64_t& bytes) {
+        if (!_dirty_bytes) return false;
+        gpa = _dirty_gpa, bytes = _dirty_bytes, _dirty_bytes = 0;
+        return true;
+    }
 
 private:
     enum Error : uint8_t {
@@ -43,7 +48,7 @@ private:
     uint8_t allocate(uint64_t kib, uint64_t& dx);
     uint8_t resize(Handle& h, uint64_t kib);
     uint8_t move(const Move& m);
-    uint8_t* place(uint16_t handle, uint32_t offset, uint32_t bytes, uint8_t bad_handle, uint8_t& error);
+    uint8_t* place(uint16_t handle, uint32_t offset, uint32_t bytes, uint8_t bad_handle, uint8_t& error, uint64_t* gpa_out = nullptr);
     uint32_t free_handles() const;
     Handle* handle(uint64_t dx) {
         const uint16_t n = static_cast<uint16_t>(dx);
@@ -53,6 +58,7 @@ private:
     Vm& _vm;
     HighMemory& _memory;
     std::vector<Handle> _handles; // 0 is none
+    uint64_t _dirty_gpa = 0, _dirty_bytes = 0;
     bool _installed = false, _hma_used = false;
 };
 

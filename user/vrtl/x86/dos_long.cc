@@ -32,18 +32,24 @@ static_assert(sizeof(FindData) == 318);
 uint64_t windows_time(int64_t unix_time) { return static_cast<uint64_t>(unix_time + 11644473600ll) * 10'000'000u; }
 int64_t unix_time(uint64_t t) { return static_cast<int64_t>(t / 10'000'000u) - 11644473600ll; }
 
-// '*' is any number of characters and '?' one, whatever the case
+// '*' is any number of characters and '?' one, whatever the case (O(N*M) iterative matcher)
 bool glob(const char* pattern, const char* name) {
-    for (; *pattern; ++pattern, ++name) {
+    const char *star = nullptr, *match = nullptr;
+    while (*name) {
         if (*pattern == '*') {
-            for (const char* rest = name;; ++rest) {
-                if (glob(pattern + 1, rest)) return true;
-                if (!*rest) return false;
-            }
+            star = pattern++;
+            match = name;
+        } else if (*pattern == '?' || upper(*pattern) == upper(*name)) {
+            ++pattern, ++name;
+        } else if (star) {
+            pattern = star + 1;
+            name = ++match;
+        } else {
+            return false;
         }
-        if (!*name || (*pattern != '?' && upper(*pattern) != upper(*name))) return false;
     }
-    return !*name;
+    while (*pattern == '*') ++pattern;
+    return !*pattern;
 }
 
 } // namespace
@@ -128,8 +134,12 @@ uint16_t Dos::long_find(bool first) {
         _long = false;
         _listed = ~size_t{0};
         if (!ok) return kNoPath;
+        constexpr size_t kMaxLongSearches = 256;
         for (slot = 0; slot < _long_searches.size() && _long_searches[slot].used;) ++slot;
-        if (slot == _long_searches.size()) _long_searches.emplace_back();
+        if (slot == _long_searches.size()) {
+            if (_long_searches.size() >= kMaxLongSearches) return kNoHandles;
+            _long_searches.emplace_back();
+        }
         LongSearch& s = _long_searches[slot++];
         s.used = true, s.next = 0, s.entries = std::move(_listing), s.allowed = static_cast<uint8_t>(_g->rcx), s.required = static_cast<uint8_t>(_g->rcx >> 8);
         s.pattern = cut == std::string::npos ? name : name.substr(cut + 1);

@@ -73,15 +73,23 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* fl
     }
 }
 
-uint8_t* Interpreter::user_ptr(uint64_t va) const {
+uint8_t* Interpreter::user_ptr(uint64_t va, uint32_t bytes) const {
     uint8_t* const base = _machine.firmware()->user_host_base();
-    return _mode == 8 ? base + static_cast<uintptr_t>(va) : base + static_cast<uint32_t>(va);
+    const uint64_t limit = _machine.firmware()->user_arena_size();
+    const uint64_t eff = _mode == 8 ? va : static_cast<uint32_t>(va);
+    if (!base || eff > limit || bytes > limit - eff) return nullptr;
+    return base + static_cast<uintptr_t>(eff);
 }
 
 const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
         va &= ~(kPageBytes - 1u);
-        _user_page = Page{va, va, user_ptr(va), _global_gen, true, true, nullptr};
+        uint8_t* const p = user_ptr(va, kPageBytes);
+        if (!p) {
+            _ok = false;
+            return nullptr;
+        }
+        _user_page = Page{va, va, p, _global_gen, true, true, nullptr};
         return &_user_page;
     }
     const uint64_t exact_va = va;
@@ -95,6 +103,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
                 const uint32_t tag = static_cast<uint32_t>(va);
                 JitState::Line& l = _state.tlb[ring][idx];
                 if (write ? l.store != tag : l.load != tag) {
+                    if (l.load == JitState::kNoPage) _state.note_dirty(ring, idx);
                     l.load = tag;
                     l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
                     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
@@ -103,6 +112,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
                 const uint32_t idx64 = JitState::line64_index(va);
                 JitState::Line64& l = _state.tlb64[ring][idx64];
                 if (write ? l.store != va : l.load != va) {
+                    if (l.load == JitState::kNoPage64) _state.note_dirty(ring, idx64);
                     if (!p.global) _state.note_non_global(ring, idx64);
                     l.load = va;
                     l.store = p.write && !_jit.code_page(p.gpa) ? va : JitState::kNoPage64;
@@ -126,12 +136,14 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
         if (_mode != 8) {
             const uint32_t tag = static_cast<uint32_t>(va);
             JitState::Line& l = _state.tlb[ring][idx];
+            if (l.load == JitState::kNoPage) _state.note_dirty(ring, idx);
             l.load = tag;
             l.store = is_write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
             l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
         } else if constexpr (sizeof(uintptr_t) == 8) {
             const uint32_t idx64 = JitState::line64_index(va);
             JitState::Line64& l = _state.tlb64[ring][idx64];
+            if (l.load == JitState::kNoPage64) _state.note_dirty(ring, idx64);
             if (!is_global) _state.note_non_global(ring, idx64);
             l.load = va;
             l.store = is_write && !_jit.code_page(gpa) ? va : JitState::kNoPage64;
@@ -171,8 +183,13 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
 uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
     if (!_ok) return 0;
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
+        const uint8_t* const p = user_ptr(va, bytes);
+        if (!p) {
+            _ok = false;
+            return 0;
+        }
         uint64_t v = 0;
-        memcpy(&v, user_ptr(va), bytes);
+        memcpy(&v, p, bytes);
         return v;
     }
     if ((va & (kPageBytes - 1u)) + bytes <= kPageBytes) {
@@ -217,7 +234,12 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
 void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
     if (!_ok) return;
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
-        memcpy(user_ptr(va), &v, bytes);
+        uint8_t* const p = user_ptr(va, bytes);
+        if (!p) {
+            _ok = false;
+            return;
+        }
+        memcpy(p, &v, bytes);
         return;
     }
     const bool single = (va & (kPageBytes - 1u)) + bytes <= kPageBytes;
@@ -296,6 +318,7 @@ void Interpreter::fill(uint64_t va) {
         if constexpr (sizeof(uintptr_t) == 8) {
             const uint32_t idx64 = JitState::line64_index(tag64);
             JitState::Line64& l = _state.lines64[idx64];
+            if (l.load == JitState::kNoPage64) _state.note_dirty(_cpl, idx64);
             if (!p.global) _state.note_non_global(_cpl, idx64);
             l.load = tag64;
             l.store = p.write && !_jit.code_page(p.gpa) ? tag64 : JitState::kNoPage64;
@@ -306,6 +329,7 @@ void Interpreter::fill(uint64_t va) {
     }
     const uint32_t tag = static_cast<uint32_t>(tag64);
     JitState::Line& l = _state.lines[idx];
+    if (l.load == JitState::kNoPage) _state.note_dirty(_cpl, idx);
     l.load = tag;
     l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
@@ -313,8 +337,12 @@ void Interpreter::fill(uint64_t va) {
 
 size_t Interpreter::code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]) {
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
-        p = user_ptr(va);
-        return kMaxInsn;
+        const uint64_t limit = _machine.firmware()->user_arena_size();
+        const uint64_t eff = _mode == 8 ? va : static_cast<uint32_t>(va);
+        if (eff >= limit) return 0;
+        const size_t avail = static_cast<size_t>(limit - eff < kMaxInsn ? limit - eff : kMaxInsn);
+        p = user_ptr(eff, static_cast<uint32_t>(avail));
+        return p ? avail : 0;
     }
     const uint64_t at = va % kPageBytes;
     const Page* first = page(va, false);
@@ -346,8 +374,12 @@ Interpreter::Cached* Interpreter::fetch() {
     size_t n = 0;
     const uint64_t at = va & (kPageBytes - 1u);
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
-        code = user_ptr(va);
-        n = kMaxInsn;
+        const uint64_t limit = _machine.firmware()->user_arena_size();
+        const uint64_t eff = _mode == 8 ? va : static_cast<uint32_t>(va);
+        if (eff >= limit) return nullptr;
+        n = static_cast<size_t>(limit - eff < kMaxInsn ? limit - eff : kMaxInsn);
+        code = user_ptr(eff, static_cast<uint32_t>(n));
+        if (!code) return nullptr;
     } else if (!_supervisor && at <= kPageBytes - kMaxInsn) {
         if (_mode != 8) {
             const uint32_t va32 = static_cast<uint32_t>(va);

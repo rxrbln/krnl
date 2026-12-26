@@ -16,10 +16,10 @@ namespace vrtl {
 class VirtioFs : public VirtioWorkers {
 public:
     // Prints why it cannot share the directory.
-    static VirtioFs* open(Vm& vm, const ShareSpec& spec);
+    static VirtioFs* open(Vm& vm, const ShareSpec& spec, uint32_t queues = 1);
 
 private:
-    static constexpr uint32_t kPage = 4096, kMaxPages = 128; // of a read or write
+    static constexpr uint32_t kPage = 4096, kMaxPages = 128, kMaxQueues = 4; // of a read or write
     static constexpr size_t kMaxFiles = 512, kFdCacheSize = 32;
 
     struct CachedFd {
@@ -28,7 +28,7 @@ private:
         int8_t prev = -1, next = -1;
     };
 
-    VirtioFs(Vm& vm, Share* share, const ShareSpec& spec);
+    VirtioFs(Vm& vm, Share* share, const ShareSpec& spec, uint32_t queues);
 
     const uint8_t* config(size_t& size) const override {
         size = sizeof(_config);

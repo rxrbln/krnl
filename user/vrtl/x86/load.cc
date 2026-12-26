@@ -71,11 +71,15 @@ static bool load_linux(Vm& vm, const Image& kernel, const Image& initrd, const c
         fprintf(stderr, "vrtl: the kernel needs memory up to %llu MiB\n", static_cast<unsigned long long>((at + need + 0xFFFFF) >> 20));
         return false;
     }
-    memcpy(vm.at(at, size), kernel.data + setup, size);
+    uint8_t* const dst = vm.at(at, size);
+    if (!dst) return fail("the kernel does not fit into the guest's memory");
+    memcpy(dst, kernel.data + setup, size);
 
     uint8_t* bp = vm.at(kBootInfo, kBootParamsSize);
+    if (!bp) return fail("the guest has too little memory for boot parameters");
     memset(bp, 0, kBootParamsSize);
     const size_t header = kHdrJump + 2u + load<uint8_t>(kernel, kHdrJump + 1u); // the jump behind it tells its end
+    if (header < kHdrStart || header > kernel.size || header > kBootParamsSize) return fail("the kernel setup header is invalid");
     memcpy(bp + kHdrStart, kernel.data + kHdrStart, header - kHdrStart);
     auto put32 = [bp](uint32_t to, uint64_t v) {
         const uint32_t w = static_cast<uint32_t>(v);
@@ -90,21 +94,26 @@ static bool load_linux(Vm& vm, const Image& kernel, const Image& initrd, const c
         const uint64_t max = version >= 0x0203 ? load<uint32_t>(kernel, kHdrRamdiskMax) + 1ull : 0x38000000ull;
         if (top > max) top = max;
         const uint64_t start = initrd.size < top ? (top - initrd.size) & ~0xFFFull : 0;
-        if (start < at + need) return fail("the guest has too little memory for the initrd");
-        memcpy(vm.at(start, initrd.size), initrd.data, initrd.size);
+        uint8_t* const rd = start >= at + need ? vm.at(start, initrd.size) : nullptr;
+        if (!rd) return fail("the guest has too little memory for the initrd");
+        memcpy(rd, initrd.data, initrd.size);
         put32(kHdrRamdisk, start);
         put32(kHdrRamdiskSize, initrd.size);
     }
     const E820Entry e820[] = {{0, kLowEnd, kE820Ram}, {kBiosStart, kHigh - kBiosStart, kE820Reserved}, {kHigh, vm.ram_size() - kHigh, kE820Ram}};
     memcpy(bp + kBpE820, e820, sizeof(e820));
     bp[kBpE820Count] = sizeof(e820) / sizeof(e820[0]);
-    strcpy(reinterpret_cast<char*>(vm.at(kCmdline, kCmdlineMax)), cmdline);
+    uint8_t* const cmd_dst = vm.at(kCmdline, kCmdlineMax);
+    if (!cmd_dst) return fail("the guest has too little memory for the command line");
+    strcpy(reinterpret_cast<char*>(cmd_dst), cmdline);
     return enter_flat32(vm, static_cast<uint32_t>(at), 0, 0, kBootInfo);
 }
 
 static bool load_multiboot(Vm& vm, const Image& kernel, const char* cmdline) {
     const abi::elf::Elf32Ehdr eh = load<abi::elf::Elf32Ehdr>(kernel, 0);
     if (load<uint32_t>(kernel, 0) != abi::elf::kMagic || eh.e_ident[abi::elf::kClassAt] != abi::elf::kClass32) return fail("a Multiboot kernel has to be a 32-bit ELF file");
+    if (eh.e_phnum > 1024u || eh.e_phentsize < sizeof(abi::elf::Elf32Phdr) || eh.e_phoff > kernel.size ||
+        static_cast<uint64_t>(eh.e_phnum) * eh.e_phentsize > kernel.size - eh.e_phoff) return fail("the Multiboot ELF header is invalid");
     for (uint32_t i = 0; i < eh.e_phnum; ++i) {
         const abi::elf::Elf32Phdr ph = load<abi::elf::Elf32Phdr>(kernel, eh.e_phoff + static_cast<size_t>(i) * eh.e_phentsize);
         if (ph.p_type != abi::elf::kPtLoad || ph.p_memsz == 0) continue;
@@ -124,7 +133,9 @@ static bool load_multiboot(Vm& vm, const Image& kernel, const char* cmdline) {
     info.mmap_addr = kBootInfo + sizeof(info);
     vm.put(kBootInfo, info);
     vm.put(info.mmap_addr, mmap);
-    strcpy(reinterpret_cast<char*>(vm.at(kCmdline, kCmdlineMax)), cmdline);
+    uint8_t* const cmd_dst = vm.at(kCmdline, kCmdlineMax);
+    if (!cmd_dst) return fail("the guest has too little memory for the command line");
+    strcpy(reinterpret_cast<char*>(cmd_dst), cmdline);
     return enter_flat32(vm, eh.e_entry, kMultibootEax, kBootInfo, 0);
 }
 

@@ -23,7 +23,9 @@ public:
     ~Nat() override;
 
     void allow_loopback(bool v = true) { _allow_loopback = v; }
+    void set_now(uint64_t now) { _now = now; }
     void input(const uint8_t* frame, size_t n) override;
+    void input_at(const uint8_t* frame, size_t n);
     void flush() override;
     void reset() override;
     void add_fds(usr::Vec<pollfd>& fds) override;

@@ -45,11 +45,17 @@ void VirtioSound::work() {
         uint64_t wait_ns = kNever;
         {
             Guard guard(_mutex);
-            for (Chain chain; take(kVirtioSoundControl, chain);) {
+            uint32_t ctrl_limit = 0;
+            {
+                Guard qg(queue(kVirtioSoundControl).mutex);
+                ctrl_limit = queue(kVirtioSoundControl).size;
+            }
+            Chain ctrl_chain;
+            for (uint32_t popped = 0; popped < ctrl_limit && take(kVirtioSoundControl, ctrl_chain); ++popped) {
                 size_t written = sizeof(uint32_t);
-                const uint32_t code = request(chain, chain, written);
-                (void)chain.put(0, code);
-                give(kVirtioSoundControl, chain, written);
+                const uint32_t code = request(ctrl_chain, ctrl_chain, written);
+                (void)ctrl_chain.put(0, code);
+                give(kVirtioSoundControl, ctrl_chain, written);
             }
             uint32_t tx_limit = 0;
             {

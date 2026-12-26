@@ -23,9 +23,9 @@ struct [[gnu::packed]] ExeHeader {
 };
 constexpr uint16_t kExeMagic = 0x5A4D, kExeMagic2 = 0x4D5A;
 
-bool read_fd(int fd, Image& image) {
+bool read_fd(int fd, Image& image, size_t max_bytes) {
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > max_bytes) return false;
     const size_t total = static_cast<size_t>(st.st_size);
     image.data = static_cast<uint8_t*>(malloc(total));
     if (!image.data) return false;
@@ -86,7 +86,8 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
         uint16_t error = kOk;
         const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error);
         if (fd < 0) return error;
-        const bool ok = read_fd(fd, image);
+        const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
+        const bool ok = read_fd(fd, image, max_img);
         close(fd);
         if (!ok) return kNoFile;
     } else {
@@ -194,7 +195,8 @@ uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor
     const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error);
     if (fd < 0) return error;
     Image image;
-    const bool ok = read_fd(fd, image);
+    const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
+    const bool ok = read_fd(fd, image, max_img);
     close(fd);
     if (!ok) return kNoFile;
     ExeHeader exe{};

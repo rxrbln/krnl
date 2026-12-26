@@ -90,12 +90,14 @@ struct CodeArena {
     struct Chunk {
         uint8_t* base = nullptr;
         size_t size = 0, used = 0;
+        bool executable = false;
     };
     std::vector<Chunk> chunks{};
     bool unavailable = false;
 
     ~CodeArena();
-    uint8_t* alloc(size_t bytes, size_t align = 16);
+    uint8_t* alloc(size_t bytes, size_t align, Chunk*& out_chunk);
+    bool seal(Chunk& chunk);
     void reset();
 };
 
@@ -180,6 +182,17 @@ public:
     void switch_cr3();
     uint32_t translate_gen() const { return _translate_gen; }
     void invalidate_page(uint64_t gpa);
+    void invalidate_range(uint64_t gpa, uint64_t bytes) {
+        if (_regions.empty() || !bytes) return;
+        for (uint64_t done = 0; done < bytes;) {
+            const uint64_t cur = gpa + done;
+            const uint32_t off = static_cast<uint32_t>(cur & (kPage - 1u));
+            const uint64_t rem = bytes - done;
+            const uint32_t chunk = rem < kPage - off ? static_cast<uint32_t>(rem) : kPage - off;
+            if (has_code_bytes(cur, chunk)) invalidate_page(cur);
+            done += chunk;
+        }
+    }
     void clear();
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
     bool has_code_va(uint64_t va) const {
@@ -265,6 +278,9 @@ private:
     };
     JitState::Dispatch _dispatch[JitState::kDispatchSize]{};
     std::vector<DispatchCtx> _dispatch_ctxs{};
+    DispatchCtx _last_dispatch_ctx{};
+    uintptr_t _last_dispatch_tag = 0;
+    bool _has_last_dispatch = false;
     uint32_t _next_dispatch_id = 1;
     bool _dispatch_64 = false;
     static constexpr size_t kMaxDispatched = JitState::kDispatchSize / 8u;

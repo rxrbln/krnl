@@ -49,7 +49,7 @@ private:
         Waker waker;
         Mutex mutex; // for net and what follows; comes before rx queue mutex and tx_mutex
         Mutex tx_mutex; // for cross-lane pending_tx and pending_accepts
-        std::deque<std::vector<uint8_t>> pending_tx;
+        TxBatch pending_tx;
         std::vector<PendingAccept> pending_accepts;
         uint32_t resets = 0, sent_queues = 0;
         Chain first, more;

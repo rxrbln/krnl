@@ -53,14 +53,17 @@ bool Bios::add_disk(const char* spec) {
 uint8_t Bios::disk_transfer(const Disk& d, uint64_t sector, uint32_t count, uint32_t at, int how, uint32_t& done) {
     done = 0;
     if (how == 1 && d.read_only) return kProtected;
+    const uint32_t start = at;
+    uint8_t status = kOk;
     for (; done < count; ++done, ++sector, at += kSector) {
         uint8_t* const p = _vm.at(at, kSector);
-        if (sector >= d.sectors || !p) return kNotFound;
+        if (sector >= d.sectors || !p) { status = kNotFound; break; }
         const off_t where = static_cast<off_t>(sector * kSector);
-        if (how == 0 && pread(d.fd, p, kSector, where) != static_cast<ssize_t>(kSector)) return kNotFound;
-        if (how == 1 && pwrite(d.fd, p, kSector, where) != static_cast<ssize_t>(kSector)) return kNotFound;
+        if (how == 0 && pread(d.fd, p, kSector, where) != static_cast<ssize_t>(kSector)) { status = kNotFound; break; }
+        if (how == 1 && pwrite(d.fd, p, kSector, where) != static_cast<ssize_t>(kSector)) { status = kNotFound; break; }
     }
-    return kOk;
+    if (how == 0 && done && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(start, uint64_t{done} * kSector);
+    return status;
 }
 
 void Bios::disk() {

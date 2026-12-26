@@ -287,8 +287,12 @@ uint8_t Ems::move(abi::x86::VmRegs& g) {
         return each(r, q.bytes, [&p](uint8_t* to, uint32_t n) { memcpy(to, p, n), p += n; });
     };
     std::vector<uint8_t> first, second;
+    first.reserve(q.bytes);
     uint8_t status = load(q.from, first);
-    if (status == kOk) status = load(q.to, second);
+    if (status == kOk && sub == 1) {
+        second.reserve(q.bytes);
+        status = load(q.to, second);
+    }
     if (status == kOk) status = store(q.to, first);
     return status == kOk && sub == 1 ? store(q.from, second) : status;
 }

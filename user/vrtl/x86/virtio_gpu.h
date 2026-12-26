@@ -24,6 +24,7 @@ public:
 
 private:
     static constexpr uint32_t kWidth = 1024, kHeight = 768, kMaxSide = 8192;
+    static constexpr size_t kMaxResources = 256, kMaxPixelBytes = 128u << 20;
     static constexpr uint64_t kFrameNs = 1'000'000'000 / 60;
 
     struct Resource {
@@ -65,6 +66,7 @@ private:
     Machine* _machine = nullptr;
     VirtioInput* _input = nullptr;
     std::unordered_map<uint32_t, Resource> _resources;
+    size_t _pixel_bytes = 0;
     uint32_t _scanout = 0; // the resource it shows, 0: none
     hw::VgpuRect _view{};
     Cursor _cursor;

@@ -6,13 +6,18 @@
 
 #include "host_vm.h"
 #include "hw/x86_regs.h"
+#include "vrtl/linux_abi.h"
 #include "vrtl/x86/dos.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <random>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace vrtl;
@@ -1195,6 +1200,329 @@ static bool test_sb16_dma_live_and_single_cycle() {
     return run_once(false) && run_once(true);
 }
 
+// Security regression (S3): Mode X direct write bank overflow (_bank = 0xFFFFu must disable _direct, not wrap to 0).
+bool test_vga_bank_overflow() {
+    Vga vga;
+    if (!vga.set_mode(0x13)) return false;
+    uint8_t seq4 = 0x06u; // unchain Chain-4 -> Mode X planar
+    vga.io(hw::kVgaSeqIndex, false, seq4, 0);
+    uint8_t idx = hw::kVgaSeqMemory;
+    vga.io(hw::kVgaSeqIndex, false, idx, 0);
+    vga.io(hw::kVgaSeqData, false, seq4, 0);
+    idx = hw::kVgaSeqMap;
+    uint8_t plane0 = 0x01u;
+    vga.io(hw::kVgaSeqIndex, false, idx, 0);
+    vga.io(hw::kVgaSeqData, false, plane0, 0);
+    if (vga.view() != Vga::View::kPlanes) return false;
+    if (!vga.direct()->base || vga.direct()->limit[0] != Vga::kPlane) return false;
+    vga.set_bank(0xFFFFu);
+    if (vga.direct()->base != nullptr || vga.direct()->limit[0] != 0) return false;
+    vga.set_bank(0);
+    return vga.direct()->base != nullptr && vga.direct()->limit[0] == Vga::kPlane;
+}
+
+// Security regression (S4 + S10): DOS FCB rename cannot escape via '../', LFN glob is linear-time, LFN handles capped.
+bool test_dos_fcb_and_lfn_hardening() {
+    char saved_cwd[512]{};
+    if (!getcwd(saved_cwd, sizeof(saved_cwd))) return false;
+    char root_tpl[] = "/tmp/vrtl_dos_sec_XXXXXX";
+    char* const root = mkdtemp(root_tpl);
+    if (!root) return false;
+    const std::string jail = std::string(root) + "/jail";
+    const std::string escaped = std::string(root) + "/esc";
+    const std::string victim = jail + "/a.txt";
+    const std::string long_file = jail + "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string com_path = jail + "/test.com";
+    bool ok = false;
+    if (mkdir(jail.c_str(), 0700) == 0) {
+        auto write_file = [](const std::string& p, const void* data, size_t len) -> bool {
+            const int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) return false;
+            const ssize_t w = write(fd, data, len);
+            close(fd);
+            return w == static_cast<ssize_t>(len);
+        };
+        // COM program loaded at 0x100:
+        // 1) INT 21h AH=17h with FCB at 0x200: old="A       TXT", new="../ESC     " -> expect AL=0xFF stored at [0x300]
+        // 2) INT 21h AH=714Eh with pathological glob "*a*a*...*b" at 0x240 -> must complete fast, CF=1
+        // 3) Loop 260x INT 21h AH=714Eh with "*" at 0x280 without closing -> expect failure (AX=4 kNoHandles) once >256, count at [0x302]
+        // 4) INT 20h exit
+        std::vector<uint8_t> com(0x300, 0);
+        size_t ip = 0;
+        auto emit = [&](std::initializer_list<uint8_t> bs) {
+            for (uint8_t b : bs) com[ip++] = b;
+        };
+        // 1) FCB rename
+        emit({0xBA, 0x00, 0x02, 0xB4, 0x17, 0xCD, 0x21, 0xA2, 0x00, 0x03}); // mov dx,0x200; mov ah,0x17; int 21h; mov [0x300],al
+        // 2) Pathological LFN FindFirst: AX=714Eh, CX=0x00FF, DX=0x240, DI=0x320, SI=0
+        emit({0xB8, 0x4E, 0x71, 0xB9, 0xFF, 0x00, 0xBA, 0x40, 0x02, 0xBF, 0x20, 0x03, 0x31, 0xF6, 0xCD, 0x21});
+        // 3) Open 260 LFN FindFirst handles on "*" without closing, count successes in BP
+        emit({0x31, 0xED, 0xBB, 0x04, 0x01}); // xor bp,bp; mov bx,260
+        const size_t loop_at = ip;
+        emit({0xB8, 0x4E, 0x71, 0xB9, 0xFF, 0x00, 0xBA, 0x80, 0x02, 0xBF, 0x20, 0x03, 0x31, 0xF6, 0xCD, 0x21});
+        emit({0x72, 0x01, 0x45}); // jc +1; inc bp
+        emit({0x4B, 0x75, static_cast<uint8_t>(static_cast<int8_t>(loop_at - (ip + 3)))}); // dec bx; jnz loop_at
+        emit({0x89, 0x2E, 0x02, 0x03, 0xCD, 0x20}); // mov [0x302],bp; int 20h
+        // FCB at offset 0x100 in com (= 0x200 in PSP):
+        com[0x100] = 0;
+        memcpy(&com[0x101], "A       TXT", 11);
+        memcpy(&com[0x111], "../ESC     ", 11);
+        const char* pat = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        memcpy(&com[0x140], pat, strlen(pat) + 1u);
+        com[0x180] = '*', com[0x181] = '\0';
+
+        if (write_file(victim, "ok", 2) && write_file(long_file, "x", 1) && write_file(com_path, com.data(), com.size()) && chdir(jail.c_str()) == 0) {
+            Vm vm;
+            Console console;
+            PciBus pci;
+            if (vm.create_software(2u << 20, true)) {
+                Dos dos(vm, console);
+                Machine machine(vm, console, pci, &dos);
+                machine.translate(false);
+                if (dos.start(machine, "test.com", 0, nullptr)) {
+                    const uint64_t t0 = now_ns();
+                    const Machine::Stop stop = machine.run();
+                    const uint64_t elapsed_ms = (now_ns() - t0) / 1'000'000u;
+                    abi::x86::VmRegs r{};
+                    vm.get_regs(r);
+                    const uint32_t psp_base = static_cast<uint32_t>(r.ds.base);
+                    const uint8_t fcb_al = vm.get<uint8_t>(psp_base + 0x300u);
+                    const uint16_t lfn_ok = vm.get<uint16_t>(psp_base + 0x302u);
+                    struct stat st{};
+                    const bool no_escape = lstat(escaped.c_str(), &st) != 0 && lstat(victim.c_str(), &st) == 0;
+                    ok = (stop == Machine::Stop::kPowerOff) && (fcb_al == 0xFFu) && no_escape && (elapsed_ms < 200u) && (lfn_ok == 256u);
+                }
+            }
+            (void)chdir(saved_cwd);
+        }
+    }
+    (void)unlink(com_path.c_str());
+    (void)unlink(long_file.c_str());
+    (void)unlink(victim.c_str());
+    (void)unlink(escaped.c_str());
+    (void)rmdir(jail.c_str());
+    (void)rmdir(root);
+    return ok;
+}
+
+// Security + perf regression (S1, S5, S8, S15, P6): LinuxAbi bounded arena, -EFAULT on OOB, mmap overflow/recycling, sysroot & FD isolation, PPC64 poll.
+bool test_linux_abi_hardening() {
+    char root_tpl[] = "/tmp/vrtl_sysroot_XXXXXX";
+    char* const root = mkdtemp(root_tpl);
+    if (!root) return false;
+    const std::string inside = std::string(root) + "/inside.txt";
+    const std::string elf_path = std::string(root) + "/tiny.elf";
+    bool ok = false;
+    auto write_all_file = [](const std::string& p, const void* data, size_t len) -> bool {
+        const int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0700);
+        if (fd < 0) return false;
+        const ssize_t w = write(fd, data, len);
+        close(fd);
+        return w == static_cast<ssize_t>(len);
+    };
+    // Build a minimal valid ELF (x86-64 on 64-bit host, i386 on 32-bit host) with 1 PT_LOAD page.
+    std::vector<uint8_t> elf(4096, 0);
+    const LinuxArch arch = sizeof(uintptr_t) == 8 ? LinuxArch::kX86_64 : LinuxArch::kI386;
+    if constexpr (sizeof(uintptr_t) == 8) {
+        struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+        struct { uint32_t type, flags; uint64_t off, va, pa, filesz, memsz, align; } ph{};
+        eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 2, eh.id[5] = 1, eh.id[6] = 1;
+        eh.type = 3, eh.mach = 62, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 64, eh.ehsz = 64, eh.phent = 56, eh.phnum = 1;
+        ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
+        memcpy(elf.data(), &eh, sizeof(eh));
+        memcpy(elf.data() + 64, &ph, sizeof(ph));
+    } else {
+        struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver, entry, phoff, shoff, flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+        struct { uint32_t type, off, va, pa, filesz, memsz, flags, align; } ph{};
+        eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 1, eh.id[5] = 1, eh.id[6] = 1;
+        eh.type = 3, eh.mach = 3, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 52, eh.ehsz = 52, eh.phent = 32, eh.phnum = 1;
+        ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
+        memcpy(elf.data(), &eh, sizeof(eh));
+        memcpy(elf.data() + 52, &ph, sizeof(ph));
+    }
+    if (write_all_file(inside, "hello", 5) && write_all_file(elf_path, elf.data(), elf.size())) {
+        LinuxAbi abi(root);
+        char arg0[] = "tiny.elf";
+        char* argv_arr[] = {arg0, nullptr};
+        uint64_t entry = 0, sp = 0;
+        if (abi.load(arch, elf_path.c_str(), 1, argv_arr, nullptr, nullptr, 0, 0, entry, sp) &&
+            abi.host_base() != nullptr && abi.arena_size() >= (64ull << 20)) {
+            uint64_t fs = 0, gs = 0;
+            auto call = [&](uint64_t nr_gen, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0, uint64_t a5 = 0) {
+                return abi.syscall_generic(nr_gen, a0, a1, a2, a3, a4, a5);
+            };
+            // OOB guest pointers must return -EFAULT
+            const int64_t oob_read = call(63, 0, abi.arena_size() + 4096u, 16);
+            const int64_t oob_uname = call(160, abi.arena_size() - 8u);
+            const int64_t oob_rand = call(278, 0, 16);
+            // mmap integer overflow must return -ENOMEM
+            const int64_t ovf_mmap = call(222, 0, ~uint64_t{0} - 100u, 3, 0x22, static_cast<uint64_t>(-1ll), 0);
+            // Non-exec munmap must NOT dirty code; exec munmap MUST dirty code; VA must be recycled
+            const int64_t m1 = call(222, 0, 8192, 3, 0x22, static_cast<uint64_t>(-1ll), 0);
+            (void)abi.take_code_dirty();
+            const int64_t u1 = call(215, static_cast<uint64_t>(m1), 8192);
+            const bool clean_after_data_unmap = !abi.take_code_dirty();
+            const int64_t m2 = call(222, 0, 8192, 7, 0x22, static_cast<uint64_t>(-1ll), 0); // recycled + PROT_EXEC
+            (void)abi.take_code_dirty();
+            const int64_t u2 = call(215, static_cast<uint64_t>(m2), 8192);
+            const bool dirty_after_exec_unmap = abi.take_code_dirty();
+            // Sysroot confinement & FD isolation
+            const int64_t buf_va = call(222, 0, 4096, 3, 0x22, static_cast<uint64_t>(-1ll), 0);
+            uint8_t* const buf = abi.host_base() + static_cast<uintptr_t>(buf_va);
+            strcpy(reinterpret_cast<char*>(buf), "/../../../../etc/passwd");
+            const int64_t esc_fd = call(56, static_cast<uint64_t>(-100ll), static_cast<uint64_t>(buf_va), 0, 0);
+            strcpy(reinterpret_cast<char*>(buf), "/inside.txt");
+            const int64_t ok_fd = call(56, static_cast<uint64_t>(-100ll), static_cast<uint64_t>(buf_va), 0, 0);
+            const int64_t rd_bad_fd = call(63, 777, static_cast<uint64_t>(buf_va + 256u), 5);
+            const int64_t rd_ok = ok_fd >= 3 ? call(63, static_cast<uint64_t>(ok_fd), static_cast<uint64_t>(buf_va + 256u), 5) : -1;
+            const bool got_hello = rd_ok == 5 && memcmp(buf + 256u, "hello", 5) == 0;
+            if (ok_fd >= 3) (void)call(57, static_cast<uint64_t>(ok_fd));
+            // getrandom + PPC64 poll (nr=167) must not be -ENOSYS
+            memset(buf + 512u, 0, 32);
+            const int64_t gr = call(278, static_cast<uint64_t>(buf_va + 512u), 32);
+            uint8_t any_nz = 0;
+            for (int i = 0; i < 32; ++i) any_nz |= buf[512 + i];
+            const int64_t ppc_poll = abi.syscall_ppc64(167, 0, 0, 0, 0, 0, 0);
+            const int64_t x64_bad = abi.syscall_x86_64(0, 999, static_cast<uint64_t>(buf_va), 4, 0, 0, 0, fs, gs);
+            ok = (oob_read == -EFAULT) && (oob_uname == -EFAULT) && (oob_rand == -EFAULT) && (ovf_mmap == -ENOMEM) &&
+                 (m1 > 0 && u1 == 0 && clean_after_data_unmap) && (m2 == m1 && u2 == 0 && dirty_after_exec_unmap) &&
+                 (esc_fd < 0) && (ok_fd >= 3) && (rd_bad_fd == -EBADF) && got_hello && (gr == 32 && any_nz != 0) &&
+                 (ppc_poll == 0) && (x64_bad == -EBADF);
+        }
+    }
+    (void)unlink(inside.c_str());
+    (void)unlink(elf_path.c_str());
+    (void)rmdir(root);
+    return ok;
+}
+
+// Perf + correctness regression (P7): x87 FILD m64 + FIST/FISTP m16/m32/m64 in JIT across nearest-even, trunc, and floor rounding modes.
+bool test_x87_fist_and_fild64_jit() {
+    auto run_case = [](uint16_t cw, uint32_t hot, int16_t& o16, int32_t& o32, int64_t& o64, int32_t& tie_even, int32_t& tie_odd, Jit::Counts& counts) -> bool {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(hot != 0);
+        uint8_t* const ram = vm.ram_at(0, 2u << 20);
+        // Data at 0x2000: [0]=double(2.5), [8]=double(3.5), [16]=double(-1.3), [24]=int64(0x0000123456789ABC), [32]=cw
+        const double d0 = 2.5, d1 = 3.5, d2 = -1.3;
+        const int64_t i64_in = 1234567890123LL;
+        memcpy(ram + 0x2000, &d0, 8);
+        memcpy(ram + 0x2008, &d1, 8);
+        memcpy(ram + 0x2010, &d2, 8);
+        memcpy(ram + 0x2018, &i64_in, 8);
+        memcpy(ram + 0x2020, &cw, 2);
+        // 32-bit flat loop (500 iterations so JIT compiles & runs it):
+        //   fldcw [0x2020]
+        //   mov ecx, 500
+        // loop:
+        //   fld qword [0x2000]       ; 2.5
+        //   fistp dword [0x2040]     ; tie_even
+        //   fld qword [0x2008]       ; 3.5
+        //   fist dword [0x2044]      ; tie_odd (no pop)
+        //   fistp word [0x2048]      ; o16
+        //   fld qword [0x2010]       ; -1.3
+        //   fistp dword [0x204C]     ; o32
+        //   fild qword [0x2018]      ; 1234567890123
+        //   fistp qword [0x2050]     ; o64
+        //   dec ecx; jnz loop; hlt
+        static constexpr uint8_t kCodeBytes[] = {
+            0xD9, 0x2D, 0x20, 0x20, 0x00, 0x00,             // fldcw [0x2020]
+            0xB9, 0xF4, 0x01, 0x00, 0x00,                   // mov ecx, 500
+            // loop (offset 11):
+            0xDD, 0x05, 0x00, 0x20, 0x00, 0x00,             // fld qword [0x2000]
+            0xDB, 0x1D, 0x40, 0x20, 0x00, 0x00,             // fistp dword [0x2040]
+            0xDD, 0x05, 0x08, 0x20, 0x00, 0x00,             // fld qword [0x2008]
+            0xDB, 0x15, 0x44, 0x20, 0x00, 0x00,             // fist dword [0x2044]
+            0xDF, 0x1D, 0x48, 0x20, 0x00, 0x00,             // fistp word [0x2048]
+            0xDD, 0x05, 0x10, 0x20, 0x00, 0x00,             // fld qword [0x2010]
+            0xDB, 0x1D, 0x4C, 0x20, 0x00, 0x00,             // fistp dword [0x204C]
+            0xDF, 0x2D, 0x18, 0x20, 0x00, 0x00,             // fild qword [0x2018]
+            0xDF, 0x3D, 0x50, 0x20, 0x00, 0x00,             // fistp qword [0x2050]
+            0x49,                                           // dec ecx
+            0x75, 0xC7,                                     // jnz -57 -> offset 11
+            0xF4                                            // hlt
+        };
+        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        abi::x86::VmRegs g{};
+        g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+        g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = hw::kEflagsFixed;
+        vm.set_regs(g);
+        const Machine::Stop stop = machine.run();
+        counts = machine.cpu(0).interpreter().jit().counts();
+        memcpy(&tie_even, ram + 0x2040, 4);
+        memcpy(&tie_odd, ram + 0x2044, 4);
+        memcpy(&o16, ram + 0x2048, 2);
+        memcpy(&o32, ram + 0x204C, 4);
+        memcpy(&o64, ram + 0x2050, 8);
+        return stop == Machine::Stop::kHalted;
+    };
+    for (const uint16_t cw : {uint16_t{0x037F}, uint16_t{0x0F7F}, uint16_t{0x077F}}) {
+        int16_t i16 = 0, j16 = 0;
+        int32_t i32 = 0, j32 = 0, ie = 0, je = 0, io = 0, jo = 0;
+        int64_t i64 = 0, j64 = 0;
+        Jit::Counts ic{}, jc{};
+        if (!run_case(cw, 0, i16, i32, i64, ie, io, ic) || !run_case(cw, 4, j16, j32, j64, je, jo, jc)) return false;
+        if (i16 != j16 || i32 != j32 || i64 != j64 || ie != je || io != jo) return false;
+        if (cw == 0x037F && (je != 2 || jo != 4 || j16 != 4 || j32 != -1 || j64 != 1234567890123LL)) return false;
+        if (cw == 0x0F7F && (je != 2 || jo != 3 || j16 != 3 || j32 != -1 || j64 != 1234567890123LL)) return false;
+        if (cw == 0x077F && (je != 2 || jo != 3 || j16 != 3 || j32 != -2 || j64 != 1234567890123LL)) return false;
+        if (!jc.translated || !jc.entered) return false;
+    }
+    return true;
+}
+
+// Security regression (S14): 8-byte memory access past 32-bit segment limit must NOT bypass JIT bounds check.
+bool test_jit_seg_limit_8byte() {
+    auto run_once = [](bool jit_on, uint32_t& out_ecx) -> bool {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(jit_on);
+        uint8_t* const ram = vm.ram_at(0, 2u << 20);
+        // Loop 400 times loading qword [eax], where eax starts at 0x0FF0 (valid within DS.limit=0x1005) and steps to 0x1000 (0x1000..0x1007 > 0x1005!) on iteration 300.
+        // mov ecx, 400; mov eax, 0xFF0
+        // loop: cmp ecx, 100; jne +5; mov eax, 0x1000; fld qword [eax]; fstp st0; dec ecx; jnz loop; hlt
+        static constexpr uint8_t kCodeBytes[] = {
+            0xB9, 0x90, 0x01, 0x00, 0x00,       // mov ecx, 400
+            0xB8, 0xF0, 0x0F, 0x00, 0x00,       // mov eax, 0x0FF0
+            // loop (offset 10):
+            0x83, 0xF9, 0x64,                   // cmp ecx, 100
+            0x75, 0x05,                         // jne +5
+            0xB8, 0x00, 0x10, 0x00, 0x00,       // mov eax, 0x1000
+            0xDD, 0x00,                         // fld qword [eax]
+            0xDD, 0xD8,                         // fstp st0
+            0x49,                               // dec ecx
+            0x75, 0xEF,                         // jnz -17 -> offset 10
+            0xF4                                // hlt
+        };
+        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        abi::x86::VmRegs g{};
+        g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        g.ss = g.es = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+        g.ds = {0x18, hw::kSegData32, 0x1005u, 0x2000u}; // limit=0x1005: 4-byte [0x1000] ok, 8-byte [0x1000] OOB!
+        g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = hw::kEflagsFixed;
+        vm.set_regs(g);
+        const Machine::Stop stop = machine.run();
+        vm.get_regs(g);
+        out_ecx = static_cast<uint32_t>(g.rcx);
+        return stop != Machine::Stop::kHalted; // must fault/stop at ecx == 100, NOT reach hlt!
+    };
+    uint32_t interp_ecx = 0, jit_ecx = 0;
+    return run_once(false, interp_ecx) && run_once(true, jit_ecx) && interp_ecx == 100u && jit_ecx == 100u;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1249,6 +1577,11 @@ int main(int argc, char** argv) {
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
         if (!test_bios_banner_and_dos_hlt()) printf("bios banner / dos cli+hlt directed: FAILED\n"), ++failed;
         if (!test_sb16_dma_live_and_single_cycle()) printf("sb16 live DMA / single-cycle directed: FAILED\n"), ++failed;
+        if (!test_vga_bank_overflow()) printf("vga bank overflow security: FAILED\n"), ++failed;
+        if (!test_dos_fcb_and_lfn_hardening()) printf("dos fcb rename / lfn glob security: FAILED\n"), ++failed;
+        if (!test_linux_abi_hardening()) printf("linux_abi bounds / sysroot / fd security: FAILED\n"), ++failed;
+        if (!test_x87_fist_and_fild64_jit()) printf("x87 FIST/FISTP/FILD64 JIT: FAILED\n"), ++failed;
+        if (!test_jit_seg_limit_8byte()) printf("jit 8-byte segment limit security: FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

@@ -70,8 +70,12 @@ void VirtioInput::notify(uint32_t i) {
     if (i != kVirtioInputStatus) return;
     Virtqueue& q = queue(i);
     Guard guard(q.mutex);
-    for (Chain chain; running() && q.pop(_vm, chain);) q.push(_vm, chain, 0);
-    interrupt(i);
+    uint32_t popped = 0;
+    for (Chain chain; popped < q.size && running() && q.pop(_vm, chain); ++popped) q.put(_vm, chain.head(), 0);
+    if (popped) {
+        q.publish(_vm);
+        interrupt(i);
+    }
 }
 
 } // namespace vrtl

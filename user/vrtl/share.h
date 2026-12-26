@@ -91,7 +91,17 @@ public:
     int space(abi::FsSpace& space);
 
 private:
-    static constexpr size_t kMaxNodes = 16384;
+    static constexpr size_t kMaxNodes = 16384, kMaxDirFds = 256;
+
+    struct DirFd {
+        int fd = -1;
+        bool owned = true;
+        DirFd(int f, bool o) : fd(f), owned(o) {}
+        ~DirFd();
+        DirFd(const DirFd&) = delete;
+        DirFd& operator=(const DirFd&) = delete;
+    };
+    using DirFdPtr = std::shared_ptr<DirFd>;
 
     struct Node {
         Id parent;
@@ -101,6 +111,7 @@ private:
         uint32_t kind; // S_IFMT
         bool gone;     // removed, but the guest still has it
         std::vector<std::weak_ptr<ShareFile>> files; // open ones
+        DirFdPtr dir_fd{};
     };
     // Where nothing on a path may change, or where it does
     class Paths {
@@ -120,8 +131,10 @@ private:
     // With the paths locked
     int path_of(Id id, std::string& path, uint32_t* kind = nullptr);
     int path_in(Id directory, std::string_view name, std::string& path);
+    int dir_fd_of(Id id, DirFdPtr& out);
     int verify_no_symlinks(const std::string& path, bool check_leaf) const;
-    int open_regular(const std::string& path, int flags, const struct stat* expected, mode_t create_mode = 0) const;
+    int open_regular(Id parent_id, std::string_view name, int flags, const struct stat* expected, mode_t create_mode = 0);
+    int enter_stat(Id directory, std::string_view name, const struct stat& st, Id& id);
     int enter(Id directory, std::string_view name, const std::string& path, Id& id, struct stat& st);
     int list(Id id, const std::string& path, std::vector<ShareEntry>& entries); // with . and ..
     void opened(Id id, const ShareFilePtr& file);
@@ -130,11 +143,13 @@ private:
 
     std::string _directory;
     int _root_fd = -1;
+    DirFdPtr _root_dir;
     bool _read_only;
     pthread_rwlock_t _paths = PTHREAD_RWLOCK_INITIALIZER;
     Mutex _mutex; // for what follows
     std::unordered_map<Id, Node> _nodes;
     std::unordered_map<std::string, Id> _names; // by key()
+    size_t _cached_dirs = 0;
     Id _next = kRoot + 1u;
     alignas(8) uint64_t _gen = 0;
 };

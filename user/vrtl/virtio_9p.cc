@@ -47,15 +47,22 @@ private:
 
 class Virtio9p::Writer {
 public:
-    std::vector<uint8_t> bytes = std::vector<uint8_t>(kP9Header);
+    explicit Writer(std::vector<uint8_t>& buf) : bytes(buf) {
+        bytes.assign(kP9Header, 0);
+    }
+    std::vector<uint8_t>& bytes;
     size_t data = 0; // written to the guest already, behind the bytes
 
+    void reset() {
+        bytes.assign(kP9Header, 0);
+        data = 0;
+    }
     template <class T> void put(T v) {
         for (size_t i = 0; i < sizeof(T); ++i) bytes.push_back(static_cast<uint8_t>(static_cast<uint64_t>(v) >> i * 8u));
     }
     void text(std::string_view s) {
         put(static_cast<uint16_t>(s.size()));
-        for (const char c : s) bytes.push_back(static_cast<uint8_t>(c));
+        bytes.insert(bytes.end(), s.begin(), s.end());
     }
     void qid(const struct stat& st) { qid(st.st_mode, static_cast<uint32_t>(st.st_mtime) ^ st.st_size, st.st_ino); }
     void qid(uint32_t mode, uint32_t version, uint64_t path) { put(S_ISDIR(mode) ? kP9QidDir : S_ISLNK(mode) ? kP9QidLink : uint8_t{0}), put(version), put(path); }
@@ -132,9 +139,11 @@ size_t Virtio9p::request(uint32_t, Chain& chain) {
     uint16_t tag = 0;
     if (!chain.get(0, size) || !chain.get(4, type) || !chain.get(5, tag) || size < kP9Header) return 0;
     Reader in(chain, size < chain.readable() ? size : chain.readable());
-    Writer out;
+    thread_local std::vector<uint8_t> reply_buf;
+    if (reply_buf.capacity() < 256u) reply_buf.reserve(256u);
+    Writer out(reply_buf);
     if (const int error = carry_out(type, chain, in, out)) {
-        out = Writer();
+        out.reset();
         out.put(static_cast<uint32_t>(error));
         type = kP9Rlerror - 1;
     }

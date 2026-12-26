@@ -66,7 +66,11 @@ void Dos::fail(uint16_t error) {
 // --- INT 21h ---
 
 void Dos::rom_call(uint32_t at) {
-    if (at - Xms::kEntry < Xms::kEntryBytes) _xms.call(*_g);
+    if (at - Xms::kEntry < Xms::kEntryBytes) {
+        _xms.call(*_g);
+        uint64_t gpa = 0, bytes = 0;
+        if (_vm.software() && _xms.take_dirty(gpa, bytes)) _machine->cpu(0).interpreter().jit().invalidate_range(gpa, bytes);
+    }
 }
 
 void Dos::dos(uint32_t vector) {
@@ -262,7 +266,18 @@ void Dos::int21() {
             if (al() != 1) return fail(kBadFunction);
             if (path == ".") return fail(kDenied);
             const mode_t mode = cx & 1u ? st.st_mode & ~0222u : st.st_mode | 0200u;
-            return answer(mode == st.st_mode || chmod(path.c_str(), mode & 07777u) == 0 ? kOk : dos_error());
+            if (mode == st.st_mode) return answer(kOk);
+            if (S_ISREG(st.st_mode)) {
+                uint16_t err = kOk;
+                const int fd = open_host(path, O_RDONLY | O_NONBLOCK, err);
+                if (fd < 0) return fail(err);
+                const int rc = fchmod(fd, mode & 07777u);
+                const int saved = errno;
+                close(fd);
+                errno = saved;
+                return answer(rc == 0 ? kOk : dos_error());
+            }
+            return answer(chmod(path.c_str(), mode & 07777u) == 0 ? kOk : dos_error());
         }
         if (path == ".") return fail(kDenied);
         if (ah() == 0x56) {

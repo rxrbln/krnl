@@ -306,7 +306,11 @@ void Dos::read_file() {
     if (f->kind == File::kHost) {
         uint32_t n = 0;
         for (ssize_t r = 0; n < want && (r = read(f->fd, to + n, want - n)) != 0; n += static_cast<uint32_t>(r))
-            if (r < 0) return fail(kDenied);
+            if (r < 0) {
+                if (n && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, n);
+                return fail(kDenied);
+            }
+        if (n && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, n);
         return result(static_cast<uint16_t>(n));
     }
     if (!_console.is_terminal()) {

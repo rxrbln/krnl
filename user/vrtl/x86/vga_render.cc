@@ -225,10 +225,29 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
         _last_width = p.width, _last_height = p.height;
         return true;
     }
+    if (force || p.pixels.empty() || reg_h != _last_reg_hash) {
+        _last_gen = gen, _last_reg_hash = reg_h, _last_hash = 0, _anim_streak = 0;
+        render(vm, now, p);
+        _last_width = p.width, _last_height = p.height;
+        return true;
+    }
+    // During sustained animation, probe the full-framebuffer hash every 4th frame instead of scanning VRAM twice per frame.
+    if (_anim_streak >= 2u && (_anim_streak & 3u) != 0u) {
+        ++_anim_streak;
+        _last_gen = gen;
+        render(vm, now, p);
+        _last_width = p.width, _last_height = p.height;
+        return true;
+    }
     const uint64_t h = fingerprint(vm, now, reg_h);
-    const bool same = !force && !p.pixels.empty() && reg_h == _last_reg_hash && h == _last_hash;
+    const bool same = _last_hash != 0 && h == _last_hash;
     _last_gen = gen, _last_reg_hash = reg_h, _last_hash = h;
-    if (same) return false;
+    if (same) {
+        _anim_streak = 0;
+        return false;
+    }
+    if (_anim_streak < 252u) ++_anim_streak;
+    else _anim_streak = 2u;
     render(vm, now, p);
     _last_width = p.width, _last_height = p.height;
     return true;

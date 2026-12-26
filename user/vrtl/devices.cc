@@ -99,7 +99,7 @@ bool GuestSpec::add(Vm& vm, Devices& devices, uint32_t cpus) {
     for (const char* spec : disks)
         if (!devices.add_disk(vm, spec, cpus)) return false;
     for (const ShareSpec& s : shares)
-        if (!devices.add(VirtioFs::open(vm, s))) return false;
+        if (!devices.add(VirtioFs::open(vm, s, cpus))) return false;
     for (const ShareSpec& s : shares_9p)
         if (!devices.add(Virtio9p::open(vm, s))) return false;
     if (!devices.add_net(vm, net, cpus) || !devices.add_common(vm)) return false;

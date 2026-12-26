@@ -21,8 +21,8 @@ void Vga::update_direct() {
     const uint8_t map = _seq[kVgaSeqMap] & 15u;
     if (view() == View::kPlanes && (_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 &&
         _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0 && map && (map & (map - 1u)) == 0 &&
-        (_bank + 1u) * kPlane <= _cells.size()) {
-        _direct.base = reinterpret_cast<uint8_t*>(&_cells[_bank * kPlane]) + __builtin_ctz(map);
+        _cells.size() >= kPlane && _bank < _cells.size() / kPlane) {
+        _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + __builtin_ctz(map);
         _direct.limit[0] = kPlane;
         _direct.limit[1] = kPlane - 1u;
         _direct.limit[2] = kPlane - 3u;

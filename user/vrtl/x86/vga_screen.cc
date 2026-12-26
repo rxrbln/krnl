@@ -47,23 +47,18 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     if (!mouse || !mouse->pointer(machine, _picture.width, _picture.height, at[0], at[1])) at[0] = at[1] = -1;
     if (!changed && at[0] == _pointer[0] && at[1] == _pointer[1]) return true;
     _pointer[0] = at[0], _pointer[1] = at[1];
-    if (at[0] < 0) {
-        if (_consumed) machine.vga().render(machine.vm(), now, _picture);
-        _consumed = true;
-        return _window.show(_picture, true);
+    if (_consumed) machine.vga().render(machine.vm(), now, _picture);
+    if (at[0] >= 0) {
+        for (uint32_t row = 0; row < kRows; ++row)
+            for (uint32_t column = 0; column < kRows; ++column) {
+                const uint32_t x = static_cast<uint32_t>(at[0]) + column, y = static_cast<uint32_t>(at[1]) + row;
+                if (x >= _picture.width || y >= _picture.height || !(kShape[row] << column & 0x800u)) continue;
+                const bool edge = column == 0 || !(kShape[row] << (column - 1u) & 0x800u) || !(kShape[row] << (column + 1u) & 0x800u) || row + 1u == kRows || !(kShape[row + 1u] << column & 0x800u);
+                _picture.pixels[size_t{y} * _picture.width + x] = edge ? 0x000000u : 0xFFFFFFu;
+            }
     }
-    if (_consumed) machine.vga().render(machine.vm(), now, _picture), _consumed = false;
-    _with_pointer = _picture;
-    for (uint32_t row = 0; row < kRows; ++row)
-        for (uint32_t column = 0; column < kRows; ++column) {
-            const uint32_t x = static_cast<uint32_t>(at[0]) + column, y = static_cast<uint32_t>(at[1]) + row;
-            if (x >= _picture.width || y >= _picture.height || !(kShape[row] << column & 0x800u)) continue;
-            const bool edge = column == 0 || !(kShape[row] << (column - 1u) & 0x800u) || !(kShape[row] << (column + 1u) & 0x800u) || row + 1u == kRows || !(kShape[row + 1u] << column & 0x800u);
-            _with_pointer.pixels[size_t{y} * _picture.width + x] = edge ? 0x000000u : 0xFFFFFFu;
-        }
-    const bool ok = _window.show(_with_pointer, true);
-    _picture.sx = _with_pointer.sx, _picture.sy = _with_pointer.sy; // as the window has enlarged it
-    return ok;
+    _consumed = true;
+    return _window.show(_picture, true);
 }
 
 void Screens::frame(Machine& machine, uint64_t now) {

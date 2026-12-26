@@ -234,7 +234,11 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     const bool vga_status_in = in && size == 1u && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst));
     bool window_changed = false;
     {
-        Guard guard(_mutex);
+        struct OptionalGuard {
+            Mutex* m;
+            explicit OptionalGuard(Mutex* mutex) : m(mutex) { if (m) m->lock(); }
+            ~OptionalGuard() { if (m) m->unlock(); }
+        } guard(_apic ? &_mutex : nullptr);
         if (!vga_status_in) _vga_poll_count = 0, _vga_poll_seen = 0;
         if (power_io(port, in, size, v)) return false;
         bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;

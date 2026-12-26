@@ -905,7 +905,7 @@ void Lowering::analyze() {
     _has_loop = false;
     for (const JitBlock& b : _region.blocks)
         if (b.loop) _has_loop = true;
-    _pure_leaf = !_fast_tier && _has_loop && !(_shape.direct & 3u) && (_shape.flat >> kDs & 1u) && (_shape.flat >> kSs & 1u);
+    _pure_leaf = !_fast_tier && _has_loop && !(_shape.direct & 19u) && (_shape.flat >> kDs & 1u) && (_shape.flat >> kSs & 1u);
     if (_pure_leaf) {
         for (size_t k = 0; k < ninsns; ++k) {
             const uint32_t op = _region.insns[k].in.op;
@@ -1062,6 +1062,7 @@ void Lowering::run() {
         _x87_tmp_slot = _b.slot(8, 8);
     }
     if (_uses_mem) {
+        if (_shape.direct & 16u) _arena_size = kept(sizeof(uintptr_t), offsetof(JitState, arena_size));
         if (_mode64) {
             if (_shape.direct & 32u) _direct_ram = kept(sizeof(uintptr_t), offsetof(JitState, direct_ram));
             if (!(_shape.direct & 16u)) _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines64));
@@ -1156,26 +1157,52 @@ CodeArena::~CodeArena() {
 }
 
 void CodeArena::reset() {
-    for (Chunk& c : chunks) c.used = 0;
+    for (Chunk& c : chunks) {
+        if (c.executable && c.base) {
+            (void)mprotect(c.base, c.size, PROT_READ | PROT_WRITE);
+            c.executable = false;
+        }
+        c.used = 0;
+    }
 }
 
-uint8_t* CodeArena::alloc(size_t bytes, size_t align) {
+uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk) {
+    out_chunk = nullptr;
     if (unavailable || !bytes) return nullptr;
     for (Chunk& c : chunks) {
         const size_t at = (c.used + align - 1u) & ~(align - 1u);
         if (at <= c.size && bytes <= c.size - at) {
+            if (c.executable) {
+                if (mprotect(c.base, c.size, PROT_READ | PROT_WRITE) != 0) {
+                    unavailable = true;
+                    return nullptr;
+                }
+                c.executable = false;
+            }
             c.used = at + bytes;
+            out_chunk = &c;
             return c.base + at;
         }
     }
     const size_t sz = bytes > kChunk ? ((bytes + 4095u) & ~size_t{4095u}) : kChunk;
-    void* const p = mmap(nullptr, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* const p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         unavailable = true;
         return nullptr;
     }
-    chunks.push_back({static_cast<uint8_t*>(p), sz, bytes});
+    chunks.push_back({static_cast<uint8_t*>(p), sz, bytes, false});
+    out_chunk = &chunks.back();
     return static_cast<uint8_t*>(p);
+}
+
+bool CodeArena::seal(Chunk& chunk) {
+    if (chunk.executable) return true;
+    if (mprotect(chunk.base, chunk.size, PROT_READ | PROT_EXEC) != 0) {
+        unavailable = true;
+        return false;
+    }
+    chunk.executable = true;
+    return true;
 }
 
 static void reset_obj(Obj& o) {
@@ -1267,8 +1294,9 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
     const u64 relro_off = alignUp(ro_off + o.rodata.n, 16);
     const u64 got_off = alignUp(relro_off + o.relro.n, got_ent);
     const u64 total = got_off + static_cast<u64>(got_ent) * ext_fns.n;
-    uint8_t* const mem = arena.alloc(static_cast<size_t>(total), 16);
-    if (!mem) return false;
+    CodeArena::Chunk* chunk = nullptr;
+    uint8_t* const mem = arena.alloc(static_cast<size_t>(total), 16, chunk);
+    if (!mem || !chunk) return false;
     Layout L{};
     L.textVA = reinterpret_cast<uintptr_t>(mem);
     L.roVA = L.textVA + ro_off;
@@ -1279,7 +1307,10 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
         ::Vec<u8>& stub = cc.stub;
         for (u32 k = 0; k < ext_fns.n; ++k) {
             stub.n = 0;
-            if (!emitPltStub(stub, t, L.textVA + plt_base + static_cast<u64>(k) * plt_ent, L.textVA + got_off + static_cast<u64>(k) * got_ent)) return false;
+            if (!emitPltStub(stub, t, L.textVA + plt_base + static_cast<u64>(k) * plt_ent, L.textVA + got_off + static_cast<u64>(k) * got_ent)) {
+                (void)arena.seal(*chunk);
+                return false;
+            }
             memcpy(o.text.p + plt_base + static_cast<u64>(k) * plt_ent, stub.p, stub.n);
             const uintptr_t a = reinterpret_cast<uintptr_t>(ext_addrs[k]);
             memcpy(mem + got_off + static_cast<u64>(k) * got_ent, &a, got_ent);
@@ -1297,6 +1328,7 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
         __builtin___clear_cache(reinterpret_cast<char*>(mem), reinterpret_cast<char*>(mem + o.text.n));
 #endif
     }
+    if (!arena.seal(*chunk)) return false;
     const std::string_view ev(entry);
     for (u32 k = 0; k < o.funcs.n; ++k) {
         if (o.funcs[k].emitted && ev == S(o.funcs[k].name)) {

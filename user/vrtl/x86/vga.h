@@ -145,6 +145,7 @@ private:
     mutable uint64_t _frame_base = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0, _last_width = 0, _last_height = 0;
+    mutable uint8_t _anim_streak = 0;
     mutable std::vector<uint32_t> _line_buf;
     std::vector<uint8_t> _text_shadow;
     uint32_t _text_shadow_base = 0;

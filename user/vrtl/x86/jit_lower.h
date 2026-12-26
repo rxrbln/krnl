@@ -145,7 +145,7 @@ private:
     bool plain_0f(const JitInsn& n, uint8_t live_flags);
     bool plain_x87(const JitInsn& n);
     bool plain_sse(const JitInsn& n);
-    static bool supports_x87(const Insn& in);
+    bool supports_x87(const Insn& in) const;
     bool supports_sse(const Insn& in) const;
     void sync_x87_top();
     Value x87_slot(Value idx);
@@ -178,7 +178,7 @@ private:
     Value _xmm_slot[kGprs]{};
     Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
     Value _flag_slot[4]{};
-    Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
+    Value _direct_ram = nullptr, _arena_size = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
     uint8_t _seg_written = 0;
