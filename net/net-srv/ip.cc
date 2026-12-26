@@ -430,7 +430,7 @@ void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu, bool control) {
         if (v4 ? t != 8 && t != 0 : t < 128) return;
     }
     Hop hop;
-    if (!route_find(rx.src, iface_of(rx.dst) ? rx.dst : Ip{}, nullptr, &hop) || !icmp_allowed()) return;
+    if (!route_find(rx.src, iface_of(rx.dst) ? rx.dst : Ip{}, rx.src.link_local() ? rx.ifc : nullptr, &hop) || !icmp_allowed()) return;
     hop.control = control;
     struct Code { uint8_t t4, c4, t6, c6; };
     static constexpr Code kCodes[] = {{3, 0, 1, 0}, {3, 1, 1, 3}, {3, 3, 1, 4}, {3, 4, 2, 0}, {11, 0, 3, 0}, {11, 1, 3, 1}, {3, 13, 1, 1}, {3, 2, 4, 1}};

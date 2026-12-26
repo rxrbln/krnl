@@ -49,7 +49,7 @@ namespace {
 using krnl_libc::ring;
 using krnl_libc::Sock;
 
-constexpr uint32_t kShmSize = 65536; // holds the largest UDP record
+constexpr uint32_t kShmSize = 69632; // holds the largest IPv6 UDP record (20 + 65527)
 __thread uint32_t t_shm;
 __thread char* t_buf;
 
@@ -437,6 +437,7 @@ ssize_t recvmsg(int sockfd, msghdr* msg, int flags) {
     if (!s) return -1;
     if (!msg) return fail(EFAULT);
     if (flags & ~(MSG_DONTWAIT | MSG_TRUNC)) return fail(EOPNOTSUPP);
+    if (!s->udp && (flags & MSG_TRUNC)) return fail(EOPNOTSUPP);
     Vectors v{msg->msg_iov, msg->msg_iovlen};
     if (!v.validate()) return -1;
     if (!shm()) return fail(ENOMEM);

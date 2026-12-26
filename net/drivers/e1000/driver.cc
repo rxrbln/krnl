@@ -952,7 +952,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.ack_irq = e1000_ack_irq;
     d.base.link_up = e1000_link_up;
     d.base.link_mode = e1000_link_mode;
-    d.base.set_mac = e1000_set_mac;
+    d.base.set_mac = integrated ? nullptr : e1000_set_mac;
     d.base.set_promisc = e1000_set_promisc;
     if (integrated) d.base.stop = e1000_pch_stop;
     if (d.i82577) {

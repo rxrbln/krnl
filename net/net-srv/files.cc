@@ -1045,7 +1045,9 @@ int32_t iface_command(Iface* i, Words& w) {
         return iface_add_addr(i, ip, bits, Origin::kStatic, kForever) ? abi::kErrOk : abi::kErrNoMem;
     } else if (w.next_is("del")) {
         if (!w.next(&p, &n) || !parse_prefix(p, n, &ip, &bits)) return abi::kErrInval;
-        if (iface_of(ip) != i) return abi::kErrNoEnt;
+        bool has = false;
+        for (const IfAddr& a : i->addrs) if (a.ip == ip) { has = true; break; }
+        if (!has) return abi::kErrNoEnt;
         iface_del_addr(i, ip);
     } else if (w.next_is("dns")) {
         i->static_dns.clear();
@@ -1303,7 +1305,7 @@ uint32_t events_of(uint32_t /*endpoint*/, uint32_t fid) {
     case kUdp: {
         Udp* u = slot(g_udp, id);
         if (!u) return abi::kPollHup;
-        if (u->records ? !u->head : leaf == kData && !u->head && !u->refused) events = abi::kPollOut;
+        if ((leaf == kRecords || leaf == kRecords6) ? !u->head : leaf == kData && !u->head && !u->refused) events = abi::kPollOut;
         return events;
     }
     case kSession: {

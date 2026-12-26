@@ -89,6 +89,10 @@ int32_t bond_port(Iface* master, Iface* port, bool add) {
         if (b->lacp && master->up) lacp_withdraw(port);
         port->bond_master = nullptr;
         port->lacp = {};
+        if (!master->vlans) {
+            b->vlan_mtu = true;
+            for (const Iface* p : b->ports) b->vlan_mtu &= p->nic->vlan_mtu;
+        }
         bond_select(master);
         restore_address(port);
         if (port->restore_mac) port->link = false;
@@ -118,7 +122,10 @@ int32_t bond_port(Iface* master, Iface* port, bool add) {
     const int32_t rc = nic->set_mac ? nic->set_mac(nic, b->mac)
                                     : iface_promisc(port, true);
     if (rc != abi::kErrOk) {
-        if (nic->set_mac && rc != abi::kErrNotImpl) restore_address(port);
+        if (nic->set_mac && rc != abi::kErrNotImpl) {
+            restore_address(port);
+            if (port->restore_mac) port->link = false;
+        }
         return rc;
     }
     if (!nic->set_mac) port->restore_filter = false;

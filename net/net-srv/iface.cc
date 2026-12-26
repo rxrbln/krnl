@@ -307,17 +307,18 @@ void link_changed(Iface* ifc) {
 void iface_input(Iface* ifc, const uint8_t* frame, size_t len) { local_input(ifc, frame, len, false); }
 
 void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow) {
-    ++ifc->tx_frames;
-    ifc->tx_bytes += len;
     if (ifc->parent) {
-        if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
-        frame = vlan_tag(ifc, frame, len);
-        if (!frame) return;
-        ifc = ifc->parent;
-        len += 4;
+        uint8_t* const tagged = vlan_tag(ifc, frame, len);
+        if (!tagged) return;
         ++ifc->tx_frames;
         ifc->tx_bytes += len;
+        if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
+        frame = tagged;
+        ifc = ifc->parent;
+        len += 4;
     }
+    ++ifc->tx_frames;
+    ifc->tx_bytes += len;
     if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
     if (flow.valid) bond_tx(ifc->bond, frame, len, flow);
     else ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
