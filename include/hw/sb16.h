@@ -53,6 +53,7 @@ enum SbCommand : uint8_t {
     kSbEndAuto8 = 0xDA,
     kSbIdentify = 0xE0, // answers the complement
     kSbVersion = 0xE1,
+    kSbDmaId = 0xE2,    // DMA identification byte (CT-VOICE.DRV)
     kSbCopyright = 0xE3,
     kSbWriteTest = 0xE4,
     kSbReadTest = 0xE8,

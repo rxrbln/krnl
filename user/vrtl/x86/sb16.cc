@@ -115,6 +115,7 @@ uint32_t Sb16::channel(bool wide) const {
 void Sb16::reset() {
     _answers.consume(_answers.size());
     _missing = 0, _transfer = {}, _interrupts = 0, _speaker = _right = _midi_uart = _midi_reads = _midi_interrupts = _midi_stamps = false, _adpcm = {};
+    _e2_value = 0xAA, _e2_count = 0;
 }
 
 uint32_t Sb16::arguments(uint8_t c) const {
@@ -124,6 +125,7 @@ uint32_t Sb16::arguments(uint8_t c) const {
     case kSbMidiOut:
     case kSbTimeConstant:
     case kSbIdentify:
+    case kSbDmaId:
     case kSbWriteTest: return 1;
     case kSbPlay8:
     case kSbPlay8 + 1:
@@ -243,6 +245,20 @@ void Sb16::carry_out(uint64_t now) {
     case kSbEndAuto8: _transfer.automatic = false; break;
     case kSbIdentify: answer(static_cast<uint8_t>(~_args[0])); break;
     case kSbVersion: answer(4), answer(5); break;
+    case kSbDmaId: {
+        static constexpr uint8_t kTable[4][9] = {
+            {0x01, 0xFE, 0xFC, 0x08, 0xF0, 0x20, 0x40, 0x80, 0x96},
+            {0xFF, 0x02, 0xFC, 0x08, 0x10, 0xE0, 0x40, 0x80, 0xA5},
+            {0xFF, 0x02, 0x04, 0xF8, 0x10, 0x20, 0xC0, 0x80, 0x69},
+            {0x01, 0xFE, 0x04, 0xF8, 0xF0, 0x20, 0xC0, 0x80, 0x5A},
+        };
+        const uint8_t* const row = kTable[_e2_count++ & 3u];
+        for (uint32_t i = 0; i < 8; ++i)
+            if (_args[0] >> i & 1u) _e2_value = static_cast<uint8_t>(_e2_value + row[i]);
+        _e2_value = static_cast<uint8_t>(_e2_value + row[8]);
+        _dma.write(channel(false), &_e2_value, 1);
+        break;
+    }
     case kSbCopyright:
         for (const char c : kOwner) answer(static_cast<uint8_t>(c));
         break;
@@ -269,6 +285,22 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
     _transfer.on = true, _transfer.paused = false;
     if (t.packed < 2u) _adpcm = {};
     _transfer.block = _transfer.left = units;
+    // Single-byte single-cycle DMA (used by CT-VOICE/iMUSE/AIL IRQ probes and SB Pro stereo setup):
+    // real DSP fetches the first byte immediately, raising TC/IRQ before tight CPU spinloops time out.
+    if (!t.automatic && !t.record && t.packed == 1u && units == 1u) {
+        const uint32_t dma = channel(t.wide);
+        const uint32_t need = t.wide && dma < kDmaPerController ? 2u : 1u;
+        uint8_t bytes[2] = {};
+        if (_dma.read(dma, bytes, need) == need) {
+            const uint16_t raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
+            const int32_t v = t.wide ? static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u) : static_cast<int16_t>((t.is_signed ? raw : raw ^ 0x80u) << 8);
+            _level[0] = _level[1] = v;
+            _right = false;
+            _transfer.left = 0;
+            end_block();
+            return;
+        }
+    }
     activate(rate);
 }
 

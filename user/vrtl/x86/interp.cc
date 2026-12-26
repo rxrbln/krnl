@@ -312,6 +312,7 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     if (_machine.port_io(port, input, in.size, v)) flush();
     if (input) set_reg(kAx, in.size, true, v);
     _device = Vga::has(port) || (_machine.has_sound() && Sb16::is_opl(port));
+    if (!input && (_g.rflags & kEflagsIf) && _machine.pic_pending()) _last = true;
     return true;
 }
 

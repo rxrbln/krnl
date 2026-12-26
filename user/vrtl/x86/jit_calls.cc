@@ -184,7 +184,7 @@ uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
     uint32_t v = 0;
     const bool changed = i._machine.port_io(p, true, static_cast<uint32_t>(bytes), v);
     s->io_val = v;
-    i._device = Vga::has(p);
+    i._device = Vga::has(p) || (i._machine.has_sound() && Sb16::is_opl(p));
     if (changed) {
         i.flush_tlb();
         if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
@@ -199,10 +199,14 @@ uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr
     if (!i.ports_allowed() || p == kFirmwarePort || p == kVideoPort) return s->retry = 1, 0;
     uint32_t v = static_cast<uint32_t>(val);
     const bool changed = i._machine.port_io(p, false, static_cast<uint32_t>(bytes), v);
-    i._device = Vga::has(p);
+    i._device = Vga::has(p) || (i._machine.has_sound() && Sb16::is_opl(p));
     if (changed) {
         i.flush_tlb();
         if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
+        return s->retry = 0, 0;
+    }
+    if ((s->g.rflags & hw::kEflagsIf) && i._machine.pic_pending()) {
+        i._last = true;
         return s->retry = 0, 0;
     }
     return 1;

@@ -79,6 +79,7 @@ private:
 
     usr::ByteQueue _answers;
     uint8_t _last_answer = 0, _command = 0, _args[4] = {}, _test = 0;
+    uint8_t _e2_value = 0xAA, _e2_count = 0;
     uint32_t _missing = 0, _arg_count = 0;
     bool _resetting = false, _speaker = false, _midi_uart = false;
     bool _midi_reads = false, _midi_interrupts = false, _midi_stamps = false, _mpu_irq = false; // of what comes in
