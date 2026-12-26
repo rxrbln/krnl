@@ -567,6 +567,7 @@ struct BtService {
             auto* s = static_cast<BtService*>(ctx);
             s->hid_intr_cid = 0;
             s->hid_active = false;
+            if (!s->accept_hid && s->hid_ctrl_cid) s->l2cap.disconnect(s->hid_ctrl_cid);
         };
         return cb;
     }
@@ -908,7 +909,13 @@ struct BtService {
             bt::BdAddr addr{};
             if (len < 4u + 17u || !bt::parse_bdaddr(s + 4, addr)) return false;
             const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
-            if (c) return start_hid_on_conn(*c);
+            if (c) {
+                const bool listening = accept_hid;
+                if (manual && !hid_ctrl_cid && !hid_intr_cid) accept_hid = false;
+                if (start_hid_on_conn(*c)) return true;
+                accept_hid = listening;
+                return false;
+            }
             pending_profile = PendingProfile::kHid;
             pending_addr = addr;
             const bt::DeviceInfo* d = hci.find_device(addr);

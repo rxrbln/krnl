@@ -239,7 +239,7 @@ void mouse_byte(Ps2Dev* d, uint8_t b, const EventSink& sink, bool hardware, bool
     }
     const uint8_t btns = flags & 0x07u;
     auto& held = stick ? d->stick_btns : d->mouse_btns;
-    const uint8_t other = stick ? (d->pad.button | d->mouse_btns) : d->stick_btns;
+    const uint8_t other = stick ? (d->pad.button | d->mouse_btns) : (d->stick_btns | d->pad.button);
     const uint8_t changed = (btns ^ held) & ~other;
     held = btns;
     for (uint16_t bit = 0; bit < 3; ++bit) {
@@ -312,7 +312,7 @@ void pad_report(Ps2Dev& d, const EventSink& sink) {
             if (i) ++d.aux.right;
             else ++d.aux.left;
         }
-        if (!(d.stick_btns & mask)) emit(abi::InputEvType::kBtn, i, (buttons >> i) & 1);
+        if (!((d.stick_btns | d.mouse_btns) & mask)) emit(abi::InputEvType::kBtn, i, (buttons >> i) & 1);
     }
     pad.button = buttons;
     const int dx = x - pad.x, dy = y - pad.y;
@@ -323,7 +323,7 @@ void pad_report(Ps2Dev& d, const EventSink& sink) {
             pad.tap = fingers;
             pad.frames = 0;
         }
-        if (buttons || d.stick_btns || (fingers && w >= 12)) pad.tap = 0;
+        if (buttons || d.stick_btns || d.mouse_btns || (fingers && w >= 12)) pad.tap = 0;
         if (pad.tap && fingers) {
             if (fingers > pad.tap) pad.tap = fingers;
             // Jitter back and forth should not add up to a swipe. The
@@ -614,20 +614,21 @@ int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool po
     if (cancel) {
         if (!d.aux.trial.pending) return 0;
         for (uint16_t i = 0; i < 2; ++i)
-            if ((d.pad.button & ~d.stick_btns & (1u << i)) && sink.push_mouse)
+            if ((d.pad.button & ~(d.stick_btns | d.mouse_btns) & (1u << i)) && sink.push_mouse)
                 sink.push_mouse(sink.ctx, abi::InputEvent{static_cast<uint16_t>(abi::InputEvType::kBtn), i, 0, 0, 0, 0});
         d.pad = {};
         return io.finish(d.aux) ? 0 : abi::kErrIo;
     }
     uint64_t now;
     if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || d.mouse_btns ||
-        (g_io.status() & kPs2StatOutFull) || !trial_time(ring, now)) return abi::kErrBusy;
+        d.stick_idx || d.stick_btns || (g_io.status() & kPs2StatOutFull) || !trial_time(ring, now)) return abi::kErrBusy;
     return io.begin(d.aux, now, pointer) ? 0 : abi::kErrIo;
 }
 
 int32_t probe_synaptics(const EventSink& sink) {
     auto& d = g_ps2;
-    if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || (g_io.status() & kPs2StatOutFull))
+    if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || d.stick_idx ||
+        (g_io.status() & kPs2StatOutFull))
         return abi::kErrBusy;
     if (d.aux.trial.pending) return abi::kErrBusy;
     auto io = syn_port(d, sink, d.aux.mux ? kPadPort : -1);
@@ -665,13 +666,33 @@ void start_syn3027(abi::IoRing& ring, const EventSink& sink) {
     if (!d.base.hw_present || !g_io.aux || g_io.mmio) return;
     if (mux_mode(true, sink)) {
         d.aux.mux = true;
+        auto pad = syn_port(d, sink, kPadPort);
         auto stick = syn_port(d, sink, kStickPort);
+        // Pause pad reporting and suppress port 2 relative decode while probing the
+        // stick so unsolicited pad bytes (or absolute packets after a hid-srv restart)
+        // are not fed to mouse_byte().
+        d.aux.trial.pending = true;
+        (void)pad.send(0xF5);
         Ps2AuxStats other{};
         read_synaptics(other, stick.send, stick.receive);
-        auto pad = syn_port(d, sink, kPadPort);
+        d.aux.trial.pending = false;
         read_synaptics(d.aux, pad.send, pad.receive);
+        // Clear partial packet state and drain buffered AUX bytes from probing
+        // so syn_trial() does not spuriously return kErrBusy.
+        d.mouse_idx = d.stick_idx = 0;
+        for (int i = 0; i < 32 && (g_io.status() & kPs2StatOutFull); ++i) {
+            const uint8_t st = g_io.status(), b = g_io.data();
+            if (!(st & 0x20u) && !(st & 0xC0u)) d.keyboard.feed_set1(b, sink);
+        }
         if (other.syn.id == 0x004612 && other.syn.restored && d.aux.syn.syn3027() &&
             syn_trial(ring, sink, false, true) == 0) return;
+        // If falling back from mux mode after a restarted hid-srv left the pad in
+        // absolute mode (0xC5), restore relative mode before disabling mux.
+        if (!d.aux.trial.pending && d.aux.syn.syn3027()) {
+            uint32_t modes = 0;
+            if (pad.send(0xF5) && pad.query(1, modes) && (modes & 0x80)) (void)pad.set(0x40, 0x14);
+            start_mouse(d.aux, pad.send);
+        }
     }
     // If mode restoration failed, keep addressing the pad separately
     // so synstop can retry without interpreting absolute data as relative.

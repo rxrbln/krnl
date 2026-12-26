@@ -334,12 +334,15 @@ bool vcs_start(Device& d) {
     Engine& e = *d.vcs;
     e.name = "vcs", e.base = reg::kVcsBase, e.reset = reg::kResetMedia;
     e.hws_pga = reg::kVcsHwsPgaGen7;
-    if (d.swizzled || !engine_start(d, e) || !ring_begin(e, 1)) return false;
-    ring_emit(e, reg::kMiNoop);
-    emit_fence(e);
-    ring_submit(e);
-    e.dirty = false;
-    return engine_finish(e, 100000);
+    if (!d.swizzled && engine_start(d, e) && ring_begin(e, 1)) {
+        ring_emit(e, reg::kMiNoop);
+        emit_fence(e);
+        ring_submit(e);
+        e.dirty = false;
+        if (engine_finish(e, 100000)) return true;
+    }
+    e.ok = e.lost = false;
+    return false;
 }
 
 bool vcs_submit(Device& d, uint32_t batch_gtt) {

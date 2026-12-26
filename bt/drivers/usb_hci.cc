@@ -403,18 +403,22 @@ bool UsbHciTransport::open_device(const abi::UsbDevInfo& info, const BtEndpoints
     return true;
 }
 
-size_t UsbHciTransport::intel_command(const uint8_t* cmd, size_t len, uint8_t event, uint8_t* reply, size_t cap) {
-    if (!send_cmd(cmd, len)) return 0;
-    const uint16_t opcode = abi::rd_le16(cmd);
+size_t UsbHciTransport::intel_wait_event(uint16_t opcode, uint8_t event, uint8_t* reply, size_t cap) {
     const uint64_t deadline = usr::clock_us(usb::client_ring()) + 2000000u;
     do {
         const size_t size = poll_event(reply, cap);
         if (size >= 6 && reply[0] == 0x0f && abi::rd_le16(reply + 4) == opcode && reply[2]) return 0;
         if (size && reply[0] == event &&
             (event != 0x0e || (size >= 6 && abi::rd_le16(reply + 3) == opcode))) return size;
+        if (size >= 6 && reply[0] == 0x0e && abi::rd_le16(reply + 3) == opcode && reply[5]) return 0;
         if (!size && is_up()) (void)usb::usb_pipe_wait(hcd_, &intr_pipe_, 5u);
     } while (is_up() && usr::clock_us(usb::client_ring()) < deadline);
     return 0;
+}
+
+size_t UsbHciTransport::intel_command(const uint8_t* cmd, size_t len, uint8_t event, uint8_t* reply, size_t cap) {
+    if (len < 3 || !send_cmd(cmd, len)) return 0;
+    return intel_wait_event(abi::rd_le16(cmd), event, reply, cap);
 }
 
 bool UsbHciTransport::prepare_intel_7260() {
@@ -459,25 +463,30 @@ bool UsbHciTransport::prepare_intel_7260() {
             break;
         }
         pos += len;
-        const uint8_t* expected = nullptr;
-        size_t expected_len = 0;
+        const size_t ev_start = pos;
+        size_t ev_count = 0;
         while (pos < size && firmware[pos] == 2u) {
             ++pos;
             if (size - pos < 2 || 2u + firmware[pos + 1] > size - pos) {
                 ok = false;
                 break;
             }
-            expected = firmware + pos;
-            expected_len = 2u + expected[1];
-            pos += expected_len;
+            pos += 2u + firmware[pos + 1];
+            ++ev_count;
         }
-        if (ok && expected) {
-            const size_t got = intel_command(cmd, len, expected[0], reply, sizeof(reply));
-            ok = got == expected_len && __builtin_memcmp(reply, expected, got) == 0;
-            patched |= abi::rd_le16(cmd) == 0xfc8eu;
-        } else {
+        if (!ok || !ev_count || !send_cmd(cmd, len)) {
             ok = false;
+            break;
         }
+        const uint16_t opcode = abi::rd_le16(cmd);
+        for (size_t epos = ev_start; ok && epos < pos;) {
+            const uint8_t* expected = firmware + ++epos;
+            const size_t expected_len = 2u + expected[1];
+            epos += expected_len;
+            const size_t got = intel_wait_event(opcode, expected[0], reply, sizeof(reply));
+            ok = got == expected_len && __builtin_memcmp(reply, expected, got) == 0;
+        }
+        if (ok) patched |= opcode == 0xfc8eu;
     }
     usr::free(const_cast<uint8_t*>(firmware));
     if (!entered) {
