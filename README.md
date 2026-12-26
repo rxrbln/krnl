@@ -54,6 +54,7 @@ make ARCH=aarch64 PLATFORM=pine-a64-plus  # Board-specific image build
 ```
 
 - **OpenGL & Vulkan:** Run `make test-gl-lists` / `make test-glgears`, `python3 scripts/test-glgears.py [--virgl]`, or `glgears --verify` in-guest. See [docs/glgears.md](docs/glgears.md), [docs/piglit.md](docs/piglit.md), and [docs/vulkan-conformance.md](docs/vulkan-conformance.md).
+- [Detachable tmux sessions](docs/tmux.md) covers starting, resuming and ending terminal sessions.
 - **Bare-Metal & Lab Testing:** See [docs/hardware-testing.md](docs/hardware-testing.md) for worktrees, netboot/deployment, and serial console workflows.
 
 ## Documentation
