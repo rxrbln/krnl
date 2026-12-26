@@ -540,7 +540,7 @@ in-use address before reuse. Check `buffered`, `two_frames`, `copies` and
 immediate and vsynced scanout with `glsuite --present` and verify the
 submitted and displayed buffers independently.
 
-### Power management and the unresolved memory-clock hang
+### Navi 23 power management
 
 Power initialization runs at driver startup, before the optional
 `pipe3d` switch. See `smu_init_navi23` and `smu_board_table` in
@@ -558,26 +558,50 @@ completed. Earlier steps identify the last operation attempted (1 ROM
 validation, 2 table upload, 3 DC calibration, 4 allowed masks, 5 enable
 and verify). Check `smu_resp` and both `smu_feat_*` words as well. A
 restart with features already active skips setup. The tested card reported
-500 MHz graphics and 97 MHz memory as ROM boot defaults. Only `gfx_mhz`
-and `mem_mhz` are live fields. With UCLK management off, a zero memory
-reading gives no usable measurement.
+500 MHz graphics and 97 MHz memory as ROM boot defaults. The SMU current
+clock fields are `gfx_mhz`, `mem_mhz` and `soc_mhz`. The firmware can
+report zero for current UCLK. In that case read `avg_mem_mhz` and
+`avg_fabric_mhz`, the post-deep-sleep averages.
 
-**Keep memory clock switching disabled pending investigation.** A separate
-experiment enabled UCLK with VDDCI and MVDD scaling plus fabric DPM.
-It also attempted to choose a sustainable display memory floor from the
-firmware's UCLK and SOCCLK limits, checked against the ROM levels. After
-starting gpu-srv the screen went black and the network console stopped
-responding. The machine required a manual reset. No completion log
-establishes whether the hard-minimum request was reached. The trigger
-could be an earlier transition. This series excludes the experiment.
+#### Dynamic fabric and memory clocks
 
-For follow-up, arrange independent serial logging and a known-good boot
-image first. Trace the response and running mask around each SMU operation.
-Separate fabric changes from memory policy, retain the required voltage
-dependencies and check DCN watermarks and display timing before allowing
-a live memory transition. Compare idle and rendering telemetry, verify
-scanout and test recovery across a service restart. Do not infer a safe
-memory floor from the ROM boot clock.
+On x86-64, the RX 6600 XT (PCI 1002:73ff revision c1) defaults to
+firmware-managed fabric and memory clocks with a 541 MHz soft memory
+ceiling. Other Navi 23 revisions still require `rdna.memory=1`.
+Use `rdna.memory=0` to disable the combined policy. To enable fabric
+alone, use `rdna.memory=0 rdna.fabric=1`. The `rdna.fabric=0` switch
+disables both because memory transitions require fabric DPM.
+
+With this policy active, three graphics submissions with state setup
+within 40 ms trigger a temporary boost. The driver requests the stock
+SoC maximum and a fabric soft minimum of up to 1678 MHz, bounded by the
+firmware range. Each qualifying submission extends a one-shot 100 ms
+deadline in gpu-srv. Unrelated client traffic does not extend the
+deadline. At expiry the driver restores the firmware minima. Read
+`fabric_floor` and `soc_floor` for the last accepted minima. The SMU
+still chooses the actual frequencies.
+
+The combined policy applies on fresh firmware startup only. It requires
+the Navi 23 ROM and SMU checks above, four increasing stock memory
+levels with VDDCI and MVDD entries, and a single validated 1920×1080
+boot plane with matching timing totals and firmware watermarks. If these
+checks fail, the driver skips the memory request. An explicit
+`rdna.fabric=1` can still enable fabric DPM.
+
+The driver leaves the display watermarks intact, enables the two voltage
+scaling features with UCLK and sets only a soft maximum. The SMU chooses
+the memory clock based on load. On the tested RX 6600 XT, `mem_mhz`
+reached `0000021d` (541 MHz) under sustained load and returned to
+`00000060` (96 MHz) at idle. Sample it again after two idle seconds.
+`mem_target=0000021d` is the accepted ceiling. `avg_mem_mhz` reports the
+firmware average and can lag a transition. Check `dpm_step=6` and
+`smu_resp=1` as well. If a request fails after feature enablement,
+reboot with `rdna.memory=0 rdna.fabric=0` to skip both requests.
+
+Earlier experiments with a replacement watermark table stalled the SMU.
+Requesting the top stock memory level also caused a machine hang. Neither
+operation is part of this path. Keep a known-good boot entry available
+when testing on a different board.
 
 ### Reproducing the Quake II measurements
 

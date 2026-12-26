@@ -101,7 +101,7 @@ bool atom_boot_info(const uint8_t* rom, uint32_t size, AtomBoot& out) {
 }
 
 // Dimgrey Cavefish SMU11 PPTable_t. Keep firmware thermal, fan,
-// voltage and current protections. No link, memory, GFXOFF or sleep
+// voltage and current protections. No link, GFXOFF or sleep
 // transitions while the firmware display plane is in use.
 constexpr uint64_t kRequired = (3ull << 32) | 0x83000002u; // FAN, THERMAL, CTF, TDC, PPT, GFXCLK
 constexpr uint64_t kPolicy = kRequired | 0x20000065u | (0x460ull << 32);
@@ -120,6 +120,21 @@ bool smu_board_table(const uint8_t* rom, uint32_t size, SmuState& s, volatile ui
     if ((s.board_features & kRequired) != kRequired || !s.board_w || s.board_w > 160 ||
         !abi::rd_le16(sku + 44) || !abi::rd_le16(sku + 46) || !abi::rd_le16(sku + 52) ||
         !abi::rd_le16(sku + 54) || !abi::rd_le16(sku + 1018)) return false;
+    // PPTable_t has four UCLK levels and parallel VDDCI/MVDD arrays
+    // in quarter millivolts. Leave all voltage selection to the stock PMFW.
+    s.memory_table = true;
+    unsigned previous = 0;
+    for (unsigned i = 0; i < 8; i += 2) {
+        const auto mhz = abi::rd_le16(sku + 604 + i);
+        const auto io = abi::rd_le16(sku + 840 + i);
+        const auto mem = abi::rd_le16(sku + 848 + i);
+        if (mhz <= previous || mhz > 1200 || io < 2000 || io > 4800 || mem < 3000 || mem > 6000)
+            s.memory_table = false;
+        previous = mhz;
+    }
+    // The ROM rounds the second DPM level up on some cards.
+    const unsigned mid = abi::rd_le16(sku + 606);
+    if (mid != 541 && mid != 542) s.memory_table = false;
     // Replace only I2cControllers through BoardReserved, as in
     // sienna_cichlid_append_powerplay_table. Preserve MMHUB padding.
     for (unsigned i = 0; i < 1668; i += 4) {
@@ -150,6 +165,22 @@ static void read_boot_info(Device& d, SmuState& s, gpu::Vec<uint8_t>& rom) {
     abi::wr_le32(rom.data(), s.rom_signature);
     for (uint32_t i = 4; i < rom.size(); i += 4) abi::wr_le32(rom.data() + i, d.read(index + 1));
     s.boot_valid = atom_boot_info(rom.data(), 65536, s.boot);
+}
+
+// Dimgrey Cavefish DCN 3.0.2. Keep the validated firmware scanout and
+// watermark set A. No modesets, other timings or additional active CRTCs.
+static bool memory_display(const Device& d) {
+    if (d.base.width != 1920 || d.base.height != 1080 || d.base.pitch != 7680) return false;
+    constexpr unsigned base = 0x34c0;
+    unsigned active = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        const auto otg = base + i * 0x80;
+        if (!(d.read(otg + 0x1b41) & 1)) continue;
+        if ((d.read(otg + 0x1b2a) & 0x3fff) != 2199 ||
+            (d.read(otg + 0x1b2f) & 0x3fff) != 1124) return false;
+        ++active;
+    }
+    return active == 1 && d.read(base + 0x509) == 0x1fe && d.read(base + 0x50d) == 0x4ee8;
 }
 
 // SMU 11.0.12 uses the smu_v11_0_7_ppsmc.h message set. Require
@@ -189,15 +220,75 @@ void smu_init_navi23(Device& d) {
     // Only opt into multimedia power management with VCN firmware loaded.
     const uint64_t mask = s.board_features & (kPolicy | (d.vcn.firmware ? 1ull << 22 : 0));
     s.dpm_step = 4;
-    if (!send(kAllowedHigh, static_cast<uint32_t>(mask >> 32)) ||
-        !send(kAllowedLow, static_cast<uint32_t>(mask))) return;
+    constexpr uint64_t fabric = 1ull << 4;
+    // Preserve the firmware display watermarks. Uploading an all-range
+    // TABLE_WATERMARKS before enabling DPM stalled MP1 on this board.
+    constexpr uint32_t memory = (1u << 3) | (1u << 10) | (1u << 11); // UCLK, VDDCI, MVDD
+    const bool use_memory = s.memory && s.memory_table && (s.board_features & fabric) &&
+                            (s.board_features & memory) == memory && memory_display(d);
+    uint64_t allowed = mask;
+    if (s.fabric) allowed |= s.board_features & fabric;
+    if (use_memory) allowed |= memory | fabric;
+    if (!send(kAllowedHigh, static_cast<uint32_t>(allowed >> 32)) ||
+        !send(kAllowedLow, static_cast<uint32_t>(allowed))) return;
     s.dpm_step = 5;
     if (!send(kEnableAll, 0)) return;
-    if (!running_features(d, s) || (s.features & kRequired) != kRequired || (s.features & ~mask)) {
+    if (!running_features(d, s) || (s.features & kRequired) != kRequired || (s.features & ~allowed)) {
         if (send(7, 0)) running_features(d, s); // DisableAll, initially idle
         return;
     }
+    if (use_memory) {
+        // PPCLK_UCLK. Limit only the ceiling. Firmware can choose the
+        // lowest stock level between workloads without host polling.
+        constexpr unsigned target = 541;
+        constexpr unsigned request = (2u << 16) | target;
+        if ((s.features & (memory | fabric)) != (memory | fabric) ||
+            !send(0x1a, request)) return;
+        s.memory_target = target;
+    }
     s.dpm_step = 6;
+}
+
+// SMU11 soft minima never override firmware thermal limits. Cache the
+// stock range and send messages only at workload transitions.
+static void clock_floor(Device& d, uint32_t clock, bool active, uint32_t limit,
+                        uint32_t& minimum, uint32_t& boost, uint32_t& floor) {
+    if (!minimum) {
+        uint32_t lo, hi;
+        if (!active || smu_message(d, 0x1d, clock, &lo) != kRespOk ||
+            smu_message(d, 0x1e, clock, &hi) != kRespOk || !lo || lo >= hi || hi > 2000 || lo >= limit) return;
+        minimum = floor = lo;
+        boost = hi < limit ? hi : limit;
+    }
+    const auto target = active ? boost : minimum;
+    if (floor != target && smu_message(d, 0x19, clock | target) == kRespOk) floor = target;
+}
+
+static void render_clocks(Device& d, bool active) {
+    auto& s = d.smu;
+    s.rendering = active;
+    clock_floor(d, 1u << 16, active, 2000, s.soc_min, s.soc_max, s.soc_floor);
+    // PPCLK_FCLK. Limit the request to the observed video frequency.
+    clock_floor(d, 3u << 16, active, 1678, s.fabric_min, s.fabric_boost, s.fabric_floor);
+}
+
+void smu_draw(Device& d, uint64_t now) {
+    auto& s = d.smu;
+    if (!s.memory_target || s.dpm_step != 6 || !(s.features & (1u << 5)) || d.base.hw_lost) return;
+    if (!s.rendering) {
+        // Ignore isolated work. Three submissions within 40 ms qualify.
+        if (!s.draws || now - s.draw_start > 40000) {
+            s.draw_start = now;
+            s.draws = 0;
+        }
+        if (++s.draws < 3) return;
+        s.draws = 0;
+        render_clocks(d, true);
+        d.base.hw_power_timeout = [](FbDev* fb) {
+            render_clocks(*reinterpret_cast<Device*>(fb), false);
+        };
+    }
+    d.base.power_deadline_us = now + 100000;
 }
 
 bool smu_metrics_navi23(Device& d, SmuMetrics& out) {
@@ -211,7 +302,8 @@ bool smu_metrics_navi23(Device& d, SmuMetrics& out) {
     const auto* table = reinterpret_cast<const volatile uint32_t*>(d.vram + s.metrics);
     auto word = [&](uint32_t i) { return abi::le32_to_cpu(table[i]); };
     const uint32_t power = word(18);
-    out = {word(0), word(2), word(16) & 0xffffu, power & 0xffffu, power >> 16, word(19) & 0xffffu};
+    out = {word(0), word(2), word(16) & 0xffffu, power & 0xffffu, power >> 16, word(19) & 0xffffu,
+           word(15) >> 16, word(14) >> 16, word(1)};
     return out.gfx_mhz && out.gfx_mhz < 10000 && out.mem_mhz < 10000 && out.busy_pct <= 100;
 }
 

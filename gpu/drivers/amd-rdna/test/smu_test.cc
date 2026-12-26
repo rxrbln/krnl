@@ -26,6 +26,8 @@ void Device::delay(uint32_t) const {
     log[sent][0] = msg, log[sent][1] = param;
     ++sent;
     write(kResp, msg == refuse ? 0xfd : 1);
+    if (msg == 0x1d) write(kParam, param == (3u << 16) ? 500 : 417);
+    if (msg == 0x1e) write(kParam, param == (3u << 16) ? 1801 : 1200);
     if (msg == 3) write(kParam, driver_if);
     if (msg == 6 && msg != refuse) running = enable_to;
     if (msg == 2) write(kParam, isa == Isa::kGfx103 ? 0x3b3200 : 0x00524a00);
@@ -37,6 +39,19 @@ bool Device::wait(uint32_t, uint32_t, uint32_t, uint32_t) const { return true; }
 
 int main() {
     using namespace fb::rdna;
+    SmuState policy{};
+    smu_clock_policy(policy, 0xc1, false, false, false, false);
+    assert(policy.memory);
+    for (uint8_t rev : {0xc3, 0xc7, 0xcb, 0xcf, 0xdf}) {
+        smu_clock_policy(policy, rev, false, false, false, false);
+        assert(!policy.memory && !policy.fabric);
+    }
+    smu_clock_policy(policy, 0xc1, false, true, true, false);
+    assert(!policy.memory && policy.fabric);
+    smu_clock_policy(policy, 0xc1, true, false, true, true);
+    assert(!policy.memory && !policy.fabric);
+    smu_clock_policy(policy, 0xc7, true, false, false, false);
+    assert(policy.memory);
     uint8_t rom[4096]{};
     AtomBoot boot{};
     abi::wr_le16(rom, 0xaa55);
@@ -84,6 +99,19 @@ int main() {
     assert(smu_board_table(rom, sizeof(rom), state, table));
     assert(abi::le32_to_cpu(table[336]) == 42 && abi::le32_to_cpu(table[408]) == 43);
     assert(abi::le32_to_cpu(table[409]) == 44 && state.board_w == 120);
+    assert(!state.memory_table);
+    for (unsigned i = 0; i < 4; ++i) {
+        abi::wr_le16(sku + 604 + 2 * i, i == 1 ? 542 : 100 + 300 * i);
+        abi::wr_le16(sku + 840 + 2 * i, 3200);
+        abi::wr_le16(sku + 848 + 2 * i, 5200);
+    }
+    assert(smu_board_table(rom, sizeof(rom), state, table) && state.memory_table);
+    abi::wr_le16(sku + 606, 600);
+    assert(smu_board_table(rom, sizeof(rom), state, table) && !state.memory_table);
+    abi::wr_le16(sku + 606, 541);
+    assert(smu_board_table(rom, sizeof(rom), state, table) && state.memory_table);
+    abi::wr_le16(sku + 850, 0);
+    assert(smu_board_table(rom, sizeof(rom), state, table) && !state.memory_table);
     abi::wr_le32(sku + 8, 0x3762); // fan control unavailable
     assert(!smu_board_table(rom, sizeof(rom), state, table));
     Device d{};
@@ -139,11 +167,40 @@ int main() {
     assert(log[4][0] == 0xe && log[4][1] == 0x80 && log[5][0] == 0xf && log[5][1] == 4096);
     auto* t = ram + d.smu.metrics / 4;
     t[0] = abi::cpu_to_le32(1892), t[2] = abi::cpu_to_le32(1000), t[16] = abi::cpu_to_le32(40u << 16 | 97u);
+    t[1] = abi::cpu_to_le32(417);
+    t[14] = abi::cpu_to_le32(499u << 16 | 500u);
+    t[15] = abi::cpu_to_le32(96u << 16 | 97u);
     t[18] = abi::cpu_to_le32(65u << 16 | 125u), t[19] = abi::cpu_to_le32(77);
     assert(smu_metrics_navi23(d, m) && sent == 7 && log[6][0] == 0x12 && log[6][1] == 5);
     assert(m.gfx_mhz == 1892 && m.mem_mhz == 1000 && m.busy_pct == 97 && m.socket_w == 125 && m.edge_c == 65 && m.hotspot_c == 77);
+    assert(m.avg_mem_mhz == 96 && m.avg_fabric_mhz == 499 && m.soc_mhz == 417);
     refuse = 0x12;
     assert(!smu_metrics_navi23(d, m) && sent == 8 && d.smu.response == 0xfd);
     assert(!smu_metrics_navi23(d, m) && sent == 8);
+    sent = 0;
+    smu_draw(d, 1);
+    assert(!sent && !d.smu.draws);
+    d.smu.dpm_step = 6;
+    d.smu.features |= (1u << 5) | (1u << 4);
+    smu_draw(d, 1);
+    assert(!sent && !d.smu.draws);
+    d.smu.memory_target = 541;
+    smu_draw(d, 1);
+    smu_draw(d, 50000);
+    smu_draw(d, 55000);
+    assert(!sent && !d.base.power_deadline_us);
+    smu_draw(d, 60000);
+    assert(sent == 6 && d.smu.fabric_floor == 1678 && d.smu.soc_floor == 1200);
+    assert(d.base.power_deadline_us == 160000 && d.base.hw_power_timeout);
+    smu_draw(d, 65000);
+    assert(sent == 6 && d.base.power_deadline_us == 165000);
+    d.base.power_deadline_us = 0;
+    d.base.hw_power_timeout(&d.base);
+    assert(!d.smu.rendering && d.smu.fabric_floor == 500 && d.smu.soc_floor == 417);
+    refuse = 0x19;
+    for (unsigned i = 0; i < 3; ++i) smu_draw(d, 200000 + i);
+    assert(sent == 10 && d.smu.soc_floor == 417 && d.smu.fabric_floor == 500);
+    d.base.hw_power_timeout(&d.base);
+    assert(sent == 10 && !d.smu.rendering);
     std::puts("RDNA SMU tests passed");
 }

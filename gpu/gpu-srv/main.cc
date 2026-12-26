@@ -687,6 +687,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         else if (display_wait_ms) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = display_wait_ms;
+        if (dev && dev->power_deadline_us && dev->hw_power_timeout && !dev->hw_lost) {
+            const uint64_t now = usr::clock_us(ring);
+            if (now >= dev->power_deadline_us) {
+                dev->power_deadline_us = 0;
+                dev->hw_power_timeout(dev);
+            } else if (!busy) {
+                const auto ms = 1 + (dev->power_deadline_us - now - 1) / 1000;
+                if (!(recv.op_flags & abi::kIpcRecvTimeout) || ms < recv.aux[1]) {
+                    recv.op_flags = abi::kIpcRecvTimeout;
+                    recv.aux[1] = ms;
+                }
+            }
+        }
         usr::stop_ends_wait(recv);
         const bool irq_wake = !busy && dev && dev->wake_irq && dev->hw_irq && !dev->hw_lost; // polls skip the line
         if (irq_wake) recv.op_flags |= abi::kIpcRecvWakeIrq, recv.aux[0] = dev->wake_irq;
