@@ -392,7 +392,112 @@ bool UsbHciTransport::open_device(const abi::UsbDevInfo& info, const BtEndpoints
     up_         = true;
     // The Intel 7260 can stall HCI Reset with bulk IN already pending.
     // Its command replies arrive on the interrupt pipe until HCI is ready.
-    if (vendor_ != 0x8087u || product_ != 0x07dcu) start_acl_rx();
+    if (vendor_ == 0x8087u && product_ == 0x07dcu) {
+        if (!prepare_intel_7260()) {
+            detach();
+            return false;
+        }
+    } else {
+        start_acl_rx();
+    }
+    return true;
+}
+
+size_t UsbHciTransport::intel_command(const uint8_t* cmd, size_t len, uint8_t event, uint8_t* reply, size_t cap) {
+    if (!send_cmd(cmd, len)) return 0;
+    const uint16_t opcode = abi::rd_le16(cmd);
+    const uint64_t deadline = usr::clock_us(usb::client_ring()) + 2000000u;
+    do {
+        const size_t size = poll_event(reply, cap);
+        if (size >= 6 && reply[0] == 0x0f && abi::rd_le16(reply + 4) == opcode && reply[2]) return 0;
+        if (size && reply[0] == event &&
+            (event != 0x0e || (size >= 6 && abi::rd_le16(reply + 3) == opcode))) return size;
+        if (!size && is_up()) (void)usb::usb_pipe_wait(hcd_, &intr_pipe_, 5u);
+    } while (is_up() && usr::clock_us(usb::client_ring()) < deadline);
+    return 0;
+}
+
+bool UsbHciTransport::prepare_intel_7260() {
+    abi::IoRing& ring = usb::client_ring();
+    const uint8_t reset[] = {0x03, 0x0c, 0x00};
+    const uint8_t version[] = {0x05, 0xfc, 0x01, 0xff};
+    uint8_t reply[257];
+    if (intel_command(reset, sizeof(reset), 0x0e, reply, sizeof(reply)) < 6 || reply[5] ||
+        intel_command(version, sizeof(version), 0x0e, reply, sizeof(reply)) != 15 || reply[5]) {
+        usr::KlogLine(ring).s("usb-hci: Intel 7260 did not report its firmware version");
+        return false;
+    }
+    if (reply[14]) {
+        usr::KlogLine(ring).s("usb-hci: Intel 7260 firmware patch already active: 0x").x(reply[14], 2);
+        return true;
+    }
+
+    char path[96];
+    usr::fmt_buf(path, "/boot/ibt-hw-%x.%x.%x-fw-%x.%x.%x.%x.%x.bseq",
+                 unsigned(reply[6]), unsigned(reply[7]), unsigned(reply[8]), unsigned(reply[9]),
+                 unsigned(reply[10]), unsigned(reply[11]), unsigned(reply[12]), unsigned(reply[13]));
+    const uint8_t* firmware = nullptr;
+    size_t size = 0;
+    if (!read_firmware_file(ring, path, &firmware, &size)) {
+        usr::KlogLine(ring).s("usb-hci: missing Intel 7260 firmware patch ").s(path);
+        return true;
+    }
+
+    const uint8_t enter[] = {0x11, 0xfc, 0x02, 0x01, 0x00};
+    bool ok = intel_command(enter, sizeof(enter), 0x0e, reply, sizeof(reply)) >= 6 && !reply[5];
+    const bool entered = ok;
+    bool patched = false;
+    for (size_t pos = 0; ok && pos < size;) {
+        if (size - pos < 4 || firmware[pos] != 1u) {
+            ok = false;
+            break;
+        }
+        const uint8_t* cmd = firmware + ++pos;
+        const size_t len = 3u + cmd[2];
+        if (len > size - pos) {
+            ok = false;
+            break;
+        }
+        pos += len;
+        const uint8_t* expected = nullptr;
+        size_t expected_len = 0;
+        while (pos < size && firmware[pos] == 2u) {
+            ++pos;
+            if (size - pos < 2 || 2u + firmware[pos + 1] > size - pos) {
+                ok = false;
+                break;
+            }
+            expected = firmware + pos;
+            expected_len = 2u + expected[1];
+            pos += expected_len;
+        }
+        if (ok && expected) {
+            const size_t got = intel_command(cmd, len, expected[0], reply, sizeof(reply));
+            ok = got == expected_len && __builtin_memcmp(reply, expected, got) == 0;
+            patched |= abi::rd_le16(cmd) == 0xfc8eu;
+        } else {
+            ok = false;
+        }
+    }
+    usr::free(const_cast<uint8_t*>(firmware));
+    if (!entered) {
+        usr::KlogLine(ring).s("usb-hci: failed to enter Intel firmware download mode");
+        return false;
+    }
+    const uint8_t exit[] = {0x11, 0xfc, 0x02, 0x00, static_cast<uint8_t>(ok && patched ? 2 : ok ? 0 : 1)};
+    if (intel_command(exit, sizeof(exit), 0x0e, reply, sizeof(reply)) < 6 || reply[5]) {
+        usr::KlogLine(ring).s("usb-hci: failed to exit Intel firmware download mode");
+        return false;
+    }
+    if (!ok) {
+        usr::KlogLine(ring).s("usb-hci: Intel 7260 firmware rejected, using ROM firmware");
+        return true;
+    }
+    if (intel_command(version, sizeof(version), 0x0e, reply, sizeof(reply)) != 15 || reply[5] || !reply[14]) {
+        usr::KlogLine(ring).s("usb-hci: Intel 7260 firmware patch did not activate");
+        return false;
+    }
+    usr::KlogLine(ring).s("usb-hci: Intel 7260 firmware patch active: 0x").x(reply[14], 2);
     return true;
 }
 
