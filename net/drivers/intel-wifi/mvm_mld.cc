@@ -1975,7 +1975,10 @@ bool mvm_configure_tx_queue(MvmMldDev* d) {
         ScdTxqCfgCmd cmd{};
         cmd.token     = 0u;
         cmd.sta_id    = d->chip->is_8265() ? kStaIdAp : kStaIdBcast;
-        if (d->chip->is_8265()) w32(d->trans.mmio, kHbusTargWptr, d->trans.txq[1].hw_qid << 8);
+        if (d->chip->is_8265()) {
+            if (!d->trans.fw_alive) return false;
+            w32(d->trans.mmio, kHbusTargWptr, d->trans.txq[1].hw_qid << 8);
+        }
         cmd.tid       = kTidNonQos;
         cmd.scd_queue = static_cast<uint8_t>(d->trans.txq[1].hw_qid);
         cmd.action    = kScdCfgEnableQueue;
@@ -2404,7 +2407,7 @@ bool program_8265_rates(MvmMldDev* d) {
 
 void kick_8265(void* ctx) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (!d->ac->dirty) return;
+    if (!d->trans.fw_alive || !d->ac->dirty) return;
     auto& q = d->trans.txq[2];
     nic_dma_wmb();
     w32(d->trans.mmio, kHbusTargWptr, (q.hw_qid << 8) | q.write_ptr);
@@ -2413,7 +2416,7 @@ void kick_8265(void* ctx) {
 
 bool configure_8265_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (!d->ac || !d->ap_sta_added) return false;
+    if (!d->ac || !d->ap_sta_added || !d->trans.fw_alive) return false;
     const auto& ba = d->ac->ba;
     if (win > (tx ? ba.tx_window : ba.capacity())) return false;
     auto& ac = *d->ac;
