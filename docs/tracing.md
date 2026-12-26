@@ -4,6 +4,7 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 
 Use a root shell or a process with `kCapSuper`. One capture is shared by the
 whole machine. Start with a short workload.
+For CPU-wide intervals or task counters, see [PMU tracing](trace-pmu.md).
 
 ```sh
 trace start

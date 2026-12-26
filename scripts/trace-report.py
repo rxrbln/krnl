@@ -13,7 +13,8 @@ from pathlib import Path
 Record = namedtuple("Record", "ticks seq tid req value cpu event detail")
 EVENT = ("invalid switch block wake submit receive reply timeout cancel async exit batch "
          "irq_pending irq_consume page_fault fatal_fault swap_submit swap_complete "
-         "storage network idle_enter idle_leave clock_begin clock_end marker slow_wake fault_freeze ipc_sample resume").split()
+         "storage network idle_enter idle_leave clock_begin clock_end marker slow_wake fault_freeze ipc_sample resume "
+         "pmu_slice pmu_cycles pmu_branches pmu_wide pmu_error").split()
 FAULT = "resolved refused no_page swap_in reclaim".split()
 WAIT = "other pipe space task child futex service debug position swap vcpu reply irq sleep".split()
 
@@ -37,6 +38,43 @@ def decode(data):
     return hz, lost, rows
 
 
+PMU_FIELDS = ("instructions", "cycles", "ref_cycles", "llc_refs", "llc_misses",
+              "branches", "branch_misses")
+
+
+def pmu_slice(rows, i):
+    first = rows[i]
+    if EVENT[first.event] == "pmu_error":
+        raise ValueError(f"PMU read failed on CPU {first.cpu}")
+    wide = EVENT[first.event] == "pmu_wide"
+    kinds = ("pmu_wide",) * 8 if wide else ("pmu_slice", "pmu_cycles", "pmu_branches")
+    group = rows[i:i+len(kinds)]
+    if len(group) != len(kinds):
+        raise ValueError("truncated task counters")
+    for j, (row, kind) in enumerate(zip(group, kinds)):
+        if (row.seq != first.seq + j or row.cpu != first.cpu or row.ticks != first.ticks
+                or EVENT[row.event] != kind or row.detail != (j if wide else 0)
+                or (wide and row.tid != first.tid)):
+            raise ValueError("invalid task counter group")
+    if wide:
+        duration, *values = [(r.req << 32) | r.value for r in group]
+    else:
+        _, a, b = group
+        duration = first.req
+        values = [first.value, a.tid, a.req, a.value, b.tid, b.req, b.value]
+    if duration > first.ticks:
+        raise ValueError("invalid task duration")
+    return len(group), duration, dict(zip(PMU_FIELDS, values))
+
+
+def task_totals(timeline):
+    totals = defaultdict(Counter)
+    for event in timeline:
+        if event["pid"] == 3 and event["ph"] == "X":
+            totals[event["tid"]].update({k: event["args"][k] for k in PMU_FIELDS})
+    return totals
+
+
 def analyze(data):
     hz, lost, rows = decode(data)
     origin = rows[0].ticks if rows else 0
@@ -50,7 +88,8 @@ def analyze(data):
     def span(name, tid, start, end, **args):
         timeline.append(dict(name=name, ph="X", pid=1, tid=tid, ts=start, dur=end-start, args=args))
 
-    for r in rows:
+    skip = 0
+    for i, r in enumerate(rows):
         now = (r.ticks - origin) * 1e6 / hz
         if r.seq != prev + 1 or (prev and now < last):
             counts["discontinuities"] += 1
@@ -59,6 +98,19 @@ def analyze(data):
                 table.clear()
         prev, last = r.seq, now
         tid, req, event = r.tid, r.req, EVENT[r.event]
+        if i < skip:
+            continue
+        if event.startswith("pmu_"):
+            length, duration, fields = pmu_slice(rows, i)
+            skip = i + length
+            if not counts["pmu_slices"]:
+                timeline.append(dict(pid=3, tid=0, ph="M", name="process_name",
+                                     args={"name": "Task PMU (user mode)"}))
+            counts["pmu_slices"] += 1
+            timeline.append(dict(pid=3, tid=tid, name=f"Task {tid} on CPU {r.cpu}", ph="X",
+                                 ts=(r.ticks-duration-origin)*1e6/hz, dur=duration*1e6/hz,
+                                 args=dict(fields, cpu=r.cpu)))
+            continue
         timeline.append(dict(name=event, ph="i", s="t", pid=0, tid=r.cpu, ts=now,
                              args=dict(task=tid, request=req, value=r.value, detail=r.detail)))
         if event == "ipc_sample":
@@ -180,6 +232,8 @@ def analyze(data):
     counts["incomplete"] += len(pending) + sum(map(len, awaiting.values()))
     counts.update(open_irqs=len(irqs), open_swap=len(swaps))
     counts.update(events=len(rows), lost=lost, complete=len(done), open_blocks=len(blocked), open_wakes=len(ready))
+    if counts["pmu_slices"] and (lost or counts["discontinuities"]):
+        raise ValueError("incomplete task PMU trace")
     return counts, done, waits, wake, chains, timeline
 
 
@@ -198,6 +252,8 @@ def main():
     if counts.get("ipc_resumes") and not counts.get("ipc_sample_divisor"):
         print("IPC capture with unknown sampling rate (initial record overwritten)")
     print(" ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    for tid, fields in sorted(task_totals(timeline).items()):
+        print(f"task={tid}", *(f"{k}={v}" for k, v in fields.items()))
     for e in timeline:
         if e["name"] in ("marker", "slow_wake", "fault_freeze", "clock_end"):
             a = e["args"]

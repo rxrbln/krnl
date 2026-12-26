@@ -7,7 +7,7 @@
 
 namespace kern_int {
 namespace recorder {
-void freeze();
+int32_t freeze();
 inline constexpr uint32_t capacity = 4096;
 inline abi::TraceHeader header{abi::kTraceMagic, 0, 0, 0, 0};
 inline uint32_t generation;
@@ -69,31 +69,7 @@ inline void trace_wake(Task& t, uint64_t submitted) {
     } else t.trace_generation = 0;
 }
 
-inline void trace_switch(hal::CpuId cpu, Task* next, const Task* previous) {
-    if (trace_mode == TraceMode::Ipc) {
-        if (next && next->trace_generation == generation) {
-            next->trace_generation = 0;
-            emit(cpu, stamp(), TraceEvent::Resume, next->id);
-        }
-        return;
-    }
-    const uint64_t now = stamp();
-    if (previous && previous->state == TaskState::kBlocked) {
-        const Task& t = *previous;
-        const uint8_t reason = t.blocked_req_id || t.batch_count ? 11 : t.blocked_irq != -1 ? 12 :
-                               t.sleep_until ? 13 : static_cast<uint8_t>(t.wait_kind);
-        emit(cpu, now, TraceEvent::Block, t.id, t.blocked_req_id, 0, reason);
-    }
-    emit(cpu, now, TraceEvent::Switch, next ? next->id : UINT32_MAX, 0, previous ? previous->id : UINT32_MAX);
-    if (!next || next->trace_generation != generation) return;
-    next->trace_generation = 0;
-    if (!wake_limit_us || now < next->trace_ready_at) return;
-    const uint64_t us = timer_to_us(now - next->trace_ready_at);
-    if (us >= wake_limit_us) {
-        emit(cpu, now, TraceEvent::SlowWake, next->id, wake_limit_us, us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(us));
-        freeze();
-    }
-}
+void trace_switch(hal::CpuId cpu, Task* next, const Task* previous);
 
 inline void trace_service(const ServiceEndpoint& svc, const abi::IpcMsg& msg, uint32_t endpoint) {
     if (!selected(msg.req_id)) return;

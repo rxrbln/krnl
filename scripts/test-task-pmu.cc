@@ -71,9 +71,12 @@ static void lifecycle() {
 // Back one recorder ring with host memory and exercise groups straddling
 // its last slot. The normal vector implementation handles the allocation.
 static abi::TraceRecord ring[recorder::capacity];
+alignas(64) static uint8_t task_buf[kern::Pmm::kPageSize * 4];
 hal::PhysAddr kern::Pmm::alloc_contiguous(size_t pages, PageUse) {
-    assert(pages * kPageSize <= sizeof(ring));
-    return reinterpret_cast<uintptr_t>(ring);
+    const size_t bytes = pages * kPageSize;
+    if (bytes == sizeof(ring)) return reinterpret_cast<uintptr_t>(ring);
+    assert(bytes <= sizeof(task_buf));
+    return reinterpret_cast<uintptr_t>(task_buf);
 }
 void kern::Pmm::free_contiguous(hal::PhysAddr, size_t) {}
 

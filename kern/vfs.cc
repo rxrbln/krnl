@@ -5,6 +5,7 @@
 #include "crypto/wipe.h"
 #include "internal.h"
 #include "hal/fdt.h"
+#include "task_pmu.h"
 
 namespace kern_int {
 
@@ -1616,6 +1617,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 cpu = cpu * 10 + static_cast<unsigned>(cmd[i] - '0');
                 if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
             }
+            if (task_pmu_owned(cpu)) return abi::kErrBusy;
             uint64_t val = 0;
             using Op = hal::PmuOp;
             auto op = full ? (start ? Op::kStart : Op::kStop) : (start ? Op::kStartLlc : Op::kStopLlc);

@@ -15,7 +15,11 @@ constexpr uint32_t kTraceMagic = 0x4b545201; // KTR, version 1
 enum class TraceEvent : uint8_t {
     Switch = 1, Block, Wake, Submit, Receive, Reply, Timeout, Cancel, Async, Exit, Batch,
     IrqPending, IrqConsume, PageFault, FatalFault, SwapSubmit, SwapComplete,
-    Storage, Network, IdleEnter, IdleLeave, ClockBegin, ClockEnd, Marker, SlowWake, FaultFreeze, IpcSample, Resume
+    Storage, Network, IdleEnter, IdleLeave, ClockBegin, ClockEnd, Marker, SlowWake, FaultFreeze, IpcSample, Resume,
+    // One slice ends at ticks. Compact triples use the three payload words:
+    // task/duration/instructions, cycles/ref_cycles/LLC refs, LLC misses/branches/misses.
+    // Wide records carry task and a 64-bit request:value, detail 0..7 (duration first).
+    PmuSlice, PmuCycles, PmuBranches, PmuWide, PmuError
 };
 struct TraceRecord {
     uint64_t ticks, sequence;

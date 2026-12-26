@@ -49,8 +49,30 @@ inline int32_t release_task_pmus() {
     return error;
 }
 
+inline int32_t validate_task_pmu_cpus(const char* s, size_t n) {
+    uint32_t seen[64];
+    size_t count = 0;
+    for (size_t pos = 0;;) {
+        size_t begin = pos;
+        uint32_t cpu = 0;
+        while (pos < n && s[pos] != ',') {
+            unsigned d = s[pos++] - '0';
+            if (d > 9 || cpu > (UINT32_MAX - d) / 10) return abi::kErrInval;
+            cpu = cpu * 10 + d;
+        }
+        if (begin == pos) return abi::kErrInval;
+        if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
+        for (size_t i = 0; i < count; ++i)
+            if (seen[i] == cpu) return abi::kErrBusy;
+        if (count < 64) seen[count++] = cpu;
+        if (pos == n) return 0;
+        ++pos;
+    }
+}
+
 inline int32_t start_task_pmus(const char* s, size_t n) {
     if (!task_pmus.empty()) return abi::kErrBusy;
+    if (int32_t rc = validate_task_pmu_cpus(s, n); rc < 0) return rc;
     if (!task_pmus.reserve(g_cpu_limit)) return abi::kErrNoMem;
     for (uint32_t i = 0; i < g_cpu_limit; ++i) task_pmus.push_back({});
     // The kernel lock serializes control. The caller rolls back the whole
