@@ -841,6 +841,151 @@ Program io_cmpxchg_directed() {
     return p;
 }
 
+// Directed regression test for x87 FBLD / FBSTP packed BCD (Landmark 6.0).
+bool test_x87_bcd() {
+    Program p = Generator(9).make(2); // 16-bit real mode (DS base = kRealSeg * 16 = 0x10000)
+    p.regs.rdi = 0x0000u;
+    p.regs.ds.base = p.regs.es.base = kData;
+    p.regs.ds.selector = p.regs.es.selector = static_cast<uint16_t>(kData >> 4);
+    p.data.assign(kRam - kData, 0);
+    // [0..9]: +123456789012 -> 12 90 78 56 34 12 00 00 00 00
+    const uint8_t bcd_pos[10] = {0x12, 0x90, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
+    // [20..29]: -9876543210 -> 10 32 54 76 98 00 00 00 00 80
+    const uint8_t bcd_neg[10] = {0x10, 0x32, 0x54, 0x76, 0x98, 0x00, 0x00, 0x00, 0x00, 0x80};
+    const double d_round = -42.4, d_ovf = 1e20;
+    memcpy(&p.data[0], bcd_pos, 10);
+    memcpy(&p.data[20], bcd_neg, 10);
+    memcpy(&p.data[40], &d_round, 8);
+    memcpy(&p.data[60], &d_ovf, 8);
+    p.code = {
+        0xDB, 0xE3,             // fninit
+        0xDF, 0x25,             // fbld tbyte [di]        -> +123456789012
+        0xDF, 0x75, 10,         // fbstp tbyte [di+10]
+        0xDF, 0x65, 20,         // fbld tbyte [di+20]     -> -9876543210
+        0xD9, 0xE0,             // fchs                   -> +9876543210
+        0xDF, 0x75, 30,         // fbstp tbyte [di+30]
+        0xDD, 0x45, 40,         // fld qword [di+40]      -> -42.4
+        0xDF, 0x75, 50,         // fbstp tbyte [di+50]    -> -42
+        0xDD, 0x45, 60,         // fld qword [di+60]      -> 1e20 (overflow)
+        0xDF, 0x75, 70,         // fbstp tbyte [di+70]    -> BCD indefinite
+        0xF4                    // hlt
+    };
+    const uint8_t exp_neg_flipped[10] = {0x10, 0x32, 0x54, 0x76, 0x98, 0x00, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t exp_m42[10] = {0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80};
+    const uint8_t exp_indef[10] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0xFF, 0xFF};
+    SoftBench sw0, sw1;
+    const Result a = sw0.run(p, 0), b = sw1.run(p, 4);
+    if (!a.ended || !b.ended || !same(p, a, b)) return false;
+    return !memcmp(&a.ram[kData + 10], bcd_pos, 10) &&
+           !memcmp(&a.ram[kData + 30], exp_neg_flipped, 10) &&
+           !memcmp(&a.ram[kData + 50], exp_m42, 10) &&
+           !memcmp(&a.ram[kData + 70], exp_indef, 10);
+}
+
+// Directed regression test for SB16 DSP 0xE2 DMA ID, immediate 1-byte DMA probe, and port-out IRQ exit (X-Wing).
+bool test_sb16_dma_id_and_probe() {
+    auto run_once = [](bool use_jit) -> bool {
+        Vm vm{};
+        Console console{};
+        PciBus pci{};
+        if (!vm.create_software(kRam)) return false;
+        Machine machine(vm, console, pci);
+        machine.add_sound();
+        machine.translate(use_jit);
+        uint8_t* const ram = vm.at(0, kRam);
+        memset(ram, 0, kRam);
+
+        // IRQ 5 (INT 0x0D) handler at 0000:1200:
+        //   inc word [0x2000]; mov dx, 0x22E; in al, dx; mov al, 0x20; out 0x20, al; iret
+        static constexpr uint8_t kIrq5[] = {
+            0x50, 0x52,                         // push ax; push dx
+            0xFF, 0x06, 0x00, 0x20,             // inc word [0x2000]
+            0xBA, 0x2E, 0x02, 0xEC,             // mov dx, 0x22E; in al, dx (DSP IRQ8 ack)
+            0xB0, 0x20, 0xE6, 0x20,             // mov al, 0x20; out 0x20, al (PIC EOI)
+            0x5A, 0x58, 0xCF                    // pop dx; pop ax; iret
+        };
+        memcpy(ram + 0x1200, kIrq5, sizeof(kIrq5));
+        const uint16_t ivt_irq5[2] = {0x1200u, 0x0000u};
+        memcpy(ram + 0x0D * 4u, ivt_irq5, sizeof(ivt_irq5));
+
+        // Real-mode guest at 0000:1000:
+        //  1. Unmask IRQ 5 on PIC1.
+        //  2. Reset SB16 DSP (0x226) and verify 0xAA on 0x22A -> [0x2002].
+        //  3. Program DMA ch 1 write to [0x2010] (2 bytes) and send DSP 0xE2 0x55 and 0xE2 0xAA.
+        //  4. Program DMA ch 1 read from [0x2020] (1 byte), STI, send DSP 0x14 0x00 0x00, spin until IRQ 5 fires, CLI, HLT.
+        static constexpr uint8_t kSbCode[] = {
+            // Unmask IRQ 5 on PIC1 (vector base 0x08)
+            0xB0, 0x11, 0xE6, 0x20,             // ICW1
+            0xB0, 0x08, 0xE6, 0x21,             // ICW2 = 0x08
+            0xB0, 0x04, 0xE6, 0x21,             // ICW3
+            0xB0, 0x01, 0xE6, 0x21,             // ICW4
+            0xB0, 0xDF, 0xE6, 0x21,             // OCW1 = unmask IRQ 5 only
+            // DSP reset
+            0xBA, 0x26, 0x02, 0xB0, 0x01, 0xEE, // out 0x226, 1
+            0xB0, 0x00, 0xEE,                   // out 0x226, 0
+            0xBA, 0x2A, 0x02, 0xEC,             // in al, 0x22A -> 0xAA
+            0xA2, 0x02, 0x20,                   // mov [0x2002], al
+            // DMA ch 1 write (mode 0x45: single, inc, write to mem, ch 1), addr 0x2010, count 1 (2 bytes)
+            0xB0, 0x05, 0xE6, 0x0A,             // mask ch 1
+            0xB0, 0x00, 0xE6, 0x0C,             // clear flip-flop
+            0xB0, 0x45, 0xE6, 0x0B,             // mode 0x45
+            0xB0, 0x10, 0xE6, 0x02,             // addr lo = 0x10
+            0xB0, 0x20, 0xE6, 0x02,             // addr hi = 0x20
+            0xB0, 0x00, 0xE6, 0x83,             // page = 0
+            0xB0, 0x01, 0xE6, 0x03,             // count lo = 1 (2 bytes)
+            0xB0, 0x00, 0xE6, 0x03,             // count hi = 0
+            0xB0, 0x01, 0xE6, 0x0A,             // unmask ch 1
+            // Two DSP 0xE2 DMA ID commands: 0x55 -> 0x6D, 0xAA -> 0x7C
+            0xBA, 0x2C, 0x02,
+            0xB0, 0xE2, 0xEE, 0xB0, 0x55, 0xEE,
+            0xB0, 0xE2, 0xEE, 0xB0, 0xAA, 0xEE,
+            // DMA ch 1 read (mode 0x49: single, inc, read from mem, ch 1), addr 0x2020, count 0 (1 byte)
+            0xB0, 0x05, 0xE6, 0x0A,
+            0xB0, 0x00, 0xE6, 0x0C,
+            0xB0, 0x49, 0xE6, 0x0B,
+            0xB0, 0x20, 0xE6, 0x02,
+            0xB0, 0x20, 0xE6, 0x02,
+            0xB0, 0x00, 0xE6, 0x83,
+            0xB0, 0x00, 0xE6, 0x03,
+            0xB0, 0x00, 0xE6, 0x03,
+            0xB0, 0x01, 0xE6, 0x0A,
+            // STI + 1-byte single-cycle DMA probe (0x14 0x00 0x00) -> immediate IRQ 5
+            0xFB,                               // sti
+            0xBA, 0x2C, 0x02,
+            0xB0, 0x14, 0xEE,
+            0xB0, 0x00, 0xEE,
+            0xB0, 0x00, 0xEE,
+            // Wait up to 256 iterations for [0x2000] != 0
+            0xB9, 0x00, 0x01,                   // mov cx, 256
+            0x83, 0x3E, 0x00, 0x20, 0x00,       // cmp word [0x2000], 0
+            0x75, 0x02,                         // jnz +2
+            0xE2, 0xF7,                         // loop -9
+            0xFA, 0xF4                          // cli; hlt
+        };
+        memcpy(ram + kCode, kSbCode, sizeof(kSbCode));
+
+        abi::x86::VmRegs g{};
+        g.cs = {0, 0x9B, 0xFFFF, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0, 0x93, 0xFFFF, 0};
+        g.cr0 = 0x10;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = 0x2;
+        vm.set_regs(g);
+
+        const Machine::Stop stop = machine.run();
+        uint16_t irq_cnt = 0;
+        memcpy(&irq_cnt, ram + 0x2000, sizeof(irq_cnt));
+        const bool ok = stop == Machine::Stop::kHalted && ram[0x2002] == 0xAAu &&
+                        ram[0x2010] == 0x6Du && ram[0x2011] == 0x7Cu && irq_cnt == 1u;
+        if (!ok)
+            printf("  sb16(jit=%d): stop=%d ready=0x%02x e2=%02x,%02x irq=%u\n",
+                   use_jit ? 1 : 0, static_cast<int>(stop), ram[0x2002], ram[0x2010], ram[0x2011], irq_cnt);
+        return ok;
+    };
+    return run_once(false) && run_once(true);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -888,6 +1033,10 @@ int main(int argc, char** argv) {
         translated += c.jit.translated, refused += c.jit.failed, entered += c.jit.entered;
         if (!c.ended || !same(p, a, c) || (sizeof(uintptr_t) == 8 && (!c.jit.translated || !c.jit.entered)))
             printf("sse2 directed (tier-1): FAILED (ended=%d translated=%u entered=%llu)\n", c.ended, c.jit.translated, static_cast<unsigned long long>(c.jit.entered)), ++failed;
+    }
+    {
+        if (!test_x87_bcd()) printf("x87 FBLD/FBSTP directed: FAILED\n"), ++failed;
+        if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};
