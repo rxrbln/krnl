@@ -1,0 +1,349 @@
+Trace and PMU integration edits
+Copyright (C) 2026 René Rebe <rene@exactco.de>
+SPDX-License-Identifier: GPL-2.0-only
+
+Temporary review patch for source files introduced or extended by the
+tracing and grouped PMU prerequisites. After both have landed, apply
+from the repository root with git apply scripts/trace-pmu-integration.patch
+and remove this file before merging the feature.
+
+diff --git a/docs/tracing.md b/docs/tracing.md
+index f4c7be82c..56505a0b2 100644
+--- a/docs/tracing.md
++++ b/docs/tracing.md
+@@ -4,6 +4,7 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
+
+ Use a root shell or a process with `kCapSuper`. One capture is shared by the
+ whole machine. Start with a short workload.
++For CPU-wide intervals or task counters, see [PMU tracing](trace-pmu.md).
+
+ ```sh
+ trace start
+diff --git a/include/abi/trace.h b/include/abi/trace.h
+index cfe9b4eb9..532dcd5e0 100644
+--- a/include/abi/trace.h
++++ b/include/abi/trace.h
+@@ -15,7 +15,11 @@ constexpr uint32_t kTraceMagic = 0x4b545201; // KTR, version 1
+ enum class TraceEvent : uint8_t {
+     Switch = 1, Block, Wake, Submit, Receive, Reply, Timeout, Cancel, Async, Exit, Batch,
+     IrqPending, IrqConsume, PageFault, FatalFault, SwapSubmit, SwapComplete,
+-    Storage, Network, IdleEnter, IdleLeave, ClockBegin, ClockEnd, Marker, SlowWake, FaultFreeze, IpcSample, Resume
++    Storage, Network, IdleEnter, IdleLeave, ClockBegin, ClockEnd, Marker, SlowWake, FaultFreeze, IpcSample, Resume,
++    // One slice ends at ticks. Compact triples use the three payload words:
++    // task/duration/instructions, cycles/ref_cycles/LLC refs, LLC misses/branches/misses.
++    // Wide records carry task and a 64-bit request:value, detail 0..7 (duration first).
++    PmuSlice, PmuCycles, PmuBranches, PmuWide, PmuError
+ };
+ struct TraceRecord {
+     uint64_t ticks, sequence;
+diff --git a/kern/trace.cc b/kern/trace.cc
+index 3cef4fb43..403e450a2 100644
+--- a/kern/trace.cc
++++ b/kern/trace.cc
+@@ -4,6 +4,7 @@
+
+ #include "internal.h"
+ #include "trace_writer.h"
++#include "task_pmu.h"
+
+ namespace kern_int {
+ // Only paths holding the kernel lock may emit. In particular,
+@@ -12,9 +13,41 @@ namespace kern_int {
+ TraceMode trace_mode;
+ hal::CpuId g_trace_cpu;
+ using namespace recorder;
++void recorder::trace_switch(hal::CpuId cpu, Task* next, const Task* previous) {
++    const bool pmu = !task_pmus.empty() && task_pmus[cpu].generation == generation;
++    const bool ipc = trace_mode == TraceMode::Ipc;
++    const bool resume = next && next->trace_generation == generation;
++    if (ipc && !resume && !pmu) return;
++    const uint64_t now = stamp();
++    if (pmu) task_pmu_switch(cpu, next ? next->id : UINT32_MAX, now);
++    if (ipc) {
++        if (resume) {
++            next->trace_generation = 0;
++            emit(cpu, now, TraceEvent::Resume, next->id);
++        }
++        return;
++    }
++    if (previous && previous->state == TaskState::kBlocked) {
++        const Task& t = *previous;
++        const uint8_t reason = t.blocked_req_id || t.batch_count ? 11 : t.blocked_irq != -1 ? 12 :
++                               t.sleep_until ? 13 : static_cast<uint8_t>(t.wait_kind);
++        emit(cpu, now, TraceEvent::Block, t.id, t.blocked_req_id, 0, reason);
++    }
++    emit(cpu, now, TraceEvent::Switch, next ? next->id : UINT32_MAX, 0, previous ? previous->id : UINT32_MAX);
++    if (!resume) return;
++    next->trace_generation = 0;
++    if (!wake_limit_us || now < next->trace_ready_at) return;
++    const uint64_t us = timer_to_us(now - next->trace_ready_at);
++    if (us >= wake_limit_us) {
++        emit(cpu, now, TraceEvent::SlowWake, next->id, wake_limit_us, us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(us));
++        freeze();
++    }
++}
++
+ void recorder::freeze() {
+     header.state = 2;
+     trace_mode = TraceMode::Off;
++    release_task_pmus();
+ }
+
+ uint64_t record_trace(TraceEvent event, uint32_t tid, uint32_t request, uint32_t value, uint8_t detail) {
+@@ -71,7 +104,7 @@ static void clear_trace() {
+
+ int32_t trace_control(Task* t, const abi::Sqe& sqe) {
+     if (t->uid && !(t->caps & kCapSuper)) return abi::kErrPerm;
+-    char cmd[24];
++    char cmd[128];
+     size_t n = 0;
+     if (sqe.len > sizeof(cmd) || !write_payload(t, sqe, cmd, sizeof(cmd), n)) return abi::kErrInval;
+     if (n && cmd[n - 1] == '\n') --n;
+@@ -81,10 +114,21 @@ int32_t trace_control(Task* t, const abi::Sqe& sqe) {
+         trace(TraceEvent::Marker, t->id, 0, arg);
+     } else if (str_eq(cmd, n, "stop")) {
+         if (tracing()) freeze();
++        if (int32_t rc = release_task_pmus(); rc < 0) return rc;
+     } else if (str_eq(cmd, n, "clear")) {
+         if (tracing()) return abi::kErrBusy;
++        if (int32_t rc = release_task_pmus(); rc < 0) return rc;
+         clear_trace();
+     } else {
++        const char* cpus = nullptr;
++        size_t length = 0;
++        for (size_t i = 5; i + 5 <= n; ++i) {
++            if (!str_starts_with(cmd + i, n - i, " pmu ")) continue;
++            cpus = cmd + i + 5;
++            length = n - i - 5;
++            n = i;
++            break;
++        }
+         const bool tsc = str_eq(cmd, n, "start tsc");
+         const bool fault = str_eq(cmd, n, "start fault");
+         const bool ipc = str_starts_with(cmd, n, "start ipc ");
+@@ -94,6 +138,7 @@ int32_t trace_control(Task* t, const abi::Sqe& sqe) {
+             if (!number(cmd + 11, n - 11, arg) || !arg) return abi::kErrInval;
+         } else if (!fault && !tsc && !str_eq(cmd, n, "start")) return abi::kErrInval;
+         if (header.state) return abi::kErrBusy;
++        if (int32_t rc = release_task_pmus(); rc < 0) return rc;
+         const uint64_t hz = tsc && g_hal->trace_tsc_hz ? g_hal->trace_tsc_hz() : 0;
+         if (tsc && !hz) return abi::kErrNotImpl;
+         clear_trace();
+@@ -105,6 +150,14 @@ int32_t trace_control(Task* t, const abi::Sqe& sqe) {
+             }
+             for (uint32_t i = 0; i < capacity; ++i) records.push_back({});
+         }
++        if (cpus) {
++            int32_t rc = start_task_pmus(cpus, length);
++            if (rc < 0) {
++                int32_t cleanup = release_task_pmus();
++                clear_trace();
++                return cleanup < 0 ? cleanup : rc;
++            }
++        }
+         wake_limit_us = ipc ? 0 : arg;
+         freeze_fault = fault;
+         raw_tsc = tsc;
+diff --git a/kern/trace_writer.h b/kern/trace_writer.h
+index 6ff23271c..4cdae1b27 100644
+--- a/kern/trace_writer.h
++++ b/kern/trace_writer.h
+@@ -68,31 +68,7 @@ inline void trace_wake(Task& t, uint64_t submitted) {
+     } else t.trace_generation = 0;
+ }
+
+-inline void trace_switch(hal::CpuId cpu, Task* next, const Task* previous) {
+-    if (trace_mode == TraceMode::Ipc) {
+-        if (next && next->trace_generation == generation) {
+-            next->trace_generation = 0;
+-            emit(cpu, stamp(), TraceEvent::Resume, next->id);
+-        }
+-        return;
+-    }
+-    const uint64_t now = stamp();
+-    if (previous && previous->state == TaskState::kBlocked) {
+-        const Task& t = *previous;
+-        const uint8_t reason = t.blocked_req_id || t.batch_count ? 11 : t.blocked_irq != -1 ? 12 :
+-                               t.sleep_until ? 13 : static_cast<uint8_t>(t.wait_kind);
+-        emit(cpu, now, TraceEvent::Block, t.id, t.blocked_req_id, 0, reason);
+-    }
+-    emit(cpu, now, TraceEvent::Switch, next ? next->id : UINT32_MAX, 0, previous ? previous->id : UINT32_MAX);
+-    if (!next || next->trace_generation != generation) return;
+-    next->trace_generation = 0;
+-    if (!wake_limit_us || now < next->trace_ready_at) return;
+-    const uint64_t us = timer_to_us(now - next->trace_ready_at);
+-    if (us >= wake_limit_us) {
+-        emit(cpu, now, TraceEvent::SlowWake, next->id, wake_limit_us, us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(us));
+-        freeze();
+-    }
+-}
++void trace_switch(hal::CpuId cpu, Task* next, const Task* previous);
+
+ inline void trace_service(const ServiceEndpoint& svc, const abi::IpcMsg& msg, uint32_t endpoint) {
+     if (!selected(msg.req_id)) return;
+diff --git a/kern/vfs.cc b/kern/vfs.cc
+index 300fc8556..a969f1c07 100644
+--- a/kern/vfs.cc
++++ b/kern/vfs.cc
+@@ -5,6 +5,7 @@
+ #include "crypto/wipe.h"
+ #include "internal.h"
+ #include "hal/fdt.h"
++#include "task_pmu.h"
+
+ namespace kern_int {
+
+@@ -1616,6 +1617,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+                 cpu = cpu * 10 + static_cast<unsigned>(cmd[i] - '0');
+                 if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
+             }
++            if (task_pmu_owned(cpu)) return abi::kErrBusy;
+             uint64_t val = 0;
+             using Op = hal::PmuOp;
+             auto op = full ? (start ? Op::kStart : Op::kStop) : (start ? Op::kStartLlc : Op::kStopLlc);
+diff --git a/scripts/trace-report.py b/scripts/trace-report.py
+index 594741e50..87babc207 100755
+--- a/scripts/trace-report.py
++++ b/scripts/trace-report.py
+@@ -13,7 +13,8 @@ from pathlib import Path
+ Record = namedtuple("Record", "ticks seq tid req value cpu event detail")
+ EVENT = ("invalid switch block wake submit receive reply timeout cancel async exit batch "
+          "irq_pending irq_consume page_fault fatal_fault swap_submit swap_complete "
+-         "storage network idle_enter idle_leave clock_begin clock_end marker slow_wake fault_freeze ipc_sample resume").split()
++         "storage network idle_enter idle_leave clock_begin clock_end marker slow_wake fault_freeze ipc_sample resume "
++         "pmu_slice pmu_cycles pmu_branches pmu_wide pmu_error").split()
+ FAULT = "resolved refused no_page swap_in reclaim".split()
+ WAIT = "other pipe space task child futex service debug position swap vcpu reply irq sleep".split()
+
+@@ -37,6 +38,43 @@ def decode(data):
+     return hz, lost, rows
+
+
++PMU_FIELDS = ("instructions", "cycles", "ref_cycles", "llc_refs", "llc_misses",
++              "branches", "branch_misses")
++
++
++def pmu_slice(rows, i):
++    first = rows[i]
++    if EVENT[first.event] == "pmu_error":
++        raise ValueError(f"PMU read failed on CPU {first.cpu}")
++    wide = EVENT[first.event] == "pmu_wide"
++    kinds = ("pmu_wide",) * 8 if wide else ("pmu_slice", "pmu_cycles", "pmu_branches")
++    group = rows[i:i+len(kinds)]
++    if len(group) != len(kinds):
++        raise ValueError("truncated task counters")
++    for j, (row, kind) in enumerate(zip(group, kinds)):
++        if (row.seq != first.seq + j or row.cpu != first.cpu or row.ticks != first.ticks
++                or EVENT[row.event] != kind or row.detail != (j if wide else 0)
++                or (wide and row.tid != first.tid)):
++            raise ValueError("invalid task counter group")
++    if wide:
++        duration, *values = [(r.req << 32) | r.value for r in group]
++    else:
++        _, a, b = group
++        duration = first.req
++        values = [first.value, a.tid, a.req, a.value, b.tid, b.req, b.value]
++    if duration > first.ticks:
++        raise ValueError("invalid task duration")
++    return len(group), duration, dict(zip(PMU_FIELDS, values))
++
++
++def task_totals(timeline):
++    totals = defaultdict(Counter)
++    for event in timeline:
++        if event["pid"] == 3 and event["ph"] == "X":
++            totals[event["tid"]].update({k: event["args"][k] for k in PMU_FIELDS})
++    return totals
++
++
+ def analyze(data):
+     hz, lost, rows = decode(data)
+     origin = rows[0].ticks if rows else 0
+@@ -50,7 +88,8 @@ def analyze(data):
+     def span(name, tid, start, end, **args):
+         timeline.append(dict(name=name, ph="X", pid=1, tid=tid, ts=start, dur=end-start, args=args))
+
+-    for r in rows:
++    skip = 0
++    for i, r in enumerate(rows):
+         now = (r.ticks - origin) * 1e6 / hz
+         if r.seq != prev + 1 or (prev and now < last):
+             counts["discontinuities"] += 1
+@@ -59,6 +98,19 @@ def analyze(data):
+                 table.clear()
+         prev, last = r.seq, now
+         tid, req, event = r.tid, r.req, EVENT[r.event]
++        if i < skip:
++            continue
++        if event.startswith("pmu_"):
++            length, duration, fields = pmu_slice(rows, i)
++            skip = i + length
++            if not counts["pmu_slices"]:
++                timeline.append(dict(pid=3, tid=0, ph="M", name="process_name",
++                                     args={"name": "Task PMU (user mode)"}))
++            counts["pmu_slices"] += 1
++            timeline.append(dict(pid=3, tid=tid, name=f"Task {tid} on CPU {r.cpu}", ph="X",
++                                 ts=(r.ticks-duration-origin)*1e6/hz, dur=duration*1e6/hz,
++                                 args=dict(fields, cpu=r.cpu)))
++            continue
+         timeline.append(dict(name=event, ph="i", s="t", pid=0, tid=r.cpu, ts=now,
+                              args=dict(task=tid, request=req, value=r.value, detail=r.detail)))
+         if event == "ipc_sample":
+@@ -180,6 +232,8 @@ def analyze(data):
+     counts["incomplete"] += len(pending) + sum(map(len, awaiting.values()))
+     counts.update(open_irqs=len(irqs), open_swap=len(swaps))
+     counts.update(events=len(rows), lost=lost, complete=len(done), open_blocks=len(blocked), open_wakes=len(ready))
++    if counts["pmu_slices"] and (lost or counts["discontinuities"]):
++        raise ValueError("incomplete task PMU trace")
+     return counts, done, waits, wake, chains, timeline
+
+
+@@ -198,6 +252,8 @@ def main():
+     if counts.get("ipc_resumes") and not counts.get("ipc_sample_divisor"):
+         print("IPC capture with unknown sampling rate (initial record overwritten)")
+     print(" ".join(f"{k}={v}" for k, v in sorted(counts.items())))
++    for tid, fields in sorted(task_totals(timeline).items()):
++        print(f"task={tid}", *(f"{k}={v}" for k, v in fields.items()))
+     for e in timeline:
+         if e["name"] in ("marker", "slow_wake", "fault_freeze", "clock_end"):
+             a = e["args"]
+diff --git a/user/ext2bin/trace.cc b/user/ext2bin/trace.cc
+index 765f1098f..dba56f530 100644
+--- a/user/ext2bin/trace.cc
++++ b/user/ext2bin/trace.cc
+@@ -39,22 +39,25 @@ static bool snapshot(int fd, bool dump) {
+ }
+
+ extern "C" int main(int argc, char** argv) {
+-    char command[24]{};
++    char command[128]{};
+     const char* cmd = argc > 1 ? argv[1] : "";
+     const bool start = !strcmp(cmd, "start"), mark = !strcmp(cmd, "mark");
+     bool dump = !strcmp(cmd, "dump"), query = dump || !strcmp(cmd, "status");
+-    if (!(start && (argc == 2 || (argc == 3 && (!strcmp(argv[2], "fault") || !strcmp(argv[2], "tsc"))) ||
+-                    (argc == 4 && (!strcmp(argv[2], "wake") || !strcmp(argv[2], "ipc"))))) &&
+-        !(mark && argc == 3) && !(argc == 2 && (query || !strcmp(cmd, "stop") || !strcmp(cmd, "clear")))) {
+-        fprintf(stderr, "usage: trace start [tsc|fault|wake USEC|ipc N] | mark ID | status | stop | dump | clear\n");
++    const bool pmu = start && argc >= 4 && !strcmp(argv[argc-2], "pmu");
++    const int n = pmu ? argc-2 : argc;
++    if (!(start && (n == 2 || (n == 3 && (!strcmp(argv[2], "fault") || !strcmp(argv[2], "tsc"))) ||
++                    (n == 4 && (!strcmp(argv[2], "wake") || !strcmp(argv[2], "ipc"))))) &&
++        !(mark && n == 3) && !(n == 2 && (query || !strcmp(cmd, "stop") || !strcmp(cmd, "clear")))) {
++        fprintf(stderr, "usage: trace start [tsc|fault|wake USEC|ipc N] [pmu CPU[,CPU...]] | mark ID | status | stop | dump | clear\n");
+         return 2;
+     }
+-    if (argc > 2) {
+-        const char* arg = argv[argc - 1];
+-        int n = snprintf(command, sizeof(command), "%s %s", mark ? "mark" : argc == 3 ? "start" : !strcmp(argv[2], "ipc") ? "start ipc" : "start wake", arg);
+-        if (n < 0 || static_cast<size_t>(n) >= sizeof(command)) return 2;
+-        cmd = command;
++    size_t used = 0;
++    for (int i = 1; i < argc; ++i) {
++        int count = snprintf(command + used, sizeof(command) - used, "%s%s", i == 1 ? "" : " ", argv[i]);
++        if (count <= 0 || size_t(count) >= sizeof(command) - used) return 2;
++        used += count;
+     }
++    cmd = command;
+     int fd = open("/proc/trace", query ? O_RDONLY : O_WRONLY);
+     bool ok = fd >= 0 && (query ? snapshot(fd, dump) : write(fd, cmd, strlen(cmd)) == static_cast<ssize_t>(strlen(cmd)));
+     if (fd >= 0) close(fd);

@@ -705,6 +705,16 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-r
 build/test-hid-report | grep -v '^ok'
 rm -f build/test-hid-report
 
+if [[ -f scripts/pmu-report.cc && -f scripts/trace-report.py ]] && grep -q PmuSlice include/abi/trace.h; then
+    echo "=== Task PMU accounting and trace export (host) ==="
+    clang++ -std=c++20 -O2 -I. -Iinclude scripts/test-task-pmu.cc -o build/test-task-pmu
+    build/test-task-pmu
+    rm -f build/test-task-pmu
+    g++ -std=c++20 -O2 scripts/pmu-report.cc scripts/pmu-report-data.cc -o build/test-trace-pmu-report
+    PMU_REPORT=build/test-trace-pmu-report python3 scripts/test-trace-pmu.py
+    rm -f build/test-trace-pmu-report
+fi
+
 echo "=== Energy and idle state counters of Intel CPUs (host) ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
     -fno-sanitize-recover=undefined -Iinclude -Iuser -Ihwmon -I. -o build/test-cpu-power scripts/test-cpu-power.cc hwmon/cpu/intel_power.cc

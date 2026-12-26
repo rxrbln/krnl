@@ -540,6 +540,9 @@ struct HalOps {
     bool (*probe_read)(const void* va, uint64_t* out) = nullptr;
     // After the last cpu_start, every started CPU in the kernel: start code may lose its mappings or rights
     void (*cpus_started)() = nullptr;
+    // Raw general PMU group on the calling CPU, after successful setup.
+    // Instructions, cycles, reference cycles, LLC refs/misses, branches/misses.
+    bool (*task_pmu_read)(uint64_t* values) = nullptr;
 #ifdef KRNL_SELFTEST
     // TLB self-test (tlbtest): a global kernel mapping of one page, and its removal on this CPU only
     void* (*test_map_page)(PhysAddr pa) = nullptr;

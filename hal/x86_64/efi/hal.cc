@@ -1086,6 +1086,9 @@ void test_unmap_page(void* va) {
 }
 #endif
 
+extern "C" bool hal_rdpmc_group(uint64_t* values);
+extern "C" char hal_rdpmc_end[], hal_rdpmc_fault[];
+
 extern "C" int hal_probe_read(const void* va, uint64_t* out);
 extern "C" char hal_probe_insn[];
 bool probe_read(const void* va, uint64_t* out) { return hal_probe_read(va, out) == 0; }
@@ -3072,6 +3075,12 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             frame->rip = ip;
             return 0;
         }
+        if ((frame->vector == 13 || frame->vector == 6) &&
+            ip >= reinterpret_cast<uintptr_t>(hal_rdpmc_group) && ip < reinterpret_cast<uintptr_t>(hal_rdpmc_end) &&
+            *reinterpret_cast<const uint8_t*>(ip) == 0x0f && *reinterpret_cast<const uint8_t*>(ip + 1) == 0x33) {
+            frame->rip = reinterpret_cast<uintptr_t>(hal_rdpmc_fault);
+            return 0;
+        }
         if (ip == reinterpret_cast<uintptr_t>(hal_probe_insn) && frame->vector == 14) {
             frame->rip = reinterpret_cast<uintptr_t>(hal_rdmsr_fault); // returns 1
             return 0;
@@ -3271,6 +3280,7 @@ void hold_low_ram() {
         .tlb_flush_global_cpu = tlb_flush_global_cpu,
         .probe_read = probe_read,
         .cpus_started = cpus_started,
+        .task_pmu_read = hal_rdpmc_group,
 #ifdef KRNL_SELFTEST
         .test_map_page = test_map_page,
         .test_unmap_page = test_unmap_page,
