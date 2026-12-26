@@ -136,6 +136,7 @@ struct Frame {
 };
 
 struct MockRadio {
+    unsigned aid = 0;
     uint16_t cur_freq = 2412;
     uint8_t  bssid[6]{};
     bool     promisc_mgmt = false;
@@ -1017,6 +1018,7 @@ void test_wide_channels() {
         WifiSta sta;
         uint32_t rng = 123;
         init_sta(sta, mr, rng, mac);
+        sta.radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MockRadio*>(ctx)->aid = aid; };
         sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
         sta.radio.ampdu_64k = true;
         sta.radio.vht_tx_mcs9 = mcs9;
@@ -1057,6 +1059,7 @@ void test_wide_channels() {
         if (sta.phy == Phy::Vht) CHECK(sta.channel.vht_ampdu_exponent == 1);
         CHECK(sta.channel.ampdu_exponent == 3 && sta.channel.mpdu_spacing == 5);
         CHECK(sta.state == WifiState::kConnected);
+        CHECK(mr.aid == 3);
         CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
     }
 }

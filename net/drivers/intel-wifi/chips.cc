@@ -173,8 +173,8 @@ constexpr ChipInfo kChips[] = {
     // ---------------------------------------------------------------------
     // 4a. iwlwifi MVM Gen 1 FH (7000 / 8000 / 9000 series)
     // ---------------------------------------------------------------------
-    make_chip(0x08B1u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
-    make_chip(0x08B2u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
+    make_chip(0x08B1u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u, true),
+    make_chip(0x08B2u, "Intel Dual Band Wireless-AC 7260",    Family::kMvm, TransGen::kGen1, "iwlwifi-7260-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u, true),
     make_chip(0x08B3u, "Intel Dual Band Wireless-AC 3160",    Family::kMvm, TransGen::kGen1, "iwlwifi-3160-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x08B4u, "Intel Dual Band Wireless-AC 3160",    Family::kMvm, TransGen::kGen1, "iwlwifi-3160-",            14u, 17u, nullptr, 1u, 0u, 0u, 0u),
     make_chip(0x095Au, "Intel Dual Band Wireless-AC 7265",    Family::kMvm, TransGen::kGen1, "iwlwifi-7265D-",           22u, 29u, nullptr, 1u, 0u, 0u, 0u),

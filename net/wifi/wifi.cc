@@ -1066,6 +1066,7 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             }
         }
         s->assoc_id = rd_le16(f + 28) & 0x3FFFu;
+        if (s->radio.set_aid) s->radio.set_aid(s->radio.ctx, s->assoc_id);
         if (s->active_sec == WifiSec::kOpen || s->active_sec == WifiSec::kWep) {
             s->state = WifiState::kConnected;
             s->last_error = nullptr;

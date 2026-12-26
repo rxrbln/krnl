@@ -570,7 +570,7 @@ void init_gen1_scd(IwlTrans& tr) {
     }
     tr.write_prph(kPrphScdChainextEn, 0u);
     const uint32_t gp = tr.read_prph(kPrphScdGpCtrl);
-    tr.write_prph(kPrphScdGpCtrl, gp | kPrphScdGpCtrlAutoActive);
+    tr.write_prph(kPrphScdGpCtrl, gp | kPrphScdGpCtrlAutoActive | (tr.chip->is_7260() ? 1u : 0u));
     tr.write_prph(kPrphScdTxfact, 0xFFu);
 
     if (tr.grab_nic_access()) {
@@ -901,11 +901,11 @@ bool IwlTrans::alloc_rings() {
     txq[0].hw_qid = gen2 ? kCmdQueueGen2 : kCmdQueueGen1;
     txq[1].hw_qid = gen2 ? kDataQueueGen2 : kDataQueueGen1;
     txq[2].hw_qid = gen2 ? (kDataQueueGen2 + 1u) : 0u;
+    if (chip->uses_split_init()) txq[2].hw_qid = 10; // TID 0 aggregation, separate from management
     if (chip->is_8265()) {
         txq[0].hw_qid = 0; // DQA command queue
         txq[1].stride = txq[2].stride = 8192u; // Large VHT A-MSDUs
         txq[1].hw_qid = 5;
-        txq[2].hw_qid = 10; // DQA best-effort aggregation
         if (!alloc_or_zero_dma(nic, *ring, keep_warm_va, keep_warm_pa, 4096u)) return false;
     }
     rx_offset = 0;
@@ -931,7 +931,7 @@ bool IwlTrans::alloc_rings() {
     // Gen 1 HW expects 256 * 128B = 32 KiB TFD ring; Gen 2+ TFH uses kTxRingCount * 256B = 16 KiB
     const uint32_t tfd_ring_bytes = tfh ? (kTxRingCount * static_cast<uint32_t>(sizeof(TfhTfd)))
                                         : (kGen1HwTfdCount * static_cast<uint32_t>(sizeof(Gen1Tfd)));
-    const uint32_t num_txq = (gen2 || chip->is_8265()) ? 3u : 2u;
+    const uint32_t num_txq = (gen2 || chip->uses_split_init()) ? 3u : 2u;
     for (uint32_t q = 0u; q < num_txq; ++q) {
         if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, tfd_ring_bytes)) {
             return false;
@@ -1092,7 +1092,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
     const size_t sec_count = use_init ? fw.init_sec_count : fw.rt_sec_count;
     if (sec_count == 0u) return false;
 
-    wide_cmd = !chip->is_8265() && (fw.uses_wide_cmd || is_gen2_plus(chip));
+    wide_cmd = !chip->uses_split_init() && (fw.uses_wide_cmd || is_gen2_plus(chip));
     fw_alive = false;
 
     // Clear RF-kill / command-blocked handshake flags & pending interrupts
@@ -1165,7 +1165,8 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
                 if (!upload_gen1_section(*this, secs[i])) return false;
             }
 
-            w32(mmio, kCsrIntMask, kCsrIntIniMask);
+            // Poll the 7260 until wifi_create_nic claims its interrupt.
+            if (!chip->is_7260()) w32(mmio, kCsrIntMask, kCsrIntIniMask);
             w32(mmio, kCsrReset, 0u);
         }
     } else if (chip->trans == TransGen::kGen2) {
@@ -1372,7 +1373,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
             return false;
         }
 
-        if (!chip->is_8265() && (inta & kCsrIntBitAlive) != 0u) {
+        if (!chip->uses_split_init() && (inta & kCsrIntBitAlive) != 0u) {
             w32(mmio, kCsrInt, kCsrIntBitAlive);
             fw_alive = true;
             break;
@@ -1393,7 +1394,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         if (inta != 0u) {
             w32(mmio, kCsrInt, inta);
         }
-        if (chip->is_8265()) usr::sleep_ms(*ring, 1);
+        if (chip->uses_split_init()) usr::sleep_ms(*ring, 1);
         else delay_us(1000u);
     }
 
@@ -1560,7 +1561,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         return true;
     }
 
-    if (chip->is_8265()) {
+    if (chip->is_8265() || chip->mvm_aggregation) {
         usr::KlogLine(*ring).s("iwlwifi: command timeout ").x(cmd_id, 4);
     }
     ++cmd_err;
@@ -1697,8 +1698,8 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             abi::wr_le16(tfd->tbs[tb_idx].hi_n_len, hi_n_len);
         };
 
-        if (chip->is_8265()) {
-            // API 36 fetches the scratch area first, then the rest of the
+        if (chip->uses_split_init()) {
+            // Gen 1 MVM fetches the scratch area first, then the rest of the
             // command and MAC header, followed by the payload.
             if (frame_len < 2 || hdr_len != 56u) return false;
             const uint32_t mac_len = wifi::ieee80211_hdr_len(abi::rd_le16(frame80211));
@@ -1793,7 +1794,7 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     q.write_ptr = (hw_idx + 1u) & ring_mask;
     q.seq = seq;
     // Publish a batch of aggregate descriptors together at net-srv's TX kick.
-    if (!(chip->is_8265() && txq_idx == 2u)) write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
+    if (!(chip->uses_split_init() && txq_idx == 2u)) write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
     ++tx_pkts;
     return true;
 }
@@ -1840,7 +1841,7 @@ bool IwlTrans::pop_rx(RxPacket& out) {
     rx_offset = 0;
     // FH can pack several notifications into one RBD. Keep hardware ownership
     // withheld until the consumer has finished with the final payload.
-    if (chip->is_8265() && frame_len >= 4u && next + 8u <= kRxBufSize) {
+    if ((chip->is_8265() || chip->mvm_aggregation) && frame_len >= 4u && next + 8u <= kRxBufSize) {
         const uint32_t len = abi::rd_le32(rx_bufs_va + slot * kRxBufSize + next) & kFhRscsrFrameSizeMask;
         if (len >= 4u && next + 4u + len <= kRxBufSize) rx_offset = next;
     }
@@ -1867,7 +1868,7 @@ void IwlTrans::repost_rx(uint32_t slot) {
     if (rx_offset && slot == rx_read) return;
 
     const uint64_t buf_pa = rx_bufs_pa + static_cast<uint64_t>(slot) * kRxBufSize;
-    if (chip->is_8265()) __builtin_memset(rx_bufs_va + slot * kRxBufSize, 0, kRxBufSize);
+    if (chip->is_8265() || chip->mvm_aggregation) __builtin_memset(rx_bufs_va + slot * kRxBufSize, 0, kRxBufSize);
     else abi::wr_le32(rx_bufs_va + slot * kRxBufSize, kFhRscsrFrameInvalid);
 
     const uint32_t bd_idx = rx_write & (kRxRingCount - 1u);
@@ -1915,7 +1916,7 @@ void IwlTrans::ack_irq() {
 void IwlTrans::tx_poll() {
     if (!mmio || !fw_alive) return;
 
-    if (!is_gen2_plus(chip) && !chip->is_8265() && txq[1].read_ptr != txq[1].write_ptr) {
+    if (!is_gen2_plus(chip) && !chip->uses_split_init() && txq[1].read_ptr != txq[1].write_ptr) {
         const uint32_t rd = read_prph(kPrphScdQueueRdptrBase + 4u * txq[1].hw_qid);
         if (!is_hw_error_val(rd)) {
             txq[1].read_ptr = rd & (kGen1HwTfdCount - 1u);

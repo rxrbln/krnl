@@ -331,6 +331,9 @@ constexpr uint32_t kTxBufSize       = 2048u;
 constexpr uint32_t k8265BufferSize     = 4096u; // PHY DB records exceed 2 KiB, TFD length is 12 bits
 constexpr uint32_t kCmdMaxPayload   = 1024u;
 
+constexpr uint32_t kRxStatusCrcOk     = 1u << 0;
+constexpr uint32_t kRxStatusOverrunOk = 1u << 1;
+
 // Command ID packing: group in bits 8..15, opcode in bits 0..7
 constexpr uint16_t make_cmd_id(uint8_t group, uint8_t cmd) {
     return static_cast<uint16_t>((static_cast<uint16_t>(group) << 8) | cmd);
@@ -353,6 +356,16 @@ struct RxPacket {
     const uint8_t* payload = nullptr;
     uint32_t       payload_len = 0;
     uint32_t       slot = 0;
+
+    // Legacy FH notifications have a four-byte MPDU header, then the frame
+    // without FCS, followed by a little-endian receive status word.
+    bool gen1_short_control() const {
+        constexpr unsigned header = 4, frame = 10;
+        if (!payload || payload_len < header + frame + 4 || abi::rd_le16(payload) != frame) return false;
+        const auto fc = payload[header];
+        constexpr uint32_t good = kRxStatusCrcOk | kRxStatusOverrunOk;
+        return (fc == 0xC4 || fc == 0xD4) && (abi::rd_le32(payload + header + frame) & good) == good;
+    }
 };
 
 // =========================================================================

@@ -182,8 +182,6 @@ constexpr uint16_t kTlcNonHtRates2G      = 0x0FFFu; // CCK 1..11 + OFDM 6..54 Mb
 constexpr uint16_t kTlcNonHtRates5G      = 0x0FF0u; // OFDM 6..54 Mbps
 
 // RX MPDU flags & status (fw/api/rx.h)
-constexpr uint32_t kRxStatusCrcOk        = 1u << 0;
-constexpr uint32_t kRxStatusOverrunOk    = 1u << 1;
 constexpr uint8_t  kRxMflg1MicCrcMask    = 0xF0u;
 constexpr uint8_t  kRxMflg2Pad           = 0x20u;
 
@@ -949,6 +947,9 @@ struct MvmMldDev {
     bool            promisc_mgmt = true;
     bool            radio_on = true;
     bool            associated = false;
+    uint16_t        aid = 0;
+    uint32_t        rx_gp2 = 0;
+    MacDataSta      timing{};
     bool            phy_added = false;
     bool            mac_added = false;
     bool            link_added = false;
@@ -986,6 +987,7 @@ struct MvmMldDev {
     // RX / TX diagnostics
     uint32_t        rx_ok = 0;
     uint32_t        rx_err = 0;
+    uint32_t        rx_control = 0;
     uint32_t        tx_sub = 0;
     uint32_t        tx_done = 0;
     uint32_t        notif_cnt = 0;
@@ -1082,7 +1084,7 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
                 d->alive_ok = (status == kAliveStatusOk);
                 if (flags & kAliveFlgRfKill) d->trans.rf_killed = true;
             } else {
-                d->alive_ok = !d->chip->is_8265();
+                d->alive_ok = !d->chip->uses_split_init();
             }
             d->got_alive = true;
             d->trans.fw_alive = d->alive_ok;
@@ -1111,7 +1113,7 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
                 const unsigned qid = (pkt.seq >> 8) & 31u;
                 const auto* end = pkt.payload + pkt.payload_len;
                 const bool ack = end[-8] == 1 || end[-8] == 2;
-                if (qid == d->trans.txq[2].hw_qid) {
+                if (d->trans.txq[2].tfd_va && qid == d->trans.txq[2].hw_qid) {
                     if (pkt.payload[0] > 1) ++ac.ba.tx_batches;
                     else d->tx_done += ac.reclaim(d->trans.txq[2], end[-4], ack, pkt.payload[3]);
                     break;
@@ -1142,7 +1144,7 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
         }
         case kCmdBaNotif:
             if (d->ac && pkt.payload_len >= 26 && pkt.payload[8] == kStaIdAp && !pkt.payload[9] &&
-                abi::rd_le16(pkt.payload + 20) == d->trans.txq[2].hw_qid) {
+                d->trans.txq[2].tfd_va && abi::rd_le16(pkt.payload + 20) == d->trans.txq[2].hw_qid) {
                 ++d->ac->ba.notifications;
                 unsigned sent = pkt.payload[24], acked = pkt.payload[25];
                 d->tx_done += d->ac->reclaim(d->trans.txq[2], pkt.payload[22], acked != 0,
@@ -1169,7 +1171,10 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
         case kCmdRxPhy:
             if (pkt.payload && pkt.payload_len >= sizeof(RxPhyInfo)) {
                 const uint32_t rate = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, rate_n_flags));
-                if (d->ac) d->ac->pending_rx = rate;
+                if (d->ac) {
+                    d->ac->pending_rx = rate;
+                    d->rx_gp2 = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, system_timestamp));
+                }
                 const uint32_t energy = abi::rd_le32(pkt.payload + offsetof(RxPhyInfo, non_cfg_phy) + 4u);
                 d->last_phy_rssi = decode_rssi_dbm(static_cast<uint8_t>(energy & 0xFFu),
                                                    static_cast<uint8_t>((energy >> 8) & 0xFFu));
@@ -1230,7 +1235,7 @@ bool query_nvm_access_mac(MvmMldDev* d, uint8_t out_mac[6]) {
     uint32_t resp_len = 0;
 
     // 1) Try MAC_OVERRIDE section (8000/9000 family: word 1 = byte offset 2, native byte order)
-    {
+    if (!d->chip->is_7260()) {
         NvmAccessCmd cmd{};
         cmd.op_code = kNvmReadOp;
         cmd.target  = 0u;
@@ -1319,9 +1324,12 @@ void query_nvm_get_info(MvmMldDev* d) {
     }
 }
 
-bool read_8265_channels(MvmMldDev* d) {
+bool read_gen1_channels(MvmMldDev* d) {
     NvmAccessCmd reg{};
-    reg.type = abi::cpu_to_le16(3); // regulatory section
+    // The 7260 stores its channel table at word 0x20 of the software section.
+    const bool ac7260 = d->chip->is_7260();
+    reg.type = abi::cpu_to_le16(ac7260 ? 1 : 3);
+    reg.offset = abi::cpu_to_le16(ac7260 ? 0x40 : 0);
     reg.length = abi::cpu_to_le16(128);
     uint8_t response[sizeof(NvmAccessRespHdr) + 128]{};
     uint32_t size = sizeof(response);
@@ -1332,8 +1340,9 @@ bool read_8265_channels(MvmMldDev* d) {
     const auto* flags = response + sizeof(NvmAccessRespHdr);
     for (uint16_t freq : kFreqsDual) {
         const unsigned ch = freq_to_channel(freq);
-        // NVM includes ch 14 and reserved slots between 64 and 100.
-        const unsigned idx = ch < 14 ? ch - 1 : ch < 149 ? 14 + (ch - 36) / 4 : 42 + (ch - 149) / 4;
+        // The 7260 omits the reserved slots between channels 64 and 100.
+        unsigned idx = ch < 14 ? ch - 1 : ch < 149 ? 14 + (ch - 36) / 4 : 42 + (ch - 149) / 4;
+        if (ac7260 && ch >= 100) idx -= 8;
         if (idx >= len / 2) continue;
         const uint16_t f = abi::rd_le16(flags + 2 * idx);
         if ((f & 1u) && (ch > 14 || (f & 8u))) {
@@ -1344,7 +1353,7 @@ bool read_8265_channels(MvmMldDev* d) {
     return d->nvm_freq_count != 0;
 }
 
-bool prepare_8265(MvmMldDev* d, const FwImage& fw) {
+bool prepare_gen1_image(MvmMldDev* d, const FwImage& fw) {
     auto& tr = d->trans;
     const uint32_t phy = fw.phy_cfg;
     const uint32_t radio = ((phy & 3u) << 10) | ((phy & 12u) << 12) | ((phy & 48u) << 8);
@@ -1353,35 +1362,38 @@ bool prepare_8265(MvmMldDev* d, const FwImage& fw) {
     return tr.alloc_rings();
 }
 
-bool boot_8265_image(MvmMldDev* d, const FwImage& fw, FwImgKind kind) {
+bool boot_gen1_image(MvmMldDev* d, const FwImage& fw, FwImgKind kind) {
     auto& tr = d->trans;
     const bool init = kind == FwImgKind::kInit;
     const auto& image = init ? fw.init_paging : fw.rt_paging;
-    if (!image.css.len || image.css.len > 4096 || !image.pages.len ||
-        image.pages.len != fw.paging_size || (fw.paging_size & 4095u)) return false;
+    if (d->chip->is_8265() && (!image.css.len || image.css.len > 4096 || !image.pages.len ||
+        image.pages.len != fw.paging_size || (fw.paging_size & 4095u))) return false;
     d->got_alive = false;
     d->alive_ok = false;
     if (!tr.start_fw(fw, kind) || !d->got_alive || !d->alive_ok) return false;
-    usr::KlogLine(*tr.ring).s("iwlwifi: 8265 ALIVE ").s(init ? "INIT" : "REGULAR");
+    usr::KlogLine(*tr.ring).s("iwlwifi: ").s(d->chip->is_7260() ? "7260" : "8265").s(init ? " ALIVE INIT" : " ALIVE REGULAR");
 
-    // The first page authenticates the image. The remaining pages are
-    // addressed in 32 KiB blocks and must remain mapped until reset.
-    const uint32_t blocks = (fw.paging_size - 1u) / 32768u + 1u;
-    if (blocks > 32 || 4096u + blocks * 32768u > tr.fw_dma_bytes || (tr.fw_dma_pa & 4095u)) return false;
-    __builtin_memset(tr.fw_dma_va, 0, tr.fw_dma_bytes);
-    __builtin_memcpy(tr.fw_dma_va, image.css.data, image.css.len);
-    __builtin_memcpy(tr.fw_dma_va + 4096, image.pages.data, image.pages.len);
-    uint32_t pages[36]{};
-    pages[0] = abi::cpu_to_le32(0x300u | (((fw.paging_size - 1u) / 4096u) % 8u + 1u));
-    pages[1] = abi::cpu_to_le32(15);
-    pages[2] = abi::cpu_to_le32(blocks);
-    pages[3] = abi::cpu_to_le32(tr.fw_dma_pa >> 12);
-    for (unsigned i = 0; i < blocks; ++i)
-        pages[4 + i] = abi::cpu_to_le32((tr.fw_dma_pa >> 12) + 1u + i * 8u);
-    if (!tr.send_cmd(0x014F, pages, sizeof(pages))) return false;
+    if (d->chip->is_8265()) {
+        // The first page authenticates the image. The remaining pages are
+        // addressed in 32 KiB blocks and must remain mapped until reset.
+        const uint32_t blocks = (fw.paging_size - 1u) / 32768u + 1u;
+        if (blocks > 32 || 4096u + blocks * 32768u > tr.fw_dma_bytes || (tr.fw_dma_pa & 4095u)) return false;
+        __builtin_memset(tr.fw_dma_va, 0, tr.fw_dma_bytes);
+        __builtin_memcpy(tr.fw_dma_va, image.css.data, image.css.len);
+        __builtin_memcpy(tr.fw_dma_va + 4096, image.pages.data, image.pages.len);
+        uint32_t pages[36]{};
+        pages[0] = abi::cpu_to_le32(0x300u | (((fw.paging_size - 1u) / 4096u) % 8u + 1u));
+        pages[1] = abi::cpu_to_le32(15);
+        pages[2] = abi::cpu_to_le32(blocks);
+        pages[3] = abi::cpu_to_le32(tr.fw_dma_pa >> 12);
+        for (unsigned i = 0; i < blocks; ++i)
+            pages[4 + i] = abi::cpu_to_le32((tr.fw_dma_pa >> 12) + 1u + i * 8u);
+        if (!tr.send_cmd(0x014F, pages, sizeof(pages))) return false;
+    }
 
     if (init) {
-        if (!tr.read_eeprom_mac(d->mac) || !read_8265_channels(d)) return false;
+        const bool have_mac = d->chip->is_7260() ? query_nvm_access_mac(d, d->mac) : tr.read_eeprom_mac(d->mac);
+        if (!have_mac || !read_gen1_channels(d)) return false;
     }
     if (!(r32(tr.mmio, kCsrGpCntrl) & kCsrGpHwRfKillSw)) return false;
     const uint32_t ant = abi::cpu_to_le32(d->valid_tx_ant);
@@ -1407,6 +1419,7 @@ bool boot_8265_image(MvmMldDev* d, const FwImage& fw, FwImgKind kind) {
         return done && !d->phy_db_error && !d->phy_db.empty();
     }
     d->phy_db.reset();
+    if (d->chip->is_7260()) return true; // Fixed queues, no DQA.
     DqaEnableCmd dqa{};
     dqa.cmd_queue = abi::cpu_to_le32(tr.txq[0].hw_qid);
     return tr.send_cmd(make_cmd_id(kGrpDataPath, kDpDqaEnable), &dqa, sizeof(dqa));
@@ -1419,13 +1432,14 @@ bool boot_firmware(MvmMldDev* d, const FwImage& fw) {
     if (fw_tx_ant) d->valid_tx_ant = fw_tx_ant;
     if (fw_rx_ant) d->valid_rx_ant = fw_rx_ant;
 
-    if (d->chip->is_8265()) {
-        if (!fw.has_init || fw.num_cpus != 2 || !fw.phy_cfg || !prepare_8265(d, fw) ||
-            !boot_8265_image(d, fw, FwImgKind::kInit)) return false;
+    if (d->chip->uses_split_init()) {
+        const unsigned cpus = d->chip->is_7260() ? 1u : 2u;
+        if (!fw.has_init || fw.num_cpus != cpus || !fw.phy_cfg) return false;
+        if (!prepare_gen1_image(d, fw) || !boot_gen1_image(d, fw, FwImgKind::kInit)) return false;
         d->trans.apm_stop();
         // Reset destroys FH state. Reuse the mappings but reset descriptor
         // contents, consumer indices and queue bases before loading runtime.
-        return d->trans.apm_init() && prepare_8265(d, fw) && boot_8265_image(d, fw, FwImgKind::kRegular);
+        return d->trans.apm_init() && prepare_gen1_image(d, fw) && boot_gen1_image(d, fw, FwImgKind::kRegular);
     }
     if (fw.has_init) {
         // Split INIT + REGULAR firmware (Gen 1: 7000/8000/9000)
@@ -1562,10 +1576,15 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
                  kMacFilterInBeacon | kMacFilterInCtrlMgmt;
     if (d->ccmp_key) f &= ~kMacFilterDisDecrypt;
     if (d->promisc_mgmt) f |= kMacFilterInPromisc;
+    // Keep the 7260's scan and handshake filters until the pairwise key
+    // is installed. API 17 can fault on other stations' aggregated traffic
+    // when all data and control frames are forwarded to the host.
+    if (d->chip->is_7260() && d->ccmp_key) f &= ~(kMacFilterInPromisc | kMacFilterInCtrlMgmt);
     if (!d->radio_on) f = 0u;
     cmd.filter_flags = abi::cpu_to_le32(f);
 
-    cmd.qos_flags = abi::cpu_to_le32(kMacQosFlgUpdateEdca);
+    const bool beacon_timing = d->chip->mvm_aggregation && !d->chip->is_8265();
+    cmd.qos_flags = abi::cpu_to_le32(kMacQosFlgUpdateEdca | (beacon_timing ? 2u : 0u));
     fill_default_edca(cmd.ac, false, d->chip->trans);
 
     cmd.sta.is_assoc      = abi::cpu_to_le32(d->associated ? 1u : 0u);
@@ -1574,6 +1593,7 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     cmd.sta.listen_interval = abi::cpu_to_le32(1u);
     cmd.sta.assoc_id      = abi::cpu_to_le32(d->associated ? 1u : 0u);
 
+    if (d->timing.is_assoc && d->associated) cmd.sta = d->timing;
     return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdMacContext), &cmd, sizeof(cmd));
 }
 
@@ -2217,11 +2237,13 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d || !bssid) return;
 
+    d->aid = 0;
+    d->timing = {};
     const bool valid = nic_mac_valid(bssid);
     if (!valid) {
         // WifiSta queues DEAUTH immediately before clearing the BSSID.
-        // Give queue 5 a bounded chance to finish before removing its station.
-        if (d->chip->is_8265() && d->ap_sta_added) {
+        // Give the data queue a bounded chance to finish before removing its station.
+        if (d->ac && d->ap_sta_added) {
             auto& tr = d->trans;
             const auto& q = tr.txq[1];
             for (unsigned ms = 0; ms < 50 && q.read_ptr != q.write_ptr; ++ms) {
@@ -2304,7 +2326,7 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
         d->ap_txq_ready = configure_tx_queue_gen2_plus(d, 2u, 1u << kStaIdAp, kTidNonQos);
     }
 
-    if (d->chip->is_8265()) {
+    if (d->ac) {
         if (d->ap_sta_added) mvm_start_time_event(d, 900u, 0u);
         return;
     }
@@ -2317,8 +2339,8 @@ void mvm_mld_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return;
     // WifiSta selects the filter before AUTH. No association ID has been
-    // negotiated yet, so leave the 8265 MAC in its unassociated context.
-    if (d->chip->is_8265()) return;
+    // negotiated yet, so wait for the response AID and the next TIM beacon.
+    if (d->ac || d->chip->mvm_aggregation) return;
     d->promisc_mgmt = promisc_mgmt;
 
     const bool have_bssid = nic_mac_valid(d->cur_bssid);
@@ -2421,13 +2443,16 @@ bool configure_gen1_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     if (win > (tx ? ba.tx_window : ba.capacity())) return false;
     auto& ac = *d->ac;
     auto& tr = d->trans;
+    // v7 shares the fields used here through tfd_queue_msk, but lacks rx_ba_window.
+    static_assert(offsetof(AddStaCmdV10, rx_ba_window) == sizeof(AddStaCmdV7));
+    const auto sta_size = d->chip->is_7260() ? sizeof(AddStaCmdV7) : sizeof(AddStaCmdV10);
     AddStaCmdV10 sta{};
     sta.add_modify = kStaModeModify;
     if (!tx) {
         sta.modify_mask = win ? 8 : 16; // add/remove immediate BA, TID zero
         sta.add_immediate_ba_ssn = abi::cpu_to_le16(ssn);
         sta.rx_ba_window = abi::cpu_to_le16(win);
-        return tr.send_cmd(kCmdAddSta, &sta, sizeof(sta));
+        return tr.send_cmd(kCmdAddSta, &sta, sta_size);
     }
     auto& q = tr.txq[2];
     ScdTxqCfgCmd cfg{};
@@ -2464,7 +2489,11 @@ bool configure_gen1_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     const unsigned flags = (ch.mpdu_spacing << 23) | ((exponent < 3 ? exponent : 3u) << 19);
     sta.station_flags = abi::cpu_to_le32(flags);
     sta.station_flags_msk = abi::cpu_to_le32((7u << 23) | (7u << 19));
-    bool ok = tr.send_cmd(kCmdAddSta, &sta, sizeof(sta));
+    uint8_t status[4]{};
+    uint32_t len = sizeof(status);
+    const bool ok = d->chip->is_7260()
+        ? tr.send_cmd(kCmdAddSta, &sta, sta_size, status, &len) && len == sizeof(status) && status[0] == 1
+        : tr.send_cmd(kCmdAddSta, &sta, sta_size);
     if (win && ok) return true;
     cfg = {};
     cfg.scd_queue = q.hw_qid;
@@ -2482,12 +2511,12 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
     const bool is_bcast = (frame[4] & 1u) != 0u;
     const bool have_bssid = nic_mac_valid(d->cur_bssid);
     const bool is_ap_unicast = (!is_bcast && have_bssid);
-    // DQA queue 5 belongs to the selected AP. Scan passively until ADD_STA.
-    if (d->chip->is_8265() && (!d->ap_sta_added || __builtin_memcmp(frame + 4, d->cur_bssid, 6))) return false;
-    const bool use_data_rate = (!is_mgmt && is_ap_unicast && d->associated);
-    const bool use_fw_rs     = (use_data_rate && d->rate_scale_ready);
+    // Wait for ADD_STA before sending to the selected AP.
+    if (d->ac && (!d->ap_sta_added || __builtin_memcmp(frame + 4, d->cur_bssid, 6))) return false;
+    const bool ax = d->chip->is_ax200() && d->chip->mvm_aggregation;
+    const bool use_data_rate = !is_mgmt && is_ap_unicast && (d->associated || (ax && d->aid));
+    const bool use_fw_rs = use_data_rate && !d->ac && d->rate_scale_ready && (!ax || (fc & 0x80u));
 
-    // Queue 2 carries 8265 aggregates or Gen 2+ per-station data.
     const bool qos = d->ac && !is_mgmt && (fc & 0x80u);
     const bool aggregate = qos && d->ac->ba.tx;
     const bool per_sta = d->chip->trans >= TransGen::kGen2 && is_ap_unicast && d->ap_txq_ready;
@@ -2516,7 +2545,7 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt,
         hdr.data_retry_limit   = is_mgmt ? 7u : 15u;
         hdr.tid_tspec          = is_mgmt ? kTidMgmt : kTidNonQos;
         hdr.pm_frame_timeout   = abi::cpu_to_le16(is_mgmt ? 2u : 0u);
-        if (d->chip->is_8265()) {
+        if (d->ac) {
             auto& ac = *d->ac;
             auto& q = d->trans.txq[txq_idx];
             if (aggregate) {
@@ -2667,18 +2696,37 @@ bool mvm_mld_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
 
         if (pkt.group_id == kGrpLegacy && pkt.cmd_id == kCmdRxMpdu) {
             if (decode_rx_mpdu(d, pkt, frame_out, len_out, rssi_dbm_out)) {
+                if (d->aid && !d->associated && *len_out >= 36 &&
+                    (*frame_out)[0] == 0x80 && !__builtin_memcmp(*frame_out + 16, d->cur_bssid, 6)) {
+                    const auto* b = *frame_out;
+                    for (size_t i = 36; i + 2 <= *len_out; i += 2 + b[i+1]) {
+                        if (i + 2 + b[i+1] > *len_out) break;
+                        if (b[i] != 5 || b[i+1] < 4 || !b[i+3]) continue;
+                        const uint32_t interval = abi::rd_le16(b + 32);
+                        if (!interval || b[i+2] >= b[i+3]) break;
+                        const uint32_t delta = interval * b[i+2] * 1024u;
+                        const uint32_t gp2 = d->ac ? d->rx_gp2 : abi::rd_le32(pkt.payload + offsetof(RxMpduDescV1, gp2_on_air_rise));
+                        auto& t = d->timing;
+                        t.bi = abi::cpu_to_le32(interval);
+                        t.dtim_interval = abi::cpu_to_le32(interval * b[i+3]);
+                        t.dtim_time = abi::cpu_to_le32(gp2 + delta);
+                        t.dtim_tsf = abi::cpu_to_le64(abi::rd_le64(b + 24) + delta);
+                        t.assoc_beacon_arrive_time = abi::cpu_to_le32(gp2);
+                        t.assoc_id = abi::cpu_to_le32(d->aid);
+                        t.listen_interval = abi::cpu_to_le32(1);
+                        t.is_assoc = abi::cpu_to_le32(1);
+                        break;
+                    }
+                }
                 ++d->rx_ok;
                 *token_out = pkt.slot;
                 return true;
             }
-            // Short CTS/ACK control frames are valid, but WifiSta only
-            // consumes management and data. Do not count these as bad MPDUs.
-            if (d->chip->is_8265() && pkt.payload_len >= 18 && abi::rd_le16(pkt.payload) == 10) {
-                const auto fc = pkt.payload[4];
-                if (fc == 0xC4 || fc == 0xD4) {
-                    d->trans.repost_rx(pkt.slot);
-                    continue;
-                }
+            // WifiSta consumes management and data, not short CTS/ACK frames.
+            if (d->chip->uses_split_init() && pkt.gen1_short_control()) {
+                ++d->rx_control;
+                d->trans.repost_rx(pkt.slot);
+                continue;
             }
             ++d->rx_err;
             d->trans.repost_rx(pkt.slot);
@@ -2693,7 +2741,14 @@ bool mvm_mld_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
 
 void mvm_mld_rx_repost(void* ctx, uint32_t token) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    if (d) d->trans.repost_rx(token);
+    if (!d) return;
+    d->trans.repost_rx(token);
+    // Return the beacon buffer before submitting a synchronous command.
+    if (d->timing.is_assoc && !d->associated) {
+        d->associated = true;
+        if (!mvm_send_mac_ctx(d, kCtxtActionModify)) d->associated = false;
+        else if (!d->ac) stop_channel_protection(d);
+    }
 }
 
 void mvm_mld_ack_irq(void* ctx) {
@@ -2744,12 +2799,14 @@ void mvm_mld_diag(void* ctx, char* buf, size_t max_len) {
         app_s(" cmd="); app_u(d->trans.cmd_ok); app_s("/"); app_u(d->trans.cmd_err);
         app_s(" rx80="); app_u(d->ac->rx80);
         app_s(" rxerr="); app_u(d->rx_err);
+        app_s(" ctl="); app_u(d->rx_control);
         buf[n] = '\0';
         return;
     }
     app_s(" g"); app_u(static_cast<uint32_t>(d->chip->trans));
     app_s(" api="); app_u(d->fw_api_ver);
     app_s(" rx="); app_u(d->rx_ok); app_s("/"); app_u(d->rx_err);
+    if (d->rx_control) { app_s(" ctl="); app_u(d->rx_control); }
     app_s(" tx="); app_u(d->tx_sub); app_s("/"); app_u(d->tx_done);
     app_s(" cmd="); app_u(d->trans.cmd_ok); app_s("/"); app_u(d->trans.cmd_err);
     app_s(" irq="); app_u(d->trans.irq_count);
@@ -2853,9 +2910,9 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     d->trans.wide_cmd = (chip.trans >= TransGen::kGen2 || chip.family == Family::kMld || fw.uses_wide_cmd);
 
     // Initial PRPH/OTP MAC attempt (may succeed immediately on Gen 2/3/4)
-    if (!chip.is_8265()) (void)d->trans.read_eeprom_mac(d->mac);
+    if (!chip.uses_split_init()) (void)d->trans.read_eeprom_mac(d->mac);
 
-    if (!chip.is_8265() && !d->trans.alloc_rings()) {
+    if (!chip.uses_split_init() && !d->trans.alloc_rings()) {
         usr::KlogLine(ring).s("iwlwifi: alloc_rings failed for ").s(chip.name);
         return fail_cleanup();
     }
@@ -2930,11 +2987,18 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
             ac.base_rate = ac.rate.index;
             __builtin_memset(ac.sent, 0xff, sizeof(ac.sent));
         };
+        if (chip.is_7260()) {
+            if (d->fw_api_ver == 17) d->sta_key_size = 64;
+            radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MvmMldDev*>(ctx)->aid = aid; };
+        }
         d->ac->single_ant = (d->valid_tx_ant & 1) ? 1 : 2;
         radio.limit_channel = [](void* ctx, uint16_t freq, wifi::Channel& ch) {
             const auto* dev = static_cast<MvmMldDev*>(ctx);
             ac8265::limit_channel(ch, freq, dev->valid_tx_ant & dev->valid_rx_ant,
                                   dev->nvm_freqs, dev->nvm_flags, dev->nvm_freq_count);
+            // Two-stream HT on the 7260 stalls under sustained 2.4 GHz traffic.
+            // Keep both chains available for 5 GHz VHT.
+            if (dev->chip->is_7260() && freq < 3000) ch.streams = 1;
         };
         radio.set_phy = [](void* ctx, wifi::Phy mode, const wifi::Channel& ch) {
             auto* dev = static_cast<MvmMldDev*>(ctx);
@@ -2942,13 +3006,16 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
             if (ch.width != 20 && !phy_ctxt_apply(dev, dev->cur_freq_mhz, kCtxtActionModify, ch)) return false;
             ac.channel = ch;
             if (ch.width != 20 || ch.streams != 1) {
-                AddStaCmdV10 sta{};
-                sta.add_modify = kStaModeModify;
-                sta.sta_id = kStaIdAp;
-                sta.station_flags_msk = abi::cpu_to_le32(0x3c000000u);
-                sta.station_flags = abi::cpu_to_le32((ac8265::width_code(ch.width) << 26) |
-                                                     ((ch.streams - 1u) << 28));
-                if (!dev->trans.send_cmd(kCmdAddSta, &sta, sizeof(sta))) return false;
+                auto modify = [&](auto sta) {
+                    sta.add_modify = kStaModeModify;
+                    sta.sta_id = kStaIdAp;
+                    sta.station_flags_msk = abi::cpu_to_le32(0x3c000000u);
+                    sta.station_flags = abi::cpu_to_le32((ac8265::width_code(ch.width) << 26) |
+                                                         ((ch.streams - 1u) << 28));
+                    return dev->trans.send_cmd(kCmdAddSta, &sta, sizeof(sta));
+                };
+                const bool ok = dev->chip->is_7260() ? modify(AddStaCmdV7{}) : modify(AddStaCmdV10{});
+                if (!ok) return false;
             }
             ac.phy = mode;
             ac.fw_tx = ac.fw_rx = ac.rx80 = 0;
@@ -3021,7 +3088,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     tmp_nic->dma = nullptr;
     usr::free(tmp_nic);
     d->trans.nic = nic;
-    if (chip.is_8265() && nic->irq_id) {
+    if ((chip.is_7260() || chip.is_8265()) && nic->irq_id) {
         // The command and firmware paths poll before wifi_create_nic claims
         // the line. Wake net-srv for RX (including TX replies) only after
         // ownership is established. A failed claim leaves polling enabled.

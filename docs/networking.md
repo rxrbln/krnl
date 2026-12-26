@@ -578,11 +578,30 @@ loses frames. `linux_ref.sh` there renews the comparison from a Linux source tre
 ### Intel Wireless-AC 8265
 
 The Intel Wireless-AC 8265 (`8086:24fd`, `iwlmvm`) uses API 36 firmware.
-If the firmware becomes available after the initial probe, place
-`iwlwifi-8265-36.ucode` in `/lib/firmware` and rescan the devices.
+The Intel Dual Band Wireless-AC 7260 (`8086:08b1`, `8086:08b2`) looks for
+`iwlwifi-7260-17.ucode` first, then tries APIs 16 through 14. The 8265
+uses `iwlwifi-8265-36.ucode`. For each filename the driver
+checks `/nfs/firmware`, `/lib/firmware` and `/ext2/lib/firmware` in order.
+
+The 7260 boots its INIT image to read the MAC address and channel table
+and collect calibration data. After a reset the driver loads the regular
+image and restores calibration. Look for `7260 ALIVE INIT` and
+`7260 ALIVE REGULAR` in `dmesg`.
+
+With API 17 the 7260 encrypts and authenticates pairwise CCMP traffic in
+hardware. The station checks packet numbers after reordering and validates
+group traffic in software. Earlier firmware versions use software CCMP.
+In `hw_diag`, `ccmp_tx` counts submissions and `ccmp_rx` counts frames
+verified by hardware. The `bad` and `sw` counters track rejected frames
+and pairwise frames passed to software for authentication.
+
+If the firmware becomes available after the initial probe, rescan the
+adapter using its slot from `/dev/pci` (here `08:00.0`). Check that the
+interface appears before starting a wireless scan.
 
 ```
-echo scan > /dev/net/ctl
+echo scan 08:00.0 > /dev/net/ctl
+cat /dev/net/interfaces
 echo scan > /dev/net/wlan0/ctl
 cat /dev/net/wlan0/scan
 cat /dev/net/wlan0/status
@@ -593,11 +612,13 @@ When choosing between matching networks, it adds 6 dB to the score of a
 5 GHz AP at −67 dBm or better, increasing to 15 dB at −50 dBm or better.
 The reported signal strength is unchanged.
 
-On open and WPA2-CCMP networks with WMM, the 8265 supports HT20/40
+On open and WPA2-CCMP networks with WMM, the 7260 and 8265 support HT20/40
 and, on 5 GHz, VHT20/40/80. The AP's operation elements and the card's
 channel permissions limit the width. Two streams require both antenna
 chains, compatible MCS maps and disabled spatial multiplexing power save
-at the AP. Other connections can use one stream or legacy OFDM.
+at the AP. The 7260 uses one stream on 2.4 GHz because sustained two-stream
+transfers stalled in testing. On 5 GHz it can use both streams.
+Other connections can use one stream or legacy OFDM.
 
 Transmit rate selection uses long guard intervals and starts at one
 stream, MCS 0–7. It then probes two streams at MCS 4–7 per stream,
@@ -606,8 +627,12 @@ advertises short guard interval reception at 80 MHz.
 Eight clean completions trigger a faster probe. A failed probe or
 repeated retries lower the rate. Management uses the lowest common OFDM rate.
 
-The station requests immediate Block Ack for best-effort traffic (TID 0).
-It reorders up to 16 frames and skips missing sequence numbers after 50 ms.
+The 7260 and 8265 request immediate Block Ack for best-effort traffic
+(TID 0). The transmit window is capped at 48 frames on the 7260 and
+16 on the 8265. Both reorder up to 16 received frames and skip missing
+sequence numbers after 50 ms. On the 7260 the driver supplies the association
+ID and beacon timing to firmware so it can aggregate on a separate transmit
+queue. Management and unaggregated packets use the original queue.
 Firmware can combine multiple MPDUs from a transmit batch. If the AP
 accepts the A-MSDU bit in the transmit Block Ack agreement, the station
 can also combine unicast Ethernet frames of at least 1024 bytes within
@@ -626,6 +651,11 @@ aggregates the transmit report gives the initial rate. `rx80` counts
 Block Ack notifications, and `reorder` counts frames entering the receive
 window. A single ping at a time may leave both `ampdu` and `ack` at zero.
 `tx_amsdu` and `rx_amsdu` count assembled and received A-MSDUs.
+
+For the 7260 and 8265, `ctl` in the hardware diagnostics counts short
+CTS and ACK frames that passed the hardware CRC and overrun checks.
+These frames do not contribute to `rxerr`. Truncated or damaged frames
+still count as errors.
 
 When `rx_crypto_err` is nonzero, the software station reports accepted
 protected group frames in `rx_group_ok`. The `rx_replay_group` and
