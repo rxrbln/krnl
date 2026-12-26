@@ -8,10 +8,14 @@
 #include "console.h"
 #include "cpu.h"
 #include "dma.h"
+#include "fw_cfg.h"
+#include "gus.h"
+#include "ide.h"
 #include "image.h"
 #include "ioapic.h"
 #include "kvm_clock.h"
 #include "pci.h"
+#include "pflash.h"
 #include "pic.h"
 #include "pit.h"
 #include "ps2.h"
@@ -50,6 +54,8 @@ public:
     virtual uint64_t user_arena_size() const { return 0; }
     virtual bool user_syscall(Machine& /*machine*/, abi::x86::VmRegs& /*regs*/, bool /*mode64*/) { return false; }
     virtual bool user_segment(uint16_t /*sel*/, abi::x86::VmSeg& /*out*/) const { return false; }
+    virtual bool audio_active() const { return false; }
+    virtual void mix_audio(int32_t* /*stereo_accum*/, size_t /*frames*/, uint32_t /*rate*/) {}
 
 protected:
     ~Firmware() = default;
@@ -73,8 +79,14 @@ public:
     ~Machine();
     bool set_cpus(uint32_t n); // with local APICs and ACPI, for a kernel; prints why not
     void translate(bool on);
-    void add_sound(); // a Sound Blaster, for a DOS program
+    void add_sound(); // a Sound Blaster + Gravis UltraSound, for a DOS program
     bool has_sound() const { return _sound != nullptr; }
+    Ide& ide() { return _ide; }
+    Fdc& fdc() { return _fdc; }
+    Gus& gus() { return _gus; }
+    Pflash& pflash() { return _pflash; }
+    FwCfg& fw_cfg() { return _fw_cfg; }
+    bool boot_pflash(const char* path, bool read_only = true);
     void set_cycles(uint32_t per_ms) { _cycles_per_ms = per_ms; }
     uint32_t cycles_per_ms() const { return _cycles_per_ms; }
 
@@ -101,7 +113,7 @@ public:
     // Memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
     // The VGA, if the page at gpa has its planes and only one thread uses the machine: no lock is needed then.
     Vga* planes(uint64_t gpa) { return !_apic && in_window(gpa) ? &_vga : nullptr; }
-    bool device(uint64_t gpa) const { return in_window(gpa) || (gpa >= _vm.ram_low_size() && !_vm.at(gpa, 1)); }
+    bool device(uint64_t gpa) const { return in_window(gpa) || _pflash.contains(gpa, 1) || (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) || (gpa >= _vm.ram_low_size() && !_vm.at(gpa, 1)); }
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
     bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
@@ -167,6 +179,11 @@ private:
     Ps2 _ps2;
     Rtc _rtc;
     Dma _dma{_vm};
+    Gus _gus;
+    Ide _ide;
+    Fdc _fdc;
+    Pflash _pflash;
+    FwCfg _fw_cfg;
     std::unique_ptr<Sb16> _sound;
     Vga _vga;
     Waker _waker; // of the thread of the console

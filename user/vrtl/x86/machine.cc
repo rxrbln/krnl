@@ -40,14 +40,28 @@ bool Machine::set_cpus(uint32_t n) {
     _apic = true;
     _pci.connect(*this);
     write_acpi(_vm, n, _pci.level_irqs());
+    _fw_cfg.init(_vm, n);
     return true;
+}
+
+bool Machine::boot_pflash(const char* path, bool read_only) {
+    if (!_pflash.load(path, read_only)) return false;
+    _fw_cfg.init(_vm, cpus());
+    abi::x86::VmRegs regs{};
+    _vm.get_regs(regs);
+    regs.cs = {0xF000, hw::kSegCode16, 0xFFFFu, 0xFFFF0000ull};
+    regs.ds = regs.es = regs.ss = regs.fs = regs.gs = {0, hw::kSegData16, 0xFFFFu, 0};
+    regs.rip = 0xFFF0;
+    regs.rflags = hw::kEflagsFixed;
+    regs.cr0 = hw::kCr0Et;
+    return _vm.set_regs(regs);
 }
 
 void Machine::translate(bool on) {
     for (Cpu* c : _cpus) c->interpreter().translate(on && cpus() == 1);
 }
 
-void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma, &_pit); }
+void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma, &_pit, &_gus, _firmware); }
 
 // --- Interrupts ---
 
@@ -63,6 +77,9 @@ void Machine::update_lines() {
     set_irq(kIrqRtc, _rtc.irq());
     set_irq(kIrqAux, _ps2.aux_irq() || _mouse_irq);
     if (_sound) set_irq(_sound->irq_line(), _sound->irq());
+    set_irq(_gus.irq_line(), _gus.irq());
+    set_irq(Ide::kIrqLine, _ide.irq());
+    set_irq(Fdc::kIrqLine, _fdc.irq());
     uint32_t pci = 0;
     for (size_t i = 0; i < _pci.size(); ++i) pci |= static_cast<uint32_t>(_pci[i].irq()) << _pci[i].irq_line();
     for (uint32_t lines = _pci.level_irqs(); lines; lines &= lines - 1u) {
@@ -181,6 +198,15 @@ uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
         Guard guard(_mutex);
         return _ioapic.read(static_cast<uint32_t>(gpa - kIoApicBase));
     }
+    if (_pflash.contains(gpa, bytes)) {
+        Guard guard(_mutex);
+        return _pflash.read(gpa, bytes);
+    }
+    if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
+        uint32_t part = 0;
+        _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull), true, bytes <= 4 ? bytes : 4, part);
+        return part;
+    }
     for (uint32_t i = 0; i < bytes; i += 4) {
         uint32_t part = 0;
         if (!_pci.memory(gpa + i, true, bytes - i < 4 ? bytes - i : 4, part)) return ~0ull;
@@ -196,6 +222,12 @@ void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
     } else if (gpa - kIoApicBase < kIoApicBytes && _apic) {
         Guard guard(_mutex);
         _ioapic.write(static_cast<uint32_t>(gpa - kIoApicBase), static_cast<uint32_t>(v));
+    } else if (_pflash.contains(gpa, bytes)) {
+        Guard guard(_mutex);
+        _pflash.write(gpa, bytes, static_cast<uint32_t>(v));
+    } else if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
+        uint32_t part = static_cast<uint32_t>(v);
+        _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull), false, bytes <= 4 ? bytes : 4, part);
     } else {
         for (uint32_t i = 0; i < bytes; i += 4) {
             uint32_t part = static_cast<uint32_t>(v >> i * 8u);
@@ -251,6 +283,11 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
         } guard(_apic ? &_mutex : nullptr);
         if (!vga_status_in) _vga_poll_count = 0, _vga_poll_seen = 0;
         if (power_io(port, in, size, v)) return false;
+        if (_fw_cfg.io(port, in, size, v, _vm)) return false;
+        if (Ide::has(port) && _ide.io(port, in, size, v)) {
+            update_lines();
+            return false;
+        }
         bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
         for (uint32_t i = 0; i < size; ++i) {
             const uint16_t p = static_cast<uint16_t>(port + i);
@@ -261,7 +298,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
             else if (!(in && _sound && Sb16::is_opl(p) && !_sound->opl_timers_active())) other_touched = true;
             if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
             if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
-            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p))) deadline_touched = true;
+            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || Gus::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p))) deadline_touched = true;
         }
         window_changed = vga_touched && !in && update_window();
         if (other_touched) {
@@ -356,6 +393,13 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         _sound->io(port, in, v, now_ns());
         return true;
     }
+    if (_sound && Gus::has(port)) {
+        const uint64_t now = now_ns();
+        _gus.io(port, in, v, _dma, now);
+        if (!in && _gus.active()) _sound->notify_extra(now);
+        return true;
+    }
+    if (Fdc::has(port) && _fdc.io(port, in, v, _dma)) return true;
     if (Dma::has(port)) {
         if (_sound && _sound->dma_active()) _sound->run(now_ns());
         _dma.io(port, in, v);

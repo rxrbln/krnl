@@ -104,6 +104,8 @@ private:
     bool step_0f(const Insn& in);
     bool step_x87(const Insn& in);
     bool step_sse(const Insn& in);
+    bool step_sse_38(const Insn& in);
+    bool step_sse_3a(const Insn& in);
     bool string(const Insn& in);
     uint32_t plane_run(const Insn& in, bool from, uint32_t most);
     uint32_t ram_run(const Insn& in, bool from, uint32_t most);

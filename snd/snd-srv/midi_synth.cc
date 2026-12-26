@@ -49,6 +49,10 @@ constexpr Frequencies kFrequencies{};
 
 } // namespace
 
+MidiSynth::MidiSynth(const Sf2Bank* bank) : _sf2(bank) {
+    if (!_sf2.loaded()) reset();
+}
+
 void MidiSynth::reset() {
     _chip = Opl3Synth{};
     _chip.write(1, 0x05, 1); // the 18 channels and the sides of an OPL3
@@ -59,6 +63,10 @@ void MidiSynth::reset() {
 // --- Messages ---
 
 void MidiSynth::write(uint8_t b) {
+    if (_sf2.loaded()) {
+        _sf2.write(b);
+        return;
+    }
     if (b >= 0xF8) { // may come within other messages
         if (b == 0xFF) reset();
         return;

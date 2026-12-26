@@ -317,6 +317,99 @@ void midi(bool table) {
     }
 }
 
+void sf2() {
+    // Reject truncated/malformed SF2 cleanly
+    {
+        snd::Sf2Bank bad;
+        const uint8_t junk[16] = {'R', 'I', 'F', 'F', 8, 0, 0, 0, 's', 'f', 'b', 'k', 0, 0, 0, 0};
+        check(!bad.load_memory(junk, sizeof(junk)), "sf2 reject malformed");
+        check(!bad.loaded(), "sf2 stays unloaded");
+    }
+    // Build a valid minimal in-memory SF2 with a 100-sample 440 Hz sine wave (44100 Hz, looped)
+    std::vector<uint8_t> sf;
+    auto push_u16 = [&](uint16_t v) { sf.push_back(v & 0xFFu); sf.push_back((v >> 8) & 0xFFu); };
+    auto push_u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) sf.push_back((v >> (i * 8)) & 0xFFu); };
+    auto push_str = [&](const char* s, size_t n) {
+        size_t l = strlen(s);
+        for (size_t i = 0; i < n; ++i) sf.push_back(i < l ? static_cast<uint8_t>(s[i]) : 0u);
+    };
+    auto begin_chunk = [&](const char* id) -> size_t {
+        push_str(id, 4);
+        const size_t pos = sf.size();
+        push_u32(0);
+        return pos;
+    };
+    auto end_chunk = [&](size_t pos) {
+        const uint32_t sz = static_cast<uint32_t>(sf.size() - pos - 4u);
+        for (int i = 0; i < 4; ++i) sf[pos + i] = static_cast<uint8_t>(sz >> (i * 8));
+        if (sz & 1u) sf.push_back(0);
+    };
+    const size_t riff = begin_chunk("RIFF");
+    push_str("sfbk", 4);
+    const size_t sdta = begin_chunk("LIST");
+    push_str("sdta", 4);
+    const size_t smpl = begin_chunk("smpl");
+    constexpr uint32_t kN = 100;
+    for (uint32_t i = 0; i < kN + 46u; ++i) {
+        const int16_t s = static_cast<int16_t>(24000.0 * std::sin(2.0 * 3.141592653589793 * i / kN));
+        push_u16(static_cast<uint16_t>(s));
+    }
+    end_chunk(smpl);
+    end_chunk(sdta);
+
+    const size_t pdta = begin_chunk("LIST");
+    push_str("pdta", 4);
+    auto chunk_phdr = begin_chunk("phdr");
+    push_str("Piano", 20); push_u16(0); push_u16(0); push_u16(0); push_u32(0); push_u32(0); push_u32(0);
+    push_str("EOP", 20); push_u16(0); push_u16(0); push_u16(1); push_u32(0); push_u32(0); push_u32(0);
+    end_chunk(chunk_phdr);
+    auto chunk_pbag = begin_chunk("pbag");
+    push_u16(0); push_u16(0);
+    push_u16(1); push_u16(0);
+    end_chunk(chunk_pbag);
+    auto chunk_pgen = begin_chunk("pgen");
+    push_u16(41 /* instrument */); push_u16(0);
+    push_u16(0); push_u16(0);
+    end_chunk(chunk_pgen);
+    auto chunk_inst = begin_chunk("inst");
+    push_str("SineInst", 20); push_u16(0);
+    push_str("EOI", 20); push_u16(1);
+    end_chunk(chunk_inst);
+    auto chunk_ibag = begin_chunk("ibag");
+    push_u16(0); push_u16(0);
+    push_u16(2); push_u16(0);
+    end_chunk(chunk_ibag);
+    auto chunk_igen = begin_chunk("igen");
+    push_u16(54 /* sampleModes */); push_u16(1 /* loop */);
+    push_u16(53 /* sampleID */); push_u16(0);
+    push_u16(0); push_u16(0);
+    end_chunk(chunk_igen);
+    auto chunk_shdr = begin_chunk("shdr");
+    push_str("Sine441", 20);
+    push_u32(0); push_u32(kN); push_u32(0); push_u32(kN); push_u32(44100);
+    sf.push_back(69 /* A4 */); sf.push_back(0); push_u16(0); push_u16(1 /* mono */);
+    push_str("EOS", 20);
+    push_u32(0); push_u32(0); push_u32(0); push_u32(0); push_u32(0);
+    sf.push_back(0); sf.push_back(0); push_u16(0); push_u16(0);
+    end_chunk(chunk_shdr);
+    end_chunk(pdta);
+    end_chunk(riff);
+
+    snd::Sf2Bank bank;
+    check(bank.load_memory(sf.data(), sf.size()), "sf2 load valid");
+    check(bank.loaded(), "sf2 loaded flag");
+    snd::MidiSynth s(&bank);
+    check(s.using_sf2(), "MidiSynth uses SF2");
+    check(s.silent(), "sf2 initially silent");
+    send(s, {0xC0, 0, 0x90, 69, 100}); // A4 = 441 Hz (44100 / 100)
+    check(!s.silent(), "sf2 active on note");
+    const auto pcm = render(s, 0.25);
+    check(part(pcm, snd::Opl3Synth::kRate, 441.0) > 0.5, "sf2 fundamental pitch");
+    send(s, {0xB0, 120, 0}); // all sound off
+    render(s, 0.1);
+    check(s.silent(), "sf2 silent after all sound off");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -326,6 +419,7 @@ int main(int argc, char** argv) {
     mixing();
     opl3();
     midi(table);
+    sf2();
     adpcm();
     printf("snd_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;

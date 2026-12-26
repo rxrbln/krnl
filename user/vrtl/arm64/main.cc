@@ -10,6 +10,7 @@
 #include "../x86/linux_user.h"
 #include "../x86/term_screen.h"
 #include "../x86/vga_screen.h"
+#include "../x86/virtio_gpu.h"
 
 #include "hw/arm_el2.h"
 #include "libc/signal.h"
@@ -56,7 +57,7 @@ constexpr option kOptions[] = {
     {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
     {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'},
-    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"screen", required_argument, nullptr, 0},
+    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"console", required_argument, nullptr, 0}, {"screen", required_argument, nullptr, 0},
     {"ems", required_argument, nullptr, 0},      {"sysroot", required_argument, nullptr, 'L'},
     {nullptr, 0, nullptr, 0},
 };
@@ -247,7 +248,16 @@ extern "C" int main(int argc, char** argv) {
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20, false, arm64::Machine::kRam)) return 1;
     Devices devices(arm64::Machine::kPciMemory, arm64::Machine::kPciIrq);
     if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
+    if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
+    VirtioGpu* gpu = nullptr;
+    VirtioInput* input = nullptr;
+    if (window && VirtioGpu::possible(vm)) {
+        gpu = new VirtioGpu(vm, kernel);
+        input = new VirtioInput(vm);
+        if (!devices.add(gpu) || !devices.add(input)) return 1;
+    }
     arm64::Machine machine(vm, console, devices.pci, static_cast<uint32_t>(cpus));
+    if (gpu && input) gpu->connect(machine, *input);
     if (!machine.load(image, ramdisk, append)) return 1;
     console.open();
     const Stop stop = machine.run();

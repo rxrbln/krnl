@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "sb16.h"
+#include "machine.h"
 
 namespace vrtl {
 
@@ -10,9 +11,15 @@ using namespace hw;
 
 constexpr uint64_t kNsPerSecond = 1'000'000'000;
 
-Sb16::Sb16(Vm& vm, Dma& dma, const Pit* pit) : _dma(dma), _pit(pit), _out(vm.ring()) {
+Sb16::Sb16(Vm& vm, Dma& dma, const Pit* pit, Gus* gus, Firmware* fw) : _dma(dma), _pit(pit), _gus(gus), _fw(fw), _out(vm.ring()) {
     _mixer[kSbMixerIrq] = 0x02, _mixer[kSbMixerDma] = 0x22; // interrupt 5, channels 1 and 5
     mixer_defaults();
+}
+
+void Sb16::notify_extra(uint64_t now) {
+    _now = now;
+    if (!_active) activate(_rate ? _rate : 44100u);
+    _last_sound = now;
 }
 
 void Sb16::covox_write(uint8_t v, uint64_t now) {
@@ -466,8 +473,12 @@ void Sb16::make(int16_t* to, uint32_t frames) {
 void Sb16::run(uint64_t now) {
     constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 500;
     _now = now;
-    _opl.run(now), _midi.run(now);
+    _opl.run(now), _midi.run(now), _mpu.tick(now);
+    if (_gus) _gus->tick(now);
     take_midi();
+    const bool mix_gus = _gus && _gus->active();
+    const bool mix_cd = _fw && _fw->audio_active();
+    if (!_active && (mix_gus || mix_cd)) activate(_rate ? _rate : 44100u), _last_sound = now;
     if (!_active || now <= _time) return;
     if (now - _time > kLongest) _time = now - kLongest; // the guest was stopped
     if (!_transfer.on && _end_grace_until && now < _end_grace_until) return; // let IRQ handler restart single-cycle DMA without injecting silence
@@ -489,18 +500,23 @@ void Sb16::run(uint64_t now) {
     const bool mix_spk = _pit && _pit->speaker_on();
     const bool mix_covox = _covox_until && now < _covox_until;
     int16_t samples[256 * 2];
+    int32_t accum[256 * 2];
     constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
     uint64_t cur_t = _time;
-    const uint64_t step_ns = _rate ? kNsPerSecond / _rate : 45351u;
+    const uint32_t cur_rate = _rate ? _rate : 22050u;
+    const uint64_t step_ns = kNsPerSecond / cur_rate;
     for (uint32_t left = todo; left;) {
         const uint32_t n = left < kMost ? left : kMost;
         make(samples, n);
-        if (mix_spk || mix_covox) {
+        if (mix_spk || mix_covox || mix_gus || mix_cd) {
+            for (uint32_t k = 0; k < n * 2u; ++k) accum[k] = samples[k];
+            if (mix_gus) _gus->mix(accum, n, cur_rate);
+            if (mix_cd) _fw->mix_audio(accum, n, cur_rate);
             const int32_t cv = mix_covox ? _covox_level : 0;
             for (uint32_t k = 0; k < n; ++k, cur_t += step_ns) {
                 const int32_t extra = cv + (mix_spk ? _pit->speaker_sample(cur_t) : 0);
                 for (uint32_t s = 0; s < 2; ++s) {
-                    int32_t v = samples[k * 2u + s] + extra;
+                    int32_t v = accum[k * 2u + s] + extra;
                     if (v > 32767) v = 32767;
                     else if (v < -32768) v = -32768;
                     samples[k * 2u + s] = static_cast<int16_t>(v);
@@ -516,7 +532,7 @@ void Sb16::run(uint64_t now) {
         _last_sound = now;
         return;
     }
-    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_covox) _last_sound = now;
+    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_covox || mix_gus || mix_cd) _last_sound = now;
     if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
 
@@ -529,7 +545,7 @@ uint64_t Sb16::due() const {
     } else if (_active && _end_grace_until && _end_grace_until < at) {
         at = _end_grace_until;
     }
-    for (const uint64_t due : {_opl.due(), _midi.due()})
+    for (const uint64_t due : {_opl.due(), _midi.due(), _mpu.due(), _gus ? _gus->due() : kNever})
         if (due < at) at = due;
     return at;
 }

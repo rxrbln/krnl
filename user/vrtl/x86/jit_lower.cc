@@ -519,7 +519,7 @@ void Lowering::analyze() {
         } track{written, written, inf.written};
         written = 0;
 
-        const bool nop_0f = (op & kOp0F) && ((op & 0xFFu) == 0x0D || ((op & 0xFFu) >= 0x18 && (op & 0xFFu) <= 0x1F));
+        const bool nop_0f = (op & ~0xFFu) == kOp0F && ((op & 0xFFu) == 0x0D || ((op & 0xFFu) >= 0x18 && (op & 0xFFu) <= 0x1F));
         if (!nop_0f) {
             if (in.base != kNoReg) used |= static_cast<uint16_t>(1u << in.base);
             if (in.index != kNoReg) used |= static_cast<uint16_t>(1u << in.index);
@@ -560,6 +560,19 @@ void Lowering::analyze() {
         }
         if (op & kOp0F) {
             const uint32_t op2 = op & 0xFFu;
+            if ((op & ~0xFFu) == kOp0F38) {
+                if ((op2 == 0xF0 || op2 == 0xF1) && in.rep == 0 && in.mod != 3 && (bytes == 2 || bytes == 4 || (bytes == 8 && _b.wide))) {
+                    if (op2 == 0xF0) written |= gpr_bit(in.reg, bytes, in.rex);
+                    else used |= gpr_bit(in.reg, bytes, in.rex);
+                } else {
+                    fallback();
+                }
+                continue;
+            }
+            if ((op & ~0xFFu) == kOp0F3A) {
+                fallback();
+                continue;
+            }
             if ((op2 & 0xF0u) == 0x90) { // SETcc
                 if (in.mod == 3) written |= gpr_bit(in.rm, 1, in.rex);
                 inf.reads = flag_reads_cc(op2 & 15u), uses_flags = true;
@@ -637,6 +650,10 @@ void Lowering::analyze() {
                 const uint32_t from = op2 & 1u ? 2 : 1;
                 if (in.mod == 3) used |= gpr_bit(in.rm, from, in.rex);
                 written |= gpr_bit(in.reg, bytes, in.rex);
+            } else if (op2 == 0xB8 && in.rep == 0xF3 && (bytes == 2 || bytes == 4 || (bytes == 8 && _b.wide))) { // POPCNT
+                if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
+                written |= gpr_bit(in.reg, bytes, in.rex);
+                inf.writes = kAllFlags, writes_flags = true;
             } else if ((op2 == 0xBC || op2 == 0xBD) && (bytes == 4 || bytes == 8)) { // BSF/BSR
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
                 used |= gpr_bit(in.reg, bytes, in.rex), written |= gpr_bit(in.reg, bytes, in.rex);
@@ -759,6 +776,8 @@ void Lowering::analyze() {
             break;
         case 0x98: used |= 1u << 0, written |= 1u << 0; break;
         case 0x99: used |= 1u << 0, written |= 1u << 2; break;
+        case 0x9E: used |= 1u << 0, inf.reads = kOther, inf.writes = kCf, uses_flags = true, writes_flags = true; break;
+        case 0x9F: used |= 1u << 0, written |= 1u << 0, inf.reads = kAllFlags, uses_flags = true; break;
         case 0x9C:
             if (!_mode64) fallback();
             else used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.reads = kAllFlags, uses_flags = true, inf.retry = true;

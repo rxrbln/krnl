@@ -2978,7 +2978,7 @@ $(USER_DIR)/snd_mpu401.o: snd/drivers/mpu401/driver.cc $(HW_HDRS) $(SND_DRV_H) u
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-SND_SRV_OBJS := $(patsubst %,$(USER_DIR)/snd-srv_%.o,main card fm midi midi_synth opl3 output stream)
+SND_SRV_OBJS := $(patsubst %,$(USER_DIR)/snd-srv_%.o,main card fm midi midi_synth opl3 output sf2_synth stream)
 
 $(SND_SRV_OBJS): $(USER_DIR)/snd-srv_%.o: snd/snd-srv/%.cc $(wildcard snd/snd-srv/*.h) user/common/vec.h user/common/mem.h $(SND_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)

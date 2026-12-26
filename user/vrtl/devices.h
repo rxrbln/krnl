@@ -11,6 +11,8 @@
 
 namespace vrtl {
 
+class Console;
+
 // --net, --mac, --dns and --publish
 struct NetSpec {
     const char *kind = nullptr, *mac = nullptr, *dns = nullptr; // none without a kind
@@ -33,6 +35,7 @@ struct Devices {
     // They print why they cannot; a null device has done so.
     bool add(PciDevice* d);
     bool add_common(Vm& vm); // what each guest with a kernel has
+    bool add_console(Vm& vm, Console& console);
     bool add_disk(Vm& vm, const char* spec, uint32_t cpus); // FILE or FILE,ro
     bool add_net(Vm& vm, NetSpec& spec, uint32_t cpus);
 };
@@ -43,7 +46,7 @@ struct GuestSpec {
     std::vector<ShareSpec> shares, shares_9p;
     std::vector<const char*> disks;
     std::vector<PublishedPort> vsock_ports;
-    bool vsock = false, vsock_connect = false, sound = true;
+    bool vsock = false, vsock_connect = false, sound = true, virtio_console = false;
 
     bool parse(const char* option, const char* value); // false if it is another option or a wrong value
     bool add(Vm& vm, Devices& devices, uint32_t cpus); // prints why it cannot

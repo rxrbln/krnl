@@ -567,6 +567,46 @@ bool Interpreter::multiply(const Insn& in, const Operand& o) {
 bool Interpreter::step_0f(const Insn& in) {
     const uint32_t op = in.op & 0xFFu, n = in.size;
     const uint64_t next = _g.rip + in.len;
+    if ((in.op & ~0xFFu) == kOp0F38) {
+        if (op == 0xF0 || op == 0xF1) {
+            if (in.rep == 0xF2) { // CRC32 (SSE4.2, Castagnoli 0x82F63B78)
+                const uint32_t src_bytes = op == 0xF0 ? 1u : n;
+                const uint32_t dst_bytes = n == 8 ? 8u : 4u;
+                const uint64_t v = get(operand(in, src_bytes, false), src_bytes, in.rex);
+                if (!_ok) return false;
+                uint32_t crc = static_cast<uint32_t>(gpr(in.reg));
+                for (uint32_t i = 0; i < src_bytes; ++i) {
+                    crc ^= static_cast<uint8_t>(v >> (i * 8u));
+                    for (uint32_t bit = 0; bit < 8; ++bit)
+                        crc = (crc >> 1) ^ ((crc & 1u) ? 0x82F63B78u : 0u);
+                }
+                set_reg(in.reg, dst_bytes, in.rex, crc);
+                if (_ok) _g.rip = next;
+                return _ok;
+            }
+            if (in.rep != 0 || in.mod == 3 || (n != 2 && n != 4 && n != 8)) return false;
+            auto bswap = [](uint64_t v, uint32_t bytes) -> uint64_t {
+                return bytes == 2 ? __builtin_bswap16(static_cast<uint16_t>(v))
+                     : bytes == 4 ? __builtin_bswap32(static_cast<uint32_t>(v))
+                                  : __builtin_bswap64(v);
+            };
+            if (op == 0xF0) { // MOVBE r, m
+                const uint64_t v = load(linear(in.seg, offset(in), n, false), n);
+                if (!_ok) return false;
+                set_reg(in.reg, n, in.rex, bswap(v, n));
+            } else { // MOVBE m, r
+                store(linear(in.seg, offset(in), n, true), n, bswap(reg(in.reg, n, in.rex), n));
+            }
+            if (_ok) _g.rip = next;
+            return _ok;
+        }
+        if ((_g.cr0 & kCr0Ts) && !_machine.firmware()) return raise_fault(7);
+        return step_sse_38(in);
+    }
+    if ((in.op & ~0xFFu) == kOp0F3A) {
+        if ((_g.cr0 & kCr0Ts) && !_machine.firmware()) return raise_fault(7);
+        return step_sse_3a(in);
+    }
     Alu alu{_g.rflags, n};
     if ((op & 0xF0u) == 0x80) {
         alu.condition(op) ? jump(next + static_cast<uint64_t>(in.imm), n) : jump(next, _mode);
@@ -582,8 +622,9 @@ bool Interpreter::step_0f(const Insn& in) {
         const uint64_t v = gpr(in.rm);
         if (n == 2) return false;
         set_reg(in.rm, n, true, n == 8 ? __builtin_bswap64(v) : __builtin_bswap32(static_cast<uint32_t>(v)));
-    } else if ((op >= 0x10 && op <= 0x17) || (op >= 0x28 && op <= 0x2F) || (op >= 0x50 && op <= 0x77) || op == 0x7E || op == 0x7F ||
-               op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6 || (op >= 0xD1 && op <= 0xFF)) {
+    } else if ((op >= 0x10 && op <= 0x17) || (op >= 0x28 && op <= 0x2F) || (op >= 0x50 && op <= 0x77) ||
+               op == 0x7C || op == 0x7D || op == 0x7E || op == 0x7F ||
+               op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6 || (op >= 0xD0 && op <= 0xFF)) {
         if ((_g.cr0 & kCr0Ts) && !_machine.firmware()) return raise_fault(7);
         return step_sse(in);
     } else {
@@ -1489,6 +1530,7 @@ bool Interpreter::step(const Insn& in) {
 static bool no_save_insn(const Insn& in, bool flat_cs) {
     const uint32_t op = in.op;
     if (op & kOp0F) {
+        if ((op & ~0xFFu) != kOp0F) return false;
         const uint32_t o2 = op & 0xFFu;
         if (o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF) return true;
         if ((o2 & 0xF0u) == 0x80) return flat_cs;

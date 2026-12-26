@@ -1,4 +1,4 @@
-// vrtl: DPMI: memory above the first megabyte
+// vrtl: DPMI: memory above the first megabyte (DPMI 0.9 + 1.0 linear & physical mappings)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -10,7 +10,22 @@
 namespace vrtl {
 
 constexpr uint32_t kDpmiPage = 4096;
-enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadHandle = 0x8023 };
+enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadValue = 0x8021, kBadHandle = 0x8023, kBadAddress = 0x8024, kBadLinear = 0x8025 };
+
+void Dpmi::sync_dpmi1_state() {
+    if (_dpmi1_owner == _locked_base) return;
+    _dpmi1_owner = _locked_base;
+    _linear_blocks.clear();
+    _phys_maps.clear();
+    for (Address& a : _pm_ext_exceptions) a = {};
+    for (Address& a : _rm_ext_exceptions) a = {};
+}
+
+Dpmi::LinearBlock* Dpmi::find_linear(uint32_t handle) {
+    for (LinearBlock& b : _linear_blocks)
+        if (b.base == handle) return &b;
+    return nullptr;
+}
 
 // Functions 05xxh and 08xxh
 uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
@@ -22,28 +37,149 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         uint32_t info[12];
         for (uint32_t& i : info) i = ~0u;
         info[0] = largest, info[1] = info[2] = pages, info[3] = info[4] = info[6] = all, info[5] = info[7] = pages, info[8] = 0;
-        return _vm.put(address(g.es.selector, reach(g.rdi)), info) ? 0 : 0x8021;
+        return _vm.put(address(g.es.selector, reach(g.rdi)), info) ? 0 : kBadValue;
     }
     case 0x0501: {
-        const uint32_t at = _memory.allocate(pair(g.rbx, g.rcx), HighMemory::kDpmi);
+        const uint32_t req = pair(g.rbx, g.rcx);
+        const uint32_t at = _memory.allocate(req, HighMemory::kDpmi);
         if (!at) return kNoMemoryLeft;
+        const uint32_t pages = (req + kDpmiPage - 1u) / kDpmiPage;
+        _linear_blocks.push_back({at, pages * kDpmiPage, std::vector<uint16_t>(pages, 0x0009u)});
         set_pair(g.rbx, g.rcx, at), set_pair(g.rsi, g.rdi, at);
         return 0;
     }
     case 0x0502: {
         const uint32_t at = pair(g.rsi, g.rdi);
-        return at != _locked_base && _memory.free(at) ? 0 : kBadHandle;
+        if (at == _locked_base || !_memory.free(at)) return kBadHandle;
+        for (size_t i = 0; i < _linear_blocks.size(); ++i) {
+            if (_linear_blocks[i].base == at) {
+                _linear_blocks[i] = std::move(_linear_blocks.back());
+                _linear_blocks.pop_back();
+                break;
+            }
+        }
+        return 0;
     }
     case 0x0503: {
         const uint32_t at = pair(g.rsi, g.rdi);
         if (at == _locked_base) return kBadHandle;
-        const uint32_t to = _memory.resize(at, pair(g.rbx, g.rcx));
+        const uint32_t req = pair(g.rbx, g.rcx);
+        const uint32_t to = _memory.resize(at, req);
         if (!to) return kNoMemoryLeft;
+        const uint32_t pages = (req + kDpmiPage - 1u) / kDpmiPage;
+        if (LinearBlock* const b = find_linear(at)) {
+            b->base = to, b->size = pages * kDpmiPage;
+            b->attrs.resize(pages, 0x0009u);
+        } else {
+            _linear_blocks.push_back({to, pages * kDpmiPage, std::vector<uint16_t>(pages, 0x0009u)});
+        }
         set_pair(g.rbx, g.rcx, to), set_pair(g.rsi, g.rdi, to);
         return 0;
     }
-    case 0x0800: return 0; // linear addresses are physical ones: BX:CX stays
-    case 0x0801: return 0;
+    case 0x0504: { // DPMI 1.0 Allocate Linear Memory Block
+        const uint32_t req_addr = static_cast<uint32_t>(g.rbx);
+        const uint32_t size = static_cast<uint32_t>(g.rcx);
+        const uint32_t flags = static_cast<uint32_t>(g.rdx);
+        if (!size || (req_addr & (kDpmiPage - 1u)) != 0 || (flags & ~1u) != 0) return kBadValue;
+        const uint32_t pages = (size + kDpmiPage - 1u) / kDpmiPage;
+        const uint32_t aligned = pages * kDpmiPage;
+        const uint32_t at = _memory.allocate(aligned, HighMemory::kDpmi);
+        if (!at) return kNoMemoryLeft;
+        if (req_addr && at != req_addr) {
+            _memory.free(at);
+            return kBadLinear;
+        }
+        _vm.zero(at, aligned);
+        const uint16_t init_attr = (flags & 1u) ? 0x0009u : 0x0008u; // committed/uncommitted R/W
+        _linear_blocks.push_back({at, aligned, std::vector<uint16_t>(pages, init_attr)});
+        g.rbx = at, g.rsi = at;
+        return 0;
+    }
+    case 0x0505: { // DPMI 1.0 Resize Linear Memory Block
+        const uint32_t handle = static_cast<uint32_t>(g.rsi);
+        const uint32_t new_size = static_cast<uint32_t>(g.rcx);
+        const uint32_t flags = static_cast<uint32_t>(g.rdx);
+        if (!new_size || (flags & ~3u) != 0) return kBadValue;
+        if (handle == _locked_base) return kBadHandle;
+        LinearBlock* const existing = find_linear(handle);
+        if (!existing) return kBadHandle;
+        const uint32_t old_base = existing->base, old_size = existing->size;
+        const uint32_t new_pages = (new_size + kDpmiPage - 1u) / kDpmiPage;
+        const uint32_t aligned = new_pages * kDpmiPage;
+        const uint32_t to = _memory.resize(handle, aligned);
+        if (!to) return kNoMemoryLeft;
+        if (aligned > old_size) _vm.zero(to + old_size, aligned - old_size);
+        existing->base = to, existing->size = aligned;
+        existing->attrs.resize(new_pages, (flags & 1u) ? 0x0009u : 0x0008u);
+        if ((flags & 2u) && to != old_base) {
+            const uint32_t count = static_cast<uint32_t>(g.rdi);
+            const uint32_t list_addr = address(g.es.selector, reach(g.rbx));
+            if (_vm.at(list_addr, uint64_t{count} * 2u)) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint16_t sel = _vm.get<uint16_t>(list_addr + i * 2u);
+                    uint64_t* const d = descriptor(sel);
+                    if (!d || protected_selector(sel)) continue;
+                    const uint32_t b = base(*d);
+                    if (b >= old_base && b < old_base + old_size) {
+                        set_base(*d, to + (b - old_base));
+                        update(sel);
+                    }
+                }
+            }
+        }
+        g.rbx = to, g.rsi = to;
+        return 0;
+    }
+    case 0x0506: // DPMI 1.0 Get Page Attributes
+    case 0x0507: { // DPMI 1.0 Set Page Attributes
+        const bool is_set = (g.rax & 0xFFFFu) == 0x0507u;
+        const uint32_t handle = static_cast<uint32_t>(g.rsi);
+        const uint32_t offset = static_cast<uint32_t>(g.rbx);
+        const uint32_t count = static_cast<uint32_t>(g.rcx);
+        LinearBlock* const b = find_linear(handle);
+        if (!b) return kBadHandle;
+        const uint32_t first = offset / kDpmiPage;
+        if (first > b->attrs.size() || count > b->attrs.size() - first) return kBadLinear;
+        const uint32_t buf = address(g.es.selector, reach(g.rdx));
+        if (count && !_vm.at(buf, uint64_t{count} * 2u)) return kBadAddress;
+        if (!is_set) {
+            for (uint32_t i = 0; i < count; ++i) _vm.put(buf + i * 2u, b->attrs[first + i]);
+            return 0;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint16_t req = _vm.get<uint16_t>(buf + i * 2u);
+            const uint16_t type = req & 0x0007u;
+            if (type != 0 && type != 1 && type != 3) {
+                g.rcx = i;
+                return kBadValue;
+            }
+            uint16_t cur = b->attrs[first + i];
+            if (type != 3) cur = static_cast<uint16_t>((cur & ~0x0007u) | type);
+            cur = static_cast<uint16_t>((cur & ~0x0008u) | (req & 0x0008u));
+            if (req & 0x0010u) cur = static_cast<uint16_t>((cur & ~0x0070u) | (req & 0x0070u));
+            b->attrs[first + i] = cur;
+        }
+        return 0;
+    }
+    case 0x0800: { // Physical Address Mapping (e.g. VBE LFB)
+        const uint32_t phys = pair(g.rbx, g.rcx);
+        const uint32_t size = pair(g.rsi, g.rdi);
+        if (!size || phys < 0x100000u) return kBadValue;
+        _phys_maps.push_back({phys, size});
+        set_pair(g.rbx, g.rcx, phys); // linear addresses are identity-mapped to physical ones
+        return 0;
+    }
+    case 0x0801: { // DPMI 1.0 Free Physical Address Mapping
+        const uint32_t lin = pair(g.rbx, g.rcx);
+        for (size_t i = 0; i < _phys_maps.size(); ++i) {
+            if (_phys_maps[i].base == lin) {
+                _phys_maps[i] = _phys_maps.back();
+                _phys_maps.pop_back();
+                return 0;
+            }
+        }
+        return kBadLinear;
+    }
     default: return kUnsupported;
     }
 }

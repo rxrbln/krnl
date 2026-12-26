@@ -1,10 +1,12 @@
-// vrtl: runs Linux PowerPC 64 user-space ELFs natively via the kernel's nested PAPR hardware VM
+// vrtl: runs PowerPC 64 sPAPR Linux kernels and Linux PowerPC 64 user-space ELFs via nested PAPR
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "../linux_abi.h"
-#include "../options.h"
-#include "../vm.h"
+#include "machine.h"
+#include "devices.h"
+#include "linux_abi.h"
+#include "options.h"
+#include "vm.h"
 
 #include "abi/endian.h"
 #include "hw/ppc_radix.h"
@@ -18,19 +20,37 @@ using namespace vrtl;
 namespace {
 
 int usage(FILE* to) {
-    fputs("usage: vrtl [OPTIONS] PROGRAM [ARGS]\n"
-          "Runs a Linux PowerPC 64 user-space ELF natively via the nested PAPR hardware VM.\n"
-          "  -m, --memory MIB                guest address space size (default 512)\n"
+    fputs("usage: vrtl [OPTIONS] --kernel FILE\n"
+          "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
+          "Runs a PowerPC 64 sPAPR kernel (ELF or flat image) or a Linux PowerPC 64 user ELF via nested PAPR.\n"
+          "Ctrl-A x ends it.\n"
+          "  -m, --memory MIB                guest memory size (default 512)\n"
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux ELFs\n"
+          "  -k, --kernel FILE\n"
+          "  -a, --append ARGS               the command line of the kernel\n"
+          "  -i, --initrd FILE\n"
+          "      --smp CPUS\n"
+          "  -d, --disk FILE[,ro]            an image or block device: a VirtIO disk\n"
+          "      --share NAME=DIRECTORY[,ro]    by virtio-fs\n"
+          "      --9p NAME=DIRECTORY[,ro]       by 9P\n"
+          "      --net none|user|bridge=INTERFACE\n"
+          "      --mac ADDRESS\n"
+          "      --dns ADDRESS\n"
+          "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
+          "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
+          "      --sound auto|none           auto has a sound card if the host has one\n"
           "  -h, --help\n",
           to);
     return to == stdout ? 0 : 2;
 }
 
 constexpr option kOptions[] = {
-    {"memory", required_argument, nullptr, 'm'},
+    {"memory", required_argument, nullptr, 'm'}, {"help", no_argument, nullptr, 'h'},         {"kernel", required_argument, nullptr, 'k'},
+    {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
+    {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
+    {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},
+    {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},   {"sound", required_argument, nullptr, 0},
     {"sysroot", required_argument, nullptr, 'L'},
-    {"help", no_argument, nullptr, 'h'},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -108,22 +128,45 @@ int run_linux_ppc64(Vm& vm, const char* path, int argc, char* const* argv, const
 
 extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
-    constexpr unsigned long kMinMib = 16, kMaxMib = 4096;
-    const char* sysroot = nullptr;
-    unsigned long mib = 512; // lazy SHM; default 512 MiB covers 0x10000000 default ET_EXEC base
+    constexpr unsigned long kMinMib = 16, kMaxMib = ppc64::Machine::kMaxMib, kMaxCpus = 64;
+    const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
+    GuestSpec spec;
+    unsigned long mib = 512, cpus = 1; // lazy SHM; default 512 MiB covers user ELFs and Linux kernels
     const char *name = nullptr, *value = nullptr;
     for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
         if (got < 0) return 2;
         auto is = [&name](const char* option) { return !strcmp(name, option); };
         if (is("help")) return usage(stdout);
+        if (is("kernel")) kernel = value;
+        else if (is("append")) append = value;
+        else if (is("initrd")) initrd = value;
         else if (is("sysroot")) sysroot = value;
-        else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) continue;
+        else if (spec.parse(name, value) || (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) ||
+                 (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus))) continue;
         else return bad_option(name, value), 2;
     }
-    if (optind >= argc) return usage(stderr);
-    if (LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kPpc64)
-        return fprintf(stderr, "vrtl: %s: not a matching-endian PowerPC 64 Linux ELF\n", argv[optind]), 1;
+    if (kernel ? optind != argc : optind >= argc) return usage(stderr);
+    if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
+
     Vm vm;
-    if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
-    return run_linux_ppc64(vm, argv[optind], argc - optind, argv + optind, sysroot);
+    if (!kernel) {
+        if (LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kPpc64)
+            return fprintf(stderr, "vrtl: %s: not a matching-endian PowerPC 64 Linux ELF\n", argv[optind]), 1;
+        if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
+        return run_linux_ppc64(vm, argv[optind], argc - optind, argv + optind, sysroot);
+    }
+
+    Console console;
+    Image image, ramdisk;
+    if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) ||
+        !vm.create(static_cast<uint64_t>(mib) << 20, false, ppc64::Machine::kRam)) return 1;
+    Devices devices(ppc64::Machine::kPciMmio, ppc64::Machine::kPciIrqBase);
+    if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
+    ppc64::Machine machine(vm, console, devices.pci, static_cast<uint32_t>(cpus));
+    if (!machine.load(image, ramdisk, append)) return 1;
+    console.open();
+    const Stop stop = machine.run();
+    fprintf(stderr, "\r\nvrtl: guest %s\r\n", stop_name(stop));
+    console.close();
+    exit(stop == Stop::kError ? 1 : 0); // the threads of the devices still run
 }

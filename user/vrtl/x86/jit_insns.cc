@@ -322,6 +322,39 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     }
     case 0x98: set_reg(kAx, bytes, _b.zext(_b.sext(reg(kAx, bytes / 2u, true), bytes / 2u), bytes), true); return true;
     case 0x99: set_reg(kDx, bytes, _b.zext(_b.op(::Op::ShrA, _b.sext(reg(kAx, bytes, true), bytes), _b.c(_b.wide ? 63u : 31u)), bytes), true); return true;
+    case 0x9E: { // SAHF
+        sync_flags();
+        if (_uses_flags || _writes_flags) {
+            Block *const settle = _b.block(), *const go = _b.block();
+            _b.br(is(::Op::Ne, load_flag_slot(0), _b.c(0)), settle, go, 1);
+            _b.bb = settle;
+            _b.call(helper(Helper::kCondition), {_state, _b.c(0)}, true);
+            store_flag_slot(0, _b.c(0));
+            _b.br(go);
+            _b.bb = go;
+        }
+        const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+        const Value ah = reg(kAx + 4u, 1, false);
+        keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0xD5u)), _b.op(::Op::And, ah, _b.c(0xD5u))));
+        set_flags({});
+        return true;
+    }
+    case 0x9F: { // LAHF
+        sync_flags();
+        if (_uses_flags || _writes_flags) {
+            Block *const settle = _b.block(), *const go = _b.block();
+            _b.br(is(::Op::Ne, load_flag_slot(0), _b.c(0)), settle, go, 1);
+            _b.bb = settle;
+            _b.call(helper(Helper::kCondition), {_state, _b.c(0)}, true);
+            store_flag_slot(0, _b.c(0));
+            _b.br(go);
+            _b.bb = go;
+        }
+        _env.flags = {}, _env.flags_dirty = false;
+        const Value rf = kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags));
+        set_reg(kAx + 4u, 1, _b.op(::Op::Or, _b.op(::Op::And, rf, _b.c(0xD5u)), _b.c(2u)), false);
+        return true;
+    }
     case 0x9C: { // PUSHFQ (64-bit mode)
         if (!_mode64) return false;
         sync_flags();
@@ -562,6 +595,19 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
 bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     const Insn& in = n.in;
     const uint32_t op = in.op & 0xFFu, bytes = in.size;
+    if ((in.op & ~0xFFu) == kOp0F38) {
+        if ((op == 0xF0 || op == 0xF1) && in.rep == 0 && in.mod != 3 && (bytes == 2 || bytes == 4 || (bytes == 8 && _b.wide))) {
+            auto swap_v = [&](Value v) {
+                return bytes == 2 ? _b.op(::Op::Or, _b.op(::Op::ShrL, v, _b.c(8)), _b.op(::Op::Shl, _b.zext(v, 1), _b.c(8)))
+                                  : _b.op(::Op::Bswap, v, bytes * 8);
+            };
+            if (op == 0xF0) set_reg(in.reg, bytes, swap_v(load(in.seg, offset(in), bytes)), in.rex);
+            else store(in.seg, offset(in), bytes, swap_v(reg(in.reg, bytes, in.rex)));
+            return true;
+        }
+        return false;
+    }
+    if ((in.op & ~0xFFu) == kOp0F3A) return false;
     if ((op & 0xF0u) == 0x90) {
         const Place p = place(in);
         put(p, 1, condition(op & 15u), in.rex);
@@ -722,6 +768,19 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         const Value ca = _num_hoisted ? cached_addr(in, from, false) : nullptr;
         const Value v = ca ? _b.load(from, ca) : get(place(in), from, in.rex);
         set_reg(in.reg, bytes, op & 8u ? _b.zext(_b.sext(v, from), bytes) : v, in.rex);
+        return true;
+    }
+    case 0xB8: { // POPCNT (F3)
+        if (in.rep != 0xF3 || (bytes != 2 && bytes != 4 && (bytes != 8 || !_b.wide))) return false;
+        const Value v = get(place(in), bytes, in.rex);
+        set_reg(in.reg, bytes, _b.op(::Op::Popcnt, v, bytes == 8 ? 64 : 32), in.rex);
+        if (live_flags) {
+            const Value zf = is(::Op::Eq, v, bytes == 8 ? _b.c64(0) : _b.c(0));
+            const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+            const Value rf = _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u));
+            keep(4, rf_off, _b.op(::Op::Or, rf, _b.op(::Op::Shl, zf, _b.c(6))));
+            set_flags({});
+        }
         return true;
     }
     case 0xBC: case 0xBD: {

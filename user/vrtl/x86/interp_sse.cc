@@ -83,6 +83,32 @@ template <class T> T clamp_s(int64_t v, int64_t lo, int64_t hi) {
     return static_cast<T>(v < lo ? lo : v > hi ? hi : v);
 }
 
+double round_fp(double v, uint32_t rc) {
+    if (v != v || v == 0.0) return v;
+    const double av = v < 0.0 ? -v : v;
+    if (av >= 4503599627370496.0) return v;
+    double r = 0.0;
+    switch (rc & 3u) {
+    case 0: { // round to nearest even
+        const double f = floor(v);
+        const double diff = v - f;
+        if (diff > 0.5) r = f + 1.0;
+        else if (diff < 0.5) r = f;
+        else r = (static_cast<int64_t>(f) & 1) == 0 ? f : f + 1.0;
+        break;
+    }
+    case 1: r = floor(v); break;
+    case 2: r = ceil(v); break;
+    default: r = v < 0.0 ? ceil(v) : floor(v); break;
+    }
+    if (r == 0.0 && v < 0.0) return -0.0;
+    return r;
+}
+
+float round_fp32(float v, uint32_t rc) {
+    return (v != v || v == 0.0f) ? v : static_cast<float>(round_fp(static_cast<double>(v), rc));
+}
+
 } // namespace
 
 bool Interpreter::step_sse(const Insn& in) {
@@ -628,6 +654,42 @@ bool Interpreter::step_sse(const Insn& in) {
         break;
     }
 
+    case 0x7C: case 0x7D: { // HADDPD (66) / HADDPS (F2) / HSUBPD (66) / HSUBPS (F2)
+        if (!p66 && !f2) return false;
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        const bool sub = op == 0x7D;
+        if (p66) {
+            d.f64[0] = sub ? a.f64[0] - a.f64[1] : a.f64[0] + a.f64[1];
+            d.f64[1] = sub ? b.f64[0] - b.f64[1] : b.f64[0] + b.f64[1];
+        } else {
+            d.f32[0] = sub ? a.f32[0] - a.f32[1] : a.f32[0] + a.f32[1];
+            d.f32[1] = sub ? a.f32[2] - a.f32[3] : a.f32[2] + a.f32[3];
+            d.f32[2] = sub ? b.f32[0] - b.f32[1] : b.f32[0] + b.f32[1];
+            d.f32[3] = sub ? b.f32[2] - b.f32[3] : b.f32[2] + b.f32[3];
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0xD0: { // ADDSUBPD (66) / ADDSUBPS (F2)
+        if (!p66 && !f2) return false;
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        if (p66) {
+            d.f64[0] = a.f64[0] - b.f64[0];
+            d.f64[1] = a.f64[1] + b.f64[1];
+        } else {
+            d.f32[0] = a.f32[0] - b.f32[0];
+            d.f32[1] = a.f32[1] + b.f32[1];
+            d.f32[2] = a.f32[2] - b.f32[2];
+            d.f32[3] = a.f32[3] + b.f32[3];
+        }
+        wr_xmm(r, d);
+        break;
+    }
+
     case 0xD7: { // PMOVMSKB
         if (mem) return false;
         const Xmm s = rd_xmm(rm);
@@ -770,6 +832,536 @@ bool Interpreter::step_sse(const Insn& in) {
             d.u64[h] = s;
         }
         wr_xmm(r, d);
+        break;
+    }
+    default:
+        return false;
+    }
+    if (_ok) _g.rip = next;
+    return _ok;
+}
+
+bool Interpreter::step_sse_38(const Insn& in) {
+    const uint32_t op = in.op & 0xFFu;
+    const uint64_t next = _g.rip + in.len;
+    if (in.rep != 0) return false;
+    const bool p66 = in.p66;
+    const bool is_ssse3 = op <= 0x0B || (op >= 0x1C && op <= 0x1E);
+    if (!p66 && !is_ssse3) return false;
+    const bool is_mmx = !p66;
+    const uint32_t r = is_mmx ? (in.reg & 7u) : (in.reg & 15u), rm = is_mmx ? (in.rm & 7u) : (in.rm & 15u);
+    const bool mem = in.mod != 3;
+
+    auto rd_xmm = [&](uint32_t idx) -> Xmm {
+        Xmm x{};
+        if (is_mmx) x.u64[0] = _x87.mm(idx);
+        else x.u64[0] = _sse.xmm[idx][0], x.u64[1] = _sse.xmm[idx][1];
+        return x;
+    };
+    auto wr_xmm = [&](uint32_t idx, const Xmm& x) {
+        if (is_mmx) _x87.set_mm(idx, x.u64[0]);
+        else _sse.xmm[idx][0] = x.u64[0], _sse.xmm[idx][1] = x.u64[1];
+    };
+    auto ld128 = [&]() -> Xmm {
+        if (!mem) return rd_xmm(rm);
+        Xmm x{};
+        if (is_mmx) {
+            x.u64[0] = load(linear(in.seg, offset(in), 8, false), 8);
+            return x;
+        }
+        const uint64_t va = linear(in.seg, offset(in), 16, false);
+        x.u64[0] = load(va, 8), x.u64[1] = load(va + 8u, 8);
+        return x;
+    };
+    auto ld_sub = [&](uint32_t bytes) -> Xmm {
+        if (!mem) return rd_xmm(rm);
+        Xmm x{};
+        x.u64[0] = load(linear(in.seg, offset(in), bytes, false), bytes);
+        return x;
+    };
+
+    switch (op) {
+    case 0x00: { // PSHUFB
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        const uint32_t nb = is_mmx ? 8u : 16u, mask = nb - 1u;
+        for (uint32_t i = 0; i < nb; ++i) d.u8[i] = (b.u8[i] & 0x80u) ? 0u : a.u8[b.u8[i] & mask];
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x01: case 0x05: { // PHADDW / PHSUBW
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        const uint32_t half = is_mmx ? 2u : 4u;
+        for (uint32_t i = 0; i < half; ++i) {
+            d.u16[i] = static_cast<uint16_t>(op == 0x01 ? a.u16[2 * i] + a.u16[2 * i + 1] : a.u16[2 * i] - a.u16[2 * i + 1]);
+            d.u16[i + half] = static_cast<uint16_t>(op == 0x01 ? b.u16[2 * i] + b.u16[2 * i + 1] : b.u16[2 * i] - b.u16[2 * i + 1]);
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x02: case 0x06: { // PHADDD / PHSUBD
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        const uint32_t half = is_mmx ? 1u : 2u;
+        for (uint32_t i = 0; i < half; ++i) {
+            d.u32[i] = op == 0x02 ? a.u32[2 * i] + a.u32[2 * i + 1] : a.u32[2 * i] - a.u32[2 * i + 1];
+            d.u32[i + half] = op == 0x02 ? b.u32[2 * i] + b.u32[2 * i + 1] : b.u32[2 * i] - b.u32[2 * i + 1];
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x03: case 0x07: { // PHADDSW / PHSUBSW
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        const uint32_t half = is_mmx ? 2u : 4u;
+        for (uint32_t i = 0; i < half; ++i) {
+            const int32_t sa = op == 0x03 ? static_cast<int32_t>(a.i16[2 * i]) + a.i16[2 * i + 1] : static_cast<int32_t>(a.i16[2 * i]) - a.i16[2 * i + 1];
+            const int32_t sb = op == 0x03 ? static_cast<int32_t>(b.i16[2 * i]) + b.i16[2 * i + 1] : static_cast<int32_t>(b.i16[2 * i]) - b.i16[2 * i + 1];
+            d.i16[i] = clamp_s<int16_t>(sa, -32768, 32767);
+            d.i16[i + half] = clamp_s<int16_t>(sb, -32768, 32767);
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x04: { // PMADDUBSW
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        const uint32_t nw = is_mmx ? 4u : 8u;
+        for (uint32_t i = 0; i < nw; ++i) {
+            const int32_t s = static_cast<int32_t>(a.u8[2 * i]) * b.i8[2 * i] + static_cast<int32_t>(a.u8[2 * i + 1]) * b.i8[2 * i + 1];
+            d.i16[i] = clamp_s<int16_t>(s, -32768, 32767);
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x08: case 0x09: case 0x0A: { // PSIGNB / PSIGNW / PSIGND
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        if (op == 0x08) {
+            const uint32_t n = is_mmx ? 8u : 16u;
+            for (uint32_t i = 0; i < n; ++i) d.u8[i] = b.i8[i] < 0 ? static_cast<uint8_t>(0u - a.u8[i]) : b.i8[i] == 0 ? 0u : a.u8[i];
+        } else if (op == 0x09) {
+            const uint32_t n = is_mmx ? 4u : 8u;
+            for (uint32_t i = 0; i < n; ++i) d.u16[i] = b.i16[i] < 0 ? static_cast<uint16_t>(0u - a.u16[i]) : b.i16[i] == 0 ? 0u : a.u16[i];
+        } else {
+            const uint32_t n = is_mmx ? 2u : 4u;
+            for (uint32_t i = 0; i < n; ++i) d.u32[i] = b.i32[i] < 0 ? (0u - a.u32[i]) : b.i32[i] == 0 ? 0u : a.u32[i];
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x0B: { // PMULHRSW
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        const uint32_t nw = is_mmx ? 4u : 8u;
+        for (uint32_t i = 0; i < nw; ++i) {
+            const int32_t prod = static_cast<int32_t>(a.i16[i]) * static_cast<int32_t>(b.i16[i]);
+            d.u16[i] = static_cast<uint16_t>(((prod >> 14) + 1) >> 1);
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x1C: case 0x1D: case 0x1E: { // PABSB / PABSW / PABSD
+        const Xmm b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        if (op == 0x1C) {
+            const uint32_t n = is_mmx ? 8u : 16u;
+            for (uint32_t i = 0; i < n; ++i) d.u8[i] = b.i8[i] < 0 ? static_cast<uint8_t>(0u - b.u8[i]) : b.u8[i];
+        } else if (op == 0x1D) {
+            const uint32_t n = is_mmx ? 4u : 8u;
+            for (uint32_t i = 0; i < n; ++i) d.u16[i] = b.i16[i] < 0 ? static_cast<uint16_t>(0u - b.u16[i]) : b.u16[i];
+        } else {
+            const uint32_t n = is_mmx ? 2u : 4u;
+            for (uint32_t i = 0; i < n; ++i) d.u32[i] = b.i32[i] < 0 ? (0u - b.u32[i]) : b.u32[i];
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x10: case 0x14: case 0x15: { // PBLENDVB / BLENDVPS / BLENDVPD (mask = XMM0)
+        const Xmm a = rd_xmm(r), b = ld128(), m = rd_xmm(0);
+        if (!_ok) return false;
+        Xmm d{};
+        if (op == 0x10) for (uint32_t i = 0; i < 16; ++i) d.u8[i] = (m.u8[i] & 0x80u) ? b.u8[i] : a.u8[i];
+        else if (op == 0x14) for (uint32_t i = 0; i < 4; ++i) d.u32[i] = (m.u32[i] >> 31) ? b.u32[i] : a.u32[i];
+        else for (uint32_t i = 0; i < 2; ++i) d.u64[i] = (m.u64[i] >> 63) ? b.u64[i] : a.u64[i];
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x17: { // PTEST
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        const bool zf = ((a.u64[0] & b.u64[0]) | (a.u64[1] & b.u64[1])) == 0;
+        const bool cf = ((~a.u64[0] & b.u64[0]) | (~a.u64[1] & b.u64[1])) == 0;
+        _g.rflags = (_g.rflags & ~Alu::kAll) | (zf ? kEflagsZf : 0u) | (cf ? kEflagsCf : 0u);
+        break;
+    }
+    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
+    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: { // PMOVSX / PMOVZX
+        const uint32_t k = op & 7u;
+        const uint32_t mbytes = (k == 0 || k == 3 || k == 5) ? 8u : (k == 1 || k == 4) ? 4u : 2u;
+        const Xmm s = ld_sub(mbytes);
+        if (!_ok) return false;
+        Xmm d{};
+        const bool sx = op < 0x30;
+        if (k == 0) for (uint32_t i = 0; i < 8; ++i) if (sx) d.i16[i] = s.i8[i]; else d.u16[i] = s.u8[i];
+        else if (k == 1) for (uint32_t i = 0; i < 4; ++i) if (sx) d.i32[i] = s.i8[i]; else d.u32[i] = s.u8[i];
+        else if (k == 2) for (uint32_t i = 0; i < 2; ++i) if (sx) d.i64[i] = s.i8[i]; else d.u64[i] = s.u8[i];
+        else if (k == 3) for (uint32_t i = 0; i < 4; ++i) if (sx) d.i32[i] = s.i16[i]; else d.u32[i] = s.u16[i];
+        else if (k == 4) for (uint32_t i = 0; i < 2; ++i) if (sx) d.i64[i] = s.i16[i]; else d.u64[i] = s.u16[i];
+        else for (uint32_t i = 0; i < 2; ++i) if (sx) d.i64[i] = s.i32[i]; else d.u64[i] = s.u32[i];
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x28: { // PMULDQ
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        d.i64[0] = static_cast<int64_t>(a.i32[0]) * static_cast<int64_t>(b.i32[0]);
+        d.i64[1] = static_cast<int64_t>(a.i32[2]) * static_cast<int64_t>(b.i32[2]);
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x29: case 0x37: { // PCMPEQQ / PCMPGTQ
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        for (uint32_t i = 0; i < 2; ++i)
+            d.u64[i] = (op == 0x29 ? a.u64[i] == b.u64[i] : a.i64[i] > b.i64[i]) ? ~0ull : 0ull;
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x2A: { // MOVNTDQA
+        if (!mem) return false;
+        const Xmm s = ld128();
+        if (!_ok) return false;
+        wr_xmm(r, s);
+        break;
+    }
+    case 0x2B: { // PACKUSDW
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            d.u16[i] = clamp_s<uint16_t>(a.i32[i], 0, 65535);
+            d.u16[i + 4] = clamp_s<uint16_t>(b.i32[i], 0, 65535);
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x38: case 0x39: case 0x3A: case 0x3B:
+    case 0x3C: case 0x3D: case 0x3E: case 0x3F: { // PMIN/PMAX SB/SD/UW/UD
+        Xmm a = rd_xmm(r);
+        const Xmm b = ld128();
+        if (!_ok) return false;
+        if (op == 0x38) for (uint32_t i = 0; i < 16; ++i) a.i8[i] = a.i8[i] < b.i8[i] ? a.i8[i] : b.i8[i];
+        else if (op == 0x39) for (uint32_t i = 0; i < 4; ++i) a.i32[i] = a.i32[i] < b.i32[i] ? a.i32[i] : b.i32[i];
+        else if (op == 0x3A) for (uint32_t i = 0; i < 8; ++i) a.u16[i] = a.u16[i] < b.u16[i] ? a.u16[i] : b.u16[i];
+        else if (op == 0x3B) for (uint32_t i = 0; i < 4; ++i) a.u32[i] = a.u32[i] < b.u32[i] ? a.u32[i] : b.u32[i];
+        else if (op == 0x3C) for (uint32_t i = 0; i < 16; ++i) a.i8[i] = a.i8[i] > b.i8[i] ? a.i8[i] : b.i8[i];
+        else if (op == 0x3D) for (uint32_t i = 0; i < 4; ++i) a.i32[i] = a.i32[i] > b.i32[i] ? a.i32[i] : b.i32[i];
+        else if (op == 0x3E) for (uint32_t i = 0; i < 8; ++i) a.u16[i] = a.u16[i] > b.u16[i] ? a.u16[i] : b.u16[i];
+        else for (uint32_t i = 0; i < 4; ++i) a.u32[i] = a.u32[i] > b.u32[i] ? a.u32[i] : b.u32[i];
+        wr_xmm(r, a);
+        break;
+    }
+    case 0x40: { // PMULLD
+        Xmm a = rd_xmm(r);
+        const Xmm b = ld128();
+        if (!_ok) return false;
+        for (uint32_t i = 0; i < 4; ++i) a.u32[i] *= b.u32[i];
+        wr_xmm(r, a);
+        break;
+    }
+    case 0x41: { // PHMINPOSUW
+        const Xmm b = ld128();
+        if (!_ok) return false;
+        uint16_t best = b.u16[0], idx = 0;
+        for (uint32_t i = 1; i < 8; ++i)
+            if (b.u16[i] < best) best = b.u16[i], idx = static_cast<uint16_t>(i);
+        Xmm d{};
+        d.u16[0] = best, d.u16[1] = idx;
+        wr_xmm(r, d);
+        break;
+    }
+    default:
+        return false;
+    }
+    if (_ok) _g.rip = next;
+    return _ok;
+}
+
+bool Interpreter::step_sse_3a(const Insn& in) {
+    const uint32_t op = in.op & 0xFFu;
+    const uint64_t next = _g.rip + in.len;
+    if (in.rep != 0) return false;
+    const bool p66 = in.p66;
+    if (!p66 && op != 0x0F) return false;
+    const bool is_mmx = !p66;
+    const uint32_t r = is_mmx ? (in.reg & 7u) : (in.reg & 15u), rm = is_mmx ? (in.rm & 7u) : (in.rm & 15u);
+    const uint32_t imm = static_cast<uint32_t>(in.imm) & 0xFFu;
+    const bool mem = in.mod != 3;
+
+    auto rd_xmm = [&](uint32_t idx) -> Xmm {
+        Xmm x{};
+        if (is_mmx) x.u64[0] = _x87.mm(idx);
+        else x.u64[0] = _sse.xmm[idx][0], x.u64[1] = _sse.xmm[idx][1];
+        return x;
+    };
+    auto wr_xmm = [&](uint32_t idx, const Xmm& x) {
+        if (is_mmx) _x87.set_mm(idx, x.u64[0]);
+        else _sse.xmm[idx][0] = x.u64[0], _sse.xmm[idx][1] = x.u64[1];
+    };
+    auto ld128 = [&]() -> Xmm {
+        if (!mem) return rd_xmm(rm);
+        Xmm x{};
+        if (is_mmx) {
+            x.u64[0] = load(linear(in.seg, offset(in), 8, false), 8);
+            return x;
+        }
+        const uint64_t va = linear(in.seg, offset(in), 16, false);
+        x.u64[0] = load(va, 8), x.u64[1] = load(va + 8u, 8);
+        return x;
+    };
+    auto ld64 = [&]() -> uint64_t {
+        return mem ? load(linear(in.seg, offset(in), 8, false), 8) : _sse.xmm[rm][0];
+    };
+    auto ld32 = [&]() -> uint32_t {
+        return mem ? static_cast<uint32_t>(load(linear(in.seg, offset(in), 4, false), 4)) : static_cast<uint32_t>(_sse.xmm[rm][0]);
+    };
+
+    switch (op) {
+    case 0x08: case 0x09: case 0x0A: case 0x0B: { // ROUNDPS / ROUNDPD / ROUNDSS / ROUNDSD
+        const uint32_t rc = (imm & 4u) ? ((_sse.mxcsr >> 13) & 3u) : (imm & 3u);
+        if (op == 0x08) {
+            const Xmm s = ld128();
+            if (!_ok) return false;
+            Xmm d{};
+            for (uint32_t i = 0; i < 4; ++i) d.f32[i] = round_fp32(s.f32[i], rc);
+            wr_xmm(r, d);
+        } else if (op == 0x09) {
+            const Xmm s = ld128();
+            if (!_ok) return false;
+            Xmm d{};
+            for (uint32_t i = 0; i < 2; ++i) d.f64[i] = round_fp(s.f64[i], rc);
+            wr_xmm(r, d);
+        } else if (op == 0x0A) {
+            const uint32_t raw = ld32();
+            if (!_ok) return false;
+            float f = 0;
+            memcpy(&f, &raw, 4);
+            Xmm d = rd_xmm(r);
+            d.f32[0] = round_fp32(f, rc);
+            wr_xmm(r, d);
+        } else {
+            const uint64_t raw = ld64();
+            if (!_ok) return false;
+            double v = 0;
+            memcpy(&v, &raw, 8);
+            Xmm d = rd_xmm(r);
+            d.f64[0] = round_fp(v, rc);
+            wr_xmm(r, d);
+        }
+        break;
+    }
+    case 0x0C: case 0x0D: case 0x0E: { // BLENDPS / BLENDPD / PBLENDW
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        Xmm d{};
+        if (op == 0x0C) for (uint32_t i = 0; i < 4; ++i) d.u32[i] = ((imm >> i) & 1u) ? b.u32[i] : a.u32[i];
+        else if (op == 0x0D) for (uint32_t i = 0; i < 2; ++i) d.u64[i] = ((imm >> i) & 1u) ? b.u64[i] : a.u64[i];
+        else for (uint32_t i = 0; i < 8; ++i) d.u16[i] = ((imm >> i) & 1u) ? b.u16[i] : a.u16[i];
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x0F: { // PALIGNR
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        const uint32_t nb = is_mmx ? 8u : 16u;
+        uint8_t buf[32]{};
+        for (uint32_t i = 0; i < nb; ++i) buf[i] = b.u8[i], buf[i + nb] = a.u8[i];
+        Xmm d{};
+        for (uint32_t i = 0; i < nb; ++i) d.u8[i] = i + imm < 2u * nb ? buf[i + imm] : 0u;
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x14: { // PEXTRB
+        const uint8_t v = rd_xmm(r).u8[imm & 15u];
+        if (mem) store(linear(in.seg, offset(in), 1, true), 1, v);
+        else set_reg(in.rm, in.size == 8 ? 8u : 4u, in.rex, v);
+        break;
+    }
+    case 0x15: { // PEXTRW (SSE4.1)
+        const uint16_t v = rd_xmm(r).u16[imm & 7u];
+        if (mem) store(linear(in.seg, offset(in), 2, true), 2, v);
+        else set_reg(in.rm, in.size == 8 ? 8u : 4u, in.rex, v);
+        break;
+    }
+    case 0x16: { // PEXTRD / PEXTRQ
+        const Xmm s = rd_xmm(r);
+        if (in.size == 8) put(operand(in, 8, true), 8, in.rex, s.u64[imm & 1u]);
+        else put(operand(in, 4, true), 4, in.rex, s.u32[imm & 3u]);
+        break;
+    }
+    case 0x17: { // EXTRACTPS
+        const uint32_t v = rd_xmm(r).u32[imm & 3u];
+        if (mem) store(linear(in.seg, offset(in), 4, true), 4, v);
+        else set_reg(in.rm, 4, in.rex, v);
+        break;
+    }
+    case 0x20: { // PINSRB
+        const uint64_t v = mem ? load(linear(in.seg, offset(in), 1, false), 1) : (gpr(in.rm) & 0xFFu);
+        if (!_ok) return false;
+        Xmm d = rd_xmm(r);
+        d.u8[imm & 15u] = static_cast<uint8_t>(v);
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x21: { // INSERTPS
+        const uint32_t tmp = mem ? ld32() : rd_xmm(rm).u32[(imm >> 6) & 3u];
+        if (!_ok) return false;
+        Xmm d = rd_xmm(r);
+        d.u32[(imm >> 4) & 3u] = tmp;
+        for (uint32_t i = 0; i < 4; ++i)
+            if ((imm >> i) & 1u) d.u32[i] = 0u;
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x22: { // PINSRD / PINSRQ
+        const uint32_t bytes = in.size == 8 ? 8u : 4u;
+        const uint64_t v = get(operand(in, bytes, false), bytes, in.rex);
+        if (!_ok) return false;
+        Xmm d = rd_xmm(r);
+        if (bytes == 8) d.u64[imm & 1u] = v;
+        else d.u32[imm & 3u] = static_cast<uint32_t>(v);
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x40: { // DPPS
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        float t[4];
+        for (uint32_t i = 0; i < 4; ++i) t[i] = ((imm >> (4u + i)) & 1u) ? (a.f32[i] * b.f32[i]) : 0.0f;
+        const float sum = (t[0] + t[1]) + (t[2] + t[3]);
+        Xmm d{};
+        for (uint32_t i = 0; i < 4; ++i) d.f32[i] = ((imm >> i) & 1u) ? sum : 0.0f;
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x41: { // DPPD
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        const double t0 = (imm & 0x10u) ? (a.f64[0] * b.f64[0]) : 0.0;
+        const double t1 = (imm & 0x20u) ? (a.f64[1] * b.f64[1]) : 0.0;
+        const double sum = t0 + t1;
+        Xmm d{};
+        d.f64[0] = (imm & 0x01u) ? sum : 0.0;
+        d.f64[1] = (imm & 0x02u) ? sum : 0.0;
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x42: { // MPSADBW
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        const uint32_t src_off = (imm & 3u) * 4u, dst_off = ((imm >> 2) & 1u) * 4u;
+        Xmm d{};
+        for (uint32_t i = 0; i < 8; ++i) {
+            uint32_t s = 0;
+            for (uint32_t j = 0; j < 4; ++j) {
+                const int diff = static_cast<int>(a.u8[dst_off + i + j]) - static_cast<int>(b.u8[src_off + j]);
+                s += static_cast<uint32_t>(diff < 0 ? -diff : diff);
+            }
+            d.u16[i] = static_cast<uint16_t>(s);
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x60: case 0x61: case 0x62: case 0x63: { // PCMPESTRM / PCMPESTRI / PCMPISTRM / PCMPISTRI
+        const Xmm a = rd_xmm(r), b = ld128();
+        if (!_ok) return false;
+        const bool explicit_len = op == 0x60 || op == 0x61;
+        const bool is_mask = op == 0x60 || op == 0x62;
+        const bool is_word = (imm & 1u) != 0, is_signed = (imm & 2u) != 0;
+        const uint32_t lanes = is_word ? 8u : 16u;
+        auto elem = [&](const Xmm& x, uint32_t idx) -> int32_t {
+            if (is_word) return is_signed ? static_cast<int32_t>(x.i16[idx]) : static_cast<int32_t>(x.u16[idx]);
+            return is_signed ? static_cast<int32_t>(x.i8[idx]) : static_cast<int32_t>(x.u8[idx]);
+        };
+        uint32_t len_a = lanes, len_b = lanes;
+        if (explicit_len) {
+            auto clamp_len = [&](uint64_t raw) -> uint32_t {
+                const int64_t sv = in.size == 8 ? static_cast<int64_t>(raw) : static_cast<int64_t>(static_cast<int32_t>(raw));
+                const uint64_t av = sv < 0 ? (0ull - static_cast<uint64_t>(sv)) : static_cast<uint64_t>(sv);
+                return av > lanes ? lanes : static_cast<uint32_t>(av);
+            };
+            len_a = clamp_len(_g.rax);
+            len_b = clamp_len(_g.rdx);
+        } else {
+            for (uint32_t i = 0; i < lanes; ++i)
+                if (elem(a, i) == 0) { len_a = i; break; }
+            for (uint32_t i = 0; i < lanes; ++i)
+                if (elem(b, i) == 0) { len_b = i; break; }
+        }
+        const uint32_t agg = (imm >> 2) & 3u;
+        uint32_t res1 = 0;
+        if (agg == 0) { // Equal Any
+            for (uint32_t j = 0; j < len_b; ++j) {
+                const int32_t bj = elem(b, j);
+                for (uint32_t i = 0; i < len_a; ++i)
+                    if (elem(a, i) == bj) { res1 |= 1u << j; break; }
+            }
+        } else if (agg == 1) { // Ranges
+            for (uint32_t j = 0; j < len_b; ++j) {
+                const int32_t bj = elem(b, j);
+                for (uint32_t i = 0; i + 1u < len_a; i += 2u)
+                    if (bj >= elem(a, i) && bj <= elem(a, i + 1u)) { res1 |= 1u << j; break; }
+            }
+        } else if (agg == 2) { // Equal Each
+            for (uint32_t j = 0; j < lanes; ++j) {
+                const bool va = j < len_a, vb = j < len_b;
+                if ((!va && !vb) || (va && vb && elem(a, j) == elem(b, j))) res1 |= 1u << j;
+            }
+        } else { // Equal Ordered
+            for (uint32_t j = 0; j < lanes; ++j) {
+                bool match = true;
+                for (uint32_t k = 0; k < lanes - j; ++k) {
+                    if (k >= len_a) break;
+                    if (j + k >= len_b || elem(a, k) != elem(b, j + k)) { match = false; break; }
+                }
+                if (match) res1 |= 1u << j;
+            }
+        }
+        const uint32_t all_mask = (1u << lanes) - 1u;
+        const uint32_t pol = (imm >> 4) & 3u;
+        uint32_t res2 = res1;
+        if (pol == 1) res2 = (~res1) & all_mask;
+        else if (pol == 3) res2 = res1 ^ (len_b >= lanes ? all_mask : ((1u << len_b) - 1u));
+
+        if (is_mask) {
+            Xmm out{};
+            if ((imm & 0x40u) == 0) {
+                out.u64[0] = res2;
+            } else if (is_word) {
+                for (uint32_t j = 0; j < 8; ++j) out.u16[j] = ((res2 >> j) & 1u) ? 0xFFFFu : 0u;
+            } else {
+                for (uint32_t j = 0; j < 16; ++j) out.u8[j] = ((res2 >> j) & 1u) ? 0xFFu : 0u;
+            }
+            wr_xmm(0, out);
+        } else {
+            uint32_t idx = lanes;
+            if (res2 != 0) idx = (imm & 0x40u) ? static_cast<uint32_t>(31 - __builtin_clz(res2)) : static_cast<uint32_t>(__builtin_ctz(res2));
+            set_reg(1, 4, true, idx);
+        }
+        _g.rflags = (_g.rflags & ~Alu::kAll) | (res2 ? kEflagsCf : 0u) | (len_b < lanes ? kEflagsZf : 0u) |
+                    (len_a < lanes ? kEflagsSf : 0u) | ((res2 & 1u) ? kEflagsOf : 0u);
         break;
     }
     default:

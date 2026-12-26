@@ -140,6 +140,8 @@ void Dos::rom_call(uint32_t at) {
         _xms.call(*_g);
         uint64_t gpa = 0, bytes = 0;
         if (_vm.software() && _xms.take_dirty(gpa, bytes)) _machine->cpu(0).interpreter().jit().invalidate_range(gpa, bytes);
+    } else if (at - Ems::kVcpiEntry < Ems::kVcpiEntryBytes) {
+        _ems.call(*_g);
     }
 }
 

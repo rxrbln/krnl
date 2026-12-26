@@ -1,4 +1,4 @@
-// A General MIDI synthesizer of 18 voices on an emulated OPL3
+// A General MIDI synthesizer: SoundFont 2 wavetable when a shared .sf2 bank is loaded, else 18-voice OPL3
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,16 +6,22 @@
 
 #include "snd-srv/gm_bank.h"
 #include "snd-srv/opl3.h"
+#include "snd-srv/sf2_synth.h"
 
 namespace snd {
 
 class MidiSynth {
 public:
-    MidiSynth() { reset(); }
+    MidiSynth() : MidiSynth(Sf2Bank::shared()) {}
+    explicit MidiSynth(const Sf2Bank* bank);
 
     void write(uint8_t byte); // of a stream of messages
-    void render(int16_t* out, size_t frames) { _chip.render(out, frames); } // stereo at Opl3Synth::kRate
-    bool silent() const { return _chip.silent(); }
+    void render(int16_t* out, size_t frames) {
+        if (_sf2.loaded()) _sf2.render(out, frames);
+        else _chip.render(out, frames);
+    } // stereo at Opl3Synth::kRate
+    bool silent() const { return _sf2.loaded() ? _sf2.silent() : _chip.silent(); }
+    bool using_sf2() const { return _sf2.loaded(); }
 
 private:
     static constexpr uint32_t kChannels = 16, kDrums = 9, kBankVoices = 9, kVoices = 2 * kBankVoices;
@@ -53,6 +59,7 @@ private:
         _chip.write(voice / kBankVoices, static_cast<uint8_t>(reg + n / 3u * 8u + n % 3u + (carrier ? 3u : 0u)), static_cast<uint8_t>(v));
     }
 
+    Sf2Synth _sf2{};
     Opl3Synth _chip{};
     Channel _channels[kChannels]{};
     Voice _voices[kVoices]{};

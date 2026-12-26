@@ -397,6 +397,7 @@ void VirtioGpu::events() {
         switch (static_cast<abi::WmEvType>(e.type)) {
         case abi::WmEvType::kClose:
             if (_machine) _machine->stop(Machine::Stop::kQuit);
+            else if (_board) _board->stop(Stop::kQuit);
             break;
         case abi::WmEvType::kKey:
             if (_input && e.a > 0) _input->send(kInputKey, static_cast<uint16_t>(e.a), e.b ? 1 : 0);

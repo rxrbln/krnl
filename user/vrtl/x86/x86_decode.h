@@ -11,7 +11,9 @@ namespace vrtl {
 
 enum Seg : uint8_t { kEs, kCs, kSs, kDs, kFs, kGs };
 
-constexpr uint16_t kOp0F = 0x100; // of the opcodes after 0Fh
+constexpr uint16_t kOp0F   = 0x100; // of the opcodes after 0Fh
+constexpr uint16_t kOp0F38 = 0x300; // of the opcodes after 0Fh 38h (includes kOp0F)
+constexpr uint16_t kOp0F3A = 0x500; // of the opcodes after 0Fh 3Ah (includes kOp0F)
 constexpr size_t kMaxInsn = 15;
 constexpr uint8_t kNoReg = 0xFF;
 

@@ -42,7 +42,9 @@ void Bios::install(Machine& machine) {
     _vm.put(linear(kRom, 0xFFF5), "01/01/92"); // its zero falls onto the byte before the model
     _vm.put(linear(kRom, 0xFFFE), static_cast<uint8_t>(0xFC)); // AT
 
-    set_bda(kEquipment, static_cast<uint16_t>(0x0022)); // 80 columns, a coprocessor
+    uint16_t equip = 0x0022; // 80 columns, a coprocessor
+    if (!_floppies.empty()) equip |= 0x0001u | static_cast<uint16_t>(((_floppies.size() - 1u) & 3u) << 6);
+    set_bda(kEquipment, equip);
     set_bda(kMemory, static_cast<uint16_t>(640));
     set_bda(kHead, static_cast<uint16_t>(kKeys)), set_bda(kTail, static_cast<uint16_t>(kKeys));
     set_bda(kKeysStart, static_cast<uint16_t>(kKeys)), set_bda(kKeysStop, static_cast<uint16_t>(kKeysEnd));

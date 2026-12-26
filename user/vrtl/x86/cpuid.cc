@@ -12,15 +12,42 @@ namespace vrtl {
 
 using namespace hw;
 
-// The host's CPU without what this machine or the kernel's VM does not have: XSAVE and what builds on it, TSC_AUX, machine
-// check, MTRRs, performance counters, nested virtualization. All CPUs are cores of one package.
+// The host's CPU without what this machine or the kernel's VM does not have: TSC_AUX, machine check, MTRRs,
+// performance counters, nested virtualization (XSAVE/AVX/AVX2 pass through on HW VMs when the host supports them).
+// All CPUs are cores of one package.
 void Cpu::cpuid(abi::x86::VmRun& r) const {
     const uint32_t leaf = static_cast<uint32_t>(r.rax), sub = static_cast<uint32_t>(r.rcx);
     const bool apic = _machine.has_apic();
-    const uint32_t cpus = _machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits, kMaxLeaf = apic ? 0xB : 7;
+    auto bits = [](auto... n) { return ((1u << n) | ...); };
+    bool hw_xsave = false;
+    uint32_t host_xcr0_lo = 0, host_xsave_max = 576u;
+#if defined(__x86_64__) || defined(__i386__)
+    if (!_vm.software() && (_vm.caps().caps & (abi::kVmCapProtected32 | abi::kVmCapLong64))) {
+        uint32_t h0a = 0, h0b = 0, h0c = 0, h0d = 0;
+        asm volatile("cpuid" : "+a"(h0a), "=b"(h0b), "+c"(h0c), "=d"(h0d));
+        if (h0a >= 0xDu) {
+            uint32_t h1a = 1, h1b = 0, h1c = 0, h1d = 0;
+            asm volatile("cpuid" : "+a"(h1a), "=b"(h1b), "+c"(h1c), "=d"(h1d));
+            if ((h1c & bits(26, 27)) == bits(26, 27)) {
+                uint32_t da = 0xDu, db = 0, dc = 0, dd = 0;
+                asm volatile("cpuid" : "+a"(da), "=b"(db), "+c"(dc), "=d"(dd));
+                host_xcr0_lo = da & 0x7u; // x87 | SSE | AVX (no AVX-512 / MPX / PKRU)
+                if ((host_xcr0_lo & 0x3u) == 0x3u) {
+                    hw_xsave = true;
+                    if (host_xcr0_lo & 0x4u) {
+                        uint32_t ysz = 0xDu, yoff = 0, yc = 2u, yd = 0;
+                        asm volatile("cpuid" : "+a"(ysz), "=b"(yoff), "+c"(yc), "=d"(yd));
+                        host_xsave_max = (ysz && yoff) ? (yoff + ysz) : 832u;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    const uint32_t cpus = _machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits;
+    const uint32_t kMaxLeaf = hw_xsave ? 0xDu : (apic ? 0xBu : 7u);
     constexpr uint32_t kHypervisor = 0x40000000, kTscLeaf = 0x40000010, kKvmLeaf = 0x40000100, kExtended = 0x80000000, kMaxExtended = 0x80000008;
     uint32_t a = leaf, b = 0, c = sub, d = 0;
-    auto bits = [](auto... n) { return ((1u << n) | ...); };
     if (leaf >= kHypervisor && leaf < kExtended) {
         a = b = c = d = 0;
         if (leaf == kHypervisor) {
@@ -37,7 +64,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable;
         }
     } else if (_vm.software()) {
-        // Software x86/x86-64 CPU: baseline x86-64 (SSE/SSE2/FXSR/PAE/PGE/CMOV/LM/SYSCALL/NX) + leaf 0x15 TSC.
+        // Software x86/x86-64 CPU: x86-64-v2 (SSE..SSE4.2, CX16, MOVBE, POPCNT, LAHF_LM, FXSR, PAE, PGE, CMOV, LM, SYSCALL, NX) + leaf 0x15 TSC.
         a = b = c = d = 0;
         if (leaf == 0) {
             a = 0x15;
@@ -45,6 +72,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         } else if (leaf == 1) {
             a = 0x00000683; // family 6, model 8, stepping 3
             b = 0x00000800; // CLFLUSH line size = 64 bytes
+            c = bits(0, 9, 13, 19, 20, 22, 23); // SSE3 SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT
             d = bits(0, 3, 4, 5, 6, 8, 11, 13, 15, 16, 17, 19, 23, 24, 25, 26); // FPU PSE TSC MSR PAE CX8 SEP PGE CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2
         } else if (leaf == 0x15) {
             a = 1;
@@ -91,7 +119,16 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         break;
     case 1: {
         b = (b & 0xFF00u) | ids << 16 | _index << 24; // CLFLUSH size, the CPUs and the ID of this one
-        c &= ~bits(2, 3, 5, 6, 7, 8, 12, 15, 17, 21, 24, 26, 27, 28, 29); // DTES64 MONITOR VMX SMX EST TM2 FMA PDCM PCID x2APIC TSC-deadline XSAVE OSXSAVE AVX F16C
+        c &= ~bits(2, 3, 5, 6, 7, 8, 15, 17, 21, 24); // DTES64 MONITOR VMX SMX EST TM2 PDCM PCID x2APIC TSC-deadline
+        if (!hw_xsave) {
+            c &= ~bits(12, 26, 27, 28, 29); // FMA XSAVE OSXSAVE AVX F16C
+        } else {
+            abi::x86::VmRegs regs{};
+            if (const_cast<Cpu*>(this)->get_regs(regs)) {
+                if (regs.cr4 & kCr4Osxsave) c |= bits(27);
+                else c &= ~bits(27);
+            }
+        }
         c |= bits(31);
         d &= ~bits(7, 9, 12, 14, 21, 22, 28, 29, 31); // MCE APIC MTRR MCA DS ACPI HTT TM PBE
         if (apic) {
@@ -108,6 +145,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     case 8:
     case 9:
     case 10:
+    case 0xC:
         a = b = c = d = 0;
         break;
     case 6:
@@ -115,10 +153,35 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         b = c = d = 0;
         break;
     case 0xB: // threads of a core, cores of the package
+        if (!apic) {
+            a = b = c = d = 0;
+            break;
+        }
         a = sub == 1 ? id_bits : 0u;
         b = sub == 0 ? 1u : sub == 1 ? cpus : 0u;
         c = sub | (sub < 2 ? (sub + 1u) << 8 : 0u);
         d = _index;
+        break;
+    case 0xD: // XSAVE state enumeration (clamped to x87 + SSE + AVX)
+        if (!hw_xsave) {
+            a = b = c = d = 0;
+            break;
+        }
+        if (sub == 0) {
+            a = host_xcr0_lo;
+            d = 0;
+            c = host_xsave_max;
+            if (b > host_xsave_max) b = host_xsave_max;
+            if (b < 576u) b = 576u;
+        } else if (sub == 1) {
+            a &= bits(0, 1, 2); // XSAVEOPT, XSAVEC, XGETBV_ECX1 (no XSAVES/XSS)
+            if (b > host_xsave_max) b = host_xsave_max;
+            c = d = 0;
+        } else if (sub == 2) {
+            if (!(host_xcr0_lo & 0x4u)) a = b = c = d = 0;
+        } else {
+            a = b = c = d = 0;
+        }
         break;
     case 7:
         if (sub != 0) {
@@ -126,8 +189,8 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             break;
         }
         a = 0;
-        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29); // FSGSBASE BMI1 SMEP BMI2 ERMS RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
-        c &= bits(2, 8);                                 // UMIP GFNI
+        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29) | (hw_xsave ? bits(5) : 0u); // FSGSBASE BMI1 [AVX2] SMEP BMI2 ERMS RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
+        c &= bits(2, 8);                                                              // UMIP GFNI
         d = 0;
         break;
     case kExtended:

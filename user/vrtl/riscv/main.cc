@@ -44,7 +44,7 @@ constexpr option kOptions[] = {
     {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
     {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'},
-    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"sysroot", required_argument, nullptr, 'L'},
+    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"console", required_argument, nullptr, 0}, {"sysroot", required_argument, nullptr, 'L'},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -120,6 +120,7 @@ extern "C" int main(int argc, char** argv) {
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20, false, Machine::kRam)) return 1;
     Devices devices(Machine::kPciMemory, Machine::kPciIrq);
     if (!spec.add(vm, devices, static_cast<uint32_t>(harts))) return 1;
+    if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
     Machine machine(vm, console, devices.pci, static_cast<uint32_t>(harts));
     if (!machine.load(image, ramdisk, append)) return 1;
     console.open();

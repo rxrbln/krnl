@@ -118,7 +118,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     static constexpr char kFirst[] = "PATH=C:\\\0COMSPEC=C:\\COMMAND.COM\0PROMPT=$P$G\0";
     constexpr size_t kMaxEnv = 32768;
     std::string strings(kFirst, _psp ? 0 : sizeof(kFirst) - 1u);
-    if (!_psp && _machine->has_sound()) strings += Sb16::kBlaster, strings += '\0';
+    if (!_psp && _machine->has_sound()) strings += Sb16::kBlaster, strings += '\0', strings += Gus::kUltrasnd, strings += '\0';
     if (!_psp)
         for (const std::string& e : _extra_env) strings += e, strings += '\0';
     if (_psp)

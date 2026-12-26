@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "board.h"
 #include "hw/virtio_gpu.h"
 #include "virtio_input.h"
 #include "window.h"
@@ -21,6 +22,7 @@ public:
     static bool possible(Vm& vm) { return Window::possible(vm.ring()); }
     // Where the events of the window go: the machine ends when the window is closed.
     void connect(Machine& machine, VirtioInput& input) { _machine = &machine, _input = &input; }
+    void connect(Board& board, VirtioInput& input) { _board = &board, _input = &input; }
 
 private:
     static constexpr uint32_t kWidth = 1024, kHeight = 768, kMaxSide = 8192;
@@ -68,6 +70,7 @@ private:
     Mutex _mutex; // while the thread works
     Window _window;
     Machine* _machine = nullptr;
+    Board* _board = nullptr;
     VirtioInput* _input = nullptr;
     std::unordered_map<uint32_t, Resource> _resources;
     size_t _pixel_bytes = 0;

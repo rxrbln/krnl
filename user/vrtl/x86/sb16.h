@@ -6,6 +6,7 @@
 
 #include "common/byte_queue.h"
 #include "dma.h"
+#include "gus.h"
 #include "hw/sb16.h"
 #include "midi.h"
 #include "opl.h"
@@ -16,12 +17,14 @@
 
 namespace vrtl {
 
+class Firmware;
+
 class Sb16 {
 public:
     static constexpr uint16_t kBase = 0x220;
     static constexpr char kBlaster[] = "BLASTER=A220 I5 D1 H5 P330 T6"; // for DOS programs
 
-    Sb16(Vm& vm, Dma& dma, const Pit* pit = nullptr);
+    Sb16(Vm& vm, Dma& dma, const Pit* pit = nullptr, Gus* gus = nullptr, Firmware* fw = nullptr);
     static bool available() { return SoundOut::available() || Opl::available(); } // the host has something to play it
 
     static bool has(uint16_t port) { return (port >= kBase && port < kBase + hw::kSbPorts) || (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) || Mpu401::has(port); }
@@ -34,12 +37,13 @@ public:
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     void covox_write(uint8_t v, uint64_t now);
     void notify_speaker(uint64_t now);
+    void notify_extra(uint64_t now);
 
     // Plays until now. The next call is due when a block ends.
     void run(uint64_t now);
     uint64_t due() const;
     uint32_t irq_line() const { return _irq_line; }
-    bool irq() const { return _interrupts || _mpu_irq; }
+    bool irq() const { return _interrupts || _mpu_irq || _mpu.irq(); }
 
 private:
     struct Transfer {
@@ -72,6 +76,8 @@ private:
 
     Dma& _dma;
     const Pit* _pit = nullptr;
+    Gus* _gus = nullptr;
+    Firmware* _fw = nullptr;
     SoundOut _out;
     Opl _opl;
     MidiPort _midi;

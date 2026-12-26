@@ -8,6 +8,7 @@
 #include "linux_user.h"
 #include "machine.h"
 #include "options.h"
+#include "snapshot.h"
 #include "virtio_9p.h"
 #include "virtio_fs.h"
 #include "virtio_gpu.h"
@@ -52,13 +53,19 @@ int usage(FILE* to) {
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "      --screen auto|none          auto has a graphics card with keyboard and mouse if the host has a display\n"
-          "DOS programs:\n"
+          "      --console serial|virtio     console device (default serial)\n"
+          "      --bios FILE                 boot a BIOS / UEFI (OVMF) NOR flash image\n"
+          "DOS / PC booting:\n"
+          "  -f, --floppy FILE[,ro]          attach a floppy image (A:/B:)\n"
+          "      --boot                      boot MBR/floppy from attached --disk / --floppy\n"
+          "      --load-state FILE           restore VM/DOS snapshot before running\n"
+          "      --save-state FILE           save VM/DOS snapshot on exit\n"
           "      --screen auto|window|term|none   auto shows graphics and text-mode menus on the GPU (or terminal\n"
           "                                  fallback); term draws all text modes on the terminal\n"
           "      --ems MIB                   expanded memory (8), 0: none\n"
-          "      --dpmi auto|on|off          DPMI 0.9 host (auto)\n"
+          "      --dpmi auto|on|off          DPMI 1.0 host (auto)\n"
           "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
-          "      --cdrom ISO_OR_DIR          mount a CD-ROM image or directory with MSCDEX\n"
+          "      --cdrom ISO_CUE_OR_DIR      mount a CD-ROM ISO/CUE image or directory with MSCDEX\n"
           "      --cycles N                  throttle DOS CPU to N instructions/ms (0: full speed)\n"
           "      --mhz N                     throttle DOS CPU to roughly N MHz (0: full speed)\n",
           to);
@@ -71,6 +78,13 @@ constexpr option kOptions[] = {
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
     {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},    {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
     {"sound", required_argument, nullptr, 0},
+    {"console", required_argument, nullptr, 0},
+    {"bios", required_argument, nullptr, 0},
+    {"pflash", required_argument, nullptr, 0},
+    {"floppy", required_argument, nullptr, 'f'},
+    {"boot", no_argument, nullptr, 0},
+    {"load-state", required_argument, nullptr, 0},
+    {"save-state", required_argument, nullptr, 0},
     {"ems", required_argument, nullptr, 0},
     {"dpmi", required_argument, nullptr, 0},
     {"drive", required_argument, nullptr, 'D'},
@@ -87,11 +101,12 @@ extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
+    const char *bios_path = nullptr, *load_state = nullptr, *save_state = nullptr;
     GuestSpec spec;
-    bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false;
+    bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false, boot_mbr = false;
     unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0;
     int dpmi_mode = 0;
-    std::vector<const char*> drives, cdroms;
+    std::vector<const char*> drives, cdroms, floppies;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
     for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
@@ -102,6 +117,11 @@ extern "C" int main(int argc, char** argv) {
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
         else if (is("sysroot")) sysroot = value;
+        else if (is("bios") || is("pflash")) bios_path = value;
+        else if (is("load-state")) load_state = value;
+        else if (is("save-state")) save_state = value;
+        else if (is("floppy")) floppies.push_back(value);
+        else if (is("boot")) boot_mbr = true;
         else if (is("software")) software = true;
         else if (is("drive")) drives.push_back(value);
         else if (is("cdrom")) cdroms.push_back(value);
@@ -113,13 +133,34 @@ extern "C" int main(int argc, char** argv) {
                  (is("cycles") && parse_number(name, value, 0, 10'000'000, cycles)) || (is("mhz") && parse_number(name, value, 0, 1000, mhz))) continue;
         else return bad_option(name, value), 2;
     }
-    if ((kernel == nullptr) == (optind == argc)) return usage(stderr);
+    if (!bios_path && !boot_mbr && ((kernel == nullptr) == (optind == argc))) return usage(stderr);
     if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     Vm vm;
     Console console;
+    if (bios_path) {
+        if (!(software ? vm.create_software(static_cast<uint64_t>(mib) << 20, true) : vm.create(static_cast<uint64_t>(mib) << 20))) return 1;
+        Devices devices;
+        if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
+        if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
+        VirtioGpu* gpu = nullptr;
+        VirtioInput* input = nullptr;
+        if (window && VirtioGpu::possible(vm)) {
+            gpu = new VirtioGpu(vm, bios_path), input = new VirtioInput(vm);
+            if (!devices.add(gpu) || !devices.add(input)) return 1;
+        }
+        Machine machine(vm, console, devices.pci);
+        if (gpu) gpu->connect(machine, *input);
+        if (!machine.set_cpus(static_cast<uint32_t>(cpus)) || !machine.boot_pflash(bios_path)) return 1;
+        console.open();
+        machine.translate(jit);
+        const Machine::Stop stop = machine.run();
+        fprintf(stderr, "\r\nvrtl: firmware %s\r\n", Machine::stop_name(stop));
+        console.close();
+        exit(stop == Machine::Stop::kError ? 1 : 0);
+    }
     if (!kernel) {
-        const LinuxArch elf_arch = LinuxAbi::probe_elf(argv[optind]);
+        const LinuxArch elf_arch = !boot_mbr ? LinuxAbi::probe_elf(argv[optind]) : LinuxArch::kNone;
         if (elf_arch == LinuxArch::kX86_64 || elf_arch == LinuxArch::kI386) {
             abi::VmCaps caps{};
             if (elf_arch == LinuxArch::kX86_64 && jit && Vm::query(caps) && (caps.caps & abi::kVmCapLong64)) {
@@ -152,12 +193,27 @@ extern "C" int main(int argc, char** argv) {
         Dos dos(vm, console);
         for (const char* disk : spec.disks)
             if (!dos.add_disk(disk)) return 1;
+        for (const char* flp : floppies)
+            if (!dos.add_floppy(flp)) return 1;
         const bool auto_mode = window && !window_text && !term;
         const bool auto_gpu = auto_mode && Window::possible(vm.ring());
-        VgaScreen graphics(vm.ring(), argv[optind], window_text, auto_gpu);
+        const char* title = boot_mbr ? "vrtl PC" : argv[optind];
+        VgaScreen graphics(vm.ring(), title, window_text, auto_gpu);
         TermScreen text(console, auto_mode && !auto_gpu);
         Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
+        for (size_t i = 0; i < dos.disk_count() && i < 2; ++i) {
+            uint64_t bytes = 0;
+            bool ro = false;
+            const int fd = dos.disk_fd(i, bytes, ro);
+            if (fd >= 0) machine.ide().attach_disk(static_cast<int>(i), fd, bytes, false, ro);
+        }
+        for (size_t i = 0; i < dos.floppy_count() && i < 2; ++i) {
+            uint64_t bytes = 0;
+            bool ro = false;
+            const int fd = dos.floppy_fd(i, bytes, ro);
+            if (fd >= 0) machine.fdc().attach_floppy(static_cast<int>(i), fd, bytes, ro);
+        }
         machine.translate(jit);
         if (cycles || mhz) machine.set_cycles(static_cast<uint32_t>(cycles ? cycles : mhz * 400ul));
         if (spec.sound && Sb16::available()) machine.add_sound();
@@ -173,8 +229,14 @@ extern "C" int main(int argc, char** argv) {
         for (const char* cd : cdroms)
             if (!dos.add_cdrom(cd)) return 1;
         console.open();
-        if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
+        if (boot_mbr) {
+            if (!dos.boot_disk(machine, dos.floppy_count() ? 0x00 : 0x80)) return 1;
+        } else {
+            if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
+        }
+        if (load_state && !load_snapshot(machine, load_state)) return 1;
         const Machine::Stop stop = machine.run();
+        if (save_state) (void)save_snapshot(machine, save_state);
         if (stop == Machine::Stop::kPowerOff) return dos.exit_code();
         console.flush();
         fprintf(stderr, "\r\nvrtl: program %s\r\n", Machine::stop_name(stop));
@@ -186,6 +248,7 @@ extern "C" int main(int argc, char** argv) {
     Devices devices;
     VirtioInput* input = nullptr;
     if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
+    if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
     VirtioGpu* gpu = nullptr;
     if (window && VirtioGpu::possible(vm)) {
         gpu = new VirtioGpu(vm, kernel), input = new VirtioInput(vm);

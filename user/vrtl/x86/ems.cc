@@ -1,4 +1,4 @@
-// vrtl: expanded memory for DOS programs by the Lotus/Intel/Microsoft specification 4.0
+// vrtl: expanded memory for DOS programs by the Lotus/Intel/Microsoft specification 4.0 + VCPI 1.0
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,13 +6,21 @@
 
 #include "bios_data.h"
 #include "dos.h"
+#include "hw/x86_regs.h"
 
 #include "libc/string.h"
 
 namespace vrtl {
 
+using namespace hw;
+
 static void set16(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); }
 static uint32_t low16(uint64_t r) { return static_cast<uint16_t>(r); }
+
+static uint64_t make_gdt_desc(uint32_t base, uint32_t limit, uint16_t attr) {
+    return (limit & 0xFFFFu) | (static_cast<uint64_t>(base & 0xFFFFFFu) << 16) | (static_cast<uint64_t>(attr & 0xFFu) << 40) |
+           (static_cast<uint64_t>((limit >> 16) & 0x0Fu) << 48) | (static_cast<uint64_t>((attr >> 8) & 0x0Fu) << 52) | (static_cast<uint64_t>(base >> 24) << 56);
+}
 
 void Ems::install(uint32_t mib) {
     _total = mib * (1024u * 1024u / kPage);
@@ -28,6 +36,9 @@ void Ems::install(uint32_t mib) {
     _vm.put(linear(kHeader, kEntry), jump);
     const uint16_t vector[2] = {kEntry, kHeader};
     _vm.put(kVector * 4u, vector);
+    // VCPI protected-mode entry stub: OUT kFirmwarePort, AL; RETF; NOP
+    const uint8_t vcpi_stub[kVcpiEntryBytes] = {0xE6, kFirmwarePort, 0xCB, 0x90};
+    _vm.put(linear(kRom, kVcpiEntry), vcpi_stub);
 }
 
 void Ems::call(abi::x86::VmRegs& regs) {
@@ -37,6 +48,7 @@ void Ems::call(abi::x86::VmRegs& regs) {
 
 uint8_t Ems::carry_out(abi::x86::VmRegs& g) {
     const uint8_t function = static_cast<uint8_t>(g.rax >> 8), sub = static_cast<uint8_t>(g.rax);
+    if (function == 0xDE) return vcpi(g);
     Handle* const h = handle(g.rdx);
     switch (function) {
     case 0x40: return kOk;
@@ -99,6 +111,180 @@ uint8_t Ems::carry_out(abi::x86::VmRegs& g) {
         return kBadSubfunction;
     case 0x5A: return sub < 2 ? allocate(g, true) : kBadSubfunction;
     default: return kBadFunction;
+    }
+}
+
+// --- VCPI 1.0 (INT 67h AH=DEh) ---
+
+uint32_t Ems::vcpi_free_pages() const {
+    if (_high) return static_cast<uint32_t>(_high->free_bytes() / kVcpiPage);
+    const uint64_t end = _vm.ram_size() > 0xFFFFF000ull ? 0xFFFFF000ull : _vm.ram_size();
+    const uint64_t avail = end > _vcpi_bump ? (end - _vcpi_bump) / kVcpiPage : 0;
+    return static_cast<uint32_t>(avail + _vcpi_free_pool.size());
+}
+
+bool Ems::vcpi_alloc_page(uint32_t& addr) {
+    if (_high) {
+        addr = _high->allocate(kVcpiPage, HighMemory::kXms);
+        if (!addr) return false;
+        _vcpi_pages.push_back(addr);
+        return true;
+    }
+    if (!_vcpi_free_pool.empty()) {
+        addr = _vcpi_free_pool.back();
+        _vcpi_free_pool.pop_back();
+        _vcpi_pages.push_back(addr);
+        return true;
+    }
+    const uint64_t end = _vm.ram_size() > 0xFFFFF000ull ? 0xFFFFF000ull : _vm.ram_size();
+    if (_vcpi_bump + kVcpiPage > end) return false;
+    addr = _vcpi_bump;
+    _vcpi_bump += kVcpiPage;
+    _vcpi_pages.push_back(addr);
+    return true;
+}
+
+bool Ems::vcpi_free_page(uint32_t addr) {
+    for (size_t i = 0; i < _vcpi_pages.size(); ++i) {
+        if (_vcpi_pages[i] != addr) continue;
+        _vcpi_pages[i] = _vcpi_pages.back();
+        _vcpi_pages.pop_back();
+        if (_high) return _high->free(addr);
+        _vcpi_free_pool.push_back(addr);
+        return true;
+    }
+    return false;
+}
+
+abi::x86::VmSeg Ems::decode_descriptor(uint64_t table_base, uint32_t table_limit, uint16_t sel) const {
+    abi::x86::VmSeg seg{};
+    seg.selector = sel;
+    const uint32_t off = sel & ~7u;
+    if (!off || off + 7u > table_limit) return seg;
+    const uint64_t d = _vm.get<uint64_t>(table_base + off);
+    const uint32_t base = static_cast<uint32_t>(((d >> 16) & 0xFFFFFFu) | ((d >> 32) & 0xFF000000u));
+    uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
+    const uint16_t attrib = static_cast<uint16_t>(((d >> 40) & 0xFFu) | ((d >> 44) & 0xF00u));
+    if (attrib & 0x800u) limit = (limit << 12) | 0xFFFu; // G=1 (4K granularity)
+    seg.attrib = attrib;
+    seg.limit = limit;
+    seg.base = base;
+    return seg;
+}
+
+uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
+    const uint8_t sub = static_cast<uint8_t>(g.rax);
+    switch (sub) {
+    case 0x00: // Presence Detection: AH=0, BH=1, BL=0
+        set16(g.rbx, 0x0100u);
+        return kOk;
+    case 0x01: { // Get Protected Mode Interface
+        const uint8_t vcpi_stub[kVcpiEntryBytes] = {0xE6, kFirmwarePort, 0xCB, 0x90};
+        _vm.put(linear(kRom, kVcpiEntry), vcpi_stub);
+        // Fill 256 identity-mapped 4K PTEs (1 MiB) at ES:DI
+        const uint32_t pt = linear(g.es.selector, g.rdi);
+        for (uint32_t i = 0; i < 256u; ++i) _vm.put(pt + i * 4u, (i << 12) | 0x007u);
+        set16(g.rdi, low16(g.rdi) + 256u * 4u);
+        // Fill 3 GDT descriptors at DS:SI (server 32-bit ROM code + 2 flat 32-bit data)
+        const uint64_t gdt[3] = {
+            make_gdt_desc(static_cast<uint32_t>(kRom) << 4, 0xFFFFu, 0x049Au),
+            make_gdt_desc(0, 0xFFFFFu, 0x0C92u),
+            make_gdt_desc(0, 0xFFFFFu, 0x0C92u),
+        };
+        _vm.put(linear(g.ds.selector, g.rsi), gdt);
+        g.rbx = kVcpiEntry;
+        return kOk;
+    }
+    case 0x02: { // Get Maximum Physical Memory Address
+        const uint64_t ram = _vm.ram_size();
+        const uint64_t top = ram >= kVcpiPage ? ((ram - kVcpiPage) & ~uint64_t{kVcpiPage - 1u}) : 0u;
+        g.rdx = top > 0xFFFFF000ull ? 0xFFFFF000u : static_cast<uint32_t>(top);
+        return kOk;
+    }
+    case 0x03: // Get Number of Free 4K Pages
+        g.rdx = vcpi_free_pages();
+        return kOk;
+    case 0x04: { // Allocate 4K Page
+        uint32_t addr = 0;
+        if (!vcpi_alloc_page(addr)) return kNotFree;
+        g.rdx = addr;
+        return kOk;
+    }
+    case 0x05: // Free 4K Page
+        return vcpi_free_page(static_cast<uint32_t>(g.rdx)) ? kOk : kBadPage;
+    case 0x06: { // Get Physical Address of Page in First Megabyte
+        const uint32_t page = low16(g.rcx);
+        if (page >= 256u) return kBadWindow;
+        g.rdx = page << 12;
+        return kOk;
+    }
+    case 0x07: // Read CR0
+        g.rbx = static_cast<uint32_t>(g.cr0);
+        return kOk;
+    case 0x08: // Read DR0..DR7
+        return _vm.copy_to(linear(g.es.selector, g.rdi), _vcpi_dr, sizeof(_vcpi_dr)) ? kOk : kTooFar;
+    case 0x09: // Write DR0..DR7
+        return _vm.copy_from(_vcpi_dr, linear(g.es.selector, g.rdi), sizeof(_vcpi_dr)) ? kOk : kTooFar;
+    case 0x0A: // Get 8259A Interrupt Vector Mappings
+        set16(g.rbx, _pic_master);
+        set16(g.rcx, _pic_slave);
+        return kOk;
+    case 0x0B: // Set 8259A Interrupt Vector Mappings
+        _pic_master = static_cast<uint16_t>(low16(g.rbx));
+        _pic_slave = static_cast<uint16_t>(low16(g.rcx));
+        return kOk;
+    case 0x0C: { // Switch V86 <-> Protected Mode
+        if (g.cr0 & kCr0Pe) {
+            // PM -> V86/Real Mode switch using stack frame (EIP, CS, EFLAGS, ESP, SS, ES, DS, FS, GS)
+            const uint64_t sp = g.ss.base + static_cast<uint32_t>(g.rsp);
+            uint32_t frame[9]{};
+            if (!_vm.copy_from(frame, sp, sizeof(frame))) return kTooFar;
+            g.cr0 &= ~(kCr0Pe | kCr0Pg);
+            auto real_seg = [](uint16_t sel, uint16_t attr) -> abi::x86::VmSeg {
+                return {sel, attr, 0xFFFFu, static_cast<uint64_t>(sel) << 4};
+            };
+            g.rip = frame[0] & 0xFFFFu;
+            g.cs = real_seg(static_cast<uint16_t>(frame[1]), kSegCode16);
+            g.rflags = (frame[2] & ~kEflagsVm) | kEflagsFixed;
+            g.rsp = frame[3] & 0xFFFFu;
+            g.ss = real_seg(static_cast<uint16_t>(frame[4]), kSegData16);
+            g.es = real_seg(static_cast<uint16_t>(frame[5]), kSegData16);
+            g.ds = real_seg(static_cast<uint16_t>(frame[6]), kSegData16);
+            g.fs = real_seg(static_cast<uint16_t>(frame[7]), kSegData16);
+            g.gs = real_seg(static_cast<uint16_t>(frame[8]), kSegData16);
+            return kOk;
+        }
+        // V86/Real -> Protected Mode switch using linear struct at ESI
+        struct [[gnu::packed]] VcpiSwitch {
+            uint32_t cr3;
+            uint32_t gdtr_ptr;
+            uint32_t idtr_ptr;
+            uint16_t ldtr;
+            uint16_t tr;
+            uint32_t eip;
+            uint16_t cs;
+        };
+        struct [[gnu::packed]] DescTable {
+            uint16_t limit;
+            uint32_t base;
+        };
+        const VcpiSwitch sw = _vm.get<VcpiSwitch>(static_cast<uint32_t>(g.rsi));
+        const DescTable gdtr = _vm.get<DescTable>(sw.gdtr_ptr);
+        const DescTable idtr = _vm.get<DescTable>(sw.idtr_ptr);
+        g.cr3 = sw.cr3;
+        g.cr0 |= kCr0Pe | kCr0Pg;
+        g.gdtr = {0, 0, gdtr.limit, gdtr.base};
+        g.idtr = {0, 0, idtr.limit, idtr.base};
+        g.ldtr = decode_descriptor(gdtr.base, gdtr.limit, sw.ldtr);
+        g.tr = decode_descriptor(gdtr.base, gdtr.limit, sw.tr);
+        if ((g.tr.attrib & 0x0Fu) == 0x09u) g.tr.attrib = static_cast<uint16_t>((g.tr.attrib & ~0x0Fu) | 0x0Bu); // mark 32-bit TSS busy
+        if (sw.cs & 4u) g.cs = decode_descriptor(g.ldtr.base, g.ldtr.limit, sw.cs);
+        else g.cs = decode_descriptor(gdtr.base, gdtr.limit, sw.cs);
+        g.rip = sw.eip;
+        g.rflags &= ~(kEflagsVm | kEflagsIf);
+        return kOk;
+    }
+    default: return kBadSubfunction;
     }
 }
 

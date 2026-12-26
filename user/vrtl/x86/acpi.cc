@@ -160,6 +160,17 @@ Bytes madt(uint32_t cpus, uint16_t level_irqs) {
     return b;
 }
 
+Bytes mcfg() {
+    Bytes b;
+    b.qword(0);          // reserved
+    b.qword(0xB0000000); // PCIe ECAM base (16 MiB window for buses 0..15)
+    b.word(0);           // PCI segment group 0
+    b.byte(0);           // start bus
+    b.byte(15);          // end bus
+    b.dword(0);          // reserved
+    return b;
+}
+
 } // namespace
 
 void write_acpi(Vm& vm, uint32_t cpus, uint16_t level_irqs) {
@@ -186,7 +197,8 @@ void write_acpi(Vm& vm, uint32_t cpus, uint16_t level_irqs) {
     Bytes fadt, rsdt, xsdt;
     fadt.add(body);
 
-    for (const uint32_t at : {w.table("FACP", 3, fadt), w.table("APIC", 3, madt(cpus, level_irqs))}) rsdt.dword(at), xsdt.dword(at), xsdt.dword(0);
+    for (const uint32_t at : {w.table("FACP", 3, fadt), w.table("APIC", 3, madt(cpus, level_irqs)), w.table("MCFG", 1, mcfg())})
+        rsdt.dword(at), xsdt.dword(at), xsdt.dword(0);
     AcpiRsdp r{.signature = {'R', 'S', 'D', ' ', 'P', 'T', 'R', ' '}, .checksum = 0, .oem = {'k', 'r', 'n', 'l', ' ', ' '}, .revision = 2, .rsdt = w.table("RSDT", 1, rsdt),
                .length = sizeof(r), .xsdt = w.table("XSDT", 1, xsdt), .checksum_all = 0, .reserved = {}};
     r.checksum = checksum(reinterpret_cast<const uint8_t*>(&r), offsetof(AcpiRsdp, length));

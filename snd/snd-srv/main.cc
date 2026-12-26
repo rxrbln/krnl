@@ -7,6 +7,7 @@
 #include "snd-srv/card.h"
 #include "snd-srv/fm.h"
 #include "snd-srv/midi.h"
+#include "snd-srv/sf2_synth.h"
 
 KRNL_MOD_NAME("snd-srv");
 KRNL_MOD_ROLE("snd");
@@ -78,6 +79,8 @@ bool Server::init() {
     const size_t found = snd::probe_all_snd(_ring, probed, snd::kMaxSndCards);
     for (size_t i = 0; i < found; ++i)
         if (_cards[_card_count].init(probed[i], static_cast<uint32_t>(_card_count))) ++_card_count;
+    usr::init_heap(&_ring);
+    (void)snd::Sf2Bank::probe_shared(_ring);
     _fm.init(snd::probe_opl3_isa(_ring), _card_count ? &_cards[0] : nullptr);
     _midi.init(snd::probe_mpu401_isa(_ring), _card_count ? &_cards[0] : nullptr);
     for (uint32_t i = 0; i < _card_count; ++i) {
@@ -161,7 +164,10 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     if (e.node == Node::kCapture) return card.capture(_ring, msg, buf);
     if (e.node == Node::kOpl3 && op == abi::OpCode::kOpen) return _fm.open();
     if (e.node == Node::kOpl3 && op == abi::OpCode::kClose) return _fm.close(_ring, msg.fid), 0;
-    if (e.node == Node::kMidi && op == abi::OpCode::kOpen) return _midi.open();
+    if (e.node == Node::kMidi && op == abi::OpCode::kOpen) {
+        if (!snd::Sf2Bank::shared()) (void)snd::Sf2Bank::probe_shared(_ring);
+        return _midi.open();
+    }
     if (e.node == Node::kMidi && op == abi::OpCode::kClose) return _midi.close(msg.fid), 0;
     if (!buf || !msg.len) return abi::kErrInval;
     if (op == abi::OpCode::kRead) {

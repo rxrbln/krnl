@@ -23,7 +23,13 @@ class Bios : public Firmware {
 public:
     Bios(Vm& vm, Console& console) : _vm(vm), _console(console) {}
     ~Bios();
-    bool add_disk(const char* spec); // FILE or FILE,ro, before install(): the next hard disk of INT 13h; prints why not
+    bool add_disk(const char* spec);   // FILE or FILE,ro, before install(): the next hard disk of INT 13h; prints why not
+    bool add_floppy(const char* spec); // FILE or FILE,ro: floppy drive A: (0x00) / B: (0x01)
+    bool boot_disk(Machine& machine, uint8_t drive = 0x80); // boots MBR/floppy/El Torito sector 0 to 0000:7C00
+    size_t disk_count() const { return _disks.size(); }
+    size_t floppy_count() const { return _floppies.size(); }
+    int disk_fd(size_t i, uint64_t& bytes, bool& read_only) const;
+    int floppy_fd(size_t i, uint64_t& bytes, bool& read_only) const;
 
     // Puts the ROM, the vectors and the data area into the memory.
     void install(Machine& machine);
@@ -105,6 +111,7 @@ private:
         int fd;
         uint64_t sectors;
         uint32_t heads;
+        uint32_t spt;
         bool read_only;
     };
     void disk();
@@ -119,6 +126,7 @@ private:
     uint16_t _ansi_params[8]{}, _ansi_saved = 0;
     bool _ansi_used = false;
     std::vector<Disk> _disks;
+    std::vector<Disk> _floppies;
     Mouse _mouse{_vm};
     uint8_t _disk_status = 0;
 };
@@ -135,6 +143,10 @@ public:
     void set_dpmi(int mode) { _dpmi_mode = mode; } // -1=off, 0=auto, 1=on
     bool add_drive(char letter, const char* path, bool read_only = false, bool is_cd = false);
     bool add_cdrom(const char* path);
+    bool cdda_playing() const { return _cdda_playing && !_cdda_paused; }
+    void mix_cdda(int32_t* stereo_accum, size_t frames, uint32_t rate);
+    bool audio_active() const override { return cdda_playing(); }
+    void mix_audio(int32_t* stereo_accum, size_t frames, uint32_t rate) override { mix_cdda(stereo_accum, frames, rate); }
 
     bool protected_mode() const override { return _dpmi.protected_mode(); }
     bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
@@ -160,12 +172,24 @@ private:
         uint8_t iso_drive = 0;
         uint32_t iso_offset = 0, iso_size = 0, iso_pos = 0;
     };
+    struct CueTrack {
+        uint8_t number = 1;
+        bool audio = false;
+        uint32_t start_lba = 0, length_lba = 0;
+        uint64_t byte_offset = 0;
+        int fd = -1;
+        uint32_t sector_size = 2048; // 2048 (ISO) or 2352 (raw BIN/CD-DA)
+        uint32_t data_offset = 0;    // 0 (ISO) or 16 (MODE1/2352)
+    };
     struct Drive {
         std::string root;
         std::string cwd = "\\";
         int dir_fd = -1;
         int iso_fd = -1;
         uint32_t iso_root_lba = 0, iso_root_size = 0;
+        uint32_t iso_sector_size = 2048, iso_data_offset = 0;
+        std::vector<CueTrack> tracks;
+        std::vector<int> extra_fds;
         bool mounted = false, read_only = false, is_cd = false;
     };
     struct Frame { // of a process: its last call of DOS
@@ -218,6 +242,8 @@ private:
     bool canonical(const std::string& name, std::string& out, uint8_t* drive_out = nullptr) const; // \DIR\FILE.EXT
     uint16_t host_path(const std::string& name, std::string& out, bool create = false, uint8_t* drive_out = nullptr) const;
     int open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive = 2) const;
+    bool iso_read_sector(const Drive& d, uint32_t lba, uint8_t* out2048) const;
+    bool parse_cue(const char* cue_path, Drive& d);
     bool iso_lookup(uint8_t drive, const std::string& canon, uint32_t& lba, uint32_t& size, bool& is_dir) const;
     bool iso_list(uint8_t drive, const std::string& canon);
     bool mscdex();
@@ -248,7 +274,7 @@ private:
     HighMemory _high{_vm};
     Dpmi _dpmi{_vm, *this, _high};
     Xms _xms{_vm, _high};
-    Ems _ems{_vm};
+    Ems _ems{_vm, &_high};
     uint32_t _ems_mib = 0;
     int _dpmi_mode = 0;
     Drive _drives[26]{};
@@ -265,6 +291,11 @@ private:
     size_t _input_at = 0;
     uint16_t _psp = 0, _dta[2] = {}, _last_error = 0, _child_code = 0, _strategy = 0;
     int _exit_code = -1;
+    // CD-DA Redbook audio playback state (44.1 kHz stereo 16-bit PCM)
+    uint8_t _cdda_drive = 0;
+    bool _cdda_playing = false, _cdda_paused = false;
+    uint32_t _cdda_start_lba = 0, _cdda_end_lba = 0, _cdda_cur_lba = 0;
+    uint64_t _cdda_sample_pos = 0, _cdda_sample_end = 0, _cdda_frac = 0;
 };
 
 } // namespace vrtl

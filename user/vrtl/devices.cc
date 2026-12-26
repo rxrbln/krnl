@@ -8,6 +8,7 @@
 #include "virtio_9p.h"
 #include "virtio_balloon.h"
 #include "virtio_blk.h"
+#include "virtio_console.h"
 #include "virtio_net.h"
 #include "virtio_fs.h"
 #include "virtio_rng.h"
@@ -47,6 +48,8 @@ bool Devices::add(PciDevice* d) {
 }
 
 bool Devices::add_common(Vm& vm) { return add(VirtioRng::open(vm)) && add(VirtioBalloon::open(vm)); }
+
+bool Devices::add_console(Vm& vm, Console& console) { return add(new VirtioConsole(vm, console)); }
 
 bool Devices::add_disk(Vm& vm, const char* spec, uint32_t cpus) {
     constexpr std::string_view kReadOnly = ",ro";
@@ -100,6 +103,7 @@ bool GuestSpec::parse(const char* option, const char* value) {
         if (!strcmp(value, "on")) vsock_connect = true;
         else if (p.guest) vsock_ports.push_back(p);
     } else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
+    else if (is("console") && (!strcmp(value, "virtio") || !strcmp(value, "serial"))) virtio_console = !strcmp(value, "virtio");
     else return net.parse(option, value);
     return true;
 }

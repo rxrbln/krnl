@@ -1,4 +1,4 @@
-// vrtl: a DPMI 0.9 host: DOS programs in protected mode, where the VM has that only in ring 3
+// vrtl: a DPMI 1.0 host: DOS programs in protected mode, where the VM has that only in ring 3
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -15,7 +15,7 @@ namespace vrtl {
 
 class Dos;
 
-constexpr uint16_t kDpmiVersion = 0x005A; // 0.90
+constexpr uint16_t kDpmiVersion = 0x0100; // 1.00
 
 // Code of the host in the ROM: an OUT and a far return for real mode, and HLTs, which fault in ring 3.
 constexpr uint16_t kDpmiStubs = 0xE00, kDpmiHalts = 0x1000;
@@ -64,6 +64,13 @@ private:
         Address code, block;
         uint16_t stack = 0; // selector of the real mode stack
     };
+    struct LinearBlock {
+        uint32_t base = 0, size = 0;
+        std::vector<uint16_t> attrs;
+    };
+    struct PhysMap {
+        uint32_t base = 0, size = 0;
+    };
 
     // Descriptors
     uint64_t* descriptor(uint32_t selector);
@@ -81,6 +88,8 @@ private:
     uint32_t reach(uint64_t r) const { return static_cast<uint32_t>(_wide ? r : r & 0xFFFFu); }
 
     // Memory above the first megabyte
+    void sync_dpmi1_state();
+    LinearBlock* find_linear(uint32_t handle);
 
     // INT 31h
     void int31(abi::x86::VmRegs& g);
@@ -122,7 +131,11 @@ private:
     HighMemory& _memory;
     std::vector<Saved> _saved;
     Address _vectors[256], _exceptions[32], _mouse_handler{};
+    Address _pm_ext_exceptions[32]{}, _rm_ext_exceptions[32]{};
     Callback _callbacks[kDpmiCallbacks];
+    std::vector<LinearBlock> _linear_blocks;
+    std::vector<PhysMap> _phys_maps;
+    uint32_t _dpmi1_owner = 0;
     uint16_t _real_stack = 0, _locked = 0, _mouse_mask = 0; // segment, selector, mouse event mask
     uint32_t _locked_base = 0;
     uint16_t _environment = 0, _psp = 0;

@@ -8,9 +8,15 @@
 #include "hw/x86_regs.h"
 #include "vrtl/linux_abi.h"
 #include "vrtl/x86/dos.h"
+#include "vrtl/x86/fw_cfg.h"
+#include "vrtl/x86/gus.h"
+#include "vrtl/x86/ide.h"
+#include "vrtl/x86/midi.h"
 #include "vrtl/x86/mouse.h"
+#include "vrtl/x86/pflash.h"
 #include "vrtl/x86/pit.h"
 #include "vrtl/x86/rtc.h"
+#include "vrtl/x86/snapshot.h"
 #include "vrtl/x86/xms.h"
 
 #include <arpa/inet.h>
@@ -1965,6 +1971,241 @@ bool test_pci_bar64_and_linux_abi_io() {
     return true;
 }
 
+// x86-64-v2 regression: POPCNT, MOVBE, CRC32, CMPXCHG16B, LAHF/SAHF64, SSSE3 (PSHUFB/PALIGNR/PABSD), SSE4.1 (PMULLD/PTEST/ROUNDPS), SSE4.2 (PCMPGTQ).
+bool test_x86_64_v2() {
+    auto run_v2 = [](bool jit_on, uint32_t& out_pop, uint32_t& out_movbe, uint32_t& out_crc, uint32_t& out_pmul, uint32_t& out_ptest, uint32_t& out_cmpgtq, Jit::Counts& counts) -> bool {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(jit_on);
+        uint8_t* const ram = vm.ram_at(0, 2u << 20);
+        const uint32_t be_src = 0x12345678u;
+        const int32_t va[4] = {-3, 5, -7, 11};
+        const int32_t vb[4] = {4, 6, 8, 2};
+        const int64_t qa[2] = {100, -50};
+        const int64_t qb[2] = {50, 20};
+        memcpy(ram + 0x2000, &be_src, 4);
+        memcpy(ram + 0x2010, va, 16);
+        memcpy(ram + 0x2020, vb, 16);
+        memcpy(ram + 0x2030, qa, 16);
+        memcpy(ram + 0x2040, qb, 16);
+        // 32-bit flat loop (400 iters):
+        //   mov ecx, 400
+        // loop:
+        //   mov eax, 0xA55A0F0F; popcnt ebx, eax                -> ebx = 16
+        //   movbe edx, [0x2000]                                 -> edx = 0x78563412
+        //   xor esi, esi; crc32 esi, edx                        -> Castagnoli CRC32
+        //   movdqu xmm0, [0x2010]; pabsd xmm0, xmm0             -> {3,5,7,11}
+        //   pmulld xmm0, [0x2020]; movdqu [0x2050], xmm0        -> {12,30,56,22}
+        //   ptest xmm0, xmm0; setnz al; movzx edi, al           -> edi = 1 (ZF=0)
+        //   movdqu xmm1, [0x2030]; pcmpgtq xmm1, [0x2040]; movdqu [0x2060], xmm1 -> {-1, 0}
+        //   dec ecx; jnz loop; hlt
+        static constexpr uint8_t kCodeV2[] = {
+            0xB9, 0x90, 0x01, 0x00, 0x00,                         // mov ecx, 400
+            // loop (offset 5):
+            0xB8, 0x0F, 0x0F, 0x5A, 0xA5,                         // mov eax, 0xA55A0F0F
+            0xF3, 0x0F, 0xB8, 0xD8,                               // popcnt ebx, eax
+            0x0F, 0x38, 0xF0, 0x15, 0x00, 0x20, 0x00, 0x00,       // movbe edx, [0x2000]
+            0x31, 0xF6,                                           // xor esi, esi
+            0xF2, 0x0F, 0x38, 0xF1, 0xF2,                         // crc32 esi, edx
+            0xF3, 0x0F, 0x6F, 0x05, 0x10, 0x20, 0x00, 0x00,       // movdqu xmm0, [0x2010]
+            0x66, 0x0F, 0x38, 0x1E, 0xC0,                         // pabsd xmm0, xmm0
+            0x66, 0x0F, 0x38, 0x40, 0x05, 0x20, 0x20, 0x00, 0x00, // pmulld xmm0, [0x2020]
+            0xF3, 0x0F, 0x7F, 0x05, 0x50, 0x20, 0x00, 0x00,       // movdqu [0x2050], xmm0
+            0x66, 0x0F, 0x38, 0x17, 0xC0,                         // ptest xmm0, xmm0
+            0x0F, 0x95, 0xC0,                                     // setnz al
+            0x0F, 0xB6, 0xF8,                                     // movzx edi, al
+            0xF3, 0x0F, 0x6F, 0x0D, 0x30, 0x20, 0x00, 0x00,       // movdqu xmm1, [0x2030]
+            0x66, 0x0F, 0x38, 0x37, 0x0D, 0x40, 0x20, 0x00, 0x00, // pcmpgtq xmm1, [0x2040]
+            0xF3, 0x0F, 0x7F, 0x0D, 0x60, 0x20, 0x00, 0x00,       // movdqu [0x2060], xmm1
+            0x49,                                                 // dec ecx
+            0x75, 0xA3,                                           // jnz -93 -> offset 5
+            0xF4                                                  // hlt
+        };
+        memcpy(ram + kCode, kCodeV2, sizeof(kCodeV2));
+        abi::x86::VmRegs g{};
+        g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+        g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+        g.cr4 = hw::kCr4Osfxsr;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = hw::kEflagsFixed;
+        vm.set_regs(g);
+        const Machine::Stop stop = machine.run();
+        vm.get_regs(g);
+        counts = machine.cpu(0).interpreter().jit().counts();
+        out_pop = static_cast<uint32_t>(g.rbx);
+        out_movbe = static_cast<uint32_t>(g.rdx);
+        out_crc = static_cast<uint32_t>(g.rsi);
+        out_ptest = static_cast<uint32_t>(g.rdi);
+        uint32_t pm[4]{};
+        uint64_t cg[2]{};
+        memcpy(pm, ram + 0x2050, 16);
+        memcpy(cg, ram + 0x2060, 16);
+        out_pmul = pm[0] + pm[1] + pm[2] + pm[3];
+        out_cmpgtq = (cg[0] == ~0ull && cg[1] == 0ull) ? 1u : 0u;
+        return stop == Machine::Stop::kHalted;
+    };
+    uint32_t ip = 0, im = 0, icrc = 0, ipm = 0, ipt = 0, icg = 0;
+    uint32_t jp = 0, jm = 0, jcrc = 0, jpm = 0, jpt = 0, jcg = 0;
+    Jit::Counts c0{}, c1{};
+    if (!run_v2(false, ip, im, icrc, ipm, ipt, icg, c0) || !run_v2(true, jp, jm, jcrc, jpm, jpt, jcg, c1)) return false;
+    if (ip != 16u || im != 0x78563412u || ipm != 120u || ipt != 1u || icg != 1u || icrc == 0) return false;
+    return ip == jp && im == jm && icrc == jcrc && ipm == jpm && ipt == jpt && icg == jcg && c1.translated && c1.entered;
+}
+
+// Retro + Boot regression: MPU-401 intelligent mode, GUS GF1 wavetable mix, IDE/FDC, Pflash CFI, FwCfg DMA, Snapshot roundtrip.
+bool test_retro_new_hw_and_boot() {
+    // 1) MPU-401 Intelligent Mode (reset -> ACK, version 0xAC -> 0xFE 0x15, rev 0xAD -> 0xFE 0x01)
+    {
+        MidiPort port;
+        Mpu401 mpu(port);
+        uint8_t v = 0xFF;
+        mpu.io(0x331, false, v, 1000); // reset -> intelligent mode
+        if (!mpu.intelligent()) return false;
+        mpu.io(0x330, true, v, 1000);
+        if (v != 0xFE) return false;
+        v = 0xAC;
+        mpu.io(0x331, false, v, 1000); // version
+        uint8_t a1 = 0, a2 = 0;
+        mpu.io(0x330, true, a1, 1000);
+        mpu.io(0x330, true, a2, 1000);
+        if (a1 != 0xFE || a2 != 0x15) return false;
+    }
+    // 2) Gravis UltraSound (GUS): DRAM poke/peek + 1 active voice mixing non-zero PCM
+    {
+        Vm vm;
+        if (!vm.create_software(1u << 20, true)) return false;
+        Dma dma(vm);
+        Gus gus;
+        auto wr = [&](uint16_t p, uint8_t val) { gus.io(p, false, val, dma, 1000); };
+        auto rd = [&](uint16_t p) { uint8_t val = 0; gus.io(p, true, val, dma, 1000); return val; };
+        wr(0x343, 0x4C); wr(0x345, 0x03); // GF1 reset + DAC enable
+        // Write 64-byte ramp into GUS DRAM at address 0 via 0x43/0x44/0x347
+        for (uint32_t i = 0; i < 64; ++i) {
+            wr(0x343, 0x43); wr(0x344, static_cast<uint8_t>(i)); wr(0x345, 0);
+            wr(0x343, 0x44); wr(0x345, 0);
+            wr(0x347, static_cast<uint8_t>(60)); // constant positive 8-bit signed PCM
+        }
+        wr(0x343, 0x43); wr(0x344, 5); wr(0x345, 0);
+        wr(0x343, 0x44); wr(0x345, 0);
+        if (rd(0x347) != 60) return false;
+        // Start voice 0 looping 0..63 with max volume
+        wr(0x342, 0);
+        wr(0x343, 0x0E); wr(0x345, 0xCD); // 14 active voices
+        wr(0x343, 0x01); wr(0x344, 0x00); wr(0x345, 0x04); // freq = 1.0x (0x0400)
+        wr(0x343, 0x02); wr(0x344, 0x00); wr(0x345, 0x00); // start hi=0
+        wr(0x343, 0x03); wr(0x344, 0x00); wr(0x345, 0x00); // start lo=0
+        wr(0x343, 0x04); wr(0x344, 0x00); wr(0x345, 0x00); // end hi=0
+        wr(0x343, 0x05); wr(0x344, 0x00); wr(0x345, 0x80); // end lo -> ~64
+        wr(0x343, 0x09); wr(0x344, 0x00); wr(0x345, 0xF0); // high volume
+        wr(0x343, 0x0C); wr(0x345, 7);                     // center pan
+        wr(0x343, 0x00); wr(0x345, 0x08);                  // 8-bit, forward loop, running
+        if (!gus.active()) return false;
+        int32_t accum[32 * 2]{};
+        gus.mix(accum, 32, 44100);
+        int64_t energy = 0;
+        for (int32_t s : accum) energy += s < 0 ? -s : s;
+        if (energy == 0) return false;
+    }
+    // 3) IDE IDENTIFY + FDC VERSION + Pflash CFI + FwCfg + Snapshot roundtrip
+    {
+        char tmp_tpl[] = "/tmp/vrtl_hw_XXXXXX";
+        char* const dir = mkdtemp(tmp_tpl);
+        if (!dir) return false;
+        const std::string disk_p = std::string(dir) + "/hd.img";
+        const std::string rom_p = std::string(dir) + "/ovmf.bin";
+        const std::string snap_p = std::string(dir) + "/vm.snap";
+        bool ok = false;
+        const int dfd = open(disk_p.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        const int rfd = open(rom_p.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (dfd >= 0 && rfd >= 0) {
+            std::vector<uint8_t> sec(4096, 0x5A);
+            sec[510] = 0x55, sec[511] = 0xAA;
+            const bool wrote = write(dfd, sec.data(), sec.size()) == 4096 && write(rfd, sec.data(), sec.size()) == 4096;
+            close(rfd);
+            if (wrote) {
+                // IDE IDENTIFY (0xEC) + READ SECTOR 0 (0x20)
+                Ide ide;
+                ide.attach_disk(0, dfd, 4096, false, false);
+                uint32_t v = 0xE0;
+                ide.io(0x1F6, false, 1, v);
+                v = 0xEC;
+                ide.io(0x1F7, false, 1, v);
+                uint32_t id0 = 0;
+                ide.io(0x1F0, true, 2, id0);
+                // Drain remaining 255 words of IDENTIFY
+                for (int i = 1; i < 256; ++i) ide.io(0x1F0, true, 2, v);
+                // Read LBA 0
+                v = 1; ide.io(0x1F2, false, 1, v);
+                v = 0; ide.io(0x1F3, false, 1, v); ide.io(0x1F4, false, 1, v); ide.io(0x1F5, false, 1, v);
+                v = 0x20; ide.io(0x1F7, false, 1, v);
+                uint16_t words[256]{};
+                for (int i = 0; i < 256; ++i) { ide.io(0x1F0, true, 2, v); words[i] = static_cast<uint16_t>(v); }
+                const bool ide_ok = (id0 == 0x0040u) && (words[255] == 0xAA55u);
+
+                // FDC VERSION (0x10 -> 0x90)
+                Fdc fdc;
+                Vm vm;
+                const bool vm_ok = vm.create_software(2u << 20, true);
+                Dma dma(vm);
+                uint8_t fv = 0x10;
+                fdc.io(0x3F5, false, fv, dma);
+                fdc.io(0x3F5, true, fv, dma);
+                const bool fdc_ok = (fv == 0x90u);
+
+                // Pflash CFI Query (0x98 -> 'Q','R','Y')
+                Pflash pf;
+                const bool pf_load = pf.load(rom_p.c_str(), true);
+                pf.write(pf.base(), 1, 0x98);
+                const bool pf_ok = pf_load && pf.read(pf.base() + 0x20, 1) == 'Q' && pf.read(pf.base() + 0x22, 1) == 'R' && pf.read(pf.base() + 0x24, 1) == 'Y';
+
+                // FwCfg signature ("QEMU")
+                FwCfg fw;
+                fw.init(vm, 2);
+                uint32_t sel = 0;
+                fw.io(FwCfg::kPortSel, false, 2, sel, vm);
+                char sig[4]{};
+                for (int i = 0; i < 4; ++i) { uint32_t ch = 0; fw.io(FwCfg::kPortData, true, 1, ch, vm); sig[i] = static_cast<char>(ch); }
+                const bool fw_ok = memcmp(sig, "QEMU", 4) == 0;
+
+                // Snapshot save + load roundtrip
+                Console console;
+                PciBus pci;
+                Machine machine(vm, console, pci);
+                abi::x86::VmRegs r0{}, r1{};
+                r0.rax = 0x1122334455667788ull, r0.rip = 0x1234;
+                vm.set_regs(r0);
+                vm.put(0x3000u, uint32_t{0xDEADBEEFu});
+                bool snap_ok = false;
+                if (save_snapshot(machine, snap_p.c_str())) {
+                    vm.put(0x3000u, uint32_t{0});
+                    r1.rax = 0;
+                    vm.set_regs(r1);
+                    if (load_snapshot(machine, snap_p.c_str())) {
+                        vm.get_regs(r1);
+                        snap_ok = (r1.rax == r0.rax && r1.rip == r0.rip && vm.get<uint32_t>(0x3000u) == 0xDEADBEEFu);
+                    }
+                }
+                ok = vm_ok && ide_ok && fdc_ok && pf_ok && fw_ok && snap_ok;
+            }
+            close(dfd);
+        } else {
+            if (dfd >= 0) close(dfd);
+            if (rfd >= 0) close(rfd);
+        }
+        (void)unlink(disk_p.c_str());
+        (void)unlink(rom_p.c_str());
+        (void)unlink(snap_p.c_str());
+        (void)rmdir(dir);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2028,6 +2269,8 @@ int main(int argc, char** argv) {
         if (!test_mmx_x87_aliasing()) printf("mmx x87 aliasing / EMMS: FAILED\n"), ++failed;
         if (!test_retro_hw_rtc_pit_mouse_xms()) printf("retro hw (RTC IRQ8/speaker/cursor/UMB): FAILED\n"), ++failed;
         if (!test_pci_bar64_and_linux_abi_io()) printf("pci 64-bit BAR / linux_abi sockets+epoll+select: FAILED\n"), ++failed;
+        if (!test_x86_64_v2()) printf("x86-64-v2 (POPCNT/MOVBE/CRC32/SSSE3/SSE4.1/4.2): FAILED\n"), ++failed;
+        if (!test_retro_new_hw_and_boot()) printf("retro hw (MPU401/GUS/IDE/FDC/Pflash/FwCfg/Snapshot): FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};
