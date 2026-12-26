@@ -55,7 +55,9 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
         _drm.begin(abi::GpuCmdOp::kFillRect);
         _drm.put(abi::kDrmHandleScanout, 0u, 0u, _drm.width, _drm.height, 0u);
         _drm.end();
-        return _drm.submit() == 0;
+        const bool ok = _drm.submit() == 0;
+        if (ok) __atomic_store_n(&_bare_console, true, __ATOMIC_RELEASE);
+        return ok;
     }
     const int32_t id = request(abi::WmOp::kCreateWindow), buffer = _drm.export_bo(_surface);
     if (id > 0) _window = static_cast<uint32_t>(id);
@@ -73,6 +75,7 @@ void Window::close_drm() {
     {
         Guard guard(_session_mutex);
         __atomic_store_n(&_wm_window, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&_bare_console, false, __ATOMIC_RELEASE);
         _wm_session = -1;
         if (_window) request(abi::WmOp::kDestroyWindow);
         if (_session >= 0) usr::ring_call(_present_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_session), 0, 0, 0, 1));
@@ -82,16 +85,20 @@ void Window::close_drm() {
     _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
 }
 
-void Window::close_mouse() {
+void Window::close_input() {
+    if (_kbd_fd >= 0) {
+        usr::ring_call(_event_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_kbd_fd), 0, 0, 0, 1));
+        _kbd_fd = -1;
+    }
     if (_mouse_fd >= 0) {
         usr::ring_call(_event_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_mouse_fd), 0, 0, 0, 1));
         _mouse_fd = -1;
     }
-    _mouse_tried = _mouse_has_pos = false;
+    _kbd_tried = _kbd_escape = _mouse_tried = _mouse_has_pos = false;
 }
 
 void Window::hide() {
-    close_mouse();
+    close_input();
     bool join = false;
     {
         Guard guard(_mutex);

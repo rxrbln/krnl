@@ -30,7 +30,7 @@ public:
     void hide();
     bool shown() const { return __atomic_load_n(&_shown_flag, __ATOMIC_ACQUIRE); }
     bool failed() const { return __atomic_load_n(&_failed, __ATOMIC_ACQUIRE); }
-    // What the desktop (or /dev/mouse on bare GPU console) tells the window: f(const abi::WmEvent&)
+    // What the desktop (or /dev/kbd + /dev/mouse on bare GPU console) tells the window: f(const abi::WmEvent&)
     template <class F> void events(F&& f) {
         if (__atomic_load_n(&_wm_window, __ATOMIC_ACQUIRE)) {
             Guard guard(_session_mutex);
@@ -45,7 +45,40 @@ public:
             }
             return;
         }
-        if (!shown()) return;
+        if (!__atomic_load_n(&_bare_console, __ATOMIC_ACQUIRE)) return;
+        if (_kbd_fd < 0 && !_kbd_tried) {
+            _kbd_tried = true;
+            _kbd_fd = usr::p9_open(_event_ring, "/dev/kbd", abi::kOpenRead | abi::kOpenExclusive);
+        }
+        if (_kbd_fd >= 0) {
+            abi::InputEvent in[16];
+            for (int32_t n = sizeof(in); n == sizeof(in);) {
+                n = _page.read(_kbd_fd, 0, true, sizeof(in));
+                if (n < static_cast<int32_t>(sizeof(abi::InputEvent))) break;
+                memcpy(in, _page.data(), static_cast<size_t>(n));
+                const size_t count = static_cast<size_t>(n) / sizeof(abi::InputEvent);
+                for (size_t i = 0; i < count; ++i) {
+                    const abi::InputEvent& ev = in[i];
+                    if (ev.type != static_cast<uint16_t>(abi::InputEvType::kKey)) continue;
+                    // Ctrl+A followed by X exits cleanly on bare GPU console (matches Console::read()).
+                    if (ev.value == 1) {
+                        const bool is_mod = ev.code == 29 || ev.code == 42 || ev.code == 54 || ev.code == 56 || ev.code == 97 || ev.code == 100;
+                        if (_kbd_escape && ev.code == 45) {
+                            _kbd_escape = false;
+                            abi::WmEvent quit{};
+                            quit.type = static_cast<uint16_t>(abi::WmEvType::kClose);
+                            f(quit);
+                            return;
+                        }
+                        if (!is_mod) _kbd_escape = ev.code == 30 && (ev.mods & abi::kModCtrl) != 0;
+                    }
+                    abi::WmEvent w{};
+                    w.type = static_cast<uint16_t>(abi::WmEvType::kKey);
+                    w.a = static_cast<int32_t>(ev.code), w.b = ev.value, w.c = ev.ascii, w.d = ev.mods;
+                    f(w);
+                }
+            }
+        }
         if (_mouse_fd < 0 && !_mouse_tried) {
             _mouse_tried = true;
             _mouse_fd = usr::p9_open(_event_ring, "/dev/mouse", abi::kOpenRead | abi::kOpenExclusive);
@@ -92,7 +125,7 @@ public:
 private:
     bool open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h);
     void close_drm();
-    void close_mouse();
+    void close_input();
     void fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const;
     void connect(); // to the desktop, if there is one
     bool fail();
@@ -112,9 +145,9 @@ private:
     Picture _pending{};
     std::vector<uint32_t> _free_pixels{};
     bool _failed = false, _fresh = false, _gpu_scale = false;
-    bool _shown_flag = false, _has_pending = false, _quit = false, _started = false;
-    bool _mouse_tried = false, _mouse_has_pos = false;
-    int32_t _session = -1, _wm_session = -1, _mouse_fd = -1, _mouse_x = 0, _mouse_y = 0;
+    bool _shown_flag = false, _bare_console = false, _has_pending = false, _quit = false, _started = false;
+    bool _kbd_tried = false, _kbd_escape = false, _mouse_tried = false, _mouse_has_pos = false;
+    int32_t _session = -1, _wm_session = -1, _kbd_fd = -1, _mouse_fd = -1, _mouse_x = 0, _mouse_y = 0;
     uint32_t _window = 0, _wm_window = 0, _surface = 0, _width = 0, _height = 0, _surf_w = 0, _surf_h = 0;
     uint32_t _pic_w = 0, _pic_h = 0, _last_sx = 0, _last_sy = 0;
     std::vector<uint32_t> _shown{}, _scaled{};
