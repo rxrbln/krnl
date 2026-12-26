@@ -239,6 +239,7 @@ Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
         if (ies[0] == 192 && n == 5) vht_op = body;
         if (ies[0] == 191 && n == 12) {
             vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
+            channel.vht_ampdu_exponent = ((body[2] >> 7) | (body[3] << 1)) & 7;
             vht_two = (body[4] & 12) != 12 && (body[8] & 12) != 12;
         }
         if (ies[0] == 221 && n >= 7 && body[0] == 0 && body[1] == 0x50 &&
@@ -319,11 +320,17 @@ void send_assoc_req(WifiSta* s) {
             ht[2] |= 12; // disable SM power save
             ht[6] = 0xff;
         }
+        if (s->radio.ampdu_64k) ht[4] = 3 | (5 << 2); // 64 KiB, 4 us spacing
         ht[17] = 1; // TX MCS set defined, equal to RX
         __builtin_memcpy(f + pos, ht, sizeof(ht));
         pos += sizeof(ht);
         if (s->phy == Phy::Vht) {
             uint8_t vht[] = {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0};
+            // Maximum A-MPDU length exponent occupies bits 23..25 of VHT Capabilities.
+            if (s->radio.ampdu_64k) {
+                vht[4] = 0x80;
+                vht[5] = 0x01;
+            }
             if (s->channel.width == 80) vht[2] = 1u << 5; // can receive short GI at 80 MHz
             if (s->channel.streams == 2) vht[6] = vht[10] = 0xf0;
             __builtin_memcpy(f + pos, vht, sizeof(vht));
@@ -474,7 +481,7 @@ bool install_key(WifiSta* s, bool group, uint64_t rx_pn) {
     if (!s->radio.fullmac) {
         if (group || !s->radio.set_rx_ccmp || s->pairwise_cipher != WifiCipher::kCcmp) return true;
         // Never deliver buffered plaintext from a previous pairwise key.
-        if (s->radio.ba) for (auto& slot : s->radio.ba->slots) slot.len = 0;
+        if (s->radio.ba) s->radio.ba->clear_rx();
         return s->radio.set_rx_ccmp(s->radio.ctx, s->ptk + 32);
     }
     const WifiCipher cipher = group ? s->group_cipher : s->pairwise_cipher;
@@ -892,8 +899,8 @@ void handle_data(WifiSta*, const uint8_t*, size_t, uint32_t, bool);
 // contiguous MPDUs in sequence order before the normal CCMP replay checks.
 void ba_advance(WifiSta* s, unsigned count, uint32_t now) {
     auto& ba = *s->radio.ba;
-    while (count || ba.slots[ba.head % ba.window].len) {
-        auto& slot = ba.slots[ba.head % ba.window];
+    while (count || ba.slot(ba.head).len) {
+        auto& slot = ba.slot(ba.head);
         if (slot.len) {
             handle_data(s, slot.data, slot.len, now, slot.ccmp_verified);
             slot.len = 0;
@@ -909,7 +916,7 @@ void ba_stop(WifiSta* s, bool tx) {
     if (active) s->radio.configure_ba(s->radio.ctx, tx, 0, 0);
     active = false;
     if (tx) ba.pending = ba.tx_amsdu = false;
-    else for (auto& slot : ba.slots) slot.len = 0;
+    else ba.clear_rx();
 }
 
 void ba_reset(WifiSta* s) {
@@ -953,7 +960,8 @@ void ba_receive(WifiSta* s, const uint8_t* f, size_t len, uint32_t now) {
     const unsigned tid = (params >> 2) & 15;
     const unsigned size = params >> 6;
     if (!f[25]) {
-        const unsigned win = size && size < ba.window ? size : ba.window;
+        const unsigned limit = ba.capacity();
+        const unsigned win = size && size < limit ? size : limit;
         bool accept = false;
         if (!tid && (params & 2) && !(rd_le16(f + 31) & 15)) {
             ba_stop(s, false);
@@ -1031,6 +1039,7 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             const auto reply = peer_phy(f + 30, len - 30, s->cur_freq_mhz, accepted);
             if (reply < s->phy) s->phy = reply;
             auto& ch = s->channel;
+            if (ch.vht_ampdu_exponent > accepted.vht_ampdu_exponent) ch.vht_ampdu_exponent = accepted.vht_ampdu_exponent;
             ch.ampdu_exponent = accepted.ampdu_exponent;
             ch.mpdu_spacing = accepted.mpdu_spacing;
             if (accepted.streams < ch.streams) ch.streams = accepted.streams;
@@ -1078,9 +1087,9 @@ void receive_amsdu(WifiSta* s, const uint8_t* p, size_t left) {
             __builtin_memcmp(p, s->radio.mac, 6) || (p[6] & 1)) return;
         const unsigned n = rd_be16(p + 12);
         if (n < 8 || n > left - 14 || rd_be16(p + 20) == kEtherTypeEapol) return;
-        const uint8_t next = (tail + 1) & (kEthRxSlots - 1);
+        const uint8_t next = (tail + 1) & (s->rx_slots() - 1);
         if (next == s->eth_rx_head) return;
-        const size_t len = WifiSta::llc_to_eth(p, p + 6, p + 14, n, s->eth_rx_buf[tail], kEthMaxFrame, nullptr);
+        const size_t len = WifiSta::llc_to_eth(p, p + 6, p + 14, n, s->rx_buffer(tail), kEthMaxFrame, nullptr);
         if (!len) return;
         s->eth_rx_len[tail] = len;
         tail = next;
@@ -1204,9 +1213,9 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms, bool
     // Drop unencrypted data frames on a secured network
     if (s->active_sec != WifiSec::kOpen && !(fc & kFcProtected)) return;
 
-    const uint8_t next_tail = static_cast<uint8_t>((s->eth_rx_tail + 1u) & (kEthRxSlots - 1u));
+    const uint8_t next_tail = static_cast<uint8_t>((s->eth_rx_tail + 1u) & (s->rx_slots() - 1u));
     if (next_tail == s->eth_rx_head) return; // queue full
-    const size_t eth_len = WifiSta::llc_to_eth(da, sa, plain, plain_len, s->eth_rx_buf[s->eth_rx_tail], kEthMaxFrame, nullptr);
+    const size_t eth_len = WifiSta::llc_to_eth(da, sa, plain, plain_len, s->rx_buffer(s->eth_rx_tail), kEthMaxFrame, nullptr);
     if (!eth_len) return;
     s->eth_rx_len[s->eth_rx_tail] = static_cast<uint16_t>(eth_len);
     s->eth_rx_tail = next_tail;
@@ -1431,8 +1440,8 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
         }
         if (ba.pending && time_due(now_ms, ba.deadline)) ba.pending = false;
         if (ba.rx) {
-            for (unsigned i = 1; i < ba.window; ++i) {
-                auto& slot = ba.slots[(ba.head + i) % ba.window];
+            for (unsigned i = 1; i < ba.rx_window; ++i) {
+                auto& slot = ba.slot(ba.head + i);
                 if (slot.len && time_due(now_ms, slot.arrival + 50)) {
                     ba_advance(this, i, now_ms);
                     break;
@@ -1494,9 +1503,9 @@ void WifiSta::poll_rx(uint32_t now_ms) {
     if (!radio.rx_80211) return;
     for (uint32_t budget = 0; budget < 32u; ++budget) {
         // A missing MPDU can release a whole Block Ack window at once.
-        const unsigned queued = (eth_rx_tail - eth_rx_head) & (kEthRxSlots - 1);
+        const unsigned queued = (eth_rx_tail - eth_rx_head) & (rx_slots() - 1);
         const unsigned reserve = radio.ba && radio.ba->rx ? radio.ba->rx_window : 1;
-        if (queued + reserve >= kEthRxSlots) break;
+        if (queued + reserve >= rx_slots()) break;
         const uint8_t* frame = nullptr;
         uint32_t len = 0, token = 0;
         int16_t rssi = -60;
@@ -1544,9 +1553,9 @@ void WifiSta::fullmac_rx_eth(const uint8_t* frame, size_t len) {
         return;
     }
     if (state != WifiState::kConnected || !fullmac_rx_room()) return;
-    __builtin_memcpy(eth_rx_buf[eth_rx_tail], frame, len);
+    __builtin_memcpy(rx_buffer(eth_rx_tail), frame, len);
     eth_rx_len[eth_rx_tail] = static_cast<uint16_t>(len);
-    eth_rx_tail = static_cast<uint8_t>((eth_rx_tail + 1u) & (kEthRxSlots - 1u));
+    eth_rx_tail = static_cast<uint8_t>((eth_rx_tail + 1u) & (rx_slots() - 1u));
     ++rx_frames;
 }
 
@@ -1567,7 +1576,7 @@ void WifiSta::rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm,
             const unsigned delta = (seq - ba.head) & 4095;
             if (delta >= 2048) return;
             if (bar) { ba_advance(this, delta, now_ms); return; }
-            auto& slot = ba.slots[seq % ba.window];
+            auto& slot = ba.slot(seq);
             if (len > sizeof(slot.data)) return;
             if (delta >= ba.rx_window) ba_advance(this, delta - ba.rx_window + 1, now_ms);
             if (slot.len) return;
@@ -1657,8 +1666,8 @@ bool WifiSta::tx_eth(const uint8_t* eth_frame, size_t len) {
 bool WifiSta::rx_eth_pop(const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) {
     if (eth_rx_head == eth_rx_tail) return false;
     const uint8_t slot = eth_rx_head;
-    eth_rx_head = static_cast<uint8_t>((eth_rx_head + 1u) & (kEthRxSlots - 1u));
-    *frame_out = eth_rx_buf[slot];
+    eth_rx_head = static_cast<uint8_t>((eth_rx_head + 1u) & (rx_slots() - 1u));
+    *frame_out = rx_buffer(slot);
     *len_out   = eth_rx_len[slot];
     *token_out = slot;
     return true;
@@ -1947,6 +1956,10 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
     w->base.wifi = &kWifiOps;
     w->base.rx_ring_size = kEthRxSlots;
     w->base.tx_frame = wnic_tx_frame;
+    if (radio.tx_pending) w->base.defer_bulk_ack = [](const NicDev* n) {
+        const auto& r = reinterpret_cast<const WifiNic*>(n)->sta.radio;
+        return r.ba && r.ba->rx && r.tx_pending(r.ctx);
+    };
     if (radio.set_phy) w->base.tx_kick = [](NicDev* n) {
         auto& sta = reinterpret_cast<WifiNic*>(n)->sta;
         (void)sta.flush_tx();

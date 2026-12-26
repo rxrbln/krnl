@@ -893,6 +893,7 @@ constexpr uint8_t kBcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 struct Gen1RateState {
     wifi::BlockAck ba{};
+    wifi::BlockAck::Extension rx_storage{};
     ac8265::RateControl rate{};
     wifi::Phy phy = wifi::Phy::Legacy;
     uint8_t base_rate = 0, programmed = 0xff, limit = 0;
@@ -901,8 +902,8 @@ struct Gen1RateState {
 
     wifi::Channel channel{};
     uint8_t single_ant = 1;
-    static constexpr unsigned tx_window_7260 = 48; // Leave headroom in the 64-entry software ring.
-    static_assert(tx_window_7260 < kTxRingCount - 4);
+    static constexpr unsigned tx_window = 48; // Leave headroom in the 64-entry software ring.
+    static_assert(tx_window < kTxRingCount - 4);
     uint32_t gp2 = 0;
     uint32_t fw_tx = 0, fw_rx = 0, pending_rx = 0, rx80 = 0;
 
@@ -914,10 +915,13 @@ struct Gen1RateState {
     // scheduler SSN is the first entry still owned by firmware.
     unsigned reclaim(IwlTrans::TxQueue& q, uint8_t next, bool ack, unsigned retries) {
         const uint8_t count = next - q.read_ptr;
-        if (count > uint8_t(q.write_ptr - q.read_ptr)) return 0;
+        if (!count || count > uint8_t(q.write_ptr - q.read_ptr)) return 0;
+        // A TX response or Block Ack supplies one result for the batch.
+        // Repeating its loss count for each reclaimed descriptor makes a
+        // single partial BA trigger multiple rate changes.
+        rate.complete(sent[1][q.read_ptr % kTxRingCount], ack, retries);
         while (q.read_ptr != next) {
             q.clear_tx_key(q.read_ptr);
-            rate.complete(sent[1][q.read_ptr % kTxRingCount], ack, retries);
             q.read_ptr = (q.read_ptr + 1) & 255u;
         }
         return count;
@@ -2426,8 +2430,9 @@ void kick_gen1(void* ctx) {
 
 bool configure_gen1_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     auto* d = static_cast<MvmMldDev*>(ctx);
-    const unsigned limit = tx && d->ac ? d->ac->ba.tx_window : wifi::BlockAck::window;
-    if (!d->ap_sta_added || win > limit) return false;
+    if (!d->ac || !d->ap_sta_added) return false;
+    const auto& ba = d->ac->ba;
+    if (win > (tx ? ba.tx_window : ba.capacity())) return false;
     auto& ac = *d->ac;
     auto& tr = d->trans;
     // v7 shares the fields used here through tfd_queue_msk, but lacks rx_ba_window.
@@ -2470,9 +2475,10 @@ bool configure_gen1_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
     sta.modify_mask = 0x82;
     sta.tid_disable_tx = abi::cpu_to_le16(win ? 0xfffe : 0xffff);
     sta.tfd_queue_msk = abi::cpu_to_le32((1u << tr.txq[1].hw_qid) | (1u << q.hw_qid));
-    const unsigned flags = d->chip->is_7260()
-        ? (ac.channel.mpdu_spacing << 23) | (ac.channel.ampdu_exponent << 19)
-        : 7u << 23;
+    // The station flags constrain our transmissions to the peer's RX limits.
+    const auto& ch = ac.channel;
+    const unsigned exponent = ac.phy == wifi::Phy::Vht ? ch.vht_ampdu_exponent : ch.ampdu_exponent;
+    const unsigned flags = (ch.mpdu_spacing << 23) | ((exponent < 3 ? exponent : 3u) << 19);
     sta.station_flags = abi::cpu_to_le32(flags);
     sta.station_flags_msk = abi::cpu_to_le32((7u << 23) | (7u << 19));
     uint8_t status[4]{};
@@ -2946,9 +2952,16 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         radio.kick_ba = kick_gen1;
         if (chip.is_7260()) {
             if (d->fw_api_ver == 17) d->sta_key_size = 64; // ADD_STA_KEY v1
-            radio.ba->tx_window = Gen1RateState::tx_window_7260;
             radio.set_aid = [](void* ctx, uint16_t aid) { static_cast<MvmMldDev*>(ctx)->aid = aid; };
         }
+        radio.ba->extra = &d->ac->rx_storage;
+        radio.ba->tx_window = Gen1RateState::tx_window;
+        radio.ampdu_64k = true;
+        radio.tx_pending = [](void* ctx) {
+            auto* dev = static_cast<MvmMldDev*>(ctx);
+            const auto& q = dev->trans.txq[dev->ac->ba.tx ? 2 : 1];
+            return q.write_ptr != q.read_ptr;
+        };
         radio.prefer_5ghz = true;
         radio.passive_scan = true;
         radio.set_ofdm_rates = [](void* ctx, uint8_t mask) {
