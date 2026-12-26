@@ -49,16 +49,18 @@ private:
     Synth& synth() { return *static_cast<Synth*>(this); }
 
     static constexpr uint32_t kDelayUs = 25'000; // of an item, as the mixer asks for several ms at once
-    static constexpr size_t kBlock = 64;         // frames
+    static constexpr size_t kBlock = 256;        // frames (~5.1 ms)
 
     void render() {
+        constexpr uint64_t kFramesPerUsQ32 = (uint64_t{Opl3Synth::kRate} << 32) / 1'000'000u;
+        constexpr uint64_t kUsPerFrameQ32 = (uint64_t{1'000'000u} << 32) / Opl3Synth::kRate;
         int16_t* out = _block;
         for (size_t frames = kBlock; frames;) {
             size_t n = frames;
             for (; _next < _items.size(); ++_next) {
                 const int32_t left = static_cast<int32_t>(_items[_next].at_us - _now_us);
                 if (left > 0) {
-                    const uint64_t until = uint64_t{static_cast<uint32_t>(left)} * Opl3Synth::kRate / 1'000'000u + 1u;
+                    const uint64_t until = ((uint64_t{static_cast<uint32_t>(left)} * kFramesPerUsQ32) >> 32) + 1u;
                     if (until < n) n = static_cast<size_t>(until);
                     break;
                 }
@@ -66,8 +68,8 @@ private:
             }
             synth().make(out, n);
             out += n * 2u, frames -= n;
-            const uint64_t us = uint64_t{n} * 1'000'000u + _part;
-            _now_us += static_cast<uint32_t>(us / Opl3Synth::kRate), _part = static_cast<uint32_t>(us % Opl3Synth::kRate);
+            const uint64_t delta_q32 = uint64_t{n} * kUsPerFrameQ32 + _part;
+            _now_us += static_cast<uint32_t>(delta_q32 >> 32), _part = static_cast<uint32_t>(delta_q32);
         }
     }
 

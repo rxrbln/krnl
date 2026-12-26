@@ -45,6 +45,30 @@ constexpr Roms kRoms = make_roms();
 static_assert(kRoms.log_sine[0] == 2137 && kRoms.log_sine[kQuarter - 1] == 0 && kRoms.power[kQuarter - 1] == 1018);
 
 constexpr uint32_t kSilence = 0x1000; // attenuation in steps of 1/256 octave
+struct FastRoms {
+    uint16_t wave[8][1024]; // bits 0..12 = log-sine attenuation (0..0x1000), bit 15 = negative sign
+    uint16_t exp[256];      // (power[~i & 0xFF] | 0x400) << 1
+};
+constexpr FastRoms make_fast_roms() {
+    FastRoms f{};
+    auto log_sine = [](uint32_t half) -> uint16_t { return kRoms.log_sine[half & 0x100u ? ~half & 0xFFu : half & 0xFFu]; };
+    for (uint32_t p = 0; p < 1024u; ++p) {
+        const uint32_t twice = (p * 2u) & 0x1FFu;
+        const bool neg = (p & 0x200u) != 0u;
+        auto pack = [](uint32_t lvl, bool n) -> uint16_t { return static_cast<uint16_t>((lvl & 0x1FFFu) | (n ? 0x8000u : 0u)); };
+        f.wave[0][p] = pack(log_sine(p & 0x1FFu), neg);
+        f.wave[1][p] = pack(neg ? kSilence : log_sine(p), false);
+        f.wave[2][p] = pack(log_sine(p & 0x1FFu), false);
+        f.wave[3][p] = pack((p & 0x100u) ? kSilence : log_sine(p & 0xFFu), false);
+        f.wave[4][p] = pack(neg ? kSilence : log_sine(twice), !neg && ((p & 0x100u) != 0u));
+        f.wave[5][p] = pack(neg ? kSilence : log_sine(twice), false);
+        f.wave[6][p] = pack(0u, neg);
+        f.wave[7][p] = pack((neg ? (~p & 0x1FFu) : p) * 8u, neg);
+    }
+    for (uint32_t i = 0; i < 256u; ++i) f.exp[i] = static_cast<uint16_t>((kRoms.power[~i & 0xFFu] | 0x400u) << 1);
+    return f;
+}
+constexpr FastRoms kFast = make_fast_roms();
 constexpr uint8_t kMultiples[16] = {1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30}; // in halves
 constexpr uint8_t kKeyScale[16] = {0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64}; // in 0.75 dB, in the highest octave
 constexpr uint8_t kKeyScaleShift[4] = {16, 1, 2, 0};                                                // none, 3, 1.5 and 6 dB per octave
@@ -67,7 +91,26 @@ Opl3Synth::Operator* Opl3Synth::by_offset(uint32_t bank, uint32_t offset, uint32
     return &_ops[modulator(channel) + slot / 3u];
 }
 
-void Opl3Synth::update_operator(Operator& op, const Channel& c) {
+void Opl3Synth::refresh_env(uint32_t index) {
+    Operator& op = _ops[index];
+    op.env_total = static_cast<uint16_t>(op.envelope + op.level);
+    const uint32_t rate = (op.state == kSustain && op.held) ? 0u : op.effective[op.state];
+    const bool done = !op.keys && op.state == kRelease && op.envelope >= kOff;
+    const uint32_t bit = 1u << (index & 31u);
+    if (done) {
+        op.out = op.before = 0;
+        (index < 32u ? _active_lo : _active_hi) &= ~bit;
+    }
+    const bool active_env = !done && (rate != 0u || (op.state == kDecay && (op.envelope >> 4) >= op.sustain) || (op.state == kAttack && !op.envelope));
+    const uint32_t speed = rate >> 2, wait = speed < 12u ? 12u - speed : 0u;
+    op.wait_mask = rate ? static_cast<uint16_t>((1u << wait) - 1u) : 0u;
+    uint32_t& mask = index < 32u ? _env_lo : _env_hi;
+    if (active_env) mask |= bit;
+    else mask &= ~bit;
+}
+
+void Opl3Synth::update_operator(uint32_t index, const Channel& c) {
+    Operator& op = _ops[index];
     const uint32_t code = c.block * 2u + (c.fnum >> (_split ? 8u : 9u) & 1u);
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t rate = op.rates[i] ? op.rates[i] * 4u + (op.ksr ? code : code / 4u) : 0u;
@@ -76,6 +119,7 @@ void Opl3Synth::update_operator(Operator& op, const Channel& c) {
     const int32_t scale = kKeyScale[c.fnum >> 6] * 4 - (8 - c.block) * 32;
     op.level = static_cast<uint16_t>(op.total * 4u + (scale > 0 ? static_cast<uint32_t>(scale) >> kKeyScaleShift[op.ksl] : 0u));
     op.step = ((c.fnum << c.block) >> 1) * kMultiples[op.mult] >> 1;
+    refresh_env(index);
 }
 
 void Opl3Synth::update_channel(uint32_t channel) {
@@ -84,15 +128,19 @@ void Opl3Synth::update_channel(uint32_t channel) {
     const Channel& c = _channels[channel];
     const uint32_t last = channel + (_new && four(channel) ? 3u : 0u);
     for (uint32_t ch = channel; ch <= last; ch += 3u)
-        for (uint32_t i = 0; i < 2u; ++i) update_operator(_ops[modulator(ch) + i], c);
+        for (uint32_t i = 0; i < 2u; ++i) update_operator(modulator(ch) + i, c);
 }
 
 void Opl3Synth::key(uint32_t index, bool on, uint8_t source) {
     Operator& op = _ops[index];
     const uint8_t keys = static_cast<uint8_t>(on ? op.keys | source : op.keys & ~source);
-    if (keys && !op.keys) op.state = kAttack, op.phase = 0, _active_mask |= uint64_t{1} << index;
+    if (keys && !op.keys) {
+        op.state = kAttack, op.phase = 0;
+        (index < 32u ? _active_lo : _active_hi) |= 1u << (index & 31u);
+    }
     if (!keys && op.keys) op.state = kRelease;
     op.keys = keys;
+    refresh_env(index);
 }
 
 void Opl3Synth::rhythm(uint8_t v) {
@@ -143,34 +191,38 @@ void Opl3Synth::write(uint32_t bank, uint8_t reg, uint8_t v) {
     if (reg < 0xC0u) update_channel(channel);
 }
 
-void Opl3Synth::run_envelope(Operator& op) {
+void Opl3Synth::run_envelope(uint32_t index) {
+    Operator& op = _ops[index];
     const uint32_t rate = op.state == kSustain && op.held ? 0u : op.effective[op.state];
     uint32_t step = 0;
     if (rate) {
-        const uint32_t speed = rate / 4u, wait = speed < 12u ? 12u - speed : 0u;
-        if (!(_count & ((1u << wait) - 1u))) step = kTurns[rate % 4u][_count >> wait & 7u];
-        if (speed > 12u) step = speed == 15u ? 4u : (1u + kFastTurns[rate % 4u][_count & 3u]) << (speed - 13u);
+        const uint32_t speed = rate >> 2, wait = speed < 12u ? 12u - speed : 0u;
+        if (!(_count & ((1u << wait) - 1u))) step = kTurns[rate & 3u][(_count >> wait) & 7u];
+        if (speed > 12u) step = speed == 15u ? 4u : (1u + kFastTurns[rate & 3u][_count & 3u]) << (speed - 13u);
     }
+    const Phase before = op.state;
     switch (op.state) {
     case kAttack:
         if (rate >= kFastest) op.envelope = 0;
         else if (step) op.envelope = static_cast<uint16_t>(op.envelope + ((~static_cast<int32_t>(op.envelope) * static_cast<int32_t>(step)) >> 3));
         if (!op.envelope) op.state = kDecay;
-        return;
+        break;
     case kDecay:
         if (op.envelope >> 4 >= op.sustain) {
             op.state = kSustain;
-            return;
+            break;
         }
         [[fallthrough]];
-    default: op.envelope = static_cast<uint16_t>(op.envelope + step < kOff - 7u ? op.envelope + step : kOff);
+    default: op.envelope = static_cast<uint16_t>(op.envelope + step < kOff - 7u ? op.envelope + step : kOff); break;
     }
+    op.env_total = static_cast<uint16_t>(op.envelope + op.level);
+    if (op.state != before || (!op.keys && op.state == kRelease && op.envelope >= kOff)) refresh_env(index);
 }
 
 // The phase in 1/1024 of a wave
-uint32_t Opl3Synth::next_phase(Operator& op, const Channel& c) {
-    const uint32_t phase = op.phase >> 9 & 0x3FFu;
-    if (!op.vibrato) {
+[[gnu::always_inline]] inline uint32_t Opl3Synth::next_phase(Operator& op, const Channel& c) {
+    const uint32_t phase = (op.phase >> 9) & 0x3FFu;
+    if (__builtin_expect(!op.vibrato, 1)) {
         op.phase += op.step;
         return phase;
     }
@@ -181,43 +233,41 @@ uint32_t Opl3Synth::next_phase(Operator& op, const Channel& c) {
     return phase;
 }
 
-int32_t Opl3Synth::play(Operator& op, uint32_t phase, int32_t modulation) const {
-    const uint32_t envelope = op.envelope + op.level + (op.tremolo ? _tremolo : 0u);
-    if (op.envelope >= kOff || envelope >= kOff) return 0;
-    const uint32_t p = (phase + static_cast<uint32_t>(modulation)) & 0x3FFu, twice = p * 2u & 0x1FFu;
-    const auto log_sine = [](uint32_t half) { return uint32_t{kRoms.log_sine[half & 0x100u ? ~half & 0xFFu : half & 0xFFu]}; };
-    bool negative = p & 0x200u;
-    uint32_t level = kSilence;
-    switch (op.wave) {
-    case 0: level = log_sine(p & 0x1FFu); break;
-    case 1: level = negative ? kSilence : log_sine(p), negative = false; break;
-    case 2: level = log_sine(p & 0x1FFu), negative = false; break;
-    case 3: level = p & 0x100u ? kSilence : log_sine(p & 0xFFu), negative = false; break;
-    case 4: level = negative ? kSilence : log_sine(twice), negative = !negative && (p & 0x100u); break;
-    case 5: level = negative ? kSilence : log_sine(twice), negative = false; break;
-    case 6: level = 0; break;
-    default: level = (negative ? ~p & 0x1FFu : p) * 8u;
-    }
-    level += envelope * 8u;
+[[gnu::always_inline]] inline int32_t Opl3Synth::play(const Operator& op, uint32_t phase, int32_t modulation) const {
+    const uint32_t envelope = op.env_total + (op.tremolo ? _tremolo : 0u);
+    if (envelope >= kOff) return 0;
+    const uint16_t w = kFast.wave[op.wave][(phase + static_cast<uint32_t>(modulation)) & 0x3FFu];
+    const uint32_t level = (w & 0x1FFFu) + (envelope << 3);
     const uint32_t shift = level >> 8;
     if (shift > 12u) return 0;
-    const int32_t v = static_cast<int32_t>((kRoms.power[~level & 0xFFu] | 0x400u) << 1 >> shift);
-    return negative ? ~v : v;
+    const int32_t v = static_cast<int32_t>(kFast.exp[level & 0xFFu] >> shift);
+    return (w & 0x8000u) ? ~v : v;
 }
 
-int32_t Opl3Synth::play_feedback(uint32_t index, const Channel& c) {
+[[gnu::always_inline]] inline int32_t Opl3Synth::play_feedback(uint32_t index, const Channel& c) {
     Operator& op = _ops[index];
     const int32_t modulation = c.feedback ? (op.out + op.before) >> (9 - c.feedback) : 0;
     op.before = op.out;
     return op.out = static_cast<int16_t>(play(op, next_phase(op, c), modulation));
 }
 
-int32_t Opl3Synth::play_channel(uint32_t channel, bool is_four) {
+[[gnu::always_inline]] inline int32_t Opl3Synth::play_channel(uint32_t channel, bool is_four) {
     const Channel& c = _channels[channel];
     const uint32_t index = modulator(channel);
+    if (__builtin_expect(!is_four, 1)) {
+        Operator &m = _ops[index], &car = _ops[index + 1u];
+        if (!c.additive && !c.feedback && car.env_total >= kOff) {
+            (void)next_phase(m, c);
+            (void)next_phase(car, c);
+            m.before = m.out, m.out = 0;
+            return 0;
+        }
+        const int32_t first = play_feedback(index, c);
+        const uint32_t cphase = next_phase(car, c);
+        return c.additive ? first + play(car, cphase, 0) : play(car, cphase, first);
+    }
     const auto next = [&](uint32_t op, int32_t modulation) { return play(_ops[op], next_phase(_ops[op], c), modulation); };
     const int32_t first = play_feedback(index, c);
-    if (!is_four) return c.additive ? first + next(index + 1u, 0) : next(index + 1u, first);
     const bool second = _channels[channel + 3u].additive;
     const uint32_t more = modulator(channel + 3u);
     if (!c.additive) {
@@ -243,7 +293,7 @@ int32_t Opl3Synth::play_rhythm() {
 }
 
 void Opl3Synth::render(int16_t* out, size_t frames) {
-    if (!_active_mask) {
+    if (!(_active_lo | _active_hi)) {
         __builtin_memset(out, 0, frames * 4u);
         const uint32_t prev = _count >> 6;
         _count += static_cast<uint32_t>(frames);
@@ -264,7 +314,7 @@ void Opl3Synth::render(int16_t* out, size_t frames) {
     const bool drums = (_rhythm & 0x20u) != 0u;
     auto rebuild_active = [&] {
         n_active = 0;
-        const uint64_t active = _active_mask;
+        const uint64_t active = (uint64_t{_active_hi} << 32) | _active_lo;
         for (uint32_t ch = 0; ch < kChannels; ++ch) {
             const uint32_t part = ch < kBankChannels ? ch : ch - kBankChannels;
             if ((_new && part >= 3u && part < 6u && four(ch - 3u)) || (drums && (ch == 7u || ch == 8u))) continue;
@@ -299,17 +349,25 @@ void Opl3Synth::render(int16_t* out, size_t frames) {
         const auto limit = [](int32_t v) { return static_cast<int16_t>(v > 32767 ? 32767 : v < -32768 ? -32768 : v); };
         out[0] = limit(left), out[1] = limit(right);
         bool dropped = false;
-        for (uint64_t m = _active_mask; m; m &= m - 1u) {
-            const uint32_t idx = static_cast<uint32_t>(__builtin_ctzll(m));
-            Operator& op = _ops[idx];
-            if (op.state != kRelease || op.envelope < kOff) run_envelope(op);
-            if (!op.keys && op.state == kRelease && op.envelope >= kOff) {
-                op.out = op.before = 0;
-                _active_mask &= ~(uint64_t{1} << idx);
-                dropped = true;
+        auto step_env_word = [&](uint32_t m, uint32_t base, uint32_t& active_word) {
+            while (m) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(m));
+                m &= m - 1u;
+                const uint32_t idx = base + bit;
+                Operator& op = _ops[idx];
+                if (!(_count & op.wait_mask)) {
+                    run_envelope(idx);
+                    if (!op.keys && op.state == kRelease && op.envelope >= kOff) {
+                        op.out = op.before = 0;
+                        active_word &= ~(1u << bit);
+                        dropped = true;
+                    }
+                }
             }
-        }
-        if (dropped) rebuild_active();
+        };
+        if (_env_lo) step_env_word(_env_lo, 0u, _active_lo);
+        if (__builtin_expect(_env_hi != 0u, 0)) step_env_word(_env_hi, 32u, _active_hi);
+        if (__builtin_expect(dropped, 0)) rebuild_active();
         _noise = _noise >> 1 | ((_noise ^ _noise >> 14) & 1u) << 22;
         if ((++_count & (kTremoloSamples - 1u)) == 0u) {
             if (++_trem_idx >= kTremoloSteps) _trem_idx = 0u;
@@ -318,6 +376,6 @@ void Opl3Synth::render(int16_t* out, size_t frames) {
     }
 }
 
-bool Opl3Synth::silent() const { return _active_mask == 0u; }
+bool Opl3Synth::silent() const { return (_active_lo | _active_hi) == 0u; }
 
 } // namespace snd

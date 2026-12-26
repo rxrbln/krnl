@@ -26,7 +26,8 @@ private:
 
     struct Operator {
         uint32_t phase = 0, step = 0;
-        uint16_t envelope = kOff, level = 0; // level: total level and key scaling, in steps of the envelope
+        uint16_t envelope = kOff, level = 0, env_total = kOff; // env_total = envelope + level
+        uint16_t wait_mask = 0;                                // (_count & wait_mask) == 0 -> envelope may step
         int16_t out = 0, before = 0;
         Phase state = kRelease;
         uint8_t keys = 0; // by the channel and by the rhythm register
@@ -43,12 +44,13 @@ private:
     static constexpr uint32_t modulator(uint32_t channel) { return channel * 2u; }
     Operator* by_offset(uint32_t bank, uint32_t offset, uint32_t& channel);
     void update_channel(uint32_t channel);
-    void update_operator(Operator& op, const Channel& c);
+    void update_operator(uint32_t index, const Channel& c);
+    void refresh_env(uint32_t index);
     void key(uint32_t op, bool on, uint8_t source);
     void rhythm(uint8_t v);
-    void run_envelope(Operator& op);
+    void run_envelope(uint32_t index);
     uint32_t next_phase(Operator& op, const Channel& c);
-    int32_t play(Operator& op, uint32_t phase, int32_t modulation) const;
+    int32_t play(const Operator& op, uint32_t phase, int32_t modulation) const;
     int32_t play_feedback(uint32_t op, const Channel& c);
     int32_t play_channel(uint32_t channel, bool is_four);
     int32_t play_rhythm();
@@ -56,7 +58,8 @@ private:
 
     Operator _ops[kOperators]{}; // modulator and carrier of each channel
     Channel _channels[kChannels]{};
-    uint64_t _active_mask = 0; // bitmask of operators with keys != 0 or envelope < kOff
+    uint32_t _active_lo = 0, _active_hi = 0; // operators with keys != 0 or envelope < kOff (bits 0..31, 32..35)
+    uint32_t _env_lo = 0, _env_hi = 0;       // subset of active operators whose envelope can still change
     uint32_t _count = 0, _noise = 1;
     uint32_t _tremolo = 0, _trem_idx = 0, _vibrato = 0; // where these oscillators are
     uint8_t _four = 0, _rhythm = 0;

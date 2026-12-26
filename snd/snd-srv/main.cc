@@ -32,11 +32,7 @@ struct Endpoint {
     uint8_t card;
 };
 
-uint64_t now_us(abi::IoRing& ring) {
-    abi::ClockTime t{};
-    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&t), sizeof(t), 0, 258));
-    return t.sec * 1'000'000u + t.nsec / 1000u;
-}
+uint64_t now_us(abi::IoRing& ring) { return usr::clock_us(ring); }
 
 class Server {
 public:

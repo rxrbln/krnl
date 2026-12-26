@@ -84,7 +84,7 @@ public:
                 for (uint32_t c = 0; c < _channels; ++c) *sum++ += scale_q16(sample(p, c), gain, g16);
             return used = made * size, made;
         }
-        // Fast 16-bit stereo resampler using fixed-point reciprocal (zero per-sample divides!).
+        // Fast 16-bit stereo resampler using fixed-point reciprocal (zero divides, 32-bit native multiplies!).
         if (_in.bits == 16u && _in.channels == 2u && _channels == 2u) {
             int32_t l0 = _last[0], l1 = _last[1], n0 = _next[0], n1 = _next[1];
             uint32_t at = static_cast<uint32_t>(_at);
@@ -104,9 +104,9 @@ public:
                     if (primed) at -= rate;
                     else at = 0, primed = true;
                 }
-                const int32_t frac = static_cast<int32_t>((uint64_t{at} * inv) >> 16);
-                const int32_t v0 = l0 + static_cast<int32_t>((int64_t{n0 - l0} * frac) >> 16);
-                const int32_t v1 = l1 + static_cast<int32_t>((int64_t{n1 - l1} * frac) >> 16);
+                const int32_t frac15 = static_cast<int32_t>((uint64_t{at} * inv) >> 17);
+                const int32_t v0 = l0 + ((((n0 - l0) >> 8) * frac15) >> 7);
+                const int32_t v1 = l1 + ((((n1 - l1) >> 8) * frac15) >> 7);
                 if (gain == 100u) {
                     sum[0] += v0, sum[1] += v1;
                 } else {

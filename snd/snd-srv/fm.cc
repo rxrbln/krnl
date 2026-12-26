@@ -28,7 +28,11 @@ void FmVoice::take(const abi::OplWrite& w) {
 void FmVoice::make(int16_t* out, size_t frames) {
     _synth.render(out, frames);
     if (_level[0] == 255u && _level[1] == 255u) return;
-    for (size_t i = 0; i < frames * 2u; ++i) out[i] = static_cast<int16_t>(out[i] * _level[i % 2u] / 255);
+    const int32_t g0 = static_cast<int32_t>(_level[0] * 257u), g1 = static_cast<int32_t>(_level[1] * 257u);
+    for (size_t i = 0; i < frames * 2u; i += 2u) {
+        out[i] = static_cast<int16_t>((static_cast<int32_t>(out[i]) * g0) >> 16);
+        out[i + 1u] = static_cast<int16_t>((static_cast<int32_t>(out[i + 1u]) * g1) >> 16);
+    }
 }
 
 void FmVoice::reset() {
@@ -103,10 +107,17 @@ int32_t Fm::write(abi::IoRing& ring, uint32_t id, const char* p, size_t n) {
     if (!v || !n) return abi::kErrInval;
     if (static_cast<uint8_t>(p[0]) <= abi::kOplLevel) {
         if (n % sizeof(abi::OplWrite)) return abi::kErrInval;
-        usr::Vec<abi::OplWrite> w;
-        if (!w.resize(n / sizeof(abi::OplWrite))) return abi::kErrNoMem;
-        __builtin_memcpy(w.data(), p, n);
-        if (!v->write(w.data(), w.size())) return abi::kErrNoMem;
+        const size_t count = n / sizeof(abi::OplWrite);
+        if (count <= 64u) {
+            abi::OplWrite w[64];
+            __builtin_memcpy(w, p, n);
+            if (!v->write(w, count)) return abi::kErrNoMem;
+        } else {
+            usr::Vec<abi::OplWrite> w;
+            if (!w.resize(count)) return abi::kErrNoMem;
+            __builtin_memcpy(w.data(), p, n);
+            if (!v->write(w.data(), w.size())) return abi::kErrNoMem;
+        }
     } else {
         constexpr size_t kNumbers = 3;
         uint32_t number[kNumbers]{};
