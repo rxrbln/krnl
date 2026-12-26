@@ -123,7 +123,7 @@ struct Model {
             }
             return v;
         }
-        case 0x24: return hung;
+        case 0x24: return regs[off] | hung;
         case 0x2C: return regs[off] | (regs[off] & 1 && ++settled > 20 ? 2 : 0);
         case 0x30: return status;
         case 0x40: return c.caps;
@@ -180,6 +180,48 @@ bool low_memory(const abi::Sqe& q, int32_t& r) {
     *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(q.aux[1])) = reinterpret_cast<uintptr_t>(p);
     *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(q.aux[0])) = reinterpret_cast<uintptr_t>(p);
     return r = 0, true;
+}
+
+void ricoh_slot() {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    const Case ricoh{"R5C822", 0, 0x018021a1, 0, true, true, 33'000'000};
+    Model m(ricoh);
+    g_model = &m;
+    fake::handler = low_memory;
+    usr::g_klog_sink = klog;
+    abi::PciDevInfo pci{};
+    pci.vendor = abi::kPciVendRicoh;
+    pci.device = 0x0822;
+    pci.bar[0].flags = abi::kPciBarMapped;
+    pci.bar[0].size = 256;
+    pci.bar[0].va = kRegs;
+    m.regs[0x24] = 1u << 17; // stable, empty
+    auto* dev = blk::probe_sdhci_pci(ring, pci);
+    CHECK(dev && dev->media_ready && dev->media_changed);
+    if (!dev || !dev->media_ready || !dev->media_changed) return;
+    dev->pci_bdf = abi::pci_encode_bdf(1, 6, 1);
+    CHECK(!dev->media_ready(dev, ring, false));
+    m.regs[0x24] |= 1u << 16;
+    CHECK(dev->media_ready(dev, ring, false));
+    CHECK(dev->sectors == kSectors && !dev->media_changed(dev));
+    char data[1024]{};
+    CHECK(dev->read_sector(dev, ring, 0, data, sizeof(data)));
+    CHECK(m.op == 18 && (m.regs[0x0c] & 1));
+    const uint32_t buffer = m.regs[0];
+    m.status |= 1u << 7; // removal and insertion between polls
+    CHECK(dev->media_changed(dev));
+    CHECK(!dev->write_sector(dev, ring, 0, data, sizeof(data)));
+    CHECK(!dev->media_ready(dev, ring, true) && !dev->sectors);
+    m.high = m.ident_over = false;
+    CHECK(dev->media_ready(dev, ring, false));
+    CHECK(dev->read_sector(dev, ring, 0, data, sizeof(data)) && m.regs[0] == buffer);
+    m.regs[0x24] = 1u << 17;
+    CHECK(!dev->media_ready(dev, ring, true));
+    CHECK(!dev->media_ready(dev, ring, false));
+    CHECK(m.errors.empty());
+    dev->release(dev, ring);
+    fake::handler = nullptr;
 }
 
 void run(const Case& c) {
@@ -239,5 +281,6 @@ int main() {
     run(kSlow);
     run(kOld);
     run(kBare);
+    ricoh_slot();
     return fake::result("sdhci_test");
 }

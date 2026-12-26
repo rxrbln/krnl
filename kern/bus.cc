@@ -172,6 +172,27 @@ void pci_release_usb_msi(PciDevice& d, Task& owner) {
     d.msi_enabled = 0;
 }
 
+// The R5C832 can route the shared slot to a proprietary MMC controller.
+// Switch to SDHCI before probing siblings, since the remaining functions
+// move down by one when MMC disappears. See Linux drivers/pci/quirks.c,
+// ricoh_mmc_fixup_r5c832.
+static void ricoh_route_sd(uint8_t bus, uint8_t slot) {
+    constexpr uint32_t sd = 0x08221180u;  // R5C822
+    constexpr uint32_t mmc = 0x08431180u; // R5C843
+    if (!g_hal->pci_write8 ||
+        g_hal->pci_read32(bus, slot, 1, abi::kPciRegVendorId) != sd ||
+        g_hal->pci_read32(bus, slot, 2, abi::kPciRegVendorId) != mmc) return;
+
+    constexpr uint8_t write_enable = 0xca, function_disable = 0xcb;
+    constexpr uint8_t disable_mmc = 1u << 1;
+    const uint32_t config = g_hal->pci_read32(bus, slot, 0, 0xc8);
+    const uint8_t disabled = static_cast<uint8_t>(config >> 24);
+    if (disabled & disable_mmc) return;
+    g_hal->pci_write8(bus, slot, 0, write_enable, 0x57);
+    g_hal->pci_write8(bus, slot, 0, function_disable, disabled | disable_mmc);
+    g_hal->pci_write8(bus, slot, 0, write_enable, static_cast<uint8_t>(config >> 16));
+}
+
 void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const kern::pci::Bar* hot_bars = nullptr) {
     if (!g_hal || !g_hal->pci_read32) return;
     for (uint8_t slot = 0; slot < 32; ++slot) {
@@ -182,6 +203,8 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
         if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
         const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
         const uint8_t max_func = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
+        if (only < 0 && max_func > 1 && v0 == abi::kPciVendRicoh && (id0 >> 16) == abi::kPciDevRicohR5c832)
+            ricoh_route_sd(bus, slot);
         for (uint8_t func = 0; func < (only >= 0 ? 1u : max_func); ++func) {
             const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(bus, slot, func, abi::kPciRegVendorId);
             const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
