@@ -247,6 +247,12 @@ Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
             vht = (body[4] & 3) != 3 && (body[8] & 3) != 3;
             channel.vht_ampdu_exponent = ((body[2] >> 7) | (body[3] << 1)) & 7;
             vht_two = (body[4] & 12) != 12 && (body[8] & 12) != 12;
+            for (unsigned i = 0; i < 2; ++i) {
+                const unsigned mcs = (body[4] >> (2 * i)) & 3;
+                channel.vht_mcs[i] = mcs == 3 ? 0 : mcs;
+            }
+            channel.sgi80 = body[0] & 32;
+            channel.ldpc = body[0] & 16;
         }
         if (ies[0] == 221 && n >= 7 && body[0] == 0 && body[1] == 0x50 &&
             body[2] == 0xf2 && body[3] == 2 && body[4] <= 1 && body[5] == 1) wmm = true;
@@ -767,6 +773,7 @@ const BssEntry* find_best_bss(const WifiSta* s, const uint8_t* ssid, size_t ssid
     auto score = [&](const WifiBss& b) {
         // Prefer a strong 5 GHz AP when both bands have similar signal.
         const bool prefer = s->radio.prefer_5ghz && b.signal_dbm >= -67 && freq_to_band(b.freq_mhz) == WifiBand::k5Ghz;
+        if (prefer && s->radio.prefer_strong_5ghz && b.signal_dbm >= -55) return 100 + b.signal_dbm;
         // At close range either band has ample signal. Avoid letting a
         // few dB of additional 2.4 GHz power hide the VHT-capable band.
         return b.signal_dbm + (prefer ? (b.signal_dbm >= -50 ? 15 : 6) : 0);
@@ -1053,6 +1060,10 @@ void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uin
             auto& ch = s->channel;
             if (ch.vht_ampdu_exponent > accepted.vht_ampdu_exponent) ch.vht_ampdu_exponent = accepted.vht_ampdu_exponent;
             if (accepted.streams < ch.streams) ch.streams = accepted.streams;
+            for (unsigned i = 0; i < 2; ++i)
+                if (ch.vht_mcs[i] > accepted.vht_mcs[i]) ch.vht_mcs[i] = accepted.vht_mcs[i];
+            ch.sgi80 &= accepted.sgi80;
+            ch.ldpc &= accepted.ldpc;
             if (accepted.width < ch.width) ch.width = accepted.width;
             if (accepted.secondary != ch.secondary) ch.width = 20;
             ch.ampdu_exponent = accepted.ampdu_exponent;
@@ -1502,7 +1513,7 @@ uint32_t WifiSta::tick_radio(uint32_t now_ms) {
 
     if (radio.ba && state == WifiState::kConnected && phy != Phy::Legacy) {
         auto& ba = *radio.ba;
-        if (!ba.requested) {
+        if (!ba.rx_only && !ba.requested) {
             ba.requested = true;
             if (!++ba.token) ++ba.token;
             // Request immediate BA and permission to send A-MSDUs (bit 0).
@@ -2050,6 +2061,10 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
         }
         (void)sta.flush_tx();
         if (sta.radio.kick_ba) sta.radio.kick_ba(sta.radio.ctx);
+    };
+    if (radio.tx_congested) w->base.tx_congested = [](const NicDev* n) {
+        const auto& r = reinterpret_cast<const WifiNic*>(n)->sta.radio;
+        return r.tx_congested(r.ctx);
     };
     w->base.rx_has_pending = wnic_rx_has_pending;
     w->base.rx_pop = wnic_rx_pop;

@@ -412,7 +412,7 @@ inline uint16_t read_closed_rb_idx(const uint8_t* rx_stts_va) {
     if (!rx_stts_va) return 0u;
     nic_dma_rmb();
     const uint16_t raw = abi::le16_to_cpu(*reinterpret_cast<const volatile uint16_t*>(rx_stts_va));
-    return static_cast<uint16_t>((raw & 0x0FFFu) & (kRxRingCount - 1u));
+    return static_cast<uint16_t>((raw & 0x0FFFu));
 }
 
 bool read_eeprom_word(uintptr_t mmio, uint16_t word_idx, uint16_t& out) {
@@ -908,8 +908,10 @@ bool IwlTrans::alloc_rings() {
         txq[1].hw_qid = 5;
         if (!alloc_or_zero_dma(nic, *ring, keep_warm_va, keep_warm_pa, 4096u)) return false;
     }
+    rx_count = chip->is_ax200() ? 256u : kRxRingCount;
     rx_offset = 0;
     wide_cmd = gen2;
+    if (chip->is_ax200()) txq[2].stride = 8192u; // Large VHT A-MSDUs
 
     // RX BD ring (4 KiB covers Gen 1 4B*64, Gen 2 8B*64, Gen 3/4 16B*64)
     if (!alloc_or_zero_dma(nic, *ring, rx_bd_va, rx_bd_pa, 4096u)) return false;
@@ -923,7 +925,7 @@ bool IwlTrans::alloc_rings() {
     if (!alloc_or_zero_dma(nic, *ring, rx_stts_va, rx_stts_pa, 4096u)) return false;
 
     // RX packet buffers
-    if (!alloc_or_zero_dma(nic, *ring, rx_bufs_va, rx_bufs_pa, kRxRingCount * kRxBufSize)) {
+    if (!alloc_or_zero_dma(nic, *ring, rx_bufs_va, rx_bufs_pa, rx_count * kRxBufSize)) {
         return false;
     }
 
@@ -933,7 +935,8 @@ bool IwlTrans::alloc_rings() {
                                         : (kGen1HwTfdCount * static_cast<uint32_t>(sizeof(Gen1Tfd)));
     const uint32_t num_txq = (gen2 || chip->uses_split_init()) ? 3u : 2u;
     for (uint32_t q = 0u; q < num_txq; ++q) {
-        if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, tfd_ring_bytes)) {
+        const auto bytes = chip->is_ax200() && q == 2 ? 256u * sizeof(TfhTfd) : tfd_ring_bytes;
+        if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, bytes)) {
             return false;
         }
         const uint32_t stride = txq[q].stride;
@@ -970,9 +973,9 @@ bool IwlTrans::alloc_rings() {
     // Populate RX free BD ring. Leave an 8-slot gap so write_ptr != read_ptr
     // and HW WPTR is a multiple of 8 (56 of 64 buffers live at start).
     rx_read = 0u;
-    rx_write = kRxRingCount - 8u;
+    rx_write = rx_count - 8u;
 
-    for (uint32_t i = 0u; i < kRxRingCount; ++i) {
+    for (uint32_t i = 0u; i < rx_count; ++i) {
         const uint64_t buf_pa = rx_bufs_pa + static_cast<uint64_t>(i) * kRxBufSize;
         abi::wr_le32(rx_bufs_va + i * kRxBufSize, kFhRscsrFrameInvalid);
 
@@ -1016,7 +1019,7 @@ bool IwlTrans::alloc_rings() {
             w32(mmio, kFhRscsrChnl0RbcbBase, static_cast<uint32_t>(rx_bd_pa >> 8));
             w32(mmio, kFhRscsrChnl0SttsWptr, static_cast<uint32_t>(rx_stts_pa >> 4));
 
-            const uint32_t rfdnlog = log2_u32(kRxRingCount);
+            const uint32_t rfdnlog = log2_u32(rx_count);
             const uint32_t rx_cfg =
                 0x80000000u | // FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL
                 0x00000004u | // FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY
@@ -1173,22 +1176,8 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         // Gen 2 (AX200 / 22000): Context Info v1 self-load from host DRAM
         if (!ctxt_va) return false;
 
-        uint32_t total_fw_bytes = 0u;
-        for (size_t i = 0u; i < sec_count; ++i) {
-            if (!secs[i].data || secs[i].len == 0u) continue;
-            total_fw_bytes += align_up(secs[i].len, 64u);
-        }
-        if (total_fw_bytes == 0u) return false;
-
-        if (!fw_dma_va || fw_dma_bytes < total_fw_bytes) {
-            uint64_t pa = 0u;
-            const uintptr_t ptr = nic_dma_alloc(nic, *ring, total_fw_bytes, &pa, kDma32);
-            if (!ptr) return false;
-            fw_dma_va = reinterpret_cast<uint8_t*>(ptr);
-            fw_dma_pa = pa;
-            fw_dma_bytes = total_fw_bytes;
-        }
-
+        const auto& paging = (use_init ? fw.init_paging : fw.rt_paging).sections;
+        if (paging.size() > kMaxDramEntries || (fw.paging_size && paging.empty())) return false;
         __builtin_memset(ctxt_va, 0, kCtxtAllocSize);
         auto* ci = reinterpret_cast<CtxtInfoV1*>(ctxt_va);
 
@@ -1196,7 +1185,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         ci->version.version = abi::cpu_to_le16(0u);
         ci->version.size = abi::cpu_to_le16(static_cast<uint16_t>(sizeof(CtxtInfoV1) / 4u));
 
-        const uint32_t cb_size = log2_u32(kRxRingCount);
+        const uint32_t cb_size = log2_u32(rx_count);
         const uint32_t ctrl_flags = kCtxtV1TfdFormatLong |
                                     ((cb_size & 0xFu) << 4) |
                                     ((kCtxtV1RbSize4K & 0xFu) << 9);
@@ -1209,25 +1198,29 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         ci->hcmd_cfg.cmd_queue_addr = abi::cpu_to_le64(txq[0].tfd_pa);
         ci->hcmd_cfg.cmd_queue_size = static_cast<uint8_t>(log2_u32(kTxRingCount) - 3u);
 
-        uint32_t cur_off = 0u;
         uint32_t lmac_idx = 0u;
         uint32_t umac_idx = 0u;
-        for (size_t i = 0u; i < sec_count; ++i) {
-            if (!secs[i].data || secs[i].len == 0u) continue;
-            nic_fast_copy(fw_dma_va + cur_off, secs[i].data, secs[i].len);
-            const uint64_t sec_pa = fw_dma_pa + cur_off;
-            cur_off += align_up(secs[i].len, 64u);
-
-            if (secs[i].is_umac) {
-                if (umac_idx < kMaxDramEntries) {
-                    ci->dram.umac_img[umac_idx++] = abi::cpu_to_le64(sec_pa);
-                }
-            } else {
-                if (lmac_idx < kMaxDramEntries) {
-                    ci->dram.lmac_img[lmac_idx++] = abi::cpu_to_le64(sec_pa);
-                }
+        for (size_t i = 0; i < sec_count + paging.size(); ++i) {
+            const bool page = i >= sec_count;
+            const auto& sec = page ? paging[i - sec_count] : secs[i];
+            // The complete image exceeds kDmaAllocMaxPages. Each section
+            // has its own DMA address and remains owned by the NIC until stop.
+            if (!sec.data || !sec.len || sec.len > abi::kDmaAllocMaxPages * 4096u) return false;
+            uint64_t pa = 0;
+            const auto ptr = nic_dma_alloc(nic, *ring, sec.len, &pa, kDma32);
+            if (!ptr) {
+                usr::KlogLine(*ring).s("iwlwifi: DMA allocation failed for section ").u(i);
+                return false;
             }
+            nic_fast_copy(reinterpret_cast<uint8_t*>(ptr), sec.data, sec.len);
+            const uint64_t addr = abi::cpu_to_le64(pa);
+            if (page) ci->dram.virtual_img[i - sec_count] = addr;
+            else if (sec.is_umac) ci->dram.umac_img[umac_idx++] = addr;
+            else ci->dram.lmac_img[lmac_idx++] = addr;
         }
+        static_assert(kMaxFwSections <= kMaxDramEntries);
+        usr::KlogLine(*ring).s("iwlwifi: Gen2 LMAC=").u(lmac_idx).s(" UMAC=").u(umac_idx)
+                            .s(" paging=").u(paging.size());
         nic_dma_wmb();
 
         w32(mmio, kCsrIntMask, kCsrIntIniMask);
@@ -1337,7 +1330,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         ci2->mtr_base_addr = abi::cpu_to_le64(txq[0].tfd_pa);
         ci2->mcr_base_addr = abi::cpu_to_le64(rx_used_pa);
         ci2->mtr_size = abi::cpu_to_le16(static_cast<uint16_t>(log2_u32(kTxRingCount) - 3u));
-        ci2->mcr_size = abi::cpu_to_le16(static_cast<uint16_t>(log2_u32(kRxRingCount)));
+        ci2->mcr_size = abi::cpu_to_le16(static_cast<uint16_t>(log2_u32(rx_count)));
 
         nic_dma_wmb();
 
@@ -1369,6 +1362,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         if (is_hw_error_val(inta)) return false;
 
         if ((inta & (kCsrIntBitSwErr | kCsrIntBitHwErr)) != 0u) {
+            usr::KlogLine(*ring).s("iwlwifi: boot error INT=").x(inta, 8);
             w32(mmio, kCsrInt, inta);
             return false;
         }
@@ -1398,7 +1392,11 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
         else delay_us(1000u);
     }
 
-    if (!fw_alive) return false;
+    if (!fw_alive) {
+        usr::KlogLine(*ring).s("iwlwifi: boot timeout INT=").x(r32(mmio, kCsrInt), 8)
+                            .s(" GP=").x(r32(mmio, kCsrGpCntrl), 8);
+        return false;
+    }
 
     // Post-ALIVE transport activation
     if (!is_gen2_plus(chip)) {
@@ -1431,6 +1429,9 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         ++cmd_err;
         return false;
     }
+    // A timed-out command still owns its descriptor. Do not keep blocking
+    // the shared network service on every remaining channel of a scan.
+    if (cmd_stalled) return false;
 
     if (watch_fw && !fw_alive) {
         ++cmd_err;
@@ -1453,7 +1454,9 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
 
     TxQueue& q = txq[0];
     const bool tfh = uses_tfh(chip);
-    const uint32_t hw_ring_size = tfh ? kTxRingCount : kGen1HwTfdCount;
+    // AX200 consumes an 8-bit producer sequence even when the DMA
+    // descriptor window is smaller. Only the in-memory index wraps at 64.
+    const uint32_t hw_ring_size = chip->is_ax200() ? 256u : (tfh ? kTxRingCount : kGen1HwTfdCount);
     const uint32_t hw_idx = q.write_ptr & (hw_ring_size - 1u);
     const uint32_t buf_idx = hw_idx & (kTxRingCount - 1u);
     const uint16_t seq = static_cast<uint16_t>(((q.hw_qid & 0x1Fu) << 8) | (hw_idx & 0xFFu));
@@ -1464,7 +1467,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
 
     if (use_wide) {
         buf[0] = opcode;
-        buf[1] = group_id;
+        buf[1] = chip->is_ax200() && !group_id ? 1u : group_id;
         abi::wr_le16(buf + 2, seq);
         abi::wr_le16(buf + 4, static_cast<uint16_t>(len));
         buf[6] = 0u;
@@ -1480,7 +1483,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     const uint32_t total_len = hdr_size + len;
 
     if (tfh) {
-        auto* tfd = reinterpret_cast<TfhTfd*>(q.tfd_va + hw_idx * sizeof(TfhTfd));
+        auto* tfd = reinterpret_cast<TfhTfd*>(q.tfd_va + buf_idx * sizeof(TfhTfd));
         __builtin_memset(tfd, 0, sizeof(*tfd));
         abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(total_len));
         abi::wr_le64(tfd->tbs[0].addr, buf_pa);
@@ -1564,6 +1567,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     if (chip->is_8265() || chip->mvm_aggregation) {
         usr::KlogLine(*ring).s("iwlwifi: command timeout ").x(cmd_id, 4);
     }
+    if (chip->is_ax200()) cmd_stalled = true;
     ++cmd_err;
     return false;
 }
@@ -1588,7 +1592,7 @@ void IwlTrans::reclaim_tx(uint32_t txq_idx, uint16_t seq_or_idx) {
     TxQueue& q = txq[txq_idx];
     if (!q.tfd_va) return;
 
-    const uint32_t hw_ring_size = uses_tfh(chip) ? kTxRingCount : kGen1HwTfdCount;
+    const uint32_t hw_ring_size = chip->is_ax200() ? 256u : (uses_tfh(chip) ? kTxRingCount : kGen1HwTfdCount);
     const uint32_t ring_mask = hw_ring_size - 1u;
     const uint32_t pending = (q.write_ptr - q.read_ptr) & ring_mask;
     if (pending == 0u) return;
@@ -1621,7 +1625,7 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     if (hdr_len > stride - 4u || frame_len > stride - 4u - hdr_len) return false;
 
     const bool tfh = uses_tfh(chip);
-    const uint32_t hw_ring_size = tfh ? kTxRingCount : kGen1HwTfdCount;
+    const uint32_t hw_ring_size = chip->is_ax200() ? 256u : (tfh ? kTxRingCount : kGen1HwTfdCount);
     const uint32_t ring_mask = hw_ring_size - 1u;
     constexpr uint32_t kMaxInFlight = kTxRingCount - 4u;
 
@@ -1649,6 +1653,9 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     const uint32_t hw_idx = q.write_ptr & ring_mask;
     const uint32_t buf_idx = hw_idx & (kTxRingCount - 1u);
 
+    // AX200 data descriptors and byte counts wrap at 256. The independent
+    // payload pool still wraps at 64, protected by the existing in-flight cap.
+    const uint32_t desc_idx = chip->is_ax200() && txq_idx == 2 ? hw_idx : buf_idx;
     uint8_t* buf = q.bufs_va + buf_idx * stride;
     const uint64_t buf_pa = q.bufs_pa + static_cast<uint64_t>(buf_idx) * stride;
 
@@ -1660,8 +1667,16 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     abi::wr_le16(buf + 2, seq);
 
     nic_fast_copy(buf + 4u, tx_hdr, hdr_len);
-    nic_fast_copy(buf + 4u + hdr_len, frame80211, frame_len);
-    const uint32_t total_len = 4u + hdr_len + frame_len;
+    const bool qos = chip->is_ax200() && txq_idx == 2 && hdr_len == 20 && frame_len > 26 &&
+                     (abi::rd_le16(buf + 6) & 0x6000);
+    const uint32_t pad = qos && (abi::rd_le16(buf + 6) & 0x2000) ? 2 : 0;
+    if (frame_len + pad > stride - 4u - hdr_len) return false;
+    if (pad) {
+        nic_fast_copy(buf + 4u + hdr_len, frame80211, 26);
+        abi::wr_le16(buf + 4u + hdr_len + 26, 0);
+        nic_fast_copy(buf + 4u + hdr_len + 28, frame80211 + 26, frame_len - 26);
+    } else nic_fast_copy(buf + 4u + hdr_len, frame80211, frame_len);
+    const uint32_t total_len = 4u + hdr_len + frame_len + pad;
 
     // On 4965 / DVM / Gen 1 MVM (7000/8000/9000), set tx_cmd dram_lsb_ptr/dram_msb_ptr
     // to point to the 4-byte scratch field at offsetof(tx_cmd, scratch) = 8 inside TB0.
@@ -1673,8 +1688,8 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
 
     if (tfh) {
         // Gen 2/3/4 TFH: TB0 = IWL_FIRST_TB_SIZE (20B: 4B cmd_hdr + 16B through dram_info),
-        // TB1 = remainder of tx_cmd + 802.11 MAC header + payload (Linux pcie/tx-gen2.c).
-        auto* tfd = reinterpret_cast<TfhTfd*>(q.tfd_va + hw_idx * sizeof(TfhTfd));
+        // AX200 QoS splits the payload into TB2. TB1 ends at the padded MAC header.
+        auto* tfd = reinterpret_cast<TfhTfd*>(q.tfd_va + desc_idx * sizeof(TfhTfd));
         __builtin_memset(tfd, 0, sizeof(*tfd));
         if (total_len > kIwlFirstTbSize) {
             abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(kIwlFirstTbSize));
@@ -1682,6 +1697,13 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             abi::wr_le16(tfd->tbs[1].tb_len, static_cast<uint16_t>(total_len - kIwlFirstTbSize));
             abi::wr_le64(tfd->tbs[1].addr, buf_pa + kIwlFirstTbSize);
             tfd->num_tbs = abi::cpu_to_le16(2u);
+            if (qos) {
+                const uint32_t off = 4u + hdr_len + 26 + pad;
+                abi::wr_le16(tfd->tbs[1].tb_len, off - kIwlFirstTbSize);
+                abi::wr_le16(tfd->tbs[2].tb_len, frame_len - 26);
+                abi::wr_le64(tfd->tbs[2].addr, buf_pa + off);
+                tfd->num_tbs = abi::cpu_to_le16(3u);
+            }
         } else {
             abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(total_len));
             abi::wr_le64(tfd->tbs[0].addr, buf_pa);
@@ -1762,13 +1784,13 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     // Update SCD byte-count table (select bc_tbl2_va for Gen 2+ txq[2], else bc_tbl_va)
     uint8_t* bc_va = (txq_idx == 2u && bc_tbl2_va) ? bc_tbl2_va : bc_tbl_va;
     if (bc_va) {
-        const uint32_t bc = frame_len + 4u;
+        const uint32_t bc = chip->is_ax200() ? frame_len : frame_len + 4u;
         if (is_gen3_plus(chip)) {
             const uint16_t ent = static_cast<uint16_t>(bc & 0x3FFFu);
             abi::wr_le16(bc_va + hw_idx * 2u, ent);
         } else if (is_gen2_plus(chip)) {
             const uint16_t dwords = static_cast<uint16_t>(((bc + 3u) >> 2) & 0x0FFFu);
-            abi::wr_le16(bc_va + hw_idx * 2u, dwords);
+            abi::wr_le16(bc_va + desc_idx * 2u, dwords);
         } else {
             const uint32_t q_base = q.hw_qid * kGen1BcEntriesPerQueue;
             uint32_t gen1_bc = frame_len + 8u; // 4B FCS + 4B delimiter
@@ -1805,13 +1827,13 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
 
 bool IwlTrans::rx_has_pending() {
     if (!rx_stts_va || !rx_bufs_va) return false;
-    return read_closed_rb_idx(rx_stts_va) != (rx_read & (kRxRingCount - 1u));
+    return (read_closed_rb_idx(rx_stts_va) & (rx_count - 1u)) != (rx_read & (rx_count - 1u));
 }
 
 bool IwlTrans::pop_rx(RxPacket& out) {
     if (!rx_has_pending()) return false;
 
-    const uint32_t ring_idx = rx_read & (kRxRingCount - 1u);
+    const uint32_t ring_idx = rx_read & (rx_count - 1u);
     nic_dma_rmb();
 
     uint32_t slot = ring_idx;
@@ -1828,7 +1850,7 @@ bool IwlTrans::pop_rx(RxPacket& out) {
         } else {
             vid = static_cast<uint16_t>(abi::rd_le32(rx_used_va + ring_idx * 4u) & 0x0FFFu);
         }
-        if (vid >= 1u && vid <= kRxRingCount) {
+        if (vid >= 1u && vid <= rx_count) {
             slot = static_cast<uint32_t>(vid - 1u);
         }
     }
@@ -1845,7 +1867,7 @@ bool IwlTrans::pop_rx(RxPacket& out) {
         const uint32_t len = abi::rd_le32(rx_bufs_va + slot * kRxBufSize + next) & kFhRscsrFrameSizeMask;
         if (len >= 4u && next + 4u + len <= kRxBufSize) rx_offset = next;
     }
-    if (!rx_offset) rx_read = (ring_idx + 1u) & (kRxRingCount - 1u);
+    if (!rx_offset) rx_read = (ring_idx + 1u) & (rx_count - 1u);
     if (len_n_flags == kFhRscsrFrameInvalid || frame_len < 4u || frame_len + 4u > available) {
         repost_rx(slot);
         return false;
@@ -1864,14 +1886,14 @@ bool IwlTrans::pop_rx(RxPacket& out) {
 }
 
 void IwlTrans::repost_rx(uint32_t slot) {
-    if (slot >= kRxRingCount || !rx_bd_va || !rx_bufs_va) return;
-    if (rx_offset && slot == rx_read) return;
+    if (slot >= rx_count || !rx_bd_va || !rx_bufs_va) return;
+    if (rx_offset && (chip->is_ax200() || slot == rx_read)) return;
 
     const uint64_t buf_pa = rx_bufs_pa + static_cast<uint64_t>(slot) * kRxBufSize;
     if (chip->is_8265() || chip->mvm_aggregation) __builtin_memset(rx_bufs_va + slot * kRxBufSize, 0, kRxBufSize);
     else abi::wr_le32(rx_bufs_va + slot * kRxBufSize, kFhRscsrFrameInvalid);
 
-    const uint32_t bd_idx = rx_write & (kRxRingCount - 1u);
+    const uint32_t bd_idx = rx_write & (rx_count - 1u);
     if (is_gen3_plus(chip)) {
         auto* desc = reinterpret_cast<RxTransferDesc*>(rx_bd_va + bd_idx * sizeof(RxTransferDesc));
         desc->rbid = abi::cpu_to_le16(static_cast<uint16_t>(slot + 1u));
@@ -1888,7 +1910,7 @@ void IwlTrans::repost_rx(uint32_t slot) {
     nic_dma_wmb();
 
     const uint32_t prev_actual = rx_write & ~7u;
-    rx_write = (rx_write + 1u) & (kRxRingCount - 1u);
+    rx_write = (rx_write + 1u) & (rx_count - 1u);
     const uint32_t new_actual = rx_write & ~7u;
     if (new_actual != prev_actual) {
         write_rx_wptr_hw(mmio, chip, new_actual);

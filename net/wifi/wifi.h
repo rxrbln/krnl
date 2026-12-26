@@ -70,6 +70,9 @@ enum class RxCrypto : uint8_t { Software, CcmpVerified, Reject };
 enum class Phy : uint8_t { Legacy, Ht, Vht };
 
 struct Channel {
+    uint8_t vht_mcs[2]{};
+    bool sgi80 = false;
+    bool ldpc = false;
     uint8_t width = 20;
     bool large_mpdu = false;
     uint8_t streams = 1;
@@ -116,6 +119,7 @@ struct BlockAck {
     unsigned rx_window = window;
     unsigned tx_window = window;
     bool rx = false, tx = false, requested = false, pending = false;
+    bool rx_only = false;
     bool tx_amsdu = false;
     uint8_t token = 0;
     uint32_t deadline = 0;
@@ -207,6 +211,8 @@ struct WifiRadio {
     bool prefer_5ghz = false;
     bool hears_beacons = false; // passes on every beacon of the own access point, silence means that it is gone
     bool passive_scan = false; // only join recently observed, on-channel beacons
+    bool prefer_strong_5ghz = false;
+    bool (*tx_congested)(void* ctx) = nullptr;
     const FullmacOps* fullmac = nullptr; // instead of the functions for 802.11 frames and channels
 };
 

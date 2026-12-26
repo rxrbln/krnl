@@ -141,6 +141,8 @@ struct NicDev {
                          const uint8_t* p2, size_t len2,
                          const TxOffload* offload) = nullptr;
     bool (*tx_frame_direct)(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) = nullptr;
+    // Optional hint to pause new bulk TCP data while the NIC drains.
+    bool (*tx_congested)(const NicDev* self) = nullptr;
     // Optional batched doorbells: called once after a burst of tx_frame* / rx_repost calls.
     void (*tx_kick)(NicDev* self) = nullptr;
     void (*rx_kick)(NicDev* self) = nullptr;

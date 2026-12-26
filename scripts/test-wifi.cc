@@ -779,27 +779,28 @@ void test_passive_dual_band() {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
     const uint8_t low[6] = {2, 0, 0, 0, 0, 2};
     const uint8_t high[6] = {2, 0, 0, 0, 0, 3};
-    for (int signal : {-34, -49, -75}) {
+    for (int signal : {-34, -49, -55, -75}) {
         MockRadio mr;
         WifiSta sta;
         uint32_t rng = 123;
         init_sta(sta, mr, rng, mac);
         sta.radio.passive_scan = sta.radio.prefer_5ghz = true;
+        sta.radio.prefer_strong_5ghz = signal <= -55;
         sta.radio.set_ofdm_rates = [](void* ctx, uint8_t mask) { static_cast<MockRadio*>(ctx)->rates = mask; };
         auto a = make_beacon(low, "dual", 4, false, false);
         auto b = make_beacon(high, "dual", 149, false, false);
         a.insert(a.end(), {kIeSuppRates, 2, 0x82, 12});
         b.insert(b.end(), {kIeSuppRates, 2, 0x8c, 0x98, kIeExtSuppRates, 2, 48, 108});
         CHECK(sta.set_freq_mhz(2427) == 0);
-        sta.rx_80211_frame(a.data(), a.size(), signal == -34 ? -24 : -46, 100);
+        sta.rx_80211_frame(a.data(), a.size(), signal == -34 || signal == -55 ? -24 : -46, 100);
         sta.rx_80211_frame(b.data(), b.size(), signal, 101);
         CHECK(sta.bss_count == 1);
         CHECK(sta.set_freq_mhz(5745) == 0);
         sta.rx_80211_frame(b.data(), b.size(), signal, 102);
         const auto* ssid = reinterpret_cast<const uint8_t*>("dual");
         CHECK(sta.connect_open(ssid, 4, 200) == 0);
-        CHECK(mr.cur_freq == (signal >= -49 ? 5745 : 2427));
-        CHECK(mr.rates == (signal >= -49 ? 0x95 : 1));
+        CHECK(mr.cur_freq == (signal >= -55 ? 5745 : 2427));
+        CHECK(mr.rates == (signal >= -55 ? 0x95 : 1));
         sta.disconnect();
         mr.tx_log.clear();
         CHECK(sta.connect_open(ssid, 4, 31000) == 0);
@@ -996,6 +997,22 @@ void test_block_ack() {
     CHECK(sta.flush_tx() && (mr.tx_log.back().data[24] & 0x80));
     sta.disconnect();
     CHECK(!ba.tx && !ba.tx_amsdu);
+
+    // A fixed TX queue must not prevent accepting an incoming ADDBA.
+    ba.rx_only = true;
+    std::memcpy(sta.bssid, ap, 6);
+    sta.state = WifiState::kConnected;
+    sta.phy = Phy::Vht;
+    const auto before = mr.tx_log.size();
+    sta.tick(800);
+    CHECK(!ba.requested && !ba.pending && mr.tx_log.size() == before);
+    f[25] = 0;
+    wr_le16(f.data() + 27, 0x402);
+    wr_le16(f.data() + 31, 8 << 4);
+    sta.rx_80211_frame(f.data(), f.size(), -40, 801);
+    CHECK(ba.rx && !ba.tx && ba.head == 8 && mr.tx_log.back().data[27] == 0);
+    sta.disconnect();
+    CHECK(!ba.rx && ba.rx_only);
 }
 
 void test_wide_channels() {
@@ -1157,6 +1174,12 @@ void test_ht_amsdu() {
         const bool enabled = five && large == 1;
         CHECK(sta.channel.large_mpdu == enabled);
         if (mode == Phy::Legacy) continue;
+        if (five) {
+            CHECK(sta.channel.sgi80 == (large != 2));
+            CHECK(sta.channel.ldpc == (large != 2));
+            CHECK(sta.channel.vht_mcs[0] == (large == 2 ? 1 : 2));
+            CHECK(sta.channel.vht_ampdu_exponent == (large == 2 ? 3 : 7));
+        }
 
         mr.tx_log.clear();
         std::vector<uint8_t> eth(1515, 0);

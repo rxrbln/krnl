@@ -152,6 +152,7 @@ bool handle_sec_tlv(FwPaging& paging, FwSection* secs, size_t& count, bool& in_u
         return true;
     }
     if (in_paging) {
+        if (!sec_len || !paging.sections.push({sec_data, sec_len, sec_offset, false})) return false;
         if (sec_offset == 0x440000u) paging.css = {sec_data, sec_len, sec_offset, false};
         if (sec_offset == 0x1000000u) paging.pages = {sec_data, sec_len, sec_offset, false};
         return true;
@@ -165,8 +166,11 @@ bool handle_sec_tlv(FwPaging& paging, FwSection* secs, size_t& count, bool& in_u
 void clear_parsed_fields(FwImage& img) {
     img.human_ver[0] = '\0';
     img.ucode_ver = 0u;
-    img.init_paging = img.rt_paging = {};
+    img.init_paging = {};
+    img.rt_paging = {};
     img.paging_size = 0;
+    img.phy_context_ver = img.scd_queue_ver = 0;
+    img.dynamic_quota = false;
     img.phy_cfg = 0u;
     img.flags = 0u;
     img.num_cpus = 1u;
@@ -319,6 +323,7 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
             {
                 const uint32_t cap_index = read_le32(tlv_data);
                 const uint32_t cap_bits  = read_le32(tlv_data + 4u);
+                if (cap_index == 44 / 32 && (cap_bits & (1u << (44 % 32)))) img.dynamic_quota = true;
                 if (cap_index == (kCapaBitMultiQueueRx / 32u) &&
                     (cap_bits & (1u << (kCapaBitMultiQueueRx % 32u))) != 0u) {
                     has_mq_rx = true;
@@ -377,6 +382,12 @@ bool parse_tlv_firmware(FwImage& img, const uint8_t* buf, size_t size) {
             }
             break;
         case kTlvCmdVersions:
+            // Entries contain opcode, group, command version and notification version.
+            for (size_t j = 0; j + 4 <= tlv_len; j += 4) {
+                const auto* v = tlv_data + j;
+                if (v[1] == 1 && v[0] == 0x08) img.phy_context_ver = v[2];
+                if (v[1] == 5 && v[0] == 0x17) img.scd_queue_ver = v[2];
+            }
             img.uses_wide_cmd = true;
             break;
         case kTlvWowlanInst:
