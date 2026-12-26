@@ -1576,6 +1576,10 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
                  kMacFilterInBeacon | kMacFilterInCtrlMgmt;
     if (d->ccmp_key) f &= ~kMacFilterDisDecrypt;
     if (d->promisc_mgmt) f |= kMacFilterInPromisc;
+    // Keep the 7260's scan and handshake filters until the pairwise key
+    // is installed. API 17 can fault on other stations' aggregated traffic
+    // when all data and control frames are forwarded to the host.
+    if (d->chip->is_7260() && d->ccmp_key) f &= ~(kMacFilterInPromisc | kMacFilterInCtrlMgmt);
     if (!d->radio_on) f = 0u;
     cmd.filter_flags = abi::cpu_to_le32(f);
 

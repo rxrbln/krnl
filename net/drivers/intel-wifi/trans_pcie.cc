@@ -1424,7 +1424,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
 
 bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
                         uint8_t* resp_out, uint32_t* resp_len_out, uint32_t timeout_ms, bool async) {
-    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va) {
+    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va || (chip->is_7260() && !fw_alive)) {
         ++cmd_err;
         return false;
     }
@@ -1528,6 +1528,11 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         if (cmd_replied) break;
 
         ack_irq();
+        if (chip->is_7260() && !fw_alive) {
+            waiting_cmd = false;
+            ++cmd_err;
+            return false;
+        }
         delay_us(100u);
     }
 
@@ -1594,6 +1599,7 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                              const uint8_t* frame80211, uint32_t frame_len,
                              uint32_t txq_idx) {
     if (!mmio || !tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
+    if (chip->is_7260() && !fw_alive) return false;
     const uint32_t stride = chip->uses_split_init() ? k8265BufferSize : kTxBufSize;
     if (hdr_len > stride - 4u || frame_len > stride - 4u - hdr_len) return false;
 
@@ -1878,6 +1884,12 @@ void IwlTrans::ack_irq() {
     const uint32_t inta = r32(mmio, kCsrInt);
     const uint32_t fh = r32(mmio, kCsrFhIntStatus);
     if (inta != 0u && !is_hw_error_val(inta)) {
+        // A fatal interrupt stops the 7260 command and data queues until
+        // the next ALIVE. Don't submit more work or time out on teardown.
+        if (chip->is_7260() && fw_alive && (inta & (kCsrIntBitSwErr | kCsrIntBitHwErr))) {
+            fw_alive = false;
+            usr::KlogLine(*ring).s("iwlwifi: 7260 firmware error ").x(inta);
+        }
         w32(mmio, kCsrInt, inta);
         ++irq_count;
     }
