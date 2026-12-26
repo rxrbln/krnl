@@ -53,6 +53,8 @@ void Mouse::reset(Machine& machine) {
     _s.max_x = static_cast<int16_t>(width - 1u), _s.max_y = static_cast<int16_t>(height - 1u);
     _s.x = static_cast<int16_t>(width / 2u), _s.y = static_cast<int16_t>(height / 2u);
     _pending = 0;
+    _last_host_x = _last_host_y = -1;
+    _warped = false;
     machine.mouse_irq(false);
 }
 
@@ -68,10 +70,26 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
     const uint32_t range_x = _s.max_x >= static_cast<int32_t>(width) ? static_cast<uint32_t>(_s.max_x) + 1u : width;
     const uint32_t range_y = _s.max_y >= static_cast<int32_t>(height) ? static_cast<uint32_t>(_s.max_y) + 1u : height;
     const int16_t old_x = _s.x, old_y = _s.y;
-    _s.x = static_cast<int16_t>(x * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width));
-    _s.y = static_cast<int16_t>(y * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height));
+    const int32_t nx = x * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
+    const int32_t ny = y * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
+    int32_t raw_dx = nx - old_x, raw_dy = ny - old_y;
+    if (_warped && _last_host_x >= 0) {
+        // Relative mouse capture for FPS games that warp cursor back to center (INT 33h AX=04h).
+        raw_dx = (x - _last_host_x) * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
+        raw_dy = (y - _last_host_y) * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
+        _s.x = static_cast<int16_t>(_s.x + raw_dx);
+        _s.y = static_cast<int16_t>(_s.y + raw_dy);
+    } else {
+        _s.x = static_cast<int16_t>(nx);
+        _s.y = static_cast<int16_t>(ny);
+    }
+    _last_host_x = x, _last_host_y = y;
     clamp();
-    const int32_t dx = (_s.x - old_x) * _s.ratio_x / 8, dy = (_s.y - old_y) * _s.ratio_y / 8;
+    if (_s.exclude_on && _s.x >= _s.ex_x1 && _s.x <= _s.ex_x2 && _s.y >= _s.ex_y1 && _s.y <= _s.ex_y2) {
+        _s.exclude_on = false;
+        if (!_s.hidden) _s.hidden = -1;
+    }
+    const int32_t dx = raw_dx * _s.ratio_x / 8, dy = raw_dy * _s.ratio_y / 8;
     _s.motion_x = static_cast<int16_t>(_s.motion_x + dx), _s.motion_y = static_cast<int16_t>(_s.motion_y + dy);
     _mickeys_x = static_cast<int16_t>(_mickeys_x + dx), _mickeys_y = static_cast<int16_t>(_mickeys_y + dy);
     uint16_t events = dx || dy ? uint16_t{kMoved} : uint16_t{0};
@@ -108,6 +126,13 @@ bool Mouse::pointer(Machine& machine, uint32_t picture_width, uint32_t picture_h
     return true;
 }
 
+bool Mouse::custom_cursor(int16_t& hot_x, int16_t& hot_y, uint16_t (&screen_mask)[16], uint16_t (&cursor_mask)[16]) const {
+    if (!_s.custom_gfx) return false;
+    hot_x = _s.hot_x, hot_y = _s.hot_y;
+    for (uint32_t i = 0; i < 16; ++i) screen_mask[i] = _s.screen_mask[i], cursor_mask[i] = _s.cursor_mask[i];
+    return true;
+}
+
 void Mouse::set_callback(uint16_t mask, uint16_t segment, uint16_t offset) {
     _s.mask = mask, _s.handler[0] = offset, _s.handler[1] = segment;
 }
@@ -131,12 +156,14 @@ void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
         reset(machine);
         return set16(g.rax, kInstalled), set16(g.rbx, kButtons);
     case 0x01:
+        _s.exclude_on = false;
         if (_s.hidden) ++_s.hidden, _s.hidden = _s.hidden > 0 ? 0 : _s.hidden; // counts up to shown
         return;
     case 0x02: --_s.hidden; return;
     case 0x03: return set16(g.rbx, _s.buttons), set16(g.rcx, snap(_s.x)), set16(g.rdx, snap(_s.y));
     case 0x04:
         _s.x = low(g.rcx), _s.y = low(g.rdx);
+        _warped = true;
         return clamp();
     case 0x05:
     case 0x06: {
@@ -154,6 +181,23 @@ void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
     case 0x08:
         order(low(g.rcx), low(g.rdx), _s.min_y, _s.max_y);
         return clamp();
+    case 0x09: { // Set graphics cursor block (16x16 AND + XOR masks)
+        _s.hot_x = low(g.rbx), _s.hot_y = low(g.rcx);
+        const uint32_t base = linear(g.es.selector, g.rdx);
+        if (_vm.at(base, 64)) {
+            for (uint32_t i = 0; i < 16; ++i) {
+                _s.screen_mask[i] = _vm.get<uint16_t>(base + i * 2u);
+                _s.cursor_mask[i] = _vm.get<uint16_t>(base + 32u + i * 2u);
+            }
+            _s.custom_gfx = true;
+        }
+        return;
+    }
+    case 0x0A: // Set text cursor
+        _s.text_type = static_cast<uint16_t>(g.rbx);
+        _s.text_and = static_cast<uint16_t>(g.rcx);
+        _s.text_xor = static_cast<uint16_t>(g.rdx);
+        return;
     case 0x0B:
         set16(g.rcx, static_cast<uint16_t>(_s.motion_x)), set16(g.rdx, static_cast<uint16_t>(_s.motion_y));
         _s.motion_x = _s.motion_y = 0;
@@ -167,6 +211,11 @@ void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
     }
     case 0x0F:
         if (low(g.rcx) > 0 && low(g.rdx) > 0) _s.ratio_x = static_cast<uint16_t>(g.rcx), _s.ratio_y = static_cast<uint16_t>(g.rdx);
+        return;
+    case 0x10: // Conditional off (exclusion rectangle)
+        order(low(g.rcx), low(g.rsi), _s.ex_x1, _s.ex_x2);
+        order(low(g.rdx), low(g.rdi), _s.ex_y1, _s.ex_y2);
+        _s.exclude_on = true;
         return;
     case 0x13: _s.threshold = static_cast<uint16_t>(g.rdx); return;
     case 0x15: return set16(g.rbx, sizeof(State));

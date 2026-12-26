@@ -173,7 +173,7 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
     static_assert(sizeof(Found) == 33);
     Fcb f = _vm.get<Fcb>(at);
     if (first) f.next = 0;
-    if (first ? !start_search(_directory, f.directory) : !resume_search(f.directory)) return kFailed;
+    if (first ? !start_search(_drives[_cur_drive].cwd, f.directory) : !resume_search(f.directory)) return kFailed;
     for (; f.next < _listing.size(); ++f.next) {
         const Entry& e = _listing[f.next];
         if ((e.attribute & (kHidden | kSystemFile | kDirectory) & ~attribute) || e.name[0] == '.' || !matches(f.name, e.name)) continue;
@@ -205,7 +205,7 @@ uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
     const Name pattern = _vm.get<Name>(at + kNewName);
     std::string directory;
     _listed = ~size_t{0};
-    if (host_path(_directory, directory) != kOk || !list(_directory)) return kFailed;
+    if (host_path(_drives[_cur_drive].cwd, directory) != kOk || !list(_drives[_cur_drive].cwd)) return kFailed;
     bool any = false;
     for (const Entry& e : _listing) {
         if ((e.attribute & kDirectory) || !matches(f.name, e.name)) continue;

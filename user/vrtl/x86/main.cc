@@ -54,7 +54,12 @@ int usage(FILE* to) {
           "DOS programs:\n"
           "      --screen auto|window|term|none   auto shows graphics and text-mode menus on the GPU (or terminal\n"
           "                                  fallback); term draws all text modes on the terminal\n"
-          "      --ems MIB                   expanded memory (8), 0: none\n",
+          "      --ems MIB                   expanded memory (8), 0: none\n"
+          "      --dpmi auto|on|off          DPMI 0.9 host (auto)\n"
+          "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
+          "      --cdrom ISO_OR_DIR          mount a CD-ROM image or directory with MSCDEX\n"
+          "      --cycles N                  throttle DOS CPU to N instructions/ms (0: full speed)\n"
+          "      --mhz N                     throttle DOS CPU to roughly N MHz (0: full speed)\n",
           to);
     return to == stdout ? 0 : 2;
 }
@@ -66,6 +71,11 @@ constexpr option kOptions[] = {
     {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
     {"sound", required_argument, nullptr, 0},
     {"ems", required_argument, nullptr, 0},
+    {"dpmi", required_argument, nullptr, 0},
+    {"drive", required_argument, nullptr, 'D'},
+    {"cdrom", required_argument, nullptr, 0},
+    {"cycles", required_argument, nullptr, 0},
+    {"mhz", required_argument, nullptr, 0},
     {"sysroot", required_argument, nullptr, 'L'},
     {nullptr, 0, nullptr, 0},
 };
@@ -78,7 +88,9 @@ extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
     GuestSpec spec;
     bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false;
-    unsigned long mib = 128, cpus = 1, ems = 8;
+    unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0;
+    int dpmi_mode = 0;
+    std::vector<const char*> drives, cdroms;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
     for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
@@ -90,10 +102,14 @@ extern "C" int main(int argc, char** argv) {
         else if (is("initrd")) initrd = value;
         else if (is("sysroot")) sysroot = value;
         else if (is("software")) software = true;
+        else if (is("drive")) drives.push_back(value);
+        else if (is("cdrom")) cdroms.push_back(value);
+        else if (is("dpmi") && (!strcmp(value, "auto") || !strcmp(value, "on") || !strcmp(value, "off"))) dpmi_mode = value[0] == 'a' ? 0 : value[1] == 'n' ? 1 : -1;
         else if (parse_switch(name, "jit", jit) || spec.parse(name, value)) continue;
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
         else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) custom_mib = true;
-        else if ((is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems))) continue;
+        else if ((is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems)) ||
+                 (is("cycles") && parse_number(name, value, 0, 10'000'000, cycles)) || (is("mhz") && parse_number(name, value, 0, 1000, mhz))) continue;
         else return bad_option(name, value), 2;
     }
     if ((kernel == nullptr) == (optind == argc)) return usage(stderr);
@@ -142,8 +158,19 @@ extern "C" int main(int argc, char** argv) {
         Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
+        if (cycles || mhz) machine.set_cycles(static_cast<uint32_t>(cycles ? cycles : mhz * 400ul));
         if (spec.sound && Sb16::available()) machine.add_sound();
         dos.set_ems(static_cast<uint32_t>(ems));
+        dos.set_dpmi(dpmi_mode);
+        for (const char* drv : drives) {
+            if (!drv[0] || drv[1] != '=' || !drv[2]) return bad_option("drive", drv), 2;
+            std::string path(drv + 2);
+            bool ro = false;
+            if (path.size() > 3 && path.compare(path.size() - 3, 3, ",ro") == 0) path.resize(path.size() - 3), ro = true;
+            if (!dos.add_drive(drv[0], path.c_str(), ro)) return 1;
+        }
+        for (const char* cd : cdroms)
+            if (!dos.add_cdrom(cd)) return 1;
         console.open();
         if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
         const Machine::Stop stop = machine.run();

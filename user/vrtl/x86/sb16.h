@@ -9,6 +9,7 @@
 #include "hw/sb16.h"
 #include "midi.h"
 #include "opl.h"
+#include "pit.h"
 #include "sb_adpcm.h"
 #include "sound_in.h"
 #include "sound_out.h"
@@ -20,7 +21,7 @@ public:
     static constexpr uint16_t kBase = 0x220;
     static constexpr char kBlaster[] = "BLASTER=A220 I5 D1 H5 P330 T6"; // for DOS programs
 
-    Sb16(Vm& vm, Dma& dma);
+    Sb16(Vm& vm, Dma& dma, const Pit* pit = nullptr);
     static bool available() { return SoundOut::available() || Opl::available(); } // the host has something to play it
 
     static bool has(uint16_t port) { return (port >= kBase && port < kBase + hw::kSbPorts) || (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) || Mpu401::has(port); }
@@ -31,6 +32,8 @@ public:
     bool opl_timers_active() const { return _opl.timers_active(); }
     bool dma_active() const { return _active && _transfer.on && !_transfer.paused; }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
+    void covox_write(uint8_t v, uint64_t now);
+    void notify_speaker(uint64_t now);
 
     // Plays until now. The next call is due when a block ends.
     void run(uint64_t now);
@@ -68,15 +71,17 @@ private:
     int32_t gain(uint32_t source, uint32_t side) const; // source: the register of its left side
 
     Dma& _dma;
+    const Pit* _pit = nullptr;
     SoundOut _out;
     Opl _opl;
     MidiPort _midi;
     SoundIn _in;
     Mpu401 _mpu{_midi};
     SbAdpcm _adpcm;
-    uint64_t _now = 0, _time = 0, _last_sound = 0, _end_grace_until = 0; // _time: played until then
+    uint64_t _now = 0, _time = 0, _last_sound = 0, _end_grace_until = 0, _covox_until = 0; // _time: played until then
     bool _active = false;
     uint32_t _rate = 0; // of the output
+    int32_t _covox_level = 0;
 
     usr::ByteQueue _answers;
     uint8_t _last_answer = 0, _command = 0, _args[4] = {}, _test = 0;

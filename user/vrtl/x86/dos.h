@@ -95,6 +95,7 @@ private:
     void draw(uint8_t page, uint8_t c, uint8_t color, uint32_t row, uint32_t column);
     void scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left, uint32_t bottom, uint32_t right, bool down);
     void teletype(uint8_t c, uint8_t color);
+    void ansi_exec(uint8_t cmd);
     void keyboard_irq();
     void push_key(uint16_t code);
     void system();
@@ -114,6 +115,9 @@ private:
     uint16_t _vbe_mode = 0;           // or 0
     uint64_t _wait_until = 0;
     std::vector<uint8_t> _escape;
+    uint8_t _ansi_state = 0, _ansi_attr = 0x07, _ansi_nparams = 0;
+    uint16_t _ansi_params[8]{}, _ansi_saved = 0;
+    bool _ansi_used = false;
     std::vector<Disk> _disks;
     Mouse _mouse{_vm};
     uint8_t _disk_status = 0;
@@ -128,6 +132,9 @@ public:
     bool start(Machine& machine, const char* path, int argc, char** argv);
     int exit_code() const { return _exit_code; }
     void set_ems(uint32_t mib) { _ems_mib = mib; } // before start()
+    void set_dpmi(int mode) { _dpmi_mode = mode; } // -1=off, 0=auto, 1=on
+    bool add_drive(char letter, const char* path, bool read_only = false, bool is_cd = false);
+    bool add_cdrom(const char* path);
 
     bool protected_mode() const override { return _dpmi.protected_mode(); }
     bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
@@ -146,10 +153,20 @@ private:
         kIsCurrent = 16, kOtherDevice = 17, kNoMoreFiles = 18, kExists = 80,
     };
     struct File {
-        enum Kind : uint8_t { kFree, kConsole, kNull, kHost } kind = kFree;
+        enum Kind : uint8_t { kFree, kConsole, kNull, kHost, kIso } kind = kFree;
         int fd = -1;
         uint32_t refs = 0;
         std::string path; // of the host
+        uint8_t iso_drive = 0;
+        uint32_t iso_offset = 0, iso_size = 0, iso_pos = 0;
+    };
+    struct Drive {
+        std::string root;
+        std::string cwd = "\\";
+        int dir_fd = -1;
+        int iso_fd = -1;
+        uint32_t iso_root_lba = 0, iso_root_size = 0;
+        bool mounted = false, read_only = false, is_cd = false;
     };
     struct Frame { // of a process: its last call of DOS
         abi::x86::VmRegs regs;
@@ -198,9 +215,12 @@ private:
     void end(uint8_t code, uint8_t how, uint32_t keep = 0);
 
     // Files
-    bool canonical(const std::string& name, std::string& out) const; // \DIR\FILE.EXT
-    uint16_t host_path(const std::string& name, std::string& out, bool create = false) const;
-    int open_host(const std::string& host, int flags, uint16_t& error) const;
+    bool canonical(const std::string& name, std::string& out, uint8_t* drive_out = nullptr) const; // \DIR\FILE.EXT
+    uint16_t host_path(const std::string& name, std::string& out, bool create = false, uint8_t* drive_out = nullptr) const;
+    int open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive = 2) const;
+    bool iso_lookup(uint8_t drive, const std::string& canon, uint32_t& lba, uint32_t& size, bool& is_dir) const;
+    bool iso_list(uint8_t drive, const std::string& canon);
+    bool mscdex();
     static uint16_t dos_error();
     File* file(uint16_t handle);
     uint16_t jft(uint16_t psp, uint32_t& at) const;
@@ -230,18 +250,20 @@ private:
     Xms _xms{_vm, _high};
     Ems _ems{_vm};
     uint32_t _ems_mib = 0;
+    int _dpmi_mode = 0;
+    Drive _drives[26]{};
+    uint8_t _cur_drive = 2; // C:
+    std::vector<std::string> _extra_env;
     std::vector<File> _files;
     std::vector<Frame> _frames;
     std::vector<std::string> _searched; // directories, whose number a search keeps in the program's memory
     std::vector<Entry> _listing;        // of the last one
     std::vector<LongSearch> _long_searches;
-    bool _long = false; // names are taken as they are, not cut to what DOS has
+    bool _long = false, _umb_link = false; // names are taken as they are, not cut to what DOS has
     size_t _listed = ~size_t{0}, _searched_next = 0;
-    std::string _directory = "\\";
     std::string _line, _input; // being typed; typed and not yet read
     size_t _input_at = 0;
     uint16_t _psp = 0, _dta[2] = {}, _last_error = 0, _child_code = 0, _strategy = 0;
-    int _root_fd = -1;
     int _exit_code = -1;
 };
 

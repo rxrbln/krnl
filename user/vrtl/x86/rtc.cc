@@ -20,19 +20,41 @@ void Rtc::set_memory(uint64_t ram_bytes) {
     _ram[0x30] = static_cast<uint8_t>(ext_kib), _ram[0x31] = static_cast<uint8_t>(ext_kib >> 8);
 }
 
-void Rtc::io(uint16_t port, bool in, uint8_t& v) {
+void Rtc::schedule(uint64_t now) {
+    constexpr uint8_t kPie = 0x40;
+    const uint8_t rs = _reg_a & 0x0Fu;
+    if (!(_reg_b & kPie) || rs == 0) {
+        _next_pie = kNever;
+        return;
+    }
+    const uint32_t shift = rs < 3u ? 3u : rs; // minimum 8192 Hz (clamp 1..2 to 3 as hardware does for 128..8192 Hz)
+    const uint64_t period_ns = (uint64_t{1} << (shift - 1u)) * 1'000'000'000ull / 32768ull;
+    _next_pie = (now ? now : now_ns()) + period_ns;
+}
+
+bool Rtc::tick(uint64_t now) {
+    if (now < _next_pie) return false;
+    _reg_c |= 0xC0u; // IRQF | PF
+    _irq = true;
+    schedule(now);
+    return true;
+}
+
+void Rtc::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (port == kCmosIndex) {
         if (in) v = 0xFF;
         else _index = v & 0x7Fu;
         return;
     }
     if (!in) {
-        _ram[_index] = v;
+        if (_index == kRtcRegA) _reg_a = v & 0x7Fu, schedule(now);
+        else if (_index == kRtcRegB) _reg_b = v, schedule(now);
+        else if (_index != kRtcRegC && _index != kRtcRegD) _ram[_index] = v;
         return;
     }
-    const time_t now = time(nullptr);
+    const time_t sec = time(nullptr);
     tm t{};
-    gmtime_r(&now, &t);
+    gmtime_r(&sec, &t);
     auto bcd = [](int n) { return static_cast<uint8_t>(n / 10 << 4 | n % 10); };
     switch (_index) {
     case kRtcSeconds: v = bcd(t.tm_sec); return;
@@ -41,9 +63,9 @@ void Rtc::io(uint16_t port, bool in, uint8_t& v) {
     case kRtcDay: v = bcd(t.tm_mday); return;
     case kRtcMonth: v = bcd(t.tm_mon + 1); return;
     case kRtcYear: v = bcd(t.tm_year % 100); return;
-    case kRtcRegA: v = 0x26; return; // 32768 Hz, not updating
-    case kRtcRegB: v = kRtcB24h; return;
-    case kRtcRegC: v = 0; return;
+    case kRtcRegA: v = _reg_a; return;
+    case kRtcRegB: v = _reg_b; return;
+    case kRtcRegC: v = _reg_c, _reg_c = 0, _irq = false; return;
     case kRtcRegD: v = kRtcDValid; return;
     default: v = _ram[_index]; return;
     }

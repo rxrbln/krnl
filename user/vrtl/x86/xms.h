@@ -29,7 +29,11 @@ private:
     enum Error : uint8_t {
         kOk = 0, kNotImplemented = 0x80, kHmaInUse = 0x91, kHmaNotAllocated = 0x93, kNoMemory = 0xA0, kNoHandles = 0xA1, kBadHandle = 0xA2, kBadSourceHandle = 0xA3,
         kBadSourceOffset = 0xA4, kBadDestHandle = 0xA5, kBadDestOffset = 0xA6, kBadLength = 0xA7, kNotLocked = 0xAA, kLocked = 0xAB, kLockOverflow = 0xAC, kLockFails = 0xAD,
-        kNoUmbs = 0xB1, kBadUmb = 0xB2,
+        kSmallerUmb = 0xB0, kNoUmbs = 0xB1, kBadUmb = 0xB2,
+    };
+    struct Umb {
+        uint16_t seg = 0, size = 0;
+        bool used = false;
     };
     struct Handle {
         bool used = false;
@@ -47,6 +51,10 @@ private:
     uint8_t carry_out(abi::x86::VmRegs& g, bool& status);
     uint8_t allocate(uint64_t kib, uint64_t& dx);
     uint8_t resize(Handle& h, uint64_t kib);
+    uint8_t umb_alloc(uint16_t want, uint64_t& bx, uint64_t& dx);
+    uint8_t umb_free(uint16_t seg);
+    uint8_t umb_resize(uint16_t seg, uint16_t want, uint64_t& dx);
+    void umb_merge();
     uint8_t move(const Move& m);
     uint8_t* place(uint16_t handle, uint32_t offset, uint32_t bytes, uint8_t bad_handle, uint8_t& error, uint64_t* gpa_out = nullptr);
     uint32_t free_handles() const;
@@ -58,6 +66,7 @@ private:
     Vm& _vm;
     HighMemory& _memory;
     std::vector<Handle> _handles; // 0 is none
+    std::vector<Umb> _umbs;       // 64 KiB UMB pool at 0xE000..0xEFFF (above EMS frame 0xD000, below ROM 0xF000)
     uint64_t _dirty_gpa = 0, _dirty_bytes = 0;
     bool _installed = false, _hma_used = false;
 };

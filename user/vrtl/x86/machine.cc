@@ -19,9 +19,9 @@ namespace vrtl {
 
 using namespace hw;
 
-constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqAux = 12, kIrqFpu = 13;
+constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqRtc = 8, kIrqAux = 12, kIrqFpu = 13;
 constexpr uint32_t kTimerPin = 2; // of the I/O APIC
-constexpr uint16_t kPort92 = 0x92, kFpuBusy = 0xF0;
+constexpr uint16_t kPort92 = 0x92, kFpuBusy = 0xF0, kGameport = 0x201, kLpt1Base = 0x378;
 
 Machine::Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware, Screen* screen) : _vm(vm), _console(console), _pci(pci), _firmware(firmware), _screen(screen) {
     _cpus.push(new Cpu(*this, vm, 0));
@@ -47,7 +47,7 @@ void Machine::translate(bool on) {
     for (Cpu* c : _cpus) c->interpreter().translate(on && cpus() == 1);
 }
 
-void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma); }
+void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma, &_pit); }
 
 // --- Interrupts ---
 
@@ -60,6 +60,7 @@ void Machine::update_lines() {
     if (!_pics.in_service(kIrqKbd)) _ps2.next_key();
     set_irq(kIrqKbd, _ps2.irq());
     set_irq(kIrqUart, _uart.irq());
+    set_irq(kIrqRtc, _rtc.irq());
     set_irq(kIrqAux, _ps2.aux_irq() || _mouse_irq);
     if (_sound) set_irq(_sound->irq_line(), _sound->irq());
     uint32_t pci = 0;
@@ -75,6 +76,7 @@ void Machine::update_lines() {
 
 uint64_t Machine::update_deadlines() {
     uint64_t due = _pit.next_irq();
+    if (_rtc.next_irq() < due) due = _rtc.next_irq();
     if (_sound && _sound->due() < due) due = _sound->due();
     __atomic_store_n(&_next_tick_ns, due, __ATOMIC_RELEASE);
     return due;
@@ -107,6 +109,7 @@ bool Machine::tick_slow(uint64_t now, uint64_t& due) {
         set_irq(kIrqTimer, false);
         set_irq(kIrqTimer, true);
     }
+    if (_rtc.tick(now)) set_irq(kIrqRtc, true);
     if (_sound) _sound->run(now);
     if (!_apic) update_lines(); // keys come without a port being used
     due = update_deadlines();
@@ -258,7 +261,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
             else if (!(in && _sound && Sb16::is_opl(p) && !_sound->opl_timers_active())) other_touched = true;
             if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
             if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
-            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || (_sound && Sb16::has(p)))) || (_sound && Dma::has(p))) deadline_touched = true;
+            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p))) deadline_touched = true;
         }
         window_changed = vga_touched && !in && update_window();
         if (other_touched) {
@@ -312,7 +315,32 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (port == kCmosIndex || port == kCmosData) {
-        _rtc.io(port, in, v);
+        _rtc.io(port, in, v, now_ns());
+        return true;
+    }
+    if (port == kGameport) {
+        const uint64_t now = now_ns();
+        if (!in) _joy_start = now;
+        else {
+            // Centered analog joystick discharges in ~550 us; buttons bits 7..4 active-low (1 = unpressed).
+            const uint8_t axes = _joy_start && now >= _joy_start && (now - _joy_start) < 550'000u ? 0x0Fu : 0x00u;
+            v = static_cast<uint8_t>(0xF0u | axes);
+        }
+        return true;
+    }
+    if (port >= kLpt1Base && port <= kLpt1Base + 2u) {
+        if (port == kLpt1Base) {
+            if (in) v = _lpt_data;
+            else {
+                _lpt_data = v;
+                if (_sound) _sound->covox_write(v, now_ns());
+            }
+        } else if (port == kLpt1Base + 1u) {
+            if (in) v = 0xDFu; // printer/Disney Sound Source ready (not busy, FIFO not full)
+        } else {
+            if (in) v = _lpt_ctrl;
+            else _lpt_ctrl = v;
+        }
         return true;
     }
     if (Vga::has(port)) {
@@ -350,7 +378,12 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     }
     if (!in && port == kAcpiResetPort && (v & 4u)) stop(Stop::kReset);
     if (_pics.io(port, in, v)) return true;
-    if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) return _pit.io(port, in, v, now_ns());
+    if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) {
+        const uint64_t now = now_ns();
+        const bool ok = _pit.io(port, in, v, now);
+        if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(now);
+        return ok;
+    }
     return false;
 }
 

@@ -10,9 +10,25 @@ using namespace hw;
 
 constexpr uint64_t kNsPerSecond = 1'000'000'000;
 
-Sb16::Sb16(Vm& vm, Dma& dma) : _dma(dma), _out(vm.ring()) {
+Sb16::Sb16(Vm& vm, Dma& dma, const Pit* pit) : _dma(dma), _pit(pit), _out(vm.ring()) {
     _mixer[kSbMixerIrq] = 0x02, _mixer[kSbMixerDma] = 0x22; // interrupt 5, channels 1 and 5
     mixer_defaults();
+}
+
+void Sb16::covox_write(uint8_t v, uint64_t now) {
+    _now = now;
+    _covox_level = (static_cast<int32_t>(v) - 128) * 192;
+    _covox_until = now + kNsPerSecond / 4;
+    if (!_active) activate(_rate ? _rate : 22050u);
+    _last_sound = now;
+}
+
+void Sb16::notify_speaker(uint64_t now) {
+    _now = now;
+    if (_pit && _pit->speaker_on()) {
+        if (!_active) activate(_rate ? _rate : 22050u);
+        _last_sound = now;
+    }
 }
 
 // --- Ports ---
@@ -470,11 +486,27 @@ void Sb16::run(uint64_t now) {
     if (!ending && dt < (64ull * kNsPerSecond) / (_rate ? _rate : 22050u)) return;
     const uint32_t want = _out.frames_in(dt);
     const uint32_t todo = want < max_frames ? want : max_frames;
+    const bool mix_spk = _pit && _pit->speaker_on();
+    const bool mix_covox = _covox_until && now < _covox_until;
     int16_t samples[256 * 2];
     constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
+    uint64_t cur_t = _time;
+    const uint64_t step_ns = _rate ? kNsPerSecond / _rate : 45351u;
     for (uint32_t left = todo; left;) {
         const uint32_t n = left < kMost ? left : kMost;
         make(samples, n);
+        if (mix_spk || mix_covox) {
+            const int32_t cv = mix_covox ? _covox_level : 0;
+            for (uint32_t k = 0; k < n; ++k, cur_t += step_ns) {
+                const int32_t extra = cv + (mix_spk ? _pit->speaker_sample(cur_t) : 0);
+                for (uint32_t s = 0; s < 2; ++s) {
+                    int32_t v = samples[k * 2u + s] + extra;
+                    if (v > 32767) v = 32767;
+                    else if (v < -32768) v = -32768;
+                    samples[k * 2u + s] = static_cast<int16_t>(v);
+                }
+            }
+        }
         _out.play(samples, n);
         left -= n;
     }
@@ -484,7 +516,7 @@ void Sb16::run(uint64_t now) {
         _last_sound = now;
         return;
     }
-    if (_transfer.on && !_transfer.paused) _last_sound = now;
+    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_covox) _last_sound = now;
     if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
 

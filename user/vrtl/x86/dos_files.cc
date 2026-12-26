@@ -8,6 +8,7 @@
 #include "libc/dirent.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/stdio.h"
 #include "libc/string.h"
 #include "libc/strings.h"
 #include "libc/sys/stat.h"
@@ -45,7 +46,192 @@ void dos_time(time_t when, uint16_t& time, uint16_t& date) {
 Dos::~Dos() {
     for (File& f : _files)
         if (f.kind == File::kHost) close(f.fd);
-    if (_root_fd >= 0) close(_root_fd);
+    for (Drive& d : _drives) {
+        if (d.dir_fd >= 0) close(d.dir_fd);
+        if (d.iso_fd >= 0) close(d.iso_fd);
+    }
+}
+
+bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
+    const uint8_t idx = static_cast<uint8_t>(upper(letter) - 'A');
+    if (idx >= 26 || !path || !*path) return false;
+    Drive& d = _drives[idx];
+    if (d.dir_fd >= 0) close(d.dir_fd), d.dir_fd = -1;
+    if (d.iso_fd >= 0) close(d.iso_fd), d.iso_fd = -1;
+    d = Drive{};
+    struct stat st{};
+    if (stat(path, &st) != 0) {
+        fprintf(stderr, "vrtl: cannot mount %c: at %s: %s\n", 'A' + idx, path, strerror(errno));
+        return false;
+    }
+    if (S_ISREG(st.st_mode) && is_cd) {
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return fprintf(stderr, "vrtl: cannot open ISO %s: %s\n", path, strerror(errno)), false;
+        uint8_t pvd[2048]{};
+        if (pread(fd, pvd, sizeof(pvd), 16 * 2048) != sizeof(pvd) || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
+            close(fd);
+            return fprintf(stderr, "vrtl: %s is not a valid ISO-9660 image\n", path), false;
+        }
+        uint32_t root_lba = 0, root_size = 0;
+        memcpy(&root_lba, pvd + 158, 4);
+        memcpy(&root_size, pvd + 166, 4);
+        d.root = path, d.iso_fd = fd, d.iso_root_lba = root_lba, d.iso_root_size = root_size;
+        d.mounted = true, d.read_only = true, d.is_cd = true;
+        return true;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "vrtl: %s is not a directory\n", path);
+        return false;
+    }
+    const int fd = ::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return fprintf(stderr, "vrtl: cannot open %s: %s\n", path, strerror(errno)), false;
+    d.root = path;
+    while (d.root.size() > 1u && d.root.back() == '/') d.root.pop_back();
+    d.dir_fd = fd, d.mounted = true, d.read_only = read_only || is_cd, d.is_cd = is_cd;
+    return true;
+}
+
+bool Dos::add_cdrom(const char* path) {
+    for (uint8_t d = 3; d < 26; ++d)
+        if (!_drives[d].mounted) return add_drive(static_cast<char>('A' + d), path, true, true);
+    return false;
+}
+
+bool Dos::iso_lookup(uint8_t drive, const std::string& canon, uint32_t& lba, uint32_t& size, bool& is_dir) const {
+    if (drive >= 26 || _drives[drive].iso_fd < 0) return false;
+    const Drive& d = _drives[drive];
+    lba = d.iso_root_lba, size = d.iso_root_size, is_dir = true;
+    if (canon == "\\") return true;
+    for (size_t at = 1; at < canon.size();) {
+        size_t end = canon.find('\\', at);
+        if (end == std::string::npos) end = canon.size();
+        const std::string want = canon.substr(at, end - at);
+        at = end + 1;
+        if (!is_dir || size > (4u << 20)) return false;
+        std::vector<uint8_t> buf(size);
+        if (pread(d.iso_fd, buf.data(), size, static_cast<off_t>(lba) * 2048) != static_cast<ssize_t>(size)) return false;
+        bool found = false;
+        for (size_t off = 0; off < size;) {
+            const uint8_t rec_len = buf[off];
+            if (!rec_len) {
+                off = (off + 2048u) & ~2047u;
+                continue;
+            }
+            if (off + rec_len > size || rec_len < 34) break;
+            const uint8_t id_len = buf[off + 32];
+            if (33u + id_len <= rec_len && !(id_len == 1 && (buf[off + 33] == 0 || buf[off + 33] == 1))) {
+                std::string name(reinterpret_cast<const char*>(&buf[off + 33]), id_len);
+                if (const size_t semi = name.find(';'); semi != std::string::npos) name.resize(semi);
+                if (!name.empty() && name.back() == '.') name.pop_back();
+                if (!strcasecmp(name.c_str(), want.c_str())) {
+                    memcpy(&lba, &buf[off + 2], 4);
+                    memcpy(&size, &buf[off + 10], 4);
+                    is_dir = (buf[off + 25] & 2u) != 0;
+                    found = true;
+                    break;
+                }
+            }
+            off += rec_len;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+bool Dos::iso_list(uint8_t drive, const std::string& canon) {
+    uint32_t lba = 0, size = 0;
+    bool is_dir = false;
+    if (!iso_lookup(drive, canon, lba, size, is_dir) || !is_dir || size > (4u << 20)) return false;
+    const Drive& d = _drives[drive];
+    std::vector<uint8_t> buf(size);
+    if (pread(d.iso_fd, buf.data(), size, static_cast<off_t>(lba) * 2048) != static_cast<ssize_t>(size)) return false;
+    for (size_t off = 0; off < size;) {
+        const uint8_t rec_len = buf[off];
+        if (!rec_len) {
+            off = (off + 2048u) & ~2047u;
+            continue;
+        }
+        if (off + rec_len > size || rec_len < 34) break;
+        const uint8_t id_len = buf[off + 32];
+        if (33u + id_len <= rec_len) {
+            std::string name;
+            if (id_len == 1 && buf[off + 33] == 0) name = ".";
+            else if (id_len == 1 && buf[off + 33] == 1) name = "..";
+            else {
+                name.assign(reinterpret_cast<const char*>(&buf[off + 33]), id_len);
+                if (const size_t semi = name.find(';'); semi != std::string::npos) name.resize(semi);
+                if (!name.empty() && name.back() == '.') name.pop_back();
+            }
+            if (!((name == "." || name == "..") && canon == "\\")) {
+                Entry x{};
+                const std::string alias = (name == "." || name == "..") ? name : dos_alias(name.c_str());
+                memcpy(x.name, alias.c_str(), alias.size() < sizeof(x.name) ? alias.size() : sizeof(x.name) - 1u);
+                x.host = name;
+                const bool dir = (buf[off + 25] & 2u) != 0;
+                x.attribute = static_cast<uint8_t>((dir ? 0x10u : 0x20u) | 1u); // read-only
+                uint32_t fsz = 0;
+                memcpy(&fsz, &buf[off + 10], 4);
+                x.size = dir ? 0u : fsz;
+                _listing.push_back(x);
+            }
+        }
+        off += rec_len;
+    }
+    return true;
+}
+
+bool Dos::mscdex() {
+    const uint16_t ax = static_cast<uint16_t>(_g->rax);
+    if ((ax & 0xFF00u) != 0x1500u) return false;
+    uint16_t count = 0, first = 0;
+    for (uint8_t d = 0; d < 26; ++d)
+        if (_drives[d].mounted && _drives[d].is_cd) {
+            if (!count) first = d;
+            ++count;
+        }
+    if (!count) return false;
+    switch (ax & 0xFFu) {
+    case 0x00: return set16(_g->rbx, count), set16(_g->rcx, first), true;
+    case 0x0B: {
+        const uint16_t d = static_cast<uint16_t>(_g->rcx);
+        set16(_g->rbx, 0xADAD);
+        set16(_g->rax, d < 26 && _drives[d].mounted && _drives[d].is_cd ? 1 : 0);
+        return true;
+    }
+    case 0x0C: return set16(_g->rbx, 0x0219), true; // MSCDEX 2.25
+    case 0x0D: {
+        uint32_t at = linear(_g->es.selector, _g->rbx);
+        for (uint8_t d = 0; d < 26; ++d)
+            if (_drives[d].mounted && _drives[d].is_cd) _vm.put(at++, d);
+        return true;
+    }
+    case 0x08: { // Absolute CD-ROM sector read (2048-byte sectors)
+        const uint16_t d = static_cast<uint16_t>(_g->rcx);
+        if (d >= 26 || _drives[d].iso_fd < 0) return set16(_g->rax, kBadDrive), set_flag(kEflagsCf, true), true;
+        const uint32_t sector = (static_cast<uint32_t>(_g->rsi) << 16) | static_cast<uint16_t>(_g->rdi);
+        const uint32_t nsec = static_cast<uint16_t>(_g->rdx);
+        const uint32_t bytes = nsec * 2048u;
+        uint8_t* const dst = _vm.at(linear(_g->es.selector, _g->rbx), bytes);
+        if (!dst || pread(_drives[d].iso_fd, dst, bytes, static_cast<off_t>(sector) * 2048) != static_cast<ssize_t>(bytes))
+            return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
+        return set_flag(kEflagsCf, false), true;
+    }
+    case 0x10: { // Send device driver request
+        const uint32_t req = linear(_g->es.selector, _g->rbx);
+        if (!_vm.at(req, 18)) return set_flag(kEflagsCf, true), true;
+        const uint8_t cmd = _vm.get<uint8_t>(req + 2u);
+        if (cmd == 3) { // IOCTL_INPUT
+            const uint32_t xfer = linear(_vm.get<uint16_t>(req + 16u), _vm.get<uint16_t>(req + 14u));
+            const uint8_t sub = _vm.get<uint8_t>(xfer);
+            if (sub == 6) _vm.put(xfer + 1u, uint32_t{0x00000210u}); // door closed, data+audio
+            else if (sub == 9) _vm.put(xfer + 1u, uint8_t{1});       // media not changed
+            else if (sub == 10) _vm.put(xfer + 1u, uint8_t{1}), _vm.put(xfer + 2u, uint8_t{1}), _vm.put(xfer + 3u, uint32_t{0x00050000u}); // 1 track
+        }
+        _vm.put(req + 3u, uint16_t{0x0100u}); // DONE
+        return set_flag(kEflagsCf, false), true;
+    }
+    default: return set_flag(kEflagsCf, false), true;
+    }
 }
 
 uint16_t Dos::dos_error() {
@@ -58,14 +244,20 @@ uint16_t Dos::dos_error() {
     }
 }
 
-bool Dos::canonical(const std::string& name, std::string& out) const {
+bool Dos::canonical(const std::string& name, std::string& out, uint8_t* drive_out) const {
     size_t at = 0;
+    uint8_t drv = _cur_drive;
     if (name.size() > 1 && name[1] == ':') {
-        if (upper(name[0]) != 'C') return false;
+        const char u = upper(name[0]);
+        if (u < 'A' || u > 'Z') return false;
+        drv = static_cast<uint8_t>(u - 'A');
         at = 2;
     }
+    if (drv >= 26 || !_drives[drv].mounted) return false;
+    if (drive_out) *drive_out = drv;
     const bool absolute = at < name.size() && (name[at] == '\\' || name[at] == '/');
-    std::string path = absolute || _directory == "\\" ? std::string() : _directory;
+    const std::string& cwd = _drives[drv].cwd;
+    std::string path = absolute || cwd == "\\" ? std::string() : cwd;
     while (at < name.size()) {
         size_t end = name.find_first_of("\\/", at);
         if (end == std::string::npos) end = name.size();
@@ -93,10 +285,13 @@ bool Dos::canonical(const std::string& name, std::string& out) const {
 }
 
 // The file whatever the case of its name; a new one gets small letters.
-uint16_t Dos::host_path(const std::string& name, std::string& out, bool create) const {
+uint16_t Dos::host_path(const std::string& name, std::string& out, bool create, uint8_t* drive_out) const {
     std::string path;
-    if (!canonical(name, path)) return kNoPath;
-    out = ".";
+    uint8_t drv = _cur_drive;
+    if (!canonical(name, path, &drv)) return kNoPath;
+    if (drive_out) *drive_out = drv;
+    if (_drives[drv].iso_fd >= 0) return kDenied;
+    out = _drives[drv].root;
     for (size_t at = 1; at < path.size();) {
         size_t end = path.find('\\', at);
         if (end == std::string::npos) end = path.size();
@@ -187,8 +382,14 @@ uint16_t Dos::close_handle(uint16_t handle) {
     return kOk;
 }
 
-int Dos::open_host(const std::string& host, int flags, uint16_t& error) const {
-    if (_root_fd < 0 || host.size() <= 2 || host[0] != '.' || host[1] != '/') {
+int Dos::open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive) const {
+    if (drive >= 26 || _drives[drive].dir_fd < 0) {
+        error = kDenied;
+        return -1;
+    }
+    const int root_fd = _drives[drive].dir_fd;
+    const std::string& root = _drives[drive].root;
+    if (host.size() <= root.size() + 1u || host.compare(0, root.size(), root) != 0 || host[root.size()] != '/') {
         error = kDenied;
         return -1;
     }
@@ -197,15 +398,15 @@ int Dos::open_host(const std::string& host, int flags, uint16_t& error) const {
 #else
     constexpr int kNoFollow = 0;
 #endif
-    int dir = _root_fd;
-    const char* p = host.c_str() + 2;
+    int dir = root_fd;
+    const char* p = host.c_str() + root.size() + 1u;
     std::string leaf;
     for (;;) {
         const char* slash = strchr(p, '/');
         if (!slash) {
             leaf.assign(p);
             if (leaf.empty() || leaf == "." || leaf == "..") {
-                if (dir != _root_fd) close(dir);
+                if (dir != root_fd) close(dir);
                 error = kDenied;
                 return -1;
             }
@@ -213,13 +414,13 @@ int Dos::open_host(const std::string& host, int flags, uint16_t& error) const {
         }
         const std::string comp(p, static_cast<size_t>(slash - p));
         if (comp.empty() || comp == "." || comp == "..") {
-            if (dir != _root_fd) close(dir);
+            if (dir != root_fd) close(dir);
             error = kDenied;
             return -1;
         }
         const int next = openat(dir, comp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
         const int saved = errno;
-        if (dir != _root_fd) close(dir);
+        if (dir != root_fd) close(dir);
         if (next < 0) {
             errno = saved;
             error = dos_error();
@@ -232,7 +433,7 @@ int Dos::open_host(const std::string& host, int flags, uint16_t& error) const {
     const int open_flags = (flags & ~O_TRUNC) | O_CLOEXEC | kNoFollow;
     const int fd = openat(dir, leaf.c_str(), open_flags, 0666);
     const int saved = errno;
-    if (dir != _root_fd) close(dir);
+    if (dir != root_fd) close(dir);
     if (fd < 0) {
         errno = saved;
         error = dos_error();
@@ -259,13 +460,26 @@ uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_
     if (const Device d = device(name, _ems.installed())) {
         f.kind = d == kCon ? File::kConsole : File::kNull;
     } else {
-        if (const uint16_t error = host_path(name, f.path, flags & O_CREAT)) return error;
-        struct stat st{};
-        if (lstat(f.path.c_str(), &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) return kDenied;
-        const int open_flags = flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK;
-        uint16_t error = kOk;
-        f.fd = open_host(f.path, open_flags, error);
-        if (f.fd < 0) return error;
+        std::string canon;
+        uint8_t drv = _cur_drive;
+        if (!canonical(name, canon, &drv)) return kNoPath;
+        if (_drives[drv].iso_fd >= 0) {
+            if ((flags & (O_CREAT | O_TRUNC)) || mode != 0) return kDenied;
+            uint32_t lba = 0, sz = 0;
+            bool is_dir = false;
+            if (!iso_lookup(drv, canon, lba, sz, is_dir)) return kNoFile;
+            if (is_dir) return kDenied;
+            f.kind = File::kIso, f.iso_drive = drv, f.iso_offset = lba * 2048u, f.iso_size = sz, f.iso_pos = 0;
+        } else {
+            if (_drives[drv].read_only && ((flags & (O_CREAT | O_TRUNC)) || mode != 0)) return kDenied;
+            if (const uint16_t error = host_path(name, f.path, flags & O_CREAT, &drv)) return error;
+            struct stat st{};
+            if (lstat(f.path.c_str(), &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) return kDenied;
+            const int open_flags = flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK;
+            uint16_t error = kOk;
+            f.fd = open_host(f.path, open_flags, error, drv);
+            if (f.fd < 0) return error;
+        }
     }
     for (index = 0; index < _files.size() && _files[index].kind != File::kFree;) ++index;
     if (index >= 0xFF) {
@@ -297,12 +511,23 @@ void Dos::extended_open() {
 }
 
 void Dos::read_file() {
-    const File* f = file(static_cast<uint16_t>(_g->rbx));
+    File* f = file(static_cast<uint16_t>(_g->rbx));
     const uint32_t at = linear(_g->ds.selector, _g->rdx), want = static_cast<uint16_t>(_g->rcx);
     uint8_t* to = _vm.at(at, want);
     if (!f) return fail(kBadHandle);
     if (!to) return fail(kDenied);
     if (f->kind == File::kNull || !want) return result(0);
+    if (f->kind == File::kIso) {
+        if (f->iso_pos >= f->iso_size) return result(0);
+        const uint32_t avail = f->iso_size - f->iso_pos;
+        const uint32_t n = want < avail ? want : avail;
+        const ssize_t r = pread(_drives[f->iso_drive].iso_fd, to, n, static_cast<off_t>(f->iso_offset + f->iso_pos));
+        if (r < 0) return fail(kDenied);
+        f->iso_pos += static_cast<uint32_t>(r);
+        if (r && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, static_cast<uint32_t>(r));
+        return result(static_cast<uint16_t>(r));
+    }
+    if (f->kind == File::kIso) return fail(kDenied);
     if (f->kind == File::kHost) {
         uint32_t n = 0;
         for (ssize_t r = 0; n < want && (r = read(f->fd, to + n, want - n)) != 0; n += static_cast<uint32_t>(r))
@@ -353,6 +578,7 @@ void Dos::write_file() {
     const uint8_t* from = _vm.at(linear(_g->ds.selector, _g->rdx), n);
     if (!f) return fail(kBadHandle);
     if (!from) return fail(kDenied);
+    if (f->kind == File::kIso) return fail(kDenied);
     if (f->kind == File::kHost) {
         if (!n) return answer(ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)) == 0 ? kOk : kDenied), set16(_g->rax, 0);
         uint32_t done = 0;
@@ -390,7 +616,8 @@ void Dos::device_control() {
     case 0x06: {
         uint16_t code = 0;
         bool ready = f->kind != File::kConsole || !_console.is_terminal() || !_input.empty() || key(false, code);
-        if (f->kind == File::kHost) {
+        if (f->kind == File::kIso) return fail(kDenied);
+    if (f->kind == File::kHost) {
             const off_t now = lseek(f->fd, 0, SEEK_CUR);
             struct stat st{};
             ready = fstat(f->fd, &st) == 0 && now < st.st_size;
@@ -418,6 +645,7 @@ void Dos::file_time() {
     t.tm_year = 80 + (date >> 9), t.tm_mon = (date >> 5 & 15) - 1, t.tm_mday = date & 31;
     t.tm_hour = time >> 11, t.tm_min = time >> 5 & 63, t.tm_sec = (time & 31) * 2, t.tm_isdst = -1;
     const timeval when{mktime(&t), 0}, times[2] = {when, when};
+    if (f->kind == File::kIso) return fail(kDenied);
     if (f->kind == File::kHost) {
         if (f->fd < 0 || f->path.empty() || f->path == ".") return fail(kDenied);
         struct stat st{}, fd_st{};

@@ -10,6 +10,7 @@
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/strings.h"
 #include "libc/sys/stat.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -19,14 +20,11 @@ namespace vrtl {
 using namespace hw;
 
 bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
-    if (_root_fd < 0) _root_fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (_root_fd < 0) {
-        fprintf(stderr, "vrtl: cannot open current directory: %s\n", strerror(errno));
-        return false;
-    }
+    if (!_drives[2].mounted && !add_drive('C', ".")) return false;
     install(machine);
     _ems.install(_ems_mib);
-    if (Dpmi::wanted(_vm.caps())) _dpmi.install(machine);
+    const bool want_dpmi = _dpmi_mode > 0 || (_dpmi_mode == 0 && Dpmi::wanted(_vm.caps()));
+    if (want_dpmi) _dpmi.install(machine);
     if (_vm.ram_size() > kRealMemory) _xms.install();
     _extended = false; // XMS has it
     _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
@@ -38,14 +36,86 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     _files[0] = {File::kConsole, -1, 2, {}};
     _files[1] = {File::kNull, -1, 2, {}};
     _files[2] = {File::kConsole, 2, 1, {}};
+    std::string run_path = path;
     std::string tail;
     for (int i = 0; i < argc; ++i) tail += ' ', tail += argv[i];
+
+    // Minimal .BAT launcher: handles @echo, rem, cd, set K=V, %1..%9, and launches the target executable.
+    const size_t plen = run_path.size();
+    if (plen >= 4 && !strcasecmp(run_path.c_str() + plen - 4, ".bat")) {
+        Image bat;
+        if (bat.read(run_path.c_str())) {
+            std::string dir;
+            if (const size_t sl = run_path.rfind('/'); sl != std::string::npos) dir = run_path.substr(0, sl + 1u);
+            const char* p = reinterpret_cast<const char*>(bat.data);
+            const char* end = p + bat.size;
+            while (p < end) {
+                const char* nl = static_cast<const char*>(memchr(p, '\n', static_cast<size_t>(end - p)));
+                std::string line(p, nl ? static_cast<size_t>(nl - p) : static_cast<size_t>(end - p));
+                p = nl ? nl + 1 : end;
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+                size_t s = 0;
+                while (s < line.size() && (line[s] == ' ' || line[s] == '\t' || line[s] == '@')) ++s;
+                line.erase(0, s);
+                if (line.empty() || line[0] == ':') continue;
+                // Expand %1..%9 from argv
+                std::string exp;
+                for (size_t i = 0; i < line.size(); ++i) {
+                    if (line[i] == '%' && i + 1u < line.size() && line[i + 1u] >= '1' && line[i + 1u] <= '9') {
+                        const int idx = line[++i] - '1';
+                        if (idx < argc) exp += argv[idx];
+                    } else {
+                        exp += line[i];
+                    }
+                }
+                size_t sp = exp.find_first_of(" \t");
+                std::string cmd = exp.substr(0, sp), rest = sp == std::string::npos ? std::string() : exp.substr(sp);
+                while (!rest.empty() && (rest[0] == ' ' || rest[0] == '\t')) rest.erase(0, 1);
+                if (!strcasecmp(cmd.c_str(), "rem") || !strcasecmp(cmd.c_str(), "echo") || !strcasecmp(cmd.c_str(), "cls") || !strcasecmp(cmd.c_str(), "pause")) continue;
+                if (!strcasecmp(cmd.c_str(), "set")) {
+                    if (rest.find('=') != std::string::npos) _extra_env.push_back(rest);
+                    continue;
+                }
+                if (!strcasecmp(cmd.c_str(), "cd") || !strcasecmp(cmd.c_str(), "chdir")) {
+                    if (!rest.empty()) canonical(rest, _drives[_cur_drive].cwd);
+                    continue;
+                }
+                if (!strcasecmp(cmd.c_str(), "call") && !rest.empty()) {
+                    sp = rest.find_first_of(" \t");
+                    cmd = rest.substr(0, sp), rest = sp == std::string::npos ? std::string() : rest.substr(sp);
+                    while (!rest.empty() && (rest[0] == ' ' || rest[0] == '\t')) rest.erase(0, 1);
+                }
+                if (cmd.size() == 2 && cmd[1] == ':') {
+                    const uint8_t d = static_cast<uint8_t>(upper(cmd[0]) - 'A');
+                    if (d < 26 && _drives[d].mounted) _cur_drive = d;
+                    continue;
+                }
+                std::string cand = dir + cmd;
+                struct stat st{};
+                auto try_ext = [&](const std::string& base) -> std::string {
+                    for (const char* ext : {"", ".exe", ".EXE", ".com", ".COM"}) {
+                        const std::string c = base + ext;
+                        if (stat(c.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return c;
+                    }
+                    return {};
+                };
+                std::string found = try_ext(cand);
+                if (found.empty()) found = try_ext(cmd);
+                if (!found.empty()) {
+                    run_path = found;
+                    tail = rest.empty() ? std::string() : (" " + rest);
+                    break;
+                }
+            }
+        }
+    }
+
     abi::x86::VmRegs regs{};
     if (!_vm.get_regs(regs)) return false;
     _machine = &machine, _g = &regs;
-    const uint16_t error = execute(path, 0, tail, true, 0);
+    const uint16_t error = execute(run_path, 0, tail, true, 0);
     if (error) {
-        fprintf(stderr, "vrtl: cannot start %s: %s\n", path, error == kNoMemory ? "it needs more memory" : error == kBadFormat ? "it is no DOS program" : "no such file");
+        fprintf(stderr, "vrtl: cannot start %s: %s\n", run_path.c_str(), error == kNoMemory ? "it needs more memory" : error == kBadFormat ? "it is no DOS program" : "no such file");
         return false;
     }
     return _vm.set_regs(regs);
@@ -98,7 +168,7 @@ void Dos::dos(uint32_t vector) {
     case 0x29: return put_char(al());
     case 0x2F:
         if ((_g->rax & 0xFFFFu) == 0x1687 && _dpmi.installed()) _dpmi.describe(*_g);
-        else (void)_xms.multiplex(*_g);
+        else if (!mscdex()) (void)_xms.multiplex(*_g);
         return;
     default: return;
     }
@@ -146,8 +216,12 @@ void Dos::int21() {
         return int21();
     }
     case 0x0D: return;
-    case 0x0E: return set_low(_g->rax, 3); // drives
-    case 0x19: return set_low(_g->rax, 2); // C
+    case 0x0E: {
+        const uint8_t d = static_cast<uint8_t>(dx);
+        if (d < 26 && _drives[d].mounted) _cur_drive = d;
+        return set_low(_g->rax, 26); // LASTDRIVE=Z
+    }
+    case 0x19: return set_low(_g->rax, _cur_drive);
     case 0x1A:
         _dta[0] = _g->ds.selector, _dta[1] = dx;
         return;
@@ -186,8 +260,12 @@ void Dos::int21() {
         return;
     case 0x34: return set_seg(_g->es, kDosData), set16(_g->rbx, kInDos);
     case 0x35: return set_seg(_g->es, _vm.get<uint16_t>(al() * 4u + 2u)), set16(_g->rbx, _vm.get<uint16_t>(al() * 4u));
-    case 0x36: // 32 KiB clusters, 1 GiB free of 2 GiB: what DOS can tell
-        return set16(_g->rax, 64), set16(_g->rbx, 0x7FFF), set16(_g->rcx, 512), set16(_g->rdx, 0xFFFE);
+    case 0x36: { // 32 KiB clusters, 1 GiB free of 2 GiB: what DOS can tell
+        const uint8_t dl = static_cast<uint8_t>(dx);
+        const uint8_t d = dl ? static_cast<uint8_t>(dl - 1u) : _cur_drive;
+        if (d >= 26 || !_drives[d].mounted) return set16(_g->rax, 0xFFFF);
+        return set16(_g->rax, 64), set16(_g->rbx, _drives[d].read_only ? 0u : 0x7FFFu), set16(_g->rcx, 512), set16(_g->rdx, 0xFFFE);
+    }
     case 0x37:
         if (al() == 0) set_low(_g->rdx, '/');
         return set_low(_g->rax, 0);
@@ -235,7 +313,9 @@ void Dos::int21() {
     case 0x58:
         if (al() == 0) return result(_strategy);
         if (al() == 1) return _strategy = bx, set_flag(kEflagsCf, false);
-        return al() == 2 ? result(0) : fail(kBadFunction); // no upper memory
+        if (al() == 2) return result(_umb_link ? 1 : 0);
+        if (al() == 3) return _umb_link = bx != 0, set_flag(kEflagsCf, false);
+        return fail(kBadFunction);
     case 0x59:
         set16(_g->rax, _last_error);
         set16(_g->rbx, _last_error == kNoFile || _last_error == kNoPath ? 0x0803 : 0x0D04); // not found: ask again; unknown: give up
@@ -247,29 +327,52 @@ void Dos::int21() {
     case 0x43:
     case 0x56: {
         std::string name = text(ds_dx), path, to;
+        uint8_t drv = _cur_drive;
         if (ah() == 0x3B) {
-            if (const uint16_t error = host_path(name, path)) return fail(error == kNoFile ? kNoPath : error);
+            std::string canon;
+            if (!canonical(name, canon, &drv)) return fail(kNoPath);
+            if (_drives[drv].iso_fd >= 0) {
+                uint32_t lba = 0, sz = 0;
+                bool is_dir = false;
+                if (!iso_lookup(drv, canon, lba, sz, is_dir) || !is_dir) return fail(kNoPath);
+                _drives[drv].cwd = canon;
+                return set_flag(kEflagsCf, false);
+            }
+            if (const uint16_t error = host_path(name, path, false, &drv)) return fail(error == kNoFile ? kNoPath : error);
             struct stat st{};
             if (lstat(path.c_str(), &st) != 0) return fail(kNoPath);
             if (S_ISLNK(st.st_mode)) return fail(kDenied);
             if (!S_ISDIR(st.st_mode)) return fail(kNoPath);
-            canonical(name, _directory);
+            _drives[drv].cwd = canon;
             return set_flag(kEflagsCf, false);
         }
-        if (const uint16_t error = host_path(name, path, ah() == 0x39)) return fail(error);
+        if (ah() == 0x43) {
+            std::string canon;
+            if (!canonical(name, canon, &drv)) return fail(kNoPath);
+            if (_drives[drv].iso_fd >= 0) {
+                uint32_t lba = 0, sz = 0;
+                bool is_dir = false;
+                if (!iso_lookup(drv, canon, lba, sz, is_dir)) return fail(kNoFile);
+                if (al() != 0) return fail(kDenied);
+                const uint16_t attr = is_dir ? 0x11u : 0x21u;
+                return set16(_g->rcx, attr), result(attr);
+            }
+        }
+        if (const uint16_t error = host_path(name, path, ah() == 0x39, &drv)) return fail(error);
+        if (_drives[drv].read_only && (ah() != 0x43 || al() != 0)) return fail(kDenied);
         if (ah() == 0x43) {
             struct stat st{};
             if (lstat(path.c_str(), &st) != 0) return fail(dos_error());
             if (S_ISLNK(st.st_mode)) return fail(kDenied);
-            const uint16_t attributes = static_cast<uint16_t>((S_ISDIR(st.st_mode) ? 0x10u : 0x20u) | (st.st_mode & 0200u ? 0u : 1u));
+            const uint16_t attributes = static_cast<uint16_t>((S_ISDIR(st.st_mode) ? 0x10u : 0x20u) | ((st.st_mode & 0200u) && !_drives[drv].read_only ? 0u : 1u));
             if (al() == 0) return set16(_g->rcx, attributes), result(attributes);
             if (al() != 1) return fail(kBadFunction);
-            if (path == ".") return fail(kDenied);
+            if (path == _drives[drv].root) return fail(kDenied);
             const mode_t mode = cx & 1u ? st.st_mode & ~0222u : st.st_mode | 0200u;
             if (mode == st.st_mode) return answer(kOk);
             if (S_ISREG(st.st_mode)) {
                 uint16_t err = kOk;
-                const int fd = open_host(path, O_RDONLY | O_NONBLOCK, err);
+                const int fd = open_host(path, O_RDONLY | O_NONBLOCK, err, drv);
                 if (fd < 0) return fail(err);
                 const int rc = fchmod(fd, mode & 07777u);
                 const int saved = errno;
@@ -279,13 +382,14 @@ void Dos::int21() {
             }
             return answer(chmod(path.c_str(), mode & 07777u) == 0 ? kOk : dos_error());
         }
-        if (path == ".") return fail(kDenied);
+        if (path == _drives[drv].root) return fail(kDenied);
         if (ah() == 0x56) {
             struct stat st{};
             if (lstat(path.c_str(), &st) != 0) return fail(dos_error());
             if (S_ISLNK(st.st_mode)) return fail(kDenied);
-            if (const uint16_t error = host_path(text(linear(_g->es.selector, _g->rdi)), to, true)) return fail(error);
-            if (to == ".") return fail(kDenied);
+            uint8_t to_drv = _cur_drive;
+            if (const uint16_t error = host_path(text(linear(_g->es.selector, _g->rdi)), to, true, &to_drv)) return fail(error);
+            if (to_drv != drv || _drives[to_drv].read_only || to == _drives[to_drv].root) return fail(kDenied);
             if (lstat(to.c_str(), &st) == 0) return fail(kDenied);
             return answer(rename(path.c_str(), to.c_str()) == 0 ? kOk : dos_error());
         }
@@ -337,6 +441,11 @@ void Dos::int21() {
         if (f->kind == File::kHost) {
             at = lseek(f->fd, al() ? static_cast<off_t>(static_cast<int32_t>(offset)) : static_cast<off_t>(offset), al() == 0 ? SEEK_SET : al() == 1 ? SEEK_CUR : SEEK_END);
             if (at < 0) return fail(kBadFunction);
+        } else if (f->kind == File::kIso) {
+            int64_t next = al() == 0 ? static_cast<int64_t>(offset) : al() == 1 ? static_cast<int64_t>(f->iso_pos) + static_cast<int32_t>(offset) : static_cast<int64_t>(f->iso_size) + static_cast<int32_t>(offset);
+            if (next < 0) return fail(kBadFunction);
+            f->iso_pos = static_cast<uint32_t>(next);
+            at = static_cast<off_t>(f->iso_pos);
         }
         set16(_g->rdx, static_cast<uint32_t>(at) >> 16);
         return result(static_cast<uint16_t>(at));
@@ -362,18 +471,23 @@ void Dos::int21() {
         _vm.put(at + cx, index);
         return set_flag(kEflagsCf, false);
     }
-    case 0x47:
-        if (static_cast<uint8_t>(dx) != 0 && static_cast<uint8_t>(dx) != 3) return fail(kBadDrive);
-        if (!_vm.copy_to(linear(_g->ds.selector, _g->rsi), _directory.c_str() + 1, _directory.size())) return fail(kDenied);
+    case 0x47: {
+        const uint8_t dl = static_cast<uint8_t>(dx);
+        const uint8_t d = dl ? static_cast<uint8_t>(dl - 1u) : _cur_drive;
+        if (d >= 26 || !_drives[d].mounted) return fail(kBadDrive);
+        const std::string& cwd = _drives[d].cwd;
+        if (!_vm.copy_to(linear(_g->ds.selector, _g->rsi), cwd.c_str() + 1, cwd.size())) return fail(kDenied);
         return result(0x0100);
+    }
     case 0x4E: return answer(find(true));
     case 0x4F: return answer(find(false));
     case 0x57: return file_time();
     case 0x5C: return set_flag(kEflagsCf, false); // nobody else is here to lock out
     case 0x60: {
         std::string name;
-        if (!canonical(text(linear(_g->ds.selector, _g->rsi)), name)) return fail(kNoPath);
-        name = "C:" + name;
+        uint8_t d = _cur_drive;
+        if (!canonical(text(linear(_g->ds.selector, _g->rsi)), name, &d)) return fail(kNoPath);
+        name = std::string(1, static_cast<char>('A' + d)) + ":" + name;
         if (!_vm.copy_to(linear(_g->es.selector, _g->rdi), name.c_str(), name.size() + 1u)) return fail(kDenied);
         return set_flag(kEflagsCf, false);
     }

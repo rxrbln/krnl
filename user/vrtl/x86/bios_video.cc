@@ -196,6 +196,7 @@ void Bios::teletype(uint8_t c, uint8_t color) {
         if (text_mode()) {
             const uint32_t addr = cell(page, row, column);
             _vm.put(addr, c);
+            if (_ansi_used) _vm.put(addr + 1u, _ansi_attr);
             _machine->vga().sync_text_byte(addr, c);
         } else {
             draw(page, c, color, row, column);
@@ -204,13 +205,100 @@ void Bios::teletype(uint8_t c, uint8_t color) {
     }
     if (row >= rws) {
         row = rws - 1u;
-        scroll(1, text_mode() ? _vm.get<uint8_t>(cell(page, row, column) + 1u) : 0, 0, 0, row, cols - 1u, false);
+        scroll(1, text_mode() ? (_ansi_used ? _ansi_attr : _vm.get<uint8_t>(cell(page, row, column) + 1u)) : 0, 0, 0, row, cols - 1u, false);
     }
     set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | column));
     show_cursor();
 }
 
+void Bios::ansi_exec(uint8_t cmd) {
+    static constexpr uint8_t kAnsiToVga[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+    const uint32_t cols = columns(), rws = rows();
+    if (!cols || !rws) return;
+    const uint8_t page = bda<uint8_t>(kPage);
+    const uint16_t at = bda<uint16_t>(kCursor + page * 2u);
+    uint32_t col = at & 0xFFu, row = at >> 8;
+    const uint32_t p0 = _ansi_nparams ? _ansi_params[0] : 0u;
+    const uint32_t p1 = _ansi_nparams > 1u ? _ansi_params[1] : 0u;
+    switch (cmd) {
+    case 'H': case 'f': {
+        row = p0 ? p0 - 1u : 0u;
+        col = p1 ? p1 - 1u : 0u;
+        if (row >= rws) row = rws - 1u;
+        if (col >= cols) col = cols - 1u;
+        set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | col));
+        show_cursor();
+        return;
+    }
+    case 'A': row = row > (p0 ? p0 : 1u) ? row - (p0 ? p0 : 1u) : 0u; set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | col)); show_cursor(); return;
+    case 'B': row += p0 ? p0 : 1u; if (row >= rws) row = rws - 1u; set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | col)); show_cursor(); return;
+    case 'C': col += p0 ? p0 : 1u; if (col >= cols) col = cols - 1u; set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | col)); show_cursor(); return;
+    case 'D': col = col > (p0 ? p0 : 1u) ? col - (p0 ? p0 : 1u) : 0u; set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | col)); show_cursor(); return;
+    case 's': _ansi_saved = at; return;
+    case 'u': set_bda(kCursor + page * 2u, _ansi_saved); show_cursor(); return;
+    case 'J':
+        if (p0 == 2u) {
+            scroll(0, _ansi_attr, 0, 0, rws - 1u, cols - 1u, false);
+            set_bda(kCursor + page * 2u, static_cast<uint16_t>(0));
+            show_cursor();
+        }
+        return;
+    case 'K':
+        if (text_mode()) {
+            for (uint32_t x = col; x < cols; ++x) _vm.put(cell(page, row, x), static_cast<uint16_t>(_ansi_attr << 8 | ' '));
+            _machine->vga().mark_text_active();
+        }
+        return;
+    case 'm': {
+        _ansi_used = true;
+        if (text_mode()) _machine->vga().mark_text_active();
+        const uint32_t cnt = _ansi_nparams ? _ansi_nparams : 1u;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint16_t v = _ansi_nparams ? _ansi_params[i] : 0u;
+            if (v == 0) _ansi_attr = 0x07;
+            else if (v == 1) _ansi_attr |= 0x08;
+            else if (v == 5) _ansi_attr |= 0x80;
+            else if (v == 7) _ansi_attr = static_cast<uint8_t>(((_ansi_attr & 0x07u) << 4) | ((_ansi_attr >> 4) & 0x07u) | (_ansi_attr & 0x88u));
+            else if (v >= 30 && v <= 37) _ansi_attr = static_cast<uint8_t>((_ansi_attr & 0xF8u) | kAnsiToVga[v - 30]);
+            else if (v >= 40 && v <= 47) _ansi_attr = static_cast<uint8_t>((_ansi_attr & 0x8Fu) | (kAnsiToVga[v - 40] << 4));
+        }
+        return;
+    }
+    default: return;
+    }
+}
+
 void Bios::put_char(uint8_t c, uint8_t color) {
+    if (text_mode()) {
+        if (_ansi_state == 0 && c == 0x1Bu) {
+            _ansi_state = 1;
+            return;
+        }
+        if (_ansi_state == 1) {
+            if (c == '[') {
+                _ansi_state = 2, _ansi_nparams = 0, _ansi_params[0] = 0;
+                return;
+            }
+            _ansi_state = 0;
+        } else if (_ansi_state == 2) {
+            if (c >= '0' && c <= '9') {
+                if (!_ansi_nparams) _ansi_nparams = 1, _ansi_params[0] = 0;
+                _ansi_params[_ansi_nparams - 1u] = static_cast<uint16_t>(_ansi_params[_ansi_nparams - 1u] * 10u + (c - '0'));
+                return;
+            }
+            if (c == ';') {
+                if (!_ansi_nparams) _ansi_nparams = 1, _ansi_params[0] = 0;
+                if (_ansi_nparams < 8u) _ansi_params[_ansi_nparams++] = 0;
+                return;
+            }
+            if (c >= 0x40 && c <= 0x7E) {
+                _ansi_state = 0;
+                ansi_exec(c);
+                return;
+            }
+            _ansi_state = 0;
+        }
+    }
     teletype(c, color);
     if (!_machine->screen_shown()) _console.write(c);
 }

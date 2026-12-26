@@ -38,6 +38,11 @@ public:
     Jit& jit() { return _jit; }
     JitState& state() { return _state; }
     bool if_flag() const { return (_g.rflags & 0x200ull) != 0; }
+    uint64_t take_executed() {
+        const uint64_t e = _executed;
+        _executed = 0;
+        return e;
+    }
     bool take_fault(uint32_t& vec, uint32_t& err) {
         if (!_fault) return false;
         _fault = false, vec = _fault_vec, err = _fault_err;
@@ -133,7 +138,7 @@ private:
     bool _ok = true, _device = false, _last = false, _supervisor = false;
     bool _pf_fault = false, _fault = false, _fault_has_err = false;
     uint32_t _pf_err = 0, _fault_vec = 0, _fault_err = 0;
-    uint64_t _pf_va = 0, _dr[8]{};
+    uint64_t _pf_va = 0, _dr[8]{}, _executed = 0;
     uint64_t& _cr2 = _state.cr2;
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;

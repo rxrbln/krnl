@@ -101,23 +101,26 @@ void Dos::parse_name() {
 }
 
 bool Dos::list(const std::string& directory) {
-    std::string path;
+    std::string path, canon;
+    uint8_t drv = _cur_drive;
     _listing.clear();
-    if (host_path(directory, path) != kOk) return false;
+    if (!canonical(directory, canon, &drv)) return false;
+    if (_drives[drv].iso_fd >= 0) return iso_list(drv, canon);
+    if (host_path(directory, path, false, &drv) != kOk) return false;
     DIR* d = opendir(path.c_str());
     if (!d) return false;
     while (const dirent* e = readdir(d)) {
         const bool dots = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
-        if (dots && directory == "\\") continue;
+        if (dots && canon == "\\") continue;
         struct stat st{};
         if (lstat((path + '/' + e->d_name).c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
         Entry x{};
         const std::string alias = dots ? e->d_name : dos_alias(e->d_name);
         memcpy(x.name, alias.c_str(), alias.size() < sizeof(x.name) ? alias.size() : sizeof(x.name) - 1u);
         x.host = e->d_name, x.modified = st.st_mtime;
-        x.attribute = static_cast<uint8_t>((S_ISDIR(st.st_mode) ? kDirectory : kArchive) | (st.st_mode & 0200u ? 0 : kReadOnly));
+        x.attribute = static_cast<uint8_t>((S_ISDIR(st.st_mode) ? kDirectory : kArchive) | ((st.st_mode & 0200u) && !_drives[drv].read_only ? 0 : kReadOnly));
         dos_time(st.st_mtime, x.time, x.date);
-        x.size = S_ISDIR(st.st_mode) ? 0 : st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : static_cast<uint32_t>(st.st_size);
+        x.size = S_ISDIR(st.st_mode) ? 0 : static_cast<uint64_t>(st.st_size) > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(st.st_size);
         _listing.push_back(x);
     }
     closedir(d);

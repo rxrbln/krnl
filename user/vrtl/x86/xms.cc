@@ -19,6 +19,7 @@ void Xms::install() {
     // A short jump over three bytes that a program may patch, then the call of vrtl and a far return
     const uint8_t entry[kEntryBytes] = {0xEB, 0x03, 0x90, 0x90, 0x90, 0xE6, kFirmwarePort, 0xCB};
     _vm.put(linear(kRom, kEntry), entry);
+    _umbs = {{0xE000u, 0x1000u, false}}; // 64 KiB UMB block above EMS (0xD000) and below ROM (0xF000)
     _installed = true;
 }
 
@@ -87,9 +88,9 @@ uint8_t Xms::carry_out(abi::x86::VmRegs& g, bool& status) {
     }
     case 0x0F: return h ? resize(*h, g.rbx & 0xFFFFu) : kBadHandle;
     case 0x8F: return h ? resize(*h, g.rbx & 0xFFFFFFFFu) : kBadHandle;
-    case 0x10: return set16(g.rdx, 0), kNoUmbs;
-    case 0x11:
-    case 0x12: return kBadUmb;
+    case 0x10: return umb_alloc(static_cast<uint16_t>(g.rdx), g.rbx, g.rdx);
+    case 0x11: return umb_free(static_cast<uint16_t>(g.rdx));
+    case 0x12: return umb_resize(static_cast<uint16_t>(g.rdx), static_cast<uint16_t>(g.rbx), g.rdx);
     case 0x88: return status = false, set32(g.rax, largest), set32(g.rdx, total), set32(g.rcx, _memory.end() - 1u), total ? kOk : kNoMemory;
     default: return kNotImplemented;
     }
@@ -115,6 +116,75 @@ uint8_t Xms::resize(Handle& h, uint64_t kib) {
     if (kib && !base) return kNoMemory;
     h.base = base, h.kib = static_cast<uint32_t>(kib);
     return kOk;
+}
+
+void Xms::umb_merge() {
+    for (size_t i = 0; i + 1u < _umbs.size();) {
+        if (!_umbs[i].used && !_umbs[i + 1u].used && static_cast<uint32_t>(_umbs[i].seg) + _umbs[i].size == _umbs[i + 1u].seg) {
+            _umbs[i].size = static_cast<uint16_t>(_umbs[i].size + _umbs[i + 1u].size);
+            _umbs.erase(_umbs.begin() + static_cast<ptrdiff_t>(i + 1u));
+        } else {
+            ++i;
+        }
+    }
+}
+
+uint8_t Xms::umb_alloc(uint16_t want, uint64_t& bx, uint64_t& dx) {
+    umb_merge();
+    uint16_t largest = 0;
+    for (size_t i = 0; i < _umbs.size(); ++i) {
+        if (_umbs[i].used) continue;
+        if (_umbs[i].size > largest) largest = _umbs[i].size;
+        if (want && _umbs[i].size >= want) {
+            const uint16_t seg = _umbs[i].seg;
+            if (_umbs[i].size > want) {
+                const Umb rest{static_cast<uint16_t>(seg + want), static_cast<uint16_t>(_umbs[i].size - want), false};
+                _umbs[i].size = want;
+                _umbs.insert(_umbs.begin() + static_cast<ptrdiff_t>(i + 1u), rest);
+            }
+            _umbs[i].used = true;
+            return set16(bx, seg), set16(dx, want), kOk;
+        }
+    }
+    set16(dx, largest);
+    return largest ? kSmallerUmb : kNoUmbs;
+}
+
+uint8_t Xms::umb_free(uint16_t seg) {
+    for (Umb& u : _umbs) {
+        if (u.used && u.seg == seg) {
+            u.used = false;
+            umb_merge();
+            return kOk;
+        }
+    }
+    return kBadUmb;
+}
+
+uint8_t Xms::umb_resize(uint16_t seg, uint16_t want, uint64_t& dx) {
+    umb_merge();
+    for (size_t i = 0; i < _umbs.size(); ++i) {
+        if (!_umbs[i].used || _umbs[i].seg != seg) continue;
+        if (want <= _umbs[i].size) {
+            if (want < _umbs[i].size) {
+                const Umb rest{static_cast<uint16_t>(seg + want), static_cast<uint16_t>(_umbs[i].size - want), false};
+                _umbs[i].size = want;
+                _umbs.insert(_umbs.begin() + static_cast<ptrdiff_t>(i + 1u), rest);
+                umb_merge();
+            }
+            return kOk;
+        }
+        const uint16_t avail = static_cast<uint16_t>(_umbs[i].size + (i + 1u < _umbs.size() && !_umbs[i + 1u].used ? _umbs[i + 1u].size : 0u));
+        if (want <= avail) {
+            const uint16_t extra = static_cast<uint16_t>(want - _umbs[i].size);
+            _umbs[i].size = want;
+            if (_umbs[i + 1u].size == extra) _umbs.erase(_umbs.begin() + static_cast<ptrdiff_t>(i + 1u));
+            else _umbs[i + 1u].seg = static_cast<uint16_t>(_umbs[i + 1u].seg + extra), _umbs[i + 1u].size = static_cast<uint16_t>(_umbs[i + 1u].size - extra);
+            return kOk;
+        }
+        return set16(dx, avail), kSmallerUmb;
+    }
+    return kBadUmb;
 }
 
 // Memory of a block, or with the handle 0 at a segment and offset

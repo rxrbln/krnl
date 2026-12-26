@@ -16,6 +16,13 @@ public:
     bool io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     uint64_t next_irq() const { return _channels[0].due; }
     bool irq_due(uint64_t now); // takes one interrupt of channel 0
+    bool speaker_on() const;
+    int32_t speaker_sample(uint64_t now) const;
+    bool take_speaker_touched() {
+        const bool t = _speaker_touched;
+        _speaker_touched = false;
+        return t;
+    }
 
 private:
     struct Channel {
@@ -37,6 +44,7 @@ private:
     };
     Channel _channels[3];
     uint8_t _port61 = 0;
+    bool _speaker_touched = false;
 };
 
 } // namespace vrtl

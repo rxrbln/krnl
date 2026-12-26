@@ -102,9 +102,20 @@ void Machine::run_alone() {
     }
     _next_frame = kNever;
     uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
+    uint64_t cycle_origin = now_ns(), cycle_total = 0;
     abi::x86::VmRun r{};
     while (!stopped()) {
         const uint64_t now = now_ns();
+        if (_cycles_per_ms) {
+            cycle_total += cpu.interpreter().take_executed();
+            const uint64_t target_ns = cycle_origin + (cycle_total * 1'000'000ull) / _cycles_per_ms;
+            if (target_ns > now + 500'000u) {
+                const uint64_t sleep_ms = (target_ns - now) / 1'000'000u;
+                poll(nullptr, 0, static_cast<int>(sleep_ms > 10u ? 10u : sleep_ms));
+                continue;
+            }
+            if (now > target_ns + 50'000'000u) cycle_origin = now, cycle_total = 0;
+        }
         if (now >= next_input) {
             flush_output();
             take_input(0);

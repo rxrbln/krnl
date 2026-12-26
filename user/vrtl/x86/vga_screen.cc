@@ -49,13 +49,28 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     _pointer[0] = at[0], _pointer[1] = at[1];
     if (_consumed) machine.vga().render(machine.vm(), now, _picture);
     if (at[0] >= 0) {
-        for (uint32_t row = 0; row < kRows; ++row)
-            for (uint32_t column = 0; column < kRows; ++column) {
-                const uint32_t x = static_cast<uint32_t>(at[0]) + column, y = static_cast<uint32_t>(at[1]) + row;
-                if (x >= _picture.width || y >= _picture.height || !(kShape[row] << column & 0x800u)) continue;
-                const bool edge = column == 0 || !(kShape[row] << (column - 1u) & 0x800u) || !(kShape[row] << (column + 1u) & 0x800u) || row + 1u == kRows || !(kShape[row + 1u] << column & 0x800u);
-                _picture.pixels[size_t{y} * _picture.width + x] = edge ? 0x000000u : 0xFFFFFFu;
-            }
+        int16_t hot_x = 0, hot_y = 0;
+        uint16_t smask[16]{}, cmask[16]{};
+        if (mouse && mouse->custom_cursor(hot_x, hot_y, smask, cmask)) {
+            for (uint32_t row = 0; row < 16u; ++row)
+                for (uint32_t col = 0; col < 16u; ++col) {
+                    const int32_t px = at[0] - hot_x + static_cast<int32_t>(col), py = at[1] - hot_y + static_cast<int32_t>(row);
+                    if (px < 0 || py < 0 || static_cast<uint32_t>(px) >= _picture.width || static_cast<uint32_t>(py) >= _picture.height) continue;
+                    const bool sbit = (smask[row] >> (15u - col)) & 1u, cbit = (cmask[row] >> (15u - col)) & 1u;
+                    uint32_t& dst = _picture.pixels[static_cast<size_t>(py) * _picture.width + static_cast<uint32_t>(px)];
+                    if (!sbit && !cbit) dst = 0x000000u;
+                    else if (!sbit && cbit) dst = 0xFFFFFFu;
+                    else if (sbit && cbit) dst ^= 0xFFFFFFu;
+                }
+        } else {
+            for (uint32_t row = 0; row < kRows; ++row)
+                for (uint32_t column = 0; column < kRows; ++column) {
+                    const uint32_t x = static_cast<uint32_t>(at[0]) + column, y = static_cast<uint32_t>(at[1]) + row;
+                    if (x >= _picture.width || y >= _picture.height || !(kShape[row] << column & 0x800u)) continue;
+                    const bool edge = column == 0 || !(kShape[row] << (column - 1u) & 0x800u) || !(kShape[row] << (column + 1u) & 0x800u) || row + 1u == kRows || !(kShape[row + 1u] << column & 0x800u);
+                    _picture.pixels[size_t{y} * _picture.width + x] = edge ? 0x000000u : 0xFFFFFFu;
+                }
+        }
     }
     _consumed = true;
     return _window.show(_picture, true);

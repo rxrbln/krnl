@@ -81,10 +81,11 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     Image image;
     std::string host = path, name;
     if (_psp) {
-        if (const uint16_t error = host_path(path, host)) return error;
-        canonical(path, name);
+        uint8_t drv = _cur_drive;
+        if (const uint16_t error = host_path(path, host, false, &drv)) return error;
+        canonical(path, name, &drv);
         uint16_t error = kOk;
-        const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error);
+        const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error, drv);
         if (fd < 0) return error;
         const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
         const bool ok = read_fd(fd, image, max_img);
@@ -118,6 +119,8 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     constexpr size_t kMaxEnv = 32768;
     std::string strings(kFirst, _psp ? 0 : sizeof(kFirst) - 1u);
     if (!_psp && _machine->has_sound()) strings += Sb16::kBlaster, strings += '\0';
+    if (!_psp)
+        for (const std::string& e : _extra_env) strings += e, strings += '\0';
     if (_psp)
         for (uint32_t at = linear(environment ? environment : _vm.get<uint16_t>(linear(_psp, kPspEnv)), 0);
              strings.size() < kMaxEnv && _vm.at(at, 1) && _vm.get<char>(at);) {

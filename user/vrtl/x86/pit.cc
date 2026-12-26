@@ -69,6 +69,7 @@ bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
             const bool refresh = now / 15'000u % 2u;
             v = static_cast<uint8_t>((_port61 & (kPort61Gate2 | kPort61Speaker)) | (refresh ? kPort61Refresh : 0u) | (_channels[2].out(now) ? kPort61Out2 : 0u));
         } else {
+            if ((_port61 ^ v) & (kPort61Gate2 | kPort61Speaker)) _speaker_touched = true;
             _port61 = v;
             _channels[2].set_gate(v & kPort61Gate2, now);
         }
@@ -78,7 +79,10 @@ bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (port != kPitCmd) {
         Channel& c = _channels[port - kPitCh0];
         if (in) v = c.read(now);
-        else c.write(v, now);
+        else {
+            c.write(v, now);
+            if (port == kPitCh0 + 2u && (_port61 & kPort61Speaker)) _speaker_touched = true;
+        }
         return true;
     }
     if (in) {
@@ -116,6 +120,14 @@ bool Pit::irq_due(uint64_t now) {
     const uint64_t periods = (to_ticks(now - c.start) + 1u) / c.reload; // missed ones are lost, as with interrupts off
     c.due = c.start + to_ns((periods + 1u) * c.reload);
     return true;
+}
+
+bool Pit::speaker_on() const { return (_port61 & kPort61Speaker) != 0; }
+
+int32_t Pit::speaker_sample(uint64_t now) const {
+    if (!(_port61 & kPort61Speaker)) return 0;
+    if (!(_port61 & kPort61Gate2)) return 6144; // direct port 61h PWM pulse high
+    return _channels[2].out(now) ? 6144 : -6144;
 }
 
 } // namespace vrtl

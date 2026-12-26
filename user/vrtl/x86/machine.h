@@ -75,6 +75,8 @@ public:
     void translate(bool on);
     void add_sound(); // a Sound Blaster, for a DOS program
     bool has_sound() const { return _sound != nullptr; }
+    void set_cycles(uint32_t per_ms) { _cycles_per_ms = per_ms; }
+    uint32_t cycles_per_ms() const { return _cycles_per_ms; }
 
     // Runs the guest until it stops; the registers of the first CPU have been set.
     Stop run();
@@ -179,7 +181,9 @@ private:
     bool _vga_poll_retrace = false, _vga_poll_break = false;
     uint64_t _next_frame = kNever, _next_text_poll = 0;
     alignas(8) uint64_t _next_tick_ns = 0;
-    uint32_t _tsc_khz = 0;
+    uint32_t _tsc_khz = 0, _cycles_per_ms = 0;
+    uint64_t _joy_start = 0;
+    uint8_t _lpt_data = 0x80, _lpt_ctrl = 0x0C;
     KvmClock _clock;
     Stop _stop = Stop::kNone;
 };

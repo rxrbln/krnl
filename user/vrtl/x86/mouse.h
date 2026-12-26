@@ -26,6 +26,7 @@ public:
     void moved(Machine& machine, int32_t x, int32_t y, uint32_t width, uint32_t height, uint32_t buttons);
     // Where to draw the pointer in such a picture; false: it is hidden
     bool pointer(Machine& machine, uint32_t width, uint32_t height, int32_t& x, int32_t& y) const;
+    bool custom_cursor(int16_t& hot_x, int16_t& hot_y, uint16_t (&screen_mask)[16], uint16_t (&cursor_mask)[16]) const;
 
 private:
     enum Event : uint16_t { kMoved = 1 }; // then a bit for each press and release, from the left button on
@@ -38,6 +39,11 @@ private:
         int16_t motion_x = 0, motion_y = 0; // mickeys since function 0Bh
         int16_t hidden = 1;                 // the pointer shows at 0
         uint16_t buttons = 0, mask = 0, handler[2] = {}, ratio_x = 8, ratio_y = 16, threshold = 64, page = 0;
+        int16_t hot_x = 0, hot_y = 0;
+        uint16_t screen_mask[16]{}, cursor_mask[16]{};
+        bool custom_gfx = false, exclude_on = false;
+        int16_t ex_x1 = 0, ex_y1 = 0, ex_x2 = 0, ex_y2 = 0;
+        uint16_t text_type = 0, text_and = 0xFFFF, text_xor = 0x7700;
         Button button[kButtons];
     };
     static void size(Machine& machine, uint32_t& width, uint32_t& height, uint32_t& cell); // of the coordinates in the mode
@@ -48,6 +54,8 @@ private:
     State _s{};
     uint16_t _pending = 0; // events the handler has not been called for
     int16_t _mickeys_x = 0, _mickeys_y = 0;
+    int32_t _last_host_x = -1, _last_host_y = -1;
+    bool _warped = false;
 };
 
 } // namespace vrtl

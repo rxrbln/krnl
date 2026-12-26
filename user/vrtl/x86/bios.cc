@@ -21,7 +21,7 @@ void Bios::install(Machine& machine) {
         const uint8_t stub[kStub] = {0xE6, kFirmwarePort, 0xCF, 0xFB, 0xF4, 0xEB, 0xF9, 0x90}; // OUT; IRET; and to wait: STI; HLT; JMP to the OUT
         _vm.put(linear(kRom, v * kStub), stub);
         const bool master = v >= 0x08 && v < 0x10, slave = v >= 0x70 && v < 0x78;
-        const uint32_t handler = v == 0x08 ? kTimer : v == 0x09 ? kKeyboard : v == 0x75 ? kFpu : master ? kMasterEoi : kSlaveEoi;
+        const uint32_t handler = v == 0x08 ? kTimer : v == 0x09 ? kKeyboard : v == 0x70 ? kRtcHandler : v == 0x75 ? kFpu : master ? kMasterEoi : kSlaveEoi;
         const uint16_t to[2] = {static_cast<uint16_t>(master || slave ? kHandlers + handler * kHandler : v * kStub), kRom};
         _vm.put(v * 4u, to);
     }
@@ -31,6 +31,7 @@ void Bios::install(Machine& machine) {
         {0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF},
         {0x50, 0xB0, 0x20, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCF},
         {0x50, 0xB0, 0x20, 0xE6, 0xF0, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCD, 0x02, 0xCF}, // as an NMI
+        {0x50, 0xB0, 0x0C, 0xE6, 0x70, 0xE4, 0x71, 0xB0, 0x20, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCF}, // RTC IRQ 8: read CMOS 0Ch + EOI
     };
     _vm.put(linear(kRom, kHandlers), handlers);
     memcpy(_vm.at(linear(kRom, kRomFont16), kFont16), g_font16, kFont16);
@@ -160,6 +161,13 @@ void Bios::system() {
         if (al() == 3) set16(_g->rbx, 3);
         set_high(_g->rax, 0);
         return set_flag(kEflagsCf, false);
+    case 0x84: { // Gameport / analog joystick BIOS
+        const uint16_t dx = static_cast<uint16_t>(_g->rdx);
+        if (dx == 0) set_low(_g->rax, 0xF0u);
+        else if (dx == 1) set16(_g->rax, 128u), set16(_g->rbx, 128u), set16(_g->rcx, 128u), set16(_g->rdx, 128u);
+        else return set_flag(kEflagsCf, true);
+        return set_flag(kEflagsCf, false);
+    }
     case 0x86: {
         const uint64_t now = now_ns();
         if (!_wait_until) _wait_until = now + ((_g->rcx & 0xFFFFu) << 16 | (_g->rdx & 0xFFFFu)) * 1000u;

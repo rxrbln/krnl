@@ -1833,7 +1833,10 @@ bool Interpreter::run(uint64_t until, bool masked) {
         }
         if (!continuous) left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? linger : left - std::min(left, n);
         clock += n;
+        _executed += n;
         if (shared || (_g.rflags & kEflagsTf)) break;
+        const uint32_t cyc = _machine.cycles_per_ms();
+        if (cyc && _executed >= cyc) break;
         if (clock >= clock_limit) {
             if (until != kNever || !(_machine.firmware() && _machine.firmware()->linux_user())) {
                 const uint64_t now = now_ns();

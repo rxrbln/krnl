@@ -38,6 +38,17 @@ struct X87 {
         return v;
     }
     void clear_exceptions() { sw &= static_cast<uint16_t>(~(kExcMask | kErrorSummary | kBusy | 0x0040u)); }
+    uint64_t mm(uint32_t i) const {
+        uint64_t v = 0;
+        __builtin_memcpy(&v, &st[i & 7u], sizeof(v));
+        return v;
+    }
+    void set_mm(uint32_t i, uint64_t v) {
+        __builtin_memcpy(&st[i & 7u], &v, sizeof(v));
+        set_top(0);
+        tw = 0;
+    }
+    void emms() { tw = 0xFFFF; }
     void raise(uint16_t exc) {
         sw |= exc;
         if (unmasked_error()) sw |= kErrorSummary | kBusy;
