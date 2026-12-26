@@ -371,9 +371,9 @@ hal_vmx_vmexit_entry:
     ret
 
 /*
- * Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot)
- * cdecl: 4(%esp)=regs, 8(%esp)=vm_cr3, 12(%esp)=host_esp_slot.
- * Saves host callee-saved regs + ESP, switches CR3, enters VM86 via IRET.
+ * Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot, uint32_t espfix_ss)
+ * cdecl: 4(%esp)=regs, 8(%esp)=vm_cr3, 12(%esp)=host_esp_slot, 16(%esp)=espfix_ss.
+ * Saves host callee-saved regs + ESP, switches CR3, enters VM86/ring-3 via IRET.
  * Vm86EntryRegs layout (dwords):
  *   0:eax, 4:ebx, 8:ecx, 12:edx, 16:esi, 20:edi, 24:ebp,
  *   28:eip, 32:cs, 36:eflags, 40:esp, 44:ss, 48:es, 52:ds, 56:fs, 60:gs
@@ -388,6 +388,7 @@ hal_vm86_enter:
     mov 24(%esp), %eax    /* regs */
     mov 28(%esp), %ecx    /* vm_cr3 */
     mov 32(%esp), %edx    /* host_esp_slot */
+    mov 36(%esp), %esi    /* espfix_ss (0 or kGdtEspFix*8) */
     mov %esp, (%edx)      /* save host_esp for hal_vm86_return */
     mov %ecx, %cr3        /* switch to VM page directory */
 
@@ -415,6 +416,8 @@ hal_vm86_enter:
     iret
 
 .Lvm_ring3:               /* protected mode: vm_can_enter() has checked the selectors */
+    testl %esi, %esi
+    jnz .Lvm_ring3_espfix
     pushl 44(%eax)        /* ss */
     pushl 40(%eax)        /* esp */
     pushl 36(%eax)        /* eflags */
@@ -432,6 +435,24 @@ hal_vm86_enter:
     pushl 52(%eax)        /* ds */
     mov 0(%eax), %eax
     pop %ds
+    iret
+
+.Lvm_ring3_espfix:        /* 16-bit ring-3 SS: IRET from kGdtEspFix:0x200 so ESP[31:16] == 0 */
+    pushl %esi            /* kGdtEspFix * 8 */
+    pushl 52(%eax)        /* guest ds */
+    mov 48(%eax), %es
+    mov 56(%eax), %fs
+    mov 60(%eax), %gs
+    mov 4(%eax), %ebx
+    mov 8(%eax), %ecx
+    mov 12(%eax), %edx
+    mov 16(%eax), %esi
+    mov 20(%eax), %edi
+    mov 24(%eax), %ebp
+    mov 0(%eax), %eax
+    pop %ds
+    pop %ss
+    mov $0x200, %esp
     iret
 
 /* [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame) */

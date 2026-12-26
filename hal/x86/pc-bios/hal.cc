@@ -171,7 +171,7 @@ struct [[gnu::packed]] IoTss32 {
 };
 
 // GDT slots, the same in every CPU's own table.
-enum : uint32_t { kGdtTss = 5, kGdtDfTss, kGdtCpuId, kGdtTls, kGdtLdt, kGdtSlots };
+enum : uint32_t { kGdtTss = 5, kGdtDfTss, kGdtCpuId, kGdtTls, kGdtLdt, kGdtEspFix, kGdtSlots };
 
 struct TrapFrame;
 
@@ -382,6 +382,7 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     set_gdt_entry(c.gdt[kGdtTss], reinterpret_cast<uint32_t>(&c.tss), sizeof(IoTss32) - 1, 0x89, 0x00);
     set_gdt_entry(c.gdt[kGdtDfTss], reinterpret_cast<uint32_t>(&c.df_tss), sizeof(Tss32) - 1, 0x89, 0x00);
     set_gdt_entry(c.gdt[kGdtCpuId], 0, id, 0x90, 0x40);
+    set_gdt_entry(c.gdt[kGdtEspFix], reinterpret_cast<uint32_t>(c.vm86_stack), sizeof(c.vm86_stack) - 1u, 0x92, 0x40);
 }
 
 // Loads the calling CPU's own GDT and TSS.
@@ -1773,7 +1774,7 @@ struct Vm86TrapFrame {
     uint32_t vm86_es, vm86_ds, vm86_fs, vm86_gs;
 };
 
-extern "C" Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot);
+extern "C" Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot, uint32_t espfix_ss);
 extern "C" [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame);
 
 constexpr size_t kMaxVm86Vms = 4u;
@@ -2154,7 +2155,20 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
         me.vm86_host_cr3 = host_cr3;
 
         vm.regs.eflags = (vm.regs.eflags & kEflagsRing3) | kEflagsFixed | kEflagsIf | (real ? kEflagsVm : 0u);
-        Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, virt_to_phys(vm.pd), &me.vm86_host_esp);
+        uint32_t espfix_ss = 0;
+        if (!real && !(vm_segment(vm, vm.regs.ss).attrib & hw::kSegDefault32)) {
+            // IRETD to a 16-bit ring-3 SS keeps ESP[31:16] from ring-0 ESP (Intel IA-32 espfix32):
+            // IRET from kGdtEspFix:0x200 so guest ESP[31:16] is zeroed (required by 32-bit CS + 16-bit SS, e.g. DJGPP/Quake).
+            constexpr uint32_t kEspFixOff = 0x200u;
+            auto* const frame = reinterpret_cast<uint32_t*>(me.vm86_stack + kEspFixOff);
+            frame[0] = vm.regs.eip;
+            frame[1] = vm.regs.cs;
+            frame[2] = vm.regs.eflags;
+            frame[3] = vm.regs.esp;
+            frame[4] = vm.regs.ss;
+            espfix_ss = kGdtEspFix * 8u;
+        }
+        Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, virt_to_phys(vm.pd), &me.vm86_host_esp, espfix_ss);
 
         me.tss.cpu.esp0 = saved_esp0;
         me.tss.cpu.iomap_base = saved_iomap;
