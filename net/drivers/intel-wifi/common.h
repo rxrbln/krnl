@@ -63,7 +63,6 @@ struct ChipInfo {
     bool is_8265() const { return device_id == 0x24FDu; }
     bool is_7260() const { return device_id == 0x08B1u || device_id == 0x08B2u; }
     bool is_ax200() const { return device_id == 0x2723u; }
-    bool can_restart_fw() const { return is_7260() || is_8265() || is_ax200(); }
 };
 
 // Chip lookup & CNVi/RF-ID firmware resolution (implemented in chips.cc)

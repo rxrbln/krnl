@@ -1427,7 +1427,7 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
 
 bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
                         uint8_t* resp_out, uint32_t* resp_len_out, uint32_t timeout_ms, bool async) {
-    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va || (!fw_alive && (watch_fw || chip->can_restart_fw()))) {
+    if (!mmio || !txq[0].tfd_va || !txq[0].bufs_va) {
         ++cmd_err;
         return false;
     }
@@ -1540,7 +1540,7 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
         if (cmd_replied) break;
 
         ack_irq();
-        if (!fw_alive && (watch_fw || chip->can_restart_fw())) {
+        if (watch_fw && !fw_alive) {
             waiting_cmd = false;
             ++cmd_err;
             return false;
@@ -1612,7 +1612,6 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                              const uint8_t* frame80211, uint32_t frame_len,
                              uint32_t txq_idx) {
     if (!mmio || !tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
-    if (!fw_alive && (watch_fw || chip->can_restart_fw())) return false;
     if (txq_idx != 1u && txq_idx != 2u) {
         txq_idx = 1u;
     }
@@ -1929,7 +1928,7 @@ void IwlTrans::ack_irq() {
         w32(mmio, kCsrInt, inta);
         ++irq_count;
         // Stop queue submissions immediately. The station timer owns restart.
-        if (fw_alive && (inta & (kCsrIntBitSwErr | kCsrIntBitHwErr)) && (watch_fw || chip->can_restart_fw())) {
+        if (fw_alive && (inta & (kCsrIntBitSwErr | kCsrIntBitHwErr)) && watch_fw) {
             fw_alive = false;
             usr::KlogLine(*ring).s("iwlwifi: ").s(chip->name).s(" firmware error ").x(inta);
         }
