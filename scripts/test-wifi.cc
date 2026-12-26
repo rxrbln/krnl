@@ -139,6 +139,7 @@ struct MockRadio {
     uint8_t  bssid[6]{};
     bool     promisc_mgmt = false;
     uint8_t  rates = 0;
+    unsigned tx_window = 0;
     std::vector<Frame> tx_log;
 
     static bool set_freq(void* ctx, uint16_t f) { static_cast<MockRadio*>(ctx)->cur_freq = f; return true; }
@@ -800,7 +801,7 @@ void test_passive_dual_band() {
     }
 }
 
-void test_rx_burst() {
+void test_rx_burst(bool wide) {
     const uint8_t mac[6] = {2, 0, 0, 0, 0, 1}, ap[6] = {2, 0, 0, 0, 0, 2};
     const uint8_t llc[] = {0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0};
     struct Burst {
@@ -816,7 +817,7 @@ void test_rx_burst() {
     sta.radio.ctx = &burst;
     sta.radio.rx_80211 = [](void* ctx, const uint8_t** f, uint32_t* n, int16_t*, uint32_t*) {
         auto& b = *static_cast<Burst*>(ctx);
-        if (b.consumed == 96) return false;
+        if (b.consumed == 192) return false;
         wr_le16(b.frame.data() + 22, b.consumed << 4);
         b.frame.back() = b.consumed++;
         *f = b.frame.data();
@@ -825,21 +826,26 @@ void test_rx_burst() {
     };
     BlockAck ba{};
     ba.rx = true;
+    BlockAck::Extension extra{};
+    if (wide) ba.extra = &extra;
+    ba.rx_window = ba.capacity();
+    CHECK(ba.rx_window == (wide ? 64u : 16u));
     sta.radio.ba = &ba;
-    sta.poll_rx(0);
-    CHECK(burst.consumed == kEthRxSlots - ba.rx_window);
+    // Each call consumes at most 32 descriptors. Fill to the reserve limit.
+    for (unsigned i = 0; i < 4; ++i) sta.poll_rx(0);
+    CHECK(burst.consumed == sta.rx_slots() - ba.rx_window);
     // Disable reordering with packets still queued. Only the ring sentinel
     // needs to remain free once the agreement is gone.
     ba.rx = false;
-    sta.poll_rx(1);
-    CHECK(burst.consumed == kEthRxSlots - 1);
-    for (unsigned i = 0; i < 96; ++i) {
+    for (unsigned i = 0; i < 4; ++i) sta.poll_rx(1);
+    CHECK(burst.consumed == sta.rx_slots() - 1);
+    for (unsigned i = 0; i < 192; ++i) {
         sta.poll_rx(i + 2);
         const volatile uint8_t* frame;
         uint32_t len, token;
         CHECK(sta.rx_eth_pop(&frame, &len, &token) && len == 15 && frame[14] == i);
     }
-    CHECK(!sta.rx_eth_has_pending() && burst.consumed == 96);
+    CHECK(!sta.rx_eth_has_pending() && burst.consumed == 192);
 }
 
 void test_block_ack() {
@@ -853,7 +859,10 @@ void test_block_ack() {
     sta.state = WifiState::kConnected;
     sta.phy = Phy::Vht;
     sta.radio.ba = &ba;
-    sta.radio.configure_ba = [](void*, bool, uint16_t, unsigned) { return true; };
+    sta.radio.configure_ba = [](void* ctx, bool tx, uint16_t, unsigned win) {
+        if (tx) static_cast<MockRadio*>(ctx)->tx_window = win;
+        return true;
+    };
     sta.tick(1);
     CHECK(ba.pending && mr.tx_log.size() == 1);
     auto f = mr.tx_log.back().data;
@@ -920,6 +929,24 @@ void test_block_ack() {
     wr_le16(f.data() + 26, 0x800);
     send();
     CHECK(!ba.rx && ba.tx);
+    // Negotiate the extended receive window, hold a full burst behind a
+    // hole across sequence wrap, then deliver it exactly once in order.
+    BlockAck::Extension extra{};
+    ba.extra = &extra;
+    f[25] = 0;
+    wr_le16(f.data() + 27, (64 << 6) | 2);
+    wr_le16(f.data() + 31, 4064 << 4);
+    send();
+    CHECK(ba.rx && ba.rx_window == 64);
+    for (unsigned i = 1; i < 64; ++i) data((4064 + i) & 4095, 68);
+    CHECK(!sta.rx_eth_has_pending());
+    data(4064, 69);
+    for (unsigned i = 0; i < 64; ++i) pop((4064 + i) & 4095);
+    CHECK(!sta.rx_eth_has_pending());
+    f[25] = 2;
+    wr_le16(f.data() + 26, 0x800);
+    send();
+
     // An AP may offer a smaller receive window than the hardware limit.
     f[25] = 0;
     wr_le16(f.data() + 27, (4 << 6) | 2);
@@ -950,12 +977,14 @@ void test_block_ack() {
     sta.state = WifiState::kConnected;
     std::memcpy(sta.bssid, ap, 6);
     sta.phy = Phy::Vht;
+    ba.tx_window = 48;
     sta.tick(700);
+    CHECK((rd_le16(mr.tx_log.back().data.data() + 27) >> 6) == 48);
     CHECK(ba.pending && (mr.tx_log.back().data[27] & 1));
     f[26] = ba.token;
-    wr_le16(f.data() + 29, 0x403);
+    wr_le16(f.data() + 29, (64 << 6) | 3);
     sta.rx_80211_frame(f.data(), f.size(), -40, 701);
-    CHECK(ba.tx && ba.tx_amsdu);
+    CHECK(ba.tx && ba.tx_amsdu && mr.tx_window == 48 && ba.window == 16);
     CHECK(sta.tx_eth(eth, 60) && !sta.subframes);
     CHECK(sta.tx_eth(eth, sizeof(eth)) && sta.tx_eth(eth, sizeof(eth)));
     CHECK(sta.flush_tx() && (mr.tx_log.back().data[24] & 0x80));
@@ -983,17 +1012,21 @@ void test_wide_channels() {
         uint32_t rng = 123;
         init_sta(sta, mr, rng, mac);
         sta.radio.set_phy = [](void*, Phy, const Channel&) { return true; };
+        sta.radio.ampdu_64k = true;
         CHECK(sta.set_freq_mhz(c.primary == 4 ? 2427 : 5000 + 5 * c.primary) == 0);
         auto beacon = make_beacon(ap, "test", c.primary, false, false);
         auto reply = make_assoc_resp(ap, mac, 0, 3);
         for (auto* frame : {&beacon, &reply}) {
             uint8_t ht[28] = {45, 26, uint8_t(2 | c.smps), 0, 0, 0xff, 0xff};
+            if (frame == &reply) ht[4] = 3 | (5 << 2);
             uint8_t op[24] = {61, 22, c.primary, c.op};
             if (frame == &reply && c.reply_op != 0xff) op[3] = c.reply_op;
             uint8_t map = frame == &reply ? c.reply_map : 0xf0;
             frame->insert(frame->end(), ht, ht + sizeof(ht));
             frame->insert(frame->end(), op, op + sizeof(op));
-            frame->insert(frame->end(), {191, 12, 0, 0, 0, 0, map, 0xff, 0, 0, map, 0xff, 0, 0});
+            // Beacon offers exponent 7. The association response limits it to 1.
+            const uint8_t high = frame == &reply ? 0 : 3;
+            frame->insert(frame->end(), {191, 12, 0, 0, 0x80, high, map, 0xff, 0, 0, map, 0xff, 0, 0});
             frame->insert(frame->end(), {192, 5, 1, c.center, 0, 0xfc, 0xff});
             frame->insert(frame->end(), {221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0});
         }
@@ -1005,12 +1038,17 @@ void test_wide_channels() {
         for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
             if (req[i] == 45) CHECK(bool(req[i + 2] & 2) == (c.width >= 40 || c.reply_op == 0));
             if (req[i] == 191) {
-                CHECK(req[i + 6] == (c.smps ? 0xf0 : 0xfc) && req[i + 10] == req[i + 6]);
+                // A wider receive window must not imply MCS 8/9 transmit support.
+                CHECK(req[i + 6] == (c.smps ? 0xf0 : 0xfc));
+                CHECK(req[i + 10] == req[i + 6]);
+                CHECK(req[i + 4] == 0x80 && req[i + 5] == 1);
                 CHECK(bool(req[i + 2] & 32) == (c.width == 80 || c.reply_op == 0));
             }
         }
         sta.rx_80211_frame(reply.data(), reply.size(), -40, 4);
         CHECK(sta.state == WifiState::kConnected);
+        CHECK(sta.channel.ampdu_exponent == 3 && sta.channel.mpdu_spacing == 5);
+        if (sta.phy == Phy::Vht) CHECK(sta.channel.vht_ampdu_exponent == 1);
         CHECK(sta.channel.width == c.width && sta.channel.streams == c.streams);
     }
 }
@@ -1046,7 +1084,10 @@ void test_ht_amsdu() {
         bool sent_ht = false, sent_vht = false;
         for (size_t i = 28; i + 2 <= req.size(); i += 2 + req[i + 1]) {
             if (req[i] == 45 && req[i + 1] == 26) CHECK(req[i + 4] == (large ? 23 : 28));
-            if (req[i] == 191 && req[i + 1] == 12) CHECK((req[i + 4] & 56) == (large ? 24 : 0));
+            if (req[i] == 191 && req[i + 1] == 12) {
+                CHECK(req[i + 4] == (large ? 0x80 : 0));
+                CHECK(req[i + 5] == (large ? 1 : 0));
+            }
             sent_ht |= req[i] == 45 && req[i + 1] == 26;
             sent_vht |= req[i] == 191 && req[i + 1] == 12;
         }
@@ -1195,7 +1236,8 @@ int main() {
     test_disassoc_during_auth();
     test_wide_channels();
     test_ht_amsdu();
-    test_rx_burst();
+    test_rx_burst(false);
+    test_rx_burst(true);
     test_block_ack();
     test_rate_8265();
     test_passive_dual_band();
