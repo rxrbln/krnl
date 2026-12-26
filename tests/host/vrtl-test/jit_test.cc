@@ -806,6 +806,41 @@ Program sse2_directed() {
     return p;
 }
 
+// Directed regression test for SSA dominance across IN AL/AX, DX (preserving AH / upper EAX)
+// and CMPXCHG [mem], r on mismatch (preserving r when first read inside the branch).
+Program io_cmpxchg_directed() {
+    Program p = Generator(7).make(2); // 16-bit real mode
+    p.regs.rax = 0x12345678u;
+    p.regs.rbx = 0;
+    p.regs.rsi = 0xCAFEu;
+    p.regs.rdi = 0x0100u;
+    p.code = {
+        0xBA, 0xC6, 0x03,       // mov dx, 0x3c6 (VGA DAC mask + 0x3c7: stateless deterministic readback)
+        0xB0, 0x55,             // mov al, 0x55
+        0xEE,                   // out dx, al
+        0xB9, 0x20, 0x00,       // mov cx, 32
+        // loop: (off 9)
+        0xB8, 0x11, 0xA7,       // mov ax, 0xA711 (AH = 0xA7)
+        0xEC,                   // in al, dx  -> AX must become 0xA755, upper EAX kept
+        0x01, 0xC3,             // add bx, ax
+        0x8A, 0xC4,             // mov al, ah -> AL = 0xA7 (X-Wing palette pattern)
+        0x01, 0xC3,             // add bx, ax
+        0xED,                   // in ax, dx  -> AX = 0x0055, preserves upper 16 bits of EAX
+        0x01, 0xC3,             // add bx, ax
+        0xE2, 0xF1,             // loop -15 (back to off 9)
+        // Fresh join block for CMPXCHG mismatch where SI is not pre-loaded in this block:
+        0xB9, 0x20, 0x00,       // mov cx, 32
+        0xC7, 0x05, 0x99, 0x99, // mov word [di], 0x9999
+        // loop2: (off 31)
+        0xB8, 0x00, 0x00,       // mov ax, 0x0000 (!= [di])
+        0x0F, 0xB1, 0x35,       // cmpxchg [di], si (mismatch: must not define SI only on match)
+        0x01, 0xF3,             // add bx, si
+        0xE2, 0xF6,             // loop -10 (back to off 31)
+        0xF4                    // hlt
+    };
+    return p;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -817,6 +852,18 @@ int main(int argc, char** argv) {
         const Program p = patching();
         const Result a = bench.run(p, 0), b = bench.run(p, 16);
         if (!a.ended || !b.ended || !same(p, a, b)) printf("patched code: FAILED\n"), ++failed;
+    }
+    {
+        const Program p = io_cmpxchg_directed();
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        translated += b.jit.translated, refused += b.jit.failed, entered += b.jit.entered;
+        if (!a.ended || !b.ended || !same(p, a, b) || !b.jit.translated || !b.jit.entered)
+            printf("io/cmpxchg directed (tier-2): FAILED (ended=%d/%d translated=%u entered=%llu)\n", a.ended, b.ended, b.jit.translated, static_cast<unsigned long long>(b.jit.entered)), ++failed;
+        SoftBench soft;
+        const Result c = soft.run(p, 4);
+        translated += c.jit.translated, refused += c.jit.failed, entered += c.jit.entered;
+        if (!c.ended || !same(p, a, c) || !c.jit.translated || !c.jit.entered)
+            printf("io/cmpxchg directed (tier-1): FAILED (ended=%d translated=%u entered=%llu)\n", c.ended, c.jit.translated, static_cast<unsigned long long>(c.jit.entered)), ++failed;
     }
     {
         const Program p = long_mode_directed();

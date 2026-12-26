@@ -210,12 +210,14 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         const Value ok = _b.call(helper(Helper::kPortIn), {_state, reg(kDx, 2, true), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();
         _b.br(ok, next, fail, RirBuilder::kLikely);
+        const Env saved = _env;
         _b.bb = fail;
         Block* const done = _b.block();
         _b.br(kept(4, offsetof(JitState, retry)), retry(), done, RirBuilder::kLikely);
         _b.bb = done;
         set_reg(kAx, bytes, kept(bytes, offsetof(JitState, io_val)), true);
         _b.br(leaving(rip_const(n.rip + in.len), false));
+        _env = saved;
         _b.bb = next;
         set_reg(kAx, bytes, kept(bytes, offsetof(JitState, io_val)), true);
         return true;
@@ -662,16 +664,16 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         Flags flags{};
         arithmetic(7, acc, dst, bytes, flags);
         if (live_flags) set_flags(flags);
-        const Value eq = is(::Op::Eq, acc, dst);
+        const Value eq = is(::Op::Eq, acc, dst), src = reg(in.reg, bytes, in.rex);
         if (p.memory) {
             Block *const hit = _b.block(), *const done = _b.block();
             _b.br(eq, hit, done, RirBuilder::kLikely);
             _b.bb = hit;
-            put(p, bytes, reg(in.reg, bytes, in.rex), in.rex);
+            put(p, bytes, src, in.rex);
             _b.br(done);
             _b.bb = done;
         } else {
-            put(p, bytes, _b.select(eq, reg(in.reg, bytes, in.rex), dst), in.rex);
+            put(p, bytes, _b.select(eq, src, dst), in.rex);
         }
         Value ax_miss = dst;
         if (bytes < 4) {
