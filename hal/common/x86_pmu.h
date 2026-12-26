@@ -107,6 +107,7 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
         };
         if (!program()) {
             release();
+            c = {};
             return kHwRegFault;
         }
         return kHwRegOk;
@@ -116,6 +117,7 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
         if (full != (op == PmuOp::kStop)) return kHwRegBusy;
         return release() ? kHwRegOk : kHwRegFault;
     }
+    if (op != PmuOp::kRead) return kHwRegDenied;
     uint64_t now[P::kCount];
     if (!sample(now)) return kHwRegFault;
     for (unsigned i = 0; i < n; ++i)

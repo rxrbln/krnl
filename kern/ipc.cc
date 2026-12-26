@@ -103,7 +103,7 @@ void Task::set_state(TaskState s, uint64_t submitted) {
     if (s == state) return;
     // A wait that ended before the CPU was given up is no wakeup.
     if (s == TaskState::kRunnable && state == TaskState::kBlocked && running_on_cpu == -1 && !stopped) {
-        if (trace_mode == TraceMode::Full) [[unlikely]] trace_wake(*this, submitted);
+        if (__builtin_expect(trace_mode == TraceMode::Full, false)) trace_wake(*this, submitted);
         g_woken.set(slot);
     } else g_woken.clear(slot);
     g_in_state[static_cast<size_t>(state)].clear(slot);
@@ -121,7 +121,10 @@ void Task::set_state(TaskState s, uint64_t submitted) {
 
 void Task::set_stop(uint8_t why, bool on) {
     __atomic_store_n(&stopped, static_cast<uint8_t>(on ? stopped | why : stopped & ~why), __ATOMIC_RELEASE);
-    if (stopped) g_woken.clear(slot);
+    if (stopped) {
+        g_woken.clear(slot);
+        trace_generation = 0;
+    }
 }
 
 void Task::enqueue_ready() {
@@ -248,10 +251,10 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         if (t.batch_req_ids[k] != req_id) continue;
         t.batch_results[k] = reply_status != abi::kErrLink || (k == 0 && take_link(t, static_cast<uint8_t>(abi::OpCode::kOpen), reply))
             ? reply_status : static_cast<int32_t>(abi::kErrIo);
-        if (tracing()) trace_reply(t, req_id, t.batch_results[k]);
+        const uint64_t replied = tracing() ? trace_reply(t, req_id, t.batch_results[k]) : 0;
         t.batch_req_ids[k] = 0;
         if (++t.batch_done != t.batch_count) return true;
-        t.set_state(TaskState::kRunnable);
+        t.set_state(TaskState::kRunnable, replied);
         t.blocked_req_owner = 0;
         t.blocked_deadline = 0;
         t.batch_ready = true;
@@ -262,8 +265,8 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     if (t.blocked_req_id != req_id) return false;
     if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kMap) && reply_status >= 0)
         reply_status = reply ? install_file_pages(t, *reply) : abi::kErrIo;
-    if (tracing()) trace_reply(t, req_id, reply_status);
-    t.set_state(TaskState::kRunnable);
+    const uint64_t replied = tracing() ? trace_reply(t, req_id, reply_status) : 0;
+    t.set_state(TaskState::kRunnable, replied);
     t.blocked_req_id = 0;
     t.blocked_req_owner = 0;
     t.blocked_deadline = 0;

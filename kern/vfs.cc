@@ -2130,13 +2130,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if ((t->uid == 0 || (t->caps & kCapSuper)) && __atomic_load_n(&g_per_cpu[c].pmu_active, __ATOMIC_ACQUIRE)) {
                 uint64_t val = 0;
                 const int32_t rc = cpu_reg_on(c, 0, &val, false, hal::PmuOp::kRead);
+                if (rc < 0) {
+                    out.fmt("pmu cpu=%u error=%d\n", c, rc);
+                    continue;
+                }
                 using P = hal::PmuCounters;
                 const auto& pmu = g_per_cpu[c].pmu;
                 const char* name = pmu.fixed_mask ? "pmu" : "llc";
-                if (rc < 0) {
-                    out.fmt("%s cpu=%u error=%d\n", name, c, rc);
-                    continue;
-                }
                 auto count = [&](P::Index i) { return static_cast<unsigned long long>(pmu.value[i]); };
                 out.fmt("%s cpu=%u", name, c);
                 if (pmu.group == hal::PmuOp::kStartLlc || pmu.group == hal::PmuOp::kStart) {

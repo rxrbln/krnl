@@ -2041,14 +2041,17 @@ static bool trace_round_trip(abi::IoRing& ring, const abi::Sqe& rd, bool ipc, bo
     auto command = [&](const char* cmd, uint32_t n) {
         return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, fd, reinterpret_cast<uintptr_t>(cmd), n, 0, 122));
     };
+    if (command("start wake 0", 12) != abi::kErrInval || command("start ipc 0", 11) != abi::kErrInval ||
+        command("start ipc 65537", 15) != abi::kErrInval) {
+        usr::close(ring, fd);
+        return false;
+    }
     const int tsc_result = tsc ? command("start tsc", 9) : 0;
     if (tsc && tsc_result == abi::kErrNotImpl) {
         usr::close(ring, fd);
         return true;
     }
-    if (command("start wake 0", 12) != abi::kErrInval || command("start ipc 0", 11) != abi::kErrInval ||
-        command("start ipc 65537", 15) != abi::kErrInval ||
-        (tsc ? tsc_result != 9 : ipc ? command("start ipc 1", 11) != 11 : command("start", 5) != 5)) {
+    if (tsc ? tsc_result != 9 : ipc ? command("start ipc 1", 11) != 11 : command("start", 5) != 5) {
         usr::close(ring, fd);
         return false;
     }
@@ -2058,9 +2061,9 @@ static bool trace_round_trip(abi::IoRing& ring, const abi::Sqe& rd, bool ipc, bo
     ok = ring_call_retry(ring, rd) > 0 && ok;
     ok = command("stop", 4) == 4 && ok && usr::p9_read(ring, fd, &h, sizeof(h)) == sizeof(h)
          && h.magic == abi::kTraceMagic && h.state == 2 && h.hz && !h.lost;
-    abi::TraceRecord events[64];
+    abi::TraceRecord events[256];
     size_t count = 0;
-    while (ok && count < h.total && h.total <= 64) {
+    while (ok && count < h.total && h.total <= 256) {
         auto sq = usr::make_sqe(abi::OpCode::kRead, fd, reinterpret_cast<uintptr_t>(events + count),
                                 sizeof(events) - count * sizeof(events[0]), 0, 123);
         sq.aux[1] = sizeof(h) + count * sizeof(events[0]);

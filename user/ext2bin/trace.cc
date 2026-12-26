@@ -27,7 +27,7 @@ static bool snapshot(int fd, bool dump) {
         printf("%s events=%llu lost=%llu\n", states[h.state], (unsigned long long)h.total, (unsigned long long)h.lost);
         return true;
     }
-    if (h.state != 2 || !transfer(1, &h, sizeof(h), true)) return false;
+    if (h.state != 2 || h.lost > h.total || !transfer(1, &h, sizeof(h), true)) return false;
     uint64_t left = (h.total - h.lost) * sizeof(abi::TraceRecord);
     char buf[4096];
     while (left) {

@@ -9,12 +9,13 @@ namespace kern_int {
 // Only paths holding the kernel lock may emit. In particular,
 // never call from the unlocked timer fast path. The same lock serializes
 // control and reads, so a sequence also orders equal timestamps across CPUs.
-TraceMode trace_mode;
+alignas(64) TraceMode trace_mode;
 hal::CpuId g_trace_cpu;
 using namespace recorder;
 void recorder::freeze() {
     header.state = 2;
     trace_mode = TraceMode::Off;
+    if (++generation == 0) ++generation;
 }
 
 uint64_t record_trace(TraceEvent event, uint32_t tid, uint32_t request, uint32_t value, uint8_t detail) {

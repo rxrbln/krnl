@@ -46,16 +46,17 @@ inline void emit(hal::CpuId cpu, uint64_t now, TraceEvent event, uint32_t tid, u
     records[i % capacity] = {now, ++header.total, tid, request, value, static_cast<uint16_t>(cpu), event, detail};
 }
 
-inline void trace_reply(Task& t, uint32_t request, int32_t status) {
-    if (!selected(request)) return;
+inline uint64_t trace_reply(Task& t, uint32_t request, int32_t status) {
+    if (!selected(request)) return 0;
     const uint64_t now = stamp();
     emit(g_trace_cpu, now, TraceEvent::Reply, t.id, request, status);
-    // A partial batch reply is not a wakeup. In IPC mode any sampled
-    // completion in the batch needs the client's eventual resume event.
-    if (trace_mode == TraceMode::Ipc || !t.batch_count || t.batch_done + 1 == t.batch_count) {
+    // In IPC mode any sampled completion in a batch needs the client's eventual
+    // resume event; in Full mode the reply timestamp is passed to set_state().
+    if (trace_mode == TraceMode::Ipc) {
         t.trace_ready_at = now;
         t.trace_generation = generation;
     }
+    return now;
 }
 
 inline void trace_wake(Task& t, uint64_t submitted) {
