@@ -1894,9 +1894,37 @@ void test_bond_store() {
 }
 
 
+static void test_classic_pairing_sequence() {
+    MockHciTransport tr;
+    bt::Hci hci(&tr);
+    init_hci(tr, hci);
+    constexpr uint16_t handle = 0x0100;
+    const bt::BdAddr pad = {{1, 2, 3, 4, 5, 6}};
+    inject_classic_conn(tr, hci, handle, pad);
+    CHECK(hci.pair_classic(handle));
+    CHECK(tr.has_cmd(bt::kHciOpAuthenticationRequested));
+    CHECK(!tr.has_cmd(bt::kHciOpSetConnEncryption));
+
+    // A failure releases the pending request and leaves the link unencrypted.
+    tr.rx_events.push_back({bt::kHciEvtAuthenticationComplete, 3, 0x05, 0, 1});
+    hci.poll(100);
+    CHECK(!tr.has_cmd(bt::kHciOpSetConnEncryption));
+    CHECK(hci.pair_classic(handle));
+
+    tr.rx_events.push_back({bt::kHciEvtAuthenticationComplete, 3, 0, 1, 1});
+    hci.poll(100);
+    CHECK(!tr.has_cmd(bt::kHciOpSetConnEncryption));
+    tr.rx_events.push_back({bt::kHciEvtAuthenticationComplete, 3, 0, 0, 1});
+    hci.poll(100);
+    CHECK(tr.has_cmd(bt::kHciOpSetConnEncryption));
+    const auto& cmd = tr.tx_cmds.back();
+    CHECK(cmd.size() == 6 && rd_le16(cmd.data() + 3) == handle && cmd[5] == 1);
+}
+
 int main() {
     test_bond_store();
     test_hci_init_and_discovery();
+    test_classic_pairing_sequence();
     test_l2cap_and_acl_frag();
     test_security_classic_and_ble_smp();
     test_sdp_and_gatt();

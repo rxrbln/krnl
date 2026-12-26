@@ -881,7 +881,7 @@ struct BtService {
                 }
                 return smp.pair_le(c->handle, hci.local_addr(), addr, c->peer_addr_type);
             }
-            return hci.send_set_conn_encryption(c->handle, true);
+            return hci.pair_classic(c->handle);
         }
         if (starts_with(s, len, "xbox ")) {
             bt::BdAddr addr{};

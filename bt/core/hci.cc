@@ -118,6 +118,7 @@ bool Hci::init(uint32_t now_ms) {
         conns_[i] = Connection{};
     }
     le_scan_pending_enable_ = false;
+    classic_auth_handle_ = kNoClassicAuth;
     init_retries_ = 0;
     init_state_ = InitState::kReset;
     init_cmd_sent_ms_ = now_ms;
@@ -450,6 +451,18 @@ bool Hci::send_user_confirm_reply(const BdAddr& addr, bool accept) {
                     params, sizeof(params));
 }
 
+bool Hci::pair_classic(uint16_t conn_handle) {
+    const Connection* c = find_connection(conn_handle);
+    if (!c || c->link_type != LinkType::kBrEdr) return false;
+    if (c->encrypted || classic_auth_handle_ == c->handle) return true;
+    if (classic_auth_handle_ != kNoClassicAuth) return false;
+    uint8_t params[2];
+    put_le16(params, c->handle);
+    if (!send_cmd(kHciOpAuthenticationRequested, params, sizeof(params))) return false;
+    classic_auth_handle_ = c->handle;
+    return true;
+}
+
 bool Hci::send_set_conn_encryption(uint16_t conn_handle, bool enable) {
     uint8_t params[3];
     put_le16(params, conn_handle);
@@ -648,6 +661,15 @@ void Hci::handle_event(const uint8_t* pkt, size_t len, uint32_t now_ms) {
     case kHciEvtNumCompletedPackets:
         handle_num_completed_packets(p, param_len);
         break;
+    case kHciEvtAuthenticationComplete:
+        if (param_len >= 3) {
+            const uint16_t handle = get_le16(p + 1) & 0x0fffu;
+            if (handle != classic_auth_handle_) break;
+            classic_auth_handle_ = kNoClassicAuth;
+            const Connection* c = find_connection(handle);
+            if (!p[0] && c && !c->encrypted) (void)send_set_conn_encryption(handle, true);
+        }
+        break;
     case kHciEvtEncryptionChange:
         if (param_len >= 4) {
             const uint8_t status = p[0];
@@ -790,8 +812,7 @@ void Hci::handle_command_complete(const uint8_t* p, size_t len, uint32_t now_ms)
 
 void Hci::handle_command_status(const uint8_t* p, size_t len) {
     if (len < 4) return;
-    // p[0] = status, p[1] = num_hci_cmd_pkts, p[2..3] = opcode
-    (void)p;
+    if (p[0] && get_le16(p + 2) == kHciOpAuthenticationRequested) classic_auth_handle_ = kNoClassicAuth;
 }
 
 void Hci::handle_inquiry_result(const uint8_t* p, size_t len, bool has_rssi) {
@@ -923,6 +944,7 @@ void Hci::handle_disconn_complete(const uint8_t* p, size_t len) {
     if (status != 0) return;
     const uint16_t handle = get_le16(p + 1) & 0x0FFFu;
     const uint8_t reason = p[3];
+    if (classic_auth_handle_ == handle) classic_auth_handle_ = kNoClassicAuth;
     if (Connection* c = find_conn_mut(handle)) {
         c->active = false;
         c->rx_len = 0;

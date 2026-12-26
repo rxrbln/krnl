@@ -24,6 +24,7 @@ constexpr uint16_t kHciOpLinkKeyReqReply         = 0x040Bu;
 constexpr uint16_t kHciOpLinkKeyReqNegReply      = 0x040Cu;
 constexpr uint16_t kHciOpPinCodeReqReply         = 0x040Du;
 constexpr uint16_t kHciOpPinCodeReqNegReply      = 0x040Eu;
+constexpr uint16_t kHciOpAuthenticationRequested = 0x0411u;
 constexpr uint16_t kHciOpSetConnEncryption       = 0x0413u;
 constexpr uint16_t kHciOpRemoteNameReq           = 0x0419u;
 constexpr uint16_t kHciOpIoCapReqReply           = 0x042Bu;
@@ -54,6 +55,7 @@ constexpr uint8_t kHciEvtConnComplete            = 0x03u;
 constexpr uint8_t kHciEvtConnRequest             = 0x04u;
 constexpr uint8_t kHciEvtDisconnComplete         = 0x05u;
 constexpr uint8_t kHciEvtRemoteNameReqComplete   = 0x07u;
+constexpr uint8_t kHciEvtAuthenticationComplete  = 0x06u;
 constexpr uint8_t kHciEvtEncryptionChange        = 0x08u;
 constexpr uint8_t kHciEvtCommandComplete         = 0x0Eu;
 constexpr uint8_t kHciEvtCommandStatus           = 0x0Fu;
@@ -208,6 +210,7 @@ public:
     bool send_io_cap_reply(const BdAddr& addr, uint8_t io_cap, uint8_t oob_present,
                            uint8_t auth_req);
     bool send_user_confirm_reply(const BdAddr& addr, bool accept = true);
+    bool pair_classic(uint16_t conn_handle);
     bool send_set_conn_encryption(uint16_t conn_handle, bool enable);
     bool send_le_start_encryption(uint16_t conn_handle, const uint8_t rand[8],
                                   uint16_t ediv, const uint8_t ltk[16]);
@@ -256,6 +259,8 @@ private:
     uint8_t  le_acl_max_pkts_ = 4;
     bool     le_supported_ = false;
     bool     le_scan_pending_enable_ = false;
+    static constexpr uint16_t kNoClassicAuth = 0xffffu;
+    uint16_t classic_auth_handle_ = kNoClassicAuth;
 
     DeviceInfo devices_[kMaxDevices]{};
     size_t     device_count_ = 0;
