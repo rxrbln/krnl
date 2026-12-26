@@ -2778,6 +2778,7 @@ static NicDev* start_mvm(abi::IoRing& ring, const ChipInfo& chip, uint32_t bdf, 
     d->trans.mmio         = mmio;
     d->trans.bdf          = bdf;
     d->trans.irq          = irq;
+    d->trans.watch_fw     = chip.is_7260() || chip.is_8265() || chip.is_ax200();
     d->trans.wide_cmd     = (chip.trans >= TransGen::kGen2 || chip.family == Family::kMld);
     d->trans.on_notif     = mvm_on_notif;
     d->trans.on_notif_ctx = d;
@@ -2909,7 +2910,7 @@ static NicDev* start_mvm(abi::IoRing& ring, const ChipInfo& chip, uint32_t bdf, 
     radio.stop           = mvm_mld_stop;
     radio.destroy        = mvm_mld_destroy;
 
-    if (chip.can_restart_fw()) {
+    if (d->trans.watch_fw) {
         radio.failed = [](void* ctx) { return !static_cast<MvmMldDev*>(ctx)->trans.fw_alive; };
         radio.restart = [](wifi::WifiRadio& current) {
             auto& tr = static_cast<MvmMldDev*>(current.ctx)->trans;
@@ -2935,11 +2936,11 @@ static NicDev* start_mvm(abi::IoRing& ring, const ChipInfo& chip, uint32_t bdf, 
     nic->dma = tmp_nic->dma;
     tmp_nic->dma = nullptr;
     usr::free(tmp_nic);
-    d->trans.nic = nic;
     if (replace) {
         mvm_mld_destroy(replace->ctx);
         *replace = radio;
     }
+    d->trans.nic = nic;
     if ((chip.is_7260() || chip.is_8265()) && nic->irq_id) {
         // The command and firmware paths poll before wifi_create_nic claims
         // the line. Wake net-srv for RX (including TX replies) only after
