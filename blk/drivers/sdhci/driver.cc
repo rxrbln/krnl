@@ -338,11 +338,12 @@ bool ricoh_ready(BlkDev* dev, abi::IoRing& ring, bool online) {
     if (usr::clock_us(ring) < sd->retry_us) return false;
     if (!sd->init(ring) || sd->changed()) {
         sd->sectors = 0;
+        sd->w32(kRegHostPwr, 0);
         sd->retry_us = usr::clock_us(ring) + 1'000'000u;
         return false;
     }
     sd->retry_us = 0;
-    if (sd->use_dma) usr::pci_dma_on(ring, sd->pci_bdf);
+    if (sd->use_dma && sd->pci_bdf != kNoPci) usr::pci_dma_on(ring, sd->pci_bdf);
     log_card(sd, ring);
     return true;
 }

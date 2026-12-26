@@ -1122,8 +1122,11 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
             d->got_init_complete = true;
             break;
         case kCmdTx: {
+            const uint16_t ax_qid = (pkt.payload && pkt.payload_len >= 40u)
+                ? abi::rd_le16(pkt.payload + 36u)
+                : static_cast<uint16_t>((pkt.seq >> 8) & 0x1Fu);
             if (d->chip->is_ax200() && pkt.payload_len >= 44 && d->ax.phy != wifi::Phy::Legacy &&
-                ((pkt.seq >> 8) & 31) == d->trans.txq[2].hw_qid) {
+                ax_qid == d->trans.txq[2].hw_qid) {
                 const uint8_t status = pkt.payload[pkt.payload_len - 8];
                 if (d->rate_scale_ready) d->ax.last_rate = abi::rd_le32(pkt.payload + 4);
                 else d->ax.rate.complete(d->ax.sent[pkt.seq % kTxRingCount], status == 1 || status == 2, pkt.payload[3]);
@@ -1145,15 +1148,13 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
                 if (uint8_t(pkt.seq - q.read_ptr) < uint8_t(q.write_ptr - q.read_ptr))
                     ac.rate.complete(ac.sent[0][pkt.seq % kTxRingCount], ack, pkt.payload[3]);
             }
-            ++d->tx_done;
             uint32_t txq_idx = 1u;
             if (d->chip && d->chip->trans >= TransGen::kGen2 && d->ap_txq_ready) {
                 // Gen 2/3/4 iwl_tx_resp carries tx_queue (le16) at payload offset 36
                 if (pkt.payload && pkt.payload_len >= 40u) {
-                    const uint16_t hw_qid = abi::rd_le16(pkt.payload + 36u);
-                    if (hw_qid == d->trans.txq[2].hw_qid) {
+                    if (ax_qid == d->trans.txq[2].hw_qid) {
                         txq_idx = 2u;
-                    } else if (hw_qid != d->trans.txq[1].hw_qid &&
+                    } else if (ax_qid != d->trans.txq[1].hw_qid &&
                                ((pkt.seq >> 8) & 0x1Fu) == d->trans.txq[2].hw_qid) {
                         txq_idx = 2u;
                     }
@@ -1161,6 +1162,12 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
                     txq_idx = 2u;
                 }
             }
+            // AX200 aggregated A-MPDUs stay owned by firmware until BA_NOTIF reports the next TFD.
+            if (d->chip && d->chip->is_ax200() && d->ax.ba && txq_idx == 2u &&
+                pkt.payload && pkt.payload_len >= 1u && pkt.payload[0] > 1u) {
+                break;
+            }
+            ++d->tx_done;
             d->trans.reclaim_tx(txq_idx, pkt.seq);
             break;
         }
@@ -2349,7 +2356,7 @@ void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
         if (d->ac && d->ap_sta_added) {
             auto& tr = d->trans;
             const auto& q = tr.txq[1];
-            for (unsigned ms = 0; ms < 50 && q.read_ptr != q.write_ptr; ++ms) {
+            for (unsigned ms = 0; ms < 50 && tr.fw_alive && q.read_ptr != q.write_ptr; ++ms) {
                 RxPacket pkt{};
                 for (unsigned i = 0; i < kRxRingCount && tr.pop_rx(pkt); ++i) {
                     handle_notif(d, pkt);
@@ -2578,7 +2585,7 @@ bool configure_gen1_ba(void* ctx, bool tx, uint16_t ssn, unsigned win) {
         if (!tr.send_cmd(kCmdScdQueueCfg, &cfg, sizeof(cfg))) return false;
     } else {
         kick_gen1(d);
-        for (unsigned ms = 0; ms < 250 && q.read_ptr != q.write_ptr; ++ms) {
+        for (unsigned ms = 0; ms < 250 && tr.fw_alive && q.read_ptr != q.write_ptr; ++ms) {
             RxPacket pkt{};
             for (unsigned i = 0; i < kRxRingCount && tr.pop_rx(pkt); ++i) {
                 handle_notif(d, pkt);
@@ -2814,7 +2821,7 @@ bool mvm_mld_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return false;
 
-    for (uint32_t tries = 0; tries < kRxRingCount; ++tries) {
+    for (uint32_t tries = 0; tries < d->trans.rx_count; ++tries) {
         RxPacket pkt{};
         if (!d->trans.pop_rx(pkt)) return false;
 
@@ -3003,10 +3010,10 @@ static NicDev* start_mvm(abi::IoRing& ring, const ChipInfo& chip, uint32_t bdf, 
     NicDev* registered = replace ? static_cast<MvmMldDev*>(replace->ctx)->trans.nic : nullptr;
     bool apm_started = false;
     auto fail_cleanup = [&]() -> NicDev* {
-        if (apm_started && !d->trans.stop() && registered) {
+        if (apm_started && !d->trans.stop()) {
             // Quarantine this attempt's mappings until the next confirmed
             // bus-master stop. Do not return live DMA to another device.
-            registered->dma = tmp_nic->dma;
+            if (registered && !registered->dma) registered->dma = tmp_nic->dma;
             tmp_nic->dma = nullptr;
         }
         nic_free(tmp_nic);
@@ -3274,7 +3281,12 @@ static NicDev* start_mvm(abi::IoRing& ring, const ChipInfo& chip, uint32_t bdf, 
     if (d->sta_key_size) {
         radio.set_rx_ccmp = [](void* ctx, const uint8_t* tk) {
             auto* dev = static_cast<MvmMldDev*>(ctx);
-            return dev->ap_sta_added && set_pairwise_key(dev, tk) && mvm_send_mac_ctx(dev, kCtxtActionModify);
+            if (!dev->ap_sta_added || !set_pairwise_key(dev, tk)) return false;
+            if (!mvm_send_mac_ctx(dev, kCtxtActionModify)) {
+                dev->ccmp_key = false;
+                return false;
+            }
+            return true;
         };
         radio.rx_crypto = [](void* ctx, const uint8_t* f, size_t) {
             auto& dev = *static_cast<MvmMldDev*>(ctx);

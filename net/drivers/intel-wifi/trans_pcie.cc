@@ -912,6 +912,8 @@ bool IwlTrans::alloc_rings() {
     }
     rx_count = chip->is_ax200() ? 256u : kRxRingCount;
     rx_offset = 0;
+    rx_packed_slot = 0xFFFFFFFFu;
+    __builtin_memset(rx_in_use, 0, sizeof(rx_in_use));
     wide_cmd = gen2;
     if (chip->is_ax200()) txq[2].stride = 8192u; // Large VHT A-MSDUs
 
@@ -1549,9 +1551,9 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     }
 
     waiting_cmd = false;
+    if (cmd_id == kCmdAddStaKey) __builtin_memset(buf + hdr_size, 0, len);
 
     if (cmd_replied) {
-        if (cmd_id == kCmdAddStaKey) __builtin_memset(buf + hdr_size, 0, len);
         ++cmd_ok;
         if (resp_out && resp_len_out) {
             const uint32_t cap = *resp_len_out;
@@ -1863,12 +1865,17 @@ bool IwlTrans::pop_rx(RxPacket& out) {
     const uint32_t frame_len = len_n_flags & kFhRscsrFrameSizeMask;
     const uint32_t next = rx_offset + align_up(frame_len + 4u, 64u);
     rx_offset = 0;
+    rx_packed_slot = 0xFFFFFFFFu;
     // FH can pack several notifications into one RBD. Keep hardware ownership
     // withheld until the consumer has finished with the final payload.
     if ((chip->is_8265() || chip->mvm_aggregation) && frame_len >= 4u && next + 8u <= kRxBufSize) {
         const uint32_t len = abi::rd_le32(rx_bufs_va + slot * kRxBufSize + next) & kFhRscsrFrameSizeMask;
-        if (len >= 4u && next + 4u + len <= kRxBufSize) rx_offset = next;
+        if (len >= 4u && next + 4u + len <= kRxBufSize) {
+            rx_offset = next;
+            rx_packed_slot = slot;
+        }
     }
+    rx_in_use[slot >> 6] |= 1ULL << (slot & 63u);
     if (!rx_offset) rx_read = (ring_idx + 1u) & (rx_count - 1u);
     if (len_n_flags == kFhRscsrFrameInvalid || frame_len < 4u || frame_len + 4u > available) {
         repost_rx(slot);
@@ -1889,7 +1896,10 @@ bool IwlTrans::pop_rx(RxPacket& out) {
 
 void IwlTrans::repost_rx(uint32_t slot) {
     if (slot >= rx_count || !rx_bd_va || !rx_bufs_va) return;
-    if (rx_offset && (chip->is_ax200() || slot == rx_read)) return;
+    if (rx_offset && slot == rx_packed_slot) return;
+    const uint64_t bit = 1ULL << (slot & 63u);
+    if (!(rx_in_use[slot >> 6] & bit)) return;
+    rx_in_use[slot >> 6] &= ~bit;
 
     const uint64_t buf_pa = rx_bufs_pa + static_cast<uint64_t>(slot) * kRxBufSize;
     if (chip->is_8265() || chip->mvm_aggregation) __builtin_memset(rx_bufs_va + slot * kRxBufSize, 0, kRxBufSize);

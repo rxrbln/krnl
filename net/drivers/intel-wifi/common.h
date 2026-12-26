@@ -435,6 +435,8 @@ struct IwlTrans {
     uint8_t*        keep_warm_va = nullptr;
     uint64_t        keep_warm_pa = 0;
     uint32_t        rx_offset = 0; // Next packed packet in the current Gen 1 buffer
+    uint32_t        rx_packed_slot = 0xFFFFFFFFu;
+    uint64_t        rx_in_use[4]{}; // Tracks popped RX slots awaiting repost_rx()
     uint8_t*        fw_dma_va = nullptr; // Contiguous DMA staging for firmware sections
     uint64_t        fw_dma_pa = 0;
     size_t          fw_dma_bytes = 0;

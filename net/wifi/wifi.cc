@@ -651,7 +651,10 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
             s->tx_pn = 1;
             __builtin_memset(s->rx_pn_unicast, 0, sizeof(s->rx_pn_unicast));
             s->rx_pn_unicast_init_mask = 0;
-            if (!install_key(s, false, 0)) return fail(s, "key");
+            if (!install_key(s, false, 0)) {
+                s->ptk_valid = false;
+                return fail(s, "key");
+            }
         }
         if (s->gtk_valid && !(GroupKey(s) == old_group)) {
             s->rx_pn_group = 0;
@@ -1271,14 +1274,14 @@ void WifiSta::init(const WifiRadio& r, bool (*rng)(void*, uint8_t*, size_t), voi
 }
 
 int32_t WifiSta::start_scan(uint32_t now_ms) {
-    if (!radio_on) return -1;
+    if (!radio_on || recovering) return -1;
     if (state == WifiState::kConnected) return 0; // avoid interrupting active link unless disconnected first
     ba_reset(this);
     bss_count = 0;
     scan_idx = 0;
     state = WifiState::kScanning;
     last_error = nullptr;
-    cur_freq_mhz = radio.freqs[0];
+    if (radio.freqs && radio.freq_count) cur_freq_mhz = radio.freqs[0];
     if (radio.fullmac) {
         scan_done = false;
         scan_next_ms = now_ms + kFullmacScanMs;
@@ -1517,6 +1520,10 @@ uint32_t WifiSta::recover_radio(uint32_t now_ms) {
         ptk_valid = ptk_fresh = gtk_valid = have_eapol_replay = false;
         rx_pn_unicast_init_mask = 0;
         rx_pn_group_init = false;
+        if (radio.ba) {
+            radio.ba->rx = radio.ba->tx = radio.ba->requested = radio.ba->pending = false;
+            radio.ba->clear_rx();
+        }
         recovering = true;
         recovery_at = now_ms + 100;
     }
@@ -1537,7 +1544,7 @@ uint32_t WifiSta::recover_radio(uint32_t now_ms) {
     recovering = false;
     state = WifiState::kIdle;
     last_error = nullptr;
-    cur_freq_mhz = radio.freqs[0];
+    if (radio.freqs && radio.freq_count) cur_freq_mhz = radio.freqs[0];
     // Let the normal reconnect policy decide whether the user still
     // wants this network. The firmware restart already delayed the join.
     reconnect_armed = true;

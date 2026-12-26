@@ -934,8 +934,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 for (int32_t k = 0; k < pn; ++k)
                     if (shm_buf[k]) pty_out[used++] = shm_buf[k];
                 pty_out[used] = '\0';
-                term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                           width, height, pitch, ts, pty_out);
+                if (used)
+                    term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
+                               width, height, pitch, ts, pty_out);
             }
         }
         if (pty_s >= 0) {
