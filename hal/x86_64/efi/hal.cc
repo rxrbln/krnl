@@ -394,6 +394,9 @@ struct alignas(4096) Cpu {
     volatile uint64_t vmcs_clear_req;
     uint64_t timer_deadline; // absolute HPET ticks for Atom C2
     uint64_t clock_checked; // of CycleClock::check()
+    hal::Word irq_pc;
+    hal::Word irq_fp;
+    uint8_t irq_mode; // 0 = none, 1 = user, 2 = kernel
     hal::x86::MsiVectors msi;
     hal::x86::AmdSvm::CpuAsids svm_asids;
     hal::x86::IntelVmx::CpuVpids vmx_vpids;
@@ -2984,6 +2987,21 @@ extern "C" [[noreturn]] void hal_fatal_handler(const TrapFrame64* frame) {
     halt();
 }
 
+bool irq_sample_op(hal::Word& pc, hal::Word& aux, uint8_t& mode) {
+    const Cpu& me = this_cpu();
+    if (!me.irq_mode) return false;
+    pc = me.irq_pc;
+    mode = me.irq_mode;
+    if (mode == 2u) {
+        const uintptr_t fp = static_cast<uintptr_t>(me.irq_fp);
+        uint64_t ra = 0;
+        aux = ((fp & 7u) == 0 && fp >= 0xFFFF800000000000ULL && probe_read(reinterpret_cast<const void*>(fp + 8u), &ra)) ? ra : 0u;
+    } else {
+        aux = me.irq_fp;
+    }
+    return true;
+}
+
 extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     Cpu& me = this_cpu();
     const bool from_user = (frame->cs & 3u) == 3u;
@@ -3001,7 +3019,11 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     if (frame->vector == 0xF1) {
         g_lapic.eoi();
         g_clock.check(me.clock_checked);
+        me.irq_pc = frame->rip;
+        me.irq_fp = frame->rbp;
+        me.irq_mode = from_user ? 1u : 2u;
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        me.irq_mode = 0u;
         if (from_user && me.task) *frame = *me.task;
         return 0;
     }
@@ -3011,7 +3033,11 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         if (g_ioapic.active()) g_lapic.eoi();
         else outb(kPic1Cmd, kPicEoi);
         if (g_atom_probe) atom_alarm_irq();
+        me.irq_pc = frame->rip;
+        me.irq_fp = frame->rbp;
+        me.irq_mode = from_user ? 1u : 2u;
         if ((g_clock_from_pit || !g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        me.irq_mode = 0u;
         if (from_user && me.task) *frame = *me.task;
         return 0;
     }
@@ -3288,6 +3314,7 @@ void hold_low_ram() {
         .probe_write_image = probe_write_image,
 #endif
         .trace_tsc_hz = [] { return g_clock.counter_hz(); },
+        .irq_sample = irq_sample_op,
     };
 
     hold_low_ram();

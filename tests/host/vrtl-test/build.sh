@@ -31,11 +31,14 @@ for f in interp interp_memory interp_x87 interp_sse jit jit_calls jit_flags jit_
          dos dos_console dos_country dos_dir dos_fcb dos_files dos_long dos_memory dos_process dpmi dpmi_calls dpmi_descriptors dpmi_int31 dpmi_memory ems high_memory xms; do
     SRC="$SRC user/vrtl/x86/$f.cc"
 done
+for f in opl3 midi_synth sf2_synth plugin; do
+    SRC="$SRC snd/synth/$f.cc"
+done
 PIDS=
 for t in jit_test video_test dos_bench; do
     OUT=objs/host/bin/vrtl_${t}$BITS
     rm -f $OUT
-    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -I$INC -Iinclude -Iuser -Iuser/vrtl -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
+    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -I$INC -Iinclude -Iuser -Iuser/vrtl -Isnd -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
         tests/host/vrtl-test/host_vm.cc tests/host/shader-test/host_usr.cc $SRC -Wl,--gc-sections -ffunction-sections -rdynamic -no-pie $LIB -lpthread -lm -ldl -o $OUT &
     PIDS="$PIDS $!"
 done

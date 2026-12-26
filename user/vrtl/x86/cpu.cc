@@ -7,6 +7,7 @@
 #include "hw/kvm_para.h"
 #include "hw/x86_regs.h"
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "machine.h"
 
 namespace vrtl {
@@ -14,6 +15,72 @@ namespace vrtl {
 using namespace hw;
 
 static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+Cpu::Cpu(Machine& machine, Vm& vm, uint32_t index) : _machine(machine), _vm(vm), _index(index), _lapic(machine, index) {
+    usr::ring_init(_ring);
+    if (const char* e = getenv("VRTL_STATS"); e && e[0] && e[0] != '0') {
+        _stats = new Stats();
+        _stats->start_ns = now_ns();
+    }
+}
+
+Cpu::~Cpu() {
+    if (!_stats) return;
+    const uint64_t total_ns = now_ns() - _stats->start_ns;
+    const double sec = total_ns ? static_cast<double>(total_ns) / 1e9 : 1.0;
+    fprintf(stderr, "\r\n=== vrtl stats (%.2fs, cpu%u) ===\r\n", sec, _index);
+    fprintf(stderr, "runs=%llu (%.0f/s) kVmRun=%.1f%% (%.1fus/exit) interp_coalesce=%llu\r\n",
+            static_cast<unsigned long long>(_stats->runs), static_cast<double>(_stats->runs) / sec,
+            total_ns ? 100.0 * static_cast<double>(_stats->run_ns) / static_cast<double>(total_ns) : 0.0,
+            _stats->runs ? static_cast<double>(_stats->run_ns) / (1000.0 * static_cast<double>(_stats->runs)) : 0.0,
+            static_cast<unsigned long long>(_stats->interp_runs));
+    fprintf(stderr, "exits: io=%llu mmio=%llu hlt=%llu int=%llu cpuid=%llu msr=%llu intr=%llu fault=%llu fpu=%llu vendor=%llu\r\n",
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitIo]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitMmio]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitHlt]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitInt]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitCpuid]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitMsr]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitIntr]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitFault]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitFpu]),
+            static_cast<unsigned long long>(_stats->reasons[abi::kVmExitVendor]));
+    fprintf(stderr, "top io:");
+    for (int k = 0; k < 16; ++k) {
+        int best = -1;
+        for (int i = 0; i < 32; ++i)
+            if (_stats->io[i].used && _stats->io[i].n && (best < 0 || _stats->io[i].n > _stats->io[best].n)) best = i;
+        if (best < 0) break;
+        fprintf(stderr, " %s:%x=%llu", _stats->io[best].in ? "in" : "out", _stats->io[best].port,
+                static_cast<unsigned long long>(_stats->io[best].n));
+        _stats->io[best].n = 0;
+    }
+    if (_stats->io_other) fprintf(stderr, " other=%llu", static_cast<unsigned long long>(_stats->io_other));
+    fprintf(stderr, "\r\ntop mmio:");
+    for (int k = 0; k < 8; ++k) {
+        int best = -1;
+        for (int i = 0; i < 16; ++i)
+            if (_stats->mmio[i].used && _stats->mmio[i].n && (best < 0 || _stats->mmio[i].n > _stats->mmio[best].n)) best = i;
+        if (best < 0) break;
+        fprintf(stderr, " %llx=%llu", static_cast<unsigned long long>(_stats->mmio[best].page),
+                static_cast<unsigned long long>(_stats->mmio[best].n));
+        _stats->mmio[best].n = 0;
+    }
+    if (_stats->mmio_other) fprintf(stderr, " other=%llu", static_cast<unsigned long long>(_stats->mmio_other));
+    fprintf(stderr, "\r\ntop fw (rom_ip:ah):");
+    for (int k = 0; k < 12; ++k) {
+        int best = -1;
+        for (int i = 0; i < 64; ++i)
+            if (_stats->fw[i].used && _stats->fw[i].n && (best < 0 || _stats->fw[i].n > _stats->fw[best].n)) best = i;
+        if (best < 0) break;
+        const uint32_t key = _stats->fw[best].key;
+        fprintf(stderr, " %04x:%02x=%llu", key >> 8, key & 0xFFu, static_cast<unsigned long long>(_stats->fw[best].n));
+        _stats->fw[best].n = 0;
+    }
+    if (_stats->fw_other) fprintf(stderr, " other=%llu", static_cast<unsigned long long>(_stats->fw_other));
+    fprintf(stderr, "\r\n");
+    delete _stats;
+}
 
 bool Cpu::run_software(abi::x86::VmRun& r) {
     abi::x86::VmRegs g{};
@@ -169,7 +236,42 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
 
 bool Cpu::run(abi::x86::VmRun& r) {
     if (_vm.software()) return run_software(r);
+    const uint64_t t0 = _stats ? now_ns() : 0;
     const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
+    if (_stats) {
+        _stats->run_ns += now_ns() - t0;
+        ++_stats->runs;
+        const uint32_t reason = r.exit.reason;
+        if (reason < 16u) ++_stats->reasons[reason];
+        if (reason == abi::kVmExitIo) {
+            const uint16_t port = static_cast<uint16_t>(r.exit.io_port);
+            const uint8_t dir = r.exit.io_is_in ? 1u : 0u;
+            int slot = -1;
+            for (int i = 0; i < 32; ++i) {
+                if (!_stats->io[i].used) { slot = i; break; }
+                if (_stats->io[i].port == port && _stats->io[i].in == dir) { slot = i; break; }
+            }
+            if (slot >= 0) {
+                if (!_stats->io[slot].used) _stats->io[slot] = {port, dir, 1u, 1u};
+                else ++_stats->io[slot].n;
+            } else {
+                ++_stats->io_other;
+            }
+        } else if (reason == abi::kVmExitMmio) {
+            const uint64_t pg = r.exit.mmio_gpa & ~0xFFFull;
+            int slot = -1;
+            for (int i = 0; i < 16; ++i) {
+                if (!_stats->mmio[i].used) { slot = i; break; }
+                if (_stats->mmio[i].page == pg) { slot = i; break; }
+            }
+            if (slot >= 0) {
+                if (!_stats->mmio[slot].used) _stats->mmio[slot] = {pg, 1u, true};
+                else ++_stats->mmio[slot].n;
+            } else {
+                ++_stats->mmio_other;
+            }
+        }
+    }
     if (e == abi::kErrNoMem) fprintf(stderr, "\r\nvrtl: the host has no memory left for the guest\r\n");
     else if (e != 0) fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u: error %d\r\n", _index, e);
     return e == 0;
@@ -196,6 +298,15 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
+            if (_stats) {
+                const uint32_t key = ((static_cast<uint32_t>(regs.rip) & 0xFFFFu) << 8) | ((static_cast<uint32_t>(regs.rax) >> 8) & 0xFFu);
+                bool put = false;
+                for (int i = 0; i < 64; ++i) {
+                    if (!_stats->fw[i].used) { _stats->fw[i] = {key, 1u, true}; put = true; break; }
+                    if (_stats->fw[i].key == key) { ++_stats->fw[i].n; put = true; break; }
+                }
+                if (!put) ++_stats->fw_other;
+            }
             if (ex.io_port == kFirmwarePort) firmware->service(_machine, regs);
             else firmware->video_service(_machine, regs, static_cast<uint8_t>(ex.io_data));
             r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
@@ -211,8 +322,9 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
                                       p == hw::kVgaCrtcIndex || p == hw::kVgaCrtcData ||
                                       p == hw::kVgaGcIndex || p == hw::kVgaGcData ||
                                       ((p == hw::kVgaSeqIndex || p == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
-            const bool coalesce_snd = (_machine.has_sound() && (Sb16::has(p) || Dma::has(p)));
+            const bool coalesce_snd = (_machine.has_sound() && (Sb16::has(p) || Gus::has(p) || Dma::has(p)));
             if (!_vm.software() && firmware && (coalesce_vga || coalesce_snd)) {
+                if (_stats) ++_stats->interp_runs;
                 if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
             }
             return true;

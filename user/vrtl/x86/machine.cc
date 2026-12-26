@@ -295,10 +295,10 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
             if (!port_byte(p, in, b)) continue;
             if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
             if (Vga::has(p)) vga_touched = true;
-            else if (!(in && _sound && Sb16::is_opl(p) && !_sound->opl_timers_active())) other_touched = true;
+            else if (!(in && _sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu))) other_touched = true;
             if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
             if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
-            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || Gus::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p))) deadline_touched = true;
+            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p)) || (_sound && Gus::has(p) && _gus.take_deadline_changed())) deadline_touched = true;
         }
         window_changed = vga_touched && !in && update_window();
         if (other_touched) {
@@ -386,6 +386,10 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (_sound && Sb16::has(port)) {
+        if (in && port == Sb16::kBase + 0x0Cu) {
+            v = 0x7Fu;
+            return true;
+        }
         if (in && Sb16::is_opl(port) && !_sound->opl_timers_active()) {
             v = 0;
             return true;
@@ -394,9 +398,10 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (_sound && Gus::has(port)) {
-        const uint64_t now = now_ns();
+        const bool was_active = _gus.active();
+        const uint64_t now = _gus.needs_now(port, in) ? now_ns() : 0;
         _gus.io(port, in, v, _dma, now);
-        if (!in && _gus.active()) _sound->notify_extra(now);
+        if (!in && !was_active && _gus.active()) _sound->notify_extra(now ? now : now_ns());
         return true;
     }
     if (Fdc::has(port) && _fdc.io(port, in, v, _dma)) return true;

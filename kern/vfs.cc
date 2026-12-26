@@ -1515,6 +1515,7 @@ struct PmuGroup {
 };
 
 constexpr PmuGroup pmu_groups[] = {
+    {hal::PmuOp::kStartAll, "all", {}},
     {hal::PmuOp::kFrontend, "frontend", {"icache_misses", "mite_uops", "dsb_uops", "undelivered_slots"}},
     {hal::PmuOp::kMemory, "memory", {"l1d_replacements", "l2_fills", "dtlb_load_walks", "l2_stall_cycles"}},
     {hal::PmuOp::kExecution, "execution", {"retired_uops", "issued_uops", "resource_stalls", "divider_cycles"}},
@@ -1646,12 +1647,21 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (want != g_pc_ring.size()) {
                 g_pc_ring.release();
                 if (g_pc_ring.reserve(want))
-                    for (size_t i = 0; i < want; ++i) g_pc_ring.push_back(PcSample{0u, 0u, 0u});
+                    for (size_t i = 0; i < want; ++i) g_pc_ring.push_back(PcSample{0u, 0u, 0u, 0u});
             }
             __atomic_store_n(&g_pc_pos, 0u, __ATOMIC_RELEASE);
             if (!g_pc_ring.empty()) __atomic_store_n(&g_pc_on, true, __ATOMIC_RELEASE);
         }
         g_perf_syscalls = 0;
+        memset(g_perf_opcodes, 0, sizeof(g_perf_opcodes));
+        memset(g_perf_vm_ops, 0, sizeof(g_perf_vm_ops));
+        __atomic_store_n(&g_perf_vm_entries, 0ULL, __ATOMIC_RELAXED);
+        memset(g_perf_vm_exits, 0, sizeof(g_perf_vm_exits));
+        g_perf_vm_fills = 0;
+        memset(g_perf_vm_io, 0, sizeof(g_perf_vm_io));
+        g_perf_vm_io_overflow = 0;
+        memset(g_perf_vm_mmio, 0, sizeof(g_perf_vm_mmio));
+        g_perf_vm_mmio_overflow = 0;
         g_perf_irq_waits = 0;
         g_perf_irq_timeouts = 0;
         g_perf_irq_hits = 0;
@@ -1660,6 +1670,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].user_ticks = 0;
+            g_tasks[i].kern_ticks = 0;
+            g_tasks[i].guest_ticks = 0;
             g_tasks[i].child_cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
             g_tasks[i].switches = 0;
@@ -1973,8 +1986,24 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return static_cast<int32_t>(len);
 }
 
+const char* perf_opcode_name(uint32_t op) {
+    static constexpr const char* kNames[] = {
+        "nop", "open", "read", "write", "close", "exit", "serve", "ipc_recv",
+        "ipc_reply", "dev_map", "shm_create", "shm_map", "bind", "dma_alloc", "spawn", "irq_claim",
+        "irq_poll", "wait", "map", "pipe", "unlink", "unmap", "irq_wait", "stat",
+        "mkdir", "kill", "sleep", "chdir", "shm_unmap", "rename", "poll", "yield",
+        "signal", "protect", "thread_spawn", "futex_wait", "futex_wake", "mount", "unmount", "setuid",
+        "alarm", "fork", "exec", "sigaction", "sigreturn", "socketpair", "setprio", "setaffinity",
+        "unshare", "dup2", "remap", "advise", "ftruncate", "isatty", "settls", "thread_exit",
+        "getid", "debug", "ready", "fstatus", "fpos", "unserve", "setsched", "sleep_abs",
+        "ttyctl", "shm_cache", "clock", "kexec", "cap", "vm", "fctl", "droplocks",
+        "swap", "groups", "umask", "link",
+    };
+    return op < sizeof(kNames) / sizeof(kNames[0]) ? kNames[op] : "op";
+}
+
 // Counts the sampled task/PC (with_caller: task/PC/caller) keys in an open-addressed table and lists the most frequent.
-void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top) {
+void perf_pc_table(kern::String& out, uint32_t n, uint8_t filter_mode, bool with_caller, uint32_t top) {
     struct Hit {
         uint32_t task;
         hal::Word pc, caller;
@@ -1987,22 +2016,27 @@ void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top
     for (size_t i = 0; i < cap; ++i) tab.push_back(Hit{0u, 0u, 0u, 0u});
     for (uint32_t i = 0; i < n; ++i) {
         const PcSample sm = g_pc_ring[i];
+        const uint8_t m = sm.mode ? sm.mode : 1u;
+        if (m != filter_mode) continue;
         const hal::Word caller = with_caller ? sm.caller : 0;
         size_t h = (static_cast<size_t>(sm.pc) * 2654435761u ^ static_cast<size_t>(caller) * 40503u ^ sm.task) & (cap - 1);
         while (tab[h].n && (tab[h].task != sm.task || tab[h].pc != sm.pc || tab[h].caller != caller)) h = (h + 1) & (cap - 1);
         if (!tab[h].n) tab[h].task = sm.task, tab[h].pc = sm.pc, tab[h].caller = caller;
         ++tab[h].n;
     }
+    const char* pfx = filter_mode == 2u ? (with_caller ? "kcall" : "kpc")
+                    : filter_mode == 3u ? "gpc"
+                    : (with_caller ? "call" : "pc");
     for (uint32_t k = 0; k < top; ++k) {
         size_t best = cap;
         for (size_t h = 0; h < cap; ++h)
             if (tab[h].n && (best == cap || tab[h].n > tab[best].n)) best = h;
         if (best == cap) break;
         if (with_caller)
-            out.fmt("call #%u %llx %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc),
+            out.fmt("%s #%u %llx %llx %u\n", pfx, tab[best].task, static_cast<unsigned long long>(tab[best].pc),
                     static_cast<unsigned long long>(tab[best].caller), tab[best].n);
         else
-            out.fmt("pc #%u %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc), tab[best].n);
+            out.fmt("%s #%u %llx %u\n", pfx, tab[best].task, static_cast<unsigned long long>(tab[best].pc), tab[best].n);
         tab[best].n = 0;
     }
     tab.release();
@@ -2011,9 +2045,25 @@ void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top
 void perf_pc_report(kern::String& out) {
     const uint32_t taken = __atomic_load_n(&g_pc_pos, __ATOMIC_ACQUIRE);
     const uint32_t n = taken < g_pc_ring.size() ? taken : static_cast<uint32_t>(g_pc_ring.size());
-    out.fmt("pc samples=%u window=%u\n", taken, static_cast<uint32_t>(g_pc_ring.size()));
-    perf_pc_table(out, n, false, 48);
-    perf_pc_table(out, n, true, 48);
+    uint32_t nu = 0, nk = 0, ng = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t m = g_pc_ring[i].mode ? g_pc_ring[i].mode : 1u;
+        if (m == 2u) ++nk;
+        else if (m == 3u) ++ng;
+        else ++nu;
+    }
+    out.fmt("pc samples=%u window=%u u=%u k=%u g=%u\n", taken, static_cast<uint32_t>(g_pc_ring.size()), nu, nk, ng);
+    if (nu) {
+        perf_pc_table(out, n, 1u, false, 32);
+        perf_pc_table(out, n, 1u, true, 32);
+    }
+    if (nk) {
+        perf_pc_table(out, n, 2u, false, 32);
+        perf_pc_table(out, n, 2u, true, 32);
+    }
+    if (ng) {
+        perf_pc_table(out, n, 3u, false, 32);
+    }
 }
 
 int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -2140,8 +2190,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const auto& pmu = g_per_cpu[c].pmu;
                 const char* name = pmu.fixed_mask ? "pmu" : "llc";
                 auto count = [&](P::Index i) { return static_cast<unsigned long long>(pmu.value[i]); };
+                const bool general_group = pmu.group == hal::PmuOp::kStartLlc || pmu.group == hal::PmuOp::kStart || pmu.group == hal::PmuOp::kStartAll;
                 out.fmt("%s cpu=%u", name, c);
-                if (pmu.group == hal::PmuOp::kStartLlc || pmu.group == hal::PmuOp::kStart) {
+                if (pmu.all_rings) out += " mode=all";
+                if (general_group) {
                     const auto refs = count(P::kRefs), misses = count(P::kMisses);
                     out.fmt(" refs=%llu misses=%llu", refs, misses);
                     if (refs && misses <= ~uint64_t{0} / 10000)
@@ -2157,9 +2209,85 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (pmu.fixed_mask)
                     out.fmt(" instructions=%llu cycles=%llu ref_cycles=%llu",
                             count(P::kInstructions), count(P::kCycles), count(P::kRefCycles));
-                if (pmu.group == hal::PmuOp::kStart)
+                if ((pmu.group == hal::PmuOp::kStart || pmu.group == hal::PmuOp::kStartAll) && pmu.gp_count >= 4u)
                     out.fmt(" branches=%llu branch_misses=%llu", count(P::kBranches), count(P::kMispredicts));
                 out.fmt("\n");
+            }
+        }
+        // Top syscall opcodes.
+        {
+            uint32_t ops[kPerfOpMax];
+            bool any_ops = false;
+            for (size_t i = 0; i < kPerfOpMax; ++i) {
+                ops[i] = __atomic_load_n(&g_perf_opcodes[i], __ATOMIC_RELAXED);
+                if (ops[i]) any_ops = true;
+            }
+            if (any_ops) {
+                out += "ops";
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    size_t best = kPerfOpMax;
+                    for (size_t i = 0; i < kPerfOpMax; ++i)
+                        if (ops[i] && (best == kPerfOpMax || ops[i] > ops[best])) best = i;
+                    if (best == kPerfOpMax) break;
+                    out.fmt(" %s=%u", perf_opcode_name(static_cast<uint32_t>(best)), ops[best]);
+                    ops[best] = 0;
+                }
+                out += '\n';
+            }
+        }
+        // VM exit / I/O port / MMIO breakdown (kvm_stat style).
+        const uint64_t vm_entries = __atomic_load_n(&g_perf_vm_entries, __ATOMIC_RELAXED);
+        if (vm_entries > 0) {
+            out.fmt("vm entries=%llu fills=%u io=%u mmio=%u hlt=%u int=%u cpuid=%u msr=%u intr=%u fault=%u fpu=%u vendor=%u\n",
+                    static_cast<unsigned long long>(vm_entries), g_perf_vm_fills,
+                    g_perf_vm_exits[abi::kVmExitIo], g_perf_vm_exits[abi::kVmExitMmio],
+                    g_perf_vm_exits[abi::kVmExitHlt], g_perf_vm_exits[abi::kVmExitInt],
+                    g_perf_vm_exits[abi::kVmExitCpuid], g_perf_vm_exits[abi::kVmExitMsr],
+                    g_perf_vm_exits[abi::kVmExitIntr], g_perf_vm_exits[abi::kVmExitFault],
+                    g_perf_vm_exits[abi::kVmExitFpu], g_perf_vm_exits[abi::kVmExitVendor]);
+            static constexpr const char* kVmOpNames[kPerfVmOps] = {
+                "query", "create", "map", "get_regs", "set_regs", "run",
+                "attach_pci", "set_ldt", "create_vcpu", "kick", "irqchip", "set_irq",
+            };
+            out += "vm_ops";
+            for (size_t i = 0; i < kPerfVmOps; ++i) {
+                const uint32_t cnt = __atomic_load_n(&g_perf_vm_ops[i], __ATOMIC_RELAXED);
+                if (cnt) out.fmt(" %s=%u", kVmOpNames[i], cnt);
+            }
+            out += '\n';
+            PerfVmIoSlot io[kPerfVmIoSlots];
+            memcpy(io, g_perf_vm_io, sizeof(io));
+            bool any_io = false;
+            for (size_t i = 0; i < kPerfVmIoSlots; ++i) if (io[i].used && io[i].count) any_io = true;
+            if (any_io) {
+                out += "vm_io";
+                for (uint32_t k = 0; k < 20u; ++k) {
+                    size_t best = kPerfVmIoSlots;
+                    for (size_t i = 0; i < kPerfVmIoSlots; ++i)
+                        if (io[i].used && io[i].count && (best == kPerfVmIoSlots || io[i].count > io[best].count)) best = i;
+                    if (best == kPerfVmIoSlots) break;
+                    out.fmt(" %s:%x=%u", io[best].is_in ? "in" : "out", io[best].port, io[best].count);
+                    io[best].count = 0;
+                }
+                if (g_perf_vm_io_overflow) out.fmt(" other=%u", g_perf_vm_io_overflow);
+                out += '\n';
+            }
+            PerfVmMmioSlot mmio[kPerfVmMmioSlots];
+            memcpy(mmio, g_perf_vm_mmio, sizeof(mmio));
+            bool any_mmio = false;
+            for (size_t i = 0; i < kPerfVmMmioSlots; ++i) if (mmio[i].used && mmio[i].count) any_mmio = true;
+            if (any_mmio) {
+                out += "vm_mmio";
+                for (uint32_t k = 0; k < 12u; ++k) {
+                    size_t best = kPerfVmMmioSlots;
+                    for (size_t i = 0; i < kPerfVmMmioSlots; ++i)
+                        if (mmio[i].used && mmio[i].count && (best == kPerfVmMmioSlots || mmio[i].count > mmio[best].count)) best = i;
+                    if (best == kPerfVmMmioSlots) break;
+                    out.fmt(" %llx=%u", static_cast<unsigned long long>(mmio[best].page), mmio[best].count);
+                    mmio[best].count = 0;
+                }
+                if (g_perf_vm_mmio_overflow) out.fmt(" other=%u", g_perf_vm_mmio_overflow);
+                out += '\n';
             }
         }
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -2167,10 +2295,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t core = (g_tasks[i].running_on_cpu >= 0)
                 ? static_cast<uint32_t>(g_tasks[i].running_on_cpu)
                 : g_tasks[i].last_cpu;
-            out.fmt("#%u %s st=%c c=%u t=%u sw=%u sys=%u pg=%u\n",
+            out.fmt("#%u %s st=%c c=%u t=%u u=%u k=%u g=%u sw=%u sys=%u pg=%u\n",
                     g_tasks[i].id, g_tasks[i].name,
                     g_tasks[i].status_char(),
-                    core, g_tasks[i].cpu_ticks, g_tasks[i].switches, g_tasks[i].syscalls,
+                    core, g_tasks[i].cpu_ticks, g_tasks[i].user_ticks, g_tasks[i].kern_ticks, g_tasks[i].guest_ticks,
+                    g_tasks[i].switches, g_tasks[i].syscalls,
                     static_cast<uint32_t>(g_tasks[i].owned.size()));
         }
         if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) perf_pc_report(out);
@@ -2489,6 +2618,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcPerf) {
         g_perf_syscalls = 0;
+        memset(g_perf_opcodes, 0, sizeof(g_perf_opcodes));
+        memset(g_perf_vm_ops, 0, sizeof(g_perf_vm_ops));
+        __atomic_store_n(&g_perf_vm_entries, 0ULL, __ATOMIC_RELAXED);
+        memset(g_perf_vm_exits, 0, sizeof(g_perf_vm_exits));
+        g_perf_vm_fills = 0;
+        memset(g_perf_vm_io, 0, sizeof(g_perf_vm_io));
+        g_perf_vm_io_overflow = 0;
+        memset(g_perf_vm_mmio, 0, sizeof(g_perf_vm_mmio));
+        g_perf_vm_mmio_overflow = 0;
         g_perf_irq_waits = 0;
         g_perf_irq_timeouts = 0;
         g_perf_irq_hits = 0;
@@ -2497,6 +2635,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].user_ticks = 0;
+            g_tasks[i].kern_ticks = 0;
+            g_tasks[i].guest_ticks = 0;
             g_tasks[i].child_cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
             g_tasks[i].switches = 0;

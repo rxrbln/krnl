@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "dos.h"
+#include "dos_data.h"
 
 namespace vrtl {
 
@@ -20,13 +21,19 @@ bool Dos::read_char(uint8_t& c) {
     }
     if (_input_at < _input.size()) { // the second byte of a key without a character
         c = static_cast<uint8_t>(_input[_input_at++]);
-        if (_input_at == _input.size()) _input.clear(), _input_at = 0;
+        if (_input_at == _input.size()) {
+            _input.clear(), _input_at = 0;
+            _vm.put(linear(kDosData, kFastKeySlow), static_cast<uint8_t>(0u));
+        }
         return true;
     }
     uint16_t code = 0;
     if (!key(true, code)) return again(), false;
     c = static_cast<uint8_t>(code);
-    if (!c) _input = static_cast<char>(code >> 8), _input_at = 0;
+    if (!c) {
+        _input = static_cast<char>(code >> 8), _input_at = 0;
+        _vm.put(linear(kDosData, kFastKeySlow), static_cast<uint8_t>(1u));
+    }
     if (c == 3 && ah() != 0x07 && ah() != 0x06) {
         echo(c), put_char('\r'), put_char('\n');
         return end(0, 1), false;

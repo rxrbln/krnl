@@ -41,11 +41,27 @@ void Sb16::notify_speaker(uint64_t now) {
 // --- Ports ---
 
 void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
-    if (port >= kAdLibBase) return _opl.io(port - kAdLibBase, in, v, now);
-    if (Mpu401::has(port)) return _mpu.io(port, in, v, now);
+    if (port >= kAdLibBase) {
+        _opl.io(port - kAdLibBase, in, v, now);
+        if (!in && !_active && _opl.active()) notify_extra(now);
+        return;
+    }
+    if (Mpu401::has(port)) {
+        _mpu.io(port, in, v, now);
+        if (!in && !_active && _midi.active()) notify_extra(now);
+        return;
+    }
     const uint32_t reg = port - kBase;
-    if (reg < kOplPorts) return _opl.io(reg, in, v, now);
-    if (reg >= 8u && reg < 10u) return _opl.io(reg - 8u, in, v, now);
+    if (reg < kOplPorts) {
+        _opl.io(reg, in, v, now);
+        if (!in && !_active && _opl.active()) notify_extra(now);
+        return;
+    }
+    if (reg >= 8u && reg < 10u) {
+        _opl.io(reg - 8u, in, v, now);
+        if (!in && !_active && _opl.active()) notify_extra(now);
+        return;
+    }
     run(now);
     if (in) v = 0xFF;
     switch (reg) {
@@ -168,7 +184,11 @@ uint32_t Sb16::arguments(uint8_t c) const {
 }
 
 void Sb16::command(uint8_t v) {
-    if (_midi_uart) return _midi.put(v, _now);
+    if (_midi_uart) {
+        _midi.put(v, _now);
+        if (!_active && _midi.active()) notify_extra(_now);
+        return;
+    }
     if (_missing) {
         _args[_arg_count++] = v;
         if (--_missing) return;
@@ -235,7 +255,10 @@ void Sb16::carry_out(uint64_t now) {
         _midi_uart = _midi_reads = true, _midi_interrupts = _command & 1u, _midi_stamps = _command & 2u, _midi_since = now;
         _midi.listen();
         break;
-    case kSbMidiOut: _midi.put(_args[0], now); break;
+    case kSbMidiOut:
+        _midi.put(_args[0], now);
+        if (!_active && _midi.active()) notify_extra(now);
+        break;
     case kSbTimeConstant: {
         const uint32_t rate = 1'000'000u / (256u - _args[0]);
         _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate, _by_constant = true;
@@ -478,7 +501,9 @@ void Sb16::run(uint64_t now) {
     take_midi();
     const bool mix_gus = _gus && _gus->active();
     const bool mix_cd = _fw && _fw->audio_active();
-    if (!_active && (mix_gus || mix_cd)) activate(_rate ? _rate : 44100u), _last_sound = now;
+    const bool mix_opl = _opl.active();
+    const bool mix_midi = _midi.active();
+    if (!_active && (mix_gus || mix_cd || mix_opl || mix_midi)) activate(_rate ? _rate : 44100u), _last_sound = now;
     if (!_active || now <= _time) return;
     if (now - _time > kLongest) _time = now - kLongest; // the guest was stopped
     if (!_transfer.on && _end_grace_until && now < _end_grace_until) return; // let IRQ handler restart single-cycle DMA without injecting silence
@@ -508,10 +533,12 @@ void Sb16::run(uint64_t now) {
     for (uint32_t left = todo; left;) {
         const uint32_t n = left < kMost ? left : kMost;
         make(samples, n);
-        if (mix_spk || mix_covox || mix_gus || mix_cd) {
+        if (mix_spk || mix_covox || mix_gus || mix_cd || mix_opl || mix_midi) {
             for (uint32_t k = 0; k < n * 2u; ++k) accum[k] = samples[k];
             if (mix_gus) _gus->mix(accum, n, cur_rate);
             if (mix_cd) _fw->mix_audio(accum, n, cur_rate);
+            if (mix_opl) _opl.mix(accum, n, cur_rate);
+            if (mix_midi) _midi.mix(accum, n, cur_rate);
             const int32_t cv = mix_covox ? _covox_level : 0;
             for (uint32_t k = 0; k < n; ++k, cur_t += step_ns) {
                 const int32_t extra = cv + (mix_spk ? _pit->speaker_sample(cur_t) : 0);
@@ -532,7 +559,7 @@ void Sb16::run(uint64_t now) {
         _last_sound = now;
         return;
     }
-    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_covox || mix_gus || mix_cd) _last_sound = now;
+    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_covox || mix_gus || mix_cd || mix_opl || mix_midi) _last_sound = now;
     if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
 

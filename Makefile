@@ -839,7 +839,7 @@ ifeq ($(ARCH),i860)
 EXT2_CXX_TOOLS += fptest
 endif
 
-EXT2_CXX_TOOLS += trace
+EXT2_CXX_TOOLS += trace perf
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
@@ -1269,7 +1269,7 @@ endif
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 32
 ifneq ($(ARCH),sparc64)
-EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so
+EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libsndsynth.so
 ifeq ($(TEST_IMAGE),1)
 EXT2_SHARED_LIBS += build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
@@ -2351,6 +2351,29 @@ build/$(ARCH)/libSDL.so: $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/
 	@mkdir -p $(dir $@)
 	$(LD) -shared -z now -z max-page-size=4096 --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
 
+SNDSYNTH_SRCS := opl3 midi_synth sf2_synth plugin
+SNDSYNTH_HDRS := include/snd/synth_plugin.h $(wildcard snd/synth/*.h) user/common/vec.h user/common/mem.h $(ABI_HDRS) $(LIBC_HDRS)
+SNDSYNTH_PIC_OBJS := $(patsubst %,$(PIC_DIR)/sndsynth_%.o,$(SNDSYNTH_SRCS))
+SNDSYNTH_OBJS := $(patsubst %,$(USER_DIR)/sndsynth_%.o,$(SNDSYNTH_SRCS))
+SNDSYNTH_LIB := build/$(ARCH)/libsndsynth.a
+
+$(SNDSYNTH_PIC_OBJS): $(PIC_DIR)/sndsynth_%.o: snd/synth/%.cc $(SNDSYNTH_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Isnd -c $< -o $@
+
+build/$(ARCH)/libsndsynth.so: $(SNDSYNTH_PIC_OBJS) build/$(ARCH)/libc.so
+	@mkdir -p $(dir $@)
+	$(LD) -shared -z now -z max-page-size=4096 --soname=libsndsynth.so -nostdlib -o $@ $(SNDSYNTH_PIC_OBJS) build/$(ARCH)/libc.so
+
+$(SNDSYNTH_OBJS): $(USER_DIR)/sndsynth_%.o: snd/synth/%.cc $(SNDSYNTH_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(SNDSYNTH_LIB): $(SNDSYNTH_OBJS)
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $(SNDSYNTH_OBJS)
+
 LIBFOO_GD :=
 ifeq ($(ARCH),i860)
 LIBFOO_GD := $(PIC_DIR)/libfoo_gd.o
@@ -2700,12 +2723,12 @@ else
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/x86/*.cc)
 endif
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(VRTL_SRCS))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h) include/snd/synth_plugin.h assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -c $< -o $@
 
-$(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
+$(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(SNDSYNTH_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(SNDSYNTH_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2906,6 +2929,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_rad1.o \
 	$(USER_DIR)/snd_usb_audio.o \
 	$(USER_DIR)/snd_sb16.o \
+	$(USER_DIR)/snd_gus.o \
 	$(USER_DIR)/snd_opl3.o \
 	$(USER_DIR)/snd_mpu401.o \
 	$(USB_CLIENT_OBJS)
@@ -2970,6 +2994,10 @@ $(USER_DIR)/snd_sb16.o: snd/drivers/sb16/driver.cc $(HW_HDRS) $(SND_DRV_H) $(ABI
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
+$(USER_DIR)/snd_gus.o: snd/drivers/gus/driver.cc $(HW_HDRS) $(SND_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
 $(USER_DIR)/snd_opl3.o: snd/drivers/opl3/driver.cc $(HW_HDRS) $(SND_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
@@ -2978,7 +3006,7 @@ $(USER_DIR)/snd_mpu401.o: snd/drivers/mpu401/driver.cc $(HW_HDRS) $(SND_DRV_H) u
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-SND_SRV_OBJS := $(patsubst %,$(USER_DIR)/snd-srv_%.o,main card fm midi midi_synth opl3 output sf2_synth stream)
+SND_SRV_OBJS := $(patsubst %,$(USER_DIR)/snd-srv_%.o,main card fm midi output stream)
 
 $(SND_SRV_OBJS): $(USER_DIR)/snd-srv_%.o: snd/snd-srv/%.cc $(wildcard snd/snd-srv/*.h) user/common/vec.h user/common/mem.h $(SND_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)

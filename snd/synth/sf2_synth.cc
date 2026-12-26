@@ -2,19 +2,18 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "snd-srv/sf2_synth.h"
+#include "synth/sf2_synth.h"
 
 #include "abi/endian.h"
 
 #if __STDC_HOSTED__
-#include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
+#include <unistd.h>
 #else
-#include "common/env_text.h"
-#include "common/klog.h"
-#include "common/mem.h"
-#include "common/read_all.h"
-#include "common/ring_client.h"
+#include "libc/fcntl.h"
+#include "libc/stdlib.h"
+#include "libc/unistd.h"
 #endif
 
 namespace snd {
@@ -298,107 +297,32 @@ const Sf2Bank::Preset* Sf2Bank::find_preset(uint16_t bank, uint16_t program, boo
     return !drums && want ? exact(0u, program) : nullptr;
 }
 
-#if __STDC_HOSTED__
-
 bool Sf2Bank::load(const char* path) {
     if (!path || !*path) return false;
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
     usr::Vec<uint8_t> raw;
     uint8_t buf[16384];
-    for (size_t n = 0; (n = fread(buf, 1, sizeof(buf), f)) > 0;)
-        if (raw.size() + n > kMaxSf2Bytes || !raw.append(buf, n)) { fclose(f); return false; }
-    const bool err = ferror(f) != 0;
-    fclose(f);
-    return !err && load_memory(raw.data(), raw.size());
+    bool ok = true;
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        if (raw.size() + static_cast<size_t>(n) > kMaxSf2Bytes || !raw.append(buf, static_cast<size_t>(n))) {
+            ok = false;
+            break;
+        }
+    }
+    ::close(fd);
+    return ok && load_memory(raw.data(), raw.size());
 }
 
 bool Sf2Bank::load_default() {
-    if (const char* env = getenv("SF2_PATH"); env && *env && load(env)) return true;
+    if (const char* env = ::getenv("SF2_PATH"); env && *env && load(env)) return true;
     for (const char* path : kDefaultPaths)
         if (load(path)) return true;
     return false;
 }
-
-#else
-
-bool Sf2Bank::load(abi::IoRing& ring, const char* path) {
-    if (!path || !*path || usr::starts_with(path, "/dev/snd/")) return false;
-    usr::init_heap(&ring);
-    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
-    if (fd < 0) return false;
-
-    int32_t shm_id = 0;
-    uintptr_t shm_va = 0;
-    uint32_t shm_len = 0;
-    bool service = false, ok = true;
-    usr::Vec<uint8_t> raw;
-    for (;;) {
-        const size_t off = raw.size();
-        if (off >= kMaxSf2Bytes) { ok = false; break; }
-        int32_t n = 0;
-        if (!service) {
-            if (!raw.resize(off + 4096u)) { ok = false; break; }
-            abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(raw.data() + off), 4096u, 0, 2);
-            q.aux[1] = off;
-            n = usr::ring_call(ring, q);
-            if (!off && n == abi::kErrInval) { (void)raw.resize(0); service = true; }
-            else {
-                (void)raw.resize(off + (n > 0 ? static_cast<size_t>(n) : 0u));
-                if (n <= 0) { ok = n == 0; break; }
-                continue;
-            }
-        }
-        if (!shm_va) {
-            shm_len = 65536u, shm_id = usr::shm_create(ring, shm_len);
-            if (shm_id <= 0) shm_len = 4096u, shm_id = usr::shm_create(ring, shm_len);
-            if (shm_id <= 0 || !(shm_va = usr::shm_map(ring, static_cast<uint32_t>(shm_id), shm_len))) { ok = false; break; }
-        }
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, shm_len, 0, 207);
-        q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply, q.aux[0] = static_cast<uint32_t>(shm_id), q.aux[1] = off;
-        n = usr::call_service(ring, q);
-        if (n <= 0) { ok = n == 0; break; }
-        if (off + static_cast<size_t>(n) > kMaxSf2Bytes || !raw.append(reinterpret_cast<const uint8_t*>(shm_va), static_cast<size_t>(n))) { ok = false; break; }
-    }
-    if (shm_id > 0) (void)usr::shm_unmap(ring, static_cast<uint32_t>(shm_id));
-    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 108));
-    return ok && load_memory(raw.data(), raw.size());
-}
-
-bool Sf2Bank::load(const char* path) {
-    abi::IoRing* const ring = usr::heap_ring();
-    return ring && load(*ring, path);
-}
-
-bool Sf2Bank::load_default(abi::IoRing& ring) {
-    usr::Vec<char> env;
-    if (usr::read_all(ring, "/proc/env", env) && env.size() > 1u)
-        if (const char* p = usr::env_value(env.data(), env.size() - 1u, "SF2_PATH", 8); p && *p && load(ring, p)) return true;
-    for (const char* path : kDefaultPaths)
-        if (load(ring, path)) return true;
-    return false;
-}
-
-bool Sf2Bank::load_default() {
-    abi::IoRing* const ring = usr::heap_ring();
-    return ring && load_default(*ring);
-}
-
-bool Sf2Bank::probe_shared(abi::IoRing& ring) {
-    if (_shared) return true;
-    usr::init_heap(&ring);
-    Sf2Bank* const bank = usr::make<Sf2Bank>();
-    if (!bank || !bank->load_default(ring)) {
-        if (bank) usr::destroy(bank);
-        return false;
-    }
-    _shared = bank;
-    usr::KlogLine(ring).s("[snd-srv] SF2 bank loaded: ").u(static_cast<uint32_t>(bank->presets().size())).s(" presets, ")
-        .u(static_cast<uint32_t>(bank->sample_count() / 1024u)).s(" KiSamples");
-    return true;
-}
-
-#endif
 
 // --- Sf2Synth ---
 

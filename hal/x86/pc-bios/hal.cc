@@ -39,6 +39,7 @@
 #include "../../common/x86_msi.h"
 #include "../../common/x86_random.h"
 #include "../../common/x86_cache.h"
+#include "../../common/x86_pmu.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -201,6 +202,11 @@ struct alignas(64) Cpu {
     uint32_t vm86_host_esp;
     uint32_t vm86_host_cr3;
     uint32_t vm86_pending[8]; // bitmask of host IRQ vectors EOI'd during VM86 runs, awaiting kernel callbacks
+    uint32_t vm86_guest_pc;
+    uint32_t vm86_guest_cs;
+    hal::Word irq_pc;
+    hal::Word irq_fp;
+    uint8_t irq_mode; // 0 = none, 1 = user, 2 = kernel, 3 = guest
     alignas(16) uint8_t vm86_stack[4096];
 };
 hal::PerCpu<Cpu> g_cpu;
@@ -2057,6 +2063,22 @@ void ack_host_irq(Cpu& me, uint32_t vector) {
 
 void vmx_poll_cpu();
 
+bool irq_sample_op(hal::Word& pc, hal::Word& aux, uint8_t& mode) {
+    const Cpu& me = this_cpu();
+    if (!me.irq_mode) return false;
+    pc = me.irq_pc;
+    mode = me.irq_mode;
+    if (mode == 2u) {
+        const uintptr_t fp = static_cast<uintptr_t>(me.irq_fp);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(me.stack);
+        const uintptr_t hi = lo + sizeof(me.stack);
+        aux = ((fp & 3u) == 0 && fp >= lo && fp + 8u <= hi) ? reinterpret_cast<const uint32_t*>(fp)[1] : 0u;
+    } else {
+        aux = me.irq_fp;
+    }
+    return true;
+}
+
 void dispatch_deferred_irq(Cpu& me, uint32_t vector) {
     if (vector == 0xF0u) {
         vmx_poll_cpu();
@@ -2065,12 +2087,20 @@ void dispatch_deferred_irq(Cpu& me, uint32_t vector) {
     }
     if (vector == 0xF1u) {
         g_clock.check(me.clock_checked);
+        me.irq_pc = me.vm86_guest_pc;
+        me.irq_fp = me.vm86_guest_cs;
+        me.irq_mode = 3u;
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        me.irq_mode = 0u;
         return;
     }
     if (vector == 0x20u) {
         if (ref_active()) g_clock.check(me.clock_checked);
+        me.irq_pc = me.vm86_guest_pc;
+        me.irq_fp = me.vm86_guest_cs;
+        me.irq_mode = 3u;
         if (!(g_hpet.active && g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        me.irq_mode = 0u;
         return;
     }
     const bool isa = vector >= hal::x86::kIsaFirstVector && vector < hal::x86::kMsiFirstVector;
@@ -2267,6 +2297,10 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             return true;
         }
         if (f->vector >= 0x20u && f->vector < 0x100u) {
+            if (f->vector == 0xF1u || f->vector == 0x20u) {
+                me.vm86_guest_pc = real ? ((vm.regs.cs << 16) | (vm.regs.eip & 0xFFFFu)) : vm.regs.eip;
+                me.vm86_guest_cs = vm.regs.cs;
+            }
             ack_host_irq(me, f->vector);
             me.vm86_pending[f->vector >> 5] |= 1u << (f->vector & 31u);
             out->reason = abi::kVmExitIntr;
@@ -2614,7 +2648,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     if (frame->vector == 0xF1) {
         g_lapic.eoi();
         g_clock.check(me.clock_checked);
+        me.irq_pc = frame->eip;
+        me.irq_fp = frame->ebp;
+        me.irq_mode = from_user ? 1u : 2u;
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        me.irq_mode = 0u;
         if (from_user && me.task) *frame = *me.task;
         return;
     }
@@ -2623,7 +2661,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         if (g_ioapic.active()) g_lapic.eoi();
         else outb(kPic1Cmd, kPicEoi);
         if (ref_active()) g_clock.check(me.clock_checked);
+        me.irq_pc = frame->eip;
+        me.irq_fp = frame->ebp;
+        me.irq_mode = from_user ? 1u : 2u;
         if (!(g_hpet.active && g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        me.irq_mode = 0u;
         if (from_user && me.task) *frame = *me.task;
         return;
     }
@@ -2906,6 +2948,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .cpu_reg_write = hal::x86::cpu_reg_write_op,
         .cpu_reg_kernel = hal::x86::cpu_reg_kernel_op,
+        .pmu = hal::x86::pmu_op,
         .sideband_read = hal::x86::sideband_read_op,
         .mtrr_add = [](hal::PhysAddr base, uint64_t size, hal::MemCacheType type) -> int32_t {
             return g_mtrr.add(base, size, static_cast<hal::x86::MtrrType>(type));
@@ -2921,6 +2964,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .vcpu_set_regs = vcpu_set_regs_op,
         .vcpu_run = vcpu_run_op,
         .random = hal::x86::random_op,
+        .irq_sample = irq_sample_op,
     };
 
     const bool vga_console = g_vbe_fb_phys == 0 && (!g_has_com1 || hal::cmdline_has(g_cmdline, "console=vga"));

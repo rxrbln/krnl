@@ -171,6 +171,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     ++g_perf_syscalls;
+    if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
     if (t) ++t->syscalls;
     // A deadline left by a sleep or timed wait the caller did not repeat must not end a later one.
     if (t && t->sleep_until != 0 && t->sleep_call != TimedCall::of(sqe)) t->sleep_until = 0;

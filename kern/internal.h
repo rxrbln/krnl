@@ -695,6 +695,9 @@ struct Task {
     TimedCall saved_sleep_call;
     bool saved_sleep_lazy;
     uint32_t cpu_ticks;
+    uint32_t user_ticks;
+    uint32_t kern_ticks;
+    uint32_t guest_ticks;
     uint32_t child_cpu_ticks; // waited-for descendants, as POSIX counts them for the parent
     uint32_t syscalls;
     uint32_t switches;
@@ -787,6 +790,7 @@ struct alignas(64) PerCpu {
     uint32_t syscalls = 0;
     uint32_t ipi_count = 0;
     uint32_t tlb_flushes = 0;
+    volatile uint8_t in_guest = 0; // set while executing a VM vCPU
     volatile uint32_t online = 0;
     volatile uint32_t idle = 0; // waiting in schedule_next(); g_idle_cpus also drops CPUs already chosen for a task
     volatile uint32_t tlb_req = 0; // flushes asked for, tlb_ack follows it
@@ -829,13 +833,31 @@ struct alignas(64) PerCpu {
     uint64_t trace_written = 0;
 };
 
-// /proc/perf PC sampling: "on [samples]" arms it, each tick then records the interrupted task's user PC (the
-// syscall entry while in the kernel) and its caller, and reads report the most frequent PCs and PC/caller pairs.
+// /proc/perf PC sampling: "on [samples]" arms it, each tick records PC, caller/cs, and mode (1=user, 2=kernel, 3=guest).
 struct PcSample {
     uint32_t task;
     hal::Word pc, caller;
+    uint8_t mode;
 };
 constexpr size_t kPcDefaultSamples = 1u << 16;
+
+constexpr size_t kPerfOpMax = 80;
+constexpr size_t kPerfVmOps = 12;
+constexpr size_t kPerfVmExits = 16;
+constexpr size_t kPerfVmIoSlots = 32;
+constexpr size_t kPerfVmMmioSlots = 16;
+
+struct PerfVmIoSlot {
+    uint16_t port;
+    uint8_t is_in;
+    uint8_t used;
+    uint32_t count;
+};
+struct PerfVmMmioSlot {
+    uint64_t page;
+    uint32_t count;
+    uint32_t used;
+};
 
 class KernLockGuard {
 public:
@@ -1039,6 +1061,15 @@ extern uint32_t g_cow_faults;
 extern uint32_t g_demand_faults;
 extern uint32_t g_pt_pages_alloc;
 extern uint32_t g_perf_syscalls;
+extern uint32_t g_perf_opcodes[kPerfOpMax];
+extern uint32_t g_perf_vm_ops[kPerfVmOps];
+extern uint64_t g_perf_vm_entries;
+extern uint32_t g_perf_vm_exits[kPerfVmExits];
+extern uint32_t g_perf_vm_fills;
+extern PerfVmIoSlot g_perf_vm_io[kPerfVmIoSlots];
+extern uint32_t g_perf_vm_io_overflow;
+extern PerfVmMmioSlot g_perf_vm_mmio[kPerfVmMmioSlots];
+extern uint32_t g_perf_vm_mmio_overflow;
 extern uint32_t g_perf_irq_waits;
 extern uint32_t g_perf_irq_timeouts;
 extern uint32_t g_perf_irq_hits;

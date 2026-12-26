@@ -7,31 +7,73 @@
 #include "libc/fcntl.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
+#include "snd/synth_plugin.h"
 
 namespace vrtl {
 
 using namespace hw;
 
+namespace {
+
+const void* cached_sf2_bank(const KrnlSynthOps* ops) {
+    static bool probed = false;
+    static void* bank = nullptr;
+    if (!probed) {
+        probed = true;
+        if (ops && ops->sf2_load) bank = ops->sf2_load(nullptr);
+    }
+    return bank;
+}
+
+} // namespace
+
 MidiPort::~MidiPort() {
     if (_fd >= 0) close(_fd);
+    if (_synth && _ops && _ops->midi_destroy) _ops->midi_destroy(_synth);
+}
+
+bool MidiPort::active() const { return _synth && _ops && _ops->midi_silent && !_ops->midi_silent(_synth); }
+
+void MidiPort::mix(int32_t* accum, size_t frames, uint32_t rate) {
+    if (_synth && _ops && _ops->midi_mix) _ops->midi_mix(_synth, accum, frames, rate);
+}
+
+bool MidiPort::open_hw() {
+    if (!_hw_tried) {
+        _hw_tried = true;
+        _fd = ::open(kMidiPath, O_RDWR | O_CLOEXEC);
+    }
+    return _fd >= 0;
+}
+
+bool MidiPort::ensure_out() {
+    if (_fd >= 0 || _synth) return true;
+    if (_failed) return false;
+    if (open_hw()) return true;
+    _ops = krnl_load_synth_plugin();
+    if (_ops && _ops->midi_create) {
+        _synth = _ops->midi_create(0, cached_sf2_bank(_ops));
+        if (_synth) return true;
+    }
+    _failed = true;
+    return false;
 }
 
 void MidiPort::put(uint8_t byte, uint64_t now) {
-    if (_failed) return;
+    if (!ensure_out()) return;
+    if (_synth) {
+        if (_ops->midi_write) _ops->midi_write(_synth, byte);
+        return;
+    }
     if (!_bytes.size()) _due = now + kCollectNs;
     constexpr size_t kMost = 512;
     if (_bytes.size() < kMost) (void)_bytes.append(&byte, 1);
     if (_bytes.size() >= kMost) flush();
 }
 
-bool MidiPort::open() {
-    if (_fd < 0 && !_failed) _failed = (_fd = ::open(kMidiPath, O_RDWR | O_CLOEXEC)) < 0;
-    return !_failed;
-}
-
 void MidiPort::flush() {
     const ssize_t n = static_cast<ssize_t>(_bytes.size());
-    if (open()) _failed = write(_fd, _bytes.data(), static_cast<size_t>(n)) != n;
+    if (_fd >= 0 && n > 0) _failed = write(_fd, _bytes.data(), static_cast<size_t>(n)) != n;
     _bytes.clear();
     _due = kNever;
 }
@@ -39,8 +81,9 @@ void MidiPort::flush() {
 void MidiPort::poll(uint64_t now) {
     if (!_listens || now < _next_poll) return;
     _next_poll = now + kPollNs;
+    if (!open_hw()) return;
     uint8_t bytes[64];
-    const ssize_t n = open() ? read(_fd, bytes, sizeof(bytes)) : 0;
+    const ssize_t n = read(_fd, bytes, sizeof(bytes));
     if (n > 0) (void)_in.append(bytes, static_cast<size_t>(n));
 }
 

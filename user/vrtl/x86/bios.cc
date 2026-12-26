@@ -34,6 +34,49 @@ void Bios::install(Machine& machine) {
         {0x50, 0xB0, 0x0C, 0xE6, 0x70, 0xE4, 0x71, 0xB0, 0x20, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCF}, // RTC IRQ 8: read CMOS 0Ch + EOI
     };
     _vm.put(linear(kRom, kHandlers), handlers);
+    // Default INT 1Ch does nothing: plain IRET avoids a VM exit on every timer tick when unhooked.
+    _vm.put(linear(kRom, 0x1Cu * kStub), static_cast<uint8_t>(0xCF));
+    // In-guest real-mode ROM fast paths for high-frequency polling BIOS/DOS calls (0 VM exits).
+    // INT 16h: AH=01/11 (peek BDA kHead/kTail), AH=02/12 (read BDA kShift); else JMP to 0x00B0.
+    static constexpr uint8_t fast16[] = {
+        0x80, 0xFC, 0x01, 0x74, 0x12,       // cmp ah, 0x01; je .peek (0x17)
+        0x80, 0xFC, 0x11, 0x74, 0x0D,       // cmp ah, 0x11; je .peek (0x17)
+        0x80, 0xFC, 0x02, 0x74, 0x2E,       // cmp ah, 0x02; je .shift (0x3D)
+        0x80, 0xFC, 0x12, 0x74, 0x29,       // cmp ah, 0x12; je .shift (0x3D)
+        0xE9, 0x99, 0xF6,                   // jmp 0x00B0 (0x0A17 + 0xF699 = 0x00B0)
+        // .peek (0x17):
+        0x55, 0x89, 0xE5, 0x1E, 0x53,       // push bp; mov bp, sp; push ds; push bx
+        0xBB, 0x40, 0x00, 0x8E, 0xDB,       // mov bx, 0x0040; mov ds, bx
+        0x8B, 0x1E, 0x1A, 0x00,             // mov bx, [0x001A] (kHead)
+        0x3B, 0x1E, 0x1C, 0x00,             // cmp bx, [0x001C] (kTail)
+        0x74, 0x0A,                         // je .empty (0x35)
+        0x8B, 0x07,                         // mov ax, [bx]
+        0x83, 0x66, 0x06, 0xBF,             // and word [bp+6], ~0x40 (clear ZF)
+        0x5B, 0x1F, 0x5D, 0xCF,             // pop bx; pop ds; pop bp; iret
+        // .empty (0x35):
+        0x83, 0x4E, 0x06, 0x40,             // or word [bp+6], 0x40 (set ZF)
+        0x5B, 0x1F, 0x5D, 0xCF,             // pop bx; pop ds; pop bp; iret
+        // .shift (0x3D):
+        0x1E, 0x53, 0xBB, 0x40, 0x00, 0x8E, 0xDB, // push ds; push bx; mov bx, 0x0040; mov ds, bx
+        0xA0, 0x17, 0x00,                   // mov al, [0x0017] (kShift)
+        0x5B, 0x1F, 0xCF,                   // pop bx; pop ds; iret
+    };
+    static constexpr uint8_t fast1a[] = {
+        0x80, 0xFC, 0x00, 0x74, 0x03,       // cmp ah, 0x00; je +3
+        0xE9, 0x68, 0xF6,                   // jmp 0x00D0 (0x0A68 + 0xF668 = 0x00D0)
+        0x55, 0x89, 0xE5, 0x1E, 0x53,       // push bp; mov bp, sp; push ds; push bx
+        0xBB, 0x40, 0x00, 0x8E, 0xDB,       // mov bx, 0x0040; mov ds, bx
+        0x8B, 0x16, 0x6C, 0x00,             // mov dx, [0x006C] (kTicks lo)
+        0x8B, 0x0E, 0x6E, 0x00,             // mov cx, [0x006E] (kTicks hi)
+        0x30, 0xC0,                         // xor al, al
+        0x83, 0x66, 0x06, 0xFE,             // and word [bp+6], ~0x01 (clear CF)
+        0x5B, 0x1F, 0x5D, 0xCF,             // pop bx; pop ds; pop bp; iret
+    };
+    _vm.put(linear(kRom, kFastInt16), fast16);
+    _vm.put(linear(kRom, kFastInt1A), fast1a);
+    const uint16_t ivt16[2] = {kFastInt16, kRom}, ivt1a[2] = {kFastInt1A, kRom};
+    _vm.put(0x16u * 4u, ivt16);
+    _vm.put(0x1Au * 4u, ivt1a);
     memcpy(_vm.at(linear(kRom, kRomFont16), kFont16), g_font16, kFont16);
     memcpy(_vm.at(linear(kRom, kRomFont8), kFont8), g_font8, kFont8);
     const uint16_t upper[2] = {kRomFont8 + kFont8 / 2u, kRom};

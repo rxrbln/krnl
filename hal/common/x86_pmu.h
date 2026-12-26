@@ -7,11 +7,10 @@
 
 namespace hal::x86 {
 
-// Count user execution only. Never write the counters, measure deltas modulo each bank's width.
+// Count user (or user+kernel for kStartAll) execution. Never write the counters, measure deltas modulo each bank's width.
 inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int (*write)(uint32_t, uint64_t)) {
     using P = PmuCounters;
     constexpr uint32_t sel = 0x186, pmc = 0xC1, fixed = 0x309, fixed_ctrl = 0x38D, global = 0x38F;
-    constexpr uint64_t user = (1u << 22) | (1u << 16);
     using Op = PmuOp;
     // Intel perfmon SNB/events/sandybridge_core.json. Bits 31:24 hold the counter mask.
     using Events = uint32_t[P::kProgrammable];
@@ -47,24 +46,26 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
         default: break;
     }
     const bool model = events != general;
-    const bool start = model || op == Op::kStart || op == Op::kStartLlc;
+    const bool general_full = op == Op::kStart || op == Op::kStartAll;
+    const bool start = model || general_full || op == Op::kStartLlc;
     const bool full = start ? op != Op::kStartLlc : c.fixed_mask != 0;
-    const unsigned n = P::selectors(start ? op : c.group);
+    unsigned n = start ? P::selectors(op) : (c.gp_count ? c.gp_count : P::selectors(c.group));
     auto read = [&](uint32_t reg, uint64_t& v) { return src.rdmsr(src.ctx, reg, &v); };
-    auto sample = [&](uint64_t* values) {
-        for (unsigned i = 0; i < n; ++i)
+    auto sample = [&](uint64_t* values, unsigned gp_n) {
+        for (unsigned i = 0; i < gp_n; ++i)
             if (!read(pmc + i, values[i])) return false;
         if (full)
             for (unsigned i = P::kInstructions; i < P::kCount; ++i)
                 if (!read(fixed + (i - P::kInstructions), values[i])) return false;
         return true;
     };
-    auto release = [&]() {
+    auto release = [&](unsigned gp_n, bool all_rings) {
         uint64_t ctrl;
         bool ok = true;
-        for (unsigned i = 0; i < n; ++i)
+        for (unsigned i = 0; i < gp_n; ++i)
             if (write(sel + i, 0)) ok = false;
-        if (full && (!read(fixed_ctrl, ctrl) || write(fixed_ctrl, ctrl & ~0x222ULL))) ok = false;
+        const uint64_t fbits = all_rings ? 0x333ULL : 0x222ULL;
+        if (full && (!read(fixed_ctrl, ctrl) || write(fixed_ctrl, ctrl & ~fbits))) ok = false;
         if (c.added && (!read(global, ctrl) || write(global, ctrl & ~c.added))) ok = false;
         if (ok) c = {};
         return ok;
@@ -77,10 +78,13 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
         if ((op == Op::kSimd || op == Op::kFp32 || op == Op::kFp64 || op == Op::kTransitions) && !(id.leaf1_ecx & (1u << 28)))
             return kHwRegAbsent;
         const CpuidRegs p = src.cpuid(src.ctx, 0xA, 0);
+        const unsigned avail_gp = (p.a >> 8) & 255;
         const unsigned width = (p.a >> 16) & 255, fw = (p.d >> 5) & 255;
-        const unsigned required = model ? 3 : full ? 7 : 5;
-        if ((p.a & 255) < 2 || ((p.a >> 8) & 255) < n || !width || width > 64 ||
-            (p.a >> 24) < required || (p.b & (model ? 7 : full ? 0x7F : 0x18))) return kHwRegAbsent;
+        if (general_full && avail_gp >= 2u && avail_gp < n) n = avail_gp; // 2-counter Atom/Core2: LLC + fixed
+        const unsigned required = model ? 3u : (n >= 4u ? 7u : 5u);
+        const uint32_t need_bits = model ? 7u : ((n >= 4u ? 0x60u : 0u) | 0x18u | (full ? 0x07u : 0u));
+        if ((p.a & 255) < 2 || avail_gp < n || !width || width > 64 ||
+            (p.a >> 24) < required || (p.b & need_bits)) return kHwRegAbsent;
         if (full && ((p.d & 31) < 3 || !fw || fw > 64)) return kHwRegAbsent;
 
         uint64_t v, ctrl, fc = 0;
@@ -92,21 +96,26 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
             if (!read(fixed_ctrl, fc)) return kHwRegFault;
             if (fc & 0xFFF) return kHwRegBusy;
         }
-        if (!read(global, ctrl) || !sample(c.base)) return kHwRegFault;
+        if (!read(global, ctrl) || !sample(c.base, n)) return kHwRegFault;
+        const bool all_rings = op == Op::kStartAll;
+        const uint64_t ring_bits = (1u << 22) | (1u << 16) | (all_rings ? (1u << 17) : 0u);
+        const uint64_t fbits = all_rings ? 0x333ULL : 0x222ULL;
         const uint64_t enable = ((1ULL << n) - 1) | (full ? 0x700000000ULL : 0);
         c.group = op;
+        c.gp_count = static_cast<uint8_t>(n);
+        c.all_rings = all_rings;
         c.mask = ~uint64_t{0} >> (64 - width);
         c.fixed_mask = full ? ~uint64_t{0} >> (64 - fw) : 0;
         c.added = ~ctrl & enable;
         auto program = [&]() {
             for (unsigned i = 0; i < n; ++i)
-                if (write(sel + i, user | events[i]) || !read(sel + i, v) || v != (user | events[i])) return false;
-            if (full && (write(fixed_ctrl, fc | 0x222) || !read(fixed_ctrl, v) || v != (fc | 0x222))) return false;
+                if (write(sel + i, ring_bits | events[i]) || !read(sel + i, v) || v != (ring_bits | events[i])) return false;
+            if (full && (write(fixed_ctrl, fc | fbits) || !read(fixed_ctrl, v) || v != (fc | fbits))) return false;
             if (c.added && write(global, ctrl | enable)) return false;
             return read(global, v) && (v & enable) == enable;
         };
         if (!program()) {
-            release();
+            release(n, all_rings);
             c = {};
             return kHwRegFault;
         }
@@ -115,13 +124,15 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
     if (!c.mask) return kHwRegAbsent;
     if (op == PmuOp::kStop || op == PmuOp::kStopLlc) {
         if (full != (op == PmuOp::kStop)) return kHwRegBusy;
-        return release() ? kHwRegOk : kHwRegFault;
+        return release(n, c.all_rings) ? kHwRegOk : kHwRegFault;
     }
     if (op != PmuOp::kRead) return kHwRegDenied;
     uint64_t now[P::kCount];
-    if (!sample(now)) return kHwRegFault;
+    if (!sample(now, n)) return kHwRegFault;
     for (unsigned i = 0; i < n; ++i)
         c.value[i] = (now[i] - c.base[i]) & c.mask;
+    for (unsigned i = n; i < P::kPorts; ++i)
+        c.value[i] = 0;
     if (full)
         for (unsigned i = P::kInstructions; i < P::kCount; ++i)
             c.value[i] = (now[i] - c.base[i]) & c.fixed_mask;

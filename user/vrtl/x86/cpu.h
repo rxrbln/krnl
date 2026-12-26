@@ -17,7 +17,8 @@ class Machine;
 
 class Cpu {
 public:
-    Cpu(Machine& machine, Vm& vm, uint32_t index) : _machine(machine), _vm(vm), _index(index), _lapic(machine, index) { usr::ring_init(_ring); }
+    Cpu(Machine& machine, Vm& vm, uint32_t index);
+    ~Cpu();
 
     // For its own thread only
     bool get_regs(abi::x86::VmRegs& r) { return _vm.software() ? _vm.get_regs(r) : _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0; }
@@ -83,6 +84,15 @@ private:
     uint64_t _star = 0, _lstar = 0, _cstar = 0, _sfmask = 0;
     uint64_t _tsc_aux = 0;
     uint64_t _sysenter_cs = 0, _sysenter_esp = 0, _sysenter_eip = 0;
+    struct Stats {
+        uint64_t start_ns = 0, run_ns = 0, runs = 0;
+        uint64_t reasons[16]{};
+        struct IoSlot { uint16_t port = 0; uint8_t in = 0, used = 0; uint64_t n = 0; } io[32]{};
+        struct MmioSlot { uint64_t page = 0; uint64_t n = 0; bool used = false; } mmio[16]{};
+        struct FwSlot { uint32_t key = 0; uint64_t n = 0; bool used = false; } fw[64]{};
+        uint64_t io_other = 0, mmio_other = 0, fw_other = 0, interp_runs = 0;
+    };
+    Stats* _stats = nullptr;
 };
 
 } // namespace vrtl

@@ -5,7 +5,7 @@
 #pragma once
 
 #include "common/vec.h"
-#include "snd-srv/opl3.h"
+#include "synth/opl3.h"
 
 namespace snd {
 
@@ -39,11 +39,6 @@ public:
     bool load_memory(const uint8_t* data, size_t size);
     bool load(const char* path);
     bool load_default();
-#if !__STDC_HOSTED__
-    bool load(abi::IoRing& ring, const char* path);
-    bool load_default(abi::IoRing& ring);
-    static bool probe_shared(abi::IoRing& ring);
-#endif
     void clear();
 
     bool loaded() const { return !_samples.empty() && !_presets.empty(); }

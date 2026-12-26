@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pcm_convert.h"
-#include "snd-srv/midi_synth.h"
-#include "snd-srv/opl3.h"
+#include "hw/gus.h"
+#include "snd/synth_plugin.h"
+#include "synth/midi_synth.h"
+#include "synth/opl3.h"
 #include "common/pcm_position.h"
 
 #include "vrtl/x86/sb_adpcm.h"
@@ -408,6 +410,125 @@ void sf2() {
     send(s, {0xB0, 120, 0}); // all sound off
     render(s, 0.1);
     check(s.silent(), "sf2 silent after all sound off");
+
+    // Verify krnl_synth_plugin() C ABI: OPL3 + SF2 + MIDI mix() and resampling
+    const KrnlSynthOps* const ops = krnl_synth_plugin();
+    check(ops != nullptr && ops->abi_version == kKrnlSynthAbiVersion, "plugin abi");
+    check(krnl_load_synth_plugin() == ops, "plugin loader fallback");
+    {
+        void* const h = ops->opl3_create(44100u);
+        check(h != nullptr && ops->opl3_silent(h), "plugin opl3 create silent");
+        // Set up 440 Hz A4 sine on channel 0 (block 4, fnum 580)
+        ops->opl3_write(h, 0, 0xC0, 1);
+        ops->opl3_write(h, 0, 0x20, 0x21); ops->opl3_write(h, 0, 0x40, 0x3F);
+        ops->opl3_write(h, 0, 0x60, 0xF0); ops->opl3_write(h, 0, 0x80, 0x0F); ops->opl3_write(h, 0, 0xE0, 0);
+        ops->opl3_write(h, 0, 0x23, 0x21); ops->opl3_write(h, 0, 0x43, 0x00);
+        ops->opl3_write(h, 0, 0x63, 0xF0); ops->opl3_write(h, 0, 0x83, 0x0F); ops->opl3_write(h, 0, 0xE3, 0);
+        ops->opl3_write(h, 0, 0xA0, static_cast<uint8_t>(580 & 0xFF));
+        ops->opl3_write(h, 0, 0xB0, static_cast<uint8_t>(0x20 | (4 << 2) | (580 >> 8)));
+        check(!ops->opl3_silent(h), "plugin opl3 active");
+        const size_t n = 16384;
+        std::vector<int32_t> accum(n * 2, 0);
+        for (size_t off = 0; off < n; off += 256) ops->opl3_mix(h, accum.data() + off * 2, 256, 44100u);
+        std::vector<double> ch_l(n);
+        for (size_t i = 0; i < n; ++i) ch_l[i] = accum[i * 2] / 4084.0;
+        const double a4 = 580 * double(snd::Opl3Synth::kRate) / (1 << 16);
+        check(std::abs(part(ch_l, 44100.0, a4) - 1.0) < 0.03, "plugin opl3 resampled 440Hz", part(ch_l, 44100.0, a4));
+        // Stereo level control: left half, right muted
+        ops->opl3_set_level(h, 128, 0);
+        std::fill(accum.begin(), accum.end(), 0);
+        ops->opl3_mix(h, accum.data(), 2048, 44100u);
+        double sl = 0, sr = 0;
+        for (size_t i = 0; i < 2048; ++i) sl += std::abs(accum[i * 2]), sr += std::abs(accum[i * 2 + 1]);
+        check(sl > 0 && sr == 0, "plugin opl3 stereo level");
+        ops->opl3_write(h, 0, 0xB0, static_cast<uint8_t>((4 << 2) | (580 >> 8)));
+        ops->opl3_mix(h, accum.data(), 4096, 44100u);
+        check(ops->opl3_silent(h), "plugin opl3 silent after key-off");
+        ops->opl3_destroy(h);
+    }
+    {
+        const char* const tmp_sf2 = "/tmp/krnl_snd_test_plugin.sf2";
+        FILE* f = fopen(tmp_sf2, "wb");
+        check(f != nullptr && fwrite(sf.data(), 1, sf.size(), f) == sf.size(), "plugin write tmp sf2");
+        if (f) fclose(f);
+        void* const pbank = ops->sf2_load(tmp_sf2);
+        remove(tmp_sf2);
+        check(pbank != nullptr, "plugin sf2_load");
+        void* const mh = ops->midi_create(44100u, pbank);
+        check(mh != nullptr && ops->midi_silent(mh), "plugin midi sf2 silent");
+        for (const uint8_t b : {uint8_t{0xC0}, uint8_t{0}, uint8_t{0x90}, uint8_t{69}, uint8_t{100}}) ops->midi_write(mh, b);
+        check(!ops->midi_silent(mh), "plugin midi sf2 active");
+        const size_t n = 11025;
+        std::vector<int32_t> accum(n * 2, 0);
+        ops->midi_mix(mh, accum.data(), n, 44100u);
+        std::vector<double> mono(n);
+        for (size_t i = 0; i < n; ++i) mono[i] = (accum[i * 2] + accum[i * 2 + 1]) / 8168.0;
+        check(part(mono, 44100.0, 441.0) > 0.5, "plugin midi sf2 resampled pitch", part(mono, 44100.0, 441.0));
+        for (const uint8_t b : {uint8_t{0xB0}, uint8_t{120}, uint8_t{0}}) ops->midi_write(mh, b);
+        ops->midi_mix(mh, accum.data(), 4096, 44100u);
+        check(ops->midi_silent(mh), "plugin midi sf2 silent after sound off");
+        ops->midi_destroy(mh);
+        ops->sf2_free(pbank);
+    }
+    {
+        // OPL3 GM fallback when sf2_bank == nullptr
+        void* const mh = ops->midi_create(48000u, nullptr);
+        check(mh != nullptr && ops->midi_silent(mh), "plugin midi opl3 fallback silent");
+        for (const uint8_t b : {uint8_t{0xC0}, uint8_t{0}, uint8_t{0x90}, uint8_t{69}, uint8_t{100}}) ops->midi_write(mh, b);
+        check(!ops->midi_silent(mh), "plugin midi opl3 fallback active");
+        std::vector<int32_t> accum(4800 * 2, 0);
+        ops->midi_mix(mh, accum.data(), 4800, 48000u);
+        double energy = 0;
+        for (const int32_t v : accum) energy += std::abs(v);
+        check(energy > 1000.0, "plugin midi opl3 fallback audio");
+        for (const uint8_t b : {uint8_t{0xB0}, uint8_t{120}, uint8_t{0}}) ops->midi_write(mh, b);
+        ops->midi_mix(mh, accum.data(), 4800, 48000u);
+        check(ops->midi_silent(mh), "plugin midi opl3 fallback silent after sound off");
+        ops->midi_destroy(mh);
+    }
+}
+
+void gus() {
+    // 16-bit 256 KiB bank-aligned GF1 address encoding and hi/lo register packing round-trip
+    for (uint32_t bank = 0; bank < 4u; ++bank) {
+        for (const uint32_t off : {0x00000u, 0x00002u, 0x04000u, 0x08000u, 0x12346u, 0x3FFFEu}) {
+            const uint32_t byte_addr = bank * hw::kGusBankBytes + off;
+            const uint32_t gf1 = hw::gus_addr_16(byte_addr);
+            check((gf1 & 0x20000u) == 0u, "gus 16-bit addr bit 17 clear", gf1);
+            check(hw::gus_16_to_byte(gf1) == byte_addr, "gus 16-bit addr round-trip", byte_addr);
+            const uint16_t hi = hw::gus_addr_hi(gf1);
+            const uint16_t lo = hw::gus_addr_lo(gf1);
+            check((lo & 0x01FFu) == 0u, "gus addr lo frac bits clear", lo);
+            check(hw::gus_decode_addr(hi, lo) == gf1, "gus hi/lo pack round-trip", gf1);
+        }
+    }
+    // GF1 voice frequency control (0x0400 = 1.0x at 44100 Hz native DAC rate)
+    check(hw::gus_calc_freq(44100u) == 0x0400u, "gus freq 44100", hw::gus_calc_freq(44100u));
+    check(hw::gus_calc_freq(22050u) == 0x0200u, "gus freq 22050", hw::gus_calc_freq(22050u));
+    check(hw::gus_calc_freq(11025u) == 0x0100u, "gus freq 11025", hw::gus_calc_freq(11025u));
+    check(hw::gus_calc_freq(48000u) == 0x045Au, "gus freq 48000", hw::gus_calc_freq(48000u));
+    check((hw::gus_calc_freq(32000u) & 1u) == 0u, "gus freq lsb zero");
+
+    // GF1 logarithmic volume scale (monotonic, 0=mute, 50=-6dB=0xEFF0, 100=0dB=0xFFF0)
+    check(hw::gus_vol_to_gf1(0u) == 0x0000u, "gus vol 0");
+    check(hw::gus_vol_to_gf1(50u) == 0xEFF0u, "gus vol 50", hw::gus_vol_to_gf1(50u));
+    check(hw::gus_vol_to_gf1(100u) == 0xFFF0u, "gus vol 100", hw::gus_vol_to_gf1(100u));
+    uint16_t prev = 0;
+    for (uint8_t v = 1; v <= 100u; ++v) {
+        const uint16_t cur = hw::gus_vol_to_gf1(v);
+        check((cur & 0x000Fu) == 0u && cur > prev, "gus vol monotonic", v);
+        prev = cur;
+    }
+
+    // GF1 IRQ / DMA latch encoding
+    check(hw::gus_irq_latch(2u) == 1u && hw::gus_irq_latch(9u) == 1u &&
+          hw::gus_irq_latch(5u) == 2u && hw::gus_irq_latch(3u) == 3u &&
+          hw::gus_irq_latch(7u) == 4u && hw::gus_irq_latch(11u) == 5u &&
+          hw::gus_irq_latch(12u) == 6u && hw::gus_irq_latch(15u) == 7u &&
+          hw::gus_irq_latch(4u) == 0u, "gus irq latch");
+    check(hw::gus_dma_latch(1u) == 1u && hw::gus_dma_latch(3u) == 2u &&
+          hw::gus_dma_latch(5u) == 3u && hw::gus_dma_latch(6u) == 4u &&
+          hw::gus_dma_latch(7u) == 5u && hw::gus_dma_latch(0u) == 0u, "gus dma latch");
 }
 
 } // namespace
@@ -421,6 +542,7 @@ int main(int argc, char** argv) {
     midi(table);
     sf2();
     adpcm();
+    gus();
     printf("snd_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

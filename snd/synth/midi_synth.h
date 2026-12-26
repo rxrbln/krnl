@@ -4,9 +4,9 @@
 
 #pragma once
 
-#include "snd-srv/gm_bank.h"
-#include "snd-srv/opl3.h"
-#include "snd-srv/sf2_synth.h"
+#include "synth/gm_bank.h"
+#include "synth/opl3.h"
+#include "synth/sf2_synth.h"
 
 namespace snd {
 

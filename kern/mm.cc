@@ -2584,6 +2584,9 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.vm.release();
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.user_ticks = 0;
+    t.kern_ticks = 0;
+    t.guest_ticks = 0;
     t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;

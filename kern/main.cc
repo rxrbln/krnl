@@ -280,6 +280,15 @@ uint32_t g_cow_faults = 0;
 uint32_t g_demand_faults = 0;
 uint32_t g_pt_pages_alloc = 0;
 uint32_t g_perf_syscalls = 0;
+uint32_t g_perf_opcodes[kPerfOpMax]{};
+uint32_t g_perf_vm_ops[kPerfVmOps]{};
+uint64_t g_perf_vm_entries = 0;
+uint32_t g_perf_vm_exits[kPerfVmExits]{};
+uint32_t g_perf_vm_fills = 0;
+PerfVmIoSlot g_perf_vm_io[kPerfVmIoSlots]{};
+uint32_t g_perf_vm_io_overflow = 0;
+PerfVmMmioSlot g_perf_vm_mmio[kPerfVmMmioSlots]{};
+uint32_t g_perf_vm_mmio_overflow = 0;
 uint32_t g_perf_irq_waits = 0;
 uint32_t g_perf_irq_timeouts = 0;
 uint32_t g_perf_irq_hits = 0;
@@ -356,6 +365,9 @@ void leave_process(Task& thread) {
     if (thread.thread_next) g_tasks[thread.thread_next - 1u].thread_prev = thread.thread_prev;
     thread.thread_next = thread.thread_prev = 0;
     __atomic_fetch_add(&leader.cpu_ticks, thread.cpu_ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&leader.user_ticks, thread.user_ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&leader.kern_ticks, thread.kern_ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&leader.guest_ticks, thread.guest_ticks, __ATOMIC_RELAXED);
     --leader.threads;
     thread.is_thread = false;
 }
@@ -1763,6 +1775,9 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.user_ticks = 0;
+    t.kern_ticks = 0;
+    t.guest_ticks = 0;
     t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;

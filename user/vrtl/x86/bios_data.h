@@ -10,6 +10,7 @@ namespace vrtl {
 
 constexpr uint16_t kRom = 0xF000;
 constexpr uint32_t kStub = 8, kVectors = 256, kHandlers = 0x900, kHandler = 16, kTimer = 0, kKeyboard = 1, kMasterEoi = 2, kSlaveEoi = 3, kFpu = 4, kRtcHandler = 5, kMouseHandler = 6;
+constexpr uint16_t kFastInt16 = 0x0A00, kFastInt1A = 0x0A60, kFastInt21 = 0x0AA0;
 constexpr uint32_t kText = 0xB8000, kMonoText = 0xB0000, kGraphics = 0xA0000;
 constexpr uint32_t kRomFont16 = 0xA000, kRomFont8 = 0xB000, kRomFont14 = 0xB800, kRomVideo = 0xC600, kRomNothing = kRomVideo + 15, kRomEms = 0xD000; // behind the fonts what bios_vbe.cc puts there
 

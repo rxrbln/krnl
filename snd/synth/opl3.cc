@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "snd-srv/opl3.h"
+#include "synth/opl3.h"
 
 namespace snd {
 namespace {

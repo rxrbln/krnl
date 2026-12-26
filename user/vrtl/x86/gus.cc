@@ -36,6 +36,8 @@ void Gus::reset_chip() {
     _timer_ctrl = 0;
     _timer_stat = 0;
     _timer_run = 0;
+    _active = false;
+    _deadline_changed = true;
     _timer1_due = _timer2_due = kNever;
 }
 
@@ -137,6 +139,7 @@ void Gus::write_reg(uint8_t reg, uint16_t val, bool wide, Dma& dma, uint64_t now
     case 0x00:
         vc.ctrl = static_cast<uint8_t>((vc.ctrl & 0x80u) | (b & 0x7Fu));
         if (b & 0x02u) vc.ctrl |= 0x01u;
+        refresh_active();
         break;
     case 0x01: vc.freq = val; break;
     case 0x02: vc.start = (vc.start & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1FFFu) << 16); break;
@@ -159,6 +162,7 @@ void Gus::write_reg(uint8_t reg, uint16_t val, bool wide, Dma& dma, uint64_t now
         if (n < 14u) n = 14u;
         if (n > 32u) n = 32u;
         _active_voices = n;
+        refresh_active();
         break;
     }
 
@@ -177,11 +181,11 @@ void Gus::write_reg(uint8_t reg, uint16_t val, bool wide, Dma& dma, uint64_t now
         break;
     case 0x46:
         _timer1_val = b;
-        if (_timer_run & 0x01u) _timer1_due = now + static_cast<uint64_t>(256u - _timer1_val) * 80'000ull;
+        if (_timer_run & 0x01u) _timer1_due = now + static_cast<uint64_t>(256u - _timer1_val) * 80'000ull, _deadline_changed = true;
         break;
     case 0x47:
         _timer2_val = b;
-        if (_timer_run & 0x02u) _timer2_due = now + static_cast<uint64_t>(256u - _timer2_val) * 320'000ull;
+        if (_timer_run & 0x02u) _timer2_due = now + static_cast<uint64_t>(256u - _timer2_val) * 320'000ull, _deadline_changed = true;
         break;
     case 0x49: _sample_ctrl = static_cast<uint8_t>(b & ~0x01u); break;
     case 0x4B: _joy_trim = b; break;
@@ -189,6 +193,7 @@ void Gus::write_reg(uint8_t reg, uint16_t val, bool wide, Dma& dma, uint64_t now
         const bool was_reset = (_reset & 0x01u) == 0;
         _reset = static_cast<uint8_t>(b & 0x07u);
         if ((_reset & 0x01u) == 0 && !was_reset) reset_chip();
+        else refresh_active();
         break;
     }
     default: break;
@@ -249,17 +254,24 @@ uint64_t Gus::due() const {
     return at;
 }
 
-bool Gus::active() const {
-    if (_dram.empty() || (_reset & 0x03u) != 0x03u) return false;
-    for (uint32_t i = 0; i < _active_voices; ++i)
-        if ((_voices[i].ctrl & 0x03u) == 0) return true;
-    return false;
+void Gus::refresh_active() {
+    if (_dram.empty() || (_reset & 0x03u) != 0x03u) {
+        _active = false;
+        return;
+    }
+    for (uint32_t i = 0; i < _active_voices; ++i) {
+        if ((_voices[i].ctrl & 0x03u) == 0) {
+            _active = true;
+            return;
+        }
+    }
+    _active = false;
 }
 
 bool Gus::io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now) {
     if (!has(port)) return false;
-    tick(now);
-    if (!in) ensure_dram();
+    if (_timer_run) tick(now);
+    if (!in && _dram.empty()) ensure_dram();
 
     if (port < kBase + 0x10u) {
         switch (port - kBase) {
@@ -288,6 +300,7 @@ bool Gus::io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now) {
                     _timer_run = static_cast<uint8_t>((t1 ? 1u : 0u) | (t2 ? 2u : 0u));
                     if (!t1) _timer1_due = kNever;
                     if (!t2) _timer2_due = kNever;
+                    _deadline_changed = true;
                 }
             }
             return true;
@@ -459,6 +472,7 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                     } else if (!(vc.ramp_ctrl & 0x04u)) {
                         vc.pos = vc.end;
                         vc.ctrl |= 0x01u;
+                        refresh_active();
                     }
                 }
             } else { // backward
@@ -471,6 +485,7 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                     } else if (!(vc.ramp_ctrl & 0x04u)) {
                         vc.pos = vc.start;
                         vc.ctrl |= 0x01u;
+                        refresh_active();
                     }
                 } else {
                     vc.pos -= delta;

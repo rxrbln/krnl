@@ -257,7 +257,7 @@ struct CpuTopology {
 };
 
 enum class PmuOp : uint8_t {
-    kNone, kStartLlc, kStart, kFrontend, kMemory, kExecution, kBranch, kSimd, kFp32, kFp64,
+    kNone, kStartLlc, kStart, kStartAll, kFrontend, kMemory, kExecution, kBranch, kSimd, kFp32, kFp64,
     kAlignment, kRecovery, kTransitions, kPorts, kMlp, kRead, kStopLlc, kStop
 };
 struct PmuCounters {
@@ -268,6 +268,8 @@ struct PmuCounters {
     uint64_t base[kCount], value[kCount];
     uint64_t mask, fixed_mask, added;
     PmuOp group;
+    uint8_t gp_count;
+    bool all_rings;
 };
 
 // Result of the optional hardware register ops below.
@@ -554,6 +556,8 @@ struct HalOps {
 #endif
     // Calibrated x86-64 TSC frequency, or zero when the clock is unsuitable.
     uint64_t (*trace_tsc_hz)() = nullptr;
+    // Interrupted frame during on_timer_tick(): mode 1 = user (aux = fp), 2 = kernel (aux = caller), 3 = guest (aux = cs).
+    bool (*irq_sample)(Word& pc, Word& aux, uint8_t& mode) = nullptr;
 };
 
 using abi::civil_to_unix;

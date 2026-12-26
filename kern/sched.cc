@@ -1596,6 +1596,9 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
     t.vm.clear();
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.user_ticks = 0;
+    t.kern_ticks = 0;
+    t.guest_ticks = 0;
     t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
@@ -2075,6 +2078,9 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_req_owner = 0;
     for (const kern::ShmRef& r : parent->vm.shms) shm_grant(static_cast<uint32_t>(slot), r.id);
     child.cpu_ticks = 0;
+    child.user_ticks = 0;
+    child.kern_ticks = 0;
+    child.guest_ticks = 0;
     child.child_cpu_ticks = 0;
     child.switches = 0;
     child.nice = caller->nice;
@@ -2530,16 +2536,36 @@ void on_timer_tick() {
         fast_ok = fast_ok && !idle;
     } else if (!idle && cur_idx < kNoTask) {
         __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
+        hal::Word s_pc = 0, s_aux = 0;
+        uint8_t s_mode = 0;
+        const bool have_irq = g_hal->irq_sample && g_hal->irq_sample(s_pc, s_aux, s_mode);
+        const bool in_guest = __atomic_load_n(&g_per_cpu[cpu].in_guest, __ATOMIC_ACQUIRE) != 0u;
+        if (in_guest && s_mode != 3u) s_mode = 3u;
+        if (s_mode == 3u) {
+            __atomic_fetch_add(&g_tasks[cur_idx].guest_ticks, 1u, __ATOMIC_RELAXED);
+        } else if (s_mode == 2u) {
+            __atomic_fetch_add(&g_tasks[cur_idx].kern_ticks, 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&g_tasks[cur_idx].user_ticks, 1u, __ATOMIC_RELAXED);
+        }
         __atomic_fetch_add(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
         if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) {
-            hal::CtxReg r;
-            hal::Word pc = 0, fp = 0;
-            for (uint32_t i = 0; g_hal->ctx_reg(&g_tasks[cur_idx].ctx, i, r); ++i) {
-                if (r.role == hal::RegRole::kPc) pc = r.value;
-                else if (r.role == hal::RegRole::kFp) fp = r.value;
+            hal::Word pc = 0, caller = 0;
+            uint8_t mode = s_mode ? s_mode : 1u;
+            if (have_irq) {
+                pc = s_pc;
+                caller = (s_mode == 1u) ? pc_caller(s_aux) : s_aux;
+            } else {
+                hal::CtxReg r;
+                hal::Word fp = 0;
+                for (uint32_t i = 0; g_hal->ctx_reg(&g_tasks[cur_idx].ctx, i, r); ++i) {
+                    if (r.role == hal::RegRole::kPc) pc = r.value;
+                    else if (r.role == hal::RegRole::kFp) fp = r.value;
+                }
+                caller = pc_caller(fp);
             }
             const uint32_t at = __atomic_fetch_add(&g_pc_pos, 1u, __ATOMIC_RELAXED);
-            g_pc_ring[at % g_pc_ring.size()] = PcSample{g_tasks[cur_idx].id, pc, pc_caller(fp)};
+            g_pc_ring[at % g_pc_ring.size()] = PcSample{g_tasks[cur_idx].id, pc, caller, mode};
         }
         __atomic_fetch_sub(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
         uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);

@@ -102,6 +102,11 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
             out[found++] = sb;
         }
     }
+    if (found < max_cards) {
+        if (SndDev* gus = probe_gus_isa(ring)) {
+            out[found++] = gus;
+        }
+    }
     return found;
 }
 

@@ -7,7 +7,6 @@
 #include "snd-srv/card.h"
 #include "snd-srv/fm.h"
 #include "snd-srv/midi.h"
-#include "snd-srv/sf2_synth.h"
 
 KRNL_MOD_NAME("snd-srv");
 KRNL_MOD_ROLE("snd");
@@ -80,9 +79,8 @@ bool Server::init() {
     for (size_t i = 0; i < found; ++i)
         if (_cards[_card_count].init(probed[i], static_cast<uint32_t>(_card_count))) ++_card_count;
     usr::init_heap(&_ring);
-    (void)snd::Sf2Bank::probe_shared(_ring);
-    _fm.init(snd::probe_opl3_isa(_ring), _card_count ? &_cards[0] : nullptr);
-    _midi.init(snd::probe_mpu401_isa(_ring), _card_count ? &_cards[0] : nullptr);
+    _fm.init(snd::probe_opl3_isa(_ring));
+    _midi.init(snd::probe_mpu401_isa(_ring));
     for (uint32_t i = 0; i < _card_count; ++i) {
         serve(Node::kPcm, i);
         if (_cards[i].drv->read_pcm) serve(Node::kCapture, i);
@@ -163,11 +161,8 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     if (e.node == Node::kPcm) return pcm(card, msg, buf);
     if (e.node == Node::kCapture) return card.capture(_ring, msg, buf);
     if (e.node == Node::kOpl3 && op == abi::OpCode::kOpen) return _fm.open();
-    if (e.node == Node::kOpl3 && op == abi::OpCode::kClose) return _fm.close(_ring, msg.fid), 0;
-    if (e.node == Node::kMidi && op == abi::OpCode::kOpen) {
-        if (!snd::Sf2Bank::shared()) (void)snd::Sf2Bank::probe_shared(_ring);
-        return _midi.open();
-    }
+    if (e.node == Node::kOpl3 && op == abi::OpCode::kClose) return _fm.close(msg.fid), 0;
+    if (e.node == Node::kMidi && op == abi::OpCode::kOpen) return _midi.open();
     if (e.node == Node::kMidi && op == abi::OpCode::kClose) return _midi.close(msg.fid), 0;
     if (!buf || !msg.len) return abi::kErrInval;
     if (op == abi::OpCode::kRead) {
@@ -178,8 +173,8 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     switch (e.node) {
     case Node::kControl: return card.control(_ring, buf, msg.len, abi::client_root(msg));
     case Node::kSeq: return seq(buf, msg.len);
-    case Node::kOpl3: return _fm.write(_ring, msg.fid, buf, msg.len);
-    case Node::kMidi: return _midi.write(_ring, msg.fid, reinterpret_cast<const uint8_t*>(buf), msg.len, now_us(_ring));
+    case Node::kOpl3: return _fm.write(msg.fid, buf, msg.len);
+    case Node::kMidi: return _midi.write(msg.fid, reinterpret_cast<const uint8_t*>(buf), msg.len);
     default: return abi::kErrInval;
     }
 }

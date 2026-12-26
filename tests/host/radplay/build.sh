@@ -10,7 +10,7 @@ out=${OUT:-objs/radplay}
 rivr=${RIVR:-rivr/build/rivr}
 mkdir -p "$out"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined $here/make_tune.cc -o "$out/make_tune"
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Isnd $here/render.cc snd/snd-srv/opl3.cc -o "$out/render"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Isnd $here/render.cc snd/synth/opl3.cc -o "$out/render"
 "$rivr" -O2 user/rivr/radplay.rv -o "$out/radplay"
 
 "$out/make_tune" check > "$out/check.rad"

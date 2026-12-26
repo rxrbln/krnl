@@ -1,4 +1,4 @@
-// vrtl: the ports of an OPL3. Its sound comes from the sound server of the host, by the real chip if there is one
+// vrtl: the ports of an OPL3. Uses real /dev/snd/opl3 when present, else renders in-process via libsndsynth
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,6 +8,8 @@
 #include "clock.h"
 #include "common/vec.h"
 #include "hw/opl3.h"
+
+struct KrnlSynthOps;
 
 namespace vrtl {
 
@@ -25,6 +27,8 @@ public:
     }
     uint64_t due() const { return _due; } // writes are collected until then
     bool timers_active() const { return _timers[0].start != kNever || _timers[1].start != kNever; }
+    bool active() const;
+    void mix(int32_t* accum, size_t frames, uint32_t rate);
 
 private:
     struct Timer {
@@ -35,12 +39,15 @@ private:
     };
     uint8_t status(uint64_t now) const;
     void timer_control(uint8_t v, uint64_t now);
+    bool ensure_open();
     void send(const abi::OplWrite& w, uint64_t now);
     void flush();
 
     static constexpr size_t kMost = 512; // writes
     static constexpr uint64_t kCollectNs = 5'000'000;
     int _fd = -1;
+    const KrnlSynthOps* _ops = nullptr;
+    void* _synth = nullptr;
     bool _failed = false;
     uint8_t _bank = 0, _reg = 0, _level[2] = {255, 255};
     bool _new_level = false; // has not been sent

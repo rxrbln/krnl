@@ -8,6 +8,8 @@
 #include "common/byte_queue.h"
 #include "hw/mpu401.h"
 
+struct KrnlSynthOps;
+
 namespace vrtl {
 
 inline constexpr char kMidiPath[] = "/dev/snd/midi";
@@ -24,16 +26,21 @@ public:
         if (now >= _due) flush();
     }
     // Bytes are collected until then, and the host is asked for more
-    uint64_t due() const { return _due < _next_poll || !_listens ? _due : _next_poll; }
+    uint64_t due() const { return _due < _next_poll || !_listens || (_hw_tried && _fd < 0) ? _due : _next_poll; }
+    bool active() const;
+    void mix(int32_t* accum, size_t frames, uint32_t rate);
 
 private:
-    bool open();
+    bool open_hw();
+    bool ensure_out();
     void flush();
     void poll(uint64_t now);
 
     static constexpr uint64_t kCollectNs = 2'000'000, kPollNs = 1'000'000;
     int _fd = -1;
-    bool _failed = false, _listens = false;
+    const KrnlSynthOps* _ops = nullptr;
+    void* _synth = nullptr;
+    bool _hw_tried = false, _failed = false, _listens = false;
     usr::ByteQueue _bytes, _in;
     uint64_t _due = kNever, _next_poll = 0;
 };

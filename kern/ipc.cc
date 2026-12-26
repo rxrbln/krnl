@@ -1322,11 +1322,56 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
             limit_timer((v.kicked ? now : limit_at) + 1u);
         }
         __atomic_add_fetch(&v.entries, 1u, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&v.cpu, current_cpu() + 1u, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&g_perf_vm_entries, 1u, __ATOMIC_RELAXED);
+        const hal::CpuId run_cpu = current_cpu();
+        __atomic_store_n(&v.cpu, run_cpu + 1u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_per_cpu[run_cpu].in_guest, 1u, __ATOMIC_RELEASE);
         kern_lock_release(); // other CPUs go on while the guest runs
         ok = g_hal->vcpu_run(*v.hal, &run);
+        __atomic_store_n(&g_per_cpu[run_cpu].in_guest, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&v.cpu, 0u, __ATOMIC_SEQ_CST);
         kern_lock_acquire();
+        if (ok) {
+            const uint32_t reason = run.exit.reason;
+            if (reason < kPerfVmExits) ++g_perf_vm_exits[reason];
+#if defined(__x86_64__) || defined(__i386__)
+            if (reason == abi::kVmExitIo) {
+                const uint16_t port = run.exit.io_port;
+                const uint8_t dir = run.exit.io_is_in ? 1u : 0u;
+                size_t slot = kPerfVmIoSlots;
+                for (size_t i = 0; i < kPerfVmIoSlots; ++i) {
+                    if (!g_perf_vm_io[i].used) { slot = i; break; }
+                    if (g_perf_vm_io[i].port == port && g_perf_vm_io[i].is_in == dir) { slot = i; break; }
+                }
+                if (slot < kPerfVmIoSlots) {
+                    if (!g_perf_vm_io[slot].used) {
+                        g_perf_vm_io[slot] = PerfVmIoSlot{port, dir, 1u, 1u};
+                    } else {
+                        ++g_perf_vm_io[slot].count;
+                    }
+                } else {
+                    ++g_perf_vm_io_overflow;
+                }
+            } else
+#endif
+            if (reason == abi::kVmExitMmio) {
+                const uint64_t page = run.exit.mmio_gpa & ~0xFFFULL;
+                size_t slot = kPerfVmMmioSlots;
+                for (size_t i = 0; i < kPerfVmMmioSlots; ++i) {
+                    if (!g_perf_vm_mmio[i].used) { slot = i; break; }
+                    if (g_perf_vm_mmio[i].page == page) { slot = i; break; }
+                }
+                if (slot < kPerfVmMmioSlots) {
+                    if (!g_perf_vm_mmio[slot].used) {
+                        g_perf_vm_mmio[slot] = PerfVmMmioSlot{page, 1u, 1u};
+                    } else {
+                        ++g_perf_vm_mmio[slot].count;
+                    }
+                } else {
+                    ++g_perf_vm_mmio_overflow;
+                }
+            }
+        }
         if (ok && irqchip) {
             const uint32_t reason = run.exit.reason;
             vm_wake(vm_id);
@@ -1349,6 +1394,7 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
         }
         filled = ok && run.exit.reason == abi::kVmExitMmio ? vm_fill(g_vms[vm_id], run.exit.mmio_gpa, abi::vm_exit_writes(run.exit)) : 0;
         if (filled > 0) {
+            ++g_perf_vm_fills;
             if (run.exit.mmio_gpa == prev_gpa) break;
             prev_gpa = run.exit.mmio_gpa;
             abi::vm_run_again(run); // the vCPU has the event, also if the access interrupted its delivery
@@ -1370,6 +1416,7 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
 }
 
 int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (sqe.op_flags < kPerfVmOps) __atomic_fetch_add(&g_perf_vm_ops[sqe.op_flags], 1u, __ATOMIC_RELAXED);
     if (sqe.op_flags == abi::kVmQuery) {
         abi::VmCaps caps{};
         if (g_hal->vm_query) (void)g_hal->vm_query(&caps);

@@ -30,6 +30,40 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
     _vm.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
     _vm.put(linear(kDosData, kLists - 2u), kFirstBlock);
+    // In-guest INT 21h fast path for empty-buffer AH=0Bh and AH=06h/DL=FFh polls (0 VM exits).
+    _vm.put(linear(kDosData, kFastKeySlow), static_cast<uint8_t>(_console.is_terminal() ? 0u : 1u));
+    static constexpr uint8_t fast21[] = {
+        0x80, 0xFC, 0x0B, 0x74, 0x0D,       // cmp ah, 0x0B; je .f0b (0x12)
+        0x80, 0xFC, 0x06, 0x75, 0x05,       // cmp ah, 0x06; jne .slow (0x0F)
+        0x80, 0xFA, 0xFF, 0x74, 0x24,       // cmp dl, 0xFF; je .f06 (0x33)
+        // .slow (0x0F):
+        0xE9, 0x56, 0xF6,                   // jmp 0x0108 (0x0AB2 + 0xF656 = 0x0108)
+        // .f0b (0x12):
+        0x1E, 0x53, 0xBB, 0x40, 0x00, 0x8E, 0xDB, // push ds; push bx; mov bx, 0x0040; mov ds, bx
+        0x80, 0x3E, 0x01, 0x02, 0x00,       // cmp byte [0x0201], 0 (0060:0001 kFastKeySlow)
+        0x75, 0x0F,                         // jne .pop_slow (0x2F)
+        0x8B, 0x1E, 0x1A, 0x00,             // mov bx, [0x001A] (kHead)
+        0x3B, 0x1E, 0x1C, 0x00,             // cmp bx, [0x001C] (kTail)
+        0x75, 0x05,                         // jne .pop_slow (0x2F)
+        0x30, 0xC0, 0x5B, 0x1F, 0xCF,       // xor al, al; pop bx; pop ds; iret
+        // .pop_slow (0x2F):
+        0x5B, 0x1F, 0xEB, 0xDC,             // pop bx; pop ds; jmp short .slow (0x0F)
+        // .f06 (0x33):
+        0x55, 0x89, 0xE5, 0x1E, 0x53,       // push bp; mov bp, sp; push ds; push bx
+        0xBB, 0x40, 0x00, 0x8E, 0xDB,       // mov bx, 0x0040; mov ds, bx
+        0x80, 0x3E, 0x01, 0x02, 0x00,       // cmp byte [0x0201], 0
+        0x75, 0x14,                         // jne .pop3_slow (0x58)
+        0x8B, 0x1E, 0x1A, 0x00,             // mov bx, [0x001A]
+        0x3B, 0x1E, 0x1C, 0x00,             // cmp bx, [0x001C]
+        0x75, 0x0A,                         // jne .pop3_slow (0x58)
+        0x30, 0xC0, 0x83, 0x4E, 0x06, 0x40, // xor al, al; or word [bp+6], 0x40 (set ZF)
+        0x5B, 0x1F, 0x5D, 0xCF,             // pop bx; pop ds; pop bp; iret
+        // .pop3_slow (0x58):
+        0x5B, 0x1F, 0x5D, 0xEB, 0xB2,       // pop bx; pop ds; pop bp; jmp short .slow (0x0F)
+    };
+    _vm.put(linear(kRom, kFastInt21), fast21);
+    const uint16_t ivt21[2] = {kFastInt21, kRom};
+    _vm.put(0x21u * 4u, ivt21);
     install_country();
 
     _files.resize(3);
@@ -213,6 +247,7 @@ void Dos::int21() {
         uint16_t code = 0;
         while (_console.is_terminal() && key(true, code)) {}
         _input.clear(), _input_at = 0;
+        _vm.put(linear(kDosData, kFastKeySlow), static_cast<uint8_t>(_console.is_terminal() ? 0u : 1u));
         if (next != 0x01 && next != 0x06 && next != 0x07 && next != 0x08 && next != 0x0A) return;
         set_high(_g->rax, next); // waiting comes back as this function
         return int21();

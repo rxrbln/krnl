@@ -26,7 +26,18 @@ public:
     bool io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now);
     void tick(uint64_t now);
     uint64_t due() const;
-    bool active() const;
+    bool active() const { return _active; }
+    bool needs_now(uint16_t port, bool in) const {
+        if (_timer_run) return true;
+        if (in) return false;
+        if (port == kBase + 0x09u) return true;
+        return port == kBase + 0x105u && (_reg_sel == 0x46u || _reg_sel == 0x47u);
+    }
+    bool take_deadline_changed() {
+        const bool c = _deadline_changed;
+        _deadline_changed = false;
+        return c;
+    }
     bool irq() const { return (_reset & 0x04u) != 0 && _irq_status != 0; }
     uint32_t irq_line() const { return _gf1_irq; }
     void mix(int32_t* stereo_accum, size_t frames, uint32_t rate);
@@ -53,6 +64,7 @@ private:
     uint16_t read_reg(uint8_t reg);
     uint8_t read_irq_source();
     void refresh_voice_irqs();
+    void refresh_active();
     void run_dma(Dma& dma);
     int32_t sample_at(uint32_t addr, bool wide16) const;
     static int32_t vol_gain(uint16_t vol12);
@@ -83,6 +95,8 @@ private:
     uint32_t _gf1_irq = 11;
     uint32_t _midi_irq = 5;
     bool _dma_tc = false;
+    bool _active = false;
+    bool _deadline_changed = false;
     uint64_t _timer1_due = kNever, _timer2_due = kNever;
 };
 
