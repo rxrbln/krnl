@@ -417,7 +417,7 @@ struct BtService {
     }
 
     bool control(const char* raw, size_t len) {
-        if (!handle_ctl_cmd(raw, len)) return false;
+        if (!handle_ctl_cmd(raw, len, true)) return false;
         Store::Profile p = starts_with(raw, len, "hid ") ? Store::Hid :
                            starts_with(raw, len, "xbox ") ? Store::Xbox :
                            starts_with(raw, len, "a2dp ") ? Store::Audio : Store::None;
@@ -545,6 +545,32 @@ struct BtService {
 
     // --- HID Profile Attachment (Classic L2CAP & BLE HOGP) ---
 
+    bt::L2capCallbacks hid_interrupt_callbacks() {
+        bt::L2capCallbacks cb{};
+        cb.ctx = this;
+        cb.on_open = [](void* ctx, uint16_t cid, uint16_t, uint16_t, uint16_t) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hid_intr_cid = cid;
+            const auto* ctrl = s->l2cap.find_channel(s->hid_ctrl_cid);
+            s->hid_active = ctrl && ctrl->state == bt::L2cap::ChannelState::kOpen;
+        };
+        cb.on_data = [](void* ctx, uint16_t cid, const uint8_t* data, size_t len) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (cid != s->hid_intr_cid || !s->hid_active) return;
+            if (s->xbox) {
+                if (s->pad.receive(data, len)) ++s->hid_events;
+                return;
+            }
+            s->hid.on_l2cap_intr(data, len);
+        };
+        cb.on_close = [](void* ctx, uint16_t) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hid_intr_cid = 0;
+            s->hid_active = false;
+        };
+        return cb;
+    }
+
     bool start_hid_on_conn(const bt::Hci::Connection& conn, bool as_xbox = false) {
         if (as_xbox && conn.link_type != bt::LinkType::kBrEdr) return false;
         // The service owns a single HID profile. Do not redirect live channels
@@ -562,11 +588,19 @@ struct BtService {
         if (!hid_is_le) {
             bt::L2capCallbacks ctrl_cb{};
             ctrl_cb.ctx = this;
-            ctrl_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
+            ctrl_cb.on_open = [](void* ctx, uint16_t cid, uint16_t handle, uint16_t, uint16_t) {
                 auto* s = static_cast<BtService*>(ctx);
                 s->hid_ctrl_cid = cid;
                 if (!s->xbox) s->hid.set_protocol(bt::HidProtocol::kBoot);
-                if (s->hid_intr_cid != 0) s->hid_active = true;
+                if (!s->accept_hid) {
+                    // Finish configuring control before opening interrupt (HID 1.1.2 §5.2.2).
+                    s->hid_intr_cid = s->l2cap.connect(handle, bt::kPsmHidIntr, bt::L2cap::kDefaultMtu,
+                                                       s->hid_interrupt_callbacks());
+                    if (!s->hid_intr_cid) s->l2cap.disconnect(cid);
+                } else {
+                    const auto* intr = s->l2cap.find_channel(s->hid_intr_cid);
+                    s->hid_active = intr && intr->state == bt::L2cap::ChannelState::kOpen;
+                }
             };
             ctrl_cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
                 auto* s = static_cast<BtService*>(ctx);
@@ -578,31 +612,10 @@ struct BtService {
                 s->hid_active = false;
             };
 
-            bt::L2capCallbacks intr_cb{};
-            intr_cb.ctx = this;
-            intr_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
-                auto* s = static_cast<BtService*>(ctx);
-                s->hid_intr_cid = cid;
-                s->hid_active = true;
-            };
-            intr_cb.on_data = [](void* ctx, uint16_t cid, const uint8_t* data, size_t len) {
-                auto* s = static_cast<BtService*>(ctx);
-                if (cid != s->hid_intr_cid) return;
-                if (s->xbox) {
-                    if (s->pad.receive(data, len)) ++s->hid_events;
-                    return;
-                }
-                s->hid.on_l2cap_intr(data, len);
-            };
-            intr_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
-                auto* s = static_cast<BtService*>(ctx);
-                s->hid_intr_cid = 0;
-                s->hid_active = false;
-            };
-
             if (accept_hid) {
                 // A reconnecting HID device opens its own control and interrupt
                 // channels. Simultaneous outgoing requests can collide with them.
+                auto intr_cb = hid_interrupt_callbacks();
                 ctrl_cb.accept = intr_cb.accept = [](void* ctx, uint16_t h, uint16_t) {
                     auto* s = static_cast<BtService*>(ctx);
                     auto* c = s->hci.find_connection(h);
@@ -613,10 +626,7 @@ struct BtService {
                        l2cap.register_psm(bt::kPsmHidIntr, intr_cb);
             }
             hid_ctrl_cid = l2cap.connect(conn.handle, bt::kPsmHidCtrl, bt::L2cap::kDefaultMtu, ctrl_cb);
-            if (!hid_ctrl_cid) return false;
-            hid_intr_cid = l2cap.connect(conn.handle, bt::kPsmHidIntr, bt::L2cap::kDefaultMtu, intr_cb);
-            if (!hid_intr_cid) l2cap.disconnect(hid_ctrl_cid);
-            return hid_intr_cid != 0;
+            return hid_ctrl_cid != 0;
         }
 
         // BLE HOGP: discover primary services -> HID Service 0x1812 -> characteristics -> CCCDs
@@ -796,7 +806,7 @@ struct BtService {
         return p;
     }
 
-    bool handle_ctl_cmd(const char* raw, size_t raw_len) {
+    bool handle_ctl_cmd(const char* raw, size_t raw_len, bool manual = false) {
         // Trim trailing whitespace/newlines
         size_t len = raw_len;
         while (len > 0 && (raw[len - 1] == '\n' || raw[len - 1] == '\r' || raw[len - 1] == ' ' || raw[len - 1] == '\t')) {
@@ -887,7 +897,12 @@ struct BtService {
             bt::BdAddr addr{};
             if (len != 22 || !bt::parse_bdaddr(s + 5, addr)) return false;
             const auto* c = hci.find_connection_by_addr(addr);
-            return c && start_hid_on_conn(*c, true);
+            if (!c || !c->encrypted) return false;
+            const bool listening = accept_hid;
+            if (manual && !hid_ctrl_cid && !hid_intr_cid) accept_hid = false;
+            if (start_hid_on_conn(*c, true)) return true;
+            accept_hid = listening;
+            return false;
         }
         if (starts_with(s, len, "hid ")) {
             bt::BdAddr addr{};
