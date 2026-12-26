@@ -12,6 +12,7 @@
 #include "abi/pci.h"
 #include "abi/platform.h"
 #include "abi/ring.h"
+#include "abi/trace.h"
 #include "abi/tty.h"
 #include "abi/utf8.h"
 #include "abi/vdso.h"
@@ -327,6 +328,7 @@ enum class FdKind : uint8_t {
     kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
     kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
     kDevRandom     = 51, // Virtual /dev/random (like /dev/urandom, but waits for a seed that cannot be guessed)
+    kProcTrace     = 52, // Frozen system event capture and control
 };
 
 struct PciDevice {
@@ -523,6 +525,7 @@ struct ServiceEndpoint {
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
     bool block;       // kServeBlock
+    abi::TraceEvent trace_device;
     uint16_t mode, uid, gid; // who may open an exact path, see kServeMode
     uint64_t since;   // when it was registered, unless that was changed: the time of its file
     char fs_type[16]; // optional registered filesystem type name (from kServe aux[0]/aux[1])
@@ -676,6 +679,8 @@ struct Task {
     uint32_t id_next; // slot + 1 of the next task in the id hash
     bool id_linked;
     uint64_t sleep_until;
+    uint64_t trace_ready_at;
+    uint32_t trace_generation;
     TimedCall sleep_call; // that set sleep_until
     bool sleep_lazy;      // sleep_until waits for a CPU that has work
     uint64_t alarm_at;
@@ -710,7 +715,7 @@ struct Task {
     bool no_swap; // its pages never go out: init, servers, kSpawnNoSwap; swapping must not wait on them
     bool is_thread;
     TaskState state;
-    void set_state(TaskState s); // the only writer of state
+    void set_state(TaskState s, uint64_t submitted = 0); // the only writer of state
     void set_nice(int8_t value);
     void set_rt_prio(uint8_t value);
     void enqueue_ready();
@@ -820,6 +825,8 @@ struct alignas(64) PerCpu {
     hal::LlcCounters llc{};
     int32_t reg_rc = 0;
     uint64_t reg_val = 0;
+    kern::Vec<abi::TraceRecord> trace_records;
+    uint64_t trace_written = 0;
 };
 
 // /proc/perf PC sampling: "on [samples]" arms it, each tick then records the interrupted task's user PC (the
@@ -962,6 +969,10 @@ extern const hal::HalOps* g_hal;
 extern const hal::BootInfo* g_boot;
 extern kern::Pmm g_pmm;
 extern kern::SpinLock g_kern_lock;
+enum class TraceMode : uint8_t { Off, Full, Ipc };
+extern TraceMode trace_mode;
+inline bool tracing() { return __builtin_expect(trace_mode != TraceMode::Off, false); }
+extern hal::CpuId g_trace_cpu; // valid while recording under g_kern_lock
 extern kern::SpinLock g_shm_lock;
 extern kern::SpinLock g_klog_lock;
 extern uintptr_t g_kern_lock_spins;
@@ -1248,7 +1259,7 @@ void await_reply(Task& t, bool limited = true);
 bool waits_for_cpu(const Task& t);
 bool idle_cpu_has_work(hal::CpuId cpu);
 bool any_pending_service_msgs();
-void wake_service_waiters(uint32_t svc_idx);
+void wake_service_waiters(uint32_t svc_idx, uint64_t submitted = 0);
 uint32_t new_req_id();
 bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap = 0, uint32_t stat_high = 0, const abi::Sqe* reply = nullptr);
 Task* waiting_client(uint32_t req_id, uint32_t owner);
@@ -1806,6 +1817,7 @@ inline void kern_lock_acquire() {
         service_cpu_reg_request(cpu);
         service_mailbox(cpu);
     }, &g_kern_lock_spins);
+    if (tracing()) g_trace_cpu = cpu;
 }
 
 inline void kern_lock_release() {
@@ -1997,4 +2009,12 @@ T* boot_array(size_t n) {
     return reinterpret_cast<T*>(p);
 }
 
+using abi::TraceEvent;
+TraceEvent trace_device(const ServiceEndpoint& svc);
+uint64_t record_trace(TraceEvent, uint32_t, uint32_t, uint32_t, uint8_t);
+inline uint64_t trace(TraceEvent event, uint32_t tid, uint32_t request = 0, uint32_t value = 0, uint8_t detail = 0) {
+    return tracing() ? record_trace(event, tid, request, value, detail) : 0;
+}
+int32_t trace_control(Task* t, const abi::Sqe& sqe);
+int32_t trace_read(Task* t, FdEntry& fd, const abi::Sqe& sqe);
 } // namespace kern_int

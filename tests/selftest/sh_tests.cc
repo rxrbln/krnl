@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "sh_internal.h"
+#include "abi/trace.h"
 
 namespace sh_int {
 
@@ -454,6 +455,7 @@ int32_t uid_perm_child(abi::IoRing& ring) {
     };
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 1000, 0, 0, 1000, 207)) != 0) return 1;
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, UINT32_MAX, 0, 0, 0, 208)) != (1000 << 16 | 1000)) return 2;
+    if (status("/proc/trace", abi::kOpenRead) != abi::kErrPerm || status("/proc/trace", abi::kOpenWrite) != abi::kErrPerm) return 7;
     if (status("/tmp/uid_secret", abi::kOpenRead) != abi::kErrPerm) return 3;
     if (status("/tmp/uid_public", abi::kOpenRead) != 0) return 4;
     if (status("/tmp/uid_public", abi::kOpenWrite) != abi::kErrPerm) return 5;
@@ -2032,6 +2034,74 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
     return 0;
 }
 
+// One untimed round trip. The physical rings need not be in time order.
+static bool trace_round_trip(abi::IoRing& ring, const abi::Sqe& rd, bool ipc, bool tsc = false) {
+    int fd = usr::p9_open(ring, "/proc/trace", abi::kOpenRead | abi::kOpenWrite);
+    if (fd < 0) return false;
+    auto command = [&](const char* cmd, uint32_t n) {
+        return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, fd, reinterpret_cast<uintptr_t>(cmd), n, 0, 122));
+    };
+    const int tsc_result = tsc ? command("start tsc", 9) : 0;
+    if (tsc && tsc_result == abi::kErrNotImpl) {
+        usr::close(ring, fd);
+        return true;
+    }
+    if (command("start wake 0", 12) != abi::kErrInval || command("start ipc 0", 11) != abi::kErrInval ||
+        command("start ipc 65537", 15) != abi::kErrInval ||
+        (tsc ? tsc_result != 9 : ipc ? command("start ipc 1", 11) != 11 : command("start", 5) != 5)) {
+        usr::close(ring, fd);
+        return false;
+    }
+    abi::TraceHeader h{};
+    bool ok = command("clear", 5) == abi::kErrBusy && command("start", 5) == abi::kErrBusy;
+    ok = command("mark 4294967296", 15) == abi::kErrInval && command("mark 42", 7) == 7 && ok;
+    ok = ring_call_retry(ring, rd) > 0 && ok;
+    ok = command("stop", 4) == 4 && ok && usr::p9_read(ring, fd, &h, sizeof(h)) == sizeof(h)
+         && h.magic == abi::kTraceMagic && h.state == 2 && h.hz && !h.lost;
+    abi::TraceRecord events[64];
+    size_t count = 0;
+    while (ok && count < h.total && h.total <= 64) {
+        auto sq = usr::make_sqe(abi::OpCode::kRead, fd, reinterpret_cast<uintptr_t>(events + count),
+                                sizeof(events) - count * sizeof(events[0]), 0, 123);
+        sq.aux[1] = sizeof(h) + count * sizeof(events[0]);
+        int n = usr::ring_call(ring, sq);
+        if (n <= 0 || n % sizeof(events[0])) break;
+        count += n / sizeof(events[0]);
+    }
+    ok = command("clear", 5) == 5 && ok && count == h.total;
+    usr::close(ring, fd);
+    using E = abi::TraceEvent;
+    bool marked = false, sampled = false;
+    for (size_t i = 0; i < count; ++i) {
+        // A lossless capture returns each CPU's slots together, even on SMP.
+        if (events[i].event == E::Block) {
+            if (i + 1 == count) return false;
+            const auto& sw = events[i + 1];
+            if (sw.event != E::Switch || sw.sequence != events[i].sequence + 1 || sw.cpu != events[i].cpu ||
+                sw.ticks != events[i].ticks || sw.value != events[i].tid) return false;
+        }
+        if (events[i].event == E::Marker && events[i].value == 42) marked = true;
+        if (events[i].event == E::IpcSample && events[i].value == 1) sampled = true;
+        if (ipc && (events[i].event == E::Wake || events[i].event == E::Switch || events[i].event == E::Block)) return false;
+    }
+    if (!ok || !marked || sampled != ipc) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& a = events[i];
+        if (a.event != E::Submit || a.detail != rd.opcode) continue;
+        uint64_t received = 0, replied = 0;
+        for (size_t j = 0; j < count; ++j) {
+            const auto& b = events[j];
+            if (b.request != a.request) continue;
+            if (b.event == E::Receive) received = b.sequence;
+            if (b.event == E::Reply && b.tid == a.tid) replied = b.sequence;
+        }
+        for (size_t j = 0; j < count; ++j)
+            if (a.sequence < received && received < replied && replied < events[j].sequence &&
+                events[j].event == (ipc ? E::Resume : E::Switch) && events[j].tid == a.tid) return true;
+    }
+    return false;
+}
+
 [[gnu::noinline]] void run_ipctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     constexpr uint32_t kFsIters = 500;
     constexpr uint32_t kSvcIters = 250;
@@ -2081,6 +2151,9 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
             if (r > 0) ++ok_cnt;
         }
         const uint64_t t1 = read_time_us(ring);
+        const bool trace_ok = trace_round_trip(ring, rd, false) && trace_round_trip(ring, rd, true) &&
+                              trace_round_trip(ring, rd, false, true);
+        sh_print(ring, cons_fd, shm_id, shm_buf, trace_ok ? "[sh] trace OK\n" : "[sh] trace FAIL\n");
         usr::close(ring, sfd);
         svc_us = (t1 > t0) ? (t1 - t0) : 1ULL;
         svc_ok = (ok_cnt == kSvcIters);

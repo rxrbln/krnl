@@ -541,6 +541,8 @@ struct HalOps {
     bool (*probe_exec_phys)(PhysAddr pa) = nullptr;
     uint32_t (*probe_write_image)() = nullptr;
 #endif
+    // Calibrated x86-64 TSC frequency, or zero when the clock is unsuitable.
+    uint64_t (*trace_tsc_hz)() = nullptr;
 };
 
 using abi::civil_to_unix;

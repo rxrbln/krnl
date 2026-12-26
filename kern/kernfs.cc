@@ -124,6 +124,7 @@ constexpr Fixed kProcFiles[] = {
     {"cmdline", FdKind::kProcCmdline, kReg | 0400}, // may hold passwords
     {"version", FdKind::kProcVersion, kReg | 0444},
     {"perf", FdKind::kProcPerf, kReg | 0644},
+    {"trace", FdKind::kProcTrace, kReg | 0600},
     {"loadavg", FdKind::kProcLoadAvg, kReg | 0444},
     {"limits", FdKind::kProcLimits, kReg | 0444},
     {"taskstats", FdKind::kProcTaskStats, kReg | 0444},

@@ -581,7 +581,8 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
         return abi::kErrNoMem;
     }
     ++svc.tail;
-    wake_service_waiters(svc_idx);
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, svc_idx, msg.op);
+    wake_service_waiters(svc_idx, submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
@@ -1146,7 +1147,8 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
         return abi::kErrNoMem;
     }
     ++svc.tail;
-    wake_service_waiters(svc_idx);
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, svc_idx, msg.op);
+    wake_service_waiters(svc_idx, submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
@@ -1322,7 +1324,8 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrNoMem;
     }
     ++svc.tail;
-    wake_service_waiters(static_cast<uint32_t>(best_svc));
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, static_cast<uint32_t>(best_svc), msg.op);
+    wake_service_waiters(static_cast<uint32_t>(best_svc), submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
@@ -1572,6 +1575,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         update_idle_states();
         return static_cast<int32_t>(sizeof(spec));
     }
+    if (fd.kind == FdKind::kProcTrace) return trace_control(t, sqe);
     if (fd.kind == FdKind::kProcPerf) {
         if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
         char cmd[32]{};
@@ -1872,7 +1876,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             svc.at(svc.tail) = msg;
             ++g_zero_copy_writes;
             ++svc.tail;
-            wake_service_waiters(fd.service_idx);
+            const auto submitted = trace((sqe.flags & abi::kSqeFlagWaitReply) ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
+            wake_service_waiters(fd.service_idx, submitted);
         }
         if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
             t->set_state(TaskState::kBlocked);
@@ -1900,6 +1905,12 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (len > 0 && !copy_from_user(msg.data, static_cast<hal::VirtAddr>(sqe.addr), len)) {
         return abi::kErrPerm;
     }
+    // On SMP an exiting disk program can race cons-srv on the same UART.
+    // Keep its inline write completion, but let the terminal drain before
+    // resuming the caller. Pipes and redirected output do not use this path.
+    // A resize has no payload to complete early; its status is the server's reply.
+    const bool wait_reply = resize || (sqe.flags & abi::kSqeFlagWaitReply) != 0;
+    const bool drain_console = t->reserve_stdio && svc.owner_task_idx != process_idx() && svc.terminal;
     if (svc.remote_cpu != 0) {
         if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
         g_hal->ipi_send(g_sec_cpu_id);
@@ -1910,14 +1921,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (pass_cap != 0) cap_retain(pass_cap);
         svc.at(svc.tail) = msg;
         ++svc.tail;
-        wake_service_waiters(fd.service_idx);
+        const auto submitted = trace(wait_reply || drain_console ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
+        wake_service_waiters(fd.service_idx, submitted);
     }
-    // On SMP an exiting disk program can race cons-srv on the same UART.
-    // Keep its inline write completion, but let the terminal drain before
-    // resuming the caller. Pipes and redirected output do not use this path.
-    // A resize has no payload to complete early; its status is the server's reply.
-    const bool wait_reply = resize || (sqe.flags & abi::kSqeFlagWaitReply) != 0;
-    const bool drain_console = t->reserve_stdio && svc.owner_task_idx != process_idx() && svc.terminal;
     if (wait_reply || drain_console) {
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
@@ -2075,6 +2081,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcTrace) return trace_read(t, process_of(t).fds[sqe.handle], sqe);
     if (fd.kind == FdKind::kProcPerf) {
         kern::String out;
         out.fmt("ticks=%llu sw=%u sys=%u ipc=%u zc=%u irqw=%u irqh=%u irqto=%u cow=%u dem=%u cpus=%u lspin=%llu\n",
@@ -2770,7 +2777,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             g_hal->ipi_send(g_sec_cpu_id);
         } else {
             ++svc.tail;
-            wake_service_waiters(fd.service_idx);
+            const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, fd.service_idx, msg.op);
+            wake_service_waiters(fd.service_idx, submitted);
         }
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
@@ -2869,7 +2877,8 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         shm_grant(svc.owner_task_idx, msg.shm_id);
     }
     ++svc.tail;
-    wake_service_waiters(fd.service_idx);
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, fd.service_idx, msg.op);
+    wake_service_waiters(fd.service_idx, submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;

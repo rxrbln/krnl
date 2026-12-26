@@ -685,6 +685,7 @@ bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         t->batch_req_ids[j] = rid;
         t->batch_results[j] = 0;
         ++svc.tail;
+        trace(TraceEvent::Batch, t->id, rid, svc_idxs[j], msg.op);
         if (sj.opcode == static_cast<uint8_t>(abi::OpCode::kWrite)) ++g_zero_copy_writes;
     }
 
@@ -852,6 +853,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         t->batch_results[j] = 0;
         svc.at(svc.tail) = msgs[j];
         ++svc.tail;
+        trace(TraceEvent::Batch, t->id, rid, best_svc, msgs[j].op);
     }
     wake_service_waiters(static_cast<uint32_t>(best_svc));
 
@@ -1249,6 +1251,7 @@ void expire_deadlines(bool busy) {
                 give_up_open(g_tasks[i]);
                 g_tasks[i].blocked_needs_reply = false;
                 g_tasks[i].blocked_deadline = 0;
+                if (g_tasks[i].blocked_req_id) trace(TraceEvent::Timeout, g_tasks[i].id, g_tasks[i].blocked_req_id);
                 g_tasks[i].blocked_req_id = 0;
                 g_tasks[i].blocked_req_owner = 0;
                 g_tasks[i].blocked_xcore = false;
@@ -1261,6 +1264,7 @@ void expire_deadlines(bool busy) {
                 for (uint8_t k = 0; k < g_tasks[i].batch_count; ++k) {
                     if (g_tasks[i].batch_req_ids[k] != 0) {
                         g_tasks[i].batch_results[k] = abi::kErrTimedOut;
+                        trace(TraceEvent::Timeout, g_tasks[i].id, g_tasks[i].batch_req_ids[k]);
                         g_tasks[i].batch_req_ids[k] = 0;
                     }
                 }

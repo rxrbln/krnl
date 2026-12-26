@@ -389,7 +389,8 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrNoMem;
         }
         ++svc.tail;
-        wake_service_waiters(static_cast<uint32_t>(best_svc));
+        const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, static_cast<uint32_t>(best_svc), msg.op);
+        wake_service_waiters(static_cast<uint32_t>(best_svc), submitted);
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
@@ -445,6 +446,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     const bool prev_swap_err = t->swap_wait_err, prev_nomem = t->swap_wait_nomem;
     t->swap_wait_err = t->swap_wait_nomem = false;
     PageFault res = prev_swap_err ? PageFault::kNoPage : fault_user_page(t, page_va, false);
+    trace(TraceEvent::PageFault, t->id, 0, static_cast<uint32_t>(cause), static_cast<uint8_t>(res));
     if (res == PageFault::kResolved) {
         ++process_of(t).page_changes;
         t->swap_nomem_since = 0;
@@ -478,6 +480,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         schedule_next();
         return;
     }
+    trace(TraceEvent::FatalFault, t->id, 0, static_cast<uint32_t>(cause), static_cast<uint8_t>(res));
     {
         KlogBuf log;
         log.fmt("%s%u (%s) cause=0x%llx pc=0x%llx addr=0x%llx\n",

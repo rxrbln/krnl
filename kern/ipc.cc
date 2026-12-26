@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "trace_writer.h"
 #include "ipc_stamp.h"
 
 namespace kern_int {
@@ -90,7 +91,7 @@ void wake_pollers(uint32_t& head, uint16_t events) {
     }
 }
 
-void Task::set_state(TaskState s) {
+void Task::set_state(TaskState s, uint64_t submitted) {
     if (ending && (s == TaskState::kRunnable || s == TaskState::kBlocked)) return;
     if (poll_waits != 0 && s != TaskState::kBlocked) end_poll_waits(*this);
     if (wait_kind != WaitOn::kNothing) {
@@ -101,12 +102,17 @@ void Task::set_state(TaskState s) {
     }
     if (s == state) return;
     // A wait that ended before the CPU was given up is no wakeup.
-    if (s == TaskState::kRunnable && state == TaskState::kBlocked && running_on_cpu == -1 && !stopped) g_woken.set(slot);
-    else g_woken.clear(slot);
+    if (s == TaskState::kRunnable && state == TaskState::kBlocked && running_on_cpu == -1 && !stopped) {
+        if (trace_mode == TraceMode::Full) [[unlikely]] trace_wake(*this, submitted);
+        g_woken.set(slot);
+    } else g_woken.clear(slot);
     g_in_state[static_cast<size_t>(state)].clear(slot);
     __atomic_store_n(reinterpret_cast<uint8_t*>(&state), static_cast<uint8_t>(s), __ATOMIC_RELEASE);
     g_in_state[static_cast<size_t>(s)].set(slot);
-    if (s == TaskState::kExited) g_unreclaimed.set(slot);
+    if (s == TaskState::kExited) {
+        trace(TraceEvent::Exit, id);
+        g_unreclaimed.set(slot);
+    }
     if (ready_level != 0) g_ready[ready_level - 1u].clear(slot);
     ready_level = 0;
     if (s == TaskState::kRunnable) enqueue_ready();
@@ -196,7 +202,7 @@ bool any_pending_service_msgs() {
     return false;
 }
 
-void wake_service_waiters(uint32_t svc_idx) {
+void wake_service_waiters(uint32_t svc_idx, uint64_t submitted) {
     g_ready_services |= 1ULL << (svc_idx % 64);
     const uint32_t owner = g_services[svc_idx].owner_task_idx;
     if (owner < g_task_count) {
@@ -204,7 +210,7 @@ void wake_service_waiters(uint32_t svc_idx) {
         auto wake = [&](Task& t) {
             if (woken || t.state != TaskState::kBlocked ||
                 (t.blocked_svc_idx != static_cast<int32_t>(svc_idx) && t.blocked_svc_idx != -2)) return;
-            t.set_state(TaskState::kRunnable);
+            t.set_state(TaskState::kRunnable, submitted);
             t.blocked_svc_idx = -1;
             t.blocked_irq = -1;
             t.sleep_until = 0;
@@ -217,7 +223,7 @@ void wake_service_waiters(uint32_t svc_idx) {
         if (woken) return;
     }
     for_waiters(WaitOn::kService, svc_idx, [&](Task& t) {
-        t.set_state(TaskState::kRunnable);
+        t.set_state(TaskState::kRunnable, submitted);
         t.blocked_svc_idx = -1;
         t.blocked_irq = -1;
         t.sleep_until = 0;
@@ -242,6 +248,7 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         if (t.batch_req_ids[k] != req_id) continue;
         t.batch_results[k] = reply_status != abi::kErrLink || (k == 0 && take_link(t, static_cast<uint8_t>(abi::OpCode::kOpen), reply))
             ? reply_status : static_cast<int32_t>(abi::kErrIo);
+        if (tracing()) trace_reply(t, req_id, t.batch_results[k]);
         t.batch_req_ids[k] = 0;
         if (++t.batch_done != t.batch_count) return true;
         t.set_state(TaskState::kRunnable);
@@ -255,6 +262,7 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     if (t.blocked_req_id != req_id) return false;
     if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kMap) && reply_status >= 0)
         reply_status = reply ? install_file_pages(t, *reply) : abi::kErrIo;
+    if (tracing()) trace_reply(t, req_id, reply_status);
     t.set_state(TaskState::kRunnable);
     t.blocked_req_id = 0;
     t.blocked_req_owner = 0;
@@ -598,6 +606,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     const bool notify = !prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
     if (!same || prefix || notify || svc.open_notify) svc.epoch = ++g_service_epoch;
     if (!same && !svc.path.assign(path)) return abi::kErrNoMem;
+    svc.trace_device = trace_device(svc);
     svc.owner_task_idx = static_cast<uint32_t>(process_idx());
     svc.last_client_slot = kNoTask;
     svc.head = 0;
@@ -645,7 +654,7 @@ int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
 
 void stamp_client(abi::IpcMsg& msg, const Task* t) { stamp_sender(msg, *t); }
 
-void queue_note(ServiceEndpoint& svc, const ServiceNote& n) {
+void queue_note(uint32_t endpoint, ServiceEndpoint& svc, const ServiceNote& n) {
     abi::IpcMsg& msg = svc.at(svc.tail); // stamped: the credentials of the note
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
@@ -657,12 +666,13 @@ void queue_note(ServiceEndpoint& svc, const ServiceNote& n) {
     msg.fid = n.fid;
     msg.file_offset = n.token;
     ++svc.tail;
+    trace(TraceEvent::Async, n.client_id, msg.req_id, endpoint, msg.op);
 }
 
 bool send_note(uint32_t svc_idx, const ServiceNote& n) {
     ServiceEndpoint& svc = g_services[svc_idx];
     if (!svc.late_notes.empty() || !svc.room()) return svc.late_notes.push_back(n) != nullptr;
-    queue_note(svc, n);
+    queue_note(svc_idx, svc, n);
     wake_service_waiters(svc_idx);
     return true;
 }
@@ -897,9 +907,10 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     if ((msg.reserved & abi::kIpcFlagPassFd) != 0 && installed_fd < 0) {
         cap_release(passed_cap);
     }
+    if (tracing()) trace_service(svc, msg, endpoint);
     ++svc.head;
     if (!svc.late_notes.empty()) {
-        queue_note(svc, svc.late_notes[0]);
+        queue_note(endpoint, svc, svc.late_notes[0]);
         svc.late_notes.erase(0);
     }
     if (svc.head == svc.tail) service_drained(endpoint);
@@ -1538,6 +1549,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             for (uint8_t k = 0; k < ct.batch_count; ++k) {
                 if (ct.batch_req_ids[k] != 0) {
                     ct.batch_results[k] = abi::kErrReset;
+                    trace(TraceEvent::Cancel, ct.id, ct.batch_req_ids[k]);
                     ct.batch_req_ids[k] = 0;
                 }
             }
@@ -1548,6 +1560,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             ct.set_state(TaskState::kRunnable);
             kick_idle_cpu_for(ti);
         } else if (ct.blocked_req_id != 0) {
+            trace(TraceEvent::Cancel, ct.id, ct.blocked_req_id);
             ct.set_state(TaskState::kRunnable);
             ct.blocked_req_id = 0;
             ct.blocked_req_owner = 0;
