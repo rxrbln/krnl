@@ -1,9 +1,9 @@
-// Unified Intel Wi-Fi shared core: PCI chip descriptors, CSR/PRPH/FH/Gen2+ registers,
-// Linux firmware loader/parser, PCIe transport, and WifiRadio bridge.
-// Supports all 5 Intel Wi-Fi families: ipw2100/2200, iwlegacy (3945/4965),
-// iwlwifi DVM (1000-6000), iwlwifi MVM (7000-9000 & AX200/AX210), and iwlwifi MLD (BE200).
+// Shared Intel Wi-Fi device, firmware and PCIe transport definitions
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+
+// Supports all 5 Intel Wi-Fi families: ipw2100/2200, iwlegacy (3945/4965),
+// iwlwifi DVM (1000-6000), iwlwifi MVM (7000-9000 & AX200/AX210), and iwlwifi MLD (BE200).
 
 #pragma once
 
@@ -61,6 +61,7 @@ struct ChipInfo {
 
     bool uses_split_init() const { return is_8265() || (is_7260() && mvm_aggregation); }
     bool is_8265() const { return device_id == 0x24FDu; }
+    bool is_6300() const { return device_id == 0x4238u || device_id == 0x422Bu; }
     bool is_7260() const { return device_id == 0x08B1u || device_id == 0x08B2u; }
     bool is_ax200() const { return device_id == 0x2723u; }
 };
@@ -390,6 +391,9 @@ struct IwlTrans {
     uint32_t        hw_rev = 0;
     uint32_t        hw_rf_id = 0;
     uint8_t         mac[6]{};
+    uint8_t         crystal_caps[2]{};
+    bool            crystal_valid = false;
+    uint32_t        ht40_pairs = 0; // EEPROM bands 6 and 7, in lower-channel order
     bool            rf_killed = false;
     bool            fw_alive = false;
     bool            watch_fw = false; // Stop queue submissions after a fatal firmware interrupt.
@@ -477,6 +481,7 @@ struct IwlTrans {
     bool     send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
                            const uint8_t* frame80211, uint32_t frame_len,
                            uint32_t txq_idx = 1u);
+    bool     configure_dvm_txq(uint16_t ssn, unsigned window);
     void     reclaim_tx(uint32_t txq_idx, uint16_t seq_or_idx);
     bool     rx_has_pending();
     bool     pop_rx(RxPacket& out);

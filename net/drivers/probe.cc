@@ -275,7 +275,7 @@ struct Scan {
         for (const auto& e : kPciNicDrivers) if (e.vendor == row.vendor && e.device == row.device) probe_fn = e.probe;
         bool can_adopt = probe_fn == probe_bnx2_pci;
         if (!probe_fn && intel_wifi_claims(row.vendor, row.device)) probe_fn = probe_intel_wifi_pci;
-        if (probe_fn == probe_intel_wifi_pci && (row.device == 0x08B1u || row.device == 0x08B2u)) can_adopt = true;
+        if (probe_fn == probe_intel_wifi_pci && (row.device == 0x08B1u || row.device == 0x08B2u || row.device == 0x4238u || row.device == 0x422Bu)) can_adopt = true;
         if (!probe_fn && brcmfmac_pci_claims(row.vendor, row.device)) probe_fn = probe_brcmfmac_pci;
         if (!probe_fn) {
             // Check for generic Yenta PCI-to-CardBus bridge (cls=06:07) hosting a 16-bit PCMCIA Orinoco/Prism2 card.

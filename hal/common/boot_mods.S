@@ -31,6 +31,13 @@ g_mod_net_srv_end:
 
 #if defined(__x86_64__)
 .balign 16
+.global g_mod_iwlwifi_6000_start
+.global g_mod_iwlwifi_6000_end
+g_mod_iwlwifi_6000_start:
+    .incbin "lib/firmware/iwlwifi-6000-4.ucode"
+g_mod_iwlwifi_6000_end:
+
+.balign 16
 .global g_mod_iwlwifi_7260_start
 .global g_mod_iwlwifi_7260_end
 g_mod_iwlwifi_7260_start:

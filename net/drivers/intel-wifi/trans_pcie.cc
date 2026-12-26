@@ -1,7 +1,8 @@
-// Unified Intel Wi-Fi PCIe transport layer (Gen 1 FH + Gen 2/3/4 Context-Info/TFH)
-// Supports 3945/4965 (iwlegacy), 1000-6000 (DVM), 7000-9000 & AX200/AX210 (MVM), and BE200 (MLD).
+// Intel Wi-Fi PCIe transport for Gen 1 FH and Gen 2–4 TFH devices
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+
+// Supports 3945/4965 (iwlegacy), 1000-6000 (DVM), 7000-9000 & AX200/AX210 (MVM), and BE200 (MLD).
 
 #include "drivers/intel-wifi/common.h"
 
@@ -474,7 +475,7 @@ bool upload_gen1_section(IwlTrans& tr, const FwSection& sec) {
     if (sec.len - 1u > 0xFFFFFFFFu - sec.offset) return false;
 
     const bool ac8265 = tr.chip->is_8265();
-    const uint32_t limit = ac8265 ? k8265Chunk : kFhTbMaxLen;
+    const uint32_t limit = (ac8265 || tr.chip->is_6300()) ? k8265Chunk : kFhTbMaxLen;
     for (uint32_t off = 0u; off < sec.len;) {
         const uint32_t remain = sec.len - off;
         const uint32_t chunk = (remain > limit) ? limit : remain;
@@ -627,9 +628,9 @@ bool IwlTrans::grab_nic_access() {
 }
 
 void IwlTrans::release_nic_access() {
-    // The 8265 needs MAC access held across service-channel DMA and command polling.
+    // The 6300 and 8265 need MAC access held across service-channel DMA and command polling.
     // apm_stop() drops the request after stopping the bus master.
-    if (!mmio || (chip && chip->is_8265())) return;
+    if (!mmio || (chip && (chip->is_8265() || chip->is_6300()))) return;
     if (is_gen4(chip)) {
         clear_bits(mmio, kCsrGpCntrl, kCsrGpBzMacAccessReq);
     } else {
@@ -741,6 +742,30 @@ bool IwlTrans::read_eeprom_mac(uint8_t out_mac[6]) {
         }
     }
 
+    if (chip->is_6300() && sem_acquired) {
+        // The calibration link and crystal offsets are in EEPROM words.
+        // Fail closed to 20 MHz when the regulatory table is absent or unreadable.
+        uint16_t reg = 0;
+        ht40_pairs = 0;
+        if (read_eeprom_word(mmio, 0x66u, reg) && reg && reg <= (kCsrEepromAddrMask >> 2) - 0x53u) {
+            for (unsigned i = 0; i < 18; ++i) {
+                const unsigned offset = i < 7 ? 0x40u + i : 0x49u + i - 7;
+                uint16_t channel = 0;
+                if (read_eeprom_word(mmio, reg + offset, channel) && channel != 0xffffu && (channel & 1u))
+                    ht40_pairs |= 1u << i;
+            }
+        }
+        uint16_t base = 0, pin0 = 0, pin1 = 0;
+        crystal_valid = read_eeprom_word(mmio, 0x67u, base) &&
+                        base <= (kCsrEepromAddrMask >> 2) - 0x129u &&
+                        read_eeprom_word(mmio, base + 0x128u, pin0) &&
+                        read_eeprom_word(mmio, base + 0x129u, pin1);
+        if (crystal_valid) {
+            crystal_caps[0] = static_cast<uint8_t>(pin0);
+            crystal_caps[1] = static_cast<uint8_t>(pin1);
+        }
+    }
+
     if (sem_acquired) {
         clear_bits(mmio, kCsrHwIfConfig, kCsrHwIfEepromOwnSem);
     }
@@ -795,13 +820,24 @@ bool IwlTrans::apm_init() {
         set_bits(mmio, kCsrMboxSetReg, kCsrMboxOsAlive);
     }
 
+    // Start the 6300 from reset before enabling its DMA clock, including on a warm probe.
+    if (chip->is_6300()) {
+        w32(mmio, kCsrReset, kCsrResetSwReset);
+        usr::sleep_ms(*ring, 5);
+    }
+
     // Disable L0s exit timer (pre-8000 W/A) and L0s without affecting L1
     if (!is_gen2_plus(chip)) {
         set_bits(mmio, kCsrGioChickenBits, kCsrGioChickenDisL0sTimer);
     }
     set_bits(mmio, kCsrGioChickenBits, kCsrGioChickenL1aNoL0sRx);
     set_bits(mmio, kCsrDbgHpetMemReg, kCsrDbgHpetMemVal);
-    set_bits(mmio, kCsrHwIfConfig, kCsrHwIfHapWake);
+    if (chip->is_6300()) {
+        // HAP wake on L1A, MAC and radio serial interfaces.
+        set_bits(mmio, kCsrHwIfConfig, (1u << 23) | (1u << 9) | (1u << 8));
+    } else {
+        set_bits(mmio, kCsrHwIfConfig, kCsrHwIfHapWake);
+    }
 
     // Disable PCIe L0s
     set_bits(mmio, kCsrGioReg, kCsrGioL0sDisabled);
@@ -828,7 +864,7 @@ bool IwlTrans::apm_init() {
 
     // Configure APMG clocks and power state on Gen 1 hardware
     if (!is_gen2_plus(chip)) {
-        write_prph(kPrphApmgClkEn, kPrphApmgClkValDma | kPrphApmgClkValMrbFunc);
+        write_prph(kPrphApmgClkEn, kPrphApmgClkValDma | (chip->is_6300() ? 0u : kPrphApmgClkValMrbFunc));
         delay_us(20u);
 
         const uint32_t ps = read_prph(kPrphApmgPsCtrl);
@@ -910,7 +946,11 @@ bool IwlTrans::alloc_rings() {
         txq[1].hw_qid = 5;
         if (!alloc_or_zero_dma(nic, *ring, keep_warm_va, keep_warm_pa, 4096u)) return false;
     }
-    rx_count = chip->is_ax200() ? 256u : kRxRingCount;
+    if (chip->is_6300()) {
+        txq[2].hw_qid = 10; // TID 0 aggregate queue, separate from non-BA traffic
+        txq[1].stride = txq[2].stride = 4096u; // 3839-byte A-MSDU plus headers
+    }
+    rx_count = (chip->is_ax200() || chip->is_6300()) ? 256u : kRxRingCount;
     rx_offset = 0;
     rx_packed_slot = 0xFFFFFFFFu;
     __builtin_memset(rx_in_use, 0, sizeof(rx_in_use));
@@ -937,7 +977,7 @@ bool IwlTrans::alloc_rings() {
     // Gen 1 HW expects 256 * 128B = 32 KiB TFD ring; Gen 2+ TFH uses kTxRingCount * 256B = 16 KiB
     const uint32_t tfd_ring_bytes = tfh ? (kTxRingCount * static_cast<uint32_t>(sizeof(TfhTfd)))
                                         : (kGen1HwTfdCount * static_cast<uint32_t>(sizeof(Gen1Tfd)));
-    const uint32_t num_txq = (gen2 || chip->uses_split_init()) ? 3u : 2u;
+    const uint32_t num_txq = (gen2 || chip->uses_split_init() || chip->is_6300()) ? 3u : 2u;
     for (uint32_t q = 0u; q < num_txq; ++q) {
         const auto bytes = chip->is_ax200() && q == 2 ? 256u * sizeof(TfhTfd) : tfd_ring_bytes;
         if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, bytes)) {
@@ -1012,6 +1052,10 @@ bool IwlTrans::alloc_rings() {
             write_prph(kPrphScdGpCtrl, read_prph(kPrphScdGpCtrl) | kPrphScdGpCtrlAutoActive | 1u);
             set_bits(mmio, kCsrMacShadowRegCtrl, 0x800FFFFFu);
         }
+        if (chip->is_6300()) {
+            if (!alloc_or_zero_dma(nic, *ring, keep_warm_va, keep_warm_pa, 4096u)) return false;
+            w32(mmio, kFhKeepWarm, static_cast<uint32_t>(keep_warm_pa >> 4));
+        }
         // Program Gen 1 FH RX & TX ring base pointers
         if (grab_nic_access()) {
             w32(mmio, kFhMemRcsrChnl0Cfg, 0u);
@@ -1029,6 +1073,7 @@ bool IwlTrans::alloc_rings() {
                 0x00000004u | // FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY
                 0x00001000u | // FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL
                 0x00000000u | // FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K
+                (chip->is_6300() ? (1u << 15) : 0u) | // One notification per buffer, including separate PHY and MPDU
                 (0x11u << 4) |
                 (rfdnlog << 20);
             w32(mmio, kFhMemRcsrChnl0Cfg, rx_cfg);
@@ -1172,8 +1217,8 @@ bool IwlTrans::start_fw(const FwImage& fw, FwImgKind kind) {
                 if (!upload_gen1_section(*this, secs[i])) return false;
             }
 
-            // Poll the 7260 until wifi_create_nic claims its interrupt.
-            if (!chip->is_7260()) w32(mmio, kCsrIntMask, kCsrIntIniMask);
+            // Poll the 6300 and 7260 during startup.
+            if (!chip->is_7260() && !chip->is_6300()) w32(mmio, kCsrIntMask, kCsrIntIniMask);
             w32(mmio, kCsrReset, 0u);
         }
     } else if (chip->trans == TransGen::kGen2) {
@@ -1551,7 +1596,11 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
     }
 
     waiting_cmd = false;
-    if (cmd_id == kCmdAddStaKey) __builtin_memset(buf + hdr_size, 0, len);
+    // DVM embeds the pairwise key in ADD_STA. A timeout leaves DMA ownership
+    // with firmware until stop, so clear that slot during teardown instead.
+    constexpr uint8_t kDvmAddSta = 0x18;
+    if (cmd_id == kCmdAddStaKey || (chip->is_6300() && cmd_id == kDvmAddSta && cmd_replied))
+        __builtin_memset(buf + hdr_size, 0, len);
 
     if (cmd_replied) {
         ++cmd_ok;
@@ -1580,6 +1629,47 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
 // Data / Management TX Frame Submission & Reclaim
 // =========================================================================
 
+// Unlike MVM, DVM expects the host to configure the scheduler directly.
+// Queue 10 is dedicated to station 0, TID 0, best-effort FIFO 1.
+bool IwlTrans::configure_dvm_txq(uint16_t ssn, unsigned window) {
+    auto& q = txq[2];
+    if (!chip->is_6300() || !fw_alive || q.hw_qid != 10 || !q.tfd_va ||
+        window > kTxRingCount - 4 || q.read_ptr != q.write_ptr || !grab_nic_access()) return false;
+    constexpr uint32_t kScdBase = 0xA02C00u;
+    constexpr uint32_t kChain = kScdBase + 0xe8, kInterrupt = kScdBase + 0x108, kAggregate = kScdBase + 0x248;
+    const uint32_t id = q.hw_qid, mask = 1u << id;
+    const uint32_t base = read_prph(kScdBase);
+    if (is_hw_error_val(base) || !base) return false;
+    const uint32_t status = kPrphScdQueueStatusBase + 4u * id;
+    write_prph(status, 1u << 19); // Stop scheduling before changing the mapping.
+    if (window) {
+        // Two packed RA/TID entries per word. Preserve the neighbouring queue.
+        const uint32_t entry = base + 0x7e0u + 2u * id;
+        w32(mmio, kHbusTargMemRaddr, entry);
+        const uint32_t pair = r32(mmio, kHbusTargMemRdat);
+        w32(mmio, kHbusTargMemWaddr, entry);
+        w32(mmio, kHbusTargMemWdat, pair & 0xffff0000u);
+        write_prph(kChain, read_prph(kChain) | mask);
+        write_prph(kAggregate, read_prph(kAggregate) | mask);
+        w32(mmio, kHbusTargMemWaddr, base + 0x600u + id * 8u);
+        w32(mmio, kHbusTargMemWdat, 0);
+        w32(mmio, kHbusTargMemWdat, (window << 16) | window);
+    } else {
+        write_prph(kAggregate, read_prph(kAggregate) & ~mask);
+        write_prph(kChain, read_prph(kChain) & ~mask);
+    }
+    q.write_ptr = q.read_ptr = ssn & 255u;
+    write_tx_wptr_hw(mmio, chip, id, q.write_ptr);
+    write_prph(kPrphScdQueueRdptrBase + 4u * id, ssn & 4095u);
+    set_bits(mmio, 0x1e98u, 2u); // FH scheduler retry
+    const uint32_t enabled = read_prph(kPrphScdEnCtrl);
+    write_prph(kPrphScdEnCtrl, window ? enabled | mask : enabled & ~mask);
+    const uint32_t interrupts = read_prph(kInterrupt);
+    write_prph(kInterrupt, window ? interrupts | mask : interrupts & ~mask);
+    write_prph(status, window ? 0x00ff0019u : 0x00ff0011u);
+    return true;
+}
+
 void IwlTrans::reclaim_tx(uint32_t txq_idx, uint16_t seq_or_idx) {
     if (txq_idx == 0xFFFFFFFFu) {
         const uint32_t qid = (static_cast<uint32_t>(seq_or_idx) >> 8) & 0x1Fu;
@@ -1604,7 +1694,7 @@ void IwlTrans::reclaim_tx(uint32_t txq_idx, uint16_t seq_or_idx) {
     const uint32_t completed_idx = static_cast<uint32_t>(seq_or_idx & 0xFFu) & ring_mask;
     const uint32_t dist = (completed_idx - q.read_ptr) & ring_mask;
     if (dist < pending) {
-        if (chip->uses_split_init() && chip->mvm_aggregation && txq_idx == 1)
+        if ((chip->is_6300() || (chip->uses_split_init() && chip->mvm_aggregation)) && txq_idx == 1)
             for (unsigned i = 0; i <= dist; ++i) q.clear_tx_key(q.read_ptr + i);
         q.read_ptr = (completed_idx + 1u) & ring_mask;
     }
@@ -1637,6 +1727,9 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
         return ((q.write_ptr - q.read_ptr) & ring_mask) >= kMaxInFlight;
     };
 
+    // DVM RX carries both data and completions. Never drain it from a nested
+    // transmit call, where there is no consumer for received data frames.
+    if (chip->is_6300() && ring_full()) return false;
     if (ring_full()) {
         // Sync Gen 1 HW read_ptr and drain pending RX notifications (TX_CMD completions)
         // for up to 2ms before dropping cleanly instead of overwriting an in-flight TFD.
@@ -1797,8 +1890,10 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
             abi::wr_le16(bc_va + desc_idx * 2u, dwords);
         } else {
             const uint32_t q_base = q.hw_qid * kGen1BcEntriesPerQueue;
-            uint32_t gen1_bc = frame_len + 8u; // 4B FCS + 4B delimiter
-            if (chip->uses_split_init() && chip->mvm_aggregation && hdr_len == 56u && buf[4 + 17] == kTxSecCcmp)
+            // DVM supplies the unpadded on-air length in its TX command.
+            uint32_t gen1_bc = (chip->is_6300() ? abi::rd_le16(buf + 4) : frame_len) + 8u; // 4B FCS + 4B delimiter
+            if ((chip->is_6300() || (chip->uses_split_init() && chip->mvm_aggregation && hdr_len == 56u)) &&
+                buf[4 + 17] == kTxSecCcmp)
                 gen1_bc += 8u; // Firmware appends the MIC.
             if (chip && chip->family == Family::kMvm) {
                 gen1_bc = (gen1_bc + 3u) >> 2; // 7000/8000/9000 use dwords
@@ -1820,7 +1915,7 @@ bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
     q.write_ptr = (hw_idx + 1u) & ring_mask;
     q.seq = seq;
     // Publish a batch of aggregate descriptors together at net-srv's TX kick.
-    if (!(chip->uses_split_init() && txq_idx == 2u)) write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
+    if (!((chip->uses_split_init() || chip->is_6300()) && txq_idx == 2u)) write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
     ++tx_pkts;
     return true;
 }
@@ -1951,7 +2046,7 @@ void IwlTrans::ack_irq() {
 void IwlTrans::tx_poll() {
     if (!mmio || !fw_alive) return;
 
-    if (!is_gen2_plus(chip) && !chip->uses_split_init() && txq[1].read_ptr != txq[1].write_ptr) {
+    if (!is_gen2_plus(chip) && !chip->uses_split_init() && !chip->is_6300() && txq[1].read_ptr != txq[1].write_ptr) {
         const uint32_t rd = read_prph(kPrphScdQueueRdptrBase + 4u * txq[1].hw_qid);
         if (!is_hw_error_val(rd)) {
             txq[1].read_ptr = rd & (kGen1HwTfdCount - 1u);
@@ -2001,6 +2096,10 @@ bool IwlTrans::stop() {
         stopped = apm_stop();
     }
 
+    if (stopped && chip && chip->is_6300()) {
+        for (auto& q : txq)
+            if (q.bufs_va) __builtin_memset(q.bufs_va, 0, kTxRingCount * q.stride);
+    }
     free_rings();
     waiting_cmd = false;
     cmd_replied = false;
