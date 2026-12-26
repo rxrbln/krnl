@@ -1783,6 +1783,7 @@ struct Vm86Vm : hal::Vm, hal::Vcpu { // with one CPU
     uint32_t* pd = nullptr;
     bool      vif = false;
     uint32_t  kept = 0;               // IOPL and NT, which real mode can set without an effect: programs detect a 386 by them
+    uint32_t  cr0 = hw::kCr0Et;       // real-mode shadow CR0 (PE=0)
     bool      protected_mode = false; // in ring 3, with addresses as paged below kVmLdt
     uint32_t  descriptors = 0;        // room in the LDT
     Vm86EntryRegs regs{};
@@ -2130,6 +2131,77 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
     return 2u;
 }
 
+// Emulates privileged 0F-prefixed system instructions that trap with #GP in real-mode VM86 (e.g. MOV r32, CR0 in CPU detection, INVD/WBINVD, RDMSR/WRMSR).
+// Returns: 0 = not handled, 1 = handled in-kernel (continue running), 2 = filled out with exit (return to caller).
+uint32_t vm86_emulate_rm_system(Vm86Vm& vm, abi::VmExit* out) {
+    const Vm86Memory memory{vm};
+    const uint32_t start = vm.regs.eip & 0xFFFFu;
+    uint32_t len = 0;
+    bool wide = false;
+    auto fetch = [&](uint8_t& b) -> bool {
+        if (!memory.read(((vm.regs.cs & 0xFFFFu) << 4) + ((start + len) & 0xFFFFu), b)) return false;
+        ++len;
+        return true;
+    };
+    uint8_t op = 0;
+    while (len < 15u) {
+        if (!fetch(op)) return 0u;
+        if (op == 0x66u) wide = true;
+        else if (op == 0x67u || (op & 0xE7u) == 0x26u || op == 0x64u || op == 0x65u || op == 0xF0u || op == 0xF2u || op == 0xF3u) continue;
+        else break;
+    }
+    if (op != 0x0Fu || !fetch(op)) return 0u;
+    uint32_t* const gprs[8] = {&vm.regs.eax, &vm.regs.ecx, &vm.regs.edx, &vm.regs.ebx, &vm.regs.esp, &vm.regs.ebp, &vm.regs.esi, &vm.regs.edi};
+    auto finish = [&]() -> uint32_t {
+        vm.regs.eip = (start + len) & 0xFFFFu;
+        *out = abi::VmExit{};
+        if ((vm.regs.eflags & hw::kEflagsTf) && !vm86_reflect(vm, hw::kVecDb, out)) return 2u;
+        return 1u;
+    };
+    if (op == 0x06u || op == 0x08u || op == 0x09u) { // CLTS / INVD / WBINVD
+        if (op == 0x06u) vm.cr0 &= ~hw::kCr0Ts;
+        return finish();
+    }
+    if (op == 0x30u || op == 0x32u) { // WRMSR / RDMSR
+        vm.regs.eip = (start + len) & 0xFFFFu;
+        *out = abi::VmExit{};
+        out->reason = abi::kVmExitMsr;
+        out->io_is_in = (op == 0x32u) ? 1u : 0u;
+        out->mmio_gpa = vm.regs.ecx;
+        out->insn_len = static_cast<uint8_t>(len);
+        return 2u;
+    }
+    uint8_t modrm = 0;
+    if (!fetch(modrm)) return 0u;
+    const uint32_t mod = modrm >> 6, field = (modrm >> 3) & 7u, rm = modrm & 7u;
+    if (op == 0x20u || op == 0x22u) { // MOV r32, CRn / MOV CRn, r32
+        if (field != 0u && field != 2u && field != 3u && field != 4u) return 0u;
+        if (op == 0x20u) {
+            *gprs[rm] = (field == 0u) ? vm.cr0 : 0u;
+            return finish();
+        }
+        if (field == 0u) {
+            if (*gprs[rm] & hw::kCr0Pe) return 0u;
+            vm.cr0 = (*gprs[rm] & ~hw::kCr0Pe) | hw::kCr0Et;
+        }
+        return finish();
+    }
+    if (op == 0x21u || op == 0x23u) { // MOV r32, DRn / MOV DRn, r32
+        if (op == 0x21u) *gprs[rm] = 0u;
+        return finish();
+    }
+    if (op == 0x01u && mod == 3u && (field == 4u || field == 6u)) { // SMSW / LMSW r16/r32
+        if (field == 4u) {
+            *gprs[rm] = wide ? (vm.cr0 & 0xFFFFu) : ((*gprs[rm] & ~0xFFFFu) | (vm.cr0 & 0xFFFFu));
+            return finish();
+        }
+        if (*gprs[rm] & hw::kCr0Pe) return 0u;
+        vm.cr0 = (vm.cr0 & ~0xFu) | (*gprs[rm] & 0xEu);
+        return finish();
+    }
+    return 0u;
+}
+
 // Runs the guest up to an exit for the caller, with interrupts of the host open.
 bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
     Cpu& me = this_cpu();
@@ -2233,7 +2305,10 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             return true;
         }
 
-        if (!vm86_monitor(vm, [out](auto& m) { return m.emulate(out); })) return true;
+        if (!vm86_monitor(vm, [out](auto& m) { return m.emulate(out); })) {
+            if (out->reason == abi::kVmExitVendor && vm86_emulate_rm_system(vm, out) == 1u) continue;
+            return true;
+        }
     }
 }
 

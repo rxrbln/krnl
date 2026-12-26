@@ -432,10 +432,41 @@ bool Interpreter::step_x87(const Insn& in) {
                 if (!_ok) return false;
                 if (reg == 3) _x87.pop();
                 break;
+            case 4: { // FBLD m80bcd
+                const uint64_t va = addr(10, false);
+                uint8_t b[10];
+                for (uint32_t i = 0; i < 10; ++i) b[i] = static_cast<uint8_t>(load(va + i, 1));
+                if (!_ok) return false;
+                double v = 0.0;
+                for (int i = 8; i >= 0; --i) v = v * 100.0 + static_cast<double>((b[i] >> 4) * 10u + (b[i] & 0xFu));
+                _x87.push((b[9] & 0x80u) ? -v : v);
+                break;
+            }
             case 5: {
                 const int64_t v = static_cast<int64_t>(load(addr(8, false), 8));
                 if (!_ok) return false;
                 _x87.push(static_cast<double>(v));
+                break;
+            }
+            case 6: { // FBSTP m80bcd
+                const uint64_t va = addr(10, true);
+                const double r = round_cw(_x87.reg(0), _x87.cw);
+                uint8_t b[10]{};
+                if (!isfinite(r) || fabs(r) >= 1e18) {
+                    _x87.raise(X87::kExcInvalid);
+                    b[7] = 0xC0u, b[8] = 0xFFu, b[9] = 0xFFu;
+                } else {
+                    uint64_t n = static_cast<uint64_t>(fabs(r));
+                    for (uint32_t i = 0; i < 9; ++i) {
+                        const uint32_t pair = static_cast<uint32_t>(n % 100u);
+                        n /= 100u;
+                        b[i] = static_cast<uint8_t>(((pair / 10u) << 4) | (pair % 10u));
+                    }
+                    if (signbit(r)) b[9] = 0x80u;
+                }
+                for (uint32_t i = 0; i < 10; ++i) store(va + i, 1, b[i]);
+                if (!_ok) return false;
+                _x87.pop();
                 break;
             }
             case 7:
