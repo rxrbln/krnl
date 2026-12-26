@@ -79,6 +79,11 @@ I8042 g_io;
 bool ps2_wait_in_clear() { return g_io.wait(kPs2StatInFull, 0); }
 bool ps2_wait_out_full() { return g_io.wait(kPs2StatOutFull, kPs2StatOutFull); }
 
+// Active multiplexing reuses the parity/timeout bits as the AUX port
+// number and bit 2 as the channel error flag. SYN3027's ports are fixed.
+constexpr uint8_t kMuxError = 0x04, kMuxPrefix = 0x90, kAuxLoopback = 0xD3;
+constexpr int kStickPort = 1, kPadPort = 2;
+
 struct Ps2Dev {
     HidDev base;
     KeyboardState keyboard;
@@ -87,7 +92,11 @@ struct Ps2Dev {
         uint8_t report[6]{};
         uint8_t fingers = 0, button = 0;
         int x = 0, y = 0, rx = 0, ry = 0;
+        uint8_t axis = 0, tap = 0, frames = 0;
+        int tap_x = 0, tap_y = 0;
     } pad;
+    // The stick and pad can interleave bytes even in relative mode.
+    uint8_t stick_pkt[3]{}, stick_idx = 0, stick_btns = 0;
     uint8_t injected_idx = 0;
     uint8_t injected_pkt[3]{};
     uint8_t mouse_pkt[3]{};
@@ -195,10 +204,10 @@ void ps2_feed_scancode(HidDev* self, uint8_t sc, const EventSink& sink) {
     d->keyboard.feed_set1(sc, sink);
 }
 
-void mouse_byte(Ps2Dev* d, uint8_t b, const EventSink& sink, bool hardware) {
+void mouse_byte(Ps2Dev* d, uint8_t b, const EventSink& sink, bool hardware, bool stick = false) {
     // A hidctl injection may arrive halfway through a hardware packet.
-    auto& idx = hardware ? d->mouse_idx : d->injected_idx;
-    auto* pkt = hardware ? d->mouse_pkt : d->injected_pkt;
+    auto& idx = stick ? d->stick_idx : hardware ? d->mouse_idx : d->injected_idx;
+    auto* pkt = stick ? d->stick_pkt : hardware ? d->mouse_pkt : d->injected_pkt;
     // Byte 0 of a standard 3-byte PS/2 mouse packet always has bit 3 set.
     if (idx == 0 && (b & 0x08u) == 0) {
         if (hardware) ++d->aux.unsynced;
@@ -208,6 +217,7 @@ void mouse_byte(Ps2Dev* d, uint8_t b, const EventSink& sink, bool hardware) {
     if (idx < 3) return;
     idx = 0;
     if (hardware) ++d->aux.packets;
+    if (stick) ++d->aux.stick;
 
     const uint8_t flags = pkt[0];
     int32_t dx = static_cast<int32_t>(pkt[1]);
@@ -228,8 +238,10 @@ void mouse_byte(Ps2Dev* d, uint8_t b, const EventSink& sink, bool hardware) {
         });
     }
     const uint8_t btns = flags & 0x07u;
-    const uint8_t changed = btns ^ d->mouse_btns;
-    d->mouse_btns = btns;
+    auto& held = stick ? d->stick_btns : d->mouse_btns;
+    const uint8_t other = stick ? (d->pad.button | d->mouse_btns) : d->stick_btns;
+    const uint8_t changed = (btns ^ held) & ~other;
+    held = btns;
     for (uint16_t bit = 0; bit < 3; ++bit) {
         if ((changed & (1u << bit)) != 0 && sink.push_mouse) {
             sink.push_mouse(sink.ctx, abi::InputEvent{
@@ -288,18 +300,47 @@ void pad_report(Ps2Dev& d, const EventSink& sink) {
         if (sink.push_mouse) sink.push_mouse(sink.ctx, abi::InputEvent{
             static_cast<uint16_t>(type), code, value, 0, 0, 0});
     };
-    // The physical switch is encoded as a mismatch of the two L bits.
-    // Latch the chosen button through drag and release.
+    // SYN3027 has separate buttons. A clickpad instead reports its switch
+    // as a mismatch of the two L bits. Keep the chosen button through a drag.
     const bool down = (b[0] ^ b[3]) & 1;
-    if (down && !pad.button) {
-        pad.button = fingers == 2 ? 2 : 1;
-        emit(abi::InputEvType::kBtn, pad.button - 1, 1);
-    } else if (!down && pad.button) {
-        emit(abi::InputEvType::kBtn, pad.button - 1, 0);
-        pad.button = 0;
+    const uint8_t buttons = d.aux.mux ? b[0] & 3 :
+                            !down ? 0 : pad.button ? pad.button : fingers == 2 ? 2 : 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned mask = 1u << i;
+        if (!((buttons ^ pad.button) & mask)) continue;
+        if (buttons & mask) {
+            if (i) ++d.aux.right;
+            else ++d.aux.left;
+        }
+        if (!(d.stick_btns & mask)) emit(abi::InputEvType::kBtn, i, (buttons >> i) & 1);
     }
+    pad.button = buttons;
     const int dx = x - pad.x, dy = y - pad.y;
+    if (d.aux.mux) {
+        // Like the HID touchpad decoder, bound taps by report count when
+        // the packets have no timestamps. The pad runs at 120 reports/s.
+        if (!pad.fingers && fingers) {
+            pad.tap = fingers;
+            pad.frames = 0;
+        }
+        if (buttons || d.stick_btns || (fingers && w >= 12)) pad.tap = 0;
+        if (pad.tap && fingers) {
+            if (fingers > pad.tap) pad.tap = fingers;
+            // Jitter back and forth should not add up to a swipe. The
+            // reported centroid also jumps when a second finger lands.
+            if (pad.fingers != fingers) pad.tap_x = x, pad.tap_y = y;
+            const int tx = x - pad.tap_x, ty = y - pad.tap_y;
+            const int radius = fingers == 1 ? 130 : 95;
+            if (++pad.frames > 26 || tx * tx + ty * ty > radius * radius) pad.tap = 0;
+        } else if (pad.tap) {
+            ++d.aux.taps[pad.tap - 1];
+            emit(abi::InputEvType::kBtn, pad.tap - 1, 1);
+            emit(abi::InputEvType::kBtn, pad.tap - 1, 0);
+            pad.tap = 0;
+        }
+    }
     if (pad.fingers != fingers || dx > 800 || dx < -800 || dy > 800 || dy < -800) {
+        pad.axis = 0;
         pad.rx = pad.ry = 0;
     } else if (fingers == 1 || fingers == 2) {
         auto axis = [&](int& rem, int delta, int scale, uint16_t code) {
@@ -308,12 +349,27 @@ void pad_report(Ps2Dev& d, const EventSink& sink) {
                 emit(abi::InputEvType::kRel, code, rem / scale);
                 rem %= scale;
                 ++d.aux.moves;
+                if (code >= 2) pad.tap = 0;
+                if (code == 2) ++d.aux.scroll;
+                if (code == 3) ++d.aux.horizontal;
             }
         };
         if (fingers == 1) {
             axis(pad.rx, dx, 5, 0);
             axis(pad.ry, -dy, 5, 1);
-        } else if (!down) axis(pad.ry, dy, 100, 2);
+        } else if (!pad.button && !d.aux.mux) {
+            axis(pad.ry, dy, 100, 2);
+        } else if (!pad.button) {
+            // Lock to the dominant axis until the finger count changes.
+            if (!pad.axis) {
+                pad.rx += dx;
+                pad.ry += dy;
+                const int ax = pad.rx < 0 ? -pad.rx : pad.rx, ay = pad.ry < 0 ? -pad.ry : pad.ry;
+                if (ax >= 100 || ay >= 100) pad.axis = ax > ay ? 3 : 2;
+            } else if (pad.axis == 2) pad.ry += dy;
+            else pad.rx += dx;
+            if (pad.axis) axis(pad.axis == 2 ? pad.ry : pad.rx, 0, 100, pad.axis);
+        }
     }
     pad.fingers = fingers;
     pad.x = x;
@@ -322,9 +378,17 @@ void pad_report(Ps2Dev& d, const EventSink& sink) {
 
 void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink) {
     ++d->aux.bytes;
-    if (status & 0xC0u) {
+    if (d->aux.mux && !(status & kMuxError)) {
+        const unsigned port = status >> 6;
+        if (port == kStickPort) {
+            d->pad.tap = 0;
+            mouse_byte(d, b, sink, true, true);
+            return;
+        }
+        if (port != kPadPort) return;
+    } else if (d->aux.mux || (status & 0xC0u)) {
         ++d->aux.errors;
-        d->pad.fingers = 0;
+        d->stick_idx = d->pad.tap = d->pad.fingers = 0;
         d->aux.trial.index = 0;
         d->mouse_idx = 0;
         return;
@@ -335,7 +399,7 @@ void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink) {
         count_report(t, b);
         d->pad.report[index] = b;
         if (index == 5) pad_report(*d, sink);
-        else if (!t.index) d->pad.fingers = 0;
+        else if (!t.index) d->pad.tap = d->pad.fingers = 0;
     } else if (t.active) count_report(t, b);
     else if (!d->aux.trial.pending) mouse_byte(d, b, sink, true);
 }
@@ -408,7 +472,8 @@ struct SynCommands {
         if (pointer) {
             // SYN3098: newer firmware puts a board ID in the upper bytes
             // of query 1. Its low byte still carries the operating mode.
-            if (s.id != 0x10471A || s.caps != 0xF00423 || s.ext != 0x12E800) return false;
+            const bool clickpad = s.id == 0x10471A && s.caps == 0xF00423 && s.ext == 0x12E800;
+            if (aux.mux ? !s.syn3027() : !clickpad) return false;
         } else if (s.id != 0x024717 || s.caps != 0xD04731 || s.ext != 0x0A0000) return false;
         t = {};
         t.pending = true;
@@ -419,11 +484,13 @@ struct SynCommands {
             t.saved_valid = true;
             // Firmware 7.2 still has the legacy mode query signature.
             if (query(0, id) && id == s.id && query(3, model) && (model & 0x80) &&
-                query(1, modes) && (t.pointer || (modes >> 8) == 0x3B47) && !(modes & 0x80)) {
-                t.mode = static_cast<uint8_t>(modes);
+                query(1, modes) && (t.pointer || (modes >> 8) == 0x3B47) &&
+                (!(modes & 0x80) || (aux.mux && (modes & 255) == 0xC5))) {
+                // A restarted hid-srv can inherit our absolute mode.
+                t.mode = modes & 0x80 ? 0x40 : static_cast<uint8_t>(modes);
                 t.changed = true; // even a lost final ACK can leave absolute mode set
                 // Absolute, disable firmware gestures, W. Only the timed trial requests AGM.
-                if (set(0x85, 0x14) && (pointer || set(3, 0xC8)) && send(0xF4)) {
+                if (set(aux.mux ? 0xC5 : 0x85, 0x14) && (pointer || set(3, 0xC8)) && send(0xF4)) {
                     t.active = t.started = true;
                     t.deadline = now + 15000000;
                     return true;
@@ -472,12 +539,16 @@ void read_synaptics(Ps2AuxStats& aux, Send send, Receive receive) {
     result.restored = restored && aux.stream_ack && aux.ack;
 }
 
-auto syn_port(Ps2Dev& d, const EventSink& sink) {
-    auto receive = [&d, &sink](uint8_t& b) {
+auto syn_port(Ps2Dev& d, const EventSink& sink, int port = -1) {
+    auto receive = [&d, &sink, port](uint8_t& b) {
         for (int i = 0; i < 16 && ps2_wait_out_full(); ++i) {
             const uint8_t st = g_io.status(), data = g_io.data();
             if (st & 0x20u) {
-                if (st & 0xC0u) return false;
+                if (port >= 0 && (st >> 6) != port) {
+                    aux_byte(&d, st, data, sink);
+                    continue;
+                }
+                if (st & (port >= 0 ? kMuxError : 0xC0)) return false;
                 b = data;
                 return true;
             }
@@ -486,9 +557,9 @@ auto syn_port(Ps2Dev& d, const EventSink& sink) {
         }
         return false;
     };
-    auto send = [receive](uint8_t cmd) {
+    auto send = [receive, port](uint8_t cmd) {
         if (!ps2_wait_in_clear()) return false;
-        g_io.command(kPs2CmdWriteAux);
+        g_io.command(port < 0 ? kPs2CmdWriteAux : kMuxPrefix + port);
         if (!ps2_wait_in_clear()) return false;
         g_io.write_data(cmd);
         uint8_t b;
@@ -539,12 +610,12 @@ void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
 
 int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool pointer) {
     auto& d = g_ps2;
-    auto io = syn_port(d, sink);
+    auto io = syn_port(d, sink, d.aux.mux ? kPadPort : -1);
     if (cancel) {
         if (!d.aux.trial.pending) return 0;
-        if (d.pad.button && sink.push_mouse)
-            sink.push_mouse(sink.ctx, abi::InputEvent{static_cast<uint16_t>(abi::InputEvType::kBtn),
-                static_cast<uint16_t>(d.pad.button - 1), 0, 0, 0, 0});
+        for (uint16_t i = 0; i < 2; ++i)
+            if ((d.pad.button & ~d.stick_btns & (1u << i)) && sink.push_mouse)
+                sink.push_mouse(sink.ctx, abi::InputEvent{static_cast<uint16_t>(abi::InputEvType::kBtn), i, 0, 0, 0, 0});
         d.pad = {};
         return io.finish(d.aux) ? 0 : abi::kErrIo;
     }
@@ -559,9 +630,55 @@ int32_t probe_synaptics(const EventSink& sink) {
     if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || (g_io.status() & kPs2StatOutFull))
         return abi::kErrBusy;
     if (d.aux.trial.pending) return abi::kErrBusy;
-    auto io = syn_port(d, sink);
+    auto io = syn_port(d, sink, d.aux.mux ? kPadPort : -1);
     read_synaptics(d.aux, io.send, io.receive);
     return d.aux.syn.restored ? 0 : abi::kErrIo;
+}
+
+// Active 8042 multiplexing. The first two loopback bytes echo, the last
+// returns the controller version. Preserve keyboard input during the exchange.
+static bool mux_mode(bool enable, const EventSink& sink) {
+    const uint8_t seq[] = {0xF0, uint8_t(enable ? 0x56 : 0xF6), uint8_t(enable ? 0xA4 : 0xA5)};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!ps2_wait_in_clear()) return false;
+        g_io.command(kAuxLoopback);
+        if (!ps2_wait_in_clear()) return false;
+        g_io.write_data(seq[i]);
+        bool echo = false;
+        for (unsigned n = 0; n < 16 && ps2_wait_out_full(); ++n) {
+            const auto st = g_io.status(), b = g_io.data();
+            if (!(st & 0x20)) {
+                if (!(st & 0xC0)) g_ps2.keyboard.feed_set1(b, sink);
+                continue;
+            }
+            if (i == 2) return b == 0x11; // verified active mux revision 1.1
+            echo = b == seq[i];
+            break;
+        }
+        if (!echo) return false;
+    }
+    return false;
+}
+
+void start_syn3027(abi::IoRing& ring, const EventSink& sink) {
+    auto& d = g_ps2;
+    if (!d.base.hw_present || !g_io.aux || g_io.mmio) return;
+    if (mux_mode(true, sink)) {
+        d.aux.mux = true;
+        auto stick = syn_port(d, sink, kStickPort);
+        Ps2AuxStats other{};
+        read_synaptics(other, stick.send, stick.receive);
+        auto pad = syn_port(d, sink, kPadPort);
+        read_synaptics(d.aux, pad.send, pad.receive);
+        if (other.syn.id == 0x004612 && other.syn.restored && d.aux.syn.syn3027() &&
+            syn_trial(ring, sink, false, true) == 0) return;
+    }
+    // If mode restoration failed, keep addressing the pad separately
+    // so synstop can retry without interpreting absolute data as relative.
+    if (d.aux.trial.pending) return;
+    mux_mode(false, sink);
+    d.aux.mux = false;
+    start_mouse(d.aux, syn_port(d, sink).send);
 }
 
 // The EliteBook 1040 G4 reports the two brightness keys as vendor Set-1 codes.

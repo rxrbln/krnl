@@ -28,14 +28,18 @@ usr::ShmVaMap g_shm;
 
 // Do not send Synaptics extension commands to arbitrary PS/2 mice.
 // The driver also verifies the device identity before changing modes.
-bool has_syn3098(abi::IoRing& ring) {
+void start_pad(abi::IoRing& ring, const hid::EventSink& sink) {
     usr::Vec<char> devices;
-    if (!usr::read_all(ring, "/dev/acpi/devices", devices)) return false;
-    constexpr char tag[] = " hid=SYN3098 ";
-    for (size_t i = 0; i + sizeof(tag) <= devices.size(); ++i) {
-        if (!__builtin_memcmp(devices.data() + i, tag, sizeof(tag) - 1)) return true;
+    if (!usr::read_all(ring, "/dev/acpi/devices", devices)) return;
+    constexpr char pad[] = " hid=SYN3027 ", clickpad[] = " hid=SYN3098 ";
+    for (size_t i = 0; i + sizeof(pad) - 1 <= devices.size(); ++i) {
+        if (!__builtin_memcmp(devices.data() + i, pad, sizeof(pad) - 1))
+            return hid::start_syn3027(ring, sink);
+        if (!__builtin_memcmp(devices.data() + i, clickpad, sizeof(clickpad) - 1)) {
+            if (hid::probe_synaptics(sink) == 0) (void)hid::syn_trial(ring, sink, false, true);
+            return;
+        }
     }
-    return false;
 }
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
@@ -143,8 +147,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     HidState state{};
     hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state, false};
 
-    if (drv && drv->ps2_aux && has_syn3098(ring) && hid::probe_synaptics(sink) == 0)
-        (void)hid::syn_trial(ring, sink, false, true);
+    if (drv && drv->ps2_aux) start_pad(ring, sink);
 
     static constexpr char kKbdPath[]   = "/dev/kbd";
     static constexpr char kMousePath[] = "/dev/mouse";
@@ -350,7 +353,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     static_cast<unsigned>(gp->axes[3]));
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_ctl && buf) {
-                char out[640];
+                char out[896];
                 size_t p = usr::fmt_buf(
                     out, "drv=%s hw=%u kbd_q=%u mouse_q=%u kbd_irq=%u mouse_irq=%u poll_ms=%u",
                     (drv && drv->name) ? drv->name : "none",
@@ -367,7 +370,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         out, p, " aux_ack=%u aux_packets=%u aux_stream_ack=%u aux_bytes=%u aux_errors=%u aux_unsynced=%u aux_moves=%u",
                         drv->ps2_aux->ack, drv->ps2_aux->packets, drv->ps2_aux->stream_ack,
                         drv->ps2_aux->bytes, drv->ps2_aux->errors, drv->ps2_aux->unsynced, drv->ps2_aux->moves);
-                    const auto& syn = drv->ps2_aux->syn;
+                    const auto& aux = *drv->ps2_aux;
+                    if (aux.mux)
+                        p = usr::fmt_append(out, p, "\nmux=1 stick=%u scroll=%u horizontal=%u left=%u right=%u taps=%u,%u,%u",
+                                            aux.stick, aux.scroll, aux.horizontal, aux.left, aux.right,
+                                            aux.taps[0], aux.taps[1], aux.taps[2]);
+                    const auto& syn = aux.syn;
                     if (syn.state) {
                         p = usr::fmt_append(out, p, "\nsyn=%s restored=%u id=%06x",
                                             syn.state, syn.restored ? 1u : 0u, syn.id & 0xFFFFFFu);
@@ -396,7 +404,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 // Commands: "sc <hex> ..." (inject PS/2 Set-1 scancodes)
                 //           "ms <b0> <b1> <b2>" (inject 3-byte PS/2 mouse packet)
                 //           "synprobe" (query capabilities once, cache in hidctl)
-                //           "synpad" (SYN3098 pointer mode after synprobe)
+                //           "synpad" (Synaptics pointer mode after synprobe)
                 //           "syntest" (15 seconds of counts), "synstop" (restore now)
                 auto cmd = [&](const char* name) {
                     const size_t len = usr::cstr_len(name);
