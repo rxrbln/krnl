@@ -24,6 +24,7 @@ public:
     bool set_regs(const abi::x86::VmRegs& r) { return _vm.software() ? _vm.set_regs(r) : _vm.call(_ring, abi::kVmSetRegs, const_cast<abi::x86::VmRegs*>(&r), _index) == 0; }
     bool run(abi::x86::VmRun& r); // or prints why it cannot
     bool handle(abi::x86::VmRun& r, uint64_t until); // the exit; false if it cannot
+    bool flush_gprs(abi::x86::VmRun& r); // commits pending kVmRunGprs before get_regs/set_regs
     bool interrupt(abi::x86::VmRun& r, uint32_t vector); // to the firmware, if that delivers this vector
     void report(const abi::x86::VmRun& r);
     Lapic& lapic() { return _lapic; }

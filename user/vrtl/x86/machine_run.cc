@@ -118,7 +118,13 @@ void Machine::run_alone() {
         }
         until = min(until, min(next_input, _next_frame));
         // On HW ring-3 (user32) with interrupts off, the CPU would not tell about a POPF that opens them.
-        if (!_vm.software() && _firmware->protected_mode() && !r.exit.irq_ready && cpu.interpreter().run(until, true)) continue;
+        if (!_vm.software() && _firmware->protected_mode() && !r.exit.irq_ready) {
+            if (!cpu.flush_gprs(r)) return stop(Stop::kError);
+            if (cpu.interpreter().run(until, true)) {
+                r.exit.irq_ready = cpu.interpreter().if_flag() ? 1u : 0u;
+                continue;
+            }
+        }
         r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
         if (!cpu.run(r)) return stop(Stop::kError);
         r.flags = 0;

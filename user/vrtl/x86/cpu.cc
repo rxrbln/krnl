@@ -203,7 +203,6 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             const bool coalesce_opl = _machine.has_sound() && Sb16::is_opl(static_cast<uint16_t>(ex.io_port));
             if (!_vm.software() && firmware && (coalesce_vga || coalesce_opl)) {
                 if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
-                else r.exit.irq_ready = 0;
             }
             return true;
         }
@@ -215,7 +214,6 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
                 if (set_regs(regs)) {
                     _vga_status_polls = 0;
                     if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
-                    else r.exit.irq_ready = 0;
                     return true;
                 }
             }
@@ -281,10 +279,19 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
     }
 }
 
+bool Cpu::flush_gprs(abi::x86::VmRun& r) {
+    if (!(r.flags & abi::x86::kVmRunGprs)) return true;
+    abi::x86::VmRegs regs{};
+    if (!get_regs(regs)) return false;
+    regs.rax = r.rax, regs.rbx = r.rbx, regs.rcx = r.rcx, regs.rdx = r.rdx, regs.rip = r.rip;
+    r.flags &= ~abi::x86::kVmRunGprs;
+    return set_regs(regs);
+}
+
 bool Cpu::interrupt(abi::x86::VmRun& r, uint32_t vector) {
     Firmware* const firmware = _machine.firmware();
     abi::x86::VmRegs regs{};
-    if (!firmware || !firmware->takes(vector) || !get_regs(regs)) return false;
+    if (!firmware || !firmware->takes(vector) || !flush_gprs(r) || !get_regs(regs)) return false;
     firmware->interrupt(regs, vector);
     r.exit.irq_ready = 0;
     return set_regs(regs);
