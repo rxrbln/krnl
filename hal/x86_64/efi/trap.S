@@ -16,6 +16,9 @@
 .global hal_exception_entries
 .global hal_ap_trampoline_start
 .global hal_ap_trampoline_end
+.global hal_rdpmc_group
+.global hal_rdpmc_end
+.global hal_rdpmc_fault
 .global hal_rdmsr_safe
 .global hal_rdmsr_insn
 .global hal_rdmsr_fault
@@ -320,6 +323,32 @@ hal_rdmsr_insn:
     ret
 hal_rdmsr_fault:
     mov $1, %eax
+    ret
+
+/* bool hal_rdpmc_group(uint64_t* values). Keep the destination in a
+ * volatile register. A fault discards the entire partial group. */
+.p2align 4
+hal_rdpmc_group:
+    mov %rcx, %r8
+.macro read_pmc selector, offset
+    mov $\selector, %ecx
+    rdpmc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, \offset(%r8)
+.endm
+    read_pmc 0x40000000, 0
+    read_pmc 0x40000001, 8
+    read_pmc 0x40000002, 16
+    read_pmc 0, 24
+    read_pmc 1, 32
+    read_pmc 2, 40
+    read_pmc 3, 48
+hal_rdpmc_end:
+    mov $1, %eax
+    ret
+hal_rdpmc_fault:
+    xor %eax, %eax
     ret
 
 /* int hal_probe_read(const void* va, uint64_t* out): rcx = va, rdx = out; a fault at hal_probe_insn returns 1. */

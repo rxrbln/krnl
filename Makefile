@@ -828,6 +828,7 @@ endif
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += pmcstat intelwm
+EXT2_CXX_TOOLS += pmusnap
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
 ifneq ($(filter riscv64 aarch64 ppc64 ppc64le,$(ARCH)),)
