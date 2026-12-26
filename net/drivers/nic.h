@@ -130,6 +130,9 @@ struct NicDev {
     bool irq_wait_broken = false;
     bool rx_csum_ok = false;       // set by rx_pop() when hardware verified L4 checksum of current frame
 
+    // Opt in to a larger receive window and short cumulative ACK batches
+    // while the data queue still has outstanding frames.
+    bool (*defer_bulk_ack)(const NicDev* self) = nullptr;
     void (*tx_frame)(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) = nullptr;
     // Optional zero-copy scatter-gather TX with hardware CSUM/TSO offload: hdr + p1 + p2 copied directly to DMA.
     bool (*tx_frame_iov)(NicDev* self, abi::IoRing& ring,
