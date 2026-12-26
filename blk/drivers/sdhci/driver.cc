@@ -39,16 +39,28 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
     uint32_t rca = 0;
     bool sdhc = false;
     bool use_dma = false;
+    bool ricoh = false;
+    uint64_t retry_us = 0;
     uint32_t base_hz = 0; // 0: unknown, the card gets the base clock as it is
     uint32_t bus_hz = 0;
     bool version3 = true;
+
+    bool inserted() const {
+        constexpr uint32_t present = kPresInserted | kPresStable;
+        return (r32(kRegPresent) & present) == present;
+    }
+
+    // Keep the removal latch across commands to catch a swap between polls.
+    bool changed() const {
+        return ricoh && (!inserted() || (r32(kRegIntStatus) & kIntRemoved));
+    }
 
     // The end of a transfer, or the readiness of the buffer
     bool wait_data(abi::IoRing& ring, uint32_t mask) {
         uint64_t end = 0;
         for (uint32_t i = 1;; ++i) {
             const uint32_t st = r32(kRegIntStatus);
-            if (st & kIntErrMask) break;
+            if (st & (kIntErrMask | preserve_status)) break;
             if (st & mask) return true;
             if (st & kIntDma) {
                 w32(kRegIntStatus, kIntDma);
@@ -64,7 +76,7 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
     }
 
     void reset_lines() {
-        w32(kRegIntStatus, 0xFFFFFFFFu);
+        w32(kRegIntStatus, ~preserve_status);
         w32(kRegClkToutRst, r32(kRegClkToutRst) | kResetCmdLine | kResetDatLine);
         (void)wait_clear(kRegClkToutRst, kResetCmdLine | kResetDatLine);
     }
@@ -124,6 +136,11 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
         w32(kRegIntStatEn, 0x01FF01FFu);
         w32(kRegIntSigEn, 0u);
         w32(kRegIntStatus, 0xFFFFFFFFu);
+        if (ricoh) {
+            // Reset restarts the controller's card detect debounce.
+            for (unsigned i = 0; i < 50 && !inserted(); ++i) usr::sleep_ms(ring, 5);
+            if (!inserted()) return false;
+        }
 
         // CMD0: GO_IDLE_STATE
         if (!cmd(0u, 0u, kCmdRespNone)) return false;
@@ -178,8 +195,9 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
             w32(kRegClkToutRst, (r32(kRegClkToutRst) & ~0xFFC0u) | 0x5u); // the base clock
         }
 
-        // Enable SDMA if controller advertises CAPABILITIES.SDMA (bit 22) and 32-bit DMA buffer allocates.
-        if ((r32(kRegCaps0) & kCapsSdma) != 0u && dma.alloc(ring, kDmaBufBytes, kDma32)) {
+        // R5C822 implements SDMA despite reporting the capability bit clear.
+        // Keep one low-memory buffer per slot across card changes.
+        if ((ricoh || (r32(kRegCaps0) & kCapsSdma)) && (dma.bytes || dma.alloc(ring, kDmaBufBytes, kDma32))) {
             // HOST_CTRL1[4:3] = 00 (SDMA)
             w32(kRegHostPwr, r32(kRegHostPwr) & ~(3u << 3));
             use_dma = true;
@@ -188,7 +206,7 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
     }
 
     bool rw_blocks_dma(abi::IoRing& ring, uint64_t lba, uint8_t* buf, uint32_t blocks, bool write) {
-        if (!blocks || lba + blocks > sectors || blocks * 512u > dma.bytes) return false;
+        if (changed() || !blocks || lba + blocks > sectors || blocks * 512u > dma.bytes) return false;
         const uint32_t bytes = blocks * 512u;
         if (write) {
             __builtin_memcpy(reinterpret_cast<void*>(dma.va), buf, bytes);
@@ -216,7 +234,7 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
     }
 
     bool rw_sector(abi::IoRing& ring, uint64_t lba, uint8_t* buf, bool write) {
-        if (lba >= sectors) return false;
+        if (changed() || lba >= sectors) return false;
         const uint32_t arg = sdhc ? static_cast<uint32_t>(lba) : static_cast<uint32_t>(lba * 512ULL);
         w32(kRegBlkSizeCnt, (1u << 16) | 512u); // 1 block x 512 bytes
         const uint32_t flags = kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck | kCmdDataPresent | (write ? 0u : kXferRead);
@@ -236,7 +254,7 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
         }
 
         const bool ok = wait_data(ring, kIntXferDone);
-        w32(kRegIntStatus, 0xFFFFFFFFu);
+        w32(kRegIntStatus, ~preserve_status);
         return ok;
     }
 };
@@ -298,7 +316,38 @@ bool sdhci_write(BlkDev* dev, abi::IoRing& ring, uint64_t sector, const char* bu
     return true;
 }
 
-SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va, uint32_t base_hz = 0, uint32_t gap_us = 0) {
+void log_card(SdhciDev* sd, abi::IoRing& ring) {
+    usr::KlogLine line(ring);
+    line.s("sdhci: ").s(sd->sdhc ? "SDHC " : "SDSC ").u(static_cast<uint32_t>(sd->sectors >> 11)).s(sd->use_dma ? " MiB (SDMA)" : " MiB (PIO)");
+    if (sd->bus_hz) line.s(", ").u(sd->bus_hz / 1000u).s(sd->r32(kRegHostPwr) & kHostWide4 ? " kHz, 4 bit" : " kHz, 1 bit");
+}
+
+bool ricoh_ready(BlkDev* dev, abi::IoRing& ring, bool online) {
+    auto* sd = static_cast<SdhciDev*>(dev);
+    if (online) {
+        if (!sd->changed()) return true;
+        sd->sectors = 0;
+        sd->reset_lines();
+        sd->w32(kRegHostPwr, 0);
+        return false;
+    }
+    if (!sd->inserted()) {
+        sd->retry_us = 0;
+        return false;
+    }
+    if (usr::clock_us(ring) < sd->retry_us) return false;
+    if (!sd->init(ring) || sd->changed()) {
+        sd->sectors = 0;
+        sd->retry_us = usr::clock_us(ring) + 1'000'000u;
+        return false;
+    }
+    sd->retry_us = 0;
+    if (sd->use_dma) usr::pci_dma_on(ring, sd->pci_bdf);
+    log_card(sd, ring);
+    return true;
+}
+
+SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va, uint32_t base_hz = 0, uint32_t gap_us = 0, bool ricoh = false) {
     auto* sd = usr::make<SdhciDev>();
     if (!sd) return nullptr;
     sd->regs = reinterpret_cast<volatile uint32_t*>(mmio_va);
@@ -315,13 +364,19 @@ SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va, uint32_t base_hz = 
         if (card->use_dma) card->dma.free(r);
         usr::destroy(card);
     };
+    if (ricoh) {
+        sd->ricoh = true;
+        sd->preserve_status = kIntRemoved;
+        sd->media_changed = [](BlkDev* d) { return static_cast<SdhciDev*>(d)->changed(); };
+        sd->media_ready = ricoh_ready;
+        for (unsigned i = 0; i < 50 && !(sd->r32(kRegPresent) & kPresStable); ++i) usr::sleep_ms(ring, 5);
+        return sd;
+    }
     if (!sd->init(ring)) {
         usr::destroy(sd);
         return nullptr;
     }
-    usr::KlogLine line(ring);
-    line.s("sdhci: ").s(sd->sdhc ? "SDHC " : "SDSC ").u(static_cast<uint32_t>(sd->sectors >> 11)).s(sd->use_dma ? " MiB (SDMA)" : " MiB (PIO)");
-    if (sd->bus_hz) line.s(", ").u(sd->bus_hz / 1000u).s(sd->r32(kRegHostPwr) & kHostWide4 ? " kHz, 4 bit" : " kHz, 1 bit");
+    log_card(sd, ring);
     return sd;
 }
 
@@ -335,8 +390,9 @@ BlkDev* probe_sdhci_platform(abi::IoRing& ring, const abi::PlatformDevInfo& dev)
 
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pci) {
     if (!abi::pci_bar_is_mem(pci, 0) || !abi::pci_bar_va(pci, 0)) return nullptr;
-    SdhciDev* sd = attach_sdhci(ring, static_cast<uintptr_t>(abi::pci_bar_va(pci, 0)));
-    if (sd) usr::pci_dma_on(ring, pci); // sectors only: the identification above needs no DMA
+    const bool ricoh = pci.vendor == abi::kPciVendRicoh && pci.device == 0x0822u;
+    SdhciDev* sd = attach_sdhci(ring, static_cast<uintptr_t>(abi::pci_bar_va(pci, 0)), 0, 0, ricoh);
+    if (sd && !ricoh) usr::pci_dma_on(ring, pci);
     return sd;
 }
 

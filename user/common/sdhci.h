@@ -34,6 +34,8 @@ constexpr uint32_t kRegCaps0       = 0x40u; // bit 22 = SDMA support
 // PRESENT_STATE bits
 constexpr uint32_t kPresCmdInhibit = 1u << 0;
 constexpr uint32_t kPresDatInhibit = 1u << 1;
+constexpr uint32_t kPresInserted   = 1u << 16;
+constexpr uint32_t kPresStable     = 1u << 17;
 
 // INT_STATUS bits
 constexpr uint32_t kIntCmdDone     = 1u << 0;
@@ -41,6 +43,7 @@ constexpr uint32_t kIntXferDone    = 1u << 1;
 constexpr uint32_t kIntDma         = 1u << 3;
 constexpr uint32_t kIntBufWrReady  = 1u << 4;
 constexpr uint32_t kIntBufRdReady  = 1u << 5;
+constexpr uint32_t kIntRemoved     = 1u << 7;
 constexpr uint32_t kIntCard        = 1u << 8; // follows the line of the card
 constexpr uint32_t kIntErrMask     = 0xFFFF8000u;
 
@@ -83,6 +86,7 @@ struct SdhciRegs {
     // The Arasan controller of the BCM2835 may lose a write within two card clocks of the last one (Linux sdhci-iproc.c:91)
     abi::IoRing* gap_ring = nullptr;
     uint32_t gap_us = 0;
+    uint32_t preserve_status = 0; // events owned by the slot, not by a command
 
     uint32_t r32(uint32_t off) const { return mmio_le_r32(reinterpret_cast<uintptr_t>(regs) + off); }
     void w32(uint32_t off, uint32_t v) {
@@ -112,12 +116,12 @@ struct SdhciRegs {
         const uint32_t inhibit = sdhci::kPresCmdInhibit | ((flags & sdhci::kCmdDataPresent) ? sdhci::kPresDatInhibit : 0u);
         if (!wait_clear(sdhci::kRegPresent, inhibit)) return false;
 
-        w32(sdhci::kRegIntStatus, 0xFFFFFFFFu);
+        w32(sdhci::kRegIntStatus, ~preserve_status);
         w32(sdhci::kRegArg1, arg);
         w32(sdhci::kRegXferCmd, ((idx & 0x3Fu) << 24) | flags);
 
         if (!wait_set(sdhci::kRegIntStatus, sdhci::kIntCmdDone)) {
-            w32(sdhci::kRegIntStatus, 0xFFFFFFFFu);
+            w32(sdhci::kRegIntStatus, ~preserve_status);
             return false;
         }
         w32(sdhci::kRegIntStatus, sdhci::kIntCmdDone);
