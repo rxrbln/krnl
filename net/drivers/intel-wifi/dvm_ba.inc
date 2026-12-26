@@ -1,3 +1,5 @@
+// Intel DVM Block Ack negotiation and aggregate transmit queue management
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 // The shared station reorders TID 0 before its replay checks. Reserve enough

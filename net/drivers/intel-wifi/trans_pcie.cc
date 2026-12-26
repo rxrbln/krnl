@@ -1,7 +1,8 @@
-// Unified Intel Wi-Fi PCIe transport layer (Gen 1 FH + Gen 2/3/4 Context-Info/TFH)
-// Supports 3945/4965 (iwlegacy), 1000-6000 (DVM), 7000-9000 & AX200/AX210 (MVM), and BE200 (MLD).
+// Intel Wi-Fi PCIe transport for Gen 1 FH and Gen 2–4 TFH devices
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+
+// Supports 3945/4965 (iwlegacy), 1000-6000 (DVM), 7000-9000 & AX200/AX210 (MVM), and BE200 (MLD).
 
 #include "drivers/intel-wifi/common.h"
 

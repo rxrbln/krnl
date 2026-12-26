@@ -1,4 +1,7 @@
+// Host tests for Intel Wi-Fi firmware parsing and DMA key cleanup
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+
 // clang++ -std=c++20 -O2 -ffunction-sections -Wl,--gc-sections -Iinclude -Iuser -Inet scripts/test-iwl-firmware.cc -o /tmp/test-iwl
 #include "drivers/intel-wifi/fw.cc"
 #include <cassert>

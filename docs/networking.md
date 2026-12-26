@@ -579,7 +579,9 @@ loses frames. `linux_ref.sh` there renews the comparison from a Linux source tre
 
 The 6300 (`8086:4238` and `8086:422b`) uses `iwldvm`. The x86-64 image includes
 `/boot/iwlwifi-6000-4.ucode`, version 9.221.4.1 from Debian's `firmware-iwlwifi`
-20250410-2, and the [Intel redistribution notice](../lib/firmware/LICENCE.iwlwifi_firmware).
+20250410-2, and the [Intel redistribution notice](../lib/firmware/LICENCE.iwlwifi_firmware)
+at `/boot/LICENCE.iwlwifi_firmware`. The driver searches `/nfs/firmware`,
+`/lib/firmware`, `/ext2/lib/firmware` and `/boot` in that order.
 The driver reads the crystal trim from EEPROM, calibrates with the INIT image
 and restores the results after starting the runtime image. Scans listen for
 beacons on 2.4 and 5 GHz. Use the Wi-Fi commands above to join a visible network.

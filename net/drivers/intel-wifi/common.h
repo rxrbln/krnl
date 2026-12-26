@@ -1,9 +1,9 @@
-// Unified Intel Wi-Fi shared core: PCI chip descriptors, CSR/PRPH/FH/Gen2+ registers,
-// Linux firmware loader/parser, PCIe transport, and WifiRadio bridge.
-// Supports all 5 Intel Wi-Fi families: ipw2100/2200, iwlegacy (3945/4965),
-// iwlwifi DVM (1000-6000), iwlwifi MVM (7000-9000 & AX200/AX210), and iwlwifi MLD (BE200).
+// Shared Intel Wi-Fi device, firmware and PCIe transport definitions
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+
+// Supports all 5 Intel Wi-Fi families: ipw2100/2200, iwlegacy (3945/4965),
+// iwlwifi DVM (1000-6000), iwlwifi MVM (7000-9000 & AX200/AX210), and iwlwifi MLD (BE200).
 
 #pragma once
 

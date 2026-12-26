@@ -1,7 +1,7 @@
 // Host unit test for IEEE 802.11 Wi-Fi crypto, Auth/Assoc IEs, WPA2-PSK 4-way handshake, CCMP/WEP & LLC/SNAP data path
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-//
+
 // Build & run:
 //   mkdir -p objs && g++ -std=c++20 -O2 -Wall -Wextra -Werror -DKRNL_WIFI_HOST_TEST -Iinclude -Inet scripts/test-wifi.cc net/wifi/crypto.cc net/wifi/wifi.cc -o objs/test-wifi && objs/test-wifi
 

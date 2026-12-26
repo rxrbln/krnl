@@ -1,5 +1,4 @@
-// Unified Intel iwlegacy (3945ABG, 4965AGN) and iwlwifi DVM (1000/2000/5000/6000)
-// op-mode backend on top of IwlTrans.
+// Intel iwlegacy and DVM driver for the 3945, 4965 and 1000–6000 series
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
