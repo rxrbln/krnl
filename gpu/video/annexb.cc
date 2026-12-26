@@ -17,6 +17,7 @@ uint32_t Bits::read(unsigned count) {
                 return 0;
             }
             byte = *p++;
+            if (zeros == 2 && !byte) ok = false;
             zeros = byte ? 0 : zeros + 1;
             remaining = 8;
         }

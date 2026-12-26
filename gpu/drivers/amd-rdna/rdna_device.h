@@ -113,7 +113,7 @@ struct Device {
     }
     bool outside_video(uint64_t off, uint64_t size) const {
         const auto& enc = vcn.enc;
-        if (enc.bytes && off < enc.offset + enc.bytes && (off >= enc.offset || size > enc.offset - off)) return false;
+        if (enc.bytes && off < uint64_t{enc.offset} + enc.bytes && (off >= enc.offset || size > enc.offset - off)) return false;
         for (const auto& s : vcn.streams) {
             if (!s.bytes) continue;
             const uint64_t start = s.start - (reinterpret_cast<uintptr_t>(base.pixels) - vram);

@@ -91,11 +91,18 @@ extern "C" int main(int argc, char** argv) {
                 end = begin + le32(data + pos);
             } else end = next(data, pos, n, hevc ? 0x46 : 9);
             int rc = decoder.submit(data + begin, end - begin);
-            if (rc == abi::kErrAgain) continue;
-            if (rc) return printf("submit frame %u failed %d\n", sent, rc), 1;
-            ++sent;
-            pos = end;
-            continue;
+            if (rc == abi::kErrAgain) {
+                if (!decoder.pending()) {
+                    usr::sleep_ms(ring, 1);
+                    continue;
+                }
+            } else if (rc) {
+                return printf("submit frame %u failed %d\n", sent, rc), 1;
+            } else {
+                ++sent;
+                pos = end;
+                continue;
+            }
         }
         if (pos == n) decoder.drain();
         const auto surface = targets[flip ? done % 2 : 0];

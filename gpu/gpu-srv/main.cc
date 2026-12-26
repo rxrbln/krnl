@@ -719,6 +719,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (g_scanout && !set_scanout(dev, 0u, true))
                 cons_log(ring, "failed to restore scanout", nullptr, nullptr, 0, "");
             audio.stop();
+            if (dev->power_deadline_us && dev->hw_power_timeout && !dev->hw_lost) {
+                dev->power_deadline_us = 0;
+                dev->hw_power_timeout(dev);
+            }
             dev->hw_stop(dev);
             cons_log(ring, "stopped", nullptr, nullptr, 0, "");
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));

@@ -71,6 +71,7 @@ Av1Message av1_picture(uint32_t handle, uint32_t seq, const gpu::video::Av1& h,
         a.frame_refs[i] = h.frame_type ? h.ref_frame_map[h.frame_refs[i]] : 0x7f;
         a.ref_frame_sign_bias[i] = h.ref_frame_sign_bias[i];
     }
+    a.coded_lossless = h.coded_lossless;
     a.seg_lossless_flag = h.coded_lossless ? 0xff : 0;
     a.cdef_damping = h.cdef_damping;
     a.cdef_bits = h.cdef_bits;

@@ -25,6 +25,7 @@ struct SmuState {
     unsigned draws = 0;
     uint32_t fabric_min = 0, fabric_boost = 0, fabric_floor = 0;
     uint32_t memory_target = 0;
+    uint16_t memory_mid = 0;
     uint32_t soc_min = 0, soc_max = 0, soc_floor = 0;
     uint64_t board_features = 0;
     uint32_t board_w = 0, dpm_step = 0;

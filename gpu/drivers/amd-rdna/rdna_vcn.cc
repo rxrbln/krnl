@@ -279,14 +279,16 @@ static void resume(Device& d) {
     (void)d.read(pause);
 }
 
-static bool pause(Device& d) {
+enum class PauseResult { kOk, kBusy, kFault };
+
+static PauseResult pause(Device& d) {
     auto& v = d.vcn;
     const uint32_t power = v.base + 4, ctl = v.base + 0x14;
     v.enc.stage = 1;
     // Wait for the decode ring to drain before touching its pointer state.
-    if (!d.wait(power, 3, 1, 100000)) return false;
+    if (!d.wait(power, 3, 1, 100000)) return PauseResult::kBusy;
     d.write(ctl, (d.read(ctl) & ~8u) | 4u);
-    if (!d.wait(ctl, 8, 8, 100000)) return false;
+    if (!d.wait(ctl, 8, 8, 100000)) return PauseResult::kFault;
     v.enc.stage = 2;
     d.write(power, d.read(power) | (1u << 31));
     for (unsigned i = 0; i < 2; ++i) {
@@ -306,9 +308,9 @@ static bool pause(Device& d) {
     d.write(v.base + 0x2e0, vcn::load(d, v.allocation + vcn::shared + 48));
     d.write(v.base + 0x2e1, v.tail);
     d.write(power, d.read(power) & ~(1u << 31));
-    if (!d.wait(power, 3, 2, 100000)) return false;
+    if (!d.wait(power, 3, 2, 100000)) return PauseResult::kFault;
     v.enc.stage = 3;
-    return true;
+    return PauseResult::kOk;
 }
 
 // Submit one task at a time. The fence is written by firmware after the IB;
@@ -381,8 +383,13 @@ static int32_t encode(void* opaque, const gpu::video::EncodeJob& job, uint32_t& 
     }
     *reinterpret_cast<volatile uint32_t*>(cpu(d, v.allocation + vcn::live)) = vcn::live_magic;
     d.flush();
+    const PauseResult paused = pause(d);
+    if (paused == PauseResult::kFault) {
+        v.lost = true;
+        return abi::kErrIo;
+    }
     int32_t rc = abi::kErrAgain;
-    if (pause(d)) {
+    if (paused == PauseResult::kOk) {
         unsigned pos = 0;
         for (unsigned i = 0; i < 3; ++i) {
             __builtin_memcpy(cpu(d, v.allocation + command), words.data() + pos, count[i] * 4);
@@ -420,12 +427,17 @@ static int32_t encode(void* opaque, const gpu::video::EncodeJob& job, uint32_t& 
 
 static void start(Device& d) {
     auto& e = d.vcn.enc;
-    if (pause(d) && run(d, 0, 0)) {
+    const PauseResult paused = pause(d);
+    if (paused == PauseResult::kOk && run(d, 0, 0)) {
         e.stage = 4;
         e.api = {&d, encode, 2};
         d.base.encoder = &e.api;
+        resume(d);
+    } else if (paused == PauseResult::kBusy) {
+        resume(d);
+    } else {
+        d.vcn.lost = true;
     }
-    resume(d);
 }
 } // namespace venc
 
@@ -532,7 +544,7 @@ void vcn_start(Device& d) {
             v.decoder.close = vcn::close;
             d.base.video = &v.decoder;
             venc::start(d);
-            if (d.base.encoder) video_active(d, false);
+            if (!v.lost) video_active(d, false);
             return;
         }
         d.delay(100);

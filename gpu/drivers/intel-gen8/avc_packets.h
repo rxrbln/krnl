@@ -15,7 +15,7 @@ constexpr uint32_t uv_offset(const H264& h) { return pitch(h) * ((h.height + 31)
 constexpr uint32_t image(const H264& h) { return uv_offset(h) + pitch(h) * ((h.height / 2 + 31) & ~31u); }
 // One cache line per macroblock column, multiplied by each row store's depth.
 constexpr uint32_t row(const H264& h) { return page(h.width * 4); }
-constexpr uint32_t scratch = bitstream + gpu::video::max_access_unit;
+constexpr uint32_t scratch = bitstream + gpu::video::max_access_unit + 4096;
 constexpr uint32_t surface(const H264& h, unsigned slot) { return scratch + 9 * row(h) + slot * image(h); }
 // Two cache lines per macroblock for temporal direct motion vectors.
 constexpr uint32_t mv(const H264& h, unsigned slot) { return surface(h, slots) + slot * page(h.width * h.height / 2); }

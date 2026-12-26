@@ -38,7 +38,7 @@ unsigned build(uint32_t* dst, unsigned capacity, uint32_t base, const gpu::video
     pipes[16] = base + scratch + row(h); // deblocking
     auto* indirect = command(0x70030000, 26);
     indirect[1] = base + bitstream;
-    indirect[4] = base + bitstream + gpu::video::max_access_unit - 4096;
+    indirect[4] = base + bitstream + gpu::video::max_access_unit;
     auto* bsp = command(0x70040000, 10);
     bsp[1] = base + scratch + 5 * row(h); // BSD/MPC
     bsp[4] = base + scratch + 7 * row(h); // MPR

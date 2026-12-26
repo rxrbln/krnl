@@ -7,7 +7,6 @@
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/amd-rdna/rdna_fw.h"
 #include "drivers/common/wc_read.h"
-#include "common/cmdline.h"
 #include "drivers/amd-rdna/rdna_vcn_packets.h"
 
 namespace fb {

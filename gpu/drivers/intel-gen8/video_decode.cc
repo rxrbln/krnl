@@ -61,6 +61,7 @@ int32_t submit(void* opaque, unsigned i, const AccessUnit& pic, const AccessUnit
     auto& d = *v.device;
     auto& s = v.streams[i / depth];
     if (pic.codec != Codec::H264) return abi::kErrNotImpl;
+    if (!d.vcs || !d.vcs->ok || d.hw_lost) return abi::kErrIo;
     if (auto rc = retire(d, s)) return rc;
     const auto& h = pic.avc.state;
     const unsigned batch = avc::bytes(h);
@@ -86,7 +87,7 @@ int32_t submit(void* opaque, unsigned i, const AccessUnit& pic, const AccessUnit
     __builtin_memcpy(input, data, pic.size);
     __builtin_memset(input + pic.size, 0, (-pic.size) & 63);
     wmb();
-    if (!vcs_submit(d, s.mem.gtt + batch, s.fence)) return abi::kErrIo;
+    if (!vcs_submit(d, s.mem.gtt + batch, s.fence)) return fail(abi::kErrIo);
     s.pending = i % depth;
     s.frames[s.pending].tiled = surface;
     s.state = h;
@@ -126,7 +127,7 @@ void close_stream(void* opaque, unsigned i) {
     auto& s = v.streams[i];
     // Quarantine DMA storage if we cannot prove completion.
     if (!s.reading || render_idle(d)) {
-        if (s.pending == depth || (engine_idle(*d.vcs) && !vcs_poll(d, s.fence)))
+        if (s.mem && (s.pending == depth || (engine_idle(*d.vcs) && !vcs_poll(d, s.fence))))
             sysmem_free(d, s.mem);
         for (auto& frame : s.frames) if (frame.saved) sysmem_free(d, frame.saved);
     }

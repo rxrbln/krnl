@@ -62,6 +62,7 @@ static int32_t convert_rgb(fb::FbDev* dev, DrmClientCtx& cctx, const abi::DrmReq
 static int32_t receive_video(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx,
                              const abi::DrmReq& req, abi::DrmResp& resp) {
     if (!dev->video) return abi::kErrNotImpl;
+    if (file_lost(dev, cctx)) return abi::kErrReset;
     if (req.flags & ~(abi::kVideoDrain | abi::kVideoXrgb)) return abi::kErrInval;
     const bool xrgb = req.flags & abi::kVideoXrgb;
     if ((xrgb || req.x) && (req.cs_bytes || req.cs_shm_id || req.cs_shm_off)) return abi::kErrInval;
@@ -78,6 +79,8 @@ static int32_t receive_video(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cc
             const auto* bo = gem_find(req.x);
             if (!bo || (bo->fmt != abi::Fmt2d::kXrgb8888 && bo->fmt != abi::Fmt2d::kArgb8888))
                 return abi::kErrInval;
+        } else if (dev->fmt != abi::Fmt2d::kXrgb8888 && dev->fmt != abi::Fmt2d::kArgb8888) {
+            return abi::kErrInval;
         }
         out.gpu = surface.vram_off;
         out.pitch = surface.stride * 4;
@@ -845,13 +848,20 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         else if (!req.cs_shm_id && !req.cs_bytes && !req.width && !req.height) {
             resp.handle = enc->height_align;
             resp.status = 0;
+        } else if (file_lost(dev, cctx)) {
+            resp.status = abi::kErrReset;
         } else if (auto* data = client_data(ring, cctx, req, req.cs_bytes, resp.status)) {
             resp.status = enc->submit(data, req.cs_bytes, req.width, req.height, req.x, resp.size);
         }
     } else if (op == abi::DrmOp::kRgbToYuv) {
-        resp.status = convert_rgb(dev, cctx, req, resp);
+        resp.status = file_lost(dev, cctx) ? abi::kErrReset : convert_rgb(dev, cctx, req, resp);
     } else if (submit_video) {
+        const uint32_t allowed_flags =
+            op == abi::DrmOp::kHevcSubmit ? abi::kVideoAllowP010 :
+            op == abi::DrmOp::kAv1Submit ? (abi::kVideoAllowP010 | abi::kVideoAllowMono) : 0u;
         if (!dev->video) resp.status = abi::kErrNotImpl;
+        else if (file_lost(dev, cctx)) resp.status = abi::kErrReset;
+        else if (req.flags & ~allowed_flags) resp.status = abi::kErrInval;
         else if (auto* data = client_data(ring, cctx, req, req.cs_bytes, resp.status)) {
             gpu::video::Result result{};
             resp.status = dev->video->decode(&cctx, data, req.cs_bytes, result,

@@ -135,6 +135,7 @@ bool smu_board_table(const uint8_t* rom, uint32_t size, SmuState& s, volatile ui
     // The ROM rounds the second DPM level up on some cards.
     const unsigned mid = abi::rd_le16(sku + 606);
     if (mid != 541 && mid != 542) s.memory_table = false;
+    else s.memory_mid = static_cast<uint16_t>(mid);
     // Replace only I2cControllers through BoardReserved, as in
     // sienna_cichlid_append_powerplay_table. Preserve MMHUB padding.
     for (unsigned i = 0; i < 1668; i += 4) {
@@ -240,10 +241,13 @@ void smu_init_navi23(Device& d) {
     if (use_memory) {
         // PPCLK_UCLK. Limit only the ceiling. Firmware can choose the
         // lowest stock level between workloads without host polling.
-        constexpr unsigned target = 541;
-        constexpr unsigned request = (2u << 16) | target;
+        const unsigned target = s.memory_mid;
+        const unsigned request = (2u << 16) | target;
         if ((s.features & (memory | fabric)) != (memory | fabric) ||
-            !send(0x1a, request)) return;
+            !send(0x1a, request)) {
+            if (send(7, 0)) running_features(d, s);
+            return;
+        }
         s.memory_target = target;
     }
     s.dpm_step = 6;

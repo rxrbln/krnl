@@ -72,7 +72,7 @@ int32_t Decoder::decode(const void* client, const uint8_t* input, uint32_t bytes
     if (s.owner && s.previous.codec != codec) return abi::kErrInval;
     if (s.failed) return abi::kErrIo;
     if (s.count == s.slots) return abi::kErrAgain;
-    if (!bytes || bytes > max_access_unit) return abi::kErrInval;
+    if (!input || !bytes || bytes > max_access_unit) return abi::kErrInval;
     if (!snapshot.reserve(bytes)) return abi::kErrNoMem;
     __builtin_memcpy(snapshot.data(), input, bytes);
     auto& pic = candidate;
