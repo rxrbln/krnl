@@ -192,6 +192,9 @@ struct WifiRadio {
     void (*diag)(void* ctx, char* buf, size_t max_len) = nullptr; // optional one-line hardware diag
     void (*stop)(void* ctx) = nullptr;
     void (*destroy)(void* ctx) = nullptr;
+    // A failed radio may replace its context at a station timer boundary.
+    bool (*failed)(void* ctx) = nullptr;
+    bool (*restart)(WifiRadio& radio) = nullptr;
     uint16_t (*tx_rate)(void* ctx) = nullptr;
     void (*set_ofdm_rates)(void* ctx, uint8_t mask) = nullptr;
     bool large_amsdu_tx = false;
@@ -248,6 +251,10 @@ struct WifiSta {
     const char* last_error = nullptr;
     bool        radio_on = true;
     bool        auto_reconnect = true;
+
+    uint32_t recovery_at = 0, recovery_window = 0;
+    unsigned recovery_attempts = 0;
+    bool recovering = false;
 
     // Scan state
     BssEntry bss[kMaxBss]{};
@@ -353,6 +360,7 @@ struct WifiSta {
     // Drives scan channel hopping and auth/assoc/handshake timers. Returns next wake delta in ms (0 = idle).
     uint32_t tick(uint32_t now_ms);
     uint32_t tick_radio(uint32_t now_ms);
+    uint32_t recover_radio(uint32_t now_ms);
     uint32_t tick_fullmac(uint32_t now_ms);
     uint32_t supervise(uint32_t now_ms);
     uint32_t reconnect(uint32_t now_ms);

@@ -2970,6 +2970,8 @@ void mvm_mld_destroy(void* ctx) {
 // =========================================================================
 // Public Probe Entry Point: net::iwl::probe_mvm_mld
 // =========================================================================
+static NicDev* start_mvm(abi::IoRing&, const ChipInfo&, uint32_t, uintptr_t, uint32_t, wifi::WifiRadio*);
+
 NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const ChipInfo& chip) {
     const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
     if (!mmio) return nullptr;
@@ -2980,6 +2982,11 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     usr::pci_dma_on(ring, bdf);
     (void)usr::pci_clear_no_snoop(ring, bdf);
 
+    return start_mvm(ring, chip, bdf, mmio, pinfo.irq, nullptr);
+}
+
+static NicDev* start_mvm(abi::IoRing& ring, const ChipInfo& chip, uint32_t bdf, uintptr_t mmio,
+                         uint32_t irq, wifi::WifiRadio* replace) {
     auto* d = static_cast<MvmMldDev*>(usr::malloc(sizeof(MvmMldDev)));
     if (!d) return nullptr;
     new (d) MvmMldDev{};
@@ -2993,9 +3000,15 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     }
     new (tmp_nic) NicDev{};
 
+    NicDev* registered = replace ? static_cast<MvmMldDev*>(replace->ctx)->trans.nic : nullptr;
     bool apm_started = false;
     auto fail_cleanup = [&]() -> NicDev* {
-        if (apm_started) d->trans.stop();
+        if (apm_started && !d->trans.stop() && registered) {
+            // Quarantine this attempt's mappings until the next confirmed
+            // bus-master stop. Do not return live DMA to another device.
+            registered->dma = tmp_nic->dma;
+            tmp_nic->dma = nullptr;
+        }
         nic_free(tmp_nic);
         d->~MvmMldDev();
         usr::free(d);
@@ -3011,7 +3024,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     d->trans.chip         = &chip;
     d->trans.mmio         = mmio;
     d->trans.bdf          = bdf;
-    d->trans.irq          = pinfo.irq;
+    d->trans.irq          = irq;
     d->trans.wide_cmd     = (chip.trans >= TransGen::kGen2 || chip.family == Family::kMld);
     d->trans.on_notif     = mvm_on_notif;
     d->trans.on_notif_ctx = d;
@@ -3060,7 +3073,8 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     __builtin_memcpy(d->trans.mac, d->mac, 6);
 
     // Bring up PHY context, MAC/Link context, broadcast & AP stations, and data TX queue
-    if (!bringup_radio_contexts(d) && chip.is_8265()) return fail_cleanup();
+    if (!bringup_radio_contexts(d) && (chip.is_8265() || replace)) return fail_cleanup();
+    if (replace && (__builtin_memcmp(d->mac, replace->mac, 6) || !d->trans.fw_alive)) return fail_cleanup();
 
     // Construct WifiRadio and create NicDev
     wifi::WifiRadio radio{};
@@ -3247,7 +3261,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
                                                 : ac8265::mbps(ac.rate.index, ac.channel.width);
         };
     }
-    radio.irq            = pinfo.irq;
+    radio.irq            = irq;
     radio.ctx            = d;
     radio.set_freq       = mvm_mld_set_freq;
     radio.set_bssid      = mvm_mld_set_bssid;
@@ -3290,7 +3304,23 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     radio.stop           = mvm_mld_stop;
     radio.destroy        = mvm_mld_destroy;
 
-    NicDev* nic = wifi::wifi_create_nic(ring, radio);
+    if (chip.can_restart_fw()) {
+        radio.failed = [](void* ctx) { return !static_cast<MvmMldDev*>(ctx)->trans.fw_alive; };
+        radio.restart = [](wifi::WifiRadio& current) {
+            auto& tr = static_cast<MvmMldDev*>(current.ctx)->trans;
+            usr::KlogLine(*tr.ring).s("iwlwifi: restarting ").s(tr.chip->name);
+            if (!tr.stop()) {
+                usr::KlogLine(*tr.ring).s("iwlwifi: DMA stop unconfirmed, deferring restart");
+                return false;
+            }
+            nic_recycle_dma(tr.nic);
+            return start_mvm(*tr.ring, *tr.chip, tr.bdf, tr.mmio, tr.irq, &current) != nullptr;
+        };
+    }
+
+    // Keep the registered NIC, its IRQ claim and the station's join target.
+    // Install the new callbacks only after a complete firmware boot.
+    NicDev* nic = registered ? registered : wifi::wifi_create_nic(ring, radio);
     if (!nic) {
         usr::KlogLine(ring).s("iwlwifi: wifi_create_nic failed for ").s(chip.name);
         return fail_cleanup();
@@ -3306,12 +3336,17 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     tmp_nic->dma = nullptr;
     usr::free(tmp_nic);
     d->trans.nic = nic;
+    if (replace) {
+        mvm_mld_destroy(replace->ctx);
+        *replace = radio;
+    }
     if ((chip.is_7260() || chip.is_8265()) && nic->irq_id) {
         // The command and firmware paths poll before wifi_create_nic claims
         // the line. Wake net-srv for RX (including TX replies) only after
         // ownership is established. A failed claim leaves polling enabled.
         d->trans.ack_irq();
-        w32(mmio, kCsrIntMask, kCsrIntBitFhRx | kCsrIntBitSwRx | kCsrIntBitRxPeriodic);
+        w32(mmio, kCsrIntMask, kCsrIntBitFhRx | kCsrIntBitSwRx | kCsrIntBitRxPeriodic |
+            kCsrIntBitSwErr | kCsrIntBitHwErr);
     }
 
     usr::KlogLine(ring).s(d->is_mld ? "iwlmld: " : "iwlmvm: ").s(chip.name)

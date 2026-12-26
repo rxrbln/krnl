@@ -1497,8 +1497,57 @@ uint32_t WifiSta::reconnect(uint32_t now_ms) {
     return state == WifiState::kScanning ? kScanDwellMs : kReconnectMs;
 }
 
+uint32_t WifiSta::recover_radio(uint32_t now_ms) {
+    // Do not send deauth or DELBA to a stopped transport. Keep only
+    // the join target and its credentials for a new authentication.
+    if (!recovering) {
+        pending_connect = reconnect_armed = false;
+        state = WifiState::kError;
+        last_error = "firmware";
+        bss_count = aggregate_len = subframes = 0;
+        eth_rx_head = eth_rx_tail = 0;
+        assoc_id = qos_seq = 0;
+        active_sec = WifiSec::kOpen;
+        pairwise_cipher = group_cipher = WifiCipher::kNone;
+        phy = Phy::Legacy;
+        channel = {};
+        __builtin_memset(bssid, 0, sizeof(bssid));
+        __builtin_memset(ptk, 0, sizeof(ptk));
+        __builtin_memset(gtk, 0, sizeof(gtk));
+        ptk_valid = ptk_fresh = gtk_valid = have_eapol_replay = false;
+        rx_pn_unicast_init_mask = 0;
+        rx_pn_group_init = false;
+        recovering = true;
+        recovery_at = now_ms + 100;
+    }
+    if (!radio_on || !radio.restart) return 0;
+    if (!time_due(now_ms, recovery_at)) return recovery_at - now_ms;
+    // Rate limit failed boots and repeated crashes after a successful boot.
+    if (!recovery_attempts || time_due(now_ms, recovery_window)) {
+        recovery_window = now_ms + 60000;
+        recovery_attempts = 0;
+    }
+    if (recovery_attempts >= 3) return recovery_window - now_ms;
+    ++recovery_attempts;
+    if (!radio.restart(radio)) {
+        const uint32_t delay = 1000u << (recovery_attempts - 1);
+        recovery_at = now_ms + delay;
+        return delay;
+    }
+    recovering = false;
+    state = WifiState::kIdle;
+    last_error = nullptr;
+    cur_freq_mhz = radio.freqs[0];
+    // Let the normal reconnect policy decide whether the user still
+    // wants this network. The firmware restart already delayed the join.
+    reconnect_armed = true;
+    reconnect_ms = now_ms;
+    return reconnect(now_ms);
+}
+
 uint32_t WifiSta::tick(uint32_t now_ms) {
     last_now_ms = now_ms;
+    if (radio.failed && radio.failed(radio.ctx)) return recover_radio(now_ms);
     if (radio.maintain) radio.maintain(radio.ctx, now_ms);
     uint32_t next = radio.fullmac ? tick_fullmac(now_ms) : tick_radio(now_ms);
     auto sooner = [&](uint32_t ms) { if (ms && (!next || ms < next)) next = ms; };
@@ -1582,7 +1631,7 @@ uint32_t WifiSta::tick_radio(uint32_t now_ms) {
 void WifiSta::poll_rx(uint32_t now_ms) {
     last_now_ms = now_ms;
     if (radio.fullmac) (void)radio.fullmac->poll(radio.ctx, *this, now_ms);
-    if (!radio.rx_80211) return;
+    if (!radio.rx_80211 || (radio.failed && radio.failed(radio.ctx))) return;
     for (uint32_t budget = 0; budget < 32u; ++budget) {
         // A missing MPDU can release a whole Block Ack window at once.
         const unsigned queued = (eth_rx_tail - eth_rx_head) & (rx_slots() - 1);

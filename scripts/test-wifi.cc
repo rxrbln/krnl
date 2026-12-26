@@ -140,6 +140,7 @@ struct MockRadio {
     uint16_t cur_freq = 2412;
     uint8_t  bssid[6]{};
     bool     promisc_mgmt = false;
+    MockRadio* replacement = nullptr;
     uint8_t  rates = 0;
     unsigned tx_window = 0;
     std::vector<Frame> tx_log;
@@ -1376,9 +1377,88 @@ void test_reconnect() {
     CHECK(sta.state == WifiState::kIdle);
 }
 
+void test_radio_replacement() {
+    const uint8_t mac[6]{0, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    MockRadio first, next;
+    uint32_t rng = 5, now = 1000;
+    WifiSta sta;
+    init_sta(sta, first, rng, mac);
+    sta.radio.failed = [](void* ctx) { return static_cast<MockRadio*>(ctx)->replacement != nullptr; };
+    sta.radio.restart = [](WifiRadio& r) {
+        r.ctx = static_cast<MockRadio*>(r.ctx)->replacement;
+        return true;
+    };
+    CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("Cafe"), 4, now) == 0);
+    run_ap(sta, first, now, 10000, true);
+    CHECK(sta.link_up());
+
+    // All new traffic, including the scan and authentication, uses the replacement.
+    first.tx_log.clear();
+    first.replacement = &next;
+    CHECK(sta.tick(now) == 100 && !sta.link_up());
+    run_ap(sta, next, now, 10000, true);
+    CHECK(sta.radio.ctx == &next && first.tx_log.empty() && sta.link_up());
+}
+
+void test_recovery() {
+    static const uint16_t channels[]{2412, 5745};
+    struct Test { bool dead = true; unsigned boots = 0, failures = 0; };
+    Test t;
+    WifiRadio radio{};
+    radio.freqs = channels;
+    radio.freq_count = 2;
+    radio.ctx = &t;
+    radio.failed = [](void* p) { return static_cast<Test*>(p)->dead; };
+    radio.restart = [](WifiRadio& r) {
+        auto* p = static_cast<Test*>(r.ctx);
+        p->dead = ++p->boots <= p->failures;
+        return !p->dead;
+    };
+    WifiSta s{};
+    s.init(radio);
+    s.state = WifiState::kConnected;
+    s.want_link = true;
+    s.target_ssid_len = 1;
+    s.have_pmk = s.ptk_valid = s.gtk_valid = true;
+    s.ptk[1] = s.gtk[2] = 1;
+    s.eth_rx_tail = s.aggregate_len = s.subframes = 1;
+    CHECK(s.tick(0xfffffff0u) == 100);
+    CHECK(!s.link_up() && s.want_link && s.have_pmk);
+    CHECK(!s.ptk_valid && !s.gtk_valid && !s.ptk[1] && !s.gtk[2]);
+    CHECK(!s.aggregate_len && !s.eth_rx_tail && !t.boots);
+    CHECK(s.tick(83) == 1);
+    CHECK(s.tick(84) && t.boots == 1 && s.state == WifiState::kScanning);
+    t.dead = true;
+    s.tick(1000);
+    s.disconnect();
+    s.tick(1100);
+    CHECK(t.boots == 2 && s.state == WifiState::kIdle && !s.pending_connect);
+    t.dead = true;
+    s.want_link = true;
+    s.auto_reconnect = false;
+    s.state = WifiState::kConnected;
+    s.tick(1200);
+    s.tick(1300);
+    CHECK(s.state == WifiState::kIdle && !s.pending_connect && t.boots == 3);
+    t.dead = true;
+    t.failures = 10;
+    s.tick(1500);
+    CHECK(s.tick(1600) > 50000 && t.boots == 3);
+    CHECK(s.tick(60100) == 1000 && t.boots == 4);
+    CHECK(s.tick(61100) == 2000 && t.boots == 5);
+    s.set_radio_on(false);
+    CHECK(!s.tick(64000) && t.boots == 5);
+    s.set_radio_on(true);
+    t.failures = 5;
+    s.tick(65000);
+    CHECK(t.boots == 6 && s.state == WifiState::kIdle && !s.recovering);
+}
+
 } // namespace
 
 int main() {
+    test_radio_replacement();
+    test_recovery();
     test_reconnect();
     test_frame_protection();
     test_open_ap();
