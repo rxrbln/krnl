@@ -24,7 +24,6 @@ struct Builder {
     IRFunc* f;
     Block* bb;
     bool big_endian;
-    bool fminmax; // FT_FMINMAX: scalar FMin and FMax, else compares and selects
 
     ::Inst* add(::Inst* i) {
         bb->insts.push(i);
@@ -38,16 +37,9 @@ struct Builder {
     }
     ::Inst* op1(::Op op, u8 ty, ::Inst* a) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a)); }
     ::Inst* op2(::Op op, u8 ty, ::Inst* a, ::Inst* b) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a, b)); }
-    // a < b ? a : b and b < a ? a : b, as FMin and FMax of x86 and of the vector units
-    ::Inst* fmin(::Inst* a, ::Inst* b) {
-        return fminmax ? op2(::Op::FMin, IT_F32, a, b) : fpick(op2(::Op::FLt, IT_W, a, b), a, b);
-    }
-    ::Inst* fmax(::Inst* a, ::Inst* b) {
-        return fminmax ? op2(::Op::FMax, IT_F32, a, b) : fpick(op2(::Op::FLt, IT_W, b, a), a, b);
-    }
-    ::Inst* fpick(::Inst* c, ::Inst* a, ::Inst* b) {
-        return op1(::Op::Bitcast, IT_F32, select(c, op1(::Op::Bitcast, IT_W, a), op1(::Op::Bitcast, IT_W, b)));
-    }
+    // a < b ? a : b and b < a ? a : b (FMM_ORD; rivr lowers on every target and promotes safe clamps to FMM_NUM)
+    ::Inst* fmin(::Inst* a, ::Inst* b) { return op2(::Op::FMin, IT_F32, a, b); }
+    ::Inst* fmax(::Inst* a, ::Inst* b) { return op2(::Op::FMax, IT_F32, a, b); }
     ::Inst* ptrAdd(::Inst* base, i64 off) { return off == 0 ? base : op2(::Op::Add, IT_W, base, c64(off)); }
     ::Inst* loadRaw(u8 ty, u8 size, ::Inst* addr, bool sign = false) {
         ::Inst* i = f->newInst(::Op::Load, ty, bb, IRFunc::zeroLoc, addr);
@@ -229,7 +221,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         f->nparams = 6;
         M.funcs.push(f);
         Block* bEntry = f->newBlock(nullptr);
-        Builder B{f, bEntry, false, (T.features & FT_FMINMAX) != 0};
+        Builder B{f, bEntry, false};
         ::Inst* pxBase = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
         pxBase->imm = 1;
         ::Inst* pitchArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -286,7 +278,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
     const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && full && !T.bigEndian;
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
+    Builder B{f, bEntry, T.bigEndian};
 
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     rtPtr->imm = 0;
@@ -497,7 +489,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     M.funcs.push(f);
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
+    Builder B{f, bEntry, T.bigEndian};
 
     ::Inst* dsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     dsPtr->imm = 0;
@@ -710,7 +702,7 @@ static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     Block* bNext = f->newBlock(nullptr);
     Block* bExit = f->newBlock(nullptr);
 
-    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
+    Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
 
@@ -789,7 +781,7 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
     Block* bBody = f->newBlock(nullptr);
     Block* bExit = f->newBlock(nullptr);
 
-    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
+    Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
 
@@ -915,7 +907,7 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
     M.funcs.push(f);
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
+    Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
 
@@ -1026,7 +1018,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     const bool needSrc1 = blendEn && (uses_src1(b.src_rgb) || uses_src1(b.dst_rgb) || uses_src1(b.src_a) || uses_src1(b.dst_a));
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, false, (T.features & FT_FMINMAX) != 0};
+    Builder B{f, bEntry, false};
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); rtPtr->imm = 0;
     ::Inst* xsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); xsPtr->imm = 1;
     ::Inst* ysPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); ysPtr->imm = 2;

@@ -376,7 +376,7 @@ struct Lane4 {
 struct Builder {
     IRFunc* f;
     Block* bb;
-    bool use_vec, partial, has_fminmax;
+    bool use_vec, partial;
     ::Inst* vl = nullptr;
     ::Inst* scratch = nullptr;
 
@@ -398,20 +398,11 @@ struct Builder {
         return add(f->newConst(static_cast<i64>(bits), IT_F32, bb));
     }
     ::Inst* op1(::Op op, u8 ty, ::Inst* a) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a)); }
-    ::Inst* op2(::Op op, u8 ty, ::Inst* a, ::Inst* b) {
-        // Targets without scalar FMin/FMax (e.g. RISC-V) lower these through
-        // ordered compare and integer masks; float Select has no target support.
-        if (!has_fminmax && !isVecTy(ty) && (ty == IT_F32 || ty == IT_F64) &&
-            (op == ::Op::FMin || op == ::Op::FMax)) {
-            ::Inst* cond = add(f->newInst(::Op::FLt, IT_W, bb, IRFunc::zeroLoc,
-                                          op == ::Op::FMin ? a : b, op == ::Op::FMin ? b : a));
-            ::Inst* mask = op2(::Op::Sub, IT_W, c64(0), cond);
-            ::Inst* ba = op1(::Op::Bitcast, IT_W, a);
-            ::Inst* bbv = op1(::Op::Bitcast, IT_W, b);
-            ::Inst* bits = op2(::Op::Xor, IT_W, bbv, op2(::Op::And, IT_W, op2(::Op::Xor, IT_W, ba, bbv), mask));
-            return op1(::Op::Bitcast, ty, bits);
-        }
-        return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a, b));
+    ::Inst* op2(::Op op, u8 ty, ::Inst* a, ::Inst* b) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a, b)); }
+    ::Inst* fMinMaxNum(::Op op, u8 ty, ::Inst* a, ::Inst* b) {
+        ::Inst* i = f->newInst(op, ty, bb, IRFunc::zeroLoc, a, b);
+        i->imm = FMM_NUM;
+        return add(i);
     }
     ::Inst* load(u8 ty, u8 size, bool sign, ::Inst* addr) {
         ::Inst* i = f->newInst(::Op::Load, ty, bb, IRFunc::zeroLoc, addr);
@@ -672,7 +663,7 @@ static CfShape cf_shape(const Module& m) {
     return s;
 }
 
-static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fminmax, bool is64, const Module& m,
+static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fmm_num, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -716,7 +707,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 syncResume[i] = f->newBlock(nullptr), syncVote[i++] = in.op == gpu::shader::Op::kVoteAny;
     }
 
-    Builder B{f, bEntry, use_vec, partial, has_fminmax};
+    Builder B{f, bEntry, use_vec, partial};
     ::Inst* ctxPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     ctxPtr->imm = 0;
 
@@ -1066,9 +1057,13 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         }
     };
 
-    // As on the GPUs: min and max of a NaN give the other operand, sat of a NaN 0. Not FMin and FMax, whose NaN
-    // results differ by host.
+    // As on the GPUs: min and max of a NaN give the other operand (IEEE minNum/maxNum), sat of a NaN 0.
     auto fMinMax = [&](bool max, const Lane4& a, const Lane4& b) {
+        if (!use_vec && has_fmm_num) {
+            Lane4 r;
+            for (int l = 0; l < 4; ++l) r.v[l] = B.fMinMaxNum(max ? ::Op::FMax : ::Op::FMin, IT_F32, a.v[l], b.v[l]);
+            return r;
+        }
         const Lane4 take = B.iOp2(::Op::Or, max ? B.fCmp(::Op::FLt, a, b) : B.fCmp(::Op::FLt, b, a), B.fCmp(::Op::FNe, a, a));
         return B.i2fBits(B.selectI(take, B.f2iBits(b), B.f2iBits(a)));
     };
@@ -1179,6 +1174,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 };
                 // DMin and DMax as fMinMax: y where it is less (greater) or x is a NaN
                 auto minMaxD = [&](bool max, ::Inst* x, ::Inst* y) -> ::Inst* {
+                    if (has_fmm_num) return B.fMinMaxNum(max ? ::Op::FMax : ::Op::FMin, IT_F64, x, y);
                     ::Inst* take = B.op2(::Op::Or, IT_W, B.op2(::Op::FLt, IT_W, max ? x : y, max ? y : x), B.op2(::Op::FNe, IT_W, x, x));
                     ::Inst* m = B.op2(::Op::Sub, IT_W, B.c64(0), take);
                     ::Inst* r = B.op2(::Op::Or, IT_W, B.op2(::Op::And, IT_W, m, B.op1(::Op::Bitcast, IT_W, y)),
@@ -2099,7 +2095,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 
     const bool use_vec = (T->features & FT_VEC) && T->vec.width(IT_VF32) == 16;
     const bool has_fround = (T->features & FT_FROUND) != 0;
-    const bool has_fminmax = (T->features & FT_FMINMAX) != 0;
+    const bool has_fmm_num = (T->features & FT_FMINMAX) != 0 && (T->fminmaxModes & (1u << FMM_NUM)) != 0;
 
     IRModule M;
     M.wordBits = T->wordBits();
@@ -2137,7 +2133,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
 
     const bool is64 = T->wordBits() == 64;
-    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fminmax, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fmm_num, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
