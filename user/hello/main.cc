@@ -1152,7 +1152,106 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             guard_ok = (rc >= 128);
         }
 
-        usr::queue_exit(ring, (lazy_ok && stack_ok && guard_ok) ? 0u : 1u);
+        // Resident PROT_NONE + restore: data must survive PROT_NONE -> RW while user access traps.
+        bool prot_none_ok = true;
+#if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
+        {
+            uint64_t pva = 0;
+            abi::Sqe pm = usr::make_sqe(abi::OpCode::kMap, 0, 0, 8192, abi::kProtRead | abi::kProtWrite, 95);
+            pm.aux[0] = reinterpret_cast<uintptr_t>(&pva);
+            if (usr::ring_call(ring, pm) != 0 || pva == 0) {
+                prot_none_ok = false;
+            } else {
+                auto* pw = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pva));
+                pw[0] = 0xCAFEBABEu;
+                pw[1024] = 0x12345678u;
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, pva, 8192, 0, 96)) != 0) {
+                    prot_none_ok = false;
+                } else {
+                    const int32_t cpid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 97));
+                    if (cpid == 0) {
+                        volatile uint32_t v = *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pva));
+                        (void)v;
+                        usr::queue_exit(ring, 0u);
+                        abi::sys_ring_enter(&ring, 0);
+                        for (;;) {}
+                    }
+                    int32_t crc = -1;
+                    if (cpid > 0) {
+                        crc = abi::kErrAgain;
+                        while (crc == abi::kErrAgain) {
+                            crc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(cpid), 0, 0, 0, 98));
+                        }
+                    }
+                    if (crc < 128) prot_none_ok = false;
+                    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, pva, 8192,
+                                                           abi::kProtRead | abi::kProtWrite, 99)) != 0 ||
+                        pw[0] != 0xCAFEBABEu || pw[1024] != 0x12345678u) {
+                        prot_none_ok = false;
+                    }
+                }
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, pva, 8192, 0, 100)) != 0) {
+                    prot_none_ok = false;
+                }
+            }
+        }
+#endif
+
+        // 2 MiB Transparent Huge Pages (demand-fault, 2 MiB CoW fork split, partial mprotect/munmap auto-split).
+        bool thp_ok = true;
+#if defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
+        {
+            constexpr uint32_t kTwoMeg = 2u * 1024u * 1024u;
+            const uint32_t thp0 = parse_meminfo_field(ring, "thp=");
+            uint64_t hva = 0;
+            abi::Sqe hm = usr::make_sqe(abi::OpCode::kMap, 0, 0, 2u * kTwoMeg,
+                                        abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 101);
+            hm.aux[0] = reinterpret_cast<uintptr_t>(&hva);
+            if (usr::ring_call(ring, hm) != 0 || hva == 0 || (hva & (kTwoMeg - 1u)) != 0) {
+                thp_ok = false;
+            } else {
+                auto* hp = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(hva));
+                hp[0] = 0xA1B2C3D4u;
+                hp[1024] = 0x11223344u; // page 1
+                hp[kTwoMeg / 4u + 1024] = 0x55667788u; // second 2 MiB huge page
+                const uint32_t thp1 = parse_meminfo_field(ring, "thp=");
+                if (thp1 < thp0 + 2u) thp_ok = false;
+
+                // Fork with 2 MiB huge pages: child writes page 1 (auto-splits CoW), parent stays intact.
+                const int32_t hpid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 102));
+                if (hpid == 0) {
+                    const bool pre_ok = (hp[0] == 0xA1B2C3D4u && hp[1024] == 0x11223344u && hp[kTwoMeg / 4u + 1024] == 0x55667788u);
+                    hp[1024] = 0x99887766u;
+                    const bool post_ok = (hp[0] == 0xA1B2C3D4u && hp[1024] == 0x99887766u);
+                    usr::queue_exit(ring, (pre_ok && post_ok) ? 0u : 1u);
+                    abi::sys_ring_enter(&ring, 0);
+                    for (;;) {}
+                }
+                int32_t hrc = -1;
+                if (hpid > 0) {
+                    hrc = abi::kErrAgain;
+                    while (hrc == abi::kErrAgain) {
+                        hrc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(hpid), 0, 0, 0, 103));
+                    }
+                }
+                if (hrc != 0 || hp[0] != 0xA1B2C3D4u || hp[1024] != 0x11223344u) thp_ok = false;
+
+                // Partial mprotect + re-coalesce + partial munmap auto-split of second 2 MiB page.
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, hva + 8192u, 4096u, abi::kProtRead, 104)) != 0 ||
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, hva + 8192u, 4096u,
+                                                           abi::kProtRead | abi::kProtWrite, 105)) != 0 ||
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, hva + kTwoMeg + 8192u, 4096u, 0, 106)) != 0 ||
+                    hp[kTwoMeg / 4u + 1024] != 0x55667788u) {
+                    thp_ok = false;
+                }
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, hva, 2u * kTwoMeg, 0, 107)) != 0) {
+                    thp_ok = false;
+                }
+            }
+        }
+#endif
+
+        usr::queue_exit(ring, (lazy_ok && stack_ok && guard_ok && prot_none_ok && thp_ok) ? 0u : 1u);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }

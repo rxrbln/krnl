@@ -329,6 +329,7 @@ enum class FdKind : uint8_t {
     kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
     kDevRandom     = 51, // Virtual /dev/random (like /dev/urandom, but waits for a seed that cannot be guessed)
     kProcTrace     = 52, // Frozen system event capture and control
+    kEventSet      = 53, // Persistent epoll-style event set (EventSet)
 };
 
 struct PciDevice {
@@ -550,7 +551,7 @@ struct ServiceEndpoint {
 };
 
 // What a blocked task waits for, when others have to find it by that. Replies use g_req_senders.
-enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition, kSwap, kVcpu };
+enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition, kSwap, kVcpu, kEventSet };
 
 constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
@@ -771,13 +772,36 @@ struct WaitList {
 };
 
 constexpr uint16_t kPollAny = 0xFFFF;
+constexpr uint32_t kPollWaitEventWatch = 1u << 31; // PollWait::task high bit: low 31 bits = 1-based EventWatch index
 
-// One object a blocked task polls. The entries last until the task leaves its wait for any reason.
+// One object a blocked task polls, or a persistent EventWatch entry when task has kPollWaitEventWatch set.
 struct PollWait {
     uint32_t* head;        // of the object's list, nullptr = free
     uint32_t task, events;
     uint32_t next, prev;   // entry + 1, in the list
     uint32_t next_of_task; // entry + 1; of a free one the next free one
+};
+
+struct EventWatch {
+    uint32_t set_id;      // 1-based index into g_event_sets (0 = free)
+    int32_t  fd;          // watched descriptor in owner process
+    uint16_t events;      // requested PollEvents (incl. kPollEdge, kPollOneShot)
+    uint8_t  armed;       // 1 = armed, 0 = disarmed after kPollOneShot
+    uint8_t  in_ready;    // 1 = currently linked in EventSet ready queue
+    uint64_t user_data;
+    uint32_t wait_in;     // 1-based PollWait for primary/read object
+    uint32_t wait_out;    // 1-based PollWait for secondary/write object (socket out pipe)
+    uint32_t ready_prev;  // 1-based index in EventSet ready queue
+    uint32_t ready_next;  // 1-based index in EventSet ready queue (or freelist next when free)
+};
+
+struct EventSet {
+    uint32_t refs;
+    uint32_t owner_slot;
+    uint32_t ready_head;
+    uint32_t ready_tail;
+    uint32_t pollers;     // for polling/nesting this EventSet fd itself
+    kern::Vec<uint32_t> watches; // 1-based EventWatch indices, sorted by fd
 };
 
 struct alignas(64) PerCpu {
@@ -991,6 +1015,7 @@ extern const hal::HalOps* g_hal;
 extern const hal::BootInfo* g_boot;
 extern kern::Pmm g_pmm;
 extern kern::SpinLock g_kern_lock;
+extern volatile uint32_t g_futex_waiter_count;
 enum class TraceMode : uint8_t { Off, Full, Ipc };
 extern TraceMode trace_mode;
 inline bool tracing() { return __builtin_expect(trace_mode != TraceMode::Off, false); }
@@ -1057,8 +1082,11 @@ extern kern::Table<OpenFile> g_open_files;
 extern size_t g_open_files_free;
 extern kern::Table<CapObj> g_cap_objs;
 extern size_t g_fd_limit;
+inline constexpr size_t kHugePageSize = 2u * 1024u * 1024u;
+inline constexpr size_t kHugePages = kHugePageSize / kern::Pmm::kPageSize;
 extern uint32_t g_cow_faults;
 extern uint32_t g_demand_faults;
+extern uint32_t g_thp_faults;
 extern uint32_t g_pt_pages_alloc;
 extern uint32_t g_perf_syscalls;
 extern uint32_t g_perf_opcodes[kPerfOpMax];
@@ -1088,6 +1116,9 @@ extern WaitList* g_waits;
 extern uint32_t g_wait_mask;
 extern kern::Table<PollWait> g_poll_waits;
 extern uint32_t g_poll_waits_free;
+extern kern::Table<EventSet> g_event_sets;
+extern kern::Table<EventWatch> g_event_watches;
+extern uint32_t g_event_watches_free;
 extern kern::Table<Namespace> g_namespaces;
 extern size_t g_bind_limit;
 extern PerCpu g_boot_per_cpu;
@@ -1477,6 +1508,7 @@ uint16_t pipe_events(const FdEntry& fd);
 Readiness* file_readiness(const Task* t, FdEntry& fd, bool* no_memory);
 int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by);
 int32_t handle_poll(Task* t, const abi::Sqe& sqe, bool* should_resched);
+int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_ready(Task* t, const abi::Sqe& sqe);
 bool is_terminal(const FdEntry& fd);
 int32_t handle_file_status(Task* t, const abi::Sqe& sqe);

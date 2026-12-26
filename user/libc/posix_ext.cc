@@ -22,6 +22,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/epoll.h"
 #include "libc/sys/ioctl.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/stat.h"
@@ -747,6 +748,87 @@ int tcsetattr(int fd, int opt, const struct termios* t) {
     const auto cmd = opt == TCSAFLUSH ? abi::TtyControl::kSetAttributesFlush : abi::TtyControl::kSetAttributes;
     abi::TtyAttributes attrs{t->c_lflag, t->c_cc[VMIN]};
     return terminal_error(krnl_libc::tty_control(fd, cmd, &attrs, sizeof(attrs), true));
+}
+
+static uint16_t epoll_to_krnl_events(uint32_t ev) {
+    uint16_t out = 0;
+    if (ev & EPOLLIN)      out |= abi::kPollIn;
+    if (ev & EPOLLOUT)     out |= abi::kPollOut;
+    if (ev & EPOLLHUP)     out |= abi::kPollHup;
+    if (ev & EPOLLET)      out |= abi::kPollEdge;
+    if (ev & EPOLLONESHOT) out |= abi::kPollOneShot;
+    return out;
+}
+
+static uint32_t krnl_to_epoll_events(uint16_t ev) {
+    uint32_t out = 0;
+    if (ev & abi::kPollIn)   out |= EPOLLIN;
+    if (ev & abi::kPollOut)  out |= EPOLLOUT;
+    if (ev & abi::kPollHup)  out |= EPOLLHUP;
+    if (ev & abi::kPollNval) out |= EPOLLERR;
+    return out;
+}
+
+static int epoll_fail(int32_t rc) {
+    switch (rc) {
+        case abi::kErrBadFd:  errno = EBADF;  break;
+        case abi::kErrExists: errno = EEXIST; break;
+        case abi::kErrNoEnt:  errno = ENOENT; break;
+        case abi::kErrNoMem:  errno = ENOMEM; break;
+        case abi::kErrPerm:   errno = EPERM;  break;
+        case abi::kErrIntr:   errno = EINTR;  break;
+        default:              errno = EINVAL; break;
+    }
+    return -1;
+}
+
+int epoll_create1(int flags) {
+    if (flags & ~EPOLL_CLOEXEC) { errno = EINVAL; return -1; }
+    abi::IoRing& ring = krnl_libc::ring();
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kEventSet, 0, 0, 0, abi::kEventSetCreate, 61);
+    sq.aux[0] = (flags & EPOLL_CLOEXEC) ? abi::kOpenCloseOnExec : 0u;
+    const int32_t rc = usr::ring_call(ring, sq);
+    return rc < 0 ? epoll_fail(rc) : rc;
+}
+
+int epoll_create(int size) {
+    if (size <= 0) { errno = EINVAL; return -1; }
+    return epoll_create1(0);
+}
+
+int epoll_ctl(int epfd, int op, int fd, struct epoll_event* event) {
+    uint32_t kop = 0;
+    if (op == EPOLL_CTL_ADD) kop = abi::kEventSetAdd;
+    else if (op == EPOLL_CTL_MOD) kop = abi::kEventSetMod;
+    else if (op == EPOLL_CTL_DEL) kop = abi::kEventSetDel;
+    else { errno = EINVAL; return -1; }
+    if (kop != abi::kEventSetDel && !event) { errno = EFAULT; return -1; }
+    abi::IoRing& ring = krnl_libc::ring();
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(epfd), 0, 0, kop, 62);
+    sq.aux[0] = static_cast<uint64_t>(static_cast<uint32_t>(fd));
+    if (event) {
+        sq.aux[1] = epoll_to_krnl_events(event->events);
+        sq.offset = event->data.u64;
+    }
+    const int32_t rc = usr::ring_call(ring, sq);
+    return rc < 0 ? epoll_fail(rc) : 0;
+}
+
+int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout_ms) {
+    if (!events || maxevents <= 0) { errno = EINVAL; return -1; }
+    abi::EventItem buf[32];
+    const uint32_t cap = maxevents > 32 ? 32u : static_cast<uint32_t>(maxevents);
+    abi::IoRing& ring = krnl_libc::ring();
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(epfd),
+                                reinterpret_cast<uintptr_t>(buf), cap, abi::kEventSetWait, 63);
+    sq.aux[0] = timeout_ms < 0 ? abi::kPollForever : static_cast<uint32_t>(timeout_ms);
+    const int32_t n = usr::ring_call(ring, sq);
+    if (n < 0) return epoll_fail(n);
+    for (int32_t i = 0; i < n; ++i) {
+        events[i].events = krnl_to_epoll_events(buf[i].events);
+        events[i].data.u64 = buf[i].user_data;
+    }
+    return n;
 }
 
 } // extern "C"

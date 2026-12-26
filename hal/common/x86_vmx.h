@@ -37,8 +37,6 @@ struct IntelVmx : Vmcs {
     };
     static constexpr uint64_t kPatReset = 0x0007040600070406ull;
     static constexpr uint32_t kVmcsVpid = 0x0000u;
-    static constexpr uint32_t kProc2Vpid = 1u << 5, kProc2Wbinvd = 1u << 6;
-    static constexpr uint32_t kExitWbinvd = 54u;
     static constexpr uint64_t kCr0Nw = 1ULL << 29, kCr0Cd = 1ULL << 30;
     static constexpr uint32_t kMaxInternalExits = 16u;
 
@@ -88,6 +86,7 @@ struct IntelVmx : Vmcs {
         bool         uses_syscall_msrs = false; // guest entered long mode or touched STAR/LSTAR/CSTAR/SFMASK/KERNEL_GS_BASE
         bool         msr_bitmap_lm = false;     // VMCS_MSR_BITMAP currently points to msr_bitmap_lm_pa
         uint64_t     guest_msrs[kSwitchedCount]{};
+        uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted: info, error code in the upper half
         uintptr_t    dr[4]{};
         uintptr_t    dr6 = 0xFFFF0FF0u;
@@ -101,6 +100,10 @@ struct IntelVmx : Vmcs {
     bool     nx_huge_pages = false;
     bool     vpid_available = false;
     bool     wbinvd_exit = false;
+    bool     rdtscp_available = false;
+    bool     invpcid_available = false;
+    bool     ple_available = false;
+    bool     ept_ad = false;
     bool     true_ctls = false;
     uint32_t vmcs_rev = 0;
     uint64_t ept_vpid_cap = 0;
@@ -117,10 +120,14 @@ struct IntelVmx : Vmcs {
 
     static uintptr_t word(uint64_t v) { return static_cast<uintptr_t>(v); } // a 32-bit guest has no upper halves
 
+    uint64_t eptp(const Vm& vm) const {
+        return (vm.ept_root_pa & kEptAddrMask) | 0x1Eu | (ept_ad ? kEptpAd : 0ULL);
+    }
+
     void invept_vm(const Vm& vm) const {
         if (!(ept_vpid_cap & (1ULL << 20))) return;
         if (ept_vpid_cap & (1ULL << 25)) {
-            const uint64_t desc[2] = {(vm.ept_root_pa & kEptAddrMask) | 0x1Eu, 0};
+            const uint64_t desc[2] = {eptp(vm), 0};
             asm volatile("invept %0, %1" : : "m"(desc), "r"(uintptr_t{1}) : "cc", "memory");
         } else if (ept_vpid_cap & (1ULL << 26)) {
             const uint64_t desc[2] = {0, 0};
@@ -194,6 +201,10 @@ struct IntelVmx : Vmcs {
         nx_huge_pages = false;
         vpid_available = false;
         wbinvd_exit = false;
+        rdtscp_available = false;
+        invpcid_available = false;
+        ple_available = false;
+        ept_ad = false;
         ept_vpid_cap = 0;
         msr_bitmap_pa = 0;
         msr_bitmap_lm_pa = 0;
@@ -215,9 +226,13 @@ struct IntelVmx : Vmcs {
             ept_available = (allowed1 & kProc2Ept) != 0u;
             unrestricted_guest = (allowed1 & kProc2Unrestricted) != 0u;
             wbinvd_exit = (allowed1 & kProc2Wbinvd) != 0u;
+            rdtscp_available = (allowed1 & kProc2Rdtscp) != 0u;
+            invpcid_available = ept_available && (allowed1 & kProc2Invpcid) != 0u;
+            ple_available = (allowed1 & kProc2Ple) != 0u;
             if (ept_available || (allowed1 & kProc2Vpid)) ept_vpid_cap = rdmsr(kMsrVmxEptCap);
             vpid_available = (allowed1 & kProc2Vpid) != 0u && (ept_vpid_cap & (1ULL << 32)) != 0ULL &&
                              (ept_vpid_cap & (1ULL << 42)) != 0ULL;
+            ept_ad = ept_available && (ept_vpid_cap & (1ULL << 21)) != 0ULL;
             const bool has_2m = ept_available && (ept_vpid_cap & (1ULL << 16)) != 0ULL;
             large_pages = has_2m;
             nx_huge_pages = has_2m && !safe_large_pages();
@@ -233,6 +248,7 @@ struct IntelVmx : Vmcs {
         memset(bitmap, 0xFF, 4096u);
         const uint32_t passed[] = {hw::kMsrSysenterCs, hw::kMsrSysenterEsp, hw::kMsrSysenterEip, hw::kMsrFsBase, hw::kMsrGsBase};
         for (const uint32_t msr : passed) pass_msr(bitmap, msr);
+        if (rdtscp_available) pass_msr(bitmap, hw::kMsrTscAux);
         const uint32_t exitc = adjust_ctl(kExitDebug | (kHost64 ? kExitHost64 : 0u) | kExitSavePat | kExitLoadPat | kExitSaveEfer | kExitLoadEfer,
                                           true_ctls ? kMsrVmxTrueExitCtls : kMsrVmxExitCtls);
         const uint32_t entryc = entry_ctls(0);
@@ -573,7 +589,9 @@ struct IntelVmx : Vmcs {
         const uint32_t proc = adjust_ctl(kProcHlt | kProcMwait | kProcRdpmc | kProcMovDr | kProcIo | kProcMsrBitmap | kProcMonitor | kProcSecondary | (ept_available ? 0u : kProcInvlpg),
                                          true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls);
         const uint32_t want_proc2 = (ept_available ? kProc2Ept : 0u) | (unrestricted_guest ? kProc2Unrestricted : 0u) |
-                                    (vpid_available ? kProc2Vpid : 0u) | (wbinvd_exit ? kProc2Wbinvd : 0u);
+                                    (vpid_available ? kProc2Vpid : 0u) | (wbinvd_exit ? kProc2Wbinvd : 0u) |
+                                    (rdtscp_available ? kProc2Rdtscp : 0u) | (invpcid_available ? kProc2Invpcid : 0u) |
+                                    (ple_available ? kProc2Ple : 0u);
         const uint32_t proc2 = !(proc & kProcSecondary) ? 0u : adjust_ctl(want_proc2, kMsrVmxProcCtls2);
         const uint32_t exitc = adjust_ctl(kExitDebug | (kHost64 ? kExitHost64 : 0u) | kExitSavePat | kExitLoadPat | kExitSaveEfer | kExitLoadEfer,
                                           true_ctls ? kMsrVmxTrueExitCtls : kMsrVmxExitCtls);
@@ -582,6 +600,10 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsPinCtls, pin);
         vmwrite(kVmcsProcCtls, proc);
         vmwrite(kVmcsProcCtls2, proc2);
+        if (proc2 & kProc2Ple) {
+            vmwrite(kVmcsPleGap, 128u);
+            vmwrite(kVmcsPleWindow, 4096u);
+        }
         vmwrite(kVmcsExitCtls, exitc);
         vmwrite(kVmcsEntryCtls, entryc);
         vmwrite(kVmcsMsrBitmap, msr_bitmap_pa);
@@ -589,8 +611,8 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsEntryMsrLoadCount, 0u);
         vmwrite(kVmcsExitMsrLoadCount, 0u);
         vmwrite(kVmcsGuestPat, kPatReset);
-        // EPTP: WB (6) | 4-level walk ((4-1) << 3 = 0x18)
-        vmwrite(kVmcsEptp, (vm.ept_root_pa & kEptAddrMask) | 0x1Eu);
+        // EPTP: WB (6) | 4-level walk ((4-1) << 3 = 0x18) | optional EPT A/D (bit 6)
+        vmwrite(kVmcsEptp, eptp(vm));
         vmwrite(kVmcsLinkPtr, 0xFFFFFFFFFFFFFFFFULL);
 
         // Default 16-bit real-mode guest state
@@ -855,8 +877,12 @@ private:
         write_host_state(vcpu, cpu, host_fs_base);
         const bool window = (io->flags & abi::kVmRunIrqWindow) != 0;
         uint32_t internal_exits = 0;
-        uint64_t host_kgs = 0;
+        uint64_t host_kgs = 0, host_tsc_aux = 0;
         bool syscall_msrs_loaded = false, entered = false;
+        if (rdtscp_available) {
+            host_tsc_aux = rdmsr(hw::kMsrTscAux);
+            if (vcpu.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, vcpu.tsc_aux);
+        }
         for (;;) {
             if (window && vcpu.vm86_emul && irq_ready(vcpu)) {
                 io->exit = abi::VmExit{};
@@ -915,6 +941,10 @@ private:
                 io->exit.reason = abi::kVmExitIntr;
                 break;
             }
+        }
+        if (rdtscp_available) {
+            vcpu.tsc_aux = rdmsr(hw::kMsrTscAux);
+            if (vcpu.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, host_tsc_aux);
         }
         if constexpr (kHost64) {
             if (syscall_msrs_loaded) {
@@ -1056,6 +1086,10 @@ private:
         }
         case kExitExtInt:
         case kExitIntrWindow:
+            out->reason = abi::kVmExitIntr;
+            return false;
+        case kExitPause:
+            (void)finish_insn();
             out->reason = abi::kVmExitIntr;
             return false;
         case kExitTripleFault:

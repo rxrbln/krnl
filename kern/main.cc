@@ -19,6 +19,7 @@ kern::Pmm g_pmm;
 // Heavy non-shared work (DynamicElfStage copy, kern::load_elf, UART kwrite) runs
 // with g_kern_lock released.
 kern::SpinLock g_kern_lock;
+volatile uint32_t g_futex_waiter_count = 0u;
 kern::SpinLock g_shm_lock;
 kern::SpinLock g_klog_lock;
 uintptr_t g_kern_lock_spins = 0;
@@ -278,6 +279,7 @@ int32_t FdTable::add(const FdEntry& e, size_t lowest) {
 }
 uint32_t g_cow_faults = 0;
 uint32_t g_demand_faults = 0;
+uint32_t g_thp_faults = 0;
 uint32_t g_pt_pages_alloc = 0;
 uint32_t g_perf_syscalls = 0;
 uint32_t g_perf_opcodes[kPerfOpMax]{};
@@ -340,6 +342,9 @@ WaitList* g_waits = nullptr;
 uint32_t g_wait_mask = 0;
 kern::Table<PollWait> g_poll_waits;
 uint32_t g_poll_waits_free = 0; // entry + 1
+kern::Table<EventSet> g_event_sets;
+kern::Table<EventWatch> g_event_watches;
+uint32_t g_event_watches_free = 0; // entry + 1
 const Task& process_of(const Task* t) { return t->is_thread ? g_tasks[t->vm_slot] : *t; }
 
 // at is a time of timer_now(), 0 for none.
@@ -571,7 +576,7 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
                           op == abi::OpCode::kTtyControl || op == abi::OpCode::kIsatty);
     // kVmRun comes again by itself: after an interrupt of the host, or once its vCPU has an interrupt to take
     if (res == abi::kErrAgain && (op == abi::OpCode::kVm ||
-        (*should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || op == abi::OpCode::kSwap || t->blocked_space_svc1 || t->cpu_probe_restore)))) {
+        (*should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || op == abi::OpCode::kEventSet || op == abi::OpCode::kSwap || t->blocked_space_svc1 || t->cpu_probe_restore)))) {
         *retry_in_place = true;
         return res;
     }

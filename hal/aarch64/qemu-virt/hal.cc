@@ -822,28 +822,57 @@ uint64_t* next_table(uint64_t& e, bool allocate) {
     return reinterpret_cast<uint64_t*>(phys_ptr(e & 0x0000FFFFFFFFF000ULL));
 }
 
-uint64_t* walk_or_alloc_l3_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+uint64_t* walk_or_alloc_l2_entry(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
     const size_t l1_off = static_cast<size_t>(off >> 30); // user window, then device window
     const size_t l2_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
-    const size_t l3_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
     uint64_t* l2 = next_table(r->l1[kUserL1First + l1_off], allocate);
-    if (!l2) return nullptr;
-    uint64_t* l3 = next_table(l2[l2_idx], allocate);
-    return l3 ? &l3[l3_idx] : nullptr;
+    return l2 ? &l2[l2_idx] : nullptr;
+}
+
+// Break-before-make split of a 2 MiB L2 block descriptor into 512 4 KiB L3 page descriptors.
+bool split_huge_l2(hal::AspaceId aspace, uint64_t& l2e, hal::VirtAddr va) {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page) return false;
+    const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+    if (pt_pa == 0) return false;
+    const uint64_t base_pa = l2e & 0x0000FFFFFFE00000ULL;
+    const uint64_t leaf_flags = (l2e & ~0x0000FFFFFFFFF000ULL) | kDescPage;
+    auto* l3 = reinterpret_cast<uint64_t*>(phys_ptr(pt_pa));
+    for (size_t i = 0; i < 512; ++i) {
+        l3[i] = (base_pa + static_cast<uint64_t>(i) * 4096ULL) | leaf_flags;
+    }
+    const uint64_t tlbi_arg = (static_cast<uint64_t>(aspace) << 48) |
+                              ((static_cast<uint64_t>(va & ~0x1FFFFFULL) >> 12) & 0xFFFFFFFFFFFULL);
+    l2e = 0;
+    asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
+    l2e = static_cast<uint64_t>(pt_pa) | kDescValid | kDescTable;
+    asm volatile("dsb ishst; isb" ::: "memory");
+    return true;
+}
+
+uint64_t* walk_or_alloc_l3_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+    uint64_t* l2e = walk_or_alloc_l2_entry(aspace, va, allocate);
+    if (!l2e) return nullptr;
+    if ((*l2e & (kDescValid | kDescTable)) == kDescValid) {
+        if (!allocate || !split_huge_l2(aspace, *l2e, va)) return nullptr;
+    }
+    uint64_t* l3 = next_table(*l2e, allocate);
+    return l3 ? &l3[static_cast<size_t>((static_cast<uint64_t>(va - kUserVirtBase) >> 12) & 0x1FFu)] : nullptr;
 }
 
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return;
-    // User and device window: free every L3 and L2 below the root.
+    // User and device window: free every L3 table and L2 table below the root (skipping 2 MiB L2 blocks).
     for (size_t e = kUserL1First; e < kDevL1First + kDevL1Count; ++e) {
         if ((r->l1[e] & (kDescValid | kDescTable)) != (kDescValid | kDescTable)) continue;
         uint64_t* l2 = reinterpret_cast<uint64_t*>(phys_ptr(r->l1[e] & 0x0000FFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {
-            if ((l2[d] & kDescValid) != 0) free_table(static_cast<hal::PhysAddr>(l2[d] & 0x0000FFFFFFFFF000ULL));
+            if ((l2[d] & (kDescValid | kDescTable)) == (kDescValid | kDescTable)) {
+                free_table(static_cast<hal::PhysAddr>(l2[d] & 0x0000FFFFFFFFF000ULL));
+            }
         }
         free_table(ptr_phys(l2));
     }
@@ -875,22 +904,91 @@ void coproc_tlbi(uint32_t asid, uint64_t va, uint64_t bytes) {
 }
 #endif
 
+uint64_t encode_user_desc(hal::PhysAddr pa, uint32_t flags, bool huge) {
+    uint64_t attr = (flags & hal::kMapDevice)
+        ? ((flags & hal::kMapWriteCombine) ? (kAttrNc | kShInner) : kAttrDev)
+        : ((uncached_ram(pa) ? kAttrNc : kAttrNorm) | kShInner);
+    const uint64_t kind = huge ? kDescValid : (kDescValid | kDescPage);
+    if ((flags & hal::kMapProtNone) != 0) {
+        return pa | kind | attr | (1ULL << 7) | kAf | kNg | kPxn | kUxn; // AP=EL1 RO (no EL0 access), UXN
+    }
+    const uint64_t ap = (flags & hal::kMapWrite) ? kApEl0Rw : kApEl0Ro;
+    uint64_t pte = pa | kind | attr | ap | kAf | kNg | kPxn;
+    if ((flags & hal::kMapExec) == 0) pte |= kUxn;
+    return pte;
+}
+
+uint32_t decode_user_desc_flags(uint64_t pte, bool huge) {
+    uint32_t f = huge ? hal::kMapHuge : 0u;
+    if ((pte & (1ULL << 6)) == 0) return f | hal::kMapProtNone;
+    f |= hal::kMapRead;
+    if ((pte & (1ULL << 7)) == 0) f |= hal::kMapWrite;
+    if ((pte & kUxn) == 0) f |= hal::kMapExec;
+    if ((pte & (7ULL << 2)) == kAttrDev) f |= hal::kMapDevice;
+    if ((pte & (7ULL << 2)) == kAttrNc && !uncached_ram(pte & 0x0000FFFFFFFFF000ULL))
+        f |= hal::kMapDevice | hal::kMapWriteCombine;
+    return f;
+}
+
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace, va, false);
-    if (!pte_ptr || (*pte_ptr & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
-    const uint64_t pte = *pte_ptr;
-    if ((pte & (1ULL << 6)) == 0) return false;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & 0x0000FFFFFFFFF000ULL);
-    if (out_flags) {
-        uint32_t f = hal::kMapRead;
-        if ((pte & (1ULL << 7)) == 0) f |= hal::kMapWrite;
-        if ((pte & kUxn) == 0) f |= hal::kMapExec;
-        if ((pte & (7ULL << 2)) == kAttrDev) f |= hal::kMapDevice;
-        if ((pte & (7ULL << 2)) == kAttrNc && !uncached_ram(pte & 0x0000FFFFFFFFF000ULL))
-            f |= hal::kMapDevice | hal::kMapWriteCombine;
-        *out_flags = f;
+    const uint64_t* l2e = walk_or_alloc_l2_entry(aspace, va, false);
+    if (!l2e || (*l2e & kDescValid) == 0) return false;
+    if ((*l2e & kDescTable) == 0) {
+        if (out_pa) *out_pa = static_cast<hal::PhysAddr>((*l2e & 0x0000FFFFFFE00000ULL) | (va & 0x1FF000ULL));
+        if (out_flags) *out_flags = decode_user_desc_flags(*l2e, true);
+        return true;
     }
+    const auto* l3 = reinterpret_cast<const uint64_t*>(phys_ptr(*l2e & 0x0000FFFFFFFFF000ULL));
+    const uint64_t pte = l3[static_cast<size_t>((static_cast<uint64_t>(va - kUserVirtBase) >> 12) & 0x1FFu)];
+    if ((pte & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & 0x0000FFFFFFFFF000ULL);
+    if (out_flags) *out_flags = decode_user_desc_flags(pte, false);
+    return true;
+}
+
+bool l3_is_empty(const uint64_t* l3) {
+    for (size_t i = 0; i < 512; ++i) if ((l3[i] & kDescValid) != 0) return false;
+    return true;
+}
+
+bool aspace_map_huge(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((va & 0x1FFFFFULL) != 0 || (pa & 0x1FFFFFULL) != 0) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
+    if (!g_aspaces.get(aspace)) return false;
+    if (flags != 0 && pa == 0) {
+        const uint64_t* l2e = walk_or_alloc_l2_entry(aspace, va, false);
+        if (!l2e || (*l2e & kDescValid) == 0) return true;
+        if ((*l2e & kDescTable) == 0) return false;
+        return l3_is_empty(reinterpret_cast<const uint64_t*>(phys_ptr(*l2e & 0x0000FFFFFFFFF000ULL)));
+    }
+    uint64_t* l2e = walk_or_alloc_l2_entry(aspace, va, flags != 0);
+    if (!l2e) return (flags == 0);
+    const uint64_t tlbi_arg = (static_cast<uint64_t>(aspace) << 48) |
+                              ((static_cast<uint64_t>(va) >> 12) & 0xFFFFFFFFFFFULL);
+    if (flags == 0) {
+        if ((*l2e & kDescValid) == 0) return true;
+        if ((*l2e & kDescTable) != 0) return false; // split into L3 table
+        *l2e = 0;
+        asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
+        return true;
+    }
+    hal::PhysAddr reclaim_l3 = 0;
+    if ((*l2e & kDescValid) != 0) {
+        if ((*l2e & kDescTable) != 0) {
+            const hal::PhysAddr l3_pa = static_cast<hal::PhysAddr>(*l2e & 0x0000FFFFFFFFF000ULL);
+            if (!l3_is_empty(reinterpret_cast<const uint64_t*>(phys_ptr(l3_pa)))) return false;
+            reclaim_l3 = l3_pa;
+            // Break-before-make when replacing an L3 table descriptor with an L2 block descriptor.
+            *l2e = 0;
+            asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
+        } else if ((*l2e & 0x0000FFFFFFE00000ULL) != pa) {
+            return false;
+        }
+    }
+    *l2e = encode_user_desc(pa, flags, true);
+    asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
+    if (reclaim_l3) free_table(reclaim_l3);
     return true;
 }
 
@@ -901,6 +999,13 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     const uint64_t tlbi_arg = (static_cast<uint64_t>(aspace) << 48) |
                               ((static_cast<uint64_t>(va) >> 12) & 0xFFFFFFFFFFFULL);
+    uint64_t* l2e = walk_or_alloc_l2_entry(aspace, va, flags != 0);
+    if (!l2e) return (flags == 0);
+    if ((*l2e & kDescValid) == 0) {
+        if (flags == 0) return true;
+    } else if ((*l2e & kDescTable) == 0) {
+        if (!split_huge_l2(aspace, *l2e, va)) return false;
+    }
     uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace, va, flags != 0);
     if (!pte_ptr) return (flags == 0);
     if (flags == 0) {
@@ -909,14 +1014,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         return true;
     }
 
-    uint64_t attr = (flags & hal::kMapDevice)
-        ? ((flags & hal::kMapWriteCombine) ? (kAttrNc | kShInner) : kAttrDev)
-        : ((uncached_ram(pa) ? kAttrNc : kAttrNorm) | kShInner);
-    uint64_t ap = (flags & hal::kMapWrite) ? kApEl0Rw : kApEl0Ro;
-    uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf | kNg | kPxn;
-    if ((flags & hal::kMapExec) == 0) pte |= kUxn;
-
-    *pte_ptr = pte;
+    *pte_ptr = encode_user_desc(pa, flags, false);
     asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
     return true;
 }
@@ -1148,13 +1246,21 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     Cpu& me = this_cpu();
     const hal::AspaceId aspace = me.loaded_aspace;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace, va & ~0xFFFULL, false);
-    if (!pte_ptr) return false;
-    const uint64_t pte = *pte_ptr;
-    if ((pte & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
-    if ((pte & (1ULL << 6)) == 0) return false; // AP[1]=0 means EL1-only
-    if (write && (pte & (1ULL << 7)) != 0) return false; // AP[2]=1 means read-only
-    *out_pa = pte & 0x0000FFFFFFFFF000ULL;
+    const uint64_t* l2e = walk_or_alloc_l2_entry(aspace, va & ~0xFFFULL, false);
+    if (!l2e || (*l2e & kDescValid) == 0) return false;
+    uint64_t leaf = *l2e;
+    hal::PhysAddr page_pa = 0;
+    if ((leaf & kDescTable) == 0) {
+        page_pa = (leaf & 0x0000FFFFFFE00000ULL) | (va & 0x1FF000ULL);
+    } else {
+        const auto* l3 = reinterpret_cast<const uint64_t*>(phys_ptr(leaf & 0x0000FFFFFFFFF000ULL));
+        leaf = l3[static_cast<size_t>((static_cast<uint64_t>((va & ~0xFFFULL) - kUserVirtBase) >> 12) & 0x1FFu)];
+        if ((leaf & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
+        page_pa = leaf & 0x0000FFFFFFFFF000ULL;
+    }
+    if ((leaf & (1ULL << 6)) == 0) return false; // AP[1]=0 means EL1-only (incl. kMapProtNone)
+    if (write && (leaf & (1ULL << 7)) != 0) return false; // AP[2]=1 means read-only
+    *out_pa = page_pa;
     return true;
 }
 
@@ -2097,6 +2203,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .kexec = kexec,
         .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
+        .aspace_map_huge = aspace_map_huge,
+        .prot_none_supported = true,
         .rtc_unix_secs = (kRaspi || kRk3326 || kAppleSilicon) ? nullptr
                        : kPine   ? +[]() -> uint64_t {
                              return hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);

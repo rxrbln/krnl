@@ -47,11 +47,10 @@ WaitList& wait_list(WaitOn kind, uint64_t id) {
     return g_waits[static_cast<uint32_t>(h >> 32) & g_wait_mask];
 }
 
-// Has to be undone by end_poll_waits() unless the task blocks.
-bool add_poll_wait(Task& t, uint32_t& head, uint16_t events) {
+static uint32_t alloc_poll_wait(uint32_t& head, uint32_t task_or_watch, uint16_t events, uint32_t next_of_task) {
     if (g_poll_waits_free == 0) {
         const size_t first = g_poll_waits.size();
-        if (!g_poll_waits.reserve(first + 1u)) return false;
+        if (!g_poll_waits.reserve(first + 1u)) return 0;
         for (size_t i = g_poll_waits.size(); i > first; --i) {
             g_poll_waits[i - 1u].next_of_task = g_poll_waits_free;
             g_poll_waits_free = static_cast<uint32_t>(i);
@@ -60,34 +59,155 @@ bool add_poll_wait(Task& t, uint32_t& head, uint16_t events) {
     const uint32_t at = g_poll_waits_free;
     PollWait& w = g_poll_waits[at - 1u];
     g_poll_waits_free = w.next_of_task;
-    w = PollWait{&head, t.slot, events, head, 0, t.poll_waits};
+    w = PollWait{&head, task_or_watch, events, head, 0, next_of_task};
     if (head) g_poll_waits[head - 1u].prev = at;
-    head = t.poll_waits = at;
+    head = at;
+    return at;
+}
+
+static void unlink_poll_wait(uint32_t at) {
+    if (at == 0) return;
+    PollWait& w = g_poll_waits[at - 1u];
+    (w.prev ? g_poll_waits[w.prev - 1u].next : *w.head) = w.next;
+    if (w.next) g_poll_waits[w.next - 1u].prev = w.prev;
+    w = PollWait{nullptr, 0, 0, 0, 0, g_poll_waits_free};
+    g_poll_waits_free = at;
+}
+
+// Has to be undone by end_poll_waits() unless the task blocks.
+bool add_poll_wait(Task& t, uint32_t& head, uint16_t events) {
+    const uint32_t at = alloc_poll_wait(head, t.slot, events, t.poll_waits);
+    if (at == 0) return false;
+    t.poll_waits = at;
     return true;
 }
 
 void end_poll_waits(Task& t) {
     while (const uint32_t at = t.poll_waits) {
-        PollWait& w = g_poll_waits[at - 1u];
-        (w.prev ? g_poll_waits[w.prev - 1u].next : *w.head) = w.next;
-        if (w.next) g_poll_waits[w.next - 1u].prev = w.prev;
-        t.poll_waits = w.next_of_task;
-        w = PollWait{nullptr, 0, 0, 0, 0, g_poll_waits_free};
-        g_poll_waits_free = at;
+        t.poll_waits = g_poll_waits[at - 1u].next_of_task;
+        unlink_poll_wait(at);
     }
 }
 
-// Wakes the tasks that poll for one of the events; they look again.
-void wake_pollers(uint32_t& head, uint16_t events) {
+static void event_watch_mark_ready(uint32_t wid, uint32_t depth);
+
+// Wakes the tasks that poll for one of the events (and queues persistent EventWatches in O(1)).
+void wake_pollers_depth(uint32_t& head, uint16_t events, uint32_t depth) {
     for (uint32_t at = head; at != 0;) {
         const PollWait& w = g_poll_waits[at - 1u];
-        const uint32_t slot = w.task;
+        const uint32_t tag = w.task;
         const bool wanted = (w.events & events) != 0;
         at = w.next;
         if (!wanted) continue;
-        while (at != 0 && g_poll_waits[at - 1u].task == slot) at = g_poll_waits[at - 1u].next;
-        g_tasks[slot].set_state(TaskState::kRunnable);
-        kick_idle_cpu_for(slot);
+        if ((tag & kPollWaitEventWatch) != 0u) {
+            event_watch_mark_ready(tag & ~kPollWaitEventWatch, depth);
+            continue;
+        }
+        while (at != 0 && g_poll_waits[at - 1u].task == tag) at = g_poll_waits[at - 1u].next;
+        g_tasks[tag].set_state(TaskState::kRunnable);
+        kick_idle_cpu_for(tag);
+    }
+}
+
+void wake_pollers(uint32_t& head, uint16_t events) {
+    wake_pollers_depth(head, events, 0);
+}
+
+static void event_watch_ready_unlink(EventSet& set, uint32_t wid) {
+    EventWatch& ew = g_event_watches[wid - 1u];
+    if (!ew.in_ready) return;
+    if (ew.ready_prev) g_event_watches[ew.ready_prev - 1u].ready_next = ew.ready_next;
+    else set.ready_head = ew.ready_next;
+    if (ew.ready_next) g_event_watches[ew.ready_next - 1u].ready_prev = ew.ready_prev;
+    else set.ready_tail = ew.ready_prev;
+    ew.ready_prev = ew.ready_next = 0;
+    ew.in_ready = 0;
+}
+
+static void event_watch_ready_push(EventSet& set, uint32_t wid) {
+    EventWatch& ew = g_event_watches[wid - 1u];
+    if (ew.in_ready) return;
+    ew.ready_prev = set.ready_tail;
+    ew.ready_next = 0;
+    if (set.ready_tail) g_event_watches[set.ready_tail - 1u].ready_next = wid;
+    else set.ready_head = wid;
+    set.ready_tail = wid;
+    ew.in_ready = 1;
+}
+
+static void event_watch_mark_ready(uint32_t wid, uint32_t depth) {
+    if (wid == 0 || wid > g_event_watches.size()) return;
+    EventWatch& ew = g_event_watches[wid - 1u];
+    if (ew.set_id == 0 || !ew.armed || ew.set_id > g_event_sets.size()) return;
+    EventSet& set = g_event_sets[ew.set_id - 1u];
+    if (set.refs == 0) return;
+    event_watch_ready_push(set, wid);
+    for_waiters(WaitOn::kEventSet, ew.set_id, [](Task& wt) {
+        wt.set_state(TaskState::kRunnable);
+        kick_idle_cpu_for(wt.slot);
+        return true;
+    });
+    if (set.pollers != 0 && depth < 4u) wake_pollers_depth(set.pollers, abi::kPollIn, depth + 1u);
+}
+
+static void event_watch_unlink_waits(EventWatch& ew) {
+    unlink_poll_wait(ew.wait_in);
+    unlink_poll_wait(ew.wait_out);
+    ew.wait_in = ew.wait_out = 0;
+}
+
+static void event_watch_free(EventSet& set, uint32_t wid) {
+    EventWatch& ew = g_event_watches[wid - 1u];
+    event_watch_unlink_waits(ew);
+    event_watch_ready_unlink(set, wid);
+    ew = EventWatch{};
+    ew.ready_next = g_event_watches_free;
+    g_event_watches_free = wid;
+}
+
+static void event_set_retain(uint32_t set_id) {
+    if (set_id > 0 && set_id <= g_event_sets.size() && g_event_sets[set_id - 1u].refs > 0) {
+        ++g_event_sets[set_id - 1u].refs;
+    }
+}
+
+static void event_set_release(uint32_t set_id) {
+    if (set_id == 0 || set_id > g_event_sets.size()) return;
+    EventSet& set = g_event_sets[set_id - 1u];
+    if (set.refs == 0 || --set.refs != 0) return;
+    wake_pollers(set.pollers, kPollAny);
+    for_waiters(WaitOn::kEventSet, set_id, [](Task& wt) {
+        wt.set_state(TaskState::kRunnable);
+        kick_idle_cpu_for(wt.slot);
+        return true;
+    });
+    for (uint32_t wid : set.watches) event_watch_free(set, wid);
+    set.watches.release();
+    set.ready_head = set.ready_tail = 0;
+    set.owner_slot = 0;
+}
+
+static size_t event_set_find_watch(const EventSet& set, int32_t fd) {
+    size_t lo = 0, hi = set.watches.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (g_event_watches[set.watches[mid] - 1u].fd < fd) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// Auto-detaches a closed descriptor from all EventSets owned by process `p`.
+static void event_sets_detach_fd(const Task& p, int32_t fd) {
+    for (size_t i = 0; i < g_event_sets.size(); ++i) {
+        EventSet& set = g_event_sets[i];
+        if (set.refs == 0 || set.owner_slot != p.slot || set.watches.empty()) continue;
+        const size_t pos = event_set_find_watch(set, fd);
+        if (pos < set.watches.size() && g_event_watches[set.watches[pos] - 1u].fd == fd) {
+            const uint32_t wid = set.watches[pos];
+            set.watches.erase(pos);
+            event_watch_free(set, wid);
+        }
     }
 }
 
@@ -95,6 +215,7 @@ void Task::set_state(TaskState s, uint64_t submitted) {
     if (ending && (s == TaskState::kRunnable || s == TaskState::kBlocked)) return;
     if (poll_waits != 0 && s != TaskState::kBlocked) end_poll_waits(*this);
     if (wait_kind != WaitOn::kNothing) {
+        if (wait_kind == WaitOn::kFutex) __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE);
         WaitList& l = wait_list(wait_kind, wait_id);
         (wait_prev ? g_tasks[wait_prev - 1u].wait_next : l.first) = wait_next;
         (wait_next ? g_tasks[wait_next - 1u].wait_prev : l.last) = wait_prev;
@@ -160,6 +281,7 @@ void Task::set_rt_prio(uint8_t value) {
 void Task::wait_on(WaitOn kind, uint64_t id) {
     set_state(TaskState::kBlocked);
     if (ending) return;
+    if (kind == WaitOn::kFutex) __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST);
     WaitList& l = wait_list(kind, id);
     wait_kind = kind;
     wait_id = id;
@@ -494,9 +616,10 @@ void vm_release(uint32_t vm_id) {
     dead.vcpus.release();
 }
 
-// Counts a copied pipe, socket pair, capability, or VM descriptor.
+// Counts a copied pipe, socket pair, capability, event set, or VM descriptor.
 void retain_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kCap) { cap_retain(fd.service_idx); return; }
+    if (fd.kind == FdKind::kEventSet) { event_set_retain(fd.service_idx); return; }
     if (fd.kind == FdKind::kVm) {
         if (fd.service_idx > 0 && fd.service_idx < g_vms.size()) ++g_vms[fd.service_idx].refs;
         return;
@@ -507,9 +630,10 @@ void retain_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kSocket) { if (Pipe* out = active_pipe(fd.server_fid)) ++out->write_open; }
 }
 
-// Closes the pipe ends, capability, or VM behind a descriptor.
+// Closes the pipe ends, capability, event set, or VM behind a descriptor.
 void close_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kCap) { cap_release(fd.service_idx); return; }
+    if (fd.kind == FdKind::kEventSet) { event_set_release(fd.service_idx); return; }
     if (fd.kind == FdKind::kVm) {
         vm_release(fd.service_idx);
         return;
@@ -705,6 +829,7 @@ void notify_service_close(Task& t, size_t fd_idx) {
 
 // Closes what a descriptor names; tasks that poll it look again.
 void close_entry(Task& t, size_t fd_idx) {
+    event_sets_detach_fd(process_of(&t), static_cast<int32_t>(fd_idx));
     const FdEntry& fd = t.fds[fd_idx];
     if (fd.file != 0) wake_pollers(g_open_files[fd.file].ready.pollers, kPollAny);
     if (is_pipe(fd)) {
@@ -715,7 +840,7 @@ void close_entry(Task& t, size_t fd_idx) {
     } else {
         (void)release_open(fd);
         if (fd.kind == FdKind::kDevKcons) kcons_release(static_cast<int32_t>(t.pid));
-        if (fd.kind == FdKind::kCap || fd.kind == FdKind::kVm) close_pipe_fd(fd);
+        if (fd.kind == FdKind::kCap || fd.kind == FdKind::kVm || fd.kind == FdKind::kEventSet) close_pipe_fd(fd);
     }
 }
 
@@ -757,6 +882,48 @@ Readiness* file_readiness(const Task* t, FdEntry& fd, bool* no_memory) {
     return &r;
 }
 
+static uint16_t eval_fd_readiness(Task* t, FdTable& fds, int32_t fd_num, uint32_t*& list, uint32_t*& out_list,
+                                  uint64_t* answer_by, bool* no_memory) {
+    list = out_list = nullptr;
+    *no_memory = false;
+    if (fd_num < 0 || !fds.open(static_cast<uint32_t>(fd_num))) return abi::kPollNval;
+    FdEntry& fd = fds[static_cast<size_t>(fd_num)];
+    if (is_pipe(fd)) {
+        const uint16_t rev = pipe_events(fd);
+        if (Pipe* in = active_pipe(fd.service_idx)) list = &in->pollers;
+        if (fd.kind == FdKind::kSocket) {
+            if (Pipe* out = active_pipe(fd.server_fid)) out_list = &out->pollers;
+        }
+        return rev;
+    }
+    if (fd.kind == FdKind::kProcStatus) {
+        if (Task* of = status_task(fd); of && !is_over(*of)) {
+            list = &of->pollers;
+            return 0;
+        }
+        return abi::kPollIn | abi::kPollHup;
+    }
+    if (fd.kind == FdKind::kEventSet) {
+        if (fd.service_idx > 0 && fd.service_idx <= g_event_sets.size()) {
+            EventSet& es = g_event_sets[fd.service_idx - 1u];
+            if (es.refs > 0) {
+                list = &es.pollers;
+                return es.ready_head != 0 ? abi::kPollIn : 0u;
+            }
+        }
+        return abi::kPollNval;
+    }
+    if (Readiness* r = file_readiness(t, fd, no_memory)) {
+        list = &r->pollers;
+        if (!r->known && answer_by && !has_passed(r->answer_by) && r->answer_by > *answer_by) *answer_by = r->answer_by;
+        return r->events;
+    }
+    if (*no_memory) return 0;
+    uint16_t rev = abi::kPollIn;
+    if (ServiceEndpoint* svc = service_of(fd); svc && svc->room()) rev |= abi::kPollOut;
+    return rev;
+}
+
 // Looks at every descriptor and prepares the wait for them unless one is ready. *answer_by is when to stop waiting
 // for servers that have not told anything yet. Any number up to the limit of a task; negative ones are skipped.
 int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
@@ -772,30 +939,10 @@ int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
             p.revents = 0;
             if (p.fd < 0) continue;
             const uint16_t wanted = static_cast<uint16_t>(p.events | abi::kPollHup | abi::kPollNval);
-            uint16_t rev = abi::kPollIn;
             uint32_t *list = nullptr, *out_list = nullptr;
-            if (!fds.open(static_cast<uint32_t>(p.fd))) {
-                rev = abi::kPollNval;
-            } else if (FdEntry& fd = fds[static_cast<size_t>(p.fd)]; is_pipe(fd)) {
-                rev = pipe_events(fd);
-                if (Pipe* in = active_pipe(fd.service_idx)) list = &in->pollers;
-                Pipe* out = fd.kind == FdKind::kSocket ? active_pipe(fd.server_fid) : nullptr;
-                if (out) out_list = &out->pollers;
-            } else if (fd.kind == FdKind::kProcStatus) {
-                if (Task* of = status_task(fd); of && !is_over(*of)) list = &of->pollers;
-                else rev |= abi::kPollHup;
-            } else {
-                bool no_memory = false;
-                if (Readiness* r = file_readiness(t, fd, &no_memory)) {
-                    rev = r->events;
-                    list = &r->pollers;
-                    if (!r->known && !has_passed(r->answer_by) && r->answer_by > *answer_by) *answer_by = r->answer_by;
-                } else if (no_memory) {
-                    return abi::kErrNoMem;
-                } else if (ServiceEndpoint* svc = service_of(fd); svc && svc->room()) {
-                    rev |= abi::kPollOut;
-                }
-            }
+            bool no_memory = false;
+            const uint16_t rev = eval_fd_readiness(t, fds, p.fd, list, out_list, answer_by, &no_memory);
+            if (no_memory) return abi::kErrNoMem;
             p.revents = static_cast<uint16_t>(rev & wanted);
             if (p.revents != 0) ++ready;
             // A pipe has one list for both ends, and a socket pair reads from one and writes to the other.
@@ -807,6 +954,221 @@ int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
         at += n;
     }
     return ready;
+}
+
+static bool event_watch_attach(Task* t, EventSet& set, uint32_t wid, uint64_t* answer_by) {
+    EventWatch& ew = g_event_watches[wid - 1u];
+    event_watch_unlink_waits(ew);
+    uint32_t *list = nullptr, *out_list = nullptr;
+    bool no_memory = false;
+    const uint16_t rev = eval_fd_readiness(t, process_of(t).fds, ew.fd, list, out_list, answer_by, &no_memory);
+    if (no_memory) return false;
+    const uint16_t wanted = static_cast<uint16_t>((ew.events & (abi::kPollIn | abi::kPollOut)) | abi::kPollHup | abi::kPollNval);
+    const uint16_t in_events = out_list ? static_cast<uint16_t>(wanted & ~abi::kPollOut) : wanted;
+    const uint16_t out_events = static_cast<uint16_t>(wanted & ~abi::kPollIn);
+    if (list) {
+        ew.wait_in = alloc_poll_wait(*list, kPollWaitEventWatch | wid, in_events, 0);
+        if (ew.wait_in == 0) return false;
+    }
+    if (out_list) {
+        ew.wait_out = alloc_poll_wait(*out_list, kPollWaitEventWatch | wid, out_events, 0);
+        if (ew.wait_out == 0) {
+            event_watch_unlink_waits(ew);
+            return false;
+        }
+    }
+    if (ew.armed && (rev & wanted) != 0) event_watch_ready_push(set, wid);
+    return true;
+}
+
+int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const uint32_t op = sqe.op_flags;
+    if (op == abi::kEventSetCreate) {
+        if ((sqe.aux[0] & ~static_cast<uint64_t>(abi::kOpenCloseOnExec)) != 0) return abi::kErrInval;
+        size_t idx = 0;
+        while (idx < g_event_sets.size() && g_event_sets[idx].refs != 0) ++idx;
+        if (!g_event_sets.reserve(idx + 1u)) return abi::kErrNoMem;
+        EventSet& set = g_event_sets[idx];
+        set.refs = 1u;
+        set.owner_slot = static_cast<uint32_t>(process_idx());
+        set.ready_head = set.ready_tail = set.pollers = 0;
+        set.watches.clear();
+        const uint32_t set_id = static_cast<uint32_t>(idx + 1u);
+        const int32_t fd = alloc_fd(t, FdKind::kEventSet, set_id, static_cast<uint32_t>(sqe.aux[0]));
+        if (fd < 0) {
+            event_set_release(set_id);
+            return fd;
+        }
+        return fd;
+    }
+
+    FdTable& fds = process_of(t).fds;
+    if (!fds.open(sqe.handle)) return abi::kErrBadFd;
+    const FdEntry& sfd = fds[sqe.handle];
+    if (sfd.kind != FdKind::kEventSet || sfd.service_idx == 0 || sfd.service_idx > g_event_sets.size()) return abi::kErrInval;
+    const uint32_t set_id = sfd.service_idx;
+    EventSet& set = g_event_sets[set_id - 1u];
+    if (set.refs == 0 || set.owner_slot != process_idx()) return abi::kErrPerm;
+
+    if (op == abi::kEventSetAdd || op == abi::kEventSetMod || op == abi::kEventSetDel) {
+        const int32_t target_fd = static_cast<int32_t>(sqe.aux[0]);
+        if (target_fd < 0 || static_cast<uint32_t>(target_fd) == sqe.handle) return abi::kErrInval;
+        if (op != abi::kEventSetDel && !fds.open(static_cast<uint32_t>(target_fd))) return abi::kErrBadFd;
+        const size_t pos = event_set_find_watch(set, target_fd);
+        const bool exists = pos < set.watches.size() && g_event_watches[set.watches[pos] - 1u].fd == target_fd;
+        if (op == abi::kEventSetDel) {
+            if (!exists) return abi::kErrNoEnt;
+            const uint32_t wid = set.watches[pos];
+            set.watches.erase(pos);
+            event_watch_free(set, wid);
+            return abi::kErrOk;
+        }
+        const uint16_t ev_mask = static_cast<uint16_t>(sqe.aux[1] & (abi::kPollIn | abi::kPollOut | abi::kPollHup | abi::kPollEdge | abi::kPollOneShot));
+        if (op == abi::kEventSetMod) {
+            if (!exists) return abi::kErrNoEnt;
+            const uint32_t wid = set.watches[pos];
+            EventWatch& ew = g_event_watches[wid - 1u];
+            ew.events = ev_mask;
+            ew.user_data = sqe.offset;
+            ew.armed = 1;
+            event_watch_ready_unlink(set, wid);
+            if (!event_watch_attach(t, set, wid, nullptr)) return abi::kErrNoMem;
+            if (set.ready_head != 0) {
+                for_waiters(WaitOn::kEventSet, set_id, [](Task& wt) {
+                    wt.set_state(TaskState::kRunnable);
+                    kick_idle_cpu_for(wt.slot);
+                    return true;
+                });
+                if (set.pollers != 0) wake_pollers(set.pollers, abi::kPollIn);
+            }
+            return abi::kErrOk;
+        }
+        // kEventSetAdd
+        if (exists) return abi::kErrExists;
+        if (set.watches.size() >= g_fd_limit) return abi::kErrNoMem;
+        if (g_event_watches_free == 0) {
+            const size_t first = g_event_watches.size();
+            if (!g_event_watches.reserve(first + 1u)) return abi::kErrNoMem;
+            for (size_t i = g_event_watches.size(); i > first; --i) {
+                g_event_watches[i - 1u].ready_next = g_event_watches_free;
+                g_event_watches_free = static_cast<uint32_t>(i);
+            }
+        }
+        const uint32_t wid = g_event_watches_free;
+        g_event_watches_free = g_event_watches[wid - 1u].ready_next;
+        g_event_watches[wid - 1u] = EventWatch{set_id, target_fd, ev_mask, 1, 0, sqe.offset, 0, 0, 0, 0};
+        if (!set.watches.insert(pos, wid)) {
+            g_event_watches[wid - 1u] = EventWatch{};
+            g_event_watches[wid - 1u].ready_next = g_event_watches_free;
+            g_event_watches_free = wid;
+            return abi::kErrNoMem;
+        }
+        if (!event_watch_attach(t, set, wid, nullptr)) {
+            set.watches.erase(pos);
+            event_watch_free(set, wid);
+            return abi::kErrNoMem;
+        }
+        if (set.ready_head != 0) {
+            for_waiters(WaitOn::kEventSet, set_id, [](Task& wt) {
+                wt.set_state(TaskState::kRunnable);
+                kick_idle_cpu_for(wt.slot);
+                return true;
+            });
+            if (set.pollers != 0) wake_pollers(set.pollers, abi::kPollIn);
+        }
+        return abi::kErrOk;
+    }
+
+    if (op == abi::kEventSetWait) {
+        const auto ended = [t](int32_t status) {
+            t->poll_until = t->sleep_until = 0;
+            return status;
+        };
+        if (sqe.len == 0 || sqe.len > g_fd_limit || sqe.addr == 0) return ended(abi::kErrInval);
+        if (t->poll_interrupted && !t->in_signal) {
+            t->poll_interrupted = false;
+            return ended(abi::kErrIntr);
+        }
+        constexpr uint64_t kPassed = 1, kNever = ~uint64_t{0};
+        const uint32_t timeout_ms = static_cast<uint32_t>(sqe.aux[0]);
+        if (t->poll_until == 0) {
+            t->poll_until = timeout_ms == 0 ? kPassed : timeout_ms == abi::kPollForever ? kNever : time_after_ms(timeout_ms);
+        }
+        // Snapshot the current ready queue so level-triggered re-queues happen after this pass (O(ready)).
+        uint32_t cur = set.ready_head;
+        set.ready_head = set.ready_tail = 0;
+        uint32_t requeue_head = 0, requeue_tail = 0;
+        auto push_requeue = [&](uint32_t wid) {
+            EventWatch& ew = g_event_watches[wid - 1u];
+            ew.ready_prev = requeue_tail;
+            ew.ready_next = 0;
+            if (requeue_tail) g_event_watches[requeue_tail - 1u].ready_next = wid;
+            else requeue_head = wid;
+            requeue_tail = wid;
+            ew.in_ready = 1;
+        };
+        abi::EventItem batch[16];
+        size_t batch_n = 0, emitted = 0;
+        uint64_t wake_at = 0;
+        auto flush_batch = [&]() -> bool {
+            if (batch_n == 0) return true;
+            const hal::VirtAddr dst = static_cast<hal::VirtAddr>(sqe.addr + (emitted - batch_n) * sizeof(abi::EventItem));
+            const bool ok = copy_to_user(dst, batch, batch_n * sizeof(abi::EventItem));
+            batch_n = 0;
+            return ok;
+        };
+        bool copy_err = false;
+        while (cur != 0) {
+            const uint32_t wid = cur;
+            EventWatch& ew = g_event_watches[wid - 1u];
+            cur = ew.ready_next;
+            ew.ready_prev = ew.ready_next = 0;
+            ew.in_ready = 0;
+            if (emitted >= sqe.len || copy_err) {
+                push_requeue(wid);
+                continue;
+            }
+            if (!ew.armed) continue;
+            uint32_t *l1 = nullptr, *l2 = nullptr;
+            bool no_mem = false;
+            const uint16_t live = eval_fd_readiness(t, fds, ew.fd, l1, l2, &wake_at, &no_mem);
+            const uint16_t wanted = static_cast<uint16_t>((ew.events & (abi::kPollIn | abi::kPollOut)) | abi::kPollHup | abi::kPollNval);
+            const uint16_t got = static_cast<uint16_t>(live & wanted);
+            if (got == 0) continue;
+            batch[batch_n++] = abi::EventItem{ew.user_data, ew.fd, got, 0};
+            ++emitted;
+            if (batch_n == 16u && !flush_batch()) copy_err = true;
+            if ((ew.events & abi::kPollOneShot) != 0) {
+                ew.armed = 0;
+            } else if ((ew.events & abi::kPollEdge) == 0) {
+                push_requeue(wid); // level-triggered: keep ready until drained
+            }
+        }
+        if (!copy_err && !flush_batch()) copy_err = true;
+        // Re-append deferred/level-triggered items to the tail of set.ready_head (preserving any new arrivals).
+        if (requeue_head != 0) {
+            if (set.ready_tail != 0) {
+                g_event_watches[set.ready_tail - 1u].ready_next = requeue_head;
+                g_event_watches[requeue_head - 1u].ready_prev = set.ready_tail;
+                set.ready_tail = requeue_tail;
+            } else {
+                set.ready_head = requeue_head;
+                set.ready_tail = requeue_tail;
+            }
+        }
+        if (copy_err) return ended(abi::kErrPerm);
+        const bool over = emitted != 0 || has_passed(t->poll_until);
+        if (over && (emitted != 0 || wake_at == 0)) return ended(static_cast<int32_t>(emitted));
+        if (!over) wake_at = t->poll_until == kNever ? 0 : t->poll_until;
+        t->sleep_until = wake_at;
+        t->sleep_call = TimedCall::of(sqe);
+        t->sleep_lazy = false;
+        note_task_deadline(*t, wake_at);
+        t->wait_on(WaitOn::kEventSet, set_id);
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    return abi::kErrInval;
 }
 
 int32_t handle_poll(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -997,8 +1359,14 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->blocked_svc_idx = -1;
             return ended(abi::kErrAgain);
         }
+        struct FutexProbeGuard {
+            bool active = false;
+            void enter() { active = true; __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST); }
+            ~FutexProbeGuard() { if (active) __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE); }
+        } futex_probe;
         FutexKey futex{};
         if ((sqe.op_flags & abi::kIpcRecvWakeFutex) != 0) {
+            futex_probe.enter();
             uint32_t cur = 0;
             if (!futex_key(t, sqe.aux[2], &futex) || !copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.aux[2]), sizeof(cur))) {
                 return abi::kErrInval;
@@ -1645,6 +2013,10 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!futex_key(t, sqe.addr, &key)) {
         return abi::kErrInval;
     }
+    struct ProbeGuard {
+        ProbeGuard() { __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST); }
+        ~ProbeGuard() { __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE); }
+    } probe;
     uint32_t cur = 0;
     if (!copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.addr), sizeof(cur))) {
         return abi::kErrPerm;

@@ -401,6 +401,7 @@ struct alignas(4096) Cpu {
     hal::x86::AmdSvm::CpuAsids svm_asids;
     hal::x86::IntelVmx::CpuVpids vmx_vpids;
     hal::Vcpu* last_vcpu;
+    uint64_t user_gs_base;
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
     Tss64 tss;
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
@@ -499,6 +500,9 @@ uint64_t g_released_pages, g_released_ro; // nxtest: module frame pages given to
 bool g_pat_wc = false;
 bool g_pcid_enabled = false;
 bool g_invpcid = false;
+bool g_has_fsgsbase = false;
+bool g_has_umip = false;
+bool g_has_tsc_aux = false;
 uint64_t g_bsp_cr4 = 0;
 uint64_t g_xsave_mask = 0; // non-zero when CR4.OSXSAVE + XCR0 are active
 bool g_has_xsaveopt = false;
@@ -775,8 +779,11 @@ void init_paging() {
     if (max_leaf >= 7u) {
         uint32_t a7 = 7u, b7 = 0, c7 = 0, d7 = 0;
         asm volatile("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "+d"(d7));
-        if (b7 & (1u << 7))  cr4 |= (1ULL << 20); // CR4.SMEP
-        if (b7 & (1u << 20)) cr4 |= (1ULL << 21); // CR4.SMAP
+        if (b7 & (1u << 0))  { cr4 |= hw::kCr4Fsgsbase; g_has_fsgsbase = true; } // CR4.FSGSBASE
+        if (b7 & (1u << 7))  cr4 |= hw::kCr4Smep;                                // CR4.SMEP
+        if (b7 & (1u << 20)) cr4 |= hw::kCr4Smap;                                // CR4.SMAP
+        if (c7 & (1u << 2))  { cr4 |= hw::kCr4Umip;     g_has_umip = true; }     // CR4.UMIP
+        if (c7 & (1u << 22)) g_has_tsc_aux = true;                               // RDPID
         if (d7 & (1u << 10)) g_vm_md_clear = 1u;  // MD_CLEAR (VERW clears CPU buffers)
         if (d7 & (1u << 28)) {                    // L1D_FLUSH (IA32_FLUSH_CMD)
             uint64_t arch_cap = 0;
@@ -787,6 +794,15 @@ void init_paging() {
             }
             constexpr uint64_t kRdclNo = 1ULL << 0, kSkipL1dflVmentry = 1ULL << 3;
             if ((arch_cap & (kRdclNo | kSkipL1dflVmentry)) == 0ULL) g_vm_l1d_flush = 1u;
+        }
+    }
+    {
+        uint32_t ext_max = 0x80000000u, eb = 0, ec = 0, ed = 0;
+        asm volatile("cpuid" : "+a"(ext_max), "=b"(eb), "=c"(ec), "=d"(ed));
+        if (ext_max >= 0x80000001u) {
+            uint32_t ea = 0x80000001u;
+            asm volatile("cpuid" : "+a"(ea), "=b"(eb), "=c"(ec), "=d"(ed));
+            if (ed & (1u << 27)) g_has_tsc_aux = true; // RDTSCP
         }
     }
     if (has_xsave && max_leaf >= 0xDu) {
@@ -883,12 +899,14 @@ void aspace_destroy(hal::AspaceId aspace) {
         me.loaded_aspace = 0;
         asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     }
-    // PDs of the user and the device window, each with its PTs.
+    // PDs of the user and the device window, each with its PTs (skipping 2 MiB huge-page leaves).
     for (size_t e = kUserPdptFirst; e < kDevPdptFirst + kDevPdptCount; ++e) {
         if ((r->pdpt[e] & 1ULL) == 0) continue;
         auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(r->pdpt[e] & 0x000FFFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {
-            if ((pd[d] & 1ULL) != 0) free_table(reinterpret_cast<void*>(phys_ptr(pd[d] & 0x000FFFFFFFFFF000ULL)));
+            if ((pd[d] & 1ULL) != 0 && (pd[d] & (1ULL << 7)) == 0) {
+                free_table(reinterpret_cast<void*>(phys_ptr(pd[d] & 0x000FFFFFFFFFF000ULL)));
+            }
         }
         free_table(pd);
     }
@@ -904,13 +922,23 @@ void aspace_destroy(hal::AspaceId aspace) {
     g_aspaces.release(aspace);
 }
 
-uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+// Publishes a changed page of r: invalidated here, stale on every other CPU until it flushes the PCID.
+void tlb_page_changed(AspaceRec* r, hal::AspaceId aspace, hal::VirtAddr va) {
+    Cpu& me = this_cpu();
+    if (g_pcid_enabled) {
+        const uint64_t gen = hal::TlbGenerations::next();
+        const uint64_t prev = __atomic_exchange_n(&r->tlb_gen, gen, __ATOMIC_ACQ_REL);
+        if (me.loaded_aspace == aspace) me.tlb.advance(aspace, prev, gen);
+    }
+    if (me.loaded_aspace == aspace) asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+}
+
+uint64_t* walk_or_alloc_pde(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
     const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = the first GiB of the user window
     const size_t pd_idx   = static_cast<size_t>((off >> 21) & 0x1FFu);
-    const size_t pt_idx   = static_cast<size_t>((off >> 12) & 0x1FFu);
 
     uint64_t* pd = nullptr;
     if (pdpt_off == 0) {
@@ -929,8 +957,31 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
     } else {
         return nullptr;
     }
+    return &pd[pd_idx];
+}
 
-    uint64_t& pde = pd[pd_idx];
+// Split a 2 MiB user PDE leaf into 512 4 KiB PTEs preserving all access/cache/NX bits.
+bool split_huge_pde(AspaceRec* r, hal::AspaceId aspace, uint64_t& pde, hal::VirtAddr va) {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page) return false;
+    const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+    if (pt_pa == 0) return false;
+    const uint64_t base_pa = pde & 0x000FFFFFFFE00000ULL;
+    const uint64_t leaf_flags = pde & ~(0x000FFFFFFFFFF000ULL | (1ULL << 7));
+    auto* pt = reinterpret_cast<uint64_t*>(phys_ptr(pt_pa));
+    for (size_t i = 0; i < 512; ++i) {
+        pt[i] = (base_pa + static_cast<uint64_t>(i) * 4096ULL) | leaf_flags;
+    }
+    pde = static_cast<uint64_t>(pt_pa) | 0x7ULL; // Present | RW | User
+    tlb_page_changed(r, aspace, va & ~0x1FFFFFULL);
+    return true;
+}
+
+uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return nullptr;
+    uint64_t* pde_ptr = walk_or_alloc_pde(aspace, va, allocate);
+    if (!pde_ptr) return nullptr;
+    uint64_t& pde = *pde_ptr;
     if ((pde & 1ULL) == 0) {
         if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
         const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
@@ -938,38 +989,103 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
         auto* p = reinterpret_cast<uint64_t*>(phys_ptr(pt_pa));
         for (size_t i = 0; i < 512; ++i) p[i] = 0;
         pde = static_cast<uint64_t>(pt_pa) | 0x7ULL; // Present | RW | User
+    } else if ((pde & (1ULL << 7)) != 0) {
+        if (!allocate || !split_huge_pde(r, aspace, pde, va)) return nullptr;
     }
     auto* pt = reinterpret_cast<uint64_t*>(phys_ptr(pde & 0x000FFFFFFFFFF000ULL));
-    return &pt[pt_idx];
+    return &pt[static_cast<size_t>((static_cast<uint64_t>(va - kUserVirtBase) >> 12) & 0x1FFu)];
+}
+
+uint64_t encode_user_leaf(hal::PhysAddr pa, uint32_t flags, bool huge) {
+    uint64_t e = pa | (1ULL << 0); // Present
+    if (huge) e |= (1ULL << 7);    // PS (2 MiB)
+    if ((flags & hal::kMapProtNone) != 0) {
+        if (g_nxe_enabled) e |= (1ULL << 63);
+        return e; // Present without User bit: preserves PA while trapping all ring-3 accesses
+    }
+    e |= (1ULL << 2); // User
+    if (flags & hal::kMapWrite) e |= (1ULL << 1);
+    if (flags & hal::kMapDevice) {
+        // PAT index 1 (PWT) is programmed to WC by init_pat(); index 2 (PCD) is UC-.
+        e |= ((flags & hal::kMapWriteCombine) && g_pat_wc) ? (1ULL << 3) : (1ULL << 4);
+    }
+    if ((flags & hal::kMapExec) == 0 && g_nxe_enabled) e |= (1ULL << 63);
+    return e;
+}
+
+uint32_t decode_user_leaf_flags(uint64_t e, bool huge) {
+    uint32_t f = huge ? hal::kMapHuge : 0u;
+    if ((e & (1ULL << 2)) == 0) return f | hal::kMapProtNone;
+    f |= hal::kMapRead;
+    if (e & (1ULL << 1)) f |= hal::kMapWrite;
+    if (e & (1ULL << 4)) f |= hal::kMapDevice;
+    if (e & (1ULL << 3)) f |= hal::kMapDevice | hal::kMapWriteCombine;
+    if ((e & (1ULL << 63)) == 0) f |= hal::kMapExec;
+    return f;
 }
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if ((va & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, false);
-    if (!pte_ptr || (*pte_ptr & 1ULL) == 0) return false;
-    const uint64_t pte = *pte_ptr;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & 0x000FFFFFFFFFF000ULL);
-    if (out_flags) {
-        uint32_t f = hal::kMapRead;
-        if (pte & (1ULL << 1)) f |= hal::kMapWrite;
-        if (pte & (1ULL << 4)) f |= hal::kMapDevice;
-        if (pte & (1ULL << 3)) f |= hal::kMapDevice | hal::kMapWriteCombine;
-        if ((pte & (1ULL << 63)) == 0) f |= hal::kMapExec;
-        *out_flags = f;
+    const uint64_t* pde_ptr = walk_or_alloc_pde(aspace, va, false);
+    if (!pde_ptr || (*pde_ptr & 1ULL) == 0) return false;
+    const uint64_t pde = *pde_ptr;
+    if ((pde & (1ULL << 7)) != 0) {
+        if (out_pa) *out_pa = static_cast<hal::PhysAddr>((pde & 0x000FFFFFFFE00000ULL) | (va & 0x1FF000ULL));
+        if (out_flags) *out_flags = decode_user_leaf_flags(pde, true);
+        return true;
     }
+    const auto* pt = reinterpret_cast<const uint64_t*>(phys_ptr(pde & 0x000FFFFFFFFFF000ULL));
+    const uint64_t pte = pt[static_cast<size_t>((static_cast<uint64_t>(va - kUserVirtBase) >> 12) & 0x1FFu)];
+    if ((pte & 1ULL) == 0) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & 0x000FFFFFFFFFF000ULL);
+    if (out_flags) *out_flags = decode_user_leaf_flags(pte, false);
     return true;
 }
 
-// Publishes a changed page of r: invalidated here, stale on every other CPU until it flushes the PCID.
-void tlb_page_changed(AspaceRec* r, hal::AspaceId aspace, hal::VirtAddr va) {
-    Cpu& me = this_cpu();
-    if (g_pcid_enabled) {
-        const uint64_t gen = hal::TlbGenerations::next();
-        const uint64_t prev = __atomic_exchange_n(&r->tlb_gen, gen, __ATOMIC_ACQ_REL);
-        if (me.loaded_aspace == aspace) me.tlb.advance(aspace, prev, gen);
+bool pt_is_empty(const uint64_t* pt) {
+    for (size_t i = 0; i < 512; ++i) if ((pt[i] & 1ULL) != 0) return false;
+    return true;
+}
+
+bool aspace_map_huge(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((va & 0x1FFFFFULL) != 0 || (pa & 0x1FFFFFULL) != 0) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
+    if (flags != 0 && pa == 0) {
+        // O(1) or empty-PT probe: true iff the 2 MiB PDE slot has no mapped pages.
+        const uint64_t* pde_ptr = walk_or_alloc_pde(aspace, va, false);
+        if (!pde_ptr || (*pde_ptr & 1ULL) == 0) return true;
+        if ((*pde_ptr & (1ULL << 7)) != 0) return false;
+        return pt_is_empty(reinterpret_cast<const uint64_t*>(phys_ptr(*pde_ptr & 0x000FFFFFFFFFF000ULL)));
     }
-    if (me.loaded_aspace == aspace) asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    uint64_t* pde_ptr = walk_or_alloc_pde(aspace, va, flags != 0);
+    if (!pde_ptr) return (flags == 0);
+    if (flags == 0) {
+        if ((*pde_ptr & 1ULL) == 0) return true;
+        if ((*pde_ptr & (1ULL << 7)) == 0) return false; // already split into a 4 KiB PT
+        *pde_ptr = 0;
+        tlb_page_changed(r, aspace, va);
+        return true;
+    }
+    void* reclaim_pt = nullptr;
+    if ((*pde_ptr & 1ULL) != 0) {
+        if ((*pde_ptr & (1ULL << 7)) == 0) {
+            auto* pt = reinterpret_cast<uint64_t*>(phys_ptr(*pde_ptr & 0x000FFFFFFFFFF000ULL));
+            if (!pt_is_empty(pt)) return false;
+            reclaim_pt = pt;
+        } else if ((*pde_ptr & 0x000FFFFFFFE00000ULL) != pa) {
+            return false;
+        }
+    }
+    *pde_ptr = encode_user_leaf(pa, flags, true);
+    tlb_page_changed(r, aspace, va);
+    if (reclaim_pt) {
+        if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
+        free_table(reclaim_pt);
+    }
+    return true;
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
@@ -978,27 +1094,22 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return false;
 
-    uint64_t* pt_entry = walk_or_alloc_pte(aspace, va, flags != 0);
-    if (!pt_entry) {
-        return (flags == 0); // Unmapping a non-existent PT entry is a no-op
+    uint64_t* pde_ptr = walk_or_alloc_pde(aspace, va, flags != 0);
+    if (!pde_ptr) return (flags == 0);
+    if ((*pde_ptr & 1ULL) == 0) {
+        if (flags == 0) return true;
+    } else if ((*pde_ptr & (1ULL << 7)) != 0) {
+        if (!split_huge_pde(r, aspace, *pde_ptr, va)) return false;
     }
+    uint64_t* pt_entry = walk_or_alloc_pte(aspace, va, flags != 0);
+    if (!pt_entry) return (flags == 0);
     if (flags == 0) {
         *pt_entry = 0;
         tlb_page_changed(r, aspace, va);
         return true;
     }
 
-    uint64_t pte = pa | (1ULL << 0) | (1ULL << 2); // Present | User
-    if (flags & hal::kMapWrite) pte |= (1ULL << 1);
-    if (flags & hal::kMapDevice) {
-        // PAT index 1 (PWT) is programmed to WC by init_pat(); index 2 (PCD) is UC-.
-        pte |= ((flags & hal::kMapWriteCombine) && g_pat_wc) ? (1ULL << 3) : (1ULL << 4);
-    }
-    if ((flags & hal::kMapExec) == 0 && g_nxe_enabled) {
-        pte |= (1ULL << 63);
-    }
-
-    *pt_entry = pte;
+    *pt_entry = encode_user_leaf(pa, flags, false);
     tlb_page_changed(r, aspace, va);
     return true;
 }
@@ -1212,6 +1323,27 @@ inline uint64_t rdmsr(uint32_t msr) {
 
 inline void wrmsr(uint32_t msr, uint64_t val) {
     asm volatile("wrmsr" : : "c"(msr), "a"(static_cast<uint32_t>(val)), "d"(static_cast<uint32_t>(val >> 32)));
+}
+
+inline uint64_t read_fs_base() {
+    if (g_has_fsgsbase) {
+        uint64_t v = 0;
+        asm volatile("rdfsbase %0" : "=r"(v));
+        return v;
+    }
+    return rdmsr(hw::kMsrFsBase);
+}
+
+inline void write_fs_base(uint64_t v) {
+    if (g_has_fsgsbase) {
+        asm volatile("wrfsbase %0" : : "r"(v) : "memory");
+    } else {
+        wrmsr(hw::kMsrFsBase, v);
+    }
+}
+
+void init_tsc_aux(uint32_t cpu_id) {
+    if (g_has_tsc_aux) wrmsr(hw::kMsrTscAux, cpu_id);
 }
 
 void init_cpu_gs(Cpu& c) {
@@ -1686,7 +1818,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     auto* fpu = reinterpret_cast<uint8_t*>(phys_ptr(g_amd_svm.available ? svm_vcpu(v).fpu_pa : vmx_vcpu(v).fpu_pa));
     ctx_store(me.ctx);
     fpu_restore(fpu);
-    const uint64_t fs_base = me.ctx ? me.ctx->tls : rdmsr(hw::kMsrFsBase);
+    const uint64_t fs_base = me.ctx ? me.ctx->tls : read_fs_base();
     const bool ok = g_amd_svm.available
         ? g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), run)
         : g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open);
@@ -1797,13 +1929,20 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     Cpu& me = this_cpu();
     const hal::AspaceId aspace = me.loaded_aspace;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va & ~0xFFFULL, false);
-    if (!pte_ptr) return false;
-    const uint64_t pte = *pte_ptr;
-    if ((pte & ((1ULL << 0) | (1ULL << 2))) != ((1ULL << 0) | (1ULL << 2))) return false;
-    if ((pte & ((1ULL << 4) | (1ULL << 3))) != 0) return false; // Reject PCD/PWT (device MMIO) pages
-    if (write && (pte & (1ULL << 1)) == 0) return false;
-    const hal::PhysAddr page_pa = pte & 0x000FFFFFFFFFF000ULL;
+    const uint64_t* pde_ptr = walk_or_alloc_pde(aspace, va & ~0xFFFULL, false);
+    if (!pde_ptr || (*pde_ptr & 1ULL) == 0) return false;
+    uint64_t leaf = *pde_ptr;
+    hal::PhysAddr page_pa = 0;
+    if ((leaf & (1ULL << 7)) != 0) {
+        page_pa = (leaf & 0x000FFFFFFFE00000ULL) | (va & 0x1FF000ULL);
+    } else {
+        const auto* pt = reinterpret_cast<const uint64_t*>(phys_ptr(leaf & 0x000FFFFFFFFFF000ULL));
+        leaf = pt[static_cast<size_t>((static_cast<uint64_t>((va & ~0xFFFULL) - kUserVirtBase) >> 12) & 0x1FFu)];
+        page_pa = leaf & 0x000FFFFFFFFFF000ULL;
+    }
+    if ((leaf & ((1ULL << 0) | (1ULL << 2))) != ((1ULL << 0) | (1ULL << 2))) return false;
+    if ((leaf & ((1ULL << 4) | (1ULL << 3))) != 0) return false; // Reject PCD/PWT (device MMIO) pages
+    if (write && (leaf & (1ULL << 1)) == 0) return false;
     if (!direct_mapped(page_pa)) return false;
     *out_pa = page_pa;
     return true;
@@ -1953,12 +2092,18 @@ void fpu_restore(const uint8_t* area) {
 }
 
 void ctx_store(hal::TaskContext* ctx) {
-    if (!ctx || this_cpu().ctx != ctx) return;
+    Cpu& me = this_cpu();
+    if (!ctx || me.ctx != ctx) return;
     if (g_xsave_mask && !ctx->fpu_valid) {
         for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
     }
     fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
+    if (g_has_fsgsbase) {
+        ctx->tls = read_fs_base();
+        ctx->gs_base = rdmsr(hw::kMsrKernelGsBase);
+        me.user_gs_base = ctx->gs_base;
+    }
 }
 
 void ctx_load_fpu(const hal::TaskContext* ctx) {
@@ -1967,9 +2112,14 @@ void ctx_load_fpu(const hal::TaskContext* ctx) {
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
-    if (!ctx || this_cpu().ctx != ctx) return;
+    Cpu& me = this_cpu();
+    if (!ctx || me.ctx != ctx) return;
     ctx_load_fpu(ctx);
-    wrmsr(hw::kMsrFsBase, ctx->tls); // IA32_FS_BASE
+    write_fs_base(ctx->tls);
+    if (g_has_fsgsbase && ctx->gs_base != me.user_gs_base) {
+        wrmsr(hw::kMsrKernelGsBase, ctx->gs_base);
+        me.user_gs_base = ctx->gs_base;
+    }
 }
 
 void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
@@ -1978,7 +2128,10 @@ void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
     ctx_load(ctx);
 }
 
-hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
+    if (g_has_fsgsbase && ctx && this_cpu().ctx == ctx) return read_fs_base();
+    return ctx->tls;
+}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
@@ -2179,7 +2332,18 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     if (g_amd_svm.available) {
         r.s("[svm] amd-v rev=").u(g_amd_svm.svm_rev)
          .s(" asids=").u(g_amd_svm.max_asid)
-         .s(" npt=").u(g_amd_svm.npt_available ? 1u : 0u).s("\n");
+         .s(" npt=").u(g_amd_svm.npt_available ? 1u : 0u)
+         .s(" pause_filter=").u(g_amd_svm.pause_filter ? 1u : 0u)
+         .s(" rdtscp=").u(g_amd_svm.rdtscp_available ? 1u : 0u).s("\n");
+    } else if (g_intel_vmx.available) {
+        r.s("[vmx] vt-x rev=").u(g_intel_vmx.vmcs_rev)
+         .s(" ept=").u(g_intel_vmx.ept_available ? 1u : 0u)
+         .s(" ug=").u(g_intel_vmx.unrestricted_guest ? 1u : 0u)
+         .s(" vpid=").u(g_intel_vmx.vpid_available ? 1u : 0u)
+         .s(" rdtscp=").u(g_intel_vmx.rdtscp_available ? 1u : 0u)
+         .s(" invpcid=").u(g_intel_vmx.invpcid_available ? 1u : 0u)
+         .s(" ple=").u(g_intel_vmx.ple_available ? 1u : 0u)
+         .s(" ept_ad=").u(g_intel_vmx.ept_ad ? 1u : 0u).s("\n");
     }
     if (g_fb_source) {
         r.s("[hal] ").s(g_fb_source).s(" framebuffer at ").x(g_gop_fb_phys).s(" ").u(g_gop_fb_w).s("x").u(g_gop_fb_h);
@@ -2188,6 +2352,17 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     if (hal::cmdline_has(g_cmdline, "atom_c2"))
         r.s(g_atom_probe ? "[hal] atom_c2: probing PIT IRQ0 with HPET timekeeping\n" : "[hal] atom_c2: prerequisites unavailable\n");
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
+    r.s("[hal] cpu cr4:");
+    if (g_pcid_enabled) r.s(" pcid");
+    if (g_invpcid) r.s(" invpcid");
+    if (g_has_fsgsbase) r.s(" fsgsbase");
+    if (g_has_umip) r.s(" umip");
+    if (g_bsp_cr4 & hw::kCr4Smep) r.s(" smep");
+    if (g_bsp_cr4 & hw::kCr4Smap) r.s(" smap");
+    if (g_has_xsaveopt) r.s(" xsaveopt");
+    else if (g_xsave_mask) r.s(" xsave");
+    if (g_has_tsc_aux) r.s(" rdtscp");
+    r.s("\n");
     r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
     if (g_nx_kernel)
         r.s("[hal] nx: kernel code ").x(g_code_start).s("..").x(g_code_end).s(", header and ").u(g_ro_sections)
@@ -2926,8 +3101,9 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     cr0 = (cr0 & ~((1ULL << 2) | (1ULL << 3))) | (1ULL << 16) | (1ULL << 5) | (1ULL << 1);
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
-    // Mirror BSP CR4 security & paging features: PGE, OSFXSR, OSXMMEXCPT, PCIDE, OSXSAVE, SMEP, SMAP.
-    cr4 |= (g_bsp_cr4 & ((1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 17) | (1ULL << 18) | (1ULL << 20) | (1ULL << 21)));
+    // Mirror BSP CR4 security & paging features: PGE, OSFXSR, OSXMMEXCPT, UMIP, FSGSBASE, PCIDE, OSXSAVE, SMEP, SMAP.
+    cr4 |= (g_bsp_cr4 & (hw::kCr4Pge | hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt | hw::kCr4Umip |
+                         hw::kCr4Fsgsbase | hw::kCr4Pcide | hw::kCr4Osxsave | hw::kCr4Smep | hw::kCr4Smap));
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit");
@@ -2935,6 +3111,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     init_syscall_msrs();
     init_pat();
+    init_tsc_aux(cpu->id);
     init_machine_check(cpu->id);
     if (g_amd_svm.available) {
         g_amd_svm.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
@@ -3193,6 +3370,7 @@ void hold_low_ram() {
     init_cpu_gs(g_cpu[0]);
     init_syscall_msrs();
     init_pat();
+    init_tsc_aux(0);
     g_gs_base_ready = true;
     init_cpu_records();
     init_ioapic();
@@ -3263,6 +3441,8 @@ void hold_low_ram() {
         .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,
+        .aspace_map_huge = aspace_map_huge,
+        .prot_none_supported = true,
         .rtc_unix_secs = []() -> uint64_t {
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(kCmosIndex, reg); return inb(kCmosData); });
         },

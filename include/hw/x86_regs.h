@@ -9,7 +9,7 @@
 namespace hw {
 
 inline constexpr uint64_t kCr0Pe = 1u << 0, kCr0Ts = 1u << 3, kCr0Et = 1u << 4, kCr0Ne = 1u << 5, kCr0Wp = 1u << 16, kCr0Pg = 1u << 31;
-inline constexpr uint64_t kCr4Vme = 1u << 0, kCr4Pse = 1u << 4, kCr4Pae = 1u << 5, kCr4Pge = 1u << 7, kCr4Osfxsr = 1u << 9, kCr4Osxmmexcpt = 1u << 10, kCr4Vmxe = 1u << 13, kCr4Pcide = 1u << 17, kCr4Osxsave = 1u << 18, kCr4Smep = 1u << 20, kCr4Smap = 1u << 21;
+inline constexpr uint64_t kCr4Vme = 1u << 0, kCr4Pse = 1u << 4, kCr4Pae = 1u << 5, kCr4Pge = 1u << 7, kCr4Osfxsr = 1u << 9, kCr4Osxmmexcpt = 1u << 10, kCr4Umip = 1u << 11, kCr4Vmxe = 1u << 13, kCr4Fsgsbase = 1u << 16, kCr4Pcide = 1u << 17, kCr4Osxsave = 1u << 18, kCr4Smep = 1u << 20, kCr4Smap = 1u << 21;
 inline constexpr uint64_t kEflagsFixed = 1u << 1, kEflagsCf = 1u << 0, kEflagsPf = 1u << 2, kEflagsAf = 1u << 4, kEflagsZf = 1u << 6, kEflagsSf = 1u << 7, kEflagsTf = 1u << 8, kEflagsIf = 1u << 9, kEflagsDf = 1u << 10, kEflagsOf = 1u << 11, kEflagsIopl = 3u << 12, kEflagsNt = 1u << 14, kEflagsRf = 1u << 16, kEflagsVm = 1u << 17, kEflagsVif = 1u << 19, kEflagsVip = 1u << 20;
 inline constexpr uint64_t kEferSce = 1u << 0, kEferLme = 1u << 8, kEferLma = 1u << 10, kEferNxe = 1u << 11, kEferSvme = 1u << 12;
 

@@ -33,11 +33,13 @@ enum MemRegionKind : uint32_t {
 };
 
 enum MapFlags : uint32_t {
-    kMapRead   = 1u << 0,
-    kMapWrite  = 1u << 1,
-    kMapExec   = 1u << 2,
-    kMapDevice = 1u << 3,
+    kMapRead         = 1u << 0,
+    kMapWrite        = 1u << 1,
+    kMapExec         = 1u << 2,
+    kMapDevice       = 1u << 3,
     kMapWriteCombine = 1u << 4, // With kMapDevice: write-combining if supported, else uncached
+    kMapHuge         = 1u << 5, // Out-flag from aspace_query_page: backed by a 2 MiB leaf mapping
+    kMapProtNone     = 1u << 6, // Resident inaccessible mapping (preserves PA, traps user access)
 };
 
 struct MemRegion {
@@ -60,6 +62,7 @@ struct alignas(64) TaskContext {
 #ifdef __x86_64__
     // 64-byte aligned for XSAVE/XRSTOR (x87 + SSE + AVX + AVX-512 = 2688 bytes).
     alignas(64) uint8_t fpu[2688];
+    uint64_t gs_base; // user GS_BASE (IA32_KERNEL_GS_BASE while in Ring 0)
 #else
     // 64-byte aligned for XSAVE/XRSTOR (x87 + SSE + AVX = 832 bytes), FXSAVE (512), or FNSAVE (108).
     alignas(64) uint8_t fpu[896];
@@ -269,6 +272,7 @@ struct PmuCounters {
     uint64_t mask, fixed_mask, added;
     PmuOp group;
     uint8_t gp_count;
+    uint8_t backend; // arch-specific counter bank (x86: 0=Intel, 1=AMD legacy 4-ctr, 2=AMD ExtCore 6-ctr)
     bool all_rings;
 };
 
@@ -449,6 +453,11 @@ struct HalOps {
     // Secondary CPUs can be spinning on the kernel lock with IRQs masked.
     void (*reboot_poll)() = nullptr;
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
+    // Optional 2 MiB huge-page mapping (va & pa 2 MiB aligned):
+    // flags == 0 unmaps an existing 2 MiB leaf (false if split); pa == 0 && flags != 0 probes if the 2 MiB slot is empty;
+    // pa != 0 && flags != 0 maps a new 2 MiB leaf (or updates flags in-place if already mapped to the same pa).
+    bool (*aspace_map_huge)(AspaceId aspace, VirtAddr va, PhysAddr pa, uint32_t flags) = nullptr;
+    bool prot_none_supported = false;
     uint64_t (*rtc_unix_secs)() = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
     // Interrupt number of an input of the interrupt controller, 0 when it has none; and how the input works.

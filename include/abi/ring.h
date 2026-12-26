@@ -155,6 +155,15 @@ enum class OpCode : uint8_t {
                        // 022 at first; children inherit it
     kLink        = 75, // another name for a file (addr/len = file, aux[0]/aux[1] = new name), paths as kRename; a link is not
                        // followed -> 0, kErrNotImpl from file systems without hard links
+    kEventSet    = 76, // persistent epoll-style event set (op_flags = EventSetOp): O(ready) readiness delivery
+};
+
+enum EventSetOp : uint32_t {
+    kEventSetCreate = 0, // aux[0] = 0 or kOpenCloseOnExec -> set_fd
+    kEventSetAdd    = 1, // handle = set_fd, aux[0] = target_fd, aux[1] = PollEvents, offset = user_data -> 0
+    kEventSetMod    = 2, // handle = set_fd, aux[0] = target_fd, aux[1] = PollEvents, offset = user_data -> 0
+    kEventSetDel    = 3, // handle = set_fd, aux[0] = target_fd -> 0
+    kEventSetWait   = 4, // handle = set_fd, addr = EventItem*, len = max_events, aux[0] = timeout_ms -> ready count
 };
 
 enum GroupOp : uint32_t {
@@ -498,10 +507,12 @@ static_assert(sizeof(FsSpace) == 112);
 
 // kPollHup of an open /proc/<pid>/status: the process has ended and kWait can collect it, or has done so.
 enum PollEvents : uint16_t {
-    kPollIn   = 1u << 0,
-    kPollOut  = 1u << 1,
-    kPollHup  = 1u << 2,
-    kPollNval = 1u << 3,
+    kPollIn      = 1u << 0,
+    kPollOut     = 1u << 1,
+    kPollHup     = 1u << 2,
+    kPollNval    = 1u << 3,
+    kPollEdge    = 1u << 8, // kEventSet: edge-triggered delivery (re-armed only on state transition)
+    kPollOneShot = 1u << 9, // kEventSet: disarm after one delivery until kEventSetMod re-arms it
 };
 
 inline constexpr uint32_t kPollForever = 0xFFFFFFFFu;
@@ -510,6 +521,13 @@ struct PollFd {
     int32_t  fd;
     uint16_t events;
     uint16_t revents;
+};
+
+struct EventItem {
+    uint64_t user_data;
+    int32_t  fd;
+    uint16_t events;
+    uint16_t reserved;
 };
 
 inline constexpr uint32_t kIsattyPosix = 1u; // queries actual descriptors, including PTY masters

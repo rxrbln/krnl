@@ -93,6 +93,35 @@ public:
         return first_overlap(start, end, page) != nullptr;
     }
 
+    static bool can_merge(const Vma& a, const Vma& b) {
+        if (a.end != b.start || a.has_guard != 0) return false;
+        if (a.kind != b.kind || (a.kind != VmaKind::kAnon && a.kind != VmaKind::kFile)) return false;
+        if (a.flags != b.flags || a.svc_fd != b.svc_fd || a.mod_idx != b.mod_idx ||
+            a.writable_file != b.writable_file) return false;
+        if (a.kind == VmaKind::kFile &&
+            static_cast<uint64_t>(a.file_off) + static_cast<uint64_t>(a.end - a.start) != b.file_off) {
+            return false;
+        }
+        return true;
+    }
+
+    // Coalesces vmas[idx] with compatible adjacent neighbors (returns final index).
+    size_t merge_around(size_t idx) {
+        if (idx >= vmas.size()) return idx;
+        while (idx + 1u < vmas.size() && can_merge(vmas[idx], vmas[idx + 1u])) {
+            vmas[idx].end = vmas[idx + 1u].end;
+            vmas[idx].has_guard = vmas[idx + 1u].has_guard;
+            vmas.erase(idx + 1u);
+        }
+        while (idx > 0u && can_merge(vmas[idx - 1u], vmas[idx])) {
+            vmas[idx - 1u].end = vmas[idx].end;
+            vmas[idx - 1u].has_guard = vmas[idx].has_guard;
+            vmas.erase(idx);
+            --idx;
+        }
+        return idx;
+    }
+
     // Inserts at its sorted position; fails on overlap or when out of memory.
     Vma* insert(const Vma& v, size_t page) {
         if (v.end <= v.start || overlaps(v.start, extent_end(v, page), page)) return nullptr;
@@ -149,6 +178,11 @@ public:
     uint32_t swap_find(hal::VirtAddr va) const {
         const size_t i = swap_index(va);
         return (i < swaps.size() && swaps[i].va == va) ? swaps[i].slot : 0u;
+    }
+
+    bool has_swap_in(hal::VirtAddr start, hal::VirtAddr end) const {
+        const size_t i = swap_index(start);
+        return i < swaps.size() && swaps[i].va < end;
     }
 
     bool swap_set(hal::VirtAddr va, uint32_t slot, uint32_t gen) {

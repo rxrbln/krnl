@@ -26,53 +26,71 @@ public:
     constexpr SpinLock() = default;
 
     void lock() {
-        for (;;) {
-            if (!__atomic_exchange_n(&locked_, 1u, __ATOMIC_ACQUIRE)) {
-                return;
-            }
-            while (__atomic_load_n(&locked_, __ATOMIC_RELAXED) != 0u) {
-                cpu_relax();
-            }
+        const uint16_t my = static_cast<uint16_t>(__atomic_fetch_add(&raw_, kNextInc, __ATOMIC_RELAXED) >> 16);
+        while (serving_load() != my) {
+            cpu_relax();
         }
     }
 
     template <typename PollFn>
     void lock_polling(PollFn&& poll, uintptr_t* spin_counter = nullptr) {
+        const uint16_t my = static_cast<uint16_t>(__atomic_fetch_add(&raw_, kNextInc, __ATOMIC_RELAXED) >> 16);
         uintptr_t spins = 0;
-        for (;;) {
-            if (!__atomic_exchange_n(&locked_, 1u, __ATOMIC_ACQUIRE)) {
-                if (spins > 0 && spin_counter != nullptr) {
-                    __atomic_fetch_add(spin_counter, spins, __ATOMIC_RELAXED);
-                }
-                return;
-            }
+        while (serving_load() != my) {
             poll();
-            while (__atomic_load_n(&locked_, __ATOMIC_RELAXED) != 0u) {
-                poll();
-                ++spins;
-                cpu_relax();
-            }
+            ++spins;
+            cpu_relax();
+        }
+        if (spins > 0 && spin_counter != nullptr) {
+            __atomic_fetch_add(spin_counter, spins, __ATOMIC_RELAXED);
         }
     }
 
     bool try_lock() {
-        return !__atomic_exchange_n(&locked_, 1u, __ATOMIC_ACQUIRE);
+        Ticket cur{__atomic_load_n(&raw_, __ATOMIC_RELAXED)};
+        if (cur.p.serving != cur.p.next) return false;
+        Ticket want = cur;
+        want.p.next = static_cast<uint16_t>(want.p.next + 1u);
+        return __atomic_compare_exchange_n(&raw_, &cur.raw, want.raw, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
     }
 
     void unlock() {
-        __atomic_store_n(&locked_, 0u, __ATOMIC_RELEASE);
+        const uint16_t cur = static_cast<uint16_t>(__atomic_load_n(&raw_, __ATOMIC_RELAXED));
+        __atomic_store_n(&serving_slot(), static_cast<uint16_t>(cur + 1u), __ATOMIC_RELEASE);
     }
 
     void reset() {
-        __atomic_store_n(&locked_, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&raw_, 0u, __ATOMIC_RELAXED);
     }
 
     bool is_locked() const {
-        return __atomic_load_n(&locked_, __ATOMIC_RELAXED) != 0u;
+        const Ticket t{__atomic_load_n(&raw_, __ATOMIC_RELAXED)};
+        return t.p.serving != t.p.next;
     }
 
 private:
-    alignas(64) mutable volatile uint32_t locked_ = 0u;
+    static constexpr uint32_t kNextInc = 0x10000u;
+    union Ticket {
+        uint32_t raw;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        struct { uint16_t next, serving; } p;
+#else
+        struct { uint16_t serving, next; } p;
+#endif
+    };
+    uint16_t serving_load() const {
+        return static_cast<uint16_t>(__atomic_load_n(&raw_, __ATOMIC_ACQUIRE));
+    }
+    volatile uint16_t& serving_slot() const {
+        auto* halves = reinterpret_cast<volatile uint16_t*>(&raw_);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        return halves[1];
+#else
+        return halves[0];
+#endif
+    }
+
+    alignas(64) mutable volatile uint32_t raw_ = 0u;
 };
 
 class SpinLockGuard {

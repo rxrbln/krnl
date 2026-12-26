@@ -321,6 +321,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         case abi::OpCode::kPoll:
             return handle_poll(t, sqe, should_resched);
+        case abi::OpCode::kEventSet:
+            return handle_event_set(t, sqe, should_resched);
         case abi::OpCode::kReady:
             return handle_ready(t, sqe);
         case abi::OpCode::kFileStatus:

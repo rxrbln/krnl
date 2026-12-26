@@ -1495,8 +1495,20 @@ size_t resident_pages(const Task& p) {
     size_t n = 0;
     for (size_t i = 0; i < p.owned.size(); ++i) n += p.owned[i].pa != 0;
     if (!g_hal->aspace_query_page || p.aspace == hal::kInvalidAspace) return n;
-    for (const Vma& v : p.vm.vmas)
-        for (hal::VirtAddr va = v.start; va < v.end; va += g_boot->page_size) n += g_hal->aspace_query_page(p.aspace, va, nullptr, nullptr);
+    for (const Vma& v : p.vm.vmas) {
+        for (hal::VirtAddr va = v.start; va < v.end;) {
+            uint32_t f = 0;
+            if (g_hal->aspace_query_page(p.aspace, va, nullptr, &f)) {
+                if ((f & hal::kMapHuge) != 0 && (va & (kHugePageSize - 1u)) == 0 && v.end - va >= kHugePageSize) {
+                    n += kHugePages;
+                    va += kHugePageSize;
+                    continue;
+                }
+                ++n;
+            }
+            va += g_boot->page_size;
+        }
+    }
     return n;
 }
 
@@ -1667,6 +1679,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_perf_irq_hits = 0;
         g_cow_faults = 0;
         g_demand_faults = 0;
+        g_thp_faults = 0;
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
@@ -2387,11 +2400,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) ++active_tasks;
         }
         kern::String out;
-        out.fmt("free_pages=%llu total_pages=%llu shm_active=%u c1_cache=%u tasks=%u cow=%u demand=%u pt=%u stack=%u",
+        out.fmt("free_pages=%llu total_pages=%llu shm_active=%u c1_cache=%u tasks=%u cow=%u demand=%u thp=%u pt=%u stack=%u",
                 static_cast<unsigned long long>(g_pmm.free_pages()),
                 static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 12),
                 shm_active, static_cast<uint32_t>(g_c1_pmm.count), active_tasks,
-                g_cow_faults, g_demand_faults, g_pt_pages_alloc, g_stack_grows);
+                g_cow_faults, g_demand_faults, g_thp_faults, g_pt_pages_alloc, g_stack_grows);
         uint32_t zombies = 0;
         size_t zombie_pages = 0;
         for (uint32_t i : tasks_in(TaskState::kExited)) {
@@ -2632,6 +2645,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_perf_irq_hits = 0;
         g_cow_faults = 0;
         g_demand_faults = 0;
+        g_thp_faults = 0;
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;

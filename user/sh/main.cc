@@ -1162,7 +1162,7 @@ int32_t open_when_served(abi::IoRing& ring, const char* path) {
         }
     } else if (cmd_eq(cmd, "polltest")) {
         int32_t pfds[2] = {-1, -1};
-        bool out_ok = false, in_ok = false, hup_ok = false;
+        bool out_ok = false, in_ok = false, hup_ok = false, epoll_ok = false;
         if (usr::pipe(ring, pfds) == 0) {
             abi::PollFd p1[2] = {
                 {pfds[0], abi::kPollIn, 0},
@@ -1187,9 +1187,75 @@ int32_t open_when_served(abi::IoRing& ring, const char* path) {
             hup_ok = (r3 == 1 && (p3[0].revents & abi::kPollHup) != 0);
             usr::close(ring, pfds[0]);
         }
+        // Persistent O(ready) kEventSet (epoll): level, edge, one-shot, nested set, close auto-detach + lock-free fast syscalls.
+        {
+            int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kEventSet, 0, 0, 0, abi::kEventSetCreate, 100));
+            int32_t ep2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kEventSet, 0, 0, 0, abi::kEventSetCreate, 101));
+            int32_t ep_pipe[2] = {-1, -1};
+            if (ep >= 0 && ep2 >= 0 && usr::pipe(ring, ep_pipe) == 0) {
+                abi::Sqe add = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(ep), 0, 0, abi::kEventSetAdd, 102);
+                add.aux[0] = static_cast<uint32_t>(ep_pipe[0]);
+                add.aux[1] = abi::kPollIn;
+                add.offset = 0x1122334455667788ULL;
+                abi::Sqe nest = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(ep2), 0, 0, abi::kEventSetAdd, 103);
+                nest.aux[0] = static_cast<uint32_t>(ep);
+                nest.aux[1] = abi::kPollIn;
+                nest.offset = 0x99ULL;
+                abi::EventItem ev[2]{};
+                abi::Sqe wt = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(ep),
+                                            reinterpret_cast<uintptr_t>(ev), 2, abi::kEventSetWait, 104);
+                wt.aux[0] = 0;
+                abi::Sqe wt2 = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(ep2),
+                                             reinterpret_cast<uintptr_t>(ev), 2, abi::kEventSetWait, 105);
+                wt2.aux[0] = 0;
+
+                bool ok = (usr::ring_call(ring, add) == 0 && usr::ring_call(ring, nest) == 0 &&
+                           usr::ring_call(ring, wt) == 0 && usr::ring_call(ring, wt2) == 0);
+                // Write -> level-triggered + nested ep2 ready!
+                usr::write(ring, ep_pipe[1], "ab", 2);
+                ok = ok && (usr::ring_call(ring, wt2) == 1 && ev[0].user_data == 0x99ULL);
+                ok = ok && (usr::ring_call(ring, wt) == 1 && ev[0].fd == ep_pipe[0] &&
+                            ev[0].user_data == 0x1122334455667788ULL && (ev[0].events & abi::kPollIn));
+                // Level-triggered stays ready on second wait before drain.
+                ok = ok && (usr::ring_call(ring, wt) == 1);
+                // Switch to edge-triggered (kPollEdge): fires once, then 0 until new write.
+                abi::Sqe mod = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(ep), 0, 0, abi::kEventSetMod, 106);
+                mod.aux[0] = static_cast<uint32_t>(ep_pipe[0]);
+                mod.aux[1] = abi::kPollIn | abi::kPollEdge;
+                mod.offset = 0xCAFEULL;
+                ok = ok && (usr::ring_call(ring, mod) == 0 &&
+                            usr::ring_call(ring, wt) == 1 && ev[0].user_data == 0xCAFEULL &&
+                            usr::ring_call(ring, wt) == 0);
+                usr::write(ring, ep_pipe[1], "c", 1);
+                ok = ok && (usr::ring_call(ring, wt) == 1 && ev[0].user_data == 0xCAFEULL);
+                // Switch to one-shot (kPollOneShot): disarms after 1 delivery even across new writes.
+                mod.aux[1] = abi::kPollIn | abi::kPollOneShot;
+                mod.offset = 0xBEEFULL;
+                ok = ok && (usr::ring_call(ring, mod) == 0 &&
+                            usr::ring_call(ring, wt) == 1 && ev[0].user_data == 0xBEEFULL);
+                usr::write(ring, ep_pipe[1], "d", 1);
+                ok = ok && (usr::ring_call(ring, wt) == 0);
+                // Auto-detach on close(ep_pipe[0]).
+                usr::close(ring, ep_pipe[0]);
+                abi::Sqe del = usr::make_sqe(abi::OpCode::kEventSet, static_cast<uint32_t>(ep), 0, 0, abi::kEventSetDel, 107);
+                del.aux[0] = static_cast<uint32_t>(ep_pipe[0]);
+                ok = ok && (usr::ring_call(ring, del) == abi::kErrNoEnt);
+                usr::close(ring, ep_pipe[1]);
+                // Verify lock-free fast-path syscalls (kNop, kGetId, kClockRead, uncontended kFutexWake).
+                abi::ClockTime ct{};
+                uint32_t fword = 0;
+                ok = ok && (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 108)) == 0) &&
+                           (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 109)) > 0) &&
+                           (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&ct), 0, abi::kClockRead, 110)) == 0) &&
+                           (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFutexWake, 0, reinterpret_cast<uintptr_t>(&fword), 0, 1, 111)) == 0);
+                epoll_ok = ok;
+            }
+            if (ep2 >= 0) usr::close(ring, ep2);
+            if (ep >= 0) usr::close(ring, ep);
+        }
         pos = 0;
-        pos = usr::append_str(line, pos, (out_ok && in_ok && hup_ok)
-                                         ? "[sh] poll OK (out=1 in=1 hup=1)\n"
+        pos = usr::append_str(line, pos, (out_ok && in_ok && hup_ok && epoll_ok)
+                                         ? "[sh] poll OK (out=1 in=1 hup=1 epoll=1)\n"
                                          : "[sh] poll FAIL\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);

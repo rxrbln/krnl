@@ -638,7 +638,8 @@ bool swap_try_reclaim_one() {
 
                 hal::PhysAddr pa = 0;
                 uint32_t hw_flags = 0;
-                if (!g_hal->aspace_query_page(p.aspace, va, &pa, &hw_flags) || pa == 0) continue;
+                if (!g_hal->aspace_query_page(p.aspace, va, &pa, &hw_flags) || pa == 0 ||
+                    (hw_flags & hal::kMapProtNone) != 0) continue;
                 if (g_pmm.ref_count(pa) != 1u) continue;
 
                 // Reserve metadata before unmapping so we never lose a page on OOM.

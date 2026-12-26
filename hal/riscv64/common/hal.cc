@@ -509,28 +509,62 @@ uint64_t* next_table(uint64_t& e, bool allocate) {
     return reinterpret_cast<uint64_t*>(phys_ptr(pte_phys(e)));
 }
 
-uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+// Publishes a changed page of r: invalidated here, stale on every other hart until it flushes the ASID.
+void tlb_page_changed(AspaceRec* r, hal::AspaceId aspace, hal::VirtAddr va) {
+    const uint64_t gen = hal::TlbGenerations::next();
+    const uint64_t prev = __atomic_exchange_n(&r->tlb_gen, gen, __ATOMIC_ACQ_REL);
+    asm volatile("sfence.vma %0, %1" : : "r"(va), "r"(asid_of(aspace)) : "memory");
+    this_cpu().tlb.advance(aspace, prev, gen);
+}
+
+uint64_t* walk_or_alloc_l1_entry(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
     const size_t l2_off = static_cast<size_t>(off >> 30); // user window, then device window
     const size_t l1_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
-    const size_t l0_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
     uint64_t* l1 = next_table(r->l2[kUserL2First + l2_off], allocate);
-    if (!l1) return nullptr;
-    uint64_t* l0 = next_table(l1[l1_idx], allocate);
-    return l0 ? &l0[l0_idx] : nullptr;
+    return l1 ? &l1[l1_idx] : nullptr;
+}
+
+bool split_huge_l1(AspaceRec* r, hal::AspaceId aspace, uint64_t& l1e, hal::VirtAddr va) {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page) return false;
+    const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+    if (pt_pa == 0) return false;
+    const uint64_t base_pa = pte_phys(l1e);
+    const uint64_t leaf_flags = l1e & ~(((1ULL << 44) - 1u) << 10);
+    auto* l0 = reinterpret_cast<uint64_t*>(phys_ptr(pt_pa));
+    for (size_t i = 0; i < 512; ++i) {
+        l0[i] = make_pte(static_cast<uintptr_t>(base_pa + static_cast<uint64_t>(i) * 4096ULL), leaf_flags);
+    }
+    l1e = make_pte(static_cast<uintptr_t>(pt_pa), kPteV);
+    tlb_page_changed(r, aspace, va & ~0x1FFFFFULL);
+    return true;
+}
+
+uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return nullptr;
+    uint64_t* l1e = walk_or_alloc_l1_entry(aspace, va, allocate);
+    if (!l1e) return nullptr;
+    if ((*l1e & kPteV) != 0 && (*l1e & (kPteR | kPteW | kPteX)) != 0) {
+        if (!allocate || !split_huge_l1(r, aspace, *l1e, va)) return nullptr;
+    }
+    uint64_t* l0 = next_table(*l1e, allocate);
+    return l0 ? &l0[static_cast<size_t>((static_cast<uint64_t>(va - kUserVirtBase) >> 12) & 0x1FFu)] : nullptr;
 }
 
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return;
-    // User and device window: free every L0 and L1 below the root.
+    // User and device window: free every L0 and L1 below the root (skipping 2 MiB L1 leaf megapages).
     for (size_t e = kUserL2First; e < kDevL2First + kDevL2Count; ++e) {
         if ((r->l2[e] & kPteV) == 0 || (r->l2[e] & (kPteR | kPteW | kPteX)) != 0) continue;
         uint64_t* l1 = table_of(r->l2[e]);
         for (size_t d = 0; d < 512; ++d) {
-            if ((l1[d] & kPteV) != 0) free_table(static_cast<hal::PhysAddr>(pte_phys(l1[d])));
+            if ((l1[d] & kPteV) != 0 && (l1[d] & (kPteR | kPteW | kPteX)) == 0) {
+                free_table(static_cast<hal::PhysAddr>(pte_phys(l1[d])));
+            }
         }
         free_table(ptr_phys(l1));
     }
@@ -545,54 +579,11 @@ void aspace_destroy(hal::AspaceId aspace) {
     else asm volatile("sfence.vma" ::: "memory");
 }
 
-bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, false);
-    if (!pte_ptr || (*pte_ptr & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
-    const uint64_t pte = *pte_ptr;
-    if (out_pa) {
-        uint64_t pa = pte_phys(pte);
-        const uint64_t uoff = riscv::kBoard.uncached_dram_offset;
-        if (uoff && pa >= g_hw.ram_base + uoff && pa < g_hw.ram_end + uoff) pa -= uoff;
-        *out_pa = static_cast<hal::PhysAddr>(pa);
+uint64_t encode_user_pte(hal::PhysAddr pa, uint32_t flags) {
+    if ((flags & hal::kMapProtNone) != 0) {
+        // Supervisor-only leaf (V|R|A|D without U): preserves PA while trapping all U-mode accesses.
+        return make_pte(static_cast<uintptr_t>(pa), kPteV | kPteR | kPteA | kPteD);
     }
-    if (out_flags) {
-        uint32_t f = 0;
-        if (pte & kPteR) f |= hal::kMapRead;
-        if (pte & kPteW) f |= hal::kMapWrite;
-        if (pte & kPteX) f |= hal::kMapExec;
-        if (g_hw.thead_mae) {
-            const uint64_t attr = pte & kTheadMask;
-            if (attr == kTheadSo) f |= hal::kMapDevice;
-            else if (attr == kTheadNc) f |= hal::kMapDevice | hal::kMapWriteCombine;
-        }
-        *out_flags = f;
-    }
-    return true;
-}
-
-// Publishes a changed page of r: invalidated here, stale on every other hart until it flushes the ASID.
-void tlb_page_changed(AspaceRec* r, hal::AspaceId aspace, hal::VirtAddr va) {
-    const uint64_t gen = hal::TlbGenerations::next();
-    const uint64_t prev = __atomic_exchange_n(&r->tlb_gen, gen, __ATOMIC_ACQ_REL);
-    asm volatile("sfence.vma %0, %1" : : "r"(va), "r"(asid_of(aspace)) : "memory");
-    this_cpu().tlb.advance(aspace, prev, gen);
-}
-
-bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-    AspaceRec* r = g_aspaces.get(aspace);
-    if (!r) return false;
-
-    uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, flags != 0);
-    if (!pte_ptr) return (flags == 0);
-    if (flags == 0) {
-        *pte_ptr = 0;
-        tlb_page_changed(r, aspace, va);
-        return true;
-    }
-
     uint64_t pte_flags = kPteV | kPteU | kPteA | kPteD;
     if (flags & hal::kMapRead)  pte_flags |= kPteR;
     if (flags & hal::kMapWrite) pte_flags |= kPteW;
@@ -604,8 +595,112 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     } else if ((flags & hal::kMapWriteCombine) && riscv::kBoard.uncached_dram_offset &&
                pa >= g_hw.ram_base && pa < g_hw.ram_end)
         pa += riscv::kBoard.uncached_dram_offset; // uncached DRAM alias for DMA buffers
+    return make_pte(static_cast<uintptr_t>(pa), pte_flags);
+}
 
-    *pte_ptr = make_pte(static_cast<uintptr_t>(pa), pte_flags);
+uint32_t decode_user_pte_flags(uint64_t pte, bool huge) {
+    uint32_t f = huge ? hal::kMapHuge : 0u;
+    if ((pte & kPteU) == 0) return f | hal::kMapProtNone;
+    if (pte & kPteR) f |= hal::kMapRead;
+    if (pte & kPteW) f |= hal::kMapWrite;
+    if (pte & kPteX) f |= hal::kMapExec;
+    if (g_hw.thead_mae) {
+        const uint64_t attr = pte & kTheadMask;
+        if (attr == kTheadSo) f |= hal::kMapDevice;
+        else if (attr == kTheadNc) f |= hal::kMapDevice | hal::kMapWriteCombine;
+    }
+    return f;
+}
+
+hal::PhysAddr decode_user_pte_pa(uint64_t pte) {
+    uint64_t pa = pte_phys(pte);
+    const uint64_t uoff = riscv::kBoard.uncached_dram_offset;
+    if (uoff && pa >= g_hw.ram_base + uoff && pa < g_hw.ram_end + uoff) pa -= uoff;
+    return static_cast<hal::PhysAddr>(pa);
+}
+
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
+    const uint64_t* l1e = walk_or_alloc_l1_entry(aspace, va, false);
+    if (!l1e || (*l1e & kPteV) == 0) return false;
+    if ((*l1e & (kPteR | kPteW | kPteX)) != 0) {
+        if (out_pa) *out_pa = decode_user_pte_pa(*l1e) | (va & 0x1FF000ULL);
+        if (out_flags) *out_flags = decode_user_pte_flags(*l1e, true);
+        return true;
+    }
+    const uint64_t* l0 = table_of(*l1e);
+    const uint64_t pte = l0[static_cast<size_t>((static_cast<uint64_t>(va - kUserVirtBase) >> 12) & 0x1FFu)];
+    if ((pte & kPteV) == 0 || (pte & (kPteR | kPteW | kPteX)) == 0) return false;
+    if (out_pa) *out_pa = decode_user_pte_pa(pte);
+    if (out_flags) *out_flags = decode_user_pte_flags(pte, false);
+    return true;
+}
+
+bool l0_is_empty(const uint64_t* l0) {
+    for (size_t i = 0; i < 512; ++i) if ((l0[i] & kPteV) != 0) return false;
+    return true;
+}
+
+bool aspace_map_huge(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((va & 0x1FFFFFULL) != 0 || (pa & 0x1FFFFFULL) != 0) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
+    if (flags != 0 && pa == 0) {
+        const uint64_t* l1e = walk_or_alloc_l1_entry(aspace, va, false);
+        if (!l1e || (*l1e & kPteV) == 0) return true;
+        if ((*l1e & (kPteR | kPteW | kPteX)) != 0) return false;
+        return l0_is_empty(table_of(*l1e));
+    }
+    uint64_t* l1e = walk_or_alloc_l1_entry(aspace, va, flags != 0);
+    if (!l1e) return (flags == 0);
+    if (flags == 0) {
+        if ((*l1e & kPteV) == 0) return true;
+        if ((*l1e & (kPteR | kPteW | kPteX)) == 0) return false; // split into L0 table
+        *l1e = 0;
+        tlb_page_changed(r, aspace, va);
+        return true;
+    }
+    hal::PhysAddr reclaim_l0 = 0;
+    if ((*l1e & kPteV) != 0) {
+        if ((*l1e & (kPteR | kPteW | kPteX)) == 0) {
+            if (!l0_is_empty(table_of(*l1e))) return false;
+            reclaim_l0 = static_cast<hal::PhysAddr>(pte_phys(*l1e));
+        } else if (decode_user_pte_pa(*l1e) != pa) {
+            return false;
+        }
+    }
+    *l1e = encode_user_pte(pa, flags);
+    tlb_page_changed(r, aspace, va);
+    if (reclaim_l0) {
+        if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
+        free_table(reclaim_l0);
+    }
+    return true;
+}
+
+bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
+
+    uint64_t* l1e = walk_or_alloc_l1_entry(aspace, va, flags != 0);
+    if (!l1e) return (flags == 0);
+    if ((*l1e & kPteV) == 0) {
+        if (flags == 0) return true;
+    } else if ((*l1e & (kPteR | kPteW | kPteX)) != 0) {
+        if (!split_huge_l1(r, aspace, *l1e, va)) return false;
+    }
+    uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, flags != 0);
+    if (!pte_ptr) return (flags == 0);
+    if (flags == 0) {
+        *pte_ptr = 0;
+        tlb_page_changed(r, aspace, va);
+        return true;
+    }
+
+    *pte_ptr = encode_user_pte(pa, flags);
     tlb_page_changed(r, aspace, va);
     return true;
 }
@@ -646,13 +741,21 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     Cpu& me = this_cpu();
     const hal::AspaceId aspace = me.loaded_aspace;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va & ~0xFFFULL, false);
-    if (!pte_ptr) return false;
-    const uint64_t pte = *pte_ptr;
+    const uint64_t* l1e = walk_or_alloc_l1_entry(aspace, va & ~0xFFFULL, false);
+    if (!l1e || (*l1e & kPteV) == 0) return false;
+    uint64_t leaf = *l1e;
+    hal::PhysAddr page_pa = 0;
+    if ((leaf & (kPteR | kPteW | kPteX)) != 0) {
+        page_pa = pte_phys(leaf) | (va & 0x1FF000ULL);
+    } else {
+        const uint64_t* l0 = table_of(leaf);
+        leaf = l0[static_cast<size_t>((static_cast<uint64_t>((va & ~0xFFFULL) - kUserVirtBase) >> 12) & 0x1FFu)];
+        page_pa = pte_phys(leaf);
+    }
     constexpr uint64_t kReq = (1ULL << 0) | (1ULL << 4); // V | U
-    if ((pte & kReq) != kReq) return false;
-    if (write && (pte & (1ULL << 2)) == 0) return false; // W
-    *out_pa = pte_phys(pte);
+    if ((leaf & kReq) != kReq) return false;
+    if (write && (leaf & (1ULL << 2)) == 0) return false; // W
+    *out_pa = page_pa;
     return true;
 }
 
@@ -1286,6 +1389,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .shutdown = shutdown,
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
+        .aspace_map_huge = aspace_map_huge,
+        .prot_none_supported = true,
         .rtc_unix_secs = riscv::kBoard.rtc_secs,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,

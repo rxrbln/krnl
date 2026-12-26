@@ -1,4 +1,4 @@
-// Intel performance events, Intel SDM vol. 3, Performance Monitoring
+// Intel & AMD core performance events (Intel SDM vol. 3 / AMD APM vol. 2, Performance Monitoring)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
@@ -10,8 +10,9 @@ namespace hal::x86 {
 // Count user (or user+kernel for kStartAll) execution. Never write the counters, measure deltas modulo each bank's width.
 inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int (*write)(uint32_t, uint64_t)) {
     using P = PmuCounters;
-    constexpr uint32_t sel = 0x186, pmc = 0xC1, fixed = 0x309, fixed_ctrl = 0x38D, global = 0x38F;
     using Op = PmuOp;
+    constexpr uint8_t kIntel = 0, kAmdLegacy = 1, kAmdExt = 2;
+    constexpr uint32_t sel = 0x186, pmc = 0xC1, fixed = 0x309, fixed_ctrl = 0x38D, global = 0x38F;
     // Intel perfmon SNB/events/sandybridge_core.json. Bits 31:24 hold the counter mask.
     using Events = uint32_t[P::kProgrammable];
     static constexpr Events general = {0x4F2E, 0x412E, 0x00C4, 0x00C5};
@@ -51,6 +52,20 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
     const bool full = start ? op != Op::kStartLlc : c.fixed_mask != 0;
     unsigned n = start ? P::selectors(op) : (c.gp_count ? c.gp_count : P::selectors(c.group));
     auto read = [&](uint32_t reg, uint64_t& v) { return src.rdmsr(src.ctx, reg, &v); };
+
+    // AMD core PMU: 4 legacy counters (0xC0010000/0xC0010004) or 6 PerfCtrExtCore counters (0xC0010200/0xC0010201).
+    static constexpr P::Index amd_full_slots[6] = {P::kInstructions, P::kCycles, P::kBranches, P::kMispredicts, P::kRefs, P::kMisses};
+    static constexpr P::Index amd_llc_slots[2] = {P::kRefs, P::kMisses};
+    auto amd_sel = [](bool ext, unsigned i) -> uint32_t { return ext ? (0xC0010200u + 2u * i) : (0xC0010000u + i); };
+    auto amd_pmc = [](bool ext, unsigned i) -> uint32_t { return ext ? (0xC0010201u + 2u * i) : (0xC0010004u + i); };
+    auto amd_release = [&](bool ext, unsigned gp_n) {
+        bool ok = true;
+        for (unsigned i = 0; i < gp_n; ++i)
+            if (write(amd_sel(ext, i), 0)) ok = false;
+        if (ok) c = {};
+        return ok;
+    };
+
     auto sample = [&](uint64_t* values, unsigned gp_n) {
         for (unsigned i = 0; i < gp_n; ++i)
             if (!read(pmc + i, values[i])) return false;
@@ -73,7 +88,44 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
     if (start) {
         if (c.mask) return kHwRegBusy;
         const CpuIdent id = identify(src);
-        if (id.vendor != Vendor::kIntel || id.max_leaf < 0xA || !(id.leaf1_edx & (1u << 5))) return kHwRegAbsent;
+        if (!(id.leaf1_edx & (1u << 5))) return kHwRegAbsent;
+        if (id.vendor == Vendor::kAmd || id.vendor == Vendor::kHygon) {
+            if (model || id.family < 0x10u) return kHwRegAbsent;
+            const bool ext = id.max_ext >= 0x80000001u && (src.cpuid(src.ctx, 0x80000001u, 0).c & (1u << 23)) != 0u;
+            const unsigned gp_n = full ? (ext ? 6u : 4u) : 2u;
+            const uint32_t ev_refs = id.family >= 0x17u ? 0xFF60u : 0x077Du;
+            const uint32_t ev_misses = id.family >= 0x17u ? 0x0964u : 0x077Eu;
+            const uint32_t full_ev[6] = {0x00C0u, 0x0076u, 0x00C2u, 0x00C3u, ev_refs, ev_misses};
+            const uint32_t llc_ev[2] = {ev_refs, ev_misses};
+            const uint32_t* ev = full ? full_ev : llc_ev;
+            const P::Index* slots = full ? amd_full_slots : amd_llc_slots;
+            uint64_t v = 0;
+            for (unsigned i = 0; i < gp_n; ++i) {
+                if (!read(amd_sel(ext, i), v)) return kHwRegFault;
+                if (v) return kHwRegBusy;
+            }
+            for (unsigned i = 0; i < gp_n; ++i)
+                if (!read(amd_pmc(ext, i), c.base[slots[i]])) return kHwRegFault;
+            const bool all_rings = op == Op::kStartAll;
+            const uint64_t ring_bits = (1u << 22) | (1u << 16) | (all_rings ? (1u << 17) : 0u);
+            c.group = op;
+            c.gp_count = static_cast<uint8_t>(gp_n);
+            c.backend = ext ? kAmdExt : kAmdLegacy;
+            c.all_rings = all_rings;
+            c.mask = (1ULL << 48) - 1u;
+            c.fixed_mask = full ? c.mask : 0u;
+            c.added = 0u;
+            for (unsigned i = 0; i < gp_n; ++i) {
+                const uint64_t want = ring_bits | ev[i];
+                if (write(amd_sel(ext, i), want) || !read(amd_sel(ext, i), v) || v != want) {
+                    amd_release(ext, gp_n);
+                    c = {};
+                    return kHwRegFault;
+                }
+            }
+            return kHwRegOk;
+        }
+        if (id.vendor != Vendor::kIntel || id.max_leaf < 0xA) return kHwRegAbsent;
         if (model && (id.family != 6 || id.model != 0x2A)) return kHwRegAbsent;
         if ((op == Op::kSimd || op == Op::kFp32 || op == Op::kFp64 || op == Op::kTransitions) && !(id.leaf1_ecx & (1u << 28)))
             return kHwRegAbsent;
@@ -103,6 +155,7 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
         const uint64_t enable = ((1ULL << n) - 1) | (full ? 0x700000000ULL : 0);
         c.group = op;
         c.gp_count = static_cast<uint8_t>(n);
+        c.backend = kIntel;
         c.all_rings = all_rings;
         c.mask = ~uint64_t{0} >> (64 - width);
         c.fixed_mask = full ? ~uint64_t{0} >> (64 - fw) : 0;
@@ -122,6 +175,24 @@ inline int32_t pmu_events(PmuOp op, PmuCounters& c, const CpuidSource& src, int 
         return kHwRegOk;
     }
     if (!c.mask) return kHwRegAbsent;
+    if (c.backend != kIntel) {
+        const bool ext = c.backend == kAmdExt;
+        if (op == Op::kStop || op == Op::kStopLlc) {
+            if (full != (op == Op::kStop)) return kHwRegBusy;
+            return amd_release(ext, n) ? kHwRegOk : kHwRegFault;
+        }
+        if (op != Op::kRead) return kHwRegDenied;
+        const P::Index* slots = full ? amd_full_slots : amd_llc_slots;
+        uint64_t now[6]{};
+        for (unsigned i = 0; i < n; ++i)
+            if (!read(amd_pmc(ext, i), now[i])) return kHwRegFault;
+        for (unsigned i = 0; i < P::kCount; ++i) c.value[i] = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            const P::Index s = slots[i];
+            c.value[s] = (now[i] - c.base[s]) & c.mask;
+        }
+        return kHwRegOk;
+    }
     if (op == PmuOp::kStop || op == PmuOp::kStopLlc) {
         if (full != (op == PmuOp::kStop)) return kHwRegBusy;
         return release(n, c.all_rings) ? kHwRegOk : kHwRegFault;

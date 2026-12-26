@@ -35,7 +35,10 @@ struct __attribute__((packed, aligned(4096))) SvmVmcb {
     uint32_t intercept_exc;      // 0x008
     uint32_t intercept_misc1;    // 0x00C
     uint32_t intercept_misc2;    // 0x010
-    uint8_t  pad0[0x040 - 0x014];
+    uint32_t intercept_misc3;    // 0x014
+    uint8_t  pad0[0x03C - 0x018];
+    uint16_t pause_filter_thresh;// 0x03C
+    uint16_t pause_filter_count; // 0x03E
     uint64_t iopm_base_pa;       // 0x040
     uint64_t msrpm_base_pa;      // 0x048
     uint64_t tsc_offset;         // 0x050
@@ -101,6 +104,9 @@ struct __attribute__((packed, aligned(4096))) SvmVmcb {
 
 static_assert(sizeof(SvmVmcb) == 4096, "VMCB must be 4 KiB");
 static_assert(__builtin_offsetof(SvmVmcb, intercept_misc1) == 0x00C, "VMCB intercept_misc1 offset");
+static_assert(__builtin_offsetof(SvmVmcb, pause_filter_thresh) == 0x03C, "VMCB pause_filter_thresh offset");
+static_assert(__builtin_offsetof(SvmVmcb, pause_filter_count) == 0x03E, "VMCB pause_filter_count offset");
+static_assert(__builtin_offsetof(SvmVmcb, iopm_base_pa) == 0x040, "VMCB iopm_base_pa offset");
 static_assert(__builtin_offsetof(SvmVmcb, guest_asid) == 0x058, "VMCB guest_asid offset");
 static_assert(__builtin_offsetof(SvmVmcb, exitcode) == 0x070, "VMCB exitcode offset");
 static_assert(__builtin_offsetof(SvmVmcb, np_enable) == 0x090, "VMCB np_enable offset");
@@ -127,6 +133,7 @@ struct AmdSvm {
     static constexpr uint32_t kIntRdpmc      = 1u << 15;
     static constexpr uint32_t kIntCpuid      = 1u << 18;
     static constexpr uint32_t kIntInvd       = 1u << 22;
+    static constexpr uint32_t kIntPause      = 1u << 23;
     static constexpr uint32_t kIntHlt        = 1u << 24;
     static constexpr uint32_t kIntInvlpga    = 1u << 26;
     static constexpr uint32_t kIntIoio       = 1u << 27;
@@ -173,7 +180,7 @@ struct AmdSvm {
 
     enum ExitCode : uint64_t {
         kExitReadDr0 = 0x20, kExitWriteDr0 = 0x30, kExitDr3 = 0x33, kExitExc0 = 0x40, kExitExcEnd = 0x60,
-        kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76,
+        kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76, kExitPause = 0x77,
         kExitHlt = 0x78, kExitInvlpga = 0x7A, kExitIoio = 0x7B, kExitMsr = 0x7C, kExitFerrFreeze = 0x7E, kExitShutdown = 0x7F, kExitVmrun = 0x80,
         kExitVmmcall = 0x81, kExitSkinit = 0x86, kExitWbinvd = 0x89, kExitMonitor = 0x8A, kExitXsetbv = 0x8D, kExitNpf = 0x400,
     };
@@ -205,6 +212,7 @@ struct AmdSvm {
         uint64_t     asid_round = 0;
         uint32_t     dirty = kCleanSupported; // VMCB clean_bits groups modified by software
         bool         uses_dr = false;      // the guest has touched DR0-DR3
+        uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted, as for EVENTINJ
         uint64_t     dr[4]{};
         SvmGuestRegs regs{};
@@ -221,6 +229,9 @@ struct AmdSvm {
     bool     next_rip = false;
     bool     vmcb_clean = false;
     bool     flush_by_asid = false;
+    bool     pause_filter = false;
+    bool     pause_filter_thresh = false;
+    bool     rdtscp_available = false;
     uint32_t svm_rev = 0;
     uint32_t max_asid = 0;
     uint64_t iopm_pa = 0;  // I/O permission map, all ports intercepted
@@ -269,6 +280,7 @@ struct AmdSvm {
         if (a < 0x8000000Au) return;
         cpuid(0x80000001u, a, b, c, d);
         if ((c & (1u << 2)) == 0u) return; // CPUID Fn8000_0001_ECX[SVM]
+        rdtscp_available = (d & (1u << 27)) != 0u;
 
         const uint64_t vm_cr = rdmsr(kMsrVmCr);
         if ((vm_cr & (1ULL << 4)) != 0ULL) return; // VM_CR.SVMDIS locked by BIOS
@@ -280,6 +292,8 @@ struct AmdSvm {
         next_rip = (d & (1u << 3)) != 0u;
         vmcb_clean = (d & (1u << 5)) != 0u;
         flush_by_asid = (d & (1u << 6)) != 0u;
+        pause_filter = (d & (1u << 10)) != 0u;
+        pause_filter_thresh = (d & (1u << 12)) != 0u;
         if (max_asid < 2u || !npt_available) return;
 
         memset(iopm, 0xFF, kIopmBytes);
@@ -289,6 +303,7 @@ struct AmdSvm {
         for (const uint32_t msr : passed) {
             pass_msr(msrpm, msr);
         }
+        if (rdtscp_available) pass_msr(msrpm, hw::kMsrTscAux);
         iopm_pa = reinterpret_cast<uintptr_t>(iopm);
         msrpm_pa = reinterpret_cast<uintptr_t>(msrpm);
         available = true;
@@ -324,8 +339,13 @@ struct AmdSvm {
         vmcb->intercept_dr = kIntDr0to3;
         // Delivery of #AC and #DB can loop in the CPU forever; a machine check is the host's.
         vmcb->intercept_exc = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc);
-        vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown;
+        vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown |
+                                (pause_filter ? kIntPause : 0u);
         vmcb->intercept_misc2 = kIntSvmInsns | kIntWbinvd | kIntMonitor;
+        if (pause_filter) {
+            vmcb->pause_filter_count = 128u;
+            if (pause_filter_thresh) vmcb->pause_filter_thresh = 4096u;
+        }
         vmcb->v_tpr_irq = kVintrMasking;
         vmcb->msrpm_base_pa = msrpm_pa;
         vmcb->iopm_base_pa = iopm_pa;
@@ -460,6 +480,11 @@ struct AmdSvm {
         }
         asm volatile("clgi\n\tvmsave %%rax" : : "a"(host_vmcb_pa) : "memory");
         asm volatile("vmload %%rax" : : "a"(v.vmcb_pa) : "memory");
+        uint64_t host_tsc_aux = 0;
+        if (rdtscp_available) {
+            host_tsc_aux = rdmsr(hw::kMsrTscAux);
+            if (v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, v.tsc_aux);
+        }
         uint32_t internal_exits = 0;
         for (bool again = true; again;) {
             again = false;
@@ -515,6 +540,10 @@ struct AmdSvm {
                 again = false;
             }
         }
+        if (rdtscp_available) {
+            v.tsc_aux = rdmsr(hw::kMsrTscAux);
+            if (v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, host_tsc_aux);
+        }
         asm volatile("vmsave %%rax" : : "a"(v.vmcb_pa) : "memory");
         asm volatile("vmload %%rax\n\tstgi" : : "a"(host_vmcb_pa) : "memory");
         if (dr_loaded) save_dr(v.dr);
@@ -557,6 +586,10 @@ private:
         case kExitIntr:
         case kExitNmi:
         case kExitVintr:
+            out->reason = abi::kVmExitIntr;
+            break;
+        case kExitPause:
+            (void)finish_insn(v, vmcb, 2u);
             out->reason = abi::kVmExitIntr;
             break;
         case kExitRdpmc:

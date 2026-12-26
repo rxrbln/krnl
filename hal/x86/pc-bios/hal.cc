@@ -233,9 +233,15 @@ uint32_t g_ioapic_base = 0;
 hal::x86::IoApic g_ioapic{};
 uint32_t g_bsp_cr4_bits = 0x00000010u;
 bool g_has_vme = false;
+bool g_has_umip = false;
+bool g_has_tsc_aux = false;
 bool g_has_fxsr = false;
 uint64_t g_xsave_mask = 0;
 bool g_has_xsaveopt = false;
+
+void init_tsc_aux(uint32_t cpu_id) {
+    if (g_has_tsc_aux) asm volatile("wrmsr" : : "c"(hw::kMsrTscAux), "a"(cpu_id), "d"(0u) : "memory");
+}
 alignas(64) uint8_t g_zero_fpu[sizeof(hal::TaskContext::fpu)]{};
 bool g_zero_fpu_ready = false;
 
@@ -379,10 +385,16 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     for (uint16_t p = kPic2Cmd; p <= kPic2Data; ++p) deny(p);
     for (uint16_t p = kPciConfigAddr; p <= kPciConfigEnd; ++p) deny(p); // PCI config & reset (0xCF9)
     // CR4.VME IRB: 0 = hardware real-mode IVT delivery, 1 = trap #GP to monitor (DPMI-hookable 1Ch/23h/24h).
-    __builtin_memset(c.tss.vm86_irb, 0, sizeof(c.tss.vm86_irb));
-    c.tss.vm86_irb[0x1Cu >> 3] |= static_cast<uint8_t>(1u << (0x1Cu & 7u));
-    c.tss.vm86_irb[0x23u >> 3] |= static_cast<uint8_t>(1u << (0x23u & 7u));
-    c.tss.vm86_irb[0x24u >> 3] |= static_cast<uint8_t>(1u << (0x24u & 7u));
+    // With CR4.SMAP enabled, hardware VME's implicit supervisor read of the user-mapped IVT faults #PF,
+    // so trap INT n to the monitor while keeping hardware VIF for CLI/STI/PUSHF/POPF.
+    if (g_bsp_cr4_bits & hw::kCr4Smap) {
+        __builtin_memset(c.tss.vm86_irb, 0xFF, sizeof(c.tss.vm86_irb));
+    } else {
+        __builtin_memset(c.tss.vm86_irb, 0, sizeof(c.tss.vm86_irb));
+        c.tss.vm86_irb[0x1Cu >> 3] |= static_cast<uint8_t>(1u << (0x1Cu & 7u));
+        c.tss.vm86_irb[0x23u >> 3] |= static_cast<uint8_t>(1u << (0x23u & 7u));
+        c.tss.vm86_irb[0x24u >> 3] |= static_cast<uint8_t>(1u << (0x24u & 7u));
+    }
     c.tss.cpu.iomap_base = static_cast<uint16_t>(sizeof(IoTss32));
 
     c.df_tss.ss0 = c.df_tss.ss = c.df_tss.ds = c.df_tss.es = c.df_tss.fs = c.df_tss.gs = 0x10;
@@ -625,8 +637,22 @@ void init_paging_pse() {
     if (max_leaf >= 7u) {
         uint32_t a7 = 7u, b7 = 0, c7 = 0, d7 = 0;
         asm volatile("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
-        if (b7 & (1u << 7))  cr4_bits |= (1u << 20); // SMEP
-        if (b7 & (1u << 20)) cr4_bits |= (1u << 21); // SMAP
+        if (b7 & (1u << 7))  cr4_bits |= static_cast<uint32_t>(hw::kCr4Smep); // SMEP
+        if (b7 & (1u << 20)) {
+            cr4_bits |= static_cast<uint32_t>(hw::kCr4Smap); // SMAP
+            __builtin_memset(g_cpu[0].tss.vm86_irb, 0xFF, sizeof(g_cpu[0].tss.vm86_irb));
+        }
+        if (c7 & (1u << 2))  { cr4_bits |= static_cast<uint32_t>(hw::kCr4Umip); g_has_umip = true; } // UMIP
+        if (c7 & (1u << 22)) g_has_tsc_aux = true; // RDPID
+    }
+    {
+        uint32_t ext_max = 0x80000000u, eb = 0, ec = 0, ed = 0;
+        asm volatile("cpuid" : "+a"(ext_max), "=b"(eb), "=c"(ec), "=d"(ed));
+        if (ext_max >= 0x80000001u) {
+            uint32_t ea = 0x80000001u;
+            asm volatile("cpuid" : "+a"(ea), "=b"(eb), "=c"(ec), "=d"(ed));
+            if (ed & (1u << 27)) g_has_tsc_aux = true; // RDTSCP
+        }
     }
     bool has_xsave = false;
     if (max_leaf >= 1u) {
@@ -685,6 +711,7 @@ void init_paging_pse() {
     }
     g_cpu[0].loaded_aspace = 0;
     init_pat();
+    init_tsc_aux(0);
 }
 
 const hal::x86::IoMapPages& io_map_pages() {
@@ -778,16 +805,19 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         return true;
     }
 
-    uint32_t pte = static_cast<uint32_t>(pa) | (1u << 0) | (1u << 2); // Present | User
-    if (flags & hal::kMapWrite) pte |= (1u << 1);
-    if (flags & hal::kMapDevice) {
-        // PAT index 1 (PWT) is WC after init_pat(); without PAT use MTRR WC (WB in PTE) if covered, else PCD (UC-).
-        if ((flags & hal::kMapWriteCombine) && g_pat_wc) {
-            pte |= (1u << 3);
-        } else if ((flags & hal::kMapWriteCombine) && g_mtrr.covers_wc(pa)) {
-            // Leave PWT=0, PCD=0 (WB) so hardware MTRR WC applies.
-        } else {
-            pte |= (1u << 4);
+    uint32_t pte = static_cast<uint32_t>(pa) | (1u << 0); // Present
+    if ((flags & hal::kMapProtNone) == 0) {
+        pte |= (1u << 2); // User
+        if (flags & hal::kMapWrite) pte |= (1u << 1);
+        if (flags & hal::kMapDevice) {
+            // PAT index 1 (PWT) is WC after init_pat(); without PAT use MTRR WC (WB in PTE) if covered, else PCD (UC-).
+            if ((flags & hal::kMapWriteCombine) && g_pat_wc) {
+                pte |= (1u << 3);
+            } else if ((flags & hal::kMapWriteCombine) && g_mtrr.covers_wc(pa)) {
+                // Leave PWT=0, PCD=0 (WB) so hardware MTRR WC applies.
+            } else {
+                pte |= (1u << 4);
+            }
         }
     }
 
@@ -812,12 +842,16 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(pte & ~0xFFFu);
     if (out_pa) *out_pa = pa;
     if (out_flags) {
-        uint32_t f = hal::kMapRead | hal::kMapExec;
-        if (pte & (1u << 1)) f |= hal::kMapWrite;
-        if (pte & (1u << 4)) f |= hal::kMapDevice;
-        else if (pte & (1u << 3)) f |= hal::kMapDevice | hal::kMapWriteCombine;
-        else if (g_mtrr.covers_wc(pa)) f |= hal::kMapDevice | hal::kMapWriteCombine;
-        *out_flags = f;
+        if ((pte & (1u << 2)) == 0) {
+            *out_flags = hal::kMapProtNone;
+        } else {
+            uint32_t f = hal::kMapRead | hal::kMapExec;
+            if (pte & (1u << 1)) f |= hal::kMapWrite;
+            if (pte & (1u << 4)) f |= hal::kMapDevice;
+            else if (pte & (1u << 3)) f |= hal::kMapDevice | hal::kMapWriteCombine;
+            else if (g_mtrr.covers_wc(pa)) f |= hal::kMapDevice | hal::kMapWriteCombine;
+            *out_flags = f;
+        }
     }
     return true;
 }
@@ -1562,6 +1596,15 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     }
     r.s("[hal] syscall=").s(g_fast_syscall == FastSyscall::kSysenter ? "sysenter"
                            : g_fast_syscall == FastSyscall::kAmdSyscall ? "syscall" : "int80").s(" vdso=0xff000000\n");
+    r.s("[hal] cpu cr4:");
+    if (g_has_vme) r.s(" vme");
+    if (g_has_umip) r.s(" umip");
+    if (g_bsp_cr4_bits & hw::kCr4Smep) r.s(" smep");
+    if (g_bsp_cr4_bits & hw::kCr4Smap) r.s(" smap");
+    if (g_has_xsaveopt) r.s(" xsaveopt");
+    else if (g_xsave_mask) r.s(" xsave");
+    if (g_has_tsc_aux) r.s(" rdtscp");
+    r.s("\n");
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
@@ -1780,6 +1823,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
     init_pat();
+    init_tsc_aux(cpu->id);
     g_mtrr.apply_cpu();
     apply_fast_syscall_cpu(*cpu);
     init_machine_check(cpu->id);
@@ -3033,6 +3077,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,
+        .prot_none_supported = true,
         .rtc_unix_secs = []() -> uint64_t {
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(kCmosIndex, reg); return inb(kCmosData); });
         },

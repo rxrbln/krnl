@@ -67,6 +67,8 @@ struct Vmcs {
     static constexpr uint32_t kVmcsEntryIntError     = 0x4018u;
     static constexpr uint32_t kVmcsEntryInstrLen     = 0x401Au;
     static constexpr uint32_t kVmcsProcCtls2         = 0x401Eu;
+    static constexpr uint32_t kVmcsPleGap            = 0x4020u;
+    static constexpr uint32_t kVmcsPleWindow         = 0x4022u;
     static constexpr uint32_t kVmcsInstrErr          = 0x4400u;
     static constexpr uint32_t kVmcsExitReason        = 0x4402u;
     static constexpr uint32_t kVmcsExitIntInfo       = 0x4404u;
@@ -139,6 +141,7 @@ struct Vmcs {
     static constexpr uint64_t kEptW                  = 1ULL << 1;
     static constexpr uint64_t kEptX                  = 1ULL << 2;
     static constexpr uint64_t kEptMemWb              = 6ULL << 3;
+    static constexpr uint64_t kEptpAd                = 1ULL << 6;
     static constexpr uint64_t kEptLarge              = 1ULL << 7;
     static constexpr uint64_t kEptAddrMask           = 0x000FFFFFFFFFF000ULL;
     static constexpr uint64_t kIdentityPdGpa         = 0xFFFFF000ULL; // page directory of guests that run unpaged
@@ -147,7 +150,8 @@ struct Vmcs {
     static constexpr uint32_t kPinIntr = 1u << 0, kPinNmi = 1u << 3;
     static constexpr uint32_t kProcIntrWindow = 1u << 2, kProcHlt = 1u << 7, kProcInvlpg = 1u << 9, kProcMwait = 1u << 10, kProcRdpmc = 1u << 11, kProcCr3 = 3u << 15, kProcCr8 = 3u << 19,
                               kProcMovDr = 1u << 23, kProcIo = 1u << 24, kProcMsrBitmap = 1u << 28, kProcMonitor = 1u << 29, kProcSecondary = 1u << 31;
-    static constexpr uint32_t kProc2Ept = 1u << 1, kProc2Unrestricted = 1u << 7;
+    static constexpr uint32_t kProc2Ept = 1u << 1, kProc2Rdtscp = 1u << 3, kProc2Vpid = 1u << 5, kProc2Wbinvd = 1u << 6,
+                              kProc2Unrestricted = 1u << 7, kProc2Ple = 1u << 10, kProc2Invpcid = 1u << 12;
     static constexpr uint32_t kExitDebug = 1u << 2, kExitHost64 = 1u << 9, kExitSavePat = 1u << 18, kExitLoadPat = 1u << 19, kExitSaveEfer = 1u << 20,
                               kExitLoadEfer = 1u << 21;
     static constexpr uint32_t kEntryDebug = 1u << 2, kEntryGuest64 = 1u << 9, kEntryLoadPat = 1u << 14, kEntryLoadEfer = 1u << 15;
@@ -158,8 +162,8 @@ struct Vmcs {
     enum ExitReason : uint32_t {
         kExitException = 0, kExitExtInt = 1, kExitTripleFault = 2, kExitIntrWindow = 7, kExitCpuid = 10, kExitGetsec = 11, kExitHlt = 12,
         kExitInvd = 13, kExitInvlpg = 14, kExitRdpmc = 15, kExitVmcall = 18, kExitVmxFirst = 19, kExitVmxLast = 27, kExitCr = 28, kExitDr = 29, kExitIo = 30,
-        kExitRdmsr = 31, kExitWrmsr = 32, kExitMwaitInsn = 36, kExitMonitorInsn = 39, kExitEpt = 48, kExitInvept = 50, kExitInvvpid = 53,
-        kExitXsetbv = 55,
+        kExitRdmsr = 31, kExitWrmsr = 32, kExitMwaitInsn = 36, kExitMonitorInsn = 39, kExitPause = 40, kExitEpt = 48, kExitInvept = 50,
+        kExitInvvpid = 53, kExitWbinvd = 54, kExitXsetbv = 55,
     };
 
     static inline uint64_t rdmsr(uint32_t msr) {
