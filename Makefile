@@ -799,7 +799,7 @@ RIVR_TOOLS := \
 	rmdir rsync rurl scp sed seq sftp-server sh shasum shred shuf sleep sort split ssh sshd stat strings \
 	strip sync tac tail tar tee telnet test time timeout touch tr tree true truncate tsort \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
-KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsusb
+KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay radplay poweroff reboot lsusb
 ifneq ($(filter x86 x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
 endif
