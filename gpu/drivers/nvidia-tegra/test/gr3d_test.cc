@@ -1029,7 +1029,7 @@ void test_fallback_clip() {
         // (0, 0) to (0, -0.5) on the plane runs down y: a sixteenth up
         if (ps[0].count == 8) CHECK(at_window(ps[0], 6, 32, 32 + 1.0f / 16) && at_window(ps[0], 7, 32, 16 + 1.0f / 16));
     }
-    // a frustum plane: x beyond 1 is cut without an edge, edge 1 to 2 is all outside
+    // a frustum plane: x beyond 1 is cut with an edge on it (GL 4.6 compatibility 13.7), edge 1 to 2 is all outside
     put_vertex(r, s, 1, {1.5f, -0.5f, 0, 1}, kRed);
     put_vertex(r, s, 2, {1.5f, 0.5f, 0, 1}, kGreen);
     put_vertex(r, s, 0, {0.5f, -0.5f, 0, 1}, kBlack);
@@ -1037,7 +1037,10 @@ void test_fallback_clip() {
     CHECK(run(r, s, d));
     ps = passes(r);
     CHECK_EQ(ps.size(), 1u);
-    if (ps.size() == 1) CHECK_EQ(ps[0].count, 4u);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].count, 6u);
+        if (ps[0].count == 6) CHECK(at_window(ps[0], 2, 64, 16, 0) && at_window(ps[0], 3, 64, 32, 0));
+    }
     // all outside the user plane: nothing
     put_vertex(r, s, 0, {-0.5f, -0.5f, 0, 1}, kBlack);
     put_vertex(r, s, 1, {-0.25f, -0.5f, 0, 1}, kRed);
@@ -1109,13 +1112,14 @@ void test_fallback_polygons() {
     CHECK(run(r, s, d));
     ps = passes(r);
     if (ps.size() == 1) CHECK(near(*ps[0].at(0, 2), 4.0f / 65535.0f, 1e-7f) && near(*ps[0].at(3, 2), 4.0f / 65535.0f, 1e-7f));
-    // flat shading leaves generic varyings smooth
+    // flat shading leaves generic varyings smooth; the outlines of each face are a pass
     s.st.rs.flags |= abi::kPipeRsFlatShade, s.st.rs.cull = abi::PipeCull::kNone;
     r.g3.draws.clear();
     CHECK(run(r, s, d));
     ps = passes(r);
-    CHECK_EQ(ps.size(), 1u);
-    if (ps.size() == 1 && ps[0].count == 12u) CHECK(near(*ps[0].at(0, 4), 1.0f) && near(*ps[0].at(1, 5), 1.0f));
+    CHECK_EQ(ps.size(), 2u);
+    if (ps.size() == 2 && ps[0].count == 6u) CHECK(near(*ps[0].at(0, 4), 1.0f) && near(*ps[0].at(1, 5), 1.0f));
+    if (ps.size() == 2) CHECK_EQ(ps[1].count, 6u);
     r.fb.pipe_shader_destroy(&r.fb, p.vs);
     r.fb.pipe_shader_destroy(&r.fb, p.fs);
 

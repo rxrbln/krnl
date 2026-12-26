@@ -779,6 +779,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
                  abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry | abi::kPipeFeatTexMs |
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatDualSrc;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_tex_bindings = kG80UnitBinds;

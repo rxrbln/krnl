@@ -74,6 +74,8 @@ void open_rig() {
     // no depth buffer; patch edges lie within 0.75 px of the exact ones; cells are shaded in whole 5-bit steps, so
     // logic ops get exact colours
     g_rig.depth_readable = false, g_rig.edge_neighbours = true, g_rig.stipple4 = false, g_rig.color_start = true;
+    // tnl's coverage ramps rise by 255 a pixel: patch edges within kTol 0.75 px leave them up to ~190/255 off
+    g_rig.smooth_uncompared = "patch edges within 0.75 pixel of one-pixel coverage ramps";
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
     g_rig.scene = [](P::State& st, P::Fixed&) {
         using F = abi::PipeBlendFactor;

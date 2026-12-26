@@ -168,6 +168,7 @@ struct TexelView {
     void (*texel)(const TexelView& v, uint32_t x, uint32_t y, uint32_t z, float out[4]) = nullptr;
     const void* ctx = nullptr;
     const DepthCodec* codec = nullptr; // a depth target: rows of 32-bit words in this encoding
+    uint32_t depth = 1;                // of the level, for texel() of layouts that interleave its slices
 };
 
 struct TexBinding {
@@ -292,9 +293,15 @@ struct Raster {
     uint32_t coord_row = abi::kPipeNone; // target row FragCoord.y counts from, kPipeNone: the edge
     uint16_t line_factor = 1, line_pattern = 0xffff; // kPipeSetStipple
     uint32_t subpixel_bits = 0; // software pipe: polygon, line and point vertices on a card's grid of 2^-bits pixel (1 - 7), 0: 1/256
+    // software pipe, 1: vertices truncated (toward -inf) onto that grid instead of rounded to the nearest point, a
+    // card's convention; a rig-only knob, libGL, libvk and gpu-srv never set it (docs/sw-pipe.md)
+    uint32_t snap_floor = 0;
     // software pipe, 1: aliased line inputs and depth by the major axis coordinate, a card's convention instead of
     // GL 4.6 equation 14.5; a rig-only knob, libGL, libvk and gpu-srv never set it (docs/sw-pipe.md)
     uint32_t line_major = 0;
+    // software pipe, 1: aliased lines with both ends 1/256 pixel back along the major axis and the top-left rule on
+    // every edge, the convention of drivers drawing them as triangles of a top-left rasterizer; a rig-only knob
+    uint32_t line_back = 0;
     uint32_t poly_stipple[32] = {};
 };
 
@@ -342,6 +349,10 @@ struct Blit {
     Rect cut; // software, w 0: all of clip; else only the pixels of clip within cut are written, sampled as for all of it
     uint32_t mask = abi::kPipeBlitColor;
     abi::PipeFilter filter = abi::PipeFilter::kNearest;
+    // Linear filter between 3D slices: the colour of slice src1, the one after the source, weighted zw in (0, 1); drivers
+    // that do not filter in z are given the nearer slice instead
+    const Surface* src1 = nullptr;
+    float zw = 0;
 };
 inline bool unscaled(const Blit& b) {
     const int64_t w = int64_t{b.dst[2]} - b.dst[0], h = int64_t{b.dst[3]} - b.dst[1];

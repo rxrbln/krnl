@@ -92,6 +92,7 @@ struct Key {
     bool ddy_neg = false;     // NV4x ORIGIN_INVERTED: DDY runs against the inverted window y, its source negated
     bool stipple = false;     // the driver's polygon stipple variant of the program (compiled from that module)
     bool point_aa = false;    // the smooth point variant (prim_aa point_aa_fs)
+    bool point_ms = false;    // the multisampled round point variant (nv40_pipe.h point_ms_fs)
     FiltF32 f32[16] = {};     // 32-bit float textures filtered in the program, per unit
 };
 
@@ -101,6 +102,7 @@ constexpr uint16_t kTexSizeBuf = 0xfff0; // Patch::buf: width, height, 1 / width
 constexpr uint16_t kTexLevelBuf = 0xfff1; // base level width, height, depth, last level - base level
 constexpr uint16_t kTexLodBuf = 0xfff2;   // sampler LOD bias, min LOD, max LOD, max LOD bias
 constexpr uint16_t kTexBorderBuf = 0xfff3; // sampler border colour
+constexpr uint16_t kPointSampleBuf = 0xfff4; // the pass's sample offset from the pixel centre (point_ms_fs)
 struct Patch {
     uint32_t word = 0;
     uint16_t buf = 0;

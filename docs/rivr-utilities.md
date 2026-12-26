@@ -42,7 +42,7 @@ rm "$TMPDIR/afile"
 | Commands | Supported use and limits |
 | --- | --- |
 | `less`, `more`, `reset` | Page through a named file or piped output on the serial console with Space and quit with `q`. Use `reset` to restore terminal settings. |
-| `hostname`, `pgrep`, `pkill` | Read the fixed host name and match or signal tasks by their names in `/proc/ps`. Changing the host name needs a setter. The runtime supplies placeholder UID and start time values and lacks full command lines. |
+| `hostname`, `killall`, `pgrep`, `pkill` | Read the fixed host name and match or signal processes by their names and UIDs in `/proc/taskstats`. Changing the host name needs a setter. Names are cut after 31 bytes, start times give the order only, and the runtime lacks full command lines. |
 | `jq`, `shuf`, `make` | Filter JSON, shuffle input and run makefile recipes through the krnl shell. |
 | `rsync` | Synchronize files locally, through a remote shell (`rsync -e ssh SRC host:DEST`, also as its server) and with an rsync daemon (`rsync://host/module/path`), protocols 30 and 31. The runtime cannot preserve arbitrary timestamps with `-t`, so add `-c` to skip unchanged files on a later run. |
 | `shred`, `strip`, `zip` | Overwrite file contents, strip ELF files and create ZIP archives. |

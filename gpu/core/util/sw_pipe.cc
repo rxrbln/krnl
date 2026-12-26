@@ -643,6 +643,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                   abi::kPipeFeat2ShaderPrecision | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives |
                   abi::kPipeFeat2TargetReads | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
                   abi::kPipeFeat2PipelineStats | abi::kPipeFeat2DepthBounds | abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_patch_vertices = shader::kMaxPatchVertices, c.max_tess_level = shader::kMaxTessLevel;
     c.max_tess_vec4s = 32, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
     c.max_gather_comps = 4, c.max_vertex_streams = shader::kMaxVertexStreams;

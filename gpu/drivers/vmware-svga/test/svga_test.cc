@@ -1597,10 +1597,14 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         }
         if (so_on && xs() % 5 == 0) st.rs.flags |= abi::kPipeRsDiscard, rs.rs.flags |= abi::kPipeRsDiscard, ++ds.so_discards;
         // A segment drawn again the other way is another primitive, which GL's invariance rule leaves free (GL 4.6 appendix
-        // A): Equal and NotEqual against the depth the first one wrote would compare its last bits
+        // A): Equal and NotEqual against the depth the first one wrote would compare its last bits, as would every test
+        // but Always and Never against the depth it writes
         const bool lprim = dr.prim == Q::kLines || dr.prim == Q::kLineStrip || dr.prim == Q::kLineLoop ||
                            dr.prim == Q::kLinesAdj || dr.prim == Q::kLineStripAdj;
-        if (lprim && st.ds.depth_test && (st.ds.depth_func == abi::PipeCompare::kEqual || st.ds.depth_func == abi::PipeCompare::kNotEqual)) {
+        const abi::PipeCompare zfn = st.ds.depth_func;
+        const bool ztie = zfn == abi::PipeCompare::kEqual || zfn == abi::PipeCompare::kNotEqual ||
+                          (st.ds.depth_write && zfn != abi::PipeCompare::kAlways && zfn != abi::PipeCompare::kNever);
+        if (lprim && st.ds.depth_test && ztie) {
             std::vector<uint32_t> id;
             for (uint32_t i = 0; i < dr.count; ++i) {
                 uint32_t v = dr.first + i;
@@ -1654,10 +1658,17 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         // Samples of both passes, primitives and stream output of the first only
         uint64_t samples = 0, samples2 = 0;
         P::PrimCount prims, prims2;
+        // lines of the driver's GS: triangles of D3D's top-left rule with the ends a subpixel back
+        auto gs_lines = [&](abi::PipePolyMode mode) {
+            const SH::Module& vir = reinterpret_cast<const S::Shader*>(st.gs ? st.gs : st.vs)->ir;
+            const uint8_t xk = S::expansion(S::px(d), st, S::raster_prim(st, dr.prim), mode, vir, reinterpret_cast<const S::Shader*>(st.fs)->ir);
+            return uint32_t{xk == S::kExpandLines || xk == S::kExpandTriLines};
+        };
+        rs.rs.line_back = gs_lines(rs.rs.poly_front);
         if (faces) {
             rs.rs.cull = abi::PipeCull::kBack;
             check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples, &prims), "reference draw of the front faces");
-            rs.rs.cull = abi::PipeCull::kFront;
+            rs.rs.cull = abi::PipeCull::kFront, rs.rs.line_back = gs_lines(rs.rs.poly_back);
             const uint32_t nso = rs.so.nbuf;
             rs.so.nbuf = 0;
             check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples2, &prims2), "reference draw of the back faces");

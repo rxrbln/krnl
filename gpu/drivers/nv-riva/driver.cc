@@ -99,14 +99,14 @@ void init_objects(RivaDev* d, uint32_t tnt1_bus) {
         {kObjFlags2d | kClsGdi, 2, 0, 0},
         {is_nv10(d) ? kClsSurf3d10 : kClsSurf3d04, 0, dma2d, 0},
         {is_nv10(d) ? kClsTri10 : kClsTri04, 0, dma2d, 0},
-        {d->chipset >= 0x25 ? kv::kClsKelvin25 : kv::kClsKelvin20, 0, 0, 0}, // as nouveau's objects of the class
+        {tcl_class(d), 0, 0, 0}, // as nouveau's objects of the class
         // TNT1 reads its push buffer through PCI at the aperture's bus address
         {kDmaDw0 | 0x2u | (tnt1_bus ? 0x00020000u : 0u), kPushBytes - 1, (d->push_off + tnt1_bus) | kDmaRw, kDmaRw},
     };
     for (uint32_t i = 0; i < kObjCount; ++i) {
         for (uint32_t k = 0; k < 4; ++k) inst_w(d, obj_at(i) + 4 * k, words[i][k]);
         const bool dx6 = i == kObjSurf3d || i == kObjTri;
-        if (i == kObjPush || (dx6 && (!d->has_3d || is_kelvin(d))) || (i == kObjKelvin && !is_kelvin(d))) continue;
+        if (i == kObjPush || (dx6 && (!d->has_3d || is_nv10(d))) || (i == kObjTcl && !is_nv10(d))) continue;
         ramht_insert(d, kHandle + i, kCtxValid | (i == kObjVram ? 0u : kCtxGraph) | obj_at(i) >> 4);
     }
 }
@@ -123,15 +123,7 @@ void init_pgraph(RivaDev* d) {
     } else if (is_kelvin(d)) {
         return kelvin_pgraph(d);
     } else {
-        wr(d, kGrDebug0, ~0u), wr(d, kGrDebug0, 0);
-        wr(d, kGrIntrEn, 0), wr(d, kGrIntr, ~0u);
-        wr(d, kGrCtxCtl10, 0x10010100);
-        wr(d, 0x400714, ~0u), wr(d, kGrFifo, 1);
-        wr(d, 0x400710, (rd(d, 0x400710) & 0x0007ff00u) | 0x00020100u);
-        wr(d, kGrDebug1, 0x00118700), wr(d, kGrDebug2, 0x24e00810), wr(d, kGrDebug3, 0x55de0030);
-        for (uint32_t i = 0; i < 32; ++i) wr(d, 0x400b00 + 4 * i, rd(d, kPfbTile + 4 * i));
-        wr(d, 0x400640, 0), wr(d, 0x400644, 0), wr(d, 0x400684, d->vram - 1), wr(d, 0x400688, d->vram - 1);
-        wr(d, 0x400810, 0), wr(d, 0x400608, ~0u);
+        celsius_pgraph(d);
     }
     wr(d, kGrClipMinX, 0), wr(d, kGrClipMinY, 0), wr(d, kGrClipMaxX, 0x7fff), wr(d, kGrClipMaxY, 0x7fff);
 }
@@ -146,8 +138,8 @@ void init_channel(RivaDev* d) {
     static constexpr uint32_t kBind[] = {kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjSurf3d, kObjBlit, kObjGdi, kObjTri};
     for (uint32_t s = 0; s < 8; ++s) {
         const bool dx6 = kBind[s] == kObjSurf3d || kBind[s] == kObjTri;
-        if (dx6 && is_kelvin(d) && s == kScKelvin) push1(d, s, kMthdObject, kHandle + kObjKelvin);
-        else if (!dx6 || (d->has_3d && !is_kelvin(d))) push1(d, s, kMthdObject, kHandle + kBind[s]);
+        if (dx6 && is_nv10(d) && s == kScTcl) push1(d, s, kMthdObject, kHandle + kObjTcl);
+        else if (!dx6 || (d->has_3d && !is_nv10(d))) push1(d, s, kMthdObject, kHandle + kBind[s]);
     }
     push1(d, kScRop, kRopRop, kRopMasked);
     const uint32_t pat[] = {2, 0, 1, 0, ~0u, ~0u, ~0u}; // LE mono, 8x8, mono, colour 0, colour 1, all ones
@@ -155,6 +147,8 @@ void init_channel(RivaDev* d) {
     push1(d, kScGdi, kGdiMonoFmt, 2);
     if (is_kelvin(d)) {
         kelvin_channel(d);
+    } else if (is_celsius(d)) {
+        celsius_channel(d);
     } else if (d->has_3d) { // video memory for both buffers and textures, the 3D surfaces of the triangle
         const uint32_t dma[3] = {kHandle + kObjVram, kHandle + kObjVram, kHandle + kObjSurf3d};
         push(d, kScSurf3d, kS3DmaColor, dma, 2);
@@ -186,6 +180,7 @@ void init_card(RivaDev* d, uint32_t tnt1_bus) {
     init_2d(d->base);
     if (d->has_3d) init_pipe(d->base);
     if (is_kelvin(d)) kelvin_pipe(d->base);
+    else if (is_celsius(d) && d->has_3d) celsius_pipe(d->base);
     riva_wait_idle(&d->base); // the channel runs
     init_tiles(d);
 }
@@ -226,7 +221,7 @@ FbDev* probe_nv_riva_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     d.scratch_off = d.push_off - kScratchBytes, d.cursor_off = d.scratch_off - kCursorBytes;
     if (const uint32_t hz = kelvin_hierz_bytes(&d)) d.hierz_off = (d.cursor_off - hz) & ~4095u;
     usr::KlogLine(ring).s("[riva] NV").x(chipset, 2).s(" (").x(p.device, 4).s("), ").u(d.vram >> 20).s(" MB, crystal ").u(d.crystal).s(" kHz")
-        .s(is_kelvin(&d) ? ", kelvin 3D" : "");
+        .s(is_kelvin(&d) ? ", kelvin 3D" : is_celsius(&d) ? ", celsius 3D" : "");
 
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(fb_va);
     init_card(&d, (p.device & 0x0fffu) == 0x0020 ? static_cast<uint32_t>(p.bar[1].addr) : 0u);

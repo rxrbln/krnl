@@ -23,7 +23,7 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 | :--- | :--- | :--- | :--- |
 | `x86_64` | UEFI (`BOOTX64.EFI`), Linux `bzImage`, ACPI | 4-level paging, higher-half direct map, NULL guard | `make ARCH=x86_64 run` |
 | `x86` | PC BIOS (Multiboot), 8259A/APIC, PCI | Higher-half (`0xC0000000`), `PD[0]` free for VM86 | `make ARCH=x86 run` |
-| `aarch64` | QEMU `virt`, PINE A64+ (PSCI, GICv2/v3), Raspberry Pi 3 and 4 ([`raspi3b`, `raspi4b`](docs/raspberry-pi.md)) | Higher-half `TTBR1`, pure user `TTBR0` | `make ARCH=aarch64 [PLATFORM=raspi3b] run` |
+| `aarch64` | QEMU `virt`, PINE A64+ (PSCI, GICv2/v3), Raspberry Pi 3, 4 and 5 ([`raspi3b`, `raspi4b`, `raspi5`](docs/raspberry-pi.md)) | Higher-half `TTBR1`, pure user `TTBR0` | `make ARCH=aarch64 [PLATFORM=raspi3b] run` |
 | `arm` | QEMU `virt` (Cortex-A15, GICv2), Raspberry Pi 0, 1 and 2 ([`raspi0`, `raspi1`, `raspi2`](docs/raspberry-pi.md)) | Higher-half `TTBR1` (`0xC0000000`, Raspberry Pi `0x80000000`), `TTBR0` (`TTBCR.N=2`, ASID-tagged) | `make ARCH=arm [PLATFORM=raspi2] run` |
 | `riscv64` | QEMU `virt`, StarFive VisionFive 2 (OpenSBI) | Higher-half Sv48/Sv39 (`0xFFFFFFFF80000000`) | `make ARCH=riscv64 run` |
 | `ppc` | Apple PowerBook / Mac99 G4 (OF3, GRUB2) | Higher-half (`0xC0000000` BAT + Hashed PT) | `make ARCH=ppc run` |

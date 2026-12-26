@@ -185,7 +185,7 @@ bool ring_batch_3(abi::IoRing& ring, const abi::Sqe& s0, const abi::Sqe& s1, con
     usr::ring_push(ring, s2);
     uint32_t got = 0;
     for (int spins = 0; got < 3 && spins < 4096; ++spins) {
-        abi::sys_ring_enter(&ring, 0);
+        if (usr::ring_enter(ring) < 0) break;
         abi::Cqe cqe;
         while (got < 3 && usr::ring_pop_cqe(ring, cqe)) {
             out_res[got++] = cqe.result;

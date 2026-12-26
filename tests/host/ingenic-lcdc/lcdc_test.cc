@@ -382,6 +382,63 @@ void test_hotplug() {
     expect("another device is refused", display_probe(*none, board()), 0);
 }
 
+// PCM up to 96 kHz with 16 bits, then AC-3 that must not count
+const std::vector<uint8_t> kAudio = {0x09, 0x1f, 0x01, 0x15, 0x67, 0x51};
+
+void expect_audio(uint32_t n, uint32_t rate_code, uint32_t original) {
+    expect("audio clock on", hreg(0x4001) & 0x08, 0);
+    expect("N", g_m->audio_n(), n);
+    expect("channel status: rate", hreg(0x106e), rate_code);
+    expect("channel status: original rate, 16 bits", hreg(0x106f), original << 4 | 2);
+    expect("infoframe: two channels, front", hreg(0x1025) << 24 | hreg(0x1026) << 16 | hreg(0x1027) << 8 | hreg(0x1028), 0x10000000);
+    expect("two channels of samples", hreg(0x1063) << 8 | hreg(0x1065), 0xee);
+    expect("clock regeneration and infoframe sent", hreg(0x10b7) & 3, 3);
+}
+
+void test_audio() {
+    auto d = bring_up(edid_build::make_edid(k1080p, k720p, true, kAudio));
+    expect("rates of the monitor", display_audio_rates(*d), 0x1f);
+    expect("silent at first", hreg(0x4001) & 0x08, 0x08);
+    expect("48 kHz", display_audio(*d, 48000), 1);
+    expect_audio(6144, 2, 0xd);
+    expect("44.1 kHz", display_audio(*d, 44100), 1);
+    expect_audio(6272, 0, 0xf);
+    expect("32 kHz", display_audio(*d, 32000), 1);
+    expect_audio(4096, 3, 0xc);
+    expect("96 kHz", display_audio(*d, 96000), 1);
+    expect_audio(12288, 0xa, 0x5);
+    expect("another rate", display_audio(*d, 22050), 0);
+    expect("ends the one before", d->audio_rate == 0 && (hreg(0x4001) & 0x08), 1);
+    expect("88.2 kHz", display_audio(*d, 88200), 1);
+    expect_audio(12544, 8, 0x7);
+
+    // A mode set starts the transmitter anew: sound goes on with the N of the new clock
+    expect("48 kHz again", display_audio(*d, 48000), 1);
+    const uint32_t starts = g_m->audio_starts;
+    expect("148.352 MHz", display_set_mode(*d, timing(148352, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, true)), 1);
+    expect_audio(5824, 2, 0xd);
+    expect("started again", g_m->audio_starts > starts, 1);
+    expect("25.175 MHz", display_set_mode(*d, timing(25175, 640, 656, 752, 800, 480, 490, 492, 525, false)), 1);
+    expect_audio(6864, 2, 0xd);
+
+    g_m->plugged = false;
+    (void)poll(*d), (void)poll(*d);
+    expect("no monitor, no rates", display_audio_rates(*d), 0);
+    expect("and none can be set", display_audio(*d, 48000), 0);
+    g_m->plugged = true;
+    (void)poll(*d), (void)poll(*d);
+    expect("rates back", display_audio_rates(*d), 0x1f);
+    expect("off", display_audio(*d, 0) && (hreg(0x4001) & 0x08), 1);
+
+    g_m->plugged = false;
+    (void)poll(*d), (void)poll(*d);
+    g_m->edid = edid_build::make_edid(k720p, k720p, true);
+    g_m->plugged = true;
+    (void)poll(*d), (void)poll(*d);
+    expect("HDMI monitor without sound", d->output && d->edid.hdmi && display_audio_rates(*d) == 0, 1);
+    expect_clean("audio");
+}
+
 } // namespace
 
 int main() {
@@ -392,6 +449,7 @@ int main() {
     test_stall();
     test_failures();
     test_hotplug();
+    test_audio();
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAILED" : "ingenic-lcdc OK", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

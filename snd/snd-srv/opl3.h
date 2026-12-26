@@ -50,14 +50,15 @@ private:
     uint32_t next_phase(Operator& op, const Channel& c);
     int32_t play(Operator& op, uint32_t phase, int32_t modulation) const;
     int32_t play_feedback(uint32_t op, const Channel& c);
-    int32_t play_channel(uint32_t channel);
+    int32_t play_channel(uint32_t channel, bool is_four);
     int32_t play_rhythm();
     bool four(uint32_t channel) const { return channel % kBankChannels < 3u && (_four >> (channel / kBankChannels * 3u + channel % kBankChannels) & 1u); }
 
     Operator _ops[kOperators]{}; // modulator and carrier of each channel
     Channel _channels[kChannels]{};
+    uint64_t _active_mask = 0; // bitmask of operators with keys != 0 or envelope < kOff
     uint32_t _count = 0, _noise = 1;
-    uint32_t _tremolo = 0, _vibrato = 0; // where these oscillators are
+    uint32_t _tremolo = 0, _trem_idx = 0, _vibrato = 0; // where these oscillators are
     uint8_t _four = 0, _rhythm = 0;
     bool _new = false, _split = false, _deep_tremolo = false, _deep_vibrato = false;
 };

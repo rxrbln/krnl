@@ -143,12 +143,12 @@ bool woken_by_read() {
     // With room for 100 bytes a write of PIPE_BUF does nothing and a shorter one fits.
     if (read(p.in(), buf, 100) != 100 || write(p.out(), buf, PIPE_BUF) != -1 || errno != EAGAIN) return false;
     if (wait_for(p.out(), POLLOUT, 0) != 0 || write(p.out(), buf, 100) != 100) return false;
+    const uint64_t t0 = now_us();
     Later reader([&] {
         if (read(p.in(), buf, 100) != 100) return false;
         usleep(kStep);
         return read(p.in(), buf, PIPE_BUF - 100) == PIPE_BUF - 100;
     });
-    const uint64_t t0 = now_us();
     const bool ok = wait_for(p.out(), POLLOUT, kLong) == 1 && now_us() - t0 >= kStep;
     return reader.good() && ok && write(p.out(), buf, PIPE_BUF) == PIPE_BUF;
 }
@@ -523,12 +523,12 @@ bool terminal() {
     char text[16];
     errno = 0;
     bool ok = read(slave, text, sizeof(text)) == -1 && errno == EAGAIN && wait_for(slave, POLLIN, 0) == 0;
+    const uint64_t t0 = now_us();
     Later typist([&] {
         if (write(master, "o", 1) != 1) return false;
         usleep(kStep);
         return write(master, "k\n", 2) == 2;
     });
-    const uint64_t t0 = now_us();
     ok = ok && wait_for(slave, POLLIN, kLong) == 1 && now_us() - t0 >= 2 * kStep && read(slave, text, sizeof(text)) == 3 && memcmp(text, "ok\n", 3) == 0;
     ok = typist.good() && ok && wait_for(slave, POLLIN, 0) == 0;
     ok = ok && write(slave, "out", 3) == 3 && wait_for(master, POLLIN, kLong) == 1 && read(master, text, sizeof(text)) == 3;

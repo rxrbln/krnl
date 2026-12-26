@@ -30,8 +30,9 @@ inline void checksum(uint8_t* b) {
     b[127] = static_cast<uint8_t>(0x100 - s);
 }
 
-// EDID 1.3 with one preferred timing; with hdmi a CEA extension with the HDMI VSDB and a second timing
-inline std::vector<uint8_t> make_edid(const fb::modes::ModeTiming& preferred, const fb::modes::ModeTiming& second, bool hdmi) {
+// EDID 1.3 with one preferred timing; with hdmi a CEA extension with the HDMI VSDB, a second timing and an audio data block
+// of these descriptors, three bytes each
+inline std::vector<uint8_t> make_edid(const fb::modes::ModeTiming& preferred, const fb::modes::ModeTiming& second, bool hdmi, const std::vector<uint8_t>& audio = {}) {
     std::vector<uint8_t> e(hdmi ? 256 : 128, 0);
     const uint8_t hdr[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
     std::memcpy(e.data(), hdr, 8);
@@ -46,6 +47,11 @@ inline std::vector<uint8_t> make_edid(const fb::modes::ModeTiming& preferred, co
         const uint8_t blocks[] = {0x42, 0x90, 0x04, 0x65, 0x03, 0x0c, 0x00, 0x10, 0x00};
         std::memcpy(c + 4, blocks, sizeof(blocks));
         c[2] = static_cast<uint8_t>(4 + sizeof(blocks));
+        if (!audio.empty()) {
+            c[3] = 0x40; // basic audio
+            c[c[2]++] = static_cast<uint8_t>(1 << 5 | audio.size());
+            for (const uint8_t b : audio) c[c[2]++] = b;
+        }
         put_dtd(c + c[2], second);
         checksum(c);
     }

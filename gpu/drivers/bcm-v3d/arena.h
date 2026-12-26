@@ -4,34 +4,13 @@
 
 #pragma once
 
-#include "core/vec.h"
+#include "drivers/bcm-common/arena.h"
 #include "drivers/bcm-v3d/cl.h"
 #include "drivers/bcm-v3d/job.h"
 
 namespace fb::v3d {
 
-class Arena {
-public:
-    static constexpr uint32_t kChunk = 256u * 1024u;
-    // Zeroed is not promised: callers write what they use
-    bool alloc(Device& d, uint32_t bytes, uint32_t align, uint8_t*& cpu, uint32_t& gpu);
-    // What is in use belongs to the job seq from now on
-    void retire(uint64_t seq);
-    // Chunks of passed jobs come back; keeps at most `keep` spare ones
-    void reclaim(Device& d, const Queue& q, uint32_t keep = 8);
-    void release(Device& d);
-    // CPU view of a GPU address in a chunk not yet given back, nullptr if none
-    const uint8_t* cpu_of(uint32_t gpu, uint32_t* avail) const;
-
-private:
-    struct Held {
-        Bo bo;
-        uint64_t seq;
-    };
-    gpu::Vec<Bo> live_, spare_;
-    gpu::Vec<Held> held_;
-    uint32_t used_ = 0; // of live_.back()
-};
+using Arena = bcm::Arena<Device, Bo, Queue, 256u * 1024u>;
 
 // A control list in arena chunks; it branches to the next chunk when one is full
 class ClStream {

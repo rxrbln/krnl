@@ -1,5 +1,5 @@
 // Host test of the RIVA 128 to GeForce4 driver: the push buffer or PIO methods it writes run on a model of the card
-// (RIVA 128ZX, TNT2, GeForce2 MX, GeForce3 and GeForce4 Ti) and give the picture the software pipe draws from the same
+// (RIVA 128ZX, TNT2, GeForce 256, GeForce2 MX, GeForce4 MX, GeForce3 and GeForce4 Ti) and give the picture the software pipe draws from the same
 // state and triangles; mode setting, PLL and DDC against the registers; the vertex slot results of nv03-3dtest
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -10,12 +10,14 @@
 #include "drivers/nv-riva/driver.cc"
 #include "drivers/nv-riva/riva_display.cc"
 #include "drivers/nv-riva/riva_3d.cc"
+#include "drivers/nv-riva/riva_celsius.cc"
 #include "drivers/nv-riva/riva_kelvin.cc"
 #include "drivers/nv-riva/riva_tile.cc"
 #include "drivers/nv-riva/test/emu.h"
 #include "drivers/nv-riva/riva_nv3.cc"
 #include "drivers/nv-riva/riva_nv3_3d.cc"
 #include "drivers/nv-riva/test/emu_nv3.h"
+#include "drivers/nv-riva/test/emu_celsius.h"
 #include "drivers/nv-riva/test/emu_kelvin.h"
 #include "drivers/common/test/fixed_driver.h"
 
@@ -27,6 +29,7 @@ static emu::Card g_emu;
 static emu::Nv3Card g_emu3;
 static bool g_nv03 = false; // the registers are g_emu3's
 static emu::DdcSlave g_ddc; // the monitor on the DDC lines
+static emu::Celsius g_celsius;
 static emu::Kelvin g_kelvin;
 
 namespace fb::riva {
@@ -55,13 +58,88 @@ using fb::riva::g_riva;
 namespace R = fb::riva;
 
 uint32_t g_chipset = 0x05;
+uint64_t g_base_seed = 1;
+// RIVA_NOTES: the noted states of each card and how often, with FIXED_CLOSEST the draws of all of them
+const bool g_count_notes = getenv("RIVA_NOTES") != nullptr;
+std::map<std::string, uint32_t> g_note_counts;
+void count_note(const fb::FbDev* d, const char* mode) {
+    on_missing(d, mode);
+    if (g_count_notes) ++g_note_counts[mode];
+}
+void print_notes() {
+    for (const auto& [mode, n] : g_note_counts) printf("  note %6u  %s\n", n, mode.c_str());
+    g_note_counts.clear();
+}
 bool kelvin() { return g_chipset >= 0x20; }
+bool celsius() { return g_chipset >= 0x10 && g_chipset < 0x20; }
 uint32_t vram_size() { return (kelvin() ? 64u : 16u) << 20; } // the hierarchical depth buffer of NV25 below the cursor
 
 const char* card_name() {
-    return g_chipset == 0x03 ? "RIVA 128ZX" : g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : g_chipset < 0x20 ? "GeForce2 MX" : g_chipset == 0x20 ? "GeForce3" : "GeForce4 Ti";
+    return g_chipset == 0x03 ? "RIVA 128ZX" : g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : g_chipset < 0x17 ? "GeForce2 MX" : g_chipset < 0x20 ? "GeForce4 MX" : g_chipset == 0x20 ? "GeForce3" : "GeForce4 Ti";
 }
 void open_nv3();
+
+// test_env: the combiner words the draw path emits, through the class model's stages and final combiner
+template <class M> bool fragment_tcl(M& md, void (*methods)(const fb::FbDev*, const P::Fixed&, uint32_t, uint32_t*), const P::State& st, uint32_t units,
+                                     const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+    md.c = &g_emu;
+    std::fill(md.m.begin(), md.m.end(), 0u);
+    methods(dev(), *st.ff, units, md.m.data());
+    if (!md.combiners_ok()) return false;
+    typename M::Regs g;
+    for (int k = 0; k < 4; ++k) {
+        g.r[emu::TC::kRcPrimary].c[k] = primary.c[k];
+        for (uint32_t u = 0; u < g_rig.units; ++u) g.r[emu::TC::kRcTexture0 + u].c[k] = tex[u].c[k];
+    }
+    md.combine(g);
+    double o[4];
+    md.final(g, o);
+    for (int k = 0; k < 4; ++k) out.c[k] = o[k];
+    return true;
+}
+
+// NV04: the combiner words of the draw path through the model's two stages, each rounded to 8 bits
+bool fragment_nv04(const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+    std::vector<uint32_t> m(0x400 / 4);
+    R::nv04_combiner_methods(dev(), *st.ff, units, m.data());
+    using Rgba = emu::Card::Rgba;
+    auto to8 = [](const emu::Color& c) {
+        Rgba o;
+        for (int k = 0; k < 4; ++k) o.c[k] = static_cast<uint32_t>(std::lround(c.c[k] * 255));
+        return o;
+    };
+    Rgba src[8] = {}, c = to8(primary);
+    src[R::kCbConstant] = emu::Card::argb(m[R::kTriFactor / 4]), src[R::kCbPrimary] = c;
+    src[R::kCbTexture0] = to8(tex[0]), src[R::kCbTexture1] = to8(tex[1]);
+    double prim[4];
+    for (int k = 0; k < 4; ++k) prim[k] = c.c[k];
+    for (uint32_t s = 0; s < 2; ++s) {
+        src[R::kCbPrevious] = c;
+        for (int k = 0; k < 3; ++k) c.c[k] = g_emu.combine(m[R::tri_combine_c(s) / 4], s, k, src, prim);
+        c.c[3] = g_emu.combine(m[R::tri_combine_a(s) / 4], s, 3, src, prim);
+    }
+    for (int k = 0; k < 4; ++k) out.c[k] = c.c[k] / 255.0;
+    return true;
+}
+
+// NV04: COMBINE_COLOR and COMBINE_ALPHA make MAP(a0 a1 + a2 a3) of ZERO, CONSTANT (one COMBINE_FACTOR for both
+// stages), PRIMARY, PREVIOUS, TEXTURE0 and 1, each inverted or (colour) its alpha; MAP identity, x2, x4, -0.5 and
+// (x - 0.5) x 2 (nv4_3d.xml:39-56, 271-297): no SUBTRACT, DOT3, ADD_SIGNED at x4, nor two units of two constants
+bool env_noted_nv04(const P::Fixed& f, uint32_t units) {
+    bool constant[2] = {};
+    for (uint32_t u = 0; u < 2; ++u) {
+        if (!(units >> u & 1)) continue;
+        const abi::PipeTexEnv& e = f.unit[u].env;
+        for (int a = 0; a < 2; ++a) {
+            const auto op = static_cast<PipeEnvOp>(a ? e.op_a : e.op_rgb);
+            const uint32_t shift = a ? e.shift_a : e.shift_rgb, *src = a ? e.src_a : e.src_rgb;
+            if (op == PipeEnvOp::kSubtract || op == PipeEnvOp::kDot3Rgb || op == PipeEnvOp::kDot3Rgba || (op == PipeEnvOp::kAddSigned && shift == 2)) return true;
+            const uint32_t n = op == PipeEnvOp::kReplace ? 1 : op == PipeEnvOp::kInterpolate ? 3 : 2;
+            for (uint32_t k = 0; k < n; ++k) constant[u] |= src[k] == static_cast<uint32_t>(abi::PipeEnvSrc::kConstant);
+        }
+    }
+    return constant[0] && constant[1] && argb(f.unit[0].env.constant) != argb(f.unit[1].env.constant);
+}
 
 void open_card() {
     g_nv03 = g_chipset == 0x03;
@@ -70,7 +148,9 @@ void open_card() {
     g_emu.chipset = g_chipset, g_emu.ddc = &g_ddc;
     const uint32_t kVram = vram_size();
     g_emu.vram.assign(kVram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
-    g_kelvin = emu::Kelvin{}, g_kelvin.attach(g_emu);
+    g_celsius = emu::Celsius{}, g_kelvin = emu::Kelvin{};
+    if (kelvin()) g_kelvin.attach(g_emu);
+    else if (celsius()) g_celsius.attach(g_emu);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     if (const char* e = getenv("RIVA_DBG")) { // scene,x,y
         static std::string scene;
@@ -90,7 +170,7 @@ void open_card() {
     d.bar1 = kVram;
     if (const uint32_t hz = R::kelvin_hierz_bytes(&d)) d.hierz_off = (d.cursor_off - hz) & ~4095u;
     d.base.name = "nv-riva", d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data());
-    d.base.mode_missing = on_missing;
+    d.base.mode_missing = count_note;
     R::init_card(&d, 0);
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.set_depth(32);
     g_rig.name = card_name(), g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 2;
@@ -114,9 +194,32 @@ void open_card() {
                 if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
         }
     };
-    g_rig.place = nullptr;
+    // each combiner stage rounds its registers to 1/255; INTERPOLATE at scale 4 in the last of four stages takes the
+    // earlier stages' rounding eight times: 6.3/255 measured (300 rounds), a step more
+    g_rig.place = nullptr, g_rig.fragment = fragment_nv04, g_rig.env_noted = env_noted_nv04, g_rig.env_error = 7.3 / 255;
+    // NV04: the first stage's 8 bit result in both products of the second at scale 4: 4.2/255 measured, a step more
+    if (g_chipset < 0x10) g_rig.env_error = 5.2 / 255;
+    if (celsius() || kelvin()) g_rig.env_noted = nullptr; // every environment exact
+    if (celsius()) { // two units with register combiners, every environment, a colour each
+        g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
+        // GL_CLAMP takes a border colour celsius has none of; the model sums the colours after the interpolators rounded them
+        g_rig.scene = [](P::State& st, P::Fixed& f) {
+            for (uint32_t u = 0; u < 2; ++u) {
+                P::Sampler& s = st.tex[1][u].samp;
+                const bool linear = s.mag == abi::PipeFilter::kLinear || fb::tnl::min_filter(s) == abi::PipeFilter::kLinear;
+                for (abi::PipeWrap& w : s.wrap)
+                    if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
+            }
+            if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
+        };
+        g_rig.fragment = [](const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+            static emu::Celsius md;
+            return fragment_tcl(md, R::celsius::combiner_methods, st, units, primary, tex, out);
+        };
+    }
     if (kelvin()) { // four units with register combiners, every environment, a colour each, the polygon stipple
-        g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
+        g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16, g_rig.cube_levels = true;
+        g_rig.slice_targets = false; // 3D levels are swizzled boxes, no layout of the render targets
         // the model sums the colours after the interpolators rounded them to 8 bits: a logic operation turns that step into other bits
         g_rig.scene = [](P::State& st, P::Fixed& f) {
             if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
@@ -124,6 +227,10 @@ void open_card() {
         // a depth buffer keeps its format, as gpu-srv allocates them: Z16 apart from the compressed Z24S8 one
         g_rig.place = [](P::Surface& s) {
             if (s.fmt == PipeFmt::kZ16Unorm && s.mem.vram == g_rig.depth_at) s.mem.vram += 1u << 20;
+        };
+        g_rig.fragment = [](const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+            static emu::Kelvin md;
+            return fragment_tcl(md, R::kelvin::combiner_methods, st, units, primary, tex, out);
         };
     }
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
@@ -225,6 +332,58 @@ void test_notes() {
         run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
         run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
         run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        { // cube maps with all their levels
+            check(g_rig.caps.features & abi::kPipeFeatTexCube, "%s: cube maps", card_name());
+            const P::Texture cube = make_texture(PipeTexTarget::kCube, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+            auto f = std::make_unique<P::Fixed>();
+            std::unique_ptr<P::State> st(new_state(*f));
+            st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), plain_env(f->unit[0].env);
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = cube;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.wrap[0] = m.wrap[1] = m.wrap[2] = abi::PipeWrap::kClampToEdge, m.mip = abi::PipeMipFilter::kLinear;
+            g_notes.clear();
+            check(cube.mem.size && dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: cube map without a note", card_name());
+            // 3D textures with all their levels, wrap R of their own
+            check((g_rig.caps.features & abi::kPipeFeatTex3d) && !(g_rig.caps.features2 & abi::kPipeFeat2Tex3dTarget), "%s: 3D textures", card_name());
+            st->tex[1][0].tex = make_texture(PipeTexTarget::k3D, 16, 8, PipeFmt::kB5G6R5Unorm, 5, kTexAt, 32);
+            m.wrap[2] = abi::PipeWrap::kMirroredRepeat;
+            g_notes.clear();
+            check(st->tex[1][0].tex.mem.size && dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: 3D texture without a note", card_name());
+        }
+        printf("notes: %u states drawn in software\n", g_note_software);
+        return;
+    }
+    if (celsius()) {
+        run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].dst_rgb = s.blend[0].dst_a = abi::PipeBlendFactor::kSrcAlphaSaturate; });
+        run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
+        run("polygon stipple", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
+        run("texture border colour", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+        run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
+        run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        { // fractional levels of detail and negative biases are the hardware's
+            const P::Texture mip = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+            auto f = std::make_unique<P::Fixed>();
+            std::unique_ptr<P::State> st(new_state(*f));
+            st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), plain_env(f->unit[0].env);
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = mip;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.mip = abi::PipeMipFilter::kLinear, m.lod_bias = -1.3f, m.min_lod = 0.5f, m.max_lod = 3.25f;
+            g_notes.clear();
+            check(dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: fractional levels of detail without a note", card_name());
+        }
+        { // rectangle textures of texel coordinates, with an odd width
+            check(g_rig.caps.fixed_flags & abi::kPipeFixedRect, "%s: rectangle textures", card_name());
+            const P::Texture rect = make_texture(PipeTexTarget::kRect, 75, 51, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+            auto f = std::make_unique<P::Fixed>();
+            std::unique_ptr<P::State> st(new_state(*f));
+            st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), plain_env(f->unit[0].env);
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = rect;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.wrap[0] = m.wrap[1] = abi::PipeWrap::kClampToEdge, m.mip = abi::PipeMipFilter::kNone;
+            g_notes.clear();
+            check(dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: rectangle texture without a note", card_name());
+        }
+        if (g_chipset == 0x10) run("logic operation", false, [](P::State& s, P::Fixed&) { s.blend[0].logic = true, s.blend[0].logic_op = abi::PipeLogicOp::kXor; });
         printf("notes: %u states drawn in software\n", g_note_software);
         return;
     }
@@ -273,7 +432,7 @@ void test_tiles() {
         return;
     }
     const bool laid = fbd->color_layout(fbd, c);
-    check(laid && c.tiling == R::kTilingRegion && c.pitch == 1280 && !(c.bytes % (32 * c.pitch)) && c.bytes >= c.pitch * c.height,
+    check(laid && c.tiling == R::kTilingRegion && c.pitch == 1280 && !(c.bytes % (32 * c.pitch)) && !(c.bytes % 16384) && c.bytes >= c.pitch * c.height,
           "layout %u %u", c.pitch, static_cast<uint32_t>(c.bytes));
     constexpr uint32_t kBufs = 10;
     std::vector<fb::ColorSurf> bufs(kBufs, c);
@@ -308,9 +467,16 @@ void test_tiles() {
         fbd->color_cpu_end(fbd, bufs[i], all, false);
         return ok;
     };
-    for (uint32_t i = 0; i < kBufs; ++i) bufs[i].vram_off = 0x400000 + i * fb::fixed::align_to(c.bytes, 16384), use(i, i);
+    // memory after a buffer stays linear: the eighth region ends where its buffer does
+    const uint64_t step = fb::fixed::align_to(c.bytes, 16384), gap = 0x400000 + 7 * step + c.bytes, gap_end = 0x400000 + 8 * step;
+    auto pattern = [](uint64_t i) { return static_cast<uint8_t>(i * 7 + i / 251); }; // not periodic in the model's 256 byte shift
+    for (uint64_t i = gap; i < gap_end; ++i) g_emu.vram[i] = pattern(i);
+    for (uint32_t i = 0; i < kBufs; ++i) bufs[i].vram_off = 0x400000 + i * step, use(i, i);
     check(g_riva.tile_used == 0xff && g_emu.tiles_on == 8, "regions %x, %u turned on", g_riva.tile_used, static_cast<uint32_t>(g_emu.tiles_on));
     for (uint32_t i = 0; i < kBufs; ++i) check(same(i), "buffer %u", i);
+    bool linear = true;
+    for (uint64_t i = gap; i < gap_end; ++i) linear &= g_emu.vram[i] == pattern(i);
+    check(linear, "%u bytes after a tiled buffer", static_cast<uint32_t>(gap_end - gap));
     // gpu-srv clears a new buffer before it hands it out
     fbd->hw_vram_free(fbd, bufs[3].vram_off, bufs[3].bytes), fbd->hw_vram_free(fbd, bufs[8].vram_off, bufs[8].bytes);
     memset(&g_emu.vram[bufs[3].vram_off], 0, bufs[3].bytes), memset(&g_emu.vram[bufs[8].vram_off], 0, bufs[8].bytes);
@@ -318,6 +484,18 @@ void test_tiles() {
     check(g_riva.tile_used == 0xff && g_emu.tiles_on == 9, "regions after free %x", g_riva.tile_used);
     for (uint32_t i = 0; i < kBufs; ++i) check(same(i), "buffer %u after a free", i);
     g_rig.finish();
+    // the model takes pitches FACTOR << SHIFT of PFB TILE STATUS only, 13 from NV25 (nv10_pfb.xml)
+    uint32_t refused = 0;
+    g_emu.error = [&refused](const std::string& e) { refused += e.find("tile region") != std::string::npos; };
+    const uint32_t r7 = R::kPfbTile + 7 * 16, on = g_chipset >= 0x20 ? R::kTileValid20 : R::kTileValid10;
+    auto region = [&](uint32_t pitch) {
+        const uint32_t was = refused;
+        g_emu.write(r7, 0), g_emu.write(r7 + 4, 0x8fffff), g_emu.write(r7 + 8, pitch), g_emu.write(r7, 0x800000 | on);
+        return refused == was;
+    };
+    const bool p9 = region(9 << 8), p13 = region(13 << 8), p7 = region(7 << 9);
+    open_card();
+    check(!p9 && p13 == (g_chipset >= 0x25) && p7, "model pitches 9, 13, 14 x 256: %u %u %u", p9, p13, p7);
 }
 #include "drivers/nv-riva/test/nv3_test.h"
 
@@ -342,29 +520,106 @@ void test_zcomp() {
     g_rig.finish();
 }
 
+// NV2x: NV25 keeps its hierarchical depth buffer below the cursor, every depth draw points HIERZ at it, and depth
+// targets whose pitch (width aligned to 128) × rows overflow it decline; NV20 has none and draws them
+void test_hierz() {
+    if (!kelvin()) return;
+    open_card();
+    g_where = std::string(card_name()) + ", hierarchical depth";
+    const bool nv25 = g_chipset >= 0x25;
+    const uint32_t hz = R::kelvin_hierz_bytes(&g_riva);
+    check(nv25 ? hz && !(g_riva.hierz_off & 4095) && g_riva.hierz_off + hz <= g_riva.cursor_off && R::vram_usable(&g_riva) == g_riva.hierz_off
+               : !hz && !g_riva.hierz_off && R::vram_usable(&g_riva) == g_riva.cursor_off,
+          "area %x of %x below the cursor at %x", g_riva.hierz_off, hz, g_riva.cursor_off);
+    P::Fixed f;
+    std::unique_ptr<P::State> sp(new_state(f));
+    P::State& st = *sp;
+    auto draw = [&st](uint32_t w, uint32_t h) {
+        for (P::Surface* sf : {&st.color[0], &st.zs}) {
+            const uint32_t pitch = (w * 4 + 63) & ~63u;
+            sf->width = w, sf->height = h, sf->pitch = pitch, sf->tiling = 0, sf->mem = {sf == &st.zs ? 0x2000000u : 0x400000u, uint64_t{pitch} * h};
+            sf->fmt = sf == &st.zs ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kB8G8R8A8Unorm;
+        }
+        st.ncolor = 1, st.ds.depth_test = st.ds.depth_write = true, st.ds.depth_func = PipeCompare::kLess;
+        std::vector<float> d;
+        quad(d, 0, 0, 16, 16, 0.5f, 0xff808080u, nullptr);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = 6;
+        dev()->pipe_reason = nullptr;
+        const bool ok = dev()->draw_tris(dev(), st, b);
+        g_rig.finish();
+        return ok;
+    };
+    check(draw(kW, kH), "depth draw: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+    if (nv25)
+        check(g_kelvin.m[emu::KV::kHierzPitch / 4] == fb::fixed::align_to(kW, 128) && g_kelvin.m[emu::KV::kHierzOffset / 4] == g_riva.hierz_off,
+              "HIERZ %x at %x", g_kelvin.m[emu::KV::kHierzPitch / 4], g_kelvin.m[emu::KV::kHierzOffset / 4]);
+    // wider than 2048 but within the area; one row pair beyond it
+    constexpr uint32_t kWide = R::kMaxCoord; // pitch 4096
+    check(draw(kWide, R::kv::kHierzMaxH / 2), "depth target %ux%u: %s", kWide, R::kv::kHierzMaxH / 2, dev()->pipe_reason ? dev()->pipe_reason : "-");
+    const bool over = draw(kWide, R::kv::kHierzMaxH / 2 + 2);
+    check(nv25 ? !over && dev()->pipe_reason && strstr(dev()->pipe_reason, "hierarchical") : over, "depth target %ux%u: %s", kWide,
+          R::kv::kHierzMaxH / 2 + 2, dev()->pipe_reason ? dev()->pipe_reason : "drawn");
+}
+
 } // namespace
+
+// Each case draws from a stream of its own, so that new cases leave the others' scenes alone; the cases that do not
+// open the card themselves get a new one. RIVA_TEST="<case>" runs that case alone; a failed case prints
+// RIVA_CASE="<card>, <case>=<seed>" (';' separated list): those alone replay
+void run(const char* name, const std::function<void()>& f, bool open = true) {
+    const char* only = getenv("RIVA_TEST");
+    if (only && strcmp(only, name)) return;
+    const std::string key = std::string(card_name()) + ", " + name;
+    uint64_t h = 0xcbf29ce484222325ull ^ g_base_seed; // FNV-1a of card and case, then the murmur3 finaliser
+    for (const char* q = key.c_str(); *q; ++q) h = (h ^ static_cast<uint8_t>(*q)) * 0x100000001b3ull;
+    h ^= h >> 33, h *= 0xff51afd7ed558ccdull, h ^= h >> 33;
+    uint64_t cs = h;
+    if (const char* replay = getenv("RIVA_CASE")) {
+        bool hit = false;
+        for (std::string_view l = replay; !l.empty();) {
+            const size_t end = std::min(l.find(';'), l.size()), eq = l.substr(0, end).rfind('=');
+            if (eq != std::string_view::npos && l.substr(0, eq) == key)
+                hit = true, cs = strtoull(std::string(l.substr(eq + 1, end - eq - 1)).c_str(), nullptr, 0);
+            l.remove_prefix(std::min(end + 1, l.size()));
+        }
+        if (!hit) return;
+    }
+    if (open) open_card();
+    g_where = key;
+    const int failed = g_fail;
+    g_seed = cs;
+    f();
+    if (g_fail != failed) printf("%s: RIVA_CASE=\"%s=%#llx\"\n", key.c_str(), key.c_str(), static_cast<unsigned long long>(cs));
+}
 
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
-    g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    g_base_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    const char* only = getenv("RIVA_ONLY"); // chipset of the pictures alone
-    test_pll(), test_pll_nv3();
-    for (const uint32_t chipset : {0x03u, 0x05u, 0x11u, 0x20u, 0x25u}) {
+    const char* only = getenv("RIVA_ONLY"); // chipset of the cards alone
+    g_chipset = 0x05;
+    run("PLL", test_pll, false), run("NV03 PLL", test_pll_nv3, false);
+    for (const uint32_t chipset : {0x03u, 0x05u, 0x10u, 0x11u, 0x17u, 0x20u, 0x25u}) {
         g_chipset = chipset;
-        if (only) {
-            if (strtoul(only, nullptr, 16) == chipset) open_card(), test_pictures(rounds);
-            continue;
-        }
+        if (only && strtoul(only, nullptr, 16) != chipset) continue;
+        auto pictures = [rounds] { test_pictures(rounds); };
+        auto twod = [rounds] { test_2d(rounds); };
         if (chipset == 0x03) {
-            test_display_nv3(), test_notes_nv3(), test_wrap(), test_probe_nv3(), test_dma_nv3();
-            test_upload_nv3(), test_levels_nv3(), test_2d(rounds), test_pictures(rounds), test_max_lod_nv3();
+            run("display", test_display_nv3, false), run("notes", test_notes_nv3, false), run("push buffer wrap", test_wrap, false);
+            run("probe", test_probe_nv3), run("DMA", test_dma_nv3), run("upload", test_upload_nv3), run("levels", test_levels_nv3);
+            run("2D", twod), run("pictures", pictures), run("largest level", test_max_lod_nv3);
             continue;
         }
-        test_display(), test_notes(), test_wrap(), test_tiles(), test_zcomp();
-        open_card();
-        test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
-        if (kelvin()) test_dot3_alpha();
+        run("display", test_display, false), run("notes", test_notes, false), run("push buffer wrap", test_wrap, false);
+        run("tile regions", [] { test_tiles(); }, false), run("Z compression", test_zcomp, false);
+        run("hierarchical depth", test_hierz, false);
+        run("upload", test_upload), run("levels", test_levels), run("2D", twod);
+        run("render to texture", [rounds] { test_render_to_texture(rounds); }), run("pictures", pictures);
+        run("largest level", test_max_lod);
+        if (kelvin()) run("DOT3_RGBA alpha", test_dot3_alpha);
+        run("environments", [rounds] { test_env(std::max(rounds / 25, 2u)); });
+        if (g_count_notes) printf("%s notes:\n", card_name()), print_notes();
     }
     printf("RIVA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

@@ -90,8 +90,10 @@ struct Converted {
 };
 
 // edge: the CPU view of the edge flags, one byte every edge_stride bytes per vertex, or null
+// to_end: filled triangles and lines end with their provoking vertex also when that is the first of the primitive, for
+// hardware that takes flat values from the last vertex only
 inline bool convert(const Source& src, PipePrim p, uint32_t count, bool last, int fill, const uint8_t* edge,
-                    uint32_t edge_stride, Converted& out) {
+                    uint32_t edge_stride, Converted& out, bool to_end = false) {
     out.idx.clear();
     const bool polygon = p == PipePrim::kPolygon;
     const bool tris = tri_prim(p);
@@ -106,14 +108,14 @@ inline bool convert(const Source& src, PipePrim p, uint32_t count, bool last, in
     auto emit = [&](const uint32_t* o, uint32_t n, uint32_t pv) {
         if (!tris || out.prim == PipePrim::kTriangles) {
             if (n <= 3) {
-                for (uint32_t k = 0; k < n; ++k) vert(o[k]);
+                for (uint32_t k = 0; k < n; ++k) vert(o[to_end ? (pv + 1u + k) % n : k]);
                 return;
             }
             // fan around the provoking vertex at the end (last) or the start (first)
             uint32_t r[4];
-            for (uint32_t k = 0; k < n; ++k) r[k] = o[(pv + (last ? 1u : 0u) + k) % n];
+            for (uint32_t k = 0; k < n; ++k) r[k] = o[(pv + (last || to_end ? 1u : 0u) + k) % n];
             for (uint32_t k = 1; k + 1u < n; ++k) {
-                if (last) vert(r[k - 1u]), vert(r[k]), vert(r[n - 1u]);
+                if (last || to_end) vert(r[k - 1u]), vert(r[k]), vert(r[n - 1u]);
                 else vert(r[0]), vert(r[k]), vert(r[k + 1u]);
             }
             return;
@@ -135,7 +137,7 @@ inline bool convert(const Source& src, PipePrim p, uint32_t count, bool last, in
             if (ok && n >= 3) {
                 if (out.prim == PipePrim::kTriangles)
                     for (uint32_t k = 1; k + 1u < n; ++k) {
-                        if (last) vert(o[k]), vert(o[k + 1u]), vert(o[0]);
+                        if (last || to_end) vert(o[k]), vert(o[k + 1u]), vert(o[0]);
                         else vert(o[0]), vert(o[k]), vert(o[k + 1u]);
                     }
                 else

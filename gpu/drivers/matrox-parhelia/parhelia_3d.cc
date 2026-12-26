@@ -323,6 +323,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& caps) {
     caps.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
     caps.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFallback |
                     abi::kPipeFeatTex3d | abi::kPipeFeatTexCube;
+    caps.features2 |= abi::kPipeFeat2Tex3dTarget;
     caps.max_fs_units = d && d->chip ? d->chip->tex_units : 2u;
     caps.max_targets = 1u;
     caps.max_tex_size = 2048u;

@@ -6176,6 +6176,40 @@ void test_fbo_1d(const Quad& q) {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// Without kPipeFeat2Tex3dTarget slices of 3D textures draw through a render target and a copy back (rt_get): the FBO
+// is complete and the result lands in the texture
+void test_fbo_3d_copy() {
+    GlContext& g = ctx();
+    const uint32_t f2 = g.pipe_caps.features2;
+    g.pipe_caps.features2 &= ~abi::kPipeFeat2Tex3dTarget;
+    GLuint tex = 0, fb = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_3D, tex);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA, 4, 4, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glViewport(0, 0, 4, 4);
+    for (int z = 0; z < 2; ++z) {
+        glFramebufferTexture3D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_3D, tex, 0, z);
+        CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        glClearColor(0.0f, z ? 0.0f : 1.0f, z ? 1.0f : 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    bool copied = false;
+    for (size_t i = 0; i < g.tex_rts.count; ++i) copied |= g.tex_rts[i].handle && g.tex_rts[i].tex == tex;
+    CHECK(copied);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fb);
+    uint8_t vx[4 * 4 * 2 * 4] = {};
+    glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, vx);
+    CHECK(vx[1] == 255 && vx[2] == 0 && vx[63 + 1 - 3] == 255 && vx[64 + 2] == 255 && vx[64 + 1] == 0 && vx[127 - 1] == 255);
+    glDeleteTextures(1, &tex);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glViewport(0, 0, kW, kH);
+    g.pipe_caps.features2 = f2;
+    CHECK(take_err() == GL_NO_ERROR);
+}
+
 // Texture name 0 is a default object of each target; deleting a bound texture binds the default again.
 void test_default_texture() {
     GlContext& g = ctx();
@@ -7195,6 +7229,7 @@ void test_fbo() {
     test_ff_units();
     test_tex_levels();
     test_fbo_1d(q);
+    test_fbo_3d_copy();
     test_display_lists();
     test_texture_targets();
     test_attrib0_relink();
@@ -11363,7 +11398,7 @@ int fixed_main(const char* only) {
         T(test_pixel_pack), T(test_pixel_unpack), T(test_state_queries), T(test_window_clip), T(test_buffer_names), T(test_rgb_window),
         T(test_window_buffers), T(test_pbo_pixel_map), T(test_accum), T(test_current_queries), T(test_evaluators), T(test_select_feedback),
         T(test_vertex_array_ext), T(test_texture_object_queries), T(test_tex_completeness), T(test_oes_read_format),
-        T(test_npot), T(test_window_pos_arb), T(test_gl_clamp), T(test_fbo_completeness), T(test_fbo_blit),
+        T(test_npot), T(test_window_pos_arb), T(test_gl_clamp), T(test_fbo_completeness), T(test_fbo_blit), T(test_fbo_3d_copy),
         T(test_draw_pixels), T(test_ff_texenv), T(test_display_lists), T(test_default_texture), T(test_tex_levels), T(test_lod_bias_limits),
        
         T(test_pbo_extent), T(test_pbo_offsets), T(test_fog_coord_src), T(test_state_tables), T(test_attrib_groups),

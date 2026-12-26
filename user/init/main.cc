@@ -3,12 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../common/accounts.h"
+#include "../common/cmdline.h"
 #include "../common/klog.h"
 #include "../common/pci_client.h"
 #include "../common/read_all.h"
+#include "../common/usb_boards.h"
 #include "../common/volume.h"
 #include "../common/ring_client.h"
 #include "gpu_plan.h"
+#include "net_conf.h"
 
 namespace {
 
@@ -361,6 +364,7 @@ void plan_gpus(abi::IoRing& ring, ManagedSvc& card0, char (&card0_args)[48], usr
     usr::Vec<char> pci;
     usr::Vec<uint32_t> found;
     usr::Vec<init::GpuCand> cand;
+    if (usr::cmdline_has(ring, "gpu=boot")) return; // no driver for any card
     if (!usr::read_all(ring, "/dev/pci", pci)) return;
     usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
         init::GpuCand c;
@@ -657,7 +661,7 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
     return abi::kErrOk;
 }
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 // init owns the image so that losing the requesting terminal or NIC cannot interrupt the handoff.
 int32_t stage_kernel(abi::IoRing& ring, const char* path) {
     if (*path != '/' || str_eq(path, "/proc/svc")) return abi::kErrInval;
@@ -898,10 +902,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // blk-srv and the other class drivers are waiting for it.
     ManagedSvc& usb = daemons[11];
-    const bool board_usb = file_contains(ring, "/dev/dt", "compat=allwinner,sun50i-a64-ohci") ||
-                           file_contains(ring, "/dev/dt", "compat=brcm,bcm2835-usb") ||
-                           file_contains(ring, "/dev/dt", "compat=generic-ohci") ||
-                           file_contains(ring, "/dev/dt", "compat=generic-ehci");
+    const bool board_usb = usr::board_has_usb(ring);
     if (board_usb || file_contains(ring, "/dev/pci", "cls=0c:03"))
         usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
     if (board_usb && usb.pid >= 0) {
@@ -940,6 +941,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
+
+    init::NetConf network;
+    network.load(ring);
+    network.apply(ring);
 
     // With accounts on the root volume the console asks who it is, and su gets its service.
     ManagedSvc auth{"login", abi::kCapServer | abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1};
@@ -1032,8 +1037,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     recv.aux[1] = kSuperviseMs;
     uint32_t swap_seen = restarts;
     uint64_t swap_until = 0;
+    int32_t net_pid = svcs[2].pid;
     for (;;) {
         reattach_swap(ring, restarts, swap_seen, swap_until);
+        if (svcs[2].pid != net_pid) net_pid = svcs[2].pid, network.again(ring);
+        network.apply(ring);
+        recv.op_flags = abi::kIpcRecvTimeout | (network.waiting(ring) ? 0u : abi::kIpcRecvLazy);
         const int32_t r = usr::ipc_reply_and_recv(ring, recv, has_reply, reply_req_id, reply_status, reply_addr, reply_len);
         has_reply = false;
         reply_addr = 0;
@@ -1139,7 +1148,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 error = abi::kErrPerm;
                 failed = true;
             } else if (starts_with(cmd, "kexec ")) {
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
                 // Also a posted write, as of echo: its failure goes to the log only
                 if (msg.len < sizeof(cmd) && usr::cstr_len(cmd) == clen) error = kexec(ring, cmd + 6, svcs, daemons, gpus, volumes);
                 usr::KlogLine(ring).s("[init] ").s(cmd).s(" failed (").s(error < 0 ? "-" : "").u(static_cast<uint32_t>(error < 0 ? -error : error)).s(")");

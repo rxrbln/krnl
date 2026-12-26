@@ -11,7 +11,8 @@ namespace S = gpu::shader;
 
 uint8_t spi_semantic(S::Sem sem, uint8_t index) {
     switch (sem) {
-    case S::Sem::kGeneric: return index < 63 ? static_cast<uint8_t>(1 + index) : 0;
+    case S::Sem::kGeneric: // line_gs() varyings of 0xfe and 0xfd on otherwise unused semantics
+        return index < 63 ? static_cast<uint8_t>(1 + index) : index >= 0xfd && index <= 0xfe ? static_cast<uint8_t>(index - 0x80) : 0;
     case S::Sem::kColor: return index < 2 ? static_cast<uint8_t>(0x40 + index) : 0;
     case S::Sem::kBackColor: return index < 2 ? static_cast<uint8_t>(0x42 + index) : 0;
     case S::Sem::kTexCoord: return index < 16 ? static_cast<uint8_t>(0x50 + index) : 0;
@@ -150,7 +151,7 @@ private:
     uint32_t voff_ = 0;
     const S::Inst* in_ = nullptr;
     gpu::Vec<uint8_t> in_gpr_;
-    uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, pid_ = 0, scratch_base_ = 0, scratch_top_ = 0;
+    uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, pid_ = 0, edge_ = 0, scratch_base_ = 0, scratch_top_ = 0;
     int32_t pre_[3] = {-1, -1, -1};
     bool wrap_ = false, flag_used_ = false;
     gpu::Vec<Flow> flow_;
@@ -287,7 +288,8 @@ private:
         flag_ = out_base_ + static_cast<uint32_t>(m_.outputs.size());
         ebase_ = flag_ + (flag_used_ ? 1u : 0u);
         pid_ = ebase_ + (gs_ ? 1u : 0u);
-        scratch_base_ = scratch_top_ = pid_ + (vs_ && o_.prim_id ? 1u : 0u);
+        edge_ = pid_ + (vs_ && o_.prim_id ? 1u : 0u);
+        scratch_base_ = scratch_top_ = edge_ + (vs_ && o_.edge_resource && !o_.copy_shader ? 1u : 0u);
         if (scratch_base_ > o_.max_gprs) return "too many registers";
         for (const S::ConstBuf& c : m_.cbufs) {
             ConstPlace cp;
@@ -310,8 +312,9 @@ private:
         for (const S::Sampler& s : m_.samplers)
             if (s.unit < 32) info_.samplers |= 1u << s.unit;
         if (gs_) {
-            if (m_.outputs.empty()) return "geometry shader without outputs";
-            info_.gs_vert_vec4s = static_cast<uint32_t>(m_.outputs.size()), info_.gs_max_vertices = m_.gs_max_vertices;
+            // without outputs (primitives counted only) a vertex still takes a GSVS ring vec4
+            info_.gs_vert_vec4s = m_.outputs.empty() ? 1u : static_cast<uint32_t>(m_.outputs.size());
+            info_.gs_max_vertices = m_.gs_max_vertices;
         }
         for (const S::Io& io : m_.outputs) {
             if (es_) continue; // only the ring slots the geometry shader reads matter
@@ -338,7 +341,7 @@ private:
                 }
             } else if (io.sem == Sem::kDepth) {
                 info_.depth = true;
-            } else if (io.sem != Sem::kColor || io.index > 7) {
+            } else if (io.sem != Sem::kColor1 && (io.sem != Sem::kColor || io.index > 7)) {
                 return "unsupported fragment shader output";
             }
         }
@@ -671,6 +674,23 @@ private:
             if (o_.chip == isa::Chip::kR600) p_.cf(isa::kCfCutVertex);
         } else if (vs_) {
             if (o_.copy_shader) o2(isa::kAndInt, R{0, 0}, isa::gpr(0, 0), imm(0x3fffffff));
+            if (o_.instance_base && !o_.copy_shader) { // R0.w from the packet's instance on: ids and divisor fetches
+                const uint32_t g = scratch();
+                isa::Fetch f;
+                f.resource = o_.instance_base, f.fetch_type = 2, f.dst = static_cast<uint8_t>(g);
+                f.format = 34, f.num_format = 1; // FMT_32_32_32_32 integer
+                p_.fetch(f, true);
+                o2(isa::kAddInt, R{0, 3}, isa::gpr(0, 3), isa::gpr(g, 0));
+            }
+            if (o_.edge_resource && !o_.copy_shader) { // the edge flag byte of vertex R0.x as 0 or 1
+                info_.edge_flag = true;
+                isa::Fetch f;
+                f.resource = o_.edge_resource, f.dst = static_cast<uint8_t>(edge_), f.src = 0, f.src_sel[0] = 0;
+                f.format = 1, f.num_format = 1; // FMT_8 integer
+                p_.fetch(f, true);
+                o2(isa::kSetNeInt, R{edge_, 0}, isa::gpr(edge_, 0), isa::zero());
+                o2(isa::kAndInt, R{edge_, 0}, isa::gpr(edge_, 0), imm(1));
+            }
             // UNVERIFIED: the VS of scenario A finds the primitive id in R0.z (Mesa sfn_shader_vs.cpp:524)
             if (o_.prim_id) o1(isa::kMov, R{pid_, 0}, isa::gpr(0, 2));
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
@@ -1358,6 +1378,24 @@ private:
         for (uint32_t c = 0; c < 4; ++c) e.sel[c] = sel ? sel[c] : static_cast<uint8_t>(c);
         exports_.push(e);
     }
+    // Multisampled layered targets, drawn a layer per pass: vertices of other layers get a position every clip
+    // plane rejects (w -1); layers past the count go with pass 0, the first layer, as SLICE_START past SLICE_MAX
+    uint32_t layer_cull(uint32_t layer, uint32_t pos) {
+        const uint32_t g = scratch(), t = scratch(), p = scratch();
+        isa::Fetch f;
+        f.resource = o_.layer_pass, f.fetch_type = 2, f.dst = static_cast<uint8_t>(g);
+        f.format = 34, f.num_format = 1; // FMT_32_32_32_32 integer: pass, layers
+        p_.fetch(f, true);
+        o2(isa::kSetEInt, R{t, 0}, isa::gpr(layer, 0), isa::gpr(g, 0));
+        o2(isa::kSetGeUint, R{t, 1}, isa::gpr(layer, 0), isa::gpr(g, 1));
+        o2(isa::kSetEInt, R{t, 2}, isa::gpr(g, 0), isa::zero());
+        o2(isa::kAndInt, R{t, 1}, isa::gpr(t, 1), isa::gpr(t, 2));
+        o2(isa::kOrInt, R{t, 0}, isa::gpr(t, 0), isa::gpr(t, 1));
+        static constexpr uint32_t kCulled[4] = {0, 0, 0, 0xbf800000u};
+        for (uint32_t c = 0; c < 4; ++c) o3(isa::kCndEInt, R{p, c}, isa::gpr(t, 0), imm(kCulled[c]), isa::gpr(pos, c));
+        return p;
+    }
+
     const char* exports() {
         static constexpr uint8_t kX[4] = {0, 7, 7, 7}, kMasked[4] = {7, 7, 7, 7}, kZero1[4] = {4, 4, 4, 5};
         // a NOP carries END_OF_PROGRAM, which ALU clause instructions have no bit for
@@ -1391,7 +1429,10 @@ private:
             for (uint32_t o = 0; o < m_.outputs.size(); ++o)
                 if (m_.outputs[o].sem == Sem::kPosition) pos = static_cast<int32_t>(o);
             static constexpr uint8_t kZero[4] = {4, 4, 4, 4};
-            if (pos >= 0) add_export(isa::Export::kPos, 60, out_base_ + static_cast<uint32_t>(pos));
+            uint32_t pos_gpr = out_base_ + static_cast<uint32_t>(pos);
+            for (uint32_t o = 0; o < m_.outputs.size() && o_.layer_pass && pos >= 0; ++o)
+                if (m_.outputs[o].sem == Sem::kLayer) pos_gpr = layer_cull(out_base_ + o, pos_gpr);
+            if (pos >= 0) add_export(isa::Export::kPos, 60, pos_gpr);
             else add_export(isa::Export::kPos, 60, 0, kZero);
             // The vectors after the position in the order of PA_CL_VS_OUT_CNTL: MISC, CCDIST0, CCDIST1, numbered as
             // exported (UNVERIFIED in AMD documents, Mesa r600_shader.c next_pos_base)
@@ -1401,7 +1442,14 @@ private:
                 if (m_.outputs[o].sem == Sem::kPointSize) psize = static_cast<int32_t>(o);
                 if (m_.outputs[o].sem == Sem::kLayer) layer = static_cast<int32_t>(o);
             }
-            if (psize >= 0 && layer >= 0) { // one MISC vector: the size in x, the layer in z
+            if (info_.edge_flag) { // the size in x, the edge flag in y (Mesa sfn_shader_vs.cpp:199: an integer), the layer in z
+                const uint32_t g = scratch();
+                uint8_t sel[4] = {7, 1, 7, 7};
+                if (psize >= 0) p_.mov(g, 0, isa::gpr(out_base_ + static_cast<uint32_t>(psize), 0)), sel[0] = 0;
+                p_.mov(g, 1, isa::gpr(edge_, 0));
+                if (layer >= 0) p_.mov(g, 2, isa::gpr(out_base_ + static_cast<uint32_t>(layer), 0)), sel[2] = 2;
+                add_export(isa::Export::kPos, next++, g, sel);
+            } else if (psize >= 0 && layer >= 0) { // one MISC vector: the size in x, the layer in z
                 const uint32_t g = scratch();
                 p_.mov(g, 0, isa::gpr(out_base_ + static_cast<uint32_t>(psize), 0));
                 p_.mov(g, 2, isa::gpr(out_base_ + static_cast<uint32_t>(layer), 0));
@@ -1439,6 +1487,11 @@ private:
         } else {
             for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
                 const S::Io& io = m_.outputs[o];
+                if (io.sem == Sem::kColor1) { // the second source of dual source blending, as colour 1
+                    add_export(isa::Export::kPixel, 1, out_base_ + o);
+                    if (info_.color_exports < 2) info_.color_exports = 2;
+                    continue;
+                }
                 if (io.sem != Sem::kColor) continue;
                 if (io.index == 0 && m_.color0_all) {
                     for (uint32_t t = 0; t < o_.color_targets && t < 8; ++t) add_export(isa::Export::kPixel, t, out_base_ + o);
@@ -1454,8 +1507,23 @@ private:
                 for (const auto& x : exports_) have = have || (x.type == isa::Export::kPixel && x.base == t);
                 if (!have) add_export(isa::Export::kPixel, t, 0, kMasked);
             }
-            for (uint32_t o = 0; o < m_.outputs.size(); ++o)
-                if (m_.outputs[o].sem == Sem::kDepth) add_export(isa::Export::kPixel, 61, out_base_ + o, kX);
+            int32_t zout = -1, c0 = -1;
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+                if (m_.outputs[o].sem == Sem::kDepth) zout = static_cast<int32_t>(o);
+                if (m_.outputs[o].sem == Sem::kColor && m_.outputs[o].index == 0) c0 = static_cast<int32_t>(o);
+            }
+            // alpha to coverage before alpha to one: the original alpha in the Z export's alpha ("Use Z (2nd) Export
+            // Alpha Channel to Generate Alpha to Mask", DB_SHADER_CONTROL COVERAGE_TO_MASK_ENABLE)
+            if (o_.alpha_coverage && c0 >= 0) {
+                info_.coverage = true;
+                const uint32_t g = scratch();
+                if (zout >= 0) p_.mov(g, 0, isa::gpr(out_base_ + static_cast<uint32_t>(zout), 0));
+                p_.mov(g, 3, isa::gpr(out_base_ + static_cast<uint32_t>(c0), 3));
+                static constexpr uint8_t kZw[4] = {0, 7, 7, 3}, kW[4] = {7, 7, 7, 3};
+                add_export(isa::Export::kPixel, 61, g, zout >= 0 ? kZw : kW);
+            } else if (zout >= 0) {
+                add_export(isa::Export::kPixel, 61, out_base_ + static_cast<uint32_t>(zout), kX);
+            }
             if (exports_.empty()) add_export(isa::Export::kPixel, 0, 0, kMasked);
             if (o_.alpha_one)
                 for (Export& x : exports_)

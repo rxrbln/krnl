@@ -19,6 +19,7 @@
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
 #include "../../common/x86_vga.h"
+#include "../../common/fb_text.h"
 #include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/x86_iomap.h"
@@ -99,8 +100,16 @@ inline void outw(uint16_t port, uint16_t val) {
 inline void io_wait() { outb(0x80, 0); }
 
 hal::x86::VgaText<kPhysMapBase + 0xB8000u> g_vga;
+hal::FbText g_fb_text; // framebuffer of the boot loader
+bool g_screen_released = false; // a driver has the display: neither its framebuffer nor VGA memory and registers
+bool g_has_com1 = false;
 
 void serial_init() {
+    outb(kCom1 + kUartScr, 0x5A);
+    g_has_com1 = inb(kCom1 + kUartScr) == 0x5A;
+    outb(kCom1 + kUartScr, 0xA5);
+    g_has_com1 = g_has_com1 && inb(kCom1 + kUartScr) == 0xA5;
+    if (!g_has_com1) return;
     outb(kCom1 + kUartIer, 0);
     outb(kCom1 + kUartLcr, kUartLcrDlab);
     outb(kCom1 + kUartDll, 1);
@@ -108,35 +117,32 @@ void serial_init() {
     outb(kCom1 + kUartLcr, kUartLcr8);
     outb(kCom1 + kUartFcr, kUartFcrStart);
     outb(kCom1 + kUartMcr, kUartMcrStart);
-    g_vga.clear();
-    g_vga.update_cursor(outb);
 }
 
 void serial_putc_raw(char c) {
-    while ((inb(kCom1 + kUartLsr) & kUartLsrThre) == 0) {}
+    if (!g_has_com1) return;
+    for (uint32_t spin = 0; spin < 100000u; ++spin) {
+        if ((inb(kCom1 + kUartLsr) & kUartLsrThre) != 0) break;
+    }
     outb(kCom1, static_cast<uint8_t>(c));
 }
 
-void console_putc(char c) {
-    if (c == '\n') serial_putc_raw('\r');
-    serial_putc_raw(c);
-    g_vga.putc(c);
+void console_write_screen(const char* str, size_t len) {
+    if (g_screen_released) return;
+    if (g_fb_text.pixels) return g_fb_text.write(str, len);
+    for (size_t i = 0; i < len; ++i) g_vga.putc(str[i]);
     g_vga.update_cursor(outb);
 }
 
 void console_write(const char* str, size_t len) {
+    console_write_screen(str, len); // first, it cannot wait for a device
     for (size_t i = 0; i < len; ++i) {
         if (str[i] == '\n') serial_putc_raw('\r');
         serial_putc_raw(str[i]);
-        g_vga.putc(str[i]);
     }
-    g_vga.update_cursor(outb);
 }
 
-void console_write_screen(const char* str, size_t len) {
-    for (size_t i = 0; i < len; ++i) g_vga.putc(str[i]);
-    g_vga.update_cursor(outb);
-}
+void console_putc(char c) { console_write(&c, 1); }
 
 struct [[gnu::packed]] GdtEntry {
     uint16_t limit_low;
@@ -451,13 +457,27 @@ void note_isa_ram(uint64_t base, uint64_t end) {
     g_isa_ram_end = end;
 }
 
+// Low memory that the allocator never gets, for what the next kernel reads: the information of a Multiboot loader.
+// The memory map of our loader stays there from the start.
+constexpr uint32_t kNextInfo = 0x5000u, kNextCmdline = 0x5080u, kNextMap = 0x5200u, kNextMapEnd = 0x7C00u;
+uint32_t g_next_map_len = 0; // 0: unknown, or too long
+
+void keep_memory_map(uint32_t pa, uint32_t len) {
+    if (len > kNextMapEnd - kNextMap) return;
+    __builtin_memmove(reinterpret_cast<void*>(phys_ptr(kNextMap)), reinterpret_cast<const void*>(phys_ptr(pa)), len);
+    g_next_map_len = len;
+}
+
 void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
+    uint32_t map_pa = 0, map_len = 0;
     g_mem.clear();
     const uint64_t resv_end = reserved_end();
 
     if (magic == hw::kMultibootEax && mb_addr != 0 && phys_ptr(mb_addr) != 0) {
         const auto* mb = reinterpret_cast<const hw::MultibootInfo*>(phys_ptr(mb_addr));
         if ((mb->flags & hw::kMultibootMmap) != 0 && mb->mmap_addr != 0 && mb->mmap_length > 0 && phys_ptr(mb->mmap_addr) != 0) {
+            map_pa = mb->mmap_addr;
+            map_len = mb->mmap_length;
             uint32_t off = 0;
             while (off < mb->mmap_length) {
                 const auto* e = reinterpret_cast<const hw::MultibootMmapEntry*>(phys_ptr(mb->mmap_addr + off));
@@ -505,6 +525,8 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
             }
         }
     }
+
+    keep_memory_map(map_pa, map_len); // overwrites tables that a loader left there
 
     if (g_mem.count() == 0) {
         g_mem.add(resv_end, 64 * 1024 * 1024);
@@ -1321,15 +1343,19 @@ void delay_us(uint32_t us) {
 }
 
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
-void init_secondary_cpus() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+void reset_secondary_cpus() {
     for (uint32_t c = 1; c < g_cpu.count(); ++c) {
         g_lapic.init_assert(g_cpu[c].hw_id);
         g_lapic.init_deassert(g_cpu[c].hw_id);
     }
     delay_us(10000);
+}
+
+void init_secondary_cpus() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    reset_secondary_cpus();
 }
 
 bool mmio_pde(size_t i) { return i < 1024 && (g_mmio_pdes[i >> 5] >> (i & 31u) & 1u); }
@@ -1815,6 +1841,7 @@ bool vm86_set_descriptor_op(Vm86Vm& vm, uint32_t index, uint64_t d) {
 
 // A selector as the CPU has it loaded; without attributes if it would not load
 abi::VmSeg vm_segment(const Vm86Vm& vm, uint32_t selector) {
+    if ((selector & 0xFFFCu) == 0x0040u) return {static_cast<uint16_t>(selector), 0x00F3u, 0xFFFFu, 0x400u}; // DPMI BDA 0040h
     abi::VmSeg s{static_cast<uint16_t>(selector), 0, 0, 0};
     const uint64_t* p = (selector & 7u) == 7u ? vm_descriptor(vm, (selector & 0xFFFFu) >> 3) : nullptr;
     if (!p) return s;
@@ -2055,6 +2082,53 @@ void dispatch_deferred_irq(Cpu& me, uint32_t vector) {
     }
 }
 
+// Fast-path ring-3 protected-mode #GP(0) for STI and scalar IN/OUT (avoids kVmGetRegs + interpreter + kVmSetRegs on every port I/O in DPMI/DOOM).
+// Returns: 0 = fallback to kVmExitFault, 1 = handled in-kernel (continue running), 2 = filled out with kVmExitIo (return to caller).
+uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
+    if (vm.regs.eflags & hw::kEflagsTf) return 0u;
+    const abi::VmSeg cs = vm_segment(vm, vm.regs.cs);
+    if (!(cs.attrib & 0x80u) || !(cs.attrib & 8u) || vm.regs.eip > cs.limit) return 0u;
+    auto read_code = [&](uint32_t off, uint8_t& b) -> bool {
+        if (off > cs.limit - vm.regs.eip) return false;
+        const uint64_t lin64 = cs.base + vm.regs.eip + off;
+        if (lin64 >= kVmLdt) return false;
+        const uint32_t lin = static_cast<uint32_t>(lin64);
+        const uint32_t* pte = vm_pte(vm, lin);
+        if (!pte || !(*pte & kPteP)) return false;
+        b = reinterpret_cast<const uint8_t*>(phys_ptr(*pte & ~0xFFFu))[lin & 0xFFFu];
+        return true;
+    };
+    const bool d32 = (cs.attrib & hw::kSegDefault32) != 0;
+    uint8_t op = 0;
+    uint32_t len = 0;
+    if (!read_code(len++, op)) return 0u;
+    if (op == 0xFBu) { // STI
+        vm.vif = true;
+        vm.regs.eip = (vm.regs.eip + 1u) & (d32 ? ~0u : 0xFFFFu);
+        return 1u;
+    }
+    const bool has66 = (op == 0x66u);
+    if (has66 && !read_code(len++, op)) return 0u;
+    const bool io = (op >= 0xE4u && op <= 0xE7u) || (op >= 0xECu && op <= 0xEFu);
+    if (!io) return 0u;
+    uint32_t port = vm.regs.edx & 0xFFFFu;
+    if (op < 0xE8u) {
+        uint8_t imm = 0;
+        if (!read_code(len++, imm)) return 0u;
+        port = imm;
+    }
+    const uint32_t slot = (d32 != has66) ? 4u : 2u;
+    *out = abi::VmExit{};
+    out->reason = abi::kVmExitIo;
+    out->io_is_in = (op & 2u) ? 0u : 1u;
+    out->io_size = static_cast<uint8_t>((op & 1u) ? slot : 1u);
+    out->io_port = port;
+    out->io_data = out->io_size == 4u ? vm.regs.eax : vm.regs.eax & ((1u << (out->io_size * 8u)) - 1u);
+    out->insn_len = static_cast<uint8_t>(len);
+    vm.regs.eip = (vm.regs.eip + len) & (d32 ? ~0u : 0xFFFFu);
+    return 2u;
+}
+
 // Runs the guest up to an exit for the caller, with interrupts of the host open.
 bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
     Cpu& me = this_cpu();
@@ -2113,6 +2187,11 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             return true;
         }
         if (!real && f->vector != kVecPf && f->vector != kVecMf) {
+            if (f->vector == kVecGp && f->error_code == 0u) {
+                const uint32_t emu = vm86_emulate_pm_gp(vm, out);
+                if (emu == 1u) continue;
+                if (emu == 2u) return true;
+            }
             out->reason = abi::kVmExitFault;
             out->mmio_gpa = f->vector;
             out->vendor_info1 = f->error_code;
@@ -2160,12 +2239,16 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     ctx_store(me.ctx);
     fpu_restore(vm.fpu);
     vm_fast_syscall(false);
+    static_assert(kGdtTls * 8u == 0x40u);
+    const GdtEntry saved_gdt8 = me.gdt[kGdtTls];
+    if (vm.protected_mode) set_gdt_entry(me.gdt[kGdtTls], 0x400u, 0xFFFFu, 0xF2u, 0x00u); // DPMI BDA selector 0040h
     if (vm.descriptors) {
         set_gdt_entry(me.gdt[kGdtLdt], kVmLdt, vm.descriptors * 8u - 1u, 0x82, 0x00);
         asm volatile("lldt %w0" : : "r"(kGdtLdt * 8u));
     }
     const bool ok = vm86_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, &run->exit);
     if (vm.descriptors) asm volatile("lldt %w0" : : "r"(0u));
+    if (vm.protected_mode) me.gdt[kGdtTls] = saved_gdt8;
     vm_fast_syscall(true);
     fpu_save(vm.fpu);
     ctx_load(me.ctx);
@@ -2328,12 +2411,93 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     return ok;
 }
 
+// VMX root blocks INIT on the other CPUs, which can be waiting for the kernel lock with interrupts off: an NMI ends it.
+bool g_kexec_stop_vmx = false;
+
+void stop_vmx_for_kexec() {
+    __atomic_store_n(&g_kexec_stop_vmx, true, __ATOMIC_RELEASE);
+    for (uint32_t c = 1; c < g_cpu.count(); ++c)
+        if (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) g_lapic.nmi(g_cpu[c].hw_id);
+    hal::x86::Stopwatch watch(g_hpet);
+    for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+        while (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) {
+            if (watch.us() >= 1000000u) reboot();
+            asm volatile("pause");
+        }
+    }
+    leave_vmx_this_cpu();
+}
+
+// The range is memory in the map of the loader.
+bool ram_at(uint32_t base, uint32_t end) {
+    for (uint32_t off = 0; off < g_next_map_len;) {
+        const auto* e = reinterpret_cast<const hw::MultibootMmapEntry*>(phys_ptr(kNextMap + off));
+        if (e->type == hw::kE820Ram && e->addr <= base && e->addr + e->len >= end) return true;
+        off += e->size + sizeof(e->size);
+    }
+    return false;
+}
+
+extern "C" uint8_t hal_reboot_start[], hal_reboot_end[];
+
+// image: the payload of a checked bzImage (kern/bzimage.h), which the trampoline moves over this kernel
+bool kexec(uint32_t image, hal::PhysAddr scratch, bool execute) {
+    auto word = [image](int32_t at) { return *reinterpret_cast<const uint32_t*>(phys_ptr(image) + at); };
+    const uint32_t end = word(0x88), bytes = word(0x8C), entry = word(0x214 - 0x600);
+    const auto length = static_cast<size_t>(hal_reboot_end - hal_reboot_start);
+    if (g_unreachable_cpus || g_acpi.pci_segments || (g_cpu.count() > 1 && !g_lapic.active())) return false;
+    if (image < 0x100000u || scratch < end || length > 2048u || !ram_at(0x100000u, end)) return false;
+    if (!execute) return true;
+    if (this_cpu().id != 0) return false;
+
+    auto* mb = reinterpret_cast<hw::MultibootInfo*>(phys_ptr(kNextInfo));
+    static_assert(sizeof(*mb) <= kNextCmdline - kNextInfo && sizeof(g_cmdline) <= kNextMap - kNextCmdline);
+    *mb = {};
+    mb->flags = hw::kMultibootCmdline | hw::kMultibootMmap;
+    mb->cmdline = kNextCmdline;
+    fast_copy(reinterpret_cast<void*>(phys_ptr(kNextCmdline)), g_cmdline, sizeof(g_cmdline));
+    mb->mmap_addr = kNextMap;
+    mb->mmap_length = g_next_map_len;
+    if (g_vbe_fb_phys) {
+        mb->flags |= hw::kMultibootFramebuffer;
+        mb->framebuffer_type = 1;
+        mb->framebuffer_addr = g_vbe_fb_phys;
+        mb->framebuffer_width = g_vbe_fb_w;
+        mb->framebuffer_height = g_vbe_fb_h;
+        mb->framebuffer_pitch = g_vbe_fb_pitch;
+        mb->framebuffer_bpp = static_cast<uint8_t>(g_vbe_fb_bpp);
+    }
+    const auto at = static_cast<uint32_t>(scratch);
+    fast_copy(reinterpret_cast<void*>(phys_ptr(at)), hal_reboot_start, length);
+
+    asm volatile("cli" ::: "memory");
+    if (hal::x86::pci_stop_masters(pci_read32, pci_write32, [](uint32_t) {}) < 0) reboot();
+    stop_vmx_for_kexec();
+    crumbs_clear();
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    if (g_ioapic.active())
+        for (uint32_t irq = 0; irq < hal::x86::g_msi_first_irq; ++irq) g_ioapic.mask(irq);
+    if (g_lapic.active()) {
+        g_lapic.timer_masked(0);
+        reset_secondary_cpus();
+    }
+    // Paging can only be left from a page mapped at its physical address.
+    g_kern_pd[at >> 22] = (at & 0xFFC00000u) | 0x83u; // P | RW | 4 MiB
+    asm volatile("mov %0, %%cr3\n\tjmp *%%ebx" : : "r"(virt_to_phys(&g_kern_pd[0])), "b"(at), "S"(image), "c"(bytes), "d"(entry), "D"(kNextInfo) : "memory");
+    __builtin_unreachable();
+}
+
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     Cpu& me = this_cpu();
     if (frame->vector == hal::x86::kVecNmi || frame->vector == hal::x86::kVecMachineCheck) {
         if (me.vm86_host_esp != 0u) {
             me.vm86_host_esp = 0u;
             asm volatile("mov %0, %%cr3" : : "r"(me.vm86_host_cr3) : "memory");
+        }
+        if (frame->vector == hal::x86::kVecNmi && me.id != 0 && __atomic_load_n(&g_kexec_stop_vmx, __ATOMIC_ACQUIRE)) {
+            leave_vmx_this_cpu();
+            halt();
         }
         report_kernel_fault(*frame, me.id);
         halt();
@@ -2496,7 +2660,20 @@ void acpi_window_unmap(uint32_t end) {
     asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
 }
 
+void attach_boot_screen() {
+    if (!g_vbe_fb_phys) return;
+    g_fb_text.width = g_vbe_fb_w;
+    g_fb_text.height = g_vbe_fb_h;
+    g_fb_text.stride = g_vbe_fb_pitch / 4u;
+    if (void* fb = map_mmio(g_vbe_fb_phys, size_t{g_vbe_fb_pitch} * g_vbe_fb_h)) g_fb_text.attach(reinterpret_cast<uintptr_t>(fb));
+}
+
+// Shows on a machine without a serial port how far the start got.
+void boot_step(const char* text) { hal::Report{console_write}.s("[hal] ").s(text).s("\n"); }
+
 extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
+    g_vga.clear();
+    g_vga.update_cursor(outb);
     serial_init();
     init_cpu_record(g_cpu[0], 0, 0);
     load_gdt_and_tss(g_cpu[0]);
@@ -2504,6 +2681,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     init_paging_pse();
     // MemMap can allocate its own storage above the 128 MiB bootstrap mapping.
     discover_multiboot_memory(multiboot_magic, multiboot_info);
+    attach_boot_screen();
+    boot_step(g_has_com1 ? "started, com1=on" : "started, com1=off");
     // Temporarily identity-map [0..4 MiB) so acpi_find_rsdp_bios() can scan EBDA & 0xE0000..0xFFFFF.
     g_kern_pd[0] = kAcpiWindowPde;
     asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
@@ -2512,9 +2691,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         acpi_limit = acpi_window_map(rsdp);
         (void)hal::acpi_parse_tables(rsdp, acpi_limit, g_acpi);
     }
+    init_idt_and_pic();
+    boot_step("ACPI tables read");
     init_hpet();
     init_pm_timer();
-    init_idt_and_pic();
     g_clock.set_publish_hook(vdso_publish_clock);
     bool tsc_armed = false;
     uint32_t lapic_base = 0;
@@ -2554,6 +2734,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     acpi_window_unmap(acpi_limit);
     g_idle.init(hal::x86::native_source(), idle_use());
 
+    boot_step("clocks and interrupts set up");
+
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     hal::x86::sideband_init(pci_read32, pci_write32);
@@ -2566,6 +2748,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_putc = console_putc,
         .console_write = console_write,
         .console_write_screen = console_write_screen,
+        .console_release_screen = [] { g_screen_released = true; },
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return ref_active() ? g_clock.source() : "pit"; },
         .clock_rescale = clock_rescale,
@@ -2611,6 +2794,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
@@ -2650,7 +2834,13 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .random = hal::x86::random_op,
     };
 
-    const bool vga_console = g_vbe_fb_phys == 0 && hal::cmdline_has(g_cmdline, "console=vga");
+    const bool vga_console = g_vbe_fb_phys == 0 && (!g_has_com1 || hal::cmdline_has(g_cmdline, "console=vga"));
+    const bool use_com1 = g_has_com1 && !vga_console;
+#ifndef KRNL_GUI
+    const bool fb_console = g_fb_text.pixels && !g_has_com1;
+#else
+    const bool fb_console = false; // the terminal program takes it
+#endif
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
@@ -2666,9 +2856,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
         .idle_ticks = !ref_active(),
-        .console_kind = vga_console ? 0u : abi::kConsoleCom1Io,
-        .console_io_port = vga_console ? 0u : kCom1,
-        .console_irq = vga_console ? 0u : 4u,
+        .console_kind = use_com1 ? abi::kConsoleCom1Io : 0u,
+        .console_io_port = use_com1 ? kCom1 : 0u,
+        .console_irq = use_com1 ? 4u : 0u,
         .reserved_pad = 0,
         .console_phys = 0,
         .blk_mmio_phys = 0,
@@ -2703,7 +2893,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .acpi_rsdp = g_acpi.rsdp,
         .cmdline = g_cmdline,
         .acpi_bsp_apic_id = g_cpu[0].hw_id,
-        .console_flags = vga_console ? abi::kConsoleScreenKeyboard : 0u,
+        .console_flags = vga_console || fb_console ? abi::kConsoleScreenKeyboard : 0u,
         .isa_dma_end = static_cast<hal::PhysAddr>(g_isa_ram_end),
     };
 

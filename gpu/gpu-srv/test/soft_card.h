@@ -97,6 +97,7 @@ inline void card_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.env_ops = 0xff;
     if (!g_full) return;
     c.features |= abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_tex3d_size = 256, c.max_cube_size = 2048;
     c.max_point_size = c.max_line_width = __builtin_bit_cast(uint32_t, 64.0f);
     c.blend_src = c.blend_dst = (1u << static_cast<uint32_t>(abi::PipeBlendFactor::kSrc1Color)) - 1, c.blend_eqs = 0x1f, c.stencil_ops = 0xff, c.tex_wraps = 0x3f;
@@ -254,8 +255,8 @@ inline void pass_state(P::State& s, const fb::tnl::Batch& b) {
     const uint32_t front_ccw = s.rs.flags & abi::kPipeRsFrontCcw;
     s.ff = nullptr, s.edge = {}, s.ib = {};
     s.vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
-    const uint32_t bits = s.rs.subpixel_bits;
-    s.rs = {}, s.rs.flags = abi::kPipeRsClipHalfZ | front_ccw, s.rs.subpixel_bits = bits;
+    const uint32_t bits = s.rs.subpixel_bits, floor = s.rs.snap_floor;
+    s.rs = {}, s.rs.flags = abi::kPipeRsClipHalfZ | front_ccw, s.rs.subpixel_bits = bits, s.rs.snap_floor = floor;
     // points and lines have no facing: the state of the polygon's face
     if (!b.fill && b.back) s.ds.front = s.ds.back;
     else if (!b.fill) s.ds.back = s.ds.front;

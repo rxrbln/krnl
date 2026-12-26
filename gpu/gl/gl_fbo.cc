@@ -359,6 +359,7 @@ bool fb_place(GlContext& g, const GlAttach& a, const Image& im, bool draw, GlIma
     TexPlace at;
     const bool cube = t && t->target == GL_TEXTURE_CUBE_MAP;
     auto direct = [&] {
+        if (t->target == GL_TEXTURE_3D && !(g.pipe_caps.features2 & abi::kPipeFeat2Tex3dTarget)) return false;
         if (!hw_fixed(g)) return t->shared || at.fmt == store_fmt(t->base_fmt, im.fmt) || (t->rgba && at.fmt == tex_pipe_fmt(*t));
         const uint32_t align = g.pipe_caps.target_align;
         return (glsl_fmt_caps(at.fmt, 0u) & abi::kFmtCapRender) && (!align || im.w % align == 0u);

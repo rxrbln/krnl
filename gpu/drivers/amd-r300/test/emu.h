@@ -627,7 +627,7 @@ struct Card {
                                             0x4008, 0x4010, 0x4014, 0x4018, 0x401c, 0x4020, 0x4274, 0x4278, 0x4288, 0x428c, 0x4290, 0x42a0, 0x42b4,
                                             0x42b8, 0x42c0, 0x42c4, 0x43a4, 0x43a8, 0x43d0, 0x43e0, 0x43e4, 0x43e8, 0x4300, 0x4304, 0x4100, 0x4104,
                                             0x4600, 0x4604, 0x46b4, 0x4bc0, 0x4bd4, 0x4bd8, 0x4e00, 0x4e04, 0x4e08, 0x4e0c, 0x4e10, 0x4e18, 0x4e28,
-                                            0x4e38, 0x4e4c, 0x4e50, 0x4e88, 0x4f00, 0x4f04, 0x4f08, 0x4f10, 0x4f14, 0x4f18, 0x4f1c, 0x4f20, 0x4f24,
+                                            0x4e38, 0x4e4c, 0x4e50, 0x4e80, 0x4e84, 0x4e88, 0x4f00, 0x4f04, 0x4f08, 0x4f10, 0x4f14, 0x4f18, 0x4f1c, 0x4f20, 0x4f24,
                                             0x4f28, 0x4f30, 0x4f34, 0x4f44, 0x4f54, 0x4028,
                                             // points, lines, polygon offset (GA, SU)
                                             0x4200, 0x4204, 0x4208, 0x420c, 0x421c, 0x4230, 0x4234, 0x4238, 0x4260, 0x4264, 0x4268,
@@ -1026,6 +1026,7 @@ struct Card {
         uint32_t f0, f1, fmt, cpp, block, w, h, levels, faces, depth; // depth: layers of a volume, else 1
         uint32_t sel[4], border;
         bool dxt_bgra, micro, pitched, msb; // msb: R5xx TX_FORMAT2.TXFORMAT_MSB
+        uint32_t sign;                      // TX_FORMAT1.SIGNED_COMP0-3
         bool gamma;                         // TX_FORMAT1.GAMMA: colour of texels and border sRGB decoded (UNVERIFIED)
         uint64_t base, size, off[16], face[16];
         uint32_t pitch[16];
@@ -1041,13 +1042,19 @@ struct Card {
         const uint32_t f0 = R(0x4400 + 4 * u), f1 = R(0x4440 + 4 * u), fm0 = R(0x4480 + 4 * u), fm1 = R(0x44c0 + 4 * u), fm2 = R(0x4500 + 4 * u), off = R(0x4540 + 4 * u);
         t.f0 = f0, t.f1 = f1, t.fmt = fm1 & 31, t.border = R(0x45c0 + 4 * u), t.msb = fm2 >> 14 & 1;
         // X16, Y16X16, 24_8 of the R5xx (r5xx TX_FORMAT1.TXFORMAT)
-        static constexpr int8_t kCpp[32] = {1, 2, -1, 2, 4, -1, 2, -1, -1, -1, 2, 2, 4, -1, -1, 8, 16, 16};
-        if (t.msb && (!r500() || t.fmt != 6)) return fail("unit %u: texture format %u with TXFORMAT_MSB", u, t.fmt), false;
-        if (t.fmt >= 18 || kCpp[t.fmt] < 0) return fail("unit %u: texture format %u", u, t.fmt), false;
-        t.block = t.fmt >= 15 ? 4 : 1, t.cpp = t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
+        // 16f to 32f_32f_32f_32f at 24 to 29
+        static constexpr int8_t kCpp[32] = {1, 2, -1, 2, 4, -1, 2, -1, -1, -1, 2, 2, 4, -1, -1, 8, 16, 16, -1, -1, -1, -1, -1, -1, 2, 4, 8, 4, 8, 16, -1, -1};
+        if (t.msb && (!r500() || (t.fmt != 6 && t.fmt != 5))) return fail("unit %u: texture format %u with TXFORMAT_MSB", u, t.fmt), false;
+        // ATI1N (5 with TXFORMAT_MSB) and ATI2N (31): blocks of 8 and 16 bytes, R5xx only (r5xx TX_FORMAT1.TXFORMAT)
+        const bool ati = (t.msb && t.fmt == 5) || t.fmt == 31;
+        if (t.fmt == 31 && !r500()) return fail("unit %u: ATI2N before the R5xx", u), false;
+        if (!ati && kCpp[t.fmt] < 0) return fail("unit %u: texture format %u", u, t.fmt), false;
+        t.block = (t.fmt >= 15 && t.fmt <= 17) || ati ? 4 : 1, t.cpp = ati ? (t.fmt == 31 ? 16u : 8u) : t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
+        t.sign = fm1 >> 5 & 15;
+        if (t.sign & ~(ati ? (t.fmt == 31 ? 3u : 1u) : 0u)) return fail("unit %u: SIGNED_COMP %x", u, t.sign), false;
         // "Only apply to 8bit or less components"
         t.gamma = fm1 >> 21 & 1;
-        if (t.gamma && (t.msb || t.fmt == 1 || t.fmt == 4)) return fail("unit %u: GAMMA with texture format %u", u, t.fmt), false;
+        if (t.gamma && (t.msb || t.fmt == 1 || t.fmt == 4 || is_float(t))) return fail("unit %u: GAMMA with texture format %u", u, t.fmt), false;
         for (int k = 0; k < 4; ++k) t.sel[k] = fm1 >> (k == 3 ? 9 : 12 + 3 * k) & 7;
         const uint32_t coord = fm1 >> 25 & 3;
         if (coord == 3) return fail("unit %u: TX_FORMAT1 %x", u, fm1), false;
@@ -1093,8 +1100,48 @@ struct Card {
         t.size = at;
         return true;
     }
+    // Value i of a channel of ATI1N/ATI2N (RGTC, GL 4.6 appendix C.1): two ends, six or four between them
+    static double rgtc_channel(const uint8_t* b, bool sign, int i) {
+        uint64_t bits = 0;
+        for (int k = 7; k >= 0; --k) bits = bits << 8 | b[k];
+        const uint32_t s = bits >> (16 + 3 * i) & 7;
+        const double lo = sign ? -127 : 0, hi = sign ? 127 : 255;
+        auto end = [sign](uint8_t v) { return sign ? std::max(static_cast<double>(static_cast<int8_t>(v)), -127.0) : static_cast<double>(v); };
+        const double e0 = end(b[0]), e1 = end(b[1]);
+        const double r = s == 0 ? e0 : s == 1 ? e1 : e0 > e1 ? ((8 - s) * e0 + (s - 1) * e1) / 7.0 : s == 6 ? lo : s == 7 ? hi : ((6 - s) * e0 + (s - 1) * e1) / 5.0;
+        return r / hi;
+    }
+    static bool is_float(const Unit& t) { return !t.msb && t.fmt >= 24 && t.fmt <= 29; }
+    static double half(uint16_t h) {
+        const int e = h >> 10 & 31, m = h & 1023;
+        const double v = e == 0 ? std::ldexp(m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(1024 + m, e - 25);
+        return h >> 15 ? -v : v;
+    }
     Color decode(const Unit& t, const uint8_t* p, bool border) {
         double c[4] = {0, 0, 0, 0};
+        if (is_float(t)) { // 16f to 32f_32f_32f_32f: components from the low bits, IEEE half and single
+            if (border) return fail("the border of float texture format %u, which the driver substitutes", t.fmt), select(t, c);
+            const uint32_t n = t.fmt % 3 == 0 ? 1 : t.fmt % 3 == 1 ? 2 : 4;
+            for (uint32_t k = 0; k < n; ++k) {
+                if (t.fmt <= 26) {
+                    uint16_t h;
+                    memcpy(&h, p + 2 * k, 2), c[k] = half(h);
+                } else {
+                    float f;
+                    memcpy(&f, p + 4 * k, 4), c[k] = f;
+                }
+            }
+            return select(t, c);
+        }
+        if (border && t.block > 1 && (t.msb || t.fmt == 31)) { // the border of ATI1N and ATI2N (UNVERIFIED, tx_border)
+            if (t.fmt == 31) {
+                for (int k = 0; k < 2; ++k) c[k] = t.sign ? std::max(static_cast<int8_t>(p[k]) / 127.0, -1.0) : p[k] / 255.0;
+            } else {
+                const double v = (p[0] >> 4 & 15) / 15.0;
+                c[0] = !t.sign ? v : v < 0.5 ? 2 * v : 2 * v - 2;
+            }
+            return select(t, c);
+        }
         const uint32_t fmt = border && t.block > 1 ? 12 : t.msb ? 32 : t.fmt;
         uint32_t v = 0;
         memcpy(&v, p, border || t.block > 1 ? 4 : t.cpp);
@@ -1146,7 +1193,20 @@ struct Card {
         }
         const uint64_t lin = uint64_t(y / static_cast<int>(t.block)) * t.pitch[level] + uint64_t(x / static_cast<int>(t.block)) * t.cpp;
         const uint64_t at = t.base + t.off[level] + uint64_t(face) * t.face[level] + tile_at(lin, t.pitch[level], t.macro[level], t.micro);
+        if (t.block == 1 && t.cpp > 8) { // 128 bits in 8-byte pieces, as tile_at orders them for the CPU's view (UNVERIFIED)
+            uint8_t b[16];
+            for (uint32_t h = 0; h < t.cpp; h += 8) {
+                const uint64_t ah = t.base + t.off[level] + uint64_t(face) * t.face[level] + tile_at(lin + h, t.pitch[level], t.macro[level], t.micro);
+                memcpy(b + h, &vram[place(ah, 8)], 8);
+            }
+            return decode(t, b, false);
+        }
         if (t.block == 1) return decode(t, &vram[place(at, t.cpp)], false);
+        if (t.msb || t.fmt == 31) {
+            const uint8_t* b = &vram[place(at, t.cpp)];
+            double c[4] = {rgtc_channel(b, t.sign & 1, (y & 3) * 4 + (x & 3)), t.fmt == 31 ? rgtc_channel(b + 8, t.sign & 2, (y & 3) * 4 + (x & 3)) : 0, 0, 0};
+            return select(t, c);
+        }
         const Color d = dxt_texel(&vram[place(at, t.cpp)], t.fmt == 15 ? 1 : t.fmt == 16 ? 3 : 5, (y & 3) * 4 + (x & 3));
         double c[4] = {d.c[t.dxt_bgra ? 2 : 0], d.c[1], d.c[t.dxt_bgra ? 0 : 2], d.c[3]};
         degamma(t, c);
@@ -1244,6 +1304,7 @@ struct Card {
         const double last = t.levels - 1;
         const uint32_t mag = t.f0 >> 9 & 3, min = t.f0 >> 11 & 3, mip = t.f0 >> 13 & 3;
         if (!mag || mag == 3 || !min || min == 3 || mip == 3) return fail("unit %u: filters of TX_FILTER0 %x", u, t.f0);
+        if (is_float(t) && (mag == 2 || min == 2 || mip == 2)) return fail("unit %u: a filter of float format %u, which the TX has not (r5xx 1.2)", u, t.fmt);
         for (int l = 0; l < kLanes; ++l) {
             const double ld = lod[l];
             Color r;
@@ -1367,12 +1428,16 @@ struct Card {
         };
         if (!tcl) want(0x4288, 0), want(0x42b4, 0), want(0x4008, 0);
         if (!tcl && (R(0x42b8) & ~7u)) fail("SU_CULL_MODE %x", R(0x42b8));
-        want(0x4290, 0), want(0x43d0, 0xffff), want(0x43e8, 0xffffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
+        want(0x4290, 0), want(0x43d0, 0xffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
+        if (R(0x4020) & ~7u) fail("GB_AA_CONFIG %x", R(0x4020));
+        if (aa_samples() == 1) want(0x43e8, 0xffffff), want(0x4e88, 0);
+        else if ((R(0x43e8) >> 24) || (R(0x4e88) & ~1u)) fail("SC_SCREENDOOR %x, RB3D_AARESOLVE_CTL %x (the model has no resolve gamma)", R(0x43e8), R(0x4e88));
         if (!tcl && (R(0x4278) & 0xffff) != 0xaaaa) fail("GA_COLOR_CONTROL %x", R(0x4278));
         if (tcl) check_tcl_state();
         if ((R(0x43a8) & 31) > 15) fail("SC_EDGERULE %x", R(0x43a8));
         if ((R(0x4bd8) & ~1u) || R(0x4bc0)) fail("fog or depth source of the FG");
-        if (R(0x4e00) || R(0x4e88) || R(0x4020)) fail("multiple targets, resolve or AA");
+        if (R(0x4e00)) fail("multiple targets");
+        if (aa_samples() > 1 && ((R(0x43a4) & 1) || R(0x4f1c))) fail("HiZ or zmask with AA");
         // depth from the program: FG_DEPTH_SRC from the shader with US_W_FMT W24 of the US (Mesa r300_fs.c:448-453)
         const uint32_t wf = R(0x46b4);
         if (wf & ~1u) fail("US_W_FMT %x: the model has W24 from the program or no W", wf);
@@ -1403,7 +1468,15 @@ struct Card {
         const int sx0 = static_cast<int>(s0 & 0x1fff) - static_cast<int>(off), sy0 = static_cast<int>(s0 >> 13 & 0x1fff) - static_cast<int>(off);
         const int sx1 = static_cast<int>(s1 & 0x1fff) - static_cast<int>(off), sy1 = static_cast<int>(s1 >> 13 & 0x1fff) - static_cast<int>(off);
         if (sx0 < 0 || sy0 < 0 || sx1 > 4095 || sy1 > 4095) return fail("scissor %x %x", s0, s1);
-        const double sub = this->sub(), ox = (R(0x4010) & 15) / sub, oy = (R(0x4010) >> 4 & 15) / sub; // the sample of a pixel
+        // the samples of a pixel (GB_MSPOS0/1: X0 Y0 X1 Y1 X2 Y2, X3 Y3 ...); one without AA, values there at sample 0,
+        // with AA at the pixel's centre (UNVERIFIED) and depth at each sample
+        const uint32_t ns = aa_samples();
+        double sxo[6], syo[6];
+        for (uint32_t k = 0; k < ns; ++k) {
+            const uint32_t r = R(k < 3 ? 0x4010 : 0x4014) >> (8 * (k % 3));
+            sxo[k] = (r & 15) / sub(), syo[k] = (r >> 4 & 15) / sub();
+        }
+        const double ox = ns > 1 ? 0.5 : sxo[0], oy = ns > 1 ? 0.5 : syo[0];
         double lx = v[0].x, hx = v[0].x, ly = v[0].y, hy = v[0].y, lz = v[0].z, hz = v[0].z;
         for (size_t i = 1; i < n; ++i)
             lx = std::min(lx, v[i].x), hx = std::max(hx, v[i].x), ly = std::min(ly, v[i].y), hy = std::max(hy, v[i].y), lz = std::min(lz, v[i].z), hz = std::max(hz, v[i].z);
@@ -1418,29 +1491,47 @@ struct Card {
         const double sign = area > 0 ? 1 : -1;
         for (int qy = y0; qy <= y1; qy += 2)
             for (int qx = x0; qx <= x1; qx += 2) {
-                bool cover[kLanes];
-                double w[kLanes][3];
+                uint32_t cover[kLanes];
+                double w[kLanes][3], zs[kLanes][6];
                 bool any = false;
                 for (int l = 0; l < kLanes; ++l) {
                     const int x = qx + (l & 1), y = qy + (l >> 1);
                     for (int i = 0; i < 3; ++i) w[l][i] = edge(v[(i + 1) % 3], v[(i + 2) % 3], x + ox, y + oy) / area;
-                    bool in = x >= sx0 && x <= sx1 && y >= sy0 && y <= sy1;
-                    for (size_t i = 0; i < n && in; ++i) {
-                        const Vtx &a = v[i], &b = v[(i + 1) % n];
-                        const double e = edge(a, b, x + ox, y + oy) * sign, ex = (b.x - a.x) * sign, ey = (b.y - a.y) * sign;
-                        in = e > 0 || (e == 0 && keep(ex, ey));
+                    cover[l] = 0;
+                    for (uint32_t k = 0; k < ns; ++k) {
+                        const double px = x + sxo[k], py = y + syo[k];
+                        bool in = x >= sx0 && x <= sx1 && y >= sy0 && y <= sy1;
+                        for (size_t i = 0; i < n && in; ++i) {
+                            const Vtx &a = v[i], &b = v[(i + 1) % n];
+                            const double e = edge(a, b, px, py) * sign, ex = (b.x - a.x) * sign, ey = (b.y - a.y) * sign;
+                            in = e > 0 || (e == 0 && keep(ex, ey));
+                        }
+                        zs[l][k] = 0;
+                        for (int i = 0; i < 3; ++i) zs[l][k] += edge(v[(i + 1) % 3], v[(i + 2) % 3], px, py) / area * v[i].z;
+                        cover[l] |= uint32_t{in} << k;
                     }
-                    cover[l] = in, any |= in;
+                    // SC_SCREENDOOR: six bits per pixel of the quad (Mesa r300_emit.c:960, UNVERIFIED order)
+                    if (ns > 1) cover[l] &= R(0x43e8) >> (6 * l);
+                    any |= cover[l] != 0;
                 }
                 if (!any) continue;
                 if (hiz_prunes(lz, hz, qx, qy)) {
                     ++pruned;
                     continue;
                 }
-                shade_quad(v, w, cover, qx, qy);
+                shade_quad(v, w, zs, cover, qx, qy);
             }
     }
     double sub() const { return R(0x4018) & 1u << 16 ? 16 : 12; } // subpixels of a pixel (GB_TILE_CONFIG)
+    uint32_t aa_samples() const { // GB_AA_CONFIG AA_ENABLE, NUM_AA_SUBSAMPLES
+        static constexpr uint32_t kN[4] = {2, 3, 4, 6};
+        return R(0x4020) & 1 ? kN[R(0x4020) >> 1 & 3] : 1;
+    }
+    // Byte offset of sample s of (x, y) in a subsample buffer of n samples and pitch bytes per row of single pixels
+    // (layout "proprietary to the CB", r5xx 10.8.1; the model's own: the samples of a pixel side by side, always tiled)
+    static uint64_t sample_at(int x, int y, uint32_t s, uint32_t n, uint32_t pitch, uint32_t bytes) {
+        return tile_at(uint64_t(y) * pitch * n + (uint64_t(x) * n + s) * bytes, pitch * n, true, true);
+    }
     // The fragment program of the registers. R300/R400: US_CONFIG.NLEVEL levels in US_CODE_ADDR_(3-NLEVEL) to 3, each its
     // TEX then its ALU instructions; FIRST_TEX enables the first level's TEX (r3xx US_CONFIG, US_CODE_ADDR_0-3).
     bool us_prog(R300Prog& p) {
@@ -1469,7 +1560,7 @@ struct Card {
     }
     // The rasterizer's values to the registers of the fragment program, the program, the pixels that are covered and not
     // killed with the colour of target A and the depth of the program or of the rasterizer
-    void shade_quad(const Vtx* v, const double (*w)[3], const bool* cover, int qx, int qy) {
+    void shade_quad(const Vtx* v, const double (*w)[3], const double (*zs)[6], const uint32_t* cover, int qx, int qy) {
         ++quads;
         UsQuad& q = quad;
         for (int l = 0; l < kLanes; ++l) std::fill(std::begin(q.t[l]), std::end(q.t[l]), Vec4{});
@@ -1532,10 +1623,18 @@ struct Card {
             if (!us_prog(p)) return;
             us_r300(p, q), w_out = p.w;
         }
+        const uint32_t ns = aa_samples(), am = R(0x4bd4);
+        if ((am >> 16 & 1) && (ns == 1 || (am >> 17 & 1) != (ns == 3 || ns == 6))) return fail("FG_ALPHA_FUNC %x with %u samples", am, ns);
         for (int l = 0; l < kLanes; ++l) {
-            if (!cover[l] || q.killed[l]) continue;
-            const double z = w_out ? q.depth[l] : w[l][0] * v[0].z + w[l][1] * v[1].z + w[l][2] * v[2].z;
-            fragment(qx + (l & 1), qy + (l >> 1), z, q.out[l]);
+            uint32_t m = cover[l];
+            if (!m || q.killed[l]) continue;
+            // alpha to mask: round(alpha n) samples in order (UNVERIFIED: the hardware's pattern is undocumented)
+            if (am >> 16 & 1) m &= (1u << static_cast<uint32_t>(std::floor(sat(q.out[l].v[3]) * ns + 0.5))) - 1;
+            for (uint32_t k = 0; k < ns; ++k) {
+                if (!(m >> k & 1)) continue;
+                const double z = w_out ? q.depth[l] : ns > 1 ? zs[l][k] : w[l][0] * v[0].z + w[l][1] * v[1].z + w[l][2] * v[2].z;
+                fragment(qx + (l & 1), qy + (l >> 1), z, q.out[l], k);
+            }
         }
     }
 
@@ -2368,7 +2467,106 @@ struct Card {
         default: return s;
         }
     }
-    void fragment(int x, int y, double z01, const Vec4& c) {
+    // Resolve mode (r5xx 10.8.2): a pixel drawn (all its samples at the centre, no depth) takes the mean of red, green
+    // and blue of its samples and the alpha of sample 0 into the resolve buffer, tiled as RB3D_COLORPITCH0 says
+    void resolve(int x, int y, uint32_t sample) {
+        const uint32_t ns = aa_samples(), cp = R(0x4e38), rp = R(0x4e84);
+        if (ns == 1 || (R(0x4f00) & 3) || (cp >> 21 & 15) != 6 || (rp & ~0x3ffeu) || (R(0x4e80) & 31)) return fail("resolve: RB3D_COLORPITCH0 %x, AARESOLVE_PITCH %x", cp, rp);
+        const uint32_t p0 = R(0x4010) & 0xff;
+        if ((R(0x4010) >> 8 & 0xff) != p0 || (R(0x4010) >> 16 & 0xff) != p0 || (R(0x4014) & 0xff) != p0)
+            return fail("resolve with samples 0 to 3 apart, GB_MSPOS %x %x", R(0x4010), R(0x4014));
+        if (sample) return;
+        const uint32_t pitch = (cp & 0x3ffe) * 4;
+        uint32_t sum[3] = {}, a = 0;
+        for (uint32_t k = 0; k < ns; ++k) {
+            const uint32_t v = load(R(0x4e28) + sample_at(x, y, k, ns, pitch, 4), 4);
+            for (int c = 0; c < 3; ++c) sum[c] += v >> (8 * c) & 255;
+            if (!k) a = v >> 24;
+        }
+        uint32_t o = a << 24;
+        for (int c = 0; c < 3; ++c) o |= (sum[c] + ns / 2) / ns << (8 * c); // rounded to nearest (UNVERIFIED)
+        const uint32_t rpitch = (rp & 0x3ffe) * 4;
+        store(R(0x4e80) + tile_at(uint64_t(y) * rpitch + uint64_t(x) * 4, rpitch, cp >> 16 & 1, (cp >> 17 & 3) != 0), o, 4), color_dirty = true;
+    }
+    // IEEE half of v, rounded to nearest even; the CB has no Inf and NaN (r5xx 10.1.17), which the model refuses
+    uint16_t to_half(double v) {
+        if (!std::isfinite(v) || std::fabs(v) >= 65520) return fail("FP16 target value %x out of range", static_cast<uint32_t>(static_cast<int32_t>(v))), 0;
+        const uint16_t s = v < 0 ? 0x8000 : 0;
+        const double a = std::fabs(v);
+        if (a < std::ldexp(1, -14)) return static_cast<uint16_t>(s | static_cast<uint16_t>(std::nearbyint(a * std::ldexp(1, 24))));
+        int e;
+        const double m = std::frexp(a, &e); // a = m 2^e, m in [0.5, 1)
+        uint32_t q = static_cast<uint32_t>(std::nearbyint(m * 2048)); // 11 bits
+        if (q == 2048) q = 1024, ++e;
+        return static_cast<uint16_t>(s | static_cast<uint32_t>(e + 14) << 10 | (q - 1024));
+    }
+    void fragment_float(int x, int y, const Vec4& c, uint32_t cp, uint32_t cf, uint32_t of, uint32_t n, uint32_t pitch, uint32_t mask) {
+        if (cp >> 17 & 3) return fail("micro tiles of a float target, RB3D_COLORPITCH0 %x", cp);
+        const bool h = cf == 10;
+        static constexpr int kComp[4] = {3, 0, 1, 2}; // selects A, R, G, B
+        double src[4], dst[4], k[4], o[4];
+        uint8_t px[16];
+        for (uint32_t p = 0; p < n; p += 8) memcpy(px + p, &vram[place(R(0x4e28) + tile_at(uint64_t(y) * pitch + uint64_t(x) * n + p, pitch, cp >> 16 & 1, false), 8)], 8);
+        for (int i = 0; i < 4; ++i) {
+            src[i] = c.v[kComp[of >> (8 + 2 * i) & 3]];
+            if (h) {
+                uint16_t v;
+                memcpy(&v, px + 2 * i, 2), dst[i] = half(v);
+            } else {
+                float v;
+                memcpy(&v, px + 4 * i, 4), dst[i] = v;
+            }
+        }
+        // the constant in FP16 for an FP16 target: red, alpha in AR, blue, green in GB; C0 to C3 are R, G, B, A
+        const uint32_t ar = R(0x4ef8), gb = R(0x4efc);
+        k[0] = half(ar & 0xffff), k[1] = half(gb >> 16), k[2] = half(gb & 0xffff), k[3] = half(ar >> 16);
+        for (int i = 0; i < 4; ++i) o[i] = src[i];
+        const uint32_t bc = R(0x4e04);
+        if (bc & 1) {
+            if (!h) return fail("blending of an ARGB32323232 target, %x", bc);
+            if (!(bc & 4)) return fail("blending without reading the target, %x", bc);
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t b = i == 3 && (bc & 2) ? R(0x4e08) : bc, sf = b >> 16 & 63, df = b >> 24 & 63, fcn = b >> 12 & 7;
+                auto fa = [&](uint32_t fi) {
+                    if (fi == 42) return i == 3 ? 1.0 : std::min(src[3], 1 - dst[3]);
+                    if (fi >= 43 && fi <= 46) return fi == 43 ? k[i] : fi == 44 ? 1 - k[i] : fi == 45 ? k[3] : 1 - k[3];
+                    if (fi < 32 || fi > 41) return fail("blend factor %u", fi), 0.0;
+                    const double kF[10] = {0, 1, src[i], 1 - src[i], dst[i], 1 - dst[i], src[3], 1 - src[3], dst[3], 1 - dst[3]};
+                    return kF[fi - 32];
+                };
+                const double a = src[i] * fa(sf), d = dst[i] * fa(df);
+                switch (fcn) {
+                case 0: o[i] = sat(a + d); break;
+                case 1: o[i] = a + d; break;
+                case 2: o[i] = sat(a - d); break;
+                case 3: o[i] = a - d; break;
+                case 4: o[i] = std::min(src[i], dst[i]); break;
+                case 5: o[i] = std::max(src[i], dst[i]); break;
+                case 6: o[i] = sat(d - a); break;
+                default: o[i] = d - a; break;
+                }
+            }
+        }
+        if (R(0x4e18) & 4) return fail("logic op on a float target, RB3D_ROPCNTL %x", R(0x4e18));
+        for (int i = 0; i < 4; ++i) {
+            if (!(mask >> i & 1)) continue;
+            if (h) {
+                const uint16_t v = to_half(o[i]);
+                memcpy(px + 2 * i, &v, 2);
+            } else {
+                const float v = static_cast<float>(o[i]);
+                memcpy(px + 4 * i, &v, 4);
+            }
+        }
+        for (uint32_t p = 0; p < n; p += 8) {
+            const uint64_t a = R(0x4e28) + tile_at(uint64_t(y) * pitch + uint64_t(x) * n + p, pitch, cp >> 16 & 1, false);
+            memcpy(&vram[place(a, 8)], px + p, 8), drawn_lo = std::min(drawn_lo, a), drawn_hi = std::max(drawn_hi, a + 8);
+        }
+        hdp_stale = true, ++pixels, color_dirty = true;
+    }
+    void fragment(int x, int y, double z01, const Vec4& c, uint32_t sample = 0) {
+        const uint32_t ns = aa_samples();
+        if (R(0x4e88) & 1) return resolve(x, y, sample);
         const uint32_t af = R(0x4bd4);
         if (af & 1u << 11) {
             if (!(af & 1u << 12)) return fail("alpha test without 8 bits");
@@ -2385,7 +2583,8 @@ struct Card {
             const uint32_t zn = z24 ? 4 : 2, max = z24 ? 0xffffff : 0xffff, pitch = (zp & 0x3ffc) * zn;
             if (!pitch || (zp & ~0x7fffcu)) return fail("ZB_DEPTHPITCH %x", zp);
             if ((zc & 0x40) && !r500()) return fail("STENCIL_REFMASK_FRONT_BACK on the R300/R400");
-            const uint64_t at = R(0x4f20) + tile_at(uint64_t(y) * pitch + uint64_t(x) * zn, pitch, zp >> 16 & 1, (zp >> 17 & 3) != 0);
+            const uint64_t at = R(0x4f20) + (ns > 1 ? sample_at(x, y, sample, ns, pitch, zn)
+                                                    : tile_at(uint64_t(y) * pitch + uint64_t(x) * zn, pitch, zp >> 16 & 1, (zp >> 17 & 3) != 0));
             ztouch(x, y);
             // back-facing quads: STENCILFUNC_BF to STENCILZFAIL_BF at 17:15 to 26:24 (the field table of r3xx/r5xx
             // ZB_ZSTENCILCNTL lists names and bits apart; Mesa r300_reg.h:2568-2575), ZB_STENCILREFMASK_BF on the R500
@@ -2411,10 +2610,16 @@ struct Card {
         const uint32_t mask = R(0x4e0c) & 15;
         if (!mask || (R(0x46a4) & 31) == 15) return; // the CB discards the quads; target A unused
         const uint32_t cp = R(0x4e38), cf = cp >> 21 & 15, of = R(0x46a4);
-        const uint32_t n = cf == 6 ? 4 : cf == 3 || cf == 4 || cf == 15 ? 2 : 0, pitch = (cp & 0x3ffe) * n;
+        // ARGB16161616 and ARGB32323232: floats of C0 to C3 of C4_16_FP and C4_32_FP, blending FP16 only (r5xx 10.1.17)
+        const bool fl = cf == 10 || cf == 7;
+        const uint32_t n = cf == 6 ? 4 : cf == 3 || cf == 4 || cf == 15 ? 2 : cf == 10 ? 8 : cf == 7 ? 16 : 0, pitch = (cp & 0x3ffe) * n;
         if (!n || !pitch || (cp & 0xfe1c0001u)) return fail("RB3D_COLORPITCH0 %x", cp);
-        if ((of & 31) || (of >> 16)) return fail("US_OUT_FMT_0 %x", of);
-        const uint64_t at = R(0x4e28) + tile_at(uint64_t(y) * pitch + uint64_t(x) * n, pitch, cp >> 16 & 1, (cp >> 17 & 3) != 0);
+        if (fl && !r500()) return fail("float target before the R5xx, RB3D_COLORPITCH0 %x", cp);
+        if ((of & 31) != (cf == 10 ? 18u : cf == 7 ? 21u : 0u) || (of >> 16)) return fail("US_OUT_FMT_0 %x", of);
+        if (fl) return fragment_float(x, y, c, cp, cf, of, n, pitch, mask);
+        if (ns > 1 && cf != 6) return fail("AA of a colour format below 32 bits (r5xx 10.8.1), RB3D_COLORPITCH0 %x", cp);
+        const uint64_t at = R(0x4e28) + (ns > 1 ? sample_at(x, y, sample, ns, pitch, n)
+                                                : tile_at(uint64_t(y) * pitch + uint64_t(x) * n, pitch, cp >> 16 & 1, (cp >> 17 & 3) != 0));
         // C0 to C3 of the output, of the target and of the constant
         double src[4], dst[4], k[4];
         static constexpr int kComp[4] = {3, 0, 1, 2}; // selects A, R, G, B

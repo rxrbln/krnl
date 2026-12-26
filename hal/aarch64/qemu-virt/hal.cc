@@ -392,6 +392,9 @@ bool irq_enable(hal::IrqId irq) {
 #endif
     if (irq >= g_gic.lines()) return false;
     g_gic.enable(irq, g_cpu[0].gic);
+#ifdef KRNL_RASPI
+    g_raspi.unmask(irq);
+#endif
     return true;
 }
 
@@ -424,6 +427,8 @@ hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
     return 0;
 }
 
+[[maybe_unused]] hal::fdt::FdtView g_pci_tree{}; // with the generic PCI host
+
 void discover_dtb_memory(uintptr_t dtb_addr) {
     g_mem.clear();
     // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
@@ -437,6 +442,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
         if (!kPine && !kRaspi && !kRk3326 && !kAppleSilicon && hal::fdt::discover_ecam(fdt, ecam)) {
             g_ecam_base = static_cast<uintptr_t>(ecam.base);
             g_ecam_buses = ecam.buses;
+            g_pci_tree = fdt;
             if (ecam.io_size) g_pci_io = static_cast<uintptr_t>(ecam.io_cpu - ecam.io_bus);
         }
         hal::fdt::DiscoveredUart uart{};
@@ -1378,6 +1384,7 @@ void update_step(Cpu& me) {
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 #ifdef KRNL_RASPI
     if (g_raspi_pcie.link_up) return g_raspi_pcie.cfg_read32(bus, slot, func, offset);
+    if (g_raspi.external.link_up) return g_raspi.external.cfg_read32(bus, slot, func, offset);
 #endif
 #ifdef KRNL_APPLE_SILICON
     if (g_apple_pcie.ready()) return g_apple_pcie.cfg_read32(bus, slot, func, offset);
@@ -1394,6 +1401,10 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
 #ifdef KRNL_RASPI
     if (g_raspi_pcie.link_up) {
         g_raspi_pcie.cfg_write32(bus, slot, func, offset, val);
+        return;
+    }
+    if (g_raspi.external.link_up) {
+        g_raspi.external.cfg_write32(bus, slot, func, offset, val);
         return;
     }
 #endif
@@ -1844,6 +1855,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         if (g_console_kind == abi::kConsoleBcmAuxMmio)
             hal::bcm::mini_uart_init(g_uart_base, g_raspi_mbox.clock_hz(kDirectBase, hal::bcm::kClockCore));
         else raspi::pl011_init(g_uart_base, uart_hz ? uart_hz : 48000000u);
+        if (have_dtb && raspi::is(raspi::Soc::kBcm2712) && !g_raspi.start_pcie(fdt, kDirectBase)) {
+            constexpr char kMsg[] = "raspi5: no answer from the RP1, so no USB and Ethernet\n";
+            console_write(kMsg, sizeof(kMsg) - 1);
+        }
+        if (g_raspi.external.link_up) g_mem.reserve(raspi::bcm2712::kExternalBus, raspi::bcm2712::kExternalSize);
         if (!g_fdt_fb.found) g_raspi_fb = g_raspi_mbox.init_fb(kDirectBase);
         if (g_raspi_fb.phys && g_raspi_fb.size) g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
     }
@@ -1998,6 +2014,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #endif
     (void)init_cpu_irqs(g_cpu[0]);
     if (gic) g_gic.init_distributor(g_cpu[0].gic);
+#ifdef KRNL_RASPI
+    for (uint32_t irq = 0; g_raspi.rp1.base && irq < g_gic.lines(); ++irq)
+        if (g_raspi.of_rp1(irq)) g_gic.set_edge(irq);
+    for (uint32_t irq = 32; g_raspi.external.link_up && irq < g_gic.lines(); ++irq)
+        if (raspi::bcm2712::ExternalMsi::owns(irq - 32u)) g_gic.set_edge(irq);
+#endif
 
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
 
@@ -2082,6 +2104,20 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
                        : +[]() -> uint64_t {
                              return mmio_read32(kDirectBase + 0x09010000);
                          },
+#ifdef KRNL_RASPI
+        .msi_alloc = [](hal::CpuId, hal::MsiRoute* out) {
+            uint32_t spi = 0, message = 0;
+            if (!g_raspi.external.link_up || !g_raspi.external_msi.alloc(spi, message)) return false;
+            *out = {.addr = raspi::bcm2712::kMsiTarget, .data = message, .irq = 32u + spi};
+            return true;
+        },
+        .msi_free = [](hal::IrqId irq) { g_raspi.external_msi.release(irq - 32u); },
+        .map_mmio = [](hal::PhysAddr pa, size_t len) -> void* {
+            for (const raspi::Mmio& m : raspi::g_board->mmio)
+                if (pa - m.base < m.size && len <= m.size - (pa - m.base)) return reinterpret_cast<void*>(kDirectBase + pa);
+            return nullptr;
+        },
+#endif
         .wait_for_interrupt = wait_for_interrupt,
         .idle_state = idle_state,
         .idle_enter = idle_enter,
@@ -2091,6 +2127,16 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #endif
 #ifdef KRNL_APPLE_SILICON
         .coproc_tlbi = coproc_tlbi,
+#endif
+#ifdef KRNL_RASPI
+        .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) {
+            using namespace raspi::bcm2712;
+            if (index || !g_raspi.external.link_up) return false;
+            *out = {.base = kExternalBus, .limit = kExternalBus + kExternalSize - 1u, .raw = {}, .enabled = true};
+            return true;
+        },
+#else
+        .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) { return hal::fdt::pci_memory_range(g_pci_tree, index, out); },
 #endif
         .vm_query = vm_query_op,
         .vm_create = vm_create_op,
@@ -2180,7 +2226,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .dev_vsize = kDevVirtSize,
         .pci_io_phys = g_pci_io,
 #ifdef KRNL_RASPI
-        .pci_mem_phys = g_raspi_pcie.link_up ? (raspi::kPcieCpuWindow - raspi::kPcieBusWindow) : 0,
+        .pci_mem_phys = g_raspi_pcie.link_up ? (raspi::kPcieCpuWindow - raspi::kPcieBusWindow)
+                        : g_raspi.external.link_up ? raspi::bcm2712::kExternalCpu : 0,
 #elif defined(KRNL_APPLE_SILICON)
         .pci_mem_phys = (g_apple_plat.pcie.found && g_apple_plat.pcie.mem_size)
                             ? (g_apple_plat.pcie.mem_cpu - g_apple_plat.pcie.mem_bus)

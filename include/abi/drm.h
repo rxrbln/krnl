@@ -291,7 +291,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeShaderCreateBo = 0x0219, // [hdr, id, handle, offset, nbytes] wire module read from a buffer (large modules)
     kPipeBlitRegion     = 0x021A, // [hdr, dst_handle, dst_level, dst_layer, src_handle, src_level, src_layer, dx0, dy0,
                                   //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
-                                  //  mask (kPipeBlit*), filter, optional dst and src view format (kNone: the image's)]
+                                  //  mask (kPipeBlit*), filter, optional dst and src view format (kNone: the image's),
+                                  //  optional src_layer1, weight (f32 in (0, 1)): colour filtered linearly between the
+                                  //  3D slices src_layer and src_layer1 (Vulkan 1.3 section 20.5)]
                                   //  glBlitFramebuffer semantics, see pipe::Blit; the only blit of multisampled
                                   //  textures: unscaled, between equal sample counts, from 1 to all samples, or
                                   //  resolving to 1 (colour: the average, depth, stencil and integers: sample 0)
@@ -527,6 +529,9 @@ constexpr uint32_t kPipeFeat2ProgramBatch = 1u << 23;
 constexpr uint32_t kPipeFeat2FragmentStorage = 1u << 24;
 // sRGB targets encode from and blend in linear space (GL_FRAMEBUFFER_SRGB); without it they take stored values
 constexpr uint32_t kPipeFeat2SrgbRender = 1u << 25;
+// Slices of 3D textures can be drawn to directly; without it libGL draws them through a render target and a copy back
+// (for layouts that interleave z, as NV2x-NV4x Morton boxes; drivers with linear or tiled 3D slices set it)
+constexpr uint32_t kPipeFeat2Tex3dTarget = 1u << 26;
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

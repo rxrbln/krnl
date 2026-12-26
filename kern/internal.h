@@ -16,7 +16,7 @@
 #include "abi/utf8.h"
 #include "abi/vdso.h"
 #include "abi/syscall.h"
-#ifdef __x86_64__
+#if defined(__i386__) || defined(__x86_64__)
 #include "bzimage.h"
 #elif defined(__aarch64__)
 #include "adler32.h"
@@ -593,6 +593,9 @@ struct Task {
     uint32_t ns; // entry of g_namespaces, 0 = only the global binds
     kern::PageArray owned;
     hal::VirtAddr pinned_ring_va;
+    hal::VirtAddr entered_ring_va; // of an unpinned ring while its calls run: not swapped out
+    hal::VirtAddr call_pin_va;     // a result the current call writes after its effect (CallPin): not swapped out
+    uint32_t call_pin_len;
     abi::IoRing* pinned_ring_ptr;
     char name[16];
     // Runtime-sized per-task strings (released by release_task_strings()):
@@ -665,6 +668,8 @@ struct Task {
     hal::VirtAddr raced_page;
     hal::VirtAddr swap_wait_va;
     bool swap_wait_err;
+    bool swap_wait_nomem;      // its page-in found no free page: the slot stays, the task waits for memory
+    uint64_t swap_nomem_since; // timer_now() of the first such page-in, 0 for none
     CopyMiss copy_miss;    // of the current call, at swap_wait_va
     bool exiting;          // leader of a process that ends once no CPU runs one of its threads
     bool ending;           // never runs user code again
@@ -678,6 +683,7 @@ struct Task {
     hal::VirtAddr sig_stack_top;
     uint32_t pending_sig_mask;
     bool in_signal;
+    bool ring_result_due; // in ring_enter before on_syscall() stored its result: schedule_next() reports a switch
     uint32_t held_file; // entry of g_open_files whose position it holds; signals wait
     hal::TaskContext saved_sig_ctx;
     uint64_t saved_sleep_until;     // of the call that the signal interrupted
@@ -1136,6 +1142,7 @@ uint64_t klog_size();
 size_t klog_read(char* dst, uint64_t off, size_t cap);
 void kwrite_buf(const char* s, size_t len);
 size_t kcons_take_locked(char* dst, size_t cap);
+void kcons_give_back_locked(size_t n);
 void kcons_release(int32_t owner_id);
 void kcons_reclaim();
 [[gnu::format(printf, 1, 2)]] void kwrite(const char* fmt, ...);
@@ -1154,7 +1161,7 @@ void pci_resize_bars();
 uint32_t pci_decode_bits(const PciDevice& d);
 bool pci_is_bridge(const PciDevice& d);
 void pci_stop_dma(PciDevice& d);
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 bool kexec_dma_ready();
 #endif
 uint32_t pci_command_for_driver(const PciDevice& d, uint32_t cmd);
@@ -1252,6 +1259,7 @@ void wake_space_waiters(uint32_t svc_idx);
 int32_t wait_service_space(Task* t, uint32_t svc_idx, abi::OpCode op, bool* should_resched);
 void wake_pipe_waiters(uint32_t pipe_idx, uint8_t dir);
 uint32_t pipe_create();
+bool pipe_room(size_t pipes); // under the count limit of pipe pages
 void pipe_free(uint32_t idx);
 void close_pipe_end(uint32_t idx, bool writer);
 void retain_pipe_fd(const FdEntry& fd);
@@ -1472,6 +1480,7 @@ bool open_boot_fdt(hal::fdt::FdtView& fdt);
 int32_t scanout_frame(Task* t, const abi::Sqe& sqe);
 int32_t dt_prop_op(Task* t, const abi::Sqe& sqe);
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe);
+bool pci_class_allowed(const PciDevice& d, uint32_t caps);
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0);
 bool full_port_io(const Task* t);
 void pci_io_bars(PciDevice& d, uint32_t pid, bool allow);
@@ -1511,7 +1520,7 @@ void release_pci_bindings(uint32_t pid);
 int32_t agp_gart_op(Task* t, const abi::Sqe& sqe);
 void agp_gart_unbound(const PciDevice& d);
 bool agp_aperture_closed(uint32_t pid, uint64_t pa, uint64_t bytes);
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 int32_t handle_kexec(Task* t, const abi::Sqe& sqe);
 #endif
 void release_task_resources(Task& child);
@@ -1593,7 +1602,9 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
                           bool* should_resched, bool* retry_in_place);
 int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending);
 bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t processed);
-intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr);
+// What on_syscall() does after it stored the result: handlers never switch away themselves.
+enum class RingResched : uint8_t { kNone, kSwitch, kSignalThenSwitch };
+intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched);
 void expire_deadlines(bool busy);
 void log_clock_source();
 void sample_load();
@@ -1605,6 +1616,21 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
 constexpr uint32_t kExitNoMemory = 128u + abi::kSigKill;
 bool fault_was_raced(Task* t, hal::VirtAddr page_va);
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
+
+// Where a call writes its result after an effect that it would repeat if made again: faulted in for writing before
+// the effect and kept from swapping out until the call returns. Up to a page, so a result across a page boundary
+// pins both pages; va 0 is no result. The victim scan checks the pins of all threads of the address space.
+class CallPin {
+public:
+    CallPin(Task* t, hal::VirtAddr va, size_t len);
+    ~CallPin();
+    bool ok() const { return err_ == abi::kErrOk; }
+    int32_t err() const { return err_; }
+private:
+    Task* t_;
+    bool held_ = false;
+    int32_t err_ = abi::kErrOk;
+};
 int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched);
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);
 bool swap_wait_reclaim(Task* t);
@@ -1613,6 +1639,7 @@ bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why);
 bool swap_repeat_call(Task* t, int32_t& result);
 void swap_leave_call();
 bool swap_wait_for_memory(Task* t);
+bool swap_wait_page_memory(Task* t);
 bool swap_should_throttle(const Task* t, bool no_page = false);
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
 void swap_on_service_close(uint32_t svc_idx);

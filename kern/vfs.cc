@@ -1705,18 +1705,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 const bool dev_allowed =
-                    ((t->caps & abi::kCapSuper) != 0) ||
-                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn)) ||
-                    (d.owner_pid != 0 && d.owner_pid == t->pid) ||
-                    (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                     (t->caps & kCapConsole) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
-                     (t->caps & kCapBlk) != 0);
+                    pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid) ||
+                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn));
                 if (!dev_allowed) return abi::kErrPerm;
                 if (is_bind && d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0) {
                     return abi::kErrPerm;
@@ -2020,6 +2010,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrAgain;
         }
         const bool use_shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        const CallPin passed(t, fd.kind == FdKind::kSocket && !use_shm ? static_cast<hal::VirtAddr>(sqe.aux[0]) : 0, sizeof(uint32_t));
+        if (!passed.ok()) return passed.err();
         hal::VirtAddr dst_va = static_cast<hal::VirtAddr>(sqe.addr);
         uint32_t n = sqe.len;
         if (use_shm) {
@@ -2317,8 +2309,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 n = kcons_take_locked(tmp, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
             }
             if (n == 0) break;
-            if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
-            else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
+            if (shm) {
+                shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
+            } else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) {
+                kern::SpinLockGuard klg(g_klog_lock);
+                kcons_give_back_locked(n);
+                return done > 0 ? static_cast<int32_t>(done) : abi::kErrPerm;
+            }
             done += n;
         }
         return static_cast<int32_t>(done);
@@ -2998,7 +2995,8 @@ int32_t handle_file_position(Task* t, const abi::Sqe& sqe, bool* should_resched)
     uint64_t position = 0;
     const bool got = copy_from_user(&position, static_cast<hal::VirtAddr>(sqe.addr), sizeof(position));
     if (got) f->position = position;
-    end_hold(*t);
+    // made again once its page is in, it keeps the hold: swap_repeat_call() ends it if not
+    if (got || t->copy_miss == CopyMiss::kNone || t->copy_miss == CopyMiss::kLost) end_hold(*t);
     return got ? abi::kErrOk : abi::kErrPerm;
 }
 

@@ -19,14 +19,16 @@
 
 namespace {
 
+// Until EOF: under memory pressure a read may be short
 bool read_proc(const char* path, char* buf, size_t cap) {
     const int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
-    const ssize_t n = read(fd, buf, cap - 1u);
+    size_t got = 0;
+    ssize_t n = 0;
+    while (got + 1u < cap && (n = read(fd, buf + got, cap - 1u - got)) > 0) got += static_cast<size_t>(n);
     close(fd);
-    if (n < 0) return false;
-    buf[n] = '\0';
-    return true;
+    buf[got] = '\0';
+    return n >= 0;
 }
 
 uint64_t parse_kv(const char* text, const char* key) {
@@ -67,7 +69,10 @@ uint64_t swapped_in() {
 // The kernel copies from and to pages that may be on the disk: buffers, paths, structures and ranges of many pages.
 bool kernel_copies(uint32_t* buf, size_t pages, const char* path) {
     int ends[2];
-    if (pipe(ends) != 0) return false;
+    if (pipe(ends) != 0) {
+        fprintf(stderr, "swaptest: FAIL pipe (errno=%d)\n", errno);
+        return false;
+    }
     const auto refill = [&](size_t p) {
         uint32_t* const pg = buf + p * 1024u;
         memset(pg, 0, 4096);
@@ -273,7 +278,13 @@ extern "C" int main(int argc, char** argv) {
     }
     if (!kernel_copies(buf, target_pages, path)) return 1;
 
-    // Fork test with potentially swapped pages.
+    // Fork test with potentially swapped pages. Pages shared after the fork cannot go out, and the child's first writes
+    // need pages of their own: half of the buffer goes before.
+    const size_t kept = target_pages / 2u;
+    if (munmap(buf + kept * 1024u, map_bytes - kept * 4096u) != 0) {
+        fprintf(stderr, "swaptest: munmap of half failed\n");
+        return 1;
+    }
     const pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "swaptest: fork failed (errno=%d)\n", errno);
@@ -281,7 +292,7 @@ extern "C" int main(int argc, char** argv) {
     }
     if (pid == 0) {
         // Child verifies a stride of pages and exits.
-        for (size_t p = 0; p < target_pages; p += 17u) {
+        for (size_t p = 0; p < kept; p += 17u) {
             const uint32_t* pg = buf + p * 1024u;
             if (pg[0] != static_cast<uint32_t>(p ^ 0xA5A55A5Au)) _exit(2);
         }
@@ -294,7 +305,7 @@ extern "C" int main(int argc, char** argv) {
     }
 
     // Unmap the big buffer so swapoff has plenty of free RAM to pull any remaining pages back.
-    if (munmap(buf, map_bytes) != 0) {
+    if (munmap(buf, kept * 4096u) != 0) {
         fprintf(stderr, "swaptest: munmap failed\n");
         return 1;
     }

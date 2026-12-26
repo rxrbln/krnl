@@ -47,6 +47,7 @@ struct CompileOptions {
     uint32_t color_targets = 1;    // FS with color0_all: render targets kColor 0 goes to
     bool two_side = false;         // FS: kColor n takes kBackColor n on back faces
     bool alpha_one = false;        // FS: colour exports with alpha 1 (GL SAMPLE_ALPHA_TO_ONE)
+    bool alpha_coverage = false;   // FS with alpha_one: colour 0's alpha in the Z export for COVERAGE_TO_MASK
     bool sin_normalized = false;   // SIN/COS take x / 2pi in [-0.5, 0.5] instead of radians in [-pi, pi]
     uint32_t max_gprs = 124;       // 128 less NUM_CLAUSE_TEMP_GPRS
     uint8_t cbuf_resource_base = 0; // RESOURCE_ID of the buffer of kcache bank 0, for relative constant reads
@@ -62,6 +63,9 @@ struct CompileOptions {
     // VS or copy shader drawing points without sprite rules: 1 size of the PointRow buffer, 2 of the shader;
     // point_resource the RESOURCE_ID of that buffer (stride 0)
     uint8_t point_grid = 0, point_resource = 0;
+    uint8_t layer_pass = 0; // copy shader: VS resource of {pass, layers}, vertices of other layers culled
+    uint8_t instance_base = 0; // VS: resource of {first instance} added to R0.w, draws of a packet per instance
+    uint8_t edge_resource = 0; // VS: resource of the vertices' edge flag bytes, for VS_OUT_MISC_VEC y
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot
@@ -94,6 +98,7 @@ struct ShaderInfo {
     // VS
     gpu::Vec<uint8_t> params; // SPI_VS_OUT_ID semantic of each PARAM export, at least one
     bool point_size = false;  // POS 61 .x
+    bool edge_flag = false;   // POS 61 .y: the vertex's edge flag, 0 or 1 (PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG)
     bool layer = false;       // POS 61 .z: RenderTargetArrayIndx, copy shaders only
     uint8_t clip_vecs = 0;    // POS 62, 63: clip distances 0-3, 4-7
     bool vertex_id = false, instance_id = false; // R0.x, R0.w
@@ -102,6 +107,7 @@ struct ShaderInfo {
     int32_t position_gpr = -1, face_gpr = -1; // POSITION_ADDR, FRONT_FACE_ADDR (FRONT_FACE_ALL_BITS, channel X)
     uint32_t color_exports = 0; // PIXEL exports 0..n-1
     bool depth = false, kills = false;
+    bool coverage = false; // the Z export's alpha is colour 0's for DB_SHADER_CONTROL COVERAGE_TO_MASK_ENABLE
     uint32_t gs_vert_vec4s = 0; // GS: ring vec4s of a vertex it emits, its outputs in order
     uint32_t gs_max_vertices = 0; // GS: of all invocations together
     bool gs_prim_id = false;      // GS: reads the primitive id

@@ -40,9 +40,11 @@ inline constexpr uint32_t kTagGetTemperature  = 0x00030006u;
 inline constexpr uint32_t kTagGetMinClockRate = 0x00030007u;
 inline constexpr uint32_t kTagGetMaxTemp      = 0x0003000Au;
 inline constexpr uint32_t kTagGetEdidBlock    = 0x00030020u;
+inline constexpr uint32_t kTagGetDomainState  = 0x00030030u;
 inline constexpr uint32_t kTagNotifyXhciReset = 0x00030058u;
 inline constexpr uint32_t kTagSetClockState   = 0x00038001u;
 inline constexpr uint32_t kTagSetClockRate    = 0x00038002u;
+inline constexpr uint32_t kTagSetDomainState  = 0x00038030u;
 inline constexpr uint32_t kTagSetGpioState    = 0x00038041u;
 inline constexpr uint32_t kTagAllocFb         = 0x00040001u;
 inline constexpr uint32_t kTagGetPitch        = 0x00040008u;
@@ -59,8 +61,14 @@ inline constexpr uint32_t kClockEmmc          = 1u;
 inline constexpr uint32_t kClockUart          = 2u;
 inline constexpr uint32_t kClockArm           = 3u;
 inline constexpr uint32_t kClockCore          = 4u;
+inline constexpr uint32_t kClockV3d           = 5u;
+inline constexpr uint32_t kClockPixel         = 9u;
 inline constexpr uint32_t kClockEmmc2         = 12u;
 inline constexpr uint32_t kPowerUsb           = 3u;
+inline constexpr uint32_t kPowerV3d           = 10u;
+// of kTagGetDomainState and kTagSetDomainState
+inline constexpr uint32_t kDomainV3d          = 11u;
+inline constexpr uint32_t kDomainArm          = 22u;
 
 struct MboxFb {
     uint32_t phys = 0;

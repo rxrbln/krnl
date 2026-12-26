@@ -41,7 +41,11 @@ bool psb_hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w,
 // --- Diagnostics Status Hook (/dev/fb0/ctl) ---
 void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
     const auto* d = reinterpret_cast<const PoulsboDev*>(self);
-    (void)out.fmt(" pipe=%s gtt_pages=%u", d->active_pipe == Pipe::kB ? "B" : "A", d->gtt_valid_pages);
+    (void)out.fmt(" pipe=%s gtt_pages=%u", d->active_pipe == Pipe::kB ? "B" : "A", static_cast<uint32_t>(d->vram_pas.size()));
+    PsbIo io{d->mmio, d->ring};
+    (void)out.fmt(" plane=%08x base=%08x stat=%08x pipeconf=%08x pfit=%08x pp=%08x pwm=%08x fw3=%08x first=%08x", io.rd(kRegDspBCntr),
+                  io.rd(kRegDspBAddr), io.rd(pipe_stat_reg(Pipe::kB)), io.rd(kRegPipeBConf), io.rd(kRegPfitCtrl), io.rd(kRegPpStatus),
+                  io.rd(kRegBlcPwm), io.rd(kRegFwBlc3), self->pixels[d->scanout_vram_off / 4u]);
     pvr::sgx::append_status(out, d->sgx, d->sgx_pipe);
 }
 
@@ -62,7 +66,7 @@ void psb_init_sgx(PoulsboDev& d) {
     }
 
     // Mirror every valid GTT page from BAR3 into the SGX linear surface window (0x80000000+)
-    // so CPU (BAR2), display scanout (GTT), and SGX 2D/3D all share the exact same physical pages.
+    // so CPU, display scanout (GTT), and SGX 2D/3D all share the exact same physical pages.
     if (d.gtt_enabled && d.gtt_va != 0 && d.base.vram_bytes >= 4096u) {
         const uint32_t pages = static_cast<uint32_t>(d.base.vram_bytes >> 12);
         uint32_t mapped = 0u;

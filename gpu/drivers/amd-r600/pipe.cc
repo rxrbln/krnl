@@ -226,6 +226,10 @@ uint32_t blend_factor(abi::PipeBlendFactor f) {
     case F::kOneMinusConstColor: return 14;
     case F::kConstAlpha: return 19;
     case F::kOneMinusConstAlpha: return 20;
+    case F::kSrc1Color: return 15;
+    case F::kOneMinusSrc1Color: return 16;
+    case F::kSrc1Alpha: return 17;
+    case F::kOneMinusSrc1Alpha: return 18;
     default: return ~0u;
     }
 }

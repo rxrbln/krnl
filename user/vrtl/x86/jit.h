@@ -22,7 +22,7 @@ namespace vrtl {
 class Interpreter;
 
 struct JitInsn {
-    uint32_t rip = 0;
+    uint64_t rip = 0;
     bool patched = false; // the program changes its immediate and displacement, which are read from here
     Insn in{};
 };
@@ -30,7 +30,7 @@ struct JitInsn {
 struct JitBlock {
     uint32_t first = 0, count = 0;  // of the region's instructions
     int32_t taken = -1, next = -1;  // blocks, or outside of the region
-    uint32_t taken_rip = 0, next_rip = 0;
+    uint64_t taken_rip = 0, next_rip = 0;
     uint32_t edges = 0; // that lead here
     uint32_t loop = 0;  // instructions of the largest loop that starts here
 };
@@ -50,18 +50,19 @@ struct Region {
     void drop(); // the translation
 
     struct Chunk { // code that must not have changed, within a page
-        uint32_t va, at, bytes;
+        uint64_t va;
+        uint32_t at, bytes;
         uint64_t gpa;
         const uint8_t* host;
     };
     struct Field { // of patched instructions
-        uint32_t va;
+        uint64_t va;
         uint8_t bytes;
         int64_t* value;
         const uint8_t* host;
     };
 
-    uint32_t rip = 0, base = 0, last = 0, gpa_page = 0; // the entry, of the code segment, highest address, and physical page
+    uint64_t rip = 0, base = 0, last = 0, gpa_page = 0; // the entry, of the code segment, highest address, and physical page
     JitShape shape{};
     std::vector<JitInsn> insns{};
     std::vector<JitBlock> blocks{};
@@ -70,16 +71,19 @@ struct Region {
     std::vector<Field> fields{};
     std::unique_ptr<JitImage> image;
     void (*code)(JitState*) = nullptr;
+#if defined(__ia64__)
+    void* desc[2]{}; // official function descriptor { entry_ip, gp }
+#endif
     uint32_t changed = 0, wait = 0, entries = 0, retries = 0; // how often its code has, requests until retranslate, tier-1 entries, and direct-RAM bailouts
     uint64_t executed = 0;
     uint8_t tier = 0;
-    bool no_bail = false;
-    uint64_t verified_gen = 0;
+    bool no_bail = false, has_loop = false, in_non_global = false;
+    uint64_t verified_gen = 0, marked_gen = 0;
 };
 
 enum class Flow { kPlain, kBranch, kJump, kLeave, kStop };
 Flow flow(const Insn& in); // kStop: not for translated code
-uint32_t branch_target(const Insn& in, uint32_t rip);
+uint64_t branch_target(const Insn& in, uint64_t rip);
 
 struct CodeArena {
     static constexpr size_t kChunk = 65536;
@@ -96,6 +100,7 @@ struct CodeArena {
 };
 
 class Jit;
+struct CompileCache;
 // Sets the region's code; false if it cannot be compiled.
 bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr);
 
@@ -104,63 +109,92 @@ public:
     static constexpr int32_t kBudget = 1024, kSoftBudget = 65536;
     static constexpr uint32_t kCodeGranuleShift = 4; // 16-byte granularity in code_map
 
-    explicit Jit(Interpreter& interpreter) : _i(interpreter) {}
+    explicit Jit(Interpreter& interpreter);
+    ~Jit();
+    CompileCache* compile_cache() { return _compile_cache.get(); }
+    void set_compile_cache(std::unique_ptr<CompileCache> c);
 
     int32_t budget() const;
     const uint8_t* code_map(uint64_t ram_size);
     const uint8_t* page_map(uint64_t ram_size);
     JitState::Dispatch* dispatch_table() { return _dispatch; }
-    static uint32_t dispatch_index(uint32_t rip) { return (rip ^ (rip >> JitState::kDispatchShift)) & (JitState::kDispatchSize - 1u); }
+    static uint32_t dispatch_index(uint64_t rip) { return static_cast<uint32_t>((rip ^ (rip >> JitState::kDispatchShift)) & (JitState::kDispatchSize - 1u)); }
     void clear_dispatch();
-    void (**alloc_link(uint32_t target_rip))(JitState*);
-    void unlink_rip(uint32_t rip);
+    void set_dispatch(uint64_t rip, uintptr_t tag, void (*code)(JitState*)) {
+        JitState::Dispatch& d = _dispatch[dispatch_index(rip)];
+        if (d.tag == tag && d.code == code) return;
+        d = {tag, code};
+        if (_dispatched.size() < kMaxDispatched) _dispatched.push_back(rip);
+    }
+    void (**alloc_link(uint64_t target_rip))(JitState*);
+    void unlink_rip(uint64_t rip);
     void evict_dispatch(const Region& r) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
         if (d.code == r.code) d = JitState::Dispatch{};
         unlink_rip(r.rip);
     }
-    uintptr_t dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape);
+    static uint64_t tier2_threshold(const Region& r) { return r.has_loop ? kTier2LoopInsns : kTier2Insns; }
+    void account(Region& entry, const Region* last, uint32_t insns) {
+        Region& r = last ? *const_cast<Region*>(last) : entry;
+        r.executed += insns;
+        if (r.tier == 1 && r.executed >= tier2_threshold(r)) evict_dispatch(r);
+    }
+    uintptr_t dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
 
     // The region at RIP, if there is one that is translated for the present shape
-    bool maybe_has_va(uint32_t va) const {
+    bool maybe_has_va(uint64_t va) const {
         const uint32_t b1 = bloom_bit1(va), b2 = bloom_bit2(va);
         return ((_va_bloom[b1 >> 6] >> (b1 & 63u)) & (_va_bloom[b2 >> 6] >> (b2 & 63u)) & 1u) != 0;
     }
-    Region* find(uint32_t va);
-    inline Region* enter_fast(uint32_t va, uint32_t base, const JitShape& shape, uint32_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
+    Region* find(uint64_t va);
+    inline Region* enter_fast(uint64_t va, uint64_t base, const JitShape& shape, uint64_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
         const CacheEntry& e = _cache[cache_index(va, base)];
         Region* const r = e.region;
-        if (e.gen != _code_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _code_gen || r->last > cs_limit) return nullptr;
-        if (r->tier == 1 && r->executed >= kTier2Insns) return nullptr; // promote to Tier 2 via enter()
+        if (e.gen != _code_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _code_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
+        if (r->tier == 1 && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
         if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 256u) return nullptr; // recompile with inline slow calls via enter()
-        JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
-        d.tag = state.dispatch_tag | r->rip;
-        d.code = r->code;
+        set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
         state.budget = budget_val;
         state.retry = 0;
         ++_counts.entered;
         return r;
     }
-    Region* translate(uint32_t va);
+    Region* translate(uint64_t va);
     // Checks its code and prepares the state.
     bool enter(Region& r);
 
-    void patched(uint32_t va) {
+    void patched(uint64_t va) {
         if (_patched.size() < kMaxPatched) _patched.insert(va);
     }
-    void invalidate_code() { ++_code_gen, ++_counts.invalidations, clear_dispatch(); }
+    void invalidate_code() {
+        ++_code_gen, ++_counts.invalidations, clear_dispatch();
+        _code_vas.clear();
+        _gpa_vas.clear();
+        for (Region* const r : _non_global_regions) r->in_non_global = false;
+        _non_global_regions.clear();
+        memset(_code_va_bloom, 0, sizeof(_code_va_bloom));
+    }
+    void switch_cr3();
     uint32_t translate_gen() const { return _translate_gen; }
     void invalidate_page(uint64_t gpa);
     void clear();
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
-    bool has_code_va(uint32_t va) const {
-        const uint32_t pg = va >> JitState::kPageShift;
+    bool has_code_va(uint64_t va) const {
+        const uint64_t pg = va >> JitState::kPageShift;
         if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
         return _code_vas.count(pg) != 0;
     }
-    const std::unordered_map<uint32_t, uint64_t>& code_vas() const { return _code_vas; }
+    bool code_va_gpa(uint64_t va, uint64_t& gpa_pg) const {
+        const uint64_t pg = va >> JitState::kPageShift;
+        if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
+        const auto it = _code_vas.find(pg);
+        if (it == _code_vas.end()) return false;
+        gpa_pg = it->second;
+        return true;
+    }
+    const std::unordered_map<uint64_t, uint64_t>& code_vas() const { return _code_vas; }
     bool has_code_bytes(uint64_t gpa, uint32_t bytes) const;
     struct Counts {
         uint32_t translated = 0, failed = 0;
@@ -169,17 +203,17 @@ public:
     const Counts& counts() const { return _counts; }
     // Whether the running region has code there
     static bool overlaps(const Region& r, const uint8_t* host, uint32_t bytes);
-    static bool direct_field(const JitShape& shape, uint32_t va) {
-        return ((shape.direct & 1u) && va < 0xA0000u - 4u) || ((shape.direct & 2u) && va >= 0x100000u);
+    static bool direct_field(const JitShape& shape, uint64_t va) {
+        return ((shape.direct & 1u) && va < 0xA0000u - 4u) || ((shape.direct & 2u) && va >= 0x100000u && va <= 0xFFFFFFFFull);
     }
 
 private:
     static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kCacheSize = 8192;
-    static constexpr uint64_t kTier2Insns = 4194304;
+    static constexpr uint64_t kTier2LoopInsns = 1048576, kTier2Insns = 4194304;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {
-        uint32_t va, gpa_page, base;
+        uint64_t va, gpa_page, base;
         JitShape shape;
         bool operator==(const Key&) const = default;
     };
@@ -188,27 +222,27 @@ private:
     };
     struct CacheEntry {
         Key key{};
-        uint32_t cr3 = 0;
+        uint64_t cr3 = 0;
         Region* region = nullptr;
         uint64_t gen = 0;
     };
 
-    static uint32_t cache_index(uint32_t va, uint32_t base) { return (va ^ (va >> 14) ^ (base >> 4)) & (kCacheSize - 1u); }
+    static uint32_t cache_index(uint64_t va, uint64_t base) { return static_cast<uint32_t>((va ^ (va >> 14) ^ (va >> 32) ^ (base >> 4)) & (kCacheSize - 1u)); }
     static uint32_t cache_index(const Key& k) { return cache_index(k.va, k.base); }
-    uint32_t active_cr3() const;
-    Key key(uint32_t va) const;
+    uint64_t active_cr3() const;
+    Key key(uint64_t va) const;
     bool explore(Region& r, uint32_t max_insns = kRegionInsns);
-    void connect(Region& r, const std::unordered_map<uint32_t, uint32_t>& at, const std::unordered_map<uint32_t, uint32_t>& inlined_calls,
-                 const std::unordered_map<uint32_t, uint32_t>& inlined_rets);
+    void connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at, const std::unordered_map<uint64_t, uint64_t>& inlined_calls,
+                 const std::unordered_map<uint64_t, uint64_t>& inlined_rets);
     void keep_code(Region& r);
     void mark_code_page(uint64_t gpa);
     void mark_code_range(Region& r, uint64_t gpa, uint32_t bytes);
     void rebuild_page_bits(uint32_t pg);
     void changed(Region& r);
 
-    static uint32_t bloom_bit1(uint32_t va) { return (va ^ (va >> 13)) & 32767u; }
-    static uint32_t bloom_bit2(uint32_t va) { return ((va * 0x9E3779B1u) >> 17) & 32767u; }
-    void mark_va(uint32_t va) {
+    static uint32_t bloom_bit1(uint64_t va) { return static_cast<uint32_t>((va ^ (va >> 13) ^ (va >> 32)) & 32767u); }
+    static uint32_t bloom_bit2(uint64_t va) { return static_cast<uint32_t>(((static_cast<uint32_t>(va ^ (va >> 32)) * 0x9E3779B1u) >> 17) & 32767u); }
+    void mark_va(uint64_t va) {
         const uint32_t b1 = bloom_bit1(va), b2 = bloom_bit2(va);
         _va_bloom[b1 >> 6] |= uint64_t{1} << (b1 & 63u);
         _va_bloom[b2 >> 6] |= uint64_t{1} << (b2 & 63u);
@@ -224,23 +258,30 @@ private:
     uint64_t _code_va_bloom[64]{};
     CacheEntry _cache[kCacheSize]{};
     struct DispatchCtx {
-        uint32_t base, limit, id;
+        uint64_t base;
+        uint32_t limit, id;
         JitShape shape;
     };
     JitState::Dispatch _dispatch[JitState::kDispatchSize]{};
     std::vector<DispatchCtx> _dispatch_ctxs{};
     uint32_t _next_dispatch_id = 1;
+    bool _dispatch_64 = false;
+    static constexpr size_t kMaxDispatched = JitState::kDispatchSize / 8u;
+    std::vector<uint64_t> _dispatched{}; // entries to clear, all of them if it is full
     std::vector<std::unique_ptr<Region>> _regions{};
     std::vector<Region*> _region_ht{};
-    std::unordered_set<uint32_t> _patched{};
-    std::unordered_map<uint32_t, uint64_t> _code_vas{}; // addresses of such instructions
-    std::vector<uint8_t> _code_pages{};      // by guest physical page
-    std::vector<uint8_t> _code_map{};        // 64-byte code map for direct RAM
-    std::unordered_map<uint32_t, std::array<uint8_t, kPage / 8u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
-    std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};         // regions touching each physical page
+    std::unordered_set<uint64_t> _patched{};
+    std::unordered_map<uint64_t, uint64_t> _code_vas{}; // addresses of such instructions
+    std::unordered_map<uint32_t, std::vector<uint64_t>> _gpa_vas{}; // reverse map for O(1) invalidate_page
+    std::vector<uint8_t> _code_pages{};                 // by guest physical page
+    std::vector<uint8_t> _code_map{};                   // 64-byte code map for direct RAM
+    std::unordered_map<uint32_t, std::array<uint64_t, kPage / 64u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
+    std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};
+    std::vector<Region*> _non_global_regions{};           // regions touching each physical page
     std::deque<void (*)(JitState*)> _link_pool{};
-    std::unordered_map<uint32_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
+    std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
+    std::unique_ptr<CompileCache> _compile_cache;
 };
 
 } // namespace vrtl

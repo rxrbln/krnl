@@ -531,7 +531,7 @@ struct Node {
         return true;
     }
 
-    // The node with that phandle, with its own properties as of at()
+    // The node with that phandle, with its parent's cells
     bool by_phandle(uint32_t want, Node& out) const {
         if (!want || !struct_base) return false;
         const detail::Block b = block();
@@ -539,7 +539,9 @@ struct Node {
         for (uint32_t off = 0, next = 0; (next = b.next(off, tok)) != ~0u && tok != 0x9u; off = next) {
             if (tok == kTokBeginNode) {
                 out = at(b, off, depth_at++);
-                if (out.phandle == want) return true;
+                if (out.phandle != want) continue;
+                if (Node up; out.ancestor(depth_at - 2u, up)) out.parent_addr_cells = up.addr_cells, out.parent_size_cells = up.size_cells;
+                return true;
             } else if (tok == 0x2u) {
                 --depth_at;
             }
@@ -802,6 +804,18 @@ inline bool find_memory(const FdtView& fdt, uint64_t expected_base, uint64_t min
                 found = true;
             }
         }
+    });
+    return found;
+}
+
+// The lowest address of the RAM
+inline bool find_memory_base(const FdtView& fdt, uint64_t& out_base) {
+    bool found = false;
+    fdt.walk([&](const Node& n) {
+        uint64_t base = 0, size = 0;
+        if (!n.device_type || !detail::str_eq(n.device_type, "memory") || !n.get_reg(0, base, size) || !size) return;
+        if (!found || base < out_base) out_base = base;
+        found = true;
     });
     return found;
 }

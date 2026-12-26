@@ -228,6 +228,7 @@ void Driver::caps(abi::PipeCaps& c) const {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc |
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc | abi::kPipeFeatTexMs;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.features2 |= abi::kPipeFeat2SrgbRender;
     c.max_tex_size = c.max_cube_size = rt::kMaxSize, c.max_tex3d_size = 2048, c.max_layers = rt::kMaxLayers;
     c.max_fs_units = c.max_vs_units = c.max_tex_bindings = kMaxUnits;

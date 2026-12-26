@@ -1,4 +1,4 @@
-// Headphone jack of the Raspberry Pi 1 to 4: its pins, the clock of the PWM block behind it and a DMA channel
+// Sound of the Raspberry Pi 0 to 4: pins and clock of the headphone jack, clock of the HDMI transmitter, DMA channels
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
@@ -37,17 +37,37 @@ constexpr AudioJack audio_jack(uint32_t revision) {
     return code == 0x10u || code == 0x12u || code == 0x13u || code == 0x15u ? kPlus : AudioJack{};
 }
 
-// Clock manager: Linux drivers/clk/bcm/clk-bcm2835.c:85,122-142,206-272,560-617, BCM2835 ARM Peripherals 6.3
+// Clock manager: Linux drivers/clk/bcm/clk-bcm2835.c:79-142,204-272,560-617,1559, BCM2835 ARM Peripherals 6.3
+inline constexpr uint32_t kCmOscillator = 1u, kCmPllA = 4u, kCmPllD = 6u;
+
+// Rate of a source for the peripherals, 0 for one that is off or unknown
+template <typename Read32>
+uint32_t cm_source_hz(uintptr_t cm, uint32_t source, uint32_t crystal_hz, bool bcm2711, Read32 rd32) {
+    constexpr uint32_t kPrescaler = 1u << 14;
+    if (source == kCmOscillator) return crystal_hz;
+    if (source < kCmPllA || source > kCmPllD) return 0;
+    const uintptr_t at = cm + (source - kCmPllA) * 0x20u;
+    const uint32_t ctl = rd32(at + 0x1100u), frac = rd32(at + 0x1200u) & 0xFFFFFu, post = rd32(at + 0x1500u) & 0xFFu;
+    const uint32_t shift = !bcm2711 && (rd32(at + 0x1014u) & kPrescaler) ? 1u : 0u, pre = ctl >> 12 & 7u;
+    const uint64_t pll = pre ? (uint64_t{crystal_hz} * (((uint64_t{ctl & 0x3FFu} << 20) + frac) << shift) / pre) >> 20 : 0u;
+    return static_cast<uint32_t>(pll / (post ? post : 256u));
+}
+
+// State machine of the HDMI transmitter and its sound FIFO, which the firmware has started
+template <typename Read32>
+uint32_t hdmi_clock_hz(uintptr_t cm, uint32_t crystal_hz, bool bcm2711, Read32 rd32) {
+    if (bcm2711) return 108'000'000u; // fixed, bcm2711.dtsi:27,316
+    const uint32_t control = rd32(cm + 0x088u), divider = rd32(cm + 0x08Cu) & 0xFFFFFFu;
+    if (!(control & 1u << 4) || divider < 1u << 12) return 0;
+    return static_cast<uint32_t>((uint64_t{cm_source_hz(cm, control & 0xFu, crystal_hz, false, rd32)} << 12) / divider);
+}
+
 template <typename Read32, typename Write32>
 uint32_t start_pwm_clock(uintptr_t cm, uint32_t crystal_hz, bool bcm2711, Read32 rd32, Write32 wr32) {
     constexpr uint32_t kControl = 0x0A0u, kDivider = 0x0A4u, kPassword = 0x5A000000u, kEnable = 1u << 4, kBusy = 1u << 7;
-    constexpr uint32_t kOscillator = 1u, kPllD = 6u, kPrescaler = 1u << 14;
     constexpr uint32_t kMaxHz = 125'000'000u;
-    const uint32_t ctl = rd32(cm + 0x1140u), frac = rd32(cm + 0x1240u) & 0xFFFFFu, post = rd32(cm + 0x1540u) & 0xFFu;
-    const uint32_t shift = !bcm2711 && (rd32(cm + 0x1054u) & kPrescaler) ? 1u : 0u, pre = ctl >> 12 & 7u;
-    const uint64_t pll = pre ? (uint64_t{crystal_hz} * (((uint64_t{ctl & 0x3FFu} << 20) + frac) << shift) / pre) >> 20 : 0u;
-    const uint32_t per = static_cast<uint32_t>(pll / (post ? post : 256u));
-    const uint32_t source = per >= kMaxHz ? kPllD : kOscillator, from = per >= kMaxHz ? per : crystal_hz;
+    const uint32_t per = cm_source_hz(cm, kCmPllD, crystal_hz, bcm2711, rd32);
+    const uint32_t source = per >= kMaxHz ? kCmPllD : kCmOscillator, from = per >= kMaxHz ? per : crystal_hz;
     const uint32_t divider = (from + kMaxHz - kMaxHz / 100u) / kMaxHz; // the PLL may be a few Hz above its nominal rate
 
     wr32(cm + kControl, kPassword | (rd32(cm + kControl) & 0xFu)); // the source stays until it stands still
@@ -64,26 +84,42 @@ constexpr uint32_t audio_dma_channel(uint32_t free) {
     return any ? 31u - static_cast<uint32_t>(__builtin_clz(any)) : 32u;
 }
 
-// Adds the PWM block and its DMA channel as devices for the sound driver. `peri`: the peripherals, physical and mapped.
+// Adds the devices of the sound drivers, each with a DMA channel. `peri`: the peripherals, physical and mapped.
 template <typename Tag, typename Add, typename Read32, typename Write32>
 void setup_audio(uint64_t peri, const Gpio& gpio, uintptr_t map, uint32_t crystal_hz, bool bcm2711, Tag tag, Add add, Read32 rd32, Write32 wr32) {
     constexpr uint32_t kDma = 0x007000u, kDmaEnable = 0xFF0u, kClocks = 0x101000u, kPwm = 0x20C000u;
     uint32_t revision[2] = {}, channels[2] = {};
     if (!tag(kTagGetBoardRevision, revision) || !tag(kTagGetDmaChannels, channels)) return;
-    const AudioJack jack = audio_jack(revision[0]);
-    const uint32_t channel = audio_dma_channel(channels[0]);
-    if (!jack.present() || channel >= 32u) return;
-    const uint32_t hz = start_pwm_clock(map + kClocks, crystal_hz, bcm2711, rd32, wr32);
-    if (!hz) return;
-    gpio.function(jack.left, Gpio::kAlt0);
-    gpio.function(jack.right, Gpio::kAlt0);
-    wr32(map + kDma + kDmaEnable, rd32(map + kDma + kDmaEnable) | 1u << channel);
+    const auto channel = [&]() -> uint64_t { // 0 when there is none left
+        const uint32_t n = audio_dma_channel(channels[0]);
+        if (n >= 32u) return 0;
+        channels[0] &= ~(1u << n);
+        wr32(map + kDma + kDmaEnable, rd32(map + kDma + kDmaEnable) | 1u << n);
+        return peri + kDma + n * 0x100u;
+    };
 
-    hal::PlatformDevice pwm{.phys = peri + kPwm + (jack.pwm1 ? 0x800u : 0u), .size = 0x28u, .irq = 0u, .kind = abi::kPlatformBcmPwmAudio};
-    pwm.clock_khz = hz / 1000u;
-    hal::fdt::copy_compat_str(pwm.compat, jack.compat());
-    add(pwm);
-    add(hal::PlatformDevice{.phys = peri + kDma + channel * 0x100u, .size = 0x100u, .irq = 0u, .kind = abi::kPlatformBcmAudioDma});
+    const AudioJack jack = audio_jack(revision[0]);
+    if (const uint32_t hz = jack.present() ? start_pwm_clock(map + kClocks, crystal_hz, bcm2711, rd32, wr32) : 0u) {
+        if (const uint64_t dma = channel()) {
+            gpio.function(jack.left, Gpio::kAlt0);
+            gpio.function(jack.right, Gpio::kAlt0);
+            hal::PlatformDevice pwm{.phys = peri + kPwm + (jack.pwm1 ? 0x800u : 0u), .size = 0x28u, .irq = 0u, .kind = abi::kPlatformBcmPwmAudio};
+            pwm.clock_khz = hz / 1000u;
+            hal::fdt::copy_compat_str(pwm.compat, jack.compat());
+            add(pwm);
+            add(hal::PlatformDevice{.phys = dma, .size = 0x100u, .irq = 0u, .kind = abi::kPlatformBcmAudioDma});
+        }
+    }
+    if (const uint32_t hz = hdmi_clock_hz(map + kClocks, crystal_hz, bcm2711, rd32)) {
+        static constinit hal::PlatformRegion regions[2]{};
+        regions[0] = {peri + (bcm2711 ? 0xF20000u : 0x808000u), 0x100u, hal::kMapDevice};
+        regions[1] = {channel(), 0x100u, hal::kMapDevice};
+        if (!regions[1].phys) return;
+        hal::PlatformDevice hdmi{.phys = peri + (bcm2711 ? 0xF00000u : 0x902000u), .size = bcm2711 ? 0x2000u : 0x600u, .irq = 0u,
+                                 .kind = abi::kPlatformBcmHdmiAudio, .clock_khz = hz / 1000u};
+        hdmi.regions = regions, hdmi.region_count = 2u;
+        add(hdmi);
+    }
 }
 
 } // namespace hal::bcm

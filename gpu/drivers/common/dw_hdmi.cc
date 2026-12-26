@@ -1,4 +1,4 @@
-// Synopsys DesignWare HDMI 1.4 transmitter: DDC, hot plug, frame composer, video path and Synopsys 3D TX PHY
+// Synopsys DesignWare HDMI 1.4 transmitter: DDC, hot plug, frame composer, video path, sound and Synopsys 3D TX PHY
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -34,7 +34,7 @@ constexpr uint32_t kFcCtrlDur = 0x1011, kFcExCtrlDur = 0x1012, kFcExCtrlSpace = 
 constexpr uint32_t kFcPreamble0 = 0x1014, kFcPreamble1 = 0x1015, kFcPreamble2 = 0x1016;
 constexpr uint32_t kFcAviConf3 = 0x1017, kFcAviConf0 = 0x1019, kFcAviConf1 = 0x101a, kFcAviConf2 = 0x101b, kFcAviVid = 0x101c;
 constexpr uint32_t kFcAviBarFirst = 0x101d, kFcAviBarLast = 0x1024;
-constexpr uint32_t kFcDatauto3 = 0x10b7, kGcpAuto = 0x04;
+constexpr uint32_t kFcDatauto3 = 0x10b7, kGcpAuto = 0x04, kAcrAudiAuto = 0x03;
 constexpr uint32_t kFcMask0 = 0x10d2, kFcMask1 = 0x10d6, kFcMask2 = 0x10da, kFcPrConf = 0x10e0;
 
 constexpr uint32_t kPhyConf0 = 0x3000, kPhyTst0 = 0x3001, kPhyStat0 = 0x3004, kPhyMask0 = 0x3006, kPhyPol0 = 0x3007;
@@ -44,6 +44,15 @@ constexpr uint32_t kPhyLock = 0x01, kPhyHpd = 0x02, kPhyRxSense = 0xf0;
 constexpr uint32_t kPhyI2cSlave = 0x3020, kPhyI2cAddress = 0x3021, kPhyI2cData1 = 0x3022, kPhyI2cData0 = 0x3023;
 constexpr uint32_t kPhyI2cOperation = 0x3026, kPhyI2cInt = 0x3027, kPhyI2cCtlInt = 0x3028;
 constexpr uint32_t kPhyI2cGen2 = 0x69, kPhyI2cWrite = 0x10;
+
+constexpr uint32_t kConfig0 = 0x0004, kConfigI2s = 0x10;
+constexpr uint32_t kFcAudiConf0 = 0x1025, kFcAudiConf1 = 0x1026, kFcAudiConf2 = 0x1027, kFcAudiConf3 = 0x1028;
+constexpr uint32_t kFcAudsConf = 0x1063, kFcAudsValid = 0x1065, kFcAudsRate = 0x106e, kFcAudsWord = 0x106f;
+constexpr uint32_t kAudConf0 = 0x3100, kAudConf1 = 0x3101, kAudN1 = 0x3200, kAudCts1 = 0x3203, kAudCts3 = 0x3205, kAudInputClkFs = 0x3206;
+constexpr uint32_t kAudReset = 0x80, kAudI2sLine0 = 0x21, kAudWidth16 = 0x10, kAudClock64Fs = 4;
+constexpr uint32_t kCtsManual = 0x10, kCtsNShift = 0xe0;
+constexpr uint32_t kClkdisAudio = 0x08, kSwrstzI2s = 0x08;
+constexpr uint32_t kValidStereo = 0xee; // the validity flag, 1 = not to be played, of the six channels that are not there
 
 constexpr uint32_t kMcPhyRstz = 0x4005, kMcHeacPhyRst = 0x4007;
 constexpr uint32_t kClkdisAll = 0x7f, kClkdisPixel = 0x01, kClkdisTmds = 0x02, kClkdisCsc = 0x10;
@@ -325,5 +334,49 @@ void disable(const Regs& r) {
     phy_power_off(r);
     r.w(kMcClkdis, kClkdisAll);
 }
+
+bool audio_input_i2s(const Regs& r) { return r.r(kConfig0) & kConfigI2s; }
+
+// N from dw-hdmi.c hdmi_compute_n; the transmitter measures CTS. Order of dw-hdmi-i2s-audio.c dw_hdmi_i2s_hw_params.
+bool audio_on(const Regs& r, uint32_t rate, uint32_t tmds_khz) {
+    struct Rate {
+        uint32_t hz;
+        uint16_t n, n_25175, n_74176, n_148352;
+        uint8_t status, original; // IEC 60958 channel status, bytes 3 and 4
+    };
+    static constexpr Rate kRates[] = {
+        {32000, 4096, 4576, 11648, 11648, 0x3, 0xc},  {44100, 6272, 7007, 17836, 8918, 0x0, 0xf},
+        {48000, 6144, 6864, 11648, 5824, 0x2, 0xd},   {88200, 12544, 14014, 35672, 17836, 0x8, 0x7},
+        {96000, 12288, 13728, 23296, 11648, 0xa, 0x5},
+    };
+    const Rate* p = nullptr;
+    for (const Rate& e : kRates)
+        if (e.hz == rate) p = &e;
+    if (!p) return false;
+    const auto near = [&](uint32_t khz) { return tmds_khz + 1 >= khz && tmds_khz <= khz + 1; };
+    const uint32_t n = near(25175) ? p->n_25175 : near(74176) ? p->n_74176 : near(148352) ? p->n_148352 : p->n;
+
+    audio_off(r);
+    r.w(kAudConf0, kAudReset);
+    r.w(kMcSwrstz, ~kSwrstzI2s);
+    r.w(kFcAudsRate, p->status);
+    r.w(kFcAudsWord, uint32_t{p->original} << 4 | 2); // 16 bits
+    r.w(kFcAudsConf, 0);                              // two channels
+    r.w(kFcAudsValid, kValidStereo);
+    r.w(kFcAudiConf0, 1u << 4); // infoframe: two channels, all else as the stream says, front left and right
+    r.w(kFcAudiConf1, 0), r.w(kFcAudiConf2, 0), r.w(kFcAudiConf3, 0);
+    r.mod(kFcDatauto3, kAcrAudiAuto, kAcrAudiAuto); // clock regeneration packets and that infoframe
+    r.w(kAudInputClkFs, kAudClock64Fs);
+    r.w(kAudConf0, kAudI2sLine0);
+    r.w(kAudConf1, kAudWidth16);
+    r.mod(kAudCts3, kCtsManual, 0); // before the others
+    r.mod(kAudCts3, kCtsNShift, 0);
+    r.w(kAudCts3, 0), r.w(kAudCts1 + 1, 0), r.w(kAudCts1, 0);
+    r.w(kAudN1 + 2, n >> 16), r.w(kAudN1 + 1, n >> 8), r.w(kAudN1, n);
+    r.mod(kMcClkdis, kClkdisAudio, 0);
+    return true;
+}
+
+void audio_off(const Regs& r) { r.mod(kMcClkdis, kClkdisAudio, kClkdisAudio); }
 
 } // namespace fb::dw_hdmi

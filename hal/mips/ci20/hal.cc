@@ -2,12 +2,14 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "audio.h"
 #include "cores.h"
 #include "display.h"
 #include "ethernet.h"
 #include "gpu.h"
 #include "nand.h"
 #include "sd_slot.h"
+#include "usb.h"
 #include "wifi.h"
 #include "hal/fdt.h"
 #include "hw/uart16550.h"
@@ -269,6 +271,7 @@ void boot_args(uint32_t a0, uint32_t a1) {
 }
 
 int32_t platform_call(const hal::PlatformDevice& dev, abi::PlatformCall& call, void* data) {
+    if (dev.kind == abi::kPlatformIngenicAic) return sound_call(call);
     return dev.kind == abi::kPlatformIngenicNand ? nand_call(call) : display_call(dev, call, data);
 }
 
@@ -298,6 +301,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     add_gpu();
     add_nand();
     add_wifi();
+    add_sound();
+    add_usb();
     const uint32_t cpus = cores_init();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);

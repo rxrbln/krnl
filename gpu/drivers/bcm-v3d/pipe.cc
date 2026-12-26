@@ -18,17 +18,6 @@ namespace {
 
 constexpr uint64_t kIdleUs = 30000000u; // longer than kJobLimitUs: the hang check ends a job before
 
-// Index of the first BO at or above gpu
-uint32_t sys_lower(uint32_t gpu) {
-    uint32_t lo = 0, hi = static_cast<uint32_t>(g_pipe.sys.size());
-    while (lo < hi) {
-        const uint32_t mid = (lo + hi) / 2;
-        if (g_pipe.sys[mid].bo.gpu < gpu) lo = mid + 1;
-        else hi = mid;
-    }
-    return lo;
-}
-
 bool take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
     Device& d = *g_pipe.dev;
     if (!bytes || bytes > 0xffffffffu - pte::kPage) return false;
@@ -39,11 +28,7 @@ bool take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
         reclaim(d);
         if (!bo_alloc(d, static_cast<uint32_t>(bytes), sb.bo)) return false;
     }
-    gpu::Vec<SysBo>& v = g_pipe.sys;
-    const uint32_t at = sys_lower(sb.bo.gpu);
-    if (!v.push(sb)) return bo_free(d, sb.bo), false;
-    for (uint32_t i = static_cast<uint32_t>(v.size()) - 1; i > at; --i) v[i] = v[i - 1];
-    v[at] = sb;
+    if (!g_pipe.sys.add(sb)) return bo_free(d, sb.bo), false;
     self->sys_used += sb.bo.bytes;
     off = sb.bo.gpu - kVaBase, cpu = sb.bo.cpu;
     return true;
@@ -51,13 +36,10 @@ bool take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
 
 // gpu-srv frees memory once queued work is done with it (FbDev::hw_sys_give)
 void give(FbDev* self, uint64_t off) {
-    gpu::Vec<SysBo>& v = g_pipe.sys;
-    const uint32_t at = sys_lower(gpu_addr(off));
-    if (at >= v.size() || v[at].bo.gpu != gpu_addr(off)) return;
-    self->sys_used -= v[at].bo.bytes;
-    bo_free(*g_pipe.dev, v[at].bo);
-    for (uint32_t i = at; i + 1 < v.size(); ++i) v[i] = v[i + 1];
-    v.pop();
+    SysBo sb;
+    if (!g_pipe.sys.remove(gpu_addr(off), sb)) return;
+    self->sys_used -= sb.bo.bytes;
+    bo_free(*g_pipe.dev, sb.bo);
 }
 
 uint8_t* sys_cpu(const FbDev* self, uint64_t off, uint64_t bytes) {
@@ -292,12 +274,7 @@ bool tlb_copy(const TargetKey& dst, const TargetKey& src, const P::Rect& r) {
     return true;
 }
 
-SysBo* sys_find(uint32_t gpu, uint64_t bytes) {
-    const uint32_t at = sys_lower(gpu + 1);
-    if (!at) return nullptr;
-    SysBo& b = g_pipe.sys[at - 1];
-    return gpu - b.bo.gpu < b.bo.bytes && bytes <= b.bo.bytes - (gpu - b.bo.gpu) ? &b : nullptr;
-}
+SysBo* sys_find(uint32_t gpu, uint64_t bytes) { return g_pipe.sys.find(gpu, bytes); }
 
 void batch_uses(uint64_t off, uint64_t bytes) {
     SysBo* b = bytes ? sys_find(gpu_addr(off), 1) : nullptr;

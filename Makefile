@@ -594,7 +594,9 @@ USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
 ifeq ($(GUI),1)
 USER_CXXFLAGS += -DKRNL_GUI=1
-$(BUILD_DIR)/hal/hal.o: private CXXFLAGS += -DKRNL_GUI=1
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+HAL_PLATFORM_FLAGS += -DKRNL_GUI=1
+endif
 endif
 
 # rivr programs for the CPU baseline of the C++ user code
@@ -792,13 +794,13 @@ endif
 RIVR_TOOLS := \
 	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut date dd \
 	diff diffstat dirname du echo ed expand expr false file find fmt fold free grep gzip head \
-	hexdump hostname install join jq kill less ln ls make mkdir mkswap mktemp more mount mv nc ntpdate \
+	hexdump hostname install join jq kill killall less ln ls make mkdir mkswap mktemp more mount mv nc ntpdate \
 	paste patch pgrep pkill printenv printf ps pwd readelf readlink realpath reset rev rm \
-	rmdir rsync rurl scp sed seq sh shasum shred shuf sleep sort split ssh sshd stat strings \
+	rmdir rsync rurl scp sed seq sftp-server sh shasum shred shuf sleep sort split ssh sshd stat strings \
 	strip sync tac tail tar tee telnet test time timeout touch tr tree true truncate tsort \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
-KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsusb
-ifneq ($(filter x86_64 aarch64,$(ARCH)),)
+KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay radplay poweroff reboot lsusb
+ifneq ($(filter x86 x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
 endif
 ALL_TESTS_RIVR_TOOLS := cryptotest vmmtest udptest
@@ -828,7 +830,7 @@ ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += pmcstat intelwm
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
-ifneq ($(filter riscv64 aarch64,$(ARCH)),)
+ifneq ($(filter riscv64 aarch64 ppc64 ppc64le,$(ARCH)),)
 EXT2_CXX_TOOLS += vrtl
 endif
 ifeq ($(ARCH),i860)
@@ -1147,9 +1149,9 @@ $(BUILD_DIR)/hal/bzimage_setup.bin: $(HAL_DIR)/bzimage_setup.S
 	$(AS) $(ASFLAGS) -c $< -o $(BUILD_DIR)/hal/bzimage_setup.o
 	$(LD) -m elf_i386 --image-base=0x0 --oformat binary -Ttext 0x0 -o $@ $(BUILD_DIR)/hal/bzimage_setup.o
 
-$(BUILD_DIR)/krnl.bzImage: $(BUILD_DIR)/hal/bzimage_setup.bin $(TARGET)
+$(BUILD_DIR)/krnl.bzImage: $(BUILD_DIR)/hal/bzimage_setup.bin $(TARGET) scripts/mk_bzimage32.py
 	llvm-objcopy -O binary $(TARGET) $(BUILD_DIR)/krnl.bin
-	python3 -c 'import struct,sys; s=bytearray(open(sys.argv[1],"rb").read()); k=open(sys.argv[2],"rb").read(); e=open(sys.argv[3],"rb").read(); entry=struct.unpack_from("<I",e,24)[0]; struct.pack_into("<I",s,0x1F4,(len(k)+15)//16); struct.pack_into("<I",s,0x214,entry); open(sys.argv[4],"wb").write(s+k)' $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl.bin $(TARGET) $@
+	python3 scripts/mk_bzimage32.py $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl.bin $(TARGET) $@
 endif
 
 ifeq ($(ARCH),i860)
@@ -1339,6 +1341,16 @@ endif
 	@/sbin/mke2fs -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
+
+# USB stick for a PC BIOS with GRUB, kernel and programs: make ARCH=x86 INTERACTIVE=1 GUI=1 usb-image [NETWORK=file] [USB_MIB=n] [DOS_DIRS="dir ..."]
+USB_MIB ?= 256
+ifeq ($(ARCH),x86)
+.PHONY: usb-image
+usb-image: build/x86/usb.img
+build/x86/usb.img: $(TARGET) $(DISK_IMG) scripts/mk-usb-image.sh $(NETWORK) FORCE
+	@llvm-strip --strip-debug -o build/x86/krnl-usb.elf $(TARGET)
+	@scripts/mk-usb-image.sh build/x86/krnl-usb.elf $(IMAGE_DIR)/ext2root $@ $(USB_MIB) "$(NETWORK)" $(DOS_DIRS)
+endif
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
@@ -1638,7 +1650,7 @@ $(USER_DIR)/parport-drv.elf: srv/parport-drv/main.cc srv/parport-drv/parport.h i
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
 USB_SRV_OBJS := $(USER_DIR)/usb_srv.o $(USER_DIR)/usb_bus.o $(USER_DIR)/usb_pipe.o \
 	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o $(USER_DIR)/usb_dwc3.o
-USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
+USB_HDRS := user/common/klog.h user/common/usb_boards.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
 	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 PCI_CLIENT_H := user/common/pci_client.h user/common/klog.h user/common/ring_client.h
 BLK_DRV_H := blk/drivers/blk_drv.h $(PCI_CLIENT_H)
@@ -1869,13 +1881,14 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet cadence-gem brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
+ATH9K_OBJS := $(USER_DIR)/net_ath9k_hw.o $(USER_DIR)/net_ath9k_eeprom.o
 INTEL_WIFI_OBJS := $(INTEL_WIFI_SRCS:%=$(USER_DIR)/net_intel_wifi_%.o)
 BRCM_SDIO_OBJS := $(patsubst %,$(USER_DIR)/net_brcmfmac_%.o,sdio sdio_chip sdio_bus fullmac)
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-lan.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(BRCM_SDIO_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-lan.o $(NET_WIFI_OBJS) $(ATH9K_OBJS) $(INTEL_WIFI_OBJS) $(BRCM_SDIO_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
 NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h net/drivers/usb-lan.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
@@ -1897,7 +1910,11 @@ $(USER_DIR)/bnx2_firmware.h: net/drivers/bnx2/embed.py FORCE
 
 $(USER_DIR)/net_bnx2.o: private USER_CXXFLAGS += -I$(USER_DIR)
 $(USER_DIR)/net_bnx2.o: $(USER_DIR)/bnx2_firmware.h net/drivers/bnx2/boot.h net/drivers/bnx2/regs.h net/drivers/bnx2/queue.h user/common/read_all.h
-$(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
+$(USER_DIR)/net_ath9k.o $(ATH9K_OBJS): $(wildcard net/drivers/ath9k/*.h)
+$(ATH9K_OBJS): $(USER_DIR)/net_ath9k_%.o: net/drivers/ath9k/%.cc $(NET_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
 
 $(INTEL_WIFI_OBJS): $(USER_DIR)/net_intel_wifi_%.o: net/drivers/intel-wifi/%.cc net/drivers/intel-wifi/common.h $(NET_HDRS)
@@ -2042,7 +2059,7 @@ $(USER_DIR)/vmtest.elf: tests/vmtest/main.cc $(wildcard tests/vmtest/*.h include
 	$(CXX) $(USER_CXXFLAGS) -c tests/vmtest/main.cc -o $(USER_DIR)/vmtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vmtest.o $(LIBC_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/accounts.h user/common/klog.h user/common/pci_client.h user/common/volume.h user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/init.elf: user/init/main.cc user/init/gpu_plan.h user/init/net_conf.h user/common/accounts.h user/common/klog.h user/common/pci_client.h user/common/volume.h user/common/read_all.h user/common/usb_boards.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -DKRNL_USER_ARCH=\"$(ARCH)\" -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
@@ -2642,7 +2659,7 @@ $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec
 
 # Each architecture has its machine in a directory of its own; top-level files are shared.
 # On AArch64 we also include the x86 PC/DOS/interpreter/RIR JIT stack so DOS programs run via RIR.
-VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)
+VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)$(if $(filter ppc64 ppc64le,$(ARCH)),ppc64)
 ifeq ($(VRTL_MACHINE),arm64)
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out user/vrtl/x86/main.cc user/vrtl/x86/load.cc user/vrtl/x86/container.cc,$(wildcard user/vrtl/x86/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
 else ifneq ($(VRTL_MACHINE),)
@@ -2651,7 +2668,7 @@ else
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/x86/*.cc)
 endif
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(VRTL_SRCS))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -c $< -o $@
 
@@ -2840,13 +2857,17 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/hid-srv/display_idle.h user/com
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(HID_DRV_OBJS) $(USER_LIB)
 
+SND_INGENIC_OBJS := $(patsubst %,$(USER_DIR)/snd_ingenic_%.o,driver player codec aic)
 SND_DRV_OBJS := \
 	$(USER_DIR)/snd_probe.o \
 	$(USER_DIR)/snd_a64_audio.o \
 	$(USER_DIR)/snd_bcm_pwm.o \
 	$(USER_DIR)/snd_bcm_pwm_player.o \
+	$(USER_DIR)/snd_bcm_hdmi.o \
+	$(USER_DIR)/snd_bcm_hdmi_player.o \
 	$(USER_DIR)/snd_rk817.o \
 	$(USER_DIR)/snd_apple_mca.o \
+	$(SND_INGENIC_OBJS) \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
 	$(USER_DIR)/snd_virtio.o \
@@ -2865,15 +2886,27 @@ $(USER_DIR)/snd_a64_audio.o: snd/drivers/sun50i-a64/driver.cc $(SND_DRV_H) $(ABI
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc snd/drivers/bcm-pwm/player.h include/hal/bcm_mbox.h $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc snd/drivers/bcm-pwm/player.h snd/drivers/bcm-common/ring_player.h include/hal/bcm_mbox.h $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_bcm_pwm_player.o: snd/drivers/bcm-pwm/player.cc snd/drivers/bcm-pwm/player.h user/common/hwio.h $(ABI_HDRS)
+$(USER_DIR)/snd_bcm_pwm_player.o: snd/drivers/bcm-pwm/player.cc snd/drivers/bcm-pwm/player.h snd/drivers/bcm-common/ring_player.h user/common/hwio.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_bcm_hdmi.o: snd/drivers/bcm-hdmi/driver.cc snd/drivers/bcm-hdmi/player.h snd/drivers/bcm-common/ring_player.h include/hal/bcm_mbox.h $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_bcm_hdmi_player.o: snd/drivers/bcm-hdmi/player.cc snd/drivers/bcm-hdmi/player.h snd/drivers/bcm-common/ring_player.h user/common/hwio.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd_rk817.o: snd/drivers/rk817/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_ingenic_%.o: snd/drivers/ingenic-aic/%.cc $(wildcard snd/drivers/ingenic-aic/*.h) user/common/ingenic_pdma.h user/common/hwio.h user/common/shm_map.h user/common/klog.h $(SND_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -3097,6 +3130,11 @@ GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_webs.o $(U
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_sw_pipe_rast_jit.o) $(USER_DIR)/gpu_sw_pipe_blit.o \
 	$(USER_DIR)/gpu_sw_pipe_fixed.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_sw_2d_jit.o,$(USER_DIR)/gpu_sw_nojit.o) $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o $(USER_DIR)/gpu_srv_drm_cs.o $(USER_DIR)/gpu_srv_drm_ctl.o
+# The GPU core computes as written: the same results on ISAs with and without fused multiply-add (docs/sw-pipe.md)
+$(USER_DIR)/gpu_%.o: private USER_CXXFLAGS += -ffp-contract=off
+$(PIC_DIR)/gpu_%.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
+$(USER_DIR)/gl_shader_interp.o: private USER_CXXFLAGS += -ffp-contract=off
+$(PIC_DIR)/gl_shader_interp.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
 
 $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_glsl_spirv.o: $(wildcard gpu/core/shader/spirv/*)
 $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)
@@ -3210,6 +3248,8 @@ QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border i
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
+BCM_VC4_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_vc4_%.o,driver device power job selftest batch pipe texture tiling state cl_decode qpu \
+	draw clear query cg_isel cg_ra cg_sched)
 VIVANTE_GC_OBJS := $(patsubst %,$(USER_DIR)/fb_vivante_gc_%.o,driver hwdb device mem batch selftest cg tex pipe draw)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
 	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched
@@ -3230,8 +3270,9 @@ FB_PLATFORM_i860 := samsung-magic2-fb
 # Apple DCP and AGX are probed from gpu-srv main.cc through weak symbols
 FB_OBJS_apple-dcp := $(USER_DIR)/fb_apple_dcp.o
 FB_OBJS_apple-agx := $(USER_DIR)/fb_apple_agx.o $(patsubst %,$(USER_DIR)/fb_apple_agx_%.o,isa cg cg_ra desc format layout encode hooks gs fwmem fw submit scratch)
-FB_OBJS_bcm-vc4 := $(USER_DIR)/fb_bcm_vc4.o
+FB_OBJS_bcm-vc4 := $(BCM_VC4_OBJS)
 FB_PROBE_bcm-vc4 := X(kPlatformBcmVc4Disp,probe_bcm_vc4)
+FB_RENDER_bcm-vc4 := X(attach_bcm_vc4_v3d,kOnPlatformFb)
 FB_OBJS_bcm-v3d := $(BCM_V3D_OBJS)
 FB_RENDER_bcm-v3d := X(attach_bcm_v3d,kOnPlatformFb)
 FB_OBJS_nvidia-tegra := $(NVIDIA_TEGRA_OBJS)
@@ -3342,6 +3383,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_riva.o \
 	$(USER_DIR)/fb_riva_riva_display.o \
 	$(USER_DIR)/fb_riva_riva_3d.o \
+	$(USER_DIR)/fb_riva_riva_celsius.o \
 	$(USER_DIR)/fb_riva_riva_kelvin.o \
 	$(USER_DIR)/fb_riva_riva_tile.o \
 	$(USER_DIR)/fb_riva_riva_nv3.o \
@@ -3563,11 +3605,13 @@ $(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h u
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/common/mode.h user/common/hwio.h user/common/klog.h $(ABI_HDRS)
+BCM_VC4_HDRS := $(wildcard gpu/drivers/bcm-vc4/*.h) $(wildcard gpu/drivers/bcm-common/*.h) include/hal/bcm_mbox.h $(FB_DRV_H) $(ABI_HDRS) \
+	$(wildcard gpu/core/*.h) $(wildcard gpu/core/util/*.h) $(wildcard gpu/core/shader/*.h) gpu/drivers/common/mode.h \
+	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_bcm_vc4_%.o: gpu/drivers/bcm-vc4/%.cc $(BCM_VC4_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
-
-BCM_V3D_HDRS := $(wildcard gpu/drivers/bcm-v3d/*.h) include/hal/bcm_mbox.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
+BCM_V3D_HDRS := $(wildcard gpu/drivers/bcm-v3d/*.h) $(wildcard gpu/drivers/bcm-common/*.h) include/hal/bcm_mbox.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
 	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/pci_client.h user/common/lru_cache.h
 $(USER_DIR)/fb_bcm_v3d_%.o: gpu/drivers/bcm-v3d/%.cc $(BCM_V3D_HDRS)
 	@mkdir -p $(dir $@)
@@ -4147,7 +4191,7 @@ $(USER_DIR)/fb_ingenic_sgx.o: gpu/drivers/ingenic-sgx/driver.cc $(PVR_SGX_HOST_H
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-POULSBO_HDRS := gpu/drivers/pvr-sgx/ring_host.h $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+POULSBO_HDRS := gpu/drivers/common/mode.h gpu/drivers/pvr-sgx/ring_host.h $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc $(POULSBO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -4197,7 +4241,7 @@ $(USER_DIR)/fb_bochs.o: gpu/drivers/bochs-vbe/driver.cc $(FB_DRV_H) $(ABI_HDRS) 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-GPU_SRV_HDRS := gpu/gpu-srv/srv_internal.h gpu/gpu-srv/draw2d.h gpu/gpu-srv/color_view.h gpu/gpu-srv/pipe_srv.h gpu/gpu-srv/shared_buf.h gpu/gpu-srv/pace.h gpu/gpu-srv/vram_zero.h gpu/gpu-srv/work_log.h $(FB_DRV_H) user/common/stop.h user/common/ring_client.h user/common/shm_map.h
+GPU_SRV_HDRS := gpu/gpu-srv/srv_internal.h gpu/gpu-srv/audio_node.h gpu/gpu-srv/draw2d.h gpu/gpu-srv/color_view.h gpu/gpu-srv/pipe_srv.h gpu/gpu-srv/shared_buf.h gpu/gpu-srv/pace.h gpu/gpu-srv/vram_zero.h gpu/gpu-srv/work_log.h $(FB_DRV_H) user/common/stop.h user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/gpu_srv_drm_%.o: gpu/gpu-srv/drm_%.cc $(GPU_SRV_HDRS)
 	@mkdir -p $(dir $@)

@@ -113,25 +113,4 @@ inline bool is_sfu(AddOp op) {
            op == AddOp::kSin || op == AddOp::kRsqrt2;
 }
 
-// Small helpers without the C++ library
-template <class T> inline void sort(T* p, size_t n) {
-    // heap sort: no recursion, no allocation
-    auto sift = [&](size_t i, size_t e) {
-        for (;;) {
-            size_t c = 2 * i + 1;
-            if (c >= e) return;
-            if (c + 1 < e && p[c] < p[c + 1]) ++c;
-            if (!(p[i] < p[c])) return;
-            T t = p[i];
-            p[i] = p[c], p[c] = t, i = c;
-        }
-    };
-    for (size_t i = n / 2; i-- > 0;) sift(i, n);
-    for (size_t e = n; e > 1; --e) {
-        T t = p[0];
-        p[0] = p[e - 1], p[e - 1] = t;
-        sift(0, e - 1);
-    }
-}
-
 } // namespace fb::v3d::cg

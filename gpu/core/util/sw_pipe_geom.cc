@@ -603,8 +603,10 @@ uint32_t Ctx::clip_poly(Vtx* const* in, const uint8_t* fin, uint32_t n, Vtx** ou
         if (ia != ib_) {
             Vtx* x = ia ? lerp_vtx(a, b, gr::clip_t(da, db)) : lerp_vtx(b, a, gr::clip_t(db, da));
             if (!x) return kNone;
-            if (p == 4) x->clip[2] = half_z ? 0.0f : -x->clip[3]; // near and far put z exactly on their plane
+            // near, far and the viewport's sides put the vertex exactly on their plane
+            if (p == 4) x->clip[2] = half_z ? 0.0f : -x->clip[3];
             else if (p == 5) x->clip[2] = x->clip[3];
+            else if (view && p < 4) x->clip[p >> 1] = p & 1 ? x->clip[3] : -x->clip[3];
             out[m] = x, fout[m++] = ia ? 1 : (fin[i] & 1);
         }
     }
@@ -854,14 +856,14 @@ void Ctx::point_prim(int32_t i0) {
 // A window coordinate on the card's grid (grid_bits()), as polygon() snaps its vertices; else unchanged
 float Ctx::on_grid(float w) const {
     const uint32_t bits = grid_bits();
-    return bits && bits < kSubBits ? static_cast<float>(gr::snap(w, bits)) / kSub : w;
+    return bits && bits < kSubBits ? static_cast<float>(grid_snap(w, bits)) / kSub : w;
 }
 
 void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov) {
     int32_t* X = snap.data();
     int32_t* Y = X + n;
-    if (const uint32_t bits = grid_bits(); bits && bits < kSubBits) { // to the nearest point of the card's grid
-        for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0], bits), Y[i] = gr::snap(pv[i]->win[1], bits);
+    if (const uint32_t bits = grid_bits(); bits && bits < kSubBits) { // to the nearest (or the lower) point of the card's grid
+        for (uint32_t i = 0; i < n; ++i) X[i] = grid_snap(pv[i]->win[0], bits), Y[i] = grid_snap(pv[i]->win[1], bits);
     } else {
         for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0]), Y[i] = gr::snap(pv[i]->win[1]);
     }
@@ -962,9 +964,10 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     const float ox = fm::fabs(dx) >= fm::fabs(dy) ? 0.0f : h, oy = ox == 0.0f ? h : 0.0f;
     const float sgn[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
     int32_t X[4], Y[4];
-    // Ends one sub-pixel back along the major axis: the start column is in and the end column out in every
-    // direction (diamond exit at pixel centres), independent of the edge fill rule
-    const int32_t bx = ox == 0.0f ? (dx > 0.0f ? 1 : -1) : 0, by = ox == 0.0f ? 0 : (dy > 0.0f ? 1 : -1);
+    // the start column in and the end column out in every direction (diamond exit at pixel centres): raster()'s tie
+    // rule of lines, or with Raster::line_back the ends a subpixel back
+    const bool back = st->rs.line_back && !line_aa;
+    const int32_t bx = back && ox == 0.0f ? (dx > 0.0f ? 1 : -1) : 0, by = back && ox != 0.0f ? (dy > 0.0f ? 1 : -1) : 0;
     for (int k = 0; k < 4; ++k) {
         X[k] = fm::iround(fm::clamp(ex[k] + sgn[k] * ox, -kCoordClamp, kCoordClamp) * kSub) - bx;
         Y[k] = fm::iround(fm::clamp(ey[k] + sgn[k] * oy, -kCoordClamp, kCoordClamp) * kSub) - by;
@@ -973,7 +976,7 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     t.flat = flat, t.front = front, t.kind = kPrimLine, t.offset = offset, t.rect = &views[cur_view].line;
     t.px = t.py = t.psize = 0.0f;
     t.lx = xa, t.ly = ya, t.ldx = dx, t.ldy = dy, t.lcount = static_cast<uint32_t>(stip), t.ymajor = ox != 0.0f;
-    t.lmajor = st->rs.line_major && !line_aa;
+    t.lmajor = st->rs.line_major && !line_aa, t.lback = back;
     if (line_aa) {
         // Antialiased: the rectangle of the line's width around the segment, grown one pixel for partial coverage
         const float len = fm::sqrt(dx * dx + dy * dy), ux = dx / len, uy = dy / len, ah = line_aw * 0.5f;
@@ -987,7 +990,7 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
             Y[k] = fm::iround(fm::clamp(cys[k], -kCoordClamp, kCoordClamp) * kSub);
         }
     } else {
-        const gr::LineSpan sp = t.ymajor ? gr::line_span(ya, yb) : gr::line_span(xa, xb);
+        const gr::LineSpan sp = t.ymajor ? gr::line_span(ya, yb, back) : gr::line_span(xa, xb, back);
         t.lfirst = sp.first, t.lstep = sp.step;
         stip += static_cast<float>(sp.count);
         if (batch) return batch_line(a, b, X, Y, t, sp.count, front, offset, flat);
@@ -1027,14 +1030,16 @@ void Ctx::line_corner(const Vtx* a, const Vtx* b, float t, float* out, float& z,
     for (uint32_t k = n_lin; k < n_np; ++k) out[k] = gr::lerp(fa[k], fb[k], t);
 }
 
-// Whether the triangle of subpixel corners X, Y covers the sample (sx, sy) as raster() decides: top-left rule
-static bool covers(const int32_t* X, const int32_t* Y, int64_t sx, int64_t sy) {
+// Whether the triangle of subpixel corners X, Y covers the sample (sx, sy) as raster() decides: top-left rule, for
+// lines of major direction (bx, by) ties in where the edge's inward normal points along it
+static bool covers(const int32_t* X, const int32_t* Y, int64_t sx, int64_t sy, int64_t bx, int64_t by) {
     const int64_t area = int64_t{X[1] - X[0]} * (Y[2] - Y[0]) - int64_t{X[2] - X[0]} * (Y[1] - Y[0]);
     if (!area) return false;
     const int o[3] = {0, area < 0 ? 2 : 1, area < 0 ? 1 : 2};
     for (int k = 0; k < 3; ++k) {
         const int i = o[k], j = o[(k + 1) % 3];
-        const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i], thr = (dy < 0 || (dy == 0 && dx > 0)) ? 0 : 1;
+        const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i], d = dx * by - dy * bx;
+        const int64_t thr = d ? (d > 0 ? 0 : 1) : (dy < 0 || (dy == 0 && dx > 0)) ? 0 : 1;
         if (dx * (sy - Y[i]) - dy * (sx - X[i]) < thr) return false;
     }
     return true;
@@ -1048,6 +1053,7 @@ void Ctx::batch_line(const Vtx* a, const Vtx* b, const int32_t* X, const int32_t
     const int32_t* M = t.ymajor ? Y : X; // major, minor coordinates of the corners
     const int32_t* N = t.ymajor ? X : Y;
     if (M[1] == M[0] || M[2] == M[3]) return;
+    const int64_t bx = t.lback || t.ymajor ? 0 : t.ldx > 0.0f ? 1 : -1, by = t.lback || !t.ymajor ? 0 : t.ldy > 0.0f ? 1 : -1;
     const bool stipple = st->rs.flags & abi::kPipeRsLineStipple;
     const uint32_t factor = st->rs.line_factor ? st->rs.line_factor : 1u, pattern = st->rs.line_pattern;
     const int32_t t0[3] = {0, 1, 2}, t1[3] = {0, 2, 3};
@@ -1056,7 +1062,7 @@ void Ctx::batch_line(const Vtx* a, const Vtx* b, const int32_t* X, const int32_t
     auto lit = [&](int32_t mj, int32_t mn) {
         const int64_t sm = int64_t{mj} * kSub + kHalf, sn = int64_t{mn} * kSub + kHalf;
         const int64_t sx = t.ymajor ? sn : sm, sy = t.ymajor ? sm : sn;
-        return covers(TX[0], TY[0], sx, sy) || covers(TX[1], TY[1], sx, sy);
+        return covers(TX[0], TY[0], sx, sy, bx, by) || covers(TX[1], TY[1], sx, sy, bx, by);
     };
     auto corner = [&](int32_t mj, int32_t mn) {
         const float fm_ = static_cast<float>(mj), fn = static_cast<float>(mn), x = t.ymajor ? fn : fm_, y = t.ymajor ? fm_ : fn;

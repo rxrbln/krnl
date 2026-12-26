@@ -1644,6 +1644,19 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
         return abi::kErrInval;
     if ((ds.samples > 1 || ss.samples > 1) && (!pipe::unscaled(b) || (ds.samples > 1 && ss.samples > 1 && ds.samples != ss.samples)))
         return abi::kErrInval;
+    // the second slice of a linear filter in z: only the software blit below reads both, all other paths the nearer one
+    pipe::Surface ss1;
+    float zw = 0;
+    if (abi::gpu_cmd_words(arg(0)) >= 25) {
+        const uint32_t wb = arg(24);
+        __builtin_memcpy(&zw, &wb, 4);
+        if (zs || b.filter != abi::PipeFilter::kLinear || !(zw > 0.0f && zw < 1.0f) ||
+            !surface(dev, file, arg(4), zs, arg(5), arg(23), ss1, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
+            ss1.layers != 1 || ss1.width != ss.width || ss1.height != ss.height || ss1.fmt != ss.fmt || ss1.samples != 1)
+            return abi::kErrInval;
+    }
+    const pipe::Surface s0 = ss;
+    if (zw >= 0.5f) ss = ss1;
     const SwMem sm(dev);
     reason_clear(dev);
     if (hw_mode(dev) && dev->pipe_blit_region && dev->pipe_blit_region(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
@@ -1668,6 +1681,7 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
     }
     gpu_wait_idle(dev);
     if (dev->hw_lost) return abi::kErrReset;
+    if (zw > 0.0f) ss = s0, b.src1 = &ss1, b.zw = zw;
     return g_sw_backend.blit_region(sm.base, sm.extent, ds, ss, b) ? 0 : abi::kErrInval;
 }
 

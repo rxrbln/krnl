@@ -1063,6 +1063,10 @@ Rights: only the card 0 instance has `kCapConsole`, with all ports, the boot fra
 `load gpu-srv@1 /nfs/x86_64/bin/gpu-srv` (each instance is reloaded with its own arguments). init reaps the instances of
 cards 1 and up and restarts them after a crash like other daemons; card 0 is handled as before.
 
+`gpu=boot` on the kernel command line keeps every GPU driver off, native, platform and render-only ones: gpu-srv serves the
+framebuffer that the firmware or loader set up (VBE, UEFI GOP, Multiboot, device tree) in its mode, drawn by the CPU.
+Without such a framebuffer the console stays in text mode. Meant for cards whose driver does not work.
+
 Clients use card `GPU_CARD` from the environment, 0 without it: libGL, libvk, `Drm2d`, term, libSDL and glbench open
 `/dev/dri/card$GPU_CARD` and `/dev/fb$GPU_CARD`. libGL uses wm-srv only on card 0, where the desktop is. Programs that
 follow the console, wm-srv among them, keep card 0. `GPU_CARD=1 gldemo` draws on the second card.

@@ -9,6 +9,7 @@
 #include "comp/compile.h"
 #include "comp/ir.h"
 #include "core/mem.h"
+#include "core/util/jit_target.h"
 
 #include <atomic>
 #include <memory>
@@ -28,6 +29,7 @@ class JitCache {
     static constexpr uint32_t kBuckets = 64; // chains grow without limit
     std::atomic<Entry*> bucket_[kBuckets] = {};
     std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+    const bool contract_; // a * b + c into fused multiply-adds where the ISA has them: results differ between ISAs
 
     static uint32_t hash(uint64_t key) { return static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ull) >> 58); }
     const Entry* find(uint64_t key) const {
@@ -37,6 +39,7 @@ class JitCache {
     }
 
 public:
+    constexpr explicit JitCache(bool contract = false) : contract_(contract) {}
     // Function sym of the module that emit(IRModule&, const Target&) builds for key, null if it cannot be built
     template <class Emit> void* get(uint64_t key, const char* sym, Emit&& emit) {
         if (const Entry* e = find(key)) return e->fn;
@@ -50,15 +53,14 @@ public:
         Entry* e = gpu::make<Entry>();
         if (!e) return nullptr;
         e->key = key;
-        const char* name = hostTarget();
-        const std::unique_ptr<Target> owned(name ? targetByName(name) : nullptr); // one per compilation: a reused one crashed (x86 vecPoolEntry)
+        const std::unique_ptr<Target> owned = jit_host_target(); // one per compilation: a reused one crashed (x86 vecPoolEntry)
         if (Target* const T = owned.get()) {
-            enableHostExts(*T, false);
             IRModule M;
             M.wordBits = T->wordBits();
             M.cc = T->cc;
             CompileOptions opt;
             opt.optLevel = 2;
+            opt.contract = contract_;
             StrBuf err;
             if (emit(M, static_cast<const Target&>(*T)) && jitCompileIR(M, *T, opt, e->img, e->obj, &err)) e->fn = e->img.lookup(e->obj, sym);
         }

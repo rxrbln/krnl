@@ -102,9 +102,99 @@ static uint32_t ds_compare(PipeFmt fmt, const std::vector<float>& in) {
     return bad;
 }
 
+// The x87 JIT of i386 keeps the excess precision of its registers between operations (docs/sw-pipe.md): there only
+// single conversions are compared
+#if defined(__i386__)
+constexpr bool kExcess = true;
+#else
+constexpr bool kExcess = false;
+#endif
+
+// Each float result rounded to its type, also with x87 excess precision
+static float r32(float x) {
+    volatile float v = x;
+    return v;
+}
+
+// Varying interpolation of the native code against the interpreter's expressions (sw_pipe_rast.cc flush_impl): every
+// product rounds before its sum, on ISAs with fused multiply-add too
+static uint32_t interp_compare() {
+    const sd::InterpFn fn = jr::lookup_interp(2, 0x2); // varying 1 without perspective
+    if (!fn) return 0;
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> uw(0.0f, 1.0f), up(-4.0f, 4.0f), uq(0.05f, 3.0f);
+    uint32_t bad = 0;
+    for (uint32_t it = 0; it < 4000; ++it) {
+        const uint32_t n = 1 + it % ip::kGroups;
+        alignas(16) float b1[ip::kGroups][4], b2[ip::kGroups][4], wi[ip::kGroups][4], planes[2 * 4 * 3];
+        alignas(16) ip::Reg out[2][ip::kGroups];
+        ip::Reg* dst[2] = {out[0], out[1]};
+        for (uint32_t g = 0; g < n; ++g)
+            for (uint32_t l = 0; l < 4; ++l) b1[g][l] = uw(rng), b2[g][l] = uw(rng) * (1.0f - b1[g][l]);
+        for (float& p : planes) p = up(rng);
+        const float q0 = uq(rng), q1 = uq(rng), q2 = uq(rng);
+        const sd::InterpArgs a{&b1[0][0], &b2[0][0], &wi[0][0], planes, dst, q0, q1, q2, n};
+        fn(&a);
+        for (uint32_t g = 0; g < n; ++g)
+            for (uint32_t l = 0; l < 4; ++l) {
+                const float x1 = b1[g][l], x2 = b2[g][l], l1 = r32(x1 * q1), l2 = r32(x2 * q2);
+                const float sum = r32(r32(r32(r32(r32(1.0f - x1) - x2) * q0) + l1) + l2), is = r32(1.0f / sum);
+                const float w1[2] = {r32(l1 * is), x1}, w2[2] = {r32(l2 * is), x2};
+                bool ok = f2u(wi[g][l]) == f2u(sum);
+                for (uint32_t v = 0; v < 2; ++v)
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const float* pl = planes + (v * 4 + c) * 3;
+                        ok &= out[v][g].v[c][l] == f2u(r32(r32(pl[0] + r32(w1[v] * pl[1])) + r32(w2[v] * pl[2])));
+                    }
+                if (!ok && bad++ < 4) printf("  interpolation group %u lane %u: b1 %08x b2 %08x 1/w %08x, interpreter %08x\n", g, l, f2u(x1), f2u(x2), f2u(wi[g][l]), f2u(sum));
+            }
+    }
+    return bad;
+}
+
+// Shader multiply-add and dot products against a separately rounded product and sum
+static uint32_t mad_compare() {
+    Module m;
+    m.stage = Stage::kVertex;
+    const uint32_t i0 = m.input(Sem::kGeneric, 0), i1 = m.input(Sem::kGeneric, 1), i2 = m.input(Sem::kGeneric, 2);
+    const uint32_t o0 = m.output(Sem::kGeneric, 0), o1 = m.output(Sem::kGeneric, 1), o2 = m.output(Sem::kGeneric, 2);
+    m.emit(Op::kMad, odst(o0), isrc(i0), isrc(i1), isrc(i2));
+    m.emit(Op::kDp4, odst(o1), isrc(i0), isrc(i1));
+    m.emit(Op::kDp3, odst(o2), isrc(i1), isrc(i2));
+    ip::Program* p = ip::create(m);
+    if (!p) return 1;
+    ip::Machine mc;
+    mc.bind(p);
+    std::mt19937 rng(13);
+    std::uniform_real_distribution<float> ux(-2.0f, 2.0f);
+    uint32_t bad = 0;
+    for (uint32_t it = 0; it < 2000; ++it) {
+        float x[3][4][4];
+        for (uint32_t k = 0; k < 3; ++k)
+            for (uint32_t c = 0; c < 4; ++c)
+                for (uint32_t l = 0; l < 4; ++l) mc.in(k)->v[c][l] = f2u(x[k][c][l] = ux(rng));
+        mc.run(0xf, false);
+        for (uint32_t l = 0; l < 4; ++l) {
+            const auto dot = [&](uint32_t a, uint32_t b, uint32_t nc) {
+                float d = r32(x[a][0][l] * x[b][0][l]);
+                for (uint32_t c = 1; c < nc; ++c) d = r32(r32(x[a][c][l] * x[b][c][l]) + d);
+                return d;
+            };
+            bool ok = mc.out(1)->v[0][l] == f2u(dot(0, 1, 4)) && mc.out(2)->v[0][l] == f2u(dot(1, 2, 3));
+            for (uint32_t c = 0; c < 4; ++c) ok &= mc.out(0)->v[c][l] == f2u(r32(r32(x[0][c][l] * x[1][c][l]) + x[2][c][l]));
+            if (!ok && bad++ < 4) printf("  shader mad/dp lane %u: mad %08x dp4 %08x dp3 %08x\n", l, mc.out(0)->v[0][l], mc.out(1)->v[0][l], mc.out(2)->v[0][l]);
+        }
+    }
+    ip::destroy(p);
+    return bad;
+}
+
 static void test() {
     using abi::PipeBlendEq;
     using abi::PipeBlendFactor;
+    if (kExcess) printf("jit_conv: x87 JIT, chains of float operations not compared\n");
+    const uint32_t bad_mad = kExcess ? 0 : mad_compare();
+    CHECKM(bad_mad == 0, "shader multiply-add and dot products: %u lanes differ from separate rounding", bad_mad);
     if (!jr::lookup_rt(PipeFmt::kR8G8B8A8Unorm, pipe::Blend{}, true)) {
         printf("jit_conv: no native code on this host, skipped\n");
         return;
@@ -188,6 +278,7 @@ static void test() {
     auto bytes = [](uint32_t k) { return uint8_t((k * 2654435761u) >> 13); };
     for (PipeFmt fmt : {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm})
         for (const Mode& m : kModes) {
+            if (kExcess) break;
             pipe::Blend b{};
             b.enable = true, b.src_rgb = m.s, b.dst_rgb = m.d, b.eq_rgb = m.eq;
             b.src_a = m.s == PipeBlendFactor::kSrcAlphaSaturate ? PipeBlendFactor::kOne : m.s, b.dst_a = m.d, b.eq_a = m.eq;
@@ -195,5 +286,7 @@ static void test() {
             CHECKM(bad == 0, "native blending of format %u, factors %u %u, equation %u: %u quads differ from the interpreter", unsigned(fmt),
                    unsigned(m.s), unsigned(m.d), unsigned(m.eq), bad);
         }
+    const uint32_t bad_interp = kExcess ? 0 : interp_compare();
+    CHECKM(bad_interp == 0, "native varying interpolation: %u lanes differ from the interpreter", bad_interp);
 }
 } // namespace jit_conv

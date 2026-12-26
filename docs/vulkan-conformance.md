@@ -19,8 +19,10 @@ libvk is a Vulkan 1.0 driver, so cases of later versions and of extensions it la
 ## Open
 
 - **Blits** (`api.copy_and_blit`, 158 cases): `vkCmdBlitImage` from compressed formats is refused by gpu-srv, although
-  Vulkan requires them as a source. Also suspected from reading the code: linear filtering between the slices of 3D
-  images, conversions between integer formats, and mirrored slices. A draw that samples the source would cover them.
+  Vulkan requires them as a source. Also suspected from reading the code: conversions between integer formats and
+  mirrored slices. A draw that samples the source would cover them. Linear filtering between the slices of 3D images
+  (kPipeBlitRegion with a second source slice) is done by the software blit only; hardware drivers take the nearer
+  slice.
 - **Logic operations** (`pipeline.*.logic_op_na_formats`, 4): the software pipe ignores them for sRGB and float
   targets and keeps blending off since 2026-12-24; not rerun yet.
 - **Device creation** (`api.object_management`, 6): `VK_ERROR_EXTENSION_NOT_PRESENT`, the extension is not identified.

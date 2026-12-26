@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../.." || exit 1
 . scripts/host-rivr.sh
 R=${1:-.}; N=xe_test; [ "$R" = . ] || N=xe_test_$(basename "$R")
 O=objs/host/xe-test/$N.o; mkdir -p $O; rm -f objs/host/xe-test/$N $O/*
-G=$R/gpu/drivers; F="-std=c++20 -O1 -g -Wall -Wextra -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all -Itests/host/xe-test/mock -I$R/include -I$R/user -I$R/gpu -I. -isystem rivr -isystem rivr/comp"
+G=$R/gpu/drivers; F="-std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all -Itests/host/xe-test/mock -I$R/include -I$R/user -I$R/gpu -I. -isystem rivr -isystem rivr/comp"
 # Linux's C10/C20 HDMI PLL computation as the cx0.cc reference, only with a Linux tree; -fwrapv as the kernel's
 # -fno-strict-overflow
 LX=${LINUX:-/home/ai/src/linux}

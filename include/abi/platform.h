@@ -121,7 +121,10 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformPvrSgx = 100,      // PowerVR SGX5xx core outside of a PCI function: compat names the SoC, clock_hz: core clock
     kPlatformIngenicNand = 101, // Ingenic JZ4780 NAND chip select; region 1: NEMC registers, region 2: BCH engine
     kPlatformBcmSdhost = 102,   // Broadcom BCM2835 to BCM2837 SDHOST SD card controller; clock_hz: the fastest its core clock gets
+    kPlatformIngenicAic = 103,  // Ingenic JZ4780 audio controller and codec; region 1: PDMA, region 2: uncached memory for DMA
     kPlatformBcmAudioDma = 105, // DMA channel of the BCM2835 to BCM2711 for the headphone jack
+    kPlatformBcmHdmiAudio = 106, // Sound of the HDMI transmitter of the BCM2835 to BCM2711; clock_hz: of its FIFO, region 1: the FIFO, region 2: DMA channel
+    kPlatformCadenceGem = 107,  // Cadence GEM Gigabit Ethernet, as in the RP1 of the Raspberry Pi 5; clock_hz: of its registers
 };
 
 // Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one
@@ -138,8 +141,9 @@ struct PlatformDevInfo {
     uint32_t clock_hz; // Module input clock, or zero if unspecified.
     char compat[32];   // Matched Devicetree compatible string (NUL-terminated, empty if static).
     uint64_t mmio_phys; // Physical address of the first reg entry, which mmio_va maps.
+    uint64_t dma_offset; // The device reaches physical address p at p + dma_offset.
 };
-static_assert(sizeof(PlatformDevInfo) == 72 && offsetof(PlatformDevInfo, mmio_phys) == 64);
+static_assert(sizeof(PlatformDevInfo) == 80 && offsetof(PlatformDevInfo, dma_offset) == 72);
 
 // In/out block of kDevMapPlatformCall; data/data_len: a buffer the op reads or fills, at most kPlatformCallDataMax bytes.
 struct PlatformCall {

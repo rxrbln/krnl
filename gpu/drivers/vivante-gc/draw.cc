@@ -1499,6 +1499,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
                  (g_lim.ints() ? abi::kPipeFeatInteger : 0u) | (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u) |
                  abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatShadow |
                  (d.id.halti() >= 0 ? abi::kPipeFeatTex3d | abi::kPipeFeatTexArray : 0u);
+    if (c.features & abi::kPipeFeatTex3d) c.features2 |= abi::kPipeFeat2Tex3dTarget;
     // 3D and array textures from HALTI0 (Mesa etnaviv_screen.c:319-324, 423-428), no cube map arrays
     c.max_tex_size = c.max_cube_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;
     c.max_tex3d_size = d.id.halti() >= 0 ? c.max_tex_size : 0, c.max_layers = d.id.halti() >= 0 ? c.max_tex_size : 1;

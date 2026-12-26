@@ -20,6 +20,9 @@ constexpr uintptr_t kOpPeriodic  = 0x14;
 constexpr uintptr_t kOpAsyncAddr = 0x18;
 constexpr uintptr_t kOpCfgFlag   = 0x40;
 constexpr uintptr_t kOpPortSc    = 0x44;
+// Bit of the 16 bit UTMI+ in a vendor register, lost with each reset: MIPS/CI20_linux v3.0.8 drivers/usb/host/ehci-jz.c:167
+constexpr uintptr_t kIngenicUtmi = 0xB0;
+constexpr uint32_t kIngenicUtmi16 = 1u << 6;
 
 constexpr uint32_t kCmdRs = 1u << 0, kCmdReset = 1u << 1, kCmdPse = 1u << 4, kCmdAse = 1u << 5, kCmdIaad = 1u << 6;
 constexpr uint32_t kStsInt = 3u << 0, kStsIaa = 1u << 5, kStsHch = 1u << 12, kStsPss = 1u << 14, kStsAss = 1u << 15;
@@ -370,10 +373,10 @@ bool ehci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
         const uint32_t mps = p->max_pkt & 0x7FFu;
         const uint32_t mult = 1u + ((p->max_pkt >> 11) & 3u);
         if (p->speed != UsbSpeed::kHigh || !mps || mps > 1024u || mult > 3u || !p->slots || p->slots > 256u) return false;
-        p->hc_va = usb_dma_alloc(*hcd->ring, p->slots * sizeof(EhciItd) + p->slots * sizeof(uint16_t), &p->hc_pa, hcd->dma_limit);
+        p->hc_va = usb_dma_alloc(*hcd->ring, p->slots * sizeof(EhciItd) + p->slots * sizeof(uint16_t), &p->hc_pa, hcd->dma_limit, hcd->dma_syncs);
     } else {
         if (p->slots + 1u > kMaxPipeTds) return false;
-        p->hc_va = usb_dma_alloc(*hcd->ring, kPipeMem, &p->hc_pa, hcd->dma_limit);
+        p->hc_va = usb_dma_alloc(*hcd->ring, kPipeMem, &p->hc_pa, hcd->dma_limit, hcd->dma_syncs);
     }
     if (!p->hc_va) return false;
     start_pipe(self(hcd), p);
@@ -514,7 +517,7 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     return probe_ehci_mmio(ring, abi::pci_bar_va(pinfo, 0), pinfo.bar[0].map_size, &pinfo);
 }
 
-UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci) {
+UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci, bool ingenic) {
     if (!mmio || size < 0x0c) return nullptr;
     auto cap32 = [&](uintptr_t off) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off)); };
     const uint32_t cap0 = cap32(0);
@@ -528,9 +531,10 @@ UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const 
     if (!d) return nullptr;
     *d = EhciHcd{};
     d->base.ring = &ring;
+    d->base.dma_syncs = ingenic;
     d->op = mmio + caplen;
     d->companions = (hcsparams >> 12) & 0x0Fu;
-    d->va = usb_dma_alloc(ring, 3u * kPage, &d->pa, d->base.dma_limit);
+    d->va = usb_dma_alloc(ring, 3u * kPage, &d->pa, d->base.dma_limit, d->base.dma_syncs);
     if (!d->va) {
         usr::free(d);
         return nullptr;
@@ -546,6 +550,7 @@ UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const 
         (void)usr::ring_call(ring, hsq);
     }
     halt(d);
+    if (ingenic) *reinterpret_cast<volatile uint32_t*>(mmio + kIngenicUtmi) = abi::cpu_to_le32(cap32(kIngenicUtmi) | kIngenicUtmi16);
     if (pci) usr::pci_dma_on(ring, *pci);
 
     for (uint32_t i = 0; i < 1024u; ++i) d->frames()[i] = abi::cpu_to_le32(kTerminate);

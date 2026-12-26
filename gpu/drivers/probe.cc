@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/cmdline.h"
 #include "common/pci_client.h"
 #include "drivers/fb_drv.h"
 #include "common/pci_client.h"
@@ -446,6 +447,8 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
 namespace {
 
 FbDev* probe_display(abi::IoRing& ring) {
+    // Only the framebuffer of the firmware or loader; without one the console stays in text mode.
+    if (usr::cmdline_has(ring, "gpu=boot")) return g_probe_scope.console ? probe_boot_fb(ring) : nullptr;
 #if FB_BUS_DRIVERS
     // 0. Prefer native hardware GPU drivers (e.g., Matrox MGA G400 KMS + 2D/3D accel).
     if (FbDev* d = probe_pci_table(ring, kNativeGpuDrivers,

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "drivers/nv-common/nv04_chan.h"
+#include "drivers/nv-common/nv_swizzle.h"
 
 namespace fb::nv40 {
 
@@ -132,17 +133,7 @@ constexpr uint32_t tex_swizzle(const uint8_t src[4], const uint8_t comp[4]) {
     return v;
 }
 
-// Address of texel (x, y, z) in a swizzled image of w x h x d (powers of two): the coordinates' bits interleaved
-// x, y, z from bit 0 while each dimension has bits left (nv30_transfer.c swizzle3d_ptr)
-inline uint32_t swizzle_index(uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d) {
-    uint32_t v = 0, i = 0;
-    for (w >>= 1, h >>= 1, d >>= 1; w | h | d;) {
-        if (w) v |= (x & 1u) << i++, x >>= 1, w >>= 1;
-        if (h) v |= (y & 1u) << i++, y >>= 1, h >>= 1;
-        if (d) v |= (z & 1u) << i++, z >>= 1, d >>= 1;
-    }
-    return v;
-}
+using nv::swizzle_index;
 
 constexpr uint32_t ilog2(uint32_t v) { return v ? 31u - static_cast<uint32_t>(__builtin_clz(v)) : 0u; }
 inline uint32_t fbits(float f) {
@@ -238,6 +229,7 @@ template <typename D> void init_3d(D* d) {
         m1(d, 0x1d64, 0x01d30000);
         m1(d, kMipmapRounding, 0x00100000); // MODE_DOWN
     }
+    m1(d, kDepthControl, 1); // near/far clipping (Mesa's rasterizer state, nv30_state.c:191)
 }
 
 // Back-end semaphore release: value lands at offset of the dma_sem object once the draws before it are written

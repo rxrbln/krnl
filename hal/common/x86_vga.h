@@ -3,87 +3,43 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
-#include "boot_text.h"
+#include "ansi_text.h"
 
 #include <stdint.h>
 
 namespace hal::x86 {
 
 template<uintptr_t kVgaTextBase>
-struct VgaText {
+struct VgaText : AnsiText<VgaText<kVgaTextBase>> {
     static constexpr uint32_t kVgaCols = 80;
     static constexpr uint32_t kVgaRows = 25;
-    uint32_t row = 0;
-    uint32_t col = 0;
-    uint8_t  esc = 0;  // 0=normal, 1=got ESC, 2=in CSI
-    uint32_t csi_n = 0;
-    bool     csi_has = false;
-    utf8::Decoder text;
+    static constexpr uint16_t kBlank = 0x0720u;
+
+    static constexpr uint32_t columns() { return kVgaCols; }
+    static constexpr uint32_t rows() { return kVgaRows; }
+    static volatile uint16_t* cells(uint32_t row) { return reinterpret_cast<volatile uint16_t*>(kVgaTextBase) + row * kVgaCols; }
 
     void clear() {
-        auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
-        for (uint32_t i = 0; i < kVgaCols * kVgaRows; ++i) vga[i] = 0x0720u;
-        row = col = 0;
+        for (uint32_t r = 0; r < kVgaRows; ++r) erase(r, 0, kVgaCols);
+        this->row = this->col = 0;
     }
 
-    void putc(char c) {
-        auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
-        if (esc == 1) {
-            if (c == '[') { esc = 2; csi_n = 0; csi_has = false; return; }
-            esc = 0;
-        } else if (esc == 2) {
-            if (c >= '0' && c <= '9') {
-                csi_n = csi_n * 10u + static_cast<uint32_t>(c - '0');
-                csi_has = true;
-                return;
-            }
-            if (c == ';' || c == '?') return;
-            const uint32_t n = csi_has && csi_n ? csi_n : 1u;
-            esc = 0;
-            if (c == 'K') {
-                for (uint32_t i = col; i < kVgaCols; ++i) vga[row * kVgaCols + i] = 0x0720u;
-            } else if (c == 'D') {
-                col = (col > n) ? (col - n) : 0u;
-            } else if (c == 'C') {
-                col = (col + n < kVgaCols) ? (col + n) : (kVgaCols - 1u);
-            } else if (c == 'H' || c == 'f') {
-                row = 0; col = 0;
-            } else if (c == 'J' && csi_n == 2u) {
-                clear();
-            }
-            return;
-        }
-        if (c == '\x1b') {
-            esc = 1;
-            return;
-        }
-        if (c == '\r') {
-            col = 0;
-            return;
-        }
-        if (c == '\n') {
-            next_row();
-        } else if (c == '\b') {
-            if (col > 0) --col;
-        } else if (static_cast<uint8_t>(c) >= 0x20) {
-            text_cells(text, c, [&](uint8_t code) {
-                vga[row * kVgaCols + col] = static_cast<uint16_t>(0x0700u | code);
-                if (++col >= kVgaCols) next_row();
-            });
-        }
+    void putc(char c) { this->feed(c); }
+
+    void draw(uint32_t row, uint32_t col, uint8_t code, uint8_t attribute) { cells(row)[col] = static_cast<uint16_t>(attribute << 8 | code); }
+    void erase(uint32_t row, uint32_t from, uint32_t to) {
+        for (; from < to; ++from) cells(row)[from] = kBlank;
+    }
+    uint32_t advance() {
+        auto* vga = cells(0);
+        for (uint32_t i = 0; i < kVgaCols * (kVgaRows - 1u); ++i) vga[i] = vga[i + kVgaCols];
+        erase(kVgaRows - 1u, 0, kVgaCols);
+        return kVgaRows - 1u;
     }
 
-    void next_row() {
-        auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
-        col = 0;
-        if (++row < kVgaRows) return;
-        row = kVgaRows - 1;
-        for (uint32_t i = 0; i < kVgaCols * row; ++i) vga[i] = vga[i + kVgaCols];
-        for (uint32_t i = 0; i < kVgaCols; ++i) vga[kVgaCols * row + i] = 0x0720u;
-    }
-
+    // A hidden cursor is placed below the screen: its shape is the firmware's.
     void update_cursor(void (*outb)(uint16_t, uint8_t)) const {
-        const uint16_t pos = static_cast<uint16_t>(row * kVgaCols + col);
+        const uint16_t pos = static_cast<uint16_t>(this->cursor_visible ? this->row * kVgaCols + this->col : kVgaRows * kVgaCols);
         outb(0x3D4u, 0x0Eu);
         outb(0x3D5u, static_cast<uint8_t>(pos >> 8));
         outb(0x3D4u, 0x0Fu);

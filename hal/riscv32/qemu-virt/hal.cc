@@ -22,6 +22,7 @@
 extern "C" {
 extern char _kernel_phys_start[];
 extern char _kernel_end[];
+extern uint32_t boot_l1[]; // of start.S, at its physical address
 extern uint32_t hal_secondary_start_pa;
 void hal_trap_entry();
 [[noreturn]] void hal_enter_user_mode_asm(void* trap_frame, uintptr_t trap_stack_top);
@@ -31,6 +32,7 @@ namespace {
 
 constexpr uint32_t kPageSize = 4096u;
 constexpr uint32_t kMegaPage = 4u << 20;
+constexpr uint32_t kRamWindow = 384u << 20; // of the direct map
 
 // Sv32 kernel virtual address layout:
 //   0x00000000..0xBFFFFFFF: user space (L1[0..767], 3 GiB)
@@ -132,11 +134,12 @@ struct Cpu {
 Cpu g_cpu[kMaxCpus]{};
 uint32_t g_cpu_count = 1u;
 const hal::KernelCallbacks* g_callbacks = nullptr;
-hal::MemMap g_mem{kRamPhysBase + (384u << 20), kKernelOff};
+hal::MemMap g_mem{kRamPhysBase + kRamWindow, kKernelOff};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 hal::PlatformDevice g_fdt_devs[24]{};
 size_t g_fdt_dev_count = 0;
 hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
+hal::fdt::FdtView g_pci_tree{}; // with the generic PCI host
 
 alignas(4096) uint32_t g_kern_l1[1024]{};
 uint32_t g_kernel_satp = 0;
@@ -167,7 +170,7 @@ struct HwConfig {
 
 uintptr_t phys_ptr(uint64_t pa) {
     if (pa < kLowMmioLimit) return static_cast<uintptr_t>(kLowMmioVirt + pa);
-    if (pa >= kRamPhysBase && pa < kRamPhysBase + (384u << 20))
+    if (pa >= kRamPhysBase && pa < kRamPhysBase + kRamWindow)
         return static_cast<uintptr_t>(pa + kKernelOff);
     return static_cast<uintptr_t>(pa);
 }
@@ -637,6 +640,19 @@ bool cpu_topology(hal::CpuTopology* out) {
     return true;
 }
 
+// A device tree above the direct map moves to the end of the kernel, before that memory is in use.
+uint32_t reachable_dtb(uint32_t pa) {
+    if (pa < kRamPhysBase + kRamWindow) return pa;
+    const uint32_t mega = pa & ~(kMegaPage - 1u);
+    for (uint32_t i = 0; i < 2u; ++i) boot_l1[(kDynMmioBase >> 22) + i] = sv32_pte(mega + i * kMegaPage, kPteV | kPteR | kPteG | kPteA);
+    asm volatile("sfence.vma");
+    const auto* const from = reinterpret_cast<const uint8_t*>(kDynMmioBase + (pa - mega));
+    const uint32_t size = abi::rd_be32(from + 4u);
+    if (abi::rd_be32(from) != 0xD00DFEEDu || size > kMegaPage) return 0;
+    __builtin_memcpy(_kernel_end, from, size);
+    return virt_to_phys(_kernel_end);
+}
+
 void discover(uint32_t boot_hart, uint32_t dtb_pa, char* cmdline, size_t cmdline_cap) {
     g_mem.clear();
     const uint32_t image_end = (virt_to_phys(_kernel_end) + 0x1FFFFFu) & ~0x1FFFFFu;
@@ -662,7 +678,7 @@ void discover(uint32_t boot_hart, uint32_t dtb_pa, char* cmdline, size_t cmdline
             } else if ((n.device_type && str_eq(n.device_type, "memory")) ||
                        (n.depth == 1 && str_starts_with(n.name, "memory"))) {
                 if (n.get_reg(0, addr, size) && size > 0 && addr == kRamPhysBase) {
-                    const uint32_t cap = size > (384u << 20) ? (384u << 20) : static_cast<uint32_t>(size);
+                    const uint32_t cap = size > kRamWindow ? kRamWindow : static_cast<uint32_t>(size);
                     g_hw.ram_base = kRamPhysBase;
                     g_hw.ram_end = kRamPhysBase + cap;
                     g_mem.add(kRamPhysBase, cap);
@@ -708,6 +724,7 @@ void discover(uint32_t boot_hart, uint32_t dtb_pa, char* cmdline, size_t cmdline
         if (hal::fdt::discover_ecam(fdt, ecam) && ecam.base < 0x100000000ULL) {
             g_hw.ecam_base = static_cast<uint32_t>(ecam.base);
             g_hw.ecam_buses = ecam.buses < 32u ? ecam.buses : 32u;
+            g_pci_tree = fdt;
         }
         (void)hal::fdt::discover_simple_fb(fdt, g_fdt_fb);
         (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 24u, g_fdt_dev_count);
@@ -815,6 +832,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t hart_id, uint32_t dtb_pa) {
     asm volatile("mv tp, %0" :: "r"(&g_cpu[0]));
 
     static char cmdline[512]{};
+    dtb_pa = reachable_dtb(dtb_pa);
     discover(hart_id, dtb_pa, cmdline, sizeof(cmdline));
     init_mmu();
 
@@ -870,6 +888,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t hart_id, uint32_t dtb_pa) {
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
+        .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) { return hal::fdt::pci_memory_range(g_pci_tree, index, out); },
     };
 
     hal::BootInfo boot{};

@@ -5,6 +5,7 @@
 #include "core/usb_client.h"
 #include "common/mem.h"
 #include "common/read_all.h"
+#include "common/usb_boards.h"
 
 namespace usb {
 namespace {
@@ -118,32 +119,14 @@ void remote_pipe_close(UsbHcd* hcd, UsbPipe* p) {
 }
 
 bool has_controller(abi::IoRing& ring) {
-    auto contains = [&](const char* path, const char* tag, size_t len) {
-        usr::Vec<char> text;
-        if (!usr::read_all(ring, path, text)) return false;
-        for (size_t i = 0; i + len <= text.size(); ++i) {
-            if (__builtin_memcmp(text.data() + i, tag, len) == 0) return true;
-        }
-        return false;
-    };
     constexpr char kPciUsb[] = "cls=0c:03";
-    constexpr char kA64Ohci[] = "compat=allwinner,sun50i-a64-ohci";
-    constexpr char kD1Ohci[] = "compat=allwinner,sun20i-d1-ohci";
-    constexpr char kD1Ehci[] = "compat=allwinner,sun20i-d1-ehci";
-    constexpr char kGenEhci[] = "compat=generic-ehci";
-    constexpr char kGenOhci[] = "compat=generic-ohci";
-    constexpr char kBcmUsb[] = "compat=brcm,bcm2835-usb";
-    constexpr char kDwc2[] = "compat=snps,dwc2";
-    constexpr char kRaspi[] = "raspi";
-    return contains("/dev/pci", kPciUsb, sizeof(kPciUsb) - 1u) ||
-           contains("/dev/dt", kA64Ohci, sizeof(kA64Ohci) - 1u) ||
-           contains("/dev/dt", kD1Ohci, sizeof(kD1Ohci) - 1u) ||
-           contains("/dev/dt", kD1Ehci, sizeof(kD1Ehci) - 1u) ||
-           contains("/dev/dt", kGenEhci, sizeof(kGenEhci) - 1u) ||
-           contains("/dev/dt", kGenOhci, sizeof(kGenOhci) - 1u) ||
-           contains("/dev/dt", kBcmUsb, sizeof(kBcmUsb) - 1u) ||
-           contains("/dev/dt", kDwc2, sizeof(kDwc2) - 1u) ||
-           contains("/dev/sysinfo", kRaspi, sizeof(kRaspi) - 1u);
+    usr::Vec<char> pci;
+    if (usr::read_all(ring, "/dev/pci", pci)) {
+        for (size_t i = 0; i + sizeof(kPciUsb) - 1u <= pci.size(); ++i) {
+            if (__builtin_memcmp(pci.data() + i, kPciUsb, sizeof(kPciUsb) - 1u) == 0) return true;
+        }
+    }
+    return usr::board_has_usb(ring);
 }
 
 } // namespace

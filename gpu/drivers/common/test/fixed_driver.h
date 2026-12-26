@@ -47,6 +47,7 @@ struct Rig {
     bool cube_levels = false; // cube maps have levels
     bool cube_border = true;  // and a border
     bool any_level = false;   // the smallest levels can be drawn to
+    bool slice_targets = true; // slices of 3D textures can be drawn to (else the card declines them)
     float bias_below = 16, bias_above = 16; // steps of the level of detail bias, of negative and other ones
     std::string level_note; // for levels of a texture that the card has no place for
     bool lod_clamps = true;  // base and largest level, smallest and largest level of detail
@@ -76,6 +77,7 @@ struct Rig {
     uint32_t second_depth_at = 0; // a second depth surface of copies, where the card keeps depth (0: at second_at)
     float subpixel = 8;         // steps of a pixel in vertex positions
     uint32_t subpixel_bits = 0; // the card's documented grid of 2^-bits pixel: references snap the vertices of polygons, lines and points to it
+    bool subpixel_floor = false; // the card truncates onto that grid instead of rounding to the nearest point
     // the card's own precision where its setup is coarser than GL's, each stated by the rig with its reason (0: none)
     float edge_band = 0;   // pixels within this many rows or columns of a triangle's edges may differ
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
@@ -106,6 +108,8 @@ struct Rig {
     bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
     bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
     bool edge_neighbours = false; // a differing pixel passes with the card's colour at one of its 8 neighbours in the reference: rasterizers without exact edges
+    // test_smooth draws but does not compare, for this reason: edges coarser than tnl's one-pixel coverage ramps
+    std::string smooth_uncompared;
     bool flat_hue = false; // random triangles of one hue and alpha with an intensity per vertex: cards that shade a base colour by one intensity
     std::function<std::vector<uint32_t>(const P::Surface&)> zs_pixels; // the card's depth for drivers with no readback of it
     // the texels of a level as the card stores them, for cards whose texture memory the CPU cannot read
@@ -114,6 +118,8 @@ struct Rig {
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
     std::function<bool(const P::State&, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out)> fragment;
+    // test_env: the environments of the units the card is to note, which it then skips; null: every one exact
+    std::function<bool(const P::Fixed&, uint32_t units)> env_noted;
     std::function<uint64_t()> old_hooks; // draws with the triangle commands, returns a hash of the picture
     std::function<std::string()> counts;
 } g_rig;
@@ -207,7 +213,7 @@ void rand_reg(float* o) {
 }
 P::State* new_state(P::Fixed& f) {
     auto* s = new P::State;
-    s->ff = &f, s->rs.subpixel_bits = g_rig.subpixel_bits;
+    s->ff = &f, s->rs.subpixel_bits = g_rig.subpixel_bits, s->rs.snap_floor = g_rig.subpixel_floor;
     return s;
 }
 void plain_env(abi::PipeTexEnv& e) { // GL_MODULATE
@@ -227,15 +233,25 @@ void test_env(uint32_t rounds) {
     if (jumping()) return;
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
-    uint32_t all = 0;
+    uint32_t all = 0, skipped = 0;
     double worst = 0;
     auto run = [&](uint32_t units, uint32_t stage) {
         const abi::PipeTexEnv& e = f->unit[stage].env;
+        auto report = [&](const char* what) {
+            check(false, "unit %u of %u: rgb op %u src %u %u %u operand %u %u %u shift %u, alpha op %u src %u %u %u operand %u %u %u shift %u: %s", stage, units,
+                  e.op_rgb, e.src_rgb[0], e.src_rgb[1], e.src_rgb[2], e.operand_rgb[0], e.operand_rgb[1], e.operand_rgb[2], e.shift_rgb, e.op_a, e.src_a[0], e.src_a[1],
+                  e.src_a[2], e.operand_a[0], e.operand_a[1], e.operand_a[2], e.shift_a, what);
+        };
         g_notes.clear(), ++all;
         for (uint32_t i = 0; i < rounds; ++i) {
             emu::Color src[8 + soft::kUnits] = {{}, {}, random_color()}, want = src[2], got;
             for (uint32_t u = 0; u < g_rig.units; ++u) src[8 + u] = random_color();
             const bool ok = g_rig.fragment(*st, units, src[2], src + 8, got);
+            if (g_rig.env_noted && !i) {
+                const bool noted = !g_notes.empty(), listed = g_rig.env_noted(*f, units);
+                if (noted != listed) return report(noted ? "noted, not in the rig's list" : "in the rig's list, not noted");
+                if (noted) return void(++skipped);
+            }
             for (uint32_t s = 0; s < g_rig.units; ++s) {
                 if (!(units >> s & 1)) continue;
                 src[0] = src[8 + s], src[1] = emu::unpack(argb(f->unit[s].env.constant)), src[3] = want;
@@ -247,10 +263,9 @@ void test_env(uint32_t rounds) {
             for (int k = 0; k < 4; ++k) err = std::max(err, std::fabs(got.c[k] - want.c[k]));
             worst = std::max(worst, err);
             if (err > g_rig.env_error) {
-                check(false, "unit %u of %u: rgb op %u src %u %u %u operand %u %u %u shift %u, alpha op %u src %u %u %u operand %u %u %u shift %u: error %g", stage,
-                      units, e.op_rgb, e.src_rgb[0], e.src_rgb[1], e.src_rgb[2], e.operand_rgb[0], e.operand_rgb[1], e.operand_rgb[2], e.shift_rgb, e.op_a, e.src_a[0],
-                      e.src_a[1], e.src_a[2], e.operand_a[0], e.operand_a[1], e.operand_a[2], e.shift_a, err);
-                return;
+                char what[32];
+                snprintf(what, sizeof(what), "error %g", err);
+                return report(what);
             }
         }
         ++g_pass;
@@ -274,7 +289,8 @@ void test_env(uint32_t rounds) {
                     run(units, stage);
                 }
         }
-    printf("%u environments, largest error %.3g\n", all, worst);
+    if (g_rig.env_noted) printf("%u environments, %u noted ones skipped, largest error %.3g\n", all, skipped, worst);
+    else printf("%u environments, largest error %.3g\n", all, worst);
 }
 
 // --- pictures ---
@@ -491,11 +507,14 @@ struct Triangles {
     std::vector<float> data;
     fb::tnl::Batch b;
 };
-float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * g_rig.subpixel) / g_rig.subpixel; } // the steps of the card
+// the steps of the card; for a truncating card a quarter step above them: on the steps float ulps would decide the truncation,
+// testing float noise rather than the driver, and a quarter step off truncation and rounding agree
+float grid(float lo, float hi) { return (std::floor(frnd(lo, hi) * g_rig.subpixel) + (g_rig.subpixel_floor ? 0.25f : 0.0f)) / g_rig.subpixel; }
 void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& st, bool extreme, bool sum, bool flat_color) {
     t.b = {}, t.b.units = units ? 32 - static_cast<uint32_t>(__builtin_clz(units)) : 0, t.b.stride = 6 + 4 * t.b.units, t.b.verts = n * 3;
     t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
-    const float sub = g_rig.subpixel, lo = std::ceil(dev()->tnl_coord_min * sub) / sub, hi = std::floor(dev()->tnl_coord_max * sub) / sub;
+    const float sub = g_rig.subpixel, quarter = g_rig.subpixel_floor ? 0.25f / sub : 0.0f;
+    const float lo = std::ceil(dev()->tnl_coord_min * sub) / sub + quarter, hi = std::floor(dev()->tnl_coord_max * sub) / sub - (quarter > 0 ? 1 / sub - quarter : 0.0f);
     for (uint32_t i = 0; i < n; ++i) {
         const P::TexBinding& b0 = st.tex[1][0];
         const bool mip = b0.tex.levels > 1 && b0.samp.mip != abi::PipeMipFilter::kNone;
@@ -637,6 +656,7 @@ bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory 
 // A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
 void test_blit(const P::Surface& from) {
     if (from.tiling || !dev()->pipe_blit) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
+    g_rig.finish(); // the CPU writes the source below: after the engine's last draw, which the closest modes do not read back
     P::Surface to = from;
     if (rnd(2)) to.mem.vram = from.driver_zs && g_rig.second_depth_at ? g_rig.second_depth_at : g_rig.second_at;
     const uint32_t n = P::fmt_info(from.fmt).bytes, w = 1 + rnd(200), h = 1 + rnd(120);
@@ -882,6 +902,87 @@ LodCheck lod_check(P::State& st, uint32_t units, const fb::tnl::Batch& b, const 
     return c;
 }
 
+// The triangles tnl makes of a draw, kept for the reference and passed on to the card
+std::vector<float> g_tnl_tris;
+fb::tnl::Batch g_tnl_last;
+bool keep_tris(fb::FbDev* d, const P::State& st, const fb::tnl::Batch& b) {
+    g_tnl_tris.insert(g_tnl_tris.end(), b.data, b.data + size_t{b.verts} * b.stride), g_tnl_last = b;
+    return d->draw_tris(d, st, b);
+}
+
+// Smooth lines and points of a card that blends: tnl's alpha ramps (closest modes, noted), drawn as the software draws
+// the same triangles; their error against the box filter is fixed_test's (gpu-srv/test). Cards without source alpha
+// blending keep the noted aliased primitives.
+void test_smooth(uint32_t rounds) {
+    using F = abi::PipeBlendFactor;
+    const abi::PipeCaps& caps = g_rig.caps;
+    if (jumping() || !(caps.blend_src >> static_cast<uint32_t>(F::kSrcAlpha) & 1) || !(caps.blend_dst >> static_cast<uint32_t>(F::kOneMinusSrcAlpha) & 1)) return;
+    g_rig.open();
+    uint32_t worst = 0, compared = 0;
+    std::set<std::string> others;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        const bool points = r & 1;
+        g_where = g_rig.name + (points ? ", smooth points " : ", smooth lines ") + std::to_string(r);
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        const PipeFmt cf = g_rig.color_fmts[0], zf = g_rig.depth_for ? g_rig.depth_for(cf) : PipeFmt::kNone; // as the pictures draw
+        if (g_rig.color_target) g_rig.color_target(cf);
+        st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->vp = {0, 0, kW, kH, 0, 1};
+        if (zf != PipeFmt::kNone) st->zs = window(zf, g_rig.depth_at);
+        plain_env(f->unit[0].env);
+        P::Blend& b = st->blend[0];
+        b.enable = true, b.src_rgb = b.src_a = F::kSrcAlpha, b.dst_rgb = b.dst_a = F::kOneMinusSrcAlpha;
+        if (r >> 1 & 1) b.src_a = F::kZero, b.dst_a = F::kOne; // the destination alpha kept, for cards that do not blend it
+        st->rs.flags |= points ? abi::kPipeRsPointSmooth : abi::kPipeRsLineSmooth;
+        st->rs.line_width = frnd(0.5f, 6), st->rs.point_size = frnd(0.5f, 12);
+        float color[4];
+        rand_reg(color), color[3] = 1;
+        for (int k = 0; k < 4; ++k) memcpy(&st->attrib_value[abi::kFixedColor][k], &color[k], 4);
+        std::vector<float> pos;
+        for (uint32_t i = 0; i < 8; ++i) pos.insert(pos.end(), {frnd(-0.9f, 0.9f), frnd(-0.9f, 0.9f), 0.0f, 1.0f});
+        st->nattrib = 1, st->attrib[0] = {static_cast<uint8_t>(abi::kFixedPosition), 0, PipeFmt::kR32G32B32A32Float, 0};
+        st->vb[0] = {{reinterpret_cast<uintptr_t>(pos.data()), pos.size() * 4}, 16, 0};
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1, rand4(c.color, 0, 1);
+        bool ok = clear_both(*st, c);
+        P::Draw d;
+        d.prim = points ? abi::PipePrim::kPoints : static_cast<abi::PipePrim>(1 + rnd(3)), d.count = 8;
+        g_notes.clear(), g_tnl_tris.clear();
+        fb::tnl::Cursor at;
+        fb::tnl::Result res;
+        do {
+            uint32_t budget = 1u << 16;
+            res = fb::tnl::draw(dev(), *st, d, at, budget, keep_tris);
+        } while (res == fb::tnl::Result::kMore);
+        g_rig.finish();
+        ok &= res == fb::tnl::Result::kDone;
+        check(ok && g_notes.erase(points ? "smooth points" : "smooth lines"), "%s: draw", g_where.c_str());
+        if (!g_notes.empty()) { // the card draws the ramps in a closest mode of its own (as flat alpha)
+            for (const std::string& n : g_notes) others.insert(n);
+            continue;
+        }
+        if (!g_rig.smooth_uncompared.empty()) continue;
+        ++compared;
+        fb::tnl::Batch all = g_tnl_last;
+        all.data = g_tnl_tris.data(), all.verts = static_cast<uint32_t>(g_tnl_tris.size() / std::max(all.stride, 1u));
+        if (all.verts) on_reference(*st, nullptr, &all);
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), ref = pixels(st->color[0], false);
+        // the ramps rise by 255 a pixel: the card's grid of subpixel steps moves them by up to 255 / subpixel
+        const uint32_t grid = static_cast<uint32_t>(std::ceil(255.0f / std::max(g_rig.subpixel, 1.0f)));
+        const uint32_t tol = (P::fmt_info(st->color[0].fmt).bytes == 2 ? 9 : 2) + grid; // a step of 5 bits
+        uint32_t differ = 0, cover = 0;
+        for (uint32_t i = 0; i < hw.size(); ++i) {
+            const uint32_t dist = distance(st->color[0].fmt, hw[i], ref[i]);
+            cover += ref[i] != ref[0], differ += dist > tol, worst = std::max(worst, dist);
+        }
+        check(differ <= 4 + cover / 100, "%s: %u of %u pixels differ", g_where.c_str(), differ, cover);
+    }
+    std::string modes;
+    for (const std::string& n : others) modes += (modes.empty() ? ", not compared where the card noted: " : ", ") + n;
+    if (!g_rig.smooth_uncompared.empty()) modes += ", not compared: " + g_rig.smooth_uncompared;
+    printf("%-18s %u scenes of smooth lines and points, %u compared, largest difference %u%s\n", g_rig.name.c_str(), rounds, compared, worst, modes.c_str());
+}
+
 void test_pictures(uint32_t rounds) {
     const SceneSel& sel = scene_sel();
     static uint32_t passes;
@@ -1067,7 +1168,7 @@ void test_pictures(uint32_t rounds) {
         if (twice) ok &= gpusrv::pipe_fixed_tris(dev(), *st, tri.b, cs); // equal depth: the same triangles again
         check(ok, "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
         const bool soft = gpusrv::g_pipe_sw_draws != sw_before;
-        if (soft) ++t.software, inexact = false;
+        if (soft) ++t.software, inexact = false, st->rs.subpixel_bits = 0, st->rs.snap_floor = 0; // gpu-srv's software route has no card grid
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         const bool op_note = g_notes.erase("stencil operation");
         if (!gpusrv::g_fixed_exact_sw && dev()->fixed_exact) { // FIXED_CLOSEST: a closest mode is drawn and logged, compared only when it saturates stencil
@@ -1281,6 +1382,8 @@ void test_pictures(uint32_t rounds) {
     printf("%-18s %lu scenes (%lu in software, %lu closest%s), %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes),
            static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.closest), sat, static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
            g_rig.counts().c_str());
+    const uint64_t seed = g_seed; // the tests after keep their scenes
+    test_smooth(rounds / 4 + 4), g_seed = seed;
 }
 
 // Two triangles from (x0, 0) to (x1, h), the corners with the coordinates tc for unit 0
@@ -1519,6 +1622,14 @@ void test_render_to_texture(uint32_t rounds) {
         const bool cube = t.target == PipeTexTarget::kCube, volume = t.target == PipeTexTarget::k3D, rect = t.target == PipeTexTarget::kRect;
         const uint32_t level = t.levels > 1 ? rnd(g_rig.any_level ? t.levels : 2) : 0, slices = std::max(t.depth >> level, 1u), face = cube ? rnd(6) : volume ? rnd(slices) : 0;
         st->ncolor = 1, st->color[0] = level_of(t, level, face);
+        if (volume && !g_rig.slice_targets) {
+            std::vector<float> one;
+            quad(one, 0, 0, static_cast<float>(st->color[0].width), static_cast<float>(st->color[0].height), 0.5f, ~0u, nullptr);
+            fb::tnl::Batch q;
+            q.data = one.data(), q.verts = 6, q.stride = 6;
+            check(!dev()->draw_tris(dev(), *st, q), "%s: a 3D texture slice as target", g_where.c_str());
+            continue;
+        }
         P::Texture z;
         z.fmt = rnd(2) ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint;
         if (g_rig.depth_for) z.fmt = g_rig.depth_for(t.fmt);
@@ -1590,6 +1701,7 @@ void note_in_software(const char* name, P::State& state, const Triangles& tri) {
     drawn &= gpusrv::pipe_fixed_tris(dev(), st, tri.b, color_surf(st.color[0]));
     g_rig.finish();
     if (gpusrv::g_pipe_sw_draws == sw) return; // software does not reach the memory: the closest mode
+    st.rs.subpixel_bits = 0, st.rs.snap_floor = 0; // nor the card's grid
     on_reference(st, nullptr, &tri.b);
     std::vector<uint32_t> hw = pixels(st.color[0], true), ref = pixels(st.color[0], false);
     const uint32_t tol = P::fmt_info(st.color[0].fmt).bytes == 2 ? 9 : 2; // a step of 5 bits

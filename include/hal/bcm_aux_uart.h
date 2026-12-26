@@ -30,4 +30,10 @@ inline void mini_uart_init(uintptr_t base, uint32_t core_hz) {
     w32(0x20u, 3u); // receiver and transmitter
 }
 
+inline void mini_uart_putc(uintptr_t base, char c) {
+    const auto reg = [&](uint32_t off) -> volatile uint32_t& { return *reinterpret_cast<volatile uint32_t*>(base + off); };
+    for (uint32_t i = 0; i < 1'000'000u && !(reg(0x14u) & abi::cpu_to_le32(1u << 5)); ++i) {} // LSR: room in the FIFO
+    reg(0x00u) = abi::cpu_to_le32(static_cast<uint8_t>(c));
+}
+
 } // namespace hal::bcm

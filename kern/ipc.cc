@@ -402,6 +402,9 @@ void wake_pipe_waiters(uint32_t pipe_idx, uint8_t dir) {
         return true;
     });
 }
+
+bool pipe_room(size_t pipes) { return g_pipe_pages + pipes <= g_pipe_page_limit; }
+
 uint32_t pipe_create() {
     size_t pages = g_pipe_pages + kPipePages <= g_pipe_page_limit / 2u ? kPipePages : 1u;
     if (g_pipe_pages + pages > g_pipe_page_limit) return kNoPipe;
@@ -1279,6 +1282,8 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
     const uint32_t vcpu = static_cast<uint32_t>(sqe.aux[0]);
     const bool irqchip = g_vms[vm_id].irqchip, resumed = irqchip && v.resumer == t->slot + 1u;
     abi::VmRun run{};
+    const CallPin out(t, addr, sizeof(run)); // the exit goes there after the guest ran, without g_kern_lock
+    if (!out.ok()) return out.err();
     if (addr == 0 || !copy_from_user(&run, addr, sizeof(run))) return abi::kErrPerm;
     ++g_vms[vm_id].refs;
     v.running = true;

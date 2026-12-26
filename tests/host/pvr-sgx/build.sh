@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../.." || exit 1
 O=objs/host/pvr-sgx
 mkdir -p "$O" && rm -f "${O:?}"/*.o "${O:?}"/sgx_test
 (. scripts/host-rivr.sh) || exit 1
-F="-std=c++20 -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all"
+F="-std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all"
 F="$F -Itests/host/intel-ids/mock -Iinclude -Iuser -Igpu -Itests/host/pvr-sgx -isystem rivr -isystem rivr/comp"
 SRC="tests/host/pvr-sgx/*.cc gpu/drivers/pvr-sgx/*.cc gpu/drivers/ingenic-sgx/*.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc
     gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc tests/host/shader-test/host_usr.cc gpu/core/pipe.cc gpu/core/util/sw_pipe*.cc gpu/core/util/sw_2d*.cc

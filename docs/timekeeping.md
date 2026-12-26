@@ -16,6 +16,8 @@ programs takes. The code is `CycleClock` in `hal/common/x86_clock.h`, for both x
 The cycle counter is used when
 
 - CPUID says that it runs at one rate in all power states (8000_0007 EDX bit 8), and the CPU has `RDTSCP`,
+  On 32-bit x86 neither is needed for Pentium 4 (model 3 and later), Core, Core 2 and the first Atom: Intel's manual gives
+  them one rate at all speeds. Their counter may stop below C1, and krnl does not use such states there,
 - there are an HPET to measure it with and a local APIC timer,
 - the counters of all CPUs are in step: each starting CPU and the boot CPU read theirs in turns, up to 4000 times. Neither may
   be behind the reading of the other before. Differences below the time of one turn cannot be seen, and do not matter.

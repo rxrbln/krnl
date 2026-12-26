@@ -350,9 +350,10 @@ void add_host(uint32_t bdf, uint32_t pid, bool added = false) {
 
 void platform_hosts(uint32_t kind) {
     usr::for_each_platform_dev(g_ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
-        UsbHcd* hcd = kind == abi::kPlatformEhci ? probe_ehci_mmio(g_ring, info.mmio_va, info.mmio_size)
-                    : kind == abi::kPlatformDwc2 ? probe_dwc2_mmio(g_ring, info.mmio_va)
-                                                 : probe_ohci_mmio(g_ring, info.mmio_va);
+        const bool ingenic = usr::dt_compat_is(info, "ingenic,jz4780-ehci") || usr::dt_compat_is(info, "ingenic,jz4780-ohci");
+        UsbHcd* hcd = kind == abi::kPlatformEhci ? probe_ehci_mmio(g_ring, info.mmio_va, info.mmio_size, nullptr, ingenic)
+                    : kind == abi::kPlatformDwc2 ? probe_dwc2_mmio(g_ring, info)
+                                                 : probe_ohci_mmio(g_ring, info.mmio_va, nullptr, ingenic);
         (void)add_controller(hcd, info.irq, "platform MMIO");
         return true;
     }, kind);

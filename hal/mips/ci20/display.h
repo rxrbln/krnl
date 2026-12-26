@@ -77,12 +77,6 @@ inline void add_display(const char* cmdline) {
     dev->region_count = 2;
 }
 
-struct SocIo {
-    static uint32_t read(uint32_t addr) { return reg_r(addr); }
-    static void write(uint32_t addr, uint32_t v) { reg_w(addr, v); }
-    static void delay_us(uint32_t us) { ci20::delay_us(us); }
-};
-
 inline int32_t display_call(const hal::PlatformDevice& dev, abi::PlatformCall& pc, void*) {
     if (dev.kind != abi::kPlatformIngenicLcdc) return abi::kErrNotImpl;
     if (pc.op == abi::kLcdcInfo) {

@@ -71,6 +71,7 @@ uint16_t Dpmi::selector_for(uint32_t base, uint32_t limit, uint16_t attributes) 
 }
 
 uint32_t Dpmi::address(uint16_t selector, uint64_t offset) {
+    if ((selector & 0xFFFCu) == 0x0040u) return 0x400u + static_cast<uint32_t>(offset);
     const uint64_t* d = descriptor(selector);
     return d ? base(*d) + static_cast<uint32_t>(offset) : ~0u;
 }

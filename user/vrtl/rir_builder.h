@@ -26,6 +26,8 @@ struct RirBuilder {
     }
     Value word(intptr_t v) { return add(f->newConst(v, IT_W, bb)); }
     Value c(uint32_t v) { return word(wide ? static_cast<intptr_t>(uint64_t{v}) : static_cast<intptr_t>(static_cast<int32_t>(v))); }
+    Value c64(uint64_t v) { return word(static_cast<intptr_t>(v)); }
+    Value f32(int32_t bits) { return add(f->newConst(bits, IT_F32, bb)); }
     Value f64(int64_t bits) { return add(f->newConst(bits, IT_F64, bb)); }
     Value op(::Op o, Value a, int64_t imm = 0) {
         const Value i = f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a);
@@ -33,12 +35,18 @@ struct RirBuilder {
         return add(i);
     }
     Value op(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
-    Value fop(::Op o, Value a, Value b) { return add(f->newInst(o, IT_F64, bb, IRFunc::zeroLoc, a, b)); }
-    Value funary(::Op o, Value a) { return add(f->newInst(o, IT_F64, bb, IRFunc::zeroLoc, a)); }
+    Value fop(::Op o, Value a, Value b, u8 ty = IT_F64) { return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a, b)); }
+    Value funary(::Op o, Value a, u8 ty = IT_F64) { return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a)); }
     Value fcmp(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
-    Value itof(Value a) {
-        const Value i = f->newInst(::Op::IToF, IT_F64, bb, IRFunc::zeroLoc, a);
+    Value itof(Value a, u8 ty = IT_F64) {
+        const Value i = f->newInst(::Op::IToF, ty, bb, IRFunc::zeroLoc, a);
         i->sign = true;
+        return add(i);
+    }
+    Value ftoi(Value a, uint32_t bytes) {
+        const Value i = f->newInst(::Op::FToI, IT_W, bb, IRFunc::zeroLoc, a);
+        i->sign = true;
+        i->size = static_cast<u8>(bytes);
         return add(i);
     }
     Value fconv(u8 ty, Value a) { return add(f->newInst(::Op::FConv, ty, bb, IRFunc::zeroLoc, a)); }
@@ -56,9 +64,15 @@ struct RirBuilder {
     Value select(Value k, Value a, Value b) { return add(f->newInst(::Op::Select, IT_W, bb, IRFunc::zeroLoc, k, a, b)); }
 
     // The low bytes of v, extended
-    Value zext(Value v, uint32_t bytes) { return bytes == 4 ? (wide ? op(::Op::ZExt, v, 32) : v) : op(::Op::And, v, c(bytes == 1 ? 0xFFu : 0xFFFFu)); }
-    Value sext(Value v, uint32_t bytes) { return bytes == 4 && !wide ? v : op(::Op::SExt, v, static_cast<int64_t>(bytes) * 8); }
-    Value sum(Value a, Value b) { return zext(op(::Op::Add, a, b), 4); }
+    Value zext(Value v, uint32_t bytes) {
+        if (bytes == 8) return v;
+        return bytes == 4 ? (wide ? op(::Op::ZExt, v, 32) : v) : op(::Op::And, v, c(bytes == 1 ? 0xFFu : 0xFFFFu));
+    }
+    Value sext(Value v, uint32_t bytes) {
+        if (bytes == 8 || (bytes == 4 && !wide)) return v;
+        return op(::Op::SExt, v, static_cast<int64_t>(bytes) * 8);
+    }
+    Value sum(Value a, Value b, uint32_t bytes = 4) { return zext(op(::Op::Add, a, b), bytes); }
     Value flip(Value k) { return op(::Op::Xor, k, c(1)); }
 
     Value at(Value base, uint32_t offset) { return offset ? op(::Op::Add, base, word(static_cast<intptr_t>(offset))) : base; }

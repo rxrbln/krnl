@@ -1038,7 +1038,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (g_bt.uart_transport.probe(ring)) {
         g_bt.using_uart = true;
         g_bt.hci.set_transport(&g_bt.uart_transport);
-        usr::KlogLine(ring).s("bt-srv: onboard BCM43455 UART HCI attached");
+        usr::KlogLine(ring).s("bt-srv: Bluetooth at the UART attached");
         (void)g_bt.hci.init(now_ms(ring));
     } else {
         (void)g_bt.transport.attach_usb_service(ring, 0);
@@ -1058,7 +1058,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const uint32_t ms = now_ms(ring);
 
         if (g_bt.using_uart) {
-            if (g_bt.uart_transport.is_up()) g_bt.hci.poll(ms);
+            if (g_bt.uart_transport.retry_firmware(ms)) (void)g_bt.hci.init(ms);
+            if (g_bt.uart_transport.is_up()) {
+                do g_bt.hci.poll(ms);
+                while (g_bt.uart_transport.pending());
+            }
         } else {
             if (!g_bt.transport.usb_service_attached()) {
                 (void)g_bt.transport.attach_usb_service(ring, 0);
@@ -1099,6 +1103,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         recv.op_flags |= abi::kIpcRecvTimeout;
         recv.aux[1] = (g_bt.using_uart ? g_bt.uart_transport.is_up() : g_bt.transport.is_up()) ? 20u : 500u;
 
+        if (g_bt.using_uart && g_bt.uart_transport.is_up() && g_bt.uart_transport.irq()) {
+            recv.op_flags |= abi::kIpcRecvWakeIrq;
+            recv.aux[0] = g_bt.uart_transport.irq();
+        }
         if (g_bt.transport.usb_service_attached()) {
             if (const uint32_t* ev = usb::client_event()) {
                 recv.op_flags |= abi::kIpcRecvWakeFutex;

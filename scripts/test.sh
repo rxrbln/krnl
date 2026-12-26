@@ -46,6 +46,14 @@ if [[ $INTEL_PCI == 1 ]]; then
 elif [[ $ONLY == 0 ]]; then
     TARGETS=(riscv64 riscv32 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
 fi
+if [[ $SMP == 1 && $ONLY == 1 ]]; then
+    for arch in "${TARGETS[@]}"; do
+        case $arch in
+        riscv64|riscv32|aarch64|x86_64) ;;
+        *) echo "$0: --smp has no run with more CPUs for $arch" >&2; exit 2 ;;
+        esac
+    done
+fi
 
 test_arch() {
     local arch=$1 cpus=${2:-2}
@@ -87,6 +95,11 @@ test_arch() {
     fi
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
+    if grep -q '\[kern\] BUG:' <<<"${out}"; then
+        echo "FAIL (${arch}): kernel bug: $(grep -m1 '\[kern\] BUG:' <<<"${out}")"
+        echo "${out}"
+        exit 1
+    fi
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
     local missing=""
     # The fault and the watchdog must refer to the server started by restarttest.
@@ -239,9 +252,12 @@ test_arch() {
           "${arch}" == mips* && "${arch}" != "mips64" ]]; then
         # Both CPUs now run the same scheduler. Check the boot-time IPI
         # test and actual user-mode activity on CPU 1 via /proc/perf.
+        local probe_pattern='cpu1 t='
+        [[ $arch == x86_64 ]] && probe_pattern="\\[sh\\] cpu_probe OK \\(cpus=${cpus}\\)"
         for pattern in \
             "$smp_pattern" \
-            'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]'
+            'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]' \
+            "$probe_pattern"
         do
             if ! grep -Eq "${pattern}" <<<"${sh_out}" && ! grep -Eq "${pattern}" <<<"${out}"; then
                 echo "FAIL (${arch}): missing SMP evidence: ${pattern}"
@@ -387,8 +403,65 @@ if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
         exit 1
     fi
     echo "PASS (x86_64-tlb)"
+    # EFI only: the zstd module frames inside the image's read-only data go to the PMM and must be writable
+    echo "=== Testing x86_64 EFI NX with released module frames (nxtest) ==="
+    make -s ARCH=x86_64 SELFTEST=1 build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI
+    efi_out="$(timeout 120 qemu-system-x86_64 -machine q35,accel=kvm:tcg -smp 2 -nographic -no-reboot -m 1G -net none \
+        -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+        -kernel build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI -append "console=ttyS0 nxtest" < /dev/null 2>&1 || true)"
+    if ! grep -Eq '\[hal\] nx self-test: [1-9][0-9]* module frame pages released, 0 not writable' <<<"${efi_out}" ||
+       ! grep -q '\[kern\] nx self-test: .*: OK' <<<"${efi_out}"; then
+        echo "FAIL (x86_64-efi-nx): $(grep -a 'self-test\|\[hal\] nx' <<<"${efi_out}")"
+        exit 1
+    fi
+    echo "PASS (x86_64-efi-nx)"
 fi
+smp_many() {
+# CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
+# Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
+ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
+while read -r arch cpus cores limit args; do
+    [[ " ${TARGETS[*]} " == *" ${arch} "* ]] || continue
+    echo "=== Testing ${cpus} CPUs (${arch}) ==="
+    rm -f build/test-disk.img
+    # The self-test kernel: test-swap.py leaves the interactive one behind
+    make -s ARCH="$arch" DISK_IMG=build/test-disk.img all build/test-disk.img
+    blk="virtio-blk-device" net="virtio-net-device" boot=()
+    case $arch in
+    x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
+    x86_64)
+        blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
+        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
+    *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
+    esac
+    qemu=qemu-system-$arch
+    [[ $arch == x86 ]] && qemu=qemu-system-i386
+    # shellcheck disable=SC2086
+    many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
+        -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
+        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+    pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
+          '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
+    if [[ $cores != 0 ]]; then
+        pats+=("\[smp\] smt: cores=${cores} threads=${cpus}" '\[sh\] smt_place OK')
+    fi
+    if [[ $args == *"-cpu max"* && $arch == x86_64 ]]; then
+        pats+=("\[acpi\] madt cpus=${cpus} .*x2apic=on")
+    fi
+    for pat in "${pats[@]}"; do
+        if ! grep -Eq "${pat}" <<<"${many_out}"; then
+            echo "FAIL (${arch} ${cpus} CPUs): missing expected pattern: ${pat}"
+            echo "${many_out}"
+            exit 1
+        fi
+    done
+    echo "PASS (${arch} ${cpus} CPUs)"
+done <<'ROWS'
+x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
+ROWS
+}
 if [[ $ONLY == 1 ]]; then
+    [[ $SMP == 1 ]] && smp_many
     exit 0
 fi
 
@@ -402,9 +475,10 @@ e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 -device pci-testdev \
-    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=UUID=$(/sbin/blkid -p -O 1048576 -s UUID -o value build/test-disk.img) < /dev/null 2>&1 || true)"
 for pat in \
     'eth0 wired mac 52:54:00:12:34:56 driver e1000 pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] ' \
+    '\[sh\] ext2_rw OK ' \
     'dma memory of a driver that did not stop its device ok' \
     'io ports of a driver are its I/O BARs ok' \
     'smbus ports of a driver are its SMBus base 0x[0-9a-f]+\+16, PM -1, IMC 0, stranger -4 ok' \
@@ -543,54 +617,19 @@ if [[ $INTEL_PCI == 1 ]]; then
 fi
 
 if [[ $SMP == 1 ]]; then
-# CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
-# Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
-ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
-while read -r arch cpus cores limit args; do
-    echo "=== Testing ${cpus} CPUs (${arch}) ==="
-    rm -f build/test-disk.img
-    make -s ARCH="$arch" DISK_IMG=build/test-disk.img build/test-disk.img
-    blk="virtio-blk-device" net="virtio-net-device" boot=()
-    case $arch in
-    x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
-    x86_64)
-        blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
-        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
-    *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
-    esac
-    qemu=qemu-system-$arch
-    [[ $arch == x86 ]] && qemu=qemu-system-i386
-    # shellcheck disable=SC2086
-    many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
-        -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
-        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
-    pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
-          '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
-    if [[ $cores != 0 ]]; then
-        pats+=("\[smp\] smt: cores=${cores} threads=${cpus}" '\[sh\] smt_place OK')
-    fi
-    if [[ $args == *"-cpu max"* && $arch == x86_64 ]]; then
-        pats+=("\[acpi\] madt cpus=${cpus} .*x2apic=on")
-    fi
-    for pat in "${pats[@]}"; do
-        if ! grep -Eq "${pat}" <<<"${many_out}"; then
-            echo "FAIL (${arch} ${cpus} CPUs): missing expected pattern: ${pat}"
-            echo "${many_out}"
-            exit 1
-        fi
-    done
-    echo "PASS (${arch} ${cpus} CPUs)"
-done <<'ROWS'
-x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
-ROWS
+    smp_many
 fi
 
-echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
+# Root on other disks than virtio; the size of an SD card is a power of two
+while read -r disk opts; do
+echo "=== Testing ${disk} + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+[[ $disk != sdhci ]] || truncate -s 128M build/test-disk.img
+# shellcheck disable=SC2086
+disk_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device nvme,drive=hd0,serial=krnl-nvme \
+    $opts \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-legacy=on \
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 # The NIC is a virtio 1.0 device without legacy registers
@@ -601,13 +640,17 @@ for pat in \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
     '\[sh\] exit 0'
 do
-    if ! grep -Eq "${pat}" <<<"${nvme_out}"; then
-        echo "FAIL (nvme): missing expected pattern: ${pat}"
-        echo "${nvme_out}"
+    if ! grep -Eq "${pat}" <<<"${disk_out}"; then
+        echo "FAIL (${disk}): missing expected pattern: ${pat}"
+        echo "${disk_out}"
         exit 1
     fi
 done
-echo "PASS (nvme)"
+echo "PASS (${disk})"
+done <<'ROWS'
+nvme -device nvme,drive=hd0,serial=krnl-nvme
+sdhci -device sdhci-pci -device sd-card,drive=hd0
+ROWS
 
 # One USB controller serves a keyboard, a mouse, a disk, an Ethernet adapter and a sound card at once
 while read -r hc speed opts; do

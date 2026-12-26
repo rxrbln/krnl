@@ -29,13 +29,14 @@ uint8_t form(uint16_t op, bool code64) {
         if (op == 0x27 || op == 0x2F || op == 0x37 || op == 0x3F) return code64 ? 0 : kKnown;
         return 0;
     }
-    if (op < 0x50) return kKnown;
+    if (op < 0x50) return code64 ? 0 : kKnown;
     if (op < 0x60) return kKnown | kStack;
     if (op >= 0x70 && op < 0x80) return kKnown | kImm8 | kStack;
     if (op >= 0xB0 && op < 0xB8) return kKnown | kImm8 | kByte;
     if (op >= 0xB8 && op < 0xC0) return kKnown | kImmFull;
     switch (op) {
     case 0x60: case 0x61: return code64 ? 0 : kKnown;
+    case 0x63: return code64 ? kKnown | kModrm : 0;
     case 0x68: return kKnown | kImm | kStack;
     case 0x69: return kKnown | kModrm | kImm;
     case 0x6A: return kKnown | kImm8 | kStack;
@@ -54,8 +55,10 @@ uint8_t form(uint16_t op, bool code64) {
     case 0xA8: return kKnown | kImm8 | kByte;
     case 0xA9: return kKnown | kImm;
     case 0xC0: case 0xC1: return kKnown | kModrm | kImm8 | byte;
-    case 0xC2: case 0xCA: return kKnown | kImm16 | kStack;
-    case 0xC3: case 0xC9: case 0xCB: case 0xCF: return kKnown | kStack;
+    case 0xC2: return kKnown | kImm16 | kStack;
+    case 0xCA: return kKnown | kImm16;
+    case 0xC3: case 0xC9: return kKnown | kStack;
+    case 0xCB: case 0xCF: return kKnown;
     case 0xC4: case 0xC5: return code64 ? 0 : kKnown | kModrm;
     case 0xC6: return kKnown | kModrm | kImm8 | kByte;
     case 0xC7: return kKnown | kModrm | kImm;
@@ -74,18 +77,23 @@ uint8_t form(uint16_t op, bool code64) {
     case 0xF6: case 0xF7: case 0xFE: case 0xFF: return kKnown | kModrm | byte;
     default: break;
     }
-    if (op >= (kOp0F | 0x18) && op <= (kOp0F | 0x1F)) return kKnown | kModrm; // PREFETCH / multi-byte NOP
+    if (op >= (kOp0F | 0x10) && op <= (kOp0F | 0x1F)) return kKnown | kModrm; // SSE MOV/UNPCK, PREFETCH, multi-byte NOP
+    if (op >= (kOp0F | 0x28) && op <= (kOp0F | 0x2F)) return kKnown | kModrm; // SSE MOVAP/CVT/COMIS
     if (op >= (kOp0F | 0x40) && op < (kOp0F | 0x50)) return kKnown | kModrm;
+    if (op >= (kOp0F | 0x50) && op <= (kOp0F | 0x6F)) return kKnown | kModrm; // SSE/SSE2 arithmetic & packed ops
+    if (op >= (kOp0F | 0x70) && op <= (kOp0F | 0x73)) return kKnown | kModrm | kImm8; // PSHUF/PSRL/PSRA/PSLL imm8
+    if (op >= (kOp0F | 0x74) && op <= (kOp0F | 0x76)) return kKnown | kModrm; // PCMPEQ
     if (op >= (kOp0F | 0x80) && op < (kOp0F | 0x90)) return kKnown | kImm | kStack;
     if (op >= (kOp0F | 0x90) && op < (kOp0F | 0xA0)) return kKnown | kModrm | kByte;
     if (op >= (kOp0F | 0xC8) && op < (kOp0F | 0xD0)) return kKnown;
+    if (op >= (kOp0F | 0xD1) && op <= (kOp0F | 0xFF)) return kKnown | kModrm; // SSE2 packed integer/MOVQ
     switch (op & 0xFFu) {
-    case 0x00: case 0x01: case 0x02: case 0x03: case 0x20: case 0x21: case 0x22: case 0x23: case 0xAE: case 0xC7: return op & kOp0F ? kKnown | kModrm : 0;
-    case 0x06: case 0x08: case 0x09: case 0x0B: case 0x30: case 0x31: case 0x32: case 0xA2: return op & kOp0F ? kKnown : 0;
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x0D: case 0x20: case 0x21: case 0x22: case 0x23: case 0x7E: case 0x7F: case 0xAE: case 0xB8: case 0xB9: case 0xC7: return op & kOp0F ? kKnown | kModrm : 0;
+    case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0B: case 0x30: case 0x31: case 0x32: case 0x34: case 0x35: case 0x77: case 0xA2: return op & kOp0F ? kKnown : 0;
     case 0xB0: case 0xC0: return op & kOp0F ? kKnown | kModrm | kByte : 0;
     case 0xB1: case 0xC1: return op & kOp0F ? kKnown | kModrm : 0;
     case 0xA0: case 0xA1: case 0xA8: case 0xA9: return op & kOp0F ? kKnown | kStack : 0;
-    case 0xA4: case 0xAC: case 0xBA: return op & kOp0F ? kKnown | kModrm | kImm8 : 0;
+    case 0xA4: case 0xAC: case 0xBA: case 0xC2: case 0xC4: case 0xC5: case 0xC6: return op & kOp0F ? kKnown | kModrm | kImm8 : 0;
     case 0xA3: case 0xA5: case 0xAB: case 0xAD: case 0xAF: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: return op & kOp0F ? kKnown | kModrm : 0;
     default: return 0;
     }
@@ -156,6 +164,7 @@ bool decode(const uint8_t* p, size_t n, uint8_t mode, Insn& in) {
     const uint8_t f = form(in.op, code64);
     if (!(f & kKnown)) return false;
 
+    in.p66 = other_size;
     in.address = code64 ? (other_address ? 4 : 8) : (mode == 4) != other_address ? 4 : 2;
     const uint8_t wide = rex & 8u || (code64 && (f & kStack) && !other_size) ? 8 : (mode != 2) != other_size ? 4 : 2;
     in.size = f & kByte ? 1 : wide;

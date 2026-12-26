@@ -11,20 +11,23 @@ export IR3_FLAGS="-std=c++20 -O2 -g -Wall -Wextra -Werror -ffp-contract=off -fno
 d=gpu/drivers/qcom-adreno
 common="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc $(ls gpu/core/shader/glsl/*.cc | tr '\n' ' ')
       $d/ir3_isa.cc $d/ir3_cg.cc $d/ir3_ra.cc $d/ir3_emit.cc $d/test/ir3_emu.cc"
-srcs="$common $d/cs.cc $d/prog.cc $d/test/ir3_cg_test.cc $d/test/ir3_gfx_test.cc"
-obj() { echo "objs/ir3-cg-test/$(echo "$1" | tr / _).o"; }
-for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-4}" -I{} sh -c '
-    ${CXX:-g++} $IR3_FLAGS -MD -c "{}" -o objs/ir3-cg-test/$(echo "{}" | tr / _).o' || exit 1
-link() { # binary, sources
+objs=""
+for f in $common; do
+    host_obj "$f" ${CXX:-g++} $IR3_FLAGS
+    objs="$objs $host_o"
+done
+cg_objs=$objs gfx_objs=$objs
+for f in $d/cs.cc $d/test/ir3_cg_test.cc; do host_obj "$f" ${CXX:-g++} $IR3_FLAGS; cg_objs="$cg_objs $host_o"; done
+for f in $d/prog.cc $d/test/ir3_gfx_test.cc; do host_obj "$f" ${CXX:-g++} $IR3_FLAGS; gfx_objs="$gfx_objs $host_o"; done
+host_wait || exit 1
+link() { # binary, objects
     bin=objs/ir3-cg-test/$1
     shift
-    objs=""
-    for f in $common "$@"; do objs="$objs $(obj "$f")"; done
     rm -f "$bin"
-    ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o "$bin"
+    ${CXX:-g++} -fsanitize=address,undefined "$@" rivr/build/librivr.a -lpthread -o "$bin"
 }
-link ir3_cg_test $d/cs.cc $d/test/ir3_cg_test.cc || exit 1
-link ir3_gfx_test $d/prog.cc $d/test/ir3_gfx_test.cc || exit 1
+link ir3_cg_test $cg_objs || exit 1
+link ir3_gfx_test $gfx_objs || exit 1
 # rivr targets and the glsl prelude cache live as long as the process
 export ASAN_OPTIONS="detect_leaks=0 ${ASAN_OPTIONS}"
 objs/ir3-cg-test/ir3_gfx_test "$@" & gfx=$!

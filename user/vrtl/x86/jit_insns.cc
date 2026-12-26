@@ -14,13 +14,17 @@ static constexpr uint8_t kAx = 0, kCx = 1, kDx = 2, kSp = 4, kBp = 5, kSi = 6, k
 // Zero extended from the operand's size
 Value Lowering::immediate(const JitInsn& n, uint32_t bytes) {
     if (n.patched && n.in.imm_bytes) {
-        const uint32_t va = _region.base + n.rip + n.in.len - n.in.imm_bytes;
-        if (Jit::direct_field(_shape, va)) {
-            Value v = _b.load(n.in.imm_bytes, _b.op(::Op::Add, _direct_ram, _b.c(va)));
+        const uint64_t va = _region.base + n.rip + n.in.len - n.in.imm_bytes;
+        if (!_mode64 && Jit::direct_field(_shape, va)) {
+            Value v = _b.load(n.in.imm_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
             if (n.in.imm_bytes < bytes) v = _b.sext(v, n.in.imm_bytes);
             return _b.zext(v, bytes);
         }
-        return _b.zext(_b.load(4, _b.word(reinterpret_cast<intptr_t>(&n.in.imm))), bytes);
+        return _b.zext(_b.load(_mode64 ? 8 : 4, _b.word(reinterpret_cast<intptr_t>(&n.in.imm))), bytes);
+    }
+    if (_mode64) {
+        const uint64_t mask = bytes == 8 ? ~0ull : (1ull << (bytes * 8u)) - 1u;
+        return _b.c64(static_cast<uint64_t>(n.in.imm) & mask);
     }
     return _b.c(static_cast<uint32_t>(n.in.imm) & (bytes == 4 ? ~0u : (1u << bytes * 8u) - 1u));
 }
@@ -49,25 +53,35 @@ Value Lowering::count(Value a, uint32_t bytes, bool down, Flags& flags, bool liv
 }
 
 // SHL, SHR and SAR by less than the operand's width
-void Lowering::shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags) {
-    const Value a = get(p, bytes), by = _b.c(n);
+void Lowering::shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags, bool rex) {
+    const Value a = get(p, bytes, rex), by = _b.c(n);
     const bool left = which == 4 || which == 6;
     const Value r = left ? _b.zext(_b.op(::Op::Shl, a, by), bytes) : which == 5 ? _b.op(::Op::ShrL, a, by) : _b.zext(_b.op(::Op::ShrA, _b.sext(a, bytes), by), bytes);
-    put(p, bytes, r);
+    put(p, bytes, r, rex);
     if (live_flags) set_flags({left ? FlagOp::kShl : which == 5 ? FlagOp::kShr : FlagOp::kSar, static_cast<uint8_t>(bytes), a, by, nullptr, r});
 }
 
-// SHLD and SHRD of 32 bits by less
+// SHLD and SHRD of 32 or 64 bits by less
 void Lowering::shift_double(const Insn& in, uint8_t live_flags) {
-    constexpr uint32_t kBytes = 4;
-    const uint32_t n = static_cast<uint32_t>(in.imm) & 31u, rest = 32u - n;
+    const uint32_t bytes = in.size, bits = bytes * 8u;
+    const uint32_t n = static_cast<uint32_t>(in.imm) & (bits - 1u), rest = bits - n;
     const bool right = in.op & 8u;
     const Place p = place(in);
-    const Value a = get(p, kBytes), b = reg(in.reg, kBytes);
+    const Value a = get(p, bytes, in.rex), b = reg(in.reg, bytes, in.rex);
     const Value kept = _b.op(right ? ::Op::ShrL : ::Op::Shl, a, _b.c(n)), moved = _b.op(right ? ::Op::Shl : ::Op::ShrL, b, _b.c(rest));
-    const Value r = _b.zext(_b.op(::Op::Or, kept, moved), kBytes);
-    put(p, kBytes, r);
-    if (live_flags) set_flags({right ? FlagOp::kShrd : FlagOp::kShld, kBytes, a, b, _b.c(n), r});
+    const Value r = _b.zext(_b.op(::Op::Or, kept, moved), bytes);
+    put(p, bytes, r, in.rex);
+    if (live_flags) set_flags({right ? FlagOp::kShrd : FlagOp::kShld, static_cast<uint8_t>(bytes), a, b, _b.c(n), r});
+}
+
+// Signed high-word product (uses native MulHS when target supports FT_MULHS, else MulHU identity)
+Value Lowering::mulhs(Value a, Value b) {
+    if (_has_mulhs) return _b.op(::Op::MulHS, a, b);
+    const Value hu = _b.op(::Op::MulHU, a, b);
+    const uint32_t sh = _b.wide ? 63u : 31u;
+    const Value sa = _b.op(::Op::And, _b.op(::Op::ShrA, a, _b.c(sh)), b);
+    const Value sb = _b.op(::Op::And, _b.op(::Op::ShrA, b, _b.c(sh)), a);
+    return _b.op(::Op::Sub, _b.op(::Op::Sub, hu, sa), sb);
 }
 
 // Two words of 32 bits
@@ -76,7 +90,7 @@ void Lowering::multiply(Value a, Value b, bool sign, Value& low, Value& high) {
         const Value r = sign ? _b.op(::Op::Mul, _b.sext(a, 4), _b.sext(b, 4)) : _b.op(::Op::Mul, a, b);
         low = _b.zext(r, 4), high = _b.op(::Op::ShrL, r, _b.c(32));
     } else {
-        low = _b.op(::Op::Mul, a, b), high = _b.op(sign ? ::Op::MulHS : ::Op::MulHU, a, b);
+        low = _b.op(::Op::Mul, a, b), high = sign ? mulhs(a, b) : _b.op(::Op::MulHU, a, b);
     }
 }
 
@@ -84,7 +98,13 @@ void Lowering::multiply(Value a, Value b, bool sign, Value& low, Value& high) {
 void Lowering::multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags) {
     const uint32_t bytes = in.size;
     Value low = nullptr, more = nullptr;
-    if (bytes == 4) {
+    if (bytes == 8) {
+        low = _b.op(::Op::Mul, a, b);
+        if (live_flags) {
+            const Value high = mulhs(a, b);
+            more = is(::Op::Ne, high, _b.op(::Op::ShrA, low, _b.c(63)));
+        }
+    } else if (bytes == 4) {
         Value high = nullptr;
         multiply(a, b, true, low, high);
         if (live_flags) more = is(::Op::Ne, high, _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4));
@@ -93,7 +113,7 @@ void Lowering::multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags
         low = _b.zext(r, bytes);
         if (live_flags) more = is(::Op::Ne, r, _b.sext(r, bytes));
     }
-    set_reg(in.reg, bytes, low);
+    set_reg(in.reg, bytes, low, in.rex);
     if (live_flags) set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), more, nullptr, nullptr, nullptr});
 }
 
@@ -106,14 +126,14 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         const uint32_t kind = op >> 3;
         const bool to_reg = op & 2u, keeps = kind == 7;
         if (op & 4u) {
-            const Value r = arithmetic(kind, reg(kAx, bytes), immediate(n, bytes), bytes, flags);
-            if (!keeps) set_reg(kAx, bytes, r);
+            const Value r = arithmetic(kind, reg(kAx, bytes, true), immediate(n, bytes), bytes, flags);
+            if (!keeps) set_reg(kAx, bytes, r, true);
         } else {
             const bool is_rmw = !keeps && !to_reg;
             const Value ca = (!is_rmw && _num_hoisted) ? cached_addr(in, bytes, false) : nullptr;
             const Place p = ca ? Place{true, 0, in.seg, nullptr, ca} : place(in, is_rmw ? bytes : 0u);
-            const Value m = get(p, bytes), v = reg(in.reg, bytes), r = to_reg ? arithmetic(kind, v, m, bytes, flags) : arithmetic(kind, m, v, bytes, flags);
-            if (!keeps) to_reg ? set_reg(in.reg, bytes, r) : put(p, bytes, r);
+            const Value m = get(p, bytes, in.rex), v = reg(in.reg, bytes, in.rex), r = to_reg ? arithmetic(kind, v, m, bytes, flags) : arithmetic(kind, m, v, bytes, flags);
+            if (!keeps) to_reg ? set_reg(in.reg, bytes, r, in.rex) : put(p, bytes, r, in.rex);
         }
         if (live_flags) set_flags(flags);
         return true;
@@ -130,25 +150,39 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         Block* const same = _b.block();
         _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + seg_off)), same, retry(), RirBuilder::kLikely);
         _b.bb = same;
-        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
+        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
         return true;
     }
     case 0x8E: {
         constexpr size_t kSegOff[] = {offsetof(abi::x86::VmRegs, es), offsetof(abi::x86::VmRegs, cs), offsetof(abi::x86::VmRegs, ss),
                                       offsetof(abi::x86::VmRegs, ds), offsetof(abi::x86::VmRegs, fs), offsetof(abi::x86::VmRegs, gs)};
         if (which >= 6 || which == 1 || which == 2) return false;
-        const Value sel = get(place(in), 2);
+        const Value sel = get(place(in), 2, in.rex);
         Block* const same = _b.block();
         _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + kSegOff[which])), same, retry(), RirBuilder::kLikely);
         _b.bb = same;
         return true;
     }
-    case 0xEE: case 0xEF: {
-        const Value ok = _b.call(helper(Helper::kPortOut), {_state, reg(kDx, 2), reg(kAx, bytes), _b.c(bytes)}, true);
+    case 0xEC: case 0xED: {
+        const Value ok = _b.call(helper(Helper::kPortIn), {_state, reg(kDx, 2, true), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();
         _b.br(ok, next, fail, RirBuilder::kLikely);
         _b.bb = fail;
-        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(_b.c(n.rip + in.len), false), RirBuilder::kLikely);
+        Block* const done = _b.block();
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), done, RirBuilder::kLikely);
+        _b.bb = done;
+        set_reg(kAx, bytes, kept(bytes, offsetof(JitState, io_val)), true);
+        _b.br(leaving(rip_const(n.rip + in.len), false));
+        _b.bb = next;
+        set_reg(kAx, bytes, kept(bytes, offsetof(JitState, io_val)), true);
+        return true;
+    }
+    case 0xEE: case 0xEF: {
+        const Value ok = _b.call(helper(Helper::kPortOut), {_state, reg(kDx, 2, true), reg(kAx, bytes, true), _b.c(bytes)}, true);
+        Block *const next = _b.block(), *const fail = _b.block();
+        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.bb = fail;
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
         _b.bb = next;
         return true;
     }
@@ -170,176 +204,263 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     }
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
-        set_reg(in.rm, bytes, count(reg(in.rm, bytes), bytes, op & 8u, flags, (live_flags & kCf) != 0));
+        set_reg(in.rm, bytes, count(reg(in.rm, bytes, true), bytes, op & 8u, flags, (live_flags & kCf) != 0), true);
         if (live_flags) set_flags(flags);
         return true;
-    case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: push(bytes, reg(in.rm, bytes)); return true;
+    case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: push(bytes, reg(in.rm, bytes, true)); return true;
     case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
         const Value sp = stack(0), v = load(kSs, sp, bytes);
-        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
-        set_reg(in.rm, bytes, v);
+        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
+        set_reg(in.rm, bytes, v, true);
         return true;
     }
     case 0x60: { // PUSHA / PUSHAD
-        const Value orig_sp = reg(kSp, bytes);
-        for (uint32_t i = 0; i < 8; ++i) push(bytes, i == kSp ? orig_sp : reg(i, bytes));
+        const Value orig_sp = reg(kSp, bytes, true);
+        for (uint32_t i = 0; i < 8; ++i) push(bytes, i == kSp ? orig_sp : reg(i, bytes, true));
         return true;
     }
     case 0x61: { // POPA / POPAD
         for (uint32_t i = 8; i-- > 0;) {
             const Value sp = stack(0), v = load(kSs, sp, bytes);
-            set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
-            if (i != kSp) set_reg(i, bytes, v);
+            set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
+            if (i != kSp) set_reg(i, bytes, v, true);
         }
         return true;
     }
+    case 0x63: {
+        if (!_mode64) return false;
+        const uint32_t from = bytes == 2 ? 2u : 4u;
+        const Value ca = _num_hoisted ? cached_addr(in, from, false) : nullptr;
+        const Value v = ca ? _b.load(from, ca) : get(place(in), from, in.rex);
+        set_reg(in.reg, bytes, bytes == 8 ? _b.sext(v, 4) : v, in.rex);
+        return true;
+    }
     case 0x68: case 0x6A: push(bytes, immediate(n, bytes)); return true;
-    case 0x69: case 0x6B: multiply_low(in, get(place(in), bytes), immediate(n, bytes), live_flags); return true;
+    case 0x69: case 0x6B: multiply_low(in, get(place(in), bytes, in.rex), immediate(n, bytes), live_flags); return true;
     case 0x80: case 0x81: case 0x83: {
         const Place p = place(in, which != 7 ? bytes : 0u);
-        const Value r = arithmetic(which, get(p, bytes), immediate(n, bytes), bytes, flags);
-        if (which != 7) put(p, bytes, r);
+        const Value r = arithmetic(which, get(p, bytes, in.rex), immediate(n, bytes), bytes, flags);
+        if (which != 7) put(p, bytes, r, in.rex);
         if (live_flags) set_flags(flags);
         return true;
     }
     case 0x84: case 0x85:
-        arithmetic(4, get(place(in), bytes), reg(in.reg, bytes), bytes, flags);
+        arithmetic(4, get(place(in), bytes, in.rex), reg(in.reg, bytes, in.rex), bytes, flags);
         if (live_flags) set_flags(flags);
         return true;
     case 0x86: case 0x87: {
         const Place p = place(in, bytes);
-        const Value v = get(p, bytes);
-        put(p, bytes, reg(in.reg, bytes));
-        set_reg(in.reg, bytes, v);
+        const Value v = get(p, bytes, in.rex);
+        put(p, bytes, reg(in.reg, bytes, in.rex), in.rex);
+        set_reg(in.reg, bytes, v, in.rex);
         return true;
     }
     case 0x88: case 0x89: {
-        if (const Value a = cached_addr(in, bytes, true)) _b.store(bytes, a, reg(in.reg, bytes));
-        else put(place(in), bytes, reg(in.reg, bytes));
+        if (const Value a = cached_addr(in, bytes, true)) _b.store(bytes, a, reg(in.reg, bytes, in.rex));
+        else put(place(in), bytes, reg(in.reg, bytes, in.rex), in.rex);
         return true;
     }
     case 0x8A: case 0x8B: {
-        if (const Value a = cached_addr(in, bytes, false)) set_reg(in.reg, bytes, _b.load(bytes, a));
-        else set_reg(in.reg, bytes, get(place(in), bytes));
+        if (const Value a = cached_addr(in, bytes, false)) set_reg(in.reg, bytes, _b.load(bytes, a), in.rex);
+        else set_reg(in.reg, bytes, get(place(in), bytes, in.rex), in.rex);
         return true;
     }
     case 0x8D:
         if (in.mod == 3) return false;
-        set_reg(in.reg, bytes, _b.zext(offset(in), bytes));
+        set_reg(in.reg, bytes, _b.zext(offset(in), bytes), in.rex);
         return true;
     case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: {
         if (in.rm == kAx) return true;
-        const Value v = reg(in.rm, bytes);
-        set_reg(in.rm, bytes, reg(kAx, bytes)), set_reg(kAx, bytes, v);
+        const Value v = reg(in.rm, bytes, true);
+        set_reg(in.rm, bytes, reg(kAx, bytes, true), true), set_reg(kAx, bytes, v, true);
         return true;
     }
-    case 0x98: set_reg(kAx, bytes, _b.zext(_b.sext(reg(kAx, bytes / 2u), bytes / 2u), bytes)); return true;
-    case 0x99: set_reg(kDx, bytes, _b.zext(_b.op(::Op::ShrA, _b.sext(reg(kAx, bytes), bytes), _b.c(31)), bytes)); return true;
+    case 0x98: set_reg(kAx, bytes, _b.zext(_b.sext(reg(kAx, bytes / 2u, true), bytes / 2u), bytes), true); return true;
+    case 0x99: set_reg(kDx, bytes, _b.zext(_b.op(::Op::ShrA, _b.sext(reg(kAx, bytes, true), bytes), _b.c(_b.wide ? 63u : 31u)), bytes), true); return true;
+    case 0x9C: { // PUSHFQ (64-bit mode)
+        if (!_mode64) return false;
+        sync_flags();
+        if (_uses_flags || _writes_flags) {
+            Block *const settle = _b.block(), *const go = _b.block();
+            _b.br(is(::Op::Ne, load_flag_slot(0), _b.c(0)), settle, go, 1);
+            _b.bb = settle;
+            _b.call(helper(Helper::kCondition), {_state, _b.c(0)}, true);
+            store_flag_slot(0, _b.c(0));
+            _b.br(go);
+            _b.bb = go;
+        }
+        _env.flags = {}, _env.flags_dirty = false;
+        push(bytes, _b.op(::Op::And, kept(bytes, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags)), _b.c64(~hw::kEflagsVm)));
+        return true;
+    }
+    case 0x9D: { // POPFQ (64-bit mode, ring 0, TF=0 fast path)
+        if (!_mode64) return false;
+        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
+        const Value sp = stack(0), v = load(kSs, sp, bytes);
+        const Value ok = _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, _b.op(::Op::And, v, _b.c64(hw::kEflagsTf)), _b.c64(0)));
+        Block* const fast = _b.block();
+        _b.br(ok, fast, retry(), RirBuilder::kLikely);
+        _b.bb = fast;
+        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
+        constexpr uint64_t kMay = 0x247FD5ull; // Alu::kAll | TF | IF | DF | NT | IOPL | AC | ID
+        const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+        keep(bytes, rf, _b.op(::Op::Or, _b.op(::Op::And, kept(bytes, rf), _b.c64(~kMay)), _b.op(::Op::And, v, _b.c64(kMay))));
+        set_flags({});
+        return true;
+    }
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
         const Value at = offset(in);
-        if (op & 2u) store(in.seg, at, bytes, reg(kAx, bytes));
-        else set_reg(kAx, bytes, load(in.seg, at, bytes));
+        if (op & 2u) store(in.seg, at, bytes, reg(kAx, bytes, true));
+        else set_reg(kAx, bytes, load(in.seg, at, bytes), true);
         return true;
     }
     case 0xA4: case 0xA5: case 0xAA: case 0xAB: {
-        if ((in.rep && in.rep != 0xF3) || bytes > 4) return false;
+        if ((in.rep && in.rep != 0xF3) || bytes > gpr_bytes()) return false;
         const bool from = (op & 0xFEu) == 0xA4;
-        if (from) keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi), gpr(kSi));
-        else keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rax), gpr(kAx));
-        keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), gpr(kDi));
-        if (in.rep) keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx), gpr(kCx));
+        const uint32_t gb = gpr_bytes();
+        if (from) keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi), gpr(kSi));
+        else keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rax), gpr(kAx));
+        keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), gpr(kDi));
+        if (in.rep) keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx), gpr(kCx));
         const Value ok = _b.call(helper(Helper::kRepString), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
-        set_reg(kDi, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi)));
-        if (from) set_reg(kSi, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)));
-        if (in.rep) set_reg(kCx, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx)));
+        set_reg(kDi, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi)), true);
+        if (from) set_reg(kSi, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)), true);
+        if (in.rep) set_reg(kCx, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx)), true);
         Block *const next = _b.block(), *const fail = _b.block();
         _b.br(ok, next, fail, RirBuilder::kLikely);
         _b.bb = fail;
-        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(_b.c(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
         _b.bb = next;
         for (AddrCache& c : _env.addrs) c = AddrCache{};
         return true;
     }
     case 0xA8: case 0xA9:
-        arithmetic(4, reg(kAx, bytes), immediate(n, bytes), bytes, flags);
+        arithmetic(4, reg(kAx, bytes, true), immediate(n, bytes), bytes, flags);
         if (live_flags) set_flags(flags);
         return true;
     case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
-    case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: set_reg(in.rm, bytes, immediate(n, bytes)); return true;
+    case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: set_reg(in.rm, bytes, immediate(n, bytes), in.rex); return true;
     case 0xC0: case 0xC1: case 0xD0: case 0xD1: {
-        const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(in.imm) & 31u : 1u;
+        const uint32_t smask = bytes == 8 ? 63u : 31u;
+        const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(in.imm) & smask : 1u;
         if (n.patched) return false;
         if ((which == 0 || which == 1) && flags_dead) {
             const uint32_t w = bytes * 8u, rot = by % w;
             if (rot) {
                 const uint32_t left = which == 0 ? rot : w - rot;
                 const Place p = place(in);
-                const Value a = get(p, bytes);
+                const Value a = get(p, bytes, in.rex);
                 const Value r = _b.zext(_b.op(::Op::Or, _b.op(::Op::Shl, a, _b.c(left)), _b.op(::Op::ShrL, a, _b.c(w - left))), bytes);
-                put(p, bytes, r);
+                put(p, bytes, r, in.rex);
             }
             return true;
         }
         if (which < 4 || by == 0 || by >= bytes * 8u) return false;
-        shift(which, place(in), bytes, by, live_flags);
+        shift(which, place(in), bytes, by, live_flags, in.rex);
         return true;
     }
     case 0xD2: case 0xD3: {
-        if (!flags_dead || which < 4 || bytes != 4) return false;
-        const Place p = place(in);
-        const Value a = get(p, 4), by = _b.op(::Op::And, reg(kCx, 1), _b.c(31));
+        if ((which == 0 || which == 1) && flags_dead && (bytes == 4 || bytes == 8)) {
+            const uint32_t bits = bytes * 8u;
+            const Place p = place(in, bytes);
+            const Value a = get(p, bytes, in.rex), by = _b.op(::Op::And, reg(kCx, 1, true), _b.c(bits - 1u));
+            const Value left = which == 0 ? by : _b.op(::Op::Sub, _b.c(bits), by);
+            const Value right = _b.op(::Op::Sub, _b.c(bits), left);
+            const Value rot = _b.zext(_b.op(::Op::Or, _b.op(::Op::Shl, a, left), _b.op(::Op::ShrL, a, right)), bytes);
+            put(p, bytes, _b.select(is(::Op::Eq, by, _b.c(0)), a, rot), in.rex);
+            return true;
+        }
+        if (which < 4) return false;
+        if (bytes != 4 && bytes != 8) {
+            if (!flags_dead) return false;
+            const uint32_t bits = bytes * 8u;
+            const Place p = place(in, bytes);
+            const Value a = get(p, bytes, in.rex), by = _b.op(::Op::And, reg(kCx, 1, true), _b.c(31u));
+            const bool left = which == 4 || which == 6;
+            const Value sh = left ? _b.zext(_b.op(::Op::Shl, a, by), bytes)
+                                  : which == 5 ? _b.op(::Op::ShrL, a, by) : _b.zext(_b.op(::Op::ShrA, _b.sext(a, bytes), by), bytes);
+            const Value ov = which == 7 ? _b.zext(_b.op(::Op::ShrA, _b.sext(a, bytes), _b.c(bits - 1u)), bytes) : _b.c(0);
+            put(p, bytes, _b.select(is(::Op::LtU, by, _b.c(bits)), sh, ov), in.rex);
+            return true;
+        }
+        const Place p = place(in, bytes);
+        const Value a = get(p, bytes, in.rex), by = _b.op(::Op::And, reg(kCx, 1, true), _b.c(bytes == 8 ? 63u : 31u));
         const bool left = which == 4 || which == 6;
-        const Value r = left ? _b.zext(_b.op(::Op::Shl, a, by), 4)
-                             : which == 5 ? _b.op(::Op::ShrL, a, by) : _b.zext(_b.op(::Op::ShrA, _b.sext(a, 4), by), 4);
-        put(p, 4, r);
+        const Value r = left ? _b.zext(_b.op(::Op::Shl, a, by), bytes)
+                             : which == 5 ? _b.op(::Op::ShrL, a, by) : _b.zext(_b.op(::Op::ShrA, _b.sext(a, bytes), by), bytes);
+        put(p, bytes, r, in.rex);
+        if (live_flags) {
+            flush_flags();
+            Block *const nz = _b.block(), *const done = _b.block();
+            _b.br(is(::Op::Ne, by, _b.c(0)), nz, done, RirBuilder::kLikely);
+            _b.bb = nz;
+            const FlagOp fop = left ? FlagOp::kShl : which == 5 ? FlagOp::kShr : FlagOp::kSar;
+            store_flag_slot(0, _b.c(static_cast<uint32_t>(fop) | (bytes << 8)));
+            store_flag_slot(1, a);
+            store_flag_slot(2, by);
+            _b.br(done);
+            _b.bb = done;
+            _env.flags = {};
+            _env.flags_dirty = false;
+        }
         return true;
     }
     case 0xC6: case 0xC7:
         if (which) return false;
         if (const Value a = cached_addr(in, bytes, true)) _b.store(bytes, a, immediate(n, bytes));
-        else put(place(in), bytes, immediate(n, bytes));
+        else put(place(in), bytes, immediate(n, bytes), in.rex);
         return true;
     case 0xC9: {
         const Value sp = _b.zext(gpr(kBp), _shape.stack), v = load(kSs, sp, bytes);
-        set_reg(kSp, _shape.stack, _b.zext(_b.op(::Op::Add, sp, _b.c(bytes)), _shape.stack));
-        set_reg(kBp, bytes, v);
+        set_reg(kSp, _shape.stack, _b.zext(_b.op(::Op::Add, sp, _b.c(bytes)), _shape.stack), true);
+        set_reg(kBp, bytes, v, true);
         return true;
     }
     case 0xF6: case 0xF7: {
         if (which < 2) {
-            arithmetic(4, get(place(in), bytes), immediate(n, bytes), bytes, flags);
+            arithmetic(4, get(place(in), bytes, in.rex), immediate(n, bytes), bytes, flags);
             if (live_flags) set_flags(flags);
             return true;
         }
         if (which < 4) {
             const Place p = place(in, bytes);
-            const Value v = get(p, bytes);
+            const Value v = get(p, bytes, in.rex);
             if (which == 2) {
-                put(p, bytes, _b.zext(_b.op(::Op::Not, v), bytes));
+                put(p, bytes, _b.zext(_b.op(::Op::Not, v), bytes), in.rex);
                 return true;
             }
-            put(p, bytes, arithmetic(5, _b.c(0), v, bytes, flags));
+            put(p, bytes, arithmetic(5, _b.c(0), v, bytes, flags), in.rex);
             if (live_flags) set_flags(flags);
             return true;
         }
-        if (bytes != 4) return false;
-        if (which <= 5) {
+        if (which <= 5 && (bytes == 4 || bytes == 8)) {
+            if (bytes == 8) {
+                const Value a = reg(kAx, 8, true), b = get(place(in), 8, in.rex);
+                const Value low = _b.op(::Op::Mul, a, b);
+                const Value high = which == 5 ? mulhs(a, b) : _b.op(::Op::MulHU, a, b);
+                set_reg(kAx, 8, low, true), set_reg(kDx, 8, high, true);
+                if (live_flags) {
+                    const Value expected = which == 4 ? _b.c64(0) : _b.op(::Op::ShrA, low, _b.c(63));
+                    set_flags({FlagOp::kProduct, 8, is(::Op::Ne, high, expected), nullptr, nullptr, nullptr});
+                }
+                return true;
+            }
             Value low = nullptr, high = nullptr;
-            multiply(reg(kAx, 4), get(place(in), 4), which == 5, low, high);
-            set_reg(kAx, 4, low), set_reg(kDx, 4, high);
+            multiply(reg(kAx, 4, true), get(place(in), 4, in.rex), which == 5, low, high);
+            set_reg(kAx, 4, low, true), set_reg(kDx, 4, high, true);
             if (live_flags) {
                 const Value expected = which == 4 ? _b.c(0) : _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4);
                 set_flags({FlagOp::kProduct, 4, is(::Op::Ne, high, expected), nullptr, nullptr, nullptr});
             }
             return true;
         }
-        if (!_b.wide) return false;
+        if (bytes != 4 || !_b.wide) return false;
         // 32-bit DIV/IDIV on 64-bit host: EDX:EAX / divisor -> EAX = q, EDX = r; retry on div-by-zero or overflow.
-        const Value div_raw = get(place(in), 4);
+        const Value div_raw = get(place(in), 4, in.rex);
         Block* const nz = _b.block();
         _b.br(is(::Op::Eq, div_raw, _b.c(0)), retry(), nz, 1);
         _b.bb = nz;
-        const Value num = _b.op(::Op::Or, reg(kAx, 4), _b.op(::Op::Shl, reg(kDx, 4), _b.c(32)));
+        const Value num = _b.op(::Op::Or, reg(kAx, 4, true), _b.op(::Op::Shl, reg(kDx, 4, true), _b.c(32)));
         const bool sign = which == 7;
         const Value den = sign ? _b.sext(div_raw, 4) : div_raw;
         if (sign) {
@@ -355,8 +476,8 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         _b.br(fits, ok, retry(), RirBuilder::kLikely);
         _b.bb = ok;
         const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
-        set_reg(kAx, 4, _b.zext(q, 4));
-        set_reg(kDx, 4, _b.zext(r, 4));
+        set_reg(kAx, 4, _b.zext(q, 4), true);
+        set_reg(kDx, 4, _b.zext(r, 4), true);
         return true;
     }
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
@@ -364,12 +485,12 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0xFE: case 0xFF: {
         const Place p = place(in, which < 2 ? bytes : 0u);
         if (which < 2) {
-            put(p, bytes, count(get(p, bytes), bytes, which == 1, flags, (live_flags & kCf) != 0));
+            put(p, bytes, count(get(p, bytes, in.rex), bytes, which == 1, flags, (live_flags & kCf) != 0), in.rex);
             if (live_flags) set_flags(flags);
             return true;
         }
         if (which != 6 || op == 0xFE) return false;
-        push(bytes, get(p, bytes));
+        push(bytes, get(p, bytes, in.rex));
         return true;
     }
     default: return false;
@@ -381,39 +502,57 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     const uint32_t op = in.op & 0xFFu, bytes = in.size;
     if ((op & 0xF0u) == 0x90) {
         const Place p = place(in);
-        put(p, 1, condition(op & 15u));
+        put(p, 1, condition(op & 15u), in.rex);
         return true;
     }
     if ((op & 0xF0u) == 0x40) {
-        const Value v = get(place(in), bytes);
-        set_reg(in.reg, bytes, _b.select(condition(op & 15u), v, reg(in.reg, bytes)));
+        const Value v = get(place(in), bytes, in.rex);
+        set_reg(in.reg, bytes, _b.select(condition(op & 15u), v, reg(in.reg, bytes, in.rex)), in.rex);
         return true;
     }
-    if ((op & 0xF8u) == 0xC8 && bytes == 4) {
-        set_reg(in.rm, bytes, _b.op(::Op::Bswap, gpr(in.rm), 32));
+    if ((op & 0xF8u) == 0xC8 && (bytes == 4 || bytes == 8)) {
+        set_reg(in.rm, bytes, _b.op(::Op::Bswap, reg(in.rm, bytes, true), bytes * 8), true);
         return true;
     }
     switch (op) {
     case 0x01: {
-        if (in.mod == 3 || (in.reg & 7u) != 7) return false;
+        if ((in.reg & 7u) != 7) return false;
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
         _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
         _b.bb = ring0;
+        if (in.mod == 3) {
+            if (!_mode64 || (in.rm & 7u) != 0) return false; // SWAPGS
+            const size_t gs_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, gs) + offsetof(abi::x86::VmSeg, base);
+            const size_t kgs_off = offsetof(JitState, kernel_gs_base);
+            const Value a = kept(8, gs_off), b = kept(8, kgs_off);
+            keep(8, gs_off, b);
+            keep(8, kgs_off, a);
+            for (AddrCache& c : _env.addrs)
+                if (c.seg == kGs) c = AddrCache{};
+            return true;
+        }
         const Value ok = _b.call(helper(Helper::kInvlpg), {_state, _b.c(in.seg), offset(in)}, true);
         Block* const cont = _b.block();
-        _b.br(ok, cont, leaving(_b.c(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.br(ok, cont, leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
         _b.bb = cont;
         for (AddrCache& c : _env.addrs) c = AddrCache{};
         return true;
     }
     case 0x20: {
-        if (in.mod != 3 || (in.reg & 7u) != 2) return false;
+        if (in.mod != 3 || in.reg != 2) return false;
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
         _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
         _b.bb = ring0;
-        set_reg(in.rm, 4, kept(4, offsetof(JitState, cr2)));
+        set_reg(in.rm, gpr_bytes(), kept(gpr_bytes(), offsetof(JitState, cr2)), true);
+        return true;
+    }
+    case 0x31: {
+        if (!_b.wide) return false;
+        const Value tsc = _b.call(helper(Helper::kRdtsc), {_state}, true);
+        set_reg(kAx, 4, _b.zext(tsc, 4), true);
+        set_reg(kDx, 4, _b.op(::Op::ShrL, tsc, _b.c(32)), true);
         return true;
     }
     case 0xA0: case 0xA8: {
@@ -427,63 +566,444 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         Block* const same = _b.block();
         _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + off)), same, retry(), RirBuilder::kLikely);
         _b.bb = same;
-        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
+        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
         return true;
     }
     case 0xA4: case 0xAC:
-        if (n.patched || bytes != 4 || !(in.imm & 31)) return false;
+        if (n.patched || (bytes != 4 && bytes != 8) || !(in.imm & (bytes * 8u - 1u))) return false;
         shift_double(in, live_flags);
         return true;
     case 0xA5: case 0xAD: {
-        if (live_flags || bytes != 4) return false;
+        if (live_flags || (bytes != 4 && bytes != 8)) return false;
+        const uint32_t bits = bytes * 8u;
         const Place p = place(in);
-        const Value a = get(p, 4), b = reg(in.reg, 4), cnt = _b.op(::Op::And, reg(kCx, 1), _b.c(31));
+        const Value a = get(p, bytes, in.rex), b = reg(in.reg, bytes, in.rex), cnt = _b.op(::Op::And, reg(kCx, 1, true), _b.c(bits - 1u));
         const bool right = op & 8u;
         const Value kept = _b.op(right ? ::Op::ShrL : ::Op::Shl, a, cnt);
-        const Value inv = _b.op(::Op::Sub, _b.c(32), cnt);
+        const Value inv = _b.op(::Op::Sub, _b.c(bits), cnt);
         const Value moved = _b.select(is(::Op::Eq, cnt, _b.c(0)), _b.c(0), _b.op(right ? ::Op::Shl : ::Op::ShrL, b, inv));
-        put(p, 4, _b.zext(_b.op(::Op::Or, kept, moved), 4));
+        put(p, bytes, _b.zext(_b.op(::Op::Or, kept, moved), bytes), in.rex);
         return true;
     }
     case 0xA3: case 0xAB: case 0xB3: case 0xBB: case 0xBA: {
-        // BT / BTS / BTR / BTC for register operands (or imm8 on memory) when flags are dead or only CF needed
-        if (in.mod != 3 || bytes != 4) return false;
+        // BT / BTS / BTR / BTC for register operands when flags are dead or only CF needed
+        if (in.mod != 3 || (bytes != 2 && bytes != 4 && bytes != 8)) return false;
         const uint32_t kind = op == 0xBA ? (in.reg & 7u) : ((op - 0xA3u) >> 3) + 4u;
         if (kind < 4 || kind > 7) return false;
         if (live_flags & ~kCf) return false;
-        const Value a = reg(in.rm, 4);
-        const Value bit = op == 0xBA ? _b.c(static_cast<uint32_t>(in.imm) & 31u) : _b.op(::Op::And, reg(in.reg, 4), _b.c(31));
+        const uint32_t bmask = bytes * 8u - 1u;
+        const Value a = reg(in.rm, bytes, in.rex);
+        const Value bit = op == 0xBA ? _b.c(static_cast<uint32_t>(in.imm) & bmask) : _b.op(::Op::And, reg(in.reg, bytes, in.rex), _b.c(bmask));
         const Value mask = _b.op(::Op::Shl, _b.c(1), bit);
-        if (kind == 5) set_reg(in.rm, 4, _b.op(::Op::Or, a, mask));
-        else if (kind == 6) set_reg(in.rm, 4, _b.op(::Op::And, a, _b.zext(_b.op(::Op::Not, mask), 4)));
-        else if (kind == 7) set_reg(in.rm, 4, _b.op(::Op::Xor, a, mask));
+        if (kind == 5) set_reg(in.rm, bytes, _b.zext(_b.op(::Op::Or, a, mask), bytes), in.rex);
+        else if (kind == 6) set_reg(in.rm, bytes, _b.op(::Op::And, a, _b.zext(_b.op(::Op::Not, mask), bytes)), in.rex);
+        else if (kind == 7) set_reg(in.rm, bytes, _b.zext(_b.op(::Op::Xor, a, mask), bytes), in.rex);
         if (live_flags) {
             const Value cf = _b.op(::Op::And, _b.op(::Op::ShrL, a, bit), _b.c(1));
-            set_flags({FlagOp::kProduct, 4, cf, nullptr, nullptr, nullptr});
+            set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), cf, nullptr, nullptr, nullptr});
         }
         return true;
     }
+    case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+        return true;
+    case 0xAE:
+        return in.mod == 3;
+    case 0xB0: case 0xB1: { // CMPXCHG
+        const Place p = place(in, bytes);
+        const Value dst = get(p, bytes, in.rex), acc = reg(kAx, bytes, in.rex), old_ax = gpr(kAx);
+        Flags flags{};
+        arithmetic(7, acc, dst, bytes, flags);
+        if (live_flags) set_flags(flags);
+        const Value eq = is(::Op::Eq, acc, dst);
+        if (p.memory) {
+            Block *const hit = _b.block(), *const done = _b.block();
+            _b.br(eq, hit, done, RirBuilder::kLikely);
+            _b.bb = hit;
+            put(p, bytes, reg(in.reg, bytes, in.rex), in.rex);
+            _b.br(done);
+            _b.bb = done;
+        } else {
+            put(p, bytes, _b.select(eq, reg(in.reg, bytes, in.rex), dst), in.rex);
+        }
+        Value ax_miss = dst;
+        if (bytes < 4) {
+            const uint64_t keep_m = ~((1ull << (bytes * 8u)) - 1u);
+            ax_miss = _b.op(::Op::Or, _b.op(::Op::And, old_ax, _mode64 ? _b.c64(keep_m) : _b.c(static_cast<uint32_t>(keep_m))), dst);
+        } else if (bytes == 4 && _mode64) {
+            ax_miss = _b.zext(dst, 4);
+        }
+        set_reg(kAx, gpr_bytes(), _b.select(eq, old_ax, ax_miss), true);
+        return true;
+    }
+    case 0xC0: case 0xC1: { // XADD
+        const Place p = place(in, bytes);
+        const Value dst = get(p, bytes, in.rex), src = reg(in.reg, bytes, in.rex);
+        Flags flags{};
+        const Value sum = arithmetic(0, dst, src, bytes, flags);
+        put(p, bytes, sum, in.rex);
+        set_reg(in.reg, bytes, dst, in.rex);
+        if (live_flags) set_flags(flags);
+        return true;
+    }
     case 0xAF: {
-        const Value m = get(place(in), bytes);
-        multiply_low(in, reg(in.reg, bytes), m, live_flags);
+        const Value m = get(place(in), bytes, in.rex);
+        multiply_low(in, reg(in.reg, bytes, in.rex), m, live_flags);
         return true;
     }
     case 0xB6: case 0xB7: case 0xBE: case 0xBF: {
         const uint32_t from = op & 1u ? 2 : 1;
         const Value ca = _num_hoisted ? cached_addr(in, from, false) : nullptr;
-        const Value v = ca ? _b.load(from, ca) : get(place(in), from);
-        set_reg(in.reg, bytes, op & 8u ? _b.zext(_b.sext(v, from), bytes) : v);
+        const Value v = ca ? _b.load(from, ca) : get(place(in), from, in.rex);
+        set_reg(in.reg, bytes, op & 8u ? _b.zext(_b.sext(v, from), bytes) : v, in.rex);
         return true;
     }
     case 0xBC: case 0xBD: {
-        if (live_flags || bytes != 4) return false;
-        const Value v = get(place(in), 4);
-        const Value bit = op == 0xBC ? _b.op(::Op::Ctz, v, 32) : _b.op(::Op::Sub, _b.c(31), _b.op(::Op::Clz, v, 32));
-        set_reg(in.reg, 4, _b.select(is(::Op::Ne, v, _b.c(0)), bit, reg(in.reg, 4)));
+        if (live_flags || (bytes != 4 && bytes != 8)) return false;
+        const uint32_t bits = bytes * 8u;
+        const Value v = get(place(in), bytes, in.rex);
+        const Value bit = op == 0xBC ? _b.op(::Op::Ctz, v, bits)
+                                     : (in.rep == 0xF3 ? _b.op(::Op::Clz, v, bits) : _b.op(::Op::Sub, _b.c(bits - 1u), _b.op(::Op::Clz, v, bits)));
+        const Value zres = in.rep == 0xF3 ? _b.c(bits) : gpr(in.reg);
+        set_reg(in.reg, gpr_bytes(), _b.select(is(::Op::Ne, v, _b.c(0)), _b.zext(bit, bytes), zres), true);
         return true;
+    }
+    default: return (_shape.direct & 8u) && plain_sse(n);
+    }
+}
+
+bool Lowering::supports_sse(const Insn& in) const {
+    const uint32_t op = in.op & 0xFFu;
+    const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
+    if (f2 || f3) {
+        if (op == 0x2C) return _b.wide || in.size != 8;
+        return op == 0x10 || op == 0x11 || op == 0x2A || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5A || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F ||
+               (f3 && _mode64 && (op == 0x6F || op == 0x7E || op == 0x7F));
+    }
+    if (op == 0x2E || op == 0x2F) return true;
+    if ((op == 0x57 || (p66 && op == 0xEF)) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
+    if (!_mode64) return false;
+    if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 || (op >= 0x54 && op <= 0x57) || (p66 && (op == 0x6F || op == 0x7F))) return true;
+    if (!p66) return false;
+    switch (op) {
+    case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6A: // PUNPCK*
+    case 0x6E: case 0x7E: case 0xD6: // MOVD / MOVQ
+    case 0x70: // PSHUFD
+    case 0x74: case 0x75: case 0x76: // PCMPEQB / W / D
+    case 0xD4: case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE: // PADD / PSUB B/W/D/Q
+    case 0xDA: case 0xDE: // PMINUB / PMAXUB
+    case 0xDB: case 0xDF: case 0xEB: case 0xEF: // PAND / PANDN / POR / PXOR
+        return true;
+    case 0xD7: return in.mod == 3; // PMOVMSKB
+    case 0x72: return in.mod == 3 && ((in.reg & 7u) == 2 || (in.reg & 7u) == 4 || (in.reg & 7u) == 6); // PSRLD/PSRAD/PSLLD imm8
+    case 0x73: {
+        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
+        return in.mod == 3 && (sub == 3 || sub == 7) && (cnt == 4 || cnt == 8); // PSRLDQ / PSLLDQ 4 or 8
     }
     default: return false;
     }
+}
+
+bool Lowering::plain_sse(const JitInsn& n) {
+    const Insn& in = n.in;
+    if (!supports_sse(in)) return false;
+    const uint32_t op = in.op & 0xFFu, r = in.reg & 15u, rm = in.rm & 15u;
+    const bool mem = in.mod != 3, f2 = in.rep == 0xF2, f3 = in.rep == 0xF3;
+    auto xmm_off = [](uint32_t idx) { return offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + (idx & 15u) * 16u; };
+    auto xmm_ptr = [&](uint32_t idx) { return _b.at(_state, static_cast<uint32_t>(xmm_off(idx))); };
+    auto xmm_sd = [&](uint32_t idx) { return _xmm_slot[idx & 15u] ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
+    auto zero_q = [&](size_t off) {
+        if (_b.wide) keep(8, off, _b.c64(0));
+        else keep(4, off, _b.c(0)), keep(4, off + 4u, _b.c(0));
+    };
+
+    if ((f2 || f3) && op != 0x6F && op != 0x7E && op != 0x7F) {
+        const uint32_t fb = f2 ? 8u : 4u;
+        const u8 fty = f2 ? IT_F64 : IT_F32;
+        auto dst_fp = [&](uint32_t idx) { return f2 ? xmm_sd(idx) : xmm_ptr(idx); };
+        auto load_fp = [&] {
+            if (!mem) return _b.fload(fb, dst_fp(rm));
+            return f2 ? load_f64(in.seg, offset(in)) : _b.fload(4, access(in.seg, offset(in), 4, false, retry()));
+        };
+        if (op == 0x10) { // MOVSD / MOVSS load
+            const Value v = load_fp();
+            _b.fstore(fb, dst_fp(r), v);
+            if (mem) {
+                if (f3) keep(4, xmm_off(r) + 4u, _b.c(0));
+                zero_q(xmm_off(r) + 8u);
+            }
+            return true;
+        }
+        if (op == 0x11) { // MOVSD / MOVSS store
+            const Value v = _b.fload(fb, dst_fp(r));
+            if (mem) {
+                if (f2) store_f64(in.seg, offset(in), v);
+                else _b.fstore(4, access(in.seg, offset(in), 4, true, retry()), v);
+            } else {
+                _b.fstore(fb, dst_fp(rm), v);
+            }
+            return true;
+        }
+        if (op == 0x2A) { // CVTSI2SD / CVTSI2SS
+            const uint32_t bytes = in.size == 8 ? 8u : 4u;
+            const Value iv = get(place(in), bytes, in.rex);
+            _b.fstore(fb, dst_fp(r), _b.itof(bytes == 8 ? iv : _b.sext(iv, 4), fty));
+            return true;
+        }
+        if (op == 0x2C) { // CVTTSD2SI / CVTTSS2SI
+            const uint32_t bytes = in.size == 8 ? 8u : 4u;
+            const Value v = load_fp();
+            const Value lo = f2 ? _b.f64(bytes == 8 ? static_cast<int64_t>(0xC3E0000000000000ull) : static_cast<int64_t>(0xC1E0000000000000ull))
+                                : _b.f32(bytes == 8 ? static_cast<int32_t>(0xDF000000u) : static_cast<int32_t>(0xCF000000u));
+            const Value hi = f2 ? _b.f64(bytes == 8 ? static_cast<int64_t>(0x43E0000000000000ull) : static_cast<int64_t>(0x41E0000000000000ull))
+                                : _b.f32(bytes == 8 ? static_cast<int32_t>(0x5F000000u) : static_cast<int32_t>(0x4F000000u));
+            const Value ok = _b.op(::Op::And, _b.fcmp(::Op::FLe, lo, v), _b.fcmp(::Op::FLt, v, hi));
+            const Value indef = bytes == 8 ? _b.c64(0x8000000000000000ull) : _b.c(0x80000000u);
+            set_reg(in.reg, bytes, _b.select(ok, _b.ftoi(v, bytes), indef), in.rex);
+            return true;
+        }
+        if (op == 0x5A) { // CVTSD2SS (F2) / CVTSS2SD (F3)
+            const Value v = load_fp();
+            _b.fstore(f2 ? 4u : 8u, xmm_ptr(r), _b.fconv(f2 ? IT_F32 : IT_F64, v));
+            return true;
+        }
+        const Value b = load_fp();
+        Value res = nullptr;
+        if (op == 0x51) {
+            res = _b.funary(::Op::FSqrt, b, fty);
+        } else {
+            const Value a = _b.fload(fb, dst_fp(r));
+            const ::Op fo = op == 0x58 ? ::Op::FAdd : op == 0x59 ? ::Op::FMul : op == 0x5C ? ::Op::FSub :
+                            op == 0x5D ? ::Op::FMin : op == 0x5E ? ::Op::FDiv : ::Op::FMax;
+            res = _b.fop(fo, a, b, fty);
+        }
+        _b.fstore(fb, dst_fp(r), res);
+        return true;
+    }
+    if (op == 0x2E || op == 0x2F) { // UCOMISD/SS / COMISD/SS
+        const bool is_sd = in.p66;
+        const Value a = _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(r) : xmm_ptr(r));
+        const Value b = mem ? (is_sd ? load_f64(in.seg, offset(in)) : _b.fload(4, access(in.seg, offset(in), 4, false, retry())))
+                            : _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(rm) : xmm_ptr(rm));
+        const Value lt = _b.fcmp(::Op::FLt, a, b);
+        const Value eq = _b.fcmp(::Op::FEq, a, b);
+        const Value gt = _b.fcmp(::Op::FLt, b, a);
+        const Value un = _b.op(::Op::Xor, _b.op(::Op::Or, _b.op(::Op::Or, lt, eq), gt), _b.c(1));
+        const Value cf = _b.op(::Op::Or, lt, un);
+        const Value zf = _b.op(::Op::Or, eq, un);
+        const Value fl = _b.op(::Op::Or, _b.op(::Op::Or, cf, _b.op(::Op::Shl, zf, _b.c(6))), _b.op(::Op::Shl, un, _b.c(2)));
+        const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+        keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
+        set_flags({});
+        return true;
+    }
+    if ((op == 0x57 || op == 0xEF) && !mem && r == rm) { // XORPS/PD / PXOR self-zero
+        if (_xmm_slot[r]) _b.fstore(8, _xmm_slot[r], _b.f64(0));
+        else zero_q(xmm_off(r));
+        zero_q(xmm_off(r) + 8u);
+        return true;
+    }
+    if (op == 0x74 || op == 0x75 || op == 0x76) { // PCMPEQB / W / D (64-bit SWAR)
+        if (!mem && r == rm) {
+            keep(8, xmm_off(r), _b.c64(~0ull));
+            keep(8, xmm_off(r) + 8u, _b.c64(~0ull));
+            return true;
+        }
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const uint32_t shift = op == 0x74 ? 7u : op == 0x75 ? 15u : 31u;
+        const uint64_t mask = op == 0x74 ? 0x7F7F7F7F7F7F7F7Full : op == 0x75 ? 0x7FFF7FFF7FFF7FFFull : 0x7FFFFFFF7FFFFFFFull;
+        const Value vm = _b.c64(mask), vhi = _b.c64(~mask);
+        auto cmp = [&](Value a, Value b) {
+            const Value x = _b.op(::Op::Xor, a, b);
+            const Value nz = _b.op(::Op::And, _b.op(::Op::Or, _b.op(::Op::Add, _b.op(::Op::And, x, vm), vm), x), vhi);
+            const Value eq = _b.op(::Op::Xor, nz, vhi);
+            return _b.op(::Op::Or, _b.op(::Op::Sub, eq, _b.op(::Op::ShrL, eq, _b.c(shift))), eq);
+        };
+        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
+        keep(8, xmm_off(r), cmp(kept(8, xmm_off(r)), slo));
+        keep(8, xmm_off(r) + 8u, cmp(kept(8, xmm_off(r) + 8u), shi));
+        return true;
+    }
+    if (op == 0xD7) { // PMOVMSKB (SWAR sign-bit gather)
+        auto gather = [&](Value q) {
+            const Value s = _b.op(::Op::And, q, _b.c64(0x8080808080808080ull));
+            return _b.op(::Op::ShrL, _b.op(::Op::Mul, s, _b.c64(0x0002040810204081ull)), _b.c(56));
+        };
+        const Value lo = gather(kept(8, xmm_off(rm))), hi = gather(kept(8, xmm_off(rm) + 8u));
+        set_reg(in.reg, 4, _b.op(::Op::Or, lo, _b.op(::Op::Shl, hi, _b.c(8))), in.rex);
+        return true;
+    }
+    if (op == 0x70) { // PSHUFD
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
+        const Value w[4] = {_b.zext(slo, 4), _b.op(::Op::ShrL, slo, _b.c(32)), _b.zext(shi, 4), _b.op(::Op::ShrL, shi, _b.c(32))};
+        const uint32_t imm = static_cast<uint32_t>(in.imm) & 0xFFu;
+        keep(8, xmm_off(r), _b.op(::Op::Or, w[imm & 3u], _b.op(::Op::Shl, w[(imm >> 2) & 3u], _b.c(32))));
+        keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, w[(imm >> 4) & 3u], _b.op(::Op::Shl, w[(imm >> 6) & 3u], _b.c(32))));
+        return true;
+    }
+    if (op == 0x6E || op == 0x7E || op == 0xD6) { // MOVD / MOVQ
+        if (f3 && op == 0x7E) { // MOVQ xmm, xmm/m64
+            const Value v = mem ? _b.load(8, access(in.seg, offset(in), 8, false, retry())) : kept(8, xmm_off(rm));
+            keep(8, xmm_off(r), v);
+            keep(8, xmm_off(r) + 8u, _b.c64(0));
+            return true;
+        }
+        if (op == 0xD6) { // MOVQ xmm/m64, xmm
+            const Value v = kept(8, xmm_off(r));
+            if (mem) _b.store(8, access(in.seg, offset(in), 8, true, retry()), v);
+            else keep(8, xmm_off(rm), v), keep(8, xmm_off(rm) + 8u, _b.c64(0));
+            return true;
+        }
+        const uint32_t bytes = in.size == 8 ? 8u : 4u;
+        if (op == 0x6E) {
+            const Value v = get(place(in), bytes, in.rex);
+            keep(8, xmm_off(r), bytes == 8 ? v : _b.zext(v, 4));
+            keep(8, xmm_off(r) + 8u, _b.c64(0));
+        } else {
+            put(place(in), bytes, kept(bytes, xmm_off(r)), in.rex);
+        }
+        return true;
+    }
+    if (op == 0xDB || op == 0xDF || op == 0xEB || op == 0xEF || (op >= 0x54 && op <= 0x57)) { // PAND / PANDN / POR / PXOR / AND / ANDN / OR / XOR PS/PD
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
+        const Value alo = kept(8, xmm_off(r)), ahi = kept(8, xmm_off(r) + 8u);
+        auto comb = [&](Value a, Value b) {
+            if (op == 0xDF || op == 0x55) return _b.op(::Op::And, _b.op(::Op::Not, a), b);
+            return _b.op((op == 0xDB || op == 0x54) ? ::Op::And : (op == 0xEB || op == 0x56) ? ::Op::Or : ::Op::Xor, a, b);
+        };
+        keep(8, xmm_off(r), comb(alo, slo));
+        keep(8, xmm_off(r) + 8u, comb(ahi, shi));
+        return true;
+    }
+    if (op == 0xD4 || op == 0xFB || (op >= 0xF8 && op <= 0xFE)) { // PADD / PSUB B/W/D/Q (64-bit SWAR)
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const bool is_add = op == 0xD4 || op >= 0xFC;
+        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
+        const Value alo = kept(8, xmm_off(r)), ahi = kept(8, xmm_off(r) + 8u);
+        if (op == 0xD4 || op == 0xFB) {
+            const ::Op ao = is_add ? ::Op::Add : ::Op::Sub;
+            keep(8, xmm_off(r), _b.op(ao, alo, slo));
+            keep(8, xmm_off(r) + 8u, _b.op(ao, ahi, shi));
+        } else if (op == 0xFA || op == 0xFE) {
+            const ::Op ao = is_add ? ::Op::Add : ::Op::Sub;
+            auto pair32 = [&](Value a, Value b) {
+                const Value lo = _b.zext(_b.op(ao, a, b), 4);
+                const Value hi = _b.op(::Op::Shl, _b.op(ao, _b.op(::Op::ShrL, a, _b.c(32)), _b.op(::Op::ShrL, b, _b.c(32))), _b.c(32));
+                return _b.op(::Op::Or, lo, hi);
+            };
+            keep(8, xmm_off(r), pair32(alo, slo));
+            keep(8, xmm_off(r) + 8u, pair32(ahi, shi));
+        } else {
+            const uint64_t mask = (op == 0xFC || op == 0xF8) ? 0x7F7F7F7F7F7F7F7Full : 0x7FFF7FFF7FFF7FFFull;
+            const Value vm = _b.c64(mask), vhi = _b.c64(~mask);
+            auto lane = [&](Value a, Value b) {
+                if (is_add) return _b.op(::Op::Xor, _b.op(::Op::Add, _b.op(::Op::And, a, vm), _b.op(::Op::And, b, vm)), _b.op(::Op::And, _b.op(::Op::Xor, a, b), vhi));
+                return _b.op(::Op::Xor, _b.op(::Op::Sub, _b.op(::Op::Or, a, vhi), _b.op(::Op::And, b, vm)), _b.op(::Op::And, _b.op(::Op::Xor, a, _b.op(::Op::Not, b)), vhi));
+            };
+            keep(8, xmm_off(r), lane(alo, slo));
+            keep(8, xmm_off(r) + 8u, lane(ahi, shi));
+        }
+        return true;
+    }
+    if (op == 0xDA || op == 0xDE) { // PMINUB / PMAXUB (64-bit SWAR)
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value vm = _b.c64(0x7F7F7F7F7F7F7F7Full), vhi = _b.c64(0x8080808080808080ull);
+        auto minmax = [&](Value a, Value b) {
+            const Value d = _b.op(::Op::Sub, _b.op(::Op::Or, a, vhi), _b.op(::Op::And, b, vm));
+            const Value lt = _b.op(::Op::And, _b.op(::Op::Or, _b.op(::Op::And, _b.op(::Op::Not, a), b), _b.op(::Op::And, _b.op(::Op::Not, _b.op(::Op::Xor, a, b)), _b.op(::Op::Not, d))), vhi);
+            const Value mask = _b.op(::Op::Or, _b.op(::Op::Sub, lt, _b.op(::Op::ShrL, lt, _b.c(7))), lt);
+            return _b.op(::Op::Xor, op == 0xDA ? b : a, _b.op(::Op::And, _b.op(::Op::Xor, a, b), mask));
+        };
+        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
+        keep(8, xmm_off(r), minmax(kept(8, xmm_off(r)), slo));
+        keep(8, xmm_off(r) + 8u, minmax(kept(8, xmm_off(r) + 8u), shi));
+        return true;
+    }
+    if (op == 0x60 || op == 0x68 || op == 0x61 || op == 0x69 || op == 0x62 || op == 0x6A) { // PUNPCK* (64-bit SWAR)
+        const uint32_t half = (op & 8u) ? 8u : 0u;
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value a = kept(8, xmm_off(r) + half), b = _b.load(8, _b.at(src, half));
+        const Value alo = _b.zext(a, 4), blo = _b.zext(b, 4);
+        const Value ahi = _b.op(::Op::ShrL, a, _b.c(32)), bhi = _b.op(::Op::ShrL, b, _b.c(32));
+        if ((op & 3u) == 0) { // PUNPCKLBW / HBW
+            auto spread8 = [&](Value v) {
+                v = _b.op(::Op::And, _b.op(::Op::Or, v, _b.op(::Op::Shl, v, _b.c(16))), _b.c64(0x0000FFFF0000FFFFull));
+                return _b.op(::Op::And, _b.op(::Op::Or, v, _b.op(::Op::Shl, v, _b.c(8))), _b.c64(0x00FF00FF00FF00FFull));
+            };
+            keep(8, xmm_off(r), _b.op(::Op::Or, spread8(alo), _b.op(::Op::Shl, spread8(blo), _b.c(8))));
+            keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, spread8(ahi), _b.op(::Op::Shl, spread8(bhi), _b.c(8))));
+        } else if ((op & 3u) == 1) { // PUNPCKLWD / HWD
+            auto spread16 = [&](Value v) {
+                return _b.op(::Op::And, _b.op(::Op::Or, v, _b.op(::Op::Shl, v, _b.c(16))), _b.c64(0x0000FFFF0000FFFFull));
+            };
+            keep(8, xmm_off(r), _b.op(::Op::Or, spread16(alo), _b.op(::Op::Shl, spread16(blo), _b.c(16))));
+            keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, spread16(ahi), _b.op(::Op::Shl, spread16(bhi), _b.c(16))));
+        } else { // PUNPCKLDQ / HDQ
+            keep(8, xmm_off(r), _b.op(::Op::Or, alo, _b.op(::Op::Shl, blo, _b.c(32))));
+            keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, ahi, _b.op(::Op::Shl, bhi, _b.c(32))));
+        }
+        return true;
+    }
+    if (op == 0x72) { // PSRLD / PSRAD / PSLLD imm8
+        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
+        const Value dst = xmm_ptr(rm);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Value v = _b.load(4, _b.at(dst, i * 4u));
+            Value res = nullptr;
+            if (sub == 2) res = cnt >= 32 ? _b.c(0) : _b.op(::Op::ShrL, v, _b.c(cnt));
+            else if (sub == 4) res = _b.zext(_b.op(::Op::ShrA, _b.sext(v, 4), _b.c(cnt >= 32 ? 31u : cnt)), 4);
+            else res = cnt >= 32 ? _b.c(0) : _b.zext(_b.op(::Op::Shl, v, _b.c(cnt)), 4);
+            _b.store(4, _b.at(dst, i * 4u), res);
+        }
+        return true;
+    }
+    if (op == 0x73) { // PSRLDQ / PSLLDQ 4 or 8
+        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
+        const size_t off = xmm_off(rm);
+        if (cnt == 8) {
+            if (sub == 3) keep(8, off, kept(8, off + 8u)), keep(8, off + 8u, _b.c64(0));
+            else keep(8, off + 8u, kept(8, off)), keep(8, off, _b.c64(0));
+        } else {
+            if (sub == 3) {
+                const Value v1 = kept(4, off + 4u), v2 = kept(4, off + 8u), v3 = kept(4, off + 12u);
+                keep(4, off, v1), keep(4, off + 4u, v2), keep(4, off + 8u, v3), keep(4, off + 12u, _b.c(0));
+            } else {
+                const Value v0 = kept(4, off), v1 = kept(4, off + 4u), v2 = kept(4, off + 8u);
+                keep(4, off + 12u, v2), keep(4, off + 8u, v1), keep(4, off + 4u, v0), keep(4, off, _b.c(0));
+            }
+        }
+        return true;
+    }
+    // 16-byte MOVUPS / MOVAPS / MOVAPD / MOVDQA / MOVDQU (64-bit mode)
+    const bool is_store = op == 0x11 || op == 0x29 || op == 0x7F;
+    if (!mem && (op == 0x28 || op == 0x29) && (_xmm_slot[r] || _xmm_slot[rm])) {
+        const uint32_t dst = is_store ? rm : r, src = is_store ? r : rm;
+        _b.fstore(8, xmm_sd(dst), _b.fload(8, xmm_sd(src)));
+        keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
+        return true;
+    }
+    if (is_store) {
+        const Value lo = kept(8, xmm_off(r)), hi = kept(8, xmm_off(r) + 8u);
+        if (mem) {
+            const Value addr = access(in.seg, offset(in), 16, true, retry());
+            _b.store(8, addr, lo);
+            _b.store(8, _b.at(addr, 8), hi);
+        } else {
+            keep(8, xmm_off(rm), lo);
+            keep(8, xmm_off(rm) + 8u, hi);
+        }
+    } else {
+        if (mem) {
+            const Value addr = access(in.seg, offset(in), 16, false, retry());
+            keep(8, xmm_off(r), _b.load(8, addr));
+            keep(8, xmm_off(r) + 8u, _b.load(8, _b.at(addr, 8)));
+        } else {
+            keep(8, xmm_off(r), kept(8, xmm_off(rm)));
+            keep(8, xmm_off(r) + 8u, kept(8, xmm_off(rm) + 8u));
+        }
+    }
+    return true;
 }
 
 bool Lowering::supports_x87(const Insn& in) {
@@ -496,14 +1016,14 @@ bool Lowering::supports_x87(const Insn& in) {
         if (r <= 1) return true;
         {
             const uint32_t sub = r << 3 | rm;
-            return sub == 0x10 || sub == 0x20 || sub == 0x21 || sub == 0x24 || sub == 0x28 || sub == 0x2E || sub == 0x3A;
+            return sub == 0x10 || sub == 0x20 || sub == 0x21 || sub == 0x24 || (sub >= 0x28 && sub <= 0x2E) || sub == 0x3A;
         }
     case 0xDA: return mem || (r == 5 && rm == 1);
-    case 0xDB: return mem && r == 0;
+    case 0xDB: return (mem && r == 0) || (!mem && (r == 5 || r == 6));
     case 0xDC: return mem || (r != 2 && r != 3);
     case 0xDD: return mem ? (r == 0 || r == 2 || r == 3) : (r >= 2 && r <= 5);
     case 0xDE: return mem || (r == 3 && rm == 1) || (r != 2 && r != 3);
-    case 0xDF: return (mem && r == 0) || (!mem && r == 4 && rm == 0);
+    case 0xDF: return (mem && r == 0) || (!mem && ((r == 4 && rm == 0) || r == 5 || r == 6));
     default: return false;
     }
 }
@@ -603,6 +1123,11 @@ bool Lowering::plain_x87(const JitInsn& n) {
             case 0x21: x87_set(0, _b.funary(::Op::FAbs, x87_get(0))); break;
             case 0x24: x87_cmp(x87_get(0), _b.f64(0)); break;
             case 0x28: x87_push(_b.f64(0x3FF0000000000000LL)); break;
+            case 0x29: x87_push(_b.f64(0x400A934F0979A371LL)); break; // log2(10)
+            case 0x2A: x87_push(_b.f64(0x3FF71547652B82FELL)); break; // log2(e)
+            case 0x2B: x87_push(_b.f64(0x400921FB54442D18LL)); break; // pi
+            case 0x2C: x87_push(_b.f64(0x3FD34413509F79FFLL)); break; // log10(2)
+            case 0x2D: x87_push(_b.f64(0x3FE62E42FEFA39EFLL)); break; // ln(2)
             case 0x2E: x87_push(_b.f64(0)); break;
             case 0x3A: x87_set(0, _b.funary(::Op::FSqrt, x87_get(0))); break;
             default: return false;
@@ -624,7 +1149,18 @@ bool Lowering::plain_x87(const JitInsn& n) {
         }
         return true;
     case 0xDB:
-        x87_push(ld_i32());
+        if (mem) {
+            x87_push(ld_i32());
+        } else { // FUCOMI / FCOMI
+            const Value a = x87_get(0), b = x87_get(rm);
+            const Value lt = _b.fcmp(::Op::FLt, a, b), eq = _b.fcmp(::Op::FEq, a, b), gt = _b.fcmp(::Op::FLt, b, a);
+            const Value un = _b.op(::Op::Xor, _b.op(::Op::Or, _b.op(::Op::Or, lt, eq), gt), _b.c(1));
+            const Value cf = _b.op(::Op::Or, lt, un), zf = _b.op(::Op::Or, eq, un);
+            const Value fl = _b.op(::Op::Or, _b.op(::Op::Or, cf, _b.op(::Op::Shl, zf, _b.c(6))), _b.op(::Op::Shl, un, _b.c(2)));
+            const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+            keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
+            set_flags({});
+        }
         return true;
     case 0xDC:
         if (mem) {
@@ -676,9 +1212,19 @@ bool Lowering::plain_x87(const JitInsn& n) {
     case 0xDF:
         if (mem) {
             x87_push(ld_i16());
-        } else { // FNSTSW AX
+        } else if (r == 4) { // FNSTSW AX
             sync_x87_top();
             set_reg(kAx, 2, kept(2, offsetof(JitState, x87) + offsetof(X87, sw)));
+        } else { // FUCOMIP / FCOMIP
+            const Value a = x87_get(0), b = x87_get(rm);
+            const Value lt = _b.fcmp(::Op::FLt, a, b), eq = _b.fcmp(::Op::FEq, a, b), gt = _b.fcmp(::Op::FLt, b, a);
+            const Value un = _b.op(::Op::Xor, _b.op(::Op::Or, _b.op(::Op::Or, lt, eq), gt), _b.c(1));
+            const Value cf = _b.op(::Op::Or, lt, un), zf = _b.op(::Op::Or, eq, un);
+            const Value fl = _b.op(::Op::Or, _b.op(::Op::Or, cf, _b.op(::Op::Shl, zf, _b.c(6))), _b.op(::Op::Shl, un, _b.c(2)));
+            const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+            keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
+            set_flags({});
+            x87_pop();
         }
         return true;
     default: return false;

@@ -31,7 +31,8 @@ bool bring_up(abi::IoRing& ring, FbDev& display, Device& d) {
     if (!usr::find_platform_dev(ring, abi::kPlatformBcmV3d, gpu)) return false;
     d.ring = &ring, d.display = &display;
     d.soc = soc_of(gpu.compat);
-    if (!d.soc || !gpu.mmio_va || gpu.mmio_size < d.soc->window) return fail(ring, "unknown device window");
+    if (!d.soc) return false; // another generation: bcm-vc4
+    if (!gpu.mmio_va || gpu.mmio_size < d.soc->window) return fail(ring, "unknown device window");
     if (!usr::find_platform_dev(ring, abi::kPlatformBcmPm, pm) || !pm.mmio_va || pm.mmio_size < d.soc->pm_grafx + 4u)
         return fail(ring, "no power manager");
     if (d.soc->fw_clock && (!usr::find_platform_dev(ring, abi::kPlatformBcmVc4Disp, mbox) || !mbox.mmio_va))

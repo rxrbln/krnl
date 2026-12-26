@@ -1,4 +1,4 @@
-// Validation and relocation of the x86_64 image built by scripts/mk_bzimage64.py.
+// Validation of the x86 images built by scripts/mk_bzimage{32,64}.py and relocation of the 64-bit one.
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
@@ -27,30 +27,48 @@ inline uint32_t word(const uint8_t* p) {
     return value;
 }
 
-// Check accidental corruption of both setup and payload before stopping devices.
-inline bool valid(uint8_t* image, uint32_t len, uint32_t image_end) {
+// The setup header and the end of the image in memory, which both formats have
+inline bool header_ok(const uint8_t* image, uint32_t len, uint32_t image_end) {
     if (len <= kSetup + 0x1000 || len > (128u << 20)) return false;
     const uint32_t bytes = len - kSetup;
-    if (image[hw::kHdrSetupSects] != 2 || image[hw::kHdrBootFlag] != 0x55 || image[hw::kHdrBootFlag + 1u] != 0xaa ||
-        word(image + hw::kHdrMagic) != hw::kHdrMagicValue || word(image + hw::kHdrSysSize) != (bytes + 15) / 16) return false;
+    return image[hw::kHdrSetupSects] == 2 && image[hw::kHdrBootFlag] == 0x55 && image[hw::kHdrBootFlag + 1u] == 0xaa &&
+           word(image + hw::kHdrMagic) == hw::kHdrMagicValue && word(image + hw::kHdrSysSize) == (bytes + 15) / 16 &&
+           word(image + kManifest + 8) == image_end && image_end >= kBase + bytes && !(image_end & 4095);
+}
+
+inline bool checksum_ok(uint8_t* image, uint32_t len) {
+    uint8_t* at = image + kManifest + 16;
+    const uint32_t checksum = word(at);
+    memset(at, 0, sizeof(checksum));
+    const bool ok = checksum == adler32(image, len);
+    memcpy(at, &checksum, sizeof(checksum));
+    return ok;
+}
+
+// The 32-bit image runs only at kBase.
+inline bool valid32(uint8_t* image, uint32_t len, uint32_t image_end) {
+    if (!header_ok(image, len, image_end)) return false;
+    const uint32_t bytes = len - kSetup, entry = word(image + hw::kHdrCode32);
+    return entry >= kBase + 0x80 && entry < kBase + bytes && equal(image + kManifest, "KRNLFB32", 8) &&
+           word(image + kManifest + 12) == bytes && checksum_ok(image, len);
+}
+
+// Check accidental corruption of both setup and payload before stopping devices.
+inline bool valid(uint8_t* image, uint32_t len, uint32_t image_end) {
+    if (!header_ok(image, len, image_end)) return false;
+    const uint32_t bytes = len - kSetup;
     const uint32_t entry = word(image + hw::kHdrCode32);
     if (entry < kBase + 0x1000 || entry >= kBase + bytes) return false;
 
-    uint8_t* manifest = image + kManifest;
-    if (!equal(manifest, "KRNLFB01", 8) || word(manifest + 8) != image_end ||
-        image_end < kBase + bytes || (image_end & 4095)) return false;
+    const uint8_t* manifest = image + kManifest;
+    if (!equal(manifest, "KRNLFB01", 8)) return false;
 
     // Match the BSS range actually used by bzimage_entry_32.
     const uint32_t offset = word(manifest + 12);
     if (offset < 0x1000 || offset > bytes - 32) return false;
     const uint64_t expected[] = {0x4B524E4C425A3634ULL, (kBase + bytes + 3u) & ~3u, image_end, image_end};
     if (!equal(image + kSetup + offset, expected, sizeof(expected))) return false;
-
-    const uint32_t checksum = word(manifest + 16);
-    memset(manifest + 16, 0, sizeof(checksum));
-    const bool ok = checksum == adler32(image, len);
-    memcpy(manifest + 16, &checksum, sizeof(checksum));
-    return ok;
+    return checksum_ok(image, len);
 }
 
 // Apply linker fixups to the private copy only. The PE directory contains

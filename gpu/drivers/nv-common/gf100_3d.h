@@ -1099,6 +1099,7 @@ inline void caps(abi::PipeCaps& c, uint32_t units) {
     c.features2 = abi::kPipeFeat2MirrorClamp | abi::kPipeFeat2SrgbRender; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc, Mesa nvc0)
     c.features2 |= abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats; // Mesa nvc0: depth_bounds_test, PIPELINE_STATISTICS
     c.features2 |= abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.samples_bits = 32; // per report; intervals sum in 64 bits
     // Mesa nvc0: 1024 threads, 48 KiB shared; storage buffers by the c[0] table of the SM20 contract
     c.features |= abi::kPipeFeatCompute;

@@ -24,6 +24,7 @@ struct Builder {
     IRFunc* f;
     Block* bb;
     bool big_endian;
+    bool fminmax; // FT_FMINMAX: scalar FMin and FMax, else compares and selects
 
     ::Inst* add(::Inst* i) {
         bb->insts.push(i);
@@ -37,6 +38,16 @@ struct Builder {
     }
     ::Inst* op1(::Op op, u8 ty, ::Inst* a) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a)); }
     ::Inst* op2(::Op op, u8 ty, ::Inst* a, ::Inst* b) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a, b)); }
+    // a < b ? a : b and b < a ? a : b, as FMin and FMax of x86 and of the vector units
+    ::Inst* fmin(::Inst* a, ::Inst* b) {
+        return fminmax ? op2(::Op::FMin, IT_F32, a, b) : fpick(op2(::Op::FLt, IT_W, a, b), a, b);
+    }
+    ::Inst* fmax(::Inst* a, ::Inst* b) {
+        return fminmax ? op2(::Op::FMax, IT_F32, a, b) : fpick(op2(::Op::FLt, IT_W, b, a), a, b);
+    }
+    ::Inst* fpick(::Inst* c, ::Inst* a, ::Inst* b) {
+        return op1(::Op::Bitcast, IT_F32, select(c, op1(::Op::Bitcast, IT_W, a), op1(::Op::Bitcast, IT_W, b)));
+    }
     ::Inst* ptrAdd(::Inst* base, i64 off) { return off == 0 ? base : op2(::Op::Add, IT_W, base, c64(off)); }
     ::Inst* loadRaw(u8 ty, u8 size, ::Inst* addr, bool sign = false) {
         ::Inst* i = f->newInst(::Op::Load, ty, bb, IRFunc::zeroLoc, addr);
@@ -105,7 +116,7 @@ struct Builder {
     }
     // NaN gives 0, as fmath::clamp
     ::Inst* clamp01(::Inst* fv) {
-        return op2(::Op::FMin, IT_F32, op2(::Op::FMax, IT_F32, fv, cf32(0.0f)), cf32(1.0f));
+        return fmin(fmax(fv, cf32(0.0f)), cf32(1.0f));
     }
     // round(c * (2^bits - 1)) of c in [0, 1] as unorm(): c * 2^bits - c with c * 2^bits = xi + xf exact,
     // so the result is xi, one more when xf - c >= 1/2, one less when xf - c < -1/2 (both compares exact)
@@ -178,7 +189,7 @@ static ::Inst* emit_blend_factor(Builder& B, PipeBlendFactor bf, int c, ::Inst* 
     case PipeBlendFactor::kConstAlpha: return bc[3];
     case PipeBlendFactor::kOneMinusConstAlpha: return B.op2(::Op::FSub, IT_F32, one, bc[3]);
     case PipeBlendFactor::kSrcAlphaSaturate:
-        return c == 3 ? one : B.op2(::Op::FMin, IT_F32, s[3], B.op2(::Op::FSub, IT_F32, one, d[3]));
+        return c == 3 ? one : B.fmin(s[3], B.op2(::Op::FSub, IT_F32, one, d[3]));
     case PipeBlendFactor::kSrc1Color: return s1[c];
     case PipeBlendFactor::kOneMinusSrc1Color: return B.op2(::Op::FSub, IT_F32, one, s1[c]);
     case PipeBlendFactor::kSrc1Alpha: return s1[3];
@@ -193,8 +204,8 @@ static ::Inst* emit_blend_eq(Builder& B, PipeBlendEq eq, ::Inst* s, ::Inst* sf, 
         return B.op2(::Op::FSub, IT_F32, B.op2(::Op::FMul, IT_F32, s, sf), B.op2(::Op::FMul, IT_F32, d, df));
     case PipeBlendEq::kReverseSubtract:
         return B.op2(::Op::FSub, IT_F32, B.op2(::Op::FMul, IT_F32, d, df), B.op2(::Op::FMul, IT_F32, s, sf));
-    case PipeBlendEq::kMin: return B.op2(::Op::FMin, IT_F32, s, d);
-    case PipeBlendEq::kMax: return B.op2(::Op::FMax, IT_F32, s, d);
+    case PipeBlendEq::kMin: return B.fmin(s, d);
+    case PipeBlendEq::kMax: return B.fmax(s, d);
     default:
         return B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, s, sf), B.op2(::Op::FMul, IT_F32, d, df));
     }
@@ -218,7 +229,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         f->nparams = 6;
         M.funcs.push(f);
         Block* bEntry = f->newBlock(nullptr);
-        Builder B{f, bEntry, false};
+        Builder B{f, bEntry, false, (T.features & FT_FMINMAX) != 0};
         ::Inst* pxBase = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
         pxBase->imm = 1;
         ::Inst* pitchArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -275,7 +286,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
     const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && full && !T.bigEndian;
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, T.bigEndian};
+    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
 
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     rtPtr->imm = 0;
@@ -486,7 +497,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     M.funcs.push(f);
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, T.bigEndian};
+    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
 
     ::Inst* dsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     dsPtr->imm = 0;
@@ -664,7 +675,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     return true;
 }
 
-static JitCache gRtCache, gRtGroupCache, gDsCache, gInterpCache, gTex2dCache, gVFetchCache;
+static JitCache gRtCache, gRtGroupCache, gDsCache, gInterpCache, gVFetchCache;
+static JitCache gTex2dCache{true}; // bilinear taps with fused multiply-adds: docs/sw-pipe.md "Conformance"
 
 static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     uint32_t bytes = 0, comps = 0;
@@ -698,7 +710,7 @@ static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     Block* bNext = f->newBlock(nullptr);
     Block* bExit = f->newBlock(nullptr);
 
-    Builder B{f, bEntry, T.bigEndian};
+    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
 
@@ -777,7 +789,7 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
     Block* bBody = f->newBlock(nullptr);
     Block* bExit = f->newBlock(nullptr);
 
-    Builder B{f, bEntry, T.bigEndian};
+    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
 
@@ -903,7 +915,7 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
     M.funcs.push(f);
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, T.bigEndian};
+    Builder B{f, bEntry, T.bigEndian, (T.features & FT_FMINMAX) != 0};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
 
@@ -1014,7 +1026,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     const bool needSrc1 = blendEn && (uses_src1(b.src_rgb) || uses_src1(b.dst_rgb) || uses_src1(b.src_a) || uses_src1(b.dst_a));
 
     Block* bEntry = f->newBlock(nullptr);
-    Builder B{f, bEntry, false};
+    Builder B{f, bEntry, false, (T.features & FT_FMINMAX) != 0};
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); rtPtr->imm = 0;
     ::Inst* xsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); xsPtr->imm = 1;
     ::Inst* ysPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); ysPtr->imm = 2;

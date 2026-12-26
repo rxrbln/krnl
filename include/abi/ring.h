@@ -22,7 +22,7 @@ inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at
                                                 // returns that, too, see usr::ipc_recv()
 inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeout wakes no idle CPU, it waits for one that has work
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
-inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
+inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, of any length while there is a free run
 inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
 inline constexpr uint32_t kShmPrivate = 4u; // kShmCreate: no implicit grant to a server's last client
 inline constexpr uint32_t kShmLazy = 8u; // kShmCreate: zeroed pages come with their first use, by a process or a VM; kAdvDontNeed gives them back
@@ -31,6 +31,7 @@ inline constexpr uint32_t kShmPageBusy = 2u; // kShmUnmap: query only, is a file
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
 inline constexpr uint32_t kDmaWc = 1u << 2; // kDmaAlloc op_flags: map write-combining/uncached for DMA coherence
+inline constexpr uint32_t kDmaUncached = 1u << 3; // kDmaAlloc op_flags: never cached, for descriptors; some CPUs cache write-combining memory
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {

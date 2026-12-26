@@ -9,6 +9,7 @@
 namespace abi {
 
 // kDevMap op_flags, requires kCapSuper: maps device or firmware memory uncached.
+// The video BIOS of a PC, 0xC0000 to 0xDFFFF, needs only kCapConsole.
 // aux[0] = physical address, aux[1] = bytes, addr/len = uint64_t address in the caller's space.
 // kErrPerm for memory that the kernel manages.
 inline constexpr uint32_t kDevMapPhys = 13;

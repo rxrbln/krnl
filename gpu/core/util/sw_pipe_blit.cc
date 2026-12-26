@@ -283,7 +283,12 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                         int64_t{b.dst[2]} - b.dst[0] != int64_t{b.src[0]} - b.src[2];
     const bool scaled_y = int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[3]} - b.src[1] &&
                           int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[1]} - b.src[3];
-    const bool linear = color && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y);
+    const bool zlin = color && b.filter == abi::PipeFilter::kLinear && b.src1 && b.zw > 0.0f;
+    if (zlin && (b.src1->fmt != src.fmt || b.src1->pitch != src.pitch || b.src1->samples != 1 || src.samples != 1 ||
+                 b.src1->width != src.width || b.src1->height != src.height))
+        return false;
+    if (int32_t w1, h1; zlin && (!surface_extent(*b.src1, vram_size, sbpp, w1, h1) || w1 != sw || h1 != sh)) return false;
+    const bool linear = color && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y || zlin);
     const UnpackFn unpack = color ? unpack_fn(src.fmt) : nullptr;
     float probe[4] = {};
     uint8_t tmp[16];
@@ -291,7 +296,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
     // Fast path for unscaled, non-mirrored same-format raw color blits using SIMD MemCopy JIT,
     // and scaled / format-converting color blits via sw2d::composite (4-core SMP + rivr JIT).
-    if (color && ns == 1 && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
+    if (color && ns == 1 && !zlin && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
         if (raw && !scaled && !scaled_y && b.dst[2] > b.dst[0] && b.src[2] > b.src[0] &&
             b.dst[3] > b.dst[1] && b.src[3] > b.src[1]) {
             const int64_t sx0 = floor_i64(ax.at(x0)), sy0 = floor_i64(ay.at(y0));
@@ -356,9 +361,10 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     } else if (zs && !zconv && !(b.mask & abi::kPipeBlitDepth) && !(dst.fmt == PipeFmt::kS8Uint && (b.mask & abi::kPipeBlitStencil))) {
         return true;
     }
-    auto texel = [&](int64_t x, int64_t y, float o[4]) {
+    const uint8_t* const sb1 = zlin ? mem_at(static_cast<const uint8_t*>(vram), b.src1->mem.vram) : nullptr;
+    auto texel = [&](const uint8_t* base, int64_t x, int64_t y, float o[4]) {
         x = x < 0 ? 0 : (x >= sw ? sw - 1 : x), y = y < 0 ? 0 : (y >= sh ? sh - 1 : y);
-        unpack(sb + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
+        unpack(base + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
     };
     for (int32_t y = wy0; y < wy1; ++y) {
         const double fy = ay.at(y);
@@ -401,11 +407,20 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                     const int64_t lx = floor_i64(ux), ly = floor_i64(uy);
                     const float fax = static_cast<float>(ux - static_cast<double>(lx));
                     const float fay = static_cast<float>(uy - static_cast<double>(ly));
-                    float t00[4], t10[4], t01[4], t11[4];
-                    texel(lx, ly, t00), texel(lx + 1, ly, t10), texel(lx, ly + 1, t01), texel(lx + 1, ly + 1, t11);
-                    for (int k = 0; k < 4; ++k) {
-                        const float top = t00[k] + (t10[k] - t00[k]) * fax, bot = t01[k] + (t11[k] - t01[k]) * fax;
-                        c[k] = top + (bot - top) * fay;
+                    auto bilinear = [&](const uint8_t* base, float o[4]) {
+                        float t00[4], t10[4], t01[4], t11[4];
+                        texel(base, lx, ly, t00), texel(base, lx + 1, ly, t10);
+                        texel(base, lx, ly + 1, t01), texel(base, lx + 1, ly + 1, t11);
+                        for (int k = 0; k < 4; ++k) {
+                            const float top = t00[k] + (t10[k] - t00[k]) * fax, bot = t01[k] + (t11[k] - t01[k]) * fax;
+                            o[k] = top + (bot - top) * fay;
+                        }
+                    };
+                    bilinear(sb, c);
+                    if (zlin) {
+                        float c1[4];
+                        bilinear(sb1, c1);
+                        for (int k = 0; k < 4; ++k) c[k] += (c1[k] - c[k]) * b.zw;
                     }
                 } else {
                     unpack(s, c);

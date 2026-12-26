@@ -47,8 +47,9 @@ struct R300Pipe {
     uint8_t hiz_dir = 0; // 0: not chosen yet, 1: HiZ holds maxima (LESS, LEQUAL), 2: minima (GREATER, GEQUAL)
     // programmable draws: the vertices of the CPU's vertex stage, and those sent in window space
     fallback::Output fallback;
-    gpu::Vec<uint32_t> verts, line_ends; // window space vertices of a draw; the moved ends of a line
-    gpu::Vec<uint32_t> faces; // runs of verts: first vertex << 2 | 0 facing from the SU, 1 front, 2 back (outlines, vertices)
+    gpu::Vec<uint32_t> verts; // window space vertices of a draw
+    // runs of verts: first vertex << 6 | ER_TRI << 2 | 0 facing from the SU, 1 front, 2 back (outlines, vertices)
+    gpu::Vec<uint32_t> faces;
     // vertex shaders on the card: packets of the PVS code and constants, those the card has; indices of a draw
     gpu::Vec<uint32_t> pvs_code, pvs_code_loaded, pvs_const, pvs_const_loaded, indices, tris;
     gpu::Vec<uint32_t> linear; // VS outputs of noperspective inputs
@@ -77,6 +78,7 @@ inline bool r400_up(const R300Dev* d) { return d->gen != R300Gen::kR300; }
 
 bool target_of(const R300Dev* d, const pipe::Surface& s, Target& t);
 bool target_regs(const R300Dev* d, const pipe::Surface* color, uint32_t n, const pipe::Surface& zs, Regs& r);
+void ms_pos(uint32_t n, Regs& r);
 void scissor_regs(const R300Dev* d, const pipe::Rect& c, Regs& r);
 void bypass_regs(const R300Dev* d, Regs& r);
 // Registers of the program p, its code and constants to R300Pipe::upload

@@ -24,6 +24,11 @@ public:
     static bool available() { return SoundOut::available() || Opl::available(); } // the host has something to play it
 
     static bool has(uint16_t port) { return (port >= kBase && port < kBase + hw::kSbPorts) || (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) || Mpu401::has(port); }
+    static bool is_opl(uint16_t port) {
+        return (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) ||
+               (port >= kBase && port < kBase + hw::kOplPorts) || (port == kBase + 8u || port == kBase + 9u);
+    }
+    bool opl_timers_active() const { return _opl.timers_active(); }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
 
     // Plays until now. The next call is due when a block ends.

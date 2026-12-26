@@ -7,7 +7,7 @@
 #include "snd-srv/opl3.h"
 #include "common/pcm_position.h"
 
-#include "vrtl/sb_adpcm.h"
+#include "vrtl/x86/sb_adpcm.h"
 
 #include <cmath>
 #include <cstdio>

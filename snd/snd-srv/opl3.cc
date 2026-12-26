@@ -48,7 +48,7 @@ constexpr uint32_t kSilence = 0x1000; // attenuation in steps of 1/256 octave
 constexpr uint8_t kMultiples[16] = {1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30}; // in halves
 constexpr uint8_t kKeyScale[16] = {0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64}; // in 0.75 dB, in the highest octave
 constexpr uint8_t kKeyScaleShift[4] = {16, 1, 2, 0};                                                // none, 3, 1.5 and 6 dB per octave
-constexpr uint32_t kFastest = 60, kTremoloSteps = 210, kTremoloSamples = 64, kVibratoSamples = 1024;
+constexpr uint32_t kFastest = 60, kTremoloSteps = 210, kTremoloSamples = 64, kVibratoShift = 10;
 
 // How much an envelope moves in each of 8 turns, by the lower two bits of its rate. The upper ones double the speed; the
 // fastest move with every sample, with an addition in some of 4 turns.
@@ -75,6 +75,7 @@ void Opl3Synth::update_operator(Operator& op, const Channel& c) {
     }
     const int32_t scale = kKeyScale[c.fnum >> 6] * 4 - (8 - c.block) * 32;
     op.level = static_cast<uint16_t>(op.total * 4u + (scale > 0 ? static_cast<uint32_t>(scale) >> kKeyScaleShift[op.ksl] : 0u));
+    op.step = ((c.fnum << c.block) >> 1) * kMultiples[op.mult] >> 1;
 }
 
 void Opl3Synth::update_channel(uint32_t channel) {
@@ -89,7 +90,7 @@ void Opl3Synth::update_channel(uint32_t channel) {
 void Opl3Synth::key(uint32_t index, bool on, uint8_t source) {
     Operator& op = _ops[index];
     const uint8_t keys = static_cast<uint8_t>(on ? op.keys | source : op.keys & ~source);
-    if (keys && !op.keys) op.state = kAttack, op.phase = 0;
+    if (keys && !op.keys) op.state = kAttack, op.phase = 0, _active_mask |= uint64_t{1} << index;
     if (!keys && op.keys) op.state = kRelease;
     op.keys = keys;
 }
@@ -168,12 +169,14 @@ void Opl3Synth::run_envelope(Operator& op) {
 
 // The phase in 1/1024 of a wave
 uint32_t Opl3Synth::next_phase(Operator& op, const Channel& c) {
-    uint32_t fnum = c.fnum;
-    if (op.vibrato) {
-        const uint32_t part = _vibrato & 3u, depth = (fnum >> 7) >> (part & 1u) >> (_deep_vibrato ? 0u : 1u);
-        if (part) fnum = _vibrato & 4u ? fnum - depth : fnum + depth;
-    }
     const uint32_t phase = op.phase >> 9 & 0x3FFu;
+    if (!op.vibrato) {
+        op.phase += op.step;
+        return phase;
+    }
+    uint32_t fnum = c.fnum;
+    const uint32_t part = _vibrato & 3u, depth = (fnum >> 7) >> (part & 1u) >> (_deep_vibrato ? 0u : 1u);
+    if (part) fnum = _vibrato & 4u ? fnum - depth : fnum + depth;
     op.phase += ((fnum << c.block) >> 1) * kMultiples[op.mult] >> 1;
     return phase;
 }
@@ -209,12 +212,12 @@ int32_t Opl3Synth::play_feedback(uint32_t index, const Channel& c) {
     return op.out = static_cast<int16_t>(play(op, next_phase(op, c), modulation));
 }
 
-int32_t Opl3Synth::play_channel(uint32_t channel) {
+int32_t Opl3Synth::play_channel(uint32_t channel, bool is_four) {
     const Channel& c = _channels[channel];
     const uint32_t index = modulator(channel);
     const auto next = [&](uint32_t op, int32_t modulation) { return play(_ops[op], next_phase(_ops[op], c), modulation); };
     const int32_t first = play_feedback(index, c);
-    if (!_new || !four(channel)) return c.additive ? first + next(index + 1u, 0) : next(index + 1u, first);
+    if (!is_four) return c.additive ? first + next(index + 1u, 0) : next(index + 1u, first);
     const bool second = _channels[channel + 3u].additive;
     const uint32_t more = modulator(channel + 3u);
     if (!c.additive) {
@@ -230,7 +233,7 @@ int32_t Opl3Synth::play_rhythm() {
     const Channel &seven = _channels[7], &eight = _channels[8];
     const uint32_t hat = next_phase(_ops[kHiHat], seven), cymbal = next_phase(_ops[kCymbal], eight);
     const uint32_t noise = _noise & 1u, mixed = ((hat >> 2 ^ hat >> 7) | (hat >> 3 ^ cymbal >> 5) | (cymbal >> 3 ^ cymbal >> 5)) & 1u, half = hat >> 8 & 1u;
-    int32_t sum = play_channel(kBassDrum);
+    int32_t sum = play_channel(kBassDrum, false);
     if (_channels[kBassDrum].additive) sum -= _ops[modulator(kBassDrum)].out; // only the carrier is heard
     sum += play(_ops[kHiHat], mixed << 9 | (mixed ^ noise ? 0xD0u : 0x34u), 0);
     sum += play(_ops[kSnare], half << 9 | (half ^ noise) << 8, 0);
@@ -240,32 +243,81 @@ int32_t Opl3Synth::play_rhythm() {
 }
 
 void Opl3Synth::render(int16_t* out, size_t frames) {
-    for (; frames; --frames, out += 2) {
-        const uint32_t at = _count / kTremoloSamples % kTremoloSteps, slope = at < kTremoloSteps / 2u ? at : kTremoloSteps - at;
-        _tremolo = slope >> (_deep_tremolo ? 2u : 4u), _vibrato = _count / kVibratoSamples & 7u;
-        int32_t left = 0, right = 0;
-        const bool drums = _rhythm & 0x20u;
+    if (!_active_mask) {
+        __builtin_memset(out, 0, frames * 4u);
+        const uint32_t prev = _count >> 6;
+        _count += static_cast<uint32_t>(frames);
+        _trem_idx = (_trem_idx + ((_count >> 6) - prev)) % kTremoloSteps;
+        return;
+    }
+    const uint32_t trem_shift = _deep_tremolo ? 2u : 4u;
+    const auto update_trem = [&] {
+        const uint32_t slope = _trem_idx < kTremoloSteps / 2u ? _trem_idx : kTremoloSteps - _trem_idx;
+        _tremolo = slope >> trem_shift;
+    };
+    update_trem();
+    struct ActiveCh {
+        uint8_t ch, pan, is_four, is_rhythm;
+    };
+    ActiveCh active_list[kChannels];
+    uint32_t n_active = 0;
+    const bool drums = (_rhythm & 0x20u) != 0u;
+    auto rebuild_active = [&] {
+        n_active = 0;
+        const uint64_t active = _active_mask;
         for (uint32_t ch = 0; ch < kChannels; ++ch) {
-            const uint32_t part = ch % kBankChannels;
+            const uint32_t part = ch < kBankChannels ? ch : ch - kBankChannels;
             if ((_new && part >= 3u && part < 6u && four(ch - 3u)) || (drums && (ch == 7u || ch == 8u))) continue;
-            const int32_t v = drums && ch == kBassDrum ? play_rhythm() : play_channel(ch);
-            const uint8_t pan = _new ? _channels[_new && four(ch) ? ch + 3u : ch].pan : 0x30u;
-            if (pan & 0x10u) left += v;
-            if (pan & 0x20u) right += v;
+            const bool is_four = _new && four(ch);
+            const bool is_rhythm = drums && ch == kBassDrum;
+            const uint64_t ch_mask = is_rhythm
+                ? ((uint64_t{3} << (kBassDrum * 2u)) | (uint64_t{0xF} << kHiHat))
+                : is_four ? ((uint64_t{3} << (ch * 2u)) | (uint64_t{3} << ((ch + 3u) * 2u)))
+                          : (uint64_t{3} << (ch * 2u));
+            if (!(active & ch_mask)) continue;
+            const uint8_t pan = _new ? _channels[is_four ? ch + 3u : ch].pan : 0x30u;
+            active_list[n_active++] = {static_cast<uint8_t>(ch), pan, static_cast<uint8_t>(is_four), static_cast<uint8_t>(is_rhythm)};
+        }
+    };
+    rebuild_active();
+    for (; frames; --frames, out += 2) {
+        if (!n_active) {
+            __builtin_memset(out, 0, frames * 4u);
+            const uint32_t prev = _count >> 6;
+            _count += static_cast<uint32_t>(frames);
+            _trem_idx = (_trem_idx + ((_count >> 6) - prev)) % kTremoloSteps;
+            return;
+        }
+        _vibrato = (_count >> kVibratoShift) & 7u;
+        int32_t left = 0, right = 0;
+        for (uint32_t i = 0; i < n_active; ++i) {
+            const ActiveCh& a = active_list[i];
+            const int32_t v = a.is_rhythm ? play_rhythm() : play_channel(a.ch, a.is_four != 0u);
+            if (a.pan & 0x10u) left += v;
+            if (a.pan & 0x20u) right += v;
         }
         const auto limit = [](int32_t v) { return static_cast<int16_t>(v > 32767 ? 32767 : v < -32768 ? -32768 : v); };
         out[0] = limit(left), out[1] = limit(right);
-        for (Operator& op : _ops)
+        bool dropped = false;
+        for (uint64_t m = _active_mask; m; m &= m - 1u) {
+            const uint32_t idx = static_cast<uint32_t>(__builtin_ctzll(m));
+            Operator& op = _ops[idx];
             if (op.state != kRelease || op.envelope < kOff) run_envelope(op);
+            if (!op.keys && op.state == kRelease && op.envelope >= kOff) {
+                op.out = op.before = 0;
+                _active_mask &= ~(uint64_t{1} << idx);
+                dropped = true;
+            }
+        }
+        if (dropped) rebuild_active();
         _noise = _noise >> 1 | ((_noise ^ _noise >> 14) & 1u) << 22;
-        ++_count;
+        if ((++_count & (kTremoloSamples - 1u)) == 0u) {
+            if (++_trem_idx >= kTremoloSteps) _trem_idx = 0u;
+            update_trem();
+        }
     }
 }
 
-bool Opl3Synth::silent() const {
-    for (const Operator& op : _ops)
-        if (op.keys || op.envelope < kOff) return false;
-    return true;
-}
+bool Opl3Synth::silent() const { return _active_mask == 0u; }
 
 } // namespace snd

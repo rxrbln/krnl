@@ -202,6 +202,9 @@ struct FbDev {
     // Optional driver-owned EDID bytes (128 * N), valid until the next poll.
     const uint8_t* edid_data = nullptr;
     size_t         edid_len  = 0;
+    // Optional, both: sound through the HDMI transmitter, sent to it by a driver of snd-srv (abi/hdmi_audio.h)
+    uint32_t (*hw_audio_rates)(FbDev* self) = nullptr;            // HdmiAudioSink::rates
+    bool (*hw_audio_stream)(FbDev* self, uint32_t rate) = nullptr; // 0: off
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
     void (*hw_get_modes)(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;

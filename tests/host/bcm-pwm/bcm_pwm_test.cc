@@ -18,7 +18,7 @@ namespace {
 int g_checks = 0, g_failed = 0;
 #define CHECK(c) (++g_checks, (c) ? void() : (++g_failed, void(std::printf("line %d: %s\n", __LINE__, #c))))
 
-using snd::bcm::Player;
+using Player = snd::bcm::PwmPlayer;
 constexpr uintptr_t kPwm = 0x1000, kDma = 0x2000;
 constexpr uint32_t kRingBus = 0xC0400000u, kFifoBus = 0x7E20C018u;
 
@@ -105,7 +105,7 @@ void test_player(uint32_t clock, uint32_t rate, bool right_first) {
     Machine m;
     g_m = &m;
     Player p;
-    CHECK(p.init({kPwm, kDma, clock, kFifoBus, 5, right_first, m.mem, kRingBus}));
+    CHECK(p.init({kDma, kFifoBus, 5, m.mem, kRingBus}, kPwm, clock, right_first));
     CHECK(p.rate() == 48000u && p.set_rate(rate) && p.rate() == rate && !p.set_rate(7999) && !p.set_rate(48001));
     CHECK(!m.running && !p.poll());
     const uint32_t ms = rate / 1000u, total = rate; // a second
@@ -152,14 +152,14 @@ void test_late_and_full() {
     Machine m;
     g_m = &m;
     Player p;
-    CHECK(p.init({kPwm, kDma, 125'000'000, kFifoBus, 5, false, m.mem, kRingBus}));
+    CHECK(p.init({kDma, kFifoBus, 5, m.mem, kRingBus}, kPwm, 125'000'000, false));
     const auto pcm = tone(48000, 0, 30000, 48000);
     const uint32_t room = p.write(pcm.data(), 48000, 100); // more than fits
     CHECK(room > 48000u / 4u && room < Player::kBytes / Player::kFrame);
     CHECK(p.write(pcm.data(), 100, 100) == 0u);
     m.run(480);
     CHECK(p.write(pcm.data(), 48000, 100) == 480u);
-    for (int i = 0; i < 40; ++i) m.run(480), (void)p.poll(); // it runs dry
+    for (int i = 0; i < 38; ++i) m.run(480), (void)p.poll(); // it runs dry
     m.run(480);
     CHECK(p.poll()); // for a while it looks out for more
     CHECK(p.write(pcm.data(), 480, 100) == 480u && p.underruns() == 1u);
@@ -179,19 +179,19 @@ void test_late_and_full() {
     Machine memory; // in place of the block
     g_m = &memory, memory.ram = true;
     Player no_block;
-    CHECK(!no_block.init({kPwm, kDma, 125'000'000, kFifoBus, 5, false, memory.mem, kRingBus}) && !memory.running);
+    CHECK(!no_block.init({kDma, kFifoBus, 5, memory.mem, kRingBus}, kPwm, 125'000'000, false) && !memory.running);
     g_m = &m;
 
     m.present = false;
     Player none;
-    CHECK(!none.init({kPwm, kDma, 125'000'000, kFifoBus, 5, false, m.mem, kRingBus}));
+    CHECK(!none.init({kDma, kFifoBus, 5, m.mem, kRingBus}, kPwm, 125'000'000, false));
 }
 
 void test_volume() {
     Machine m;
     g_m = &m;
     Player p;
-    CHECK(p.init({kPwm, kDma, 125'000'000, kFifoBus, 5, false, m.mem, kRingBus}));
+    CHECK(p.init({kDma, kFifoBus, 5, m.mem, kRingBus}, kPwm, 125'000'000, false));
     const auto pcm = tone(4800, 0, 32000, 48000);
     CHECK(p.write(pcm.data(), 4800, 50) == 4800u);
     m.run(960 + 4800);
@@ -267,10 +267,13 @@ void test_clock() {
     CHECK(hal::bcm::start_pwm_clock(0, 19'200'000, false, [&](uintptr_t a) { return k.read(a); }, [&](uintptr_t a, uint32_t v) { k.write(a, v); }) == 0u);
 }
 
-void test_setup(uint32_t revision, uint32_t channels, bool b2711, size_t want) {
+// hsm: divider of the clock that the HDMI transmitter runs at, 0 when it is off
+void test_setup(uint32_t revision, uint32_t channels, bool b2711, uint32_t hsm, bool want_jack, bool want_hdmi) {
     alignas(16) static uint32_t gpio_regs[64];
     for (uint32_t& r : gpio_regs) r = 0;
     Clocks k;
+    k.regs = {{0x88, hsm ? 0x16u : 6u}, {0x8C, hsm}, {0x1140, 0x21000u | 104u}, {0x1240, 174763u}, {0x1540, 4u}}; // 500 MHz
+    const auto before = k.regs;
     std::map<uintptr_t, uint32_t> other;
     const hal::bcm::Gpio gpio{.base = reinterpret_cast<uintptr_t>(gpio_regs)};
     std::vector<hal::PlatformDevice> devs;
@@ -281,13 +284,29 @@ void test_setup(uint32_t revision, uint32_t channels, bool b2711, size_t want) {
     hal::bcm::setup_audio(0x3F000000u, gpio, 0, 19'200'000, b2711, tag, [&](const hal::PlatformDevice& d) { devs.push_back(d); },
                           [&](uintptr_t a) { return a >= 0x101000 ? k.read(a - 0x101000) : other[a]; },
                           [&](uintptr_t a, uint32_t v) { if (a >= 0x101000) k.write(a - 0x101000, v); else other[a] = v; });
-    CHECK(devs.size() == want);
-    if (devs.size() != 2) return CHECK(k.regs.empty() && !gpio_regs[4]);
+    CHECK(devs.size() == 2u * want_jack + want_hdmi && k.errors.empty());
+    if (devs.size() != 2u * want_jack + want_hdmi) return;
     const auto jack = hal::bcm::audio_jack(revision);
-    const uint32_t ch = hal::bcm::audio_dma_channel(channels);
-    CHECK(gpio.function(jack.left) == 4u && gpio.function(jack.right) == 4u);
-    CHECK(devs[0].phys == (b2711 ? 0x3F20C800u : 0x3F20C000u) && devs[0].clock_khz == 19'200u && devs[0].compat == std::string(jack.compat()));
-    CHECK(devs[1].phys == 0x3F007000u + ch * 0x100u && other[0x7FF0] == 1u << ch);
+    uint32_t used = 0;
+    const auto channel = [&](uint64_t phys) { // of those that are free, each once, and switched on
+        const uint32_t n = static_cast<uint32_t>(phys - 0x3F007000u) / 0x100u;
+        CHECK((phys & 0xFFu) == 0 && n < 11u && (channels >> n & 1u) && !(used >> n & 1u));
+        used |= 1u << n;
+    };
+    if (want_jack) {
+        CHECK(gpio.function(jack.left) == 4u && gpio.function(jack.right) == 4u);
+        CHECK(devs[0].phys == (b2711 ? 0x3F20C800u : 0x3F20C000u) && devs[0].clock_khz == 125'000u && devs[0].compat == std::string(jack.compat()));
+        channel(devs[1].phys);
+    } else {
+        CHECK(!gpio_regs[4]);
+    }
+    if (want_hdmi) {
+        const hal::PlatformDevice& d = devs.back();
+        CHECK(d.kind == abi::kPlatformBcmHdmiAudio && d.region_count == 2u && d.phys == (b2711 ? 0x3FF00000u : 0x3F902000u));
+        CHECK(d.regions[0].phys == (b2711 ? 0x3FF20000u : 0x3F808000u) && d.clock_khz == (b2711 ? 108'000u : 163'682u));
+        channel(d.regions[1].phys);
+    }
+    CHECK(other[0x7FF0] == used && k.regs.at(0x88) == before.at(0x88) && k.regs.at(0x8C) == before.at(0x8C));
 }
 
 void test_rng() {
@@ -320,11 +339,13 @@ int main() {
     test_volume();
     test_jacks();
     test_clock();
-    test_setup(0xA21041, 0x7F35, false, 2);
-    test_setup(0xB03115, 0x71F5, true, 2);
-    test_setup(0x000E, 0x3C, false, 2);
-    test_setup(0x9000C1, 0x7F35, false, 0);
-    test_setup(0xA21041, 0, false, 0);
+    constexpr uint32_t kHsm = 0x30E0u; // 500 MHz / 3.0547
+    test_setup(0xA21041, 0x7F35, false, kHsm, true, true);
+    test_setup(0xB03115, 0x71F5, true, 0, true, true);
+    test_setup(0x000E, 0x3C, false, 0, true, false);
+    test_setup(0x9000C1, 0x7F35, false, kHsm, false, true);
+    test_setup(0xA21041, 0x80, false, kHsm, true, false); // a channel only for the first
+    test_setup(0xA21041, 0, false, kHsm, false, false);
     test_rng();
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed != 0;

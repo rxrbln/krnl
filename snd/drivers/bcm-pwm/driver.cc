@@ -14,7 +14,7 @@ namespace {
 
 struct BcmPwm {
     SndDev base{};
-    bcm::Player player{};
+    bcm::PwmPlayer player{};
 };
 
 inline BcmPwm& self(SndDev* d) { return *reinterpret_cast<BcmPwm*>(d); }
@@ -46,22 +46,17 @@ SndDev* probe_bcm_pwm_audio(abi::IoRing& ring) {
     usr::init_heap(&ring);
     auto* d = static_cast<BcmPwm*>(usr::malloc(sizeof(BcmPwm)));
     uint64_t pa = 0, va = 0;
-    abi::Sqe alloc = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bcm::Player::kBytes + bcm::Player::kControlBytes, 0, 262);
+    abi::Sqe alloc = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bcm::PwmPlayer::kBytes + bcm::PwmPlayer::kControlBytes, 0, 262);
     alloc.aux[0] = reinterpret_cast<uintptr_t>(&pa), alloc.aux[1] = reinterpret_cast<uintptr_t>(&va);
     alloc.aux[2] = uint64_t{1} << 30; // what the aliases on the bus reach
     if (!d || usr::ring_call(ring, alloc) != 0) return usr::free(d), nullptr;
     *d = BcmPwm{};
 
     const bool second = (pwm.mmio_phys & 0xFFFu) != 0u; // PWM1 of the BCM2711
-    bcm::Config c{};
-    c.pwm = static_cast<uintptr_t>(pwm.mmio_va), c.dma = static_cast<uintptr_t>(dma.mmio_va);
-    c.clock_hz    = pwm.clock_hz;
-    c.fifo_bus    = hal::bcm::vc_peripheral(pwm.mmio_phys) + 0x18u;
-    c.request     = second ? 1u : 5u;
-    c.right_first = usr::dt_compat_is(pwm, abi::kBcmAudioRightLeft);
-    c.ring        = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
-    c.ring_bus    = static_cast<uint32_t>(pa) | hal::bcm::vc_ram_alias(pwm.mmio_phys);
-    if (!c.clock_hz || !d->player.init(c)) return usr::free(d), nullptr;
+    const bcm::Dma c{.channel = static_cast<uintptr_t>(dma.mmio_va), .target_bus = hal::bcm::vc_peripheral(pwm.mmio_phys) + 0x18u, .request = second ? 1u : 5u,
+                     .ring = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va)), .ring_bus = static_cast<uint32_t>(pa) | hal::bcm::vc_ram_alias(pwm.mmio_phys)};
+    if (!pwm.clock_hz || !d->player.init(c, static_cast<uintptr_t>(pwm.mmio_va), pwm.clock_hz, usr::dt_compat_is(pwm, abi::kBcmAudioRightLeft)))
+        return usr::free(d), nullptr;
 
     d->base.name        = "bcm-pwm";
     d->base.hw_present  = true;
@@ -71,7 +66,7 @@ SndDev* probe_bcm_pwm_audio(abi::IoRing& ring) {
     d->base.set_volume  = set_volume;
     d->base.set_rate    = set_rate;
     d->base.poll        = poll;
-    usr::KlogLine(ring).s("bcm-pwm: headphone jack, ").u(c.clock_hz / 1'000'000u).s(" MHz");
+    usr::KlogLine(ring).s("bcm-pwm: headphone jack, ").u(pwm.clock_hz / 1'000'000u).s(" MHz");
     return &d->base;
 }
 

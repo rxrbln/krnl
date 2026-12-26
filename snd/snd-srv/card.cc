@@ -96,7 +96,16 @@ void Card::fail(abi::IoRing& ring, Output& o) {
 bool Card::beep(abi::IoRing& ring, uint32_t hz, uint32_t ms) { return _tones.add(hz, ms) && (_tones.playing || mix_in(ring, _tones)); }
 
 uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
-    uint32_t wait = drv->poll ? drv->poll(drv, ring) : 0u;
+    uint32_t wait = 0u;
+    if (drv->poll) {
+        if (now >= _poll_due_us) {
+            _poll_ms = drv->poll(drv, ring);
+            _poll_due_us = _poll_ms ? now + uint64_t{_poll_ms} * 1000u : 0u;
+            wait = _poll_ms;
+        } else if (_poll_ms) {
+            wait = static_cast<uint32_t>((_poll_due_us - now + 999u) / 1000u);
+        }
+    }
     bool active = false;
     for (Output* o : _outputs) {
         o->follow(ring, now, gain());
@@ -224,7 +233,7 @@ int32_t Card::capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf) {
         if (op == abi::OpCode::kOpen) {
             if (msg.file_offset & abi::kOpenWrite) return abi::kErrInval;
             if (_capture_open) return abi::kErrBusy;
-            return _capture_open = true, 1;
+            return _capture_open = true, _poll_due_us = 0, 1;
         }
         if (op != abi::OpCode::kRead || !buf || !_capture_open || msg.fid != 1) return abi::kErrInval;
     }

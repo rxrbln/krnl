@@ -180,7 +180,7 @@ bool build_ps_resolve_zs(R600Dev* d) {
     return true;
 }
 
-void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c) {
+void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c, bool line_stipple) {
     uint32_t locs[2] = {}, dist = 0, log2 = 0;
     if (samples > 1) {
         const float(*p)[2] = P::sample_positions(samples);
@@ -203,7 +203,7 @@ void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a
     c.set(kPaScAaConfig, log2 | dist << 13); // MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST
     const uint32_t m = mask & ((1u << samples) - 1u);
     c.set(kPaScAaMask, m * 0x01010101u); // the same samples for the four pixels of a quad
-    c.set(kPaScModeCntl, enable && samples > 1 ? 1u : 0u);
+    c.set(kPaScModeCntl, (enable && samples > 1 ? 1u : 0u) | (line_stipple ? 4u : 0u)); // MSAA_ENABLE, LINE_STIPPLE_ENABLE
     // ALPHA_TO_MASK_ENABLE, offsets of 50% without dithering (UNVERIFIED: Mesa r600_state.c:394)
     c.set(kDbAlphaToMask, a2c && samples > 1 ? 1u | 0xaau << 8 : 0u);
 }

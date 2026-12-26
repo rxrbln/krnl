@@ -97,6 +97,9 @@ fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim, bool cpu)
     while (k.stipple_unit < kTexUnits && (used >> k.stipple_unit & 1u)) ++k.stipple_unit;
     if (k.stipple_unit == kTexUnits) k.stipple = fs::kStippleNone, k.stipple_unit = 0;
     if (k.stipple == fs::kStippleNone) k.stipple_unit = 0;
+    if (d->is_r500)
+        for (const S::Sampler& s : st.fs_ir->samplers)
+            if (s.unit < fs::kUnits) k.femu[s.unit] = float_emu(st.tex[pipe::kStageFs][s.unit]);
     if (d->chip->vert_fpus) k.clip = static_cast<uint8_t>(st.rs.clip_mask); // the CPU's vertex stage clips itself
     k.depth_clamp = f & abi::kPipeRsDepthClamp;
     // offset the SU cannot do: clamped, or into the program's depth with depth clamp; filled faces only
@@ -190,15 +193,28 @@ bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, V
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return why = "draw: stream output", false;
     if (st.ncolor > kTargets) return why = "draw: render targets", false;
     for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (!st.color[i].valid() || !cb_format(st.color[i].fmt)) return why = "draw: colour target", false;
+        if (!st.color[i].valid() || !target_fmt(st.color[i].fmt, d->is_r500)) return why = "draw: colour target", false;
+    // float targets: no logic op, blending of FP16 only and of all targets alike (one COMB_FCN clamps or not)
+    bool fl = false, fixed = false;
+    for (uint32_t i = 0; i < st.ncolor; ++i) (float_target(st.color[i].fmt) ? fl : fixed) = true;
+    if (fl && st.blend[0].logic) return why = "draw: logic op on a float target", false;
+    if (fl && st.blend[0].enable && !st.blend[0].logic) {
+        if (fixed) return why = "draw: blending of float and fixed-point targets", false;
+        for (uint32_t i = 0; i < st.ncolor; ++i)
+            if (st.color[i].fmt == PipeFmt::kR32G32B32A32Float) return why = "draw: blending of an FP32 target", false;
+    }
     if (st.zs.valid() && !depth_fmt(st.zs.fmt)) return why = "draw: depth format", false;
-    if (st.views > 1 || target_samples(st) > 1) return why = "draw: viewports or samples", false;
+    if (st.views > 1) return why = "draw: viewports", false;
+    // alpha to one after alpha to mask: the FG takes alpha from the program for both (r3xx FG_ALPHA_FUNC)
+    if (target_samples(st) > 1 && (st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_one) return why = "draw: alpha to one", false;
+    // one invocation per pixel (r5xx 10.8)
+    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.per_sample(target_samples(st))) return why = "draw: sample shading", false;
     v = variant(*obj(st.fs), *st.fs_ir, key_of(d, st, prim, cpu));
     if (!v) return why = "draw: out of memory", false;
     if (!v->ok) return why = v->why ? v->why : "draw: fragment program", false;
     if (v->fs.inputs.size() > kRsSlots) return why = "draw: fragment inputs", false;
     for (uint32_t u = 0; u < fs::kUnits; ++u)
-        if ((v->fs.units >> u & 1u) && !(v->key.stipple && u == v->key.stipple_unit) && !texture_ok(st.tex[pipe::kStageFs][u], max_dim(d), d->pipe->npot_mips))
+        if ((v->fs.units >> u & 1u) && !(v->key.stipple && u == v->key.stipple_unit) && !texture_ok(st.tex[pipe::kStageFs][u], max_dim(d), d->pipe->npot_mips, d->is_r500))
             return why = "draw: texture", false;
     return true;
 }
@@ -247,6 +263,31 @@ void fill_consts(const pipe::State& st, const pipe::Rect& fb, fs::Program& p, co
             for (uint32_t i = 0; i < 4; ++i) {
                 const uint8_t z = b.tex.swizzle[i];
                 k[i] = z == abi::kPipeSwzR ? r : (z == abi::kPipeSwzA || z == abi::kPipeSwz1) && c.index != 3 ? 1.0f : 0.0f;
+            }
+            break;
+        }
+        case fs::ConstKind::kTexSize: {
+            const pipe::TexBinding& b = st.tex[pipe::kStageFs][c.unit];
+            uint32_t first, last;
+            tx_levels_emu(b, first, last);
+            const float e[3] = {static_cast<float>(Layout::dim(b.tex.width, first)), static_cast<float>(Layout::dim(b.tex.height, first)),
+                                static_cast<float>(b.tex.target == PipeTexTarget::k3D ? Layout::dim(b.tex.depth, first) : 1u)};
+            for (uint32_t i = 0; i < 3; ++i) k[i] = c.index ? 1.0f / e[i] : e[i];
+            k[3] = c.index ? 0.0f : static_cast<float>(last - first);
+            break;
+        }
+        case fs::ConstKind::kTexLod: {
+            const pipe::Sampler& s = st.tex[pipe::kStageFs][c.unit].samp;
+            k[0] = s.min_lod, k[1] = s.max_lod, k[2] = s.lod_bias, k[3] = s.max_lod_bias;
+            break;
+        }
+        case fs::ConstKind::kTexBorder: {
+            const pipe::TexBinding& b = st.tex[pipe::kStageFs][c.unit];
+            float v[4];
+            pipe::fmt_border(b.tex.fmt, b.samp.border, v);
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint8_t z = b.tex.swizzle[i];
+                k[i] = z <= abi::kPipeSwzA ? v[z] : z == abi::kPipeSwz1 ? 1.0f : 0.0f;
             }
             break;
         }
@@ -316,7 +357,7 @@ bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char
         const pipe::TexBinding stb = stipple ? stipple_texture(d, st, pl.v->key.stipple == fs::kStipplePoly) : pipe::TexBinding{};
         const pipe::TexBinding& tb = stipple ? stb : st.tex[pipe::kStageFs][u];
         if (!stipple) hyperz_texture(d, tb.tex);
-        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d), d->is_r500, p.shadow >> u & 1u);
+        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d), d->is_r500, p.shadow >> u & 1u, p.emulated >> u & 1u);
         r.unit(u, kTxFilter0) = t.filter0, r.unit(u, kTxFilter1) = t.filter1, r.unit(u, kTxFormat0) = t.format0;
         r.unit(u, kTxFormat1) = t.format1, r.unit(u, kTxFormat2) = t.format2, r.unit(u, kTxOffsetReg) = t.offset;
         r.unit(u, kTxBorder) = t.border, r.unit(u, kUsFormat) = t.us_format;
@@ -329,7 +370,6 @@ bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char
     pl.fb = {0, 0, w, h};
     fill_consts(st, pl.fb, p, pl);
     if (!p.prog.ok || !program_regs(d, p.prog, r)) return why = "draw: fragment program", false;
-    for (uint32_t i = 1; i < st.ncolor; ++i) r[kUsOutFmt0 + i] = us_out_fmt(st.color[i].fmt);
     if (p.depth) r[kUsWFmt] = 1u, r[kFgDepthSrc] = 1u; // W24 from the shader (r3xx US_W_FMT, FG_DEPTH_SRC)
     fragment_regs(d, st, st.ncolor != 0, r, polygons(prim));
     if (zs.valid()) {
@@ -414,30 +454,23 @@ bool put(R300Pipe& g, const Plan& pl, const uint32_t* v, const Win& p, const flo
     return true;
 }
 
-// Aliased lines (GL 2.1 3.4.1, 3.4.2) as parallelograms of their width along the minor axis, as the software pipe. An
-// end on a pixel centre after snapping moves a subpixel back along the major axis, so that the first column is drawn
-// and the last one is not; its outputs are those of the line at that point, perspective correct
-bool line(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* a, const uint32_t* b, uint32_t stride) {
-    Win e[2] = {window(pl, a), window(pl, b)};
+// A run of vertices from here on with this facing (R300Pipe::faces) and ER_TRI
+bool mark(R300Pipe& g, const Plan& pl, uint32_t face, uint32_t er) {
+    const uint32_t run = er << 2 | face;
+    return (!g.faces.empty() && (g.faces.back() & 63u) == run) || g.faces.push(g.verts.size() / pl.vsize << 6 | run);
+}
+
+// Aliased lines (GL 2.1 3.4.1, 3.4.2) as parallelograms of their width along the minor axis, as the software pipe,
+// with its tie rule by the edge rules of the line's direction
+bool line(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* a, const uint32_t* b, uint32_t face) {
+    const Win e[2] = {window(pl, a), window(pl, b)};
     const float dx = e[1].x - e[0].x, dy = e[1].y - e[0].y;
     const bool xmajor = fm::fabs(dx) >= fm::fabs(dy);
-    const float d = xmajor ? dx : dy, len = fm::fabs(d), half = fm::max(fm::round_even(st.rs.line_width), 1.0f) * 0.5f;
-    if (!(len > 0.0f)) return true;
-    const float back = (d > 0.0f ? 1.0f : -1.0f) / static_cast<float>(kSubpixels);
-    if (!g.line_ends.resize(2u * stride)) return false;
+    const float d = xmajor ? dx : dy, half = fm::max(fm::round_even(st.rs.line_width), 1.0f) * 0.5f;
+    if (!(fm::fabs(d) > 0.0f)) return true;
+    const uint32_t dir = xmajor ? (dx > 0.0f ? 0u : 1u) : (dy > 0.0f ? 2u : 4u) + (dx > 0.0f ? 0u : 1u);
+    if (!mark(g, pl, face, kEdgeLineTris[dir])) return false;
     const uint32_t* src[2] = {a, b};
-    for (uint32_t n = 0; n < 2; ++n) {
-        float& m = xmajor ? e[n].x : e[n].y;
-        const int32_t s = fm::iround(m * static_cast<float>(kSubpixels)) & static_cast<int32_t>(kSubpixels - 1u);
-        if (s != static_cast<int32_t>(kSubpixels / 2u)) continue;
-        // clip space weight of the point at window parameter t
-        const float t = static_cast<float>(n) - back / d, wa = fw(a[3]), wb = fw(b[3]);
-        const float k = t * wa / (t * wa + (1.0f - t) * wb);
-        uint32_t* o = g.line_ends.data() + n * stride;
-        for (uint32_t i = 0; i < stride; ++i) o[i] = fm::bits(fw(a[i]) + k * (fw(b[i]) - fw(a[i])));
-        const Win w = window(pl, o);
-        m -= back, e[n].z = w.z, e[n].w = w.w, src[n] = o;
-    }
     constexpr uint8_t kOrder[6] = {0, 1, 2, 0, 2, 3};
     for (uint8_t k : kOrder) {
         const uint32_t n = k == 0 || k == 3 ? 0u : 1u;
@@ -483,7 +516,7 @@ bool expand(R300Pipe& g, const pipe::State& st, const Plan& pl, const fallback::
     for (const fallback::Run& r : o.runs) {
         const uint32_t* v = o.words.data() + size_t{r.first} * o.stride;
         const uint32_t face = r.kind == fallback::Kind::kTriangles ? 0u : r.back ? 2u : 1u;
-        if ((g.faces.empty() || (g.faces.back() & 3u) != face) && !g.faces.push(g.verts.size() / pl.vsize << 2 | face)) return false;
+        if (r.kind != fallback::Kind::kLines && !mark(g, pl, face, kEdgeTopLeft)) return false;
         switch (r.kind) {
         case fallback::Kind::kTriangles:
             for (uint32_t i = 0; i + 2u < r.count; i += 3) {
@@ -500,7 +533,7 @@ bool expand(R300Pipe& g, const pipe::State& st, const Plan& pl, const fallback::
             break;
         case fallback::Kind::kLines:
             for (uint32_t i = 0; i + 1u < r.count; i += 2)
-                if (!line(g, st, pl, v + i * o.stride, v + (i + 1u) * o.stride, o.stride)) return false;
+                if (!line(g, st, pl, v + i * o.stride, v + (i + 1u) * o.stride, face)) return false;
             break;
         case fallback::Kind::kPoints:
             for (uint32_t i = 0; i < r.count; ++i)
@@ -601,14 +634,18 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
                   });
     };
     const uint32_t n = g.verts.size() / pl.vsize;
-    if (!(pl.regs[kZbCntl] & kZbStencilFrontBack)) return send(0, n), true;
-    // the CPU's outlines and vertices of unfilled polygons have no facing for the SU: the stencil state of their polygon's face
-    const uint32_t zb = pl.regs[kZbCntl], zs = pl.regs[kZsCntl], ref = pl.regs[kStencilRef];
-    for (uint32_t k = 0; k < g.faces.size(); ++k) {
-        const uint32_t at = g.faces[k] >> 2, end = k + 1u < g.faces.size() ? g.faces[k + 1u] >> 2 : n;
-        if (g.faces[k] & 3u) face_stencil(st, pl.regs, (g.faces[k] & 3u) == 2u);
-        else pl.regs[kZbCntl] = zb, pl.regs[kZsCntl] = zs, pl.regs[kStencilRef] = ref;
+    // the CPU's outlines and vertices of unfilled polygons have no facing for the SU: the stencil state of their polygon's
+    // face; lines the edge rule of their direction
+    const bool faces = pl.regs[kZbCntl] & kZbStencilFrontBack;
+    const uint32_t zb = pl.regs[kZbCntl], zs = pl.regs[kZsCntl], ref = pl.regs[kStencilRef], er = pl.regs[kScEdgeRule] & ~31u;
+    for (uint32_t k = 0, at = 0; k < g.faces.size(); ++k) {
+        const uint32_t run = g.faces[k] & 63u, end = k + 1u < g.faces.size() ? g.faces[k + 1u] >> 6 : n;
+        if (k + 1u < g.faces.size() && !faces && ((g.faces[k + 1u] ^ run) & 60u) == 0) continue; // same rule, facing unused
+        if (faces && (run & 3u)) face_stencil(st, pl.regs, (run & 3u) == 2u);
+        else if (faces) pl.regs[kZbCntl] = zb, pl.regs[kZsCntl] = zs, pl.regs[kStencilRef] = ref;
+        pl.regs[kScEdgeRule] = er | run >> 2;
         if (end > at) send(at, end - at);
+        at = end;
     }
     return true;
 }

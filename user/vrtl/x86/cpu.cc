@@ -64,17 +64,21 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         r.exit.reason = abi::kVmExitIntr;
         return true;
     }
-    const uint64_t va = (g.cs.base + g.rip) & 0xFFFFFFFFu;
+    const bool long64 = (g.efer & kEferLma) && (g.cs.attrib & kSegLong);
+    const uint64_t va = long64 ? g.rip : (g.cs.base + g.rip) & 0xFFFFFFFFu;
     uint8_t insn_buf[2]{};
     const uint8_t* p = nullptr;
-    if (g.cr0 & kCr0Pg) {
+    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+        uint8_t* const base = _machine.firmware()->user_host_base();
+        p = long64 ? base + static_cast<uintptr_t>(va) : base + static_cast<uint32_t>(va);
+    } else if (g.cr0 & kCr0Pg) {
         uint64_t gpa = 0;
         if (_interpreter.translate_va(va, gpa)) p = _vm.at(gpa, 2);
         if (!p && _interpreter.translate_va(va, gpa)) {
             if (const uint8_t* const b0 = _vm.at(gpa, 1)) {
                 insn_buf[0] = *b0;
                 uint64_t gpa1 = 0;
-                if (_interpreter.translate_va((va + 1u) & 0xFFFFFFFFu, gpa1))
+                if (_interpreter.translate_va(long64 ? va + 1u : (va + 1u) & 0xFFFFFFFFu, gpa1))
                     if (const uint8_t* const b1 = _vm.at(gpa1, 1)) insn_buf[1] = *b1;
                 p = insn_buf;
             }
@@ -82,8 +86,22 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
     } else {
         p = _vm.at(va, 2);
     }
+    auto advance_rip = [&](uint64_t len) {
+        g.rip = long64 ? g.rip + len : (g.rip + len) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
+        set_regs(g);
+        r.rip = g.rip;
+    };
+    if ((g.cr0 & kCr0Pe) && _machine.firmware() && !_machine.firmware()->linux_user()) {
+        uint32_t vec = 0, err = 0;
+        if (_interpreter.take_fault(vec, err)) {
+            r.exit.reason = abi::kVmExitFault;
+            r.exit.mmio_gpa = vec;
+            r.exit.vendor_info1 = err;
+            return true;
+        }
+    }
     if (p) {
-        if ((g.cr0 & kCr0Pe) && _machine.firmware()) {
+        if ((g.cr0 & kCr0Pe) && _machine.firmware() && !_machine.firmware()->linux_user()) {
             // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.
             if (p[0] == 0xF4) {
                 r.exit.reason = abi::kVmExitFault;
@@ -98,26 +116,20 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
                 return true;
             }
             if (p[0] == 0xCC) {
-                g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-                set_regs(g);
-                r.rip = g.rip;
+                advance_rip(1);
                 r.exit.reason = abi::kVmExitFault;
                 r.exit.mmio_gpa = 3;
                 r.exit.vendor_info1 = 0;
                 return true;
             }
         } else if (p[0] == 0xF4) { // HLT (real mode or kernel ring 0)
-            g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-            set_regs(g);
-            r.rip = g.rip;
+            advance_rip(1);
             r.exit.reason = abi::kVmExitHlt;
             r.exit.insn_len = 1;
             return true;
         }
         if (p[0] == 0xE6 && (p[1] == kFirmwarePort || p[1] == kVideoPort)) { // OUT imm8, AL
-            g.rip = (g.rip + 2u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-            set_regs(g);
-            r.rip = g.rip;
+            advance_rip(2);
             r.exit.reason = abi::kVmExitIo;
             r.exit.io_port = p[1];
             r.exit.io_size = 1;
@@ -127,9 +139,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
             return true;
         }
         if (p[0] == 0xEE && ((g.rdx & 0xFFFFu) == kFirmwarePort || (g.rdx & 0xFFFFu) == kVideoPort)) { // OUT DX, AL
-            g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-            set_regs(g);
-            r.rip = g.rip;
+            advance_rip(1);
             r.exit.reason = abi::kVmExitIo;
             r.exit.io_port = static_cast<uint32_t>(g.rdx & 0xFFFFu);
             r.exit.io_size = 1;
@@ -160,6 +170,7 @@ bool Cpu::run(abi::x86::VmRun& r) {
 bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
     const abi::x86::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
+    if (ex.reason != abi::kVmExitIo || !ex.io_is_in || ex.io_port != hw::kVgaStatus) _vga_status_polls = 0;
     switch (ex.reason) {
     case abi::kVmExitIntr:
         return true;
@@ -169,19 +180,44 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         r.event = abi::x86::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
         return true;
     case abi::kVmExitIo: {
-        if (!ex.io_size) return r.exit.irq_ready = 0, _interpreter.run(until);
+        if (!ex.io_size) {
+            const bool ran = _interpreter.run(until);
+            r.exit.irq_ready = ran && _interpreter.if_flag() ? 1u : 0u;
+            return ran;
+        }
         if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
             if (ex.io_port == kFirmwarePort) firmware->service(_machine, regs);
             else firmware->video_service(_machine, regs, static_cast<uint8_t>(ex.io_data));
-            r.exit.irq_ready = 0;
+            r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
             return set_regs(regs);
         }
         uint32_t v = ex.io_data;
         _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
-        if (!ex.io_is_in) return true;
+        if (!ex.io_is_in) {
+            // Coalesce VGA DAC palette bursts (0x3C9), Mode X plane switches (0x3C4/0x3C5), and AdLib/OPL write+delay
+            // bursts (0x388/0x389/0x220..0x229) on HW VMs to avoid bouncing through the kernel on every byte/poll.
+            const bool coalesce_vga = ex.io_port == hw::kVgaDacData ||
+                                      ((ex.io_port == hw::kVgaSeqIndex || ex.io_port == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
+            const bool coalesce_opl = _machine.has_sound() && Sb16::is_opl(static_cast<uint16_t>(ex.io_port));
+            if (!_vm.software() && firmware && (coalesce_vga || coalesce_opl)) {
+                if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+            }
+            return true;
+        }
         const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
+        if (!_vm.software() && firmware && ex.io_port == hw::kVgaStatus && ++_vga_status_polls >= 2u) {
+            abi::x86::VmRegs regs{};
+            if (get_regs(regs)) {
+                regs.rax = (regs.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
+                if (set_regs(regs)) {
+                    _vga_status_polls = 0;
+                    if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                    return true;
+                }
+            }
+        }
         r.rax = (r.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
         r.flags |= abi::x86::kVmRunGprs;
         return true;
@@ -217,13 +253,19 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         return true;
     }
     case abi::kVmExitMmio:
-        r.exit.irq_ready = 0; // the kernel tells after the instructions done here
-        if (device(ex.mmio_gpa) && _interpreter.run(until)) return true;
+        if (device(ex.mmio_gpa) && _interpreter.run(until)) {
+            r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+            return true;
+        }
+        r.exit.irq_ready = 0;
         return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitFault:
-        r.exit.irq_ready = 0;
         // Ports and flags
-        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(until)) return true;
+        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(until)) {
+            r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+            return true;
+        }
+        r.exit.irq_ready = 0;
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitVmmcall: // KVM's, of which there are none
         r.rax = static_cast<uint64_t>(-int64_t{kKvmErrNoCall});
@@ -237,10 +279,19 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
     }
 }
 
+bool Cpu::flush_gprs(abi::x86::VmRun& r) {
+    if (!(r.flags & abi::x86::kVmRunGprs)) return true;
+    abi::x86::VmRegs regs{};
+    if (!get_regs(regs)) return false;
+    regs.rax = r.rax, regs.rbx = r.rbx, regs.rcx = r.rcx, regs.rdx = r.rdx, regs.rip = r.rip;
+    r.flags &= ~abi::x86::kVmRunGprs;
+    return set_regs(regs);
+}
+
 bool Cpu::interrupt(abi::x86::VmRun& r, uint32_t vector) {
     Firmware* const firmware = _machine.firmware();
     abi::x86::VmRegs regs{};
-    if (!firmware || !firmware->takes(vector) || !get_regs(regs)) return false;
+    if (!firmware || !firmware->takes(vector) || !flush_gprs(r) || !get_regs(regs)) return false;
     firmware->interrupt(regs, vector);
     r.exit.irq_ready = 0;
     return set_regs(regs);
@@ -268,6 +319,8 @@ void Cpu::report(const abi::x86::VmRun& r) {
     fprintf(stderr, "rip %04x:%016llx rflags %llx rsp %04x:%016llx\r\ncr0 %llx cr3 %llx cr4 %llx efer %llx\r\n", g.cs.selector, x(g.rip), x(g.rflags), g.ss.selector, x(g.rsp),
             x(g.cr0), x(g.cr3), x(g.cr4), x(g.efer));
     fprintf(stderr, "rax %016llx rbx %016llx rcx %016llx rdx %016llx\r\nrsi %016llx rdi %016llx rbp %016llx\r\n", x(g.rax), x(g.rbx), x(g.rcx), x(g.rdx), x(g.rsi), x(g.rdi), x(g.rbp));
+    if (g.efer & kEferLma)
+        fprintf(stderr, "r8  %016llx r9  %016llx r10 %016llx r11 %016llx\r\nr12 %016llx r13 %016llx r14 %016llx r15 %016llx\r\n", x(g.r8), x(g.r9), x(g.r10), x(g.r11), x(g.r12), x(g.r13), x(g.r14), x(g.r15));
 }
 
 bool Cpu::device(uint64_t gpa) const { return _machine.device(gpa); }

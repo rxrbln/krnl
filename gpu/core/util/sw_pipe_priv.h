@@ -113,6 +113,7 @@ struct Tri {
     int32_t lfirst, lstep; // aliased lines: the major axis pixel of counter lcount, the direction
     bool ymajor;
     bool lmajor = false; // line_t by the major axis coordinate (Raster::line_major)
+    bool lback = false;  // ends a subpixel back, ties by the top-left rule (Raster::line_back)
     bool aa = false;    // antialiased line or point: coverage from the line rectangle or the point circle
     bool round = false; // multisampled round point: the samples inside its circle
     float ux, uy, len, lh, lstip; // unit direction, length, half width, stipple distance at the start
@@ -187,7 +188,10 @@ struct Frags {
 };
 
 struct Setup {
-    float z0, dz1, dz2, q0, q1, q2;
+    // depth at the pixel (zx0, zy0) and its steps, in double: barycentrics from far vertices cancel in float
+    double z0, zdx, zdy;
+    int32_t zx0, zy0;
+    float q0, q1, q2;
     float b1x, b1y, b2x, b2y; // barycentric steps of a pixel
     bool zclamp;              // offset depth, clamped to [0, 1] (GL 4.6 section 14.6.5)
 };
@@ -371,6 +375,7 @@ struct Ctx {
     float on_grid(float w) const;
     // subpixel bits of the card's grid: the raster batch's, else rs.subpixel_bits
     uint32_t grid_bits() const { return batch && batch->subpixel_bits ? batch->subpixel_bits : st->rs.subpixel_bits; }
+    int32_t grid_snap(float w, uint32_t bits) const { return st->rs.snap_floor ? gr::snap_floor(w, bits) : gr::snap(w, bits); }
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);

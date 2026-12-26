@@ -1,8 +1,8 @@
-// Synopsys DesignWare HDMI 1.4 transmitter: DDC, hot plug, frame composer, video path and Synopsys 3D TX PHY
+// Synopsys DesignWare HDMI 1.4 transmitter: DDC, hot plug, frame composer, video path, sound and Synopsys 3D TX PHY
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Registers and sequences documented by Linux drivers/gpu/drm/bridge/synopsys/dw-hdmi.{c,h}. The SoC driver says how
+// Registers and sequences documented by Linux drivers/gpu/drm/bridge/synopsys/dw-hdmi{.c,.h,-i2s-audio.c}. The SoC driver says how
 // the byte registers are wired to the bus and gives the PHY values of its board.
 
 #pragma once
@@ -64,5 +64,10 @@ bool limited_range(const modes::ModeTiming& m, bool hdmi);
 bool enable(const Regs& r, const Id& id, const modes::ModeTiming& m, bool hdmi, const PhyValues& phy);
 void disable(const Regs& r); // PHY off, no TMDS output
 bool phy_locked(const Regs& r);
+
+// Sound from an I2S master that sends 16 bits in slots of 32, stereo on the first data line. enable() and disable() turn it off.
+bool audio_input_i2s(const Regs& r); // the transmitter was built with it
+bool audio_on(const Regs& r, uint32_t rate, uint32_t tmds_khz); // false for a rate that it does not have
+void audio_off(const Regs& r);
 
 } // namespace fb::dw_hdmi

@@ -13,9 +13,16 @@ KRNL_MOD_NAME("usb-srv");
 KRNL_MOD_ROLE("usb");
 KRNL_MATCH_PCI_CLASS("0c:03");
 KRNL_MATCH_DT("apple,t8103-dwc3");
+KRNL_MATCH_DT("brcm,bcm2708-usb");
 KRNL_MATCH_DT("brcm,bcm2835-usb");
 KRNL_MATCH_DT("generic-ehci");
 KRNL_MATCH_DT("generic-ohci");
+KRNL_MATCH_DT("ingenic,jz4780-ehci");
+KRNL_MATCH_DT("ingenic,jz4780-ohci");
+KRNL_MATCH_DT("ingenic,jz4780-otg");
+KRNL_MATCH_DT("rockchip,rk3066-usb");
+KRNL_MATCH_DT("rockchip,rk3326-usb");
+KRNL_MATCH_DT("snps,dwc2");
 KRNL_MATCH_DT("snps,dwc3");
 KRNL_MATCH_DT("usb-dwc2");
 KRNL_MATCH_DT("usb-ehci");
@@ -123,6 +130,15 @@ void ack_all() {
     usb_mb();
 }
 
+// At most `ms`, less if a controller has to be looked at before
+uint32_t until_due(uint32_t ms) {
+    for (const Host* h = g_hosts; h; h = h->next) {
+        const uint32_t due = h->hcd->due_ms ? h->hcd->due_ms(h->hcd) : ~0u;
+        if (due < ms) ms = due;
+    }
+    return ms;
+}
+
 // Transfers of other devices go on while the service waits for a control transfer or a device to settle.
 void wait_hook(abi::IoRing& ring, uint32_t ms) {
     const uint32_t start = now_ms();
@@ -133,7 +149,7 @@ void wait_hook(abi::IoRing& ring, uint32_t ms) {
         (void)service_all();
         const uint32_t left = ms - (now_ms() - start);
         if (left > ms) return;
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, abi::kIrqAny, 0, 0, left ? left : 1u, 4));
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, abi::kIrqAny, 0, 0, until_due(left ? left : 1u), 4));
         if (r < 0 && r != abi::kErrAgain) usr::sleep_ms(ring, left ? left : 1u);
     } while (now_ms() - start < ms);
 }
@@ -689,7 +705,7 @@ int32_t receive(const abi::Sqe& recv) {
             look = hosts_changed();
             blocking = !service_all() && !look;
             if (blocking) {
-                const uint32_t check = every - (now - checked), wait = polled || unsure ? kPollMs : check;
+                const uint32_t check = every - (now - checked), wait = until_due(polled || unsure ? kPollMs : check);
                 bool irq = false;
                 for (const Host* h = g_hosts; h; h = h->next) irq |= h->hcd->irq_id != 0u;
                 recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);

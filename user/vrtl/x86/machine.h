@@ -44,6 +44,11 @@ public:
     virtual bool takes(uint32_t /*vector*/) const { return false; }
     virtual void interrupt(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/) {}
     virtual void fault(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/, uint32_t /*error*/) {}
+    // Linux user-mode ABI: guest memory lives directly in host VA (64-bit) or a host arena (32-bit).
+    virtual bool linux_user() const { return false; }
+    virtual uint8_t* user_host_base() const { return nullptr; }
+    virtual bool user_syscall(Machine& /*machine*/, abi::x86::VmRegs& /*regs*/, bool /*mode64*/) { return false; }
+    virtual bool user_segment(uint16_t /*sel*/, abi::x86::VmSeg& /*out*/) const { return false; }
 
 protected:
     ~Firmware() = default;
@@ -115,6 +120,8 @@ public:
         return tick_slow(now, due);
     }
     void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
+    uint64_t next_tick_ns() const { return __atomic_load_n(&_next_tick_ns, __ATOMIC_ACQUIRE); }
+    bool pic_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE); }
     bool irq_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE); }
     int32_t pic_ack();                      // its vector, or -1
     void cpu_halted();                      // for ever, unless another one wakes it
@@ -129,7 +136,7 @@ private:
     void run_alone();
     void run_cpus();
     void take_input(int ms); // waiting for it up to ms (-1: until there is some)
-    void show_frame(uint64_t now);
+    void show_frame(uint64_t now, bool force_poll = false);
     bool in_window(uint64_t gpa) const { return _view == Vga::View::kPlanes && gpa - Vga::kWindow < Vga::kPlane; }
     bool port_byte(uint16_t port, bool in, uint8_t& v);
     bool power_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
@@ -161,7 +168,7 @@ private:
     bool _apic = false, _pic_pending = false, _tick_pending = true, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;
-    uint64_t _next_frame = kNever;
+    uint64_t _next_frame = kNever, _next_text_poll = 0;
     alignas(8) uint64_t _next_tick_ns = 0;
     uint32_t _tsc_khz = 0;
     KvmClock _clock;

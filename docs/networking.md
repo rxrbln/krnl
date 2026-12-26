@@ -75,6 +75,9 @@ big, and fragments IPv4 without the DF bit. Rules for what may pass are describe
 | `/net/tcp/clone`, `/net/tcp/N/{ctl,data,listen,local,remote}` | TCP connections |
 | `/net/udp/clone`, `/net/udp/N/*`, `/net/udp/datagram` | UDP conversations and datagram sockets |
 
+`ping HOST` asks `/net/ping`, `ping -6 HOST` asks `/net/ping6`, which looks up the IPv6 address of a name and refuses an
+IPv4 address. Without a host both ask the gateway. The exit status is 0 only after an answer.
+
 `irq <line> wakeups <n> missed <m>` in the interface state: how often an interrupt ended a wait of `net-srv`, and how
 often a wait of at least 50 ms timed out although a frame was there. After three missed ones without an interrupt between
 them the card is polled every 10 ms, which `polled` behind the counters shows. The next interrupt that comes with a frame
@@ -330,7 +333,51 @@ and both directions of an ICMP exchange with QEMU's user network gateway.
 Congestion control is NewReno (RFC 5681, 6582) with the retransmission timer of RFC 6298 and zero window
 probes. Lost, duplicated and reordered segments are covered by the router test below.
 
+### At boot
+
+Interfaces use DHCP. Other settings come from `/etc/network` on the root volume: in each line an interface and a
+command as its `ctl` file takes it, `#` starts a comment. init applies a line as soon as the interface exists, again
+after a restart of `net-srv`, and logs only the number of a line that is refused.
+
+```
+wlan0 connect sec=wpa key=<passphrase> ssid=<name of the network>
+```
+
+The file holds the passphrase: `chmod 600 /etc/network`.
+
 ## 5. Wi-Fi
+
+```
+echo 'connect sec=wpa key=<passphrase> ssid=<name>' > /dev/net/wlan0/ctl
+echo disconnect > /dev/net/wlan0/ctl
+```
+
+After a failed or lost connection the station looks for the network again, after 2 s and then at intervals that double
+up to a minute, until `disconnect`; `auto_reconnect off` stops that.
+
+### Atheros AR9280
+
+`ath9k` drives the PCI Express card `168c:002a` without firmware, at 2.4 and 5 GHz, with the rates of 802.11a/b/g/n.
+Each channel starts with a full reset, the board values and transmit power of the EEPROM; a card whose EEPROM has a
+wrong checksum is refused. The noise floor is measured again every 30 seconds, the I/Q and ADC mismatch of the receiver
+once enough frames have arrived and again every 20 minutes. The adaptive noise immunity is not implemented.
+
+802.11n needs an open or a WPA2 network with CCMP. The driver uses 40 MHz if the access point offers it, two streams if
+the board has two chains, and the short guard interval at 40 MHz: up to 130 Mb/s at 20 MHz and 300 Mb/s at 40 MHz. An
+802.11ac access point is joined the same way. Under a Block Ack agreement up to eight frames go out as one aggregate.
+Those that the access point did not get are sent again, after ten times it is told not to wait for them. The driver
+keeps the share of frames that arrive for each rate and tries another one every 50 ms.
+
+`hw_diag` in the status file starts with the mode, such as `HT40 nss=2`, the state of the agreements (`ba=TR`), the
+aggregates sent and answered. Then come the frames received and dropped (checksum, PHY and other errors), frames sent,
+acknowledged, sent again and failed, resets, and the noise floor of both chains in dBm. It also says when the radio
+switch is off.
+
+`tests/host/ath9k-test` compares the registers after a channel change and after the calibration, and the transmit
+descriptors, with those of Linux 7.3. It also runs the rings on a model of the DMA engines with an access point that
+loses frames. `linux_ref.sh` there renews the comparison from a Linux source tree.
+
+### Intel Wireless-AC 8265
 
 The Intel Wireless-AC 8265 (`8086:24fd`, `iwlmvm`) uses API 36 firmware.
 If the firmware becomes available after the initial probe, place
@@ -522,6 +569,8 @@ Cost of a small packet in net-srv's IP layer on the build host (`objs/test-firew
 with one rule, about 1.2 ns for each further one that does not match, and 35 to 45 ns more with connection tracking.
 
 ## 8. Tests
+
+`scripts/test-wifi.cc` checks the Wi-Fi station on the host (command in its header).
 
 `scripts/test.sh` covers one interface per architecture, USB ECM on all four USB controllers, RNDIS on xHCI, emulated NCM, ECM
 and RNDIS adapters on xHCI and EHCI, TFTP boot,

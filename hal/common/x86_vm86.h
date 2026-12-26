@@ -137,6 +137,11 @@ template <class Memory> struct Vm86Monitor {
         case 0xCD: // INT n
             if (!read(cs, start + len, 1, imm)) return fail(abi::kVmExitMmio);
             ++len;
+            // Timer (1Ch), Ctrl-C (23h) and critical error (24h) may be hooked by DPMI; reflect all others in-kernel.
+            if (imm != 0x1Cu && imm != 0x23u && imm != 0x24u) {
+                ip = (start + len) & 0xFFFFu;
+                return interrupt(imm) || fail(abi::kVmExitMmio);
+            }
             out->reason = abi::kVmExitInt;
             out->mmio_gpa = imm;
             break;

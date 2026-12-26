@@ -17,6 +17,12 @@ constexpr uint8_t kPtSize = 0xf8;  // Input::io of the copy of the program's poi
 constexpr uint8_t kFbufXy = 0xfa;  // Input::io of the R500 RS's pixel position (RS_INST COL_CN 2, "fbuffer XY00")
 constexpr uint8_t kClip0 = 0xfc;   // Input::io of clip distances 4n..4n+3 the program reads for Key::clip only: kClip0 + n
 enum : uint8_t { kStippleNone, kStippleLine, kStipplePoly };
+// Key::femu of a unit the program filters, floats the TX only point samples (r5xx 1.2): filters, mipmap filter
+// (PipeMipFilter), axes whose taps outside read the border, axes of GL_CLAMP (coordinates clamped to [0, 1] first)
+constexpr uint16_t kFeOn = 1, kFeMagLin = 2, kFeMinLin = 4;
+constexpr uint32_t kFeMipShift = 3, kFeBorderShift = 5, kFeClampShift = 8;
+// cube maps: the wraps of s and t in two bits each, kFeEdge also for border and GL_CLAMP
+constexpr uint32_t kFeWrapShift = 11, kFeEdge = 0, kFeRepeat = 1, kFeMirror = 2, kFeMirrorEdge = 3;
 
 // Draw state the code depends on
 struct Key {
@@ -29,6 +35,7 @@ struct Key {
     bool offset = false;      // R500: polygon offset of filled faces in the program, from the derivatives of window z
     bool fbuf_xy = false;     // R500: gl_FragCoord.xy from the RS's pixel position (points and lines)
     uint8_t pt_xy = 0;        // points: gl_FragCoord.xy from the centre and the stuffed (S, T); 1 fixed, 2 program size
+    uint16_t femu[kUnits] = {}; // the program filters the unit's texels (kFeOn and the others), 0: the TX samples
     bool operator==(const Key&) const = default;
 };
 
@@ -46,6 +53,9 @@ enum class ConstKind : uint8_t {
     // depth compare on `unit`, results as vectors after the swizzle: `index` 0 of reference < texel, 1 of ==, 2 of >,
     // 3 the factor of the depth itself (no compare)
     kShadow,
+    kTexSize,   // Key::femu on `unit`: width, height, depth of the first level, the last level after it
+    kTexLod,    // its sampler's min and max LOD, LOD bias, the limit of the bias
+    kTexBorder, // its border colour in the format, after the swizzle
 };
 struct Const {
     ConstKind kind = ConstKind::kImm;
@@ -73,6 +83,7 @@ struct Program {
     bool kills = false;
     uint16_t units = 0; // texture units sampled
     uint16_t shadow = 0; // of them with depth compare: the depth in all components (texture_regs raw)
+    uint16_t emulated = 0; // of them the program filters (Key::femu, texture_regs emu)
     uint8_t stipple = kStippleNone; // Key::stipple
     uint8_t clip = 0;               // Key::clip
     bool depth_clamp = false;       // Key::depth_clamp

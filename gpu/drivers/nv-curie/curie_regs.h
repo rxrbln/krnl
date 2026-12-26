@@ -17,7 +17,6 @@ using namespace nv04; // channel 0, its push buffer and the 2D objects
 constexpr uint32_t kPmcUnits = 0x001540;         // enabled vertex and pixel units
 constexpr uint32_t kPbusPowerCtrl2 = 0x001588;
 constexpr uint32_t kPfbCfg0 = 0x100200, kPfbCfg1 = 0x100204;
-constexpr uint32_t kPfbTileNv30 = 0x100240, kPfbTileNv41 = 0x100600; // regions 16 bytes apart: address, limit, pitch
 
 // PCRTC of head A
 constexpr uint32_t kPcrtcConfig = 0x600804, kPcrtcGpioExt = 0x60081c, kPcrtc830 = 0x600830, kPcrtc834 = 0x600834;
@@ -50,7 +49,6 @@ constexpr uint32_t kFpDbgXround = 1u << 20, kFpDbgYround = 1u << 24, kFpDbgPwrdo
 // PGRAPH beyond the NV04 ones
 constexpr uint32_t kGrDebug4 = 0x400090, kGrCtxCtl = 0x400144, kGrState = 0x400714, kGrSurface = 0x400710;
 constexpr uint32_t kGrLimitViolPix = 0x400610, kGrBetaAnd = 0x400608, kGrPatternShape = 0x400810;
-constexpr uint32_t kGrTile = 0x400900, kGrTile1 = 0x406900, kGrTileNv47 = 0x400d00; // copies of the PFB regions
 constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754;
 
 // PGRAPH context (nouveau gr/regs.h): NV4x context program and its transfers, NV3x context table and transfers

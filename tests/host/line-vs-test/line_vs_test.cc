@@ -32,7 +32,7 @@ void check(bool ok, const char* what, uint32_t a = 0, uint32_t b = 0) {
 
 constexpr uint32_t kW = 128, kH = 64;
 constexpr uint64_t kVb = 0, kCorner = 0x4000, kIds = 0x4100, kInst = 0x4200, kIb = 0x4400, kColor = 0x10000, kDepth = 0x30000;
-constexpr uint64_t kVram = 0x50000;
+constexpr uint64_t kEdge = 0x4800, kVram = 0x50000;
 
 struct Vtx {
     float pos[4], col[4];
@@ -40,7 +40,15 @@ struct Vtx {
 
 struct Stats {
     uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0, instanced = 0;
+    uint32_t counted = 0; // stippled with kLineCountVarying
+    uint32_t strips = 0, strips_smooth = 0, strip_loops = 0, strip_restarts = 0; // LineVs::strip_count
     uint32_t indexed = 0, restarts = 0;
+    uint32_t gs = 0, gs_clipped = 0, gs_dropped = 0, gs_differ = 0;
+    uint32_t gs_smooth = 0, gs_smooth_differ = 0, gs_smooth_worst = 0; // line_gs() quads
+    uint32_t pass = 0, pass_smooth = 0, pass_differ = 0, pass_worst = 0; // line_pass_gs() without a geometry shader
+    uint32_t adj = 0, adj_smooth = 0, adj_differ = 0, adj_worst = 0;     // the same of lines with adjacency
+    uint32_t outline = 0, outline_kind[3] = {}, outline_far = 0, outline_differ = 0, outline_worst = 0; // outline_gs()
+    uint32_t outline_polys = 0, outline_edges = 0, outline_stipple = 0, outline_offset = 0, outline_late = 0, outline_slope = 0, outline_gl_order = 0;
 };
 
 // VS: position from attribute 0, colour from attribute 1 scaled by a uniform and a branch; FS: the colour, a flat
@@ -99,7 +107,8 @@ struct Directed {
     std::vector<std::array<float, 4>> pos;
 };
 
-void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
+// strips: stippled strips and loops with LineVs::strip_count, all inputs from memory
+void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr, bool strips = false) {
     auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
     auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
     std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
@@ -126,10 +135,10 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     st.rs.flags = (rnd(4) == 0 ? abi::kPipeRsFlatFirst : 0u) | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) |
                   (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u);
     const uint32_t pk = rnd(3);
-    const abi::PipePrim prim = dir ? dir->prim : pk == 0 ? abi::PipePrim::kLines : pk == 1 ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop;
+    const abi::PipePrim prim = strips ? (pk == 2 ? abi::PipePrim::kLineLoop : abi::PipePrim::kLineStrip) : dir ? dir->prim : pk == 0 ? abi::PipePrim::kLines : pk == 1 ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop;
     // smooth (lines, strips, loops), stippled (lines), both (lines)
     const uint32_t kind = prim == abi::PipePrim::kLines ? rnd(3) : 0;
-    const bool smooth = dir ? dir->smooth : kind != 1, stipple = dir ? dir->stipple : kind != 0;
+    const bool smooth = strips ? rnd(2) == 0 : dir ? dir->smooth : kind != 1, stipple = strips || (dir ? dir->stipple : kind != 0);
     // the quads' depth is off by up to 2^-7 where their corners snap: segments of a strip that fold back onto each
     // other would decide a depth test by it
     if (smooth && prim != abi::PipePrim::kLines) st.ds.depth_func = abi::PipeCompare::kAlways;
@@ -220,7 +229,13 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     cl.depth = rnd(2) ? 1.0f : unit();
     check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), st, cl), "reference clear");
     check(gpu::sw::sw_pipe_clear(got.data(), got.size(), st, cl), "clear");
+    // a counter start of m pattern units (kLineCountVarying) is the pattern rotated by m in the reference
+    const uint16_t pattern = st.rs.line_pattern;
+    const uint32_t m = stipple && !strips && rnd(2) ? 1 + rnd(15) : 0;
+    stats.counted += m != 0;
+    st.rs.line_pattern = static_cast<uint16_t>((pattern >> m | pattern << (16 - m)) & 0xffff);
     check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), st, dr), "reference draw");
+    st.rs.line_pattern = pattern;
 
     // The instances: one per segment, the corners from a buffer of 0, 1, 2, 3
     P::State xs = st;
@@ -231,7 +246,13 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     lo.zclamped = true;
     lo.flat = flat ? 1u << 2 : 0u; // the VS's third output, generic 1
     lo.same = divisor ? 1u << 1 : 0u; // the second input, generic 1
-    if (indexed) {
+    const bool pulled = indexed || strips;
+    lo.strip_count = strips;
+    if (strips) {
+        ++stats.strips, stats.strips_smooth += smooth, stats.strip_loops += prim == abi::PipePrim::kLineLoop;
+        stats.strip_restarts += indexed && st.ib.restart;
+    }
+    if (pulled) {
         lo.pull.index_bytes = static_cast<uint8_t>(nb), lo.pull.index_unit = 0, lo.pull.restart = st.ib.restart;
         lo.pull.attribs = divisor ? 1u : 3u, lo.pull.unit[0] = lo.pull.unit[1] = 1;
         lo.pull.fmt[0] = lo.pull.fmt[1] = F::kR32G32B32A32Float;
@@ -240,17 +261,22 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     }
     S::Module xvs, xfs;
     uint16_t fb = 0;
-    if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb)) {
+    if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb, m != 0 || strips)) {
         check(false, "line modules");
         return;
+    }
+    if (m) { // the count as the vertex stage's first instruction
+        const float c = static_cast<float>(m * st.rs.line_factor);
+        xvs.emit(S::Op::kMov, S::odst(xvs.output(S::Sem::kGeneric, U::kLineCountVarying), 0x1), S::msrc(xvs.imm_f(c, c, c, c)));
+        std::rotate(xvs.code.data(), xvs.code.data() + xvs.code.size() - 1, xvs.code.data() + xvs.code.size());
     }
     check(S::validate(xvs) && S::validate(xfs), "line modules validate");
     std::vector<uint32_t> vpv(U::line_vs_vec4s(lo) * 4);
     uint32_t* vp = vpv.data();
     uint32_t fp[20];
     U::line_vs_params(st.vp, st.rs.line_width, vp);
-    if (indexed) {
-        vp[8] = 0, vp[9] = static_cast<uint32_t>(dr.base_vertex), vp[10] = st.ib.restart_index;
+    if (pulled) {
+        vp[8] = 0, vp[9] = static_cast<uint32_t>(dr.base_vertex), vp[10] = st.ib.restart_index, vp[11] = dr.first;
         for (uint32_t j = 0; j < (divisor ? 1u : 2u); ++j) vp[12 + 4 * j] = 16 * j, vp[13 + 4 * j] = stride, vp[14 + 4 * j] = nv - 1;
     }
     U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fp);
@@ -284,7 +310,7 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     xs.nattrib = 7;
     if (divisor) xs.attrib[1] = {1, 5, F::kR32G32B32A32Float, 0}, xs.attrib[3] = xs.attrib[6], --xs.nattrib;
     // pulled: the corner, the positions, the instance's colour
-    if (indexed) {
+    if (pulled) {
         xs.attrib[0] = xs.attrib[4], xs.attrib[2] = xs.attrib[5], xs.attrib[3] = xs.attrib[6], xs.nattrib = 4;
         if (!divisor) xs.attrib[1] = xs.attrib[2], xs.attrib[2] = xs.attrib[3], xs.nattrib = 3;
     }
@@ -370,6 +396,10 @@ void declines() {
     fs.emit(S::Op::kMov, S::odst(fs.output(S::Sem::kColor, 0)), S::isrc(fs.input(S::Sem::kGeneric, U::kLineSegVarying)));
     uint16_t b = 0;
     check(!U::line_fs(fs, true, false, out, &b), "segment varying read declined");
+    S::Module fc;
+    fc.stage = S::Stage::kFragment;
+    fc.emit(S::Op::kMov, S::odst(fc.output(S::Sem::kColor, 0)), S::isrc(fc.input(S::Sem::kGeneric, U::kLineCountVarying)));
+    check(!U::line_fs(fc, false, true, out, &b, true), "count varying read declined");
     // a vertex module of position and n inputs, changed by f
     auto vs_of = [](uint32_t n, auto f) {
         S::Module m;
@@ -651,6 +681,364 @@ void pulls(std::mt19937& rng) {
 
 } // namespace
 
+// Geometry shader strips of line_gs() / line_fs(count) against the software pipe's stippled strips: strips of several
+// segments with EndPrim between, vertices past max_vertices, some beyond the view; smooth: the quads of line_gs() and
+// line_fs(quad), stippled or not, a flat output from the provoking vertex; pass: the vertex stage's lines, strips and
+// loops through line_pass_gs() against the software pipe's lines without a geometry shader
+void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false, bool pass = false, bool adj = false) {
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
+    std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
+    P::State st;
+    st.color[0].mem = {kColor, uint64_t{kW} * kH * 4}, st.color[0].fmt = F::kB8G8R8A8Unorm;
+    st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = kW * 4, st.ncolor = 1;
+    st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    st.rs.subpixel_bits = 4;
+    const abi::PipePrim prim = adj    ? (rnd(2) ? abi::PipePrim::kLinesAdj : abi::PipePrim::kLineStripAdj)
+                               : pass ? (rnd(3) == 0 ? abi::PipePrim::kLines : rnd(2) ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop)
+                                      : abi::PipePrim::kLines;
+    const bool stipple = (!smooth || rnd(2)) && (prim == abi::PipePrim::kLines || prim == abi::PipePrim::kLinesAdj);
+    st.rs.flags = (stipple ? abi::kPipeRsLineStipple : 0u) | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) |
+                  (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u) | (smooth ? abi::kPipeRsLineSmooth : 0u) |
+                  (smooth && rnd(3) == 0 ? abi::kPipeRsFlatFirst : 0u);
+    st.rs.line_width = smooth ? 0.25f + unit() * 6.75f : static_cast<float>(1 + rnd(3));
+    if (smooth && rnd(3)) {
+        P::Blend& b = st.blend[0];
+        b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha;
+        b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    }
+    st.rs.line_factor = static_cast<uint16_t>(1 + (rnd(2) ? rnd(3) : rnd(256))), st.rs.line_pattern = static_cast<uint16_t>(rng() | 1);
+    S::Module vs, gs, fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment, gs.stage = S::Stage::kGeometry;
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    const uint32_t vpos = vs.output(S::Sem::kPosition), vcol = vs.output(S::Sem::kGeneric, 0);
+    vs.emit(S::Op::kMov, S::odst(vpos), S::isrc(a0));
+    vs.emit(S::Op::kMov, S::odst(vcol), S::isrc(a1));
+    if (pass && smooth) vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kGeneric, 1, 0x1)), S::isrc(a1, S::swz_rep(3)));
+    const uint32_t fc = fs.input(S::Sem::kGeneric, 0), fo = fs.output(S::Sem::kColor, 0);
+    fs.emit(S::Op::kMov, S::odst(fo), S::isrc(fc));
+    // smooth: a flat second varying added to red
+    if (smooth) {
+        const uint32_t ff = fs.input(S::Sem::kGeneric, 1, S::Interp::kFlat, 0x1);
+        fs.emit(S::Op::kMad, S::odst(fo, 0x1), S::isrc(ff, S::swz_rep(0)), S::msrc(fs.imm_f(0.25f, 0.25f, 0.25f, 0.25f)), S::isrc(fc, S::swz_rep(0)));
+    }
+    const bool far = rnd(4) == 0;
+    gs.gs_in = S::GsPrim::kLines, gs.gs_out = S::GsPrim::kLines, gs.gs_max_vertices = static_cast<uint16_t>(2 + rnd(7));
+    const uint32_t ipos = gs.input(S::Sem::kPosition), icol = gs.input(S::Sem::kGeneric, 0);
+    const uint32_t opos = gs.output(S::Sem::kPosition), ocol = gs.output(S::Sem::kGeneric, 0);
+    const uint32_t ofl = smooth ? gs.output(S::Sem::kGeneric, 1, 0x1) : 0;
+    const uint32_t ne = gs.gs_max_vertices + rnd(3);
+    stats.gs_dropped += !pass && ne > gs.gs_max_vertices;
+    for (uint32_t e = 0; e < ne; ++e) {
+        const float m = far ? 1.0f : 0.25f;
+        const float dx = (static_cast<float>(rnd(129)) / 64.0f - 1.0f) * m, dy = (static_cast<float>(rnd(129)) / 64.0f - 1.0f) * m;
+        const uint32_t j = rnd(2);
+        gs.emit(S::Op::kAdd, S::odst(opos), S::gsrc(j, ipos), S::msrc(gs.imm_f(dx, dy, 0.0f, 0.0f)));
+        gs.emit(S::Op::kMul, S::odst(ocol), S::gsrc(j, icol), S::msrc(gs.imm_f(unit(), unit(), unit(), 1.0f)));
+        if (smooth) gs.emit(S::Op::kMov, S::odst(ofl, 0x1), S::msrc(gs.imm_f(unit(), 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
+        gs.emit(S::Op::kEmit);
+        if (rnd(4) == 0) gs.emit(S::Op::kEndPrim);
+    }
+    gs.emit(S::Op::kRet);
+    const uint32_t nv = adj ? 4 * (1 + rnd(2)) : 2 * (1 + rnd(4));
+    std::vector<Vtx> v(nv);
+    for (Vtx& x : v) {
+        const float m = far ? 1.4f : 0.7f;
+        x.pos[0] = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m, x.pos[1] = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m;
+        x.pos[2] = unit() * 1.6f - 0.8f, x.pos[3] = 1.0f;
+        for (float& c : x.col) c = unit();
+    }
+    stats.gs_clipped += !pass && far;
+    std::memcpy(ref.data() + kVb, v.data(), nv * sizeof(Vtx)), std::memcpy(got.data() + kVb, v.data(), nv * sizeof(Vtx));
+    st.vb[0].mem = {kVb, uint64_t{nv} * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    st.vs_ir = &vs, st.gs_ir = pass ? nullptr : &gs, st.fs_ir = &fs;
+    S::Module pgs;
+    if (pass && !U::line_pass_gs(vs.outputs, false, pgs, adj)) return check(false, "pass-through module");
+    P::Draw dr;
+    dr.prim = prim, dr.count = adj ? (prim == abi::PipePrim::kLinesAdj ? 4 * (1 + rnd(nv / 4)) : 4 + rnd(nv - 3)) : pass ? 2 + rnd(nv - 1) : nv;
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), st, cl) && gpu::sw::sw_pipe_clear(got.data(), got.size(), st, cl), "gs clear");
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), st, dr), "gs reference draw");
+    U::LineGs lo;
+    lo.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, lo.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp), lo.subpixel_bits = 4;
+    lo.quad = smooth, lo.zclamped = smooth, lo.flat = smooth ? 1u << 2 : 0u, lo.first = st.rs.flags & abi::kPipeRsFlatFirst;
+    S::Module xgs, xfs;
+    uint16_t fb = 0;
+    if (!U::line_gs(pass ? pgs : gs, lo, xgs) || !U::line_fs(fs, smooth, stipple, xfs, &fb, stipple)) return check(false, "gs line modules");
+    check(S::validate(xgs) && S::validate(xfs), "gs line modules validate");
+    uint32_t vp[4 * U::kLineVsVec4s], fp[4 * U::kLineFsVec4s];
+    U::line_vs_params(st.vp, st.rs.line_width, vp);
+    U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fp);
+    P::State xs = st;
+    xs.gs_ir = &xgs, xs.fs_ir = &xfs, xs.rs.flags &= ~(abi::kPipeRsLineStipple | abi::kPipeRsLineSmooth);
+    if (smooth) xs.rs.flags |= abi::kPipeRsDepthClamp;
+    xs.cb[P::kStageGs][0].cpu = reinterpret_cast<const uint8_t*>(vp), xs.cb[P::kStageGs][0].bytes = sizeof(vp);
+    xs.cb[P::kStageFs][fb].cpu = reinterpret_cast<const uint8_t*>(fp), xs.cb[P::kStageFs][fb].bytes = sizeof(fp);
+    check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, dr), "gs draw");
+    // quads: colour within 3, a few pixels of coverage about 0 apart (as the line_vs scenes)
+    uint32_t bad = 0, first = ~0u;
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        bool ok = true;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const int d = int{got[kColor + 4 * i + c]} - int{ref[kColor + 4 * i + c]};
+            ok &= smooth ? d >= -3 && d <= 3 : d == 0;
+        }
+        if (!ok) bad += 1, first = first == ~0u ? i : first;
+    }
+    if (adj) ++stats.adj, stats.adj_smooth += smooth, stats.adj_differ += bad, stats.adj_worst = std::max(stats.adj_worst, bad);
+    else if (pass) ++stats.pass, stats.pass_smooth += smooth, stats.pass_differ += bad, stats.pass_worst = std::max(stats.pass_worst, bad);
+    else if (smooth) ++stats.gs_smooth, stats.gs_smooth_differ += bad, stats.gs_smooth_worst = std::max(stats.gs_smooth_worst, bad);
+    else ++stats.gs, stats.gs_differ += bad;
+    check(bad <= (smooth ? 4u : 0u), "line_gs strips match", bad, first);
+    if (bad > (smooth ? 4u : 0u) && g_fails <= 20)
+        std::printf("  gs scene %u smooth %u: width %g factor %u pattern 0x%x flags 0x%x max %u emits %u far %u, first (%u, %u) got 0x%08x want 0x%08x\n",
+                    stats.gs + stats.gs_smooth, smooth, st.rs.line_width, st.rs.line_factor, st.rs.line_pattern, st.rs.flags, gs.gs_max_vertices, ne, far,
+                    first % kW, first / kW, *reinterpret_cast<const uint32_t*>(&got[kColor + 4 * first]),
+                    *reinterpret_cast<const uint32_t*>(&ref[kColor + 4 * first]));
+}
+
+// tri_pass_gs() emitting each triangle as C A B: GL's geometry input order of fan and odd strip triangles, where the
+// software pipe hands the first vertex convention's provoking vertex first; outline_gs() finds it by position
+bool rotated_pass_gs(const gpu::Vec<S::Io>& vs_out, S::Module& m) {
+    m = S::Module{};
+    m.stage = S::Stage::kGeometry, m.gs_in = S::GsPrim::kTriangles, m.gs_out = S::GsPrim::kTriangles, m.gs_max_vertices = 3;
+    std::vector<uint32_t> ins, outs;
+    for (const S::Io& io : vs_out) ins.push_back(m.input(io.sem, io.index, io.interp, io.mask)), outs.push_back(m.output(io.sem, io.index, io.mask));
+    for (const uint32_t v : {2u, 0u, 1u}) {
+        for (uint32_t i = 0; i < ins.size(); ++i) m.emit(S::Op::kMov, S::odst(outs[i], vs_out[i].mask), S::gsrc(v, ins[i]));
+        m.emit(S::Op::kEmit);
+    }
+    m.emit(S::Op::kEndPrim);
+    m.emit(S::Op::kRet);
+    return !m.failed();
+}
+
+// Polygon modes LINE (smooth: quads; aliased: line strips) and POINT through tri_pass_gs() and outline_gs() against the
+// software pipe's own polygon modes: lists, strips and fans of triangles in and beyond the view, culling, both windings;
+// quads, quad strips and polygons inside it (their clip edges split at the diagonal), edge flags, stipple, offsets;
+// first vertex convention strips and fans also in GL's geometry input order (rotated_pass_gs())
+void outline_scene(std::mt19937& rng, Stats& stats) {
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
+    std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
+    P::State st;
+    st.color[0].mem = {kColor, uint64_t{kW} * kH * 4}, st.color[0].fmt = F::kB8G8R8A8Unorm;
+    st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = kW * 4, st.ncolor = 1;
+    st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    st.rs.subpixel_bits = 4;
+    const uint32_t kind = rnd(3); // 0 smooth lines, 1 aliased lines, 2 points
+    const abi::PipePrim prims[6] = {abi::PipePrim::kTriangles, abi::PipePrim::kTriangleStrip, abi::PipePrim::kTriangleFan,
+                                    abi::PipePrim::kQuads, abi::PipePrim::kQuadStrip, abi::PipePrim::kPolygon};
+    const bool far = rnd(3) == 0;
+    const abi::PipePrim prim = prims[far || rnd(2) ? rnd(3) : 3 + rnd(3)];
+    const bool polys = prim == abi::PipePrim::kQuads || prim == abi::PipePrim::kQuadStrip || prim == abi::PipePrim::kPolygon;
+    const bool lists = prim == abi::PipePrim::kTriangles || prim == abi::PipePrim::kQuads || prim == abi::PipePrim::kPolygon;
+    const bool edges = lists && rnd(3) == 0, stipple = kind != 2 && !polys && rnd(3) == 0, offset = rnd(3) == 0;
+    const abi::PipePolyMode mode = kind == 2 ? abi::PipePolyMode::kPoint : abi::PipePolyMode::kLine;
+    st.rs.poly_front = st.rs.poly_back = mode;
+    const abi::PipeCull culls[4] = {abi::PipeCull::kNone, abi::PipeCull::kNone, abi::PipeCull::kFront, abi::PipeCull::kBack};
+    st.rs.cull = culls[rnd(4)];
+    st.rs.flags = (rnd(2) ? abi::kPipeRsFrontCcw : 0u) | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) | (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u) |
+                  (kind == 0 ? abi::kPipeRsLineSmooth : 0u) | (rnd(3) == 0 ? abi::kPipeRsFlatFirst : 0u) |
+                  (stipple ? abi::kPipeRsLineStipple : 0u) | (offset ? abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint : 0u);
+    st.rs.line_factor = static_cast<uint16_t>(1 + rnd(3)), st.rs.line_pattern = static_cast<uint16_t>(rng() | 1);
+    st.rs.offset_factor = unit() * 4.0f - 2.0f, st.rs.offset_units = unit() * 8.0f - 4.0f;
+    st.rs.offset_clamp = rnd(3) == 0 ? unit() * 0.02f - 0.01f : 0.0f;
+    if (offset) {
+        st.zs.mem = {kDepth, uint64_t{kW} * kH * 4}, st.zs.fmt = F::kZ24UnormS8Uint, st.zs.width = kW, st.zs.height = kH;
+        st.zs.pitch = kW * 4;
+        st.ds.depth_test = true, st.ds.depth_write = true, st.ds.depth_func = abi::PipeCompare::kAlways;
+    }
+    st.rs.line_width = kind == 0 ? 0.5f + unit() * 4.0f : static_cast<float>(1 + rnd(2));
+    st.rs.point_size = static_cast<float>(1 + rnd(4));
+    if (kind == 0 && rnd(2)) {
+        P::Blend& b = st.blend[0];
+        b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha;
+        b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    }
+    S::Module vs, fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(a0));
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kGeneric, 0)), S::isrc(a1));
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kGeneric, 1, 0x1)), S::isrc(a1, S::swz_rep(3)));
+    const uint32_t fc = fs.input(S::Sem::kGeneric, 0), fo = fs.output(S::Sem::kColor, 0);
+    const uint32_t ff = fs.input(S::Sem::kGeneric, 1, S::Interp::kFlat, 0x1);
+    fs.emit(S::Op::kMov, S::odst(fo), S::isrc(fc));
+    fs.emit(S::Op::kMad, S::odst(fo, 0x1), S::isrc(ff, S::swz_rep(0)), S::msrc(fs.imm_f(0.25f, 0.25f, 0.25f, 0.25f)), S::isrc(fc, S::swz_rep(0)));
+    const uint32_t nv = prim == abi::PipePrim::kTriangles ? 3 * (1 + rnd(3)) : prim == abi::PipePrim::kQuads ? 4 * (1 + rnd(2))
+                        : prim == abi::PipePrim::kQuadStrip ? 4 + 2 * rnd(3) : 3 + rnd(5);
+    std::vector<Vtx> v(nv);
+    for (Vtx& x : v) {
+        // behind the eye a third of the time: triangles with two such vertices need the guard band
+        const float m = far ? 1.6f : 0.8f, w = far && rnd(3) == 0 ? -0.5f + 1.5f * unit() : 1.0f;
+        x.pos[0] = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m * w, x.pos[1] = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m * w;
+        x.pos[2] = (unit() * (far ? 3.0f : 1.6f) - (far ? 1.5f : 0.8f)) * w, x.pos[3] = w;
+        for (float& c : x.col) c = unit();
+        if (edges) x.col[3] = rnd(3) ? 1.0f : 0.0f; // the edge flag
+    }
+    // quads and polygons convex and planar, as GL asks, inside the view (quads on ellipses, quad strips between two rails)
+    if (polys) {
+        // depth 0.12 to 0.88 keeps them inside the view volume in either depth convention
+        const float gx = (unit() - 0.5f) * 0.2f, gy = (unit() - 0.5f) * 0.2f, z0 = 0.35f + unit() * 0.3f;
+        const uint32_t per = prim == abi::PipePrim::kQuads ? 4 : nv;
+        for (uint32_t b = 0; b < nv; b += per) {
+            const float cx = unit() * 0.6f - 0.3f, cy = unit() * 0.6f - 0.3f, rx = 0.2f + unit() * 0.3f, ry = 0.4f + unit() * 0.2f;
+            const float step = 6.2831853f / static_cast<float>(per), a0 = unit() * step;
+            std::vector<float> ang(per);
+            for (uint32_t k = 0; k < per; ++k) ang[k] = a0 + step * (static_cast<float>(k) + (unit() - 0.5f) * 0.5f);
+            for (uint32_t k = 0; k < per; ++k) {
+                Vtx& x = v[b + k];
+                if (prim == abi::PipePrim::kQuadStrip) {
+                    const float px = -0.8f + 1.6f * static_cast<float>(k / 2) / static_cast<float>(nv / 2 - 1) + (unit() - 0.5f) * 0.1f;
+                    x.pos[0] = px, x.pos[1] = (k & 1 ? 0.5f : -0.5f) + (unit() - 0.5f) * 0.3f;
+                } else {
+                    x.pos[0] = cx + rx * std::cos(ang[k]), x.pos[1] = cy + ry * std::sin(ang[k]);
+                }
+                x.pos[2] = z0 + gx * x.pos[0] + gy * x.pos[1], x.pos[3] = 1.0f;
+            }
+        }
+    }
+    std::memcpy(ref.data() + kVb, v.data(), nv * sizeof(Vtx)), std::memcpy(got.data() + kVb, v.data(), nv * sizeof(Vtx));
+    if (edges) {
+        st.edge.on = true, st.edge.mem = {kEdge, nv}, st.edge.stride = 1;
+        for (uint32_t i = 0; i < nv; ++i) ref[kEdge + i] = got[kEdge + i] = v[i].col[3] != 0.0f;
+    }
+    st.vb[0].mem = {kVb, uint64_t{nv} * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    st.vs_ir = &vs, st.fs_ir = &fs;
+    P::Draw dr;
+    dr.prim = prim, dr.count = nv;
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks | (offset ? abi::kPipeClearDepth : 0u), cl.depth = 1.0f;
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), st, cl) && gpu::sw::sw_pipe_clear(got.data(), got.size(), st, cl), "outline clear");
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), st, dr), "outline reference draw");
+    // the outline: flat output 2 (the generic 1 of the pass), first vertex convention of strips and fans by position
+    S::Module pgs, ogs, xfs;
+    if (!U::tri_pass_gs(vs.outputs, false, pgs)) return check(false, "outline pass module");
+    const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+    U::OutlineGs o;
+    o.mode = kind == 0 ? U::OutlineMode::kQuads : kind == 1 ? U::OutlineMode::kLines : U::OutlineMode::kPoints;
+    o.front = st.rs.cull == abi::PipeCull::kNone || st.rs.cull == abi::PipeCull::kBack;
+    o.back = st.rs.cull == abi::PipeCull::kNone || st.rs.cull == abi::PipeCull::kFront;
+    o.front_positive = !(st.rs.flags & abi::kPipeRsFrontCcw);
+    o.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, o.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp);
+    o.flat = 1u << 2, o.subpixel_bits = 4;
+    o.provoke = !first ? U::OutlineProvoke::kLast : prim == abi::PipePrim::kTriangles ? U::OutlineProvoke::kFirst : U::OutlineProvoke::kFirstMin;
+    o.prim = prim == abi::PipePrim::kQuads ? U::OutlinePrim::kQuads : prim == abi::PipePrim::kQuadStrip ? U::OutlinePrim::kQuadStrip
+             : prim == abi::PipePrim::kPolygon ? U::OutlinePrim::kPolygon : U::OutlinePrim::kTriangles;
+    o.offset = offset;
+    if (edges) vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kGeneric, U::kOutlineEdgeVarying, 0x1), 0x1), S::isrc(a1, S::swz_rep(3)));
+    // polygons: the first vertex in either convention (GL 4.6 compatibility table 13.2); the software pipe's triangles of
+    // strips, fans and quads lead with the provoking vertex in the first one, which positions find as well
+    if (prim == abi::PipePrim::kPolygon) o.provoke = rnd(2) ? U::OutlineProvoke::kFirst : U::OutlineProvoke::kFirstMin;
+    if (first && prim == abi::PipePrim::kQuads) o.provoke = U::OutlineProvoke::kFirstMin;
+    if (polys || (first && prim != abi::PipePrim::kTriangles)) { // positions: inner edges, strips and fans first
+        if (first && prim == abi::PipePrim::kTriangleFan) o.provoke = U::OutlineProvoke::kFirstMid;
+        if (first && prim == abi::PipePrim::kQuadStrip) o.provoke = U::OutlineProvoke::kFirstMin;
+        const uint32_t vid = vs.input(S::Sem::kVertexId, 0, S::Interp::kFlat, 0x1);
+        vs.emit(S::Op::kI2F, S::odst(vs.output(S::Sem::kGeneric, U::kOutlinePosVarying, 0x1), 0x1), S::isrc(vid, S::swz_rep(0)));
+    }
+    const bool gl_order = first && (prim == abi::PipePrim::kTriangleStrip || prim == abi::PipePrim::kTriangleFan) && rnd(2);
+    if (gl_order && !rotated_pass_gs(vs.outputs, pgs)) return check(false, "outline rotated pass module");
+    if (!gl_order && (edges || polys || first) && !U::tri_pass_gs(vs.outputs, false, pgs)) return check(false, "outline pass module");
+    uint16_t fb = 0;
+    if (!U::outline_gs(pgs, o, ogs)) return check(false, "outline module");
+    if (kind != 2 && !U::line_fs(fs, kind == 0, stipple, xfs, &fb, stipple)) return check(false, "outline fragment module");
+    check(S::validate(ogs) && (kind == 2 || S::validate(xfs)), "outline modules validate");
+    uint32_t op[4 * U::kOutlineVec4s], fp[4 * U::kLineFsVec4s];
+    U::outline_params(st.vp, st.rs.line_width, st.rs, 2.0f / 16777216.0f, nv, op);
+    U::line_fs_params(st.rs.line_factor, stipple ? st.rs.line_pattern : 0xffff, st.rs.line_width, fp);
+    P::State xs = st;
+    xs.gs_ir = &ogs, xs.fs_ir = kind == 2 ? &fs : &xfs, xs.edge.on = false;
+    xs.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
+    xs.rs.poly_front = xs.rs.poly_back = abi::PipePolyMode::kFill, xs.rs.cull = abi::PipeCull::kNone;
+    xs.rs.flags |= abi::kPipeRsDepthClamp;
+    xs.cb[P::kStageGs][0].cpu = reinterpret_cast<const uint8_t*>(op), xs.cb[P::kStageGs][0].bytes = sizeof(op);
+    xs.cb[P::kStageFs][fb].cpu = reinterpret_cast<const uint8_t*>(fp), xs.cb[P::kStageFs][fb].bytes = sizeof(fp);
+    check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, dr), "outline draw");
+    auto win = [&](const Vtx& x) {
+        const float z = x.pos[2] / x.pos[3];
+        return std::array<double, 3>{(x.pos[0] / x.pos[3] + 1.0) * kW / 2, (x.pos[1] / x.pos[3] + 1.0) * kH / 2,
+                                     st.rs.flags & abi::kPipeRsClipHalfZ ? z : z * 0.5 + 0.5};
+    };
+    // quads and polygons with offset: the software pipe takes the slope of the polygon's largest fan triangle,
+    // outline_gs() each triangle's; snapping to the 1/16 grid moves a triangle's slope g by at most
+    // 2 delta (|gx| + |gy|) (|d1|1 + |d2|1) / |d1 x d2| (delta 1/32): bounded over all triangles of the corners
+    double mtol = 0.0;
+    const uint32_t unit_n = prim == abi::PipePrim::kPolygon ? nv : 4, unit_step = prim == abi::PipePrim::kQuadStrip ? 2 : unit_n;
+    for (uint32_t b = 0; offset && polys && b + unit_n <= nv; b += unit_step) {
+        std::vector<std::array<double, 3>> p(unit_n);
+        for (uint32_t k = 0; k < unit_n; ++k) p[k] = win(v[b + k]);
+        double best = 0.0, gx = 0.0, gy = 0.0;
+        for (uint32_t i = 0; i < unit_n; ++i)
+            for (uint32_t j = i + 1; j < unit_n; ++j)
+                for (uint32_t k = j + 1; k < unit_n; ++k) {
+                    const double ax = p[j][0] - p[i][0], ay = p[j][1] - p[i][1], bx = p[k][0] - p[i][0], by = p[k][1] - p[i][1];
+                    const double det = ax * by - bx * ay, z1 = p[j][2] - p[i][2], z2 = p[k][2] - p[i][2];
+                    if (std::fabs(det) > std::fabs(best)) best = det, gx = (z1 * by - z2 * ay) / det, gy = (z2 * ax - z1 * bx) / det;
+                }
+        for (uint32_t i = 0; i < unit_n; ++i)
+            for (uint32_t j = i + 1; j < unit_n; ++j)
+                for (uint32_t k = j + 1; k < unit_n; ++k) {
+                    const double ax = p[j][0] - p[i][0], ay = p[j][1] - p[i][1], bx = p[k][0] - p[i][0], by = p[k][1] - p[i][1];
+                    const double det = std::fabs(ax * by - bx * ay);
+                    if (det > 0.0)
+                        mtol = std::max(mtol, 2.0 * 2.0 / 32.0 * (std::fabs(gx) + std::fabs(gy)) *
+                                                  (std::fabs(ax) + std::fabs(ay) + std::fabs(bx) + std::fabs(by)) / det);
+                }
+    }
+    // the last vertex convention splits quads (v0 v1 v3) (v1 v2 v3), which draws v3 v0 ahead of v1 v2: the pixels where
+    // edges meet at v3 (quad strips: v2) take the other edge's value. GL leaves the order of a polygon's edges open
+    std::vector<std::array<double, 3>> late;
+    if (kind != 2 && !first && (prim == abi::PipePrim::kQuads || prim == abi::PipePrim::kQuadStrip))
+        for (uint32_t k = prim == abi::PipePrim::kQuads ? 3 : 2; k < nv; k += prim == abi::PipePrim::kQuads ? 4 : 2)
+            if (prim == abi::PipePrim::kQuads || k + 1 < nv) late.push_back(win(v[k]));
+    const double late_r = 2.0 * st.rs.line_width + 2.0;
+    uint32_t bad = 0, firstbad = ~0u;
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        bool near_late = false;
+        for (const auto& l : late) near_late |= std::hypot(i % kW + 0.5 - l[0], i / kW + 0.5 - l[1]) <= late_r;
+        if (near_late) {
+            stats.outline_late += 1;
+            continue;
+        }
+        bool ok = true;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const int d = int{got[kColor + 4 * i + c]} - int{ref[kColor + 4 * i + c]};
+            // clipped vertices: outline_gs() weighs the outputs by interpolated barycentrics, the software pipe
+            // interpolates each output, which can round 1 apart
+            const int tol = kind == 0 ? 3 : far ? 1 : 0;
+            ok &= d >= -tol && d <= tol;
+        }
+        if (offset) {
+            uint32_t za, ze;
+            std::memcpy(&za, &got[kDepth + 4 * i], 4), std::memcpy(&ze, &ref[kDepth + 4 * i], 4);
+            const int64_t dz = int64_t{za & 0xffffff} - int64_t{ze & 0xffffff};
+            const int64_t slope = static_cast<int64_t>(std::fabs(st.rs.offset_factor) * mtol * 16777215.0);
+            const int64_t tol = (kind == 0 ? int64_t{1} << 17 : 64) + slope;
+            stats.outline_slope = std::max(stats.outline_slope, static_cast<uint32_t>(slope));
+            ok &= dz >= -tol && dz <= tol;
+        }
+        if (!ok) bad += 1, firstbad = firstbad == ~0u ? i : firstbad;
+    }
+    ++stats.outline, stats.outline_kind[kind] += 1, stats.outline_far += far, stats.outline_differ += bad;
+    stats.outline_polys += polys, stats.outline_edges += edges, stats.outline_stipple += stipple, stats.outline_offset += offset;
+    stats.outline_gl_order += gl_order;
+    stats.outline_worst = std::max(stats.outline_worst, bad);
+    check(bad <= (kind == 0 ? 4u : 0u), "outline matches", bad, firstbad);
+    if (bad > (kind == 0 ? 4u : 0u) && g_fails <= 20)
+        std::printf("  outline scene %u kind %u prim %u cull %u flags 0x%x width %g far %u: first (%u, %u) got 0x%08x want 0x%08x depth 0x%06x 0x%06x\n",
+                    stats.outline, kind, static_cast<uint32_t>(prim), static_cast<uint32_t>(st.rs.cull), st.rs.flags, st.rs.line_width, far,
+                    firstbad % kW, firstbad / kW, *reinterpret_cast<const uint32_t*>(&got[kColor + 4 * firstbad]),
+                    *reinterpret_cast<const uint32_t*>(&ref[kColor + 4 * firstbad]), *reinterpret_cast<const uint32_t*>(&got[kDepth + 4 * firstbad]) & 0xffffff,
+                    *reinterpret_cast<const uint32_t*>(&ref[kDepth + 4 * firstbad]) & 0xffffff);
+}
+
+bool rnd_bit(std::mt19937& rng) { return rng() & 1; }
+
 int main(int argc, char** argv) {
     const uint32_t n = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 400;
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 5);
@@ -660,8 +1048,29 @@ int main(int argc, char** argv) {
     pulls(rng);
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
     directed(rng, st);
-    std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u pixels apart, at most %u\n",
-                st.scenes, st.smooth, st.stipple, st.both, st.clipped, st.instanced, st.indexed, st.restarts, st.differ, st.pixels, st.worst);
+    for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st);
+    for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st, true);
+    Stats ss; // the strip counts apart
+    for (uint32_t i = 0; i < n / 2; ++i) scene(rng, ss, nullptr, true);
+    for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st, rnd_bit(rng), true);
+    for (uint32_t i = 0; i < n / 4; ++i) gs_scene(rng, st, rnd_bit(rng), true, true);
+    for (uint32_t i = 0; i < n / 2; ++i) outline_scene(rng, st);
+    std::printf("scenes %u (smooth %u, stippled %u, both %u, counted %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u "
+                "pixels apart, at most %u\n",
+                st.scenes, st.smooth, st.stipple, st.both, st.counted, st.clipped, st.instanced, st.indexed, st.restarts, st.differ,
+                st.pixels, st.worst);
+    std::printf("stippled strips %u (smooth %u, loops %u, restarted %u, beyond the view %u, instanced %u): %u pixels apart, at most %u\n",
+                ss.strips, ss.strips_smooth, ss.strip_loops, ss.strip_restarts, ss.clipped, ss.instanced, ss.differ, ss.worst);
+    std::printf("pass-through strips %u (smooth %u): %u pixels apart, at most %u\n", st.pass, st.pass_smooth, st.pass_differ, st.pass_worst);
+    std::printf("pass-through lines with adjacency %u (smooth %u): %u pixels apart, at most %u\n", st.adj, st.adj_smooth, st.adj_differ,
+                st.adj_worst);
+    std::printf("polygon outlines %u (smooth %u, lines %u, points %u, beyond the view %u, quads and polygons %u, edge flags %u, "
+                "stippled %u, offset %u, GL input order %u): %u pixels apart, at most %u; %u pixels at late quad corners skipped, offset slope tolerance "
+                "at most %u\n", st.outline,
+                st.outline_kind[0], st.outline_kind[1], st.outline_kind[2], st.outline_far, st.outline_polys, st.outline_edges,
+                st.outline_stipple, st.outline_offset, st.outline_gl_order, st.outline_differ, st.outline_worst, st.outline_late, st.outline_slope);
+    std::printf("geometry shader strips %u, smooth %u (beyond the view %u, vertices dropped %u): %u pixels apart, smooth %u, at most %u\n",
+                st.gs, st.gs_smooth, st.gs_clipped, st.gs_dropped, st.gs_differ, st.gs_smooth_differ, st.gs_smooth_worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

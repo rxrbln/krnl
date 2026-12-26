@@ -159,6 +159,11 @@ struct R600Dev {
         bool compressed; // drawn since the last SPECIAL_EXPAND_SAMPLES
     };
     gpu::Vec<MsReady> ms_ready;
+    struct StippleTex { // polygon stipple textures (prim_aa stipple_texels), one per pattern for the driver's life
+        uint32_t rows[32];
+        uint64_t off;
+    };
+    gpu::Vec<StippleTex> stipple_tex;
     uint64_t dummy_mask = 0, dummy_mask_bytes = 0; // CMASK and FMASK of R6xx resolve destinations
     // Geometry shader rings (SQ_ESGS_RING_*, SQ_GSVS_RING_*): VRAM offsets and bytes, none before the first use
     uint64_t esgs_ring = 0, esgs_bytes = 0, gsvs_ring = 0, gsvs_bytes = 0;
@@ -328,7 +333,7 @@ void emit_so_flush(Commands& c);
 
 // msaa.cc: sample locations and counts, CMASK and FMASK of multisampled colour, resolves
 // PA_SC_AA_*: samples of the targets, MSAA_ENABLE, the sample mask, alpha to coverage
-void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c);
+void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c, bool line_stipple = false);
 bool build_ps_resolve_zs(R600Dev* d);
 bool build_ps_copy_sample(R600Dev* d);
 // The CMASK of a multisampled image in its initial state before the first draw (CPU, before hdp_flush); written:

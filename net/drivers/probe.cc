@@ -12,6 +12,7 @@ namespace net {
 
 NicDev* probe_sun8i_emac(abi::IoRing&, const abi::PlatformDevInfo&);
 NicDev* probe_bcmgenet(abi::IoRing&, const abi::PlatformDevInfo&);
+NicDev* probe_cadence_gem(abi::IoRing&, const abi::PlatformDevInfo&);
 NicDev* probe_brcmfmac_sdio(abi::IoRing&, const abi::PlatformDevInfo&);
 
 namespace {
@@ -203,6 +204,12 @@ struct Scan {
             }
             return true;
         }, abi::kPlatformBcmGenet);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_cadence_gem(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformCadenceGem);
         // The platform device index includes unrelated devices (MMC, GPU, ...);
         // the GMAC hardware unit is numbered among the GMAC platform devices.
         uint32_t gmac_unit = 0;

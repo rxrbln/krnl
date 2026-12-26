@@ -89,6 +89,33 @@ void Dpmi::default_handler(abi::x86::VmRegs& g, uint32_t vector) {
     if (vector == 0x31) return int31(g);
     if (vector == 0x21 && ax >> 8 == 0x4C) return end(g, static_cast<uint8_t>(ax));
     if (vector == 0x2F && ax == 0x1686) return low(g.rax, 0); // in protected mode
+    if (vector == Mouse::kVector) {
+        if (ax == 0x0000 || ax == 0x0021) {
+            _mouse_handler = {}, _mouse_mask = 0;
+        } else if (ax == 0x000C || ax == 0x0014) {
+            const Address old = _mouse_handler;
+            const uint16_t old_mask = _mouse_mask;
+            _mouse_mask = static_cast<uint16_t>(g.rcx);
+            _mouse_handler = {g.es.selector, reach(g.rdx)};
+            if (Mouse* const m = _dos.mouse()) {
+                const bool on = _mouse_mask && _mouse_handler.selector;
+                m->set_callback(on ? _mouse_mask : 0u, on ? kRom : 0u, on ? static_cast<uint16_t>(kDpmiStubs + kMouseCallback * kDpmiStub) : 0u);
+            }
+            if (ax == 0x0014) {
+                low(g.rcx, old_mask);
+                if (_wide) g.rdx = old.offset;
+                else low(g.rdx, old.offset);
+                g.es = old.selector ? segment(old.selector) : abi::x86::VmSeg{};
+            }
+            return;
+        } else if (ax == 0x0016) {
+            if (Mouse* const m = _dos.mouse()) m->save_state(address(g.es.selector, reach(g.rdx)));
+            return;
+        } else if (ax == 0x0017) {
+            if (Mouse* const m = _dos.mouse()) m->restore_state(address(g.es.selector, reach(g.rdx)));
+            return;
+        }
+    }
     const bool device = (vector >= 0x08 && vector < 0x10) || (vector >= 0x70 && vector < 0x78);
     reflect(g, vector, device ? Kind::kRealInterrupt : Kind::kReflected);
 }
@@ -168,9 +195,26 @@ void Dpmi::protected_return(abi::x86::VmRegs& g, bool exception) {
         g.cs = segment(c.cs), g.rip = c.ip, g.ss = segment(c.ss), g.rsp = c.sp;
         return set(g, false);
     }
-    if (s.kind != Kind::kInterrupt) return broken(g, "a return from the wrong mode");
+    if (s.kind != Kind::kInterrupt && s.kind != Kind::kMouseCallback) return broken(g, "a return from the wrong mode");
     g = s.regs;
     set(g, s.protected_mode);
+}
+
+void Dpmi::mouse_callback(abi::x86::VmRegs& g) {
+    if (!_mouse_handler.selector || !descriptor(_mouse_handler.selector)) return;
+    if (!save(g, Kind::kMouseCallback)) return;
+    const uint16_t ax = static_cast<uint16_t>(g.rax), bx = static_cast<uint16_t>(g.rbx), cx = static_cast<uint16_t>(g.rcx),
+                   dx = static_cast<uint16_t>(g.rdx), si = static_cast<uint16_t>(g.rsi), di = static_cast<uint16_t>(g.rdi);
+    enter_protected(g, _mouse_handler);
+    g.rax = ax, g.rbx = bx, g.rcx = cx, g.rdx = dx, g.rsi = si, g.rdi = di;
+    g.ds = g.es = g.fs = g.gs = {};
+    const bool code32 = wide(_mouse_handler.selector), big = wide(g.ss.selector);
+    for (const uint32_t v : {uint32_t{kHostSelector}, uint32_t{kDpmiHalts + kMouseReturn}}) {
+        const uint32_t sp = static_cast<uint32_t>(g.rsp) - (code32 ? 4u : 2u);
+        big ? void(g.rsp = sp) : low(g.rsp, sp);
+        const uint32_t at = address(g.ss.selector, big ? sp : sp & 0xFFFFu);
+        code32 ? _vm.put(at, v) : _vm.put(at, static_cast<uint16_t>(v));
+    }
 }
 
 // Real mode called the address of a callback.
@@ -217,7 +261,7 @@ void Dpmi::fault(abi::x86::VmRegs& g, uint32_t vector, uint32_t error) {
     constexpr uint32_t kInt = 2; // of the error code: it is a vector
     if (vector == kVecGp && g.cs.selector == kHostSelector && g.rip >= kDpmiHalts) {
         const uint32_t halt = static_cast<uint32_t>(g.rip) - kDpmiHalts;
-        if (halt == kReturn || halt == kExceptionReturn) return protected_return(g, halt == kExceptionReturn);
+        if (halt == kReturn || halt == kExceptionReturn || halt == kMouseReturn) return protected_return(g, halt == kExceptionReturn);
         if (halt == kToReal) return switch_mode(g, false);
         // The others were called: back to the caller, by RETF or IRET
         const uint32_t ip = pop(g), cs = pop(g);

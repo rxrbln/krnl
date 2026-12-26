@@ -93,6 +93,12 @@ struct Ctx {
         default: return f(v[kOut + nout * 4u + pl - kUserPlane]);
         }
     }
+    // a vertex the view volume's plane pl cut exactly on it, so that edges along the viewport lie on its border
+    void on_plane(uint32_t* v, uint32_t pl) const {
+        if (pl >= 6) return;
+        const float w = f(v[3]);
+        v[pl >> 1] = u(pl == 4 && (st.rs.flags & abi::kPipeRsClipHalfZ) ? 0.0f : pl & 1u ? w : -w);
+    }
     uint32_t copy_in(uint32_t pool_vertex);
     uint32_t alloc() {
         const size_t at = scratch.size();
@@ -513,7 +519,7 @@ void Ctx::line(uint32_t a, uint32_t b, uint32_t prov, bool reset) {
 }
 
 // A polygon through clipping, culling, two-sided colour, offset and its face's mode. Clipping keeps the boundary
-// edges; new ones are boundary edges on user clip planes only, as NVIDIA's and draw's clipper do (draw_pipe_clip.c)
+// edges; the new ones along every clip plane are boundary edges (GL 4.6 compatibility 13.7, as the software pipe)
 void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
     for (uint32_t j = 0; j < n; ++j)
         if (flags[v[j]] & kDead) return;
@@ -539,27 +545,29 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
             if (ia && (!nxt.push(a) || !nfl.push(fl[i]))) return void(oom = true);
             if (ia == ib_) continue;
             const uint32_t x = ia ? lerp(a, b, gr::clip_t(da, db)) : lerp(b, a, gr::clip_t(db, da));
-            const uint8_t e = ia ? (pl >= kUserPlane ? kEdge : 0) : fl[i];
+            const uint8_t e = ia ? kEdge : fl[i];
             if (x == kNone || !nxt.push(x) || !nfl.push(e)) return void(oom = true);
+            on_plane(sv(x), pl);
         }
         cur.swap(nxt), fl.swap(nfl);
         if (cur.size() < 3) return;
     }
     n = static_cast<uint32_t>(cur.size());
     for (uint32_t s : cur) window(s);
-    // facing and culling of zero area from the snapped positions, as the software pipe
+    // facing and culling from the snapped positions, as the software pipe: zero area is a back face, which modes LINE
+    // and POINT draw (GL 4.6 14.6.1)
     if (!snapped.resize(size_t{n} * 2u)) return void(oom = true);
     int32_t *X = snapped.data(), *Y = X + n;
     for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(f(sv(cur[i])[4])), Y[i] = gr::snap(f(sv(cur[i])[5]));
     uint32_t bi;
     const int64_t area = gr::fan_area(X, Y, n, bi);
-    if (!area) return;
-    const bool front = (area < 0) == front_ccw;
+    const bool front = area && (area < 0) == front_ccw;
     const abi::PipeCull cull = st.rs.cull;
     if (cull == abi::PipeCull::kFrontAndBack || (cull == abi::PipeCull::kFront && front) ||
         (cull == abi::PipeCull::kBack && !front))
         return;
     const abi::PipePolyMode mode = front ? st.rs.poly_front : st.rs.poly_back;
+    if (!area && mode == abi::PipePolyMode::kFill) return;
     // lines and points have no facing for the hardware: their colours are those of the polygon's face
     if (two_side && !front && mode != abi::PipePolyMode::kFill)
         for (uint32_t s : cur)

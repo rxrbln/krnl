@@ -24,6 +24,7 @@ public:
     bool set_regs(const abi::x86::VmRegs& r) { return _vm.software() ? _vm.set_regs(r) : _vm.call(_ring, abi::kVmSetRegs, const_cast<abi::x86::VmRegs*>(&r), _index) == 0; }
     bool run(abi::x86::VmRun& r); // or prints why it cannot
     bool handle(abi::x86::VmRun& r, uint64_t until); // the exit; false if it cannot
+    bool flush_gprs(abi::x86::VmRun& r); // commits pending kVmRunGprs before get_regs/set_regs
     bool interrupt(abi::x86::VmRun& r, uint32_t vector); // to the firmware, if that delivers this vector
     void report(const abi::x86::VmRun& r);
     Lapic& lapic() { return _lapic; }
@@ -48,7 +49,12 @@ public:
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
     void cpuid_io(abi::x86::VmRegs& g) const;
-    bool msr_io(uint32_t index, bool read, uint64_t& v) { return msr(index, read, v); }
+    bool msr_io(uint32_t index, bool read, uint64_t& v, abi::x86::VmRegs& g);
+    uint64_t star() const { return _star; }
+    uint64_t lstar() const { return _lstar; }
+    uint64_t sfmask() const { return _sfmask; }
+    uint64_t& kernel_gs_base() { return _interpreter.state().kernel_gs_base; }
+    uint64_t tsc_aux() const { return _tsc_aux; }
 
 private:
     enum State : uint32_t { kBusy, kGuest, kHalted };
@@ -70,10 +76,13 @@ private:
     Lapic _lapic;
     Interpreter _interpreter{_machine, *this};
     Thread _thread;
-    uint32_t _state = kBusy, _signals = 0, _asked = 0;
+    uint32_t _state = kBusy, _signals = 0, _asked = 0, _vga_status_polls = 0;
     bool _stopped = false; // waits for a startup message
     bool _halted = false, _dead = false;
-    uint64_t _misc_enable = 0;
+    uint64_t _misc_enable = 0, _pat = 0x0007040600070406ull;
+    uint64_t _star = 0, _lstar = 0, _cstar = 0, _sfmask = 0;
+    uint64_t _tsc_aux = 0;
+    uint64_t _sysenter_cs = 0, _sysenter_esp = 0, _sysenter_eip = 0;
 };
 
 } // namespace vrtl

@@ -165,6 +165,7 @@ struct PlatformDevice {
     uint32_t map_flags = kMapDevice; // of phys, as PlatformRegion::map_flags
     const PlatformRegion* regions = nullptr;
     uint32_t region_count = 0;
+    uint64_t dma_offset = 0; // bus address of the device's DMA minus the physical one
 };
 
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel. HAL and kernel are linked
@@ -433,7 +434,8 @@ struct HalOps {
     void (*shutdown)();
     void (*reboot)() = nullptr;
     // Prepare a direct kernel handoff in three scratch pages. On execute, success never returns.
-    bool (*kexec)(uint32_t entry, PhysAddr scratch, bool execute) = nullptr;
+    // image: the entry of a kernel relocated in place, or the staged copy of one that has to move to a fixed address.
+    bool (*kexec)(uint32_t image, PhysAddr scratch, bool execute) = nullptr;
     // Secondary CPUs can be spinning on the kernel lock with IRQs masked.
     void (*reboot_poll)() = nullptr;
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
@@ -534,10 +536,10 @@ struct HalOps {
     // TLB self-test (tlbtest): a global kernel mapping of one page, and its removal on this CPU only
     void* (*test_map_page)(PhysAddr pa) = nullptr;
     void (*test_unmap_page)(void* va) = nullptr;
-    // NX self-test (nxtest): call the kernel's mapping of pa, which holds a ret; store into the HAL's own code.
-    // Both return false when it faulted.
+    // NX self-test (nxtest): call the kernel's mapping of pa, which holds a ret (false when it faulted); store into
+    // the HAL's code and read-only data (how many stores went through).
     bool (*probe_exec_phys)(PhysAddr pa) = nullptr;
-    bool (*probe_write_code)() = nullptr;
+    uint32_t (*probe_write_image)() = nullptr;
 #endif
 };
 

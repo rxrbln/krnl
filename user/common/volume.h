@@ -78,8 +78,8 @@ inline bool find_volume(abi::IoRing& ring, const char* spec, char (&path)[kDevic
         if (fd >= 0) close(ring, fd);
         return fd >= 0;
     }
-    Vec<char> disks;
-    if (!read_all(ring, "/proc/mounts", disks)) return false;
+    Vec<char> names;
+    if (!read_all(ring, "/dev", names)) return false;
     SharedPage page(ring);
     uint32_t found = 0;
     const auto look = [&](const char* dev, size_t n) {
@@ -113,19 +113,18 @@ inline bool find_volume(abi::IoRing& ring, const char* spec, char (&path)[kDevic
             line = *end ? end + 1 : end;
         }
     };
-    // Lines of "server path type ..", with a path for each disk, each partition and each "<disk>.parts"
-    for (const char* p = disks.data(); *p;) {
-        static constexpr char kDisk[] = "/dev/blk", kParts[] = ".parts";
-        while (*p && *p != ' ' && *p != '\n') ++p;
-        while (*p == ' ') ++p;
-        const char* const dev = p;
-        while (*p && *p != ' ' && *p != '\n') ++p;
-        const size_t n = static_cast<size_t>(p - dev), tail = sizeof(kParts) - 1u;
-        while (*p && *p++ != '\n') {}
-        if (n < sizeof(kDisk) || !volume::same(dev, kDisk, sizeof(kDisk) - 1u, false)) continue;
-        const bool list = n > tail && volume::same(dev + n - tail, kParts, tail, false);
-        if (part && list) look_in_list(dev, n);
-        else if (!part && !list) look(dev, n);
+    // A name for each disk, each partition and each "<disk>.parts"
+    for (size_t i = 0; i < names.size();) {
+        static constexpr char kDisk[] = "blk", kParts[] = ".parts";
+        const char* const name = names.data() + i;
+        const size_t n = cstr_len(name), tail = sizeof(kParts) - 1u;
+        i += n + 1u;
+        if (n < sizeof(kDisk) || !volume::same(name, kDisk, sizeof(kDisk) - 1u, false)) continue;
+        Vec<char> dev;
+        if (!dev.append("/dev/", 5) || !dev.append(name, n)) return false;
+        const bool list = n > tail && volume::same(name + n - tail, kParts, tail, false);
+        if (part && list) look_in_list(dev.data(), dev.size());
+        else if (!part && !list) look(dev.data(), dev.size());
     }
     return found == 1u;
 }

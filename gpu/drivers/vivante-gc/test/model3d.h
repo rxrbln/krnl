@@ -532,12 +532,12 @@ inline void Gpu::line(const m3::Vert& a0, const m3::Vert& b0, const m3::Vert& pr
     for (uint32_t k = 0; k < 4; ++k)
         X[k] = snap(wx[ends[k]] + sgn[k] * ox), Y[k] = snap(wy[ends[k]] + sgn[k] * oy);
     // Each corner has the values at its t = (p - pa).(pb - pa) / |pb - pa|^2 (GL 4.6 equations 14.5 to 14.7, UNVERIFIED
-    // for the PA), taken 1/256 pixel back as raster() samples that far ahead: values at the pixel centres
+    // for the PA)
     m3::Vert c[4];
     float cz[4], cw[4];
     const double ax = double(snap(wx[0])), ay = double(snap(wy[0])), ex = double(snap(wx[1])) - ax, ey = double(snap(wy[1])) - ay;
     for (uint32_t k = 0; k < 4; ++k) {
-        const double px = double(X[k]) - bx / 16.0, py = double(Y[k]) - by / 16.0;
+        const double px = double(X[k]), py = double(Y[k]);
         const float t = static_cast<float>(((px - ax) * ex + (py - ay) * ey) / (ex * ex + ey * ey));
         cw[k] = iw[0] + t * (iw[1] - iw[0]), cz[k] = wz[0] + t * (wz[1] - wz[0]);
         const float sp = cw[k] != 0.0f ? t * iw[1] / cw[k] : t;
@@ -615,29 +615,19 @@ inline void Gpu::raster(const m3::Vert* const* vin, const int64_t* Xin, const in
     x0 = std::max(x0, sl), y0 = std::max(y0, stp), x1 = std::min(x1, sr - 1), y1 = std::min(y1, sb - 1);
     if (x0 > x1 || y0 > y1) return;
     x0 &= ~int64_t{1}, y0 &= ~int64_t{1};
+    // top-left rule; lines of major direction (sx, sy): a tie is in where the edge's inward normal points along it (the
+    // software pipe's rule: the first column in, the last out; UNVERIFIED for the PA)
     auto edge = [&](uint32_t i, uint32_t j, int64_t px, int64_t py, bool& in) {
-        const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i];
+        const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i], d = dx * sy - dy * sx;
         const int64_t e = dx * (py - Y[i]) - dy * (px - X[i]);
-        in = e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
+        in = e > 0 || (e == 0 && (d ? d > 0 : (dy < 0 || (dy == 0 && dx > 0))));
         return e;
     };
-    // Inside test and barycentrics at a point; lines with the ends 1/256 pixel back (UNVERIFIED for the PA)
+    // Inside test and barycentrics at a point
     auto at = [&](int64_t cx, int64_t cy, double* lam) {
         bool i0, i1, i2;
-        if (sx || sy) {
-            auto ef = [&](uint32_t i, uint32_t j, bool& in) {
-                const double px = cx + sx / 16.0, py = cy + sy / 16.0;
-                const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i];
-                const double e = static_cast<double>(dx) * (py - static_cast<double>(Y[i])) -
-                                 static_cast<double>(dy) * (px - static_cast<double>(X[i]));
-                in = e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
-                return e / static_cast<double>(area);
-            };
-            lam[0] = ef(1, 2, i0), lam[1] = ef(2, 0, i1), lam[2] = ef(0, 1, i2);
-        } else {
-            const int64_t e0 = edge(1, 2, cx, cy, i0), e1 = edge(2, 0, cx, cy, i1), e2 = edge(0, 1, cx, cy, i2);
-            lam[0] = static_cast<double>(e0) / area, lam[1] = static_cast<double>(e1) / area, lam[2] = static_cast<double>(e2) / area;
-        }
+        const int64_t e0 = edge(1, 2, cx, cy, i0), e1 = edge(2, 0, cx, cy, i1), e2 = edge(0, 1, cx, cy, i2);
+        lam[0] = static_cast<double>(e0) / area, lam[1] = static_cast<double>(e1) / area, lam[2] = static_cast<double>(e2) / area;
         return i0 && i1 && i2;
     };
     // Multisampling: coverage and depth at the samples of RA_MULTISAMPLE_UNK00E10, x | y << 4 in 1/16 pixel per

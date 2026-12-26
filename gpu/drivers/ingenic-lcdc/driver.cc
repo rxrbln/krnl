@@ -116,11 +116,15 @@ bool cursor_move(FbDev*, int32_t x, int32_t y, bool visible) {
 
 void stop(FbDev*) { display_stop(g_gpu.disp); }
 
+uint32_t audio_rates(FbDev*) { return display_audio_rates(g_gpu.disp); }
+bool audio_stream(FbDev*, uint32_t rate) { return display_audio(g_gpu.disp, rate); }
+
 void status(FbDev*, gpu::Vec<char>& out) {
     const Display& d = g_gpu.disp;
-    (void)out.fmt(" output=\"%s\" mode=%ux%u pixel_hz=%u frames=%u restarts=%u vram=%uMiB@0x%08x hdmi=%x phy=%02x", output_name(d),
+    (void)out.fmt(" output=\"%s\" mode=%ux%u pixel_hz=%u frames=%u restarts=%u vram=%uMiB@0x%08x hdmi=%x phy=%02x audio=%u audio_rates=%02x", output_name(d),
                   d.mode.hdisplay, d.mode.vdisplay, d.pixel_hz, d.lcdc.frames(), d.lcdc.restarts(),
-                  static_cast<uint32_t>(d.board.frames_bytes >> 20), d.board.frames, d.id.version, d.id.phy);
+                  static_cast<uint32_t>(d.board.frames_bytes >> 20), d.board.frames, d.id.version, d.id.phy, d.audio_rate,
+                  display_audio_rates(d));
 }
 
 } // namespace
@@ -185,6 +189,8 @@ FbDev* probe_ingenic_lcdc(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     fb.hw_cursor = true;
     fb.hw_cursor_set = cursor_set;
     fb.hw_cursor_move = cursor_move;
+    fb.hw_audio_rates = audio_rates;
+    fb.hw_audio_stream = audio_stream;
     fb.hw_status = status;
     fb.hw_stop = stop;
     g_gpu.active = true;

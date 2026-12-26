@@ -58,7 +58,7 @@ struct WifiStatus {
     uint32_t   rx_group_pn = 0, rx_unicast_pn = 0;
     uint32_t   rx_group_invalid = 0, rx_unicast_invalid = 0;
     uint32_t   rx_group_ok = 0;
-    char       hw_diag[160]{};
+    char       hw_diag[320]{};
 };
 
 // Requests start the work and return; scan results and the link state tell how it went.

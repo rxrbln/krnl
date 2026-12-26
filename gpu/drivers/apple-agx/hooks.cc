@@ -450,6 +450,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
                   abi::kPipeFeat2CullDistance | // cull distances by discard (agx_nir_lower_cull_distance.c)
                   abi::kPipeFeat2StencilTarget | // ZLS loads and stores the S8 plane from its own address
                   abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_gfx_storage_bufs = pp::kMaxGfxStorageBufs, c.max_gfx_images = pp::kMaxGfxImages;
     if (g_pipe->b.submit_compute) {
         c.features |= abi::kPipeFeatCompute;

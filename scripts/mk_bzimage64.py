@@ -47,6 +47,13 @@ def main() -> None:
             max_virt_end = vend
 
     flat = bytearray(max_raw_end)
+    # The HAL sets page rights by the section table: the PE headers from "PE\0\0" on at 0x100 of the unused first
+    # page, its offset at 0x3C as in a DOS header. 0..4, 0x40..0x4B and 0x80..0x9B are taken below.
+    pe_copy = pe[pe_off : sec_off + num_secs * 40]
+    if 0x100 + len(pe_copy) > min(vaddr for _, vaddr, _, _ in secs):
+        sys.exit("PE section table does not fit the first page")
+    flat[0x100 : 0x100 + len(pe_copy)] = pe_copy
+    struct.pack_into("<I", flat, 0x3C, 0x100)
     for vsize, vaddr, rsize, rptr in secs:
         if rsize > 0:
             n = min(rsize, vsize if vsize > 0 else rsize)

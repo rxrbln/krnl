@@ -50,7 +50,7 @@ struct WifiStatus {
     uint32_t   rx_group_pn = 0, rx_unicast_pn = 0;
     uint32_t   rx_group_invalid = 0, rx_unicast_invalid = 0;
     uint32_t   rx_group_ok = 0;
-    char       hw_diag[160]{};
+    char       hw_diag[320]{};
 };
 } // namespace net
 #endif
@@ -73,6 +73,8 @@ struct Channel {
     uint8_t streams = 1;
     int8_t secondary = 0; // direction of the secondary 20 MHz channel
     uint8_t center80 = 0;
+    bool short_gi40 = false; // the peer receives the short guard interval at 40 MHz
+    uint8_t ampdu = 0;       // A-MPDU parameters of the peer
 };
 
 // One immediate Block Ack agreement per direction for best-effort (TID 0).
@@ -148,6 +150,7 @@ struct WifiRadio {
     void (*rx_repost)(void* ctx, uint32_t token) = nullptr;
     void (*ack_irq)(void* ctx) = nullptr;
     void (*tx_poll)(void* ctx) = nullptr;
+    void (*maintain)(void* ctx, uint32_t now_ms) = nullptr; // optional, at least once a second
     void (*diag)(void* ctx, char* buf, size_t max_len) = nullptr; // optional one-line hardware diag
     void (*stop)(void* ctx) = nullptr;
     void (*destroy)(void* ctx) = nullptr;
@@ -158,7 +161,12 @@ struct WifiRadio {
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;
+    Phy max_phy = Phy::Vht;
+    uint16_t ht_caps = 0;    // more HT capabilities than width, power save and streams
+    uint8_t ampdu = 0x1c;    // A-MPDU parameters: size in 8 KiB << bits 0-1, spacing in bits 2-4
+    bool ofdm_only = false;  // cannot join an 802.11b access point
     bool prefer_5ghz = false;
+    bool hears_beacons = false; // passes on every beacon of the own access point, silence means that it is gone
     bool passive_scan = false; // only join recently observed, on-channel beacons
     const FullmacOps* fullmac = nullptr; // instead of the functions for 802.11 frames and channels
 };
@@ -214,6 +222,12 @@ struct WifiSta {
     uint8_t    pmk[32]{};
     bool       have_pmk = false;
     bool       pending_connect = false;
+    bool       want_link = false;       // from connect_*() to disconnect()
+    bool       reconnect_armed = false;
+    uint32_t   reconnect_ms = 0;
+    uint8_t    reconnects = 0;          // in a row
+    uint32_t   heard_ms = 0;            // last frame of the access point
+    uint8_t    unheard = 0;             // probes without an answer
 
     // Active association state
     uint8_t    bssid[6]{};
@@ -287,7 +301,10 @@ struct WifiSta {
 
     // Drives scan channel hopping and auth/assoc/handshake timers. Returns next wake delta in ms (0 = idle).
     uint32_t tick(uint32_t now_ms);
+    uint32_t tick_radio(uint32_t now_ms);
     uint32_t tick_fullmac(uint32_t now_ms);
+    uint32_t supervise(uint32_t now_ms);
+    uint32_t reconnect(uint32_t now_ms);
     uint32_t end_scan(uint32_t now_ms);
     // Drains pending 802.11 frames from the radio.
     void poll_rx(uint32_t now_ms);

@@ -57,6 +57,12 @@ $ ls
 - The console log shows `[rshd] login from <addr>!<port> pty=N sh=#PID`,
   `[rshd] login failed from ...` and the session end.
 
+### Reaching other machines through ssh
+
+`ssh -L 8080:intranet:80 user@server` passes connections to port 8080 of krnl on to port 80 of `intranet`, as the server
+sees it, while the session runs; with `-N` there is no session. Only programs on krnl reach the port, `-L '*:8080:intranet:80'`
+opens it to the network. `sshd` of krnl does not serve forwarding, so the server has to be another one.
+
 ## 4. Security
 
 - Telnet is clear text: password and session can be read on the wire. Use it on trusted networks only.

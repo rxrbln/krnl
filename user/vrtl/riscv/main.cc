@@ -5,6 +5,7 @@
 #include "devices.h"
 #include "machine.h"
 #include "options.h"
+#include "../linux_abi.h"
 
 #include "libc/signal.h"
 #include "libc/stdio.h"
@@ -17,8 +18,10 @@ namespace {
 
 int usage(FILE* to) {
     fputs("usage: vrtl [OPTIONS] --kernel FILE\n"
-          "Runs a RISC-V Linux image or an ELF kernel with a serial console. Ctrl-A x ends it.\n"
+          "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
+          "Runs a RISC-V Linux image or ELF kernel with a serial console, or a Linux RISC-V 64 user ELF. Ctrl-A x ends it.\n"
           "  -m, --memory MIB\n"
+          "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux ELFs\n"
           "  -k, --kernel FILE\n"
           "  -a, --append ARGS               the command line of the kernel\n"
           "  -i, --initrd FILE\n"
@@ -41,15 +44,53 @@ constexpr option kOptions[] = {
     {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
     {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'},
-    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {nullptr, 0, nullptr, 0},
+    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"sysroot", required_argument, nullptr, 'L'},
+    {nullptr, 0, nullptr, 0},
 };
+
+// Runs a Linux RISC-V 64 user-space ELF natively in VS-mode under the krnl H-extension hardware VM.
+int run_linux_riscv(Vm& vm, const char* path, int argc, char* const* argv, const char* sysroot) {
+    const uint64_t ram_bytes = vm.ram_size();
+    uint8_t* const ram = vm.ram_at(0, ram_bytes);
+    if (!ram || ram_bytes < (1u << 20)) return 1;
+
+    LinuxAbi abi(sysroot);
+    uint64_t entry = 0, sp = 0;
+    if (!abi.load(LinuxArch::kRiscv64, path, argc, argv, nullptr, ram, ram_bytes, 0, entry, sp)) return 1;
+
+    abi::VmRegs regs{};
+    regs.pc = entry;
+    regs.x[2] = sp;              // sp
+    regs.supervisor = 1;         // VS-mode: ECALL traps directly to HS-mode (kVmExitVmmcall)
+    regs.sstatus = 1ull << 13;   // FS = Initial (enable F/D floating-point instructions)
+    if (vm.call(vm.ring(), abi::kVmSetRegs, &regs, 0) != 0) return fputs("vrtl: H-extension rejected RISC-V Linux state\n", stderr), 1;
+
+    abi::VmRun run{};
+    for (;;) {
+        const int32_t rc = vm.call(vm.ring(), abi::kVmRun, &run, 0);
+        run.flags = 0;
+        if (rc != 0) return fprintf(stderr, "vrtl: RISC-V VM run error %d\n", rc), 1;
+        if (run.exit.reason == abi::kVmExitIntr) continue;
+        if (run.exit.reason == abi::kVmExitVmmcall) {
+            const int64_t ret = abi.syscall_generic(run.a[7], run.a[0], run.a[1], run.a[2], run.a[3], run.a[4], run.a[5]);
+            if (abi.stopped()) return abi.exit_code();
+            run.a[0] = static_cast<uint64_t>(ret);
+            run.flags = abi::kVmRunGprs | (abi.take_code_dirty() ? abi::kVmRunFlush : 0u);
+            continue;
+        }
+        fprintf(stderr, "vrtl: RISC-V VM exited reason=%u pc=0x%llx cause=0x%llx tval=0x%llx\n", run.exit.reason,
+                static_cast<unsigned long long>(run.pc), static_cast<unsigned long long>(run.exit.cause),
+                static_cast<unsigned long long>(run.exit.tval));
+        return 1;
+    }
+}
 
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     constexpr unsigned long kMinMib = 16, kMaxMib = (Machine::kPorts > Machine::kRam ? Machine::kPorts - Machine::kRam : uint64_t{1} << 40) >> 20, kMaxHarts = 64;
-    const char *kernel = nullptr, *append = "", *initrd = nullptr;
+    const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
     GuestSpec spec;
     unsigned long mib = 128, harts = 1;
     const char *name = nullptr, *value = nullptr;
@@ -60,13 +101,20 @@ extern "C" int main(int argc, char** argv) {
         if (is("kernel")) kernel = value;
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
+        else if (is("sysroot")) sysroot = value;
         else if (spec.parse(name, value) || (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxHarts, harts))) continue;
         else return bad_option(name, value), 2;
     }
-    if (!kernel || optind != argc) return usage(stderr);
+    if (kernel ? optind != argc : optind >= argc) return usage(stderr);
     if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     Vm vm;
+    if (!kernel) {
+        if (LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kRiscv64)
+            return fprintf(stderr, "vrtl: %s: not a RISC-V 64 Linux ELF\n", argv[optind]), 1;
+        if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
+        return run_linux_riscv(vm, argv[optind], argc - optind, argv + optind, sysroot);
+    }
     Console console;
     Image image, ramdisk;
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20, false, Machine::kRam)) return 1;

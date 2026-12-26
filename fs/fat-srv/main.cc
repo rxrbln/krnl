@@ -1164,7 +1164,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const int32_t n = fs.ex.read(fs, f.loc, msg.file_offset, dst + msg.shm_offset, msg.len);
                         reply_status = n < 0 ? static_cast<int32_t>(abi::kErrIo) : n;
                     } else {
-                        const uint32_t foff = msg.file_offset;
+                        const uint32_t foff = msg.file_offset < UINT32_MAX ? msg.file_offset : UINT32_MAX;
                         size_t to_read = (foff < f.loc.size) ? (f.loc.size - foff) : 0u;
                         if (to_read > msg.len) to_read = msg.len;
                         size_t copied = 0;
@@ -1242,6 +1242,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         find_open(f.loc, &f.loc);
                         reply_status = static_cast<int32_t>(wlen);
                     } else reply_status = abi::kErrIo;
+                    goto send_reply;
+                }
+                if (msg.file_offset > UINT32_MAX) {
+                    reply_status = abi::kErrTooBig;
                     goto send_reply;
                 }
                 const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? f.loc.size : msg.file_offset;

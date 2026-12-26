@@ -24,6 +24,7 @@ public:
         if (now >= _due) flush();
     }
     uint64_t due() const { return _due; } // writes are collected until then
+    bool timers_active() const { return _timers[0].start != kNever || _timers[1].start != kNever; }
 
 private:
     struct Timer {

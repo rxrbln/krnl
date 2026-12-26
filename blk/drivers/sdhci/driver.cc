@@ -6,6 +6,7 @@
 #include "abi/platform.h"
 #include "common/klog.h"
 #include "common/mem.h"
+#include "common/pci_client.h"
 #include "common/sdhci.h"
 #include "drivers/blk_drv.h"
 #include "drivers/sd_common.h"
@@ -18,6 +19,10 @@ using namespace usr::sdhci;
 constexpr uint32_t kSdmaBoundary512K = 7u << 12;
 constexpr uint32_t kCapsSdma       = 1u << 22;
 constexpr uint32_t kDmaBufBytes    = 65536u;
+constexpr uint32_t kRegVersion     = 0xFCu;   // [23:16]: 0 = 1.0, 1 = 2.0, 2 = 3.0
+constexpr uint32_t kHighSpeed      = 1u << 2; // HOST_CTRL1
+constexpr uint32_t kTransferUs     = 1000000u; // a card may be busy this long after a write
+constexpr uint32_t kSwitchCheckHs  = 0x00FFFFF1u, kSwitchSetHs = 0x80FFFFF1u;
 
 inline void dma_barrier() {
 #if defined(__aarch64__)
@@ -34,6 +39,67 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
     uint32_t rca = 0;
     bool sdhc = false;
     bool use_dma = false;
+    uint32_t base_hz = 0; // 0: unknown, the card gets the base clock as it is
+    uint32_t bus_hz = 0;
+    bool version3 = true;
+
+    // The end of a transfer, or the readiness of the buffer
+    bool wait_data(abi::IoRing& ring, uint32_t mask) {
+        uint64_t end = 0;
+        for (uint32_t i = 1;; ++i) {
+            const uint32_t st = r32(kRegIntStatus);
+            if (st & kIntErrMask) break;
+            if (st & mask) return true;
+            if (st & kIntDma) {
+                w32(kRegIntStatus, kIntDma);
+                w32(kRegSdmaAddr, r32(kRegSdmaAddr));
+            }
+            if (i % 1024u) continue;
+            const uint64_t now = usr::clock_us(ring);
+            if (!end) end = now + kTransferUs;
+            else if (now >= end) break;
+        }
+        reset_lines();
+        return false;
+    }
+
+    void reset_lines() {
+        w32(kRegIntStatus, 0xFFFFFFFFu);
+        w32(kRegClkToutRst, r32(kRegClkToutRst) | kResetCmdLine | kResetDatLine);
+        (void)wait_clear(kRegClkToutRst, kResetCmdLine | kResetDatLine);
+    }
+
+    void set_clock(uint32_t hz) {
+        uint32_t n = (base_hz + 2u * hz - 1u) / (2u * hz); // base clock / 2n, or as it is
+        if (base_hz <= hz) n = 0;
+        if (!version3) { // powers of two up to 256
+            uint32_t p = n ? 1u : 0u;
+            while (p < n && p < 128u) p *= 2u;
+            n = p;
+        }
+        if (n > kClkDivMax) n = kClkDivMax;
+        bus_hz = n ? base_hz / (2u * n) : base_hz;
+        const uint32_t keep = r32(kRegClkToutRst) & 0xFFFF0000u;
+        w32(kRegClkToutRst, keep);
+        const uint32_t clock = keep | (n & 0xFFu) << 8 | (n >> 8) << 6 | kClkInternal;
+        w32(kRegClkToutRst, clock);
+        for (uint32_t i = 0; i < 200000u && !(r32(kRegClkToutRst) & kClkStable); ++i) {}
+        w32(kRegClkToutRst, clock | kClkCard);
+    }
+
+    // SD_SWITCH function group 1 to high speed: asks first, the status of the switch tells if the card did it.
+    bool high_speed(abi::IoRing& ring) {
+        uint8_t st[64];
+        const auto ask = [&](uint32_t arg) {
+            w32(kRegBlkSizeCnt, 1u << 16 | sizeof(st));
+            if (!cmd(6u, arg, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck | kCmdDataPresent | kXferRead)) return reset_lines(), false; // SD 1.0
+            if (!wait_data(ring, kIntBufRdReady)) return false;
+            w32(kRegIntStatus, kIntBufRdReady);
+            for (uint32_t i = 0; i < sizeof(st); i += 4u) abi::wr_le32(st + i, r32(kRegDataPort));
+            return wait_data(ring, kIntXferDone);
+        };
+        return ask(kSwitchCheckHs) && (st[13] & 2u) && ask(kSwitchSetHs) && (st[16] & 15u) == 1u;
+    }
 
     bool init(abi::IoRing& ring) {
         // Software reset all
@@ -50,6 +116,9 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
         }
         // Enable SD clock (bit 2)
         w32(kRegClkToutRst, r32(kRegClkToutRst) | 0x4u);
+        version3 = (r32(kRegVersion) >> 16 & 0xFFu) >= 2u;
+        if (!base_hz) base_hz = (r32(kRegCaps0) >> 8 & (version3 ? 0xFFu : 0x3Fu)) * 1'000'000u;
+        if (base_hz) set_clock(400'000);
 
         // Enable all normal & error status bits (polling mode, IRQs masked in signal enable)
         w32(kRegIntStatEn, 0x01FF01FFu);
@@ -98,8 +167,16 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
         // CMD16: SET_BLOCKLEN = 512 (required for SDSC, harmless for SDHC)
         if (!sdhc) (void)cmd(16u, 512u, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck);
 
-        // Increase clock speed (divider = 1 -> base clock)
-        w32(kRegClkToutRst, (r32(kRegClkToutRst) & ~0xFFC0u) | 0x5u);
+        if (base_hz) {
+            if (cmd(55u, rca, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck) && cmd(6u, 2u, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck))
+                w32(kRegHostPwr, r32(kRegHostPwr) | kHostWide4);
+            const bool fast = high_speed(ring);
+            if (fast) w32(kRegHostPwr, r32(kRegHostPwr) | kHighSpeed);
+            set_clock(fast ? 50'000'000u : 25'000'000u);
+            gap_us = 0;
+        } else {
+            w32(kRegClkToutRst, (r32(kRegClkToutRst) & ~0xFFC0u) | 0x5u); // the base clock
+        }
 
         // Enable SDMA if controller advertises CAPABILITIES.SDMA (bit 22) and 32-bit DMA buffer allocates.
         if ((r32(kRegCaps0) & kCapsSdma) != 0u && dma.alloc(ring, kDmaBufBytes, kDma32)) {
@@ -110,7 +187,7 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
         return true;
     }
 
-    bool rw_blocks_dma(uint64_t lba, uint8_t* buf, uint32_t blocks, bool write) {
+    bool rw_blocks_dma(abi::IoRing& ring, uint64_t lba, uint8_t* buf, uint32_t blocks, bool write) {
         if (!blocks || lba + blocks > sectors || blocks * 512u > dma.bytes) return false;
         const uint32_t bytes = blocks * 512u;
         if (write) {
@@ -129,27 +206,8 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
         }
         if (!cmd(opcode, arg, flags)) return false;
 
-        bool ok = false;
-        for (uint32_t i = 0; i < 400000u; ++i) {
-            const uint32_t st = r32(kRegIntStatus);
-            if (st & kIntErrMask) {
-                w32(kRegIntStatus, 0xFFFFFFFFu);
-                return false;
-            }
-            if (st & kIntXferDone) {
-                w32(kRegIntStatus, kIntXferDone | kIntDma);
-                ok = true;
-                break;
-            }
-            if (st & kIntDma) {
-                w32(kRegIntStatus, kIntDma);
-                w32(kRegSdmaAddr, r32(kRegSdmaAddr));
-            }
-        }
-        if (!ok) {
-            w32(kRegIntStatus, 0xFFFFFFFFu);
-            return false;
-        }
+        if (!wait_data(ring, kIntXferDone)) return false;
+        w32(kRegIntStatus, kIntXferDone | kIntDma);
         if (!write) {
             dma_barrier();
             __builtin_memcpy(buf, reinterpret_cast<const void*>(dma.va), bytes);
@@ -157,17 +215,14 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
         return true;
     }
 
-    bool rw_sector(uint64_t lba, uint8_t* buf, bool write) {
+    bool rw_sector(abi::IoRing& ring, uint64_t lba, uint8_t* buf, bool write) {
         if (lba >= sectors) return false;
         const uint32_t arg = sdhc ? static_cast<uint32_t>(lba) : static_cast<uint32_t>(lba * 512ULL);
         w32(kRegBlkSizeCnt, (1u << 16) | 512u); // 1 block x 512 bytes
         const uint32_t flags = kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck | kCmdDataPresent | (write ? 0u : kXferRead);
         if (!cmd(write ? 24u : 17u, arg, flags)) return false;
 
-        if (!wait_set(kRegIntStatus, write ? kIntBufWrReady : kIntBufRdReady)) {
-            w32(kRegIntStatus, 0xFFFFFFFFu);
-            return false;
-        }
+        if (!wait_data(ring, write ? kIntBufWrReady : kIntBufRdReady)) return false;
         w32(kRegIntStatus, write ? kIntBufWrReady : kIntBufRdReady);
 
         for (uint32_t i = 0; i < 128u; ++i) {
@@ -180,13 +235,13 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
             }
         }
 
-        const bool ok = wait_set(kRegIntStatus, kIntXferDone);
+        const bool ok = wait_data(ring, kIntXferDone);
         w32(kRegIntStatus, 0xFFFFFFFFu);
         return ok;
     }
 };
 
-bool sdhci_read(BlkDev* dev, abi::IoRing&, uint64_t sector, char* buf, size_t len) {
+bool sdhci_read(BlkDev* dev, abi::IoRing& ring, uint64_t sector, char* buf, size_t len) {
     auto* sd = static_cast<SdhciDev*>(dev);
     if (!buf || !len) return false;
     if (sd->use_dma && (len & 511u) == 0u) {
@@ -194,7 +249,7 @@ bool sdhci_read(BlkDev* dev, abi::IoRing&, uint64_t sector, char* buf, size_t le
         while (done < len) {
             const size_t chunk = (len - done < sd->dma.bytes) ? (len - done) : sd->dma.bytes;
             const uint32_t blocks = static_cast<uint32_t>(chunk / 512u);
-            if (!sd->rw_blocks_dma(sector + done / 512u, reinterpret_cast<uint8_t*>(buf + done), blocks, false)) {
+            if (!sd->rw_blocks_dma(ring, sector + done / 512u, reinterpret_cast<uint8_t*>(buf + done), blocks, false)) {
                 return false;
             }
             done += chunk;
@@ -207,8 +262,8 @@ bool sdhci_read(BlkDev* dev, abi::IoRing&, uint64_t sector, char* buf, size_t le
         const size_t chunk = (len - done < 512u) ? (len - done) : 512u;
         uint8_t* dst = (chunk == 512u) ? reinterpret_cast<uint8_t*>(buf + done) : tmp;
         if (sd->use_dma) {
-            if (!sd->rw_blocks_dma(sector + done / 512u, dst, 1u, false)) return false;
-        } else if (!sd->rw_sector(sector + done / 512u, dst, false)) {
+            if (!sd->rw_blocks_dma(ring, sector + done / 512u, dst, 1u, false)) return false;
+        } else if (!sd->rw_sector(ring, sector + done / 512u, dst, false)) {
             return false;
         }
         if (chunk < 512u) {
@@ -219,7 +274,7 @@ bool sdhci_read(BlkDev* dev, abi::IoRing&, uint64_t sector, char* buf, size_t le
     return true;
 }
 
-bool sdhci_write(BlkDev* dev, abi::IoRing&, uint64_t sector, const char* buf, size_t len) {
+bool sdhci_write(BlkDev* dev, abi::IoRing& ring, uint64_t sector, const char* buf, size_t len) {
     auto* sd = static_cast<SdhciDev*>(dev);
     if (!buf || !len || (len & 511u) != 0u) return false;
     if (sd->use_dma) {
@@ -227,7 +282,7 @@ bool sdhci_write(BlkDev* dev, abi::IoRing&, uint64_t sector, const char* buf, si
         while (done < len) {
             const size_t chunk = (len - done < sd->dma.bytes) ? (len - done) : sd->dma.bytes;
             const uint32_t blocks = static_cast<uint32_t>(chunk / 512u);
-            if (!sd->rw_blocks_dma(sector + done / 512u,
+            if (!sd->rw_blocks_dma(ring, sector + done / 512u,
                                    const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(buf + done)), blocks, true)) {
                 return false;
             }
@@ -236,17 +291,20 @@ bool sdhci_write(BlkDev* dev, abi::IoRing&, uint64_t sector, const char* buf, si
         return true;
     }
     for (size_t done = 0; done < len; done += 512u) {
-        if (!sd->rw_sector(sector + done / 512u, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(buf + done)), true)) {
+        if (!sd->rw_sector(ring, sector + done / 512u, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(buf + done)), true)) {
             return false;
         }
     }
     return true;
 }
 
-SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va) {
+SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va, uint32_t base_hz = 0, uint32_t gap_us = 0) {
     auto* sd = usr::make<SdhciDev>();
     if (!sd) return nullptr;
     sd->regs = reinterpret_cast<volatile uint32_t*>(mmio_va);
+    sd->base_hz = base_hz;
+    sd->gap_ring = &ring;
+    sd->gap_us = gap_us;
     sd->name = "sdhci";
     sd->sector_size = 512u;
     sd->max_copy_bytes = 65536u;
@@ -261,8 +319,9 @@ SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va) {
         usr::destroy(sd);
         return nullptr;
     }
-    usr::KlogLine(ring).s("sdhci: ").s(sd->sdhc ? "SDHC " : "SDSC ").u(static_cast<uint32_t>(sd->sectors >> 11))
-        .s(sd->use_dma ? " MiB (SDMA)" : " MiB (PIO)");
+    usr::KlogLine line(ring);
+    line.s("sdhci: ").s(sd->sdhc ? "SDHC " : "SDSC ").u(static_cast<uint32_t>(sd->sectors >> 11)).s(sd->use_dma ? " MiB (SDMA)" : " MiB (PIO)");
+    if (sd->bus_hz) line.s(", ").u(sd->bus_hz / 1000u).s(sd->r32(kRegHostPwr) & kHostWide4 ? " kHz, 4 bit" : " kHz, 1 bit");
     return sd;
 }
 
@@ -270,12 +329,15 @@ SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va) {
 
 BlkDev* probe_sdhci_platform(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     if (!dev.mmio_va || dev.mmio_size < 0x100u) return nullptr;
-    return attach_sdhci(ring, static_cast<uintptr_t>(dev.mmio_va));
+    const bool arasan = usr::dt_compat_is(dev, "brcm,bcm2835-sdhci");
+    return attach_sdhci(ring, static_cast<uintptr_t>(dev.mmio_va), dev.clock_hz, arasan ? 10u : 0u);
 }
 
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pci) {
     if (!abi::pci_bar_is_mem(pci, 0) || !abi::pci_bar_va(pci, 0)) return nullptr;
-    return attach_sdhci(ring, static_cast<uintptr_t>(abi::pci_bar_va(pci, 0)));
+    SdhciDev* sd = attach_sdhci(ring, static_cast<uintptr_t>(abi::pci_bar_va(pci, 0)));
+    if (sd) usr::pci_dma_on(ring, pci); // sectors only: the identification above needs no DMA
+    return sd;
 }
 
 } // namespace blk

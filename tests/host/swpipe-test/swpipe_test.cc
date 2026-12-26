@@ -807,6 +807,21 @@ static void test_blend() {
 }
 
 // Every render target format: clear, solid draw, exact packing of known values
+// sRGB encoding of 8-bit targets: each decision point of srgb_encode8 against the exact transfer function in double
+// (rounded to nearest, GL 4.6 section 17.3.9), so that every float between them encodes alike; out of range clamps
+static void test_srgb_encode8() {
+    auto f = [](double c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055; };
+    int bad = 0;
+    for (uint32_t k = 1; k < 256; ++k) {
+        const float t = sw::kSrgb8Up[k], below = std::nextafter(t, 0.0f);
+        bad += !(255.0 * f(t) >= k - 0.5 && 255.0 * f(below) < k - 0.5);
+        bad += sw::srgb_encode8(t) != k || sw::srgb_encode8(below) != k - 1;
+    }
+    CHECKM(bad == 0, "sRGB encode: %d of 255 decision points off", bad);
+    CHECK(sw::srgb_encode8(1.0f) == 255 && sw::srgb_encode8(2.0f) == 255 && sw::srgb_encode8(INFINITY) == 255);
+    CHECK(sw::srgb_encode8(0.0f) == 0 && sw::srgb_encode8(-0.0f) == 0 && sw::srgb_encode8(-1.0f) == 0 && sw::srgb_encode8(NAN) == 0);
+}
+
 static void test_formats() {
     const PipeFmt fmts[] = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB4G4R4A4Unorm,
                             PipeFmt::kB5G5R5A1Unorm, PipeFmt::kR8Unorm, PipeFmt::kR8G8Unorm, PipeFmt::kR16G16B16A16Float,
@@ -1133,6 +1148,49 @@ static void test_poly_mode_clip() {
 
 // A triangle through w = 0 with depth clamping: noperspective values that are an affine function of the window position
 // at the vertices are that function at every pixel (GL 4.6 section 13.7.1), also where the view volume clips the polygon
+// Depth clamp keeps a triangle through w = 0: vertices far out on the guard band must not cost the depth of the
+// pixels its precision (amd-r600 pipe test, RV730 clipping with depth clamp: 2.5e-4 off before). Exact depth from the
+// plane z = a x + b y + c w; vertices rounded to the subpixel grid move it by up to 1/512 pixel.
+static void test_depth_clamp_plane() {
+    Scene sc(64, 48, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ32Float);
+    sc.shaders(vs_pass(1), fs_vary(0));
+    sc.st.rs.flags |= abi::kPipeRsDepthClamp;
+    sc.st.vp.znear = 0.2f, sc.st.vp.zfar = 0.8f;
+    sc.st.ds.depth_test = sc.st.ds.depth_write = true;
+    const double c[3][4] = {{-0x1.14f7a8p-1, 0x1.312018p+0, 0x1.33425cp+1, -0x1.d30668p-4},
+                            {0x1.0cd27p-2, -0x1.5d022cp+0, -0x1.2f5fep+1, 0x1.f7cdfp+0},
+                            {0x1.87334cp+0, 0x1.eb836p+0, 0x1.0d04ap+0, 0x1.eb0e58p-3}};
+    std::vector<float> v;
+    for (const auto& p : c) v.insert(v.end(), {float(p[0]), float(p[1]), float(p[2]), float(p[3]), 1, 1, 1, 1});
+    sc.verts(v, 2);
+    sc.clear(0, 0, 0, 0, 1.0f);
+    sc.draw(abi::PipePrim::kTriangles, 3);
+    auto det = [&](int i, int j, int k, int r) { // columns i, j, k of rows x, y, w with column r replaced by z
+        double m[3][3];
+        for (int t = 0; t < 3; ++t) {
+            const int col[3] = {i, j, k};
+            for (int u = 0; u < 3; ++u) m[t][u] = u == r ? c[t][2] : c[t][col[u]];
+        }
+        return m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2]) - m[1][0] * (m[0][1] * m[2][2] - m[2][1] * m[0][2]) +
+               m[2][0] * (m[0][1] * m[1][2] - m[1][1] * m[0][2]);
+    };
+    const double d = det(0, 1, 3, -1), a = det(0, 1, 3, 0) / d, b = det(0, 1, 3, 1) / d, e = det(0, 1, 3, 2) / d;
+    const double tol = (std::fabs(0.3 * a / 32) + std::fabs(0.3 * b / 24)) / 512 + 1e-6;
+    int n = 0, bad = 0;
+    double worst = 0;
+    for (uint32_t y = 0; y < 48; ++y)
+        for (uint32_t x = 0; x < 64; ++x) {
+            const float got = rdz(sc.st.zs, x, y);
+            if (got == 1.0f) continue;
+            ++n;
+            const double zn = a * ((x + 0.5) / 32.0 - 1.0) + b * ((y + 0.5) / 24.0 - 1.0) + e;
+            const double want = std::min(0.8, std::max(0.2, 0.5 + 0.3 * zn)), err = std::fabs(got - want);
+            worst = std::max(worst, err);
+            bad += !(err <= tol);
+        }
+    CHECKM(n > 50 && bad == 0, "depth clamp through w = 0: %d of %d depths off, at most %g (allowed %g)", bad, n, worst, tol);
+}
+
 static void test_clip_noperspective() {
     Scene sc(64, 64, PipeFmt::kR32G32B32A32Float);
     sc.shaders(vs_pass(1), fs_vary(0, Interp::kNoPerspective));
@@ -1433,6 +1491,81 @@ static void test_clip_paths() {
     CHECKM(bad == 0 && clipped > 100, "%d pixels differ, %d draws clipped", bad, clipped);
 }
 
+// Polygon modes LINE and POINT in the software pipe against the CPU geometry fallback re-rasterised as its lines and
+// points: triangles on the 1/16 grid crossing the view volume and two clip distances, or of zero area inside (back faces,
+// drawn in these modes), coverage bit for bit (GL 4.6 compatibility 13.7: the edges along every clip plane are drawn)
+static void test_poly_mode_paths() {
+    constexpr uint32_t kW = 256, kH = 128;
+    Scene sc(kW, kH);
+    pipe::Shader* vs = vs_pass(1, [](Module& m, uint32_t) {
+        const uint32_t cd = m.output(Sem::kClipDist, 0), in = m.input(Sem::kGeneric, 2);
+        m.emit(Op::kMov, odst(cd), isrc(in));
+    });
+    const Module& vm = *shaders.back()->m;
+    ip::Program* prog = ip::create(vm);
+    CHECK(prog);
+    if (!prog) return;
+    pipe::Shader* pass = vs_pass(1);
+    sc.shaders(vs, fs_vary(0));
+    sc.st.vs_ir = &vm;
+    fb::fallback::Params fp;
+    fp.mem = [](const pipe::Mem& m) -> const uint8_t* { return vram.data() + m.vram; };
+    fp.cbuf = [](const pipe::CBuf&, uint32_t& bytes) -> const uint8_t* { return bytes = 0, nullptr; };
+    fb::fallback::Output out;
+    std::mt19937 rng(43);
+    auto uni = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
+    std::vector<float> a(kW * kH * 4), b(kW * kH * 4);
+    auto grab = [&](std::vector<float>& c) {
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) sc.c(x, y, &c[(y * kW + x) * 4]);
+    };
+    using M = abi::PipePolyMode;
+    int bad = 0, flat = 0, clipped = 0;
+    for (int t = 0; t < 300; ++t) {
+        const uint32_t n = 6;
+        std::vector<float> v;
+        float xs[n], ys[n];
+        for (uint32_t i = 0; i < n; ++i) {
+            const float out = t % 4 ? 0.4f : 0.0f; // zero area unclipped: clipped vertices are no longer collinear
+            xs[i] = std::round(uni(-out * kW, (1 + out) * kW) * 16) / 16, ys[i] = std::round(uni(-out * kH, (1 + out) * kH) * 16) / 16;
+            if (t % 4 == 0 && i % 3 == 2) xs[i] = (xs[i - 2] + xs[i - 1]) * 0.5f, ys[i] = (ys[i - 2] + ys[i - 1]) * 0.5f; // zero area
+            const float w = float(1u << (rng() % 3)) * 0.5f;
+            v.insert(v.end(), {(xs[i] / (kW / 2) - 1) * w, (ys[i] / (kH / 2) - 1) * w, uni(-0.9f, 0.9f) * w, w});
+            v.insert(v.end(), {1, 1, 1, 1});
+            v.insert(v.end(), {uni(-0.5f, 1), uni(-0.5f, 1), 0, 0});
+        }
+        flat += t % 4 == 0;
+        sc.verts(v, 3);
+        sc.st.rs.clip_mask = t % 4 && t % 3 ? 0x3 : 0;
+        sc.st.rs.poly_front = rng() % 2 ? M::kLine : M::kPoint;
+        sc.st.rs.poly_back = rng() % 2 ? M::kLine : M::kPoint;
+        sc.clear(0, 0, 0, 0);
+        CHECK(sc.draw(abi::PipePrim::kTriangles, n));
+        grab(a);
+        pipe::Draw d;
+        d.prim = abi::PipePrim::kTriangles, d.count = n;
+        CHECK(fb::fallback::run(sc.st, d, prog, fp, out));
+        const pipe::State keep = sc.st;
+        sc.st.vb[0].mem = buf(out.words.data(), out.words.size() * 4), sc.st.vb[0].stride = out.stride * 4;
+        sc.st.nattrib = 2, sc.st.rs.clip_mask = 0, sc.st.vs = pass;
+        sc.st.rs.poly_front = sc.st.rs.poly_back = M::kFill;
+        sc.clear(0, 0, 0, 0);
+        for (const fb::fallback::Run& r : out.runs) {
+            const abi::PipePrim rp = r.kind == fb::fallback::Kind::kLines ? abi::PipePrim::kLines
+                                     : r.kind == fb::fallback::Kind::kPoints ? abi::PipePrim::kPoints : abi::PipePrim::kTriangles;
+            CHECK(sc.draw(rp, r.count, r.first));
+        }
+        grab(b);
+        sc.st = keep;
+        for (uint32_t i = 0; i < n; ++i) clipped += xs[i] < 0 || xs[i] > kW || ys[i] < 0 || ys[i] > kH;
+        for (size_t i = 0; i < a.size(); i += 4)
+            if ((a[i + 3] != 0.0f) != (b[i + 3] != 0.0f) && ++bad <= 4)
+                printf("  poly mode paths: draw %d pixel %zu,%zu: %g fallback %g\n", t, i / 4 % kW, i / 4 / kW, a[i + 3], b[i + 3]);
+    }
+    ip::destroy(prog);
+    CHECKM(bad == 0 && clipped > 100 && flat > 50, "%d pixels differ, %d vertices outside, %d draws with zero area", bad, clipped, flat);
+}
+
 // geom_rules::grid_cut: the dash ends of every border of lines of all slopes and both directions on a grid of 4, 12 and
 // 16 lie strictly between the two pixel centres around the border, on the grid, no farther from the grid than the
 // border itself; the major axis pixels (line_span) of the pieces before and after the cut are those of the line
@@ -1475,6 +1608,36 @@ static void test_grid_cut() {
 // and polygon outlines with ends anywhere, so that the fragments of a segment are not its rounded length. sub: the
 // stippled lines on a card's grid of sub per pixel (Raster::subpixel_bits), the dashes of Params::subpixels cut near the
 // grid on the line between the snapped ends, which must light the same fragments with the same pattern bits
+// Raster::snap_floor: vertices truncated onto the grid of subpixel_bits, toward -inf, instead of rounded. A rectangle
+// from x = 10.57 (84.56 eighths) covers pixel column 10 with its left edge on 10.5 when truncated, not on 10.625
+static void test_snap_floor() {
+    namespace gr = geom_rules;
+    CHECKM(gr::snap_floor(10.57f, 3) == 84 * 32 && gr::snap(10.57f, 3) == 85 * 32 && gr::snap_floor(-0.01f, 3) == -32 && gr::snap(-0.01f, 3) == 0 &&
+               gr::snap_floor(9.999999f, 3) == 79 * 32 && gr::snap_floor(10.0f, 3) == 80 * 32,
+           "snap_floor %d %d %d %d", gr::snap_floor(10.57f, 3), gr::snap_floor(-0.01f, 3), gr::snap_floor(9.999999f, 3), gr::snap_floor(10.0f, 3));
+    // negative window coordinates (guard band, viewport partly off the target) floor away from zero, exact ones stay
+    CHECKM(gr::snap_floor(-100.3f, 3) == -803 * 32 && gr::snap_floor(-2.0f, 3) == -16 * 32 && gr::snap_floor(-1000.99f, 4) == -16016 * 16 &&
+               gr::snap(-100.3f, 3) == -802 * 32,
+           "snap_floor negative %d %d %d", gr::snap_floor(-100.3f, 3), gr::snap_floor(-2.0f, 3), gr::snap_floor(-1000.99f, 4));
+    constexpr uint32_t kW = 32, kH = 8;
+    Scene sc(kW, kH, PipeFmt::kR32Float);
+    sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
+    const float x0 = 10.57f / (kW / 2) - 1, x1 = 20.0f / (kW / 2) - 1;
+    sc.verts({x0, -1, 0, 1, x1, -1, 0, 1, x0, 1, 0, 1, x1, -1, 0, 1, x1, 1, 0, 1, x0, 1, 0, 1}, 1);
+    sc.st.rs.subpixel_bits = 3;
+    bool col[2], next[2];
+    for (const uint32_t fl : {0u, 1u}) {
+        sc.st.rs.snap_floor = fl;
+        sc.clear(0, 0, 0, 0);
+        CHECK(sc.draw(abi::PipePrim::kTriangles, 6));
+        float o[4], p[4];
+        sc.c(10, 4, o), sc.c(11, 4, p);
+        col[fl] = o[0] == 1, next[fl] = p[0] == 1;
+    }
+    sc.st.rs.subpixel_bits = 0, sc.st.rs.snap_floor = 0;
+    CHECKM(!col[0] && col[1] && next[0] && next[1], "column 10 rounded %d truncated %d, column 11 %d %d", col[0], col[1], next[0], next[1]);
+}
+
 static void test_stipple_paths(uint32_t sub) {
     constexpr uint32_t kW = 256, kH = 128;
     Scene sc(kW, kH, PipeFmt::kR32Float);
@@ -2878,6 +3041,66 @@ static void bench() {
         printf("bench small tris (8 px, indexed, Z16):   %7.2f Mtris/s, %6.1f Mpix/s\n", n * 2.0 * G * G / s / 1e6, n * 1024.0 * 1024 / s / 1e6);
         ppm("bench_grid", sc.st.color[0]);
     }
+    // Lightmapped and fogged world as in Quake: transformed grid, base texture times lightmap, linear fog by multiply-add
+    {
+        Scene sc(1024, 1024, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ16Unorm);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true;
+        auto base = mktex(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 64, 64, 1, 7, [](uint32_t l, uint32_t, uint32_t x, uint32_t y, uint8_t* p) {
+            p[0] = uint8_t(x * 4 + l), p[1] = uint8_t(y * 4), p[2] = uint8_t((x ^ y) * 4), p[3] = 255;
+        });
+        auto light = mktex(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 16, 16, 1, 1, [](uint32_t, uint32_t, uint32_t x, uint32_t y, uint8_t* p) {
+            p[0] = p[1] = p[2] = uint8_t(64 + x * 8 + y * 4), p[3] = 255;
+        });
+        sc.st.tex[1][0].tex = base, sc.st.tex[1][1].tex = light;
+        sc.st.tex[1][0].samp.min = sc.st.tex[1][0].samp.mag = sc.st.tex[1][1].samp.min = sc.st.tex[1][1].samp.mag = abi::PipeFilter::kLinear;
+        sc.st.tex[1][0].samp.mip = abi::PipeMipFilter::kNearest;
+        auto vs = vs_custom([](Module& m) {
+            const uint32_t p = m.input(Sem::kGeneric, 0), t = m.input(Sem::kGeneric, 1);
+            const uint32_t op = m.output(Sem::kPosition), ot = m.output(Sem::kGeneric, 0), of = m.output(Sem::kGeneric, 1);
+            m.cbuf(0, 4);
+            for (uint32_t r = 0; r < 4; ++r) m.emit(Op::kDp4, odst(op, uint8_t(1u << r)), csrc(0, r), isrc(p));
+            m.emit(Op::kMov, odst(ot), isrc(t));
+            m.emit(Op::kMad, odst(of), isrc(p, swz_rep(2)), msrc(m.imm_f(-0.8f, -0.8f, -0.8f, -0.8f)), msrc(m.imm_f(1, 1, 1, 1)));
+        });
+        auto fs = fs_custom([](Module& m) {
+            m.sampler(0, TexTarget::k2D), m.sampler(1, TexTarget::k2D);
+            const uint32_t tc = m.input(Sem::kGeneric, 0), f = m.input(Sem::kGeneric, 1), o = m.output(Sem::kColor, 0);
+            const uint32_t a = m.temp(), b = m.temp(), fog = m.imm_f(0.3f, 0.25f, 0.2f, 1);
+            m.emit(Op::kTex, rdst(a), isrc(tc)).unit = 0;
+            Inst& lt = m.emit(Op::kTex, rdst(b), isrc(tc, swz(2, 3, 2, 3)));
+            lt.unit = 1;
+            m.emit(Op::kMul, rdst(a), rsrc(a), rsrc(b));
+            m.emit(Op::kMad, rdst(a), rsrc(a), msrc(m.imm_f(2, 2, 2, 1)), neg(msrc(fog)));
+            m.emit(Op::kMad, odst(o), rsrc(a), isrc(f), msrc(fog));
+        });
+        sc.shaders(vs, fs);
+        const float mvp[16] = {0.9f, 0.1f, 0, 0, -0.1f, 0.9f, 0, 0, 0, 0, 0.5f, 0.25f, 0, 0, 0, 1};
+        sc.st.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(mvp), sc.st.cb[0][0].bytes = 64;
+        const int G = 128; // 2 * 128^2 triangles of 32 pixels
+        std::vector<float> grid;
+        for (int j = 0; j <= G; ++j)
+            for (int i = 0; i <= G; ++i)
+                grid.insert(grid.end(), {i * 2.2f / G - 1.1f, j * 2.2f / G - 1.1f, float((i * 7 + j * 3) % 16) / 16, 1, i / 8.0f, j / 8.0f, i / 64.0f, j / 64.0f});
+        sc.verts(grid, 2);
+        std::vector<uint32_t> ind;
+        for (int j = 0; j < G; ++j)
+            for (int i = 0; i < G; ++i) {
+                const uint32_t a = j * (G + 1) + i;
+                ind.insert(ind.end(), {a, a + 1, a + G + 1, a + 1, a + G + 2, a + G + 1});
+            }
+        sc.st.ib.mem = buf(ind.data(), ind.size() * 4), sc.st.ib.index_bytes = 4;
+        pipe::Draw d;
+        d.prim = abi::PipePrim::kTriangles, d.indexed = true, d.count = uint32_t(ind.size());
+        const int n = 10;
+        const double t0 = now();
+        for (int i = 0; i < n; ++i) {
+            sc.clear(0, 0, 0, 0, 1.0f, 0, 3);
+            sw::sw_pipe_draw(vram.data(), vram.size(), sc.st, d);
+        }
+        const double s = now() - t0;
+        printf("bench lightmap+fog (32 px, 2 tex, Z16):  %7.2f Mtris/s, %6.1f Mpix/s\n", n * 2.0 * G * G / s / 1e6, n * 1024.0 * 1024 / s / 1e6);
+        ppm("bench_lightmap", sc.st.color[0]);
+    }
 }
 
 // Blit: exact copy, nearest 2x upscale, linear downscale with conversion, CPU-address mode (null base)
@@ -2966,6 +3189,11 @@ static void test_stream_out() {
 
 int main(int argc, char** argv) {
     const bool perf = !(argc > 1 && !strcmp(argv[1], "noperf"));
+    if (argc > 1 && !strcmp(argv[1], "bench")) { // the benchmarks alone
+        bench();
+        shaders.clear();
+        return 0;
+    }
     test_tri_interp();
     test_fill_rule();
     test_perspective();
@@ -2980,14 +3208,18 @@ int main(int argc, char** argv) {
     test_stencil(PipeFmt::kZ32FloatS8X24Uint);
     test_blend();
     test_formats();
+    test_srgb_encode8();
     test_mrt();
     test_points_lines();
     test_poly_mode_clip();
     test_clip_noperspective();
+    test_depth_clamp_plane();
     test_poly_mode_offset();
     test_offset_paths();
     test_clip_paths();
+    test_poly_mode_paths();
     test_grid_cut();
+    test_snap_floor();
     test_stipple_paths(0);
     test_stipple_paths(16);
     test_quad_prims(false);

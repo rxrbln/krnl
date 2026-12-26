@@ -63,6 +63,7 @@ void output_on(Display& d) {
     d.output = d.sink && d.lcdc.running() &&
                dw_hdmi::enable(d.hdmi, d.id, d.mode, d.edid.valid && d.edid.hdmi, phy_values(d.mode.clock));
     if (d.sink && !d.output) dw_hdmi::disable(d.hdmi);
+    if (d.audio_rate && display_audio_rates(d)) (void)dw_hdmi::audio_on(d.hdmi, d.audio_rate, d.mode.clock);
 }
 
 // The LCD controller first, then the transmitter; the pixel clock only while the controller stands still
@@ -170,6 +171,17 @@ PollEvent display_poll(Display& d) {
         if (!d.output) return PollEvent::kNoOutput;
     }
     return restarted ? PollEvent::kRestarted : PollEvent::kNone;
+}
+
+uint32_t display_audio_rates(const Display& d) {
+    return d.output && d.edid.valid && d.edid.hdmi && dw_hdmi::audio_input_i2s(d.hdmi) ? d.edid.pcm_rates : 0;
+}
+
+bool display_audio(Display& d, uint32_t rate) {
+    const bool on = rate && display_audio_rates(d) && dw_hdmi::audio_on(d.hdmi, rate, d.mode.clock);
+    if (!on) dw_hdmi::audio_off(d.hdmi);
+    d.audio_rate = on ? rate : 0;
+    return on || !rate;
 }
 
 void display_stop(Display& d) {

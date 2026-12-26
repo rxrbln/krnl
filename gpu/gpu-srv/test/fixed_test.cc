@@ -730,6 +730,7 @@ struct Scene {
     std::vector<uint32_t> idx;
     uint32_t index_bytes = 0; // 0: no indices
     bool restart = false, edges = false, depth = false;
+    bool blend = false; // source alpha over the target
     std::vector<uint8_t> edge;
     PipePrim prim = PipePrim::kTriangles;
 };
@@ -784,9 +785,12 @@ static void emit_scene(Client& c, const Objects& o, const Scene& s, bool fixed, 
             }
     }
     c.cmd(GpuCmdOp::kPipeClear).u(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil).f(0.1f).f(0.2f).f(0.3f).f(1).f(1).u(0);
+    using BF = abi::PipeBlendFactor;
+    if (s.blend) c.cmd(GpuCmdOp::kPipeSetBlend).u(0).u(1).u(static_cast<uint32_t>(BF::kSrcAlpha)).u(static_cast<uint32_t>(BF::kOneMinusSrcAlpha)).u(0).u(1).u(0).u(0).u(0xf);
     if (s.index_bytes) c.cmd(GpuCmdOp::kPipeDrawIndexed).u(static_cast<uint32_t>(s.prim)).u(0).u(static_cast<uint32_t>(s.idx.size())).u(0).u(1).u(0);
     else c.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(s.prim)).u(0).u(static_cast<uint32_t>(s.v.size())).u(1).u(0);
     if (!fixed) c.cmd(GpuCmdOp::kPipeBindShaders).u(0).u(0), c.cmd(GpuCmdOp::kPipeShaderDestroy).u(1), c.cmd(GpuCmdOp::kPipeShaderDestroy).u(2);
+    if (s.blend) c.cmd(GpuCmdOp::kPipeSetBlend).u(0).u(0).u(1).u(0).u(0).u(1).u(0).u(0).u(0xf);
 }
 
 enum class Kind { kFill, kClip, kStyle, kLine, kPoint, kLight, kTexture, kFragment, kCount };
@@ -911,6 +915,50 @@ static Diff compare(const uint8_t* a, const uint8_t* b, int tolerance) {
     }
     return d;
 }
+// Smooth lines and points of tnl, alpha ramps over one pixel at their edges (drawn by every fixed card that blends),
+// against the software pipe's coverage of each pixel by a box filter (GL 2.1 sections 3.3.2, 3.4.2): white over the
+// clear colour, the error of the coverage in green
+static void test_smooth(const Objects& fo, const Objects& ro, uint32_t rounds) {
+    constexpr double kBg = 0.2 * 255.0;
+    double worst[2] = {}, sum_err = 0, ink[2] = {};
+    uint64_t covered = 0;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        Scene s;
+        plain_env(s.ff);
+        const bool points = r & 1;
+        s.prim = points ? PipePrim::kPoints : static_cast<PipePrim>(1 + rnd(3)), s.blend = true;
+        s.rs.flags = points ? abi::kPipeRsPointSmooth : abi::kPipeRsLineSmooth;
+        s.rs.line_width = frnd(0.5f, 6), s.rs.point_size = frnd(0.5f, 12);
+        for (uint32_t i = 0; i < 6; ++i) {
+            Vtx x{};
+            rand4(x.pos, -0.8f, 0.8f), x.pos[2] = 0, x.pos[3] = 1;
+            x.col[0] = x.col[1] = x.col[2] = x.col[3] = 1;
+            s.v.push_back(x);
+        }
+        const auto prog = build(vertex_glsl(s.ff, s.rs, 0), fragment_glsl(s.ff, 0));
+        emit_scene(g_fix, fo, s, true, nullptr), emit_scene(g_ref, ro, s, false, prog.get());
+        if (!check(!g_fix.submit() && !g_ref.submit(), "smooth %u", r)) continue;
+        gpusrv::BoView fv, rv;
+        const uint8_t *fp = g_fix.peek(fo.color, fv), *rp = g_ref.peek(ro.color, rv);
+        double scene_worst = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const double a = (fp[i * 4 + 1] - kBg) / (255.0 - kBg), b = (rp[i * 4 + 1] - kBg) / (255.0 - kBg), e = std::fabs(a - b);
+            ink[0] += a, ink[1] += b, scene_worst = std::max(scene_worst, e);
+            if (a > 0.004 || b > 0.004) ++covered, sum_err += e;
+        }
+        worst[points] = std::max(worst[points], scene_worst);
+        // the ramp's corners against the box filter's product of the coverage along and across a segment, the errors
+        // of two segments added where a strip turns sharply (thin lines): 97 of 204 steps measured over 400 scenes
+        const int steps = static_cast<int>(std::lround(scene_worst * (255.0 - kBg)));
+        check(steps <= 98, "smooth %s %u: coverage differs by %d of 204 steps, primitive %u, width %.2f", points ? "points" : "lines", r, steps,
+              static_cast<uint32_t>(s.prim), s.rs.line_width);
+    }
+    const double ratio = ink[1] > 0 ? ink[0] / ink[1] : 1;
+    check(ratio > 0.9 && ratio < 1.1, "smooth: %.3f of the software pipe's coverage", ratio);
+    printf("smooth: %u scenes, coverage error up to %.3f (lines) and %.3f (points), %.4f on average over %llu pixels, %.3f of the coverage\n", rounds, worst[0], worst[1],
+           covered ? sum_err / static_cast<double>(covered) : 0, static_cast<unsigned long long>(covered), ratio);
+}
+
 static void dump(const char* name, const uint8_t* p) {
     FILE* f = fopen(name, "wb");
     if (!f) return;
@@ -937,9 +985,9 @@ static void test_images(const Objects& fo, const Objects& ro, uint32_t rounds, c
             off += d.off, cover += d.cover, empty += !d.cover;
             const double share = d.cover ? static_cast<double>(d.off) / d.cover : 0;
             worst = std::max(worst, share);
-            // Ends of lines are moved by 1/16 pixel, by 1/256 in the software pipe: one end in eight gains or loses a
-            // pixel over the width, and the steps of a line move together. A row or column of a point hangs on rounding its
-            // position to 1/256.
+            // Ends of lines going left or up move back by 1/16 pixel (test_line_ends): one such end in sixteen gains or
+            // loses a pixel over the width, and the steps of a line move together. A row or column of a point hangs on
+            // rounding its position to 1/256.
             const auto kind = static_cast<Kind>(k);
             const bool lines = kind == Kind::kLine || kind == Kind::kStyle;
             const uint32_t edge = (lines ? 8 * static_cast<uint32_t>(s.rs.line_width + 1) : 0) + (kind == Kind::kPoint || kind == Kind::kStyle ? 24 : 0);
@@ -1162,6 +1210,53 @@ static void test_point_grid(const Objects& o) {
                 }
     g_raster = true, g_record = false;
     check(n == 96, "point grid: %u of 96 points", n);
+}
+
+// Ends of aliased lines on GL's tie rule (sw_pipe): a centre on the start is drawn and one on the end is not, in all
+// eight directions, with ends a 1/32 pixel before, on and after a centre. tnl's quads on a top-left rasterizer match it
+// exactly going right or down (rows); going left or up they move back by 1/16: a pixel more or less at each end a
+// 1/32 past a centre, 24 in all
+static void test_line_ends(const Objects& fo, const Objects& ro) {
+    const float off[3] = {-1.0f / 32, 0, 1.0f / 32};
+    uint32_t differ[3] = {}, drawn = 0; // going right or down, left or up with an end a 1/32 past a centre, other ones
+    for (uint32_t half = 0; half < 2; ++half) {
+        Scene s;
+        plain_env(s.ff);
+        s.prim = PipePrim::kLines, s.rs.flags = abi::kPipeRsFlatShade, s.rs.line_width = 1;
+        // cells of 16 pixels, one line each: bit 0 of d backward, bit 1 the minor direction, bit 2 y-major
+        for (uint32_t cell = 0; cell < 36; ++cell) {
+            const uint32_t d = half * 4 + cell / 9, k = cell % 9;
+            const bool ymajor = d & 4, back = d & 1;
+            // ends by the centres 0.5 and 10.5 of the major axis, offsets along the line; the minor axis off the centres
+            const float m0 = 0.5f + off[k / 3], m1 = 10.5f + off[k % 3], minor = d & 2 ? 3.25f : -3.25f;
+            float a[2] = {2 + (back ? 11 - m0 : m0), 8.25f}, b[2] = {2 + (back ? 11 - m1 : m1), 8.25f + minor};
+            if (ymajor) std::swap(a[0], a[1]), std::swap(b[0], b[1]);
+            for (const float* p : {a, b}) {
+                Vtx v{};
+                v.pos[0] = (static_cast<float>(cell % 8 * 16) + p[0]) / (kW * 0.5f) - 1.0f;
+                v.pos[1] = (static_cast<float>(cell / 8 * 16) + p[1]) / (kH * 0.5f) - 1.0f, v.pos[3] = 1;
+                v.col[0] = v.col[1] = v.col[2] = v.col[3] = 1;
+                s.v.push_back(v);
+            }
+        }
+        const auto prog = build(vertex_glsl(s.ff, s.rs, s.units), fragment_glsl(s.ff, s.units));
+        emit_scene(g_fix, fo, s, true, nullptr), emit_scene(g_ref, ro, s, false, prog.get());
+        if (!check(!g_fix.submit() && !g_ref.submit(), "line ends: status")) return;
+        gpusrv::BoView fv, rv;
+        const uint8_t *fp = g_fix.peek(fo.color, fv), *rp = g_ref.peek(ro.color, rv);
+        for (uint32_t cell = 0; cell < 36; ++cell)
+            for (uint32_t y = cell / 8 * 16; y < cell / 8 * 16 + 16; ++y)
+                for (uint32_t x = cell % 8 * 16; x < cell % 8 * 16 + 16; ++x) {
+                    uint32_t p, q;
+                    memcpy(&p, fp + (y * kW + x) * 4, 4), memcpy(&q, rp + (y * kW + x) * 4, 4);
+                    const uint32_t k = cell % 9, at = cell / 9 & 1 ? (k / 3 == 2 || k % 3 == 2 ? 1 : 2) : 0;
+                    drawn += q != 0xff1a334du, differ[at] += distance(p, q) > 8;
+                }
+    }
+    printf("line ends: %u pixels, %u differ going right or down, %u (%u by an end past a centre) going left or up\n", drawn, differ[0],
+           differ[1] + differ[2], differ[1]);
+    check(drawn > 72 * 9 && differ[0] == 0 && differ[1] <= 24 && differ[2] == 0, "line ends: %u pixels, %u differ going right or down, %u (%u by an end past a centre) going left or up",
+          drawn, differ[0], differ[1] + differ[2], differ[1]);
 }
 
 static void test_slices(const Objects& o, uint32_t rounds) {
@@ -1838,8 +1933,12 @@ int main(int argc, char** argv) {
     if (!g_fail) {
         test_vertices(fo, rounds * 2);
         test_images(fo, ro, rounds, out);
+        {
+            const uint64_t seed = g_seed; // the tests after keep their own scenes
+            test_smooth(fo, ro, std::max(rounds / 2, 20u)), g_seed = seed;
+        }
         test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
-        test_slices(fo, rounds), test_restart(), test_point_grid(fo);
+        test_slices(fo, rounds), test_restart(), test_point_grid(fo), test_line_ends(fo, ro);
         test_copies(fo), test_kept(fo);
         const uint64_t seed = g_seed; // the same scenes with views within a tile; the tests after keep their own
         test_tiles(fo, std::max(rounds / 10, 3u));

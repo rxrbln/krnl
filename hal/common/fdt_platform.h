@@ -285,6 +285,24 @@ inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
     return out.found;
 }
 
+// Memory that a generic host bridge gives to PCI, for HalOps::pci_host_window: ranges whose addresses are the same on both sides
+inline bool pci_memory_range(const FdtView& fdt, uint32_t index, hal::PciHostWindow* out) {
+    bool found = false;
+    fdt.walk([&](const Node& n) {
+        if (found || !n.is_okay() || !n.has_compatible("pci-host-ecam-generic") || n.addr_cells != 3u) return;
+        const uint32_t stride = (n.addr_cells + n.parent_addr_cells + n.size_cells) * 4u;
+        uint64_t bus = 0, parent = 0, size = 0;
+        for (size_t i = 0; !found && n.get_range(i, bus, parent, size); ++i) {
+            const uint32_t space = abi::rd_be32(n.ranges_data + i * stride) >> 24 & 3u;
+            if (space < 2u || !size || n.translate_addr(parent) != bus || bus + size - 1u > ~uintptr_t{0}) continue;
+            if (index--) continue;
+            *out = {.base = bus, .limit = bus + size - 1u, .raw = {}, .enabled = true};
+            found = true;
+        }
+    });
+    return found;
+}
+
 struct CompatMap {
     const char* compatible;
     uint32_t kind;
@@ -302,8 +320,8 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"generic-ehci",                  abi::kPlatformEhci},
     {"rockchip,rk3326-usb",           abi::kPlatformDwc2},
     {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
+    {"brcm,bcm2708-usb",              abi::kPlatformDwc2}, // device trees of the firmware
     {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
-    {"brcm,bcm2708-usb",              abi::kPlatformDwc2}, // in the trees of the firmware
     {"snps,dwc2",                     abi::kPlatformDwc2},
 
     // MMC / SDHCI / DW-MMC
@@ -312,6 +330,7 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"allwinner,sun5i-a13-mmc",       abi::kPlatformSunxiMmc},
     {"brcm,bcm2711-emmc2",            abi::kPlatformSdhci},
     {"brcm,bcm2835-sdhci",            abi::kPlatformSdhci},
+    {"brcm,bcm2712-sdhci",            abi::kPlatformSdhci},
     {"brcm,bcm2835-sdhost",           abi::kPlatformBcmSdhost},
     {"arasan,sdhci-8.9a",             abi::kPlatformSdhci},
     {"fsl,esdhc",                     abi::kPlatformSdhci},
@@ -324,6 +343,8 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"allwinner,sun20i-d1-emac",      abi::kPlatformSun8iEmac},
     {"allwinner,sun8i-h3-emac",       abi::kPlatformSun8iEmac},
     {"brcm,bcm2711-genet-v5",         abi::kPlatformBcmGenet},
+    {"raspberrypi,rp1-gem",           abi::kPlatformCadenceGem},
+    {"cdns,macb",                     abi::kPlatformCadenceGem},
 
     // Display & 3D GPU
     {"brcm,bcm2835-mbox",             abi::kPlatformBcmVc4Disp},
@@ -501,6 +522,8 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
                                         size_t& count, AcceptFn&& accept_fn) {
     if (!out || max_devs == 0) return 0;
     size_t added = 0;
+    uint64_t ram = 0;
+    (void)find_memory_base(fdt, ram);
     fdt.walk([&](const Node& n) {
         if (!n.is_okay()) return;
         const char* matched = nullptr;
@@ -524,6 +547,7 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
         dev.clock_khz = hz / 1000u;
         copy_compat_str(dev.compat, matched);
         dev.fdt_node = n.offset + 1u;
+        dev.dma_offset = n.translate_dma_addr(ram) - ram;
 
         if (!accept_fn(n, dev)) return;
 

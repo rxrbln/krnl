@@ -271,6 +271,7 @@ DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself
 `vrtl DOOM.EXE`, both with music and effects. Second Reality runs with "SoundBlaster" chosen in its setup.
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
+`make ARCH=x86 INTERACTIVE=1 GUI=1 usb-image DOS_DIRS="DOOM 2ND"` puts whole directories on the USB image, as `/dos/doom` and `/dos/2nd`.
 
 `--disk FILE[,ro]` gives a DOS program an image or block device as a hard disk of INT 13h (`bios_disk.cc`), by cylinder, head
 and sector and by 64-bit sector numbers. DOS itself has no drive on it, and there are no diskette drives. A function that is missing is reported.

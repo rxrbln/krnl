@@ -11,6 +11,15 @@ namespace vrtl {
 
 using namespace hw;
 
+void Rtc::set_memory(uint64_t ram_bytes) {
+    const uint16_t base_kib = ram_bytes >= 640u * 1024u ? 640u : static_cast<uint16_t>(ram_bytes >> 10);
+    const uint64_t ext = ram_bytes > 0x100000u ? (ram_bytes - 0x100000u) >> 10 : 0u;
+    const uint16_t ext_kib = ext < 0xFC00u ? static_cast<uint16_t>(ext) : 0xFC00u;
+    _ram[0x15] = static_cast<uint8_t>(base_kib), _ram[0x16] = static_cast<uint8_t>(base_kib >> 8);
+    _ram[0x17] = static_cast<uint8_t>(ext_kib), _ram[0x18] = static_cast<uint8_t>(ext_kib >> 8);
+    _ram[0x30] = static_cast<uint8_t>(ext_kib), _ram[0x31] = static_cast<uint8_t>(ext_kib >> 8);
+}
+
 void Rtc::io(uint16_t port, bool in, uint8_t& v) {
     if (port == kCmosIndex) {
         if (in) v = 0xFF;

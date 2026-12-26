@@ -95,7 +95,7 @@ constexpr uint32_t kSqPgmStartGs = 0x2886c, kSqPgmResourcesGs = 0x2887c, kSqPgmS
 constexpr uint32_t kSqEsgsRingItemsize = 0x288a8, kSqGsvsRingItemsize = 0x288ac, kSqGsVertItemsize = 0x288c8;
 constexpr uint32_t kVgtGsOutPrimType = 0x28a6c, kVgtPrimitiveIdEn = 0x28a84, kVgtGsMaxVertOut = 0x28b38;
 constexpr uint32_t kVgtReuseOff = 0x28ab4;
-constexpr uint32_t kVgtGsMode = 0x28a40, kPaScModeCntl = 0x28a4c;
+constexpr uint32_t kVgtGsMode = 0x28a40, kPaScModeCntl = 0x28a4c, kPaScLineStipple = 0x28a0c;
 constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10;
 constexpr uint32_t kPaScAaConfig = 0x28c04, kPaSuVtxCntl = 0x28c08, kCbClrcmpControl = 0x28c30,
                    kCbClrcmpSrc = 0x28c34, kCbClrcmpDst = 0x28c38, kCbClrcmpMsk = 0x28c3c, kPaScAaMask = 0x28c48;
@@ -996,11 +996,22 @@ private:
         if (type < 2) {
             // UNVERIFIED: the outline of the unclipped polygon, points only at its vertices; the inner edges of quads
             // and polygons are not drawn, nor the edges along clip planes, which GL draws (GL 4.6 section 13.7)
+            // USE_VTX_EDGE_FLAG: an edge is drawn when the vertex it starts at has a non-zero flag in VS_OUT_MISC_VEC y
+            // (UNVERIFIED: GL's rule, GL 4.6 compatibility 10.1.17; the documents only name the flag)
+            if (R(mm::kPaClVsOutCntl) >> 17 & 1)
+                for (uint32_t e = 0; e < 3; ++e)
+                    if (!sqi::fu(in[e]->misc[1])) edges &= static_cast<uint8_t>(~(1u << e));
+            // line stipple with AUTO_RESET_CNTL 1: the counter restarts at the triangle and goes on over its edges
+            // (UNVERIFIED: GL 2.1 section 3.5.4 restarts it per polygon; what the PA counts is undocumented)
+            const bool stip = type && R(mm::kPaScModeCntl) >> 2 & 1;
+            if (stip && (R(mm::kPaScLineStipple) >> 29 & 3) != 1) fail("line stipple of polygon edges without AUTO_RESET_CNTL 1 is not modelled");
+            if (stip) stip_count_ = 0, edge_lines_ = true;
             for (uint32_t e = 0; e < 3; ++e)
                 if (edges >> e & 1) {
                     if (type) line(in[e], in[(e + 1) % 3], provoking, front, offset ? &dz : nullptr);
                     else point(in[e], provoking, front, offset ? &dz : nullptr);
                 }
+            edge_lines_ = false;
             return;
         }
         prim_ = PrimCtx{};
@@ -1032,7 +1043,10 @@ private:
         for (int i = 0; i < 3; ++i) {
             const SVtx &a = s[i], &b = s[(i + 1) % 3];
             e[i] = {a.x, a.y, b.x - a.x, b.y - a.y, false};
-            e[i].tl = e[i].dy < 0 || (e[i].dy == 0 && e[i].dx > 0);
+            // lines: ties in where the edge's inward normal points along the major direction, so a centre on the
+            // start is in and one on the end out (the diamond exit rule of PA_SC_LINE_CNTL LAST_PIXEL; UNVERIFIED rule)
+            const int64_t d = e[i].dx * line_dir_[1] - e[i].dy * line_dir_[0];
+            e[i].tl = d ? d > 0 : e[i].dy < 0 || (e[i].dy == 0 && e[i].dx > 0);
         }
         // PA_SC_AA_MASK: ULC 7:0, URC 15:8, LLC 23:16, LRC 31:24, sample 0 in the LSB
         const uint32_t aa = R(mm::kPaScAaMask), all = (1u << ms_.n) - 1;
@@ -1046,6 +1060,10 @@ private:
         // the samples covered: at their locations with MSAA_ENABLE, else all from the pixel centre
         auto covered = [&](int32_t x, int32_t y) -> uint8_t {
             if (x < x0 || x > x1 || y < y0 || y > y1) return 0;
+            if (stip_.on) { // the counter steps along the major axis, a pattern bit per REPEAT_COUNT + 1 pixels
+                const uint64_t i = stip_count_ + static_cast<uint64_t>(((line_dir_[0] ? x : y) - stip_.first) * stip_.step);
+                if (!(stip_.pattern >> (i / stip_.factor & 15) & 1)) return 0;
+            }
             const uint32_t m = aa >> (8 * ((y & 1) * 2 + (x & 1))) & all;
             const int64_t px = int64_t{x} * 256 + 128, py = int64_t{y} * 256 + 128;
             if (!m || !ms_.on) return static_cast<uint8_t>(m && inside(px, py) ? m : 0);
@@ -1082,6 +1100,8 @@ private:
         double zi = 0; // window z interpolated at the pixel centre
         double zs[8] = {}; // at the sample locations
         uint32_t sref = 0; // green of the Z export
+        uint32_t cov = 0;  // alpha of the Z export (COVERAGE_TO_MASK_ENABLE)
+        bool zexp = false; // a Z export, of depth or of the coverage alpha
         uint8_t smask = 1;
         bool front = true;
     };
@@ -1204,16 +1224,19 @@ private:
             st.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
                 Out& o = out[lane];
                 if (type != 0) return fail("PS position or parameter export");
-                // Z export: red, green the stencil reference with STENCIL_REF_EXPORT_ENABLE (DB_SHADER_CONTROL)
-                if (base == 61 ? !(mask & 1) : mask != 0xf) fail("PS export with a component mask");
+                // Z export: red, green the stencil reference with STENCIL_REF_EXPORT_ENABLE, alpha that of alpha to mask
+                // with COVERAGE_TO_MASK_ENABLE (DB_SHADER_CONTROL)
+                const uint32_t sc = R(kDbShaderControl);
+                if (base == 61 ? (sc & 1 && !(mask & 1)) || (sc >> 7 & 1 && !(mask & 8)) || !(sc & 0x81) : mask != 0xf)
+                    fail("PS export with a component mask");
                 if (base < 8) {
                     if (base >= colors) fail("PS exports colour " + std::to_string(base) + " beyond SQ_PGM_EXPORTS_PS");
                     std::copy(c, c + 4, o.c[base]);
                     o.colors |= 1u << base;
                 } else if (base == 61) {
                     if (!zexp) fail("PS exports Z without SQ_PGM_EXPORTS_PS Z");
-                    if (R(kDbShaderControl) >> 1 & 1 && !(mask & 2)) fail("STENCIL_REF_EXPORT_ENABLE without green in the Z export");
-                    o.z = c[0], o.sref = c[1], o.depth = true;
+                    if (sc >> 1 & 1 && !(mask & 2)) fail("STENCIL_REF_EXPORT_ENABLE without green in the Z export");
+                    o.z = c[0], o.sref = c[1], o.cov = c[3], o.zexp = true, o.depth = sc & 1;
                 } else {
                     fail("PS export ARRAY_BASE " + std::to_string(base) + " is not modelled");
                 }
@@ -1222,11 +1245,11 @@ private:
             for (uint32_t lane = 0; lane < nq * 4; ++lane) {
                 if (!l.active[lane]) continue;
                 const Out& o = out[lane];
-                if (!o.colors && !o.depth) { // killed
+                if (!o.colors && !o.zexp) { // killed
                     if (!(R(kDbShaderControl) >> 6 & 1)) fail("PS kills pixels without DB_SHADER_CONTROL KILL_ENABLE");
                     continue;
                 }
-                if (o.colors != (1u << colors) - 1 || o.depth != zexp)
+                if (o.colors != (1u << colors) - 1 || o.zexp != zexp)
                     fail("PS exports do not match SQ_PGM_EXPORTS_PS");
                 const Quad& qd = quads[first + lane / 4];
                 fragment(qd.x + static_cast<int32_t>(lane & 1), qd.y + static_cast<int32_t>(lane >> 1 & 1), o);
@@ -1277,7 +1300,7 @@ private:
             for (uint32_t n = 0; n < 8; ++n) {
                 const uint32_t src = cc & 2 ? 0 : n;
                 if (!(o.colors >> src & 1)) continue;
-                cb_pixel(n, x, y, o.c[src], k);
+                cb_pixel(n, x, y, o.c[src], k, n == 0 && o.colors >> 1 & 1 ? o.c[1] : nullptr);
             }
         }
     }
@@ -1289,9 +1312,10 @@ private:
         const uint32_t am = R(mm::kDbAlphaToMask);
         if (am >> 16 & 1 || (am >> 8 & 0xff) != 0xaa) return fail("DB_ALPHA_TO_MASK offsets other than 2 without OFFSET_ROUND are not modelled"), ~0u;
         if (ms_.n < 2) return fail("DB_ALPHA_TO_MASK without multisampling"), ~0u;
-        if (!(o.colors & 1)) return fail("DB_ALPHA_TO_MASK without colour export 0"), ~0u;
+        const bool cov = R(mm::kDbShaderControl) >> 7 & 1; // COVERAGE_TO_MASK_ENABLE: the Z export's alpha
+        if (cov ? !o.zexp : !(o.colors & 1)) return fail("DB_ALPHA_TO_MASK without colour export 0 or Z export"), ~0u;
         (void)x, (void)y;
-        const float a = sqi::uf(o.c[0][3]);
+        const float a = sqi::uf(cov ? o.cov : o.c[0][3]);
         uint32_t m = 0;
         for (uint32_t i = 0; i < ms_.n; ++i)
             if (a >= (static_cast<float>(i) + 0.5f) / static_cast<float>(ms_.n)) m |= 1u << i;
@@ -1442,10 +1466,21 @@ private:
             if (c.ok) ms_compressed_.insert(c.surf.base);
     }
 
+    // Dual source blending: target 0 blends with SRC1 factors, target 1 is its second source without a surface or
+    // a CB_TARGET_MASK (UNVERIFIED: Mesa r600_state.c:1355, r600_state_common.c:801)
+    bool dual_source() {
+        using namespace mm;
+        const uint32_t cc = R(kCbColorControl), bc = R(cc >> 7 & 1 ? kCbBlend0Control : kCbBlendControl);
+        bool src1 = false;
+        for (uint32_t sh : {0u, 8u, 16u, 24u}) src1 |= (bc >> sh & 31) >= 15 && (bc >> sh & 31) <= 18;
+        return cc >> 8 & 1 && src1 && !(R(kCbTargetMask) >> 4 & 15);
+    }
+
     // CB_COLORn_* of the R6xx registers, checked at each draw
     bool cb_surface(uint32_t n, CbSurf& cs) {
         using namespace mm;
         cs = CbSurf{};
+        if (n == 1 && dual_source()) return false;
         // the resolve writes target 1 without its CB_SHADER_MASK bits on R7xx (UNVERIFIED: Mesa r600_state.c:1541)
         const bool resolve_dst = n == 1 && (R(kCbColorControl) >> 4 & 7) == 7;
         if (!(R(kCbColor0Info + 4 * n) >> 2 & 0x3f) || (!resolve_dst && !(R(kCbShaderMask) >> (4 * n) & 15))) return false;
@@ -1603,7 +1638,7 @@ private:
         }
     }
 
-    static double blend_factor(uint32_t f, int c, const double* s, const double* d, const double* k) {
+    static double blend_factor(uint32_t f, int c, const double* s, const double* d, const double* k, const double* s1) {
         switch (f) {
         case 0: return 0;
         case 1: return 1;
@@ -1618,13 +1653,17 @@ private:
         case 10: return c == 3 ? 1 : std::min(s[3], 1 - d[3]);
         case 13: return k[c];
         case 14: return 1 - k[c];
+        case 15: return s1[c];
+        case 16: return 1 - s1[c];
+        case 17: return s1[3];
+        case 18: return 1 - s1[3];
         case 19: return k[3];
         case 20: return 1 - k[3];
         default: return std::nan("");
         }
     }
 
-    void cb_pixel(uint32_t n, int32_t x, int32_t y, const uint32_t* exp, uint32_t sample = 0) {
+    void cb_pixel(uint32_t n, int32_t x, int32_t y, const uint32_t* exp, uint32_t sample = 0, const uint32_t* exp1 = nullptr) {
         using namespace mm;
         const CbSurf& cs = cb_[n];
         if (!cs.ok) return; // COLOR_INVALID, no OUTPUTn_ENABLE or an error reported at the draw
@@ -1656,13 +1695,18 @@ private:
         sqi::byte_swap(old, eb, endian);
         // shader channels: masked by CB_SHADER_MASK, at 12 bits of mantissa without BLEND_FLOAT32
         uint32_t raw[4];
-        double src[4];
+        double src[4], src1[4] = {0, 0, 0, 1};
         for (int c = 0; c < 4; ++c) {
             raw[c] = smask >> c & 1 ? exp[c] : (c == 3 ? (integer ? 1u : sqi::kOne) : 0u); // UNVERIFIED: integer 1 for alpha
             float v = sqi::uf(raw[c]);
             if (!integer && !f32) v = trunc12(v);
             src[c] = v;
             if (clamp) src[c] = std::clamp(src[c], number == 1 ? -1.0 : 0.0, 1.0);
+            // the second source the same way, masked by the CB_SHADER_MASK bits of target 1 (UNVERIFIED: Mesa
+            // r600_state.c:1528 sets them for the second export)
+            float v1 = exp1 && R(kCbShaderMask) >> (4 + c) & 1 ? sqi::uf(exp1[c]) : static_cast<float>(src1[c]);
+            if (!integer && !f32) v1 = trunc12(v1);
+            src1[c] = clamp ? std::clamp<double>(v1, number == 1 ? -1.0 : 0.0, 1.0) : v1;
         }
         uint32_t off[4] = {}, bit = 0;
         for (uint32_t k = 0; k < f.nch; ++k) off[k] = bit, bit += f.w[k];
@@ -1676,7 +1720,9 @@ private:
             for (int c = 0; c < 4; ++c) {
                 const uint32_t sh = c == 3 && bc >> 29 & 1 ? 16 : 0;
                 const uint32_t sf = bc >> sh & 31, fn = bc >> (sh + 5) & 7, df = bc >> (sh + 8) & 31;
-                const double a = src[c] * blend_factor(sf, c, src, dst, k), b = dst[c] * blend_factor(df, c, src, dst, k);
+                if ((sf >= 15 && sf <= 18) || (df >= 15 && df <= 18))
+                    if (n || !exp1) return fail("SRC1 blend factor without colour export 1 to target 0");
+                const double a = src[c] * blend_factor(sf, c, src, dst, k, src1), b = dst[c] * blend_factor(df, c, src, dst, k, src1);
                 if (std::isnan(a) || std::isnan(b)) return fail("CB blend factor " + std::to_string(std::isnan(a) ? sf : df) + " is not modelled");
                 switch (fn) {
                 case 0: out[c] = a + b; break;
@@ -1748,9 +1794,12 @@ private:
         db_ = DbSurf{};
         const uint32_t dc = R(kDbDepthControl), info = R(kDbDepthInfo), sc = R(kDbShaderControl);
         const uint32_t format = info & 7, mode = info >> 15 & 0xf;
-        if ((sc & 1) != (R(kSqPgmExportsPs) & 1))
-            fail("DB_SHADER_CONTROL Z_EXPORT_ENABLE does not match the Z export of SQ_PGM_EXPORTS_PS");
-        if (sc & (1u << 7 | 1u << 8)) fail("DB_SHADER_CONTROL coverage and mask exports are not modelled");
+        // the Z export of SQ_PGM_EXPORTS_PS carries depth, the alpha of COVERAGE_TO_MASK or both (UNVERIFIED for
+        // coverage alone: Mesa r600_state.c:2542)
+        if (((sc & 1) || (sc >> 7 & 1)) != (R(kSqPgmExportsPs) & 1))
+            fail("DB_SHADER_CONTROL Z_EXPORT_ENABLE and COVERAGE_TO_MASK_ENABLE do not match the Z export of SQ_PGM_EXPORTS_PS");
+        if (sc >> 7 & 1 && !(R(kDbAlphaToMask) & 1)) fail("DB_SHADER_CONTROL COVERAGE_TO_MASK_ENABLE without DB_ALPHA_TO_MASK");
+        if (sc >> 8 & 1) fail("DB_SHADER_CONTROL MASK_EXPORT_ENABLE is not modelled");
         if (sc >> 1 & 1 && !(sc & 1)) fail("DB_SHADER_CONTROL STENCIL_REF_EXPORT_ENABLE without the Z export it rides on");
         if (dc & 4 && !(dc & 2)) fail("DB_DEPTH_CONTROL Z_WRITE_ENABLE without Z_ENABLE: the documents leave open whether Z is written");
         const uint32_t rc = R(kDbRenderControl);
@@ -1848,7 +1897,8 @@ private:
                 nz = sqi::fu(static_cast<float>(z));
                 zpass = compare(dc >> 4, static_cast<float>(z), sqi::uf(oz));
             } else {
-                nz = static_cast<uint32_t>(std::lround(std::clamp(z, 0.0, 1.0) * zmax)); // UNVERIFIED: round to nearest
+                // the fp32 depth rounded to nearest (UNVERIFIED: the interpolated Z is fp32 as the shader sees it)
+                nz = static_cast<uint32_t>(std::lround(double{static_cast<float>(std::clamp(z, 0.0, 1.0))} * zmax));
                 zpass = compare(dc >> 4, nz, oz);
             }
         }
@@ -2047,6 +2097,14 @@ private:
         }
         ends.push_back(ids.size());
         const uint32_t scenario = R(kVgtGsMode) & 3;
+        // PA_SC_LINE_STIPPLE AUTO_RESET_CNTL 2: the counter restarts with the packet (UNVERIFIED with restarts,
+        // instances and GS strips, which the documents leave open)
+        stip_count_ = 0;
+        if (R(kPaScModeCntl) >> 2 & 1) {
+            if (ends.size() > 1 && (R(kPaScLineStipple) >> 29 & 3) == 2) fail("line stipple across primitive restarts is not modelled");
+            if (num_instances_ > 1 && (R(kPaScLineStipple) >> 29 & 3) == 2) fail("line stipple of several instances is not modelled");
+            if (scenario == 3) fail("line stipple after a GS is not modelled");
+        }
         const bool gs = scenario == 3, vs_pid = scenario == 1;
         if (vs_pid && (!(R(kVgtPrimitiveIdEn) & 1) || !(R(kVgtReuseOff) & 1)))
             return fail("GS_SCENARIO_A is modelled only for the primitive id, with VGT_PRIMITIVEID_EN and VGT_REUSE_OFF");
@@ -2439,7 +2497,8 @@ private:
         using namespace mm;
         const uint32_t clip = R(kPaClClipCntl), out = R(kPaClVsOutCntl);
         cl_ = ClipState{};
-        if (out & 0x1a0000u) fail("PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG, _VIEWPORT_INDX and _KILL_FLAG are not modelled");
+        if (out & 0x180000u) fail("PA_CL_VS_OUT_CNTL USE_VTX_VIEWPORT_INDX and _KILL_FLAG are not modelled");
+        if (out >> 17 & 1 && !(out >> 21 & 1)) fail("PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG without VS_OUT_MISC_VEC_ENA");
         if (out >> 16 & 1 && !(out >> 21 & 1)) fail("PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE without VS_OUT_MISC_VEC_ENA");
         for (uint32_t i = 0; i < 8; ++i)
             if (out >> i & 0x101 && !(out >> (22 + i / 4) & 1))
@@ -2601,6 +2660,15 @@ private:
     }
 
     // Two triangles (0, 1, 2), (0, 2, 3) of a point square or line parallelogram, in the fill rule of triangles
+    int64_t line_dir_[2] = {0, 0}; // major direction of the line being drawn
+    struct Stipple {
+        bool on = false;
+        int64_t first = 0, step = 1; // major axis pixel of count stip_count_, direction
+        uint32_t pattern = 0, factor = 1;
+    } stip_;
+    uint64_t stip_count_ = 0; // PA_SC_LINE_STIPPLE's pixel counter
+    bool edge_lines_ = false; // the lines are a triangle's edges: the counter goes on across them
+
     void quad_raster(const SVtx* q, bool front, const Vtx* provoking) {
         static const int kTri[2][3] = {{0, 1, 2}, {0, 2, 3}};
         for (const auto& t : kTri) {
@@ -2624,7 +2692,11 @@ private:
         const Vtx* const ends[2] = {a, b};
         prim_rtai(ends, 2, provoking);
         const uint32_t lc = R(kPaScLineCntl);
-        if (R(kPaScModeCntl) >> 2 & 1) fail("PA_SC_MODE_CNTL LINE_STIPPLE_ENABLE is not modelled");
+        const bool stip = R(kPaScModeCntl) >> 2 & 1;
+        const uint32_t ls = R(kPaScLineStipple);
+        if (stip && ls >> 28 & 1) fail("PA_SC_LINE_STIPPLE PATTERN_BIT_ORDER big is not modelled");
+        if (stip && !(ls >> 29 & 3)) fail("PA_SC_LINE_STIPPLE AUTO_RESET_CNTL 0 (never) is not modelled");
+        if (stip && (ls >> 29 & 3) == 1 && !edge_lines_) stip_count_ = 0; // at each primitive
         if (lc >> 8 & 1 || lc >> 10 & 1) fail("PA_SC_LINE_CNTL USE_BRES_CNTL and LAST_PIXEL are not modelled");
         if (ms_.on) fail("multisampled lines are not modelled");
         if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
@@ -2671,7 +2743,21 @@ private:
             q[k] = {cx[k], cy[k], (end ? z1 : z0) + off, end ? rw1 : rw0, end ? b : a};
         }
         prim_ = PrimCtx{PrimCtx::kLine};
+        const bool xmajor = std::llabs(dx) >= std::llabs(dy);
+        line_dir_[0] = xmajor ? (dx > 0 ? 1 : -1) : 0, line_dir_[1] = xmajor ? 0 : (dy > 0 ? 1 : -1);
+        // stipple: major axis pixel centres from the start in to the end out, as the diamond exit rule lights them
+        // (UNVERIFIED: the counter of a clipped line starts at its clipped end)
+        int64_t span = 0;
+        if (stip) {
+            const int64_t a0 = (xmajor ? X0 : Y0) - 128, a1 = (xmajor ? X1 : Y1) - 128;
+            const bool up = a1 > a0;
+            const int64_t f = up ? (a0 + 255) >> 8 : a0 >> 8, e = up ? (a1 + 255) >> 8 : a1 >> 8;
+            stip_ = {true, f, up ? 1 : -1, ls & 0xffff, (ls >> 16 & 0xff) + 1};
+            span = up ? e - f : f - e;
+        }
         quad_raster(q, front, provoking);
+        line_dir_[0] = line_dir_[1] = 0;
+        stip_.on = false, stip_count_ += static_cast<uint64_t>(span);
     }
 
     // A point: dropped when its vertex is outside a plane (no clipping). Square of PA_SU_POINT_SIZE HEIGHT 15:0,

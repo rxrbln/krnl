@@ -19,6 +19,7 @@
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_target.h"
 #include "core/util/jit_vlen.h"
 
 #include <atomic>
@@ -128,8 +129,9 @@ static void gpu_jit_ddy4(float* dst, const float* src, uint32_t quad) {
     dst[2] = d0;
     dst[3] = d1;
 }
-static void gpu_jit_tex(RunCtx* ctx, uint64_t packed, uint32_t g, uint32_t exec4, const interp::Reg* a,
-                        const interp::Reg* b, const interp::Reg* c, interp::Reg* out) {
+static void gpu_jit_tex(RunCtx* ctx, uint32_t packed_lo, uint32_t packed_hi, uint32_t g, uint32_t exec4,
+                        const interp::Reg* a, const interp::Reg* b, const interp::Reg* c, interp::Reg* out) {
+    const uint64_t packed = uint64_t{packed_hi} << 32 | packed_lo;
     if (!ctx->tex_fn || !exec4) {
         *out = interp::Reg{};
         return;
@@ -147,8 +149,9 @@ static void gpu_jit_tex(RunCtx* ctx, uint64_t packed, uint32_t g, uint32_t exec4
     const interp::TexReq q{op, unit, target, ret, exec4 & 0xfu, ctx->quad != 0, {a, b, c}, out, off};
     ctx->tex_fn(ctx->tex_user, q);
 }
-static void gpu_jit_mem(RunCtx* ctx, uint64_t packed, uint32_t g, uint32_t exec4, const interp::Reg* a,
-                        const interp::Reg* b, const interp::Reg* c, interp::Reg* out) {
+static void gpu_jit_mem(RunCtx* ctx, uint32_t packed_lo, uint32_t packed_hi, uint32_t g, uint32_t exec4,
+                        const interp::Reg* a, const interp::Reg* b, const interp::Reg* c, interp::Reg* out) {
+    const uint64_t packed = uint64_t{packed_hi} << 32 | packed_lo;
     *out = interp::Reg{};
     if (!ctx->mem_fn || !exec4) return;
     if (ctx->group_ptr) *ctx->group_ptr = g;
@@ -194,8 +197,9 @@ static void store_d(interp::Reg* r, uint32_t k, uint32_t l, double v, bool sat) 
     r->v[2 * k][l] = static_cast<uint32_t>(u);
     r->v[2 * k + 1][l] = static_cast<uint32_t>(u >> 32);
 }
-static void gpu_jit_double4(uint64_t packed, const interp::Reg* a, const interp::Reg* b, const interp::Reg* c,
-                            interp::Reg* out) {
+static void gpu_jit_double4(uint32_t packed_lo, uint32_t packed_hi, const interp::Reg* a, const interp::Reg* b,
+                            const interp::Reg* c, interp::Reg* out) {
+    const uint64_t packed = uint64_t{packed_hi} << 32 | packed_lo;
     const auto op = static_cast<gpu::shader::Op>(packed & 0xffu);
     const uint8_t dbl = static_cast<uint8_t>((packed >> 8) & 0xffu);
     const uint8_t m0 = static_cast<uint8_t>((packed >> 16) & 3u);
@@ -253,7 +257,10 @@ static void gpu_jit_double4(uint64_t packed, const interp::Reg* a, const interp:
 
 // Relative-indexed and tessellation-patch fetch/store helpers.
 // kind: 0 = reg rel, 1 = uni rel, 2 = patch read
-static void gpu_jit_fetch_rel(RunCtx* ctx, uint32_t g, uint64_t p0, uint64_t p1, uint32_t* out4) {
+static void gpu_jit_fetch_rel(RunCtx* ctx, uint32_t g, uint32_t p0_lo, uint32_t p0_hi, uint32_t p1_lo, uint32_t p1_hi,
+                              uint32_t* out4) {
+    const uint64_t p0 = uint64_t{p0_hi} << 32 | p0_lo;
+    const uint64_t p1 = uint64_t{p1_hi} << 32 | p1_lo;
     const uint32_t kind = static_cast<uint32_t>(p0 & 3u);
     const uint32_t sw = static_cast<uint32_t>((p0 >> 2) & 3u);
     const uint32_t rel_comp = static_cast<uint32_t>((p0 >> 4) & 3u);
@@ -277,7 +284,10 @@ static void gpu_jit_fetch_rel(RunCtx* ctx, uint32_t g, uint64_t p0, uint64_t p1,
 }
 
 // kind: 0 = reg rel write, 1 = patch write
-static void gpu_jit_store_rel(RunCtx* ctx, uint32_t g, uint32_t exec4, uint64_t p0, uint64_t p1, const uint32_t* val4) {
+static void gpu_jit_store_rel(RunCtx* ctx, uint32_t g, uint32_t exec4, uint32_t p0_lo, uint32_t p0_hi, uint32_t p1_lo,
+                              uint32_t p1_hi, const uint32_t* val4) {
+    const uint64_t p0 = uint64_t{p0_hi} << 32 | p0_lo;
+    const uint64_t p1 = uint64_t{p1_hi} << 32 | p1_lo;
     const uint32_t kind = static_cast<uint32_t>(p0 & 3u);
     const uint32_t comp = static_cast<uint32_t>((p0 >> 2) & 3u);
     const uint32_t rel_comp = static_cast<uint32_t>((p0 >> 4) & 3u);
@@ -379,6 +389,9 @@ struct Builder {
         return i;
     }
     ::Inst* c64(i64 v) { return add(f->newConst(v, IT_W, bb)); }
+    // Halves of a 64-bit helper argument: the helpers take two 32-bit words on every ISA
+    ::Inst* lo32(uint64_t v) { return c64(static_cast<i64>(v & 0xffffffffu)); }
+    ::Inst* hi32(uint64_t v) { return c64(static_cast<i64>(v >> 32)); }
     ::Inst* cf32(float v) {
         uint32_t bits = 0;
         memcpy(&bits, &v, 4);
@@ -499,20 +512,12 @@ struct Builder {
         for (uint32_t l = 0; l < nslots(); ++l) r.v[l] = op1(op, fty(), a.v[l]);
         return r;
     }
-    Lane4 fFma(const Lane4& a, const Lane4& b, const Lane4& c, bool has_fma) {
-        if (has_fma) {
-            Lane4 r;
-            for (uint32_t l = 0; l < nslots(); ++l) {
-                ::Inst* i = f->newInst(::Op::FMA, fty(), bb, IRFunc::zeroLoc, a.v[l], b.v[l], c.v[l]);
-                r.v[l] = add(i);
-            }
-            return r;
-        }
-        return fOp2(::Op::FAdd, fOp2(::Op::FMul, a, b), c);
-    }
+    // Product rounded before the sum on every ISA (GLSL 4.60 section 4.7.1 allows a fused one)
+    Lane4 fMad(const Lane4& a, const Lane4& b, const Lane4& c) { return fOp2(::Op::FAdd, fOp2(::Op::FMul, a, b), c); }
     Lane4 fOp2(::Op op, const Lane4& a, const Lane4& b) {
         Lane4 r;
-        for (uint32_t l = 0; l < nslots(); ++l) r.v[l] = op2(op, fty(), a.v[l], b.v[l]);
+        for (uint32_t l = 0; l < nslots(); ++l)
+            r.v[l] = op2(op, fty(), a.v[l], b.v[l]);
         return r;
     }
     Lane4 fCmp(::Op op, const Lane4& a, const Lane4& b) {
@@ -667,7 +672,7 @@ static CfShape cf_shape(const Module& m) {
     return s;
 }
 
-static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fma, bool has_fminmax, bool is64, const Module& m,
+static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fminmax, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -937,7 +942,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const uint64_t p0 = 0ull | (uint64_t{sw} << 2) | (uint64_t{s.rel_comp & 3u} << 4) | (1ull << 8) |
                                     (uint64_t{s.index} << 16) | (uint64_t{s.rel} << 32);
                 const uint64_t p1 = uint64_t{lo} | (uint64_t{hi} << 32);
-                B.callN(H.fetch_rel, {ctxPtr, gVal, B.c64(static_cast<i64>(p0)), B.c64(static_cast<i64>(p1)), scratchR});
+                B.callN(H.fetch_rel, {ctxPtr, gVal, B.lo32(p0), B.hi32(p0), B.lo32(p1), B.hi32(p1), scratchR});
                 return B.loadI(scratchR);
             }
         case File::kInput:
@@ -948,7 +953,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const uint64_t p0 = 0ull | (uint64_t{sw} << 2) | (uint64_t{s.rel_comp & 3u} << 4) |
                                     (uint64_t{nin} << 8) | (uint64_t{baseIdx} << 16) | (uint64_t{s.rel} << 32);
                 const uint64_t p1 = uint64_t{in_base} | (uint64_t{out_base} << 32);
-                B.callN(H.fetch_rel, {ctxPtr, gVal, B.c64(static_cast<i64>(p0)), B.c64(static_cast<i64>(p1)), scratchR});
+                B.callN(H.fetch_rel, {ctxPtr, gVal, B.lo32(p0), B.hi32(p0), B.lo32(p1), B.hi32(p1), scratchR});
                 return B.loadI(scratchR);
             }
         case File::kOutput:
@@ -958,7 +963,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const uint64_t p0 = 2ull | (uint64_t{sw} << 2) | (uint64_t{s.rel_comp & 3u} << 4) |
                                     (uint64_t{s.index} << 16) | (uint64_t{s.rel} << 32);
                 const uint64_t p1 = uint64_t{s.buf} | (uint64_t{hi} << 32);
-                B.callN(H.fetch_rel, {ctxPtr, gVal, B.c64(static_cast<i64>(p0)), B.c64(static_cast<i64>(p1)), scratchR});
+                B.callN(H.fetch_rel, {ctxPtr, gVal, B.lo32(p0), B.hi32(p0), B.lo32(p1), B.hi32(p1), scratchR});
                 return B.loadI(scratchR);
             }
             return loadRegI(out_base + s.index, sw);
@@ -978,7 +983,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             const uint64_t p0 = 1ull | (uint64_t{sw} << 2) | (uint64_t{s.rel_comp & 3u} << 4) | (1ull << 8) |
                                 (uint64_t{base + s.index} << 16) | (uint64_t{s.rel} << 32);
             const uint64_t p1 = uint64_t{base} | (uint64_t{base + vec4s} << 32);
-            B.callN(H.fetch_rel, {ctxPtr, gVal, B.c64(static_cast<i64>(p0)), B.c64(static_cast<i64>(p1)), scratchR});
+            B.callN(H.fetch_rel, {ctxPtr, gVal, B.lo32(p0), B.hi32(p0), B.lo32(p1), B.hi32(p1), scratchR});
             return B.loadI(scratchR);
         }
         }
@@ -1033,7 +1038,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             B.storeI(scratchR, val);
             const uint64_t p0 = 1ull | (uint64_t{comp} << 2) | (uint64_t{d.index} << 16);
             const uint64_t p1 = uint64_t{hi} << 32;
-            B.callN(H.store_rel, {ctxPtr, gVal, computeExec4(), B.c64(static_cast<i64>(p0)), B.c64(static_cast<i64>(p1)), scratchR});
+            B.callN(H.store_rel, {ctxPtr, gVal, computeExec4(), B.lo32(p0), B.hi32(p0), B.lo32(p1), B.hi32(p1), scratchR});
             return;
         }
         if (d.file == File::kTemp && d.rel != kNoRel) {
@@ -1045,7 +1050,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             const uint64_t p0 = 0ull | (uint64_t{comp} << 2) | (uint64_t{d.rel_comp & 3u} << 4) |
                                 (uint64_t{d.index} << 16) | (uint64_t{d.rel} << 32);
             const uint64_t p1 = uint64_t{lo} | (uint64_t{hi} << 32);
-            B.callN(H.store_rel, {ctxPtr, gVal, computeExec4(), B.c64(static_cast<i64>(p0)), B.c64(static_cast<i64>(p1)), scratchR});
+            B.callN(H.store_rel, {ctxPtr, gVal, computeExec4(), B.lo32(p0), B.hi32(p0), B.lo32(p1), B.hi32(p1), scratchR});
             return;
         }
         const uint32_t ri = regIndexOf(d.file, d.index);
@@ -1231,7 +1236,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             } else {
                 const uint64_t packed = static_cast<uint64_t>(in.op) | (uint64_t{dbl} << 8) | (uint64_t{m0} << 16) |
                                         (uint64_t{m1} << 18) | (uint64_t{m2} << 20);
-                B.callN(H.double4, {B.c64(static_cast<i64>(packed)), scratchA, scratchB, scratchC, scratchR});
+                B.callN(H.double4, {B.lo32(packed), B.hi32(packed), scratchA, scratchB, scratchC, scratchR});
             }
             writeI = true;
             for (uint32_t c = 0; c < 4; ++c)
@@ -1280,7 +1285,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1)
-                        resF[c] = B.fFma(fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods), fetchF(in.src[2], c, mods), has_fma);
+                        resF[c] = B.fMad(fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods), fetchF(in.src[2], c, mods));
                 break;
 
             case gpu::shader::Op::kDiv:
@@ -1296,7 +1301,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const uint32_t nc = in.op == gpu::shader::Op::kDp2 ? 2 : in.op == gpu::shader::Op::kDp3 ? 3 : 4;
                 Lane4 acc = B.fOp2(::Op::FMul, fetchF(in.src[0], 0, mods), fetchF(in.src[1], 0, mods));
                 for (uint32_t k = 1; k < nc; ++k)
-                    acc = B.fFma(fetchF(in.src[0], k, mods), fetchF(in.src[1], k, mods), acc, has_fma);
+                    acc = B.fMad(fetchF(in.src[0], k, mods), fetchF(in.src[1], k, mods), acc);
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1) resF[c] = acc;
                 break;
@@ -1723,7 +1728,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                                         (static_cast<uint64_t>(static_cast<uint8_t>(in.offset[0])) << 32) |
                                         (static_cast<uint64_t>(static_cast<uint8_t>(in.offset[1])) << 40) |
                                         (static_cast<uint64_t>(static_cast<uint8_t>(in.offset[2])) << 48);
-                B.callN(H.tex, {ctxPtr, B.c64(static_cast<i64>(packed)), gVal, computeExec4(), scratchA, scratchB, scratchC, scratchR});
+                B.callN(H.tex, {ctxPtr, B.lo32(packed), B.hi32(packed), gVal, computeExec4(), scratchA, scratchB, scratchC, scratchR});
                 writeI = !sat;
                 writeF = sat;
                 for (uint32_t c = 0; c < 4; ++c)
@@ -1755,7 +1760,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                                         (static_cast<uint64_t>(in.target) << 16) | (static_cast<uint64_t>(ret) << 24) |
                                         (static_cast<uint64_t>(in.atom) << 32) | (static_cast<uint64_t>(dm) << 40);
                 const bool reads = in.op == gpu::shader::Op::kLdG || in.op == gpu::shader::Op::kLdS || in.op == gpu::shader::Op::kLdImg;
-                B.callN(H.mem, {ctxPtr, B.c64(static_cast<i64>(packed)), gVal, reads ? computeExec4() : storeExec4(), scratchA, scratchB,
+                B.callN(H.mem, {ctxPtr, B.lo32(packed), B.hi32(packed), gVal, reads ? computeExec4() : storeExec4(), scratchA, scratchB,
                                 scratchC, scratchR});
                 if (in.dst.file != File::kNone) {
                     writeI = true;
@@ -2088,16 +2093,13 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
         if (hit && hit->hash == h) return hit;
     }
 
-    const char* targetName = hostTarget();
-    if (!targetName) return nullptr;
-    const std::unique_ptr<Target> owned(targetByName(targetName)); // keeps state: one for each compilation
+    const std::unique_ptr<Target> owned = gpu::jit_host_target();
     Target* const T = owned.get();
     if (!T) return nullptr;
-    enableHostExts(*T, false);
 
     const bool use_vec = (T->features & FT_VEC) && T->vec.width(IT_VF32) == 16;
     const bool has_fround = (T->features & FT_FROUND) != 0;
-    const bool has_fma = (T->features & FT_FMA) != 0;
+    const bool has_fminmax = (T->features & FT_FMINMAX) != 0;
 
     IRModule M;
     M.wordBits = T->wordBits();
@@ -2126,17 +2128,16 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.ushr4 = declExt(M, "gpu_jit_ushr4", IT_VOID, {IT_W, IT_W, IT_W})->index;
     H.ddx4 = declExt(M, "gpu_jit_ddx4", IT_VOID, {IT_W, IT_W, IT_W})->index;
     H.ddy4 = declExt(M, "gpu_jit_ddy4", IT_VOID, {IT_W, IT_W, IT_W})->index;
-    H.tex = declExt(M, "gpu_jit_tex", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
-    H.mem = declExt(M, "gpu_jit_mem", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
+    H.tex = declExt(M, "gpu_jit_tex", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
+    H.mem = declExt(M, "gpu_jit_mem", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.emit = declExt(M, "gpu_jit_emit", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.interp = declExt(M, "gpu_jit_interp", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
-    H.double4 = declExt(M, "gpu_jit_double4", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
-    H.fetch_rel = declExt(M, "gpu_jit_fetch_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
-    H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
+    H.double4 = declExt(M, "gpu_jit_double4", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
+    H.fetch_rel = declExt(M, "gpu_jit_fetch_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
+    H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
 
     const bool is64 = T->wordBits() == 64;
-    const bool has_fminmax = (T->features & FT_FMINMAX) != 0;
-    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fma, has_fminmax, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fminmax, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
@@ -2175,6 +2176,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 
     CompileOptions opt;
     opt.optLevel = 2;
+    opt.contract = false; // the same results on every ISA
     StrBuf err;
     if (!jitCompileIR(M, *T, opt, c->img, c->obj, &err, &hostSyms)) {
         gpu::destroy(c);

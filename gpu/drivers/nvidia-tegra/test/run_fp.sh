@@ -7,32 +7,31 @@ out=objs/nvidia-tegra-fp
 d=gpu/drivers/nvidia-tegra
 fp=$(ls $d/fp/*.cc 2>/dev/null | tr '\n' ' ')
 mkdir -p $out/tmp || exit 1
+. scripts/host-objs.sh
 export TMPDIR=$PWD/$out/tmp
 # the compiler is freestanding: USER_CXXFLAGS of ARCH=arm and ARCH=x86_64 (Makefile)
 free="-ffreestanding -fno-pic -fno-pie -Wall -Wextra -Werror -std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics
       -fno-use-cxa-atexit -fno-c++-static-destructors -nostdinc++ -Iinclude -Iuser -Igpu"
 if command -v clang++ > /dev/null 2>&1; then
     for f in $fp; do
-        b=$(basename $f .cc)
-        clang++ --target=arm-unknown-none-eabi -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15 $free \
-            -c $f -o $out/${b}_arm.o || exit 1
-        clang++ --target=x86_64-unknown-none-elf -mno-red-zone -mcmodel=large $free -c $f -o $out/${b}_x86_64.o || exit 1
+        host_obj "$f" clang++ --target=arm-unknown-none-eabi -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15 $free
+        host_obj "$f" clang++ --target=x86_64-unknown-none-elf -mno-red-zone -mcmodel=large $free
     done
 else
     echo "run_fp.sh: no clang++, freestanding cross checks skipped"
 fi
-. scripts/host-objs.sh
 . scripts/host-rivr.sh
 # no contraction: the model rounds every float operation as the hardware does
 export FP_FLAGS="-std=c++20 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fno-rtti -fsanitize=address,undefined -fno-sanitize=vptr
       -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp"
 srcs="gpu/core/pipe.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc
       $(ls gpu/core/shader/glsl/*.cc | tr '\n' ' ') $fp $d/test/fp_test.cc"
-obj() { echo "$out/$(echo "$1" | tr / _).o"; }
-for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-4}" -I{} sh -c '
-    ${CXX:-g++} $FP_FLAGS -MD -c "{}" -o '"$out"'/$(echo "{}" | tr / _).o' || exit 1
 objs=""
-for f in $srcs; do objs="$objs $(obj "$f")"; done
+for f in $srcs; do
+    host_obj "$f" ${CXX:-g++} $FP_FLAGS
+    objs="$objs $host_o"
+done
+host_wait || exit 1
 rm -f $out/fp_test
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o $out/fp_test || exit 1
 # rivr targets and the glsl prelude cache live as long as the process

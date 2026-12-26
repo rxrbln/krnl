@@ -15,6 +15,8 @@ KRNL_MATCH_PCI_CLASS("02:*");
 KRNL_MATCH_DT("starfive,jh7110-dwmac");
 KRNL_MATCH_DT("brcm,bcm2711-genet-v5");
 KRNL_MATCH_DT("bcm-genet");
+KRNL_MATCH_DT("raspberrypi,rp1-gem");
+KRNL_MATCH_DT("cdns,macb");
 KRNL_MATCH_DT("allwinner,sun8i-h3-emac");
 
 namespace net {

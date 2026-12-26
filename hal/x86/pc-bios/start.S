@@ -17,6 +17,12 @@
 .long 768                     /* preferred height */
 .long 32                      /* preferred bpp */
 
+/* What kexec checks (kern/bzimage.h); scripts/mk_bzimage32.py fills in size and checksum */
+.org 0x80
+.ascii "KRNLFB32"
+.long _kernel_phys_end
+.long 0, 0
+
 .section .text.boot, "ax"
 .code32
 .global _start

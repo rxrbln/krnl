@@ -206,8 +206,8 @@ struct Gen {
         if (tri()) m.emit(Op::kEndPrim);
     }
 
-    // The centre of the first pixel the rasteriser lights along the major axis (geom_rules.h line_span) in sp.x, with
-    // number their count in se.y (a uint)
+    // The centre of the first pixel the rasteriser lights along the major axis (geom_rules.h line_span with back) in
+    // sp.x, with number their count in se.y (a uint)
     void span(uint32_t xm, uint32_t wa, uint32_t wb, uint32_t dd, uint32_t sp, uint32_t se, bool number) {
         // major coordinates of both ends, snapped to sub-pixels with halves away from zero: sp.z at a, se.z at b
         op(Op::kSel, S::rdst(sp, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(1)));
@@ -249,9 +249,9 @@ struct Gen {
     }
 
     // A line from input vertex ia to ib: clipped to the view volume, near, far, w and the enabled clip planes, then the
-    // parallelogram of its width along the minor axis with both ends one sub-pixel back along the major axis (line_prim
-    // and line of the software pipe). Flat values of the provoking vertex, the others at each corner's t. Triangles:
-    // flip as for point(), cnt.x the stipple counter at its start, which it advances by its fragments
+    // parallelogram of its width along the minor axis with both ends one sub-pixel back along the major axis (the
+    // software pipe's lines with Raster::line_back). Flat values of the provoking vertex, the others at each corner's
+    // t. Triangles: flip as for point(), cnt.x the stipple counter at its start, which it advances by its fragments
     void segment(uint32_t ia, uint32_t ib, uint32_t flip, uint32_t cnt) {
         const S::Src pa = S::gsrc(ia, in[pos]), pb = S::gsrc(ib, in[pos]);
         const uint32_t t01 = m.temp(), rej = m.temp(), da = m.temp(), db = m.temp(), ea = m.temp(), eb = m.temp();

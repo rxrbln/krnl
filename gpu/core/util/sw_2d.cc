@@ -290,12 +290,121 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
             else if (!msk1to1) jflags |= jit::kFlagMskSampled;
             if (!msk1to1 && axis_in_bounds(m_u0, m_du, q->m[0].lo, q->m[0].hi, mlin)) jflags |= jit::kFlagMskInBounds;
         }
-        const jit::SpanFn span = jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags);
-        if (!span) return false;
+        // Separable L1 strip-tiled fast paths for scaled 8888 nearest-Src, nearest-Over, and bilinear Src/Over:
+        // caches horizontally scaled rows per unique source row and streams 16-byte SIMD rows vertically!
+        const bool isDst8888 = d.fmt == Fmt2d::kArgb8888 || d.fmt == Fmt2d::kXrgb8888;
+        const bool isSrc8888 = src.fmt == Fmt2d::kArgb8888 || src.fmt == Fmt2d::kXrgb8888;
+        const bool sepNearSrc = plain && !linear && !src1to1 && p.op == CompOp::kSrc && fmt2d_same_layout(d.fmt, src.fmt) &&
+                                (!df.a.bits || sf.a.bits) && df.bytes() == 4 && cw >= 16 &&
+                                q->s[1].du < 0.75 && q->s[1].du > -0.75;
+        const bool sepNearOver = plain && !linear && !src1to1 && p.op == CompOp::kOver && isDst8888 &&
+                                 src.fmt == Fmt2d::kArgb8888 && cw >= 16;
+        const bool sepLinear = plain && linear && (p.op == CompOp::kSrc || (p.op == CompOp::kOver && src.fmt == Fmt2d::kArgb8888)) &&
+                               isDst8888 && isSrc8888 && cw >= 16;
+        const jit::SpanFn spanNearSrc = sepNearSrc
+            ? jit::lookup_or_compile(CompOp::kSrc, d.fmt, src.fmt, Fmt2d::kNative,
+                                     static_cast<uint16_t>(jit::kFlagHasSrc | jit::kFlagSrcSampled | (jflags & jit::kFlagSrcInBounds)))
+            : nullptr;
+        const jit::CopyRowFn copyRow = sepNearSrc ? jit::lookup_copy() : nullptr;
+        const jit::SpanFn spanNear = sepNearOver
+            ? jit::lookup_or_compile(CompOp::kSrc, Fmt2d::kArgb8888, Fmt2d::kArgb8888, Fmt2d::kNative,
+                                     static_cast<uint16_t>(jit::kFlagHasSrc | jit::kFlagSrcSampled | (jflags & jit::kFlagSrcInBounds)))
+            : nullptr;
+        const jit::SpanFn spanOver1 = sepNearOver
+            ? jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kArgb8888, Fmt2d::kNative, jit::kFlagHasSrc)
+            : nullptr;
+        const jit::HLerpFn hLerp = sepLinear
+            ? jit::lookup_hlerp(src.fmt == Fmt2d::kArgb8888, (jflags & jit::kFlagSrcInBounds) != 0)
+            : nullptr;
+        const jit::VBlendFn vBlend = sepLinear ? jit::lookup_vblend(p.op, d.fmt == Fmt2d::kArgb8888) : nullptr;
+        const bool useSep = (spanNearSrc && copyRow) || (spanNear && spanOver1) || (hLerp && vBlend);
+        const jit::SpanFn span = useSep ? nullptr : jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags);
+        if (!useSep && !span) return false;
 
         const uint32_t col8 = px_to_argb8888(c);
         const Fmt2dInfo& mf = fmt2d(mask.fmt);
+
         auto run_rows = [&](uint32_t y0, uint32_t y1) {
+            constexpr uint32_t kTile = 512;
+            if (spanNearSrc && copyRow) {
+                constexpr uint32_t kNearTile = 1024;
+                alignas(16) uint32_t tmp[kNearTile];
+                for (uint32_t tx = 0; tx < cw; tx += kNearTile) {
+                    const uint32_t tw = cw - tx < kNearTile ? cw - tx : kNearTile;
+                    const size_t tbytes = size_t{tw} * 4u;
+                    uint32_t cached_sy = ~0u;
+                    for (uint32_t y = y0; y < y1; ++y) {
+                        const Tap sy = tap(q->s[1], y, false);
+                        if (sy.i0 != cached_sy) {
+                            jit::SpanArgs na{};
+                            na.dst = reinterpret_cast<volatile uint8_t*>(tmp);
+                            na.src0 = src.p + size_t{sy.i0} * src.pitch;
+                            na.s_u0 = s_u0 + int64_t{cx + tx} * s_du;
+                            na.s_du = s_du;
+                            na.s_lo = q->s[0].lo;
+                            na.s_hi = q->s[0].hi;
+                            na.n = tw;
+                            spanNearSrc(&na);
+                            cached_sy = sy.i0;
+                        }
+                        copyRow(at(d, q->x + cx + tx, q->y + y), reinterpret_cast<const volatile uint8_t*>(tmp), tbytes);
+                    }
+                }
+                return;
+            }
+            if (spanNear && spanOver1) {
+                alignas(16) uint32_t tmp[kTile];
+                for (uint32_t tx = 0; tx < cw; tx += kTile) {
+                    const uint32_t tw = cw - tx < kTile ? cw - tx : kTile;
+                    uint32_t cached_sy = ~0u;
+                    for (uint32_t y = y0; y < y1; ++y) {
+                        const Tap sy = tap(q->s[1], y, false);
+                        if (sy.i0 != cached_sy) {
+                            jit::SpanArgs na{};
+                            na.dst = reinterpret_cast<volatile uint8_t*>(tmp);
+                            na.src0 = src.p + size_t{sy.i0} * src.pitch;
+                            na.s_u0 = s_u0 + int64_t{cx + tx} * s_du;
+                            na.s_du = s_du;
+                            na.s_lo = q->s[0].lo;
+                            na.s_hi = q->s[0].hi;
+                            na.n = tw;
+                            spanNear(&na);
+                            cached_sy = sy.i0;
+                        }
+                        jit::SpanArgs oa{};
+                        oa.dst = at(d, q->x + cx + tx, q->y + y);
+                        oa.src0 = reinterpret_cast<const volatile uint8_t*>(tmp);
+                        oa.n = tw;
+                        spanOver1(&oa);
+                    }
+                }
+                return;
+            }
+            if (hLerp && vBlend) {
+                alignas(16) uint32_t rowBuf[2][kTile];
+                for (uint32_t tx = 0; tx < cw; tx += kTile) {
+                    const uint32_t tw = cw - tx < kTile ? cw - tx : kTile;
+                    uint32_t rowId[2] = {~0u, ~0u};
+                    const int64_t tile_u0 = s_u0 + int64_t{cx + tx} * s_du;
+                    auto ensure_row = [&](uint32_t sy_idx, uint32_t keep_idx) -> uint32_t {
+                        if (rowId[0] == sy_idx) return 0u;
+                        if (rowId[1] == sy_idx) return 1u;
+                        const uint32_t slot = rowId[0] == keep_idx ? 1u : 0u;
+                        jit::HLerpArgs ha{rowBuf[slot], src.p + size_t{sy_idx} * src.pitch, tile_u0, s_du, q->s[0].lo, q->s[0].hi, tw};
+                        hLerp(&ha);
+                        rowId[slot] = sy_idx;
+                        return slot;
+                    };
+                    for (uint32_t y = y0; y < y1; ++y) {
+                        const Tap sy = tap(q->s[1], y, true);
+                        const uint32_t s0 = ensure_row(sy.i0, sy.i1);
+                        const uint32_t s1 = sy.i1 == sy.i0 ? s0 : ensure_row(sy.i1, sy.i0);
+                        jit::VBlendArgs va{at(d, q->x + cx + tx, q->y + y), rowBuf[s0], rowBuf[s1], sy.f, tw};
+                        vBlend(&va);
+                    }
+                }
+                return;
+            }
             for (uint32_t y = y0; y < y1; ++y) {
                 jit::SpanArgs args{};
                 args.dst = at(d, q->x + cx, q->y + y);

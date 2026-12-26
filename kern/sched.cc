@@ -125,6 +125,10 @@ void set_task_id(Task& t, uint32_t id) {
     t.id = t.pid = id;
     t.id_round = g_id_round;
     t.exiting = t.ending = false;
+    t.swap_nomem_since = 0;
+    t.ring_result_due = false;
+    t.entered_ring_va = 0;
+    t.call_pin_va = 0, t.call_pin_len = 0;
     t.id_next = g_id_heads[id & g_id_mask];
     g_id_heads[id & g_id_mask] = t.slot + 1u;
     t.id_linked = true;
@@ -858,6 +862,11 @@ bool any_rt_ready_for(hal::CpuId cpu) {
 
 void schedule_next() {
     const hal::CpuId cpu = current_cpu();
+    if (const size_t cur = g_per_cpu[cpu].current_idx; cur < g_task_count && g_tasks[cur].ring_result_due) {
+        static bool told = false; // a ring_enter path that switches away itself: its result would be lost
+        if (!told) klog_fmt_unlocked_kern("[kern] BUG: task #%u switched away inside ring_enter\n", g_tasks[cur].id);
+        told = true;
+    }
     uint64_t brief = 0; // a short idle period that just ended
     bool woke = false;
     reclaim_exited_tasks();
@@ -1881,8 +1890,10 @@ void leave_signal(Task& t) {
 
 int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle, sig = sqe.op_flags;
-    if (target_id == 0 || sig == 0 || sig > 31) return abi::kErrInval;
+    if (target_id == 0 || sig > 31) return abi::kErrInval;
     Task* found = find_task_by_id(target_id);
+    // Signal 0 only checks for the process and the permission.
+    if (sig == 0 && found && found->pid == caller->pid) return abi::kErrOk;
     if (found == caller) { // a handler runs when the system call returns
         const hal::VirtAddr handler = sig == abi::kSigKill ? abi::kSigDfl : process_of(caller).sig_handlers[sig];
         if (handler == abi::kSigDfl) deliver_signal(caller->slot, sig), *should_resched = !caller->runnable();
@@ -1908,7 +1919,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
         t.parent_tid != caller->pid && t.uid != caller->uid) {
         return abi::kErrPerm;
     }
-    if (t.state == TaskState::kExited) return abi::kErrOk;
+    if (sig == 0 || t.state == TaskState::kExited) return abi::kErrOk;
     deliver_signal(t.slot, sig);
     return abi::kErrOk;
 }
@@ -2394,6 +2405,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.sig_stack_top = 0;
     p.pending_sig_mask = 0;
     p.in_signal = false;
+    p.no_swap = p.is_server; // kSpawnNoSwap holds for the program it started, not for what that one runs
     end_hold(p);
     size_t nlen = 0;
     while (nlen + 1 < sizeof(p.name) && name[nlen] != '\0') { p.name[nlen] = name[nlen]; ++nlen; }
@@ -2619,11 +2631,19 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
             (void)debug_report(*caller, abi::kDebugStepped, 0, 0);
         }
         const bool in_signal = caller->in_signal;
-        const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        RingResched resched = RingResched::kNone;
+        caller->ring_result_due = true;
+        const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0), resched);
+        caller->ring_result_due = false;
+        // The one place for the result, before anything switches away; a signal handler entered by the call saved its context.
+        if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(!in_signal && caller->in_signal ? &caller->saved_sig_ctx : &caller->ctx, result);
+        if (resched != RingResched::kNone) {
+            if (resched == RingResched::kSignalThenSwitch) deliver_pending_signal(*caller); // it ends the wait of the call
+            schedule_next();
+        }
         if (g_per_cpu[cpu].switches == switches && g_per_cpu[cpu].current_idx == caller_idx) {
             if (g_place_due && caller->runnable()) hold_ready_task(*caller, g_per_cpu[cpu], cpu);
             if (!caller->runnable()) {
-                if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, result);
                 // A signal that came while the call was entered ends the wait like a later one.
                 deliver_pending_signal(*caller);
                 if (!caller->runnable()) {
@@ -2633,14 +2653,8 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
                 if (caller->in_signal && g_hal->ctx_get_retval) return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
                 return resume_result(result);
             }
-            if (!in_signal && caller->in_signal && g_hal->ctx_set_retval) {
-                g_hal->ctx_set_retval(&caller->saved_sig_ctx, result);
-                return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
-            }
+            if (!in_signal && caller->in_signal && g_hal->ctx_get_retval) return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
             if (caller->pending_sig_mask != 0 && takes_signals(*caller)) {
-                if (g_hal->ctx_set_retval) {
-                    g_hal->ctx_set_retval(&caller->ctx, static_cast<hal::Word>(result));
-                }
                 deliver_pending_signal(*caller);
                 // SIGTSTP only sets the stopped flag, so test runnable() rather than the state.
                 if (!caller->runnable()) {

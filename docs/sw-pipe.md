@@ -36,12 +36,25 @@ conversions exactly as the interpreter, in float arithmetic without doubles; tes
 compares both bit for bit. The alpha test compares in the fixed point of the draw buffer (compatibility section
 17.3.2) with m = max(alpha bits, 8) bits: m has only the lower bound 2, and 8 bits are what common hardware compares
 in, also for targets without alpha such as 565.
+Results are the same on every ISA: the GPU core objects (gpu_*, also in the host test builds) compile with
+-ffp-contract=off and the JIT compiles shaders, ROP and 2D code without contraction, so a * b + c rounds the product on
+ISAs with fused multiply-add (AArch64, POWER, RISC-V) as on x86-64, whose JIT uses no FMA. Shader kMad and kDp* are a
+multiply and an add, which GLSL 4.60 section 4.7.1 allows. Measured with the x86-64 JIT and FMA3 enabled as stand-in
+(Zen 5, swpipe_test bench): contraction off costs within noise, at most 4 %, outside the case below.
 
 Kept deviations:
 
 - **Anisotropic filtering**: TEXTURE_MAX_ANISOTROPY is accepted, the footprint stays isotropic. Section 8.14 says the
   GL "should" account for anisotropy and leaves the scheme to the implementation. Fix cost: up to 16 bilinear or
   trilinear taps per lane on the hottest path of the renderer.
+- **Fused bilinear taps**: the native 2D sampler of RGBA8 and BGRA8 (sw_pipe_rast_jit lookup_tex2d) keeps
+  contraction: on ISAs with FMA its weighted taps sum in fused multiply-adds, and bilinear results differ from x86-64
+  in the last float bit. Its weights also differ from the lerps of the interpreter's sample_quad. Fix cost: 9 to 12 %
+  on the bilinear, trilinear and lightmap benchmarks with the stand-in above.
+- **x87 excess precision**: on i386 without SSE2 the JIT and the C++ code built by clang keep the precision of the
+  80-bit registers between operations, so chains of float operations can differ from the other ISAs in the last bit.
+  Fix cost: rivr's -mieee rounds every JIT result to its type and was 20 to 47 % slower in the swpipe_test benchmarks
+  of an x87 host build (swpipe_test_x87); clang has no such option for the C++ code.
 - **Dithering**: GL_DITHER has no effect; section 17.3.8 leaves the algorithm open, including none.
 - **Scaled NEAREST blits of 8888 and 565 colour**: sw_2d steps in 16.16 fixed point with a 1/1024 bias, so a texel
   can be the neighbour of the exact one for scale factors that are not exact in 16 bits. Section 18.3.1 names only the
@@ -84,6 +97,8 @@ Corrected on 2026-12-24 (commits name the section):
 Choices the specifications leave open:
 - Window coordinates are snapped to 1/256 pixel (SUBPIXEL_BITS 8). Facing, culling, coverage and the depth slope come
   from the snapped positions; a driver's coarser grid (`pipe::Raster::subpixel_bits`) replaces it.
+- Rig-only knobs of `pipe::Raster`: `subpixel_bits`, `snap_floor`, `line_major` and `line_back` describe a card's
+  rasterizer for the reference of its rig. libGL, libvk and gpu-srv never set them, so they never change the GL result.
 - Rig knob `pipe::Raster::line_major` (1: aliased line inputs and depth at the major axis coordinate's t instead of
   equation 14.5): models a card whose line quad corners carry their end vertex's values (amd-r600 pipe test, the R6xx
   PA as its model has it; UNVERIFIED, the R6xx documents say nothing on line attributes). libGL, libvk and gpu-srv
@@ -95,6 +110,16 @@ Choices the specifications leave open:
 - Points whose centre lies outside the view volume are discarded (GL 4.6 13.7 allows it).
 - Aliased lines are parallelograms with one fragment per pixel along the major axis, half-open at the end: Bresenham
   lines within the alternative rules of GL 4.6 14.5.1. Wide aliased lines take each fragment's own t (14.5.2.2).
+  A pixel centre on an edge of the parallelogram is in when the edge's inward normal points along the major direction
+  (the start in, the end out, sides by their slope), else the top-left rule decides: the limit of moving both ends
+  back along the major axis, without moving any centre off an edge it does not lie on.
+- Rig knob `pipe::Raster::snap_floor` (1: vertices truncated toward -inf onto the `subpixel_bits` grid instead of
+  rounded to the nearest point, negative coordinates too): the grid of a card set to truncate (radeon's SE_CNTL
+  ROUND_MODE_TRUNC, rage128's setup). A driver's own vertex bias (radeon's +1/8) stays in the driver; the knob models
+  only the truncation.
+- Rig knob `pipe::Raster::line_back` (1: both ends 1/256 pixel back along the major axis and the top-left rule on every
+  edge): the lines of a driver that draws them as triangles of a top-left rasterizer on the same grid (vmware-svga's
+  GS). libGL, libvk and gpu-srv never set it.
 - Polygon offset takes m = max(|∂z/∂x|, |∂z/∂y|) (equation 14.12) and r = 2·2⁻ⁿ for an n-bit fixed-point depth
   buffer, the largest value Vulkan allows; float depth takes 2^(e − 23) of the largest exponent of the primitive.
 - Smooth line coverage is the box filter of the pixel in the line's frame, smooth point coverage ramps over one pixel by

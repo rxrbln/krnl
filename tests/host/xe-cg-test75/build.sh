@@ -22,21 +22,21 @@ B=$ROOT/objs/mesa27 # elk built from Mesa 27
 MI="-I$M/src/intel/compiler/elk -I$M/src/intel -I$B/src/intel -I$M/src -I$B/src -I$M/include"
 MD="-D_GNU_SOURCE -I/usr/include/libdrm $(grep -oE 'DHAVE_(_BUILTIN|FUNC|PTHREAD|ENDIAN|STRUCT|UINT128)[A-Za-z_0-9]*' "$B/build.ninja" | sort -u | sed 's/^/-/')"
 L="-Wl,--start-group $B/src/util/libmesa_util.a $B/src/util/libmesa_util_simd.a $B/src/util/blake3/libblake3.a $B/src/c11/impl/libmesa_util_c11.a $B/src/util/libxmlconfig.a -Wl,--end-group -lz -lzstd -ldrm -lexpat -lpthread -lm"
-[ -f "$OUT/libelkcheck.so" ] && [ "$OUT/libelkcheck.so" -nt "$HERE/elkcheck.cc" ] || clang++ -std=c++20 -O1 -g -w -fPIC -shared -fvisibility=hidden -Wl,--exclude-libs,ALL -Wl,-Bsymbolic $MI $MD "$HERE/elkcheck.cc" "$B/nir_stub.o" \
+[ -f "$OUT/libelkcheck.so" ] && [ "$OUT/libelkcheck.so" -nt "$HERE/elkcheck.cc" ] || clang++ -std=c++20 -ffp-contract=off -O1 -g -w -fPIC -shared -fvisibility=hidden -Wl,--exclude-libs,ALL -Wl,-Bsymbolic $MI $MD "$HERE/elkcheck.cc" "$B/nir_stub.o" \
   "$B/src/intel/compiler/elk/libintel_compiler_elk.a" "$B/src/intel/dev/libintel_dev.a" $L -o "$OUT/libelkcheck.so"
-clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all \
+clang++ -std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all \
   -I"$SRC/include" -I"$SRC/user" -I"$SRC/gpu" -I"$HERE" -I"$ROOT/tests/host/eu-test" \
   $SCR "$HERE/cg_test.cc" "$D/gen.cc" "$D/encode.cc" "$D/flow.cc" "$D/msg.cc" "$D/swsb.cc" "$D/isel.cc" "$D/stage.cc" "$D/geom.cc" "$D/geom60.cc" "$D/tess.cc" $T75 "$D/compute.cc" "$D/compute60.cc" "$D/ra.cc" "$D/spill.cc" "$D/legalize.cc" "$D/opt.cc" "$D/sched.cc" "$D/cg.cc" \
   $RV "$S/ir.cc" "$S/doubles.cc" "$S/interp.cc" "$S/jit.cc" "$S"/spirv.cc "$SRC/gpu/core/pipe.cc" "$ROOT/tests/host/xe-test/host_usr.cc" "$ROOT/objs/mesa-brw/libbrwcheck.a" "$OUT/libelkcheck.so" -Wl,-rpath,"$OUT" $RL -lpthread -lm \
   -o "$OUT/cg_test"
 echo "built $OUT/cg_test"
-clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all \
+clang++ -std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all \
   -I"$SRC/include" -I"$SRC/user" -I"$SRC/gpu" -I"$HERE" \
   "$HERE/opt_test.cc" "$D/gen.cc" "$D/encode.cc" "$D/flow.cc" "$D/msg.cc" "$D/swsb.cc" "$D/ra.cc" "$D/spill.cc" "$D/opt.cc" "$D/sched.cc" \
   "$ROOT/tests/host/xe-test/host_usr.cc" -lpthread -lm -o "$OUT/opt_test"
 echo "built $OUT/opt_test"
 U=$SRC/gpu/core
-clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all \
+clang++ -std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all \
   -I"$SRC/include" -I"$SRC/user" -I"$SRC/gpu" -I"$HERE" -I"$ROOT/tests/host/eu-test" -I"$ROOT/tests/host/xe-test/mock" \
   $SCR "$HERE/cs_test.cc" "$HERE/layout75.cc" "$D/gen.cc" "$D/encode.cc" "$D/flow.cc" "$D/msg.cc" "$D/swsb.cc" "$D/isel.cc" "$D/stage.cc" "$D/geom.cc" "$D/geom60.cc" "$D/tess.cc" $T75 "$D/compute.cc" "$D/compute60.cc" "$D/ra.cc" "$D/spill.cc" "$D/opt.cc" "$D/sched.cc" "$D/cg.cc" "$D/legalize.cc" \
   "$D/../../intel-common/render_fmt.cc" "$D/../layout.cc" $RV "$S/ir.cc" "$S/doubles.cc" "$S/interp.cc" "$S/jit.cc" "$S"/spirv.cc "$U/util/sw_pipe.cc" "$U"/util/sw_pipe_*.cc "$U/util/prim_aa.cc" "$U/util/sw_2d.cc" "$U/util/sw_2d_jit.cc" "$U/util/sw_tess.cc" "$U/util/sw_tex.cc" "$U/util/sw_compute.cc" "$U/pipe.cc" \

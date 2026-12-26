@@ -29,5 +29,7 @@ objs=""
     printf -- '-include %s/*.d\n' "$out"
 } > $mk.new
 cmp -s $mk.new $mk && rm $mk.new || mv $mk.new $mk
+# objects without their .d (an older script, an interrupted compile) miss the header dependencies
+for o in $objs; do [ -f "$o" ] && [ ! -f "${o%.o}.d" ] && rm -f "$o"; done
 nice -n 10 make -s -j4 -f $mk $out/compile_test || exit 1
 exec $out/compile_test "$@"

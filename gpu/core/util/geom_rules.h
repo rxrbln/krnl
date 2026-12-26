@@ -18,6 +18,10 @@ inline int32_t snap(float w) { return fmath::iround(fmath::clamp(w, -kSnapMax, k
 inline int32_t snap(float w, uint32_t bits) {
     return fmath::iround(fmath::clamp(w, -kSnapMax, kSnapMax) * static_cast<float>(1 << bits)) * (1 << (kSubBits - static_cast<int32_t>(bits)));
 }
+// The same grid, truncated toward -inf
+inline int32_t snap_floor(float w, uint32_t bits) {
+    return static_cast<int32_t>(fmath::floor(fmath::clamp(w, -kSnapMax, kSnapMax) * static_cast<float>(1 << bits))) * (1 << (kSubBits - static_cast<int32_t>(bits)));
+}
 
 // Twice the signed area of the fan of n snapped vertices (y down: negative is counter-clockwise), bi the first vertex
 // of its triangle (0, bi, bi + 1) of the largest area
@@ -56,14 +60,14 @@ inline float offset(const int32_t* X, const int32_t* Y, const float* z, float r,
 }
 
 // Aliased lines (GL 2.1 section 3.4.1): the pixels along the major axis from window coordinate a to b whose centres
-// the software rasteriser lights, the snapped ends a subpixel back (diamond exit, half-open at b); the stipple counter
-// advances once per pixel (GL 2.1 section 3.4.2)
+// the software rasteriser lights, between the snapped ends with a centre on a in and one on b out (diamond exit), with
+// back both ends a subpixel back (Raster::line_back); the stipple counter advances once per pixel (GL 2.1 3.4.2)
 struct LineSpan {
     int32_t first, step; // pixel of the first fragment, +1 or -1
     uint32_t count;
 };
-inline LineSpan line_span(float a, float b) {
-    const int32_t step = b > a ? 1 : -1, A = snap(a) - step, B = snap(b) - step;
+inline LineSpan line_span(float a, float b, bool back = false) {
+    const int32_t step = b > a ? 1 : -1, up = back ? -step : step < 0 ? 1 : 0, A = snap(a) + up, B = snap(b) + up;
     const int32_t lo = step > 0 ? A : B, hi = step > 0 ? B : A; // centres in [lo, hi)
     const int32_t k0 = -((kSub / 2 - lo) >> kSubBits), k1 = (hi - 1 - kSub / 2) >> kSubBits;
     if (k1 < k0) return {k0, step, 0u};

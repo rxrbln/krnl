@@ -53,6 +53,21 @@ mode alone. Keep it within the first 127 bytes of the kernel command line.
 On x86_64 check the VBE framebuffer line in `dmesg` and the active mode in
 `cat /dev/fb0/ctl` after starting `gpu-srv`. UEFI uses its own graphics path.
 
+### USB stick for 32-bit PCs
+
+```
+make ARCH=x86 INTERACTIVE=1 GUI=1 NETWORK=<file> usb-image
+sudo dd if=build/x86/usb.img of=/dev/sdX bs=4M conv=fsync
+```
+
+The image has GRUB for a PC BIOS, the kernel and an ext2 root volume with the programs, 256 MiB or `USB_MIB=`.
+`NETWORK=` is optional: the file becomes `/etc/network` ([networking.md](networking.md)), only readable by root. Do not
+pass on an image with a passphrase. The boot menu also has 1024×768 and VGA text, for a display that stays dark, and
+"without graphics driver" (`gpu=boot`), which keeps the picture of the BIOS when the driver of the card does not work.
+Kernel messages appear on the screen from the start, on machines without a serial port as well: `[hal] started` is the
+first line. If nothing follows "Starting krnl" in the VGA text entry either, the kernel did not reach its C++ code.
+Needs `grub-mkimage` with the modules for `i386-pc`, `sfdisk`, `mke2fs` and `debugfs`.
+
 ### Worktrees
 
 Work on a topic in its own git worktree, not in the primary checkout, which other sessions may be
@@ -127,6 +142,14 @@ After building with `ARCH=x86_64 INTERACTIVE=1`, run
 initial UEFI boot. Add `--q35` for four CPUs, AHCI and xHCI. The test
 uses a temporary ext2 disk and QEMU with
 `-no-reboot` so that a machine reset fails the test.
+
+### kexec on 32-bit x86
+
+Works the same with `build/x86-pc-bios/krnl.bzImage`. That kernel runs only at 1 MiB, so the handoff copies the
+staged image over the old kernel and passes the memory map, command line and framebuffer of the first loader on as
+Multiboot information below 32 KiB. Without a loader's memory map it is refused. A kernel for the other word size
+is refused as well. Build with `ARCH=x86 INTERACTIVE=1` and without `GUI=1`, then run `scripts/test-kexec.py --x86`,
+also with `--q35` (four CPUs, AHCI and xHCI) or `--old` (one CPU without APIC, ACPI and HPET).
 
 ### kexec from Linux on x86_64
 

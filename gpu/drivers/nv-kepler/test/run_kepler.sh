@@ -3,10 +3,9 @@
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
-. scripts/host-jobs.sh
+. scripts/host-objs.sh
 O=objs/kepler-test
 mkdir -p $O
-. scripts/host-objs.sh
 flags="-std=c++20 -O1 -g -Wall -Wextra -Werror -fno-rtti -Igpu/drivers/nv-kepler/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -fsanitize=undefined,bounds -fsanitize-trap=all -fno-omit-frame-pointer -MD"
 objs=""
 N=gpu/drivers/nv-common
@@ -16,10 +15,8 @@ for f in $(ls gpu/drivers/nv-kepler/*.cc | grep -v grload.cc) $N/vm_gf100.cc $N/
     $(ls gpu/drivers/nv-fermi/cg/*.cc) gpu/core/pipe.cc gpu/core/shader/ir.cc \
     gpu/drivers/nv-kepler/test/host_i2c.cc gpu/drivers/nv-kepler/test/pipe_test.cc \
     gpu/drivers/nv-kepler/test/kepler_test.cc; do
-    o=$O/$(echo "$f" | tr / _).o
-    objs="$objs $o"
-    host_stale "$o" || continue
-    host_job ${CXX:-clang++} $flags -c "$f" -o "$o"
+    host_obj "$f" ${CXX:-clang++} $flags
+    objs="$objs $host_o"
 done
 host_wait || exit 1
 ${CXX:-clang++} $objs -o $O/kepler_test || exit 1

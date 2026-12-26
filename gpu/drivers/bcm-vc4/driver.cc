@@ -1,4 +1,4 @@
-// Raspberry Pi 4B (BCM2711) VideoCore Property Mailbox display & modeset driver
+// Raspberry Pi display through the VideoCore's property mailbox, 3D on the V3D of the VideoCore IV (BCM2835 - BCM2837)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,6 +7,8 @@
 #include "hal/bcm_mbox.h"
 #include "common/hwio.h"
 #include "common/klog.h"
+#include "common/pci_client.h"
+#include "drivers/bcm-vc4/pipe.h"
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 
@@ -236,7 +238,49 @@ bool vc4_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint
     return mbox_call(d) && b[5] == 0u;
 }
 
+bool v3d_firmware(void* ctx, uint32_t tag, uint32_t* values, uint32_t words) {
+    BcmVc4Dev& d = *static_cast<BcmVc4Dev*>(ctx);
+    return hal::bcm::mbox_tag(d.mbox_buf, tag, values, words, [&] { return mbox_call(d); });
+}
+
+vc4::Device g_v3d;
+
+// Silent without a V3D that answers: the display works without one
+bool v3d_bring_up(abi::IoRing& ring, FbDev& display, vc4::Device& d) {
+    abi::PlatformDevInfo gpu{};
+    if (&display != &g_vc4.base || !usr::find_platform_dev(ring, abi::kPlatformBcmV3d, gpu)) return false;
+    if (!usr::dt_compat_is(gpu, "brcm,bcm2835-v3d") || !gpu.mmio_va || gpu.mmio_size < vc4::reg::kWindow) return false;
+    d.ring = &ring, d.display = &display;
+    d.win = static_cast<uintptr_t>(gpu.mmio_va), d.irq = gpu.irq;
+    d.alias = g_vc4.alias, d.firmware = v3d_firmware, d.firmware_ctx = &g_vc4;
+    if (!vc4::power(d, true) || !vc4::read_ident(d)) return (void)vc4::power(d, false), false;
+    vc4::quiesce(d);
+    d.irq_claimed = d.irq && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, d.irq, 0, 0, 0, 0x3e4)) == 0;
+    vc4::hw_init(d);
+    vc4::log_ident(d);
+    return true;
+}
+
 } // namespace
+
+void attach_bcm_vc4_v3d(abi::IoRing& ring, FbDev& display) {
+    vc4::Device& d = g_v3d;
+    d.ready = v3d_bring_up(ring, display, d);
+    // No 3D unless binner, renderer and interrupt path work
+    if (d.ready && !vc4::selftest(d, vc4::g_pipe.queue)) {
+        d.ready = false;
+        vc4::quiesce(d), (void)vc4::power(d, false);
+        vc4::bin_free(d, vc4::g_pipe.queue.offered);
+    }
+    if (!d.ready) return;
+    vc4::attach_memory(display, d);
+    vc4::attach_draw(display);
+    vc4::attach_queries(display);
+    display.hw_3d_accel = display.hw_stencil = true;
+    display.pipe_tex_vram = true;    // server memory is not contiguous
+    display.pipe_native_only = true; // what the driver refuses is not drawn in software
+    display.hw_info = "bcm-vc4 V3D 2.1";
+}
 
 FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     if (dev.kind != abi::kPlatformBcmVc4Disp || !dev.mmio_va || dev.mmio_size < 0x40u) return nullptr;
@@ -276,7 +320,7 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     FbDev& fb = g_vc4.base;
     fb.name           = "bcm-vc4";
     fb.hw_present     = true;
-    fb.hw_info        = "BCM2711 VideoCore Property Mailbox KMS";
+    fb.hw_info        = "VideoCore Property Mailbox KMS";
     fb.width          = info.width;
     fb.height         = info.height;
     fb.pitch          = info.pitch;

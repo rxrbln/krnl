@@ -14,6 +14,8 @@ namespace {
 // DWC3 Global Registers (offset +0xC100 from controller MMIO base).
 constexpr uint32_t kRegGsbuscfg0   = 0xC100u; // Global SoC Bus Config 0
 constexpr uint32_t kRegGctl        = 0xC110u; // Global Control
+constexpr uint32_t kRegGtxthrcfg    = 0xC108u; // Global Tx Threshold Control
+constexpr uint32_t kRegGuctl1       = 0xC11Cu; // Global User Control 1
 constexpr uint32_t kRegGsnpsid     = 0xC120u; // Global Synopsys ID
 constexpr uint32_t kRegGusb2phycfg = 0xC200u; // Global USB2 PHY Config 0
 constexpr uint32_t kRegGusb3pipectl = 0xC2C0u; // Global USB3 PIPE Control 0
@@ -124,6 +126,25 @@ void bring_up_companion_atcphy(abi::IoRing& ring, const abi::PlatformDevInfo& dw
     }
 }
 
+// What the devicetree wants of the core. Linux drivers/usb/dwc3/core.h:229, 283, 328
+void board_settings(abi::IoRing& ring, const abi::PlatformDevInfo& info, uintptr_t base, uint32_t snpsid) {
+    uint32_t index = abi::kDtNotPlatform;
+    usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+        if (dev.mmio_phys != info.mmio_phys) return true;
+        index = i;
+        return false;
+    }, abi::kPlatformAppleDwc3);
+    if (index == abi::kDtNotPlatform || snpsid >> 16 != 0x5533u) return;
+    usr::Vec<uint8_t> v;
+    const auto has = [&](const char* name) { return usr::dt_prop(ring, index, name, v) >= 0; };
+    const auto byte = [&](const char* name) { return usr::dt_prop(ring, index, name, v) == 1 ? v[0] : 0u; };
+    const uint32_t park = (has("snps,parkmode-disable-ss-quirk") ? 1u << 17 : 0u) | (has("snps,parkmode-disable-hs-quirk") ? 1u << 16 : 0u);
+    if (park) dwc3_w32(base, kRegGuctl1, dwc3_r32(base, kRegGuctl1) | park);
+    if (has("snps,dis_rxdet_inp3_quirk")) dwc3_w32(base, kRegGusb3pipectl, dwc3_r32(base, kRegGusb3pipectl) | 1u << 28);
+    const uint32_t packets = byte("snps,tx-thr-num-pkt"), burst = byte("snps,tx-max-burst");
+    if (packets && burst) dwc3_w32(base, kRegGtxthrcfg, (dwc3_r32(base, kRegGtxthrcfg) & ~0x0FFF0000u) | 1u << 29 | (packets & 15u) << 24 | burst << 16);
+}
+
 } // namespace
 
 UsbHcd* probe_dwc3_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
@@ -168,11 +189,12 @@ UsbHcd* probe_dwc3_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
         dwc3_w32(base, kRegGfladj, gfladj);
     }
 
+    board_settings(ring, info, base, snpsid);
     usb_sleep_ms(ring, 10u);
     usr::KlogLine(ring).s("usb dwc3: host mode ready snpsid=0x").x(snpsid, 8);
 
     // 4. Hand off the integrated xHCI register block at base+0x0000 to the shared xHCI engine.
-    return probe_xhci_mmio(ring, base, info.mmio_phys, info.irq, "dwc3-xhci", info.mmio_size);
+    return probe_xhci_mmio(ring, base, info.mmio_phys, info.irq, "dwc3-xhci", info.mmio_size, info.dma_offset);
 }
 
 } // namespace usb

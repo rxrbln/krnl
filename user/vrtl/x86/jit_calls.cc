@@ -107,11 +107,12 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
     i._pf_fault = false, i._region_changed = false;
     if (in.rep && !(i._g.rflags & hw::kEflagsDf) && !(i._g.rflags & hw::kEflagsTf)) {
         const bool from = (in.op & 0xFEu) == 0xA4;
-        const uint64_t mask = in.address == 2 ? 0xFFFFull : 0xFFFFFFFFull;
+        const uint64_t mask = in.address == 8 ? ~0ull : in.address == 2 ? 0xFFFFull : 0xFFFFFFFFull;
         constexpr uint32_t kBatch = 65536;
         uint32_t left = kBatch;
         while (left && (i._g.rcx & mask)) {
-            const uint32_t done = i.ram_run(in, from, left);
+            uint32_t done = i.ram_run(in, from, left);
+            if (!done) done = i.plane_run(in, from, left);
             if (!done) break;
             left -= done;
         }
@@ -130,13 +131,14 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
 uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
     Interpreter& i = *s->interpreter;
     const Insn& in = *static_cast<const Insn*>(insn);
+    const uint8_t prev_mode = i._mode;
     s->settle();
     i._pf_fault = false, i._fault = false, i._last = false, i._region_changed = false;
     if (!i.attempt(in)) {
         s->retry = 1;
         return 0;
     }
-    if (i._last || i._region_changed || i._machine.stopped() || (s->g.rflags & hw::kEflagsTf) || i._mode != 4) {
+    if (i._last || i._region_changed || i._machine.stopped() || (s->g.rflags & hw::kEflagsTf) || i._mode != prev_mode) {
         s->retry = 0;
         return 0;
     }
@@ -150,11 +152,43 @@ uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
     const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
     if (i._pages[0][idx].va == va) i._pages[0][idx] = Interpreter::Page{};
     if (i._pages[1][idx].va == va) i._pages[1][idx] = Interpreter::Page{};
-    s->tlb[0][idx] = JitState::Line{};
-    s->tlb[1][idx] = JitState::Line{};
-    if (i._jit.has_code_va(static_cast<uint32_t>(va))) {
-        i._jit.invalidate_code();
-        return 0;
+    if (i._mode == 8) {
+        const uint32_t idx64 = JitState::line64_index(va);
+        s->tlb64[0][idx64] = JitState::Line64{};
+        s->tlb64[1][idx64] = JitState::Line64{};
+    } else {
+        s->tlb[0][idx] = JitState::Line{};
+        s->tlb[1][idx] = JitState::Line{};
+    }
+    uint64_t old_gpa_pg = 0;
+    if (i._jit.code_va_gpa(va, old_gpa_pg)) {
+        uint64_t new_gpa = 0;
+        const bool prev_sup = i._supervisor, prev_pf = i._pf_fault;
+        i._supervisor = true;
+        const bool ok = i.translate(va, false, new_gpa);
+        i._supervisor = prev_sup, i._pf_fault = prev_pf;
+        if (!ok || (new_gpa >> JitState::kPageShift) != old_gpa_pg) {
+            i._jit.invalidate_page(old_gpa_pg << JitState::kPageShift);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+uintptr_t JitCalls::rdtsc(JitState*) { return static_cast<uintptr_t>(vrtl::rdtsc()); }
+
+uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
+    Interpreter& i = *s->interpreter;
+    const uint16_t p = static_cast<uint16_t>(port);
+    if (!i.ports_allowed() || p == kFirmwarePort || p == kVideoPort) return s->retry = 1, 0;
+    uint32_t v = 0;
+    const bool changed = i._machine.port_io(p, true, static_cast<uint32_t>(bytes), v);
+    s->io_val = v;
+    i._device = Vga::has(p);
+    if (changed) {
+        i.flush_tlb();
+        if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
+        return s->retry = 0, 0;
     }
     return 1;
 }
@@ -167,7 +201,8 @@ uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr
     const bool changed = i._machine.port_io(p, false, static_cast<uint32_t>(bytes), v);
     i._device = Vga::has(p);
     if (changed) {
-        i.flush();
+        i.flush_tlb();
+        if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
         return s->retry = 0, 0;
     }
     return 1;

@@ -4,6 +4,7 @@
 
 #include "abi/platform.h"
 #include "abi/ring.h"
+#include "hal/bcm_aux_uart.h"
 #include "hal/bcm_mbox.h"
 #include "hal/hal.h"
 #include "hal/fdt.h"
@@ -77,8 +78,20 @@ inline void mmio_w32(uintptr_t addr, uint32_t val) {
     *reinterpret_cast<volatile uint32_t*>(addr) = val;
 }
 
-void console_putc(char c) { hal::pl011::putc_raw(kUartBase, c); }
-void console_write(const char* s, size_t n) { hal::pl011::write(kUartBase, s, n); }
+constexpr hal::bcm::Gpio g_gpio{.base = kPeriVirtBase + 0x00200000u};
+constexpr uint32_t kMiniUartBase = kPeriVirtBase + hal::bcm::kAuxUartOffset;
+bool g_mini_uart = false; // on GPIO 14 and 15, where the firmware gave the PL011 to Bluetooth
+
+void console_putc(char c) {
+    if (g_mini_uart) hal::bcm::mini_uart_putc(kMiniUartBase, c);
+    else hal::pl011::putc_raw(kUartBase, c);
+}
+void console_write(const char* s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '\n') console_putc('\r');
+        console_putc(s[i]);
+    }
+}
 
 uint64_t systimer_now() {
     uint32_t hi1 = 0, lo = 0, hi2 = 0;
@@ -199,8 +212,11 @@ hal::bcm::MboxFb init_mbox_fb() {
 
 // 115200 baud from the clock that the firmware set, 3 MHz before 2016 and 48 MHz since
 void uart_init() {
-    uint32_t clock[2] = {hal::bcm::kClockUart, 0};
-    if (!mbox_tag(hal::bcm::kTagGetClockRate, clock) || !clock[1]) clock[1] = 48'000'000u;
+    g_mini_uart = g_gpio.function(14u) == hal::bcm::Gpio::kAlt5;
+    uint32_t clock[2] = {g_mini_uart ? hal::bcm::kClockCore : hal::bcm::kClockUart, 0};
+    const bool known = mbox_tag(hal::bcm::kTagGetClockRate, clock) && clock[1];
+    if (g_mini_uart) return hal::bcm::mini_uart_init(kMiniUartBase, known ? clock[1] : 250'000'000u);
+    if (!known) clock[1] = 48'000'000u;
     const uint32_t div = (clock[1] * 4u + 57600u) / 115200u; // in 1/64
     hal::pl011::init(kUartBase, div >> 6, div & 63u);
 }
@@ -261,32 +277,38 @@ void add_device(const hal::PlatformDevice& dev) {
 }
 
 void find_devices(const hal::fdt::FdtView* fdt) {
-    size_t nodes = 8; // those added below
+    size_t nodes = 10; // those added below
     if (fdt) fdt->walk([&](const hal::fdt::Node& n) { nodes += hal::fdt::match_platform_kind(n, nullptr) != 0u; });
     g_platform_devs = static_cast<hal::PlatformDevice*>(g_mem.alloc(nodes * sizeof(hal::PlatformDevice), ~0u));
     if (!g_platform_devs) return;
     // The firmware changes the core clock with the load, so the drivers get the divider for its maximum.
     uint32_t clock[2] = {hal::bcm::kClockCore, 0};
     const uint32_t core_khz = mbox_tag(hal::bcm::kTagGetMaxClockRate, clock) ? clock[1] / 1000u : 0u;
-    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count, [core_khz](const hal::fdt::Node&, hal::PlatformDevice& dev) {
+    uint32_t emmc[2] = {hal::bcm::kClockEmmc, 0};
+    const uint32_t emmc_khz = mbox_tag(hal::bcm::kTagGetClockRate, emmc) ? emmc[1] / 1000u : 0u;
+    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count, [=](const hal::fdt::Node&, hal::PlatformDevice& dev) {
+        if (dev.kind == abi::kPlatformSdhci) dev.clock_khz = emmc_khz;
         if (dev.kind == abi::kPlatformBcmSdhost || dev.kind == abi::kPlatformBcmI2c || dev.kind == abi::kPlatformBcmSpi) dev.clock_khz = core_khz;
         return true;
     });
     if (!g_platform_dev_count) {
-        add_device({.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci});
-        add_device({.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2});
+        add_device({.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci,
+                    .clock_khz = emmc_khz, .compat = "brcm,bcm2835-sdhci"});
+        add_device({.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2,
+                    .compat = "brcm,bcm2835-usb", .dma_offset = g_chip->vc_alias});
     }
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmVc4Disp});
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmThermal});
+    // Its driver powers it up. Linux arch/arm/boot/dts/broadcom/bcm2835-common.dtsi:138
+    add_device({.phys = g_chip->peri + 0xC00000u, .size = 0x1000u, .irq = 10u, .kind = abi::kPlatformBcmV3d, .compat = "brcm,bcm2835-v3d"});
     // I2C on pins 3 and 5 of the header, on the first boards the other controller. Then SPI 0.
-    const hal::bcm::Gpio gpio{.base = kPeriVirtBase + 0x00200000u};
     uint32_t revision[2] = {};
     const bool first = mbox_tag(hal::bcm::kTagGetBoardRevision, revision) && hal::bcm::first_header(revision[0]);
     const uint8_t pins[] = {uint8_t(first ? 0u : 2u), uint8_t(first ? 1u : 3u), 7, 8, 9, 10, 11};
-    for (const uint32_t pin : pins) gpio.function(pin, hal::bcm::Gpio::kAlt0);
+    for (const uint32_t pin : pins) g_gpio.function(pin, hal::bcm::Gpio::kAlt0);
     add_device({.phys = g_chip->peri + (first ? 0x205000u : 0x804000u), .size = 0x1000u, .irq = 53u, .kind = abi::kPlatformBcmI2c, .clock_khz = core_khz});
     add_device({.phys = g_chip->peri + 0x204000u, .size = 0x1000u, .irq = 54u, .kind = abi::kPlatformBcmSpi, .clock_khz = core_khz});
-    hal::bcm::setup_audio(g_chip->peri, gpio, kPeriVirtBase, kCrystalHz, false, mbox_tag, add_device, mmio_r32, mmio_w32);
+    hal::bcm::setup_audio(g_chip->peri, g_gpio, kPeriVirtBase, kCrystalHz, false, mbox_tag, add_device, mmio_r32, mmio_w32);
 }
 
 // Records and stacks of the other cores, before the kernel gets the memory. How many there are.
@@ -438,11 +460,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t blob_pa) {
         .module_count = mod_count,
         .cpu_count = cpus,
         .idle_ticks = true,
-        .console_kind = abi::kConsolePl011Mmio,
+        .console_kind = g_mini_uart ? abi::kConsoleBcmAuxMmio : abi::kConsolePl011Mmio,
         .console_io_port = 0,
-        .console_irq = kUartIrq,
+        .console_irq = g_mini_uart ? hal::bcm::kAuxIrq : kUartIrq,
         .reserved_pad = 0,
-        .console_phys = g_chip->peri + kUartOffset,
+        .console_phys = g_chip->peri + (g_mini_uart ? hal::bcm::kAuxUartOffset : kUartOffset),
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
         .blk_io_port = 0,

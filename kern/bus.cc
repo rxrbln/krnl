@@ -404,7 +404,7 @@ void pci_stop_dma(PciDevice& d) {
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
 }
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 // The new PMM cannot honour a previous driver's retained DMA allocations.
 // Check under the kernel lock after init has stopped the device servers.
 // The HAL fences bus masters left by firmware before replacing the image.
@@ -741,8 +741,8 @@ void enumerate_device_tree() {
     // Merge board-static HAL platform_devices[] into the same unified table.
     for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
         const hal::PlatformDevice& p = g_boot->platform_devices[i];
-        // The firmware behind the mailbox has several functions, each one a device of its own.
-        const bool shared = p.kind == abi::kPlatformBcmThermal || p.kind == abi::kPlatformBcmVc4Disp;
+        // Functions of the firmware behind the mailbox and sound of a display are devices of their own.
+        const bool shared = p.kind == abi::kPlatformBcmThermal || p.kind == abi::kPlatformBcmVc4Disp || p.kind == abi::kPlatformBcmHdmiAudio;
         bool merged = false;
         for (size_t j = 0; !shared && j < g_dt_bus_devs.size(); ++j) {
             if (g_dt_bus_devs[j].reg_addr == p.phys) {
@@ -758,8 +758,10 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformEhci        ? "usb-ehci"
                            : p.kind == abi::kPlatformOhci        ? "usb-ohci"
                            : p.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
+                           : p.kind == abi::kPlatformCadenceGem  ? "cadence-gem"
                            : p.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
                            : p.kind == abi::kPlatformBcmAudioDma ? "bcm-audio-dma"
+                           : p.kind == abi::kPlatformBcmHdmiAudio ? "bcm-hdmi-audio"
                            : p.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
                            : p.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
                            : p.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
@@ -783,6 +785,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformIngenicLcdc ? "ingenic-lcdc"
                            : p.kind == abi::kPlatformPvrSgx ? "pvr-sgx"
                            : p.kind == abi::kPlatformIngenicNand ? "ingenic-nand"
+                           : p.kind == abi::kPlatformIngenicAic ? "ingenic-aic"
                                                                  : "platform";
         const char* bname = compat;
         for (const char* q = compat; *q; ++q) {
@@ -1070,7 +1073,7 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi ||
         kind == abi::kPlatformStarFiveGmac || kind == abi::kPlatformMagicst2Lan ||
-        kind == abi::kPlatformDavicomDm9000)
+        kind == abi::kPlatformDavicomDm9000 || kind == abi::kPlatformCadenceGem)
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
         kind == abi::kPlatformEspScsi || kind == abi::kPlatformMagicst2Scsi || kind == abi::kPlatformMagicst2Dma ||
@@ -1083,6 +1086,20 @@ uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformBcmThermal) return abi::kCapSuper; // the mailbox also sets clocks and voltages
     if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
+}
+
+// Whether a task with these capabilities may drive the device before it owns it
+bool pci_class_allowed(const PciDevice& d, uint32_t caps) {
+    uint32_t want = 0;
+    if (d.cls == abi::kPciClassStorage) want = kCapBlk;
+    else if (d.cls == abi::kPciClassNetwork) want = kCapNet;
+    else if (d.cls == abi::kPciClassDisplay || d.cls == abi::kPciClassMultimedia) want = kCapConsole;
+    else if (d.cls == 0x08u && d.sub == 0x05u) want = kCapBlk; // SD host
+    else if (d.cls == abi::kPciClassSerial && (d.sub == 0x00u || d.sub == 0x04u)) want = kCapBlk; // FireWire, Fibre Channel
+    else if (d.cls == abi::kPciClassSerial && d.sub == 0x03u) want = kCapConsole | kCapBlk | kCapNet; // USB
+    if (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern) want |= kCapConsole;
+    if (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u)) want |= kCapBlk; // 9P
+    return (caps & (want | abi::kCapSuper)) != 0;
 }
 
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq) {

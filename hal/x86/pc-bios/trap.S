@@ -513,3 +513,48 @@ hal_ap_trampoline_start:
     .word (.Lap_gdt_end - .Lap_gdt - 1)
     .long (0x8000 + (.Lap_gdt - hal_ap_trampoline_start))
 hal_ap_trampoline_end:
+
+/*
+ * kexec, copied to a page mapped at its physical address and entered there:
+ * ebx = this page, esi = payload, ecx = its bytes, edx = entry, edi = Multiboot information
+ */
+.global hal_reboot_start, hal_reboot_end
+hal_reboot_start:
+    cli
+    cld
+    lea 4096(%ebx), %esp
+    lea (.Lreboot_gdt - hal_reboot_start)(%ebx), %eax
+    mov %eax, (.Lreboot_gdtr - hal_reboot_start + 2)(%ebx)
+    lgdt (.Lreboot_gdtr - hal_reboot_start)(%ebx)
+    pushl $0x08
+    lea (.Lreboot_flat - hal_reboot_start)(%ebx), %eax
+    push %eax
+    lret
+.Lreboot_flat:
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ax, %ss
+    mov %cr0, %eax
+    and $0x7FFAFFF1, %eax         /* PG, AM, WP, TS, EM and MP off */
+    mov %eax, %cr0
+    xor %eax, %eax
+    mov %eax, %cr3
+    /* eax is 0: the features of CR4 are for paging and tasks, _start sets PSE */
+    mov %eax, %cr4
+    mov %edi, %ebx
+    mov $0x00100000, %edi         /* below the source, so a forward copy may overlap it */
+    add $3, %ecx
+    shr $2, %ecx
+    rep movsl
+    mov $0x2BADB002, %eax         /* Multiboot 1 magic */
+    jmp *%edx
+.align 8
+.Lreboot_gdt:
+    .quad 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+.Lreboot_gdtr:
+    .word 23
+    .long 0
+hal_reboot_end:

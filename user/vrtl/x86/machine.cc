@@ -233,13 +233,14 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
     for (uint32_t i = 0; i < size; ++i) {
         const uint16_t p = static_cast<uint16_t>(port + i);
+        uint8_t b = static_cast<uint8_t>(v >> i * 8u);
+        if (!port_byte(p, in, b)) continue;
+        if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
         if (Vga::has(p)) vga_touched = true;
-        else other_touched = true;
+        else if (!(in && _sound && Sb16::is_opl(p) && !_sound->opl_timers_active())) other_touched = true;
         if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
         if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
         if (!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || (_sound && Sb16::has(p)))) deadline_touched = true;
-        uint8_t b = static_cast<uint8_t>(v >> i * 8u);
-        if (port_byte(p, in, b) && in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
     }
     const bool window_changed = vga_touched && !in && update_window();
     if (!other_touched) return window_changed;
@@ -269,6 +270,10 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (_sound && Sb16::has(port)) {
+        if (in && Sb16::is_opl(port) && !_sound->opl_timers_active()) {
+            v = 0;
+            return true;
+        }
         _sound->io(port, in, v, now_ns());
         return true;
     }
@@ -304,6 +309,7 @@ void Machine::start_devices() {
     out(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic2Data, kSlaveBase), out(kPic2Data, kPicCascadeIrq), out(kPic2Data, 1);
     out(kPic1Data, static_cast<uint8_t>(~(1u << kIrqTimer | 1u << kIrqKbd | 1u << kPicCascadeIrq)));
     out(kPitCmd, 0x36), out(kPitCh0, 0), out(kPitCh0, 0); // 18.2 Hz
+    _rtc.set_memory(_vm.ram_size());
     _ps2.enable();
     update_deadlines();
     request_tick();

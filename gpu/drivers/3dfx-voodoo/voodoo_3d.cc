@@ -355,11 +355,17 @@ bool sum_clamps(const tnl::Vertex& v) {
     return false;
 }
 
-// Culled on the host: the setup unit locks up on degenerate and NaN triangles (Mesa tri_culled)
+// Culled on the host: the setup unit locks up on degenerate and NaN triangles (Mesa tri_culled), measured on the
+// 12.4 grid it snaps the vertices to
 bool drawable(const tnl::Batch& b, uint32_t i) {
-    const tnl::Vertex &a = b.vertex(i), &c = b.vertex(i + 1), &e = b.vertex(i + 2);
-    const float area = (a.x - c.x) * (c.y - e.y) - (c.x - e.x) * (a.y - c.y);
-    return area != 0.0f && area == area;
+    int64_t p[3][2];
+    for (uint32_t k = 0; k < 3; ++k) {
+        const tnl::Vertex& v = b.vertex(i + k);
+        // NaN or off the signed 12.4 grid: tnl_coord_min/max keep vertices on it, a triangle beyond is never sent unchecked
+        if (!(v.x >= -2048.0f && v.x < 2048.0f && v.y >= -2048.0f && v.y < 2048.0f)) return false;
+        p[k][0] = static_cast<int64_t>(fm::floor(v.x * 16.0f + 0.5f)), p[k][1] = static_cast<int64_t>(fm::floor(v.y * 16.0f + 0.5f));
+    }
+    return (p[0][0] - p[1][0]) * (p[1][1] - p[2][1]) != (p[1][0] - p[2][0]) * (p[0][1] - p[1][1]);
 }
 
 // One fill of the clip rectangle of a colour buffer (fastfillCMD, without dither)

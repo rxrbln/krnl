@@ -13,11 +13,9 @@ using namespace nv04; // channel 0, its push buffer and the 2D objects
 // BAR0 units
 constexpr uint32_t kPfbBoot0 = 0x100000, kPfbCfg0 = 0x100200, kPfbCfg1 = 0x100204, kPfbTile = 0x100240;
 // Tile regions (nouveau fb nv10/nv20, gr nv10/nv20): 16 bytes apart, Z compression 4 apart
-constexpr uint32_t kPfbTileLimit = 0x100244, kPfbTileSize = 0x100248, kPfbZcomp = 0x100300;
-constexpr uint32_t kGrTile10 = 0x400b00, kGrTileLimit10 = 0x400b04, kGrTileSize10 = 0x400b08;
-constexpr uint32_t kGrTile20 = 0x400900, kGrTileLimit20 = 0x400904, kGrTileSize20 = 0x400908, kGrZcomp20 = 0x400980;
+constexpr uint32_t kPfbZcomp = 0x100300;
+constexpr uint32_t kGrTile10 = 0x400b00, kGrTile20 = 0x400900, kGrZcomp20 = 0x400980; // PGRAPH copies (nv_tile.h)
 constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754;
-constexpr uint32_t kRdiTile = 0x00ea0010, kRdiTileLimit = 0x00ea0030, kRdiTileSize = 0x00ea0050, kRdiZcomp = 0x00ea0090;
 constexpr uint32_t kTileValid10 = 0x80000000u, kTileValid20 = 1, kTileComp20 = 2, kTileRegions = 8;
 constexpr uint32_t kPfbZcompTags = 0x100320; // the last tag of Z compression (nouveau nv20_fb_tags)
 // Z compression word: NV20 enable, Z24S8 and the first tag; NV25 Z16 or Z24S8 and the first tag
@@ -31,7 +29,7 @@ constexpr uint32_t kFetch32 = 0x00010018; // 32 byte fetches, one at a time: lon
 constexpr uint32_t kGrCtxCtl04 = 0x400170, kGrCtxCtl10 = 0x400144;
 
 // Objects: handle kHandle + index, at kObjBase + 16 * index
-enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjKelvin, kObjPush, kObjCount };
+enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjTcl, kObjPush, kObjCount };
 constexpr uint32_t kHandle = 0x80000010;
 constexpr uint32_t kCtxGraph = 0x00010000;   // RAMHT context word: PGRAPH
 constexpr uint32_t kObjFlags2d = 0x01008000; // valid, operation ROP_AND
@@ -39,8 +37,8 @@ constexpr uint32_t kObjFlags2d = 0x01008000; // valid, operation ROP_AND
 // Classes
 constexpr uint32_t kClsSurf3d04 = 0x53, kClsSurf3d10 = 0x93, kClsTri04 = 0x55, kClsTri10 = 0x95;
 
-// The triangle class of NV04 to NV1x on subchannel 7, NV2x the kelvin class
-constexpr uint32_t kScTri = kSc3d, kScKelvin = kSc3d;
+// The triangle class of NV04 and NV05 on subchannel 7, NV1x celsius, NV2x kelvin
+constexpr uint32_t kScTri = kSc3d, kScTcl = kSc3d;
 
 // 3D surface
 constexpr uint32_t kS3DmaColor = 0x184, kS3DmaZeta = 0x188, kS3Format = 0x300, kS3Pitch = 0x308, kS3OffColor = 0x30c, kS3OffZeta = 0x310;
@@ -84,6 +82,7 @@ constexpr uint32_t kC1StencilEnable = 0x1;
 
 // Limits
 constexpr uint32_t kMaxTexLog2 = 11, kMaxLevels = 12, kTexAlign = 128, kMaxCoord = 4095;
+constexpr uint32_t kMaxTex3dLog2 = 9; // kelvin 3D textures, as nv30_screen.c gives NV3x (UNVERIFIED)
 constexpr uint32_t kPushBytes = 32u << 10;
 
 constexpr uint32_t kScratchBytes = 4096, kCursorBytes = 16u << 10;

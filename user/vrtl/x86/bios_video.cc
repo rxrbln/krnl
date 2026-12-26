@@ -69,6 +69,7 @@ void Bios::enter_mode(uint8_t number, Layout layout, uint32_t width, uint32_t he
     switch (layout) {
     case Layout::kText:
         for (uint32_t i = 0; i < 0x4000; ++i) _vm.put(text_base() + i * 2u, static_cast<uint16_t>(0x0720));
+        vga.sync_text_shadow(_vm);
         return;
     case Layout::kCga: _vm.zero(kText, 0x8000); return;
     case Layout::k256: _vm.zero(kGraphics, 0x10000); return;
@@ -176,6 +177,10 @@ void Bios::scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left,
                 plot(page, x, to, !src_ok ? attribute & 0x7Fu : pixel(page, x, from) & (_layout == Layout::kLinear || _layout == Layout::k256 ? 0xFFu : 0x7Fu));
         }
     }
+    if (text_mode()) {
+        if (attribute != 0x07u) _machine->vga().mark_text_active();
+        else if (!_machine->vga().text_active()) _machine->vga().sync_text_shadow(_vm);
+    }
 }
 
 void Bios::teletype(uint8_t c, uint8_t color) {
@@ -188,8 +193,13 @@ void Bios::teletype(uint8_t c, uint8_t color) {
     else if (c == '\r') column = 0;
     else if (c == '\n') ++row;
     else if (c != 7) {
-        if (text_mode()) _vm.put(cell(page, row, column), c);
-        else draw(page, c, color, row, column);
+        if (text_mode()) {
+            const uint32_t addr = cell(page, row, column);
+            _vm.put(addr, c);
+            _machine->vga().sync_text_byte(addr, c);
+        } else {
+            draw(page, c, color, row, column);
+        }
         if (++column >= cols) column = 0, ++row;
     }
     if (row >= rws) {
@@ -224,6 +234,7 @@ void Bios::video() {
     case 0x09:
     case 0x0A:
         if (!columns() || !rows()) return;
+        if (text_mode()) _machine->vga().mark_text_active();
         for (uint32_t i = 0; i < cx && row * columns() + column + i < rows() * columns(); ++i) {
             const uint32_t x = column + i;
             if (!text_mode()) {
@@ -254,6 +265,7 @@ void Bios::video() {
         if (bl >= 0x30 && bl <= 0x36) set_low(_g->rax, 0x12);
         return;
     case 0x13: {
+        if (text_mode()) _machine->vga().mark_text_active();
         const bool attributes = al() & 2u;
         uint32_t from = linear(_g->es.selector, _g->rbp);
         set_bda(cursor, dx);

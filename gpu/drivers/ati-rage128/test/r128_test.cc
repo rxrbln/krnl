@@ -151,6 +151,7 @@ void open_card(CardKind k) {
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kAddEnv | (m.chip == R::Chip::kPlain ? 0u : 1u << kBlendEnv);
     g_rig.one_env_color = true, g_rig.tiled_color = m.tile_color;
     g_rig.subpixel = 16, g_rig.in_range = true, g_rig.scene = scene;
+    g_rig.subpixel_bits = 4, g_rig.subpixel_floor = true; // the setup truncates vertices to 1/16 pixel
     g_rig.open = [k] { open_card(k); }, g_rig.fragment = fragment, g_rig.old_hooks = nullptr;
     g_rig.finish = [] {
         R::hw_wait_idle(dev());

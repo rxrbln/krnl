@@ -1,4 +1,4 @@
-// Shared PCI-to-PCI INTx bridge swizzling and ACPI _PRT IRQ routing for x86/x86_64
+// PCI of x86 and x86_64: INTx bridge swizzling, ACPI _PRT IRQ routing and stopping of bus masters
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -50,6 +50,30 @@ inline uint32_t pci_route_irq_acpi(const hal::AcpiInfo& acpi, PciRead32 pci_r32,
         }
     }
     return legacy_irq;
+}
+
+// Stops the DMA of all devices, stopped(at) gets bus << 8 | slot << 3 | func of each. Bridges, interrupt controllers
+// and displays stay as they are. Devices found, or -1 if one goes on.
+template <typename PciRead32, typename PciWrite32, typename Stopped>
+inline int32_t pci_stop_masters(PciRead32 rd, PciWrite32 wr, Stopped stopped) {
+    constexpr uint32_t kBusMaster = 1u << 2;
+    int32_t found = 0;
+    for (uint32_t at = 0; at < 0x10000u; ++at) {
+        const uint8_t bus = static_cast<uint8_t>(at >> 8), slot = (at >> 3) & 31u, func = at & 7u;
+        const bool there = (rd(bus, slot, func, 0x00) & 0xFFFFu) != 0xFFFFu;
+        const uint32_t header = there ? rd(bus, slot, func, 0x0C) >> 16 & 0xFFu : 0u;
+        if (there) {
+            ++found;
+            const uint32_t cls = rd(bus, slot, func, 0x08) >> 16, cmd = rd(bus, slot, func, 0x04) & 0xFFFFu;
+            if ((header & 0x7Fu) == 0 && cls >> 8 != 0x03u && cls >> 8 != 0x06u && cls != 0x0800u && (cmd & kBusMaster)) {
+                wr(bus, slot, func, 0x04, cmd & ~kBusMaster);
+                if (rd(bus, slot, func, 0x04) & kBusMaster) return -1;
+                stopped(at);
+            }
+        }
+        if (func == 0 && !(header & 0x80u)) at += 7u;
+    }
+    return found;
 }
 
 } // namespace hal::x86

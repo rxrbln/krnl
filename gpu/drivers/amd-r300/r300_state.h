@@ -10,6 +10,7 @@
 #include "drivers/common/fixed_util.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
+#include "drivers/amd-r300/r300_fs.h"
 #include "drivers/amd-r300/r300_regs.h"
 #include "drivers/amd-r300/r300_us.h"
 
@@ -23,7 +24,7 @@ using namespace fb::fixed;
 
 constexpr uint32_t kUnits = 8, kRsSlots = 8;
 constexpr uint32_t kTexUnits = 16, kTargets = 4; // of the programmable draws
-// ColorSurf::tiling and Texture::tiling of buffers in macro tiles of micro tiles
+// ColorSurf::tiling and Texture::tiling of buffers in macro tiles, of micro tiles for 16 and 32 bits (Layout::micro)
 constexpr uint32_t kTilingMacroMicro = 1;
 
 // --- Texture and target layout (r5xx 2 and 4, Mesa r300_texture_desc.c:25-300) ---
@@ -43,11 +44,29 @@ inline uint32_t tx_format(PipeFmt f, bool r500 = false) {
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc1Srgb: return kTxDxt1;
     case PipeFmt::kBc2Unorm: case PipeFmt::kBc2Srgb: return kTxDxt3;
     case PipeFmt::kBc3Unorm: case PipeFmt::kBc3Srgb: return kTxDxt5;
+    case PipeFmt::kBc4Unorm: return r500 ? kTxAti1n : 0xffu;
+    case PipeFmt::kBc4Snorm: return r500 ? kTxAti1n | kTxSignedComp0 : 0xffu;
+    case PipeFmt::kBc5Unorm: return r500 ? kTxAti2n : 0xffu;
+    case PipeFmt::kBc5Snorm: return r500 ? kTxAti2n | kTxSignedComp0 | kTxSignedComp0 << 1 : 0xffu;
+    // floats only where the targets blend them, the R5xx (r5xx 10.1.17); never filtered by the TX (r5xx 1.2)
+    case PipeFmt::kR16Float: return r500 ? kTx16f : 0xffu;
+    case PipeFmt::kR16G16Float: return r500 ? kTx16f2 : 0xffu;
+    case PipeFmt::kR16G16B16A16Float: return r500 ? kTx16f4 : 0xffu;
+    case PipeFmt::kR32Float: return r500 ? kTx32f : 0xffu;
+    case PipeFmt::kR32G32Float: return r500 ? kTx32f2 : 0xffu;
+    case PipeFmt::kR32G32B32A32Float: return r500 ? kTx32f4 : 0xffu;
     default: return 0xffu;
     }
 }
-inline bool sampled_fmt(PipeFmt f) { return tx_format(f) != 0xffu; }
-inline uint32_t tx_format_msb(PipeFmt f, bool r500) { return r500 && f == PipeFmt::kZ24UnormS8Uint ? kTxFormatMsb : 0u; }
+inline bool sampled_fmt(PipeFmt f, bool r500) { return tx_format(f, r500) != 0xffu; }
+inline bool float_fmt(PipeFmt f) {
+    return f == PipeFmt::kR16Float || f == PipeFmt::kR16G16Float || f == PipeFmt::kR16G16B16A16Float || f == PipeFmt::kR32Float ||
+           f == PipeFmt::kR32G32Float || f == PipeFmt::kR32G32B32A32Float;
+}
+inline bool rgtc_fmt(PipeFmt f) { return f == PipeFmt::kBc4Unorm || f == PipeFmt::kBc4Snorm || f == PipeFmt::kBc5Unorm || f == PipeFmt::kBc5Snorm; }
+inline uint32_t tx_format_msb(PipeFmt f, bool r500) {
+    return r500 && (f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kBc4Unorm || f == PipeFmt::kBc4Snorm) ? kTxFormatMsb : 0u;
+}
 // The component of a depth format that holds the depth: X, Y of the R3xx/R4xx Z24S8 (Mesa r300_state_derived.c:872-884)
 inline uint32_t tx_depth_comp(PipeFmt f, bool r500) { return f == PipeFmt::kZ24UnormS8Uint && !r500 ? 1u : 0u; }
 // RB3D_COLORPITCH.COLORFORMAT, 0: not a target
@@ -57,9 +76,15 @@ inline uint32_t cb_format(PipeFmt f) {
     case PipeFmt::kB5G6R5Unorm: return kCb565;
     case PipeFmt::kB5G5R5A1Unorm: return kCb1555;
     case PipeFmt::kB4G4R4A4Unorm: return kCb4444;
+    case PipeFmt::kR16G16B16A16Float: return kCb16161616;
+    case PipeFmt::kR32G32B32A32Float: return kCb32323232;
     default: return 0;
     }
 }
+// The float targets: the R5xx's, FP16 with blending, FP32 without ("Only a 4 component (ARGB16161616) format is
+// supported" for blending, r5xx 10.1.17)
+inline bool float_target(PipeFmt f) { return f == PipeFmt::kR16G16B16A16Float || f == PipeFmt::kR32G32B32A32Float; }
+inline bool target_fmt(PipeFmt f, bool r500) { return cb_format(f) && (r500 || !float_target(f)); }
 inline bool depth_fmt(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
 
 // Bytes of a row of the zs layout for rows of pitch bytes: whole tiles of 128 bytes
@@ -127,6 +152,13 @@ struct Layout {
     uint32_t size() const { return offset(levels); }
 };
 
+// Subsample buffers (r5xx 10.8.1, layout proprietary): pitch bytes of a row of single pixels, so that the rows of all
+// samples fill whole macro tiles, and their bytes in rows of 16 (UNVERIFIED: Mesa r300_texture_desc.c:254)
+inline uint32_t ms_pitch(uint32_t pitch, uint32_t samples) { return align_to(pitch, 256u / samples); }
+inline uint64_t ms_bytes(uint32_t pitch, uint32_t h, uint32_t samples) {
+    return samples > 1u ? uint64_t{pitch} * samples * align_to(h, 16u) : uint64_t{pitch} * h;
+}
+
 // Bytes the zs layout takes for a window of h rows of pitch bytes, 0: rows of other sizes stay linear
 inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
     if (!depth_fmt(f) || !pitch) return 0;
@@ -137,8 +169,9 @@ inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
 
 enum RegId : uint32_t {
     // targets, unpipelined: they change with idle caches
-    kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
-    kScissor0 = kTargetRegs, kScissor1, kScEdgeRule,
+    kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch,
+    kGbAaConfig, kAaResolveOffset, kAaResolvePitch, kAaResolveCtl, kTargetRegs,
+    kScissor0 = kTargetRegs, kScissor1, kScEdgeRule, kMsPos0, kMsPos1, kScScreenDoor,
     kVapCntl, kVapStatus, kVteCntl, kClipCntl, kCullMode, kVport0, // VAP mode, viewport scale and offset of x, y, z
     kGaPointS0 = kVport0 + 6, kGaPointSize = kGaPointS0 + 4, kGaPointMinmax, kGaLineCntl, kGaLineStipple, kGaColorCntl, kGaColorPs3, kTexToColor, kGaPolyMode,
     kSuOffsetEnable, kSuOffset0, kGbEnable = kSuOffset0 + 4, // points, lines, shading, polygon mode, offset, coordinate stuffing
@@ -181,6 +214,13 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kScissor0: return kRegScScissor0;
     case kScissor1: return kRegScScissor1;
     case kScEdgeRule: return kRegScEdgeRule;
+    case kGbAaConfig: return kRegGbAaConfig;
+    case kAaResolveOffset: return kRegRb3dAaresolveOffset;
+    case kAaResolvePitch: return kRegRb3dAaresolvePitch;
+    case kAaResolveCtl: return kRegRb3dAaresolveCtl;
+    case kMsPos0: return kRegGbMsPos0;
+    case kMsPos1: return kRegGbMsPos1;
+    case kScScreenDoor: return kRegScScreenDoor;
     case kVapCntl: return kRegVapCntl;
     case kVapStatus: return kRegVapCntlStatus;
     case kVteCntl: return kRegVapVteCntl;
@@ -251,8 +291,11 @@ inline uint32_t tx_selects(PipeFmt f, bool dxt_swizzle, bool r500 = false) {
     case PipeFmt::kZ16Unorm: case PipeFmt::kZ24UnormS8Uint: return sel(tx_depth_comp(f, r500), kTxSelZero, kTxSelZero, kTxSelOne);
     case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kR8G8B8A8Srgb: return sel(0, 1, 2, 3);
     case PipeFmt::kB5G6R5Unorm: return sel(2, 1, 0, kTxSelOne);
-    case PipeFmt::kR8Unorm: return sel(0, kTxSelZero, kTxSelZero, kTxSelOne);
-    case PipeFmt::kR8G8Unorm: return sel(0, 1, kTxSelZero, kTxSelOne);
+    case PipeFmt::kR8Unorm: case PipeFmt::kR16Float: case PipeFmt::kR32Float: return sel(0, kTxSelZero, kTxSelZero, kTxSelOne);
+    case PipeFmt::kR8G8Unorm: case PipeFmt::kBc5Unorm: case PipeFmt::kBc5Snorm: case PipeFmt::kR16G16Float: case PipeFmt::kR32G32Float:
+        return sel(0, 1, kTxSelZero, kTxSelOne);
+    case PipeFmt::kR16G16B16A16Float: case PipeFmt::kR32G32B32A32Float: return sel(0, 1, 2, 3);
+    case PipeFmt::kBc4Unorm: case PipeFmt::kBc4Snorm: return sel(0, kTxSelZero, kTxSelZero, kTxSelOne);
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm: case PipeFmt::kBc1Srgb: case PipeFmt::kBc2Srgb: case PipeFmt::kBc3Srgb:
         return dxt_swizzle ? sel(2, 1, 0, 3) : sel(0, 1, 2, 3); // UNVERIFIED: Mesa r300_texture.c:161-176
     default: return sel(2, 1, 0, 3);
@@ -291,6 +334,20 @@ inline uint32_t tx_border(PipeFmt f, const float* rgba, bool dxt_swizzle, bool r
     case PipeFmt::kB4G4R4A4Unorm: return q(2, 4) | q(1, 4) << 4 | q(0, 4) << 8 | q(3, 4) << 12;
     case PipeFmt::kR8Unorm: return q(0, 8);
     case PipeFmt::kR8G8Unorm: return q(0, 8) | q(1, 8) << 8;
+    // ATI1N: 4 bits in Y of a 4_4_4_4 word, signed as v / 2 (+ 1 below 0); ATI2N: 8_8_8_8 (UNVERIFIED: Mesa
+    // r300_state_derived.c:678-700)
+    case PipeFmt::kBc4Unorm: case PipeFmt::kBc4Snorm: {
+        const float v = f == PipeFmt::kBc4Snorm ? (c[0] < 0.0f ? c[0] * 0.5f + 1.0f : c[0] * 0.5f) : c[0];
+        return static_cast<uint32_t>(fm::clamp(v + 1.0f / 32.0f, 0.0f, 1.0f) * 15.0f) << 4;
+    }
+    case PipeFmt::kBc5Unorm: return q(0, 8) | q(1, 8) << 8;
+    case PipeFmt::kBc5Snorm: {
+        auto s8 = [&c](uint32_t i) { return static_cast<uint32_t>(fm::iround(fm::clamp(c[i], -1.0f, 1.0f) * 127.0f)) & 255u; };
+        return s8(0) | s8(1) << 8;
+    }
+    // floats: the program substitutes the border (fs::Key::femu)
+    case PipeFmt::kR16Float: case PipeFmt::kR16G16Float: case PipeFmt::kR16G16B16A16Float: case PipeFmt::kR32Float: case PipeFmt::kR32G32Float:
+    case PipeFmt::kR32G32B32A32Float: return 0u;
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm: case PipeFmt::kBc1Srgb: case PipeFmt::kBc2Srgb: case PipeFmt::kBc3Srgb:
         if (!dxt_swizzle) return q(0, 8) | q(1, 8) << 8 | q(2, 8) << 16 | q(3, 8) << 24;
         [[fallthrough]];
@@ -322,12 +379,45 @@ inline void tx_levels(const pipe::TexBinding& b, uint32_t& first, uint32_t& last
     last = last < end ? last : end, last = last > first ? last : first;
 }
 
+// Levels of a binding the program filters itself (fs::Key::femu): from the base to the last, the LOD clamps in the program
+inline void tx_levels_emu(const pipe::TexBinding& b, uint32_t& first, uint32_t& last) {
+    const pipe::Texture& t = b.tex;
+    const uint32_t top = t.levels - 1u;
+    first = t.base_level < top ? t.base_level : top, last = first;
+    if (b.samp.mip != abi::PipeMipFilter::kNone && t.target != PipeTexTarget::kRect) last = t.max_level < top ? t.max_level : top;
+    last = last > first ? last : first;
+}
+
+// fs::Key::femu of a binding: floats with a linear filter or taps of the border; 0 where the TX point samples alone
+inline uint16_t float_emu(const pipe::TexBinding& b) {
+    if (!float_fmt(b.tex.fmt)) return 0;
+    const pipe::Sampler& s = b.samp;
+    uint32_t first, last;
+    tx_levels_emu(b, first, last);
+    const uint32_t mip = first != last ? static_cast<uint32_t>(s.mip) : 0u;
+    const bool lin = s.mag == abi::PipeFilter::kLinear || s.min == abi::PipeFilter::kLinear || mip == 2u;
+    const uint32_t axes = b.tex.target == PipeTexTarget::k1D ? 1u : b.tex.target == PipeTexTarget::k3D ? 3u : 2u;
+    uint32_t border = 0, clamp = 0;
+    for (uint32_t k = 0; k < axes; ++k) {
+        border |= (s.wrap[k] == abi::PipeWrap::kClampToBorder ? 1u : 0u) << k;
+        clamp |= (s.wrap[k] == abi::PipeWrap::kClamp ? 1u : 0u) << k;
+    }
+    if (!lin && !border) return 0;
+    uint32_t wraps = 0;
+    for (uint32_t k = 0; k < 2 && b.tex.target == PipeTexTarget::kCube; ++k)
+        wraps |= (s.wrap[k] == abi::PipeWrap::kRepeat ? fs::kFeRepeat : s.wrap[k] == abi::PipeWrap::kMirroredRepeat ? fs::kFeMirror
+                  : s.wrap[k] == abi::PipeWrap::kMirrorClampToEdge ? fs::kFeMirrorEdge : fs::kFeEdge) << (fs::kFeWrapShift + 2 * k);
+    return static_cast<uint16_t>(wraps | fs::kFeOn | (s.mag == abi::PipeFilter::kLinear ? fs::kFeMagLin : 0u) |
+                                 (s.min == abi::PipeFilter::kLinear ? fs::kFeMinLin : 0u) | mip << fs::kFeMipShift |
+                                 border << fs::kFeBorderShift | clamp << fs::kFeClampShift);
+}
+
 // npot_mips: NPOT textures with levels (`set npotmip`)
-inline bool texture_ok(const pipe::TexBinding& b, uint32_t max_dim, bool npot_mips) {
+inline bool texture_ok(const pipe::TexBinding& b, uint32_t max_dim, bool npot_mips, bool r500) {
     const pipe::Texture& t = b.tex;
     const bool rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D, cube = t.target == PipeTexTarget::kCube;
-    if (t.stencil || (depth_fmt(t.fmt) && (volume || cube))) return false;
-    if (!sampled_fmt(t.fmt) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
+    if (t.stencil || t.samples > 1 || (depth_fmt(t.fmt) && (volume || cube))) return false; // subsample buffers are no textures
+    if (!sampled_fmt(t.fmt, r500) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
     if (t.tiling) return t.tiling == kTilingMacroMicro && !volume;
     if (!t.driver_layout) return false;
     if (rect || (pow2(t.width) && pow2(t.height))) return true;
@@ -342,13 +432,24 @@ struct TexRegs {
 };
 
 // The registers of a binding; base: the GPU address of video memory; raw: a depth format's depth in all components,
-// without the swizzle, for a program's depth compare
-inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t base, bool rv350, bool r400_up, bool r500, bool raw = false) {
+// without the swizzle, for a program's depth compare; emu: the program filters (fs::Key::femu), the unit point samples
+// the texels it asks for: edges for borders, levels by explicit LOD without bias
+inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t base, bool rv350, bool r400_up, bool r500, bool raw = false,
+                            bool emu = false) {
     const pipe::Texture& t = b.tex;
-    const pipe::Sampler& s = b.samp;
+    pipe::TexBinding eb;
+    if (emu) {
+        eb = b;
+        for (abi::PipeWrap& w : eb.samp.wrap)
+            if (w == abi::PipeWrap::kClampToBorder || w == abi::PipeWrap::kClamp) w = abi::PipeWrap::kClampToEdge;
+        eb.samp.min = eb.samp.mag = abi::PipeFilter::kNearest, eb.samp.lod_bias = 0.0f;
+        if (eb.samp.mip == abi::PipeMipFilter::kLinear) eb.samp.mip = abi::PipeMipFilter::kNearest;
+    }
+    const pipe::Sampler& s = emu ? eb.samp : b.samp;
     const bool cube = t.target == PipeTexTarget::kCube, volume = t.target == PipeTexTarget::k3D;
     uint32_t first, last;
-    tx_levels(b, first, last);
+    if (emu) tx_levels_emu(b, first, last);
+    else tx_levels(b, first, last);
     pipe::Texture lt = t;
     if (t.tiling) lt.levels = 1;
     const Layout layout(lt, rv350);
@@ -358,7 +459,8 @@ inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t b
     const uint32_t mipf = !mip ? 0u : s.mip == abi::PipeMipFilter::kLinear ? 2u : 1u;
     auto filt = [](abi::PipeFilter f) { return f == abi::PipeFilter::kLinear ? 2u : 1u; };
     TexRegs r{};
-    r.filter0 = tx_wrap(b, 0, nearest) | tx_wrap(b, 1, nearest) << 3 | tx_wrap(b, 2, nearest) << 6 | filt(s.mag) << 9 |
+    const pipe::TexBinding& wb = emu ? eb : b;
+    r.filter0 = tx_wrap(wb, 0, nearest) | tx_wrap(wb, 1, nearest) << 3 | tx_wrap(wb, 2, nearest) << 6 | filt(s.mag) << 9 |
                 filt(tnl::min_filter(s)) << 11 | mipf << 13 | unit << 28;
     const int32_t bias = fm::iround(fm::clamp(s.lod_bias, -16.0f, 15.96875f) * 32.0f);
     r.filter1 = (static_cast<uint32_t>(bias) & 0x3ffu) << 3;
@@ -397,15 +499,21 @@ inline uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha) {
     if (f == F::kSrcAlphaSaturate) return 42u;
     return i <= static_cast<uint32_t>(F::kOneMinusDstAlpha) ? 32u + i : 33u + i; // constants at 43 to 46
 }
-inline uint32_t blend_fcn(abi::PipeBlendEq e) {
-    constexpr uint8_t kFcn[5] = {0, 2, 6, 4, 5}; // add, src - dst, dst - src, min, max: all clamped
-    return kFcn[static_cast<uint32_t>(e) % 5u];
+// float targets: the functions without clamp (r5xx RB3D_BLENDCNTL.COMB_FCN)
+inline uint32_t blend_fcn(abi::PipeBlendEq e, bool unclamped = false) {
+    constexpr uint8_t kFcn[2][5] = {{0, 2, 6, 4, 5}, {1, 3, 7, 4, 5}}; // add, src - dst, dst - src, min, max
+    return kFcn[unclamped][static_cast<uint32_t>(e) % 5u];
 }
-inline uint32_t blend_word(abi::PipeBlendFactor src, abi::PipeBlendFactor dst, abi::PipeBlendEq eq, bool dst_alpha) {
-    return blend_fcn(eq) << 12 | blend_factor(src, dst_alpha) << 16 | blend_factor(dst, dst_alpha) << 24;
+inline uint32_t blend_word(abi::PipeBlendFactor src, abi::PipeBlendFactor dst, abi::PipeBlendEq eq, bool dst_alpha, bool unclamped = false) {
+    return blend_fcn(eq, unclamped) << 12 | blend_factor(src, dst_alpha) << 16 | blend_factor(dst, dst_alpha) << 24;
 }
 
-// US_OUT_FMT of a target: C4_8 with the components in memory order
-inline uint32_t us_out_fmt(PipeFmt) { return kUsOutBgra8; }
+// RB3D_COLOR_CHANNEL_MASK of GL's mask (red bit 0): BLUE_MASK to ALPHA_MASK are C0 to C3 in memory, R, G, B, A of
+// the float targets (UNVERIFIED: the r5xx manual names the bits by colour only)
+inline uint32_t channel_mask(uint32_t m, PipeFmt f) { return float_target(f) ? m & 15u : (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u); }
+// US_OUT_FMT of a target: C4_8, C4_16_FP or C4_32_FP with the components in memory order
+inline uint32_t us_out_fmt(PipeFmt f) {
+    return f == PipeFmt::kR16G16B16A16Float ? kUsOutRgba16f : f == PipeFmt::kR32G32B32A32Float ? kUsOutRgba32f : kUsOutBgra8;
+}
 
 } // namespace fb::r300

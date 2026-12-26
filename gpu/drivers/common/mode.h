@@ -39,6 +39,7 @@ struct EdidInfo {
     uint32_t max_clock = 0;     // kHz from the range limits descriptor, 0 if absent
     uint32_t min_vhz = 0, max_vhz = 0, min_hkhz = 0, max_hkhz = 0;
     uint8_t revision = 0;
+    uint8_t pcm_rates = 0; // 16-bit stereo PCM the sink plays: 32, 44.1, 48, 88.2, 96, 176.4, 192 kHz from bit 0 on
     bool valid = false, digital = false, hdmi = false, has_range = false, cvt_std = false;
 };
 

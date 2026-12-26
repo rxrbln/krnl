@@ -35,7 +35,7 @@ int32_t read_in_batch(abi::IoRing& ring, uint32_t shm, const char* path, uint32_
     for (const abi::Sqe& s : sq) usr::ring_push(ring, s);
     int32_t result = abi::kErrIo;
     for (int done = 0; done < 3;) {
-        abi::sys_ring_enter(&ring, 0);
+        if (const intptr_t r = usr::ring_enter(ring); r < 0) return static_cast<int32_t>(r);
         for (abi::Cqe c; usr::ring_pop_cqe(ring, c); ++done) if (c.user_data == 2) result = c.result;
     }
     return result;
@@ -100,6 +100,112 @@ extern "C" int main(int argc, char** argv) {
         const int32_t r = fd < 0 ? fd : usr::ring_call(ring, wr);
         return printf("write: %d\n", r), r < 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "ringro")) { // <file>: a ring whose completions fall on a read-only page
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+        uint64_t va = 0;
+        abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, 0, 0, 2u * page, abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 1);
+        map.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(ring, map) != 0 || !va) return printf("ringro: no map\n"), 1;
+        abi::Sqe unmap = usr::make_sqe(abi::OpCode::kUnmap, 0, va + page, page, 0, 2);
+        abi::Sqe ro = usr::make_sqe(abi::OpCode::kMap, 0, va + page, page, abi::kProtRead | abi::kMapLazy, 3);
+        uint64_t ro_va = 0;
+        ro.aux[0] = reinterpret_cast<uintptr_t>(&ro_va);
+        if (usr::ring_call(ring, unmap) != 0 || usr::ring_call(ring, ro) != 0 || ro_va != va + page) return printf("ringro: no read-only page\n"), 1;
+        auto* odd = reinterpret_cast<abi::IoRing*>(va + page - offsetof(abi::IoRing, cq));
+        usr::ring_init(*odd);
+        const int fd = ::open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return printf("ringro: no file\n"), 1;
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>("x"), 1, 0, 4);
+        wr.flags = abi::kSqeFlagWaitReply;
+        usr::ring_push(*odd, wr);
+        intptr_t res[3]{};
+        for (intptr_t& r : res) r = abi::sys_ring_enter(odd, 0); // a call that blocks for the server is entered twice
+        ::close(fd);
+        struct stat st {};
+        const bool there = ::stat(argv[2], &st) == 0;
+        printf("ringro: enter %d %d %d, the write ran %lld times\n", static_cast<int>(res[0]), static_cast<int>(res[1]), static_cast<int>(res[2]),
+               there ? static_cast<long long>(st.st_size) : -1ll);
+        return !there || st.st_size != 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "ringwait")) { // <block|signal|ipc> [file]: each entry returns the completions it posted
+        static abi::IoRing ring;
+        static volatile sig_atomic_t got;
+        usr::ring_init(ring);
+        const bool sig = !strcmp(argv[2], "signal"), ipc = !strcmp(argv[2], "ipc");
+        int p[2] = {-1, -1};
+        const int null_fd = ::open("/dev/null", O_WRONLY);
+        const int rfd = ipc ? (argc == 4 ? ::open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1) : (pipe(p) == 0 ? p[0] : -1);
+        if (null_fd < 0 || rfd < 0) return printf("ringwait: no files\n"), 1;
+        if (sig) signal(SIGALRM, [](int) { got = 1; });
+        const pid_t self = getpid();
+        if (!ipc && fork() == 0) { // the read waits for this child
+            usleep(200000);
+            if (sig) kill(self, SIGALRM), usleep(200000);
+            _exit(::write(p[1], "z", 1) == 1 ? 0 : 1);
+        }
+        static char buf[4];
+        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(null_fd), reinterpret_cast<uintptr_t>("w"), 1, 0, 1));
+        // ipc: a write that waits for the file server's reply
+        abi::Sqe rd = usr::make_sqe(ipc ? abi::OpCode::kWrite : abi::OpCode::kRead, static_cast<uint32_t>(rfd),
+                                    reinterpret_cast<uintptr_t>(ipc ? "x" : buf), 1, 0, 2);
+        if (ipc) rd.flags = abi::kSqeFlagWaitReply;
+        usr::ring_push(ring, rd);
+        int entries = 0, wrong = 0;
+        int32_t read_res = abi::kErrAgain;
+        while (read_res == abi::kErrAgain && entries < 64) { // a read that has to wait completes with kErrAgain, then is made again
+            const uint32_t cq0 = ring.cq_tail;
+            const intptr_t r = abi::sys_ring_enter(&ring, 0);
+            const uint32_t posted = ring.cq_tail - cq0;
+            if (entries < 4) printf("ringwait: enter %d, %u posted%s\n", static_cast<int>(r), posted, got ? ", after the handler" : "");
+            wrong += r != static_cast<intptr_t>(posted);
+            ++entries;
+            for (; ring.cq_head != ring.cq_tail; ++ring.cq_head)
+                if (ring.cq[ring.cq_head & abi::kRingMask].user_data == 2) read_res = ring.cq[ring.cq_head & abi::kRingMask].result;
+            if (read_res == abi::kErrAgain) usr::ring_push(ring, rd);
+        }
+        if (!ipc) wait(nullptr);
+        printf("ringwait %s: %d entries, %d wrong, read %d%s\n", argv[2], entries, wrong, static_cast<int>(read_res), sig && !got ? ", no signal" : "");
+        return wrong != 0 || read_res != 1 || (sig && !got);
+    }
+    if (argc == 2 && !strcmp(argv[1], "outro")) { // results that go to a read-only page: the call fails before its effect
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+        const auto map = [&](uint64_t at, uint32_t prot, uint64_t out) {
+            abi::Sqe m = usr::make_sqe(abi::OpCode::kMap, 0, at, page, prot | abi::kMapLazy, 1);
+            m.aux[0] = out;
+            return usr::ring_call(ring, m);
+        };
+        uint64_t ro = 0, fixed = 0, got = 0;
+        if (map(0, abi::kProtRead, reinterpret_cast<uintptr_t>(&ro)) != 0 || map(0, abi::kProtRead | abi::kProtWrite, reinterpret_cast<uintptr_t>(&fixed)) != 0 ||
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, fixed, page, 0, 2)) != 0) return printf("outro: no pages\n"), 1;
+        // kMap at a fixed address: no mapping stays there
+        const int32_t map_bad = map(fixed, abi::kProtRead | abi::kProtWrite, ro);
+        const int32_t map_again = map(fixed, abi::kProtRead | abi::kProtWrite, reinterpret_cast<uintptr_t>(&got));
+        // kRemap of it: it keeps its size
+        abi::Sqe r = usr::make_sqe(abi::OpCode::kRemap, 0, fixed, page, 0, 3);
+        r.aux[0] = 2u * page;
+        r.aux[1] = ro;
+        const int32_t remap_bad = usr::ring_call(ring, r);
+        r.aux[1] = reinterpret_cast<uintptr_t>(&got);
+        const int32_t remap_again = usr::ring_call(ring, r);
+        // a socket read, the id of a passed SHM to the read-only page: the byte stays
+        int32_t s[2] = {-1, -1};
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSocketPair, 0, reinterpret_cast<uintptr_t>(s), sizeof(s), 0, 4)) != 0 ||
+            ::write(s[0], "x", 1) != 1) return printf("outro: no socket\n"), 1;
+        static char c;
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(s[1]), reinterpret_cast<uintptr_t>(&c), 1, 0, 5);
+        rd.aux[0] = ro;
+        const int32_t read_bad = usr::ring_call(ring, rd);
+        rd.aux[0] = 0;
+        // a second byte, so a lost first one shows as "y" instead of a read that waits
+        if (::write(s[0], "y", 1) != 1) return printf("outro: no socket\n"), 1;
+        const int32_t read_again = usr::ring_call(ring, rd);
+        printf("outro: map %d %d, remap %d %d, read %d %d %c\n", map_bad, map_again, remap_bad, remap_again, read_bad, read_again, c);
+        return !(map_bad < 0 && map_again == 0 && remap_bad < 0 && remap_again == 0 && read_bad < 0 && read_again == 1 && c == 'x');
+    }
     if (argc == 2 && !strcmp(argv[1], "caps")) { // its own caps, as /proc shows them
         char path[32], text[512];
         snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(getpid()));
@@ -107,6 +213,36 @@ extern "C" int main(int argc, char** argv) {
         const ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
         const char* caps = n > 0 ? (text[n] = '\0', strstr(text, " caps=")) : nullptr;
         return caps ? printf("%.*s\n", static_cast<int>(strcspn(caps + 1, " ")), caps + 1), 0 : 1;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "noswap")) { // <program> <arguments>...: that program, its pages never swapped out
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        struct stat st{};
+        const int efd = open(argv[2], O_RDONLY);
+        if (efd < 0 || fstat(efd, &st) != 0) return 1;
+        char* elf = static_cast<char*>(malloc(static_cast<size_t>(st.st_size)));
+        for (off_t at = 0; elf && at < st.st_size;) {
+            const ssize_t got = read(efd, elf + at, static_cast<size_t>(st.st_size - at));
+            if (got <= 0) return 1;
+            at += got;
+        }
+        close(efd);
+        size_t len = 0;
+        for (int i = 2; i < argc; ++i) len += strlen(argv[i]) + 1;
+        char* args = static_cast<char*>(malloc(len));
+        if (!elf || !args) return 1;
+        for (int i = 2, at = 0; i < argc; ++i) {
+            const size_t n = strlen(argv[i]) + 1;
+            memcpy(args + at, argv[i], n);
+            at += static_cast<int>(n);
+        }
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(elf), static_cast<uint32_t>(st.st_size),
+                                    abi::kSpawnElfBuf | abi::kSpawnArgv | abi::kSpawnNoSwap, 2);
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = len;
+        sp.aux[2] = abi::spawn_stdio(0, 1, 2);
+        const int32_t pid = usr::ring_call(ring, sp);
+        int status = 0;
+        return pid < 0 ? (printf("spawn: %d\n", pid), 1) : waitpid(pid, &status, 0) == pid ? WEXITSTATUS(status) : 1;
     }
     if (argc >= 4 && !strcmp(argv[1], "mask")) { // <caps> <command of usertest>...: that in a child with at most these caps
         static abi::IoRing ring;

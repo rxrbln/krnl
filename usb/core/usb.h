@@ -217,6 +217,8 @@ struct UsbHcd {
     abi::IoRing* ring = nullptr;
     UsbPipe*    pipes = nullptr;
     uint64_t    dma_limit = 0x100000000ull; // end of the memory the controller can address
+    uint64_t    dma_offset = 0; // what the controller adds to a physical address
+    bool        dma_syncs = false; // the controller does not see the CPU caches: usb_dma_sync() around each transfer
 
     int32_t (*control_xfer)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t max_pkt,
                             const SetupPacket& setup, void* data, uint16_t len) = nullptr;
@@ -247,6 +249,8 @@ struct UsbHcd {
     bool    (*irq_enable)(UsbHcd* hcd, uint32_t irq) = nullptr;
     // Clears the interrupt; false when it was not this controller that raised one.
     bool    (*irq_ack)(UsbHcd* hcd) = nullptr;
+    // Optional: milliseconds after which a pipe has to be polled without an interrupt, ~0 = never
+    uint32_t (*due_ms)(UsbHcd* hcd) = nullptr;
     void    (*stop)(UsbHcd* hcd) = nullptr; // halts the controller and frees it
 };
 
@@ -284,8 +288,12 @@ inline SetupPacket make_setup(uint8_t bm, uint8_t req, uint16_t val, uint16_t id
 }
 
 // Zeroed, physically contiguous DMA memory below `limit`; freed blocks are kept for the next allocation.
-uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = ~0ull);
+uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = ~0ull, bool uncached = false);
 void      usb_dma_free(uintptr_t va);
+// Writes the CPU caches back and drops them: before the controller reads or writes the memory, and after it wrote.
+void      usb_dma_sync(const UsbHcd* hcd, uintptr_t va, uint32_t len);
+// Whether the kernel can do that on this machine
+bool      usb_dma_can_sync(abi::IoRing& ring);
 
 // Sets the endpoint fields of a pipe.
 void usb_pipe_endpoint(UsbPipe* p, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt);
@@ -312,14 +320,14 @@ bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out);
 
 // Host Controller Drivers (usb/hcd/)
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci = nullptr);
-UsbHcd* probe_dwc2_mmio(abi::IoRing& ring, uintptr_t mmio);
+UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci = nullptr, bool ingenic = false);
+UsbHcd* probe_dwc2_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci = nullptr);
+UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci = nullptr, bool ingenic = false);
 UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_xhci_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint64_t mmio_phys, uint32_t irq,
-                        const char* name = "xhci-usb", uint64_t mmio_size = 0x10000u);
+                        const char* name = "xhci-usb", uint64_t mmio_size = 0x10000u, uint64_t dma_offset = 0);
 UsbHcd* probe_dwc3_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 
 } // namespace usb

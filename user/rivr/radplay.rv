@@ -1,0 +1,767 @@
+// radplay: plays Reality AdLib Tracker 2 tunes (.rad, file format 2.1) on the FM synthesizer /dev/snd/opl3
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.io;
+import std.string;
+import std.bufio;
+import std.vector;
+import std.args;
+import std.errno;
+import std.time;
+
+// By the file format in the manual of the tracker (RAD.HTML)
+
+const isize CHANNELS = 9, LINES = 64, TRACKS = 128, INSTRUMENTS = 128, RIFFS = 10, OPERATORS = 4;
+const isize NONE = -1;
+const i32 KEY_OFF = 15, OCTAVE = 12;
+const i32 BASE_NOTE = 12, BASE_OCTAVE = 3;  // of a riff that is not transposed
+const i32 MAX_VOLUME = 64, MAX_DEPTH = 8;
+const i32 MIDI = 7;                         // as an algorithm
+const i32 LOWEST = 0x156, HIGHEST = 0x2ae;  // frequency numbers of the slides, an octave apart
+
+const i32 FX_UP = 1, FX_DOWN = 2, FX_TO_NOTE = 3, FX_TO_NOTE_VOLUME = 5, FX_VOLUME_SLIDE = 10, FX_VOLUME = 12;
+const i32 FX_JUMP = 13, FX_SPEED = 15, FX_IGNORE = 18, FX_MULTIPLIER = 22, FX_RIFF = 27, FX_TRANSPOSE = 29;
+const i32 FX_FEEDBACK = 30, FX_OPERATOR_VOLUME = 31;
+
+const [12]i32 FREQUENCY = [0x16b, 0x181, 0x198, 0x1b0, 0x1ca, 0x1e5, 0x202, 0x220, 0x241, 0x263, 0x287, 0x2ae];
+// The two chip channels of a tune's channel, bank in bit 8. The first has operators 2 and 3, the second 0 and 1.
+const [9]i32 CHANNEL_A = [0, 1, 2, 0x100, 0x101, 0x102, 6, 7, 8];
+const [9]i32 CHANNEL_B = [3, 4, 5, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108];
+// The operators that are heard, a bit for each, and whether each chip channel adds its two, by algorithm
+const [8]i32 HEARD = [1, 3, 1, 9, 5, 13, 15, 0];
+const [8]i32 ADDS_A = [0, 0, 0, 1, 0, 1, 1, 0];
+const [8]i32 ADDS_B = [0, 1, 0, 0, 0, 0, 1, 0];
+
+struct Instrument {
+    [2]i32 feedback, pan;
+    i32 algorithm, detune, volume, riff_speed;
+    isize riff;
+    [20]u8 ops;  // five registers of each operator
+}
+
+struct Note {
+    i32 key, octave, instrument, effect, value;
+    bool last;
+}
+
+struct Slide {
+    i32 pitch, volume, to_note;  // each tick
+    i32 speed, target, target_octave;
+
+    fn stop() {
+        pitch = 0;
+        volume = 0;
+        to_note = 0;
+    }
+}
+
+struct Riff {
+    Slide slide;
+    isize at, start;
+    i32 line, speed, wait, octave, key, instrument;
+}
+
+struct Channel {
+    Slide slide;
+    Riff own, called;  // the riff of the instrument, and the one an effect has started
+    i32 instrument, last_instrument, volume, up, down, frequency, octave;
+    bool release, press, pressed;
+}
+
+// A record of /dev/snd/opl3: OplWrite of abi/audio.h
+struct OplWrite {
+    u8 bank, reg, value, reserved;
+    u32 at_us;
+}
+
+fn i32 clamp(i32 v, i32 lo, i32 hi) return if (v < lo) lo else if (v > hi) hi else v;
+
+struct Tune {
+    *u8 bytes;
+    isize size;
+    *u8 error;
+    isize title, title_end;
+    i64 tick_us;
+    bool repeats;
+    Vec<OplWrite> out;
+
+    [128]Instrument instruments;
+    [128]isize tracks;
+    [90]isize riffs;
+    isize orders;
+    i32 order_count, first_speed;
+
+    [9]Channel channels;
+    [512]u8 regs;
+    [128]bool visited;
+    isize track;
+    i32 order, line, speed, wait, jump, depth;
+
+    // --- File ---
+
+    // What is behind the end is the last note of the last line, which ends all loops.
+    fn i32 byte(isize at) return if (at >= 0 && at < size) bytes[at] as i32 else 0x80;
+    fn isize word(isize at) return (byte(at) | byte(at + 1) << 8) as isize;
+
+    // A track with its length in front. Returns the place behind it.
+    fn isize check_track(isize at, bool channel_riff) {
+        isize end = at + 2 + word(at), p = at + 2;
+        if end > size {
+            error = "file is truncated";
+            return end;
+        }
+        i32 line_id = 0;
+        while (line_id & 0x80) == 0 && p < end {
+            line_id = byte(p);
+            p += 1;
+            if ((line_id & 0x7f) >= LINES as i32) error = "bad line number";
+            Note n;
+            while !n.last && p < end {
+                if (!channel_riff && (byte(p) & 15) >= CHANNELS as i32) error = "bad channel number";
+                i32 unused = 0;
+                p = read_note(p, &n, &unused);
+                if (n.key == 13 || n.key == 14 || n.instrument >= INSTRUMENTS as i32) error = "bad note";
+                if (channel_riff) n.last = true;
+            }
+            if (!n.last) error = "track is truncated";
+        }
+        if (p != end || (line_id & 0x80) == 0) error = "bad track length";
+        end
+    }
+
+    fn bool load(*u8 data, isize n) {
+        bytes = data;
+        size = n;
+        *u8 magic = "RAD by REALiTY!!";
+        for (isize i = 0; i < 16; i += 1)
+            if (byte(i) != magic[i] as i32) error = "not a RAD tune";
+        if (error == null && byte(16) != 0x21) error = "not of file format 2.1";
+        if (error != null) return false;
+
+        i32 flags = byte(17);
+        isize p = 18;
+        first_speed = flags & 0x1f;
+        i64 hz = 50;
+        if (flags & 0x20) != 0 {
+            hz = word(p) as i64 * 2 / 5;
+            p += 2;
+            if hz == 0 {
+                error = "bad tempo";
+                return false;
+            }
+        }
+        tick_us = if ((flags & 0x40) != 0) 54925 else 1000000 / hz;  // slow: the 18.2 Hz of a PC's timer
+        title = p;
+        while (p < size && byte(p) >= ' ' as i32) p += 1;
+        title_end = p;
+        while (p < size && byte(p) != 0) p += 1;
+        p += 1;
+
+        while p < size && byte(p) != 0 && error == null {
+            *Instrument in = &instruments[(byte(p) & 0x7f) as isize];
+            p += 2 + byte(p + 1) as isize;
+            i32 head = byte(p);
+            in.algorithm = head & 7;
+            in.pan[0] = head >> 3 & 3;
+            in.pan[1] = head >> 5 & 3;
+            if in.algorithm == MIDI {
+                p += 7;
+            } else {
+                in.feedback[0] = byte(p + 1) & 15;
+                in.feedback[1] = byte(p + 1) >> 4;
+                in.detune = byte(p + 2) >> 4;
+                in.riff_speed = byte(p + 2) & 15;
+                in.volume = byte(p + 3);
+                for (isize i = 0; i < 20; i += 1) in.ops[i] = byte(p + 4 + i) as u8;
+                p += 24;
+            }
+            in.riff = NONE;
+            if (head & 0x80) != 0 {
+                in.riff = p + 2;
+                p = check_track(p, false);
+            }
+        }
+        p += 1;
+
+        order_count = byte(p);
+        orders = p + 1;
+        p = orders + order_count as isize;
+        if (error == null && (order_count == 0 || order_count > 128 || p > size)) error = "bad order list";
+        for (i32 i = 0; error == null && i < order_count; i += 1) {
+            i32 o = byte(orders + i as isize);
+            if (o >= 0x80 && (o & 0x7f) >= order_count) error = "bad jump in the order list";
+        }
+        for (isize i = 0; i < TRACKS; i += 1) tracks[i] = NONE;
+        for (isize i = 0; i < RIFFS * CHANNELS; i += 1) riffs[i] = NONE;
+        while p < size && byte(p) < 100 && error == null {
+            tracks[byte(p) as isize] = p + 3;
+            p = check_track(p + 1, false);
+        }
+        p += 1;
+        while p < size && byte(p) >> 4 < RIFFS as i32 && error == null {
+            isize channel = (byte(p) & 15) as isize;
+            if channel == 0 || channel > CHANNELS {
+                error = "bad riff number";
+                break;
+            }
+            riffs[(byte(p) >> 4) as isize * CHANNELS + channel - 1] = p + 3;
+            p = check_track(p + 1, true);
+        }
+        if (error == null && p >= size) error = "file is truncated";
+        error == null
+    }
+
+    // --- Chip ---
+
+    fn set(i32 reg, i32 value) {
+        regs[reg as isize] = value as u8;
+        OplWrite w = { (reg >> 8) as u8, reg as u8, value as u8, 0, 0 };
+        out.push(w);
+    }
+
+    fn i32 get(i32 reg) return regs[reg as isize] as i32;
+
+    fn i32 operator_reg(isize c, isize op) {
+        i32 ch = if (op < 2) CHANNEL_B[c] else CHANNEL_A[c];
+        i32 local = ch & 0xff;
+        (ch & 0x100) + local / 3 * 8 + local % 3 + (if ((op & 1) == 0) 3 else 0)
+    }
+
+    // --- Playing ---
+
+    fn start() {
+        for (i32 reg = 0x20; reg < 0xf6; reg += 1) {
+            i32 v = if (reg >= 0x60 && reg < 0xa0) 0xff else 0;  // envelopes fall at once
+            set(reg, v);
+            set(reg + 0x100, v);
+        }
+        set(1, 0x20);     // other waves than a sine
+        set(8, 0);
+        set(0xbd, 0);     // no drums
+        set(0x104, 0);    // all channels have two operators
+        set(0x105, 1);    // OPL3
+        for (isize i = 0; i < 128; i += 1) visited[i] = false;
+        for (isize i = 0; i < CHANNELS; i += 1) {
+            Channel fresh;
+            channels[i] = fresh;
+        }
+        repeats = false;
+        speed = first_speed;
+        wait = 1;
+        order = 0;
+        line = 0;
+        depth = 0;
+        track = next_track();
+    }
+
+    // Returns whether the tune begins to repeat
+    fn bool tick() {
+        for (isize c = 0; c < CHANNELS; c += 1) {
+            tick_riff(c, &channels[c].own, false);
+            tick_riff(c, &channels[c].called, true);
+        }
+        play_line();
+        for (isize c = 0; c < CHANNELS; c += 1) {
+            slide(c, &channels[c].own.slide);
+            slide(c, &channels[c].called.slide);
+            slide(c, &channels[c].slide);
+        }
+        repeats
+    }
+
+    fn isize read_note(isize at, *Note n, *i32 last_instrument) {
+        i32 head = byte(at);
+        isize p = at + 1;
+        Note fresh;
+        *n = fresh;
+        n.last = (head & 0x80) != 0;
+        if (head & 0x40) != 0 {
+            i32 v = byte(p);
+            p += 1;
+            n.key = v & 15;
+            n.octave = v >> 4 & 7;
+            if (v >= 0x80) n.instrument = *last_instrument;
+        }
+        if (head & 0x20) != 0 {
+            n.instrument = byte(p);
+            p += 1;
+            *last_instrument = n.instrument;
+        }
+        if (head & 0x10) != 0 {
+            n.effect = byte(p);
+            n.value = byte(p + 1);
+            p += 2;
+        }
+        p
+    }
+
+    fn isize next_track() {
+        if (order >= order_count) order = 0;
+        i32 t = byte(orders + order as isize);
+        if t >= 0x80 {
+            order = t & 0x7f;
+            t = byte(orders + order as isize) & 0x7f;
+        }
+        if (visited[order as isize]) repeats = true;
+        visited[order as isize] = true;
+        tracks[t as isize]
+    }
+
+    // The place of a line, or of the first one behind it. single: a riff of a channel, which has one note on a line
+    fn isize find_line(isize start, i32 wanted, bool single) {
+        isize p = start;
+        i32 id = byte(p);
+        while (id & 0x7f) < wanted {
+            if ((id & 0x80) != 0) return NONE;
+            p += 1;
+            Note n;
+            i32 unused = 0;
+            while !n.last {
+                p = read_note(p, &n, &unused);
+                if (single) n.last = true;
+            }
+            id = byte(p);
+        }
+        p
+    }
+
+    fn play_line() {
+        wait = (wait - 1) & 0xff;  // a speed of 0 stands still for 256 ticks
+        if (wait > 0) return;
+        wait = speed;
+        for (isize c = 0; c < CHANNELS; c += 1) channels[c].slide.stop();
+        jump = -1;
+        if track != NONE && (byte(track) & 0x7f) <= line {
+            bool last_line = byte(track) >= 0x80;
+            isize p = track + 1;
+            Note n;
+            while !n.last {
+                isize c = (byte(p) & 15) as isize;
+                p = read_note(p, &n, &channels[c].last_instrument);
+                play(c, &n, null, false, 0);
+            }
+            track = if (last_line) NONE else p;
+        }
+        line += 1;
+        if line >= LINES as i32 || jump >= 0 {
+            line = if (jump >= 0) jump else 0;
+            order += 1;
+            track = next_track();
+        }
+    }
+
+    fn transpose(*Note n, *Riff r) {
+        if (n.key < 1 || n.key > OCTAVE) return;
+        n.octave = clamp(n.octave + r.octave - BASE_OCTAVE, 0, 7);
+        n.key += r.key - BASE_NOTE;
+        if n.key < 1 {
+            if n.octave > 0 {
+                n.key += OCTAVE;
+                n.octave -= 1;
+            } else {
+                n.key = 1;
+            }
+        }
+    }
+
+    fn tick_riff(isize c, *Riff r, bool called) {
+        if r.wait == 0 {
+            r.slide.stop();
+            return;
+        }
+        r.wait -= 1;
+        if (r.wait > 0) return;
+        r.wait = r.speed;
+        i32 now = r.line;
+        r.line += 1;
+        if (r.line >= LINES as i32) r.wait = 0;
+        r.slide.stop();
+
+        isize p = r.at;
+        if p != NONE && (byte(p) & 0x7f) == now {
+            bool last_line = byte(p) >= 0x80;
+            p += 1;
+            Note n;
+            while !n.last {
+                // The columns of an instrument's riff are more effects for its operators.
+                i32 column = byte(p) & 15;
+                p = read_note(p, &n, &r.instrument);
+                if (called) n.last = true;
+                if (called || n.effect != FX_IGNORE) transpose(&n, r);
+                play(c, &n, r, !called, if (column > 0) ((column - 1) & 3) as isize else 0);
+            }
+            if (last_line) p = NONE;
+            r.at = p;
+        }
+        // A jump on the next line takes no time.
+        if p != NONE && (byte(p) & 0x7f) == r.line {
+            Note n;
+            i32 unused = 0;
+            read_note(p + 1, &n, &unused);
+            if n.effect == FX_JUMP && n.value < LINES as i32 {
+                r.line = n.value;
+                r.at = find_line(r.start, n.value, called);
+            }
+        }
+    }
+
+    fn bool start_riff(isize c, *Riff r, isize at, i32 riff_speed, *Note n, bool may_transpose) {
+        r.at = at;
+        r.start = at;
+        r.line = 0;
+        r.speed = riff_speed;
+        r.instrument = 0;
+        bool transposes = may_transpose && n.key >= 1 && n.key <= OCTAVE;
+        r.octave = if (transposes) n.octave else BASE_OCTAVE;
+        r.key = if (transposes) n.key else BASE_NOTE;
+        r.wait = 1;
+        transposes
+    }
+
+    // r: the riff that the note is from, or null
+    fn play(isize c, *Note n, *Riff r, bool own, isize op) {
+        if (depth >= MAX_DEPTH) return;  // riffs that start each other
+        depth += 1;
+        play_note(c, n, r, own, op);
+        depth -= 1;
+    }
+
+    fn play_note(isize c, *Note n, *Riff r, bool own, isize op) {
+        *Channel ch = &channels[c];
+        *Slide s = if (r != null) &r.slide else &ch.slide;
+        if n.effect == FX_TO_NOTE {
+            if n.key >= 1 && n.key <= OCTAVE {
+                s.target_octave = n.octave;
+                s.target = FREQUENCY[(n.key - 1) as isize];
+            }
+            slide_to_note(ch, s, n.value);
+            return;
+        }
+
+        bool transposes = false;
+        if n.instrument > 0 {
+            bool other = n.instrument != ch.instrument;
+            ch.instrument = n.instrument;
+            *Instrument in = &instruments[n.instrument as isize];
+            if (in.algorithm == MIDI) return;
+            load_instrument(c, in);
+            ch.release = true;
+            ch.press = true;
+            ch.own.slide.stop();
+            if !own || other {
+                ch.own.wait = 0;
+                if in.riff > 0 && in.riff_speed > 0 {
+                    transposes = start_riff(c, &ch.own, in.riff, in.riff_speed, n, true);
+                    tick_riff(c, &ch.own, false);
+                }
+            }
+        }
+        if n.effect == FX_RIFF || n.effect == FX_TRANSPOSE {
+            ch.called.slide.stop();
+            ch.called.wait = 0;
+            i32 column = n.value % 10;
+            isize at = if (column > 0 && n.value < 100) riffs[(n.value / 10) as isize * CHANNELS + column as isize - 1] else NONE;
+            ch.called.at = at;
+            if at != NONE {
+                if (start_riff(c, &ch.called, at, speed, n, n.effect == FX_TRANSPOSE)) transposes = true;
+                tick_riff(c, &ch.called, true);
+            }
+        }
+        if !transposes && n.key > 0 {
+            if (n.key == KEY_OFF) ch.release = true;
+            if (instruments[ch.instrument as isize].algorithm != MIDI) sound(c, n.octave, n.key);
+        }
+
+        switch n.effect {
+        case FX_VOLUME:
+            set_volume(c, n.value);
+        case FX_SPEED:
+            if r != null {
+                r.speed = n.value;
+                r.wait = n.value;
+            } else {
+                speed = n.value;
+                wait = n.value;
+            }
+        case FX_UP:
+            s.pitch = n.value;
+        case FX_DOWN:
+            s.pitch = -n.value;
+        case FX_VOLUME_SLIDE, FX_TO_NOTE_VOLUME:
+            s.volume = if (n.value >= 50) 50 - n.value else n.value;
+            if (n.effect == FX_TO_NOTE_VOLUME) slide_to_note(ch, s, n.value);
+        case FX_JUMP:
+            if (r == null && n.value < LINES as i32) jump = n.value;
+        case FX_MULTIPLIER:
+            if own {
+                i32 reg = 0x20 + operator_reg(c, op);
+                set(reg, (get(reg) & 0xf0) | (n.value & 15));
+            }
+        case FX_OPERATOR_VOLUME:
+            if own {
+                i32 reg = 0x40 + operator_reg(c, op);
+                set(reg, (get(reg) & 0xc0) | (~n.value & 0x3f));
+            }
+        case FX_FEEDBACK:
+            if own && n.value < 20 {
+                i32 reg = 0xc0 + (if (n.value < 10) CHANNEL_B[c] else CHANNEL_A[c]);
+                set(reg, (get(reg) & 0x31) | (n.value % 10 & 7) << 1);
+            }
+        default:
+        }
+    }
+
+    fn load_instrument(isize c, *Instrument in) {
+        *Channel ch = &channels[c];
+        i32 alg = in.algorithm;
+        ch.volume = in.volume;
+        ch.up = (in.detune + 1) >> 1;
+        ch.down = in.detune >> 1;
+        if c < 6 { // the algorithms from 4 on are two channels with two operators each
+            i32 bit = 1 << c as i32;
+            set(0x104, (get(0x104) & ~bit) | (if (alg == 2 || alg == 3) bit else 0));
+        }
+        set(0xc0 + CHANNEL_A[c], ((in.pan[1] ^ 3) << 4 | in.feedback[1] << 1 | ADDS_A[alg as isize]) & 0xff);
+        set(0xc0 + CHANNEL_B[c], ((in.pan[0] ^ 3) << 4 | in.feedback[0] << 1 | ADDS_B[alg as isize]) & 0xff);
+        for (isize i = 0; i < OPERATORS; i += 1) {
+            i32 reg = operator_reg(c, i);
+            if alg < 2 && i >= 2 {
+                set(reg + 0x20, 0);
+                set(reg + 0x40, 0x3f);
+                set(reg + 0x60, 0);
+                set(reg + 0x80, 0xf0);
+                set(reg + 0xe0, 0);
+                continue;
+            }
+            *u8 v = &in.ops[i * 5];
+            i32 loud = ~(v[1] as i32) & 0x3f;
+            if ((HEARD[alg as isize] >> i as i32 & 1) != 0) loud = loud * in.volume / MAX_VOLUME;
+            set(reg + 0x20, v[0] as i32);
+            set(reg + 0x40, (v[1] as i32 & 0xc0) | (~loud & 0x3f));
+            set(reg + 0x60, v[2] as i32);
+            set(reg + 0x80, v[3] as i32);
+            set(reg + 0xe0, v[4] as i32);
+        }
+    }
+
+    fn set_volume(isize c, i32 v) {
+        *Channel ch = &channels[c];
+        ch.volume = clamp(v, 0, MAX_VOLUME);
+        if (ch.instrument == 0) return;
+        *Instrument in = &instruments[ch.instrument as isize];
+        for (isize i = 0; i < OPERATORS; i += 1) {
+            if ((HEARD[in.algorithm as isize] >> i as i32 & 1) == 0) continue;
+            i32 reg = 0x40 + operator_reg(c, i);
+            i32 loud = (~(in.ops[i * 5 + 1] as i32) & 0x3f) * ch.volume / MAX_VOLUME;
+            set(reg, (get(reg) & 0xc0) | (loud ^ 0x3f));
+        }
+    }
+
+    fn sound(isize c, i32 octave, i32 key) {
+        *Channel ch = &channels[c];
+        i32 a = CHANNEL_A[c], b = CHANNEL_B[c];
+        if ch.release {
+            ch.release = false;
+            ch.pressed = false;
+            set(0xb0 + a, get(0xb0 + a) & ~0x20);
+            set(0xb0 + b, get(0xb0 + b) & ~0x20);
+        }
+        if (key < 1 || key > OCTAVE) return;
+        bool both = ch.instrument > 0 && instruments[ch.instrument as isize].algorithm >= 2;
+        ch.frequency = FREQUENCY[(key - 1) as isize];
+        ch.octave = octave;
+        // Both chip channels are detuned, one up and one down.
+        i32 high = ch.frequency + ch.up, low = ch.frequency - ch.down;
+        if (both) set(0xa0 + a, low & 0xff);
+        set(0xa0 + b, high & 0xff);
+        if ch.press {
+            ch.press = false;
+            ch.pressed = true;
+        }
+        i32 on = octave << 2 | (if (ch.pressed) 0x20 else 0);
+        set(0xb0 + a, if (both) low >> 8 | on else 0);
+        set(0xb0 + b, high >> 8 | on);
+    }
+
+    // --- Slides ---
+
+    fn slide_to_note(*Channel ch, *Slide s, i32 value) {
+        if (value > 0) s.speed = value;
+        i32 far = (s.target_octave - ch.octave) * 0x1000 + s.target - ch.frequency;
+        s.to_note = if (far > 0) s.speed else if (far < 0) -s.speed else 0;
+    }
+
+    fn slide(isize c, *Slide s) {
+        if (s.pitch != 0) bend(c, s.pitch, null);
+        if (s.volume != 0) set_volume(c, channels[c].volume - s.volume);
+        if (s.to_note != 0) bend(c, s.to_note, s);
+    }
+
+    fn bend(isize c, i32 by, *Slide to) {
+        *Channel ch = &channels[c];
+        i32 f = ch.frequency + by, octave = ch.octave;
+        if f < LOWEST {
+            if octave > 0 {
+                octave -= 1;
+                f += HIGHEST - LOWEST;
+            } else {
+                f = LOWEST;
+            }
+        } else if f > HIGHEST {
+            if octave < 7 {
+                octave += 1;
+                f -= HIGHEST - LOWEST;
+            } else {
+                f = HIGHEST;
+            }
+        }
+        if to != null {
+            i32 past = (octave - to.target_octave) * 0x1000 + f - to.target;
+            if (by >= 0 && past >= 0) || (by < 0 && past <= 0) {
+                f = to.target;
+                octave = to.target_octave;
+            }
+        }
+        ch.frequency = f;
+        ch.octave = octave;
+        bend_chip(CHANNEL_B[c], f + ch.up, octave);
+        bend_chip(CHANNEL_A[c], f - ch.down, octave);
+    }
+
+    fn bend_chip(i32 chip, i32 f, i32 octave) {
+        set(0xa0 + chip, f & 0xff);
+        set(0xb0 + chip, (f >> 8 & 3) | octave << 2 | (get(0xb0 + chip) & 0xe0));
+    }
+}
+
+// --- Program ---
+
+const *u8 DEVICE = "/dev/snd/opl3";
+const isize BLOCK = 256;            // records of a write
+const i64 LATE_US = 25000;          // the server plays what is on time so much later
+const *u8 HEX = "0123456789abcdef";
+
+struct Opts {
+    bool dump, loop, quiet;
+    i64 seconds;
+}
+
+Opts o;
+
+const []Opt OPTS = [
+    { 'd', "dump", null, Kind.Flag, { .flag = &o.dump }, "write the register writes as text: TICK REGISTER VALUE" },
+    { 'l', "loop", null, Kind.Flag, { .flag = &o.loop }, "play on when the tune repeats" },
+    { 'q', "quiet", null, Kind.Flag, { .flag = &o.quiet }, "tell only errors" },
+    { 't', "time", "SECONDS", Kind.Int, { .int = &o.seconds }, "stop after SECONDS" },
+];
+
+fn bool send(i64 fd, *Vec<OplWrite> w, i64 at_us) {
+    for (isize i = 0; i < w.len(); i += 1) w.at(i).at_us = at_us as u32;
+    bool ok = true;
+    for (isize i = 0; ok && i < w.len(); i += BLOCK)
+        ok = write_all(fd, w.at(i) as *u8, min(BLOCK, w.len() - i) * sizeof(OplWrite));
+    w.clear();
+    ok
+}
+
+fn dump(*Writer w, *Vec<OplWrite> writes, i64 tick) {
+    for (isize i = 0; i < writes.len(); i += 1) {
+        *OplWrite r = writes.at(i);
+        w.put(tick);
+        w.byte(' ');
+        w.byte(HEX[r.bank as isize]);
+        w.byte(HEX[(r.reg >> 4) as isize]);
+        w.byte(HEX[(r.reg & 15) as isize]);
+        w.byte(' ');
+        w.byte(HEX[(r.value >> 4) as isize]);
+        w.byte(HEX[(r.value & 15) as isize]);
+        w.byte('\n');
+    }
+    writes.clear();
+}
+
+fn bool dump_tune(*Tune t) {
+    Writer w(1);
+    i64 end = if (o.seconds > 0) o.seconds * 1000000 / t.tick_us else -1, tick = 0;
+    t.start();
+    while tick != end {
+        bool again = t.tick();
+        dump(&w, &t.out, tick);
+        tick += 1;
+        if (w.err != 0 || (again && end < 0)) break;
+    }
+    w.flush();
+    w.err == 0
+}
+
+fn bool play_tune(*u8 name, *Tune t) {
+    i64 fd = open(DEVICE, O_RDWR);
+    if fd < 0 {
+        fprintf(stderr, "radplay: %s: %s\n", DEVICE, strerror(fd));
+        return false;
+    }
+    if !o.quiet {
+        [128]u8 chip;
+        i64 n = read(fd, &chip[0], sizeof(chip) - 1);
+        chip[max(n, 0) as isize] = 0;
+        Writer w(1);
+        w.put(name);
+        w.put(": ");
+        w.bytes(&t.bytes[t.title], t.title_end - t.title);
+        w.put("\n");
+        w.put(&chip[0]);
+    }
+    i64 begin = now_ns() / 1000, ticks = 0, writes = 0, late = 0;
+    i64 end = if (o.seconds > 0) o.seconds * 1000000 / t.tick_us else -1;
+    bool ok = true;
+    t.start();
+    while ok && ticks != end {
+        bool again = t.tick();
+        writes += t.out.len() as i64;
+        i64 due = begin + ticks * t.tick_us;
+        ok = send(fd, &t.out, due);
+        ticks += 1;
+        if (again && !o.loop && end < 0) break;
+        i64 left = due + t.tick_us - now_ns() / 1000;
+        if (left < -LATE_US) late += 1;
+        if (left > 0) nanosleep(left / 1000000, left % 1000000 * 1000);
+    }
+    t.start();  // silence
+    if (ok) ok = send(fd, &t.out, begin + ticks * t.tick_us);
+    close(fd);
+    if (!ok) fprintf(stderr, "radplay: %s: write error\n", DEVICE);
+    else if (!o.quiet) printf("%d ticks in %d ms, %d register writes, %d late\n", ticks, now_ns() / 1000000 - begin / 1000, writes, late);
+    ok
+}
+
+fn isize main(isize argc, **u8 argv) {
+    Args a("radplay", "[OPTION]... TUNE...", "Play Reality AdLib Tracker 2 tunes on an OPL3.", &OPTS[0], countof(OPTS));
+    a.parse(argc, argv);
+    if (a.operands == 0) usage_error("missing operand");
+    bool ok = true;
+    Inputs in(&a, 0);
+    while in.next() {
+        if in.fd < 0 {
+            fprintf(stderr, "radplay: %s: %s\n", in.name, strerror(in.fd));
+            ok = false;
+            continue;
+        }
+        Reader r(in.fd);
+        String data;
+        if !r.read_all(&data) {
+            fprintf(stderr, "radplay: %s: %s\n", in.name, strerror(r.err));
+            ok = false;
+            continue;
+        }
+        Tune t;
+        if !t.load(data.c(), data.len()) {
+            fprintf(stderr, "radplay: %s: %s\n", in.name, t.error);
+            ok = false;
+        } else if !(if (o.dump) dump_tune(&t) else play_tune(in.name, &t)) {
+            ok = false;
+        }
+    }
+    if (ok) 0 else 1
+}

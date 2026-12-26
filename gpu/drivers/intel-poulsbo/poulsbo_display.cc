@@ -16,22 +16,33 @@ void psb_flush(FbDev* self) {
 void psb_stop(FbDev* self) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
     d->sgx.stop();
-    if (d->gtt_va != 0 && d->gtt_valid_pages > d->gtt_stolen_pages) {
-        for (uint32_t p = d->gtt_stolen_pages; p < d->gtt_valid_pages; ++p) {
-            mmio_w32(d->gtt_va, static_cast<uintptr_t>(p) * 4u, 0u);
+    for (uint32_t i = 0; i < d->gtt_saved.size(); ++i) mmio_w32(d->gtt_va, uintptr_t{i} * 4u, d->gtt_saved[i]);
+    if (d->gtt_saved.size()) (void)mmio_r32(d->gtt_va, (d->gtt_saved.size() - 1u) * 4u);
+    d->gtt_saved.clear();
+    if (d->vram_handle) usr::shm_unmap(*d->ring, d->vram_handle);
+    d->vram_handle = 0, d->vram_va = 0;
+}
+
+// The CPU gets the pages themselves like in Linux (psb_gem_fault, gma500/gem.c): reading through the aperture (BAR2)
+// locked up a Nokia Booklet 3G.
+bool psb_alloc_vram(PoulsboDev& d) {
+    pvr::sgx::PlatformOps ops{};
+    pvr::sgx::ring_host_ops(ops, *d.ring, true);
+    for (uint32_t bytes = kPsbVramBytes; bytes >= kPsbMinVramBytes; bytes >>= 1) {
+        const uint32_t pages = bytes >> 12;
+        if (pages > d.gtt_max_entries || !d.vram_pas.resize(pages) || !d.gtt_saved.resize(pages)) continue;
+        if (!ops.dma_alloc_buf(ops.ctx, pages, d.vram_pas.data(), d.vram_va, d.vram_handle, true)) continue;
+        ops.cache_clean(ops.ctx, reinterpret_cast<const void*>(d.vram_va), bytes); // lines of the kernel's clearing
+        for (uint32_t i = 0; i < pages; ++i) {
+            d.gtt_saved[i] = mmio_r32(d.gtt_va, uintptr_t{i} * 4u);
+            mmio_w32(d.gtt_va, uintptr_t{i} * 4u, (d.vram_pas[i] & 0xFFFFF000u) | kGttPteValid);
         }
-        (void)mmio_r32(d->gtt_va, static_cast<uintptr_t>(d->gtt_valid_pages - 1u) * 4u);
-        d->gtt_valid_pages = d->gtt_stolen_pages;
+        (void)mmio_r32(d.gtt_va, uintptr_t{pages - 1u} * 4u);
+        usr::KlogLine(*d.ring).s("[poulsbo] screen memory: ").u(bytes >> 20).s(" MiB of RAM");
+        return true;
     }
-    if (d->ring) {
-        for (uint32_t i = 0u; i < d->gtt_extra_count; ++i) {
-            if (d->gtt_extra_handles[i] != 0u) {
-                usr::shm_unmap(*d->ring, d->gtt_extra_handles[i]);
-                d->gtt_extra_handles[i] = 0u;
-            }
-        }
-    }
-    d->gtt_extra_count = 0u;
+    d.gtt_saved.clear();
+    return false;
 }
 
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
@@ -45,25 +56,123 @@ bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     return true;
 }
 
+// Stolen memory at the start of the table, whatever the BIOS left there. Pages, 0: its place is unknown
+uint32_t psb_map_stolen(PoulsboDev& d, uint32_t bdf) {
+    uint32_t base = 0;
+    const uint32_t ctl = disp_r32(d.mmio, kRegPgetblCtl);
+    const bool known = usr::pci_cfg_read32(*d.ring, bdf, kPciStolenBase, &base);
+    uint32_t pages = known && d.gtt_va ? stolen_pages(base, ctl) : 0u, fixed = 0;
+    if (pages > d.gtt_max_entries) pages = d.gtt_max_entries;
+    if (pages) {
+        fixed = map_stolen([&](uint32_t i) { return mmio_r32(d.gtt_va, uintptr_t{i} * 4u); },
+                           [&](uint32_t i, uint32_t v) { mmio_w32(d.gtt_va, uintptr_t{i} * 4u, v); }, base, pages);
+        (void)mmio_r32(d.gtt_va, uintptr_t{pages - 1u} * 4u);
+        (void)usr::pci_cfg_write_masked(*d.ring, bdf, kPciGmchCtrl, kGmchEnabled, kGmchEnabled);
+        disp_w32(d.mmio, kRegPgetblCtl, ctl | kPgetblEnabled); // also drops cached entries
+        (void)disp_r32(d.mmio, kRegPgetblCtl);
+        d.gtt_enabled = true;
+    }
+    usr::KlogLine(*d.ring).s("[poulsbo] stolen memory 0x").x(base, 8).s(" table 0x").x(ctl, 8).s(": ").u(pages).s(" pages, ")
+        .u(fixed).s(" entries of the BIOS corrected");
+    return pages;
+}
+
+void psb_log_display(PoulsboDev& d, const char* when) {
+    PsbIo io{d.mmio, d.ring};
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": pipeconf=0x").x(io.rd(kRegPipeBConf), 8).s(" stat=0x").x(io.rd(pipe_stat_reg(Pipe::kB)), 8)
+        .s(" src=0x").x(io.rd(kRegPipeBSrc), 8).s(" plane=0x").x(io.rd(kRegDspBCntr), 8).s(" base=0x").x(io.rd(kRegDspBAddr), 8)
+        .s(" stride=").u(io.rd(kRegDspBStride)).s(" vga=0x").x(io.rd(kRegVgaCntrl), 8);
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": dpll=0x").x(io.rd(kRegDpllB), 8).s(" fp=0x").x(io.rd(kRegFpb0), 8)
+        .s(" lvds=0x").x(io.rd(kRegLvds), 8).s(" pfit=0x").x(io.rd(kRegPfitCtrl), 8).s(" pp=0x").x(io.rd(kRegPpStatus), 8);
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": h=0x").x(io.rd(kRegHTotalB), 8).s(",0x").x(io.rd(kRegHSyncB), 8)
+        .s(" v=0x").x(io.rd(kRegVTotalB), 8).s(",0x").x(io.rd(kRegVSyncB), 8);
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": arb=0x").x(io.rd(kRegDspArb), 8).s(" fw=0x").x(io.rd(kRegFwBlc1), 8).s(",0x")
+        .x(io.rd(kRegFwBlcSelf), 8).s(",0x").x(io.rd(kRegFwBlc3), 8).s(" pwm=0x").x(io.rd(kRegBlcPwm), 8);
+}
+
+// The panel tells its timing (EDID) or the video BIOS knows it; what the pipe runs at is the last resort.
+void psb_find_panel(PoulsboDev& d) {
+    PsbIo io{d.mmio, d.ring};
+    d.panel = {};
+    d.panel_dither = false;
+    const char* source = "live registers";
+
+    gpu::Vec<uint8_t> rom;
+    uint64_t va = 0;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&va), sizeof(va), abi::kDevMapPhys, 112);
+    q.aux[0] = kVideoBios, q.aux[1] = kVideoBiosBytes;
+    VbtPanel vbt;
+    if (usr::ring_call(*d.ring, q) == 0 && va && rom.resize(kVideoBiosBytes)) {
+        for (uint32_t i = 0; i < kVideoBiosBytes; i += 4u) {
+            const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(va) + i);
+            __builtin_memcpy(rom.data() + i, &v, 4);
+        }
+        if (vbt_panel(rom.data(), rom.size(), vbt)) d.panel = vbt.mode, d.panel_dither = vbt.dither, source = "video BIOS";
+    }
+
+    GpioI2cCtx ctx{d.mmio, kRegGpioC};
+    i2c::BitBang ddc;
+    edid_ddc_init(ddc, &kGpioI2cOps, &ctx, "poulsbo LVDS DDC");
+    modes::EdidInfo info;
+    if (edid_read_all(ddc.ad, d.edid) && modes::edid_parse(d.edid.data(), d.edid.size(), info) && info.valid &&
+        info.modes.size() && info.modes[0].clock && panel_mode_ok(info.modes[0])) {
+        d.panel = info.modes[0];
+        d.base.edid_data = d.edid.data(), d.base.edid_len = d.edid.size();
+        source = "EDID";
+    }
+    if (!d.panel.hdisplay) {
+        const ModeTiming live = live_timing(io, Pipe::kB);
+        if (panel_mode_ok(live) && panel_running(io, live)) d.panel = live;
+    }
+
+    psb_log_display(d, "firmware");
+    const ModeTiming& m = d.panel;
+    if (!m.hdisplay) {
+        usr::KlogLine(*d.ring).s("[poulsbo] no timing for the panel");
+        return;
+    }
+    usr::KlogLine(*d.ring).s("[poulsbo] panel ").u(m.hdisplay).s("x").u(m.vdisplay).s(" from ").s(source).s(": ").u(m.clock).s(" kHz ")
+        .u(m.hsync_start).s(" ").u(m.hsync_end).s(" ").u(m.htotal).s(" ").u(m.vsync_start).s(" ").u(m.vsync_end).s(" ").u(m.vtotal)
+        .s(panel_running(io, m) ? ", firmware timing kept" : ", needs a mode set");
+}
+
+void psb_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
+    const auto* d = reinterpret_cast<const PoulsboDev*>(self);
+    const ModeTiming& p = d->panel;
+    static constexpr uint16_t kScaled[][2] = {{1280, 720}, {1024, 768}, {1024, 600}, {800, 600}, {640, 480}};
+    auto add = [&](uint32_t w, uint32_t h, uint32_t flags) {
+        abi::DrmModeInfo o{};
+        o.width = w, o.height = h, o.refresh_hz = p.clock ? modes::mode_refresh(p) : 60u;
+        o.clock_khz = p.clock;
+        o.hsync_start = p.hsync_start, o.hsync_end = p.hsync_end, o.htotal = p.htotal;
+        o.vsync_start = p.vsync_start, o.vsync_end = p.vsync_end, o.vtotal = p.vtotal;
+        o.flags = flags;
+        (void)out.push(o);
+    };
+    if (!p.hdisplay) return add(self->width, self->height, abi::kDrmModeFlagPreferred);
+    add(p.hdisplay, p.vdisplay, abi::kDrmModeFlagPreferred);
+    for (const auto& s : kScaled)
+        if (s[0] <= p.hdisplay && s[1] <= p.vdisplay && (s[0] != p.hdisplay || s[1] != p.vdisplay)) add(s[0], s[1], 0);
+}
+
 bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     if (bpp != 32u) return false;
     auto* d = reinterpret_cast<PoulsboDev*>(self);
 
-    // Preserve active BIOS LVDS panel mode (e.g., 1600x768 on Sony VAIO P) when requested.
-    if (d->lvds_active && d->native_w != 0u && width == d->native_w && height == d->native_h) {
-        const uint32_t pitch = d->native_pitch ? d->native_pitch : (((width + 15u) & ~15u) * 4u);
+    if (d->lvds_active) {
+        const uint32_t pitch = ((width + 15u) & ~15u) * 4u;
         const size_t fb_bytes = static_cast<size_t>(pitch) * height;
-        if (fb_bytes > d->base.vram_bytes) return false;
-        d->base.width    = width;
-        d->base.height   = height;
-        d->base.pitch    = pitch;
-        d->base.bpp      = 32u;
+        if (!d->panel.hdisplay || fb_bytes > d->base.vram_bytes) return false;
+        PsbIo io{d->mmio, d->ring};
+        if (!panel_set(io, d->panel, d->panel_dither, width, height, pitch)) return false;
+        d->base.width = width, d->base.height = height, d->base.pitch = pitch;
+        d->base.bpp = 32u;
         d->base.fb_bytes = fb_bytes;
-        (void)psb_hw_set_scanout(self, 0u, true);
+        d->scanout_vram_off = 0u;
         return true;
     }
 
-    const ModeTiming* m = intel_disp::find_mode(width, height);
+    const intel_disp::ModeTiming* m = intel_disp::find_mode(width, height);
     if (!m) return false;
 
     const uint32_t pitch_px = (width + 15u) & ~15u;
@@ -73,14 +182,8 @@ bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
 
     const uintptr_t mmio = d->mmio;
     const Pipe pipe = d->active_pipe;
-    const uint32_t orig_lvds  = disp_r32(mmio, kRegLvds);
     const uint32_t orig_sdvob = disp_r32(mmio, kRegSdvob);
-    const bool lvds_on  = d->lvds_active || ((orig_lvds & kLvdsPortEn) != 0u);
     const bool sdvob_on = d->sdvob_active || ((orig_sdvob & (kSdvoEnable | kSdvoDetected)) != 0u);
-
-    if (lvds_on) {
-        intel_disp::ensure_lvds_panel_power(mmio, false);
-    }
 
     // 1. Disable VGA, active plane, and active pipe cleanly.
     disp_w32(mmio, kRegVgaCntrl, kVgaDispDisable);
@@ -98,21 +201,13 @@ bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     // 2. Program DPLL for target VESA dot clock (96 MHz DREFCLK, P2 = /10).
     const uint32_t fp = ((m->n & 0x3Fu) << 16) | ((m->m1 & 0x3Fu) << 8) | (m->m2 & 0x3Fu);
     const uint32_t p1_bits = (1u << ((m->p1 - 1u) & 7u)) << 16;
-    const uint32_t dpll_mode = lvds_on ? (kDpllModeLvds | kDpllDvoHighSpeed) : kDpllModeDacSerial;
-    const uint32_t dpll = kDpllVcoEnable | kDpllVgaModeDis | dpll_mode | p1_bits;
+    const uint32_t dpll = kDpllVcoEnable | kDpllVgaModeDis | kDpllModeDacSerial | p1_bits;
 
     disp_w32(mmio, fp0_reg(pipe), fp);
     disp_w32(mmio, fp1_reg(pipe), fp);
     disp_w32(mmio, dpll_reg(pipe), dpll & ~kDpllVcoEnable);
     (void)disp_r32(mmio, dpll_reg(pipe));
     spin_delay(20000u);
-
-    if (lvds_on) {
-        uint32_t lvds = (orig_lvds & ~kLvdsPipeSelMask) | kLvdsPortEn;
-        if (pipe == Pipe::kB) lvds |= kLvdsPipeBSel;
-        disp_w32(mmio, kRegLvds, lvds);
-        (void)disp_r32(mmio, kRegLvds);
-    }
 
     disp_w32(mmio, dpll_reg(pipe), dpll);
     (void)disp_r32(mmio, dpll_reg(pipe));
@@ -128,9 +223,6 @@ bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     disp_w32(mmio, pipe_conf_reg(pipe), kPipeConfEnable);
     intel_disp::program_linear_palette(mmio, pipe);
 
-    if (lvds_on) {
-        intel_disp::ensure_lvds_panel_power(mmio, true);
-    }
     if (sdvob_on && pipe == Pipe::kA) {
         uint32_t sdvob = (orig_sdvob & ~(kSdvoPipeSelMask | kSdvoHsyncHigh | kSdvoVsyncHigh)) | kSdvoEnable;
         if (m->hsync_pos) sdvob |= kSdvoHsyncHigh;

@@ -43,7 +43,7 @@ struct Model {
     uint32_t frames = 0;
 
     // HDMI
-    std::map<uint32_t, uint8_t> hdmi = {{0, 0x13}, {1, 0x1a}, {2, 0xa0}, {3, 0xc1}, {6, 0xf2}, {0x3000, 0x10}, {0x4001, 0x7f}};
+    std::map<uint32_t, uint8_t> hdmi = {{0, 0x13}, {1, 0x1a}, {2, 0xa0}, {3, 0xc1}, {4, 0x10}, {6, 0xf2}, {0x3000, 0x10}, {0x4001, 0x7f}};
     std::map<uint8_t, uint16_t> phy;
     uint32_t phy_resets = 0, phy_starts = 0;
     bool plugged = true, phy_dead = false;
@@ -166,6 +166,19 @@ struct Model {
         if (ok) hdmi[0x7e03] = edid[at];
     }
 
+    uint32_t audio_reset = 0; // 1: the FIFO, 2: and the I2S clock domain
+    uint32_t audio_starts = 0;
+    uint32_t audio_n() { return hdmi[0x3202] << 16 | hdmi[0x3201] << 8 | hdmi[0x3200]; }
+    void audio_start() {
+        ++audio_starts;
+        if (audio_reset != 2) violation("sound started without a reset of its input");
+        if (hdmi[0x3100] != 0x21 || hdmi[0x3101] != 0x10 || hdmi[0x3206] != 4) violation("sound input: not I2S with 16 of 32 bits on line 0");
+        if (!audio_n() || hdmi[0x3205] || hdmi[0x3204] || hdmi[0x3203]) violation("clock regeneration");
+        if (!(hdmi[0x1000] & 8)) violation("sound without HDMI framing");
+        if (hdmi[0x4001] & 3) violation("sound without the pixel or TMDS clock");
+        audio_reset = 0;
+    }
+
     void hdmi_write(uint32_t r, uint8_t v) {
         if (r == 0x0105 || r == 0x0108) { // write one to clear
             hdmi[r] = static_cast<uint8_t>(hdmi[r] & ~v);
@@ -174,6 +187,9 @@ struct Model {
         const uint8_t old = hdmi[r];
         hdmi[r] = v;
         if (r == 0x7e04) ddc_start(v);
+        if (r == 0x3100 && v == 0x80) audio_reset = 1;
+        if (r == 0x4002 && !(v & 8) && audio_reset == 1) audio_reset = 2;
+        if (r == 0x4001 && (old & 8) && !(v & 8)) audio_start();
         if (r == 0x4005 && v && !(hdmi[0x3000] & 0x10)) violation("PHY reset while it is powered");
         if (r == 0x4005 && !v && old) ++phy_resets, phy.clear();
         if (r == 0x3026) {

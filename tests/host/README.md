@@ -16,6 +16,14 @@ The Mesa reference libraries build into `objs/mesa-brw` (`eu-test/mesa/build.sh`
 `MESA_GENXML` (a current Mesa tree, default `~/src/mesa`). `LINUX` (default `/home/ai/src/linux`) gives the nouveau
 and i915 reference sources. Rebuild a Mesa library by removing its directory.
 
+The driver rigs (`gpu/drivers/*/test/run_*.sh`, `gpu/gpu-srv/test/run_fixed.sh`) share their objects through
+`scripts/host-objs.sh`: `host_obj <source> <compiler> <flags...>` gives the object in `objs/host-common/<hash>/`,
+one directory per compiler and flag set (include directories and defines too), and queues its compile with
+`host_job` when a file of its dependency list changed. Behind it, objects are kept by the sum of their preprocessed
+text and flags in `objs/host-common/pp/` and hard linked, so a source compiles once for all rigs that see the same
+text, also when their shadow include directories differ; a base and a change sweep reuse each other's objects.
+`sh scripts/host-objs.sh prune [days]` removes what was not used for that many days (default 14).
+
 | Name in run_tests.sh | Directory | What it checks |
 | --- | --- | --- |
 | `ir_test` | shader-test | IR builder, validator, wire round trip, malformed input |
@@ -46,10 +54,17 @@ and i915 reference sources. Rebuild a Mesa library by removing its directory.
 | `nand` | nand-test | Raw NAND (`blk/nand`) and the JZ4780 controller code against models of the chip, NEMC and BCH engine: identification, ECC limits, bad block tables of Linux and U-Boot, and that nothing is programmed or erased without a request |
 | `brcm_sdio` | brcm-sdio-test | `brcmfmac` on SDIO against models of the card, its firmware and an access point: BCM4330 on the Ingenic MSC (CI20), BCM43455 on SDHCI (Raspberry Pi 4); firmware download, credits, errors, scan, WPA2 |
 | `usb_lan` | usb-lan | USB Ethernet drivers `usb-smsc95xx` and `usb-lan78xx` against models of the chips, PHY and bulk pipes: IDs and descriptors, MAC address sources, every link mode, frame formats at each transfer size, order of starting and stopping, unplugging |
+| `ath9k`, `ath9k_dma` | ath9k-test | Wi-Fi driver of the AR9280: registers and receiver calibration on 11 channels of 28 boards at 20 and 40 MHz, and transmit descriptors, against those of Linux 7.3 (`golden.h`, renewed by `linux_ref.sh`), damaged and swapped EEPROM, noise floor; rings, interrupts, channel changes, rate control and aggregation with an access point that loses frames on a model of the DMA engines |
 | `bcm_pwm` | bcm-pwm | Headphone jack of the Raspberry Pi 1 to 4: sound driver against models of the PWM block and its DMA channel (samples, sides, start ramp, late data, errors), pins of every board, PWM clock, DMA channel; random number generators |
+| `bcm_hdmi` | bcm-hdmi | HDMI sound of the Raspberry Pi 0 to 4: sound driver against a model of the transmitter and its DMA channel (IEC 60958 frames, clock divider, N and CTS, InfoFrame, late data), sound support in the EDID |
 | `ci20_wifi_power` | ci20-wifi-power | CI20: order and settling times of clock, supplies and reset of the Wi-Fi chip; only LDO6 of the ACT8600 is written |
+| `ci20_usb` | ci20-usb | CI20: order and settling times of clocks, PHY, resets and VBUS of the USB ports; no other pin or CGU register is touched |
+| `dwc2` | dwc2-test | DWC2 USB host on a register model with a high speed hub, its translators, devices and a cache that DMA bypasses: all transfer types, retries, PING, channel shortage, unplugging |
+| `usb_dma_cache` | usb-dma-cache | EHCI and OHCI drivers against controllers that walk the schedules in memory, with a coherent cache and with one that DMA bypasses: control, bulk, interrupt and isochronous data, UTMI+ width of the JZ4780 |
 | `agp_gart` | agp-gart | AGP GART chipset entries of the kernel (`kDevMapAgpGart`) against register models with the accesses of Linux 7.3 drivers/char/agp, each family failing with every other entry's ops; negotiation, table scratch and directory rules, x86 cache write-back choice |
-| `ingenic_lcdc` | ingenic-lcdc | JZ4780 display driver, `common/dw_hdmi` and the pixel clock of the CI20 HAL against a register model that reports forbidden orders: PLL settings, descriptors, EDID over the transmitter's I2C, flips, cursor, stall restart, hot plug |
+| `poulsbo_panel` | poulsbo-panel | LVDS panel of the GMA 500: panel timing from the video BIOS table, also damaged ones, PLL dividers, and mode sets from every state a BIOS leaves, on a model of the display block that reports forbidden orders |
+| `ingenic_lcdc` | ingenic-lcdc | JZ4780 display driver, `common/dw_hdmi` and the pixel clock of the CI20 HAL against a register model that reports forbidden orders: PLL settings, descriptors, EDID over the transmitter's I2C, flips, cursor, stall restart, hot plug, sound over HDMI |
+| `ingenic_aic` | ingenic-aic | CI20 sound: audio PLL, pins and calls of the HAL, the `ingenic-aic` driver (AIC, codec, DMA ring, choice between jack and HDMI) on a register model that passes samples in time: all rates, no sample lost, steps that would be heard as clicks, late server, plug and monitor changes, capture, clocks and ramps that fail |
 | `ofw_fdt` | ofw-fdt | Open Firmware and Sun PROM v2 flattener (`hal/common/ofw_fdt.h`) against synthetic trees: long properties, deep trees, long paths, many properties and names complete; a buffer too small fails as a whole, every one that fits gives the same blob |
 | `eu_test` | eu-test | intel-xe EU encoder and SWSB against Mesa 21.3.9 |
 | `eu_isa` | eu-isa | EU instruction layer against Mesa's gen/elk (isa, msg, elk, swsb, mtl_cg, flow, msg_old) |

@@ -32,12 +32,14 @@ void VgaScreen::keys(Machine& machine) {
 
 void VgaScreen::frame(Machine& machine, uint64_t now) {
     if (!shows(machine.vga())) return hide();
-    if (!show(machine, machine.vga().render_if_changed(machine.vm(), now, _picture, !_window.shown()))) return;
+    const bool changed = machine.vga().render_if_changed(machine.vm(), now, _picture, !_window.shown());
+    if (changed) _consumed = false;
+    if (!show(machine, now, changed)) return;
     keys(machine);
 }
 
 // The picture, with the pointer of the mouse driver over it where a program shows that
-bool VgaScreen::show(Machine& machine, bool changed) {
+bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     constexpr uint32_t kRows = 12;
     constexpr uint16_t kShape[kRows] = {0x800, 0xC00, 0xE00, 0xF00, 0xF80, 0xFC0, 0xFE0, 0xFF0, 0xF80, 0xD80, 0x8C0, 0x0C0}; // an arrow
     int32_t at[2] = {-1, -1};
@@ -45,7 +47,12 @@ bool VgaScreen::show(Machine& machine, bool changed) {
     if (!mouse || !mouse->pointer(machine, _picture.width, _picture.height, at[0], at[1])) at[0] = at[1] = -1;
     if (!changed && at[0] == _pointer[0] && at[1] == _pointer[1]) return true;
     _pointer[0] = at[0], _pointer[1] = at[1];
-    if (at[0] < 0) return _window.show(_picture);
+    if (at[0] < 0) {
+        if (_consumed) machine.vga().render(machine.vm(), now, _picture);
+        _consumed = true;
+        return _window.show(_picture, true);
+    }
+    if (_consumed) machine.vga().render(machine.vm(), now, _picture), _consumed = false;
     _with_pointer = _picture;
     for (uint32_t row = 0; row < kRows; ++row)
         for (uint32_t column = 0; column < kRows; ++column) {
@@ -54,7 +61,7 @@ bool VgaScreen::show(Machine& machine, bool changed) {
             const bool edge = column == 0 || !(kShape[row] << (column - 1u) & 0x800u) || !(kShape[row] << (column + 1u) & 0x800u) || row + 1u == kRows || !(kShape[row + 1u] << column & 0x800u);
             _with_pointer.pixels[size_t{y} * _picture.width + x] = edge ? 0x000000u : 0xFFFFFFu;
         }
-    const bool ok = _window.show(_with_pointer);
+    const bool ok = _window.show(_with_pointer, true);
     _picture.sx = _with_pointer.sx, _picture.sy = _with_pointer.sy; // as the window has enlarged it
     return ok;
 }

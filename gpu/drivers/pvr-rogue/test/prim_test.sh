@@ -12,7 +12,7 @@ rm -f $O/prim_test
 SW="gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_blit.cc gpu/core/util/sw_pipe_fixed.cc gpu/core/util/sw_pipe_geom.cc
     gpu/core/util/sw_pipe_rast.cc gpu/core/util/sw_pipe_rast_jit.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc
     gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc"
-"${CXX:-g++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fno-rtti -fsanitize=address,undefined -fno-sanitize=vptr \
+"${CXX:-g++}" -std=c++20 -ffp-contract=off -Wall -Wextra -Werror -O1 -g -fno-rtti -fsanitize=address,undefined -fno-sanitize=vptr \
     -fno-sanitize-recover=undefined -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp \
     gpu/drivers/pvr-rogue/test/prim_test.cc gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rogue/pds.cc gpu/drivers/pvr-rogue/tri_capture.cc \

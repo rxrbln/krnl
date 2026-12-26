@@ -355,7 +355,8 @@ void test_blit() {
 }
 
 // 3D blits take the source slice of each destination slice centre, rounded down also when a range is reversed
-// (Vulkan 1.3 section 20.5: w = floor((k + 1/2 - dstOffset[0].z) * scale_w + srcOffset[0].z) of NEAREST)
+// (Vulkan 1.3 section 20.5: w = floor((k + 1/2 - dstOffset[0].z) * scale_w + srcOffset[0].z) of NEAREST); LINEAR
+// filters between the slices around w - 1/2, clamped to the edge
 void test_blit_3d() {
     g_test = "blit-3d";
     constexpr uint32_t E = 4, D = 4;
@@ -388,7 +389,10 @@ void test_blit_3d() {
     barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     submit();
     // source z range, destination z range
-    static const int32_t kCases[][4] = {{0, 4, 0, 4}, {4, 0, 0, 4}, {0, 4, 4, 0}, {4, 0, 4, 0}, {2, 0, 0, 4}, {0, 2, 4, 0}, {3, 1, 1, 3}, {4, 0, 0, 2}};
+    static const int32_t kCases[][4] = {{0, 4, 0, 4}, {4, 0, 0, 4}, {0, 4, 4, 0}, {4, 0, 4, 0}, {2, 0, 0, 4}, {0, 2, 4, 0},
+                                        {3, 1, 1, 3}, {4, 0, 0, 2}, {0, 2, 0, 4}, {1, 4, 0, 4}, {4, 1, 4, 0}};
+    static const VkFilter kFilters[] = {VK_FILTER_NEAREST, VK_FILTER_LINEAR};
+    for (const VkFilter filter : kFilters)
     for (const auto& k : kCases) {
         VkImageBlit b{};
         b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -397,7 +401,7 @@ void test_blit_3d() {
         memset(back.map, 0, E * E * D * 4);
         begin();
         vkCmdBlitImage(C.cmd, src.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
-                       VK_FILTER_NEAREST);
+                       filter);
         barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(C.cmd, dst.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buf, 1, &r);
         barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -405,12 +409,21 @@ void test_blit_3d() {
         const int32_t lo = k[2] < k[3] ? k[2] : k[3], hi = k[2] < k[3] ? k[3] : k[2];
         for (int32_t z = lo; z < hi; ++z) {
             const double w = (z + 0.5 - k[2]) * double(k[1] - k[0]) / double(k[3] - k[2]) + k[0];
-            const int32_t sz = static_cast<int32_t>(w); // w >= 0: truncation rounds down
             const Rgba p = reinterpret_cast<const Rgba*>(back.map)[uint32_t(z) * E * E + E + 1];
-            char msg[128];
-            snprintf(msg, sizeof(msg), "source z %d..%d, destination %d..%d: slice %d red %u, expected slice %d (%u)", k[0], k[1], k[2], k[3], z,
-                     p.r, sz, 40 + 50 * sz);
-            check(sz >= 0 && sz < int32_t(D) && p.r == 40 + 50 * sz, msg);
+            char msg[160];
+            if (filter == VK_FILTER_NEAREST) {
+                const int32_t sz = static_cast<int32_t>(w); // w >= 0: truncation rounds down
+                snprintf(msg, sizeof(msg), "source z %d..%d, destination %d..%d: slice %d red %u, expected slice %d (%u)", k[0], k[1], k[2],
+                         k[3], z, p.r, sz, 40 + 50 * sz);
+                check(sz >= 0 && sz < int32_t(D) && p.r == 40 + 50 * sz, msg);
+                continue;
+            }
+            const double u = w - 0.5, fl = static_cast<double>(static_cast<int32_t>(u + 1.0)) - 1.0; // u > -1
+            auto red = [&](double i) { return 40.0 + 50.0 * (i < 0 ? 0 : i > D - 1 ? D - 1 : i); };
+            const double want = red(fl) + (red(fl + 1) - red(fl)) * (u - fl);
+            snprintf(msg, sizeof(msg), "linear, source z %d..%d, destination %d..%d: slice %d red %u, expected %.1f", k[0], k[1], k[2],
+                     k[3], z, p.r, want);
+            check(p.r - want <= 1.0 && want - p.r <= 1.0, msg);
         }
     }
     free_buffer(up), free_buffer(back);

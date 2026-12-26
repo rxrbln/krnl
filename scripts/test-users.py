@@ -261,6 +261,14 @@ def test_files(g):
     g.user("ann", "cat /proc/0/status", False)
     no_wait("usertest status 0 1000")
     g.user("ann", "usertest family", True, "family: parent=OK sibling=OK")
+    # completions that cannot be written: the calls of the ring do not run, not twice
+    g.check("usertest ringro /tmp/ringro", True, "the write ran 0 times")
+    # results that cannot be written: kMap, kRemap and a socket read fail before their effect
+    g.check("usertest outro", True, "outro: map -4 0, remap -4 0, read -4 1 x")
+    # ring_enter returns the completions it posted, also after a wait, a signal handler, or a reply of a server
+    g.check("usertest ringwait block", True, "0 wrong, read 1")
+    g.check("usertest ringwait signal", True, "0 wrong, read 1")
+    g.check("usertest ringwait ipc /tmp/ringwait", True, "0 wrong, read 1")
     g.user("ann", "dbg -c c /bin/env", True, "ended, code 0")
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)

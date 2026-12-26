@@ -305,7 +305,7 @@ void unlink_pipe(OhciDev* d, UsbPipe* p) {
 bool ohci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
     if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->speed > UsbSpeed::kFull || !p->max_pkt || p->max_pkt > 1023u ||
         (p->slots + 1u) * td_size(p) > kPage - kTdStart) return false;
-    p->hc_va = usb_dma_alloc(*hcd->ring, kPage, &p->hc_pa, hcd->dma_limit);
+    p->hc_va = usb_dma_alloc(*hcd->ring, kPage, &p->hc_pa, hcd->dma_limit, hcd->dma_syncs);
     if (!p->hc_va) return false;
     start_pipe(p);
     link_pipe(reinterpret_cast<OhciDev*>(hcd), p);
@@ -404,7 +404,7 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     return probe_ohci_mmio(ring, abi::pci_bar_va(pinfo, 0), &pinfo);
 }
 
-UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci) {
+UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci, bool ingenic) {
     if (!mmio) return nullptr;
     usr::init_heap(&ring);
     auto* dev = static_cast<OhciDev*>(usr::malloc(sizeof(OhciDev)));
@@ -412,6 +412,7 @@ UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo
     OhciDev& d = *dev;
     d = OhciDev{};
     d.base.ring = &ring;
+    d.base.dma_syncs = ingenic;
     d.mmio = mmio;
 
     // Check OHCI revision (low byte should be 0x10)
@@ -423,7 +424,7 @@ UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo
 
     // Contiguous DMA memory below 4 GiB for HCCA + EDs + TDs + buffers
     uint64_t pa = 0;
-    const uintptr_t va = usb_dma_alloc(ring, sizeof(OhciDmaMem), &pa, d.base.dma_limit);
+    const uintptr_t va = usb_dma_alloc(ring, sizeof(OhciDmaMem), &pa, d.base.dma_limit, d.base.dma_syncs);
     if (!va) {
         usr::free(&d);
         return nullptr;

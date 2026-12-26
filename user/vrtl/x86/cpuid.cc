@@ -37,18 +37,32 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable;
         }
     } else if (_vm.software()) {
-        // Software 32-bit x86 CPU: present a clean i586 feature set + leaf 0x15 TSC frequency.
+        // Software x86/x86-64 CPU: baseline x86-64 (SSE/SSE2/FXSR/PAE/PGE/CMOV/LM/SYSCALL/NX) + leaf 0x15 TSC.
         a = b = c = d = 0;
         if (leaf == 0) {
             a = 0x15;
             memcpy(&b, "Genu", 4), memcpy(&d, "ineI", 4), memcpy(&c, "ntel", 4);
         } else if (leaf == 1) {
-            a = 0x00000583; // family 5, model 8, stepping 3
-            d = bits(0, 3, 4, 8); // FPU, PSE, TSC, CX8
+            a = 0x00000683; // family 6, model 8, stepping 3
+            b = 0x00000800; // CLFLUSH line size = 64 bytes
+            d = bits(0, 3, 4, 5, 6, 8, 11, 13, 15, 16, 17, 19, 23, 24, 25, 26); // FPU PSE TSC MSR PAE CX8 SEP PGE CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2
         } else if (leaf == 0x15) {
             a = 1;
             b = 100;
             c = _machine.tsc_khz() * 10u;
+        } else if (leaf == kExtended) {
+            a = kMaxExtended;
+        } else if (leaf == 0x80000001) {
+            c = bits(0); // LAHF_LM
+            d = bits(0, 3, 4, 5, 6, 8, 11, 13, 15, 16, 17, 20, 23, 24, 29); // FPU PSE TSC MSR PAE CX8 SYSCALL PGE CMOV PAT PSE36 NX MMX FXSR LM
+        } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
+            static const char kBrand[48] = "vrtl x86-64 Virtual CPU";
+            const char* const p = kBrand + (leaf - 0x80000002u) * 16u;
+            memcpy(&a, p, 4), memcpy(&b, p + 4, 4), memcpy(&c, p + 8, 4), memcpy(&d, p + 12, 4);
+        } else if (leaf == 0x80000007) {
+            d = bits(8); // invariant TSC
+        } else if (leaf == 0x80000008) {
+            a = 0x00003028; // 40-bit phys, 48-bit virt
         }
         if (leaf >= 2 && leaf < kHypervisor) {
             r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
@@ -147,36 +161,58 @@ void Cpu::cpuid_io(abi::x86::VmRegs& g) const {
     g.rax = r.rax, g.rbx = r.rbx, g.rcx = r.rcx, g.rdx = r.rdx;
 }
 
-bool Cpu::msr(uint32_t index, bool read, uint64_t& v) {
+bool Cpu::msr_io(uint32_t index, bool read, uint64_t& v, abi::x86::VmRegs& g) {
     if (_machine.has_apic() && (_lapic.msr(index, read, v) || _machine.clock().msr(_vm, index, read, v))) return true;
+    auto rw = [&](uint64_t& reg) {
+        if (read) v = reg;
+        else reg = v;
+        return true;
+    };
     switch (index) {
-    case kMsrEfer: {
-        abi::x86::VmRegs regs{};
-        if (!get_regs(regs)) return false;
-        if (read) {
-            v = regs.efer;
-            return true;
-        }
+    case kMsrEfer:
+        if (read) return v = g.efer, true;
         if (v & ~(kEferSce | kEferLma | (_vm.caps().caps & abi::kVmCapLong64 ? kEferLme : 0u) | (_vm.caps().caps & abi::kVmCapNestedPaging ? kEferNxe : 0u))) return false;
-        regs.efer = (v & ~kEferLma) | (regs.efer & kEferLma);
-        return set_regs(regs);
-    }
+        g.efer = (v & ~kEferLma) | ((g.cr0 & kCr0Pg) && (v & kEferLme) ? kEferLma : 0u);
+        return true;
+    case kMsrStar: return rw(_star);
+    case kMsrLstar: return rw(_lstar);
+    case kMsrCstar: return rw(_cstar);
+    case kMsrSfmask: return rw(_sfmask);
+    case kMsrFsBase: return rw(g.fs.base);
+    case kMsrGsBase: return rw(g.gs.base);
+    case kMsrKernelGsBase: return rw(_interpreter.state().kernel_gs_base);
+    case kMsrTscAux: return rw(_tsc_aux);
+    case kMsrPat: return rw(_pat);
+    case kMsrSysenterCs: return rw(_sysenter_cs);
+    case kMsrSysenterEsp: return rw(_sysenter_esp);
+    case kMsrSysenterEip: return rw(_sysenter_eip);
     case kMsrTsc:
         if (read) v = rdtsc();
         return true;
     case kMsrApicBase: // no local APIC
         if (read) v = 0;
         return true;
+    case kMsrFeatureControl:
+        if (read) v = 1;
+        return true;
+    case kMsrPredCmd:
+    case kMsrBiosSignId:
     case kMsrAmdNbConfig: // Linux sets a bit for each CPU
         if (read) v = 0;
         return true;
-    case kMsrMiscEnable:
-        if (read) v = _misc_enable;
-        else _misc_enable = v;
+    case kMsrArchCapabilities:
+        if (read) v = kArchCapNoPageSizeMc;
         return true;
-    default:
-        return false;
+    case kMsrMiscEnable: return rw(_misc_enable);
+    default: return false;
     }
+}
+
+bool Cpu::msr(uint32_t index, bool read, uint64_t& v) {
+    abi::x86::VmRegs regs{};
+    if (!get_regs(regs)) return false;
+    const bool ok = msr_io(index, read, v, regs);
+    return ok && (read || set_regs(regs));
 }
 
 } // namespace vrtl

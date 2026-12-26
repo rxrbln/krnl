@@ -8,6 +8,8 @@
 #include "compile.h"
 #include "drivers/common/fixed_util.h"
 #include "r600_internal.h"
+#include "core/util/line_vs.h"
+#include "core/util/prim_aa.h"
 
 namespace fb::r600 {
 
@@ -27,9 +29,13 @@ constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
 // after those of the VS, whose resources the ES takes
 constexpr uint32_t kGsRing = kProgUnits, kGsCbufBase = kProgUnits + 1, kVsGsvsRing = kVsCbufBase + isa::kKcacheBanks;
 constexpr uint32_t kVsPointRows = kVsGsvsRing + 1; // PointRow of points without sprites
+constexpr uint32_t kVsLayerPass = kVsGsvsRing + 2; // {pass, layers} of multisampled layered targets
+constexpr uint32_t kVsInstanceBase = kVsGsvsRing + 3; // {first instance} of draws a packet per instance
+constexpr uint32_t kVsEdgeFlags = kVsGsvsRing + 4;    // the edge flag bytes (pipe::EdgeFlags)
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
-constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2;
+constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2, kFsAlphaCoverage = 4, kFsLine = 8, kFsLineQuad = 16, kFsPointAa = 32,
+                   kFsPolyStipple = 64;
 
 // One compiled variant of a shader in VRAM (FbDev::vram_take)
 struct Program {
@@ -41,7 +47,11 @@ struct Program {
     gpu::Vec<RingSlot> ring;
     bool es = false;
     bool prim_id = false;         // VS key: the primitive id for the fragment shader (scenario A)
+    bool layer_pass = false;      // copy shader key: culls the vertices of other layers
+    bool inst_base = false;       // VS key: CompileOptions::instance_base
+    bool edges = false;           // VS key: CompileOptions::edge_resource
     uint32_t key = 0;             // FS key
+    uint8_t stipple_unit = 0;     // kFsPolyStipple: the sampler unit of the stipple texture
     uint8_t grid = 0;             // VS and copy shader key: CompileOptions::point_grid
 };
 
@@ -52,6 +62,12 @@ struct Shader {
     gpu::Vec<Program*> copies;
     gpu::Vec<RingSlot> ring; // GS: the ESGS ring slots of its inputs
     S::Module copy;          // GS: its copy shader
+    gpu::Vec<Shader*> lines; // VS and GS: line_gs() variants (line_draw), by line_key and line_flat
+    bool line = false;       // such a variant, with its module in ir
+    uint8_t line_key = 0;    // bit 0 half z, bit 1 z clip, bit 2 quads, bit 3 the first end provokes, bit 4 adjacency
+    uint64_t line_flat = 0;
+    uint16_t line_binding = 0; // its constants of line_vs_params()
+    S::Module ir;
 };
 
 R600Dev* dev_of(FbDev* self) { return reinterpret_cast<R600Dev*>(self); }
@@ -131,7 +147,9 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
                  abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat | abi::kPipeFeatStreamOut |
-                 abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs;
+                 abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs | abi::kPipeFeatGeometry |
+                 abi::kPipeFeatDualSrc;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.features2 |= abi::kPipeFeat2SrgbRender;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
@@ -147,6 +165,9 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.samples_bits = 64;
     c.max_xfb_components = 64; // UNVERIFIED limit of VGT_STRMOUT_VTX_STRIDE; GL's least
     c.max_texel_buffer = 1u << 27; // 16-byte texels within SQ_VTX_CONSTANT_WORD1 SIZE (32 bits)
+    // GSVS items of 16384 dwords, within SQ_GSVS_RING_ITEMSIZE (15 bits); 32 parameters of the copy shader
+    // (SPI_VS_OUT_CONFIG VS_EXPORT_COUNT); 16 input vec4s, GL 3.2's least, fetched from the ring where read
+    c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = 16, c.max_gs_outputs = 32;
 }
 
 uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
@@ -236,24 +257,25 @@ bool copy_layout(gpu::Vec<VsAttr>& a, uint32_t n) {
     return true;
 }
 
-Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, uint8_t grid, const char*& why) {
+Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, uint8_t grid, bool layer_pass, const char*& why) {
     for (Program* p : gs->copies)
-        if (p->grid == grid && same_so(p->so, so)) return p;
+        if (p->grid == grid && p->layer_pass == layer_pass && same_so(p->so, so)) return p;
     gpu::Vec<VsAttr> layout; // one per GS output, beyond the vertex attributes
     if (!copy_layout(layout, static_cast<uint32_t>(gs->copy.inputs.size()))) return why = "out of memory", nullptr;
     CompileOptions o;
     o.attrs = layout.data(), o.nattrs = static_cast<uint32_t>(layout.size()), o.copy_shader = true;
     o.so = so.data(), o.nso = static_cast<uint32_t>(so.size()), o.point_grid = grid, o.point_resource = kVsPointRows;
+    o.layer_pass = layer_pass ? static_cast<uint8_t>(kVsLayerPass) : 0;
     Program* p = build(d, gs->copy, o, why);
     if (!p) return nullptr;
-    p->grid = grid;
+    p->grid = grid, p->layer_pass = layer_pass;
     if (!p->so.copy_from(so) || !gs->copies.push(p)) return why = "out of memory", free_program(d, p), nullptr;
     return p;
 }
 
 void fs_options(CompileOptions& o, uint32_t key) {
     o.two_side = key & kFsTwoSide;
-    o.alpha_one = key & kFsAlphaOne;
+    o.alpha_one = key & kFsAlphaOne, o.alpha_coverage = key & kFsAlphaCoverage;
     o.frag_rows = true, o.cbuf_resource_base = kPsCbufBase;
     o.tex_resource_base = 0, o.sampler_base = 0;
 }
@@ -307,7 +329,7 @@ P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     const bool keep = m.stage != S::Stage::kVertex;
     if (p && gs && (why = gs_supported(d, p->info))) free_program(d, p), p = nullptr;
     if (p && gs && (!gs_ring_inputs(m, sh->ring) || !copy_module(m, sh->copy))) why = "out of memory", free_program(d, p), p = nullptr;
-    if (!p || (keep && !sh->variants.push(p)) || (gs && !copy_program(d, sh, {}, 0, why))) {
+    if (!p || (keep && !sh->variants.push(p)) || (gs && !copy_program(d, sh, {}, 0, false, why))) {
         if (p && !(keep && sh->variants.size())) free_program(d, p);
         prog_shader_destroy(self, reinterpret_cast<P::Shader*>(sh));
         return pipe_decline(*self, why ? why : "out of memory"), nullptr;
@@ -322,6 +344,7 @@ void prog_shader_destroy(FbDev* self, P::Shader* s) {
     if (!sh) return;
     for (Program* p : sh->variants) free_program(d, p);
     for (Program* p : sh->copies) free_program(d, p);
+    for (Shader* l : sh->lines) prog_shader_destroy(self, reinterpret_cast<P::Shader*>(l));
     usr::destroy(sh);
 }
 
@@ -369,18 +392,21 @@ Program* es_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* la
 }
 
 Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<StreamOut>& so,
-                    bool prim_id, uint8_t grid, const char*& why) {
+                    bool prim_id, uint8_t grid, bool inst_base, bool edges, const char*& why) {
     for (Program* p : sh->variants)
-        if (!p->es && p->prim_id == prim_id && p->grid == grid && same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
+        if (!p->es && p->prim_id == prim_id && p->grid == grid && p->inst_base == inst_base && p->edges == edges &&
+            same_layout(p->attrs, layout) && same_so(p->so, so))
+            return p;
     CompileOptions o;
-    o.prim_id = prim_id;
+    o.prim_id = prim_id, o.instance_base = inst_base ? static_cast<uint8_t>(kVsInstanceBase) : 0;
+    o.edge_resource = edges ? static_cast<uint8_t>(kVsEdgeFlags) : 0;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
     o.cbuf_resource_base = kVsCbufBase, o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
     o.point_grid = grid, o.point_resource = kVsPointRows;
     Program* p = build(d, m, o, why);
     if (!p) return nullptr;
     __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
-    p->grid = grid;
+    p->grid = grid, p->inst_base = inst_base, p->edges = edges;
     if (!p->so.copy_from(so)) return why = "out of memory", free_program(d, p), nullptr;
     p->prim_id = prim_id;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
@@ -398,9 +424,18 @@ Program* fs_program(R600Dev* d, Shader* sh, const S::Module& m, uint32_t key, co
         if (p->key == key) return p;
     CompileOptions o;
     fs_options(o, key);
-    Program* p = build(d, m, o, why);
+    // the segments of line_gs(): stippled, the counter from kLineCountVarying, quads covered; smooth points covered;
+    // polygons stippled
+    namespace U = gpu::core::util;
+    S::Module vm;
+    uint16_t lb = 0;
+    uint8_t unit = 0;
+    if ((key & kFsLine) && !U::line_fs(m, key & kFsLineQuad, true, vm, &lb, true)) return why = "line fragment shader", nullptr;
+    if ((key & kFsPointAa) && !U::point_aa_fs(m, vm)) return why = "smooth point fragment shader", nullptr;
+    if ((key & kFsPolyStipple) && !U::poly_stipple_fs(m, vm, kProgUnits, &unit)) return why = "polygon stipple fragment shader", nullptr;
+    Program* p = build(d, key & (kFsLine | kFsPointAa | kFsPolyStipple) ? vm : m, o, why);
     if (!p) return nullptr;
-    p->key = key;
+    p->key = key, p->stipple_unit = unit;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
     return p;
 }
@@ -417,8 +452,19 @@ struct Frame {
     Depth z;
     bool has_z = false;
     uint32_t samples = 1;
+    uint32_t passes = 1; // multisampled layered targets: a pass per layer
     P::Rect clip;
 };
+
+// Layer pass of a multisampled layered target as a single layer (layered_image declines them); passes the
+// fewest layers of such targets. One layered view of FMASK/CMASK slices is UNVERIFIED, so it is not used
+P::Surface pass_layer(const P::Surface& s, uint32_t pass, uint32_t& passes) {
+    if (s.layers <= 1 || s.samples <= 1) return s;
+    passes = passes && passes < s.layers ? passes : s.layers;
+    P::Surface o = s;
+    o.layer = s.layer + pass, o.layers = 1;
+    return o;
+}
 
 // Layered targets: slice 0 of the level with CB/DB_*_VIEW SLICE_START the first layer ("added to the
 // RenderTargetArrayIndex") and SLICE_MAX the last; the layout's slices must be those of PITCH_TILE_MAX x SLICE_TILE_MAX
@@ -447,11 +493,11 @@ bool depth_target(const R600Dev* d, const P::Surface& s, Depth& z) {
     });
 }
 
-bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
-    uint32_t w = kMaxDim, h = kMaxDim;
+bool prepare_frame(R600Dev* d, const P::State& st, Frame& f, uint32_t pass = 0) {
+    uint32_t w = kMaxDim, h = kMaxDim, passes = 0;
     bool any = false;
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
-        const P::Surface& s = st.color[i];
+        const P::Surface s = pass_layer(st.color[i], pass, passes);
         if (!s.valid()) continue;
         if (!color_target(d, s, f.color[i].img)) return pipe_decline(d->base, "draw: colour target", i);
         f.samples = s.samples;
@@ -466,12 +512,13 @@ bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
     }
     if (st.stencil.valid()) return pipe_decline(d->base, "draw: separate stencil");
     if (st.zs.valid()) {
-        if (!depth_target(d, st.zs, f.z)) return pipe_decline(d->base, "draw: depth buffer");
+        if (!depth_target(d, pass_layer(st.zs, pass, passes), f.z)) return pipe_decline(d->base, "draw: depth buffer");
         f.samples = st.zs.samples;
         f.has_z = any = true;
         w = w < f.z.img.width ? w : f.z.img.width, h = h < f.z.img.height ? h : f.z.img.height;
     }
     if (!any) return pipe_decline(d->base, "draw: no target");
+    f.passes = passes ? passes : 1;
     if (!fixed::clip_rect(st, w, h, f.clip)) f.clip.w = f.clip.h = 0; // an empty scissor
     return true;
 }
@@ -515,11 +562,29 @@ abi::PipePrim raster_prim(const P::State& st, abi::PipePrim p) {
                                                                                     : abi::PipePrim::kTriangleStrip;
 }
 
+bool both_faces(const P::State& st, abi::PipePolyMode m) { return st.rs.poly_front == m && st.rs.poly_back == m; }
+
+// Smooth points (GL 2.1 section 3.4.2), points of polygons too: the PA's sprite squares, whose PointCoord gives
+// point_aa_fs() the coverage; multisampled ones stay round points of the shader
+bool smooth_points(const P::State& st, const P::Draw& draw) {
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    if (!(st.rs.flags & abi::kPipeRsPointSmooth) || (st.rs.flags & abi::kPipeRsDiscard) ||
+        (rp != abi::PipePrim::kPoints && !(filled(rp) && both_faces(st, abi::PipePolyMode::kPoint))))
+        return false;
+    return !(st.rs.flags & abi::kPipeRsMultisample) || P::target_samples(st) <= 1;
+}
+
+// Polygon stipple (GL 2.1 section 3.5.6) of filled polygons by poly_stipple_fs() and a texture of the pattern
+bool poly_stipple(const P::State& st, const P::Draw& draw) {
+    return (st.rs.flags & abi::kPipeRsPolyStipple) && !(st.rs.flags & abi::kPipeRsDiscard) && filled(raster_prim(st, draw.prim)) &&
+           both_faces(st, abi::PipePolyMode::kFill);
+}
+
 // Points without sprite rules (GL 2.1 3.4.1) by the shader before the PA, which draws squares of any size and centre;
 // multisampled ones are round in GL 2.1 3.3.3, which the PA cannot draw (docs/R600.md); m: the VS or GS
 uint8_t point_grid(const P::State& st, const P::Draw& draw, const S::Module& m) {
     const uint32_t fl = st.rs.flags;
-    if (raster_prim(st, draw.prim) != abi::PipePrim::kPoints || (fl & abi::kPipeRsPointSprite)) return 0;
+    if (raster_prim(st, draw.prim) != abi::PipePrim::kPoints || (fl & abi::kPipeRsPointSprite) || smooth_points(st, draw)) return 0;
     if ((fl & abi::kPipeRsMultisample) && P::target_samples(st) > 1) return 0;
     if (fl & abi::kPipeRsProgPointSize)
         for (const S::Io& io : m.outputs)
@@ -676,11 +741,10 @@ bool buffer_unit(R600Dev* d, const P::Texture& t, Unit& u, uint32_t* drv) {
 
 // cube: bit 0 cube maps filtered per face, bit 1 across faces (linear filters only, TA_CNTL_AUX of the draw);
 // drv: the stage's driver constants, sized by info
-bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, const ShaderInfo& info, Unit* u, uint32_t& cube,
-                   uint32_t* drv) {
+bool prepare_units(R600Dev* d, const P::TexBinding* tex, const ShaderInfo& info, Unit* u, uint32_t& cube, uint32_t* drv) {
     for (uint32_t i = 0; i < kProgUnits; ++i) {
         if (!(info.samplers >> i & 1)) continue;
-        const P::TexBinding& tb = st.tex[stage][i];
+        const P::TexBinding& tb = tex[i];
         const bool buffer = info.tex_buffers >> i & 1;
         if (!tb.bound() || buffer != (tb.tex.target == abi::PipeTexTarget::kBuffer))
             return pipe_decline(d->base, "draw: texture", i);
@@ -795,17 +859,27 @@ void emit_consts(Commands& c, uint32_t set, const ShaderInfo& info, const Cbufs&
 }
 
 // BLEND_CLAMP "must be zero for uscaled, sscaled and float number types", BLEND_BYPASS set for uint and sint
-void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
-    const uint64_t at = mc(&c.d, img.off);
-    const uint32_t r = slot * 4, tiles = img.pitch / 8 * (img.rows / 8);
+uint32_t cb_info(const Image& img) {
     uint32_t info = cb_format(img.format) | cb_array_mode(img.mode) | cb_number_type(img.number) | cb_comp_swap(img.swap);
     if (integer_number(img.number)) info |= kCbBlendBypass;
     else if (img.number != kNumFloat) info |= kCbBlendClamp;
     if (blend_float32(img)) info |= 1u << 23;
+    return info;
+}
+
+void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
+    const uint64_t at = mc(&c.d, img.off);
+    const uint32_t r = slot * 4, tiles = img.pitch / 8 * (img.rows / 8);
     c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
     c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
     c.set(kCbColor0View + r, img.view);
-    emit_cb_info(c, img, slot, info);
+    emit_cb_info(c, img, slot, cb_info(img));
+}
+
+// Dual source blending: colour export 1 is the second source of target 0, CB_COLOR1_INFO that of target 0 and
+// CB_TARGET_MASK without target 1 (UNVERIFIED: Mesa r600_state.c:1355, r600_state_common.c:801)
+void emit_dual_source(Commands& c, const Image& img) {
+    c.set(kCbColor0Info + 4, cb_info(img) | (img.cmask_bytes ? kCbTileFragEnable : 0u));
 }
 
 void emit_depth_prog(Commands& c, const Frame& f) {
@@ -869,7 +943,9 @@ void emit_ds(Commands& c, const P::State& st, const Frame& f, bool fill, bool r7
 
 // Clip space to window: PA_CL_VPORT_*, PA_CL_VTE_CNTL with W itself (VTX_W0_FMT), the guard band within the
 // rasterizer's range (UNVERIFIED: 16384 of Mesa r600_viewport.c:194)
-void emit_viewport(Commands& c, const P::State& st) {
+// lines: GL clips them to the view volume (GL 4.6 section 13.7), the guard band would rasterise the unclipped
+// segment whose snapped ends differ from those of the clipped one
+void emit_viewport(Commands& c, const P::State& st, bool view_clip) {
     const P::Viewport& v = st.vp;
     const bool half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
     const float sx = v.w * 0.5f, ox = v.x + sx, sy = v.h * 0.5f, oy = v.y + sy;
@@ -884,7 +960,8 @@ void emit_viewport(Commands& c, const P::State& st) {
         const float g = s > 0 ? (kRange - o) / s : 1.0f;
         return g > 1.0f ? g : 1.0f;
     };
-    const uint32_t gb[4] = {f2u(band(sy, oy)), f2u(1.0f), f2u(band(sx, ox)), f2u(1.0f)}; // VERT CLIP/DISC, HORZ
+    const float gv = view_clip ? 1.0f : band(sy, oy), gh = view_clip ? 1.0f : band(sx, ox);
+    const uint32_t gb[4] = {f2u(gv), f2u(1.0f), f2u(gh), f2u(1.0f)}; // VERT CLIP/DISC, HORZ
     c.set(kPaClGbVertClipAdj, gb, 4);
     const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
     c.set(kPaScVportZmin0, f2u(zmin));
@@ -969,7 +1046,8 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
     uint32_t out = rs.clip_mask & have;
     if (vs.info.clip_vecs >= 1) out |= 1u << 22;
     if (vs.info.clip_vecs >= 2) out |= 1u << 23;
-    if (vs.info.point_size || vs.info.layer) out |= 1u << 21; // the vector is exported either way
+    if (vs.info.point_size || vs.info.layer || vs.info.edge_flag) out |= 1u << 21; // the vector is exported either way
+    if (vs.info.edge_flag) out |= 1u << 17; // USE_VTX_EDGE_FLAG
     if (vs.info.layer) out |= 1u << 18;                       // USE_VTX_RENDER_TARGET_INDX
     if (vs.info.point_size && (rs.flags & abi::kPipeRsProgPointSize)) out |= 1u << 16;
     c.set(kPaClVsOutCntl, out);
@@ -1033,15 +1111,17 @@ void emit_programs(Commands& c, const R600Dev* d, const Program& vs, const Progr
     c.set(kSqPgmStartPs, static_cast<uint32_t>(mc(d, fs.off) >> 8));
     c.set(kSqPgmResourcesPs, fs.gprs | uint32_t{fs.stack} << 8 | clamp | first);
     // EXPORT_MODE "illegal to program this to all zeros": the compiler's masked export then
-    const uint32_t colors = fs.info.color_exports || fs.info.depth ? fs.info.color_exports : 1u;
-    c.set(kSqPgmExportsPs, colors << 1 | (fs.info.depth ? 1u : 0u));
+    const bool zexp = fs.info.depth || fs.info.coverage;
+    const uint32_t colors = fs.info.color_exports || zexp ? fs.info.color_exports : 1u;
+    c.set(kSqPgmExportsPs, colors << 1 | (zexp ? 1u : 0u));
     uint32_t smask = 0;
     for (uint32_t i = 0; i < P::kMaxTargets; ++i)
         if (targets >> i & 1) smask |= 0xfu << (4 * i);
     c.set(kCbShaderMask, smask);
     // Z_EXPORT_ENABLE, KILL_ENABLE; late Z when the shader decides about depth or coverage
     const bool late = fs.info.depth || fs.info.kills;
-    c.set(kDbShaderControl, (fs.info.depth ? 1u : 0u) | (late ? 0u : 1u << 4) | (fs.info.kills ? 1u << 6 : 0u));
+    c.set(kDbShaderControl, (fs.info.depth ? 1u : 0u) | (late ? 0u : 1u << 4) | (fs.info.kills ? 1u << 6 : 0u) |
+                                (fs.info.coverage ? 1u << 7 : 0u));
 }
 
 // The rings for items of these dwords: ESGS for 256 ES items, at least Mesa's 0x1C000 bytes; GSVS for 8 waves of 64
@@ -1188,9 +1268,16 @@ bool listed(const P::State& st, const P::Draw& draw, abi::PipePrim& list) {
     return false;
 }
 
+// Indices [first, first + count) of a draw packet
+struct Run {
+    uint32_t first = 0, count = 0;
+};
+
 struct IndexList {
     volatile uint8_t* at = nullptr; // null: only counted
     uint32_t n = 0;
+    gpu::Vec<Run>* runs = nullptr; // with at: the list's runs between restarts
+    bool oom = false;
     void put(uint32_t v) {
         if (at) reinterpret_cast<volatile uint32_t*>(at)[n] = abi::cpu_to_le32(v);
         ++n;
@@ -1252,18 +1339,115 @@ void make_list(const R600Dev* d, const P::State& st, const P::Draw& draw, IndexL
         default: break;
         }
     };
+    auto one = [&](uint32_t r0, uint32_t n) {
+        const uint32_t at = o.n;
+        run(r0, n);
+        if (o.runs && o.at && !o.runs->push({at, o.n - at})) o.oom = true;
+    };
     uint32_t r0 = 0;
     for (uint32_t i = 0; i < draw.count; ++i)
-        if (cuts && src(i) == st.ib.restart_index) run(r0, i - r0), r0 = i + 1;
-    run(r0, draw.count - r0);
+        if (cuts && src(i) == st.ib.restart_index) one(r0, i - r0), r0 = i + 1;
+    one(r0, draw.count - r0);
+}
+
+// The runs of an indexed draw between its restart indices, a packet each (CPU reads of the indices, as make_list)
+bool restart_runs(const R600Dev* d, const P::State& st, const P::Draw& draw, gpu::Vec<Run>& runs) {
+    const uint32_t ib = st.ib.index_bytes;
+    uint32_t r0 = 0;
+    for (uint32_t i = 0; i < draw.count; ++i) {
+        const uint64_t at = st.ib.mem.vram + uint64_t{draw.first + i} * ib;
+        uint32_t v = 0;
+        for (uint32_t k = ib; k--;) v = v << 8 | d->vram[at + k];
+        if (v != st.ib.restart_index) continue;
+        if (!runs.push({r0, i - r0})) return false;
+        r0 = i + 1;
+    }
+    return runs.push({r0, draw.count - r0});
+}
+
+// Edge flags mark the boundary edges of separate triangles, quads and polygons drawn as lines or points (GL 4.6
+// compatibility 10.1.17); strips and fans ignore them, as do geometry shader outputs
+bool edge_flags(const P::State& st, const P::Draw& draw) {
+    using Pr = abi::PipePrim;
+    const bool unfilled = st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill;
+    return st.edge.on && unfilled && (draw.prim == Pr::kTriangles || draw.prim == Pr::kQuads || draw.prim == Pr::kPolygon);
+}
+
+// Line stipple restarts with each primitive (GL 4.6 compatibility 14.5.2.1); PA_SC_LINE_STIPPLE resets per line or
+// per packet, so restarted strips and instances get packets of their own
+bool stipple_lines(const P::State& st, const P::Draw& draw) {
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    return (st.rs.flags & abi::kPipeRsLineStipple) && !filled(rp) && rp != abi::PipePrim::kPoints;
+}
+
+// The line_gs() variant of geometry module m (a user's or line_pass_gs()) that owner keeps
+// adj: line_pass_gs() of lines with adjacency
+Shader* line_strips(R600Dev* d, Shader* owner, const S::Module& m, const P::State& st, bool quad, uint64_t flat, bool adj,
+                    const char*& why) {
+    const uint8_t key = static_cast<uint8_t>((st.rs.flags & abi::kPipeRsClipHalfZ ? 1u : 0u) | (st.rs.flags & abi::kPipeRsDepthClamp ? 0u : 2u) |
+                                             (quad ? 4u : 0u) | (quad && (st.rs.flags & abi::kPipeRsFlatFirst) ? 8u : 0u) |
+                                             (adj ? 16u : 0u));
+    for (Shader* l : owner->lines)
+        if (l->line_key == key && l->line_flat == flat) return l;
+    gpu::core::util::LineGs o;
+    o.halfz = key & 1, o.zclip = key & 2, o.subpixel_bits = 8; // QUANT_MODE 1/256
+    o.quad = quad, o.zclamped = quad, o.flat = flat, o.first = key & 8; // quads are drawn with depth clamp
+    for (const S::ConstBuf& cb : m.cbufs)
+        if (cb.binding >= o.binding) o.binding = static_cast<uint16_t>(cb.binding + 1);
+    Shader* l = usr::make<Shader>();
+    if (!l) return why = "out of memory", nullptr;
+    l->stage = S::Stage::kGeometry, l->line = true, l->line_key = key, l->line_flat = flat, l->line_binding = o.binding;
+    Program* p = nullptr;
+    if (o.binding >= P::kMaxCbufs || !gpu::core::util::line_gs(m, o, l->ir)) {
+        why = "line geometry shader";
+    } else {
+        CompileOptions co;
+        gs_options(co);
+        p = build(d, l->ir, co, why);
+    }
+    if (p && (why = gs_supported(d, p->info))) free_program(d, p), p = nullptr;
+    if (p && (!gs_ring_inputs(l->ir, l->ring) || !copy_module(l->ir, l->copy) || !l->variants.push(p)))
+        why = "out of memory", free_program(d, p), p = nullptr;
+    if (!p || !owner->lines.push(l)) {
+        for (Program* q : l->variants) free_program(d, q);
+        usr::destroy(l);
+        return why = why ? why : "out of memory", nullptr;
+    }
+    return l;
+}
+
+// Smooth lines as GL draws them (GL 2.1 section 3.4.2): not with multisampling (GL 4.6 section 14.5.4) nor on
+// integer targets, as line_aa_draw()
+bool smooth_lines(const P::State& st, const P::Draw& draw) {
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    if (!(st.rs.flags & abi::kPipeRsLineSmooth) || (st.rs.flags & abi::kPipeRsDiscard) || filled(rp) || rp == abi::PipePrim::kPoints)
+        return false;
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid() && P::fmt_is_integer(st.color[i].fmt)) return false;
+    return !(st.rs.flags & abi::kPipeRsMultisample) || P::target_samples(st) <= 1;
+}
+
+// Lines the PA does not draw as GL asks become line_gs() segments (line_draw): 2 smooth lines, 1 stippled
+// geometry shader strips, whose counter PA_SC_LINE_STIPPLE AUTO_RESET_CNTL cannot restart per strip
+uint32_t line_route(const P::State& st, const P::Draw& draw) {
+    if (smooth_lines(st, draw)) return 2;
+    return st.gs && stipple_lines(st, draw) && !(st.rs.flags & abi::kPipeRsDiscard) ? 1 : 0;
 }
 
 bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
+    using Pr = abi::PipePrim;
+    if (smooth_lines(st, draw)) {
+        // the VGT hands a geometry shader one segment at a time: the count across a strip needs line_vs pulls
+        if (!st.gs && (st.rs.flags & abi::kPipeRsLineStipple) && draw.prim != Pr::kLines && draw.prim != Pr::kLinesAdj)
+            return pipe_decline(*self, "draw: stippled smooth line strips need line_vs pulls");
+    }
+    if ((st.rs.flags & abi::kPipeRsLineSmooth) && filled(raster_prim(st, draw.prim)) &&
+        (st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine))
+        return pipe_decline(*self, "draw: smooth polygon edges");
     if (!vgt_prim(draw.prim)) return pipe_decline(*self, "draw: primitive type", static_cast<uint32_t>(draw.prim));
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return pipe_decline(*self, "draw: shaders");
     if (st.tcs || st.tes) return pipe_decline(*self, "draw: tessellation");
     // which primitives the VGT counts and writes of quads and polygons is undocumented
-    using Pr = abi::PipePrim;
     if (st.gs) {
         if (!st.gs_ir) return pipe_decline(*self, "draw: shaders");
         const S::GsPrim in = st.gs_ir->gs_in;
@@ -1281,15 +1465,18 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (st.so.decl[i].stream || st.so.decl[i].buffer >= st.so.nbuf) return pipe_decline(*self, "draw: vertex stream");
     if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
-    const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple;
-    if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth or stippled primitives");
-    // the coverage of DB_ALPHA_TO_MASK takes the alpha of the colour export, which alpha to one replaces
-    if (P::target_samples(st) > 1 && st.ms.alpha_to_coverage && st.ms.alpha_to_one)
-        return pipe_decline(*self, "draw: alpha to coverage and alpha to one");
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    if ((st.rs.flags & abi::kPipeRsPointSmooth) && filled(rp) && !both_faces(st, abi::PipePolyMode::kPoint) &&
+        (st.rs.poly_front == abi::PipePolyMode::kPoint || st.rs.poly_back == abi::PipePolyMode::kPoint))
+        return pipe_decline(*self, "draw: smooth points of polygons with other faces");
+    if ((st.rs.flags & abi::kPipeRsPolyStipple) && filled(rp) && !both_faces(st, abi::PipePolyMode::kFill) &&
+        (st.rs.poly_front == abi::PipePolyMode::kFill || st.rs.poly_back == abi::PipePolyMode::kFill))
+        return pipe_decline(*self, "draw: polygon stipple with line or point faces");
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
-    if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
-    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-        if (st.blend[i].dual_source()) return pipe_decline(*self, "draw: dual source blending");
+    // one target with dual source factors (MAX_DUAL_SOURCE_DRAW_BUFFERS), libGL refuses others
+    for (uint32_t i = 1; i < P::kMaxTargets; ++i)
+        if ((st.blend[0].dual_source() && i < st.ncolor && st.color[i].valid()) || (i < st.ncolor && st.blend[i].dual_source()))
+            return pipe_decline(*self, "draw: dual source blending with more than one target");
     if (draw.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
         return pipe_decline(*self, "draw: index size");
     return true;
@@ -1301,10 +1488,93 @@ bool prog_draw_supported(FbDev* self, const P::State& st, const P::Draw& draw) {
     return prepare_frame(dev_of(self), st, f);
 }
 
+// The 32 x 32 R8 texture of a stipple pattern, nearest and repeated, written once
+bool stipple_binding(R600Dev* d, const uint32_t (&pattern)[32], P::TexBinding& b) {
+    b = P::TexBinding{};
+    P::Texture& t = b.tex;
+    t.fmt = PipeFmt::kR8Unorm, t.target = abi::PipeTexTarget::k2D, t.width = t.height = 32, t.driver_layout = true;
+    b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+    b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kRepeat;
+    t.mem.size = prog_tex_size(&d->base, t);
+    for (const R600Dev::StippleTex& s : d->stipple_tex)
+        if (!__builtin_memcmp(s.rows, pattern, sizeof(s.rows))) return t.mem.vram = s.off, true;
+    R600Dev::StippleTex s;
+    __builtin_memcpy(s.rows, pattern, sizeof(s.rows));
+    const uint64_t align = d->base.pipe_tex_align ? d->base.pipe_tex_align(&d->base, t) : 4096;
+    if (!t.mem.size || !d->base.vram_take || !d->base.vram_take(&d->base, t.mem.size, align ? align : 4096, s.off)) return false;
+    t.mem.vram = s.off;
+    uint8_t texels[32 * 32];
+    gpu::core::util::stipple_texels(pattern, texels);
+    if (!d->base.pipe_tex_write(&d->base, t, 0, 0, 0, 0, 32, 32, texels) || !d->stipple_tex.push(s)) {
+        retire_later(d, s.off, t.mem.size);
+        return false;
+    }
+    return true;
+}
+
+// The row transform of kFragCoord: the height of the first target, else of the depth buffer
+P::CoordRows frag_rows(const P::State& st, const Frame& f) {
+    uint32_t h = f.clip.y + f.clip.h;
+    bool target = false;
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+        if (f.color[i].on) h = f.color[i].img.height, target = true;
+    if (!target && f.has_z) h = f.z.img.height;
+    return P::coord_rows(st.rs.flags, st.rs.coord_row, h);
+}
+
+bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw);
+
+// The draw of line_route() lines: the geometry shader's line_gs() variant (or that of line_pass_gs() for the vertex
+// shader alone) makes each segment a strip or quad of its own, line_fs() stipples and covers it
+bool line_draw(FbDev* self, const P::State& st, const P::Draw& draw, bool quad) {
+    namespace U = gpu::core::util;
+    R600Dev* d = dev_of(self);
+    const char* why = nullptr;
+    S::Module pass;
+    const bool adj = !st.gs && (draw.prim == abi::PipePrim::kLinesAdj || draw.prim == abi::PipePrim::kLineStripAdj);
+    if (!st.gs && !U::line_pass_gs(st.vs_ir->outputs, reads_prim_id(*st.fs_ir), pass, adj))
+        return pipe_decline(*self, "draw: line geometry shader");
+    const S::Module& m = st.gs ? *st.gs_ir : pass;
+    const uint64_t flat = quad ? U::line_aa_flat(m.outputs, st.fs_ir->inputs, st.rs.flags) : 0;
+    Shader* l = line_strips(d, reinterpret_cast<Shader*>(st.gs ? st.gs : st.vs), m, st, quad, flat, adj, why);
+    if (!l) return pipe_decline(*self, why);
+    uint16_t fb = 0; // line_fs()'s binding, the first free one
+    for (const S::ConstBuf& cb : st.fs_ir->cbufs)
+        if (cb.binding >= fb) fb = static_cast<uint16_t>(cb.binding + 1);
+    if (fb >= P::kMaxCbufs) return pipe_decline(*self, "draw: line fragment shader constants");
+    Frame f;
+    if (!prepare_frame(d, st, f)) return false;
+    // window positions as FragCoord gives them; without stipple all pattern bits
+    const P::CoordRows rows = frag_rows(st, f);
+    const bool stipple = st.rs.flags & abi::kPipeRsLineStipple;
+    const float width = st.rs.line_width < 1.0f ? 1.0f : st.rs.line_width;
+    uint32_t lvs[4 * U::kLineVsVec4s], lfs[4 * U::kLineFsVec4s];
+    U::line_vs_params(st.vp, width, lvs);
+    U::line_fs_params(stipple ? st.rs.line_factor : 1u, stipple ? st.rs.line_pattern : 0xffffu, width, lfs);
+    const float sy = __builtin_bit_cast(float, lvs[1]), cy = __builtin_bit_cast(float, lvs[3]);
+    lvs[1] = f2u(rows.scale * sy), lvs[3] = f2u(rows.scale * cy + rows.offset), lvs[5] = f2u(1.0f / (rows.scale * sy));
+    P::State as = st;
+    as.gs = reinterpret_cast<P::Shader*>(l), as.gs_ir = &l->ir;
+    as.cb[P::kStageGs][l->line_binding] = {reinterpret_cast<const uint8_t*>(lvs), {}, sizeof(lvs)};
+    as.cb[P::kStageFs][fb] = {reinterpret_cast<const uint8_t*>(lfs), {}, sizeof(lfs)};
+    if (quad) U::line_aa_raster(as.rs), as.rs.flags |= abi::kPipeRsDepthClamp;
+    else as.rs.flags &= ~abi::kPipeRsLineStipple;
+    return prog_draw(self, as, draw);
+}
+
 bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     R600Dev* d = dev_of(self);
     if (!d->ready) return false;
     if (!draw.supported && !state_supported(self, st, draw)) return false;
+    if (const uint32_t route = line_route(st, draw)) {
+        if (!st.so.nbuf && !st.count_prims) return line_draw(self, st, draw, route == 2);
+        // stream output and primitive counts of the draw as it is, rasterizer discard on; then the lines without them
+        P::State as = st;
+        as.rs.flags |= abi::kPipeRsDiscard;
+        if (!prog_draw(self, as, draw)) return false;
+        as.rs.flags = st.rs.flags, as.so.nbuf = 0, as.count_prims = false;
+        return line_draw(self, as, draw, route == 2);
+    }
     retire(d);
     struct Mark { // the vertex area keeps what this draw stages
         R600Dev* d;
@@ -1337,18 +1607,29 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     const char* why = nullptr;
     const uint32_t ns = P::target_samples(st);
-    const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u);
     // vs on the VS sets (the VS, or as ES before the GS gp), out the VS of the PA (the VS, or the GS's copy shader)
     Shader* gsh = reinterpret_cast<Shader*>(st.gs);
     if (gsh && !st.gs_ir) return pipe_decline(*self, "draw: geometry shader without its module");
+    const uint32_t lk = gsh && gsh->line ? kFsLine | (gsh->line_key & 4 ? kFsLineQuad : 0u) : 0u;
+    const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u) |
+                         (ns > 1 && st.ms.alpha_to_one && st.ms.alpha_to_coverage ? kFsAlphaCoverage : 0u) | lk |
+                         (smooth_points(st, draw) ? kFsPointAa : 0u) | (poly_stipple(st, draw) ? kFsPolyStipple : 0u);
     const uint8_t grid = point_grid(st, draw, gsh ? *st.gs_ir : *st.vs_ir);
+    const bool per_instance = !gsh && draw.instances > 1 && stipple_lines(st, draw);
+    const bool edges = !gsh && edge_flags(st, draw);
+    if (edges && (st.edge.mem.vram + st.edge.mem.size > d->base.vram_bytes || st.edge.stride > 0x7ff || !st.edge.mem.size))
+        return pipe_decline(*self, "draw: edge flag buffer");
     Program *vs = nullptr, *gp = nullptr, *out = nullptr;
     if (gsh) {
         vs = es_program(d, vsh, *st.vs_ir, layout, gsh->ring, why);
         gp = gsh->variants[0];
-        out = vs ? copy_program(d, gsh, decls, grid, why) : nullptr;
+        bool layered = false; // without gl_Layer every primitive goes to the first layer
+        for (const S::Io& io : st.gs_ir->outputs) layered |= io.sem == S::Sem::kLayer;
+        if (!layered) f.passes = 1;
+        out = vs ? copy_program(d, gsh, decls, grid, f.passes > 1, why) : nullptr;
     } else {
-        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, why);
+        f.passes = 1;
+        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, per_instance, edges, why);
     }
     Program* fs = out ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!out || !fs) return pipe_decline(*self, why ? why : "draw: shader");
@@ -1362,8 +1643,16 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (!vdrv.resize(vs->info.driver_vec4s * 4) || !fdrv.resize(fs->info.driver_vec4s * 4) ||
         !gdrv.resize(gp ? gp->info.driver_vec4s * 4 : 0))
         return pipe_decline(*self, "draw: memory");
-    if (!prepare_units(d, st, 0, vs->info, vu, cube, vdrv.data()) || !prepare_units(d, st, 1, fs->info, fu, cube, fdrv.data()) ||
-        (gp && !prepare_units(d, st, P::kStageGs, gp->info, gu, cube, gdrv.data())))
+    // the stipple texture at the unit poly_stipple_fs() chose
+    P::TexBinding ftex[kProgUnits];
+    const P::TexBinding* ft = st.tex[1];
+    if (fs->key & kFsPolyStipple) {
+        for (uint32_t i = 0; i < kProgUnits; ++i) ftex[i] = st.tex[1][i];
+        if (!stipple_binding(d, st.rs.poly_stipple, ftex[fs->stipple_unit])) return pipe_decline(*self, "draw: polygon stipple texture");
+        ft = ftex;
+    }
+    if (!prepare_units(d, st.tex[0], vs->info, vu, cube, vdrv.data()) || !prepare_units(d, ft, fs->info, fu, cube, fdrv.data()) ||
+        (gp && !prepare_units(d, st.tex[P::kStageGs], gp->info, gu, cube, gdrv.data())))
         return false;
     if (cube == 3) { // one TA_CNTL_AUX for the draw: the cube maps asking for seamless filtering are filtered per face
         Unit* const stages[] = {vu, fu, gu};
@@ -1427,6 +1716,9 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     uint32_t index_bytes = 0, count = draw.count;
     abi::PipePrim prim = draw.prim;
     const bool listed_ = listed(st, draw, prim);
+    const bool per_run = stipple_lines(st, draw) && restarts(st, draw) && draw.prim != abi::PipePrim::kLines &&
+                       draw.prim != abi::PipePrim::kLinesAdj;
+    gpu::Vec<Run> runs;
     if (listed_) {
         if (draw.indexed && (uint64_t{draw.first} + draw.count) * st.ib.index_bytes > st.ib.mem.size)
             return pipe_decline(*self, "draw: index buffer");
@@ -1442,7 +1734,9 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         }
         if (!ib) return pipe_decline(*self, "draw: index list room");
         count = l.n, l.n = 0, index_bytes = 4;
+        l.runs = per_run ? &runs : nullptr;
         make_list(d, st, draw, l);
+        if (l.oom) return pipe_decline(*self, "draw: memory");
     } else if (draw.indexed) {
         index_bytes = st.ib.index_bytes;
         if (index_bytes == 1) {
@@ -1457,14 +1751,26 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         }
     }
 
-    // The row transform of kFragCoord: the height of the first target, else of the depth buffer
+    if (per_run && !listed_ && !restart_runs(d, st, draw, runs)) return pipe_decline(*self, "draw: memory");
+    if (!per_run && !runs.push({0, count})) return pipe_decline(*self, "draw: memory");
+    uint64_t inst_rows = 0; // {i} for instance i
+    Own rows_own{d};
+    if (per_instance) {
+        const uint64_t bytes = uint64_t{draw.instances} * 16;
+        volatile uint8_t* cpu = nullptr;
+        if (bytes <= kVertexBytes / 4) {
+            inst_rows = vertices(d, static_cast<uint32_t>(bytes), cpu);
+        } else if (d->base.vram_take && d->base.vram_take(&d->base, (bytes + 4095) & ~uint64_t{4095}, 256, rows_own.off)) {
+            rows_own.bytes = (bytes + 4095) & ~uint64_t{4095}, inst_rows = mc(d, rows_own.off), cpu = d->vram + rows_own.off;
+        }
+        if (!inst_rows) return pipe_decline(*self, "draw: instance rows room");
+        auto* w = reinterpret_cast<volatile uint32_t*>(cpu);
+        for (uint32_t i = 0; i < draw.instances; ++i)
+            for (uint32_t k = 0; k < 4; ++k) w[4 * i + k] = abi::cpu_to_le32(k ? 0u : i);
+    }
+
     if (fs->info.buffer_row) {
-        uint32_t h = f.clip.y + f.clip.h;
-        bool target = false;
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-            if (f.color[i].on) h = f.color[i].img.height, target = true;
-        if (!target && f.has_z) h = f.z.img.height;
-        const P::CoordRows r = P::coord_rows(st.rs.flags, st.rs.coord_row, h);
+        const P::CoordRows r = frag_rows(st, f);
         fdrv[0] = abi::cpu_to_le32(f2u(r.scale)), fdrv[1] = abi::cpu_to_le32(f2u(r.offset));
     }
     Cbufs vcb, fcb, gcb;
@@ -1480,8 +1786,21 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         const P::Mem& m = st.so.buf[b].mem;
         if (!so_position(d, m.vram, m.vram + m.size, st.so.append, so_slot[b])) return false;
     }
-    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-        if (f.color[i].on && !ms_prepare(d, f.color[i].img)) return pipe_decline(*self, "draw: multisample state");
+    // the later layer passes: their targets and {pass, layers} rows
+    gpu::Vec<Frame> frames;
+    gpu::Vec<uint64_t> rows;
+    if (!frames.resize(f.passes) || !rows.resize(f.passes)) return pipe_decline(*self, "draw: memory");
+    frames[0] = f;
+    for (uint32_t p = 0; p < f.passes && f.passes > 1; ++p) {
+        if (p && !prepare_frame(d, st, frames[p], p)) return false;
+        volatile uint8_t* cpu;
+        if (!(rows[p] = vertices(d, 16, cpu))) return pipe_decline(*self, "draw: vertex room");
+        const uint32_t row[4] = {p, f.passes, 0, 0};
+        for (uint32_t k = 0; k < 4; ++k) reinterpret_cast<volatile uint32_t*>(cpu)[k] = abi::cpu_to_le32(row[k]);
+    }
+    for (const Frame& fr : frames)
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+            if (fr.color[i].on && !ms_prepare(d, fr.color[i].img)) return pipe_decline(*self, "draw: multisample state");
     hdp_flush(d);
     Commands c(*d);
     if (split.change) emit_sq_split(c, split);
@@ -1502,12 +1821,24 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     emit_depth_prog(c, f);
     const bool multiwrite = st.fs_ir->color0_all && fs->info.color_exports == 1;
-    const uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
+    const bool dual = f.color[0].on && st.blend[0].dual_source() && !st.blend[0].logic;
+    uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
+    if (dual) emit_dual_source(c, f.color[0].img);
+    if (dual && fs->info.color_exports >= 2) written |= 2u; // without colour 1 the second source is undefined
     emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
     emit_ds(c, st, f, filled(raster_prim(st, draw.prim)), is_r700(d->family));
-    emit_viewport(c, st);
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    emit_viewport(c, st, !filled(rp) && rp != abi::PipePrim::kPoints);
     emit_raster(c, st, draw, f, *out, grid);
-    emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);
+    // polygon edges in line mode: AUTO_RESET_CNTL per primitive, GL's reset per polygon for triangles (UNVERIFIED that
+    // the PA counts a triangle's edges on; quads and polygons are decomposed: docs/R600.md checklist)
+    const bool line_poly = st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine;
+    const bool stip_edges = (st.rs.flags & abi::kPipeRsLineStipple) && filled(rp) && line_poly;
+    const bool stipple = stip_edges || stipple_lines(st, draw);
+    const bool per_line = stip_edges || draw.prim == abi::PipePrim::kLines || draw.prim == abi::PipePrim::kLinesAdj;
+    if (stipple) // LINE_PATTERN bit 0 first, REPEAT_COUNT minus 1; AUTO_RESET_CNTL at each line of lists, else per packet
+        c.set(kPaScLineStipple, uint32_t{st.rs.line_pattern} | uint32_t{st.rs.line_factor - 1u} << 16 | (per_line ? 1u : 2u) << 29);
+    emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage, stipple);
     emit_programs(c, d, *out, *fs, written);
     if (gp) emit_geometry(c, d, *vs, *gp, st.gs_ir->gs_out, es_dwords, gs_dwords);
     if (vs->prim_id) { // GS_SCENARIO_A, VS invocations of one primitive each (UNVERIFIED: Mesa r600_state.c:1944, 2376)
@@ -1546,41 +1877,59 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (vb[i].on) emit_vtx_resource(c, i, vb[i].at, vb[i].bytes, vb[i].stride);
     if (defaults) emit_vtx_resource(c, kResDefaults, defaults_at, P::kMaxAttribs * 16, 0);
     if (grid) emit_vtx_resource(c, kVsPointRows, points_at, kPointRows * 16, 0);
+    if (edges) emit_vtx_resource(c, kVsEdgeFlags, mc(d, st.edge.mem.vram), st.edge.mem.size, st.edge.stride);
 
     // VGT: R0.x is the index plus VGT_INDX_OFFSET (base vertex, or the first vertex of an array draw)
     c.set(kVgtPrimitiveType, vgt_prim(prim));
     c.set(kVgtIndxOffset, static_cast<uint32_t>(draw.indexed ? draw.base_vertex : static_cast<int32_t>(draw.first)));
     c.set(kVgtMinVtxIndx, 0u);
     c.set(kVgtMaxVtxIndx, 0xffffffu);
-    const bool restart = restarts(st, draw) && !listed_;
+    const bool restart = restarts(st, draw) && !listed_ && !per_run;
     c.set(kVgtMultiPrimIbResetEn, restart ? 1u : 0u);
     if (restart)
         c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.restart_index);
     if (kill) c.set(kSxMisc, 1u); // MULTIPASS: kill all primitives
-    if (prims) emit_so_begin(c, st, so_slot);
-    c.packet(kPm4IndexType, 1);
-    c.emit(index_bytes == 4 ? 1u : 0u);
-    c.packet(kPm4NumInstances, 1);
-    c.emit(draw.instances);
-    if (draw.indexed || listed_) {
-        c.packet(kPm4DrawIndex, 4);
-        c.emit(static_cast<uint32_t>(ib));
-        c.emit(static_cast<uint32_t>(ib >> 32 & 0xff));
-        c.emit(count);
-        c.emit(0u); // DI_SRC_SEL_DMA
-    } else {
-        c.packet(kPm4DrawIndexAuto, 2);
-        c.emit(draw.count);
-        c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
-    }
-    if (prims) emit_so_end(c, st, so_slot);
-    if (kill) c.set(kSxMisc, 0u);
-    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-        if (f.color[i].on) {
-            const Image& m = f.color[i].img;
-            c.sync(kCoherCbAction | (kCoherCb0DestBase << i), m.off, m.bytes());
+    // multisampled layered targets a layer per pass; only the first streams out and counts primitives
+    for (uint32_t p = 0; p < f.passes; ++p) {
+        const Frame& fr = frames[p];
+        if (p) {
+            for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+                if (fr.color[i].on) emit_target_prog(c, fr.color[i].img, i);
+            emit_depth_prog(c, fr);
         }
-    if (f.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, f.z.img.off, f.z.img.bytes());
+        if (f.passes > 1) emit_vtx_resource(c, kVsLayerPass, rows[p], 16, 0);
+        if (prims && !p) emit_so_begin(c, st, so_slot);
+        c.packet(kPm4IndexType, 1);
+        c.emit(index_bytes == 4 ? 1u : 0u);
+        for (uint32_t i = 0; i < (per_instance ? draw.instances : 1u); ++i) {
+            if (per_instance) emit_vtx_resource(c, kVsInstanceBase, inst_rows + uint64_t{i} * 16, 16, 0);
+            c.packet(kPm4NumInstances, 1);
+            c.emit(per_instance ? 1u : draw.instances);
+            for (const Run& r : runs) {
+                if (!r.count) continue;
+                if (draw.indexed || listed_) {
+                    const uint64_t at = ib + uint64_t{r.first} * index_bytes;
+                    c.packet(kPm4DrawIndex, 4);
+                    c.emit(static_cast<uint32_t>(at));
+                    c.emit(static_cast<uint32_t>(at >> 32 & 0xff));
+                    c.emit(r.count);
+                    c.emit(0u); // DI_SRC_SEL_DMA
+                } else {
+                    c.packet(kPm4DrawIndexAuto, 2);
+                    c.emit(r.count);
+                    c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
+                }
+            }
+        }
+        if (prims && !p) emit_so_end(c, st, so_slot);
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+            if (fr.color[i].on) {
+                const Image& m = fr.color[i].img;
+                c.sync(kCoherCbAction | (kCoherCb0DestBase << i), m.off, m.bytes());
+            }
+        if (fr.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, fr.z.img.off, fr.z.img.bytes());
+    }
+    if (kill) c.set(kSxMisc, 0u);
     emit_msaa(c, 1, false, ~0u, false);
     restore_engine(c);
     if (!c.post()) return pipe_decline(*self, "draw: ring");
@@ -1594,6 +1943,26 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
 bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     R600Dev* d = dev_of(self);
     if (!d->ready) return false;
+    // multisampled layered targets: each layer as a single-layer target, as gpu-srv clears layers
+    uint32_t layers = 1;
+    bool ms_layered = st.zs.valid() && st.zs.samples > 1 && st.zs.layers > 1;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i)
+        ms_layered |= st.color[i].valid() && st.color[i].samples > 1 && st.color[i].layers > 1;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets && ms_layered; ++i)
+        if (st.color[i].valid() && st.color[i].layers > layers) layers = st.color[i].layers;
+    if (ms_layered && st.zs.valid() && st.zs.layers > layers) layers = st.zs.layers;
+    for (uint32_t l = 0; l < layers && ms_layered; ++l) {
+        P::State one = st;
+        auto at = [l](P::Surface& s) {
+            if (!s.valid() || s.layers <= 1) return;
+            if (l >= s.layers) s = P::Surface{};
+            else s.layer += l, s.layers = 1;
+        };
+        for (uint32_t i = 0; i < one.ncolor && i < P::kMaxTargets; ++i) at(one.color[i]);
+        at(one.zs);
+        if (!prog_clear(self, one, clr)) return false;
+    }
+    if (ms_layered) return true;
     const bool all = clr.mask & abi::kPipeClearNoMasks;
     Image color[P::kMaxTargets];
     uint32_t targets = 0, w = kMaxDim, h = kMaxDim, samples = 1;

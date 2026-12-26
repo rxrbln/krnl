@@ -140,12 +140,16 @@ void parse_cea(EdidInfo& e, const uint8_t* p) {
         {1, 640, 480}, {4, 1280, 720}, {16, 1920, 1080},
     };
     const uint32_t d = p[2];
+    if (p[1] >= 2 && (p[3] & 0x40u)) e.pcm_rates |= 0x07u; // basic audio
     if (d >= 4 && d <= 127) {
         for (uint32_t i = 4; i < d;) {
             const uint32_t tag = p[i] >> 5, len = p[i] & 0x1fu;
             if (i + 1 + len > d) break;
             if (tag == 3 && len >= 3 && p[i + 1] == 0x03 && p[i + 2] == 0x0c && p[i + 3] == 0x00) {
                 e.hdmi = true;
+            } else if (tag == 1 && p[1] >= 3) {
+                for (uint32_t j = 1; j + 2 <= len; j += 3) // PCM with 16 bits, for at least two channels
+                    if ((p[i + j] >> 3 & 0x0fu) == 1 && (p[i + j] & 7u) && (p[i + j + 2] & 1u)) e.pcm_rates |= p[i + j + 1] & 0x7fu;
             } else if (tag == 2 && p[1] >= 3) {
                 for (uint32_t j = 0; j < len; ++j) {
                     const uint8_t svd = p[i + 1 + j];
@@ -258,6 +262,7 @@ bool edid_parse(const uint8_t* data, size_t len, EdidInfo& e) {
     e.raw.clear();
     e.valid = e.digital = e.hdmi = e.has_range = e.cvt_std = false;
     e.max_clock = e.min_vhz = e.max_vhz = e.min_hkhz = e.max_hkhz = 0;
+    e.pcm_rates = 0;
     if (!data || len < 128 || !block_ok(data)) return false;
     for (uint32_t i = 0; i < 8; ++i)
         if (data[i] != kHdr[i]) return false;

@@ -373,6 +373,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                   abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
                   abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma | // native v_*_f64, the rest by lower_doubles()
                   abi::kPipeFeat2MirrorClamp;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     if (gcn_dev(self)->compute) c.features |= abi::kPipeFeatCompute;

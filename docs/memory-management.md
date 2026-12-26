@@ -164,12 +164,35 @@ programs and ends the one that took the memory.
 First touches stop at half of the margin (`Pmm::can_touch()`) unless a server
 or a process below 1 MiB makes them: so the program that uses up the memory is
 the one that ends, not a server that needs its next page then. With swap space
-the program waits instead while a page goes out, and takes from the margin only
-when swapping has nothing to free (all its pages shared). A fault whose page,
+the program waits instead while a page goes out. Below the emergency reserve,
+when swapping has nothing to free (pages shared after a fork are not swapped
+out), the faulting program ends ("no free page"). A fault whose page,
 or page table, cannot be allocated waits as well; once swap is full, or the
 area is gone, nothing waits and the program ends. A swap-in without a free page
-waits for the swap-out that runs. `tests/oomtest.cc` checks this, with and
-without swap. It is a margin, not accounting.
+waits for the swap-out that runs. If none runs, the slot and its data stay:
+the task waits for a swap-out or 10 ms (`swap_wait_page_memory()`) and reads
+the page again, a call is made again. A page is lost only by a read error or
+a wrong hash. After `g_swap_wait_ms` (30 s) without a page the program ends
+("no free page"), also in a call, before the call has any effect. A call does
+not fail with `kErrNoMem` there: libc maps that by call, to `EMFILE` (open,
+pipe2, dup), `ENOSPC` (mkdir), `EAGAIN` (fork), `ENOBUFS` (sockets), `ENOLCK`
+(fcntl locks), so a page that cannot come in would read as another error.
+`tests/oomtest.cc` checks this, with and without swap. It is a margin, not
+accounting.
+
+The kernel has no floor of its own beneath the margin yet: allocations of the
+kernel and those for programs take the same last pages. A first attempt, a
+quarter of the margin that only servers, `no_swap` processes and the swap path
+may take, did not hold under 64 small processes and a full area:
+- an allocation failed at 149 free pages, above that floor of 108: the spared
+  pages below 16 MiB for ISA DMA count as free, so `free_pages()` is the wrong
+  measure for a floor;
+- kernel allocations made for a program (kernel stack and structures of a
+  fork, `kKernel`) are not under it, and they are what took the pages;
+- a rivr shell that gets `kErrNoMem` ends ("std.string: out of memory"), so
+  who may take the floor decides whether the console survives.
+A floor needs a measure of usable free pages, accounting of kernel allocations
+by the program they are for, and a rule for who may take it.
 
 **Calls and swapping.** The kernel holds its lock in a copy from or to a
 program and cannot wait for the disk there. `swap_await_operands()` brings in
@@ -181,9 +204,10 @@ page it points to comes in as well. Until the next call these pages and the
 ring are not swapped out. A copy that still finds a page missing, through a
 pointer in a structure, fails the call and `swap_repeat_call()` repeats it. If
 the page cannot be read, the call ends with `kErrIo`. While there is swap space
-one `read()` or `write()` moves at most 256 KiB, and `fork()` and `exec()` wait
-for pages instead of failing. `tests/swaptest.cc` checks this; it needs a machine with
-little memory (56 MiB) to swap at all.
+one `read()` or `write()` moves at most 256 KiB, and `fork()`, `exec()`,
+`pipe()` and `socketpair()` wait for pages instead of failing.
+`tests/swaptest.cc` checks this; it needs a machine with little memory
+(56 MiB) to swap at all.
 
 **Swap areas.** As in Linux, the first page of an area is never written: slot
 n is page n, so a mkswap header, or the boot sector of a partition, stays. At
@@ -200,7 +224,8 @@ faults ("swapped-out page lost: killing task") and the log names the slot. The
 hash takes about 1 µs per 4 KiB page, a swap-in through blk-srv about 450 µs.
 Nothing that swapping itself depends on waits for a swapped-out page: init,
 servers and drivers (`kSpawnServer`), programs spawned with `kSpawnNoSwap` (by
-kCapSuper) and their forks are marked `no_swap` at spawn, and the victim
+kCapSuper) and their forks are marked `no_swap` at spawn; an `exec()` keeps
+it for servers only, so what a `kSpawnNoSwap` shell runs swaps. The victim
 selection skips them, the backing server and every task with kCapServer, which
 serving a path needs (users have only kCapSpawn and kCapBind). `/proc/<pid>/status`
 shows `swapped=` (pages in swap) and `noswap`.
@@ -276,15 +301,20 @@ overwrites slots while pages are out (`swaptest <dev> lose`).
   a global kernel page that every CPU has read must fault on every CPU after the unmap (`scripts/test.sh x86_64`, TCG).
 - W^X for kernel memory on x86_64: the HAL turns on EFER.NXE where the CPU has it. Before the kernel tables are
   loaded, every leaf of the identity map gets NX, and with it the direct map, which shares those tables. The direct
-  map above 64 GiB, map_mmio and the early framebuffer get NX too. The exception is the kernel's code, from the image
-  start to `hal_text_end` (trap.S, section `.text$~`, sorted last), which is read-only and executable. Large pages
-  across its ends are split down to 4 KiB.
+  map above 64 GiB, map_mmio and the early framebuffer get NX too. The image's own pages follow its PE section table:
+  UEFI loads the headers, and `mk_bzimage64.py` puts a copy at 0x100 of the bzImage payload with its offset at 0x3C. Code sections are read-only and
+  executable. The header and the sections without write access (.rdata, .rodata, .reloc) are read-only. Large pages
+  across section ends are split down to 4 KiB. `release_packed_modules` (EFI) makes the zstd module frames writable
+  again before they go to the PMM. The image's alias in the direct map shares these entries, so it has the same
+  rights; nxtest stores through it. Without a section table the HAL warns
+  (`[hal] nx: WARNING: ... kernel memory unprotected`) and drops every NX bit; nxtest then fails.
   - The AP start code at 0x8000 is executable from the first `cpu_start` until `HalOps::cpus_started`. That hook
     makes it NX and runs `tlb_shootdown_all()`, before pages 1..15 go to the PMM.
   - `kexec` makes the page of its copied trampoline executable on the boot CPU right before the jump.
-  - The boot log shows `[hal] nx: kernel code <start>..<end> read-only, the rest not executable`.
+  - The boot log shows `[hal] nx: kernel code <start>..<end>, header and <n> data sections read-only, the rest not
+    executable`.
   - `SELFTEST=1` with `nxtest` checks every CPU: a fresh RAM page and the held start code pages, each holding a
-    `ret`, must not execute, and a store into the HAL's code must fault.
+    `ret`, must not execute, and stores into the HAL's code and read-only data must fault.
 
 ### Memory of the UEFI firmware (x86_64)
 
@@ -363,6 +393,7 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
 | kernel device mappings (`map_mmio`) on i386: 12 MiB | `hal/x86/pc-bios/hal.cc` | they grow into free kernel PDEs, but the 3G/1G layout leaves only one beside the two boot PDEs: the direct map runs to PDE 1017. Ending the direct map at the top of RAM lifts this |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
+| no kernel floor beneath the margin | `kern::Pmm` | under many small processes kernel allocations and programs take the same last pages (see Page faults) |
 | sparc64 kernel image: 40 locked 4 MiB TLB entries (160 MiB from 0x400000) | `hal/sparc64/sun4u/linker.ld` | 64 entries, up to 8 for OpenBIOS, 16 kept unlocked; the link fails beyond. The embedded programs in `.rodata` count, but need no locked entry |
 
 ## Target design

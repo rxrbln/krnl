@@ -24,7 +24,7 @@ struct Pipe {
     Queue queue;
     Arena arena;
     Batch batch;
-    gpu::Vec<SysBo> sys; // sorted by GPU address
+    bcm::BoList<SysBo> sys;
     gpu::Vec<uint32_t> batch_bos; // GPU addresses of the BOs the open batch uses
     gpu::Vec<uint8_t> view; // the CPU's linear rows of a tiled colour BO (color_cpu_begin)
     gpu::Vec<Bo> oq_pages;       // occlusion counters

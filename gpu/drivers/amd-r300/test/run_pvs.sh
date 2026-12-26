@@ -10,27 +10,29 @@ pvs="$d/r300_pvs.cc gpu/core/shader/webs.cc"
 mkdir -p $out/tmp || exit 1
 export TMPDIR=$PWD/$out/tmp
 freestanding="-std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wall -Wextra -Werror -Iinclude -Iuser -Igpu"
-for f in $pvs; do
-    ${CXX:-g++} $freestanding -nostdinc++ -O2 -c $f -o $out/$(basename $f .cc)_freestanding.o || exit 1
-done
 . scripts/host-objs.sh
+for f in $pvs; do host_obj "$f" ${CXX:-g++} $freestanding -nostdinc++ -O2; done
 . scripts/host-rivr.sh
 export PVS_FLAGS="-std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-missing-field-initializers -ffp-contract=off -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp"
 common="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/webs.cc $(ls gpu/core/shader/glsl/*.cc | tr '\n' ' ')"
 srcs="$common $d/test/pvs_test.cc"
-obj() { echo "$out/$(echo "$1" | tr / _).o"; }
-for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-4}" -I{} sh -c '
-    ${CXX:-g++} $PVS_FLAGS -MD -c "{}" -o '"$out"'/$(echo "{}" | tr / _).o' || exit 1
 objs=""
-for f in $srcs; do objs="$objs $(obj "$f")"; done
+for f in $srcs; do
+    host_obj "$f" ${CXX:-g++} $PVS_FLAGS
+    objs="$objs $host_o"
+done
 # the compiler as is, and with one encoding broken on purpose (R300_PVS_MUTATE in r300_pvs.cc)
+mut=""
 for k in 0 1 2 3 4; do
-    o=$out/r300_pvs_m$k.o
-    if [ ! -e $o ] || [ $d/r300_pvs.cc -nt $o ] || [ $d/r300_pvs.h -nt $o ] || [ gpu/core/shader/webs.h -nt $o ]; then
-        ${CXX:-g++} $PVS_FLAGS -DR300_PVS_MUTATE=$k -c $d/r300_pvs.cc -o $o || exit 1
-    fi
+    host_obj $d/r300_pvs.cc ${CXX:-g++} $PVS_FLAGS -DR300_PVS_MUTATE=$k
+    mut="$mut $host_o"
+done
+host_wait || exit 1
+k=0
+for o in $mut; do
     rm -f $out/pvs_test_m$k
     ${CXX:-g++} -fsanitize=address,undefined $objs $o rivr/build/librivr.a -lpthread -o $out/pvs_test_m$k || exit 1
+    k=$((k + 1))
 done
 # rivr targets and the glsl prelude cache live as long as the process
 $out/pvs_test_m0 "$@" || exit 1

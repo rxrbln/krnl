@@ -21,6 +21,7 @@ struct Insn {
     uint8_t size = 0;    // bytes of the operands
     uint8_t address = 0; // bytes of addresses
     uint8_t rep = 0;     // F2h or F3h
+    bool p66 = false;    // 66h operand-size / SSE prefix
     bool rex = false;    // registers 4 to 7 are SPL to DIL
     uint8_t mod = 3, reg = 0, rm = 0;
     // The memory operand

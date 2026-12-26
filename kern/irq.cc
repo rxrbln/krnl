@@ -104,13 +104,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.irq != irq) continue;
-            if ((d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
-                (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                 (t->caps & kCapConsole) != 0)) {
+            if (pci_class_allowed(d, t->caps)) {
                 irq_allowed = true;
                 break;
             }
@@ -346,7 +340,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kGetId:
             return static_cast<int32_t>(sqe.op_flags == 0 ? t->pid : t->id);
         case abi::OpCode::kKexec:
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
             return handle_kexec(t, sqe);
 #else
             return abi::kErrNotImpl;

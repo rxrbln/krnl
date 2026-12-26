@@ -119,12 +119,11 @@ ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o PreferredAuthentications=none root@192.168.10.210 'echo hi'
 ```
 
-`sshd` implements the legacy SCP server modes (`scp -t`/`scp -f`) in the `scp` boot module;
-it does not implement the SFTP subsystem. OpenSSH 9+ defaults `scp` to SFTP, so pass `-O`
-to use the legacy protocol:
+`sshd` runs `sftp-server` from the root file system for the SFTP subsystem (version 3), which `sftp`
+and the `scp` of OpenSSH 9+ use. The legacy protocol (`scp -O`) needs `scp` there instead:
 
 ```sh
-scp -O -q -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+scp -q -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o PreferredAuthentications=none build/riscv64-visionfive2/krnl.bin \
     root@192.168.10.210:/fat/krnl.new
 ```
@@ -133,9 +132,9 @@ Update the kernel/DTB/trampoline over the network without moving the SD card:
 
 ```sh
 # upload to a temporary name on the FAT boot partition
-scp -O -P 2222 ... build/riscv64-visionfive2/krnl.bin root@<board>:/fat/krnl.new
+scp -P 2222 ... build/riscv64-visionfive2/krnl.bin root@<board>:/fat/krnl.new
 # optionally verify by downloading it back and comparing hashes
-scp -O -P 2222 ... root@<board>:/fat/krnl.new /tmp/krnl.check
+scp -P 2222 ... root@<board>:/fat/krnl.new /tmp/krnl.check
 # swap into place and flush the FAT + block caches, then reboot
 ssh -p 2222 ... root@<board> 'mv /fat/krnl.new /fat/krnl.bin'
 ssh -p 2222 ... root@<board> 'sync'

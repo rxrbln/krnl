@@ -57,12 +57,15 @@ public:
         mutable uint32_t dirty = 0;   // set to 1 by JIT inline Mode X stores
     };
     const Direct* direct() const { return &_direct; }
+    void note_dirty() const { ++_dirty_gen; }
     void update_direct();
     void set_bank(uint32_t bank) { _bank = bank, ++_dirty_gen, update_direct(); }
     uint32_t plane_bytes() const { return static_cast<uint32_t>(_cells.size()); }
     uint8_t load(uint32_t at);
     void store(uint32_t at, uint8_t v);
     void store_bytes(uint32_t at, uint32_t n, uint64_t v);
+    void store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size);
+    void store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes);
     void unchain(const uint8_t* from); // the planes take over the linear memory
     void chain(uint8_t* to) const;
     void clear_planes() { _cells.assign(_cells.size(), 0), ++_dirty_gen; }
@@ -71,6 +74,11 @@ public:
     void set_pixel(uint32_t cell, uint32_t bit, uint8_t color);
 
     bool graphics() const { return _gc[hw::kVgaGcMisc] & hw::kVgaGcGraphics; }
+    bool text_active() const { return _text_active; }
+    void mark_text_active() { _text_active = true; }
+    void sync_text_shadow(Vm& vm);
+    void sync_text_byte(uint32_t addr, uint8_t v);
+    bool poll_text(Vm& vm);
     void render(Vm& vm, uint64_t now, Picture& p) const;
     bool render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force = false) const;
     // The screen of a text mode: the character of each cell with its attribute above, and the cursor if it is shown
@@ -101,6 +109,7 @@ private:
     struct Beam {
         uint64_t line_ns, shown_ns, frame_ns;
         uint32_t total, shown, retrace, retrace_end; // lines
+        uint32_t line_ns32, line_rcp, shown_ns32, shown_end_ns, retrace_start_ns, retrace_end_ns;
     };
     uint32_t color(uint8_t dac) const;
     uint32_t palette(uint32_t attribute) const;
@@ -132,9 +141,13 @@ private:
     mutable uint32_t _dirty_gen = 1;
     Direct _direct{};
     Beam _beam{};
+    mutable uint64_t _frame_base = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0, _last_width = 0, _last_height = 0;
     mutable std::vector<uint32_t> _line_buf;
+    std::vector<uint8_t> _text_shadow;
+    uint32_t _text_shadow_base = 0;
+    bool _text_active = false;
     Vbe _vbe{};
 };
 

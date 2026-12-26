@@ -98,6 +98,13 @@ struct XhciSlot {
     uint32_t  ep0_enq = 0, ep0_cycle = 1;
 };
 
+// Memory for the controller, with the address that it has there
+uintptr_t dma_alloc(const UsbHcd& hcd, uint32_t len, uint64_t* dma) {
+    const uintptr_t va = usb_dma_alloc(*hcd.ring, len, dma, hcd.dma_limit);
+    *dma += hcd.dma_offset;
+    return va;
+}
+
 struct XhciHcd {
     UsbHcd    base{};
     uintptr_t op = 0, rt = 0, db = 0;
@@ -299,7 +306,7 @@ struct XhciHcd {
         }
         auto* s = static_cast<XhciSlot*>(usr::malloc(sizeof(XhciSlot)));
         uint64_t spa = 0;
-        const uintptr_t sva = s ? usb_dma_alloc(*base.ring, 2u * kPage, &spa, base.dma_limit) : 0;
+        const uintptr_t sva = s ? dma_alloc(base, 2u * kPage, &spa) : 0;
         const uint32_t id = static_cast<uint32_t>(cmd_slot) << 24;
         if (!sva) {
             usr::free(s);
@@ -530,7 +537,7 @@ bool xhci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
         p->hc_streams = static_cast<UsbRingPos*>(usr::malloc(p->streams * sizeof(UsbRingPos)));
         if (!p->hc_streams) return false;
     }
-    p->hc_va = usb_dma_alloc(*hcd->ring, p->streams ? stream_layout(*p).total : kPage, &p->hc_pa, hcd->dma_limit);
+    p->hc_va = dma_alloc(*hcd, p->streams ? stream_layout(*p).total : kPage, &p->hc_pa);
     if (!p->hc_va) return false;
     p->hc_id = (static_cast<uint32_t>(s->slot_id) << 8) | (p->ep_num * 2u + (p->is_in ? 1u : 0u));
     if (x->configure_pipe(*s, p, false)) return true;
@@ -544,7 +551,7 @@ void xhci_pipe_queue(UsbHcd* hcd, UsbPipe* p, uint32_t n) {
     const uint32_t ring = ring_offset(*p, t.stream);
     UsbRingPos* s = p->streams ? &p->hc_streams[t.stream - 1u] : nullptr;
     t.hw = XhciHcd::push(p->hc_va + ring, p->hc_pa + ring, s ? &s->enq : &p->hc_enq, s ? &s->cycle : &p->hc_cycle,
-                         t.buf == kNoBuf ? 0u : p->data_pa(t.buf), t.len,
+                         t.buf == kNoBuf ? 0u : p->data_pa(t.buf) + hcd->dma_offset, t.len,
                          (p->is_isoc ? (kTrbIsoch << 10) | kTrbSia : kTrbNormal << 10) | kTrbIoc | (p->is_in ? kTrbIsp : 0u),
                          s ? stream_layout(*p).trbs : kRingTrbs);
     self(hcd)->doorbell(static_cast<uint8_t>(p->hc_id >> 8), (p->hc_id & 0xFFu) | (static_cast<uint32_t>(t.stream) << 16));
@@ -631,15 +638,14 @@ void xhci_stop(UsbHcd* hcd) {
 // Pages the controller keeps its own state in.
 bool setup_scratchpad(XhciHcd* x, uint32_t pages) {
     if (!pages) return true;
-    abi::IoRing& ring = *x->base.ring;
     uint64_t array_pa = 0;
-    x->scratch_array = usb_dma_alloc(ring, pages * 8u, &array_pa, x->base.dma_limit);
+    x->scratch_array = dma_alloc(x->base, pages * 8u, &array_pa);
     if (!x->scratch_array) return false;
     auto* entry = reinterpret_cast<volatile uint64_t*>(x->scratch_array);
     for (uint32_t i = 0; i < pages; i += 64u) {
         const uint32_t n = pages - i < 64u ? pages - i : 64u;
         uint64_t pa = 0;
-        const uintptr_t va = usb_dma_alloc(ring, n * kPage, &pa, x->base.dma_limit);
+        const uintptr_t va = dma_alloc(x->base, n * kPage, &pa);
         if (!va) return false;
         x->scratch_blocks[i / 64u] = va;
         for (uint32_t k = 0; k < n; ++k) entry[i + k] = abi::cpu_to_le64(pa + k * static_cast<uint64_t>(kPage));
@@ -680,7 +686,7 @@ void walk_capabilities(XhciHcd* x, uintptr_t mmio, uint32_t hccparams1, uint64_t
 }
 
 UsbHcd* init_xhci_common(abi::IoRing& ring, uintptr_t mmio, uint64_t limit,
-                         const char* name, const abi::PciDevInfo* pci) {
+                         const char* name, const abi::PciDevInfo* pci, uint64_t dma_offset = 0) {
     if (mmio == 0 || limit < 0x420u) return nullptr;
     const uint8_t  caplen = mm8(mmio);
     const uint32_t hcsparams1 = mm32(mmio + 0x04u), hcsparams2 = mm32(mmio + 0x08u), hccparams1 = mm32(mmio + 0x10u);
@@ -695,6 +701,7 @@ UsbHcd* init_xhci_common(abi::IoRing& ring, uintptr_t mmio, uint64_t limit,
     UsbHcd& b = x->base;
     b.ring = &ring;
     b.num_ports = static_cast<uint8_t>(nports);
+    b.dma_offset = dma_offset;
     b.dma_limit = (hccparams1 & 1u) ? ~0ull : 0x100000000ull;
     const uint32_t psa = (hccparams1 >> 12) & 0xFu; // MaxPSASize: up to 2^(psa + 1) contexts, stream 0 is reserved
     b.max_streams = psa ? (2u << psa) - 1u : 0u;
@@ -706,7 +713,7 @@ UsbHcd* init_xhci_common(abi::IoRing& ring, uintptr_t mmio, uint64_t limit,
     x->ctx = (hccparams1 & (1u << 2)) ? 64u : 32u;
     x->max_slots = static_cast<uint8_t>(max_slots);
     x->port_major = static_cast<uint8_t*>(usr::malloc(nports));
-    x->va = usb_dma_alloc(ring, XhciHcd::kTotal, &x->pa, b.dma_limit);
+    x->va = dma_alloc(b, XhciHcd::kTotal, &x->pa);
     if (!x->port_major || !x->va) {
         release(x);
         return nullptr;
@@ -780,10 +787,10 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 }
 
 UsbHcd* probe_xhci_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint64_t mmio_phys, uint32_t irq,
-                        const char* name, uint64_t mmio_size) {
+                        const char* name, uint64_t mmio_size, uint64_t dma_offset) {
     (void)mmio_phys;
     (void)irq;
-    return init_xhci_common(ring, mmio_va, mmio_size, name, nullptr);
+    return init_xhci_common(ring, mmio_va, mmio_size, name, nullptr, dma_offset);
 }
 
 } // namespace usb

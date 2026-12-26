@@ -1,4 +1,4 @@
-// ping: native rivr ICMP echo client over /net/ping
+// ping: native rivr ICMP echo client over /net/ping, with -6 over /net/ping6
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -12,21 +12,37 @@ fn isize cstr_len(*u8 s) {
 }
 
 fn isize main(isize argc, **u8 argv) {
-    if argc >= 2 {
-        i64 wfd = open("/dev/net/ping", O_WRONLY, 0);
-        if (wfd < 0)
+    isize at = 1;
+    *u8 file = "/dev/net/ping";
+    if at < argc && argv[at][0] == '-' {
+        if argv[at][1] != '6' || argv[at][2] != 0 {
+            print("usage: ping [-6] [HOST]");
+            return 2;
+        }
+        file = "/dev/net/ping6";
+        at += 1;
+    }
+    if argc > at + 1 {
+        print("usage: ping [-6] [HOST]");
+        return 2;
+    }
+    if at < argc {
+        i64 wfd = open(file, O_WRONLY, 0);
+        if wfd < 0 {
+            print("ping: no network");
             return 1;
-        i64 len = cstr_len(argv[1]) as i64;
-        i64 sent = write(wfd, argv[1], len);
+        }
+        i64 len = cstr_len(argv[at]) as i64;
+        i64 sent = write(wfd, argv[at], len);
         close(wfd);
         if (len == 0 || sent != len) {
             print("ping: request failed");
             return 1;
         }
     }
-    i64 fd = open("/dev/net/ping");
+    i64 fd = open(file);
     if fd < 0 {
-        print("ping: cannot open /net/ping");
+        print("ping: no network");
         return 1;
     }
     [256]u8 buf;
@@ -36,7 +52,9 @@ fn isize main(isize argc, **u8 argv) {
         write(1, &buf[0], n);
         if (buf[(n - 1) as isize] != '\n')
             write(1, "\n", 1);
-        // Only an answered request ends in "ok"; otherwise the text names the reason.
+        // An answered request ends in "ok" or begins with "pong6"; otherwise the text names the reason.
+        if (n > 4 && buf[0] == 'p' && buf[1] == 'o' && buf[2] == 'n' && buf[3] == 'g')
+            return 0;
         return if (n > 3 && buf[n as isize - 3] == ' ' && buf[n as isize - 2] == 'o' && buf[n as isize - 1] == 'k') 0 else 1;
     }
     1

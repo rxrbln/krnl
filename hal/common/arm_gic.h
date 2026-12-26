@@ -112,6 +112,11 @@ public:
         }
         w32(bank(irq, target) + kDIsenabler + (irq / 32) * 4u, 1u << (irq % 32));
     }
+    // A shared interrupt that comes as a pulse; only while it is off
+    void set_edge(uint32_t irq) const {
+        const uintptr_t reg = dist_ + 0xC00u + irq / 16u * 4u; // GICD_ICFGR
+        w32(reg, r32(reg) | 2u << irq % 16u * 2u);
+    }
     void mask(uint32_t irq, const GicCpu& self) const {
         w32(bank(irq, self) + kDIcenabler + (irq / 32) * 4u, 1u << (irq % 32));
     }

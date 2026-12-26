@@ -116,7 +116,7 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 |--------|---------|-------------|
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
 | Mass storage with 512-byte sectors: Bulk-Only (`usb-msc`), USB Attached SCSI (`usb-uas`) | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
-| Audio | `snd-srv`, started at boot when there is a PCI sound controller | UHCI, OHCI, xHCI |
+| Audio | `snd-srv`, started at boot when there is a sound controller on PCI or one that a board has built in | UHCI, OHCI, xHCI |
 | Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`), ASIX AX88179 (`usb-ax88179`), SMSC LAN95xx (`usb-smsc95xx`), Microchip LAN78xx (`usb-lan78xx`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
 
 A bulk pipe can have streams (`UsbPipe::streams`, xHCI only): every transfer names its stream, the device picks the stream it works on, and each has a transfer ring of its own. Transfers of different streams finish in any order and are reported in the order queued.

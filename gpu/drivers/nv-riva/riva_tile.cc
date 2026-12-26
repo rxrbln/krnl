@@ -10,6 +10,7 @@
 #include "drivers/nv-riva/riva_internal.h"
 
 #include "drivers/common/fixed_util.h"
+#include "drivers/nv-common/nv_tile.h"
 
 namespace fb::riva {
 
@@ -20,20 +21,10 @@ constexpr uint32_t kTileAlign = 16384;
 bool tiles(const RivaDev* d) { return d->chipset >= 0x10 && d->chipset < 0x30; }
 bool nv20(const RivaDev* d) { return d->chipset >= 0x20; }
 
-// Region registers of PFB and the copy PGRAPH keeps, as nouveau programs them with the engine idle
+// Region registers of PFB and the copies PGRAPH keeps (nv_tile.h), with the engine idle
 void program(RivaDev* d, uint32_t i, uint32_t addr, uint32_t limit, uint32_t pitch, uint32_t zcomp) {
     riva_wait_idle(&d->base);
-    wr(d, kPfbTileLimit + i * 16, limit), wr(d, kPfbTileSize + i * 16, pitch), wr(d, kPfbTile + i * 16, addr);
-    (void)rd(d, kPfbTile + i * 16);
-    if (!nv20(d)) {
-        wr(d, kGrTileLimit10 + i * 16, limit), wr(d, kGrTileSize10 + i * 16, pitch), wr(d, kGrTile10 + i * 16, addr);
-        return;
-    }
-    wr(d, kPfbZcomp + i * 4, zcomp);
-    wr(d, kGrTileLimit20 + i * 16, limit), wr(d, kGrTileSize20 + i * 16, pitch), wr(d, kGrTile20 + i * 16, addr);
-    const uint32_t rdi[4][2] = {{kRdiTileLimit, limit}, {kRdiTileSize, pitch}, {kRdiTile, addr}, {kRdiZcomp, zcomp}};
-    for (const auto& r : rdi) wr(d, kGrRdiIndex, r[0] + 4 * i), wr(d, kGrRdiData, r[1]);
-    wr(d, kGrZcomp20 + i * 4, zcomp);
+    nv::tile_set(d, nv::tile_regs(d->chipset), i, addr, limit, pitch, zcomp);
 }
 
 // Z compression of a depth buffer as nouveau's nv20/nv25 fb tile_comp: one tag per 64 bytes and memory partition,
@@ -98,8 +89,9 @@ uint32_t tile_pitch(const RivaDev* d, uint32_t row_bytes) {
 
 uint64_t tile_bytes(const RivaDev* d, uint32_t pitch, uint32_t height) {
     if (!tiles(d)) return uint64_t{pitch} * height;
+    // whole bands, and whole 16 KiB: LIMIT keeps bits 14 and up (nv10_pfb.xml), the region runs on to there
     const uint64_t band = uint64_t{pitch} * (nv20(d) ? 64 : 32), bands = (uint64_t{pitch} * height + band - 1) / band;
-    return fixed::align_to(bands * band, 4096);
+    return (bands * band) % kTileAlign ? (bands + 1) * band : bands * band;
 }
 
 void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32_t zeta) {
@@ -107,7 +99,8 @@ void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32
     for (size_t i = 0; i < d->tiled.size(); ++i)
         if (off < uint64_t{d->tiled[i].off} + d->tiled[i].bytes && d->tiled[i].off < off + bytes) return;
     TiledRange t{static_cast<uint32_t>(off), static_cast<uint32_t>(bytes), -1};
-    const bool fits = !(off % kTileAlign) && !(bytes % (uint64_t{pitch} * (nv20(d) ? 64 : 32))) && off + bytes <= d->vram && pitch == tile_pitch(d, pitch);
+    const bool fits = !(off % kTileAlign) && !(bytes % kTileAlign) && !(bytes % (uint64_t{pitch} * (nv20(d) ? 64 : 32))) && off + bytes <= d->vram &&
+                      pitch == tile_pitch(d, pitch);
     for (int i = 0; fits && i < static_cast<int>(kTileRegions) && t.region < 0; ++i)
         if (!(d->tile_used >> i & 1u)) t.region = i;
     const uint32_t zcomp = t.region >= 0 && zeta && nv20(d) ? zcomp_word(d, t, zeta) : 0u;

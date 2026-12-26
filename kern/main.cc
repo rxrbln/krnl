@@ -165,6 +165,12 @@ size_t kcons_take_locked(char* dst, size_t cap) {
     return n;
 }
 
+// Bytes taken that could not be handed out: the next read gets them again
+void kcons_give_back_locked(size_t n) {
+    g_kcons_cursor -= n;
+    __atomic_store_n(&g_kcons_pending, 1u, __ATOMIC_RELEASE);
+}
+
 // The owner went away: the kernel prints what it left and writes directly again.
 void kcons_release(int32_t owner_id) {
     kern::SpinLockGuard guard(g_klog_lock);
@@ -490,6 +496,13 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     if (v && v->kind == VmaKind::kAnon && (v->flags & kPageFlagShared) == 0 && g_hal->aspace_query_page &&
         g_hal->aspace_query_page(p.aspace, page_va, &pa, &flags) && pa != 0 && (flags & hal::kMapWrite) != 0) return pin(pa);
     return nullptr;
+}
+
+// A call that has no effect when it fails for want of memory: it waits while swapping frees pages, as fork does. Not
+// at the count limit of pipe pages, which is no lack of memory.
+static bool no_mem_waits(const abi::Sqe& sqe) {
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    return (op == abi::OpCode::kPipe && pipe_room(1)) || (op == abi::OpCode::kSocketPair && pipe_room(2));
 }
 
 int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, bool* retry_in_place) {
@@ -884,28 +897,46 @@ int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending
 }
 
 bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t processed) {
+    bool cq_ok = true;
     if (processed > 0) {
         const hal::VirtAddr base = addr + offsetof(abi::IoRing, cq);
         const uint32_t start = ring.cq_tail & ring.mask;
         const uint32_t first = processed <= abi::kRingCapacity - start ? processed : abi::kRingCapacity - start;
-        if (!copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe))) {
-            return false;
-        }
-        if (processed > first && !copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe))) {
-            return false;
-        }
+        cq_ok = copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe)) &&
+                (processed <= first || copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe)));
     }
-    // Publish only kernel-owned indices, after the completions are visible.
+    // Publish only kernel-owned indices, after the completions are visible. The calls ran: sq_head passes them also
+    // when their completions are lost, as a call made again could write, rename or unlink twice.
     const uint32_t sq_head = ring.sq_head + processed, cq_tail = ring.cq_tail + processed;
-    return copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head)) &&
-           copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
+    const bool head_ok = copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head));
+    if (!cq_ok) {
+        const Task* t = current_task();
+        klog_fmt_unlocked_kern("[kern] ring of task #%u: completions of %u calls lost, they are not made again\n",
+                               t ? static_cast<unsigned>(t->id) : 0u, static_cast<unsigned>(processed));
+        return false;
+    }
+    return head_ok && copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
 }
 
-intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
+intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
     Task* t = current_task();
 
+    // The completions are written after the calls ran: a ring that cannot take them would have its calls made again.
+    // So it is made present and writable first (a page swapped out, copy-on-write or read-only), nothing run before.
+    abi::IoRing* k_ring = resolve_pinned_ring(t, ring_user_addr);
+    if (!k_ring) {
+        t->copy_miss = CopyMiss::kNone;
+        if (!fault_user_range(t, ring_user_addr, sizeof(abi::IoRing), true)) {
+            int32_t res = abi::kErrPerm;
+            if (!swap_repeat_call(t, res)) return res;
+            resched = RingResched::kSwitch; // enters again once the page is there
+            return 0;
+        }
+        k_ring = resolve_pinned_ring(t, ring_user_addr);
+    }
+
     // Zero-copy kernel-pinned IoRing fast path: read/write SQEs & CQEs directly in kernel RAM.
-    if (abi::IoRing* k_ring = resolve_pinned_ring(t, ring_user_addr)) {
+    if (k_ring) {
         if (k_ring->capacity != abi::kRingCapacity || k_ring->mask != abi::kRingMask) {
             return abi::kErrInval;
         }
@@ -1019,6 +1050,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             } else {
                 res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+                if (res == abi::kErrNoMem && no_mem_waits(sqe) && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             }
             if (t->pinned_ring_ptr != k_ring) {
                 if (retry_in_place) {
@@ -1066,16 +1098,16 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 break;
             }
         }
-        if (should_resched) {
-            if (g_hal->ctx_set_retval) {
-                g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
-            }
-            deliver_pending_signal(*t); // one that came while the call was entered ends its wait
-            schedule_next();
-        }
+        if (should_resched) resched = RingResched::kSignalThenSwitch;
         return static_cast<intptr_t>(processed);
     }
 
+    // A ring across two pages: not swapped out until its completions are written
+    struct Entered {
+        Task* t;
+        ~Entered() { t->entered_ring_va = 0; }
+    } entered{t};
+    t->entered_ring_va = ring_user_addr;
     abi::IoRing ring;
     uint32_t pending = 0;
     const int32_t err = read_ring_batch(ring_user_addr, ring, pending);
@@ -1145,6 +1177,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         } else {
             res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+            if (res == abi::kErrNoMem && no_mem_waits(sqe) && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         }
         if (retry_in_place) break;
 
@@ -1167,13 +1200,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         write_ring_batch(ring_user_addr, ring, processed);
         g_hal->aspace_switch(t->aspace);
     }
-    if (should_resched) {
-        if (g_hal->ctx_set_retval) {
-            g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
-        }
-        deliver_pending_signal(*t);
-        schedule_next();
-    }
+    if (should_resched) resched = RingResched::kSignalThenSwitch;
     return static_cast<intptr_t>(processed);
 }
 

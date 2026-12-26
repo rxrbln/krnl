@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../.." || exit 1
 B=objs/host/bin
 mkdir -p $B objs/host/spirv-test/work objs/host/swpipe-test/out
-F="-std=c++20 -O1 -g -Wall -Wextra -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp"
+F="-std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp"
 LIBS="-no-pie rivr/build/librivr.a -lpthread" # the JIT of the software pipe
 (. scripts/host-rivr.sh) > $B/librivr.build.log 2>&1 || echo "librivr: BUILD FAILED" # up to date with the rivr pin
 UB="-fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all" # JIT code has no function type signature
@@ -18,7 +18,7 @@ rc=0
 run() {
     name=$1; shift
     RUNARGS=""
-    case "$name" in spirv_test) RUNARGS="-f objs/host/spirv-test/spv/*.spv";; esac
+    case "$name" in spirv_test) RUNARGS="-f objs/host/spirv-test/spv/*.spv";; swpipe_test_x87) RUNARGS=noperf;; esac
     sel $name || return
     rm -f $B/$name
     if ! clang++ $F "$@" $LIBS -o $B/$name 2> $B/$name.build.log; then
@@ -49,6 +49,16 @@ run ir_test tests/host/shader-test/ir_test.cc gpu/core/shader/ir.cc tests/host/s
 run fp64_test -O2 $UB tests/host/fp64-test/fp64_test.cc gpu/core/shader/doubles.cc $CORE -lm
 run interp_test -O2 -ftrapv tests/host/swpipe-test/interp_test.cc $CORE
 run swpipe_test -O2 -ftrapv tests/host/swpipe-test/swpipe_test.cc gpu/core/util/fallback_geom.cc $CORE $SW
+# The same on i386 with the x87: JIT of 32-bit words without FMin and FMax, against a librivr of its own
+if sel swpipe_test_x87; then
+    R32=objs/host/rivr-m32
+    if make -s -C rivr -j4 CXX=clang++ "CXXFLAGS=-O2 -m32 -march=i686 -mno-sse -mno-sse2" BACKENDS=x86 BUILD="$PWD/$R32" \
+        "$PWD/$R32/librivr.a" > $B/librivr-m32.build.log 2>&1; then
+        L64=$LIBS LIBS="-no-pie $R32/librivr.a -lpthread"
+        run swpipe_test_x87 -O2 -m32 -march=i686 -mno-sse -mno-sse2 tests/host/swpipe-test/swpipe_test.cc gpu/core/util/fallback_geom.cc $CORE $SW
+        LIBS=$L64
+    else echo "librivr-m32: BUILD FAILED"; rc=1; fi
+fi
 # Smooth and stippled lines as instances without a geometry stage (core/util/line_vs) against the lines of the software pipe
 run line_vs_test -O2 tests/host/line-vs-test/line_vs_test.cc gpu/core/util/line_vs.cc gpu/core/util/prim_aa.cc $CORE $SW
 run glsl_test $UB tests/host/glsl-test/glsl_test.cc $GLSL $CORE
@@ -140,7 +150,10 @@ run ulp_test -O2 tests/host/fmath-test/ulp_test.cc
 # Display/driver tests with their own build scripts (mock MMIO, reference sources).
 for t in nvdisp nvt rsx; do built ${t}_test tests/host/$t-test/build.sh && check ${t}_test objs/host/$t-test/${t}_test; done
 # Ingenic JZ4780: display driver, DesignWare HDMI and the pixel clock of the CI20 HAL against a register model
+built poulsbo_panel tests/host/poulsbo-panel/build.sh && check poulsbo_panel objs/host/poulsbo-panel/panel_test
 built ingenic_lcdc tests/host/ingenic-lcdc/build.sh && check ingenic_lcdc objs/host/ingenic-lcdc/lcdc_test
+# and its sound: audio PLL and pins of the CI20 HAL, AIC, codec, DMA and the choice between jack and HDMI
+built ingenic_aic tests/host/ingenic-aic/build.sh && check ingenic_aic objs/host/ingenic-aic/aic_test
 # JIT barriers in loops and branches, run per group and in sw_compute; a hang shows as HANG
 built jit_barrier_test tests/host/jit-barrier-test/build.sh && check jit_barrier_test $B/jit_barrier_test
 built vote_jit_test tests/host/vote-jit-test/build.sh && check vote_jit_test $B/vote_jit_test
@@ -158,12 +171,38 @@ built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_
 built nand tests/host/nand-test/build.sh && check nand objs/host/nand-test/nand_test
 # SDIO Wi-Fi: BCM4330 on the Ingenic MSC and BCM43455 on SDHCI, card and firmware models
 built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/brcm-sdio-test/brcm_sdio_test
+# SD cards at the SDHCI: clock, bus width and high speed against a model with a card
+built sdhci tests/host/sdhci-test/build.sh && check sdhci objs/host/sdhci-test/sdhci_test
+# Bluetooth of the Raspberry Pi against models of the UARTs and the chip
+built bt_uart tests/host/bt-uart-test/build.sh && check bt_uart objs/host/bt-uart-test/bt_uart_test
+# Raspberry Pi 5: the RP1 behind PCI Express and its Ethernet against register models
+built rp1 tests/host/rp1-test/build.sh && check rp1 objs/host/rp1-test/rp1_test
+built cadence_gem tests/host/gem-test/build.sh && check cadence_gem objs/host/gem-test/gem_test
+# Wi-Fi of the AR9280: registers against those of Linux, rings on a model of the DMA engines
+if built ath9k tests/host/ath9k-test/build.sh; then
+    check ath9k objs/host/ath9k-test/ath9k_test
+    check ath9k_dma objs/host/ath9k-test/dma_test
+fi
 # USB Ethernet of the LAN95xx and LAN78xx against models of the chips
 built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
+# 3D of the Raspberry Pi 0 to 3: compiler, packets, jobs and pictures on models of the V3D and its QPUs
+for t in qpu cg cl job; do
+    sel vc4_$t && check vc4_$t sh gpu/drivers/bcm-vc4/test/run_$t.sh
+done
+rm -f $B/vc4.caps
+sel vc4_draw && VC4_CAPS_OUT=$PWD/$B/vc4.caps check vc4_draw sh gpu/drivers/bcm-vc4/test/run_draw.sh
+[ -x $B/gl_glsl_test ] && [ -s $B/vc4.caps ] && sel vc4_draw && check "gl_glsl_test bcm-vc4 caps" $B/gl_glsl_test caps $B/vc4.caps -v21
 # Headphone jack and random numbers of the Raspberry Pi against register models
 built bcm_pwm tests/host/bcm-pwm/build.sh && check bcm_pwm objs/host/bcm-pwm/bcm_pwm_test
+built bcm_hdmi tests/host/bcm-hdmi/build.sh && check bcm_hdmi objs/host/bcm-hdmi/bcm_hdmi_test
 # CI20: clock, supplies and reset of the Wi-Fi chip against register models
 built ci20_wifi_power tests/host/ci20-wifi-power/build.sh && check ci20_wifi_power objs/host/ci20-wifi-power/ci20_wifi_power_test
+# CI20: clocks, PHY, resets and VBUS of the USB ports against register models
+built ci20_usb tests/host/ci20-usb/build.sh && check ci20_usb objs/host/ci20-usb/ci20_usb_test
+# DWC2 USB host: all transfer types, split transactions, errors and unplugging against a register model
+built dwc2 tests/host/dwc2-test/build.sh && check dwc2 objs/host/dwc2-test/dwc2_test
+# EHCI and OHCI: schedules and data with a cache that DMA bypasses
+built usb_dma_cache tests/host/usb-dma-cache/build.sh && check usb_dma_cache objs/host/usb-dma-cache/usb_dma_cache_test
 # AGP: the GART chipset entries of the kernel against register models
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 # Open Firmware: the device tree flattener against synthetic trees

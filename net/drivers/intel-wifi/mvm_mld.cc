@@ -2839,6 +2839,7 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         radio.kick_ba = kick_8265;
         radio.prefer_5ghz = true;
         radio.passive_scan = true;
+        radio.ofdm_only = true;
         radio.set_ofdm_rates = [](void* ctx, uint8_t mask) {
             auto& ac = *static_cast<MvmMldDev*>(ctx)->ac;
             ac.phy = wifi::Phy::Legacy;

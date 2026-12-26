@@ -38,7 +38,7 @@ struct RivaDev {
     uint32_t cursor_off = 0;  // 64x64 ARGB, unused; the usable memory ends here
     uint32_t bar1 = 0;     // bytes of the framebuffer aperture
     uint32_t hierz_off = 0; // NV25 and later: the hierarchical depth buffer of the driver
-    bool has_3d = false;   // the DX6 triangle classes (NV04 to NV1x) or kelvin (NV2x)
+    bool has_3d = false;   // the DX6 triangle classes (NV04, NV05), celsius (NV1x) or kelvin (NV2x)
     // Push buffer state as the X driver keeps it, in words
     uint32_t put = 0, cur = 0, free = 0;
     bool dead = false;     // the engine locked up and did not recover
@@ -58,6 +58,11 @@ inline uint32_t rd(const RivaDev* d, uint32_t off) { return r32(d->regs, off); }
 inline void wr(RivaDev* d, uint32_t off, uint32_t v) { w32(d->regs, off, v); }
 inline bool is_nv10(const RivaDev* d) { return d->chipset >= 0x10; }
 inline bool is_kelvin(const RivaDev* d) { return d->chipset >= 0x20; }
+inline bool is_celsius(const RivaDev* d) { return d->chipset >= 0x10 && d->chipset < 0x20; }
+// The 3D class of NV1x and NV2x as nouveau has them (nvkm/engine/gr nv10.c:1212, nv15.c:50, nv17.c:50, nv20.c, nv25.c)
+inline uint32_t tcl_class(const RivaDev* d) {
+    return d->chipset >= 0x25 ? 0x0597 : d->chipset >= 0x20 ? 0x0097 : d->chipset >= 0x17 && d->chipset != 0x1a ? 0x0099 : d->chipset >= 0x11 ? 0x0096 : 0x0056;
+}
 inline uint32_t cls_surf2d(const RivaDev* d) { return is_nv10(d) ? kClsSurf2d10 : kClsSurf2d04; }
 void sleep_ms(RivaDev* d, uint32_t ms);
 uint64_t now_us(RivaDev* d);
@@ -97,13 +102,32 @@ void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32
 void tile_free(FbDev* self, uint64_t off, uint64_t bytes);
 void init_tiles(RivaDev* d);
 
-// 3D (riva_3d.cc)
+// 3D (riva_3d.cc): the hooks of NV04 to NV2x, clears of linear buffers by 2D fills and of swizzled ones by the
+// triangles of the 3D class
 void init_pipe(FbDev& b);
+using ClearTris = bool (*)(RivaDev* d, const pipe::State& st, const pipe::Clear& clr, bool color, bool depth, bool stencil);
+bool riva_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr, ClearTris tris);
+void clear_state(const pipe::State& st, const pipe::Clear& clr, bool color, bool depth, bool stencil, pipe::State& s, pipe::Fixed& f, float* data,
+                 tnl::Batch& b);
+
+// Celsius 3D of NV1x (riva_celsius.cc): PGRAPH and the transform pipe of channel 0, the 3D state of the channel, the hooks
+void celsius_pgraph(RivaDev* d);
+void celsius_channel(RivaDev* d);
+void celsius_pipe(FbDev& b);
 
 // Kelvin 3D of NV2x (riva_kelvin.cc): PGRAPH with the context of channel 0, the 3D state of the channel, the hooks
 void kelvin_pgraph(RivaDev* d);
 void kelvin_channel(RivaDev* d);
 void kelvin_pipe(FbDev& b);
 uint32_t kelvin_hierz_bytes(const RivaDev* d);
+
+// The register combiner words the draw path emits for the environment of the units, into methods[method / 4]
+void nv04_combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods);
+namespace celsius {
+void combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods);
+}
+namespace kelvin {
+void combiner_methods(const FbDev* dev, const pipe::Fixed& f, uint32_t units, uint32_t* methods);
+}
 
 } // namespace fb::riva

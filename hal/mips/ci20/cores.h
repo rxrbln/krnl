@@ -31,7 +31,7 @@ constexpr uint32_t kMailIpi = 1u << 0, kMailTimer = 1u << 1;
 constexpr size_t kEntryAlign = 0x10000u;
 
 // Power and clock of core 1, drivers/clk/ingenic/jz4780-cgu.c:97,101,223-253
-constexpr uint32_t kCguLcr = 0x04u, kCguClkgr1 = 0x28u, kLcrPdScpu = 1u << 31, kLcrScpus = 1u << 27, kClkgr1Core1 = 1u << 15;
+constexpr uint32_t kCguLcr = 0x04u, kLcrPdScpu = 1u << 31, kLcrScpus = 1u << 27, kClkgr1Core1 = 1u << 15;
 constexpr uint32_t kCorePowerUs = 5000u;
 
 inline kern::SpinLock g_core_lock; // read-modify-write of the shared registers

@@ -210,7 +210,7 @@ void start_lookup(Query* q) {
         return resolved(q, &ip);
     }
     if (word_is(n, len, "gateway")) return resolved(q, route_gateway(!q->want6, &ip, &ifc) ? &ip : nullptr);
-    if (parse_ip(n, len, &ip)) return resolved(q, &ip);
+    if (parse_ip(n, len, &ip)) return resolved(q, q->want6 && ip.v4() ? nullptr : &ip);
     find_servers(q);
     q->stage = Stage::kResolving;
     q->id = static_cast<uint16_t>(random32());

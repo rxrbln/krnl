@@ -55,7 +55,11 @@ void Machine::take_input(int ms) {
     if (_console.quit()) stop(Stop::kQuit);
 }
 
-void Machine::show_frame(uint64_t now) {
+void Machine::show_frame(uint64_t now, bool force_poll) {
+    if (_screen && !_vga.graphics() && !_vga.text_active() && (force_poll || now >= _next_text_poll)) {
+        _vga.poll_text(_vm);
+        _next_text_poll = now + kFrameNs;
+    }
     if (!screen_shown()) {
         if (_next_frame != kNever) {
             _screen->hide();
@@ -72,7 +76,7 @@ void Machine::show_frame(uint64_t now) {
 void Machine::wait() {
     flush_output();
     for (uint64_t now = now_ns(); !stopped(); now = now_ns()) {
-        show_frame(now);
+        show_frame(now, true);
         uint64_t due = 0;
         if (tick(now, due)) return;
         due = min(due, _next_frame);
@@ -83,6 +87,19 @@ void Machine::wait() {
 
 void Machine::run_alone() {
     Cpu& cpu = *_cpus[0];
+    if (_firmware && _firmware->linux_user()) {
+        abi::x86::VmRun r{};
+        while (!stopped()) {
+            r.limit_us = 0;
+            if (!cpu.run(r)) return stop(Stop::kError);
+            r.flags = 0, r.event = 0;
+            if (!cpu.handle(r, kNever) && !stopped()) {
+                cpu.report(r);
+                return stop(Stop::kError);
+            }
+        }
+        return;
+    }
     _next_frame = kNever;
     uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
     abi::x86::VmRun r{};
@@ -100,8 +117,14 @@ void Machine::run_alone() {
             else if (const uint32_t vector = static_cast<uint32_t>(pic_ack()); !cpu.interrupt(r, vector)) r.event = abi::x86::kVmEventIrq | vector;
         }
         until = min(until, min(next_input, _next_frame));
-        // With interrupts off the CPU would not tell about a POPF that opens them.
-        if (_firmware->protected_mode() && !r.exit.irq_ready && cpu.interpreter().run(until, true)) continue;
+        // On HW ring-3 (user32) with interrupts off, the CPU would not tell about a POPF that opens them.
+        if (!_vm.software() && _firmware->protected_mode() && !r.exit.irq_ready) {
+            if (!cpu.flush_gprs(r)) return stop(Stop::kError);
+            if (cpu.interpreter().run(until, true)) {
+                r.exit.irq_ready = cpu.interpreter().if_flag() ? 1u : 0u;
+                continue;
+            }
+        }
         r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
         if (!cpu.run(r)) return stop(Stop::kError);
         r.flags = 0;

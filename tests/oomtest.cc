@@ -1,4 +1,5 @@
-// Memory on demand: a heap larger than the memory, and the end of the process that uses all of it
+// Memory on demand: a heap larger than the memory, and the end of the process that uses all of it. Modes for
+// test-swap: many (small processes beyond memory), keep (a pattern that has to come back from swap)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -44,10 +45,83 @@ template <class F> bool ends(F&& f) {
     return WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
 }
 
+// Many small processes touch more memory than there is and hold it for `hold` seconds
+int many(int count, unsigned hold) {
+    constexpr size_t kEach = 960u << 10; // small: may touch below the margin
+    auto* const kids = static_cast<pid_t*>(calloc(static_cast<size_t>(count), sizeof(pid_t)));
+    if (!kids) return 1;
+    uint64_t least = free_pages();
+    fflush(stdout);
+    int started = 0;
+    for (; started < count; ++started) {
+        const pid_t child = fork();
+        if (child < 0) break;
+        if (child == 0) {
+            auto* const p = static_cast<volatile uint8_t*>(malloc(kEach));
+            for (size_t i = 0; p && i < kEach; i += g_page) p[i] = 1;
+            sleep(hold);
+            _exit(p ? 0 : 1);
+        }
+        kids[started] = child;
+    }
+    for (unsigned ms = 0; ms < hold * 1000u; ms += 20u) {
+        const uint64_t now = free_pages();
+        least = now < least ? now : least;
+        usleep(20000);
+    }
+    int killed = 0, ended = 0;
+    for (int i = 0; i < started; ++i) {
+        int status = 0;
+        if (waitpid(kids[i], &status, 0) != kids[i]) continue;
+        killed += WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+        ended += WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    free(kids);
+    printf("oomtest: many: %d of %d started, %d killed, %d ended, least free %llu pages\n", started, count, killed, ended,
+           static_cast<unsigned long long>(least));
+    return 0;
+}
+
+uint64_t own_swapped() {
+    char path[40], text[512]{};
+    snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(getpid()));
+    uint64_t n = 0;
+    if (readfile(AT_FDCWD, path, text, sizeof(text) - 1u, 0) > 0) (void)usr::proc_value(text, "swapped", n);
+    return n;
+}
+
+// Fills kib of memory with a pattern of each page and reads it back every 500 ms for secs seconds, while the pages go
+// out and come in again
+int keep(size_t kib, unsigned secs) {
+    const size_t words = kib * 1024u / sizeof(uint64_t), per_page = g_page / sizeof(uint64_t);
+    auto* const p = static_cast<volatile uint64_t*>(malloc(words * sizeof(uint64_t)));
+    if (!p) return 1;
+    const auto pattern = [](size_t i) { return (uint64_t{i} * 0x9E3779B97F4A7C15ull) ^ 0x6B65657020706167ull; };
+    for (size_t i = 0; i < words; ++i) p[i] = pattern(i);
+    uint64_t most = 0;
+    size_t bad = 0, rounds = 0;
+    for (unsigned ms = 0; ms < secs * 1000u; ++rounds) {
+        for (unsigned idle = 0; idle < 500u; idle += 100u, ms += 100u) {
+            usleep(100000);
+            const uint64_t out = own_swapped();
+            most = out > most ? out : most;
+        }
+        for (size_t i = 0; i < words; i += per_page / 4u) bad += p[i] != pattern(i);
+    }
+    for (size_t i = 0; i < words; ++i) bad += p[i] != pattern(i);
+    printf("oomtest: keep: %s %zu KiB in %zu rounds, %zu words differ, swapped up to %llu pages\n", bad ? "FAIL" : "PASS",
+           kib, rounds, bad, static_cast<unsigned long long>(most));
+    return bad != 0;
+}
+
 } // namespace
 
-extern "C" int main() {
+extern "C" int main(int argc, char** argv) {
     g_page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    if (argc >= 2 && !strcmp(argv[1], "many"))
+        return many(argc > 2 ? atoi(argv[2]) : 64, argc > 3 ? static_cast<unsigned>(atoi(argv[3])) : 8u);
+    if (argc >= 2 && !strcmp(argv[1], "keep"))
+        return keep(argc > 2 ? static_cast<size_t>(atoi(argv[2])) : 256u, argc > 3 ? static_cast<unsigned>(atoi(argv[3])) : 16u);
     const uint64_t before = free_pages();
     g_chunks = static_cast<size_t>(before * g_page / kChunk) * 2u + 2u;
 

@@ -2121,6 +2121,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatGeometry | abi::kPipeFeatCubeFaces | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
     c.features2 = abi::kPipeFeat2CullDistance | abi::kPipeFeat2SrgbRender;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     // Multisampled textures fetched with ld2dms (SM4.1 as multisampling itself); no kPipeFeat2SampleShading, whose
     // interpolation ops are SM5
     if (d.gb.px && px(d).ms_counts > 1) c.features |= abi::kPipeFeatTexMs;

@@ -121,6 +121,7 @@ struct Engine {
     alignas(16) float transform_win[16];
     bool direct_baked_xy = false, direct_baked_z = false, direct_simple_uv = false, direct_no_repeat = false, direct_nothing = false;
     float point_size, clamped_psize, line_width;
+    bool aa_lines = false, aa_points = false; // smooth lines and points as alpha ramps (coverage_alpha())
     uint32_t clamped_psize_bits = 0x3f800000u;
     pipe::Mat4 mvp;
     float nm[9]; // columns
@@ -180,6 +181,9 @@ struct Engine {
     void cut_tri(const float* a, const float* b, const float* c);
     void point_prim(uint32_t a);
     void point(TV* v, uint32_t face, float offset, TV* flat);
+    void tri_out(const float* a, const float* b, const float* c);
+    void smooth_piece(const float* s, const float* e);
+    void smooth_point(TV* v, uint32_t face, float offset, TV* flat);
 
     uint32_t index(uint32_t i, bool& restart) const;
     void end_strip();
@@ -227,6 +231,32 @@ void Engine::load(const Fetch& f, uint32_t id, float* o) const {
     for (uint32_t i = 0; i < 4; ++i)
         o[i] = kind == pipe::kUint ? static_cast<float>(raw[i])
                : kind == pipe::kSint ? static_cast<float>(static_cast<int32_t>(raw[i])) : fm::from_bits(raw[i]);
+}
+
+// Whether the alpha of the primary colour reaches the blended output as a factor (texture environments that replace
+// or modulate it, no scale): smooth primitives then draw their coverage (GL 2.1 section 3.12) as vertex alpha
+bool coverage_alpha(const pipe::State& st) {
+    if (!st.ncolor || !st.blend[0].enable || !st.ff) return false;
+    using Op = abi::PipeEnvOp;
+    using Src = abi::PipeEnvSrc;
+    const uint32_t mask = tex_units(st);
+    bool carried = true; // the previous alpha is the primary's times a factor
+    for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u) {
+        if (!(mask >> u & 1u)) continue;
+        const abi::PipeTexEnv& e = st.ff->unit[u].env;
+        auto carrier = [&](uint32_t i) {
+            const auto src = static_cast<Src>(e.src_a[i]);
+            return (src == Src::kPrimary || (src == Src::kPrevious && carried)) && e.operand_a[i] == static_cast<uint32_t>(abi::PipeEnvOperand::kAlpha);
+        };
+        auto other = [&](uint32_t i) { return static_cast<Src>(e.src_a[i]) != Src::kPrimary && static_cast<Src>(e.src_a[i]) != Src::kPrevious; };
+        const auto op = static_cast<Op>(e.op_a);
+        if (e.shift_a) return false;
+        if (op == Op::kReplace) carried = carrier(0);
+        else if (op == Op::kModulate) carried = (carrier(0) && other(1)) || (carrier(1) && other(0));
+        else return false;
+        if (!carried) return false;
+    }
+    return carried;
 }
 
 bool Engine::setup() {
@@ -343,6 +373,9 @@ bool Engine::setup() {
         vp_simd = {{lim[0], lim[2]}, {lim[1], lim[3]}, {sx, sy}, {cx, cy}, {half_z ? 0.0f : -1.0f, 1.0f}, {sz, cz}, {1e-20f, 1e-20f}};
         g_vp = st->gen_vp;
     }
+
+    aa_lines = (flags & abi::kPipeRsLineSmooth) && coverage_alpha(*st);
+    aa_points = (flags & abi::kPipeRsPointSmooth) && !sprites && coverage_alpha(*st);
 
     fast_shade = !need_eye && !need_normal && !lit && !need_texgen && !atten_psize &&
                  ff->fog == abi::PipeFog::kOff && !st->edge.on && !st->rs.clip_mask &&
@@ -1214,10 +1247,13 @@ void Engine::line(TV* a, TV* b, uint32_t face, float offset, TV* flat) {
     if (!(len > 0.0f)) return;
     float end[2][kMaxOut], corner[4][kMaxOut];
     store(end[0], a, face, flat ? flat : a, offset), store(end[1], b, face, flat ? flat : b, offset);
-    // Back by the finest step common to the hardware: with an end on a pixel centre the first pixel is drawn and the
-    // last one is not, in every direction
-    for (float* e : end) e[0] -= dx * 0.0625f / len, e[1] -= dy * 0.0625f / len;
+    if (aa_lines && (!(flags & abi::kPipeRsLineStipple) || st->rs.line_pattern == 0xffffu)) return smooth_piece(end[0], end[1]);
+    // A centre on an end edge is in at the start and out at the end (sw_pipe's tie rule): top-left gives that going
+    // right or down; going left or up the ends of aliased lines move back by the finest step common to the hardware
+    if (major < 0.0f && !aa_lines)
+        for (float* e : end) e[0] -= dx * 0.0625f / len, e[1] -= dy * 0.0625f / len;
     auto piece = [&](const float* s, const float* e) {
+        if (aa_lines) return smooth_piece(s, e);
         for (uint32_t k = 0; k < 4; ++k) {
             __builtin_memcpy(corner[k], k == 0 || k == 3 ? s : e, size_t{ostride} * 4u);
             corner[k][xmajor ? 1 : 0] += k < 2 ? -half : half;
@@ -1251,6 +1287,7 @@ void Engine::point_prim(uint32_t a) {
 
 // Aliased points cover whole pixels (GL 2.1 section 3.3.1), sprites their exact square
 void Engine::point(TV* v, uint32_t face, float offset, TV* flat) {
+    if (aa_points) return smooth_point(v, face, offset, flat);
     const float size = sprites ? v->psize : fm::max(fm::round_even(v->psize), 1.0f);
     float x = v->win[0] - size * 0.5f, y = v->win[1] - size * 0.5f;
     // GL 2.1 3.4.1 centres on GL's pixel grid, whose y may run against the rows: ties go to the other row then
@@ -1269,6 +1306,75 @@ void Engine::point(TV* v, uint32_t face, float offset, TV* flat) {
         }
     }
     quad(corner);
+}
+
+void Engine::tri_out(const float* a, const float* b, const float* c) {
+    if ((b[0] - a[0]) * (c[1] - a[1]) == (b[1] - a[1]) * (c[0] - a[0])) return; // a ramp without width covers nothing
+    kind(false);
+    bool inside = true;
+    for (const float* p : {a, b, c}) inside &= !limited || (p[0] >= range[0] && p[0] <= range[1] && p[1] >= range[2] && p[1] <= range[3]);
+    if (!inside) return cut_tri(a, b, c);
+    for (const float* p : {a, b, c}) __builtin_memcpy(append(), p, size_t{ostride} * 4u);
+}
+
+namespace {
+void scale_alpha(float* o, float k) {
+    Vertex& w = *reinterpret_cast<Vertex*>(o);
+    const auto a = static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(w.argb >> 24) * k + 0.5f));
+    w.argb = (w.argb & 0xffffffu) | (a > 255u ? 255u : a) << 24;
+}
+} // namespace
+
+// A smooth line (GL 2.1 section 3.4.2): its rectangle with a ramp of the alpha over one pixel at each edge, from the
+// coverage of a pixel half inside to none, instead of the box filter's coverage of each pixel; ends keep their
+// attributes beyond them
+void Engine::smooth_piece(const float* s, const float* e) {
+    const float dx = e[0] - s[0], dy = e[1] - s[1], len = fm::sqrt(dx * dx + dy * dy);
+    if (!(len > 0.0f)) return;
+    const float ux = dx / len, uy = dy / len, width = fm::max(st->rs.line_width, 0.0625f), half = width * 0.5f;
+    const float in_h = fm::max(half - 0.5f, 0.0f), out_h = half + 0.5f, in_l = fm::min(0.5f, len * 0.5f);
+    const float peak = fm::min(width, 1.0f) * fm::min(len, 1.0f);
+    float in[4][kMaxOut], out[4][kMaxOut];
+    for (uint32_t k = 0; k < 4; ++k) { // around: start right, end right, end left, start left
+        const bool at_end = k == 1 || k == 2, left = k >= 2;
+        const float* src = at_end ? e : s;
+        __builtin_memcpy(in[k], src, size_t{ostride} * 4u), __builtin_memcpy(out[k], src, size_t{ostride} * 4u);
+        const float along_in = at_end ? -in_l : in_l, along_out = at_end ? 0.5f : -0.5f, side = left ? -1.0f : 1.0f;
+        in[k][0] += ux * along_in - uy * side * in_h, in[k][1] += uy * along_in + ux * side * in_h;
+        out[k][0] += ux * along_out - uy * side * out_h, out[k][1] += uy * along_out + ux * side * out_h;
+        scale_alpha(in[k], peak), scale_alpha(out[k], 0.0f);
+    }
+    tri_out(in[0], in[1], in[2]), tri_out(in[0], in[2], in[3]);
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t n = (k + 1) & 3u;
+        tri_out(out[k], out[n], in[n]), tri_out(out[k], in[n], in[k]);
+    }
+}
+
+// A smooth point (GL 2.1 section 3.3.2): a disc whose alpha ramps from one pixel inside its rim to none at it, as the
+// software pipe and Mesa's draw module approximate the area
+void Engine::smooth_point(TV* v, uint32_t face, float offset, TV* flat) {
+    const float r_out = fm::max(v->psize, 0.0625f) * 0.5f, r_in = fm::max(r_out - 1.0f, 0.0f), peak = fm::min(r_out, 1.0f);
+    const auto n = static_cast<uint32_t>(fm::clamp(fm::ceil(r_out * 2.0f), 4.0f, 32.0f)) * 2u; // segments, below a pixel's error
+    float c[kMaxOut], in[2][kMaxOut], out[2][kMaxOut];
+    store(c, v, face, flat, offset);
+    scale_alpha(c, peak);
+    const float x = c[0], y = c[1];
+    auto ring = [&](float* o, float r, uint32_t i, float k) {
+        const float t = 6.2831853f * static_cast<float>(i % n) / static_cast<float>(n);
+        store(o, v, face, flat, offset), scale_alpha(o, k);
+        o[0] = x + r * fm::cos(t), o[1] = y + r * fm::sin(t);
+    };
+    ring(in[0], r_in, 0, peak), ring(out[0], r_out, 0, 0.0f);
+    for (uint32_t i = 1; i <= n; ++i) {
+        float* a_in = in[(i - 1) & 1u];
+        float* a_out = out[(i - 1) & 1u];
+        float* b_in = in[i & 1u];
+        float* b_out = out[i & 1u];
+        ring(b_in, r_in, i, peak), ring(b_out, r_out, i, 0.0f);
+        if (r_in > 0.0f) tri_out(c, a_in, b_in);
+        tri_out(a_out, b_out, b_in), tri_out(a_out, b_in, a_in);
+    }
 }
 
 // Vertex id of position i; restart: the index separates primitives

@@ -75,7 +75,7 @@ bool check(bool ok, const char* fmt, ...) {
 // ---------------------------------------------------------------- the card and its memory
 
 constexpr uint64_t kMcBase = 0xa0000000;
-constexpr size_t kVramBytes = 48u << 20;
+constexpr size_t kVramBytes = 96u << 20; // room for a GSVS ring of 1024-vertex geometry shaders
 constexpr uint64_t kBufEnd = 32u << 20; // test buffers below, programs above
 
 enum CardKind { kRv670, kRv730, kCards };
@@ -302,7 +302,10 @@ bool program(Prog& pr, const char* vs, const char* fs, const char* gs = nullptr,
     G::Options opt;
     opt.max_version = version ? version : gs ? 150 : 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
     opt.texture_lod = true, opt.texture_ms = true, opt.max_uniform_vec4s = 247;
-    opt.max_geometry_vertices = 1024, opt.max_geometry_components = 4096, opt.gpu_shader5 = gs != nullptr;
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    opt.max_geometry_vertices = caps.max_gs_vertices, opt.max_geometry_components = caps.max_gs_vec4s * 4;
+    opt.gpu_shader5 = gs != nullptr, opt.max_dual_source_draw_buffers = caps.features & abi::kPipeFeatDualSrc ? 1 : 0;
     G::Shader v, f, g;
     auto log = [](const auto& l) { return l.size() ? l.data() : "-"; };
     if (!check(G::compile(S::Stage::kVertex, vs, strlen(vs), opt, v), "GLSL vertex shader: %s", log(v.log)) ||
@@ -815,10 +818,8 @@ void case_primitives() {
         float size;
         uint32_t allowed;
     } const prims[] = {
-        // lines: the end columns differ where the software pipe's diamond exit and the model's quad disagree; to 0
-        // once sw_pipe's line rule series (line-end ties) is on main
-        {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 10},
-        {PipePrim::kLines, 40, 3, 10},       {PipePrim::kLineStrip, 30, 1, 10},   {PipePrim::kLineLoop, 20, 1, 10},
+        {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 0},
+        {PipePrim::kLines, 40, 3, 0},        {PipePrim::kLineStrip, 30, 1, 0},    {PipePrim::kLineLoop, 20, 1, 0},
         {PipePrim::kTriangleStrip, 20, 1, 8}, {PipePrim::kTriangleFan, 12, 1, 8}, {PipePrim::kQuads, 24, 1, 8},
         {PipePrim::kQuadStrip, 14, 1, 8},     {PipePrim::kPolygon, 8, 1, 6},
     };
@@ -872,6 +873,263 @@ void case_primitives() {
         compare(sc, "primitive", p.allowed);
     }
     g_where = base;
+}
+
+// Line stipple: lists (the counter restarts per line), strips and loops (it goes on), the adjacency kinds as their
+// main vertices, widths 1-3, factors 1-256; inside the viewport, off the pixel grid
+// Smooth lines as line_gs() quads: lists, strips and loops of the vertex shader alone (line_pass_gs), stippled lists, a
+// flat varying, blending; a geometry shader's strips, stippled
+void case_line_smooth() {
+    g_where += ", smooth lines";
+    Prog pr, pg;
+    const char* vs = "#version 150\nin vec4 pos; in vec4 col; out vec4 vc; flat out float fl;\n"
+                     "void main() { vc = col; fl = col.z; gl_Position = pos; }\n";
+    const char* fs = "#version 150\nin vec4 vc; flat in float fl; out vec4 c;\nvoid main() { c = vec4(vc.x + 0.25 * fl, vc.yzw); }\n";
+    if (!program(pr, vs, fs, nullptr, 150) ||
+        !program(pg, vs, "#version 150\nin vec4 gvc; flat in float gfl; out vec4 c;\nvoid main() { c = vec4(gvc.x + 0.25 * gfl, gvc.yzw); }\n",
+                 "#version 150\nlayout(lines) in; layout(line_strip, max_vertices = 6) out;\nin vec4 vc[]; flat in float fl[];\n"
+                 "out vec4 gvc; flat out float gfl;\n"
+                 "void main() { for (int s = 0; s < 2; ++s) { for (int i = 0; i < 3; ++i) { int j = (s + i) % 2; gvc = vc[j]; gfl = fl[j];\n"
+                 "  gl_Position = gl_in[j].gl_Position + vec4(0.03 * float(i) - 0.03, 0.04 * float(s) - 0.02 * float(i), 0.0, 0.0);\n"
+                 "  EmitVertex(); }\n  EndPrimitive(); } }\n"))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 48; ++i) {
+        float x, y;
+        ndc(frand(2.0f, 62.0f), frand(2.0f, 46.0f), 64, 48, x, y);
+        pos.insert(pos.end(), {x, y, frand(-0.5f, 0.5f), 1.0f});
+        col.push_back(rnd() | 0x80000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.rs.flags |= abi::kPipeRsLineSmooth;
+    P::Blend& b = sc.st.blend[0];
+    for (uint32_t k = 0; k < 4; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        b.enable = k != 0, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha;
+        b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+        sc.st.rs.line_width = 0.5f + frand(0.0f, 5.0f);
+        sc.st.rs.flags = (sc.st.rs.flags & ~abi::kPipeRsFlatFirst) | (k == 3 ? abi::kPipeRsFlatFirst : 0u);
+        sc.prog = &pr;
+        sc.st.rs.flags &= ~abi::kPipeRsLineStipple;
+        sc.draw(PipePrim::kLineStrip, 6, 10), sc.draw(PipePrim::kLineLoop, 5, 16);
+        sc.st.rs.flags |= k & 1 ? abi::kPipeRsLineStipple : 0u;
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1), sc.st.rs.line_factor = static_cast<uint16_t>(1 + rnd() % 4);
+        sc.draw(PipePrim::kLines, 10, 0);
+        sc.draw(k & 1 ? PipePrim::kLinesAdj : PipePrim::kLineStripAdj, 8, 32); // GL draws the inner vertices
+        sc.prog = &pg;
+        sc.draw(PipePrim::kLines, 8, 24);
+        char what[96];
+        snprintf(what, sizeof(what), "smooth lines width %g%s%s", static_cast<double>(sc.st.rs.line_width), k & 1 ? ", stippled" : "",
+                 k == 3 ? ", first provokes" : "");
+        // unblended: a fragment of coverage near 0 at a quad edge, alpha 0 in the software pipe, may be left out
+        compare(sc, what, k ? 0 : 4);
+    }
+}
+
+// Smooth points: point_aa_fs() on the PA's sprite squares, alone and blended, from the program's size, of polygons drawn as
+// points; smooth points with filled faces are declined. Sizes on the PA's 1/8 pixel steps (PA_SU_POINT_SIZE 12.4 half
+// sizes); polygons inside the view volume, as the model draws points at the unclipped vertices only (emu.h triangle())
+void case_point_smooth() {
+    g_where += ", smooth points";
+    Prog pr, pp;
+    if (!program(pr, kVsColor, kFsColor) ||
+        !program(pp, "#version 130\nin vec4 pos; in vec4 col; out vec4 v;\n"
+                 "void main() { v = col; gl_Position = pos; gl_PointSize = floor(8.0 + 72.0 * col.w) / 8.0; }\n",
+                 kFsColor))
+        return;
+    for (uint32_t k = 0; k < 4; ++k) {
+        Scene sc;
+        sc.prog = k == 3 ? &pp : &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t i = 0; i < 18; ++i) {
+            float x, y;
+            const float e = k == 2 ? 2.0f : -4.0f;
+            ndc(frand(e, 64.0f - e), frand(e, 48.0f - e), 64, 48, x, y);
+            pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f});
+            col.push_back(rnd() | 0x40000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor, {0.2f, 0.1f, 0.4f, 1});
+        sc.st.rs.flags |= abi::kPipeRsPointSmooth | (k == 3 ? abi::kPipeRsProgPointSize : 0u);
+        sc.st.rs.point_size = static_cast<float>(8 + rnd() % 88) / 8.0f;
+        P::Blend& b = sc.st.blend[0];
+        b.enable = k > 0;
+        b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+        if (k == 2) {
+            sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kPoint;
+            sc.draw(PipePrim::kTriangles, 18);
+        } else {
+            sc.draw(PipePrim::kPoints, 18);
+        }
+        char what[96];
+        snprintf(what, sizeof(what), "smooth points %g%s%s", static_cast<double>(sc.st.rs.point_size), k ? ", blended" : "",
+                 k == 2 ? ", polygons" : k == 3 ? ", program size" : "");
+        // unblended: a fragment of coverage near 0 at the circle, alpha 0 in the software pipe, may be left out
+        compare(sc, what, k ? 0 : 4);
+        if (k == 2) {
+            sc.st.rs.poly_back = abi::PipePolyMode::kFill;
+            P::Draw dr;
+            dr.prim = PipePrim::kTriangles, dr.count = 3;
+            P::State a, rb;
+            sc.states(a, rb);
+            check(!dev()->pipe_draw_supported(dev(), a, dr), "smooth points with filled faces declined");
+        }
+    }
+}
+
+// Polygon stipple: poly_stipple_fs() and a texture of the pattern, two patterns, rows from the top and (FragCoord lower
+// left) from the bottom, with depth; line faces with stipple are declined
+void case_poly_stipple() {
+    g_where += ", polygon stipple";
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    for (uint32_t k = 0; k < 3; ++k) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        const Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+        sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t i = 0; i < 3 * 10; ++i) {
+            const float w = frand(0.6f, 1.8f);
+            pos.insert(pos.end(), {frand(-1.2f, 1.2f) * w, frand(-1.2f, 1.2f) * w, frand(-0.9f, 0.9f) * w, w});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        sc.st.rs.flags |= abi::kPipeRsPolyStipple | (k == 1 ? abi::kPipeRsFragCoordLowerLeft : 0u);
+        for (uint32_t r = 0; r < 32; ++r) sc.st.rs.poly_stipple[r] = rnd();
+        sc.draw(PipePrim::kTriangles, 15);
+        if (k == 2)
+            for (uint32_t r = 0; r < 32; ++r) sc.st.rs.poly_stipple[r] = 0x0f0f0f0fu << (r & 3);
+        sc.draw(PipePrim::kTriangleStrip, 15, 15);
+        char what[96];
+        snprintf(what, sizeof(what), "polygon stipple%s", k == 1 ? ", rows from the bottom" : k == 2 ? ", two patterns" : "");
+        compare(sc, what);
+        if (k == 2) {
+            sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+            P::Draw dr;
+            dr.prim = PipePrim::kTriangles, dr.count = 3;
+            P::State a, rb;
+            sc.states(a, rb);
+            check(!dev()->pipe_draw_supported(dev(), a, dr), "polygon stipple with line faces declined");
+        }
+    }
+}
+
+void case_line_stipple() {
+    g_where += ", line stipple";
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 48; ++i) {
+        float x, y;
+        ndc(frand(2.0f, 62.0f), frand(2.0f, 46.0f), 64, 48, x, y);
+        pos.insert(pos.end(), {x, y, frand(-0.5f, 0.5f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.rs.flags |= abi::kPipeRsLineStipple;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1);
+        sc.st.rs.line_factor = static_cast<uint16_t>(k == 2 ? 1 + rnd() % 256 : 1 + rnd() % 4);
+        sc.st.rs.line_width = static_cast<float>(1 + (k == 1 ? 1 + rnd() % 2 : 0));
+        sc.draw(PipePrim::kLines, 10, 0);
+        sc.draw(PipePrim::kLineStrip, 8, 10);
+        sc.draw(PipePrim::kLineLoop, 6, 18);
+        sc.draw(PipePrim::kLinesAdj, 8, 24);
+        sc.draw(PipePrim::kLineStripAdj, 8, 32);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple 0x%04x x%u, width %g", sc.st.rs.line_pattern, sc.st.rs.line_factor,
+                 static_cast<double>(sc.st.rs.line_width));
+        compare(sc, what);
+    }
+    // restarted strips and loops and instances begin primitives of their own (GL 4.6 sections 10.3.6, 10.5)
+    Prog pi;
+    if (!program(pi, "#version 140\nin vec4 pos; in vec4 col; in vec4 icol; out vec4 v;\n"
+                     "void main() { v = col * icol; float i = float(gl_InstanceID);\n"
+                     "  gl_Position = pos + vec4(0.031 * i, 0.043 * i, 0.0, 0.0); }\n",
+                 kFsColor))
+        return;
+    std::vector<uint16_t> idx;
+    for (uint32_t i = 0; i < 24; ++i) idx.push_back(i % 7 == 6 ? 0xffff : static_cast<uint16_t>(i + 20));
+    std::vector<uint32_t> icol;
+    for (uint32_t i = 0; i < 5; ++i) icol.push_back(rnd() | 0xff808080u);
+    sc.prog = &pi;
+    sc.vbuf(2, buf(icol), 4, 1);
+    sc.attrib("icol", 2, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.ib.mem = buf(idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true, sc.st.ib.restart_index = 0xffff;
+    sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1), sc.st.rs.line_factor = static_cast<uint16_t>(1 + rnd() % 3);
+    sc.st.rs.line_width = 1;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        const PipePrim p = k == 1 ? PipePrim::kLineLoop : k == 2 ? PipePrim::kLineStripAdj : PipePrim::kLineStrip;
+        sc.draw(p, 24, 0, 1, true);
+        sc.draw(PipePrim::kLineStrip, 8, 10, 3, false, 0, 1);
+        sc.draw(p, 12, 0, 2, true, 0, 2);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple 0x%04x x%u, restarts and instances of primitive %u", sc.st.rs.line_pattern,
+                 sc.st.rs.line_factor, static_cast<uint32_t>(p));
+        compare(sc, what);
+    }
+    // polygon edges in line mode, the counter restarting per polygon (GL 2.1 section 3.5.4), with edge flags; quads and
+    // polygons only with every pattern bit set: the PA decomposes them, and whether its counter goes on across their
+    // triangles is a hardware check (docs/R600.md)
+    sc.prog = &pr;
+    sc.st.ib = {};
+    std::vector<uint8_t> flags(48);
+    for (uint8_t& f : flags) f = rnd() % 4 ? 1 : 0;
+    sc.st.edge.mem = buf(flags), sc.st.edge.stride = 1;
+    sc.st.rs.poly_front = abi::PipePolyMode::kLine, sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1), sc.st.rs.line_factor = static_cast<uint16_t>(1 + rnd() % 4);
+        sc.st.rs.line_width = static_cast<float>(1 + k % 2), sc.st.edge.on = k == 2;
+        sc.draw(PipePrim::kTriangles, 15, 0);
+        sc.st.rs.line_pattern = 0xffff;
+        sc.draw(PipePrim::kQuads, 12, 16), sc.draw(PipePrim::kPolygon, 6, 30);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple x%u of polygon edges%s", sc.st.rs.line_factor, k == 2 ? ", edge flags" : "");
+        compare(sc, what);
+    }
+    sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kFill, sc.st.edge.on = false;
+    // geometry shader strips: the counter restarts with each strip and goes on across its segments
+    Prog pg;
+    if (!program(pg, "#version 150\nin vec4 pos; in vec4 col; out vec4 vc;\nvoid main() { vc = col; gl_Position = pos; }\n",
+                 "#version 150\nin vec4 v; out vec4 c;\nvoid main() { c = v; }\n",
+                 "#version 150\nlayout(lines) in; layout(line_strip, max_vertices = 6) out;\nin vec4 vc[]; out vec4 v;\n"
+                 "void main() { for (int s = 0; s < 2; ++s) { for (int i = 0; i < 3; ++i) { int j = (s + i) % 2; v = vc[j];\n"
+                 "  gl_Position = gl_in[j].gl_Position + vec4(0.03 * float(i) - 0.03, 0.04 * float(s) - 0.02 * float(i), 0.0, 0.0);\n"
+                 "  EmitVertex(); }\n  EndPrimitive(); } }\n"))
+        return;
+    sc.prog = &pg;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1);
+        sc.st.rs.line_factor = static_cast<uint16_t>(k == 2 ? 1 + rnd() % 256 : 1 + rnd() % 4);
+        sc.st.rs.line_width = static_cast<float>(1 + k % 2);
+        sc.draw(PipePrim::kLines, 16, 0), sc.draw(PipePrim::kLineStrip, 8, 20);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple 0x%04x x%u of geometry shader strips", sc.st.rs.line_pattern, sc.st.rs.line_factor);
+        compare(sc, what);
+    }
 }
 
 // Per-instance attributes with divisors, gl_InstanceID, gl_VertexID, base instance
@@ -1302,6 +1560,51 @@ void case_blend() {
     g_where = base;
 }
 
+// Dual source blending: the second colour of index 1 in the factors of target 0, on 8-bit and half float targets
+void case_dual_source() {
+    const std::string base = g_where;
+    using F = abi::PipeBlendFactor;
+    using E = abi::PipeBlendEq;
+    struct B {
+        F src, dst, src_a, dst_a;
+        E eq;
+    } const bs[] = {
+        {F::kSrc1Color, F::kOneMinusSrc1Color, F::kSrc1Alpha, F::kOneMinusSrc1Alpha, E::kAdd},
+        {F::kOne, F::kSrc1Alpha, F::kOneMinusSrc1Alpha, F::kSrc1Color, E::kAdd},
+        {F::kOneMinusSrc1Alpha, F::kSrc1Color, F::kOne, F::kOne, E::kReverseSubtract},
+        {F::kSrcColor, F::kSrcAlphaSaturate, F::kSrc1Alpha, F::kZero, E::kAdd},
+    };
+    Prog pr;
+    if (!program(pr, kVsColor,
+                 "#version 150\n#extension GL_ARB_explicit_attrib_location : require\nin vec4 v;\n"
+                 "layout(location = 0, index = 0) out vec4 c; layout(location = 0, index = 1) out vec4 b;\n"
+                 "void main() { c = v; b = v.wzxy * 0.8 + 0.1; }\n", nullptr, 150))
+        return;
+    uint32_t i = 0;
+    for (const PipeFmt fmt : {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kR16G16B16A16Float})
+        for (const B& b : bs) {
+            g_where = base + ", dual source blend " + std::to_string(i++);
+            Scene sc;
+            sc.prog = &pr;
+            sc.color(0, fmt);
+            std::vector<float> pos;
+            std::vector<uint32_t> col;
+            for (uint32_t k = 0; k < 3 * 8; ++k) {
+                pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+                col.push_back(rnd());
+            }
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+            P::Blend& bl = sc.st.blend[0];
+            bl.enable = true, bl.src_rgb = b.src, bl.dst_rgb = b.dst, bl.src_a = b.src_a, bl.dst_a = b.dst_a;
+            bl.eq_rgb = bl.eq_a = b.eq, bl.color_mask = i == 3 ? 0xd : 0xf;
+            sc.clear(abi::kPipeClearColor, {0.3f, 0.5f, 0.7f, 0.5f});
+            sc.draw(PipePrim::kTriangles, 3 * 8);
+            compare(sc, "dual source blend", 8);
+        }
+    g_where = base;
+}
+
 // Depth tests on each depth format, stencil writes then tests, polygon offset
 void case_depth_stencil() {
     const std::string base = g_where;
@@ -1539,7 +1842,8 @@ void case_clipping() {
 
 // Stream output of a draw into two buffers, one not 256-byte aligned, components moved down in the second,
 // appended over two draws until the buffers are full; primitives generated and written as queries. Variant 1
-// discards the primitives in the rasterizer, variant 2 has an empty scissor
+// discards the primitives in the rasterizer, variant 2 has an empty scissor, variant 3 draws smooth lines (line_draw after
+// a pass for the stream output)
 void stream_out_scene(Prog& pr, const S::Module& last, PipePrim prim, uint32_t variant, const std::vector<float>& pos,
                       const std::vector<float>& col) {
     Scene sc;
@@ -1560,6 +1864,7 @@ void stream_out_scene(Prog& pr, const S::Module& last, PipePrim prim, uint32_t v
     sc.st.so.nbuf = 2, sc.st.so.ndecl = 4, sc.st.so.decl = decl;
     if (variant == 1) sc.st.rs.flags |= abi::kPipeRsFlatFirst | abi::kPipeRsDiscard;
     if (variant == 2) sc.st.scissor_en = true, sc.st.scissor = {3, 3, 0, 0};
+    if (variant == 3) sc.st.rs.flags |= abi::kPipeRsLineSmooth, sc.st.rs.line_width = 2.5f;
     P::Query* q[2] = {dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsGenerated, 0),
                       dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsWritten, 0)};
     if (!check(q[0] && q[1], "primitive queries declined")) return;
@@ -1616,7 +1921,7 @@ void case_stream_out() {
     const PipePrim prims[] = {PipePrim::kPoints, PipePrim::kLines, PipePrim::kLineStrip, PipePrim::kLineLoop,
                               PipePrim::kTriangles, PipePrim::kTriangleStrip, PipePrim::kTriangleFan};
     for (PipePrim prim : prims)
-        for (uint32_t variant = 0; variant < 3; ++variant) {
+        for (uint32_t variant = 0; variant < (prim == PipePrim::kLines || prim == PipePrim::kLineStrip ? 4u : 3u); ++variant) {
             char name[80];
             snprintf(name, sizeof(name), ", stream out of primitive %u variant %u", static_cast<uint32_t>(prim), variant);
             g_where = base + name;
@@ -2123,6 +2428,45 @@ void case_raster() {
     g_where = base;
 }
 
+// Polygon edge flags: separate triangles, quads and polygons as lines and points keep the edges whose first vertex
+// has its flag; strips ignore them. Inside the view volume (the model does not draw the edges along clip planes)
+void case_edge_flags() {
+    const std::string base = g_where;
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t k = 0; k < 36; ++k) {
+        float x, y;
+        ndc(frand(3.0f, 61.0f), frand(3.0f, 45.0f), 64, 48, x, y);
+        pos.insert(pos.end(), {x, y, frand(-0.5f, 0.5f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    // stride 3: the flag in the first byte of each vertex's three
+    std::vector<uint8_t> flags(36 * 3);
+    for (uint32_t k = 0; k < 36; ++k) flags[3 * k] = rnd() % 3 ? static_cast<uint8_t>(1 + rnd() % 255) : 0, flags[3 * k + 1] = 0xff;
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.edge.mem = buf(flags), sc.st.edge.stride = 3, sc.st.edge.on = true;
+    const struct {
+        PipePrim prim;
+        uint32_t count;
+    } draws[] = {{PipePrim::kTriangles, 12}, {PipePrim::kQuads, 12}, {PipePrim::kPolygon, 6}, {PipePrim::kTriangleStrip, 6}};
+    for (uint32_t mode = 0; mode < 2; ++mode) {
+        g_where = base + (mode ? ", edge flags, points" : ", edge flags, lines");
+        sc.st.rs.poly_front = sc.st.rs.poly_back = mode ? abi::PipePolyMode::kPoint : abi::PipePolyMode::kLine;
+        sc.st.rs.point_size = 3;
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        uint32_t first = 0;
+        for (const auto& d : draws) sc.draw(d.prim, d.count, first), first += d.count;
+        compare(sc, "edge flags");
+    }
+    g_where = base;
+}
+
 // Linear filtering of a float32 texture, blending into the 1 and 2 component, packed float, float32 and sRGB targets
 void case_formats() {
     const std::string base = g_where;
@@ -2236,17 +2580,19 @@ void same_texels(const Tex& t, const char* what) {
 
 // Layers first to first + n - 1 of a 2D array texture as a layered target: the card's view of its tiles, the
 // reference's linear layers
-P::Surface layered_card(const P::Texture& t, uint32_t first, uint32_t n) {
+P::Surface layered_card(const P::Texture& t, uint32_t first, uint32_t n, uint32_t level = 0) {
     P::Surface s;
-    s.fmt = t.fmt, s.width = s.tex_width = t.width, s.height = s.tex_height = t.height, s.depth = t.depth, s.levels = 1;
+    s.fmt = t.fmt, s.width = std::max(1u, t.width >> level), s.height = std::max(1u, t.height >> level);
+    s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels, s.level = level;
     s.mem = t.mem, s.target = t.target, s.layer = first, s.layers = n;
     return s;
 }
-P::Surface layered_ref(const P::Texture& t, uint32_t first, uint32_t n) {
+P::Surface layered_ref(const P::Texture& t, uint32_t first, uint32_t n, uint32_t level = 0) {
     P::Surface s;
-    s.fmt = t.fmt, s.width = t.width, s.height = t.height, s.pitch = P::linear_pitch(t, 0), s.layers = n;
-    s.layer_stride = P::linear_offset(t, 0, 1);
-    s.mem = {t.mem.vram + first * s.layer_stride, s.layer_stride * n};
+    s.fmt = t.fmt, s.width = std::max(1u, t.width >> level), s.height = std::max(1u, t.height >> level);
+    s.pitch = P::linear_pitch(t, level), s.layers = n;
+    s.layer_stride = P::linear_offset(t, level, 1) - P::linear_offset(t, level, 0);
+    s.mem = {t.mem.vram + P::linear_offset(t, level, first), s.layer_stride * n};
     return s;
 }
 
@@ -2285,8 +2631,8 @@ void case_gs_stream_out() {
     g_where = base;
 }
 
-// A geometry shader with 16 vec4 inputs of 6 adjacent vertices, and with more outputs than vertex attributes,
-// all read by the fragment shader (max_varyings)
+// A geometry shader at the limits the caps report: 16 vec4 inputs of 6 adjacent vertices, 1024 vertices of 4 vec4s
+// (max_gs_vertices, max_gs_vec4s), and 24 vec4 outputs that the fragment shader reads (max_varyings)
 void case_gs_limits() {
     const std::string base = g_where;
     std::vector<float> pos;
@@ -2326,6 +2672,22 @@ void case_gs_limits() {
         compare(sc, "16 inputs of adjacent vertices", 0);
     }
     {
+        g_where = base + ", 1024 vertices of 4 vec4s";
+        Prog pr;
+        if (!program(pr, kVsGs,
+                     "#version 150\nin vec4 v; in vec4 a; in vec4 b; out vec4 c;\nvoid main() { c = v * 0.5 + a * 0.3 + b * 0.2; }\n",
+                     "#version 150\nlayout(points) in; layout(points, max_vertices = 1024) out;\n"
+                     "in vec4 vc[]; out vec4 v; out vec4 a; out vec4 b;\n"
+                     "void main() { for (int i = 0; i < 1024; ++i) { float x = float(i & 31) / 16.0 - 1.0, y = float(i >> 5) / 16.0 - 1.0;\n"
+                     "  v = vc[0]; a = vec4(x, y, 0.5, 1.0) * 0.5 + 0.5; b = vc[0].wzyx * float(i & 7) / 7.0;\n"
+                     "  gl_Position = vec4(gl_in[0].gl_Position.xy * 0.03 + vec2(x, y), gl_in[0].gl_Position.zw); EmitVertex(); } }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        sc.draw(PipePrim::kPoints, 3);
+        compare(sc, "1024 vertices of 4 vec4s", 0);
+    }
+    {
         g_where = base + ", 24 outputs";
         std::string gs = "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nin vec4 vc[];\n",
                     fs = "#version 150\nout vec4 c;\n";
@@ -2343,23 +2705,48 @@ void case_gs_limits() {
         sc.draw(PipePrim::kTriangles, 48);
         compare(sc, "24 outputs", 0);
     }
+    {
+        // no outputs: the primitives are only counted
+        g_where = base + ", no outputs";
+        Prog pr;
+        if (!program(pr, kVsGs, "#version 150\nout vec4 c;\nvoid main() { c = vec4(1.0); }\n",
+                     "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 4) out;\n"
+                     "void main() { for (int i = 0; i < 4; ++i) EmitVertex(); }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        sc.st.rs.flags |= abi::kPipeRsDiscard;
+        P::Query* q = dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsGenerated, 0);
+        if (!check(q, "primitive query declined")) return;
+        check(dev()->pipe_query_begin(dev(), q), "query begin");
+        sc.st.count_prims = true;
+        P::PrimCount pc;
+        sc.draw(PipePrim::kTriangles, 48, 0, 1, false, 0, 0, &pc);
+        check(dev()->pipe_query_end(dev(), q), "query end");
+        uint64_t got = ~0ull;
+        check(dev()->pipe_query_result(dev(), q, true, got) == fb::QueryState::kReady, "query result");
+        check(got == pc.stream[0].generated && got == 32, "primitives generated %lu, software %lu", static_cast<unsigned long>(got),
+              static_cast<unsigned long>(pc.stream[0].generated));
+        dev()->pipe_query_destroy(dev(), q);
+    }
     g_where = base;
 }
 
 // Every layer of level 0 of the card's texture against the reference, within the tolerance of compare()
-void same_layers(const Tex& t, const char* what) {
+void same_layers(const Tex& t, const char* what, uint32_t level = 0) {
     finish();
     const P::FmtInfo& fi = P::fmt_info(t.card.fmt);
-    const uint32_t w = t.card.width, h = t.card.height;
+    const uint32_t w = std::max(1u, t.card.width >> level), h = std::max(1u, t.card.height >> level);
+    const uint32_t d = t.card.target == abi::PipeTexTarget::k3D ? std::max(1u, t.card.depth >> level) : t.card.depth;
     std::vector<uint8_t> rows(size_t{w} * h * fi.bytes);
     uint32_t bad = 0;
-    for (uint32_t z = 0; z < t.card.depth; ++z) {
-        check(dev()->pipe_tex_read(dev(), t.card, 0, z, 0, 0, w, h, rows.data()), "%s: pipe_tex_read layer %u", what, z);
-        const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, 0, z);
+    for (uint32_t z = 0; z < d; ++z) {
+        check(dev()->pipe_tex_read(dev(), t.card, level, z, 0, 0, w, h, rows.data()), "%s: pipe_tex_read layer %u", what, z);
+        const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, level, z);
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x) {
                 const uint8_t* c = &rows[(size_t{y} * w + x) * fi.bytes];
-                const uint8_t* r = &g_ref[at + uint64_t{y} * P::linear_pitch(t.ref, 0) + uint64_t{x} * fi.bytes];
+                const uint8_t* r = &g_ref[at + uint64_t{y} * P::linear_pitch(t.ref, level) + uint64_t{x} * fi.bytes];
                 for (uint32_t k = 0; k < fi.comps; ++k) {
                     double tol;
                     const double a = component(t.card.fmt, c, k, tol), b = component(t.card.fmt, r, k, tol);
@@ -2380,7 +2767,7 @@ void case_layers() {
     const uint32_t w = 48, h = 32, layers = 4;
     Prog pr;
     if (!program(pr, kVsGs, kFsGs,
-                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 12) out;\n"
+                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 18) out;\n"
                  "in vec4 vc[]; out vec4 v; uniform int n;\n"
                  "void main() { for (int l = 0; l < n; ++l) { for (int i = 0; i < 3; ++i) {\n"
                  "  v = vc[i] * (0.4 + 0.2 * float(l)); gl_Layer = l;\n"
@@ -2433,6 +2820,31 @@ void case_layers() {
         sc.draw(PipePrim::kTriangles, 3 * 10);
         same_layers(col, kWhat[pass]);
     }
+    // the layers of cube maps, 3D textures and a level of an array as layered colour targets
+    struct Kind {
+        const char* what;
+        abi::PipeTexTarget target;
+        uint32_t w, h, depth, levels, level, layers;
+    } const kKinds[] = {{"layered cube map", abi::PipeTexTarget::kCube, 32, 32, 6, 1, 0, 6},
+                        {"layered 3D texture", abi::PipeTexTarget::k3D, 40, 24, 4, 1, 0, 4},
+                        {"layered level 1 of an array", abi::PipeTexTarget::k2DArray, 64, 48, 3, 2, 1, 3},
+                        {"layered level 1 of a 3D texture", abi::PipeTexTarget::k3D, 64, 32, 8, 2, 1, 4}};
+    for (const Kind& k : kKinds) {
+        g_where = base + ", " + k.what;
+        const Tex t = texture(PipeFmt::kR8G8B8A8Unorm, k.target, k.w, k.h, k.depth, k.levels,
+                              [](uint32_t l, uint32_t z, uint32_t x, uint32_t y, uint8_t* o) {
+                                  o[0] = static_cast<uint8_t>(x * 7 + l), o[1] = static_cast<uint8_t>(y * 5), o[2] = static_cast<uint8_t>(z * 40), o[3] = 255;
+                              });
+        Scene sc(std::max(1u, k.w >> k.level), std::max(1u, k.h >> k.level));
+        sc.prog = &pr;
+        sc.st.color[0] = layered_card(t.card, 0, k.layers, k.level), sc.ref_color[0] = layered_ref(t.ref, 0, k.layers, k.level);
+        sc.st.ncolor = 1;
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(cl), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        set_i(pr, "n", {static_cast<int32_t>(k.layers)});
+        sc.draw(PipePrim::kTriangles, 3 * 10);
+        same_layers(t, k.what, k.level);
+    }
     g_where = base;
 }
 
@@ -2462,7 +2874,6 @@ void case_prim_id() {
     struct Var {
         const char* what;
         PipePrim prim;
-        // lines: the PA's and the software's diamond exits differ at ties; to 0 once sw_pipe's line rule series is in
         uint32_t count, instances, allowed;
         bool indexed, gs;
     };
@@ -2471,7 +2882,7 @@ void case_prim_id() {
         {"primitive id, strip", PipePrim::kTriangleStrip, 20, 2, 0, false, false},
         {"primitive id, fan", PipePrim::kTriangleFan, 14, 1, 0, false, false},
         {"primitive id, indexed strip with restarts", PipePrim::kTriangleStrip, 30, 1, 0, true, false},
-        {"primitive id, lines", PipePrim::kLineStrip, 24, 1, 10, false, false},
+        {"primitive id, lines", PipePrim::kLineStrip, 24, 1, 0, false, false},
         {"primitive id of a geometry shader", PipePrim::kTriangleStrip, 20, 2, 0, false, true},
     };
     for (const Var& va : kVars) {
@@ -2582,12 +2993,14 @@ void case_msaa() {
     const char* fs_flat = "#version 130\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; }\n";
     const char* vs_flat = "#version 130\nin vec4 pos; in vec4 col; flat out vec4 v;\nvoid main() { v = col; gl_Position = pos; }\n";
     for (const uint32_t ns : {2u, 4u, 8u})
-        for (uint32_t variant = 0; variant < 6; ++variant) {
+        for (uint32_t variant = 0; variant < 8; ++variant) {
             char name[64];
             snprintf(name, sizeof(name), ", msaa %ux variant %u", ns, variant);
             g_where = base + name;
             Prog pr;
-            if (!program(pr, vs_flat, fs_flat)) return;
+            // 7: a depth output beside the alpha of alpha to coverage in the Z export
+            if (!program(pr, vs_flat, variant == 7 ? "#version 130\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; gl_FragDepth = v.g * 0.5 + 0.2; }\n" : fs_flat))
+                return;
             Scene sc(variant == 3 ? 150 : 64, variant == 3 ? 37 : 48); // 3: padded beyond its macro tiles
             sc.prog = &pr;
             const PipeFmt fmt = variant == 4 ? PipeFmt::kR16G16B16A16Float : PipeFmt::kR8G8B8A8Unorm;
@@ -2596,7 +3009,7 @@ void case_msaa() {
             sc.st.rs.flags |= variant == 5 ? 0u : abi::kPipeRsMultisample; // 5: every sample follows the pixel centre
             Zs z;
             const PipeFmt zf = variant == 1 ? PipeFmt::kZ24UnormS8Uint : variant == 3 ? PipeFmt::kZ16Unorm : PipeFmt::kZ32FloatS8X24Uint;
-            if (variant == 1 || variant == 3 || variant == 5) {
+            if (variant == 1 || variant == 3 || variant == 5 || variant == 7) {
                 const MsSurf d = ms_target(zf, sc.w, sc.h, ns);
                 z.card = d.card, z.ref = d.ref;
                 sc.zs = &z;
@@ -2610,7 +3023,7 @@ void case_msaa() {
             for (uint32_t k = 0; k < 3 * 24; ++k) {
                 if (variant == 3 && k % 3 == 0 && k <= 3 * 12) zk = 2.0f * static_cast<float>(rnd() % 56000 + 4000) / 65535.0f - 1.0f;
                 pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), variant == 3 ? zk : frand(-0.9f, 0.9f), 1.0f});
-                col.push_back(rnd() | (variant == 2 || variant == 4 ? 0u : 0xff000000u));
+                col.push_back(rnd() | (variant == 2 || variant == 4 || variant >= 6 ? 0u : 0xff000000u));
             }
             // 4: sources exact at the 12 mantissa bits the CB blends without BLEND_FLOAT32 (R6xx registers
             // CB_COLOR*_INFO), sums exact in half floats; the software pipe blends at 32 bits
@@ -2624,10 +3037,11 @@ void case_msaa() {
             sc.attrib("col", 1, variant == 4 ? PipeFmt::kR32G32B32A32Float : PipeFmt::kR8G8B8A8Unorm);
             sc.clear(abi::kPipeClearColor | (sc.zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : 0u), {0.125f, 0.25f, 0.75f, 1}, 1.0f, 0);
             if (variant == 2) sc.st.ms.alpha_to_coverage = true;
+            if (variant >= 6) sc.st.ms.alpha_to_coverage = sc.st.ms.alpha_to_one = true; // coverage of the alpha before one
             if (variant == 3) {
                 sc.st.scissor_en = true, sc.st.scissor = {3, 5, 41, 33}, sc.st.ms.mask = 0x5b; // sample 0 in: the depth resolve reads it
             }
-            if (variant == 1 || variant == 5) { // layers counted, a constant reference
+            if (variant == 1 || variant == 5 || variant == 7) { // layers counted, a constant reference
                 sc.st.ds.stencil = true;
                 sc.st.ds.front = sc.st.ds.back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kKeep,
                                                   variant == 1 ? abi::PipeStencilOp::kIncrWrap : abi::PipeStencilOp::kReplace,
@@ -2756,6 +3170,89 @@ MsTex ms_tex(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t laye
     m.ref.mem = {m.t.ref.mem.vram + plane * ns * layer, plane * ns};
     m.t.card.target = m.t.ref.target = layers > 1 ? abi::PipeTexTarget::k2DMSArray : abi::PipeTexTarget::k2DMS;
     return m;
+}
+
+// Multisampled layered colour and depth targets, which the driver draws a layer per pass: every sample of every
+// layer, primitives generated and samples passed counted once; clears per layer
+void case_layers_ms() {
+    const std::string base = g_where;
+    const uint32_t w = 40, h = 24, layers = 3, ns = 4;
+    Prog pr;
+    if (!program(pr, kVsGs, "#version 150\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; }\n",
+                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 12) out;\n"
+                 "in vec4 vc[]; flat out vec4 v; uniform int n;\n"
+                 "void main() { for (int l = 0; l < n; ++l) { for (int i = 0; i < 3; ++i) {\n"
+                 "  v = vc[(2 + l) % 3]; gl_Layer = l;\n"
+                 "  gl_Position = gl_in[i].gl_Position + vec4(0.12 * float(l), 0.05 * float(l), 0.2 * float(l) - 0.3, 0.0); EmitVertex(); }\n"
+                 "  EndPrimitive(); } }\n"))
+        return;
+    const MsTex col = ms_tex(PipeFmt::kR8G8B8A8Unorm, w, h, layers, 0, ns);
+    const MsTex dep = ms_tex(PipeFmt::kZ24UnormS8Uint, w, h, layers, 0, ns);
+    if (!col.t.card.mem.size || !dep.t.card.mem.size) return;
+    auto layered = [&](const MsTex& m, P::Surface& card, P::Surface& ref) {
+        card = m.card, ref = m.ref;
+        card.layer = 0, card.layers = layers;
+        ref.layers = layers, ref.layer_stride = ref.sample_stride * ns, ref.mem = m.t.ref.mem;
+    };
+    g_where = base + ", multisampled layers";
+    Scene sc(w, h);
+    sc.prog = &pr;
+    layered(col, sc.st.color[0], sc.ref_color[0]), sc.st.ncolor = 1;
+    Zs z;
+    layered(dep, z.card, z.ref);
+    sc.zs = &z;
+    sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+    sc.st.rs.flags |= abi::kPipeRsMultisample;
+    std::vector<float> pos;
+    std::vector<uint32_t> cl;
+    for (uint32_t k = 0; k < 3 * 10; ++k) {
+        pos.insert(pos.end(), {frand(-1.2f, 1.0f), frand(-1.2f, 1.1f), frand(-0.6f, 0.6f), 1.0f});
+        cl.push_back(rnd() | 0xff000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(cl), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0.125f, 0.25f, 0.75f, 1}, 1.0f);
+    set_i(pr, "n", {static_cast<int32_t>(layers)});
+    P::Query* q[2] = {dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsGenerated, 0),
+                      dev()->pipe_query_create(dev(), abi::PipeQueryType::kSamplesPassed, 0)};
+    if (!check(q[0] && q[1], "queries declined")) return;
+    for (P::Query* x : q) check(dev()->pipe_query_begin(dev(), x), "query begin");
+    sc.st.count_prims = sc.st.count_samples = true;
+    P::PrimCount pc;
+    uint64_t samples = 0;
+    sc.draw(PipePrim::kTriangles, 3 * 10, 0, 1, false, 0, 0, &pc, &samples);
+    sc.st.count_prims = sc.st.count_samples = false;
+    for (P::Query* x : q) check(dev()->pipe_query_end(dev(), x), "query end");
+    uint64_t got[2] = {~0ull, ~0ull};
+    for (uint32_t i = 0; i < 2; ++i) check(dev()->pipe_query_result(dev(), q[i], true, got[i]) == fb::QueryState::kReady, "query result");
+    check(got[0] == pc.stream[0].generated && got[1] == samples && samples > 0,
+          "primitives generated %lu, samples passed %lu; software %lu, %lu", static_cast<unsigned long>(got[0]),
+          static_cast<unsigned long>(got[1]), static_cast<unsigned long>(pc.stream[0].generated), static_cast<unsigned long>(samples));
+    for (P::Query* x : q) dev()->pipe_query_destroy(dev(), x);
+    // every sample of every layer: the one of (x + y + k) % ns at each pixel
+    char fs[512];
+    snprintf(fs, sizeof fs,
+             "#version 150\nout vec4 c; uniform sampler2DMSArray s; uniform int k, l;\n"
+             "void main() { ivec2 p = ivec2(gl_FragCoord.xy); c = texelFetch(s, ivec3(p, l), (p.x + p.y + k) %% %u); }\n", ns);
+    Prog rd;
+    if (!program(rd, "#version 150\nin vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n", fs, nullptr, 150)) return;
+    for (uint32_t l = 0; l < layers; ++l)
+        for (uint32_t k = 0; k < ns; ++k) {
+            g_where = base + ", multisampled layer " + std::to_string(l) + " sample offset " + std::to_string(k);
+            Scene out(w, h);
+            out.prog = &rd;
+            out.color(0, PipeFmt::kR32G32B32A32Float);
+            out.vbuf(0, buf(std::vector<float>{-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1}), 8);
+            out.attrib("pos", 0, PipeFmt::kR32G32Float);
+            P::Sampler smp;
+            smp.min = smp.mag = abi::PipeFilter::kNearest, smp.mip = abi::PipeMipFilter::kNone;
+            out.sampler("s", col.t, smp);
+            set_i(rd, "k", {static_cast<int32_t>(k)}), set_i(rd, "l", {static_cast<int32_t>(l)});
+            out.clear(abi::kPipeClearColor);
+            out.draw(PipePrim::kTriangles, 6);
+            compare(out, "multisampled layers", 0);
+        }
+    g_where = base;
 }
 
 // A blit of all of src into dst, by the driver and the software pipe
@@ -2959,12 +3456,18 @@ int main(int argc, char** argv) {
             run(case_primitives);
             run(case_point_grid);
             run(case_line_params);
+            run(case_line_stipple);
+            run(case_edge_flags);
+            run(case_line_smooth);
+            run(case_point_smooth);
+            run(case_poly_stipple);
             run(case_instancing);
             run(case_uniforms);
             run(case_textures);
             run(case_tex_buffers);
             run(case_mrt);
             run(case_blend);
+            run(case_dual_source);
             run(case_formats);
             run(case_images);
             run(case_depth_stencil);
@@ -2981,6 +3484,7 @@ int main(int argc, char** argv) {
             run(case_tex_ms);
             run(case_geometry);
             run(case_layers);
+            run(case_layers_ms);
             run(case_prim_id);
             run(case_gs_stream_out);
             run(case_gs_limits);
@@ -2994,13 +3498,19 @@ int main(int argc, char** argv) {
                 uint64_t seed;
                 const char* xfail;
             } kPinned[] = {
-                // the software pipe's depth of a triangle clipped at W, depth clamp (vertex 3 at W -0.114): 26
-                // depths 2.5e-4 too high, the card within 1.2e-5 of the exact value
-                {"RV730", case_clipping, "clipping", 0x62e5d1a8,
-                 "sw_pipe depth-clamp precision: window depth from clipped small-w vertices, exact 0.2427354 at (40,15)"},
+                // a triangle clipped at W with depth clamp (vertex 3 at W -0.114): the software pipe's depths were
+                // 2.5e-4 too high, the card's within 1.2e-5 of the exact value
+                {"RV730", case_clipping, "clipping", 0x62e5d1a8, nullptr},
+                // a line strip vertex snapped onto the centre of pixel (2,21) on the y-major segment's start edge
+                {"RV730", case_prim_id, "line start on a pixel centre", 0x7fefb604bb81cdd, nullptr},
+                // a line beyond the viewport 1e-4 pixels from a minor axis tie at column 32: clipped, not in the guard band
+                {"RV730", case_prim_id, "line clipped at the viewport", 0x4a2de3bdd2036dc1, nullptr},
+                // 8x Z24 stencil counts: a depth 0.459 steps above a whole one, a half step above it as fp32
+                {"RV670", case_msaa, "unorm depth rounded from fp32", 0x1, nullptr},
             };
             for (const auto& p : kPinned) {
-                if (card != p.card) continue;
+                // on a card of its own as a replay: the round's test buffers would not leave room for a case such as msaa
+                if (card != p.card || !open_card(static_cast<CardKind>(k))) continue;
                 const std::string where = card + ", pinned " + p.name;
                 g_where = card;
                 if (p.xfail) g_xfailed = 0;

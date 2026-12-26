@@ -192,6 +192,8 @@ bool irq_enable(hal::IrqId irq) {
     return true;
 }
 
+uintptr_t g_dtb = 0; // physical
+
 // Finds the devices and the RAM, less what the firmware, the kernel image and the device tree take.
 void discover(uint64_t hart_id, uintptr_t dtb_addr) {
     g_hw = riscv::kBoard.defaults;
@@ -202,6 +204,7 @@ void discover(uint64_t hart_id, uintptr_t dtb_addr) {
     hal::fdt::FdtView fdt;
     const bool described = hal::fdt::FdtView::parse(phys_ptr(dtb_addr), fdt);
     if (described) {
+        g_dtb = dtb_addr;
         riscv::read_platform(fdt, hart_id, g_hw, riscv::kBoard.node,
                              [](uint64_t base, uint64_t size) { g_mem.add(base, size); });
     }
@@ -1286,6 +1289,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .rtc_unix_secs = riscv::kBoard.rtc_secs,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
+        .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) {
+            hal::fdt::FdtView fdt;
+            return g_dtb && hal::fdt::FdtView::parse(phys_ptr(g_dtb), fdt) && hal::fdt::pci_memory_range(fdt, index, out);
+        },
         .vm_query = vm_query_op,
         .vm_create = vm_create_op,
         .vm_destroy = vm_destroy_op,

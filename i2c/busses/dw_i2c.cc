@@ -405,7 +405,7 @@ size_t probe_dw_i2c(abi::IoRing& /*ring*/, const abi::PlatformDevInfo& dev, Vec<
     ad.timeout_us = 100'000u;
     ad.retries = 2;
     ad.driver = "dw-i2c";
-    set_name(ad, "JH7110 DesignWare I2C", nullptr, static_cast<uint32_t>(out.size()));
+    set_name(ad, "DesignWare I2C", nullptr, static_cast<uint32_t>(out.size()));
 
     if (!dw->write_config()) {
         Line().s("[i2c] ").s(ad.name).s(" is stuck disabled").log();

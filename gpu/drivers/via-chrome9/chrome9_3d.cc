@@ -559,6 +559,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& caps) {
                           abi::kPipeFeatTexCompressed | abi::kPipeFeatTexFloat |
                           abi::kPipeFeatRtFloat | abi::kPipeFeatShadow;
     caps.features2      = abi::kPipeFeat2MirrorClamp;
+    caps.features2 |= abi::kPipeFeat2Tex3dTarget;
     caps.max_tex_size   = 2048u;
     caps.max_tex3d_size = 256u;
     caps.max_cube_size  = 2048u;

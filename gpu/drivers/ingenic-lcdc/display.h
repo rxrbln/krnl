@@ -29,6 +29,7 @@ struct Display {
     gpu::Vec<modes::ModeTiming> modes; // what the monitor and the hardware can do
     modes::ModeTiming mode;            // running
     uint32_t pitch = 0, pixel_hz = 0;
+    uint32_t audio_rate = 0; // that a sound driver sends, 0: none
     bool sink = false;   // a monitor is there
     bool output = false; // the transmitter runs
     uint32_t hpd_polls = 0, retry_polls = 0, retry_wait = 0;
@@ -47,6 +48,9 @@ bool display_set_mode(Display& d, const modes::ModeTiming& m);
 bool display_flip(Display& d, uint64_t off); // Lcdc::flip_pending until it is shown
 PollEvent display_poll(Display& d);          // every kPollUs: stalls, hot plug, a lost PHY lock
 void display_stop(Display& d);
+
+uint32_t display_audio_rates(const Display& d); // as in EdidInfo::pcm_rates, 0 while no monitor takes sound
+bool display_audio(Display& d, uint32_t rate);  // kept over mode changes and hot plug; 0: off
 
 inline constexpr uint32_t kDisplayPollUs = 250000;
 

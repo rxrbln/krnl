@@ -95,19 +95,19 @@ static hal::PhysAddr g_nx_page;
 static const hal::MemRegion* g_nx_held;
 static const kern::Vec<uint8_t>* g_nx_held_ok;
 
-// kExecProbe on this CPU: how many of the test pages (each a ret) ran, plus 1 if a store into the kernel's code went
+// kExecProbe on this CPU: how many of the test pages (each a ret) ran, plus the stores into code and read-only data
 uint32_t nx_probe_here() {
     uint32_t ran = g_hal->probe_exec_phys(g_nx_page) ? 1u : 0u;
     for (size_t i = 0; i < g_nx_held_ok->size(); ++i)
         for (uint64_t o = 0; (*g_nx_held_ok)[i] && o < g_nx_held[i].size; o += kern::Pmm::kPageSize)
             ran += g_hal->probe_exec_phys(g_nx_held[i].base + o) ? 1u : 0u;
-    return ran + (g_hal->probe_write_code() ? 1u : 0u);
+    return ran + g_hal->probe_write_image();
 }
 
 // nxtest: on every CPU a RAM page and the start code pages (still held) do not execute, the kernel's code takes no
 // store. Each test page holds a ret, so a missing NX shows as a count, not a crash.
 void nx_selftest(const hal::BootInfo& boot, const kern::Vec<uint8_t>& held) {
-    if (!g_hal->probe_exec_phys || !g_hal->probe_write_code || !g_hal->phys_write) return;
+    if (!g_hal->probe_exec_phys || !g_hal->probe_write_image || !g_hal->phys_write) return;
     const uint8_t ret = 0xC3;
     g_nx_page = g_pmm.alloc_page();
     if (!g_nx_page) return;
@@ -386,7 +386,7 @@ static int32_t platform_map(Task* t, const hal::PlatformDevice& dev, uint64_t ph
     if (rc != abi::kErrOk) return rc;
     abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = static_cast<uint32_t>(size), .irq = dev.irq,
                              .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u,
-                             .compat = {}, .mmio_phys = phys};
+                             .compat = {}, .mmio_phys = phys, .dma_offset = dev.dma_offset};
     for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
     for (size_t i = 0; i < sizeof(info.compat); ++i) info.compat[i] = dev.compat[i];
     info.compat[sizeof(info.compat) - 1u] = '\0';
@@ -576,17 +576,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     return abi::kErrPerm;
                 }
                 const bool allowed =
-                    ((t->caps & abi::kCapSuper) != 0) ||
-                    (d.owner_pid != 0 && d.owner_pid == t->pid) ||
-                    (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                     (t->caps & kCapConsole) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
-                     (t->caps & kCapBlk) != 0) ||
+                    pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid) ||
                     hwmon_bridge;
                 if (!allowed) {
                     return abi::kErrPerm;
@@ -842,10 +832,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
-            const bool allowed = ((t->caps & abi::kCapSuper) != 0) ||
-                                 (d.owner_pid != 0 && d.owner_pid == t->pid) ||
-                                 (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                                 (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0);
+            const bool allowed = pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid);
             if (!allowed) return abi::kErrPerm;
             if (d.intx_irq == 0) return abi::kErrNoEnt;
             if (d.msi_enabled) {
@@ -884,7 +871,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapPhys) {
         const uint64_t page = g_boot->page_size, pa = sqe.aux[0] & ~(page - 1u);
         const uint64_t end = (sqe.aux[0] + sqe.aux[1] + page - 1u) & ~(page - 1u);
-        if ((t->caps & (abi::kCapSuper | kCapNet)) == 0) return abi::kErrPerm;
+#if defined(__i386__) || defined(__x86_64__)
+        const bool video_bios = (t->caps & kCapConsole) != 0 && sqe.aux[0] >= 0xC0000u && sqe.aux[0] < 0xE0000u &&
+                                sqe.aux[1] <= 0xE0000u - sqe.aux[0]; // panel data for gpu-srv
+#else
+        const bool video_bios = false;
+#endif
+        if ((t->caps & (abi::kCapSuper | kCapNet)) == 0 && !video_bios) return abi::kErrPerm;
         if (sqe.len != sizeof(uint64_t) || sqe.aux[1] == 0 || end <= pa || end - 1u > ~static_cast<hal::PhysAddr>(0)) return abi::kErrInval;
         for (uint32_t i = 0; i < g_boot->mem_region_count; ++i) {
             const hal::MemRegion& r = g_boot->mem_regions[i];
@@ -908,6 +901,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         // Boot/firmware-initialized framebuffer passthrough (e.g., UEFI GOP, VF2 HDMI).
         if ((t->caps & kCapConsole) == 0) {
             return abi::kErrPerm;
+        }
+        if (!sqe.len) { // a driver runs the display now
+            release_boot_screen();
+            return abi::kErrOk;
         }
         // Return only complete fields understood by the requesting driver.
         constexpr size_t prefix = offsetof(abi::FbBootInfo, fb_dma);
@@ -1135,7 +1132,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
-    const uint32_t dma_kind = sqe.op_flags & ~abi::kDmaWc;
+    const uint32_t dma_kind = sqe.op_flags & ~(abi::kDmaWc | abi::kDmaUncached);
     if (dma_kind == abi::kDmaShm || dma_kind == abi::kDmaShmPages) return dma_pin_shm(t, sqe);
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
     if (num_pages > abi::kDmaAllocMaxPages || (sqe.addr & (page_sz - 1u)) != 0) {
@@ -1168,9 +1165,9 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (pa == 0) {
         return abi::kErrNoMem;
     }
-    const bool want_wc = (sqe.op_flags & abi::kDmaWc) != 0u;
+    const bool uncached = (sqe.op_flags & abi::kDmaUncached) != 0u, want_wc = uncached || (sqe.op_flags & abi::kDmaWc) != 0u;
     const uint32_t map_flags = hal::kMapRead | hal::kMapWrite |
-        (want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u);
+        (uncached ? hal::kMapDevice : want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u);
     for (size_t i = 0; i < num_pages; ++i) {
         const hal::PhysAddr p = pa + static_cast<hal::PhysAddr>(i) * page_sz;
         const hal::VirtAddr v = base_va + static_cast<hal::VirtAddr>(i) * page_sz;
@@ -1380,7 +1377,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const uint64_t bytes = sqe.len;
     const uint64_t npages64 = bytes > page_sz ? (bytes >> page_shift) + ((bytes & (page_sz - 1u)) != 0) : 1u;
     const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
-    if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
+    if (dma && (pages || sqe.aux[0] == 0)) return abi::kErrInval;
     const uint64_t group = (sqe.op_flags & abi::kShmDmaGroup) ? sqe.aux[1] : 1u;
     if (group != 1u && (!pages || group > abi::kDmaAllocMaxPages || (group & (group - 1u)) || npages64 % group))
         return abi::kErrInval;
@@ -1873,6 +1870,8 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return 0;
     }
+    const CallPin out(t, static_cast<hal::VirtAddr>(sqe.aux[0]), sizeof(uint64_t));
+    if (!out.ok()) return out.err();
     const uint32_t page_sz = g_boot->page_size;
     const bool use_vma = (g_hal->aspace_query_page != nullptr);
     const uint64_t max_map_len = static_cast<uint64_t>(g_boot->user_vsize);
@@ -2295,6 +2294,8 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
     const size_t new_bytes = static_cast<size_t>(new_bytes64);
 
     const hal::VirtAddr old_va = static_cast<hal::VirtAddr>(sqe.addr);
+    const CallPin out(t, static_cast<hal::VirtAddr>(sqe.aux[1]), sizeof(uint64_t));
+    if (!out.ok()) return out.err();
     kern::VmMap& vm = process_of(t).vm;
     Vma* v = vm.find(old_va);
     if (!v || v->start != old_va || static_cast<size_t>(v->end - v->start) != old_bytes) return abi::kErrInval;
@@ -2789,6 +2790,27 @@ bool fault_was_raced(Task* t, hal::VirtAddr page_va) {
     t->raced_page = page_va;
     t->raced_changes = changes;
     return g_hal->aspace_map_page(t->aspace, page_va, pa, flags); // drops the old translation
+}
+
+CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
+    if (va == 0) return;
+    // A thread runs one call at a time and each handler pins once with a fixed size: else a kernel bug, not the caller's
+    if (len > g_boot->page_size || t->call_pin_va != 0) {
+        klog_fmt_unlocked_kern("[kern] BUG: CallPin of task #%u: %u bytes, %s\n", t->id, static_cast<unsigned>(len), t->call_pin_va ? "nested" : "over a page");
+        err_ = abi::kErrBusy;
+        return;
+    }
+    if (!fault_user_range(t, va, len, true)) {
+        err_ = abi::kErrPerm;
+        return;
+    }
+    t->call_pin_va = va;
+    t->call_pin_len = static_cast<uint32_t>(len);
+    held_ = true;
+}
+
+CallPin::~CallPin() {
+    if (held_) t_->call_pin_va = 0, t_->call_pin_len = 0;
 }
 
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {

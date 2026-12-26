@@ -52,7 +52,7 @@ constexpr uint32_t kGpioIntcIrqs = 0x3Fu << (kGpioIntcTop + 1u - kGpioPorts);
 constexpr uint32_t kGpioIrqBase = kIrqCount;           // pin interrupts follow the INTC sources: base + port * 32 + pin
 
 // Clock tree, drivers/clk/ingenic/jz4780-cgu.c:22-40,270-289,328-333,372-383,441-452,553-557
-constexpr uint32_t kCguClockControl = 0x00u, kCguApll = 0x10u, kCguMpll = 0x14u, kCguClkgr0 = 0x20u, kCguMsc0Cdr = 0x68u;
+constexpr uint32_t kCguClockControl = 0x00u, kCguApll = 0x10u, kCguMpll = 0x14u, kCguClkgr0 = 0x20u, kCguClkgr1 = 0x28u, kCguMsc0Cdr = 0x68u;
 constexpr uint32_t kClkgr0Nemc = 1u << 0, kClkgr0Msc0 = 1u << 3;
 constexpr uint32_t kPllEnable = 1u << 0, kPllBypass = 1u << 1;
 constexpr uint32_t kMuxSclkA = 1u, kMuxMpll = 2u, kSclkAApll = 1u, kSclkAExt = 2u;
@@ -136,6 +136,13 @@ inline void delay_us(uint32_t us) {
     const uint64_t end = ost_now() + uint64_t{us} * (kTimerHz / 1000u) / 1000u + 1u;
     while (ost_now() < end) {}
 }
+
+// For the clock sequences, which host tests run on a model
+struct SocIo {
+    static uint32_t read(uint32_t addr) { return reg_r(addr); }
+    static void write(uint32_t addr, uint32_t v) { reg_w(addr, v); }
+    static void delay_us(uint32_t us) { ci20::delay_us(us); }
+};
 
 // EXCLK * (m + 1) / ((n + 1) * (od + 1)), drivers/clk/ingenic/cgu.c:80-127
 inline uint32_t pll_hz(uint32_t reg) {

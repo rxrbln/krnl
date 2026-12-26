@@ -10,9 +10,11 @@ mkdir -p objs/ir3-test
 export IR3_FLAGS="-std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu -I."
 srcs="gpu/drivers/qcom-adreno/ir3_isa.cc gpu/drivers/qcom-adreno/test/ir3_isa_test.cc"
 objs=""
-for f in $srcs; do objs="$objs objs/ir3-test/$(echo "$f" | tr / _).o"; done
-for f in $srcs; do host_stale objs/ir3-test/$(echo "$f" | tr / _).o && echo "$f"; done | xargs -r -P 2 -I{} sh -c '
-    ${CXX:-g++} $IR3_FLAGS -MD -c "{}" -o objs/ir3-test/$(echo "{}" | tr / _).o' || exit 1
+for f in $srcs; do
+    host_obj "$f" ${CXX:-g++} $IR3_FLAGS
+    objs="$objs $host_o"
+done
+host_wait || exit 1
 bin=objs/ir3-test/ir3_isa_test
 rm -f $bin
 ${CXX:-g++} -fsanitize=address,undefined $objs -o $bin || exit 1

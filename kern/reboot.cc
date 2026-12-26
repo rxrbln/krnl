@@ -7,11 +7,11 @@
 namespace kern_int {
 
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 struct KexecImage {
     hal::PhysAddr pa;
     size_t pages;
-    uint32_t entry;
+    uint32_t image;
 
     void release() {
         if (pa) g_pmm.free_contiguous(pa, pages);
@@ -20,7 +20,7 @@ struct KexecImage {
 
     bool handoff(bool execute) const {
         const auto scratch = pa + (pages - 3u) * kern::Pmm::kPageSize;
-        return g_hal->kexec(entry, scratch, execute);
+        return g_hal->kexec(image, scratch, execute);
     }
 };
 
@@ -82,12 +82,19 @@ int32_t handle_kexec(Task* t, const abi::Sqe& sqe) {
     const auto base = static_cast<uint32_t>(pa + page);
     auto* image = reinterpret_cast<uint8_t*>(g_boot->phys_map_base + base - kern::bzimage::kSetup);
     KexecImage candidate{pa, pages, 0};
-    if (!copy_from_user(image, sqe.addr, sqe.len) || !kern::bzimage::valid(image, sqe.len, end) ||
-        !kern::bzimage::relocate(image, sqe.len, base)) {
+#ifdef __i386__
+    // The copy covers the size in memory, so the scratch pages are above the destination too.
+    const bool ok = copy_from_user(image, sqe.addr, sqe.len) && kern::bzimage::valid32(image, sqe.len, end);
+    candidate.image = base;
+#else
+    const bool ok = copy_from_user(image, sqe.addr, sqe.len) && kern::bzimage::valid(image, sqe.len, end) &&
+                    kern::bzimage::relocate(image, sqe.len, base);
+    if (ok) candidate.image = base + (kern::bzimage::word(image + 0x214) - kern::bzimage::kBase);
+#endif
+    if (!ok) {
         candidate.release();
         return abi::kErrInval;
     }
-    candidate.entry = base + (kern::bzimage::word(image + 0x214) - kern::bzimage::kBase);
 #endif
     if (!candidate.handoff(false)) {
         candidate.release();
@@ -101,7 +108,7 @@ int32_t handle_kexec(Task* t, const abi::Sqe& sqe) {
 // Device, IRQ and memory resources of an exited task: released at exit (reclaim_exited_tasks) or when
 // reaped, whichever comes first; the task record with its exit code waits for the parent.
 void release_task_resources(Task& child) {
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
     if (child.id == 0) g_kexec_image.release();
 #endif
     const uint32_t slot = child.slot;

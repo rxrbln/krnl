@@ -464,6 +464,7 @@ bool i915_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, 
 void i915_pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_tex_size = kMaxDim, c.max_tex3d_size = kMaxDim3d, c.max_cube_size = kMaxCubeDim;
     c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f), c.max_aniso = 4;

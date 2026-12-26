@@ -25,35 +25,36 @@ Flow flow(const Insn& in) {
     case 0xFF: return which == 2 || which == 4 ? Flow::kLeave : which == 3 || which == 5 ? Flow::kStop : Flow::kPlain;
     case 0x07: case 0x17: case 0x1F: case 0x8E: case 0x9A: case 0x9B: case 0xC4: case 0xC5: case 0xCA: case 0xCB:
     case 0xCC: case 0xCD: case 0xCF: case 0xEA: case kOp0F | 0xA1: case kOp0F | 0xA9:
-    case kOp0F | 0x00: case kOp0F | 0x01: case kOp0F | 0x06: case kOp0F | 0x08: case kOp0F | 0x09: case kOp0F | 0x0B:
-    case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32:
-    case kOp0F | 0xA2: case kOp0F | 0xAE:
+    case kOp0F | 0x00: case kOp0F | 0x01: case kOp0F | 0x05: case kOp0F | 0x06: case kOp0F | 0x07: case kOp0F | 0x08: case kOp0F | 0x09: case kOp0F | 0x0B:
+    case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32: case kOp0F | 0x34: case kOp0F | 0x35:
+    case kOp0F | 0xA2: case kOp0F | 0xB9:
     case kOp0F | 0xB2: case kOp0F | 0xB4: case kOp0F | 0xB5:
     case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
+    case kOp0F | 0xAE: return in.mod == 3 ? Flow::kPlain : Flow::kStop; // LFENCE/MFENCE/SFENCE are NOPs
     default: return Flow::kPlain;
     }
 }
 
-uint32_t branch_target(const Insn& in, uint32_t rip) {
-    const uint32_t to = rip + in.len + static_cast<uint32_t>(in.imm);
-    return in.size == 2 ? to & 0xFFFFu : to;
+uint64_t branch_target(const Insn& in, uint64_t rip) {
+    const uint64_t to = rip + in.len + static_cast<uint64_t>(in.imm);
+    return in.size == 2 ? to & 0xFFFFu : in.size == 4 ? static_cast<uint32_t>(to) : to;
 }
 
 size_t Jit::Hash::operator()(const Key& k) const {
-    const uint64_t v = (uint64_t{k.va} << 32 | k.base) ^ (uint64_t{k.gpa_page} * 0x517CC1B727220A95ull) ^
+    const uint64_t v = (k.va ^ (k.base * 0x9E3779B97F4A7C15ull)) ^ (k.gpa_page * 0x517CC1B727220A95ull) ^
                        (uint64_t{k.shape.mode} << 16 | uint64_t{k.shape.stack} << 8 | k.shape.flat);
     return static_cast<size_t>((v * 0x9E3779B97F4A7C15ull) >> 32);
 }
 
-uint32_t Jit::active_cr3() const { return (_i._g.cr0 & hw::kCr0Pg) ? static_cast<uint32_t>(_i._g.cr3) : 0u; }
+uint64_t Jit::active_cr3() const { return (_i._g.cr0 & hw::kCr0Pg) ? _i._g.cr3 : 0ull; }
 
-Jit::Key Jit::key(uint32_t va) const {
-    uint32_t gpa_page = 0;
-    if (_i._g.cr0 & hw::kCr0Pg) {
-        if (const Interpreter::Page* const p = _i.page(va, false); p && p->host) gpa_page = static_cast<uint32_t>(p->gpa >> JitState::kPageShift);
+Jit::Key Jit::key(uint64_t va) const {
+    uint64_t gpa_page = 0;
+    if ((_i._g.cr0 & hw::kCr0Pg) && !(_i._machine.firmware() && _i._machine.firmware()->linux_user())) {
+        if (const Interpreter::Page* const p = _i.page(va, false); p && p->host) gpa_page = p->gpa >> JitState::kPageShift;
         _i._ok = true;
     }
-    return {va, gpa_page, static_cast<uint32_t>(_i._g.cs.base), _i._shape};
+    return {va, gpa_page, _i._mode == 8 ? 0ull : static_cast<uint32_t>(_i._g.cs.base), _i._shape};
 }
 
 int32_t Jit::budget() const { return _i._machine.vm().software() ? kSoftBudget : kBudget; }
@@ -71,29 +72,63 @@ const uint8_t* Jit::page_map(uint64_t ram_size) {
 }
 
 void Jit::clear_dispatch() {
-    for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
-    for (auto& slot : _link_pool) slot = nullptr;
+    if (_dispatched.size() < kMaxDispatched) {
+        // Links lead to code that was in the table only.
+        for (const uint64_t rip : _dispatched) _dispatch[dispatch_index(rip)] = JitState::Dispatch{}, unlink_rip(rip);
+    } else {
+        for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
+        for (auto& slot : _link_pool) slot = nullptr;
+    }
+    _dispatched.clear();
     _dispatch_ctxs.clear();
     _next_dispatch_id = 1;
+    for (JitState::RasEntry& e : _i._state.ras) e = JitState::RasEntry{};
+    _i._state.ras_top = 0;
 }
 
-void (**Jit::alloc_link(uint32_t target_rip))(JitState*) {
+void (**Jit::alloc_link(uint64_t target_rip))(JitState*) {
     _link_pool.push_back(nullptr);
     auto* const slot = &_link_pool.back();
     _links_by_rip[target_rip].push_back(slot);
     return slot;
 }
 
-void Jit::unlink_rip(uint32_t rip) {
+void Jit::unlink_rip(uint64_t rip) {
     if (const auto it = _links_by_rip.find(rip); it != _links_by_rip.end())
         for (auto* const slot : it->second) *slot = nullptr;
 }
 
-uintptr_t Jit::dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape) {
-    if constexpr (sizeof(uintptr_t) < 8) {
-        if (_dispatch_ctxs.empty() || _dispatch_ctxs[0].base != base || _dispatch_ctxs[0].limit != limit || !(_dispatch_ctxs[0].shape == shape)) {
+uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape) {
+    const bool mode64 = shape.mode == 8;
+    if (mode64 != _dispatch_64) {
+        clear_dispatch();
+        _dispatch_64 = mode64;
+    }
+    if (mode64) {
+        if (_dispatch_ctxs.empty()) {
+            _dispatch_ctxs.push_back({0, 0, 0, shape});
+        } else if (!(_dispatch_ctxs[0].shape == shape)) {
             clear_dispatch();
-            _dispatch_ctxs.push_back({base, limit, 0, shape});
+            _dispatch_ctxs.push_back({0, 0, 0, shape});
+        }
+        return 0;
+    }
+    if constexpr (sizeof(uintptr_t) < 8) {
+        // Pack up to 62 active contexts into top 6 bits of the 32-bit tag when all RIPs stay below 64 MiB
+        // (covers 16-bit real mode segments and 32-bit DOS/DPMI guests without clearing dispatch on CS switches).
+        const bool packable = !(_i._g.cr0 & hw::kCr0Pg) && (shape.mode == 2 || (shape.mode == 4 && _i._machine.vm().ram_size() <= (64ull << 20) && base == 0));
+        if (packable && (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu)) {
+            for (const DispatchCtx& c : _dispatch_ctxs)
+                if (c.base == base && c.limit == limit && c.shape == shape) return static_cast<uintptr_t>(c.id) << 26;
+            if (_dispatch_ctxs.size() < 62u) {
+                const uint32_t id = static_cast<uint32_t>(_dispatch_ctxs.size());
+                _dispatch_ctxs.push_back({base, limit, id, shape});
+                return static_cast<uintptr_t>(id) << 26;
+            }
+        }
+        if (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu || _dispatch_ctxs[0].base != base || _dispatch_ctxs[0].limit != limit || !(_dispatch_ctxs[0].shape == shape)) {
+            clear_dispatch();
+            _dispatch_ctxs.push_back({base, limit, 0xFFFFFFFFu, shape});
         }
         return 0;
     } else {
@@ -109,9 +144,7 @@ uintptr_t Jit::dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& s
 void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
     const uintptr_t tag = dispatch_tag_for(r.base, cs_limit, r.shape);
     _i._state.dispatch_tag = tag;
-    JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
-    d.tag = tag | r.rip;
-    d.code = r.code;
+    set_dispatch(r.rip, r.shape.mode == 8 ? static_cast<uintptr_t>(r.rip) : (tag | static_cast<uintptr_t>(r.rip)), r.code);
 }
 
 void Jit::clear() {
@@ -125,8 +158,10 @@ void Jit::clear() {
     _region_ht.clear();
     _patched.clear();
     _code_vas.clear();
+    _gpa_vas.clear();
     _page_bits.clear();
     _page_regions.clear();
+    _non_global_regions.clear();
     _links_by_rip.clear();
     _link_pool.clear();
     _cold_arena.reset();
@@ -165,10 +200,10 @@ void Jit::ht_insert(Region* r) {
     _region_ht[i] = r;
 }
 
-Region* Jit::find(uint32_t va) {
+Region* Jit::find(uint64_t va) {
     if (!maybe_has_va(va)) return nullptr;
     const Key k = key(va);
-    const uint32_t cr3 = active_cr3();
+    const uint64_t cr3 = active_cr3();
     CacheEntry& e = _cache[cache_index(k)];
     if (e.gen == _code_gen && e.cr3 == cr3 && e.region && e.key == k) return e.region;
     Region* const found = ht_find(k);
@@ -177,9 +212,10 @@ Region* Jit::find(uint32_t va) {
     return r;
 }
 
-Region* Jit::translate(uint32_t va) {
+Region* Jit::translate(uint64_t va) {
     const Key k = key(va);
-    const uint32_t cr3 = active_cr3();
+    if (k.shape.mode == 8 && sizeof(uintptr_t) < 8) return nullptr;
+    const uint64_t cr3 = active_cr3();
     if (Region* const existing = ht_find(k)) {
         Region& r = *existing;
         if (r.code) {
@@ -193,29 +229,27 @@ Region* Jit::translate(uint32_t va) {
             return nullptr;
         }
         keep_code(r);
-        const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
-        const bool ok = compile(r, level, level == 2u ? &_hot_arena : &_cold_arena, this);
+        const bool ok = compile(r, 0u, &_cold_arena, this);
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
             r.wait = 16;
             return nullptr;
         }
-        r.tier = level == 2u ? 2 : 1, r.entries = 0, r.executed = 0;
+        r.tier = 1, r.entries = 0, r.executed = 0;
         ++_translate_gen;
         _cache[cache_index(k)] = {k, cr3, &r, _code_gen};
         return &r;
     }
     if (_regions.size() >= kMaxRegions) clear();
     auto r = std::make_unique<Region>();
-    r->rip = static_cast<uint32_t>(_i._g.rip), r->base = k.base, r->gpa_page = k.gpa_page, r->shape = k.shape;
-    const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
-    if (!explore(*r, level == 2u ? kRegionInsns : kTier1Insns)) return nullptr;
+    r->rip = _i._g.rip, r->base = k.base, r->gpa_page = k.gpa_page, r->shape = k.shape;
+    if (!explore(*r, kTier1Insns)) return nullptr;
     keep_code(*r);
-    const bool ok = compile(*r, level, level == 2u ? &_hot_arena : &_cold_arena, this);
+    const bool ok = compile(*r, 0u, &_cold_arena, this);
     ++(ok ? _counts.translated : _counts.failed);
     if (!ok) return nullptr;
-    r->tier = level == 2u ? 2 : 1, r->entries = 0, r->executed = 0;
+    r->tier = 1, r->entries = 0, r->executed = 0;
     ++_translate_gen;
     Region* const ptr = r.get();
     _regions.push_back(std::move(r));
@@ -228,44 +262,50 @@ Region* Jit::translate(uint32_t va) {
 // Follows hot traces first (fallthrough, jumps, backward loop edges), then forward branches.
 bool Jit::explore(Region& r, uint32_t max_insns) {
     constexpr uint32_t kInlineMax = 24;
-    const bool fast_sys = !(r.shape.direct & 3u) && r.shape.mode == 4 && _i._machine.vm().software() && !_i._machine.firmware();
+    const bool mode64 = r.shape.mode == 8;
+    const bool linux_user = _i._machine.firmware() && _i._machine.firmware()->linux_user();
+    const bool fast_sys = (linux_user || (!(r.shape.direct & 3u) && !_i._machine.firmware())) && (r.shape.mode == 4 || mode64) && _i._machine.vm().software();
     r.insns.clear();
-    std::unordered_map<uint32_t, uint32_t> at{}, inlined_calls{}, inlined_rets{};
-    std::vector<uint32_t> hot{r.rip}, cold{}, all_leads{r.rip};
-    auto add_hot = [&](uint32_t target) { hot.push_back(target), all_leads.push_back(target); };
-    auto add_cold = [&](uint32_t target) { cold.push_back(target), all_leads.push_back(target); };
+    std::unordered_map<uint64_t, uint32_t> at{};
+    std::unordered_map<uint64_t, uint64_t> inlined_calls{}, inlined_rets{};
+    std::vector<uint64_t> hot{r.rip}, cold{}, all_leads{r.rip};
+    auto add_hot = [&](uint64_t target) { hot.push_back(target), all_leads.push_back(target); };
+    auto add_cold = [&](uint64_t target) { cold.push_back(target), all_leads.push_back(target); };
     auto insn_flow = [&](const Insn& in) {
         if (fast_sys) {
-            if ((in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF) return Flow::kLeave;
-            if (in.op == 0xFA || in.op == 0xFB || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9)) return Flow::kPlain;
-            if (in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
-            if (in.op == (kOp0F | 0x20) && in.mod == 3 && (in.reg & 7u) == 2) return Flow::kPlain;
+            if ((!mode64 && in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF || (mode64 && (in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)))) return Flow::kLeave;
+            if (in.op == 0xFA || in.op == 0xFB) return Flow::kPlain;
+            if (!mode64 && (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9))) return Flow::kPlain;
+            if (!mode64 && in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
+            if (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) return Flow::kPlain;
             if (in.op == (kOp0F | 0x01) && in.mod != 3 && (in.reg & 7u) == 7) return Flow::kPlain;
+            if (mode64 && in.op == (kOp0F | 0x01) && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0) return Flow::kPlain;
+            if (mode64 && (in.op == (kOp0F | 0x31) || in.op == 0x9D)) return Flow::kPlain;
         }
         return flow(in);
     };
-    auto decode_at = [&](uint32_t rip, JitInsn& n) -> bool {
+    auto decode_at = [&](uint64_t rip, JitInsn& n) -> bool {
         n = {rip, _patched.count(r.base + rip) != 0};
         uint8_t joined[kMaxInsn];
         const uint8_t* code = nullptr;
         const size_t bytes = _i.code(r.base + rip, code, joined);
-        if (!bytes || !decode(code, bytes, r.shape.mode, n.in) || uint64_t{rip} + n.in.len - 1u > _i._g.cs.limit) return false;
+        if (!bytes || !decode(code, bytes, r.shape.mode, n.in) || (!mode64 && rip + n.in.len - 1u > _i._g.cs.limit)) return false;
         const Flow f = insn_flow(n.in);
         const bool direct = f == Flow::kBranch || f == Flow::kJump || n.in.op == 0xE8;
-        const uint32_t end = r.base + rip + n.in.len; // a patched field is read at once
+        const uint64_t end = r.base + rip + n.in.len; // a patched field is read at once
         if (n.patched && (end - n.in.imm_bytes - n.in.disp_bytes) / kPage != (end - 1u) / kPage) return false;
-        if (f == Flow::kStop || (direct && (n.patched || branch_target(n.in, rip) > _i._g.cs.limit)) || (n.patched && (n.in.op == 0xC2 || n.in.op == 0xCD))) return false;
+        if (f == Flow::kStop || (direct && (n.patched || (!mode64 && branch_target(n.in, rip) > _i._g.cs.limit))) || (n.patched && (n.in.op == 0xC2 || n.in.op == 0xCD))) return false;
         return true;
     };
-    auto try_inline = [&](uint32_t call_rip, uint32_t callee, uint32_t ret_rip) {
+    auto try_inline = [&](uint64_t call_rip, uint64_t callee, uint64_t ret_rip) {
         if (max_insns < kRegionInsns || at.count(callee) || r.insns.size() + 2u >= max_insns) return;
         const uint32_t cap = std::min<uint32_t>(kInlineMax, max_insns - static_cast<uint32_t>(r.insns.size()));
         std::vector<JitInsn> cinsns{};
-        std::unordered_map<uint32_t, uint32_t> cat{};
-        std::vector<uint32_t> cstarts{callee};
+        std::unordered_map<uint64_t, uint32_t> cat{};
+        std::vector<uint64_t> cstarts{callee};
         bool has_ret = false;
         for (size_t j = 0; j < cstarts.size(); ++j) {
-            for (uint32_t crip = cstarts[j]; !cat.count(crip);) {
+            for (uint64_t crip = cstarts[j]; !cat.count(crip);) {
                 if (at.count(crip) || crip == ret_rip || cinsns.size() >= cap) return;
                 JitInsn cn{};
                 if (!decode_at(crip, cn)) return;
@@ -276,7 +316,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
                 }
                 cat[crip] = static_cast<uint32_t>(cinsns.size());
                 cinsns.push_back(cn);
-                const uint32_t cnext = crip + cn.in.len;
+                const uint64_t cnext = crip + cn.in.len;
                 if (cf == Flow::kBranch || cf == Flow::kJump) cstarts.push_back(branch_target(cn.in, crip));
                 if (cf == Flow::kBranch) cstarts.push_back(cnext);
                 if (cf != Flow::kPlain) break;
@@ -290,22 +330,22 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
             r.insns.push_back(cn);
             if (cn.in.op == 0xC3 || cn.in.op == 0xC2) inlined_rets[cn.rip] = ret_rip;
         }
-        for (const uint32_t cs : cstarts) all_leads.push_back(cs);
+        for (const uint64_t cs : cstarts) all_leads.push_back(cs);
         add_hot(ret_rip);
     };
     for (size_t hi = 0, ci = 0; (hi < hot.size() || ci < cold.size()) && r.insns.size() < max_insns;) {
-        const uint32_t start = hi < hot.size() ? hot[hi++] : cold[ci++];
-        for (uint32_t rip = start; r.insns.size() < max_insns && !at.count(rip);) {
+        const uint64_t start = hi < hot.size() ? hot[hi++] : cold[ci++];
+        for (uint64_t rip = start; r.insns.size() < max_insns && !at.count(rip);) {
             JitInsn n{};
             if (!decode_at(rip, n)) break;
             const Flow f = insn_flow(n.in);
             at[rip] = static_cast<uint32_t>(r.insns.size());
             r.insns.push_back(n);
-            const uint32_t next = rip + n.in.len;
+            const uint64_t next = rip + n.in.len;
             if (f == Flow::kJump) {
                 add_hot(branch_target(n.in, rip));
             } else if (f == Flow::kBranch) {
-                const uint32_t tgt = branch_target(n.in, rip);
+                const uint64_t tgt = branch_target(n.in, rip);
                 if (tgt <= rip) add_hot(tgt), add_cold(next);
                 else add_hot(next), add_cold(tgt);
             } else if (n.in.op == 0xE8) {
@@ -318,7 +358,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
     if (r.insns.empty()) return false;
 
     std::vector<uint8_t> leads(r.insns.size());
-    for (const uint32_t rip : all_leads)
+    for (const uint64_t rip : all_leads)
         if (const auto it = at.find(rip); it != at.end()) leads[it->second] = 1;
     r.blocks.clear();
     for (uint32_t i = 0; i < r.insns.size(); ++i) {
@@ -330,16 +370,19 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
     return true;
 }
 
-void Jit::connect(Region& r, const std::unordered_map<uint32_t, uint32_t>& at, const std::unordered_map<uint32_t, uint32_t>& inlined_calls,
-                  const std::unordered_map<uint32_t, uint32_t>& inlined_rets) {
-    auto edge = [&](const JitBlock& from, uint32_t rip, bool check_loop) {
+void Jit::connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at, const std::unordered_map<uint64_t, uint64_t>& inlined_calls,
+                  const std::unordered_map<uint64_t, uint64_t>& inlined_rets) {
+    r.has_loop = false;
+    auto edge = [&](const JitBlock& from, uint64_t rip, bool check_loop) {
         const auto it = at.find(rip);
         if (it == at.end()) return -1;
         const auto to = std::upper_bound(r.blocks.begin(), r.blocks.end(), it->second, [](uint32_t i, const JitBlock& b) { return i < b.first; }) - 1;
         ++to->edges;
-        const uint32_t source = r.insns[from.first + from.count - 1u].rip;
-        if (check_loop && rip <= source) // each loop has such an edge
+        const uint64_t source = r.insns[from.first + from.count - 1u].rip;
+        if (check_loop && rip <= source) { // each loop has such an edge
             to->loop = std::max(to->loop, static_cast<uint32_t>(std::count_if(r.insns.begin(), r.insns.end(), [&](const JitInsn& n) { return n.rip >= rip && n.rip <= source; })));
+            r.has_loop = true;
+        }
         return static_cast<int32_t>(to - r.blocks.begin());
     };
     r.blocks[0].edges = 1;
@@ -361,9 +404,9 @@ void Jit::keep_code(Region& r) {
     std::sort(order.begin(), order.end(), [](const JitInsn* a, const JitInsn* b) { return a->rip < b->rip; });
     r.chunks.clear(), r.bytes.clear(), r.fields.clear();
     r.last = 0;
-    auto add = [&](uint32_t va, uint32_t bytes) {
+    auto add = [&](uint64_t va, uint32_t bytes) {
         while (bytes) {
-            const uint32_t n = std::min(bytes, kPage - va % kPage);
+            const uint32_t n = std::min<uint32_t>(bytes, kPage - static_cast<uint32_t>(va % kPage));
             Region::Chunk* const c = r.chunks.empty() ? nullptr : &r.chunks.back();
             if (c && c->va + c->bytes == va && va % kPage) c->bytes += n;
             else r.chunks.push_back({va, static_cast<uint32_t>(r.bytes.size()), n, 0, nullptr});
@@ -372,7 +415,8 @@ void Jit::keep_code(Region& r) {
         }
     };
     for (JitInsn* const n : order) {
-        const uint32_t va = r.base + n->rip, kept = n->patched ? n->in.len - n->in.disp_bytes - n->in.imm_bytes : n->in.len;
+        const uint64_t va = r.base + n->rip;
+        const uint32_t kept = n->patched ? n->in.len - n->in.disp_bytes - n->in.imm_bytes : n->in.len;
         r.last = std::max(r.last, n->rip + n->in.len - 1u);
         add(va, kept);
         if (!n->patched) continue;
@@ -402,9 +446,14 @@ bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
         const uint32_t chunk = std::min<uint32_t>(bytes - done, kPage - off);
         if (const auto it = _page_bits.find(pg); it != _page_bits.end()) {
             const auto& bits = it->second;
-            for (uint32_t i = 0; i < chunk; ++i) {
-                const uint32_t b = off + i;
-                if (bits[b >> 3] & (1u << (b & 7u))) return true;
+            const uint32_t end = off + chunk - 1u, w0 = off >> 6, w1 = end >> 6;
+            const uint64_t m0 = ~uint64_t{0} << (off & 63u), m1 = ~uint64_t{0} >> (63u - (end & 63u));
+            if (w0 == w1) {
+                if (bits[w0] & (m0 & m1)) return true;
+            } else {
+                if ((bits[w0] & m0) || (bits[w1] & m1)) return true;
+                for (uint32_t w = w0 + 1u; w < w1; ++w)
+                    if (bits[w]) return true;
             }
         }
         done += chunk;
@@ -422,12 +471,15 @@ void Jit::invalidate_page(uint64_t gpa) {
         if (first < _code_map.size()) memset(&_code_map[first], 0, std::min(count, _code_map.size() - first));
     }
     _page_bits.erase(pg);
-    for (auto vit = _code_vas.begin(); vit != _code_vas.end();)
-        vit->second == pg ? vit = _code_vas.erase(vit) : ++vit;
+    if (const auto git = _gpa_vas.find(pg); git != _gpa_vas.end()) {
+        for (const uint64_t va_pg : git->second)
+            if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end() && vit->second == pg) _code_vas.erase(vit);
+        _gpa_vas.erase(git);
+    }
     const auto it = _page_regions.find(pg);
     if (it == _page_regions.end()) return;
     for (Region* const r : it->second) {
-        r->verified_gen = 0;
+        r->verified_gen = 0, r->marked_gen = 0;
         const Key k{r->base + r->rip, r->gpa_page, r->base, r->shape};
         CacheEntry& e = _cache[cache_index(k)];
         if (e.region == r) e.gen = 0, e.region = nullptr;
@@ -458,7 +510,7 @@ void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
         auto& bits = _page_bits[pg];
         for (uint32_t i = 0; i < chunk; ++i) {
             const uint32_t b = off + i;
-            bits[b >> 3] = static_cast<uint8_t>(bits[b >> 3] | (1u << (b & 7u)));
+            bits[b >> 6] |= uint64_t{1} << (b & 63u);
         }
         auto& list = _page_regions[pg];
         if (std::find(list.begin(), list.end(), &r) == list.end()) list.push_back(&r);
@@ -475,7 +527,7 @@ void Jit::rebuild_page_bits(uint32_t pg) {
         if ((gpa >> JitState::kPageShift) != pg) return;
         const uint32_t off = static_cast<uint32_t>(gpa & (kPage - 1u));
         const uint32_t end = std::min<uint32_t>(kPage, off + bytes);
-        for (uint32_t b = off; b < end; ++b) bits[b >> 3] = static_cast<uint8_t>(bits[b >> 3] | (1u << (b & 7u)));
+        for (uint32_t b = off; b < end; ++b) bits[b >> 6] |= uint64_t{1} << (b & 63u);
     };
     for (const Region* const r : it->second) {
         if (!r->code || !r->verified_gen) continue;
@@ -512,8 +564,23 @@ void Jit::changed(Region& r) {
     r.wait = (1u << r.changed) - 1u;
 }
 
+void Jit::switch_cr3() {
+    for (Region* const r : _non_global_regions) {
+        r->in_non_global = false;
+        r->verified_gen = 0;
+        const Key k{r->base + r->rip, r->gpa_page, r->base, r->shape};
+        CacheEntry& e = _cache[cache_index(k)];
+        if (e.region == r) e.gen = 0, e.region = nullptr;
+        JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
+        if (d.code == r->code) d = JitState::Dispatch{};
+        unlink_rip(r->rip);
+    }
+    _non_global_regions.clear();
+}
+
 bool Jit::enter(Region& r) {
-    if (!r.code || r.last > _i._g.cs.limit) return false;
+    const bool mode64 = r.shape.mode == 8;
+    if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
     if (!r.no_bail && (r.shape.direct & 3u) == 3u && r.retries >= 256u) {
         r.no_bail = true;
         const uint32_t level = r.tier == 2 ? 2u : 0u;
@@ -526,7 +593,7 @@ bool Jit::enter(Region& r) {
             return false;
         }
     }
-    if (r.tier == 1 && r.executed >= kTier2Insns) {
+    if (r.tier == 1 && r.executed >= tier2_threshold(r)) {
         r.tier = 2;
         if (explore(r, kRegionInsns)) {
             keep_code(r);
@@ -534,7 +601,7 @@ bool Jit::enter(Region& r) {
                 ++_counts.translated;
                 unlink_rip(r.rip);
                 r.verified_gen = 0;
-                if (r.last > _i._g.cs.limit) return false;
+                if (!mode64 && r.last > _i._g.cs.limit) return false;
             } else {
                 r.drop();
                 return false;
@@ -542,28 +609,50 @@ bool Jit::enter(Region& r) {
         }
     }
     if (r.verified_gen != _code_gen) {
+        if (_i._machine.firmware() && _i._machine.firmware()->linux_user()) {
+            r.verified_gen = _code_gen, r.marked_gen = _code_gen;
+        } else {
+        bool non_global = false;
+        const bool already_marked = r.marked_gen == _code_gen;
         for (Region::Chunk& c : r.chunks) {
             const Interpreter::Page* const p = _i.page(c.va, false);
             if (!p || !p->host) return _i._ok = true, false;
+            if (!p->global) non_global = true;
+            const uint64_t new_gpa = p->gpa + c.va % kPage;
+            const bool same_gpa = already_marked && c.host && c.gpa == new_gpa;
             c.host = p->host + c.va % kPage;
-            c.gpa = p->gpa + c.va % kPage;
+            c.gpa = new_gpa;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
-            const uint32_t va_pg = c.va >> JitState::kPageShift;
-            _code_vas[va_pg] = c.gpa >> JitState::kPageShift;
-            _code_va_bloom[(va_pg & 4095u) >> 6] |= uint64_t{1} << (va_pg & 63u);
-            mark_code_range(r, c.gpa, c.bytes);
+            const uint64_t va_pg = c.va >> JitState::kPageShift, gpa_pg = c.gpa >> JitState::kPageShift;
+            if (!same_gpa) {
+                const auto [vit, ins] = _code_vas.emplace(va_pg, gpa_pg);
+                if (ins || vit->second != gpa_pg) {
+                    vit->second = gpa_pg;
+                    _gpa_vas[static_cast<uint32_t>(gpa_pg)].push_back(va_pg);
+                }
+                _code_va_bloom[(va_pg & 4095u) >> 6] |= uint64_t{1} << (va_pg & 63u);
+                mark_code_range(r, c.gpa, c.bytes);
+            }
         }
         for (Region::Field& f : r.fields) {
             if (direct_field(r.shape, f.va)) continue; // loaded directly from guest RAM in JIT
             const Interpreter::Page* const p = _i.page(f.va, false);
             if (!p || !p->host) return _i._ok = true, false;
-            f.host = p->host + f.va % kPage;
-            mark_code_range(r, p->gpa + f.va % kPage, f.bytes);
+            if (!p->global) non_global = true;
+            const uint8_t* const new_host = p->host + f.va % kPage;
+            const bool same_host = already_marked && f.host == new_host;
+            f.host = new_host;
+            if (!same_host) mark_code_range(r, p->gpa + f.va % kPage, f.bytes);
             uint64_t v = 0;
             memcpy(&v, f.host, f.bytes);
             *f.value = extend(v, f.bytes);
         }
-        r.verified_gen = _code_gen;
+        if (non_global && !r.in_non_global) {
+            r.in_non_global = true;
+            _non_global_regions.push_back(&r);
+        }
+        r.verified_gen = _code_gen, r.marked_gen = _code_gen;
+        }
     }
     _i._state.region = &r;
     _i._state.budget = budget();

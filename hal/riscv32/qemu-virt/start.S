@@ -14,15 +14,15 @@ _start:
     csrw sie, zero
 
     /* Build early Sv32 L1 table at physical boot_l1 (1024 x 4-byte PTEs, 4 MiB each):
-     *   L1[512..543] (0x80000000..0x88000000) = 128 MiB identity trampoline
-     *   L1[768..799] (0xC0000000..0xC8000000) = 128 MiB higher-half RAM
+     *   L1[512..607] (0x80000000..0x98000000) = 384 MiB identity trampoline
+     *   L1[768..863] (0xC0000000..0xD8000000) = 384 MiB higher-half RAM, where the device tree may be
      *   L1[896..1023](0xE0000000..0xFFFFFFFF) = 512 MiB MMIO [0x00000000..0x1FFFFFFF]
      */
     lla  t0, boot_l1
 
-    /* Map 32 x 4 MiB RAM megapages (PA 0x80000000..0x87FFFFFF) */
-    li   t1, 0                    /* i = 0..31 */
-    li   t2, 32
+    /* Map 96 x 4 MiB RAM megapages (PA 0x80000000..0x97FFFFFF) */
+    li   t1, 0                    /* i = 0..95 */
+    li   t2, 96
 1:
     /* PPN = (0x80000000 >> 12) + (i << 10) = 0x80000 + (i << 10); PTE = (PPN << 10) | 0xEF */
     li   t3, 0x20000000           /* 0x80000 << 10 */
@@ -95,6 +95,7 @@ hal_secondary_start:
 
 .section .data.boot, "aw"
 .align 12
+.global boot_l1
 boot_l1:
     .space 4096
 

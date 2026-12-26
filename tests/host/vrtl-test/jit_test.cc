@@ -18,14 +18,27 @@ using namespace vrtl;
 
 namespace {
 
-constexpr uint32_t kRam = 0x100000, kCode = 0x1000, kData = 0x40000, kStack = 0x90000;
+constexpr uint32_t kRam = 0x100000, kCode = 0x1000, kPml4 = 0x20000, kData = 0x40000, kStack = 0x90000;
 constexpr uint32_t kRealSeg = 0x1000; // of data and stack in real mode
+constexpr uint64_t kHighBase = 0xFFFFFFFF80000000ull;
 
 struct Program {
     std::vector<uint8_t> code{};
     abi::x86::VmRegs regs{};
     std::vector<uint8_t> data{};
+    bool paging64 = false;
 };
+
+static void setup_pml4(uint8_t* ram) {
+    auto put64 = [&](uint32_t off, uint64_t v) { memcpy(ram + off, &v, 8); };
+    // Map [0, 2 MiB) identity and [0xFFFFFFFF80000000, +2 MiB) -> [0, 2 MiB) with A/D pre-set
+    put64(kPml4 + 0 * 8, (kPml4 + 0x1000u) | 0x63u);
+    put64(kPml4 + 511 * 8, (kPml4 + 0x3000u) | 0x63u);
+    put64(kPml4 + 0x1000u + 0 * 8, (kPml4 + 0x2000u) | 0x63u);
+    put64(kPml4 + 0x2000u + 0 * 8, 0x00000000ull | 0xE3u);
+    put64(kPml4 + 0x3000u + 510 * 8, (kPml4 + 0x4000u) | 0x63u);
+    put64(kPml4 + 0x4000u + 0 * 8, 0x00000000ull | 0xE3u);
+}
 
 class Generator {
 public:
@@ -34,9 +47,11 @@ public:
     Program make(uint32_t kind) {
         _p = Program{};
         _wide = kind != 2;
+        _long = kind >= 3;
+        _high = kind == 4;
         set_registers(kind);
         const uint32_t loops = below(3) + 1u;
-        for (uint32_t i = 0; i < loops; ++i) loop();
+        for (uint32_t i = 0; i < loops; ++i) _long ? loop64() : loop();
         emit({0xF4}); // HLT is the CPU's
         _p.data.resize(kRam - kData);
         for (uint8_t& b : _p.data) b = static_cast<uint8_t>(_random());
@@ -48,16 +63,41 @@ private:
     void emit(std::initializer_list<uint32_t> bytes) {
         for (const uint32_t b : bytes) _p.code.push_back(static_cast<uint8_t>(b));
     }
-    void number(uint32_t v, uint32_t bytes) {
-        for (uint32_t i = 0; i < bytes; ++i) emit({v >> i * 8u});
+    void number(uint64_t v, uint32_t bytes) {
+        for (uint32_t i = 0; i < bytes; ++i) emit({static_cast<uint32_t>(v >> i * 8u)});
     }
     uint32_t interesting() {
         constexpr uint32_t kValues[] = {0, 1, 2, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF};
         return below(2) ? kValues[below(12)] : static_cast<uint32_t>(_random());
     }
+    uint64_t interesting64() {
+        constexpr uint64_t kValues[] = {0, 1, 2, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFFull, 0x80000000ull, 0xFFFFFFFFull,
+                                        0x7FFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x123456789ABCDEF0ull};
+        if (below(2)) return kValues[below(16)];
+        return (uint64_t{_random()} << 32) | _random();
+    }
 
     void set_registers(uint32_t kind) {
         abi::x86::VmRegs& g = _p.regs;
+        if (_long) {
+            uint64_t* const r[] = {&g.rax, &g.rbx, &g.rdx, &g.rsi, &g.rdi, &g.rbp, &g.r8, &g.r9, &g.r10, &g.r11, &g.r12, &g.r13, &g.r14, &g.r15};
+            for (uint64_t* v : r) *v = interesting64();
+            g.rflags = 0x202;
+            const uint64_t base = _high ? kHighBase : 0ull;
+            const abi::x86::VmSeg data{0x10, 0x93, 0xFFFFFFFFu, 0};
+            g.ds = g.es = g.ss = g.fs = g.gs = data;
+            g.fs.base = base + kData + 0x1000u;
+            g.gs.base = base + kData + 0x2000u;
+            g.cs = {0x08, static_cast<uint16_t>(0x9Bu | hw::kSegLong), 0xFFFFFFFFu, 0};
+            g.cr0 = hw::kCr0Pe | hw::kCr0Et | (_high ? hw::kCr0Pg : 0u);
+            g.cr3 = _high ? kPml4 : 0;
+            g.cr4 = _high ? hw::kCr4Pae : 0;
+            g.efer = hw::kEferLme | hw::kEferLma;
+            g.rip = base + kCode;
+            g.rsp = base + kStack;
+            _p.paging64 = _high;
+            return;
+        }
         uint64_t* const r[] = {&g.rax, &g.rbx, &g.rdx, &g.rsi, &g.rdi, &g.rbp};
         for (uint64_t* v : r) *v = interesting();
         g.rflags = 0x202;
@@ -170,9 +210,257 @@ private:
         number(0u - static_cast<uint32_t>(back) - (_wide ? 7u : 5u), _wide ? 4 : 2);
     }
 
+    uint32_t pick_reg64(bool allow_sp = false, bool byte_norex = false) {
+        for (;;) {
+            const uint32_t r = byte_norex ? below(8) : below(16);
+            if (r == 1) continue; // RCX is loop counter
+            if (byte_norex && r == 5) continue; // CH aliases RCX
+            if (!allow_sp && r == 4 && !byte_norex) continue; // RSP
+            return r;
+        }
+    }
+
+    // Points a register into the data region [base + kData, base + kData + 0x3FFF]
+    void point64() {
+        constexpr uint32_t kPtrs[] = {3, 5, 6, 7, 8, 9, 12, 13};
+        const uint32_t r = kPtrs[below(8)];
+        const uint64_t target = (_high ? kHighBase : 0ull) + kData + (below(0x400) << 3);
+        emit({0x48u | (r >> 3), 0xB8u | (r & 7u)});
+        number(target, 8);
+    }
+
+    // ModRM for 64-bit mode with REX already emitted for (reg, rm, idx).
+    // Uses reg/reg, [base+disp], or [RIP+disp32] pointing into data.
+    void emit_modrm64(uint32_t reg, uint32_t rm, uint32_t mem_kind, bool fsgs) {
+        if (mem_kind == 0) {
+            emit({0xC0u | (reg & 7u) << 3 | (rm & 7u)});
+            return;
+        }
+        if (mem_kind == 1 && !fsgs) {
+            // RIP-relative into kData + small offset (RIP is base + kCode + current_pos + 5)
+            emit({(reg & 7u) << 3 | 5u});
+            const int64_t next_rip = static_cast<int64_t>(kCode + _p.code.size() + 4u);
+            const int64_t target = static_cast<int64_t>(kData + (below(0x200) << 3));
+            number(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(target - next_rip))), 4);
+            return;
+        }
+        if (fsgs) {
+            // [FS/GS + disp32] via SIB disp32-only (mod=0, rm=4, sib=0x25)
+            emit({(reg & 7u) << 3 | 4u, 0x25u});
+            number(below(0x200) << 3, 4);
+            return;
+        }
+        // [base + disp8] where base is rm (never 4 or 12 without SIB)
+        const uint32_t lo = rm & 7u;
+        emit({0x40u | (reg & 7u) << 3 | lo});
+        if (lo == 4) emit({0x24u});
+        emit({below(64) & 0xF8u});
+    }
+
+    void instruction64() {
+        const uint32_t kind = below(27);
+        if (kind == 0 || kind == 1) return point64();
+        const uint32_t sz_pick = below(4); // 0=byte, 1=16, 2=32, 3=64
+        const bool byte = sz_pick == 0;
+        const bool is16 = sz_pick == 1;
+        const bool is64 = sz_pick == 3;
+        const bool norex_byte = byte && below(3) == 0;
+        const uint32_t w = byte ? 0 : 1, size = byte ? 1 : is16 ? 2 : is64 ? 8 : 4;
+        const uint32_t imm_size = size == 8 ? 4 : size;
+        const uint32_t reg = pick_reg64(false, norex_byte);
+        const bool want_mem = !norex_byte && below(4) == 0;
+        const bool fsgs = want_mem && below(4) == 0;
+        const uint32_t mem_kind = !want_mem ? 0 : (below(2) ? 1 : 2);
+        const uint32_t rm = mem_kind == 2 ? (uint32_t[]){3, 5, 6, 7, 8, 9, 12, 13}[below(8)] : pick_reg64(false, norex_byte);
+
+        auto prefix = [&](uint32_t r_field, uint32_t b_field, bool force_w, bool allow_66 = true, bool allow_fsgs = true) {
+            if (allow_fsgs && fsgs) emit({below(2) ? 0x64u : 0x65u});
+            if (allow_66 && is16) emit({0x66});
+            const uint32_t rex = (force_w ? 8u : 0u) | ((r_field & 8u) >> 1) | ((b_field & 8u) >> 3);
+            if (rex || (!norex_byte && byte && (r_field >= 4 || b_field >= 4))) emit({0x40u | rex});
+        };
+
+        switch (kind) {
+        case 2: case 3: case 4: case 5: { // ALU r, r/m or r/m, r
+            const uint32_t to_reg = below(2);
+            prefix(reg, mem_kind == 1 ? 0 : rm, is64);
+            emit({below(8) << 3 | to_reg << 1 | w});
+            emit_modrm64(reg, rm, mem_kind, fsgs);
+            break;
+        }
+        case 6: // ALU al/ax/eax/rax, imm
+            prefix(0, 0, is64, true, false);
+            emit({below(8) << 3 | 4u | w});
+            number(interesting(), imm_size);
+            break;
+        case 7: case 8: // 0x80/81 r/m, imm
+            prefix(0, mem_kind == 1 ? 0 : rm, is64);
+            emit({0x80u | w});
+            emit_modrm64(below(8), rm, mem_kind, fsgs);
+            number(interesting(), imm_size);
+            break;
+        case 9: // 0x83 r/m, imm8
+            prefix(0, mem_kind == 1 ? 0 : rm, is64, !byte);
+            emit({0x83});
+            emit_modrm64(below(8), rm, mem_kind, fsgs);
+            emit({interesting()});
+            break;
+        case 10: case 11: { // MOV r, r/m or r/m, r
+            const uint32_t to_reg = below(2);
+            prefix(reg, mem_kind == 1 ? 0 : rm, is64);
+            emit({0x88u | to_reg << 1 | w});
+            emit_modrm64(reg, rm, mem_kind, fsgs);
+            break;
+        }
+        case 12: // SHL/SHR/SAR/ROL/ROR imm
+            prefix(0, mem_kind == 1 ? 0 : rm, is64);
+            emit({0xC0u | w});
+            emit_modrm64(below(8), rm, mem_kind, fsgs);
+            emit({below(is64 ? 65 : 33)});
+            break;
+        case 13: // SHL/SHR/SAR/ROL/ROR 1 or CL
+            prefix(0, mem_kind == 1 ? 0 : rm, is64);
+            emit({0xD0u | w | below(2) << 1});
+            emit_modrm64(below(8), rm, mem_kind, fsgs);
+            break;
+        case 14: { // MOV r64, imm64 or MOV r32, imm32 or MOV r8, imm8
+            const uint32_t dst = pick_reg64(false, norex_byte);
+            prefix(0, dst, is64, true, false);
+            emit({(byte ? 0xB0u : 0xB8u) | (dst & 7u)});
+            number(is64 ? interesting64() : interesting(), size);
+            break;
+        }
+        case 15: { // F6/F7: TEST/NOT/NEG/MUL/IMUL (skip DIV/IDIV random faults)
+            const uint32_t which = below(6);
+            prefix(0, mem_kind == 1 ? 0 : rm, is64);
+            emit({0xF6u | w});
+            emit_modrm64(which, rm, mem_kind, fsgs);
+            if (which < 2) number(interesting(), imm_size);
+            break;
+        }
+        case 16: // MOVZX / MOVSX
+            prefix(reg, mem_kind == 1 ? 0 : rm, is64, !byte);
+            emit({0x0F, (below(2) ? 0xB6u : 0xBEu) | below(2)});
+            emit_modrm64(reg, rm, mem_kind, fsgs);
+            break;
+        case 17: // MOVSXD r64/r32, r/m32
+            prefix(reg, mem_kind == 1 ? 0 : rm, below(2) != 0, false);
+            emit({0x63});
+            emit_modrm64(reg, rm, mem_kind, fsgs);
+            break;
+        case 18: // SETcc
+            prefix(0, mem_kind == 1 ? 0 : rm, false, false);
+            emit({0x0F, 0x90u | below(16)});
+            emit_modrm64(0, rm, mem_kind, fsgs);
+            break;
+        case 19: // CMOVcc
+            prefix(reg, mem_kind == 1 ? 0 : rm, is64, !byte);
+            emit({0x0F, 0x40u | below(16)});
+            emit_modrm64(reg, rm, mem_kind, fsgs);
+            break;
+        case 20: // IMUL r, r/m (0F AF) or IMUL r, r/m, imm (69/6B)
+            prefix(reg, mem_kind == 1 ? 0 : rm, is64, !byte);
+            if (below(2)) {
+                emit({0x0F, 0xAF});
+                emit_modrm64(reg, rm, mem_kind, fsgs);
+            } else {
+                const uint32_t op = below(2) ? 0x69u : 0x6Bu;
+                emit({op});
+                emit_modrm64(reg, rm, mem_kind, fsgs);
+                number(interesting(), op == 0x6B ? 1 : (is16 ? 2 : 4));
+            }
+            break;
+        case 21: // SHLD / SHRD imm or CL
+            prefix(reg, mem_kind == 1 ? 0 : rm, is64, !byte);
+            if (below(2)) {
+                emit({0x0F, below(2) ? 0xA4u : 0xACu});
+                emit_modrm64(reg, rm, mem_kind, fsgs);
+                emit({below(is64 ? 64 : 32)});
+            } else {
+                emit({0x0F, below(2) ? 0xA5u : 0xADu});
+                emit_modrm64(reg, rm, mem_kind, fsgs);
+            }
+            break;
+        case 22: { // BSWAP r32 / r64
+            const uint32_t dst = pick_reg64();
+            prefix(0, dst, is64, false, false);
+            emit({0x0F, 0xC8u | (dst & 7u)});
+            break;
+        }
+        case 23: { // BT / BTS / BTR / BTC reg, reg or reg, imm8
+            const uint32_t dst = pick_reg64(), src = pick_reg64();
+            prefix(src, dst, is64, !byte, false);
+            if (below(2)) {
+                constexpr uint32_t kBt[] = {0xA3, 0xAB, 0xB3, 0xBB};
+                emit({0x0F, kBt[below(4)], 0xC0u | (src & 7u) << 3 | (dst & 7u)});
+            } else {
+                emit({0x0F, 0xBA, 0xC0u | (4u + below(4)) << 3 | (dst & 7u), below(64)});
+            }
+            break;
+        }
+        case 24: { // BSF / BSR (32/64)
+            const uint32_t dst = pick_reg64(), src = pick_reg64();
+            prefix(dst, src, is64, false, false);
+            emit({0x0F, below(2) ? 0xBCu : 0xBDu, 0xC0u | (dst & 7u) << 3 | (src & 7u)});
+            break;
+        }
+        case 25: { // PUSH / POP r64 (including R8..R15 pairs for stack coalescing)
+            const uint32_t r1 = pick_reg64(), r2 = pick_reg64();
+            if (r1 >= 8) emit({0x41});
+            emit({0x50u | (r1 & 7u)});
+            if (r2 >= 8) emit({0x41});
+            emit({0x50u | (r2 & 7u)});
+            if (r2 >= 8) emit({0x41});
+            emit({0x58u | (r2 & 7u)});
+            if (r1 >= 8) emit({0x41});
+            emit({0x58u | (r1 & 7u)});
+            break;
+        }
+        default: { // LEA / CBW/CWDE/CDQE / CWD/CDQ/CQO / INC/DEC r/m
+            const uint32_t sub = below(3);
+            if (sub == 0) {
+                prefix(reg, rm, is64, false, false);
+                emit({0x8D});
+                emit_modrm64(reg, rm, 2, false);
+            } else if (sub == 1) {
+                prefix(0, 0, is64, true, false);
+                emit({0x98u | below(2)});
+            } else {
+                prefix(0, rm, is64, true, false);
+                emit({0xFEu | w, 0xC0u | below(2) << 3 | (rm & 7u)});
+            }
+            break;
+        }
+        }
+    }
+
+    void loop64() {
+        // Point base regs into data before loop so memory operands are always valid
+        point64();
+        point64();
+        emit({0xB9u}); // mov ecx, count (zero-extends to rcx)
+        number(below(25) + 10u, 4);
+        const size_t start = _p.code.size();
+        const uint32_t n = below(12) + 1u;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (below(5)) {
+                instruction64();
+                continue;
+            }
+            emit({0x70u | below(16), 0});
+            const size_t from = _p.code.size();
+            for (uint32_t k = below(3) + 1u; k; --k) instruction64();
+            _p.code[from - 1u] = static_cast<uint8_t>(_p.code.size() - from);
+        }
+        const size_t back = _p.code.size() - start;
+        if (back < 100 && below(3) == 0) return emit({0xE2u, 0u - static_cast<uint32_t>(back) - 2u});
+        emit({0x48, 0xFF, 0xC9, 0x0F, 0x85}); // dec rcx; jnz start
+        number(0u - static_cast<uint32_t>(back) - 9u, 4);
+    }
+
     std::mt19937 _random;
     Program _p{};
-    bool _wide = true;
+    bool _wide = true, _long = false, _high = false;
 };
 
 struct Result {
@@ -192,6 +480,7 @@ struct Bench {
     Result run(const Program& p, uint32_t hot) {
         uint8_t* const ram = vm.at(0, kRam);
         memset(ram, 0, kRam);
+        if (p.paging64) setup_pml4(ram);
         memcpy(ram + kCode, p.code.data(), p.code.size());
         memcpy(ram + kData, p.data.data(), p.data.size());
         g_regs = p.regs;
@@ -200,6 +489,31 @@ struct Bench {
         constexpr uint32_t kRuns = 1024; // of some thousand instructions: the time is over at once
         for (uint32_t i = 0; i < kRuns && !r.ended; ++i) r.ended = !interpreter.run(0);
         r.regs = g_regs;
+        r.jit = interpreter.jit().counts();
+        r.ram.assign(ram, ram + kRam);
+        return r;
+    }
+};
+
+struct SoftBench {
+    Vm vm{};
+    Console console{};
+    PciBus pci{};
+    Machine machine{vm, console, pci};
+    SoftBench() { vm.create_software(kRam); }
+
+    Result run(const Program& p, uint32_t hot) {
+        uint8_t* const ram = vm.at(0, kRam);
+        memset(ram, 0, kRam);
+        if (p.paging64) setup_pml4(ram);
+        memcpy(ram + kCode, p.code.data(), p.code.size());
+        memcpy(ram + kData, p.data.data(), p.data.size());
+        vm.set_regs(p.regs);
+        Interpreter interpreter(machine, machine.cpu(0), hot);
+        Result r;
+        constexpr uint32_t kRuns = 1024;
+        for (uint32_t i = 0; i < kRuns && !r.ended; ++i) r.ended = !interpreter.run(0);
+        machine.cpu(0).get_regs(r.regs);
         r.jit = interpreter.jit().counts();
         r.ram.assign(ram, ram + kRam);
         return r;
@@ -236,6 +550,262 @@ Program patching() {
     return p;
 }
 
+// Directed 64-bit long-mode test at high canonical addresses (0xFFFFFFFF80001000) via 4-level PML4 paging:
+// exercises R8..R15, REX.W/R/B, SPL/DIL vs AH/BH, 32-bit zero-ext, MOV imm64, MOVSXD, CQO, BSWAP64,
+// MUL/IMUL/DIV/IDIV 64, shifts >31, SHLD/SHRD 64, BT*/BSF/BSR 64, RIP-relative, FS/GS bases,
+// 64-bit CALL/RET + coalesced PUSH/POP, and REP STOSQ/MOVSQ.
+Program long_mode_directed() {
+    Program p = Generator(42).make(4);
+    p.code.clear();
+    auto emit = [&](std::initializer_list<uint32_t> bs) {
+        for (const uint32_t b : bs) p.code.push_back(static_cast<uint8_t>(b));
+    };
+    auto imm32 = [&](uint32_t v) {
+        for (uint32_t i = 0; i < 4; ++i) p.code.push_back(static_cast<uint8_t>(v >> i * 8u));
+    };
+    auto imm64 = [&](uint64_t v) {
+        for (uint32_t i = 0; i < 8; ++i) p.code.push_back(static_cast<uint8_t>(v >> i * 8u));
+    };
+
+    // mov ecx, 32 (loop count so JIT compiles and executes the loop)
+    emit({0xB9}); imm32(32);
+    const size_t loop_start = p.code.size();
+
+    // mov r8, 0x1122334455667788; mov r9, 0xFEDCBA9876543210
+    emit({0x49, 0xB8}); imm64(0x1122334455667788ull);
+    emit({0x49, 0xB9}); imm64(0xFEDCBA9876543210ull);
+    // 32-bit write zero-extends: mov r8d, r9d (r8 upper 32 bits must become 0)
+    emit({0x45, 0x89, 0xC8});
+    // movsxd r10, r8d (sign-extends 0x76543210 positive -> +); neg r8d; movsxd r11, r8d (negative -> 0xFFFFFFFF...)
+    emit({0x4D, 0x63, 0xD0});
+    emit({0x41, 0xF7, 0xD8});
+    emit({0x4D, 0x63, 0xD8});
+    // REX byte regs: mov dil, 0x5A (40 B7 5A) vs mov bh, 0xA5 (B7 A5)
+    emit({0x40, 0xB7, 0x5A, 0xB7, 0xA5});
+    // 64-bit BSWAP r9 (49 0F C9)
+    emit({0x49, 0x0F, 0xC9});
+    // 64-bit shift > 31: shl r10, 37; sar r11, 40; shld r10, r9, 41
+    emit({0x49, 0xC1, 0xE2, 37});
+    emit({0x49, 0xC1, 0xFB, 40});
+    emit({0x4D, 0x0F, 0xA4, 0xCA, 41});
+    // 64-bit BT/BTS/BTR/BTC at bit 55: bts r10, 55; btc r10, 55; setc al
+    emit({0x49, 0x0F, 0xBA, 0xEA, 55});
+    emit({0x49, 0x0F, 0xBA, 0xFA, 55});
+    emit({0x0F, 0x92, 0xC0});
+    // 64-bit BSF / BSR: bsf r12, r9; bsr r13, r9
+    emit({0x4D, 0x0F, 0xBC, 0xE1});
+    emit({0x4D, 0x0F, 0xBD, 0xE9});
+    // 64-bit IMUL (0F AF), IMUL imm (69), MUL (F7 /4), CQO (48 99), IDIV (F7 /7)
+    emit({0x4D, 0x0F, 0xAF, 0xE2}); // imul r12, r10
+    emit({0x49, 0x69, 0xE8}); imm32(0x12345679u); // imul r13, r8, imm32
+    emit({0x48, 0x89, 0xD0}); // mov rax, rdx
+    emit({0x49, 0xF7, 0xE1}); // mul r9 (rdx:rax = rax * r9)
+    emit({0x48, 0x99});       // cqo
+    emit({0x49, 0xC7, 0xC6}); imm32(137); // mov r14, 137
+    emit({0x49, 0xF7, 0xFE}); // idiv r14
+    // RIP-relative store & load into kData + 0x100
+    {
+        emit({0x4C, 0x89, 0x15}); // mov [rip+disp32], r10
+        const int32_t d = static_cast<int32_t>((kData + 0x100u) - (kCode + p.code.size() + 4u));
+        imm32(static_cast<uint32_t>(d));
+        emit({0x4C, 0x03, 0x1D}); // add r11, [rip+disp32]
+        const int32_t d2 = static_cast<int32_t>((kData + 0x100u) - (kCode + p.code.size() + 4u));
+        imm32(static_cast<uint32_t>(d2));
+    }
+    // FS: and GS: 64-bit base access
+    emit({0x64, 0x4C, 0x89, 0x1C, 0x25}); imm32(0x40); // mov [fs:0x40], r11
+    emit({0x65, 0x4C, 0x03, 0x24, 0x25}); imm32(0x40); // add r12, [gs:0x40]
+    // 64-bit coalesced PUSH/POP (R10, R11, R12)
+    emit({0x41, 0x52, 0x41, 0x53, 0x41, 0x54});
+    emit({0x41, 0x5C, 0x41, 0x5B, 0x41, 0x5A});
+    // 64-bit CALL rel32 to leaf subroutine right after HLT
+    emit({0xE8});
+    const size_t call_disp_at = p.code.size();
+    imm32(0);
+    // 64-bit REP STOSQ + REP MOVSQ (4 qwords in kData + 0x400..0x440)
+    emit({0x51}); // push rcx
+    emit({0x48, 0xBF}); imm64(kHighBase + kData + 0x400u); // mov rdi, ...
+    emit({0xB9}); imm32(4); // mov ecx, 4
+    emit({0xF3, 0x48, 0xAB}); // rep stosq
+    emit({0x48, 0xBE}); imm64(kHighBase + kData + 0x400u); // mov rsi, ...
+    emit({0x48, 0xBF}); imm64(kHighBase + kData + 0x480u); // mov rdi, ...
+    emit({0xB9}); imm32(4); // mov ecx, 4
+    emit({0xF3, 0x48, 0xA5}); // rep movsq
+    emit({0x59}); // pop rcx
+    // dec rcx; jnz loop_start
+    emit({0x48, 0xFF, 0xC9, 0x0F, 0x85});
+    imm32(0u - static_cast<uint32_t>(p.code.size() + 4u - loop_start));
+    emit({0xF4}); // hlt
+
+    // Leaf subroutine: add rax, r11; xor rax, r12; ret
+    const size_t sub_at = p.code.size();
+    const uint32_t call_rel = static_cast<uint32_t>(sub_at - (call_disp_at + 4u));
+    memcpy(&p.code[call_disp_at], &call_rel, 4);
+    emit({0x4C, 0x01, 0xD8, 0x4C, 0x31, 0xE0, 0xC3});
+    return p;
+}
+
+// Directed 64-bit SSE2 test exercising all JITted packed/scalar ops and corner cases
+// (SWAR PCMPEQB/W/D, PMOVMSKB, PSHUFD, PADD/PSUB B/W/D/Q, PMINUB/PMAXUB,
+// AND/ANDN/OR/XOR PS/PD, MOVQ F3 7E / 66 D6, MIN/MAX SD/SS, CVTTSD2SI/CVTTSS2SI,
+// and a glibc-style strlen loop), storing all results to RAM for bit-exact checking.
+Program sse2_directed() {
+    Program p = Generator(77).make(4);
+    p.code.clear();
+    auto put64 = [&](size_t off, uint64_t v) { memcpy(p.data.data() + off, &v, 8); };
+    auto put32 = [&](size_t off, uint32_t v) { memcpy(p.data.data() + off, &v, 4); };
+    // Input vectors at kData + 0x00..0x9F (all corner byte/word/dword/qword patterns)
+    // v0 @ 0x00: 00 01 7F 80 FF 00 7F 80 | 00 01 7F 80 FF 55 AA FE
+    put64(0x00, 0x807F00FF807F0100ull);
+    put64(0x08, 0xFEAA55FF807F0100ull);
+    // v1 @ 0x10: 00 00 80 7F FF 01 80 7F | 01 00 7F 80 00 55 AA FF
+    put64(0x10, 0x7F8001FF7F800000ull);
+    put64(0x18, 0xFFAA5500807F0001ull);
+    // v2 @ 0x20: word/dword boundary cases
+    put64(0x20, 0xFFFF80007FFF0000ull);
+    put64(0x28, 0x800000007FFFFFFFull);
+    // v3 @ 0x30: partner for v2
+    put64(0x30, 0x000180000001FFFFull);
+    put64(0x38, 0x8000000000000001ull);
+    // Scalar doubles @ 0x40..0x7F: -42.75, 137.9, -0.0, +0.0, NaN, +2^31, -2^31, +2^63
+    put64(0x40, 0xC045600000000000ull); // -42.75
+    put64(0x48, 0x40613CCCCCCCCCCDull); // 137.9
+    put64(0x50, 0x8000000000000000ull); // -0.0
+    put64(0x58, 0x0000000000000000ull); // +0.0
+    put64(0x60, 0x7FF8000000000000ull); // qNaN
+    put64(0x68, 0x41E0000000000000ull); // +2^31 (overflow for i32, valid for i64)
+    put64(0x70, 0xC1E0000000000000ull); // -2^31 (exact INT32_MIN)
+    put64(0x78, 0x43E0000000000000ull); // +2^63 (overflow for i64)
+    // Scalar floats @ 0x80..0x97: -19.75f, 250.25f, qNaNf, +2^31f, -2^31f, -Inf
+    put32(0x80, 0xC19E0000u); // -19.75f
+    put32(0x84, 0x437A4000u); // 250.25f
+    put32(0x88, 0x7FC00000u); // qNaNf
+    put32(0x8C, 0x4F000000u); // +2^31f
+    put32(0x90, 0xCF000000u); // -2^31f
+    put32(0x94, 0xFF800000u); // -Inf
+    // Null-terminated 37-byte string at kData + 0xA0 for glibc-style strlen
+    for (uint32_t i = 0; i < 37; ++i) p.data[0xA0 + i] = static_cast<uint8_t>('A' + (i % 26));
+    p.data[0xA0 + 37] = 0;
+
+    auto emit = [&](std::initializer_list<uint32_t> bs) {
+        for (const uint32_t b : bs) p.code.push_back(static_cast<uint8_t>(b));
+    };
+    auto imm32 = [&](uint32_t v) {
+        for (uint32_t i = 0; i < 4; ++i) p.code.push_back(static_cast<uint8_t>(v >> i * 8u));
+    };
+    auto imm64 = [&](uint64_t v) {
+        for (uint32_t i = 0; i < 8; ++i) p.code.push_back(static_cast<uint8_t>(v >> i * 8u));
+    };
+    // Helper: movdqu [rdi + disp], xmm0 (F3 0F 7F 87 disp32)
+    uint32_t out_off = 0x200;
+    auto save_xmm0 = [&] {
+        emit({0xF3, 0x0F, 0x7F, 0x87}); imm32(out_off);
+        out_off += 16;
+    };
+    auto save_rax = [&] {
+        emit({0x48, 0x89, 0x87}); imm32(out_off);
+        out_off += 8;
+    };
+
+    // rdi = high canonical kData, ecx = 16 loop iterations so JIT runs in Tier 2
+    emit({0x48, 0xBF}); imm64(kHighBase + kData);
+    emit({0xB9}); imm32(16);
+    const size_t loop_start = p.code.size();
+
+    // Load xmm1=[rdi+0x00], xmm2=[rdi+0x10], xmm3=[rdi+0x20], xmm4=[rdi+0x30]
+    emit({0xF3, 0x0F, 0x6F, 0x0F});             // movdqu xmm1, [rdi]
+    emit({0xF3, 0x0F, 0x6F, 0x57, 0x10});       // movdqu xmm2, [rdi+0x10]
+    emit({0xF3, 0x0F, 0x6F, 0x5F, 0x20});       // movdqu xmm3, [rdi+0x20]
+    emit({0xF3, 0x0F, 0x6F, 0x67, 0x30});       // movdqu xmm4, [rdi+0x30]
+
+    // PCMPEQB/W/D (general + self)
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0x74, 0xC2}); save_xmm0(); // pcmpeqb xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0x75, 0xC4}); save_xmm0(); // pcmpeqw xmm0, xmm4
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0x76, 0xC4}); save_xmm0(); // pcmpeqd xmm0, xmm4
+    emit({0x66, 0x0F, 0x74, 0xC0}); save_xmm0();                         // pcmpeqb xmm0, xmm0
+
+    // PMOVMSKB into eax and r11d
+    emit({0x66, 0x0F, 0xD7, 0xC1}); save_rax();             // pmovmskb eax, xmm1
+    emit({0x66, 0x44, 0x0F, 0xD7, 0xDA});                   // pmovmskb r11d, xmm2
+    emit({0x4C, 0x89, 0x9F}); imm32(out_off); out_off += 8; // mov [rdi+out], r11
+
+    // PSHUFD (reverse 0x1B, broadcast 0x55, in-place xmm0)
+    emit({0x66, 0x0F, 0x70, 0xC1, 0x1B}); save_xmm0();
+    emit({0x66, 0x0F, 0x70, 0xC0, 0x55}); save_xmm0();
+
+    // PADD/PSUB B/W/D/Q
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xFC, 0xC2}); save_xmm0(); // paddb
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xF8, 0xC2}); save_xmm0(); // psubb
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFD, 0xC4}); save_xmm0(); // paddw
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xF9, 0xC4}); save_xmm0(); // psubw
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFE, 0xC4}); save_xmm0(); // paddd
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFA, 0xC4}); save_xmm0(); // psubd
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xD4, 0xC4}); save_xmm0(); // paddq
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFB, 0xC4}); save_xmm0(); // psubq
+
+    // PMINUB / PMAXUB
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xDA, 0xC2}); save_xmm0(); // pminub
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xDE, 0xC2}); save_xmm0(); // pmaxub
+
+    // ANDPS / ANDNPS / ORPS / XORPS / ANDPD / XORPD (general r != rm and mem)
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x54, 0xC2}); save_xmm0();       // andps xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x55, 0xC2}); save_xmm0();       // andnps xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x56, 0xC2}); save_xmm0();       // orps xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x57, 0x47, 0x10}); save_xmm0(); // xorps xmm0, [rdi+0x10]
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0x57, 0xC2}); save_xmm0(); // xorpd xmm0, xmm2
+
+    // MOVQ F3 0F 7E (load reg & mem -> clears high 64) and 66 0F D6 (store reg & mem)
+    emit({0x66, 0x0F, 0x76, 0xC0, 0xF3, 0x0F, 0x7E, 0xC1}); save_xmm0();       // movq xmm0, xmm1
+    emit({0x66, 0x0F, 0x76, 0xC0, 0xF3, 0x0F, 0x7E, 0x47, 0x18}); save_xmm0(); // movq xmm0, [rdi+0x18]
+    emit({0x66, 0x0F, 0x76, 0xC0, 0x66, 0x0F, 0xD6, 0xC8}); save_xmm0();       // movq xmm0, xmm1 (66 D6)
+    emit({0x66, 0x0F, 0xD6, 0x8F}); imm32(out_off); out_off += 8;              // movq [rdi+out], xmm1
+
+    // Scalar MINSD / MAXSD / MINSS / MAXSS (normal, -0/+0, NaN in arg1 & arg2)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x40, 0xF2, 0x0F, 0x5D, 0x47, 0x48}); save_xmm0(); // minsd(-42.75, 137.9)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x40, 0xF2, 0x0F, 0x5F, 0x47, 0x48}); save_xmm0(); // maxsd(-42.75, 137.9)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x50, 0xF2, 0x0F, 0x5D, 0x47, 0x58}); save_xmm0(); // minsd(-0.0, +0.0)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x60, 0xF2, 0x0F, 0x5D, 0x47, 0x48}); save_xmm0(); // minsd(NaN, 137.9)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x48, 0xF2, 0x0F, 0x5F, 0x47, 0x60}); save_xmm0(); // maxsd(137.9, NaN)
+    emit({0xF3, 0x0F, 0x10, 0x87}); imm32(0x80);
+    emit({0xF3, 0x0F, 0x5D, 0x87}); imm32(0x84); save_xmm0(); // minss(-19.75f, 250.25f)
+    emit({0xF3, 0x0F, 0x10, 0x87}); imm32(0x80);
+    emit({0xF3, 0x0F, 0x5F, 0x87}); imm32(0x88); save_xmm0(); // maxss(-19.75f, NaNf)
+
+    // CVTTSD2SI & CVTTSS2SI (32-bit & 64-bit, normal + boundary + NaN + overflow)
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x40}); save_rax();             // cvttsd2si eax, -42.75
+    emit({0xF2, 0x48, 0x0F, 0x2C, 0x47, 0x48}); save_rax();       // cvttsd2si rax, 137.9
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x60}); save_rax();             // cvttsd2si eax, NaN -> 0x80000000
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x68}); save_rax();             // cvttsd2si eax, +2^31 -> 0x80000000
+    emit({0xF2, 0x48, 0x0F, 0x2C, 0x47, 0x68}); save_rax();       // cvttsd2si rax, +2^31 -> 0x80000000
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x70}); save_rax();             // cvttsd2si eax, -2^31 -> 0x80000000
+    emit({0xF2, 0x48, 0x0F, 0x2C, 0x47, 0x78}); save_rax();       // cvttsd2si rax, +2^63 -> INT64_MIN
+    emit({0xF3, 0x0F, 0x2C, 0x87}); imm32(0x80); save_rax();      // cvttss2si eax, -19.75f
+    emit({0xF3, 0x48, 0x0F, 0x2C, 0x87}); imm32(0x8C); save_rax();// cvttss2si rax, +2^31f
+    emit({0xF3, 0x0F, 0x2C, 0x87}); imm32(0x94); save_rax();      // cvttss2si eax, -Inf
+
+    // Mini glibc-style strlen on kData + 0xA0 -> result in r12
+    emit({0x48, 0x8D, 0xB7}); imm32(0xA0);  // lea rsi, [rdi+0xA0]
+    emit({0x4C, 0x8D, 0x66, 0x00});         // lea r12, [rsi] (base)
+    emit({0x66, 0x0F, 0xEF, 0xED});         // pxor xmm5, xmm5
+    const size_t sl_loop = p.code.size();
+    emit({0xF3, 0x0F, 0x6F, 0x06});         // movdqu xmm0, [rsi]
+    emit({0x66, 0x0F, 0x74, 0xC5});         // pcmpeqb xmm0, xmm5
+    emit({0x66, 0x0F, 0xD7, 0xC0});         // pmovmskb eax, xmm0
+    emit({0x85, 0xC0, 0x75, 0x06});         // test eax, eax; jnz +6
+    emit({0x48, 0x83, 0xC6, 0x10});         // add rsi, 16
+    emit({0xEB, static_cast<uint8_t>(sl_loop - (p.code.size() + 2u))}); // jmp sl_loop
+    emit({0x0F, 0xBC, 0xC0});               // bsf eax, eax
+    emit({0x48, 0x01, 0xC6});               // add rsi, rax
+    emit({0x4C, 0x29, 0xE6});               // sub rsi, r12
+    emit({0x48, 0x89, 0xB7}); imm32(out_off); out_off += 8; // mov [rdi+out], rsi
+
+    // dec ecx; jnz loop_start; hlt
+    emit({0xFF, 0xC9, 0x0F, 0x85});
+    imm32(0u - static_cast<uint32_t>(p.code.size() + 4u - loop_start));
+    emit({0xF4});
+    return p;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -248,13 +818,40 @@ int main(int argc, char** argv) {
         const Result a = bench.run(p, 0), b = bench.run(p, 16);
         if (!a.ended || !b.ended || !same(p, a, b)) printf("patched code: FAILED\n"), ++failed;
     }
+    {
+        const Program p = long_mode_directed();
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        translated += b.jit.translated, refused += b.jit.failed, entered += b.jit.entered;
+        if (!a.ended || !b.ended || !same(p, a, b) || (sizeof(uintptr_t) == 8 && (!b.jit.translated || !b.jit.entered)))
+            printf("long mode directed (tier-2): FAILED (ended=%d/%d translated=%u entered=%llu)\n", a.ended, b.ended, b.jit.translated, static_cast<unsigned long long>(b.jit.entered)), ++failed;
+        SoftBench soft;
+        const Result c = soft.run(p, 4);
+        translated += c.jit.translated, refused += c.jit.failed, entered += c.jit.entered;
+        if (!c.ended || !same(p, a, c) || (sizeof(uintptr_t) == 8 && (!c.jit.translated || !c.jit.entered)))
+            printf("long mode directed (tier-1): FAILED (ended=%d translated=%u entered=%llu)\n", c.ended, c.jit.translated, static_cast<unsigned long long>(c.jit.entered)), ++failed;
+    }
+    {
+        const Program p = sse2_directed();
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        translated += b.jit.translated, refused += b.jit.failed, entered += b.jit.entered;
+        if (!a.ended || !b.ended || !same(p, a, b) || (sizeof(uintptr_t) == 8 && (!b.jit.translated || !b.jit.entered)))
+            printf("sse2 directed (tier-2): FAILED (ended=%d/%d translated=%u entered=%llu)\n", a.ended, b.ended, b.jit.translated, static_cast<unsigned long long>(b.jit.entered)), ++failed;
+        SoftBench soft;
+        const Result c = soft.run(p, 4);
+        translated += c.jit.translated, refused += c.jit.failed, entered += c.jit.entered;
+        if (!c.ended || !same(p, a, c) || (sizeof(uintptr_t) == 8 && (!c.jit.translated || !c.jit.entered)))
+            printf("sse2 directed (tier-1): FAILED (ended=%d translated=%u entered=%llu)\n", c.ended, c.jit.translated, static_cast<unsigned long long>(c.jit.entered)), ++failed;
+    }
+    const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
+    constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};
     for (uint32_t i = 0; i < programs; ++i) {
-        const Program p = Generator(seed + i).make(i % 3u);
+        const uint32_t kind = i % kinds;
+        const Program p = Generator(seed + i).make(kind);
         const Result a = bench.run(p, 0), b = bench.run(p, 4);
         translated += b.jit.translated, refused += b.jit.failed, entered += b.jit.entered;
         if (!a.ended || !b.ended) ++endless;
         else if (!same(p, a, b)) {
-            printf("program %u (%s): FAILED\n", seed + i, i % 3u == 0 ? "flat" : i % 3u == 1 ? "segments" : "16 bits");
+            printf("program %u (%s): FAILED\n", seed + i, kKindNames[kind]);
             if (++failed == 5) break;
         }
     }
