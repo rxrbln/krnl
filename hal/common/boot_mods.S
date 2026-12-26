@@ -30,6 +30,17 @@ g_mod_net_srv_start:
 g_mod_net_srv_end:
 
 #if defined(__x86_64__)
+#include "intel_7260_bt_files.h"
+#define BT_FW_PATH(path) #path
+#define BT_FW_FILE(name) BT_FW_PATH(lib/firmware/intel-7260-bt/name)
+#define EMBED_BT_FILE(id, name) \
+    .balign 16 ; .global g_mod_##id##_start ; .global g_mod_##id##_end ; \
+    g_mod_##id##_start: ; .incbin BT_FW_FILE(name) ; g_mod_##id##_end: ;
+KRNL_INTEL_7260_BT_FILES(EMBED_BT_FILE)
+#undef EMBED_BT_FILE
+#undef BT_FW_FILE
+#undef BT_FW_PATH
+
 .balign 16
 .global g_mod_iwlwifi_7260_start
 .global g_mod_iwlwifi_7260_end
