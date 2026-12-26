@@ -60,6 +60,21 @@ uint64_t Vga::retrace(uint64_t now) const {
     return now - t + at + (t < at ? 0 : b.frame_ns);
 }
 
+uint64_t Vga::retrace_edge(uint64_t now) const {
+    const Beam& b = _beam;
+    if (!b.frame_ns) return now;
+    uint64_t d = now - _frame_base;
+    uint64_t base = _frame_base;
+    if (d >= b.frame_ns) {
+        if (d < b.frame_ns * 2u) base += b.frame_ns, d -= b.frame_ns;
+        else d = now % b.frame_ns, base = now - d;
+    }
+    const uint32_t t = static_cast<uint32_t>(d);
+    if (t < b.retrace_start_ns) return base + b.retrace_start_ns;
+    if (t < b.retrace_end_ns) return base + b.retrace_end_ns;
+    return base + b.frame_ns + b.retrace_start_ns;
+}
+
 void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (in) v = 0xFF;
     const bool mono = port < kVgaAttrIndex;

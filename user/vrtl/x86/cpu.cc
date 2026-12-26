@@ -198,7 +198,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         if (!ex.io_is_in) {
             // Coalesce VGA DAC palette bursts (0x3C9), Mode X plane switches (0x3C4/0x3C5), and AdLib/OPL write+delay
             // bursts (0x388/0x389/0x220..0x229) on HW VMs to avoid bouncing through the kernel on every byte/poll.
-            const bool coalesce_vga = ex.io_port == hw::kVgaDacData ||
+            const bool coalesce_vga = ex.io_port == hw::kVgaDacWrite || ex.io_port == hw::kVgaDacData ||
                                       ((ex.io_port == hw::kVgaSeqIndex || ex.io_port == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
             const bool coalesce_opl = _machine.has_sound() && Sb16::is_opl(static_cast<uint16_t>(ex.io_port));
             if (!_vm.software() && firmware && (coalesce_vga || coalesce_opl)) {

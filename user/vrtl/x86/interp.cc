@@ -313,7 +313,7 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     if (_machine.port_io(port, input, in.size, v)) flush();
     if (input) set_reg(kAx, in.size, true, v);
     _device = Vga::has(port) || (_machine.has_sound() && Sb16::is_opl(port));
-    if (!input && (_g.rflags & kEflagsIf) && _machine.pic_pending()) _last = true;
+    if (((_g.rflags & kEflagsIf) && _machine.pic_pending()) || _machine.take_poll_break()) _last = true;
     return true;
 }
 
@@ -1704,7 +1704,8 @@ bool Interpreter::run(uint64_t until, bool masked) {
     const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software(), kernel_pm = continuous && !_machine.firmware();
     const int32_t jit_budget = _jit.budget();
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
-    for (uint32_t left = kLinger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
+    const uint32_t linger = _machine.vga().view() == Vga::View::kPlanes ? 1024u : kLinger;
+    for (uint32_t left = linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
         uint32_t n = 1;
         _device = false;
         Region* r = nullptr;
@@ -1825,7 +1826,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
                 }
             }
         }
-        if (!continuous) left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? kLinger : left - std::min(left, n);
+        if (!continuous) left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? linger : left - std::min(left, n);
         clock += n;
         if (shared || (_g.rflags & kEflagsTf)) break;
         if (clock >= clock_limit) {

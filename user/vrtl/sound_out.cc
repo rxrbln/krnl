@@ -8,19 +8,30 @@
 
 namespace vrtl {
 
-bool SoundOut::available() { return access(kSoundPath, F_OK) == 0; }
+bool SoundOut::available() {
+#ifdef __linux__
+    return false;
+#else
+    return access(kSoundPath, F_OK) == 0;
+#endif
+}
 
 void SoundOut::start(uint32_t rate) {
     if (rate != _rate) {
         _stream.close(_ring); // which plays the rest
         _rate = rate, _rest = 0;
-        (void)_stream.open(_ring, kSoundPath, {rate, 2, 16});
+        if (available()) (void)_stream.open(_ring, kSoundPath, {rate, 2, 16});
     }
     const uint32_t have = _stream ? _stream.queued() : 0u;
     if (have < bytes(kStartMs)) play(nullptr, (bytes(kStartMs) - have) / kFrame);
 }
 
 void SoundOut::play(const int16_t* samples, uint32_t frames) {
+    if (samples && _stream && _stream.queued() == 0u) {
+        // Recover from an underrun immediately with a fresh cushion instead of staying on the cliff edge.
+        const uint32_t pad = bytes(kStartMs > 20u ? kStartMs - 20u : kStartMs) / kFrame;
+        if (pad) play(nullptr, pad);
+    }
     const uint8_t* from = reinterpret_cast<const uint8_t*>(samples);
     for (uint32_t left = frames * kFrame; left && _stream;) {
         uint32_t n = left;
@@ -38,7 +49,8 @@ uint32_t SoundOut::frames_in(uint64_t ns) {
     uint64_t rate = _rate;
     if (_stream) {
         const uint32_t queued = _stream.queued();
-        if (queued < bytes(kLeastMs)) rate += rate / 200u;
+        if (queued < bytes(kLeastMs / 2u)) rate += rate / 50u;
+        else if (queued < bytes(kLeastMs)) rate += rate / 200u;
         else if (queued > bytes(kMostMs)) rate -= rate / 200u;
     }
     _rest += ns * rate;

@@ -123,6 +123,11 @@ public:
     uint64_t next_tick_ns() const { return __atomic_load_n(&_next_tick_ns, __ATOMIC_ACQUIRE); }
     bool pic_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE); }
     bool irq_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE); }
+    bool take_poll_break() {
+        const bool b = _vga_poll_break;
+        _vga_poll_break = false;
+        return b;
+    }
     int32_t pic_ack();                      // its vector, or -1
     void cpu_halted();                      // for ever, unless another one wakes it
 
@@ -168,6 +173,9 @@ private:
     bool _apic = false, _pic_pending = false, _tick_pending = true, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;
+    uint32_t _vga_poll_count = 0;
+    uint8_t _vga_poll_seen = 0;
+    bool _vga_poll_retrace = false, _vga_poll_break = false;
     uint64_t _next_frame = kNever, _next_text_poll = 0;
     alignas(8) uint64_t _next_tick_ns = 0;
     uint32_t _tsc_khz = 0;

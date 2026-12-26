@@ -1107,6 +1107,94 @@ static bool test_bios_banner_and_dos_hlt() {
     return stop == Machine::Stop::kPowerOff && marker == 0x5A5Au;
 }
 
+static bool test_sb16_dma_live_and_single_cycle() {
+    // Regression test for SECOND.EXE SB Pro DMA cursor polling + IN-port IRQ delivery:
+    // 1) Program DMA ch1 with 100 bytes and start single-cycle 8-bit 20000 Hz DMA (10 bytes -> 0.5 ms).
+    // 2) Spin reading DMA ch1 count (IN AL, 0x03) until IRQ 5 fires and count has decreased by 10.
+    //    Before the fix, DMA reads did not run Sb16::run(now) and IN-port polls did not break on pic_pending().
+    auto run_once = [](bool use_jit) -> bool {
+        constexpr uint32_t kMem = 1u << 20;
+        Vm vm{};
+        Console console{};
+        PciBus pci{};
+        if (!vm.create_software(kMem)) return false;
+        Machine machine(vm, console, pci);
+        machine.add_sound();
+        machine.start_devices();
+        machine.translate(use_jit);
+        uint8_t* const ram = vm.at(0, kMem);
+        memset(ram, 0, kMem);
+
+        // IRQ 5 (INT 0Dh) handler at 0000:2200: ack 0x22E, EOI 0x20, inc word [0x2000], iret.
+        static constexpr uint8_t kIrq5[] = {
+            0x50, 0x52,                         // push ax; push dx
+            0xBA, 0x2E, 0x02, 0xEC,             // mov dx, 0x22E; in al, dx
+            0xB0, 0x20, 0xE6, 0x20,             // mov al, 0x20; out 0x20, al
+            0xFF, 0x06, 0x00, 0x20,             // inc word [0x2000]
+            0x5A, 0x58, 0xCF                    // pop dx; pop ax; iret
+        };
+        memcpy(ram + 0x2200, kIrq5, sizeof(kIrq5));
+        const uint16_t ivt5[2] = {0x2200u, 0x0000u};
+        memcpy(ram + 0x0D * 4u, ivt5, sizeof(ivt5));
+        memset(ram + 0x3000, 0x80, 128);
+
+        static constexpr uint8_t kCodeBytes[] = {
+            0xFA,                               // cli
+            0xE4, 0x21, 0x24, 0xDF, 0xE6, 0x21, // unmask IRQ 5 on PIC1
+            // Reset SB DSP
+            0xBA, 0x26, 0x02, 0xB0, 0x01, 0xEE, // out 0x226, 1
+            0xB0, 0x00, 0xEE,                   // out 0x226, 0
+            0xBA, 0x2A, 0x02, 0xEC,             // in al, 0x22A (0xAA)
+            // Program DMA ch1: 0x003000, count = 99 (100 bytes), single-mode read (0x49)
+            0xB0, 0x05, 0xE6, 0x0A,             // mask ch1
+            0x30, 0xC0, 0xE6, 0x0C,             // clear flip-flop
+            0xB0, 0x49, 0xE6, 0x0B,             // mode 0x49 (ch1 read)
+            0xB0, 0x00, 0xE6, 0x02,             // addr lo = 0x00
+            0xB0, 0x30, 0xE6, 0x02,             // addr hi = 0x30
+            0xB0, 0x00, 0xE6, 0x83,             // page = 0
+            0xB0, 0x63, 0xE6, 0x03,             // count lo = 99
+            0xB0, 0x00, 0xE6, 0x03,             // count hi = 0
+            0xB0, 0x01, 0xE6, 0x0A,             // unmask ch1
+            // Set time constant 206 (~20000 Hz) and start 10-byte single-cycle 8-bit DMA (cmd 0x14, len 9)
+            0xBA, 0x2C, 0x02,
+            0xB0, 0x40, 0xEE, 0xB0, 0xCE, 0xEE, // 0x40, 206
+            0xB0, 0x14, 0xEE, 0xB0, 0x09, 0xEE, 0xB0, 0x00, 0xEE, // 0x14, 9, 0 (10 bytes = 0.5 ms)
+            0xFB,                               // sti
+            // Poll DMA ch1 count (IN AL, 0x03) until IRQ 5 fires (must happen well before 10 ms tick!)
+            0x30, 0xC0, 0xE6, 0x0C,             // clear flip-flop
+            0xE4, 0x03, 0x88, 0xC3,             // in al, 3; mov bl, al
+            0xE4, 0x03, 0x88, 0xC7,             // in al, 3; mov bh, al
+            0x83, 0x3E, 0x00, 0x20, 0x00,       // cmp word [0x2000], 0
+            0x74, 0xEF,                         // jz poll_loop (-17)
+            // Read final DMA ch1 count into [0x2002]
+            0x30, 0xC0, 0xE6, 0x0C,
+            0xE4, 0x03, 0x88, 0xC3,
+            0xE4, 0x03, 0x88, 0xC7,
+            0x89, 0x1E, 0x02, 0x20,             // mov [0x2002], bx
+            0xFA, 0xF4                          // cli; hlt
+        };
+        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+
+        abi::x86::VmRegs g{};
+        g.cs = {0, 0x9B, 0xFFFF, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0, 0x93, 0xFFFF, 0};
+        g.cr0 = 0x10;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = 0x2;
+        vm.set_regs(g);
+
+        const uint64_t t0 = now_ns();
+        const Machine::Stop stop = machine.run();
+        const uint64_t elapsed_ms = (now_ns() - t0) / 1'000'000u;
+        uint16_t irqs = 0, final_cnt = 0;
+        memcpy(&irqs, ram + 0x2000, sizeof(irqs));
+        memcpy(&final_cnt, ram + 0x2002, sizeof(final_cnt));
+        return stop == Machine::Stop::kHalted && irqs == 1u && final_cnt == 89u && elapsed_ms < 50u;
+    };
+    return run_once(false) && run_once(true);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1160,6 +1248,7 @@ int main(int argc, char** argv) {
         if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
         if (!test_bios_banner_and_dos_hlt()) printf("bios banner / dos cli+hlt directed: FAILED\n"), ++failed;
+        if (!test_sb16_dma_live_and_single_cycle()) printf("sb16 live DMA / single-cycle directed: FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

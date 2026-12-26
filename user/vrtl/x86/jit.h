@@ -169,6 +169,7 @@ public:
         if (_patched.size() < kMaxPatched) _patched.insert(va);
     }
     void invalidate_code() {
+        if (_regions.empty()) return;
         ++_code_gen, ++_counts.invalidations, clear_dispatch();
         _code_vas.clear();
         _gpa_vas.clear();

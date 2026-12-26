@@ -190,6 +190,10 @@ uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
         if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
         return s->retry = 0, 0;
     }
+    if (((s->g.rflags & hw::kEflagsIf) && i._machine.pic_pending()) || i._machine.take_poll_break()) {
+        i._last = true;
+        return s->retry = 0, 0;
+    }
     return 1;
 }
 
@@ -205,7 +209,7 @@ uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr
         if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
         return s->retry = 0, 0;
     }
-    if ((s->g.rflags & hw::kEflagsIf) && i._machine.pic_pending()) {
+    if (((s->g.rflags & hw::kEflagsIf) && i._machine.pic_pending()) || i._machine.take_poll_break()) {
         i._last = true;
         return s->retry = 0, 0;
     }

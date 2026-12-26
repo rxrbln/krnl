@@ -10,8 +10,10 @@
 #include "hw/i8259.h"
 #include "hw/mc146818.h"
 #include "hw/x86_regs.h"
+#include "libc/poll.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/unistd.h"
 
 namespace vrtl {
 
@@ -99,6 +101,7 @@ void Machine::fpu_error() {
 
 bool Machine::tick_slow(uint64_t now, uint64_t& due) {
     Guard guard(_mutex);
+    _vga_poll_count = 0, _vga_poll_seen = 0;
     __atomic_exchange_n(&_tick_pending, false, __ATOMIC_ACQ_REL);
     if (_pit.irq_due(now)) {
         set_irq(kIrqTimer, false);
@@ -228,30 +231,67 @@ bool Machine::power_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
 bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     if (in) v = 0xFFFFFFFFu; // nothing there
     if (_pci.io(port, in, size, v)) return false;
-    Guard guard(_mutex);
-    if (power_io(port, in, size, v)) return false;
-    bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
-    for (uint32_t i = 0; i < size; ++i) {
-        const uint16_t p = static_cast<uint16_t>(port + i);
-        uint8_t b = static_cast<uint8_t>(v >> i * 8u);
-        if (!port_byte(p, in, b)) continue;
-        if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
-        if (Vga::has(p)) vga_touched = true;
-        else if (!(in && _sound && Sb16::is_opl(p) && !_sound->opl_timers_active())) other_touched = true;
-        if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
-        if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
-        if (!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || (_sound && Sb16::has(p)))) deadline_touched = true;
+    const bool vga_status_in = in && size == 1u && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst));
+    bool window_changed = false;
+    {
+        Guard guard(_mutex);
+        if (!vga_status_in) _vga_poll_count = 0, _vga_poll_seen = 0;
+        if (power_io(port, in, size, v)) return false;
+        bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint16_t p = static_cast<uint16_t>(port + i);
+            uint8_t b = static_cast<uint8_t>(v >> i * 8u);
+            if (!port_byte(p, in, b)) continue;
+            if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
+            if (Vga::has(p)) vga_touched = true;
+            else if (!(in && _sound && Sb16::is_opl(p) && !_sound->opl_timers_active())) other_touched = true;
+            if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
+            if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
+            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || (_sound && Sb16::has(p)))) || (_sound && Dma::has(p))) deadline_touched = true;
+        }
+        window_changed = vga_touched && !in && update_window();
+        if (other_touched) {
+            update_lines();
+            if (deadline_touched) {
+                update_deadlines();
+                request_tick();
+            }
+            if (_apic) {
+                if (uart_touched && (_uart.waiting() || (_full && _uart.room()))) _waker.wake();
+                if (pit_touched && !in) _cpus[0]->signal(); // it waits for the timer
+            }
+        }
     }
-    const bool window_changed = vga_touched && !in && update_window();
-    if (!other_touched) return window_changed;
-    update_lines();
-    if (deadline_touched) {
-        update_deadlines();
-        request_tick();
+    if (vga_status_in && _firmware && !_apic) {
+        // Vertical-retrace spin-wait relief: once hblank (bit 0) has toggled both 0 and 1 while vblank (bit 3)
+        // stayed constant, the guest is waiting for vblank, not hblank. Sleep/yield so snd-srv & gpu-srv run freely.
+        const bool retrace = (v & kVgaStatusRetrace) != 0u, blank = (v & kVgaStatusBlank) != 0u;
+        if (retrace != _vga_poll_retrace) {
+            _vga_poll_retrace = retrace, _vga_poll_count = 1, _vga_poll_seen = blank ? 2u : 1u;
+        } else {
+            _vga_poll_seen |= blank ? 2u : 1u;
+            ++_vga_poll_count;
+            if (_vga_poll_count >= 32u && _vga_poll_seen == 3u && !pic_pending()) {
+                const uint64_t now = now_ns();
+                uint64_t target = _vga.retrace_edge(now);
+                const uint64_t next_t = next_tick_ns();
+                if (next_t < target) target = next_t;
+                if (_next_frame < target) target = _next_frame;
+                if (now >= next_t || now >= _next_frame) {
+                    _vga_poll_break = true;
+                    _vga_poll_count = 0;
+                } else if (target > now + 1'500'000u) {
+                    const uint64_t ms = (target - now - 500'000u) / 1'000'000u;
+                    poll(nullptr, 0, static_cast<int>(ms > 10u ? 10u : ms));
+                    _vga_poll_count = 0;
+                    const uint64_t after = now_ns();
+                    if (after >= next_t || after >= _next_frame) _vga_poll_break = true;
+                } else if (target > now + 200'000u && (_vga_poll_count & 31u) == 0u) {
+                    usleep(0);
+                }
+            }
+        }
     }
-    if (!_apic) return window_changed;
-    if (uart_touched && (_uart.waiting() || (_full && _uart.room()))) _waker.wake();
-    if (pit_touched && !in) _cpus[0]->signal(); // it waits for the timer
     return window_changed;
 }
 
@@ -278,6 +318,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (Dma::has(port)) {
+        if (_sound) _sound->run(now_ns());
         _dma.io(port, in, v);
         return true;
     }

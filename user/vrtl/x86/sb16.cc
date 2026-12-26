@@ -114,7 +114,7 @@ uint32_t Sb16::channel(bool wide) const {
 
 void Sb16::reset() {
     _answers.consume(_answers.size());
-    _missing = 0, _transfer = {}, _interrupts = 0, _speaker = _right = _midi_uart = _midi_reads = _midi_interrupts = _midi_stamps = false, _adpcm = {};
+    _missing = 0, _transfer = {}, _interrupts = 0, _end_grace_until = 0, _speaker = _right = _midi_uart = _midi_reads = _midi_interrupts = _midi_stamps = false, _adpcm = {};
     _e2_value = 0xAA, _e2_count = 0;
 }
 
@@ -283,6 +283,7 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
     if (rate < abi::kPcmMinRate) rate = abi::kPcmMinRate;
     _transfer = t;
     _transfer.on = true, _transfer.paused = false;
+    _end_grace_until = 0;
     if (t.packed < 2u) _adpcm = {};
     _transfer.block = _transfer.left = units;
     // Single-byte single-cycle DMA (used by CT-VOICE/iMUSE/AIL IRQ probes and SB Pro stereo setup):
@@ -447,21 +448,39 @@ void Sb16::make(int16_t* to, uint32_t frames) {
 }
 
 void Sb16::run(uint64_t now) {
-    constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2;
+    constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 500;
     _now = now;
     _opl.run(now), _midi.run(now);
     take_midi();
     if (!_active || now <= _time) return;
     if (now - _time > kLongest) _time = now - kLongest; // the guest was stopped
+    if (!_transfer.on && _end_grace_until && now < _end_grace_until) return; // let IRQ handler restart single-cycle DMA without injecting silence
+    _end_grace_until = 0;
+    const bool single_active = _transfer.on && !_transfer.paused && !_transfer.automatic && _transfer.packed >= 1u;
+    uint64_t dt = now - _time;
+    uint32_t max_frames = ~0u;
+    if (single_active) {
+        const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
+        const uint64_t end_dt = (bf * kNsPerSecond + _rate - 1u) / _rate;
+        if (dt > end_dt) dt = end_dt;
+        if (bf < ~0u) max_frames = static_cast<uint32_t>(bf);
+    }
+    const uint32_t want = _out.frames_in(dt);
+    const uint32_t todo = want < max_frames ? want : max_frames;
     int16_t samples[256 * 2];
     constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
-    for (uint32_t left = _out.frames_in(now - _time); left;) {
+    for (uint32_t left = todo; left;) {
         const uint32_t n = left < kMost ? left : kMost;
         make(samples, n);
         _out.play(samples, n);
         left -= n;
     }
-    _time = now;
+    _time += dt;
+    if (single_active && !_transfer.on) {
+        _end_grace_until = now + kIrqGrace;
+        _last_sound = now;
+        return;
+    }
     if (_transfer.on && !_transfer.paused) _last_sound = now;
     if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
@@ -472,6 +491,8 @@ uint64_t Sb16::due() const {
     if (_active && _transfer.on && !_transfer.paused) {
         const uint64_t frames = uint64_t{_transfer.left} * (_transfer.packed ? _transfer.packed : 1u) / _transfer.samples() + 1u, end = _time + frames * kNsPerSecond / _rate;
         if (end < at) at = end;
+    } else if (_active && _end_grace_until && _end_grace_until < at) {
+        at = _end_grace_until;
     }
     for (const uint64_t due : {_opl.due(), _midi.due()})
         if (due < at) at = due;

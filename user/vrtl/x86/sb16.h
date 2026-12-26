@@ -73,7 +73,7 @@ private:
     SoundIn _in;
     Mpu401 _mpu{_midi};
     SbAdpcm _adpcm;
-    uint64_t _now = 0, _time = 0, _last_sound = 0; // _time: played until then
+    uint64_t _now = 0, _time = 0, _last_sound = 0, _end_grace_until = 0; // _time: played until then
     bool _active = false;
     uint32_t _rate = 0; // of the output
 
