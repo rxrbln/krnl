@@ -185,6 +185,7 @@ bool enqueue_swap_io_at(abi::OpCode op, uint64_t offset, uint32_t shm_id, uint32
     msg.shm_offset = 0;
     if (op == abi::OpCode::kWrite) msg.reserved = abi::kIpcFlagWriteThrough; // acknowledged is on the device then
     ++svc->tail;
+    trace(TraceEvent::SwapSubmit, UINT32_MAX, msg.req_id, g_swap.svc_idx, msg.op);
     wake_service_waiters(g_swap.svc_idx);
     out_req_id = msg.req_id;
     return true;
@@ -821,6 +822,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
     if (caller_owner != kReqOwnerAny && caller_owner != g_swap.owner_task_idx) return false;
     if (g_swap.probing) {
         if (!g_swap.in_busy || req_id != g_swap.in_req_id) return false;
+        trace(TraceEvent::SwapComplete, UINT32_MAX, req_id, status);
         probe_reply(status);
         return true;
     }
@@ -828,6 +830,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
     const uint32_t page_sz = g_boot->page_size;
 
     if (g_swap.out_busy && req_id == g_swap.out_req_id) {
+        trace(TraceEvent::SwapComplete, UINT32_MAX, req_id, status);
         if (status != static_cast<int32_t>(page_sz)) ++g_swap.io_errors;
         g_swap.out_busy = false;
         g_swap.out_req_id = 0;
@@ -841,6 +844,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
     }
 
     if (g_swap.in_busy && req_id == g_swap.in_req_id) {
+        trace(TraceEvent::SwapComplete, UINT32_MAX, req_id, status);
         const uint32_t vm_slot = g_swap.in_vm_slot;
         const hal::VirtAddr va = g_swap.in_va;
         const uint32_t slot = g_swap.in_slot;

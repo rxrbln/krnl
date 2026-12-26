@@ -55,6 +55,8 @@ if [[ $SMP == 1 && $ONLY == 1 ]]; then
     done
 fi
 
+python3 scripts/test-trace.py
+
 test_arch() {
     local arch=$1 cpus=${2:-2}
     local smp_pattern='\[smp\] online_cpus=2 mask=0x3 ipi_all=OK'
@@ -189,6 +191,7 @@ test_arch() {
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
         '\[sh\] hid_input OK \(drv=(ps2-i8042|usb-hid) kbd=A mouse=5,2,L\)' \
         '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 depth=32 depths=[0-9,]+ drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
+        '\[sh\] trace OK' \
         '\[sh\] ipc_bench OK \(fs500=[0-9]+us svc250=[0-9]+us batch512=[0-9]+us\)' \
         '^(\[sh\] pipeline_out=)?last-line-ok' \
         '\[sh\] \$ captest' \
@@ -223,7 +226,7 @@ test_arch() {
         '^(\[sh\] pipeline_out=)?(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf loadavg limits taskstats (cpuidle )?svc 0/ ' \
+        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf trace loadavg limits taskstats (cpuidle )?svc 0/ ' \
         '\[sh\] .* bus/ .*cpu/ (dt/ )?null zero random urandom klog kcons power rtc ticks time ' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /persist: not a directory' \

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "trace_writer.h"
 
 namespace kern_int {
 
@@ -124,6 +125,7 @@ void set_task_id(Task& t, uint32_t id) {
     }
     t.id = t.pid = id;
     t.id_round = g_id_round;
+    t.trace_generation = 0;
     t.exiting = t.ending = false;
     t.swap_nomem_since = 0;
     t.ring_result_due = false;
@@ -900,6 +902,7 @@ void schedule_next() {
             g_tasks[next_idx].last_cpu = cpu;
             g_tasks[next_idx].time_slice =
                 slice_left ? slice_left : slice_for(g_tasks[next_idx]);
+            if (tracing()) trace_switch(cpu, &g_tasks[next_idx], old_idx < g_task_count ? &g_tasks[old_idx] : nullptr);
             ++g_context_switches;
             ++g_per_cpu[cpu].switches;
             ++g_tasks[next_idx].switches;
@@ -975,6 +978,7 @@ void schedule_next() {
         if (left && !g_tasks[old_idx].runnable()) note_wait(g_tasks[old_idx]);
         release_held(g_per_cpu[cpu]);
         g_per_cpu[cpu].hold_at = 0;
+        if (left && tracing()) trace_switch(cpu, nullptr, &g_tasks[old_idx]);
         g_per_cpu[cpu].current_idx = kNoTask;
         g_hal->task_set_current(nullptr, hal::kInvalidAspace);
         if (left && (g_tasks[old_idx].ending || g_tasks[old_idx].stopped)) {
@@ -989,9 +993,11 @@ void schedule_next() {
         __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
         if (g_online_cpus.test(cpu)) g_idle_cpus.set(cpu);
+        trace(TraceEvent::IdleEnter, UINT32_MAX);
         kern_lock_release();
         wait_for_work(cpu);
         kern_lock_acquire();
+        trace(TraceEvent::IdleLeave, UINT32_MAX);
         g_idle_cpus.clear(cpu);
         if (PerCpu& pc = g_per_cpu[cpu]; pc.idle_since != 0) {
             const uint64_t slept = pc.idle_until - pc.idle_since;
@@ -1846,6 +1852,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
                 give_up_open(t);
                 t.blocked_needs_reply = false;
                 t.blocked_deadline = 0;
+                if (t.blocked_req_id) trace(TraceEvent::Cancel, t.id, t.blocked_req_id);
                 t.blocked_req_id = 0;
                 t.blocked_req_owner = 0;
                 t.blocked_xcore = false;
@@ -1855,6 +1862,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
                 for (uint8_t k = 0; k < t.batch_count; ++k) {
                     if (t.batch_req_ids[k] != 0) {
                         t.batch_results[k] = abi::kErrReset;
+                        trace(TraceEvent::Cancel, t.id, t.batch_req_ids[k]);
                         t.batch_req_ids[k] = 0;
                     }
                 }

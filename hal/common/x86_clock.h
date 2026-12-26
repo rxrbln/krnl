@@ -31,6 +31,7 @@ public:
     const char* source() const { return __atomic_load_n(&source_, __ATOMIC_RELAXED); }
     void unusable(const char* why) { __atomic_store_n(&source_, why, __ATOMIC_RELAXED); }
     bool active() const { return running(); }
+    uint64_t counter_hz() const { return running() ? second_ : 0; }
 
     using PublishHook = void (*)(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t ticks);
     void set_publish_hook(PublishHook fn) { on_publish_ = fn; }

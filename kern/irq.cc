@@ -61,6 +61,7 @@ uint64_t irq_release_held() {
 bool irq_consume(uint32_t irq, uint32_t slot) {
     IrqClaim* c = irq_claim(irq, slot);
     if (!c || !c->pending) return false;
+    trace(TraceEvent::IrqConsume, g_tasks[slot].id, 0, irq);
     c->pending = c->woken = false;
     irq_unmask_if_serviced(irq);
     return true;
@@ -352,6 +353,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kClock: {
             if (sqe.op_flags == abi::kClockScaleBegin) {
                 if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+                trace(TraceEvent::ClockBegin, t->id);
                 if (g_hal->clock_rescale) g_hal->clock_rescale(0u, 0u);
                 return abi::kErrOk;
             }
@@ -361,6 +363,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const uint32_t nom_mhz = static_cast<uint32_t>(sqe.aux[1]);
                 if (new_mhz == 0u || nom_mhz == 0u) return abi::kErrInval;
                 if (g_hal->clock_rescale) g_hal->clock_rescale(new_mhz, nom_mhz);
+                trace(TraceEvent::ClockEnd, t->id, nom_mhz, new_mhz);
                 return abi::kErrOk;
             }
             if (sqe.op_flags == abi::kClockRealtime) {
@@ -516,8 +519,9 @@ bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
     const bool has_cur = cur < g_task_count;
     bool preempt = false;
     for (IrqClaim& c : g_irq_lines[irq].claims) {
-        c.pending = true;
         Task& t = g_tasks[c.slot];
+        trace(TraceEvent::IrqPending, t.id, 0, irq, c.pending);
+        c.pending = true;
         if (t.state != TaskState::kBlocked || (t.blocked_irq != static_cast<int32_t>(irq) && t.blocked_irq != kBlockedAnyIrq)) continue;
         t.set_state(TaskState::kRunnable);
         c.woken = true;

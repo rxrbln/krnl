@@ -3277,6 +3277,7 @@ void hold_low_ram() {
         .probe_exec_phys = probe_exec_phys,
         .probe_write_image = probe_write_image,
 #endif
+        .trace_tsc_hz = [] { return g_clock.counter_hz(); },
     };
 
     hold_low_ram();
