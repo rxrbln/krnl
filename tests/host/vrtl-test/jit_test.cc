@@ -6,6 +6,7 @@
 
 #include "host_vm.h"
 #include "hw/x86_regs.h"
+#include "vrtl/x86/dos.h"
 
 #include <random>
 #include <stdio.h>
@@ -1058,6 +1059,54 @@ bool test_unreal_mode() {
     return run_once(false) && run_once(true);
 }
 
+static bool test_bios_banner_and_dos_hlt() {
+    Vm vm{};
+    Console console{};
+    PciBus pci{};
+    if (!vm.create_software(0x200000)) return false;
+    Dos dos{vm, console};
+    Machine machine(vm, console, pci, &dos);
+    dos.install(machine);
+
+    // Verify F000 ROM contains a classic "198x"/"199x" copyright banner followed by [, -] and A-Z
+    // (SPEEDSYS scans F000:0000..FFFA for this pattern and leaks DS=F000 if absent).
+    const uint8_t* rom = vm.at(0xF0000u, 0x10000u);
+    bool found_banner = false;
+    for (uint32_t i = 0; i + 6 < 0x10000u; ++i) {
+        if (rom[i] == '1' && rom[i + 1] == '9' && (rom[i + 2] == '8' || rom[i + 2] == '9') &&
+            (rom[i + 4] == ' ' || rom[i + 4] == ',' || rom[i + 4] == '-') &&
+            rom[i + 5] >= 'A' && rom[i + 5] <= 'Z') {
+            found_banner = true;
+            break;
+        }
+    }
+    if (!found_banner) return false;
+
+    // Verify DOS guest executing CLI; HLT (SPEEDSYS DPMI/V86 yield) continues to next instruction instead of halting the VM.
+    static constexpr uint8_t kCodeBytes[] = {
+        0xFA,                               // cli
+        0xF4,                               // hlt (must yield, not kill VM)
+        0xC7, 0x06, 0x00, 0x20, 0x5A, 0x5A, // mov word [0x2000], 0x5A5A
+        0xB8, 0x00, 0x4C,                   // mov ax, 0x4C00
+        0xCD, 0x21                          // int 0x21 (DOS terminate)
+    };
+    uint8_t* ram = vm.at(0, 0x10000);
+    memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+    abi::x86::VmRegs g{};
+    g.cs = {0, 0x9B, 0xFFFF, 0};
+    g.ds = g.es = g.ss = g.fs = g.gs = {0, 0x93, 0xFFFF, 0};
+    g.cr0 = 0x10;
+    g.rip = kCode;
+    g.rsp = 0x7000;
+    g.rflags = 0x202;
+    vm.set_regs(g);
+
+    const Machine::Stop stop = machine.run();
+    uint16_t marker = 0;
+    memcpy(&marker, ram + 0x2000, sizeof(marker));
+    return stop == Machine::Stop::kPowerOff && marker == 0x5A5Au;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1110,6 +1159,7 @@ int main(int argc, char** argv) {
         if (!test_x87_bcd()) printf("x87 FBLD/FBSTP directed: FAILED\n"), ++failed;
         if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
+        if (!test_bios_banner_and_dos_hlt()) printf("bios banner / dos cli+hlt directed: FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

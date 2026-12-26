@@ -37,6 +37,7 @@ void Bios::install(Machine& machine) {
     memcpy(_vm.at(linear(kRom, kRomFont8), kFont8), g_font8, kFont8);
     const uint16_t upper[2] = {kRomFont8 + kFont8 / 2u, kRom};
     _vm.put(0x1F * 4u, upper);
+    _vm.put(linear(kRom, 0xFE00), "BIOS (C) 1992 VRTL Virtual PC."); // classic ROM copyright string (expected by BIOS scanners e.g. SPEEDSYS)
     _vm.put(linear(kRom, 0xFFF5), "01/01/92"); // its zero falls onto the byte before the model
     _vm.put(linear(kRom, 0xFFFE), static_cast<uint8_t>(0xFC)); // AT
 

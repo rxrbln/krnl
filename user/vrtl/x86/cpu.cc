@@ -223,11 +223,15 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         return true;
     }
     case abi::kVmExitHlt:
-        _halted = true;
         if (!(r.rflags & kEflagsIf)) {
+            // DOS programs under DPMI/V86 (e.g. SPEEDSYS) execute HLT with IF=0 as a V86 monitor timeslice yield.
+            if (firmware && !firmware->linux_user()) return true;
+            _halted = true;
             set_dead(true);
             _machine.cpu_halted();
+            return true;
         }
+        _halted = true;
         return true;
     case abi::kVmExitFpu:
         _machine.fpu_error();
