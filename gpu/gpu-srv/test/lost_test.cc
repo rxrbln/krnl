@@ -158,6 +158,18 @@ void lost_ring(bool withdraw) {
     const uint32_t d = b.buffer(), s = b.surface();
     check(d && !b.show(abi::kDrmHandleScanout), "the display goes on");
     check(s && !b.submit({s, 1, 2, 30, 20, 0x123456}, GpuCmdOp::kFillRect), "2D goes on with the CPU");
+    abi::DrmReq atlas{};
+    atlas.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+    atlas.flags = abi::kGemFlag2d | abi::kGemFlagShm;
+    atlas.fmt = static_cast<uint32_t>(abi::Fmt2d::kA1);
+    atlas.width = 32, atlas.height = 8;
+    const uint32_t font = b.ask(atlas).handle;
+    check(font && !b.submit({font, 0, 0, 0, 0, 32, 1, 0x55aa55aa}, GpuCmdOp::kTexWrite), "font upload after loss");
+    check(b.submit({font, 0, 0, 0, 0, 32, 2, 0}, GpuCmdOp::kTexWrite) == abi::kErrInval, "short atlas upload");
+    atlas.flags = abi::kGemFlag2d | abi::kGemFlagVram;
+    const uint32_t video = b.ask(atlas).handle;
+    check(video && b.submit({video, 0, 0, 0, 0, 32, 1, 0}, GpuCmdOp::kTexWrite) == abi::kErrReset, "no VRAM atlas uploads");
+    check(b.submit({d, 0, 0, 0, 0, 1, 1, 0}, GpuCmdOp::kTexWrite) == abi::kErrReset, "no pipe buffer uploads");
     check(g_busy == busy, "nothing asks the lost ring for work or waits on it");
     check(g_destroyed == destroyed && g_freed == freed && g_queries == queries, "freed objects stay held while the GPU may still use them");
 

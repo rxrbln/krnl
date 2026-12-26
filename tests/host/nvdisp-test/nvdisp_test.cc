@@ -531,6 +531,7 @@ struct Sim {
         for (uint32_t h = 0; h < 2; ++h) {
             const uint32_t m = h * 0x400, o = h * 0x540;
             if (!asy.count(0x804 + m)) continue;
+            r(0x610a84 + o) = asy[0x860 + m];
             r(0x610ad0 + o) = asy[0x804 + m] & 0x3fffff;
             r(0x610ae8 + o) = asy[0x81c + m];
             r(0x610af0 + o) = asy[0x820 + m];
@@ -545,7 +546,7 @@ struct Sim {
     void complete() {
         for (uint32_t h = 0; h < 2; ++h) {
             const uint32_t o = h * 0x540;
-            for (uint32_t reg : {0x610ad0u, 0x610ae8u, 0x610af0u, 0x610af8u, 0x610b00u}) r(reg + o + 4) = r(reg + o);
+            for (uint32_t reg : {0x610a84u, 0x610ad0u, 0x610ae8u, 0x610af0u, 0x610af8u, 0x610b00u}) r(reg + o + 4) = r(reg + o);
         }
         for (uint32_t i = 0; i < 4; ++i) r(sor + i * 8 + 4) = r(sor + i * 8);
         for (uint32_t i = 0; i < 3; ++i) r(0x610b58 + i * 8 + 4) = r(0x610b58 + i * 8);
@@ -1097,7 +1098,60 @@ static void test_evo_cold_g94(const Blob& rom) {
     CHECK(D.errors == 0, "no EVO errors");
 }
 
+static void test_gt218_panel() {
+    // 8440p text boot: no linear framebuffer, no EDID, armed DP SOR but empty assembly.
+    Blob rom = make_vbios_tesla(0xa8);
+    rom.w32(0x217, 0x02000306);
+    Sim s;
+    g_sim = &s;
+    boot_state(s, rom);
+    Device d;
+    tesla_device(d, s, 0, 0, kOpsG94);
+    d.chipset = 0xa8;
+    // The firmware copy is closer to the end of VRAM than a full PRAMIN window.
+    s.r(0x300000) = 0;
+    std::memcpy(&s.r(0x7f0000), rom.d.data(), 0x8000);
+    s.r(0x619f04) = ((kVramSize - 0x10000) >> 8) | 9;
+    s.r(0x7f0090) = 129;
+    Bios bios;
+    CHECK(!bios_shadow(d, bios), "ROM extending past VRAM rejected");
+    s.r(0x7f0090) = 64;
+    CHECK(bios_shadow(d, bios), "short ROM near end of VRAM");
+
+    s.r(0x6107a0) = 0x23901;
+    CHECK(!disp_init(d, kDispGt215) && !s.updates, "DP link B does not match link A");
+    s.r(0x6107a0) = 0x23803;
+    CHECK(!disp_init(d, kDispGt215) && !s.updates, "ambiguous DP head");
+    s.r(0x6107a0) = 0x23801;
+    const bool ok = disp_init(d, kDispGt215);
+    CHECK(ok, "firmware DP takeover: %s", d.disp->status);
+    if (!ok) return;
+    CHECK(s.asy[0x640] == 0x23801 && s.r(0x6107a0) == 0x23801, "restore full DP route");
+    CHECK(s.r(0x610a88) == kScanout >> 8 && d.base.width == 1024 && d.base.height == 768, "armed DP surface");
+    CHECK(s.scratch.empty() && s.r(0x614b00) == 0x707, "DP link untouched");
+    disp_hook(d);
+    gpu::Vec<abi::DrmModeInfo> modes;
+    if (d.base.hw_get_modes) d.base.hw_get_modes(&d.base, modes);
+    CHECK(modes.size() == 1 && modes[0].width == 1024 && modes[0].height == 768 &&
+              modes[0].clock_khz == 65000 && (modes[0].flags & abi::kDrmModeFlagPreferred), "only firmware DP timing");
+    CHECK(!disp_set_mode(d, 800, 600) && s.updates == 1, "fixed DP raster");
+    s.w32v(d.disp->sync.vram, 0);
+    CHECK(disp_flip(d, kScanout + 0x400000, 64, false) && (s.v32(d.disp->sync.vram) & 1),
+          "GT218 async flip retires the previous surface");
+    CHECK(disp_flip(d, kScanout + 0x400000, 64, false) && s.updates == 2, "unchanged GT218 surface needs no update");
+    CHECK(disp_flip(d, kScanout + 0x800000, 64, false, true), "GT218 queues a tiled flip");
+    // The mock completes immediately. Hold its notifier low to model the interval before vblank.
+    s.w32v(d.disp->sync.vram, 0);
+    CHECK(disp_pending(d) && !disp_flip(d, kScanout, 0, false, true), "no overwrite of an armed GT218 flip");
+    s.notify(0);
+    CHECK(!disp_pending(d) && disp_flip(d, kScanout + 0x800000, 64, false) && s.updates == 3,
+          "GT218 retires the armed flip without another UPDATE");
+    CHECK(disp_flip(d, kScanout, 0, false, true) && disp_flip(d, kScanout, 0, false) && !d.disp->flip_pending,
+          "GT218 queues and drains a return to pitch scanout");
+}
+
 int main() {
+    test_gt218_panel();
     const Blob rom = make_vbios();
     test_modes();
     test_vbios(rom);

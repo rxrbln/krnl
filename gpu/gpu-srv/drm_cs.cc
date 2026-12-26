@@ -100,16 +100,22 @@ void retire_flip(fb::FbDev* dev) {
         return;
     }
     // A zero token denotes a display latch already armed at submission.
-    const bool shown = g_flip.fence ? dev->hw_flip_fenced(dev, off, g_flip.fence)
+    const bool shown = g_flip.src.color.tiling ? dev->color_show(dev, g_flip.src.color, false)
+                     : g_flip.fence ? dev->hw_flip_fenced(dev, off, g_flip.fence)
                                     : dev->hw_set_scanout(dev, off, false);
     if (shown) {
-        g_scanout = off, g_scanout_pitch = 0;
+        g_scanout = off, g_scanout_pitch = g_flip.src.color.tiling ? g_flip.src.color.pitch : 0;
         ++g_flips;
         note_shown(c, g_flip.handle);
     } else {
         c.flip_error = dev->hw_lost ? abi::kErrReset :
             present(dev, c, g_flip.handle, g_flip.src, true, false, 0, 0, 0, 0, dev->width, dev->height);
     }
+}
+
+static bool queue_surface(fb::FbDev* dev, const SurfaceView& src) {
+    if (src.color.tiling) return dev->color_queue(dev, src.color);
+    return dev->hw_queue_scanout(dev, static_cast<uint32_t>(src.vram_off));
 }
 
 // Only the software slot can be replaced. Never rewrite a shadow address
@@ -122,7 +128,7 @@ void advance_flip(fb::FbDev* dev, bool drain) {
     g_mailbox = {};
     DrmClientCtx& client = *next.client;
     if (client.flip_error) return;
-    if (dev->hw_queue_scanout(dev, static_cast<uint32_t>(next.src.vram_off))) {
+    if (queue_surface(dev, next.src)) {
         g_flip = next;
         if (drain) retire_flip(dev);
     } else {
@@ -334,7 +340,7 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
             // No-op
         } else if (lost && gpusrv::is_pipe_op(op)) {
             if (!cctx.pipe && !(cctx.pipe = gpusrv::pipe_client_create(&cctx.losses))) return abi::kErrNoMem;
-            if (const int32_t r = gpusrv::pipe_exec_lost(dev, *cctx.pipe, cmd, words)) return off += size_t{words} * 4u, r;
+            if (const int32_t r = gpusrv::pipe_exec_lost(dev, *cctx.pipe, cctx.file, cmd, words, payload)) return off += size_t{words} * 4u, r;
         } else if (lost && !gpusrv::is_2d_op(op) && op != abi::GpuCmdOp::kPresent) {
             return off += size_t{words} * 4u, abi::kErrReset;
         } else if (gpusrv::is_pipe_op(op)) {
@@ -358,14 +364,19 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
                 const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
                 // around a smaller rectangle the screen stays as it is
                 const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
-                const bool buffered = !lost && whole && !vsync && (dev->hw_flip_fenced || dev->hw_queue_scanout) &&
+                const bool tiled = src.color.tiling != 0;
+                const bool can_queue = tiled ? dev->color_queue && src.color.shows && src.width == dev->width &&
+                    src.height >= dev->height && src.is_vram && (dev->bpp == 32 || screen_format(dev, src))
+                    : dev->hw_queue_scanout && flippable(dev, src);
+                const bool buffered = !lost && whole && !vsync &&
                     (arg(6) & abi::kPageFlipFlagBuffered) && off + words * 4u == cs_bytes &&
-                    !src.color.tiling && src.bpp == dev->bpp && src.vram_off < vram_total(dev) && flippable(dev, src);
+                    src.bpp == dev->bpp && src.vram_off < vram_total(dev) &&
+                    (can_queue || (!tiled && dev->hw_flip_fenced && flippable(dev, src)));
                 if (mailbox && !buffered) finish_flip(dev);
-                const uint64_t fence = buffered && dev->hw_flip_fenced ? dev->hw_fence(dev) : 0;
+                const uint64_t fence = buffered && !tiled && dev->hw_flip_fenced ? dev->hw_fence(dev) : 0;
                 bool queued = false;
-                if (buffered && dev->hw_queue_scanout) {
-                    if (dev->pipe_resolve_host &&
+                if (buffered && can_queue) {
+                    if (!tiled && dev->pipe_resolve_host &&
                         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(src.pixels), src.size)) return abi::kErrInval;
                     if (mailbox && g_mailbox.client) {
                         cctx.dropped = g_mailbox.handle;
@@ -373,7 +384,7 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
                         g_mailbox = {};
                     }
                     if (mailbox && !flip_pending(dev)) retire_flip(dev);
-                    queued = g_flip.client || dev->hw_queue_scanout(dev, static_cast<uint32_t>(src.vram_off));
+                    queued = g_flip.client || queue_surface(dev, src);
                 }
                 bool padded = false;
                 if (whole && !lost && vsync && (pnvtime::options & 320) == 320 &&

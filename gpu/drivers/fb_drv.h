@@ -408,6 +408,8 @@ struct FbDev {
     // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage
     // hints, when the BO is made; false keeps linear rows. hw_set_scanout always shows linear rows of the screen's pitch.
     bool (*color_layout)(FbDev* self, ColorSurf& s) = nullptr;
+    // Arm a tiled flip. Poll hw_scanout_pending, then retire with color_show on the same surface.
+    bool (*color_queue)(FbDev* self, const ColorSurf& s) = nullptr;
     bool (*color_show)(FbDev* self, const ColorSurf& s, bool vsync) = nullptr;
     // The CPU's view of r, once queued work on s is done. Without keep the CPU writes all of r, its old pixels are not
     // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.

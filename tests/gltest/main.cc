@@ -617,7 +617,7 @@ extern "C" int main(int argc, char** argv) {
         glDeleteProgram(prog);
         glDeleteShader(fs);
         const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-        if (renderer && strstr(renderer, "amd-")) {
+        if (renderer && (strstr(renderer, "amd-") || strstr(renderer, "nv-tesla"))) {
             probe_pixel("glsl_invert_fs", 500, 560, 0, 255, 255);
         } else {
             uint8_t px[4]{};
@@ -656,6 +656,7 @@ extern "C" int main(int argc, char** argv) {
                                              strstr(renderer, "matrox-g5") ||
                                              strstr(renderer, "intel-") ||
                                              strstr(renderer, "ati-") ||
+                                             strstr(renderer, "nv-tesla") ||
                                              strstr(renderer, "amd-"));
         if (hw_stencil) {
             probe_pixel("stencil_mask_in",  W / 2, H / 2, 0, 255, 0);

@@ -3663,8 +3663,8 @@ static void test_pipe(const Case& c) {
 
     // Two-sided colours: back colours linked ahead of the front block at BFC0, relinked when the flag drops.
     static const char vtwo[] = "attribute vec4 pos;\n"
-                               "void main() { gl_Position = pos; gl_FrontColor = vec4(1.0); gl_BackColor = vec4(0.5); }\n";
-    static const char ftwo[] = "void main() { gl_FragColor = gl_Color; }\n";
+                               "void main() { gl_Position = pos; gl_FrontColor = vec4(1.0); gl_BackColor = vec4(0.5); gl_TexCoord[0] = pos; }\n";
+    static const char ftwo[] = "void main() { gl_FragColor = gl_Color * gl_TexCoord[0]; }\n";
     auto* v2 = gpu::make<G::Shader>();
     auto* f2 = gpu::make<G::Shader>();
     auto* p2 = gpu::make<G::Program>();
@@ -3680,6 +3680,22 @@ static void test_pipe(const Case& c) {
     const uint32_t sem2 = s.st3[0x1904], ffc = sem2 & 0xff, bfc = sem2 >> 8 & 0xff, nr = sem2 >> 16 & 0xff;
     const bool two_ok = s.st3[0x1688] == 1 && nr == 4 && ffc == bfc + nr && (s.st3[0x1988] >> 8 & 0xff) == ffc &&
                         map_at(bfc) != map_at(ffc) && map_at(bfc) < 0x40 && map_at(ffc) < 0x40;
+    // GL_FLAT changes colour interpolation only. Texture coordinates now precede the front colours.
+    s2.fs_ir = &p2->fs;
+    for (int pass = 0; pass < 2; ++pass) {
+        s2.rs.flags |= abi::kPipeRsFlatShade;
+        ok = ok && b->pipe_draw_supported(b, s2, dr) && b->pipe_draw(b, s2, dr);
+        b->hw_wait_idle(b);
+        const uint32_t sem = s.st3[0x1904], ctrl = s.st3[0x1988];
+        CHECK(ok && (ctrl & 0xff) == 8 && (ctrl >> 16 & 0xff) == 4 && (sem & 0xff) == ffc + 4 &&
+                  (sem >> 8 & 0xff) == bfc && (sem >> 16 & 0xff) == 4 && map_at(bfc) != map_at(ffc + 4) &&
+                  reinterpret_cast<Prog*>(h2f)->variants.size() == 1 && !s.bad,
+              "flat colour with smooth texture coordinates: semantic %08x, interpolants %08x, %s", sem, ctrl, s.why);
+        s2.rs.flags &= ~abi::kPipeRsFlatShade;
+        ok = ok && b->pipe_draw(b, s2, dr);
+        b->hw_wait_idle(b);
+        CHECK(ok && s.st3[0x1904] == sem2 && (s.st3[0x1988] >> 16 & 0xff) == 8 && !s.bad, "smooth colour restored");
+    }
     s2.rs.flags &= ~abi::kPipeRsTwoSide;
     ok &= b->pipe_draw(b, s2, dr);
     b->hw_wait_idle(b);

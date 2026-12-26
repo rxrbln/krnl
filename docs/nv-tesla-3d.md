@@ -299,6 +299,13 @@ Part S below.
   Quake timedemo 67.7 to 109 fps. UNVERIFIED: the picture was not inspected on the monitor in this
   session; the flip waits on the CPU instead of being ordered on the GPU (a semaphore-gated base channel flip
   would remove the stall).
+- On GT218 the rendering fence protects the new frame. The EVO UPDATE notifier protects the previous frame
+  from early reuse, which otherwise causes pale bands on the EliteBook 8440p panel. Synchronous flips and
+  double-buffered clients wait for the notifier before returning. Fullscreen tiled GL swaps with vsync off
+  can instead use the server mailbox. The four buffers hold the displayed image, the armed UPDATE, the latest
+  waiting image and the current render target. Only the waiting image can be replaced. The server polls the
+  notifier and drains pending updates for readback, explicit vsync and teardown. On the 1600×900 60 Hz panel,
+  TyrQuake demo1 rendered at 95.5 fps with the mailbox and 59.9 fps with synchronous flips.
 - Compression (ZETA_COMP_ENABLE, storage type 0x128) and ZCULL are not used.
 - Raw copies of 16-byte texels to or from native 3D slices (glCopyImageSubData uses RGBA32_UINT views) run
   on M2MF in tiled mode, as Mesa `nv50_resource_copy_region` does. Slice to slice copies go through the
@@ -706,6 +713,11 @@ consecutive. `interp_ctrl = UMASK << 24 | nonflat << 16 | count` (X:1821-1834). 
 8..15. Perspective inputs: `w = rcp(interp linear v[pos.w])`, then `interp v[slot] * w` (Mesa FP prologue,
 N:1516-1518). `kFragCoord.y` = `y * c0[0x10] + c0[0x14]`, `kPointCoord.y` = `t * c0[0x18] + c0[0x1c]` (driver
 buffer layout in `g80_cg.h`).
+
+For GL_FLAT the rasterizer selects the provoking vertex. The fragment program must also read primary and
+secondary colours with flat interpolation. A perspective load would multiply the constant colour by W, making
+floors flash black or white in TyrQuake on GT218. The flat variant keeps smooth texture coordinates ahead of
+the colours, so FFC0 points to the first colour slot and can differ from the start of the fragment inputs.
 
 FP results (P:209-250): colour n component c in `$r(4n + c)`; depth in `$r(result_count - 1)` after the colours;
 `result_count = 4` without outputs. `fp_control`: `MULTIPLE_RESULTS 0x1` for more than one colour,

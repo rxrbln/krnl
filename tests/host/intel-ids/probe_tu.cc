@@ -1,6 +1,7 @@
 // Host test helper: the PCI driver tables of probe.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+#include "common/ring_client.h"
 #include "drivers/probe.cc"
 #include "ids.h"
 #include <stdio.h>
@@ -28,6 +29,7 @@ size_t intel_table(IntelEntry* out, size_t max) {
     return n;
 }
 Probe intel_dispatch(uint16_t device) { return intel_probe_for(device); }
+Probe nvidia_dispatch() { return probe_nv_pci; }
 uint32_t wc_mask(uint16_t vendor, uint16_t device, Probe probe) {
     abi::IoRing ring{};
     usr::ring_init(ring);

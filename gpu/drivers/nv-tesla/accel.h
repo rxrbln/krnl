@@ -94,6 +94,7 @@ struct Prog {
     uint32_t last_use = 0; // fence sequence of the last draw using the code
     bool evictable = false; // keeps its code (unrelocated) to upload again after an eviction; bytes 0 while evicted
     bool color0_all = false;
+    bool smooth_color = false; // a fragment colour input needs a different interpolator for GL_FLAT
     // In-driver TG4 / LODQ (shader::lower_gather_lodq): hardware unit u with gather_mask bit u samples unit
     // gather_src[u]'s texture with its nearest filtering copy; program c[lodq_cb] (0 = none) holds the LODQ
     // parameters of units [0, lodq_units). Seamless cube filtering: hardware unit u with seam_mask bit u reads
@@ -110,9 +111,10 @@ struct Prog {
     nv::ImgFmt img_key[32] = {}; // per IR image unit
     gpu::Vec<Prog*> img_variants;
     // Fragment program variants: colour results clamped per render target (blend shadows), antialiased line
-    // coverage (line_aa_fs); key clamp_unorm | clamp_snorm << 8 | broadcast targets << 16 | kVariantLineAa
+    // coverage (line_aa_fs); key clamp_unorm | clamp_snorm << 8 | broadcast targets << 16 | kVariantLineAa | kVariantFlat
     uint32_t variant_key = 0;
     gpu::Vec<Prog*> variants;
+    gpu::Vec<gpu::shader::TexBorder> borders; // GT218 integer border colours, indexed by IR unit
     uint32_t line_cb = 0; // program c[line_cb] (0 = none) holds the line_aa_params() constants
     // Vertex programs: geometry programs for antialiased lines (line_aa_gs), per flat output mask and provoking vertex
     struct LineGs {
@@ -122,6 +124,7 @@ struct Prog {
     gpu::Vec<LineGs> line_gs;
 };
 inline constexpr uint32_t kVariantLineAa = 1u << 24;
+inline constexpr uint32_t kVariantFlat = 1u << 25;
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
 // CPU-visible layout; `active` means the copy is newer and resolve() writes it back with a 2D copy.

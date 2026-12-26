@@ -101,6 +101,9 @@ constexpr size_t kGlShmBytes       = 65536u;
 constexpr size_t kGlShmBytes       = 4096u;
 #endif
 constexpr size_t kGlCsBytes        = kGlShmBytes - 128u;
+// Buffered draws whose vertex data travels in the command stream can fill
+// the default window several times per frame. Keep the inline array small.
+constexpr size_t kStreamWindow = 512u << 10;
 constexpr size_t kMaxReadBytes     = 16u << 20; // most the shared window grows to for reads
 constexpr size_t kDlBlockOps       = 128;
 
@@ -1654,6 +1657,19 @@ inline bool read_clamp(const GlContext& g) { return clamp_on(g.clamp_color[2], g
 inline bool read_has_depth(const GlContext& g) { return g.read_fbo ? g.rfb.depth : g.z_bo != 0u; }
 inline bool read_has_stencil(const GlContext& g) {
     return g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : g.z_bo != 0u && g.z_is_24s8;
+}
+
+// Compatibility contexts can stream client arrays inline on devices without shared vertex buffers.
+inline bool inline_arrays(const GlContext& g) {
+    return !g.core && has_glsl(g) && !(g.caps & abi::kDrmCapShmBuffer);
+}
+
+// Start the GPU with the usual small batch. While that submission is pending,
+// fill more of the other window before waiting for its reply.
+inline size_t cs_capacity(const GlContext& g) {
+    if (g.cs_pending && g.shm_buf && g.shm_bytes >= kStreamWindow && inline_arrays(g))
+        return kStreamWindow - 128u;
+    return kGlCsBytes;
 }
 
 inline uint8_t* cs_buf() {

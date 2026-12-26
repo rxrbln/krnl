@@ -525,7 +525,7 @@ bool shadow_copy(FbDev* self, const P::Surface& dst, const P::Rect& r, const P::
     return blit_draw(self, dst, r, src, c0, abi::PipeFilter::kNearest, 0xf);
 }
 
-bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask) {
+bool draw_shadowed(FbDev* self, P::State& st, const P::Draw& dr, uint32_t mask) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     P::State& ss = c.shadow_st;
@@ -572,6 +572,7 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
     const bool drawn = draw_ok(dev(self), ss, dr) && draw_checked(self, ss, dr);
     c.fp_clamp = 0;
     if (!drawn) return false;
+    st.so.vertices[0] = ss.so.vertices[0];
     for (uint32_t m = mask; m; m &= m - 1) {
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
         if (win[i].w && win[i].h && !shadow_copy(self, st.color[i], win[i], ss.color[i])) return false;
@@ -581,8 +582,8 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
 }
 
 // Resolve (Mesa nv50_blit_3d with a multisampled source): the samples are a rectangle (w << sx) x (h << sy), so the
-// bilinear filter at the corner shared by the 2 or 4 samples of a pixel averages them. Integer formats and
-// multisampled destinations take sample 0 (as Mesa without per-sample shading).
+// bilinear filter at the corner shared by the 2 or 4 samples of a pixel averages them. Integer resolves take
+// sample 0. Multisampled destinations receive each source sample under its own write mask.
 bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                 bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
@@ -610,13 +611,20 @@ bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
     const float kx = static_cast<float>(1u << ms.sx), ky = static_cast<float>(1u << ms.sy);
     const float ax = nearest ? 0.5f : 0.0f, ay = nearest && ms.sy ? 0.5f : 0.0f;
     const float fx = static_cast<float>(dr.x), fy = static_cast<float>(dr.y);
-    const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
-                         (mirror_x ? static_cast<float>(sr.x + sr.w) + fx : static_cast<float>(sr.x) - fx) * kx - ax,
-                         (mirror_y ? static_cast<float>(sr.y + sr.h) + fy : static_cast<float>(sr.y) - fy) * ky - ay};
-    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
-    P::Draw draw;
-    draw.count = 3;
-    return pipe_draw(self, st, draw);
+    const float bx = (mirror_x ? static_cast<float>(sr.x + sr.w) + fx : static_cast<float>(sr.x) - fx) * kx - ax;
+    const float by = (mirror_y ? static_cast<float>(sr.y + sr.h) + fy : static_cast<float>(sr.y) - fy) * ky - ay;
+    // A multisample conversion or mirror must preserve each sample, even when the texture uses nearest filtering.
+    const uint32_t n = dst.samples > 1 ? dst.samples : 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
+                             bx + static_cast<float>(i & ((1u << ms.sx) - 1)), by + static_cast<float>(i >> ms.sx)};
+        st.ms.mask = n > 1 ? 1u << i : ~0u;
+        st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
+        P::Draw draw;
+        draw.count = 3;
+        if (!pipe_draw(self, st, draw)) return false;
+    }
+    return true;
 }
 
 // Depth resolve to sample 0 (aspects in cmask of the colour view, as pipe_blit_region): the samples are read in their
@@ -689,9 +697,9 @@ bool ms_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, int64_t lo, int64_t
     return true;
 }
 
-// Multisampled depth copies within one format: M2MF moves the sample rectangle out to the linear staging buffer and
+// Multisampled depth and wide colour copies within one format: M2MF moves the sample rectangle out to the linear staging buffer and
 // back (Mesa nv50_resource_copy_region; the 2D engine traps in ZF32_X24S8 pages)
-bool ms_zs_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+bool ms_raw_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                 const MsShape& ms) {
     PipeCtx& c = ctx(d);
     const uint32_t bpp = P::fmt_info(src.fmt).bytes, line = (dr.w << ms.sx) * bpp, lines = dr.h << ms.sy;
@@ -728,8 +736,8 @@ bool ms_copy(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Sur
     if (dst.samples != src.samples || !ms_shape(src.samples, ms) || dv == ~0ull || sv == ~0ull ||
         (zs && (dst.fmt != src.fmt || mx || my)))
         return no(d, "multisampled to multisampled blit dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-    if (zs) return ms_zs_copy(d, dst, dr, src, sr, ms);
-    if (dst.fmt != src.fmt || !fmt || mx || my) return ms_resolve(self, dst, dr, src, sr, mx, my);
+    if (zs || (!fmt && dst.fmt == src.fmt && !mx && !my)) return ms_raw_copy(d, dst, dr, src, sr, ms);
+    if (dst.fmt != src.fmt || mx || my) return ms_resolve(self, dst, dr, src, sr, mx, my);
     const uint64_t dva = ms_va(d, dst), sva = ms_va(d, src);
     if (!dva || !sva) return no(d, "multisampled view");
     const Surf2d ds{dva, 0, dst.width << ms.sx, dst.height << ms.sy, true, fmt};
@@ -1011,10 +1019,19 @@ bool color_layout(FbDev* self, fb::ColorSurf& s) {
     return s.pitch / 64 <= 0x3ff || !shown;
 }
 
+bool color_queue(FbDev* self, const fb::ColorSurf& s) {
+    Device& d = dev(self);
+    if (s.tiling != kTiled || !s.shows || !in_fb(d, s.vram_off, s.bytes)) return false;
+    if (!fence_wait(d, fence_emit(d))) return false;
+    return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, false, true);
+}
+
 bool color_show(FbDev* self, const fb::ColorSurf& s, bool vsync) {
     Device& d = dev(self);
     if (s.tiling != kTiled || !s.shows || !in_fb(d, s.vram_off, s.bytes)) return false;
-    (void)fence_wait(d, fence_emit(d)); // the display reads it once the queued rendering is done
+    // Retiring the armed surface must not wait for subsequent rendering.
+    const bool armed = d.disp && d.disp->flip_pending && d.disp->surf == d.scanout_vram + s.vram_off && d.disp->blocks == s.pitch / 64;
+    if (!armed && !fence_wait(d, fence_emit(d))) return false;
     return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, vsync);
 }
 

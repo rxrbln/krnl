@@ -156,6 +156,7 @@ struct PipeCtx {
     HwQuery* prims[kCounters]{}; // open counter intervals (kPrimsGenerated, kPrimsWritten, statistics), counted per draw
     HwQuery* cs_query = nullptr; // open kCsInvocations interval
     bool samplecnt = false; // SAMPLECNT_ENABLE as last emitted
+    QSlot so_count[2]{}; // STRMOUT primitive counters before and after a capture without a client query
     bool so_on = false;      // STRMOUT_ENABLE as last emitted
     bool so_written = false; // stream output since the last SERIALIZE: later fetches wait for it
     gpu::Vec<P::StreamDecl> so_decl; // captured outputs STRMOUT_MAP was emitted for
@@ -314,7 +315,7 @@ template <class W> void emit_ms(W& pb, const P::State& st, uint32_t ms_mode) {
 
 // pipe_state.cc
 Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const nv::ImgFmt* img = nullptr,
-                  uint32_t clamp = 0);
+                  uint32_t clamp = 0, bool flat = false);
 Prog* null_fs(Device& d);
 Prog* clear_vp(Device& d);
 Prog* blit_vp(Device& d);
@@ -387,7 +388,7 @@ void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spi
                uint32_t lines);
 bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b);
 uint32_t shadow_mask(const P::State& st);
-bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask);
+bool draw_shadowed(FbDev* self, P::State& st, const P::Draw& dr, uint32_t mask);
 bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                abi::PipeFilter filter, bool mirror_x, bool mirror_y);
 uint64_t pipe_tex_size(FbDev* self, const P::Texture& t);
@@ -399,6 +400,7 @@ bool pipe_tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t la
 bool pipe_tex_copy(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, const P::Rect& r, uint32_t aspect,
                    uint64_t vram_off, uint32_t pitch, bool to_mem);
 bool color_layout(FbDev* self, fb::ColorSurf& s);
+bool color_queue(FbDev* self, const fb::ColorSurf& s);
 bool color_show(FbDev* self, const fb::ColorSurf& s, bool vsync);
 bool color_cpu_begin(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out);
 void color_cpu_end(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool written);

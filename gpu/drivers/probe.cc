@@ -385,6 +385,8 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
     if (probe == probe_amd_juniper_pci) q.aux[1] = 1u; // BAR0 VRAM only. BAR2 holds device registers.
     if (probe == probe_3dfx_voodoo_pci) q.aux[1] = 1u << 1; // BAR0 registers, BAR1 the frame buffer with the ring
+    // NVIDIA BAR0 contains ordered MMIO, including repeated writes to the PGRAPH context program port.
+    if (probe == probe_nv_pci) q.aux[1] = 1u << 1;
     if (probe == probe_nv_nv1_pci) q.aux[1] = 0u; // NV1 BAR0: registers, channel FIFO and VRAM in one, uncached
     if (probe == probe_powervr_kyro_pci) q.aux[1] = 1u; // KYRO BAR0 VRAM, BAR1 registers
     if (probe == probe_intel_i740_pci) q.aux[1] = 1u; // i740 BAR0 local memory, BAR1 registers

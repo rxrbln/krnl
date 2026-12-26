@@ -269,10 +269,10 @@ void flush_cs(bool wait, uint32_t* dropped) {
     g.cs_pos = 0u;
 }
 
-// Larger commands than kGlCsBytes travel alone; their sender has grown the window.
+// Commands larger than the batch limit travel alone after their sender grows the window.
 void cs_reserve(size_t bytes) {
     if (ctx().imm_pending) glsl_imm_flush();
-    if (ctx().cs_pos + bytes > kGlCsBytes) flush_cs();
+    if (ctx().cs_pos + bytes > cs_capacity(ctx())) flush_cs();
 }
 
 void cs_push(uint32_t v) {

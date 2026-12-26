@@ -14,5 +14,6 @@ struct IntelEntry {
 };
 size_t intel_table(IntelEntry* out, size_t max);
 Probe intel_dispatch(uint16_t device); // probe.cc intel_probe_for()
+Probe nvidia_dispatch();
 uint32_t wc_mask(uint16_t vendor, uint16_t device, Probe probe); // map_and_probe()'s write-combining BARs
 } // namespace fb

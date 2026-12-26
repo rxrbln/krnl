@@ -1039,4 +1039,50 @@ const char* same_consts(Lir& L) {
     return nullptr;
 }
 
+// Keep independent texture fetches in flight together. Pull each fetch and its contiguous
+// coordinate setup over independent multiply/adds, before assigning physical registers.
+void early_tex(Lir& L) {
+    // Only unpredicated long forms with a single register destination. Exclude
+    // join/exit, condition writes, output stores and precolored register aliases.
+    auto plain = [&](const LInst& i) {
+        if (i.kind != Kind::kNormal || i.defs != 1 || i.imp_n || i.slot[0].v == kNoV ||
+            (lo(i.bits) & 3) != 1 || (hi(i.bits) & 0x4bu) || g80::predicated(i.bits)) return false;
+        for (const Ref& r : i.slot)
+            if (r.v != kNoV && L.vregs[r.v].fixed >= 0) return false;
+        return true;
+    };
+    for (size_t end = 0; end < L.code.size(); ++end) {
+        const LInst& tex = L.code[end];
+        if (!plain(tex) || !tex.partial || lo(tex.bits) >> 28 != 0xf || (hi(tex.bits) & 0x80000000u)) continue;
+        // Bound both the setup group and the distance moved to limit register pressure.
+        size_t start = end;
+        while (start && end - start < 8) {
+            const LInst& i = L.code[start - 1];
+            if (!plain(i) || (i.bits != g80::mov(0, 0) && lo(i.bits) >> 28 != 8)) break;
+            --start;
+        }
+        size_t at = start;
+        while (at && start - at < 12) {
+            const LInst& a = L.code[at - 1];
+            const uint32_t op = lo(a.bits) >> 28;
+            if (!plain(a) || a.partial || (op != 0xc && op != 0xe) || (hi(a.bits) & 0xe0000000u)) break;
+            // Check RAW, WAR and WAW on whole tuples, including partial writes.
+            bool dep = false;
+            for (size_t j = start; j <= end; ++j) {
+                const LInst& b = L.code[j];
+                for (unsigned k = 0; k < kSlots; ++k)
+                    dep |= a.slot[0].v == b.slot[k].v || b.slot[0].v == a.slot[k].v;
+            }
+            if (dep) break;
+            --at;
+        }
+        if (at == start) continue;
+        for (size_t j = start; j <= end; ++j) {
+            const LInst tmp = L.code[j];
+            for (size_t k = j; k > at; --k) L.code[k] = L.code[k - 1];
+            L.code[at++] = tmp;
+        }
+    }
+}
+
 } // namespace fb::nvt::cg
