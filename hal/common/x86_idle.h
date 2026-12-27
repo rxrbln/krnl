@@ -107,6 +107,15 @@ public:
         return true;
     }
 
+    // The caller has verified an independent PIT wake source and PM timer.
+    // Keep the 1 us firmware entry behind HLT and amortize I/O port access.
+    bool add_banias_c2(const IdleStateSpec& s) {
+        if (count_ != 1 || !s.deep || s.method != IdleStateSpec::kIoPort || s.arg != 0x814 ||
+            s.name[0] != 'C' || s.name[1] != '2' || s.name[2] || s.latency_us != 1) return false;
+        add("C2", Kind::kIoPort, s.arg, 20, 1000);
+        return true;
+    }
+
     bool get(uint32_t i, IdleState* out) const {
         if (i >= __atomic_load_n(&count_, __ATOMIC_ACQUIRE)) return false;
         *out = states_[i].info;

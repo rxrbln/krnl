@@ -91,8 +91,10 @@ bool FirmwarePerf::load_pss(const Processors& processors, const acpi::Fadt& fadt
     cpc_.clear();
     states_.clear();
     collect(processors);
-    if (cpus_.empty() || acpi_.eval(path(cpus_[0]), "_PCT") != 0 || !parse_pct(acpi_.reply(), control_, status)) return false;
-    if (acpi_.eval(path(cpus_[0]), "_PSS") != 0 || !parse_pss(acpi_.reply(), states_)) return false;
+    if (cpus_.empty() || acpi_.eval(path(cpus_[0]), "_PCT") != 0) return false;
+    if (!parse_pct(acpi_.reply(), control_, status)) return problem_ = "invalid _PCT", false;
+    if (acpi_.eval(path(cpus_[0]), "_PSS") != 0 || !parse_pss(acpi_.reply(), states_))
+        return problem_ = "no usable _PSS states", false;
     how_ = pstate_method(facts, control_, status, states_.data(), states_.size());
     if (how_ == PStateMethod::kNone) return problem_ = "the registers of _PCT do not suit this CPU", false;
     if (!facts.steady_clock) return problem_ = "the clock of the kernel depends on the speed", false;

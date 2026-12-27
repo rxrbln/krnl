@@ -227,7 +227,7 @@ struct CpuModel {
     }
 };
 
-bool selected(CpuModel m, const char* cmdline) {
+bool selected(CpuModel m, const char* cmdline, uint32_t cpus = 2) {
     hal::HpetState hpet{};
     hpet.active = true;
     const hal::PmTimerState pm{};
@@ -235,12 +235,16 @@ bool selected(CpuModel m, const char* cmdline) {
     hal::x86::TscRefClock clock{hw};
     hal::x86::CpuidSource src{};
     src.cpuid = CpuModel::cpuid, src.ctx = &m;
-    const bool use = hal::x86::use_cycles_ref(clock, hw, src, cmdline, 2);
+    const bool use = hal::x86::use_cycles_ref(clock, hw, src, cmdline, cpus);
     CHECK(source_is(clock, use || !strcmp(cmdline, "notsc") ? "hpet" : "hpet, cycle counter not invariant"));
     return use;
 }
 
 void test_selection() {
+    CHECK(!selected({0x00695, 0}, "", 1)); // Banias and Dothan change TSC rate with SpeedStep
+    CHECK(!selected({0x006D8, 0}, "", 1));
+    CHECK(selected({0x00695, 0}, "tsc", 1));
+    CHECK(selected({0x00683, 0}, "", 1));  // Pentium III
     CHECK(selected({0x106C2, 0}, ""));       // Atom Z530
     CHECK(!selected({0x106C2, 0}, "notsc"));
     CHECK(selected({0x006FB, 0}, ""));       // Core 2

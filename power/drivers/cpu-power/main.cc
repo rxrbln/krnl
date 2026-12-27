@@ -8,6 +8,7 @@
 #include "power/cpu/firmware.h"
 #include "power/cpu/idle.h"
 #include "user/common/klog.h"
+#include "user/common/cmdline.h"
 #include "user/common/read_all.h"
 
 KRNL_MOD_NAME("cpu-power-drv");
@@ -273,6 +274,10 @@ bool clock_is_steady(abi::IoRing& ring, const power::CpuFacts& facts) {
     for (size_t i = 0; i + 8 < acpi.size(); ++i) if (!__builtin_memcmp(acpi.data() + i, "hpet_hz=", 8)) return true;
     return false;
 #else
+#if defined(__i386__)
+    // Do not change a variable-rate clock when the user forced TSC.
+    if (!facts.steady_tsc && usr::cmdline_has(ring, "tsc")) return false;
+#endif
     (void)ring, (void)facts;
     return true;
 #endif
