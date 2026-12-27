@@ -471,14 +471,35 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 // Finds an interrupt that returns at once although every driver has seen it, as with a wrong route or polarity.
 void irq_look_for_stray(uint32_t irq, IrqLine& line) {
+    if (line.retry_tick && g_timer_ticks >= line.retry_tick) {
+        line.retry_tick = 0;
+        line.limited = false;
+        line.stray = line.fires = 0;
+    }
     if (!line.routed || line.limited || ++line.fires % kIrqLookEvery != 0) return;
-    if (!irq_without_source(irq)) {
+    bool unknown;
+    const bool quiet = irq_without_source(irq, unknown);
+    // On a shared ISA-range INTx line, some functions predate PCI 2.3.
+    // Never disable those devices. If no reporting function was active
+    // for 1024 interrupts in 60 ms, try the normal rate again after 1 s.
+    const bool legacy = unknown && irq < 16 && line.claims.size() > 1 && line.msi == kMsiNone;
+    if (!quiet && !legacy) {
         line.stray = 0;
         return;
     }
     if (line.stray++ == 0) line.stray_tick = g_timer_ticks;
     if (line.stray < kIrqStrayLooks) return;
     line.stray = 0;
+    if (legacy) {
+        if (g_timer_ticks - line.stray_tick > 6) return;
+        line.limited = true;
+        line.retry_tick = g_timer_ticks + 100;
+        if (!line.legacy_logged)
+            kwrite("[kern] irq %u: shared INTx storm, no visible source, %u interrupts sampled in %u ticks, retry in 1 s\n",
+                   irq, kIrqLookEvery * kIrqStrayLooks, static_cast<uint32_t>(g_timer_ticks - line.stray_tick));
+        line.legacy_logged = true;
+        return;
+    }
     if (g_timer_ticks - line.stray_tick > kIrqStrayTicks) return;
     line.limited = true;
     kwrite("[kern] irq %u: never ends, now opened every %u ms only\n", irq, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
