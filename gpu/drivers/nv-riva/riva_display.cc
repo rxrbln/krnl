@@ -45,11 +45,6 @@ namespace {
 
 uint32_t max_clock(const RivaDev* d) { return d->chipset == 0x04 ? 250000 : d->chipset == 0x05 ? 300000 : 350000; }
 
-uint32_t pll_khz(uint32_t pll, uint32_t crystal) {
-    const uint32_t m = pll & 0xffu, n = pll >> 8 & 0xffu, p = pll >> 16 & 0x0fu;
-    return m ? (n * crystal / m) >> p : 0;
-}
-
 // Low water mark and burst of the CRTC FIFO: the simulations of the X driver (xf86-video-nv nv_hw.c), without video
 // overlay on NV4 and with it on NV10; valid false keeps the registers as they are
 struct Arb {
@@ -141,7 +136,7 @@ bool riva_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     if (!vclk) return false;
     riva_wait_idle(self);
 
-    const uint32_t mclk = pll_khz(rd(d, kPramdacMpll), d->crystal), nvclk = pll_khz(rd(d, kPramdacNvpll), d->crystal);
+    const uint32_t mclk = riva_pll_khz(rd(d, kPramdacMpll), d->crystal), nvclk = riva_pll_khz(rd(d, kPramdacNvpll), d->crystal);
     const uint32_t cfg1 = rd(d, kPfbCfg1), bpp = cpp * 8;
     const bool wide = rd(d, kPextdevBoot0) & 0x10u;
     Arb arb;

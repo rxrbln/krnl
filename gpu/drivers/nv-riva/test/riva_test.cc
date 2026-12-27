@@ -27,6 +27,7 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 
 static emu::Card g_emu;
 static emu::Nv3Card g_emu3;
+static bool g_drop_native_pitch = false;
 static bool g_nv03 = false; // the registers are g_emu3's
 static emu::DdcSlave g_ddc; // the monitor on the DDC lines
 static emu::Celsius g_celsius;
@@ -48,6 +49,7 @@ uint8_t r8(uintptr_t base, uintptr_t off) {
 }
 void w8(uintptr_t base, uintptr_t off, uint8_t v) {
     const auto at = static_cast<uint32_t>(base + off - kRegs);
+    if (g_drop_native_pitch && at == kPrmcio + 0x3d5 && g_emu.cr_i == 0x13 && v == 0xc0) return;
     g_nv03 ? g_emu3.write8(at, v) : g_emu.write8(at, v);
 }
 } // namespace fb::riva
@@ -141,7 +143,7 @@ bool env_noted_nv04(const P::Fixed& f, uint32_t units) {
     return constant[0] && constant[1] && argb(f.unit[0].env.constant) != argb(f.unit[1].env.constant);
 }
 
-void open_card() {
+void open_card(const abi::PciDevInfo* panel = nullptr) {
     g_nv03 = g_chipset == 0x03;
     if (g_nv03) return open_nv3();
     g_emu = emu::Card{};
@@ -166,11 +168,17 @@ void open_card() {
     R::RivaDev& d = g_riva;
     d = R::RivaDev{};
     d.regs = R::kRegs, d.chipset = g_chipset, d.vram = kVram, d.crystal = 13500, d.has_3d = true;
-    d.push_off = kVram - R::kRaminReserve - R::kPushBytes, d.scratch_off = d.push_off - R::kScratchBytes, d.cursor_off = d.scratch_off - R::kCursorBytes;
+    d.push_off = kVram - R::kRaminReserve - R::push_bytes(&d), d.scratch_off = d.push_off - R::kScratchBytes, d.cursor_off = d.scratch_off - R::kCursorBytes;
     d.bar1 = kVram;
     if (const uint32_t hz = R::kelvin_hierz_bytes(&d)) d.hierz_off = (d.cursor_off - hz) & ~4095u;
     d.base.name = "nv-riva", d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data());
     d.base.mode_missing = count_note;
+    if (panel) {
+        g_emu.reg[R::kPramdacVpll / 4] = 0x123456;
+        g_emu.cr[0x28] = 0x83;
+        check(R::adopt_panel(&d, *panel), "NV28M firmware mode");
+        return;
+    }
     R::init_card(&d, 0);
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.set_depth(32);
     g_rig.name = card_name(), g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 2;
@@ -275,6 +283,74 @@ std::vector<uint8_t> edid_1024x768() {
     for (int i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + e[i]);
     e[127] = static_cast<uint8_t>(-sum);
     return e;
+}
+
+void test_panel() {
+    abi::PciDevInfo p{};
+    p.fb_boot_bar = 1, p.fb_boot_bpp = 32, p.fb_boot_pitch = 4096;
+    p.fb_boot_width = 1024, p.fb_boot_height = 768, p.bar[1].map_size = vram_size();
+    open_card(&p);
+    auto& b = g_riva.base;
+    check(b.width == 1024 && b.height == 768 && b.pitch == 4096 && b.fb_bytes == (3u << 20), "preserved VBE size");
+    check(!b.hw_set_mode && !b.hw_set_scanout && b.hw_2d_accel && b.hw_3d_accel, "fixed scanout with acceleration");
+    fb::ColorSurf c;
+    c.fmt = PipeFmt::kB8G8R8A8Unorm, c.width = 1024, c.height = 768;
+    check(!b.color_layout(&b, c) && !b.color_show(&b, c, false), "linear presentation on fixed scanout");
+    c.width = 512;
+    check(b.color_layout(&b, c) && !c.shows, "offscreen tiles remain available");
+    check(b.hw_fill_rect(&b, 0, 1024, 3, 2, 5, 4, 0x123456), "panel fill");
+    R::riva_wait_idle(&b);
+    check(b.pixels[2 * 1024 + 3] == 0x123456 && !g_riva.lockups, "panel fill completed");
+    check(g_emu.cr[0x28] == 0x83 && g_emu.reg[R::kPramdacVpll / 4] == 0x123456, "kept panel routing and VPLL");
+    constexpr unsigned fp = 0x682800 / 4;
+    g_emu.reg[fp] = 1199, g_emu.reg[fp + 1] = 1234, g_emu.reg[fp + 8] = 1919, g_emu.reg[fp + 9] = 2183;
+    g_emu.reg[fp + 18] = 0x10100000;
+    g_emu.cr[0x11] = 0x89, g_emu.cr[0x33] = 0x31;
+    g_emu.cr[0x53] = 0x0a, g_emu.cr[0x54] = 2;
+    check(!R::native_panel(&g_riva), "reject untied heads");
+    g_emu.cr[0x44] = 7;
+    g_riva.bar1 = 3u << 20;
+    check(!R::native_panel(&g_riva), "reject native scanout beyond BAR1");
+    g_riva.bar1 = vram_size();
+    g_emu.reg[fp + 8] = 1679;
+    check(!R::native_panel(&g_riva) && b.width == 1024, "leave other LCD timings alone");
+    g_emu.reg[fp + 8] = 1919;
+    uint8_t old_cr[256];
+    memcpy(old_cr, g_emu.cr, sizeof(old_cr));
+    g_drop_native_pitch = true;
+    check(!R::native_panel(&g_riva) && b.width == 1024 && b.pitch == 4096 && !memcmp(old_cr, g_emu.cr, sizeof(old_cr)),
+          "restore the complete VBE raster after a rejected pitch");
+    g_drop_native_pitch = false;
+    g_emu.reg[fp + 0x8c / 4] = 0x10000887;
+    check(!R::native_panel(&g_riva) && !memcmp(old_cr, g_emu.cr, sizeof(old_cr)) && g_emu.reg[fp + 18] == 0x10100000,
+          "reject stale 1024-pixel source even with correct pitch");
+    g_emu.reg[fp + 0x8c / 4] = 0x10001000;
+    check(R::native_panel(&g_riva) && b.width == 1920 && b.height == 1200 && b.pitch == 7680 && b.fb_bytes == 9216000, "native WUXGA");
+    check(g_emu.cr[1] == 239 && g_emu.cr[0x12] == 0xaf && g_emu.cr[0x13] == 0xc0 && (g_emu.cr[0x19] & 0xe0) == 0x60, "native raster and stride");
+    check((g_emu.cr[0x11] & 0x80) && g_emu.cr[0x33] == 0x31 && !g_emu.cr[0x53] && !g_emu.cr[0x54] &&
+          g_emu.reg[fp + 18] == 0x10100200 &&
+          g_emu.reg[R::kPramdacVpll / 4] == 0x123456, "unlock native timings, preserve routing, protection and clock");
+    fb::ColorSurf back{};
+    back.width = 1920, back.height = 1200, back.fmt = PipeFmt::kB8G8R8A8Unorm;
+    check(!b.color_layout(&b, back), "linear WUXGA back buffer");
+    check(b.hw_depth24 && b.hw_set_scanout && !b.hw_set_mode, "WUXGA linear flips and Z24S8");
+    const uint32_t page = 1920 * 1200 * 4;
+    check(b.hw_set_scanout(&b, page, false) && g_emu.reg[0x602800 / 4] == page &&
+          g_emu.reg[R::kPcrtcStart / 4] == 0 && g_emu.reg[0x602804 / 4] == 2, "flip only the LCD head");
+    check(!b.hw_set_scanout(&b, page + 1, false) && !b.hw_set_scanout(&b, ~31u, false), "reject invalid scanout");
+    g_riva.bar1 = page;
+    check(!b.hw_set_scanout(&b, page, false) && g_emu.reg[0x602800 / 4] == page, "check panel aperture");
+    g_riva.bar1 = vram_size();
+    check(b.hw_set_scanout(&b, 0, true) && !g_riva.scan_off && !g_emu.reg[0x602800 / 4], "restore console page");
+    check(b.hw_fill_rect(&b, 0, 1920, 1919, 1199, 1, 1, 0xabcdef), "native last pixel");
+    R::riva_wait_idle(&b);
+    check(b.pixels[1920 * 1200 - 1] == 0xabcdef && !g_riva.lockups, "native full extent");
+    p.fb_boot_off = 4096;
+    check(!R::adopt_panel(&g_riva, p), "reject nonzero offset");
+    p.fb_boot_off = 0, p.fb_boot_pitch = 2048;
+    check(!R::adopt_panel(&g_riva, p), "reject short row");
+    p.fb_boot_pitch = 4096, p.bar[1].map_size = 1u << 20;
+    check(!R::adopt_panel(&g_riva, p), "reject truncated aperture");
 }
 
 // EDID through DDC, the preferred mode, the screen formats and the extended CRTC registers, flips
@@ -520,6 +596,103 @@ void test_zcomp() {
     g_rig.finish();
 }
 
+// Copy a subrectangle from a padded framebuffer into a swizzled texture.
+// Use distinct channels and leave a border to catch coordinate and clipping errors.
+void test_rect_copy() {
+    open_card();
+    g_where = "NV28 rectangle copy";
+    check(R::ring_words(&g_riva) + 1 == (256u << 10) / 4, "NV28 push buffer size");
+    const fb::nv04::Target2d from{kColorAt, 256, 4}, to{kTexAt, 512, 4};
+    g_emu.store(kColorAt, 0x12345678, 4);
+    g_emu.store(kTexAt, 0xffffffff, 4);
+    check(fb::nv04::copy_2d(&g_riva, to, 0, 0, from, 0, 0, 1, 1), "full mask copy");
+    check(fb::nv04::fill_2d(&g_riva, to, 0, 0, 1, 1, 0xabcdef01, 0xff00ff00), "masked fill after copy");
+    g_rig.finish();
+    check(g_emu.load(kTexAt, 4) == 0xab34ef78, "copy restored masked ROP");
+    P::Surface src{}, dst{};
+    src.fmt = dst.fmt = PipeFmt::kB8G8R8A8Unorm;
+    src.width = 80, src.height = 48, src.pitch = 384;
+    src.mem = {kColorAt, src.pitch * src.height};
+    dst.width = dst.tex_width = 64, dst.height = dst.tex_height = 32;
+    dst.mem = {kTexAt, dst.width * dst.height * 4};
+    const P::Rect sr{9, 7, 51, 23}, dr{4, 5, sr.w, sr.h};
+    auto pixel = [](uint32_t x, uint32_t y) { return (x + y) << 24 | x << 16 | y << 8 | (x ^ y); };
+    for (uint32_t y = 0; y < src.height; ++y)
+        for (uint32_t x = 0; x < src.width; ++x) g_emu.store(kColorAt + y * src.pitch + x * 4, pixel(x, y), 4);
+    for (bool flip : {false, true}) {
+        std::fill_n(g_emu.vram.begin() + kTexAt, dst.mem.size, 0x5a);
+        const auto before = g_emu.triangles;
+        check(dev()->pipe_blit(dev(), dst, dr, src, sr, abi::PipeFilter::kNearest, false, flip), "rectangle copy, flip %u", unsigned(flip));
+        g_rig.finish();
+        check(g_emu.triangles == before + 2, "rectangle copy did not draw two triangles");
+        uint32_t errors = 0;
+        for (uint32_t y = 0; y < dst.height; ++y)
+            for (uint32_t x = 0; x < dst.width; ++x) {
+                const uint32_t dx = x - dr.x, dy = y - dr.y;
+                const uint32_t expected = dx < dr.w && dy < dr.h ? pixel(sr.x + dx, sr.y + (flip ? dr.h - 1 - dy : dy)) : 0x5a5a5a5au;
+                if (g_emu.load(kTexAt + 4 * emu::Card::swz(dst.width, dst.height, x, y), 4) != expected) ++errors;
+            }
+        check(!errors, "rectangle copy, flip %u: %u incorrect texels", unsigned(flip), errors);
+    }
+}
+
+void test_object_draw() {
+    open_card();
+    P::Fixed f;
+    std::unique_ptr<P::State> st(new_state(f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    st->vp = {0, 0, kW, kH, 0, 1};
+    float pos[][3] = {{-1,-1,0}, {0,-1,0}, {-1,0,0}, {0,0,0}, {1,0,0}, {0,1,0}};
+    st->nattrib = 1, st->attrib[0] = {abi::kFixedPosition, 0, PipeFmt::kR32G32B32Float, 0};
+    st->vb[0] = {{reinterpret_cast<uintptr_t>(pos), sizeof(pos)}, 12, 0};
+    st->attrib_value[abi::kFixedColor][0] = st->attrib_value[abi::kFixedColor][3] = 0x3f800000;
+    P::Draw draw;
+    draw.count = 6;
+    fb::tnl::Cursor at;
+    uint32_t budget = 4;
+    check(fb::tnl::draw(dev(), *st, draw, at, budget) == fb::tnl::Result::kMore && at.pos == 3, "split at triangle");
+    check(fb::tnl::draw(dev(), *st, draw, at, budget) == fb::tnl::Result::kDone && !budget, "resume triangle");
+    g_rig.finish();
+    check(g_riva.transformed == 6 && !g_riva.host_vertices, "object-space vertices");
+    auto pixel = [](unsigned x, unsigned y) { return g_emu.load(kColorAt + 4 * (y * kW + x), 4); };
+    check(pixel(20, 20) == 0xffff0000 && pixel(180, 120) == 0xffff0000 && !pixel(300, 20), "projected triangles");
+    fb::tnl::forget(*st);
+
+    // Compare the indexed display-list layout with the ordinary fetch, including a short record.
+    float packed[][7] = {{1,2,3,1,0,0,1}, {4,5,6,1,0,1,0}, {7,8,9,1,1,0,0}};
+    uint16_t indices[] = {0,1,0,2};
+    f.light_flags = abi::kPipeLtEnable;
+    st->attrib[0].fmt = PipeFmt::kR32G32B32A32Float;
+    st->nattrib = 2, st->attrib[1] = {abi::kFixedNormal, 0, PipeFmt::kR32G32B32Float, 16};
+    st->vb[0] = {{reinterpret_cast<uintptr_t>(packed), sizeof(packed)-4}, 28, 0};
+    st->ib.mem = {reinterpret_cast<uintptr_t>(indices), sizeof(indices)};
+    st->ib.index_bytes = 2;
+    draw.indexed = true, draw.first = 1, draw.count = 3;
+    at = {}, budget = 3;
+    auto saved = dev()->draw_object;
+    static bool seen;
+    seen = false;
+    dev()->draw_object = [](fb::FbDev*, const P::State&, const fb::tnl::ObjectDraw& b) {
+        seen = true;
+        check(b.xyzw_normal && b.index16 && b.records == 2, "two complete packed vertices");
+        for (unsigned i = 0; i < 3; ++i) {
+            fb::tnl::ObjectVertex v;
+            b.fetch(b.context, i, v);
+            const auto id = abi::rd_le16(b.index16 + 2*i);
+            if (id >= b.records) check(i == 2 && v.position[0] == 7 && v.normal[0] == 0, "partial normal fallback");
+            else {
+                const auto* src = b.xyzw_normal + 28*id;
+                check(!__builtin_memcmp(src, v.position, 16) && !__builtin_memcmp(src+16, v.normal, 12) &&
+                      b.argb == v.argb, "packed vertex matches fetch");
+            }
+        }
+        return true;
+    };
+    check(fb::tnl::draw(dev(), *st, draw, at, budget) == fb::tnl::Result::kDone && seen, "packed draw");
+    dev()->draw_object = saved;
+    fb::tnl::forget(*st);
+}
+
 // NV2x: NV25 keeps its hierarchical depth buffer below the cursor, every depth draw points HIERZ at it, and depth
 // targets whose pitch (width aligned to 128) × rows overflow it decline; NV20 has none and draws them
 void test_hierz() {
@@ -600,7 +773,7 @@ int main(int argc, char** argv) {
     const char* only = getenv("RIVA_ONLY"); // chipset of the cards alone
     g_chipset = 0x05;
     run("PLL", test_pll, false), run("NV03 PLL", test_pll_nv3, false);
-    for (const uint32_t chipset : {0x03u, 0x05u, 0x10u, 0x11u, 0x17u, 0x20u, 0x25u}) {
+    for (const uint32_t chipset : {0x03u, 0x05u, 0x10u, 0x11u, 0x17u, 0x20u, 0x25u, 0x28u}) {
         g_chipset = chipset;
         if (only && strtoul(only, nullptr, 16) != chipset) continue;
         auto pictures = [rounds] { test_pictures(rounds); };
@@ -610,6 +783,11 @@ int main(int argc, char** argv) {
             run("probe", test_probe_nv3), run("DMA", test_dma_nv3), run("upload", test_upload_nv3), run("levels", test_levels_nv3);
             run("2D", twod), run("pictures", pictures), run("largest level", test_max_lod_nv3);
             continue;
+        }
+        if (chipset == 0x28) {
+            run("firmware panel", test_panel, false);
+            run("object draw", test_object_draw, false);
+            run("rectangle copy", test_rect_copy, false);
         }
         run("display", test_display, false), run("notes", test_notes, false), run("push buffer wrap", test_wrap, false);
         run("tile regions", [] { test_tiles(); }, false), run("Z compression", test_zcomp, false);

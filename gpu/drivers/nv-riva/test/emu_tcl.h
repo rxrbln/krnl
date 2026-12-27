@@ -49,7 +49,8 @@ template <class D> struct Tcl {
 
     // DMA objects of textures and the render target; others of the class
     void dma(uint32_t mth, uint32_t at) {
-        const bool vram_dma = (c->inst(at) & 0x00033fffu) == 0x3000 && c->inst(at + 4) + 1 == c->vram.size();
+        const uint32_t descriptor = c->chipset >= 0x20 ? 0x303du : 0x3000u;
+        const bool vram_dma = (c->inst(at) & 0x00033fffu) == descriptor && c->inst(at + 4) + 1 == c->vram.size();
         if (!vram_dma) return fail("3D DMA object at %x for method %x", at, mth);
         if (mth == TC::kDmaTex0 || mth == TC::kDmaTex1) dma_tex = true;
         else if (mth == TC::kDmaColor) dma_color = true;

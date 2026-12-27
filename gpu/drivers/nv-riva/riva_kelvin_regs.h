@@ -51,6 +51,10 @@ constexpr uint32_t tex_enable(uint32_t u) { return 0x1b0c + 0x40 * u; }
 constexpr uint32_t tex_filter(uint32_t u) { return 0x1b14 + 0x40 * u; }
 constexpr uint32_t tex_border(uint32_t u) { return 0x1b24 + 0x40 * u; }
 
+constexpr uint32_t tex_npot_pitch(uint32_t u) { return tex_offset(u) + 0x10; }
+constexpr uint32_t tex_npot_size(uint32_t u) { return tex_offset(u) + 0x1c; }
+constexpr uint32_t kTfA8R8G8B8Rect = 0x12;
+
 // Method values
 constexpr uint32_t kRtZ24S8 = 0x20;
 constexpr uint32_t kRtLog2WShift = 16, kRtLog2HShift = 24; // swizzled targets, as NV2A and NV30 have them

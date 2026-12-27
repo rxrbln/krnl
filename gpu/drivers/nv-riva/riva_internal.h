@@ -48,6 +48,7 @@ struct RivaDev {
     gpu::Vec<TiledRange> tiled; // buffers used since they were allocated
     uint32_t tile_used = 0;     // regions, a bit each
     uint64_t tile_regions = 0;
+    uint64_t transformed = 0, lit_vertices = 0, host_vertices = 0;
     uint64_t kicks = 0, words = 0, triangles = 0, fills = 0, blits = 0, lockups = 0, clears_3d = 0;
 };
 
@@ -56,6 +57,11 @@ extern RivaDev g_riva;
 inline RivaDev* dev_of(FbDev* self) { return reinterpret_cast<RivaDev*>(self); }
 inline uint32_t rd(const RivaDev* d, uint32_t off) { return r32(d->regs, off); }
 inline void wr(RivaDev* d, uint32_t off, uint32_t v) { w32(d->regs, off, v); }
+inline uint32_t riva_pll_khz(uint32_t pll, uint32_t crystal) {
+    const uint32_t m = pll & 0xffu, n = pll >> 8 & 0xffu, p = pll >> 16 & 0x0fu;
+    return m ? (n * crystal / m) >> p : 0;
+}
+
 inline bool is_nv10(const RivaDev* d) { return d->chipset >= 0x10; }
 inline bool is_kelvin(const RivaDev* d) { return d->chipset >= 0x20; }
 inline bool is_celsius(const RivaDev* d) { return d->chipset >= 0x10 && d->chipset < 0x20; }
@@ -119,6 +125,7 @@ void celsius_pipe(FbDev& b);
 void kelvin_pgraph(RivaDev* d);
 void kelvin_channel(RivaDev* d);
 void kelvin_pipe(FbDev& b);
+bool kelvin_rect_copy(RivaDev* d, const pipe::Surface& ds, const pipe::Rect& dr, const pipe::Surface& ss, const pipe::Rect& sr, bool mirror_y);
 uint32_t kelvin_hierz_bytes(const RivaDev* d);
 
 // The register combiner words the draw path emits for the environment of the units, into methods[method / 4]

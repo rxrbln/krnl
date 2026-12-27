@@ -55,6 +55,25 @@ struct Batch {
     }
 };
 
+// Object-space inputs for hardware T&L. The shared fetcher handles index
+// buffers, bounds checks, constant attributes and format conversion.
+struct ObjectVertex {
+    float position[4], normal[4], tex[abi::kPipeFixedUnits][4];
+    uint32_t argb;
+};
+struct ObjectDraw {
+    abi::PipePrim prim;
+    uint32_t count;
+    uint32_t pos_size, uv_mask;
+    const float *mvp, *normal_matrix, *direction;
+    void* context;
+    void (*fetch)(void*, uint32_t, ObjectVertex&);
+    // Optional contiguous little-endian XYZW + normal records, constant diffuse colour.
+    const uint8_t* xyzw_normal = nullptr;
+    const uint8_t* index16 = nullptr;
+    uint32_t records = 0, argb = 0;
+};
+
 // Optional direct vertex DMA sink (e.g. Matrox WARP secondary DMA) that bypasses the intermediate Batch buffer.
 struct DirectSink {
     uint32_t* dst = nullptr;     // current write pointer in DMA vertex buffer

@@ -563,6 +563,7 @@ bool riva_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, 
     RivaDev* d = dev_of(self);
     Place dp, sp;
     const uint32_t cpp = pipe::fmt_info(ds.fmt).bytes;
+    if (d->chipset == 0x28 && !mirror_x && !ds.pitch && ss.pitch && kelvin_rect_copy(d, ds, dr, ss, sr, mirror_y)) return true;
     if (mirror_x || mirror_y || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return pipe_decline(*self, "blit: scaled, mirrored or converting");
     if (ds.driver_zs || ss.driver_zs || !place_of(d, ds, dp) || !place_of(d, ss, sp) || dp.swz || sp.swz) return pipe_decline(*self, "blit: layout");
     if (!copy_2d(d, {dp.off, dp.pitch, cpp}, dr.x, dr.y, {sp.off, sp.pitch, cpp}, sr.x, sr.y, sr.w, sr.h)) return pipe_decline(*self, "blit: 2D engine");
