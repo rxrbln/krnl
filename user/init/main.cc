@@ -1,10 +1,11 @@
-// PID 1 system bootstrapper launching servers, filesystems, and shell
+// Task 0 system bootstrapper launching servers, filesystems, and shell
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../common/accounts.h"
 #include "../common/cmdline.h"
 #include "../common/klog.h"
+#include "../common/mem.h"
 #include "../common/pci_client.h"
 #include "../common/read_all.h"
 #include "../common/usb_boards.h"
@@ -15,9 +16,24 @@
 
 namespace {
 
+// The allocator is locked, but each thread must enter the kernel on its own
+// ring. Init has exactly two stacks, both fixed for the life of the process.
+alignas(16) char control_stack[32768];
+abi::IoRing control_ring;
+abi::IoRing* main_ring;
+}
+
+abi::IoRing* usr::heap_ring() {
+    char here;
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(&here) - reinterpret_cast<uintptr_t>(control_stack);
+    return offset < sizeof(control_stack) ? &control_ring : main_ring;
+}
+
+namespace {
+
 constexpr int kMaxRingRetries = 2000;
 constexpr uint32_t kMaxCrashRestarts = 5;
-constexpr uint64_t kStableUs = 60000000;    // a core service that ran this long starts its crash count anew
+constexpr uint64_t kStableUs = 60000000;    // a service that ran this long starts its crash count anew
 constexpr uint32_t kSuperviseMs = 1000; // looks at the servers at least this often while a CPU has work
 constexpr size_t kCoreSvcs = 4;
 
@@ -57,23 +73,45 @@ void wait_for_service(abi::IoRing& ring, const char* path, int32_t pid = -1) {
             return;
         }
         if (pid > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid),
-                                                          0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) {
+                                                          0, 0, abi::kWaitNoHang | abi::kWaitPeek, 36)) != abi::kErrAgain) {
             return;
         }
         sleep_ms(ring, 20);
     }
 }
 
+// One retained image per successful reload, shared by the cards of a group.
+// References change only on the control thread, never while a target is supervised.
+struct Image {
+    uint64_t va = 0;
+    uint32_t size = 0;
+    uint32_t refs = 1;
+    void drop(abi::IoRing& ring) {
+        if (--refs) return;
+        if (va) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, (size + 4095u) & ~4095u, 0, 31));
+        usr::free(this);
+    }
+};
+
 struct ManagedSvc {
     const char* name;
     uint32_t    caps;
     int32_t     pid;
+    const char* endpoint = nullptr;
     uint32_t    crash_count = 0;
-    bool        exited_clean = false;
-    bool        gave_up = false;
+    bool        restart = true;
+    bool        server = true;
     const char* args = nullptr;
     const char* pci = nullptr; // BB:SS.F bound to it before it runs
-    uint64_t    started_us = 0; // of the last start; 0: at boot
+    uint64_t    started_us = 0;
+    uint64_t    retry_us = 0;
+    Image*      image = nullptr;
+    bool        ssh = false;
+    int32_t last_pid = 0, last_exit = 0;
+    bool ready = false, wanted = false, completed = false;
+    int32_t last_error = 0;
+    uint32_t restarts = 0;
+    unsigned card = 0;
 };
 
 bool str_eq(const char* a, const char* b) {
@@ -121,8 +159,7 @@ int32_t bind_and_run(abi::IoRing& ring, const ManagedSvc& d, int32_t pid) {
         return pid;
     }
     (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 37));
-    const auto wait = usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 38);
-    while (usr::ring_call(ring, wait) == abi::kErrAgain) {}
+    // The child never ran. The supervisor collects its exit.
     return rc < 0 ? rc : abi::kErrPerm;
 }
 
@@ -165,55 +202,6 @@ bool stop_service(abi::IoRing& ring, const char* name, int32_t pid) {
     return ended();
 }
 
-// kWait failed: another task reaped it. Unless it still runs, the entry is dropped, so /proc/svc names no gone pid.
-bool gone_elsewhere(abi::IoRing& ring, ManagedSvc& d) {
-    if (find_live_pid(ring, d.name, d.pid) == d.pid) return false;
-    usr::KlogLine(ring).s("[init] ").s(d.name).s(" #").u(static_cast<uint32_t>(d.pid)).s(" ended, another task took its exit status");
-    d.pid = -1;
-    return true;
-}
-
-void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t& restarts) {
-    for (size_t i = 0; i < kCoreSvcs; ++i) {
-        if (svcs[i].pid <= 0 || svcs[i].exited_clean || svcs[i].gave_up) continue;
-        // Non-blocking WNOHANG poll (op_flags = 1) to check if the server has exited.
-        const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                             static_cast<uint32_t>(svcs[i].pid),
-                                                             0, 0, 1u, 33));
-        if (w == abi::kErrAgain) continue;
-        if (w < 0) {
-            gone_elsewhere(ring, svcs[i]);
-            continue;
-        }
-        if (w == 0) {
-            // Clean exit: do not respawn.
-            svcs[i].pid = -1;
-            svcs[i].exited_clean = true;
-            continue;
-        }
-        // Non-zero exit code (crash): apply exponential backoff and cap rapid restarts; a long run forgives earlier crashes.
-        const uint64_t now = usr::clock_us(ring);
-        if (now - svcs[i].started_us >= kStableUs) svcs[i].crash_count = 0;
-        ++svcs[i].crash_count;
-        if (svcs[i].crash_count > kMaxCrashRestarts) {
-            usr::KlogLine(ring).s("[init] ").s(svcs[i].name).s(" ended ").u(svcs[i].crash_count).s(" times, not started again");
-            svcs[i].pid = -1;
-            svcs[i].gave_up = true;
-            continue;
-        }
-        uint32_t backoff_ms = 50u << (svcs[i].crash_count - 1u);
-        if (backoff_ms > 1000u) backoff_ms = 1000u;
-        sleep_ms(ring, backoff_ms);
-        const int32_t old = svcs[i].pid;
-        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
-        svcs[i].started_us = usr::clock_us(ring);
-        usr::KlogLine(ring).s("[init] ").s(svcs[i].name).s(" #").u(static_cast<uint32_t>(old)).s(" ended with ").u(static_cast<uint32_t>(w))
-            .s(", started again as #").u(static_cast<uint32_t>(svcs[i].pid > 0 ? svcs[i].pid : 0)).s(" after ").u(backoff_ms)
-            .s(" ms (").u(svcs[i].crash_count).s(" of ").u(kMaxCrashRestarts).s(")");
-        ++restarts;
-    }
-}
-
 // After a server was started again, for up to a minute: a swap area that the old server left detached goes on with the
 // new one; the kernel checks that it is the same area. Init is never swapped out, so it cannot wait for that itself.
 void reattach_swap(abi::IoRing& ring, uint32_t restarts, uint32_t& seen, uint64_t& until_us) {
@@ -248,21 +236,6 @@ void reattach_swap(abi::IoRing& ring, uint32_t restarts, uint32_t& seen, uint64_
     if (r == abi::kErrOk) log.s(" goes on with its new server");
     else log.s(" not reattached (").s(r < 0 ? "-" : "").u(static_cast<uint32_t>(r < 0 ? -r : r)).s(")");
     if (r == abi::kErrOk || r == abi::kErrExists) until_us = 0; // another area does not become the same by trying again
-}
-
-// Respawn a crashed resident daemon (non-zero exit) with the same backoff cap as the core servers.
-void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
-    if (d.pid <= 0) return;
-    const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(d.pid), 0, 0, 1u, 34));
-    if (w == abi::kErrAgain) return;
-    if (w < 0) {
-        gone_elsewhere(ring, d);
-        return;
-    }
-    d.pid = -1;
-    if (w == 0 || d.gave_up || ++d.crash_count > kMaxCrashRestarts) return;
-    d.pid = spawn_daemon(ring, d, abi::kSpawnServer);
-    ++restarts;
 }
 
 // Whether the writer holds kCapSuper, as the kernel stamped it when it queued the message
@@ -334,6 +307,7 @@ struct GpuInstance {
     ManagedSvc svc;
     char args[48];
     char pci[8];
+    char endpoint[32]{};
 };
 
 // The other cards get the I/O BARs of their device from the binding, and no legacy VGA ports
@@ -408,10 +382,16 @@ void plan_gpus(abi::IoRing& ring, ManagedSvc& card0, char (&card0_args)[48], usr
         usr::pci_format_bdf(bdf, found[i]);
         usr::pci_format_bdf(g.pci, found[i]);
         usr::fmt_append(g.args, 0, "%s pci=%s card=%u", kGpuName, bdf, static_cast<unsigned>(more.size() + 1u));
+        g.svc.card = static_cast<unsigned>(more.size() + 1);
+        usr::fmt_buf(g.endpoint, "/dev/dri/card%u", g.svc.card);
         if (!more.push(g)) break;
         usr::KlogLine(ring).s("[init] gpu-srv card").u(more.size()).s(" pci=").s(bdf);
     }
-    for (GpuInstance& g : more) g.svc.args = g.args, g.svc.pci = g.pci; // stable now
+    for (GpuInstance& g : more) { // stable now
+        g.svc.args = g.args;
+        g.svc.pci = g.pci;
+        g.svc.endpoint = g.endpoint;
+    }
 }
 
 // "gpu-srv" names every instance, "gpu-srv@N" the one of card N, other names one daemon
@@ -438,13 +418,6 @@ void named_services(const char* target, ManagedSvc* daemons, size_t n, ManagedSv
             (void)out.push(&daemons[i]);
             return;
         }
-}
-
-// Instances share a name: only their own task counts
-int32_t live_pid(abi::IoRing& ring, const ManagedSvc& s, bool instances) {
-    if (s.pid < 0) return -1;
-    const int32_t pid = find_live_pid(ring, s.name, s.pid);
-    return instances && str_eq(s.name, kGpuName) && pid != s.pid ? -1 : pid;
 }
 
 bool file_exists(abi::IoRing& ring, const char* path) {
@@ -588,8 +561,21 @@ struct MountedVolume {
     char at[64];
 };
 
-// "mount [-t <type>] <volume> <directory> [-t <type>] [rw]": the first service that knows the format keeps running.
-int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* cmd) {
+// A posted command has no waiting client, but it has the same work budget.
+struct Request {
+    uint32_t id;
+    uint64_t deadline;
+    bool active(abi::IoRing& ring) const {
+        if (usr::clock_us(ring) >= deadline) return false;
+        if (!id) return true;
+        auto q = usr::make_sqe(abi::OpCode::kIpcReply, id, 0, 0, 0, 0);
+        q.aux[0] = abi::kReplyQuery;
+        return usr::ring_call(ring, q) == 1;
+    }
+};
+
+// The first service that knows the format keeps running.
+int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* cmd) {
     char* tokens[6]{};
     size_t ntok = 0;
     while (*cmd && ntok < 6u) {
@@ -631,25 +617,26 @@ int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* 
     static constexpr const char* kServices[] = {
         "ext2-srv", "fat-srv", "btrfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
     };
-    uint32_t ms = 0; // of all services together: init does nothing else meanwhile
+    if (!volumes.reserve(volumes.size() + 1)) return abi::kErrNoMem;
     for (const char* name : kServices) {
         if (fs_type) {
             // Match "-t <type>" against "<type>-srv".
             const size_t tlen = usr::cstr_len(fs_type);
             if (usr::cstr_len(name) != tlen + 4u || __builtin_memcmp(name, fs_type, tlen) != 0) continue;
         }
+        if (!req.active(ring)) return abi::kErrTimedOut;
         const int32_t pid = spawn_with_caps(ring, name, abi::kCapServer, abi::kSpawnServer, args.text.data());
         if (pid < 0) continue;
-        for (;; ms += 10) {
+        for (;;) {
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) break;
-            if (ms >= 30000u) { // a disk that does not answer must not hold up init
-                (void)stop_service(ring, name, pid);
-                return abi::kErrIo;
-            }
             if (usr::read_all(ring, "/proc/mounts", mounts) && usr::volume::served(mounts.data(), mnt_arg)) {
                 MountedVolume v{name, pid, {}};
                 __builtin_memcpy(v.at, mnt_arg, usr::cstr_len(mnt_arg));
                 return volumes.push(v) ? static_cast<int32_t>(abi::kErrOk) : static_cast<int32_t>(abi::kErrNoMem);
+            }
+            if (!req.active(ring)) {
+                (void)stop_service(ring, name, pid);
+                return abi::kErrTimedOut;
             }
             sleep_ms(ring, 10);
         }
@@ -658,7 +645,7 @@ int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* 
 }
 
 // Services that write have to store what they hold first, and stay while files are open.
-int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, const char* at) {
+int32_t unmount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, const char* at) {
     size_t i = 0;
     while (i < volumes.size() && !str_eq(volumes[i].at, at)) ++i;
     if (i == volumes.size()) return abi::kErrNoEnt;
@@ -670,9 +657,10 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
         if (fd < 0) return fd;
         abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>("unmount"), 7, 0, 37);
         q.flags = abi::kSqeFlagWaitReply;
-        const int32_t r = usr::call_service(ring, q);
+        const int32_t r = req.active(ring) ? usr::call_service(ring, q) : static_cast<int32_t>(abi::kErrTimedOut);
         usr::close(ring, fd);
         if (r < 0) return r;
+        if (r != 7) return abi::kErrIo;
     } else if (!stop_service(ring, v.service, v.pid)) {
         return abi::kErrBusy;
     }
@@ -681,48 +669,59 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
     return abi::kErrOk;
 }
 
-#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
-// init owns the image so that losing the requesting terminal or NIC cannot interrupt the handoff.
-int32_t stage_kernel(abi::IoRing& ring, const char* path) {
+// The main loop remains the only receiver. The worker does the potentially
+// blocking disk reads, including for kexec. Only task zero can stage the jump.
+int32_t read_image(abi::IoRing& ring, const Request& req, const char* path, Image& image, bool kernel) {
     if (*path != '/' || str_eq(path, "/proc/svc")) return abi::kErrInval;
     abi::StatInfo st{};
-    abi::Sqe stat = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                  static_cast<uint32_t>(usr::cstr_len(path)), 0, 38);
+    auto stat = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path), usr::cstr_len(path), 0, 38);
     stat.aux[0] = reinterpret_cast<uintptr_t>(&st);
     int32_t rc = ring_call_retry(ring, stat);
     if (rc < 0) return rc;
-    if (st.kind != 1 || !st.size) return abi::kErrInval;
+    if (st.kind != 1 || st.size < 52u) return abi::kErrInval;
     if (st.size > 128u * 1024u * 1024u) return abi::kErrTooBig;
-    const uint32_t bytes = static_cast<uint32_t>(st.size);
-    const uint32_t mapped = (bytes + 4095u) & ~4095u;
-    uint64_t va = 0;
-    abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, 0, 0, mapped, abi::kProtRead | abi::kProtWrite, 39);
-    map.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    image.size = static_cast<uint32_t>(st.size);
+    auto map = usr::make_sqe(abi::OpCode::kMap, 0, 0, (image.size + 4095u) & ~4095u,
+                             abi::kProtRead | abi::kProtWrite | (kernel ? 0u : abi::kMapLazy), 39);
+    map.aux[0] = reinterpret_cast<uintptr_t>(&image.va);
     rc = usr::ring_call(ring, map);
     if (rc < 0) return rc;
     const int32_t fd = open_retry(ring, path, abi::kOpenRead);
-    if (fd < 0) rc = fd;
-    else {
-        usr::SharedPage page(ring);
-        uint32_t off = 0;
-        while (off < bytes) {
-            const int32_t n = page.read(fd, off, true, bytes - off);
-            if (n <= 0 || static_cast<uint32_t>(n) > bytes - off || n > static_cast<int32_t>(page.kBytes)) {
-                rc = n < 0 ? n : abi::kErrIo;
-                break;
-            }
-            __builtin_memcpy(reinterpret_cast<void*>(va + off), page.data(), static_cast<size_t>(n));
-            off += static_cast<uint32_t>(n);
-            if (!(off & 0xffffu)) usr::still_working(ring);
+    if (fd < 0) return fd;
+    usr::SharedPage page(ring);
+    for (uint32_t off = 0; off < image.size;) {
+        if (!req.active(ring)) {
+            rc = abi::kErrTimedOut;
+            break;
         }
-        usr::close(ring, fd);
-        if (off == bytes)
-            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKexec, 0, va, bytes, abi::kKexecStage, 40));
+        const int32_t n = page.read(fd, off, true, image.size - off);
+        if (n <= 0 || static_cast<uint32_t>(n) > image.size - off || n > static_cast<int32_t>(page.kBytes)) {
+            rc = n < 0 ? n : static_cast<int32_t>(abi::kErrIo);
+            break;
+        }
+        __builtin_memcpy(reinterpret_cast<void*>(image.va + off), page.data(), static_cast<size_t>(n));
+        off += static_cast<uint32_t>(n);
     }
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, mapped, 0, 41));
+    usr::close(ring, fd);
+    if (!rc && !kernel && __builtin_memcmp(reinterpret_cast<const void*>(image.va), "\177ELF", 4)) return abi::kErrInval;
     return rc;
 }
 
+int32_t from_image(abi::IoRing& ring, const ManagedSvc& s, const Image& image, uint32_t flags) {
+    auto sp = usr::make_sqe(abi::OpCode::kSpawn, s.caps, image.va, image.size, abi::kSpawnElfBuf | flags, 30);
+    const char* args = s.args ? s.args : s.name;
+    sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+    sp.aux[1] = usr::cstr_len(args);
+    return usr::ring_call(ring, sp);
+}
+
+int32_t launch(abi::IoRing& ring, const ManagedSvc& s) {
+    const uint32_t flags = s.server ? abi::kSpawnServer : 0u;
+    if (s.image) return bind_and_run(ring, s, from_image(ring, s, *s.image, spawn_flags(s, flags)));
+    return spawn_daemon(ring, s, flags);
+}
+
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 int32_t sync_control(abi::IoRing& ring, const char* path, bool unmount = false) {
     const int32_t fd = open_retry(ring, path, abi::kOpenWrite);
     if (fd < 0) return !unmount && fd == abi::kErrNoEnt ? abi::kErrOk : fd;
@@ -736,13 +735,15 @@ int32_t sync_control(abi::IoRing& ring, const char* path, bool unmount = false) 
     return rc == static_cast<int32_t>(wr.len) ? abi::kErrOk : abi::kErrIo;
 }
 
-int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc* daemons, usr::Vec<GpuInstance>& gpus,
+int32_t kexec(abi::IoRing& ring, Image*& image, ManagedSvc* svcs, ManagedSvc* daemons, usr::Vec<GpuInstance>& gpus,
               usr::Vec<MountedVolume>& volumes) {
     if (!volumes.empty()) {
         usr::KlogLine(ring).s("[init] kexec: unmount ").s(volumes[volumes.size() - 1].at).s(" first");
         return abi::kErrBusy;
     }
-    int32_t rc = stage_kernel(ring, path);
+    int32_t rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKexec, 0, image->va, image->size, abi::kKexecStage, 40));
+    image->drop(ring);
+    image = nullptr;
     if (rc != 0) return rc;
     usr::KlogLine(ring).s("[init] kexec: image staged");
     uint32_t first = 0;
@@ -769,7 +770,7 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
     }
     if (!rc) rc = sync_control(ring, "/dev/blk0.ctl");
 
-    // init is single-threaded. No restart or service command runs between these stops and the jump.
+    // The control thread is idle. No restart or service command runs between these stops and the jump.
     // Stop USB after its clients and start it first if the kernel refuses the handoff.
     usr::Vec<ManagedSvc*> devices, stopped;
     for (GpuInstance& g : gpus) (void)devices.push(&g.svc);
@@ -811,7 +812,7 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
     }
     for (size_t count = stopped.size(); count;) {
         ManagedSvc* s = stopped[--count];
-        s->pid = spawn_with_caps(ring, s->name, s->caps, abi::kSpawnServer, s->args);
+        s->pid = launch(ring, *s);
         if (s == &svcs[1] && s->pid >= 0) wait_for_service(ring, "/dev/blk0.ctl", s->pid);
     }
     if (restore_root) {
@@ -822,37 +823,244 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
 }
 #endif
 
+void started(abi::IoRing& ring, ManagedSvc& s) {
+    s.started_us = usr::clock_us(ring);
+    s.crash_count = 0;
+    s.retry_us = 0;
+    s.completed = false;
+    s.last_error = 0;
+    s.wanted = s.ready = s.pid > 0;
+}
+
+void retry(abi::IoRing& ring, ManagedSvc& s, int32_t error) {
+    s.pid = -1;
+    s.ready = false;
+    s.last_error = error;
+    s.retry_us = 0;
+    if (!s.restart) return;
+    if (++s.crash_count > kMaxCrashRestarts) {
+        usr::KlogLine(ring).s("[init] ").s(s.name).s(" ended ").u(s.crash_count).s(" times, not started again");
+        return;
+    }
+    const uint32_t ms = 50u << (s.crash_count - 1);
+    s.retry_us = usr::clock_us(ring) + 1000u * ms;
+    usr::KlogLine(ring).s("[init] ").s(s.name).s(" failed (").s(error < 0 ? "-" : "")
+        .u(error < 0 ? -error : error).s("), retry in ").u(ms).s(" ms");
+}
+
+// A registered name only counts if this PID owns it. Never open the
+// endpoint to probe it: opening can block or acquire a device exclusively.
+int32_t readiness(abi::IoRing& ring, const ManagedSvc& s, int32_t pid, uint64_t age) {
+    uint32_t flags = 0;
+    const auto probe = usr::make_sqe(abi::OpCode::kWait, pid, reinterpret_cast<uintptr_t>(s.endpoint),
+        s.endpoint ? usr::cstr_len(s.endpoint) : 0, abi::kWaitNoHang | abi::kWaitPeek, 37);
+    const int32_t rc = usr::ring_call_cqe(ring, probe, &flags);
+    if (rc != abi::kErrAgain) return abi::kErrIo;
+    if (s.endpoint ? (flags & abi::kCqeFlagServing) != 0 : age >= 100000) return 0;
+    return age >= 10000000 ? abi::kErrTimedOut : abi::kErrAgain;
+}
+
+int32_t await_ready(abi::IoRing& ring, const Request& req, const ManagedSvc& s, int32_t pid) {
+    const uint64_t start = usr::clock_us(ring);
+    while (req.active(ring)) {
+        const int32_t rc = readiness(ring, s, pid, usr::clock_us(ring) - start);
+        if (rc != abi::kErrAgain) return rc;
+        sleep_ms(ring, 10);
+    }
+    return abi::kErrTimedOut;
+}
+
+int32_t activate(abi::IoRing& ring, const Request& req, ManagedSvc& s, int32_t pid) {
+    if (!req.active(ring)) return abi::kErrTimedOut;
+    if (s.pci) {
+        const int32_t rc = usr::pci_bind(ring, s.pci, s.name, static_cast<uint32_t>(pid));
+        if (rc < 0) return rc;
+    }
+    if (!req.active(ring)) return abi::kErrTimedOut;
+    const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, pid, 0, 0, abi::kSigCont, 36));
+    if (r < 0) return r;
+    return await_ready(ring, req, s, pid);
+}
+
+enum class Action { Start, Stop, Restart, Read, Replace, Mount, Unmount, Kernel };
+
+// Only one mutating command at a time. During Read the supervisor still
+// owns every service. During Replace it lends the worker just the targets.
+// The worker never receives IPC or holds the supervisor's ring or a heap lock
+// while waiting for a device.
+struct Control {
+    uint32_t state = 0;
+    static constexpr uint32_t Idle = 0, Running = 1, Done = 2;
+    Action action{};
+    Request request{};
+    uint32_t bytes = 0;
+    char argument[256]{};
+    usr::Vec<ManagedSvc*> targets;
+    usr::Vec<MountedVolume> volumes;
+    Image* image = nullptr;
+    int32_t result = 0;
+    bool core_restart = false;
+    uint32_t restarted = 0;
+
+    uint32_t status() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+    bool owns(const ManagedSvc* s) const {
+        if (status() == Idle || action == Action::Read) return false;
+        for (auto* target : targets) if (target == s) return true;
+        return false;
+    }
+
+    void submit(abi::IoRing& ring) {
+        __atomic_store_n(&state, Running, __ATOMIC_RELEASE);
+        usr::futex_wake(ring, &state);
+    }
+
+    static void run(uintptr_t arg) {
+        Control& job = *reinterpret_cast<Control*>(arg);
+        auto& ring = control_ring;
+        usr::ring_init(ring);
+        for (;;) {
+            const auto state = job.status();
+            if (state != Running) {
+                usr::futex_wait(ring, &job.state, state);
+                continue;
+            }
+            job.result = job.execute(ring);
+            __atomic_store_n(&job.state, Done, __ATOMIC_RELEASE);
+            usr::futex_wake(ring, &job.state);
+        }
+    }
+
+    int32_t execute(abi::IoRing& ring) {
+        if (!request.active(ring)) return abi::kErrTimedOut;
+        if (action == Action::Mount) return mount_volume(request, ring, volumes, argument);
+        if (action == Action::Unmount) return unmount_volume(request, ring, volumes, argument);
+        if (action == Action::Read || action == Action::Kernel) {
+            image = usr::make<Image>();
+            return image ? read_image(ring, request, argument, *image, action == Action::Kernel) : static_cast<int32_t>(abi::kErrNoMem);
+        }
+        for (ManagedSvc* s : targets) {
+            if (!request.active(ring)) return abi::kErrTimedOut;
+            if (action == Action::Replace) {
+                const int32_t rc = replace(ring, *s);
+                if (rc < 0) return rc;
+                continue;
+            }
+            // A core server replaced outside init (e.g. watchdogtest) may
+            // have a different PID. Never match a mounted volume by name.
+            if (core_restart)
+                s->pid = find_live_pid(ring, s->name, s->pid);
+            if (action == Action::Start && s->pid > 0) {
+                auto wait = usr::make_sqe(abi::OpCode::kWait, s->pid, 0, 0, abi::kWaitNoHang, 36);
+                if (usr::ring_call(ring, wait) == abi::kErrAgain) {
+                    if (!s->ready && (s->restart || s->endpoint)) {
+                        const int32_t rc = await_ready(ring, request, *s, s->pid);
+                        if (rc < 0) return rc;
+                        s->ready = true;
+                    }
+                    continue;
+                }
+                s->pid = -1;
+            }
+            if (s->pid > 0 && !stop_service(ring, s->name, s->pid)) return abi::kErrBusy;
+            s->pid = -1;
+            started(ring, *s);
+            if (action == Action::Stop) continue;
+            s->wanted = true;
+            s->pid = launch(ring, *s);
+            if (s->pid < 0) {
+                const int32_t rc = s->pid;
+                retry(ring, *s, rc);
+                return rc;
+            }
+            if (s->restart || s->endpoint) { // syslogd may already have completed
+                const int32_t rc = await_ready(ring, request, *s, s->pid);
+                if (rc < 0) {
+                    s->last_error = rc;
+                    if (stop_service(ring, s->name, s->pid)) s->pid = -1;
+                    return rc;
+                }
+                s->ready = true;
+            }
+            if (action == Action::Restart) ++restarted, ++s->restarts;
+        }
+        return 0;
+    }
+
+    int32_t replace(abi::IoRing& ring, ManagedSvc& s) {
+        // Let the kernel validate and allocate the whole ELF before disturbing
+        // the incumbent. The stopped child cannot touch a device or publish.
+        const int32_t candidate = from_image(ring, s, *image, abi::kSpawnStopped | (s.server ? abi::kSpawnServer : 0u));
+        if (candidate < 0) return candidate;
+        const bool restore = s.pid > 0;
+        int32_t rc = abi::kErrTimedOut;
+        if (request.active(ring)) {
+            if (restore && !stop_service(ring, s.name, s.pid)) rc = abi::kErrBusy;
+            else {
+                s.pid = -1;
+                rc = activate(ring, request, s, candidate);
+                if (rc == 0) {
+                    if (s.image) s.image->drop(ring);
+                    s.image = image;
+                    ++image->refs;
+                    s.pid = candidate;
+                    started(ring, s);
+                    if (restore) ++restarted, ++s.restarts;
+                    return 0;
+                }
+            }
+        }
+        if (!stop_service(ring, s.name, candidate)) {
+            // Never start a second driver beside a late termination.
+            if (s.pid < 0) s.pid = candidate;
+            return abi::kErrBusy;
+        }
+        if (restore && s.pid < 0) {
+            s.pid = launch(ring, s);
+            if (s.pid < 0) retry(ring, s, s.pid);
+            else {
+                ++restarted;
+                ++s.restarts;
+                started(ring, s);
+                s.ready = false; // checked asynchronously after rollback
+                usr::KlogLine(ring).s("[init] restored ").s(s.name).s(" after failed load");
+            }
+        }
+        return rc;
+    }
+};
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
+    main_ring = &ring;
     usr::ring_init(ring);
 
     ManagedSvc svcs[kCoreSvcs] = {
-        {"cons-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"blk-srv",   abi::kCapBlk | abi::kCapServer,     -1},
-        {"net-srv",   abi::kCapNet | abi::kCapServer,     -1},
+        {"cons-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/cons"},
+        {"blk-srv",   abi::kCapBlk | abi::kCapServer,     -1, "/dev/blk0.ctl"},
+        {"net-srv",   abi::kCapNet | abi::kCapServer,     -1, "/dev/net"},
         {"tmpfs-srv", abi::kCapServer,                    -1},
     };
     ManagedSvc daemons[] = {
-        {"syslogd",  abi::kCapBind, -1},
-        {"httpd",    abi::kCapBind, -1},
+        {"syslogd",  abi::kCapBind, -1, nullptr, 0, false, false},
+        {"httpd",    abi::kCapBind, -1, nullptr, 0, true, false},
         // Login shells inherit rshd's caps, which match the console sh (#7).
         {"rshd",     abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1},
-        {"ext2-srv", abi::kCapServer, -1},
+        {"ext2-srv", abi::kCapServer, -1, nullptr, 0, false},
         // It passes kCapSuper on to the ACPI and CPU power drivers; kCapHwCtl for its SMBus scan.
-        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon | abi::kCapSuper | abi::kCapHwCtl, -1},
-        {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"p9-srv",   abi::kCapBlk | abi::kCapServer, -1},
-        {"nfs-srv",  abi::kCapServer, -1},
-        {"wm-srv",   abi::kCapConsole | abi::kCapServer, -1},
-        {"usb-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1},
-        {"bt-srv",   abi::kCapConsole | abi::kCapServer, -1},
-        {"uvc-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"smb-srv",  abi::kCapServer, -1},
+        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon | abi::kCapSuper | abi::kCapHwCtl, -1, "/dev/drivers"},
+        {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/hidctl"},
+        {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/dri/card0"},
+        {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/snd/seq"},
+        {"p9-srv",   abi::kCapBlk | abi::kCapServer, -1, "/host"},
+        {"nfs-srv",  abi::kCapServer, -1, "/nfs/ctl"},
+        {"wm-srv",   abi::kCapConsole | abi::kCapServer, -1, "/wm"},
+        {"usb-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/usb"},
+        {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1, "/dev/acpi"},
+        {"bt-srv",   abi::kCapConsole | abi::kCapServer, -1, "/dev/bt"},
+        {"uvc-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/video"},
+        {"smb-srv",  abi::kCapServer, -1, "/dev/smb"},
     };
 
     // Parse kernel command line early so tmpfs-srv knows whether to mount at "/" or "/tmp".
@@ -955,7 +1163,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kSvcPath[] = "/proc/svc";
     const int32_t ep = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kSvcPath),
-                                                          sizeof(kSvcPath) - 1, 0, 12), 0644));
+                                                          sizeof(kSvcPath) - 1, abi::kServeWriteMode, 12), 0644));
     if (ep < 0) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);
@@ -967,7 +1175,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     network.apply(ring);
 
     // With accounts on the root volume the console asks who it is, and su gets its service.
-    ManagedSvc auth{"login", abi::kCapServer | abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1};
+    ManagedSvc auth{"login", abi::kCapServer | abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1, "/dev/auth"};
     auth.args = "login -s";
     bool login = false;
     if (kPosixShell && has_password(ring)) {
@@ -1017,7 +1225,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
                                                  reinterpret_cast<uintptr_t>(kHello), sizeof(kHello) - 1, 0, 10));
         const int32_t cfd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
-        const ManagedSvc shell{login ? "login" : "sh", abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1, 0, false, false,
+        const ManagedSvc shell{login ? "login" : "sh", abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1, nullptr, 0, false, false,
                                login ? "login -l" : nullptr};
         const int32_t pid = spawn_daemon(ring, shell, 0, cfd);
         if (pid < 0) usr::KlogLine(ring).s("[init] cannot start ").s(shell.name).s(" on the console");
@@ -1025,7 +1233,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
     if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
-    (void)start_sshd(ring, root_len != 0);
+    ManagedSvc ssh{"sshd", 0, start_sshd(ring, root_len != 0)};
+    ssh.ssh = true;
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     // The first read of /dev/drivers binds the rest of the hardware (SMBus, CPU temperature sensors).
     if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
@@ -1047,10 +1256,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ) daemons[7].pid = spawn_with_caps(ring, daemons[7].name, daemons[7].caps, abi::kSpawnServer);
 
     uint32_t restarts = 0;
-    uint32_t read_count = 0;
-    usr::Vec<MountedVolume> volumes;
     abi::IpcMsg msg{};
-    char reply_buf[192];
+    char compact[192];
     usr::ShmVaMap shm_cache{};
     bool has_reply = false;
     uint32_t reply_req_id = 0;
@@ -1058,49 +1265,186 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uintptr_t reply_addr = 0;
     uint32_t reply_len = 0;
 
-    // Its only endpoint; the timeout lets it see servers that ended, and wakes no idle CPU for that.
-    abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
-                                  abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 241);
-    recv.aux[1] = kSuperviseMs;
+    Control job;
+    bool worker = false;
+    auto for_each = [&](auto fn) {
+        for (auto& s : svcs) fn(s);
+        for (auto& s : daemons) fn(s);
+        for (auto& g : gpus) fn(g.svc);
+        fn(auth);
+        fn(ssh);
+    };
+    svcs[3].endpoint = root_len ? "/tmp" : "/";
+    daemons[3].endpoint = root_len ? "/" : "/ext2";
+    const uint64_t boot = usr::clock_us(ring);
+    for_each([&](ManagedSvc& s) {
+        s.started_us = boot;
+        s.wanted = s.pid > 0;
+    });
+    for (auto& s : svcs) if (s.pid < 0) {
+        s.wanted = true;
+        retry(ring, s, s.pid);
+    }
+    const auto ended = [&](ManagedSvc& s, int32_t code, uint64_t now) {
+        const int32_t old = s.pid;
+        s.pid = -1;
+        s.ready = false;
+        s.last_pid = old;
+        s.last_exit = code;
+        if (code < 0) {
+            usr::KlogLine(ring).s("[init] ").s(s.name).s(" #").u(old).s(" ended, another task took its exit status");
+            return;
+        }
+        s.completed = !code;
+        if (!code) s.wanted = false;
+        if (!code || !s.restart) {
+            s.last_error = code;
+            return;
+        }
+        if (now - s.started_us >= kStableUs) s.crash_count = 0;
+        retry(ring, s, code);
+    };
+    const auto collect = [&](ManagedSvc& s, uint64_t now) {
+        if (job.owns(&s) || s.pid <= 0) return;
+        const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, s.pid, 0, 0, abi::kWaitNoHang, 33));
+        if (w != abi::kErrAgain) ended(s, w, now);
+        else if (!s.ready) {
+            const int32_t rc = readiness(ring, s, s.pid, now - s.started_us);
+            if (!rc) s.ready = true;
+            else if (rc != abi::kErrAgain) s.last_error = rc;
+        }
+    };
+    auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 241);
     uint32_t swap_seen = restarts;
     uint64_t swap_until = 0;
     int32_t net_pid = svcs[2].pid;
+    uint64_t next_check = 0;
+    bool retry_pending = false;
     for (;;) {
+        if (job.status() == Control::Done) {
+            if (job.action == Action::Read && !job.result) {
+                job.action = Action::Replace;
+                job.submit(ring);
+            } else {
+                int32_t rc = job.result;
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+                if (job.action == Action::Kernel && !rc)
+                    rc = job.request.active(ring) ? kexec(ring, job.image, svcs, daemons, gpus, job.volumes)
+                                                  : static_cast<int32_t>(abi::kErrTimedOut);
+#endif
+                if (job.image) job.image->drop(ring);
+                job.image = nullptr;
+                restarts += job.restarted;
+                job.restarted = 0;
+                if (rc < 0) {
+                    if (job.targets.size() == 1) job.targets[0]->last_error = rc;
+                    usr::KlogLine log(ring);
+                    log.s("[init] ");
+                    if (job.action == Action::Kernel) log.s("kexec ").s(job.argument);
+                    else log.s("service command");
+                    log.s(" failed (-").u(-rc).s(")");
+                }
+                if (job.request.id)
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, job.request.id, 0, 0, rc ? static_cast<uint32_t>(rc) : job.bytes, 240));
+                __atomic_store_n(&job.state, Control::Idle, __ATOMIC_RELEASE);
+                next_check = 0;
+            }
+        }
+        const bool busy = job.status() != Control::Idle;
+        const uint64_t now = usr::clock_us(ring);
+        if (now >= next_check) {
+            next_check = now + 1000u * kSuperviseMs;
+            retry_pending = false;
+            // During a command, wait only for known children. The worker
+            // collects its own candidates and filesystem probes.
+            if (!busy) {
+                uint32_t code = 0;
+                auto wait = usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, abi::kWaitChildren | abi::kWaitNoHang, 34);
+                wait.aux[0] = reinterpret_cast<uintptr_t>(&code);
+                for (unsigned n = 0; n < 64; ++n) {
+                    const int32_t pid = usr::ring_call(ring, wait);
+                    if (pid <= 0) break;
+                    for_each([&](ManagedSvc& s) { if (s.pid == pid) ended(s, static_cast<int32_t>(code), now); });
+                    for (size_t i = 0; i < job.volumes.size(); ++i) {
+                        if (job.volumes[i].pid != pid) continue;
+                        job.volumes[i] = job.volumes.back();
+                        job.volumes.pop();
+                        break;
+                    }
+                }
+            }
+            for_each([&](ManagedSvc& s) {
+                if (job.owns(&s)) return;
+                collect(s, now);
+                auto check_after = [&](uint64_t when) {
+                    retry_pending = true;
+                    if (when < next_check) next_check = when;
+                };
+                if (s.pid > 0 && !s.ready && now - s.started_us < 10000000)
+                    check_after(now + 50000);
+                if (s.retry_us && now >= s.retry_us) {
+                    s.retry_us = 0;
+                    s.pid = s.ssh ? start_sshd(ring, root_len != 0) : launch(ring, s);
+                    if (s.pid < 0) retry(ring, s, s.pid);
+                    else {
+                        ++restarts;
+                        ++s.restarts;
+                        s.started_us = usr::clock_us(ring);
+                        check_after(now + 50000);
+                        usr::KlogLine log(ring);
+                        log.s("[init] ").s(s.name).s(" #").u(s.last_pid).s(" ended with ").u(s.last_exit)
+                            .s(", started again as #").u(s.pid);
+                        if (s.crash_count) log.s(" after ").u(50u << (s.crash_count - 1))
+                            .s(" ms (").u(s.crash_count).s(" of ").u(kMaxCrashRestarts).s(")");
+                    }
+                }
+                if (s.retry_us) check_after(s.retry_us);
+            });
+            if (busy) usr::still_working(ring);
+        }
         reattach_swap(ring, restarts, swap_seen, swap_until);
-        if (svcs[2].pid != net_pid) net_pid = svcs[2].pid, network.again(ring);
-        network.apply(ring);
-        recv.op_flags = abi::kIpcRecvTimeout | (network.waiting(ring) ? 0u : abi::kIpcRecvLazy);
+        if (!job.owns(&svcs[2])) {
+            if (svcs[2].pid != net_pid) net_pid = svcs[2].pid, network.again(ring);
+            network.apply(ring);
+        }
+        const uint64_t at = usr::clock_us(ring);
+        recv.aux[1] = next_check > at ? (next_check - at + 999u) / 1000u : 1u;
+        recv.op_flags = abi::kIpcRecvTimeout;
+        if (busy) {
+            recv.op_flags |= abi::kIpcRecvWakeFutex;
+            recv.aux[2] = reinterpret_cast<uintptr_t>(&job.state);
+            recv.offset = Control::Running;
+        } else if (!network.waiting(ring) && !retry_pending && at >= swap_until) {
+            // Detached swap can leave every client asleep waiting for a page.
+            // Keep a real timer until reattachment succeeds or its budget ends.
+            recv.op_flags |= abi::kIpcRecvLazy;
+        }
         const int32_t r = usr::ipc_reply_and_recv(ring, recv, has_reply, reply_req_id, reply_status, reply_addr, reply_len);
         has_reply = false;
         reply_addr = 0;
         reply_len = 0;
-        if (r <= 0) {
-            supervise_core_svcs(ring, svcs, restarts);
-            supervise_daemon(ring, daemons[2], restarts);
-            supervise_daemon(ring, auth, restarts);
-            supervise_daemon(ring, usb, restarts);
-            supervise_daemon(ring, daemons[13], restarts);
-            for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts); // also reaps one without a driver
-            continue;
-        }
-
+        if (r <= 0) continue;
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if ((read_count++ & 255u) == 0u) {
-                supervise_core_svcs(ring, svcs, restarts);
+            const uint64_t when = usr::clock_us(ring);
+            // A client may have reaped a server since the last timer tick.
+            if (!msg.file_offset) {
+                const auto refresh = [&](ManagedSvc& s) {
+                    if (job.owns(&s)) return;
+                    collect(s, when);
+                    if (s.retry_us) next_check = 0;
+                };
+                for (auto& s : svcs) refresh(s);
+                for (size_t i = 0; i < 3; ++i) refresh(daemons[i]);
             }
-            supervise_daemon(ring, daemons[2], restarts);
-            supervise_daemon(ring, auth, restarts);
-            for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts);
+            const char* reply_buf = compact;
             size_t pos = 0;
-            for (size_t i = 0; i < kCoreSvcs; ++i) {
-                if (svcs[i].pid > 0) pos = usr::fmt_append(reply_buf, pos, "%s:#%u ", svcs[i].name, static_cast<unsigned>(svcs[i].pid));
+            for (auto& s : svcs) {
+                if (!job.owns(&s) && s.pid > 0) pos = usr::fmt_append(compact, pos, "%s:#%u ", s.name, static_cast<unsigned>(s.pid));
             }
-            pos = usr::fmt_append(reply_buf, pos, "restarts=%u", static_cast<unsigned>(restarts));
+            pos = usr::fmt_append(compact, pos, "restarts=%u", static_cast<unsigned>(restarts));
             for (size_t i = 0; i < 3; ++i) {
-                if (daemons[i].pid >= 0) {
-                    pos = usr::fmt_append(reply_buf, pos, " %s:#%u",
-                                          daemons[i].name, static_cast<unsigned>(daemons[i].pid));
-                }
+                if (!job.owns(&daemons[i]) && daemons[i].pid > 0)
+                    pos = usr::fmt_append(compact, pos, " %s:#%u", daemons[i].name, static_cast<unsigned>(daemons[i].pid));
             }
             if (msg.shm_id != 0) {
                 has_reply = true;
@@ -1120,13 +1464,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 has_reply = true;
                 reply_req_id = msg.req_id;
                 size_t start = 0;
-                const size_t n = usr::read_window(pos, msg.file_offset, pos, &start);
+                const size_t n = usr::read_window(pos, msg.file_offset, msg.len, &start);
                 reply_addr = reinterpret_cast<uintptr_t>(reply_buf + start);
                 reply_len = static_cast<uint32_t>(n);
                 reply_status = static_cast<uint32_t>(n);
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            if (msg.client_uid != 0) {
+            if (msg.client_uid != 0 || (msg.reserved & 0xffffu) != static_cast<uint32_t>(ep)) {
                 if (msg.req_id != 0) {
                     has_reply = true;
                     reply_req_id = msg.req_id;
@@ -1134,10 +1478,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 continue;
             }
-            supervise_core_svcs(ring, svcs, restarts);
             char cmd[256];
             size_t clen = 0;
-            int32_t error = abi::kErrInval;
             if (msg.shm_id != 0) {
                 if (msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
                     if (msg.req_id != 0) {
@@ -1169,171 +1511,93 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             cmd[clen] = '\0';
 
-            bool failed = false;
-            // Each command changes services or the kernel: only for kCapSuper. Caps of what init starts come from its tables.
-            if (!writer_has_super(msg)) {
-                usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id).s(" refused, it has no kCapSuper");
-                error = abi::kErrPerm;
-                failed = true;
-            } else if (starts_with(cmd, "kexec ")) {
+            const auto dispatch = [&]() -> int32_t {
+                if (!writer_has_super(msg)) {
+                    usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id).s(" refused, it has no kCapSuper");
+                    return abi::kErrPerm;
+                }
+                if (msg.len >= sizeof(cmd) || usr::cstr_len(cmd) != clen) return abi::kErrInval;
+                if (job.status() != Control::Idle) return abi::kErrBusy;
+                job.targets.clear();
+                job.core_restart = false;
+                const char* arg = "";
+                const char* name = nullptr;
+                bool core = false;
+                if (starts_with(cmd, "kill ")) {
+                    for (auto& s : svcs) if (str_eq(s.name, cmd + 5) && s.pid > 0) {
+                        if (&s == &svcs[3] && !root_len) return abi::kErrBusy;
+                        next_check = 0;
+                        return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, s.pid, 0, 0, 0, 24));
+                    }
+                    return abi::kErrNoEnt;
+                } else if (starts_with(cmd, "mount ")) {
+                    job.action = Action::Mount;
+                    arg = cmd + 6;
+                } else if (starts_with(cmd, "umount ")) {
+                    job.action = Action::Unmount;
+                    arg = cmd + 7;
+                } else if (starts_with(cmd, "kexec ")) {
 #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
-                // Also a posted write, as of echo: its failure goes to the log only
-                if (msg.len < sizeof(cmd) && usr::cstr_len(cmd) == clen) error = kexec(ring, cmd + 6, svcs, daemons, gpus, volumes);
-                usr::KlogLine(ring).s("[init] ").s(cmd).s(" failed (").s(error < 0 ? "-" : "").u(static_cast<uint32_t>(error < 0 ? -error : error)).s(")");
+                    if (!job.volumes.empty()) return abi::kErrBusy;
+                    job.action = Action::Kernel;
+                    arg = cmd + 6;
 #else
-                error = abi::kErrNotImpl;
+                    return abi::kErrNotImpl;
 #endif
-                failed = true;
-            } else if (starts_with(cmd, "restart ")) {
-                const char* target = cmd + 8;
-                for (size_t i = 0; i < kCoreSvcs; ++i) {
-                    if (str_eq(svcs[i].name, target)) {
-                        if (svcs[i].crash_count >= kMaxCrashRestarts) {
-                            sleep_ms(ring, 500u);
-                        }
-                        const int32_t live_pid = find_live_pid(ring, svcs[i].name, svcs[i].pid);
-                        if (live_pid >= 0 && !stop_service(ring, svcs[i].name, live_pid)) {
-                            failed = true;
-                            break;
-                        }
-                        svcs[i].exited_clean = false;
-                        svcs[i].gave_up = false;
-                        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
-                        svcs[i].started_us = usr::clock_us(ring);
-                        ++restarts;
-                        break;
+                } else if (starts_with(cmd, "load ")) {
+                    char* p = cmd + 5;
+                    name = p;
+                    while (*p && *p != ' ') ++p;
+                    if (!*p) return abi::kErrInval;
+                    *p++ = 0;
+                    while (*p == ' ') ++p;
+                    arg = p;
+                    job.action = Action::Read;
+                    core = true;
+                } else if (starts_with(cmd, "restart ")) {
+                    name = cmd + 8;
+                    job.action = Action::Restart;
+                    core = true;
+                } else if (starts_with(cmd, "start ")) {
+                    name = cmd + 6;
+                    job.action = Action::Start;
+                } else if (starts_with(cmd, "stop ")) {
+                    name = cmd + 5;
+                    job.action = Action::Stop;
+                } else return abi::kErrInval;
+                if (name) {
+                    named_services(name, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, job.targets);
+                    if (core) for (auto& s : svcs) if (str_eq(s.name, name)) {
+                        job.core_restart = job.action == Action::Restart;
+                        (void)job.targets.push(&s);
+                    }
+                    if (job.targets.failed()) { job.targets.reset(); return abi::kErrNoMem; }
+                    if (job.targets.empty()) return abi::kErrNoEnt;
+                    // The disk root can only be released by the coordinated
+                    // kexec unmount. Never signal it or a namesake on /data.
+                    for (auto* s : job.targets) {
+                        if (s == &daemons[3] && root_len && job.action != Action::Start) return abi::kErrBusy;
+                        if (s == &svcs[3] && !root_len) return abi::kErrBusy;
                     }
                 }
-            } else if (starts_with(cmd, "start ")) {
-                usr::Vec<ManagedSvc*> targets;
-                named_services(cmd + 6, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, targets);
-                for (ManagedSvc* d : targets) {
-                    if (live_pid(ring, *d, !gpus.empty()) >= 0) continue;
-                    if (d->pid >= 0) {
-                        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(d->pid),
-                                                                 0, 0, abi::kWaitNoHang, 25));
-                    }
-                    const uint32_t fl = ((d->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
-                    d->pid = spawn_daemon(ring, *d, fl);
-                    d->gave_up = false;
+                if (!worker) {
+                    const int32_t tid = usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Control::run),
+                        reinterpret_cast<uintptr_t>(control_stack + sizeof(control_stack)), reinterpret_cast<uintptr_t>(&job));
+                    if (tid < 0) return tid;
+                    worker = true;
                 }
-            } else if (starts_with(cmd, "kill ")) {
-                // Ends a core service as a crash would, for tests of its supervision and of its clients
-                failed = true;
-                for (size_t i = 0; i < kCoreSvcs; ++i) {
-                    const int32_t live = str_eq(svcs[i].name, cmd + 5) ? find_live_pid(ring, svcs[i].name, svcs[i].pid) : -1;
-                    if (live > 0) failed = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(live), 0, 0, 0, 24)) != abi::kErrOk;
-                }
-            } else if (starts_with(cmd, "stop ")) {
-                usr::Vec<ManagedSvc*> targets;
-                named_services(cmd + 5, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, targets);
-                for (ManagedSvc* d : targets) {
-                    const int32_t live = live_pid(ring, *d, !gpus.empty());
-                    if (d->pid < 0) continue;
-                    if (live >= 0 && !stop_service(ring, d->name, live)) failed = true, d->gave_up = true; // its late end is no crash
-                    else d->pid = -1;
-                }
-            } else if (starts_with(cmd, "mount ")) {
-                error = mount_volume(ring, volumes, cmd + 6);
-                failed = error != abi::kErrOk;
-            } else if (starts_with(cmd, "umount ")) {
-                error = unmount_volume(ring, volumes, cmd + 7);
-                failed = error != abi::kErrOk;
-            } else if (starts_with(cmd, "load ")) {
-                // Hot-reload a daemon binary from VFS/NFS: "load gpu-srv /nfs/x86/bin/gpu-srv"
-                const char* p = cmd + 5;
-                char target[32]{};
-                size_t ti = 0;
-                while (*p && *p != ' ' && ti + 1 < sizeof(target)) target[ti++] = *p++;
-                target[ti] = '\0';
-                while (*p == ' ') ++p;
-                const char* path = p;
-                const size_t plen = usr::cstr_len(path);
-                failed = true;
-                usr::Vec<ManagedSvc*> targets;
-                if (plen > 0) named_services(target, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, targets);
-                for (size_t i = 0; plen > 0 && targets.empty() && i < kCoreSvcs; ++i) {
-                    if (str_eq(svcs[i].name, target)) (void)targets.push(&svcs[i]);
-                }
-                if (!targets.empty()) {
-                    abi::StatInfo st{};
-                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                                static_cast<uint32_t>(plen), 0, 26);
-                    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-                    const int32_t sr = ring_call_retry(ring, sq);
-                    const size_t total = (sr == 0 && st.kind == 1) ? st.size : 0;
-                    if (total >= 52) {
-                        const size_t map_len = (total + 4095u) & ~size_t(4095u);
-                        uint64_t mapped_va = 0;
-                        abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(map_len),
-                                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 27);
-                        msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
-                        if (usr::ring_call(ring, msq) == 0 && mapped_va != 0) {
-                            auto* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
-                            const int32_t efd = open_retry(ring, path, abi::kOpenRead);
-                            static int32_t s_rshm = -1;
-                            static char* s_rbuf = nullptr;
-                            if (s_rshm < 0) {
-                                s_rshm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 27));
-                                if (s_rshm > 0) s_rbuf = shm_cache.map(ring, static_cast<uint32_t>(s_rshm));
-                            }
-                            const int32_t rshm = s_rshm;
-                            char* rbuf = s_rbuf;
-                            if (efd >= 0 && rbuf != nullptr) {
-                                size_t off = 0;
-                                bool ok = true;
-                                while (off < total) {
-                                    size_t chunk = total - off;
-                                    if (chunk > 4096) chunk = 4096;
-                                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
-                                                                0, static_cast<uint32_t>(chunk), 0, 28);
-                                    rd.flags = abi::kSqeFlagShm;
-                                    rd.aux[0] = static_cast<uint32_t>(rshm);
-                                    rd.offset = 0;
-                                    rd.aux[1] = off;
-                                    const int32_t rr = ring_call_retry(ring, rd);
-                                    if (rr <= 0) { ok = false; break; }
-                                    const size_t got = (static_cast<size_t>(rr) < chunk) ? static_cast<size_t>(rr) : chunk;
-                                    for (size_t bi = 0; bi < got; ++bi) elf_buf[off + bi] = static_cast<uint8_t>(rbuf[bi]);
-                                    off += got;
-                                }
-                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
-                                                                   static_cast<uint32_t>(efd), 0, 0, 0, 29));
-                                // The running one stops only when the new one is complete in memory.
-                                ok = ok && !__builtin_memcmp(elf_buf, "\177ELF", 4);
-                                failed = !ok;
-                                if (!ok) targets.clear();
-                                for (ManagedSvc* svc : targets) {
-                                    const int32_t live = live_pid(ring, *svc, !gpus.empty());
-                                    if (live >= 0 && !stop_service(ring, svc->name, live)) {
-                                        failed = true;
-                                        continue;
-                                    }
-                                    const uint32_t sfl = spawn_flags(*svc, abi::kSpawnElfBuf |
-                                        (((svc->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u));
-                                    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, svc->caps,
-                                                                reinterpret_cast<uintptr_t>(elf_buf),
-                                                                static_cast<uint32_t>(total), sfl, 30);
-                                    if (svc->args) sp.aux[0] = reinterpret_cast<uintptr_t>(svc->args), sp.aux[1] = usr::cstr_len(svc->args) + 1u;
-                                    svc->pid = bind_and_run(ring, *svc, usr::ring_call(ring, sp));
-                                    svc->exited_clean = false;
-                                    svc->gave_up = false;
-                                    failed |= svc->pid < 0;
-                                }
-                            } else if (efd >= 0) {
-                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
-                                                                   static_cast<uint32_t>(efd), 0, 0, 0, 29));
-                            }
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va,
-                                                               static_cast<uint32_t>(map_len), 0, 31));
-                        }
-                    }
-                }
-            }
-            if (msg.req_id != 0) {
+                __builtin_memcpy(job.argument, arg, usr::cstr_len(arg) + 1);
+                job.request = {(msg.reserved & abi::kIpcFlagWaitReply) ? msg.req_id : 0u, usr::clock_us(ring) + 25000000u};
+                job.bytes = msg.len;
+                job.submit(ring);
+                next_check = 0;
+                return 1; // deferred reply
+            };
+            const int32_t rc = dispatch();
+            if (rc <= 0 && msg.req_id) {
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_status = static_cast<uint32_t>(failed ? error : static_cast<int32_t>(msg.len));
+                reply_status = rc < 0 ? static_cast<uint32_t>(rc) : msg.len;
             }
         } else if (msg.req_id != 0) {
             has_reply = true;
