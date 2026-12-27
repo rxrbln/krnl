@@ -41,9 +41,9 @@ uint32_t Vga::shift() const { return _crtc[kVgaCrtcUnderline] & kVgaCrtcDwords ?
 Vga::Row Vga::row(uint32_t y, uint32_t step, uint32_t scans) const {
     const uint32_t compare = _crtc[kVgaCrtcCompare] | (_crtc[kVgaCrtcOverflow] & 0x10u) << 4 | (_crtc[kVgaCrtcMaxScan] & 0x40u) << 3, line = y * step;
     const bool split = line > compare;
-    const uint32_t n = split ? (line - compare - 1u) / step : y + (_crtc[kVgaCrtcPreset] & 0x1Fu) % scans;
+    const uint32_t n = split ? (line - compare - 1u) / step : y + (_latched_preset & 0x1Fu) % scans;
     const bool pans = !split || !(_attr[kVgaAttrMode] & kVgaAttrPanTop);
-    return {(split ? 0 : start()) + (pans ? _crtc[kVgaCrtcPreset] >> 5 & 3u : 0) + n / scans * _crtc[kVgaCrtcOffset] * 2u, n % scans, pans ? _attr[kVgaAttrPan] & 15u : 0};
+    return {(split ? 0 : _latched_start) + (pans ? (_latched_preset >> 5 & 3u) : 0) + n / scans * _crtc[kVgaCrtcOffset] * 2u, n % scans, pans ? _attr[kVgaAttrPan] & 15u : 0};
 }
 
 // The CGA's memory: even and odd lines apart, two pixels or one in a bit pair
@@ -216,12 +216,17 @@ uint64_t mix_bytes(uint64_t h, const void* data, size_t len) {
 
 uint64_t Vga::reg_fingerprint() const {
     uint64_t h = 0xCBF29CE484222325ull;
+    uint8_t crtc_eff[kVgaCrtcRegs];
+    __builtin_memcpy(crtc_eff, _crtc, sizeof(crtc_eff));
+    crtc_eff[kVgaCrtcPreset] = _latched_preset;
+    crtc_eff[kVgaCrtcStartHigh] = static_cast<uint8_t>(_latched_start >> 8);
+    crtc_eff[kVgaCrtcStartLow] = static_cast<uint8_t>(_latched_start);
     h = mix_bytes(h, _seq, sizeof(_seq));
-    h = mix_bytes(h, _crtc, sizeof(_crtc));
+    h = mix_bytes(h, crtc_eff, sizeof(crtc_eff));
     h = mix_bytes(h, _gc, sizeof(_gc));
     h = mix_bytes(h, _attr, sizeof(_attr));
     h = mix_bytes(h, _dac, sizeof(_dac));
-    const uint32_t meta[4] = {_dac_mask, _dac_bits, _start_high, _bank};
+    const uint32_t meta[4] = {_dac_mask, _dac_bits, _latched_start >> 16, _bank};
     return mix_bytes(h, meta, sizeof(meta));
 }
 
@@ -258,6 +263,7 @@ uint64_t Vga::fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const {
 }
 
 bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
+    (void)advance_beam(now);
     if (_direct.dirty) _direct.dirty = 0, ++_dirty_gen;
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
     const bool planar = !_vbe.mode() && graphics() && view() == View::kPlanes && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga));
@@ -301,6 +307,7 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
 }
 
 void Vga::render(Vm& vm, uint64_t now, Picture& p) const {
+    (void)advance_beam(now);
     p.sx = p.sy = 1;
     if (_vbe.mode()) {
         _vbe.render(dac_rgb(), p);

@@ -27,26 +27,104 @@ Vga::Beam Vga::beam() const {
     b.shown_end_ns = static_cast<uint32_t>(b.line_ns * b.shown);
     b.retrace_start_ns = static_cast<uint32_t>(b.line_ns * b.retrace);
     b.retrace_end_ns = static_cast<uint32_t>(b.line_ns * b.retrace_end);
+    // Keep the observable vertical retrace window >= 350 us (still inside the ~1.5 ms VBlank)
+    // so normal scheduling jitter does not routinely step over a 63 us 2-line EGA retrace pulse.
+    constexpr uint32_t kMinRetraceNs = 350'000u;
+    if (b.frame_ns > b.retrace_start_ns + 50'000u) {
+        const uint32_t max_end = static_cast<uint32_t>(b.frame_ns - 50'000u);
+        if (b.retrace_end_ns < b.retrace_start_ns + kMinRetraceNs) {
+            b.retrace_end_ns = b.retrace_start_ns + kMinRetraceNs;
+            if (b.retrace_end_ns > max_end) b.retrace_end_ns = max_end;
+        }
+    }
     return b;
 }
 
-void Vga::update_beam() { _beam = beam(), _frame_base = 0; }
+void Vga::sync_latch() const {
+    _latched_start = start();
+    _latched_preset = _crtc[kVgaCrtcPreset];
+}
 
-uint8_t Vga::status(uint64_t now) const {
+void Vga::update_beam() {
+    _beam = beam();
+    _frame_base = 0;
+    _frame_index = 0;
+    _latched_frame = ~0ull;
+    _retrace_seen_frame = ~0ull;
+    _poll_frame = ~0ull;
+    _retrace_hold_until = 0;
+    _poll_before_retrace = false;
+}
+
+uint32_t Vga::advance_beam(uint64_t now) const {
     const Beam& b = _beam;
     if (!b.frame_ns) return 0;
-    uint64_t d = now - _frame_base;
-    if (d >= b.frame_ns) {
-        if (d < b.frame_ns * 2u) {
+    uint64_t d = now >= _frame_base ? now - _frame_base : 0;
+    if (_frame_base == 0 || d >= b.frame_ns) {
+        if (_frame_base != 0 && d < b.frame_ns * 2u) {
             _frame_base += b.frame_ns;
+            ++_frame_index;
             d -= b.frame_ns;
         } else {
-            d = now % b.frame_ns;
+            _frame_index = now / b.frame_ns;
+            d = now - _frame_index * b.frame_ns;
             _frame_base = now - d;
         }
     }
     const uint32_t t = static_cast<uint32_t>(d);
-    if (t >= b.retrace_start_ns && t < b.retrace_end_ns) return kVgaStatusBlank | kVgaStatusRetrace;
+    // Real EGA/VGA CRTC latches Start Address (0x0C/0x0D) and Preset Row Scan (0x08) at Vertical Retrace start.
+    const uint64_t target_latch = t >= b.retrace_start_ns ? _frame_index : (_frame_index > 0 ? _frame_index - 1u : ~0ull);
+    if (target_latch != ~0ull && (_latched_frame == ~0ull || _latched_frame < target_latch)) {
+        const uint32_t next_start = start();
+        const uint8_t next_preset = _crtc[kVgaCrtcPreset];
+        if (next_start != _latched_start || next_preset != _latched_preset) {
+            _latched_start = next_start;
+            _latched_preset = next_preset;
+            ++_dirty_gen;
+            ++_reg_gen;
+        }
+        _latched_frame = target_latch;
+    }
+    return t;
+}
+
+uint8_t Vga::status(uint64_t now) const {
+    const Beam& b = _beam;
+    if (!b.frame_ns) return 0;
+    const uint32_t t = advance_beam(now);
+    if (_retrace_hold_until != 0) {
+        if (now < _retrace_hold_until) return kVgaStatusBlank | kVgaStatusRetrace;
+        _retrace_hold_until = 0;
+    }
+    if (t >= b.retrace_start_ns && t < b.retrace_end_ns) {
+        _retrace_seen_frame = _frame_index;
+        _poll_frame = _frame_index;
+        _poll_before_retrace = false;
+        return kVgaStatusBlank | kVgaStatusRetrace;
+    }
+    // If host scheduling/rendering skipped completely past the VRetrace window while the guest
+    // was polling for VRetrace, deliver a brief catch-up retrace pulse so VSync-locked scrollers
+    // (e.g. Commander Keen) never drop a frame or desync CRTC start address from pel panning.
+    const bool missed_same = (_poll_frame == _frame_index && _poll_before_retrace && t >= b.retrace_end_ns && _retrace_seen_frame != _frame_index);
+    const bool missed_prev = (_poll_frame != ~0ull && _poll_frame < _frame_index && _poll_before_retrace && _retrace_seen_frame < _frame_index);
+    if (missed_same || missed_prev) {
+        _retrace_seen_frame = _frame_index;
+        _poll_frame = _frame_index;
+        _poll_before_retrace = false;
+        const uint32_t next_start = start();
+        const uint8_t next_preset = _crtc[kVgaCrtcPreset];
+        if (next_start != _latched_start || next_preset != _latched_preset) {
+            _latched_start = next_start;
+            _latched_preset = next_preset;
+            ++_dirty_gen;
+            ++_reg_gen;
+        }
+        _latched_frame = _frame_index;
+        _retrace_hold_until = now + 350'000u;
+        return kVgaStatusBlank | kVgaStatusRetrace;
+    }
+    _poll_frame = _frame_index;
+    _poll_before_retrace = (t < b.retrace_start_ns);
     if (t >= b.shown_end_ns) return kVgaStatusBlank;
     uint32_t rem = b.line_rcp ? t - static_cast<uint32_t>((uint64_t{t} * b.line_rcp) >> 32) * b.line_ns32 : (b.line_ns32 ? t % b.line_ns32 : 0u);
     if (rem >= b.line_ns32) rem -= b.line_ns32;
@@ -63,16 +141,34 @@ uint64_t Vga::retrace(uint64_t now) const {
 uint64_t Vga::retrace_edge(uint64_t now) const {
     const Beam& b = _beam;
     if (!b.frame_ns) return now;
-    uint64_t d = now - _frame_base;
-    uint64_t base = _frame_base;
-    if (d >= b.frame_ns) {
-        if (d < b.frame_ns * 2u) base += b.frame_ns, d -= b.frame_ns;
-        else d = now % b.frame_ns, base = now - d;
-    }
-    const uint32_t t = static_cast<uint32_t>(d);
-    if (t < b.retrace_start_ns) return base + b.retrace_start_ns;
-    if (t < b.retrace_end_ns) return base + b.retrace_end_ns;
-    return base + b.frame_ns + b.retrace_start_ns;
+    const uint32_t t = advance_beam(now);
+    if (_retrace_hold_until > now) return _retrace_hold_until;
+    if (t < b.retrace_start_ns) return _frame_base + b.retrace_start_ns;
+    if (t < b.retrace_end_ns) return _frame_base + b.retrace_end_ns;
+    return _frame_base + b.frame_ns + b.retrace_start_ns;
+}
+
+bool Vga::in_retrace(uint64_t now) const {
+    const Beam& b = _beam;
+    if (!b.frame_ns) return false;
+    const uint32_t t = advance_beam(now);
+    if (_retrace_hold_until > now) return true;
+    if (t >= b.retrace_start_ns && t < b.retrace_end_ns) return true;
+    // If the guest polled 0x3DA before retrace in this exact frame and hasn't received its
+    // catch-up retrace pulse yet, defer present briefly so it can write 0x3C0/0x13 first.
+    return _poll_frame == _frame_index && _poll_before_retrace && _retrace_seen_frame != _frame_index && t >= b.retrace_end_ns;
+}
+
+uint64_t Vga::next_present(uint64_t now) const {
+    const Beam& b = _beam;
+    if (!b.frame_ns) return now + 16'666'666u;
+    const uint32_t t = advance_beam(now);
+    if (_retrace_hold_until > now) return _retrace_hold_until + 150'000u;
+    // Present right after VRetrace ends (+200 us slack) so VSync routines finish 0x3C0/0x13 pel pan writes first.
+    uint32_t post = b.retrace_end_ns + 200'000u;
+    if (post >= b.frame_ns) post = static_cast<uint32_t>(b.frame_ns - 50'000u);
+    if (t < post) return _frame_base + post;
+    return _frame_base + b.frame_ns + post;
 }
 
 void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
@@ -92,6 +188,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         if (in) {
             v = _attr_index;
         } else if (_attr_data) {
+            if ((_attr_index & 0x1Fu) == kVgaAttrPan) (void)advance_beam(now);
             reg(_attr, kVgaAttrRegs, _attr_index & 0x1Fu);
             _attr_data = false;
         } else {
@@ -127,6 +224,15 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
             if (_crtc_index == kVgaCrtcOverflow) {
                 const uint8_t next = static_cast<uint8_t>((_crtc[kVgaCrtcOverflow] & ~0x10u) | (v & 0x10u));
                 if (_crtc[kVgaCrtcOverflow] != next) _crtc[kVgaCrtcOverflow] = next, ++_dirty_gen, ++_reg_gen, update_beam();
+            }
+            return;
+        }
+        if (!in && (_crtc_index == kVgaCrtcStartHigh || _crtc_index == kVgaCrtcStartLow || _crtc_index == kVgaCrtcPreset)) {
+            (void)advance_beam(now);
+            _crtc[_crtc_index] = v;
+            if (!graphics()) {
+                sync_latch();
+                ++_dirty_gen, ++_reg_gen;
             }
             return;
         }

@@ -68,8 +68,14 @@ void Machine::show_frame(uint64_t now, bool force_poll) {
         return;
     }
     if (_next_frame != kNever && now < _next_frame) return;
+    const bool vga_sync = _vga.graphics() && !_vga.vbe().mode() && _vga.frame_ns() != 0;
+    if (vga_sync && _vga.in_retrace(now)) {
+        // Guest is inside VRetrace (e.g. updating 0x3C0/0x13 pel pan); present right after retrace ends.
+        _next_frame = _vga.next_present(now);
+        return;
+    }
     _screen->frame(*this, now);
-    _next_frame = screen_shown() ? now_ns() + kFrameNs : kNever;
+    _next_frame = screen_shown() ? (vga_sync ? _vga.next_present(now_ns()) : now_ns() + kFrameNs) : kNever;
 }
 
 // HLT: until an interrupt comes.

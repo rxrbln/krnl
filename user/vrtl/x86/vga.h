@@ -31,7 +31,11 @@ public:
     bool set_mode(uint8_t mode, uint32_t text_lines = 400);
     bool set_mode(Vm& vm, const VbeMode& mode);
     void set_font(uint32_t height); // of 8, 14 or 16 lines, as the first one
-    void set_crtc(uint32_t reg, uint8_t v) { _crtc[reg] = v, ++_dirty_gen, ++_reg_gen, update_beam(); }
+    void set_crtc(uint32_t reg, uint8_t v) {
+        _crtc[reg] = v, ++_dirty_gen, ++_reg_gen;
+        if (reg == hw::kVgaCrtcStartHigh || reg == hw::kVgaCrtcStartLow || reg == hw::kVgaCrtcPreset) sync_latch();
+        update_beam();
+    }
     void set_attr(uint32_t reg, uint8_t v) { _attr[reg] = v, ++_dirty_gen, ++_reg_gen; }
     void set_fonts(uint8_t v) { _seq[hw::kVgaSeqFont] = v, ++_dirty_gen, ++_reg_gen; }
     uint8_t crtc(uint32_t reg) const { return _crtc[reg]; }
@@ -41,11 +45,15 @@ public:
     uint32_t dac_bits() const { return _dac_bits; }
     void set_glyph(uint32_t table, uint32_t c, uint32_t y, uint8_t v) { reinterpret_cast<uint8_t*>(&_cells[font(table) + (c & 0xFFu) * kGlyph + y])[2] = v, ++_dirty_gen; }
     uint32_t start() const { return _start_high << 16 | static_cast<uint32_t>(_crtc[hw::kVgaCrtcStartHigh]) << 8 | _crtc[hw::kVgaCrtcStartLow]; }
+    uint32_t latched_start() const { return _latched_start; }
     void set_start(uint32_t at);
     uint32_t lines() const;
     Vbe& vbe() { return _vbe; }
+    uint64_t frame_ns() const { return _beam.frame_ns; }
     uint64_t retrace(uint64_t now) const; // when the next one begins
     uint64_t retrace_edge(uint64_t now) const; // when vertical retrace bit 3 next flips
+    bool in_retrace(uint64_t now) const;
+    uint64_t next_present(uint64_t now) const; // post-retrace frame boundary for tear/jitter-free present
 
     static constexpr uint32_t kWindow = 0xA0000, kPlane = 0x10000, kGlyph = 32;
     // What the guest finds at kWindow: RAM, either any or the planes' memory by chain 4; the planes; or a bank of the linear memory
@@ -99,6 +107,7 @@ public:
         for (uint8_t* r : {&_seq_index, &_crtc_index, &_gc_index, &_attr_index, &_misc, &_dac_mask, &_dac_read, &_dac_write, &_dac_part}) f(r, sizeof(*r));
         _dac_part %= 3u;
         ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
+        sync_latch();
         update_direct();
         update_beam();
     }
@@ -124,6 +133,8 @@ private:
     Row row(uint32_t y, uint32_t step, uint32_t scans) const;
     Beam beam() const;
     void update_beam();
+    void sync_latch() const;
+    uint32_t advance_beam(uint64_t now) const;
     uint8_t status(uint64_t now) const;
     void set_vertical(uint32_t lines);
     void set_scans(uint32_t height, bool doubled);
@@ -145,7 +156,12 @@ private:
     mutable bool _dac_dirty = true;
     Direct _direct{};
     Beam _beam{};
-    mutable uint64_t _frame_base = 0;
+    mutable uint32_t _latched_start = 0;
+    mutable uint8_t _latched_preset = 0;
+    mutable uint64_t _frame_base = 0, _frame_index = 0;
+    mutable uint64_t _latched_frame = ~0ull, _retrace_seen_frame = ~0ull, _poll_frame = ~0ull;
+    mutable uint64_t _retrace_hold_until = 0;
+    mutable bool _poll_before_retrace = false;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0, _last_reg_gen = 0, _last_width = 0, _last_height = 0;
     mutable uint8_t _anim_streak = 0;
