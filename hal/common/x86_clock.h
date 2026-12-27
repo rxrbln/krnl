@@ -253,6 +253,10 @@ struct TscAndRef {
 
 using TscRefClock = CycleClock<TscAndRef>;
 
+inline bool pentium_m(const CpuIdent& id) {
+    return id.vendor == Vendor::kIntel && id.family == 6 && (id.model == 9 || id.model == 13);
+}
+
 // Selects TSC read instruction and decides whether TSC can be used on 32-bit x86 (including pre-RDTSCP UP CPUs).
 inline bool use_cycles_ref(TscRefClock& clock, TscAndRef& hw, const CpuidSource& src, const char* cmdline, uint32_t cpu_count) {
     const CpuIdent id = identify(src);
@@ -272,7 +276,7 @@ inline bool use_cycles_ref(TscRefClock& clock, TscAndRef& hw, const CpuidSource&
     hw.read_mode = rdtscp ? TscReadMode::kRdtscp : sse2 ? TscReadMode::kLfenceRdtsc : TscReadMode::kRdtsc;
     const bool k6_powernow = id.vendor == Vendor::kAmd && id.family == 5u && (id.model == 12u || id.model == 13u);
     const bool steady = (amd_power_features(src, id) & (1u << 8)) != 0u || constant_rate(id) || cmdline_has(cmdline, "tsc");
-    if (!steady && (cpu_count > 1u || k6_powernow)) {
+    if (!steady && (cpu_count > 1u || k6_powernow || pentium_m(id))) {
         clock.unusable(hw.hpet.active ? "hpet, cycle counter not invariant" : "pmtimer, cycle counter not invariant");
         return false;
     }

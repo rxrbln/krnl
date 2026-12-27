@@ -94,6 +94,12 @@ bool Processors::load(abi::IoRing& ring, acpi::Client& acpi) {
         }
         list.push(p);
     });
+    // PIC-only machines may have no MADT. A single processor in both
+    // namespaces is unambiguous even when its ACPI UID is not zero.
+    if (madt.empty() && list.size() == 1 && topo.size() == 1 && topo[0].cpu == 0) {
+        list[0].cpu = topo[0].cpu;
+        list[0].package = topo[0].package;
+    }
     return !list.empty() && !list.failed() && !names.failed();
 }
 

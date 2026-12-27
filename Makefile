@@ -2609,7 +2609,7 @@ $(USER_DIR)/acpi_battery_%.o: acpi/drivers/battery/%.cc $(wildcard acpi/drivers/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 
-$(USER_DIR)/cpu_power.o: power/drivers/cpu-power/main.cc $(ACPI_HDRS)
+$(USER_DIR)/cpu_power.o: power/drivers/cpu-power/main.cc $(ACPI_HDRS) user/common/cmdline.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 

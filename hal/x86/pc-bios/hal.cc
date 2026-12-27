@@ -1022,7 +1022,9 @@ uint32_t g_vdso_boot_shift = 0u;
 void init_up_vdso_tsc() {
     if (g_cpu.count() != 1u || !ref_active() || hal::cmdline_has(g_cmdline, "notsc")) return;
     const hal::x86::CpuIdent id = hal::x86::identify(hal::x86::native_source());
-    if ((id.leaf1_edx & (1u << 4)) == 0u) return;
+    // SpeedStep can start below nominal and firmware can impose a lower
+    // limit. A boot TSC ratio scaled by the requested MHz is unreliable.
+    if (hal::x86::pentium_m(id) || (id.leaf1_edx & (1u << 4)) == 0u) return;
     const uint32_t target_ticks = static_cast<uint32_t>(ref_freq_hz() / 100u); // ~10 ms
     const uint64_t t0 = g_clock_hw.reference();
     const uint64_t c0 = g_clock_hw.cycles();
@@ -1638,7 +1640,15 @@ hal::x86::IdleStates::Use idle_use() {
 }
 bool idle_state(uint32_t idx, hal::IdleState* out) { return g_idle.get(idx, out); }
 void idle_enter(uint32_t idx, const volatile uint32_t* wake) { g_idle.enter(idx, wake); }
-bool idle_state_add(const hal::IdleStateSpec& spec) { return g_idle.add_firmware(spec); }
+bool idle_state_add(const hal::IdleStateSpec& spec) {
+    if (g_idle.add_firmware(spec)) return true;
+    // Opt-in on the PIC-only D800. The PIT wakes the CPU and the PM timer
+    // keeps time even if the local APIC timer and TSC would stop in C2.
+    if (!hal::cmdline_has(g_cmdline, "banias_c2") || g_cpu.count() != 1 || g_lapic_base ||
+        !g_pm_timer.active || g_pm_timer.port != 0x808 || g_hpet.active || hal::cmdline_has(g_cmdline, "tsc")) return false;
+    const auto id = hal::x86::identify(hal::x86::native_source());
+    return hal::x86::pentium_m(id) && id.model == 9 && g_idle.add_banias_c2(spec);
+}
 
 void leave_vmx_this_cpu() {
     Cpu& me = this_cpu();
