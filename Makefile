@@ -2448,8 +2448,15 @@ rivr/build/rivr: rivr/Makefile $(RIVR_SOURCES)
 RIVR_RUNTIME_DEPS := rivr/build/rivr $(RIVR_LIBS)
 
 # Ship Rivr POSIX sh as default /boot/sh for interactive/GUI boots; keep C++ user/sh (shtest.elf) for headless self-tests.
+$(USER_DIR)/krnl-sh.rv: rivr/tests/tools/sh.rv user/rivr/svc_builtin.rv scripts/krnl-sh.sh
+	@mkdir -p $(dir $@)
+	scripts/krnl-sh.sh $< user/rivr/svc_builtin.rv $@
+
+$(USER_DIR)/ext2_sh.elf: $(USER_DIR)/krnl-sh.rv $(RIVR_RUNTIME_DEPS)
+	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
+
 ifneq ($(RIVR_SHELL),)
-$(USER_DIR)/sh.elf: rivr/tests/tools/sh.rv $(RIVR_RUNTIME_DEPS) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/sh.elf: $(USER_DIR)/krnl-sh.rv $(RIVR_RUNTIME_DEPS) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_SHELL) $(RIVR_CPU_FLAG) -Os $< -o $@
 else
@@ -2465,7 +2472,8 @@ $(ALL_TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
 
-$(RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
+RIVR_STOCK_TOOLS := $(filter-out sh,$(RIVR_TOOLS))
+$(RIVR_STOCK_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< $(if $(filter awk bc,$*),rivr/lib/math.rv) -o $@
 

@@ -226,7 +226,7 @@ test_arch() {
         '^(\[sh\] pipeline_out=)?(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf trace loadavg limits taskstats (cpuidle )?svc 0/ ' \
+        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf trace loadavg limits taskstats (cpuidle )?svc services 0/ ' \
         '\[sh\] .* bus/ .*cpu/ (dt/ )?null zero random urandom klog kcons power rtc ticks time ' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /persist: not a directory' \

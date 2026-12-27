@@ -41,7 +41,8 @@ extern "C" int main(int argc, char** argv) {
     if (!argc) return 1;
     const char* slash = strrchr(argv[0], '/');
     const char* name = slash ? slash + 1 : argv[0];
-    if (argc != 1) {
+    const bool status = !strcmp(name, "svc") && argc == 2 && !strcmp(argv[1], "status");
+    if (!status && argc != 1) {
         fprintf(stderr, "usage: %s\n", name);
         return 1;
     }
@@ -55,7 +56,7 @@ extern "C" int main(int argc, char** argv) {
     const char* path = nullptr;
     if (!strcmp(name, "mounts")) path = "/proc/mounts";
     if (!strcmp(name, "free")) path = "/proc/meminfo";
-    if (!strcmp(name, "svc")) path = "/proc/svc";
+    if (!strcmp(name, "svc")) path = status ? "/proc/services" : "/proc/svc";
     if (!strcmp(name, "lsdrv")) path = "/dev/drivers";
     const bool ticks = !strcmp(name, "ticks");
     if (ticks) path = "/dev/ticks";

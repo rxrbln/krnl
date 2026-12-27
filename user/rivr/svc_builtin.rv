@@ -1,0 +1,28 @@
+// The shell can change services. An external command loses kCapSuper on fork.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+fn i64 bi_svc(isize argc, **u8 argv) {
+    String request;
+    for (isize i = 1; i < argc; i += 1) {
+        if (i > 1)
+            request.push(' ');
+        request.append(argv[i]);
+    }
+    if request.len() == 0 || request.len() >= 256 {
+        fprintf(stderr, "svc: invalid request length\n");
+        return 2;
+    }
+    i64 fd = open("/proc/svc", O_WRONLY);
+    i64 rc = fd;
+    if fd >= 0 {
+        rc = write(fd, request.c(), request.len() as i64);
+        close(fd);
+    }
+    if (rc == request.len() as i64)
+        return 0;
+    if (rc < 0)
+        fprintf(stderr, "svc: %s: %s\n", argv[1], strerror(rc));
+    else
+        fprintf(stderr, "svc: short write\n");
+    1
+}

@@ -1036,6 +1036,36 @@ struct Control {
     }
 };
 
+// The worker can change its targets while status is being formatted.
+// Only the name and card are immutable for those rows.
+void service_row(usr::Vec<char>& out, const ManagedSvc& s, bool changing, bool available, uint64_t now) {
+    char card[32]{};
+    const char* name = s.name;
+    if (str_eq(name, kGpuName)) {
+        usr::fmt_buf(card, "%s@%u", name, s.card);
+        name = card;
+    }
+    if (changing) {
+        out.fmt("%-15s %5s %-10s\n", name, "-", "changing");
+        return;
+    }
+    const char* state = s.stopping_us ? "stopping" :
+        s.wanted && !available ? "waiting" :
+        s.pid > 0 ? (s.ready ? "running" : s.last_error == abi::kErrTimedOut ? "unready" : "starting") :
+        s.retry_us ? "backoff" : s.completed ? "completed" :
+        s.wanted || s.last_error ? "failed" : "stopped";
+    char pid[16] = "-", error[32] = "-";
+    if (s.pid > 0) usr::fmt_buf(pid, "%d", s.pid);
+    if (s.crash_count > kMaxCrashRestarts) usr::fmt_buf(error, "limit(%d)", s.last_error);
+    else if (s.last_error) usr::fmt_buf(error, s.last_error > 0 ? "exit=%d" : "err=%d", s.last_error);
+    out.fmt("%-15s %5s %-10s %-4s %8u %3u/%u   %-11s %-10s %s %s", name, pid, state, s.wanted ? "up" : "down",
+            s.restarts, s.crash_count > kMaxCrashRestarts ? kMaxCrashRestarts : s.crash_count, kMaxCrashRestarts,
+            error, s.dependency ? (str_eq(s.dependency->name, kGpuName) ? "gpu-srv@0" : s.dependency->name) : "-", s.image ? "loaded" : "default",
+            s.endpoint ? s.endpoint : "-");
+    if (s.retry_us > now && available) out.fmt(" retry=%ums", static_cast<unsigned>((s.retry_us - now + 999) / 1000));
+    out.push('\n');
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -1171,7 +1201,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kSvcPath),
                                                           sizeof(kSvcPath) - 1, abi::kServeWriteMode, 12), 0644));
-    if (ep < 0) {
+    static constexpr char kStatusPath[] = "/proc/services";
+    const int32_t status_ep = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
+        reinterpret_cast<uintptr_t>(kStatusPath), sizeof(kStatusPath) - 1, 0, 13), 0444));
+    if (ep < 0 || status_ep < 0) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
@@ -1265,6 +1298,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint32_t restarts = 0;
     abi::IpcMsg msg{};
     char compact[192];
+    usr::Vec<char> report;
     usr::ShmVaMap shm_cache{};
     bool has_reply = false;
     uint32_t reply_req_id = 0;
@@ -1471,6 +1505,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         reply_len = 0;
         if (r <= 0) continue;
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            const bool detailed = (msg.reserved & 0xffffu) == static_cast<uint32_t>(status_ep);
             const uint64_t when = usr::clock_us(ring);
             // A client may have reaped a server since the last timer tick.
             if (!msg.file_offset) {
@@ -1479,18 +1514,42 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     collect(s, when);
                     if (s.retry_us || s.stopping_us) next_check = 0;
                 };
-                for (auto& s : svcs) refresh(s);
-                for (size_t i = 0; i < 3; ++i) refresh(daemons[i]);
+                if (detailed) for_each(refresh);
+                else {
+                    for (auto& s : svcs) refresh(s);
+                    for (size_t i = 0; i < 3; ++i) refresh(daemons[i]);
+                }
             }
             const char* reply_buf = compact;
             size_t pos = 0;
-            for (auto& s : svcs) {
-                if (!job.owns(&s) && s.pid > 0) pos = usr::fmt_append(compact, pos, "%s:#%u ", s.name, static_cast<unsigned>(s.pid));
-            }
-            pos = usr::fmt_append(compact, pos, "restarts=%u", static_cast<unsigned>(restarts));
-            for (size_t i = 0; i < 3; ++i) {
-                if (!job.owns(&daemons[i]) && daemons[i].pid > 0)
-                    pos = usr::fmt_append(compact, pos, " %s:#%u", daemons[i].name, static_cast<unsigned>(daemons[i].pid));
+            if (detailed) {
+                report.clear();
+                report.fmt("SERVICE           PID STATE      WANT RESTARTS RETRIES LAST        DEPENDS    IMAGE   ENDPOINT\n");
+                for_each([&](ManagedSvc& s) {
+                    service_row(report, s, job.owns(&s), available(s), when);
+                });
+                if (job.status() == Control::Idle || (job.action != Action::Mount && job.action != Action::Unmount)) {
+                    for (const auto& v : job.volumes)
+                        report.fmt("%-15s %5d running    up          0   -     -           blk-srv    default %s\n", v.service, v.pid, v.at);
+                } else report.fmt("volumes               changing\n");
+                if (report.failed()) {
+                    report.reset();
+                    has_reply = true;
+                    reply_req_id = msg.req_id;
+                    reply_status = abi::kErrNoMem;
+                    continue;
+                }
+                reply_buf = report.data();
+                pos = report.size();
+            } else {
+                for (auto& s : svcs) {
+                    if (!job.owns(&s) && s.pid > 0) pos = usr::fmt_append(compact, pos, "%s:#%u ", s.name, static_cast<unsigned>(s.pid));
+                }
+                pos = usr::fmt_append(compact, pos, "restarts=%u", static_cast<unsigned>(restarts));
+                for (size_t i = 0; i < 3; ++i) {
+                    if (!job.owns(&daemons[i]) && daemons[i].pid > 0)
+                        pos = usr::fmt_append(compact, pos, " %s:#%u", daemons[i].name, static_cast<unsigned>(daemons[i].pid));
+                }
             }
             if (msg.shm_id != 0) {
                 has_reply = true;

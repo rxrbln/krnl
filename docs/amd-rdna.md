@@ -237,8 +237,7 @@ mount the driver reports `info=missing_firmware`, so start them in order:
     echo mount 192.168.0.1 2049 /srv/nfsroot/krnl > /nfs/ctl
     svc start gpu-srv
 
-`svc restart` only restarts core services; replace `gpu-srv` with
-`svc stop gpu-srv` and `svc start gpu-srv`.
+Use `svc restart gpu-srv` to restart all GPU instances, or `svc restart gpu-srv@0` for card zero.
 
 For draws that complete without output, the PA_SU, PA_SC and SX performance
 counters (`soc21_enum.h` event names, selects in uconfig 0x364xx-0x36axx,
