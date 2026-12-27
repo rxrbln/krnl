@@ -265,7 +265,7 @@ def cases():
     yield "nc", r"printf 'GET /chunked HTTP/1.0\r\n\r\n' | % -w 2 10.0.2.2 $PORT", "200 OK"
     yield "telnet", r"printf 'GET /chunked HTTP/1.0\r\n\r\n' | % 10.0.2.2 $PORT", "200 OK"
     yield "sftp-server", r"printf '\0\0\0\5\1\0\0\0\3' | % | xxd -p", "0200000003"
-    yield "gatling", "timeout 6 % -i 127.0.0.1 -p 38180 -f 0 -c . & sleep 1; wget -qO - http://127.0.0.1:38180/a && wget -qO - http://127.0.0.1:38180/b", "krnl\nother"
+    yield "webling", "timeout 6 % -i 127.0.0.1 -p 38180 -f 0 -c . & sleep 1; wget -qO - http://127.0.0.1:38180/a && wget -qO - http://127.0.0.1:38180/b", "krnl\nother"
     yield "sshd", "timeout 5 % -1 -h test-host -i 127.0.0.1 -p 38122 & sleep 1; nc -w 2 127.0.0.1 38122 </dev/null", "SSH-2.0-"
 
 

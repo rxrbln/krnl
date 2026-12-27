@@ -276,7 +276,7 @@ and boot two QEMU snapshots. With split OVMF firmware, provide both
 `OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd` and
 `OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd`. The variables drive also
 uses a snapshot. The test uses two virtual CPUs and QEMU user networking.
-The guest checks include successive HTTP requests to a local `gatling`
+The guest checks include successive HTTP requests to a local `webling`
 listener, filesystem space queries on files and directories, and
 read-only and writable loop devices. Host fixtures listen on loopback.
 The guest reaches them via QEMU's host address. DHCP uses a private
