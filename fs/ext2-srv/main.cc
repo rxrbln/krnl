@@ -1109,7 +1109,8 @@ struct Ext2Fs {
         return true;
     }
 
-    int32_t read_file(const uint8_t ino_raw[128], uint64_t offset, char* dst, size_t len, uint32_t& next_off) {
+    int32_t read_file(const uint8_t ino_raw[128], uint64_t offset, char* dst, size_t len, uint32_t& next_off,
+                      uint32_t client_shm_id = 0, uint32_t client_shm_off = 0) {
         if (offset > UINT32_MAX) return 0; // sizes have 32 bits here
         const uint32_t foff = static_cast<uint32_t>(offset);
         const uint32_t fsize = rd_le32(ino_raw + ext2::kInoSize);
@@ -1124,6 +1125,7 @@ struct Ext2Fs {
         }
         const bool can_bulk = !g_use_mem_disk && run_buf && blk_cache.ready();
         const uint32_t max_bulk_blocks = kExt2RunBytes / block_size;
+        constexpr uint32_t kBlkMaxDirectShm = 256u * 4096u; // matches blk-srv kMaxShmPages * kPageBytes
         constexpr size_t kMaxExtents = abi::kRingCapacity - 1u;
 
         size_t copied = 0;
@@ -1133,18 +1135,29 @@ struct Ext2Fs {
             const uint32_t boff = cur % block_size;
             const size_t rem = to_read - copied;
 
-            // Bulk direct read path for >= 2 whole uncached blocks: bypasses blk_cache eviction churn.
-            if (can_bulk && boff == 0 && rem >= block_size * 2u) {
+            // Zero-copy direct DMA into caller's SHM pages (>= 1 whole uncached block) or
+            // bounce-buffered bulk direct read (>= 2 whole uncached blocks) bypassing blk_cache churn.
+            const uint32_t c_off = client_shm_off + static_cast<uint32_t>(copied);
+            const bool can_zc = !g_use_mem_disk && blk_cache.ready() && client_shm_id != 0 &&
+                                (c_off & 511u) == 0 && c_off < kBlkMaxDirectShm &&
+                                (kBlkMaxDirectShm - c_off) >= block_size;
+            const uint32_t min_bulk = can_zc ? 1u : 2u;
+            if ((can_zc || can_bulk) && boff == 0 && rem >= block_size * min_bulk) {
                 uint32_t p0 = 0;
                 if (!get_inode_block(ino_raw, lbn, p0)) return abi::kErrIo;
                 if (p0 != 0 && only_on_disk(p0)) {
                     const uint32_t avail_whole = static_cast<uint32_t>(rem / block_size);
-                    const uint32_t cap_blocks = avail_whole < max_bulk_blocks ? avail_whole : max_bulk_blocks;
+                    uint32_t cap_blocks = avail_whole < max_bulk_blocks ? avail_whole : max_bulk_blocks;
+                    if (can_zc) {
+                        const uint32_t shm_blocks = (kBlkMaxDirectShm - c_off) / block_size;
+                        if (cap_blocks > shm_blocks) cap_blocks = shm_blocks;
+                    }
                     usr::BlkBatchReq breqs[kMaxExtents]{};
                     size_t nruns = 0;
                     uint32_t total_blks = 0;
                     uint32_t scan_lbn = lbn;
                     uint32_t scan_phys = p0;
+                    const uint32_t base_off = can_zc ? c_off : 0u;
                     while (nruns < kMaxExtents && total_blks < cap_blocks) {
                         uint32_t run = 1u;
                         uint32_t next_p = 0;
@@ -1153,7 +1166,7 @@ struct Ext2Fs {
                                next_p == scan_phys + run && only_on_disk(next_p)) {
                             ++run;
                         }
-                        const uint32_t shm_off = total_blks * block_size;
+                        const uint32_t shm_off = base_off + total_blks * block_size;
                         breqs[nruns++] = usr::BlkBatchReq{
                             false, shm_off, disk_offset(scan_phys), run * block_size};
                         total_blks += run;
@@ -1163,12 +1176,21 @@ struct Ext2Fs {
                             break;
                         }
                     }
-                    if (total_blks >= 2u) {
-                        if (!g_blk.batch(run_shm_id, run_buf, breqs, nruns)) return abi::kErrIo;
+                    if (total_blks >= min_bulk) {
                         const size_t bytes = static_cast<size_t>(total_blks) * block_size;
-                        __builtin_memcpy(dst + copied, run_buf, bytes);
-                        copied += bytes;
-                        continue;
+                        if (can_zc) {
+                            if (g_blk.batch(client_shm_id, reinterpret_cast<const uint8_t*>(dst - client_shm_off), breqs, nruns)) {
+                                copied += bytes;
+                                continue;
+                            }
+                            for (size_t k = 0; k < nruns; ++k) breqs[k].shm_offset -= base_off;
+                        }
+                        if (total_blks >= 2u && run_buf) {
+                            if (!g_blk.batch(run_shm_id, run_buf, breqs, nruns)) return abi::kErrIo;
+                            __builtin_memcpy(dst + copied, run_buf, bytes);
+                            copied += bytes;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1811,12 +1833,14 @@ struct Ext2Fs {
         return static_cast<int32_t>(copied);
     }
 
-    int32_t write_file(uint32_t ino, uint8_t ino_raw[128], uint64_t offset, const char* src, size_t wlen) {
+    int32_t write_file(uint32_t ino, uint8_t ino_raw[128], uint64_t offset, const char* src, size_t wlen,
+                       uint32_t client_shm_id = 0, uint32_t client_shm_off = 0) {
         int32_t reply_status = abi::kErrOk;
         if (offset > UINT32_MAX || wlen > UINT32_MAX - offset) return abi::kErrTooBig;
         const uint32_t foff = static_cast<uint32_t>(offset);
         const bool can_bulk = !g_use_mem_disk && run_buf && !read_only;
         const uint32_t max_bulk_blocks = kExt2RunBytes / block_size;
+        constexpr uint32_t kBlkMaxDirectShm = 256u * 4096u;
         constexpr size_t kMaxExtents = abi::kRingCapacity - 1u;
 
         size_t written = 0;
@@ -1826,15 +1850,25 @@ struct Ext2Fs {
             const uint32_t boff = cur % block_size;
             const size_t rem = wlen - written;
 
-            // Bulk direct write path for >= 2 whole blocks: contiguous run allocation + batched direct DMA.
-            if (can_bulk && boff == 0 && rem >= block_size * 2u) {
+            // Zero-copy direct DMA write from caller's SHM pages (>= 1 whole block) or bounce-buffered bulk write (>= 2 whole blocks).
+            const uint32_t c_off = client_shm_off + static_cast<uint32_t>(written);
+            const bool can_zc = !g_use_mem_disk && !read_only && client_shm_id != 0 &&
+                                (c_off & 511u) == 0 && c_off < kBlkMaxDirectShm &&
+                                (kBlkMaxDirectShm - c_off) >= block_size;
+            const uint32_t min_bulk = can_zc ? 1u : 2u;
+            if ((can_zc || can_bulk) && boff == 0 && rem >= block_size * min_bulk) {
                 const uint32_t avail_whole = static_cast<uint32_t>(rem / block_size);
-                const uint32_t cap_blocks = avail_whole < max_bulk_blocks ? avail_whole : max_bulk_blocks;
+                uint32_t cap_blocks = avail_whole < max_bulk_blocks ? avail_whole : max_bulk_blocks;
+                if (can_zc) {
+                    const uint32_t shm_blocks = (kBlkMaxDirectShm - c_off) / block_size;
+                    if (cap_blocks > shm_blocks) cap_blocks = shm_blocks;
+                }
                 usr::BlkBatchReq breqs[kMaxExtents]{};
                 size_t nruns = 0;
                 uint32_t total_blks = 0;
                 bool io_err = false;
                 bool nomem_err = false;
+                const uint32_t base_off = can_zc ? c_off : 0u;
 
                 while (nruns < kMaxExtents && total_blks < cap_blocks) {
                     const uint32_t run_lbn = lbn + total_blks;
@@ -1884,16 +1918,30 @@ struct Ext2Fs {
                         }
                     }
                     for (uint32_t k = 0; k < run_n; ++k) (void)blk_cache.invalidate(run_phys + k);
-                    const uint32_t shm_off = total_blks * block_size;
+                    const uint32_t rel_off = total_blks * block_size;
                     const uint32_t bytes = run_n * block_size;
-                    __builtin_memcpy(run_buf + shm_off, src + written + shm_off, bytes);
+                    if (!can_zc) __builtin_memcpy(run_buf + rel_off, src + written + rel_off, bytes);
                     breqs[nruns++] = usr::BlkBatchReq{
-                        true, shm_off, disk_offset(run_phys), bytes};
+                        true, base_off + rel_off, disk_offset(run_phys), bytes};
                     total_blks += run_n;
                     if (nomem_err) break;
                 }
                 if (nruns > 0) {
-                    if (!g_blk.batch(run_shm_id, run_buf, breqs, nruns)) {
+                    bool ok = false;
+                    if (can_zc) {
+                        ok = g_blk.batch(client_shm_id, reinterpret_cast<const uint8_t*>(src - client_shm_off), breqs, nruns);
+                        if (!ok && run_buf) {
+                            for (size_t k = 0; k < nruns; ++k) {
+                                const uint32_t rel = breqs[k].shm_offset - base_off;
+                                __builtin_memcpy(run_buf + rel, src + written + rel, breqs[k].len);
+                                breqs[k].shm_offset = rel;
+                            }
+                            ok = g_blk.batch(run_shm_id, run_buf, breqs, nruns);
+                        }
+                    } else {
+                        ok = g_blk.batch(run_shm_id, run_buf, breqs, nruns);
+                    }
+                    if (!ok) {
                         reply_status = abi::kErrIo;
                         break;
                     }
@@ -2812,7 +2860,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                         });
                     } else {
                         reply_status = fs.read_file(ino_raw, msg.file_offset, dst + msg.shm_offset, msg.len,
-                                                    g_fids[fid - 1].next_off);
+                                                    g_fids[fid - 1].next_off, msg.shm_id, msg.shm_offset);
                         if (reply_status > 0) fs.mapped_io(g_fids[fid - 1].ino, msg.file_offset, reply_status,
                                                            dst + msg.shm_offset, nullptr);
                     }
@@ -2936,7 +2984,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     }
                     const uint32_t old_size = rd_le32(ino_raw + ext2::kInoSize);
                     const uint64_t foff = (msg.reserved & abi::kIpcFlagAppend) ? old_size : msg.file_offset;
-                    reply_status = fs.write_file(ino, ino_raw, foff, src, wlen);
+                    reply_status = fs.write_file(ino, ino_raw, foff, src, wlen,
+                                                 client_page ? msg.shm_id : 0u, client_page ? msg.shm_offset : 0u);
                     if (reply_status > 0) {
                         if (foff > old_size) fs.mapped_io(ino, old_size, foff - old_size, nullptr, nullptr);
                         fs.mapped_io(ino, foff, reply_status, nullptr, src);
