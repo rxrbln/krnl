@@ -1980,15 +1980,13 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrInval;
     }
     if (fd.kind == FdKind::kDevPci) {
-        if ((t->caps & (abi::kCapSuper | abi::kCapServer)) == 0) {
+        if (t->uid != 0 && (t->caps & (abi::kCapSuper | abi::kCapServer)) == 0) {
             return abi::kErrPerm;
         }
-        char cmd_buf[64];
-        size_t n = sqe.len;
-        if (n >= sizeof(cmd_buf)) n = sizeof(cmd_buf) - 1;
-        if (n == 0) return abi::kErrInval;
-        if (!copy_from_user(cmd_buf, static_cast<hal::VirtAddr>(sqe.addr), n)) {
-            return abi::kErrPerm;
+        char cmd_buf[64]{};
+        size_t n = 0;
+        if (!write_payload(t, sqe, cmd_buf, sizeof(cmd_buf) - 1u, n) || n == 0) {
+            return abi::kErrInval;
         }
         cmd_buf[n] = '\0';
         auto hex2 = [](const char* p, uint8_t& out) -> bool {
@@ -2005,20 +2003,33 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out = v;
             return true;
         };
+        if (n >= 6 && memcmp(cmd_buf, "rescan", 6) == 0 && (n == 6 || cmd_buf[6] == '\n' || cmd_buf[6] == ' ')) {
+            if (t->uid != 0 && (t->caps & abi::kCapSuper) == 0 && (t->caps & (kCapServer | kCapSpawn)) != (kCapServer | kCapSpawn)) {
+                return abi::kErrPerm;
+            }
+            const int32_t rc = pci_rescan_hotplug();
+            return rc < 0 ? rc : static_cast<int32_t>(n);
+        }
         const bool is_bind = (n >= 13 && memcmp(cmd_buf, "bind ", 5) == 0);
         const bool is_unbind = (n >= 14 && memcmp(cmd_buf, "unbind ", 7) == 0);
         const bool is_pm = (n >= 13 && memcmp(cmd_buf, "pm ", 3) == 0);
-        if (!is_bind && !is_unbind && !is_pm) return abi::kErrInval;
-        const char* p = is_bind ? (cmd_buf + 5) : (is_unbind ? (cmd_buf + 7) : (cmd_buf + 3));
+        const bool is_remove = (n >= 14 && memcmp(cmd_buf, "remove ", 7) == 0);
+        if (!is_bind && !is_unbind && !is_pm && !is_remove) return abi::kErrInval;
+        const char* p = is_bind ? (cmd_buf + 5) : (is_unbind || is_remove ? (cmd_buf + 7) : (cmd_buf + 3));
         uint8_t bus = 0, slot = 0;
         if (!hex2(p, bus) || p[2] != ':' || !hex2(p + 3, slot) || p[5] != '.' ||
             p[6] < '0' || p[6] > '7') {
             return abi::kErrInval;
         }
         const uint8_t func = static_cast<uint8_t>(p[6] - '0');
+        if (is_remove) {
+            if (t->uid != 0 && (t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+            const int32_t rc = pci_remove_device(bus, slot, func);
+            return rc == abi::kErrOk ? static_cast<int32_t>(n) : rc;
+        }
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
-            if (d.bus == bus && d.slot == slot && d.func == func) {
+            if (!d.removed && d.bus == bus && d.slot == slot && d.func == func) {
                 if (is_pm) {
                     if ((t->caps & abi::kCapSuper) == 0 && d.owner_pid != t->pid && d.dma_pid != t->pid) {
                         return abi::kErrPerm;
@@ -2859,11 +2870,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcSchedStat) {
         kern::String out;
-        out.fmt("rq_total=%u woken=%u switches=%llu lock_spins=%llu\n",
+        out.fmt("rq_total=%u woken=%u switches=%llu lock_spins=%llu fast_syscalls=%llu fast_faults=%llu\n",
                 __atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE),
                 __atomic_load_n(&g_woken_count, __ATOMIC_ACQUIRE),
                 static_cast<unsigned long long>(g_context_switches),
-                static_cast<unsigned long long>(g_kern_lock_spins));
+                static_cast<unsigned long long>(g_kern_lock_spins),
+                static_cast<unsigned long long>(__atomic_load_n(&g_fast_syscalls, __ATOMIC_RELAXED)),
+                static_cast<unsigned long long>(__atomic_load_n(&g_fast_anon_faults, __ATOMIC_RELAXED)));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const PerCpu& pc = g_per_cpu[c];
             out.fmt("cpu%u rq=%u steals=%u switches=%u syscalls=%u ipi=%u empty=%u\n",
@@ -3059,6 +3072,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else {
             for (size_t i = 0; i < g_pci_devs.size(); ++i) {
                 const PciDevice& d = g_pci_devs[i];
+                if (d.removed) continue;
                 const kern::pci::Bar& b0 = d.bars[0];
                 const bool enabled = pci_responds(d);
                 out.fmt("%02x:%02x.%u %04x:%04x cls=%02x:%02x enabled=%u ",

@@ -37,6 +37,18 @@ constexpr uint8_t kAvdtpSigSuspend            = 0x09u;
 constexpr uint8_t kAvdtpSigAbort              = 0x0Au;
 constexpr uint8_t kAvdtpSigGetAllCapabilities = 0x0Cu;
 
+// AVDTP 1.3 Error Codes
+constexpr uint8_t kAvdtpErrBadHeaderFormat  = 0x01u;
+constexpr uint8_t kAvdtpErrBadLength        = 0x11u;
+constexpr uint8_t kAvdtpErrBadAcpSeid       = 0x12u;
+constexpr uint8_t kAvdtpErrSepInUse         = 0x13u;
+constexpr uint8_t kAvdtpErrSepNotInUse      = 0x14u;
+constexpr uint8_t kAvdtpErrBadServCategory  = 0x17u;
+constexpr uint8_t kAvdtpErrBadPayloadFormat = 0x18u;
+constexpr uint8_t kAvdtpErrNotSupportedCmd  = 0x19u;
+constexpr uint8_t kAvdtpErrBadState         = 0x31u;
+constexpr uint8_t kAvdtpErrUnsupportedCfg   = 0x29u;
+
 // AVDTP Service Categories
 constexpr uint8_t kAvdtpSvcMediaTransport = 0x01u;
 constexpr uint8_t kAvdtpSvcMediaCodec     = 0x07u;
@@ -185,6 +197,8 @@ public:
 
     // AVDTP Source signaling triggers
     bool start_discovery(); // Sends DISCOVER (0x01) -> queries all Sink SEPs -> auto-negotiates up to OPEN
+    bool send_get_configuration(); // Sends GET_CONFIGURATION (0x04)
+    bool send_reconfigure_sbc(const SbcConfig& cfg); // Sends RECONFIGURE (0x05) when Open
     bool send_start();      // Sends START (0x07)
     bool send_suspend();    // Sends SUSPEND (0x09)
     bool send_close();      // Sends CLOSE (0x08)
@@ -268,6 +282,88 @@ private:
     uint16_t      rtp_seq_ = 0;
     uint32_t      rtp_timestamp_ = 0;
     uint32_t      rtp_ssrc_ = 0x4B524E4Cu; // "KRNL"
+};
+
+// Decoupled transport & PCM delivery callbacks for A2DP Sink
+struct A2dpSinkCallbacks {
+    void* ctx = nullptr;
+
+    // Send AVDTP signaling PDU over L2CAP signaling channel (PSM 0x0019)
+    bool (*send_sig)(void* ctx, const uint8_t* data, size_t len) = nullptr;
+
+    // Called when decoded 16-bit interleaved PCM frames are ready
+    void (*on_pcm)(void* ctx, const int16_t* pcm_interleaved, size_t num_frames,
+                   uint32_t sample_rate, uint8_t channels) = nullptr;
+
+    // Optional: close media L2CAP channel on CLOSE / ABORT
+    void (*close_media_channel)(void* ctx) = nullptr;
+
+    // Optional state transition notification
+    void (*on_state_change)(void* ctx, A2dpState old_state, A2dpState new_state) = nullptr;
+};
+
+// Bluetooth A2DP Sink (AVDTP 1.3 Acceptor + RTP/SBC Depacketizer + SbcDecoder)
+class A2dpSink {
+public:
+    A2dpSink() = default;
+    explicit A2dpSink(const A2dpSinkCallbacks& cb) : cb_(cb) {}
+
+    void set_callbacks(const A2dpSinkCallbacks& cb) { cb_ = cb; }
+    void set_local_seid(uint8_t seid) { local_seid_ = (seid >= 1 && seid <= 62) ? seid : 2u; }
+
+    void reset();
+
+    A2dpState state() const { return state_; }
+    bool is_streaming() const { return state_ == A2dpState::kStreaming; }
+    uint8_t local_seid() const { return local_seid_; }
+    uint8_t remote_seid() const { return remote_seid_; }
+    const SbcConfig& sbc_config() const { return sbc_cfg_; }
+    uint32_t sample_rate() const { return configured_ ? sbc_cfg_.freq : 0u; }
+    uint8_t  channels() const { return configured_ ? sbc_channels(sbc_cfg_) : 0u; }
+
+    uint32_t rx_packets() const { return rx_packets_; }
+    uint32_t rx_frames() const { return rx_frames_; }
+    uint32_t rx_drops() const { return rx_drops_; }
+    uint32_t rx_errors() const { return rx_errors_; }
+
+    // Inbound AVDTP signaling PDU (from L2CAP signaling channel, PSM 0x0019)
+    void on_sig_pdu(const uint8_t* data, size_t len);
+
+    // Media transport channel notifications & inbound RTP+SBC media PDU
+    void on_media_connected(uint16_t media_mtu = 672);
+    void on_media_disconnected();
+    size_t on_media_pdu(const uint8_t* data, size_t len);
+
+    // Optional Sink-initiated signaling commands
+    bool send_start();
+    bool send_suspend();
+    bool send_close();
+
+private:
+    void set_state(A2dpState next);
+    uint8_t next_tx_label();
+    bool send_sig_cmd(uint8_t sig_id, const uint8_t* params, size_t param_len);
+    bool send_sig_rsp(uint8_t tx_label, uint8_t sig_id, bool accept,
+                      const uint8_t* params, size_t param_len);
+    bool parse_sbc_config(const uint8_t* params, size_t len, SbcConfig& out_cfg) const;
+
+    A2dpSinkCallbacks cb_{};
+    A2dpState         state_ = A2dpState::kIdle;
+    uint8_t           local_seid_ = 2;
+    uint8_t           remote_seid_ = 0;
+    uint8_t           tx_label_ = 0;
+    bool              configured_ = false;
+    bool              media_connected_ = false;
+    uint16_t          media_mtu_ = 672;
+    SbcConfig         sbc_cfg_{};
+    SbcDecoder        decoder_{};
+
+    bool              have_rtp_seq_ = false;
+    uint16_t          last_rtp_seq_ = 0;
+    uint32_t          rx_packets_ = 0;
+    uint32_t          rx_frames_ = 0;
+    uint32_t          rx_drops_ = 0;
+    uint32_t          rx_errors_ = 0;
 };
 
 } // namespace bt

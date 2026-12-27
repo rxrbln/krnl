@@ -337,6 +337,8 @@ bool Headers::read(const uint8_t* p, size_t len) {
     return true;
 }
 
+bool fw_stateful() { return g_firewall && g_set.stateful; }
+
 bool fw_in(const Rx& rx, const uint8_t* d, size_t len) {
     Seen p;
     p.in = rx.ifc;
@@ -410,7 +412,7 @@ int32_t fw_load(const char* text, size_t n, Text& why) {
     g_set.stateful = set.stateful;
     g_firewall = any;
     track_limit(ram_bytes() / 64);
-    track_clear(!any || !set.stateful);
+    track_clear((!any || !set.stateful) && !g_nat);
     return abi::kErrOk;
 }
 

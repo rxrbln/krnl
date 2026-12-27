@@ -26,7 +26,7 @@ KRNL_MATCH_DT("ingenic-aic");
 
 namespace {
 
-enum class Node : uint8_t { kPcm, kCapture, kControl, kSeq, kOpl3, kMidi };
+enum class Node : uint8_t { kPcm, kCapture, kControl, kCtl, kSeq, kOpl3, kMidi };
 
 struct Endpoint {
     int32_t handle;
@@ -46,6 +46,7 @@ private:
     void serve(Node node, uint32_t card = 0);
     int32_t answer(const Endpoint& e, const abi::IpcMsg& msg);
     int32_t pcm(snd::Card& card, const abi::IpcMsg& msg, char* buf);
+    int32_t ctl(const char* p, size_t n, bool root);
     int32_t seq(const char* p, size_t n);
     int32_t read_text(const Endpoint& e, const abi::IpcMsg& msg, char* buf);
 
@@ -57,7 +58,7 @@ private:
     snd::Midi _midi{};
     usr::Vec<Endpoint> _endpoints{};
     usr::PmHook _pm{};
-    uint32_t _seq_card = 0, _seq_events = 0;
+    uint32_t _seq_card = 0, _seq_events = 0, _ctl_card = 0;
 };
 
 void Server::serve(Node node, uint32_t card) {
@@ -68,6 +69,7 @@ void Server::serve(Node node, uint32_t card) {
     case Node::kPcm: n = usr::fmt_buf(path, "/dev/snd/pcmC%uD0p", card), flags = abi::kServeOpenNotify | abi::kServeStreaming; break;
     case Node::kCapture: n = usr::fmt_buf(path, "/dev/snd/pcmC%uD0c", card), flags = abi::kServeStreaming | (_cards[card].drv->stop_capture ? abi::kServeOpenNotify : 0u); break;
     case Node::kControl: n = usr::fmt_buf(path, "/dev/snd/controlC%u", card); break;
+    case Node::kCtl: n = usr::fmt_buf(path, "/dev/snd/ctl"); break;
     case Node::kSeq: n = usr::fmt_buf(path, "/dev/snd/seq"); break;
     case Node::kOpl3: n = usr::fmt_buf(path, "/dev/snd/opl3"), flags = abi::kServeOpenNotify; break;
     case Node::kMidi: n = usr::fmt_buf(path, "/dev/snd/midi"), flags = abi::kServeOpenNotify; break;
@@ -92,6 +94,7 @@ bool Server::init() {
     if (_fm.available()) serve(Node::kOpl3);
     if (_midi.available()) serve(Node::kMidi);
     if (_endpoints.empty()) return false;
+    if (_card_count) serve(Node::kCtl);
     serve(Node::kSeq);
     (void)_pm.init(_ring, "20-snd");
     return true;
@@ -127,6 +130,28 @@ int32_t Server::pcm(snd::Card& card, const abi::IpcMsg& msg, char* buf) {
     return msg.shm_id ? s->write(_ring, *card.drv, _shm, msg) : abi::kErrInval;
 }
 
+int32_t Server::ctl(const char* p, size_t n, bool root) {
+    if (!_card_count) return abi::kErrNoEnt;
+    if (n > 5u && !__builtin_memcmp(p, "card ", 5)) {
+        size_t at = 5;
+        uint32_t idx = 0;
+        while (at < n && p[at] >= '0' && p[at] <= '9') idx = idx * 10u + static_cast<uint32_t>(p[at++] - '0');
+        if (at == 5 || idx >= _card_count) return abi::kErrInval;
+        _ctl_card = idx;
+        if (at < n && p[at] == ' ') {
+            ++at;
+            if (at < n) {
+                _cards[_ctl_card].wake(_ring);
+                const int32_t r = _cards[_ctl_card].control(_ring, p + at, n - at, root);
+                return r < 0 ? r : static_cast<int32_t>(n);
+            }
+        }
+        return static_cast<int32_t>(n);
+    }
+    _cards[_ctl_card].wake(_ring);
+    return _cards[_ctl_card].control(_ring, p, n, root);
+}
+
 int32_t Server::seq(const char* p, size_t n) {
     uint32_t v[2]{};
     size_t at = 5, found = 0;
@@ -144,10 +169,19 @@ int32_t Server::seq(const char* p, size_t n) {
 }
 
 int32_t Server::read_text(const Endpoint& e, const abi::IpcMsg& msg, char* buf) {
-    char out[1024];
+    char out[2048];
     size_t n = 0;
     switch (e.node) {
-    case Node::kControl: n = _cards[e.card].status(out, sizeof(out)); break;
+    case Node::kControl:
+        n = _cards[e.card].status(out, sizeof(out));
+        if (n < sizeof(out)) n += _cards[e.card].dsp_status(out + n, sizeof(out) - n);
+        break;
+    case Node::kCtl:
+        if (_ctl_card < _card_count) {
+            n = _cards[_ctl_card].status(out, sizeof(out));
+            if (n < sizeof(out)) n += _cards[_ctl_card].dsp_status(out + n, sizeof(out) - n);
+        }
+        break;
     case Node::kOpl3: n = _fm.status(msg.fid, out, sizeof(out)); break;
     case Node::kSeq: n = usr::fmt_buf(out, "cards=%u active_card=%u events=%u\n", static_cast<unsigned>(_card_count), _seq_card, _seq_events); break;
     default: return abi::kErrInval;
@@ -182,6 +216,7 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     if (op != abi::OpCode::kWrite) return abi::kErrInval;
     switch (e.node) {
     case Node::kControl: card.wake(_ring); return card.control(_ring, buf, msg.len, abi::client_root(msg));
+    case Node::kCtl: return ctl(buf, msg.len, abi::client_root(msg));
     case Node::kSeq:
         if (_seq_card < _card_count) _cards[_seq_card].wake(_ring);
         return seq(buf, msg.len);

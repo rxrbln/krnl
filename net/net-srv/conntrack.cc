@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "crypto/siphash.h"
-#include "firewall.h"
+#include "nat.h"
 
 namespace net {
 
@@ -46,6 +46,7 @@ struct Flow {
     uint32_t until = 0;
     uint32_t retry = 0; // end of a SYN that does not fit: one side has forgotten the connection
     Side side[2];       // [0] began
+    NatState* nat = nullptr;
 };
 
 struct Datagram : Flow {
@@ -121,6 +122,11 @@ void erase(Flow* f) {
     unlist(f);
     --g_count;
     if (f->cls != kFragments) {
+        if (f->nat) {
+            NatState* ns = f->nat;
+            f->nat = nullptr;
+            nat_flow_erase(ns);
+        }
         g_bytes -= sizeof(Flow);
         return destroy(f);
     }
@@ -324,6 +330,85 @@ void track_limit(uint64_t bytes) {
     g_limit = static_cast<size_t>(bytes < kMost ? bytes : kMost);
 }
 
+void track_ensure_limit() {
+    if (!g_limit) {
+        const uint64_t ram = ram_bytes();
+        track_limit(ram ? ram / 64 : 4u * 1024u * 1024u);
+    }
+}
+
+Flow* track_find_flow(const Seen& p, bool* reply) {
+    if (p.proto == kNextFrag || p.icmp_error() || (p.icmp() && !asks(p) && !answers(p))) return nullptr;
+    Key k;
+    const bool swapped = key_of(p, &k);
+    Flow* f = find(k);
+    if (reply) *reply = f && f->swapped != swapped;
+    return f;
+}
+
+Flow* track_get_or_create(const Seen& p, bool* reply) {
+    if (p.proto == kNextFrag || p.icmp_error() || (p.icmp() && !asks(p) && !answers(p))) return nullptr;
+    track_ensure_limit();
+    Key k;
+    const bool swapped = key_of(p, &k);
+    if (Flow* f = find(k)) {
+        if (reply) *reply = f->swapped != swapped;
+        return f;
+    }
+    Flow* f = insert<Flow>(k, kOpening);
+    if (!f) return nullptr;
+    f->swapped = swapped;
+    if (p.proto == kProtoTcp) {
+        note_window(f, false, p, Segment(p));
+        f->loose = p.partial;
+    }
+    if (reply) *reply = false;
+    return f;
+}
+
+void track_touch_flow(Flow* f, const Seen& p, bool reply) {
+    if (!f) return;
+    if (p.proto == kProtoTcp) {
+        Track t;
+        t.flow = f;
+        t.reply = reply;
+        t = find_segment(p, t);
+        if (t.fresh) {
+            f->side[0] = Side{};
+            f->side[1] = Side{};
+            f->replied = f->open = f->reset = f->loose = false;
+            f->retry = 0;
+            note_window(f, false, p, Segment(p));
+            f->loose = p.partial;
+            touch(f, kOpening);
+        } else if (t.state != kInvalid) {
+            note_segment(p, t);
+        }
+        return;
+    }
+    f->replied |= reply;
+    touch(f, !f->replied ? kOpening : p.icmp() ? kClosing : kAnswered);
+}
+
+NatState* track_flow_nat(const Flow* f) { return f ? f->nat : nullptr; }
+void track_set_flow_nat(Flow* f, NatState* ns) { if (f) f->nat = ns; }
+
+void track_clear_nat() {
+    const bool keep_flows = fw_stateful();
+    for (size_t c = kOpening; c < kClasses; ++c) {
+        for (Flow* f = g_age[c].oldest; f;) {
+            Flow* next = f->newer;
+            if (f->nat) {
+                NatState* ns = f->nat;
+                f->nat = nullptr;
+                nat_flow_erase(ns);
+                if (!keep_flows) erase(f);
+            }
+            f = next;
+        }
+    }
+}
+
 Track track_find(const Seen& p) {
     Track t;
     Key k;
@@ -404,6 +489,7 @@ void track_text(Text& out) {
             if (ports) out.str(" port ").num(dport);
             else if (sport) out.str(" id ").num(sport);
             out.str(" ").str(k.proto == kProtoTcp ? kTcp[c] : f->replied ? "answered" : "unanswered");
+            if (f->nat) nat_flow_text(f->nat, out);
             out.str(" expires ").num(due(f->until) ? 0 : (f->until - g_now + 999) / 1000u).str("\n");
         }
 }

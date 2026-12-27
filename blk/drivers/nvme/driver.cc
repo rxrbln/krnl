@@ -151,6 +151,13 @@ bool nvme_reap(NvmeDev* d, abi::IoRing& ring, NvmeQueue& q) {
         moved = true;
     }
     if (moved) nv_w32(d->mmio, nvme_doorbell(d, q, true), q.head);
+    if (q.pending != 0 && nv_r32(d->mmio, kRegCsts) == ~0u) {
+        // PCIe surprise hot-removal: abort all pending commands immediately.
+        q.failed = true;
+        q.pending = 0;
+        for (uint32_t s = 0; s < kQDepth; ++s) q.cids[s] = 0;
+        return true;
+    }
     return q.pending == 0;
 }
 

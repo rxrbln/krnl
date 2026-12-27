@@ -1620,6 +1620,7 @@ alignas(64)   uint64_t g_iommu_comp[hal::x86::AmdIommu::kMaxUnits]{};
 alignas(4096) uint8_t  g_svm_iopm[hal::x86::AmdSvm::kIopmBytes];
 alignas(4096) uint8_t  g_svm_msrpm[hal::x86::AmdSvm::kMsrpmBytes];
 hal::x86::AmdIommu     g_amd_iommu;
+hal::x86::IntelVtd     g_intel_vtd;
 hal::x86::AmdSvm       g_amd_svm;
 hal::x86::IntelVmx     g_intel_vmx;
 
@@ -1683,23 +1684,58 @@ bool iommu_status_op(hal::IommuStatus* out) {
         out->last_event_addr = g_amd_iommu.last_fault_addr;
         return true;
     }
+    if (g_intel_vtd.unit_count > 0) {
+        g_intel_vtd.poll_events();
+        out->kind = "intel-vtd";
+        out->units = static_cast<uint32_t>(g_intel_vtd.unit_count);
+        out->active = g_intel_vtd.ready;
+        uint32_t doms = 0;
+        for (size_t i = 0; i < hal::x86::IntelVtd::kMaxDomains; ++i)
+            if (g_intel_vtd.domains[i].used) ++doms;
+        out->domains = doms;
+        out->events = g_intel_vtd.faults;
+        out->last_event_code = g_intel_vtd.last_fault_reason;
+        out->last_event_bdf = g_intel_vtd.last_fault_bdf;
+        out->last_event_addr = g_intel_vtd.last_fault_addr;
+        return true;
+    }
     if (g_acpi.dmar != nullptr) {
         out->kind = "intel-vtd";
-        out->units = 1;
+        out->units = 1u;
         out->active = false;
         return true;
     }
     return true;
 }
 
-int32_t iommu_create_domain_op() { return g_amd_iommu.create_domain(); }
-void iommu_destroy_domain_op(int32_t dom_id) { g_amd_iommu.destroy_domain(dom_id); }
-bool iommu_map_page_op(int32_t dom_id, uint64_t iova, hal::PhysAddr pa, bool writable) {
-    return g_amd_iommu.map_page(dom_id, iova, pa, true, writable);
+int32_t iommu_create_domain_op() {
+    if (g_amd_iommu.ready) return g_amd_iommu.create_domain();
+    if (g_intel_vtd.ready) return g_intel_vtd.create_domain();
+    return -1;
 }
-void iommu_unmap_page_op(int32_t dom_id, uint64_t iova) { g_amd_iommu.unmap_page(dom_id, iova); }
-bool iommu_attach_device_op(int32_t dom_id, uint16_t bdf) { return g_amd_iommu.attach_device(dom_id, bdf); }
-bool iommu_detach_device_op(uint16_t bdf) { g_amd_iommu.detach_device(bdf); return true; }
+void iommu_destroy_domain_op(int32_t dom_id) {
+    if (g_amd_iommu.ready) g_amd_iommu.destroy_domain(dom_id);
+    else if (g_intel_vtd.ready) g_intel_vtd.destroy_domain(dom_id);
+}
+bool iommu_map_page_op(int32_t dom_id, uint64_t iova, hal::PhysAddr pa, bool writable) {
+    if (g_amd_iommu.ready) return g_amd_iommu.map_page(dom_id, iova, pa, true, writable);
+    if (g_intel_vtd.ready) return g_intel_vtd.map_page(dom_id, iova, pa, true, writable);
+    return false;
+}
+void iommu_unmap_page_op(int32_t dom_id, uint64_t iova) {
+    if (g_amd_iommu.ready) g_amd_iommu.unmap_page(dom_id, iova);
+    else if (g_intel_vtd.ready) g_intel_vtd.unmap_page(dom_id, iova);
+}
+bool iommu_attach_device_op(int32_t dom_id, uint16_t bdf) {
+    if (g_amd_iommu.ready) return g_amd_iommu.attach_device(dom_id, bdf);
+    if (g_intel_vtd.ready) return g_intel_vtd.attach_device(dom_id, bdf);
+    return false;
+}
+bool iommu_detach_device_op(uint16_t bdf) {
+    if (g_amd_iommu.ready) { g_amd_iommu.detach_device(bdf); return true; }
+    if (g_intel_vtd.ready) { g_intel_vtd.detach_device(bdf); return true; }
+    return true;
+}
 
 bool vm_query_op(abi::VmCaps* out) {
     if (!out) return false;
@@ -1722,9 +1758,9 @@ bool vm_query_op(abi::VmCaps* out) {
         out->max_vcpus = ~0u;
         out->max_gpa = 1ULL << 48;
     }
-    if (g_amd_iommu.ready) out->caps |= abi::kVmCapIommu;
-    out->iommu_units = static_cast<uint32_t>(g_amd_iommu.unit_count);
-    out->iommu_faults = g_amd_iommu.faults;
+    if (g_amd_iommu.ready || g_intel_vtd.ready) out->caps |= abi::kVmCapIommu;
+    out->iommu_units = static_cast<uint32_t>(g_amd_iommu.ready ? g_amd_iommu.unit_count : g_intel_vtd.unit_count);
+    out->iommu_faults = g_amd_iommu.ready ? g_amd_iommu.faults : g_intel_vtd.faults;
     return true;
 }
 
@@ -1755,7 +1791,7 @@ void vm_destroy_op(hal::Vm& vm) {
         __atomic_store_n(&g_cpu[c].last_vcpu, nullptr, __ATOMIC_RELEASE);
     }
     int32_t& domain = g_amd_svm.available ? svm_vm(vm).iommu_dom : vmx_vm(vm).iommu_dom;
-    if (domain >= 0) g_amd_iommu.destroy_domain(domain);
+    if (domain >= 0) iommu_destroy_domain_op(domain);
     if (g_amd_svm.available) g_amd_svm.destroy_vm(svm_vm(vm));
     else {
         Cpu& me = this_cpu();
@@ -1764,19 +1800,24 @@ void vm_destroy_op(hal::Vm& vm) {
 }
 
 bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
-    const int32_t domain = g_amd_svm.available ? svm_vm(vm).iommu_dom : -1;
+    const int32_t domain = g_amd_svm.available ? svm_vm(vm).iommu_dom : vmx_vm(vm).iommu_dom;
     // Only lazy unmaps without an attached IOMMU (hpa == 0, writable == true) may zap a 2 MiB PDE on split OOM.
     const bool zap_on_oom = domain < 0 && hpa == 0 && writable;
     if (!(g_amd_svm.available ? g_amd_svm.map(svm_vm(vm), gpa, hpa, pages, writable, zap_on_oom)
                               : g_intel_vmx.map(vmx_vm(vm), gpa, hpa, pages, writable, zap_on_oom))) return false;
     if (domain < 0) return true;
-    if (hpa == 0) return g_amd_iommu.unmap_range(domain, gpa, pages);
-    if (!g_amd_iommu.map_range(domain, gpa, hpa, pages, true, writable)) {
-        (void)g_amd_iommu.unmap_range(domain, gpa, pages);
-        (void)g_amd_svm.map(svm_vm(vm), gpa, 0, pages, false, false);
+    const bool iommu_ok = (hpa == 0)
+        ? (g_amd_iommu.ready ? g_amd_iommu.unmap_range(domain, gpa, pages) : g_intel_vtd.unmap_range(domain, gpa, pages))
+        : (g_amd_iommu.ready ? g_amd_iommu.map_range(domain, gpa, hpa, pages, true, writable)
+                             : g_intel_vtd.map_range(domain, gpa, hpa, pages, true, writable));
+    if (!iommu_ok && hpa != 0) {
+        if (g_amd_iommu.ready) (void)g_amd_iommu.unmap_range(domain, gpa, pages);
+        else (void)g_intel_vtd.unmap_range(domain, gpa, pages);
+        if (g_amd_svm.available) (void)g_amd_svm.map(svm_vm(vm), gpa, 0, pages, false, false);
+        else (void)g_intel_vmx.map(vmx_vm(vm), gpa, 0, pages, false, false);
         return false;
     }
-    return true;
+    return iommu_ok;
 }
 
 hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
@@ -1832,9 +1873,13 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     return ok;
 }
 
-bool sync_npt_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32_t domain) {
+bool sync_nested_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32_t domain) {
     const auto* entries = reinterpret_cast<const uint64_t*>(phys_ptr(table_pa));
     const uint64_t step = 4096ULL << (level * 9);
+    auto map_rng = [&](uint64_t gpa, uint64_t addr, size_t count, bool wr) {
+        return g_amd_iommu.ready ? g_amd_iommu.map_range(domain, gpa, addr, count, true, wr)
+                                 : g_intel_vtd.map_range(domain, gpa, addr, count, true, wr);
+    };
     for (size_t i = 0; i < 512u;) {
         const uint64_t e = entries[i];
         if ((e & 1ULL) == 0) {
@@ -1852,13 +1897,13 @@ bool sync_npt_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32_t 
                     (ne & 0x000FFFFFFFFFF000ULL) != addr + static_cast<uint64_t>(run) * 4096u) break;
                 ++run;
             }
-            if (!g_amd_iommu.map_range(domain, gpa, addr, run, true, writable)) return false;
+            if (!map_rng(gpa, addr, run, writable)) return false;
             i += run;
         } else if (level == 1 && (e & (1ULL << 7)) != 0) {
-            if (!g_amd_iommu.map_range(domain, gpa, addr, 512u, true, writable)) return false;
+            if (!map_rng(gpa, addr, 512u, writable)) return false;
             ++i;
         } else {
-            if (!sync_npt_to_iommu(addr, level - 1, gpa, domain)) return false;
+            if (!sync_nested_to_iommu(addr, level - 1, gpa, domain)) return false;
             ++i;
         }
     }
@@ -1866,26 +1911,32 @@ bool sync_npt_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32_t 
 }
 
 bool vm_attach_pci_op(hal::Vm& vm, uint16_t bdf) {
-    if (!g_amd_iommu.ready || !g_amd_svm.available) return false;
-    if (bdf >= hal::x86::AmdIommu::kDevTabBdfs || g_amd_iommu.is_device_attached(bdf)) return false;
-    for (size_t i = 0; i < g_amd_iommu.unit_count; ++i)
-        if (g_amd_iommu.units[i].dev_id == bdf) return false;
+    if (!g_amd_iommu.ready && !g_intel_vtd.ready) return false;
+    if (!g_amd_svm.available && !g_intel_vmx.available) return false;
+    if (g_amd_iommu.ready) {
+        if (bdf >= hal::x86::AmdIommu::kDevTabBdfs || g_amd_iommu.is_device_attached(bdf)) return false;
+        for (size_t i = 0; i < g_amd_iommu.unit_count; ++i)
+            if (g_amd_iommu.units[i].dev_id == bdf) return false;
+    } else {
+        if (g_intel_vtd.is_device_attached(bdf)) return false;
+    }
     if (pci_read32(static_cast<uint8_t>(bdf >> 8), static_cast<uint8_t>((bdf >> 3) & 31u), static_cast<uint8_t>(bdf & 7u), 0) == 0xFFFFFFFFu) return false;
-    int32_t& domain = svm_vm(vm).iommu_dom;
+    int32_t& domain = g_amd_svm.available ? svm_vm(vm).iommu_dom : vmx_vm(vm).iommu_dom;
+    const uint64_t root_pa = g_amd_svm.available ? svm_vm(vm).npt_root_pa : vmx_vm(vm).ept_root_pa;
     bool fresh = false;
     if (domain < 0) {
-        domain = g_amd_iommu.create_domain();
+        domain = iommu_create_domain_op();
         if (domain < 0) return false;
         fresh = true;
-        if (svm_vm(vm).npt_root_pa != 0 && !sync_npt_to_iommu(svm_vm(vm).npt_root_pa, 3, 0, domain)) {
-            g_amd_iommu.destroy_domain(domain);
+        if (root_pa != 0 && !sync_nested_to_iommu(root_pa, 3, 0, domain)) {
+            iommu_destroy_domain_op(domain);
             domain = -1;
             return false;
         }
     }
-    if (!g_amd_iommu.attach_device(domain, bdf)) {
+    if (!iommu_attach_device_op(domain, bdf)) {
         if (fresh) {
-            g_amd_iommu.destroy_domain(domain);
+            iommu_destroy_domain_op(domain);
             domain = -1;
         }
         return false;
@@ -1917,6 +1968,10 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
     if (!hal::cmdline_has(g_cmdline, "iommu=off") && g_acpi.ivrs && g_acpi.ivrs_len >= 48u) {
         g_amd_iommu.init(g_acpi.ivrs, g_acpi.ivrs_len, g_kernel_identity_limit,
                          g_iommu_devtab, g_iommu_cmd, g_iommu_evt, g_iommu_comp,
+                         callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase);
+    }
+    if (!g_amd_iommu.ready && !hal::cmdline_has(g_cmdline, "iommu=off") && g_acpi.dmar && g_acpi.dmar_len >= 48u) {
+        g_intel_vtd.init(g_acpi.dmar, g_acpi.dmar_len, g_kernel_identity_limit,
                          callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase);
     }
     g_amd_svm.init(g_svm_iopm, g_svm_msrpm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
@@ -2645,10 +2700,13 @@ int32_t suspend_s3(uint32_t wake_secs) {
     halt();
 }
 
+uint64_t g_kaslr_base = 0;
+
 uint64_t hibernate_id() {
     uint64_t h = 0x53345F3634454649ULL; // "S4_64EFI"
-    h ^= reinterpret_cast<uint64_t>(&__ImageBase[0]) * 0x9E3779B97F4A7C15ULL;
-    h ^= reinterpret_cast<uint64_t>(&hal_s4_resume_entry) * 0xBF58476D1CE4E5B9ULL;
+    const uint64_t image = reinterpret_cast<uint64_t>(&__ImageBase[0]);
+    const uint64_t resume_off = reinterpret_cast<uint64_t>(&hal_s4_resume_entry) - image;
+    h ^= resume_off * 0xBF58476D1CE4E5B9ULL;
     const char* s = __DATE__ __TIME__;
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 0x100000001B3ULL;
     // Hash unpacked boot-module sizes (exact addresses are relocated automatically on resume).
@@ -2713,7 +2771,8 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
             spec.extra_ranges[spec.extra_range_count++] = hal::MemRegion{base, end - base, hal::kMemReserved, 0};
         };
         (void)each_image_section([&](uint64_t start, uint64_t end, uint32_t flags) {
-            if ((flags & 0x80000000u) != 0u) add_range(start, end);
+            // Save all sections when KASLR relocated the image so resume works from any boot base.
+            if (g_kaslr_base != 0 || (flags & 0x80000000u) != 0u) add_range(start, end);
         });
         for (uint32_t i = 0; i < g_mem.alloc_count(); ++i) {
             const hal::MemRegion& r = g_mem.alloc_regions()[i];
@@ -4017,16 +4076,96 @@ void hold_low_ram() {
 
 namespace {
 
-// The identity map ends where user space starts. Returns the address of fn in a copy of the image below that,
-// with its base relocations applied; nullptr when no copy is needed or possible. Runs before any data changes.
-uint64_t relocated(EfiBootServices* bs, uint64_t fn) {
+// Returns true if UCS-2 UEFI LoadOptions contain "nokaslr". Does not mutate globals.
+bool efi_has_nokaslr(EfiHandle image_handle, EfiSystemTable* st) {
+    struct EfiLoadedImage {
+        uint32_t revision;
+        EfiHandle parent_handle;
+        EfiSystemTable* system_table;
+        EfiHandle device_handle;
+        void* file_path;
+        void* reserved;
+        uint32_t load_options_size;
+        void* load_options;
+    };
+    static constexpr EfiGuid kLoadedImageGuid{0x5B1B31A1u, 0x9562u, 0x11D2u,
+                                              {0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu}};
+    if (!st || !st->boot_services || !st->boot_services->handle_protocol) return false;
+    using HandleProtocolFn = EfiStatus (*)(EfiHandle, const EfiGuid*, void**);
+    void* iface = nullptr;
+    if (reinterpret_cast<HandleProtocolFn>(st->boot_services->handle_protocol)(image_handle, &kLoadedImageGuid, &iface) != 0 || !iface)
+        return false;
+    const auto* li = static_cast<const EfiLoadedImage*>(iface);
+    if (!li->load_options || li->load_options_size < 14u) return false;
+    const auto* s = static_cast<const uint16_t*>(li->load_options);
+    const size_t n = li->load_options_size / 2u;
+    static constexpr char kWord[] = "nokaslr";
+    for (size_t i = 0; i + 7u <= n; ++i) {
+        const bool start_ok = (i == 0 || s[i - 1] <= ' ');
+        if (!start_ok) continue;
+        bool eq = true;
+        for (size_t k = 0; k < 7u; ++k) if (s[i + k] != static_cast<uint16_t>(kWord[k])) { eq = false; break; }
+        if (eq && (i + 7u == n || s[i + 7u] <= ' ')) return true;
+    }
+    return false;
+}
+
+uint64_t early_kaslr_entropy() {
+    uint32_t tsc_lo = 0, tsc_hi = 0;
+    asm volatile("rdtsc" : "=a"(tsc_lo), "=d"(tsc_hi));
+    uint64_t ent = (static_cast<uint64_t>(tsc_hi) << 32) | tsc_lo;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u));
+    if (ecx & (1u << 30)) {
+        for (int tries = 0; tries < 8; ++tries) {
+            uint64_t r = 0;
+            uint8_t ok = 0;
+            asm volatile("rdrand %0; setc %1" : "=r"(r), "=qm"(ok));
+            if (ok) { ent ^= r * 0x9E3779B97F4A7C15ULL; break; }
+        }
+    }
+    ent ^= (ent >> 33);
+    ent *= 0xFF51AFD7ED558CCDULL;
+    ent ^= (ent >> 33);
+    return ent;
+}
+
+// Relocates the PE32+ kernel image below kIdentityMax (for >64 GiB UEFI loads or KASLR).
+// Runs before any data changes. Returns the relocated entry address or 0 when already done.
+uint64_t relocated(EfiHandle image_handle, EfiSystemTable* st, uint64_t fn) {
+    if (g_kaslr_base != 0) return 0;
+    EfiBootServices* bs = st->boot_services;
     const uint64_t image = reinterpret_cast<uint64_t>(&__ImageBase[0]);
     const auto u32_at = [](uint64_t a) { return *reinterpret_cast<const uint32_t*>(a); };
     const uint64_t pe = image + u32_at(image + 0x3Cu);
     const uint32_t size = u32_at(pe + 0x50u), reloc = u32_at(pe + 0xB0u), reloc_size = u32_at(pe + 0xB4u);
-    if (image + size <= kIdentityMax) return 0;
-    uint64_t to = kIdentityMax - 1u;
-    if (bs->allocate_pages(1 /* below address */, 1 /* loader code */, (size + 4095u) / 4096u, &to) != 0) return 0;
+    const bool must_move = (image + size > kIdentityMax);
+    const bool want_kaslr = !efi_has_nokaslr(image_handle, st) && (reloc != 0 && reloc_size >= 8u);
+    if (!must_move && !want_kaslr) return 0;
+    const uint64_t pages = (size + 4095u) / 4096u;
+    uint64_t to = 0;
+    if (want_kaslr) {
+        const uint64_t ent = early_kaslr_entropy();
+        // Try randomized ceilings below 1 GiB (then below 128 MiB for small VMs) so the image
+        // stays safely inside low identity-mapped RAM while randomizing its load base.
+        const uint64_t ceilings[2] = {
+            (0x04000000ULL + ((ent & 0x3FFFFu) * 4096ULL)) & ~4095ULL,
+            (0x01000000ULL + (((ent >> 18) & 0x7FFFu) * 4096ULL)) & ~4095ULL,
+        };
+        for (uint64_t c : ceilings) {
+            uint64_t cand = c;
+            if (cand > size + 0x400000ULL &&
+                bs->allocate_pages(1 /* AllocateMaxAddress */, 1 /* EfiLoaderCode */, pages, &cand) == 0) {
+                to = cand;
+                break;
+            }
+        }
+    }
+    if (to == 0) {
+        if (!must_move) return 0;
+        to = kIdentityMax - 1u;
+        if (bs->allocate_pages(1 /* below address */, 1 /* loader code */, pages, &to) != 0) return 0;
+    }
     memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(image), size);
     for (uint32_t off = 0; off + 8u <= reloc_size;) {
         const uint64_t block = to + reloc + off;
@@ -4038,6 +4177,9 @@ uint64_t relocated(EfiBootServices* bs, uint64_t fn) {
         }
         off += bytes;
     }
+    // Mark relocation complete in the newly relocated image copy.
+    const uint64_t flag_off = reinterpret_cast<uint64_t>(&g_kaslr_base) - image;
+    *reinterpret_cast<uint64_t*>(to + flag_off) = to;
     return to + (fn - image);
 }
 
@@ -4099,10 +4241,15 @@ alignas(16) uint8_t g_boot_stack[65536];
 } // namespace
 
 extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
-    if (const uint64_t to = relocated(system_table->boot_services, reinterpret_cast<uint64_t>(&efi_main)))
+    if (const uint64_t to = relocated(image_handle, system_table, reinterpret_cast<uint64_t>(&efi_main)))
         return reinterpret_cast<EfiStatus (*)(EfiHandle, EfiSystemTable*)>(to)(image_handle, system_table);
     g_boot_efi = true;
-    efi_puts(system_table, "krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") x86_64 efi_main\n");
+    efi_puts(system_table, "krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") x86_64 efi_main");
+    if (g_kaslr_base != 0) {
+        efi_puts(system_table, " kaslr=");
+        efi_put_hex(system_table, g_kaslr_base);
+    }
+    efi_puts(system_table, "\n");
     probe_uefi_load_options(image_handle, system_table);
     if (g_cmdline[0] != '\0') {
         efi_puts(system_table, "krnl: cmdline=");

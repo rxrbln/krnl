@@ -108,7 +108,7 @@ private:
 
 // --- Interfaces and neighbours (iface.cc) ---
 
-enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWireguard, kBridge, kVlan };
+enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWireguard, kBridge, kVlan, kTun, kTap, kVeth };
 enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter, kPeer };
 
 struct IfAddr {
@@ -134,6 +134,7 @@ struct Station {
     uint32_t seen = 0;
 };
 struct WgTunnel;
+struct Vdev;
 
 struct Iface;
 // The 14 identity bytes of an LACP information TLV, in network order, then state.
@@ -166,6 +167,7 @@ struct Iface {
     uint32_t unit = 0;
     NicDev* nic = nullptr;       // null for the loopback and tunnels
     WgTunnel* tunnel = nullptr;
+    Vdev* vdev = nullptr;        // tun, tap, or veth state
     Bond* bond = nullptr; // virtual NIC, owned by this interface
     LacpPort lacp;
     uint64_t bond_tx_frames = 0, bond_tx_bytes = 0; // data since joining, excluding slow protocols
@@ -209,7 +211,7 @@ struct Iface {
     }
     bool online() const { return up && link; }
     bool watched() const { return captures || ports || master; } // whole frames with checksums are needed
-    bool ether() const { return nic || parent || kind == IfKind::kBridge; } // has Ethernet frames and neighbors
+    bool ether() const { return nic || parent || kind == IfKind::kBridge || kind == IfKind::kTap || kind == IfKind::kVeth; } // has Ethernet frames and neighbors
     bool bridges() const { return ports || kind == IfKind::kBridge; }
     bool loopback() const { return kind == IfKind::kLoopback; }
     uint32_t metric() const { return loopback() ? 0u : (tunnel ? 50u : kind == IfKind::kWifi ? 600u : 100u) + unit; }
@@ -218,6 +220,7 @@ struct Iface {
 
 int32_t iface_promisc(Iface* ifc, bool on); // counts its users
 void iface_input(Iface* ifc, const uint8_t* frame, size_t len);
+void iface_frame_input(Iface* ifc, const uint8_t* frame, size_t len);
 void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow = {}); // to its hardware as it is, at least kMinFrame
 void link_changed(Iface* ifc);
 int32_t vlan_command(Words& w);
@@ -495,9 +498,30 @@ const Vec<char>& query_result(const Query* q);
 void query_echo(const Rx& rx, uint16_t id, uint16_t seq);
 void queries_timers();
 
-// --- Packet filter (firewall.cc, conntrack.cc) ---
+// --- Virtual interfaces: tun, tap, veth (vdev.cc) ---
+
+int32_t tun_add(const char* name, size_t n);
+int32_t tap_add(const char* name, size_t n);
+int32_t veth_add(const char* name_a, size_t na, const char* name_b, size_t nb);
+void vdev_detach(Iface* ifc);
+void vdev_veth_link(Iface* ifc);
+bool vdev_tun_tx(Iface* ifc, const uint8_t* pkt, size_t len);
+void vdev_l2_tx(Iface* ifc, const uint8_t* frame, size_t len);
+bool veth_poll();
+bool veth_pending();
+void vdev_text(const Iface* ifc, Text& out);
+
+int32_t vdev_open(Iface* ifc, Vdev** out);
+void vdev_close(Vdev* d);
+uint32_t vdev_events(const Vdev* d);
+int32_t vdev_read(Vdev* d, uint8_t* dst, size_t n);
+int32_t vdev_write(Vdev* d, const uint8_t* src, size_t n);
+
+// --- Packet filter and NAT (firewall.cc, conntrack.cc, nat.cc) ---
 
 extern bool g_firewall; // there are rules; the functions for packets are called only then
+extern bool g_nat;      // NAT rules or active NAT translations exist
+bool fw_stateful();
 bool fw_in(const Rx& rx, const uint8_t* d, size_t len); // the whole datagram; false = drop
 bool fw_out(const Hop& hop, const Ip& dst, const uint8_t* pkt, size_t have, size_t len); // `have` of `len` bytes are at `pkt`
 bool fw_forward(const Rx& rx, const Hop& hop);
@@ -506,6 +530,8 @@ int32_t fw_load(const char* text, size_t n, Text& why); // replaces all rules or
 void fw_text(Text& out);
 void fw_connections(Text& out);
 void fw_timers();
+int32_t nat_write(const char* text, size_t n, Text& why);
+void nat_text(Text& out);
 
 // --- Files (files.cc) ---
 

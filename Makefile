@@ -658,6 +658,7 @@ USER_ELFS := \
 	$(USER_DIR)/init.elf \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
+	$(USER_DIR)/loop-srv.elf \
 	$(USER_DIR)/net-srv.elf \
 	$(USER_DIR)/tmpfs-srv.elf \
 	$(USER_DIR)/usb-srv.elf \
@@ -796,11 +797,11 @@ endif
 RIVR_TOOLS := \
 	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut date dd \
 	diff diffstat dirname du echo ed expand expr false file find fmt fold free grep gzip head \
-	hexdump hostname install join jq kill killall less ln ls make mkdir mkswap mktemp more mount mv nc ntpdate \
+	hexdump hostname install join jq kill killall less ln ls make mkdir mkswap mktemp more mv nc ntpdate \
 	paste patch pgrep pkill printenv printf ps pwd readelf readlink realpath reset rev rm \
 	rmdir rsync rurl scp sed seq sftp-server sh shasum shred shuf sleep sort split ssh sshd stat strings \
 	strip sync tac tail tar tee telnet test time timeout touch tr tree true truncate tsort \
-	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
+	uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
 KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay radplay poweroff reboot lsusb
 ifneq ($(filter x86 x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
@@ -813,7 +814,7 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg env fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs btrfs swapon swapoff mt nand
+EXT2_CXX_TOOLS := h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg env fetch httpd fw ifconfig wg luks losetup mount umount tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs btrfs swapon swapoff mt nand kpkg
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
@@ -1598,7 +1599,7 @@ $(USER_DIR)/libc_pthread.o: user/libc/pthread.cc user/libc/internal.h user/libc/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_posix_std.o: user/libc/posix_std.cc include/libc/stdio.h include/libc/stdlib.h include/libc/string.h include/libc/strings.h include/libc/unistd.h include/libc/time.h include/libc/getopt.h include/libc/libgen.h include/libc/dlfcn.h include/libc/sys/wait.h include/libc/sys/resource.h
+$(USER_DIR)/libc_posix_std.o: user/libc/posix_std.cc user/libc/dlfcn_ext.h include/libc/stdio.h include/libc/stdlib.h include/libc/string.h include/libc/strings.h include/libc/unistd.h include/libc/time.h include/libc/getopt.h include/libc/libgen.h include/libc/dlfcn.h include/libc/sys/wait.h include/libc/sys/resource.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -1887,6 +1888,11 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o $(BLK_DRV_OBJS) $(USER_LIB)
+
+$(USER_DIR)/loop-srv.elf: blk/loop-srv/main.cc user/common/stop.h blk/blk-srv/partitions.h $(USER_DIR)/blk_partitions.o $(BLK_DRV_H) user/common/klog.h user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/loop-srv/main.cc -o $(USER_DIR)/loop-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/loop-srv.o $(USER_DIR)/blk_partitions.o $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
 NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet cadence-gem brcmfmac dwmac-starfive $(USB_NET_DRVS)
@@ -2197,7 +2203,7 @@ ifeq ($(ARCH),i860)
 LDSO_EXTRA := $(I860_GCC_OBJS)
 endif
 
-$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld user/user_pie_i860.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
+$(USER_DIR)/ld.so.elf: user/ldso/main.cc user/ldso/elf_ver.h user/libc/dlfcn_ext.h include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld user/user_pie_i860.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
 ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
@@ -2212,6 +2218,12 @@ else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(LDSO_EXTRA)
 endif
+
+# Native package manager with SHA-256 verification and atomic Btrfs snapshot rollback
+$(USER_DIR)/ext2_kpkg.elf: user/pkg/main.cc user/pkg/kpkg_core.h include/crypto/sha256.h include/crypto/block_hash.h include/crypto/wipe.h include/abi/endian.h user/common/ring_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/pkg/main.cc -o $(USER_DIR)/ext2_kpkg.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_kpkg.o $(LIBC_LIB)
 
 # Shared objects (Phase 1): PIC builds of libc.so, libGL.so, libSDL.so, and dynamic linker tests
 PIC_DIR := $(USER_DIR)/pic

@@ -42,17 +42,21 @@ public:
     uint32_t tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now); // returns the ms until it wants to be called again, 0: at the next request
 
     size_t status(char* out, size_t room) const;
+    size_t dsp_status(char* out, size_t room) const;
     int32_t control(abi::IoRing& ring, const char* p, size_t n, bool root);
     int32_t capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf); // a read without samples is answered by tick()
     void suspend(abi::IoRing& ring, bool runtime = false);
     void resume(abi::IoRing& ring);
     void wake(abi::IoRing& ring);
     bool suspended() const { return _suspended; }
+    MasterDsp& dsp() { return _dsp; }
+    const MasterDsp& dsp() const { return _dsp; }
 
     SndDev* drv = nullptr;
 
 private:
     uint32_t gain() const { return _mute ? 0u : drv->set_volume ? 100u : _volume; }
+    bool needs_mixer(const Stream& s) const;
     Output* free_output() const;
     Output* mixer(abi::IoRing& ring, uint32_t rate); // the output that mixes, which another one may have to become
     void fail(abi::IoRing& ring, Output& o);
@@ -63,6 +67,7 @@ private:
     usr::Vec<Output*> _outputs{};
     usr::Vec<Stream*> _streams{};
     Tones _tones{};
+    MasterDsp _dsp{};
     uint32_t _volume = 80;
     bool _mute = false, _capture_open = false;
     struct Reading { // a read that waits for samples

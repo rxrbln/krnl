@@ -11,15 +11,26 @@
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
 #include "../../common/riscv_hyp.h"
+#include "../../common/sbi.h"
 #include "../../common/usercopy.h"
 
 extern "C" {
+extern char _kernel_start[];
+extern char _data_start[];
 extern char _kernel_end[];
 
 void hal_trap_entry();
 extern const uint64_t hal_secondary_start_pa;
 extern const uint64_t hal_boot_satp_pa;
 extern const uint64_t hal_kernel_phys_offset;
+extern const uint64_t hal_kernel_phys_start_pa;
+extern const uint64_t hal_boot_data_start_pa;
+extern const uint64_t hal_boot_data_end_pa;
+intptr_t hal_s3_sbi_enter(void* ctx, uint64_t ctx_pa, uintptr_t eid, uintptr_t fid, uint32_t type);
+int32_t hal_s4_snapshot_enter(void* ctx);
+void hal_s4_resume_entry();
+extern const uint8_t hal_s4_restore_trampoline_start[];
+extern const uint8_t hal_s4_restore_trampoline_end[];
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame, uintptr_t trap_stack_top);
 }
 
@@ -77,6 +88,8 @@ struct alignas(64) Cpu {
     hal::TlbGenerations tlb;
     hal::CpuTopology topo;
     void (*entry)(hal::CpuId);
+    bool started = false;
+    volatile uint32_t ap_entered = 0;
     void* guest = nullptr; // the vCPU whose translations the TLB holds
     struct Stack {
         alignas(16) uint8_t bytes[16384 - 16];
@@ -1146,25 +1159,26 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
     Cpu& c = g_cpu[target_cpu];
     c.entry = entry;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    register uintptr_t a0 asm("a0") = c.hw_id;
-    register uintptr_t a1 asm("a1") = hal_secondary_start_pa;
-    register uintptr_t a2 asm("a2") = reinterpret_cast<uintptr_t>(&c);
-    register uintptr_t a6 asm("a6") = 0;
-    register uintptr_t a7 asm("a7") = 0x48534D;
-    asm volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a2), "r"(a6), "r"(a7) : "memory");
-    return a0 == 0 ? nullptr : "refused by SBI hart_start";
+    const hal::sbi::Ret r = hal::sbi::hart_start(c.hw_id, hal_secondary_start_pa, reinterpret_cast<uintptr_t>(&c));
+    if (r.error == hal::sbi::kSuccess) {
+        c.started = true;
+        return nullptr;
+    }
+    return "refused by SBI hart_start";
 }
 
 void ipi_send(hal::CpuId target_cpu) {
     if (!g_cpu.has(target_cpu)) return;
-    register uintptr_t a0 asm("a0") = 1; // hart mask, relative to the base in a1
-    register uintptr_t a1 asm("a1") = g_cpu[target_cpu].hw_id;
-    register uintptr_t a6 asm("a6") = 0;
-    register uintptr_t a7 asm("a7") = 0x735049;
-    asm volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
+    (void)hal::sbi::send_ipi(1u, g_cpu[target_cpu].hw_id);
 }
 
 [[noreturn]] void halt() {
+    uintptr_t tp = 0;
+    asm volatile("mv %0, tp" : "=r"(tp));
+    if (tp != 0 && reinterpret_cast<Cpu*>(tp)->id != 0) {
+        asm volatile("csrc sstatus, %0; csrw sie, zero" : : "r"(kSstatusSie) : "memory");
+        (void)hal::sbi::hart_stop();
+    }
     for (;;) asm volatile("wfi");
 }
 
@@ -1199,6 +1213,282 @@ uintptr_t sbi_srst(uintptr_t reset_type, uintptr_t reset_reason) {
     // SBI SRST: 1 = cold reboot, 2 = warm reboot; fall back to shutdown on old firmware.
     if (sbi_srst(1, 0) != 0 && sbi_srst(2, 0) != 0) shutdown();
     halt();
+}
+
+struct alignas(64) SuspendContextRv64 {
+    uint64_t s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
+    uint64_t ra, sp, gp, tp;
+    uint64_t satp, stvec, sstatus, sie, sscratch, scounteren;
+};
+static_assert(offsetof(SuspendContextRv64, ra) == 0x60 && offsetof(SuspendContextRv64, satp) == 0x80 &&
+              offsetof(SuspendContextRv64, sscratch) == 0xA0 && offsetof(SuspendContextRv64, scounteren) == 0xA8);
+
+SuspendContextRv64 g_s3_ctx{};
+SuspendContextRv64 g_s4_ctx{};
+
+struct PlicSuspendState {
+    uint32_t priority[1024]{};
+    uint32_t enable[32]{};
+    uint32_t threshold = 0;
+    uint32_t irqs = 0;
+
+    void save() {
+        if (g_hw.aplic_base) {
+            irqs = g_hw.aplic_irqs < 1024u ? g_hw.aplic_irqs : 1023u;
+            auto* const aplic = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base));
+            const uint32_t words = (irqs + 31u) / 32u;
+            for (uint32_t w = 0; w < words && w < 32u; ++w) {
+                enable[w] = aplic[(0x1E00u / 4u) + w]; // setie[w]
+            }
+            return;
+        }
+        if (!g_hw.plic_base) return;
+        irqs = g_hw.plic_irqs < 1024u ? g_hw.plic_irqs : 1023u;
+        for (uint32_t i = 1u; i <= irqs; ++i) {
+            priority[i] = *reinterpret_cast<const volatile uint32_t*>(phys_ptr(g_hw.plic_base + i * 4u));
+        }
+        const uint32_t words = (irqs / 32u) + 1u;
+        for (uint32_t w = 0; w < words && w < 32u; ++w) {
+            enable[w] = *reinterpret_cast<const volatile uint32_t*>(plic_enable_word(w * 32u));
+        }
+        threshold = *reinterpret_cast<const volatile uint32_t*>(plic_context_regs());
+    }
+
+    void restore() const {
+        if (g_hw.aplic_base) {
+            aplic_init();
+            const uint32_t words = (irqs + 31u) / 32u;
+            for (uint32_t w = 0; w < words && w < 32u; ++w) {
+                const uint32_t m = enable[w];
+                for (uint32_t b = 0; m && b < 32u; ++b) {
+                    if ((m & (1u << b)) != 0u) (void)irq_enable(w * 32u + b);
+                }
+            }
+            return;
+        }
+        if (!g_hw.plic_base) return;
+        for (uint32_t i = 1u; i <= irqs; ++i) {
+            *reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.plic_base + i * 4u)) = priority[i];
+        }
+        const uint32_t words = (irqs / 32u) + 1u;
+        for (uint32_t w = 0; w < words && w < 32u; ++w) {
+            *reinterpret_cast<volatile uint32_t*>(plic_enable_word(w * 32u)) = enable[w];
+        }
+        *reinterpret_cast<volatile uint32_t*>(plic_context_regs()) = threshold;
+        asm volatile("fence iorw, iorw" ::: "memory");
+    }
+};
+
+PlicSuspendState g_plic_suspend{};
+
+void wait_secondary_harts_stopped() {
+    if (g_cpu.count() <= 1u || !hal::sbi::probe_extension(hal::sbi::kEidHsm)) return;
+    const uint64_t timeout = g_hw.timer_hz / 2u; // 500 ms
+    for (uint32_t c = 1u; c < g_cpu.count(); ++c) {
+        if (!g_cpu[c].started) continue;
+        const uint64_t start = timer_now();
+        for (;;) {
+            const hal::sbi::Ret st = hal::sbi::hart_get_status(g_cpu[c].hw_id);
+            if (st.error != hal::sbi::kSuccess || st.value == hal::sbi::kHsmStateStopped) break;
+            if (timer_now() - start > timeout) break;
+            asm volatile("nop" ::: "memory");
+        }
+    }
+}
+
+void restart_secondary_harts() {
+    if (g_cpu.count() <= 1u) return;
+    const uint64_t timeout = g_hw.timer_hz / 2u; // 500 ms
+    for (uint32_t c = 1u; c < g_cpu.count(); ++c) {
+        if (!g_cpu[c].started || !g_cpu[c].entry) continue;
+        __atomic_store_n(&g_cpu[c].ap_entered, 0u, __ATOMIC_RELEASE);
+        if (cpu_start(c, g_cpu[c].entry) == nullptr) {
+            const uint64_t start = timer_now();
+            while (__atomic_load_n(&g_cpu[c].ap_entered, __ATOMIC_ACQUIRE) == 0u &&
+                   timer_now() - start < timeout) {
+                asm volatile("nop" ::: "memory");
+            }
+        }
+    }
+}
+
+void restore_bsp_after_sleep(uintptr_t saved_sie) {
+    asm volatile("csrw sscratch, zero" ::: "memory");
+    asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)) : "memory");
+    asm volatile("csrw scounteren, %0" : : "r"(2UL) : "memory");
+    asm volatile("csrw sie, %0" : : "r"(saved_sie) : "memory");
+    g_plic_suspend.restore();
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    aspace_switch(g_cpu[0].aspace);
+    if (g_cpu[0].ctx) ctx_load(g_cpu[0].ctx);
+}
+
+int32_t suspend_s3(uint32_t wake_secs) {
+    if (this_cpu().id != 0) return -1;
+    asm volatile("csrc sstatus, %0" : : "r"(kSstatusSie) : "memory");
+
+    wait_secondary_harts_stopped();
+
+    Cpu& bsp = g_cpu[0];
+    ctx_store(bsp.ctx);
+    g_plic_suspend.save();
+
+    uintptr_t saved_sie = 0;
+    asm volatile("csrr %0, sie" : "=r"(saved_sie));
+
+    const uint64_t wake_deadline = wake_secs ? (timer_now() + static_cast<uint64_t>(wake_secs) * g_hw.timer_hz) : 0ULL;
+    if (wake_secs != 0u) {
+        (void)hal::sbi::set_timer(wake_deadline);
+        asm volatile("csrw sie, %0" : : "r"(kSieStie | kSieSeie) : "memory");
+    } else {
+        (void)hal::sbi::set_timer(~0ULL);
+        asm volatile("csrw sie, %0" : : "r"(kSieSeie | kSieSsie) : "memory");
+    }
+
+    intptr_t rc = hal::sbi::kErrNotSupported;
+    if (hal::sbi::probe_extension(hal::sbi::kEidSusp)) {
+        rc = hal_s3_sbi_enter(&g_s3_ctx, kern_phys(&g_s3_ctx),
+                              hal::sbi::kEidSusp, hal::sbi::kFidSuspSystemSuspend,
+                              hal::sbi::kSuspSleepSuspendToRam);
+    }
+    if (rc != hal::sbi::kSuccess && hal::sbi::probe_extension(hal::sbi::kEidHsm)) {
+        rc = hal_s3_sbi_enter(&g_s3_ctx, kern_phys(&g_s3_ctx),
+                              hal::sbi::kEidHsm, hal::sbi::kFidHsmHartSuspend,
+                              hal::sbi::kHsmSuspendRetentive);
+    }
+
+    // Clean timed WFI fallback when SBI SUSP/HSM suspend is unsupported or woke early.
+    if (wake_secs != 0u) {
+        while (timer_now() < wake_deadline) {
+            (void)hal::sbi::set_timer(wake_deadline);
+            asm volatile("wfi" ::: "memory");
+        }
+        (void)hal::sbi::set_timer(~0ULL);
+    } else if (rc != hal::sbi::kSuccess) {
+        asm volatile("wfi" ::: "memory");
+    }
+
+    restore_bsp_after_sleep(saved_sie);
+    restart_secondary_harts();
+    return 0;
+}
+
+uint64_t hibernate_id() {
+    uint64_t h = 0x53345F5256363400ULL | 0x6456ULL; // "S4_RV64"
+    h ^= hal_kernel_phys_start_pa * 0x9E3779B97F4A7C15ULL;
+    h ^= reinterpret_cast<uint64_t>(_kernel_start) * 0x94D049BB133111EBULL;
+    h ^= reinterpret_cast<uint64_t>(&hal_s4_resume_entry) * 0xBF58476D1CE4E5B9ULL;
+    h ^= g_satp_mode * 0x517CC1B727220A95ULL;
+    const char* s = __DATE__ __TIME__;
+    for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 0x100000001B3ULL;
+    return h;
+}
+
+uint32_t hibernate_boot_mods(hal::MemRegion*, uint32_t) {
+    // Embedded boot modules reside at fixed addresses inside .rodata and never shift across boots.
+    return 0u;
+}
+
+int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
+    if (this_cpu().id != 0 || !cb) return -1;
+    asm volatile("csrc sstatus, %0" : : "r"(kSstatusSie) : "memory");
+
+    wait_secondary_harts_stopped();
+
+    Cpu& bsp = g_cpu[0];
+    ctx_store(bsp.ctx);
+    g_plic_suspend.save();
+
+    uintptr_t saved_sie = 0;
+    asm volatile("csrr %0, sie" : "=r"(saved_sie));
+
+    const int32_t resumed = hal_s4_snapshot_enter(&g_s4_ctx);
+    if (resumed == 0) {
+        hal::S4SnapshotSpec spec{};
+        spec.kernel_id = hibernate_id();
+        spec.resume_cr3 = g_kernel_satp;
+        spec.resume_entry = reinterpret_cast<uint64_t>(&hal_s4_resume_entry);
+        spec.resume_ctx = reinterpret_cast<uint64_t>(&g_s4_ctx);
+        auto add_range = [&](uint64_t base, uint64_t end) {
+            base &= ~4095ULL;
+            end = (end + 4095ULL) & ~4095ULL;
+            if (end <= base || spec.extra_range_count >= 96u) return;
+            spec.extra_ranges[spec.extra_range_count++] = hal::MemRegion{base, end - base, hal::kMemReserved, 0};
+        };
+        add_range(hal_boot_data_start_pa, hal_boot_data_end_pa);
+        add_range(kern_phys(_data_start), kern_phys(_kernel_end));
+        for (uint32_t i = 0; i < g_mem.alloc_count(); ++i) {
+            const hal::MemRegion& r = g_mem.alloc_regions()[i];
+            add_range(r.base, r.base + r.size);
+        }
+        const bool ok = cb(ctx, spec);
+        restart_secondary_harts();
+        return ok ? 0 : -1;
+    }
+
+    // Resumed from disk via hal_s4_resume_entry!
+    restore_bsp_after_sleep(saved_sie);
+    restart_secondary_harts();
+    return 1;
+}
+
+[[noreturn]] void hibernate_restore(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
+                                    uint64_t resume_entry, uint64_t resume_ctx,
+                                    const uint64_t* safe_pt_pas, uint32_t safe_pt_count) {
+    asm volatile("csrc sstatus, %0; csrw sie, zero" : : "r"(kSstatusSie) : "memory");
+    (void)hal::sbi::set_timer(~0ULL);
+    wait_secondary_harts_stopped();
+
+    // Mask all external interrupts in PLIC before restoring RAM.
+    if (g_hw.plic_base) {
+        const uint32_t irqs = g_hw.plic_irqs < 1024u ? g_hw.plic_irqs : 1023u;
+        const uint32_t words = (irqs / 32u) + 1u;
+        for (uint32_t w = 0; w < words && w < 32u; ++w) {
+            *reinterpret_cast<volatile uint32_t*>(plic_enable_word(w * 32u)) = 0u;
+        }
+        asm volatile("fence iorw, iorw" ::: "memory");
+    }
+
+    if (!safe_pt_pas || safe_pt_count < 3u) halt();
+    const uint64_t tramp_pa = safe_pt_pas[0];
+    const uint64_t scratch_pa = safe_pt_pas[1];
+    const uint64_t safe_l2_pa = safe_pt_pas[2];
+
+    // Build a safe Sv39 root table mapping tramp_pa (identity) and higher-half kernel (L2[510]).
+    auto* safe_l2 = reinterpret_cast<uint64_t*>(phys_ptr(safe_l2_pa));
+    for (uint32_t i = 0; i < 512u; ++i) safe_l2[i] = 0ULL;
+    const uint64_t ram_flags = ram_pte_flags();
+    const uint64_t tramp_giga = tramp_pa & ~(kGiga - 1u);
+    const uint64_t kern_giga = g_hw.ram_base & ~(kGiga - 1u);
+    safe_l2[tramp_giga >> 30] = make_pte(static_cast<uintptr_t>(tramp_giga), ram_flags);
+    safe_l2[510] = make_pte(static_cast<uintptr_t>(kern_giga), ram_flags);
+    const uint64_t safe_satp = kSatpModeSv39 | (safe_l2_pa >> 12);
+
+    const size_t tlen = static_cast<size_t>(hal_s4_restore_trampoline_end - hal_s4_restore_trampoline_start);
+    if (tlen > 0xF00u) halt();
+    auto* dst = reinterpret_cast<uint8_t*>(phys_ptr(tramp_pa));
+    for (size_t i = 0; i < tlen; ++i) dst[i] = hal_s4_restore_trampoline_start[i];
+
+    auto* mbox = reinterpret_cast<volatile uint64_t*>(phys_ptr(tramp_pa) + 0xF00u);
+    mbox[0] = ops_pa;
+    mbox[1] = op_count;
+    mbox[2] = scratch_pa;
+    mbox[3] = resume_cr3;
+    mbox[4] = resume_entry;
+    mbox[5] = resume_ctx;
+    mbox[6] = safe_satp;
+
+    asm volatile("fence rw, rw; fence.i; sfence.vma; csrw satp, %0; sfence.vma" : : "r"(safe_satp) : "memory");
+    reinterpret_cast<void (*)()>(static_cast<uintptr_t>(tramp_pa))();
+    halt();
+}
+
+[[noreturn]] void poweroff_s4() {
+    asm volatile("csrc sstatus, %0; csrw sie, zero" : : "r"(kSstatusSie) : "memory");
+    wait_secondary_harts_stopped();
+    shutdown();
 }
 
 } // namespace
@@ -1291,6 +1581,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 }
 
 extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
+    __atomic_store_n(&cpu->ap_entered, 1u, __ATOMIC_RELEASE);
     asm volatile("mv tp, %0" : : "r"(cpu));
     asm volatile("sfence.vma" ::: "memory");
     asm volatile("csrw satp, %0" : : "r"(g_kernel_satp) : "memory");
@@ -1388,6 +1679,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .suspend_s3 = suspend_s3,
+        .hibernate_id = hibernate_id,
+        .hibernate_boot_mods = hibernate_boot_mods,
+        .hibernate_snapshot = hibernate_snapshot,
+        .hibernate_restore = hibernate_restore,
+        .poweroff_s4 = poweroff_s4,
         .aspace_query_page = aspace_query_page,
         .aspace_map_huge = aspace_map_huge,
         .prot_none_supported = true,

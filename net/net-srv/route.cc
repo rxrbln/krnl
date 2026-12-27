@@ -61,7 +61,7 @@ bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels
         if (!best->via.any()) h.next = best->via;
     } else if (dst.multicast() || dst.broadcast()) { // stays on one link: that of the source or the preferred one
         for (Iface* i : g_ifaces) {
-            if ((!i->nic && !i->parent) || !i->online() || (ifc && i != ifc)) continue;
+            if ((!i->ether() && i->kind != IfKind::kTun) || !i->online() || (ifc && i != ifc)) continue;
             const bool own = !src.any() && owns(i, src);
             if (!h.ifc || (own != best_own ? own : i->metric() < h.ifc->metric())) h.ifc = i, best_own = own;
         }

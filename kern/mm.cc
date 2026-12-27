@@ -728,7 +728,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
                     g_pci_devs[i].cmd = static_cast<uint16_t>(next_cs);
-                    if (d.dma_pid == 0) g_pci_devs[i].dma_pid = t->pid;
+                    if (d.dma_pid == 0) {
+                        g_pci_devs[i].dma_pid = t->pid;
+                        iommu_attach_task_pci(t, g_pci_devs[i]);
+                    }
                     if (is_uhci) {
                         // Disable UHCI legacy keyboard/mouse SMI emulation and enable PCI PIRQ (16-bit PCI reg 0xC0 = LEGSUP),
                         // preserving the upper 16 bits at 0xC2. Only write back R/WC status bits (0x8F00) that are currently set
@@ -818,7 +821,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             PciDevice& d = g_pci_devs[i];
             if (!(d.bars[0].flags & abi::kPciBarIo) || d.bars[0].addr != io_bar) continue;
             info.pci_bdf = abi::pci_encode_bdf(d.bus, d.slot, d.func) + 1u;
-            if (d.dma_pid == 0) d.dma_pid = t->pid;
+            if (d.dma_pid == 0) {
+                d.dma_pid = t->pid;
+                iommu_attach_task_pci(t, d);
+            }
         }
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
             return abi::kErrPerm;
@@ -1101,6 +1107,11 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
             if (!o || first + at + n > o->npages) return abi::kErrInval;
             for (size_t i = 0; i < n; ++i) pa[i] = static_cast<uint64_t>(o->page(first + at + i)) + page_off;
         }
+        for (size_t i = 0; i < n; ++i) {
+            if (process_of(t).iommu_dom >= 0) {
+                iommu_map_task_dma(t, static_cast<hal::PhysAddr>(pa[i] & ~static_cast<uint64_t>(page_sz - 1u)), 1u);
+            }
+        }
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]) + at * sizeof(*pa), pa, n * sizeof(*pa))) return abi::kErrPerm;
     }
     return abi::kErrOk;
@@ -1203,6 +1214,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
                       base_va + static_cast<hal::VirtAddr>(i) * page_sz,
                       static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite), 1);
     }
+    iommu_map_task_dma(t, pa, num_pages);
     if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         return abi::kErrPerm;
     }
@@ -1750,6 +1762,45 @@ hal::VirtAddr default_mmap_base() {
     return g_boot ? (g_boot->user_vbase + 0x140000u) : 0;
 }
 
+void iommu_map_task_dma(Task* t, hal::PhysAddr pa, size_t pages) {
+    if (!t || !g_hal || !g_hal->iommu_map_page || pa == 0 || pages == 0) return;
+    Task& leader = process_of(t);
+    if (leader.iommu_dom < 0) return;
+    const uint32_t page_sz = g_boot->page_size;
+    for (size_t i = 0; i < pages; ++i) {
+        const hal::PhysAddr p = pa + static_cast<hal::PhysAddr>(i) * page_sz;
+        (void)g_hal->iommu_map_page(leader.iommu_dom, static_cast<uint64_t>(p), p, true);
+    }
+}
+
+void iommu_attach_task_pci(Task* t, const PciDevice& d) {
+    if (!t || !g_iommu_strict || !g_hal || !g_hal->iommu_status || !g_hal->iommu_create_domain ||
+        !g_hal->iommu_attach_device || !g_hal->iommu_map_page) return;
+    hal::IommuStatus st{};
+    if (!g_hal->iommu_status(&st) || !st.active) return;
+    Task& leader = process_of(t);
+    if (leader.iommu_dom < 0) {
+        leader.iommu_dom = g_hal->iommu_create_domain();
+        if (leader.iommu_dom < 0) return;
+        // Identity-map all already-pinned DMA pages owned by this driver process into its domain.
+        for (size_t i = 0; i < leader.owned.size(); ++i) {
+            if (leader.owned[i].dma) {
+                const hal::PhysAddr p = leader.owned[i].pa;
+                (void)g_hal->iommu_map_page(leader.iommu_dom, static_cast<uint64_t>(p), p, true);
+            }
+        }
+    }
+    const uint16_t bdf = static_cast<uint16_t>((static_cast<uint16_t>(d.bus) << 8) |
+                                               (static_cast<uint16_t>(d.slot) << 3) | d.func);
+    (void)g_hal->iommu_attach_device(leader.iommu_dom, bdf);
+}
+
+void iommu_release_task(Task& leader) {
+    if (leader.iommu_dom < 0) return;
+    if (g_hal && g_hal->iommu_destroy_domain) g_hal->iommu_destroy_domain(leader.iommu_dom);
+    leader.iommu_dom = -1;
+}
+
 // Keep the driver name exported in /dev/pci in sync with the owner.
 // devmgr only considers unbound functions for automatic driver startup.
 void release_pci_bindings(uint32_t pid) {
@@ -1760,6 +1811,11 @@ void release_pci_bindings(uint32_t pid) {
         const bool bound = d.owner_pid == pid;
         if (!bound && d.dma_pid != pid) continue;
         if (bound || d.owner_pid == 0) pci_stop_dma(d);
+        if (g_hal && g_hal->iommu_detach_device) {
+            const uint16_t bdf = static_cast<uint16_t>((static_cast<uint16_t>(d.bus) << 8) |
+                                                       (static_cast<uint16_t>(d.slot) << 3) | d.func);
+            (void)g_hal->iommu_detach_device(bdf);
+        }
         if (d.dma_pid == pid) d.dma_pid = 0;
         if (!bound) continue;
         agp_gart_unbound(d);
@@ -1767,6 +1823,7 @@ void release_pci_bindings(uint32_t pid) {
         d.owner_pid = 0;
         d.driver[0] = '\0';
     }
+    if (Task* leader = find_task_by_id(pid)) iommu_release_task(process_of(leader));
 }
 
 bool vma_range_overlaps(const Task* t, hal::VirtAddr start, hal::VirtAddr end) {
@@ -2045,10 +2102,13 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 ++i;
             }
         }
-        if (Vma* inserted = m.vm.insert(Vma{is_file ? VmaKind::kFile : VmaKind::kAnon, vflags, static_cast<uint8_t>(is_guard ? 1u : 0u),
-                                            file_svc_fd, static_cast<uint32_t>(file_off), file_mod_idx, base_va,
-                                            static_cast<hal::VirtAddr>(base_va + map_bytes)}, page_sz)) {
-            m.vm.merge_around(static_cast<size_t>(inserted - m.vm.vmas.begin()));
+        {
+            kern::SpinLockGuard mm_guard(m.mm_lock);
+            if (Vma* inserted = m.vm.insert(Vma{is_file ? VmaKind::kFile : VmaKind::kAnon, vflags, static_cast<uint8_t>(is_guard ? 1u : 0u),
+                                                file_svc_fd, static_cast<uint32_t>(file_off), file_mod_idx, base_va,
+                                                static_cast<hal::VirtAddr>(base_va + map_bytes)}, page_sz)) {
+                m.vm.merge_around(static_cast<size_t>(inserted - m.vm.vmas.begin()));
+            }
         }
         if (!is_lazy) swap_maybe_reclaim();
     } else {
@@ -2134,6 +2194,7 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
     Task& m = process_of(t);
     swap_drop_range(m, start_va, end_va);
     if (g_hal->aspace_query_page != nullptr) {
+        kern::SpinLockGuard mm_guard(m.mm_lock);
         kern::Vec<Vma>& vmas = m.vm.vmas;
         size_t i = m.vm.first_end_above(start_va);
         while (i < vmas.size() && vmas[i].start < end_va) {
@@ -2257,6 +2318,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
     ++m.page_changes;
     size_t updated = 0;
     if (g_hal->aspace_query_page != nullptr) {
+        kern::SpinLockGuard mm_guard(m.mm_lock);
         kern::Vec<Vma>& vmas = m.vm.vmas;
         size_t i = m.vm.first_end_above(start_va);
         const uint32_t eff_map_flags = map_flags == 0 ? hal::kMapProtNone : map_flags;
@@ -2810,6 +2872,62 @@ static hal::PhysAddr touch_page(const Task* t) {
 }
 
 // A copy by the kernel cannot wait for swapping: it takes from the reserve for that.
+// Lock-free-of-g_kern_lock fast path for demand-zero anonymous page faults.
+// Serializes only on the faulting process's per-address-space mm_lock and uses per-CPU PMM magazines.
+bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va) {
+    if (!g_hal || !g_boot || !g_hal->aspace_query_page || !g_hal->aspace_map_page) return false;
+    if (cpu >= g_cpu_limit) return false;
+    const size_t idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
+    if (idx >= kNoTask) return false;
+    Task* t = &g_tasks[idx];
+    if (__atomic_load_n(&t->ending, __ATOMIC_ACQUIRE) || t->swap_wait_err || t->swap_wait_nomem) return false;
+    Task& leader = process_of(t);
+    if (__atomic_load_n(&leader.exiting, __ATOMIC_ACQUIRE) || leader.debug != 0 ||
+        leader.aspace == hal::kInvalidAspace) return false;
+    if (!leader.mm_lock.try_lock()) return false;
+
+    bool resolved = false;
+    const uint32_t page_sz = g_boot->page_size;
+    if (!__atomic_load_n(&t->ending, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&leader.exiting, __ATOMIC_ACQUIRE) &&
+        leader.debug == 0 && g_pmm.can_spare(8u)) {
+        const size_t vi = leader.vm.first_extent_above(page_va, page_sz);
+        if (vi < leader.vm.vmas.size() && leader.vm.vmas[vi].start <= page_va) {
+            const Vma& v = leader.vm.vmas[vi];
+            const uint32_t orig_flags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+            const bool thp_eligible = (g_hal->aspace_map_huge != nullptr &&
+                                       (v.end - v.start) >= kHugePageSize &&
+                                       (page_va & (kHugePageSize - 1u)) == 0);
+            if (!(v.has_guard && page_va == v.end) &&
+                v.kind == VmaKind::kAnon &&
+                (v.flags & kPageFlagLazy) != 0 &&
+                (v.flags & (kPageFlagCow | kPageFlagShared)) == 0 &&
+                orig_flags != 0 && (orig_flags & hal::kMapExec) == 0 &&
+                !thp_eligible &&
+                leader.vm.swap_find(page_va) == 0) {
+                hal::PhysAddr exist_pa = 0;
+                if (!g_hal->aspace_query_page(leader.aspace, page_va, &exist_pa, nullptr) || exist_pa == 0) {
+                    const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+                    if (new_pa != 0) {
+                        g_hal->phys_zero(new_pa, page_sz);
+                        if (g_hal->aspace_map_page(leader.aspace, page_va, new_pa, orig_flags)) {
+                            __atomic_fetch_add(&leader.page_changes, 1u, __ATOMIC_RELAXED);
+                            __atomic_fetch_add(&g_demand_faults, 1u, __ATOMIC_RELAXED);
+                            __atomic_fetch_add(&g_fast_anon_faults, 1u, __ATOMIC_RELAXED);
+                            if (page_va >= user_stack_low()) __atomic_fetch_add(&g_stack_grows, 1u, __ATOMIC_RELAXED);
+                            resolved = true;
+                        } else {
+                            g_pmm.free_page(new_pa);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    leader.mm_lock.unlock();
+    return resolved;
+}
+
 PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool can_wait) {
     const uint32_t page_sz = g_boot->page_size;
     Task& vt = process_of(t);

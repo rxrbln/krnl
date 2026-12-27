@@ -113,13 +113,16 @@ inline bool find_volume(abi::IoRing& ring, const char* spec, char (&path)[kDevic
             line = *end ? end + 1 : end;
         }
     };
-    // A name for each disk, each partition and each "<disk>.parts"
+    // A name for each disk/loop, each partition and each "<disk>.parts"
     for (size_t i = 0; i < names.size();) {
-        static constexpr char kDisk[] = "blk", kParts[] = ".parts";
+        static constexpr char kDisk[] = "blk", kLoop[] = "loop", kParts[] = ".parts";
         const char* const name = names.data() + i;
         const size_t n = cstr_len(name), tail = sizeof(kParts) - 1u;
         i += n + 1u;
-        if (n < sizeof(kDisk) || !volume::same(name, kDisk, sizeof(kDisk) - 1u, false)) continue;
+        const bool is_blk = n >= sizeof(kDisk) && volume::same(name, kDisk, sizeof(kDisk) - 1u, false);
+        const bool is_loop = n >= sizeof(kLoop) && volume::same(name, kLoop, sizeof(kLoop) - 1u, false) &&
+                             name[sizeof(kLoop) - 1u] >= '0' && name[sizeof(kLoop) - 1u] <= '9';
+        if (!is_blk && !is_loop) continue;
         Vec<char> dev;
         if (!dev.append("/dev/", 5) || !dev.append(name, n)) return false;
         const bool list = n > tail && volume::same(name + n - tail, kParts, tail, false);

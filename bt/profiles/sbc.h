@@ -9,7 +9,10 @@
 
 namespace bt {
 
-constexpr uint8_t kSbcSyncword = 0x9Cu;
+constexpr uint8_t kSbcSyncword  = 0x9Cu;
+constexpr uint8_t kMsbcSyncword = 0xADu;
+constexpr size_t  kMsbcFrameLen = 57u;
+constexpr size_t  kMsbcPcmSamples = 120u;
 
 enum class SbcMode : uint8_t {
     kMono        = 0,
@@ -25,12 +28,26 @@ enum class SbcAlloc : uint8_t {
 
 struct SbcConfig {
     uint32_t freq     = 44100; // 16000, 32000, 44100, 48000
-    uint8_t  blocks   = 16;    // 4, 8, 12, 16
+    uint8_t  blocks   = 16;    // 4, 8, 12, 16 (or 15 for mSBC)
     uint8_t  subbands = 8;     // 4, 8
     SbcMode  mode     = SbcMode::kJointStereo;
     SbcAlloc alloc    = SbcAlloc::kLoudness;
     uint8_t  bitpool  = 53;    // 2..250 (default 53 for 44.1kHz, 51 for 48kHz)
+    bool     msbc     = false; // HFP 1.7 wideband mSBC (0xAD syncword, 16kHz, 15blk, 8sb, mono, bp=26)
 };
+
+// Standard HFP 1.7 mSBC configuration (57 bytes/frame, 120 mono samples @ 16 kHz)
+inline SbcConfig msbc_config() {
+    SbcConfig cfg{};
+    cfg.freq     = 16000;
+    cfg.blocks   = 15;
+    cfg.subbands = 8;
+    cfg.mode     = SbcMode::kMono;
+    cfg.alloc    = SbcAlloc::kLoudness;
+    cfg.bitpool  = 26;
+    cfg.msbc     = true;
+    return cfg;
+}
 
 // Returns true if all fields in cfg are valid per A2DP v1.3 Section 12.
 bool sbc_config_valid(const SbcConfig& cfg);
@@ -78,6 +95,37 @@ private:
 
     // Polyphase analysis filterbank delay lines (up to 2 channels x 80 taps)
     int16_t   x_[2][80]{};
+};
+
+// Freestanding fixed-point integer SBC & mSBC decoder (A2DP v1.3 Section 12.7 + HFP 1.7 mSBC).
+class SbcDecoder {
+public:
+    SbcDecoder() = default;
+
+    void reset();
+
+    const SbcConfig& last_config() const { return cfg_; }
+    size_t last_frame_length() const { return last_frame_len_; }
+
+    // Parses a 4-byte SBC/mSBC header without decoding audio. Returns expected frame size in bytes, or 0 if invalid.
+    static size_t parse_header(const uint8_t* frame, size_t len, SbcConfig& out_cfg);
+
+    // Decodes one SBC or mSBC frame into interleaved 16-bit signed PCM (`out_pcm`, capacity in int16_t samples).
+    // Returns number of PCM frames produced (blocks * subbands), or 0 on sync/CRC/length error.
+    // If `bytes_consumed` is non-null, writes the exact SBC frame size consumed.
+    size_t decode_frame(const uint8_t* frame, size_t frame_len,
+                        int16_t* out_pcm, size_t out_sample_cap,
+                        size_t* bytes_consumed = nullptr);
+
+private:
+    void synthesize_4(int ch, const int32_t sb[16][8], int nblk, int16_t* pcm, int stride);
+    void synthesize_8(int ch, const int32_t sb[16][8], int nblk, int16_t* pcm, int stride);
+
+    SbcConfig cfg_{};
+    size_t    last_frame_len_ = 0;
+
+    // Polyphase synthesis filterbank delay lines (up to 2 channels x 160 taps, Q15)
+    int32_t   v_[2][160]{};
 };
 
 } // namespace bt

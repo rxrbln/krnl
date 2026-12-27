@@ -599,6 +599,7 @@ extern "C" char __tdata_start[] __attribute__((weak));
 extern "C" char __tdata_end[] __attribute__((weak));
 extern "C" char __tbss_end[] __attribute__((weak));
 extern "C" const abi::DlRuntimeOps* __krnl_dl_ops = nullptr;
+extern "C" const void* __krnl_dl_ext_ops = nullptr;
 constexpr uintptr_t kTlsAlign = 64; // as in the linker scripts
 
 size_t tls_room() {

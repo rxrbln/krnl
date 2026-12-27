@@ -373,6 +373,7 @@ struct PciDevice {
     uint32_t dma_pid; // process that mapped the function first and may have given it memory, bound or not
     uint32_t dma_keep; // entry of g_dma_keeps + 1, 0 = none
     bool     dma_on;   // its driver asked for DMA
+    bool     removed;  // hot-removed via PCIe hotplug or /dev/pci remove
     abi::VirtioPciCaps virtio;
     char     driver[24];
     // Ports outside the BARs granted to the owner: SMBus base and PM index, IMC mailbox, CardBus windows
@@ -743,6 +744,8 @@ struct Task {
     uint64_t poll_until;   // end of the kPoll in progress, 0 = none
     bool poll_interrupted; // a signal handler ran during it
     uint32_t poll_waits;   // first entry of g_poll_waits + 1
+    int32_t iommu_dom;     // per-process IOMMU DMA isolation domain (-1 = none)
+    kern::SpinLock mm_lock; // per-process address-space/VMA lock (allows lock-free-of-g_kern_lock anon faults)
     void wait_on(WaitOn kind, uint64_t id); // blocks until for_waiters(kind, id) wakes it or its state changes
     WaitOn wait_kind;
     uint64_t wait_id;
@@ -969,11 +972,22 @@ struct IdleUse {
 };
 
 // A process with a debugger. The entry stays until the debugger has heard of the exit.
+struct DebugWatchSlot {
+    uint64_t addr = 0;
+    uint32_t len = 0;
+    uint32_t kind = 0;
+    hal::VirtAddr page_va = 0;
+    uint8_t saved_prot = 0;
+    bool active = false;
+};
+
 struct DebugTarget {
-    uint32_t debugger, pid; // process ids
-    uint32_t exit_code;
-    bool active, exited;
-    bool stopping; // the stop was asked for and has to be reported
+    static constexpr size_t kMaxWatches = 4u;
+    uint32_t debugger = 0, pid = 0; // process ids
+    uint32_t exit_code = 0;
+    bool active = false, exited = false;
+    bool stopping = false; // the stop was asked for and has to be reported
+    DebugWatchSlot watches[kMaxWatches]{};
 };
 
 constexpr int8_t kHandsOver = 2;
@@ -1048,6 +1062,9 @@ extern hal::CpuId g_trace_cpu; // valid while recording under g_kern_lock
 extern kern::SpinLock g_shm_lock;
 extern kern::SpinLock g_klog_lock;
 extern uintptr_t g_kern_lock_spins;
+extern uint64_t g_fast_syscalls;
+extern uint64_t g_fast_anon_faults;
+bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va);
 extern volatile uint32_t g_smp_sched_ready;
 extern uint64_t g_tick_interval;
 extern uint64_t g_brief_idle;
@@ -1293,6 +1310,8 @@ void pci_log_host();
 void pci_log_devices();
 void enumerate_pci_bus();
 int32_t pci_scan_usb();
+int32_t pci_rescan_hotplug();
+int32_t pci_remove_device(uint8_t bus, uint8_t slot, uint8_t func);
 void enumerate_device_tree();
 uint32_t cap_mint_obj(uint32_t issuer_pid, uint64_t tag, uint32_t rights);
 void cap_retain(uint32_t cap_id);
@@ -1636,6 +1655,15 @@ void close_task_fds(Task& t);
 bool stop_other_threads(Task& p, Task& t);
 void free_task_vmas(Task& t, hal::AspaceId aspace);
 hal::VirtAddr default_mmap_base();
+extern bool g_aslr_enabled;
+extern bool g_iommu_strict;
+void iommu_map_task_dma(Task* t, hal::PhysAddr pa, size_t pages);
+void iommu_attach_task_pci(Task* t, const PciDevice& d);
+void iommu_release_task(Task& leader);
+hal::VirtAddr aslr_pie_bias(const hal::BootInfo& boot, uint32_t fallback_id);
+hal::VirtAddr aslr_interp_bias(const hal::BootInfo& boot, hal::VirtAddr min_va);
+hal::VirtAddr aslr_mmap_base(hal::VirtAddr base);
+size_t aslr_stack_jitter(size_t reserve, size_t frame);
 void release_pci_bindings(uint32_t pid);
 int32_t agp_gart_op(Task* t, const abi::Sqe& sqe);
 void agp_gart_unbound(const PciDevice& d);

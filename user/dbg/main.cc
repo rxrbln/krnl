@@ -129,11 +129,13 @@ private:
             printf("process %u ended, code %u\n", ev.pid, ev.code);
             return;
         }
-        static constexpr const char* kTexts[] = {"event", "stopped", "fault", "exit", "new process", "program started", "breakpoint", "step"};
+        static constexpr const char* kTexts[] = {"event", "stopped", "fault", "exit", "new process", "program started", "breakpoint", "step", "watchpoint"};
         printf("thread %u: %s at ", ev.tid, ev.kind < sizeof(kTexts) / sizeof(kTexts[0]) ? kTexts[ev.kind] : kTexts[0]);
         if (ev.kind == abi::kDebugExec) s_.info(info_);
         where(ev.pc);
-        if (ev.kind == abi::kDebugFault) printf(", cause 0x%x, address 0x%llx", ev.code, static_cast<unsigned long long>(ev.addr));
+        if (ev.kind == abi::kDebugFault || ev.kind == abi::kDebugWatch) {
+            printf(", cause 0x%x, address 0x%llx", ev.code, static_cast<unsigned long long>(ev.addr));
+        }
         printf("\n");
     }
 
@@ -194,6 +196,11 @@ private:
     bool step();
     bool proceed();
     bool backtrace();
+    bool show_maps();
+    bool set_watch();
+    bool clear_watch();
+    bool dump_core();
+    bool gdb_server();
     bool load_symbols() { return count() == 2 ? symbols(arg(1)) : unknown(arg(0)); }
     bool kill_process();
     bool detach() {
@@ -221,7 +228,12 @@ constexpr Tool::Command Tool::kCommands[] = {
     {"delete", "d", "address", "delete a breakpoint", &Tool::delete_break, true},
     {"step", "s", "[count]", "execute instructions of the thread", &Tool::step, true},
     {"continue", "c", "", "run until something happens or Ctrl-C", &Tool::proceed, true},
-    {"backtrace", "bt", "", "pc and likely return addresses on the stack", &Tool::backtrace, true},
+    {"backtrace", "bt", "", "pc, frame pointers and return addresses", &Tool::backtrace, true},
+    {"maps", "m", "", "show mapped memory regions", &Tool::show_maps, true},
+    {"watch", "wa", "addr [len] [w|rw]", "set a memory watchpoint (slots 0..3)", &Tool::set_watch, true},
+    {"unwatch", "uw", "slot", "clear a watchpoint slot", &Tool::clear_watch, true},
+    {"coredump", "cd", "[file]", "write an ELF core dump of the process", &Tool::dump_core, true},
+    {"gdb", "gdb", "", "run GDB Remote Serial Protocol stub on stdio", &Tool::gdb_server, true},
     {"symbols", "y", "file", "read symbols of a program file", &Tool::load_symbols, true},
     {"kill", "k", "", "end the process", &Tool::kill_process, true},
     {"quit", "q", "", "detach, the process continues", &Tool::detach, false},
@@ -381,11 +393,22 @@ bool Tool::backtrace() {
     auto in_code = [&](uint64_t a) { return a >= info_.code_lo && a < info_.code_hi; };
     line("pc", reg(abi::kDebugRegPc));
     if (in_code(reg(abi::kDebugRegRa))) line("ra", reg(abi::kDebugRegRa));
+    uint64_t fp = reg(abi::kDebugRegFp);
+    size_t fp_frames = 0;
+    while (fp != 0 && (fp & (sizeof(Word) - 1u)) == 0 && fp_frames < kMaxLines) {
+        Word pair[2]{};
+        if (s_.memory(fp, pair, sizeof(pair)) != sizeof(pair)) break;
+        if (!in_code(pair[1])) break;
+        line("frame", pair[1]);
+        ++fp_frames;
+        if (pair[0] <= fp) break;
+        fp = pair[0];
+    }
     uint64_t sp = reg(abi::kDebugRegSp);
 #if defined(__sparc__)
     if ((sp & 1u) != 0) sp += 2047; // stack bias
 #endif
-    size_t lines = 0;
+    size_t lines = fp_frames;
     for (size_t i = 0; i < kScanWords && lines < kMaxLines;) {
         Word chunk[64];
         const size_t n = s_.memory(sp + i * sizeof(Word), chunk, sizeof(chunk)) / sizeof(Word);
@@ -396,6 +419,383 @@ bool Tool::backtrace() {
         }
         if (n < sizeof(chunk) / sizeof(Word)) break;
         i += n;
+    }
+    return true;
+}
+
+bool Tool::show_maps() {
+    usr::Vec<abi::DebugMap> list;
+    const int32_t rc = s_.maps(list);
+    if (rc < 0) return failed("maps", rc);
+    for (const abi::DebugMap& m : list) {
+        printf("0x%016llx-0x%016llx %c%c%c%c (%llu KiB)\n",
+               static_cast<unsigned long long>(m.start), static_cast<unsigned long long>(m.end),
+               (m.flags & abi::kDebugMapRead) ? 'r' : '-',
+               (m.flags & abi::kDebugMapWrite) ? 'w' : '-',
+               (m.flags & abi::kDebugMapExec) ? 'x' : '-',
+               (m.flags & abi::kDebugMapShared) ? 's' : 'p',
+               static_cast<unsigned long long>((m.end - m.start) / 1024u));
+    }
+    return true;
+}
+
+bool Tool::set_watch() {
+    if (count() < 2 || count() > 4) return unknown(arg(0));
+    uint64_t addr = 0, len = sizeof(Word);
+    if (!value(arg(1), addr)) return false;
+    uint32_t kind = abi::kDebugWatchWrite;
+    if (count() >= 3) {
+        if (strcmp(arg(2), "w") == 0) kind = abi::kDebugWatchWrite;
+        else if (strcmp(arg(2), "rw") == 0) kind = abi::kDebugWatchReadWrite;
+        else if (!value(arg(2), len)) return false;
+    }
+    if (count() == 4) {
+        if (strcmp(arg(3), "rw") == 0) kind = abi::kDebugWatchReadWrite;
+        else if (strcmp(arg(3), "w") == 0) kind = abi::kDebugWatchWrite;
+        else return unknown(arg(3));
+    }
+    const int32_t rc = s_.set_watch(0, addr, static_cast<uint32_t>(len ? len : 1u), kind);
+    if (rc < 0) return failed("watch", rc);
+    printf("watchpoint 0 set at 0x%llx (%u bytes, %s)\n", static_cast<unsigned long long>(addr),
+           static_cast<unsigned>(len ? len : 1u), kind == abi::kDebugWatchReadWrite ? "rw" : "w");
+    return true;
+}
+
+bool Tool::clear_watch() {
+    uint64_t slot = 0;
+    if (count() == 2 && !value(arg(1), slot)) return false;
+    const int32_t rc = s_.set_watch(static_cast<uint32_t>(slot), 0, 0, abi::kDebugWatchOff);
+    if (rc < 0) return failed("unwatch", rc);
+    printf("watchpoint %u cleared\n", static_cast<unsigned>(slot));
+    return true;
+}
+
+bool Tool::dump_core() {
+    char path[128]{};
+    if (count() >= 2) snprintf(path, sizeof(path), "%s", arg(1));
+    else snprintf(path, sizeof(path), "core.%u", s_.pid());
+
+    usr::Vec<abi::DebugThread> threads;
+    if (s_.info(info_, &threads) < 0) return failed("coredump info", abi::kErrInval);
+    usr::Vec<abi::DebugMap> segs;
+    if (s_.maps(segs) < 0) return failed("coredump maps", abi::kErrInval);
+
+    // Build PT_NOTE payload: NT_PRPSINFO (type 3) + per-thread NT_PRSTATUS (type 1)
+    usr::Vec<uint8_t> notes;
+    auto push_note = [&](uint32_t type, const void* desc, uint32_t desc_len) {
+        uint32_t hdr[3] = {5u, desc_len, type}; // namesz="CORE\0"
+        notes.append(reinterpret_cast<const uint8_t*>(hdr), sizeof(hdr));
+        static constexpr char kCoreName[8] = {'C', 'O', 'R', 'E', '\0', '\0', '\0', '\0'};
+        notes.append(reinterpret_cast<const uint8_t*>(kCoreName), 8u);
+        notes.append(static_cast<const uint8_t*>(desc), desc_len);
+        const uint32_t pad = (4u - (desc_len & 3u)) & 3u;
+        const uint8_t zeros[4]{};
+        if (pad) notes.append(zeros, pad);
+    };
+    struct PrPsInfo {
+        uint32_t pid, ppid, caps, threads;
+        char fname[16];
+    } psinfo{info_.pid, info_.parent, info_.caps, info_.threads, {}};
+    memcpy(psinfo.fname, info_.name, sizeof(psinfo.fname));
+    push_note(3u /* NT_PRPSINFO */, &psinfo, sizeof(psinfo));
+
+    for (const abi::DebugThread& th : threads) {
+        usr::Vec<abi::DebugReg> regs;
+        (void)s_.regs(th.tid, regs);
+        usr::Vec<uint8_t> pr;
+        uint32_t meta[4] = {th.tid, info_.pid, info_.parent, static_cast<uint32_t>(regs.size())};
+        pr.append(reinterpret_cast<const uint8_t*>(meta), sizeof(meta));
+        for (const abi::DebugReg& rg : regs) {
+            const uint64_t v = rg.value;
+            pr.append(reinterpret_cast<const uint8_t*>(&v), sizeof(v));
+        }
+        push_note(1u /* NT_PRSTATUS */, pr.data(), static_cast<uint32_t>(pr.size()));
+    }
+
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        printf("coredump: cannot open %s: %s\n", path, strerror(errno));
+        return false;
+    }
+
+    const uint16_t phnum = static_cast<uint16_t>(1u + segs.size());
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    struct ElfEhdr {
+        uint8_t e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version;
+        uint64_t e_entry, e_phoff, e_shoff; uint32_t e_flags;
+        uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+    };
+    struct ElfPhdr {
+        uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+    };
+    constexpr uint8_t kElfClass = 2; // ELFCLASS64
+#if defined(__x86_64__)
+    constexpr uint16_t kElfMach = 62;
+#elif defined(__aarch64__)
+    constexpr uint16_t kElfMach = 183;
+#elif defined(__riscv)
+    constexpr uint16_t kElfMach = 243;
+#else
+    constexpr uint16_t kElfMach = 0;
+#endif
+#else
+    struct ElfEhdr {
+        uint8_t e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version;
+        uint32_t e_entry, e_phoff, e_shoff, e_flags;
+        uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+    };
+    struct ElfPhdr {
+        uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
+    };
+    constexpr uint8_t kElfClass = 1; // ELFCLASS32
+#if defined(__i386__)
+    constexpr uint16_t kElfMach = 3;
+#else
+    constexpr uint16_t kElfMach = 0;
+#endif
+#endif
+
+    ElfEhdr eh{};
+    eh.e_ident[0] = 0x7F; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
+    eh.e_ident[4] = kElfClass; eh.e_ident[5] = 1 /* LSB */; eh.e_ident[6] = 1;
+    eh.e_type = 4; // ET_CORE
+    eh.e_machine = kElfMach;
+    eh.e_version = 1;
+    eh.e_phoff = sizeof(ElfEhdr);
+    eh.e_ehsize = sizeof(ElfEhdr);
+    eh.e_phentsize = sizeof(ElfPhdr);
+    eh.e_phnum = phnum;
+
+    uint64_t off = sizeof(ElfEhdr) + static_cast<uint64_t>(phnum) * sizeof(ElfPhdr);
+    ElfPhdr note_ph{};
+    note_ph.p_type = 4; // PT_NOTE
+    note_ph.p_offset = static_cast<decltype(note_ph.p_offset)>(off);
+    note_ph.p_filesz = static_cast<decltype(note_ph.p_filesz)>(notes.size());
+    note_ph.p_align = 4;
+    off = (off + notes.size() + 4095u) & ~uint64_t{4095u};
+
+    usr::Vec<ElfPhdr> phdrs;
+    phdrs.push(note_ph);
+    for (const abi::DebugMap& m : segs) {
+        const uint64_t sz = m.end - m.start;
+        ElfPhdr ph{};
+        ph.p_type = 1; // PT_LOAD
+        ph.p_flags = ((m.flags & abi::kDebugMapExec) ? 1u : 0u) |
+                     ((m.flags & abi::kDebugMapWrite) ? 2u : 0u) |
+                     ((m.flags & abi::kDebugMapRead) ? 4u : 0u);
+        ph.p_offset = static_cast<decltype(ph.p_offset)>(off);
+        ph.p_vaddr = static_cast<decltype(ph.p_vaddr)>(m.start);
+        ph.p_filesz = static_cast<decltype(ph.p_filesz)>(sz);
+        ph.p_memsz = static_cast<decltype(ph.p_memsz)>(sz);
+        ph.p_align = 4096;
+        phdrs.push(ph);
+        off += sz;
+    }
+
+    auto write_all = [&](const void* p, size_t n) -> bool {
+        const auto* b = static_cast<const uint8_t*>(p);
+        while (n > 0) {
+            const ssize_t w = ::write(fd, b, n);
+            if (w <= 0) return false;
+            b += w; n -= static_cast<size_t>(w);
+        }
+        return true;
+    };
+
+    bool ok = write_all(&eh, sizeof(eh)) && write_all(phdrs.data(), phdrs.size() * sizeof(ElfPhdr)) &&
+              write_all(notes.data(), notes.size());
+    uint64_t cur = sizeof(ElfEhdr) + static_cast<uint64_t>(phnum) * sizeof(ElfPhdr) + notes.size();
+    uint8_t page[4096]{};
+    while (ok && cur < phdrs[1 < phdrs.size() ? 1 : 0].p_offset) {
+        const size_t pad = static_cast<size_t>(phdrs[1].p_offset - cur);
+        const size_t chunk = pad < sizeof(page) ? pad : sizeof(page);
+        ok = write_all(page, chunk);
+        cur += chunk;
+    }
+    for (size_t i = 0; ok && i < segs.size(); ++i) {
+        for (uint64_t a = segs[i].start; ok && a < segs[i].end; a += sizeof(page)) {
+            const size_t want = static_cast<size_t>((segs[i].end - a < sizeof(page)) ? (segs[i].end - a) : sizeof(page));
+            memset(page, 0, want);
+            (void)s_.memory(a, page, want);
+            ok = write_all(page, want);
+        }
+    }
+    close(fd);
+    if (!ok) {
+        printf("coredump: write failed\n");
+        return false;
+    }
+    printf("wrote ELF core dump %s (%zu segments, %zu threads)\n", path, segs.size(), threads.size());
+    return true;
+}
+
+bool Tool::gdb_server() {
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    auto send_pkt = [](const char* data, size_t len) {
+        uint8_t csum = 0;
+        for (size_t i = 0; i < len; ++i) csum = static_cast<uint8_t>(csum + static_cast<uint8_t>(data[i]));
+        char hdr = '$';
+        (void)::write(1, &hdr, 1);
+        if (len > 0) (void)::write(1, data, len);
+        char tail[4];
+        snprintf(tail, sizeof(tail), "#%02x", static_cast<unsigned>(csum));
+        (void)::write(1, tail, 3);
+    };
+    auto send_str = [&](const char* s) { send_pkt(s, strlen(s)); };
+    auto encode_le = [](uint64_t v, size_t bytes, usr::Vec<char>& out) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        for (size_t i = 0; i < bytes; ++i) {
+            const uint8_t b = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+            out.push(kHex[b >> 4]);
+            out.push(kHex[b & 0xFu]);
+        }
+    };
+
+    usr::Vec<char> pkt;
+    for (;;) {
+        char ch = 0;
+        while (::read(0, &ch, 1) == 1 && ch != '$') {
+            if (ch == 0x03) { (void)s_.stop(); send_str("S05"); }
+        }
+        if (ch != '$') break;
+        pkt.clear();
+        while (::read(0, &ch, 1) == 1 && ch != '#') pkt.push(ch);
+        char csum_hex[2]{};
+        if (::read(0, csum_hex, 2) != 2) break;
+        const char ack = '+';
+        (void)::write(1, &ack, 1);
+        pkt.push('\0');
+        const char* p = pkt.data();
+
+        if (p[0] == '?') {
+            send_str("S05");
+        } else if (strcmp(p, "g") == 0) {
+            usr::Vec<abi::DebugReg> r;
+            usr::Vec<char> out;
+            if (s_.regs(tid_, r) >= 0) {
+                for (const abi::DebugReg& rg : r) encode_le(rg.value, sizeof(Word), out);
+            }
+            send_pkt(out.data(), out.size());
+        } else if (p[0] == 'p') {
+            const uint32_t idx = static_cast<uint32_t>(strtoul(p + 1, nullptr, 16));
+            usr::Vec<abi::DebugReg> r;
+            usr::Vec<char> out;
+            if (s_.regs(tid_, r) >= 0 && idx < r.size()) encode_le(r[idx].value, sizeof(Word), out);
+            else out.append("E01", 3);
+            send_pkt(out.data(), out.size());
+        } else if (p[0] == 'P') {
+            char* eq = nullptr;
+            const uint32_t idx = static_cast<uint32_t>(strtoul(p + 1, &eq, 16));
+            if (eq && *eq == '=') {
+                uint64_t v = 0;
+                const char* h = eq + 1;
+                for (size_t i = 0; i < sizeof(Word) && h[i * 2] && h[i * 2 + 1]; ++i) {
+                    const int hi = hex_nibble(h[i * 2]), lo = hex_nibble(h[i * 2 + 1]);
+                    if (hi < 0 || lo < 0) break;
+                    v |= static_cast<uint64_t>((hi << 4) | lo) << (i * 8);
+                }
+                send_str(s_.set_reg(tid_, idx, v) == 0 ? "OK" : "E01");
+            } else send_str("E01");
+        } else if (p[0] == 'm') {
+            char* comma = nullptr;
+            const uint64_t addr = strtoull(p + 1, &comma, 16);
+            const size_t len = (comma && *comma == ',') ? static_cast<size_t>(strtoul(comma + 1, nullptr, 16)) : 0;
+            usr::Vec<uint8_t> buf;
+            usr::Vec<char> out;
+            if (len > 0 && buf.resize(len)) {
+                const size_t n = s_.memory(addr, buf.data(), len);
+                static constexpr char kHex[] = "0123456789abcdef";
+                for (size_t i = 0; i < n; ++i) {
+                    out.push(kHex[buf[i] >> 4]);
+                    out.push(kHex[buf[i] & 0xFu]);
+                }
+                if (n == 0) send_str("E14");
+                else send_pkt(out.data(), out.size());
+            } else send_str("E14");
+        } else if (p[0] == 'M') {
+            char* comma = nullptr;
+            char* colon = nullptr;
+            const uint64_t addr = strtoull(p + 1, &comma, 16);
+            const size_t len = (comma && *comma == ',') ? static_cast<size_t>(strtoul(comma + 1, &colon, 16)) : 0;
+            usr::Vec<uint8_t> buf;
+            if (colon && *colon == ':' && len > 0 && buf.resize(len)) {
+                const char* h = colon + 1;
+                for (size_t i = 0; i < len && h[i * 2] && h[i * 2 + 1]; ++i) {
+                    const int hi = hex_nibble(h[i * 2]), lo = hex_nibble(h[i * 2 + 1]);
+                    buf[i] = static_cast<uint8_t>((hi << 4) | lo);
+                }
+                send_str(s_.set_memory(addr, buf.data(), len) == len ? "OK" : "E14");
+            } else send_str("E14");
+        } else if (p[0] == 'Z' || p[0] == 'z') {
+            const bool set = (p[0] == 'Z');
+            const int kind = p[1] - '0';
+            char* comma = nullptr;
+            const uint64_t addr = (p[2] == ',') ? strtoull(p + 3, &comma, 16) : 0;
+            const uint32_t len = (comma && *comma == ',') ? static_cast<uint32_t>(strtoul(comma + 1, nullptr, 16)) : 1u;
+            int32_t rc = abi::kErrNotImpl;
+            if (kind == 0) rc = set ? s_.set_break(addr) : s_.clear_break(addr);
+            else if (kind == 2 || kind == 4) {
+                const uint32_t wk = set ? (kind == 2 ? abi::kDebugWatchWrite : abi::kDebugWatchReadWrite) : abi::kDebugWatchOff;
+                rc = s_.set_watch(0, addr, set ? len : 0u, wk);
+            }
+            send_str(rc == 0 ? "OK" : (rc == abi::kErrNotImpl ? "" : "E01"));
+        } else if (p[0] == 'c' || strcmp(p, "vCont;c") == 0) {
+            abi::DebugEvent ev{};
+            if (s_.resume() == 0 && s_.next(ev) == 0) {
+                if (ev.kind == abi::kDebugExit) {
+                    char msg[16];
+                    snprintf(msg, sizeof(msg), "W%02x", ev.code & 0xFFu);
+                    send_str(msg);
+                    active_ = false;
+                } else {
+                    tid_ = ev.tid;
+                    send_str(ev.kind == abi::kDebugFault ? "S0b" : "S05");
+                }
+            } else send_str("E01");
+        } else if (p[0] == 's' || strcmp(p, "vCont;s") == 0) {
+            abi::DebugEvent ev{};
+            if (s_.step(tid_, ev) == 0) send_str(ev.kind == abi::kDebugExit ? "W00" : "S05");
+            else send_str("E01");
+        } else if (p[0] == 'H') {
+            const long t = strtol(p + 2, nullptr, 16);
+            if (t > 0) tid_ = static_cast<uint32_t>(t);
+            send_str("OK");
+        } else if (strcmp(p, "qfThreadInfo") == 0) {
+            usr::Vec<abi::DebugThread> ths;
+            usr::Vec<char> out;
+            if (s_.info(info_, &ths) >= 0 && !ths.empty()) {
+                out.push('m');
+                for (size_t i = 0; i < ths.size(); ++i) {
+                    char tb[16];
+                    snprintf(tb, sizeof(tb), "%s%x", i ? "," : "", ths[i].tid);
+                    out.append(tb, strlen(tb));
+                }
+                send_pkt(out.data(), out.size());
+            } else send_str("l");
+        } else if (strcmp(p, "qsThreadInfo") == 0) {
+            send_str("l");
+        } else if (strncmp(p, "qSupported", 10) == 0) {
+            send_str("PacketSize=4000;vContSupported+;swbreak+");
+        } else if (strcmp(p, "qAttached") == 0) {
+            send_str(child_ ? "0" : "1");
+        } else if (strcmp(p, "vCont?") == 0) {
+            send_str("vCont;c;s");
+        } else if (p[0] == 'D') {
+            leave();
+            send_str("OK");
+            break;
+        } else if (p[0] == 'k') {
+            kill(static_cast<pid_t>(s_.pid()), SIGKILL);
+            active_ = false;
+            break;
+        } else {
+            send_str("");
+        }
     }
     return true;
 }
@@ -508,7 +908,7 @@ private:
 };
 
 int usage() {
-    printf("usage: dbg [-c command]... [-y file] -p pid\n       dbg [-c command]... program [argument]...\n");
+    printf("usage: dbg [--gdb] [-c command]... [-y file] -p pid\n       dbg [--gdb] [-c command]... program [argument]...\n");
     return 2;
 }
 
@@ -519,14 +919,17 @@ extern "C" int main(int argc, char** argv) {
     usr::init_heap(&g_ring);
     usr::Vec<const char*> commands;
     const char* symbol_file = nullptr;
+    bool gdb_mode = false;
     uint32_t pid = 0;
     int i = 1;
-    for (; i < argc && argv[i][0] == '-'; i += 2) {
+    while (i < argc && argv[i][0] == '-') {
+        if (strcmp(argv[i], "--gdb") == 0) { gdb_mode = true; ++i; continue; }
         if (i + 1 >= argc) return usage();
         if (strcmp(argv[i], "-c") == 0) commands.push(argv[i + 1]);
         else if (strcmp(argv[i], "-y") == 0) symbol_file = argv[i + 1];
         else if (strcmp(argv[i], "-p") == 0) pid = static_cast<uint32_t>(strtoul(argv[i + 1], nullptr, 10));
         else return usage();
+        i += 2;
     }
     const bool child = pid == 0;
     if (child != (i < argc)) return usage();
@@ -559,6 +962,11 @@ extern "C" int main(int argc, char** argv) {
     if (symbol_file) tool.symbols(symbol_file);
 
     usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigInt, reinterpret_cast<uintptr_t>(on_interrupt), 0, 0, 0));
+    if (gdb_mode) {
+        const bool gok = tool.command("gdb");
+        tool.leave();
+        return gok ? 0 : 1;
+    }
     bool ok = true;
     for (size_t k = 0; k < commands.size() && !tool.done(); ++k) ok = tool.command(commands[k]) && ok;
     if (commands.empty()) {

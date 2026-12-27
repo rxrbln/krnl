@@ -562,6 +562,8 @@ enum class DebugOp : uint32_t {
     kSetReg = 8, // len = index of the register, offset = value; bits with effect on privileges stay -> 0
     kRead   = 9, // offset = address in the process, addr = buffer, len = bytes -> bytes copied, up to the first hole
     kWrite  = 10, // the reverse, also to read-only pages; not to shared memory -> bytes copied
+    kMaps   = 11, // addr = DebugMap*, len = max entries -> total map count
+    kWatch  = 12, // aux[0] = slot (0..3), offset = addr, len = bytes (0 clears), aux[1] = DebugWatchKind -> 0
 };
 
 inline constexpr uint32_t kDebugAll    = 1u; // kCont
@@ -576,6 +578,27 @@ enum DebugEventKind : uint32_t {
     kDebugExec    = 5, // the process runs another program, before its first instruction
     kDebugBreak   = 6, // the thread is at a breakpoint instruction, pc is its address
     kDebugStepped = 7, // after kDebugStep; a system call that waits counts as done
+    kDebugWatch   = 8, // the thread accessed a watched address; addr = access addr, code = DebugWatchKind
+};
+
+enum DebugMapFlags : uint32_t {
+    kDebugMapRead   = 1u << 0,
+    kDebugMapWrite  = 1u << 1,
+    kDebugMapExec   = 1u << 2,
+    kDebugMapShared = 1u << 3,
+};
+
+struct DebugMap {
+    uint64_t start;
+    uint64_t end;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+enum DebugWatchKind : uint32_t {
+    kDebugWatchOff       = 0,
+    kDebugWatchWrite     = 1,
+    kDebugWatchReadWrite = 2,
 };
 
 struct DebugEvent {

@@ -6,6 +6,7 @@
 
 #include "common/shm_map.h"
 #include "common/pcm_position.h"
+#include "snd-srv/dsp.h"
 #include "snd-srv/ring_mem.h"
 #include "snd-srv/source.h"
 
@@ -21,6 +22,10 @@ public:
     const PcmFormat& format() const { return _format; }
     const RingMem& mem() const { return _mem; }
     const RingSize& size() const { return _size; }
+    StreamDsp& dsp() { return _dsp; }
+    const StreamDsp& dsp() const { return _dsp; }
+    void set_resampler_quality(ResamplerQuality q) { _quality = q; _resampler.set_quality(q); }
+    ResamplerQuality resampler_quality() const { return _quality; }
     State state = kIdle;
     bool closing = false;
     uint64_t since_us = 0; // of kFilling
@@ -44,7 +49,7 @@ public:
     bool enough() const { return queued() >= static_cast<int32_t>(_shared ? 1u : _format.bytes(kFillMs)); }
     uint64_t take_frames(); // written since the last call
 
-    bool begin(uint32_t rate, uint32_t channels) override { return _dry = 0, _rate = rate, _channels = channels, _reader.set(_format, rate, channels); }
+    bool begin(uint32_t rate, uint32_t channels) override { return _dry = 0, _rate = rate, _channels = channels, _resampler.set(_format, rate, channels, _quality); }
     bool mix(int32_t* sum, size_t frames, uint32_t gain) override;
 
     void release(abi::IoRing& ring) { _mem.release(ring); }
@@ -64,7 +69,9 @@ private:
     RingSize _size{};
     uint32_t _played = 0, _published = 0, _counted = 0;
     bool _shared = false;
-    PcmReader _reader{};
+    StreamDsp _dsp{};
+    ResamplerQuality _quality = ResamplerQuality::kSinc;
+    DspResampler _resampler{};
     usr::Vec<Write> _writes{};
     uint32_t _rate = 0, _channels = 0, _dry = 0; // of the mix, and its frames without samples
 };

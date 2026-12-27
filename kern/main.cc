@@ -14,7 +14,8 @@ const hal::HalOps* g_hal = nullptr;
 const hal::BootInfo* g_boot = nullptr;
 kern::Pmm g_pmm;
 // Strict acyclic lock ordering (NEVER acquire in reverse order):
-//   g_kern_lock -> g_shm_lock -> g_klog_lock -> Pmm::lock_ (or Pmm::mags_[c].lock)
+//   g_kern_lock (optional; bypassed on fast syscall/anon-fault paths) -> Task::mm_lock -> g_shm_lock -> g_klog_lock -> Pmm::lock_
+//   (or Pmm::mags_[c].lock).
 // Note: Pmm::lock_ and Pmm::mags_[c].lock are never nested with each other.
 // Heavy non-shared work (DynamicElfStage copy, kern::load_elf, UART kwrite) runs
 // with g_kern_lock released.
@@ -23,6 +24,8 @@ volatile uint32_t g_futex_waiter_count = 0u;
 kern::SpinLock g_shm_lock;
 kern::SpinLock g_klog_lock;
 uintptr_t g_kern_lock_spins = 0;
+uint64_t g_fast_syscalls = 0;
+uint64_t g_fast_anon_faults = 0;
 volatile uint32_t g_smp_sched_ready = 0;
 uint64_t g_tick_interval = 0;
 uint64_t g_brief_idle = 0; // 200 us
@@ -50,7 +53,6 @@ uint64_t g_boot_epoch = 0;
 uint64_t g_rtc_base_secs = 0;
 
 // Signed seconds added to a board's RTC at boot. Never alter the hardware clock.
-#ifdef KRNL_SELFTEST
 // Whether word stands alone on the command line
 static bool cmdline_word(const char* cmd, const char* word) {
     size_t len = 0;
@@ -63,7 +65,6 @@ static bool cmdline_word(const char* cmd, const char* word) {
     }
     return false;
 }
-#endif
 
 static int32_t rtc_offset(const char* cmd) {
     constexpr char key[] = "rtc.offset=";
@@ -411,6 +412,8 @@ volatile uint32_t g_s3_quiesce = 0u;
 volatile uint32_t g_s3_parked_aps = 0u;
 uint32_t g_s3_count = 0u;
 uint32_t g_s4_count = 0u;
+bool g_aslr_enabled = true;
+bool g_iommu_strict = false;
 uint32_t g_tlb_shootdowns = 0u;
 kern::Vec<PcSample> g_pc_ring; // reallocated only while sampling is off and no tick uses it
 uint32_t g_pc_pos = 0u, g_pc_users = 0u;
@@ -1687,7 +1690,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         return false;
     }
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
-    const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((id & 7u) * 0x10000);
+    const hal::VirtAddr pie_bias = aslr_pie_bias(boot, id);
 
     if (release_lock) kern_lock_release();
     const hal::AspaceId aspace = g_hal->aspace_create();
@@ -1798,6 +1801,8 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
+    t.iommu_dom = -1;
+    t.mm_lock.reset();
     t.last_cpu = current_cpu();
     t.sleep_until = 0;
     t.alarm_at = 0;
@@ -1836,6 +1841,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot) {
     g_hal = &ops;
     g_boot = &boot;
+    g_aslr_enabled = !cmdline_word(boot.cmdline, "noaslr") && !cmdline_word(boot.cmdline, "aslr=0");
+    g_iommu_strict = cmdline_word(boot.cmdline, "iommu=strict");
     g_tick_interval = boot.timer_freq_hz / 100u;
     g_brief_idle = boot.timer_freq_hz / 5000u;
     g_hold_time = boot.timer_freq_hz / 4000u;

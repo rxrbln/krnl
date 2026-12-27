@@ -7,7 +7,10 @@
 
 #include "abi/dyn.h"
 #include "abi/ring.h"
+#include "../common/env_text.h"
 #include "../common/ring_client.h"
+#include "../libc/dlfcn_ext.h"
+#include "elf_ver.h"
 #include "usr/usr.h"
 
 extern "C" void* memset(void* dst, int c, size_t n) {
@@ -77,16 +80,42 @@ constexpr int64_t kDtStrsz       = 10;
 constexpr int64_t kDtInit        = 12;
 constexpr int64_t kDtFini        = 13;
 constexpr int64_t kDtSoname      = 14;
+constexpr int64_t kDtRpath       = 15;
+constexpr int64_t kDtSymbolic    = 16;
 constexpr int64_t kDtRel         = 17;
 constexpr int64_t kDtRelsz       = 18;
 constexpr int64_t kDtRelent      = 19;
 constexpr int64_t kDtPltrel      = 20;
 constexpr int64_t kDtJmprel      = 23;
+constexpr int64_t kDtBindNow     = 24;
 constexpr int64_t kDtInitArray   = 25;
 constexpr int64_t kDtFiniArray   = 26;
 constexpr int64_t kDtInitArraysz = 27;
 constexpr int64_t kDtFiniArraysz = 28;
+constexpr int64_t kDtRunpath     = 29;
+constexpr int64_t kDtFlags       = 30;
 constexpr int64_t kDtGnuHash     = 0x6ffffef5LL;
+constexpr int64_t kDtVersym      = 0x6ffffff0LL;
+constexpr int64_t kDtFlags1      = 0x6ffffffbLL;
+constexpr int64_t kDtVerdef      = 0x6ffffffcLL;
+constexpr int64_t kDtVerdefnum   = 0x6ffffffdLL;
+constexpr int64_t kDtVerneed     = 0x6ffffffeLL;
+constexpr int64_t kDtVerneednum  = 0x6fffffffLL;
+
+constexpr uint32_t kDfSymbolic   = 0x00000002u;
+constexpr uint32_t kDfBindNow    = 0x00000008u;
+
+constexpr uint32_t kDf1Now       = 0x00000001u;
+constexpr uint32_t kDf1Global    = 0x00000002u;
+constexpr uint32_t kDf1Nodelete  = 0x00000008u;
+constexpr uint32_t kDf1Initfirst = 0x00000020u;
+constexpr uint32_t kDf1Noopen    = 0x00000040u;
+
+constexpr int kRtldLazy     = 0x0001;
+constexpr int kRtldNow      = 0x0002;
+constexpr int kRtldNoload   = 0x0004;
+constexpr int kRtldGlobal   = 0x0100;
+constexpr int kRtldNodelete = 0x1000;
 #if defined(__mips__)
 constexpr int64_t kDtPltgot           = 3;
 constexpr int64_t kDtMipsLocalGotno   = 0x7000000aLL;
@@ -211,18 +240,32 @@ struct Module {
     bool      relocated;
     bool      inited;
     bool      global;
+    bool      bind_now;
+    bool      symbolic;
+    bool      nodelete;
+    bool      noopen;
+    bool      initfirst;
+    bool      relro_applied;
     int       refcount;
-    char      name[64];
+    char      name[128];
     char      soname[64];
     uintptr_t base;
     uintptr_t map_lo;
     uintptr_t map_hi;
-    const ElfDyn*   dynamic;
-    const ElfSym*   symtab;
-    const char*     strtab;
-    size_t          strsz;
-    const uint32_t* hash;
-    const uint32_t* gnu_hash;
+    const ElfDyn*          dynamic;
+    const ElfSym*          symtab;
+    const char*            strtab;
+    size_t                 strsz;
+    const uint32_t*        hash;
+    const uint32_t*        gnu_hash;
+    uint32_t               symcount;
+    const uint16_t*        versym;
+    const ldso::ElfVerdef* verdef;
+    size_t                 verdefnum;
+    const ldso::ElfVerneed* verneed;
+    size_t                 verneednum;
+    const char*            rpath;
+    const char*            runpath;
     uintptr_t rela, relasz, relaent;
     uintptr_t rel, relsz, relent;
     uintptr_t jmprel, pltrelsz, pltrel;
@@ -240,12 +283,15 @@ struct Module {
     size_t    seg_shm_count;
     uint32_t  needed_offs[kMaxNeeded];
     size_t    needed_count;
+    Module*   deps[kMaxNeeded];
+    size_t    dep_count;
 };
 
 static Module g_mods[kMaxMods];
 static size_t g_mod_count = 0;
 static size_t g_pagesz = 4096;
 static size_t g_static_tls_total = 0;
+static bool   g_env_bind_now = false;
 static char g_last_err[128];
 static bool g_has_err = false;
 
@@ -413,8 +459,30 @@ static uint32_t gnu_hash_fn(const char* name) {
     return h;
 }
 
-static const ElfSym* find_sym_in_mod(const Module& m, const char* name) {
+static const ElfSym* find_sym_in_mod(const Module& m, const char* name,
+                                     const ldso::VerQuery& req_ver = {},
+                                     ldso::VerMatch* out_match = nullptr) {
+    if (out_match) *out_match = ldso::VerMatch::kNone;
     if (!m.symtab || !m.strtab) return nullptr;
+
+    const ElfSym* best_sym = nullptr;
+    ldso::VerMatch best_match = ldso::VerMatch::kNone;
+
+    auto consider = [&](uint32_t idx) -> bool {
+        const ElfSym* sym = &m.symtab[idx];
+        if (sym->st_shndx == kShnUndef) return false;
+        if (scmp(m.strtab + sym->st_name, name) != 0) return false;
+        const ldso::VerMatch vm = ldso::match_symbol_version(
+            m.versym, m.verdef, m.verdefnum, m.strtab, idx, req_ver);
+        if (vm == ldso::VerMatch::kNone) return false;
+        if (static_cast<uint8_t>(vm) > static_cast<uint8_t>(best_match)) {
+            best_sym = sym;
+            best_match = vm;
+            if (vm == ldso::VerMatch::kExact) return true;
+        }
+        return false;
+    };
+
     if (m.gnu_hash) {
         const uint32_t nbuckets  = m.gnu_hash[0];
         const uint32_t symoffset = m.gnu_hash[1];
@@ -437,15 +505,13 @@ static const ElfSym* find_sym_in_mod(const Module& m, const char* name) {
         for (;;) {
             const uint32_t ch = chains[idx - symoffset];
             if ((ch | 1u) == (h | 1u)) {
-                const ElfSym* sym = &m.symtab[idx];
-                if (sym->st_shndx != kShnUndef && scmp(m.strtab + sym->st_name, name) == 0) {
-                    return sym;
-                }
+                if (consider(idx)) break;
             }
             if (ch & 1u) break;
             ++idx;
         }
-        return nullptr;
+        if (out_match) *out_match = best_match;
+        return best_sym;
     }
     if (m.hash) {
         const uint32_t nbuckets = m.hash[0];
@@ -455,45 +521,72 @@ static const ElfSym* find_sym_in_mod(const Module& m, const char* name) {
         const uint32_t* chains  = buckets + nbuckets;
         const uint32_t h = sysv_hash(name);
         for (uint32_t idx = buckets[h % nbuckets]; idx != 0 && idx < nchain; idx = chains[idx]) {
-            const ElfSym* sym = &m.symtab[idx];
-            if (sym->st_shndx != kShnUndef && scmp(m.strtab + sym->st_name, name) == 0) {
-                return sym;
-            }
+            if (consider(idx)) break;
         }
+        if (out_match) *out_match = best_match;
+        return best_sym;
     }
     return nullptr;
+}
+
+static bool lookup_symbol(const char* name, const ldso::VerQuery& req_ver,
+                          const Module* skip_mod, const Module* extra_mod,
+                          size_t start_idx, const Module* symbolic_mod,
+                          uintptr_t* out_addr, const Module** out_mod,
+                          const ElfSym** out_sym) {
+    const Module* best_mod = nullptr;
+    const ElfSym* best_sym = nullptr;
+    uint8_t best_rank = 0; // 4=strong+exact, 3=strong+fallback, 2=weak+exact, 1=weak+fallback
+
+    auto check_mod = [&](const Module& m) -> bool {
+        ldso::VerMatch vm = ldso::VerMatch::kNone;
+        const ElfSym* sym = find_sym_in_mod(m, name, req_ver, &vm);
+        if (!sym || vm == ldso::VerMatch::kNone) return false;
+        const uint8_t bind = static_cast<uint8_t>(sym->st_info >> 4);
+        if (bind == kStbLocal) return false;
+        const bool is_weak = (bind == kStbWeak);
+        const uint8_t rank = static_cast<uint8_t>((is_weak ? 0u : 2u) +
+                                                  (vm == ldso::VerMatch::kExact ? 2u : 1u));
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_mod = &m;
+            best_sym = sym;
+            if (rank == 4u) return true;
+        }
+        return false;
+    };
+
+    if (symbolic_mod && symbolic_mod->active && symbolic_mod != skip_mod) {
+        if (check_mod(*symbolic_mod)) {
+            if (out_addr) *out_addr = best_mod->base + static_cast<uintptr_t>(best_sym->st_value);
+            if (out_mod)  *out_mod  = best_mod;
+            if (out_sym)  *out_sym  = best_sym;
+            return true;
+        }
+    }
+
+    for (size_t i = start_idx; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active || &m == skip_mod || &m == symbolic_mod) continue;
+        if (!m.global && &m != extra_mod) continue;
+        if (check_mod(m)) break;
+    }
+
+    if (best_sym && best_mod) {
+        if (out_addr) *out_addr = best_mod->base + static_cast<uintptr_t>(best_sym->st_value);
+        if (out_mod)  *out_mod  = best_mod;
+        if (out_sym)  *out_sym  = best_sym;
+        return true;
+    }
+    return false;
 }
 
 static bool lookup_symbol(const char* name, const Module* skip_mod,
                           const Module* extra_mod,
                           uintptr_t* out_addr, const Module** out_mod,
                           const ElfSym** out_sym) {
-    const Module* weak_mod = nullptr;
-    const ElfSym* weak_sym = nullptr;
-    for (size_t i = 0; i < g_mod_count; ++i) {
-        const Module& m = g_mods[i];
-        if (!m.active || &m == skip_mod) continue;
-        if (!m.global && &m != extra_mod) continue;
-        const ElfSym* sym = find_sym_in_mod(m, name);
-        if (!sym) continue;
-        const uint8_t bind = static_cast<uint8_t>(sym->st_info >> 4);
-        if (bind == kStbLocal) continue;
-        if (bind == kStbWeak) {
-            if (!weak_sym) { weak_sym = sym; weak_mod = &m; }
-            continue;
-        }
-        if (out_addr) *out_addr = m.base + static_cast<uintptr_t>(sym->st_value);
-        if (out_mod)  *out_mod  = &m;
-        if (out_sym)  *out_sym  = sym;
-        return true;
-    }
-    if (weak_sym && weak_mod) {
-        if (out_addr) *out_addr = weak_mod->base + static_cast<uintptr_t>(weak_sym->st_value);
-        if (out_mod)  *out_mod  = weak_mod;
-        if (out_sym)  *out_sym  = weak_sym;
-        return true;
-    }
-    return false;
+    return lookup_symbol(name, ldso::VerQuery{}, skip_mod, extra_mod, 0, nullptr,
+                         out_addr, out_mod, out_sym);
 }
 
 // ---- Dynamic section parsing ----
@@ -504,9 +597,35 @@ static uintptr_t dyn_ptr(const Module& m, uintptr_t val) {
     return (m.base != 0 && val < m.base) ? (m.base + val) : val;
 }
 
+static uint32_t compute_symcount(const Module& m) {
+    if (m.hash) return m.hash[1];
+    if (m.gnu_hash) {
+        const uint32_t nbuckets  = m.gnu_hash[0];
+        const uint32_t symoffset = m.gnu_hash[1];
+        const uint32_t bloom_sz  = m.gnu_hash[2];
+        if (nbuckets == 0) return symoffset;
+        const auto* bloom = reinterpret_cast<const uintptr_t*>(m.gnu_hash + 4);
+        const auto* buckets = reinterpret_cast<const uint32_t*>(bloom + bloom_sz);
+        const uint32_t* chains = buckets + nbuckets;
+        uint32_t max_sym = 0;
+        for (uint32_t i = 0; i < nbuckets; ++i) {
+            if (buckets[i] > max_sym) max_sym = buckets[i];
+        }
+        if (max_sym < symoffset) return symoffset;
+        while ((chains[max_sym - symoffset] & 1u) == 0u) ++max_sym;
+        return max_sym + 1u;
+    }
+#if defined(__mips__)
+    if (m.mips_symtabno) return static_cast<uint32_t>(m.mips_symtabno);
+#endif
+    return 0;
+}
+
 static void parse_dynamic(Module& m) {
     if (!m.dynamic) return;
     uint32_t soname_off = 0;
+    uint32_t rpath_off = 0;
+    uint32_t runpath_off = 0;
     for (const ElfDyn* d = m.dynamic; d->d_tag != kDtNull; ++d) {
         const auto val = static_cast<uintptr_t>(d->d_val);
         switch (d->d_tag) {
@@ -515,6 +634,11 @@ static void parse_dynamic(Module& m) {
             case kDtSymtab:      m.symtab = reinterpret_cast<const ElfSym*>(dyn_ptr(m, val)); break;
             case kDtHash:        m.hash = reinterpret_cast<const uint32_t*>(dyn_ptr(m, val)); break;
             case kDtGnuHash:     m.gnu_hash = reinterpret_cast<const uint32_t*>(dyn_ptr(m, val)); break;
+            case kDtVersym:      m.versym = reinterpret_cast<const uint16_t*>(dyn_ptr(m, val)); break;
+            case kDtVerdef:      m.verdef = reinterpret_cast<const ldso::ElfVerdef*>(dyn_ptr(m, val)); break;
+            case kDtVerdefnum:   m.verdefnum = val; break;
+            case kDtVerneed:     m.verneed = reinterpret_cast<const ldso::ElfVerneed*>(dyn_ptr(m, val)); break;
+            case kDtVerneednum:  m.verneednum = val; break;
             case kDtRela:        m.rela = dyn_ptr(m, val); break;
             case kDtRelasz:      m.relasz = val; break;
             case kDtRelaent:     m.relaent = val; break;
@@ -530,6 +654,19 @@ static void parse_dynamic(Module& m) {
 #endif
             case kDtPltrelsz:    m.pltrelsz = val; break;
             case kDtPltrel:      m.pltrel = val; break;
+            case kDtBindNow:     m.bind_now = true; break;
+            case kDtSymbolic:    m.symbolic = true; break;
+            case kDtFlags:
+                if (val & kDfBindNow)  m.bind_now = true;
+                if (val & kDfSymbolic) m.symbolic = true;
+                break;
+            case kDtFlags1:
+                if (val & kDf1Now)       m.bind_now = true;
+                if (val & kDf1Global)    m.global = true;
+                if (val & kDf1Nodelete)  m.nodelete = true;
+                if (val & kDf1Initfirst) m.initfirst = true;
+                if (val & kDf1Noopen)    m.noopen = true;
+                break;
             case kDtInit:        m.init_fn = dyn_ptr(m, val); break;
             case kDtFini:        m.fini_fn = dyn_ptr(m, val); break;
             case kDtInitArray:   m.init_array = dyn_ptr(m, val); break;
@@ -537,18 +674,59 @@ static void parse_dynamic(Module& m) {
             case kDtFiniArray:   m.fini_array = dyn_ptr(m, val); break;
             case kDtFiniArraysz: m.fini_arraysz = val; break;
             case kDtSoname:      soname_off = static_cast<uint32_t>(val); break;
+            case kDtRpath:       rpath_off = static_cast<uint32_t>(val); break;
+            case kDtRunpath:     runpath_off = static_cast<uint32_t>(val); break;
             case kDtNeeded:
                 if (m.needed_count < kMaxNeeded) m.needed_offs[m.needed_count++] = static_cast<uint32_t>(val);
                 break;
             default: break;
         }
     }
-    if (soname_off && m.strtab) {
-        scpy(m.soname, sizeof(m.soname), m.strtab + soname_off);
+    if (m.strtab) {
+        if (soname_off)  scpy(m.soname, sizeof(m.soname), m.strtab + soname_off);
+        if (rpath_off)   m.rpath = m.strtab + rpath_off;
+        if (runpath_off) m.runpath = m.strtab + runpath_off;
     }
+    if (g_env_bind_now) m.bind_now = true;
+    m.symcount = compute_symcount(m);
 }
 
-// ---- Module loading ----
+// ---- /proc/env & /proc/argv helpers ----
+
+static size_t read_proc_text(abi::IoRing& ring, const char* path, char* buf, size_t cap) {
+    if (!buf || cap < 2) return 0;
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+    if (fd < 0) return 0;
+    size_t total = 0;
+    while (total + 1 < cap) {
+        size_t chunk = (cap - 1) - total;
+        if (chunk > 4096u) chunk = 4096u;
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                    reinterpret_cast<uintptr_t>(buf + total),
+                                    static_cast<uint32_t>(chunk), 0, 21);
+        sq.aux[1] = total;
+        const int32_t r = ring_call_retry(ring, sq);
+        if (r <= 0) break;
+        total += static_cast<size_t>(r);
+    }
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+    buf[total] = '\0';
+    return total;
+}
+
+static bool read_env_var(abi::IoRing& ring, const char* var_name, char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    char env_buf[2048];
+    const size_t len = read_proc_text(ring, "/proc/env", env_buf, sizeof(env_buf));
+    if (len == 0) return false;
+    const char* val = usr::env_value(env_buf, len, var_name, cstr_len(var_name));
+    if (!val) return false;
+    scpy(out, cap, val);
+    return true;
+}
+
+// ---- Module loading & search paths ----
 
 static const char* path_basename(const char* p) {
     const char* b = p;
@@ -572,7 +750,47 @@ static Module* find_loaded(const char* name) {
     return nullptr;
 }
 
-static int32_t open_library(abi::IoRing& ring, const char* name, char* resolved, size_t rcap) {
+static int32_t try_search_list(abi::IoRing& ring, const char* path_list,
+                               const char* origin_dir, const char* name,
+                               char* resolved, size_t rcap) {
+    if (!path_list || !path_list[0]) return -1;
+    const size_t name_len = cstr_len(name);
+    const char* p = path_list;
+    for (;;) {
+        const char* end = p;
+        while (*end && *end != ':') ++end;
+        const size_t seg_len = static_cast<size_t>(end - p);
+
+        char dir[128];
+        size_t dir_len = 0;
+        if (seg_len == 0) {
+            dir[0] = '.';
+            dir[1] = '\0';
+            dir_len = 1;
+        } else {
+            dir_len = ldso::expand_origin_path(p, seg_len, origin_dir, dir, sizeof(dir));
+        }
+
+        if (dir_len > 0) {
+            const bool need_slash = (dir[dir_len - 1] != '/');
+            if (dir_len + (need_slash ? 1u : 0u) + name_len + 1u <= rcap) {
+                size_t pos = 0;
+                for (size_t i = 0; i < dir_len; ++i) resolved[pos++] = dir[i];
+                if (need_slash) resolved[pos++] = '/';
+                for (size_t i = 0; i < name_len; ++i) resolved[pos++] = name[i];
+                resolved[pos] = '\0';
+                const int32_t fd = usr::p9_open(ring, resolved, abi::kOpenRead);
+                if (fd >= 0) return fd;
+            }
+        }
+        if (*end == '\0') break;
+        p = end + 1;
+    }
+    return -1;
+}
+
+static int32_t open_library(abi::IoRing& ring, const char* name, const Module* requester,
+                            char* resolved, size_t rcap) {
     bool has_slash = false;
     for (const char* p = name; *p; ++p) {
         if (*p == '/') { has_slash = true; break; }
@@ -581,7 +799,39 @@ static int32_t open_library(abi::IoRing& ring, const char* name, char* resolved,
         scpy(resolved, rcap, name);
         return usr::p9_open(ring, resolved, abi::kOpenRead);
     }
-    static const char* const kDirs[] = { "/ext2/lib/", "/lib/", "/boot/", "/nfs/lib/" };
+
+    char req_origin[128];
+    const char* req_path = (requester && requester->name[0]) ? requester->name
+                           : (g_mod_count > 0 ? g_mods[0].name : "");
+    ldso::dirname_of(req_path, req_origin, sizeof(req_origin));
+
+    // 1. DT_RPATH of requester (only when requester has no DT_RUNPATH), or main executable's DT_RPATH.
+    if (requester && requester->rpath && !requester->runpath) {
+        const int32_t fd = try_search_list(ring, requester->rpath, req_origin, name, resolved, rcap);
+        if (fd >= 0) return fd;
+    } else if ((!requester || (!requester->rpath && !requester->runpath)) &&
+               g_mod_count > 0 && g_mods[0].rpath && !g_mods[0].runpath) {
+        char main_origin[128];
+        ldso::dirname_of(g_mods[0].name, main_origin, sizeof(main_origin));
+        const int32_t fd = try_search_list(ring, g_mods[0].rpath, main_origin, name, resolved, rcap);
+        if (fd >= 0) return fd;
+    }
+
+    // 2. LD_LIBRARY_PATH from process environment.
+    char ld_lib_path[512];
+    if (read_env_var(ring, "LD_LIBRARY_PATH", ld_lib_path, sizeof(ld_lib_path)) && ld_lib_path[0]) {
+        const int32_t fd = try_search_list(ring, ld_lib_path, req_origin, name, resolved, rcap);
+        if (fd >= 0) return fd;
+    }
+
+    // 3. DT_RUNPATH of requester (with $ORIGIN expansion).
+    if (requester && requester->runpath) {
+        const int32_t fd = try_search_list(ring, requester->runpath, req_origin, name, resolved, rcap);
+        if (fd >= 0) return fd;
+    }
+
+    // 4. Standard system library search paths.
+    static const char* const kDirs[] = { "/lib/", "/usr/lib/", "/ext2/lib/", "/boot/", "/nfs/lib/" };
     for (const char* dir : kDirs) {
         size_t pos = 0;
         for (const char* s = dir; *s && pos + 1 < rcap; ++s) resolved[pos++] = *s;
@@ -593,7 +843,20 @@ static int32_t open_library(abi::IoRing& ring, const char* name, char* resolved,
     return -1;
 }
 
-static Module* load_so(abi::IoRing& ring, const char* name, bool global) {
+static void unmap_module_memory(abi::IoRing& ring, Module& m) {
+    for (size_t k = 0; k < m.seg_shm_count; ++k) {
+        (void)usr::shm_unmap(ring, m.seg_shms[k]);
+    }
+    m.seg_shm_count = 0;
+    if (m.map_hi > m.map_lo) {
+        sys_munmap(ring, m.map_lo, m.map_hi - m.map_lo);
+        m.map_lo = 0;
+        m.map_hi = 0;
+    }
+}
+
+static Module* load_so(abi::IoRing& ring, const char* name, bool global,
+                       const Module* requester, bool from_dlopen = false) {
     if (Module* existing = find_loaded(name)) {
         ++existing->refcount;
         if (global) existing->global = true;
@@ -604,7 +867,7 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global) {
         return nullptr;
     }
     char path[128];
-    const int32_t fd = open_library(ring, name, path, sizeof(path));
+    const int32_t fd = open_library(ring, name, requester, path, sizeof(path));
     if (fd < 0) {
         set_err("cannot open shared object", name);
         return nullptr;
@@ -784,16 +1047,31 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global) {
         }
     }
     parse_dynamic(m);
+    if (from_dlopen && m.noopen) {
+        unmap_module_memory(ring, m);
+        m.active = false;
+        --g_mod_count;
+        set_err("shared object cannot be dlopen'd (DF_1_NOOPEN)", name);
+        return nullptr;
+    }
     return &m;
 }
 
-static bool load_dependencies(abi::IoRing& ring, size_t start_idx, bool global) {
+static bool load_dependencies(abi::IoRing& ring, size_t start_idx, bool global, bool from_dlopen = false) {
     for (size_t i = start_idx; i < g_mod_count; ++i) {
         Module& m = g_mods[i];
         if (!m.active || !m.strtab) continue;
         for (size_t n = 0; n < m.needed_count; ++n) {
-            const char* dep = m.strtab + m.needed_offs[n];
-            if (!load_so(ring, dep, global)) return false;
+            const char* dep_name = m.strtab + m.needed_offs[n];
+            Module* dep = load_so(ring, dep_name, global, &m, from_dlopen);
+            if (!dep) return false;
+            bool dup = false;
+            for (size_t d = 0; d < m.dep_count; ++d) {
+                if (m.deps[d] == dep) { dup = true; break; }
+            }
+            if (!dup && m.dep_count < kMaxNeeded) {
+                m.deps[m.dep_count++] = dep;
+            }
         }
     }
     return true;
@@ -916,10 +1194,19 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             return true;
         }
         const char* name = m.strtab + sym->st_name;
-        if (lookup_symbol(name, skip_self ? &m : nullptr, skip_self ? nullptr : &m, out_s, out_m, out_sym)) {
+        ldso::VerQuery req_ver{};
+        if (m.versym && m.verneed && m.verneednum > 0) {
+            const uint16_t ndx = m.versym[r_sym] & ldso::kVerSymIndexMask;
+            if (ndx >= 2u) {
+                req_ver = ldso::find_verneed_for_index(m.verneed, m.verneednum, m.strtab, ndx);
+            }
+        }
+        const Module* sym_self = (!skip_self && m.symbolic) ? &m : nullptr;
+        if (lookup_symbol(name, req_ver, skip_self ? &m : nullptr, skip_self ? nullptr : &m,
+                          0, sym_self, out_s, out_m, out_sym)) {
             return true;
         }
-        if (bind == kStbWeak) {
+        if (bind == kStbWeak || req_ver.weak) {
             if (out_s) *out_s = 0;
             if (out_m) *out_m = nullptr;
             if (out_sym) *out_sym = nullptr;
@@ -1417,10 +1704,17 @@ static bool relocate_mips_got(const Module& m) {
         uintptr_t& slot = got[m.mips_local_gotno + (i - m.mips_gotsym)];
         if ((sym.st_info & 0xFu) == kSttTls) continue;
         const char* name = m.strtab + sym.st_name;
+        ldso::VerQuery req_ver{};
+        if (m.versym && m.verneed && m.verneednum > 0) {
+            const uint16_t ndx = m.versym[i] & ldso::kVerSymIndexMask;
+            if (ndx >= 2u) {
+                req_ver = ldso::find_verneed_for_index(m.verneed, m.verneednum, m.strtab, ndx);
+            }
+        }
         uintptr_t s = 0;
-        if (lookup_symbol(name, nullptr, &m, &s, nullptr, nullptr)) {
+        if (lookup_symbol(name, req_ver, nullptr, &m, 0, m.symbolic ? &m : nullptr, &s, nullptr, nullptr)) {
             slot = s;
-        } else if (static_cast<uint8_t>(sym.st_info >> 4) == kStbWeak) {
+        } else if (static_cast<uint8_t>(sym.st_info >> 4) == kStbWeak || req_ver.weak) {
             slot = 0;
         } else {
             set_err("undefined symbol", name);
@@ -1469,111 +1763,291 @@ static bool relocate_module(abi::IoRing& ring, Module& m) {
             }
         }
     }
-    // Apply PT_GNU_RELRO read-only protection if page-aligned and non-empty.
-    if (m.relro_va && m.relro_sz) {
+    // Apply PT_GNU_RELRO read-only protection after all relocations (including eager JMPREL).
+    if (m.relro_va && m.relro_sz && !m.relro_applied) {
         const uintptr_t lo = align_down(m.relro_va, g_pagesz);
         const uintptr_t hi = align_down(m.relro_va + m.relro_sz, g_pagesz);
-        if (hi > lo) (void)sys_mprotect(ring, lo, hi - lo, abi::kProtRead);
+        if (hi > lo) {
+            if (!sys_mprotect(ring, lo, hi - lo, abi::kProtRead)) {
+                set_err("RELRO mprotect failed", m.name);
+                return false;
+            }
+        }
+        m.relro_applied = true;
     }
     m.relocated = true;
     return true;
 }
 
-static void run_inits(size_t first_idx) {
-    // Run dependencies before dependents (reverse load order).
-    for (size_t i = g_mod_count; i > first_idx; --i) {
-        Module& m = g_mods[i - 1];
-        if (!m.active || m.inited) continue;
-        m.inited = true;
-        if (m.init_fn) {
-            reinterpret_cast<void (*)()>(m.init_fn)();
-        }
-        if (m.init_array && m.init_arraysz) {
-            const auto* fns = reinterpret_cast<void (*const*)()>(m.init_array);
-            const size_t n = m.init_arraysz / sizeof(uintptr_t);
-            for (size_t k = 0; k < n; ++k) {
-                if (fns[k] && reinterpret_cast<uintptr_t>(fns[k]) != ~static_cast<uintptr_t>(0)) {
-                    fns[k]();
-                }
+static void run_one_init(Module& m) {
+    if (!m.active || m.inited) return;
+    m.inited = true;
+    if (m.init_fn) {
+        reinterpret_cast<void (*)()>(m.init_fn)();
+    }
+    if (m.init_array && m.init_arraysz) {
+        const auto* fns = reinterpret_cast<void (*const*)()>(m.init_array);
+        const size_t n = m.init_arraysz / sizeof(uintptr_t);
+        for (size_t k = 0; k < n; ++k) {
+            if (fns[k] && reinterpret_cast<uintptr_t>(fns[k]) != ~static_cast<uintptr_t>(0)) {
+                fns[k]();
             }
         }
     }
 }
 
-// ---- Runtime dlopen / dlsym / dlclose / dlerror ----
+static void run_inits(size_t first_idx) {
+    // Run DF_1_INITFIRST modules first (reverse load order), then all remaining dependencies.
+    for (size_t i = g_mod_count; i > first_idx; --i) {
+        if (g_mods[i - 1].initfirst) run_one_init(g_mods[i - 1]);
+    }
+    for (size_t i = g_mod_count; i > first_idx; --i) {
+        run_one_init(g_mods[i - 1]);
+    }
+}
+
+// ---- Runtime dlopen / dlsym / dlclose / dlerror / dladdr ----
+
+static bool is_valid_module(const void* handle) {
+    if (!handle) return false;
+    const auto va = reinterpret_cast<uintptr_t>(handle);
+    const auto base = reinterpret_cast<uintptr_t>(g_mods);
+    const auto end = reinterpret_cast<uintptr_t>(g_mods + g_mod_count);
+    if (va < base || va >= end) return false;
+    if ((va - base) % sizeof(Module) != 0) return false;
+    return static_cast<const Module*>(handle)->active;
+}
+
+static bool find_mod_index_by_addr(const void* addr, size_t* out_idx) {
+    if (!addr) return false;
+    const uintptr_t va = reinterpret_cast<uintptr_t>(addr);
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active) continue;
+        if (m.map_hi > m.map_lo && va >= m.map_lo && va < m.map_hi) {
+            if (out_idx) *out_idx = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rollback_loaded_range(abi::IoRing& ring, size_t before) {
+    for (size_t i = g_mod_count; i > before; --i) {
+        Module& m = g_mods[i - 1];
+        if (m.active) {
+            unmap_module_memory(ring, m);
+            m.active = false;
+            m.refcount = 0;
+        }
+    }
+    g_mod_count = before;
+}
 
 static void* ld_dlopen(const char* filename, int flags) {
     g_has_err = false;
+    const bool global   = (flags & kRtldGlobal) != 0;
+    const bool noload   = (flags & kRtldNoload) != 0;
+    const bool nodelete = (flags & kRtldNodelete) != 0;
+    const bool bind_now = (flags & kRtldNow) != 0;
+    (void)kRtldLazy;
+
     if (!filename || filename[0] == '\0') {
+        if (g_mod_count == 0 || !g_mods[0].active) {
+            set_err("main module unavailable");
+            return nullptr;
+        }
+        ++g_mods[0].refcount;
+        if (global) g_mods[0].global = true;
         return &g_mods[0];
     }
+
+    if (noload) {
+        Module* existing = find_loaded(filename);
+        if (!existing) return nullptr;
+        ++existing->refcount;
+        if (global) existing->global = true;
+        if (nodelete) existing->nodelete = true;
+        return existing;
+    }
+
     abi::IoRing ring;
     usr::ring_init(ring);
-    const bool global = (flags & 0x100) != 0; // RTLD_GLOBAL
     const size_t before = g_mod_count;
-    Module* m = load_so(ring, filename, global);
+    const Module* req = (g_mod_count > 0 && g_mods[0].active) ? &g_mods[0] : nullptr;
+    Module* m = load_so(ring, filename, global, req, true);
     if (!m) return nullptr;
-    if (!load_dependencies(ring, before, global)) return nullptr;
+    if (nodelete) m->nodelete = true;
+    if (bind_now) m->bind_now = true;
+
+    if (!load_dependencies(ring, before, global, true)) {
+        rollback_loaded_range(ring, before);
+        return nullptr;
+    }
     // Relocate newly loaded modules (dependencies first).
     for (size_t i = g_mod_count; i > before; --i) {
-        if (!relocate_module(ring, g_mods[i - 1])) return nullptr;
+        if (bind_now) g_mods[i - 1].bind_now = true;
+        if (!relocate_module(ring, g_mods[i - 1])) {
+            rollback_loaded_range(ring, before);
+            return nullptr;
+        }
     }
     run_inits(before);
     return m;
 }
 
-static void* ld_dlsym(void* handle, const char* symbol) {
+static bool lookup_in_local_dag(const Module* root, const char* symbol, uintptr_t* out_addr) {
+    const Module* queue[kMaxMods];
+    size_t qh = 0, qt = 0;
+    queue[qt++] = root;
+
+    const Module* best_mod = nullptr;
+    const ElfSym* best_sym = nullptr;
+    uint8_t best_rank = 0;
+
+    while (qh < qt) {
+        const Module* cur = queue[qh++];
+        if (!cur || !cur->active) continue;
+        ldso::VerMatch vm = ldso::VerMatch::kNone;
+        const ElfSym* sym = find_sym_in_mod(*cur, symbol, ldso::VerQuery{}, &vm);
+        if (sym && vm != ldso::VerMatch::kNone) {
+            const uint8_t bind = static_cast<uint8_t>(sym->st_info >> 4);
+            if (bind != kStbLocal) {
+                const bool is_weak = (bind == kStbWeak);
+                const uint8_t rank = static_cast<uint8_t>((is_weak ? 0u : 2u) +
+                                                          (vm == ldso::VerMatch::kExact ? 2u : 1u));
+                if (rank > best_rank) {
+                    best_rank = rank;
+                    best_mod = cur;
+                    best_sym = sym;
+                    if (rank == 4u) break;
+                }
+            }
+        }
+        for (size_t d = 0; d < cur->dep_count; ++d) {
+            const Module* dep = cur->deps[d];
+            if (!dep || !dep->active) continue;
+            bool seen = false;
+            for (size_t k = 0; k < qt; ++k) {
+                if (queue[k] == dep) { seen = true; break; }
+            }
+            if (!seen && qt < kMaxMods) queue[qt++] = dep;
+        }
+    }
+    if (best_sym && best_mod) {
+        if (out_addr) *out_addr = best_mod->base + static_cast<uintptr_t>(best_sym->st_value);
+        return true;
+    }
+    return false;
+}
+
+static void* ld_dlsym_at(void* handle, const char* symbol, const void* caller_pc) {
     g_has_err = false;
     if (!symbol) { set_err("null symbol"); return nullptr; }
+
+    // RTLD_NEXT: search modules strictly after the caller's module in load order.
+    if (handle == reinterpret_cast<void*>(static_cast<uintptr_t>(-1))) {
+        size_t caller_idx = 0;
+        const size_t start = find_mod_index_by_addr(caller_pc, &caller_idx) ? (caller_idx + 1u) : 1u;
+        uintptr_t addr = 0;
+        if (lookup_symbol(symbol, ldso::VerQuery{}, nullptr, nullptr, start, nullptr, &addr, nullptr, nullptr)) {
+            return reinterpret_cast<void*>(addr);
+        }
+        // Fallback: also search non-global active modules after caller_idx.
+        for (size_t i = start; i < g_mod_count; ++i) {
+            const Module& m = g_mods[i];
+            if (!m.active || m.global) continue;
+            ldso::VerMatch vm = ldso::VerMatch::kNone;
+            const ElfSym* sym = find_sym_in_mod(m, symbol, ldso::VerQuery{}, &vm);
+            if (sym && vm != ldso::VerMatch::kNone && static_cast<uint8_t>(sym->st_info >> 4) != kStbLocal) {
+                return reinterpret_cast<void*>(m.base + static_cast<uintptr_t>(sym->st_value));
+            }
+        }
+        set_err("symbol not found", symbol);
+        return nullptr;
+    }
+
+    // RTLD_DEFAULT (nullptr) or main executable handle: search global scope from index 0.
     if (!handle || handle == &g_mods[0]) {
         uintptr_t addr = 0;
-        if (lookup_symbol(symbol, nullptr, nullptr, &addr, nullptr, nullptr)) {
+        if (lookup_symbol(symbol, ldso::VerQuery{}, nullptr, nullptr, 0, nullptr, &addr, nullptr, nullptr)) {
             return reinterpret_cast<void*>(addr);
         }
         set_err("symbol not found", symbol);
         return nullptr;
     }
+
+    if (!is_valid_module(handle)) {
+        set_err("invalid handle");
+        return nullptr;
+    }
     const auto* m = static_cast<const Module*>(handle);
-    if (!m->active) { set_err("invalid handle"); return nullptr; }
-    const ElfSym* sym = find_sym_in_mod(*m, symbol);
-    if (sym) return reinterpret_cast<void*>(m->base + static_cast<uintptr_t>(sym->st_value));
-    // Also search global modules if not found directly in handle.
     uintptr_t addr = 0;
-    if (lookup_symbol(symbol, nullptr, nullptr, &addr, nullptr, nullptr)) {
+    if (lookup_in_local_dag(m, symbol, &addr)) {
+        return reinterpret_cast<void*>(addr);
+    }
+    if (lookup_symbol(symbol, ldso::VerQuery{}, nullptr, nullptr, 0, nullptr, &addr, nullptr, nullptr)) {
         return reinterpret_cast<void*>(addr);
     }
     set_err("symbol not found", symbol);
     return nullptr;
 }
 
+static void* ld_dlsym(void* handle, const char* symbol) {
+    return ld_dlsym_at(handle, symbol, nullptr);
+}
+
 static int ld_dlclose(void* handle) {
     g_has_err = false;
-    if (!handle || handle == &g_mods[0]) return 0;
+    if (!handle) return 0;
+    if (handle == &g_mods[0]) {
+        if (g_mods[0].refcount > 1) --g_mods[0].refcount;
+        return 0;
+    }
+    if (!is_valid_module(handle)) {
+        set_err("invalid handle");
+        return -1;
+    }
     auto* m = static_cast<Module*>(handle);
-    if (!m->active) { set_err("invalid handle"); return -1; }
     if (m->refcount > 1) {
         --m->refcount;
         return 0;
     }
+    if (m->nodelete) {
+        m->refcount = 1;
+        return 0;
+    }
+    // Run DT_FINI_ARRAY in reverse order, then DT_FINI.
     if (m->fini_array && m->fini_arraysz) {
         const auto* fns = reinterpret_cast<void (*const*)()>(m->fini_array);
         const size_t n = m->fini_arraysz / sizeof(uintptr_t);
         for (size_t k = n; k > 0; --k) {
-            if (fns[k - 1]) fns[k - 1]();
+            const uintptr_t fn_addr = reinterpret_cast<uintptr_t>(fns[k - 1]);
+            if (fn_addr != 0 && fn_addr != ~static_cast<uintptr_t>(0)) {
+                fns[k - 1]();
+            }
         }
     }
     if (m->fini_fn) reinterpret_cast<void (*)()>(m->fini_fn)();
+
+    Module* saved_deps[kMaxNeeded];
+    const size_t saved_dep_count = m->dep_count;
+    for (size_t d = 0; d < saved_dep_count; ++d) saved_deps[d] = m->deps[d];
+    m->dep_count = 0;
+
     if (m->map_hi > m->map_lo || m->seg_shm_count > 0) {
         abi::IoRing ring;
         usr::ring_init(ring);
-        for (size_t k = 0; k < m->seg_shm_count; ++k) {
-            (void)usr::shm_unmap(ring, m->seg_shms[k]);
-        }
-        m->seg_shm_count = 0;
-        if (m->map_hi > m->map_lo) sys_munmap(ring, m->map_lo, m->map_hi - m->map_lo);
+        unmap_module_memory(ring, *m);
     }
     m->active = false;
     m->refcount = 0;
+
+    for (size_t d = 0; d < saved_dep_count; ++d) {
+        if (saved_deps[d] && saved_deps[d]->active) {
+            (void)ld_dlclose(saved_deps[d]);
+        }
+    }
     return 0;
 }
 
@@ -1581,6 +2055,47 @@ static const char* ld_dlerror() {
     if (!g_has_err) return nullptr;
     g_has_err = false;
     return g_last_err;
+}
+
+static int ld_dladdr(const void* addr, Dl_info* info) {
+    if (!addr || !info) return 0;
+    info->dli_fname = nullptr;
+    info->dli_fbase = nullptr;
+    info->dli_sname = nullptr;
+    info->dli_saddr = nullptr;
+
+    size_t idx = 0;
+    if (!find_mod_index_by_addr(addr, &idx)) return 0;
+    const Module& m = g_mods[idx];
+    info->dli_fname = m.name[0] ? m.name : m.soname;
+    info->dli_fbase = reinterpret_cast<void*>(m.base);
+
+    if (!m.symtab || !m.strtab || m.symcount == 0) return 1;
+
+    const uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+    const ElfSym* best = nullptr;
+    uintptr_t best_va = 0;
+    bool best_in_range = false;
+
+    for (uint32_t i = 1; i < m.symcount; ++i) {
+        const ElfSym* s = &m.symtab[i];
+        if (s->st_shndx == kShnUndef || s->st_name == 0) continue;
+        const uintptr_t sva = m.base + static_cast<uintptr_t>(s->st_value);
+        if (sva > target) continue;
+        const bool in_range = (s->st_size > 0) && (target < sva + static_cast<uintptr_t>(s->st_size));
+        if (!best ||
+            (in_range && !best_in_range) ||
+            (in_range == best_in_range && sva > best_va)) {
+            best = s;
+            best_va = sva;
+            best_in_range = in_range;
+        }
+    }
+    if (best) {
+        info->dli_sname = m.strtab + best->st_name;
+        info->dli_saddr = reinterpret_cast<void*>(best_va);
+    }
+    return 1;
 }
 
 // Module ids of the general dynamic TLS model are g_mods indices + 1; all blocks are in the static layout.
@@ -1596,6 +2111,12 @@ static abi::DlRuntimeOps g_dl_ops = {
     &ld_tls_size,
     &ld_tls_init,
     &ld_tls_offset,
+};
+
+static krnl_dl::DlExtOps g_dl_ext_ops = {
+    krnl_dl::kDlExtOpsMagic,
+    &ld_dladdr,
+    &ld_dlsym_at,
 };
 
 } // namespace
@@ -1615,20 +2136,37 @@ extern "C" [[gnu::section(".text.user_entry"), noreturn]] void _start(uintptr_t 
     const uintptr_t task_id = static_cast<uintptr_t>(info->task_id);
     const uintptr_t main_entry = static_cast<uintptr_t>(info->entry);
 
+    char bind_now_val[16];
+    if (read_env_var(ring, "LD_BIND_NOW", bind_now_val, sizeof(bind_now_val)) && bind_now_val[0] != '\0') {
+        g_env_bind_now = true;
+    }
+
     // Register module 0 (the main executable) from its loaded program headers.
     Module& main_mod = g_mods[g_mod_count++];
     mzero(&main_mod, sizeof(main_mod));
     main_mod.active = true;
     main_mod.global = true;
     main_mod.refcount = 1;
-    scpy(main_mod.name, sizeof(main_mod.name), "<main>");
+    char argv0_buf[128];
+    if (read_proc_text(ring, "/proc/argv", argv0_buf, sizeof(argv0_buf)) > 0 && argv0_buf[0] != '\0') {
+        scpy(main_mod.name, sizeof(main_mod.name), argv0_buf);
+    } else {
+        scpy(main_mod.name, sizeof(main_mod.name), "<main>");
+    }
     main_mod.base = static_cast<uintptr_t>(info->main_bias);
 
+    uintptr_t main_lo = ~static_cast<uintptr_t>(0);
+    uintptr_t main_hi = 0;
     const auto* phdrs = reinterpret_cast<const ElfPhdr*>(static_cast<uintptr_t>(info->phdr));
     for (uint64_t i = 0; i < info->phnum; ++i) {
         const auto* ph = reinterpret_cast<const ElfPhdr*>(
             reinterpret_cast<uintptr_t>(phdrs) + static_cast<size_t>(i * info->phent));
-        if (ph->p_type == kPtDynamic) {
+        if (ph->p_type == kPtLoad && ph->p_memsz > 0) {
+            const uintptr_t lo = align_down(main_mod.base + static_cast<uintptr_t>(ph->p_vaddr), g_pagesz);
+            const uintptr_t hi = align_up(main_mod.base + static_cast<uintptr_t>(ph->p_vaddr + ph->p_memsz), g_pagesz);
+            if (lo < main_lo) main_lo = lo;
+            if (hi > main_hi) main_hi = hi;
+        } else if (ph->p_type == kPtDynamic) {
             main_mod.dynamic = reinterpret_cast<const ElfDyn*>(main_mod.base + static_cast<uintptr_t>(ph->p_vaddr));
         } else if (ph->p_type == kPtTls) {
             main_mod.tls_image  = main_mod.base + static_cast<uintptr_t>(ph->p_vaddr);
@@ -1639,6 +2177,10 @@ extern "C" [[gnu::section(".text.user_entry"), noreturn]] void _start(uintptr_t 
             main_mod.relro_va = main_mod.base + static_cast<uintptr_t>(ph->p_vaddr);
             main_mod.relro_sz = static_cast<size_t>(ph->p_memsz);
         }
+    }
+    if (main_hi > main_lo) {
+        main_mod.map_lo = main_lo;
+        main_mod.map_hi = main_hi;
     }
     parse_dynamic(main_mod);
 
@@ -1678,6 +2220,10 @@ extern "C" [[gnu::section(".text.user_entry"), noreturn]] void _start(uintptr_t 
     uintptr_t dl_ops_slot = 0;
     if (lookup_symbol("__krnl_dl_ops", nullptr, nullptr, &dl_ops_slot, nullptr, nullptr) && dl_ops_slot != 0) {
         *reinterpret_cast<const abi::DlRuntimeOps**>(dl_ops_slot) = &g_dl_ops;
+    }
+    uintptr_t dl_ext_ops_slot = 0;
+    if (lookup_symbol("__krnl_dl_ext_ops", nullptr, nullptr, &dl_ext_ops_slot, nullptr, nullptr) && dl_ext_ops_slot != 0) {
+        *reinterpret_cast<const krnl_dl::DlExtOps**>(dl_ext_ops_slot) = &g_dl_ext_ops;
     }
 
     // Run constructors of shared libraries (not main: main's libc _start runs main's init_array).

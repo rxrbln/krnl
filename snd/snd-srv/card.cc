@@ -23,10 +23,11 @@ bool Tones::mix(int32_t* sum, size_t frames, uint32_t gain) {
 
 bool Card::init(SndDev* d, uint32_t index) {
     drv = d, _index = index, _volume = d->volume;
+    _dsp.init(static_cast<float>(d->sample_rate ? d->sample_rate : 48000u));
     for (uint32_t i = 0; i < (d->streams ? d->streams : 1u); ++i) {
         Output* const o = usr::make<Output>();
         if (!o || !_outputs.push(o)) return false;
-        o->init(d, i);
+        o->init(d, i, &_dsp);
     }
     return true;
 }
@@ -36,7 +37,11 @@ bool Card::init(SndDev* d, uint32_t index) {
 Stream* Card::open(uint32_t client) {
     _last_id = _last_id < INT32_MAX ? _last_id + 1u : 1u;
     Stream* const s = usr::make<Stream>();
-    if (s && _streams.push(s)) return s->init(_last_id, client), s;
+    if (s && _streams.push(s)) {
+        s->init(_last_id, client);
+        s->set_resampler_quality(_dsp.resampler_quality);
+        return s;
+    }
     if (s) usr::destroy(s);
     return nullptr;
 }
@@ -75,9 +80,16 @@ void Card::leave(const Source& s) {
     for (Output* o : _outputs) o->leave(s);
 }
 
+bool Card::needs_mixer(const Stream& s) const {
+    if (gain() != 100u || !s.dsp().is_unity()) return true;
+    if (_dsp.eq.active() || _dsp.aec.enabled()) return true;
+    if (_dsp.limiter.enabled() && _dsp.limiter.threshold_db() < -2.0f) return true;
+    return false;
+}
+
 int32_t Card::start(abi::IoRing& ring, Stream& s) {
     if (s.state == Stream::kRunning || s.queued() <= 0) return 0;
-    Output* const free = gain() == 100u ? free_output() : nullptr;
+    Output* const free = !needs_mixer(s) ? free_output() : nullptr;
     if (free && free->play(ring, s)) return 0;
     Output* const o = mixer(ring, s.format().rate);
     if (!o || !o->join(s)) return abi::kErrIo;
@@ -135,7 +147,10 @@ uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
         constexpr uint32_t kLookMs = 2, kGiveUpMs = 50;
         char* const buf = shm.map(ring, _reading.shm_id, 0);
         const int32_t got = buf ? drv->read_pcm(drv, ring, buf + _reading.offset, _reading.bytes) : abi::kErrInval;
-        if (got > 0) _recorded += static_cast<uint32_t>(got) / (uint32_t{drv->channels} * (drv->bits / 8u));
+        if (got > 0) {
+            if (drv->bits == 16u) _dsp.process_capture_pcm16(reinterpret_cast<uint8_t*>(buf + _reading.offset), static_cast<size_t>(got), drv->channels);
+            _recorded += static_cast<uint32_t>(got) / (uint32_t{drv->channels} * (drv->bits / 8u));
+        }
         if (got || (!drv->stop_capture && now > _reading.since_us + kGiveUpMs * 1000u)) answer_reading(ring, got);
         else wait = kLookMs;
     }
@@ -214,6 +229,74 @@ bool number(const char* p, size_t n, const char* word, uint32_t max, uint32_t& v
     return at > first && at == n && v <= max;
 }
 
+bool tok_eq(const char* p, size_t len, const char* lit) {
+    const size_t n = usr::cstr_len(lit);
+    return len == n && !__builtin_memcmp(p, lit, n);
+}
+
+bool next_tok(const char* p, size_t n, size_t& pos, const char*& out, size_t& out_len) {
+    while (pos < n && (p[pos] == ' ' || p[pos] == '\t' || p[pos] == '\r' || p[pos] == '\n')) ++pos;
+    if (pos >= n) return false;
+    out = p + pos;
+    const size_t start = pos;
+    while (pos < n && p[pos] != ' ' && p[pos] != '\t' && p[pos] != '\r' && p[pos] != '\n') ++pos;
+    out_len = pos - start;
+    return out_len > 0u;
+}
+
+bool parse_i32(const char* s, size_t n, int32_t& out) {
+    if (!n) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (s[i] == '-') { neg = true; ++i; }
+    else if (s[i] == '+') { ++i; }
+    if (i >= n) return false;
+    int64_t acc = 0;
+    for (; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        acc = acc * 10 + (s[i] - '0');
+        if (acc > 2000000000LL) return false;
+    }
+    out = static_cast<int32_t>(neg ? -acc : acc);
+    return true;
+}
+
+bool parse_float(const char* s, size_t n, float& out) {
+    if (!n) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (s[i] == '-') { neg = true; ++i; }
+    else if (s[i] == '+') { ++i; }
+    if (i >= n) return false;
+    float whole = 0.0f;
+    bool any = false;
+    while (i < n && s[i] >= '0' && s[i] <= '9') {
+        whole = whole * 10.0f + static_cast<float>(s[i] - '0');
+        any = true;
+        ++i;
+    }
+    float frac = 0.0f;
+    float scale = 0.1f;
+    if (i < n && s[i] == '.') {
+        ++i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') {
+            frac += static_cast<float>(s[i] - '0') * scale;
+            scale *= 0.1f;
+            any = true;
+            ++i;
+        }
+    }
+    if (!any || i != n) return false;
+    out = neg ? -(whole + frac) : (whole + frac);
+    return true;
+}
+
+bool parse_bool_tok(const char* s, size_t n, bool& out) {
+    if (tok_eq(s, n, "1") || tok_eq(s, n, "on") || tok_eq(s, n, "true")) return out = true, true;
+    if (tok_eq(s, n, "0") || tok_eq(s, n, "off") || tok_eq(s, n, "false")) return out = false, true;
+    return false;
+}
+
 } // namespace
 
 void Card::set_volume(uint32_t v) {
@@ -221,11 +304,10 @@ void Card::set_volume(uint32_t v) {
     if (drv->set_volume) drv->set_volume(drv, static_cast<uint8_t>(v));
 }
 
-// Streams that the hardware plays by itself are mixed as soon as only software can change how loud they are.
+// Streams that the hardware plays by itself are mixed as soon as only software can change how loud they are or apply DSP.
 void Card::unshare_volume(abi::IoRing& ring) {
-    if (gain() == 100u) return;
     for (Output* o : _outputs) {
-        if (!o->direct()) continue;
+        if (!o->direct() || !needs_mixer(*o->direct())) continue;
         Stream* const s = o->stop(ring);
         s->run(false);
         (void)start(ring, *s);
@@ -249,9 +331,147 @@ int32_t Card::control(abi::IoRing& ring, const char* p, size_t n, bool root) {
     else if (is("quieter")) set_volume(_volume > 5u ? _volume - 5u : 0u);
     else if (number(p, n, "vol ", 100, v)) set_volume(v);
     else if (number(p, n, "mute ", 1, v)) _mute = v;
-    else return drv->ctl_cmd ? drv->ctl_cmd(drv, ring, p, n) : abi::kErrInval;
+    else if (begins(p, n, "eq ")) {
+        size_t pos = 3;
+        const char* t0 = nullptr; size_t l0 = 0;
+        if (!next_tok(p, n, pos, t0, l0)) return abi::kErrInval;
+        bool bval = false;
+        if (parse_bool_tok(t0, l0, bval)) {
+            _dsp.eq.set_enabled(bval);
+        } else if (tok_eq(t0, l0, "reset")) {
+            _dsp.eq.reset_defaults(static_cast<float>(drv->sample_rate ? drv->sample_rate : 48000u));
+        } else {
+            int32_t band = -1;
+            const char* t1 = nullptr; size_t l1 = 0;
+            if (!parse_i32(t0, l0, band) || band < 0 || static_cast<size_t>(band) >= ParametricEq::kMaxBands ||
+                !next_tok(p, n, pos, t1, l1)) return abi::kErrInval;
+            BiquadConfig cfg = _dsp.eq.band_config(static_cast<size_t>(band));
+            if (tok_eq(t1, l1, "off") || tok_eq(t1, l1, "bypass")) {
+                cfg.type = BiquadType::kBypass;
+                cfg.gain_db = 0.0f;
+            } else {
+                if (tok_eq(t1, l1, "lowshelf")) cfg.type = BiquadType::kLowShelf;
+                else if (tok_eq(t1, l1, "peak") || tok_eq(t1, l1, "peaking")) cfg.type = BiquadType::kPeaking;
+                else if (tok_eq(t1, l1, "highshelf")) cfg.type = BiquadType::kHighShelf;
+                else if (tok_eq(t1, l1, "lowpass") || tok_eq(t1, l1, "lpf")) cfg.type = BiquadType::kLowPass;
+                else if (tok_eq(t1, l1, "highpass") || tok_eq(t1, l1, "hpf")) cfg.type = BiquadType::kHighPass;
+                else return abi::kErrInval;
+
+                const char* t2 = nullptr; size_t l2 = 0;
+                const char* t3 = nullptr; size_t l3 = 0;
+                const char* t4 = nullptr; size_t l4 = 0;
+                if (next_tok(p, n, pos, t2, l2)) {
+                    if (!parse_float(t2, l2, cfg.freq_hz)) return abi::kErrInval;
+                }
+                if (next_tok(p, n, pos, t3, l3)) {
+                    if (!parse_float(t3, l3, cfg.gain_db)) return abi::kErrInval;
+                }
+                if (next_tok(p, n, pos, t4, l4)) {
+                    if (!parse_float(t4, l4, cfg.q)) return abi::kErrInval;
+                }
+            }
+            if (!_dsp.eq.set_band(static_cast<size_t>(band), cfg)) return abi::kErrInval;
+        }
+    } else if (begins(p, n, "limiter ")) {
+        size_t pos = 8;
+        const char* t0 = nullptr; size_t l0 = 0;
+        if (!next_tok(p, n, pos, t0, l0)) return abi::kErrInval;
+        bool bval = false;
+        if (parse_bool_tok(t0, l0, bval)) {
+            _dsp.limiter.set_enabled(bval);
+        } else if (tok_eq(t0, l0, "threshold") || tok_eq(t0, l0, "ceiling")) {
+            const char* t1 = nullptr; size_t l1 = 0;
+            float fval = 0.0f;
+            if (!next_tok(p, n, pos, t1, l1) || !parse_float(t1, l1, fval)) return abi::kErrInval;
+            const float fs = static_cast<float>(drv->sample_rate ? drv->sample_rate : 48000u);
+            if (tok_eq(t0, l0, "threshold")) _dsp.limiter.configure(fs, fval, _dsp.limiter.ceiling_db());
+            else _dsp.limiter.configure(fs, _dsp.limiter.threshold_db(), fval);
+        } else {
+            return abi::kErrInval;
+        }
+    } else if (begins(p, n, "resample ")) {
+        size_t pos = 9;
+        const char* t0 = nullptr; size_t l0 = 0;
+        if (!next_tok(p, n, pos, t0, l0)) return abi::kErrInval;
+        ResamplerQuality q = ResamplerQuality::kSinc;
+        if (tok_eq(t0, l0, "linear") || tok_eq(t0, l0, "0")) q = ResamplerQuality::kLinear;
+        else if (tok_eq(t0, l0, "cubic") || tok_eq(t0, l0, "1")) q = ResamplerQuality::kCubic;
+        else if (tok_eq(t0, l0, "sinc") || tok_eq(t0, l0, "2")) q = ResamplerQuality::kSinc;
+        else return abi::kErrInval;
+        _dsp.resampler_quality = q;
+        for (Stream* s : _streams) s->set_resampler_quality(q);
+    } else if (begins(p, n, "aec ")) {
+        size_t pos = 4;
+        const char* t0 = nullptr; size_t l0 = 0;
+        bool bval = false;
+        if (!next_tok(p, n, pos, t0, l0) || !parse_bool_tok(t0, l0, bval)) return abi::kErrInval;
+        _dsp.aec.set_enabled(bval);
+        if (bval) _dsp.aec.reset();
+    } else if (begins(p, n, "agc ")) {
+        size_t pos = 4;
+        const char* t0 = nullptr; size_t l0 = 0;
+        bool bval = false;
+        if (!next_tok(p, n, pos, t0, l0) || !parse_bool_tok(t0, l0, bval)) return abi::kErrInval;
+        _dsp.agc.set_enabled(bval);
+        if (bval) _dsp.agc.reset();
+    } else if (begins(p, n, "stream ")) {
+        size_t pos = 7;
+        const char* tid = nullptr; size_t lid = 0;
+        const char* tcmd = nullptr; size_t lcmd = 0;
+        const char* tval = nullptr; size_t lval = 0;
+        int32_t sid = 0;
+        if (!next_tok(p, n, pos, tid, lid) || !parse_i32(tid, lid, sid) || sid <= 0 ||
+            !next_tok(p, n, pos, tcmd, lcmd) || !next_tok(p, n, pos, tval, lval)) return abi::kErrInval;
+        Stream* const s = find(static_cast<uint32_t>(sid));
+        if (!s) return abi::kErrNoEnt;
+        if (tok_eq(tcmd, lcmd, "gain")) {
+            int32_t pct = 0;
+            if (!parse_i32(tval, lval, pct) || pct < 0 || pct > 200) return abi::kErrInval;
+            s->dsp().set_gain_pct(static_cast<uint32_t>(pct));
+        } else if (tok_eq(tcmd, lcmd, "gain_db")) {
+            float db = 0.0f;
+            if (!parse_float(tval, lval, db)) return abi::kErrInval;
+            s->dsp().set_gain_db(db);
+        } else if (tok_eq(tcmd, lcmd, "pan")) {
+            int32_t pan = 0;
+            if (!parse_i32(tval, lval, pan) || pan < -100 || pan > 100) return abi::kErrInval;
+            s->dsp().set_pan(pan);
+        } else if (tok_eq(tcmd, lcmd, "mute")) {
+            bool m = false;
+            if (!parse_bool_tok(tval, lval, m)) return abi::kErrInval;
+            s->dsp().mute = m;
+        } else {
+            return abi::kErrInval;
+        }
+    } else return drv->ctl_cmd ? drv->ctl_cmd(drv, ring, p, n) : abi::kErrInval;
     unshare_volume(ring);
     return static_cast<int32_t>(n);
+}
+
+size_t Card::dsp_status(char* out, size_t room) const {
+    const int32_t thr10 = static_cast<int32_t>(_dsp.limiter.threshold_db() * 10.0f);
+    const int32_t ceil10 = static_cast<int32_t>(_dsp.limiter.ceiling_db() * 10.0f);
+    size_t p = usr::fmt_buf(
+        out, room,
+        "dsp card=%u resample=%s eq=%s limiter=%s thr_d10=%d ceil_d10=%d aec=%u agc=%u\n",
+        _index, resampler_quality_name(_dsp.resampler_quality),
+        _dsp.eq.enabled() ? (_dsp.eq.active() ? "active" : "flat") : "off",
+        _dsp.limiter.enabled() ? "on" : "off", thr10, ceil10,
+        _dsp.aec.enabled() ? 1u : 0u, _dsp.agc.enabled() ? 1u : 0u);
+    for (size_t i = 0; i < ParametricEq::kMaxBands && p < room; ++i) {
+        const BiquadConfig& c = _dsp.eq.band_config(i);
+        p = usr::fmt_append(out, room, p, "eq%zu type=%s freq=%u gain_d10=%d q_x100=%u\n",
+                            i, biquad_type_name(c.type), static_cast<unsigned>(c.freq_hz),
+                            static_cast<int>(c.gain_db * 10.0f), static_cast<unsigned>(c.q * 100.0f));
+    }
+    for (const Stream* s : _streams) {
+        if (s->closing || p >= room) continue;
+        p = usr::fmt_append(out, room, p, "stream=%u rate=%u ch=%u bits=%u gain_pct=%u pan=%d mute=%u\n",
+                            s->id(), s->format().rate, s->format().channels, s->format().bits,
+                            static_cast<unsigned>(s->dsp().gain_linear * 100.0f + 0.5f),
+                            static_cast<int>(s->dsp().pan), s->dsp().mute ? 1u : 0u);
+    }
+    return p;
 }
 
 size_t Card::status(char* out, size_t room) const {
@@ -296,7 +516,10 @@ int32_t Card::capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf) {
     }
     if (_reading.pending) return abi::kErrBusy;
     got = drv->read_pcm(drv, ring, buf, msg.len);
-    if (got > 0) _recorded += static_cast<uint32_t>(got) / frame;
+    if (got > 0) {
+        if (drv->bits == 16u) _dsp.process_capture_pcm16(reinterpret_cast<uint8_t*>(buf), static_cast<size_t>(got), drv->channels);
+        _recorded += static_cast<uint32_t>(got) / frame;
+    }
     if (got || !msg.shm_id) return got;
     _reading = {true, msg.req_id, msg.shm_id, msg.shm_offset, msg.len, usr::clock_us(ring)};
     return Stream::kLater;

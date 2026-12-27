@@ -41,6 +41,7 @@ struct Headers {
 enum ConnState : uint8_t { kNew = 1, kEstablished = 2, kRelated = 4, kInvalid = 8 };
 
 struct Flow;
+struct NatState;
 struct Track {
     Flow* flow = nullptr;
     ConnState state = kInvalid;
@@ -51,8 +52,15 @@ struct Track {
 };
 
 void track_limit(uint64_t bytes);
+void track_ensure_limit();
 Track track_find(const Seen& p);
 bool track_accept(const Seen& p, const Track& t); // false without memory for a new connection
+Flow* track_find_flow(const Seen& p, bool* reply = nullptr);
+Flow* track_get_or_create(const Seen& p, bool* reply = nullptr);
+void track_touch_flow(Flow* f, const Seen& p, bool reply);
+NatState* track_flow_nat(const Flow* f);
+void track_set_flow_nat(Flow* f, NatState* ns);
+void track_clear_nat();
 void track_clear(bool all); // or only what is known about fragments
 void track_timers();
 void track_text(Text& out);    // one line for each connection

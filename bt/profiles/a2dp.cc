@@ -168,42 +168,86 @@ bool A2dpSource::start_discovery() {
     tried_all_caps_ = false;
     last_error_ = 0;
 
-    if (!send_sig_cmd(kAvdtpSigDiscover, nullptr, 0)) return false;
     set_state(A2dpState::kDiscovering);
+    if (!send_sig_cmd(kAvdtpSigDiscover, nullptr, 0)) {
+        set_state(A2dpState::kIdle);
+        return false;
+    }
     return true;
+}
+
+bool A2dpSource::send_get_configuration() {
+    if (active_remote_seid_ == 0) return false;
+    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
+    return send_sig_cmd(kAvdtpSigGetConfiguration, &param, 1);
+}
+
+bool A2dpSource::send_reconfigure_sbc(const SbcConfig& cfg) {
+    if (active_remote_seid_ == 0 || state_ != A2dpState::kOpen) return false;
+    if (!sbc_config_valid(cfg)) return false;
+    const uint8_t ie0 = static_cast<uint8_t>(sbc_freq_to_bit(cfg.freq) | sbc_mode_to_bit(cfg.mode));
+    const uint8_t ie1 = static_cast<uint8_t>(sbc_blocks_to_bit(cfg.blocks) |
+                                             sbc_subbands_to_bit(cfg.subbands) |
+                                             sbc_alloc_to_bit(cfg.alloc));
+    const uint8_t params[9] = {
+        static_cast<uint8_t>(active_remote_seid_ << 2),
+        kAvdtpSvcMediaCodec, 0x06u,
+        static_cast<uint8_t>(kAvdtpMediaAudio << 4), kA2dpCodecSbc,
+        ie0, ie1,
+        2u, cfg.bitpool,
+    };
+    sbc_cfg_ = cfg;
+    pending_codec_ = A2dpCodec::kSbc;
+    return send_sig_cmd(kAvdtpSigReconfigure, params, sizeof(params));
 }
 
 bool A2dpSource::send_start() {
     if (active_remote_seid_ == 0) return false;
-    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
-    if (!send_sig_cmd(kAvdtpSigStart, &param, 1)) return false;
+    const A2dpState prev = state_;
     set_state(A2dpState::kStarting);
+    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
+    if (!send_sig_cmd(kAvdtpSigStart, &param, 1)) {
+        set_state(prev);
+        return false;
+    }
     return true;
 }
 
 bool A2dpSource::send_suspend() {
     if (active_remote_seid_ == 0) return false;
     flush_media();
-    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
-    if (!send_sig_cmd(kAvdtpSigSuspend, &param, 1)) return false;
+    const A2dpState prev = state_;
     set_state(A2dpState::kSuspending);
+    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
+    if (!send_sig_cmd(kAvdtpSigSuspend, &param, 1)) {
+        set_state(prev);
+        return false;
+    }
     return true;
 }
 
 bool A2dpSource::send_close() {
     if (active_remote_seid_ == 0) return false;
     flush_media();
-    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
-    if (!send_sig_cmd(kAvdtpSigClose, &param, 1)) return false;
+    const A2dpState prev = state_;
     set_state(A2dpState::kClosing);
+    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
+    if (!send_sig_cmd(kAvdtpSigClose, &param, 1)) {
+        set_state(prev);
+        return false;
+    }
     return true;
 }
 
 bool A2dpSource::send_abort() {
     if (active_remote_seid_ == 0) return false;
-    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
-    if (!send_sig_cmd(kAvdtpSigAbort, &param, 1)) return false;
+    const A2dpState prev = state_;
     set_state(A2dpState::kAborting);
+    const uint8_t param = static_cast<uint8_t>(active_remote_seid_ << 2);
+    if (!send_sig_cmd(kAvdtpSigAbort, &param, 1)) {
+        set_state(prev);
+        return false;
+    }
     return true;
 }
 
@@ -280,9 +324,9 @@ void A2dpSource::handle_response_accept(uint8_t sig_id, const uint8_t* params, s
                 aptx_encoder_.init(AptxVariant::kAptxHd, aptx_freq_);
             }
             reset_media_packetizer();
-            set_state(A2dpState::kConfigured);
-            if (send_open(active_remote_seid_)) {
-                set_state(A2dpState::kOpening);
+            set_state(A2dpState::kOpening);
+            if (!send_open(active_remote_seid_)) {
+                set_state(A2dpState::kConfigured);
             }
             break;
         }
@@ -292,6 +336,15 @@ void A2dpSource::handle_response_accept(uint8_t sig_id, const uint8_t* params, s
             if (cb_.open_media_channel) {
                 cb_.open_media_channel(cb_.ctx);
             }
+            break;
+        }
+
+        case kAvdtpSigReconfigure: {
+            active_codec_ = pending_codec_;
+            if (active_codec_ == A2dpCodec::kSbc) {
+                encoder_.init(sbc_cfg_);
+            }
+            reset_media_packetizer();
             break;
         }
 
@@ -386,6 +439,35 @@ void A2dpSource::handle_incoming_command(uint8_t tx_label, uint8_t sig_id,
             break;
         }
 
+        case kAvdtpSigGetConfiguration: {
+            if (active_codec_ == A2dpCodec::kSbc) {
+                const uint8_t ie0 = static_cast<uint8_t>(sbc_freq_to_bit(sbc_cfg_.freq) |
+                                                         sbc_mode_to_bit(sbc_cfg_.mode));
+                const uint8_t ie1 = static_cast<uint8_t>(sbc_blocks_to_bit(sbc_cfg_.blocks) |
+                                                         sbc_subbands_to_bit(sbc_cfg_.subbands) |
+                                                         sbc_alloc_to_bit(sbc_cfg_.alloc));
+                const uint8_t rsp[10] = {
+                    kAvdtpSvcMediaTransport, 0x00u,
+                    kAvdtpSvcMediaCodec, 0x06u,
+                    static_cast<uint8_t>(kAvdtpMediaAudio << 4), kA2dpCodecSbc,
+                    ie0, ie1, 2u, sbc_cfg_.bitpool,
+                };
+                send_sig_rsp(tx_label, sig_id, true, rsp, sizeof(rsp));
+            } else {
+                const uint8_t err = kAvdtpErrBadState;
+                send_sig_rsp(tx_label, sig_id, false, &err, 1);
+            }
+            break;
+        }
+
+        case kAvdtpSigStart: {
+            send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
+            if (state_ == A2dpState::kOpen) {
+                set_state(A2dpState::kStreaming);
+            }
+            break;
+        }
+
         case kAvdtpSigSuspend: {
             send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
             reset_media_packetizer();
@@ -427,8 +509,8 @@ bool A2dpSource::probe_next_sink_sep(bool use_all_caps) {
             const uint8_t param = static_cast<uint8_t>(sep.seid << 2);
             const uint8_t sig = use_all_caps ? kAvdtpSigGetAllCapabilities
                                              : kAvdtpSigGetCapabilities;
+            set_state(A2dpState::kGettingCapabilities);
             if (send_sig_cmd(sig, &param, 1)) {
-                set_state(A2dpState::kGettingCapabilities);
                 return true;
             }
             return false;
@@ -628,8 +710,8 @@ bool A2dpSource::select_and_configure_best_sep() {
                     sbc_cfg_ = cfg;
                     active_remote_seid_ = cand.seid;
                     pending_codec_ = A2dpCodec::kSbc;
+                    set_state(A2dpState::kConfiguring);
                     if (send_set_configuration_sbc(cand.seid, cfg)) {
-                        set_state(A2dpState::kConfiguring);
                         return true;
                     }
                 }
@@ -639,8 +721,8 @@ bool A2dpSource::select_and_configure_best_sep() {
                     aptx_freq_ = freq;
                     active_remote_seid_ = cand.seid;
                     pending_codec_ = want;
+                    set_state(A2dpState::kConfiguring);
                     if (send_set_configuration_aptx(cand.seid, want, freq)) {
-                        set_state(A2dpState::kConfiguring);
                         return true;
                     }
                 }
@@ -910,6 +992,406 @@ size_t A2dpSource::write_pcm(const int16_t* pcm_interleaved, size_t num_frames) 
 bool A2dpSource::flush_media() {
     if (frames_in_pkt_ == 0u) return false;
     return emit_media_packet();
+}
+
+// ============================================================================
+// A2dpSink: AVDTP 1.3 Audio Sink Acceptor + RTP/SBC Depacketizer & Decoder
+// ============================================================================
+
+void A2dpSink::reset() {
+    state_ = A2dpState::kIdle;
+    remote_seid_ = 0;
+    tx_label_ = 0;
+    configured_ = false;
+    media_connected_ = false;
+    have_rtp_seq_ = false;
+    last_rtp_seq_ = 0;
+    rx_packets_ = 0;
+    rx_frames_ = 0;
+    rx_drops_ = 0;
+    rx_errors_ = 0;
+    decoder_.reset();
+}
+
+void A2dpSink::set_state(A2dpState next) {
+    if (state_ == next) return;
+    const A2dpState prev = state_;
+    state_ = next;
+    if (cb_.on_state_change) {
+        cb_.on_state_change(cb_.ctx, prev, next);
+    }
+}
+
+uint8_t A2dpSink::next_tx_label() {
+    const uint8_t lbl = tx_label_;
+    tx_label_ = static_cast<uint8_t>((tx_label_ + 1u) & 0x0Fu);
+    return lbl;
+}
+
+bool A2dpSink::send_sig_cmd(uint8_t sig_id, const uint8_t* params, size_t param_len) {
+    if (!cb_.send_sig || param_len > 62u) return false;
+    uint8_t pkt[64];
+    const uint8_t lbl = next_tx_label();
+    pkt[0] = static_cast<uint8_t>((lbl << 4) | (kAvdtpPktSingle << 2) | kAvdtpMsgCommand);
+    pkt[1] = static_cast<uint8_t>(sig_id & 0x3Fu);
+    for (size_t i = 0; i < param_len; ++i) pkt[2 + i] = params[i];
+    return cb_.send_sig(cb_.ctx, pkt, 2 + param_len);
+}
+
+bool A2dpSink::send_sig_rsp(uint8_t tx_label, uint8_t sig_id, bool accept,
+                            const uint8_t* params, size_t param_len) {
+    if (!cb_.send_sig || param_len > 62u) return false;
+    uint8_t pkt[64];
+    const uint8_t msg = accept ? kAvdtpMsgResponseAccept : kAvdtpMsgResponseReject;
+    pkt[0] = static_cast<uint8_t>(((tx_label & 0x0Fu) << 4) | (kAvdtpPktSingle << 2) | msg);
+    pkt[1] = static_cast<uint8_t>(sig_id & 0x3Fu);
+    for (size_t i = 0; i < param_len; ++i) pkt[2 + i] = params[i];
+    return cb_.send_sig(cb_.ctx, pkt, 2 + param_len);
+}
+
+bool A2dpSink::parse_sbc_config(const uint8_t* params, size_t len, SbcConfig& out_cfg) const {
+    bool found_sbc = false;
+    SbcConfig cfg{};
+    size_t pos = 0;
+    while (pos + 2 <= len) {
+        const uint8_t cat  = params[pos];
+        const uint8_t losc = params[pos + 1];
+        pos += 2;
+        if (pos + losc > len) return false;
+
+        if (cat == kAvdtpSvcMediaCodec && losc >= 6u) {
+            const uint8_t media_type = static_cast<uint8_t>((params[pos] >> 4) & 0x0Fu);
+            const uint8_t codec_type = params[pos + 1];
+            if (media_type != kAvdtpMediaAudio || codec_type != kA2dpCodecSbc) {
+                return false;
+            }
+            const uint8_t ie0 = params[pos + 2];
+            const uint8_t ie1 = params[pos + 3];
+            const uint8_t freq_bits = static_cast<uint8_t>(ie0 & 0xF0u);
+            if (freq_bits == kA2dpSbcFreq16000) cfg.freq = 16000u;
+            else if (freq_bits == kA2dpSbcFreq32000) cfg.freq = 32000u;
+            else if (freq_bits == kA2dpSbcFreq44100) cfg.freq = 44100u;
+            else if (freq_bits == kA2dpSbcFreq48000) cfg.freq = 48000u;
+            else return false;
+
+            const uint8_t mode_bits = static_cast<uint8_t>(ie0 & 0x0Fu);
+            if (mode_bits == kA2dpSbcModeMono) cfg.mode = SbcMode::kMono;
+            else if (mode_bits == kA2dpSbcModeDualChannel) cfg.mode = SbcMode::kDualChannel;
+            else if (mode_bits == kA2dpSbcModeStereo) cfg.mode = SbcMode::kStereo;
+            else if (mode_bits == kA2dpSbcModeJointStereo) cfg.mode = SbcMode::kJointStereo;
+            else return false;
+
+            const uint8_t blk_bits = static_cast<uint8_t>(ie1 & 0xF0u);
+            if (blk_bits == kA2dpSbcBlocks4) cfg.blocks = 4u;
+            else if (blk_bits == kA2dpSbcBlocks8) cfg.blocks = 8u;
+            else if (blk_bits == kA2dpSbcBlocks12) cfg.blocks = 12u;
+            else if (blk_bits == kA2dpSbcBlocks16) cfg.blocks = 16u;
+            else return false;
+
+            const uint8_t sb_bits = static_cast<uint8_t>(ie1 & 0x0Cu);
+            if (sb_bits == kA2dpSbcSubbands4) cfg.subbands = 4u;
+            else if (sb_bits == kA2dpSbcSubbands8) cfg.subbands = 8u;
+            else return false;
+
+            const uint8_t alloc_bits = static_cast<uint8_t>(ie1 & 0x03u);
+            if (alloc_bits == kA2dpSbcAllocLoudness) cfg.alloc = SbcAlloc::kLoudness;
+            else if (alloc_bits == kA2dpSbcAllocSnr) cfg.alloc = SbcAlloc::kSnr;
+            else return false;
+
+            cfg.bitpool = params[pos + 5];
+            cfg.msbc = false;
+            if (!sbc_config_valid(cfg)) return false;
+            found_sbc = true;
+        }
+        pos += losc;
+    }
+    if (!found_sbc) return false;
+    out_cfg = cfg;
+    return true;
+}
+
+void A2dpSink::on_sig_pdu(const uint8_t* data, size_t len) {
+    if (!data || len < 2u) return;
+
+    const uint8_t hdr0     = data[0];
+    const uint8_t tx_label = (hdr0 >> 4) & 0x0Fu;
+    const uint8_t pkt_type = (hdr0 >> 2) & 0x03u;
+    const uint8_t msg_type = hdr0 & 0x03u;
+    if (pkt_type != kAvdtpPktSingle) return;
+
+    const uint8_t sig_id = data[1] & 0x3Fu;
+    const uint8_t* params = data + 2;
+    const size_t param_len = len - 2u;
+
+    if (msg_type == kAvdtpMsgResponseAccept) {
+        if (sig_id == kAvdtpSigStart) set_state(A2dpState::kStreaming);
+        else if (sig_id == kAvdtpSigSuspend) set_state(A2dpState::kOpen);
+        else if (sig_id == kAvdtpSigClose || sig_id == kAvdtpSigAbort) {
+            media_connected_ = false;
+            configured_ = false;
+            decoder_.reset();
+            if (cb_.close_media_channel) cb_.close_media_channel(cb_.ctx);
+            set_state(A2dpState::kIdle);
+        }
+        return;
+    }
+    if (msg_type != kAvdtpMsgCommand) return;
+
+    switch (sig_id) {
+        case kAvdtpSigDiscover: {
+            const uint8_t in_use = configured_ ? 0x02u : 0x00u;
+            const uint8_t rsp[2] = {
+                static_cast<uint8_t>((local_seid_ << 2) | in_use),
+                static_cast<uint8_t>((kAvdtpMediaAudio << 4) | (kAvdtpTsepSink << 3)),
+            };
+            send_sig_rsp(tx_label, sig_id, true, rsp, sizeof(rsp));
+            break;
+        }
+
+        case kAvdtpSigGetCapabilities:
+        case kAvdtpSigGetAllCapabilities: {
+            if (param_len < 1u || ((params[0] >> 2) & 0x3Fu) != local_seid_) {
+                const uint8_t err = kAvdtpErrBadAcpSeid;
+                send_sig_rsp(tx_label, sig_id, false, &err, 1);
+                break;
+            }
+            const uint8_t rsp[10] = {
+                kAvdtpSvcMediaTransport, 0x00u,
+                kAvdtpSvcMediaCodec, 0x06u,
+                static_cast<uint8_t>(kAvdtpMediaAudio << 4), kA2dpCodecSbc,
+                static_cast<uint8_t>(kA2dpSbcFreq16000 | kA2dpSbcFreq32000 |
+                                     kA2dpSbcFreq44100 | kA2dpSbcFreq48000 |
+                                     kA2dpSbcModeMono | kA2dpSbcModeDualChannel |
+                                     kA2dpSbcModeStereo | kA2dpSbcModeJointStereo),
+                static_cast<uint8_t>(kA2dpSbcBlocks4 | kA2dpSbcBlocks8 |
+                                     kA2dpSbcBlocks12 | kA2dpSbcBlocks16 |
+                                     kA2dpSbcSubbands4 | kA2dpSbcSubbands8 |
+                                     kA2dpSbcAllocSnr | kA2dpSbcAllocLoudness),
+                2u, 53u,
+            };
+            send_sig_rsp(tx_label, sig_id, true, rsp, sizeof(rsp));
+            break;
+        }
+
+        case kAvdtpSigSetConfiguration: {
+            if (param_len < 2u) {
+                const uint8_t err[2] = {0x00u, kAvdtpErrBadLength};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            const uint8_t acp = static_cast<uint8_t>((params[0] >> 2) & 0x3Fu);
+            const uint8_t int_seid = static_cast<uint8_t>((params[1] >> 2) & 0x3Fu);
+            if (acp != local_seid_) {
+                const uint8_t err[2] = {0x00u, kAvdtpErrBadAcpSeid};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            if (configured_) {
+                const uint8_t err[2] = {0x00u, kAvdtpErrSepInUse};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            SbcConfig cfg{};
+            if (!parse_sbc_config(params + 2, param_len - 2u, cfg)) {
+                const uint8_t err[2] = {kAvdtpSvcMediaCodec, kAvdtpErrUnsupportedCfg};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            remote_seid_ = int_seid;
+            sbc_cfg_ = cfg;
+            configured_ = true;
+            decoder_.reset();
+            have_rtp_seq_ = false;
+            set_state(A2dpState::kConfigured);
+            send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
+            break;
+        }
+
+        case kAvdtpSigGetConfiguration: {
+            if (!configured_ || param_len < 1u || ((params[0] >> 2) & 0x3Fu) != local_seid_) {
+                const uint8_t err = configured_ ? kAvdtpErrBadAcpSeid : kAvdtpErrBadState;
+                send_sig_rsp(tx_label, sig_id, false, &err, 1);
+                break;
+            }
+            const uint8_t ie0 = static_cast<uint8_t>(sbc_freq_to_bit(sbc_cfg_.freq) |
+                                                     sbc_mode_to_bit(sbc_cfg_.mode));
+            const uint8_t ie1 = static_cast<uint8_t>(sbc_blocks_to_bit(sbc_cfg_.blocks) |
+                                                     sbc_subbands_to_bit(sbc_cfg_.subbands) |
+                                                     sbc_alloc_to_bit(sbc_cfg_.alloc));
+            const uint8_t rsp[10] = {
+                kAvdtpSvcMediaTransport, 0x00u,
+                kAvdtpSvcMediaCodec, 0x06u,
+                static_cast<uint8_t>(kAvdtpMediaAudio << 4), kA2dpCodecSbc,
+                ie0, ie1, 2u, sbc_cfg_.bitpool,
+            };
+            send_sig_rsp(tx_label, sig_id, true, rsp, sizeof(rsp));
+            break;
+        }
+
+        case kAvdtpSigReconfigure: {
+            if (state_ != A2dpState::kOpen || param_len < 1u ||
+                ((params[0] >> 2) & 0x3Fu) != local_seid_) {
+                const uint8_t err[2] = {kAvdtpSvcMediaCodec, kAvdtpErrBadState};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            SbcConfig cfg{};
+            if (!parse_sbc_config(params + 1, param_len - 1u, cfg)) {
+                const uint8_t err[2] = {kAvdtpSvcMediaCodec, kAvdtpErrUnsupportedCfg};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            sbc_cfg_ = cfg;
+            decoder_.reset();
+            send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
+            break;
+        }
+
+        case kAvdtpSigOpen: {
+            if (state_ != A2dpState::kConfigured || param_len < 1u ||
+                ((params[0] >> 2) & 0x3Fu) != local_seid_) {
+                const uint8_t err = kAvdtpErrBadState;
+                send_sig_rsp(tx_label, sig_id, false, &err, 1);
+                break;
+            }
+            set_state(A2dpState::kOpen);
+            send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
+            break;
+        }
+
+        case kAvdtpSigStart: {
+            if (state_ != A2dpState::kOpen || param_len < 1u ||
+                ((params[0] >> 2) & 0x3Fu) != local_seid_) {
+                const uint8_t err[2] = {static_cast<uint8_t>(local_seid_ << 2), kAvdtpErrBadState};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            have_rtp_seq_ = false;
+            set_state(A2dpState::kStreaming);
+            send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
+            break;
+        }
+
+        case kAvdtpSigSuspend: {
+            if (state_ != A2dpState::kStreaming || param_len < 1u ||
+                ((params[0] >> 2) & 0x3Fu) != local_seid_) {
+                const uint8_t err[2] = {static_cast<uint8_t>(local_seid_ << 2), kAvdtpErrBadState};
+                send_sig_rsp(tx_label, sig_id, false, err, sizeof(err));
+                break;
+            }
+            set_state(A2dpState::kOpen);
+            send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
+            break;
+        }
+
+        case kAvdtpSigClose:
+        case kAvdtpSigAbort: {
+            media_connected_ = false;
+            configured_ = false;
+            decoder_.reset();
+            set_state(A2dpState::kIdle);
+            send_sig_rsp(tx_label, sig_id, true, nullptr, 0);
+            if (cb_.close_media_channel) cb_.close_media_channel(cb_.ctx);
+            break;
+        }
+
+        default: {
+            const uint8_t err = kAvdtpErrNotSupportedCmd;
+            send_sig_rsp(tx_label, sig_id, false, &err, 1);
+            break;
+        }
+    }
+}
+
+void A2dpSink::on_media_connected(uint16_t media_mtu) {
+    media_connected_ = true;
+    media_mtu_ = media_mtu;
+    have_rtp_seq_ = false;
+}
+
+void A2dpSink::on_media_disconnected() {
+    media_connected_ = false;
+    if (state_ == A2dpState::kStreaming || state_ == A2dpState::kOpen) {
+        configured_ = false;
+        decoder_.reset();
+        set_state(A2dpState::kIdle);
+    }
+}
+
+size_t A2dpSink::on_media_pdu(const uint8_t* data, size_t len) {
+    if (!data || len < 14u) return 0u; // 12-byte RTP + 1-byte SBC payload hdr + data
+    if ((data[0] >> 6) != 2u) return 0u; // RTP v2 required
+
+    const uint8_t csrc_cnt = data[0] & 0x0Fu;
+    const bool has_ext = ((data[0] >> 4) & 0x01u) != 0u;
+    size_t pos = 12u + static_cast<size_t>(csrc_cnt) * 4u;
+    if (has_ext) {
+        if (pos + 4u > len) return 0u;
+        const uint16_t ext_words = static_cast<uint16_t>((data[pos + 2] << 8) | data[pos + 3]);
+        pos += 4u + static_cast<size_t>(ext_words) * 4u;
+    }
+    if (pos + 1u >= len) return 0u;
+
+    const uint16_t seq = static_cast<uint16_t>((data[2] << 8) | data[3]);
+    if (have_rtp_seq_) {
+        const uint16_t expected = static_cast<uint16_t>(last_rtp_seq_ + 1u);
+        if (seq != expected) {
+            const uint16_t gap = static_cast<uint16_t>(seq - expected);
+            if (gap < 1000u) rx_drops_ += gap;
+        }
+    }
+    have_rtp_seq_ = true;
+    last_rtp_seq_ = seq;
+    ++rx_packets_;
+
+    // A2DP SBC payload header: F[7] S[6] L[5] Rfa[4] NumFrames[3:0]
+    const uint8_t sbc_hdr = data[pos++];
+    const bool fragmented = (sbc_hdr & 0x80u) != 0u;
+    if (fragmented) {
+        ++rx_errors_;
+        return 0u;
+    }
+    const uint8_t num_frames = sbc_hdr & 0x0Fu;
+    size_t total_pcm_frames = 0u;
+    int16_t pcm[128 * 2]{};
+
+    for (uint8_t f = 0; f < num_frames && pos < len; ++f) {
+        size_t consumed = 0u;
+        const size_t nframes = decoder_.decode_frame(
+            data + pos, len - pos, pcm, 128u * 2u, &consumed);
+        if (nframes == 0u || consumed == 0u) {
+            ++rx_errors_;
+            break;
+        }
+        pos += consumed;
+        ++rx_frames_;
+        total_pcm_frames += nframes;
+
+        if (cb_.on_pcm) {
+            const SbcConfig& cfg = decoder_.last_config();
+            cb_.on_pcm(cb_.ctx, pcm, nframes, cfg.freq, sbc_channels(cfg));
+        }
+    }
+
+    return total_pcm_frames;
+}
+
+bool A2dpSink::send_start() {
+    if (remote_seid_ == 0u) return false;
+    const uint8_t param = static_cast<uint8_t>(remote_seid_ << 2);
+    return send_sig_cmd(kAvdtpSigStart, &param, 1);
+}
+
+bool A2dpSink::send_suspend() {
+    if (remote_seid_ == 0u) return false;
+    const uint8_t param = static_cast<uint8_t>(remote_seid_ << 2);
+    return send_sig_cmd(kAvdtpSigSuspend, &param, 1);
+}
+
+bool A2dpSink::send_close() {
+    if (remote_seid_ == 0u) return false;
+    const uint8_t param = static_cast<uint8_t>(remote_seid_ << 2);
+    return send_sig_cmd(kAvdtpSigClose, &param, 1);
 }
 
 } // namespace bt

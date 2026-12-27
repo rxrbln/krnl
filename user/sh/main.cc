@@ -853,32 +853,146 @@ int32_t open_when_served(abi::IoRing& ring, const char* path) {
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "mount ")) {
+        // Resolve relative file paths against /proc/cwd so init can loop-mount files like "mount game.iso /mnt".
+        auto resolve_abs = [&](const char* in, char* out, size_t cap) {
+            if (!in || !*in || in[0] == '/') {
+                const size_t n = usr::cstr_len(in ? in : "");
+                const size_t cp = n + 1 < cap ? n : cap - 1;
+                if (cp) __builtin_memcpy(out, in, cp);
+                out[cp] = '\0';
+                return;
+            }
+            char cwd[128]{};
+            const int32_t cfd = usr::p9_open(ring, "/proc/cwd", abi::kOpenRead);
+            if (cfd >= 0) {
+                const int32_t n = usr::p9_read(ring, cfd, cwd, sizeof(cwd) - 1);
+                usr::close(ring, cfd);
+                if (n > 0) cwd[n] = '\0';
+            }
+            size_t cl = usr::cstr_len(cwd);
+            while (cl > 0 && (cwd[cl - 1] == '\n' || cwd[cl - 1] == '\r')) cwd[--cl] = '\0';
+            if (cl == 0) { cwd[0] = '/'; cwd[1] = '\0'; cl = 1; }
+            const char* rel = in;
+            if (rel[0] == '.' && rel[1] == '/') rel += 2;
+            size_t o = 0;
+            for (size_t i = 0; i < cl && o + 1 < cap; ++i) out[o++] = cwd[i];
+            if (o > 0 && out[o - 1] != '/' && o + 1 < cap) out[o++] = '/';
+            for (size_t i = 0; rel[i] && o + 1 < cap; ++i) out[o++] = rel[i];
+            out[o] = '\0';
+        };
         const char* p = cmd + 6;
-        char srv[64]{};
-        char mnt[32]{};
-        size_t sl = 0, ml = 0;
-        bool volume = starts_with(p, "/dev/") || starts_with(p, "-t ");
-        for (const char* q = p; *q && *q != ' '; ++q) volume |= *q == '=';
-        if (volume) { // a file system on a disk: init starts its service
-            const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
-            abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(usr::cstr_len(cmd)), 0, 162);
-            q.flags = abi::kSqeFlagWaitReply;
-            const int32_t r = fd < 0 ? fd : usr::call_service(ring, q);
-            if (fd >= 0) usr::close(ring, fd);
+        char toks[8][128]{};
+        size_t ntok = 0;
+        while (*p && ntok < 8u) {
+            while (*p == ' ') ++p;
+            if (!*p) break;
+            size_t tl = 0;
+            while (*p && *p != ' ' && tl + 1 < sizeof(toks[0])) toks[ntok][tl++] = *p++;
+            toks[ntok][tl] = '\0';
+            ++ntok;
+        }
+        bool volume = false;
+        size_t src_idx = ntok;
+        for (size_t i = 0; i < ntok; ++i) {
+            if ((cmd_eq(toks[i], "-t") || cmd_eq(toks[i], "-o")) && i + 1u < ntok) {
+                volume = true;
+                ++i;
+            } else if (cmd_eq(toks[i], "rw") || cmd_eq(toks[i], "ro")) {
+                volume = true;
+            } else if (src_idx == ntok) {
+                src_idx = i;
+            }
+        }
+        char abs_src[192]{};
+        if (src_idx < ntok) {
+            const char* s = toks[src_idx];
+            if (starts_with(s, "/dev/") || starts_with(s, "/") || starts_with(s, "./") || starts_with(s, "../")) {
+                volume = true;
+            } else {
+                for (const char* q = s; *q; ++q) if (*q == '=' || *q == '/') volume = true;
+            }
+            resolve_abs(s, abs_src, sizeof(abs_src));
+            if (!volume) {
+                abi::StatInfo st{};
+                abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(abs_src),
+                                             static_cast<uint32_t>(usr::cstr_len(abs_src)), 0, 161);
+                ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+                if (usr::ring_call(ring, ssq) == 0 && st.kind == 1) volume = true;
+            }
+        }
+        if (volume) { // a disk volume or regular image file: init starts its service (and loop-srv if file)
+            char full[256]{};
+            size_t fl = usr::append_str(full, 0, "mount");
+            for (size_t i = 0; i < ntok && fl + 2 < sizeof(full); ++i) {
+                full[fl++] = ' ';
+                const char* piece = (i == src_idx && !starts_with(toks[i], "UUID=") &&
+                                     !starts_with(toks[i], "LABEL=") && !starts_with(toks[i], "PARTUUID="))
+                                    ? abs_src : toks[i];
+                const size_t pl = usr::cstr_len(piece);
+                const size_t cp = (fl + pl < sizeof(full)) ? pl : (sizeof(full) - 1u - fl);
+                __builtin_memcpy(full + fl, piece, cp);
+                fl += cp;
+            }
+            full[fl] = '\0';
+            const int32_t r = write_service_command(ring, shm_id, shm_buf, "/proc/svc", full);
             g_last_status = r < 0;
-            sh_print(ring, cons_fd, shm_id, shm_buf, r >= 0 ? "[sh] mount OK\n" : r == abi::kErrNoEnt ? "[sh] mount: no such volume, or not unique\n" :
+            sh_print(ring, cons_fd, shm_id, shm_buf, r >= 0 ? "[sh] mount OK\n" : r == abi::kErrNoEnt ? "[sh] mount: no such volume or file\n" :
                      r == abi::kErrPerm ? "[sh] mount: permission denied\n" : "[sh] mount: no known file system, or in use\n");
             return;
         }
-        while (*p && *p != ' ' && sl + 1 < sizeof(srv)) srv[sl++] = *p++;
-        while (*p == ' ') ++p;
-        while (*p && *p != ' ' && ml + 1 < sizeof(mnt)) mnt[ml++] = *p++;
+        const char* srv = ntok > 0 ? toks[0] : "";
+        const char* mnt = ntok > 1 ? toks[1] : "";
+        const size_t sl = usr::cstr_len(srv), ml = usr::cstr_len(mnt);
         abi::Sqe mq = usr::make_sqe(abi::OpCode::kMount, 0, reinterpret_cast<uintptr_t>(mnt),
                                     static_cast<uint32_t>(ml), 0, 162);
         mq.aux[0] = reinterpret_cast<uintptr_t>(srv);
         mq.aux[1] = ml > 0 ? sl : 0;
         const int32_t r = usr::ring_call(ring, mq);
         sh_print(ring, cons_fd, shm_id, shm_buf, (r == abi::kErrOk) ? "[sh] mount OK\n" : "[sh] mount FAIL\n");
+    } else if (cmd_eq(cmd, "losetup") || starts_with(cmd, "losetup ")) {
+        const char* p = cmd + 7;
+        while (*p == ' ') ++p;
+        if (!*p) {
+            cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/loop.ctl");
+            g_last_status = 0;
+            return;
+        }
+        char lcmd[256]{};
+        if (starts_with(p, "-d ")) {
+            p += 3;
+            while (*p == ' ') ++p;
+            (void)usr::fmt_buf(lcmd, "detach %s", p);
+        } else {
+            bool ro = false;
+            if (starts_with(p, "-r ")) { ro = true; p += 3; while (*p == ' ') ++p; }
+            char abs[192]{};
+            if (*p == '/') {
+                (void)usr::fmt_buf(abs, "%s", p);
+            } else {
+                char cwd[128]{};
+                const int32_t cfd = usr::p9_open(ring, "/proc/cwd", abi::kOpenRead);
+                if (cfd >= 0) {
+                    const int32_t n = usr::p9_read(ring, cfd, cwd, sizeof(cwd) - 1);
+                    usr::close(ring, cfd);
+                    if (n > 0) cwd[n] = '\0';
+                }
+                size_t cl = usr::cstr_len(cwd);
+                while (cl > 0 && (cwd[cl - 1] == '\n' || cwd[cl - 1] == '\r')) cwd[--cl] = '\0';
+                if (cl == 0) { cwd[0] = '/'; cwd[1] = '\0'; cl = 1; }
+                const char* rel = (p[0] == '.' && p[1] == '/') ? p + 2 : p;
+                (void)usr::fmt_buf(abs, cwd[cl - 1] == '/' ? "%s%s" : "%s/%s", cwd, rel);
+            }
+            (void)usr::fmt_buf(lcmd, "%s %s", ro ? "attach_ro" : "attach_rw", abs);
+        }
+        const int32_t r = write_service_command(ring, shm_id, shm_buf, "/dev/loop.ctl", lcmd);
+        g_last_status = r < 0;
+        if (r >= 0) {
+            cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/loop.ctl");
+        } else {
+            sh_print(ring, cons_fd, shm_id, shm_buf, r == abi::kErrBusy ? "[sh] losetup: busy\n" :
+                     r == abi::kErrNoEnt ? "[sh] losetup: not found\n" :
+                     r == abi::kErrPerm ? "[sh] losetup: permission denied\n" : "[sh] losetup: failed\n");
+        }
     } else if (starts_with(cmd, "umount ")) {
         const char* mnt = cmd + 7;
         size_t ml = 0;

@@ -85,6 +85,18 @@ size_t Process::write(uint64_t addr, const void* buf, size_t len) {
     return done;
 }
 
+int32_t Process::maps(usr::Vec<abi::DebugMap>& out) {
+    const int32_t n = call(abi::DebugOp::kMaps, pid_);
+    if (n < 0) return n;
+    if (!out.resize(static_cast<size_t>(n))) return abi::kErrNoMem;
+    if (n == 0) return 0;
+    return call(abi::DebugOp::kMaps, pid_, out.data(), out.size());
+}
+
+int32_t Process::set_watch(uint32_t slot, uint64_t addr, uint32_t len, uint32_t kind) {
+    return call(abi::DebugOp::kWatch, pid_, nullptr, len, addr, slot, kind);
+}
+
 size_t Session::index_of(uint64_t addr) const {
     size_t i = 0;
     while (i < breaks_.size() && breaks_[i].addr != addr) ++i;

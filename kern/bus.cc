@@ -270,6 +270,7 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
             d.pm_cap        = 0;
             d.pm_state      = 0;
             d.pm_saved_valid = false;
+            d.removed       = false;
             d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
 
@@ -616,9 +617,191 @@ void pci_log_devices() {
 static int32_t pci_index(kern::pci::Bdf f) {
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
         const PciDevice& d = g_pci_devs[i];
-        if (d.bus == f.bus && d.slot == f.slot && d.func == f.func) return static_cast<int32_t>(i);
+        if (!d.removed && d.bus == f.bus && d.slot == f.slot && d.func == f.func) return static_cast<int32_t>(i);
     }
     return -1;
+}
+
+static bool pci_bar_overlaps_any(uint64_t addr, uint64_t size) {
+    for (const auto& d : g_pci_devs) {
+        if (d.removed) continue;
+        for (const auto& b : d.bars) {
+            if (b.addr && b.size && !(b.flags & abi::kPciBarIo) &&
+                b.addr < addr + size && addr < b.addr + b.size) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static uint64_t pci_alloc_in_window(const kern::pci::Range& win, uint64_t size, bool is64) {
+    if (win.base > win.limit || size == 0) return 0;
+    const uint64_t align = size < 4096u ? 4096u : size;
+    uint64_t cand = (win.base + align - 1u) & ~(align - 1u);
+    const uint64_t max_lim = is64 ? win.limit : (win.limit < 0xFFFFFFFFULL ? win.limit : 0xFFFFFFFFULL);
+    while (cand >= win.base && cand + size - 1u >= cand && cand + size - 1u <= max_lim) {
+        if (!pci_bar_overlaps_any(cand, size)) return cand;
+        cand += align;
+    }
+    return 0;
+}
+
+static void pci_teardown_device(PciDevice& d) {
+    if (d.removed) return;
+    pci_stop_dma(d);
+    if (g_hal && g_hal->iommu_detach_device) {
+        const uint16_t bdf = static_cast<uint16_t>((static_cast<uint16_t>(d.bus) << 8) |
+                                                   (static_cast<uint16_t>(d.slot) << 3) | d.func);
+        (void)g_hal->iommu_detach_device(bdf);
+    }
+    if (d.owner_pid != 0) {
+        pci_io_bars(d, d.owner_pid, false);
+        agp_gart_unbound(d);
+    }
+    if (d.msi_enabled && g_hal && g_hal->msi_free) {
+        g_hal->msi_free(d.irq);
+        d.msi_enabled = 0;
+    }
+    d.owner_pid = 0;
+    d.dma_pid = 0;
+    d.driver[0] = '\0';
+    d.removed = true;
+}
+
+int32_t pci_remove_device(uint8_t bus, uint8_t slot, uint8_t func) {
+    const int32_t idx = pci_index(kern::pci::Bdf{bus, slot, func});
+    if (idx < 0) return abi::kErrNoEnt;
+    // Remove downstream children first if this is a PCIe bridge/switch.
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        if (!g_pci_devs[i].removed && g_pci_devs[i].parent == idx) {
+            (void)pci_remove_device(g_pci_devs[i].bus, g_pci_devs[i].slot, g_pci_devs[i].func);
+        }
+    }
+    PciDevice& d = g_pci_devs[idx];
+    pci_teardown_device(d);
+    kwrite("[kern] pcie hotplug: removed %02x:%02x.%u (%04x:%04x)\n",
+           d.bus, d.slot, d.func, d.vendor, d.device);
+    return abi::kErrOk;
+}
+
+static void pci_enable_hotplug_slots() {
+    if (!g_hal->pci_read32 || !g_hal->pci_write32) return;
+    for (const PciDevice& d : g_pci_devs) {
+        if (d.removed || d.hdr_type != 1 || !d.pcie_cap || d.cls != 6 || d.sub != 4) continue;
+        const uint32_t cap = g_hal->pci_read32(d.bus, d.slot, d.func, d.pcie_cap);
+        const uint32_t port_type = (cap >> 20) & 0xFu;
+        if ((port_type != 4u && port_type != 6u) || (cap & (1u << 24)) == 0u) continue;
+        const uint32_t sltcap = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.pcie_cap + 0x14u));
+        if ((sltcap & (1u << 6)) == 0u) continue; // Hot-Plug Capable
+        // Enable Presence Detect Changed + Data Link Layer State Changed + Command Completed events, clear W1C status.
+        const uint32_t sltctl_sts = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.pcie_cap + 0x18u));
+        const uint32_t ctl = (sltctl_sts & 0xFFFFu) | (1u << 3) | (1u << 12); // PDCE | DLLSCE
+        const uint32_t sts_clear = (0x01FFu << 16);
+        g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.pcie_cap + 0x18u), ctl | sts_clear);
+    }
+}
+
+// Generic PCIe / NVMe / Thunderbolt native hotplug rescan (called under g_kern_lock).
+// Scans all PCIe bridges/hotplug ports for newly inserted or surprise-removed functions,
+// assigns BARs within parent bridge windows, configures MSI/MSI-X, and cleans up removed devices.
+int32_t pci_rescan_hotplug() {
+    if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
+    int32_t changes = 0;
+
+    // 1. Surprise-removal detection on previously enumerated downstream devices.
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        PciDevice& d = g_pci_devs[i];
+        if (d.removed || d.parent < 0) continue;
+        if (!pci_responds(d)) {
+            (void)pci_remove_device(d.bus, d.slot, d.func);
+            ++changes;
+        }
+    }
+
+    // 2. Scan downstream buses of all active PCI-to-PCI / PCIe bridges & Thunderbolt switches.
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        const PciDevice br = g_pci_devs[i];
+        if (br.removed || br.hdr_type != 1 || br.cls != 6 || br.sub != 4) continue;
+        if (!pci_responds(br)) continue;
+
+        // Acknowledge any pending PCIe Slot Status W1C hotplug events (PDC/ABP/DLLSC).
+        if (br.pcie_cap != 0) {
+            const uint32_t cap = g_hal->pci_read32(br.bus, br.slot, br.func, br.pcie_cap);
+            if ((cap & (1u << 24)) != 0u) {
+                const uint32_t slt = g_hal->pci_read32(br.bus, br.slot, br.func, static_cast<uint8_t>(br.pcie_cap + 0x18u));
+                const uint16_t sts = static_cast<uint16_t>(slt >> 16);
+                if (sts & 0x011Fu) {
+                    g_hal->pci_write32(br.bus, br.slot, br.func, static_cast<uint8_t>(br.pcie_cap + 0x18u),
+                                       (slt & 0xFFFFu) | (static_cast<uint32_t>(sts & 0x011Fu) << 16));
+                }
+            }
+        }
+
+        const uint32_t bus_reg = g_hal->pci_read32(br.bus, br.slot, br.func, abi::kPciRegBridgeBus);
+        const uint8_t sec_bus = static_cast<uint8_t>((bus_reg >> 8) & 0xFFu);
+        if (sec_bus == 0 || sec_bus == br.bus) continue;
+
+        const kern::pci::Bdf br_bdf{br.bus, br.slot, br.func};
+        const kern::pci::Range mem_win = kern::pci::bridge_mem_window(*g_hal, br_bdf);
+        const kern::pci::Range pref_win = kern::pci::bridge_pref_window(*g_hal, br_bdf);
+
+        for (uint8_t slot = 0; slot < 32u; ++slot) {
+            const uint32_t id0 = g_hal->pci_read32(sec_bus, slot, 0, 0);
+            if ((id0 & 0xFFFFu) == 0xFFFFu || (id0 & 0xFFFFu) == 0u) continue;
+            const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(sec_bus, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
+            const uint8_t max_func = (hdr0 & 0x80u) ? 8u : 1u;
+
+            for (uint8_t func = 0; func < max_func; ++func) {
+                const kern::pci::Bdf f{sec_bus, slot, func};
+                if (pci_index(f) >= 0) continue;
+                const uint32_t id = g_hal->pci_read32(sec_bus, slot, func, 0);
+                if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) == 0u) continue;
+                const uint8_t htype = static_cast<uint8_t>((g_hal->pci_read32(sec_bus, slot, func, abi::kPciRegHeaderType) >> 16) & 0x7Fu);
+
+                kern::pci::Bar bars[abi::kPciNumBars]{};
+                kern::pci::probe_bars(*g_hal, f, htype, bars);
+                bool enable_mem = false;
+                const uint32_t nbars = (htype == 1u) ? 2u : abi::kPciNumBars;
+                for (uint32_t b = 0; b < nbars; ++b) {
+                    if (bars[b].size == 0 || (bars[b].flags & abi::kPciBarIo)) continue;
+                    if (bars[b].addr == 0) {
+                        const bool is64 = (bars[b].flags & abi::kPciBarMem64) != 0;
+                        const bool pref = (bars[b].flags & abi::kPciBarPrefetch) != 0;
+                        uint64_t addr = pref ? pci_alloc_in_window(pref_win, bars[b].size, is64) : 0;
+                        if (!addr) addr = pci_alloc_in_window(mem_win, bars[b].size, is64);
+                        if (addr != 0) {
+                            const uint16_t reg = static_cast<uint16_t>(abi::kPciRegBar0 + b * 4u);
+                            g_hal->pci_write32(sec_bus, slot, func, reg, static_cast<uint32_t>(addr));
+                            if (is64 && b + 1u < nbars) {
+                                g_hal->pci_write32(sec_bus, slot, func, static_cast<uint16_t>(reg + 4u),
+                                                   static_cast<uint32_t>(addr >> 32));
+                            }
+                            bars[b].addr = addr;
+                        }
+                    }
+                    if (bars[b].addr != 0) enable_mem = true;
+                }
+                if (enable_mem) {
+                    const uint32_t cmd = g_hal->pci_read32(sec_bus, slot, func, abi::kPciRegCommand) & 0xFFFFu;
+                    g_hal->pci_write32(sec_bus, slot, func, abi::kPciRegCommand, cmd | abi::kPciCmdMemSpace);
+                }
+
+                const size_t before = g_pci_devs.size();
+                enumerate_pci_bus_num(sec_bus, static_cast<int32_t>(i), slot, bars);
+                for (size_t k = before; k < g_pci_devs.size(); ++k) {
+                    (void)pci_configure_msi(g_pci_devs[k]);
+                    kwrite("[kern] pcie hotplug: added %02x:%02x.%u (%04x:%04x cls=%02x:%02x)\n",
+                           g_pci_devs[k].bus, g_pci_devs[k].slot, g_pci_devs[k].func,
+                           g_pci_devs[k].vendor, g_pci_devs[k].device, g_pci_devs[k].cls, g_pci_devs[k].sub);
+                    ++changes;
+                }
+                break; // enumerate_pci_bus_num(..., slot, ...) scans all functions of `slot`
+            }
+        }
+    }
+
+    return changes;
 }
 
 // Called under the kernel lock. Append only, keeping existing device indices,
@@ -704,6 +887,7 @@ void enumerate_pci_bus() {
     pci_resize_bars();
     // MSI-X tables can live in a BAR that was unassigned or relocated during enumeration/resize.
     for (PciDevice& d : g_pci_devs) (void)pci_configure_msi(d);
+    pci_enable_hotplug_slots();
     pci_log_links();
     pci_log_devices();
 }

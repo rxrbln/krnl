@@ -648,12 +648,15 @@ bool swap_try_reclaim_one() {
                 if (slot == 0) return false;
 
                 // Detach page from address space before copying so the task cannot dirty it.
-                g_hal->aspace_map_page(p.aspace, va, 0, 0);
-                tlb_shootdown_broadcast(p.aspace);
-                phys_copy_page(g_swap.out_shm_pa, pa, page_sz);
-                g_swap.slot_hash[slot] = page_hash(g_swap.out_shm_pa);
-                (void)p.vm.swap_set(va, slot, g_swap.gen);
-                ++p.page_changes;
+                {
+                    kern::SpinLockGuard mm_guard(p.mm_lock);
+                    g_hal->aspace_map_page(p.aspace, va, 0, 0);
+                    tlb_shootdown_broadcast(p.aspace);
+                    phys_copy_page(g_swap.out_shm_pa, pa, page_sz);
+                    g_swap.slot_hash[slot] = page_hash(g_swap.out_shm_pa);
+                    (void)p.vm.swap_set(va, slot, g_swap.gen);
+                    ++p.page_changes;
+                }
                 g_pmm.free_page(pa);
 
                 uint32_t req_id = 0;

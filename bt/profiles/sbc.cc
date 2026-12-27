@@ -85,6 +85,50 @@ int blocks_to_index(uint8_t blocks) {
     }
 }
 
+uint32_t index_to_freq(uint8_t idx) {
+    static constexpr uint32_t kFreqs[4] = {16000u, 32000u, 44100u, 48000u};
+    return kFreqs[idx & 3u];
+}
+
+uint8_t index_to_blocks(uint8_t idx) {
+    static constexpr uint8_t kBlocks[4] = {4u, 8u, 12u, 16u};
+    return kBlocks[idx & 3u];
+}
+
+inline int16_t clamp_i16(int64_t v) {
+    if (v > 32767LL) return 32767;
+    if (v < -32768LL) return -32768;
+    return static_cast<int16_t>(v);
+}
+
+// MSB-first bitstream reader
+class BitReader {
+public:
+    BitReader(const uint8_t* buf, size_t len) : buf_(buf), len_(len) {}
+
+    bool read(int nbits, uint32_t& out) {
+        uint32_t v = 0;
+        for (int i = 0; i < nbits; ++i) {
+            if (byte_pos_ >= len_) return false;
+            const uint8_t bit = static_cast<uint8_t>((buf_[byte_pos_] >> (7 - bit_pos_)) & 1u);
+            v = (v << 1) | bit;
+            ++bit_pos_;
+            if (bit_pos_ == 8) {
+                bit_pos_ = 0;
+                ++byte_pos_;
+            }
+        }
+        out = v;
+        return true;
+    }
+
+private:
+    const uint8_t* buf_ = nullptr;
+    size_t         len_ = 0;
+    size_t         byte_pos_ = 0;
+    int            bit_pos_ = 0;
+};
+
 inline int32_t clamp_i32(int64_t v) {
     constexpr int64_t kMax = 2147483647LL;
     constexpr int64_t kMin = -2147483647LL;
@@ -302,6 +346,11 @@ void allocate_bits_stereo(const int bitneed[2][8], int nsb, int bitpool, uint8_t
 } // namespace
 
 bool sbc_config_valid(const SbcConfig& cfg) {
+    if (cfg.msbc) {
+        return cfg.freq == 16000u && cfg.blocks == 15u && cfg.subbands == 8u &&
+               cfg.mode == SbcMode::kMono && cfg.alloc == SbcAlloc::kLoudness &&
+               cfg.bitpool == 26u;
+    }
     if (freq_to_index(cfg.freq) < 0) return false;
     if (blocks_to_index(cfg.blocks) < 0) return false;
     if (cfg.subbands != 4u && cfg.subbands != 8u) return false;
@@ -342,7 +391,7 @@ bool SbcEncoder::init(const SbcConfig& cfg) {
     }
     cfg_ = cfg;
     freq_idx_ = static_cast<uint8_t>(freq_to_index(cfg.freq));
-    blocks_idx_ = static_cast<uint8_t>(blocks_to_index(cfg.blocks));
+    blocks_idx_ = cfg.msbc ? 0u : static_cast<uint8_t>(blocks_to_index(cfg.blocks));
     frame_len_ = sbc_frame_length(cfg);
     initialized_ = true;
     reset();
@@ -510,14 +559,14 @@ size_t SbcEncoder::encode_frame(const int16_t* pcm_interleaved, uint8_t* out, si
         allocate_bits_stereo(bitneed, nsb, cfg_.bitpool, bits);
     }
 
-    // 5. Frame Header + CRC-8 (A2DP v1.3 Section 12.6.1)
-    const uint8_t hdr1 = static_cast<uint8_t>(
+    // 5. Frame Header + CRC-8 (A2DP v1.3 Section 12.6.1 / HFP 1.7 mSBC)
+    const uint8_t hdr1 = cfg_.msbc ? 0x00u : static_cast<uint8_t>(
         (freq_idx_ << 6) |
         (blocks_idx_ << 4) |
         (static_cast<uint8_t>(cfg_.mode) << 2) |
         (static_cast<uint8_t>(cfg_.alloc) << 1) |
         ((nsb == 8) ? 1u : 0u));
-    const uint8_t hdr2 = cfg_.bitpool;
+    const uint8_t hdr2 = cfg_.msbc ? 0x00u : cfg_.bitpool;
 
     SbcCrc8 crc;
     crc.feed_bits(hdr1, 8);
@@ -533,7 +582,7 @@ size_t SbcEncoder::encode_frame(const int16_t* pcm_interleaved, uint8_t* out, si
         }
     }
 
-    out[0] = kSbcSyncword;
+    out[0] = cfg_.msbc ? kMsbcSyncword : kSbcSyncword;
     out[1] = hdr1;
     out[2] = hdr2;
     out[3] = crc.value();
@@ -576,6 +625,236 @@ size_t SbcEncoder::encode_frame(const int16_t* pcm_interleaved, uint8_t* out, si
 
     bw.flush_zero_pad();
     return 4u + bw.bytes_written();
+}
+
+// --- SbcDecoder ---
+
+void SbcDecoder::reset() {
+    last_frame_len_ = 0;
+    for (int ch = 0; ch < 2; ++ch) {
+        for (int i = 0; i < 160; ++i) {
+            v_[ch][i] = 0;
+        }
+    }
+}
+
+size_t SbcDecoder::parse_header(const uint8_t* frame, size_t len, SbcConfig& out_cfg) {
+    if (!frame || len < 4u) return 0u;
+    if (frame[0] == kMsbcSyncword) {
+        out_cfg = msbc_config();
+        return kMsbcFrameLen;
+    }
+    if (frame[0] != kSbcSyncword) return 0u;
+
+    const uint8_t hdr1 = frame[1];
+    SbcConfig cfg{};
+    cfg.freq     = index_to_freq(static_cast<uint8_t>((hdr1 >> 6) & 0x03u));
+    cfg.blocks   = index_to_blocks(static_cast<uint8_t>((hdr1 >> 4) & 0x03u));
+    cfg.mode     = static_cast<SbcMode>((hdr1 >> 2) & 0x03u);
+    cfg.alloc    = ((hdr1 >> 1) & 0x01u) ? SbcAlloc::kSnr : SbcAlloc::kLoudness;
+    cfg.subbands = (hdr1 & 0x01u) ? 8u : 4u;
+    cfg.bitpool  = frame[2];
+    cfg.msbc     = false;
+
+    const size_t flen = sbc_frame_length(cfg);
+    if (flen == 0u) return 0u;
+    out_cfg = cfg;
+    return flen;
+}
+
+void SbcDecoder::synthesize_4(int ch, const int32_t sb[16][8], int nblk, int16_t* pcm, int stride) {
+    constexpr int M = 4;
+    int32_t* v = v_[ch];
+
+    for (int blk = 0; blk < nblk; ++blk) {
+        // Shift delay line by 2*M = 8
+        for (int i = 79; i >= 8; --i) v[i] = v[i - 8];
+
+        // Matrixing: V[i] = sum_k N[i][k] * S[blk][k]
+        // N[i][k] = (i < M) ? kCos4Q15[k][i + M] : -kCos4Q15[k][i - M]
+        for (int i = 0; i < 8; ++i) {
+            int64_t sum = 0;
+            for (int k = 0; k < M; ++k) {
+                const int32_t c = (i < M) ? kCos4Q15[k][i + M] : -kCos4Q15[k][i - M];
+                sum += static_cast<int64_t>(c) * static_cast<int64_t>(sb[blk][k]);
+            }
+            v[i] = clamp_i32(sum >> 15); // Q15
+        }
+
+        // Build vector U[40] and window with D[i] = -M * C[i]
+        int64_t w[40];
+        for (int i = 0; i < 5; ++i) {
+            for (int j = 0; j < M; ++j) {
+                const int u0_idx = i * 8 + j;
+                const int u1_idx = i * 8 + M + j;
+                const int32_t u0 = v[i * 16 + j];
+                const int32_t u1 = v[i * 16 + 12 + j];
+                w[u0_idx] = static_cast<int64_t>(u0) * static_cast<int64_t>(-M * kProto4Q20[u0_idx]);
+                w[u1_idx] = static_cast<int64_t>(u1) * static_cast<int64_t>(-M * kProto4Q20[u1_idx]);
+            }
+        }
+
+        // Sum every M taps -> M PCM samples
+        for (int j = 0; j < M; ++j) {
+            int64_t acc = 0;
+            for (int i = 0; i < 10; ++i) {
+                acc += w[i * M + j];
+            }
+            // Q15 * Q20 = Q35 -> >> 35 (with rounding) yields int16_t PCM
+            pcm[(blk * M + j) * stride] = clamp_i16((acc + (1LL << 34)) >> 35);
+        }
+    }
+}
+
+void SbcDecoder::synthesize_8(int ch, const int32_t sb[16][8], int nblk, int16_t* pcm, int stride) {
+    constexpr int M = 8;
+    int32_t* v = v_[ch];
+
+    for (int blk = 0; blk < nblk; ++blk) {
+        // Shift delay line by 2*M = 16
+        for (int i = 159; i >= 16; --i) v[i] = v[i - 16];
+
+        // Matrixing: V[i] = sum_k N[i][k] * S[blk][k]
+        for (int i = 0; i < 16; ++i) {
+            int64_t sum = 0;
+            for (int k = 0; k < M; ++k) {
+                const int32_t c = (i < M) ? kCos8Q15[k][i + M] : -kCos8Q15[k][i - M];
+                sum += static_cast<int64_t>(c) * static_cast<int64_t>(sb[blk][k]);
+            }
+            v[i] = clamp_i32(sum >> 15); // Q15
+        }
+
+        // Build vector U[80] and window with D[i] = -M * C[i]
+        int64_t w[80];
+        for (int i = 0; i < 5; ++i) {
+            for (int j = 0; j < M; ++j) {
+                const int u0_idx = i * 16 + j;
+                const int u1_idx = i * 16 + M + j;
+                const int32_t u0 = v[i * 32 + j];
+                const int32_t u1 = v[i * 32 + 24 + j];
+                w[u0_idx] = static_cast<int64_t>(u0) * static_cast<int64_t>(-M * kProto8Q20[u0_idx]);
+                w[u1_idx] = static_cast<int64_t>(u1) * static_cast<int64_t>(-M * kProto8Q20[u1_idx]);
+            }
+        }
+
+        // Sum every M taps -> M PCM samples
+        for (int j = 0; j < M; ++j) {
+            int64_t acc = 0;
+            for (int i = 0; i < 10; ++i) {
+                acc += w[i * M + j];
+            }
+            pcm[(blk * M + j) * stride] = clamp_i16((acc + (1LL << 34)) >> 35);
+        }
+    }
+}
+
+size_t SbcDecoder::decode_frame(const uint8_t* frame, size_t frame_len,
+                                int16_t* out_pcm, size_t out_sample_cap,
+                                size_t* bytes_consumed) {
+    if (bytes_consumed) *bytes_consumed = 0u;
+    SbcConfig cfg{};
+    const size_t expected = parse_header(frame, frame_len, cfg);
+    if (expected == 0u || frame_len < expected || !out_pcm) return 0u;
+
+    const int nch  = sbc_channels(cfg);
+    const int nblk = cfg.blocks;
+    const int nsb  = cfg.subbands;
+    const size_t pcm_frames = static_cast<size_t>(nblk) * static_cast<size_t>(nsb);
+    if (out_sample_cap < pcm_frames * static_cast<size_t>(nch)) return 0u;
+
+    BitReader br(frame + 4, expected - 4u);
+    uint8_t join[8]{};
+    uint8_t scale_factor[2][8]{};
+
+    SbcCrc8 crc;
+    crc.feed_bits(frame[1], 8);
+    crc.feed_bits(frame[2], 8);
+
+    if (cfg.mode == SbcMode::kJointStereo) {
+        for (int sb = 0; sb < nsb; ++sb) {
+            uint32_t j = 0;
+            if (!br.read(1, j)) return 0u;
+            join[sb] = static_cast<uint8_t>(j);
+            crc.feed_bits(join[sb], 1);
+        }
+    }
+
+    for (int ch = 0; ch < nch; ++ch) {
+        for (int sb = 0; sb < nsb; ++sb) {
+            uint32_t sf = 0;
+            if (!br.read(4, sf)) return 0u;
+            scale_factor[ch][sb] = static_cast<uint8_t>(sf);
+            crc.feed_bits(scale_factor[ch][sb], 4);
+        }
+    }
+
+    if (crc.value() != frame[3]) return 0u;
+
+    // Bit allocation
+    const int fidx = freq_to_index(cfg.freq);
+    if (fidx < 0) return 0u;
+    int bitneed[2][8]{};
+    compute_bitneed(cfg, static_cast<uint8_t>(fidx), scale_factor, nch, bitneed);
+
+    uint8_t bits[2][8]{};
+    if (cfg.mode == SbcMode::kMono || cfg.mode == SbcMode::kDualChannel) {
+        for (int ch = 0; ch < nch; ++ch) {
+            allocate_bits_single_channel(bitneed[ch], nsb, cfg.bitpool, bits[ch]);
+        }
+    } else {
+        allocate_bits_stereo(bitneed, nsb, cfg.bitpool, bits);
+    }
+
+    // Read & dequantize subband samples (Q15)
+    int32_t sb_sample[2][16][8]{};
+    for (int blk = 0; blk < nblk; ++blk) {
+        for (int ch = 0; ch < nch; ++ch) {
+            for (int sb = 0; sb < nsb; ++sb) {
+                const uint8_t b = bits[ch][sb];
+                if (b == 0u) {
+                    sb_sample[ch][blk][sb] = 0;
+                    continue;
+                }
+                uint32_t raw = 0;
+                if (!br.read(b, raw)) return 0u;
+
+                const uint8_t sf = scale_factor[ch][sb];
+                const int64_t levels = (1LL << b) - 1LL;
+                const int64_t sf_q15 = 1LL << (sf + 16); // 2^(sf+1) in Q15
+                // s = ((raw * 2 + 1) * 2^(sf+1)) / levels - 2^(sf+1)
+                const int64_t deq = (((static_cast<int64_t>(raw) * 2LL + 1LL) * sf_q15) / levels) - sf_q15;
+                sb_sample[ch][blk][sb] = clamp_i32(deq);
+            }
+        }
+    }
+
+    // Undo Joint Stereo
+    if (cfg.mode == SbcMode::kJointStereo) {
+        for (int sb = 0; sb < nsb - 1; ++sb) {
+            if (join[sb] != 0u) {
+                for (int blk = 0; blk < nblk; ++blk) {
+                    const int64_t s = sb_sample[0][blk][sb];
+                    const int64_t d = sb_sample[1][blk][sb];
+                    sb_sample[0][blk][sb] = clamp_i32(s + d);
+                    sb_sample[1][blk][sb] = clamp_i32(s - d);
+                }
+            }
+        }
+    }
+
+    // Polyphase synthesis filterbank
+    for (int ch = 0; ch < nch; ++ch) {
+        if (nsb == 4) {
+            synthesize_4(ch, sb_sample[ch], nblk, out_pcm + ch, nch);
+        } else {
+            synthesize_8(ch, sb_sample[ch], nblk, out_pcm + ch, nch);
+        }
+    }
+
+    cfg_ = cfg;
+    last_frame_len_ = expected;
+    if (bytes_consumed) *bytes_consumed = expected;
+    return pcm_frames;
 }
 
 } // namespace bt

@@ -165,7 +165,8 @@ int32_t bridge_add(const char* name, size_t n) {
 }
 
 int32_t bridge_join(Iface* wire, Iface* sw) {
-    if (wire->kind != IfKind::kWired || sw->kind != IfKind::kBridge || wire->ports) return abi::kErrInval;
+    const bool wire_ok = wire->kind == IfKind::kWired || wire->kind == IfKind::kTap || wire->kind == IfKind::kVeth;
+    if (!wire_ok || sw->kind != IfKind::kBridge || wire->ports) return abi::kErrInval;
     if (wire->vlans) return abi::kErrBusy;
     if (wire->master == sw) return abi::kErrOk;
     if (wire->master || wire->bond_master || wire->bond) return abi::kErrBusy;

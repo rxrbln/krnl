@@ -1176,6 +1176,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
 // Unmaps and frees the pages of all VMAs; the (empty) list keeps its storage.
 void free_task_vmas(Task& t, hal::AspaceId aspace) {
     swap_drop_all(t);
+    kern::SpinLockGuard mm_guard(t.mm_lock);
     if (!g_hal || !g_hal->aspace_query_page || aspace == hal::kInvalidAspace) {
         t.vm.vmas.clear();
         return;
@@ -1307,6 +1308,75 @@ int32_t copy_spawn_args(const abi::Sqe& sqe, bool packed, const kern::ByteBuf* e
 // frame) are mapped now; they are pushed to `pages`, so the caller's error path
 // frees them. *lazy_end receives the low end of that mapping: the caller makes
 // [user_stack_low(), *lazy_end) the demand-paged stack VMA.
+uint64_t aslr_rand64() {
+    if (!g_aslr_enabled) return 0;
+    uint64_t v = 0;
+    random_bytes(reinterpret_cast<uint8_t*>(&v), sizeof(v));
+    return v;
+}
+
+hal::VirtAddr aslr_pie_bias(const hal::BootInfo& boot, uint32_t fallback_id) {
+    const size_t page = boot.page_size ? boot.page_size : 4096u;
+    if (!g_aslr_enabled || boot.user_vsize < 8u * 1024u * 1024u) {
+        return boot.user_vbase + 0x40000 + ((fallback_id & 7u) * 0x10000);
+    }
+    // Start cleanly above low fixed server MMIO slots (user_vbase + 0x100000..0x10C000).
+    const hal::VirtAddr floor = boot.user_vbase + 0x200000u;
+    uint64_t span = 0;
+    if (sizeof(hal::VirtAddr) >= 8u && boot.user_vsize >= (1ULL << 30)) {
+        span = boot.user_vsize / 8u;
+        if (span > (256ULL << 20)) span = 256ULL << 20;
+    } else {
+        span = boot.user_vsize / 16u;
+        if (span > (16ULL << 20)) span = 16ULL << 20;
+    }
+    const uint64_t slots = span / page;
+    if (slots <= 1u) return floor;
+    const uint64_t off = (aslr_rand64() % slots) * page;
+    return floor + static_cast<hal::VirtAddr>(off);
+}
+
+hal::VirtAddr aslr_interp_bias(const hal::BootInfo& boot, hal::VirtAddr min_va) {
+    const size_t page = boot.page_size ? boot.page_size : 4096u;
+    if (!g_aslr_enabled || boot.user_vsize < 16u * 1024u * 1024u) return min_va;
+    const hal::VirtAddr limit = user_mmap_limit();
+    if (limit <= min_va + 0x400000u) return min_va;
+    uint64_t span = (limit - min_va - 0x400000u) / 4u;
+    const uint64_t cap = (sizeof(hal::VirtAddr) >= 8u && boot.user_vsize >= (1ULL << 30))
+        ? (32ULL << 20) : (2ULL << 20);
+    if (span > cap) span = cap;
+    const uint64_t slots = span / page;
+    if (slots <= 1u) return min_va;
+    return min_va + static_cast<hal::VirtAddr>((aslr_rand64() % slots) * page);
+}
+
+hal::VirtAddr aslr_mmap_base(hal::VirtAddr base) {
+    if (!g_aslr_enabled || !g_boot || g_boot->user_vsize < 16u * 1024u * 1024u) return base;
+    const size_t page = g_boot->page_size ? g_boot->page_size : 4096u;
+    const hal::VirtAddr limit = user_mmap_limit();
+    if (limit <= base + 0x800000u) return base;
+    // Leave at least half of remaining user VA space for large contiguous mappings.
+    uint64_t span = (limit - base) / 4u;
+    const uint64_t cap = (sizeof(hal::VirtAddr) >= 8u && g_boot->user_vsize >= (1ULL << 30))
+        ? (256ULL << 20) : (8ULL << 20);
+    if (span > cap) span = cap;
+    const uint64_t slots = span / page;
+    if (slots <= 1u) return base;
+    return base + static_cast<hal::VirtAddr>((aslr_rand64() % slots) * page);
+}
+
+size_t aslr_stack_jitter(size_t reserve, size_t frame) {
+    if (!g_aslr_enabled || reserve <= frame * 2u + 4096u) return 0;
+    size_t max_jitter = reserve / 8u;
+    const size_t cap = (sizeof(hal::VirtAddr) >= 8u) ? (256u * 1024u) : (64u * 1024u);
+    if (max_jitter > cap) max_jitter = cap;
+    if (frame + max_jitter > reserve / 2u) max_jitter = reserve / 2u - frame;
+    max_jitter &= ~static_cast<size_t>(15u);
+    if (max_jitter < 16u) return 0;
+    const uint64_t slots = max_jitter / 16u;
+    return static_cast<size_t>((aslr_rand64() % slots) * 16u);
+}
+
 int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const StrBlock& args,
                          const char* argv0, const StrBlock& envp,
                          hal::VirtAddr* sp_out, hal::VirtAddr* lazy_end,
@@ -1335,8 +1405,10 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     const hal::VirtAddr mapped_end = (sp + 4u * page + page - 1u) & ~static_cast<hal::VirtAddr>(page - 1u);
     const size_t npages = static_cast<size_t>(mapped_end - low) / page;
 #else
+    const size_t jitter = aslr_stack_jitter(reserve, frame);
+    const hal::VirtAddr frame_top = top - static_cast<hal::VirtAddr>(jitter);
     const hal::VirtAddr str_va =
-        (top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
+        (frame_top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
     const hal::VirtAddr env_va = str_va + argv.bytes();
     const hal::VirtAddr dyn_va = dyn_info
         ? ((str_va - dyn_bytes) & ~static_cast<hal::VirtAddr>(15u))
@@ -1349,7 +1421,8 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     const size_t headroom = 512; // HAL entry frame below sp (e.g. the i386 cdecl argument)
 #endif
     const hal::VirtAddr low = (sp - headroom) & ~static_cast<hal::VirtAddr>(page - 1u);
-    const size_t npages = static_cast<size_t>(top - low) / page;
+    const hal::VirtAddr high = (frame_top + page - 1u) & ~static_cast<hal::VirtAddr>(page - 1u);
+    const size_t npages = static_cast<size_t>(high - low) / page;
 #endif
     if (!pages.reserve(g_pmm, pages.size() + npages)) return abi::kErrNoMem;
     const size_t first = pages.size();
@@ -1467,6 +1540,7 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
     hal::VirtAddr interp_bias = (elf.max_vaddr + 0xFFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
     const hal::VirtAddr min_interp = boot.user_vbase + 0x200000u;
     if (interp_bias < min_interp) interp_bias = min_interp;
+    interp_bias = aslr_interp_bias(boot, interp_bias);
     kern::ElfLoadResult interp = kern::load_elf(*g_hal, g_pmm, aspace, interp_mod->data, interp_mod->size,
                                                 interp_bias, boot.user_vbase, boot.user_vsize);
     icache_sync_other_cpus();
@@ -1513,11 +1587,13 @@ Vma lazy_anon_vma(hal::VirtAddr start, hal::VirtAddr end) {
 // Resets t's VM map to a freshly loaded image: lazy BSS, lazy stack, and the mmap base above the image.
 bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::VirtAddr max_vaddr,
                   hal::VirtAddr stack_lazy_end) {
+    kern::SpinLockGuard mm_guard(t.mm_lock);
     const uint32_t page_sz = g_boot->page_size;
     t.vm.clear();
     t.vm.mmap_base = default_mmap_base();
     const hal::VirtAddr min_mmap = (max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
     if (min_mmap > t.vm.mmap_base) t.vm.mmap_base = min_mmap;
+    t.vm.mmap_base = aslr_mmap_base(t.vm.mmap_base);
     if (!t.vm.vmas.reserve(2)) return false;
     if (bss_end > bss_start && !t.vm.insert(lazy_anon_vma(bss_start, bss_end), page_sz)) return false;
 #ifdef __hppa__
@@ -1591,7 +1667,7 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
         return false;
     }
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
-    const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((task_id & 7u) * 0x10000);
+    const hal::VirtAddr pie_bias = aslr_pie_bias(boot, task_id);
 
     if (release_lock) kern_lock_release();
     const hal::AspaceId aspace = g_hal->aspace_create();
@@ -1681,6 +1757,8 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
     t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
+    t.iommu_dom = -1;
+    t.mm_lock.reset();
     t.last_cpu = current_cpu();
     t.sleep_until = 0;
     t.alarm_at = 0;
@@ -2163,6 +2241,8 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.code_lo = parent->code_lo, child.code_hi = parent->code_hi;
     inherit_affinity(child, parent);
     child.running_on_cpu = -1;
+    child.iommu_dom = -1;
+    child.mm_lock.reset();
     child.last_cpu = current_cpu();
     child.sleep_until = 0;
     child.alarm_at = 0;
@@ -2451,7 +2531,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
     if (from_elf_buf) name_from_argv0(name, args_blk);
 
-    const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000 + (((t->id + 1u) & 7u) * 0x10000);
+    const hal::VirtAddr pie_bias = aslr_pie_bias(*g_boot, t->id + 1u);
     kern_lock_release();
     const hal::AspaceId new_aspace = g_hal->aspace_create();
     if (new_aspace != hal::kInvalidAspace) dev_maps_forget(new_aspace);
@@ -2743,8 +2823,10 @@ void on_timer_tick() {
     }
 }
 
-// Lock-free fast path for single-SQE pure/uncontended syscalls (kNop, kGetId, kClockRead, kSetTls, uncontended kFutexWake).
-// Falls back to g_kern_lock on any edge case (fault, pending signal, stepping, resched, multi-SQE batch, or contended futex).
+// Lock-free fast path for pure/uncontended syscalls (supports multi-SQE fast batches without g_kern_lock):
+// kNop, kGetId, kClockRead, kClockRealtime, kSetTls, uncontended kYield, uncontended kFutexWake,
+// and non-blocking kFutexWait (value already changed).
+// Falls back to g_kern_lock on any edge case (fault, pending signal, stepping, resched, slow opcode, or contended futex).
 static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t& out_ret) {
     if (!g_hal || !g_boot || !g_hal->copy_from_user || !g_hal->copy_to_user) return false;
     PerCpu& pc = g_per_cpu[cpu];
@@ -2765,62 +2847,88 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         uint32_t sq_head, sq_tail, cq_head, cq_tail;
     } hdr{};
     if (!g_hal->copy_from_user(&hdr, ring_va, sizeof(hdr))) return false;
-    if (hdr.sq_tail - hdr.sq_head != 1u || hdr.cq_tail - hdr.cq_head >= abi::kRingCapacity) return false;
-    abi::Sqe sqe{};
-    const hal::VirtAddr sqe_va = ring_va + offsetof(abi::IoRing, sq) +
-                                 static_cast<hal::VirtAddr>((hdr.sq_head & abi::kRingMask) * sizeof(abi::Sqe));
-    if (!g_hal->copy_from_user(&sqe, sqe_va, sizeof(sqe))) return false;
-    if (sqe.flags != 0) return false;
+    const uint32_t avail = hdr.sq_tail - hdr.sq_head;
+    if (avail == 0u || avail > abi::kRingCapacity) return false;
 
-    int32_t res = 0;
-    const auto op = static_cast<abi::OpCode>(sqe.opcode);
-    if (op == abi::OpCode::kNop) {
-        res = abi::kErrOk;
-    } else if (op == abi::OpCode::kGetId) {
-        res = static_cast<int32_t>(sqe.op_flags == 0 ? caller->pid : caller->id);
-    } else if (op == abi::OpCode::kClock && sqe.op_flags == abi::kClockRead && sqe.addr != 0u &&
-               g_hal->timer_now && g_boot->timer_freq_hz != 0) {
-        abi::ClockTime ct{};
-        timer_to_timespec(g_hal->timer_now(), &ct.sec, &ct.nsec);
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct))) return false;
-        res = abi::kErrOk;
-    } else if (op == abi::OpCode::kSetTls && g_hal->ctx_set_tls) {
-        g_hal->ctx_set_tls(&caller->ctx, static_cast<hal::Word>(sqe.addr));
-        res = abi::kErrOk;
-    } else if (op == abi::OpCode::kYield) {
-        if (__atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE) != 0u ||
-            __atomic_load_n(&g_woken_count, __ATOMIC_ACQUIRE) != 0u) {
-            return false;
+    uint32_t sq_h = hdr.sq_head;
+    uint32_t cq_t = hdr.cq_tail;
+    uint32_t done = 0;
+
+    while (done < avail && (cq_t - hdr.cq_head) < abi::kRingCapacity) {
+        abi::Sqe sqe{};
+        const hal::VirtAddr sqe_va = ring_va + offsetof(abi::IoRing, sq) +
+                                     static_cast<hal::VirtAddr>((sq_h & abi::kRingMask) * sizeof(abi::Sqe));
+        if (!g_hal->copy_from_user(&sqe, sqe_va, sizeof(sqe))) break;
+        if (sqe.flags != 0) break;
+
+        int32_t res = 0;
+        const auto op = static_cast<abi::OpCode>(sqe.opcode);
+        if (op == abi::OpCode::kNop) {
+            res = abi::kErrOk;
+        } else if (op == abi::OpCode::kGetId) {
+            res = static_cast<int32_t>(sqe.op_flags == 0 ? caller->pid : caller->id);
+        } else if (op == abi::OpCode::kClock &&
+                   (sqe.op_flags == abi::kClockRead || sqe.op_flags == abi::kClockRealtime) &&
+                   sqe.addr != 0u && g_hal->timer_now && g_boot->timer_freq_hz != 0) {
+            abi::ClockTime ct{};
+            timer_to_timespec(g_hal->timer_now(), &ct.sec, &ct.nsec);
+            if (sqe.op_flags == abi::kClockRealtime) {
+                ct.sec += __atomic_load_n(&g_rtc_base_secs, __ATOMIC_ACQUIRE);
+            }
+            if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct))) break;
+            res = abi::kErrOk;
+        } else if (op == abi::OpCode::kSetTls && g_hal->ctx_set_tls) {
+            g_hal->ctx_set_tls(&caller->ctx, static_cast<hal::Word>(sqe.addr));
+            res = abi::kErrOk;
+        } else if (op == abi::OpCode::kYield) {
+            if (__atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE) != 0u ||
+                __atomic_load_n(&g_woken_count, __ATOMIC_ACQUIRE) != 0u) {
+                break;
+            }
+            res = abi::kErrOk;
+        } else if (op == abi::OpCode::kFutexWake) {
+            if ((sqe.addr & 3u) != 0u || sqe.addr < g_boot->user_vbase ||
+                sqe.addr + sizeof(uint32_t) < sqe.addr ||
+                sqe.addr + sizeof(uint32_t) > g_boot->user_vbase + g_boot->user_vsize) {
+                break;
+            }
+            if (__atomic_load_n(&g_futex_waiter_count, __ATOMIC_SEQ_CST) != 0u) break;
+            res = 0;
+        } else if (op == abi::OpCode::kFutexWait) {
+            if ((sqe.addr & 3u) != 0u || sqe.addr < g_boot->user_vbase ||
+                sqe.addr + sizeof(uint32_t) < sqe.addr ||
+                sqe.addr + sizeof(uint32_t) > g_boot->user_vbase + g_boot->user_vsize) {
+                break;
+            }
+            uint32_t cur_val = 0;
+            if (!g_hal->copy_from_user(&cur_val, static_cast<hal::VirtAddr>(sqe.addr), sizeof(cur_val))) break;
+            if (cur_val == sqe.op_flags) break; // must block -> fall back to g_kern_lock
+            res = abi::kErrAgain;
+        } else {
+            break;
         }
-        res = abi::kErrOk;
-    } else if (op == abi::OpCode::kFutexWake) {
-        if ((sqe.addr & 3u) != 0u || sqe.addr < g_boot->user_vbase ||
-            sqe.addr + sizeof(uint32_t) < sqe.addr ||
-            sqe.addr + sizeof(uint32_t) > g_boot->user_vbase + g_boot->user_vsize) {
-            return false;
-        }
-        if (__atomic_load_n(&g_futex_waiter_count, __ATOMIC_SEQ_CST) != 0u) return false;
-        res = 0;
-    } else {
-        return false;
+
+        const abi::Cqe cqe{.user_data = sqe.user_data, .result = res, .flags = 0};
+        const hal::VirtAddr cqe_va = ring_va + offsetof(abi::IoRing, cq) +
+                                     static_cast<hal::VirtAddr>((cq_t & abi::kRingMask) * sizeof(abi::Cqe));
+        if (!g_hal->copy_to_user(cqe_va, &cqe, sizeof(cqe))) break;
+        ++sq_h;
+        ++cq_t;
+        ++done;
+        if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
     }
 
-    const abi::Cqe cqe{.user_data = sqe.user_data, .result = res, .flags = 0};
-    const hal::VirtAddr cqe_va = ring_va + offsetof(abi::IoRing, cq) +
-                                 static_cast<hal::VirtAddr>((hdr.cq_tail & abi::kRingMask) * sizeof(abi::Cqe));
-    const uint32_t new_sq_head = hdr.sq_head + 1u;
-    const uint32_t new_cq_tail = hdr.cq_tail + 1u;
-    if (!g_hal->copy_to_user(cqe_va, &cqe, sizeof(cqe)) ||
-        !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &new_sq_head, sizeof(new_sq_head)) ||
-        !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail))) {
+    if (done == 0u) return false;
+    if (!g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h)) ||
+        !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t))) {
         return false;
     }
     ++pc.syscalls;
     ++caller->syscalls;
     __atomic_fetch_add(&g_perf_syscalls, 1u, __ATOMIC_RELAXED);
-    if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
-    if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, 1);
-    out_ret = 1;
+    __atomic_fetch_add(&g_fast_syscalls, done, __ATOMIC_RELAXED);
+    if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, static_cast<intptr_t>(done));
+    out_ret = static_cast<intptr_t>(done);
     return true;
 }
 

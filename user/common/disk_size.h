@@ -12,13 +12,17 @@
 
 namespace usr {
 
-// Bytes of /dev/blkN or /dev/blkNpM by the listing /dev/blkN.parts; 0: unknown. "start" gets the first sector of a partition,
+// Bytes of /dev/blkN, /dev/loopN or their partitions by the listing *.parts; 0: unknown. "start" gets the first sector of a partition,
 // "sector_size" the size of sectors.
 inline uint64_t disk_bytes(const char* dev, uint64_t* start = nullptr, uint32_t* sector_size = nullptr) {
     static constexpr char kDisk[] = "/dev/blk";
-    if (strncmp(dev, kDisk, sizeof(kDisk) - 1u) != 0) return 0;
+    static constexpr char kLoop[] = "/dev/loop";
+    size_t pfx = 0;
+    if (strncmp(dev, kDisk, sizeof(kDisk) - 1u) == 0) pfx = sizeof(kDisk) - 1u;
+    else if (strncmp(dev, kLoop, sizeof(kLoop) - 1u) == 0) pfx = sizeof(kLoop) - 1u;
+    else return 0;
     char* end = nullptr;
-    (void)strtoul(dev + sizeof(kDisk) - 1u, &end, 10);
+    (void)strtoul(dev + pfx, &end, 10);
     Vec<char> text;
     text.append(dev, static_cast<size_t>(end - dev));
     text.append(".parts", 7);

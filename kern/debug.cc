@@ -73,14 +73,32 @@ bool debug_add(uint32_t debugger, Task& p) {
     size_t i = 0;
     while (i < g_debug_targets.size() && g_debug_targets[i].active) ++i;
     if (!g_debug_targets.reserve(i + 1u)) return false;
-    g_debug_targets[i] = {debugger, p.pid, 0, true, false, false};
+    DebugTarget nt{};
+    nt.debugger = debugger;
+    nt.pid = p.pid;
+    nt.active = true;
+    g_debug_targets[i] = nt;
     p.debug = static_cast<uint32_t>(i + 1u);
     return true;
 }
 
+void debug_restore_watch(Task& p, DebugWatchSlot& w) {
+    if (!w.active) return;
+    kern::SpinLockGuard mm_guard(p.mm_lock);
+    hal::PhysAddr pa = 0;
+    if (g_hal->aspace_query_page(p.aspace, w.page_va, &pa, nullptr) && pa != 0) {
+        (void)g_hal->aspace_map_page(p.aspace, w.page_va, pa, w.saved_prot);
+        tlb_shootdown_broadcast(p.aspace);
+    }
+    w = DebugWatchSlot{};
+}
+
 void debug_drop(DebugTarget& d) {
     Task* p = d.exited ? nullptr : find_task_by_id(d.pid);
-    d = {};
+    if (p) {
+        for (auto& w : d.watches) debug_restore_watch(*p, w);
+    }
+    d = DebugTarget{};
     if (!p) return;
     p->debug = 0;
     auto resume = [](Task& th) {
@@ -301,6 +319,101 @@ void debug_resume_others(Task& p, const Task& t) {
     if (turn && turn->running_on_cpu == -1) mark_woken(turn->slot);
 }
 
+int32_t debug_maps(Task& p, const abi::Sqe& sqe) {
+    const uint32_t page_sz = g_boot->page_size;
+    kern::Vec<abi::DebugMap> list;
+    auto push_seg = [&](uint64_t start, uint64_t end, uint32_t flags) -> bool {
+        if (end <= start) return true;
+        if (!list.empty() && list[list.size() - 1u].end == start && list[list.size() - 1u].flags == flags) {
+            list[list.size() - 1u].end = end;
+            return true;
+        }
+        return list.push_back(abi::DebugMap{start, end, flags, 0});
+    };
+    auto to_dbg_flags = [](uint8_t f) -> uint32_t {
+        uint32_t out = 0;
+        if (f & hal::kMapRead) out |= abi::kDebugMapRead;
+        if (f & hal::kMapWrite) out |= abi::kDebugMapWrite;
+        if (f & hal::kMapExec) out |= abi::kDebugMapExec;
+        if (f & kPageFlagShared) out |= abi::kDebugMapShared;
+        return out;
+    };
+    for (size_t i = 0; i < p.owned.size(); ++i) {
+        const auto& e = p.owned[i];
+        if (e.va == 0) continue;
+        if (!push_seg(e.va, e.va + page_sz, to_dbg_flags(e.flags))) return abi::kErrNoMem;
+    }
+    for (const Vma& v : p.vm.vmas) {
+        if (!push_seg(v.start, v.end, to_dbg_flags(v.flags))) return abi::kErrNoMem;
+    }
+    for (const kern::ShmRef& r : p.vm.shms) {
+        if (r.va == 0 || r.pages == 0) continue;
+        if (!push_seg(r.va, r.va + static_cast<uint64_t>(r.pages) * page_sz,
+                      abi::kDebugMapRead | abi::kDebugMapWrite | abi::kDebugMapShared)) return abi::kErrNoMem;
+    }
+    if (sqe.addr != 0 && sqe.len != 0) {
+        const size_t n = list.size() < sqe.len ? list.size() : static_cast<size_t>(sqe.len);
+        if (n > 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &list[0], n * sizeof(abi::DebugMap))) {
+            return abi::kErrPerm;
+        }
+    }
+    return static_cast<int32_t>(list.size());
+}
+
+int32_t debug_watch(Task& p, DebugTarget& d, const abi::Sqe& sqe) {
+    const uint32_t slot = static_cast<uint32_t>(sqe.aux[0]);
+    if (slot >= DebugTarget::kMaxWatches) return abi::kErrInval;
+    DebugWatchSlot& w = d.watches[slot];
+    const uint32_t kind = static_cast<uint32_t>(sqe.aux[1]);
+    if (sqe.len == 0 || kind == abi::kDebugWatchOff) {
+        debug_restore_watch(p, w);
+        return abi::kErrOk;
+    }
+    if (kind != abi::kDebugWatchWrite && kind != abi::kDebugWatchReadWrite) return abi::kErrInval;
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr page_va = static_cast<hal::VirtAddr>(sqe.offset) & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+    hal::PhysAddr pa = 0;
+    if (!debug_page(p, page_va, false, &pa) || pa == 0) return abi::kErrPerm;
+    uint32_t cur_prot = hal::kMapRead | hal::kMapWrite;
+    (void)g_hal->aspace_query_page(p.aspace, page_va, &pa, &cur_prot);
+    debug_restore_watch(p, w);
+    const uint32_t trap_prot = (kind == abi::kDebugWatchWrite)
+        ? (cur_prot & ~hal::kMapWrite)
+        : 0u; // PROT_NONE traps both reads and writes
+    {
+        kern::SpinLockGuard mm_guard(p.mm_lock);
+        if (!g_hal->aspace_map_page(p.aspace, page_va, pa, trap_prot)) return abi::kErrNotImpl;
+        tlb_shootdown_broadcast(p.aspace);
+    }
+    w.addr = sqe.offset;
+    w.len = sqe.len;
+    w.kind = kind;
+    w.page_va = page_va;
+    w.saved_prot = static_cast<uint8_t>(cur_prot & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+    w.active = true;
+    return abi::kErrOk;
+}
+
+bool debug_check_watchpoint(Task& t, hal::VirtAddr fault_addr) {
+    Task& p = process_of(&t);
+    if (p.debug == 0) return false;
+    DebugTarget& d = g_debug_targets[p.debug - 1u];
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+    for (auto& w : d.watches) {
+        if (!w.active || w.page_va != page_va) continue;
+        const uint64_t waddr = w.addr;
+        const uint32_t wlen = w.len;
+        const uint32_t wkind = w.kind;
+        debug_restore_watch(p, w);
+        if (fault_addr >= waddr && fault_addr < waddr + wlen) {
+            (void)debug_report(t, abi::kDebugWatch, wkind, fault_addr);
+        }
+        return true;
+    }
+    return false;
+}
+
 int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const auto op = static_cast<abi::DebugOp>(sqe.op_flags);
     if (op == abi::DebugOp::kWait) return debug_wait(t, sqe, should_resched);
@@ -333,6 +446,10 @@ int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::DebugOp::kSetReg:
             if ((th->stopped & kStopDebug) == 0 || th->running_on_cpu != -1) return abi::kErrBusy;
             return op == abi::DebugOp::kRegs ? debug_regs(*th, sqe) : debug_set_reg(*th, sqe.len, sqe.offset);
+        case abi::DebugOp::kMaps:
+            return debug_maps(p, sqe);
+        case abi::DebugOp::kWatch:
+            return debug_watch(p, d, sqe);
         default:
             return abi::kErrNotImpl;
     }
@@ -434,10 +551,19 @@ bool on_debug_trap(hal::DebugTrap kind) {
 }
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
+    // Fast path: resolve demand-zero anonymous faults under per-process mm_lock without g_kern_lock.
+    if (g_boot) {
+        const hal::VirtAddr fast_page_va = fault_addr & ~static_cast<hal::VirtAddr>(g_boot->page_size - 1u);
+        if (try_fast_anon_fault(current_cpu(), fast_page_va)) return;
+    }
     KernLockGuard guard;
     Task* t = current_task();
     if (!t || !t->runnable()) {
         schedule_next();
+        return;
+    }
+    if (debug_check_watchpoint(*t, fault_addr)) {
+        if (!t->runnable()) schedule_next();
         return;
     }
     swap_leave_call();

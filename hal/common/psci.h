@@ -12,6 +12,12 @@ namespace hal::psci {
 
 using hw::psci::kVersion, hw::psci::kFeatures, hw::psci::kSystemOff, hw::psci::kSystemReset, hw::psci::kCpuSuspend, hw::psci::kCpuOn;
 using hw::psci::kCpuOff, hw::psci::kAffinityInfo;
+using hw::psci::kSuccess, hw::psci::kNotSupported, hw::psci::kInvalidParameters, hw::psci::kDenied;
+using hw::psci::kAffinityOn, hw::psci::kAffinityOff, hw::psci::kAffinityOnPending;
+
+// PSCI 1.0+ SYSTEM_SUSPEND (DEN 0022): SMC32 = 0x8400000E, SMC64 = 0xC400000E.
+inline constexpr uint64_t kSystemSuspend32 = hw::psci::kCall32 | 0x0Eu;
+inline constexpr uint64_t kSystemSuspend   = hw::psci::kCall64 | 0x0Eu;
 
 struct State {
     IdleState info;
@@ -33,6 +39,35 @@ public:
         else asm volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : KRNL_PSCI_CLOBBERS);
 #undef KRNL_PSCI_CLOBBERS
         return static_cast<int64_t>(x0);
+    }
+
+    uint32_t version() const { return available_ ? static_cast<uint32_t>(call(kVersion)) : 0u; }
+
+    int64_t features(uint64_t func_id) const {
+        if (!available_ || (version() >> 16) == 0u) return kNotSupported;
+        return call(kFeatures, func_id);
+    }
+
+    bool supports(uint64_t func_id) const { return features(func_id) >= 0; }
+
+    int64_t cpu_suspend(uint32_t power_state, uint64_t entry_pa = 0, uint64_t context_id = 0) const {
+        if (!available_) return kNotSupported;
+        return call(kCpuSuspend, power_state, entry_pa, context_id);
+    }
+
+    int64_t cpu_off() const {
+        if (!available_) return kNotSupported;
+        return call(kCpuOff);
+    }
+
+    int64_t affinity_info(uint64_t target_affinity, uint32_t lowest_level = 0) const {
+        if (!available_) return kNotSupported;
+        return call(kAffinityInfo, target_affinity, lowest_level);
+    }
+
+    int64_t system_suspend(uint64_t entry_pa, uint64_t context_id) const {
+        if (!available_) return kNotSupported;
+        return call(kSystemSuspend, entry_pa, context_id);
     }
 
     uint32_t count() const { return count_; }

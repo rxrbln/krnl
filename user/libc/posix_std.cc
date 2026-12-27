@@ -19,6 +19,7 @@
 #include "libc/libgen.h"
 #include "abi/dyn.h"
 #include "libc/dlfcn.h"
+#include "dlfcn_ext.h"
 
 extern "C" void* krnl_gl_get_proc_address(const char* name) __attribute__((weak));
 
@@ -572,18 +573,21 @@ char* mkdtemp(char* tmpl) {
 }
 
 extern "C" const abi::DlRuntimeOps* __krnl_dl_ops;
+extern "C" const krnl_dl::DlExtOps* __krnl_dl_ext_ops;
 
 void* dlopen(const char* filename, int flags) {
     g_dl_err = nullptr;
     if (__krnl_dl_ops && __krnl_dl_ops->dlopen) {
         void* h = __krnl_dl_ops->dlopen(filename, flags);
         if (h) return h;
-        if (!filename || strstr(filename, "libGL") || strstr(filename, "libEGL") || strstr(filename, "libGLES")) {
+        if ((flags & RTLD_NOLOAD) == 0 &&
+            (!filename || strstr(filename, "libGL") || strstr(filename, "libEGL") || strstr(filename, "libGLES"))) {
             return &g_dl_dummy_handle;
         }
         return nullptr;
     }
-    if (!filename || strstr(filename, "libGL") || strstr(filename, "libEGL") || strstr(filename, "libGLES")) {
+    if ((flags & RTLD_NOLOAD) == 0 &&
+        (!filename || strstr(filename, "libGL") || strstr(filename, "libEGL") || strstr(filename, "libGLES"))) {
         return &g_dl_dummy_handle;
     }
     g_dl_err = "dynamic loading not supported";
@@ -593,11 +597,17 @@ void* dlopen(const char* filename, int flags) {
 void* dlsym(void* handle, const char* symbol) {
     g_dl_err = nullptr;
     if (!symbol) return nullptr;
-    if (__krnl_dl_ops && __krnl_dl_ops->dlsym && handle != &g_dl_dummy_handle) {
-        void* p = __krnl_dl_ops->dlsym(handle, symbol);
-        if (p) return p;
+    if (handle != &g_dl_dummy_handle) {
+        if (__krnl_dl_ext_ops && __krnl_dl_ext_ops->magic == krnl_dl::kDlExtOpsMagic && __krnl_dl_ext_ops->dlsym_at) {
+            const void* caller = __builtin_return_address(0);
+            void* p = __krnl_dl_ext_ops->dlsym_at(handle, symbol, caller);
+            if (p) return p;
+        } else if (__krnl_dl_ops && __krnl_dl_ops->dlsym) {
+            void* p = __krnl_dl_ops->dlsym(handle, symbol);
+            if (p) return p;
+        }
     }
-    if (krnl_gl_get_proc_address) {
+    if (krnl_gl_get_proc_address && handle != RTLD_NEXT) {
         void* p = krnl_gl_get_proc_address(symbol);
         if (p) return p;
     }
@@ -620,6 +630,18 @@ char* dlerror(void) {
     const char* e = g_dl_err;
     g_dl_err = nullptr;
     return const_cast<char*>(e);
+}
+
+int dladdr(const void* addr, Dl_info* info) {
+    if (!info) return 0;
+    info->dli_fname = nullptr;
+    info->dli_fbase = nullptr;
+    info->dli_sname = nullptr;
+    info->dli_saddr = nullptr;
+    if (__krnl_dl_ext_ops && __krnl_dl_ext_ops->magic == krnl_dl::kDlExtOpsMagic && __krnl_dl_ext_ops->dladdr) {
+        return __krnl_dl_ext_ops->dladdr(addr, info);
+    }
+    return 0;
 }
 
 int getrlimit(int resource, struct rlimit* rlim) {

@@ -19,6 +19,8 @@ extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
 extern const uint8_t g_mod_blk_srv_start[];
 extern const uint8_t g_mod_blk_srv_end[];
+extern const uint8_t g_mod_loop_srv_start[];
+extern const uint8_t g_mod_loop_srv_end[];
 extern const uint8_t g_mod_net_srv_start[];
 extern const uint8_t g_mod_net_srv_end[];
 extern const uint8_t g_mod_tmpfs_srv_start[];
@@ -179,6 +181,7 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("init",      g_mod_init_start,      g_mod_init_end);
     add("cons-srv",  g_mod_cons_srv_start,  g_mod_cons_srv_end);
     add("blk-srv",   g_mod_blk_srv_start,   g_mod_blk_srv_end);
+    add("loop-srv",  g_mod_loop_srv_start,  g_mod_loop_srv_end);
     add("net-srv",   g_mod_net_srv_start,   g_mod_net_srv_end);
     add("tmpfs-srv", g_mod_tmpfs_srv_start, g_mod_tmpfs_srv_end);
     add("usb-srv", g_mod_usb_srv_start, g_mod_usb_srv_end);

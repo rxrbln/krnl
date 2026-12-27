@@ -48,6 +48,8 @@ constexpr uint16_t kCidSmp        = 0x0006u;
 
 // Standard 16-bit Service & Characteristic UUIDs
 constexpr uint16_t kUuidSdpHid       = 0x1124u; // Human Interface Device
+constexpr uint16_t kUuidSdpHfp       = 0x111Eu; // Hands-Free Unit
+constexpr uint16_t kUuidSdpHfpAg     = 0x111Fu; // Hands-Free Audio Gateway
 constexpr uint16_t kUuidSdpAudioSink = 0x110Bu; // A2DP Audio Sink
 constexpr uint16_t kUuidSdpAudioSrc  = 0x110Au; // A2DP Audio Source
 constexpr uint16_t kUuidGattHidSvc   = 0x1812u; // HID over GATT Service
@@ -67,6 +69,7 @@ struct DeviceInfo {
     uint16_t appearance = 0; // BLE GAP Appearance
     bool     has_hid = false;
     bool     has_a2dp_sink = false;
+    bool     has_hfp = false;
     char     name[64]{};
 };
 
@@ -77,9 +80,11 @@ struct HciTransport {
     virtual bool is_up() const = 0;
     virtual bool send_cmd(const uint8_t* data, size_t len) = 0;
     virtual bool send_acl(const uint8_t* data, size_t len) = 0;
+    virtual bool send_sco(const uint8_t* /*data*/, size_t /*len*/) { return false; }
     // Non-blocking poll: returns number of bytes read into `buf` (0 if none ready).
     virtual size_t poll_event(uint8_t* buf, size_t cap) = 0;
     virtual size_t poll_acl(uint8_t* buf, size_t cap) = 0;
+    virtual size_t poll_sco(uint8_t* /*buf*/, size_t /*cap*/) { return 0u; }
 };
 
 // Format BdAddr as "AA:BB:CC:DD:EE:FF" (MSB first) into out[18]

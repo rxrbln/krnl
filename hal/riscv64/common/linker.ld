@@ -17,7 +17,10 @@ SECTIONS
     .boot : ALIGN(4096) {
         *(.text.boot)
         . = ALIGN(4096);
+        _boot_data_start = .;
         *(.data.boot)
+        . = ALIGN(4096);
+        _boot_data_end = .;
     }
 
     /* Higher-half kernel + HAL + embedded boot modules at 0xFFFFFFFF80000000 + (phys - KRNL_GIGA) */
@@ -34,6 +37,7 @@ SECTIONS
     }
 
     .data : AT(ADDR(.data) - KERNEL_OFF) ALIGN(4096) {
+        _data_start = .;
         *(.data .data.* .sdata .sdata.*)
     }
 

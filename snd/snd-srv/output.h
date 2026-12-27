@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/pcm_position.h"
+#include "snd-srv/dsp.h"
 #include "snd-srv/pushed.h"
 #include "snd-srv/ring_mem.h"
 #include "snd-srv/source.h"
@@ -15,7 +16,7 @@ class Stream;
 
 class Output {
 public:
-    void init(SndDev* drv, uint32_t index) { _drv = drv, _index = index; }
+    void init(SndDev* drv, uint32_t index, MasterDsp* dsp = nullptr) { _drv = drv, _index = index, _dsp = dsp; }
 
     bool free() const { return !_running; }
     Stream* direct() const { return _direct; }
@@ -43,6 +44,7 @@ private:
     void follow_mix(abi::IoRing& ring, uint64_t now, uint32_t gain);
 
     SndDev* _drv = nullptr;
+    MasterDsp* _dsp = nullptr;
     uint32_t _index = 0;
     Pushed _pushed{};
     Stream* _direct = nullptr;

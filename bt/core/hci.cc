@@ -192,6 +192,17 @@ void Hci::poll(uint32_t now_ms) {
         handle_acl_packet(acl_buf, n);
     }
 
+    uint8_t sco_buf[260];
+    for (int iter = 0; iter < 16; ++iter) {
+        const size_t n = transport_->poll_sco(sco_buf, sizeof(sco_buf));
+        if (n < 3u) break;
+        const uint16_t sco_handle = get_le16(sco_buf) & 0x0FFFu;
+        const uint8_t sco_len = sco_buf[2];
+        if (n >= static_cast<size_t>(3u + sco_len) && cb_.on_sco_rx) {
+            cb_.on_sco_rx(cb_.ctx, sco_handle, sco_buf + 3, sco_len);
+        }
+    }
+
     // Periodic init timeout retry
     if (now_ms > 0 && init_state_ != InitState::kUninitialized &&
         init_state_ != InitState::kReady && init_state_ != InitState::kError) {
@@ -282,6 +293,48 @@ bool Hci::send_acl(uint16_t conn_handle, const uint8_t* data, size_t len) {
         first = false;
     }
     return true;
+}
+
+bool Hci::send_sco(uint16_t sco_handle, const uint8_t* data, size_t len) {
+    if (!transport_ || !transport_->is_up() || !data || len == 0u || len > 255u) return false;
+    uint8_t pkt[3 + 255];
+    put_le16(pkt, sco_handle & 0x0FFFu);
+    pkt[2] = static_cast<uint8_t>(len);
+    copy_bytes(pkt + 3, data, len);
+    return transport_->send_sco(pkt, 3u + len);
+}
+
+bool Hci::setup_sco_connection(uint16_t acl_handle, bool transparent_msbc) {
+    // HCI_Setup_Synchronous_Connection (17 bytes):
+    // 8000 B/s TX/RX bandwidth, voice setting 0x0060 (CVSD) or 0x0003 (Transparent mSBC)
+    uint8_t p[17]{};
+    put_le16(p + 0, acl_handle & 0x0FFFu);
+    // TX bandwidth = 8000 (0x00001F40)
+    p[2] = 0x40u; p[3] = 0x1Fu; p[4] = 0x00u; p[5] = 0x00u;
+    // RX bandwidth = 8000
+    p[6] = 0x40u; p[7] = 0x1Fu; p[8] = 0x00u; p[9] = 0x00u;
+    // Max latency (ms): 13 ms for mSBC T2, 10 ms for CVSD S3
+    put_le16(p + 10, transparent_msbc ? 0x000Du : 0x000Au);
+    // Voice setting: 0x0003 transparent (mSBC), 0x0060 CVSD 16-bit linear
+    put_le16(p + 12, transparent_msbc ? 0x0003u : 0x0060u);
+    // Retransmission effort: 0x02 (quality) for mSBC, 0x01 (power) for CVSD
+    p[14] = transparent_msbc ? 0x02u : 0x01u;
+    // Packet types: EV3/2-EV3 (0x0380 = exclude 3-EV3/2-EV5/3-EV5)
+    put_le16(p + 15, 0x0380u);
+    return send_cmd(kHciOpSetupSyncConn, p, sizeof(p));
+}
+
+bool Hci::accept_sco_connection(const BdAddr& addr, bool transparent_msbc) {
+    // HCI_Accept_Synchronous_Connection_Request (21 bytes)
+    uint8_t p[21]{};
+    write_bdaddr(p + 0, addr);
+    p[6] = 0x40u; p[7] = 0x1Fu; p[8] = 0x00u; p[9] = 0x00u;
+    p[10] = 0x40u; p[11] = 0x1Fu; p[12] = 0x00u; p[13] = 0x00u;
+    put_le16(p + 14, transparent_msbc ? 0x000Du : 0x000Au);
+    put_le16(p + 16, transparent_msbc ? 0x0003u : 0x0060u);
+    p[18] = transparent_msbc ? 0x02u : 0x01u;
+    put_le16(p + 19, 0x0380u);
+    return send_cmd(kHciOpAcceptSyncConnReq, p, sizeof(p));
 }
 
 // --- Discovery commands ---
@@ -578,6 +631,8 @@ void Hci::parse_ad_structures(DeviceInfo* dev, const uint8_t* data, size_t len) 
                     dev->has_hid = true;
                 } else if (uuid == kUuidSdpAudioSink) {
                     dev->has_a2dp_sink = true;
+                } else if (uuid == kUuidSdpHfp || uuid == kUuidSdpHfpAg) {
+                    dev->has_hfp = true;
                 }
             }
             break;
@@ -652,6 +707,23 @@ void Hci::handle_event(const uint8_t* pkt, size_t len, uint32_t now_ms) {
                     reject[6] = 0x0f; // Unacceptable BD_ADDR
                     send_cmd(kHciOpRejectConnectionReq, reject, sizeof(reject));
                 }
+            } else if (link_type == 0x00u || link_type == 0x02u) { // SCO / eSCO
+                if (cb_.on_sco_request) {
+                    cb_.on_sco_request(cb_.ctx, addr, link_type);
+                } else {
+                    accept_sco_connection(addr, false);
+                }
+            }
+        }
+        break;
+    case kHciEvtSyncConnComplete:
+        if (param_len >= 17 && p[0] == 0u) {
+            const uint16_t sco_handle = get_le16(p + 1) & 0x0FFFu;
+            const BdAddr peer = read_bdaddr(p + 3);
+            const uint8_t link_type = p[9];
+            const uint8_t air_mode = p[16];
+            if (cb_.on_sco_connected) {
+                cb_.on_sco_connected(cb_.ctx, sco_handle, peer, link_type, air_mode);
             }
         }
         break;

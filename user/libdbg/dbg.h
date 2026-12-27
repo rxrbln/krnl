@@ -33,6 +33,8 @@ public:
     // Number of bytes up to the first address that cannot be accessed.
     size_t read(uint64_t addr, void* buf, size_t len);
     size_t write(uint64_t addr, const void* buf, size_t len);
+    int32_t maps(usr::Vec<abi::DebugMap>& out);
+    int32_t set_watch(uint32_t slot, uint64_t addr, uint32_t len, uint32_t kind);
 
 protected:
     int32_t call(abi::DebugOp op, uint32_t id, const void* buf = nullptr, size_t len = 0, uint64_t offset = 0, uint64_t aux0 = 0,

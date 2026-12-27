@@ -31,9 +31,9 @@ struct TcpDir {
 
 enum class File : uint8_t {
     kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
-    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections,
+    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections, kNat,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
-    kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan, kIfPeers, kIfPort,
+    kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan, kIfPeers, kIfPort, kIfDev,
 };
 
 struct Entry {
@@ -43,12 +43,12 @@ struct Entry {
 constexpr Entry kRootFiles[] = {
     {"arp", File::kArp}, {"connections", File::kConnections}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dns", File::kDns},
     {"firewall", File::kFirewall}, {"interfaces", File::kInterfaces},
-    {"ip", File::kIp}, {"ip6", File::kIp6}, {"mac", File::kMac}, {"ntp", File::kNtp}, {"ping", File::kPing}, {"ping6", File::kPing6},
-    {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
+    {"ip", File::kIp}, {"ip6", File::kIp6}, {"mac", File::kMac}, {"nat", File::kNat}, {"ntp", File::kNtp}, {"ping", File::kPing},
+    {"ping6", File::kPing6}, {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
 };
 constexpr Entry kIfFiles[] = {
-    {"addr", File::kIfAddr}, {"capture", File::kIfCapture}, {"ctl", File::kIfCtl}, {"status", File::kIfStatus}, {"scan", File::kIfScan},
-    {"peers", File::kIfPeers}, {"port", File::kIfPort},
+    {"addr", File::kIfAddr}, {"capture", File::kIfCapture}, {"ctl", File::kIfCtl}, {"dev", File::kIfDev},
+    {"status", File::kIfStatus}, {"scan", File::kIfScan}, {"peers", File::kIfPeers}, {"port", File::kIfPort},
 };
 
 struct Session { // an open file or directory outside the TCP and UDP conversations
@@ -60,6 +60,7 @@ struct Session { // an open file or directory outside the TCP and UDP conversati
     Text text;
     Capture* capture = nullptr;
     Port* port = nullptr;
+    Vdev* vdev = nullptr;
     Query* query = nullptr;
     bool own = false; // the query was started here
 };
@@ -484,7 +485,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
 // --- Texts ---
 
 void status_text(Iface* i, Text& t) {
-    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard", "bridge", "vlan"};
+    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard", "bridge", "vlan", "tun", "tap", "veth"};
     static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router", "peer"};
     t.str(i->name).str(" ").str(kKinds[static_cast<size_t>(i->kind)]);
     if (i->nic) {
@@ -496,10 +497,11 @@ void status_text(Iface* i, Text& t) {
         }
         if (i->nic->bus == NicBus::kUsb) t.str(" usb ").num(i->nic->unit);
     }
-    if (i->kind == IfKind::kBridge) t.str(" mac ").mac(i->mac);
+    if (i->kind == IfKind::kBridge || i->kind == IfKind::kTap || i->kind == IfKind::kVeth) t.str(" mac ").mac(i->mac);
     t.str(" mtu ").num(i->mtu4).str(i->up ? " up" : " down").str(i->link ? " link\n" : " no link\n");
     if (i->parent) t.str("  vlan ").num(i->vid).str(" parent ").str(i->parent->name).str(" mac ").mac(i->mac).str("\n");
     bridge_text(i, t);
+    vdev_text(i, t);
 
     if (i->bond && i->bond->lacp) lacp_status(i, t);
     else if (i->bond) {
@@ -641,6 +643,7 @@ void listing(const Session* s, Text& t) {
         entry("addr");
         entry("capture");
         entry("ctl");
+        if (i && (i->kind == IfKind::kTun || i->kind == IfKind::kTap)) entry("dev");
         if (i && i->tunnel) entry("peers");
         if (i && i->allows_ports()) entry("port");
         if (i && i->kind == IfKind::kWifi) entry("scan");
@@ -713,6 +716,9 @@ int32_t fill(Request& r, Session* s) {
         break;
     case File::kFirewall:
         fw_text(t);
+        break;
+    case File::kNat:
+        nat_text(t);
         break;
     case File::kConnections:
         fw_connections(t);
@@ -804,6 +810,44 @@ int32_t net_command(Words& w) {
         if (add) return bridge_add(p, n);
         Iface* i = iface_named(p, n);
         return !i ? abi::kErrNoEnt : i->kind == IfKind::kBridge && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (w.next_is("tun")) {
+        const bool add = w.next_is("add");
+        if ((!add && !w.next_is("del")) || !w.next(&p, &n)) return abi::kErrInval;
+        const char* extra;
+        size_t en;
+        if (w.next(&extra, &en)) return abi::kErrInval;
+        if (add) return tun_add(p, n);
+        Iface* i = iface_named(p, n);
+        return !i ? abi::kErrNoEnt : i->kind == IfKind::kTun && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (w.next_is("tap")) {
+        const bool add = w.next_is("add");
+        if ((!add && !w.next_is("del")) || !w.next(&p, &n)) return abi::kErrInval;
+        const char* extra;
+        size_t en;
+        if (w.next(&extra, &en)) return abi::kErrInval;
+        if (add) return tap_add(p, n);
+        Iface* i = iface_named(p, n);
+        return !i ? abi::kErrNoEnt : i->kind == IfKind::kTap && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (w.next_is("veth")) {
+        const bool add = w.next_is("add");
+        if ((!add && !w.next_is("del")) || !w.next(&p, &n)) return abi::kErrInval;
+        if (add) {
+            const char* p2;
+            size_t n2;
+            if (!w.next(&p2, &n2)) return abi::kErrInval;
+            const char* extra;
+            size_t en;
+            if (w.next(&extra, &en)) return abi::kErrInval;
+            return veth_add(p, n, p2, n2);
+        }
+        const char* extra;
+        size_t en;
+        if (w.next(&extra, &en)) return abi::kErrInval;
+        Iface* i = iface_named(p, n);
+        return !i ? abi::kErrNoEnt : i->kind == IfKind::kVeth && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
     }
     if (w.next_is("bond")) {
         const bool create = w.next_is("create");
@@ -1081,10 +1125,25 @@ int32_t firewall_write(const abi::IpcMsg& m, Session* s) {
     return e < 0 ? e : static_cast<int32_t>(n);
 }
 
+int32_t nat_file_write(const abi::IpcMsg& m, Session* s) {
+    usr::ClientShmWindow whole{0};
+    size_t n = m.len;
+    const bool large = m.shm_id && uint64_t{m.shm_offset} + n > usr::kClientShmWindow;
+    const char* text = large ? whole.map(g_ring, m.shm_id, m.shm_offset, m.len) : source(m, &n);
+    if (large && text) text += m.shm_offset;
+    s->text.v.clear();
+    int32_t e = abi::kErrInval;
+    if (text) e = nat_write(text, n, s->text);
+    if (whole.id) (void)usr::shm_unmap(g_ring, whole.id);
+    s->filled = s->refused = e < 0;
+    return e < 0 ? e : static_cast<int32_t>(n);
+}
+
 int32_t session_write(Request& r, Session* s) {
     const abi::IpcMsg& m = r.msg;
     size_t n = 0;
     if (s->file == File::kFirewall) return firewall_write(m, s);
+    if (s->file == File::kNat) return nat_file_write(m, s);
     if (is_query(s->file)) {
         if (!r.taken) {
             const char* cmd = source(m, &n);
@@ -1144,28 +1203,30 @@ int32_t session_file(Request& r, uint32_t id) {
     if (!s) return abi::kErrBadFd;
     switch (static_cast<abi::OpCode>(r.msg.op)) {
     case abi::OpCode::kRead: {
-        if (!s->capture && !s->port) return session_read(r, s);
+        if (!s->capture && !s->port && !s->vdev) return session_read(r, s);
         const abi::IpcMsg& m = r.msg;
         if (!m.len) return 0;
-        const uint32_t events = s->port ? port_events(s->port) : capture_events(s->capture);
+        const uint32_t events = s->vdev ? vdev_events(s->vdev) : s->port ? port_events(s->port) : capture_events(s->capture);
         if (!(events & abi::kPollIn)) {
             if (events & abi::kPollHup) return 0;
             return usr::msg_nonblock(m) ? abi::kErrWouldBlock : kPend;
         }
         uint8_t* dst = payload(m);
         if (!dst) return abi::kErrInval;
-        return s->port ? port_read(s->port, dst, m.len) : capture_read(s->capture, dst, m.len);
+        return s->vdev ? vdev_read(s->vdev, dst, m.len) : s->port ? port_read(s->port, dst, m.len) : capture_read(s->capture, dst, m.len);
     }
     case abi::OpCode::kWrite: {
-        if (!s->capture && !s->port) return session_write(r, s);
+        if (!s->capture && !s->port && !s->vdev) return session_write(r, s);
         size_t n = 0;
         const char* cmd = source(r.msg, &n);
+        if (s->vdev) return cmd ? vdev_write(s->vdev, reinterpret_cast<const uint8_t*>(cmd), n) : abi::kErrInval;
         if (s->port) return cmd ? port_write(s->port, reinterpret_cast<const uint8_t*>(cmd), n) : abi::kErrInval;
         return cmd ? capture_configure(s->capture, cmd, n) : abi::kErrInval;
     }
     case abi::OpCode::kClose:
         if (s->capture) capture_close(s->capture);
         if (s->port) port_close(s->port);
+        if (s->vdev) vdev_close(s->vdev);
         query_unref(s->query);
         destroy(s);
         g_sessions[id] = nullptr;
@@ -1246,16 +1307,17 @@ int32_t open_file(const abi::IpcMsg& m) {
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
-        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall;
-        if (!abi::client_root(m) && (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
+        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall || f.file == File::kNat;
+        if (!abi::client_root(m) && (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kIfDev || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, s) : -1;
         if (id < 0) {
             destroy(s);
             return abi::kErrNoMem;
         }
-        if (f.file == File::kIfCapture || f.file == File::kIfPort) {
-            const int32_t err = f.file == File::kIfPort ? port_open(f.ifc, &s->port) : capture_open(f.ifc, &s->capture);
+        if (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kIfDev) {
+            const int32_t err = f.file == File::kIfDev ? vdev_open(f.ifc, &s->vdev)
+                              : f.file == File::kIfPort ? port_open(f.ifc, &s->port) : capture_open(f.ifc, &s->capture);
             if (err < 0) {
                 g_sessions[id] = nullptr;
                 destroy(s);
@@ -1310,6 +1372,7 @@ uint32_t events_of(uint32_t /*endpoint*/, uint32_t fid) {
     }
     case kSession: {
         const Session* s = slot(g_sessions, id);
+        if (s && s->vdev) return vdev_events(s->vdev);
         if (s && s->port) return port_events(s->port);
         if (s && s->capture) return capture_events(s->capture);
         return !s ? uint32_t{abi::kPollHup} : s->query && !query_done(s->query) ? 0u : events;

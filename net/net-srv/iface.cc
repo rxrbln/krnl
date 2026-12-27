@@ -294,17 +294,20 @@ void link_changed(Iface* ifc) {
         ifc->rs_left = 0;
         return;
     }
-    Ip ll;
-    ll.b[0] = 0xFE, ll.b[1] = 0x80;
-    (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
-    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
-    ifc->rs_left = kTries;
-    ifc->rs_at = g_now;
-    if (ifc->use_dhcp) dhcp_start(ifc);
+    if (ifc->ether()) {
+        Ip ll;
+        ll.b[0] = 0xFE, ll.b[1] = 0x80;
+        (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
+        for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
+        ifc->rs_left = kTries;
+        ifc->rs_at = g_now;
+        if (ifc->use_dhcp) dhcp_start(ifc);
+    }
     wake_at(g_now);
 }
 
 void iface_input(Iface* ifc, const uint8_t* frame, size_t len) { local_input(ifc, frame, len, false); }
+void iface_frame_input(Iface* ifc, const uint8_t* frame, size_t len) { frame_input(ifc, frame, len, false); }
 
 void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow) {
     if (ifc->parent) {
@@ -320,6 +323,7 @@ void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow) {
     ++ifc->tx_frames;
     ifc->tx_bytes += len;
     if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
+    if (ifc->vdev) return vdev_l2_tx(ifc, frame, len);
     if (flow.valid) bond_tx(ifc->bond, frame, len, flow);
     else ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
 }
@@ -327,6 +331,11 @@ void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow) {
 // Only the first and last users change the device. A failed reset must
 // never extend the lifetime of a reader or expose extra frames to its peers.
 int32_t iface_promisc(Iface* ifc, bool on) {
+    if (ifc->kind == IfKind::kTap || ifc->kind == IfKind::kVeth) {
+        if (on) ++ifc->promisc_readers;
+        else if (ifc->promisc_readers) --ifc->promisc_readers;
+        return abi::kErrOk;
+    }
     if (!ifc->nic || !ifc->nic->set_promisc) return abi::kErrNotImpl;
     if (on ? ifc->promisc_readers == 0 : ifc->promisc_readers == 1) {
         const int32_t rc = ifc->nic->set_promisc(ifc->nic, g_ring, on);
@@ -439,6 +448,7 @@ bool iface_remove(Iface* ifc) {
     route_drop(ifc, nullptr);
     wg_detach(ifc);
     wg_free(ifc);
+    vdev_detach(ifc);
     if (ifc->bond) {
         if (ifc->bond->lacp && ifc->up)
             for (Iface* port : ifc->bond->ports) lacp_withdraw(port);
@@ -534,7 +544,7 @@ void iface_drop(Iface* ifc, Origin origin) {
 }
 
 void iface_set_up(Iface* ifc, bool up) {
-    if (!ifc->ether() || ifc->up == up) return;
+    if ((!ifc->ether() && ifc->kind != IfKind::kTun) || ifc->up == up) return;
     if (!up) {
         dhcp_stop(ifc);
         if (ifc->bond && ifc->bond->lacp)
@@ -561,6 +571,7 @@ void iface_set_up(Iface* ifc, bool up) {
     }
     if (ifc->bond && ifc->bond->lacp) lacp_update(ifc);
     link_changed(ifc);
+    if (ifc->kind == IfKind::kVeth) vdev_veth_link(ifc);
 }
 
 bool iface_configuring() {
@@ -601,7 +612,9 @@ void ifaces_timers() {
 bool poll_all() {
     bool more = false;
     for (Iface* i : g_ifaces) if (i->nic && !i->nic->pm_suspended && !i->bond) more |= poll_nic(i);
-    return poll_loopback() || more;
+    more |= poll_loopback();
+    more |= veth_poll();
+    return more;
 }
 
 void tx_kick_all() {
@@ -610,7 +623,7 @@ void tx_kick_all() {
 }
 
 bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
-    bool irq = false, hot = false, pending = g_loop_head != nullptr;
+    bool irq = false, hot = false, pending = g_loop_head != nullptr || veth_pending();
     const uint32_t* event = nullptr; // all adapters of the USB service share it
     uint32_t seen = 0;
     for (const Iface* i : g_ifaces) {
@@ -674,6 +687,7 @@ bool link_broadcast(const Iface* ifc, const Ip& ip) {
 
 bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len, BondFlow flow) {
     if (ifc->tunnel) return wg_output(ifc, pkt, len);
+    if (ifc->kind == IfKind::kTun) return vdev_tun_tx(ifc, pkt, len);
     const bool v4 = (pkt[0] >> 4) == 4;
     if (!ifc->ether()) {
         Packet* p = keep_packet(pkt, len, flow);

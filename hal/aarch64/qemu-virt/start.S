@@ -454,3 +454,281 @@ hal_reboot_start:
     mov x3, xzr
     br x6
 hal_reboot_end:
+
+/*
+ * S3 Suspend-to-RAM and S4 Hibernation assembly helpers (SuspendContextA64):
+ *   0x00..0x58: x19..x30
+ *   0x60: sp, 0x68: daif
+ *   0x70: mair_el1, 0x78: tcr_el1
+ *   0x80: ttbr0_el1, 0x88: ttbr1_el1
+ *   0x90: cpacr_el1, 0x98: vbar_el1
+ *   0xA0: tpidr_el1, 0xA8: cntkctl_el1
+ *   0xB0: sctlr_el1, 0xB8: tpidr_el0
+ *   0xC0: resumed_el2, 0xC8: reserved
+ */
+.section .text.boot, "ax"
+.global hal_s3_resume_phys
+/* Entry from PSCI SYSTEM_SUSPEND / CPU_SUSPEND (EL2 or EL1, MMU off): x0 = ctx_pa */
+hal_s3_resume_phys:
+    enter_el1
+    ldp  x9,  x10, [x0, #0x70]      /* mair_el1, tcr_el1 */
+    msr  mair_el1, x9
+    msr  tcr_el1,  x10
+    adrp x2,  boot_l1
+    add  x2,  x2,  :lo12:boot_l1    /* temporary identity TTBR0_EL1 */
+    ldr  x10, [x0, #0x88]           /* saved ttbr1_el1 */
+    msr  ttbr0_el1, x2
+    msr  ttbr1_el1, x10
+    tlbi vmalle1
+    ic   iallu
+    dsb  nsh
+    isb
+    ldr  x9,  [x0, #0xB0]           /* saved sctlr_el1 */
+    msr  sctlr_el1, x9
+    isb
+    ldr  x1,  =hal_s3_resume_hi
+    br   x1
+
+.section .rodata, "a"
+.align 3
+.global hal_s3_resume_phys_pa
+hal_s3_resume_phys_pa:
+    .quad hal_s3_resume_phys
+.global hal_kernel_phys_start_pa
+hal_kernel_phys_start_pa:
+    .quad _kernel_phys_start
+.global hal_boot_data_start_pa
+hal_boot_data_start_pa:
+    .quad _boot_data_start
+.global hal_boot_data_end_pa
+hal_boot_data_end_pa:
+    .quad _boot_data_end
+
+.section .text, "ax"
+.global hal_s3_psci_enter
+/*
+ * int64_t hal_s3_psci_enter(SuspendContextA64* ctx, uint64_t ctx_pa,
+ *                           uint64_t psci_func, uint64_t arg1, bool smc);
+ */
+hal_s3_psci_enter:
+    stp  x19, x20, [x0, #0x00]
+    stp  x21, x22, [x0, #0x10]
+    stp  x23, x24, [x0, #0x20]
+    stp  x25, x26, [x0, #0x30]
+    stp  x27, x28, [x0, #0x40]
+    stp  x29, x30, [x0, #0x50]
+    mov  x9,  sp
+    mrs  x10, daif
+    stp  x9,  x10, [x0, #0x60]
+    mrs  x9,  mair_el1
+    mrs  x10, tcr_el1
+    stp  x9,  x10, [x0, #0x70]
+    mrs  x9,  ttbr0_el1
+    mrs  x10, ttbr1_el1
+    stp  x9,  x10, [x0, #0x80]
+    mrs  x9,  cpacr_el1
+    mrs  x10, vbar_el1
+    stp  x9,  x10, [x0, #0x90]
+    mrs  x9,  tpidr_el1
+    mrs  x10, cntkctl_el1
+    stp  x9,  x10, [x0, #0xA0]
+    mrs  x9,  sctlr_el1
+    mrs  x10, tpidr_el0
+    stp  x9,  x10, [x0, #0xB0]
+    stp  xzr, xzr, [x0, #0xC0]
+    /* Clean saved context to PoC so hal_s3_resume_phys reads it with caches off. */
+    add  x10, x0,  #0xD0
+    mov  x9,  x0
+1:  dc   cvac, x9
+    add  x9,  x9,  #16
+    cmp  x9,  x10
+    b.lo 1b
+    dsb  sy
+
+    adrp x9,  hal_s3_resume_phys_pa
+    ldr  x9,  [x9, :lo12:hal_s3_resume_phys_pa]
+    mov  x10, x4                    /* smc flag */
+    mov  x11, x1                    /* ctx_pa */
+    mov  x0,  x2                    /* psci_func */
+    and  x12, x2,  #0xFF
+    cmp  x12, #0x0E                 /* kSystemSuspend (0xC400000E) */
+    b.eq 2f
+    mov  x1,  x3                    /* power_state for CPU_SUSPEND */
+    mov  x2,  x9                    /* entry_pa */
+    mov  x3,  x11                   /* ctx_pa */
+    b    3f
+2:  mov  x1,  x9                    /* entry_pa for SYSTEM_SUSPEND */
+    mov  x2,  x11                   /* ctx_pa */
+    mov  x3,  xzr
+3:  tbnz w10, #0, 4f
+    hvc  #0
+    ret
+4:  smc  #0
+    ret
+
+hal_s3_resume_hi:
+    mov  x1,  #0xFFFF000000000000
+    orr  x0,  x0,  x1               /* ctx_pa -> higher-half VA */
+    str  x19, [x0, #0xC0]           /* record resumed_el2 */
+    ldr  x9,  [x0, #0x80]           /* saved ttbr0_el1 */
+    msr  ttbr0_el1, x9
+    isb
+    tlbi vmalle1
+    dsb  ish
+    isb
+    ldp  x9,  x10, [x0, #0x90]      /* cpacr_el1, vbar_el1 */
+    msr  cpacr_el1, x9
+    msr  vbar_el1,  x10
+    ldp  x9,  x10, [x0, #0xA0]      /* tpidr_el1, cntkctl_el1 */
+    msr  tpidr_el1, x9
+    msr  cntkctl_el1, x10
+    ldr  x9,  [x0, #0xB8]           /* tpidr_el0 */
+    msr  tpidr_el0, x9
+    msr  mdscr_el1, xzr
+    isb
+    ldr  x9,  [x0, #0x60]           /* sp */
+    mov  sp,  x9
+    msr  daifset, #0xf
+    ldp  x19, x20, [x0, #0x00]
+    ldp  x21, x22, [x0, #0x10]
+    ldp  x23, x24, [x0, #0x20]
+    ldp  x25, x26, [x0, #0x30]
+    ldp  x27, x28, [x0, #0x40]
+    ldp  x29, x30, [x0, #0x50]
+    mov  x0,  #0
+    ret
+
+/*
+ * int32_t hal_s4_snapshot_enter(SuspendContextA64* ctx):
+ *   Returns 0 when capturing the snapshot, 1 when resumed from disk via hal_s4_resume_entry.
+ */
+.global hal_s4_snapshot_enter
+.global hal_s4_resume_entry
+hal_s4_snapshot_enter:
+    stp  x19, x20, [x0, #0x00]
+    stp  x21, x22, [x0, #0x10]
+    stp  x23, x24, [x0, #0x20]
+    stp  x25, x26, [x0, #0x30]
+    stp  x27, x28, [x0, #0x40]
+    stp  x29, x30, [x0, #0x50]
+    mov  x9,  sp
+    mrs  x10, daif
+    stp  x9,  x10, [x0, #0x60]
+    mrs  x9,  mair_el1
+    mrs  x10, tcr_el1
+    stp  x9,  x10, [x0, #0x70]
+    mrs  x9,  ttbr0_el1
+    mrs  x10, ttbr1_el1
+    stp  x9,  x10, [x0, #0x80]
+    mrs  x9,  cpacr_el1
+    mrs  x10, vbar_el1
+    stp  x9,  x10, [x0, #0x90]
+    mrs  x9,  tpidr_el1
+    mrs  x10, cntkctl_el1
+    stp  x9,  x10, [x0, #0xA0]
+    mrs  x9,  sctlr_el1
+    mrs  x10, tpidr_el0
+    stp  x9,  x10, [x0, #0xB0]
+    mov  x0,  #0
+    ret
+
+hal_s4_resume_entry:
+    msr  daifset, #0xf
+    ldp  x9,  x10, [x0, #0x70]      /* mair_el1, tcr_el1 */
+    msr  mair_el1, x9
+    msr  tcr_el1,  x10
+    ldp  x9,  x10, [x0, #0x80]      /* ttbr0_el1, ttbr1_el1 */
+    msr  ttbr0_el1, x9
+    msr  ttbr1_el1, x10
+    ldp  x9,  x10, [x0, #0x90]      /* cpacr_el1, vbar_el1 */
+    msr  cpacr_el1, x9
+    msr  vbar_el1,  x10
+    ldp  x9,  x10, [x0, #0xA0]      /* tpidr_el1, cntkctl_el1 */
+    msr  tpidr_el1, x9
+    msr  cntkctl_el1, x10
+    ldp  x9,  x10, [x0, #0xB0]      /* sctlr_el1, tpidr_el0 */
+    msr  tpidr_el0, x10
+    msr  mdscr_el1, xzr
+    isb
+    msr  sctlr_el1, x9
+    isb
+    tlbi vmalle1
+    ic   iallu
+    dsb  ish
+    isb
+    ldr  x9,  [x0, #0x60]           /* sp */
+    mov  sp,  x9
+    ldp  x19, x20, [x0, #0x00]
+    ldp  x21, x22, [x0, #0x10]
+    ldp  x23, x24, [x0, #0x20]
+    ldp  x25, x26, [x0, #0x30]
+    ldp  x27, x28, [x0, #0x40]
+    ldp  x29, x30, [x0, #0x50]
+    mov  x0,  #1
+    ret
+
+/*
+ * Position-independent S4 page-copy restore trampoline copied to safe_pt_pas[0].
+ * Runs identity-mapped via TTBR0_EL1 = safe_pt_pas[2] with mailbox at +0xF00:
+ *   0x00: ops_pa, 0x08: op_count, 0x10: scratch_pa (replaces 0x9000),
+ *   0x18: resume_cr3 (TTBR1_EL1), 0x20: resume_entry, 0x28: resume_ctx.
+ */
+.balign 16
+.global hal_s4_restore_trampoline_start, hal_s4_restore_trampoline_end
+hal_s4_restore_trampoline_start:
+    msr  daifset, #0xf
+    adr  x10, hal_s4_restore_trampoline_start
+    add  x10, x10, #0xF00
+    ldp  x11, x12, [x10, #0x00]     /* x11 = ops_pa, x12 = op_count */
+    ldr  x13, [x10, #0x10]          /* x13 = scratch_pa */
+    mov  x16, #0x9000               /* kS4ScratchPa sentinel */
+    mrs  x17, ctr_el0
+    ubfx x17, x17, #16, #4
+    mov  x9,  #4
+    lsl  x17, x9,  x17              /* D-cache line size */
+.Ls4_a64_loop:
+    cbz  x12, .Ls4_a64_done
+    ldp  x14, x15, [x11]            /* x14 = src_pa, x15 = dst_pa */
+    cmn  x15, #1
+    b.eq .Ls4_a64_chain
+    cmp  x14, x16
+    csel x14, x13, x14, eq
+    cmp  x15, x16
+    csel x15, x13, x15, eq
+    mov  x4,  x15
+    add  x5,  x15, #4096
+    cbz  x14, .Ls4_a64_zero
+.Ls4_a64_copy:
+    ldp  x0,  x1,  [x14], #16
+    stp  x0,  x1,  [x15], #16
+    cmp  x15, x5
+    b.lo .Ls4_a64_copy
+    b    .Ls4_a64_clean
+.Ls4_a64_zero:
+    stp  xzr, xzr, [x15], #16
+    cmp  x15, x5
+    b.lo .Ls4_a64_zero
+.Ls4_a64_clean:
+    dc   cvau, x4
+    add  x4,  x4,  x17
+    cmp  x4,  x5
+    b.lo .Ls4_a64_clean
+    add  x11, x11, #16
+    sub  x12, x12, #1
+    b    .Ls4_a64_loop
+.Ls4_a64_chain:
+    mov  x11, x14
+    b    .Ls4_a64_loop
+.Ls4_a64_done:
+    dsb  ish
+    ldr  x14, [x10, #0x18]          /* resume_cr3 (Boot #1 TTBR1_EL1) */
+    msr  ttbr1_el1, x14
+    isb
+    tlbi vmalle1
+    ic   iallu
+    dsb  ish
+    isb
+    ldr  x0,  [x10, #0x28]          /* resume_ctx */
+    ldr  x1,  [x10, #0x20]          /* resume_entry */
+    br   x1
+hal_s4_restore_trampoline_end:

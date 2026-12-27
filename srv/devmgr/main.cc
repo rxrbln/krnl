@@ -978,6 +978,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             } else if (usr::starts_with(cmd, clen, "autospawn ")) {
                 reply_rc = autospawn_by_role(ring, reg, cmd + 10, msg.client_caps, super_for);
+            } else if (usr::starts_with(cmd, clen, "rescan")) {
+                spawn_request = false;
+                const int32_t pfd = usr::open(ring, "/dev/pci", abi::kOpenWrite);
+                if (pfd >= 0) {
+                    (void)usr::write(ring, static_cast<uint32_t>(pfd), "rescan\n", 7u);
+                    (void)usr::close(ring, static_cast<uint32_t>(pfd));
+                }
+                scanned = true;
+                reg.scanned_ext2 = false;
+                scan_and_bind(ring, reg, report, acpi);
             } else {
                 spawn_request = false;
                 scanned = true;

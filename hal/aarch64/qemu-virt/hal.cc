@@ -47,18 +47,28 @@
 
 extern "C" {
 
+extern char _kernel_start[];
+extern char _data_start[];
 extern char _kernel_end[];
 void hal_vectors();
 #ifdef KRNL_APPLE_SILICON
 void hal_apple_vectors();
 #endif
-extern "C" const uint64_t hal_secondary_start_pa;
+extern const uint64_t hal_secondary_start_pa;
+extern const uint64_t hal_kernel_phys_start_pa;
+extern const uint64_t hal_boot_data_start_pa;
+extern const uint64_t hal_boot_data_end_pa;
 #ifdef KRNL_RASPI
-extern "C" const uint64_t hal_raspi_spin_entry_pa;
-extern "C" const uint64_t hal_raspi_cpu_pa_addr;
-extern "C" const uint64_t hal_boot_l0_pa;
+extern const uint64_t hal_raspi_spin_entry_pa;
+extern const uint64_t hal_raspi_cpu_pa_addr;
+extern const uint64_t hal_boot_l0_pa;
 #endif
 int64_t hal_psci_suspend(uint64_t function, uint64_t state, void* context, bool smc);
+int64_t hal_s3_psci_enter(void* ctx, uint64_t ctx_pa, uint64_t psci_func, uint64_t arg1, bool smc);
+int32_t hal_s4_snapshot_enter(void* ctx);
+void hal_s4_resume_entry();
+extern const uint8_t hal_s4_restore_trampoline_start[];
+extern const uint8_t hal_s4_restore_trampoline_end[];
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame);
 }
 
@@ -215,6 +225,7 @@ constexpr uint32_t kLocalIrqs = (1u << kIpiSgi) | (1u << kTimerIrq);
 constexpr uint32_t kUartIrq = kPine ? 32 : kRk3326 ? 49 : 33;
 
 hal::arm::Gic g_gic;
+uintptr_t g_gicd_base = 0;
 // What the firmware tells of the GIC's virtualization: GICH_* and GICV_* of a GICv2, and the maintenance interrupt (0: none)
 uint64_t g_gic_control = 0, g_gic_virtual_cpu = 0;
 uint32_t g_gic_maintenance = 0;
@@ -248,6 +259,8 @@ struct alignas(64) Cpu {
     hal::TaskContext* ctx;
     bool stepping; // MDSCR_EL1.SS
     bool el2;      // started in EL2, which keeps the stub that runs guests
+    bool started;  // brought online via cpu_start
+    volatile uint32_t ap_entered;
     void* guest;   // the vCPU whose translations the TLB holds
     hal::arm::GicCpu gic;
     hal::CpuTopology topo;
@@ -467,7 +480,8 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
         hal::fdt::DiscoveredIntc intc{};
         if (hal::fdt::discover_intc(fdt, intc) && intc.kind == hal::fdt::IntcKind::kGicV2 &&
             intc.base0 != 0 && intc.base1 != 0) {
-            g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(intc.base0),
+            g_gicd_base = kDirectBase + static_cast<uintptr_t>(intc.base0);
+            g_gic.set_v2(g_gicd_base,
                          kDirectBase + static_cast<uintptr_t>(intc.base1));
         }
         bool found_virtio = false;
@@ -485,7 +499,8 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             if (gic_v3) {
                 uint64_t addr = 0, size = 0;
                 if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
-                g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(addr));
+                g_gicd_base = kDirectBase + static_cast<uintptr_t>(addr);
+                g_gic.set_v3(g_gicd_base);
                 for (uint32_t i = 1; i <= n.redist_regions && n.get_reg_phys(i, addr, size); ++i) {
                     (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(addr), size);
                 }
@@ -1088,12 +1103,14 @@ bool discover_acpi(uintptr_t blob_pa, const hal::fdt::FdtView* fdt) {
     }
     if (g_acpi.gicd_base != 0) {
         if (g_acpi.gic_version >= 3u && g_acpi.gicr_count > 0) {
-            g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base));
+            g_gicd_base = kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base);
+            g_gic.set_v3(g_gicd_base);
             for (uint32_t i = 0; i < g_acpi.gicr_count; ++i) {
                 (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(g_acpi.gicr_base[i]), g_acpi.gicr_size[i]);
             }
         } else if (g_acpi.gicc_base != 0) {
-            g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base),
+            g_gicd_base = kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base);
+            g_gic.set_v2(g_gicd_base,
                          kDirectBase + static_cast<uintptr_t>(g_acpi.gicc_base));
             g_gic_control = g_acpi.gich_base, g_gic_virtual_cpu = g_acpi.gicv_base;
         }
@@ -1543,11 +1560,16 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
         auto* spin = reinterpret_cast<volatile uint64_t*>(kDirectBase + (c.release_addr ? c.release_addr : (0xD8u + core * 8u)));
         *spin = hal_raspi_spin_entry_pa;
         asm volatile("dc cvac, %0; dc cvac, %1; dsb sy; sev" : : "r"(slot), "r"(spin) : "memory");
+        c.started = true;
         return nullptr;
     }
 #endif
     const int64_t rc = g_psci.call(hal::psci::kCpuOn, c.hw_id, hal_secondary_start_pa, ptr_phys(&c));
-    return rc == 0 ? nullptr : "refused by PSCI CPU_ON";
+    if (rc == 0) {
+        c.started = true;
+        return nullptr;
+    }
+    return "refused by PSCI CPU_ON";
 }
 
 void ipi_send(hal::CpuId target_cpu) {
@@ -1568,7 +1590,15 @@ void ipi_send(hal::CpuId target_cpu) {
     if (g_cpu.has(target_cpu)) g_gic.send_sgi(g_cpu[target_cpu].gic, kIpiSgi);
 }
 
-[[noreturn]] void halt() { for (;;) asm volatile("wfe"); }
+[[noreturn]] void halt() {
+    uint64_t tpidr = 0;
+    asm volatile("mrs %0, tpidr_el1" : "=r"(tpidr));
+    if (tpidr != 0 && reinterpret_cast<Cpu*>(tpidr)->id != 0) {
+        asm volatile("msr daifset, #0xf; msr cntp_ctl_el0, xzr; dsb sy; isb" ::: "memory");
+        if (g_psci.available()) (void)g_psci.cpu_off();
+    }
+    for (;;) asm volatile("wfe");
+}
 
 [[noreturn]] void cpu_idle() {
 #ifdef KRNL_APPLE_SILICON
@@ -1628,6 +1658,325 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
 [[noreturn]] void shutdown() {
     (void)g_psci.call(hal::psci::kSystemOff);
     halt();
+}
+
+struct alignas(64) SuspendContextA64 {
+    uint64_t x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30;
+    uint64_t sp, daif;
+    uint64_t mair_el1, tcr_el1;
+    uint64_t ttbr0_el1, ttbr1_el1;
+    uint64_t cpacr_el1, vbar_el1;
+    uint64_t tpidr_el1, cntkctl_el1;
+    uint64_t sctlr_el1, tpidr_el0;
+    uint64_t resumed_el2, reserved;
+};
+static_assert(offsetof(SuspendContextA64, sp) == 0x60 && offsetof(SuspendContextA64, ttbr0_el1) == 0x80 &&
+              offsetof(SuspendContextA64, sctlr_el1) == 0xB0 && offsetof(SuspendContextA64, resumed_el2) == 0xC0);
+
+SuspendContextA64 g_s3_ctx{};
+SuspendContextA64 g_s4_ctx{};
+
+struct GicSuspendState {
+    uint32_t isenabler[32]{};
+    uint32_t icfgr[64]{};
+    uint32_t words = 0;
+
+    void save() {
+#ifdef KRNL_APPLE_SILICON
+        if (g_use_apple_aic) return;
+#endif
+#ifdef KRNL_RASPI
+        if (g_bcm_local.base) return;
+#endif
+        if (!g_gicd_base) return;
+        const uint32_t lines = g_gic.lines();
+        words = (lines + 31u) / 32u;
+        if (words > 32u) words = 32u;
+        for (uint32_t i = 1u; i < words; ++i) {
+            isenabler[i] = mmio_read32(g_gicd_base + 0x100u + i * 4u);
+        }
+        for (uint32_t i = 2u; i < words * 2u && i < 64u; ++i) {
+            icfgr[i] = mmio_read32(g_gicd_base + 0xC00u + i * 4u);
+        }
+    }
+
+    void restore() const {
+        (void)init_cpu_irqs(g_cpu[0]);
+#ifdef KRNL_APPLE_SILICON
+        if (g_use_apple_aic) return;
+#endif
+#ifdef KRNL_RASPI
+        if (g_bcm_local.base) return;
+#endif
+        if (!g_gicd_base) return;
+        g_gic.init_distributor(g_cpu[0].gic);
+        for (uint32_t i = 2u; i < words * 2u && i < 64u; ++i) {
+            mmio_write32(g_gicd_base + 0xC00u + i * 4u, icfgr[i]);
+        }
+        const uint32_t lines = g_gic.lines();
+        for (uint32_t i = 1u; i < words; ++i) {
+            const uint32_t mask = isenabler[i];
+            if (!mask) continue;
+            for (uint32_t bit = 0; bit < 32u; ++bit) {
+                if ((mask & (1u << bit)) != 0u) {
+                    const uint32_t irq = i * 32u + bit;
+                    if (irq < lines) g_gic.enable(irq, g_cpu[0].gic);
+                }
+            }
+        }
+    }
+};
+
+GicSuspendState g_gic_suspend{};
+
+void wait_secondary_cpus_off() {
+    if (!g_psci.available() || g_cpu.count() <= 1u) return;
+    const uint64_t timeout = timer_freq() / 2u; // 500 ms
+    for (uint32_t c = 1u; c < g_cpu.count(); ++c) {
+        if (!g_cpu[c].started) continue;
+        const uint64_t start = timer_now();
+        while (g_psci.affinity_info(g_cpu[c].hw_id) != static_cast<int64_t>(hal::psci::kAffinityOff)) {
+            if (timer_now() - start > timeout) break;
+            asm volatile("yield" ::: "memory");
+        }
+    }
+}
+
+void restart_secondary_cpus() {
+    if (g_cpu.count() <= 1u) return;
+    const uint64_t timeout = timer_freq() / 2u; // 500 ms
+    for (uint32_t c = 1u; c < g_cpu.count(); ++c) {
+        if (!g_cpu[c].started || !g_cpu[c].entry) continue;
+        __atomic_store_n(&g_cpu[c].ap_entered, 0u, __ATOMIC_RELEASE);
+        if (cpu_start(c, g_cpu[c].entry) == nullptr) {
+            const uint64_t start = timer_now();
+            while (__atomic_load_n(&g_cpu[c].ap_entered, __ATOMIC_ACQUIRE) == 0u &&
+                   timer_now() - start < timeout) {
+                asm volatile("yield" ::: "memory");
+            }
+        }
+    }
+}
+
+void pl031_arm_alarm(uint32_t wake_secs) {
+    if (kPine || kRaspi || kRk3326 || kAppleSilicon || wake_secs == 0u) return;
+    constexpr uintptr_t kPl031 = kDirectBase + 0x09010000ULL;
+    const uint32_t now = mmio_read32(kPl031 + 0x00u);
+    mmio_write32(kPl031 + 0x1Cu, 1u);             // RTCICR: clear stale interrupt
+    mmio_write32(kPl031 + 0x04u, now + wake_secs); // RTCMR: alarm match value
+    mmio_write32(kPl031 + 0x10u, 1u);             // RTCIMSC: unmask alarm IRQ
+}
+
+void pl031_disarm_alarm() {
+    if (kPine || kRaspi || kRk3326 || kAppleSilicon) return;
+    constexpr uintptr_t kPl031 = kDirectBase + 0x09010000ULL;
+    mmio_write32(kPl031 + 0x10u, 0u); // RTCIMSC: mask alarm IRQ
+    mmio_write32(kPl031 + 0x1Cu, 1u); // RTCICR: clear interrupt
+}
+
+void restore_bsp_after_sleep(uint64_t saved_cntp_cval, uint64_t saved_cntp_ctl,
+                             uint64_t saved_cntv_cval, uint64_t saved_cntv_ctl,
+                             uint64_t saved_cntkctl) {
+#ifdef KRNL_APPLE_SILICON
+    const uint64_t vbar = g_use_apple_aic ? reinterpret_cast<uint64_t>(&hal_apple_vectors)
+                                          : reinterpret_cast<uint64_t>(&hal_vectors);
+    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(vbar) : "memory");
+#else
+    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)) : "memory");
+#endif
+    asm volatile("msr cpacr_el1, %0; msr cntkctl_el1, %1; isb" : : "r"(3ULL << 20), "r"(saved_cntkctl) : "memory");
+    g_gic_suspend.restore();
+    asm volatile("msr cntv_cval_el0, %0; msr cntv_ctl_el0, %1" : : "r"(saved_cntv_cval), "r"(saved_cntv_ctl & 1u) : "memory");
+    asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(saved_cntp_cval), "r"(saved_cntp_ctl & 1u) : "memory");
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    aspace_switch(g_cpu[0].aspace);
+    guest_gic_cpu();
+    if (g_cpu[0].ctx) ctx_load(g_cpu[0].ctx);
+}
+
+int32_t suspend_s3(uint32_t wake_secs) {
+    if (this_cpu().id != 0) return -1;
+    asm volatile("msr daifset, #0xf; isb" ::: "memory");
+
+    wait_secondary_cpus_off();
+
+    Cpu& bsp = g_cpu[0];
+    ctx_store(bsp.ctx);
+    g_gic_suspend.save();
+
+    uint64_t saved_cntp_cval = 0, saved_cntp_ctl = 0;
+    uint64_t saved_cntv_cval = 0, saved_cntv_ctl = 0;
+    uint64_t saved_cntkctl = 2ULL;
+    asm volatile("mrs %0, cntp_cval_el0; mrs %1, cntp_ctl_el0" : "=r"(saved_cntp_cval), "=r"(saved_cntp_ctl));
+    asm volatile("mrs %0, cntv_cval_el0; mrs %1, cntv_ctl_el0" : "=r"(saved_cntv_cval), "=r"(saved_cntv_ctl));
+    asm volatile("mrs %0, cntkctl_el1" : "=r"(saved_cntkctl));
+
+    const uint64_t freq = timer_freq();
+    const uint64_t wake_deadline = wake_secs ? (timer_now() + static_cast<uint64_t>(wake_secs) * freq) : 0ULL;
+    // Clear any stale physical timer assertion, then arm wake timer if requested.
+    asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
+    if (wake_secs != 0u) {
+        pl031_arm_alarm(wake_secs);
+        asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(wake_deadline), "r"(1ULL) : "memory");
+    }
+
+    int64_t rc = hal::psci::kNotSupported;
+    bool powered_down = false;
+    if (g_psci.available() && g_psci.supports(hal::psci::kSystemSuspend)) {
+        g_s3_ctx.resumed_el2 = 0xFFFFFFFFULL;
+        rc = hal_s3_psci_enter(&g_s3_ctx, ptr_phys(&g_s3_ctx), hal::psci::kSystemSuspend, 0u, g_psci.smc);
+        if (rc == 0 && g_s3_ctx.resumed_el2 != 0xFFFFFFFFULL) {
+            powered_down = true;
+            bsp.el2 = g_s3_ctx.resumed_el2 != 0u;
+        }
+    }
+
+    if (rc != 0 && g_psci.available() &&
+        (g_psci.supports(hal::psci::kCpuSuspend) || (g_psci.version() >> 16) == 0u)) {
+        // Pick deepest advertised PSCI idle state, or standard standby state 0.
+        uint32_t param = 0u;
+        if (g_psci.count() > 1u) param = g_psci[g_psci.count() - 1u].param;
+        g_s3_ctx.resumed_el2 = 0xFFFFFFFFULL;
+        rc = hal_s3_psci_enter(&g_s3_ctx, ptr_phys(&g_s3_ctx), hal::psci::kCpuSuspend, param, g_psci.smc);
+        if (rc == 0 && g_s3_ctx.resumed_el2 != 0xFFFFFFFFULL) {
+            powered_down = true;
+            bsp.el2 = g_s3_ctx.resumed_el2 != 0u;
+        }
+    }
+
+    // Fallback to clean timed WFI wake when QEMU/firmware lacks SYSTEM_SUSPEND or returned early.
+    if (wake_secs != 0u) {
+        while (timer_now() < wake_deadline) {
+            asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(wake_deadline), "r"(1ULL) : "memory");
+            asm volatile("dsb sy; wfi" ::: "memory");
+        }
+        asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
+    } else if (rc != 0) {
+        asm volatile("dsb sy; wfi" ::: "memory");
+    }
+
+    if (wake_secs != 0u) pl031_disarm_alarm();
+    (void)powered_down;
+    restore_bsp_after_sleep(saved_cntp_cval, saved_cntp_ctl, saved_cntv_cval, saved_cntv_ctl, saved_cntkctl);
+    restart_secondary_cpus();
+    return 0;
+}
+
+uint64_t hibernate_id() {
+    uint64_t h = 0x53345F4141363400ULL | 0xAA64ULL; // "S4_AA64" + 0xAA64
+    h ^= hal_kernel_phys_start_pa * 0x9E3779B97F4A7C15ULL;
+    h ^= reinterpret_cast<uint64_t>(_kernel_start) * 0x94D049BB133111EBULL;
+    h ^= reinterpret_cast<uint64_t>(&hal_s4_resume_entry) * 0xBF58476D1CE4E5B9ULL;
+    const char* s = __DATE__ __TIME__;
+    for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 0x100000001B3ULL;
+    return h;
+}
+
+uint32_t hibernate_boot_mods(hal::MemRegion*, uint32_t) {
+    // Embedded boot modules reside at fixed addresses inside .rodata and never shift across boots.
+    return 0u;
+}
+
+int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
+    if (this_cpu().id != 0 || !cb) return -1;
+    asm volatile("msr daifset, #0xf; isb" ::: "memory");
+
+    wait_secondary_cpus_off();
+
+    Cpu& bsp = g_cpu[0];
+    ctx_store(bsp.ctx);
+    g_gic_suspend.save();
+
+    uint64_t saved_cntp_cval = 0, saved_cntp_ctl = 0;
+    uint64_t saved_cntv_cval = 0, saved_cntv_ctl = 0;
+    uint64_t saved_cntkctl = 2ULL;
+    asm volatile("mrs %0, cntp_cval_el0; mrs %1, cntp_ctl_el0" : "=r"(saved_cntp_cval), "=r"(saved_cntp_ctl));
+    asm volatile("mrs %0, cntv_cval_el0; mrs %1, cntv_ctl_el0" : "=r"(saved_cntv_cval), "=r"(saved_cntv_ctl));
+    asm volatile("mrs %0, cntkctl_el1" : "=r"(saved_cntkctl));
+
+    const int32_t resumed = hal_s4_snapshot_enter(&g_s4_ctx);
+    if (resumed == 0) {
+        hal::S4SnapshotSpec spec{};
+        spec.kernel_id = hibernate_id();
+        spec.resume_cr3 = ptr_phys(&g_direct_l0[0]);
+        spec.resume_entry = reinterpret_cast<uint64_t>(&hal_s4_resume_entry);
+        spec.resume_ctx = reinterpret_cast<uint64_t>(&g_s4_ctx);
+        auto add_range = [&](uint64_t base, uint64_t end) {
+            base &= ~4095ULL;
+            end = (end + 4095ULL) & ~4095ULL;
+            if (end <= base || spec.extra_range_count >= 96u) return;
+            spec.extra_ranges[spec.extra_range_count++] = hal::MemRegion{base, end - base, hal::kMemReserved, 0};
+        };
+        add_range(hal_boot_data_start_pa, hal_boot_data_end_pa);
+        add_range(ptr_phys(_data_start), ptr_phys(_kernel_end));
+        for (uint32_t i = 0; i < g_mem.alloc_count(); ++i) {
+            const hal::MemRegion& r = g_mem.alloc_regions()[i];
+            add_range(r.base, r.base + r.size);
+        }
+        const bool ok = cb(ctx, spec);
+        restart_secondary_cpus();
+        return ok ? 0 : -1;
+    }
+
+    // Resumed from disk via hal_s4_resume_entry!
+    restore_bsp_after_sleep(saved_cntp_cval, saved_cntp_ctl, saved_cntv_cval, saved_cntv_ctl, saved_cntkctl);
+    restart_secondary_cpus();
+    return 1;
+}
+
+[[noreturn]] void hibernate_restore(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
+                                    uint64_t resume_entry, uint64_t resume_ctx,
+                                    const uint64_t* safe_pt_pas, uint32_t safe_pt_count) {
+    asm volatile("msr daifset, #0xf; msr cntp_ctl_el0, xzr; msr cntv_ctl_el0, xzr; isb" ::: "memory");
+    wait_secondary_cpus_off();
+
+    // Stop VirtIO MMIO DMA on QEMU virt before overwriting RAM.
+    if (!kPine && !kRaspi && !kRk3326 && !kAppleSilicon) {
+        for (uint32_t id = 1u; id <= 2u; ++id) {
+            const auto base = probe_virtio_mmio(id);
+            if (base) mmio_write32(phys_ptr(base) + 0x70u, 0u);
+        }
+    }
+
+    if (!safe_pt_pas || safe_pt_count < 3u) halt();
+    const uint64_t tramp_pa = safe_pt_pas[0];
+    const uint64_t scratch_pa = safe_pt_pas[1];
+    const uint64_t safe_l1_pa = safe_pt_pas[2];
+
+    // Build a safe 39-bit identity L1 table in safe_pt_pas[2] covering RAM without touching MMIO.
+    auto* safe_l1 = reinterpret_cast<uint64_t*>(phys_ptr(safe_l1_pa));
+    for (uint32_t i = 0; i < 512u; ++i) safe_l1[i] = 0ULL;
+    const uint32_t ram_first_g = static_cast<uint32_t>(kRamBase >> 30);
+    for (uint32_t g = ram_first_g; g < 512u; ++g) {
+        if ((kRaspi || kRk3326) && g == 3u) continue; // skip SoC MMIO GiB
+        safe_l1[g] = (static_cast<uint64_t>(g) << 30) | kRamAttr;
+    }
+
+    const size_t tlen = static_cast<size_t>(hal_s4_restore_trampoline_end - hal_s4_restore_trampoline_start);
+    if (tlen > 0xF00u) halt();
+    auto* dst = reinterpret_cast<uint8_t*>(phys_ptr(tramp_pa));
+    for (size_t i = 0; i < tlen; ++i) dst[i] = hal_s4_restore_trampoline_start[i];
+
+    auto* mbox = reinterpret_cast<volatile uint64_t*>(phys_ptr(tramp_pa) + 0xF00u);
+    mbox[0] = ops_pa;
+    mbox[1] = op_count;
+    mbox[2] = scratch_pa;
+    mbox[3] = resume_cr3;
+    mbox[4] = resume_entry;
+    mbox[5] = resume_ctx;
+
+    icache_sync(tramp_pa, 4096u);
+    asm volatile("dsb ishst; msr ttbr0_el1, %0; isb; tlbi vmalle1; dsb ish; isb" : : "r"(safe_l1_pa) : "memory");
+    reinterpret_cast<void (*)()>(static_cast<uintptr_t>(tramp_pa))();
+    halt();
+}
+
+[[noreturn]] void poweroff_s4() {
+    asm volatile("msr daifset, #0xf; isb" ::: "memory");
+    wait_secondary_cpus_off();
+    shutdown();
 }
 
 [[noreturn]] void reboot() {
@@ -1839,6 +2188,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
 }
 
 extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu, uint64_t el2) {
+    __atomic_store_n(&cpu->ap_entered, 1u, __ATOMIC_RELEASE);
     set_this_cpu(*cpu);
     cpu->el2 = el2 != 0;
     // Enable the same 39-bit EL1 MMU configuration on secondary core.
@@ -1887,11 +2237,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     init_cpu_record(g_cpu[0], 0, mpidr & 0xFF00FFFFFFULL);
     set_this_cpu(g_cpu[0]);
     g_cpu[0].el2 = el2 != 0;
-    g_gic.set_v2(kDirectBase + (kPine ? 0x01c81000 : kRk3326 ? 0xff131000 : 0x08000000),
+    g_gicd_base = kDirectBase + (kPine ? 0x01c81000 : kRk3326 ? 0xff131000 : 0x08000000);
+    g_gic.set_v2(g_gicd_base,
                  kDirectBase + (kPine ? 0x01c82000 : kRk3326 ? 0xff132000 : 0x08010000));
 #ifdef KRNL_RASPI
     {
         const raspi::Board& b = *raspi::g_board;
+        g_gicd_base = b.gicd ? (kDirectBase + b.gicd) : 0u;
         g_gic.set_v2(kDirectBase + b.gicd, kDirectBase + b.gicc);
         g_uart_base = kDirectBase + b.uart;
         g_uart_irq = b.uart_irq;
@@ -2200,6 +2552,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
                    || g_apple_plat.wdt_phys != 0
 #endif
                   ) ? reboot : nullptr,
+        .suspend_s3 = suspend_s3,
+        .hibernate_id = hibernate_id,
+        .hibernate_boot_mods = hibernate_boot_mods,
+        .hibernate_snapshot = hibernate_snapshot,
+        .hibernate_restore = hibernate_restore,
+        .poweroff_s4 = poweroff_s4,
         .kexec = kexec,
         .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,

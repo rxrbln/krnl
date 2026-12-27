@@ -1,7 +1,8 @@
-// Freestanding Bluetooth userspace service (/dev/bt/hci0/{ctl,scan,status,devices,audio,gamepad})
+// Freestanding Bluetooth userspace service (/dev/bt/hci0/{ctl,scan,status,devices,audio,hfp,sco,gamepad})
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/audio.h"
 #include "abi/modinfo.h"
 #include "bt/core/bt_types.h"
 #include "bt/core/gatt.h"
@@ -20,6 +21,7 @@ KRNL_MATCH_USB_CLASS("e0:01:01");
 KRNL_MATCH_DT("brcm,bcm43438-bt");
 KRNL_MATCH_DT("bcm-bt-uart");
 #include "bt/profiles/a2dp.h"
+#include "bt/profiles/hfp.h"
 #include "bt/profiles/hid.h"
 #include "common/klog.h"
 #include "common/random.h"
@@ -151,6 +153,45 @@ enum class PendingProfile : uint8_t {
     kNone = 0,
     kHid,
     kA2dp,
+    kHfp,
+};
+
+// Simple lock-free single-threaded byte ring buffer for A2DP Sink & SCO PCM queues
+template <size_t Cap>
+struct ByteRing {
+    uint8_t buf[Cap]{};
+    size_t  head = 0;
+    size_t  tail = 0;
+    uint32_t overruns = 0;
+
+    void reset() { head = tail = 0; }
+    size_t used() const { return (head >= tail) ? (head - tail) : (Cap - tail + head); }
+    size_t space() const { return (Cap - 1u) - used(); }
+
+    size_t push(const uint8_t* data, size_t len) {
+        size_t written = 0;
+        for (size_t i = 0; i < len; ++i) {
+            const size_t next = (head + 1u) % Cap;
+            if (next == tail) {
+                // Drop oldest byte on overrun so live audio stays low-latency
+                tail = (tail + 1u) % Cap;
+                ++overruns;
+            }
+            buf[head] = data[i];
+            head = next;
+            ++written;
+        }
+        return written;
+    }
+
+    size_t pop(uint8_t* out, size_t max_len) {
+        size_t n = 0;
+        while (n < max_len && tail != head) {
+            out[n++] = buf[tail];
+            tail = (tail + 1u) % Cap;
+        }
+        return n;
+    }
 };
 
 struct BtService {
@@ -165,6 +206,11 @@ struct BtService {
     bt::GattClient      gatt{};
     bt::HidHost         hid{};
     bt::A2dpSource      a2dp{};
+    bt::A2dpSink        a2dp_sink{};
+    bt::Rfcomm          rfcomm{};
+    bt::HfpUnit         hfp{};
+    bt::CvsdCodec       cvsd{};
+    bt::MsbcFramer      msbc{};
 
     // Active profile L2CAP / HCI handles
     uint16_t hid_conn_handle = 0;
@@ -183,14 +229,43 @@ struct BtService {
     size_t   hogp_cccd_count = 0;
     size_t   hogp_cccd_idx = 0;
 
-    // A2DP L2CAP handles
+    // A2DP Source & Sink L2CAP handles
     uint16_t a2dp_conn_handle = 0;
     uint16_t a2dp_sig_cid = 0;
     uint16_t a2dp_media_cid = 0;
 
+    uint16_t a2dp_sink_conn_handle = 0;
+    uint16_t a2dp_sink_sig_cid = 0;
+    uint16_t a2dp_sink_media_cid = 0;
+    bool     a2dp_sink_listening = false;
+
+    // HFP RFCOMM & SCO handles
+    uint16_t hfp_conn_handle = 0;
+    uint16_t hfp_l2cap_cid = 0;
+    uint8_t  hfp_rfcomm_ch = 1;
+    uint16_t sco_handle = 0;
+    bool     sco_active = false;
+    uint32_t sco_tx_pkts = 0;
+    uint32_t sco_rx_pkts = 0;
+    int16_t  sco_tx_pcm[120]{};
+    size_t   sco_tx_pcm_len = 0;
+
+    // snd-srv bridge state (/dev/snd/pcmC0D0p playback & /dev/snd/pcmC0D0c capture)
+    bool     snd_bridge_enabled = true;
+    bool     snd_capture_bridge = false;
+    int32_t  snd_play_fd = -1;
+    uint32_t snd_play_rate = 0;
+    uint16_t snd_play_ch = 0;
+    int32_t  snd_cap_fd = -1;
+    uint32_t snd_bridged_frames = 0;
+    uint32_t snd_bridge_underruns = 0;
+    ByteRing<8192> sink_pcm_ring{};
+    ByteRing<4096> sco_rx_ring{};
+
     // Pending profile connect after HCI link comes up
     PendingProfile pending_profile = PendingProfile::kNone;
     bt::BdAddr     pending_addr{};
+    uint8_t        pending_hfp_ch = 1;
 
     // Optional /dev/hidctl injection fd
     int32_t  hidctl_fd = -1;
@@ -244,6 +319,27 @@ struct BtService {
         hci_cb.on_disconnected = [](void* ctx, uint16_t handle, uint8_t /*reason*/) {
             static_cast<BtService*>(ctx)->on_hci_disconnected(handle);
         };
+        hci_cb.on_sco_request = [](void* ctx, const bt::BdAddr& peer, uint8_t /*link_type*/) {
+            auto* s = static_cast<BtService*>(ctx);
+            const bool is_msbc = (s->hfp.active_codec() == bt::HfpScoCodec::kMsbc);
+            s->hci.accept_sco_connection(peer, is_msbc);
+        };
+        hci_cb.on_sco_connected = [](void* ctx, uint16_t handle, const bt::BdAddr& /*peer*/,
+                                     uint8_t /*link_type*/, uint8_t air_mode) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->sco_handle = handle;
+            s->sco_active = true;
+            s->sco_tx_pcm_len = 0;
+            s->cvsd.reset();
+            s->msbc.init();
+            s->sco_rx_ring.reset();
+            if (air_mode == 0x03u) {
+                (void)s->hfp.select_codec(bt::HfpScoCodec::kMsbc);
+            }
+        };
+        hci_cb.on_sco_rx = [](void* ctx, uint16_t handle, const uint8_t* data, size_t len) {
+            static_cast<BtService*>(ctx)->on_sco_rx(handle, data, len);
+        };
         hci.set_callbacks(hci_cb);
 
         bt::HidCallbacks hid_cb{};
@@ -288,8 +384,77 @@ struct BtService {
                 s->l2cap.disconnect(s->a2dp_media_cid);
                 s->a2dp_media_cid = 0;
             }
+            s->close_snd_capture();
+        };
+        a2dp_cb.on_state_change = [](void* ctx, bt::A2dpState /*old_st*/, bt::A2dpState new_st) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (new_st != bt::A2dpState::kStreaming) {
+                s->close_snd_capture();
+            }
         };
         a2dp.set_callbacks(a2dp_cb);
+
+        bt::A2dpSinkCallbacks sink_cb{};
+        sink_cb.ctx = this;
+        sink_cb.send_sig = [](void* ctx, const uint8_t* data, size_t len) -> bool {
+            auto* s = static_cast<BtService*>(ctx);
+            return s->a2dp_sink_sig_cid != 0 && s->l2cap.send(s->a2dp_sink_sig_cid, data, len);
+        };
+        sink_cb.on_pcm = [](void* ctx, const int16_t* pcm, size_t num_frames,
+                            uint32_t sample_rate, uint8_t channels) {
+            static_cast<BtService*>(ctx)->on_a2dp_sink_pcm(pcm, num_frames, sample_rate, channels);
+        };
+        sink_cb.close_media_channel = [](void* ctx) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (s->a2dp_sink_media_cid != 0) {
+                s->l2cap.disconnect(s->a2dp_sink_media_cid);
+                s->a2dp_sink_media_cid = 0;
+            }
+            s->close_snd_playback();
+        };
+        sink_cb.on_state_change = [](void* ctx, bt::A2dpState /*old_st*/, bt::A2dpState new_st) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (new_st != bt::A2dpState::kStreaming) {
+                s->close_snd_playback();
+            }
+        };
+        a2dp_sink.set_callbacks(sink_cb);
+
+        bt::RfcommCallbacks rf_cb{};
+        rf_cb.ctx = this;
+        rf_cb.send_l2cap = [](void* ctx, const uint8_t* data, size_t len) -> bool {
+            auto* s = static_cast<BtService*>(ctx);
+            return s->hfp_l2cap_cid != 0 && s->l2cap.send(s->hfp_l2cap_cid, data, len);
+        };
+        rf_cb.on_dlc_open = [](void* ctx, uint8_t /*dlci*/, uint8_t ch) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hfp_rfcomm_ch = ch;
+            s->hfp.start_slc();
+        };
+        rf_cb.on_dlc_data = [](void* ctx, uint8_t /*dlci*/, const uint8_t* data, size_t len) {
+            static_cast<BtService*>(ctx)->hfp.on_rfcomm_data(data, len);
+        };
+        rf_cb.on_dlc_close = [](void* ctx, uint8_t /*dlci*/) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hfp.reset();
+            s->sco_active = false;
+            s->sco_handle = 0;
+            s->close_snd_playback();
+        };
+        rfcomm.set_callbacks(rf_cb);
+
+        bt::HfpCallbacks hfp_cb{};
+        hfp_cb.ctx = this;
+        hfp_cb.send_at = [](void* ctx, const char* data, size_t len) -> bool {
+            auto* s = static_cast<BtService*>(ctx);
+            return s->rfcomm.send_data(reinterpret_cast<const uint8_t*>(data), len);
+        };
+        hfp_cb.on_codec_selected = [](void* ctx, bt::HfpScoCodec codec) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (codec == bt::HfpScoCodec::kMsbc) s->msbc.init();
+            else s->cvsd.reset();
+        };
+        hfp.set_callbacks(hfp_cb);
     }
 
     using Store = bt::BondStore;
@@ -458,6 +623,27 @@ struct BtService {
         pcm_rem_len = 0;
         a2dp.reset();
 
+        a2dp_sink_conn_handle = 0;
+        a2dp_sink_sig_cid = 0;
+        a2dp_sink_media_cid = 0;
+        a2dp_sink_listening = false;
+        a2dp_sink.reset();
+        sink_pcm_ring.reset();
+
+        hfp_conn_handle = 0;
+        hfp_l2cap_cid = 0;
+        sco_handle = 0;
+        sco_active = false;
+        sco_tx_pcm_len = 0;
+        rfcomm.reset();
+        hfp.reset();
+        cvsd.reset();
+        msbc.init();
+        sco_rx_ring.reset();
+
+        close_snd_playback();
+        close_snd_capture();
+
         pending_profile = PendingProfile::kNone;
     }
 
@@ -473,6 +659,8 @@ struct BtService {
                 start_hid_on_conn(conn);
             } else if (prof == PendingProfile::kA2dp) {
                 start_a2dp_on_conn(conn);
+            } else if (prof == PendingProfile::kHfp) {
+                start_hfp_on_conn(conn, pending_hfp_ch);
             }
         }
     }
@@ -498,7 +686,234 @@ struct BtService {
             a2dp_media_cid = 0;
             pcm_rem_len = 0;
             a2dp.reset();
+            close_snd_capture();
         }
+        if (a2dp_sink_conn_handle == handle) {
+            a2dp_sink_conn_handle = 0;
+            a2dp_sink_sig_cid = 0;
+            a2dp_sink_media_cid = 0;
+            a2dp_sink.reset();
+            close_snd_playback();
+        }
+        if (hfp_conn_handle == handle) {
+            hfp_conn_handle = 0;
+            hfp_l2cap_cid = 0;
+            rfcomm.reset();
+            hfp.reset();
+        }
+        if (sco_active && sco_handle == handle) {
+            sco_handle = 0;
+            sco_active = false;
+            sco_tx_pcm_len = 0;
+            close_snd_playback();
+        }
+    }
+
+    // --- snd-srv Audio Bridge Helpers ---
+
+    bool ensure_snd_playback(uint32_t rate, uint16_t channels) {
+        if (!ring || !snd_bridge_enabled || rate == 0u || channels == 0u) return false;
+        if (snd_play_fd >= 0 && snd_play_rate == rate && snd_play_ch == channels) return true;
+        close_snd_playback();
+        snd_play_fd = usr::p9_open(*ring, "/dev/snd/pcmC0D0p", abi::kOpenWrite);
+        if (snd_play_fd < 0) return false;
+        abi::PcmParams params{rate, channels, 16u};
+        abi::Sqe sqe = usr::make_sqe(
+            abi::OpCode::kWrite, static_cast<uint32_t>(snd_play_fd),
+            reinterpret_cast<uintptr_t>(&params), sizeof(params), 0, 320);
+        sqe.offset = abi::kPcmParams;
+        const int32_t rc = usr::ring_call(*ring, sqe);
+        if (rc < 0) {
+            close_snd_playback();
+            return false;
+        }
+        snd_play_rate = rate;
+        snd_play_ch = channels;
+        return true;
+    }
+
+    void close_snd_playback() {
+        if (snd_play_fd >= 0 && ring) {
+            usr::ring_call(*ring, usr::make_sqe(
+                abi::OpCode::kClose, static_cast<uint32_t>(snd_play_fd), 0, 0, 0, 321));
+        }
+        snd_play_fd = -1;
+        snd_play_rate = 0;
+        snd_play_ch = 0;
+    }
+
+    void bridge_pcm_to_snd(const int16_t* pcm, size_t num_frames, uint32_t rate, uint16_t channels) {
+        if (!snd_bridge_enabled || !pcm || num_frames == 0u) return;
+        if (!ensure_snd_playback(rate, channels)) {
+            ++snd_bridge_underruns;
+            return;
+        }
+        const size_t bytes = num_frames * static_cast<size_t>(channels) * 2u;
+        const int32_t rc = usr::ring_call(*ring, usr::make_sqe(
+            abi::OpCode::kWrite, static_cast<uint32_t>(snd_play_fd),
+            reinterpret_cast<uintptr_t>(pcm), static_cast<uint32_t>(bytes), 0, 322));
+        if (rc < 0) {
+            ++snd_bridge_underruns;
+            close_snd_playback();
+        } else {
+            snd_bridged_frames += static_cast<uint32_t>(num_frames);
+        }
+    }
+
+    void close_snd_capture() {
+        if (snd_cap_fd >= 0 && ring) {
+            usr::ring_call(*ring, usr::make_sqe(
+                abi::OpCode::kClose, static_cast<uint32_t>(snd_cap_fd), 0, 0, 0, 323));
+        }
+        snd_cap_fd = -1;
+    }
+
+    void poll_snd_capture_bridge() {
+        if (!snd_capture_bridge || !a2dp.is_streaming() || !ring) return;
+        if (snd_cap_fd < 0) {
+            snd_cap_fd = usr::p9_open(*ring, "/dev/snd/pcmC0D0c", abi::kOpenRead);
+            if (snd_cap_fd < 0) return;
+        }
+        int16_t cap_buf[256]{}; // 128 stereo frames
+        const int32_t got = usr::ring_call(*ring, usr::make_sqe(
+            abi::OpCode::kRead, static_cast<uint32_t>(snd_cap_fd),
+            reinterpret_cast<uintptr_t>(cap_buf), sizeof(cap_buf), 0, 324));
+        if (got > 0) {
+            const size_t frames = static_cast<size_t>(got) / 4u;
+            if (frames > 0u) (void)a2dp.write_pcm(cap_buf, frames);
+        } else if (got < 0) {
+            close_snd_capture();
+        }
+    }
+
+    void on_a2dp_sink_pcm(const int16_t* pcm, size_t num_frames, uint32_t sample_rate, uint8_t channels) {
+        if (!pcm || num_frames == 0u || channels == 0u) return;
+        const size_t bytes = num_frames * static_cast<size_t>(channels) * 2u;
+        sink_pcm_ring.push(reinterpret_cast<const uint8_t*>(pcm), bytes);
+        bridge_pcm_to_snd(pcm, num_frames, sample_rate, channels);
+    }
+
+    bool start_a2dp_sink_listen() {
+        a2dp_sink_listening = true;
+        bt::L2capCallbacks cb{};
+        cb.ctx = this;
+        cb.on_open = [](void* ctx, uint16_t cid, uint16_t handle, uint16_t /*psm*/, uint16_t remote_mtu) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (s->a2dp_sink_sig_cid == 0u) {
+                s->a2dp_sink_conn_handle = handle;
+                s->a2dp_sink_sig_cid = cid;
+                s->a2dp_sink.reset();
+            } else if (s->a2dp_sink_media_cid == 0u && s->a2dp_sink_conn_handle == handle) {
+                s->a2dp_sink_media_cid = cid;
+                s->a2dp_sink.on_media_connected(remote_mtu);
+            }
+        };
+        cb.on_data = [](void* ctx, uint16_t cid, const uint8_t* data, size_t len) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (cid == s->a2dp_sink_sig_cid) {
+                s->a2dp_sink.on_sig_pdu(data, len);
+            } else if (cid == s->a2dp_sink_media_cid) {
+                (void)s->a2dp_sink.on_media_pdu(data, len);
+            }
+        };
+        cb.on_close = [](void* ctx, uint16_t cid) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (cid == s->a2dp_sink_media_cid) {
+                s->a2dp_sink_media_cid = 0;
+                s->a2dp_sink.on_media_disconnected();
+                s->close_snd_playback();
+            } else if (cid == s->a2dp_sink_sig_cid) {
+                s->a2dp_sink_sig_cid = 0;
+                s->a2dp_sink.reset();
+                s->close_snd_playback();
+            }
+        };
+        return l2cap.register_psm(bt::kPsmAvdtp, cb);
+    }
+
+    // --- HFP Profile & SCO Audio ---
+
+    bool start_hfp_on_conn(const bt::Hci::Connection& conn, uint8_t rfcomm_ch) {
+        rfcomm.reset();
+        hfp.reset();
+        hfp_conn_handle = conn.handle;
+        hfp_rfcomm_ch = (rfcomm_ch >= 1u && rfcomm_ch <= 30u) ? rfcomm_ch : 1u;
+
+        bt::L2capCallbacks cb{};
+        cb.ctx = this;
+        cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hfp_l2cap_cid = cid;
+            s->rfcomm.connect_channel(s->hfp_rfcomm_ch);
+        };
+        cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
+            static_cast<BtService*>(ctx)->rfcomm.on_l2cap_data(data, len);
+        };
+        cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hfp_l2cap_cid = 0;
+            s->rfcomm.reset();
+            s->hfp.reset();
+        };
+        hfp_l2cap_cid = l2cap.connect(conn.handle, bt::kPsmRfcomm, bt::L2cap::kDefaultMtu, cb);
+        return hfp_l2cap_cid != 0;
+    }
+
+    void on_sco_rx(uint16_t handle, const uint8_t* data, size_t len) {
+        if (!sco_active || handle != sco_handle || !data || len == 0u) return;
+        ++sco_rx_pkts;
+        if (hfp.active_codec() == bt::HfpScoCodec::kMsbc) {
+            msbc.feed_rx(data, len, [](void* ctx, const int16_t* pcm, size_t n) {
+                auto* s = static_cast<BtService*>(ctx);
+                s->sco_rx_ring.push(reinterpret_cast<const uint8_t*>(pcm), n * 2u);
+                s->bridge_pcm_to_snd(pcm, n, 16000u, 1u);
+            }, this);
+        } else {
+            int16_t pcm[256]{};
+            const size_t n = (len < 256u) ? len : 256u;
+            const size_t decoded = cvsd.decode(data, n, pcm);
+            if (decoded > 0u) {
+                sco_rx_ring.push(reinterpret_cast<const uint8_t*>(pcm), decoded * 2u);
+                bridge_pcm_to_snd(pcm, decoded, 8000u, 1u);
+            }
+        }
+    }
+
+    int32_t handle_sco_write(const uint8_t* data, size_t len) {
+        if (!sco_active || sco_handle == 0u) return abi::kErrInval;
+        const size_t samples = len / 2u;
+        if (samples == 0u) return 0;
+
+        if (hfp.active_codec() == bt::HfpScoCodec::kMsbc) {
+            for (size_t i = 0; i < samples; ++i) {
+                const int16_t s = static_cast<int16_t>(static_cast<uint16_t>(data[i * 2u]) |
+                                                       (static_cast<uint16_t>(data[i * 2u + 1u]) << 8));
+                sco_tx_pcm[sco_tx_pcm_len++] = s;
+                if (sco_tx_pcm_len == bt::MsbcFramer::kSamplesPerPkt) {
+                    uint8_t pkt[bt::MsbcFramer::kH2PacketLen]{};
+                    if (msbc.encode_packet(sco_tx_pcm, pkt)) {
+                        if (hci.send_sco(sco_handle, pkt, sizeof(pkt))) ++sco_tx_pkts;
+                    }
+                    sco_tx_pcm_len = 0;
+                }
+            }
+        } else {
+            size_t done = 0;
+            while (done < samples) {
+                const size_t batch = (samples - done < 60u) ? (samples - done) : 60u;
+                int16_t in_pcm[60]{};
+                uint8_t out_cvsd[60]{};
+                for (size_t i = 0; i < batch; ++i) {
+                    const size_t boff = (done + i) * 2u;
+                    in_pcm[i] = static_cast<int16_t>(static_cast<uint16_t>(data[boff]) |
+                                                     (static_cast<uint16_t>(data[boff + 1u]) << 8));
+                }
+                const size_t enc = cvsd.encode(in_pcm, batch, out_cvsd);
+                if (enc > 0u && hci.send_sco(sco_handle, out_cvsd, enc)) ++sco_tx_pkts;
+                done += batch;
+            }
+        }
+        return static_cast<int32_t>(samples * 2u);
     }
 
     void inject_hidctl(const char* cmd, size_t len) {
@@ -759,11 +1174,34 @@ struct BtService {
         }
         return usr::fmt_buf(
             out, cap,
-            "adapter=hci0 driver=%s state=%s addr=%s acl_mtu=%u le=%u bonds=%u conns=%u a2dp=%s a2dp_codec=%s hid=%s hid_events=%u\n",
+            "adapter=hci0 driver=%s state=%s addr=%s acl_mtu=%u le=%u bonds=%u conns=%u "
+            "a2dp=%s a2dp_codec=%s a2dp_sink=%s snd_bridge=%u bridged_frames=%u "
+            "hfp=%s hfp_codec=%s sco=%u hid=%s hid_events=%u\n",
             transport.driver_name(), state, addr_str, static_cast<unsigned>(hci.acl_mtu()),
             hci.le_supported() ? 1u : 0u, static_cast<unsigned>(smp.bond_count()),
             active_conns, a2dp_state_name(a2dp.state()), bt::codec_name(a2dp.active_codec()),
-            hid_active ? "active" : "idle", hid_events);
+            a2dp_state_name(a2dp_sink.state()), snd_bridge_enabled ? 1u : 0u, snd_bridged_frames,
+            bt::hfp_slc_state_name(hfp.slc_state()), bt::sco_codec_name(hfp.active_codec()),
+            sco_active ? 1u : 0u, hid_active ? "active" : "idle", hid_events);
+    }
+
+    size_t format_hfp(char* out, size_t cap) const {
+        const auto& ind = hfp.indicators();
+        return usr::fmt_buf(
+            out, cap,
+            "slc=%s rfcomm_ch=%u codec=%s sco=%u sco_handle=%u "
+            "call=%u callsetup=%u callheld=%u service=%u signal=%u roam=%u batt=%u "
+            "ring=%u rings=%u caller=%s vgs=%u vgm=%u sco_rx=%u sco_tx=%u\n",
+            bt::hfp_slc_state_name(hfp.slc_state()), static_cast<unsigned>(hfp_rfcomm_ch),
+            bt::sco_codec_name(hfp.active_codec()), sco_active ? 1u : 0u,
+            static_cast<unsigned>(sco_handle),
+            static_cast<unsigned>(ind.call), static_cast<unsigned>(ind.callsetup),
+            static_cast<unsigned>(ind.callheld), static_cast<unsigned>(ind.service),
+            static_cast<unsigned>(ind.signal), static_cast<unsigned>(ind.roam),
+            static_cast<unsigned>(ind.battchg), hfp.ringing() ? 1u : 0u, hfp.ring_count(),
+            hfp.caller_id()[0] ? hfp.caller_id() : "-",
+            static_cast<unsigned>(hfp.speaker_gain()), static_cast<unsigned>(hfp.mic_gain()),
+            sco_rx_pkts, sco_tx_pkts);
     }
 
     size_t format_scan(char* out, size_t cap) const {
@@ -933,6 +1371,27 @@ struct BtService {
         if (eq_str(s, len, "a2dp stop")) {
             return a2dp.send_close();
         }
+        if (eq_str(s, len, "a2dp sink listen")) {
+            return start_a2dp_sink_listen();
+        }
+        if (eq_str(s, len, "a2dp bridge on")) {
+            snd_bridge_enabled = true;
+            return true;
+        }
+        if (eq_str(s, len, "a2dp bridge off")) {
+            snd_bridge_enabled = false;
+            close_snd_playback();
+            return true;
+        }
+        if (eq_str(s, len, "a2dp capture on")) {
+            snd_capture_bridge = true;
+            return true;
+        }
+        if (eq_str(s, len, "a2dp capture off")) {
+            snd_capture_bridge = false;
+            close_snd_capture();
+            return true;
+        }
         if (starts_with(s, len, "a2dp ")) {
             bt::BdAddr addr{};
             if (len < 5u + 17u || !bt::parse_bdaddr(s + 5, addr)) return false;
@@ -960,6 +1419,82 @@ struct BtService {
             pending_profile = PendingProfile::kA2dp;
             pending_addr = addr;
             return hci.create_connection(addr);
+        }
+        if (starts_with(s, len, "hfp ")) {
+            const char* sub = s + 4;
+            const size_t slen = len - 4u;
+            bt::BdAddr addr{};
+            if (slen >= 17u && bt::parse_bdaddr(sub, addr)) {
+                uint8_t ch = 1;
+                size_t pos = 17u;
+                while (pos < slen && (sub[pos] == ' ' || sub[pos] == '\t')) ++pos;
+                if (pos < slen && sub[pos] >= '0' && sub[pos] <= '9') {
+                    uint32_t v = 0;
+                    while (pos < slen && sub[pos] >= '0' && sub[pos] <= '9') {
+                        v = v * 10u + static_cast<uint32_t>(sub[pos++] - '0');
+                    }
+                    if (v >= 1u && v <= 30u) ch = static_cast<uint8_t>(v);
+                }
+                const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+                if (c) return start_hfp_on_conn(*c, ch);
+                pending_profile = PendingProfile::kHfp;
+                pending_addr = addr;
+                pending_hfp_ch = ch;
+                return hci.create_connection(addr);
+            }
+            return handle_hfp_cmd(sub, slen);
+        }
+        return false;
+    }
+
+    bool handle_hfp_cmd(const char* raw, size_t raw_len) {
+        size_t len = raw_len;
+        while (len > 0 && (raw[len - 1] == '\n' || raw[len - 1] == '\r' || raw[len - 1] == ' ' || raw[len - 1] == '\t')) --len;
+        size_t start = 0;
+        while (start < len && (raw[start] == ' ' || raw[start] == '\t')) ++start;
+        const char* s = raw + start;
+        len -= start;
+        if (len == 0) return true;
+
+        if (eq_str(s, len, "answer")) return hfp.answer();
+        if (eq_str(s, len, "hangup")) return hfp.hangup();
+        if (eq_str(s, len, "redial")) return hfp.redial();
+        if (eq_str(s, len, "disconnect")) return rfcomm.disconnect();
+        if (starts_with(s, len, "dial ") && len > 5u) {
+            char num[48]{};
+            const size_t n = (len - 5u < sizeof(num) - 1u) ? (len - 5u) : (sizeof(num) - 1u);
+            for (size_t i = 0; i < n; ++i) num[i] = s[5u + i];
+            num[n] = '\0';
+            return hfp.dial(num);
+        }
+        if (starts_with(s, len, "vgs ") && len > 4u) {
+            uint32_t v = 0;
+            for (size_t i = 4; i < len && s[i] >= '0' && s[i] <= '9'; ++i) v = v * 10u + static_cast<uint32_t>(s[i] - '0');
+            return hfp.set_speaker_gain(static_cast<uint8_t>(v > 15u ? 15u : v));
+        }
+        if (starts_with(s, len, "vgm ") && len > 4u) {
+            uint32_t v = 0;
+            for (size_t i = 4; i < len && s[i] >= '0' && s[i] <= '9'; ++i) v = v * 10u + static_cast<uint32_t>(s[i] - '0');
+            return hfp.set_mic_gain(static_cast<uint8_t>(v > 15u ? 15u : v));
+        }
+        if (starts_with(s, len, "chld ") && len == 6u && s[5] >= '0' && s[5] <= '4') {
+            return hfp.send_chld(static_cast<uint8_t>(s[5] - '0'));
+        }
+        if (starts_with(s, len, "dtmf ") && len == 6u) {
+            return hfp.send_dtmf(s[5]);
+        }
+        if (eq_str(s, len, "sco") || eq_str(s, len, "sco cvsd") || eq_str(s, len, "sco msbc")) {
+            if (hfp_conn_handle == 0u) return false;
+            const bool want_msbc = eq_str(s, len, "sco msbc") ||
+                                   (eq_str(s, len, "sco") && hfp.active_codec() == bt::HfpScoCodec::kMsbc);
+            return hci.setup_sco_connection(hfp_conn_handle, want_msbc);
+        }
+        if (starts_with(s, len, "at ") && len > 3u) {
+            char cmd[128]{};
+            const size_t n = (len - 3u < sizeof(cmd) - 2u) ? (len - 3u) : (sizeof(cmd) - 2u);
+            for (size_t i = 0; i < n; ++i) cmd[i] = s[3u + i];
+            cmd[n] = '\r';
+            return hfp.send_raw_at(cmd, n + 1u);
         }
         return false;
     }
@@ -1031,6 +1566,8 @@ enum BtVfsNode : uint32_t {
     kNodeDevices = 6, // /bt/hci0/devices
     kNodeAudio   = 7, // /bt/hci0/audio
     kNodeGamepad = 8, // /bt/hci0/gamepad
+    kNodeHfp     = 9, // /bt/hci0/hfp
+    kNodeSco     = 10, // /bt/hci0/sco
 };
 
 BtVfsNode lookup_bt_node(const char* p, size_t n) {
@@ -1044,6 +1581,8 @@ BtVfsNode lookup_bt_node(const char* p, size_t n) {
     if (eq_str(p, n, "hci0/devices")) return kNodeDevices;
     if (eq_str(p, n, "hci0/gamepad")) return kNodeGamepad;
     if (eq_str(p, n, "hci0/audio")) return kNodeAudio;
+    if (eq_str(p, n, "hci0/hfp")) return kNodeHfp;
+    if (eq_str(p, n, "hci0/sco")) return kNodeSco;
     return kNodeNone;
 }
 
@@ -1120,6 +1659,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         g_bt.maintain_bonds();
+        g_bt.poll_snd_capture_bridge();
         abi::Sqe recv = usr::make_sqe(
             abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
             reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 210);
@@ -1192,7 +1732,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kRootList, sizeof(kRootList) - 1, msg.file_offset, buf, msg.len));
             } else if (node == kNodeHciDir) {
-                static constexpr char kHciList[] = "audio\0ctl\0devices\0gamepad\0scan\0status";
+                static constexpr char kHciList[] = "audio\0ctl\0devices\0gamepad\0hfp\0scan\0sco\0status";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kHciList, sizeof(kHciList) - 1, msg.file_offset, buf, msg.len));
             } else if (node == kNodeGamepad) {
@@ -1201,6 +1741,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (node == kNodeStatus) {
                 const size_t n = g_bt.format_status(g_bt.text_buf, sizeof(g_bt.text_buf));
                 reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
+            } else if (node == kNodeHfp) {
+                const size_t n = g_bt.format_hfp(g_bt.text_buf, sizeof(g_bt.text_buf));
+                reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
+            } else if (node == kNodeAudio) {
+                reply_code = static_cast<int32_t>(
+                    g_bt.sink_pcm_ring.pop(reinterpret_cast<uint8_t*>(buf), msg.len));
+            } else if (node == kNodeSco) {
+                reply_code = static_cast<int32_t>(
+                    g_bt.sco_rx_ring.pop(reinterpret_cast<uint8_t*>(buf), msg.len));
             } else if (node == kNodeScan) {
                 const size_t n = g_bt.format_scan(g_bt.text_buf, sizeof(g_bt.text_buf));
                 reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
@@ -1211,7 +1760,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 static constexpr char kUsage[] =
                     "cmds: scan [classic|ble|stop], connect [le] <addr>, disconnect <addr>, "
                     "pair <addr>, pin <pin>, unpair <addr>, hid <addr>, xbox <addr>, "
-                    "a2dp <addr> [auto|aptxhd|aptx|sbc]|start|suspend|stop\n";
+                    "a2dp <addr> [auto|aptxhd|aptx|sbc]|start|suspend|stop|sink listen|bridge on|off|capture on|off, "
+                    "hfp <addr> [ch]|answer|hangup|dial <num>|redial|vgs <0..15>|vgm <0..15>|sco [cvsd|msbc]|disconnect\n";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kUsage, sizeof(kUsage) - 1, msg.file_offset, buf, msg.len));
             } else {
@@ -1226,6 +1776,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                  : abi::kErrInval;
             } else if (node == kNodeAudio) {
                 reply_code = g_bt.handle_audio_write(reinterpret_cast<const uint8_t*>(buf), msg.len);
+            } else if (node == kNodeHfp) {
+                reply_code = !abi::client_root(msg) ? abi::kErrPerm : g_bt.handle_hfp_cmd(buf, msg.len)
+                                 ? static_cast<int32_t>(msg.len)
+                                 : abi::kErrInval;
+            } else if (node == kNodeSco) {
+                reply_code = g_bt.handle_sco_write(reinterpret_cast<const uint8_t*>(buf), msg.len);
             } else {
                 reply_code = abi::kErrPerm;
             }

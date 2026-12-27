@@ -104,4 +104,72 @@ private:
     SpinLock& lock_;
 };
 
+// Writer-biased reader-writer spinlock for read-mostly kernel structures.
+class RwSpinLock {
+public:
+    constexpr RwSpinLock() = default;
+
+    void read_lock() {
+        for (;;) {
+            uint32_t v = __atomic_load_n(&state_, __ATOMIC_RELAXED);
+            if ((v & (kWriterActive | kWriterWaiting)) == 0u) {
+                if (__atomic_compare_exchange_n(&state_, &v, v + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            }
+            cpu_relax();
+        }
+    }
+
+    void read_unlock() {
+        __atomic_fetch_sub(&state_, 1u, __ATOMIC_RELEASE);
+    }
+
+    void write_lock() {
+        for (;;) {
+            uint32_t v = __atomic_load_n(&state_, __ATOMIC_RELAXED);
+            if ((v & kWriterActive) == 0u) {
+                if ((v & kReaderMask) == 0u) {
+                    if (__atomic_compare_exchange_n(&state_, &v, kWriterActive, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+                } else if ((v & kWriterWaiting) == 0u) {
+                    (void)__atomic_compare_exchange_n(&state_, &v, v | kWriterWaiting, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                }
+            }
+            cpu_relax();
+        }
+    }
+
+    void write_unlock() {
+        __atomic_store_n(&state_, 0u, __ATOMIC_RELEASE);
+    }
+
+    void reset() { __atomic_store_n(&state_, 0u, __ATOMIC_RELAXED); }
+
+private:
+    static constexpr uint32_t kWriterActive  = 1u << 31;
+    static constexpr uint32_t kWriterWaiting = 1u << 30;
+    static constexpr uint32_t kReaderMask    = 0x3FFFFFFFu;
+    alignas(64) mutable volatile uint32_t state_ = 0u;
+};
+
+class ReadLockGuard {
+public:
+    explicit ReadLockGuard(RwSpinLock& lock) : lock_(lock) { lock_.read_lock(); }
+    ~ReadLockGuard() { lock_.read_unlock(); }
+    ReadLockGuard(const ReadLockGuard&) = delete;
+    ReadLockGuard& operator=(const ReadLockGuard&) = delete;
+
+private:
+    RwSpinLock& lock_;
+};
+
+class WriteLockGuard {
+public:
+    explicit WriteLockGuard(RwSpinLock& lock) : lock_(lock) { lock_.write_lock(); }
+    ~WriteLockGuard() { lock_.write_unlock(); }
+    WriteLockGuard(const WriteLockGuard&) = delete;
+    WriteLockGuard& operator=(const WriteLockGuard&) = delete;
+
+private:
+    RwSpinLock& lock_;
+};
+
 } // namespace kern

@@ -124,7 +124,7 @@ bool Stream::mix(int32_t* sum, size_t frames, uint32_t gain) {
     for (int32_t have; made < frames && (have = queued()) > 0;) {
         const uint32_t off = _size.offset(_played), part = static_cast<uint32_t>(have) < _size.bytes - off ? static_cast<uint32_t>(have) : _size.bytes - off;
         size_t used = 0;
-        const size_t n = _reader.add(_mem.data() + off, part, gain, sum, frames - made, used);
+        const size_t n = _resampler.add(_mem.data() + off, part, gain, _dsp, sum, frames - made, used);
         if (!n && !used) break; // a part of a frame
         made += n, sum += n * (_channels);
         consume(static_cast<uint32_t>(used));

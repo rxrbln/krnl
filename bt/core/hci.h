@@ -27,6 +27,9 @@ constexpr uint16_t kHciOpPinCodeReqNegReply      = 0x040Eu;
 constexpr uint16_t kHciOpAuthenticationRequested = 0x0411u;
 constexpr uint16_t kHciOpSetConnEncryption       = 0x0413u;
 constexpr uint16_t kHciOpRemoteNameReq           = 0x0419u;
+constexpr uint16_t kHciOpSetupSyncConn           = 0x0428u;
+constexpr uint16_t kHciOpAcceptSyncConnReq       = 0x0429u;
+constexpr uint16_t kHciOpRejectSyncConnReq       = 0x042Au;
 constexpr uint16_t kHciOpIoCapReqReply           = 0x042Bu;
 constexpr uint16_t kHciOpUserConfirmReqReply     = 0x042Cu;
 constexpr uint16_t kHciOpUserConfirmReqNegReply  = 0x042Du;
@@ -64,6 +67,7 @@ constexpr uint8_t kHciEvtPinCodeRequest          = 0x16u;
 constexpr uint8_t kHciEvtLinkKeyRequest          = 0x17u;
 constexpr uint8_t kHciEvtLinkKeyNotification     = 0x18u;
 constexpr uint8_t kHciEvtInquiryResultWithRssi   = 0x22u;
+constexpr uint8_t kHciEvtSyncConnComplete        = 0x2Cu;
 constexpr uint8_t kHciEvtExtendedInquiryResult   = 0x2Fu;
 constexpr uint8_t kHciEvtIoCapRequest            = 0x31u;
 constexpr uint8_t kHciEvtUserConfirmRequest      = 0x33u;
@@ -132,6 +136,10 @@ public:
         void (*on_connected)(void* ctx, const Connection& conn) = nullptr;
         void (*on_disconnected)(void* ctx, uint16_t conn_handle, uint8_t reason) = nullptr;
         void (*on_acl_rx)(void* ctx, uint16_t conn_handle, const uint8_t* data, size_t len) = nullptr;
+        void (*on_sco_request)(void* ctx, const BdAddr& peer, uint8_t link_type) = nullptr;
+        void (*on_sco_connected)(void* ctx, uint16_t sco_handle, const BdAddr& peer,
+                                 uint8_t link_type, uint8_t air_mode) = nullptr;
+        void (*on_sco_rx)(void* ctx, uint16_t sco_handle, const uint8_t* data, size_t len) = nullptr;
         void* ctx = nullptr;
     };
 
@@ -196,6 +204,9 @@ public:
     bool le_create_connection_cancel();
 
     bool send_acl(uint16_t conn_handle, const uint8_t* data, size_t len);
+    bool send_sco(uint16_t sco_handle, const uint8_t* data, size_t len);
+    bool setup_sco_connection(uint16_t acl_handle, bool transparent_msbc = false);
+    bool accept_sco_connection(const BdAddr& addr, bool transparent_msbc = false);
     bool send_cmd(uint16_t opcode, const uint8_t* params, uint8_t param_len);
 
     const Connection* find_connection(uint16_t handle) const;

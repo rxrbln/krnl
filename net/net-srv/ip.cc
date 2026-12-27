@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "firewall.h"
+#include "nat.h"
 
 namespace net {
 
@@ -238,6 +238,7 @@ void icmp_input(const Rx& rx, const uint8_t* m, size_t len) {
 
 void deliver(const Rx& rx, const uint8_t* d, size_t len) {
     if (g_firewall && !rx.ifc->loopback() && !fw_in(rx, d, len)) [[unlikely]] return;
+    if (g_nat && !rx.ifc->loopback()) nat_commit_local(rx);
     ++g_stats.delivered;
     if (rx.proto == kProtoTcp) return rx.group ? void() : tcp_input(rx, d, len);
     if (rx.proto == kProtoUdp) return udp_input(rx, d, len);
@@ -260,6 +261,7 @@ void relay(const Rx& rx, const Hop& hop) {
     } else {
         --p[7];
     }
+    if (g_nat && !nat_postrouting(rx.ifc, hop.ifc, p, rx.pkt_len, rx.pkt_len, false)) [[unlikely]] return;
     ++g_stats.forwarded;
     const BondFlow flow = datagram_flow(hop.ifc, p, rx.pkt_len, true);
     if (rx.pkt_len > mtu) (void)fragment4(hop.ifc, hop.next, p, rx.pkt_len, mtu, flow);
@@ -322,6 +324,18 @@ void input4(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
             dhcp_input(ifc, d + 8, rd_be16(d + 4) - 8u);
         return;
     }
+    struct ClearPending { ~ClearPending() { if (g_nat) nat_clear_pending(); } } clear_pending;
+    if (g_nat && !ifc->loopback() && !group) {
+        const uint8_t* np = nullptr;
+        if (nat_prerouting(ifc, p, total, &np)) {
+            p = np;
+            rx.src = ip_from(p + 12, true);
+            rx.dst = ip_from(p + 16, true);
+            rx.pkt = p;
+            rx.csum_ok = false;
+            d = p + hl;
+        }
+    }
     if (!for_us(ifc, rx.dst)) return forward(rx);
     if (!iface_of(rx.dst)) rx.group = true;
     if (frag & 0x3FFFu) return fragment_input(rx, rd_be16(p + 4), (frag & 0x1FFFu) * 8u, frag & 0x2000u, d, n);
@@ -337,6 +351,17 @@ void input6(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
     if (!ifc->loopback()) ++ifc->rx6;
     Rx rx{ifc, ip_from(p + 8, false), ip_from(p + 24, false), p[6], p[7], group, p, kHdr6 + payload, csum_ok};
     if (rx.src.v4() || rx.dst.v4() || rx.src.multicast() || (!ifc->loopback() && rx.src.loopback())) return;
+    struct ClearPending { ~ClearPending() { if (g_nat) nat_clear_pending(); } } clear_pending;
+    if (g_nat && !ifc->loopback() && !group) {
+        const uint8_t* np = nullptr;
+        if (nat_prerouting(ifc, p, kHdr6 + payload, &np)) {
+            p = np;
+            rx.src = ip_from(p + 8, false);
+            rx.dst = ip_from(p + 24, false);
+            rx.pkt = p;
+            rx.csum_ok = false;
+        }
+    }
     if (!for_us(ifc, rx.dst)) return forward(rx);
     rx.group = rx.dst.multicast();
     const uint8_t* d = p + kHdr6;
@@ -377,6 +402,7 @@ bool ip_output_at(const Hop& hop, const Ip& dst, uint8_t proto, uint8_t* l4, siz
     if (v4) header4(p, hop.src, dst, proto, total, ttl, dont_fragment ? 0 : ++g_ident, dont_fragment ? 0x4000 : 0);
     else header6(p, hop.src, dst, proto, len, ttl);
     if (g_firewall && !hop.control && !hop.ifc->loopback() && !fw_out(hop, dst, p, total, total)) [[unlikely]] return false;
+    if (g_nat && !hop.control && !hop.ifc->loopback() && !nat_postrouting(nullptr, hop.ifc, p, total, total, false)) [[unlikely]] return false;
     const size_t mtu = hop.ifc->ip_mtu(v4);
     if (total <= mtu) return link_output(hop.ifc, hop.next, p, total);
     if (dont_fragment) return false;
@@ -409,6 +435,16 @@ bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
     else header6(p, hop.src, dst, proto, l4_total, ttl);
     copy_bytes(p + ip_hl, l4_hdr, l4_hdr_len);
     if (g_firewall && !hop.control && !hop.ifc->loopback() && !fw_out(hop, dst, p, ip_hl + l4_hdr_len, total)) [[unlikely]] return false;
+    if (g_nat && !hop.control && !hop.ifc->loopback()) {
+        const bool csum_offload = offload && (offload->flags & TxOffload::kCsumL4) != 0u;
+        if (!nat_postrouting(nullptr, hop.ifc, p, ip_hl + l4_hdr_len, total, csum_offload)) [[unlikely]] return false;
+        if (csum_offload && static_cast<size_t>(offload->csum_offset) + 2u <= l4_hdr_len) {
+            const Ip new_src = ip_from(v4 ? p + 12 : p + 8, v4);
+            const Ip new_dst = ip_from(v4 ? p + 16 : p + 24, v4);
+            const size_t pseudo_len = is_tso ? 0u : l4_total;
+            csum_store(p + ip_hl + offload->csum_offset, static_cast<uint16_t>(~csum_end(csum_pseudo(new_src, new_dst, proto, pseudo_len))));
+        }
+    }
     return link_output_iov(hop.ifc, hop.next, p, ip_hl + l4_hdr_len, p1, len1, p2, len2, offload);
 }
 

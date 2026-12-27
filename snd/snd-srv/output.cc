@@ -95,6 +95,7 @@ void Output::fill(uint32_t gain) {
             if (_sources[i]->mix(_sum.data(), n / frame, gain)) ++i;
             else _sources[i] = _sources.back(), _sources.pop();
         }
+        if (_dsp) _dsp->process_mix(_sum.data(), n / frame, _format.channels, _format.rate);
         pcm_encode(_sum.data(), _sum.size(), _format.bits, _data + off);
         _written = _size.add(_written, n);
     }
