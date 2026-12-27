@@ -455,81 +455,93 @@ int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
 }
 
-int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    const bool replied = t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir);
-    const int32_t st = replied ? t->pending_ipc_status : static_cast<int32_t>(abi::kErrLink);
-    if (replied) {
+// Resolve one directory in the caller's namespace, keeping the path before binds.
+static int32_t lookup_directory(Task* t, const abi::Sqe& sqe, uint32_t which, kern::String& path, bool* should_resched) {
+    const int32_t not_dir = which ? abi::kErrNotDir : abi::kErrInval;
+    bool checked = false;
+    if (t->pending_ipc_done && t->pending_ipc_op == sqe.opcode) {
         release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        const int32_t status = st == abi::kErrLink ? follow_link(t, sqe) : st < 0 ? st : static_cast<int32_t>(abi::kErrOk);
-        if (status != abi::kErrOk) return status;
-    }
-    kern::String cand_str;
-    const int32_t cerr = call_path(t, sqe.addr, sqe.len, cand_str);
-    if (cerr != abi::kErrOk) return cerr;
-    const char* cand = cand_str.c_str();
-    const size_t cand_len = cand_str.size();
-
-    auto commit_cwd = [&]() -> int32_t {
-        return process_of(t).cwd.assign(cand, cand_len) ? abi::kErrOk : abi::kErrNoMem;
-    };
-    if (st != abi::kErrLink) return (static_cast<uint32_t>(st) >> 28 & 0xFu) == 2u ? commit_cwd() : static_cast<int32_t>(abi::kErrInval);
-
-    if (exact_service(cand, cand_len) >= 0) return abi::kErrInval;
-    // 1. Prefix-mounted servers (e.g. /, /ext2, /dev/net, /dev/acpi, /dev/bus/acpi, /dev/bus/usb):
-    //    exact mountpoint is a directory; subpaths are validated via kStat IPC.
-    int32_t best_svc = prefix_service(cand, cand_len);
-    if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(cand, cand_len)) {
-        best_svc = -1;
-    }
-    if (best_svc >= 0) {
-        ServiceEndpoint& svc = g_services[best_svc];
-        const size_t best_len = svc.path.size();
-        if (cand_len == best_len) {
-            return commit_cwd();
+        t->links.asking = false;
+        const int32_t st = t->pending_ipc_status;
+        if (st == abi::kErrLink) {
+            // The server sees one kStat path, even for the second argument of kRoot.
+            t->links.which = which;
+            const int32_t rc = follow_link(t, sqe);
+            if (rc != abi::kErrOk) return rc;
+        } else {
+            if (st < 0) return st;
+            if ((static_cast<uint32_t>(st) >> 28 & 0xFu) != 2u) return not_dir;
+            checked = true;
         }
-        if (!svc.room()) {
-            return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kChdir, should_resched);
-        }
+    }
+    const int32_t rc = call_path(t, which ? sqe.aux[0] : sqe.addr, which ? sqe.aux[1] : sqe.len, path, which);
+    if (rc != abi::kErrOk || checked) return rc;
+    kern::String physical = path;
+    if (physical.size() != path.size()) return abi::kErrNoMem;
+    if (!apply_binds(t, physical)) return abi::kErrNoEnt;
+    const char* cand = physical.c_str();
+    const size_t cand_len = physical.size();
+    if (exact_service(cand, cand_len) >= 0) return not_dir;
+    const int32_t best_svc = prefix_service(cand, cand_len);
+    if (best_svc >= 0 && !(g_services[best_svc].path.size() == 1u && is_kernel_mount_path(cand, cand_len))) {
+        const size_t best_len = g_services[best_svc].path.size();
+        if (cand_len == best_len) return abi::kErrOk;
         const char* sub = nullptr;
-        size_t sub_len = 0u;
+        size_t sub_len = 0;
         prefix_subpath(cand, cand_len, best_len, sub, sub_len);
-        abi::IpcMsg& msg = svc.at(svc.tail);
-        msg = abi::IpcMsg{};
-        msg.req_id = new_req_id();
-        stamp_client(msg, t);
-        msg.op = static_cast<uint32_t>(abi::OpCode::kStat);
-        msg.file_offset = 0;
-        msg.fid = 0;
-        if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
-            return abi::kErrNoMem;
+        const int32_t status = send_meta_op(t, static_cast<uint32_t>(best_svc), abi::OpCode::kStat, 0, sub, sub_len, 0, should_resched);
+        if (status == abi::kErrAgain && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
+            t->pending_ipc_op = sqe.opcode;
+            t->links.asking = which != 0;
         }
-        ++svc.tail;
-        const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, static_cast<uint32_t>(best_svc), msg.op);
-        wake_service_waiters(static_cast<uint32_t>(best_svc), submitted);
-        t->set_state(TaskState::kBlocked);
-        t->blocked_svc_idx = -1;
-        t->blocked_req_id = msg.req_id;
-        t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
-        t->blocked_needs_reply = true;
-        await_reply(*t);
-        t->pending_ipc_done = false;
-        t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kChdir);
-        *should_resched = true;
-        return abi::kErrAgain;
+        return status;
     }
-    // 2. Namespace bind aliases.
     if (g_namespaces.size() != 0 && (g_namespaces[process_of(t).ns].find(cand, cand_len) ||
-                                     (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
-        return commit_cwd();
-    }
-    // 3. Directories of the kernel
+                                     (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len))))
+        return abi::kErrOk;
     BuiltinEntry entry;
     const int32_t br = find_kernel_path(cand, cand_len, entry);
     if (br < 0) return br;
-    if (!entry.is_dir()) return abi::kErrInval;
-    return commit_cwd();
+    return entry.is_dir() ? abi::kErrOk : not_dir;
+}
+
+int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const bool root = sqe.opcode == static_cast<uint8_t>(abi::OpCode::kRoot);
+    if (root && t->uid != 0 && !(t->caps & kCapSuper)) return abi::kErrPerm;
+    Task& proc = process_of(t);
+    PathLinks& links = t->links;
+    kern::String path, old;
+    const bool pivot = root && sqe.aux[1];
+    if (!pivot || !links.asked) {
+        const int32_t rc = lookup_directory(t, sqe, 0, path, should_resched);
+        if (rc != abi::kErrOk) return rc;
+        if (!root) return proc.cwd.assign(path.data(), path.size()) ? abi::kErrOk : abi::kErrNoMem;
+        if (path.size() == 1) return pivot ? abi::kErrInval : proc.cwd.assign("/", 1) ? abi::kErrOk : abi::kErrNoMem;
+        // Retain the resolved new root across retries while looking up put_old.
+        if (pivot) {
+            if (!links.to[0].assign(path.data(), path.size())) return abi::kErrNoMem;
+            links.asked = 1;
+        }
+    }
+    const char* target = pivot ? links.to[0].data() : path.data();
+    const size_t n = pivot ? links.to[0].size() : path.size();
+    if (pivot) {
+        const int32_t rc = lookup_directory(t, sqe, 1, old, should_resched);
+        if (rc != abi::kErrOk) return rc;
+        if (!prefix_matches(old.data(), old.size(), target, n)) return abi::kErrInval;
+    }
+    Namespace* ns = own_ns(proc);
+    if (!ns || ns->roots.size() >= g_bind_limit || !proc.cwd.reserve(1)) return abi::kErrNoMem;
+    PathBind layer{};
+    if (!layer.target.assign(target, n) || (pivot && !layer.alias.assign(old.data() + n, old.size() - n)) ||
+        !ns->roots.push_back(layer)) {
+        free_bind(layer);
+        return abi::kErrNoMem;
+    }
+    proc.cwd.assign("/", 1);
+    return abi::kErrOk;
 }
 
 bool on_debug_trap(hal::DebugTrap kind) {

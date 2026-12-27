@@ -278,6 +278,7 @@ else ifeq ($(ARCH),x86_64)
   USER_PIE_AFLAGS := -mno-red-zone -mcmodel=small
   USER_LD     := user/user64.ld
   RIVR_TARGET := x86-64-krnl
+  OVMF_VARS   ?=
   OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
   QEMUFLAGS   := -machine pc -smp 2 -nographic -no-reboot -m 256M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
@@ -285,6 +286,9 @@ else ifeq ($(ARCH),x86_64)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+  ifneq ($(OVMF_VARS),)
+    QEMUFLAGS += -drive if=pflash,format=raw,snapshot=on,file=$(OVMF_VARS)
+  endif
 else ifeq ($(ARCH),ia64)
   PLATFORM    ?= vpc
   IA64_PREFIX ?= /srv/t2/build/ia64-desktop-26.8-desktop-ia64-itanium2-linux/TOOLCHAIN/cross/bin/ia64-t2-linux-gnu-
@@ -795,15 +799,12 @@ BOOT_TOOL_FLAGS := '-DKRNL_BOOT_TOOLS(X)=$(foreach cmd,$(BOOT_TOOLS),X($(cmd)))'
 endif
 endif
 
-RIVR_TOOLS := \
-	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut date dd \
-	diff diffstat dirname du echo ed expand expr false file find fmt fold free grep gzip head \
-	hexdump hostname install join jq kill killall less ln ls make mkdir mkswap mktemp more mv nc ntpdate \
-	paste patch pgrep pkill printenv printf ps pwd readelf readlink realpath reset rev rm \
-	rmdir rsync rurl scp sed seq sftp-server sh shasum shred shuf sleep sort split ssh sshd stat strings \
-	strip sync tac tail tar tee telnet test time timeout tmux touch tr tree true truncate tsort \
-	uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
-KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay radplay poweroff reboot lsusb
+# Build every shared command. Retain native names where interfaces still differ.
+RIVR_NAMES := $(sort $(basename $(notdir $(wildcard rivr/tests/tools/*.rv))))
+RIVR_ALTERNATES := chgrp chown df id ifconfig swapon top
+RIVR_TOOLS := $(filter-out $(RIVR_ALTERNATES),$(RIVR_NAMES))
+RIVR_ALIASES := $(addsuffix -rivr,$(filter $(RIVR_ALTERNATES),$(RIVR_NAMES)))
+KRNL_RIVR_TOOLS := httpget tftp httpsget aplay radplay poweroff reboot lsusb
 ifneq ($(filter x86 x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
 endif
@@ -815,10 +816,12 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg env fetch httpd fw ifconfig wg luks losetup mount umount tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs btrfs swapon swapoff mt nand kpkg
+EXT2_CXX_TOOLS := zstd h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg $(if $(RIVR_TARGET),,env losetup mount umount) fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs btrfs swapon swapoff mt nand kpkg
 
 ifeq ($(TEST_IMAGE),1)
-TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
+TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS) krnl_io
+RIVR_GUEST_TESTS := $(wildcard rivr/tests/tools/krnl-*.sh)
+$(DISK_IMG): $(RIVR_GUEST_TESTS)
 # DOS programs for vrtl, which are not in the repository: to /dos of the test image
 DOS_DIR ?= DOS
 DOS_FILES := $(if $(filter x86 x86_64,$(ARCH)),$(wildcard $(DOS_DIR)/*))
@@ -843,7 +846,7 @@ EXT2_CXX_TOOLS += fptest
 endif
 
 EXT2_CXX_TOOLS += trace perf midplay
-EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
+EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(RIVR_ALIASES) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
 endif
@@ -1269,8 +1272,21 @@ ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
 $(DISK_IMG): $(TCPDUMP_PORT)
 endif
 
+# The default image has no network or external codec build dependency.
+CODEC_DIR := build/$(ARCH)/codecs
+$(CODEC_DIR)/mode: FORCE
+	@mkdir -p $(@D)
+	@echo '$(EXTRA_CODECS)' | cmp -s - $@ || echo '$(EXTRA_CODECS)' > $@
+$(DISK_IMG): $(CODEC_DIR)/mode
+ifeq ($(EXTRA_CODECS),1)
+$(CODEC_DIR)/filters: scripts/build-codecs.sh user/ext2bin/codecs.c $(LIBC_LIB) $(USER_LD) Makefile
+	CFLAGS='--target=$(USER_TRIPLE) $(USER_AFLAGS) -Os -ffreestanding -fno-pic -fno-pie -ftls-model=local-exec -ffunction-sections -fdata-sections -nostdinc -isystem $(CURDIR)/include/libc -isystem $(CURDIR)/include -isystem $(shell clang -print-resource-dir)/include' sh $< $(@D)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(@D)/*.o $(@D)/lib/liblzma.a $(LIBC_LIB)
+$(DISK_IMG): $(CODEC_DIR)/filters
+endif
+
 IMAGE_DIR := build/$(ARCH)/image
-EXT2_SIZE_MIB := 32
+EXT2_SIZE_MIB := $(if $(RIVR_TARGET),48,32)
 ifneq ($(ARCH),sparc64)
 EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libsndsynth.so
 ifeq ($(TEST_IMAGE),1)
@@ -1303,6 +1319,26 @@ endif
 		cp $(USER_DIR)/ext2_$$tool.elf $(IMAGE_DIR)/ext2root/bin/$$tool; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/$$tool; \
 	done
+ifeq ($(EXTRA_CODECS),1)
+	@cp $(CODEC_DIR)/filters $(IMAGE_DIR)/ext2root/bin/xz
+	@ln $(IMAGE_DIR)/ext2root/bin/xz $(IMAGE_DIR)/ext2root/bin/bzip2
+	@mkdir -p $(IMAGE_DIR)/ext2root/usr/share/licenses
+	@cp $(CODEC_DIR)/bzip2-1.0.8/LICENSE $(IMAGE_DIR)/ext2root/usr/share/licenses/bzip2
+	@cp $(CODEC_DIR)/xz-5.8.1/COPYING.0BSD $(IMAGE_DIR)/ext2root/usr/share/licenses/liblzma
+endif
+ifneq ($(filter env,$(EXT2_TOOLS)),)
+	@mkdir -p $(IMAGE_DIR)/ext2root/usr/bin
+	@ln $(IMAGE_DIR)/ext2root/bin/env $(IMAGE_DIR)/ext2root/usr/bin/env
+endif
+ifneq ($(filter shasum,$(EXT2_TOOLS)),)
+	@set -e; cd $(IMAGE_DIR)/ext2root/bin; for bits in 224 256 384 512; do ln shasum sha$${bits}sum; done
+endif
+ifneq ($(and $(RIVR_TARGET),$(RIVR_GUEST_TESTS)),)
+	@set -e; d=$(IMAGE_DIR)/ext2root/etc/rivr-tests; mkdir -p $$d; \
+		cp $(RIVR_GUEST_TESTS) $$d/; \
+		printf '%s\n' $(RIVR_TOOLS) $(RIVR_ALIASES) > $$d/commands; \
+		for name in $(RIVR_ALIASES); do ln $(IMAGE_DIR)/ext2root/bin/$$name $$d/$${name%-rivr}; done
+endif
 ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
 	@mv $(IMAGE_DIR)/ext2root/bin/tcpdump $(IMAGE_DIR)/ext2root/bin/tcpdump-lite
 	@cp $(TCPDUMP_PORT) $(IMAGE_DIR)/ext2root/bin/tcpdump
@@ -2029,10 +2065,29 @@ test-disk:
 	$(MAKE) --no-print-directory ARCH=$(ARCH) TEST_IMAGE=1 DISK_IMG=build/$(ARCH)/test-disk.img build/$(ARCH)/test-disk.img
 
 ifneq ($(ARCH),mips64)
-.PHONY: test-rivr
+.PHONY: test-rivr test-rivr-tools
 comma := ,
-test-rivr:
+HOSTCC ?= cc
+build/$(ARCH)/%-server: rivr/tests/tools/lib/%-server.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 $< -o $@
+
+.PHONY: build-rivr-test
+build-rivr-test:
+	@rm -f build/$(ARCH)/rivr-tools.md
 	$(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) $(TARGET) $(RIVR_TEST_DISK) test-rivr-shell-imports
+
+test-rivr-tools: build-rivr-test build/$(ARCH)/dns-server build/$(ARCH)/http-server
+	+python3 scripts/test-rivr-tools.py build/$(ARCH) '$(RIVR_ALTERNATES)' \
+		$(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) \
+		'QEMUFLAGS=$(subst file=$(DISK_IMG),snapshot=on$(comma)file=$(RIVR_TEST_DISK),$(QEMUFLAGS))'
+
+ifeq ($(ARCH),x86_64)
+test-rivr: test-rivr-tools
+else
+test-rivr: build-rivr-test
+endif
+test-rivr:
 	+python3 scripts/test-rivr.py $(MAKE) --no-print-directory INTERACTIVE=1 CMDLINE= DISK_IMG=$(RIVR_TEST_DISK) \
 		'QEMUFLAGS=$(subst file=$(DISK_IMG),snapshot=on$(comma)file=$(RIVR_TEST_DISK),$(QEMUFLAGS))' run
 endif
@@ -2061,7 +2116,7 @@ else
 	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -device bochs-display -kernel $(TARGET) -append '$(CMDLINE)'
 endif
 
-$(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/access.h user/common/path_walk.h user/common/vec.h user/common/fs_space.h user/common/open_files.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/record_lock.h user/common/access.h user/common/path_walk.h user/common/vec.h user/common/fs_space.h user/common/open_files.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o $(USER_LIB)
@@ -2495,6 +2550,14 @@ $(ALL_TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
 
+$(USER_DIR)/ext2_krnl_io.elf: rivr/tests/tools/lib/krnl_io.rv $(RIVR_RUNTIME_DEPS)
+	@mkdir -p $(dir $@)
+	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
+
+$(RIVR_ALIASES:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%-rivr.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
+	@mkdir -p $(dir $@)
+	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
+
 RIVR_STOCK_TOOLS := $(filter-out sh,$(RIVR_TOOLS))
 $(RIVR_STOCK_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
@@ -2722,8 +2785,9 @@ $(USER_DIR)/ext2_sysinfo.elf: user/common/accounts.h user/common/read_all.h user
 $(SYSINFO_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_sysinfo.elf
 	cp $< $@
 
+$(USER_DIR)/ext2_zstd.elf: user/common/compress.h user/common/decompress.h user/common/vec.h
 # These have the heap of libusr besides libc.
-$(USER_DIR)/ext2_login.elf $(USER_DIR)/ext2_chown.elf $(USER_DIR)/ext2_sysinfo.elf $(VOLUME_TOOLS): $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2_zstd.elf $(USER_DIR)/ext2_login.elf $(USER_DIR)/ext2_chown.elf $(USER_DIR)/ext2_sysinfo.elf $(VOLUME_TOOLS): $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_$*.o $(LIBC_LIB) $(USER_LIB)
@@ -2778,7 +2842,7 @@ $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -O2 $< -o $@,rm -f $@ && touch $@)
 
-$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/blk_link.h user/common/wake_timer.h user/common/access.h user/common/path_walk.h fs/ext2-srv/journal.h include/fs/jbd2.h user/common/crc32c.h user/common/sort.h user/common/klog.h user/common/lru_cache.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/common/vec.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/record_lock.h user/common/blk_link.h user/common/wake_timer.h user/common/access.h user/common/path_walk.h fs/ext2-srv/journal.h include/fs/jbd2.h user/common/crc32c.h user/common/sort.h user/common/klog.h user/common/lru_cache.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/common/vec.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
@@ -4650,6 +4714,7 @@ KRNL_RT_SYNC := $(shell mkdir -p $(dir $(KRNL_RT_STAMP)); [ "$$(cat $(KRNL_RT_ST
 $(KERN_OBJS): private CXXFLAGS += $(KRNL_RT_FLAGS)
 $(KERN_OBJS): $(KRNL_RT_STAMP)
 
+$(KERN_DIR)/irq.o: $(KRNL_REV_STAMP)
 $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

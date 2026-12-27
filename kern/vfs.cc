@@ -9,7 +9,6 @@
 
 namespace kern_int {
 
-
 // The open file of a descriptor, nullptr without memory. Pipes keep their state themselves.
 OpenFile* open_file(FdEntry& fd) {
     if (fd.file == 0) {
@@ -36,6 +35,8 @@ bool retain_open(FdEntry& fd) {
 bool release_open(const FdEntry& fd) {
     if (fd.file == 0) return true;
     if (--g_open_files[fd.file].refs != 0) return false;
+    if (const uint32_t fifo = named_pipe(fd)) leave_fifo(fifo, fd.flags);
+    g_open_files[fd.file].path.release();
     free_position(fd.file);
     if (fd.file < g_open_files_free) g_open_files_free = fd.file;
     return true;
@@ -53,7 +54,9 @@ void drop_ns(Task& t) {
     if (--ns.refs != 0) return;
     for (PathBind& b : ns.binds) free_bind(b);
     ns.binds.release();
-    ns.isolated = false;
+    for (PathBind& b : ns.roots) free_bind(b);
+    ns.roots.release();
+    ns.session = ns.isolated = false;
 }
 
 void share_ns(Task& dst, const Task* src) {
@@ -64,15 +67,18 @@ void share_ns(Task& dst, const Task* src) {
 }
 
 // Sets or replaces a bind; a null target hides the path.
-bool add_bind(Namespace& ns, const char* alias, size_t alias_len, const char* target, size_t target_len) {
+bool add_bind(Namespace& ns, const char* alias, size_t alias_len, const char* target, size_t target_len,
+              bool mounted) {
     PathBind* b = ns.find(alias, alias_len);
     if (b) {
         if (target && !b->target.assign(target, target_len)) return false;
+        b->mounted = mounted;
         b->hidden = target == nullptr;
         return true;
     }
     if (ns.binds.size() >= g_bind_limit) return false;
     PathBind n{};
+    n.mounted = mounted;
     n.hidden = target == nullptr;
     if (!n.alias.assign(alias, alias_len) || (target && !n.target.assign(target, target_len)) || !ns.binds.push_back(n)) {
         free_bind(n);
@@ -82,9 +88,16 @@ bool add_bind(Namespace& ns, const char* alias, size_t alias_len, const char* ta
 }
 
 bool copy_binds(Namespace& dst, const Namespace& src) {
+    for (const PathBind& b : src.roots) {
+        PathBind n{};
+        if (!n.target.assign(b.target) || !n.alias.assign(b.alias) || !dst.roots.push_back(n)) {
+            free_bind(n);
+            return false;
+        }
+    }
     for (const PathBind& b : src.binds) {
         if (dst.find(b.alias.data(), b.alias.size())) continue;
-        if (!add_bind(dst, b.alias.data(), b.alias.size(), b.hidden ? nullptr : b.target.data(), b.target.size())) return false;
+        if (!add_bind(dst, b.alias.data(), b.alias.size(), b.hidden ? nullptr : b.target.data(), b.target.size(), b.mounted)) return false;
     }
     return true;
 }
@@ -98,6 +111,7 @@ Namespace* own_ns(Task& t) {
     Namespace& ns = g_namespaces[i];
     const uint32_t old = t.ns;
     ns.refs = 1;
+    ns.session = old != 0 && g_namespaces[old].session;
     ns.isolated = old != 0 && g_namespaces[old].isolated;
     t.ns = static_cast<uint32_t>(i);
     if (old != 0 && !copy_binds(ns, g_namespaces[old])) {
@@ -269,6 +283,46 @@ int32_t handle_mount(Task* t, const abi::Sqe& sqe) {
     return ns && add_bind(*ns, mnt.data(), mnt.size(), target, target_len) ? abi::kErrOk : abi::kErrNoMem;
 }
 
+static void remove_bind(Namespace& ns, PathBind* b) {
+    free_bind(*b);
+    ns.binds.erase(static_cast<size_t>(b - ns.binds.begin()));
+}
+
+int32_t handle_bind_mount(Task* t, const abi::Sqe& sqe) {
+    if (!(t->caps & kCapBind) || t->uid != 0) return abi::kErrPerm;
+    Task& task = process_of(t);
+    if (sqe.op_flags == abi::kMountSession) {
+        if (task.ns && g_namespaces[task.ns].session) return abi::kErrOk;
+        Namespace* ns = own_ns(task);
+        if (!ns) return abi::kErrNoMem;
+        ns->session = true;
+        return abi::kErrOk;
+    }
+    if (!task.ns || !g_namespaces[task.ns].session) return abi::kErrPerm;
+    Namespace& ns = g_namespaces[task.ns];
+    if (!ns.roots.empty()) return abi::kErrNotImpl;
+    if (!sqe.len) return abi::kErrInval;
+    kern::String dst, src;
+    int32_t rc = call_path(t, sqe.addr, sqe.len, dst);
+    if (rc != abi::kErrOk) return rc;
+    PathBind* existing = ns.find(dst.data(), dst.size());
+    if (sqe.op_flags == abi::kMountDetach) {
+        if (!existing || !existing->mounted) return abi::kErrNoEnt;
+        remove_bind(ns, existing);
+        return abi::kErrOk;
+    }
+    if (sqe.op_flags != abi::kMountBind || !sqe.aux[1] || dst.size() == 1) return abi::kErrInval;
+    if (existing || str_eq(dst.data(), dst.size(), "/nfs")) return abi::kErrBusy;
+    rc = call_path(t, sqe.aux[0], sqe.aux[1], src, 1);
+    if (rc != abi::kErrOk) return rc;
+    // Lookup rewrites one prefix. Reject overlapping destinations and resolve bound sources once.
+    for (const PathBind& b : ns.binds)
+        if (prefix_matches(dst.data(), dst.size(), b.alias.data(), b.alias.size()) ||
+            prefix_matches(b.alias.data(), b.alias.size(), dst.data(), dst.size())) return abi::kErrBusy;
+    if (!apply_binds(t, src)) return abi::kErrNoEnt;
+    return add_bind(ns, dst.data(), dst.size(), src.data(), src.size(), true) ? abi::kErrOk : abi::kErrNoMem;
+}
+
 int32_t handle_unmount(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapBind) == 0) return abi::kErrPerm;
     kern::ByteBuf mnt{};
@@ -278,8 +332,7 @@ int32_t handle_unmount(Task* t, const abi::Sqe& sqe) {
     auto remove = [&](Namespace& ns) {
         PathBind* b = ns.find(mnt.data(), mnt.size());
         if (!b || b->hidden) return false;
-        free_bind(*b);
-        ns.binds.erase(static_cast<size_t>(b - ns.binds.begin()));
+        remove_bind(ns, b);
         return true;
     };
     const bool isolated = process_of(t).ns != 0 && g_namespaces[process_of(t).ns].isolated;
@@ -295,7 +348,8 @@ int32_t handle_unmount(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_unshare(Task* t) {
-    if (process_of(t).ns != 0 && g_namespaces[process_of(t).ns].isolated) return abi::kErrOk;
+    if (process_of(t).ns != 0 && g_namespaces[process_of(t).ns].isolated)
+        return own_ns(process_of(t)) ? abi::kErrOk : abi::kErrNoMem;
     Namespace* ns = own_ns(process_of(t));
     if (!ns || (g_namespaces.size() != 0 && !copy_binds(*ns, g_namespaces[0]))) return abi::kErrNoMem;
     ns->isolated = true;
@@ -452,6 +506,22 @@ bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::Stri
 bool apply_binds(Task* t, kern::String& out) {
     if (g_namespaces.size() == 0) return true; // nothing bound yet
     const Namespace& ns = g_namespaces[process_of(t).ns];
+    // Resolve each root in its parent's coordinates, after normalizing dot components.
+    for (size_t i = ns.roots.size(); i > 0; --i) {
+        const PathBind& b = ns.roots[i - 1];
+        kern::String path;
+        if (!b.alias.empty() && (str_eq(out.data(), out.size(), b.alias.data()) ||
+                prefix_matches(out.data(), out.size(), b.alias.data(), b.alias.size()))) {
+            const size_t skip = b.alias.size();
+            if (!path.assign(out.size() == skip ? "/" : out.data() + skip, out.size() == skip ? 1 : out.size() - skip)) return false;
+        } else {
+            const size_t tail = out.size() == 1 ? 0 : out.size();
+            if (b.target.size() + tail >= abi::kPathMax || !path.reserve(b.target.size() + tail)) return false;
+            path.append(b.target.data(), b.target.size());
+            path.append(out.data(), tail);
+        }
+        out = static_cast<kern::String&&>(path);
+    }
     for (const PathBind& b : ns.binds) {
         if (b.hidden && (str_eq(out.c_str(), out.size(), b.alias.data()) ||
                          prefix_matches(out.c_str(), out.size(), b.alias.data(), b.alias.size()))) {
@@ -466,10 +536,12 @@ bool apply_binds(Task* t, kern::String& out) {
         }
         if (prefix_matches(out.c_str(), out.size(), b.alias.data(), b.alias.size())) {
             const size_t tail_len = out.size() - b.alias.size();
-            if (b.target.size() + tail_len >= abi::kPathMax) return false;
+            // The suffix begins with a slash, including when binding the root.
+            const size_t head = str_eq(b.target.data(), b.target.size(), "/") ? 0 : b.target.size();
+            if (head + tail_len >= abi::kPathMax) return false;
             kern::String replaced;
-            if (!replaced.reserve(b.target.size() + tail_len)) return false;
-            replaced.append(b.target.data(), b.target.size());
+            if (!replaced.reserve(head + tail_len)) return false;
+            replaced.append(b.target.data(), head);
             replaced.append(out.c_str() + b.alias.size(), tail_len);
             out = static_cast<kern::String&&>(replaced);
             return true;
@@ -502,7 +574,7 @@ int32_t call_path(Task* t, uint64_t addr, uint64_t len, kern::String& out, uint3
 
 bool takes_path(uint8_t op) {
     using Op = abi::OpCode;
-    static constexpr Op kWithPath[] = {Op::kOpen, Op::kStat, Op::kChdir, Op::kMkdir, Op::kUnlink, Op::kRename, Op::kLink, Op::kFileControl};
+    static constexpr Op kWithPath[] = {Op::kOpen, Op::kStat, Op::kChdir, Op::kRoot, Op::kMkdir, Op::kUnlink, Op::kRename, Op::kLink, Op::kFileControl};
     for (const Op o : kWithPath)
         if (op == static_cast<uint8_t>(o)) return true;
     return false;
@@ -525,7 +597,9 @@ int32_t follow_link(Task* t, const abi::Sqe& sqe) {
     PathLinks& l = t->links;
     const uint32_t which = l.which;
     if (++l.count > kMaxLinks) return abi::kErrNoEnt;
-    if (l.target.empty() || (which != 0 && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kRename) && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kLink))) return abi::kErrIo;
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    if (l.target.empty() || (which != 0 && op != abi::OpCode::kRename && op != abi::OpCode::kLink && op != abi::OpCode::kRoot))
+        return abi::kErrIo;
     const uint64_t addr = which ? sqe.aux[0] : sqe.addr, len = which ? sqe.aux[1] : sqe.len;
     kern::String path;
     const int32_t status = call_path(t, addr, len, path, which);
@@ -593,6 +667,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     t->pending_ipc_done = false;
     t->pending_ipc_svc = static_cast<uint16_t>(svc_idx);
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
+    t->pending_open_inode = t->fifo_ino = 0;
     t->pending_open_flags = sqe.op_flags;
     t->pending_open_epoch = g_services[svc_idx].epoch;
     *should_resched = true;
@@ -1045,15 +1120,81 @@ bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags) {
     return ((flags & abi::kOpenRead) == 0 || (bits & 4u) != 0) && ((flags & abi::kOpenWrite) == 0 || (bits & 2u) != 0);
 }
 
+// Count waiting endpoints too. A peer may open and close before its partner runs.
+static int32_t join_fifo(Task& t, bool* should_resched) {
+    const uint32_t flags = t.pending_open_flags;
+    const bool read = flags & abi::kOpenRead, write = flags & abi::kOpenWrite;
+    if (!read && !write) return abi::kErrInval;
+    if (!t.opening_fifo) {
+        uint32_t idx = 0;
+        for (; idx < g_pipes.size(); ++idx) {
+            const Pipe& p = g_pipes[idx];
+            if (p.active && p.fifo_ino == t.fifo_ino && p.fifo_svc == t.pending_ipc_svc && p.fifo_epoch == t.pending_open_epoch) break;
+        }
+        if (idx == g_pipes.size()) {
+            idx = pipe_create();
+            if (idx == kNoPipe) return abi::kErrNoMem;
+            Pipe& p = g_pipes[idx];
+            p.read_open = p.write_open = 0;
+            p.fifo_ino = t.fifo_ino;
+            p.fifo_svc = t.pending_ipc_svc;
+            p.fifo_epoch = t.pending_open_epoch;
+        }
+        Pipe& p = g_pipes[idx];
+        t.opening_fifo = idx + 1;
+        t.fifo_seen = p.rendezvous;
+        if (read) ++p.read_open;
+        if (write) ++p.write_open;
+        if (p.read_open && p.write_open) {
+            ++p.rendezvous;
+            wake_pipe_waiters(idx, 3);
+            wake_pipe_pollers(p);
+        }
+    }
+    const uint32_t idx = t.opening_fifo - 1;
+    if (g_pipes[idx].rendezvous != t.fifo_seen) return abi::kErrOk;
+    if (flags & abi::kOpenNonBlock) return read ? abi::kErrOk : abi::kErrNoXio;
+    t.wait_on(WaitOn::kPipe, idx);
+    t.blocked_pipe_idx = static_cast<int32_t>(idx);
+    t.blocked_pipe_dir = 3;
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
         const bool link = t->pending_ipc_status == abi::kErrLink;
-        const int32_t fd = link ? follow_link(t, sqe) : t->pending_ipc_status < 0 ? t->pending_ipc_status
+        if (t->pending_ipc_status >= 0 && t->fifo_ino) {
+            const int32_t rc = join_fifo(*t, should_resched);
+            if (rc == abi::kErrAgain) return rc;
+            if (rc < 0) {
+                give_up_open(*t);
+                t->pending_ipc_op = 0;
+                return rc;
+            }
+        }
+        int32_t fd = link ? follow_link(t, sqe) : t->pending_ipc_status < 0 ? t->pending_ipc_status
                          : alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
                                     static_cast<uint32_t>(t->pending_ipc_status), t->pending_open_epoch);
+        if (fd >= 0 && !link) {
+            FdEntry& e = process_of(t).fds[fd];
+            e.tty_generation = t->pending_tty_generation;
+            if (OpenFile* f = open_file(e)) {
+                f->path = t->open_path;
+                t->open_path = {};
+                f->inode = t->pending_open_inode;
+                f->fifo = t->opening_fifo;
+                if (f->fifo) f->fifo_seen = t->fifo_seen;
+                t->opening_fifo = 0;
+                f->nonblock = (e.flags & abi::kOpenNonBlock) != 0;
+            } else if (t->opening_fifo) {
+                process_of(t).fds.drop(fd);
+                fd = abi::kErrNoMem;
+            }
+        }
+        t->open_path.release();
         if (fd < 0) give_up_open(*t);
-        else if (!link) process_of(t).fds[fd].tty_generation = t->pending_tty_generation;
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         if (!link || fd < 0) return fd;
@@ -1097,7 +1238,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const char* sub = nullptr;
         size_t sub_len = 0u;
         prefix_subpath(resolved, resolved_len, best_len, sub, sub_len);
-        return forward_open(t, static_cast<uint32_t>(best_svc), sub, sub_len, sqe, should_resched);
+        const int32_t rc = forward_open(t, static_cast<uint32_t>(best_svc), sub, sub_len, sqe, should_resched);
+        if (rc == abi::kErrAgain && t->blocked_needs_reply) (void)t->open_path.assign(resolved, resolved_len);
+        return rc;
     }
 
     return open_kernel_path(t, sqe, resolved, resolved_len);
@@ -1111,6 +1254,14 @@ static bool put_mtime(const abi::Sqe& sqe, const abi::ClockTime& mtime) {
 static int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
     const auto to = static_cast<hal::VirtAddr>(sqe.aux[0]);
     return to == 0 || copy_to_user(to, &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
+}
+
+static int32_t put_mount(const abi::Sqe& sqe, const ServiceEndpoint& svc) {
+    if (!svc.active || !svc.fs_space) return abi::kErrNotImpl;
+    const auto& mount = svc.path;
+    if (mount.size() >= sqe.aux[1]) return abi::kErrTooBig;
+    const auto out = static_cast<hal::VirtAddr>(sqe.aux[0]);
+    return copy_to_user(out, mount.data(), mount.size() + 1) ? abi::kErrOk : abi::kErrPerm;
 }
 
 int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
@@ -1136,7 +1287,6 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     if (op == abi::OpCode::kFileControl) {
         shm_grant(svc.owner_task_idx, payload);
         msg.file_offset |= static_cast<uint64_t>(payload) << 32;
-        t->pending_ipc_svc = svc_idx;
     }
     msg.op = static_cast<uint32_t>(op);
     msg.fid = fid;
@@ -1157,6 +1307,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     t->blocked_needs_reply = true;
     await_reply(*t);
     t->pending_ipc_done = false;
+    t->pending_ipc_svc = svc_idx;
     t->pending_ipc_op = static_cast<uint8_t>(op);
     *should_resched = true;
     return abi::kErrAgain;
@@ -1191,6 +1342,8 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
             sqe.op_flags <= static_cast<uint32_t>(abi::FileControl::kLstat))
             return static_cast<int32_t>(t->pending_ipc_svc + 1); // device identity within this boot
         if (op == abi::OpCode::kStat && st >= 0) {
+            // A symlink may have redirected the stat to a different filesystem.
+            if (sqe.addr && (sqe.op_flags & abi::kStatMount)) return put_mount(sqe, g_services[t->pending_ipc_svc]);
             if (!put_mtime(sqe, t->pending_mtime)) return abi::kErrPerm;
             const uint32_t u = static_cast<uint32_t>(st), size = (u & 0x0FFFFFFFu) | t->pending_stat_high;
             const int32_t rc = put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
@@ -1203,10 +1356,10 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     if (op == abi::OpCode::kFileControl && sqe.addr == 0) {
         if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
         const FdEntry& fd = process_of(t).fds[sqe.handle];
+        const bool sync = sqe.op_flags == static_cast<uint32_t>(abi::FileControl::kSync);
         const ServiceEndpoint* const svc = service_of(fd);
         // a block device stores what its server still holds
-        const bool sync_block = svc && fd.server_fid && svc->block && svc->file_control &&
-                                sqe.op_flags == static_cast<uint32_t>(abi::FileControl::kSync);
+        const bool sync_block = sync && svc && fd.server_fid && svc->block && svc->file_control;
         if (!sync_block && (!svc || !fd.server_fid || !svc->is_prefix)) return kernel_fd_op(t, sqe, op, fd);
         return send_meta_op(t, fd.service_idx, op, sqe.op_flags, nullptr, 0, fd.server_fid, should_resched,
                             static_cast<uint32_t>(sqe.aux[0]));
@@ -1223,17 +1376,11 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(path, plen)) {
         best_svc = -1;
     }
-    if (op == abi::OpCode::kStat && (sqe.op_flags & abi::kStatMount) != 0) {
-        if (best_svc < 0 || !g_services[best_svc].fs_space) return abi::kErrNotImpl;
-        const auto& mount = g_services[best_svc].path;
-        if (mount.size() >= sqe.aux[1]) return abi::kErrTooBig;
-        const auto out = static_cast<hal::VirtAddr>(sqe.aux[0]);
-        return copy_to_user(out, mount.data(), mount.size() + 1) ? abi::kErrOk : abi::kErrPerm;
-    }
     if (best_svc < 0) return kernel_path_op(t, sqe, op, path, plen, -1);
     const ServiceEndpoint& svc = g_services[best_svc];
     const size_t best_len = svc.path.size();
     const bool is_root = (plen == best_len);
+    if (op == abi::OpCode::kStat && is_root && (sqe.op_flags & abi::kStatMount)) return put_mount(sqe, svc);
     if (op == abi::OpCode::kStat && is_root && !svc.files) return put_synthetic_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     const char* sub = nullptr;
     size_t sub_len = 0u;
@@ -2109,13 +2256,15 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (!whole) return copied ? abi::kErrInval : abi::kErrPerm;
         return static_cast<int32_t>(n);
     }
-    if (fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
-        const uint32_t pidx = (fd.kind == FdKind::kSocket) ? fd.server_fid : fd.service_idx;
+    const uint32_t fifo = named_pipe(fd);
+    if (fifo && resize) return abi::kErrInval;
+    if (fifo || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
+        const uint32_t pidx = fifo ? fifo - 1 : (fd.kind == FdKind::kSocket) ? fd.server_fid : fd.service_idx;
         if (!active_pipe(pidx)) {
             return abi::kErrBadFd;
         }
         Pipe& p = g_pipes[pidx];
-        if (fd.kind == FdKind::kPipeWrite && p.read_open == 0) {
+        if (fd.kind != FdKind::kSocket && p.read_open == 0) {
             // POSIX: SIGPIPE is raised once the syscall completes; its default action ends the writer.
             t->pending_sig_mask |= 1u << abi::kSigPipe;
             return abi::kErrReset;
@@ -2377,17 +2526,19 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if ((fd.flags & abi::kOpenRead) == 0) {
         return abi::kErrPerm;
     }
-    if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kSocket) {
-        if (!active_pipe(fd.service_idx)) {
+    const uint32_t fifo = named_pipe(fd);
+    const uint32_t pidx = fifo ? fifo - 1 : fd.service_idx;
+    if (fifo || fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kSocket) {
+        if (!active_pipe(pidx)) {
             return abi::kErrBadFd;
         }
-        Pipe& p = g_pipes[fd.service_idx];
+        Pipe& p = g_pipes[pidx];
         const uint32_t avail = p.tail - p.head;
         if (avail == 0) {
             if (p.write_open == 0) return 0;
             if (nonblocking(fd, sqe)) return abi::kErrWouldBlock;
-            t->wait_on(WaitOn::kPipe, fd.service_idx);
-            t->blocked_pipe_idx = static_cast<int32_t>(fd.service_idx);
+            t->wait_on(WaitOn::kPipe, pidx);
+            t->blocked_pipe_idx = static_cast<int32_t>(pidx);
             t->blocked_pipe_dir = 1;
             *should_resched = true;
             return abi::kErrAgain;
@@ -2411,7 +2562,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t at = p.head & (p.cap - 1u);
             const uint32_t chunk = n - done < p.cap - at ? n - done : p.cap - at;
             if (!copy_to_user(dst_va + done, p.buf + at, chunk)) {
-                if (done > 0) wake_pipe_waiters(fd.service_idx, 2);
+                if (done > 0) wake_pipe_waiters(pidx, 2);
                 if (done > 0) wake_pipe_pollers(p);
                 return (done > 0) ? static_cast<int32_t>(done) : abi::kErrPerm;
             }
@@ -2424,7 +2575,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (pshm != 0) shm_grant(process_idx(), pshm);
             copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
         }
-        wake_pipe_waiters(fd.service_idx, 2);
+        wake_pipe_waiters(pidx, 2);
         wake_pipe_pollers(p);
         return static_cast<int32_t>(done);
     }
@@ -2438,10 +2589,26 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(sizeof(ticks));
     }
-    if (fd.kind == FdKind::kProcFds) {
-        Task* target = find_task_by_id(fd.server_fid);
+    if (fd.kind == FdKind::kProcFds || fd.kind == FdKind::kProcFdInfo) {
+        Task* target = status_task(fd);
         if (!target) return abi::kErrNoEnt;
         kern::String out;
+        if (fd.kind == FdKind::kProcFdInfo) {
+            const Task& owner = process_of(target);
+            if (t->uid != owner.uid && !may_inspect(t, owner)) return abi::kErrPerm;
+            for (size_t i = 0; i < owner.fds.size(); ++i) {
+                const FdEntry& entry = owner.fds[i];
+                if (entry.kind == FdKind::kNone) continue;
+                const auto* svc = service_of(entry);
+                const char* name = entry.file && !g_open_files[entry.file].path.empty() ? g_open_files[entry.file].path.data()
+                    : svc ? svc->path.data() : entry.kind == FdKind::kPipeRead ? "pipe-r" : entry.kind == FdKind::kPipeWrite ? "pipe-w"
+                    : entry.kind == FdKind::kSocket ? "socket" : "vfs";
+                out.fmt("%u ", static_cast<unsigned>(i));
+                out += name;
+                out += '\0';
+            }
+            return emit_read_result(sqe, out.c_str(), out.size(), false);
+        }
         for (size_t i = 0; i < process_of(target).fds.size(); ++i) {
             const FdKind k = process_of(target).fds[i].kind;
             if (k == FdKind::kNone) continue;
@@ -3219,6 +3386,26 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out.fmt("%s %s %s %s 0 0\n", src, svc.path.data(), fstype,
                     svc.remote_cpu != 0 ? "rw,c1" : svc.read_only ? "ro" : "rw");
         }
+        if (process_of(t).ns) {
+            const Namespace& ns = g_namespaces[process_of(t).ns];
+            auto field = [&](const kern::ByteBuf& path) {
+                for (size_t i = 0; i < path.size(); ++i) {
+                    const char c = path.data()[i];
+                    if (c == ' ') out += "\\040";
+                    else if (c == '\\') out += "\\134";
+                    else if (c == '\t') out += "\\011";
+                    else if (c == '\n') out += "\\012";
+                    else out.push_back(c);
+                }
+                out.push_back(' ');
+            };
+            for (const PathBind& b : ns.binds) {
+                if (!b.mounted) continue;
+                field(b.target);
+                field(b.alias);
+                out += "none rw,bind 0 0\n";
+            }
+        }
         out += "proc /proc procfs ro 0 0\n";
         out += "dev /dev devfs rw 0 0\n";
         out += "boot /boot bootfs ro 0 0\n";
@@ -3486,9 +3673,9 @@ int32_t handle_file_status(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     constexpr uint32_t kOpenBits = abi::kOpenRead | abi::kOpenWrite | abi::kOpenAppend | abi::kOpenCloseOnExec;
-    const bool server = fd.kind == FdKind::kService;
+    const bool server = fd.kind == FdKind::kService && !named_pipe(fd);
     return static_cast<int32_t>((fd.flags & kOpenBits) | (nonblocking(fd, abi::Sqe{}) ? abi::kStatusNonBlock : 0u) |
-                                (is_pipe(fd) ? abi::kStatusPipe : 0u) | (server ? abi::kStatusServer : 0u) |
+                                ((is_pipe(fd) || named_pipe(fd)) ? abi::kStatusPipe : 0u) | (server ? abi::kStatusServer : 0u) |
                                 (is_terminal(fd) ? abi::kStatusTerminal : 0u));
 }
 
@@ -3509,7 +3696,7 @@ int32_t handle_file_position(Task* t, const abi::Sqe& sqe, bool* should_resched)
         if (set) return abi::kErrBadFd;
     }
     if (!fd) return abi::kErrBadFd;
-    if (is_pipe(*fd) || is_terminal(*fd)) return abi::kErrInval;
+    if (is_pipe(*fd) || named_pipe(*fd) || is_terminal(*fd)) return abi::kErrInval;
     OpenFile* f = open_file(*fd);
     if (!f) return abi::kErrNoMem;
     if (f->holder != 0 && f->holder != t->slot + 1u) {

@@ -1038,10 +1038,14 @@ void tcp_timers() {
     }
 }
 
-void tcp_text(const Conn* c, Text& out) {
+const char* tcp_state_name(const Conn* c) {
     static constexpr const char* kNames[] = {"CLOSED", "LISTEN", "SYN_SENT", "SYN_RECEIVED", "ESTABLISHED", "FIN_WAIT1",
                                              "FIN_WAIT2", "CLOSE_WAIT", "CLOSING", "LAST_ACK", "TIME_WAIT"};
-    out.str("state=").str(c->state == TcpState::kClosed && !c->used ? "ALLOCATED" : kNames[static_cast<size_t>(c->state)]);
+    return c->state == TcpState::kClosed && !c->used ? "ALLOCATED" : kNames[static_cast<size_t>(c->state)];
+}
+
+void tcp_text(const Conn* c, Text& out) {
+    out.str("state=").str(tcp_state_name(c));
     if (!c->used || c->state == TcpState::kListen) return;
     if (!c->local.loopback()) out.str(" wire_tcp=1");
     out.str(" tx=").num(c->tx).str(" rx=").num(c->rx).str(" segs=").num(c->segs).str(" acks=").num(c->acks);

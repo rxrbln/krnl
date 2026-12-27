@@ -9,6 +9,7 @@
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
+#include "libc/sys/stat.h"
 
 namespace usr {
 

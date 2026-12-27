@@ -6,6 +6,7 @@
 #include "common/open_files.h"
 #include "common/path_walk.h"
 #include "common/read_all.h"
+#include "common/record_lock.h"
 #include "common/ring_client.h"
 #include "common/shm_map.h"
 #include "usr/usr.h"
@@ -13,7 +14,7 @@
 namespace {
 
 constexpr uint32_t kBlockSz = 4096u;
-constexpr uint16_t kIfDir = 0040000u, kIfReg = 0100000u, kIfLnk = 0120000u;
+constexpr uint16_t kIfFifo = 0010000u, kIfDir = 0040000u, kIfReg = 0100000u, kIfLnk = 0120000u;
 
 abi::ClockTime now(abi::IoRing& ring) {
     abi::ClockTime ct{};
@@ -54,6 +55,7 @@ struct Entry {
 
 struct OpenFid {
     bool used = false;
+    bool readable = false;
     bool writable = false;
     Node* node = nullptr;
 };
@@ -168,7 +170,7 @@ public:
         const uint64_t all = limit_ / kBlockSz, used = (used_ + kBlockSz - 1u) / kBlockSz;
         const uint64_t left = used < all ? all - used : 0u;
         return {.blocks = all, .free_blocks = left, .available_blocks = left, .inodes = nodes_ + (limit_ - used_) / sizeof(::Node),
-                .free_inodes = (limit_ - used_) / sizeof(::Node), .block_size = kBlockSz};
+                .free_inodes = (limit_ - used_) / sizeof(::Node), .block_size = kBlockSz, .type = 0x01021994};
     }
 
 private:
@@ -261,12 +263,12 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
                             who.creates(at.dir->owner, abi::creation_mode(static_cast<uint32_t>(msg.file_offset), 0644u), false), kIfReg);
         if (!at.node) return abi::kErrNoMem;
         at.node->atime = at.node->mtime = at.node->ctime = at.dir->mtime = now(ring);
-    } else if ((msg.file_offset & abi::kOpenTrunc) != 0u && !at.node->is_dir()) {
+    } else if ((msg.file_offset & abi::kOpenTrunc) != 0u && at.node->type == kIfReg) {
         at.node->size = 0u;
         at.node->mtime = now(ring);
     }
     ++at.node->opens;
-    g_fids[slot] = {true, (msg.file_offset & abi::kOpenWrite) != 0u, at.node};
+    g_fids[slot] = {true, (msg.file_offset & abi::kOpenRead) != 0u, (msg.file_offset & abi::kOpenWrite) != 0u, at.node};
     return slot + 1;
 }
 
@@ -389,14 +391,33 @@ Node* find(abi::IoRing& ring, const usr::Client& who, const abi::IpcMsg& msg, bo
     return status < 0 ? nullptr : at.node;
 }
 
-int32_t file_control(abi::IoRing& ring, const abi::IpcMsg& msg) {
+int32_t file_control(usr::RecordLocks& locks, abi::IoRing& ring, const abi::IpcMsg& msg) {
     using Op = abi::FileControl;
     const auto op = static_cast<Op>(static_cast<uint32_t>(msg.file_offset));
     if (op == Op::kSync) return abi::kErrOk;
-    if (op == Op::kGetLock || op == Op::kSetLock) return abi::kErrNotImpl;
     char* const page = usr::map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0u, 4096u);
     if (!page) return abi::kErrInval;
+    if (op == Op::kGetLock || op == Op::kSetLock) {
+        if (!msg.fid) return abi::kErrInval;
+        if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
+        const auto& file = g_fids[msg.fid - 1u];
+        return usr::file_lock(locks, file.node->ino, msg.client_id, op, page, file.readable, file.writable);
+    }
     const usr::Client who(ring, msg);
+    if (op == Op::kMkfifo) {
+        if (msg.fid) return abi::kErrInval;
+        const usr::IpcPathView path(ring, msg);
+        if (!path.ok()) return abi::kErrInval;
+        Walked at;
+        const int32_t rc = usr::may_create(g_fs, who, usr::walk(g_fs, who, path.data(), path.len(), false, at), at);
+        if (rc < 0) return rc;
+        abi::FileAttributes a;
+        __builtin_memcpy(&a, page, sizeof(a));
+        Node* n = g_fs.make(at.dir, at.name, at.len, who.creates(at.dir->owner, a.mode & 0777u, false), kIfFifo);
+        if (!n) return abi::kErrNoMem;
+        n->atime = n->mtime = n->ctime = at.dir->mtime = now(ring);
+        return abi::kErrOk;
+    }
     if (op == Op::kSymlink) return msg.fid ? static_cast<int32_t>(abi::kErrInval) : make_link(ring, who, msg, page);
     int32_t status = 0;
     Node* const n = find(ring, who, msg, op != Op::kLstat && op != Op::kReadlink, status);
@@ -470,6 +491,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep = usr::ring_call(ring, serve);
     if (ep < 0) usr::exit(ring, 1);
 
+    usr::RecordLocks locks;
     abi::IpcMsg msg{};
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
@@ -487,13 +509,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ? nullptr
             : usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
 
-        if (op == abi::OpCode::kClose) {
+        if (op == abi::OpCode::kClose || op == abi::OpCode::kDropLocks) {
             if (g_fids.open(msg.fid)) {
-                g_fs.close(g_fids[msg.fid - 1u].node);
-                g_fids.close(msg.fid);
+                Node* node = g_fids[msg.fid - 1u].node;
+                usr::drop_locks(locks, node->ino, msg.client_id);
+                if (op == abi::OpCode::kClose) {
+                    g_fs.close(node);
+                    g_fids.close(msg.fid);
+                }
             }
-            reply_status = abi::kErrOk;
-        } else if (op == abi::OpCode::kDropLocks) {
             reply_status = abi::kErrOk;
         } else if (op == abi::OpCode::kOpen) {
             reply_status = open_file(ring, msg);
@@ -533,11 +557,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == abi::OpCode::kLink) {
             reply_status = link_file(ring, msg);
         } else if (op == abi::OpCode::kFileControl) {
-            reply_status = file_control(ring, msg);
+            reply_status = file_control(locks, ring, msg);
         } else if (op == abi::OpCode::kStat) {
             seen = find(ring, usr::Client(ring, msg), msg, !(msg.file_offset & abi::kStatNoFollow), reply_status);
             if (seen) {
-                const uint32_t kind = seen->is_dir() ? 2u : seen->is_link() ? 3u : 1u;
+                const uint32_t kind = seen->is_dir() ? 2u : seen->is_link() ? 3u : seen->type == kIfFifo ? 5u : 1u;
                 const uint32_t size = static_cast<uint32_t>(seen->size);
                 stat_high = size >> 28;
                 reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
@@ -556,6 +580,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 104);
+        if (op == abi::OpCode::kOpen && reply_status > 0 && g_fids.open(static_cast<uint32_t>(reply_status))) {
+            const Node& node = *g_fids[reply_status - 1].node;
+            if (node.type == kIfFifo || node.type == kIfReg) {
+                reply.aux[0] = node.type == kIfFifo ? abi::kReplyFifo : abi::kReplyRegular;
+                reply.aux[1] = node.ino;
+            }
+        }
         if (seen) {
             reply.aux[0] = abi::kReplyStat;
             reply.aux[1] = stat_high | abi::kReplyStatMtime;

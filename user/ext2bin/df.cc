@@ -22,7 +22,7 @@ int32_t find_mount(abi::IoRing& ring, const char* path, char (&mount)[abi::kPath
                             static_cast<uint32_t>(strlen(path)), abi::kStatMount, 1);
     sq.aux[0] = reinterpret_cast<uintptr_t>(mount);
     sq.aux[1] = sizeof(mount);
-    return usr::ring_call(ring, sq);
+    return usr::call_service(ring, sq);
 }
 
 void quantity(char (&text)[32], uint64_t count, uint32_t unit) {

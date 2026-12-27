@@ -468,6 +468,7 @@ void tcp_icmp(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport,
 void tcp_detach(const Iface* ifc);
 void tcp_flush(); // acknowledgements of what poll_all() received
 void tcp_timers();
+const char* tcp_state_name(const Conn* c);
 void tcp_text(const Conn* c, Text& out);
 void tcp_remote(const Conn* c, Ip* ip, uint16_t* port);
 void tcp_local(const Conn* c, Ip* ip, uint16_t* port);

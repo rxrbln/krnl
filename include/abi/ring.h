@@ -156,6 +156,9 @@ enum class OpCode : uint8_t {
     kLink        = 75, // another name for a file (addr/len = file, aux[0]/aux[1] = new name), paths as kRename; a link is not
                        // followed -> 0, kErrNotImpl from file systems without hard links
     kEventSet    = 76, // persistent epoll-style event set (op_flags = EventSetOp): O(ready) readiness delivery
+    kRoot        = 77, // per-process root and cwd = directory at addr/len; optional aux[0]/aux[1] path for the old root
+    kBindMount   = 78, // op_flags = BindMountOp. Shell namespace inherited across fork/spawn.
+    kUname       = 79, // flags 0: read SystemName, 1: set the node name from addr/len (root)
 };
 
 enum EventSetOp : uint32_t {
@@ -164,6 +167,17 @@ enum EventSetOp : uint32_t {
     kEventSetMod    = 2, // handle = set_fd, aux[0] = target_fd, aux[1] = PollEvents, offset = user_data -> 0
     kEventSetDel    = 3, // handle = set_fd, aux[0] = target_fd -> 0
     kEventSetWait   = 4, // handle = set_fd, addr = EventItem*, len = max_events, aux[0] = timeout_ms -> ready count
+};
+
+struct SystemName {
+    static constexpr size_t kField = 65;
+    char sysname[kField], nodename[kField], release[kField], version[kField], machine[kField], domainname[kField];
+};
+
+enum BindMountOp : uint32_t {
+    kMountSession = 0, // start a session if the caller has not inherited one
+    kMountBind = 1,    // addr/len = mountpoint, aux[0]/aux[1] = source
+    kMountDetach = 2,  // addr/len = existing bind mount
 };
 
 enum GroupOp : uint32_t {
@@ -297,6 +311,7 @@ enum OpenFlags : uint32_t {
     kOpenTrunc  = 1u << 4,
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
     kOpenNoFollow  = 1u << 7, // do not follow a trailing symbolic link
+    kOpenNonBlock = 1u << 18, // do not wait for a FIFO peer
     kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
 };
 
@@ -480,6 +495,8 @@ inline constexpr uint64_t kReplyTerminal = 5u;
 // With status kErrLink: the path leads through a symbolic link, whose target is at addr/len. aux[1] = length of the path behind
 // the link, aux[2] = 1 for the second path of kRename and kLink. The kernel goes on with the new path, maybe at another server.
 inline constexpr uint64_t kReplyLink = 6u;
+inline constexpr uint64_t kReplyFifo = 7u; // kOpen returned a fid, aux[1] is its filesystem inode
+inline constexpr uint64_t kReplyRegular = 8u; // kOpen returned a regular file, aux[1] is its filesystem inode
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 // The payload SHM id travels in the high half of IpcMsg::file_offset, leaving
@@ -488,7 +505,8 @@ inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNo
 // the byte count and raw target. GetLock and SetLock exchange FileLock.
 enum class FileControl : uint32_t {
     kStat, kLstat, kReadlink, kSetTimes, kChmod, kChown, kSync, kGetLock, kSetLock,
-    kSymlink // makes the path a symbolic link to the NUL-terminated payload
+    kSymlink, // makes the path a symbolic link to the NUL-terminated payload
+    kMkfifo   // FileAttributes::mode contains the masked permissions
 };
 struct FileAttributes {
     uint32_t inode, mode, size, blocks, block_size, links, uid, gid;
@@ -501,7 +519,7 @@ struct FileLock {
 
 struct StatInfo {
     uint32_t inode;
-    uint32_t kind;   // 1 = file, 2 = directory, 3 = symbolic link, 4 = stream or generated text without a size
+    uint32_t kind;   // 1 = file, 2 = directory, 3 = symbolic link, 4 = unsized stream or generated text, 5 = FIFO
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
 };
@@ -510,7 +528,7 @@ struct FsSpace {
     uint64_t blocks = 0, free_blocks = 0, available_blocks = 0;
     uint64_t inodes = 0, free_inodes = 0; // inodes == 0 when the filesystem has no inode limit
     uint32_t block_size = 0;
-    uint32_t reserved = 0;
+    uint32_t type = 0; // optional statfs filesystem magic
     char source[64]{};
 };
 static_assert(sizeof(FsSpace) == 112);
@@ -662,6 +680,7 @@ enum ErrCode : int32_t {
     kErrNotEmpty = -19, // the directory to remove or to replace has entries (ENOTEMPTY)
     kErrNotDir   = -20, // ENOTDIR, for kUnlinkDir
     kErrNoMedium = -21, // no disk in the drive (ENOMEDIUM)
+    kErrNoBatch  = -22, // retry a linked open through the kernel, before any side effects
     kErrTimedOut = -110,
 };
 

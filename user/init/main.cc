@@ -779,13 +779,11 @@ int32_t unmount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVo
         const int32_t r = req.active(ring) ? usr::call_service(ring, q) : static_cast<int32_t>(abi::kErrTimedOut);
         usr::close(ring, fd);
         if (r < 0) return r;
-        if (r != 7) return abi::kErrIo;
-        // Wait briefly for the exiting FS server to close its /dev/loopN handle before detaching.
-        if (v.loop_num >= 0 && v.pid > 0) {
-            for (uint32_t ms = 0; ms < 2000u; ms += 10u) {
-                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(v.pid), 0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) break;
-                sleep_ms(ring, 10);
-            }
+        // The service replies just before exit. Wait for it to release the device claim before detaching any loop.
+        if (r != static_cast<int32_t>(q.len)) return abi::kErrIo;
+        if (v.pid > 0) {
+            const int32_t wr = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(v.pid), 0, 0, 0, 38));
+            if (wr != 0 && wr != abi::kErrInval) return abi::kErrIo;
         }
     } else if (!stop_service(ring, v.service, v.pid)) {
         return abi::kErrBusy;

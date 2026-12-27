@@ -1243,6 +1243,10 @@ void reap_task(Task& child) {
     child.batch_ready = false;
     child.pinned_ring_ptr = nullptr;
     child.pinned_ring_va = 0;
+    child.opening_fifo = 0;
+    child.fifo_ino = 0;
+    child.pending_open_inode = 0;
+    child.open_path.release();
     for (size_t s = 0; s < g_services.size(); ++s) {
         if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kNoTask;
     }
@@ -2016,6 +2020,12 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
             t.blocked_wait_tid = -1;
             t.blocked_futex_va = 0;
             t.blocked_svc_idx = -1;
+            if (t.opening_fifo) {
+                give_up_open(t);
+                t.pending_ipc_done = false;
+                t.pending_ipc_op = 0;
+                t.fifo_ino = 0;
+            }
             if (t.blocked_needs_reply) {
                 give_up_open(t);
                 t.blocked_needs_reply = false;
@@ -2627,7 +2637,8 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.owned.transfer_from(g_pmm, elf.pages);
     p.code_lo = elf.code_lo, p.code_hi = elf.code_hi;
     init_task_vm(p, elf.bss_start, elf.bss_end, elf.max_vaddr, stack_lazy_end);
-    for (size_t s = 0; s < 32; ++s) p.sig_handlers[s] = 0;
+    for (auto& handler : p.sig_handlers)
+        if (handler != abi::kSigIgn) handler = abi::kSigDfl;
     p.sig_stack_top = 0;
     p.pending_sig_mask = 0;
     p.in_signal = false;

@@ -135,6 +135,7 @@ constexpr Fixed kProcFiles[] = {
 constexpr Fixed kTaskFiles[] = {
     {"status", FdKind::kProcStatus, kReg | 0400},
     {"fds", FdKind::kProcFds, kReg | 0400},
+    {"fdinfo", FdKind::kProcFdInfo, kReg | 0400},
 };
 
 template <size_t N>
@@ -467,12 +468,12 @@ int32_t find_in_proc(Path rest, BuiltinEntry& out) {
         const Task* const task = find_task_by_id(pid);
         if (!task) return abi::kErrNoEnt;
         if (file.empty()) {
-            out = {.kind = FdKind::kVfsDir, .service = pid, .mode = kDir | 0555, .uid = task->uid, .gid = task->gid};
+            out = {.kind = FdKind::kVfsDir, .fid = pid, .service = 1, .mode = kDir | 0555, .uid = task->uid, .gid = task->gid};
             return abi::kErrOk;
         }
         const Fixed* const f = find_fixed(kTaskFiles, file);
         if (!f) return abi::kErrNoEnt;
-        out = {.kind = f->kind, .fid = pid, .service = f->kind == FdKind::kProcStatus ? task->id_round : 0, .mode = f->mode, .uid = task->uid, .gid = task->gid};
+        out = {.kind = f->kind, .fid = pid, .service = task->id_round, .mode = f->mode, .uid = task->uid, .gid = task->gid};
         return abi::kErrOk;
     }
     const Fixed* const f = file.empty() ? find_fixed(kProcFiles, name) : nullptr;
@@ -690,8 +691,9 @@ bool entry_of(const FdEntry& fd, BuiltinEntry& out, uint32_t& inode) {
     } else if (!fixed_of(kDevFiles, fd.kind, out) && !fixed_of(kProcFiles, fd.kind, out) && !fixed_of(kTaskFiles, fd.kind, out)) {
         return false;
     }
-    const uint32_t pid = fd.kind == FdKind::kVfsDir ? fd.service_idx : fd.kind == FdKind::kProcStatus || fd.kind == FdKind::kProcFds ? fd.server_fid : 0;
-    if (const Task* const task = pid != 0 ? find_task_by_id(pid) : nullptr) out.uid = task->uid, out.gid = task->gid;
+    const bool task_entry = (fd.kind == FdKind::kVfsDir && fd.service_idx != 0) || fd.kind == FdKind::kProcStatus ||
+                            fd.kind == FdKind::kProcFds || fd.kind == FdKind::kProcFdInfo;
+    if (const Task* const task = task_entry ? find_task_by_id(fd.server_fid) : nullptr) out.uid = task->uid, out.gid = task->gid;
     inode = inode_of(out, path, len);
     return true;
 }
@@ -734,7 +736,11 @@ int32_t open_kernel_path(Task* t, const abi::Sqe& sqe, const char* path, size_t 
     if (!may_open(*t, e, sqe.op_flags) || (e.is_dir() && (sqe.op_flags & abi::kOpenWrite) != 0)) return abi::kErrPerm;
     if (e.is_dir() && e.service == 0 && (e.fid = dir_number(path, len)) == 0) return abi::kErrNoMem;
     if (const int32_t claimed = e.kind == FdKind::kDevKcons ? claim_kcons(*t) : abi::kErrOk; claimed < 0) return claimed;
-    return alloc_fd(t, e.kind, e.service, sqe.op_flags, e.fid);
+    const int32_t fd = alloc_fd(t, e.kind, e.service, sqe.op_flags, e.fid);
+    if (fd >= 0) {
+        if (OpenFile* f = open_file(process_of(t).fds[fd])) (void)f->path.assign(path, len);
+    }
+    return fd;
 }
 
 int32_t kernel_path_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, const char* path, size_t len, int32_t svc) {
@@ -768,7 +774,7 @@ int32_t device_server_reply(Task* t, const abi::Sqe& sqe, uint32_t svc, int32_t 
 void list_kernel_dir(const FdEntry& fd, kern::String& out) {
     Listing to{out};
     if (fd.service_idx != 0) {
-        if (find_task_by_id(fd.service_idx)) list_fixed(kTaskFiles, to);
+        if (find_task_by_id(fd.server_fid)) list_fixed(kTaskFiles, to);
         return;
     }
     const kern::ByteBuf& path = g_dirs[fd.server_fid - 1];

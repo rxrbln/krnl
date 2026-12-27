@@ -344,7 +344,7 @@ inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
             const BlkBatchReq& r = reqs[pos];
             abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                    static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase);
-            sq.flags = abi::kSqeFlagShm | (r.is_write ? uint32_t{abi::kSqeFlagWaitReply} : 0u);
+            sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
             sq.offset = r.shm_offset;
             sq.aux[0] = shm_id;
             sq.aux[1] = r.file_offset;
@@ -355,11 +355,12 @@ inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
             ++pos;
             continue;
         }
+        // Loop devices translate these requests individually, so reads also need in-place retries.
         for (size_t i = 0; i < n; ++i) {
             const BlkBatchReq& r = reqs[pos + i];
             abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                    static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase + i);
-            sq.flags = abi::kSqeFlagShm | (r.is_write ? uint32_t{abi::kSqeFlagWaitReply} : 0u);
+            sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
             sq.offset = r.shm_offset;
             sq.aux[0] = shm_id;
             sq.aux[1] = r.file_offset;

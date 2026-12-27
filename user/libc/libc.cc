@@ -850,6 +850,7 @@ int memcmp(const void* a, const void* b, size_t n) { return usr::memops::compare
 static int open_file(const char* path, int flags, mode_t mode) {
     if (!path) { errno = EINVAL; return -1; }
     uint32_t kf = to_kern_open_flags(flags);
+    if (flags & O_NONBLOCK) kf |= abi::kOpenNonBlock;
     if (flags & O_CREAT) kf |= abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
     const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kOpen, 0,
                                                                  reinterpret_cast<uintptr_t>(path),

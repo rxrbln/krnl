@@ -31,7 +31,7 @@ struct TcpDir {
 
 enum class File : uint8_t {
     kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
-    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections, kNat,
+    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections, kNat, kSockets,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
     kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan, kIfPeers, kIfPort, kIfDev,
 };
@@ -44,7 +44,7 @@ constexpr Entry kRootFiles[] = {
     {"arp", File::kArp}, {"connections", File::kConnections}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dns", File::kDns},
     {"firewall", File::kFirewall}, {"interfaces", File::kInterfaces},
     {"ip", File::kIp}, {"ip6", File::kIp6}, {"mac", File::kMac}, {"nat", File::kNat}, {"ntp", File::kNtp}, {"ping", File::kPing},
-    {"ping6", File::kPing6}, {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
+    {"ping6", File::kPing6}, {"route", File::kRoute}, {"sockets", File::kSockets}, {"stats", File::kStats}, {"tftp", File::kTftp},
 };
 constexpr Entry kIfFiles[] = {
     {"addr", File::kIfAddr}, {"capture", File::kIfCapture}, {"ctl", File::kIfCtl}, {"dev", File::kIfDev},
@@ -205,7 +205,8 @@ int32_t tcp_command(Request& r, TcpDir* d) {
         Ip local;
         if (w.next_is("local") && (!w.next(&p, &pn) || !parse_ip(p, pn, &local))) return abi::kErrInval;
         const int32_t e = tcp_connect(d->c, ip, port, lport, ifc, local);
-        d->waiting = e == abi::kErrNoEnt && iface_configuring() && waits(r, kConfigMs);
+        d->waiting = e == abi::kErrNoEnt && !d->nonblock && !usr::msg_nonblock(m) &&
+                     iface_configuring() && waits(r, kConfigMs);
         if (d->waiting) return kPend;
         if (e < 0) return e;
         r.taken = done;
@@ -664,6 +665,32 @@ void listing(const Session* s, Text& t) {
     }
 }
 
+// Take one snapshot without opening or consuming any conversation files.
+void sockets_text(Text& t) {
+    auto row = [&](const char* proto, const char* state, Ip local, uint16_t port, Ip remote, uint16_t peer) {
+        if (!port) return;
+        if (local.any() && remote.v4()) local = ip4(0);
+        if (remote.any() && local.v4()) remote = ip4(0);
+        t.str(proto).str(local.v4() ? "4 " : "6 ").str(state).str(" ").ip(local).str(" ").num(port)
+            .str(" ").ip(remote).str(" ").num(peer).str("\n");
+    };
+    for (size_t i = 0; i < g_tcp.size(); ++i) {
+        const TcpDir* d = g_tcp[i];
+        if (!d || !d->c) continue;
+        Ip local, remote;
+        uint16_t port, peer;
+        tcp_local(d->c, &local, &port);
+        tcp_remote(d->c, &remote, &peer);
+        row("tcp", tcp_state_name(d->c), local, port, remote, peer);
+    }
+    for (size_t i = 0; i < g_udp.size(); ++i) {
+        const Udp* u = g_udp[i];
+        if (!u) continue;
+        row("udp", u->connected ? "ESTABLISHED" : "UNCONN", u->local, u->lport,
+            u->connected ? u->remote : Ip{}, u->connected ? u->rport : 0);
+    }
+}
+
 // The text of a file as it is now, or kPend while it is being found out.
 int32_t fill(Request& r, Session* s) {
     Text& t = s->text;
@@ -719,6 +746,9 @@ int32_t fill(Request& r, Session* s) {
         break;
     case File::kNat:
         nat_text(t);
+        break;
+    case File::kSockets:
+        sockets_text(t);
         break;
     case File::kConnections:
         fw_connections(t);

@@ -76,8 +76,10 @@ struct LoopDev {
     bool     used = false;
     uint32_t number = 0;
     int32_t  fd = -1;
+    uint64_t offset = 0;
     uint64_t bytes = 0;
     uint64_t sectors = 0;
+    uint64_t backing_ino = 0;
     bool     ro = true;
     bool     written = false;
     int32_t  ep = -1;
@@ -184,12 +186,13 @@ bool backing_sync(LoopDev& d) {
 struct ProbeDev {
     blk::BlkDev dev{};
     int32_t fd = -1;
+    uint64_t offset = 0;
 };
 
 bool probe_read_sector(blk::BlkDev* self, abi::IoRing&, uint64_t sector, char* out_buf, size_t len) {
     auto* p = reinterpret_cast<ProbeDev*>(self);
     uint32_t got = 0;
-    if (!backing_read(p->fd, sector * kSectorSize, reinterpret_cast<uint8_t*>(out_buf), static_cast<uint32_t>(len), &got))
+    if (!backing_read(p->fd, p->offset + sector * kSectorSize, reinterpret_cast<uint8_t*>(out_buf), static_cast<uint32_t>(len), &got))
         return false;
     if (got < len) return false;
     return true;
@@ -206,19 +209,27 @@ void cleanup_loop(LoopDev& d) {
         d.fd = -1;
     }
     d.path.clear();
+    d.offset = 0;
     d.bytes = 0;
     d.sectors = 0;
+    d.backing_ino = 0;
     d.ro = true;
     d.written = false;
     d.scheme = "none";
     d.used = false;
 }
 
-int32_t attach_loop(const char* path, size_t path_len, bool force_ro) {
+int32_t attach_loop(const char* path, size_t path_len, bool force_ro, int32_t want_slot = -1, uint64_t offset = 0) {
     if (!path || path_len == 0 || path[0] != '/') return abi::kErrInval;
     int32_t slot = -1;
-    for (uint32_t i = 0; i < kMaxLoops; ++i) {
-        if (!g_loops[i].used) { slot = static_cast<int32_t>(i); break; }
+    if (want_slot >= 0) {
+        if (want_slot >= static_cast<int32_t>(kMaxLoops)) return abi::kErrInval;
+        if (g_loops[static_cast<uint32_t>(want_slot)].used) return abi::kErrBusy;
+        slot = want_slot;
+    } else {
+        for (uint32_t i = 0; i < kMaxLoops; ++i) {
+            if (!g_loops[i].used) { slot = static_cast<int32_t>(i); break; }
+        }
     }
     if (slot < 0) return abi::kErrNoMem;
 
@@ -231,7 +242,7 @@ int32_t attach_loop(const char* path, size_t path_len, bool force_ro) {
     ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
     const int32_t sr = usr::call_service(g_ring, ssq);
     if (sr < 0) return sr;
-    if (st.kind != 1 || st.size < kSectorSize) return abi::kErrInval;
+    if (st.kind != 1 || offset >= st.size || (want_slot < 0 && st.size < kSectorSize)) return abi::kErrInval;
 
     bool ro = force_ro;
     int32_t fd = -1;
@@ -252,8 +263,10 @@ int32_t attach_loop(const char* path, size_t path_len, bool force_ro) {
     d.used = true;
     d.number = static_cast<uint32_t>(slot);
     d.fd = fd;
-    d.bytes = st.size;
-    d.sectors = st.size / kSectorSize;
+    d.offset = offset;
+    d.bytes = st.size - offset;
+    d.sectors = d.bytes / kSectorSize;
+    d.backing_ino = st.inode;
     d.ro = ro;
     d.written = false;
     d.path.clear();
@@ -275,18 +288,22 @@ int32_t attach_loop(const char* path, size_t path_len, bool force_ro) {
     d.ep_parts = serve(parts_path, 0);
 
     // Probe optional MBR/GPT/APM partition table so partitioned disk images also get /dev/loop<n>p<m>.
-    ProbeDev probe{};
-    probe.dev.sector_size = kSectorSize;
-    probe.dev.max_copy_bytes = kSectorSize;
-    probe.dev.sectors = d.sectors;
-    probe.dev.read_sector = probe_read_sector;
-    probe.fd = d.fd;
     d.parts.clear();
-    d.scheme = blk::read_partitions(&probe.dev, g_ring, &d.parts);
-    for (blk::Partition& p : d.parts) {
-        char ppath[48]{};
-        (void)usr::fmt_buf(ppath, "/dev/loop%up%u", d.number, p.number);
-        p.ep = serve(ppath, abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
+    d.scheme = "none";
+    if (d.sectors > 0) {
+        ProbeDev probe{};
+        probe.dev.sector_size = kSectorSize;
+        probe.dev.max_copy_bytes = kSectorSize;
+        probe.dev.sectors = d.sectors;
+        probe.dev.read_sector = probe_read_sector;
+        probe.fd = d.fd;
+        probe.offset = d.offset;
+        d.scheme = blk::read_partitions(&probe.dev, g_ring, &d.parts);
+        for (blk::Partition& p : d.parts) {
+            char ppath[48]{};
+            (void)usr::fmt_buf(ppath, "/dev/loop%up%u", d.number, p.number);
+            p.ep = serve(ppath, abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
+        }
     }
 
     usr::KlogLine(g_ring).s("[loop] ").s(dev_path).s(" -> ").s(d.path.data())
@@ -312,6 +329,15 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     return t.read(msg);
 }
 
+int32_t read_ino(const abi::IpcMsg& msg) {
+    Text t;
+    for (uint32_t i = 0; i < kMaxLoops; ++i) {
+        const LoopDev& d = g_loops[i];
+        if (d.used && d.backing_ino) t.u(d.backing_ino).s("\n");
+    }
+    return t.read(msg);
+}
+
 int32_t write_ctl(const abi::IpcMsg& msg) {
     if (!abi::client_root(msg)) return abi::kErrPerm;
     const char* text = msg.shm_id ? client_data(msg) : (msg.len <= sizeof(msg.data) ? msg.data : nullptr);
@@ -326,7 +352,27 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
     };
 
     int32_t r = abi::kErrInval;
-    if (has_pfx("attach_ro ")) {
+    if (has_pfx("attach_at ")) {
+        const char* p = text + 10u;
+        const char* const end = text + len;
+        uint32_t num = 0;
+        if (p >= end || *p < '0' || *p > '9') return abi::kErrInval;
+        while (p < end && *p >= '0' && *p <= '9') {
+            if (num >= 1000u) return abi::kErrInval;
+            num = num * 10u + static_cast<uint32_t>(*p++ - '0');
+        }
+        if (p + 4 > end || *p++ != ' ') return abi::kErrInval;
+        bool force_ro = false;
+        if (p[0] == 'r' && p[1] == 'o' && p[2] == ' ') force_ro = true;
+        else if (p[0] == 'r' && p[1] == 'w' && p[2] == ' ') force_ro = false;
+        else return abi::kErrInval;
+        p += 3;
+        uint64_t off = 0;
+        if (p >= end || *p < '0' || *p > '9') return abi::kErrInval;
+        while (p < end && *p >= '0' && *p <= '9') off = off * 10u + static_cast<uint64_t>(*p++ - '0');
+        if (p >= end || *p++ != ' ' || p >= end) return abi::kErrInval;
+        r = attach_loop(p, static_cast<size_t>(end - p), force_ro, static_cast<int32_t>(num), off);
+    } else if (has_pfx("attach_ro ")) {
         r = attach_loop(text + 10u, len - 10u, true);
     } else if (has_pfx("attach_rw ")) {
         r = attach_loop(text + 10u, len - 10u, false);
@@ -375,20 +421,23 @@ int32_t handle_rw(LoopDev& d, uint64_t base_byte, uint64_t range_bytes, const ab
     if (msg.file_offset >= range_bytes) return 0;
     const uint64_t avail = range_bytes - msg.file_offset;
     const uint32_t len = msg.len < avail ? msg.len : static_cast<uint32_t>(avail);
-    char* mem = client_data(msg);
-    if (!mem) return abi::kErrInval;
-    const uint64_t off = base_byte + msg.file_offset;
+    const uint64_t off = d.offset + base_byte + msg.file_offset;
     if (write) {
-        if (!backing_write(d.fd, off, reinterpret_cast<const uint8_t*>(mem), len)) return abi::kErrIo;
+        const uint8_t* src = msg.shm_id ? reinterpret_cast<const uint8_t*>(client_data(msg))
+                                        : (len <= sizeof(msg.data) ? reinterpret_cast<const uint8_t*>(msg.data) : nullptr);
+        if (!src) return abi::kErrInval;
+        if (!backing_write(d.fd, off, src, len)) return abi::kErrIo;
         d.written = true;
         return static_cast<int32_t>(len);
     }
+    char* mem = client_data(msg);
+    if (!mem) return abi::kErrInval;
     uint32_t got = 0;
     if (!backing_read(d.fd, off, reinterpret_cast<uint8_t*>(mem), len, &got)) return abi::kErrIo;
     return static_cast<int32_t>(got);
 }
 
-int32_t handle_msg(const abi::IpcMsg& msg, int32_t ep_ctl) {
+int32_t handle_msg(const abi::IpcMsg& msg, int32_t ep_ctl, int32_t ep_ino) {
     const auto ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool read = op == abi::OpCode::kRead;
@@ -397,6 +446,9 @@ int32_t handle_msg(const abi::IpcMsg& msg, int32_t ep_ctl) {
 
     if (ep == ep_ctl) {
         return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
+    }
+    if (ep == ep_ino) {
+        return read ? read_ino(msg) : close ? abi::kErrOk : abi::kErrInval;
     }
 
     for (uint32_t i = 0; i < kMaxLoops; ++i) {
@@ -455,6 +507,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
 
     const int32_t ep_ctl = serve("/dev/loop.ctl", 0);
     if (ep_ctl < 0) usr::exit(g_ring, 1);
+    const int32_t ep_ino = serve("/dev/loop.ino", 0);
 
     abi::IpcMsg msg{};
     while (!usr::stop_requested()) {
@@ -463,7 +516,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
         usr::stop_ends_wait(recv);
         const int32_t r = usr::ipc_recv(g_ring, recv);
         if (r <= 0) continue;
-        const int32_t rc = handle_msg(msg, ep_ctl);
+        const int32_t rc = handle_msg(msg, ep_ctl, ep_ino);
         if (msg.req_id != 0) {
             abi::Sqe rep = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(rc), 103);
             (void)usr::ring_call(g_ring, rep);
@@ -473,6 +526,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     for (uint32_t i = 0; i < kMaxLoops; ++i) {
         if (g_loops[i].used) cleanup_loop(g_loops[i]);
     }
+    int32_t ino = ep_ino;
+    unserve(ino);
     int32_t ctl = ep_ctl;
     unserve(ctl);
     usr::exit(g_ring, 0);
