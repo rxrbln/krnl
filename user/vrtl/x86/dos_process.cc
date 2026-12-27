@@ -76,24 +76,80 @@ void Dos::make_psp(uint16_t segment, uint16_t parent, uint16_t top) {
     if (uint8_t* const p = _vm.at(psp + 0x6Du, 11)) memset(p, ' ', 11); // file names of no arguments
 }
 
+uint16_t Dos::read_program(const std::string& path, Image& image, std::string& name, uint8_t& exec_drv) const {
+    exec_drv = _cur_drive;
+    if (!canonical(path, name, &exec_drv)) return kNoPath;
+    const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
+    if (exec_drv < 26u && _drives[exec_drv].iso_fd >= 0) {
+        uint32_t lba = 0, sz = 0;
+        bool is_dir = false;
+        if (!iso_lookup(exec_drv, name, lba, sz, is_dir) || is_dir || !sz || sz > max_img) return kNoFile;
+        image.data = static_cast<uint8_t*>(malloc(sz));
+        if (!image.data) return kNoMemory;
+        for (uint32_t s = 0; s * 2048u < sz; ++s) {
+            uint8_t sec[2048]{};
+            if (!iso_read_sector(_drives[exec_drv], lba + s, sec)) return kNoFile;
+            const size_t n = sz - s * 2048u < 2048u ? sz - s * 2048u : 2048u;
+            memcpy(image.data + s * 2048u, sec, n);
+        }
+        image.size = sz;
+        return kOk;
+    }
+    std::string host;
+    if (const uint16_t error = host_path(path, host, false, &exec_drv)) return error;
+    uint16_t error = kOk;
+    const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error, exec_drv);
+    if (fd < 0) return error;
+    const bool ok = read_fd(fd, image, max_img);
+    close(fd);
+    return ok ? kOk : kNoFile;
+}
+
 // Runs a program, or only loads it (AL=1) and tells its entry in the caller's block.
 uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::string& tail, bool run, uint32_t block) {
     Image image;
     std::string host = path, name;
+    uint8_t exec_drv = _cur_drive;
     if (_psp) {
-        uint8_t drv = _cur_drive;
-        if (const uint16_t error = host_path(path, host, false, &drv)) return error;
-        canonical(path, name, &drv);
-        uint16_t error = kOk;
-        const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error, drv);
-        if (fd < 0) return error;
-        const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
-        const bool ok = read_fd(fd, image, max_img);
-        close(fd);
-        if (!ok) return kNoFile;
+        if (const uint16_t error = read_program(path, image, name, exec_drv)) return error;
     } else {
-        const size_t slash = path.rfind('/');
-        canonical(slash == std::string::npos ? path : path.substr(slash + 1), name);
+        // Match the launched executable against mapped drives (preferring non-C: drives like --cdrom D:)
+        // so installers launched from CD-ROM know their source drive and directory.
+        std::string abs_host = host;
+        if (abs_host.empty() || abs_host[0] != '/') {
+            char cwd_buf[512]{};
+            if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
+                abs_host = std::string(cwd_buf) + "/" + abs_host;
+            }
+        }
+        size_t best_len = 0;
+        uint8_t best_drv = _cur_drive;
+        std::string best_rel;
+        for (uint8_t d = 0; d < 26u; ++d) {
+            if (!_drives[d].mounted || _drives[d].root.empty()) continue;
+            const std::string& r = _drives[d].root;
+            if (abs_host.size() > r.size() && abs_host.compare(0, r.size(), r) == 0 && abs_host[r.size()] == '/') {
+                if (r.size() > best_len || (r.size() == best_len && d != 2u)) {
+                    best_len = r.size();
+                    best_drv = d;
+                    best_rel = abs_host.substr(r.size() + 1u);
+                }
+            }
+        }
+        if (best_len > 0) {
+            exec_drv = best_drv;
+            _cur_drive = exec_drv;
+            std::string rel_dos = "\\";
+            for (const char c : best_rel) rel_dos.push_back(c == '/' ? '\\' : c);
+            const size_t last_bs = rel_dos.rfind('\\');
+            std::string dir_part = last_bs > 0 ? rel_dos.substr(0, last_bs) : "\\";
+            std::string dir_canon;
+            if (canonical(dir_part, dir_canon, &exec_drv)) _drives[exec_drv].cwd = dir_canon;
+            canonical(rel_dos, name, &exec_drv);
+        } else {
+            const size_t slash = path.rfind('/');
+            canonical(slash == std::string::npos ? path : path.substr(slash + 1), name, &exec_drv);
+        }
         struct stat st{};
         if (stat(host.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
         if (access(host.c_str(), R_OK) != 0 || !image.read(host.c_str())) return kNoFile;
@@ -130,7 +186,8 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
             at += static_cast<uint32_t>(s.size()) + 1u;
         }
     strings += '\0', strings += '\1', strings += '\0';
-    strings += "C:" + name, strings += '\0';
+    strings.push_back(static_cast<char>('A' + exec_drv));
+    strings += ":" + name, strings += '\0';
     uint16_t largest = 0;
     const uint16_t saved = _strategy;
     _strategy = 0;
@@ -192,24 +249,25 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
 }
 
 uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor) {
-    std::string host;
-    if (const uint16_t error = host_path(path, host)) return error;
-    uint16_t error = kOk;
-    const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error);
-    if (fd < 0) return error;
     Image image;
-    const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
-    const bool ok = read_fd(fd, image, max_img);
-    close(fd);
-    if (!ok) return kNoFile;
+    std::string name;
+    uint8_t drv = _cur_drive;
+    if (const uint16_t error = read_program(path, image, name, drv)) return error;
     ExeHeader exe{};
     if (image.size >= sizeof(exe)) memcpy(&exe, image.data, sizeof(exe));
-    const bool is_exe = exe.magic == kExeMagic;
+    const bool is_exe = exe.magic == kExeMagic || exe.magic == kExeMagic2;
     const size_t skip = is_exe ? exe.header * 16u : 0;
-    if (skip > image.size || (is_exe && exe.table + exe.relocations * 4u > image.size)) return kBadFormat;
-    uint8_t* to = _vm.at(linear(segment, 0), image.size - skip);
+    size_t bytes = image.size;
+    if (is_exe) {
+        if (exe.last_page > 512u || (exe.pages == 0 && exe.last_page != 0)) return kBadFormat;
+        const size_t told = exe.pages * 512u - (exe.last_page ? 512u - exe.last_page : 0u);
+        if (told < bytes) bytes = told;
+        if (skip > bytes || exe.table + exe.relocations * 4u > image.size) return kBadFormat;
+        bytes -= skip;
+    }
+    uint8_t* to = _vm.at(linear(segment, 0), bytes);
     if (!to) return kNoMemory;
-    memcpy(to, image.data + skip, image.size - skip);
+    memcpy(to, image.data + skip, bytes);
     for (uint32_t i = 0; is_exe && i < exe.relocations; ++i) {
         uint16_t at[2];
         memcpy(at, image.data + exe.table + i * 4u, sizeof(at));

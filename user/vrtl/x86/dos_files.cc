@@ -508,10 +508,17 @@ bool Dos::canonical(const std::string& name, std::string& out, uint8_t* drive_ou
             path += '\\', path += part;
             continue;
         }
-        // DOS cuts what is too long.
+        // DOS cuts what is too long and strips trailing spaces from 8.3 name and extension.
         const size_t dot = part.find('.');
-        std::string cut = part.substr(0, dot).substr(0, kName);
-        if (dot != std::string::npos && dot + 1 < part.size()) cut += '.' + part.substr(dot + 1, kExtension);
+        std::string base = part.substr(0, dot).substr(0, kName);
+        while (!base.empty() && base.back() == ' ') base.pop_back();
+        if (base.empty()) return false;
+        std::string cut = base;
+        if (dot != std::string::npos && dot + 1 < part.size()) {
+            std::string ext = part.substr(dot + 1, kExtension);
+            while (!ext.empty() && ext.back() == ' ') ext.pop_back();
+            if (!ext.empty()) cut += '.' + ext;
+        }
         path += '\\';
         for (const char c : cut) path += upper(c);
     }

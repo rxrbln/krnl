@@ -95,7 +95,7 @@ bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16) {
         out = {sel, 0, 0, 0};
         return true;
     }
-    if ((sel & 4u) && _machine.firmware()) return _machine.vm().decode_ldt(sel, out);
+    if ((sel & 4u) && _machine.firmware() && _machine.firmware()->protected_mode()) return _machine.vm().decode_ldt(sel, out);
     if ((sel & 0xFFFCu) == 0x0040u && _machine.firmware() && !_machine.firmware()->linux_user()) {
         out = {sel, static_cast<uint16_t>(kSegData16 | 0x60u), 0xFFFFu, 0x400u}; // DPMI BIOS Data Area selector 0040h
         return true;
@@ -1397,7 +1397,7 @@ bool Interpreter::step(const Insn& in) {
                 if (_machine.stopped()) _last = true;
                 return ok;
             }
-            if (_machine.firmware()) return false; // DPMI intercepts protected-mode INT n
+            if (_machine.firmware() && _machine.firmware()->protected_mode()) return false; // DPMI intercepts protected-mode INT n
             return deliver_pm(vec, false, 0, next);
         }
         const uint16_t to_ip = static_cast<uint16_t>(load(vec * 4u, 2));
@@ -1754,7 +1754,8 @@ bool Interpreter::run(uint64_t until, bool masked) {
     set_shape();
 
     bool any = false, alone = false, probe_jit = true, backedge = false; // alone: the next instruction is one that its region could not carry out
-    const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software(), kernel_pm = continuous && !_machine.firmware();
+    const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software();
+    const bool kernel_pm = continuous && (!_machine.firmware() || (!_machine.firmware()->linux_user() && !_machine.firmware()->protected_mode()));
     const int32_t jit_budget = _jit.budget();
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
     const uint32_t linger = _machine.vga().view() == Vga::View::kPlanes ? 4096u : kLinger;

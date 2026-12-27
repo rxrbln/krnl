@@ -41,7 +41,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
     }
     case 0x0501: {
         const uint32_t req = pair(g.rbx, g.rcx);
-        const uint32_t at = _memory.allocate(req, HighMemory::kDpmi);
+        const uint32_t at = _memory.allocate(req, client_owner());
         if (!at) return kNoMemoryLeft;
         const uint32_t pages = (req + kDpmiPage - 1u) / kDpmiPage;
         _linear_blocks.push_back({at, pages * kDpmiPage, std::vector<uint16_t>(pages, 0x0009u)});
@@ -83,7 +83,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         if (!size || (req_addr & (kDpmiPage - 1u)) != 0 || (flags & ~1u) != 0) return kBadValue;
         const uint32_t pages = (size + kDpmiPage - 1u) / kDpmiPage;
         const uint32_t aligned = pages * kDpmiPage;
-        const uint32_t at = _memory.allocate(aligned, HighMemory::kDpmi);
+        const uint32_t at = _memory.allocate(aligned, client_owner());
         if (!at) return kNoMemoryLeft;
         if (req_addr && at != req_addr) {
             _memory.free(at);

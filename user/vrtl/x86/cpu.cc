@@ -105,7 +105,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
             g.cs = {to_cs, kSegCode16, 0xFFFF, static_cast<uint64_t>(to_cs) << 4};
             g.rip = to_ip;
             set_regs(g);
-        } else if (!_machine.firmware()) {
+        } else if (!_machine.firmware() || (!_machine.firmware()->linux_user() && !_machine.firmware()->protected_mode())) {
             const bool has_err = (r.event & abi::x86::kVmEventError) != 0;
             if (!_interpreter.deliver_event(vec, has_err, r.event_error)) {
                 r.exit = {};
@@ -166,7 +166,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         set_regs(g);
         r.rip = g.rip;
     };
-    if ((g.cr0 & kCr0Pe) && _machine.firmware() && !_machine.firmware()->linux_user()) {
+    if ((g.cr0 & kCr0Pe) && _machine.firmware() && _machine.firmware()->protected_mode()) {
         uint32_t vec = 0, err = 0;
         if (_interpreter.take_fault(vec, err)) {
             r.exit.reason = abi::kVmExitFault;
@@ -176,7 +176,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         }
     }
     if (p) {
-        if ((g.cr0 & kCr0Pe) && _machine.firmware() && !_machine.firmware()->linux_user()) {
+        if ((g.cr0 & kCr0Pe) && _machine.firmware() && _machine.firmware()->protected_mode()) {
             // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.
             if (p[0] == 0xF4) {
                 r.exit.reason = abi::kVmExitFault;

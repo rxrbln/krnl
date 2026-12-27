@@ -232,6 +232,7 @@ private:
     void merge_free();
 
     // Programs
+    uint16_t read_program(const std::string& path, Image& image, std::string& name, uint8_t& exec_drv) const;
     uint16_t execute(const std::string& path, uint16_t environment, const std::string& tail, bool run, uint32_t block);
     uint16_t overlay(const std::string& path, uint16_t segment, uint16_t factor);
     void make_psp(uint16_t segment, uint16_t parent, uint16_t top);

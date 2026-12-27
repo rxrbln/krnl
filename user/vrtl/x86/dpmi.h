@@ -72,6 +72,28 @@ private:
         uint32_t base = 0, size = 0;
     };
 
+    static constexpr uint32_t kMaxClients = 16;
+    struct Client {
+        bool wide = false;
+        std::vector<uint64_t> table;
+        std::vector<uint8_t> used;
+        std::vector<Saved> saved;
+        Address vectors[256]{}, exceptions[32]{}, mouse_handler{};
+        Address pm_ext_exceptions[32]{}, rm_ext_exceptions[32]{};
+        Callback callbacks[kDpmiCallbacks]{};
+        std::vector<LinearBlock> linear_blocks;
+        std::vector<PhysMap> phys_maps;
+        uint32_t dpmi1_owner = 0;
+        uint16_t real_stack = 0, locked = 0, mouse_mask = 0;
+        uint32_t locked_base = 0;
+        uint16_t environment = 0, psp = 0;
+    };
+
+    HighMemory::Owner client_owner() const { return static_cast<HighMemory::Owner>(HighMemory::kDpmi + _clients.size()); }
+    void push_client();
+    void pop_client();
+    void sync_ldt(size_t old_count);
+
     // Descriptors
     uint64_t* descriptor(uint32_t selector);
     bool protected_selector(uint32_t selector) const;
@@ -139,6 +161,7 @@ private:
     uint16_t _real_stack = 0, _locked = 0, _mouse_mask = 0; // segment, selector, mouse event mask
     uint32_t _locked_base = 0;
     uint16_t _environment = 0, _psp = 0;
+    std::vector<Client> _clients; // suspended parent DPMI clients
 };
 
 } // namespace vrtl
