@@ -85,6 +85,7 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendDec,     abi::kPciDevDec21142,        probe_tulip_pci},
     {abi::kPciVendSgi,     abi::kPciDevSgiIoc3,         probe_ioc3_eth_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5709,        probe_bnx2_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm5705M,       probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714,        probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714S,       probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5715,        probe_tg3_pci},
@@ -273,7 +274,8 @@ struct Scan {
     void pci(const usr::PciRow& row) {
         NicDev* (*probe_fn)(abi::IoRing&, const abi::PciDevInfo&) = nullptr;
         for (const auto& e : kPciNicDrivers) if (e.vendor == row.vendor && e.device == row.device) probe_fn = e.probe;
-        bool can_adopt = probe_fn == probe_bnx2_pci;
+        bool can_adopt = probe_fn == probe_bnx2_pci ||
+                         (probe_fn == probe_tg3_pci && row.device == abi::kPciDevBcm5705M);
         if (!probe_fn && intel_wifi_claims(row.vendor, row.device)) probe_fn = probe_intel_wifi_pci;
         if (probe_fn == probe_intel_wifi_pci && (row.device == 0x08B1u || row.device == 0x08B2u)) can_adopt = true;
         if (!probe_fn && brcmfmac_pci_claims(row.vendor, row.device)) probe_fn = probe_brcmfmac_pci;
@@ -293,8 +295,7 @@ struct Scan {
             bind_pci(row, probe_fn, true);
             return;
         }
-        // devmgr can assign an adapter to this server before its firmware is
-        // mounted. Only adopt our own binding, never another driver's port.
+        // devmgr can assign an adapter before net-srv probes it. Adopt only our own binding.
         const bool assigned = (can_adopt || (probe_fn == probe_intel_wifi_pci && row.device == 0x24FDu)) &&
                               usr::pci_driver_is(row.line, row.len, "net-srv");
         if (!probe_fn || (!assigned && !usr::pci_driver_is(row.line, row.len, "none"))) return;
