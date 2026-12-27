@@ -1426,6 +1426,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!terminal_started && daemons[5].pid < 0)
         daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
 #endif
+#if defined(__x86_64__) && (defined(KRNL_INTERACTIVE) || defined(KRNL_GUI))
+    if (!graphical && !vga_console && !terminal_started)
+        (void)spawn_with_caps(ring, "intelwm", abi::kCapSuper | abi::kCapServer, abi::kSpawnServer, "intelwm console-pm");
+#endif
     // Spawn hello and the text shell; attach /dev/cons to stdio (0, 1, 2) for sh.
     if (daemons[16].pid < 0) daemons[16].pid = spawn_with_caps(ring, daemons[16].name, daemons[16].caps, abi::kSpawnServer);
     if (!terminal_started) {
