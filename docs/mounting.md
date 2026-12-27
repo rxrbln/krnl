@@ -181,7 +181,10 @@ and parities. `krnl` pulls USB disks under mounted ext4 volumes. A seed that fai
 
 ## btrfs
 
-`mount /dev/blk0p1 /btrfs rw` changes files and directories of a volume on one device. Reading knows zlib and zstd.
+`mount /dev/blk0p1 /btrfs rw` changes files and directories of a volume on one device. Reading and writing support zlib, lzo and zstd
+compression and all four btrfs checksum types (`crc32c`, `xxhash`, `sha256`, `blake2`). Regular data reads verify sector checksums against
+the checksum tree (unless the inode has `NODATASUM`), falling back to mirrored (`dup`) copies on mismatch and failing with an I/O error if no
+good copy remains.
 A volume is mounted read only, with the reason in the kernel log, if it has
 
 - a log tree that cannot be replayed,
@@ -194,34 +197,44 @@ A power cut leaves the volume as of the last commit, and so does an error in a t
 metadata (1 GiB on more than 50 GiB), but not more than a tenth of the device. It does not remove empty ones; Linux does. Some metadata stays
 reserved, so that files can be removed from a full volume.
 
-The top level tree is mounted, whatever the default subvolume is. Subvolumes and snapshots are directories in it. Files cannot be moved or have
-hard links from one to another, only copied, and `rmdir` removes an empty one. The rest is up to a tool:
+By default, the volume's default subvolume (top level 5 unless changed with `set-default`) is mounted. Another subvolume can be chosen by
+path or ID with mount options:
+
+```
+mount -t btrfs -o subvol=work /dev/blk0p1 /btrfs
+mount -t btrfs -o subvolid=5 /dev/blk0p1 /btrfs
+```
+
+Mounting a read-only snapshot mounts read only. Subvolumes and snapshots appear as directories under their parent subvolume. Files cannot be
+moved or have hard links from one to another, only copied, and `rmdir` removes an empty one. The rest is up to a tool:
 
 ```
 btrfs subvolume create /btrfs/work
 btrfs subvolume snapshot [-r] /btrfs/work /btrfs/before
 btrfs subvolume delete /btrfs/before
 btrfs subvolume list /btrfs
+btrfs subvolume get-default /btrfs
+btrfs subvolume set-default 256 /btrfs
 ```
 
-A snapshot can be made by the owner of its source, `-r` makes it read only. Only root can delete one that is not empty, and nobody one that has
-other subvolumes, open files or is the default one. The service frees the blocks in the background, and goes on after a crash, or with what
-Linux had begun to remove. The tool writes commands to `/btrfs/.ctl`, as `snapshot`, `snapshot-ro`, `subvolume` or `delete` and the paths, with
-a NUL between them. Quotas are not counted: Linux notices
-that by the generation in their tree, and `btrfs quota rescan` counts them again. Simple quotas make a volume read only.
+A snapshot can be made by the owner of its source, `-r` makes it read only. Only root can delete one that is not empty, or change the default
+subvolume, and nobody can delete one that has other subvolumes, open files, is the mounted subvolume, or is the default one. The service frees
+the blocks in the background, and goes on after a crash, or with what Linux had begun to remove. The tool writes commands to `/btrfs/.ctl`, as
+`snapshot`, `snapshot-ro`, `subvolume`, `delete`, or `set-default` and the arguments, with a NUL between them. Quotas are not counted: Linux
+notices that by the generation in their tree, and `btrfs quota rescan` counts them again. Simple quotas make a volume read only.
 
-New data is compressed with zstd in files that ask for it, by default in none, as in Linux:
+New data is compressed with `zlib`, `lzo`, or `zstd` in files that ask for it, by default in none, as in Linux:
 
 ```
-btrfs property set /btrfs/work compression zstd     # or none, or "" to remove the property
+btrfs property set /btrfs/work compression zstd     # or zlib, lzo, none, or "" to remove the property
 btrfs property get /btrfs/work
 ```
 
 The property is that of Linux, the attribute `btrfs.compression`, which krnl stores together with the flags of the inode. Files and directories
-get it from their directory when they are made. What a file has already stays as it is, until it is written again. Files for which Linux has the
-property `zlib` or `lzo`, or the flag of `chattr +c`, get zstd, too. Each write is compressed on its own, in pieces of 128 KiB, and only if that
-saves at least a sector of 4 KiB: programs that write small pieces gain nothing. The compressor (`user/common/compress.h`) is about as good as
-level 3 of the zstd library.
+get it from their directory when they are made. What a file has already stays as it is, until it is written again. Files with only the flag of
+`chattr +c` and no `btrfs.compression` attribute get zstd. Each write is compressed on its own, in pieces of 128 KiB, and only if that saves at
+least a sector of 4 KiB: programs that write small pieces gain nothing. The shared freestanding codecs in `user/common/compress.h` and
+`user/common/decompress.h` (used across btrfs, squashfs, zstd, and the EFI loader) implement zlib/DEFLATE, LZO1X, and zstd.
 
 Scrub reads all metadata and data in use, in each of their copies, and compares them with their checksums. A damaged copy is written again from a
 good one, where the profile has two (`dup`, by default only for metadata), and so are superblocks:
@@ -235,14 +248,14 @@ btrfs scrub cancel /btrfs
 Only root can start and cancel it. It runs in the service while no request waits, and for 4 ms in every 50 ms if there always is one. A node with
 an older generation than the extent tree tells, as after a lost write, counts as damaged, too. The kernel log has the places of the first 20
 damaged copies. "Correctable" are those that `-r` left, or a volume that is mounted read only. The numbers are in the second line of
-`/btrfs/.ctl`, and are gone after `umount`; a scrub that was canceled starts from the beginning. Volumes with SHA-256 or BLAKE2 cannot be checked.
-Other reads of data do not compare it with its checksums.
+`/btrfs/.ctl`, and are gone after `umount`; a scrub that was canceled starts from the beginning. All four checksum types (`crc32c`, `xxhash`,
+`sha256`, `blake2`) are supported.
 
 If Linux crashed after an `fsync`, the changes since the last commit are in the log tree. A mount with `rw` replays it in one transaction. A mount
 that is read only leaves it alone, and shows the files as of the last commit.
 
 `mkfs.btrfs /dev/blk0p2` makes a volume on one device: `-L` sets the label, `-m` and `-d` take `single` or `dup` for metadata and data, `-n` and
-`-s` the size of nodes and sectors, `-c` `crc32c` or `xxhash`, `-O ^free-space-tree` and `-O ^block-group-tree` leave these out. `-b` gives the
+`-s` the size of nodes and sectors, `-c` `crc32c`, `xxhash`, `sha256` or `blake2`, `-O ^free-space-tree` and `-O ^block-group-tree` leave these out. `-b` gives the
 size of a device that does not tell it, as those in `/dev/mapper`. `-f` is needed where there is a file system.
 
 `fsck.btrfs /dev/blk0p2` checks a volume that is not mounted, with `-d` also the data against its checksums. `-y` repairs what follows from the
@@ -253,7 +266,8 @@ then only the superblocks and nodes with a good copy are written. When the space
 `scripts/test-btrfs.sh` changes volumes of several formats at random, with snapshots and with power cuts that lose any of the blocks written
 since the last flush, for `btrfs check` and `btrfs restore` to judge. `scripts/test-btrfs-log.py` lets Linux crash while it changes files, and
 compares what its replay of the log makes of them with that of the service and of `fsck.btrfs`. `scripts/test-btrfs-tools.sh` makes volumes with
-`mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair, and scrub find and repair damaged copies. `tests/zstd_test.cc` has libzstd unpack what the compressor makes.
+`mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair, and scrub find and repair damaged copies. `tests/zstd_test.cc`
+and `tests/compress_test.cc` cross-check the shared codecs against `zlib`, `liblzo2`, and `libzstd`.
 
 ## FAT12, FAT16 and FAT32
 

@@ -84,6 +84,10 @@ extern "C" int main(int argc, char** argv) {
     const char* opts = nullptr;
     const char* loop_offset = nullptr;
     size_t loop_offset_len = 0;
+    const char* subvol = nullptr;
+    size_t subvol_len = 0;
+    const char* subvolid = nullptr;
+    size_t subvolid_len = 0;
     bool ro = false;
     bool rw = false;
     bool want_loop = false;
@@ -111,6 +115,18 @@ extern "C" int main(int argc, char** argv) {
                     want_loop = true;
                     loop_offset = p + 7;
                     loop_offset_len = n - 7;
+                } else if (n > 7 && memcmp(p, "subvol=", 7) == 0) {
+                    subvol = p + 7;
+                    subvol_len = n - 7;
+                } else if (n > 9 && memcmp(p, "subvolid=", 9) == 0) {
+                    for (size_t k = 9; k < n; ++k) {
+                        if (p[k] < '0' || p[k] > '9') {
+                            fprintf(stderr, "mount: invalid subvolid option '%.*s'\n", static_cast<int>(n), p);
+                            return 2;
+                        }
+                    }
+                    subvolid = p + 9;
+                    subvolid_len = n - 9;
                 } else {
                     fprintf(stderr, "mount: unsupported mount option '%.*s'\n", static_cast<int>(n), p);
                     return 2;
@@ -219,9 +235,20 @@ extern "C" int main(int argc, char** argv) {
         size_t pos = 0;
         bool ok = append_fmt(cmd, sizeof(cmd), pos, "mount");
         if (ok && fstype) ok = append_fmt(cmd, sizeof(cmd), pos, " -t %s", fstype);
-        if (ok && want_loop) {
-            ok = append_fmt(cmd, sizeof(cmd), pos, " -o loop%s", rw ? ",rw" : (ro ? ",ro" : ""));
-            if (ok && loop_offset) ok = append_fmt(cmd, sizeof(cmd), pos, ",offset=%.*s", static_cast<int>(loop_offset_len), loop_offset);
+        if (ok && (want_loop || subvol || subvolid)) {
+            const char* sep = " -o ";
+            auto add_opt = [&](const char* fmt, const char* val = nullptr, int vlen = 0) {
+                if (!ok) return;
+                ok = val ? append_fmt(cmd, sizeof(cmd), pos, "%s%s%.*s", sep, fmt, vlen, val)
+                         : append_fmt(cmd, sizeof(cmd), pos, "%s%s", sep, fmt);
+                sep = ",";
+            };
+            if (want_loop) add_opt("loop");
+            if (rw) add_opt("rw");
+            else if (ro) add_opt("ro");
+            if (loop_offset) add_opt("offset=", loop_offset, static_cast<int>(loop_offset_len));
+            if (subvol) add_opt("subvol=", subvol, static_cast<int>(subvol_len));
+            if (subvolid) add_opt("subvolid=", subvolid, static_cast<int>(subvolid_len));
         } else if (ok && rw) {
             ok = append_fmt(cmd, sizeof(cmd), pos, " rw");
         } else if (ok && ro) {

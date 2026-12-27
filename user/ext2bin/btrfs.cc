@@ -19,8 +19,10 @@ int usage() {
                     "       btrfs subvolume snapshot [-r] source target\n"
                     "       btrfs subvolume delete path...\n"
                     "       btrfs subvolume list path\n"
+                    "       btrfs subvolume get-default path\n"
+                    "       btrfs subvolume set-default subvolid path\n"
                     "       btrfs property get path [compression]\n"
-                    "       btrfs property set path compression zstd|none|\"\"\n"
+                    "       btrfs property set path compression zlib|lzo|zstd|none|\"\"\n"
                     "       btrfs scrub start [-B] [-r] path\n"
                     "       btrfs scrub status|cancel path\n");
     return 1;
@@ -107,7 +109,8 @@ int property(int argc, char** argv) {
     struct stat st;
     if (stat(argv[1], &st) != 0 || !at.find(argv[1], S_ISDIR(st.st_mode))) return fail(argv[1], strerror(errno));
     if (is_set) {
-        if (*argv[3] && strcmp(argv[3], "zstd") && strcmp(argv[3], "none")) return fail(argv[3], "only zstd and none are known");
+        if (*argv[3] && strcmp(argv[3], "zlib") && strcmp(argv[3], "lzo") && strcmp(argv[3], "zstd") && strcmp(argv[3], "none"))
+            return fail(argv[3], "only zlib, lzo, zstd and none are known");
         return command(at.mount, "compression", at.path, argv[3]);
     }
     char value[32];
@@ -236,6 +239,24 @@ int list(const char* path) {
     return n < 0 ? fail(at.mount, strerror(errno)) : is_btrfs ? 0 : fail(at.mount, "not a btrfs volume");
 }
 
+int get_default(const char* path) {
+    static Place at;
+    if (!at.find(path, true)) return fail(path, strerror(errno));
+    const int fd = open_control(at.mount, O_RDONLY);
+    if (fd < 0) return fail(at.mount, "not a btrfs volume");
+    char buf[4096];
+    const ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    close(fd);
+    if (n <= 0) return fail(at.mount, strerror(errno));
+    buf[n] = '\0';
+    if (strncmp(buf, "btrfs ", 6) != 0) return fail(at.mount, "not a btrfs volume");
+    const char* def = strstr(buf, " default=");
+    if (!def) return fail(at.mount, "missing default subvolume");
+    const unsigned long long id = strtoull(def + 9, nullptr, 10);
+    printf("ID %llu\n", id);
+    return 0;
+}
+
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
@@ -246,6 +267,12 @@ extern "C" int main(int argc, char** argv) {
     const char* const what = argv[2];
     if (!strcmp(what, "snapshot")) return snapshot(argc - 3, argv + 3);
     if (!strcmp(what, "list")) return argc == 4 ? list(argv[3]) : usage();
+    if (!strcmp(what, "get-default")) return argc == 4 ? get_default(argv[3]) : usage();
+    if (!strcmp(what, "set-default")) {
+        if (argc != 5) return usage();
+        if (!at.find(argv[4], true)) return fail(argv[4], strerror(errno));
+        return command(at.mount, "set-default", argv[3], nullptr);
+    }
     const bool create = !strcmp(what, "create");
     if (!create && strcmp(what, "delete")) return usage();
     int status = 0;

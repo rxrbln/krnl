@@ -272,12 +272,26 @@ int32_t run_command(Tree& tree, btrfs::Scrub& scrub, const usr::Client& who, Ope
         ctl.inode = at.node;
         if (ctl.asks) return words.size() == 2u ? abi::kErrOk : abi::kErrInval;
         const Word value = words.size() == 3u ? words[2] : Word{"", 0};
-        if (words.size() > 3u || (value.len != 0 && !usr::str_eq(value.text, value.len, "zstd") && !usr::str_eq(value.text, value.len, "none"))) return abi::kErrInval;
+        const uint8_t algo = btrfs::BtrfsFs::parse_compression(value.text, value.len);
+        const bool is_none = usr::str_eq(value.text, value.len, "none");
+        if (words.size() > 3u || (value.len != 0 && algo == btrfs::kCompressionNone && !is_none)) return abi::kErrInval;
         if (!who.may(Tree::owner(at.node), usr::kMayWrite) || !fs.can_change(at.node)) return abi::kErrPerm;
-        if (at.node.is_symlink || (value.len == 4u && value.text[0] == 'z' && !fs.may_compress(at.node))) return abi::kErrInval;
+        if (at.node.is_symlink || (algo != btrfs::kCompressionNone && !fs.may_compress(at.node))) return abi::kErrInval;
         if (!fs.set_compression(at.node, value.text, value.len)) return abi::kErrIo;
         refresh_open_inodes(at.node);
         return abi::kErrOk;
+    }
+    if (is("set-default")) {
+        if (who.uid() != 0 || fs.read_only) return abi::kErrPerm;
+        if (words.size() != 2u || words[1].len == 0u) return abi::kErrInval;
+        uint64_t id = 0;
+        for (size_t i = 0; i < words[1].len; ++i) {
+            const char c = words[1].text[i];
+            if (c < '0' || c > '9') return abi::kErrInval;
+            if (id > (UINT64_MAX - static_cast<uint64_t>(c - '0')) / 10u) return abi::kErrInval;
+            id = id * 10u + static_cast<uint64_t>(c - '0');
+        }
+        return fs.set_default_subvol(id) ? abi::kErrOk : abi::kErrInval;
     }
     const bool is_snapshot = is("snapshot"), is_read_only = is("snapshot-ro");
     if (words.size() != (is_snapshot || is_read_only ? 3u : 2u)) return abi::kErrInval;
@@ -308,9 +322,10 @@ int32_t run_command(Tree& tree, btrfs::Scrub& scrub, const usr::Client& who, Ope
 // The first line is about the volume, the second one about scrub. Only root gets the paths of the subvolumes.
 bool describe(btrfs::BtrfsFs& fs, const btrfs::Scrub& scrub, bool is_root, usr::Vec<char>& out) {
     char line[640];
-    size_t n = usr::fmt_buf(line, "btrfs rw=%u gen=%llu sectorsize=%u nodesize=%u chunks=%u total=%llu used=%llu\n", fs.read_only ? 0u : 1u,
+    size_t n = usr::fmt_buf(line, "btrfs rw=%u gen=%llu sectorsize=%u nodesize=%u chunks=%u total=%llu used=%llu subvol=%llu default=%llu\n", fs.read_only ? 0u : 1u,
                             static_cast<unsigned long long>(fs.generation), fs.sectorsize, fs.nodesize, static_cast<unsigned>(fs.chunks.size()),
-                            static_cast<unsigned long long>(fs.total_bytes), static_cast<unsigned long long>(fs.bytes_used));
+                            static_cast<unsigned long long>(fs.total_bytes), static_cast<unsigned long long>(fs.bytes_used),
+                            static_cast<unsigned long long>(fs.mounted_subvol), static_cast<unsigned long long>(fs.default_subvol_id()));
     if (!out.append(line, n)) return false;
     const auto num = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     const btrfs::Scrub::Counts& c = scrub.counts;
@@ -425,10 +440,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     const uint64_t ram = usr::query_system_ram_bytes(ring);
     fs.cache_bytes = static_cast<size_t>(ram / 32u < kMostCache ? ram / 32u : kMostCache);
-    if (!fs.probe_and_mount(args.rw)) usr::exit(ring, 1);
+    if (!fs.probe_and_mount(args.rw, btrfs::BtrfsFs::MountOpts{args.subvol, args.subvolid, args.has_subvolid})) usr::exit(ring, 1);
 
+    const bool ro_mount = fs.read_only || (fs.tree_of(fs.mounted_subvol).flags & btrfs::kSubvolReadOnly) != 0;
     const uint32_t serve_flags = abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-                                 abi::kServeFsSpace | abi::kServeFileControl | (fs.read_only ? abi::kServeReadOnly : 0u);
+                                 abi::kServeFsSpace | abi::kServeFileControl | (ro_mount ? abi::kServeReadOnly : 0u);
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
                                static_cast<uint32_t>(usr::cstr_len(at)), serve_flags, 103);
     usr::set_serve_fstype(serve, "btrfs");

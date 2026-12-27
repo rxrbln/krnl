@@ -20,6 +20,7 @@ using abi::rd_le64;
 
 constexpr uint32_t kSqfsMagic            = 0x73717368u; // "hsqs"
 constexpr uint16_t kSqfsCompGzip         = 1u;
+constexpr uint16_t kSqfsCompLzo          = 3u;
 constexpr uint16_t kSqfsCompLz4          = 5u;
 constexpr uint16_t kSqfsCompZstd         = 6u;
 constexpr uint32_t kSqfsMetaBlockSize    = 8192u;
@@ -217,6 +218,7 @@ struct SquashFs {
             return true;
         }
         if (sb.compression_id == kSqfsCompGzip) return usr::inflate_zlib(src, src_len, dst, dst_cap, out_len);
+        if (sb.compression_id == kSqfsCompLzo)  return usr::decompress_lzo1x(src, src_len, dst, dst_cap, out_len);
         if (sb.compression_id == kSqfsCompLz4)  return usr::decompress_lz4_block(src, src_len, dst, dst_cap, out_len);
         if (sb.compression_id == kSqfsCompZstd) return usr::decompress_zstd(src, src_len, dst, dst_cap, out_len);
         return false;

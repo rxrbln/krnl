@@ -1,4 +1,4 @@
-// Freestanding DEFLATE/zlib, LZ4 block, and Zstandard (RFC 8878) decompressors
+// Freestanding DEFLATE/zlib, LZ4 block, LZO1X, and Zstandard (RFC 8878) decompressors
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -1052,6 +1052,9 @@ inline bool zstd_decode_compressed_block(const uint8_t* bsrc, size_t block_size,
 // Public API
 // ---------------------------------------------------------------------------
 
+inline uint64_t xxh64(const uint8_t* data, size_t len) { return detail::xxh64(data, len); }
+inline uint32_t adler32(const uint8_t* data, size_t len) { return detail::adler32(data, len); }
+
 // RFC 1951 raw DEFLATE decompressor.
 inline bool inflate_raw(const uint8_t* src, size_t src_len,
                         uint8_t* dst, size_t dst_cap, size_t* out_len) {
@@ -1135,6 +1138,134 @@ inline bool decompress_lz4_block(const uint8_t* src, size_t src_len,
 
     if (out_len) *out_len = dp;
     return true;
+}
+
+// Standard LZO1X safe decompressor (compatible with liblzo2, Linux lzo1x, btrfs, and SquashFS).
+inline bool decompress_lzo1x(const uint8_t* src, size_t src_len,
+                             uint8_t* dst, size_t dst_cap, size_t* out_len) {
+    if ((!src && src_len > 0u) || (!dst && dst_cap > 0u) || src_len == 0u) return false;
+    size_t ip = 0u, op = 0u;
+    auto read_ext = [&](size_t base, size_t* out) -> bool {
+        size_t acc = base;
+        while (ip < src_len && src[ip] == 0u) {
+            if (acc > SIZE_MAX - 255u) return false;
+            acc += 255u;
+            ++ip;
+        }
+        if (ip >= src_len) return false;
+        const size_t b = src[ip++];
+        if (acc > SIZE_MAX - b) return false;
+        *out = acc + b;
+        return true;
+    };
+    auto copy_lit = [&](size_t n) -> bool {
+        if (n > src_len - ip || n > dst_cap - op) return false;
+        for (size_t i = 0u; i < n; ++i) dst[op++] = src[ip++];
+        return true;
+    };
+    auto copy_match = [&](size_t off, size_t len) -> bool {
+        if (off == 0u || off > op || len > dst_cap - op) return false;
+        for (size_t i = 0u; i < len; ++i) {
+            dst[op] = dst[op - off];
+            ++op;
+        }
+        return true;
+    };
+
+    uint32_t t = 0u;
+    bool have_t = false;
+    bool after_long_lit = false;
+
+    if (src[0] > 17u) {
+        t = src[ip++] - 17u;
+        if (!copy_lit(t)) return false;
+        if (t < 4u) {
+            if (ip >= src_len) return false;
+            t = src[ip++];
+            have_t = true;
+        } else {
+            after_long_lit = true;
+        }
+    } else if (src[0] == 17u && src_len >= 2u && src[1] != 0u) {
+        return false; // LZO-RLE bitstream_version != 0 unsupported
+    }
+
+    for (;;) {
+        if (!have_t) {
+            if (ip >= src_len) return false;
+            t = src[ip++];
+            if (t < 16u) {
+                if (after_long_lit) {
+                    // M1 after >= 4 literals: 3-byte match at offset 2049..3072
+                    if (ip >= src_len) return false;
+                    const size_t off = 1u + 0x0800u + (t >> 2) + (static_cast<size_t>(src[ip++]) << 2);
+                    if (!copy_match(off, 3u)) return false;
+                    const size_t trail = t & 3u;
+                    after_long_lit = false;
+                    if (trail == 0u) continue;
+                    if (!copy_lit(trail)) return false;
+                    if (ip >= src_len) return false;
+                    t = src[ip++];
+                } else {
+                    size_t lit = t;
+                    if (lit == 0u && !read_ext(15u, &lit)) return false;
+                    if (lit > SIZE_MAX - 3u || !copy_lit(lit + 3u)) return false;
+                    after_long_lit = true;
+                    continue;
+                }
+            } else {
+                after_long_lit = false;
+            }
+        }
+        have_t = false;
+        after_long_lit = false;
+
+        for (;;) {
+            size_t off = 0u, mlen = 0u, trail = 0u;
+            if (t >= 64u) {
+                if (ip >= src_len) return false;
+                off = 1u + ((t >> 2) & 7u) + (static_cast<size_t>(src[ip++]) << 3);
+                mlen = (t >> 5) + 1u;
+                trail = t & 3u;
+            } else if (t >= 32u) {
+                mlen = t & 31u;
+                if (mlen == 0u && !read_ext(31u, &mlen)) return false;
+                if (mlen > SIZE_MAX - 2u || src_len - ip < 2u) return false;
+                mlen += 2u;
+                const uint16_t next = abi::rd_le16(src + ip);
+                ip += 2u;
+                off = 1u + (next >> 2);
+                trail = next & 3u;
+            } else if (t >= 16u) {
+                const size_t hi = static_cast<size_t>(t & 8u) << 11;
+                mlen = t & 7u;
+                if (mlen == 0u && !read_ext(7u, &mlen)) return false;
+                if (mlen > SIZE_MAX - 2u || src_len - ip < 2u) return false;
+                mlen += 2u;
+                const uint16_t next = abi::rd_le16(src + ip);
+                ip += 2u;
+                const size_t raw_off = hi + (next >> 2);
+                if (raw_off == 0u) {
+                    if (mlen != 3u || (next & 3u) != 0u || ip != src_len) return false;
+                    if (out_len) *out_len = op;
+                    return true;
+                }
+                off = raw_off + 0x4000u;
+                trail = next & 3u;
+            } else {
+                if (ip >= src_len) return false;
+                off = 1u + (t >> 2) + (static_cast<size_t>(src[ip++]) << 2);
+                mlen = 2u;
+                trail = t & 3u;
+            }
+
+            if (!copy_match(off, mlen)) return false;
+            if (trail == 0u) break;
+            if (!copy_lit(trail)) return false;
+            if (ip >= src_len) return false;
+            t = src[ip++];
+        }
+    }
 }
 
 // RFC 8878 Zstandard frame decompressor (supports skippable & concatenated frames).

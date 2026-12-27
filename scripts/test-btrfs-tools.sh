@@ -35,7 +35,7 @@ make() {
 # base <name> <mkfs options...>: a volume of the host's mkfs, changed by our server core
 base() {
     name=$1 img=$work/$1; shift
-    size=160M; [ "$name" != dup ] || size=320M
+    size=160M; case "$name" in dup*) size=320M ;; esac
     truncate -s $size "$img"; mkdir "$img.files"
     mkfs.btrfs -q "$@" "$img"
     "$work/fuzz" "$img" "$img.files" $((seed + 1)) 400 30000 > "$img.log" 2>&1 || fail "changes to $name: $(tail -n 5 "$img.log")"
@@ -74,7 +74,7 @@ scrub_one() {
     says super "errors=1 corrected=1 correctable=0 uncorrectable=0"
     cmp "$img" "$work/$from" || fail "scrub $n of $from does not restore the superblock"
     bad=$("$tool" damage "$img" "$n" one-copy) || fail "damage $n for scrub"
-    [ "$from" != dup ] || [ "$bad" -gt 0 ] || fail "nothing is damaged for scrub $n"
+    case "$from" in dup*) [ "$bad" -gt 0 ] || fail "nothing is damaged for scrub $n" ;; esac
     cp --sparse=always "$img" "$img.before"
     says check "errors=$bad corrected=0 correctable=$bad uncorrectable=0"
     cmp "$img" "$img.before" || fail "scrub $n of $from changes what it should only check"
@@ -91,7 +91,7 @@ scrub_one() {
 
 echo "$(date +%T) programs are built"
 pids=
-( make small 40M; make tiny-nodes 60M 4096 xxhash; make single 90M single data-dup; ) & pids="$pids $!"
+( make small 40M; make tiny-nodes 60M 4096 xxhash; make single 90M single data-dup; make sha256 90M sha256 data-dup; make blake2 90M blake2 data-dup ) & pids="$pids $!"
 make made 160M & pids="$pids $!"
 make made-small 160M 4096 no-groups & pids="$pids $!"
 ( make made-old 160M 32768 no-free-space xxhash; make large 3T 65536 ) & pids="$pids $!"
@@ -99,13 +99,14 @@ base default & pids="$pids $!"
 base old -O ^free-space-tree,^block-group-tree,^no-holes,^skinny-metadata & pids="$pids $!"
 base mixed -M & pids="$pids $!"
 base dup -m dup -d dup --csum xxhash & pids="$pids $!"
+base dup-blake2 -m dup -d dup --csum blake2 & pids="$pids $!"
 failed=0
 for p in $pids; do wait "$p" || failed=1; done
 [ $failed = 0 ] || { echo "test-btrfs-tools: FAILED"; exit 1; }
 echo "$(date +%T) volumes are made"
 pids=
 for part in 0 1 2 3 4 5; do
-    ( for from in dup default old mixed made-small; do scrub_one $((seed * 1200 + part)) $from || exit 1; done
+    ( for from in dup dup-blake2 sha256 default old mixed made-small; do scrub_one $((seed * 1200 + part)) $from || exit 1; done
       i=$part; while [ $i -lt "$count" ]; do damage_one $((seed * 1200 + i / 6 * 7 + i % 6)) || exit 1; i=$((i + 6)); done ) & pids="$pids $!"
 done
 for p in $pids; do wait "$p" || failed=1; done

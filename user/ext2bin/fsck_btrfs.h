@@ -73,7 +73,7 @@ struct Checker {
         uint8_t copy[kSuperblockSize];
         if (!io.get(kSuperblockOffset, copy, sizeof(copy))) return "cannot read the superblock";
         const uint16_t csum = rd_le16(copy + kSuperCsumType);
-        if (rd_le64(copy + kSuperMagicAt) == kSuperMagic && csum > kCsumTypeXxh64) return "checksums of this type are not supported";
+        if (rd_le64(copy + kSuperMagicAt) == kSuperMagic && !csum_supported(csum)) return "checksums of this type are not supported";
         for (const uint64_t at : kSuperblocks) {
             if (!io.get(at, copy, sizeof(copy)) || !is_super(copy, at)) continue;
             if (!use_super || rd_le64(copy + kSuperGeneration) > rd_le64(super + kSuperGeneration)) __builtin_memcpy(super, copy, sizeof(super)), use_super = true;
@@ -644,7 +644,7 @@ struct Checker {
     };
     usr::Vec<Fix> fixes{};
 
-    static uint64_t hash_of(const uint8_t* name, size_t len) { return btrfs_xxh64(name, len); }
+    static uint64_t hash_of(const uint8_t* name, size_t len) { return usr::xxh64(name, len); }
 
     static uint8_t type_of(uint32_t mode) {
         switch (mode & 0170000u) {

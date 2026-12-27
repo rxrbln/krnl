@@ -680,6 +680,10 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
     const char* fs_type = nullptr;
     const char* dev_arg = nullptr;
     const char* mnt_arg = nullptr;
+    const char* subvol_arg = nullptr;
+    size_t subvol_len = 0;
+    const char* subvolid_arg = nullptr;
+    size_t subvolid_len = 0;
     bool rw = false;
     bool want_loop = false;
     uint64_t loop_offset = 0;
@@ -705,6 +709,17 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
                 }
                 else if (olen == 2u && __builtin_memcmp(p, "rw", 2u) == 0) rw = true;
                 else if (olen == 2u && __builtin_memcmp(p, "ro", 2u) == 0) rw = false;
+                else if (olen > 7u && __builtin_memcmp(p, "subvol=", 7u) == 0) {
+                    subvol_arg = p + 7;
+                    subvol_len = olen - 7u;
+                }
+                else if (olen > 9u && __builtin_memcmp(p, "subvolid=", 9u) == 0) {
+                    for (size_t k = 9u; k < olen; ++k) {
+                        if (p[k] < '0' || p[k] > '9') return abi::kErrInval;
+                    }
+                    subvolid_arg = p + 9;
+                    subvolid_len = olen - 9u;
+                }
                 p = *q ? q + 1 : q;
             }
         } else if (str_eq(tokens[i], "rw")) {
@@ -720,6 +735,8 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
         }
     }
     if (!dev_arg || !mnt_arg || mnt_arg[0] != '/' || usr::cstr_len(mnt_arg) >= sizeof(MountedVolume::at)) return abi::kErrInval;
+    if ((subvol_arg || subvolid_arg) && fs_type && !str_eq(fs_type, "btrfs")) return abi::kErrInval;
+    if ((subvol_arg || subvolid_arg) && !fs_type) fs_type = "btrfs";
     char dev[usr::kDevicePath]{};
     int32_t loop_num = -1;
     const bool is_dev_spec = starts_with(dev_arg, "/dev/") || starts_with(dev_arg, "UUID=") ||
@@ -754,7 +771,12 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
     }
     VolumeArgs args;
     const bool explicit_cdda = fs_type && str_eq(fs_type, "cdda");
-    args.set(dev, usr::cstr_len(dev), mnt_arg, (rw || explicit_cdda) ? " rw" : "");
+    usr::Vec<char> opts_buf;
+    if ((rw || explicit_cdda) && !opts_buf.append(" rw", 3)) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
+    if (subvol_arg && (!opts_buf.append(" subvol=", 8) || !opts_buf.append(subvol_arg, subvol_len))) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
+    if (subvolid_arg && (!opts_buf.append(" subvolid=", 10) || !opts_buf.append(subvolid_arg, subvolid_len))) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
+    if (!opts_buf.push('\0')) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
+    args.set(dev, usr::cstr_len(dev), mnt_arg, opts_buf.data());
     static constexpr const char* kServices[] = {
         "ext2-srv", "fat-srv", "btrfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
     };

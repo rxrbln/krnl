@@ -125,9 +125,79 @@ inline bool BtrfsFs::has_subvols(uint64_t id) {
     }) || any;
 }
 
+inline uint64_t BtrfsFs::default_subvol_id() {
+    DirEntry e{};
+    if (dir_lookup(root_tree, root_dir_objectid, "default", 7, &e) && e.id != 0) {
+        const TreeRoot& t = tree_of(e.id);
+        if (t.bytenr != 0 && t.refs != 0) return e.id;
+    }
+    return kFsTreeObjectId;
+}
+
 inline bool BtrfsFs::is_default_subvol(uint64_t id) {
     DirEntry e{};
     return dir_lookup(root_tree, root_dir_objectid, "default", 7, &e) && e.id == id;
+}
+
+inline bool BtrfsFs::set_default_subvol(uint64_t id) {
+    if (read_only || !make_room()) return false;
+    const TreeRoot& t = tree_of(id);
+    if (t.bytenr == 0 || t.refs == 0) return false;
+    uint8_t raw[kDirItemHeaderSize + 7u]{};
+    write_key(raw, BtrfsKey{id, kKeyRootItem, ~0ULL});
+    wr_le16(raw + kDirNameLen, 7u);
+    raw[kDirType] = kFtDir;
+    __builtin_memcpy(raw + kDirItemHeaderSize, "default", 7);
+    return change_item(root_tree, BtrfsKey{root_dir_objectid, kKeyDirItem, btrfs_name_hash("default", 7)}, raw, sizeof(raw));
+}
+
+inline bool BtrfsFs::resolve_subvol_path(const char* path, uint64_t* id_out) {
+    if (!path) return false;
+    const char* p = path;
+    while (*p == '/') ++p;
+    size_t len = 0u;
+    while (p[len]) ++len;
+    while (len > 0u && p[len - 1u] == '/') --len;
+    if (len == 0u) {
+        *id_out = kFsTreeObjectId;
+        return true;
+    }
+    BtrfsInode cur{};
+    if (!read_inode(top(), top().dirid, &cur)) return false;
+    for (size_t i = 0u; i < len;) {
+        while (i < len && p[i] == '/') ++i;
+        if (i >= len) break;
+        size_t j = i;
+        while (j < len && p[j] != '/') ++j;
+        const size_t clen = j - i;
+        if (clen == 1u && p[i] == '.') { i = j; continue; }
+        if (clen == 2u && p[i] == '.' && p[i + 1u] == '.') return false;
+        BtrfsInode next{};
+        if (!lookup(cur, p + i, clen, &next) || !next.is_dir) return false;
+        cur = next;
+        i = j;
+    }
+    const TreeRoot& t = tree_of(cur);
+    if (t.bytenr == 0 || t.refs == 0 || cur.ino != t.dirid) return false;
+    *id_out = cur.root;
+    return true;
+}
+
+inline bool BtrfsFs::select_mount_subvol(const MountOpts& opts, uint64_t* id_out) {
+    if (opts.has_subvolid) {
+        if (opts.subvolid == 0) return false;
+        const TreeRoot& t = tree_of(opts.subvolid);
+        if (t.bytenr == 0 || t.refs == 0) return false;
+        if (opts.subvol != nullptr) {
+            uint64_t path_id = 0;
+            if (!resolve_subvol_path(opts.subvol, &path_id) || path_id != opts.subvolid) return false;
+        }
+        *id_out = opts.subvolid;
+        return true;
+    }
+    if (opts.subvol != nullptr) return resolve_subvol_path(opts.subvol, id_out);
+    *id_out = default_subvol_id();
+    return true;
 }
 
 // From the root of the volume, without a slash at the start
@@ -179,7 +249,7 @@ inline bool BtrfsFs::delete_subvol(const BtrfsInode& dir, const char* name, size
     if (!can_change(dir) || !dir_lookup(tree_of(dir), dir.ino, name, nlen, &e, true) || !e.is_subvol || !has_subvol(dir, e, name, nlen)) return false;
     TreeRoot& tree = tree_of(e.id);
     usr::Vec<uint8_t> raw;
-    if (tree.refs == 0 || has_subvols(e.id) || is_default_subvol(e.id) || !make_room_to_remove(tree_of(dir))) return false;
+    if (tree.refs == 0 || e.id == mounted_subvol || has_subvols(e.id) || is_default_subvol(e.id) || !make_room_to_remove(tree_of(dir))) return false;
     if (!btree_scan(root_tree.bytenr, BtrfsKey{e.id, kKeyRootItem, 0}, BtrfsKey{e.id, kKeyRootItem, ~0ULL}, [&](const BtrfsKey&, const uint8_t* data, size_t size) {
             (void)raw.append(data, size);
             return false;

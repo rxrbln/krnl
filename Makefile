@@ -2719,7 +2719,7 @@ $(VOLUME_TOOLS): user/common/block_dev.h user/common/blk_link.h user/common/klog
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h
 $(USER_DIR)/ext2_mkfs.fat.elf $(USER_DIR)/ext2_fsck.fat.elf: user/ext2bin/mkfs_fat.h user/ext2bin/fsck_fat.h include/fs/fat.h
 $(USER_DIR)/ext2_mkfs.exfat.elf $(USER_DIR)/ext2_fsck.exfat.elf: user/ext2bin/mkfs_exfat.h user/ext2bin/fsck_exfat.h user/ext2bin/exfat_upcase.h include/fs/fat.h
-$(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: user/ext2bin/mkfs_btrfs.h user/ext2bin/fsck_btrfs.h $(wildcard fs/btrfs-srv/*.h) user/common/crc32c.h user/common/compress.h user/common/decompress.h user/common/lru_cache.h user/common/mem.h
+$(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: user/ext2bin/mkfs_btrfs.h user/ext2bin/fsck_btrfs.h $(wildcard fs/btrfs-srv/*.h) include/crypto/sha256.h include/crypto/blake2.h include/crypto/block_hash.h user/common/crc32c.h user/common/compress.h user/common/decompress.h user/common/lru_cache.h user/common/mem.h
 $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: private USER_CXXFLAGS += -I.
 
 $(USER_DIR)/ext2_tcpdump.elf $(USER_DIR)/ext2_fw.elf: user/common/ring_client.h $(ABI_HDRS)
@@ -2892,7 +2892,7 @@ $(USER_DIR)/squashfs-srv.elf: fs/squashfs-srv/main.cc user/common/access.h user/
 	$(CXX) $(USER_CXXFLAGS) -c fs/squashfs-srv/main.cc -o $(USER_DIR)/squashfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/squashfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc user/common/access.h user/common/path_walk.h include/fs/btrfs.h fs/btrfs-srv/btrfs.h fs/btrfs-srv/subvolume.h fs/btrfs-srv/log_replay.h fs/btrfs-srv/compression.h fs/btrfs-srv/scrub.h user/common/compress.h user/common/sort.h user/common/random.h user/common/crc32c.h user/common/decompress.h user/common/klog.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/stop.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc user/common/access.h user/common/path_walk.h include/fs/btrfs.h include/crypto/sha256.h include/crypto/blake2.h include/crypto/block_hash.h fs/btrfs-srv/btrfs.h fs/btrfs-srv/subvolume.h fs/btrfs-srv/log_replay.h fs/btrfs-srv/compression.h fs/btrfs-srv/scrub.h user/common/compress.h user/common/sort.h user/common/random.h user/common/crc32c.h user/common/decompress.h user/common/klog.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/stop.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)

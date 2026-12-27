@@ -14,9 +14,11 @@ flags="-std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -Ifs/btrfs-s
 c++ $flags tests/btrfs_test.cc -o "$work/unit" & a=$!
 c++ $flags tests/btrfs_fuzz.cc -o "$work/fuzz" & b=$!
 c++ $flags tests/zstd_test.cc -lzstd -o "$work/zstd" & c=$!
-wait $a; wait $b; wait $c
+c++ $flags tests/compress_test.cc -lz -llzo2 -lzstd -o "$work/compress" & d=$!
+wait $a; wait $b; wait $c; wait $d
 "$work/unit"
 "$work/zstd" "$seed"
+"$work/compress" "$seed"
 
 # one <name> <operations> <largest write> <mkfs options...>: with files that mkfs.btrfs puts there
 one() {
@@ -44,6 +46,8 @@ extra= size=160M
 one default "$count" 60000 & pids="$pids $!"
 one plain "$count" 60000 -O $plain & pids="$pids $!"
 one compressed "$count" 60000 -O ^block-group-tree --compress zstd & pids="$pids $!"
+one lzo-sha256 "$count" 60000 --csum sha256 --compress lzo & pids="$pids $!"
+one blake2 "$count" 60000 --csum blake2 & pids="$pids $!"
 one old-format "$count" 30000 -O "$plain,^no-holes,^skinny-metadata" --compress zlib & pids="$pids $!"
 extra=deep
 one small-nodes "$count" 9000 -n 4096 --csum xxhash & pids="$pids $!"

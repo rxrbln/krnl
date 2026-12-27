@@ -35,7 +35,7 @@ struct Scrub {
     }
 
     bool running() const { return state == State::kRunning; }
-    bool can_check() const { return fs.csum_type <= kCsumTypeXxh64; }
+    bool can_check() const { return csum_supported(fs.csum_type); }
 
     void start(bool check) {
         state = State::kRunning;

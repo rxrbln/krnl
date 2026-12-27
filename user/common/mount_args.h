@@ -1,4 +1,4 @@
-// What a file system service is told to mount: "dev=<volume> at=<directory> [rw] [root]" in its arguments
+// What a file system service is told to mount: "dev=<volume> at=<directory> [rw] [root] [subvol=<path>] [subvolid=<id>]" in its arguments
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -22,6 +22,18 @@ public:
             else if (volume::same(word, "at=", 3, false)) at = word + 3;
             else if (volume::same(word, "rw", 3, false)) rw = true;
             else if (volume::same(word, "root", 5, false)) root = true;
+            else if (volume::same(word, "subvol=", 7, false)) subvol = word + 7;
+            else if (volume::same(word, "subvolid=", 9, false)) {
+                has_subvolid = true;
+                uint64_t v = 0;
+                const char* s = word + 9;
+                bool ok = *s != '\0';
+                for (; *s && ok; ++s) {
+                    if (*s < '0' || *s > '9' || v > (UINT64_MAX - static_cast<uint64_t>(*s - '0')) / 10u) ok = false;
+                    else v = v * 10u + static_cast<uint64_t>(*s - '0');
+                }
+                subvolid = ok ? v : 0u;
+            }
         }
     }
 
@@ -46,7 +58,9 @@ public:
 
     const char* dev = nullptr;
     const char* at = nullptr;
-    bool rw = false, root = false;
+    const char* subvol = nullptr;
+    uint64_t subvolid = 0;
+    bool rw = false, root = false, has_subvolid = false;
 
 private:
     Vec<char> text_{};

@@ -235,6 +235,8 @@ int main(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             const std::string o = argv[i];
             if (o == "xxhash") p.csum_type = btrfs::kCsumTypeXxh64;
+            else if (o == "sha256") p.csum_type = btrfs::kCsumTypeSha256;
+            else if (o == "blake2") p.csum_type = btrfs::kCsumTypeBlake2;
             else if (o == "single") p.metadata_copies = 1;
             else if (o == "data-dup") p.data_copies = 2;
             else if (o == "no-groups") p.block_group_tree = false;

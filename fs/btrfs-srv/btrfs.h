@@ -15,6 +15,8 @@
 #include "common/lru_cache.h"
 #include "common/sort.h"
 #include "common/vec.h"
+#include "crypto/blake2.h"
+#include "crypto/sha256.h"
 #include "fs/btrfs.h"
 
 namespace btrfs {
@@ -29,7 +31,7 @@ constexpr uint64_t kChangeSpace          = 256u; // bytes in half full leaves fo
 constexpr uint32_t kMostLinks            = 65535u; // as in Linux
 constexpr uint64_t kSpareNodes           = 128u;  // of metadata, that removing files can still use
 
-// --- Checksums (CRC32C Castagnoli & XXH64) ---
+// --- Checksums (CRC32C Castagnoli, XXH64, SHA-256, BLAKE2b-256) ---
 
 // Btrfs CRC32C: ~crc32c(~0u, data, len)
 inline uint32_t btrfs_crc32c(const uint8_t* data, size_t len) {
@@ -41,65 +43,14 @@ inline uint64_t btrfs_name_hash(const char* name, size_t len) {
     return static_cast<uint64_t>(usr::crc32c(0xFFFFFFFEu, reinterpret_cast<const uint8_t*>(name), len));
 }
 
-// Btrfs XXH64 (seed = 0).
-inline uint64_t xxh64_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
-
-inline uint64_t btrfs_xxh64(const uint8_t* data, size_t len) {
-    constexpr uint64_t P1 = 0x9E3779B185EBCA87ULL;
-    constexpr uint64_t P2 = 0xC2B2AE3D27D4EB4FULL;
-    constexpr uint64_t P3 = 0x165667B19E3779F9ULL;
-    constexpr uint64_t P4 = 0x85EBCA77C2B2AE63ULL;
-    constexpr uint64_t P5 = 0x27D4EB2F165667C5ULL;
-
-    uint64_t h = 0;
-    size_t p = 0;
-    if (len >= 32u) {
-        uint64_t v1 = P1 + P2;
-        uint64_t v2 = P2;
-        uint64_t v3 = 0;
-        uint64_t v4 = 0ULL - P1;
-        while (p + 32u <= len) {
-            v1 = xxh64_rotl(v1 + rd_le64(data + p + 0) * P2, 31) * P1;
-            v2 = xxh64_rotl(v2 + rd_le64(data + p + 8) * P2, 31) * P1;
-            v3 = xxh64_rotl(v3 + rd_le64(data + p + 16) * P2, 31) * P1;
-            v4 = xxh64_rotl(v4 + rd_le64(data + p + 24) * P2, 31) * P1;
-            p += 32u;
-        }
-        h = xxh64_rotl(v1, 1) + xxh64_rotl(v2, 7) + xxh64_rotl(v3, 12) + xxh64_rotl(v4, 18);
-        auto merge = [&](uint64_t v) {
-            v = xxh64_rotl(v * P2, 31) * P1;
-            h ^= v;
-            h = h * P1 + P4;
-        };
-        merge(v1); merge(v2); merge(v3); merge(v4);
-    } else {
-        h = P5;
-    }
-    h += static_cast<uint64_t>(len);
-    while (p + 8u <= len) {
-        uint64_t k = xxh64_rotl(rd_le64(data + p) * P2, 31) * P1;
-        h ^= k;
-        h = xxh64_rotl(h, 27) * P1 + P4;
-        p += 8u;
-    }
-    if (p + 4u <= len) {
-        h ^= static_cast<uint64_t>(rd_le32(data + p)) * P1;
-        h = xxh64_rotl(h, 23) * P2 + P3;
-        p += 4u;
-    }
-    while (p < len) {
-        h ^= static_cast<uint64_t>(data[p]) * P5;
-        h = xxh64_rotl(h, 11) * P1;
-        ++p;
-    }
-    h ^= h >> 33; h *= P2;
-    h ^= h >> 29; h *= P3;
-    h ^= h >> 32;
-    return h;
+inline bool csum_supported(uint16_t csum_type) {
+    return csum_type <= kCsumTypeBlake2;
 }
 
 inline uint32_t csum_bytes_for(uint16_t csum_type) {
-    return (csum_type == kCsumTypeXxh64) ? 8u : 4u;
+    if (csum_type == kCsumTypeCrc32c) return 4u;
+    if (csum_type == kCsumTypeXxh64) return 8u;
+    return 32u;
 }
 
 inline void compute_csum(uint16_t csum_type, const uint8_t* data, size_t len, uint8_t out[kCsumSize]) {
@@ -107,16 +58,73 @@ inline void compute_csum(uint16_t csum_type, const uint8_t* data, size_t len, ui
     if (csum_type == kCsumTypeCrc32c) {
         wr_le32(out, btrfs_crc32c(data, len));
     } else if (csum_type == kCsumTypeXxh64) {
-        wr_le64(out, btrfs_xxh64(data, len));
+        wr_le64(out, usr::xxh64(data, len));
+    } else if (csum_type == kCsumTypeSha256) {
+        crypto::Sha256 h;
+        h.update(data, len);
+        h.final(out);
+    } else if (csum_type == kCsumTypeBlake2) {
+        crypto::Blake2b h(32u);
+        h.update(data, len);
+        h.final(out);
     }
 }
 
 inline bool verify_csum(uint16_t csum_type, const uint8_t* buf, size_t total_len) {
     if (total_len <= kCsumSize) return false;
-    if (csum_type != kCsumTypeCrc32c && csum_type != kCsumTypeXxh64) return false;
+    if (!csum_supported(csum_type)) return false;
     uint8_t calc[kCsumSize]{};
     compute_csum(csum_type, buf + kCsumSize, total_len - kCsumSize, calc);
     return __builtin_memcmp(buf, calc, csum_bytes_for(csum_type)) == 0;
+}
+
+// Btrfs LZO extent framing: 4-byte LE total length, followed by per-sector 4-byte LE chunk lengths
+// (zero-padded to the next sector boundary if fewer than 4 bytes remain in the current sector).
+inline bool decompress_btrfs_lzo(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap,
+                                 uint32_t sectorsize, size_t* out_len) {
+    if (!src || src_len < 4u || sectorsize < 4u) return false;
+    const uint32_t tot_len = rd_le32(src);
+    if (tot_len < 4u || tot_len > src_len) return false;
+    size_t pos = 4u, op = 0u;
+    while (pos < tot_len) {
+        const size_t rem = sectorsize - (pos % sectorsize);
+        if (rem < 4u) {
+            if (pos + rem >= tot_len) break;
+            pos += rem;
+        }
+        if (tot_len - pos < 4u) return false;
+        const uint32_t clen = rd_le32(src + pos);
+        pos += 4u;
+        if (clen == 0u || clen > tot_len - pos) return false;
+        size_t dec = 0u;
+        if (!usr::decompress_lzo1x(src + pos, clen, dst + op, dst_cap - op, &dec)) return false;
+        pos += clen;
+        op += dec;
+    }
+    if (out_len) *out_len = op;
+    return true;
+}
+
+inline size_t compress_btrfs_lzo(usr::Lzo1xCompressor& lzo, const uint8_t* src, size_t len,
+                                 uint8_t* dst, size_t room, uint32_t sectorsize) {
+    if (!src || !dst || len == 0u || room < 8u || sectorsize < 4u) return 0u;
+    size_t pos = 4u;
+    for (size_t at = 0u; at < len; at += sectorsize) {
+        const size_t chunk = (len - at) < sectorsize ? (len - at) : sectorsize;
+        const size_t rem = sectorsize - (pos % sectorsize);
+        if (rem < 4u) {
+            if (pos + rem > room) return 0u;
+            __builtin_memset(dst + pos, 0, rem);
+            pos += rem;
+        }
+        if (room - pos <= 4u) return 0u;
+        const size_t clen = lzo.compress(src + at, chunk, dst + pos + 4u, room - pos - 4u);
+        if (clen == 0u) return 0u;
+        wr_le32(dst + pos, static_cast<uint32_t>(clen));
+        pos += 4u + clen;
+    }
+    wr_le32(dst, static_cast<uint32_t>(pos));
+    return pos;
 }
 
 inline void stamp_csum(uint16_t csum_type, uint8_t* buf, size_t total_len) {
@@ -251,7 +259,14 @@ struct BlockChange {
     bool     added;
 };
 
+struct MountOpts {
+    const char* subvol = nullptr;
+    uint64_t    subvolid = 0;
+    bool        has_subvolid = false;
+};
+
 struct BtrfsFs {
+    using MountOpts = btrfs::MountOpts;
     BtrfsBlockIo io{};
 
     bool     mounted = false;
@@ -301,9 +316,14 @@ struct BtrfsFs {
     usr::Vec<uint32_t> changed{};
     usr::Vec<uint8_t> run_buf{};
     usr::Vec<uint8_t> level_buf{};
+    usr::Vec<uint8_t> nested_level_buf{};
+    uint32_t scan_depth = 0;
     usr::Vec<uint8_t> path_buf{}; // the nodes that change_item() came by
     usr::Vec<uint8_t> node_buf{};
+    uint64_t mounted_subvol = kFsTreeObjectId;
     usr::ZstdCompressor compressor{};
+    usr::ZlibCompressor zlib_compressor{};
+    usr::Lzo1xCompressor lzo_compressor{};
     usr::Vec<uint8_t> unpacked{}; // the compressed extent that was read last
     uint64_t unpacked_at = 0;
 
@@ -430,9 +450,98 @@ struct BtrfsFs {
         return c && copy < c->num_stripes && len <= c->logical + c->length - logical && read_phys(stripes[c->first_stripe + copy].offset + (logical - c->logical), out, len);
     }
 
-    // Whether these are the bytes of the node at that place. Volumes with other checksums are only read, without a check.
+    // Whether these are the bytes of the node at that place. Volumes with unknown checksums are only read, without a check.
     bool is_node(const uint8_t* node, uint64_t logical) const {
-        return rd_le64(node + kNodeBytenr) == logical && (csum_type > kCsumTypeXxh64 || verify_csum(csum_type, node, nodesize));
+        return rd_le64(node + kNodeBytenr) == logical && (!csum_supported(csum_type) || verify_csum(csum_type, node, nodesize));
+    }
+
+    // Read file data and verify sector checksums from csum_root, falling back to mirrored copies on mismatch.
+    bool read_verified_data(uint64_t logical, uint8_t* dst, size_t len, bool verify_sums) {
+        if (!verify_sums || len == 0u || csum_root.bytenr == 0u || !csum_supported(csum_type)) {
+            return read_logical(logical, dst, len);
+        }
+        constexpr size_t kRun = 256u << 10;
+        const uint32_t cs = csum_bytes_for(csum_type);
+        const uint64_t reach = uint64_t{nodesize} / cs * sectorsize;
+        const uint64_t mask = uint64_t{sectorsize} - 1u;
+        usr::Vec<uint8_t> has_sum, want, sec_buf;
+
+        size_t done = 0u;
+        while (done < len) {
+            const uint64_t cur = logical + done;
+            size_t step = len - done;
+            const uint64_t sec_start = cur & ~mask;
+            if (step > kRun) step = kRun;
+            const uint64_t sec_end = (cur + step + mask) & ~mask;
+            const size_t num_secs = static_cast<size_t>((sec_end - sec_start) / sectorsize);
+            const size_t total_bytes = num_secs * sectorsize;
+
+            has_sum.clear();
+            want.clear();
+            if (!has_sum.resize(num_secs) || !want.resize(num_secs * cs)) return false;
+            __builtin_memset(has_sum.data(), 0, num_secs);
+
+            if (!btree_scan(csum_root.bytenr,
+                            BtrfsKey{kExtentCsumObjectId, kKeyExtentCsum, sec_start > reach ? sec_start - reach : 0u},
+                            BtrfsKey{kExtentCsumObjectId, kKeyExtentCsum, sec_end - 1u},
+                            [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
+                                const uint64_t end = k.offset + (size / cs) * sectorsize;
+                                if (end <= sec_start) return true;
+                                uint64_t s = k.offset > sec_start ? k.offset : sec_start;
+                                const uint64_t lim = end < sec_end ? end : sec_end;
+                                for (; s < lim; s += sectorsize) {
+                                    const size_t idx = static_cast<size_t>((s - sec_start) / sectorsize);
+                                    const size_t off = static_cast<size_t>((s - k.offset) / sectorsize) * cs;
+                                    __builtin_memcpy(want.data() + idx * cs, data + off, cs);
+                                    has_sum[idx] = 1u;
+                                }
+                                return true;
+                            })) {
+                return false;
+            }
+
+            const bool direct = (cur == sec_start && step == total_bytes);
+            uint8_t* buf = dst + done;
+            if (!direct) {
+                if (!sec_buf.resize(total_bytes)) return false;
+                buf = sec_buf.data();
+            }
+
+            const bool bulk_ok = read_logical(sec_start, buf, total_bytes);
+            for (size_t i = 0u; i < num_secs; ++i) {
+                const uint64_t saddr = sec_start + i * sectorsize;
+                uint8_t* const sp = buf + i * sectorsize;
+                uint8_t got[kCsumSize];
+                bool ok = bulk_ok;
+                if (ok && has_sum[i]) {
+                    compute_csum(csum_type, sp, sectorsize, got);
+                    ok = __builtin_memcmp(got, want.data() + i * cs, cs) == 0;
+                }
+                if (!ok) {
+                    const uint16_t copies = copies_of(saddr);
+                    for (uint16_t c = bulk_ok ? 1u : 0u; c < copies && !ok; ++c) {
+                        if (!read_copy(saddr, c, sp, sectorsize)) continue;
+                        if (!has_sum[i]) {
+                            ok = true;
+                        } else {
+                            compute_csum(csum_type, sp, sectorsize, got);
+                            ok = __builtin_memcmp(got, want.data() + i * cs, cs) == 0;
+                        }
+                    }
+                    if (!ok) {
+                        log_msg("btrfs: data checksum mismatch");
+                        return false;
+                    }
+                    log_msg("btrfs: data checksum mismatch, using good copy");
+                }
+            }
+
+            if (!direct) {
+                __builtin_memcpy(dst + done, buf + (cur - sec_start), step);
+            }
+            done += step;
+        }
+        return true;
     }
 
     // Writes to all mirrored stripes for DUP/RAID1 single-device chunks.
@@ -619,12 +728,12 @@ struct BtrfsFs {
     // --- B-Tree Read Scan ---
 
     template <class Fn>
-    bool btree_scan_node(uint64_t node_logical, uint32_t depth,
+    bool btree_scan_node(uint64_t node_logical, uint32_t depth, uint8_t* scan_buf,
                          const BtrfsKey& min_key, const BtrfsKey& max_key,
                          bool& stop, Fn&& fn) {
         if (stop) return true;
         if (depth >= kMaxTreeLevel) return false;
-        uint8_t* buf = level_buf.data() + static_cast<size_t>(depth) * nodesize;
+        uint8_t* buf = scan_buf + static_cast<size_t>(depth) * nodesize;
         if (!read_node(node_logical, buf)) return false;
 
         const uint32_t nritems = rd_le32(buf + kNodeCount);
@@ -657,15 +766,30 @@ struct BtrfsFs {
                 if (cmp_key(next_k, min_key) <= 0) continue;
             }
             const uint64_t child_logical = rd_le64(kp + 17);
-            if (!btree_scan_node(child_logical, depth + 1u, min_key, max_key, stop, fn)) return false;
+            if (!btree_scan_node(child_logical, depth + 1u, scan_buf, min_key, max_key, stop, fn)) return false;
         }
         return true;
     }
 
     template <class Fn>
     bool btree_scan(uint64_t root_logical, const BtrfsKey& min_key, const BtrfsKey& max_key, Fn&& fn) {
+        const size_t need = static_cast<size_t>(kMaxTreeLevel) * nodesize;
+        usr::Vec<uint8_t> extra_buf;
+        uint8_t* scan_buf = nullptr;
+        if (scan_depth == 0u) {
+            scan_buf = level_buf.data();
+        } else if (scan_depth == 1u) {
+            if (nested_level_buf.size() != need && !nested_level_buf.resize(need)) return false;
+            scan_buf = nested_level_buf.data();
+        } else {
+            if (!extra_buf.resize(need)) return false;
+            scan_buf = extra_buf.data();
+        }
+        ++scan_depth;
         bool stop = false;
-        return btree_scan_node(root_logical, 0, min_key, max_key, stop, fn);
+        const bool ok = btree_scan_node(root_logical, 0, scan_buf, min_key, max_key, stop, fn);
+        --scan_depth;
+        return ok;
     }
 
     // --- CoW B-Tree Mutation Engine ---
@@ -734,7 +858,8 @@ struct BtrfsFs {
     bool abort_changes(const char* why) {
         log_msg("btrfs: changes since the last commit are lost, now read only:");
         log_msg(why);
-        (void)probe_and_mount(false);
+        const MountOpts keep = mounted ? MountOpts{nullptr, mounted_subvol, true} : MountOpts{};
+        (void)probe_and_mount(false, keep);
         aborted = true;
         return false;
     }
@@ -2047,11 +2172,13 @@ struct BtrfsFs {
                             if (ov_start >= ov_end) return true;
 
                             if (encryption != 0 || other_enc != 0 ||
-                                (compression != kCompressionNone && compression != kCompressionZlib && compression != kCompressionZstd)) {
+                                (compression != kCompressionNone && compression != kCompressionZlib &&
+                                 compression != kCompressionLzo && compression != kCompressionZstd)) {
                                 io_err = true;
                                 return false;
                             }
 
+                            const bool verify = (ino.flags & kInodeNoDataSum) == 0;
                             const size_t ov_len = static_cast<size_t>(ov_end - ov_start);
                             const size_t dst_off = static_cast<size_t>(ov_start - file_off);
                             if (compression == 0) {
@@ -2063,7 +2190,7 @@ struct BtrfsFs {
                                     const uint64_t disk_offset = rd_le64(data + kExtentOffset);
                                     if (disk_bytenr != 0) {
                                         const uint64_t log_addr = disk_bytenr + disk_offset + (ov_start - ext_start);
-                                        if (!read_logical(log_addr, dst + dst_off, ov_len)) {
+                                        if (!read_verified_data(log_addr, dst + dst_off, ov_len, verify)) {
                                             io_err = true;
                                             return false;
                                         }
@@ -2094,7 +2221,7 @@ struct BtrfsFs {
                                     if (disk_bytenr == 0) return true;
                                     if (disk_num_bytes == 0 || disk_num_bytes > (2u << 20) ||
                                         !comp_buf.resize(static_cast<size_t>(disk_num_bytes)) ||
-                                        !read_logical(disk_bytenr, comp_buf.data(), static_cast<size_t>(disk_num_bytes))) {
+                                        !read_verified_data(disk_bytenr, comp_buf.data(), static_cast<size_t>(disk_num_bytes), verify)) {
                                         io_err = true;
                                         return false;
                                     }
@@ -2102,9 +2229,16 @@ struct BtrfsFs {
                                     csrc_len = static_cast<size_t>(disk_num_bytes);
                                 }
                                 size_t dec_len = 0;
-                                if (!unpacked.resize(static_cast<size_t>(ram_bytes)) || src_off + ov_len > ram_bytes ||
-                                    !(compression == kCompressionZlib ? usr::inflate_zlib(csrc, csrc_len, unpacked.data(), unpacked.size(), &dec_len)
-                                                                      : usr::decompress_zstd(csrc, csrc_len, unpacked.data(), unpacked.size(), &dec_len, true))) {
+                                bool dec_ok = unpacked.resize(static_cast<size_t>(ram_bytes)) && src_off + ov_len <= ram_bytes;
+                                if (dec_ok) {
+                                    if (compression == kCompressionZlib)
+                                        dec_ok = usr::inflate_zlib(csrc, csrc_len, unpacked.data(), unpacked.size(), &dec_len);
+                                    else if (compression == kCompressionLzo)
+                                        dec_ok = decompress_btrfs_lzo(csrc, csrc_len, unpacked.data(), unpacked.size(), sectorsize, &dec_len);
+                                    else
+                                        dec_ok = usr::decompress_zstd(csrc, csrc_len, unpacked.data(), unpacked.size(), &dec_len, true);
+                                }
+                                if (!dec_ok) {
                                     io_err = true;
                                     return false;
                                 }
@@ -2207,11 +2341,11 @@ struct BtrfsFs {
     }
 
     bool write_reg_extent_item(TreeRoot& tree, uint64_t ino, uint64_t file_off, uint64_t disk_bytenr,
-                               uint64_t disk_num_bytes, uint64_t num_bytes) {
+                               uint64_t disk_num_bytes, uint64_t num_bytes, uint8_t compression = kCompressionNone) {
         uint8_t ext[kExtentRegSize]{};
         wr_le64(ext + 0x00, generation);
         wr_le64(ext + kExtentRamBytes, num_bytes);
-        ext[kExtentCompression] = disk_bytenr && disk_num_bytes < num_bytes ? kCompressionZstd : kCompressionNone;
+        ext[kExtentCompression] = disk_bytenr && compression != kCompressionNone ? compression : kCompressionNone;
         ext[kExtentType] = kExtentReg;
         wr_le64(ext + kExtentDiskBytenr, disk_bytenr);
         wr_le64(ext + kExtentDiskBytes, disk_num_bytes);
@@ -2373,6 +2507,7 @@ struct BtrfsFs {
         size_t         packed_at; // in the buffer for compressed data
         uint64_t       disk_len;
         uint64_t       logical = 0;
+        uint8_t        compression = kCompressionNone;
     };
 
     static bool may_compress(const BtrfsInode& n) { return (n.flags & (kInodeNoDataSum | kInodeNoDataCow)) == 0; }
@@ -2384,17 +2519,32 @@ struct BtrfsFs {
 
     // Divides the data into extents, and compresses what gets at least a sector smaller. False without memory.
     bool divide_data(const BtrfsInode& ino, uint64_t file_off, const usr::Vec<uint8_t>& data, usr::Vec<NewExtent>& out, usr::Vec<uint8_t>& packed) {
-        const bool compress = (ino.flags & kInodeCompress) != 0 && (ino.flags & kInodeNoCompress) == 0 && may_compress(ino);
+        const uint8_t algo = inode_compression(ino);
+        const bool compress = algo != kCompressionNone;
         for (size_t at = 0, len = 0; at < data.size(); at += len) {
             len = compress && data.size() - at > kMostCompressed ? kMostCompressed : data.size() - at;
-            NewExtent e{file_off + at, len, data.data() + at, 0, len};
+            NewExtent e{file_off + at, len, data.data() + at, 0, len, 0, kCompressionNone};
             if (compress && len > sectorsize) {
                 e.packed_at = packed.size();
-                if (!packed.resize(e.packed_at + len - sectorsize)) return false;
-                const size_t size = compressor.compress(e.data, len, packed.data() + e.packed_at, len - sectorsize);
+                const size_t max_out = len - sectorsize;
+                if (!packed.resize(e.packed_at + max_out)) return false;
+                size_t size = 0u;
+                if (algo == kCompressionZlib)
+                    size = zlib_compressor.compress(e.data, len, packed.data() + e.packed_at, max_out);
+                else if (algo == kCompressionLzo)
+                    size = compress_btrfs_lzo(lzo_compressor, e.data, len, packed.data() + e.packed_at, max_out, sectorsize);
+                else
+                    size = compressor.compress(e.data, len, packed.data() + e.packed_at, max_out);
                 const size_t end = (size + sectorsize - 1u) & ~static_cast<size_t>(sectorsize - 1u);
-                if (size) __builtin_memset(packed.data() + e.packed_at + size, 0, end - size), e.data = nullptr, e.disk_len = end;
-                (void)packed.resize(e.packed_at + end);
+                if (size && end <= max_out) {
+                    __builtin_memset(packed.data() + e.packed_at + size, 0, end - size);
+                    e.data = nullptr;
+                    e.disk_len = end;
+                    e.compression = algo;
+                    (void)packed.resize(e.packed_at + end);
+                } else {
+                    (void)packed.resize(e.packed_at);
+                }
             }
             NewExtent* const last = out.empty() ? nullptr : &out.back();
             if (last && last->data && e.data) last->file_len += len, last->disk_len += len;
@@ -2502,7 +2652,8 @@ struct BtrfsFs {
         if (keep_inline && (!record_data_extent_alloc(tree, page_logical, sectorsize, ino.ino, 0, sums ? page.data() : nullptr) ||
                             !write_reg_extent_item(tree, ino.ino, 0, page_logical, sectorsize, sectorsize))) return false;
         for (const NewExtent& e : added) {
-            if (e.disk_len < e.file_len) add_incompat(kIncompatCompressZstd);
+            if (e.compression == kCompressionLzo) add_incompat(kIncompatCompressLzo);
+            else if (e.compression == kCompressionZstd) add_incompat(kIncompatCompressZstd);
             if (!record_data_extent_alloc(tree, e.logical, e.disk_len, ino.ino, e.file_off, sums ? e.data : nullptr)) return false;
         }
 
@@ -2510,7 +2661,7 @@ struct BtrfsFs {
         if (!punch_extents(tree, ino.ino, exts, aligned_start, aligned_end)) return false;
 
         for (const NewExtent& e : added) {
-            if (!write_reg_extent_item(tree, ino.ino, e.file_off, e.logical, e.disk_len, e.file_len)) return false;
+            if (!write_reg_extent_item(tree, ino.ino, e.file_off, e.logical, e.disk_len, e.file_len, e.compression)) return false;
         }
         collect_extents(tree, ino.ino, exts);
         if (aligned_start > ino.size) {
@@ -2662,7 +2813,11 @@ struct BtrfsFs {
     bool create_subvol(const BtrfsInode& dir, const char* name, size_t nlen, uint32_t mode, uint32_t uid, uint32_t gid);
     bool create_snapshot(uint64_t source, const BtrfsInode& dir, const char* name, size_t nlen, bool is_read_only);
     bool has_subvols(uint64_t id);
+    uint64_t default_subvol_id();
     bool is_default_subvol(uint64_t id);
+    bool set_default_subvol(uint64_t id);
+    bool resolve_subvol_path(const char* path, uint64_t* id_out);
+    bool select_mount_subvol(const MountOpts& opts, uint64_t* id_out);
     bool delete_subvol(const BtrfsInode& dir, const char* name, size_t nlen);
     bool convert_nodes(const TreeRoot& tree, uint64_t at, uint8_t level, uint32_t& left);
     TreeRoot* dead_subvol();
@@ -2674,6 +2829,8 @@ struct BtrfsFs {
     // --- Compression, in compression.h ---
 
     static BtrfsKey compression_key(uint64_t ino);
+    static uint8_t parse_compression(const char* value, size_t len);
+    uint8_t inode_compression(const BtrfsInode& n);
     bool read_compression(const BtrfsInode& n, usr::Vec<char>& value);
     bool write_compression(const BtrfsInode& n, const char* value, size_t len);
     bool set_compression(BtrfsInode& n, const char* value, size_t len);
@@ -2774,7 +2931,7 @@ struct BtrfsFs {
         return mounted;
     }
 
-    bool probe_and_mount(bool want_rw) {
+    bool probe_and_mount(bool want_rw, MountOpts opts = {}) {
         nodes.invalidate_all();
         chunks.clear();
         stripes.clear();
@@ -2869,10 +3026,17 @@ struct BtrfsFs {
 
         (void)load_tree_root(kUuidTreeObjectId, uuid_root);
 
-        if (!read_inode(top(), top().dirid, &root_inode)) {
+        uint64_t target_subvol = kFsTreeObjectId;
+        if (!select_mount_subvol(opts, &target_subvol)) {
+            log_msg("btrfs: requested subvolume not found");
+            return false;
+        }
+        mounted_subvol = target_subvol;
+        const TreeRoot& mtree = tree_of(mounted_subvol);
+        if (!read_inode(mtree, mtree.dirid, &root_inode)) {
             root_inode = BtrfsInode{};
-            root_inode.ino = top().dirid;
-            root_inode.root = kFsTreeObjectId;
+            root_inode.ino = mtree.dirid;
+            root_inode.root = mounted_subvol;
             root_inode.mode = 0040755u;
             root_inode.nlink = 1u;
             root_inode.is_dir = true;
@@ -2881,7 +3045,7 @@ struct BtrfsFs {
         // Determine if RW mount is safe.
         bool can_rw = want_rw && io.write_phys != nullptr;
         if (can_rw) {
-            if (csum_type != kCsumTypeCrc32c && csum_type != kCsumTypeXxh64) {
+            if (!csum_supported(csum_type)) {
                 log_msg("btrfs: unsupported csum_type for write; mounting read-only");
                 can_rw = false;
             } else if (!verify_csum(csum_type, sb_raw, kSuperblockSize)) {
@@ -2915,7 +3079,7 @@ struct BtrfsFs {
         if (can_rw) {
             ++generation; // next transaction generation
             read_only = false;
-            if (rd_le64(sb_raw + kSuperLogRoot) != 0) return replay_log() ? probe_and_mount(true) : mount_committed("cannot replay the log tree");
+            if (rd_le64(sb_raw + kSuperLogRoot) != 0) return replay_log() ? probe_and_mount(true, opts) : mount_committed("cannot replay the log tree");
             for (size_t i = 0; i < subvols.size(); ++i) {
                 TreeRoot& tree = subvols[i];
                 if (tree.refs == 0 ? !resume_drop(tree) : !drop_orphans(tree))

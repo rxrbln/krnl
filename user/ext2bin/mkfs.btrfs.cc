@@ -11,7 +11,7 @@
 namespace {
 
 int usage() {
-    fprintf(stderr, "usage: mkfs.btrfs [-L label] [-n node-size] [-s sector-size] [-c crc32c|xxhash] [-m single|dup]\n"
+    fprintf(stderr, "usage: mkfs.btrfs [-L label] [-n node-size] [-s sector-size] [-c crc32c|xxhash|sha256|blake2] [-m single|dup]\n"
                     "                  [-d single|dup] [-O [^]feature] [-b size] [-f] [-q] device\n"
                     "  -f: also where there is a file system\n"
                     "  features, both on: free-space-tree, block-group-tree\n"
@@ -46,8 +46,11 @@ extern "C" int main(int argc, char** argv) {
         case 'n': ok = usr::parse_size(optarg, &v, &is_bytes) && v <= 65536u, p.nodesize = static_cast<uint32_t>(v); break;
         case 's': ok = usr::parse_size(optarg, &v, &is_bytes) && v <= 65536u, p.sectorsize = static_cast<uint32_t>(v); break;
         case 'c':
-            p.csum_type = strcmp(optarg, "crc32c") == 0 ? btrfs::kCsumTypeCrc32c : btrfs::kCsumTypeXxh64;
-            ok = p.csum_type == btrfs::kCsumTypeCrc32c || strcmp(optarg, "xxhash") == 0;
+            if (strcmp(optarg, "crc32c") == 0) p.csum_type = btrfs::kCsumTypeCrc32c;
+            else if (strcmp(optarg, "xxhash") == 0) p.csum_type = btrfs::kCsumTypeXxh64;
+            else if (strcmp(optarg, "sha256") == 0) p.csum_type = btrfs::kCsumTypeSha256;
+            else if (strcmp(optarg, "blake2") == 0 || strcmp(optarg, "blake2b") == 0) p.csum_type = btrfs::kCsumTypeBlake2;
+            else ok = false;
             break;
         case 'm': ok = parse_profile(optarg, &p.metadata_copies); break;
         case 'd': ok = parse_profile(optarg, &p.data_copies); break;

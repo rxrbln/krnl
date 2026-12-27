@@ -1,4 +1,4 @@
-// Zstandard (RFC 8878) compressor for buffers of up to 128 KiB: a frame with one block, no checksum
+// Freestanding Zstandard (RFC 8878), DEFLATE/zlib (RFC 1950/1951), and LZO1X compressors
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -528,6 +528,497 @@ private:
     uint32_t      last_[3]{};
     detail::ZstdHuffEncoder huff_{};
     detail::ZstdFseEncoder  ll_fse_{}, of_fse_{}, ml_fse_{};
+};
+
+// Standard LZO1X-1 compressor (compatible with liblzo2, Linux lzo1x, btrfs, and SquashFS).
+class Lzo1xCompressor {
+public:
+    static constexpr size_t kMostInput = 131072;
+
+    // Returns compressed size, or 0 if it does not fit in room (or allocation fails).
+    size_t compress(const uint8_t* src, size_t size, uint8_t* dst, size_t room) {
+        if ((!src && size > 0u) || !dst || room < 3u) return 0u;
+        if (size == 0u) {
+            dst[0] = 17u, dst[1] = 0u, dst[2] = 0u;
+            return 3u;
+        }
+        if (size > kMostInput || !prepare()) return 0u;
+        const uint32_t cur_base = base_;
+        base_ += static_cast<uint32_t>(size) + 1u;
+
+        size_t op = 0u;
+        size_t trail_pos = SIZE_MAX; // byte offset in dst whose low 2 bits hold trailing literal count
+        bool first_run = true;
+
+        auto put = [&](uint8_t b) -> bool {
+            if (op >= room) return false;
+            dst[op++] = b;
+            return true;
+        };
+        auto put_ext = [&](size_t rem) -> bool {
+            while (rem > 255u) {
+                if (!put(0u)) return false;
+                rem -= 255u;
+            }
+            return put(static_cast<uint8_t>(rem));
+        };
+        auto emit_literals = [&](size_t start, size_t len) -> bool {
+            if (len == 0u) return true;
+            if (first_run) {
+                first_run = false;
+                if (len <= 238u) {
+                    if (!put(static_cast<uint8_t>(17u + len))) return false;
+                } else {
+                    if (!put(0u) || !put_ext(len - 18u)) return false;
+                }
+            } else if (len <= 3u && trail_pos != SIZE_MAX) {
+                dst[trail_pos] = static_cast<uint8_t>(dst[trail_pos] | static_cast<uint8_t>(len));
+            } else if (len <= 18u) {
+                if (!put(static_cast<uint8_t>(len - 3u))) return false;
+            } else {
+                if (!put(0u) || !put_ext(len - 18u)) return false;
+            }
+            trail_pos = SIZE_MAX;
+            if (len > room - op) return false;
+            __builtin_memcpy(dst + op, src + start, len);
+            op += len;
+            return true;
+        };
+
+        size_t anchor = 0u, pos = 0u;
+        const size_t limit = size > 12u ? size - 5u : 0u;
+        while (pos < limit) {
+            const uint32_t h = hash4(src + pos);
+            const uint32_t prev = table_[h];
+            table_[h] = cur_base + static_cast<uint32_t>(pos);
+            if (prev < cur_base) { ++pos; continue; }
+            const size_t ref = static_cast<size_t>(prev - cur_base);
+            const size_t off = pos - ref;
+            if (off == 0u || off > 0xBFFFu) { ++pos; continue; }
+            if (src[ref] != src[pos] || src[ref + 1u] != src[pos + 1u] || src[ref + 2u] != src[pos + 2u]) {
+                ++pos;
+                continue;
+            }
+            size_t mlen = 3u;
+            while (pos + mlen < size && src[ref + mlen] == src[pos + mlen]) ++mlen;
+            if (off > 0x0800u && mlen < 4u) { ++pos; continue; }
+
+            if (!emit_literals(anchor, pos - anchor)) return 0u;
+            first_run = false;
+
+            if (mlen <= 8u && off <= 0x0800u) {
+                const size_t o = off - 1u;
+                trail_pos = op;
+                if (!put(static_cast<uint8_t>(((mlen - 1u) << 5) | ((o & 7u) << 2))) ||
+                    !put(static_cast<uint8_t>(o >> 3))) return 0u;
+            } else if (off <= 0x4000u) {
+                const size_t o = off - 1u;
+                if (mlen <= 33u) {
+                    if (!put(static_cast<uint8_t>(32u | (mlen - 2u)))) return 0u;
+                } else {
+                    if (!put(32u) || !put_ext(mlen - 33u)) return 0u;
+                }
+                trail_pos = op;
+                const uint16_t lo = static_cast<uint16_t>(o << 2);
+                if (!put(static_cast<uint8_t>(lo)) || !put(static_cast<uint8_t>(lo >> 8))) return 0u;
+            } else {
+                const size_t o = off - 0x4000u;
+                const uint8_t hi = static_cast<uint8_t>((o >> 11) & 8u);
+                if (mlen <= 9u) {
+                    if (!put(static_cast<uint8_t>(16u | hi | (mlen - 2u)))) return 0u;
+                } else {
+                    if (!put(static_cast<uint8_t>(16u | hi)) || !put_ext(mlen - 9u)) return 0u;
+                }
+                trail_pos = op;
+                const uint16_t lo = static_cast<uint16_t>((o & 0x3FFFu) << 2);
+                if (!put(static_cast<uint8_t>(lo)) || !put(static_cast<uint8_t>(lo >> 8))) return 0u;
+            }
+
+            pos += mlen;
+            anchor = pos;
+            if (pos >= 2u && pos < limit) table_[hash4(src + pos - 2u)] = cur_base + static_cast<uint32_t>(pos - 2u);
+        }
+
+        if (!emit_literals(anchor, size - anchor)) return 0u;
+        if (!put(17u) || !put(0u) || !put(0u)) return 0u;
+        return op;
+    }
+
+private:
+    static constexpr uint32_t kHashBits = 14u;
+    static uint32_t hash4(const uint8_t* p) { return (abi::rd_le32(p) * 0x1824429Du) >> (32u - kHashBits); }
+
+    bool prepare() {
+        if (base_ > UINT32_MAX - 2u * kMostInput) table_.clear();
+        if (table_.empty()) base_ = 1u;
+        return table_.resize(size_t{1} << kHashBits);
+    }
+
+    Vec<uint32_t> table_{};
+    uint32_t      base_ = 1u;
+};
+
+// RFC 1951 (DEFLATE) + RFC 1950 (zlib) compressor with Dynamic/Fixed/Stored block selection.
+class ZlibCompressor {
+public:
+    static constexpr size_t kMostInput = 131072;
+
+    // Raw RFC 1951 DEFLATE stream. Returns compressed size, or 0 if it does not fit in room.
+    size_t compress_raw(const uint8_t* src, size_t size, uint8_t* dst, size_t room) {
+        if ((!src && size > 0u) || !dst || room == 0u || size > kMostInput) return 0u;
+        if (size == 0u) {
+            if (room < 2u) return 0u;
+            dst[0] = 0x03u, dst[1] = 0x00u; // final fixed block with only EOB
+            return 2u;
+        }
+        if (!prepare()) return 0u;
+        const uint32_t cur_base = base_;
+        base_ += static_cast<uint32_t>(size) + 1u;
+        find_matches(src, size, cur_base);
+
+        // Compute dynamic Huffman codes for litlen (<= 286) and dist (<= 30)
+        uint32_t ll_cnt[286]{}, d_cnt[30]{};
+        for (const Token& t : tokens_) {
+            if (t.dist == 0u) {
+                ++ll_cnt[t.lit_or_len];
+            } else {
+                const uint32_t lc = len_code(t.lit_or_len);
+                const uint32_t dc = dist_code(t.dist);
+                ++ll_cnt[257u + lc];
+                ++d_cnt[dc];
+            }
+        }
+        ++ll_cnt[256]; // EOB
+
+        uint8_t ll_len[286]{}, d_len[30]{};
+        uint16_t ll_code[286]{}, d_code[30]{};
+        build_huff(ll_cnt, 286u, 15u, ll_len, ll_code);
+        bool any_dist = false;
+        for (uint32_t i = 0u; i < 30u; ++i) any_dist |= d_cnt[i] != 0u;
+        if (!any_dist) d_cnt[0] = 1u;
+        build_huff(d_cnt, 30u, 15u, d_len, d_code);
+
+        // Estimate dynamic vs fixed bit cost
+        uint32_t hlit = 286u;
+        while (hlit > 257u && ll_len[hlit - 1u] == 0u) --hlit;
+        uint32_t hdist = 30u;
+        while (hdist > 1u && d_len[hdist - 1u] == 0u) --hdist;
+
+        uint8_t rle_sym[320]{}, rle_ext[320]{};
+        uint32_t rle_n = 0u;
+        uint8_t all_len[316]{};
+        for (uint32_t i = 0u; i < hlit; ++i) all_len[i] = ll_len[i];
+        for (uint32_t i = 0u; i < hdist; ++i) all_len[hlit + i] = d_len[i];
+        rle_encode(all_len, hlit + hdist, rle_sym, rle_ext, &rle_n);
+
+        uint32_t cl_cnt[19]{};
+        for (uint32_t i = 0u; i < rle_n; ++i) ++cl_cnt[rle_sym[i]];
+        uint8_t cl_len[19]{};
+        uint16_t cl_code[19]{};
+        build_huff(cl_cnt, 19u, 7u, cl_len, cl_code);
+
+        static constexpr uint8_t kClOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+        uint32_t hclen = 19u;
+        while (hclen > 4u && cl_len[kClOrder[hclen - 1u]] == 0u) --hclen;
+
+        uint64_t dyn_bits = 3u + 5u + 5u + 4u + uint64_t{hclen} * 3u;
+        for (uint32_t i = 0u; i < rle_n; ++i) {
+            const uint8_t s = rle_sym[i];
+            dyn_bits += cl_len[s] + (s == 16u ? 2u : s == 17u ? 3u : s == 18u ? 7u : 0u);
+        }
+        uint64_t fix_bits = 3u;
+        for (uint32_t s = 0u; s < 286u; ++s) {
+            if (!ll_cnt[s]) continue;
+            dyn_bits += uint64_t{ll_cnt[s]} * ll_len[s];
+            fix_bits += uint64_t{ll_cnt[s]} * fixed_ll_len(s);
+            if (s >= 257u) {
+                const uint32_t eb = kLenExtra[s - 257u];
+                dyn_bits += uint64_t{ll_cnt[s]} * eb;
+                fix_bits += uint64_t{ll_cnt[s]} * eb;
+            }
+        }
+        for (uint32_t s = 0u; s < 30u; ++s) {
+            if (!d_cnt[s] || !any_dist) continue;
+            dyn_bits += uint64_t{d_cnt[s]} * (d_len[s] + kDistExtra[s]);
+            fix_bits += uint64_t{d_cnt[s]} * (5u + kDistExtra[s]);
+        }
+
+        const size_t stored_bytes = size + ((size + 65534u) / 65535u) * 5u;
+        const size_t best_huff_bytes = static_cast<size_t>(((dyn_bits < fix_bits ? dyn_bits : fix_bits) + 7u) / 8u);
+        if (stored_bytes <= best_huff_bytes) {
+            if (stored_bytes > room) return 0u;
+            size_t op = 0u;
+            for (size_t at = 0u; at < size;) {
+                const size_t chunk = (size - at) > 65535u ? 65535u : (size - at);
+                const bool last = (at + chunk == size);
+                dst[op++] = last ? 1u : 0u;
+                abi::wr_le16(dst + op, static_cast<uint16_t>(chunk));
+                abi::wr_le16(dst + op + 2u, static_cast<uint16_t>(~chunk));
+                op += 4u;
+                __builtin_memcpy(dst + op, src + at, chunk);
+                op += chunk;
+                at += chunk;
+            }
+            return op;
+        }
+        if (best_huff_bytes > room) return 0u;
+
+        detail::ZstdBitWriter bw(dst, room);
+        const bool use_dyn = dyn_bits < fix_bits;
+        bw.add(1u, 1u); // BFINAL = 1
+        bw.add(use_dyn ? 2u : 1u, 2u); // BTYPE
+        if (use_dyn) {
+            bw.add(hlit - 257u, 5u);
+            bw.add(hdist - 1u, 5u);
+            bw.add(hclen - 4u, 4u);
+            for (uint32_t i = 0u; i < hclen; ++i) bw.add(cl_len[kClOrder[i]], 3u);
+            for (uint32_t i = 0u; i < rle_n; ++i) {
+                const uint8_t s = rle_sym[i];
+                bw.add(bit_rev(cl_code[s], cl_len[s]), cl_len[s]);
+                if (s == 16u) bw.add(rle_ext[i], 2u);
+                else if (s == 17u) bw.add(rle_ext[i], 3u);
+                else if (s == 18u) bw.add(rle_ext[i], 7u);
+            }
+            emit_tokens(bw, ll_len, ll_code, d_len, d_code);
+        } else {
+            uint8_t fl[288]{}, fd[30]{};
+            uint16_t fc[288]{}, fdc[30]{};
+            for (uint32_t i = 0u; i < 288u; ++i) fl[i] = fixed_ll_len(i);
+            for (uint32_t i = 0u; i < 30u; ++i) fd[i] = 5u;
+            assign_codes(fl, 288u, 15u, fc);
+            assign_codes(fd, 30u, 15u, fdc);
+            emit_tokens(bw, fl, fc, fd, fdc);
+        }
+        return bw.finish();
+    }
+
+    // RFC 1950 zlib wrapper (2-byte header + DEFLATE + 4-byte Adler-32).
+    // Returns compressed size, or 0 if it does not fit in room.
+    size_t compress(const uint8_t* src, size_t size, uint8_t* dst, size_t room) {
+        if (room < 6u) return 0u;
+        dst[0] = 0x78u;
+        dst[1] = 0x9Cu;
+        const size_t body = compress_raw(src, size, dst + 2u, room - 6u);
+        if (body == 0u) return 0u;
+        abi::wr_be32(dst + 2u + body, adler32(src, size));
+        return body + 6u;
+    }
+
+private:
+    static constexpr uint32_t kHashBits = 15u;
+    static constexpr size_t   kMaxDist  = 32768u;
+    static constexpr size_t   kMaxMatch = 258u;
+    static constexpr uint16_t kLenBase[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static constexpr uint8_t kLenExtra[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static constexpr uint16_t kDistBase[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    };
+    static constexpr uint8_t kDistExtra[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    };
+
+    struct Token {
+        uint16_t lit_or_len; // literal (0..255) when dist == 0, else match len (3..258)
+        uint16_t dist;       // 0 for literal, else 1..32768
+    };
+
+    static uint32_t hash3(const uint8_t* p) {
+        const uint32_t v = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
+        return (v * 0x1E35A7BDu) >> (32u - kHashBits);
+    }
+
+    static uint8_t fixed_ll_len(uint32_t s) {
+        return s < 144u ? 8u : s < 256u ? 9u : s < 280u ? 7u : 8u;
+    }
+
+    static uint32_t len_code(uint32_t len) {
+        if (len == 258u) return 28u;
+        uint32_t lo = 0u, hi = 28u;
+        while (hi - lo > 1u) {
+            const uint32_t mid = (lo + hi) / 2u;
+            if (kLenBase[mid] <= len) lo = mid;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    static uint32_t dist_code(uint32_t dist) {
+        uint32_t lo = 0u, hi = 30u;
+        while (hi - lo > 1u) {
+            const uint32_t mid = (lo + hi) / 2u;
+            if (kDistBase[mid] <= dist) lo = mid;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    static uint32_t bit_rev(uint32_t v, uint32_t bits) {
+        uint32_t r = 0u;
+        for (uint32_t i = 0u; i < bits; ++i) r = (r << 1) | ((v >> i) & 1u);
+        return r;
+    }
+
+    static void assign_codes(const uint8_t* lengths, uint32_t n, uint32_t max_bits, uint16_t* codes) {
+        uint16_t count[16]{}, next[16]{};
+        for (uint32_t i = 0u; i < n; ++i) if (lengths[i]) ++count[lengths[i]];
+        uint16_t code = 0u;
+        for (uint32_t b = 1u; b <= max_bits; ++b) {
+            code = static_cast<uint16_t>((code + count[b - 1u]) << 1);
+            next[b] = code;
+        }
+        for (uint32_t i = 0u; i < n; ++i) codes[i] = lengths[i] ? next[lengths[i]]++ : 0u;
+    }
+
+    static void build_huff(const uint32_t* counts, uint32_t num, uint32_t max_bits, uint8_t* lengths, uint16_t* codes) {
+        struct Node {
+            uint32_t count;
+            uint16_t parent;
+            uint16_t sym;
+        } nodes[575];
+        uint32_t n = 0u;
+        for (uint32_t s = 0u; s < num; ++s) {
+            lengths[s] = 0u;
+            if (counts[s]) nodes[n++] = {counts[s], 0u, static_cast<uint16_t>(s)};
+        }
+        if (n == 0u) return;
+        if (n == 1u) {
+            lengths[nodes[0].sym] = 1u;
+            assign_codes(lengths, num, max_bits, codes);
+            return;
+        }
+        usr::sort(nodes, n, [](const Node& a, const Node& b) { return a.count < b.count; });
+        for (uint32_t longest = max_bits + 1u; longest > max_bits;) {
+            for (uint32_t leaf = 0u, inner = n, end = n; end < 2u * n - 1u; ++end) {
+                const auto rarest = [&] { return inner == end || (leaf < n && nodes[leaf].count <= nodes[inner].count) ? leaf++ : inner++; };
+                const uint32_t a = rarest(), b = rarest();
+                nodes[end].count = nodes[a].count + nodes[b].count;
+                nodes[a].parent = nodes[b].parent = static_cast<uint16_t>(end);
+            }
+            uint8_t depth[575];
+            depth[2u * n - 2u] = 0u;
+            longest = 0u;
+            for (uint32_t i = 2u * n - 2u; i-- > 0u;) depth[i] = static_cast<uint8_t>(depth[nodes[i].parent] + 1u);
+            for (uint32_t i = 0u; i < n; ++i) {
+                lengths[nodes[i].sym] = depth[i];
+                if (depth[i] > longest) longest = depth[i];
+            }
+            if (longest > max_bits) {
+                for (uint32_t i = 0u; i < n; ++i) nodes[i].count = (nodes[i].count + 1u) / 2u;
+            }
+        }
+        assign_codes(lengths, num, max_bits, codes);
+    }
+
+    static void rle_encode(const uint8_t* lens, uint32_t n, uint8_t* syms, uint8_t* exts, uint32_t* out_n) {
+        uint32_t k = 0u;
+        for (uint32_t i = 0u; i < n;) {
+            const uint8_t v = lens[i];
+            uint32_t run = 1u;
+            while (i + run < n && lens[i + run] == v) ++run;
+            i += run;
+            if (v == 0u) {
+                while (run >= 11u) {
+                    const uint32_t take = run > 138u ? 138u : run;
+                    syms[k] = 18u, exts[k++] = static_cast<uint8_t>(take - 11u);
+                    run -= take;
+                }
+                if (run >= 3u) {
+                    syms[k] = 17u, exts[k++] = static_cast<uint8_t>(run - 3u);
+                    run = 0u;
+                }
+                while (run-- > 0u) syms[k] = 0u, exts[k++] = 0u;
+            } else {
+                syms[k] = v, exts[k++] = 0u;
+                --run;
+                while (run >= 3u) {
+                    const uint32_t take = run > 6u ? 6u : run;
+                    syms[k] = 16u, exts[k++] = static_cast<uint8_t>(take - 3u);
+                    run -= take;
+                }
+                while (run-- > 0u) syms[k] = v, exts[k++] = 0u;
+            }
+        }
+        *out_n = k;
+    }
+
+    void emit_tokens(detail::ZstdBitWriter& bw, const uint8_t* ll_len, const uint16_t* ll_code,
+                     const uint8_t* d_len, const uint16_t* d_code) const {
+        for (const Token& t : tokens_) {
+            if (t.dist == 0u) {
+                const uint32_t s = t.lit_or_len;
+                bw.add(bit_rev(ll_code[s], ll_len[s]), ll_len[s]);
+            } else {
+                const uint32_t lc = len_code(t.lit_or_len);
+                const uint32_t s = 257u + lc;
+                bw.add(bit_rev(ll_code[s], ll_len[s]), ll_len[s]);
+                if (kLenExtra[lc]) bw.add(t.lit_or_len - kLenBase[lc], kLenExtra[lc]);
+                const uint32_t dc = dist_code(t.dist);
+                bw.add(bit_rev(d_code[dc], d_len[dc]), d_len[dc]);
+                if (kDistExtra[dc]) bw.add(t.dist - kDistBase[dc], kDistExtra[dc]);
+            }
+        }
+        bw.add(bit_rev(ll_code[256], ll_len[256]), ll_len[256]);
+    }
+
+    bool prepare() {
+        tokens_.clear();
+        if (base_ > UINT32_MAX - 2u * kMostInput) head_.clear();
+        if (head_.empty()) base_ = 1u;
+        return head_.resize(size_t{1} << kHashBits) && prev_.resize(kMaxDist) && tokens_.reserve(kMostInput / 2u);
+    }
+
+    void find_matches(const uint8_t* src, size_t size, uint32_t cur_base) {
+        constexpr uint32_t kChainLimit = 16u;
+        for (size_t pos = 0u; pos < size;) {
+            size_t best_len = 2u, best_dist = 0u;
+            if (pos + 3u <= size) {
+                const uint32_t h = hash3(src + pos);
+                uint32_t cur = head_[h];
+                prev_[pos & (kMaxDist - 1u)] = cur;
+                head_[h] = cur_base + static_cast<uint32_t>(pos);
+                const size_t max_len = (size - pos) < kMaxMatch ? (size - pos) : kMaxMatch;
+                for (uint32_t steps = 0u; cur >= cur_base && steps < kChainLimit; ++steps) {
+                    const size_t ref = static_cast<size_t>(cur - cur_base);
+                    const size_t dist = pos - ref;
+                    if (dist == 0u || dist > kMaxDist) break;
+                    if (src[ref + best_len] == src[pos + best_len] && src[ref] == src[pos] && src[ref + 1u] == src[pos + 1u]) {
+                        size_t ml = 2u;
+                        while (ml < max_len && src[ref + ml] == src[pos + ml]) ++ml;
+                        if (ml > best_len) {
+                            best_len = ml;
+                            best_dist = dist;
+                            if (ml == max_len) break;
+                        }
+                    }
+                    cur = prev_[ref & (kMaxDist - 1u)];
+                }
+            }
+            if (best_dist != 0u) {
+                (void)tokens_.push(Token{static_cast<uint16_t>(best_len), static_cast<uint16_t>(best_dist)});
+                for (size_t k = 1u; k < best_len && pos + k + 3u <= size; ++k) {
+                    const uint32_t h = hash3(src + pos + k);
+                    prev_[(pos + k) & (kMaxDist - 1u)] = head_[h];
+                    head_[h] = cur_base + static_cast<uint32_t>(pos + k);
+                }
+                pos += best_len;
+            } else {
+                (void)tokens_.push(Token{src[pos], 0u});
+                ++pos;
+            }
+        }
+    }
+
+    Vec<Token>    tokens_{};
+    Vec<uint32_t> head_{}, prev_{};
+    uint32_t      base_ = 1u;
 };
 
 } // namespace usr

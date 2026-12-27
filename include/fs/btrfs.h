@@ -117,6 +117,7 @@ constexpr uint64_t kCompatRoFreeSpaceValid = 1ULL << 1;
 constexpr uint64_t kCompatRoBlockGroupTree = 1ULL << 3;
 constexpr uint64_t kIncompatMixedBackref = 1ULL << 0;
 constexpr uint64_t kIncompatMixedGroups  = 1ULL << 2;
+constexpr uint64_t kIncompatCompressLzo  = 1ULL << 3;
 constexpr uint64_t kIncompatCompressZstd = 1ULL << 4;
 constexpr uint64_t kIncompatBigMetadata  = 1ULL << 5; // nodes larger than a page of x86
 constexpr uint64_t kIncompatExtendedIref = 1ULL << 6;
@@ -130,6 +131,8 @@ constexpr uint64_t kSubvolReadOnly         = 1ULL << 0;
 
 constexpr uint16_t kCsumTypeCrc32c       = 0u;
 constexpr uint16_t kCsumTypeXxh64        = 1u;
+constexpr uint16_t kCsumTypeSha256       = 2u;
+constexpr uint16_t kCsumTypeBlake2       = 3u;
 
 constexpr uint8_t  kExtentInline         = 0u;
 constexpr uint8_t  kExtentReg            = 1u;
@@ -137,6 +140,7 @@ constexpr uint8_t  kExtentPrealloc       = 2u;
 
 constexpr uint8_t  kCompressionNone      = 0u;
 constexpr uint8_t  kCompressionZlib      = 1u;
+constexpr uint8_t  kCompressionLzo       = 2u;
 constexpr uint8_t  kCompressionZstd      = 3u;
 constexpr uint32_t kMostCompressed       = 128u << 10; // bytes of a file in one compressed extent
 

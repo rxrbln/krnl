@@ -427,7 +427,7 @@ struct Fuzz : Model {
     // New data in the file, or in all that is made in the directory, is compressed from now on, or no more.
     void step_compression() {
         const std::string path = files.empty() || random() % 3 ? *pick(dirs) : pick(files)->first;
-        static const char* const values[] = {"zstd", "zstd", "zstd", "none", ""};
+        static const char* const values[] = {"zstd", "zlib", "lzo", "none", ""};
         const std::string value = values[random() % 5];
         btrfs::BtrfsInode n = inode(path);
         if (!worked_in(dirs.count(path) ? path : parent(path), fs->set_compression(n, value.data(), value.size()))) return;

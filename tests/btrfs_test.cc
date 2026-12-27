@@ -72,6 +72,15 @@ void ram_log(void* ctx, const char* msg) {
     if (msg) d->last_log = msg;
 }
 
+bool ram_random(void*, uint8_t* out, size_t len) {
+    static uint64_t s = 0x123456789ABCDEF0ULL;
+    for (size_t i = 0; i < len; ++i) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        out[i] = static_cast<uint8_t>(s >> 56);
+    }
+    return true;
+}
+
 btrfs::BtrfsBlockIo make_io(RamDisk& d, bool writable = true) {
     return btrfs::BtrfsBlockIo{
         &d,
@@ -80,6 +89,8 @@ btrfs::BtrfsBlockIo make_io(RamDisk& d, bool writable = true) {
         ram_sync,
         ram_now,
         ram_log,
+        nullptr,
+        ram_random,
     };
 }
 
@@ -90,6 +101,7 @@ struct ImageCfg {
     uint32_t nodesize = 4096u;
     uint16_t csum_type = btrfs::kCsumTypeCrc32c;
     bool     dup_metadata = false;
+    bool     dup_data = false;
     uint64_t num_devices = 1ULL;
     uint64_t compat_ro = 0ULL;
     bool     fs_tree_known = true;     // in the extent tree
@@ -201,6 +213,11 @@ void format_btrfs(RamDisk& disk, const ImageCfg& cfg) {
     std::vector<uint64_t> meta_stripes = {meta_p0};
     if (cfg.dup_metadata) meta_stripes.push_back(meta_p1);
 
+    const uint64_t data_type = btrfs::kBgData | (cfg.dup_data ? btrfs::kBgDup : 0ULL);
+    const uint64_t data_len_eff = cfg.dup_data ? 0x200000ULL : data_len;
+    std::vector<uint64_t> data_stripes = {data_log};
+    if (cfg.dup_data) data_stripes.push_back(data_log + data_len_eff);
+
     auto write_meta_node = [&](uint64_t logical, const std::vector<uint8_t>& buf) {
         const uint64_t off = logical - meta_log;
         std::memcpy(disk.data.data() + meta_p0 + off, buf.data(), buf.size());
@@ -211,7 +228,7 @@ void format_btrfs(RamDisk& disk, const ImageCfg& cfg) {
 
     auto sys_ci  = make_chunk_item(sys_len, btrfs::kBgSystem, {sys_log});
     auto meta_ci = make_chunk_item(meta_len, meta_type, meta_stripes);
-    auto data_ci = make_chunk_item(data_len, btrfs::kBgData, {data_log});
+    auto data_ci = make_chunk_item(data_len_eff, data_type, data_stripes);
 
     // 1. Chunk Tree at chunk_root_log.
     std::vector<uint8_t> node(cfg.nodesize);
@@ -246,7 +263,7 @@ void format_btrfs(RamDisk& disk, const ImageCfg& cfg) {
                    {{extent_tree_log, btrfs::kKeyMetadataItem, 0}, make_meta_extent(btrfs::kExtentTreeObjectId, 1ULL)},
                    {{fs_tree_log, cfg.fs_tree_known ? btrfs::kKeyMetadataItem : btrfs::kKeyTreeBlockRef, 0}, fs_tree_extent},
                    {{csum_tree_log, btrfs::kKeyMetadataItem, 0}, make_meta_extent(btrfs::kCsumTreeObjectId, 1ULL)},
-                   {{data_log, btrfs::kKeyBlockGroupItem, data_len}, make_bg_item(0ULL, btrfs::kBgData)},
+                   {{data_log, btrfs::kKeyBlockGroupItem, data_len_eff}, make_bg_item(0ULL, data_type)},
                });
     write_meta_node(extent_tree_log, node);
 
@@ -708,6 +725,285 @@ void test_hard_links() {
     std::printf("[PASS] hard links with and without extended references\n");
 }
 
+void test_sha256_and_blake2_csums() {
+    for (uint16_t ct : {btrfs::kCsumTypeSha256, btrfs::kCsumTypeBlake2}) {
+        RamDisk disk;
+        ImageCfg cfg{};
+        cfg.nodesize = 16384u;
+        cfg.csum_type = ct;
+        cfg.dup_metadata = true;
+        format_btrfs(disk, cfg);
+
+        std::vector<uint8_t> data(40000);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 37u + ct * 13u) & 0xFFu);
+
+        {
+            btrfs::BtrfsFs fs{};
+            fs.io = make_io(disk, true);
+            CHECK(fs.probe_and_mount(true) && !fs.read_only);
+            btrfs::BtrfsInode f{};
+            CHECK(fs.create_entry(fs.root_inode, "hash.bin", 8, 0100644u, 0, 0, &f));
+            size_t w = 0;
+            CHECK(fs.write_file(f, 0, data.data(), data.size(), &w) && w == data.size());
+            CHECK(fs.commit_transaction());
+        }
+        {
+            btrfs::BtrfsFs fs{};
+            fs.io = make_io(disk, true);
+            CHECK(fs.probe_and_mount(true) && !fs.read_only);
+            verify_all_trees(fs, disk, true);
+            btrfs::BtrfsInode f{};
+            CHECK(fs.resolve_path("hash.bin", 8, &f) && f.size == data.size());
+            verify_file_data_csums(fs, f.ino);
+            std::vector<uint8_t> got(data.size());
+            size_t g = 0;
+            CHECK(fs.read_file(f, 0, got.data(), got.size(), &g) && g == data.size() && got == data);
+        }
+    }
+    std::printf("[PASS] SHA-256 and BLAKE2b-256 btrfs checksums\n");
+}
+
+void test_data_csum_read_and_dup_fallback() {
+    RamDisk disk;
+    ImageCfg cfg{};
+    cfg.csum_type = btrfs::kCsumTypeBlake2;
+    cfg.dup_metadata = true;
+    cfg.dup_data = true;
+    format_btrfs(disk, cfg);
+
+    std::vector<uint8_t> data(24576);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 7u + (i >> 8)) & 0xFFu);
+
+    uint64_t ext_logical = 0;
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true) && !fs.read_only);
+        btrfs::BtrfsInode f{};
+        CHECK(fs.create_entry(fs.root_inode, "dup.bin", 7, 0100644u, 0, 0, &f));
+        size_t w = 0;
+        CHECK(fs.write_file(f, 0, data.data(), data.size(), &w) && w == data.size());
+        CHECK(fs.commit_transaction());
+
+        // Locate extent logical address
+        usr::Vec<btrfs::BtrfsFs::OldExtent> exts;
+        fs.collect_extents(fs.top(), f.ino, exts);
+        CHECK(exts.size() == 1 && exts[0].disk_bytenr != 0);
+        ext_logical = exts[0].disk_bytenr;
+    }
+
+    // Corrupt copy 0 of the second sector (phys0 = ext_logical), copy 1 (phys1 = ext_logical + 0x200000) is intact
+    disk.data[ext_logical + 4096 + 123] ^= 0xFFu;
+
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true));
+        btrfs::BtrfsInode f{};
+        CHECK(fs.resolve_path("dup.bin", 7, &f));
+        // Unaligned partial read spanning the corrupted sector must recover from copy 1
+        std::vector<uint8_t> got(10000);
+        size_t g = 0;
+        CHECK(fs.read_file(f, 3000, got.data(), got.size(), &g) && g == got.size());
+        CHECK(std::memcmp(got.data(), data.data() + 3000, got.size()) == 0);
+    }
+
+    // Now corrupt copy 1 of the same sector as well: read MUST fail with data checksum mismatch
+    disk.data[ext_logical + 0x200000ULL + 4096 + 123] ^= 0xFFu;
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true));
+        btrfs::BtrfsInode f{};
+        CHECK(fs.resolve_path("dup.bin", 7, &f));
+        std::vector<uint8_t> got(10000);
+        size_t g = 0;
+        CHECK(!fs.read_file(f, 3000, got.data(), got.size(), &g));
+        // Reading an uncorrupted range still works
+        CHECK(fs.read_file(f, 0, got.data(), 4096, &g) && g == 4096);
+        CHECK(std::memcmp(got.data(), data.data(), 4096) == 0);
+    }
+    std::printf("[PASS] data checksum verification on reads and DUP copy fallback\n");
+}
+
+void test_compression_zlib_lzo_zstd() {
+    RamDisk disk;
+    ImageCfg cfg{};
+    cfg.nodesize = 16384u;
+    cfg.csum_type = btrfs::kCsumTypeSha256;
+    format_btrfs(disk, cfg);
+
+    // Highly compressible multi-sector payload (36 KiB)
+    std::vector<uint8_t> payload(36864);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>("krnl-btrfs-shared-compression-test!\n"[i % 36]);
+
+    const struct { const char* name; const char* prop; uint8_t code; } cases[] = {
+        {"f_zlib", "zlib", btrfs::kCompressionZlib},
+        {"f_lzo",  "lzo",  btrfs::kCompressionLzo},
+        {"f_zstd", "zstd", btrfs::kCompressionZstd},
+        {"f_none", "none", btrfs::kCompressionNone},
+    };
+
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true) && !fs.read_only);
+        for (const auto& c : cases) {
+            btrfs::BtrfsInode dir{}, f{};
+            std::string dname = std::string("d_") + c.prop;
+            CHECK(fs.create_entry(fs.root_inode, dname.data(), dname.size(), 0040755u, 0, 0, &dir));
+            CHECK(fs.set_compression(dir, c.prop, std::strlen(c.prop)));
+            CHECK(fs.create_entry(dir, c.name, std::strlen(c.name), 0100644u, 0, 0, &f));
+            size_t w = 0;
+            CHECK(fs.write_file(f, 0, payload.data(), payload.size(), &w) && w == payload.size());
+            usr::Vec<btrfs::BtrfsFs::OldExtent> exts;
+            fs.collect_extents(fs.top(), f.ino, exts);
+            CHECK(exts.size() == 1 && exts[0].compression == c.code);
+            if (c.code != btrfs::kCompressionNone) CHECK(exts[0].disk_num_bytes < exts[0].file_len);
+        }
+        CHECK((fs.incompat_flags & btrfs::kIncompatCompressLzo) != 0);
+        CHECK((fs.incompat_flags & btrfs::kIncompatCompressZstd) != 0);
+        CHECK(fs.commit_transaction());
+    }
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true));
+        verify_all_trees(fs, disk, false);
+        for (const auto& c : cases) {
+            std::string path = std::string("d_") + c.prop + "/" + c.name;
+            btrfs::BtrfsInode f{};
+            CHECK(fs.resolve_path(path.data(), path.size(), &f) && f.size == payload.size());
+            std::vector<uint8_t> got(payload.size());
+            size_t g = 0;
+            CHECK(fs.read_file(f, 0, got.data(), got.size(), &g) && g == payload.size() && got == payload);
+        }
+    }
+    std::printf("[PASS] btrfs zlib, lzo, and zstd compression read/write & inheritance\n");
+}
+
+void test_mount_subvolumes() {
+    RamDisk disk;
+    ImageCfg cfg{};
+    cfg.nodesize = 16384u;
+    format_btrfs(disk, cfg);
+
+    uint64_t at_id = 0, home_id = 0, ro_id = 0;
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true) && !fs.read_only);
+        CHECK(fs.mounted_subvol == btrfs::kFsTreeObjectId);
+
+        btrfs::BtrfsInode top_f{}, sub_at{}, sub_home{}, at_f{}, home_f{};
+        size_t w = 0;
+        CHECK(fs.create_entry(fs.root_inode, "top.txt", 7, 0100644u, 0, 0, &top_f));
+        CHECK(fs.write_file(top_f, 0, reinterpret_cast<const uint8_t*>("TOP"), 3, &w));
+
+        CHECK(fs.create_subvol(fs.root_inode, "@", 1, 0755u, 0, 0));
+        CHECK(fs.resolve_path("@", 1, &sub_at));
+        at_id = sub_at.root;
+        CHECK(at_id != btrfs::kFsTreeObjectId);
+        CHECK(fs.create_entry(sub_at, "root.txt", 8, 0100644u, 0, 0, &at_f));
+        CHECK(fs.write_file(at_f, 0, reinterpret_cast<const uint8_t*>("AT_SUB"), 6, &w));
+
+        CHECK(fs.create_subvol(sub_at, "home", 4, 0755u, 0, 0));
+        CHECK(fs.resolve_path("@/home", 6, &sub_home));
+        home_id = sub_home.root;
+        CHECK(fs.create_entry(sub_home, "user.txt", 8, 0100644u, 0, 0, &home_f));
+        CHECK(fs.write_file(home_f, 0, reinterpret_cast<const uint8_t*>("HOME"), 4, &w));
+
+        CHECK(fs.create_snapshot(at_id, fs.root_inode, "@ro", 3, true));
+        btrfs::BtrfsInode sub_ro{};
+        CHECK(fs.resolve_path("@ro", 3, &sub_ro));
+        ro_id = sub_ro.root;
+        CHECK(fs.commit_transaction());
+    }
+
+    auto read_str = [](btrfs::BtrfsFs& fs, const char* path) {
+        btrfs::BtrfsInode f{};
+        CHECK(fs.resolve_path(path, std::strlen(path), &f));
+        std::string s(static_cast<size_t>(f.size), '\0');
+        size_t g = 0;
+        CHECK(fs.read_file(f, 0, reinterpret_cast<uint8_t*>(s.data()), s.size(), &g) && g == s.size());
+        return s;
+    };
+
+    // Mount by subvol path ("@" and "/@")
+    for (const char* p : {"@", "/@", "/@/"}) {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{p, 0, false}));
+        CHECK(fs.mounted_subvol == at_id);
+        CHECK(read_str(fs, "root.txt") == "AT_SUB");
+        CHECK(read_str(fs, "home/user.txt") == "HOME");
+        btrfs::BtrfsInode missing{};
+        CHECK(!fs.resolve_path("top.txt", 7, &missing));
+    }
+
+    // Mount nested subvolume by path ("@/home") and by subvolid
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{"@/home", 0, false}));
+        CHECK(fs.mounted_subvol == home_id);
+        CHECK(read_str(fs, "user.txt") == "HOME");
+    }
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{nullptr, home_id, true}));
+        CHECK(fs.mounted_subvol == home_id);
+        CHECK(read_str(fs, "user.txt") == "HOME");
+    }
+
+    // Mismatched subvol + subvolid, or nonexistent subvol must fail
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(!fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{"@", home_id, true}));
+        CHECK(!fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{"nonexistent", 0, false}));
+        CHECK(!fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{nullptr, 9999, true}));
+        CHECK(!fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{"top.txt", 0, false})); // regular file, not subvol
+    }
+
+    // Read-only snapshot mount refuses writes
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{"@ro", ro_id, true}));
+        CHECK(fs.mounted_subvol == ro_id);
+        CHECK(read_str(fs, "root.txt") == "AT_SUB");
+        btrfs::BtrfsInode nf{};
+        CHECK(!fs.create_entry(fs.root_inode, "nope", 4, 0100644u, 0, 0, &nf));
+    }
+
+    // Set default subvolume to @ and verify default mount selects it, while subvol="/" still mounts top-level
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true));
+        CHECK(fs.set_default_subvol(at_id));
+        CHECK(fs.default_subvol_id() == at_id);
+        CHECK(fs.commit_transaction());
+    }
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true));
+        CHECK(fs.mounted_subvol == at_id);
+        CHECK(read_str(fs, "root.txt") == "AT_SUB");
+    }
+    {
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true, btrfs::BtrfsFs::MountOpts{"/", 0, false}));
+        CHECK(fs.mounted_subvol == btrfs::kFsTreeObjectId);
+        CHECK(read_str(fs, "top.txt") == "TOP");
+    }
+    std::printf("[PASS] subvolume mounting (default, subvol=, subvolid=, ro snapshot)\n");
+}
+
 } // namespace
 
 int main() {
@@ -718,6 +1014,10 @@ int main() {
     test_failed_transaction();
     test_full_rw_crc32c_and_splits();
     test_xxh64_dup_metadata();
+    test_sha256_and_blake2_csums();
+    test_data_csum_read_and_dup_fallback();
+    test_compression_zlib_lzo_zstd();
+    test_mount_subvolumes();
     std::printf("ALL BTRFS TESTS PASSED\n");
     return 0;
 }

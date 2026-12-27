@@ -54,15 +54,37 @@ inline bool BtrfsFs::write_compression(const BtrfsInode& n, const char* value, s
     return change_item(tree, key, item.data(), static_cast<uint32_t>(item.size()));
 }
 
-// "zstd", "none", or nothing to remove the property. Data that is there already stays as it is.
+inline uint8_t BtrfsFs::parse_compression(const char* value, size_t len) {
+    if (len == 4u && __builtin_memcmp(value, "zlib", 4) == 0) return kCompressionZlib;
+    if (len == 3u && __builtin_memcmp(value, "lzo", 3) == 0) return kCompressionLzo;
+    if (len == 4u && __builtin_memcmp(value, "zstd", 4) == 0) return kCompressionZstd;
+    return kCompressionNone;
+}
+
+inline uint8_t BtrfsFs::inode_compression(const BtrfsInode& n) {
+    if ((n.flags & kInodeCompress) == 0 || (n.flags & kInodeNoCompress) != 0 || !may_compress(n)) return kCompressionNone;
+    usr::Vec<char> value;
+    if (read_compression(n, value) && !value.empty()) {
+        if ((value.size() == 4u && __builtin_memcmp(value.data(), "none", 4) == 0) ||
+            (value.size() == 2u && __builtin_memcmp(value.data(), "no", 2) == 0)) return kCompressionNone;
+        const uint8_t algo = parse_compression(value.data(), value.size());
+        if (algo != kCompressionNone) return algo;
+    }
+    return kCompressionZstd; // chattr +c without an explicit property
+}
+
+// "zlib", "lzo", "zstd", "none", or nothing to remove the property. Data that is there already stays as it is.
 inline bool BtrfsFs::set_compression(BtrfsInode& n, const char* value, size_t len) {
-    const bool zstd = len == 4u && __builtin_memcmp(value, "zstd", 4) == 0, none = len == 4u && __builtin_memcmp(value, "none", 4) == 0;
-    if (!can_change(n) || n.is_symlink || (len != 0 && !zstd && !none) || (zstd && !may_compress(n)) || !make_room()) return false;
-    n.flags = (n.flags & ~(kInodeCompress | kInodeNoCompress)) | (zstd ? kInodeCompress : none ? kInodeNoCompress : 0u);
+    const uint8_t algo = parse_compression(value, len);
+    const bool none = len == 4u && __builtin_memcmp(value, "none", 4) == 0;
+    if (!can_change(n) || n.is_symlink || (len != 0 && algo == kCompressionNone && !none) ||
+        (algo != kCompressionNone && !may_compress(n)) || !make_room()) return false;
+    n.flags = (n.flags & ~(kInodeCompress | kInodeNoCompress)) | (algo != kCompressionNone ? kInodeCompress : none ? kInodeNoCompress : 0u);
     n.ctime_sec = now_sec();
     n.ctime_nsec = 0;
     ++n.sequence;
-    if (zstd) add_incompat(kIncompatCompressZstd);
+    if (algo == kCompressionLzo) add_incompat(kIncompatCompressLzo);
+    else if (algo == kCompressionZstd) add_incompat(kIncompatCompressZstd);
     return write_inode_item(n) && write_compression(n, value, len);
 }
 
