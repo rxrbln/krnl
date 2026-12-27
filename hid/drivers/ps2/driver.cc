@@ -830,6 +830,12 @@ void ps2_resume(HidDev* self, abi::IoRing& ring) {
     if (!self->hw_present || g_io.status() == 0xFFu) return;
     auto& d = *reinterpret_cast<Ps2Dev*>(self);
     d.mouse_idx = d.stick_idx = 0;
+    // The controller restarts in relative mode. A pending absolute-mode
+    // session would block the Synaptics probe and misdecode new packets.
+    d.aux.trial = {};
+    d.aux.syn = {};
+    d.aux.mux = false;
+    d.mouse_btns = d.stick_btns = 0;
     d.aux.alps = {};
     d.keyboard.left = d.keyboard.right = 0;
     d.keyboard.ext_e0 = false;
