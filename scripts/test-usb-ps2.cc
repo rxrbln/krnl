@@ -302,7 +302,35 @@ void test_mux() {
     assert(out.n == 8 && a.errors == 1 && !a.trial.bad && !a.unsynced);
 }
 
+void test_alps() {
+    for (int tap = -1; tap <= 1; ++tap) {
+        for (unsigned kind = 0; kind < 4; ++kind) {
+            hid::Ps2AuxStats aux{};
+            uint32_t words[] = {0x100264, 100, kind == 1 ? 0x100064u : 0x6303C8u, 0, 0};
+            unsigned n = 0, count = 0;
+            uint8_t sent[64]{};
+            bool ok = hid::read_alps(aux, [&](uint8_t c) {
+                assert(count < sizeof(sent));
+                sent[count++] = c;
+                return kind != 3 || c != 0xF4;
+            }, [&](uint8_t& b) {
+                if (kind == 2 && n == 7) return false;
+                assert(n < 15);
+                b = words[n / 3] >> (16 - n % 3 * 8);
+                ++n;
+                return true;
+            }, tap);
+            assert(ok == (kind == 0 || (kind == 1 && tap < 0)));
+            assert(aux.alps.restored == (kind != 3));
+            assert(sent[count - 2] == 0xEA && sent[count - 1] == 0xF4);
+            if (kind == 1 || kind == 2 || tap < 0)
+                for (unsigned j = 0; j < count; ++j) assert(sent[j] != 0xF3);
+        }
+    }
+}
+
 int main() {
+    test_alps();
     test_mux();
     test_trial();
     test_synaptics();

@@ -375,6 +375,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         p = usr::fmt_append(out, p, "\nmux=1 stick=%u scroll=%u horizontal=%u left=%u right=%u taps=%u,%u,%u",
                                             aux.stick, aux.scroll, aux.horizontal, aux.left, aux.right,
                                             aux.taps[0], aux.taps[1], aux.taps[2]);
+                    const auto& a = aux.alps;
+                    if (a.state)
+                        p = usr::fmt_append(out, p, "\nalps=%s e6=%06x e7=%06x restored=%u",
+                                            a.state, a.e6, a.e7, a.restored ? 1u : 0u);
                     const auto& syn = aux.syn;
                     if (syn.state) {
                         p = usr::fmt_append(out, p, "\nsyn=%s restored=%u id=%06x",
@@ -419,6 +423,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         idle.activity = true;
                         reply_code = static_cast<int32_t>(msg.len);
                     }
+                } else if (drv && drv->ps2_aux && (cmd("alpsprobe") || cmd("alpstap") || cmd("alpsnotap"))) {
+                    const int32_t rc = !abi::client_root(msg) ? abi::kErrPerm :
+                        hid::probe_alps(sink, cmd("alpsprobe") ? -1 : cmd("alpstap") ? 1 : 0);
+                    reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
                 } else if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
                     if (!abi::client_root(msg)) {
                         reply_code = abi::kErrPerm;

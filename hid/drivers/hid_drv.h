@@ -60,6 +60,7 @@ struct SynapticsInfo {
     bool image_sensor() const { return has_ext && (ext & (1u << 11)); }
 };
 
+int32_t probe_alps(const EventSink& sink, int tapping);
 int32_t probe_synaptics(const EventSink& sink);
 void start_syn3027(abi::IoRing& ring, const EventSink& sink);
 
@@ -81,6 +82,11 @@ struct Ps2AuxStats {
     uint32_t stick = 0, scroll = 0, horizontal = 0, left = 0, right = 0;
     uint32_t taps[3]{};
     SynapticsInfo syn{};
+    struct {
+        uint32_t e6 = 0, e7 = 0;
+        const char* state = nullptr;
+        bool restored = false;
+    } alps;
     bool ack = false;
     bool stream_ack = false;
     uint32_t packets = 0;

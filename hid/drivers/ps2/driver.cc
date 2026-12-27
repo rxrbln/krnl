@@ -539,6 +539,48 @@ void read_synaptics(Ps2AuxStats& aux, Send send, Receive receive) {
     result.restored = restored && aux.stream_ack && aux.ack;
 }
 
+// ALPS DualPoint v2. Keep both devices in standard relative packet mode.
+// Only change hardware tapping on explicit request and an exact E7 match.
+template <class Send, class Receive>
+bool read_alps(Ps2AuxStats& aux, Send send, Receive receive, int tapping) {
+    SynCommands io{send, receive};
+    auto& a = aux.alps;
+    a = {};
+    a.state = "io";
+    auto report = [&](uint8_t scale, uint32_t& word) {
+        return send(0xE8) && send(0) && send(scale) && send(scale) && send(scale) && io.status(word);
+    };
+    uint32_t saved = 0;
+    bool restored = true, ok = false;
+    if (send(0xF5) && io.status(saved) && ((saved >> 8) & 255u) <= 3u) {
+        if (report(0xE6, a.e6)) {
+            if (a.e6 != 10 && a.e6 != 100) a.state = "unknown", ok = tapping < 0;
+            else if (report(0xE7, a.e7)) {
+                if (a.e7 != 0x6303C8) a.state = "unknown", ok = tapping < 0;
+                else if (tapping < 0) {
+                    a.state = "dualpoint-v2";
+                    ok = true;
+                } else {
+                    // Select the pad, issue the tapping sequence, then deselect
+                    // even if a command lost its acknowledgement.
+                    auto route = [&](uint8_t c) { return send(c) && send(c) && send(c) && send(0xF5); };
+                    uint32_t status;
+                    ok = route(0xE7) && io.status(status) && send(0xF5) && send(0xF5) &&
+                         send(tapping ? 0xF3 : 0xE8) && send(tapping ? 10 : 0) &&
+                         send(0xF5) && send(0xF5) && send(0xF5) && io.status(status);
+                    restored = route(0xE6) || route(0xE6);
+                    if (ok) a.state = tapping ? "tap-on" : "tap-off";
+                }
+            }
+        }
+        restored = (io.settings(saved) || io.settings(saved)) && restored;
+    }
+    start_mouse(aux, send);
+    if (!aux.ack || !aux.stream_ack) start_mouse(aux, send);
+    a.restored = restored && aux.ack && aux.stream_ack;
+    return a.restored && ok;
+}
+
 auto syn_port(Ps2Dev& d, const EventSink& sink, int port = -1) {
     auto receive = [&d, &sink, port](uint8_t& b) {
         for (int i = 0; i < 16 && ps2_wait_out_full(); ++i) {
@@ -623,6 +665,14 @@ int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool po
     if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || d.mouse_btns ||
         d.stick_idx || d.stick_btns || (g_io.status() & kPs2StatOutFull) || !trial_time(ring, now)) return abi::kErrBusy;
     return io.begin(d.aux, now, pointer) ? 0 : abi::kErrIo;
+}
+
+int32_t probe_alps(const EventSink& sink, int tapping) {
+    auto& d = g_ps2;
+    if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.aux.mux || d.aux.trial.pending ||
+        d.mouse_idx || d.mouse_btns || (g_io.status() & kPs2StatOutFull)) return abi::kErrBusy;
+    auto io = syn_port(d, sink);
+    return read_alps(d.aux, io.send, io.receive, tapping) ? 0 : abi::kErrIo;
 }
 
 int32_t probe_synaptics(const EventSink& sink) {
