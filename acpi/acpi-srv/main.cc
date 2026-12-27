@@ -23,7 +23,7 @@ struct Table {
     uint64_t addr;
 };
 
-enum class Kind : uint8_t { kFree, kDir, kTables, kDevices, kNamespace, kEval, kEvent, kTable, kEc, kBusDir, kBusAttr };
+enum class Kind : uint8_t { kFree, kDir, kTables, kDevices, kNamespace, kEval, kEvent, kTable, kEc, kBusDir, kBusAttr, kThermal };
 
 struct File {
     Kind kind = Kind::kFree;
@@ -74,7 +74,8 @@ struct Service {
     usr::Vec<File*> files;
     usr::ClientShmWindow shm;
     uint32_t device_count = 0;
-    int32_t bus_ep = -1;
+    int32_t bus_ep = -1, thermal_ep = -1;
+    usr::Vec<Node*> zones;
     bool started = false; // otherwise the tables and eval only
 };
 
@@ -319,6 +320,7 @@ void Service::start() {
 
     each_device(aml, aml.root(), [this](Node* n, uint32_t) {
         ++device_count;
+        if (n->obj->type == Type::kThermal && aml.child(n, "_TMP")) zones.push(n);
         Text methods;
         display_methods(methods, aml, n);
         if (!methods.size()) return;
@@ -492,7 +494,8 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     const auto is = [&](const char* s) { return usr::cstr_len(s) == n && !__builtin_memcmp(p, s, n); };
     Kind kind = Kind::kFree;
     uint32_t index = 0;
-    if (!n || is(".")) kind = Kind::kDir;
+    if (static_cast<int32_t>(msg.reserved & 0xFFFFu) == thermal_ep) kind = Kind::kThermal;
+    else if (!n || is(".")) kind = Kind::kDir;
     else if (is("devices")) kind = Kind::kDevices;
     else if (is("namespace")) kind = Kind::kNamespace;
     else if (is("event")) kind = Kind::kEvent;
@@ -519,6 +522,23 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     f.kind = kind, f.table = index, f.waits = false;
     f.in.reset(), f.out.reset();
     Text t;
+    // One snapshot per open so a short read never mixes consecutive AML results.
+    if (kind == Kind::kThermal) {
+        size_t channel = 0;
+        for (Node* zone : zones) {
+            add_text(t, "chip=thermal bus=acpi ch=temp"), num(t, ++channel);
+            add_text(t, " type=temp value=");
+            const Ptr v = aml.eval(aml.child(zone, "_TMP"));
+            // ACPI gives tenths of kelvin. Reject missing sensors and firmware sentinels.
+            if (!v || aml.error() || v->type != Type::kInt || v->num < 1732 || v->num > 4732) {
+                add_text(t, "fault");
+            } else {
+                if (v->num < 2732) t.push('-');
+                num(t, (v->num < 2732 ? 2732 - v->num : v->num - 2732) * 100);
+            }
+            add_text(t, " unit=mC label="), add_path(t, zone), t.push('\n');
+        }
+    }
     if (kind == Kind::kDir) {
         static constexpr const char* kAll[] = {"devices", "ec", "event", "eval", "namespace", "tables/"};
         bool first = true;
@@ -717,6 +737,11 @@ void Service::serve() {
     if (ep < 0) usr::exit(ring, 1);
     static constexpr char kBusPath[] = "/dev/bus/acpi";
     bus_ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBusPath), sizeof(kBusPath) - 1, abi::kServePrefix | abi::kServeStreaming, 20));
+    if (!zones.empty()) {
+        static constexpr char path[] = "/dev/hwmon/acpi";
+        thermal_ep = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
+            reinterpret_cast<uintptr_t>(path), sizeof(path) - 1, abi::kServeOpenNotify | abi::kServeStreaming, 20), 0444));
+    }
     const bool irq = started && fadt.sci && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, fadt.sci, 0, 0, 0, 21)) == 0;
     // The device manager starts the drivers; it reads /acpi/devices then.
     int32_t drivers = -1;
