@@ -79,6 +79,7 @@ struct LoopDev {
     uint64_t offset = 0;
     uint64_t bytes = 0;
     uint64_t sectors = 0;
+    uint32_t backing_dev = 0;
     uint64_t backing_ino = 0;
     bool     ro = true;
     bool     written = false;
@@ -213,6 +214,7 @@ void cleanup_loop(LoopDev& d) {
     d.offset = 0;
     d.bytes = 0;
     d.sectors = 0;
+    d.backing_dev = 0;
     d.backing_ino = 0;
     d.ro = true;
     d.written = false;
@@ -252,27 +254,52 @@ int32_t attach_loop(const char* path, size_t path_len, bool force_ro, int32_t wa
         if (fd < 0) return fd;
     }
 
-    // Stat the opened descriptor (or path while holding fd open) to avoid TOCTOU swaps.
-    abi::StatInfo st{};
+    // Stat the opened descriptor to avoid TOCTOU swaps and obtain (dev, inode, mode, size).
+    bool is_reg = false;
+    uint64_t file_size = 0;
+    uint32_t backing_dev = 0;
+    uint64_t backing_ino = 0;
+
     abi::Sqe fsq = usr::make_sqe(abi::OpCode::kFileControl, static_cast<uint32_t>(fd),
-                                 reinterpret_cast<uintptr_t>(&st), sizeof(st),
-                                 static_cast<uint32_t>(abi::FileControl::kStat), 204);
+                                 0, 0, static_cast<uint32_t>(abi::FileControl::kStat), 204);
+    fsq.aux[0] = g_io_shm_id;
     int32_t sr = usr::call_service(g_ring, fsq);
-    if (sr < 0) {
-        abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(pcopy.data()),
-                                     static_cast<uint32_t>(path_len), 0, 204);
+    if (sr > 0) {
+        abi::FileAttributes attr{};
+        __builtin_memcpy(&attr, g_io_buf, sizeof(attr));
+        is_reg = (attr.mode & 0170000u) == 0100000u;
+        file_size = attr.size;
+        backing_dev = static_cast<uint32_t>(sr);
+        backing_ino = attr.inode;
+    } else if (sr == abi::kErrNotImpl) {
+        // Filesystem does not implement kFileControl (e.g. fat-srv, p9-srv): fstat via kStat on fd.
+        abi::StatInfo st{};
+        abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, static_cast<uint32_t>(fd), 0, 0, 0, 204);
         ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         sr = usr::call_service(g_ring, ssq);
+        if (sr >= 0) {
+            is_reg = st.kind == 1u;
+            file_size = st.size;
+            backing_ino = st.inode;
+        }
+    } else if (sr == 0) {
+        sr = abi::kErrIo;
     }
-    if (sr < 0 || st.kind != 1 || offset >= st.size || (want_slot < 0 && st.size < kSectorSize)) {
+    if (sr < 0 || !is_reg || offset >= file_size || (want_slot < 0 && file_size < kSectorSize)) {
         (void)usr::close(g_ring, fd);
         return sr < 0 ? sr : abi::kErrInval;
     }
-    // Reject attaching the same backing inode RW twice (prevents dual-mount corruption).
-    if (!ro && st.inode != 0u) {
+    // Reject attaching overlapping ranges of the same backing file RW twice (prevents dual-mount corruption).
+    const uint64_t new_bytes = file_size - offset;
+    if (!ro) {
         for (uint32_t i = 0; i < kMaxLoops; ++i) {
-            if (g_loops[i].used && !g_loops[i].ro && g_loops[i].backing_ino == st.inode &&
-                g_loops[i].offset == offset) {
+            if (!g_loops[i].used || g_loops[i].ro) continue;
+            const bool same_file = (backing_ino != 0u && g_loops[i].backing_ino == backing_ino &&
+                                    g_loops[i].backing_dev == backing_dev) ||
+                                   (backing_ino == 0u && g_loops[i].path.size() == path_len + 1u &&
+                                    __builtin_memcmp(g_loops[i].path.data(), pcopy.data(), path_len) == 0);
+            if (same_file && offset < g_loops[i].offset + g_loops[i].bytes &&
+                g_loops[i].offset < offset + new_bytes) {
                 (void)usr::close(g_ring, fd);
                 return abi::kErrBusy;
             }
@@ -284,9 +311,10 @@ int32_t attach_loop(const char* path, size_t path_len, bool force_ro, int32_t wa
     d.number = static_cast<uint32_t>(slot);
     d.fd = fd;
     d.offset = offset;
-    d.bytes = st.size - offset;
+    d.bytes = new_bytes;
     d.sectors = d.bytes / kSectorSize;
-    d.backing_ino = st.inode;
+    d.backing_dev = backing_dev;
+    d.backing_ino = backing_ino;
     d.ro = ro;
     d.written = false;
     d.path.clear();
