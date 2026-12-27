@@ -5,6 +5,7 @@
 
 #include "abi/pci.h"
 #include "ring_client.h"
+#include "pm_validation.h"
 
 namespace usr {
 
@@ -32,6 +33,22 @@ public:
     // Returns true if consumed (including sending the kIpcReply), false otherwise.
     template <class SuspendFn, class ResumeFn>
     bool handle(abi::IoRing& ring, const abi::IpcMsg& msg, SuspendFn&& on_suspend, ResumeFn&& on_resume) const {
+        return dispatch(ring, msg, on_suspend, on_resume, [] { return abi::kErrNotImpl; });
+    }
+
+    template <class Suspend, class Resume, class Check, class Repair>
+    bool handle_checked(abi::IoRing& ring, const abi::IpcMsg& msg, Suspend suspend, Resume resume,
+                        Check check, Repair repair) const {
+        return dispatch(ring, msg, suspend, [&]() -> int32_t {
+            const int32_t rc = resume();
+            return rc == abi::kErrOk && msg.file_offset == abi::kPmActionResume ? abi::kPmCheckRequested : rc;
+        }, [&] { return validate_resume(check, repair); });
+    }
+
+private:
+    template <class Suspend, class Resume, class Validate>
+    bool dispatch(abi::IoRing& ring, const abi::IpcMsg& msg, Suspend& on_suspend, Resume&& on_resume,
+                  Validate validate) const {
         if (ep_ < 0 || (msg.reserved & 0xFFFFu) != static_cast<uint32_t>(ep_)) return false;
         int32_t rc = abi::kErrOk;
         const auto op = static_cast<abi::OpCode>(msg.op);
@@ -40,6 +57,8 @@ public:
                 rc = on_suspend();
             } else if (msg.file_offset == abi::kPmActionResume || msg.file_offset == abi::kPmActionResumeS4) {
                 rc = on_resume();
+            } else if (msg.file_offset == abi::kPmActionValidate) {
+                rc = validate();
             } else {
                 rc = abi::kErrInval;
             }
@@ -54,7 +73,6 @@ public:
         return true;
     }
 
-private:
     int32_t ep_ = -1;
 };
 

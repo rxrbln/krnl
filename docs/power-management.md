@@ -354,3 +354,43 @@ from a valid zero. Reserved units print as invalid. An unavailable read
 reports the kernel error, including -4 on older kernels that deny access.
 These limits inform package idle decisions. They do not measure wake
 latency or identify which device prevented a transition.
+
+## Checking drivers after S3
+
+Read `/dev/power` after a suspend-to-RAM cycle. The `last_pm` counts
+describe hook completion. Each `resume_check` line describes a hook from
+the suspended set, even if the service later disappears.
+
+- `verified` means the driver's specific check passed.
+- `recovered` means it passed after one driver-owned repair.
+- `failed` includes an error code for a failed resume or check.
+- `unverified` means there was no usable check. Legacy drivers remain
+  unverified even when their resume callback returned success.
+
+The USB check looks for the previous PCI host, port path and vendor/product
+IDs after enumeration. It can flag an intentional unplug and cannot
+distinguish identical replacements. It makes one normal hotplug pass if
+devices are missing. The HID check compares fresh controller configuration
+with the pre-sleep keyboard and auxiliary acknowledgements and any active
+Synaptics pointer mode. It can
+retry driver initialisation. Neither check proves end-to-end input delivery.
+The scanout check samples the frame counter on supported unclaimed Gen9
+panels. It may request a normal backlight wake. It cannot repair a lost
+link on its own or establish that the panel is physically visible.
+
+### Adding a check
+
+Use `usr::PmHook::handle_checked` with suspend, resume, check and repair
+callbacks. Save the expected state in the driver before suspend. A successful
+S3 resume opts into a separate validation pass after all resume callbacks.
+The kernel checks the service generation again and uses the same IPC deadline.
+S4 and legacy hooks retain their existing protocol.
+
+Return zero for a passing check, `kErrNotImpl` for insufficient evidence,
+or `kErrIo` for a condition the driver can try to repair. Other errors end
+the check immediately. The check, optional repair and single recheck share
+one deadline. A timeout stops the kernel waiting, but cannot cancel code
+already running in the driver. Keep callbacks bounded and never reset
+unrelated devices. Use a repair that returns `kErrNotImpl` when no safe
+action exists. Validation is diagnostic and does not change the S3 hardware
+return code.

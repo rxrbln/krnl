@@ -131,6 +131,12 @@ inline constexpr uint64_t kPmActionSuspend   = 1u;
 inline constexpr uint64_t kPmActionResume    = 2u;
 inline constexpr uint64_t kPmActionHibernate = 3u;
 inline constexpr uint64_t kPmActionResumeS4  = 4u;
+inline constexpr uint64_t kPmActionValidate  = 5u;
+// An S3 resume reply may opt into one deferred validation request.
+// Ordinary success (0) from an older driver implies no health assertion.
+inline constexpr int32_t kPmCheckRequested = 0x504d01;
+inline constexpr int32_t kPmVerified       = 0x504d02;
+inline constexpr int32_t kPmRecovered      = 0x504d03;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

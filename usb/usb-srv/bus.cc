@@ -18,7 +18,6 @@ namespace {
 uint32_t g_next_id = 1;
 
 constexpr uint16_t kPortConnection = 0, kPortEnable = 1, kPortReset = 4, kPortPower = 8; // hub port features
-constexpr uint8_t kMaxDepth = 5;
 constexpr const char* kSpeedNames[] = {"low", "full", "high", "super"};
 
 int32_t ctrl(const Device& d, const SetupPacket& s, void* data = nullptr) {

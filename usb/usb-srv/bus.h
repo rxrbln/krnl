@@ -8,6 +8,8 @@
 
 namespace usb {
 
+inline constexpr uint8_t kMaxDepth = 5;
+
 struct Claim {
     uint32_t session;
     uint8_t  iface;

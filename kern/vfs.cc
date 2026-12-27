@@ -1709,7 +1709,7 @@ constexpr uint32_t kPmMaxHooks = 32u;
 constexpr uint64_t kPmHookTimeoutMs = 3000u;
 
 struct PmS3State {
-    enum class Phase : uint8_t { kIdle, kSuspendHooks, kHardwareS3, kResumeHooks };
+    enum class Phase : uint8_t { kIdle, kSuspendHooks, kHardwareS3, kResumeHooks, kValidate };
     Phase    phase = Phase::kIdle;
     uint32_t owner_slot = kNoTask;
     uint32_t wake_secs = 0u;
@@ -1719,6 +1719,12 @@ struct PmS3State {
     bool     waiting_reply = false;
     uint32_t hooks[kPmMaxHooks]{};
     uint32_t epochs[kPmMaxHooks]{};
+    struct Result {
+        char name[40]{};
+        int32_t status = 0; // No health assertion.
+        bool suspended = false;
+        bool pending = false;
+    } results[kPmMaxHooks]{};
     uint32_t last_suspended = 0u;
     uint32_t last_resumed = 0u;
     uint32_t last_timeouts = 0u;
@@ -1742,6 +1748,7 @@ bool pm_s3_active() {
 }
 
 void pm_record_last_stats(uint32_t suspended, uint32_t resumed, uint32_t timeouts) {
+    g_pm_s3.count = 0; // S4 statistics replace the previous S3 report.
     g_pm_s3.last_suspended = suspended;
     g_pm_s3.last_resumed = resumed;
     g_pm_s3.last_timeouts = timeouts;
@@ -1813,6 +1820,13 @@ int32_t pm_s3_step(Task* t, uint32_t wake_secs, size_t write_len, bool* should_r
         g_pm_s3.wake_secs = wake_secs;
         g_pm_s3.hw_rc = abi::kErrOk;
         g_pm_s3.count = collect_pm_hooks(g_pm_s3.hooks, g_pm_s3.epochs);
+        for (uint32_t i = 0; i < g_pm_s3.count; ++i) {
+            auto& result = g_pm_s3.results[i];
+            result = {};
+            const auto& path = g_services[g_pm_s3.hooks[i]].path;
+            const size_t n = path.size() - 8;
+            memcpy(result.name, path.data() + 8, n < sizeof(result.name) ? n : sizeof(result.name) - 1);
+        }
         g_pm_s3.cursor = 0u;
         g_pm_s3.waiting_reply = false;
         g_pm_s3.last_suspended = 0u;
@@ -1840,6 +1854,7 @@ int32_t pm_s3_step(Task* t, uint32_t wake_secs, size_t write_len, bool* should_r
                                        static_cast<int>(g_services[svc_idx].path.size()),
                                        g_services[svc_idx].path.data(), static_cast<int>(st));
             } else {
+                g_pm_s3.results[g_pm_s3.cursor].suspended = true;
                 ++g_pm_s3.last_suspended;
             }
             ++g_pm_s3.cursor;
@@ -1879,12 +1894,12 @@ int32_t pm_s3_step(Task* t, uint32_t wake_secs, size_t write_len, bool* should_r
                 st = t->pending_ipc_status;
             }
             const uint32_t rev_idx = g_pm_s3.count - 1u - g_pm_s3.cursor;
-            const uint32_t svc_idx = g_pm_s3.hooks[rev_idx];
+            auto& result = g_pm_s3.results[rev_idx];
+            result.pending = result.suspended && st == abi::kPmCheckRequested && g_pm_s3.hw_rc == abi::kErrOk;
             if (st < 0) {
+                result.status = st;
                 if (st == abi::kErrTimedOut) ++g_pm_s3.last_timeouts;
-                klog_fmt_unlocked_kern("[kern] pm: resume hook %.*s failed (%d)\n",
-                                       static_cast<int>(g_services[svc_idx].path.size()),
-                                       g_services[svc_idx].path.data(), static_cast<int>(st));
+                klog_fmt_unlocked_kern("[kern] pm: resume hook /dev/pm/%s failed (%d)\n", result.name, st);
             } else {
                 ++g_pm_s3.last_resumed;
             }
@@ -1900,6 +1915,41 @@ int32_t pm_s3_step(Task* t, uint32_t wake_secs, size_t write_len, bool* should_r
                 continue;
             }
             return send_pm_hook(t, svc_idx, abi::kPmActionResume, should_resched);
+        }
+        g_pm_s3.cursor = 0;
+        g_pm_s3.phase = PmS3State::Phase::kValidate;
+    }
+    if (g_pm_s3.phase == PmS3State::Phase::kValidate) {
+        // All providers have had their resume opportunity. Use the same
+        // ordering, endpoint generation checks and IPC deadline as resume.
+        if (g_pm_s3.waiting_reply) {
+            g_pm_s3.waiting_reply = false;
+            auto& result = g_pm_s3.results[g_pm_s3.count - 1 - g_pm_s3.cursor];
+            int32_t rc = abi::kErrReset;
+            if (t->pending_ipc_done && t->pending_ipc_op == kPmIpcOp) {
+                t->pending_ipc_done = false;
+                t->pending_ipc_op = 0;
+                rc = t->pending_ipc_status;
+            }
+            if (rc == abi::kErrNotImpl) result.status = 0;
+            else if (rc < 0 || rc == abi::kPmVerified || rc == abi::kPmRecovered) result.status = rc;
+            else result.status = abi::kErrInval;
+            if (rc == abi::kErrTimedOut) ++g_pm_s3.last_timeouts;
+            if (result.status < 0)
+                klog_fmt_unlocked_kern("[kern] pm: validation failed for %s (%d)\n", result.name, result.status);
+            ++g_pm_s3.cursor;
+        }
+        while (g_pm_s3.cursor < g_pm_s3.count) {
+            const uint32_t i = g_pm_s3.count - 1 - g_pm_s3.cursor;
+            auto& result = g_pm_s3.results[i];
+            if (result.pending) {
+                const auto idx = g_pm_s3.hooks[i];
+                const auto& svc = g_services[idx];
+                if (svc.active && svc.epoch == g_pm_s3.epochs[i] && svc.owner_task_idx != process_idx())
+                    return send_pm_hook(t, idx, abi::kPmActionValidate, should_resched);
+                result.status = abi::kErrReset;
+            }
+            ++g_pm_s3.cursor;
         }
         const int32_t rc = g_pm_s3.hw_rc;
         if (g_pm_s3.count > 0u) {
@@ -1919,6 +1969,7 @@ int32_t pm_s3_step(Task* t, uint32_t wake_secs, size_t write_len, bool* should_r
 
 void pm_s3_on_task_exit(uint32_t slot) {
     if (g_pm_s3.owner_slot == slot) {
+        g_pm_s3.count = 0;
         g_pm_s3.phase = PmS3State::Phase::kIdle;
         g_pm_s3.owner_slot = kNoTask;
         g_pm_s3.waiting_reply = false;
@@ -3169,6 +3220,17 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         out.fmt("\nlast_pm: suspended=%u resumed=%u timeouts=%u\n",
                 g_pm_s3.last_suspended, g_pm_s3.last_resumed, g_pm_s3.last_timeouts);
+        if (g_pm_s3.phase == PmS3State::Phase::kIdle) {
+            for (uint32_t i = 0; i < g_pm_s3.count; ++i) {
+                const auto& r = g_pm_s3.results[i];
+                const char* state = r.status == abi::kPmVerified ? "verified" :
+                    r.status == abi::kPmRecovered ? "recovered" :
+                    r.status == 0 ? "unverified" : "failed";
+                out.fmt("resume_check %s %s", r.name, state);
+                if (r.status < 0) out.fmt(" error=%d", r.status);
+                out += '\n';
+            }
+        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevAcpi) {
