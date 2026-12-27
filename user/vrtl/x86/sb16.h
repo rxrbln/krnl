@@ -24,7 +24,7 @@ public:
     static constexpr uint16_t kBase = 0x220;
     static constexpr char kBlaster[] = "BLASTER=A220 I5 D1 H5 P330 T6"; // for DOS programs
 
-    Sb16(Vm& vm, Dma& dma, const Pit* pit = nullptr, Gus* gus = nullptr, Firmware* fw = nullptr);
+    Sb16(Vm& vm, Dma& dma, Pit* pit = nullptr, Gus* gus = nullptr, Firmware* fw = nullptr);
     static bool available() { return SoundOut::available() || Opl::available(); } // the host has something to play it
 
     static bool has(uint16_t port) { return (port >= kBase && port < kBase + hw::kSbPorts) || (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) || Mpu401::has(port); }
@@ -75,7 +75,7 @@ private:
     int32_t gain(uint32_t source, uint32_t side) const; // source: the register of its left side
 
     Dma& _dma;
-    const Pit* _pit = nullptr;
+    Pit* _pit = nullptr;
     Gus* _gus = nullptr;
     Firmware* _fw = nullptr;
     SoundOut _out;
