@@ -382,6 +382,10 @@ image in memory for crash recovery and rollback, shared by the instances of a gr
 switches separately. A group stops at the first error and earlier successful switches remain in effect.
 The final kexec device shutdown and jump still run exclusively on the main thread.
 
+Run `scripts/test-init.sh` after building the interactive x86_64 test image. The test uses snapshot
+disks, including a rate-limited disk for the timeout and concurrent supervision checks. It also tests
+the shell builtin, permission failures, client recovery and a replacement serving the wrong path.
+
 ## blk-srv started again
 
 - `init` starts a core service that ended with an error again after 50 ms, twice as long with each further end up to 1 s, at most 5 times;
