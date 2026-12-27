@@ -1554,6 +1554,215 @@ bool write_payload(Task* t, const abi::Sqe& sqe, char* buf, size_t cap, size_t& 
     return n == 0 || copy_from_user(buf, static_cast<hal::VirtAddr>(sqe.addr), n);
 }
 
+// Kernel-coordinated S3 suspend/resume over /dev/pm/<NN>-<name> driver endpoints.
+namespace {
+
+constexpr uint8_t kPmIpcOp = 0xFEu;
+constexpr uint32_t kPmMaxHooks = 32u;
+constexpr uint64_t kPmHookTimeoutMs = 3000u;
+
+struct PmS3State {
+    enum class Phase : uint8_t { kIdle, kSuspendHooks, kHardwareS3, kResumeHooks };
+    Phase    phase = Phase::kIdle;
+    uint32_t owner_slot = kNoTask;
+    uint32_t wake_secs = 0u;
+    int32_t  hw_rc = abi::kErrOk;
+    uint32_t count = 0u;
+    uint32_t cursor = 0u;
+    bool     waiting_reply = false;
+    uint32_t hooks[kPmMaxHooks]{};
+    uint32_t epochs[kPmMaxHooks]{};
+    uint32_t last_suspended = 0u;
+    uint32_t last_resumed = 0u;
+    uint32_t last_timeouts = 0u;
+} g_pm_s3;
+
+bool is_pm_hook_path(const kern::ByteBuf& p) {
+    return p.size() > 8u && memcmp(p.data(), "/dev/pm/", 8u) == 0;
+}
+
+int pm_path_cmp(const kern::ByteBuf& a, const kern::ByteBuf& b) {
+    const size_t m = a.size() < b.size() ? a.size() : b.size();
+    const int c = memcmp(a.data(), b.data(), m);
+    if (c != 0) return c;
+    return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+}
+
+uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch) {
+    uint32_t n = 0u;
+    for (size_t i = 0; i < g_services.size() && n < kPmMaxHooks; ++i) {
+        const ServiceEndpoint& svc = g_services[i];
+        if (!svc.active || svc.remote_cpu != 0 || !is_pm_hook_path(svc.path)) continue;
+        out_idx[n] = static_cast<uint32_t>(i);
+        if (out_epoch) out_epoch[n] = svc.epoch;
+        ++n;
+    }
+    // Insertion sort ascending by path ("/dev/pm/10-gpu0" < ... < "/dev/pm/90-acpi").
+    for (uint32_t i = 1u; i < n; ++i) {
+        const uint32_t idx = out_idx[i];
+        const uint32_t ep = out_epoch ? out_epoch[i] : 0u;
+        uint32_t j = i;
+        while (j > 0u && pm_path_cmp(g_services[idx].path, g_services[out_idx[j - 1u]].path) < 0) {
+            out_idx[j] = out_idx[j - 1u];
+            if (out_epoch) out_epoch[j] = out_epoch[j - 1u];
+            --j;
+        }
+        out_idx[j] = idx;
+        if (out_epoch) out_epoch[j] = ep;
+    }
+    return n;
+}
+
+int32_t send_pm_hook(Task* t, uint32_t svc_idx, uint64_t action, bool* should_resched) {
+    ServiceEndpoint& svc = g_services[svc_idx];
+    if (!svc.room()) return wait_service_space(t, svc_idx, abi::OpCode::kWrite, should_resched);
+    abi::IpcMsg& msg = svc.at(svc.tail);
+    msg = abi::IpcMsg{};
+    msg.req_id = new_req_id();
+    msg.client_id = 0u; // Kernel-originated PM transition (unforgeable by userspace)
+    msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
+    msg.file_offset = action;
+    ++svc.tail;
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, svc_idx, msg.op);
+    wake_service_waiters(svc_idx, submitted);
+    t->set_state(TaskState::kBlocked);
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = msg.req_id;
+    t->blocked_req_owner = svc.owner_task_idx;
+    t->blocked_needs_reply = true;
+    t->blocked_xcore = false;
+    t->blocked_deadline = time_after_ms(kPmHookTimeoutMs);
+    t->give_up_at = t->blocked_deadline;
+    note_task_deadline(*t, t->blocked_deadline);
+    t->pending_ipc_done = false;
+    t->pending_ipc_op = kPmIpcOp;
+    g_pm_s3.waiting_reply = true;
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
+int32_t pm_s3_step(Task* t, uint32_t wake_secs, size_t write_len, bool* should_resched) {
+    if (!g_hal || !g_hal->suspend_s3) return abi::kErrNotImpl;
+    if (g_pm_s3.phase != PmS3State::Phase::kIdle && g_pm_s3.owner_slot != t->slot) {
+        return abi::kErrBusy;
+    }
+    if (g_pm_s3.phase == PmS3State::Phase::kIdle) {
+        g_pm_s3.owner_slot = t->slot;
+        g_pm_s3.wake_secs = wake_secs;
+        g_pm_s3.hw_rc = abi::kErrOk;
+        g_pm_s3.count = collect_pm_hooks(g_pm_s3.hooks, g_pm_s3.epochs);
+        g_pm_s3.cursor = 0u;
+        g_pm_s3.waiting_reply = false;
+        g_pm_s3.last_suspended = 0u;
+        g_pm_s3.last_resumed = 0u;
+        g_pm_s3.last_timeouts = 0u;
+        g_pm_s3.phase = PmS3State::Phase::kSuspendHooks;
+        if (g_pm_s3.count > 0u) {
+            klog_fmt_unlocked_kern("[kern] pm: running %u suspend hook(s)\n", g_pm_s3.count);
+        }
+    }
+
+    if (g_pm_s3.phase == PmS3State::Phase::kSuspendHooks) {
+        if (g_pm_s3.waiting_reply) {
+            g_pm_s3.waiting_reply = false;
+            int32_t st = abi::kErrReset;
+            if (t->pending_ipc_done && t->pending_ipc_op == kPmIpcOp) {
+                t->pending_ipc_done = false;
+                t->pending_ipc_op = 0u;
+                st = t->pending_ipc_status;
+            }
+            const uint32_t svc_idx = g_pm_s3.hooks[g_pm_s3.cursor];
+            if (st < 0) {
+                if (st == abi::kErrTimedOut) ++g_pm_s3.last_timeouts;
+                klog_fmt_unlocked_kern("[kern] pm: suspend hook %.*s failed (%d)\n",
+                                       static_cast<int>(g_services[svc_idx].path.size()),
+                                       g_services[svc_idx].path.data(), static_cast<int>(st));
+            } else {
+                ++g_pm_s3.last_suspended;
+            }
+            ++g_pm_s3.cursor;
+        }
+        while (g_pm_s3.cursor < g_pm_s3.count) {
+            const uint32_t svc_idx = g_pm_s3.hooks[g_pm_s3.cursor];
+            const ServiceEndpoint& svc = g_services[svc_idx];
+            if (!svc.active || svc.epoch != g_pm_s3.epochs[g_pm_s3.cursor] ||
+                svc.owner_task_idx == process_idx()) {
+                ++g_pm_s3.cursor;
+                continue;
+            }
+            return send_pm_hook(t, svc_idx, abi::kPmActionSuspend, should_resched);
+        }
+        g_pm_s3.phase = PmS3State::Phase::kHardwareS3;
+    }
+
+    if (g_pm_s3.phase == PmS3State::Phase::kHardwareS3) {
+        const int32_t rc = suspend_system_s3(t, g_pm_s3.wake_secs, should_resched);
+        if (rc == abi::kErrAgain) return abi::kErrAgain;
+        g_pm_s3.hw_rc = rc;
+        g_pm_s3.cursor = 0u;
+        g_pm_s3.waiting_reply = false;
+        g_pm_s3.phase = PmS3State::Phase::kResumeHooks;
+        if (g_pm_s3.count > 0u) {
+            klog_fmt_unlocked_kern("[kern] pm: running %u resume hook(s)\n", g_pm_s3.count);
+        }
+    }
+
+    if (g_pm_s3.phase == PmS3State::Phase::kResumeHooks) {
+        if (g_pm_s3.waiting_reply) {
+            g_pm_s3.waiting_reply = false;
+            int32_t st = abi::kErrReset;
+            if (t->pending_ipc_done && t->pending_ipc_op == kPmIpcOp) {
+                t->pending_ipc_done = false;
+                t->pending_ipc_op = 0u;
+                st = t->pending_ipc_status;
+            }
+            const uint32_t rev_idx = g_pm_s3.count - 1u - g_pm_s3.cursor;
+            const uint32_t svc_idx = g_pm_s3.hooks[rev_idx];
+            if (st < 0) {
+                if (st == abi::kErrTimedOut) ++g_pm_s3.last_timeouts;
+                klog_fmt_unlocked_kern("[kern] pm: resume hook %.*s failed (%d)\n",
+                                       static_cast<int>(g_services[svc_idx].path.size()),
+                                       g_services[svc_idx].path.data(), static_cast<int>(st));
+            } else {
+                ++g_pm_s3.last_resumed;
+            }
+            ++g_pm_s3.cursor;
+        }
+        while (g_pm_s3.cursor < g_pm_s3.count) {
+            const uint32_t rev_idx = g_pm_s3.count - 1u - g_pm_s3.cursor;
+            const uint32_t svc_idx = g_pm_s3.hooks[rev_idx];
+            const ServiceEndpoint& svc = g_services[svc_idx];
+            if (!svc.active || svc.epoch != g_pm_s3.epochs[rev_idx] ||
+                svc.owner_task_idx == process_idx()) {
+                ++g_pm_s3.cursor;
+                continue;
+            }
+            return send_pm_hook(t, svc_idx, abi::kPmActionResume, should_resched);
+        }
+        const int32_t rc = g_pm_s3.hw_rc;
+        if (g_pm_s3.count > 0u) {
+            klog_fmt_unlocked_kern("[kern] pm: s3 cycle complete (suspended=%u resumed=%u timeouts=%u rc=%d)\n",
+                                   g_pm_s3.last_suspended, g_pm_s3.last_resumed, g_pm_s3.last_timeouts,
+                                   static_cast<int>(rc));
+        }
+        g_pm_s3.phase = PmS3State::Phase::kIdle;
+        g_pm_s3.owner_slot = kNoTask;
+        g_pm_s3.waiting_reply = false;
+        return rc == abi::kErrOk ? static_cast<int32_t>(write_len) : rc;
+    }
+    return abi::kErrInval;
+}
+
+} // namespace
+
+void pm_s3_on_task_exit(uint32_t slot) {
+    if (g_pm_s3.owner_slot == slot) {
+        g_pm_s3.phase = PmS3State::Phase::kIdle;
+        g_pm_s3.owner_slot = kNoTask;
+        g_pm_s3.waiting_reply = false;
+    }
+}
+
 int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == sqe.opcode) {
         t->pending_ipc_done = false;
@@ -1738,8 +1947,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     if (wake_secs < 86400u) wake_secs = wake_secs * 10u + static_cast<uint32_t>(cmd[i] - '0');
                 }
             }
-            const int32_t rc = suspend_system_s3(t, wake_secs, should_resched);
-            return rc == abi::kErrOk ? static_cast<int32_t>(sqe.len) : rc;
+            return pm_s3_step(t, wake_secs, sqe.len, should_resched);
         }
         return abi::kErrInval;
     }
@@ -1769,10 +1977,11 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out = v;
             return true;
         };
-        bool is_bind = (n >= 13 && memcmp(cmd_buf, "bind ", 5) == 0);
-        bool is_unbind = (n >= 14 && memcmp(cmd_buf, "unbind ", 7) == 0);
-        if (!is_bind && !is_unbind) return abi::kErrInval;
-        const char* p = is_bind ? (cmd_buf + 5) : (cmd_buf + 7);
+        const bool is_bind = (n >= 13 && memcmp(cmd_buf, "bind ", 5) == 0);
+        const bool is_unbind = (n >= 14 && memcmp(cmd_buf, "unbind ", 7) == 0);
+        const bool is_pm = (n >= 13 && memcmp(cmd_buf, "pm ", 3) == 0);
+        if (!is_bind && !is_unbind && !is_pm) return abi::kErrInval;
+        const char* p = is_bind ? (cmd_buf + 5) : (is_unbind ? (cmd_buf + 7) : (cmd_buf + 3));
         uint8_t bus = 0, slot = 0;
         if (!hex2(p, bus) || p[2] != ':' || !hex2(p + 3, slot) || p[5] != '.' ||
             p[6] < '0' || p[6] > '7') {
@@ -1782,6 +1991,22 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
+                if (is_pm) {
+                    if ((t->caps & abi::kCapSuper) == 0 && d.owner_pid != t->pid && d.dma_pid != t->pid) {
+                        return abi::kErrPerm;
+                    }
+                    const char* st = p + 7;
+                    while (*st == ' ') ++st;
+                    uint8_t dstate = 0xFFu;
+                    if ((st[0] == 'd' || st[0] == 'D') && (st[1] == '0' || st[1] == '3')) {
+                        dstate = static_cast<uint8_t>(st[1] - '0');
+                    } else if (st[0] == '0' || st[0] == '3') {
+                        dstate = static_cast<uint8_t>(st[0] - '0');
+                    }
+                    if (dstate == 0xFFu) return abi::kErrInval;
+                    const int32_t rc = pci_set_power_state(d, dstate);
+                    return rc == abi::kErrOk ? static_cast<int32_t>(n) : rc;
+                }
                 const bool dev_allowed =
                     pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid) ||
                     ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn));
@@ -1822,6 +2047,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (d.owner_pid != opid) pci_io_bars(d, d.owner_pid, false), agp_gart_unbound(d);
                 d.owner_pid = opid;
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
+                    if (d.pm_cap >= 0x40u && d.pm_state != 0u) (void)pci_set_power_state(d, 0u);
                     pci_enable_bridges(d);
                     const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
                     const uint32_t en = pci_command_for_driver(d, cur);
@@ -2722,9 +2948,17 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kDevPower) {
         kern::String out;
-        out.fmt("states: poweroff reboot%s\nsuspends=%u\n",
+        uint32_t hooks[kPmMaxHooks]{};
+        const uint32_t nhooks = collect_pm_hooks(hooks, nullptr);
+        out.fmt("states: poweroff reboot%s\nsuspends=%u hooks=%u",
                 g_hal && g_hal->suspend_s3 ? " suspend(s3)" : "",
-                g_s3_count);
+                g_s3_count, nhooks);
+        for (uint32_t i = 0; i < nhooks; ++i) {
+            const kern::ByteBuf& p = g_services[hooks[i]].path;
+            out.fmt(" %.*s", static_cast<int>(p.size() - 8u), p.data() + 8u);
+        }
+        out.fmt("\nlast_pm: suspended=%u resumed=%u timeouts=%u\n",
+                g_pm_s3.last_suspended, g_pm_s3.last_resumed, g_pm_s3.last_timeouts);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevAcpi) {
@@ -2819,6 +3053,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (d.dma_keep != 0 && g_dma_keeps[d.dma_keep - 1u].ended) {
                     out.fmt(" kept_kib=%llu", static_cast<unsigned long long>(dma_kept_pages(g_dma_keeps[d.dma_keep - 1u])) *
                                                   (g_boot->page_size / 1024u));
+                }
+                if (d.pm_cap != 0) {
+                    out.fmt(" pm=D%u", static_cast<unsigned>(d.pm_state));
                 }
                 out.fmt(" name=%s\n", abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
             }

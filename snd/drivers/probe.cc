@@ -91,9 +91,14 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
             for (size_t i = 0; i < found; ++i) {
                 if (out[i] == d) d = nullptr; // the AC'97 driver has one state
             }
-            if (added > 0) found += added;
-            else if (d) out[found++] = d;
-            else (void)usr::pci_unbind(ring, ln);
+            const uint32_t bdf = abi::pci_encode_bdf(bus, slot, func);
+            if (added > 0) {
+                for (size_t k = 0; k < added; ++k) out[found + k]->pci_bdf = bdf;
+                found += added;
+            } else if (d) {
+                d->pci_bdf = bdf;
+                out[found++] = d;
+            } else (void)usr::pci_unbind(ring, ln);
         }
     }
     found += probe_usb_audio(ring, out + found, max_cards - found);

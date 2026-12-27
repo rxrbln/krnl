@@ -5,6 +5,7 @@
 #include "abi/modinfo.h"
 #include "common/stop.h"
 #include "common/pci_client.h"
+#include "common/pm_hook.h"
 
 KRNL_MOD_NAME("blk-srv");
 KRNL_MOD_ROLE("blk");
@@ -1439,6 +1440,9 @@ uint64_t next_volume_work(uint64_t now) {
         nreplies = 0;
     };
 
+    usr::PmHook pm;
+    (void)pm.init(g_ring, "60-blk");
+
     for (;;) {
         if (usr::stop_requested()) {
             flush_pending_replies();
@@ -1554,6 +1558,31 @@ uint64_t next_volume_work(uint64_t now) {
 
         size_t idx = 0;
         while (idx < nmsgs) {
+            if (pm.handle(
+                    g_ring, msgs[idx],
+                    [&]() -> int32_t {
+                        flush_pending_replies();
+                        (void)sync_disks();
+                        for (Disk* d : g_disks) {
+                            if (d->dev && d->dev->suspend) d->dev->suspend(d->dev, g_ring);
+                        }
+                        usr::KlogLine(g_ring).s("blk-srv: pm suspended");
+                        return abi::kErrOk;
+                    },
+                    [&]() -> int32_t {
+                        for (Disk* d : g_disks) {
+                            if (!d->dev) continue;
+                            if (d->dev->pci_bdf != blk::kNoPci) {
+                                (void)usr::pci_set_power_state(g_ring, d->dev->pci_bdf, 0u);
+                            }
+                            if (d->dev->resume) (void)d->dev->resume(d->dev, g_ring);
+                        }
+                        usr::KlogLine(g_ring).s("blk-srv: pm resumed");
+                        return abi::kErrOk;
+                    })) {
+                ++idx;
+                continue;
+            }
             if (nmsgs - idx >= 2u) {
                 static blk::SgSeg bsegs[kMaxIpcBatch][kMaxSgSegs];
                 const Disk* bdisk = nullptr;

@@ -166,6 +166,10 @@ struct NicDev {
     int32_t (*set_promisc)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
     // Optional: stops the hardware and gives up what the driver holds besides its DMA memory.
     void (*stop)(NicDev* self, abi::IoRing& ring) = nullptr;
+    // Optional system/runtime PM hooks: quiesce DMA on suspend, re-init rings on resume.
+    void (*suspend)(NicDev* self, abi::IoRing& ring) = nullptr;
+    bool (*resume)(NicDev* self, abi::IoRing& ring) = nullptr;
+    bool pm_suspended = false;
 };
 
 constexpr uint64_t kDma32 = 1ULL << 32;

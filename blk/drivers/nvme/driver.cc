@@ -315,6 +315,26 @@ bool nvme_sync(BlkDev* self, abi::IoRing& ring) {
     return nvme_execute_io(d, ring);
 }
 
+void nvme_suspend(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (!d->running) return;
+    (void)nvme_sync(self, ring);
+    const uint32_t cc = nv_r32(d->mmio, kRegCc);
+    if (cc != ~0u) {
+        nv_w32(d->mmio, kRegCc, cc | kCcShutdown);
+        (void)wait_done(ring, nullptr, 3000u, [&] {
+            const uint32_t csts = nv_r32(d->mmio, kRegCsts);
+            return csts == ~0u || (csts & kCstsShutdown) == kCstsShutdownDone;
+        });
+    }
+    (void)nvme_stop(d, ring);
+}
+
+bool nvme_resume(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    return nvme_start(d, ring);
+}
+
 bool nvme_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t count) {
     auto* d = reinterpret_cast<NvmeDev*>(self);
     if (!d->running) return false;
@@ -551,6 +571,8 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.sync = nvme_sync;
     if (has_dsm) d.base.discard = nvme_discard;
     d.base.release = nvme_release;
+    d.base.suspend = nvme_suspend;
+    d.base.resume = nvme_resume;
     return &d.base;
 }
 

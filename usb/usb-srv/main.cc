@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/klog.h"
+#include "common/pm_hook.h"
 #include "common/stop.h"
 #include "abi/usb.h"
 #include "common/mem.h"
@@ -657,6 +659,8 @@ int32_t receive(const abi::Sqe& recv) {
 
 [[noreturn]] void serve(uint32_t pid) {
     (void)usr::take_stop_requests(g_ring);
+    usr::PmHook pm;
+    (void)pm.init(g_ring, "40-usb");
     uint32_t checked = now_ms();
     bool look = true;
     bool watch_pci = true;
@@ -720,6 +724,22 @@ int32_t receive(const abi::Sqe& recv) {
         if (blocking && r == abi::kErrAgain) r = receive(recv); // tells what ended the wait, see usr::ipc_recv()
         set_idle(0u);
         if (r > 0) {
+            if (pm.handle(
+                    g_ring, msg,
+                    [&]() -> int32_t {
+                        hosts_suspend();
+                        usr::KlogLine(g_ring).s("usb-srv: pm suspended");
+                        return abi::kErrOk;
+                    },
+                    [&]() -> int32_t {
+                        hosts_resume(pid);
+                        checked = scanned = now_ms();
+                        look = true;
+                        usr::KlogLine(g_ring).s("usb-srv: pm resumed");
+                        return abi::kErrOk;
+                    })) {
+                continue;
+            }
             status = handle(msg);
             has_reply = true;
             reply_id = msg.req_id;

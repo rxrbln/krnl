@@ -104,6 +104,7 @@ struct HidDev {
     void (*poll_hw)(HidDev* self, abi::IoRing& ring, const EventSink& sink) = nullptr;
     void (*feed_scancode)(HidDev* self, uint8_t sc, const EventSink& sink) = nullptr;
     void (*feed_mouse_byte)(HidDev* self, uint8_t b, const EventSink& sink) = nullptr;
+    void (*resume)(HidDev* self, abi::IoRing& ring) = nullptr;
 };
 
 struct GameportDev {

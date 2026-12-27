@@ -105,6 +105,7 @@ struct Ps2Dev {
     uint8_t leds = 0; // bit 0: Scroll, bit 1: Num, bit 2: Caps
     // Set while a device has answered and its interrupt has not been seen: until then it is polled.
     bool kbd_silent = false, mouse_silent = false;
+    bool translate = true;
 };
 
 void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink);
@@ -707,12 +708,70 @@ inline bool hp_panel_keys(const char* header, int32_t n) {
     return n >= 24 && !__builtin_memcmp(header, "DSDT", 4) && !__builtin_memcmp(header + 10, "HPQOEM8417    ", 14);
 }
 
+void ps2_configure_controller(Ps2Dev& d, abi::IoRing& ring) {
+    for (int i = 0; i < 16 && (g_io.status() & kPs2StatOutFull) != 0; ++i) {
+        (void)g_io.data();
+    }
+    if (ps2_wait_in_clear()) {
+        g_io.command(kPs2CmdEnableKbd);
+    }
+    if (g_io.aux && ps2_wait_in_clear()) {
+        g_io.command(kPs2CmdEnableAux);
+    }
+    if (ps2_wait_in_clear()) {
+        g_io.command(kPs2CmdReadConfig);
+        if (ps2_wait_out_full()) {
+            uint8_t cfg = g_io.data();
+            cfg |= kPs2ConfigKbdIrq;
+            cfg &= static_cast<uint8_t>(~kPs2ConfigKbdOff);
+            if (d.translate) cfg |= kPs2ConfigTranslate;
+            if (g_io.aux) {
+                cfg |= kPs2ConfigAuxIrq;
+                cfg &= static_cast<uint8_t>(~kPs2ConfigAuxOff);
+            }
+            if (ps2_wait_in_clear()) {
+                g_io.command(kPs2CmdWriteConfig);
+                if (ps2_wait_in_clear()) g_io.write_data(cfg);
+            }
+        }
+    }
+    auto command = [&](uint32_t irq, uint8_t aux, uint8_t cmd) {
+        if (irq) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq, 0, 0, 0, 121));
+        if (!ps2_wait_in_clear()) return false;
+        if (aux) {
+            g_io.command(kPs2CmdWriteAux);
+            if (!ps2_wait_in_clear()) return false;
+        }
+        g_io.write_data(cmd);
+        return ps2_acked(aux);
+    };
+    (void)command(d.base.kbd_irq, 0u, 0xF4u);
+    if (g_io.aux) {
+        start_mouse(d.aux, [&](uint8_t cmd) { return command(d.base.mouse_irq, 0x20u, cmd); });
+        d.mouse_silent = d.aux.ack;
+        d.base.ps2_aux = &d.aux;
+    }
+    d.kbd_silent = true;
+    d.base.poll_ms = 10u;
+}
+
+void ps2_resume(HidDev* self, abi::IoRing& ring) {
+    if (!self->hw_present || g_io.status() == 0xFFu) return;
+    auto& d = *reinterpret_cast<Ps2Dev*>(self);
+    d.mouse_idx = d.stick_idx = 0;
+    d.keyboard.left = d.keyboard.right = 0;
+    d.keyboard.ext_e0 = false;
+    d.keyboard.ext_e1_skip = 0;
+    ps2_configure_controller(d, ring);
+}
+
 HidDev* probe_ps2(abi::IoRing& ring) {
     g_ps2 = Ps2Dev{};
     g_ps2.base.name = "ps2-i8042";
     g_ps2.base.poll_hw = ps2_poll_hw;
     g_ps2.base.feed_scancode = ps2_feed_scancode;
     g_ps2.base.feed_mouse_byte = ps2_feed_mouse_byte;
+    g_ps2.base.resume = ps2_resume;
 
     g_io = I8042{};
     g_io.ring = &ring;
@@ -753,49 +812,8 @@ HidDev* probe_ps2(abi::IoRing& ring) {
     };
     g_ps2.base.kbd_irq = claim(kbd_irq);
     g_ps2.base.mouse_irq = g_io.aux ? claim(aux_irq) : 0u;
-    // Enable the keyboard port and, where wired, the auxiliary (mouse) port with their interrupts.
-    if (ps2_wait_in_clear()) {
-        g_io.command(kPs2CmdEnableKbd);
-    }
-    if (g_io.aux && ps2_wait_in_clear()) {
-        g_io.command(kPs2CmdEnableAux);
-    }
-    if (ps2_wait_in_clear()) {
-        g_io.command(kPs2CmdReadConfig);
-        if (ps2_wait_out_full()) {
-            uint8_t cfg = g_io.data();
-            cfg |= kPs2ConfigKbdIrq;
-            cfg &= static_cast<uint8_t>(~kPs2ConfigKbdOff);
-            if (translate) cfg |= kPs2ConfigTranslate;
-            if (g_io.aux) {
-                cfg |= kPs2ConfigAuxIrq;
-                cfg &= static_cast<uint8_t>(~kPs2ConfigAuxOff);
-            }
-            if (ps2_wait_in_clear()) {
-                g_io.command(kPs2CmdWriteConfig);
-                if (ps2_wait_in_clear()) g_io.write_data(cfg);
-            }
-        }
-    }
-    auto command = [&](uint32_t irq, uint8_t aux, uint8_t cmd) {
-        if (irq) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq, 0, 0, 0, 121));
-        if (!ps2_wait_in_clear()) return false;
-        if (aux) {
-            g_io.command(kPs2CmdWriteAux);
-            if (!ps2_wait_in_clear()) return false;
-        }
-        g_io.write_data(cmd);
-        return ps2_acked(aux);
-    };
-    (void)command(g_ps2.base.kbd_irq, 0u, 0xF4u);
-    if (g_io.aux) {
-        start_mouse(g_ps2.aux, [&](uint8_t cmd) { return command(g_ps2.base.mouse_irq, 0x20u, cmd); });
-        g_ps2.mouse_silent = g_ps2.aux.ack;
-        g_ps2.base.ps2_aux = &g_ps2.aux;
-    }
-    // Keep polling the keyboard until its interrupt arrives (some laptop ECs drop the 0xF4 ACK).
-    g_ps2.kbd_silent = true;
-    g_ps2.base.poll_ms = 10u;
+    g_ps2.translate = translate;
+    ps2_configure_controller(g_ps2, ring);
     g_ps2.base.hw_present = true;
     return &g_ps2.base;
 }

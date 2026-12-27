@@ -26,8 +26,10 @@ struct PlayRing {
 };
 
 struct SndDev {
+    static constexpr uint32_t kNoPci = 0xFFFFFFFFu;
     const char* name = "none";
     bool        hw_present = false;
+    uint32_t    pci_bdf = kNoPci;
     uint32_t    sample_rate = 48000u;
     uint16_t    channels = 2u;
     uint16_t    bits = 16u;
@@ -66,6 +68,9 @@ struct SndDev {
     // Optional: hardware-specific control commands and status lines exposed via /dev/snd/controlC*.
     int32_t (*ctl_cmd)(SndDev* self, abi::IoRing& ring, const char* cmd, size_t len) = nullptr;
     size_t  (*ctl_status)(SndDev* self, char* out, size_t cap) = nullptr;
+    // Optional system/runtime PM hooks (quiesce DMA/codec before D3hot/S3, re-init on D0/resume).
+    void    (*suspend)(SndDev* self, abi::IoRing& ring) = nullptr;
+    bool    (*resume)(SndDev* self, abi::IoRing& ring) = nullptr;
 };
 
 struct Opl3Dev {

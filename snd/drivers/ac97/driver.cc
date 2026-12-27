@@ -370,6 +370,57 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_ac97.base.play_run      = ac97_run;
     g_ac97.base.play_position = ac97_position;
     g_ac97.base.set_volume    = ac97_set_volume;
+    g_ac97.base.suspend = +[](SndDev* self, abi::IoRing& r) {
+        auto* d = reinterpret_cast<Ac97Dev*>(self);
+        (void)ac97_run(self, r, 0u, false);
+        if (d->pi_running && d->pi_base) {
+            outb(static_cast<uint16_t>(d->pi_base + kPoCr), kPoCrReset);
+            d->pi_running = false;
+        }
+    };
+    g_ac97.base.resume = +[](SndDev* self, abi::IoRing& r) -> bool {
+        auto* d = reinterpret_cast<Ac97Dev*>(self);
+        if (d->base.pci_bdf != SndDev::kNoPci) usr::pci_dma_on(r, d->base.pci_bdf);
+        if (!d->is_ali_5455) {
+            outl(static_cast<uint16_t>(d->nabm + kNabmGlobCnt), 0x00000002u);
+            for (uint32_t ms = 0; ms < 50u; ++ms) {
+                const uint32_t sta = inl(static_cast<uint16_t>(d->nabm + kNabmGlobSta));
+                if (sta != 0xFFFFFFFFu && (sta & 0x00000100u) != 0u) break;
+                usr::sleep_ms(r, 1u);
+            }
+        } else {
+            outl(static_cast<uint16_t>(d->nabm + kAliScr), kAliScrReset);
+            usr::sleep_ms(r, 1u);
+            outl(static_cast<uint16_t>(d->nabm + kAliScr), 0x00000000u);
+            outl(static_cast<uint16_t>(d->nabm + kAliInterruptSr), 0xFFFFFFFFu);
+            for (uint32_t ms = 0; ms < 50u; ++ms) {
+                const uint32_t sta = inl(static_cast<uint16_t>(d->nabm + kAliCspsr));
+                if (sta != 0xFFFFFFFFu && (sta & kAliCspsrCodecReady) != 0u) break;
+                usr::sleep_ms(r, 1u);
+            }
+        }
+        ac97_codec_write(d, kNamReset, 0x0000u);
+        if (d->variable_rate) {
+            const uint16_t ext_ctrl = ac97_codec_read(d, kNamExtAudioCtrl);
+            ac97_codec_write(d, kNamExtAudioCtrl, static_cast<uint16_t>(ext_ctrl | 0x0001u));
+            ac97_codec_write(d, kNamPcmFrontDacRate, static_cast<uint16_t>(d->base.sample_rate));
+        }
+        outb(static_cast<uint16_t>(d->po_base + kPoCr), kPoCrReset);
+        for (uint32_t spin = 0; spin < 100000u; ++spin) {
+            if ((inb(static_cast<uint16_t>(d->po_base + kPoCr)) & kPoCrReset) == 0u) break;
+        }
+        outw(static_cast<uint16_t>(d->po_base + d->po_sr_off), kPoSrClearMask);
+        outl(static_cast<uint16_t>(d->po_base + kPoBdbar), d->bdl_pa);
+        if (d->pi_base && d->pi_bdl_pa) {
+            ac97_codec_write(d, kNamRecSel, 0x0000u);
+            ac97_codec_write(d, kNamRecGain, 0x0808u);
+            if (d->variable_rate) ac97_codec_write(d, kNamPcmLrAdcRate, 48000u);
+            outw(static_cast<uint16_t>(d->pi_base + d->po_sr_off), kPoSrClearMask);
+            outl(static_cast<uint16_t>(d->pi_base + kPoBdbar), d->pi_bdl_pa);
+        }
+        ac97_set_volume(self, d->base.volume);
+        return true;
+    };
 
     // Optional PCM In (PI) capture ring (32 KiB: BDL + 16 x 1920 B buffers).
     {

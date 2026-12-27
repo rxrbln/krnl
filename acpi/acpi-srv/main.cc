@@ -10,6 +10,7 @@
 #include "acpi/core/eee_panel.h"
 #include "acpi/core/pci_routes.h"
 #include "user/common/klog.h"
+#include "user/common/pm_hook.h"
 #include "user/common/read_all.h"
 #include "user/common/shm_map.h"
 
@@ -64,12 +65,15 @@ struct Service {
     void objects(usr::Vec<uint8_t>& out);
     void encode(Writer& w, const Ptr& v, uint32_t depth);
     Ptr decode(Reader& r, uint32_t depth);
+    int32_t pm_suspend();
+    int32_t pm_resume();
 
     abi::IoRing& ring;
     Hardware hw;
     Fadt fadt;
     Aml aml;
     Events events;
+    usr::PmHook pm;
     usr::Vec<Table> tables;
     usr::Vec<File*> files;
     usr::ClientShmWindow shm;
@@ -711,12 +715,42 @@ int32_t Service::write(File& f, const abi::IpcMsg& msg) {
     return rc;
 }
 
+int32_t Service::pm_suspend() {
+    const Ptr s3 = aml.make_int(3);
+    if (Node* const pts = aml.find("\\_PTS")) {
+        (void)aml.eval(pts, &s3, 1);
+        Text l;
+        add_text(l, "pm: _PTS(3) evaluated");
+        log(l);
+    }
+    if (Node* const gts = aml.find("\\_GTS")) {
+        (void)aml.eval(gts, &s3, 1);
+    }
+    return abi::kErrOk;
+}
+
+int32_t Service::pm_resume() {
+    const Ptr s3 = aml.make_int(3);
+    if (Node* const bfs = aml.find("\\_BFS")) {
+        (void)aml.eval(bfs, &s3, 1);
+    }
+    if (Node* const wak = aml.find("\\_WAK")) {
+        (void)aml.eval(wak, &s3, 1);
+        Text l;
+        add_text(l, "pm: _WAK(3) evaluated");
+        log(l);
+    }
+    if (started) events.resume();
+    return abi::kErrOk;
+}
+
 void Service::serve() {
     static constexpr char kPath[] = "/dev/acpi";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1, abi::kServePrefix | abi::kServeStreaming, 20));
     if (ep < 0) usr::exit(ring, 1);
     static constexpr char kBusPath[] = "/dev/bus/acpi";
     bus_ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBusPath), sizeof(kBusPath) - 1, abi::kServePrefix | abi::kServeStreaming, 20));
+    (void)pm.init(ring, "90-acpi");
     const bool irq = started && fadt.sci && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, fadt.sci, 0, 0, 0, 21)) == 0;
     // The device manager starts the drivers; it reads /acpi/devices then.
     int32_t drivers = -1;
@@ -751,6 +785,7 @@ void Service::serve() {
         if (irq) q.aux[0] = fadt.sci;
         else q.aux[1] = 1000;
         if (usr::ring_call(ring, q) <= 0) continue;
+        if (pm.handle(ring, msg, [this] { return pm_suspend(); }, [this] { return pm_resume(); })) continue;
         const auto op = static_cast<abi::OpCode>(msg.op);
         File* const f = op != abi::OpCode::kOpen && op != abi::OpCode::kStat && msg.fid && msg.fid <= files.size() ? files[msg.fid - 1] : nullptr;
         const uint8_t* data = nullptr;

@@ -87,6 +87,9 @@ struct E1000Dev {
     uint32_t  pch1_link = 0;
     bool      pch1_k1_known = false;
     bool      pch1_k1_default = false;
+    bool      igb = false;
+    bool      integrated = false;
+    bool      irq_claimed = false;
 };
 
 inline uint32_t e_r32(uintptr_t mmio, uintptr_t off) {
@@ -785,10 +788,13 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const bool pch = pinfo.device == abi::kPciDevIntel82579V;
     const bool igb = pinfo.device == abi::kPciDevIntel82576 || pinfo.device == abi::kPciDevIntel82580;
     d.pch = pch;
+    d.igb = igb;
     d.ipc = &ring;
     d.i82577 = pinfo.device == abi::kPciDevIntel82577LM;
     d.i218 = pinfo.device == abi::kPciDevIntelI218LM;
     const bool integrated = pch || d.i82577 || d.i218;
+    d.integrated = integrated;
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     if (igb) {
         if (!igb_reset(d.mmio, ring)) return nullptr;
         d.i82580 = pinfo.device == abi::kPciDevIntel82580;
@@ -986,6 +992,119 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if (d.i82580) e_w32(d.mmio, kCtrlExt, e_r32(d.mmio, kCtrlExt) | (1u << 28));
     }
     const bool irq_claimed = nic_claim_irq(&d.base, ring, pinfo.irq);
+    d.irq_claimed = irq_claimed;
+    d.base.suspend = [](NicDev* self, abi::IoRing& r) {
+        auto& dev = *reinterpret_cast<E1000Dev*>(self);
+        e_w32(dev.mmio, kIntrClear, 0xFFFFFFFFu);
+        e_w32(dev.mmio, kRxCtrl, 0u);
+        e_w32(dev.mmio, kTxCtrl, 0u);
+        if (dev.igb) igb_quiesce(dev.mmio, r);
+        else if (dev.integrated) pch_quiesce(dev.mmio, r);
+        (void)e_r32(dev.mmio, 0x00C0);
+    };
+    d.base.resume = [](NicDev* self, abi::IoRing& r) -> bool {
+        auto& dev = *reinterpret_cast<E1000Dev*>(self);
+        if (dev.igb) {
+            if (!igb_reset(dev.mmio, r)) return false;
+            (void)igb_start_link(dev, r);
+        } else if (dev.integrated) {
+            pch_quiesce(dev.mmio, r);
+            if (dev.i82577) e_w32(dev.mmio, 0x1000, 26u);
+            if (!pch_reset(dev.mmio, r)) return false;
+            if (dev.i82577) {
+                e_w32(dev.mmio, 0x5F50, 0x65656565u);
+                e_w32(dev.mmio, 0x3004, e_r32(dev.mmio, 0x3004) | 0x00050000u);
+            }
+            pch_start_link(dev.mmio, r);
+        } else {
+            e_w32(dev.mmio, kIntrClear, 0xFFFFFFFFu);
+            e_w32(dev.mmio, kRxCtrl, 0u);
+            e_w32(dev.mmio, kTxCtrl, 0u);
+            e_w32(dev.mmio, kCtrl, e_r32(dev.mmio, kCtrl) | kMacReset);
+            for (int i = 0; i < 200; ++i) nic_mb();
+            for (int i = 0; i < 100 && (e_r32(dev.mmio, kCtrl) & kMacReset); ++i) e1000_sleep(r, 1);
+            e_w32(dev.mmio, kIntrClear, 0xFFFFFFFFu);
+            e_w32(dev.mmio, kCtrl, kSetLinkUp | (1u << 5));
+        }
+        usr::pci_dma_on(r, dev.bdf);
+        auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(dev.rxq_va);
+        for (uint32_t i = 0; i < dev.rx_ring_size; ++i) {
+            rxd[i].addr = abi::cpu_to_le64(dev.rx_pkt_pa + static_cast<uint64_t>(i) * kBufStride);
+            rxd[i].length = 0;
+            rxd[i].checksum = 0;
+            rxd[i].status = 0;
+            rxd[i].errors = 0;
+            rxd[i].special = 0;
+        }
+        dev.rx_cur = dev.tx_tail = dev.tx_queued = dev.rx_last_repost = 0;
+        dev.tx_dirty = dev.rx_dirty = dev.tx_ctx_valid = false;
+        e_w32(dev.mmio, 0x2800, static_cast<uint32_t>(dev.rxq_pa & 0xFFFFFFFFu));
+        e_w32(dev.mmio, 0x2804, static_cast<uint32_t>(dev.rxq_pa >> 32));
+        e_w32(dev.mmio, 0x2808, dev.rx_ring_size * sizeof(E1000RxDesc));
+        e_w32(dev.mmio, 0x2810, 0);
+        if (!dev.integrated) {
+            e_w32(dev.mmio, kRal, abi::rd_le32(dev.base.mac));
+            e_w32(dev.mmio, kRah, abi::rd_le16(dev.base.mac + 4) | kAddressValid);
+        }
+        if (dev.igb) {
+            e_w32(dev.mmio, kSrrctl, (1u << 25) | (1u << 31) | (kBufStride / 1024u));
+            e_w32(dev.mmio, kRxDctl, kQueueEnable | 8u | (8u << 8) | (1u << 16));
+        }
+        e_w32(dev.mmio, kRxCtrl, (1u << 1) | kRxAllMulticast | (1u << 15) | (1u << 26));
+        if (!dev.igb) e_w32(dev.mmio, 0x2818, dev.rx_ring_size - 1u);
+
+        auto* txd = reinterpret_cast<volatile E1000TxDesc*>(dev.txq_va);
+        for (uint32_t i = 0; i < kTxDescCount; ++i) {
+            if (dev.igb) {
+                auto& desc = reinterpret_cast<volatile IgbTxDesc*>(dev.txq_va)[i];
+                desc.addr = 0;
+                desc.cmd_len = 0;
+                desc.info_status = abi::cpu_to_le32(1u);
+                continue;
+            }
+            txd[i].addr = 0;
+            txd[i].length = 0;
+            txd[i].cso = 0;
+            txd[i].cmd = 0;
+            txd[i].status = 1;
+            txd[i].css = 0;
+            txd[i].special = 0;
+        }
+        e_w32(dev.mmio, 0x3800, static_cast<uint32_t>(dev.txq_pa & 0xFFFFFFFFu));
+        e_w32(dev.mmio, 0x3804, static_cast<uint32_t>(dev.txq_pa >> 32));
+        e_w32(dev.mmio, 0x3808, kTxDescCount * sizeof(E1000TxDesc));
+        e_w32(dev.mmio, 0x3810, 0);
+        e_w32(dev.mmio, 0x3818, 0);
+        if (dev.igb) {
+            e_w32(dev.mmio, kTxDctl, kQueueEnable | 8u | (1u << 8) | (1u << 16));
+            for (unsigned tries = 0; tries < 20 && (!(e_r32(dev.mmio, kRxDctl) & kQueueEnable) || !(e_r32(dev.mmio, kTxDctl) & kQueueEnable)); ++tries) {
+                e1000_sleep(r, 1);
+            }
+            nic_mb();
+            e_w32(dev.mmio, 0x2818, dev.rx_ring_size - 1u);
+        }
+        constexpr uint32_t kMultipleRequests = 1u << 28;
+        constexpr uint32_t kRetryLateCollision = 1u << 24, kTxEnable = 1u << 1;
+        uint32_t tctl = (1u << 3) | (0x10u << 4) | (0x40u << 12);
+        if (dev.integrated) tctl |= kMultipleRequests;
+        if (dev.i82577) {
+            i82577_init_tx(dev.mmio);
+            i82577_take_ownership(dev.mmio);
+            tctl |= kRetryLateCollision;
+        } else {
+            tctl |= kTxEnable;
+        }
+        e_w32(dev.mmio, kTxCtrl, tctl);
+        e_w32(dev.mmio, 0x0410, 10u | (8u << 10) | (6u << 20));
+        e_w32(dev.mmio, 0x00C4, 0);
+        e_w32(dev.mmio, 0x2820, 0);
+        e_w32(dev.mmio, 0x282C, 0);
+        e_w32(dev.mmio, 0x5000, (1u << 8) | (1u << 9));
+        if (dev.i82580) e_w32(dev.mmio, kCtrlExt, e_r32(dev.mmio, kCtrlExt) | (1u << 28));
+        (void)e_r32(dev.mmio, 0x00C0);
+        if (dev.irq_claimed || (!dev.integrated && !dev.igb)) e_w32(dev.mmio, kIntrMask, (1u << 7) | (1u << 6) | (1u << 2));
+        return true;
+    };
     if (irq_claimed || (!integrated && !igb)) e_w32(d.mmio, kIntrMask, (1u << 7) | (1u << 6) | (1u << 2));
     return probe.done();
 }

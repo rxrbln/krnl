@@ -120,6 +120,16 @@ struct AgpGart {
 };
 static_assert(sizeof(AgpGart) == 48);
 
+// PCI runtime power management (PMCSR D0 <-> D3hot), owner or kCapSuper:
+// aux[0]=bdf, aux[1]=0 (D0), 3 (D3hot), or kPciPmQuery (returns current D-state 0..3).
+inline constexpr uint32_t kDevMapPciPm = 30;
+inline constexpr uint32_t kPciPmQuery  = 0xFFu;
+
+// Kernel-initiated power management actions sent to /dev/pm/<NN>-<name> endpoints
+// (IpcMsg: op=kWrite, client_id=0, file_offset=kPmAction*).
+inline constexpr uint64_t kPmActionSuspend = 1u;
+inline constexpr uint64_t kPmActionResume  = 2u;
+
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {
     uint32_t line;     // input of the interrupt controller

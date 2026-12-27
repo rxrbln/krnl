@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/klog.h"
+#include "common/pm_hook.h"
 #include "common/shm_map.h"
 #include "snd-srv/card.h"
 #include "snd-srv/fm.h"
@@ -54,6 +56,7 @@ private:
     snd::Fm _fm{};
     snd::Midi _midi{};
     usr::Vec<Endpoint> _endpoints{};
+    usr::PmHook _pm{};
     uint32_t _seq_card = 0, _seq_events = 0;
 };
 
@@ -90,6 +93,7 @@ bool Server::init() {
     if (_midi.available()) serve(Node::kMidi);
     if (_endpoints.empty()) return false;
     serve(Node::kSeq);
+    (void)_pm.init(_ring, "20-snd");
     return true;
 }
 
@@ -158,8 +162,14 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     else if (char* const shm = _shm.map(_ring, msg.shm_id, 0)) buf = shm + msg.shm_offset;
     if (!msg.shm_id && msg.len > sizeof(msg.data)) buf = nullptr;
     snd::Card& card = _cards[e.card];
-    if (e.node == Node::kPcm) return pcm(card, msg, buf);
-    if (e.node == Node::kCapture) return card.capture(_ring, msg, buf);
+    if (e.node == Node::kPcm) {
+        if (op != abi::OpCode::kClose) card.wake(_ring);
+        return pcm(card, msg, buf);
+    }
+    if (e.node == Node::kCapture) {
+        if (op != abi::OpCode::kClose) card.wake(_ring);
+        return card.capture(_ring, msg, buf);
+    }
     if (e.node == Node::kOpl3 && op == abi::OpCode::kOpen) return _fm.open();
     if (e.node == Node::kOpl3 && op == abi::OpCode::kClose) return _fm.close(msg.fid), 0;
     if (e.node == Node::kMidi && op == abi::OpCode::kOpen) return _midi.open();
@@ -171,8 +181,10 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     }
     if (op != abi::OpCode::kWrite) return abi::kErrInval;
     switch (e.node) {
-    case Node::kControl: return card.control(_ring, buf, msg.len, abi::client_root(msg));
-    case Node::kSeq: return seq(buf, msg.len);
+    case Node::kControl: card.wake(_ring); return card.control(_ring, buf, msg.len, abi::client_root(msg));
+    case Node::kSeq:
+        if (_seq_card < _card_count) _cards[_seq_card].wake(_ring);
+        return seq(buf, msg.len);
     case Node::kOpl3: return _fm.write(msg.fid, buf, msg.len);
     case Node::kMidi: return _midi.write(msg.fid, reinterpret_cast<const uint8_t*>(buf), msg.len);
     default: return abi::kErrInval;
@@ -191,6 +203,20 @@ void Server::run() {
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 256);
         if (wait) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = wait;
         if (usr::ipc_recv(_ring, recv) <= 0) continue;
+        if (_pm.handle(
+                _ring, msg,
+                [this]() -> int32_t {
+                    for (size_t i = 0; i < _card_count; ++i) _cards[i].suspend(_ring, false);
+                    usr::KlogLine(_ring).s("snd-srv: pm suspended");
+                    return abi::kErrOk;
+                },
+                [this]() -> int32_t {
+                    for (size_t i = 0; i < _card_count; ++i) _cards[i].resume(_ring);
+                    usr::KlogLine(_ring).s("snd-srv: pm resumed");
+                    return abi::kErrOk;
+                })) {
+            continue;
+        }
         for (const Endpoint& e : _endpoints) {
             if (e.handle != static_cast<int32_t>(msg.reserved & 0xFFFFu)) continue;
             const int32_t status = answer(e, msg);

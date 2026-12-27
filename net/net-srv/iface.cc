@@ -541,6 +541,24 @@ void iface_set_up(Iface* ifc, bool up) {
             for (Iface* port : ifc->bond->ports) lacp_withdraw(port);
     }
     ifc->up = up;
+    if (ifc->nic && ifc->nic->bus == NicBus::kPci && ifc->nic->suspend && ifc->nic->resume) {
+        if (!up && !ifc->nic->pm_suspended) {
+            ifc->nic->suspend(ifc->nic, g_ring);
+            const int32_t rc = usr::pci_set_power_state(g_ring, ifc->nic->unit, 3u);
+            if (rc == 0) {
+                ifc->nic->pm_suspended = true;
+                usr::KlogLine(g_ring).s("net-srv: ").s(ifc->name).s(" runtime suspend (D3hot)");
+            } else {
+                (void)ifc->nic->resume(ifc->nic, g_ring);
+            }
+        } else if (up && ifc->nic->pm_suspended) {
+            (void)usr::pci_set_power_state(g_ring, ifc->nic->unit, 0u);
+            (void)ifc->nic->resume(ifc->nic, g_ring);
+            ifc->nic->pm_suspended = false;
+            ifc->link_at = g_now;
+            usr::KlogLine(g_ring).s("net-srv: ").s(ifc->name).s(" runtime resume (D0)");
+        }
+    }
     if (ifc->bond && ifc->bond->lacp) lacp_update(ifc);
     link_changed(ifc);
 }
@@ -557,13 +575,13 @@ void ifaces_timers() {
     check_hotplug();
     for (Iface* i : g_ifaces) {
         if (!i->ether()) continue;
-        if (i->nic && i->nic->wifi && i->nic->wifi->tick) {
+        if (i->nic && !i->nic->pm_suspended && i->nic->wifi && i->nic->wifi->tick) {
             const uint32_t next = i->nic->wifi->tick(i->nic, g_ring, g_now);
             if (next) wake_at(g_now + next);
             if (i->nic->link_up && i->nic->link_up(i->nic) != i->link) i->link_at = g_now;
             if (!i->link) __builtin_memcpy(i->mac, i->nic->mac, 6); // firmware that starts later tells its address then
         }
-        if (i->nic && !i->bond) check_link(i);
+        if (i->nic && !i->nic->pm_suspended && !i->bond) check_link(i);
         else if (i->bond && i->bond->lacp) lacp_update(i);
         addr_timers(i);
         if (!i->online()) continue;
@@ -582,13 +600,13 @@ void ifaces_timers() {
 
 bool poll_all() {
     bool more = false;
-    for (Iface* i : g_ifaces) if (i->nic && !i->bond) more |= poll_nic(i);
+    for (Iface* i : g_ifaces) if (i->nic && !i->nic->pm_suspended && !i->bond) more |= poll_nic(i);
     return poll_loopback() || more;
 }
 
 void tx_kick_all() {
     for (Iface* i : g_ifaces)
-        if (i->nic && i->nic->tx_kick) i->nic->tx_kick(i->nic);
+        if (i->nic && !i->nic->pm_suspended && i->nic->tx_kick) i->nic->tx_kick(i->nic);
 }
 
 bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
@@ -597,7 +615,7 @@ bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
     uint32_t seen = 0;
     for (const Iface* i : g_ifaces) {
         NicDev* nic = i->nic;
-        if (!nic || i->bond) continue;
+        if (!nic || nic->pm_suspended || i->bond) continue;
         if (nic->tx_poll) nic->tx_poll(nic);
         // Acknowledge before looking, so a frame that lands afterwards raises a new interrupt.
         if (nic->irq_id && nic->ack_irq) nic->ack_irq(nic);
@@ -613,7 +631,7 @@ bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
         }
     }
     nic_mb();
-    for (const Iface* i : g_ifaces) pending |= i->nic && i->nic->rx_has_pending && i->nic->rx_has_pending(i->nic);
+    for (const Iface* i : g_ifaces) pending |= i->nic && !i->nic->pm_suspended && i->nic->rx_has_pending && i->nic->rx_has_pending(i->nic);
     if (pending || hot) {
         recv.op_flags = abi::kIpcRecvNoWait;
         if (hot && !pending) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
@@ -632,7 +650,7 @@ void note_wakeup(bool expired, uint32_t timeout) {
     nic_mb();
     for (const Iface* i : g_ifaces) {
         NicDev* nic = i->nic;
-        if (!nic || !nic->irq_id || !nic->rx_has_pending || !nic->rx_has_pending(nic)) continue;
+        if (!nic || nic->pm_suspended || !nic->irq_id || !nic->rx_has_pending || !nic->rx_has_pending(nic)) continue;
         if (expired) {
             ++nic->irq_timeouts;
             nic->irq_wait_broken = ++nic->irq_silent >= 3; // the line does not fire: poll

@@ -315,7 +315,7 @@ bool is_usb_class(const char* line, size_t len) {
     return false;
 }
 
-bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location, uint32_t pci = 0) {
+bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location, uint32_t pci = 0, uint32_t pci_bdf = 0) {
     Host* h = hcd ? usr::make<Host>() : nullptr;
     if (!h || !h->connected.resize(hcd->num_ports)) {
         if (hcd) hcd->stop(hcd);
@@ -325,6 +325,7 @@ bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location, uint32_t pc
     for (uint8_t& c : h->connected) c = 0u;
     h->hcd = hcd;
     h->pci = pci;
+    h->pci_bdf = pci_bdf;
     if (hcd->irq_enable && irq) (void)hcd->irq_enable(hcd, irq);
     Host** end = &g_hosts;
     while (*end) {
@@ -363,7 +364,7 @@ void add_host(uint32_t bdf, uint32_t pid, bool added = false) {
                 : info.prog_if == kProgIfOhci ? probe_ohci_pci(g_ring, info)
                 : info.prog_if == kProgIfUhci ? probe_uhci_pci(g_ring, info) : nullptr;
     const bool removable = added || (info.vendor == 0x8086 && info.device == 0x15d4);
-    if (!add_controller(hcd, info.irq, row, removable ? bdf + 1u : 0u)) {
+    if (!add_controller(hcd, info.irq, row, removable ? bdf + 1u : 0u, bdf + 1u)) {
         (void)usr::pci_unbind(g_ring, row);
         return;
     }
@@ -382,12 +383,7 @@ void platform_hosts(uint32_t kind) {
     }, kind);
 }
 
-} // namespace
-
-void hosts_init(uint32_t pid) {
-    platform_hosts(abi::kPlatformEhci);
-    platform_hosts(abi::kPlatformOhci);
-    platform_hosts(abi::kPlatformDwc2);
+void hosts_init_pci(uint32_t pid) {
     usr::Vec<char> list;
     if (usr::read_all(g_ring, "/dev/pci", list)) {
         // EHCI first: it takes the shared ports and leaves slower devices to its companions.
@@ -401,6 +397,42 @@ void hosts_init(uint32_t pid) {
         }
     }
     if (g_hosts) usb_sleep_ms(g_ring, 100u); // devices show up after the ports have been powered
+}
+
+} // namespace
+
+void hosts_init(uint32_t pid) {
+    platform_hosts(abi::kPlatformEhci);
+    platform_hosts(abi::kPlatformOhci);
+    platform_hosts(abi::kPlatformDwc2);
+    hosts_init_pci(pid);
+}
+
+void hosts_suspend() {
+    for (Host** at = &g_hosts; *at;) {
+        Host* h = *at;
+        if (!h->pci_bdf) {
+            if (h->hcd->rest) h->hcd->rest(h->hcd);
+            at = &h->next;
+            continue;
+        }
+        const uint32_t bdf = h->pci_bdf - 1u;
+        char row[8];
+        usr::pci_format_bdf(row, bdf);
+        *at = h->next;
+        for (uint32_t p = 0; p < h->hcd->num_ports; ++p) {
+            if (Device* d = child(h, nullptr, static_cast<uint8_t>(p))) remove(d);
+        }
+        h->hcd->stop(h->hcd);
+        (void)usr::pci_set_power_state(g_ring, bdf, 3u);
+        (void)usr::pci_unbind(g_ring, row);
+        usr::destroy(h);
+    }
+}
+
+void hosts_resume(uint32_t pid) {
+    hosts_init_pci(pid);
+    hosts_check();
 }
 
 // The USB-C xHCI can disappear with the last cable. Retire its USB

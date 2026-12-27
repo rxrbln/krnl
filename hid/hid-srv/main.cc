@@ -9,6 +9,8 @@
 #include "common/open_files.h"
 #include "common/ready_files.h"
 #include "common/brightness.h"
+#include "common/klog.h"
+#include "common/pm_hook.h"
 #include "common/ring_client.h"
 #include "common/terminal_input.h"
 #include "drivers/hid_drv.h"
@@ -165,6 +167,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ep_js = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
             abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103), 0660, abi::kGidInput));
     }
+    usr::PmHook pm;
+    (void)pm.init(ring, "50-hid");
 
     usr::ReadyFiles polled;
     struct Reader { bool used = false; };
@@ -268,6 +272,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         polled.update(ring, events_of);
         const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
+        if (pm.handle(
+                ring, msg,
+                [&]() -> int32_t {
+                    state.held_key = {};
+                    usr::KlogLine(ring).s("hid-srv: pm suspended");
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t {
+                    if (drv && drv->resume) {
+                        drv->resume(drv, ring);
+                        if (drv->ps2_aux) start_pad(ring, sink);
+                    }
+                    if (have_panel) (void)panel(abi::kPanelWake);
+                    usr::KlogLine(ring).s("hid-srv: pm resumed");
+                    return abi::kErrOk;
+                })) {
+            continue;
+        }
         if (hw_poll) {
             drv->poll_hw(drv, ring, sink);
             forward_to_cons();

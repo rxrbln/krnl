@@ -5,6 +5,7 @@
 #include "abi/modinfo.h"
 #include "common/cmdline.h"
 #include "common/pci_client.h"
+#include "common/pm_hook.h"
 #include "common/read_all.h"
 #include "pnv_profile.h"
 #include "srv_internal.h"
@@ -739,6 +740,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         char path[32];
         ep_audio = serve(path, usr::fmt_append(path, 0, "%s/audio", fb_dir), 0, 109);
     }
+    usr::PmHook pm;
+    {
+        char pm_name[24];
+        usr::fmt_append(pm_name, 0, "10-gpu%u", card);
+        (void)pm.init(ring, pm_name);
+    }
+    uint32_t pm_saved_w = 0, pm_saved_h = 0, pm_saved_depth = 0, pm_saved_scanout = 0;
     if (ep_ctl < 0 || ep_data < 0 || ep_modes < 0 || ep_edid < 0 || ep_drm < 0)
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
     {
@@ -824,6 +832,45 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         lost_watch(dev);
         if (r <= 0) continue;
+        if (pm.handle(
+                ring, msg,
+                [&]() -> int32_t {
+                    if (dev) {
+                        pm_saved_w = dev->width;
+                        pm_saved_h = dev->height;
+                        pm_saved_depth = dev->depth();
+                        pm_saved_scanout = g_scanout;
+                        if (g_flip.client) finish_flip(dev);
+                        if (dev->hw_wait_idle && !dev->hw_lost) dev->hw_wait_idle(dev);
+                        audio.stop();
+                        if (dev->power_deadline_us && dev->hw_power_timeout && !dev->hw_lost) {
+                            dev->power_deadline_us = 0;
+                            dev->hw_power_timeout(dev);
+                        }
+                        if (dev->hw_suspend) (void)dev->hw_suspend(dev);
+                        else if (dev->hw_rest) (void)dev->hw_rest(dev);
+                    }
+                    cons_log(ring, "pm: suspended", nullptr, nullptr, 0, "");
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t {
+                    if (scope.bdf != fb::kAnyPci) (void)usr::pci_set_power_state(ring, scope.bdf, 0u);
+                    if (dev) {
+                        if (dev->hw_resume) {
+                            (void)dev->hw_resume(dev);
+                        } else if (dev->hw_set_mode && pm_saved_w && pm_saved_h) {
+                            (void)set_mode(dev, pm_saved_w, pm_saved_h, pm_saved_depth);
+                            if (pm_saved_scanout != 0u) (void)set_scanout(dev, pm_saved_scanout, true);
+                        } else if (dev->hw_set_scanout) {
+                            (void)dev->hw_set_scanout(dev, pm_saved_scanout, true);
+                        }
+                        audio.publish(dev);
+                    }
+                    cons_log(ring, "pm: resumed", nullptr, nullptr, 0, "");
+                    return abi::kErrOk;
+                })) {
+            continue;
+        }
         awake = true;
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);

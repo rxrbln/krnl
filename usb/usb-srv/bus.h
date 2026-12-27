@@ -18,7 +18,8 @@ struct Host {
     Host*    next = nullptr;
     UsbHcd*  hcd = nullptr;
     uint32_t number = 0;
-    uint32_t pci = 0; // BDF + 1 for a removable controller
+    uint32_t pci = 0;     // BDF + 1 for a removable controller
+    uint32_t pci_bdf = 0; // BDF + 1 for any PCI host controller (for PM suspend/resume)
     uint32_t used[4]{1u, 0, 0, 0};   // device addresses
     usr::Vec<uint8_t> connected{};   // per root port
     bool     irq_seen = false;       // its interrupt has arrived at least once
@@ -62,6 +63,8 @@ uint32_t now_ms();
 
 // Takes over every host controller that no process owns.
 void hosts_init(uint32_t pid);
+void hosts_suspend();
+void hosts_resume(uint32_t pid);
 bool hosts_rescan(uint32_t pid);
 // Attaches and removes devices after changes on root ports and hubs.
 bool hosts_changed();

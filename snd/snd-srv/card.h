@@ -44,6 +44,10 @@ public:
     size_t status(char* out, size_t room) const;
     int32_t control(abi::IoRing& ring, const char* p, size_t n, bool root);
     int32_t capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf); // a read without samples is answered by tick()
+    void suspend(abi::IoRing& ring, bool runtime = false);
+    void resume(abi::IoRing& ring);
+    void wake(abi::IoRing& ring);
+    bool suspended() const { return _suspended; }
 
     SndDev* drv = nullptr;
 
@@ -69,6 +73,8 @@ private:
     void answer_reading(abi::IoRing& ring, int32_t status);
     uint64_t _frames = 0, _recorded = 0, _poll_due_us = 0;
     uint32_t _poll_ms = 0;
+    bool _suspended = false, _pm_unsupported = false;
+    uint64_t _idle_since_us = 0;
 };
 
 } // namespace snd

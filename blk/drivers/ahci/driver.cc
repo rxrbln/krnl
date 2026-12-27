@@ -412,6 +412,30 @@ void ahci_release(BlkDev* self, abi::IoRing& ring) {
     usr::destroy(d);
 }
 
+void ahci_suspend(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    if (!d->port) return;
+    (void)ahci_sync(self, ring);
+    a_w32(d->port + 0x14, 0u);
+    (void)ahci_stop_port(d->port, ring);
+    a_w32(d->port + 0x10, 0xFFFFFFFFu);
+    a_w32(d->abar + 0x08, 1u << d->index);
+}
+
+bool ahci_resume(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    if (!d->port) return false;
+    a_w32(d->abar + 0x04, a_r32(d->abar + 0x04) | (1u << 31) | (1u << 1)); // GHC.AE | GHC.IE
+    usr::pci_dma_on(ring, d->base.pci_bdf);
+    (void)ahci_stop_port(d->port, ring);
+    if (!ahci_configure(*d, ring)) return false;
+    (void)wait_done(ring, nullptr, 1000u, [&] { return ahci_port_link_active(d->port); });
+    a_w32(d->port + 0x30, 0xFFFFFFFFu);
+    a_w32(d->port + 0x10, 0xFFFFFFFFu);
+    d->changed = false;
+    return ahci_start_port(*d, ring);
+}
+
 bool ahci_configure(AhciDev& d, abi::IoRing& ring) {
     // Empty sockets need no DMA memory until a drive appears.
     if (!d.mem.bytes && !d.mem.alloc(ring, 8192, d.base.dma32 ? kDma32 : 0u)) return false;
@@ -471,6 +495,8 @@ bool ahci_attach(abi::IoRing& ring, AhciDev& d, bool active, bool is_atapi) {
     d.base.io_direct_batch = ahci_io_direct_batch;
     d.base.io_direct_sg = ahci_io_direct_sg;
     d.base.sync = ahci_sync;
+    d.base.suspend = ahci_suspend;
+    d.base.resume = ahci_resume;
     return true;
 }
 

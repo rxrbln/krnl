@@ -349,6 +349,9 @@ struct PciDevice {
     uint8_t  prog_if;
     uint8_t  rev;
     uint8_t  caps_ptr;
+    uint8_t  pm_cap;
+    uint8_t  pm_state;
+    bool     pm_saved_valid;
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
@@ -357,6 +360,10 @@ struct PciDevice {
     uint8_t  hdr_type;
     uint8_t  pcie_cap;
     uint16_t rebar_cap;
+    uint16_t pm_saved_cmd;
+    uint32_t pm_saved_hdr;
+    uint32_t pm_saved_irq;
+    uint32_t pm_saved_msi[4];
     int32_t  parent;   // g_pci_devs index of the upstream bridge (-1 = root bus)
     kern::pci::Bar bars[abi::kPciNumBars];
     uint32_t owner_pid;
@@ -1246,6 +1253,9 @@ bool alloc_msi(hal::MsiRoute* out);
 void msi_set_masked(IrqLine& line, bool masked);
 void msi_record(const PciDevice& d, uint32_t irq, MsiMask kind, uint16_t reg, volatile uint32_t* msix_ctrl);
 bool pci_configure_msi(PciDevice& d);
+int32_t pci_set_power_state(PciDevice& d, uint8_t state);
+void pci_refresh_pm_states();
+void pm_s3_on_task_exit(uint32_t slot);
 void pci_release_usb_msi(PciDevice& d, Task& owner);
 bool pci_range_busy(void* ctx, uint32_t bar, uint64_t base, uint64_t size);
 void fmt_size(kern::String& out, uint64_t bytes);

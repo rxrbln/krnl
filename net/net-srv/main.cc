@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/klog.h"
 #include "common/lru_cache.h"
+#include "common/pci_client.h"
+#include "common/pm_hook.h"
 #include "common/random.h"
 #include "common/stop.h"
 #include "net.h"
@@ -52,6 +55,47 @@ void run_timers() {
 
 [[noreturn]] void serve() {
     (void)usr::take_stop_requests(g_ring);
+    usr::PmHook pm;
+    (void)pm.init(g_ring, "30-net");
+    auto handle_msg = [&](abi::IpcMsg& msg) {
+        if (pm.handle(
+                g_ring, msg,
+                [&]() -> int32_t {
+                    for (Iface* ifc : g_ifaces) {
+                        if (!ifc || !ifc->nic || ifc->nic->pm_suspended) continue;
+                        if (ifc->nic->suspend) {
+                            ifc->nic->suspend(ifc->nic, g_ring);
+                            if (ifc->nic->bus == NicBus::kPci) {
+                                (void)usr::pci_set_power_state(g_ring, ifc->nic->unit, 3u);
+                            }
+                            ifc->nic->pm_suspended = true;
+                        }
+                    }
+                    usr::KlogLine(g_ring).s("net-srv: pm suspended");
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t {
+                    for (Iface* ifc : g_ifaces) {
+                        if (!ifc || !ifc->nic) continue;
+                        if (ifc->nic->bus == NicBus::kPci && ifc->up) {
+                            (void)usr::pci_set_power_state(g_ring, ifc->nic->unit, 0u);
+                        }
+                        if (ifc->up && ifc->nic->resume) {
+                            (void)ifc->nic->resume(ifc->nic, g_ring);
+                            ifc->nic->pm_suspended = false;
+                            ifc->link_at = g_now;
+                        } else if (!ifc->up && ifc->nic->pm_suspended && ifc->nic->bus == NicBus::kPci) {
+                            // Keep administratively downed NIC parked in D3hot across S3 wake.
+                            (void)usr::pci_set_power_state(g_ring, ifc->nic->unit, 3u);
+                        }
+                    }
+                    usr::KlogLine(g_ring).s("net-srv: pm resumed");
+                    return abi::kErrOk;
+                })) {
+            return;
+        }
+        files_message(msg);
+    };
     bool more = true;
     for (;;) {
         if (usr::stop_requested()) {
@@ -74,10 +118,10 @@ void run_timers() {
         if (blocking && !(recv.op_flags & abi::kIpcRecvWakeFutex)) usr::stop_ends_wait(recv);
         const int32_t r = usr::ipc_recv(g_ring, recv);
         if (r > 0) {
-            files_message(msg);
+            handle_msg(msg);
             abi::Sqe drain = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), abi::kIpcRecvNoWait, 0);
             for (uint32_t i = 0; i < 15u && usr::ipc_recv(g_ring, drain) > 0; ++i) {
-                files_message(msg);
+                handle_msg(msg);
             }
             tcp_flush();
             tx_kick_all();

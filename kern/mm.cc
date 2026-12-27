@@ -516,6 +516,19 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     }
     if (sqe.op_flags == abi::kDevMapPciDmaKeep) return set_dma_keep(*t, sqe);
     if (sqe.op_flags == abi::kDevMapAgpGart) return agp_gart_op(t, sqe);
+    if (sqe.op_flags == abi::kDevMapPciPm) {
+        const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
+        const uint32_t want = static_cast<uint32_t>(sqe.aux[1]);
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+            PciDevice& d = g_pci_devs[i];
+            if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+            if ((t->caps & abi::kCapSuper) == 0 && d.owner_pid != t->pid && d.dma_pid != t->pid) return abi::kErrPerm;
+            if (want == abi::kPciPmQuery) return d.pm_cap >= 0x40u ? static_cast<int32_t>(d.pm_state) : abi::kErrNotImpl;
+            if (want > 3u) return abi::kErrInval;
+            return pci_set_power_state(d, static_cast<uint8_t>(want));
+        }
+        return abi::kErrNoEnt;
+    }
     if (sqe.op_flags == abi::kDevMapPciCfgWrite) {
         // Owner-only masked write32 to the device-specific config region (no header/BAR access).
         abi::PciCfgWrite w{};
@@ -674,21 +687,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                             if (cap == 0xFFFFFFFFu) break;
                             const uint8_t cid = static_cast<uint8_t>(cap & 0xFFu);
                             if (cid == 0x01u) {
-                                const uint32_t pmcsr = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(cp + 4u));
-                                if ((pmcsr & 0x03u) != 0u) {
-                                    const bool d3_reset = (pmcsr & 0x03u) == 0x03u && (pmcsr & (1u << 3)) == 0u;
-                                    g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(cp + 4u),
-                                                       (pmcsr & ~0x03u) | 0x8000u);
-                                    if (d3_reset) {
-                                        // PCI PM 1.2 §5.4.1: D3hot -> D0 with No_Soft_Reset=0 requires 10 ms recovery.
-                                        const uint64_t wait_ticks = (g_boot && g_boot->timer_freq_hz != 0)
-                                            ? (g_boot->timer_freq_hz / 100u) : 0u;
-                                        const uint64_t t0 = (g_hal->timer_now && wait_ticks != 0) ? g_hal->timer_now() : 0u;
-                                        for (uint32_t spin = 0; spin < 500000u; ++spin) {
-                                            if (wait_ticks != 0 && (g_hal->timer_now() - t0) >= wait_ticks) break;
-                                        }
-                                    }
-                                }
+                                (void)pci_set_power_state(g_pci_devs[i], 0u);
                             } else if (cid == 0x10u) {
                                 const uint32_t devctl = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(cp + 8u));
                                 if ((devctl & (1u << 11)) != 0u) {

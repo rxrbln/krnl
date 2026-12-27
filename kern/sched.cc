@@ -698,6 +698,7 @@ void deliver_pending_signal(Task& t) {
 void finish_exit(Task& p) {
     if (!p.exiting || p.state != TaskState::kTransition || p.threads != 0) return;
     if (p.running_on_cpu != -1 && p.running_on_cpu != static_cast<int32_t>(current_cpu())) return;
+    pm_s3_on_task_exit(p.slot);
     cleanup_task_services(p.slot, false);
     end_hold(p);
     close_task_fds(p);
@@ -2948,6 +2949,7 @@ int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched
     start_ticks(bsp);
     if (rc == 0) {
         ++g_s3_count;
+        pci_refresh_pm_states();
         if (g_hal->rtc_unix_secs) {
             const uint64_t rtc = g_hal->rtc_unix_secs();
             const uint64_t elapsed = g_timer_ticks / 100u;

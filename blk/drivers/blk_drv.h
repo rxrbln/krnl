@@ -134,6 +134,9 @@ struct BlkDev {
     void (*media_look)(BlkDev* self, abi::IoRing& ring) = nullptr;
     // Stops the controller and frees the instance with its memory. Without it the disk stays attached.
     void (*release)(BlkDev* self, abi::IoRing& ring) = nullptr;
+    // Optional system S3 suspend/resume hooks (quiesce DMA on suspend, re-init rings on resume).
+    void (*suspend)(BlkDev* self, abi::IoRing& ring) = nullptr;
+    bool (*resume)(BlkDev* self, abi::IoRing& ring) = nullptr;
 };
 
 constexpr uint64_t kDma32 = uint64_t{1} << 32; // limit for devices with 32-bit addresses

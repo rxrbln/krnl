@@ -151,6 +151,9 @@ struct FbDev {
     bool (*hw_set)(FbDev* self, const char* key, size_t len, uint32_t value) = nullptr;
     // Optional: no request came for a while, the driver may save power. False while the GPU still works: called again later.
     bool (*hw_rest)(FbDev* self) = nullptr;
+    // Optional system S3 suspend/resume hooks (if null, gpu-srv idles, stops audio, and re-runs set_mode on resume).
+    bool (*hw_suspend)(FbDev* self) = nullptr;
+    bool (*hw_resume)(FbDev* self) = nullptr;
     // One-shot power deadline, independent of unrelated client traffic.
     // Set to zero to cancel. The server clears it before calling the driver.
     uint64_t power_deadline_us = 0;

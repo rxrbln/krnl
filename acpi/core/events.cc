@@ -93,6 +93,20 @@ bool Events::enable() {
     return !gpes_.failed();
 }
 
+void Events::resume() {
+    (void)take_hardware();
+    for (const Block& b : f_.gpe) {
+        for (uint32_t i = 0; i < b.len / 2; ++i) write(b, b.len / 2 + i, 1, 0), write(b, i, 1, 0xFF);
+    }
+    for (const Gpe& g : gpes_) set_gpe(g.number, true);
+    const uint32_t on = (f_.fixed_power_button() ? kPowerButton : 0) | (f_.fixed_sleep_button() ? kSleepButton : 0);
+    for (const Block& b : f_.pm1_event) {
+        if (!b.len) continue;
+        write(b, 0, 2, kPowerButton | kSleepButton);
+        write(b, b.len / 2, 2, on);
+    }
+}
+
 bool Events::fixed() {
     uint32_t hit = 0;
     for (const Block& b : f_.pm1_event) {

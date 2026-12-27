@@ -20,6 +20,7 @@ public:
     bool take_hardware(); // from the firmware: the OS gets the events from here on
     void (*after_query)(uint8_t query, const char* error) = nullptr;
     bool enable();        // finds the handlers and turns their events on
+    void resume();        // re-enables GPEs and fixed button events after S3 wake
     void handle();        // after an SCI: everything that is pending
     uint32_t count() const { return static_cast<uint32_t>(gpes_.size()); }
 

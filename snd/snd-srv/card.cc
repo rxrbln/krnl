@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "snd-srv/card.h"
+#include "common/klog.h"
+#include "common/pci_client.h"
 
 namespace snd {
 
@@ -96,6 +98,7 @@ void Card::fail(abi::IoRing& ring, Output& o) {
 bool Card::beep(abi::IoRing& ring, uint32_t hz, uint32_t ms) { return _tones.add(hz, ms) && (_tones.playing || mix_in(ring, _tones)); }
 
 uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
+    if (_suspended) return 0u;
     uint32_t wait = 0u;
     if (drv->poll) {
         if (now >= _poll_due_us) {
@@ -136,7 +139,60 @@ uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
         if (got || (!drv->stop_capture && now > _reading.since_us + kGiveUpMs * 1000u)) answer_reading(ring, got);
         else wait = kLookMs;
     }
+    // Runtime PCI PM: park idle PCI audio controllers in D3hot after 5 s with no open streams.
+    constexpr uint64_t kIdleSuspendUs = 5'000'000u;
+    if (drv->pci_bdf != SndDev::kNoPci && drv->resume && !_pm_unsupported && !active && _streams.empty() && !_capture_open && !_reading.pending && !_tones.playing) {
+        if (_idle_since_us == 0u) _idle_since_us = now;
+        if (now - _idle_since_us >= kIdleSuspendUs) {
+            suspend(ring, true);
+            return 0u;
+        }
+        const uint32_t rem = static_cast<uint32_t>((kIdleSuspendUs - (now - _idle_since_us) + 999u) / 1000u);
+        if (!wait || rem < wait) wait = rem ? rem : 1u;
+    } else {
+        _idle_since_us = 0u;
+    }
     return active && (!wait || wait > Output::kTickMs) ? Output::kTickMs : wait;
+}
+
+void Card::suspend(abi::IoRing& ring, bool runtime) {
+    if (_suspended) return;
+    for (Output* o : _outputs) {
+        if (!o->free()) (void)o->stop(ring);
+    }
+    if (_capture_open && drv->stop_capture) drv->stop_capture(drv, ring);
+    if (drv->suspend) drv->suspend(drv, ring);
+    if (drv->pci_bdf != SndDev::kNoPci) {
+        const int32_t rc = usr::pci_set_power_state(ring, drv->pci_bdf, 3u);
+        if (runtime && rc != 0) {
+            if (rc == abi::kErrNotImpl) _pm_unsupported = true;
+            if (drv->resume) (void)drv->resume(drv, ring);
+            _idle_since_us = 0u;
+            return;
+        }
+    }
+    _suspended = true;
+    _idle_since_us = 0u;
+    if (runtime) {
+        usr::KlogLine(ring).s("snd-srv: card").u(_index).s(" runtime suspend (D3hot)");
+    }
+}
+
+void Card::resume(abi::IoRing& ring) {
+    if (drv->pci_bdf != SndDev::kNoPci) {
+        (void)usr::pci_set_power_state(ring, drv->pci_bdf, 0u);
+    }
+    if (drv->resume) (void)drv->resume(drv, ring);
+    if (drv->set_volume) drv->set_volume(drv, _mute ? 0u : static_cast<uint8_t>(_volume));
+    _suspended = false;
+    _idle_since_us = 0u;
+    _poll_due_us = 0u;
+}
+
+void Card::wake(abi::IoRing& ring) {
+    if (!_suspended) return;
+    resume(ring);
+    usr::KlogLine(ring).s("snd-srv: card").u(_index).s(" runtime resume (D0)");
 }
 
 // --- Control ---
@@ -206,6 +262,7 @@ size_t Card::status(char* out, size_t room) const {
                             drv->hw_present ? 1u : 0u, drv->sample_rate, static_cast<unsigned>(drv->channels), static_cast<unsigned>(drv->bits), _volume, _mute ? 1u : 0u,
                             static_cast<unsigned>(_outputs.size()), open, direct, mixed - direct, drv->underruns + underruns, static_cast<unsigned>(_frames), drv->read_pcm ? 1u : 0u);
     if (drv->read_pcm) p = usr::fmt_append(out, room, p, " rec_frames=%u", static_cast<unsigned>(_recorded));
+    if (drv->pci_bdf != SndDev::kNoPci) p = usr::fmt_append(out, room, p, " pm=%s", _suspended ? "D3" : "D0");
     p = usr::fmt_append(out, room, p, "\n");
     if (!drv->inputs.empty()) {
         p = usr::fmt_append(out, room, p, "capture=48000/2/16 input=%u boost_db=%u", static_cast<unsigned>(drv->input), static_cast<unsigned>(drv->boost_db));

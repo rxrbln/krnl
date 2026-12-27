@@ -261,10 +261,13 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
             d.msi_cap       = 0;
             d.msix_cap      = 0;
             d.msi_enabled   = 0;
+            d.pm_cap        = 0;
+            d.pm_state      = 0;
+            d.pm_saved_valid = false;
             d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
 
-            // Parse PCI capability list (MSI 0x05, MSI-X 0x11, and VirtIO-PCI Modern 0x09).
+            // Parse PCI capability list (PM 0x01, MSI 0x05, MSI-X 0x11, and VirtIO-PCI Modern 0x09).
             if (caps_ptr != 0) {
                 abi::VirtioPciCaps virtio[abi::kPciNumBars]{};
                 uint32_t types[abi::kPciNumBars]{}, all_types = 0;
@@ -274,7 +277,11 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
                     const uint8_t cap_id = static_cast<uint8_t>(w0 & 0xFFu);
                     const uint8_t next   = static_cast<uint8_t>((w0 >> 8) & 0xFCu);
                     const uint8_t cfg_ty = static_cast<uint8_t>((w0 >> 24) & 0xFFu);
-                    if (cap_id == abi::kPciCapIdExp) {
+                    if (cap_id == abi::kPciCapIdPm && d.pm_cap == 0) {
+                        d.pm_cap = cp;
+                        d.pm_state = static_cast<uint8_t>(
+                            g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 4u)) & 0x3u);
+                    } else if (cap_id == abi::kPciCapIdExp) {
                         d.pcie_cap = cp;
                     } else if (cap_id == abi::kPciCapIdMsi) {
                         d.msi_cap = cp;
@@ -1042,6 +1049,100 @@ bool pci_has_intx_status(const PciDevice& d) {
     const uint32_t now = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd);
     return ((now ^ cmd) & abi::kPciCmdIntxOff) != 0;
+}
+
+int32_t pci_set_power_state(PciDevice& d, uint8_t state) {
+    if (state != 0u && state != 3u) return abi::kErrInval;
+    if (!g_hal || !g_hal->pci_read32 || !g_hal->pci_write32 || d.pm_cap < 0x40u) return abi::kErrNotImpl;
+    if (state == 3u && (d.hdr_type != 0u || d.cls == abi::kPciClassBridge)) return abi::kErrPerm;
+    const uint8_t pmcsr_reg = static_cast<uint8_t>(d.pm_cap + 4u);
+    const uint32_t pmcsr = g_hal->pci_read32(d.bus, d.slot, d.func, pmcsr_reg);
+    if (pmcsr == 0xFFFFFFFFu) return abi::kErrIo;
+    const uint8_t cur = static_cast<uint8_t>(pmcsr & 0x3u);
+    if (cur == state) {
+        d.pm_state = cur;
+        return abi::kErrOk;
+    }
+    if (state == 3u) {
+        const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+        d.pm_saved_cmd = static_cast<uint16_t>(cmd);
+        d.pm_saved_hdr = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegHeaderType);
+        d.pm_saved_irq = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegIrq);
+        if (d.msi_enabled && d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+            for (uint8_t k = 0; k < 4u; ++k) {
+                d.pm_saved_msi[k] = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + k * 4u));
+            }
+        }
+        d.pm_saved_valid = true;
+        // Stop bus-mastering DMA before entering D3hot.
+        if ((cmd & abi::kPciCmdBusMaster) != 0u) {
+            g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd & ~static_cast<uint32_t>(abi::kPciCmdBusMaster));
+        }
+        g_hal->pci_write32(d.bus, d.slot, d.func, pmcsr_reg, (pmcsr & ~0x8003u) | 0x3u);
+        d.pm_state = static_cast<uint8_t>(g_hal->pci_read32(d.bus, d.slot, d.func, pmcsr_reg) & 0x3u);
+        d.cmd = static_cast<uint16_t>(g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
+        return abi::kErrOk;
+    }
+    // D1/D2/D3hot -> D0
+    const bool d3_reset = (cur == 3u) && ((pmcsr & (1u << 3)) == 0u);
+    g_hal->pci_write32(d.bus, d.slot, d.func, pmcsr_reg, (pmcsr & ~0x03u) | 0x8000u);
+    if (cur == 3u) {
+        // PCI PM 1.2 §5.4.1: D3hot -> D0 requires up to 10 ms recovery time.
+        const uint64_t wait_ticks = (g_boot && g_boot->timer_freq_hz != 0) ? (g_boot->timer_freq_hz / 100u) : 0u;
+        const uint64_t t0 = (g_hal->timer_now && wait_ticks != 0) ? g_hal->timer_now() : 0u;
+        for (uint32_t spin = 0; spin < 500000u; ++spin) {
+            if (wait_ticks != 0 && (g_hal->timer_now() - t0) >= wait_ticks) break;
+            kern::cpu_relax();
+        }
+    }
+    // Restore any BAR cleared by a D3hot->D0 soft reset.
+    for (uint32_t bn = 0; bn < abi::kPciNumBars; ++bn) {
+        if (d.bars[bn].size == 0 || d.bars[bn].addr == 0) continue;
+        const bool is_io = (d.bars[bn].flags & abi::kPciBarIo) != 0u;
+        const bool is_64 = !is_io && (d.bars[bn].flags & abi::kPciBarMem64) != 0u && bn + 1u < abi::kPciNumBars;
+        const uint8_t reg = static_cast<uint8_t>(abi::kPciRegBar0 + bn * 4u);
+        const uint32_t cur_lo = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
+        const uint64_t cur_addr = is_io ? (cur_lo & ~0x3u)
+                                        : (static_cast<uint64_t>(cur_lo & ~0xFu) |
+                                           (is_64 ? (static_cast<uint64_t>(g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(reg + 4u))) << 32) : 0ULL));
+        if (cur_addr == 0u || d3_reset) {
+            g_hal->pci_write32(d.bus, d.slot, d.func, reg, static_cast<uint32_t>(d.bars[bn].addr));
+            if (is_64) {
+                g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(reg + 4u),
+                                   static_cast<uint32_t>(d.bars[bn].addr >> 32));
+            }
+        }
+        if (is_64) ++bn;
+    }
+    if (d.pm_saved_valid) {
+        if (d3_reset) {
+            g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegHeaderType, d.pm_saved_hdr);
+            g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegIrq, d.pm_saved_irq);
+            if (d.msi_enabled && d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+                for (uint8_t k = 1; k < 4u; ++k) {
+                    g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + k * 4u), d.pm_saved_msi[k]);
+                }
+                g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, d.pm_saved_msi[0]);
+            }
+        }
+        g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.pm_saved_cmd);
+        d.pm_saved_valid = false;
+    }
+    d.pm_state = static_cast<uint8_t>(g_hal->pci_read32(d.bus, d.slot, d.func, pmcsr_reg) & 0x3u);
+    d.cmd = static_cast<uint16_t>(g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
+    return abi::kErrOk;
+}
+
+void pci_refresh_pm_states() {
+    if (!g_hal || !g_hal->pci_read32) return;
+    for (PciDevice& d : g_pci_devs) {
+        if (d.pm_cap >= 0x40u) {
+            const uint32_t pmcsr = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.pm_cap + 4u));
+            d.pm_state = (pmcsr != 0xFFFFFFFFu) ? static_cast<uint8_t>(pmcsr & 0x3u) : 0u;
+            d.pm_saved_valid = false;
+        }
+        d.cmd = static_cast<uint16_t>(g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
+    }
 }
 
 bool irq_claimed(uint32_t irq) { return irq < g_irq_lines.size() && !g_irq_lines[irq].claims.empty(); }

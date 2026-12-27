@@ -209,6 +209,22 @@ inline bool pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint16_t off, 
     return ring_call(ring, q) == 0;
 }
 
+// Runtime PCI power management (PMCSR): d_state = 0 (D0) or 3 (D3hot).
+inline int32_t pci_set_power_state(abi::IoRing& ring, uint32_t bdf, uint8_t d_state) {
+    abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciPm, 120);
+    q.aux[0] = bdf;
+    q.aux[1] = d_state;
+    return ring_call(ring, q);
+}
+
+// Returns current PCI power state (0..3) or negative error if device lacks PM capability.
+inline int32_t pci_get_power_state(abi::IoRing& ring, uint32_t bdf) {
+    abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciPm, 121);
+    q.aux[0] = bdf;
+    q.aux[1] = abi::kPciPmQuery;
+    return ring_call(ring, q);
+}
+
 // Walks the PCI capability list and returns the config offset of `cap_id`, or 0 if not found.
 inline uint8_t pci_find_cap(abi::IoRing& ring, uint32_t bdf, uint8_t cap_id) {
     uint32_t v = 0;

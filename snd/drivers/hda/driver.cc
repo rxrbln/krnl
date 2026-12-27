@@ -134,6 +134,7 @@ struct CaptureRoute {
 };
 
 struct HdaDev : SndDev {
+    abi::PciDevInfo pinfo{};
     uintptr_t  mmio = 0;
     uintptr_t dsp = 0, pp = 0;
     bool array_running = false;
@@ -840,6 +841,7 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (abi::pci_bar_va(pinfo, 0) == 0 || !is_hda_pci(pinfo)) return nullptr;
     auto* d = usr::make<HdaDev>();
     if (!d) return nullptr;
+    d->pinfo = pinfo;
     d->mmio = abi::pci_bar_va(pinfo, 0);
     const char* const why = hda_start(d, ring, pinfo);
     if (!why && d->dsp && d->inputs.push({0, 0x10, true}))
@@ -870,6 +872,54 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->play_position = hda_position;
     if (d->amps.size()) d->set_volume = hda_set_volume; // else the server scales the samples
     d->poll       = hda_poll;
+    d->suspend = +[](SndDev* self, abi::IoRing& r) {
+        auto* hd = static_cast<HdaDev*>(self);
+        (void)hda_run(self, r, 0u, false);
+        if (hd->recording) capture_stop(self, r);
+        w32(hd->mmio, kHdaIntctl, 0u);
+        w8(hd->mmio, kHdaCorbCtl, 0u);
+        w8(hd->mmio, kHdaRirbCtl, 0u);
+        w32(hd->mmio, kHdaGctl, 0u);
+        (void)wait_bits(r, hd->mmio, kHdaGctl, 1u, 0u);
+    };
+    d->resume = +[](SndDev* self, abi::IoRing& r) -> bool {
+        auto* hd = static_cast<HdaDev*>(self);
+        for (const HdaConfig& c : kHdaConfig) {
+            if (c.vendor != hd->pinfo.vendor || (c.device && c.device != hd->pinfo.device)) continue;
+            abi::PciCfgWrite w{c.value, c.mask};
+            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 223);
+            q.aux[0] = abi::pci_encode_bdf(hd->pinfo.bus, hd->pinfo.slot, hd->pinfo.func), q.aux[1] = c.reg;
+            (void)usr::ring_call(r, q);
+        }
+        w16(hd->mmio, kHdaStatests, 0x7FFFu);
+        w32(hd->mmio, kHdaGctl, 0u);
+        if (!wait_bits(r, hd->mmio, kHdaGctl, 1u, 0u)) return false;
+        usr::sleep_ms(r, 1);
+        w32(hd->mmio, kHdaGctl, 1u);
+        if (!wait_bits(r, hd->mmio, kHdaGctl, 1u, 1u)) return false;
+        usr::pci_dma_on(r, hd->pinfo);
+        usr::sleep_ms(r, 2);
+        const uint16_t codecs = r16(hd->mmio, kHdaStatests) & 0x7FFFu;
+        if (!codecs) return false;
+        hd->corb_wp = hd->rirb_rp = 0;
+        start_command_rings(hd);
+        hd->amps.clear();
+        hd->dacs.clear();
+        hd->hp_pins.clear();
+        hd->spk_pins.clear();
+        hd->inputs.clear();
+        hd->routes.clear();
+        hd->outputs = 0;
+        bool ok = false;
+        for (uint8_t cad = 0; cad < 15u; ++cad) {
+            if ((codecs >> cad & 1u) && hda_setup_codec(hd, cad)) {
+                ok = stream_reset(r, hd->osd);
+                break;
+            }
+        }
+        if (ok && hd->amps.size()) hda_set_volume(self, hd->volume);
+        return ok;
+    };
     if (!d->inputs.empty() && !d->inputs.failed() && !d->routes.failed()) {
         d->read_pcm = capture_read;
         d->stop_capture = capture_stop;
