@@ -423,6 +423,23 @@ bool vblk_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t cou
     return true;
 }
 
+void vblk_suspend(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<VirtioBlkDev*>(self);
+    d->ready = false;
+    (void)d->stop(ring);
+}
+
+bool vblk_resume(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<VirtioBlkDev*>(self);
+    if (d->base.pci_bdf != kNoPci) usr::pci_dma_on(ring, d->base.pci_bdf);
+    for (uint32_t i = d->avail_off; i < d->buf_off; ++i) {
+        reinterpret_cast<volatile uint8_t*>(d->dma_va)[i] = 0;
+    }
+    d->avail_idx = 0;
+    d->ready = d->program();
+    return d->ready;
+}
+
 void vblk_release(BlkDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<VirtioBlkDev*>(self);
     if (d->mem.bytes && d->stop(ring)) d->mem.free(ring);
@@ -440,6 +457,8 @@ void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.io_direct_sg = vblk_io_direct_sg;
     d.base.io_direct_sg_batch = vblk_io_direct_sg_batch;
     if (d.has_discard) d.base.discard = vblk_discard;
+    d.base.suspend = vblk_suspend;
+    d.base.resume = vblk_resume;
     d.base.release = vblk_release;
     d.base.irq.claim(ring, irq);
 }
@@ -493,6 +512,7 @@ BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::P
     if (usr::mmio_r32(mmio_va + usr::kVirtioMmioMagic) == usr::kVirtioMagicVal) {
         ok = d->io.init_mmio_v2(mmio_va, 2u) && init_modern_or_mmio(*d, ring, nullptr);
     } else {
+        d->base.pci_bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         d->io.init_pci_legacy_mmio(mmio_va);
         ok = init_legacy(*d, ring, pinfo);
     }
@@ -507,6 +527,7 @@ BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     usr::init_heap(&ring);
     auto* d = usr::make<VirtioBlkDev>();
     if (!d) return nullptr;
+    d->base.pci_bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     bool ok = false;
     if (cap_va) {
         ok = d->io.init_pci_modern(pinfo, cap_va) && init_modern_or_mmio(*d, ring, &pinfo);

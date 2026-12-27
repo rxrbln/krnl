@@ -360,6 +360,18 @@ SdhciDev* attach_sdhci(abi::IoRing& ring, uintptr_t mmio_va, uint32_t base_hz = 
     sd->max_copy_bytes = 65536u;
     sd->read_sector = sdhci_read;
     sd->write_sector = sdhci_write;
+    sd->suspend = [](BlkDev* d, abi::IoRing&) {
+        auto* card = static_cast<SdhciDev*>(d);
+        card->reset_lines();
+        card->w32(kRegHostPwr, 0);
+    };
+    sd->resume = [](BlkDev* d, abi::IoRing& r) -> bool {
+        auto* card = static_cast<SdhciDev*>(d);
+        if (!card->inserted()) return true;
+        if (!card->init(r)) return false;
+        if (card->use_dma && card->pci_bdf != kNoPci) usr::pci_dma_on(r, card->pci_bdf);
+        return true;
+    };
     sd->release = [](BlkDev* d, abi::IoRing& r) {
         auto* card = static_cast<SdhciDev*>(d);
         if (card->use_dma) card->dma.free(r);
@@ -393,7 +405,10 @@ BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pci) {
     if (!abi::pci_bar_is_mem(pci, 0) || !abi::pci_bar_va(pci, 0)) return nullptr;
     const bool ricoh = pci.vendor == abi::kPciVendRicoh && pci.device == 0x0822u;
     SdhciDev* sd = attach_sdhci(ring, static_cast<uintptr_t>(abi::pci_bar_va(pci, 0)), 0, 0, ricoh);
-    if (sd && !ricoh) usr::pci_dma_on(ring, pci);
+    if (sd) {
+        sd->pci_bdf = abi::pci_encode_bdf(pci.bus, pci.slot, pci.func);
+        if (!ricoh) usr::pci_dma_on(ring, pci);
+    }
     return sd;
 }
 

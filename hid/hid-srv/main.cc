@@ -276,6 +276,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 ring, msg,
                 [&]() -> int32_t {
                     state.held_key = {};
+                    if (drv && drv->suspend) drv->suspend(drv, ring);
                     usr::KlogLine(ring).s("hid-srv: pm suspended");
                     return abi::kErrOk;
                 },

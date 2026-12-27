@@ -230,6 +230,37 @@ const char* start(VirtioSound* d, abi::IoRing& ring, const abi::PciDevInfo& pinf
     return d->outputs.empty() ? "no output" : nullptr;
 }
 
+void sound_suspend(SndDev* self, abi::IoRing& ring) {
+    auto* d = static_cast<VirtioSound*>(self);
+    for (uint32_t i = 0; i < d->outputs.size(); ++i) {
+        if (d->outputs[i].running) (void)sound_run(self, ring, i, false);
+    }
+    d->io.reset();
+}
+
+bool sound_resume(SndDev* self, abi::IoRing& ring) {
+    auto* d = static_cast<VirtioSound*>(self);
+    if (d->pci_bdf != 0u) usr::pci_dma_on(ring, d->pci_bdf);
+    d->io.reset();
+    if (!d->io.negotiate(0)) return false;
+    __builtin_memset(static_cast<void*>(&d->mem->control), 0, sizeof(QueueMem));
+    __builtin_memset(static_cast<void*>(&d->mem->tx), 0, sizeof(QueueMem));
+    d->control.next = d->control.seen = 0;
+    d->tx.next = d->tx.seen = 0;
+    for (auto& sl : d->slots) sl = {};
+    for (StreamState& s : d->outputs) {
+        s.running = false;
+        s.posted = 0;
+        s.pending = 0;
+    }
+    if (!set_queue(d, d->control, kVirtioSoundControl, &d->mem->control) ||
+        !set_queue(d, d->tx, kVirtioSoundTx, &d->mem->tx)) {
+        return false;
+    }
+    d->io.driver_ok();
+    return true;
+}
+
 } // namespace
 
 SndDev* probe_virtio_snd_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -248,8 +279,10 @@ SndDev* probe_virtio_snd_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     log.u(d->outputs.size()).s(" output streams");
     d->name = "virtio-snd", d->hw_present = true;
+    d->pci_bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d->streams = static_cast<uint32_t>(d->outputs.size());
     d->play_open = sound_open, d->play_run = sound_run, d->play_position = sound_position;
+    d->suspend = sound_suspend, d->resume = sound_resume;
     return d;
 }
 

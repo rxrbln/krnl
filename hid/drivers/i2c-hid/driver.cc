@@ -20,6 +20,7 @@ constexpr uint8_t kOpSetReport = 0x03u;
 constexpr uint8_t kOpSetPower  = 0x08u;
 
 constexpr uint8_t kPowerOn     = 0x00u;
+constexpr uint8_t kPowerSleep  = 0x01u;
 constexpr uint8_t kReportTypeFeature = 0x03u;
 
 constexpr uint16_t kHidDescLen     = 0x001Eu; // 30 bytes
@@ -351,6 +352,45 @@ void i2c_hid_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     }
 }
 
+void i2c_hid_suspend(HidDev* self, abi::IoRing&) {
+    auto* drv = reinterpret_cast<I2cHidDriver*>(self);
+    for (size_t i = 0; i < drv->count; ++i) {
+        I2cHidInst& inst = drv->devs[i];
+        if (!inst.active || !inst.client) continue;
+        (void)i2c_hid_send_cmd(*inst.client, inst.addr, inst.desc.command_register, kOpSetPower, kPowerSleep);
+    }
+}
+
+void i2c_hid_resume(HidDev* self, abi::IoRing& ring) {
+    auto* drv = reinterpret_cast<I2cHidDriver*>(self);
+    for (size_t i = 0; i < drv->count; ++i) {
+        I2cHidInst& inst = drv->devs[i];
+        if (!inst.active || !inst.client) continue;
+        (void)i2c_hid_send_cmd(*inst.client, inst.addr, inst.desc.command_register, kOpSetPower, kPowerOn);
+        delay_ms(ring, 2);
+        (void)i2c_hid_send_cmd(*inst.client, inst.addr, inst.desc.command_register, kOpReset, 0);
+        for (uint32_t t = 0; t < 10u; ++t) {
+            delay_ms(ring, 5);
+            uint8_t sentinel[2]{0xFFu, 0xFFu};
+            if (i2c_hid_read_raw(*inst.client, inst.addr, sentinel, 2) == 2 && sentinel[0] == 0u && sentinel[1] == 0u) break;
+        }
+        if (inst.input.touchpad()) {
+            uint8_t rid = 0;
+            uint8_t pay[64]{};
+            size_t pay_len = 0;
+            if (inst.input.ptp_mode_report(&rid, pay, sizeof(pay), &pay_len) &&
+                i2c_hid_set_feature(*inst.client, inst.addr, inst.desc, inst.input.map().numbered, rid, pay, pay_len)) {
+                inst.input.set_touchpad_active(true);
+                if (inst.input.ptp_selective_report(&rid, pay, sizeof(pay), &pay_len)) {
+                    (void)i2c_hid_set_feature(*inst.client, inst.addr, inst.desc, inst.input.map().numbered, rid, pay, pay_len);
+                }
+            }
+        }
+        inst.read_errs = 0;
+        inst.next_idle_read = 0;
+    }
+}
+
 } // namespace
 
 HidDev* probe_i2c_hid(abi::IoRing& ring) {
@@ -425,6 +465,8 @@ HidDev* probe_i2c_hid(abi::IoRing& ring) {
     g_i2c_hid.base.hw_present = true;
     g_i2c_hid.base.poll_ms    = 8u; // ~125 Hz smooth touchpad polling
     g_i2c_hid.base.poll_hw    = i2c_hid_poll_hw;
+    g_i2c_hid.base.suspend    = i2c_hid_suspend;
+    g_i2c_hid.base.resume     = i2c_hid_resume;
     return &g_i2c_hid.base;
 }
 

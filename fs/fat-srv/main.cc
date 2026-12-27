@@ -8,6 +8,7 @@
 #include "common/lru_cache.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
+#include "common/pm_hook.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "abi/endian.h"
@@ -1012,7 +1013,7 @@ int32_t rename_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
     usr::init_heap(&ring);
@@ -1033,15 +1034,33 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
         abi::kServeFsSpace | (args.rw ? 0u : abi::kServeReadOnly), 103);
     usr::set_serve_fstype(serve, fs.ex.fat ? "exfat" : "vfat");
-    const int32_t ep_root = usr::ring_call(ring, serve);
+    if (usr::ring_call(ring, serve) < 0) usr::exit(ring, 1);
+
+    usr::PmHook pm;
+    {
+        char pm_name[24]{};
+        size_t pn = usr::append_str(pm_name, 0, "05-fat-");
+        pn = usr::append_uint(pm_name, pn, static_cast<uint64_t>(task_id));
+        pm_name[pn] = '\0';
+        (void)pm.init(ring, pm_name);
+    }
 
     abi::IpcMsg msg;
     for (bool ending = false;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             static_cast<uint32_t>(ep_root),
+                                                             abi::kIpcRecvAny,
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 104));
         if (r <= 0) continue;
+        if (pm.handle(
+                ring, msg,
+                [&]() -> int32_t {
+                    if (args.rw) (void)fs.fsync_all();
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t { return abi::kErrOk; })) {
+            continue;
+        }
 
         int32_t reply_status = abi::kErrOk;
         const uint32_t op = msg.op;

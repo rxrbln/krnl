@@ -57,6 +57,7 @@ struct Rtl8139Nic {
     uint16_t rx_off = 0;
     uint32_t tx_cur = 0;
     bool     tx_in_flight[4]{};
+    bool     promisc = false;
     uint8_t  rx_copy[1600]{};
 };
 
@@ -168,7 +169,40 @@ int32_t rtl8139_set_promisc(NicDev* self, abi::IoRing&, bool on) {
     // consumer pointer also on hardware which retains the old position.
     d->rx_off = static_cast<uint16_t>((r16(d->mmio, kRegCapr) + 16u) % kRxRingBytes);
     const uint32_t after = r32(d->mmio, kRegRcr);
-    return after != ~0u && ((after & kRcrAllPhys) != 0) == on ? abi::kErrOk : abi::kErrIo;
+    const bool ok = after != ~0u && ((after & kRcrAllPhys) != 0) == on;
+    if (ok) d->promisc = on;
+    return ok ? abi::kErrOk : abi::kErrIo;
+}
+
+void rtl8139_suspend(NicDev* self, abi::IoRing&) {
+    auto* d = reinterpret_cast<Rtl8139Nic*>(self);
+    w16(d->mmio, kRegImr, 0u);
+    w8(d->mmio, kRegCmd, 0u);
+    w16(d->mmio, kRegIsr, 0xFFFFu);
+    nic_mb();
+}
+
+bool rtl8139_resume(NicDev* self, abi::IoRing&) {
+    auto* d = reinterpret_cast<Rtl8139Nic*>(self);
+    w8(d->mmio, kRegConfig1, 0x00u);
+    w8(d->mmio, kRegCmd, kCmdRst);
+    for (uint32_t i = 0; i < 100000u; ++i) {
+        if ((r8(d->mmio, kRegCmd) & kCmdRst) == 0u) break;
+    }
+    d->rx_off = 0;
+    d->tx_cur = 0;
+    for (bool& f : d->tx_in_flight) f = false;
+    w32(d->mmio, kRegRbStart, static_cast<uint32_t>(d->rx_pa));
+    w16(d->mmio, kRegImr, kIrqRok | kIrqTok | kIrqRxOverflow | kIrqFifoOver);
+    w32(d->mmio, kRegMar0, 0xFFFFFFFFu);
+    w32(d->mmio, kRegMar0 + 4, 0xFFFFFFFFu);
+    w32(d->mmio, kRegRcr, d->promisc ? (kRcrInit | kRcrAllPhys) : kRcrInit);
+    w32(d->mmio, kRegTcr, 0x03000700u);
+    w16(d->mmio, kRegCapr, 0xFFF0u);
+    w16(d->mmio, kRegIsr, 0xFFFFu);
+    w8(d->mmio, kRegCmd, kCmdRe | kCmdTe);
+    nic_mb();
+    return true;
 }
 
 bool rtl8139_link_up(NicDev* self) {
@@ -240,6 +274,8 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.ack_irq = rtl8139_ack_irq;
     d.base.set_promisc = rtl8139_set_promisc;
     d.base.link_up = rtl8139_link_up;
+    d.base.suspend = rtl8139_suspend;
+    d.base.resume = rtl8139_resume;
 
     nic_claim_irq(&d.base, ring, pinfo.irq);
     return probe.done();

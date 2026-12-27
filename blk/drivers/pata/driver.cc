@@ -506,6 +506,26 @@ bool is_fat_esp(PataDev* d, abi::IoRing& ring) {
     return (ptype == 0x04u || ptype == 0x06u || ptype == 0x0Bu || ptype == 0x0Cu || ptype == 0x0Eu);
 }
 
+void pata_suspend(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<PataDev*>(self);
+    (void)pata_sync(self, ring);
+    if (d->bm_base != 0u) outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
+    outb(d->ctrl_base, 0x02u);
+}
+
+bool pata_resume(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<PataDev*>(self);
+    outb(d->ctrl_base, 0x02u);
+    if (d->bm_base != 0u) {
+        outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
+        outb(static_cast<uint16_t>(d->bm_base + kBmSts), 0x06u);
+    }
+    outb(static_cast<uint16_t>(d->io_base + kAtaDrive), static_cast<uint8_t>(0xA0u | ((d->drive & 1u) << 4)));
+    ata_delay400(d->ctrl_base);
+    uint8_t st = 0;
+    return ata_wait_not_busy(ring, d->io_base, 2000u, &st);
+}
+
 } // namespace
 
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -597,6 +617,7 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     d.base.name            = d.dma_ok ? "pata-dma" : "pata-pio";
+    d.base.pci_bdf         = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.base.max_dma_bytes   = d.dma_ok ? 65536u : 4096u;
     d.base.read_sector     = pata_read_sector;
     d.base.write_sector    = pata_write_sector;
@@ -604,6 +625,8 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.io_direct_sg    = d.dma_ok ? pata_io_direct_sg : nullptr;
     d.base.dma32           = true;
     d.base.sync            = pata_sync;
+    d.base.suspend         = pata_suspend;
+    d.base.resume          = pata_resume;
     d.base.release         = pata_release;
     return &d.base;
 }

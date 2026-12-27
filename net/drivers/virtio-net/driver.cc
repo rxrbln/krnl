@@ -79,6 +79,7 @@ struct VirtioNetDev {
     uint64_t tx_free_mask = 0;
     uint8_t  tso_free_mask = 0;
     uint16_t tx_in_flight = 0;
+    bool     promisc = false;
 
     void notify_queue(uint16_t qidx) { io.notify(qidx, (qidx == 0 ? rxq : qidx == 1 ? txq : ctrlq).notify_va); }
 
@@ -427,7 +428,45 @@ int32_t rx_mode(VirtioNetDev& d, abi::IoRing& ring, uint8_t command, bool on) {
 }
 
 int32_t vnet_set_promisc(NicDev* self, abi::IoRing& ring, bool on) {
-    return rx_mode(*reinterpret_cast<VirtioNetDev*>(self), ring, kPromisc, on);
+    auto* d = reinterpret_cast<VirtioNetDev*>(self);
+    const int32_t rc = rx_mode(*d, ring, kPromisc, on);
+    if (rc == abi::kErrOk) d->promisc = on;
+    return rc;
+}
+
+void vnet_suspend(NicDev* self, abi::IoRing&) {
+    auto* d = reinterpret_cast<VirtioNetDev*>(self);
+    d->io.reset();
+}
+
+bool vnet_resume(NicDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<VirtioNetDev*>(self);
+    const bool modern = d->io.is_modern_or_mmio();
+    d->io.reset();
+    if (!d->io.negotiate(d->features(d->io.dev_features(0)), modern)) return false;
+
+    for (uint16_t q = 0; q < (d->rx_control ? 3u : 2u); ++q) {
+        NetQueue& nq = q == 0 ? d->rxq : q == 1 ? d->txq : d->ctrlq;
+        auto* avail = reinterpret_cast<volatile uint16_t*>(nq.va + nq.avail_off);
+        auto* used = reinterpret_cast<volatile uint16_t*>(nq.va + nq.used_off);
+        avail[0] = 0; avail[1] = 0;
+        used[0] = 0; used[1] = 0;
+        nq.avail_idx = 0;
+        nq.last_used_idx = 0;
+        nq.notify_va = d->io.setup_queue(q, nq.qsz, nq.pa, nq.pa + nq.avail_off, nq.pa + nq.used_off);
+    }
+    d->tx_free_mask = (d->tx_slots == 64u) ? ~0ULL : ((1ULL << d->tx_slots) - 1ULL);
+    d->tso_free_mask = d->tso_slots ? static_cast<uint8_t>((1u << d->tso_slots) - 1u) : 0u;
+    d->tx_in_flight = 0;
+    d->tx_dirty = false;
+    d->rx_dirty = false;
+    d->io.driver_ok();
+    d->post_rx_buffers();
+    if (d->rx_control) {
+        (void)rx_mode(*d, ring, kAllMulti, true);
+        (void)rx_mode(*d, ring, kPromisc, d->promisc);
+    }
+    return true;
 }
 
 void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
@@ -448,6 +487,8 @@ void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.rx_pop = vnet_rx_pop;
     d.base.rx_repost = vnet_rx_repost;
     d.base.ack_irq = vnet_ack_irq;
+    d.base.suspend = vnet_suspend;
+    d.base.resume = vnet_resume;
     // Keep multicast delivery for IPv6 neighbour discovery when narrowing RX.
     if (d.rx_control && rx_mode(d, ring, kAllMulti, true) == abi::kErrOk &&
         rx_mode(d, ring, kPromisc, false) == abi::kErrOk)

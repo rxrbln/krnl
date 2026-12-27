@@ -99,6 +99,13 @@ struct Atl1c {
     uint32_t rx_return = 0;
     uint32_t rx_producer = kRingMask;
     uint32_t mac = kMacDefaults;
+    uint32_t ring_pa = 0;
+    uint32_t rx_pa = 0;
+    uint32_t tx_pa = 0;
+    uint32_t completion_boundary = 0;
+    uint32_t mac_low = 0;
+    uint16_t mac_high = 0;
+    bool has_irq = false;
     bool gigabit = false;
     bool faulted = false;
 
@@ -400,6 +407,31 @@ int32_t set_promisc(NicDev* self, abi::IoRing&, bool on) {
     return abi::kErrOk;
 }
 
+void atl1c_suspend(NicDev* self, abi::IoRing& ring) {
+    stop(self, ring);
+}
+
+bool atl1c_resume(NicDev* self, abi::IoRing& ring) {
+    auto& d = *reinterpret_cast<Atl1c*>(self);
+    d.ring = &ring;
+    d.faulted = false;
+    if (!reset(d) || !start_phy(d)) return false;
+    for (uint32_t i = 0; i < kRingSize; ++i) d.dma->rx_return[i].status = 0;
+    d.tx_next = 0;
+    d.rx_return = 0;
+    d.rx_producer = kRingMask;
+    d.mac = (d.mac & kMacPromiscuous) | kMacDefaults;
+    d.negotiated = {};
+    d.write(kMacLow, d.mac_low);
+    d.write(kMacHigh, d.mac_high);
+    program_rings(d, d.ring_pa, d.rx_pa, d.tx_pa, d.completion_boundary);
+    d.write(kIrqStatus, 0xFFFFFFFFu);
+    d.write(kIrqStatus, 0);
+    if (d.has_irq) d.write(kIrqMask, kIrqRxMask);
+    (void)link_up(self);
+    return true;
+}
+
 } // namespace
 
 NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -455,10 +487,15 @@ NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pcie) (void)usr::pci_cfg_read16(ring, bdf, pcie + 0x10u, &link_ctrl);
     const uint32_t completion_boundary = (link_ctrl & (1u << 3)) ? (1u << 3) : 0;
 
+    d.ring_pa = static_cast<uint32_t>(ring_pa);
+    d.rx_pa = static_cast<uint32_t>(rx_pa);
+    d.tx_pa = static_cast<uint32_t>(tx_pa);
+    d.completion_boundary = completion_boundary;
+    d.mac_low = mac_low;
+    d.mac_high = mac_high;
     d.write(kMacLow, mac_low);
     d.write(kMacHigh, mac_high);
-    program_rings(d, static_cast<uint32_t>(ring_pa), static_cast<uint32_t>(rx_pa), static_cast<uint32_t>(tx_pa),
-                  completion_boundary);
+    program_rings(d, d.ring_pa, d.rx_pa, d.tx_pa, completion_boundary);
     usr::pci_dma_on(ring, pinfo);
 
     d.base.tx_frame = tx_frame;
@@ -470,10 +507,13 @@ NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.link_mode = [](NicDev* self) { return reinterpret_cast<Atl1c*>(self)->negotiated; };
     d.base.set_promisc = set_promisc;
     d.base.stop = stop;
+    d.base.suspend = atl1c_suspend;
+    d.base.resume = atl1c_resume;
     d.base.rx_ring_size = kRingSize;
     d.write(kIrqStatus, 0xFFFFFFFFu);
     d.write(kIrqStatus, 0);
-    if (nic_claim_irq(&d.base, ring, pinfo.irq)) d.write(kIrqMask, kIrqRxMask);
+    d.has_irq = nic_claim_irq(&d.base, ring, pinfo.irq);
+    if (d.has_irq) d.write(kIrqMask, kIrqRxMask);
     usr::KlogLine(ring).s("atl1c: ").s(d.gigabit ? "AR8131" : "AR8132").s(" rev ").x(pinfo.rev);
     return probe.done();
 }

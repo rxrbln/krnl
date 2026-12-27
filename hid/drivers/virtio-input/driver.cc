@@ -158,6 +158,40 @@ void vinp_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
     }
 }
 
+void vinp_suspend(HidDev* self, abi::IoRing&) {
+    reinterpret_cast<VirtioInputDev*>(self)->io.reset();
+}
+
+void vinp_resume(HidDev* self, abi::IoRing&) {
+    auto* d = reinterpret_cast<VirtioInputDev*>(self);
+    d->io.reset();
+    if (!d->io.negotiate(0, true)) return;
+    auto* avail = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off);
+    auto* used = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->used_off);
+    avail[0] = 0; avail[1] = 0;
+    used[0] = 0; used[1] = 0;
+    d->avail_idx = 0;
+    d->last_used_idx = 0;
+    d->notify = d->io.setup_queue(0, d->qsz, d->dma_pa, d->dma_pa + d->avail_off, d->dma_pa + d->used_off);
+    d->io.driver_ok();
+
+    auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->dma_va);
+    auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 2);
+    auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 4);
+    for (uint16_t i = 0; i < d->qsz; ++i) {
+        desc[i].addr  = d->dma_pa + d->ev_off + static_cast<uint64_t>(i) * sizeof(VirtioInputEvent);
+        desc[i].len   = sizeof(VirtioInputEvent);
+        desc[i].flags = kVringDescFWrite;
+        desc[i].next  = 0;
+        avail_ring[d->avail_idx % d->qsz] = i;
+        ++d->avail_idx;
+    }
+    usr::io_mb();
+    *avail_idx_ptr = d->avail_idx;
+    usr::io_mb();
+    d->io.notify(0, d->notify);
+}
+
 } // namespace
 
 HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -203,6 +237,8 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     d.base.poll_hw = vinp_poll_hw;
     d.base.feed_scancode = vinp_feed_scancode;
     d.base.feed_mouse_byte = vinp_feed_mouse_byte;
+    d.base.suspend = vinp_suspend;
+    d.base.resume = vinp_resume;
     if (pinfo.irq != 0 &&
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 126)) == 0) {
         d.base.kbd_irq = pinfo.irq;

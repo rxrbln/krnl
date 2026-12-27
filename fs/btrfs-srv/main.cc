@@ -13,6 +13,7 @@
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/path_walk.h"
+#include "common/pm_hook.h"
 #include "common/random.h"
 #include "common/ring_client.h"
 #include "common/stop.h"
@@ -386,7 +387,7 @@ int32_t file_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, abi:
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
     usr::init_heap(&ring);
@@ -432,6 +433,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                static_cast<uint32_t>(usr::cstr_len(at)), serve_flags, 103);
     usr::set_serve_fstype(serve, "btrfs");
     (void)usr::ring_call(ring, serve);
+
+    usr::PmHook pm;
+    {
+        char pm_name[24]{};
+        size_t pn = usr::append_str(pm_name, 0, "05-btrfs-");
+        pn = usr::append_uint(pm_name, pn, static_cast<uint64_t>(task_id));
+        pm_name[pn] = '\0';
+        (void)pm.init(ring, pm_name);
+    }
 
     Tree tree{fs, at};
     abi::IpcMsg msg{};
@@ -489,6 +499,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t r = usr::ipc_recv(ring, recv_sq);
         is_idle = r <= 0;
         if (is_idle) continue;
+        if (pm.handle(
+                ring, msg,
+                [&]() -> int32_t {
+                    if (!fs.read_only) (void)fs.commit_transaction();
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t { return abi::kErrOk; })) {
+            continue;
+        }
 
         int32_t reply_status = abi::kErrOk;
         abi::Sqe reply_sq = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 105);
