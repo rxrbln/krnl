@@ -207,6 +207,20 @@ void test_trial() {
     assert(out.events[3].code == 1 && out.events[3].value == 0);
     assert(io.finish(a) && a.syn.restored && !t.active && !t.pending);
 
+    // A warm reboot or HID service reload can leave the SYN3098 in the
+    // exact absolute mode we selected. Cancel must still restore relative mode.
+    constexpr uint32_t retained_modes[] = {0x367481, 0x367485};
+    for (uint32_t mode : retained_modes) {
+        n = offset = 0;
+        words[3] = mode;
+        assert(io.begin(a, 100, true) && t.mode == 0x40 && t.active);
+        assert(io.finish(a) && a.syn.restored && !t.pending);
+    }
+
+    n = offset = 0;
+    words[3] = 0x1234C5; // another absolute mode is not ours on this clickpad
+    assert(!io.begin(a, 100, true) && a.syn.restored && !t.changed);
+
     // The HP stick answers the legacy probe. Only the verified pad on
     // the second mux channel may enter absolute mode, including reload.
     a.syn = {"ok", 0x014718, 0xD00123, 0x027C00, true, true, true};
