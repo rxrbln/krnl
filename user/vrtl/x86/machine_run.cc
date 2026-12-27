@@ -69,7 +69,17 @@ void Machine::show_frame(uint64_t now, bool force_poll) {
     }
     if (_next_frame != kNever && now < _next_frame) return;
     _screen->frame(*this, now);
-    _next_frame = screen_shown() ? now_ns() + kFrameNs : kNever;
+    if (!screen_shown()) {
+        _next_frame = kNever;
+        return;
+    }
+    const uint64_t step = frame_interval_ns();
+    if (_next_frame == kNever) {
+        _next_frame = now + step;
+    } else {
+        _next_frame += step;
+        if (_next_frame + step <= now) _next_frame = now + step;
+    }
 }
 
 // HLT: until an interrupt comes.

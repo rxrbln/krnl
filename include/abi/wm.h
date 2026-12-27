@@ -25,6 +25,7 @@ constexpr uint32_t kWmFlagBorderless  = 1u << 1; // Omit server-side titlebar & 
 constexpr uint32_t kWmFlagBottomUp    = 1u << 2; // Source buffer origin is bottom-left (e.g. OpenGL)
 constexpr uint32_t kWmFlagMaximized   = 1u << 3; // Window is currently maximized to screen bounds
 constexpr uint32_t kWmFlagFullscreen  = 1u << 4; // Borderless fullscreen (eligible for zero-copy direct scanout)
+constexpr uint32_t kWmFlagScale       = 1u << 5; // Scale attached buffer to window content rect via gpu-srv kComposite
 
 struct WmReq {
     uint32_t op;

@@ -322,7 +322,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
         } else {
             _vga_poll_seen |= blank ? 2u : 1u;
             ++_vga_poll_count;
-            if (_vga_poll_count >= 32u && _vga_poll_seen == 3u && !pic_pending()) {
+            if (_vga_poll_count >= 16u && _vga_poll_seen == 3u && !pic_pending()) {
                 const uint64_t now = now_ns();
                 uint64_t target = _vga.retrace_edge(now);
                 const uint64_t next_t = next_tick_ns();
@@ -331,13 +331,13 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
                 if (now >= next_t || now >= _next_frame) {
                     _vga_poll_break = true;
                     _vga_poll_count = 0;
-                } else if (target > now + 1'500'000u) {
-                    const uint64_t ms = (target - now - 500'000u) / 1'000'000u;
+                } else if (target > now + 1'100'000u) {
+                    const uint64_t ms = (target - now - 300'000u) / 1'000'000u;
                     poll(nullptr, 0, static_cast<int>(ms > 10u ? 10u : ms));
                     _vga_poll_count = 0;
                     const uint64_t after = now_ns();
                     if (after >= next_t || after >= _next_frame) _vga_poll_break = true;
-                } else if (target > now + 200'000u && (_vga_poll_count & 31u) == 0u) {
+                } else if (target > now + 150'000u && (_vga_poll_count & 15u) == 0u) {
                     usleep(0);
                 }
             }

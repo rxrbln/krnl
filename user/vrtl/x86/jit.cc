@@ -597,7 +597,7 @@ void Jit::switch_cr3() {
 bool Jit::enter(Region& r) {
     const bool mode64 = r.shape.mode == 8;
     if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
-    if (!r.no_bail && (r.shape.direct & 3u) == 3u && r.retries >= 256u) {
+    if (!r.no_bail && (r.shape.direct & 3u) == 3u && r.retries >= 16u) {
         r.no_bail = true;
         evict_dispatch(r);
         const uint32_t level = r.tier == 2 ? 2u : 0u;

@@ -19,8 +19,12 @@ Vga::View Vga::view() const {
 
 void Vga::update_direct() {
     const uint8_t map = _seq[kVgaSeqMap] & 15u;
-    if (view() == View::kPlanes && (_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 &&
-        _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0 && map && (map & (map - 1u)) == 0 &&
+    _write_mask = planes(map);
+    _bit_mask = repeat(_gc[kVgaGcMask]);
+    _set_reset = planes(_gc[kVgaGcSet]);
+    _set_enable = planes(_gc[kVgaGcSetEnable]);
+    _simple_write0 = (_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0;
+    if (view() == View::kPlanes && _simple_write0 && map && (map & (map - 1u)) == 0 &&
         _cells.size() >= kPlane && _bank < _cells.size() / kPlane) {
         _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + __builtin_ctz(map);
         _direct.limit[0] = kPlane;
@@ -41,42 +45,58 @@ uint8_t Vga::load(uint32_t at) {
 }
 
 void Vga::store(uint32_t at, uint8_t v) {
-    const uint32_t written = planes(_seq[kVgaSeqMap]);
-    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
+    const uint32_t written = _write_mask;
+    const uint32_t mode = _gc[kVgaGcMode] & 3u;
+    if (mode == 1u) {
+        uint32_t& cell = _cells[cells(at + _bank * kPlane)];
+        const uint32_t next = (cell & ~written) | (_latch & written);
+        if (next != cell) cell = next, ++_dirty_gen;
+        return;
+    }
+    if (_simple_write0) {
         uint32_t& cell = _cells[cells(at + _bank * kPlane)];
         const uint32_t next = (cell & ~written) | (repeat(v) & written);
         if (next != cell) cell = next, ++_dirty_gen;
         return;
     }
-    const uint32_t mode = _gc[kVgaGcMode] & 3u, rotate = _gc[kVgaGcRotate] & 7u;
-    const uint8_t rotated = static_cast<uint8_t>(v >> rotate | v << (8u - rotate));
-    uint32_t mask = repeat(_gc[kVgaGcMask]), data = _latch;
-    if (mode != 1) {
-        const uint32_t set = planes(_gc[kVgaGcSet]);
-        if (mode == 0) {
-            const uint32_t enabled = planes(_gc[kVgaGcSetEnable]);
-            data = (repeat(rotated) & ~enabled) | (set & enabled);
-        } else if (mode == 2) {
-            data = planes(v);
-        } else {
-            data = set, mask &= repeat(rotated);
-        }
-        switch (_gc[kVgaGcRotate] >> 3 & 3u) {
-        case 1: data &= _latch; break;
-        case 2: data |= _latch; break;
-        case 3: data ^= _latch; break;
-        default: break;
-        }
-        data = (data & mask) | (_latch & ~mask);
+    const uint32_t rotate = _gc[kVgaGcRotate] & 7u;
+    const uint8_t rotated = rotate ? static_cast<uint8_t>(v >> rotate | v << (8u - rotate)) : v;
+    uint32_t mask = _bit_mask, data = _latch;
+    if (mode == 0u) {
+        data = (repeat(rotated) & ~_set_enable) | (_set_reset & _set_enable);
+    } else if (mode == 2u) {
+        data = planes(v);
+    } else {
+        data = _set_reset, mask &= repeat(rotated);
     }
+    switch (_gc[kVgaGcRotate] >> 3 & 3u) {
+    case 1: data &= _latch; break;
+    case 2: data |= _latch; break;
+    case 3: data ^= _latch; break;
+    default: break;
+    }
+    data = (data & mask) | (_latch & ~mask);
     uint32_t& cell = _cells[cells(at + _bank * kPlane)];
     const uint32_t next = (cell & ~written) | (data & written);
     if (next != cell) cell = next, ++_dirty_gen;
 }
 
 void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
-    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
-        const uint32_t written = planes(_seq[kVgaSeqMap]);
+    const uint32_t mode = _gc[kVgaGcMode] & 3u;
+    if (mode == 1u) {
+        const uint32_t written = _write_mask, keep = ~written, base = at + _bank * kPlane, mask = static_cast<uint32_t>(_cells.size()) - 1u;
+        const uint32_t fill = _latch & written;
+        bool dirty = false;
+        for (uint32_t b = 0; b < n; ++b) {
+            uint32_t& cell = _cells[(base + b) & mask];
+            const uint32_t next = (cell & keep) | fill;
+            if (next != cell) cell = next, dirty = true;
+        }
+        if (dirty) ++_dirty_gen;
+        return;
+    }
+    if (_simple_write0) {
+        const uint32_t written = _write_mask;
         const uint32_t keep = ~written, base = at + _bank * kPlane, mask = static_cast<uint32_t>(_cells.size()) - 1u;
         bool dirty = false;
         for (uint32_t b = 0; b < n; ++b) {
@@ -91,7 +111,7 @@ void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
 }
 
 void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size) {
-    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
+    if (_simple_write0) {
         const uint8_t map = _seq[kVgaSeqMap] & 15u;
         if (!map) return;
         const uint32_t total = count * size, mask = static_cast<uint32_t>(_cells.size()) - 1u;
@@ -112,7 +132,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
             ++_dirty_gen;
             return;
         }
-        const uint32_t written = planes(map), keep = ~written;
+        const uint32_t written = _write_mask, keep = ~written;
         uint32_t pat[8];
         for (uint32_t b = 0; b < size; ++b) pat[b] = repeat(static_cast<uint8_t>(value >> (b * 8u))) & written;
         uint32_t* const c = _cells.data();
@@ -129,7 +149,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
 }
 
 void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
-    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
+    if (_simple_write0) {
         const uint8_t map = _seq[kVgaSeqMap] & 15u;
         if (!map) return;
         const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
@@ -140,7 +160,7 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
             ++_dirty_gen;
             return;
         }
-        const uint32_t written = planes(map), keep = ~written;
+        const uint32_t written = _write_mask, keep = ~written;
         uint32_t* const c = _cells.data();
         if (map == 0x0Fu) {
             for (uint32_t i = 0; i < total_bytes; ++i) c[(base + i) & mask] = repeat(src[i]);
@@ -154,6 +174,36 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
         return;
     }
     for (uint32_t i = 0; i < total_bytes; ++i) store(at + i, src[i]);
+}
+
+void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_bytes, uint32_t unit) {
+    if (!total_bytes) return;
+    if ((_gc[kVgaGcMode] & 3u) == 1u && unit == 1u) {
+        const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
+        const uint32_t to_base = (to_at + _bank * kPlane) & mask, from_base = (from_at + _bank * kPlane) & mask;
+        const uint32_t written = _write_mask, keep = ~written;
+        uint32_t* const c = _cells.data();
+        if (written == 0xFFFFFFFFu && to_base + total_bytes <= _cells.size() && from_base + total_bytes <= _cells.size() &&
+            !(to_base > from_base && to_base < from_base + total_bytes)) {
+            __builtin_memmove(c + to_base, c + from_base, size_t{total_bytes} * sizeof(uint32_t));
+            _latch = c[from_base + total_bytes - 1u];
+            ++_dirty_gen;
+            return;
+        }
+        for (uint32_t i = 0; i < total_bytes; ++i) {
+            const uint32_t v = c[(from_base + i) & mask];
+            _latch = v;
+            uint32_t& dst = c[(to_base + i) & mask];
+            dst = (dst & keep) | (v & written);
+        }
+        ++_dirty_gen;
+        return;
+    }
+    for (uint32_t i = 0; i < total_bytes; i += unit) {
+        uint8_t bytes[8];
+        for (uint32_t b = 0; b < unit; ++b) bytes[b] = load(from_at + i + b);
+        for (uint32_t b = 0; b < unit; ++b) store(to_at + i + b, bytes[b]);
+    }
 }
 
 // With chain 4 the low bits of an address select the plane and are 0 in the plane's address.

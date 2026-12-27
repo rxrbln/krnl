@@ -19,7 +19,7 @@ bool Window::possible(abi::IoRing& ring) {
 int32_t Window::request(abi::WmOp op, int32_t pass_fd) {
     abi::WmReq q{};
     q.op = static_cast<uint32_t>(op), q.win_id = _window;
-    q.width = _width, q.height = _height, q.flags = abi::kWmFlagOpaque;
+    q.width = _width, q.height = _height, q.flags = abi::kWmFlagOpaque | (_gpu_scale ? abi::kWmFlagScale : 0u);
     for (size_t i = 0; i + 1u < sizeof(q.title) && _title[i]; ++i) q.title[i] = _title[i];
     abi::Sqe s = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(_session), reinterpret_cast<uintptr_t>(&q), sizeof(q), 0, 1);
     s.flags = abi::kSqeFlagWaitReply;
@@ -45,12 +45,12 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     close_drm();
     connect();
     _width = width, _height = height;
-    // Without a desktop, let gpu-srv scale directly from the unscaled VGA surface (4x-9x less SHM upload traffic!).
-    _gpu_scale = _session < 0 && (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w != width || surf_h != height);
+    // Always let gpu-srv / wm-srv scale directly from the native VGA surface (no SW double-scan, 4x-9x less SHM upload).
+    _gpu_scale = (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w != width || surf_h != height);
     _surf_w = _gpu_scale ? surf_w : width;
     _surf_h = _gpu_scale ? surf_h : height;
     if (!(_surface = _drm.create(kFormat, _surf_w, _surf_h))) return false;
-    _fresh = true;
+    _fresh = true, _shown_stale = false, _full_streak = 0;
     if (_session < 0) { // no desktop
         _drm.begin(abi::GpuCmdOp::kFillRect);
         _drm.put(abi::kDrmHandleScanout, 0u, 0u, _drm.width, _drm.height, 0u);
@@ -142,77 +142,67 @@ void Window::fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const {
     out_w = p.width * p.sx, out_h = p.height * p.sy;
 }
 
-// Uploads the rows that differ from the last frame directly into bulk SHM (1 IPC round-trip per frame).
+// Uploads native VGA rows directly into bulk SHM (gpu-srv / wm-srv handles all scaling via kComposite).
+// During sustained full-screen animation/scrolling, skips _shown diff/copy to cut RAM traffic by ~60%.
 bool Window::draw(const Picture& p) {
-    if (_fresh || _shown.size() != p.pixels.size()) _shown.assign(p.pixels.size(), ~0u);
-    _fresh = false;
+    const size_t row_bytes = p.width * sizeof(uint32_t);
+    auto upload_band = [&](uint32_t y, uint32_t end) -> bool {
+        for (uint32_t cur = y; cur < end;) {
+            uint32_t out_h = end - cur;
+            uint8_t* const raw = _drm.begin_tex_write(_surface, kFormat, 0, cur, _surf_w, out_h, 1u);
+            if (!raw) return _drm.write(_surface, kFormat, 0, cur, _surf_w, end - cur, &p.pixels[size_t{cur} * p.width], static_cast<uint32_t>(row_bytes));
+            memcpy(raw, &p.pixels[size_t{cur} * p.width], size_t{out_h} * row_bytes);
+            cur += out_h;
+        }
+        return true;
+    };
+
     bool any = false;
     uint32_t dirty_y0 = p.height, dirty_y1 = 0;
-    const uint32_t ux = _gpu_scale ? 1u : p.sx, uy = _gpu_scale ? 1u : p.sy;
-    const size_t row_bytes = p.width * sizeof(uint32_t), dst_row_bytes = _surf_w * sizeof(uint32_t);
-    auto same = [&](uint32_t y) { return !memcmp(&_shown[size_t{y} * p.width], &p.pixels[size_t{y} * p.width], row_bytes); };
-    for (uint32_t y = 0; y < p.height; ++y) {
-        if (same(y)) continue;
-        uint32_t end = y + 1;
-        while (end < p.height && !same(end)) ++end;
-        const size_t from = size_t{y} * p.width, count = size_t{end - y} * p.width;
-        memcpy(&_shown[from], &p.pixels[from], count * sizeof(uint32_t));
-        if (y < dirty_y0) dirty_y0 = y;
-        if (end > dirty_y1) dirty_y1 = end;
-        for (uint32_t cur = y; cur < end;) {
-            uint32_t out_h = (end - cur) * uy;
-            uint8_t* const raw = _drm.begin_tex_write(_surface, kFormat, 0, cur * uy, _surf_w, out_h, uy);
-            if (!raw) {
-                // Single scaled source row exceeds one kTexWrite band; fall back to chunked write.
-                _scaled.resize(size_t{_surf_w} * uy);
-                uint32_t* to = _scaled.data();
-                const uint32_t* const src = &p.pixels[size_t{cur} * p.width];
-                for (uint32_t x = 0; x < p.width; ++x)
-                    for (uint32_t i = 0; i < ux; ++i) *to++ = src[x];
-                for (uint32_t i = 1; i < uy; ++i, to += _surf_w) memcpy(to, _scaled.data(), dst_row_bytes);
-                if (!_drm.write(_surface, kFormat, 0, cur * uy, _surf_w, uy, _scaled.data(), static_cast<uint32_t>(dst_row_bytes))) return false;
-                ++cur;
-                continue;
-            }
-            const uint32_t src_rows = out_h / uy;
-            uint32_t* to = reinterpret_cast<uint32_t*>(raw);
-            const uint32_t stop_r = cur + src_rows;
-            if (ux == 1 && uy == 1) {
-                memcpy(to, &p.pixels[size_t{cur} * p.width], size_t{src_rows} * row_bytes);
-            } else if (ux == 2) {
-                for (uint32_t r = cur; r < stop_r; ++r) {
-                    const uint32_t* const src = &p.pixels[size_t{r} * p.width];
-                    uint32_t* const row0 = to;
-                    uint32_t x = 0;
-                    for (; x + 4u <= p.width; x += 4u, to += 8u) {
-                        const uint32_t c0 = src[x], c1 = src[x + 1u], c2 = src[x + 2u], c3 = src[x + 3u];
-                        to[0] = c0, to[1] = c0, to[2] = c1, to[3] = c1, to[4] = c2, to[5] = c2, to[6] = c3, to[7] = c3;
-                    }
-                    for (; x < p.width; ++x, to += 2u) to[0] = to[1] = src[x];
-                    for (uint32_t i = 1; i < uy; ++i, to += _surf_w) memcpy(to, row0, dst_row_bytes);
-                }
-            } else {
-                for (uint32_t r = cur; r < stop_r; ++r) {
-                    const uint32_t* const src = &p.pixels[size_t{r} * p.width];
-                    uint32_t* const row0 = to;
-                    if (ux == 1) memcpy(to, src, row_bytes), to += _surf_w;
-                    else
-                        for (uint32_t x = 0; x < p.width; ++x)
-                            for (uint32_t i = 0; i < ux; ++i) *to++ = src[x];
-                    for (uint32_t i = 1; i < uy; ++i, to += _surf_w) memcpy(to, row0, dst_row_bytes);
-                }
-            }
-            cur = stop_r;
+    const bool size_mismatch = _fresh || _shown.size() != p.pixels.size();
+    if (size_mismatch) {
+        _shown.resize(p.pixels.size());
+        if (!p.pixels.empty()) memcpy(_shown.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+        _fresh = false, _shown_stale = false, _full_streak = 1u;
+        if (!upload_band(0, p.height)) return false;
+        any = true, dirty_y0 = 0, dirty_y1 = p.height;
+    } else if (_full_streak >= 2u && (_full_streak & 15u) != 0u) {
+        // Active full-screen animation/scroll: stream straight to SHM without touching _shown.
+        if (!upload_band(0, p.height)) return false;
+        any = true, dirty_y0 = 0, dirty_y1 = p.height;
+        _shown_stale = true;
+        _full_streak = _full_streak < 254u ? static_cast<uint8_t>(_full_streak + 1u) : 2u;
+    } else if (_shown_stale) {
+        // Refresh _shown on probe frame so the next frame can detect if animation stopped.
+        if (!p.pixels.empty()) memcpy(_shown.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+        if (!upload_band(0, p.height)) return false;
+        any = true, dirty_y0 = 0, dirty_y1 = p.height;
+        _shown_stale = false, _full_streak = 1u;
+    } else {
+        auto same = [&](uint32_t y) { return !memcmp(&_shown[size_t{y} * p.width], &p.pixels[size_t{y} * p.width], row_bytes); };
+        uint32_t changed_rows = 0;
+        for (uint32_t y = 0; y < p.height; ++y) {
+            if (same(y)) continue;
+            uint32_t end = y + 1u;
+            while (end < p.height && !same(end)) ++end;
+            const size_t from = size_t{y} * p.width, count = size_t{end - y} * p.width;
+            memcpy(&_shown[from], &p.pixels[from], count * sizeof(uint32_t));
+            if (y < dirty_y0) dirty_y0 = y;
+            if (end > dirty_y1) dirty_y1 = end;
+            if (!upload_band(y, end)) return false;
+            changed_rows += end - y;
+            any = true;
+            y = end;
         }
-        any = true;
-        y = end;
+        if (changed_rows * 4u >= p.height * 3u) _full_streak = static_cast<uint8_t>(_full_streak + 1u);
+        else _full_streak = 0;
     }
     if (!any) return true;
     if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
     const uint32_t w = _width < _drm.width ? _width : _drm.width, h = _height < _drm.height ? _height : _drm.height;
     const uint32_t x = (_drm.width - w) / 2u, y0 = (_drm.height - h) / 2u;
-    const uint32_t dy0 = _gpu_scale ? static_cast<uint32_t>(uint64_t{dirty_y0} * h / p.height) : dirty_y0 * p.sy;
-    const uint32_t dy1_raw = _gpu_scale ? static_cast<uint32_t>((uint64_t{dirty_y1} * h + p.height - 1u) / p.height) : dirty_y1 * p.sy;
+    const uint32_t dy0 = _gpu_scale ? static_cast<uint32_t>(uint64_t{dirty_y0} * h / p.height) : dirty_y0;
+    const uint32_t dy1_raw = _gpu_scale ? static_cast<uint32_t>((uint64_t{dirty_y1} * h + p.height - 1u) / p.height) : dirty_y1;
     const uint32_t dy = dy0 < h ? dy0 : h, dy1 = dy1_raw < h ? dy1_raw : h, dh = dy1 > dy ? dy1 - dy : 0u;
     if (dh) {
         if (_gpu_scale) {
@@ -242,7 +232,9 @@ bool Window::present_one(Picture& p) {
     uint32_t width = 0, height = 0;
     fit(p, width, height);
     if (!width || !height) return true;
-    const bool want_gpu_scale = _session < 0 && (_drm.caps & abi::kDrmCapComposite) != 0 && (p.width != width || p.height != height);
+    const bool has_comp = (_drm.caps & abi::kDrmCapComposite) != 0;
+    if (!has_comp) width = p.width, height = p.height;
+    const bool want_gpu_scale = has_comp && (p.width != width || p.height != height);
     const uint32_t want_sw = want_gpu_scale ? p.width : width;
     const uint32_t want_sh = want_gpu_scale ? p.height : height;
     return (((_surface && width == _width && height == _height && want_sw == _surf_w && want_sh == _surf_h) ||

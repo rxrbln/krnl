@@ -390,6 +390,17 @@ bool Gus::io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now) {
 void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
     if (_dram.empty() || (_reset & 0x03u) != 0x03u || !rate || !frames) return;
     const uint32_t gf1_rate = 617'400u / _active_voices; // 14 voices = 44100 Hz, 32 voices = 19293 Hz
+    const uint8_t* const dram = _dram.data();
+    constexpr uint32_t kMask = kDramBytes - 1u;
+
+    auto read8 = [dram](uint32_t addr) -> int32_t {
+        return static_cast<int32_t>(static_cast<int8_t>(dram[addr & kMask])) << 8;
+    };
+    auto read16 = [dram](uint32_t addr) -> int32_t {
+        const uint32_t b = (addr & 0xC0000u) | ((addr & 0x1FFFFu) << 1);
+        const uint16_t raw = static_cast<uint16_t>(dram[b] | static_cast<uint16_t>(dram[(b + 1u) & kMask]) << 8);
+        return static_cast<int16_t>(raw);
+    };
 
     for (uint32_t i = 0; i < _active_voices; ++i) {
         Voice& vc = _voices[i];
@@ -402,7 +413,130 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
         const int32_t lpan = kPanWeight[15u - (vc.pan & 0x0Fu)];
         const int32_t rpan = kPanWeight[vc.pan & 0x0Fu];
 
-        // Volume ramp stepping parameters
+        int32_t gain = vol_gain(static_cast<uint16_t>(vc.vol >> 4));
+        int32_t lgain = (gain * lpan) >> 9;
+        int32_t rgain = (gain * rpan) >> 9;
+        const uint32_t len = vc.end > vc.start ? vc.end - vc.start : 1u;
+
+        // Fast path: steady volume (no ramp active), forward wave playback (>95% of S3M/MOD playback).
+        if (!ramp_on && (vc.ctrl & 0x40u) == 0) {
+            uint32_t pos = vc.pos;
+            const uint32_t end = vc.end, start = vc.start;
+            const bool loop = (vc.ctrl & 0x08u) != 0, bidir = (vc.ctrl & 0x10u) != 0;
+            const bool wave_irq = (vc.ctrl & 0x20u) != 0, rollover = (vc.ramp_ctrl & 0x04u) != 0;
+            if (!wide16) {
+                for (size_t f = 0; f < frames; ++f) {
+                    const uint32_t idx = pos >> 9;
+                    const int32_t frac = static_cast<int32_t>(pos & 0x1FFu);
+                    const int32_t s0 = read8(idx), s1 = read8(idx + 1u);
+                    const int32_t sample = s0 + (((s1 - s0) * frac) >> 9);
+                    stereo_accum[f * 2u] += (sample * lgain) >> 15;
+                    stereo_accum[f * 2u + 1u] += (sample * rgain) >> 15;
+                    pos += delta;
+                    if (pos >= end) {
+                        if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                        if (loop) {
+                            const uint32_t over = (pos - end) % len;
+                            if (bidir) {
+                                vc.ctrl ^= 0x40u;
+                                vc.pos = end > over ? end - over : start;
+                                // Finish remaining frames via general path after direction flip.
+                                for (size_t g = f + 1u; g < frames; ++g) {
+                                    if ((vc.ctrl & 0x03u) != 0) break;
+                                    const uint32_t j = vc.pos >> 9;
+                                    const int32_t fr = static_cast<int32_t>(vc.pos & 0x1FFu);
+                                    const int32_t a0 = read8(j), a1 = read8(j + 1u);
+                                    const int32_t smp = a0 + (((a1 - a0) * fr) >> 9);
+                                    stereo_accum[g * 2u] += (smp * lgain) >> 15;
+                                    stereo_accum[g * 2u + 1u] += (smp * rgain) >> 15;
+                                    if ((vc.ctrl & 0x40u) == 0) {
+                                        vc.pos += delta;
+                                        if (vc.pos >= end) {
+                                            if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                                            const uint32_t ov = (vc.pos - end) % len;
+                                            vc.ctrl ^= 0x40u;
+                                            vc.pos = end > ov ? end - ov : start;
+                                        }
+                                    } else if (vc.pos <= start + delta) {
+                                        if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                                        const uint32_t un = (start + delta - vc.pos) % len;
+                                        vc.ctrl ^= 0x40u;
+                                        vc.pos = start + un;
+                                    } else {
+                                        vc.pos -= delta;
+                                    }
+                                }
+                                pos = vc.pos;
+                                break;
+                            }
+                            pos = start + over;
+                        } else if (!rollover) {
+                            pos = end;
+                            vc.ctrl |= 0x01u;
+                            refresh_active();
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (size_t f = 0; f < frames; ++f) {
+                    const uint32_t idx = pos >> 9;
+                    const int32_t frac = static_cast<int32_t>(pos & 0x1FFu);
+                    const int32_t s0 = read16(idx), s1 = read16(idx + 1u);
+                    const int32_t sample = s0 + (((s1 - s0) * frac) >> 9);
+                    stereo_accum[f * 2u] += (sample * lgain) >> 15;
+                    stereo_accum[f * 2u + 1u] += (sample * rgain) >> 15;
+                    pos += delta;
+                    if (pos >= end) {
+                        if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                        if (loop) {
+                            const uint32_t over = (pos - end) % len;
+                            if (bidir) {
+                                vc.ctrl ^= 0x40u;
+                                vc.pos = end > over ? end - over : start;
+                                for (size_t g = f + 1u; g < frames; ++g) {
+                                    if ((vc.ctrl & 0x03u) != 0) break;
+                                    const uint32_t j = vc.pos >> 9;
+                                    const int32_t fr = static_cast<int32_t>(vc.pos & 0x1FFu);
+                                    const int32_t a0 = read16(j), a1 = read16(j + 1u);
+                                    const int32_t smp = a0 + (((a1 - a0) * fr) >> 9);
+                                    stereo_accum[g * 2u] += (smp * lgain) >> 15;
+                                    stereo_accum[g * 2u + 1u] += (smp * rgain) >> 15;
+                                    if ((vc.ctrl & 0x40u) == 0) {
+                                        vc.pos += delta;
+                                        if (vc.pos >= end) {
+                                            if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                                            const uint32_t ov = (vc.pos - end) % len;
+                                            vc.ctrl ^= 0x40u;
+                                            vc.pos = end > ov ? end - ov : start;
+                                        }
+                                    } else if (vc.pos <= start + delta) {
+                                        if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                                        const uint32_t un = (start + delta - vc.pos) % len;
+                                        vc.ctrl ^= 0x40u;
+                                        vc.pos = start + un;
+                                    } else {
+                                        vc.pos -= delta;
+                                    }
+                                }
+                                pos = vc.pos;
+                                break;
+                            }
+                            pos = start + over;
+                        } else if (!rollover) {
+                            pos = end;
+                            vc.ctrl |= 0x01u;
+                            refresh_active();
+                            break;
+                        }
+                    }
+                }
+            }
+            vc.pos = pos;
+            continue;
+        }
+
+        // General path: active volume ramping or backward playback (division-free single-step ramp).
         static constexpr uint32_t kRampDiv[4] = {1, 8, 64, 512};
         const uint32_t r_inc = vc.ramp_rate & 0x3Fu;
         const uint32_t r_div = kRampDiv[(vc.ramp_rate >> 6) & 0x03u];
@@ -414,9 +548,14 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
         for (size_t f = 0; f < frames; ++f) {
             if ((vc.ramp_ctrl & 0x03u) == 0 && r_step_num && r_step_den) {
                 vc.ramp_accum += r_step_num;
-                const uint32_t dv = vc.ramp_accum / r_step_den;
-                vc.ramp_accum %= r_step_den;
-                if (dv) {
+                if (vc.ramp_accum >= r_step_den) {
+                    uint32_t dv = 1u;
+                    if (vc.ramp_accum < r_step_den * 2u) {
+                        vc.ramp_accum -= r_step_den;
+                    } else {
+                        dv = vc.ramp_accum / r_step_den;
+                        vc.ramp_accum -= dv * r_step_den;
+                    }
                     if ((vc.ramp_ctrl & 0x40u) == 0) { // ramp up
                         const uint32_t nv = uint32_t{vc.vol} + dv;
                         if (nv >= r_hi) {
@@ -445,6 +584,9 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                             vc.vol = static_cast<uint16_t>(vc.vol - dv);
                         }
                     }
+                    gain = vol_gain(static_cast<uint16_t>(vc.vol >> 4));
+                    lgain = (gain * lpan) >> 9;
+                    rgain = (gain * rpan) >> 9;
                 }
             }
 
@@ -452,15 +594,12 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
 
             const uint32_t idx = vc.pos >> 9;
             const int32_t frac = static_cast<int32_t>(vc.pos & 0x1FFu);
-            const int32_t s0 = sample_at(idx, wide16);
-            const int32_t s1 = sample_at(idx + 1u, wide16);
+            const int32_t s0 = wide16 ? read16(idx) : read8(idx);
+            const int32_t s1 = wide16 ? read16(idx + 1u) : read8(idx + 1u);
             const int32_t sample = s0 + (((s1 - s0) * frac) >> 9);
-            const int32_t gain = vol_gain(static_cast<uint16_t>(vc.vol >> 4));
-            const int32_t val = (sample * gain) >> 15;
-            stereo_accum[f * 2u] += (val * lpan) >> 9;
-            stereo_accum[f * 2u + 1u] += (val * rpan) >> 9;
+            stereo_accum[f * 2u] += (sample * lgain) >> 15;
+            stereo_accum[f * 2u + 1u] += (sample * rgain) >> 15;
 
-            const uint32_t len = vc.end > vc.start ? vc.end - vc.start : 1u;
             if ((vc.ctrl & 0x40u) == 0) { // forward
                 vc.pos += delta;
                 if (vc.pos >= vc.end) {

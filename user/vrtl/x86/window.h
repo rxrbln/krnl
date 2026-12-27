@@ -144,13 +144,14 @@ private:
     Thread _thread{};
     Picture _pending{};
     std::vector<uint32_t> _free_pixels{};
-    bool _failed = false, _fresh = false, _gpu_scale = false;
+    bool _failed = false, _fresh = false, _gpu_scale = false, _shown_stale = false;
     bool _shown_flag = false, _bare_console = false, _has_pending = false, _quit = false, _started = false;
     bool _kbd_tried = false, _kbd_escape = false, _mouse_tried = false, _mouse_has_pos = false;
     int32_t _session = -1, _wm_session = -1, _kbd_fd = -1, _mouse_fd = -1, _mouse_x = 0, _mouse_y = 0;
     uint32_t _window = 0, _wm_window = 0, _surface = 0, _width = 0, _height = 0, _surf_w = 0, _surf_h = 0;
     uint32_t _pic_w = 0, _pic_h = 0, _last_sx = 0, _last_sy = 0;
-    std::vector<uint32_t> _shown{}, _scaled{};
+    uint8_t _full_streak = 0;
+    std::vector<uint32_t> _shown{};
 };
 
 } // namespace vrtl

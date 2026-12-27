@@ -186,7 +186,7 @@ public:
         Region* const r = e.region;
         if (e.gen != _verified_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _verified_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
         if (r->tier == 1 && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
-        if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 256u) return nullptr; // recompile with inline slow calls via enter()
+        if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
         set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
         state.budget = budget_val;

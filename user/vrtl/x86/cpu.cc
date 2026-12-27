@@ -331,7 +331,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         }
         const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
         const bool coalesce_in = !_vm.software() && firmware &&
-            ((ex.io_port == hw::kVgaStatus && ++_vga_status_polls >= 2u) ||
+            ((ex.io_port == hw::kVgaStatus && (_machine.vga().graphics() || ++_vga_status_polls >= 2u)) ||
              (_machine.has_sound() && ex.io_port == Sb16::kBase + 0x0Cu));
         if (coalesce_in) {
             abi::x86::VmRegs regs{};

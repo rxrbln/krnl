@@ -316,7 +316,7 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     }
     if (_machine.port_io(port, input, in.size, v)) flush();
     if (input) set_reg(kAx, in.size, true, v);
-    _device = Vga::has(port) || (_machine.has_sound() && Sb16::is_opl(port));
+    _device = Vga::has(port) || (_machine.has_sound() && (Sb16::has(port) || Gus::has(port) || Dma::has(port)));
     if (((_g.rflags & kEflagsIf) && _machine.pic_pending()) || _machine.take_poll_break()) _last = true;
     return true;
 }
@@ -346,11 +346,7 @@ uint32_t Interpreter::plane_run(const Insn& in, bool from, uint32_t most) {
     } else if (s->host) {
         t->planes->store_copy(to_at, s->host + from_at, static_cast<uint32_t>(n * in.size));
     } else {
-        for (uint32_t i = 0; i < n * in.size; i += in.size) {
-            uint8_t bytes[8];
-            for (uint32_t b = 0; b < in.size; ++b) bytes[b] = s->planes->load(static_cast<uint32_t>(s->gpa - Vga::kWindow) + from_at + i + b);
-            for (uint32_t b = 0; b < in.size; ++b) t->planes->store(to_at + i + b, bytes[b]);
-        }
+        t->planes->store_planes_copy(to_at, static_cast<uint32_t>(s->gpa - Vga::kWindow) + from_at, static_cast<uint32_t>(n * in.size), in.size);
     }
     _device = true;
     if (from) set_reg(kSi, in.address, true, si + n * in.size);
@@ -1723,7 +1719,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     _state.region = nullptr;
     if (_state.retry && !_pf_fault) {
         Region* const fail_r = last_region ? const_cast<Region*>(last_region) : &r;
-        if (!fail_r->no_bail && (fail_r->shape.direct & 3u) == 3u && ++fail_r->retries == 256u) _jit.evict_dispatch(*fail_r);
+        if (!fail_r->no_bail && (fail_r->shape.direct & 3u) == 3u && ++fail_r->retries == 16u) _jit.evict_dispatch(*fail_r);
     }
     const uint32_t looped = static_cast<uint32_t>(start - _state.budget);
     instructions = looped + r.blocks[0].count;
@@ -1761,7 +1757,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software(), kernel_pm = continuous && !_machine.firmware();
     const int32_t jit_budget = _jit.budget();
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
-    const uint32_t linger = _machine.vga().view() == Vga::View::kPlanes ? 1024u : kLinger;
+    const uint32_t linger = _machine.vga().view() == Vga::View::kPlanes ? 4096u : kLinger;
     for (uint32_t left = linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
         uint32_t n = 1;
         _device = false;

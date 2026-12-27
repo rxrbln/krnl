@@ -152,6 +152,11 @@ public:
 private:
     // Input is polled for this often while a DOS program runs
     static constexpr uint64_t kInputNs = 10'000'000, kFrameNs = 1'000'000'000 / 60;
+    uint64_t frame_interval_ns() const {
+        const uint64_t v = _vga.frame_ns();
+        constexpr uint64_t kMinNs = 1'000'000'000 / 75, kMaxNs = 1'000'000'000 / 30;
+        return v >= kMinNs && v <= kMaxNs ? v : kFrameNs;
+    }
 
     void run_alone();
     void run_cpus();

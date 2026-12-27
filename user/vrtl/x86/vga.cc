@@ -20,7 +20,11 @@ Vga::Beam Vga::beam() const {
            .line_ns32 = 0, .line_rcp = 0, .shown_ns32 = 0, .shown_end_ns = 0, .retrace_start_ns = 0, .retrace_end_ns = 0};
     b.shown_ns = b.line_ns * 4u / 5u;
     b.frame_ns = b.line_ns * b.total;
-    b.retrace_end = b.retrace + ((_crtc[kVgaCrtcRetraceEnd] - b.retrace) & 15u);
+    const uint32_t hw_end = b.retrace + ((_crtc[kVgaCrtcRetraceEnd] - b.retrace) & 15u);
+    // Widen the virtual VRetrace pulse within the vertical blanking interval (~1 ms vs 63 us)
+    // so OS/GPU/audio scheduling jitter doesn't cause guests to miss VBlank and halve FPS (70 -> 35).
+    const uint32_t wide_end = b.total > 2u && b.retrace + 32u < b.total ? b.retrace + 32u : (b.total > 2u ? b.total - 2u : hw_end);
+    b.retrace_end = wide_end > hw_end ? wide_end : hw_end;
     b.line_ns32 = static_cast<uint32_t>(b.line_ns);
     b.line_rcp = b.line_ns32 > 1u ? static_cast<uint32_t>((1ull << 32) / b.line_ns32) : 0u;
     b.shown_ns32 = static_cast<uint32_t>(b.shown_ns);
@@ -153,10 +157,9 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         }
         if (!in && (_crtc_index == kVgaCrtcStartHigh || _crtc_index == kVgaCrtcStartLow || _crtc_index == kVgaCrtcPreset)) {
             _crtc[_crtc_index] = v;
-            // Commit immediately when not in pel-panned graphics mode (pairing 0x0C with 0x0D so a
-            // 16-bit start address update is never torn in half); pel-panned scrollers (e.g. Keen)
+            // Commit immediately when not in pel-panned graphics mode; pel-panned scrollers (e.g. Keen)
             // commit CRTC start + preset atomically on the subsequent 0x3C0/0x13 pel pan write.
-            if (!graphics() || (!_pel_pan_used && _crtc_index != kVgaCrtcStartHigh)) {
+            if (!graphics() || !_pel_pan_used) {
                 const uint32_t next_start = start();
                 const uint8_t next_preset = _crtc[kVgaCrtcPreset];
                 if (next_start != _latched_start || next_preset != _latched_preset) {

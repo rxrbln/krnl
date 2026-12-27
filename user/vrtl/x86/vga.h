@@ -36,7 +36,10 @@ public:
         if (reg == hw::kVgaCrtcStartHigh || reg == hw::kVgaCrtcStartLow || reg == hw::kVgaCrtcPreset) sync_latch();
         update_beam();
     }
-    void set_attr(uint32_t reg, uint8_t v) { _attr[reg] = v, ++_dirty_gen, ++_reg_gen; }
+    void set_attr(uint32_t reg, uint8_t v) {
+        _attr[reg] = v, ++_dirty_gen, ++_reg_gen;
+        if (reg == hw::kVgaAttrPan) sync_latch();
+    }
     void set_fonts(uint8_t v) { _seq[hw::kVgaSeqFont] = v, ++_dirty_gen, ++_reg_gen; }
     uint8_t crtc(uint32_t reg) const { return _crtc[reg]; }
     uint8_t attr(uint32_t reg) const { return _attr[reg]; }
@@ -73,6 +76,7 @@ public:
     void store_bytes(uint32_t at, uint32_t n, uint64_t v);
     void store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size);
     void store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes);
+    void store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_bytes, uint32_t unit);
     void unchain(const uint8_t* from); // the planes take over the linear memory
     void chain(uint8_t* to) const;
     void clear_planes() { _cells.assign(_cells.size(), 0), ++_dirty_gen; }
@@ -148,6 +152,8 @@ private:
     uint8_t _dac[256][3]{}, _dac_mask = 0xFF, _dac_read = 0, _dac_write = 0, _dac_part = 0, _dac_bits = 6;
     std::vector<uint32_t> _cells; // the byte of each plane at one address, plane 0 lowest; fonts are in plane 2
     uint32_t _latch = 0, _bank = 0, _start_high = 0;
+    uint32_t _write_mask = 0xFFFFFFFFu, _bit_mask = 0xFFFFFFFFu, _set_reset = 0, _set_enable = 0;
+    bool _simple_write0 = true;
     mutable uint32_t _dirty_gen = 1, _reg_gen = 1;
     mutable uint32_t _dac_rgb[256]{};
     mutable bool _dac_dirty = true;

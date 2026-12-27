@@ -418,6 +418,24 @@ struct Compositor {
         drm->end();
     }
 
+    void emit_composite(uint32_t dst_bo, uint32_t src_bo, const wm::Rect& clip,
+                        const wm::Rect& dst, uint32_t sw, uint32_t sh) {
+        if (clip.empty() || dst.empty() || !sw || !sh || !drm_ready || !drm) return;
+        if (drm->room() < 24u) (void)drm->submit();
+        const bool hw_linear = (drm->caps & abi::kDrmCapCompositeHw) != 0 &&
+                               ((static_cast<uint32_t>(dst.width()) % sw) != 0 ||
+                                (static_cast<uint32_t>(dst.height()) % sh) != 0);
+        const uint32_t flags = hw_linear ? abi::kCompLinear : 0u;
+        drm->begin(abi::GpuCmdOp::kComposite);
+        drm->put(dst_bo, src_bo, abi::kPipeNone, static_cast<uint32_t>(abi::CompOp::kSrc), flags, 0u, 0xffffffffu,
+                 static_cast<uint32_t>(clip.x0), static_cast<uint32_t>(clip.y0),
+                 static_cast<uint32_t>(clip.width()), static_cast<uint32_t>(clip.height()));
+        drm->put(static_cast<uint32_t>(dst.x0), static_cast<uint32_t>(dst.y0),
+                 static_cast<uint32_t>(dst.width()), static_cast<uint32_t>(dst.height()),
+                 0u, 0u, sw, sh);
+        drm->end();
+    }
+
     void emit_fill_clipped(uint32_t dst_bo, const wm::Region<64>& vis, wm::Rect r, uint32_t rgb) {
         if (r.empty()) return;
         for (size_t i = 0; i < vis.count; ++i) {
@@ -654,14 +672,20 @@ struct Compositor {
                 }
             }
 
-            // Client content: zero-copy GPU blit from imported BO (or solid placeholder if no buffer yet)
+            // Client content: zero-copy GPU blit/composite from imported BO (or solid placeholder if no buffer yet)
             const uint32_t src_bo = w.has_buf ? w.bo[w.active_slot] : 0u;
             const uint32_t bw = w.has_buf ? w.bo_w[w.active_slot] : 0u;
             const uint32_t bh = w.has_buf ? w.bo_h[w.active_slot] : 0u;
+            const bool scaled = src_bo != 0u && bw > 0u && bh > 0u &&
+                                (w.flags & abi::kWmFlagScale) != 0u &&
+                                (drm->caps & abi::kDrmCapComposite) != 0u &&
+                                (bw != static_cast<uint32_t>(cr.width()) || bh != static_cast<uint32_t>(cr.height()));
             for (size_t i = 0; i < vis.count; ++i) {
                 const wm::Rect sub = wm::intersect(vis.rects[i], cr);
                 if (sub.empty()) continue;
-                if (src_bo != 0u && bw > 0u && bh > 0u) {
+                if (scaled) {
+                    emit_composite(dst_bo, src_bo, sub, cr, bw, bh);
+                } else if (src_bo != 0u && bw > 0u && bh > 0u) {
                     const int32_t sx = sub.x0 - cr.x0;
                     const int32_t sy = sub.y0 - cr.y0;
                     const int32_t max_w = static_cast<int32_t>(bw) - sx;
