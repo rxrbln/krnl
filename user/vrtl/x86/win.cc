@@ -199,16 +199,35 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
             return prefer_va;
         }
     }
-    // Reuse a freed block if big enough
-    for (VmBlock& b : _vm_blocks) {
-        if (b.free && b.size >= aligned_sz && (b.va & (align - 1u)) == 0) {
+    // Reuse (and split if oversized) an aligned free block
+    for (size_t i = 0; i < _vm_blocks.size(); ++i) {
+        VmBlock& b = _vm_blocks[i];
+        if (!b.free) continue;
+        const uint32_t cand = (b.va + align - 1u) & ~(align - 1u);
+        const uint32_t lead = cand - b.va;
+        if (lead > b.size || b.size - lead < aligned_sz) continue;
+        const uint32_t tail_sz = b.size - lead - aligned_sz;
+        const uint32_t orig_va = b.va;
+        if (lead > 0 && tail_sz > 0) {
+            b.size = lead;
+            _vm_blocks.insert(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 1u), {cand, aligned_sz, false});
+            _vm_blocks.insert(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 2u), {cand + aligned_sz, tail_sz, true});
+        } else if (lead > 0) {
+            b.size = lead;
+            _vm_blocks.insert(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 1u), {cand, aligned_sz, false});
+        } else if (tail_sz > 0) {
+            b.size = aligned_sz;
             b.free = false;
-            memset(_base + b.va, 0, aligned_sz);
-            return b.va;
+            _vm_blocks.insert(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 1u), {orig_va + aligned_sz, tail_sz, true});
+        } else {
+            b.free = false;
         }
+        memset(_base + cand, 0, aligned_sz);
+        return cand;
     }
     const uint32_t va = (_next_vm_va + align - 1u) & ~(align - 1u);
     if (static_cast<uint64_t>(va) + aligned_sz > _arena_size) return 0;
+    if (va > _next_vm_va) _vm_blocks.push_back({_next_vm_va, va - _next_vm_va, true});
     _next_vm_va = va + aligned_sz;
     memset(_base + va, 0, aligned_sz);
     _vm_blocks.push_back({va, aligned_sz, false});
@@ -216,22 +235,55 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
 }
 
 bool Win::vm_free(uint32_t va) {
+    bool found = false;
     for (VmBlock& b : _vm_blocks) {
         if (b.va == va && !b.free) {
             b.free = true;
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    if (!found) return false;
+    // Coalesce adjacent free blocks (simple pass after keeping blocks ordered by va)
+    for (size_t i = 0; i < _vm_blocks.size(); ++i) {
+        for (size_t j = i + 1u; j < _vm_blocks.size(); ++j) {
+            if (_vm_blocks[j].va < _vm_blocks[i].va) std::swap(_vm_blocks[i], _vm_blocks[j]);
+        }
+    }
+    for (size_t i = 0; i + 1u < _vm_blocks.size();) {
+        if (_vm_blocks[i].free && _vm_blocks[i + 1u].free &&
+            _vm_blocks[i].va + _vm_blocks[i].size == _vm_blocks[i + 1u].va) {
+            _vm_blocks[i].size += _vm_blocks[i + 1u].size;
+            _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
+        } else {
+            ++i;
+        }
+    }
+    while (!_vm_blocks.empty() && _vm_blocks.back().free &&
+           _vm_blocks.back().va + _vm_blocks.back().size == _next_vm_va &&
+           _vm_blocks.back().va >= kHeapRegionVa) {
+        _next_vm_va = _vm_blocks.back().va;
+        _vm_blocks.pop_back();
+    }
+    return true;
 }
 
 uint32_t Win::heap_alloc(uint32_t size, bool zero) {
     const uint32_t sz = (size == 0 ? 16u : size + 15u) & ~15u;
-    for (HeapBlock& b : _heap_blocks) {
+    for (size_t i = 0; i < _heap_blocks.size(); ++i) {
+        HeapBlock& b = _heap_blocks[i];
         if (b.free && b.size >= sz) {
+            const uint32_t va = b.va;
+            const uint32_t rem = b.size - sz;
+            b.size = sz;
             b.free = false;
-            if (zero) memset(_base + b.va, 0, b.size);
-            return b.va;
+            if (rem >= 32u) {
+                _heap_blocks.insert(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u), {va + sz, rem, true});
+            } else {
+                b.size += rem;
+            }
+            if (zero) memset(_base + va, 0, sz);
+            return va;
         }
     }
     // Carve new 64 KiB+ chunk from virtual arena
@@ -256,9 +308,19 @@ uint32_t Win::heap_realloc(uint32_t va, uint32_t new_size, bool zero) {
 
 bool Win::heap_free(uint32_t va) {
     if (!va) return true;
-    for (HeapBlock& b : _heap_blocks) {
-        if (b.va == va && !b.free) {
-            b.free = true;
+    for (size_t i = 0; i < _heap_blocks.size(); ++i) {
+        if (_heap_blocks[i].va == va && !_heap_blocks[i].free) {
+            _heap_blocks[i].free = true;
+            if (i + 1u < _heap_blocks.size() && _heap_blocks[i + 1u].free &&
+                _heap_blocks[i].va + _heap_blocks[i].size == _heap_blocks[i + 1u].va) {
+                _heap_blocks[i].size += _heap_blocks[i + 1u].size;
+                _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
+            }
+            if (i > 0u && _heap_blocks[i - 1u].free &&
+                _heap_blocks[i - 1u].va + _heap_blocks[i - 1u].size == _heap_blocks[i].va) {
+                _heap_blocks[i - 1u].size += _heap_blocks[i].size;
+                _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i));
+            }
             return true;
         }
     }
@@ -276,12 +338,12 @@ uint32_t Win::alloc_handle(HandleObj&& obj) {
     for (size_t i = 1; i < _handles.size(); ++i) {
         if (_handles[i].kind == HandleKind::kNone) {
             _handles[i] = std::move(obj);
-            return static_cast<uint32_t>((i << 2) | 0x100u);
+            return static_cast<uint32_t>((i << 2) + 0x100u);
         }
     }
     const size_t idx = _handles.size();
     _handles.push_back(std::move(obj));
-    return static_cast<uint32_t>((idx << 2) | 0x100u);
+    return static_cast<uint32_t>((idx << 2) + 0x100u);
 }
 
 Win::HandleObj* Win::get_handle(uint32_t h, HandleKind expect) {
@@ -404,8 +466,17 @@ void Win::set_last_error(uint32_t err) {
 }
 
 bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
-    if ((sel & 0xFFFCu) == (kFsSel & 0xFFFCu)) {
+    const uint16_t idx = sel & 0xFFFCu;
+    if (idx == (kFsSel & 0xFFFCu)) {
         out = abi::x86::VmSeg{sel, hw::kSegData32, 0x00000FFFu, kTebVa};
+        return true;
+    }
+    if (idx == (kDsSel & 0xFFFCu) || idx == 0u) {
+        out = abi::x86::VmSeg{sel, hw::kSegData32, 0xFFFFFFFFu, 0};
+        return true;
+    }
+    if (idx == (kCsSel & 0xFFFCu)) {
+        out = abi::x86::VmSeg{sel, hw::kSegCode32, 0xFFFFFFFFu, 0};
         return true;
     }
     return false;
@@ -421,7 +492,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     memset(_base, 0, _arena_size);
     _start_ns = monotonic_ns();
     const char* tr = ::getenv("VRTL_WIN_TRACE");
-    _trace = tr && tr[0] && tr[0] != '0';
+    _trace = (tr && tr[0] >= '1' && tr[0] <= '9') ? static_cast<uint8_t>(tr[0] - '0') : 0u;
     _exe_path = path;
     const size_t slash = _exe_path.find_last_of('/');
     _exe_dir = slash == std::string::npos ? "." : _exe_path.substr(0, slash);
@@ -489,6 +560,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion", "CommonFilesDir", "C:\\Program Files\\Common Files");
     set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion", "SystemRoot", "C:\\Windows");
     set_reg_sz("HKLM\\Software\\Microsoft\\DirectX", "Version", "4.06.02.0436");
+    load_registry();
 
     // Build command line and environment block in kProcDataVa
     std::string cmdline;
@@ -502,7 +574,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
 
     _env_va = kProcDataVa + 0x1000u;
     const char* env_init = "PATH=C:\\WINDOWS;C:\\WINDOWS\\SYSTEM\0WINDIR=C:\\WINDOWS\0TEMP=C:\\TEMP\0\0";
-    memcpy(_base + _env_va, env_init, 69u);
+    memcpy(_base + _env_va, env_init, 67u);
 
     // Initialize TEB (0x00010000) & PEB (0x00011000)
     wr32(kTebVa + 0x00u, 0xFFFFFFFFu); // ExceptionList (SEH end)
@@ -572,12 +644,12 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     r.ds = r.es = r.ss = r.gs = {kDsSel, hw::kSegData32, 0xFFFFFFFFu, 0};
     r.fs = {kFsSel, hw::kSegData32, 0x00000FFFu, kTebVa};
 
-    // Chain guest DLL DllMain(hMod, DLL_PROCESS_ATTACH=1, 0) calls ahead of EXE entry point!
+    // Chain guest DLL DllMain(hMod, DLL_PROCESS_ATTACH=1, lpvReserved=1 for static load) ahead of EXE entry!
     for (size_t i = init_dlls.size(); i-- > 0;) {
         Module* dm = find_module_by_handle(init_dlls[i]);
         if (dm && dm->entry_va && !dm->dll_main_done) {
             dm->dll_main_done = true;
-            const uint32_t args[3] = {dm->base, 1u /* DLL_PROCESS_ATTACH */, 0u};
+            const uint32_t args[3] = {dm->base, 1u /* DLL_PROCESS_ATTACH */, 1u /* static load */};
             invoke_callback(r, dm->entry_va, args, 3u, true);
         }
     }
@@ -613,6 +685,13 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
         if (!t.alive || t.exited || t.suspend_count > 0u) return false;
         if (t.sleep_until_ns && now < t.sleep_until_ns) return false;
         t.sleep_until_ns = 0;
+        if (t.wait_cs) {
+            const uint32_t owner = rd32(t.wait_cs + 12u);
+            if (owner != 0u && owner != t.tid) return false;
+            wr32(t.wait_cs + 12u, t.tid);
+            wr32(t.wait_cs + 8u, rd32(t.wait_cs + 8u) + 1u);
+            t.wait_cs = 0u;
+        }
         if (t.wait_handle) {
             HandleObj* h = get_handle(t.wait_handle);
             if (!h) { t.wait_handle = 0; return true; }
@@ -732,7 +811,7 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
     if (_trace) {
         const ThunkEntry& te = _thunks[id];
         if (te.name != "EnterCriticalSection" && te.name != "LeaveCriticalSection" &&
-            te.name != "InitializeCriticalSection" && te.name != "toupper") {
+            te.name != "InitializeCriticalSection" && (_trace >= 3u || te.name != "toupper")) {
             if (te.name == "CreateFileA" || te.name == "GetFileAttributesA" ||
                 te.name == "GetDriveTypeA" || te.name == "LoadLibraryA" ||
                 te.name == "GetModuleHandleA" || te.name == "FindFirstFileA") {
@@ -742,7 +821,10 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
                        te.name == "RegQueryValueExA" || te.name == "RegSetValueExA") {
                 fprintf(stderr, "win: %s!%s(0x%x, \"%s\") -> 0x%x\n",
                         te.dll.c_str(), te.name.c_str(), a0, a1 ? read_cstr(a1, 128u).c_str() : "", ret);
-            } else if (te.name != "SetFilePointer" && te.name != "ReadFile") {
+            } else if (te.name == "ReadFile" && _trace >= 2u) {
+                fprintf(stderr, "win: kernel32.dll!ReadFile(h=0x%x, dst=0x%x, want=0x%x, ovl=0x%x) -> 0x%x\n",
+                        a0, a1, arg(regs, 2), arg(regs, 4), ret);
+            } else if (_trace >= 2u || (te.name != "SetFilePointer" && te.name != "ReadFile")) {
                 fprintf(stderr, "win: %s!%s(0x%x, 0x%x) -> 0x%x\n", te.dll.c_str(), te.name.c_str(), a0, a1, ret);
             }
         }

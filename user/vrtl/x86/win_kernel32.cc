@@ -137,8 +137,8 @@ void Win::register_kernel32() {
     k("TlsGetValue",                1, &Win::k32_tls_get_value);
     k("TlsSetValue",                2, &Win::k32_tls_set_value);
     k("InitializeCriticalSection",  1, &Win::k32_init_cs);
-    k("EnterCriticalSection",       1, &Win::k32_noop_cs);
-    k("LeaveCriticalSection",       1, &Win::k32_noop_cs);
+    k("EnterCriticalSection",       1, &Win::k32_enter_cs);
+    k("LeaveCriticalSection",       1, &Win::k32_leave_cs);
     k("DeleteCriticalSection",      1, &Win::k32_noop_cs);
     k("CreateEventA",               4, &Win::k32_create_event_a);
     k("SetEvent",                   1, &Win::k32_set_event);
@@ -383,11 +383,27 @@ uint32_t Win::k32_get_file_type(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_flush_file_buffers(Machine&, abi::x86::VmRegs&) { return 1u; }
 
 uint32_t Win::k32_delete_file_a(Machine&, abi::x86::VmRegs& regs) {
-    return ::unlink(translate_path(read_cstr(arg(regs, 0))).c_str()) == 0 ? 1u : 0u;
+    if (::unlink(translate_path(read_cstr(arg(regs, 0))).c_str()) == 0) {
+        set_last_error(0u);
+        return 1u;
+    }
+    set_last_error(kErrFileNotFound);
+    return 0u;
 }
 
 uint32_t Win::k32_create_directory_a(Machine&, abi::x86::VmRegs& regs) {
-    return ::mkdir(translate_path(read_cstr(arg(regs, 0))).c_str(), 0755) == 0 ? 1u : 0u;
+    const std::string p = translate_path(read_cstr(arg(regs, 0)));
+    if (::mkdir(p.c_str(), 0755) == 0) {
+        set_last_error(0u);
+        return 1u;
+    }
+    struct stat st{};
+    if (::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        set_last_error(183u /* ERROR_ALREADY_EXISTS */);
+    } else {
+        set_last_error(3u /* ERROR_PATH_NOT_FOUND */);
+    }
+    return 0u;
 }
 
 uint32_t Win::k32_get_file_attributes_a(Machine&, abi::x86::VmRegs& regs) {
@@ -557,12 +573,27 @@ uint32_t Win::k32_load_library_a(Machine&, abi::x86::VmRegs& regs) {
     std::string base = raw;
     for (char& c : base) if (c == '\\') c = '/';
     const size_t sl = base.find_last_of('/');
-    const std::string bname = to_lower(sl == std::string::npos ? base : base.substr(sl + 1u));
+    std::string bname = to_lower(sl == std::string::npos ? base : base.substr(sl + 1u));
+    if (bname.find('.') == std::string::npos) bname += ".dll";
     if (Module* m = find_module_by_name(bname)) {
         ++m->ref_count;
         return m->base;
     }
-    const std::string hpath = translate_path(raw);
+    std::string hpath;
+    if (sl == std::string::npos) {
+        // Windows LoadLibrary search order: application directory first (case-insensitive)
+        DIR* d = ::opendir(_exe_dir.c_str());
+        if (d) {
+            while (dirent* e = ::readdir(d)) {
+                if (to_lower(e->d_name) == bname) {
+                    hpath = _exe_dir + "/" + e->d_name;
+                    break;
+                }
+            }
+            ::closedir(d);
+        }
+    }
+    if (hpath.empty()) hpath = translate_path(raw);
     std::vector<uint32_t> init_dlls;
     const uint32_t hmod = load_pe_module(hpath, bname, false, &init_dlls);
     if (!hmod) {
@@ -704,6 +735,33 @@ uint32_t Win::k32_init_cs(Machine&, abi::x86::VmRegs& regs) {
     if (uint8_t* p = gptr(arg(regs, 0), 24u)) memset(p, 0, 24u);
     return 0;
 }
+uint32_t Win::k32_enter_cs(Machine& machine, abi::x86::VmRegs& regs) {
+    const uint32_t cs = arg(regs, 0);
+    if (!cs || !gptr(cs, 24u) || _cur_thread >= _threads.size()) return 0;
+    const uint32_t tid = _threads[_cur_thread].tid;
+    const uint32_t owner = rd32(cs + 12u);
+    if (owner == 0u || owner == tid) {
+        wr32(cs + 12u, tid);
+        wr32(cs + 8u, rd32(cs + 8u) + 1u);
+        return 0;
+    }
+    regs.rax = 0u;
+    _threads[_cur_thread].wait_cs = cs;
+    (void)yield_thread(machine, regs, true);
+    return 0;
+}
+uint32_t Win::k32_leave_cs(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t cs = arg(regs, 0);
+    if (!cs || !gptr(cs, 24u)) return 0;
+    const uint32_t cnt = rd32(cs + 8u);
+    if (cnt > 1u) {
+        wr32(cs + 8u, cnt - 1u);
+    } else {
+        wr32(cs + 8u, 0u);
+        wr32(cs + 12u, 0u);
+    }
+    return 0;
+}
 uint32_t Win::k32_noop_cs(Machine&, abi::x86::VmRegs&) { return 0; }
 
 uint32_t Win::k32_create_event_a(Machine&, abi::x86::VmRegs& regs) {
@@ -713,7 +771,7 @@ uint32_t Win::k32_create_event_a(Machine&, abi::x86::VmRegs& regs) {
         for (size_t i = 1; i < _handles.size(); ++i) {
             if (_handles[i].kind == HandleKind::kEvent && _handles[i].str0 == name) {
                 set_last_error(183u /* ERROR_ALREADY_EXISTS */);
-                return static_cast<uint32_t>((i << 2) | 0x100u);
+                return static_cast<uint32_t>((i << 2) + 0x100u);
             }
         }
     }
@@ -740,7 +798,7 @@ uint32_t Win::k32_create_mutex_a(Machine&, abi::x86::VmRegs& regs) {
         for (size_t i = 1; i < _handles.size(); ++i) {
             if (_handles[i].kind == HandleKind::kMutex && _handles[i].str0 == name) {
                 set_last_error(183u /* ERROR_ALREADY_EXISTS */);
-                return static_cast<uint32_t>((i << 2) | 0x100u);
+                return static_cast<uint32_t>((i << 2) + 0x100u);
             }
         }
     }
@@ -833,19 +891,38 @@ uint32_t Win::k32_get_drive_type_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_get_disk_free_space_a(Machine&, abi::x86::VmRegs& regs) {
-    if (const uint32_t a = arg(regs, 1)) wr32(a, 8u);
-    if (const uint32_t a = arg(regs, 2)) wr32(a, 512u);
-    if (const uint32_t a = arg(regs, 3)) wr32(a, 65536u);
-    if (const uint32_t a = arg(regs, 4)) wr32(a, 131072u);
+    const std::string p = to_lower(read_cstr(arg(regs, 0)));
+    bool is_cd = false;
+    if (!p.empty() && p[0] >= 'a' && p[0] <= 'z') {
+        const DriveMap& d = _drives[p[0] - 'a'];
+        is_cd = !d.host_dir.empty() ? d.cdrom : (p[0] == 'd');
+    }
+    if (is_cd) {
+        if (const uint32_t a = arg(regs, 1)) wr32(a, 1u);      // SectorsPerCluster
+        if (const uint32_t a = arg(regs, 2)) wr32(a, 2048u);   // BytesPerSector (ISO-9660)
+        if (const uint32_t a = arg(regs, 3)) wr32(a, 0u);      // FreeClusters (read-only CD)
+        if (const uint32_t a = arg(regs, 4)) wr32(a, 327680u); // TotalClusters (~640 MiB)
+    } else {
+        if (const uint32_t a = arg(regs, 1)) wr32(a, 8u);
+        if (const uint32_t a = arg(regs, 2)) wr32(a, 512u);
+        if (const uint32_t a = arg(regs, 3)) wr32(a, 65536u);
+        if (const uint32_t a = arg(regs, 4)) wr32(a, 131072u);
+    }
     return 1u;
 }
 
 uint32_t Win::k32_get_volume_info_a(Machine&, abi::x86::VmRegs& regs) {
-    write_cstr(arg(regs, 1), arg(regs, 2), "STARCRAFT");
+    const std::string p = to_lower(read_cstr(arg(regs, 0)));
+    bool is_cd = false;
+    if (!p.empty() && p[0] >= 'a' && p[0] <= 'z') {
+        const DriveMap& d = _drives[p[0] - 'a'];
+        is_cd = !d.host_dir.empty() ? d.cdrom : (p[0] == 'd');
+    }
+    write_cstr(arg(regs, 1), arg(regs, 2), is_cd ? "STARCRAFT" : "LOCALDISK");
     if (const uint32_t ser = arg(regs, 3)) wr32(ser, 0x19980331u);
     if (const uint32_t mcl = arg(regs, 4)) wr32(mcl, 255u);
     if (const uint32_t flg = arg(regs, 5)) wr32(flg, 0u);
-    write_cstr(arg(regs, 6), arg(regs, 7), "FAT32");
+    write_cstr(arg(regs, 6), arg(regs, 7), is_cd ? "CDFS" : "FAT32");
     return 1u;
 }
 
@@ -906,9 +983,21 @@ uint32_t Win::adv_reg_open_a(Machine&, abi::x86::VmRegs& regs) {
         if (!p) return kErrInvalidParam;
         prefix = p->str0;
     }
-    const std::string sub = read_cstr(sub_va);
+    std::string sub = read_cstr(sub_va);
+    while (!sub.empty() && sub.front() == '\\') sub.erase(sub.begin());
+    while (!sub.empty() && sub.back() == '\\') sub.pop_back();
     const std::string full = to_lower(sub.empty() ? prefix : (prefix + "\\" + sub));
-    if (_registry.find(full) == _registry.end()) return kErrFileNotFound;
+    bool found = (_registry.find(full) != _registry.end()) || sub.empty();
+    if (!found) {
+        const std::string pfx = full + "\\";
+        for (const auto& kv : _registry) {
+            if (kv.first.size() > pfx.size() && kv.first.compare(0, pfx.size(), pfx) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return kErrFileNotFound;
     HandleObj o;
     o.kind = HandleKind::kRegKey;
     o.str0 = full;
@@ -924,9 +1013,15 @@ uint32_t Win::adv_reg_create_a(Machine&, abi::x86::VmRegs& regs) {
         if (!p) return kErrInvalidParam;
         prefix = p->str0;
     }
-    const std::string sub = read_cstr(sub_va);
+    std::string sub = read_cstr(sub_va);
+    while (!sub.empty() && sub.front() == '\\') sub.erase(sub.begin());
+    while (!sub.empty() && sub.back() == '\\') sub.pop_back();
     const std::string full = to_lower(sub.empty() ? prefix : (prefix + "\\" + sub));
     const bool existed = _registry.find(full) != _registry.end();
+    // Ensure every ancestor key exists in the registry tree
+    for (size_t pos = full.find('\\'); pos != std::string::npos; pos = full.find('\\', pos + 1u)) {
+        (void)_registry[full.substr(0, pos)];
+    }
     (void)_registry[full];
     HandleObj o;
     o.kind = HandleKind::kRegKey;
@@ -967,12 +1062,91 @@ uint32_t Win::adv_reg_set_a(Machine&, abi::x86::VmRegs& regs) {
         if (const uint8_t* src = gptr(dva, len)) rv.data.assign(src, src + len);
     }
     _registry[k->str0][vname] = std::move(rv);
+    save_registry();
     return 0u;
 }
 
 uint32_t Win::adv_reg_close(Machine&, abi::x86::VmRegs& regs) {
     (void)close_handle(arg(regs, 0));
     return 0u;
+}
+
+void Win::load_registry() {
+    const std::string& cdir = _drives['c' - 'a'].host_dir;
+    if (cdir.empty()) return;
+    const std::string path = cdir + "/Windows/vrtl_reg.dat";
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    auto rd_exact = [&](void* p, size_t n) -> bool {
+        uint8_t* d = static_cast<uint8_t*>(p);
+        while (n > 0) {
+            const ssize_t r = ::read(fd, d, n);
+            if (r <= 0) return false;
+            d += r;
+            n -= static_cast<size_t>(r);
+        }
+        return true;
+    };
+    uint32_t magic = 0, nkeys = 0;
+    if (!rd_exact(&magic, 4u) || magic != 0x47455256u /* "VREG" */ || !rd_exact(&nkeys, 4u) || nkeys > 4096u) {
+        ::close(fd);
+        return;
+    }
+    for (uint32_t i = 0; i < nkeys; ++i) {
+        uint32_t klen = 0, nvals = 0;
+        if (!rd_exact(&klen, 4u) || klen > 1024u) break;
+        std::string key(klen, '\0');
+        if (klen && !rd_exact(key.data(), klen)) break;
+        if (!rd_exact(&nvals, 4u) || nvals > 1024u) break;
+        auto& kmap = _registry[key];
+        for (uint32_t j = 0; j < nvals; ++j) {
+            uint32_t vlen = 0, vtype = 0, dlen = 0;
+            if (!rd_exact(&vlen, 4u) || vlen > 1024u) { ::close(fd); return; }
+            std::string vname(vlen, '\0');
+            if (vlen && !rd_exact(vname.data(), vlen)) { ::close(fd); return; }
+            if (!rd_exact(&vtype, 4u) || !rd_exact(&dlen, 4u) || dlen > 65536u) { ::close(fd); return; }
+            RegValue rv;
+            rv.type = vtype;
+            rv.data.resize(dlen);
+            if (dlen && !rd_exact(rv.data.data(), dlen)) { ::close(fd); return; }
+            kmap[vname] = std::move(rv);
+        }
+    }
+    ::close(fd);
+}
+
+void Win::save_registry() const {
+    const std::string& cdir = _drives['c' - 'a'].host_dir;
+    if (cdir.empty()) return;
+    const std::string wdir = cdir + "/Windows";
+    (void)::mkdir(wdir.c_str(), 0755);
+    const std::string path = wdir + "/vrtl_reg.dat";
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    auto wr_exact = [&](const void* p, size_t n) {
+        if (n) (void)::write(fd, p, n);
+    };
+    const uint32_t magic = 0x47455256u;
+    const uint32_t nkeys = static_cast<uint32_t>(_registry.size());
+    wr_exact(&magic, 4u);
+    wr_exact(&nkeys, 4u);
+    for (const auto& kv : _registry) {
+        const uint32_t klen = static_cast<uint32_t>(kv.first.size());
+        const uint32_t nvals = static_cast<uint32_t>(kv.second.size());
+        wr_exact(&klen, 4u);
+        wr_exact(kv.first.data(), klen);
+        wr_exact(&nvals, 4u);
+        for (const auto& vv : kv.second) {
+            const uint32_t vlen = static_cast<uint32_t>(vv.first.size());
+            const uint32_t dlen = static_cast<uint32_t>(vv.second.data.size());
+            wr_exact(&vlen, 4u);
+            wr_exact(vv.first.data(), vlen);
+            wr_exact(&vv.second.type, 4u);
+            wr_exact(&dlen, 4u);
+            wr_exact(vv.second.data.data(), dlen);
+        }
+    }
+    ::close(fd);
 }
 
 } // namespace vrtl

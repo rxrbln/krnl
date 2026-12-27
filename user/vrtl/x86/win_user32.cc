@@ -263,11 +263,18 @@ uint32_t Win::u32_destroy_window(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::u32_show_window(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hwnd = arg(regs, 0);
     if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
+        const bool was_vis = o->wnd->visible;
         o->wnd->visible = arg(regs, 1) != 0;
         if (o->wnd->visible) {
+            const uint32_t t = tick_ms();
+            if (!was_vis) {
+                _msg_queue.push_back({hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u, t, _cursor_x, _cursor_y});
+                _msg_queue.push_back({hwnd, 0x0006u /* WM_ACTIVATE */,    1u, 0u, t, _cursor_x, _cursor_y});
+                _msg_queue.push_back({hwnd, 0x0007u /* WM_SETFOCUS */,    0u, 0u, t, _cursor_x, _cursor_y});
+            }
             bool has_paint = false;
             for (const WinMsg& m : _msg_queue) if (m.hwnd == hwnd && m.msg == kWmPaint) { has_paint = true; break; }
-            if (!has_paint) _msg_queue.push_back({hwnd, kWmPaint, 0, 0, tick_ms(), _cursor_x, _cursor_y});
+            if (!has_paint) _msg_queue.push_back({hwnd, kWmPaint, 0, 0, t, _cursor_x, _cursor_y});
         }
         return 1u;
     }
@@ -355,7 +362,21 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     return m.msg == kWmQuit ? 0u : 1u;
 }
 
-uint32_t Win::u32_translate_message(Machine&, abi::x86::VmRegs&) { return 1u; }
+uint32_t Win::u32_translate_message(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t msg_va = arg(regs, 0);
+    if (msg_va && rd32(msg_va + 4u) == kWmKeyDown) {
+        const uint32_t hwnd = rd32(msg_va + 0u);
+        const uint32_t vk = rd32(msg_va + 8u);
+        uint32_t ch = 0;
+        if (vk == 0x1Bu || vk == 0x0Du || vk == 0x08u || vk == 0x09u || vk == 0x20u) ch = vk;
+        else if (vk >= '0' && vk <= '9') ch = vk;
+        else if (vk >= 'A' && vk <= 'Z') ch = (_key_state[0x10] & 0x80u) ? vk : (vk - 'A' + 'a');
+        if (ch) {
+            _msg_queue.insert(_msg_queue.begin(), {hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y});
+        }
+    }
+    return 1u;
+}
 
 uint32_t Win::u32_dispatch_message_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t msg_va = arg(regs, 0);

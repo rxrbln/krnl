@@ -266,8 +266,8 @@ void Win::register_compat() {
     k("SetVolumeLabelA",           2, &Win::k32_ret_one);
     k("WritePrivateProfileStringA",4, &Win::k32_ret_one);
     k("lstrcmpA",                  2, &Win::k32_lstrcmp_a);
-    k("CreateProcessA",           10, &Win::k32_ret_zero);
-    k("GetExitCodeProcess",        2, &Win::k32_ret_one);
+    k("CreateProcessA",           10, &Win::k32_create_process_a);
+    k("GetExitCodeProcess",        2, &Win::k32_get_exit_code_process);
     k("LoadModule",                2, &Win::k32_ret_zero);
     k("RaiseException",            4, &Win::k32_ret_zero);
     k("RtlUnwind",                 4, &Win::k32_ret_zero);
@@ -405,11 +405,76 @@ void Win::register_compat() {
 
     register_api("shell32.dll",  "FindExecutableA",           3, 3, &Win::k32_ret_zero);
     register_api("shell32.dll",  "SHGetPathFromIDListA",      0, 2, &Win::k32_ret_zero);
-    register_api("shell32.dll",  "SHGetSpecialFolderLocation",0, 3, &Win::k32_ret_one);
-    register_api("shell32.dll",  "SHGetDesktopFolder",        0, 1, &Win::k32_ret_one);
+    register_api("shell32.dll",  "SHGetSpecialFolderLocation",0, 3, &Win::k32_ret_efail);
+    register_api("shell32.dll",  "SHGetDesktopFolder",        0, 1, &Win::sh_get_desktop_folder);
     register_api("shell32.dll",  "SHGetFileInfoA",            0, 5, &Win::k32_ret_zero);
-    register_api("shell32.dll",  "SHGetMalloc",               0, 1, &Win::k32_ret_one);
+    register_api("shell32.dll",  "SHGetMalloc",               0, 1, &Win::sh_get_malloc);
     register_api("comdlg32.dll", "GetSaveFileNameA",          0, 1, &Win::k32_ret_zero);
+
+    auto cm = [&](const char* lbl, uint8_t n, ApiFn fn) { return register_com_method(lbl, n, fn); };
+    const uint32_t sh_qi  = cm("SH::QI", 3, &Win::k32_ret_efail);
+    const uint32_t sh_add = cm("SH::AddRef", 1, &Win::k32_ret_one);
+    const uint32_t sh_rel = cm("SH::Release", 1, &Win::k32_ret_zero);
+    _vt_shfolder = alloc_com_vtable({
+        sh_qi, sh_add, sh_rel,
+        cm("IShellFolder::ParseDisplayName", 7, &Win::k32_ret_efail),
+        cm("IShellFolder::EnumObjects",      4, &Win::sh_folder_enum),
+        cm("IShellFolder::BindToObject",     5, &Win::k32_ret_efail),
+        cm("IShellFolder::BindToStorage",    5, &Win::k32_ret_efail),
+        cm("IShellFolder::CompareIDs",       4, &Win::k32_ret_zero),
+        cm("IShellFolder::CreateViewObject", 4, &Win::k32_ret_efail),
+        cm("IShellFolder::GetAttributesOf",  4, &Win::k32_ret_efail),
+        cm("IShellFolder::GetUIObjectOf",    7, &Win::k32_ret_efail),
+        cm("IShellFolder::GetDisplayNameOf", 4, &Win::k32_ret_efail),
+        cm("IShellFolder::SetNameOf",        6, &Win::k32_ret_efail),
+    });
+    _vt_shmalloc = alloc_com_vtable({
+        sh_qi, sh_add, sh_rel,
+        cm("IMalloc::Alloc",        2, &Win::sh_malloc_alloc),
+        cm("IMalloc::Realloc",      3, &Win::sh_malloc_realloc),
+        cm("IMalloc::Free",         2, &Win::sh_malloc_free),
+        cm("IMalloc::GetSize",      2, &Win::sh_malloc_get_size),
+        cm("IMalloc::DidAlloc",     2, &Win::k32_ret_one),
+        cm("IMalloc::HeapMinimize", 1, &Win::k32_ret_zero),
+    });
+    _vt_shenum = alloc_com_vtable({
+        sh_qi, sh_add, sh_rel,
+        cm("IEnumIDList::Next",  4, &Win::sh_enum_next),
+        cm("IEnumIDList::Skip",  2, &Win::k32_ret_one),
+        cm("IEnumIDList::Reset", 1, &Win::k32_ret_zero),
+        cm("IEnumIDList::Clone", 2, &Win::k32_ret_efail),
+    });
+    const uint32_t sl_qi = cm("IShellLink::QI", 3, &Win::sh_link_qi);
+    _vt_shlink = alloc_com_vtable({
+        sl_qi, sh_add, sh_rel,
+        cm("IShellLink::GetPath",             5, &Win::k32_ret_zero),
+        cm("IShellLink::GetIDList",           2, &Win::k32_ret_zero),
+        cm("IShellLink::SetIDList",           2, &Win::k32_ret_zero),
+        cm("IShellLink::GetDescription",      3, &Win::k32_ret_zero),
+        cm("IShellLink::SetDescription",      2, &Win::k32_ret_zero),
+        cm("IShellLink::GetWorkingDirectory", 3, &Win::k32_ret_zero),
+        cm("IShellLink::SetWorkingDirectory", 2, &Win::k32_ret_zero),
+        cm("IShellLink::GetArguments",        3, &Win::k32_ret_zero),
+        cm("IShellLink::SetArguments",        2, &Win::k32_ret_zero),
+        cm("IShellLink::GetHotkey",           2, &Win::k32_ret_zero),
+        cm("IShellLink::SetHotkey",           2, &Win::k32_ret_zero),
+        cm("IShellLink::GetShowCmd",          2, &Win::k32_ret_zero),
+        cm("IShellLink::SetShowCmd",          2, &Win::k32_ret_zero),
+        cm("IShellLink::GetIconLocation",     4, &Win::k32_ret_zero),
+        cm("IShellLink::SetIconLocation",     3, &Win::k32_ret_zero),
+        cm("IShellLink::SetRelativePath",     3, &Win::k32_ret_zero),
+        cm("IShellLink::Resolve",             3, &Win::k32_ret_zero),
+        cm("IShellLink::SetPath",             2, &Win::k32_ret_zero),
+    });
+    _vt_shpersist = alloc_com_vtable({
+        sl_qi, sh_add, sh_rel,
+        cm("IPersistFile::GetClassID",    2, &Win::k32_ret_zero),
+        cm("IPersistFile::IsDirty",       1, &Win::k32_ret_one),
+        cm("IPersistFile::Load",          3, &Win::k32_ret_zero),
+        cm("IPersistFile::Save",          3, &Win::sh_persist_save),
+        cm("IPersistFile::SaveCompleted", 2, &Win::k32_ret_zero),
+        cm("IPersistFile::GetCurFile",    2, &Win::k32_ret_efail),
+    });
 }
 
 // ============================================================================
@@ -885,7 +950,7 @@ uint32_t Win::k32_open_event_a(Machine&, abi::x86::VmRegs& regs) {
     if (!name.empty()) {
         for (size_t i = 1; i < _handles.size(); ++i) {
             if (_handles[i].kind == HandleKind::kEvent && _handles[i].str0 == name) {
-                return static_cast<uint32_t>((i << 2) | 0x100u);
+                return static_cast<uint32_t>((i << 2) + 0x100u);
             }
         }
     }
@@ -940,6 +1005,24 @@ uint32_t Win::k32_get_full_path_name_a(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_get_short_path_name_a(Machine&, abi::x86::VmRegs& regs) {
     return write_cstr(arg(regs, 1), arg(regs, 2), read_cstr(arg(regs, 0)));
+}
+
+uint32_t Win::k32_create_process_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pi = arg(regs, 9);
+    if (pi && gptr(pi, 16u)) {
+        HandleObj pe; pe.kind = HandleKind::kEvent; pe.flag0 = true; pe.flag1 = true;
+        HandleObj te; te.kind = HandleKind::kEvent; te.flag0 = true; te.flag1 = true;
+        wr32(pi + 0u, alloc_handle(std::move(pe)));
+        wr32(pi + 4u, alloc_handle(std::move(te)));
+        wr32(pi + 8u, 1002u);
+        wr32(pi + 12u, 1003u);
+    }
+    return 1u;
+}
+
+uint32_t Win::k32_get_exit_code_process(Machine&, abi::x86::VmRegs& regs) {
+    if (const uint32_t p = arg(regs, 1)) wr32(p, 0u);
+    return 1u;
 }
 
 uint32_t Win::k32_get_windows_dir_a(Machine&, abi::x86::VmRegs& regs) {
@@ -1260,21 +1343,117 @@ uint32_t Win::u32_find_window_a(Machine&, abi::x86::VmRegs& regs) {
         if (_handles[i].kind != HandleKind::kWindow || !_handles[i].wnd) continue;
         if (!want_cls.empty() && to_lower(_handles[i].wnd->class_name) != want_cls) continue;
         if (!want_title.empty() && to_lower(_handles[i].wnd->title) != want_title) continue;
-        return static_cast<uint32_t>((i << 2) | 0x100u);
+        return static_cast<uint32_t>((i << 2) + 0x100u);
     }
     return 0u;
 }
 
+uint32_t Win::k32_ret_efail(Machine&, abi::x86::VmRegs&) {
+    return 0x80004005u; // E_FAIL
+}
+
+uint32_t Win::sh_get_desktop_folder(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t out = arg(regs, 0);
+    if (!out) return 0x80070057u;
+    if (!_sh_folder_obj) {
+        _sh_folder_obj = heap_alloc(8u, true);
+        if (_sh_folder_obj) wr32(_sh_folder_obj, _vt_shfolder);
+    }
+    wr32(out, _sh_folder_obj);
+    return _sh_folder_obj ? 0u : 0x8007000Eu;
+}
+
+uint32_t Win::sh_get_malloc(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t out = arg(regs, 0);
+    if (!out) return 0x80070057u;
+    if (!_sh_malloc_obj) {
+        _sh_malloc_obj = heap_alloc(8u, true);
+        if (_sh_malloc_obj) wr32(_sh_malloc_obj, _vt_shmalloc);
+    }
+    wr32(out, _sh_malloc_obj);
+    return _sh_malloc_obj ? 0u : 0x8007000Eu;
+}
+
+uint32_t Win::sh_malloc_alloc(Machine&, abi::x86::VmRegs& regs) { return heap_alloc(arg(regs, 1), true); }
+uint32_t Win::sh_malloc_realloc(Machine&, abi::x86::VmRegs& regs) { return heap_realloc(arg(regs, 1), arg(regs, 2), true); }
+uint32_t Win::sh_malloc_free(Machine&, abi::x86::VmRegs& regs) { (void)heap_free(arg(regs, 1)); return 0u; }
+uint32_t Win::sh_malloc_get_size(Machine&, abi::x86::VmRegs& regs) { return heap_size(arg(regs, 1)); }
+uint32_t Win::sh_folder_enum(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t out = arg(regs, 3);
+    if (!out) return 0x80070057u;
+    if (!_sh_enum_obj) {
+        _sh_enum_obj = heap_alloc(8u, true);
+        if (_sh_enum_obj) wr32(_sh_enum_obj, _vt_shenum);
+    }
+    wr32(out, _sh_enum_obj);
+    return _sh_enum_obj ? 0u : 0x8007000Eu;
+}
+uint32_t Win::sh_enum_next(Machine&, abi::x86::VmRegs& regs) {
+    if (const uint32_t pf = arg(regs, 3)) wr32(pf, 0u);
+    return 1u; // S_FALSE (end of enumeration)
+}
+
+uint32_t Win::ole_co_create_instance(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ppv = arg(regs, 4);
+    if (!ppv) return 0x80070057u;
+    if (!_sh_link_obj) {
+        _sh_link_obj = heap_alloc(8u, true);
+        if (_sh_link_obj) wr32(_sh_link_obj, _vt_shlink);
+    }
+    wr32(ppv, _sh_link_obj);
+    return _sh_link_obj ? 0u : 0x8007000Eu;
+}
+
+uint32_t Win::sh_link_qi(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ppv = arg(regs, 2);
+    if (!ppv) return 0x80070057u;
+    if (!_sh_persist_obj) {
+        _sh_persist_obj = heap_alloc(8u, true);
+        if (_sh_persist_obj) wr32(_sh_persist_obj, _vt_shpersist);
+    }
+    wr32(ppv, _sh_persist_obj);
+    return _sh_persist_obj ? 0u : 0x8007000Eu;
+}
+
+uint32_t Win::sh_persist_save(Machine&, abi::x86::VmRegs& regs) {
+    const std::string wpath = read_wstr_ascii(arg(regs, 1));
+    if (!wpath.empty()) {
+        const std::string hpath = translate_path(wpath);
+        const int fd = ::open(hpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            const char hdr[4] = {'L', 0, 0, 0};
+            (void)::write(fd, hdr, sizeof(hdr));
+            ::close(fd);
+        }
+    }
+    return 0u; // S_OK
+}
+
 uint32_t Win::u32_get_window_text_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
+    const uint32_t hwnd = arg(regs, 0);
+    for (const DialogState& d : _dlg_stack) {
+        if (d.hdlg == hwnd) return write_cstr(arg(regs, 1), arg(regs, 2), d.title);
+        for (const DlgCtrl& c : d.ctrls) {
+            if (c.hwnd == hwnd) return write_cstr(arg(regs, 1), arg(regs, 2), c.text);
+        }
+    }
+    HandleObj* h = get_handle(hwnd, HandleKind::kWindow);
     if (!h || !h->wnd) return 0u;
     return write_cstr(arg(regs, 1), arg(regs, 2), h->wnd->title);
 }
 
 uint32_t Win::u32_set_window_text_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
+    const uint32_t hwnd = arg(regs, 0);
+    const std::string txt = read_cstr(arg(regs, 1));
+    for (DialogState& d : _dlg_stack) {
+        if (d.hdlg == hwnd) { d.title = txt; d.dirty = true; }
+        for (DlgCtrl& c : d.ctrls) {
+            if (c.hwnd == hwnd) { c.text = txt; d.dirty = true; }
+        }
+    }
+    HandleObj* h = get_handle(hwnd, HandleKind::kWindow);
     if (!h || !h->wnd) return 0u;
-    h->wnd->title = read_cstr(arg(regs, 1));
+    h->wnd->title = txt;
     return 1u;
 }
 

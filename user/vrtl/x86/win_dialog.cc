@@ -292,6 +292,9 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hdlg = dlg.hdlg;
     const uint32_t first_ctrl = (dlg.focus_idx >= 0 && static_cast<size_t>(dlg.focus_idx) < dlg.ctrls.size())
                                 ? dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].hwnd : 0u;
+    dlg.saved_bg = _pic.pixels;
+    dlg.saved_bg_w = _pic.width;
+    dlg.saved_bg_h = _pic.height;
     _dlg_stack.push_back(std::move(dlg));
 
     // Point execution at the modal dialog loop stub, then invoke WM_INITDIALOG on top of it
@@ -369,9 +372,16 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
         const uint32_t ret_rip = dlg.saved_rip;
         const uint32_t ret_rsp = dlg.saved_rsp;
         const uint32_t ret_val = dlg.result;
+        if (!dlg.saved_bg.empty()) {
+            _pic.width = dlg.saved_bg_w;
+            _pic.height = dlg.saved_bg_h;
+            _pic.pixels = std::move(dlg.saved_bg);
+            if (_window) _window->show(_pic, false);
+        }
         for (const DlgCtrl& c : dlg.ctrls) close_handle(c.hwnd);
         close_handle(dlg.hdlg);
         _dlg_stack.pop_back();
+        if (!_dlg_stack.empty()) _dlg_stack.back().dirty = true;
         regs.rip = ret_rip;
         regs.rsp = ret_rsp;
         regs.rax = ret_val;
@@ -402,6 +412,14 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
             dlg.ended = true;
             dlg.result = 2u;
             return;
+        }
+        if (m.hwnd == dlg.hdlg && m.msg >= 0x0400u) {
+            // Forward posted WM_USER / WM_APP messages (e.g. worker thread completion) to DlgProc
+            if (dlg.dlg_proc) {
+                const uint32_t args[4] = {dlg.hdlg, m.msg, m.wparam, m.lparam};
+                invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                return;
+            }
         }
         if (m.msg == kWmKeyDown) {
             if (m.wparam == 0x1Bu) { // Escape -> IDCANCEL

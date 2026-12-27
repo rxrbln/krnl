@@ -240,6 +240,8 @@ public:
     // Shared helpers
     static std::string to_lower(const std::string& s);
     static bool wildcard_match(const char* pat, const char* str);
+    void load_registry();
+    void save_registry() const;
 
 private:
     struct ThunkEntry {
@@ -280,6 +282,7 @@ private:
         bool exited = false;
         uint32_t exit_code = 0u;
         uint32_t wait_handle = 0u;
+        uint32_t wait_cs = 0u;
         uint64_t sleep_until_ns = 0u;
     };
     struct DlgCtrl {
@@ -304,6 +307,8 @@ private:
         bool ended = false;
         uint32_t result = 0;
         bool dirty = true;
+        std::vector<uint32_t> saved_bg;
+        uint32_t saved_bg_w = 0, saved_bg_h = 0;
     };
     struct RegValue {
         uint32_t type = 1; // REG_SZ=1, REG_BINARY=3, REG_DWORD=4
@@ -383,6 +388,8 @@ private:
     uint32_t k32_tls_get_value(Machine&, abi::x86::VmRegs&);
     uint32_t k32_tls_set_value(Machine&, abi::x86::VmRegs&);
     uint32_t k32_init_cs(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_enter_cs(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_leave_cs(Machine&, abi::x86::VmRegs&);
     uint32_t k32_noop_cs(Machine&, abi::x86::VmRegs&);
     uint32_t k32_create_event_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_set_event(Machine&, abi::x86::VmRegs&);
@@ -408,6 +415,18 @@ private:
     uint32_t k32_is_bad_ptr(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_zero(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_one(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_ret_efail(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_get_desktop_folder(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_get_malloc(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_malloc_alloc(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_malloc_realloc(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_malloc_free(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_malloc_get_size(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_folder_enum(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_enum_next(Machine&, abi::x86::VmRegs&);
+    uint32_t ole_co_create_instance(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_link_qi(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_persist_save(Machine&, abi::x86::VmRegs&);
 
     // advapi32
     uint32_t adv_reg_open_a(Machine&, abi::x86::VmRegs&);
@@ -590,6 +609,8 @@ private:
     uint32_t k32_get_system_dir_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_move_file_ex_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_remove_dir_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_process_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_exit_code_process(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lstrcmp_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_get_user_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_reg_open_legacy_a(Machine&, abi::x86::VmRegs&);
@@ -693,13 +714,13 @@ private:
     std::vector<Module> _modules;
     std::vector<bool> _tls_used;
     std::vector<uint32_t> _tls_vals;
-    std::vector<HandleObj> _handles; // index 0 unused; handle = (idx << 2) | 0x100
+    std::vector<HandleObj> _handles; // index 0 unused; handle = (idx << 2) + 0x100
     std::unordered_map<std::string, std::unordered_map<std::string, RegValue>> _registry;
 
     // Windowing, input & messages
     bool _allow_window = true;
     bool _allow_sound = true;
-    bool _trace = false;
+    uint8_t _trace = 0;
     std::unique_ptr<Window> _window;
     std::unique_ptr<SoundOut> _sound;
     bool _sound_started = false;
@@ -716,6 +737,8 @@ private:
     // DirectDraw & DirectSound COM vtable VAs
     uint32_t _vt_ddraw = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
     uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
+    uint32_t _vt_shfolder = 0, _vt_shmalloc = 0, _vt_shenum = 0, _vt_shlink = 0, _vt_shpersist = 0;
+    uint32_t _sh_folder_obj = 0, _sh_malloc_obj = 0, _sh_enum_obj = 0, _sh_link_obj = 0, _sh_persist_obj = 0;
     uint32_t _dd_width = 640, _dd_height = 480, _dd_bpp = 8;
     uint32_t _dd_primary = 0;
     uint32_t _dd_palette = 0;

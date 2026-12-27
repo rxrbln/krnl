@@ -197,7 +197,6 @@ void Win::present_ddraw_primary() {
 }
 
 void Win::mix_dsound_audio() {
-    if (!_allow_sound) return;
     bool any_playing = false;
     for (size_t i = 1; i < _handles.size(); ++i) {
         if (_handles[i].kind == HandleKind::kDSBuffer && _handles[i].dsb &&
@@ -211,8 +210,34 @@ void Win::mix_dsound_audio() {
         _last_audio_ns = now;
         return;
     }
+    const uint64_t dt_ns = now > _last_audio_ns ? (now - _last_audio_ns) : 0ull;
+    if (dt_ns < 5'000'000ull) return; // mix/advance in >=5 ms slices
+    if (!_allow_sound || !SoundOut::available()) {
+        // Headless/silent mode: still advance DirectSound play cursors in real time for audio-synced video (Smacker)
+        _last_audio_ns = now;
+        const uint64_t clamped_ns = dt_ns > 80'000'000ull ? 80'000'000ull : dt_ns;
+        for (size_t i = 1; i < _handles.size(); ++i) {
+            if (_handles[i].kind != HandleKind::kDSBuffer || !_handles[i].dsb) continue;
+            DSoundBuffer& b = *_handles[i].dsb;
+            if (!b.playing || b.primary || b.size == 0) continue;
+            const uint32_t ch = b.channels >= 2u ? 2u : 1u;
+            const uint32_t bps = b.bits == 8u ? 1u : 2u;
+            const uint32_t frame_bytes = ch * bps;
+            const uint32_t rate = b.rate ? b.rate : 22050u;
+            const uint64_t adv_frames = (clamped_ns * rate) / 1'000'000'000ull;
+            const uint64_t adv_bytes = adv_frames * frame_bytes;
+            if (b.looping) {
+                b.play_pos = static_cast<uint32_t>((b.play_pos + adv_bytes) % b.size);
+            } else if (b.play_pos + adv_bytes >= b.size) {
+                b.playing = false;
+                b.play_pos = 0;
+            } else {
+                b.play_pos += static_cast<uint32_t>(adv_bytes);
+            }
+        }
+        return;
+    }
     if (!_sound) {
-        if (!SoundOut::available()) return;
         _sound = std::make_unique<SoundOut>(_vm.ring());
     }
     constexpr uint32_t kOutRate = 44100u;
@@ -222,8 +247,6 @@ void Win::mix_dsound_audio() {
         _last_audio_ns = now;
         return;
     }
-    const uint64_t dt_ns = now > _last_audio_ns ? (now - _last_audio_ns) : 0ull;
-    if (dt_ns < 5'000'000ull) return; // mix in >=5 ms slices
     _last_audio_ns = now;
     const uint64_t clamped_ns = dt_ns > 80'000'000ull ? 80'000'000ull : dt_ns;
     const uint32_t frames = _sound->frames_in(clamped_ns);
@@ -444,8 +467,8 @@ void Win::register_dx() {
     // Lightweight stubs for commonly imported Win9x companion DLLs
     register_api("ole32.dll",   "CoInitialize",          0, 1, &Win::k32_ret_zero);
     register_api("ole32.dll",   "CoUninitialize",        0, 0, &Win::k32_ret_zero);
-    register_api("ole32.dll",   "CoCreateInstance",      0, 5, &Win::k32_ret_zero);
-    register_api("dinput.dll",  "DirectInputCreateA",    0, 4, &Win::k32_ret_zero);
+    register_api("ole32.dll",   "CoCreateInstance",      0, 5, &Win::ole_co_create_instance);
+    register_api("dinput.dll",  "DirectInputCreateA",    0, 4, &Win::k32_ret_efail);
     register_api("shell32.dll", "ShellExecuteA",         0, 6, &Win::k32_ret_one);
     register_api("shell32.dll", "SHGetFolderPathA",      0, 5, &Win::k32_ret_zero);
     register_api("version.dll", "GetFileVersionInfoSizeA", 0, 2, &Win::k32_ret_zero);
