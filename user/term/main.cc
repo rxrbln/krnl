@@ -741,7 +741,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!once_mode && pty_m >= 0) {
         static constexpr char kLoginArgs[] = "login -l";
         const char* const shell = login ? "login" : "sh";
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(shell),
+        // Request the terminal's own capabilities explicitly. The default spawn mask drops kCapSuper.
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(shell),
                                     static_cast<uint32_t>(usr::cstr_len(shell)), 2u, 27);
         if (login) sp.aux[0] = reinterpret_cast<uintptr_t>(kLoginArgs), sp.aux[1] = sizeof(kLoginArgs) - 1;
         const int32_t slave = open_pty("slave");

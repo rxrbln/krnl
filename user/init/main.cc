@@ -1139,6 +1139,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::KlogLine(ring).s("[init] no account in /etc/shadow has a SHA-512 password: the console gives a shell of root");
     }
 
+    // term passes the local console capabilities to its PTY child.
+    constexpr uint32_t kConsoleCaps = abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind;
+
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
     // If no display device is available (e.g. legacy VGA text mode), fall back to sh on /dev/cons.
 #ifdef KRNL_GUI
@@ -1160,10 +1163,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const int32_t dri_fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead);
             if (dri_fd >= 0) {
                 (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dri_fd), 0, 0, 0, 13));
-                terminal_started = spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0, login ? "term --login" : nullptr) >= 0;
+                terminal_started = spawn_with_caps(ring, "term", kConsoleCaps, 0, login ? "term --login" : nullptr) >= 0;
             }
         } else if (gpu.pid >= 0 && file_contains(ring, "/dev/fb0/ctl", "drv=boot-fb")) {
-            terminal_started = spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0, login ? "term --login" : nullptr) >= 0;
+            terminal_started = spawn_with_caps(ring, "term", kConsoleCaps, 0, login ? "term --login" : nullptr) >= 0;
         } else if (gpu.pid >= 0 && stop_service(ring, gpu.name, gpu.pid)) {
             gpu.pid = -1;
         }
@@ -1180,7 +1183,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
                                                  reinterpret_cast<uintptr_t>(kHello), sizeof(kHello) - 1, 0, 10));
         const int32_t cfd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
-        const ManagedSvc shell{login ? "login" : "sh", abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1, 0, false, false,
+        const ManagedSvc shell{login ? "login" : "sh", kConsoleCaps, -1, 0, false, false,
                                login ? "login -l" : nullptr};
         const int32_t pid = spawn_daemon(ring, shell, 0, cfd);
         if (pid < 0) usr::KlogLine(ring).s("[init] cannot start ").s(shell.name).s(" on the console");
