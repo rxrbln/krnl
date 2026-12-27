@@ -35,6 +35,19 @@ public:
     int32_t fd() const { return fd_; }
     uint32_t reconnects() const { return reconnects_; }
 
+    // One bounded resume attempt. Never replay writes during a health check.
+    template<class Check>
+    bool reconnect_clean(Check check) {
+        if (!log_.empty()) return false;
+        const int32_t fd = p9_open(*ring_, path_.data(), flags_);
+        if (fd < 0) return false;
+        const bool ok = check(fd) && ring_call(*ring_, make_sqe(abi::OpCode::kDup2, static_cast<uint32_t>(fd),
+            0, 0, static_cast<uint32_t>(fd_), 0x424d)) == fd_;
+        close(*ring_, fd);
+        if (ok) ++reconnects_;
+        return ok;
+    }
+
     // One read or write of shared memory; data: the bytes of a write as the caller has them, logged once accepted
     int32_t io(const abi::Sqe& sq, const uint8_t* data) {
         for (uint32_t servers = 0;; ++servers) {

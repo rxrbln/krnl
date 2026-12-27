@@ -314,6 +314,27 @@ and 1.88 W without one. Median package C2 residency rose from 54.6% to
 86.2%. Package C3 through C10 stayed at zero. These readings cover the
 processor package only.
 
+## Device checks after suspend to RAM
+
+The following checks also run on S3 when the corresponding service is active.
+
+| Hook | Evidence after wake | One permitted repair |
+|---|---|---|
+| Network | Previously up USB or PCI adapters by MAC, PCI location and config access, Wi-Fi driver status where available | Process USB hotplug again for a missing USB adapter |
+| Sound | Driver resume result and PCI power state where available | Retry resume on affected cards |
+| ACPI | SCI and expected button and GPE enable bits | Set missing event enables without clearing pending events |
+| Block | USB disk number, presence, geometry, partition count and first partition ID | Process pending USB disk changes |
+| ext2 | Read the mounted superblock and compare magic, geometry and UUID | Retry a read or reopen a clean stale mount by unique PARTUUID at the same path after checking the candidate superblock |
+
+For S3 the block service suspends before USB so it can record the attached
+disks before disconnect. S4 keeps its existing order. The ext2 check never
+replays writes. Reopening requires a successful sync or read-only mount
+and an empty write log. A different filesystem fails validation.
+
+A check covers only the state listed above. For example, network validation
+does not require carrier or association, sound validation does not test
+playback, and matching disk geometry alone cannot identify replacement media.
+
 ## Intel PCH idle diagnostics with pmcstat
 
 Build with `make ARCH=x86_64 build/x86_64/user/ext2_pmcstat.elf`.

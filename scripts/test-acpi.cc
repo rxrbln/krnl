@@ -119,6 +119,12 @@ static void test_events(Aml& a) {
     constexpr uint32_t kOn = 1u << 3 | 1u << 5 | 1u << 0x17; // not 8, which only wakes the machine
     CHECK(e.take_hardware() && h.smi == 0xA0);
     CHECK(e.enable() && h.en == kOn && h.pm1e == 0x300 && e.count() == 3);
+    CHECK(e.can_check() && e.check_enables(false));
+    h.en = 1u << 9; h.pm1e = 0x400; h.sts = 1u << 3;
+    CHECK(!e.check_enables(false) && h.en == (1u << 9) && h.pm1e == 0x400);
+    CHECK(e.check_enables(true) && e.check_enables(false));
+    CHECK(h.en == (kOn | (1u << 9)) && h.pm1e == 0x700 && h.sts == (1u << 3));
+    h.en = kOn; h.pm1e = 0x300; h.sts = 0;
     h.ram[0x11] = 0x34, h.ram[0x12] = 0x12;
     uint64_t v = 0;
     CHECK(a.eval_int(a.find("\\_SB.EC0.RD"), &v) && v == 0x1234 && h.maxlock >= 1 && h.locks == 0);

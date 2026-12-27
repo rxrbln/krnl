@@ -57,12 +57,28 @@ void run_timers() {
     (void)usr::take_stop_requests(g_ring);
     usr::PmHook pm;
     (void)pm.init(g_ring, "30-net");
+    struct Adapter {
+        NicBus bus;
+        uint32_t unit;
+        uint8_t mac[6];
+    };
+    Vec<Adapter> expected;
+    bool captured = false, resumed = true, missing_usb = false;
     auto handle_msg = [&](abi::IpcMsg& msg) {
-        if (pm.handle(
+        if (pm.handle_checked(
                 g_ring, msg,
                 [&]() -> int32_t {
+                    expected.clear();
+                    captured = true;
+                    resumed = true;
                     for (Iface* ifc : g_ifaces) {
                         if (!ifc || !ifc->nic || ifc->nic->pm_suspended) continue;
+                        const auto* nic = ifc->nic;
+                        if (ifc->up && (nic->bus == NicBus::kUsb || nic->bus == NicBus::kPci)) {
+                            Adapter a{nic->bus, nic->unit, {}};
+                            __builtin_memcpy(a.mac, nic->mac, sizeof(a.mac));
+                            if (!expected.push(a)) captured = false;
+                        }
                         if (ifc->nic->suspend) {
                             ifc->nic->suspend(ifc->nic, g_ring);
                             if (ifc->nic->bus == NicBus::kPci) {
@@ -81,7 +97,7 @@ void run_timers() {
                             (void)usr::pci_set_power_state(g_ring, ifc->nic->unit, 0u);
                         }
                         if (ifc->up && ifc->nic->resume) {
-                            (void)ifc->nic->resume(ifc->nic, g_ring);
+                            if (!ifc->nic->resume(ifc->nic, g_ring)) resumed = false;
                             ifc->nic->pm_suspended = false;
                             ifc->link_at = g_now;
                         } else if (!ifc->up && ifc->nic->pm_suspended && ifc->nic->bus == NicBus::kPci) {
@@ -90,6 +106,44 @@ void run_timers() {
                         }
                     }
                     usr::KlogLine(g_ring).s("net-srv: pm resumed");
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t {
+                    if (!resumed) return abi::kErrReset;
+                    if (!captured || expected.empty()) return abi::kErrNotImpl;
+                    missing_usb = false;
+                    for (const auto& a : expected) {
+                        NicDev* found = nullptr;
+                        for (auto* iface : g_ifaces) {
+                            auto* n = iface->nic;
+                            if (!n || n->bus != a.bus || (a.bus == NicBus::kPci && n->unit != a.unit) ||
+                                __builtin_memcmp(n->mac, a.mac, sizeof(a.mac))) continue;
+                            if (!iface->up) return abi::kErrNotImpl;
+                            if (!n->removed || !n->removed(n)) found = n;
+                        }
+                        if (!found) {
+                            if (a.bus != NicBus::kUsb) return abi::kErrReset;
+                            missing_usb = true;
+                            continue;
+                        }
+                        if (found->pm_suspended) return abi::kErrReset;
+                        if (a.bus == NicBus::kPci) {
+                            uint32_t id = 0;
+                            if (!usr::pci_cfg_read32(g_ring, found->unit, 0, &id) || id == ~0u || !id)
+                                return abi::kErrReset;
+                        }
+                        // No carrier or association is normal for an idle adapter.
+                        if (found->wifi && found->wifi->status) {
+                            WifiStatus status{};
+                            if (!found->wifi->status(found, &status) || status.state == WifiState::kError)
+                                return abi::kErrReset;
+                        }
+                    }
+                    return missing_usb ? abi::kErrIo : abi::kErrOk;
+                },
+                [&] {
+                    if (!missing_usb) return abi::kErrNotImpl;
+                    check_hotplug();
                     return abi::kErrOk;
                 })) {
             return;

@@ -810,8 +810,13 @@ void Service::serve() {
         if (irq) q.aux[0] = fadt.sci;
         else q.aux[1] = 1000;
         if (usr::ring_call(ring, q) <= 0) continue;
-        if (pm.handle(ring, msg, [this, &msg] { return pm_suspend(msg.file_offset == abi::kPmActionHibernate ? 4u : 3u); },
-                      [this, &msg] { return pm_resume(msg.file_offset == abi::kPmActionResumeS4 ? 4u : 3u); })) continue;
+        if (pm.handle_checked(ring, msg, [this, &msg] { return pm_suspend(msg.file_offset == abi::kPmActionHibernate ? 4u : 3u); },
+                      [this, &msg] { return pm_resume(msg.file_offset == abi::kPmActionResumeS4 ? 4u : 3u); },
+                      [this] {
+                          if (!started || !events.can_check()) return abi::kErrNotImpl;
+                          return events.check_enables(false) ? abi::kErrOk : abi::kErrIo;
+                      },
+                      [this] { return events.check_enables(true) ? abi::kErrOk : abi::kErrIo; })) continue;
         const auto op = static_cast<abi::OpCode>(msg.op);
         File* const f = op != abi::OpCode::kOpen && op != abi::OpCode::kStat && msg.fid && msg.fid <= files.size() ? files[msg.fid - 1] : nullptr;
         const uint8_t* data = nullptr;

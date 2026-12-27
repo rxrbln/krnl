@@ -844,7 +844,7 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
         g_s4.dev_fid = 0;
         g_s4.dev_opened = false;
         g_s4.io_shm = io_shm;
-        g_s4.hook_count = collect_pm_hooks(g_s4.hooks, g_s4.epochs);
+        g_s4.hook_count = collect_pm_hooks(g_s4.hooks, g_s4.epochs, true);
         g_s4.hook_cursor = 0;
         g_s4.resume_count = 0;
         g_s4.stat_suspended = g_s4.stat_resumed = g_s4.stat_timeouts = 0;

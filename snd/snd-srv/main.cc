@@ -238,7 +238,7 @@ void Server::run() {
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 256);
         if (wait) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = wait;
         if (usr::ipc_recv(_ring, recv) <= 0) continue;
-        if (_pm.handle(
+        if (_pm.handle_checked(
                 _ring, msg,
                 [this]() -> int32_t {
                     for (size_t i = 0; i < _card_count; ++i) _cards[i].suspend(_ring, false);
@@ -248,6 +248,21 @@ void Server::run() {
                 [this]() -> int32_t {
                     for (size_t i = 0; i < _card_count; ++i) _cards[i].resume(_ring);
                     usr::KlogLine(_ring).s("snd-srv: pm resumed");
+                    return abi::kErrOk;
+                },
+                [this]() -> int32_t {
+                    if (!_card_count) return abi::kErrNotImpl;
+                    int32_t result = abi::kErrOk;
+                    for (size_t i = 0; i < _card_count; ++i) {
+                        const auto rc = _cards[i].check_resume(_ring);
+                        if (rc == abi::kErrIo) return rc;
+                        if (rc < 0) result = rc;
+                    }
+                    return result;
+                },
+                [this] {
+                    for (size_t i = 0; i < _card_count; ++i)
+                        if (_cards[i].check_resume(_ring) == abi::kErrIo) _cards[i].resume(_ring);
                     return abi::kErrOk;
                 })) {
             continue;

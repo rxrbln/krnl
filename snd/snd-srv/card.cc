@@ -197,11 +197,21 @@ void Card::resume(abi::IoRing& ring) {
     if (drv->pci_bdf != SndDev::kNoPci) {
         (void)usr::pci_set_power_state(ring, drv->pci_bdf, 0u);
     }
-    if (drv->resume) (void)drv->resume(drv, ring);
+    _resume_ok = !drv->resume || drv->resume(drv, ring);
+    if (!_resume_ok) return;
     if (drv->set_volume) drv->set_volume(drv, _mute ? 0u : static_cast<uint8_t>(_volume));
     _suspended = false;
     _idle_since_us = 0u;
     _poll_due_us = 0u;
+}
+
+int32_t Card::check_resume(abi::IoRing& ring) const {
+    if (!_resume_ok) return abi::kErrIo;
+    if (drv->pci_bdf == SndDev::kNoPci) return drv->resume ? abi::kErrOk : abi::kErrNotImpl;
+    const auto state = usr::pci_get_power_state(ring, drv->pci_bdf);
+    if (state == abi::kErrNotImpl && drv->resume) return abi::kErrOk;
+    if (state < 0) return state;
+    return state == (_suspended ? 3 : 0) ? abi::kErrOk : abi::kErrIo;
 }
 
 void Card::wake(abi::IoRing& ring) {

@@ -1747,7 +1747,7 @@ void pm_record_last_stats(uint32_t suspended, uint32_t resumed, uint32_t timeout
     g_pm_s3.last_timeouts = timeouts;
 }
 
-uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch) {
+uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch, bool hibernate) {
     uint32_t n = 0u;
     for (size_t i = 0; i < g_services.size() && n < kPmMaxHooks; ++i) {
         const ServiceEndpoint& svc = g_services[i];
@@ -1768,6 +1768,24 @@ uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch) {
         }
         out_idx[j] = idx;
         if (out_epoch) out_epoch[j] = ep;
+    }
+    // S3 drops USB devices. Snapshot their block consumers first and resume
+    // them after USB. Keep the S4 image writer's 60-blk boundary unchanged.
+    if (hibernate) return n;
+    uint32_t usb = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto idx = out_idx[i];
+        const auto& path = g_services[idx].path;
+        if (str_eq(path.data(), path.size(), "/dev/pm/40-usb")) usb = i;
+        if (usb >= i || !str_eq(path.data(), path.size(), "/dev/pm/60-blk")) continue;
+        const auto epoch = out_epoch ? out_epoch[i] : 0u;
+        for (uint32_t j = i; j > usb; --j) {
+            out_idx[j] = out_idx[j - 1];
+            if (out_epoch) out_epoch[j] = out_epoch[j - 1];
+        }
+        out_idx[usb] = idx;
+        if (out_epoch) out_epoch[usb] = epoch;
+        break;
     }
     return n;
 }

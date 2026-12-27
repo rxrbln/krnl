@@ -1442,6 +1442,14 @@ uint64_t next_volume_work(uint64_t now) {
 
     usr::PmHook pm;
     (void)pm.init(g_ring, "60-blk");
+    struct Medium {
+        uint32_t number, sector_size;
+        uint64_t sectors;
+        size_t partitions;
+        char uuid[37];
+    };
+    usr::Vec<Medium> media;
+    bool captured = false, resume_ok = true;
 
     for (;;) {
         if (usr::stop_requested()) {
@@ -1558,12 +1566,20 @@ uint64_t next_volume_work(uint64_t now) {
 
         size_t idx = 0;
         while (idx < nmsgs) {
-            if (pm.handle(
+            if (pm.handle_checked(
                     g_ring, msgs[idx],
                     [&]() -> int32_t {
                         flush_pending_replies();
                         (void)sync_disks();
+                        media.clear();
+                        captured = true;
+                        resume_ok = true;
                         for (Disk* d : g_disks) {
+                            if (d->dev && d->dev->usb_id) {
+                                Medium m{d->number, d->sector_size(), d->dev->sectors, d->parts.size(), {}};
+                                if (!d->parts.empty()) __builtin_memcpy(m.uuid, d->parts[0].uuid, sizeof(m.uuid));
+                                if (!media.push(m)) captured = false;
+                            }
                             if (d->dev && d->dev->suspend) d->dev->suspend(d->dev, g_ring);
                         }
                         usr::KlogLine(g_ring).s("blk-srv: pm suspended");
@@ -1575,9 +1591,27 @@ uint64_t next_volume_work(uint64_t now) {
                             if (d->dev->pci_bdf != blk::kNoPci) {
                                 (void)usr::pci_set_power_state(g_ring, d->dev->pci_bdf, 0u);
                             }
-                            if (d->dev->resume) (void)d->dev->resume(d->dev, g_ring);
+                            if (d->dev->resume && !d->dev->resume(d->dev, g_ring)) resume_ok = false;
                         }
                         usr::KlogLine(g_ring).s("blk-srv: pm resumed");
+                        return abi::kErrOk;
+                    },
+                    [&]() -> int32_t {
+                        if (!resume_ok) return abi::kErrReset;
+                        if (!captured || media.empty()) return abi::kErrNotImpl;
+                        for (const auto& m : media) {
+                            const Disk* d = find_disk(m.number);
+                            if (!d || !d->dev || !d->dev->usb_id || !blk::usb_disk_present(d->dev))
+                                return abi::kErrIo;
+                            if (d->sector_size() != m.sector_size || d->dev->sectors != m.sectors ||
+                                d->parts.size() != m.partitions || (m.partitions &&
+                                __builtin_memcmp(m.uuid, d->parts[0].uuid, sizeof(m.uuid)))) return abi::kErrReset;
+                        }
+                        return abi::kErrOk;
+                    },
+                    [] {
+                        // Process only outstanding USB hotplug notifications.
+                        if (blk::usb_disks_changed()) (void)update_disks(false);
                         return abi::kErrOk;
                     })) {
                 ++idx;
