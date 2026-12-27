@@ -189,6 +189,18 @@ extern "C" int main(int argc, char** argv) {
             if (!vm.create_software(static_cast<uint64_t>(win_mib) << 20, true)) return 1;
             PciBus none;
             Win win(vm, console, window, spec.sound);
+            for (const char* drv : drives) {
+                if (!drv[0] || drv[1] != '=' || !drv[2]) return bad_option("drive", drv), 2;
+                std::string path(drv + 2);
+                bool cd = false;
+                if (path.size() > 3 && path.compare(path.size() - 3, 3, ",ro") == 0) path.resize(path.size() - 3);
+                if (path.size() > 3 && path.compare(path.size() - 3, 3, ",cd") == 0) path.resize(path.size() - 3), cd = true;
+                const char l = (drv[0] >= 'a' && drv[0] <= 'z') ? static_cast<char>(drv[0] - 'a' + 'A') : drv[0];
+                win.add_drive(l, path.c_str(), cd || l == 'D');
+            }
+            for (size_t ci = 0; ci < cdroms.size(); ++ci) {
+                win.add_drive(static_cast<char>('D' + ci), cdroms[ci], true);
+            }
             Machine machine(vm, console, none, &win);
             machine.translate(jit);
             if (!win.start(machine, argv[optind], argc - optind, argv + optind)) return 1;

@@ -7,6 +7,7 @@
 #include "hw/x86_regs.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -419,6 +420,8 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     }
     memset(_base, 0, _arena_size);
     _start_ns = monotonic_ns();
+    const char* tr = ::getenv("VRTL_WIN_TRACE");
+    _trace = tr && tr[0] && tr[0] != '0';
     _exe_path = path;
     const size_t slash = _exe_path.find_last_of('/');
     _exe_dir = slash == std::string::npos ? "." : _exe_path.substr(0, slash);
@@ -469,7 +472,8 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     static constexpr const char* kBuiltins[] = {
         "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
         "winmm.dll", "wsock32.dll", "ws2_32.dll", "ddraw.dll",
-        "dsound.dll", "dinput.dll", "ole32.dll", "shell32.dll", "version.dll", "comctl32.dll",
+        "dsound.dll", "dinput.dll", "ole32.dll", "shell32.dll", "version.dll",
+        "comctl32.dll", "comdlg32.dll", "crtdll.dll", "msvcrt.dll",
     };
     uint32_t fake_base = 0x70000000u;
     for (const char* b : kBuiltins) {
@@ -491,6 +495,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     register_winmm();
     register_wsock32();
     register_dx();
+    register_compat();
 
     // Load the main PE32 executable (and any guest DLLs it imports, e.g. Storm.dll)
     std::string exe_base_name = slash == std::string::npos ? _exe_path : _exe_path.substr(slash + 1u);
@@ -559,7 +564,23 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
         return false;
     }
     const size_t depth_before = _cb_frames.size();
+    const uint32_t a0 = _trace ? arg(regs, 0) : 0u;
+    const uint32_t a1 = _trace ? arg(regs, 1) : 0u;
     const uint32_t ret = (this->*_thunks[id].fn)(machine, regs);
+    if (_trace) {
+        const ThunkEntry& te = _thunks[id];
+        if (te.name != "EnterCriticalSection" && te.name != "LeaveCriticalSection" &&
+            te.name != "InitializeCriticalSection" && te.name != "toupper") {
+            if (te.name == "CreateFileA" || te.name == "GetFileAttributesA" ||
+                te.name == "GetDriveTypeA" || te.name == "LoadLibraryA" ||
+                te.name == "GetModuleHandleA" || te.name == "FindFirstFileA") {
+                fprintf(stderr, "win: %s!%s(\"%s\", 0x%x) -> 0x%x\n",
+                        te.dll.c_str(), te.name.c_str(), a0 ? read_cstr(a0, 128u).c_str() : "", a1, ret);
+            } else {
+                fprintf(stderr, "win: %s!%s(0x%x, 0x%x) -> 0x%x\n", te.dll.c_str(), te.name.c_str(), a0, a1, ret);
+            }
+        }
+    }
     // If the handler pushed a guest callback (e.g. DispatchMessageA -> WndProc), do not overwrite its rip/rax!
     if (_cb_frames.size() == depth_before) {
         regs.rax = ret;

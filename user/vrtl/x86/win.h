@@ -27,6 +27,7 @@ public:
     static bool is_pe32(const char* path);
 
     bool start(Machine& machine, const char* path, int argc, char* const* argv);
+    void add_drive(char letter, const char* host_path, bool is_cdrom = false);
     int exit_code() const { return _exit_code; }
 
     // Firmware overrides (uses flat 32-bit user-mode arena + FS TEB + INT 0x80 API thunks)
@@ -99,6 +100,8 @@ public:
         uint32_t base = 0;      // HMODULE
         uint32_t image_size = 0;
         uint32_t entry_va = 0;
+        uint32_t rsrc_rva = 0;
+        uint32_t rsrc_size = 0;
         uint32_t ref_count = 1;
         bool builtin = false;
         bool dll_main_done = false;
@@ -126,7 +129,7 @@ public:
     // Handle table
     enum class HandleKind : uint8_t {
         kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
-        kWindow, kDc, kBitmap, kFont, kBrush, kPen,
+        kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
         kDDraw, kDSurface, kDPalette, kDClipper, kDSound, kDSBuffer,
     };
     struct FindState {
@@ -211,6 +214,11 @@ public:
     void register_winmm();
     void register_wsock32();
     void register_dx();
+    void register_compat();
+
+    uint32_t find_pe_resource(uint32_t hmod, uint32_t type_id, const std::string& type_name,
+                              uint32_t name_id, const std::string& res_name, uint32_t& out_size) const;
+    uint32_t register_native_stub(const char* dll, const char* name, const uint8_t* code, size_t len);
 
     // Shared helpers
     static std::string to_lower(const std::string& s);
@@ -473,6 +481,81 @@ private:
 
     uint32_t com_object_handle(uint32_t this_va) const;
 
+    // Extended Win9x/StarCraft compatibility handlers (win_compat.cc)
+    uint32_t crt_strupr(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_stricmp(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_strnicmp(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_strncmp(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_strpbrk(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_strstr(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_strtol(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_strtoul(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_toupper(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_wcslen(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_wcstombs(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_fullpath(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_vsprintf(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_handle_count(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lstrcpyn_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_end_of_file(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_temp_path_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_temp_filename_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_logical_drives_str_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_mul_div(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_env_strings_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_find_resource_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_load_resource(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lock_resource(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_sizeof_resource(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_compare_string_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_compare_string_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lcmap_string_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lcmap_string_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_string_type_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_string_type_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_locale_info_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_locale_info_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_tz_info(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_ft_to_local_ft(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_ft_to_systime(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_systime_to_ft(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_compare_ft(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_format_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_profile_int_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_wait_multiple(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_get_user_name_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_open_legacy_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_delete_value_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_load_string_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_call_wndproc_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_prop_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_prop_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_remove_prop_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_find_window_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_window_text_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_window_text_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_is_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_is_window_visible(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_class_info_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_class_name_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_window_thread_pid(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_offset_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_pt_in_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_intersect_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_client_screen(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_sys_color(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_timer(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_focus(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_palette(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_rect_rgn(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_text_extent_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_text_metrics_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_object_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_font(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_compat_bitmap(Machine&, abi::x86::VmRegs&);
+
     Vm& _vm;
     Console& _console;
     uint8_t* _base = nullptr;
@@ -485,9 +568,17 @@ private:
     std::string _exe_dir;
     std::string _exe_path;
     std::string _cwd;
+    struct DriveMap {
+        std::string host_dir;
+        bool cdrom = false;
+    };
+    DriveMap _drives[26]{};
     uint32_t _cmdline_va = 0;
     uint32_t _env_va = 0;
+    uint32_t _env_w_va = 0;
     uint32_t _main_hmodule = 0;
+    uint32_t _temp_seq = 1;
+    std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> _wnd_props;
 
     // Thunk & COM vtable bump allocators
     uint32_t _next_thunk_va = kThunkBaseVa;
@@ -515,6 +606,7 @@ private:
     // Windowing, input & messages
     bool _allow_window = true;
     bool _allow_sound = true;
+    bool _trace = false;
     std::unique_ptr<Window> _window;
     std::unique_ptr<SoundOut> _sound;
     bool _sound_started = false;

@@ -194,8 +194,22 @@ uint32_t Win::k32_get_last_error(Machine&, abi::x86::VmRegs&) { return _last_err
 uint32_t Win::k32_set_last_error(Machine&, abi::x86::VmRegs& regs) { set_last_error(arg(regs, 0)); return 0; }
 
 uint32_t Win::k32_virtual_alloc(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t addr = arg(regs, 0), size = arg(regs, 1);
-    const uint32_t va = vm_alloc(addr, size, 4096u);
+    const uint32_t addr = arg(regs, 0), size = arg(regs, 1), alloc_type = arg(regs, 2);
+    if (addr != 0) {
+        const uint32_t aligned = addr & ~4095u;
+        const uint32_t need = (size + 4095u) & ~4095u;
+        for (const VmBlock& b : _vm_blocks) {
+            if (!b.free && aligned >= b.va && aligned + need <= b.va + b.size) {
+                return aligned;
+            }
+        }
+        // MEM_COMMIT without MEM_RESERVE on an already-mapped address (e.g. inside an image or stack)
+        if ((alloc_type & 0x1000u) && !(alloc_type & 0x2000u) && gptr(aligned, need ? need : 4096u)) {
+            return aligned;
+        }
+    }
+    const uint32_t align = (alloc_type & 0x2000u) ? 65536u : 4096u;
+    const uint32_t va = vm_alloc(addr, size, align);
     if (!va) set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
     return va;
 }
@@ -728,7 +742,13 @@ uint32_t Win::k32_wc_to_mb(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_get_drive_type_a(Machine&, abi::x86::VmRegs& regs) {
     const std::string p = to_lower(read_cstr(arg(regs, 0)));
-    if (!p.empty() && p[0] == 'd') return 5u; // DRIVE_CDROM
+    if (!p.empty() && p[0] >= 'a' && p[0] <= 'z') {
+        const DriveMap& d = _drives[p[0] - 'a'];
+        if (!d.host_dir.empty()) return d.cdrom ? 5u : 3u;
+        if (p[0] == 'd') return 5u; // DRIVE_CDROM
+        if (p[0] == 'c') return 3u; // DRIVE_FIXED
+        return 1u; // DRIVE_NO_ROOT_DIR
+    }
     return 3u; // DRIVE_FIXED
 }
 

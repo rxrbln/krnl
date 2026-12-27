@@ -39,13 +39,22 @@ std::string find_in_dir_ci(const std::string& dir, const std::string& name) {
 
 } // namespace
 
+void Win::add_drive(char letter, const char* host_path, bool is_cdrom) {
+    if (!host_path || !*host_path) return;
+    if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
+    if (letter < 'A' || letter > 'Z') return;
+    _drives[letter - 'A'] = {host_path, is_cdrom};
+}
+
 std::string Win::translate_path(const std::string& win_path) const {
     if (win_path.empty()) return {};
     std::string p = win_path;
     for (char& c : p) if (c == '\\') c = '/';
-    // Strip optional Windows drive prefix ("C:/..." or "C:...")
+    // Strip optional Windows drive prefix ("C:/..." or "D:/...")
     bool absolute = false;
+    char drive = 0;
     if (p.size() >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
+        drive = (p[0] >= 'a' && p[0] <= 'z') ? static_cast<char>(p[0] - 'a' + 'A') : p[0];
         p = p.substr(2);
         if (!p.empty() && p[0] == '/') {
             absolute = true;
@@ -59,8 +68,11 @@ std::string Win::translate_path(const std::string& win_path) const {
         while (!p.empty() && p[0] == '/') p.erase(p.begin());
     }
 
-    // Walk components case-insensitively starting from exe_dir (or cwd / root)
+    // Walk components case-insensitively starting from mapped drive root, exe_dir, or cwd
     std::string base = absolute ? _exe_dir : _cwd;
+    if (drive >= 'A' && drive <= 'Z' && !_drives[drive - 'A'].host_dir.empty()) {
+        base = _drives[drive - 'A'].host_dir;
+    }
     size_t pos = 0;
     std::string cur = base;
     while (pos < p.size()) {
@@ -238,6 +250,11 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
         m.base = load_base;
         m.image_size = img_size;
         m.entry_va = entry_rva ? (load_base + entry_rva) : 0;
+        uint32_t rrva = 0, rsz = 0;
+        if (dir_entry(2u /* RESOURCE */, rrva, rsz)) {
+            m.rsrc_rva = rrva;
+            m.rsrc_size = rsz;
+        }
         m.ref_count = 1;
         m.builtin = false;
         m.dll_main_done = is_exe;

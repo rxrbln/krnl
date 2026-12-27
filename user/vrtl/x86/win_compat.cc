@@ -1,0 +1,1078 @@
+// vrtl: Extended Win9x / StarCraft compatibility APIs (crtdll, PE .rsrc, kernel32, advapi32, user32, gdi32, winmm, shell32)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "win.h"
+
+#include "libc/fcntl.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/time.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+namespace {
+
+int ci_cmp_char(char a, char b) {
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+    return static_cast<unsigned char>(a) - static_cast<unsigned char>(b);
+}
+
+std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t va_list_ptr) {
+    std::string out;
+    uint32_t ap = va_list_ptr;
+    for (size_t i = 0; i < fmt.size();) {
+        if (fmt[i] != '%' || i + 1 >= fmt.size()) {
+            out.push_back(fmt[i++]);
+            continue;
+        }
+        ++i;
+        if (fmt[i] == '%') { out.push_back('%'); ++i; continue; }
+        bool left = false, zero = false;
+        while (i < fmt.size() && (fmt[i] == '-' || fmt[i] == '0' || fmt[i] == '+' || fmt[i] == ' ')) {
+            if (fmt[i] == '-') left = true;
+            if (fmt[i] == '0') zero = true;
+            ++i;
+        }
+        int width = 0;
+        if (i < fmt.size() && fmt[i] == '*') { width = static_cast<int>(w.rd32(ap)); ap += 4u; ++i; }
+        else while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') { width = width * 10 + (fmt[i++] - '0'); }
+        if (i < fmt.size() && fmt[i] == '.') {
+            ++i;
+            if (i < fmt.size() && fmt[i] == '*') { ap += 4u; ++i; }
+            else while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
+        }
+        while (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'I')) ++i;
+        if (i >= fmt.size()) break;
+        const char spec = fmt[i++];
+        char tmp[128]{};
+        std::string piece;
+        if (spec == 's' || spec == 'S') {
+            const uint32_t sp = w.rd32(ap); ap += 4u;
+            piece = sp ? w.read_cstr(sp, 4096u) : "(null)";
+        } else if (spec == 'c') {
+            piece.push_back(static_cast<char>(w.rd32(ap) & 0xFFu)); ap += 4u;
+        } else if (spec == 'd' || spec == 'i') {
+            snprintf(tmp, sizeof(tmp), "%d", static_cast<int32_t>(w.rd32(ap))); ap += 4u;
+            piece = tmp;
+        } else if (spec == 'u') {
+            snprintf(tmp, sizeof(tmp), "%u", w.rd32(ap)); ap += 4u;
+            piece = tmp;
+        } else if (spec == 'x' || spec == 'p') {
+            snprintf(tmp, sizeof(tmp), "%x", w.rd32(ap)); ap += 4u;
+            piece = tmp;
+        } else if (spec == 'X') {
+            snprintf(tmp, sizeof(tmp), "%X", w.rd32(ap)); ap += 4u;
+            piece = tmp;
+        } else if (spec == 'f' || spec == 'g' || spec == 'e') {
+            uint64_t raw = static_cast<uint64_t>(w.rd32(ap)) | (static_cast<uint64_t>(w.rd32(ap + 4u)) << 32);
+            ap += 8u;
+            double dv = 0;
+            memcpy(&dv, &raw, 8u);
+            snprintf(tmp, sizeof(tmp), "%g", dv);
+            piece = tmp;
+        } else {
+            piece.push_back(spec);
+        }
+        if (width > static_cast<int>(piece.size())) {
+            const size_t pad = static_cast<size_t>(width) - piece.size();
+            const char pc = (zero && !left) ? '0' : ' ';
+            if (left) { out += piece; out.append(pad, ' '); }
+            else { out.append(pad, pc); out += piece; }
+        } else {
+            out += piece;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+uint32_t Win::register_native_stub(const char* dll, const char* name, const uint8_t* code, size_t len) {
+    const uint32_t va = (_next_thunk_va + 15u) & ~15u;
+    if (va + len > kThunkLimitVa) return 0u;
+    memcpy(_base + va, code, len);
+    _next_thunk_va = static_cast<uint32_t>((va + len + 15u) & ~15u);
+    const std::string dl = to_lower(dll);
+    _api_by_name[dl + "!" + name] = va;
+    return va;
+}
+
+uint32_t Win::find_pe_resource(uint32_t hmod, uint32_t type_id, const std::string& type_name,
+                               uint32_t name_id, const std::string& res_name, uint32_t& out_size) const {
+    out_size = 0;
+    const Module* m = nullptr;
+    const uint32_t target = hmod ? hmod : _main_hmodule;
+    for (const Module& mod : _modules) {
+        if (mod.base == target) { m = &mod; break; }
+    }
+    if (!m || !m->rsrc_rva || !m->rsrc_size) return 0u;
+    const uint32_t rsrc_base = m->base + m->rsrc_rva;
+
+    auto find_entry = [&](uint32_t dir_off, bool want_str, const std::string& want_name, uint32_t want_id,
+                          bool first_any) -> uint32_t {
+        if (dir_off + 16u > m->rsrc_size) return 0u;
+        const uint32_t dir_va = rsrc_base + dir_off;
+        const uint16_t n_named = rd16(dir_va + 12u);
+        const uint16_t n_id    = rd16(dir_va + 14u);
+        const uint32_t total = static_cast<uint32_t>(n_named) + n_id;
+        for (uint32_t i = 0; i < total; ++i) {
+            if (dir_off + 16u + (i + 1u) * 8u > m->rsrc_size) break;
+            const uint32_t ent_va = dir_va + 16u + i * 8u;
+            const uint32_t id_or_off = rd32(ent_va + 0u);
+            const uint32_t data_off  = rd32(ent_va + 4u);
+            if (first_any) return data_off;
+            const bool is_str = (id_or_off & 0x80000000u) != 0u;
+            if (want_str) {
+                if (!is_str) continue;
+                const uint32_t noff = id_or_off & 0x7FFFFFFFu;
+                if (noff + 2u > m->rsrc_size) continue;
+                const uint16_t slen = rd16(rsrc_base + noff);
+                std::string s;
+                for (uint16_t k = 0; k < slen && noff + 2u + (k + 1u) * 2u <= m->rsrc_size; ++k) {
+                    s.push_back(static_cast<char>(rd16(rsrc_base + noff + 2u + k * 2u) & 0xFFu));
+                }
+                if (to_lower(s) == to_lower(want_name)) return data_off;
+            } else {
+                if (is_str) continue;
+                if (id_or_off == want_id) return data_off;
+            }
+        }
+        return 0u;
+    };
+
+    const uint32_t l1 = find_entry(0u, !type_name.empty(), type_name, type_id, false);
+    if (!(l1 & 0x80000000u)) return 0u;
+    const uint32_t l2 = find_entry(l1 & 0x7FFFFFFFu, !res_name.empty(), res_name, name_id, false);
+    if (!(l2 & 0x80000000u)) return 0u;
+    const uint32_t l3 = find_entry(l2 & 0x7FFFFFFFu, false, {}, 0u, true);
+    if (!l3 || (l3 & 0x80000000u)) return 0u;
+    if (l3 + 16u > m->rsrc_size) return 0u;
+    const uint32_t data_rva = rd32(rsrc_base + l3 + 0u);
+    const uint32_t data_sz  = rd32(rsrc_base + l3 + 4u);
+    if (!data_rva || data_rva + data_sz > m->image_size) return 0u;
+    out_size = data_sz;
+    return m->base + data_rva;
+}
+
+void Win::register_compat() {
+    // --- Native x86 x87 FPU stubs for crtdll/msvcrt ---
+    // _ftol: pops ST(0), truncates toward zero, returns 64-bit int in EDX:EAX
+    static constexpr uint8_t kFtolCode[] = {
+        0x83, 0xEC, 0x0C,             // sub esp, 12
+        0xD9, 0x7C, 0x24, 0x08,       // fnstcw [esp+8]
+        0x66, 0x8B, 0x44, 0x24, 0x08, // mov ax, [esp+8]
+        0x66, 0x0D, 0x00, 0x0C,       // or ax, 0x0C00 (round toward zero)
+        0x66, 0x89, 0x44, 0x24, 0x0A, // mov [esp+10], ax
+        0xD9, 0x6C, 0x24, 0x0A,       // fldcw [esp+10]
+        0xDF, 0x3C, 0x24,             // fistp qword ptr [esp]
+        0xD9, 0x6C, 0x24, 0x08,       // fldcw [esp+8]
+        0x58,                         // pop eax
+        0x5A,                         // pop edx
+        0x83, 0xC4, 0x04,             // add esp, 4
+        0xC3                          // ret
+    };
+    // _CIpow: ST(1)^ST(0) -> ST(0) via fyl2x, frndint, f2xm1, fscale
+    static constexpr uint8_t kCiPowCode[] = {
+        0xD9, 0xC9,                   // fxch st(1)  (st(0)=base, st(1)=exp)
+        0xD9, 0xF1,                   // fyl2x       (st(0)=exp*log2(base))
+        0xD9, 0xC0,                   // fld st(0)
+        0xD9, 0xFC,                   // frndint     (st(0)=int, st(1)=val)
+        0xDC, 0xE9,                   // fsub st(1), st(0) (st(1)=frac)
+        0xD9, 0xC9,                   // fxch st(1)  (st(0)=frac, st(1)=int)
+        0xD9, 0xF0,                   // f2xm1       (st(0)=2^frac - 1)
+        0xD9, 0xE8,                   // fld1
+        0xDE, 0xC1,                   // faddp       (st(0)=2^frac, st(1)=int)
+        0xD9, 0xFD,                   // fscale      (st(0)=2^(int+frac))
+        0xDD, 0xD9,                   // fstp st(1)
+        0xC3                          // ret
+    };
+
+    for (const char* crt : {"crtdll.dll", "msvcrt.dll"}) {
+        register_native_stub(crt, "_ftol",  kFtolCode,  sizeof(kFtolCode));
+        register_native_stub(crt, "_CIpow", kCiPowCode, sizeof(kCiPowCode));
+        register_api(crt, "_strupr",   0, 1, &Win::crt_strupr,   true);
+        register_api(crt, "_stricmp",  0, 2, &Win::crt_stricmp,  true);
+        register_api(crt, "_strnicmp", 0, 3, &Win::crt_strnicmp, true);
+        register_api(crt, "strncmp",   0, 3, &Win::crt_strncmp,  true);
+        register_api(crt, "strpbrk",   0, 2, &Win::crt_strpbrk,  true);
+        register_api(crt, "strstr",    0, 2, &Win::crt_strstr,   true);
+        register_api(crt, "strtol",    0, 3, &Win::crt_strtol,   true);
+        register_api(crt, "strtoul",   0, 3, &Win::crt_strtoul,  true);
+        register_api(crt, "toupper",   0, 1, &Win::crt_toupper,  true);
+        register_api(crt, "wcslen",    0, 1, &Win::crt_wcslen,   true);
+        register_api(crt, "wcstombs",  0, 3, &Win::crt_wcstombs, true);
+        register_api(crt, "_fullpath", 0, 3, &Win::crt_fullpath, true);
+        register_api(crt, "vsprintf",  0, 3, &Win::crt_vsprintf, true);
+        register_api(crt, "_purecall", 0, 0, &Win::k32_ret_zero, true);
+        register_api(crt, "qsort",     0, 4, &Win::k32_ret_zero, true);
+    }
+
+    // --- Missing kernel32.dll APIs ---
+    auto k = [&](const char* name, uint8_t n, ApiFn fn) { register_api("kernel32.dll", name, 0, n, fn); };
+    k("SetHandleCount",            1, &Win::k32_set_handle_count);
+    k("DisableThreadLibraryCalls", 1, &Win::k32_ret_one);
+    k("lstrcpynA",                 3, &Win::k32_lstrcpyn_a);
+    k("SetEndOfFile",              1, &Win::k32_set_end_of_file);
+    k("SetFileAttributesA",        2, &Win::k32_ret_one);
+    k("GetTempPathA",              2, &Win::k32_get_temp_path_a);
+    k("GetTempFileNameA",          4, &Win::k32_get_temp_filename_a);
+    k("GetLogicalDriveStringsA",   2, &Win::k32_get_logical_drives_str_a);
+    k("MulDiv",                    3, &Win::k32_mul_div);
+    k("SetStdHandle",              2, &Win::k32_ret_one);
+    k("GetEnvironmentStringsW",    0, &Win::k32_get_env_strings_w);
+    k("FreeEnvironmentStringsW",   1, &Win::k32_ret_one);
+    k("FindResourceA",             3, &Win::k32_find_resource_a);
+    k("LoadResource",              2, &Win::k32_load_resource);
+    k("LockResource",              1, &Win::k32_lock_resource);
+    k("SizeofResource",            2, &Win::k32_sizeof_resource);
+    k("FreeResource",              1, &Win::k32_ret_zero);
+    k("CompareStringA",            6, &Win::k32_compare_string_a);
+    k("CompareStringW",            6, &Win::k32_compare_string_w);
+    k("LCMapStringA",              6, &Win::k32_lcmap_string_a);
+    k("LCMapStringW",              6, &Win::k32_lcmap_string_w);
+    k("GetStringTypeA",            5, &Win::k32_get_string_type_a);
+    k("GetStringTypeW",            4, &Win::k32_get_string_type_w);
+    k("GetLocaleInfoA",            4, &Win::k32_get_locale_info_a);
+    k("GetLocaleInfoW",            4, &Win::k32_get_locale_info_w);
+    k("GetDateFormatA",            6, &Win::k32_ret_zero);
+    k("GetTimeFormatA",            6, &Win::k32_ret_zero);
+    k("GetTimeZoneInformation",    1, &Win::k32_get_tz_info);
+    k("FileTimeToLocalFileTime",   2, &Win::k32_ft_to_local_ft);
+    k("FileTimeToSystemTime",      2, &Win::k32_ft_to_systime);
+    k("SystemTimeToFileTime",      2, &Win::k32_systime_to_ft);
+    k("CompareFileTime",           2, &Win::k32_compare_ft);
+    k("FormatMessageA",            7, &Win::k32_format_message_a);
+    k("SetEnvironmentVariableA",   2, &Win::k32_ret_one);
+    k("GetProfileIntA",            3, &Win::k32_get_profile_int_a);
+    k("VirtualLock",               2, &Win::k32_ret_one);
+    k("VirtualUnlock",             2, &Win::k32_ret_one);
+    k("UnhandledExceptionFilter",  1, &Win::k32_ret_zero);
+    k("SetConsoleCtrlHandler",     2, &Win::k32_ret_one);
+    k("CreateThread",              6, &Win::k32_create_thread);
+    k("ExitThread",                1, &Win::k32_ret_zero);
+    k("WaitForMultipleObjects",    4, &Win::k32_wait_multiple);
+    k("CreateProcessA",           10, &Win::k32_ret_zero);
+    k("GetExitCodeProcess",        2, &Win::k32_ret_one);
+    k("LoadModule",                2, &Win::k32_ret_zero);
+    k("RaiseException",            4, &Win::k32_ret_zero);
+    k("RtlUnwind",                 4, &Win::k32_ret_zero);
+
+    // --- Missing advapi32.dll APIs ---
+    auto a = [&](const char* name, uint8_t n, ApiFn fn) { register_api("advapi32.dll", name, 0, n, fn); };
+    a("GetUserNameA",    2, &Win::adv_get_user_name_a);
+    a("RegOpenKeyA",     3, &Win::adv_reg_open_legacy_a);
+    a("RegDeleteValueA", 2, &Win::adv_reg_delete_value_a);
+    a("RegFlushKey",     1, &Win::k32_ret_zero);
+
+    // --- Missing user32.dll APIs (exact stdcall arg counts!) ---
+    auto u = [&](const char* name, uint8_t n, ApiFn fn) { register_api("user32.dll", name, 0, n, fn); };
+    u("LoadStringA",              4, &Win::u32_load_string_a);
+    u("CallWindowProcA",          5, &Win::u32_call_wndproc_a);
+    u("SetPropA",                 3, &Win::u32_set_prop_a);
+    u("GetPropA",                 2, &Win::u32_get_prop_a);
+    u("RemovePropA",              2, &Win::u32_remove_prop_a);
+    u("FindWindowA",              2, &Win::u32_find_window_a);
+    u("FindWindowExA",            4, &Win::k32_ret_zero);
+    u("GetWindowTextA",           3, &Win::u32_get_window_text_a);
+    u("GetWindowTextLengthA",     1, &Win::k32_ret_zero);
+    u("SetWindowTextA",           2, &Win::u32_set_window_text_a);
+    u("IsWindow",                 1, &Win::u32_is_window);
+    u("IsWindowVisible",          1, &Win::u32_is_window_visible);
+    u("IsWindowEnabled",          1, &Win::u32_is_window);
+    u("IsIconic",                 1, &Win::k32_ret_zero);
+    u("IsChild",                  2, &Win::k32_ret_zero);
+    u("EnableWindow",             2, &Win::k32_ret_one);
+    u("GetClassInfoA",            3, &Win::u32_get_class_info_a);
+    u("GetClassLongA",            2, &Win::k32_ret_zero);
+    u("SetClassLongA",            3, &Win::k32_ret_zero);
+    u("GetClassNameA",            3, &Win::u32_get_class_name_a);
+    u("UnregisterClassA",         2, &Win::k32_ret_one);
+    u("GetWindowThreadProcessId", 2, &Win::u32_get_window_thread_pid);
+    u("GetDesktopWindow",         0, &Win::u32_get_active_window);
+    u("GetParent",                1, &Win::k32_ret_zero);
+    u("GetTopWindow",             1, &Win::u32_get_active_window);
+    u("GetWindow",                2, &Win::k32_ret_zero);
+    u("GetFocus",                 0, &Win::u32_get_focus);
+    u("GetLastActivePopup",       1, &Win::u32_get_active_window);
+    u("SetActiveWindow",          1, &Win::u32_get_active_window);
+    u("SetWindowPos",             7, &Win::k32_ret_one);
+    u("AdjustWindowRectEx",       4, &Win::k32_ret_one);
+    u("ClientToScreen",           2, &Win::u32_client_screen);
+    u("ScreenToClient",           2, &Win::u32_client_screen);
+    u("ClipCursor",               1, &Win::k32_ret_one);
+    u("CreateCursor",             7, &Win::k32_ret_one);
+    u("DestroyCursor",            1, &Win::k32_ret_one);
+    u("SetRect",                  5, &Win::u32_set_rect);
+    u("OffsetRect",               3, &Win::u32_offset_rect);
+    u("PtInRect",                 3, &Win::u32_pt_in_rect);
+    u("IntersectRect",            3, &Win::u32_intersect_rect);
+    u("InvalidateRect",           3, &Win::k32_ret_one);
+    u("GetUpdateRgn",             3, &Win::k32_ret_zero);
+    u("GetSysColor",              1, &Win::u32_get_sys_color);
+    u("SetTimer",                 4, &Win::u32_set_timer);
+    u("KillTimer",                2, &Win::k32_ret_one);
+    u("SystemParametersInfoA",    4, &Win::k32_ret_one);
+    u("WaitForInputIdle",         2, &Win::k32_ret_zero);
+    u("EnumWindows",              2, &Win::k32_ret_one);
+    u("LoadAcceleratorsA",        2, &Win::k32_ret_zero);
+    u("DestroyAcceleratorTable",  1, &Win::k32_ret_one);
+    u("TranslateAcceleratorA",    3, &Win::k32_ret_zero);
+    u("DialogBoxParamA",          5, &Win::k32_ret_zero);
+    u("EndDialog",                2, &Win::k32_ret_one);
+    u("DefDlgProcA",              4, &Win::k32_ret_zero);
+    u("IsDialogMessageA",         2, &Win::k32_ret_zero);
+    u("GetDlgItem",               2, &Win::k32_ret_zero);
+    u("GetDlgCtrlID",             1, &Win::k32_ret_zero);
+    u("GetDlgItemTextA",          4, &Win::k32_ret_zero);
+    u("SetDlgItemTextA",          3, &Win::k32_ret_one);
+    u("SendDlgItemMessageA",      5, &Win::k32_ret_zero);
+    u("DrawEdge",                 4, &Win::k32_ret_one);
+    u("DrawFocusRect",            2, &Win::k32_ret_one);
+    u("DrawTextA",                5, &Win::k32_ret_one);
+
+    // --- Missing gdi32.dll APIs ---
+    auto g = [&](const char* name, uint8_t n, ApiFn fn) { register_api("gdi32.dll", name, 0, n, fn); };
+    g("CreatePalette",            1, &Win::gdi_create_palette);
+    g("SelectPalette",            3, &Win::k32_ret_one);
+    g("RealizePalette",           1, &Win::k32_ret_zero);
+    g("GetPaletteEntries",        4, &Win::k32_ret_zero);
+    g("SetPaletteEntries",        4, &Win::k32_ret_zero);
+    g("GetSystemPaletteEntries",  4, &Win::k32_ret_zero);
+    g("GetSystemPaletteUse",      1, &Win::k32_ret_one);
+    g("CreateCompatibleBitmap",   3, &Win::gdi_create_compat_bitmap);
+    g("CreateDIBitmap",           6, &Win::gdi_create_compat_bitmap);
+    g("GetDIBits",                7, &Win::k32_ret_zero);
+    g("StretchBlt",              11, &Win::k32_ret_one);
+    g("StretchDIBits",           13, &Win::k32_ret_one);
+    g("PatBlt",                   6, &Win::k32_ret_one);
+    g("SetStretchBltMode",        2, &Win::k32_ret_one);
+    g("CreateFontA",             14, &Win::gdi_create_font);
+    g("CreateFontIndirectA",      1, &Win::gdi_create_font);
+    g("TextOutA",                 5, &Win::k32_ret_one);
+    g("ExtTextOutA",              8, &Win::k32_ret_one);
+    g("GetTextExtentPoint32A",    4, &Win::gdi_get_text_extent_a);
+    g("GetTextExtentExPointA",    7, &Win::k32_ret_one);
+    g("GetTextMetricsA",          2, &Win::gdi_get_text_metrics_a);
+    g("GetCharABCWidthsA",        4, &Win::k32_ret_one);
+    g("SetBkColor",               2, &Win::k32_ret_zero);
+    g("SetBkMode",                2, &Win::k32_ret_one);
+    g("SetTextColor",             2, &Win::k32_ret_zero);
+    g("SetTextAlign",             2, &Win::k32_ret_zero);
+    g("GetPixel",                 3, &Win::k32_ret_zero);
+    g("SetPixel",                 4, &Win::k32_ret_zero);
+    g("MoveToEx",                 4, &Win::k32_ret_one);
+    g("Rectangle",                5, &Win::k32_ret_one);
+    g("CreateRectRgn",            4, &Win::gdi_create_rect_rgn);
+    g("CombineRgn",               4, &Win::k32_ret_one);
+    g("RectInRegion",             2, &Win::k32_ret_zero);
+    g("GetRegionData",            3, &Win::k32_ret_zero);
+    g("GetObjectA",               3, &Win::gdi_get_object_a);
+    g("GetCurrentObject",         2, &Win::k32_ret_one);
+    g("GdiFlush",                 0, &Win::k32_ret_one);
+
+    // --- Missing winmm.dll / shell32.dll / comdlg32.dll APIs ---
+    auto mm = [&](const char* name, uint8_t n, ApiFn fn) { register_api("winmm.dll", name, 0, n, fn); };
+    mm("timeSetEvent",           5, &Win::k32_ret_one);
+    mm("timeKillEvent",          1, &Win::k32_ret_zero);
+    mm("waveOutOpen",            6, &Win::k32_ret_one); // MMSYSERR_ERROR -> forces DirectSound path!
+    mm("waveOutClose",           1, &Win::k32_ret_zero);
+    mm("waveOutPrepareHeader",   3, &Win::k32_ret_zero);
+    mm("waveOutUnprepareHeader", 3, &Win::k32_ret_zero);
+    mm("waveOutWrite",           3, &Win::k32_ret_zero);
+    mm("waveOutReset",           1, &Win::k32_ret_zero);
+    mm("waveOutSetVolume",       2, &Win::k32_ret_zero);
+    mm("waveOutGetID",           2, &Win::k32_ret_zero);
+
+    register_api("shell32.dll",  "FindExecutableA",           3, 3, &Win::k32_ret_zero);
+    register_api("shell32.dll",  "SHGetPathFromIDListA",      0, 2, &Win::k32_ret_zero);
+    register_api("shell32.dll",  "SHGetSpecialFolderLocation",0, 3, &Win::k32_ret_one);
+    register_api("comdlg32.dll", "GetSaveFileNameA",          0, 1, &Win::k32_ret_zero);
+}
+
+// ============================================================================
+// crtdll / msvcrt implementations
+// ============================================================================
+
+uint32_t Win::crt_strupr(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 0);
+    if (!va) return 0;
+    for (uint32_t p = va;; ++p) {
+        const uint8_t c = rd8(p);
+        if (!c) break;
+        if (c >= 'a' && c <= 'z') wr8(p, static_cast<uint8_t>(c - 'a' + 'A'));
+    }
+    return va;
+}
+
+uint32_t Win::crt_stricmp(Machine&, abi::x86::VmRegs& regs) {
+    const std::string a = read_cstr(arg(regs, 0));
+    const std::string b = read_cstr(arg(regs, 1));
+    size_t i = 0;
+    for (; i < a.size() && i < b.size(); ++i) {
+        const int d = ci_cmp_char(a[i], b[i]);
+        if (d != 0) return static_cast<uint32_t>(d);
+    }
+    if (i < a.size()) return 1u;
+    if (i < b.size()) return 0xFFFFFFFFu;
+    return 0u;
+}
+
+uint32_t Win::crt_strnicmp(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t n = arg(regs, 2);
+    const std::string a = read_cstr(arg(regs, 0), n);
+    const std::string b = read_cstr(arg(regs, 1), n);
+    for (size_t i = 0; i < n; ++i) {
+        const char ca = i < a.size() ? a[i] : '\0';
+        const char cb = i < b.size() ? b[i] : '\0';
+        const int d = ci_cmp_char(ca, cb);
+        if (d != 0) return static_cast<uint32_t>(d);
+        if (ca == '\0') break;
+    }
+    return 0u;
+}
+
+uint32_t Win::crt_strncmp(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t n = arg(regs, 2);
+    const std::string a = read_cstr(arg(regs, 0), n);
+    const std::string b = read_cstr(arg(regs, 1), n);
+    return static_cast<uint32_t>(strncmp(a.c_str(), b.c_str(), n));
+}
+
+uint32_t Win::crt_strpbrk(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t s_va = arg(regs, 0);
+    const std::string accept = read_cstr(arg(regs, 1));
+    if (!s_va) return 0u;
+    for (uint32_t p = s_va;; ++p) {
+        const char c = static_cast<char>(rd8(p));
+        if (!c) return 0u;
+        if (accept.find(c) != std::string::npos) return p;
+    }
+}
+
+uint32_t Win::crt_strstr(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hay_va = arg(regs, 0);
+    const std::string hay = read_cstr(hay_va);
+    const std::string ndl = read_cstr(arg(regs, 1));
+    if (ndl.empty()) return hay_va;
+    const size_t pos = hay.find(ndl);
+    return pos == std::string::npos ? 0u : (hay_va + static_cast<uint32_t>(pos));
+}
+
+uint32_t Win::crt_strtol(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t s_va = arg(regs, 0);
+    const uint32_t end_va = arg(regs, 1);
+    const int base = static_cast<int>(arg(regs, 2));
+    const std::string s = read_cstr(s_va);
+    char* endp = nullptr;
+    const long v = strtol(s.c_str(), &endp, base);
+    if (end_va) wr32(end_va, s_va + static_cast<uint32_t>(endp - s.c_str()));
+    return static_cast<uint32_t>(static_cast<int32_t>(v));
+}
+
+uint32_t Win::crt_strtoul(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t s_va = arg(regs, 0);
+    const uint32_t end_va = arg(regs, 1);
+    const int base = static_cast<int>(arg(regs, 2));
+    const std::string s = read_cstr(s_va);
+    char* endp = nullptr;
+    const unsigned long v = strtoul(s.c_str(), &endp, base);
+    if (end_va) wr32(end_va, s_va + static_cast<uint32_t>(endp - s.c_str()));
+    return static_cast<uint32_t>(v);
+}
+
+uint32_t Win::crt_toupper(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t c = arg(regs, 0);
+    return (c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c;
+}
+
+uint32_t Win::crt_wcslen(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 0);
+    if (!va) return 0u;
+    uint32_t n = 0;
+    while (rd16(va + n * 2u) != 0u && n < 65536u) ++n;
+    return n;
+}
+
+uint32_t Win::crt_wcstombs(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0);
+    const std::string s = read_wstr_ascii(arg(regs, 1));
+    const uint32_t cap = arg(regs, 2);
+    if (!dst) return static_cast<uint32_t>(s.size());
+    return write_cstr(dst, cap, s);
+}
+
+uint32_t Win::crt_fullpath(Machine&, abi::x86::VmRegs& regs) {
+    uint32_t dst = arg(regs, 0);
+    const std::string rel = read_cstr(arg(regs, 1));
+    uint32_t cap = arg(regs, 2);
+    std::string full;
+    if (rel.size() >= 2 && rel[1] == ':') full = rel;
+    else if (!rel.empty() && (rel[0] == '\\' || rel[0] == '/')) full = "C:" + rel;
+    else full = "C:\\" + rel;
+    for (char& c : full) if (c == '/') c = '\\';
+    if (!dst) {
+        cap = static_cast<uint32_t>(full.size() + 1u);
+        dst = heap_alloc(cap, false);
+        if (!dst) return 0u;
+    }
+    write_cstr(dst, cap, full);
+    return dst;
+}
+
+uint32_t Win::crt_vsprintf(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0);
+    const std::string fmt = read_cstr(arg(regs, 1));
+    const uint32_t ap = arg(regs, 2);
+    const std::string out = format_guest_printf(*this, fmt, ap);
+    return write_cstr(dst, 4096u, out);
+}
+
+// ============================================================================
+// Extended kernel32 & advapi32
+// ============================================================================
+
+uint32_t Win::k32_set_handle_count(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 0); }
+
+uint32_t Win::k32_lstrcpyn_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0);
+    const std::string src = read_cstr(arg(regs, 1));
+    const uint32_t cap = arg(regs, 2);
+    if (dst && cap) write_cstr(dst, cap, src);
+    return dst;
+}
+
+uint32_t Win::k32_set_end_of_file(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kFile);
+    if (!h || h->fd < 0) return 0u;
+    const off_t cur = ::lseek(h->fd, 0, SEEK_CUR);
+    return (cur >= 0 && ::ftruncate(h->fd, cur) == 0) ? 1u : 0u;
+}
+
+uint32_t Win::k32_get_temp_path_a(Machine&, abi::x86::VmRegs& regs) {
+    return write_cstr(arg(regs, 1), arg(regs, 0), "C:\\TEMP\\");
+}
+
+uint32_t Win::k32_get_temp_filename_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string dir = read_cstr(arg(regs, 0));
+    const std::string pfx = read_cstr(arg(regs, 1));
+    const uint32_t uniq = arg(regs, 2) ? arg(regs, 2) : _temp_seq++;
+    const uint32_t out = arg(regs, 3);
+    char buf[128]{};
+    snprintf(buf, sizeof(buf), "%s%s%s%04X.TMP", dir.c_str(),
+             (!dir.empty() && dir.back() != '\\') ? "\\" : "", pfx.substr(0, 3).c_str(), uniq & 0xFFFFu);
+    write_cstr(out, 260u, buf);
+    return uniq;
+}
+
+uint32_t Win::k32_get_logical_drives_str_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t cap = arg(regs, 0);
+    const uint32_t buf = arg(regs, 1);
+    static constexpr char kDrives[] = "C:\\\0D:\\\0";
+    const uint32_t len = sizeof(kDrives) - 1u; // 8 bytes including final double NUL -> returns 8
+    if (buf && cap >= len + 1u) {
+        if (uint8_t* p = gptr(buf, len + 1u)) memcpy(p, kDrives, len + 1u);
+    }
+    return len;
+}
+
+uint32_t Win::k32_mul_div(Machine&, abi::x86::VmRegs& regs) {
+    const int64_t a = static_cast<int32_t>(arg(regs, 0));
+    const int64_t b = static_cast<int32_t>(arg(regs, 1));
+    const int64_t c = static_cast<int32_t>(arg(regs, 2));
+    if (c == 0) return 0xFFFFFFFFu;
+    const int64_t prod = a * b;
+    const int64_t adj = (prod >= 0) ? (c / 2) : -(c / 2);
+    return static_cast<uint32_t>(static_cast<int32_t>((prod + adj) / c));
+}
+
+uint32_t Win::k32_get_env_strings_w(Machine&, abi::x86::VmRegs&) {
+    if (!_env_w_va) {
+        _env_w_va = heap_alloc(256u, true);
+        if (_env_w_va) {
+            static constexpr char kEnv[] = "PATH=C:\\\0WINDIR=C:\\WINDOWS\0";
+            for (size_t i = 0; i < sizeof(kEnv); ++i) {
+                wr16(_env_w_va + static_cast<uint32_t>(i) * 2u, static_cast<uint8_t>(kEnv[i]));
+            }
+        }
+    }
+    return _env_w_va;
+}
+
+uint32_t Win::k32_find_resource_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hmod = arg(regs, 0);
+    const uint32_t name_arg = arg(regs, 1);
+    const uint32_t type_arg = arg(regs, 2);
+    std::string rname, tname;
+    uint32_t nid = 0, tid = 0;
+    if (name_arg < 0x10000u) nid = name_arg; else rname = read_cstr(name_arg);
+    if (type_arg < 0x10000u) tid = type_arg; else tname = read_cstr(type_arg);
+    uint32_t sz = 0;
+    const uint32_t va = find_pe_resource(hmod, tid, tname, nid, rname, sz);
+    if (!va) { set_last_error(1813u); return 0u; }
+    HandleObj obj;
+    obj.kind = HandleKind::kResource;
+    obj.aux0 = va;
+    obj.aux1 = sz;
+    return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::k32_load_resource(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 1); }
+
+uint32_t Win::k32_lock_resource(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kResource);
+    return h ? h->aux0 : 0u;
+}
+
+uint32_t Win::k32_sizeof_resource(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 1), HandleKind::kResource);
+    return h ? h->aux1 : 0u;
+}
+
+uint32_t Win::k32_compare_string_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t flags = arg(regs, 1);
+    const int32_t c1 = static_cast<int32_t>(arg(regs, 3));
+    const int32_t c2 = static_cast<int32_t>(arg(regs, 5));
+    const std::string s1 = read_cstr(arg(regs, 2), c1 >= 0 ? static_cast<size_t>(c1) : 4096u);
+    const std::string s2 = read_cstr(arg(regs, 4), c2 >= 0 ? static_cast<size_t>(c2) : 4096u);
+    const bool nocase = (flags & 1u) != 0u;
+    const std::string a = nocase ? to_lower(s1) : s1;
+    const std::string b = nocase ? to_lower(s2) : s2;
+    return a < b ? 1u : (a > b ? 3u : 2u); // CSTR_LESS_THAN=1, EQUAL=2, GREATER_THAN=3
+}
+
+uint32_t Win::k32_compare_string_w(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t flags = arg(regs, 1);
+    const int32_t c1 = static_cast<int32_t>(arg(regs, 3));
+    const int32_t c2 = static_cast<int32_t>(arg(regs, 5));
+    const std::string s1 = read_wstr_ascii(arg(regs, 2), c1 >= 0 ? static_cast<size_t>(c1) : 2048u);
+    const std::string s2 = read_wstr_ascii(arg(regs, 4), c2 >= 0 ? static_cast<size_t>(c2) : 2048u);
+    const bool nocase = (flags & 1u) != 0u;
+    const std::string a = nocase ? to_lower(s1) : s1;
+    const std::string b = nocase ? to_lower(s2) : s2;
+    return a < b ? 1u : (a > b ? 3u : 2u);
+}
+
+uint32_t Win::k32_lcmap_string_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t flags = arg(regs, 1);
+    const int32_t slen = static_cast<int32_t>(arg(regs, 3));
+    std::string s = read_cstr(arg(regs, 2), slen >= 0 ? static_cast<size_t>(slen) : 4096u);
+    const uint32_t dst = arg(regs, 4);
+    const uint32_t dlen = arg(regs, 5);
+    if (flags & 0x0100u) s = to_lower(s);
+    else if (flags & 0x0200u) for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    const uint32_t need = static_cast<uint32_t>(s.size() + (slen < 0 ? 1u : 0u));
+    if (!dst || !dlen) return need;
+    write_cstr(dst, dlen, s);
+    return need < dlen ? need : dlen;
+}
+
+uint32_t Win::k32_lcmap_string_w(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t flags = arg(regs, 1);
+    const int32_t slen = static_cast<int32_t>(arg(regs, 3));
+    std::string s = read_wstr_ascii(arg(regs, 2), slen >= 0 ? static_cast<size_t>(slen) : 2048u);
+    const uint32_t dst = arg(regs, 4);
+    const uint32_t dlen = arg(regs, 5);
+    if (flags & 0x0100u) s = to_lower(s);
+    else if (flags & 0x0200u) for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    const uint32_t need = static_cast<uint32_t>(s.size() + (slen < 0 ? 1u : 0u));
+    if (!dst || !dlen) return need;
+    write_wstr_ascii(dst, dlen, s);
+    return need < dlen ? need : dlen;
+}
+
+static uint16_t ascii_ctype1(unsigned char c) {
+    uint16_t t = 0;
+    if (c >= 'A' && c <= 'Z') t |= 0x0001u | 0x0100u;
+    if (c >= 'a' && c <= 'z') t |= 0x0002u | 0x0100u;
+    if (c >= '0' && c <= '9') t |= 0x0004u | 0x0080u;
+    if ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) t |= 0x0080u;
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') t |= 0x0008u;
+    if (c == ' ' || c == '\t') t |= 0x0040u;
+    if (c < 0x20 || c == 0x7F) t |= 0x0020u;
+    if ((c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)) t |= 0x0010u;
+    return t;
+}
+
+uint32_t Win::k32_get_string_type_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t src = arg(regs, 2);
+    int32_t len = static_cast<int32_t>(arg(regs, 3));
+    const uint32_t out = arg(regs, 4);
+    if (!src || !out) return 0u;
+    const std::string s = read_cstr(src, len >= 0 ? static_cast<size_t>(len) : 4096u);
+    const size_t n = len >= 0 ? static_cast<size_t>(len) : (s.size() + 1u);
+    for (size_t i = 0; i < n; ++i) {
+        wr16(out + static_cast<uint32_t>(i) * 2u, ascii_ctype1(i < s.size() ? static_cast<unsigned char>(s[i]) : 0u));
+    }
+    return 1u;
+}
+
+uint32_t Win::k32_get_string_type_w(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t src = arg(regs, 1);
+    int32_t len = static_cast<int32_t>(arg(regs, 2));
+    const uint32_t out = arg(regs, 3);
+    if (!src || !out) return 0u;
+    const std::string s = read_wstr_ascii(src, len >= 0 ? static_cast<size_t>(len) : 2048u);
+    const size_t n = len >= 0 ? static_cast<size_t>(len) : (s.size() + 1u);
+    for (size_t i = 0; i < n; ++i) {
+        wr16(out + static_cast<uint32_t>(i) * 2u, ascii_ctype1(i < s.size() ? static_cast<unsigned char>(s[i]) : 0u));
+    }
+    return 1u;
+}
+
+uint32_t Win::k32_get_locale_info_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t lctype = arg(regs, 1) & 0xFFFFu;
+    const uint32_t dst = arg(regs, 2);
+    const uint32_t cap = arg(regs, 3);
+    const char* val = "1252";
+    if (lctype == 0x000Eu) val = ".";
+    else if (lctype == 0x000Fu) val = ",";
+    else if (lctype == 0x0002u) val = "English (United States)";
+    const uint32_t need = static_cast<uint32_t>(strlen(val) + 1u);
+    if (!dst || !cap) return need;
+    write_cstr(dst, cap, val);
+    return need;
+}
+
+uint32_t Win::k32_get_locale_info_w(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 2);
+    const uint32_t cap = arg(regs, 3);
+    const char* val = "1252";
+    const uint32_t need = static_cast<uint32_t>(strlen(val) + 1u);
+    if (!dst || !cap) return need;
+    write_wstr_ascii(dst, cap, val);
+    return need;
+}
+
+uint32_t Win::k32_get_tz_info(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 0);
+    if (uint8_t* p = gptr(va, 172u)) memset(p, 0, 172u);
+    return 0u; // TIME_ZONE_ID_UNKNOWN
+}
+
+uint32_t Win::k32_ft_to_local_ft(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t in = arg(regs, 0), out = arg(regs, 1);
+    if (!in || !out) return 0u;
+    wr32(out + 0u, rd32(in + 0u));
+    wr32(out + 4u, rd32(in + 4u));
+    return 1u;
+}
+
+uint32_t Win::k32_ft_to_systime(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t out = arg(regs, 1);
+    if (!out) return 0u;
+    wr16(out + 0u, 1998u); wr16(out + 2u, 3u); wr16(out + 4u, 2u); wr16(out + 6u, 31u);
+    wr16(out + 8u, 12u); wr16(out + 10u, 0u); wr16(out + 12u, 0u); wr16(out + 14u, 0u);
+    return 1u;
+}
+
+uint32_t Win::k32_systime_to_ft(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t out = arg(regs, 1);
+    if (!out) return 0u;
+    wr32(out + 0u, 0x01000000u);
+    wr32(out + 4u, 0x01BD5C00u);
+    return 1u;
+}
+
+uint32_t Win::k32_compare_ft(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t a = arg(regs, 0), b = arg(regs, 1);
+    const uint64_t va = static_cast<uint64_t>(rd32(a)) | (static_cast<uint64_t>(rd32(a + 4u)) << 32);
+    const uint64_t vb = static_cast<uint64_t>(rd32(b)) | (static_cast<uint64_t>(rd32(b + 4u)) << 32);
+    return va < vb ? 0xFFFFFFFFu : (va > vb ? 1u : 0u);
+}
+
+uint32_t Win::k32_format_message_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 4);
+    const uint32_t cap = arg(regs, 5);
+    return write_cstr(dst, cap, "Win32 error");
+}
+
+uint32_t Win::k32_get_profile_int_a(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 2); }
+
+uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t tid_va = arg(regs, 5);
+    HandleObj obj;
+    obj.kind = HandleKind::kThread;
+    obj.aux0 = arg(regs, 2); // start routine
+    obj.aux1 = arg(regs, 3); // param
+    const uint32_t h = alloc_handle(std::move(obj));
+    if (tid_va) wr32(tid_va, 1002u + (h & 0xFFu));
+    return h;
+}
+
+uint32_t Win::k32_wait_multiple(Machine&, abi::x86::VmRegs&) {
+    pump_window_events();
+    mix_dsound_audio();
+    return 0u; // WAIT_OBJECT_0
+}
+
+uint32_t Win::adv_get_user_name_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t buf = arg(regs, 0), psz = arg(regs, 1);
+    if (!psz) return 0u;
+    const uint32_t cap = rd32(psz);
+    const uint32_t n = write_cstr(buf, cap, "Player");
+    wr32(psz, n + 1u);
+    return 1u;
+}
+
+uint32_t Win::adv_reg_open_legacy_a(Machine& m, abi::x86::VmRegs& regs) {
+    // RegOpenKeyA(hKey, lpSubKey, phkResult) -> same logic as RegOpenKeyExA
+    const uint32_t hkey = arg(regs, 0);
+    const std::string sub = read_cstr(arg(regs, 1));
+    const uint32_t out = arg(regs, 2);
+    (void)m;
+    std::string full = std::to_string(hkey) + "\\" + to_lower(sub);
+    if (_registry.find(full) == _registry.end()) return 2u; // ERROR_FILE_NOT_FOUND
+    HandleObj obj;
+    obj.kind = HandleKind::kRegKey;
+    obj.str0 = std::move(full);
+    if (out) wr32(out, alloc_handle(std::move(obj)));
+    return 0u;
+}
+
+uint32_t Win::adv_reg_delete_value_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
+    if (!h) return 6u;
+    const std::string name = to_lower(read_cstr(arg(regs, 1)));
+    auto it = _registry.find(h->str0);
+    if (it != _registry.end()) it->second.erase(name);
+    return 0u;
+}
+
+// ============================================================================
+// Extended user32 & gdi32
+// ============================================================================
+
+uint32_t Win::u32_load_string_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hinst = arg(regs, 0);
+    const uint32_t uid   = arg(regs, 1);
+    const uint32_t buf   = arg(regs, 2);
+    const uint32_t cap   = arg(regs, 3);
+    const uint32_t block_id = (uid >> 4) + 1u;
+    const uint32_t index = uid & 15u;
+    uint32_t rsz = 0;
+    const uint32_t va = find_pe_resource(hinst, 6u /* RT_STRING */, {}, block_id, {}, rsz);
+    if (!va || !rsz) return 0u;
+    uint32_t off = 0;
+    for (uint32_t i = 0; i <= index && off + 2u <= rsz; ++i) {
+        const uint16_t slen = rd16(va + off);
+        off += 2u;
+        if (i == index) {
+            std::string s;
+            for (uint16_t k = 0; k < slen && off + (k + 1u) * 2u <= rsz; ++k) {
+                s.push_back(static_cast<char>(rd16(va + off + k * 2u) & 0xFFu));
+            }
+            if (!buf || !cap) return static_cast<uint32_t>(s.size());
+            return write_cstr(buf, cap, s);
+        }
+        off += static_cast<uint32_t>(slen) * 2u;
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_call_wndproc_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t proc = arg(regs, 0);
+    const uint32_t args[4] = {arg(regs, 1), arg(regs, 2), arg(regs, 3), arg(regs, 4)};
+    if (proc && proc != _def_wndproc_va) {
+        invoke_callback(regs, proc, args, 4u);
+        return 0u;
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_set_prop_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    const uint32_t key_arg = arg(regs, 1);
+    const uint32_t val = arg(regs, 2);
+    const std::string key = key_arg < 0x10000u ? ("#" + std::to_string(key_arg)) : to_lower(read_cstr(key_arg));
+    _wnd_props[hwnd][key] = val;
+    return 1u;
+}
+
+uint32_t Win::u32_get_prop_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    const uint32_t key_arg = arg(regs, 1);
+    const std::string key = key_arg < 0x10000u ? ("#" + std::to_string(key_arg)) : to_lower(read_cstr(key_arg));
+    auto it = _wnd_props.find(hwnd);
+    if (it == _wnd_props.end()) return 0u;
+    auto vit = it->second.find(key);
+    return vit != it->second.end() ? vit->second : 0u;
+}
+
+uint32_t Win::u32_remove_prop_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    const uint32_t key_arg = arg(regs, 1);
+    const std::string key = key_arg < 0x10000u ? ("#" + std::to_string(key_arg)) : to_lower(read_cstr(key_arg));
+    auto it = _wnd_props.find(hwnd);
+    if (it == _wnd_props.end()) return 0u;
+    auto vit = it->second.find(key);
+    if (vit == it->second.end()) return 0u;
+    const uint32_t prev = vit->second;
+    it->second.erase(vit);
+    return prev;
+}
+
+uint32_t Win::u32_find_window_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t cls_va = arg(regs, 0), title_va = arg(regs, 1);
+    const std::string want_cls = cls_va ? to_lower(read_cstr(cls_va)) : "";
+    const std::string want_title = title_va ? to_lower(read_cstr(title_va)) : "";
+    for (size_t i = 1; i < _handles.size(); ++i) {
+        if (_handles[i].kind != HandleKind::kWindow || !_handles[i].wnd) continue;
+        if (!want_cls.empty() && to_lower(_handles[i].wnd->class_name) != want_cls) continue;
+        if (!want_title.empty() && to_lower(_handles[i].wnd->title) != want_title) continue;
+        return static_cast<uint32_t>((i << 2) | 0x100u);
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_get_window_text_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
+    if (!h || !h->wnd) return 0u;
+    return write_cstr(arg(regs, 1), arg(regs, 2), h->wnd->title);
+}
+
+uint32_t Win::u32_set_window_text_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
+    if (!h || !h->wnd) return 0u;
+    h->wnd->title = read_cstr(arg(regs, 1));
+    return 1u;
+}
+
+uint32_t Win::u32_is_window(Machine&, abi::x86::VmRegs& regs) {
+    return get_handle(arg(regs, 0), HandleKind::kWindow) ? 1u : 0u;
+}
+
+uint32_t Win::u32_is_window_visible(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
+    return (h && h->wnd && h->wnd->visible) ? 1u : 0u;
+}
+
+uint32_t Win::u32_get_class_info_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string name = to_lower(read_cstr(arg(regs, 1)));
+    const uint32_t out = arg(regs, 2);
+    auto it = _classes.find(name);
+    if (it == _classes.end()) return 0u;
+    if (out) {
+        if (uint8_t* p = gptr(out, 40u)) memset(p, 0, 40u);
+        wr32(out + 0u, it->second.style);
+        wr32(out + 4u, it->second.wndproc);
+        wr32(out + 16u, it->second.hinstance);
+        wr32(out + 28u, it->second.hbrush);
+    }
+    return 1u;
+}
+
+uint32_t Win::u32_get_class_name_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
+    if (!h || !h->wnd) return 0u;
+    return write_cstr(arg(regs, 1), arg(regs, 2), h->wnd->class_name);
+}
+
+uint32_t Win::u32_get_window_thread_pid(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ppid = arg(regs, 1);
+    if (ppid) wr32(ppid, 1000u);
+    return 1001u;
+}
+
+uint32_t Win::u32_set_rect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t rc = arg(regs, 0);
+    if (!rc) return 0u;
+    wr32(rc + 0u, arg(regs, 1));
+    wr32(rc + 4u, arg(regs, 2));
+    wr32(rc + 8u, arg(regs, 3));
+    wr32(rc + 12u, arg(regs, 4));
+    return 1u;
+}
+
+uint32_t Win::u32_offset_rect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t rc = arg(regs, 0);
+    const int32_t dx = static_cast<int32_t>(arg(regs, 1));
+    const int32_t dy = static_cast<int32_t>(arg(regs, 2));
+    if (!rc) return 0u;
+    wr32(rc + 0u, static_cast<uint32_t>(static_cast<int32_t>(rd32(rc + 0u)) + dx));
+    wr32(rc + 4u, static_cast<uint32_t>(static_cast<int32_t>(rd32(rc + 4u)) + dy));
+    wr32(rc + 8u, static_cast<uint32_t>(static_cast<int32_t>(rd32(rc + 8u)) + dx));
+    wr32(rc + 12u, static_cast<uint32_t>(static_cast<int32_t>(rd32(rc + 12u)) + dy));
+    return 1u;
+}
+
+uint32_t Win::u32_pt_in_rect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t rc = arg(regs, 0);
+    const int32_t x = static_cast<int32_t>(arg(regs, 1));
+    const int32_t y = static_cast<int32_t>(arg(regs, 2));
+    if (!rc) return 0u;
+    const int32_t l = static_cast<int32_t>(rd32(rc + 0u));
+    const int32_t t = static_cast<int32_t>(rd32(rc + 4u));
+    const int32_t r = static_cast<int32_t>(rd32(rc + 8u));
+    const int32_t b = static_cast<int32_t>(rd32(rc + 12u));
+    return (x >= l && x < r && y >= t && y < b) ? 1u : 0u;
+}
+
+uint32_t Win::u32_intersect_rect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0), r1 = arg(regs, 1), r2 = arg(regs, 2);
+    if (!dst || !r1 || !r2) return 0u;
+    const int32_t l = static_cast<int32_t>(rd32(r1 + 0u)) > static_cast<int32_t>(rd32(r2 + 0u)) ? static_cast<int32_t>(rd32(r1 + 0u)) : static_cast<int32_t>(rd32(r2 + 0u));
+    const int32_t t = static_cast<int32_t>(rd32(r1 + 4u)) > static_cast<int32_t>(rd32(r2 + 4u)) ? static_cast<int32_t>(rd32(r1 + 4u)) : static_cast<int32_t>(rd32(r2 + 4u));
+    const int32_t r = static_cast<int32_t>(rd32(r1 + 8u)) < static_cast<int32_t>(rd32(r2 + 8u)) ? static_cast<int32_t>(rd32(r1 + 8u)) : static_cast<int32_t>(rd32(r2 + 8u));
+    const int32_t b = static_cast<int32_t>(rd32(r1 + 12u)) < static_cast<int32_t>(rd32(r2 + 12u)) ? static_cast<int32_t>(rd32(r1 + 12u)) : static_cast<int32_t>(rd32(r2 + 12u));
+    if (l >= r || t >= b) {
+        wr32(dst + 0u, 0); wr32(dst + 4u, 0); wr32(dst + 8u, 0); wr32(dst + 12u, 0);
+        return 0u;
+    }
+    wr32(dst + 0u, static_cast<uint32_t>(l)); wr32(dst + 4u, static_cast<uint32_t>(t));
+    wr32(dst + 8u, static_cast<uint32_t>(r)); wr32(dst + 12u, static_cast<uint32_t>(b));
+    return 1u;
+}
+
+uint32_t Win::u32_client_screen(Machine&, abi::x86::VmRegs&) { return 1u; }
+uint32_t Win::u32_get_sys_color(Machine&, abi::x86::VmRegs&) { return 0x00C0C0C0u; }
+uint32_t Win::u32_set_timer(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 1) ? arg(regs, 1) : 1u; }
+uint32_t Win::u32_get_focus(Machine&, abi::x86::VmRegs&) { return _main_hwnd; }
+
+uint32_t Win::gdi_create_palette(Machine&, abi::x86::VmRegs&) {
+    HandleObj obj; obj.kind = HandleKind::kPalette;
+    return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::gdi_create_rect_rgn(Machine&, abi::x86::VmRegs&) {
+    HandleObj obj; obj.kind = HandleKind::kRegion;
+    return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::gdi_get_text_extent_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t len = arg(regs, 2);
+    const uint32_t out = arg(regs, 3);
+    if (out) { wr32(out + 0u, len * 8u); wr32(out + 4u, 14u); }
+    return 1u;
+}
+
+uint32_t Win::gdi_get_text_metrics_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t out = arg(regs, 1);
+    if (uint8_t* p = gptr(out, 56u)) memset(p, 0, 56u);
+    if (out) { wr32(out + 0u, 14u); wr32(out + 4u, 11u); wr32(out + 8u, 3u); wr32(out + 20u, 8u); wr32(out + 24u, 12u); }
+    return 1u;
+}
+
+uint32_t Win::gdi_get_object_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t n = arg(regs, 1), buf = arg(regs, 2);
+    if (buf && n) if (uint8_t* p = gptr(buf, n)) memset(p, 0, n);
+    return n;
+}
+
+uint32_t Win::gdi_create_font(Machine&, abi::x86::VmRegs&) {
+    HandleObj obj; obj.kind = HandleKind::kFont;
+    return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::gdi_create_compat_bitmap(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj obj;
+    obj.kind = HandleKind::kBitmap;
+    obj.aux0 = arg(regs, 1);
+    obj.aux1 = arg(regs, 2);
+    return alloc_handle(std::move(obj));
+}
+
+} // namespace vrtl
