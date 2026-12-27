@@ -662,6 +662,7 @@ bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         svc_idxs[n] = fd->service_idx;
         fids[n] = fd->server_fid;
         res_flags[n] = (op == abi::OpCode::kWrite) ? append_flag(fd->flags) : 0u;
+        if (sp->write_mode && op == abi::OpCode::kWrite) res_flags[n] |= abi::kIpcFlagWaitReply;
         any_streaming |= service_is_streaming(*sp);
 
         bool seen_shm = false;

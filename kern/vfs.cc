@@ -1884,6 +1884,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.fid = fd.server_fid;
     msg.reserved = resize ? 0 : nonblock_flag(svc, fd, sqe) | append_flag(fd.flags);
     uint32_t pass_cap = 0;
+    if (svc.write_mode && !resize && (sqe.flags & abi::kSqeFlagWaitReply)) msg.reserved |= abi::kIpcFlagWaitReply;
     if (!resize && (sqe.flags & abi::kSqeFlagPassFd) != 0) {
         if (svc.remote_cpu != 0) return abi::kErrNotImpl;
         const uint32_t cfd = static_cast<uint32_t>(sqe.aux[2]);

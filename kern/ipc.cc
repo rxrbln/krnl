@@ -618,6 +618,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.supports_batch = (sqe.op_flags & abi::kServeBatch) != 0;
     svc.terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
     svc.streaming = (sqe.op_flags & abi::kServeStreaming) != 0;
+    svc.write_mode = (sqe.op_flags & abi::kServeWriteMode) != 0;
     svc.open_notify = notify;
     svc.polls = (sqe.op_flags & abi::kServePoll) != 0;
     svc.file_control = (sqe.op_flags & abi::kServeFileControl) != 0;

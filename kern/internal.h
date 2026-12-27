@@ -518,6 +518,7 @@ struct ServiceEndpoint {
     bool terminal;
     bool open_notify; // exact-path server that tracks opens (kServeOpenNotify)
     bool streaming;   // kServeStreaming
+    bool write_mode;  // kServeWriteMode
     bool polls;       // kServePoll
     bool file_control; // kServeFileControl
     bool maps; // kServeMap
