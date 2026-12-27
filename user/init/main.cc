@@ -244,6 +244,14 @@ void reattach_swap(abi::IoRing& ring, uint32_t restarts, uint32_t& seen, uint64_
 // Whether the writer holds kCapSuper, as the kernel stamped it when it queued the message
 bool writer_has_super(const abi::IpcMsg& msg) { return (msg.client_caps & abi::kCapSuper) != 0; }
 
+// External mount/umount binaries forked from a root shell lose kCapSuper in handle_fork(),
+// retaining UID 0 plus kCapSpawn|kCapBind (as documented in docs/rivr-utilities.md).
+bool writer_can_mount(const abi::IpcMsg& msg) {
+    if (writer_has_super(msg)) return true;
+    constexpr uint32_t kMountCaps = abi::kCapSpawn | abi::kCapBind;
+    return msg.client_uid == 0 && (msg.client_caps & kMountCaps) == kMountCaps;
+}
+
 bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
     usr::Vec<char> text;
     if (!usr::read_all(ring, path, text)) return false;
@@ -1844,10 +1852,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             const auto dispatch = [&]() -> int32_t {
-                // Every /proc/svc command requires kCapSuper (root UID alone is insufficient).
-                if (!writer_has_super(msg)) {
+                const bool is_mount_cmd = starts_with(cmd, "mount ") || starts_with(cmd, "umount ");
+                // mount/umount accept UID 0 with kCapSuper or kCapSpawn|kCapBind (for forked mount(8));
+                // all other /proc/svc commands strictly require kCapSuper.
+                if (is_mount_cmd ? !writer_can_mount(msg) : !writer_has_super(msg)) {
                     usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id)
-                                       .s(" refused, it has no kCapSuper");
+                                       .s(is_mount_cmd ? " refused, lacks mount privilege" : " refused, it has no kCapSuper");
                     return abi::kErrPerm;
                 }
                 if (msg.len >= sizeof(cmd) || usr::cstr_len(cmd) != clen) return abi::kErrInval;
