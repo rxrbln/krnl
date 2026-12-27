@@ -27,6 +27,14 @@ method that does harm.
 The PCI scan of devmgr happens when `/dev/drivers` is first read. Interactive and GUI images do that at the end of init's
 start, so SMBus, CPU temperature and power counters have their drivers without a program that asks.
 
+## Thermal zones
+
+On machines with a present thermal zone that defines `_TMP`, `sensors` reads
+`/dev/hwmon/acpi`. Each open samples the zones once and labels each reading
+with its ACPI path. The service converts tenths of kelvin to millidegrees
+Celsius. Failed evaluations and readings outside −100 to 200 °C appear as
+`FAULT`. Fan speed and cooling policy remain under firmware control.
+
 ## Interrupt routes
 
 `pci_routes()` reads `_PRT` of every host bridge in segment 0 and of the bridges below it. This has to wait for `_PIC`,
