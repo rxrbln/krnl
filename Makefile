@@ -23,6 +23,7 @@ AS      := clang
 AR      := llvm-ar
 LD      := ld.lld
 LLDLINK := lld-link
+MKE2FS  ?= $(shell command -v mke2fs 2>/dev/null || echo /sbin/mke2fs)
 
 ifeq ($(ARCH),riscv64)
   PLATFORM    ?= qemu-virt
@@ -1347,7 +1348,7 @@ endif
 	@cp assets/console8x16.psf $(IMAGE_DIR)/ext2root/etc/console8x16.psf
 	@mkdir -p $(IMAGE_DIR)/ext2root/lib/firmware/bnx2
 	@cp $(BNX2_FILES) $(IMAGE_DIR)/ext2root/lib/firmware/bnx2/
-	@/sbin/mke2fs -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
+	@$(MKE2FS) -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
@@ -2009,7 +2010,7 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
 	@cp $(USER_DIR)/bochs-vbe-drv.elf build/pxe-ext2/drv/bochs-vbe-drv
 	@cp assets/console8x16.psf build/pxe-ext2/etc/console8x16.psf
-	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
+	@$(MKE2FS) -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
 
 run-pxe: pxe-stage
 	qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
