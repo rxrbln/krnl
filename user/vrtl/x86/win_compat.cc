@@ -904,22 +904,25 @@ uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
     sp -= 4u; wr32(sp, param);
     sp -= 4u; wr32(sp, _thread_exit_stub_va);
 
+    const size_t tidx = _threads.size();
+    const uint16_t fs_sel = alloc_teb_selector(teb_va, tidx);
+
     GuestThread gt;
     gt.tid = tid;
     gt.stack_base = stack_base;
     gt.stack_size = stack_sz;
     gt.teb_va = teb_va;
+    gt.fs_sel = fs_sel;
     gt.regs = regs;
     gt.regs.rip = start_va;
     gt.regs.rsp = sp;
     gt.regs.rax = gt.regs.rbx = gt.regs.rcx = gt.regs.rdx = 0;
     gt.regs.rsi = gt.regs.rdi = gt.regs.rbp = 0;
-    gt.regs.fs.base = teb_va;
+    gt.regs.fs = {fs_sel, _fs_attrib, 0x00000FFFu, teb_va};
     gt.tls_vals.assign(_tls_used.size(), 0u);
     gt.suspend_count = (flags & 0x4u /* CREATE_SUSPENDED */) ? 1u : 0u;
     gt.alive = true;
 
-    const size_t tidx = _threads.size();
     HandleObj obj;
     obj.kind = HandleKind::kThread;
     obj.aux0 = static_cast<uint32_t>(tidx);

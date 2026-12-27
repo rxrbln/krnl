@@ -362,26 +362,66 @@ bool Win::close_handle(uint32_t h) {
     return true;
 }
 
+uint8_t Win::emit_trap_bytes(uint8_t* p) const {
+    if (_trap_mode == TrapMode::kVmcall) {
+        p[0] = 0x0Fu; p[1] = 0x01u; p[2] = 0xC1u; // VMCALL (Intel VT-x)
+        return 3u;
+    }
+    if (_trap_mode == TrapMode::kVmmcall) {
+        p[0] = 0x0Fu; p[1] = 0x01u; p[2] = 0xD9u; // VMMCALL (AMD SVM)
+        return 3u;
+    }
+    p[0] = 0xCDu; p[1] = 0x80u; // INT 0x80 (software VM & Ring-3 kVmCapUser32)
+    return 2u;
+}
+
+uint16_t Win::alloc_teb_selector(uint32_t teb_va, size_t thread_idx) {
+    auto make_desc = [](uint32_t base, uint32_t limit20, uint16_t flags) -> uint64_t {
+        return static_cast<uint64_t>(limit20 & 0xFFFFu) |
+               (static_cast<uint64_t>(base & 0xFFFFFFu) << 16) |
+               (static_cast<uint64_t>(flags & 0xFFu) << 40) |
+               (static_cast<uint64_t>((limit20 >> 16) & 0xFu) << 48) |
+               (static_cast<uint64_t>((flags >> 8) & 0xFu) << 52) |
+               (static_cast<uint64_t>((base >> 24) & 0xFFu) << 56);
+    };
+    if (_hw_user32) {
+        const uint32_t idx = 3u + static_cast<uint32_t>(thread_idx);
+        const uint64_t desc = make_desc(teb_va, 0x00000u, static_cast<uint16_t>(hw::kSegData32 | 0x60u));
+        (void)_vm.set_ldt(idx, 1u, &desc);
+        return static_cast<uint16_t>((idx << 3) | 7u);
+    }
+    if (_hw_vmx_svm) {
+        const uint32_t idx = 4u + static_cast<uint32_t>(thread_idx);
+        if (idx < 128u) {
+            const uint64_t desc = make_desc(teb_va, 0x00000u, hw::kSegData32);
+            memcpy(_base + kGdtVa + idx * 8u, &desc, 8u);
+            return static_cast<uint16_t>(idx << 3);
+        }
+        return _fs_sel;
+    }
+    return _fs_sel;
+}
+
 uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
     if (_next_thunk_va + 16u > kThunkLimitVa) return 0;
     const uint32_t va = _next_thunk_va;
     _next_thunk_va += 16u;
     uint8_t* p = _base + va;
     // B8 <id:u32>   mov eax, id
-    // CD 80         int 0x80
+    // <trap>        int 0x80 / vmcall / vmmcall
     // C2 <n*4:u16>  ret n*4   (or C3 ret for cdecl / 0-arg)
     p[0] = 0xB8u;
     memcpy(p + 1, &id, 4u);
-    p[5] = 0xCDu;
-    p[6] = 0x80u;
+    const uint8_t tlen = emit_trap_bytes(p + 5u);
+    const uint8_t off = static_cast<uint8_t>(5u + tlen);
     if (!is_cdecl && arg_count > 0) {
         const uint16_t pop = static_cast<uint16_t>(arg_count * 4u);
-        p[7] = 0xC2u;
-        memcpy(p + 8, &pop, 2u);
-        memset(p + 10, 0x90, 6u);
+        p[off] = 0xC2u;
+        memcpy(p + off + 1u, &pop, 2u);
+        memset(p + off + 3u, 0x90, 16u - (off + 3u));
     } else {
-        p[7] = 0xC3u;
-        memset(p + 8, 0x90, 8u);
+        p[off] = 0xC3u;
+        memset(p + off + 1u, 0x90, 16u - (off + 1u));
     }
     return va;
 }
@@ -462,20 +502,22 @@ uint64_t Win::qpc_now() const {
 
 void Win::set_last_error(uint32_t err) {
     _last_error = err;
-    wr32(kTebVa + 0x34u, err); // TEB.LastErrorValue
+    const uint32_t teb = (_cur_thread < _threads.size() && _threads[_cur_thread].teb_va) ? _threads[_cur_thread].teb_va : kTebVa;
+    wr32(teb + 0x34u, err); // TEB.LastErrorValue
 }
 
 bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
     const uint16_t idx = sel & 0xFFFCu;
-    if (idx == (kFsSel & 0xFFFCu)) {
-        out = abi::x86::VmSeg{sel, hw::kSegData32, 0x00000FFFu, kTebVa};
+    if (idx == (_fs_sel & 0xFFFCu)) {
+        const uint32_t teb = (_cur_thread < _threads.size() && _threads[_cur_thread].teb_va) ? _threads[_cur_thread].teb_va : kTebVa;
+        out = abi::x86::VmSeg{sel, _fs_attrib, 0x00000FFFu, teb};
         return true;
     }
-    if (idx == (kDsSel & 0xFFFCu) || idx == 0u) {
+    if (idx == (_ds_sel & 0xFFFCu) || idx == 0u) {
         out = abi::x86::VmSeg{sel, hw::kSegData32, 0xFFFFFFFFu, 0};
         return true;
     }
-    if (idx == (kCsSel & 0xFFFCu)) {
+    if (idx == (_cs_sel & 0xFFFCu)) {
         out = abi::x86::VmSeg{sel, hw::kSegCode32, 0xFFFFFFFFu, 0};
         return true;
     }
@@ -489,7 +531,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         fprintf(stderr, "vrtl[win]: need at least 16 MiB RAM arena\n");
         return false;
     }
-    memset(_base, 0, _arena_size);
+    memset(_base, 0, kExeDefaultVa); // Zero system area [0..4 MiB]; higher arena pages are zero-filled on demand / vm_alloc
     _start_ns = monotonic_ns();
     const char* tr = ::getenv("VRTL_WIN_TRACE");
     _trace = (tr && tr[0] >= '1' && tr[0] <= '9') ? static_cast<uint8_t>(tr[0] - '0') : 0u;
@@ -499,10 +541,40 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     char cwd_buf[512]{};
     _cwd = ::getcwd(cwd_buf, sizeof(cwd_buf)) ? cwd_buf : ".";
 
+    // Select execution mode: native hardware VT-x/SVM, native Ring-3 kVmCapUser32, or software VM
+    _hw_user32 = !_vm.software() && _vm.caps().backend == abi::kVmBackendVm86;
+    _hw_vmx_svm = !_vm.software() && (_vm.caps().backend == abi::kVmBackendIntelVtx ||
+                                      _vm.caps().backend == abi::kVmBackendAmdSvm);
+    if (_hw_vmx_svm) {
+        _trap_mode = (_vm.caps().backend == abi::kVmBackendIntelVtx) ? TrapMode::kVmcall : TrapMode::kVmmcall;
+        _cs_sel = 0x08u;
+        _ds_sel = 0x10u;
+        _fs_sel = 0x20u;
+        _fs_attrib = hw::kSegData32;
+    } else if (_hw_user32) {
+        _trap_mode = TrapMode::kInt80;
+        _cs_sel = 0x0Fu; // LDT idx 1, TI=1, RPL=3
+        _ds_sel = 0x17u; // LDT idx 2, TI=1, RPL=3
+        _fs_sel = 0x1Fu; // LDT idx 3, TI=1, RPL=3
+        _fs_attrib = static_cast<uint16_t>(hw::kSegData32 | 0x60u);
+    } else {
+        _trap_mode = TrapMode::kInt80;
+        _cs_sel = kCsSel;
+        _ds_sel = kDsSel;
+        _fs_sel = kFsSel;
+        _fs_attrib = hw::kSegData32;
+    }
+
+    if (_trace) {
+        fprintf(stderr, "vrtl[win]: mode=%s backend=%s\n",
+                _hw_vmx_svm ? "hw-vm" : (_hw_user32 ? "hw-user32" : "software"),
+                abi::vm_backend_name(_vm.caps().backend));
+    }
+
     // Emit callback return sentinel stub:
     //   89 C1              mov ecx, eax    (preserve callback return value in ECX)
     //   B8 FF FF FF 00     mov eax, kApiCallbackReturn
-    //   CD 80              int 0x80
+    //   <trap>             int 0x80 / vmcall / vmmcall
     _cb_ret_stub_va = _next_thunk_va;
     _next_thunk_va += 16u;
     {
@@ -511,7 +583,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         p[2] = 0xB8u;
         const uint32_t id = kApiCallbackReturn;
         memcpy(p + 3, &id, 4u);
-        p[7] = 0xCDu; p[8] = 0x80u;
+        (void)emit_trap_bytes(p + 7u);
     }
 
     // Emit thread exit return sentinel stub (when ThreadProc returns, ECX=exitcode, EAX=kApiThreadExit):
@@ -523,10 +595,10 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         p[2] = 0xB8u;
         const uint32_t id = kApiThreadExit;
         memcpy(p + 3, &id, 4u);
-        p[7] = 0xCDu; p[8] = 0x80u;
+        (void)emit_trap_bytes(p + 7u);
     }
 
-    // Emit modal dialog pump loop stub: mov eax, kApiDialogLoop; int 0x80; jmp $-7
+    // Emit modal dialog pump loop stub: mov eax, kApiDialogLoop; <trap>; jmp back to p[0]
     _dlg_loop_stub_va = _next_thunk_va;
     _next_thunk_va += 16u;
     {
@@ -534,8 +606,10 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         p[0] = 0xB8u;
         const uint32_t id = kApiDialogLoop;
         memcpy(p + 1, &id, 4u);
-        p[5] = 0xCDu; p[6] = 0x80u;
-        p[7] = 0xEBu; p[8] = 0xF7u; // jmp -9 (back to p[0])
+        const uint8_t tlen = emit_trap_bytes(p + 5u);
+        const uint8_t joff = static_cast<uint8_t>(5u + tlen);
+        p[joff] = 0xEBu;
+        p[joff + 1u] = static_cast<uint8_t>(-(static_cast<int>(joff) + 2));
     }
 
     // Initialize default 256-entry GDI grayscale palette
@@ -637,12 +711,50 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     abi::x86::VmRegs r{};
     r.rip = main_mod->entry_va;
     r.rsp = kStackTopVa;
-    r.rflags = hw::kEflagsFixed | hw::kEflagsIf;
-    r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne;
-    r.cr4 = hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
-    r.cs = {kCsSel, hw::kSegCode32, 0xFFFFFFFFu, 0};
-    r.ds = r.es = r.ss = r.gs = {kDsSel, hw::kSegData32, 0xFFFFFFFFu, 0};
-    r.fs = {kFsSel, hw::kSegData32, 0x00000FFFu, kTebVa};
+    if (_hw_vmx_svm) {
+        // Populate 32-bit GDT at kGdtVa and 4 MiB PSE identity Page Directory at kPdVa
+        auto* gdt = reinterpret_cast<uint64_t*>(_base + kGdtVa);
+        gdt[0] = 0;
+        gdt[1] = 0x00CF9B000000FFFFull; // 0x08: 32-bit Ring-0 flat code
+        gdt[2] = 0x00CF93000000FFFFull; // 0x10: 32-bit Ring-0 flat data
+        gdt[3] = 0x00008B0000000067ull; // 0x18: 32-bit busy TSS
+        const uint16_t main_fs = alloc_teb_selector(kTebVa, 0u);
+        for (uint32_t i = 0; i < 1024u; ++i) wr32(kPdVa + i * 4u, (i << 22) | 0x87u);
+        r.rflags = hw::kEflagsFixed;
+        r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne | hw::kCr0Pg;
+        r.cr3 = kPdVa;
+        r.cr4 = hw::kCr4Pse | hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
+        r.cs = {_cs_sel, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        r.ds = r.es = r.ss = r.gs = {_ds_sel, hw::kSegData32, 0xFFFFFFFFu, 0};
+        r.fs = {main_fs, _fs_attrib, 0x00000FFFu, kTebVa};
+        r.ldtr = {0, hw::kSegLdt, 0xFFFFu, 0};
+        r.tr = {0x18u, hw::kSegTss32, 0x0067u, 0};
+        r.gdtr = {0, 0, 0x03FFu, kGdtVa};
+    } else if (_hw_user32) {
+        // Install Ring-3 flat LDT descriptors (idx 1 = CS 0x0F, idx 2 = DS/ES/SS 0x17, idx 3 = FS TEB 0x1F)
+        const uint64_t ldt_cd[2] = {
+            0x00CFFB000000FFFFull, // idx 1: 32-bit Ring-3 flat code
+            0x00CFF3000000FFFFull, // idx 2: 32-bit Ring-3 flat data
+        };
+        if (!_vm.set_ldt(1u, 2u, ldt_cd)) {
+            fprintf(stderr, "vrtl[win]: failed to install Ring-3 LDT descriptors\n");
+            return false;
+        }
+        const uint16_t main_fs = alloc_teb_selector(kTebVa, 0u);
+        r.rflags = hw::kEflagsFixed | hw::kEflagsIf;
+        r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne;
+        r.cs = {_cs_sel, static_cast<uint16_t>(hw::kSegCode32 | 0x60u), 0xFFFFFFFFu, 0};
+        r.ds = r.es = r.ss = {_ds_sel, static_cast<uint16_t>(hw::kSegData32 | 0x60u), 0xFFFFFFFFu, 0};
+        r.fs = {main_fs, _fs_attrib, 0x00000FFFu, kTebVa};
+        r.gs = {0, 0, 0, 0};
+    } else {
+        r.rflags = hw::kEflagsFixed | hw::kEflagsIf;
+        r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne;
+        r.cr4 = hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
+        r.cs = {_cs_sel, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        r.ds = r.es = r.ss = r.gs = {_ds_sel, hw::kSegData32, 0xFFFFFFFFu, 0};
+        r.fs = {_fs_sel, _fs_attrib, 0x00000FFFu, kTebVa};
+    }
 
     // Chain guest DLL DllMain(hMod, DLL_PROCESS_ATTACH=1, lpvReserved=1 for static load) ahead of EXE entry!
     for (size_t i = init_dlls.size(); i-- > 0;) {
@@ -662,6 +774,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         main_t.stack_base = kStackBaseVa;
         main_t.stack_size = kStackTopVa - kStackBaseVa;
         main_t.teb_va = kTebVa;
+        main_t.fs_sel = r.fs.selector;
         main_t.regs = r;
         main_t.alive = true;
         _threads.push_back(std::move(main_t));
@@ -756,7 +869,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
     _cur_thread = next;
     GuestThread& nxt = _threads[_cur_thread];
     regs = nxt.regs;
-    regs.fs = {kFsSel, hw::kSegData32, 0x00000FFFu, nxt.teb_va};
+    regs.fs = {nxt.fs_sel, _fs_attrib, 0x00000FFFu, nxt.teb_va};
     _cb_frames = std::move(nxt.cb_frames);
     _tls_vals = std::move(nxt.tls_vals);
     _last_error = nxt.last_error;

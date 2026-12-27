@@ -391,6 +391,15 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         r.exit.irq_ready = 0;
         return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitFault:
+        // Native Ring-3 (kVmCapUser32) INT 0x80 for Win32 / Linux user-mode API thunks
+        if (firmware && firmware->linux_user() && ex.mmio_gpa == kVecGp && ex.vendor_info1 == ((0x80u << 3) | 2u)) {
+            abi::x86::VmRegs regs{};
+            if (!get_regs(regs)) return false;
+            regs.rip += 2u; // hal/x86 backs eip up to the 2-byte CD 80 instruction
+            if (!firmware->user_syscall(_machine, regs, false)) return false;
+            r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
+            return set_regs(regs);
+        }
         // Ports and flags
         if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(until)) {
             r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
@@ -398,7 +407,15 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         }
         r.exit.irq_ready = 0;
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
-    case abi::kVmExitVmmcall: // KVM's, of which there are none
+    case abi::kVmExitVmmcall:
+        if (firmware && firmware->linux_user()) {
+            abi::x86::VmRegs regs{};
+            if (!get_regs(regs)) return false;
+            if (!firmware->user_syscall(_machine, regs, false)) return false;
+            r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
+            return set_regs(regs);
+        }
+        // KVM's, of which there are none
         r.rax = static_cast<uint64_t>(-int64_t{kKvmErrNoCall});
         r.flags |= abi::x86::kVmRunGprs;
         return true;

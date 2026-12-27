@@ -185,8 +185,13 @@ extern "C" int main(int argc, char** argv) {
             return 1;
         }
         if (!boot_mbr && Win::is_pe32(argv[optind])) {
-            const unsigned long win_mib = custom_mib ? mib : 128ul;
-            if (!vm.create_software(static_cast<uint64_t>(win_mib) << 20, true)) return 1;
+            abi::VmCaps caps{};
+            const bool has_hw = !software && Vm::query(caps) && caps.backend != abi::kVmBackendNone &&
+                                (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));
+            const bool hw_user32 = has_hw && !(caps.caps & abi::kVmCapProtected32);
+            const unsigned long win_mib = custom_mib ? mib : (hw_user32 ? 96ul : 128ul);
+            const uint64_t win_bytes = static_cast<uint64_t>(win_mib) << 20;
+            if (!(has_hw ? vm.create(win_bytes, hw_user32, 0) : vm.create_software(win_bytes, true))) return 1;
             PciBus none;
             Win win(vm, console, window, spec.sound);
             for (const char* drv : drives) {

@@ -45,7 +45,9 @@ public:
     static constexpr uint32_t kTebVa         = 0x00010000u;
     static constexpr uint32_t kPebVa         = 0x00011000u;
     static constexpr uint32_t kProcDataVa    = 0x00012000u; // cmdline, env, startup strings
-    static constexpr uint32_t kThunkBaseVa   = 0x00020000u; // API & COM INT 0x80 stubs (96 KiB)
+    static constexpr uint32_t kGdtVa         = 0x00014000u; // 32-bit GDT for VT-x / SVM hardware VM
+    static constexpr uint32_t kPdVa          = 0x00015000u; // 4 MiB PSE identity Page Directory for VT-x / SVM
+    static constexpr uint32_t kThunkBaseVa   = 0x00020000u; // API & COM trap stubs (96 KiB)
     static constexpr uint32_t kThunkLimitVa  = 0x00038000u;
     static constexpr uint32_t kComVtableVa   = 0x00038000u; // COM vtables & scratch (32 KiB)
     static constexpr uint32_t kComVtableLim  = 0x00040000u;
@@ -273,6 +275,7 @@ private:
         uint32_t stack_base = 0u;
         uint32_t stack_size = 0u;
         uint32_t teb_va = 0u;
+        uint16_t fs_sel = kFsSel;
         abi::x86::VmRegs regs{};
         std::vector<CallbackFrame> cb_frames;
         std::vector<uint32_t> tls_vals;
@@ -687,6 +690,17 @@ private:
     std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> _wnd_props;
 
     // Thunk & COM vtable bump allocators
+    enum class TrapMode : uint8_t { kInt80 = 0, kVmcall, kVmmcall };
+    TrapMode _trap_mode = TrapMode::kInt80;
+    bool _hw_user32 = false;
+    bool _hw_vmx_svm = false;
+    uint16_t _cs_sel = kCsSel;
+    uint16_t _ds_sel = kDsSel;
+    uint16_t _fs_sel = kFsSel;
+    uint16_t _fs_attrib = 0x0C93u;
+    uint16_t alloc_teb_selector(uint32_t teb_va, size_t thread_idx);
+    uint8_t emit_trap_bytes(uint8_t* p) const;
+
     uint32_t _next_thunk_va = kThunkBaseVa;
     uint32_t _next_com_va = kComVtableVa;
     uint32_t _cb_ret_stub_va = 0;
