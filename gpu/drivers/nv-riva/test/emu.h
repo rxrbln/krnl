@@ -38,11 +38,13 @@ struct Card : Nv04_2d<Card> {
     bool ar_data = false;
     uint32_t palette[256] = {}, pal_at = 0, status_reads = 0;
     // DMA pusher: GET and PUT in bytes, a method whose data words are still to come
+    bool repeat_method = false;
     uint32_t get = 0, put = 0, pend_subc = 0, pend_mthd = 0, pend_left = 0;
     // the engine may still run between a PUT and the CPU seeing it idle: then only the push buffer may change
     bool busy = false;
     std::vector<uint8_t> after;
     uint32_t push_lo = 0, push_hi = 0;
+    uint32_t surface_dma = 0, gdi_state = 0, blit_state = 0;
     uint32_t sub_inst[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
     // 3D state
     uint32_t s3_fmt = 0, s3_pitch = 0, s3_color = 0, s3_zeta = 0;
@@ -273,14 +275,16 @@ struct Card : Nv04_2d<Card> {
             get += 4, ++words;
             if (pend_left) {
                 method(pend_subc, pend_mthd, w);
-                pend_mthd += 4, --pend_left;
+                if (!repeat_method) pend_mthd += 4;
+                --pend_left;
                 continue;
             }
             if ((w & 0xe0000003u) == R::kPushJump) {
                 get = w & 0x1ffffffcu;
                 continue;
             }
-            if (w & 0xe0000003u) return fail("push buffer word %x at %x", w, get - 4);
+            repeat_method = w & 0x40000000u;
+            if (w & 0xa0000003u) return fail("push buffer word %x at %x", w, get - 4);
             pend_subc = w >> 13 & 7, pend_mthd = w & 0x1ffc, pend_left = w >> 18 & 0x7ff;
         }
     }
@@ -336,6 +340,25 @@ struct Card : Nv04_2d<Card> {
         }
         const uint32_t c = cls(subc);
         if (!c) return fail("method %x on an empty subchannel %u", m, subc);
+        if (chipset >= 0x20 && c == R::kClsSurf2d10 && (m == 0x184 || m == 0x188)) {
+            const uint32_t at = (lookup(v) & 0xffff) * 16;
+            if ((inst(at) & 0x33fff) != 0x303d || inst(at + 4) + 1 != vram.size()) return fail("invalid surface DMA %x", v);
+            surface_dma |= m == 0x184 ? 1 : 2;
+            return;
+        }
+        if (chipset >= 0x20 && (c == R::kClsGdi || c == R::kClsBlit10)) {
+            const bool gdi = c == R::kClsGdi;
+            uint32_t& state = gdi ? gdi_state : blit_state;
+            const uint32_t pat = gdi ? 0x188 : 0x18c;
+            if (m == pat || m == pat + 4 || m == pat + 16) {
+                const uint32_t want = m == pat ? R::kClsPattern : m == pat + 4 ? R::kClsRop : R::kClsSurf2d10;
+                if ((inst((lookup(v) & 0xffff) * 16) & 0xfff) != want) return fail("wrong 2D context %x for %x", v, m);
+                state |= m == pat ? 1 : m == pat + 4 ? 2 : 4;
+                return;
+            }
+            if (m == 0x2fc && v == 1) { state |= 8; return; }
+            if (m == (gdi ? 0x404u : 0x308u) && (surface_dma != 3 || state != 15)) return fail("incomplete 2D context %x", c);
+        }
         // methods of objects and operations that NV04 traps to software
         if (m >= 0x180 && m < 0x200) return dma_method(c, m, v);
         if ((m == 0x2f8 || m == 0x2fc) && !is_tcl(c)) return fail("software method %x of class %x", m, c);

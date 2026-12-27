@@ -27,6 +27,7 @@ struct Kelvin : Tcl<Kelvin> {
         range(KV::kAlphaFuncEnable, 6), range(KV::kPointParamsEnable, 2), range(KV::kLineSmoothEnable, 2), range(KV::kStencilEnable, 5), range(KV::kAlphaFunc, 19);
         range(KV::kPolyOffsetFactor, 4), range(KV::kDepthRangeNear, 2), range(KV::kCullFace, 2), range(KV::kNormalizeEnable, 1);
         range(KV::kSeparateSpecular, 2), range(KV::kTexGenMode, 16), range(KV::kTexMatrixEnable, 4), range(KV::kPointSize, 1);
+        range(0x1760, 13), range(0x1818, 1);
         range(KV::kProjection, 16), range(KV::kFogCoeff, 3), range(KV::kUnk9f8, 2), range(KV::kUnka1c, 1), range(KV::kViewportTranslate, 4);
         range(KV::kRcConstColor0, 32), range(KV::kViewportScale, 4), range(KV::kPolyStippleEnable, 33), range(KV::kVtxPos4f, 4);
         range(KV::kVtxCol4i, 1), range(KV::kVtxCol23i, 1), range(KV::kVtxFog1f, 1), range(KV::kEdgeflagEnable, 1), range(KV::kLightTwoSide, 1);
@@ -34,14 +35,30 @@ struct Kelvin : Tcl<Kelvin> {
         range(KV::kVtxAttr4f + 16, 60), range(KV::kDepthClamp, 3), range(KV::kUnk1d84, 2), range(KV::kClearDepthValue, 3);
         range(KV::kUnk1da4, 1), range(KV::kRcColor0, 2), range(KV::kRcOutRgb, 8), range(KV::kRcEnable, 1), range(KV::kUnk1e68, 3);
         range(KV::kEngine, 2);
-        for (uint32_t u = 0; u < KV::kUnits; ++u) range(KV::vtx_tex4f(u), 4), range(KV::tex_offset(u), 6), range(KV::tex_border(u), 1);
+        for (uint32_t u = 0; u < KV::kUnits; ++u) {
+            range(KV::vtx_tex4f(u), 4), range(KV::tex_offset(u), 6), range(KV::tex_border(u), 1);
+            range(KV::tex_npot_size(u), 1);
+        }
     }
     bool method_ok(uint32_t mth) {
         if ((mth == KV::kHierzPitch || mth == KV::kHierzOffset) && c->chipset < 0x25) return fail("NV25 method %x on NV20", mth), false;
         return true;
     }
     bool vertex_method(uint32_t mth) { return mth >= KV::kVtxPos4f && mth < 0x1700; }
+    unsigned word = 0;
     bool action(uint32_t mth, uint32_t v) {
+        // Untextured XYZ and packed diffuse colour for the object draw test.
+        if (mth == 0x1818) {
+            if (m[0x1760 / 4] != 0x32 || m[0x176c / 4] != 0x44) fail("inline format");
+            if (word < 3) m[KV::kVtxPos4f / 4 + word] = v;
+            else {
+                m[KV::kVtxPos4f / 4 + 3] = 0x3f800000;
+                m[KV::kVtxCol4i / 4] = v;
+                vertex();
+            }
+            word = (word + 1) % 4;
+            return true;
+        }
         if (mth != KV::kClearBuffers) return false;
         clear(v);
         return true;
@@ -50,11 +67,11 @@ struct Kelvin : Tcl<Kelvin> {
     void clip(uint32_t v, int& lo, int& hi) { lo = v & 0xfff, hi = v >> 16 & 0xfff; }
     double depth(double z) { return z; }
     bool stipple(int x, int y) { return !m[KV::kPolyStippleEnable / 4] || (m[KV::kPolyStipple / 4 + (y & 31)] >> (31 - (x & 31)) & 1); }
-    // transform: the projection matrix, as GL column major
+    // transform: the projection matrix, in hardware row order
     void transform(const double* pos, double* o) {
         for (int r = 0; r < 4; ++r) {
             o[r] = 0;
-            for (int k = 0; k < 4; ++k) o[r] += f(KV::kProjection + 4 * (4 * k + r)) * pos[k];
+            for (int k = 0; k < 4; ++k) o[r] += f(KV::kProjection + 4 * (4 * r + k)) * pos[k];
         }
     }
 
@@ -97,6 +114,7 @@ struct Kelvin : Tcl<Kelvin> {
         Target t;
         if (!target(t)) return;
         if (bits & ~0xf3u) fail("clear bits %x", bits);
+        if (c->chipset == 0x28 && (bits & KV::kClearZ) && m[KV::kDepthWrite / 4]) fail("NV28 depth writes enabled during Z clear");
         int x0, y0, x1, y1;
         bounds(t, x0, y0, x1, y1);
         ++clears;
@@ -129,6 +147,16 @@ struct Kelvin : Tcl<Kelvin> {
         t.ws = wr & 0xff, t.wt = wr >> 8 & 0xf, t.minf = fl >> 16 & 0x3f, t.magf = fl >> 24 & 15, t.border = m[KV::tex_border(u) / 4];
         t.max_lod = (en >> KV::kTeMaxLodShift & 0xfff) / 256.0, t.min_lod = (en >> KV::kTeMinLodShift & 0xfff) / 256.0;
         t.bias = static_cast<int32_t>((fl & 0x1fff) << 19) / (256.0 * 524288.0);
+        if (t.fmt == KV::kTfA8R8G8B8Rect) {
+            const uint32_t pitch = m[KV::tex_npot_pitch(u) / 4], size = m[KV::tex_npot_size(u) / 4];
+            t.rect = true, t.pitch = pitch >> 16, t.rw = size >> 16, t.rh = size & 0xffff;
+            t.fmt = KV::kTfA8R8G8B8, t.cpp = 4;
+            if ((pitch & 0xffff) || (t.pitch & 63) || !t.rw || !t.rh || t.pitch < t.rw * t.cpp ||
+                uint64_t{t.off} + uint64_t{t.rh - 1} * t.pitch + t.rw * t.cpp > c->vram.size() ||
+                (fm & KV::kTfCubic) || (fm >> 4 & 15) != 2 || t.levels != 1 || t.minf != KV::kFilterNearest ||
+                t.magf != KV::kFilterNearest || t.ws != KV::kWrapEdge || t.wt != KV::kWrapEdge)
+                return fail("texture %u: rectangle %x", u, fm), false;
+        }
         const bool fmt_ok = t.fmt == KV::kTfA8R8G8B8 || t.fmt == KV::kTfX8R8G8B8 || t.fmt == KV::kTfR5G6B5 || t.fmt == KV::kTfA4R4G4B4 || t.fmt == KV::kTfA1R5G5B5;
         // cube maps (CUBIC, nv20_3d.xml:441): square, faces +X -X +Y -Y +Z -Z each with all levels, 128 byte aligned
         // (xemu, UNVERIFIED), wrap R as S and T

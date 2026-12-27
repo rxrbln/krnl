@@ -61,11 +61,16 @@ inline void draw_tris(RivaDev* d, const VtxMethods& mt, uint32_t units, bool fog
     namespace fm = gpu::fmath;
     push1(d, kSc3d, mt.begin_end, kBeginTriangles);
     const uint32_t tris = b.verts / 3;
+    // Kelvin keeps current attributes until they change. Establish both
+    // colors at the start of each batch, then send only changed values.
+    uint32_t last_color = 0, last_spec = 0;
+    const bool retain = is_kelvin(d);
     for (uint32_t i = 0; i < 3 * tris; ++i) {
         const tnl::Vertex& v = b.vertex(i);
         const uint32_t a = v.argb, s = v.spec;
-        push1(d, kSc3d, mt.col, (a & 0xff00ff00u) | (a >> 16 & 0xffu) | (a & 0xffu) << 16);
-        push1(d, kSc3d, mt.col2, (s >> 16 & 0xffu) | (s & 0xff00u) | (s & 0xffu) << 16);
+        if (!retain || !i || a != last_color) push1(d, kSc3d, mt.col, (a & 0xff00ff00u) | (a >> 16 & 0xffu) | (a & 0xffu) << 16);
+        if (!retain || !i || (s & 0xffffffu) != last_spec) push1(d, kSc3d, mt.col2, (s >> 16 & 0xffu) | (s & 0xff00u) | (s & 0xffu) << 16);
+        last_color = a, last_spec = s & 0xffffffu;
         for (uint32_t u = 0; units >> u; ++u)
             if (units >> u & 1u) {
                 uint32_t q[4] = {0, 0, 0, fm::bits(1.0f)};

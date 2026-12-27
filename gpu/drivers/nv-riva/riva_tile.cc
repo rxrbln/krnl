@@ -48,21 +48,24 @@ uint32_t zcomp_word(RivaDev* d, TiledRange& t, uint32_t zeta) {
 }
 
 bool color_layout(FbDev* self, ColorSurf& s) {
+    // Firmware panels keep the BIOS pitch. Linear full-screen targets
+    // can flip directly or use a hardware blit on the fixed fallback.
+    if (!self->hw_set_mode && s.width == self->width && s.height == self->height) return false;
     const RivaDev* d = dev_of(self);
     const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
     const bool target = s.fmt == pipe::PipeFmt::kB8G8R8A8Unorm || s.fmt == pipe::PipeFmt::kB5G6R5Unorm;
     if (!tiles(d) || !d->has_3d || !target || !s.width || !s.height || s.width > kMaxCoord || s.height > kMaxCoord) return false;
     s.tiling = kTilingRegion, s.pitch = tile_pitch(d, s.width * cpp), s.align = kTileAlign;
     s.bytes = tile_bytes(d, s.pitch, s.height);
-    s.shows = s.pitch < 65536;
+    s.shows = self->hw_set_scanout && s.pitch < 65536;
     return true;
 }
 
 bool color_show(FbDev* self, const ColorSurf& s, bool vsync) {
     const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
-    if (cpp != self->bpp / 8u || s.width != self->width || s.height < self->height || s.pitch != self->pitch) return false;
+    if (!self->hw_set_scanout || cpp != self->bpp / 8u || s.width != self->width || s.height < self->height || s.pitch != self->pitch) return false;
     tile_touch(dev_of(self), s.vram_off, s.bytes, s.pitch);
-    return riva_hw_set_scanout(self, static_cast<uint32_t>(s.vram_off), vsync);
+    return self->hw_set_scanout(self, static_cast<uint32_t>(s.vram_off), vsync);
 }
 
 bool color_cpu_begin(FbDev* self, const ColorSurf& s, const pipe::Rect& r, bool, CpuRows& out) {

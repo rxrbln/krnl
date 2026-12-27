@@ -21,6 +21,7 @@ namespace fb {
 namespace tnl {
 struct Batch;
 struct DirectSink;
+struct ObjectDraw;
 }
 
 // Screen depths a driver can set (FbDev::depths), by the depth argument of hw_set_mode: 8 (kRgb332 TrueColor through
@@ -467,6 +468,8 @@ struct FbDev {
     // Fixed-function devices with hardware vertex processing consume the original draw.
     bool (*draw_fixed)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
     bool (*fixed_fragment_ok)(const gpu::shader::Module&, const float (*)[4], uint32_t) = nullptr;
+    // Optional object-space transform and lighting. False declines before submission.
+    bool (*draw_object)(FbDev*, const gpu::pipe::State&, const tnl::ObjectDraw&) = nullptr;
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
     // Optional, with draw_tris: false when draw_tris would draw st in a closest mode (a mode_missing note), with the mode
     // as pipe_reason. Asked before a draw once the render state changed (State::gen_render).

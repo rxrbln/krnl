@@ -114,11 +114,11 @@ constexpr uint32_t kGdiColorFmt = 0x300, kGdiMonoFmt = 0x304, kGdiColor1 = 0x3fc
 constexpr uint32_t kRopMasked = 0xca; // pattern selects source or destination: the plane mask
 
 // Waits until cond(d) holds; false after a lockup
-template <typename D, typename F> bool wait_for(D* d, F cond, const char* where) {
+template <typename D, typename F> bool wait_for(D* d, F cond, const char* where, uint32_t spin = kSpinPolls) {
     const uint64_t start = now_us(d);
     for (uint32_t polls = 0; !cond(d); ++polls) {
         if (d->dead) return false;
-        if (polls < kSpinPolls) continue;
+        if (polls < spin) continue;
         if (!d->ring || now_us(d) - start > kLockupUs) return lockup(d, where), false;
         sleep_ms(d, 1);
     }
@@ -135,6 +135,8 @@ template <typename D> uint32_t ring_start(D* d) {
 // Room for words more; wraps to the start with a jump as the X driver does (NVDmaWait)
 template <typename D> void push_wait(D* d, uint32_t words) {
     ++words;
+    // Reading the timeout clock costs a syscall on i386. Most packets fit.
+    if (d->free >= words || d->dead) return;
     const uint32_t ring = ring_words(d);
     const uint64_t start = now_us(d);
     for (uint32_t polls = 0; d->free < words && !d->dead; ++polls) {
@@ -180,6 +182,7 @@ struct State2d {
     uint32_t pat_fmt = 0, gdi_fmt = 0, pat_color1 = 0;
     uint32_t clip = ~0u, clip_size = 0;
     bool surf_valid = false;
+    bool source_copy = false; // use SRCCOPY on blits, keep masked ROP for fills
 };
 
 // A linear 2D surface; pitch in bytes
@@ -251,7 +254,9 @@ bool copy_2d(D* d, const Target2d& dst, uint32_t dx, uint32_t dy, const Target2d
     dx += (dst.off & (detail::kAlign - 1)) / dst.cpp, sx += (src.off & (detail::kAlign - 1)) / src.cpp;
     detail::surfaces(d, dst, src, ~0u);
     const uint32_t v[3] = {sy << 16 | sx, dy << 16 | dx, h << 16 | w};
+    if (d->s2d.source_copy) push1(d, kScRop, kRopRop, 0xcc);
     push(d, kScBlit, kBlitPointIn, v, 3);
+    if (d->s2d.source_copy) push1(d, kScRop, kRopRop, kRopMasked);
     push_kick(d);
     ++d->blits;
     return true;

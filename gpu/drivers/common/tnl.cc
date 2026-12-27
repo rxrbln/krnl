@@ -369,7 +369,6 @@ bool Engine::setup() {
         line_width = fm::max(fm::round_even(st->rs.line_width), 1.0f);
         if (flags & abi::kPipeRsLineSmooth) note("smooth lines");
         if (flags & abi::kPipeRsDepthClamp) note("depth clamp");
-        if ((flags & abi::kPipeRsPointSmooth) && !sprites) note("smooth points");
         vp_simd = {{lim[0], lim[2]}, {lim[1], lim[3]}, {sx, sy}, {cx, cy}, {half_z ? 0.0f : -1.0f, 1.0f}, {sz, cz}, {1e-20f, 1e-20f}};
         g_vp = st->gen_vp;
     }
@@ -1462,6 +1461,68 @@ Result Engine::run(uint32_t& budget) {
         if (direct) ++pnvtime::s.direct;
     }
     if (direct_nothing) return Result::kDone;
+    const uint32_t remaining = d->count - at->pos;
+    // Keep independent primitives whole across scheduling slices. As in the
+    // clipped path, charge the final primitive even if it exhausts the slice.
+    const uint32_t group = d->prim == PipePrim::kTriangles ? 3 : d->prim == PipePrim::kQuads ? 4 :
+                           d->prim == PipePrim::kPoints ? 1 : 0;
+    const uint32_t room = group ? (budget < group ? group : budget - budget % group) : budget;
+    const uint32_t part = remaining <= room ? remaining : group ? room : 0;
+    if (dev->draw_object && tris == dev->draw_tris && !direct && !at->n && !at->instance &&
+        d->instances == 1 && part && (!d->indexed || !st->ib.restart) &&
+        (d->prim >= PipePrim::kTriangles || d->prim == PipePrim::kPoints) && st->rs.poly_front == abi::PipePolyMode::kFill &&
+        st->rs.poly_back == abi::PipePolyMode::kFill && !st->edge.on && !st->rs.clip_mask &&
+        !(flags & (abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill | abi::kPipeRsClipHalfZ)) &&
+        !need_texgen && !sum && !two_side && !vmat && ff->fog == abi::PipeFog::kOff) {
+        uint32_t uv_mask = 0;
+        for (uint32_t u = 0; u < units; ++u)
+            if (tex[u].floats && tex[u].floats <= 2) uv_mask |= 1u << u;
+        ObjectDraw batch{d->prim, part, pos.floats && pos.floats <= 3 ? 3u : 4u, uv_mask, mvp.m, nm, lit && lamps == 1 ? lamp[0].dir : nullptr, this,
+            [](void* ctx, uint32_t i, ObjectVertex& v) {
+                auto& e = *static_cast<Engine*>(ctx);
+                bool restart;
+                const uint32_t id = e.index(e.at->pos + i, restart);
+                e.load(e.pos, id, v.position);
+                v.argb = e.const_argb;
+                if (e.color.base) {
+                    float color[4];
+                    e.load(e.color, id, color);
+                    v.argb = unorm8(color[3]) << 24 | unorm8(color[0]) << 16 | unorm8(color[1]) << 8 | unorm8(color[2]);
+                }
+                if (e.lit) e.load(e.normal, id, v.normal);
+                for (uint32_t u = 0; u < e.units; ++u)
+                    if (e.unit_mask >> u & 1u) e.load(e.tex[u], id, v.tex[u]);
+            }};
+        // A display list can supply the inline array verbatim apart from the
+        // constant colour. Preserve the generic fetch for partial records.
+        if (lit && !unit_mask && !color.base && pos.base && pos.floats == 4 && pos.stride == 28 &&
+            !pos.divisor && pos.size >= 28 && normal.base == pos.base + 16 && normal.floats == 3 &&
+            normal.stride == 28 && !normal.divisor && normal.size == pos.size - 16) {
+            const uint64_t first = uint64_t{d->first} + at->pos;
+            if (d->indexed && !d->base_vertex && st->ib.index_bytes == 2 && (first + part) * 2 <= st->ib.mem.size) {
+                batch.xyzw_normal = pos.base;
+                batch.index16 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(st->ib.mem.vram)) + first * 2;
+                batch.records = pos.size / 28;
+            } else if (!d->indexed && first + part <= pos.size / 28) {
+                batch.xyzw_normal = pos.base + first * 28;
+                batch.records = part;
+            }
+            batch.argb = const_argb;
+        }
+        if (dev->draw_object(dev, *st, batch)) {
+            budget = budget > part ? budget - part : 0;
+            at->pos += part;
+            if (at->pos < d->count) return Result::kMore;
+            at->pos = 0;
+            ++at->instance;
+            return Result::kDone;
+        }
+    }
+    // Only report missing point smoothing when the host has to handle points.
+    if ((flags & abi::kPipeRsPointSmooth) && !sprites &&
+        (d->prim == PipePrim::kPoints || (d->prim >= PipePrim::kTriangles &&
+         (st->rs.poly_front == abi::PipePolyMode::kPoint || st->rs.poly_back == abi::PipePolyMode::kPoint))))
+        note("smooth points");
     Cursor& c = *at;
     if (d->prim == PipePrim::kTriangles && fast_shade && direct && direct_simple_uv &&
         direct_baked_xy && direct_baked_z && d->instances == 1u &&

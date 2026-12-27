@@ -651,8 +651,11 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         // Preserve the presentation origin. On Pineview a 4096-byte pitch
         // also stalls rendering to smaller windows even with ample VRAM.
         const bool pineview = !__builtin_memcmp(res.driver, "intel-pnv", sizeof("intel-pnv"));
+        // RIVA uses local VRAM for textures as well as color and depth.
+        // Keep the vertical origin, but avoid full-panel rows for a smaller window.
+        const bool riva = !__builtin_memcmp(res.driver, "nv-riva", sizeof("nv-riva"));
         if (double_buffer && (res.caps & abi::kDrmCap3dAccel) && g.win_w < res.width &&
-            (pineview || res.size < uint64_t{res.pitch} * res.height * 4u)) {
+            (pineview || riva || res.size < uint64_t{res.pitch} * res.height * 4u)) {
             const uint32_t aligned = (g.win_w + 63u) & ~63u;
             if (aligned < res.width) g.width = aligned;
         }
