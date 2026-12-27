@@ -614,7 +614,7 @@ private:
         }
     }
 
-    // TCP peer vanished: hang up the PTY so sh and its foreground job see SIGHUP and EOF.
+    // TCP peer vanished: hang up the PTY and let the shell collect its foreground job.
     void client_gone(Session& s, const char* what, int32_t err) {
         if (s.data_fd < 0) return;
         log_fmt("[rshd] connection closed by %s%s%u)\n", s.peer, what, static_cast<unsigned>(-err));
@@ -626,7 +626,8 @@ private:
 
     void hangup(Session& s) {
         pty_ctl(s, "hangup");
-        usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(s.sh_pid), 0, 0, abi::kSigHup, 6));
+        // The PTY signals the foreground job. Let the shell reap it and read EOF
+        // before the kReap deadline, even when the peer disappears mid-command.
         s.state = Session::State::kReap;
         s.deadline = now() + kHupGrace;
     }

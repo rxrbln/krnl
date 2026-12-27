@@ -669,10 +669,11 @@ void shutdown_if_finished() {
 void reclaim_exited_tasks() {
     for (uint32_t i : g_unreclaimed) {
         Task& t = g_tasks[i];
-        const bool exited = t.state == TaskState::kExited && !t.is_thread && t.aspace != hal::kInvalidAspace;
+        const bool exited = t.state == TaskState::kExited && !t.is_thread;
         if (exited && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) != -1) continue;
         g_unreclaimed.clear(i);
-        if (exited) release_task_resources(t);
+        if (exited && t.session == UINT32_MAX) reap_task(t);
+        else if (exited && t.aspace != hal::kInvalidAspace) release_task_resources(t);
     }
 }
 
@@ -704,6 +705,18 @@ void finish_exit(Task& p) {
     cleanup_task_services(p.slot, false);
     end_hold(p);
     close_task_fds(p);
+    // Only detached sessions opt in. Keep ordinary child wait semantics until
+    // the leader exits, then collect even jobs whose shell has already gone.
+    if (p.session && p.session == p.pid) {
+        p.session = UINT32_MAX;
+        for (size_t i = 0; i < g_task_count; ++i) {
+            Task& member = g_tasks[i];
+            if (member.is_thread || member.state == TaskState::kUnused || member.session != p.pid) continue;
+            member.session = UINT32_MAX;
+            if (member.state == TaskState::kExited) g_unreclaimed.set(member.slot);
+            else if (begin_exit(member, 137, abi::kSigKill)) finish_exit(member);
+        }
+    }
     p.set_state(TaskState::kExited);
     debug_exited(p);
     wake_task_waiters(p);
@@ -1751,6 +1764,7 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
     t.syscalls = 0;
     t.switches = 0;
     t.parent_tid = parent ? parent->pid : 0;
+    t.session = parent ? process_of(parent).session : 0;
     t.nice = parent ? parent->nice : 0;
     t.rt_prio = 0;
     t.rt_cpu1 = 0;
@@ -2183,8 +2197,9 @@ int32_t fork_failed(const char* what, const Task& p) {
     return abi::kErrNoMem;
 }
 
-int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out) {
+int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out, uint32_t flags) {
     *forked_child_out = nullptr;
+    if (flags & ~abi::kForkSession) return abi::kErrInval;
     Task* const parent = &process_of(caller);
 
     const size_t slot = free_task_slot();
@@ -2205,6 +2220,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.aspace = aspace;
     set_task_id(child, new_task_id());
     child.parent_tid = parent->pid;
+    child.session = flags & abi::kForkSession ? child.pid : parent->session;
     child.caps = parent->caps & ~kCapSuper;
     child.uid = parent->uid;
     child.gid = parent->gid;

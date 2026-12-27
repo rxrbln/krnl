@@ -1073,7 +1073,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
             int32_t res = 0;
             bool retry_in_place = false;
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
-                res = handle_fork(t, ring_user_addr, &forked_child);
+                res = handle_fork(t, ring_user_addr, &forked_child, sqe.op_flags);
                 fork_cq_idx = cq_tail_before & abi::kRingMask;
                 if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             } else {
@@ -1200,7 +1200,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
         int32_t res = 0;
         bool retry_in_place = false;
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
-            res = handle_fork(t, ring_user_addr, &forked_child);
+            res = handle_fork(t, ring_user_addr, &forked_child, sqe.op_flags);
             fork_local_idx = processed;
             if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         } else {
@@ -1746,6 +1746,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.aspace = aspace;
     set_task_id(t, id);
     t.parent_tid = parent ? parent->pid : 0;
+    t.session = parent ? process_of(parent).session : 0;
     t.caps = caps;
     t.uid = parent ? parent->uid : 0;
     t.gid = parent ? parent->gid : 0;

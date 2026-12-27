@@ -629,6 +629,7 @@ struct Task {
     uint32_t id;
     uint32_t pid;        // id of the process; its leader has it as id
     uint32_t parent_tid;
+    uint32_t session; // kForkSession leader PID, 0 outside a session, UINT32_MAX when closing
     uint32_t caps;
     uint16_t uid;
     uint16_t gid;
@@ -1738,7 +1739,7 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_futex_wake(Task* t, const abi::Sqe& sqe);
 int32_t handle_thread_exit(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t fork_failed(const char* what, const Task& p);
-int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out);
+int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out, uint32_t flags);
 int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out);
 void log_driver_without_dma(uint32_t pid, hal::IrqId irq);
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe);

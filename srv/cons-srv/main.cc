@@ -300,9 +300,11 @@ public:
         if (fid == 0 || idx >= ptys_.size() || !ptys_[idx]->used) return abi::kPollHup;
         const Pty& p = *ptys_[idx];
         if (role == kCtl) return abi::kPollIn | abi::kPollOut;
-        if (p.hup) return abi::kPollHup | (role == kSlave || !p.s2m.empty() ? uint32_t{abi::kPollIn} : 0u);
+        if (p.hup || (role == kSlave && p.detaching)) return abi::kPollHup | (role == kSlave || !p.s2m.empty() ? uint32_t{abi::kPollIn} : 0u);
         const bool in = role == kMaster ? !p.s2m.empty() : p.m2s.ready();
-        const bool out = role == kMaster ? !p.m2s.full() : !p.s2m.full();
+        const bool out = role == kMaster
+                             ? (!p.m2s.full() && (!p.name[0] || (p.opens[kSlave] && !p.detaching)))
+                             : !p.s2m.full();
         return (in ? uint32_t{abi::kPollIn} : 0u) | (out ? uint32_t{abi::kPollOut} : 0u);
     }
 
@@ -324,7 +326,7 @@ public:
         if (!parked) {
             auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, status, 103);
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen) && static_cast<int32_t>(status) > 0 && status <= kDirFid &&
-                (status - 1u) % 3u == kSlave) {
+                (status - 1u) % 3u == kSlave && !ptys_[(status - 1u) / 3u]->name[0]) {
                 reply.aux[0] = abi::kReplyTerminal;
                 reply.aux[1] = ptys_[(status - 1u) / 3u]->generation;
             }
@@ -356,6 +358,8 @@ private:
         }
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kTtyControl)) {
             if (role == kCtl) return abi::kErrNotTty;
+            if (p.name[0] && msg.file_offset != static_cast<uint32_t>(abi::TtyControl::kGetWindow) &&
+                msg.file_offset != static_cast<uint32_t>(abi::TtyControl::kSetWindow)) return abi::kErrNotTty;
             if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetOwner)) {
                 if (!client_page || !abi::client_root(msg)) return static_cast<uint32_t>(abi::kErrPerm);
                 usr::memops::copy_up(&p.uid, client_page + msg.shm_offset, sizeof(p.uid));
@@ -376,7 +380,7 @@ private:
             if (!client_page && n > sizeof(msg.data)) n = sizeof(msg.data);
             if (role == kCtl) return ctl_write(idx, src, n);
             if (n == 0) return 0;
-            if (p.hup) return static_cast<uint32_t>(abi::kErrReset);
+            if (p.hup || (p.name[0] && (p.detaching || !p.opens[kSlave]))) return static_cast<uint32_t>(abi::kErrReset);
             const size_t done = (role == kMaster) ? master_write(p, src, n) : p.s2m.push(src, n);
             return done ? static_cast<uint32_t>(done) : static_cast<uint32_t>(abi::kErrAgain);
         }
@@ -404,7 +408,7 @@ private:
     static constexpr uint32_t kMaster = 0, kSlave = 1, kCtl = 2;
     static constexpr uint32_t kInputLimit = 64u * 1024u, kOutputLimit = 1024u * 1024u;
 
-    static constexpr uint32_t kAll = UINT32_MAX;
+    static constexpr uint32_t kAll = UINT32_MAX, kSessions = kAll - 1u;
     struct OpenDir {
         bool used = false;
         uint32_t idx = kAll;
@@ -420,6 +424,9 @@ private:
         uint32_t opens[3]{};
         uint32_t generation = 1;
         Terminal tty{};
+        // A named PTY keeps its master across exclusive, raw slave connections.
+        char name[64]{};
+        bool detaching = false;
         bool hup = false, used = false, fixed = false;
 
         void reset() {
@@ -427,11 +434,13 @@ private:
             m2s.clear();
             m2s.set_raw(false);
             s2m.clear();
+            name[0] = 0;
+            detaching = false;
             fg_pid = 0;
             tty = {};
             hup = false;
         }
-        bool readable() const { return hup || m2s.ready(); }
+        bool readable() const { return hup || detaching || m2s.ready(); }
         void echo_str(const char* s) { if (tty.echoes(m2s)) (void)s2m.push(s, usr::cstr_len(s)); }
     };
 
@@ -464,11 +473,15 @@ private:
         const char* const path = msg.data;
         size_t len = msg.len < sizeof(msg.data) ? msg.len : sizeof(msg.data), pos = 0;
         while (len > 0 && (path[len - 1] == '/' || path[len - 1] == '\0')) --len;
+        if (is_name(msg, 0, "sessions")) {
+            idx = kSessions;
+            return true;
+        }
         idx = kAll;
         if (len == 0 || (len == 1 && path[0] == '.')) return true;
         idx = 0;
         while (pos < len && path[pos] >= '0' && path[pos] <= '9' && idx < 0x1000000u) idx = idx * 10u + static_cast<uint32_t>(path[pos++] - '0');
-        return pos == len && idx < ptys_.size() && ptys_[idx]->used;
+        return pos == len && idx < ptys_.size() && ptys_[idx]->used && !ptys_[idx]->name[0];
     }
 
     // Reads and closes an open directory. As with a terminal, the kernel passes no position.
@@ -483,15 +496,23 @@ private:
         if (!client_page) return static_cast<uint32_t>(abi::kErrInval);
         OpenDir& dir = dirs_[fid - 1u];
         const int32_t n = dirs_.read_dir(fid, dir.at, client_page + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+            if (dir.idx == kSessions) {
+                for (size_t i = 0; i < ptys_.size(); ++i) {
+                    const Pty& p = *ptys_[i];
+                    if (p.name[0] && p.uid == msg.client_uid && !p.hup) out.add(p.name, usr::cstr_len(p.name), false);
+                }
+                return abi::kErrOk;
+            }
             if (dir.idx != kAll) {
                 static constexpr const char* kNames[] = {"master", "slave", "ctl"};
                 for (const char* name : kNames) out.add(name, usr::cstr_len(name), false);
                 return abi::kErrOk;
             }
             out.add("ptmx", 4, false);
+            out.add("sessions", 8, true);
             for (size_t i = 0; i < ptys_.size(); ++i) {
                 char name[12];
-                if (ptys_[i]->used) out.add(name, usr::fmt_buf(name, "%u", static_cast<unsigned>(i)), true);
+                if (ptys_[i]->used && !ptys_[i]->name[0]) out.add(name, usr::fmt_buf(name, "%u", static_cast<unsigned>(i)), true);
             }
             return abi::kErrOk;
         });
@@ -519,7 +540,7 @@ private:
         size_t pos = 0;
         idx = 0;
         while (pos < len && msg.data[pos] >= '0' && msg.data[pos] <= '9' && idx < 0x1000000u) idx = idx * 10u + static_cast<uint32_t>(msg.data[pos++] - '0');
-        if (pos == 0 || pos >= len || msg.data[pos] != '/' || idx >= ptys_.size() || !ptys_[idx]->used) return false;
+        if (pos == 0 || pos >= len || msg.data[pos] != '/' || idx >= ptys_.size() || !ptys_[idx]->used || ptys_[idx]->name[0]) return false;
         ++pos;
         role = is_name(msg, pos, "master") ? kMaster : is_name(msg, pos, "slave") ? kSlave : kCtl;
         return role != kCtl || is_name(msg, pos, "ctl");
@@ -532,11 +553,43 @@ private:
             const uint32_t idx = (msg.fid - 1u) / 3u;
             if (idx >= ptys_.size() || msg.fid != fid(idx, kSlave)) return abi::kErrNoXio;
             Pty& p = *ptys_[idx];
-            if (!p.used || p.hup || p.generation != (msg.file_offset >> 32)) return abi::kErrNoXio;
+            if (!p.used || p.name[0] || p.hup || p.generation != (msg.file_offset >> 32)) return abi::kErrNoXio;
             ++p.opens[kSlave];
             return msg.fid;
         }
-        if (is_name(msg, 0, "ptmx")) {
+        // Resolve names and reserve the endpoint in the same request. Numeric paths
+        // never reach a named endpoint, even when a slot is reused.
+        const bool host = usr::starts_with(msg.data, msg.len, "host/");
+        const bool join = usr::starts_with(msg.data, msg.len, "join/");
+        const bool control = usr::starts_with(msg.data, msg.len, "ctrl/");
+        constexpr size_t prefix = 5;
+        if (host || join || control) {
+            if (msg.len <= prefix || msg.len >= prefix + sizeof(Pty::name))
+                return abi::kErrInval;
+            if (is_name(msg, prefix, ".") || is_name(msg, prefix, "..")) return abi::kErrInval;
+            const char* at = msg.data + prefix;
+            while (at < msg.data + msg.len) {
+                const uint32_t c = utf8::take(at, msg.data + msg.len);
+                if (c == utf8::kInvalid || utf8::is_control(c) || c == ' ' || c == '/') return abi::kErrInval;
+            }
+            for (size_t i = kReserved; i < ptys_.size(); ++i) {
+                Pty& p = *ptys_[i];
+                if (!p.name[0] || p.uid != msg.client_uid || !is_name(msg, prefix, p.name)) continue;
+                if (!p.opens[kMaster]) continue;
+                if (host) return abi::kErrExists;
+                if (p.hup) return abi::kErrNoEnt;
+                if (join) {
+                    if (p.opens[kSlave]) return abi::kErrBusy;
+                    if (++p.generation < 2) p.generation = 2;
+                    ++p.opens[kSlave];
+                    return fid(p.idx, kSlave);
+                }
+                ++p.opens[kCtl];
+                return fid(p.idx, kCtl);
+            }
+            if (!host) return abi::kErrNoEnt;
+        }
+        if (host || is_name(msg, 0, "ptmx")) {
             uint32_t idx = kReserved;
             while (idx < ptys_.size() && ptys_[idx]->used) ++idx;
             Pty* p = (idx < ptys_.size()) ? ptys_[idx] : add(false);
@@ -545,6 +598,15 @@ private:
             p->used = true;
             p->owner = msg.client_id;
             p->uid = msg.client_uid;
+            if (host) {
+                usr::memops::copy_up(p->name, msg.data + prefix, msg.len - prefix);
+                p->name[msg.len - prefix] = 0;
+                p->m2s.set_raw(true);
+                p->tty.signals = false;
+                p->tty.min_byte = true;
+                p->opens[kMaster] = 1;
+                return fid(idx, kMaster);
+            }
             p->opens[kCtl] = 1;
             return fid(idx, kCtl);
         }
@@ -570,6 +632,11 @@ private:
         if (p.opens[role] == 0) return;
         --p.opens[role];
         if (p.fixed) return;
+        if (p.name[0] && role == kSlave && !p.opens[kSlave]) {
+            p.m2s.clear();
+            p.s2m.clear();
+            p.detaching = false;
+        }
         if (role == kMaster && p.opens[kMaster] == 0) hangup(p);
         if (p.opens[kMaster] == 0 && p.opens[kSlave] == 0 && p.opens[kCtl] == 0) {
             while (!p.readers.empty()) p.readers.answer_first(*ring_, [](char*, uint32_t) { return static_cast<int32_t>(abi::kErrReset); });
@@ -626,12 +693,19 @@ private:
     }
 
     static int32_t slave_read(Pty& p, char* dst, uint32_t len) {
-        if (p.hup) return abi::kErrReset;
+        if (p.hup || p.detaching) return abi::kErrReset;
         return p.m2s.ready() ? static_cast<int32_t>(p.m2s.take(dst, len)) : abi::kErrAgain;
     }
 
     static int32_t ctl_read(const Pty& p, char* dst, uint32_t len, uint64_t offset) {
         char st[96];
+        if (p.name[0]) {
+            // A control read returns the connection generation, 1 while idle,
+            // 0 while stopping, and EOF once the server has released the master.
+            if (!p.opens[kMaster]) return 0;
+            const uint32_t state = p.hup ? 0u : p.opens[kSlave] && !p.detaching ? p.generation : 1u;
+            return static_cast<int32_t>(usr::read_slice(reinterpret_cast<const char*>(&state), sizeof(state), 0, dst, len));
+        }
         size_t n = usr::fmt_buf(st, "pty=%u fg=%u raw=%u echo=%u hup=%u\n",
                                 p.idx, p.fg_pid, p.m2s.raw() ? 1u : 0u,
                                 p.tty.echo ? 1u : 0u, p.hup ? 1u : 0u);
@@ -648,7 +722,7 @@ private:
         constexpr size_t kInjectLen = sizeof(kInject) - 1;
         size_t m = 0;
         while (m < kInjectLen && m < n && src[m] == kInject[m]) ++m;
-        if (m == kInjectLen && n > m) {
+        if (!p.name[0] && m == kInjectLen && n > m) {
             const size_t done = p.m2s.push(src + m, n - m);
             return done ? static_cast<uint32_t>(n) : static_cast<uint32_t>(abi::kErrAgain);
         }
@@ -659,6 +733,12 @@ private:
             while (w[i] && i < len && src[i] == w[i]) ++i;
             return !w[i] && i == len;
         };
+        if (p.name[0]) {
+            if (is("detach")) p.detaching = p.opens[kSlave] != 0;
+            else if (is("hangup")) hangup(p);
+            else return static_cast<uint32_t>(abi::kErrInval);
+            return static_cast<uint32_t>(n);
+        }
         if (is("reset")) {
             const abi::TtyWindow window = p.tty.window;
             p.reset();

@@ -448,6 +448,10 @@ struct FbBootInfo {
 };
 static_assert(offsetof(FbBootInfo, fb_dma) == 32 && offsetof(FbBootInfo, scanout_dma) == 40 && sizeof(FbBootInfo) == 56);
 
+// kFork: a self-reaping process whose remaining descendants end with it.
+// A nested detached fork starts an independent session.
+inline constexpr uint32_t kForkSession = 1u;
+
 // kWait on a specific child can copy its CPU ticks, including its waited-for descendants, to addr.
 inline constexpr uint32_t kWaitNoHang = 1u;
 inline constexpr uint32_t kWaitCpuTicks = 2u;
