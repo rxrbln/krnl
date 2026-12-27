@@ -334,8 +334,8 @@ kern::TaskSet g_to_place;    // tasks that became ready: an idle CPU is woken fo
 bool g_place_due = false;    // g_to_place has members (kern lock held)
 kern::TaskSet g_unreclaimed; // slots of exited processes that still have their memory
 kern::TaskSet g_in_state[5]; // slots by TaskState, written by set_state() under the kern lock
-kern::TaskSet g_ready[kSchedLevels];
-uint64_t g_ready_levels = 0;
+volatile uint32_t g_rq_total = 0;    // total waiting runnable tasks across all PerCpu runqueues
+volatile uint32_t g_woken_count = 0; // exact count of bits set in g_woken
 
 const kern::TaskSet& tasks_in(TaskState s) { return g_in_state[static_cast<size_t>(s)]; }
 WaitList* g_waits = nullptr;
@@ -405,6 +405,11 @@ uint32_t g_cpu_limit = 1u;
 uint32_t g_online_cpu_count = 1u;
 kern::CpuSet g_idle_cpus;            // of these, the ones waiting for work
 kern::CpuSet g_scratch_cpus;         // set under construction (kern lock held)
+kern::CpuSet g_s3_saved_aff;         // saved caller affinity while migrating onto BSP for ACPI S3
+size_t g_s3_saved_aff_slot = kNoTask;
+volatile uint32_t g_s3_quiesce = 0u;
+volatile uint32_t g_s3_parked_aps = 0u;
+uint32_t g_s3_count = 0u;
 uint32_t g_tlb_shootdowns = 0u;
 kern::Vec<PcSample> g_pc_ring; // reallocated only while sampling is off and no tick uses it
 uint32_t g_pc_pos = 0u, g_pc_users = 0u;
@@ -1379,7 +1384,7 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
 // Sizes everything the kernel keeps per CPU; without memory for all CPUs only the boot CPU is used.
 void init_per_cpu(uint32_t cpus) {
     const size_t words = kern::CpuSet::words_for(cpus);
-    constexpr size_t kSets = 3u;
+    constexpr size_t kSets = 4u;
     auto* bits = boot_array<kern::CpuSet::Word>(words * kSets);
     auto* per_cpu = boot_array<PerCpu>(cpus);
     if (g_hal->idle_state) {
@@ -1402,6 +1407,7 @@ void init_per_cpu(uint32_t cpus) {
     g_online_cpus.attach(bits, words);
     g_idle_cpus.attach(bits + words, words);
     g_scratch_cpus.attach(bits + 2u * words, words);
+    g_s3_saved_aff.attach(bits + 3u * words, words);
     for (uint32_t c = 0; c < cpus; ++c) {
         per_cpu[c].current_idx = kNoTask;
         per_cpu[c].smt_next = c;
@@ -1415,7 +1421,7 @@ void init_per_cpu(uint32_t cpus) {
 bool TaskTable::init(size_t limit, uint32_t cpus) {
     const size_t words = kern::TaskSet::words_for(static_cast<uint32_t>(limit));
     constexpr size_t kStates = sizeof(g_in_state) / sizeof(g_in_state[0]);
-    auto* bits = boot_array<kern::TaskSet::Word>(words * (kStates + 4u + kSchedLevels));
+    auto* bits = boot_array<kern::TaskSet::Word>(words * (kStates + 4u));
     chunks_ = boot_array<Task*>((limit + kChunk - 1u) / kChunk);
     if (!bits || !chunks_) return false;
     for (size_t i = 0; i < kStates; ++i) g_in_state[i].attach(bits + i * words, static_cast<uint32_t>(limit));
@@ -1423,7 +1429,6 @@ bool TaskTable::init(size_t limit, uint32_t cpus) {
     g_unreclaimed.attach(bits + (kStates + 1u) * words, static_cast<uint32_t>(limit));
     g_woken.attach(bits + (kStates + 2u) * words, static_cast<uint32_t>(limit));
     g_to_place.attach(bits + (kStates + 3u) * words, static_cast<uint32_t>(limit));
-    for (size_t i = 0; i < kSchedLevels; ++i) g_ready[i].attach(bits + (kStates + 4u + i) * words, static_cast<uint32_t>(limit));
     limit_ = limit;
     cpu_words_ = kern::CpuSet::words_for(cpus);
     return true;
@@ -1924,6 +1929,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_per_cpu[boot.boot_cpu_id].current_idx = 0;
     g_tasks[0].running_on_cpu = static_cast<int32_t>(boot.boot_cpu_id);
     g_tasks[0].last_cpu = boot.boot_cpu_id;
+    g_tasks[0].dequeue_ready();
     ops.task_set_current(&g_tasks[0].ctx, g_tasks[0].aspace);
 
     // Release secondary CPUs into the unified symmetric SMP scheduler.

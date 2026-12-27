@@ -298,7 +298,7 @@ void debug_resume_others(Task& p, const Task& t) {
     };
     resume(p);
     for_threads(p, resume);
-    if (turn && turn->running_on_cpu == -1) g_woken.set(turn->slot);
+    if (turn && turn->running_on_cpu == -1) mark_woken(turn->slot);
 }
 
 int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -517,6 +517,10 @@ void on_ipi(hal::CpuId cpu_id) {
     // 3. If running a user task and a reschedule/signal/kill was requested, handle under g_kern_lock.
     if (__atomic_exchange_n(&g_per_cpu[cpu_id].need_resched, 0u, __ATOMIC_ACQ_REL) != 0u) {
         KernLockGuard guard;
+        if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u && cpu_id != g_boot->boot_cpu_id) {
+            schedule_next();
+            return;
+        }
         const size_t cur_idx = g_per_cpu[cpu_id].current_idx;
         if (cur_idx < g_task_count) {
             Task& cur = g_tasks[cur_idx];

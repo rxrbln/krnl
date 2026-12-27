@@ -330,6 +330,7 @@ enum class FdKind : uint8_t {
     kDevRandom     = 51, // Virtual /dev/random (like /dev/urandom, but waits for a seed that cannot be guessed)
     kProcTrace     = 52, // Frozen system event capture and control
     kEventSet      = 53, // Persistent epoll-style event set (EventSet)
+    kProcSchedStat = 54, // Per-CPU scheduler runqueue & work-stealing metrics
 };
 
 struct PciDevice {
@@ -722,8 +723,13 @@ struct Task {
     void set_state(TaskState s, uint64_t submitted = 0); // the only writer of state
     void set_nice(int8_t value);
     void set_rt_prio(uint8_t value);
-    void enqueue_ready();
-    uint8_t ready_level; // index in g_ready + 1 while runnable
+    void enqueue_ready(bool front = false);
+    void dequeue_ready();
+    void requeue_ready();
+    uint8_t ready_level; // priority level + 1 while queued in a PerCpu runqueue
+    uint32_t rq_cpu1;    // CPU + 1 whose local runqueue holds this task (0 = not queued)
+    uint32_t rq_prev;    // 1-based prev slot in PerCpu::rq_lists[ready_level - 1]
+    uint32_t rq_next;    // 1-based next slot in PerCpu::rq_lists[ready_level - 1]
     uint64_t poll_until;   // end of the kPoll in progress, 0 = none
     bool poll_interrupted; // a signal handler ran during it
     uint32_t poll_waits;   // first entry of g_poll_waits + 1
@@ -804,11 +810,20 @@ struct EventSet {
     kern::Vec<uint32_t> watches; // 1-based EventWatch indices, sorted by fd
 };
 
+struct ReadyQueue {
+    uint32_t head = 0; // 1-based task slot + 1, 0 = empty
+    uint32_t tail = 0;
+};
+
 struct alignas(64) PerCpu {
     volatile uint32_t need_resched = 0; // in a cache line of its own, a sleeping CPU may watch it
     volatile uint32_t watching = 0;     // it does: a write wakes it, no IPI needed
     alignas(64) size_t current_idx = kNoTask;
     size_t robin_idx = kNoTask; // the last task pick_ready() chose
+    uint64_t rq_levels = 0; // exact bitmap of non-empty priority levels in rq_lists[]
+    ReadyQueue rq_lists[kSchedLevels]{}; // O(1) per-priority FIFO queues homed on this CPU
+    volatile uint32_t rq_count = 0; // runnable waiting tasks queued on this CPU
+    uint32_t steals = 0;            // tasks stolen from peer CPUs' runqueues
     uint32_t switches = 0;
     uint32_t ticks = 0;
     uint32_t syscalls = 0;
@@ -1110,8 +1125,8 @@ extern kern::TaskSet g_to_place;
 extern bool g_place_due;
 extern kern::TaskSet g_unreclaimed;
 extern kern::TaskSet g_in_state[5];
-extern kern::TaskSet g_ready[kSchedLevels];
-extern uint64_t g_ready_levels;
+extern volatile uint32_t g_rq_total;
+extern volatile uint32_t g_woken_count;
 extern WaitList* g_waits;
 extern uint32_t g_wait_mask;
 extern kern::Table<PollWait> g_poll_waits;
@@ -1127,6 +1142,11 @@ extern uint32_t g_cpu_limit;
 extern uint32_t g_online_cpu_count;
 extern kern::CpuSet g_idle_cpus;
 extern kern::CpuSet g_scratch_cpus;
+extern kern::CpuSet g_s3_saved_aff;
+extern size_t g_s3_saved_aff_slot;
+extern volatile uint32_t g_s3_quiesce;
+extern volatile uint32_t g_s3_parked_aps;
+extern uint32_t g_s3_count;
 extern uint32_t g_tlb_shootdowns;
 extern kern::Vec<PcSample> g_pc_ring;
 extern uint32_t g_pc_pos;
@@ -1407,6 +1427,7 @@ bool held_too_long(PerCpu& pc);
 bool any_rt_ready_for(hal::CpuId cpu);
 void clock_work(bool busy = false);
 void schedule_next();
+int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched);
 int32_t alloc_fd(Task* t, FdKind kind, uint32_t service_idx, uint32_t flags, uint32_t server_fid = 0, uint32_t epoch = 0);
 int32_t copy_path_arg(kern::ByteBuf& out, uint64_t addr, uint64_t len);
 bool awaits_server(const ServiceEndpoint& s, size_t idx);
@@ -1982,6 +2003,24 @@ template <class Is> bool any_awaited(const Task& t, Is&& is) {
         if (is(*at)) return true;
     }
     return false;
+}
+
+inline uint32_t sched_level_of(const Task& t) {
+    return static_cast<uint32_t>(t.rt_prio != 0 ? (kRtPriLevels - t.rt_prio) : (kRtPriLevels + t.nice - kNiceMin));
+}
+
+inline void mark_woken(uint32_t slot) {
+    if (!g_woken.test(slot)) {
+        g_woken.set(slot);
+        __atomic_fetch_add(&g_woken_count, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+inline void clear_woken(uint32_t slot) {
+    if (g_woken.test(slot)) {
+        g_woken.clear(slot);
+        __atomic_fetch_sub(&g_woken_count, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 // The next task of g_woken after old_idx that may run on cpu and that ok() accepts.

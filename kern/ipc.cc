@@ -223,10 +223,11 @@ void Task::set_state(TaskState s, uint64_t submitted) {
     }
     if (s == state) return;
     // A wait that ended before the CPU was given up is no wakeup.
-    if (s == TaskState::kRunnable && state == TaskState::kBlocked && running_on_cpu == -1 && !stopped) {
+    const bool was_blocked = (state == TaskState::kBlocked);
+    if (s == TaskState::kRunnable && was_blocked && running_on_cpu == -1 && !stopped) {
         if (__builtin_expect(trace_mode == TraceMode::Full, false)) trace_wake(*this, submitted);
-        g_woken.set(slot);
-    } else g_woken.clear(slot);
+        mark_woken(slot);
+    } else clear_woken(slot);
     g_in_state[static_cast<size_t>(state)].clear(slot);
     __atomic_store_n(reinterpret_cast<uint8_t*>(&state), static_cast<uint8_t>(s), __ATOMIC_RELEASE);
     g_in_state[static_cast<size_t>(s)].set(slot);
@@ -234,33 +235,106 @@ void Task::set_state(TaskState s, uint64_t submitted) {
         trace(TraceEvent::Exit, id);
         g_unreclaimed.set(slot);
     }
-    if (ready_level != 0) g_ready[ready_level - 1u].clear(slot);
-    ready_level = 0;
-    if (s == TaskState::kRunnable) enqueue_ready();
+    dequeue_ready();
     update_rt_reservation(*this);
+    if (s == TaskState::kRunnable && running_on_cpu == -1 && !stopped) enqueue_ready(was_blocked);
 }
 
 void Task::set_stop(uint8_t why, bool on) {
-    __atomic_store_n(&stopped, static_cast<uint8_t>(on ? stopped | why : stopped & ~why), __ATOMIC_RELEASE);
-    if (stopped) {
-        g_woken.clear(slot);
+    const uint8_t next = static_cast<uint8_t>(on ? stopped | why : stopped & ~why);
+    __atomic_store_n(&stopped, next, __ATOMIC_RELEASE);
+    if (next) {
+        clear_woken(slot);
+        dequeue_ready();
         trace_generation = 0;
+    } else if (state == TaskState::kRunnable && running_on_cpu == -1 && rq_cpu1 == 0) {
+        enqueue_ready(false);
     }
 }
 
-void Task::enqueue_ready() {
-    const auto level = static_cast<uint32_t>(
-        rt_prio != 0 ? (kRtPriLevels - rt_prio) : (kRtPriLevels + nice - kNiceMin));
+static uint32_t choose_home_cpu(const Task& t) {
+    const kern::CpuSet& allowed = affinity(t);
+    const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
+    const uint32_t last = t.last_cpu;
+    if (last < g_cpu_limit && g_online_cpus.test(last) && allowed.test(last) &&
+        (!avoid_reserved || !cpu_rt_reserved(last))) {
+        const PerCpu& lpc = g_per_cpu[last];
+        if (lpc.rq_count == 0u || lpc.idle != 0u) return last;
+    }
+    uint32_t best = kern::CpuSet::kNone;
+    uint32_t best_load = ~0u;
+    for (uint32_t c = allowed.next(0); c != kern::CpuSet::kNone; c = allowed.next(c + 1u)) {
+        if (c >= g_cpu_limit || !g_online_cpus.test(c)) continue;
+        if (avoid_reserved && cpu_rt_reserved(c)) continue;
+        const PerCpu& pc = g_per_cpu[c];
+        uint32_t load = pc.rq_count * 2u + (pc.current_idx < g_task_count ? 2u : 0u);
+        if (c == last && load > 0u) --load; // cache-warm tie-breaker
+        if (load < best_load) {
+            best_load = load;
+            best = c;
+            if (load == 0u) break;
+        }
+    }
+    if (best != kern::CpuSet::kNone) return best;
+    const uint32_t any = allowed.next(0);
+    return (any != kern::CpuSet::kNone && any < g_cpu_limit) ? any : 0u;
+}
+
+void Task::enqueue_ready(bool front) {
+    if (rq_cpu1 != 0) dequeue_ready();
+    if (state != TaskState::kRunnable || running_on_cpu != -1 || stopped != 0) return;
+    const uint32_t level = sched_level_of(*this);
+    const uint32_t cpu = choose_home_cpu(*this);
+    PerCpu& pc = g_per_cpu[cpu];
+    ReadyQueue& q = pc.rq_lists[level];
+    const uint32_t idx1 = slot + 1u;
+    if (front) {
+        rq_prev = 0;
+        rq_next = q.head;
+        if (q.head) g_tasks[q.head - 1u].rq_prev = idx1;
+        else q.tail = idx1;
+        q.head = idx1;
+    } else {
+        rq_prev = q.tail;
+        rq_next = 0;
+        if (q.tail) g_tasks[q.tail - 1u].rq_next = idx1;
+        else q.head = idx1;
+        q.tail = idx1;
+    }
     ready_level = static_cast<uint8_t>(level + 1u);
-    g_ready[level].set(slot);
-    g_ready_levels |= 1ULL << level;
+    rq_cpu1 = cpu + 1u;
+    pc.rq_levels |= 1ULL << level;
+    __atomic_store_n(&pc.rq_count, pc.rq_count + 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_rq_total, 1u, __ATOMIC_RELEASE);
+}
+
+void Task::dequeue_ready() {
+    if (rq_cpu1 == 0) return;
+    const uint32_t cpu = rq_cpu1 - 1u;
+    const uint32_t level = ready_level - 1u;
+    PerCpu& pc = g_per_cpu[cpu];
+    ReadyQueue& q = pc.rq_lists[level];
+    if (rq_prev) g_tasks[rq_prev - 1u].rq_next = rq_next;
+    else q.head = rq_next;
+    if (rq_next) g_tasks[rq_next - 1u].rq_prev = rq_prev;
+    else q.tail = rq_prev;
+    rq_prev = rq_next = 0;
+    rq_cpu1 = 0;
+    ready_level = 0;
+    if (q.head == 0) pc.rq_levels &= ~(1ULL << level);
+    __atomic_store_n(&pc.rq_count, pc.rq_count - 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&g_rq_total, 1u, __ATOMIC_RELEASE);
+}
+
+void Task::requeue_ready() {
+    if (rq_cpu1 == 0) return;
+    dequeue_ready();
+    enqueue_ready(false);
 }
 
 void Task::set_nice(int8_t value) {
     nice = value;
-    if (ready_level == 0) return;
-    g_ready[ready_level - 1u].clear(slot);
-    enqueue_ready();
+    requeue_ready();
 }
 
 void Task::set_rt_prio(uint8_t value) {
@@ -270,11 +344,8 @@ void Task::set_rt_prio(uint8_t value) {
         return;
     } else {
         rt_prio = value;
-        if (ready_level != 0) {
-            g_ready[ready_level - 1u].clear(slot);
-            enqueue_ready();
-        }
         update_rt_reservation(*this);
+        requeue_ready();
     }
 }
 

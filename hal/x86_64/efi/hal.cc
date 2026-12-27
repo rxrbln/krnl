@@ -394,6 +394,8 @@ struct alignas(4096) Cpu {
     volatile uint64_t vmcs_clear_req;
     uint64_t timer_deadline; // absolute HPET ticks for Atom C2
     uint64_t clock_checked; // of CycleClock::check()
+    bool started;
+    volatile uint32_t ap_entered;
     hal::Word irq_pc;
     hal::Word irq_fp;
     uint8_t irq_mode; // 0 = none, 1 = user, 2 = kernel
@@ -468,6 +470,7 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
 
 // Loads the calling CPU's own GDT and TSS.
 void load_gdt_and_tss(Cpu& c) {
+    c.gdt[5] &= ~(1ULL << 41); // clear TSS busy bit so S3 resume can reload TR without #GP
     const DescriptorPtr64 ptr{sizeof(c.gdt) - 1, reinterpret_cast<uint64_t>(&c.gdt[0])};
     hal_gdt_flush(reinterpret_cast<uint64_t>(&ptr));
     asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(0x28)));
@@ -2171,6 +2174,9 @@ void delay_us(uint32_t us) {
     while (watch.us() < us) asm volatile("pause");
 }
 
+bool g_secondary_reset_done = false;
+void (*g_ap_entry)(hal::CpuId) = nullptr;
+
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
 void reset_secondary_cpus() {
     for (uint32_t c = 1; c < g_cpu.count(); ++c) {
@@ -2181,9 +2187,8 @@ void reset_secondary_cpus() {
 }
 
 void init_secondary_cpus() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+    if (g_secondary_reset_done) return;
+    g_secondary_reset_done = true;
     reset_secondary_cpus();
 }
 
@@ -2252,12 +2257,16 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     *taken = 0;
     g_clock.expect_cpu();
 
+    g_ap_entry = entry;
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
         hal::x86::Stopwatch watch(g_hpet);
         while (watch.us() < (attempt ? 1000000u : 1000u)) {
-            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) return g_clock.compare(true), nullptr;
+            if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) {
+                c.started = true;
+                return g_clock.compare(true), nullptr;
+            }
             asm volatile("pause");
         }
     }
@@ -2320,6 +2329,7 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         }
         if (g_hpet.active) r.s(" hpet_hz=").u(static_cast<uint32_t>(g_hpet.freq_hz));
         r.s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
+        r.s(g_acpi.s3_valid && g_acpi.facs_pa ? " s3=yes" : " s3=no");
         if (g_unreachable_cpus != 0) r.s(" unreachable_cpus=").u(g_unreachable_cpus);
         r.s("\n");
     }
@@ -2417,6 +2427,199 @@ void idle_enter(uint32_t idx, const volatile uint32_t* wake) {
 bool idle_state_add(const hal::IdleStateSpec& spec) {
     if (__atomic_load_n(&g_atom_verified, __ATOMIC_ACQUIRE) && g_idle.add_atom_c2(spec)) return true;
     return g_idle.add_firmware(spec);
+}
+
+struct S3Context64 {
+    uint64_t rbx, rbp, rdi, rsi, r12, r13, r14, r15;
+    uint64_t rsp, rflags, cr0, cr3, cr4;
+    uint8_t  gdtr[16];
+    uint8_t  idtr[16];
+};
+
+extern "C" int32_t hal_s3_suspend_enter(S3Context64* ctx, uint16_t pm1a_cnt, uint16_t pm1a_val,
+                                        uint16_t pm1b_cnt, uint16_t pm1b_val);
+extern "C" void hal_s3_resume_entry();
+
+alignas(16) uint8_t g_s3_resume_stack[1024]{};
+hal::x86::PciSuspendState g_s3_pci_state{};
+S3Context64 g_s3_ctx{};
+
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
+void pci_write16(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint16_t val);
+
+int32_t suspend_s3(uint32_t wake_secs) {
+    if (this_cpu().id != 0) return -1;
+    if (!g_acpi.s3_valid || g_acpi.pm1a_cnt == 0 || g_acpi.facs_pa == 0 || !g_ap_pml4) return -1;
+    if (g_acpi.facs_pa + 64ULL > g_kernel_identity_limit) return -1;
+    auto* facs = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(g_acpi.facs_pa));
+    if (facs[0] != 'F' || facs[1] != 'A' || facs[2] != 'C' || facs[3] != 'S') return -1;
+
+    asm volatile("cli" ::: "memory");
+
+    // Leave VMX root on BSP if active before entering S3.
+    const bool had_vmx = g_cpu[0].vmx_active;
+    if (had_vmx) {
+        if (g_cpu[0].loaded_vmcs_pa != 0) {
+            (void)hal::x86::IntelVmx::vmclear(g_cpu[0].loaded_vmcs_pa);
+            g_cpu[0].loaded_vmcs_pa = 0;
+        }
+        hal::x86::IntelVmx::leave_cpu();
+        __atomic_store_n(&g_cpu[0].vmx_active, false, __ATOMIC_RELEASE);
+    }
+
+    const uint64_t saved_ticks = timer_now();
+    const uint64_t saved_fs_base = read_fs_base();
+    const uint64_t saved_user_gs = rdmsr(hw::kMsrKernelGsBase);
+    const uint8_t saved_pic1 = inb(kPic1Data);
+    const uint8_t saved_pic2 = inb(kPic2Data);
+    const uint8_t saved_com1_ier = g_has_com1 ? inb(kCom1 + kUartIer) : 0u;
+    const uint8_t saved_com1_mcr = g_has_com1 ? inb(kCom1 + kUartMcr) : 0u;
+    g_s3_pci_state.save(pci_read32);
+
+    // Prepare real-mode waking trampoline at phys 0x8000 (same 16->32->64 stub as AP startup).
+    constexpr uintptr_t kTrampAddr = 0x8000;
+    const size_t tlen = static_cast<size_t>(hal_ap_trampoline_end - hal_ap_trampoline_start);
+    auto* dst = reinterpret_cast<uint8_t*>(kTrampAddr);
+    for (size_t i = 0; i < tlen; ++i) dst[i] = hal_ap_trampoline_start[i];
+    g_kern_pt0[kTrampAddr >> 12] &= ~kNx;
+    asm volatile("invlpg (%0)" : : "r"(kTrampAddr) : "memory");
+
+    *reinterpret_cast<volatile uint64_t*>(0x8F00) = reinterpret_cast<uint64_t>(g_ap_pml4);
+    *reinterpret_cast<volatile uint64_t*>(0x8F08) = reinterpret_cast<uint64_t>(&g_s3_resume_stack[sizeof(g_s3_resume_stack)]);
+    *reinterpret_cast<volatile uint64_t*>(0x8F10) = reinterpret_cast<uint64_t>(&hal_s3_resume_entry);
+    *reinterpret_cast<volatile uint64_t*>(0x8F18) = reinterpret_cast<uint64_t>(&g_s3_ctx);
+    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(hw::kMsrEfer) & 0x00000901u);
+
+    auto* tmp_gdt = reinterpret_cast<volatile uint64_t*>(0x8F28);
+    tmp_gdt[0] = 0x0000000000000000ULL;
+    tmp_gdt[1] = 0x00CF9A000000FFFFULL;
+    tmp_gdt[2] = 0x00AF9A000000FFFFULL;
+    tmp_gdt[3] = 0x00CF92000000FFFFULL;
+    auto* tmp_gdtr = reinterpret_cast<volatile DescriptorPtr32*>(0x8F48);
+    tmp_gdtr->limit = 4 * 8 - 1;
+    tmp_gdtr->base = 0x8F28u;
+    *reinterpret_cast<volatile uint64_t*>(0x8F50) = 0ULL;
+    *reinterpret_cast<volatile uint32_t*>(0x8F58) = 0u;
+
+    // Program FACS Firmware_Waking_Vector (32-bit real-mode physical address) and clear 64-bit vector.
+    *reinterpret_cast<volatile uint32_t*>(facs + 12u) = static_cast<uint32_t>(kTrampAddr);
+    *reinterpret_cast<volatile uint64_t*>(facs + 24u) = 0ULL;
+
+    // Clear stale PM1 status bits and arm wake sources (power/sleep button + optional RTC alarm).
+    const uint16_t evt_half = static_cast<uint16_t>((g_acpi.pm1_evt_len >= 4u ? g_acpi.pm1_evt_len : 4u) / 2u);
+    const uint16_t wake_en = static_cast<uint16_t>((1u << 8) | (1u << 9) | (wake_secs ? (1u << 10) : 0u));
+    if (wake_secs != 0u) hal::x86::cmos_rtc_arm_alarm(wake_secs, inb, outb);
+    if (g_acpi.pm1a_evt != 0u) {
+        outw(g_acpi.pm1a_evt, 0xFFFFu);
+        outw(static_cast<uint16_t>(g_acpi.pm1a_evt + evt_half), wake_en);
+    }
+    if (g_acpi.pm1b_evt != 0u) {
+        outw(g_acpi.pm1b_evt, 0xFFFFu);
+        outw(static_cast<uint16_t>(g_acpi.pm1b_evt + evt_half), wake_en);
+    }
+
+    const uint16_t pm1a_val = static_cast<uint16_t>((g_acpi.s3_typa << 10) | (1u << 13));
+    const uint16_t pm1b_val = static_cast<uint16_t>((g_acpi.s3_typb << 10) | (1u << 13));
+    const int32_t rc = hal_s3_suspend_enter(&g_s3_ctx, g_acpi.pm1a_cnt, pm1a_val, g_acpi.pm1b_cnt, pm1b_val);
+
+    // Clear wake enables & status flags regardless of whether S3 succeeded or fell through.
+    if (wake_secs != 0u) hal::x86::cmos_rtc_disarm_alarm(inb, outb);
+    if (g_acpi.pm1a_evt != 0u) {
+        outw(static_cast<uint16_t>(g_acpi.pm1a_evt + evt_half), 0u);
+        outw(g_acpi.pm1a_evt, 0xFFFFu);
+    }
+    if (g_acpi.pm1b_evt != 0u) {
+        outw(static_cast<uint16_t>(g_acpi.pm1b_evt + evt_half), 0u);
+        outw(g_acpi.pm1b_evt, 0xFFFFu);
+    }
+
+    if (rc != 0) {
+        if (had_vmx) {
+            const bool active = g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]));
+            __atomic_store_n(&g_cpu[0].vmx_active, active, __ATOMIC_RELEASE);
+        }
+        if (g_ap_entry && g_cpu.count() > 1u) {
+            g_secondary_reset_done = false;
+            for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+                if (g_cpu[c].started) (void)cpu_start(c, g_ap_entry);
+            }
+        }
+        cpus_started();
+        return rc;
+    }
+
+    // Restore BSP CPU state, MSRs, FPU/XSAVE, serial, PIC, LAPIC, IOAPIC, HPET, and clocks.
+    load_gdt_and_tss(g_cpu[0]);
+    if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    asm volatile("fninit" ::: "memory");
+    init_cpu_gs(g_cpu[0]);
+    init_syscall_msrs();
+    init_pat();
+    init_tsc_aux(0);
+    write_fs_base(saved_fs_base);
+    wrmsr(hw::kMsrKernelGsBase, saved_user_gs);
+    init_machine_check(0);
+    if (g_amd_svm.available) {
+        g_amd_svm.init_cpu(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]));
+    } else if (had_vmx) {
+        const bool active = g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]));
+        __atomic_store_n(&g_cpu[0].vmx_active, active, __ATOMIC_RELEASE);
+    }
+
+    serial_init();
+    if (g_has_com1) {
+        outb(kCom1 + kUartMcr, saved_com1_mcr);
+        outb(kCom1 + kUartIer, saved_com1_ier);
+    }
+    // Re-program 8259A PIC vectors (0x20/0x28) and restore saved masks.
+    outb(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic1Data, 0x20); io_wait();
+    outb(kPic2Data, 0x28); io_wait();
+    outb(kPic1Data, 1u << kPicCascadeIrq); io_wait();
+    outb(kPic2Data, kPicCascadeIrq); io_wait();
+    outb(kPic1Data, kPicIcw4X86); io_wait();
+    outb(kPic2Data, kPicIcw4X86); io_wait();
+    outb(kPic1Data, saved_pic1);
+    outb(kPic2Data, saved_pic2);
+
+    g_lapic.init_cpu();
+    if (g_ioapic.active()) g_ioapic.restore(g_cpu[0].hw_id);
+    if (g_hpet.active) {
+        hal::hpet_resume(g_hpet);
+        g_clock.resume(saved_ticks);
+    } else if (g_pit_per_tsc_fp32 != 0) {
+        g_tsc_base = rdtsc64();
+    }
+    if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        g_cpu[c].clock_checked = 0;
+        g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    aspace_switch(g_cpu[0].aspace);
+
+    g_s3_pci_state.restore(pci_read32, pci_write32, pci_write16);
+
+    // Re-bringup all previously online secondary CPUs via INIT-SIPI.
+    if (g_ap_entry && g_cpu.count() > 1u) {
+        g_secondary_reset_done = false;
+        for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+            if (!g_cpu[c].started) continue;
+            __atomic_store_n(&g_cpu[c].ap_entered, 0u, __ATOMIC_RELEASE);
+            if (cpu_start(c, g_ap_entry) == nullptr) {
+                hal::x86::Stopwatch watch(g_hpet);
+                while (__atomic_load_n(&g_cpu[c].ap_entered, __ATOMIC_ACQUIRE) == 0u && watch.us() < 500000u) {
+                    asm volatile("pause");
+                }
+            }
+        }
+    }
+    if (g_nx_kernel) {
+        g_kern_pt0[8] |= kNx;
+        asm volatile("invlpg (%0)" : : "r"(uintptr_t{0x8000u}) : "memory");
+    }
+    if (g_cpu[0].ctx) ctx_load(g_cpu[0].ctx);
+    return 0;
 }
 
 [[noreturn]] void shutdown() {
@@ -3093,7 +3296,9 @@ void early_fb_putc(char c) {
 } // namespace
 
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu) {
+    __atomic_store_n(&cpu->ap_entered, 1u, __ATOMIC_RELEASE);
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
+    cpu->loaded_aspace = 0xFFFFFFFFu;
     load_gdt_and_tss(*cpu);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
     uint64_t cr0 = 0, cr4 = 0;
@@ -3316,6 +3521,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 // Pages 1..15 join the ISA reserve once the other CPUs run (BootInfo::held_ram), after all allocations of the HAL.
 // lowmem=off leaves them unused, as Linux does since f1d4d47c5851, for firmware that writes there.
 void hold_low_ram() {
+    if (g_acpi.s3_valid && g_low_ram_end > 0x8000u) g_low_ram_end = 0x8000u; // keep 0x8000 page for S3 waking vector
     if (g_low_ram_end <= g_low_ram || g_isa_ram_end <= g_isa_ram || hal::cmdline_has(g_cmdline, "lowmem=off")) return;
     g_mem.add(g_low_ram, g_low_ram_end - g_low_ram);
     g_held_low = hal::MemRegion{.base = g_low_ram, .size = g_low_ram_end - g_low_ram, .kind = hal::kMemUsable, .reserved = 0};
@@ -3438,6 +3644,7 @@ void hold_low_ram() {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .suspend_s3 = suspend_s3,
         .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,

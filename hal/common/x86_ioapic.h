@@ -93,6 +93,18 @@ public:
         (void)set(irq, kLevel | kLow, (level ? kLevel : 0u) | (low ? kLow : 0u));
     }
 
+    // Rewrites every cached redirection entry after hardware reset (e.g. ACPI S3 resume).
+    void restore(uint32_t apic_id) {
+        kern::SpinLockGuard guard(lock_);
+        for (uint32_t ci = 0; ci < count_; ++ci) {
+            const Chip& c = chips_[ci];
+            for (uint32_t i = 0; i < c.lines; ++i) {
+                write(c, kTable + i * 2u + 1u, apic_id << 24);
+                write(c, kTable + i * 2u, c.low[i]);
+            }
+        }
+    }
+
 private:
     static constexpr uint32_t kVersion = 1, kTable = 0x10, kLow = 1u << 13, kLevel = 1u << 15, kMasked = 1u << 16;
 

@@ -1712,7 +1712,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kDevPower) {
         if ((t->caps & abi::kCapSuper) == 0 && t->uid != 0) return abi::kErrPerm;
-        char cmd[16]{};
+        char cmd[32]{};
         size_t n = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, n)) return abi::kErrInval;
         while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) --n;
@@ -1725,6 +1725,21 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         if (str_eq(cmd, n, "poweroff") || str_eq(cmd, n, "halt")) {
             g_hal->shutdown();
+        }
+        if (str_eq(cmd, n, "suspend") || str_eq(cmd, n, "mem") ||
+            (n > 8u && str_starts_with(cmd, n, "suspend "))) {
+            uint32_t wake_secs = 0u;
+            if (n > 8u && str_starts_with(cmd, n, "suspend ")) {
+                size_t i = 8u;
+                while (i < n && cmd[i] == ' ') ++i;
+                if (i >= n) return abi::kErrInval;
+                for (; i < n; ++i) {
+                    if (cmd[i] < '0' || cmd[i] > '9') return abi::kErrInval;
+                    if (wake_secs < 86400u) wake_secs = wake_secs * 10u + static_cast<uint32_t>(cmd[i] - '0');
+                }
+            }
+            const int32_t rc = suspend_system_s3(t, wake_secs, should_resched);
+            return rc == abi::kErrOk ? static_cast<int32_t>(sqe.len) : rc;
         }
         return abi::kErrInval;
     }
@@ -2588,6 +2603,21 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         out += "\n";
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcSchedStat) {
+        kern::String out;
+        out.fmt("rq_total=%u woken=%u switches=%llu lock_spins=%llu\n",
+                __atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&g_woken_count, __ATOMIC_ACQUIRE),
+                static_cast<unsigned long long>(g_context_switches),
+                static_cast<unsigned long long>(g_kern_lock_spins));
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            const PerCpu& pc = g_per_cpu[c];
+            out.fmt("cpu%u rq=%u steals=%u switches=%u syscalls=%u ipi=%u empty=%u\n",
+                    c, __atomic_load_n(&pc.rq_count, __ATOMIC_ACQUIRE),
+                    pc.steals, pc.switches, pc.syscalls, pc.ipi_count, pc.empty_wakeups);
+        }
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcCpuidle) {
         kern::String out;
         for (uint32_t i = 0; i < g_idle_count; ++i) {
@@ -2688,6 +2718,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         kern::String out;
         if (g_boot && g_boot->cmdline && g_boot->cmdline[0]) out += g_boot->cmdline;
         out += '\n';
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kDevPower) {
+        kern::String out;
+        out.fmt("states: poweroff reboot%s\nsuspends=%u\n",
+                g_hal && g_hal->suspend_s3 ? " suspend(s3)" : "",
+                g_s3_count);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevAcpi) {

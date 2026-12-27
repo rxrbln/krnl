@@ -51,10 +51,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     abi::IoRing ring;
     usr::ring_init(ring);
     usr::init_heap(&ring);
-    usr::Vec<char> buttons; // their paths, each with a 0
+    usr::Vec<char> buttons; // power button paths, each with a 0
+    usr::Vec<char> sleep_buttons; // sleep button paths, each with a 0
     {
         acpi::Client acpi(ring);
         acpi.each("PNP0C0C", [&](const char* path) { buttons.append(path, usr::cstr_len(path) + 1); });
+        acpi.each("PNP0C0E", [&](const char* path) { sleep_buttons.append(path, usr::cstr_len(path) + 1); });
     }
     const int32_t events = usr::p9_open(ring, "/dev/acpi/event", abi::kOpenRead);
     if (events < 0) usr::exit(ring, 1);
@@ -81,7 +83,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
             for (const char* q = buttons.begin(); q < buttons.end(); q += usr::cstr_len(q) + 1) power |= starts(p, end, q);
             if (power && value(p, end) == kPressed) {
                 const int32_t fd = usr::p9_open(ring, "/dev/power", abi::kOpenWrite);
-                if (fd >= 0) (void)usr::write(ring, fd, "poweroff", 8);
+                if (fd >= 0) {
+                    (void)usr::write(ring, fd, "poweroff", 8);
+                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
+                }
+            }
+            bool sleep = starts(p, end, "button/sleep");
+            for (const char* q = sleep_buttons.begin(); q < sleep_buttons.end(); q += usr::cstr_len(q) + 1) sleep |= starts(p, end, q);
+            if (sleep && value(p, end) == kPressed) {
+                const int32_t fd = usr::p9_open(ring, "/dev/power", abi::kOpenWrite);
+                if (fd >= 0) {
+                    (void)usr::write(ring, fd, "suspend", 7);
+                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
+                }
             }
             p = end + 1;
         }

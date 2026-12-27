@@ -95,6 +95,19 @@ public:
         unlock();
     }
 
+    // Re-anchors the clock monotonically after hardware reset (e.g. ACPI S3 resume),
+    // where both the cycle counter and HPET/PM reference may have reset to 0.
+    void resume(uint64_t saved_ticks) {
+        const Line old = lines_[__atomic_load_n(&turn_, __ATOMIC_ACQUIRE) & 1u];
+        if (old.rate.mult == 0) {
+            publish({Rate{}, 0, saved_ticks + 1u, hw_.reference()});
+            return;
+        }
+        const Sample s = sample();
+        first_ = s;
+        publish({old.rate, s.cycles, saved_ticks + 1u, s.reference});
+    }
+
 private:
     struct Rate {
         uint32_t mult = 0, shift = 32; // ticks = cycles * mult >> shift

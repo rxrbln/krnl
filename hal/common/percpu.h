@@ -130,25 +130,25 @@ template <typename T>
 class PerCpu {
 public:
     T& operator[](CpuId cpu) { return cpu == 0 ? boot_ : more_[cpu - 1u]; }
-    uint32_t count() const { return count_; }
-    bool has(CpuId cpu) const { return cpu < count_; }
+    uint32_t count() const { return extra_ + 1u; }
+    bool has(CpuId cpu) const { return cpu <= extra_; }
 
     // Grows to n CPUs; init(cpu, record) runs for each new, zeroed record.
     template <typename Init>
     bool grow(uint32_t n, MemMap& map, uint64_t limit, Init init) {
-        if (n <= 1u || count_ != 1u) return n <= count_;
+        if (n <= 1u || extra_ != 0u) return n <= extra_ + 1u;
         void* p = map.alloc(sizeof(T) * static_cast<size_t>(n - 1u), limit);
         if (!p) return false;
         more_ = static_cast<T*>(p);
         for (uint32_t c = 1; c < n; ++c) init(c, more_[c - 1u]);
-        count_ = n;
+        extra_ = n - 1u;
         return true;
     }
 
 private:
     T boot_{};
     T* more_ = nullptr;
-    uint32_t count_ = 1;
+    uint32_t extra_ = 0;
 };
 
 // Stale-entry tracking for tagged TLBs: every change of an address space takes a new global generation,

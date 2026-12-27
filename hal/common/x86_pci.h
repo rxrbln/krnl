@@ -76,4 +76,64 @@ inline int32_t pci_stop_masters(PciRead32 rd, PciWrite32 wr, Stopped stopped) {
     return found;
 }
 
+// Saves and restores standard PCI configuration headers (BARs, bridge windows, IRQ line, Command)
+// across ACPI S3 suspend/resume for up to 64 discovered devices.
+struct PciSuspendState {
+    static constexpr uint32_t kMaxDevs = 64u;
+    struct Entry {
+        uint8_t  bus, slot, func, pad;
+        uint32_t id;
+        uint16_t cmd;
+        uint16_t pad2;
+        uint32_t cl_lat;
+        uint32_t regs[9]; // 0x10..0x30 (BAR0..5 or bridge windows)
+        uint32_t int_line;
+    };
+    Entry    devs[kMaxDevs]{};
+    uint32_t count = 0;
+
+    template <typename PciRead32>
+    void save(PciRead32 rd) {
+        count = 0;
+        for (uint32_t bus = 0; bus < 8u && count < kMaxDevs; ++bus) {
+            for (uint32_t slot = 0; slot < 32u && count < kMaxDevs; ++slot) {
+                const uint32_t id0 = rd(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), 0, 0x00);
+                if ((id0 & 0xFFFFu) == 0xFFFFu || (id0 & 0xFFFFu) == 0x0000u) continue;
+                const uint32_t hdr0 = rd(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), 0, 0x0C);
+                const uint8_t mf = ((hdr0 >> 16) & 0x80u) ? 8u : 1u;
+                for (uint8_t func = 0; func < mf && count < kMaxDevs; ++func) {
+                    const uint32_t id = func == 0 ? id0 : rd(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), func, 0x00);
+                    if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) == 0x0000u) continue;
+                    Entry& e = devs[count++];
+                    e.bus = static_cast<uint8_t>(bus);
+                    e.slot = static_cast<uint8_t>(slot);
+                    e.func = func;
+                    e.id = id;
+                    e.cmd = static_cast<uint16_t>(rd(e.bus, e.slot, e.func, 0x04) & 0xFFFFu);
+                    e.cl_lat = rd(e.bus, e.slot, e.func, 0x0C);
+                    for (uint32_t r = 0; r < 9u; ++r) {
+                        e.regs[r] = rd(e.bus, e.slot, e.func, static_cast<uint16_t>(0x10u + r * 4u));
+                    }
+                    e.int_line = rd(e.bus, e.slot, e.func, 0x3C);
+                }
+            }
+        }
+    }
+
+    template <typename PciRead32, typename PciWrite32, typename PciWrite16>
+    void restore(PciRead32 rd, PciWrite32 wr32, PciWrite16 wr16) const {
+        for (uint32_t i = 0; i < count; ++i) {
+            const Entry& e = devs[i];
+            if (rd(e.bus, e.slot, e.func, 0x00) != e.id) continue;
+            wr16(e.bus, e.slot, e.func, 0x04, static_cast<uint16_t>(e.cmd & ~0x07u)); // disable decode while writing BARs
+            wr32(e.bus, e.slot, e.func, 0x0C, e.cl_lat);
+            for (uint32_t r = 0; r < 9u; ++r) {
+                wr32(e.bus, e.slot, e.func, static_cast<uint16_t>(0x10u + r * 4u), e.regs[r]);
+            }
+            wr32(e.bus, e.slot, e.func, 0x3C, e.int_line);
+            wr16(e.bus, e.slot, e.func, 0x04, e.cmd);
+        }
+    }
+};
+
 } // namespace hal::x86

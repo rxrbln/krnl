@@ -579,3 +579,87 @@ hal_reboot_start:
     .word 23
     .long 0
 hal_reboot_end:
+
+/*
+ * ACPI S3 Suspend-to-RAM entry & resume (32-bit cdecl).
+ * int32_t hal_s3_suspend_enter(S3Context32* ctx, uint32_t pm1a_cnt, uint32_t pm1a_val,
+ *                              uint32_t pm1b_cnt, uint32_t pm1b_val);
+ * Returns 0 on S3 resume (via hal_s3_resume_entry), or -1 if hardware ignored SLP_EN.
+ */
+.code32
+.global hal_s3_suspend_enter, hal_s3_resume_entry
+hal_s3_suspend_enter:
+    cli
+    mov 4(%esp), %ecx         /* ctx */
+    mov %ebx, 0x00(%ecx)
+    mov %esi, 0x04(%ecx)
+    mov %edi, 0x08(%ecx)
+    mov %ebp, 0x0C(%ecx)
+    mov %esp, 0x10(%ecx)
+    pushfl
+    popl %eax
+    mov %eax, 0x14(%ecx)
+    mov %cr0, %eax
+    mov %eax, 0x18(%ecx)
+    mov %cr3, %eax
+    mov %eax, 0x1C(%ecx)
+    mov %cr4, %eax
+    mov %eax, 0x20(%ecx)
+    sgdt 0x24(%ecx)
+    sidt 0x2C(%ecx)
+
+    mov 8(%esp), %edx         /* pm1a_cnt */
+    mov 12(%esp), %eax        /* pm1a_val */
+    mov 16(%esp), %esi        /* pm1b_cnt */
+    mov 20(%esp), %edi        /* pm1b_val */
+    wbinvd
+
+    outw %ax, %dx             /* PM1a_CNT */
+    test %esi, %esi
+    jz .Ls3_wait32
+    mov %esi, %edx
+    mov %edi, %eax
+    outw %ax, %dx             /* PM1b_CNT */
+.Ls3_wait32:
+    mov $0x4000000, %eax
+.Ls3_spin32:
+    pause
+    dec %eax
+    jnz .Ls3_spin32
+    mov 0x04(%ecx), %esi
+    mov 0x08(%ecx), %edi
+    mov $-1, %eax
+    ret
+
+hal_s3_resume_entry:
+    cli
+    cld
+    mov 4(%esp), %ecx         /* S3Context32* ctx */
+    mov 0x20(%ecx), %eax
+    mov %eax, %cr4
+    mov 0x1C(%ecx), %eax
+    mov %eax, %cr3
+    mov 0x18(%ecx), %eax
+    mov %eax, %cr0
+    lgdt 0x24(%ecx)
+    lidt 0x2C(%ecx)
+
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ax, %ss
+    ljmp $0x08, $.Ls3_cs32
+.Ls3_cs32:
+    mov 0x10(%ecx), %esp
+    mov 0x00(%ecx), %ebx
+    mov 0x04(%ecx), %esi
+    mov 0x08(%ecx), %edi
+    mov 0x0C(%ecx), %ebp
+    mov 0x14(%ecx), %eax
+    and $~0x200, %eax
+    pushl %eax
+    popfl
+    xor %eax, %eax
+    ret

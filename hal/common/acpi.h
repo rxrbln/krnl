@@ -44,7 +44,11 @@ struct AcpiInfo {
     uint32_t iso_gsi[16]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint16_t iso_flags[16]{};
 
-    // FADT power, PM timer & reset
+    // FADT power, PM timer, S3 FACS & reset
+    uint64_t facs_pa = 0;
+    uint16_t pm1a_evt = 0;
+    uint16_t pm1b_evt = 0;
+    uint8_t  pm1_evt_len = 0;
     uint16_t pm1a_cnt = 0;
     uint16_t pm1b_cnt = 0;
     uint16_t pm_tmr_port = 0;
@@ -55,6 +59,9 @@ struct AcpiInfo {
     bool     reset_supported = false;
 
     // AML interpreter results (DSDT)
+    bool     s3_valid = false;
+    uint8_t  s3_typa = 0;
+    uint8_t  s3_typb = 0;
     bool     s5_valid = false;
     uint8_t  s5_typa = 0;
     uint8_t  s5_typb = 0;
@@ -245,7 +252,8 @@ inline bool skip_aml_data(const uint8_t* buf, size_t end, size_t& pos, int depth
     return false;
 }
 
-inline void parse_s5_package(const uint8_t* buf, size_t pos, size_t pend, AcpiInfo& out) {
+inline void parse_sleep_package(const uint8_t* buf, size_t pos, size_t pend,
+                                uint8_t& out_typa, uint8_t& out_typb, bool& out_valid) {
     if (pos >= pend) return;
     const uint8_t count = buf[pos++];
     if (count < 1u) return;
@@ -254,9 +262,9 @@ inline void parse_s5_package(const uint8_t* buf, size_t pos, size_t pend, AcpiIn
     if (count >= 2u && pos < pend) {
         (void)eval_aml_int(buf, pend, pos, typb);
     }
-    out.s5_typa = static_cast<uint8_t>(typa & 0x07u);
-    out.s5_typb = static_cast<uint8_t>(typb & 0x07u);
-    out.s5_valid = true;
+    out_typa = static_cast<uint8_t>(typa & 0x07u);
+    out_typb = static_cast<uint8_t>(typb & 0x07u);
+    out_valid = true;
 }
 
 inline void parse_prt_package(const uint8_t* buf, size_t pos, size_t pend, AcpiInfo& out) {
@@ -307,7 +315,9 @@ inline void walk_aml(const uint8_t* buf, size_t pos, size_t end, int depth, Acpi
                 size_t pend = 0;
                 if (decode_pkg_len(buf, end, p, pend)) {
                     if (!out.s5_valid && seg_is(seg, "_S5_")) {
-                        parse_s5_package(buf, p, pend, out);
+                        parse_sleep_package(buf, p, pend, out.s5_typa, out.s5_typb, out.s5_valid);
+                    } else if (!out.s3_valid && seg_is(seg, "_S3_")) {
+                        parse_sleep_package(buf, p, pend, out.s3_typa, out.s3_typb, out.s3_valid);
                     } else if (out.prt_count == 0u && seg_is(seg, "_PRT")) {
                         parse_prt_package(buf, p, pend, out);
                     }
@@ -514,6 +524,25 @@ inline void parse_madt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
 }
 
 inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, AcpiInfo& out, uintptr_t direct_base = 0) {
+    if (len >= 40u) {
+        const uint32_t facs32 = rd32(tbl + 36u);
+        if (facs32 != 0 && facs32 < max_phys) out.facs_pa = facs32;
+    }
+    if (out.facs_pa == 0 && len >= 140u) {
+        const uint64_t x_facs = rd64(tbl + 132u);
+        if (x_facs != 0 && x_facs < max_phys) out.facs_pa = x_facs;
+    }
+    if (len >= 60u) {
+        const uint32_t evt = rd32(tbl + 56u);
+        if (evt != 0 && evt < 0x10000u) out.pm1a_evt = static_cast<uint16_t>(evt);
+    }
+    if (len >= 64u) {
+        const uint32_t evtb = rd32(tbl + 60u);
+        if (evtb != 0 && evtb < 0x10000u) out.pm1b_evt = static_cast<uint16_t>(evtb);
+    }
+    if (len >= 89u) {
+        out.pm1_evt_len = tbl[88u];
+    }
     if (len >= 68u) {
         const uint32_t pm1a = rd32(tbl + 64u);
         if (pm1a != 0 && pm1a < 0x10000u) out.pm1a_cnt = static_cast<uint16_t>(pm1a);
@@ -871,6 +900,15 @@ inline bool hpet_init(uint64_t base_pa, HpetState& out) {
     out.halves    = regs[0xF0u / 4u] >> 31;
     out.active    = true;
     return true;
+}
+
+// Re-enables the HPET main counter after hardware reset (e.g. ACPI S3 resume).
+inline void hpet_resume(HpetState& hpet) {
+    if (!hpet.active || hpet.base == 0u) return;
+    auto* regs = reinterpret_cast<volatile uint32_t*>(hpet.base);
+    const uint32_t cfg = regs[0x10u / 4u];
+    regs[0x10u / 4u] = (cfg & ~2u) | 1u;
+    hpet.halves = regs[0xF0u / 4u] >> 31;
 }
 
 // Reads the monotonic HPET main counter (handles 64-bit atomic/hi-lo-hi reads and 32-bit wrap).

@@ -725,3 +725,94 @@ hal_reboot_start:
     .quad 0
 hal_reboot_end:
 .code64
+
+/*
+ * ACPI S3 Suspend-to-RAM entry & resume (MS x64 ABI).
+ * int32_t hal_s3_suspend_enter(S3Context64* ctx, uint16_t pm1a_cnt, uint16_t pm1a_val,
+ *                              uint16_t pm1b_cnt, uint16_t pm1b_val);
+ * Returns 0 on S3 resume (via hal_s3_resume_entry), or -1 if hardware ignored SLP_EN.
+ */
+.global hal_s3_suspend_enter
+.global hal_s3_resume_entry
+hal_s3_suspend_enter:
+    cli
+    mov %rbx, 0x00(%rcx)
+    mov %rbp, 0x08(%rcx)
+    mov %rdi, 0x10(%rcx)
+    mov %rsi, 0x18(%rcx)
+    mov %r12, 0x20(%rcx)
+    mov %r13, 0x28(%rcx)
+    mov %r14, 0x30(%rcx)
+    mov %r15, 0x38(%rcx)
+    mov %rsp, 0x40(%rcx)
+    pushfq
+    popq %rax
+    mov %rax, 0x48(%rcx)
+    mov %cr0, %rax
+    mov %rax, 0x50(%rcx)
+    mov %cr3, %rax
+    mov %rax, 0x58(%rcx)
+    mov %cr4, %rax
+    mov %rax, 0x60(%rcx)
+    sgdt 0x68(%rcx)
+    sidt 0x78(%rcx)
+
+    movzwl 40(%rsp), %r10d    /* pm1b_val */
+    wbinvd
+
+    mov %r8w, %ax
+    outw %ax, %dx             /* PM1a_CNT = (SLP_TYPa << 10) | SLP_EN */
+    test %r9w, %r9w
+    jz .Ls3_wait64
+    mov %r9w, %dx
+    mov %r10w, %ax
+    outw %ax, %dx             /* PM1b_CNT = (SLP_TYPb << 10) | SLP_EN */
+.Ls3_wait64:
+    mov $0x4000000, %ecx
+.Ls3_spin64:
+    pause
+    dec %ecx
+    jnz .Ls3_spin64
+    mov $-1, %eax
+    ret
+
+hal_s3_resume_entry:
+    cli
+    cld
+    mov 0x60(%rcx), %rax
+    mov %rax, %cr4
+    mov 0x58(%rcx), %rax
+    mov %rax, %cr3
+    mov 0x50(%rcx), %rax
+    mov %rax, %cr0
+    lgdt 0x68(%rcx)
+    lidt 0x78(%rcx)
+
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    xor %eax, %eax
+    mov %ax, %fs
+    mov %ax, %gs
+
+    pushq $0x08
+    lea .Ls3_cs64(%rip), %rax
+    pushq %rax
+    lretq
+.Ls3_cs64:
+    mov 0x40(%rcx), %rsp
+    mov 0x00(%rcx), %rbx
+    mov 0x08(%rcx), %rbp
+    mov 0x10(%rcx), %rdi
+    mov 0x18(%rcx), %rsi
+    mov 0x20(%rcx), %r12
+    mov 0x28(%rcx), %r13
+    mov 0x30(%rcx), %r14
+    mov 0x38(%rcx), %r15
+    mov 0x48(%rcx), %rax
+    and $~0x200, %rax
+    pushq %rax
+    popfq
+    xor %eax, %eax
+    ret

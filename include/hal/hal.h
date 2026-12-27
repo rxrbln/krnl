@@ -447,6 +447,8 @@ struct HalOps {
     void (*halt)();
     void (*shutdown)();
     void (*reboot)() = nullptr;
+    // ACPI S3 Suspend-to-RAM (optional; wake_secs > 0 arms RTC alarm wake). Returns 0 on resume, < 0 on error.
+    int32_t (*suspend_s3)(uint32_t wake_secs) = nullptr;
     // Prepare a direct kernel handoff in three scratch pages. On execute, success never returns.
     // image: the entry of a kernel relocated in place, or the staged copy of one that has to move to a fixed address.
     bool (*kexec)(uint32_t image, PhysAddr scratch, bool execute) = nullptr;

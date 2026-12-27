@@ -349,8 +349,11 @@ bool waits_for_cpu(const Task& t) {
 // Lock-free hint for an idle CPU: something to run here, a deadline, or another CPU asked for a look. May be
 // stale, so the caller decides again under the kern lock.
 bool idle_cpu_has_work(hal::CpuId cpu) {
+    if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) return true;
     if (__atomic_load_n(&g_per_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) != 0u || deadline_due()) return true;
     if (__atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_load_n(&g_per_cpu[cpu].rq_count, __ATOMIC_ACQUIRE) != 0u) return true;
+    if (__atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE) == 0u) return false;
     for (uint32_t i : tasks_in(TaskState::kRunnable)) {
         if (waits_for_cpu(g_tasks[i]) && affinity(g_tasks[i]).test(cpu)) return true;
     }
@@ -748,45 +751,72 @@ void task_left_cpu(Task& t) {
 // Programs make way for woken services at once. Other services finish what they are doing, unless it takes long.
 bool makes_way(const Task& t) { return !t.is_server || t.computes; }
 
-// Next task for the CPU: best priority first, then round robin after the last one chosen. Among the next few
-// candidates one that last ran here is preferred; the old task only runs again when its priority has no other.
+// Next task for the CPU: best priority first, preferring this CPU's O(1) local runqueue, then work-stealing
+// from the busiest eligible peer CPU (same package before remote). old_idx only runs again if no equal/higher
+// priority peer task is waiting.
 size_t pick_ready(hal::CpuId cpu, size_t old_idx, bool expired, bool leave) {
-    constexpr uint32_t kWarmWindow = 32;
-    const size_t last = g_per_cpu[cpu].robin_idx;
-    const uint32_t start = last < g_task_count ? static_cast<uint32_t>(last) : 0u;
+    PerCpu& me = g_per_cpu[cpu];
+    const size_t last = me.robin_idx;
+    const bool old_ok = old_idx < g_task_count && task_eligible_for_cpu(old_idx, cpu);
+    const uint32_t old_level = old_ok ? sched_level_of(g_tasks[old_idx]) : static_cast<uint32_t>(kSchedLevels);
     // A task that a service has interrupted goes on with the rest of its slice.
-    const bool resume = last != old_idx && task_eligible_for_cpu(last, cpu) && g_tasks[last].time_slice != 0;
+    const bool resume = last != old_idx && last < g_task_count && g_tasks[last].rq_cpu1 != 0 &&
+                        task_eligible_for_cpu(last, cpu) && g_tasks[last].time_slice != 0;
     // A real-time task only leaves the CPU to its equals when it waits or yields.
-    const bool keep = !expired && !leave && task_eligible_for_cpu(old_idx, cpu) && g_tasks[old_idx].rt_prio != 0;
-    for (uint64_t levels = g_ready_levels; levels != 0; levels &= levels - 1u) {
-        const int level = __builtin_ctzll(levels);
-        if (keep && g_tasks[old_idx].ready_level == level + 1) return old_idx;
-        if (level < kRtPriLevels && resume && g_tasks[last].ready_level == level + 1) return last;
-        const size_t woken = expired ? kNoTask : pick_woken(cpu, old_idx, [level](const Task& t) { return t.ready_level == level + 1; });
-        if (woken != kNoTask) return woken;
-        if (resume && g_tasks[last].ready_level == level + 1) return last;
-        const kern::TaskSet& ready = g_ready[level];
-        size_t found = kNoTask;
-        uint32_t seen = 0;
-        bool wrapped = false, any = false;
-        for (uint32_t next = ready.next(start + 1u); seen < kWarmWindow; next = ready.next(next + 1u)) {
-            if (next == kern::TaskSet::kNone && !wrapped) {
-                wrapped = true;
-                next = ready.next(0);
-            }
-            if (next == kern::TaskSet::kNone || (wrapped && next > start)) break;
-            any = true;
-            if (!task_eligible_for_cpu(next, cpu)) continue;
-            if (next == old_idx) {
-                if (found == kNoTask && !leave) found = next;
-                continue;
-            }
-            if (g_tasks[next].last_cpu == cpu) return next;
-            if (found == kNoTask) found = next;
-            ++seen;
+    const bool keep = !expired && !leave && old_ok && g_tasks[old_idx].rt_prio != 0;
+
+    uint64_t avail_levels = me.rq_levels;
+    if (__atomic_load_n(&g_rq_total, __ATOMIC_RELAXED) > me.rq_count) {
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            if (c != cpu) avail_levels |= g_per_cpu[c].rq_levels;
         }
-        if (found != kNoTask) return found;
-        if (!any) g_ready_levels &= ~(levels & -levels);
+    }
+    if (!leave && old_ok) avail_levels |= 1ULL << old_level;
+
+    for (uint64_t levels = avail_levels; levels != 0; levels &= levels - 1u) {
+        const uint32_t level = static_cast<uint32_t>(__builtin_ctzll(levels));
+        if (keep && old_level == level) return old_idx;
+        if (level < static_cast<uint32_t>(kRtPriLevels) && resume && sched_level_of(g_tasks[last]) == level) return last;
+        if (!expired && __atomic_load_n(&g_woken_count, __ATOMIC_RELAXED) != 0u) {
+            const size_t woken = pick_woken(cpu, old_idx, [level](const Task& t) { return sched_level_of(t) == level; });
+            if (woken != kNoTask) return woken;
+        }
+        if (resume && sched_level_of(g_tasks[last]) == level) return last;
+
+        // 1. O(1) pop from this CPU's local runqueue at this priority level.
+        for (uint32_t idx1 = me.rq_lists[level].head; idx1 != 0; idx1 = g_tasks[idx1 - 1u].rq_next) {
+            const size_t cand = idx1 - 1u;
+            if (task_eligible_for_cpu(cand, cpu)) return cand;
+        }
+
+        // 2. Cache-aware work-stealing: prefer busiest same-package peer first, then busiest remote peer.
+        uint32_t best_peer = kern::CpuSet::kNone, best_load = 0;
+        bool best_same_pkg = false;
+        size_t best_cand = kNoTask;
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            if (c == cpu || (g_per_cpu[c].rq_levels & (1ULL << level)) == 0) continue;
+            const uint32_t load = g_per_cpu[c].rq_count;
+            const bool same_pkg = same_package(c, cpu);
+            if (best_peer != kern::CpuSet::kNone) {
+                if (best_same_pkg && !same_pkg) continue;
+                if (best_same_pkg == same_pkg && load <= best_load) continue;
+            }
+            for (uint32_t idx1 = g_per_cpu[c].rq_lists[level].head; idx1 != 0; idx1 = g_tasks[idx1 - 1u].rq_next) {
+                const size_t cand = idx1 - 1u;
+                if (task_eligible_for_cpu(cand, cpu)) {
+                    best_peer = c;
+                    best_load = load;
+                    best_same_pkg = same_pkg;
+                    best_cand = cand;
+                    break;
+                }
+            }
+        }
+        if (best_cand != kNoTask) {
+            ++me.steals;
+            return best_cand;
+        }
+        if (!leave && old_ok && old_level == level) return old_idx;
     }
     return kNoTask;
 }
@@ -846,16 +876,20 @@ bool held_too_long(PerCpu& pc) {
     return true;
 }
 
-// True when an RT task that may run on cpu is ready. Scans the sets because bits in g_ready_levels may be stale.
+// True when an RT task that may run on cpu is ready.
 bool any_rt_ready_for(hal::CpuId cpu) {
     if constexpr (!kRtClass) {
         (void)cpu;
         return false;
     } else {
-        if ((g_ready_levels & ((1ULL << kRtPriLevels) - 1u)) == 0) return false;
-        for (int level = 0; level < kRtPriLevels; ++level) {
-            for (uint32_t i = g_ready[level].next(0); i != kern::TaskSet::kNone; i = g_ready[level].next(i + 1u)) {
-                if (task_eligible_for_cpu(i, cpu)) return true;
+        constexpr uint64_t kRtMask = (1ULL << kRtPriLevels) - 1u;
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            uint64_t levels = g_per_cpu[c].rq_levels & kRtMask;
+            for (; levels != 0; levels &= levels - 1u) {
+                const uint32_t level = static_cast<uint32_t>(__builtin_ctzll(levels));
+                for (uint32_t idx1 = g_per_cpu[c].rq_lists[level].head; idx1 != 0; idx1 = g_tasks[idx1 - 1u].rq_next) {
+                    if (task_eligible_for_cpu(idx1 - 1u, cpu)) return true;
+                }
             }
         }
         return false;
@@ -875,7 +909,8 @@ void schedule_next() {
     // IPC handoffs donate the remaining slice, so a client/server pair cannot outrun round robin.
     auto switch_to = [&](size_t next_idx, bool donate = false) {
         const size_t old_idx = g_per_cpu[cpu].current_idx;
-        g_woken.clear(static_cast<uint32_t>(next_idx));
+        clear_woken(static_cast<uint32_t>(next_idx));
+        g_tasks[next_idx].dequeue_ready();
         g_per_cpu[cpu].idle_brief += brief;
         if (next_idx != old_idx) {
             bool left = false;
@@ -894,6 +929,7 @@ void schedule_next() {
             }
             if (old_idx < g_task_count && g_tasks[old_idx].running_on_cpu == static_cast<int32_t>(cpu)) {
                 g_tasks[old_idx].running_on_cpu = -1;
+                if (g_tasks[old_idx].runnable()) g_tasks[old_idx].enqueue_ready(false);
                 left = true;
             }
             g_per_cpu[cpu].current_idx = next_idx;
@@ -920,6 +956,25 @@ void schedule_next() {
     };
 
     for (;;) {
+        if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u && cpu != g_boot->boot_cpu_id) {
+            const size_t cur_i = g_per_cpu[cpu].current_idx;
+            if (cur_i < g_task_count && g_tasks[cur_i].running_on_cpu == static_cast<int32_t>(cpu)) {
+                g_tasks[cur_i].running_on_cpu = -1;
+                if (g_tasks[cur_i].runnable()) g_tasks[cur_i].enqueue_ready(false);
+            }
+            release_held(g_per_cpu[cpu]);
+            g_per_cpu[cpu].hold_at = 0;
+            g_per_cpu[cpu].current_idx = kNoTask;
+            g_hal->task_set_current(nullptr, hal::kInvalidAspace);
+            if (cur_i < g_task_count) task_left_cpu(g_tasks[cur_i]);
+            g_idle_cpus.clear(cpu);
+            __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_per_cpu[cpu].online, 0u, __ATOMIC_RELEASE);
+            kern_lock_release();
+            if (g_hal->reboot_poll) g_hal->reboot_poll();
+            __atomic_fetch_add(&g_s3_parked_aps, 1u, __ATOMIC_ACQ_REL);
+            g_hal->halt();
+        }
         shutdown_if_finished();
         const size_t old_idx = g_per_cpu[cpu].current_idx;
         // An expired slice goes to round robin; IPC preferences would hand the CPU straight back.
@@ -974,7 +1029,10 @@ void schedule_next() {
         // No runnable task eligible for this CPU: release current task, drop g_kern_lock, and sleep.
         if (woke) ++g_per_cpu[cpu].empty_wakeups;
         const bool left = old_idx < g_task_count && g_tasks[old_idx].running_on_cpu == static_cast<int32_t>(cpu);
-        if (left) g_tasks[old_idx].running_on_cpu = -1;
+        if (left) {
+            g_tasks[old_idx].running_on_cpu = -1;
+            if (g_tasks[old_idx].runnable()) g_tasks[old_idx].enqueue_ready(false);
+        }
         if (left && !g_tasks[old_idx].runnable()) note_wait(g_tasks[old_idx]);
         release_held(g_per_cpu[cpu]);
         g_per_cpu[cpu].hold_at = 0;
@@ -1103,6 +1161,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
     if (!any) return abi::kErrInval;
     set.assign(next);
     update_rt_reservation(target);
+    if (target.rq_cpu1 != 0 && !set.test(target.rq_cpu1 - 1u)) target.requeue_ready();
     const int32_t on = target.running_on_cpu;
     if (on >= 0 && !set.test(static_cast<uint32_t>(on))) {
         if (static_cast<uint32_t>(on) == current_cpu()) *should_resched = true;
@@ -1750,6 +1809,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
             affinity(*child).reset();
             affinity(*child).set(g_sec_cpu_id);
             child->last_cpu = g_sec_cpu_id;
+            child->requeue_ready();
         }
         if ((sqe.op_flags & abi::kSpawnStopped) != 0) child->set_stop(kStopJob, true);
         kick_idle_cpu_for(child->slot);
@@ -2562,7 +2622,8 @@ void on_timer_tick() {
     const bool kcons_due = __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u &&
                            __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE);
     bool fast_ok = ready_mask_lock_free && !deadline_due() && (idle || !deadline_due(g_next_lazy)) &&
-                   !load_sample_due() && !kcons_due && !release;
+                   !load_sample_due() && !kcons_due && !release &&
+                   __atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) == 0u;
     if (g_idle_cpus.next(0) != kern::CpuSet::kNone) {
         for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) fast_ok = false;
     }
@@ -2619,7 +2680,7 @@ void on_timer_tick() {
             if constexpr (ready_mask_lock_free) {
                 if (__atomic_load_n(&g_ready_services, __ATOMIC_ACQUIRE) != 0u) fast_ok = false;
             }
-            if (g_woken.next(0) != kern::TaskSet::kNone || !g_tasks[cur_idx].computes) fast_ok = false;
+            if (__atomic_load_n(&g_woken_count, __ATOMIC_ACQUIRE) != 0u || !g_tasks[cur_idx].computes) fast_ok = false;
         }
     } else if (!idle) {
         fast_ok = false;
@@ -2641,16 +2702,25 @@ void on_timer_tick() {
         return t.is_server || t.nice <= cur.nice || t.rt_prio != 0;
     };
     bool need_preempt = (locked_cur >= g_task_count ||
+                         (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u && cpu != g_boot->boot_cpu_id) ||
                          !g_tasks[locked_cur].runnable() ||
                          g_tasks[locked_cur].time_slice == 0 ||
                          (makes_way(g_tasks[locked_cur]) && pick_woken(cpu, locked_cur, goes_first) != kNoTask));
     if (tick && locked_cur < g_task_count) g_tasks[locked_cur].computes = true;
-    if (!need_preempt) {
-        for (uint32_t i : tasks_in(TaskState::kRunnable)) {
-            if (i != locked_cur && task_eligible_for_cpu(i, cpu) &&
-                outranks(g_tasks[i], g_tasks[locked_cur])) {
-                need_preempt = true;
-                break;
+    if (!need_preempt && __atomic_load_n(&g_rq_total, __ATOMIC_RELAXED) != 0u) {
+        const uint32_t cur_level = sched_level_of(g_tasks[locked_cur]);
+        const uint64_t higher_mask = cur_level > 0u ? ((1ULL << cur_level) - 1u) : 0ULL;
+        for (uint32_t c = g_online_cpus.next(0); higher_mask != 0 && !need_preempt && c != kern::CpuSet::kNone;
+             c = g_online_cpus.next(c + 1u)) {
+            uint64_t levels = g_per_cpu[c].rq_levels & higher_mask;
+            for (; levels != 0 && !need_preempt; levels &= levels - 1u) {
+                const uint32_t level = static_cast<uint32_t>(__builtin_ctzll(levels));
+                for (uint32_t idx1 = g_per_cpu[c].rq_lists[level].head; idx1 != 0; idx1 = g_tasks[idx1 - 1u].rq_next) {
+                    if (task_eligible_for_cpu(idx1 - 1u, cpu)) {
+                        need_preempt = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2713,6 +2783,12 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         res = abi::kErrOk;
     } else if (op == abi::OpCode::kSetTls && g_hal->ctx_set_tls) {
         g_hal->ctx_set_tls(&caller->ctx, static_cast<hal::Word>(sqe.addr));
+        res = abi::kErrOk;
+    } else if (op == abi::OpCode::kYield) {
+        if (__atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&g_woken_count, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
         res = abi::kErrOk;
     } else if (op == abi::OpCode::kFutexWake) {
         if ((sqe.addr & 3u) != 0u || sqe.addr < g_boot->user_vbase ||
@@ -2787,6 +2863,10 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
             schedule_next();
         }
         if (g_per_cpu[cpu].switches == switches && g_per_cpu[cpu].current_idx == caller_idx) {
+            if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u && cpu != g_boot->boot_cpu_id) {
+                schedule_next();
+                return resume_result(result);
+            }
             if (g_place_due && caller->runnable()) hold_ready_task(*caller, g_per_cpu[cpu], cpu);
             if (!caller->runnable()) {
                 // A signal that came while the call was entered ends the wait like a later one.
@@ -2812,6 +2892,72 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         return resume_result(result);
     }
     return abi::kErrNotImpl;
+}
+
+int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched) {
+    if (!g_hal || !g_hal->suspend_s3) return abi::kErrNotImpl;
+    const hal::CpuId bsp = g_boot->boot_cpu_id;
+    const hal::CpuId here = current_cpu();
+
+    if (here != bsp) {
+        if (g_s3_saved_aff_slot == kNoTask) {
+            g_s3_saved_aff_slot = caller->slot;
+            g_s3_saved_aff.assign(affinity(*caller));
+            affinity(*caller).reset();
+            affinity(*caller).set(bsp);
+        }
+        kick_cpu(bsp);
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    if (g_s3_saved_aff_slot == caller->slot) {
+        affinity(*caller).assign(g_s3_saved_aff);
+        g_s3_saved_aff_slot = kNoTask;
+    }
+
+    uint32_t expected_aps = 0;
+    for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+        if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) ++expected_aps;
+    }
+    klog_fmt_unlocked_kern("[kern] acpi s3: suspending (wake_secs=%u, aps=%u)\n", wake_secs, expected_aps);
+    __atomic_store_n(&g_s3_parked_aps, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_s3_quiesce, 1u, __ATOMIC_RELEASE);
+    if (expected_aps > 0u) {
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            if (c != bsp) kick_cpu(c);
+        }
+        kern_lock_release();
+        uint32_t spins = 0;
+        while (__atomic_load_n(&g_s3_parked_aps, __ATOMIC_ACQUIRE) < expected_aps) {
+            service_pending_tlb_shootdown(bsp);
+            service_cpu_reg_request(bsp);
+            service_mailbox(bsp);
+            kern::cpu_relax();
+            if (++spins == 2000000u) {
+                spins = 0;
+                for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+                    if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) kick_cpu(c);
+                }
+            }
+        }
+        kern_lock_acquire();
+    }
+
+    const int32_t rc = g_hal->suspend_s3(wake_secs);
+    __atomic_store_n(&g_s3_quiesce, 0u, __ATOMIC_RELEASE);
+    start_ticks(bsp);
+    if (rc == 0) {
+        ++g_s3_count;
+        if (g_hal->rtc_unix_secs) {
+            const uint64_t rtc = g_hal->rtc_unix_secs();
+            const uint64_t elapsed = g_timer_ticks / 100u;
+            g_rtc_base_secs = (rtc > elapsed) ? (rtc - elapsed) : 0ULL;
+        }
+        klog_fmt_unlocked_kern("[kern] acpi s3: resumed (count=%u)\n", g_s3_count);
+    } else {
+        klog_fmt_unlocked_kern("[kern] acpi s3: failed (rc=%d)\n", rc);
+    }
+    return rc == 0 ? abi::kErrOk : abi::kErrNotImpl;
 }
 
 } // namespace kern_int

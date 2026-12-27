@@ -200,8 +200,10 @@ struct alignas(64) Cpu {
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
     uint32_t vmxon_pa; // region for VMX operation, from its first use on
     bool vmx_active;
+    bool started;
     uint64_t loaded_vmcs_pa;
     volatile uint64_t vmcs_clear_req;
+    volatile uint32_t ap_entered;
     hal::x86::IntelVmx::CpuVpids vmx_vpids;
     uint32_t vm86_host_esp;
     uint32_t vm86_host_cr3;
@@ -417,6 +419,7 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
 
 // Loads the calling CPU's own GDT and TSS.
 void load_gdt_and_tss(Cpu& c) {
+    c.gdt[kGdtTss].access &= static_cast<uint8_t>(~0x02u); // clear TSS busy bit so S3 resume can reload TR without #GP
     const DescriptorPtr ptr{sizeof(c.gdt) - 1, reinterpret_cast<uint32_t>(&c.gdt[0])};
     hal_gdt_flush(reinterpret_cast<uint32_t>(&ptr));
     asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(kGdtTss * 8u)));
@@ -1418,6 +1421,9 @@ void delay_us(uint32_t us) {
     while (watch.us() < us) asm volatile("pause");
 }
 
+bool g_secondary_reset_done = false;
+void (*g_ap_entry)(hal::CpuId) = nullptr;
+
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
 void reset_secondary_cpus() {
     for (uint32_t c = 1; c < g_cpu.count(); ++c) {
@@ -1428,9 +1434,8 @@ void reset_secondary_cpus() {
 }
 
 void init_secondary_cpus() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+    if (g_secondary_reset_done) return;
+    g_secondary_reset_done = true;
     reset_secondary_cpus();
 }
 
@@ -1547,14 +1552,20 @@ const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
     asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
     g_clock.expect_cpu();
 
+    g_ap_entry = entry;
+    __atomic_store_n(&c.ap_entered, 0u, __ATOMIC_RELEASE);
     init_secondary_cpus();
     for (uint32_t attempt = 0; attempt < 2; ++attempt) {
         g_lapic.startup(c.hw_id, 0x08);
         hal::x86::Stopwatch watch(g_hpet);
         while (watch.us() < (attempt ? 1000000u : 1000u)) {
             if (__atomic_load_n(taken, __ATOMIC_ACQUIRE) != 0) {
+                while (__atomic_load_n(&c.ap_entered, __ATOMIC_ACQUIRE) == 0u && watch.us() < 1000000u) {
+                    asm volatile("pause");
+                }
                 g_kern_pd[0] = 0;
                 asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+                c.started = true;
                 return g_clock.compare(true), nullptr;
             }
             asm volatile("pause");
@@ -1578,7 +1589,8 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     if (g_lapic.active()) {
         r.s(g_acpi.madt ? "[acpi] madt cpus=" : "[hal] cpuid cpus=").u(g_cpu.count()).s(" lapic=").x(g_lapic_base).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
-        r.s(g_lapic.x2apic() ? " x2apic=on\n" : " x2apic=off\n");
+        r.s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
+        r.s(g_acpi.s3_valid && g_acpi.facs_pa ? " s3=yes\n" : " s3=no\n");
     }
     if (g_mem_beyond_window != 0) {
         const auto src = hal::x86::native_source();
@@ -1636,6 +1648,159 @@ void leave_vmx_this_cpu() {
     }
     hal::x86::IntelVmx::leave_cpu();
     me.vmx_active = false;
+}
+
+struct S3Context32 {
+    uint32_t ebx, esi, edi, ebp, esp, eflags, cr0, cr3, cr4;
+    uint8_t  gdtr[8];
+    uint8_t  idtr[8];
+};
+
+extern "C" int32_t hal_s3_suspend_enter(S3Context32* ctx, uint32_t pm1a_cnt, uint32_t pm1a_val,
+                                        uint32_t pm1b_cnt, uint32_t pm1b_val);
+extern "C" void hal_s3_resume_entry();
+
+alignas(16) uint8_t g_s3_resume_stack[1024]{};
+hal::x86::PciSuspendState g_s3_pci_state{};
+S3Context32 g_s3_ctx{};
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
+void pci_write16(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint16_t val);
+void apply_fast_syscall_cpu(const Cpu& cpu);
+
+int32_t suspend_s3(uint32_t wake_secs) {
+    if (this_cpu().id != 0) return -1;
+    if (!g_acpi.s3_valid || g_acpi.pm1a_cnt == 0 || g_acpi.facs_pa == 0 || g_acpi.facs_pa >= 0x100000000ULL) return -1;
+
+    void* facs_mmio = nullptr;
+    volatile uint8_t* facs = nullptr;
+    if (g_acpi.facs_pa + 64ULL <= kPhysMapSize) {
+        facs = reinterpret_cast<volatile uint8_t*>(phys_ptr(static_cast<hal::PhysAddr>(g_acpi.facs_pa)));
+    } else {
+        facs_mmio = map_mmio(static_cast<hal::PhysAddr>(g_acpi.facs_pa), 64u);
+        if (!facs_mmio) return -1;
+        facs = static_cast<volatile uint8_t*>(facs_mmio);
+    }
+    if (facs[0] != 'F' || facs[1] != 'A' || facs[2] != 'C' || facs[3] != 'S') {
+        if (facs_mmio) unmap_mmio(facs_mmio, 64u);
+        return -1;
+    }
+
+    asm volatile("cli" ::: "memory");
+    leave_vmx_this_cpu();
+    if (g_cpu[0].fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
+
+    const uint64_t saved_ticks = timer_now();
+    const uint8_t saved_pic1 = inb(kPic1Data);
+    const uint8_t saved_pic2 = inb(kPic2Data);
+    const uint8_t saved_com1_ier = g_has_com1 ? inb(kCom1 + kUartIer) : 0u;
+    const uint8_t saved_com1_mcr = g_has_com1 ? inb(kCom1 + kUartMcr) : 0u;
+    g_s3_pci_state.save(pci_read32);
+
+    // Copy 16->32-bit trampoline to phys 0x8000 and populate mailbox at 0x8F00..0x8F1B.
+    const size_t tlen = static_cast<size_t>(hal_ap_trampoline_end - hal_ap_trampoline_start);
+    fast_copy(reinterpret_cast<void*>(phys_ptr(0x8000u)), hal_ap_trampoline_start, tlen);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F00u)) = virt_to_phys(&g_kern_pd[0]);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F04u)) = g_bsp_cr4_bits;
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F08u)) = reinterpret_cast<uint32_t>(&g_s3_resume_stack[sizeof(g_s3_resume_stack)]);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F0Cu)) = reinterpret_cast<uint32_t>(&hal_s3_resume_entry);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F10u)) = reinterpret_cast<uint32_t>(&g_s3_ctx);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F14u)) = 0u;
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F18u)) = 0u;
+
+    // Temporarily identity-map [0..4 MiB) in g_kern_pd so the trampoline stays mapped across CR0.PG=1 on wake.
+    g_kern_pd[0] = kAcpiWindowPde;
+
+    *reinterpret_cast<volatile uint32_t*>(facs + 12u) = 0x8000u;
+    *reinterpret_cast<volatile uint32_t*>(facs + 24u) = 0u;
+    *reinterpret_cast<volatile uint32_t*>(facs + 28u) = 0u;
+
+    const uint16_t evt_half = static_cast<uint16_t>((g_acpi.pm1_evt_len >= 4u ? g_acpi.pm1_evt_len : 4u) / 2u);
+    const uint16_t wake_en = static_cast<uint16_t>((1u << 8) | (1u << 9) | (wake_secs ? (1u << 10) : 0u));
+    if (wake_secs != 0u) hal::x86::cmos_rtc_arm_alarm(wake_secs, inb, outb);
+    if (g_acpi.pm1a_evt != 0u) {
+        outw(g_acpi.pm1a_evt, 0xFFFFu);
+        outw(static_cast<uint16_t>(g_acpi.pm1a_evt + evt_half), wake_en);
+    }
+    if (g_acpi.pm1b_evt != 0u) {
+        outw(g_acpi.pm1b_evt, 0xFFFFu);
+        outw(static_cast<uint16_t>(g_acpi.pm1b_evt + evt_half), wake_en);
+    }
+
+    const uint32_t pm1a_val = static_cast<uint32_t>((g_acpi.s3_typa << 10) | (1u << 13));
+    const uint32_t pm1b_val = static_cast<uint32_t>((g_acpi.s3_typb << 10) | (1u << 13));
+    const int32_t rc = hal_s3_suspend_enter(&g_s3_ctx, g_acpi.pm1a_cnt, pm1a_val, g_acpi.pm1b_cnt, pm1b_val);
+
+    g_kern_pd[0] = 0;
+    asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+
+    if (wake_secs != 0u) hal::x86::cmos_rtc_disarm_alarm(inb, outb);
+    if (g_acpi.pm1a_evt != 0u) {
+        outw(static_cast<uint16_t>(g_acpi.pm1a_evt + evt_half), 0u);
+        outw(g_acpi.pm1a_evt, 0xFFFFu);
+    }
+    if (g_acpi.pm1b_evt != 0u) {
+        outw(static_cast<uint16_t>(g_acpi.pm1b_evt + evt_half), 0u);
+        outw(g_acpi.pm1b_evt, 0xFFFFu);
+    }
+    if (facs_mmio) unmap_mmio(facs_mmio, 64u);
+    if (rc != 0) {
+        if (g_ap_entry && g_cpu.count() > 1u) {
+            g_secondary_reset_done = false;
+            for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+                if (g_cpu[c].started) (void)cpu_start(c, g_ap_entry);
+            }
+        }
+        return rc;
+    }
+
+    load_gdt_and_tss(g_cpu[0]);
+    if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    asm volatile("fninit" ::: "memory");
+    init_pat();
+    init_tsc_aux(0);
+    g_mtrr.apply_cpu();
+    apply_fast_syscall_cpu(g_cpu[0]);
+    init_machine_check(0);
+
+    serial_init();
+    if (g_has_com1) {
+        outb(kCom1 + kUartMcr, saved_com1_mcr);
+        outb(kCom1 + kUartIer, saved_com1_ier);
+    }
+    outb(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic1Data, 0x20); io_wait();
+    outb(kPic2Data, 0x28); io_wait();
+    outb(kPic1Data, 1u << kPicCascadeIrq); io_wait();
+    outb(kPic2Data, kPicCascadeIrq); io_wait();
+    outb(kPic1Data, kPicIcw4X86); io_wait();
+    outb(kPic2Data, kPicIcw4X86); io_wait();
+    outb(kPic1Data, saved_pic1);
+    outb(kPic2Data, saved_pic2);
+
+    g_lapic.init_cpu();
+    if (g_ioapic.active()) g_ioapic.restore(g_cpu[0].hw_id);
+    if (g_hpet.active) hal::hpet_resume(g_hpet);
+    if (ref_active()) g_clock.resume(saved_ticks);
+    if (g_hpet.active && g_lapic_timer.active()) pit_stop();
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        g_cpu[c].clock_checked = 0;
+        g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    aspace_switch(g_cpu[0].aspace);
+
+    g_s3_pci_state.restore(pci_read32, pci_write32, pci_write16);
+
+    if (g_ap_entry && g_cpu.count() > 1u) {
+        g_secondary_reset_done = false;
+        for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+            if (g_cpu[c].started) (void)cpu_start(c, g_ap_entry);
+        }
+    }
+    if (g_cpu[0].ctx) ctx_load(g_cpu[0].ctx);
+    return 0;
 }
 
 [[noreturn]] void shutdown() {
@@ -1765,8 +1930,6 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     return hal::x86::pci_route_irq_acpi(g_acpi, pci_read32, irq_of_line, bus, slot, pin, legacy_irq);
 }
 
-} // namespace
-
 void apply_fast_syscall_cpu(const Cpu& cpu) {
     if (g_fast_syscall == FastSyscall::kSysenter) {
         const uint32_t esp0 = cpu.tss.cpu.esp0;
@@ -1785,6 +1948,8 @@ void apply_fast_syscall_cpu(const Cpu& cpu) {
         }
     }
 }
+
+} // namespace
 
 void init_fast_syscall() {
     const hal::x86::CpuidSource src = hal::x86::native_source();
@@ -1816,6 +1981,7 @@ void init_fast_syscall() {
 }
 
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu) {
+    __atomic_store_n(&cpu->ap_entered, 1u, __ATOMIC_RELEASE);
     load_gdt_and_tss(*cpu);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
@@ -3074,6 +3240,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .suspend_s3 = suspend_s3,
         .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,

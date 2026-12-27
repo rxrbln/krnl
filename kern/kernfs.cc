@@ -129,6 +129,7 @@ constexpr Fixed kProcFiles[] = {
     {"limits", FdKind::kProcLimits, kReg | 0444},
     {"taskstats", FdKind::kProcTaskStats, kReg | 0444},
     {"cpuidle", FdKind::kProcCpuidle, kReg | 0644},
+    {"schedstat", FdKind::kProcSchedStat, kReg | 0444},
 };
 
 constexpr Fixed kTaskFiles[] = {
