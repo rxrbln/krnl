@@ -29,8 +29,8 @@ struct JournalBlock {
     static constexpr uint8_t kEscaped = 2; // the copy in the log lacks the magic number
     static constexpr uint8_t kHome    = 4; // the copy in the log is also in its own place
 
-    uint32_t key;  // number of the block + 1, 0: unused entry
-    uint32_t log;  // disk block of the last committed copy, 0: none in the log
+    uint64_t key;  // number of the block + 1, 0: unused entry
+    uint64_t log;  // disk block of the last committed copy, 0: none in the log
     uint8_t* copy; // of a changed block that had to leave the cache
     uint8_t  flags;
 
@@ -44,13 +44,13 @@ public:
     JournalBlock* begin() { return v_.begin(); }
     JournalBlock* end() { return v_.end(); }
 
-    JournalBlock* find(uint32_t blk) {
+    JournalBlock* find(uint64_t blk) {
         if (used_ == 0) return nullptr;
         JournalBlock* b = slot(blk + 1u);
         return b->key ? b : nullptr;
     }
     // The entry of blk, added if need be; nullptr without memory
-    JournalBlock* get(uint32_t blk) {
+    JournalBlock* get(uint64_t blk) {
         if (used_ + 1u > v_.size() / 4u * 3u && !grow()) return nullptr;
         JournalBlock* b = slot(blk + 1u);
         if (!b->key) b->key = blk + 1u, ++used_;
@@ -63,8 +63,11 @@ public:
     }
 
 private:
-    JournalBlock* slot(uint32_t key) {
-        size_t i = key * 0x9E3779B1u >> 7;
+    JournalBlock* slot(uint64_t key) {
+        uint64_t h = key ^ (key >> 33);
+        h *= 0xFF51AFD7ED558CCDULL;
+        h ^= h >> 33;
+        size_t i = static_cast<size_t>(h);
         while (v_[i &= v_.size() - 1u].key != 0 && v_[i].key != key) ++i;
         return &v_[i];
     }
@@ -110,7 +113,8 @@ public:
     }
 
     bool active() const { return active_; }
-    bool replayed() const { return !map_.empty(); }
+    bool replayed() const { return !map_.empty() || fc_replayed_; }
+    bool has_pending_fc() const { return !fc_ops_.empty(); }
 
     // Before the first change of a volume: stores what load() found and marks the volume as in need of its journal.
     bool start() {
@@ -118,6 +122,20 @@ public:
         if (!timer_ && !(timer_ = usr::WakeTimer::make(*fs_->ring, kCommitMs))) return abort("no memory for its journal");
         if (!map_.empty() && !(copy_home() && fs_->flush_device())) return abort("its journal could not be replayed");
         map_.clear();
+        if (!fc_ops_.empty()) {
+            if (!replay_fast_commits()) return abort("its journal fast commits could not be replayed");
+            fc_ops_.reset();
+            fc_replayed_ = true;
+            // Clear the fast-commit head block so a later mount won't re-replay it.
+            if (last_ + 1u < len_) {
+                uint8_t* zero = scratch();
+                if (!zero) return abort("no memory for its journal");
+                __builtin_memset(zero, 0, bs_);
+                const uint64_t fc_blk = disk_block(last_ + 1u);
+                if (!fc_blk || !fs_->blk_io_home(true, fc_blk, zero) || !fs_->flush_device())
+                    return abort("its journal fast commits could not be cleared");
+            }
+        }
         ++sequence_; // no block of an earlier use has it
         const uint32_t fast = incompat_ & jbd2::kIncompatFastCommit;
         incompat_ = fast | jbd2::kIncompatRevoke | (fs_->feature_incompat & kIncompat64Bit ? jbd2::kIncompat64Bit : 0u) |
@@ -143,13 +161,13 @@ public:
     }
 
     // Whether the current version of a block is not in its own place
-    bool moved(uint32_t blk) {
+    bool moved(uint64_t blk) {
         const JournalBlock* b = map_.find(blk);
         return b && (b->copy || b->in_log_only());
     }
 
     // Reads and writes of the cache: 1 done, -1 failed, 0 the block is not in the journal
-    int io(bool write, uint32_t blk, uint8_t* buf) {
+    int io(bool write, uint64_t blk, uint8_t* buf) {
         JournalBlock* b = map_.find(blk);
         if (!b) return 0;
         if (write) {
@@ -171,16 +189,16 @@ public:
     }
 
     // Whether a changed block of the cache may be written to its place now. Before a commit that is only file data.
-    bool may_write(uint32_t blk, bool data_only) {
+    bool may_write(uint64_t blk, bool data_only) {
         const JournalBlock* b = map_.find(blk);
         return !b || (!(b->flags & JournalBlock::kRunning) && !(data_only && b->log));
     }
-    void wrote_home(uint32_t blk) {
+    void wrote_home(uint64_t blk) {
         if (JournalBlock* b = map_.find(blk)) b->flags |= JournalBlock::kHome;
     }
 
     // A metadata block changes with the running transaction.
-    void join(uint32_t blk) {
+    void join(uint64_t blk) {
         if (!active_) return;
         JournalBlock* b = map_.get(blk);
         if (!b || !running_.reserve(running_.size() + 1u)) return (void)abort("no memory for its journal");
@@ -191,7 +209,7 @@ public:
     }
 
     // The running transaction frees blocks. They keep their content, and are not used again, until its commit.
-    void release(uint32_t blk, uint32_t n) {
+    void release(uint64_t blk, uint32_t n) {
         for (uint32_t i = 0; i < n; ++i) {
             fs_->blk_cache.invalidate(blk + i);
             JournalBlock* b = map_.find(blk + i);
@@ -229,7 +247,7 @@ public:
         if (!fs_->flush_dirty_blocks_batched(true)) return abort(kWriteError); // ordered mode: data before the metadata that refers to it
 
         usr::Vec<Logged> blocks;
-        for (const uint32_t blk : running_)
+        for (const uint64_t blk : running_)
             if (map_.find(blk)->flags & JournalBlock::kRunning) (void)blocks.push(Logged{blk, 0, false});
         if (blocks.failed()) return abort("no memory for its journal");
         if (blocks.empty() && revoked_.empty()) {
@@ -250,7 +268,7 @@ public:
         used_ += distance(head_, pos);
         head_ = pos;
         ++sequence_;
-        for (const uint32_t blk : revoked_) if (JournalBlock* b = map_.find(blk)) b->log = 0;
+        for (const uint64_t blk : revoked_) if (JournalBlock* b = map_.find(blk)) b->log = 0;
         for (const Logged& l : blocks) {
             JournalBlock* b = map_.find(l.blk);
             b->log = l.log;
@@ -272,9 +290,10 @@ private:
     static constexpr uint32_t kRequestBlocks = 128; // what a request changes at most, without bitmaps and group descriptors
     static constexpr const char* kWriteError = "its journal could not be written";
 
-    struct Range { uint32_t blk, n; };             // blocks from blk on
-    struct Run { uint32_t pos, blk, n; };          // the journal from pos on is on the disk from blk on
-    struct Logged { uint32_t blk, log; bool escaped; };
+    struct Range { uint64_t blk; uint32_t n; };    // blocks from blk on
+    struct Run { uint32_t pos; uint64_t blk; uint32_t n; }; // the journal from pos on is on the disk from blk on
+    struct Logged { uint64_t blk, log; bool escaped; };
+    struct FcTlv { uint16_t tag; uint32_t off, len; };
 
     bool csum() const { return (incompat_ & (jbd2::kIncompatCsumV2 | jbd2::kIncompatCsumV3)) != 0; }
     uint32_t tail() const { return csum() ? jbd2::kBlockTail : 0u; }
@@ -292,7 +311,7 @@ private:
     // --- Where the journal is ---
 
     // The disk block of a journal block, 0: none. n receives how many follow each other from there.
-    uint32_t disk_block(uint32_t pos, uint32_t* n = nullptr) const {
+    uint64_t disk_block(uint32_t pos, uint32_t* n = nullptr) const {
         size_t lo = 0, hi = runs_.size();
         while (lo < hi) {
             const size_t mid = lo + (hi - lo) / 2u;
@@ -304,15 +323,15 @@ private:
         if (n) *n = runs_[lo].n - in;
         return runs_[lo].blk + in;
     }
-    bool is_own(uint32_t blk) const {
-        for (const Run& r : runs_) if (blk - r.blk < r.n) return true;
+    bool is_own(uint64_t blk) const {
+        for (const Run& r : runs_) if (blk >= r.blk && blk - r.blk < r.n) return true;
         return false;
     }
 
     const char* open(uint32_t ino) {
         static constexpr const char* kDamaged = "its journal is damaged";
         uint8_t raw[128];
-        uint32_t blk = 0;
+        uint64_t blk = 0;
         if (!fs_->read_inode(ino, raw) || !fs_->get_inode_block(raw, 0, blk)) return "its journal cannot be read";
         if (blk == 0 || blk >= fs_->blocks_count || !super_.resize(bs_)) return kDamaged;
         if (!fs_->blk_io_home(false, blk, super_.data())) return "its journal cannot be read";
@@ -369,7 +388,7 @@ private:
     const uint8_t* log_read(uint32_t pos) {
         if (pos < window_ || pos - window_ >= window_n_) {
             uint32_t n = 0;
-            const uint32_t blk = disk_block(pos, &n);
+            const uint64_t blk = disk_block(pos, &n);
             if (n > fs_->run_blocks()) n = fs_->run_blocks();
             window_n_ = 0;
             if (!blk || !fs_->blk_read_run(blk, n)) return nullptr;
@@ -418,7 +437,7 @@ private:
         head_ = start_ ? start_ : first_;
         if (!start_) return nullptr;
         usr::Vec<Logged> blocks;
-        usr::Vec<uint32_t> revoked;
+        usr::Vec<uint64_t> revoked;
         usr::Vec<uint8_t> desc;
         if (!desc.resize(bs_)) return "no memory for its journal";
         const uint32_t tag_size = jbd2::tag_bytes(incompat_), entry = incompat_ & jbd2::kIncompat64Bit ? 8u : 4u;
@@ -438,9 +457,10 @@ private:
                 if (csum_v1_) crc_v1 = crc32_be(crc_v1, b, bs_);
                 for (uint32_t at = jbd2::kHdrSize; left && at + tag_size <= bs_ - tail();) {
                     const uint8_t* tag = b + at;
-                    const uint32_t flags = rd_be16(tag + jbd2::kTagFlags), blk = rd_be32(tag + jbd2::kTagBlock);
-                    const bool high = (incompat_ & jbd2::kIncompat64Bit) && rd_be32(tag + jbd2::kTagBlockHigh);
-                    bad = bad || high || blk >= fs_->blocks_count || is_own(blk);
+                    const uint32_t flags = rd_be16(tag + jbd2::kTagFlags);
+                    uint64_t blk = rd_be32(tag + jbd2::kTagBlock);
+                    if (incompat_ & jbd2::kIncompat64Bit) blk |= static_cast<uint64_t>(rd_be32(tag + jbd2::kTagBlockHigh)) << 32;
+                    bad = bad || blk >= fs_->blocks_count || is_own(blk);
                     if (!bad && (csum() || csum_v1_)) {
                         const uint8_t* data = log_read(pos);
                         if (!data) return kUnreadable;
@@ -456,8 +476,10 @@ private:
             } else if (type == jbd2::kRevoke) {
                 const uint32_t bytes = rd_be32(b + jbd2::kRevokeCount);
                 bad = bad || bytes > bs_ - tail() || (csum() && block_csum(b, bs_ - jbd2::kBlockTail) != rd_be32(b + bs_ - jbd2::kBlockTail));
-                for (uint32_t at = jbd2::kRevokeHdrSize; !bad && at + entry <= bytes; at += entry)
-                    if (entry == 4u || rd_be32(b + at) == 0) (void)revoked.push(rd_be32(b + at + entry - 4u));
+                for (uint32_t at = jbd2::kRevokeHdrSize; !bad && at + entry <= bytes; at += entry) {
+                    const uint64_t rblk = entry == 8u ? rd_be64(b + at) : static_cast<uint64_t>(rd_be32(b + at));
+                    (void)revoked.push(rblk);
+                }
             } else if (type == jbd2::kCommit) {
                 const uint64_t time = rd_be64(b + jbd2::kCommitSec);
                 if (bad || !commit_valid(b, crc_v1)) {
@@ -466,7 +488,7 @@ private:
                     break;
                 }
                 if (blocks.failed() || revoked.failed()) return "no memory for its journal";
-                for (const uint32_t blk : revoked) if (JournalBlock* e = map_.find(blk)) e->log = 0;
+                for (const uint64_t blk : revoked) if (JournalBlock* e = map_.find(blk)) e->log = 0;
                 for (const Logged& l : blocks) {
                     JournalBlock* e = map_.get(l.blk);
                     if (!e) return "no memory for its journal";
@@ -483,35 +505,97 @@ private:
                 break;
             }
         }
-        const bool fast = (incompat_ & jbd2::kIncompatFastCommit) && has_fast_commit();
+        const char* fc_err = nullptr;
+        if (!damaged && (incompat_ & jbd2::kIncompatFastCommit)) fc_err = scan_fast_commits();
         window_n_ = 0;
-        return damaged ? "a transaction in its journal is damaged" : fast ? "its journal has fast commits, which only Linux and e2fsck replay" : nullptr;
+        return damaged ? "a transaction in its journal is damaged" : fc_err;
     }
 
-    // Whether a complete fast commit follows the last transaction
-    bool has_fast_commit() {
-        uint32_t crc = 0;
-        for (uint32_t pos = last_ + 1u; pos < len_; ++pos) {
-            const uint8_t* b = log_read(pos);
-            if (!b) return false;
-            for (uint32_t at = 0; at + jbd2::kFcTagSize <= bs_;) {
-                const uint8_t* value = b + at + jbd2::kFcTagSize;
-                const uint32_t tag = rd_le16(b + at), n = rd_le16(b + at + 2u);
-                if (n > bs_ - at - jbd2::kFcTagSize || tag == 0 || tag > jbd2::kFcHead) return false;
-                const bool first = pos == last_ + 1u && at == 0;
-                if (first && (tag != jbd2::kFcHead || n < 8u || rd_le32(value + 4) != sequence_)) return false;
-                if (tag == jbd2::kFcTail) return n >= 8u && rd_le32(value) == sequence_ && usr::crc32c(crc, b + at, jbd2::kFcTagSize + 4u) == rd_le32(value + 4);
-                crc = usr::crc32c(crc, b + at, jbd2::kFcTagSize + n);
-                at += jbd2::kFcTagSize + n;
+    // Validates any complete fast-commit transactions following the standard journal and stages their TLVs in fc_ops_.
+    // Returns an error string only when a valid fast commit uses unsupported features/tags (forcing read-only).
+    const char* scan_fast_commits() {
+        fc_ops_.reset();
+        fc_buf_.reset();
+        uint32_t expected_seq = sequence_;
+        uint32_t pos = last_ + 1u;
+        while (pos < len_) {
+            uint32_t crc = 0;
+            usr::Vec<FcTlv> tx_ops;
+            usr::Vec<uint8_t> tx_buf;
+            bool started = false, finished = false, unsupported = false;
+            uint32_t cur = pos;
+            for (; cur < len_ && !finished; ++cur) {
+                const uint8_t* b = log_read(cur);
+                if (!b) return nullptr;
+                for (uint32_t at = 0; at + jbd2::kFcTagSize <= bs_;) {
+                    const uint32_t tag = rd_le16(b + at), n = rd_le16(b + at + 2u);
+                    if (n > bs_ - at - jbd2::kFcTagSize || tag == 0 || tag > jbd2::kFcHead) return nullptr;
+                    const uint8_t* value = b + at + jbd2::kFcTagSize;
+                    if (!started) {
+                        if (tag != jbd2::kFcHead || n < 8u || rd_le32(value + 4) != expected_seq) return nullptr;
+                        if (rd_le32(value) != 0u) unsupported = true; // unknown fast-commit feature flags
+                        started = true;
+                        crc = usr::crc32c(crc, b + at, jbd2::kFcTagSize + n);
+                        at += jbd2::kFcTagSize + n;
+                        continue;
+                    }
+                    if (tag == jbd2::kFcTail) {
+                        if (n < 8u || rd_le32(value) != expected_seq ||
+                            usr::crc32c(crc, b + at, jbd2::kFcTagSize + 4u) != rd_le32(value + 4)) {
+                            return nullptr;
+                        }
+                        finished = true;
+                        break;
+                    }
+                    if (tag != jbd2::kFcPad) {
+                        if (tag < jbd2::kFcAddRange || tag > jbd2::kFcInode) {
+                            unsupported = true;
+                        } else {
+                            const uint32_t base = static_cast<uint32_t>(tx_buf.size());
+                            if (!tx_buf.resize(base + n) || !tx_ops.push(FcTlv{static_cast<uint16_t>(tag), base, n})) {
+                                return "no memory for its journal";
+                            }
+                            if (n) __builtin_memcpy(tx_buf.data() + base, value, n);
+                        }
+                    }
+                    crc = usr::crc32c(crc, b + at, jbd2::kFcTagSize + n);
+                    at += jbd2::kFcTagSize + n;
+                }
             }
+            if (!finished) break;
+            if (unsupported) {
+                fc_ops_.reset();
+                fc_buf_.reset();
+                return "its journal has fast commits, which only Linux and e2fsck replay";
+            }
+            const uint32_t base = static_cast<uint32_t>(fc_buf_.size());
+            if (!fc_buf_.resize(base + tx_buf.size())) return "no memory for its journal";
+            if (!tx_buf.empty()) __builtin_memcpy(fc_buf_.data() + base, tx_buf.data(), tx_buf.size());
+            for (FcTlv t : tx_ops) {
+                t.off += base;
+                if (!fc_ops_.push(t)) return "no memory for its journal";
+            }
+            // Record even an empty HEAD+TAIL fast commit via a PAD sentinel so start() clears it.
+            if (tx_ops.empty() && !fc_ops_.push(FcTlv{jbd2::kFcPad, 0, 0})) return "no memory for its journal";
+            ++expected_seq;
+            pos = cur;
         }
-        return false;
+        sequence_ = expected_seq;
+        return nullptr;
+    }
+
+    bool replay_fast_commits() {
+        for (const FcTlv& t : fc_ops_) {
+            if (t.tag == jbd2::kFcPad) continue;
+            if (!fs_->replay_fc_tlv(t.tag, fc_buf_.data() + t.off, t.len)) return false;
+        }
+        return fs_->flush_super_and_gd(false) && fs_->flush_dirty_blocks_batched(false) && fs_->flush_device();
     }
 
     // --- Transfers of blocks that lie one after another in the buffer of the file system ---
 
     // Adds a disk block to the next transfer, with its data if it is a write.
-    bool stage(uint32_t blk, const uint8_t* data = nullptr) {
+    bool stage(uint64_t blk, const uint8_t* data = nullptr) {
         if (staged_ == fs_->run_blocks() && !send()) return false;
         if (data) __builtin_memcpy(fs_->run_buf + static_cast<size_t>(staged_) * bs_, data, bs_);
         ++staged_;
@@ -581,7 +665,7 @@ private:
         wr_be32(b + jbd2::kHdrSequence, sequence_);
     }
     bool put(uint32_t& pos, const uint8_t* data) {
-        const uint32_t blk = disk_block(pos);
+        const uint64_t blk = disk_block(pos);
         pos = next(pos);
         return stage(blk, data);
     }
@@ -593,7 +677,10 @@ private:
         for (size_t i = 0; i < revoked_.size();) {
             begin_block(b, jbd2::kRevoke);
             uint32_t at = jbd2::kRevokeHdrSize;
-            for (; i < revoked_.size() && at + entry <= bs_ - tail(); ++i, at += entry) wr_be32(b + at + entry - 4u, revoked_[i]);
+            for (; i < revoked_.size() && at + entry <= bs_ - tail(); ++i, at += entry) {
+                if (entry == 8u) wr_be64(b + at, revoked_[i]);
+                else wr_be32(b + at, static_cast<uint32_t>(revoked_[i]));
+            }
             wr_be32(b + jbd2::kRevokeCount, at);
             if (csum()) wr_be32(b + bs_ - jbd2::kBlockTail, block_csum(b, bs_ - jbd2::kBlockTail));
             if (!put(pos, b)) return false;
@@ -603,8 +690,7 @@ private:
 
     bool put_blocks(uint32_t& pos, usr::Vec<Logged>& blocks) {
         uint8_t* desc = scratch();
-        usr::Vec<uint8_t> copy;
-        if (!desc || !copy.resize(bs_)) return false;
+        if (!desc || !escape_buf_.resize(bs_)) return false;
         const uint32_t tag_size = jbd2::tag_bytes(incompat_);
         for (size_t i = 0; i < blocks.size();) {
             const uint32_t desc_pos = pos;
@@ -618,13 +704,14 @@ private:
                 if (!data) return false;
                 l.escaped = rd_be32(data) == jbd2::kMagic;
                 if (l.escaped) {
-                    __builtin_memcpy(copy.data(), data, bs_);
-                    wr_be32(copy.data(), 0);
-                    data = copy.data();
+                    __builtin_memcpy(escape_buf_.data(), data, bs_);
+                    wr_be32(escape_buf_.data(), 0);
+                    data = escape_buf_.data();
                 }
                 const bool first = at == jbd2::kHdrSize;
                 uint8_t* tag = desc + at;
-                wr_be32(tag + jbd2::kTagBlock, l.blk);
+                wr_be32(tag + jbd2::kTagBlock, static_cast<uint32_t>(l.blk));
+                if (incompat_ & jbd2::kIncompat64Bit) wr_be32(tag + jbd2::kTagBlockHigh, static_cast<uint32_t>(l.blk >> 32));
                 wr_be16(tag + jbd2::kTagFlags, static_cast<uint16_t>((l.escaped ? jbd2::kFlagEscape : 0u) | (first ? 0u : jbd2::kFlagSameUuid) |
                                                                     (i + 1u == end ? jbd2::kFlagLastTag : 0u)));
                 if (csum()) wr_be32(tag + jbd2::kTagCsum32, data_csum(data, sequence_));
@@ -654,20 +741,21 @@ private:
 
     Fs* fs_ = nullptr;
     uint32_t bs_ = 0;
-    bool usable_ = false, active_ = false, version1_ = false, csum_v1_ = false;
+    bool usable_ = false, active_ = false, version1_ = false, csum_v1_ = false, fc_replayed_ = false;
     uint32_t incompat_ = 0, seed_ = 0;
     uint32_t first_ = 0, last_ = 0, len_ = 0; // the log is from first_ up to last_, fast commits follow
     uint32_t start_ = 0;                      // where load() found the log
     uint32_t head_ = 0, used_ = 0;            // the next transaction goes to head_, used_ blocks before it are in use
     uint32_t sequence_ = 0;                   // of the running transaction
-    usr::Vec<uint8_t> super_, scratch_;
+    usr::Vec<uint8_t> super_, scratch_, escape_buf_, fc_buf_;
+    usr::Vec<FcTlv> fc_ops_;
     usr::Vec<Run> runs_;
     uint32_t window_ = 0, window_n_ = 0;      // what log_read() has in the buffer
     usr::Vec<Range> pieces_;
     uint32_t staged_ = 0;
 
     JournalMap map_;
-    usr::Vec<uint32_t> running_, revoked_;    // may name blocks that have left the transaction, or the log
+    usr::Vec<uint64_t> running_, revoked_;    // may name blocks that have left the transaction, or the log
     usr::Vec<Range> freed_;
     uint32_t pending_ = 0;                    // blocks in freed_
     uint32_t limit_ = 0;

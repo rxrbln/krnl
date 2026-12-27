@@ -83,7 +83,14 @@ constexpr uint32_t kCommitHdrSize  = 64;
 // Fast commits of ext4, behind the log: little-endian tags of 16 bit type and length
 constexpr uint32_t kFcDefaultBlocks = 256;
 constexpr uint32_t kFcTagSize       = 4;
-constexpr uint16_t kFcTail          = 8; // sequence, CRC32C
-constexpr uint16_t kFcHead          = 9; // features, sequence
+constexpr uint16_t kFcAddRange      = 1; // ino (4) + ext4_extent (12)
+constexpr uint16_t kFcDelRange      = 2; // ino (4) + lblk (4) + len (4)
+constexpr uint16_t kFcCreat         = 3; // parent_ino (4) + ino (4) + name
+constexpr uint16_t kFcLink          = 4; // parent_ino (4) + ino (4) + name
+constexpr uint16_t kFcUnlink        = 5; // parent_ino (4) + ino (4) + name
+constexpr uint16_t kFcInode         = 6; // ino (4) + raw inode bytes
+constexpr uint16_t kFcPad           = 7; // padding bytes
+constexpr uint16_t kFcTail          = 8; // sequence (4) + CRC32C (4)
+constexpr uint16_t kFcHead          = 9; // features (4) + sequence (4)
 
 } // namespace jbd2

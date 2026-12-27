@@ -83,6 +83,8 @@ constexpr uint32_t kSbDefaultMountOpts = 256;
 constexpr uint32_t kSbFirstMetaBg      = 260;
 constexpr uint32_t kSbMkfsTime         = 264;
 constexpr uint32_t kSbBlocksCountHi    = 336; // with kIncompat64Bit
+constexpr uint32_t kSbRBlocksCountHi   = 340; // with kIncompat64Bit
+constexpr uint32_t kSbFreeBlocksCountHi = 344; // with kIncompat64Bit
 constexpr uint32_t kSbMinExtraIsize    = 348; // 16 bit
 constexpr uint32_t kSbWantExtraIsize   = 350; // 16 bit
 constexpr uint32_t kSbFlags            = 352;
@@ -111,6 +113,7 @@ constexpr uint32_t kIncompatExtents     = 0x0040u;
 constexpr uint32_t kIncompat64Bit       = 0x0080u;
 constexpr uint32_t kIncompatFlexBg      = 0x0200u;
 constexpr uint32_t kIncompatCsumSeed    = 0x2000u;
+constexpr uint32_t kIncompatInlineData  = 0x8000u;
 
 constexpr uint32_t kRoCompatSparseSuper = 0x0001u;
 constexpr uint32_t kRoCompatLargeFile   = 0x0002u;
@@ -136,6 +139,12 @@ constexpr uint32_t kGdBlockBitmapCsumLo = 24; // 16 bit
 constexpr uint32_t kGdInodeBitmapCsumLo = 26; // 16 bit
 constexpr uint32_t kGdItableUnusedLo    = 28; // 16 bit
 constexpr uint32_t kGdChecksum          = 30; // 16 bit
+constexpr uint32_t kGdBlockBitmapHi     = 32; // 32 bit (64-bit desc)
+constexpr uint32_t kGdInodeBitmapHi     = 36; // 32 bit (64-bit desc)
+constexpr uint32_t kGdInodeTableHi      = 40; // 32 bit (64-bit desc)
+constexpr uint32_t kGdFreeBlocksCountHi = 44; // 16 bit (64-bit desc)
+constexpr uint32_t kGdFreeInodesCountHi = 46; // 16 bit (64-bit desc)
+constexpr uint32_t kGdUsedDirsCountHi   = 48; // 16 bit (64-bit desc)
 constexpr uint32_t kGdBlockBitmapCsumHi = 56; // 16 bit (64-bit desc)
 constexpr uint32_t kGdInodeBitmapCsumHi = 58; // 16 bit (64-bit desc)
 constexpr uint32_t kGdItableUnusedHi    = 60; // 16 bit (64-bit desc)
@@ -162,10 +171,16 @@ constexpr uint32_t kInoBlock       = 40;  // kNBlocks x 32 bit block pointers, o
 constexpr uint32_t kInoGeneration  = 100;
 constexpr uint32_t kInoFileAcl     = 104;
 constexpr uint32_t kInoSizeHigh    = 108;
+constexpr uint32_t kInoBlocksHi    = 116; // 16 bit (osd2.linux2.l_i_blocks_high)
+constexpr uint32_t kInoFileAclHi   = 118; // 16 bit (osd2.linux2.l_i_file_acl_high)
 constexpr uint32_t kInoChecksumLo  = 124; // 16 bit
 constexpr uint32_t kInoExtraIsize  = 128; // 16 bit, inodes larger than 128 bytes
 constexpr uint32_t kInoChecksumHi  = 130; // 16 bit, with kRoCompatMetadataCsum
-constexpr uint32_t kInoCrtime      = 144;
+constexpr uint32_t kInoCtimeExtra  = 132; // 32 bit: bits [1:0] epoch, [31:2] nsec
+constexpr uint32_t kInoMtimeExtra  = 136; // 32 bit
+constexpr uint32_t kInoAtimeExtra  = 140; // 32 bit
+constexpr uint32_t kInoCrtime      = 144; // 32 bit
+constexpr uint32_t kInoCrtimeExtra = 148; // 32 bit
 
 constexpr uint32_t kNDirBlocks   = 12u;
 constexpr uint32_t kIndBlock     = 12u;
@@ -175,7 +190,9 @@ constexpr uint32_t kNBlocks      = 15u;
 constexpr uint32_t kFastSymlinkMax = kNBlocks * 4u; // inline target bytes in i_block
 
 constexpr uint32_t kIndexFl      = 0x00001000u;
+constexpr uint32_t kHugeFileFl   = 0x00040000u;
 constexpr uint32_t kExtentsFl    = 0x00080000u;
+constexpr uint32_t kInlineDataFl = 0x10000000u;
 
 // i_mode file types
 constexpr uint16_t kSIfmt  = 0xF000u;
@@ -229,6 +246,55 @@ constexpr uint16_t kExtInitMaxLen  = 32768u; // larger ee_len marks an uninitial
 // Block of the orphan file: inode numbers up to a tail of magic and checksum
 constexpr uint32_t kOrphanMagic      = 0x0B10CA04u;
 constexpr uint32_t kOrphanTail       = 8;
+
+// HTree directory index (EXT4_INDEX_FL)
+constexpr uint8_t  kDxHashLegacy         = 0u;
+constexpr uint8_t  kDxHashHalfMd4        = 1u;
+constexpr uint8_t  kDxHashTea            = 2u;
+constexpr uint8_t  kDxHashLegacyUnsigned = 3u;
+constexpr uint8_t  kDxHashHalfMd4Unsigned = 4u;
+constexpr uint8_t  kDxHashTeaUnsigned    = 5u;
+constexpr uint32_t kDxRootInfoOff        = 24u;
+constexpr uint32_t kDxRootInfoLen        = 8u;
+constexpr uint32_t kDxRootEntriesOff     = 32u;
+constexpr uint32_t kDxNodeEntriesOff     = 8u;
+constexpr uint32_t kDxEntrySize          = 8u;
+constexpr uint32_t kDxTailSize           = 8u; // dt_reserved (4) + dt_checksum (4)
+
+// Extended attributes (inline in inode tail and external i_file_acl block)
+constexpr uint32_t kXattrMagic           = 0xEA020000u;
+constexpr uint32_t kXattrHdrMagic        = 0u;
+constexpr uint32_t kXattrHdrRefcount     = 4u;
+constexpr uint32_t kXattrHdrBlocks       = 8u;
+constexpr uint32_t kXattrHdrHash         = 12u;
+constexpr uint32_t kXattrHdrChecksum     = 16u;
+constexpr uint32_t kXattrHdrSize         = 32u;
+constexpr uint32_t kXattrEntNameLen      = 0u;
+constexpr uint32_t kXattrEntNameIdx      = 1u;
+constexpr uint32_t kXattrEntValOffs      = 2u;
+constexpr uint32_t kXattrEntValInum      = 4u;
+constexpr uint32_t kXattrEntValSize      = 8u;
+constexpr uint32_t kXattrEntHash         = 12u;
+constexpr uint32_t kXattrEntName         = 16u;
+constexpr uint8_t  kXattrIdxUser         = 1u;
+constexpr uint8_t  kXattrIdxPosixAclAcc  = 2u;
+constexpr uint8_t  kXattrIdxPosixAclDef  = 3u;
+constexpr uint8_t  kXattrIdxTrusted      = 4u;
+constexpr uint8_t  kXattrIdxSecurity     = 6u;
+constexpr uint8_t  kXattrIdxSystem       = 7u;
+
+// Encode/decode ext4 extra 32-bit timestamp field (bits [1:0] = high epoch bits, bits [31:2] = nsec)
+constexpr uint32_t encode_extra_time(int64_t sec, uint32_t nsec) {
+    const uint32_t epoch = static_cast<uint32_t>((static_cast<uint64_t>(sec - static_cast<int32_t>(sec)) >> 32) & 3u);
+    return ((nsec < 1000000000u ? nsec : 999999999u) << 2) | epoch;
+}
+constexpr int64_t decode_extra_sec(uint32_t lo, uint32_t extra) {
+    return static_cast<int64_t>(static_cast<int32_t>(lo)) + (static_cast<int64_t>(extra & 3u) << 32);
+}
+constexpr uint32_t decode_extra_nsec(uint32_t extra) {
+    const uint32_t ns = extra >> 2;
+    return ns < 1000000000u ? ns : 0u;
+}
 
 // With sparse_super only groups 0, 1 and powers of 3, 5 and 7 hold superblock and descriptor backups.
 constexpr bool group_has_super(uint32_t group, bool sparse_super) {

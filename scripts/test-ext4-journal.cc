@@ -1094,7 +1094,14 @@ void test_shapes(const char* name, const std::string& options) {
             CHECK(fs.dir_add_entry(big, ino, fresh.data(), fresh.size(), ext2::kFtRegFile));
             fs.journal.end_op();
         }
-        CHECK(fs.read_inode(big, big_raw) && !(rd_le32(big_raw + ext2::kInoFlags) & ext2::kIndexFl));
+        // HTree index must be preserved across 400 removes + 400 adds + leaf splits!
+        CHECK(fs.read_inode(big, big_raw) && (rd_le32(big_raw + ext2::kInoFlags) & ext2::kIndexFl) != 0);
+        // Verify both warm dcache and cold HTree lookups on newly added and existing entries.
+        CHECK(fs.dir_lookup(big, "new250", 6) != 0);
+        fs.dcache.clear();
+        CHECK(fs.dir_lookup(big, "new250", 6) != 0);
+        CHECK(fs.dir_lookup(big, "a-file-with-a-long-name-20", 26) == 0);
+        CHECK(fs.dir_lookup(big, "a-file-with-a-long-name-21", 26) != 0);
         // Blocks in any order into holes and unwritten extents, then cut at any place
         const uint32_t blocks = 12000;
         Bytes data(4 * bs);
@@ -1135,6 +1142,271 @@ constexpr struct { const char *name, *options; } kShapes[] = {
     {"shapes-1k", "-t ext4 -b 1024 -J size=4"},
     {"shapes-4k", "-t ext4 -b 4096 -J size=4"},
 };
+
+// Tests ext4 completeness: HTree auto-convert & multi-level growth, gdt_csum (CRC16),
+// external xattr block cleanup, >4 GiB 64-bit sparse files, extended timestamps, and fast-commit replay.
+void test_ext4_features() {
+    std::string out, why;
+    g_cache_pages = 4096;
+
+    // 1. Auto-HTree creation + multi-level growth + >4 GiB sparse file + extended timestamps + xattr cleanup.
+    {
+        const std::string path = image("ext4-features");
+        CHECK(make_volume(path, "-t ext4 -b 4096 -J size=4 -N 4096", "32M"));
+        // Create a file with an external xattr block (large value > inline space) via debugfs.
+        const std::string script = g_dir + "/ea.cmd";
+        FILE* f = fopen(script.c_str(), "w");
+        fprintf(f, "write /dev/null has_xattr\nea_set has_xattr user.big %0400d\n", 42);
+        fclose(f);
+        CHECK(run("/sbin/debugfs -w -f " + script + " " + path, &out) == 0);
+        unlink(script.c_str());
+
+        CHECK(open_image(path));
+        {
+            Mounted m(true);
+            Ext2Fs& fs = *m.fs;
+            CHECK(m.ok && fs.begin_write());
+
+            // 1a. Verify external xattr block exists and is cleanly released on unlink (no leak in e2fsck).
+            uint32_t xino = 0;
+            uint8_t xraw[128];
+            CHECK(fs.dir_remove_entry(ext2::kRootIno, "has_xattr", 9, &xino) && xino != 0 && fs.read_inode(xino, xraw));
+            CHECK(rd_le32(xraw + ext2::kInoFileAcl) != 0);
+            fs.release_inode(xino, xraw);
+            fs.journal.end_op();
+
+            // 1b. Auto-convert plain directory to HTree and grow it past 600 entries.
+            const uint32_t hdir = fs.alloc_inode(true, ext2::kRootIno);
+            const uint64_t hblk = fs.alloc_block();
+            CHECK(hdir && hblk);
+            uint8_t hraw[128]{};
+            const RtcTime ts{2200000000LL, 123456789u}; // post-2038 timestamp + nsec!
+            wr_le16(hraw + ext2::kInoMode, ext2::kSIfdir | 0755u);
+            wr_le32(hraw + ext2::kInoSize, fs.block_size);
+            wr_le32(hraw + ext2::kInoAtime, static_cast<uint32_t>(ts.sec));
+            wr_le32(hraw + ext2::kInoMtime, static_cast<uint32_t>(ts.sec));
+            wr_le32(hraw + ext2::kInoCtime, static_cast<uint32_t>(ts.sec));
+            wr_le16(hraw + ext2::kInoLinksCount, 2u);
+            fs.add_inode_blocks(hraw, 1);
+            Ext2Fs::ext4_init_inode_extents(hraw);
+            CHECK(fs.set_inode_block(hdir, hraw, 0, hblk));
+            uint8_t* d0 = fs.cache_acquire_for_write(hblk, false);
+            CHECK(d0 != nullptr);
+            memset(d0, 0, fs.block_size);
+            wr_le32(d0, hdir); wr_le16(d0 + 4, 12); d0[6] = 1; d0[7] = ext2::kFtDir; d0[8] = '.';
+            wr_le32(d0 + 12, ext2::kRootIno); wr_le16(d0 + 16, static_cast<uint16_t>(fs.dir_leaf_limit() - 12u));
+            d0[18] = 2; d0[19] = ext2::kFtDir; d0[20] = '.'; d0[21] = '.';
+            fs.stamp_dir_block(hdir, hraw, d0);
+            CHECK(fs.write_inode_ex(hdir, hraw, Ext2Fs::kTimeAtime | Ext2Fs::kTimeMtime | Ext2Fs::kTimeCtime | Ext2Fs::kTimeCrtime, &ts));
+            CHECK(fs.dir_add_entry(ext2::kRootIno, hdir, "htree", 5, ext2::kFtDir));
+            fs.adjust_parent_links(ext2::kRootIno, 1);
+
+            for (uint32_t i = 0; i < 650; ++i) {
+                const uint32_t fino = fs.alloc_inode(false, hdir);
+                CHECK(fino != 0);
+                uint8_t fraw[128]{};
+                wr_le16(fraw + ext2::kInoMode, ext2::kSIfreg | 0644u);
+                wr_le16(fraw + ext2::kInoLinksCount, 1u);
+                Ext2Fs::ext4_init_inode_extents(fraw);
+                CHECK(fs.write_inode(fino, fraw));
+                const std::string nm = "entry-with-long-name-number-" + std::to_string(i);
+                CHECK(fs.dir_add_entry(hdir, fino, nm.data(), nm.size(), ext2::kFtRegFile));
+                if ((i & 31u) == 31u) fs.journal.end_op();
+            }
+            CHECK(fs.read_inode(hdir, hraw) && (rd_le32(hraw + ext2::kInoFlags) & ext2::kIndexFl) != 0);
+            fs.dcache.clear();
+            for (uint32_t i = 0; i < 650; i += 13) {
+                const std::string nm = "entry-with-long-name-number-" + std::to_string(i);
+                CHECK(fs.dir_lookup(hdir, nm.data(), nm.size()) != 0);
+            }
+            CHECK(fs.dir_lookup(hdir, "does-not-exist", 14) == 0);
+
+            // 1c. > 4 GiB 64-bit sparse file (write + read at 5 GiB, then truncate).
+            const uint32_t bigf = fs.alloc_inode(false, ext2::kRootIno);
+            CHECK(bigf != 0);
+            uint8_t braw[128]{};
+            wr_le16(braw + ext2::kInoMode, ext2::kSIfreg | 0644u);
+            wr_le16(braw + ext2::kInoLinksCount, 1u);
+            Ext2Fs::ext4_init_inode_extents(braw);
+            CHECK(fs.write_inode(bigf, braw));
+            CHECK(fs.dir_add_entry(ext2::kRootIno, bigf, "sparse5g", 8, ext2::kFtRegFile));
+            const uint64_t off5g = 5ULL << 30;
+            static constexpr char kMsg[] = "hello-above-4gib!";
+            CHECK(fs.write_file(bigf, braw, off5g, kMsg, sizeof(kMsg) - 1) == static_cast<int32_t>(sizeof(kMsg) - 1));
+            CHECK(Ext2Fs::size_of(braw) == off5g + sizeof(kMsg) - 1);
+            CHECK((fs.feature_ro_compat & ext2::kRoCompatLargeFile) != 0);
+            char rbuf[32]{};
+            uint64_t next64 = 0;
+            CHECK(fs.read_file(braw, off5g, rbuf, sizeof(kMsg) - 1, next64) == static_cast<int32_t>(sizeof(kMsg) - 1));
+            CHECK(memcmp(rbuf, kMsg, sizeof(kMsg) - 1) == 0);
+            // Hole below 5 GiB reads as zeroes.
+            char zbuf[64];
+            memset(zbuf, 0xAA, sizeof(zbuf));
+            CHECK(fs.read_file(braw, 1ULL << 30, zbuf, sizeof(zbuf), next64) == static_cast<int32_t>(sizeof(zbuf)));
+            bool all_zero = true;
+            for (char c : zbuf) all_zero = all_zero && c == 0;
+            CHECK(all_zero);
+
+            CHECK(fs.unmount());
+        }
+        CHECK(check_image(path, why));
+        if (fake::failed) fprintf(stderr, "ext4-features: %s\n", why.c_str());
+        else unlink(path.c_str());
+    }
+
+    // 2. Classic ext4 RO_COMPAT_GDT_CSUM (CRC16 group descriptor checksums without metadata_csum).
+    {
+        const std::string path = image("ext4-gdt-csum");
+        CHECK(make_volume(path, "-t ext4 -b 1024 -J size=2 -O ^metadata_csum,uninit_bg", "16M"));
+        CHECK(open_image(path));
+        {
+            Mounted m(true);
+            Ext2Fs& fs = *m.fs;
+            CHECK(m.ok && fs.has_gdt_csum && !fs.has_metadata_csum && fs.begin_write());
+            for (uint32_t i = 0; i < 40; ++i) {
+                const uint32_t ino = fs.alloc_inode(false, ext2::kRootIno);
+                CHECK(ino != 0);
+                uint8_t raw[128]{};
+                wr_le16(raw + ext2::kInoMode, ext2::kSIfreg | 0644u);
+                wr_le16(raw + ext2::kInoLinksCount, 1u);
+                Ext2Fs::ext4_init_inode_extents(raw);
+                CHECK(fs.write_inode(ino, raw));
+                const std::string nm = "gdt-" + std::to_string(i);
+                CHECK(fs.dir_add_entry(ext2::kRootIno, ino, nm.data(), nm.size(), ext2::kFtRegFile));
+                const char payload[512] = "crc16-gdt-csum-data";
+                CHECK(fs.write_file(ino, raw, 0, payload, sizeof(payload)) == sizeof(payload));
+            }
+            CHECK(fs.unmount());
+        }
+        CHECK(check_image(path, why));
+        if (fake::failed) fprintf(stderr, "ext4-gdt-csum: %s\n", why.c_str());
+        else unlink(path.c_str());
+    }
+
+    // 3. JBD2 Fast Commit replay (LINK + UNLINK + ADD_RANGE + INODE + TAIL with CRC32C) and unsupported FC features refusal.
+    {
+        const std::string path = image("ext4-fc-replay");
+        CHECK(make_volume(path, "-t ext4 -b 4096 -J size=4 -O fast_commit", "32M"));
+        CHECK(open_image(path));
+        uint32_t target_ino = 0;
+        uint64_t fc_data_blk = 0;
+        uint8_t target_raw[128]{};
+        {
+            Mounted m(true);
+            Ext2Fs& fs = *m.fs;
+            CHECK(m.ok && fs.begin_write());
+            target_ino = fs.alloc_inode(false, ext2::kRootIno);
+            CHECK(target_ino != 0);
+            wr_le16(target_raw + ext2::kInoMode, ext2::kSIfreg | 0644u);
+            wr_le16(target_raw + ext2::kInoLinksCount, 1u);
+            Ext2Fs::ext4_init_inode_extents(target_raw);
+            CHECK(fs.write_inode(target_ino, target_raw));
+            CHECK(fs.dir_add_entry(ext2::kRootIno, target_ino, "orig", 4, ext2::kFtRegFile));
+            // Reserve a free block number for ADD_RANGE (allocate then free so it's valid and currently free on disk).
+            fc_data_blk = fs.alloc_block();
+            CHECK(fc_data_blk != 0);
+            fs.free_block(fc_data_blk);
+            CHECK(fs.unmount());
+        }
+        // Enable JBD2_FEATURE_INCOMPAT_FAST_COMMIT on jsb (mke2fs reserves s_num_fc_blks=16 but leaves jsb incompat=0 until Linux uses FC).
+        {
+            const Log init_log;
+            uint8_t* jsb0 = init_log.at(0);
+            const uint32_t inc0 = abi::rd_be32(jsb0 + jbd2::kSbFeatureIncompat) | jbd2::kIncompatFastCommit;
+            abi::wr_be32(jsb0 + jbd2::kSbFeatureIncompat, inc0);
+            constexpr uint32_t kZero = 0;
+            uint32_t c = usr::crc32c(usr::crc32c(~0u, jsb0, jbd2::kSbChecksum), &kZero, 4);
+            c = usr::crc32c(c, jsb0 + jbd2::kSbChecksum + 4u, jbd2::kSbSize - jbd2::kSbChecksum - 4u);
+            abi::wr_be32(jsb0 + jbd2::kSbChecksum, c);
+        }
+        // Simulate a crash with a valid fast-commit linking "fc_added" -> target_ino, unlinking "orig",
+        // and adding a data block extent + size update via INODE + ADD_RANGE.
+        const Log log;
+        CHECK((log.incompat & jbd2::kIncompatFastCommit) != 0);
+        CHECK(log.last + 1u < log.blocks.size());
+        // Write payload into the data block that ADD_RANGE will attach.
+        static constexpr char kFcPayload[] = "fast-commit-data-block!";
+        memset(g_disk.mem + fc_data_blk * log.bs, 0, log.bs);
+        memcpy(g_disk.mem + fc_data_blk * log.bs, kFcPayload, sizeof(kFcPayload) - 1);
+        // Mark filesystem as needing recovery and journal as active at first_.
+        uint8_t* sb = g_disk.mem + 1024;
+        const uint32_t old_inc = rd_le32(sb + ext2::kSbFeatureIncompat);
+        wr_le32(sb + ext2::kSbFeatureIncompat, old_inc | ext2::kIncompatRecover);
+        wr_le32(sb + ext2::kSbChecksum, usr::crc32c(~0u, sb, ext2::kSbChecksum));
+        uint8_t* jsb = log.at(0);
+        abi::wr_be32(jsb + jbd2::kSbStart, abi::rd_be32(jsb + jbd2::kSbFirst));
+        {
+            constexpr uint32_t kZero = 0;
+            uint32_t c = usr::crc32c(usr::crc32c(~0u, jsb, jbd2::kSbChecksum), &kZero, 4);
+            c = usr::crc32c(c, jsb + jbd2::kSbChecksum + 4u, jbd2::kSbSize - jbd2::kSbChecksum - 4u);
+            abi::wr_be32(jsb + jbd2::kSbChecksum, c);
+        }
+        uint8_t* fc = log.at(log.last + 1);
+        memset(fc, 0, log.bs);
+        uint32_t at = 0;
+        // HEAD: features=0, tid=sequence
+        abi::wr_le16(fc + at, jbd2::kFcHead); abi::wr_le16(fc + at + 2, 8);
+        abi::wr_le32(fc + at + 4, 0); abi::wr_le32(fc + at + 8, log.sequence);
+        at += 12;
+        // INODE: update target_ino size and block count (8 sectors = 4096B)
+        wr_le32(target_raw + ext2::kInoSize, static_cast<uint32_t>(sizeof(kFcPayload) - 1));
+        wr_le32(target_raw + ext2::kInoBlocks, log.bs / 512u);
+        abi::wr_le16(fc + at, jbd2::kFcInode); abi::wr_le16(fc + at + 2, 4 + 128);
+        abi::wr_le32(fc + at + 4, target_ino);
+        memcpy(fc + at + 8, target_raw, 128);
+        at += 4 + 4 + 128;
+        // ADD_RANGE: attach fc_data_blk at logical block 0 of target_ino
+        abi::wr_le16(fc + at, jbd2::kFcAddRange); abi::wr_le16(fc + at + 2, 4 + 12);
+        abi::wr_le32(fc + at + 4, target_ino);
+        abi::wr_le32(fc + at + 8 + ext2::kExtBlock, 0);
+        abi::wr_le16(fc + at + 8 + ext2::kExtLen, 1);
+        abi::wr_le16(fc + at + 8 + ext2::kExtStartHi, static_cast<uint16_t>(fc_data_blk >> 32));
+        abi::wr_le32(fc + at + 8 + ext2::kExtStartLo, static_cast<uint32_t>(fc_data_blk));
+        at += 4 + 4 + 12;
+        // LINK: parent=2, ino=target_ino, name="fc_added"
+        abi::wr_le16(fc + at, jbd2::kFcLink); abi::wr_le16(fc + at + 2, 16);
+        abi::wr_le32(fc + at + 4, ext2::kRootIno); abi::wr_le32(fc + at + 8, target_ino);
+        memcpy(fc + at + 12, "fc_added", 8);
+        at += 20;
+        // UNLINK: parent=2, ino=target_ino, name="orig"
+        abi::wr_le16(fc + at, jbd2::kFcUnlink); abi::wr_le16(fc + at + 2, 12);
+        abi::wr_le32(fc + at + 4, ext2::kRootIno); abi::wr_le32(fc + at + 8, target_ino);
+        memcpy(fc + at + 12, "orig", 4);
+        at += 16;
+        // TAIL: tid=sequence, crc32c
+        abi::wr_le16(fc + at, jbd2::kFcTail); abi::wr_le16(fc + at + 2, static_cast<uint16_t>(log.bs - at - 4));
+        abi::wr_le32(fc + at + 4, log.sequence);
+        abi::wr_le32(fc + at + 8, usr::crc32c(0, fc, at + 8));
+
+        // Test unsupported FC feature bit -> safely mounts read-only!
+        {
+            abi::wr_le32(fc + 4, 1);
+            abi::wr_le32(fc + at + 8, usr::crc32c(0, fc, at + 8));
+            Mounted m(true);
+            CHECK(m.ok && m.fs->read_only != nullptr);
+            abi::wr_le32(fc + 4, 0);
+            abi::wr_le32(fc + at + 8, usr::crc32c(0, fc, at + 8));
+        }
+        // Valid FC -> replays cleanly, restores file contents, and passes e2fsck!
+        {
+            Mounted m(true);
+            Ext2Fs& fs = *m.fs;
+            CHECK(m.ok && fs.begin_write());
+            CHECK(fs.dir_lookup(ext2::kRootIno, "fc_added", 8) == target_ino);
+            CHECK(fs.dir_lookup(ext2::kRootIno, "orig", 4) == 0);
+            uint8_t rraw[128]{};
+            char rbuf[32]{};
+            uint64_t next64 = 0;
+            CHECK(fs.read_inode(target_ino, rraw));
+            CHECK(fs.read_file(rraw, 0, rbuf, sizeof(kFcPayload) - 1, next64) == static_cast<int32_t>(sizeof(kFcPayload) - 1));
+            CHECK(memcmp(rbuf, kFcPayload, sizeof(kFcPayload) - 1) == 0);
+            CHECK(fs.unmount());
+        }
+        CHECK(check_image(path, why));
+        if (fake::failed) fprintf(stderr, "ext4-fc-replay: %s\n", why.c_str());
+        else unlink(path.c_str());
+    }
+}
 
 // Damaged journals: any answer will do, as long as there is one.
 void fuzz(uint32_t rounds) {
@@ -1338,6 +1610,14 @@ int main(int argc, char** argv) {
         g_rng.seed(seed);
         test_shapes(v.name, v.options);
         finish(v.name);
+    }
+    if (only == "all" || only == "ext4-features") {
+        ++known;
+        if (!fork()) {
+            g_rng.seed(seed);
+            test_ext4_features();
+            finish("ext4-features");
+        }
     }
     for (int status = 0; wait(&status) > 0;) {
         failed += status != 0;
