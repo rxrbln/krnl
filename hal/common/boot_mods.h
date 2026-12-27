@@ -19,6 +19,9 @@ extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
 extern const uint8_t g_mod_blk_srv_start[];
 extern const uint8_t g_mod_blk_srv_end[];
+#ifdef KRNL_IPW2200_FW
+extern const uint8_t g_mod_ipw2200_start[], g_mod_ipw2200_end[];
+#endif
 extern const uint8_t g_mod_net_srv_start[];
 extern const uint8_t g_mod_net_srv_end[];
 extern const uint8_t g_mod_tmpfs_srv_start[];
@@ -232,6 +235,9 @@ template <class Add> constexpr void each_boot_module(Add add) {
 #undef ADD_BT_FILE
     add("iwlwifi-7260-17.ucode", g_mod_iwlwifi_7260_start, g_mod_iwlwifi_7260_end);
     add("LICENCE.iwlwifi_firmware", g_mod_iwlwifi_licence_start, g_mod_iwlwifi_licence_end);
+#endif
+#ifdef KRNL_IPW2200_FW
+    add("ipw2200-bss.fw", g_mod_ipw2200_start, g_mod_ipw2200_end);
 #endif
     add("bt-srv",    g_mod_bt_srv_start,    g_mod_bt_srv_end);
     add("uvc-srv",   g_mod_uvc_srv_start,   g_mod_uvc_srv_end);

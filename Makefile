@@ -4542,6 +4542,20 @@ ifneq ($(strip $(SOF_CNL_FW)),)
 BOOT_TOOL_FLAGS += -DKRNL_SOF_CNL
 endif
 endif
+# Optional station firmware for Intel PRO/Wireless 2200BG and 2915ABG.
+# Stage an empty file when disabled so incremental builds drop stale firmware.
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+$(USER_DIR)/boot/ipw2200-bss.fw: FORCE
+	@mkdir -p $(dir $@)
+	@if [ -n "$(IPW2200_FW)" ]; then \
+		test -s "$(IPW2200_FW)" || { echo "Missing IPW2200_FW: $(IPW2200_FW)" >&2; exit 1; }; \
+		cmp -s "$(IPW2200_FW)" "$@" || cp "$(IPW2200_FW)" "$@"; \
+	elif [ ! -e "$@" ] || [ -s "$@" ]; then : > "$@"; fi
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/boot/ipw2200-bss.fw
+ifneq ($(strip $(IPW2200_FW)),)
+BOOT_TOOL_FLAGS += -DKRNL_IPW2200_FW
+endif
+endif
 $(BUILD_DIR)/hal/hal.o: private CXXFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/.interactive_mode

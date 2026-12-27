@@ -553,6 +553,27 @@ echo disconnect > /dev/net/wlan0/ctl
 After a failed or lost connection the station looks for the network again, after 2 s and then at intervals that double
 up to a minute, until `disconnect`; `auto_reconnect off` stops that.
 
+### Intel PRO/Wireless 2915ABG
+
+The 2915ABG and 2200BG use the ipw2200 driver and station firmware
+`ipw2200-bss.fw`. For an x86 or x86-64 PXE image, pass
+`IPW2200_FW=/absolute/path/to/ipw2200-bss.fw` to make. This embeds the
+file under `/boot` so the card can start before network storage is available.
+Omitting the option on a subsequent build removes the embedded firmware.
+The Latitude D800 test used the unmodified file from Debian's
+`firmware-ipw2x00` package, version 20250410-2.
+
+Check `/dev/net/wlan0/status` after issuing a scan. In `hw_diag`, `geo`
+is the EEPROM channel plan, `cq` gives the command read/write positions,
+`rq` gives the receive read/write positions and `fwerr` counts fatal and
+parity errors. The two command positions should agree after scan completion.
+
+On the D800 the 2915ABG reports some missed-beacon counts twice in
+the low bytes, followed by status bytes. The driver decodes these
+reports before applying the 24-beacon threshold. Firmware loss of
+association still triggers reconnect. Use the receive counters in
+section 5 to distinguish group traffic from unicast and replay drops.
+
 ### Atheros AR9280
 
 `ath9k` drives the PCI Express card `168c:002a` without firmware, at 2.4 and 5 GHz, with the rates of 802.11a/b/g/n.
