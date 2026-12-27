@@ -736,6 +736,11 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-r
 build/test-k7-regs
 rm -f build/test-k7-regs
 
+echo "=== Intel VT-d root and context tables (host) ==="
+g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -o build/test-vtd scripts/test-vtd.cc
+build/test-vtd
+rm -f build/test-vtd
+
 echo "=== x86 system clock from the cycle counters (host) ==="
 g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -pthread -o build/test-clock scripts/test-clock.cc
 build/test-clock
