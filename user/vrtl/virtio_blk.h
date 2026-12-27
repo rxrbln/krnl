@@ -31,6 +31,7 @@ private:
 
     int _fd;
     bool _read_only;
+    bool _discards;
     hw::VirtioBlkConfig _config{};
 };
 

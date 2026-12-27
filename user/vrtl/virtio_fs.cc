@@ -423,8 +423,8 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         FuseReadIn in{};
         return chain.get(kIn, in) ? read_directory(h.nodeid, in, h.opcode == kFuseReaddirplus, chain, written) : EINVAL;
     }
-    case kFuseFlush:
-    case kFuseFsyncdir: return 0;
+    case kFuseFlush: return 0;
+    case kFuseFsyncdir:
     case kFuseFsync: {
         FuseFsyncIn in{};
         if (!chain.get(kIn, in)) return EINVAL;
@@ -449,6 +449,9 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
     case 43u: { // FUSE_FALLOCATE
         struct { uint64_t fh, offset, length; uint32_t mode, pad; } in{};
         if (!chain.get(kIn, in)) return EINVAL;
+        constexpr uint64_t kMaxFallocate = 64ull << 20;
+        if (in.length == 0u || in.length > kMaxFallocate || in.offset > static_cast<uint64_t>(INT64_MAX) ||
+            in.length > static_cast<uint64_t>(INT64_MAX) - in.offset) return EINVAL;
         const ShareFilePtr f = file(in.fh);
         if (!f || f->fd < 0) return EBADF;
 #if defined(__linux__)

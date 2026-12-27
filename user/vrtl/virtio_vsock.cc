@@ -17,6 +17,7 @@ void VirtioVsock::reset() {
     Guard guard(_sockets_mutex);
     ++_resets;
     _sockets.reset();
+    _waker.wake();
 }
 
 // Both return whether there is more to do at once.
@@ -42,11 +43,18 @@ bool VirtioVsock::receive(Chain& chain) {
     Guard guard(q.mutex);
     const uint32_t limit = q.size;
     bool any = false;
+    bool stalled = false;
     for (uint32_t count = 0; count < limit && running() && _sockets.has_output() && q.pop(_vm, chain); ++count) {
+        if (chain.writable() < sizeof(hw::VirtioVsockHdr)) {
+            q.put(_vm, chain.head(), 0);
+            any = true;
+            continue;
+        }
         const size_t n = _sockets.output(chain);
         if (n) q.put(_vm, chain.head(), n), any = true;
         else {
             q.unpop(1);
+            stalled = true;
             break;
         }
     }
@@ -54,7 +62,7 @@ bool VirtioVsock::receive(Chain& chain) {
         q.publish(_vm);
         interrupt(kReceive);
     }
-    return running() && q.ask(_vm, true) && _sockets.has_output();
+    return !stalled && running() && q.ask(_vm, true) && _sockets.has_output();
 }
 
 void VirtioVsock::work() {

@@ -199,10 +199,16 @@ bool vscsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t 
 
     const uint8_t vresp = *reinterpret_cast<volatile uint8_t*>(&resp.response);
     const uint8_t scsi_st = *reinterpret_cast<volatile uint8_t*>(&resp.status);
+    const uint32_t resid = abi::le32_to_cpu(resp.resid);
     if (out_status) *out_status = scsi_st;
     if (vresp == 0u && scsi_st == kScsiStatusCheckCondition) hba->take_sense(resp.sense, abi::le32_to_cpu(resp.sense_len));
     if (vresp != 0u) return false; // Target absent / transport error
-    return (scsi_st == kScsiStatusGood);
+    if (scsi_st != kScsiStatusGood) return false;
+    // Block READ/WRITE commands (0x08, 0x0A, 0x28, 0x2A, 0x88, 0x8A) must not silently return partial data.
+    const uint8_t op = cdb[0];
+    const bool rw_cmd = (op == 0x08u || op == 0x0Au || op == 0x28u || op == 0x2Au || op == 0x88u || op == 0x8Au);
+    if (rw_cmd && resid != 0u) return false;
+    return true;
 }
 
 bool vscsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,

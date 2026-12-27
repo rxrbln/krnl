@@ -49,6 +49,7 @@ private:
     int read_directory(const Fid& fid, uint64_t from, uint32_t bytes, Writer& out);
     bool find(uint32_t number, HeldFid& out);
     int set(uint32_t number, const Fid& fid); // takes over the ID
+    int replace(uint32_t number, const Fid& fid); // atomically replaces an existing fid
     int clunk(uint32_t number);
     void clear();
 

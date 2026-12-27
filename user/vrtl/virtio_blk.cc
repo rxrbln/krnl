@@ -19,7 +19,7 @@ using namespace hw;
 
 namespace {
 
-constexpr uint32_t kMaxClear = 1u << 20; // sectors of one range
+constexpr uint32_t kMaxClear = 65536u; // 32 MiB max sectors per write-zeroes/discard request
 
 // Only a block device can discard: a file has no holes to make. No range at all tells whether the drive does.
 bool discard(int fd, const abi::BlkDiscardRange& range) {
@@ -31,7 +31,7 @@ bool discard(int fd, const abi::BlkDiscardRange& range) {
 
 VirtioBlk::VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only, bool discards, uint32_t queues)
     : VirtioWorkers(vm, {kVirtioPciVendor, kVirtioPciBlk, kVirtioIdBlk, 0x01, 0x00}, kVirtioBlkFSegMax | kVirtioBlkFFlush | kVirtioBlkFMultiQueue | (read_only ? kVirtioBlkFReadOnly : kVirtioBlkFWriteZeroes) | (discards ? kVirtioBlkFDiscard : 0u), queues, queues < 4u ? 4u : (queues > 8u ? 8u : queues)), _fd(fd),
-      _read_only(read_only) {
+      _read_only(read_only), _discards(discards) {
     _config.capacity = bytes / kVirtioBlkSector;
     _config.seg_max = Virtqueue::kMax - 2u; // header and status
     _config.num_queues = static_cast<uint16_t>(queues);
@@ -75,7 +75,10 @@ uint8_t VirtioBlk::transfer(const Chain& chain, bool in, uint64_t sector, size_t
     auto flush = [&]() -> bool {
         int idx = 0;
         while (idx < count) {
-            const ssize_t r = in ? preadv(_fd, iov + idx, count - idx, at) : pwritev(_fd, iov + idx, count - idx, at);
+            ssize_t r;
+            do {
+                r = in ? preadv(_fd, iov + idx, count - idx, at) : pwritev(_fd, iov + idx, count - idx, at);
+            } while (r < 0 && errno == EINTR);
             if (r <= 0) return false;
             at += r;
             size_t left = static_cast<size_t>(r);
@@ -105,7 +108,10 @@ uint8_t VirtioBlk::transfer(const Chain& chain, bool in, uint64_t sector, size_t
     size_t run_len = 0;
     auto flush = [&]() -> bool {
         while (run_len) {
-            const ssize_t done = in ? pread(_fd, run_ptr, run_len, at) : pwrite(_fd, run_ptr, run_len, at);
+            ssize_t done;
+            do {
+                done = in ? pread(_fd, run_ptr, run_len, at) : pwrite(_fd, run_ptr, run_len, at);
+            } while (done < 0 && errno == EINTR);
             if (done <= 0) return false;
             run_ptr += done, run_len -= static_cast<size_t>(done), at += done;
         }
@@ -127,14 +133,19 @@ uint8_t VirtioBlk::transfer(const Chain& chain, bool in, uint64_t sector, size_t
 uint8_t VirtioBlk::clear(const Chain& chain, bool discard) {
     alignas(4096) static constexpr uint8_t kZeroes[64 * 1024]{};
     VirtioBlkRange r{};
-    if (_read_only || !accepted(discard ? kVirtioBlkFDiscard : kVirtioBlkFWriteZeroes)) return kVirtioBlkUnsupported;
+    if (_read_only || (discard && !_discards) || !accepted(discard ? kVirtioBlkFDiscard : kVirtioBlkFWriteZeroes)) return kVirtioBlkUnsupported;
     if (chain.readable() != sizeof(VirtioBlkReqHdr) + sizeof(r) || !chain.get(sizeof(VirtioBlkReqHdr), r)) return kVirtioBlkIoError;
     size_t left = static_cast<size_t>(r.sectors) * kVirtioBlkSector;
     if (r.sectors > kMaxClear || !holds(r.sector, left)) return kVirtioBlkIoError;
     uint64_t to = r.sector * kVirtioBlkSector;
     if (discard) return vrtl::discard(_fd, {to, left}) ? kVirtioBlkOk : kVirtioBlkIoError;
-    for (ssize_t done = 0; left; left -= static_cast<size_t>(done), to += static_cast<uint64_t>(done))
-        if ((done = pwrite(_fd, kZeroes, left < sizeof(kZeroes) ? left : sizeof(kZeroes), static_cast<size_t>(to))) <= 0) return kVirtioBlkIoError;
+    for (ssize_t done = 0; left; left -= static_cast<size_t>(done), to += static_cast<uint64_t>(done)) {
+        if (!running()) return kVirtioBlkIoError;
+        do {
+            done = pwrite(_fd, kZeroes, left < sizeof(kZeroes) ? left : sizeof(kZeroes), static_cast<off_t>(to));
+        } while (done < 0 && errno == EINTR);
+        if (done <= 0) return kVirtioBlkIoError;
+    }
     return kVirtioBlkOk;
 }
 

@@ -104,6 +104,31 @@ int Virtio9p::set(uint32_t number, const Fid& fid) {
     return error;
 }
 
+int Virtio9p::replace(uint32_t number, const Fid& fid) {
+    Fid old{};
+    bool had_old = false;
+    int error = 0;
+    {
+        Guard guard(_mutex);
+        const auto it = _fids.find(number);
+        if (it != _fids.end()) {
+            old = it->second;
+            it->second = fid;
+            had_old = true;
+        } else if (_fids.size() >= kMaxFids) {
+            error = EMFILE;
+        } else {
+            _fids.emplace(number, fid);
+        }
+    }
+    if (error) {
+        _share->forget(fid.id);
+        return error;
+    }
+    if (had_old) _share->forget(old.id);
+    return 0;
+}
+
 int Virtio9p::clunk(uint32_t number) {
     Fid fid{};
     {
@@ -204,8 +229,7 @@ int Virtio9p::walk(const Chain& chain, Reader& in, Writer& out) {
         if (!passed.empty()) passed.pop_back();
         else if (!_share->keep(at)) error = ENOENT;
         if (!error) {
-            if (from == to) (void)clunk(from);
-            error = set(to, {at, fid.uid, nullptr});
+            error = (from == to) ? replace(to, {at, fid.uid, nullptr}) : set(to, {at, fid.uid, nullptr});
         }
     } else if (done) {
         error = 0;
@@ -329,8 +353,7 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         if (fid.file || !in.ok()) return EINVAL;
         if (const int error = _share->create(fid.id, name, share_open_flags(flags), mode, {fid.uid, gid}, id, st, file)) return error;
         out.qid(st), out.put(uint32_t{0});
-        (void)clunk(number);
-        return set(number, {id, fid.uid, file});
+        return replace(number, {id, fid.uid, file});
     }
     case kP9Tread:
     case kP9Treaddir: {

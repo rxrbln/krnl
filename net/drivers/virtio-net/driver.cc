@@ -14,6 +14,7 @@ using usr::kVringDescFNext;
 using usr::kVringDescFWrite;
 
 constexpr uint32_t kCsum = hw::kVirtioNetFCsum, kGuestCsum = hw::kVirtioNetFGuestCsum, kMac = hw::kVirtioNetFMac;
+constexpr uint32_t kStatus = hw::kVirtioNetFStatus;
 constexpr uint32_t kHostTso4 = hw::kVirtioNetFHostTso4, kHostTso6 = hw::kVirtioNetFHostTso6;
 constexpr uint32_t kRxControl = hw::kVirtioNetFCtrlVq | hw::kVirtioNetFCtrlRx;
 constexpr uint8_t kPromisc = 0, kAllMulti = 1; // VIRTIO_NET_CTRL_RX commands
@@ -52,8 +53,11 @@ struct VirtioNetDev {
     bool has_guest_csum = false;
     bool has_tso4 = false;
     bool has_tso6 = false;
+    bool has_status = false;
     bool rx_dirty = false;
     bool tx_dirty = false;
+    bool has_pci = false;
+    uint32_t pci_bdf = 0;
 
     uint32_t features(uint32_t offered) {
         rx_control     = (offered & kRxControl) == kRxControl;
@@ -61,7 +65,9 @@ struct VirtioNetDev {
         has_guest_csum = (offered & kGuestCsum) != 0u;
         has_tso4       = has_csum && ((offered & kHostTso4) != 0u);
         has_tso6       = has_csum && ((offered & kHostTso6) != 0u);
+        has_status     = (offered & kStatus) != 0u;
         return (offered & kMac) |
+               (has_status ? kStatus : 0u) |
                (rx_control ? kRxControl : 0u) |
                (has_csum ? kCsum : 0u) |
                (has_guest_csum ? kGuestCsum : 0u) |
@@ -81,7 +87,11 @@ struct VirtioNetDev {
     uint16_t tx_in_flight = 0;
     bool     promisc = false;
 
-    void notify_queue(uint16_t qidx) { io.notify(qidx, (qidx == 0 ? rxq : qidx == 1 ? txq : ctrlq).notify_va); }
+    void notify_queue(uint16_t qidx) {
+        const NetQueue& nq = qidx == 0 ? rxq : qidx == 1 ? txq : ctrlq;
+        const auto* used_flags = reinterpret_cast<const volatile uint16_t*>(nq.va + nq.used_off);
+        if ((*used_flags & hw::kVringUsedNoNotify) == 0u) io.notify(qidx, nq.notify_va);
+    }
 
     void post_rx_buffers() {
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(rxq.va);
@@ -128,8 +138,6 @@ void vnet_reap_tx(VirtioNetDev* d) {
                 d->tso_free_mask |= bit;
                 if (d->tx_in_flight > 0u) --d->tx_in_flight;
             }
-        } else if (d->tx_in_flight > 0u) {
-            --d->tx_in_flight;
         }
     }
 }
@@ -175,10 +183,11 @@ bool vnet_wait_tx(VirtioNetDev* d, NicDev* self, abi::IoRing& ring, bool drain_a
 
     if (d->base.irq_id != 0) {
         for (uint32_t tries = 0; tries < 50u && !is_done(); ++tries) {
-            if (d->base.rx_has_pending && d->base.rx_has_pending(self)) {
-                for (uint32_t s = 0; s < 4096u && *used_idx_ptr == d->txq.last_used_idx; ++s) {}
-            } else {
-                nic_wait_rx_irq(self, ring);
+            if (*used_idx_ptr == d->txq.last_used_idx) {
+                abi::Sqe sqe = usr::make_sqe(abi::OpCode::kIrqWait, d->base.irq_id, 0, 0, 0, 120);
+                sqe.aux[0] = 5u; // 5 ms bounded wait for TX completion IRQ
+                (void)usr::ring_call(ring, sqe);
+                d->io.ack_isr();
             }
             vnet_reap_tx(d);
         }
@@ -215,7 +224,7 @@ bool vnet_tx_frame_iov(NicDev* self, abi::IoRing& ring,
     const size_t total = hdr_len + len1 + len2;
     if (total == 0 || d->tx_slots == 0) return false;
 
-    const bool use_tso = total > (offload ? 1514u : 1518u);
+    const bool use_tso = (offload && (offload->flags & TxOffload::kTso) != 0u) || total > 1518u;
     if (use_tso) {
         if (d->tso_slots == 0 || total + d->hdr_len > kTsoBufStride) return false;
         vnet_reap_tx(d);
@@ -282,6 +291,8 @@ void vnet_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t
     (void)vnet_tx_frame_iov(self, ring, frame, frame_len, nullptr, 0, nullptr, 0, nullptr);
 }
 
+bool vnet_resume(NicDev* self, abi::IoRing& ring);
+
 bool vnet_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
     if (shm_id == 0 || frame_len == 0 || frame_len > 1514u || d->tx_slots == 0) return false;
@@ -318,7 +329,10 @@ bool vnet_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint
     *avail_idx_ptr = ++d->txq.avail_idx;
     nic_mb();
     d->notify_queue(1);
-    return vnet_wait_tx(d, self, ring, true);
+    if (vnet_wait_tx(d, self, ring, true)) return true;
+    // Reset the device on timeout so stale direct-DMA descriptors cannot access freed SHM.
+    (void)vnet_resume(self, ring);
+    return false;
 }
 
 bool vnet_rx_has_pending(const NicDev* self) {
@@ -339,7 +353,7 @@ bool vnet_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len
     ++d->rxq.last_used_idx;
     *token_out = desc_id;
     d->base.rx_csum_ok = false;
-    if (desc_id >= d->rx_slots || rlen <= d->hdr_len) {
+    if (desc_id >= d->rx_slots || rlen <= d->hdr_len || rlen > kBufStride) {
         *frame_out = nullptr;
         *len_out = 0;
         return true;
@@ -434,15 +448,26 @@ int32_t vnet_set_promisc(NicDev* self, abi::IoRing& ring, bool on) {
     return rc;
 }
 
-void vnet_suspend(NicDev* self, abi::IoRing&) {
+bool vnet_link_up(NicDev* self) {
+    auto* d = reinterpret_cast<VirtioNetDev*>(self);
+    if (!d->has_status) return true;
+    const uint16_t st = static_cast<uint16_t>(d->io.cfg_r8(6u)) | (static_cast<uint16_t>(d->io.cfg_r8(7u)) << 8);
+    return (st & 1u) != 0u;
+}
+
+void vnet_suspend(NicDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
     d->io.reset();
+    for (uint32_t i = 0; i < 1000u && d->io.status() != 0u; ++i) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+    }
 }
 
 bool vnet_resume(NicDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
     const bool modern = d->io.is_modern_or_mmio();
     d->io.reset();
+    if (d->has_pci) usr::pci_dma_on(ring, d->pci_bdf);
     if (!d->io.negotiate(d->features(d->io.dev_features(0)), modern)) return false;
 
     for (uint16_t q = 0; q < (d->rx_control ? 3u : 2u); ++q) {
@@ -487,6 +512,7 @@ void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.rx_pop = vnet_rx_pop;
     d.base.rx_repost = vnet_rx_repost;
     d.base.ack_irq = vnet_ack_irq;
+    if (d.has_status) d.base.link_up = vnet_link_up;
     d.base.suspend = vnet_suspend;
     d.base.resume = vnet_resume;
     // Keep multicast delivery for IPv6 neighbour discovery when narrowing RX.
@@ -501,7 +527,11 @@ bool init_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo* pinfo) 
     d.hdr_len = modern ? 12u : 10u;
 
     d.io.reset();
-    if (pinfo) usr::pci_dma_on(ring, *pinfo);
+    if (pinfo) {
+        d.has_pci = true;
+        d.pci_bdf = abi::pci_encode_bdf(pinfo->bus, pinfo->slot, pinfo->func);
+        usr::pci_dma_on(ring, *pinfo);
+    }
     if (!d.io.negotiate(d.features(d.io.dev_features(0)), modern)) return false;
 
     for (size_t i = 0; i < 6; ++i) d.base.mac[i] = d.io.cfg_r8(static_cast<uint32_t>(i));
@@ -511,10 +541,16 @@ bool init_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo* pinfo) 
         const uint16_t qmax = d.io.queue_max(q);
         if (qmax < 4u) return false;
         if (modern) {
-            nq.qsz = (qmax >= 16u) ? 16u : ((qmax >= 8u) ? 8u : 4u);
-            nq.avail_off = 0x100u;
-            nq.used_off = 0x200u;
-            nq.va = nic_dma_alloc(&d.base, ring, 4096u, &nq.pa);
+            const uint16_t want = q == 0 ? kMaxRxSlots : (q == 1 ? static_cast<uint16_t>(kMaxTxSlots + kMaxTsoSlots) : uint16_t{16});
+            uint16_t qsz = qmax < want ? qmax : want;
+            // Round down to a power of two (VirtIO split queue requirement).
+            uint16_t p2 = 4u;
+            while (static_cast<uint32_t>(p2) * 2u <= qsz) p2 = static_cast<uint16_t>(p2 * 2u);
+            nq.qsz = p2;
+            nq.avail_off = 16u * nq.qsz;
+            nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 63u) & ~63u;
+            const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + (q == 2 ? 4u : 0u) + 4095u) & ~4095u;
+            nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa);
         } else {
             nq.qsz = qmax;
             nq.avail_off = 16u * nq.qsz;

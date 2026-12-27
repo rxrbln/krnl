@@ -92,6 +92,7 @@ void VirtioNet::reset() {
         _lanes[i].pending_tx.clear();
         for (const PendingAccept& a : _lanes[i].pending_accepts) close(a.fd);
         _lanes[i].pending_accepts.clear();
+        _lanes[i].waker.wake();
     }
     __atomic_store_n(&_pairs, 1u, __ATOMIC_SEQ_CST);
 }
@@ -107,7 +108,7 @@ void VirtioNet::control() {
                 uint8_t type, command;
                 uint16_t pairs;
             } request{};
-            const bool ok = chain.get(0, request) && request.type == kVirtioNetCtrlMq && request.command == kVirtioNetCtrlMqPairs && request.pairs && request.pairs <= _lane_count;
+            const bool ok = accepted(kVirtioNetFMultiQueue) && chain.get(0, request) && request.type == kVirtioNetCtrlMq && request.command == kVirtioNetCtrlMqPairs && request.pairs && request.pairs <= _lane_count;
             if (ok) __atomic_store_n(&_pairs, uint32_t{request.pairs}, __ATOMIC_SEQ_CST);
             q.push(_vm, chain, chain.put(0, ok ? kVirtioNetCtrlOk : kVirtioNetCtrlError));
             interrupt(control_queue());
@@ -144,19 +145,20 @@ void VirtioNet::accept_connections(const pollfd* fds) {
 
 // Returns whether more frames wait. Releases tx_queue.mutex before delivering frames.
 bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& scratch) {
-    constexpr size_t kEthBytes = 14, kMaxTxFrame = 65535u + kEthBytes;
+    constexpr size_t kEthBytes = 14, kMaxTxFrame = 65535u + kEthBytes, kMaxBatchBytes = 2u << 20;
     const uint32_t i = lane.index * 2u + 1u;
     const size_t hdr = header();
     const bool single_lane = _lane_count == 1;
     TxBatch& dst = single_lane ? local_tx : scratch;
     dst.clear();
+    if (dst.data.capacity() > 512u * 1024u) dst.data.shrink_to_fit();
     bool more = false;
     {
         Virtqueue& q = queue(i);
         Guard guard(q.mutex);
         const uint32_t limit = q.size;
         bool any = false;
-        for (uint32_t count = 0; count < limit && running() && q.pop(_vm, chain); ++count, any = true) {
+        for (uint32_t count = 0; count < limit && dst.data.size() < kMaxBatchBytes && running() && q.pop(_vm, chain); ++count, any = true) {
             if (chain.readable() > hdr) {
                 const size_t bytes = chain.readable() - hdr;
                 if (bytes <= kMaxTxFrame) {
@@ -329,8 +331,13 @@ bool VirtioNet::Lane::send(const Frame& f) {
     for (uint32_t tries = 0; tries < 2u; ++tries) {
         at = head;
         if (!q.pop(vm, first)) return false;
+        if (first.writable() <= head) {
+            q.push(vm, first, 0);
+            sent_queues |= 1u << (qi / 2u);
+            return false;
+        }
         used.clear();
-        const uint32_t first_len = static_cast<uint32_t>(first.writable() > head ? head + fill(first, head) : 0);
+        const uint32_t first_len = static_cast<uint32_t>(head + fill(first, head));
         if (!used.push({first.head(), first_len})) {
             q.unpop(1);
             return false;
@@ -362,7 +369,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
     }
     if (f.segment) h.gso_type = kVirtioNetGsoTcp4, h.gso_size = f.segment, h.hdr_len = static_cast<uint16_t>(f.head_bytes);
     first.put(0, h);
-    if (head > sizeof(h)) first.put(sizeof(h), static_cast<uint16_t>(used.size()));
+    if (head > sizeof(h)) first.put(sizeof(h), card->accepted(kVirtioNetFMergeable) ? static_cast<uint16_t>(used.size()) : uint16_t{0});
     for (const VirtqUsedElem& u : used) q.put(vm, static_cast<uint16_t>(u.id), u.len);
     q.publish(vm);
     sent_queues |= 1u << (qi / 2u);
