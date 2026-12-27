@@ -148,11 +148,21 @@ public:
 
     // Bytes from the old to a larger size read as zeros.
     int32_t resize(::Node& n, uint64_t size) {
+        if (size == 0u) {
+            if (n.data) {
+                usr::free(n.data);
+                used_ -= n.cap;
+                n.data = nullptr;
+                n.cap = 0u;
+            }
+            n.size = 0u;
+            return abi::kErrOk;
+        }
         if (size > n.cap) {
-            if (size > limit_ || used_ - n.cap + size > limit_) return abi::kErrNoMem;
+            if (size > limit_ || size > (~size_t{0} / 2u) || used_ - n.cap + size > limit_) return abi::kErrNoMem;
             uint64_t cap = n.cap ? uint64_t{n.cap} * 2u : 256u;
             while (cap < size) cap *= 2u;
-            if (used_ - n.cap + cap > limit_) cap = size;
+            if (used_ - n.cap + cap > limit_ || cap > (~size_t{0} / 2u)) cap = size;
             auto* p = static_cast<uint8_t*>(usr::malloc(static_cast<size_t>(cap)));
             if (!p) return abi::kErrNoMem;
             if (n.size) __builtin_memcpy(p, n.data, n.size);
@@ -160,6 +170,15 @@ public:
             used_ += cap - n.cap;
             n.data = p;
             n.cap = static_cast<size_t>(cap);
+        } else if (n.cap > 4096u && size < n.cap / 4u) {
+            auto* p = static_cast<uint8_t*>(usr::malloc(static_cast<size_t>(size)));
+            if (p) {
+                __builtin_memcpy(p, n.data, static_cast<size_t>(size));
+                usr::free(n.data);
+                used_ -= n.cap - size;
+                n.data = p;
+                n.cap = static_cast<size_t>(size);
+            }
         }
         if (size > n.size) __builtin_memset(n.data + n.size, 0, static_cast<size_t>(size) - n.size);
         n.size = static_cast<size_t>(size);
@@ -256,6 +275,7 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const int32_t found = usr::walk(g_fs, who, pv.data(), pv.len(), abi::follow_open(static_cast<uint32_t>(msg.file_offset)), at);
     const int32_t status = usr::may_open(g_fs, who, found, at, msg.file_offset);
     if (status < 0) return status;
+    if (found == abi::kErrOk && at.node->is_dir() && (msg.file_offset & abi::kOpenWrite) != 0u) return abi::kErrInval;
     const int32_t slot = g_fids.free_slot();
     if (slot < 0) return abi::kErrNoMem;
     if (found < 0) {
@@ -264,7 +284,7 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
         if (!at.node) return abi::kErrNoMem;
         at.node->atime = at.node->mtime = at.node->ctime = at.dir->mtime = now(ring);
     } else if ((msg.file_offset & abi::kOpenTrunc) != 0u && at.node->type == kIfReg) {
-        at.node->size = 0u;
+        (void)g_fs.resize(*at.node, 0u);
         at.node->mtime = now(ring);
     }
     ++at.node->opens;
@@ -289,12 +309,18 @@ int32_t write_file(abi::IoRing& ring, const abi::IpcMsg& msg, const char* client
         if (status < 0) return status;
     }
     __builtin_memcpy(n.data + off, src, len);
+    if (msg.client_uid != 0u) {
+        n.owner.mode &= static_cast<uint16_t>(~04000u);
+        if (n.owner.mode & 0010u) n.owner.mode &= static_cast<uint16_t>(~02000u);
+    }
     n.mtime = now(ring);
-    // Fault-injection hook for watchdog crash-recovery testing on /tmp/note.
+#if !defined(KRNL_INTERACTIVE)
+    // Fault-injection hook for watchdog crash-recovery testing on /tmp/note (disabled in interactive/production builds).
     if (n.is_note && (msg.client_caps & abi::kCapSuper) != 0 && usr::str_eq(src, len, "__CRASH__")) {
         volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x4);
         *bad = 0xDEADu;
     }
+#endif
     return static_cast<int32_t>(len);
 }
 
@@ -543,10 +569,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == abi::OpCode::kFtruncate) {
             if (!g_fids.open(msg.fid) || !g_fids[msg.fid - 1u].writable) {
                 reply_status = abi::kErrBadFd;
-            } else if (!g_fids[msg.fid - 1u].node->is_dir()) {
+            } else if (g_fids[msg.fid - 1u].node->type != kIfReg) {
+                reply_status = abi::kErrInval;
+            } else {
                 Node& n = *g_fids[msg.fid - 1u].node;
                 reply_status = g_fs.resize(n, msg.file_offset);
-                n.mtime = now(ring);
+                if (reply_status == abi::kErrOk) {
+                    if (msg.client_uid != 0u) {
+                        n.owner.mode &= static_cast<uint16_t>(~04000u);
+                        if (n.owner.mode & 0010u) n.owner.mode &= static_cast<uint16_t>(~02000u);
+                    }
+                    n.mtime = now(ring);
+                }
             }
         } else if (op == abi::OpCode::kMkdir) {
             reply_status = make_dir(ring, msg);

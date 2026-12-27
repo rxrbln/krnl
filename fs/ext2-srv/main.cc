@@ -49,28 +49,11 @@ constexpr uint32_t kExt2ClientWindow = usr::kClientShmWindow;
 usr::BlkLink g_blk;
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
-    static uint32_t s_cached_epoch = 0;
-    if (s_cached_epoch != 0) return s_cached_epoch;
-    const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
-    if (fd < 0) {
-        s_cached_epoch = 1767225600u;
-        return s_cached_epoch;
-    }
-    char buf[64]{};
-    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 206));
-    if (n <= 0) {
-        s_cached_epoch = 1767225600u;
-        return s_cached_epoch;
-    }
-    buf[n] = '\0';
-    size_t i = (n >= 6 && usr::starts_with(buf, static_cast<size_t>(n), "epoch=")) ? 6u : 0u;
-    uint32_t v = 0;
-    for (; buf[i] >= '0' && buf[i] <= '9'; ++i) {
-        v = v * 10u + static_cast<uint32_t>(buf[i] - '0');
-    }
-    s_cached_epoch = (v > 0) ? v : 1767225600u;
-    return s_cached_epoch;
+    abi::ClockTime ct{};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&ct), sizeof(ct),
+                               abi::kClockRealtime, 206);
+    if (usr::ring_call(ring, q) == 0 && ct.sec > 0) return static_cast<uint32_t>(ct.sec);
+    return 1767225600u;
 }
 
 bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
@@ -2399,9 +2382,11 @@ struct Ext2Fs {
         blocks_per_group  = rd_le32(sb_raw + ext2::kSbBlocksPerGroup);
         inodes_per_group  = rd_le32(sb_raw + ext2::kSbInodesPerGroup);
         if (blocks_per_group == 0 || inodes_per_group == 0) return false;
+        if (blocks_per_group > block_size * 8u || inodes_per_group > block_size * 8u) return false;
+        if (blocks_count <= first_data_block) return false;
         const uint32_t rev = rd_le32(sb_raw + ext2::kSbRevLevel);
         inode_size        = (rev >= ext2::kDynamicRev) ? rd_le16(sb_raw + ext2::kSbInodeSize) : ext2::kGoodOldInodeSize;
-        if (inode_size < ext2::kGoodOldInodeSize) inode_size = ext2::kGoodOldInodeSize;
+        if (inode_size < ext2::kGoodOldInodeSize || inode_size > block_size || (inode_size & (inode_size - 1u)) != 0u) return false;
         feature_incompat  = (rev >= ext2::kDynamicRev) ? rd_le32(sb_raw + ext2::kSbFeatureIncompat) : 0u;
         feature_ro_compat = (rev >= ext2::kDynamicRev) ? rd_le32(sb_raw + ext2::kSbFeatureRoCompat) : 0u;
         want_extra_isize  = (rev >= ext2::kDynamicRev) ? rd_le16(sb_raw + ext2::kSbWantExtraIsize) : 0u;
@@ -2432,6 +2417,16 @@ struct Ext2Fs {
         const uint32_t gd_blk = (block_size == 1024u) ? 2u : 1u;
         for (uint32_t b = 0; b < gd_blocks; ++b) {
             if (!read_block(gd_blk + b, gd_raw + static_cast<size_t>(b) * block_size)) return false;
+        }
+        const uint32_t itbl_blocks = static_cast<uint32_t>(
+            (static_cast<uint64_t>(inodes_per_group) * inode_size + block_size - 1u) / block_size);
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            const uint32_t bb = gd_block_bitmap(g), ib = gd_inode_bitmap(g), it = gd_inode_table(g);
+            if (bb < first_data_block || bb >= blocks_count ||
+                ib < first_data_block || ib >= blocks_count ||
+                it < first_data_block || it >= blocks_count || itbl_blocks > blocks_count - it) {
+                return false;
+            }
         }
         bg_block_bitmap = gd_block_bitmap(0);
         bg_inode_bitmap = gd_inode_bitmap(0);
@@ -2815,7 +2810,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
             else {
                 const auto& file = g_fids[msg.fid - 1];
-                if (!file.readable || ((msg.file_offset & 1) && !file.writable)) reply_status = abi::kErrPerm;
+                if (!file.readable || ((msg.file_offset & 1) && (!file.writable || !fs.begin_write()))) reply_status = abi::kErrPerm;
                 else reply_status = fs.map_file(file.ino, msg, map_ids);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kAdvise)) {
@@ -2871,6 +2866,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             uint8_t raw[128];
             if (!g_fids.open(fid) || !g_fids[fid - 1].writable) {
                 reply_status = abi::kErrBadFd;
+            } else if (!fs.begin_write()) {
+                reply_status = abi::kErrPerm;
             } else {
                 const uint32_t ino = g_fids[fid - 1].ino;
                 if (!fs.read_inode(ino, raw) || (rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt) != ext2::kSIfreg) {
@@ -2887,6 +2884,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                         fs.mapped_io(ino, msg.file_offset, static_cast<size_t>(end - msg.file_offset), nullptr, nullptr);
                     } else if (msg.file_offset > old) {
                         fs.mapped_io(ino, old, msg.file_offset - old, nullptr, nullptr);
+                    }
+                    if (msg.client_uid != 0u) {
+                        uint16_t mode = rd_le16(raw + ext2::kInoMode);
+                        mode &= static_cast<uint16_t>(~04000u);
+                        if (mode & 0010u) mode &= static_cast<uint16_t>(~02000u);
+                        wr_le16(raw + ext2::kInoMode, mode);
                     }
                     const uint32_t now = read_rtc_epoch(ring);
                     wr_le32(raw + ext2::kInoCtime, now);
@@ -2914,8 +2917,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 bool busy = false;
                 const usr::Client who(ring, msg);
                 if (usr::starts_with(cmd, clen, "sync")) {
-                    ok_ctl = fs.fsync_all();
-                    io_error = !ok_ctl;
+                    if (!abi::client_root(msg)) perm_denied = true;
+                    else ok_ctl = fs.fsync_all(), io_error = !ok_ctl;
                 } else if (usr::str_eq(cmd, clen, "unmount")) {
                     // Only init can give up the root volume during an orderly reboot.
                     bool in_use = !fs.pages.empty() || (args.root && msg.client_id != 0) || !args.dev;
@@ -2967,7 +2970,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                            : abi::kErrInval;
             } else if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
-            } else if (!g_fids[fid - 1].writable) {
+            } else if (!g_fids[fid - 1].writable || !fs.begin_write()) {
                 reply_status = abi::kErrPerm;
             } else {
                 const uint32_t ino = g_fids[fid - 1].ino;
@@ -3116,46 +3119,56 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             up = fs.dir_lookup(up, "..", 2);
                             if (up == 0) break;
                         }
-                        if (up == ino || dp == ino) {
+                        if (up != 2u || dp == ino) {
                             reply_status = abi::kErrInval;
                             goto send_reply;
                         }
                     }
                     const uint32_t old_dst = to_found == abi::kErrOk ? to.node.ino : 0u;
                     if (old_dst == ino) goto send_reply;
+                    bool odir = false;
+                    uint8_t old_ftype = 0;
+                    uint32_t rem_ino = 0;
                     if (old_dst != 0) {
-                        uint8_t* const oraw = to.node.raw;
                         const uint16_t otype = to.node.type();
-                        const bool odir = otype == ext2::kSIfdir;
+                        odir = otype == ext2::kSIfdir;
+                        old_ftype = dir_type(otype);
                         if (odir != (ftype == 2u) || (odir && !fs.dir_is_empty(old_dst))) {
                             reply_status = odir != (ftype == 2u) ? abi::kErrInval : abi::kErrNotEmpty;
                             goto send_reply;
                         }
-                        uint32_t rem_ino = 0;
                         if (!fs.dir_remove_entry(dp, to.name, to.len, &rem_ino)) {
                             reply_status = abi::kErrNoEnt;
                             goto send_reply;
                         }
-                        const uint16_t onlink = rd_le16(oraw + ext2::kInoLinksCount);
-                        if (!odir && onlink > 1u) {
-                            wr_le16(oraw + ext2::kInoLinksCount, static_cast<uint16_t>(onlink - 1u));
-                            fs.write_inode(rem_ino, oraw);
-                        } else {
-                            drop_inode(fs, rem_ino, oraw);
-                            // Removing a directory drops its ".." link even for a same-parent rename.
-                            if (odir) fs.adjust_parent_links(dp, -1);
-                        }
                     }
                     uint32_t moved_ino = 0;
                     if (!fs.dir_add_entry(dp, ino, to.name, to.len, ftype)) {
+                        if (old_dst != 0) (void)fs.dir_add_entry(dp, rem_ino, to.name, to.len, old_ftype);
                         reply_status = abi::kErrNoMem;
                     } else if (!fs.dir_remove_entry(sp, from.name, from.len, &moved_ino)) {
+                        (void)fs.dir_remove_entry(dp, to.name, to.len, &moved_ino);
+                        if (old_dst != 0) (void)fs.dir_add_entry(dp, rem_ino, to.name, to.len, old_ftype);
                         reply_status = abi::kErrInval;
-                    } else if (ftype == 2u && sp != dp) {
-                        // Cross-directory move of a subdirectory: update ".." and parent link counts.
-                        fs.dir_set_dotdot(ino, dp);
-                        fs.adjust_parent_links(sp, -1);
-                        fs.adjust_parent_links(dp, 1);
+                    } else {
+                        if (old_dst != 0) {
+                            uint8_t* const oraw = to.node.raw;
+                            const uint16_t onlink = rd_le16(oraw + ext2::kInoLinksCount);
+                            if (!odir && onlink > 1u) {
+                                wr_le16(oraw + ext2::kInoLinksCount, static_cast<uint16_t>(onlink - 1u));
+                                fs.write_inode(rem_ino, oraw);
+                            } else {
+                                drop_inode(fs, rem_ino, oraw);
+                                // Removing a directory drops its ".." link even for a same-parent rename.
+                                if (odir) fs.adjust_parent_links(dp, -1);
+                            }
+                        }
+                        if (ftype == 2u && sp != dp) {
+                            // Cross-directory move of a subdirectory: update ".." and parent link counts.
+                            fs.dir_set_dotdot(ino, dp);
+                            fs.adjust_parent_links(sp, -1);
+                            fs.adjust_parent_links(dp, 1);
+                        }
                     }
                 }
             }

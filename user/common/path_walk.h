@@ -129,6 +129,15 @@ int32_t may_open(Tree& tree, const Client& who, int32_t found, const Walked<Node
         if constexpr (requires { tree.is_link(at.node); }) {
             if ((flags & abi::kOpenNoFollow) != 0u && tree.is_link(at.node)) return abi::kErrPerm;
         }
+        // Sticky world-writable directory protection (protected_regular / protected_fifos):
+        // do not allow O_CREAT to open another user's existing non-directory file in 01002 dirs.
+        if ((flags & abi::kOpenCreate) != 0u && at.has_dir && !tree.is_dir(at.node)) {
+            const Owner dir = tree.owner(at.dir), target = tree.owner(at.node);
+            if ((dir.mode & 01002u) == 01002u && who.uid() != 0u &&
+                target.uid != who.uid() && target.uid != dir.uid) {
+                return abi::kErrPerm;
+            }
+        }
         return who.may_open(tree.owner(at.node), flags) ? abi::kErrOk : abi::kErrPerm;
     }
     return found == abi::kErrOk || (flags & abi::kOpenCreate) != 0 ? may_create(tree, who, found, at) : found;

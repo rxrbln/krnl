@@ -232,7 +232,12 @@ public:
         for (const uint32_t blk : running_)
             if (map_.find(blk)->flags & JournalBlock::kRunning) (void)blocks.push(Logged{blk, 0, false});
         if (blocks.failed()) return abort("no memory for its journal");
-        if (blocks.empty()) return fs_->flush_device() || abort(kWriteError);
+        if (blocks.empty() && revoked_.empty()) {
+            running_.clear();
+            freed_.clear();
+            pending_ = 0;
+            return fs_->flush_device() || abort(kWriteError);
+        }
         usr::sort(blocks, [](const Logged& a, const Logged& b) { return a.blk < b.blk; });
         if (log_blocks(blocks.size()) > capacity()) return abort("a change is larger than its journal");
         if (log_blocks(blocks.size()) > capacity() - used_ && !checkpoint()) return abort(kWriteError);
@@ -461,13 +466,13 @@ private:
                     break;
                 }
                 if (blocks.failed() || revoked.failed()) return "no memory for its journal";
+                for (const uint32_t blk : revoked) if (JournalBlock* e = map_.find(blk)) e->log = 0;
                 for (const Logged& l : blocks) {
                     JournalBlock* e = map_.get(l.blk);
                     if (!e) return "no memory for its journal";
                     e->log = l.log;
                     e->flags = l.escaped ? JournalBlock::kEscaped : 0u;
                 }
-                for (const uint32_t blk : revoked) if (JournalBlock* e = map_.find(blk)) e->log = 0;
                 blocks.clear();
                 revoked.clear();
                 last_time = time;

@@ -167,6 +167,13 @@ struct ClientShmWindow {
     uint64_t bytes = 0; // mapped length, capped to the object size by the kernel
     uintptr_t va = 0;
 
+    void reset(abi::IoRing& ring) {
+        if (id) (void)shm_unmap(ring, id);
+        id = 0;
+        bytes = 0;
+        va = 0;
+    }
+
     char* map(abi::IoRing& ring, uint32_t want, uint32_t offset = 0, uint32_t len = 0) {
         if (!want) return nullptr;
         if (want != id) {
@@ -207,6 +214,21 @@ public:
         q.aux[1] = at;
         return wait ? call_service(ring_, q) : ring_call(ring_, q);
     }
+    int32_t write(int32_t fd, const void* buf, uint32_t len, uint64_t at = 0) {
+        if (len > kBytes) return abi::kErrInval;
+        if (!va_) {
+            if (id_ <= 0) id_ = ring_call(ring_, make_sqe(abi::OpCode::kShmCreate, 0, 0, kBytes, 0, 206));
+            if (id_ <= 0) return id_ < 0 ? id_ : static_cast<int32_t>(abi::kErrNoMem);
+            va_ = shm_map(ring_, static_cast<uint32_t>(id_), kBytes);
+            if (!va_) return abi::kErrNoMem;
+        }
+        if (len) __builtin_memcpy(reinterpret_cast<void*>(va_), buf, len);
+        abi::Sqe q = make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0, len, 0, 208);
+        q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        q.aux[0] = static_cast<uint32_t>(id_);
+        q.aux[1] = at;
+        return call_service(ring_, q);
+    }
     const char* data() const { return reinterpret_cast<const char*>(va_); }
 
 private:
@@ -217,8 +239,64 @@ private:
 
 template<uint32_t WindowBytes = kClientShmWindow>
 inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
-    static ClientShmWindow w{WindowBytes};
-    return w.map(ring, id, offset, len);
+    if (!id) return nullptr;
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
+    constexpr size_t kSlots = 16u;
+#else
+    constexpr size_t kSlots = 2u;
+#endif
+    struct Slot {
+        uint32_t id = 0;
+        uint64_t bytes = 0;
+        uintptr_t va = 0;
+        uint32_t age = 0;
+    };
+    static Slot slots[kSlots]{};
+    static uint32_t tick = 0;
+    ++tick;
+
+    size_t hit = kSlots;
+    size_t empty = kSlots;
+    size_t victim = 0;
+    for (size_t i = 0; i < kSlots; ++i) {
+        if (slots[i].id == id) { hit = i; break; }
+        if (slots[i].id == 0 && empty == kSlots) empty = i;
+        if (slots[i].age < slots[victim].age) victim = i;
+    }
+    if (hit < kSlots) {
+        Slot& s = slots[hit];
+        if (WindowBytes == 0 || (offset <= s.bytes && len <= s.bytes - offset)) {
+            s.age = tick;
+            return reinterpret_cast<char*>(s.va);
+        }
+        // Remap whole object if requested range exceeds cached window.
+        if (shm_unmap(ring, s.id) != 0) return nullptr;
+        s = Slot{};
+        empty = hit;
+    }
+    size_t use = empty;
+    if (use == kSlots) {
+        // Prefer reclaiming a slot whose creator already dropped the SHM object.
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (slots[i].id && shm_unmap(ring, slots[i].id, abi::kShmGivenUp) == 0) {
+                slots[i] = Slot{};
+                use = i;
+                break;
+            }
+        }
+    }
+    if (use == kSlots) {
+        use = victim;
+        if (slots[use].id && shm_unmap(ring, slots[use].id) != 0) return nullptr;
+        slots[use] = Slot{};
+    }
+    const uint32_t req_win = (WindowBytes != 0 && (offset > WindowBytes || len > WindowBytes - offset)) ? 0u : WindowBytes;
+    uint64_t bytes = 0;
+    const uintptr_t va = shm_map(ring, id, req_win, 0, &bytes);
+    if (va == 0) return nullptr;
+    slots[use] = Slot{id, bytes, va, tick};
+    if (offset > bytes || len > bytes - offset) return nullptr;
+    return reinterpret_cast<char*>(va);
 }
 
 } // namespace usr

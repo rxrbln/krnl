@@ -93,13 +93,19 @@ bool read_gpt(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
     const uint32_t entries = abi::rd_le32(s + 80), size = abi::rd_le32(s + 84);
     if (size < 128u || size > r.ss || (r.ss % size) != 0u || !entries) return false;
     const uint32_t per_sector = r.ss / size;
+    const uint64_t max_lba = r.dev && r.dev->sectors ? r.dev->sectors : ~uint64_t{0} / r.ss;
     uint32_t number = 0;
     for (uint32_t i = 0; i < entries && i < kMaxEntries; ++i) {
-        if (i % per_sector == 0u && !r.read(table + i / per_sector, s)) break;
+        const uint64_t sec_off = i / per_sector;
+        if (table > max_lba || sec_off >= max_lba - table) break;
+        if (i % per_sector == 0u && !r.read(table + sec_off, s)) break;
         const uint8_t* e = s + (i % per_sector) * size;
         const uint64_t first = abi::rd_le64(e + 32), last = abi::rd_le64(e + 40);
         if (!(abi::rd_le64(e) | abi::rd_le64(e + 8)) || !first || last < first) continue;
-        add(out, ++number, first, last - first + 1u, gpt_label(abi::rd_le32(e)), e + 16);
+        if (first >= max_lba || last >= max_lba) continue;
+        const uint64_t count = last - first + 1u;
+        if (count == 0u || count > max_lba - first) continue;
+        add(out, ++number, first, count, gpt_label(abi::rd_le32(e)), e + 16);
     }
     return true;
 }
@@ -116,22 +122,35 @@ const char* mbr_label(uint8_t type) {
 
 void read_mbr(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
     const uint32_t disk = abi::rd_le32(sec0 + 440);
-    uint32_t extended = 0;
+    const uint64_t max_lba = r.dev && r.dev->sectors ? r.dev->sectors : ~uint64_t{0} / r.ss;
+    uint32_t extended = 0, ext_len = 0;
     for (uint32_t i = 0; i < 4u; ++i) {
         const uint8_t* e = sec0 + 446u + i * 16u;
         const uint8_t type = e[4];
-        if (!type || !abi::rd_le32(e + 12)) continue;
-        if (type == 0x05u || type == 0x0Fu) extended = abi::rd_le32(e + 8);
-        else add(out, i + 1u, abi::rd_le32(e + 8), abi::rd_le32(e + 12), mbr_label(type), nullptr, disk);
+        const uint64_t lba = abi::rd_le32(e + 8), cnt = abi::rd_le32(e + 12);
+        if (!type || !cnt || lba >= max_lba || cnt > max_lba - lba) continue;
+        if (type == 0x05u || type == 0x0Fu) { extended = static_cast<uint32_t>(lba); ext_len = static_cast<uint32_t>(cnt); }
+        else add(out, i + 1u, lba, cnt, mbr_label(type), nullptr, disk);
     }
     // Logical partitions form a chain, numbered from 5.
     uint64_t at = extended;
+    const uint64_t ext_end = static_cast<uint64_t>(extended) + ext_len;
     uint8_t s[4096]{};
-    for (uint32_t number = 5, i = 0; extended && i < kMaxEntries && r.read(at, s) && has_signature(s); ++i) {
+    uint64_t seen[kMaxEntries]{};
+    uint32_t nseen = 0;
+    for (uint32_t number = 5, i = 0; extended && i < kMaxEntries && at < ext_end && at < max_lba && r.read(at, s) && has_signature(s); ++i) {
+        bool loop = false;
+        for (uint32_t k = 0; k < nseen; ++k) if (seen[k] == at) { loop = true; break; }
+        if (loop) break;
+        seen[nseen++] = at;
         const uint8_t* e = s + 446, *next = e + 16;
-        if (e[4] && abi::rd_le32(e + 12)) add(out, number++, at + abi::rd_le32(e + 8), abi::rd_le32(e + 12), "Logical", nullptr, disk);
+        const uint64_t p_off = abi::rd_le32(e + 8), p_cnt = abi::rd_le32(e + 12);
+        if (e[4] && p_cnt && p_off < max_lba - at && p_cnt <= max_lba - (at + p_off))
+            add(out, number++, at + p_off, p_cnt, "Logical", nullptr, disk);
         if (!next[4] || !abi::rd_le32(next + 8)) break;
-        at = static_cast<uint64_t>(extended) + abi::rd_le32(next + 8);
+        const uint64_t next_at = static_cast<uint64_t>(extended) + abi::rd_le32(next + 8);
+        if (next_at <= at) break;
+        at = next_at;
     }
 }
 

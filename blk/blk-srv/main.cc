@@ -325,9 +325,18 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
         if (*ok && bytes > ss) ++g_dma_multi;
         return *ok || !blk::is_lvm_dev(dev);
     }
-    if (!dev->io_direct_sg || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
-    const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + bytes + kPageBytes - 1u) / kPageBytes);
+    const uint64_t shm_end = uint64_t{msg.shm_offset} + bytes;
+    if (!dev->io_direct_sg || shm_end > uint64_t{kMaxShmPages} * kPageBytes) return false;
+    const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, static_cast<uint32_t>((shm_end + kPageBytes - 1u) / kPageBytes));
     if (!pins) return false;
+    for (uint32_t off = msg.shm_offset, left = bytes, take; left; off += take, left -= take) {
+        const uint32_t pg = off / kPageBytes;
+        const uint32_t in_page = off % kPageBytes;
+        take = kPageBytes - in_page < left ? kPageBytes - in_page : left;
+        if (pg >= pins->npages) return false;
+        const uint64_t pa = pins->pa[pg] + in_page;
+        if (dev->dma32 && pa + take > blk::kDma32) return false;
+    }
     const uint32_t most = dev->max_dma_bytes & ~(ss - 1u);
     if (most == 0) return false;
     // A driver takes as many segments as max_dma_bytes has pages; data that starts within a page has one more.
@@ -519,6 +528,13 @@ bool try_readahead(const Disk& d, uint64_t page) {
     const uint32_t drv_lim = drv_bytes / kPageBytes;
     if (drv_lim < 2u) return false;
     if (max_p > drv_lim) max_p = drv_lim;
+    if (d.dev->sectors != 0u) {
+        const uint64_t total_pages = d.dev->sectors / d.page_sectors();
+        if (page >= total_pages) return false;
+        const uint64_t rem_pages = total_pages - page;
+        if (max_p > rem_pages) max_p = static_cast<uint32_t>(rem_pages);
+        if (max_p < 2u) return false;
+    }
 
     uint32_t count = 0;
     while (count < max_p && g_cache.peek(page_key(d, page + count)) == usr::kCacheNil) ++count;
@@ -1008,14 +1024,18 @@ int32_t discard_ranges(const Disk& d, uint64_t first, uint64_t count, const void
             const uint64_t b1 = (lba + nsecs) * ss - 1u;
             const uint64_t p0 = b0 / kPageBytes;
             const uint64_t p1 = b1 / kPageBytes;
-            for (uint64_t p = p0; p <= p1; ++p) {
-                const uint64_t k = page_key(d, p);
-                const uint32_t slot = g_cache.peek(k);
-                if (slot != usr::kCacheNil) {
-                    const bool partial = (p == p0 && (b0 % kPageBytes) != 0) ||
-                                         (p == p1 && ((b1 + 1u) % kPageBytes) != 0);
-                    if (partial && g_cache.is_dirty(slot) && !g_cache.flush_key(k, write_page)) return abi::kErrIo;
-                    (void)g_cache.invalidate(k);
+            if (p1 - p0 >= g_cache.slot_count()) {
+                if (!drop_cached(d)) return abi::kErrIo;
+            } else {
+                for (uint64_t p = p0; p <= p1; ++p) {
+                    const uint64_t k = page_key(d, p);
+                    const uint32_t slot = g_cache.peek(k);
+                    if (slot != usr::kCacheNil) {
+                        const bool partial = (p == p0 && (b0 % kPageBytes) != 0) ||
+                                             (p == p1 && ((b1 + 1u) % kPageBytes) != 0);
+                        if (partial && g_cache.is_dirty(slot) && !g_cache.flush_key(k, write_page)) return abi::kErrIo;
+                        (void)g_cache.invalidate(k);
+                    }
                 }
             }
         }
@@ -1109,6 +1129,7 @@ int32_t handle_tape(Tape& t, int32_t ep, const abi::IpcMsg& msg) {
 int32_t write_ctl(const abi::IpcMsg& msg) {
     static constexpr char kDetach[] = "detach blk", kScan[] = "scan", kOptical[] = "optical ",
                           kLvmResync[] = "lvm resync", kLvmScan[] = "lvm scan", kCryptClose[] = "crypt close ";
+    if (!abi::client_root(msg)) return abi::kErrPerm;
     constexpr size_t kPrefix = sizeof(kDetach) - 1u;
     const auto len = static_cast<int32_t>(msg.len);
     const char* text = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
@@ -1177,8 +1198,10 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         if (!parse_u64(num) || !parse_u64(lba) || !parse_u64(secs) || !secs) return abi::kErrInval;
         const Disk* d = find_disk(static_cast<uint32_t>(num));
         if (!d || !d->dev) return abi::kErrNoEnt;
-        const uint64_t cap = d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / d->sector_size();
-        const abi::BlkDiscardRange r{lba * d->sector_size(), secs * d->sector_size()};
+        const uint32_t ss = d->sector_size();
+        const uint64_t cap = d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / ss;
+        if (lba >= cap || secs > cap - lba || lba > ~uint64_t{0} / ss || secs > ~uint64_t{0} / ss) return abi::kErrInval;
+        const abi::BlkDiscardRange r{lba * ss, secs * ss};
         const int32_t rc = discard_ranges(*d, 0, cap, &r, 1u);
         return rc == abi::kErrOk ? len : rc;
     }
@@ -1340,7 +1363,7 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool write = (op == abi::OpCode::kWrite);
     if (op != abi::OpCode::kRead && !write) return false;
-    if (write && msg.file_offset == abi::kBlkDiscard) return false;
+    if (write && (msg.file_offset == abi::kBlkDiscard || msg.file_offset == abi::kBlkCrypt)) return false;
     if (!msg.len || msg.len > kRequestBytes || !msg.shm_id) return false;
     if (msg.len <= kPageBytes && g_cache.ready()) return false;
 
@@ -1376,17 +1399,20 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
         const uint64_t byte_off = base_byte + msg.file_offset;
         if (byte_off / kPageBytes >= (uint64_t{1} << kKeyShift)) return false;
         if (((byte_off | len | msg.shm_offset) & ss_mask) != 0) return false;
-        if (msg.shm_offset + len > kMaxShmPages * kPageBytes) return false;
+        const uint64_t shm_end = uint64_t{msg.shm_offset} + len;
+        if (shm_end > uint64_t{kMaxShmPages} * kPageBytes) return false;
         if (!client_data(msg)) return false;
 
-        const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + len + kPageBytes - 1u) / kPageBytes);
+        const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, static_cast<uint32_t>((shm_end + kPageBytes - 1u) / kPageBytes));
         if (!pins) return false;
 
         size_t n = 0;
         for (uint32_t off = msg.shm_offset, rem = len, take; rem; off += take, rem -= take) {
+            const uint32_t pg = off / kPageBytes;
+            if (pg >= pins->npages) return false;
             const uint32_t in_page = off % kPageBytes;
             take = (kPageBytes - in_page < rem) ? (kPageBytes - in_page) : rem;
-            const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
+            const uint64_t pa = pins->pa[pg] + in_page;
             if (dev->dma32 && pa + take > blk::kDma32) return false;
             if (n && seg_buf[n - 1u].phys_addr + seg_buf[n - 1u].byte_len == pa) {
                 seg_buf[n - 1u].byte_len += take;
@@ -1588,6 +1614,7 @@ uint64_t next_volume_work(uint64_t now) {
                 const Disk* bdisk = nullptr;
                 blk::SgBatchReq sg_reqs[kMaxIpcBatch]{};
                 uint32_t blens[kMaxIpcBatch]{};
+                uint32_t saved_owners[kMaxIpcBatch]{};
                 size_t bcount = 0;
                 for (size_t j = idx; j < nmsgs; ++j) {
                     const Disk* d = nullptr;
@@ -1607,6 +1634,11 @@ uint64_t next_volume_work(uint64_t now) {
                         }
                     }
                     if (conflict) break;
+                    // Pin this request's SHM mapping against drop_given_up() while preparing subsequent batch entries.
+                    if (auto* e = g_shm.entry(msgs[j].shm_id)) {
+                        saved_owners[bcount] = e->owner;
+                        if (e->owner == 0u) e->owner = 0xFFFFFFFFu;
+                    }
                     bdisk = d;
                     sg_reqs[bcount] = rq;
                     blens[bcount] = rlen;
@@ -1635,13 +1667,18 @@ uint64_t next_volume_work(uint64_t now) {
                     for (size_t k = 0; k < bcount; ++k) {
                         const abi::IpcMsg& m = msgs[idx + k];
                         const int32_t rc = ok ? static_cast<int32_t>(blens[k]) : static_cast<int32_t>(abi::kErrIo);
-                        if (!ok) g_shm.entry(m.shm_id)->owner = m.client_id;
+                        if (auto* e = g_shm.entry(m.shm_id)) {
+                            e->owner = ok ? saved_owners[k] : m.client_id;
+                        }
                         reply_ids[nreplies] = m.req_id;
                         reply_stats[nreplies] = static_cast<uint32_t>(rc);
                         ++nreplies;
                     }
                     idx += bcount;
                     continue;
+                }
+                for (size_t k = 0; k < bcount; ++k) {
+                    if (auto* e = g_shm.entry(msgs[idx + k].shm_id)) e->owner = saved_owners[k];
                 }
             }
 

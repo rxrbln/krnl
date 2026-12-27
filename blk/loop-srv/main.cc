@@ -19,7 +19,7 @@ KRNL_MOD_ROLE("blk");
 namespace {
 
 constexpr uint32_t kMaxLoops     = 32u;
-constexpr uint32_t kIoChunk      = 65536u;   // 64 KiB backing-file transfer SHM
+constexpr uint32_t kIoChunk      = 262144u;  // 256 KiB backing-file transfer SHM
 constexpr uint32_t kRequestBytes = 262144u;  // largest single client IPC read/write (256 KiB)
 constexpr uint32_t kSectorSize   = 512u;
 
@@ -191,6 +191,7 @@ struct ProbeDev {
 
 bool probe_read_sector(blk::BlkDev* self, abi::IoRing&, uint64_t sector, char* out_buf, size_t len) {
     auto* p = reinterpret_cast<ProbeDev*>(self);
+    if (sector >= p->dev.sectors || sector > (~uint64_t{0} - p->offset) / kSectorSize) return false;
     uint32_t got = 0;
     if (!backing_read(p->fd, p->offset + sector * kSectorSize, reinterpret_cast<uint8_t*>(out_buf), static_cast<uint32_t>(len), &got))
         return false;
@@ -236,14 +237,6 @@ int32_t attach_loop(const char* path, size_t path_len, bool force_ro, int32_t wa
     usr::Vec<char> pcopy;
     if (!pcopy.append(path, path_len) || !pcopy.push('\0')) return abi::kErrNoMem;
 
-    abi::StatInfo st{};
-    abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(pcopy.data()),
-                                 static_cast<uint32_t>(path_len), 0, 204);
-    ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-    const int32_t sr = usr::call_service(g_ring, ssq);
-    if (sr < 0) return sr;
-    if (st.kind != 1 || offset >= st.size || (want_slot < 0 && st.size < kSectorSize)) return abi::kErrInval;
-
     bool ro = force_ro;
     int32_t fd = -1;
     if (!ro) {
@@ -257,6 +250,33 @@ int32_t attach_loop(const char* path, size_t path_len, bool force_ro, int32_t wa
     if (ro) {
         fd = usr::p9_open(g_ring, pcopy.data(), abi::kOpenRead);
         if (fd < 0) return fd;
+    }
+
+    // Stat the opened descriptor (or path while holding fd open) to avoid TOCTOU swaps.
+    abi::StatInfo st{};
+    abi::Sqe fsq = usr::make_sqe(abi::OpCode::kFileControl, static_cast<uint32_t>(fd),
+                                 reinterpret_cast<uintptr_t>(&st), sizeof(st),
+                                 static_cast<uint32_t>(abi::FileControl::kStat), 204);
+    int32_t sr = usr::call_service(g_ring, fsq);
+    if (sr < 0) {
+        abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(pcopy.data()),
+                                     static_cast<uint32_t>(path_len), 0, 204);
+        ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        sr = usr::call_service(g_ring, ssq);
+    }
+    if (sr < 0 || st.kind != 1 || offset >= st.size || (want_slot < 0 && st.size < kSectorSize)) {
+        (void)usr::close(g_ring, fd);
+        return sr < 0 ? sr : abi::kErrInval;
+    }
+    // Reject attaching the same backing inode RW twice (prevents dual-mount corruption).
+    if (!ro && st.inode != 0u) {
+        for (uint32_t i = 0; i < kMaxLoops; ++i) {
+            if (g_loops[i].used && !g_loops[i].ro && g_loops[i].backing_ino == st.inode &&
+                g_loops[i].offset == offset) {
+                (void)usr::close(g_ring, fd);
+                return abi::kErrBusy;
+            }
+        }
     }
 
     LoopDev& d = g_loops[static_cast<uint32_t>(slot)];
@@ -369,7 +389,11 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         p += 3;
         uint64_t off = 0;
         if (p >= end || *p < '0' || *p > '9') return abi::kErrInval;
-        while (p < end && *p >= '0' && *p <= '9') off = off * 10u + static_cast<uint64_t>(*p++ - '0');
+        while (p < end && *p >= '0' && *p <= '9') {
+            const uint64_t digit = static_cast<uint64_t>(*p++ - '0');
+            if (off > (~uint64_t{0} - digit) / 10u) return abi::kErrInval;
+            off = off * 10u + digit;
+        }
         if (p >= end || *p++ != ' ' || p >= end) return abi::kErrInval;
         r = attach_loop(p, static_cast<size_t>(end - p), force_ro, static_cast<int32_t>(num), off);
     } else if (has_pfx("attach_ro ")) {
@@ -415,7 +439,7 @@ int32_t read_parts(const LoopDev& d, const abi::IpcMsg& msg) {
 int32_t handle_rw(LoopDev& d, uint64_t base_byte, uint64_t range_bytes, const abi::IpcMsg& msg) {
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
     if (write && d.ro) return abi::kErrPerm;
-    if (write && msg.file_offset == abi::kBlkDiscard) return abi::kErrOk;
+    if (write && msg.file_offset == abi::kBlkDiscard) return abi::kErrNotImpl;
     if (!write && !msg.len) return backing_sync(d) ? 0 : static_cast<int32_t>(abi::kErrIo);
     if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
     if (msg.file_offset >= range_bytes) return 0;
@@ -467,6 +491,7 @@ int32_t handle_msg(const abi::IpcMsg& msg, int32_t ep_ctl, int32_t ep_ino) {
             found = true;
             first_sec = d.parts[pi].start;
             count_sec = d.parts[pi].count;
+            if (first_sec >= d.sectors || count_sec == 0u || count_sec > d.sectors - first_sec) return abi::kErrInval;
             base_byte = first_sec * kSectorSize;
             range_bytes = count_sec * kSectorSize;
             if (base_byte >= d.bytes || range_bytes > d.bytes - base_byte) return abi::kErrInval;
@@ -510,17 +535,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     const int32_t ep_ino = serve("/dev/loop.ino", 0);
 
     abi::IpcMsg msg{};
+    uint32_t pending_req = 0;
+    int32_t pending_rc = 0;
     while (!usr::stop_requested()) {
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
                                       reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 101);
         usr::stop_ends_wait(recv);
-        const int32_t r = usr::ipc_recv(g_ring, recv);
+        const int32_t r = pending_req
+            ? usr::ipc_reply_and_recv(g_ring, recv, true, pending_req, static_cast<uint32_t>(pending_rc))
+            : usr::ipc_recv(g_ring, recv);
+        pending_req = 0;
         if (r <= 0) continue;
-        const int32_t rc = handle_msg(msg, ep_ctl, ep_ino);
-        if (msg.req_id != 0) {
-            abi::Sqe rep = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(rc), 103);
-            (void)usr::ring_call(g_ring, rep);
-        }
+        pending_rc = handle_msg(msg, ep_ctl, ep_ino);
+        pending_req = msg.req_id;
+    }
+    if (pending_req != 0) {
+        (void)usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, pending_req, 0, 0, static_cast<uint32_t>(pending_rc), 103));
     }
 
     for (uint32_t i = 0; i < kMaxLoops; ++i) {

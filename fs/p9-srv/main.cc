@@ -194,38 +194,50 @@ struct VirtioP9Dev {
     bool p9_walk(uint32_t base_fid, uint32_t new_fid, const char* rel, size_t rlen) {
         while (rlen > 0 && rel[0] == '/') { ++rel; --rlen; }
         while (rlen > 0 && rel[rlen - 1] == '/') --rlen;
-        const char* segs[16];
-        size_t slens[16];
-        uint16_t nsegs = 0;
-        if (!(rlen == 0 || (rlen == 1 && rel[0] == '.'))) {
-            size_t p = 0;
-            while (p < rlen && nsegs < 16) {
+        auto walk_hop = [&](uint32_t from_fid, uint32_t to_fid, const char* const* segs, const size_t* slens, uint16_t nsegs) -> bool {
+            wr_le32(dma->req + 7, from_fid);
+            wr_le32(dma->req + 11, to_fid);
+            wr_le16(dma->req + 15, nsegs);
+            uint32_t off = 17u;
+            for (uint16_t i = 0; i < nsegs; ++i) {
+                if (off + 2u + slens[i] > sizeof(dma->req)) return false;
+                wr_le16(dma->req + off, static_cast<uint16_t>(slens[i]));
+                off += 2u;
+                for (size_t k = 0; k < slens[i]; ++k) dma->req[off++] = static_cast<uint8_t>(segs[i][k]);
+            }
+            uint8_t rt = 0; uint32_t rl = 0;
+            if (!rpc(kP9Twalk, off, &rt, &rl) || rl < 9u) return false;
+            return rd_le16(dma->resp + 7) == nsegs;
+        };
+        if (rlen == 0 || (rlen == 1 && rel[0] == '.')) {
+            return walk_hop(base_fid, new_fid, nullptr, nullptr, 0u);
+        }
+        // Walk in 16-component Twalk hops so deep paths (>16 components) are never silently truncated.
+        uint32_t cur_fid = base_fid;
+        bool cloned = false;
+        size_t p = 0;
+        while (p < rlen) {
+            const char* segs[16];
+            size_t slens[16];
+            uint16_t nsegs = 0;
+            while (p < rlen && nsegs < 16u) {
                 while (p < rlen && rel[p] == '/') ++p;
                 if (p >= rlen) break;
-                size_t s = p;
+                const size_t s = p;
                 while (p < rlen && rel[p] != '/') ++p;
                 segs[nsegs] = rel + s;
                 slens[nsegs] = p - s;
                 ++nsegs;
             }
+            if (nsegs == 0u) break;
+            if (!walk_hop(cur_fid, new_fid, segs, slens, nsegs)) {
+                if (cloned) (void)p9_clunk(new_fid);
+                return false;
+            }
+            cur_fid = new_fid;
+            cloned = true;
         }
-        wr_le32(dma->req + 7, base_fid);
-        wr_le32(dma->req + 11, new_fid);
-        wr_le16(dma->req + 15, nsegs);
-        uint32_t off = 17u;
-        for (uint16_t i = 0; i < nsegs; ++i) {
-            if (off + 2u + slens[i] > sizeof(dma->req)) return false;
-            wr_le16(dma->req + off, static_cast<uint16_t>(slens[i]));
-            off += 2u;
-            for (size_t k = 0; k < slens[i]; ++k) dma->req[off++] = static_cast<uint8_t>(segs[i][k]);
-        }
-        uint8_t rt = 0; uint32_t rl = 0;
-        if (!rpc(kP9Twalk, off, &rt, &rl)) return false;
-        const uint16_t nwqid = rd_le16(dma->resp + 7);
-        if (nwqid != nsegs) {
-            return false;
-        }
-        return true;
+        return cloned;
     }
 
     bool p9_set_size(uint32_t fid, uint32_t size) {
@@ -238,7 +250,8 @@ struct VirtioP9Dev {
         return rpc(kP9Tsetattr, kLen, &rt, &rl);
     }
 
-    bool p9_getattr(uint32_t fid, uint32_t* mode_out, uint64_t* size_out, uint64_t* blocks_out) {
+    bool p9_getattr(uint32_t fid, uint32_t* mode_out, uint64_t* size_out, uint64_t* blocks_out,
+                    uint32_t* uid_out = nullptr, uint32_t* gid_out = nullptr) {
         wr_le32(dma->req + 7, fid);
         wr_le64(dma->req + 11, 0x3FFULL); // basic mask
         uint8_t rt = 0; uint32_t rl = 0;
@@ -249,6 +262,8 @@ struct VirtioP9Dev {
         // valid[8] (7), qid[13] (15), mode[4] (28), uid[4] (32), gid[4] (36),
         // nlink[8] (40), rdev[8] (48), size[8] (56), blksize[8] (64), blocks[8] (72)
         if (mode_out)   *mode_out   = rd_le32(dma->resp + 28);
+        if (uid_out)    *uid_out    = rd_le32(dma->resp + 32);
+        if (gid_out)    *gid_out    = rd_le32(dma->resp + 36);
         if (size_out)   *size_out   = rd_le64(dma->resp + 56);
         if (blocks_out) *blocks_out = rd_le64(dma->resp + 72);
         return true;
@@ -334,7 +349,9 @@ struct VirtioP9Dev {
         for (uint32_t i = 0; i < count; ++i) dma->req[23u + i] = static_cast<uint8_t>(src[i]);
         uint8_t rt = 0; uint32_t rl = 0;
         if (!rpc(kP9Twrite, 23u + count, &rt, &rl) || rl < 11u) return abi::kErrInval;
-        return static_cast<int32_t>(rd_le32(dma->resp + 7));
+        uint32_t wrote = rd_le32(dma->resp + 7);
+        if (wrote > count) wrote = count;
+        return static_cast<int32_t>(wrote);
     }
 
     bool p9_readdir_list(uint32_t fid, usr::DirText& out) {
@@ -569,19 +586,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (exclusive) p9_flags |= 0x80u; // O_EXCL of 9P2000.L
                 reply_status = abi::kErrNoEnt;
                 if (dev.p9_walk(kP9RootFid, pfid, pdata, rlen)) {
-                    uint32_t mode = 0;
-                    dev.p9_getattr(pfid, &mode, nullptr, nullptr);
-                    is_dir = ((mode & 0xF000u) == 0x4000u);
-                    if (exclusive) {
+                    uint32_t mode = 0, fuid = 0, fgid = 0;
+                    if (!dev.p9_getattr(pfid, &mode, nullptr, nullptr, &fuid, &fgid)) {
                         dev.p9_clunk(pfid);
-                        reply_status = abi::kErrExists;
-                    } else if ((msg.file_offset & abi::kOpenNoFollow) != 0u && (mode & 0xF000u) == 0xA000u) {
+                        reply_status = abi::kErrIo;
+                    } else if (!usr::Client(ring, msg).may_open({fuid, fgid, static_cast<uint16_t>(mode & 07777u)}, msg.file_offset)) {
                         dev.p9_clunk(pfid);
                         reply_status = abi::kErrPerm;
-                    } else if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags)) {
-                        opened = true;
                     } else {
-                        dev.p9_clunk(pfid);
+                        is_dir = ((mode & 0xF000u) == 0x4000u);
+                        if (exclusive) {
+                            dev.p9_clunk(pfid);
+                            reply_status = abi::kErrExists;
+                        } else if ((msg.file_offset & abi::kOpenNoFollow) != 0u && (mode & 0xF000u) == 0xA000u) {
+                            dev.p9_clunk(pfid);
+                            reply_status = abi::kErrPerm;
+                        } else if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags)) {
+                            opened = true;
+                        } else {
+                            dev.p9_clunk(pfid);
+                        }
                     }
                 } else if (msg.file_offset & abi::kOpenCreate) {
                     const char* par = nullptr; const char* leaf = nullptr;

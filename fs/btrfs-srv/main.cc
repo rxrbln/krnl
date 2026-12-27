@@ -644,7 +644,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     reply_status = abi::kErrInval;
                 } else if (g_fids[fid - 1u].is_ctl) {
                     if (usr::starts_with(src, wlen, "sync")) {
-                        reply_status = fs.commit_transaction() ? static_cast<int32_t>(wlen) : abi::kErrIo;
+                        if (!abi::client_root(msg)) reply_status = abi::kErrPerm;
+                        else reply_status = fs.commit_transaction() ? static_cast<int32_t>(wlen) : abi::kErrIo;
                     } else if (usr::starts_with(src, wlen, "unmount")) {
                         bool in_use = false;
                         for (size_t i = 0; i < g_fids.size(); ++i) {
@@ -685,8 +686,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 reply_status = abi::kErrPerm;
             } else if (!g_fids.open(msg.fid) || !g_fids[msg.fid - 1u].writable) {
                 reply_status = abi::kErrBadFd;
+            } else if (g_fids[msg.fid - 1u].lost) {
+                reply_status = abi::kErrIo;
             } else if (g_fids[msg.fid - 1u].is_ctl || g_fids[msg.fid - 1u].inode.is_dir) {
                 reply_status = abi::kErrInval;
+            } else if (!fs.can_change(g_fids[msg.fid - 1u].inode)) {
+                reply_status = abi::kErrPerm;
             } else {
                 OpenFid& f = g_fids[msg.fid - 1u];
                 if (!fs.truncate_file(f.inode, msg.file_offset)) {
