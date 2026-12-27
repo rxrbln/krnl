@@ -58,6 +58,13 @@ KRNL_INTEL_7260_BT_FILES(EMBED_BT_FILE)
 #undef BT_FW_PATH
 
 .balign 16
+.global g_mod_iwlwifi_6000_start
+.global g_mod_iwlwifi_6000_end
+g_mod_iwlwifi_6000_start:
+    .incbin "lib/firmware/iwlwifi-6000-4.ucode"
+g_mod_iwlwifi_6000_end:
+
+.balign 16
 .global g_mod_iwlwifi_7260_start
 .global g_mod_iwlwifi_7260_end
 g_mod_iwlwifi_7260_start:

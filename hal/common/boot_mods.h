@@ -121,6 +121,7 @@ extern const uint8_t g_mod_sof_cnl_start[], g_mod_sof_cnl_end[];
 #define DECLARE_BT_FILE(id, name) extern const uint8_t g_mod_##id##_start[], g_mod_##id##_end[];
 KRNL_INTEL_7260_BT_FILES(DECLARE_BT_FILE)
 #undef DECLARE_BT_FILE
+extern const uint8_t g_mod_iwlwifi_6000_start[], g_mod_iwlwifi_6000_end[];
 extern const uint8_t g_mod_iwlwifi_7260_start[], g_mod_iwlwifi_7260_end[];
 extern const uint8_t g_mod_iwlwifi_licence_start[], g_mod_iwlwifi_licence_end[];
 #endif
@@ -236,6 +237,7 @@ template <class Add> constexpr void each_boot_module(Add add) {
 #define ADD_BT_FILE(id, name) add(#name, g_mod_##id##_start, g_mod_##id##_end);
     KRNL_INTEL_7260_BT_FILES(ADD_BT_FILE)
 #undef ADD_BT_FILE
+    add("iwlwifi-6000-4.ucode", g_mod_iwlwifi_6000_start, g_mod_iwlwifi_6000_end);
     add("iwlwifi-7260-17.ucode", g_mod_iwlwifi_7260_start, g_mod_iwlwifi_7260_end);
     add("LICENCE.iwlwifi_firmware", g_mod_iwlwifi_licence_start, g_mod_iwlwifi_licence_end);
 #endif
