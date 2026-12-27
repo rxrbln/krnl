@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "gl/gl.h"
+#include "gl.h"
 #include "abi/drm.h"
 #include "abi/wm.h"
 #include "abi/endian.h"

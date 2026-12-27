@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gl/gl.h"
+#include "GL/gl.h"
 #include "common/ring_client.h"
 #include "usr/usr.h"
 
