@@ -565,12 +565,13 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n, const NicDe
     c->rcv = end;
     if (filled) return send_ack(c);
     // Leave startup, short segments and tight windows on the normal policy.
-    // Continue bulk ACK batching for at most two ticks. Never slide its deadline.
-    const bool batch = bulk && room - n >= 16384u && (!c->ack_segs || (!due(c->ack_at) && c->ack_at - g_now <= 2u));
+    // Never slide the deadline of an existing batch.
+    const uint32_t delay = bulk ? nic->bulk_ack_ms : 0u;
+    const bool batch = bulk && room - n >= 16384u && (!c->ack_segs || (!due(c->ack_at) && c->ack_at - g_now <= delay));
     if (++c->ack_segs >= (batch ? 64u : 2u)) {
         c->ack_due = true;
     } else if (!c->ack_at) {
-        c->ack_at = g_now + (batch ? 2u : 40u);
+        c->ack_at = g_now + (batch ? delay : 40u);
         if (!c->ack_at) c->ack_due = true; // zero denotes an unarmed timer
         else wake_at(c->ack_at);
     }

@@ -3889,6 +3889,12 @@ NicDev* probe_ipw2x00(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     d->base.wifi = &kIpwWifiOps;
     d->base.rx_ring_size = kIpwEthRxSlots;
     d->base.tx_frame = ipw_nic_tx_frame;
+    if (!d->is_2100) {
+        // Avoid contending for airtime with every other full-size TCP segment.
+        // TCP still handles startup, gap recovery and the ACK deadline.
+        d->base.bulk_ack_ms = 4u;
+        d->base.defer_bulk_ack = [](const NicDev*) { return true; };
+    }
     d->base.rx_has_pending = ipw_nic_rx_has_pending;
     d->base.rx_pop = ipw_nic_rx_pop;
     d->base.rx_repost = ipw_nic_rx_repost;
