@@ -1599,10 +1599,17 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
 }
 
 // True when no function wants an interrupt whose driver listens to this line. One without a driver is switched off.
-bool irq_without_source(uint32_t irq) {
+bool irq_without_source(uint32_t irq, bool& unknown) {
+    unknown = false;
+    bool asserted = false;
     for (PciDevice& d : g_pci_devs) {
         if (d.msi_enabled != 0 || (d.irq != irq && d.intx_irq != irq)) continue;
-        if (!d.intx_status) return false; // it cannot tell
+        // A pre-2.3 function cannot report INTx, but a later function on
+        // the same line may be asserting it without a driver.
+        if (!d.intx_status) {
+            unknown = true;
+            continue;
+        }
         const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
         if ((cs & abi::kPciCmdIntxOff) != 0 || (cs >> 16 & abi::kPciStsInterrupt) == 0) continue;
         if (!pci_irq_claimed(d)) {
@@ -1613,15 +1620,16 @@ bool irq_without_source(uint32_t irq) {
         } else if (d.irq != irq) {
             continue; // the driver has kept the line it got at the start
         }
-        return false;
+        asserted = true;
     }
+    if (asserted) { unknown = false; return false; }
     // Other sources than PCI functions cannot tell either.
     for (const IrqClaim& c : g_irq_lines[irq].claims) {
         bool pci = false;
         for (const PciDevice& d : g_pci_devs) pci |= d.msi_enabled == 0 && (d.irq == irq || d.intx_irq == irq) && pci_driven_by(d, c.slot);
-        if (!pci) return false;
+        if (!pci) { unknown = false; return false; }
     }
-    return true;
+    return !unknown;
 }
 
 const hal::KernelCallbacks g_callbacks{

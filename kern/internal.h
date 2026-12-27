@@ -154,6 +154,9 @@ struct IrqLine {
     bool held;      // in g_held_irqs
     bool routed;    // PCI functions are on it that tell whether they interrupt
     bool limited;   // fires without end, only open once per grace period
+    uint64_t retry_tick; // temporary backoff when a legacy PCI function cannot report INTx
+    uint32_t retry_backoff;
+    bool legacy_logged;
     uint32_t fires;
     uint32_t stray; // looks in a row that found no source
     uint64_t stray_tick; // of the first one
@@ -1814,7 +1817,7 @@ void grow_klog(uint64_t ram, uint32_t cpus);
 void init_limits(uint32_t cpus);
 void link_smt_siblings();
 void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot);
-bool irq_without_source(uint32_t irq);
+bool irq_without_source(uint32_t irq, bool& unknown);
 void irq_look_for_stray(uint32_t irq, IrqLine& line);
 void msi_check_storm(uint32_t irq, IrqLine& line);
 void msi_log_storm(uint32_t irq, IrqLine& line);
