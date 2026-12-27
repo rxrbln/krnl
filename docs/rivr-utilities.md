@@ -221,8 +221,19 @@ can leave a partial repair. Exit status is 0 for consistent metadata,
 1 for a successful repair, 4 for uncorrected errors, 8 for unsupported
 formats or operational failure and 16 for invalid arguments.
 
-To inspect a file containing an existing ext2 filesystem, choose an
-unused loop number and an empty directory.
+To inspect a file containing an existing filesystem, `mount` can attach
+a regular image automatically (or with `-o loop`, optionally with
+`offset=BYTES` for a partitioned image) and auto-detect the filesystem
+type; `umount` detaches the loop device automatically:
+
+```sh
+mkdir /mnt/demo
+mount -r image /mnt/demo                 # auto-loop + auto-fs
+mount -o loop,ro,offset=1M disk.img /mnt/demo
+umount /mnt/demo                         # detaches loop device
+```
+
+Or attach manually with `losetup` to inspect or repair first:
 
 ```sh
 losetup /dev/loop0 image

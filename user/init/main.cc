@@ -610,7 +610,7 @@ void detach_loop_num(abi::IoRing& ring, int32_t loop_num) {
     (void)write_loop_ctl(ring, cmd, usr::cstr_len(cmd));
 }
 
-int32_t attach_loop_file(abi::IoRing& ring, const char* path, bool rw,
+int32_t attach_loop_file(abi::IoRing& ring, const char* path, bool rw, uint64_t offset,
                          char (&dev_out)[usr::kDevicePath], int32_t& loop_num_out) {
     // Ensure loop-srv is ready (spawn lazily if not running yet).
     if (!file_exists(ring, "/dev/loop.ctl")) {
@@ -618,6 +618,21 @@ int32_t attach_loop_file(abi::IoRing& ring, const char* path, bool rw,
         if (lpid >= 0) wait_for_service(ring, "/dev/loop.ctl", lpid);
     }
     const uint32_t before = loop_used_mask(ring);
+    if (offset > 0) {
+        uint32_t num = 0;
+        while (num < 32u && ((before >> num) & 1u) != 0u) ++num;
+        if (num >= 32u) return abi::kErrNoMem;
+        char hdr[64]{};
+        (void)usr::fmt_buf(hdr, "attach_at %u %s %llu ", static_cast<unsigned>(num),
+                           rw ? "rw" : "ro", static_cast<unsigned long long>(offset));
+        usr::Vec<char> cmd;
+        if (!cmd.append(hdr, usr::cstr_len(hdr)) || !cmd.append(path, usr::cstr_len(path))) return abi::kErrNoMem;
+        const int32_t r = write_loop_ctl(ring, cmd.data(), cmd.size());
+        if (r < 0) return r;
+        (void)usr::fmt_buf(dev_out, "/dev/loop%u", num);
+        loop_num_out = static_cast<int32_t>(num);
+        return abi::kErrOk;
+    }
     usr::Vec<char> cmd;
     const char* pfx = rw ? "attach_rw " : "attach_ro ";
     if (!cmd.append(pfx, usr::cstr_len(pfx)) || !cmd.append(path, usr::cstr_len(path))) return abi::kErrNoMem;
@@ -661,9 +676,11 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
     const char* mnt_arg = nullptr;
     bool rw = false;
     bool want_loop = false;
+    uint64_t loop_offset = 0;
     for (size_t i = 0; i < ntok; ++i) {
         if (str_eq(tokens[i], "-t") && i + 1u < ntok) {
             fs_type = tokens[++i];
+            if (str_eq(fs_type, "auto")) fs_type = nullptr;
         } else if (str_eq(tokens[i], "-o") && i + 1u < ntok) {
             const char* opts = tokens[++i];
             for (const char* p = opts; *p;) {
@@ -671,6 +688,15 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
                 while (*q && *q != ',') ++q;
                 const size_t olen = static_cast<size_t>(q - p);
                 if (olen == 4u && __builtin_memcmp(p, "loop", 4u) == 0) want_loop = true;
+                else if (olen > 7u && __builtin_memcmp(p, "offset=", 7u) == 0) {
+                    uint64_t v = 0;
+                    for (size_t k = 7u; k < olen; ++k) {
+                        if (p[k] < '0' || p[k] > '9') return abi::kErrInval;
+                        v = v * 10u + static_cast<uint64_t>(p[k] - '0');
+                    }
+                    want_loop = true;
+                    loop_offset = v;
+                }
                 else if (olen == 2u && __builtin_memcmp(p, "rw", 2u) == 0) rw = true;
                 else if (olen == 2u && __builtin_memcmp(p, "ro", 2u) == 0) rw = false;
                 p = *q ? q + 1 : q;
@@ -700,7 +726,7 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
         const int32_t sr = ring_call_retry(ring, ssq);
         if (sr < 0) return sr;
         if (st.kind != 1) return abi::kErrInval;
-        const int32_t lr = attach_loop_file(ring, dev_arg, rw, dev, loop_num);
+        const int32_t lr = attach_loop_file(ring, dev_arg, rw, loop_offset, dev, loop_num);
         if (lr < 0) return lr;
     } else if (!usr::find_volume(ring, dev_arg, dev)) {
         return abi::kErrNoEnt;
