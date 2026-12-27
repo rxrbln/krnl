@@ -231,6 +231,18 @@ hid::HidDev* probe_usb_hid(abi::IoRing& ring) {
     find_devices(&d);
     d.ps2_fb               = hid::probe_ps2(ring);
     d.base.ps2_aux         = d.ps2_fb->ps2_aux;
+    // The i8042 belongs to the fallback, even when USB is the primary
+    // event source. Its controller and scan set can be lost across S3.
+    d.base.suspend = [](hid::HidDev* self, abi::IoRing& ring) {
+        auto* ps2 = reinterpret_cast<UsbHidDev*>(self)->ps2_fb;
+        if (ps2 && ps2->suspend) ps2->suspend(ps2, ring);
+    };
+    d.base.resume = [](hid::HidDev* self, abi::IoRing& ring) {
+        auto* ps2 = reinterpret_cast<UsbHidDev*>(self)->ps2_fb;
+        if (ps2 && ps2->resume) ps2->resume(ps2, ring);
+        self->ps2_aux = ps2 ? ps2->ps2_aux : nullptr;
+        if (ps2) self->poll_ms = ps2->poll_ms;
+    };
     d.base.name            = "usb-hid";
     d.base.hw_present      = true;
     d.base.poll_ms         = d.ps2_fb->poll_ms;

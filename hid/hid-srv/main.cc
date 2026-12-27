@@ -85,12 +85,14 @@ struct HidState {
     EventQueue<64> kbd;
     EventQueue<64> mouse;
     EventQueue<16> media;
+    uint32_t key_presses = 0;
     bool mute_down = false;
     abi::InputEvent held_key{};
 };
 
 void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
     auto& state = *static_cast<HidState*>(ctx);
+    if (ev.value == 1) ++state.key_presses;
     state.display.input(ev);
     if (hid::speaker_key(ev.code) || hid::brightness_direction(ev.code)) {
         if (ev.value == 1 && (ev.code != hid::kSpeakerMute || !state.mute_down)) state.media.push(ev);
@@ -384,6 +386,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     static_cast<unsigned>(state.kbd.count()),
                     static_cast<unsigned>(state.mouse.count()),
                     drv ? drv->kbd_irq : 0u, drv ? drv->mouse_irq : 0u, drv ? drv->poll_ms : 0u);
+                p = usr::fmt_append(out, p, " key_presses=%u", state.key_presses);
                 if (have_panel) {
                     if (idle.dark && panel_rc(abi::kPanelProbe) == abi::kErrBusy) idle.dark = false;
                     p = usr::fmt_append(out, p, " blank_s=%u backlight=%s", idle.seconds, idle.dark ? "off" : "on");
