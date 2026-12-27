@@ -134,14 +134,31 @@ public:
         uintptr_t tag = ~uintptr_t{0};
         void (*code)(JitState*) = nullptr;
     };
+    template <typename T, size_t kChunk = 512>
+    struct StablePool {
+        std::vector<std::unique_ptr<std::array<T, kChunk>>> chunks{};
+        size_t used_in_last = kChunk;
+        T* alloc(const T& init = T{}) {
+            if (used_in_last == kChunk) {
+                chunks.push_back(std::make_unique<std::array<T, kChunk>>());
+                used_in_last = 0;
+            }
+            T& slot = (*chunks.back())[used_in_last++];
+            slot = init;
+            return &slot;
+        }
+        bool empty() const { return chunks.empty(); }
+        void reset_all(const T& val = T{}) {
+            for (size_t c = 0; c < chunks.size(); ++c) {
+                const size_t n = (c + 1u == chunks.size()) ? used_in_last : kChunk;
+                for (size_t i = 0; i < n; ++i) (*chunks[c])[i] = val;
+            }
+        }
+        void clear() { chunks.clear(); used_in_last = kChunk; }
+    };
     void (**alloc_link(uint64_t target_rip))(JitState*);
-    IcSlot* alloc_ic() {
-        _ic_pool.push_back(IcSlot{});
-        return &_ic_pool.back();
-    }
-    void clear_ics() {
-        for (IcSlot& ic : _ic_pool) ic = IcSlot{};
-    }
+    IcSlot* alloc_ic() { return _ic_pool.alloc(IcSlot{}); }
+    void clear_ics() { _ic_pool.reset_all(IcSlot{}); }
     void unlink_rip(uint64_t rip);
     void evict_dispatch(const Region& r) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
@@ -313,8 +330,8 @@ private:
     std::unordered_map<uint32_t, std::array<uint64_t, kPage / 64u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
     std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};
     std::vector<Region*> _non_global_regions{};           // regions touching each physical page
-    std::deque<void (*)(JitState*)> _link_pool{};
-    std::deque<IcSlot> _ic_pool{};
+    StablePool<void (*)(JitState*)> _link_pool{};
+    StablePool<IcSlot> _ic_pool{};
     std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
     std::unique_ptr<CompileCache> _compile_cache;

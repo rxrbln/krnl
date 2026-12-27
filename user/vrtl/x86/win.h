@@ -60,6 +60,8 @@ public:
     static constexpr uint16_t kFsSel = 0x3Bu; // TEB segment
 
     static constexpr uint32_t kApiCallbackReturn = 0x00FFFFFFu;
+    static constexpr uint32_t kApiThreadExit     = 0x00FFFFFEu;
+    static constexpr uint32_t kApiDialogLoop     = 0x00FFFFFDu;
 
     // Guest memory accessors (bounds-checked against _arena_size)
     uint8_t* gptr(uint32_t va, uint32_t len = 1u) const;
@@ -190,6 +192,12 @@ public:
         bool     primary = false;
         uint32_t ref_count = 1;
     };
+    struct GdiBitmap {
+        uint32_t bits_va = 0;
+        uint32_t width = 0, height = 0, bpp = 8, pitch = 0;
+        bool     top_down = false;
+        uint32_t palette[256]{}; // 0x00RRGGBB
+    };
     struct HandleObj {
         HandleKind kind = HandleKind::kNone;
         int fd = -1;
@@ -198,6 +206,7 @@ public:
         std::string str0;
         std::unique_ptr<FindState> find;
         std::unique_ptr<WinWnd> wnd;
+        std::unique_ptr<GdiBitmap> dib;
         std::unique_ptr<DDrawSurface> dds;
         std::unique_ptr<DDrawPalette> ddp;
         std::unique_ptr<DSoundBuffer> dsb;
@@ -215,6 +224,14 @@ public:
     void register_wsock32();
     void register_dx();
     void register_compat();
+    void register_dialogs();
+
+    // Cooperative guest multithreading & modal dialog loop helpers
+    bool yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force = false);
+    void exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t code);
+    void handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs);
+    void render_active_dialog();
+    void present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t w, int32_t h, int32_t sx, int32_t sy);
 
     uint32_t find_pe_resource(uint32_t hmod, uint32_t type_id, const std::string& type_name,
                               uint32_t name_id, const std::string& res_name, uint32_t& out_size) const;
@@ -247,6 +264,46 @@ private:
         uint32_t saved_rsp = 0;
         uint32_t saved_eax = 0;
         bool preserve_eax = false;
+    };
+    struct GuestThread {
+        uint32_t tid = 1001u;
+        uint32_t handle = 0u;
+        uint32_t stack_base = 0u;
+        uint32_t stack_size = 0u;
+        uint32_t teb_va = 0u;
+        abi::x86::VmRegs regs{};
+        std::vector<CallbackFrame> cb_frames;
+        std::vector<uint32_t> tls_vals;
+        uint32_t last_error = 0u;
+        uint32_t suspend_count = 0u;
+        bool alive = true;
+        bool exited = false;
+        uint32_t exit_code = 0u;
+        uint32_t wait_handle = 0u;
+        uint64_t sleep_until_ns = 0u;
+    };
+    struct DlgCtrl {
+        uint16_t id = 0;
+        uint16_t atom = 0; // 0x80=BUTTON, 0x81=EDIT, 0x82=STATIC, 0x83=LISTBOX, 0x85=COMBOBOX
+        int32_t  x = 0, y = 0, w = 0, h = 0;
+        uint32_t style = 0;
+        uint32_t hwnd = 0;
+        std::string text;
+        bool checked = false;
+        uint32_t max_chars = 256u;
+    };
+    struct DialogState {
+        uint32_t hdlg = 0;
+        uint32_t dlg_proc = 0;
+        uint32_t saved_rip = 0;
+        uint32_t saved_rsp = 0;
+        int32_t  x = 80, y = 60, w = 480, h = 320;
+        std::string title;
+        std::vector<DlgCtrl> ctrls;
+        int32_t focus_idx = -1;
+        bool ended = false;
+        uint32_t result = 0;
+        bool dirty = true;
     };
     struct RegValue {
         uint32_t type = 1; // REG_SZ=1, REG_BINARY=3, REG_DWORD=4
@@ -523,10 +580,38 @@ private:
     uint32_t k32_format_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_profile_int_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_create_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_exit_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_resume_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_open_event_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_wait_multiple(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_full_path_name_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_short_path_name_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_windows_dir_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_system_dir_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_move_file_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_remove_dir_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lstrcmp_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_get_user_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_reg_open_legacy_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_reg_delete_value_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_delete_key_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_enum_key_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_enum_value_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_query_info_key_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_open_process_token(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_wvsprintf_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_wait_message(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_dialog_box_param_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_end_dialog(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_dlg_item(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_dlg_ctrl_id(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_dlg_item_text_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_dlg_item_text_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_send_dlg_item_msg_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_dib_color_table(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_palette_entries(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_stretch_blt(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_stretch_dibits(Machine&, abi::x86::VmRegs&);
     uint32_t u32_load_string_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_call_wndproc_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_prop_a(Machine&, abi::x86::VmRegs&);
@@ -584,11 +669,19 @@ private:
     uint32_t _next_thunk_va = kThunkBaseVa;
     uint32_t _next_com_va = kComVtableVa;
     uint32_t _cb_ret_stub_va = 0;
+    uint32_t _thread_exit_stub_va = 0;
+    uint32_t _dlg_loop_stub_va = 0;
     uint32_t _def_wndproc_va = 0;
     std::vector<ThunkEntry> _thunks;
     std::unordered_map<std::string, uint32_t> _api_by_name; // "dll!func" -> stub_va
     std::unordered_map<std::string, uint32_t> _api_by_ord;  // "dll@#ord" -> stub_va
     std::vector<CallbackFrame> _cb_frames;
+    std::vector<GuestThread> _threads;
+    size_t _cur_thread = 0;
+    uint32_t _next_tid = 1002u;
+    uint32_t _api_slice_ticks = 0;
+    std::vector<DialogState> _dlg_stack;
+    uint32_t _gdi_palette[256]{};
 
     // Virtual & heap allocators
     uint32_t _next_dll_va = kDllRegionVa;

@@ -529,8 +529,26 @@ uint32_t Win::k32_get_module_handle_a(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_get_module_filename_a(Machine&, abi::x86::VmRegs& regs) {
     Module* m = find_module_by_handle(arg(regs, 0));
-    const std::string s = m ? ("C:\\" + m->name) : "C:\\app.exe";
-    return write_cstr(arg(regs, 1), arg(regs, 2), s);
+    if (!m) return write_cstr(arg(regs, 1), arg(regs, 2), "C:\\app.exe");
+    // Reverse-map host_path against mapped Windows drives (e.g. /cd/install.exe -> D:\install.exe)
+    if (!m->host_path.empty()) {
+        for (int d = 0; d < 26; ++d) {
+            const std::string& hd = _drives[d].host_dir;
+            if (hd.empty()) continue;
+            if (m->host_path.size() >= hd.size() && m->host_path.compare(0, hd.size(), hd) == 0 &&
+                (m->host_path.size() == hd.size() || m->host_path[hd.size()] == '/')) {
+                std::string rel = m->host_path.substr(hd.size());
+                for (char& c : rel) if (c == '/') c = '\\';
+                if (rel.empty() || rel[0] != '\\') rel.insert(rel.begin(), '\\');
+                std::string wp;
+                wp.push_back(static_cast<char>('A' + d));
+                wp.push_back(':');
+                wp += rel;
+                return write_cstr(arg(regs, 1), arg(regs, 2), wp);
+            }
+        }
+    }
+    return write_cstr(arg(regs, 1), arg(regs, 2), "C:\\" + m->name);
 }
 
 uint32_t Win::k32_load_library_a(Machine&, abi::x86::VmRegs& regs) {
@@ -623,10 +641,15 @@ uint32_t Win::k32_qpf(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
-uint32_t Win::k32_sleep(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::k32_sleep(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t ms = arg(regs, 0);
     pump_window_events();
     mix_dsound_audio();
+    if (_threads.size() > 1u) {
+        regs.rax = 0;
+        if (ms > 0) _threads[_cur_thread].sleep_until_ns = qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull;
+        if (yield_thread(machine, regs, ms > 0)) return 0;
+    }
     if (ms > 0) poll(nullptr, 0, static_cast<int>(ms > 50u ? 50u : ms));
     return 0;
 }
@@ -644,7 +667,9 @@ uint32_t Win::k32_get_local_time(Machine& m, abi::x86::VmRegs& r) { return k32_g
 uint32_t Win::k32_get_current_process(Machine&, abi::x86::VmRegs&) { return 0xFFFFFFFFu; }
 uint32_t Win::k32_get_current_process_id(Machine&, abi::x86::VmRegs&) { return 1000u; }
 uint32_t Win::k32_get_current_thread(Machine&, abi::x86::VmRegs&) { return 0xFFFFFFFEu; }
-uint32_t Win::k32_get_current_thread_id(Machine&, abi::x86::VmRegs&) { return 1001u; }
+uint32_t Win::k32_get_current_thread_id(Machine&, abi::x86::VmRegs&) {
+    return _cur_thread < _threads.size() ? _threads[_cur_thread].tid : 1001u;
+}
 
 uint32_t Win::k32_tls_alloc(Machine&, abi::x86::VmRegs&) {
     for (size_t i = 0; i < _tls_used.size(); ++i) {
@@ -669,7 +694,8 @@ uint32_t Win::k32_tls_get_value(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_tls_set_value(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t idx = arg(regs, 0);
-    if (idx >= _tls_vals.size()) return 0;
+    if (idx >= _tls_used.size()) return 0;
+    if (idx >= _tls_vals.size()) _tls_vals.resize(idx + 1u, 0u);
     _tls_vals[idx] = arg(regs, 1);
     return 1u;
 }
@@ -681,10 +707,22 @@ uint32_t Win::k32_init_cs(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_noop_cs(Machine&, abi::x86::VmRegs&) { return 0; }
 
 uint32_t Win::k32_create_event_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t name_va = arg(regs, 3);
+    const std::string name = name_va ? to_lower(read_cstr(name_va)) : "";
+    if (!name.empty()) {
+        for (size_t i = 1; i < _handles.size(); ++i) {
+            if (_handles[i].kind == HandleKind::kEvent && _handles[i].str0 == name) {
+                set_last_error(183u /* ERROR_ALREADY_EXISTS */);
+                return static_cast<uint32_t>((i << 2) | 0x100u);
+            }
+        }
+    }
     HandleObj o;
     o.kind = HandleKind::kEvent;
     o.flag0 = arg(regs, 1) != 0; // manual reset
     o.flag1 = arg(regs, 2) != 0; // initial state
+    o.str0 = name;
+    set_last_error(0u);
     return alloc_handle(std::move(o));
 }
 uint32_t Win::k32_set_event(Machine&, abi::x86::VmRegs& regs) {
@@ -695,12 +733,54 @@ uint32_t Win::k32_reset_event(Machine&, abi::x86::VmRegs& regs) {
     if (HandleObj* o = get_handle(arg(regs, 0), HandleKind::kEvent)) { o->flag1 = false; return 1u; }
     return 0;
 }
-uint32_t Win::k32_create_mutex_a(Machine&, abi::x86::VmRegs&) {
-    HandleObj o; o.kind = HandleKind::kMutex; o.flag0 = true;
+uint32_t Win::k32_create_mutex_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t name_va = arg(regs, 2);
+    const std::string name = name_va ? to_lower(read_cstr(name_va)) : "";
+    if (!name.empty()) {
+        for (size_t i = 1; i < _handles.size(); ++i) {
+            if (_handles[i].kind == HandleKind::kMutex && _handles[i].str0 == name) {
+                set_last_error(183u /* ERROR_ALREADY_EXISTS */);
+                return static_cast<uint32_t>((i << 2) | 0x100u);
+            }
+        }
+    }
+    HandleObj o; o.kind = HandleKind::kMutex; o.flag0 = true; o.str0 = name;
+    set_last_error(0u);
     return alloc_handle(std::move(o));
 }
 uint32_t Win::k32_release_mutex(Machine&, abi::x86::VmRegs&) { return 1u; }
-uint32_t Win::k32_wait_single(Machine&, abi::x86::VmRegs&) { return 0u; /* WAIT_OBJECT_0 */ }
+
+uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
+    const uint32_t hval = arg(regs, 0);
+    const uint32_t ms = arg(regs, 1);
+    HandleObj* h = get_handle(hval);
+    if (!h) return 0u;
+    if (h->kind == HandleKind::kThread) {
+        const size_t ti = h->aux0;
+        if (ti < _threads.size() && !_threads[ti].exited) {
+            if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
+            regs.rax = 0u;
+            _threads[_cur_thread].wait_handle = hval;
+            (void)yield_thread(machine, regs, true);
+            return 0u;
+        }
+        return 0u;
+    }
+    if (h->kind == HandleKind::kEvent) {
+        if (h->flag1) {
+            if (!h->flag0) h->flag1 = false;
+            return 0u;
+        }
+        if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
+        if (_threads.size() > 1u) {
+            regs.rax = 0u;
+            _threads[_cur_thread].wait_handle = hval;
+            (void)yield_thread(machine, regs, true);
+            return 0u;
+        }
+    }
+    return 0u; /* WAIT_OBJECT_0 */
+}
 
 uint32_t Win::k32_interlocked_inc(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t va = arg(regs, 0);

@@ -443,6 +443,53 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         p[7] = 0xCDu; p[8] = 0x80u;
     }
 
+    // Emit thread exit return sentinel stub (when ThreadProc returns, ECX=exitcode, EAX=kApiThreadExit):
+    _thread_exit_stub_va = _next_thunk_va;
+    _next_thunk_va += 16u;
+    {
+        uint8_t* p = _base + _thread_exit_stub_va;
+        p[0] = 0x89u; p[1] = 0xC1u;
+        p[2] = 0xB8u;
+        const uint32_t id = kApiThreadExit;
+        memcpy(p + 3, &id, 4u);
+        p[7] = 0xCDu; p[8] = 0x80u;
+    }
+
+    // Emit modal dialog pump loop stub: mov eax, kApiDialogLoop; int 0x80; jmp $-7
+    _dlg_loop_stub_va = _next_thunk_va;
+    _next_thunk_va += 16u;
+    {
+        uint8_t* p = _base + _dlg_loop_stub_va;
+        p[0] = 0xB8u;
+        const uint32_t id = kApiDialogLoop;
+        memcpy(p + 1, &id, 4u);
+        p[5] = 0xCDu; p[6] = 0x80u;
+        p[7] = 0xEBu; p[8] = 0xF7u; // jmp -9 (back to p[0])
+    }
+
+    // Initialize default 256-entry GDI grayscale palette
+    for (uint32_t i = 0; i < 256u; ++i) _gdi_palette[i] = (i << 16) | (i << 8) | i;
+
+    // Seed standard Windows 98 registry keys (Shell Folders, Program Files, DirectX)
+    auto set_reg_sz = [&](const char* key, const char* val, const char* str) {
+        RegValue rv;
+        rv.type = 1u; // REG_SZ
+        const size_t n = strlen(str) + 1u;
+        rv.data.assign(reinterpret_cast<const uint8_t*>(str), reinterpret_cast<const uint8_t*>(str) + n);
+        _registry[to_lower(key)][to_lower(val)] = std::move(rv);
+    };
+    set_reg_sz("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "Programs", "C:\\Windows\\Start Menu\\Programs");
+    set_reg_sz("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "Start Menu", "C:\\Windows\\Start Menu");
+    set_reg_sz("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "Desktop", "C:\\Windows\\Desktop");
+    set_reg_sz("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "Personal", "C:\\My Documents");
+    set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "Common Programs", "C:\\Windows\\Start Menu\\Programs");
+    set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "Common Start Menu", "C:\\Windows\\Start Menu");
+    set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "Common Desktop", "C:\\Windows\\Desktop");
+    set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion", "ProgramFilesDir", "C:\\Program Files");
+    set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion", "CommonFilesDir", "C:\\Program Files\\Common Files");
+    set_reg_sz("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion", "SystemRoot", "C:\\Windows");
+    set_reg_sz("HKLM\\Software\\Microsoft\\DirectX", "Version", "4.06.02.0436");
+
     // Build command line and environment block in kProcDataVa
     std::string cmdline;
     for (int i = 0; i < argc; ++i) {
@@ -496,6 +543,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     register_wsock32();
     register_dx();
     register_compat();
+    register_dialogs();
 
     // Load the main PE32 executable (and any guest DLLs it imports, e.g. Storm.dll)
     std::string exe_base_name = slash == std::string::npos ? _exe_path : _exe_path.substr(slash + 1u);
@@ -534,6 +582,20 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         }
     }
 
+    // Initialize main guest thread (index 0)
+    _threads.clear();
+    {
+        GuestThread main_t;
+        main_t.tid = 1001u;
+        main_t.stack_base = kStackBaseVa;
+        main_t.stack_size = kStackTopVa - kStackBaseVa;
+        main_t.teb_va = kTebVa;
+        main_t.regs = r;
+        main_t.alive = true;
+        _threads.push_back(std::move(main_t));
+        _cur_thread = 0;
+    }
+
     if (_allow_window && Window::possible(_vm.ring())) {
         _window = std::make_unique<Window>(_vm.ring(), exe_base_name.c_str());
     }
@@ -542,6 +604,96 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     }
 
     return machine.cpu(0).set_regs(r);
+}
+
+bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
+    if (_threads.size() <= 1u) return false;
+    const uint64_t now = qpc_now() * 1000ull;
+    auto is_runnable = [&](GuestThread& t) -> bool {
+        if (!t.alive || t.exited || t.suspend_count > 0u) return false;
+        if (t.sleep_until_ns && now < t.sleep_until_ns) return false;
+        t.sleep_until_ns = 0;
+        if (t.wait_handle) {
+            HandleObj* h = get_handle(t.wait_handle);
+            if (!h) { t.wait_handle = 0; return true; }
+            if (h->kind == HandleKind::kThread) {
+                const size_t ti = h->aux0;
+                if (ti < _threads.size() && !_threads[ti].exited) return false;
+                t.wait_handle = 0;
+                return true;
+            }
+            if (h->kind == HandleKind::kEvent) {
+                if (!h->flag1) return false; // unsignaled
+                if (!h->flag0) h->flag1 = false; // auto-reset
+                t.wait_handle = 0;
+                return true;
+            }
+            t.wait_handle = 0;
+        }
+        return true;
+    };
+
+    const size_t n = _threads.size();
+    size_t next = n;
+    for (size_t step = 1; step <= n; ++step) {
+        const size_t cand = (_cur_thread + step) % n;
+        if (cand == _cur_thread && !force) break;
+        if (is_runnable(_threads[cand])) {
+            next = cand;
+            break;
+        }
+    }
+    if (next == n || next == _cur_thread) {
+        if (force && !is_runnable(_threads[_cur_thread])) {
+            // All threads sleeping or waiting: wait briefly and retry once
+            timespec ts{0, 2'000'000};
+            nanosleep(&ts, nullptr);
+            pump_window_events();
+            mix_dsound_audio();
+            const uint64_t now2 = qpc_now() * 1000ull;
+            for (size_t step = 1; step <= n; ++step) {
+                const size_t cand = (_cur_thread + step) % n;
+                GuestThread& t = _threads[cand];
+                if (!t.alive || t.exited || t.suspend_count > 0u) continue;
+                if (t.sleep_until_ns && now2 < t.sleep_until_ns) continue;
+                t.sleep_until_ns = 0;
+                if (t.wait_handle == 0) { next = cand; break; }
+            }
+        }
+    }
+    if (next == n || next == _cur_thread) {
+        (void)machine;
+        return false;
+    }
+
+    // Save current thread state
+    GuestThread& cur = _threads[_cur_thread];
+    cur.regs = regs;
+    cur.cb_frames = std::move(_cb_frames);
+    cur.tls_vals = std::move(_tls_vals);
+    cur.last_error = _last_error;
+
+    // Switch to next thread
+    _cur_thread = next;
+    GuestThread& nxt = _threads[_cur_thread];
+    regs = nxt.regs;
+    regs.fs = {kFsSel, hw::kSegData32, 0x00000FFFu, nxt.teb_va};
+    _cb_frames = std::move(nxt.cb_frames);
+    _tls_vals = std::move(nxt.tls_vals);
+    _last_error = nxt.last_error;
+    return true;
+}
+
+void Win::exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t code) {
+    if (_cur_thread < _threads.size()) {
+        _threads[_cur_thread].alive = false;
+        _threads[_cur_thread].exited = true;
+        _threads[_cur_thread].exit_code = code;
+    }
+    if (!yield_thread(machine, regs, true)) {
+        _exit_code = static_cast<int>(code);
+        machine.stop(Machine::Stop::kPowerOff);
+    }
 }
 
 bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/) {
@@ -558,12 +710,22 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
         regs.rax = f.preserve_eax ? f.saved_eax : static_cast<uint32_t>(regs.rcx);
         return true;
     }
+    if (id == kApiThreadExit) {
+        exit_current_thread(machine, regs, static_cast<uint32_t>(regs.rcx));
+        return !machine.stopped();
+    }
+    if (id == kApiDialogLoop) {
+        handle_dialog_loop(machine, regs);
+        return !machine.stopped();
+    }
     if (id >= _thunks.size() || !_thunks[id].fn) {
         fprintf(stderr, "vrtl[win]: invalid API thunk id=%u at rip=0x%x\n", id, static_cast<uint32_t>(regs.rip));
         machine.stop(Machine::Stop::kError);
         return false;
     }
     const size_t depth_before = _cb_frames.size();
+    const size_t thr_before = _cur_thread;
+    const size_t dlg_before = _dlg_stack.size();
     const uint32_t a0 = _trace ? arg(regs, 0) : 0u;
     const uint32_t a1 = _trace ? arg(regs, 1) : 0u;
     const uint32_t ret = (this->*_thunks[id].fn)(machine, regs);
@@ -576,14 +738,22 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
                 te.name == "GetModuleHandleA" || te.name == "FindFirstFileA") {
                 fprintf(stderr, "win: %s!%s(\"%s\", 0x%x) -> 0x%x\n",
                         te.dll.c_str(), te.name.c_str(), a0 ? read_cstr(a0, 128u).c_str() : "", a1, ret);
-            } else {
+            } else if (te.name == "RegOpenKeyExA" || te.name == "RegCreateKeyExA" ||
+                       te.name == "RegQueryValueExA" || te.name == "RegSetValueExA") {
+                fprintf(stderr, "win: %s!%s(0x%x, \"%s\") -> 0x%x\n",
+                        te.dll.c_str(), te.name.c_str(), a0, a1 ? read_cstr(a1, 128u).c_str() : "", ret);
+            } else if (te.name != "SetFilePointer" && te.name != "ReadFile") {
                 fprintf(stderr, "win: %s!%s(0x%x, 0x%x) -> 0x%x\n", te.dll.c_str(), te.name.c_str(), a0, a1, ret);
             }
         }
     }
-    // If the handler pushed a guest callback (e.g. DispatchMessageA -> WndProc), do not overwrite its rip/rax!
-    if (_cb_frames.size() == depth_before) {
+    // Only write EAX if handler did not push a callback, enter/exit a dialog, or switch threads
+    if (_cb_frames.size() == depth_before && _cur_thread == thr_before && _dlg_stack.size() == dlg_before) {
         regs.rax = ret;
+        // Periodically time-slice between runnable guest threads
+        if (_threads.size() > 1u && (++_api_slice_ticks & 31u) == 0u) {
+            (void)yield_thread(machine, regs, false);
+        }
     }
     if (machine.stopped()) return false;
     return true;

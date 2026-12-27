@@ -77,7 +77,7 @@ void Jit::clear_dispatch() {
         for (const uint64_t rip : _dispatched) _dispatch[dispatch_index(rip)] = JitState::Dispatch{}, unlink_rip(rip);
     } else {
         for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
-        for (auto& slot : _link_pool) slot = nullptr;
+        _link_pool.reset_all(nullptr);
     }
     clear_ics();
     _dispatched.clear();
@@ -89,8 +89,7 @@ void Jit::clear_dispatch() {
 }
 
 void (**Jit::alloc_link(uint64_t target_rip))(JitState*) {
-    _link_pool.push_back(nullptr);
-    auto* const slot = &_link_pool.back();
+    auto* const slot = _link_pool.alloc(nullptr);
     _links_by_rip[target_rip].push_back(slot);
     return slot;
 }

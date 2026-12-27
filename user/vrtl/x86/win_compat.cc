@@ -253,8 +253,19 @@ void Win::register_compat() {
     k("UnhandledExceptionFilter",  1, &Win::k32_ret_zero);
     k("SetConsoleCtrlHandler",     2, &Win::k32_ret_one);
     k("CreateThread",              6, &Win::k32_create_thread);
-    k("ExitThread",                1, &Win::k32_ret_zero);
+    k("ExitThread",                1, &Win::k32_exit_thread);
+    k("ResumeThread",              1, &Win::k32_resume_thread);
+    k("OpenEventA",                3, &Win::k32_open_event_a);
     k("WaitForMultipleObjects",    4, &Win::k32_wait_multiple);
+    k("GetFullPathNameA",          4, &Win::k32_get_full_path_name_a);
+    k("GetShortPathNameA",         3, &Win::k32_get_short_path_name_a);
+    k("GetWindowsDirectoryA",      2, &Win::k32_get_windows_dir_a);
+    k("GetSystemDirectoryA",       2, &Win::k32_get_system_dir_a);
+    k("MoveFileExA",               3, &Win::k32_move_file_ex_a);
+    k("RemoveDirectoryA",          1, &Win::k32_remove_dir_a);
+    k("SetVolumeLabelA",           2, &Win::k32_ret_one);
+    k("WritePrivateProfileStringA",4, &Win::k32_ret_one);
+    k("lstrcmpA",                  2, &Win::k32_lstrcmp_a);
     k("CreateProcessA",           10, &Win::k32_ret_zero);
     k("GetExitCodeProcess",        2, &Win::k32_ret_one);
     k("LoadModule",                2, &Win::k32_ret_zero);
@@ -263,10 +274,17 @@ void Win::register_compat() {
 
     // --- Missing advapi32.dll APIs ---
     auto a = [&](const char* name, uint8_t n, ApiFn fn) { register_api("advapi32.dll", name, 0, n, fn); };
-    a("GetUserNameA",    2, &Win::adv_get_user_name_a);
-    a("RegOpenKeyA",     3, &Win::adv_reg_open_legacy_a);
-    a("RegDeleteValueA", 2, &Win::adv_reg_delete_value_a);
-    a("RegFlushKey",     1, &Win::k32_ret_zero);
+    a("GetUserNameA",          2, &Win::adv_get_user_name_a);
+    a("RegOpenKeyA",           3, &Win::adv_reg_open_legacy_a);
+    a("RegDeleteValueA",       2, &Win::adv_reg_delete_value_a);
+    a("RegDeleteKeyA",         2, &Win::adv_reg_delete_key_a);
+    a("RegEnumKeyA",           4, &Win::adv_reg_enum_key_a);
+    a("RegEnumValueA",         8, &Win::adv_reg_enum_value_a);
+    a("RegQueryInfoKeyA",     12, &Win::adv_reg_query_info_key_a);
+    a("RegFlushKey",           1, &Win::k32_ret_zero);
+    a("OpenProcessToken",      3, &Win::adv_open_process_token);
+    a("LookupPrivilegeValueA", 3, &Win::k32_ret_one);
+    a("AdjustTokenPrivileges", 6, &Win::k32_ret_one);
 
     // --- Missing user32.dll APIs (exact stdcall arg counts!) ---
     auto u = [&](const char* name, uint8_t n, ApiFn fn) { register_api("user32.dll", name, 0, n, fn); };
@@ -310,7 +328,7 @@ void Win::register_compat() {
     u("OffsetRect",               3, &Win::u32_offset_rect);
     u("PtInRect",                 3, &Win::u32_pt_in_rect);
     u("IntersectRect",            3, &Win::u32_intersect_rect);
-    u("InvalidateRect",           3, &Win::k32_ret_one);
+    u("InvalidateRect",           3, &Win::u32_update_window);
     u("GetUpdateRgn",             3, &Win::k32_ret_zero);
     u("GetSysColor",              1, &Win::u32_get_sys_color);
     u("SetTimer",                 4, &Win::u32_set_timer);
@@ -321,15 +339,11 @@ void Win::register_compat() {
     u("LoadAcceleratorsA",        2, &Win::k32_ret_zero);
     u("DestroyAcceleratorTable",  1, &Win::k32_ret_one);
     u("TranslateAcceleratorA",    3, &Win::k32_ret_zero);
-    u("DialogBoxParamA",          5, &Win::k32_ret_zero);
-    u("EndDialog",                2, &Win::k32_ret_one);
-    u("DefDlgProcA",              4, &Win::k32_ret_zero);
-    u("IsDialogMessageA",         2, &Win::k32_ret_zero);
-    u("GetDlgItem",               2, &Win::k32_ret_zero);
-    u("GetDlgCtrlID",             1, &Win::k32_ret_zero);
-    u("GetDlgItemTextA",          4, &Win::k32_ret_zero);
-    u("SetDlgItemTextA",          3, &Win::k32_ret_one);
-    u("SendDlgItemMessageA",      5, &Win::k32_ret_zero);
+    u("wvsprintfA",               3, &Win::u32_wvsprintf_a);
+    u("WaitMessage",              0, &Win::u32_wait_message);
+    u("LoadImageA",               6, &Win::k32_ret_one);
+    u("MessageBeep",              1, &Win::k32_ret_one);
+    u("ExitWindowsEx",            2, &Win::k32_ret_one);
     u("DrawEdge",                 4, &Win::k32_ret_one);
     u("DrawFocusRect",            2, &Win::k32_ret_one);
     u("DrawTextA",                5, &Win::k32_ret_one);
@@ -340,14 +354,15 @@ void Win::register_compat() {
     g("SelectPalette",            3, &Win::k32_ret_one);
     g("RealizePalette",           1, &Win::k32_ret_zero);
     g("GetPaletteEntries",        4, &Win::k32_ret_zero);
-    g("SetPaletteEntries",        4, &Win::k32_ret_zero);
+    g("SetPaletteEntries",        4, &Win::gdi_set_palette_entries);
+    g("SetDIBColorTable",         4, &Win::gdi_set_dib_color_table);
     g("GetSystemPaletteEntries",  4, &Win::k32_ret_zero);
     g("GetSystemPaletteUse",      1, &Win::k32_ret_one);
     g("CreateCompatibleBitmap",   3, &Win::gdi_create_compat_bitmap);
     g("CreateDIBitmap",           6, &Win::gdi_create_compat_bitmap);
     g("GetDIBits",                7, &Win::k32_ret_zero);
-    g("StretchBlt",              11, &Win::k32_ret_one);
-    g("StretchDIBits",           13, &Win::k32_ret_one);
+    g("StretchBlt",              11, &Win::gdi_stretch_blt);
+    g("StretchDIBits",           13, &Win::gdi_stretch_dibits);
     g("PatBlt",                   6, &Win::k32_ret_one);
     g("SetStretchBltMode",        2, &Win::k32_ret_one);
     g("CreateFontA",             14, &Win::gdi_create_font);
@@ -386,10 +401,14 @@ void Win::register_compat() {
     mm("waveOutReset",           1, &Win::k32_ret_zero);
     mm("waveOutSetVolume",       2, &Win::k32_ret_zero);
     mm("waveOutGetID",           2, &Win::k32_ret_zero);
+    mm("PlaySoundA",             3, &Win::k32_ret_one);
 
     register_api("shell32.dll",  "FindExecutableA",           3, 3, &Win::k32_ret_zero);
     register_api("shell32.dll",  "SHGetPathFromIDListA",      0, 2, &Win::k32_ret_zero);
     register_api("shell32.dll",  "SHGetSpecialFolderLocation",0, 3, &Win::k32_ret_one);
+    register_api("shell32.dll",  "SHGetDesktopFolder",        0, 1, &Win::k32_ret_one);
+    register_api("shell32.dll",  "SHGetFileInfoA",            0, 5, &Win::k32_ret_zero);
+    register_api("shell32.dll",  "SHGetMalloc",               0, 1, &Win::k32_ret_one);
     register_api("comdlg32.dll", "GetSaveFileNameA",          0, 1, &Win::k32_ret_zero);
 }
 
@@ -793,20 +812,157 @@ uint32_t Win::k32_format_message_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_get_profile_int_a(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 2); }
 
 uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t tid_va = arg(regs, 5);
+    const uint32_t req_stack = arg(regs, 1);
+    const uint32_t start_va  = arg(regs, 2);
+    const uint32_t param     = arg(regs, 3);
+    const uint32_t flags     = arg(regs, 4);
+    const uint32_t tid_va    = arg(regs, 5);
+    if (!start_va) return 0u;
+
+    const uint32_t stack_sz = req_stack >= 262144u ? ((req_stack + 4095u) & ~4095u) : 262144u;
+    const uint32_t stack_base = vm_alloc(0, stack_sz, 4096u);
+    const uint32_t teb_va = vm_alloc(0, 4096u, 4096u);
+    if (!stack_base || !teb_va) return 0u;
+
+    const uint32_t tid = _next_tid++;
+    const uint32_t stack_top = stack_base + stack_sz - 16u;
+    wr32(teb_va + 0x00u, 0xFFFFFFFFu);
+    wr32(teb_va + 0x04u, stack_top);
+    wr32(teb_va + 0x08u, stack_base);
+    wr32(teb_va + 0x18u, teb_va);
+    wr32(teb_va + 0x20u, 1000u);
+    wr32(teb_va + 0x24u, tid);
+    wr32(teb_va + 0x30u, kPebVa);
+
+    // Push stdcall ThreadProc(param) frame returning to _thread_exit_stub_va
+    uint32_t sp = stack_top;
+    sp -= 4u; wr32(sp, param);
+    sp -= 4u; wr32(sp, _thread_exit_stub_va);
+
+    GuestThread gt;
+    gt.tid = tid;
+    gt.stack_base = stack_base;
+    gt.stack_size = stack_sz;
+    gt.teb_va = teb_va;
+    gt.regs = regs;
+    gt.regs.rip = start_va;
+    gt.regs.rsp = sp;
+    gt.regs.rax = gt.regs.rbx = gt.regs.rcx = gt.regs.rdx = 0;
+    gt.regs.rsi = gt.regs.rdi = gt.regs.rbp = 0;
+    gt.regs.fs.base = teb_va;
+    gt.tls_vals.assign(_tls_used.size(), 0u);
+    gt.suspend_count = (flags & 0x4u /* CREATE_SUSPENDED */) ? 1u : 0u;
+    gt.alive = true;
+
+    const size_t tidx = _threads.size();
     HandleObj obj;
     obj.kind = HandleKind::kThread;
-    obj.aux0 = arg(regs, 2); // start routine
-    obj.aux1 = arg(regs, 3); // param
+    obj.aux0 = static_cast<uint32_t>(tidx);
+    obj.aux1 = tid;
     const uint32_t h = alloc_handle(std::move(obj));
-    if (tid_va) wr32(tid_va, 1002u + (h & 0xFFu));
+    gt.handle = h;
+    _threads.push_back(std::move(gt));
+    if (tid_va) wr32(tid_va, tid);
     return h;
 }
 
-uint32_t Win::k32_wait_multiple(Machine&, abi::x86::VmRegs&) {
+uint32_t Win::k32_exit_thread(Machine& machine, abi::x86::VmRegs& regs) {
+    exit_current_thread(machine, regs, arg(regs, 0));
+    return 0u;
+}
+
+uint32_t Win::k32_resume_thread(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kThread);
+    if (!h || h->aux0 >= _threads.size()) return 0xFFFFFFFFu;
+    GuestThread& gt = _threads[h->aux0];
+    const uint32_t prev = gt.suspend_count;
+    if (gt.suspend_count > 0u) --gt.suspend_count;
+    return prev;
+}
+
+uint32_t Win::k32_open_event_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string name = to_lower(read_cstr(arg(regs, 2)));
+    if (!name.empty()) {
+        for (size_t i = 1; i < _handles.size(); ++i) {
+            if (_handles[i].kind == HandleKind::kEvent && _handles[i].str0 == name) {
+                return static_cast<uint32_t>((i << 2) | 0x100u);
+            }
+        }
+    }
+    set_last_error(2u /* ERROR_FILE_NOT_FOUND */);
+    return 0u;
+}
+
+uint32_t Win::k32_wait_multiple(Machine& machine, abi::x86::VmRegs& regs) {
+    const uint32_t count = arg(regs, 0);
+    const uint32_t arr = arg(regs, 1);
+    const uint32_t ms = arg(regs, 3);
     pump_window_events();
     mix_dsound_audio();
+    if (count > 0 && arr) {
+        for (uint32_t i = 0; i < count && i < 64u; ++i) {
+            const uint32_t hv = rd32(arr + i * 4u);
+            HandleObj* h = get_handle(hv);
+            if (!h) return i;
+            if (h->kind == HandleKind::kThread && h->aux0 < _threads.size() && _threads[h->aux0].exited) return i;
+            if (h->kind == HandleKind::kEvent && h->flag1) {
+                if (!h->flag0) h->flag1 = false;
+                return i;
+            }
+        }
+        if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
+        if (_threads.size() > 1u) {
+            regs.rax = 0u;
+            _threads[_cur_thread].wait_handle = rd32(arr);
+            (void)yield_thread(machine, regs, true);
+        }
+    }
     return 0u; // WAIT_OBJECT_0
+}
+
+uint32_t Win::k32_get_full_path_name_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string rel = read_cstr(arg(regs, 0));
+    const uint32_t cap = arg(regs, 1);
+    const uint32_t dst = arg(regs, 2);
+    const uint32_t ppart = arg(regs, 3);
+    std::string full;
+    if (rel.size() >= 2 && rel[1] == ':') full = rel;
+    else if (!rel.empty() && (rel[0] == '\\' || rel[0] == '/')) full = "C:" + rel;
+    else full = "C:\\" + rel;
+    for (char& c : full) if (c == '/') c = '\\';
+    const uint32_t n = write_cstr(dst, cap, full);
+    if (ppart) {
+        const size_t sl = full.find_last_of('\\');
+        wr32(ppart, sl == std::string::npos ? dst : (dst + static_cast<uint32_t>(sl + 1u)));
+    }
+    return n;
+}
+
+uint32_t Win::k32_get_short_path_name_a(Machine&, abi::x86::VmRegs& regs) {
+    return write_cstr(arg(regs, 1), arg(regs, 2), read_cstr(arg(regs, 0)));
+}
+
+uint32_t Win::k32_get_windows_dir_a(Machine&, abi::x86::VmRegs& regs) {
+    return write_cstr(arg(regs, 0), arg(regs, 1), "C:\\WINDOWS");
+}
+
+uint32_t Win::k32_get_system_dir_a(Machine&, abi::x86::VmRegs& regs) {
+    return write_cstr(arg(regs, 0), arg(regs, 1), "C:\\WINDOWS\\SYSTEM");
+}
+
+uint32_t Win::k32_move_file_ex_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string src = translate_path(read_cstr(arg(regs, 0)));
+    const std::string dst = translate_path(read_cstr(arg(regs, 1)));
+    return ::rename(src.c_str(), dst.c_str()) == 0 ? 1u : 0u;
+}
+
+uint32_t Win::k32_remove_dir_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string p = translate_path(read_cstr(arg(regs, 0)));
+    return ::rmdir(p.c_str()) == 0 ? 1u : 0u;
+}
+
+uint32_t Win::k32_lstrcmp_a(Machine&, abi::x86::VmRegs& regs) {
+    return static_cast<uint32_t>(strcmp(read_cstr(arg(regs, 0)).c_str(), read_cstr(arg(regs, 1)).c_str()));
 }
 
 uint32_t Win::adv_get_user_name_a(Machine&, abi::x86::VmRegs& regs) {
@@ -840,6 +996,187 @@ uint32_t Win::adv_reg_delete_value_a(Machine&, abi::x86::VmRegs& regs) {
     auto it = _registry.find(h->str0);
     if (it != _registry.end()) it->second.erase(name);
     return 0u;
+}
+
+uint32_t Win::adv_reg_delete_key_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
+    const std::string base = h ? h->str0 : std::to_string(arg(regs, 0));
+    const std::string sub = to_lower(read_cstr(arg(regs, 1)));
+    const std::string full = sub.empty() ? base : (base + "\\" + sub);
+    _registry.erase(full);
+    return 0u;
+}
+
+uint32_t Win::adv_reg_enum_key_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
+    const std::string pfx = (h ? h->str0 : std::to_string(arg(regs, 0))) + "\\";
+    const uint32_t want = arg(regs, 1);
+    uint32_t idx = 0;
+    for (const auto& kv : _registry) {
+        if (kv.first.size() > pfx.size() && kv.first.compare(0, pfx.size(), pfx) == 0) {
+            const std::string rest = kv.first.substr(pfx.size());
+            if (rest.find('\\') == std::string::npos) {
+                if (idx == want) {
+                    write_cstr(arg(regs, 2), arg(regs, 3), rest);
+                    return 0u;
+                }
+                ++idx;
+            }
+        }
+    }
+    return 259u; // ERROR_NO_MORE_ITEMS
+}
+
+uint32_t Win::adv_reg_enum_value_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
+    if (!h) return 259u;
+    auto it = _registry.find(h->str0);
+    if (it == _registry.end()) return 259u;
+    const uint32_t want = arg(regs, 1);
+    uint32_t idx = 0;
+    for (const auto& kv : it->second) {
+        if (idx++ == want) {
+            const uint32_t pnc = arg(regs, 3);
+            const uint32_t ncap = pnc ? rd32(pnc) : 0u;
+            const uint32_t nw = write_cstr(arg(regs, 2), ncap, kv.first);
+            if (pnc) wr32(pnc, nw);
+            if (const uint32_t pt = arg(regs, 5)) wr32(pt, kv.second.type);
+            if (const uint32_t pds = arg(regs, 7)) {
+                const uint32_t dcap = rd32(pds);
+                const uint32_t cpy = kv.second.data.size() < dcap ? static_cast<uint32_t>(kv.second.data.size()) : dcap;
+                if (const uint32_t pd = arg(regs, 6); pd && cpy) {
+                    if (uint8_t* p = gptr(pd, cpy)) memcpy(p, kv.second.data.data(), cpy);
+                }
+                wr32(pds, static_cast<uint32_t>(kv.second.data.size()));
+            }
+            return 0u;
+        }
+    }
+    return 259u;
+}
+
+uint32_t Win::adv_reg_query_info_key_a(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
+    uint32_t nvals = 0;
+    if (h) {
+        if (auto it = _registry.find(h->str0); it != _registry.end()) nvals = static_cast<uint32_t>(it->second.size());
+    }
+    if (const uint32_t p = arg(regs, 4)) wr32(p, 0u);
+    if (const uint32_t p = arg(regs, 5)) wr32(p, 64u);
+    if (const uint32_t p = arg(regs, 7)) wr32(p, nvals);
+    if (const uint32_t p = arg(regs, 8)) wr32(p, 64u);
+    if (const uint32_t p = arg(regs, 9)) wr32(p, 256u);
+    return 0u;
+}
+
+uint32_t Win::adv_open_process_token(Machine&, abi::x86::VmRegs& regs) {
+    if (const uint32_t out = arg(regs, 2)) wr32(out, 0x0000BEEFu);
+    return 1u;
+}
+
+uint32_t Win::u32_wvsprintf_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0);
+    const std::string fmt = read_cstr(arg(regs, 1));
+    const uint32_t ap = arg(regs, 2);
+    return write_cstr(dst, 1024u, format_guest_printf(*this, fmt, ap));
+}
+
+uint32_t Win::u32_wait_message(Machine& machine, abi::x86::VmRegs& regs) {
+    pump_window_events();
+    mix_dsound_audio();
+    if (_threads.size() > 1u) {
+        regs.rax = 1u;
+        (void)yield_thread(machine, regs, false);
+    }
+    if (_msg_queue.empty()) {
+        timespec ts{0, 2'000'000};
+        nanosleep(&ts, nullptr);
+        pump_window_events();
+    }
+    return 1u;
+}
+
+uint32_t Win::gdi_set_dib_color_table(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0), start = arg(regs, 1), count = arg(regs, 2), tbl = arg(regs, 3);
+    HandleObj* dc = get_handle(hdc, HandleKind::kDc);
+    HandleObj* bmp = (dc && dc->aux1) ? get_handle(dc->aux1, HandleKind::kBitmap) : nullptr;
+    if (!tbl) return 0u;
+    uint32_t set_n = 0;
+    for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
+        const uint32_t b = rd8(tbl + i * 4u + 0u);
+        const uint32_t g = rd8(tbl + i * 4u + 1u);
+        const uint32_t r = rd8(tbl + i * 4u + 2u);
+        const uint32_t rgb = (r << 16) | (g << 8) | b;
+        _gdi_palette[start + i] = rgb;
+        if (bmp && bmp->dib) bmp->dib->palette[start + i] = rgb;
+        ++set_n;
+    }
+    return set_n;
+}
+
+uint32_t Win::gdi_set_palette_entries(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t start = arg(regs, 1), count = arg(regs, 2), tbl = arg(regs, 3);
+    if (!tbl) return 0u;
+    uint32_t set_n = 0;
+    for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
+        const uint32_t r = rd8(tbl + i * 4u + 0u);
+        const uint32_t g = rd8(tbl + i * 4u + 1u);
+        const uint32_t b = rd8(tbl + i * 4u + 2u);
+        _gdi_palette[start + i] = (r << 16) | (g << 8) | b;
+        ++set_n;
+    }
+    return set_n;
+}
+
+uint32_t Win::gdi_stretch_blt(Machine& m, abi::x86::VmRegs& regs) {
+    // Delegate 1:1 / basic blit to BitBlt presentation
+    const uint32_t src_dc_h = arg(regs, 5);
+    HandleObj* sdc = get_handle(src_dc_h, HandleKind::kDc);
+    HandleObj* sbmp = (sdc && sdc->aux1) ? get_handle(sdc->aux1, HandleKind::kBitmap) : nullptr;
+    if (sbmp && sbmp->dib) {
+        present_gdi_bitmap(*sbmp->dib, static_cast<int32_t>(arg(regs, 1)), static_cast<int32_t>(arg(regs, 2)),
+                           static_cast<int32_t>(arg(regs, 3)), static_cast<int32_t>(arg(regs, 4)),
+                           static_cast<int32_t>(arg(regs, 6)), static_cast<int32_t>(arg(regs, 7)));
+    }
+    (void)m;
+    return 1u;
+}
+
+uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
+    const int32_t dx = static_cast<int32_t>(arg(regs, 1));
+    const int32_t dy = static_cast<int32_t>(arg(regs, 2));
+    const int32_t dw = static_cast<int32_t>(arg(regs, 3));
+    const int32_t dh = static_cast<int32_t>(arg(regs, 4));
+    const int32_t sx = static_cast<int32_t>(arg(regs, 5));
+    const int32_t sy = static_cast<int32_t>(arg(regs, 6));
+    const uint32_t bits = arg(regs, 9), bmi = arg(regs, 10);
+    if (!bits || !bmi) return 0u;
+    const uint32_t hdr_sz = rd32(bmi + 0u);
+    const int32_t w = static_cast<int32_t>(rd32(bmi + 4u));
+    const int32_t raw_h = static_cast<int32_t>(rd32(bmi + 8u));
+    const bool top_down = raw_h < 0;
+    const int32_t h = top_down ? -raw_h : raw_h;
+    const uint16_t bpp = rd16(bmi + 14u) ? rd16(bmi + 14u) : 8u;
+    if (w <= 0 || h <= 0) return 0u;
+    GdiBitmap tmp{};
+    tmp.bits_va = bits;
+    tmp.width = static_cast<uint32_t>(w);
+    tmp.height = static_cast<uint32_t>(h);
+    tmp.bpp = bpp;
+    tmp.pitch = ((static_cast<uint32_t>(w) * bpp + 31u) / 32u) * 4u;
+    tmp.top_down = top_down;
+    const uint32_t pal_off = (hdr_sz >= 40u && hdr_sz <= 124u) ? hdr_sz : 40u;
+    for (uint32_t i = 0; i < 256u; ++i) {
+        if (bpp == 8u && gptr(bmi + pal_off + i * 4u, 4u)) {
+            tmp.palette[i] = (static_cast<uint32_t>(rd8(bmi + pal_off + i * 4u + 2u)) << 16) |
+                             (static_cast<uint32_t>(rd8(bmi + pal_off + i * 4u + 1u)) << 8) |
+                             rd8(bmi + pal_off + i * 4u + 0u);
+        } else {
+            tmp.palette[i] = _gdi_palette[i];
+        }
+    }
+    present_gdi_bitmap(tmp, dx, dy, dw > 0 ? dw : w, dh > 0 ? dh : h, sx, sy);
+    return static_cast<uint32_t>(h);
 }
 
 // ============================================================================
@@ -1032,7 +1369,18 @@ uint32_t Win::u32_get_sys_color(Machine&, abi::x86::VmRegs&) { return 0x00C0C0C0
 uint32_t Win::u32_set_timer(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 1) ? arg(regs, 1) : 1u; }
 uint32_t Win::u32_get_focus(Machine&, abi::x86::VmRegs&) { return _main_hwnd; }
 
-uint32_t Win::gdi_create_palette(Machine&, abi::x86::VmRegs&) {
+uint32_t Win::gdi_create_palette(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t lp = arg(regs, 0);
+    if (lp) {
+        const uint16_t count = rd16(lp + 2u);
+        const uint32_t n = count > 256u ? 256u : count;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t r = rd8(lp + 4u + i * 4u + 0u);
+            const uint32_t g = rd8(lp + 4u + i * 4u + 1u);
+            const uint32_t b = rd8(lp + 4u + i * 4u + 2u);
+            _gdi_palette[i] = (r << 16) | (g << 8) | b;
+        }
+    }
     HandleObj obj; obj.kind = HandleKind::kPalette;
     return alloc_handle(std::move(obj));
 }

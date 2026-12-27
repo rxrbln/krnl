@@ -143,37 +143,57 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
     const int fd = ::open(host_path.c_str(), O_RDONLY);
     if (fd < 0) return 0;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 0x80 || st.st_size > static_cast<off_t>(32u << 20)) {
+    if (::fstat(fd, &st) != 0 || st.st_size < 0x80) {
         ::close(fd);
         return 0;
     }
-    std::vector<uint8_t> file(static_cast<size_t>(st.st_size));
-    size_t got = 0;
-    while (got < file.size()) {
-        const ssize_t n = ::read(fd, file.data() + got, file.size() - got);
-        if (n <= 0) break;
-        got += static_cast<size_t>(n);
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    auto read_at = [&](uint64_t off, uint8_t* dst, size_t len) -> bool {
+        if (off + len > file_size) return false;
+        if (::lseek(fd, static_cast<off_t>(off), SEEK_SET) < 0) return false;
+        size_t got = 0;
+        while (got < len) {
+            const ssize_t n = ::read(fd, dst + got, len - got);
+            if (n <= 0) return false;
+            got += static_cast<size_t>(n);
+        }
+        return true;
+    };
+
+    uint8_t dos[64]{};
+    if (!read_at(0, dos, sizeof(dos)) || dos[0] != 'M' || dos[1] != 'Z') {
+        ::close(fd);
+        return 0;
     }
-    ::close(fd);
-    if (got < file.size() || file[0] != 'M' || file[1] != 'Z') return 0;
+    const uint32_t pe_off = get32(dos + 0x3C);
+    uint8_t pe_sig_coff[24]{};
+    if (!read_at(pe_off, pe_sig_coff, sizeof(pe_sig_coff)) || memcmp(pe_sig_coff, "PE\0\0", 4) != 0) {
+        ::close(fd);
+        return 0;
+    }
 
-    const uint32_t pe_off = get32(file.data() + 0x3C);
-    if (pe_off + 24u + 96u > file.size() || memcmp(file.data() + pe_off, "PE\0\0", 4) != 0) return 0;
-
-    const uint8_t* coff = file.data() + pe_off + 4u;
+    const uint8_t* coff = pe_sig_coff + 4u;
     const uint16_t machine = get16(coff + 0);
     const uint16_t num_sec = get16(coff + 2);
     const uint16_t opt_sz  = get16(coff + 16);
-    if (machine != 0x014Cu || opt_sz < 96u || pe_off + 24u + opt_sz + size_t{num_sec} * 40u > file.size()) return 0;
+    if (machine != 0x014Cu || opt_sz < 96u || num_sec > 96u) {
+        ::close(fd);
+        return 0;
+    }
+    std::vector<uint8_t> opt_and_secs(size_t{opt_sz} + size_t{num_sec} * 40u);
+    if (!read_at(static_cast<uint64_t>(pe_off) + 24u, opt_and_secs.data(), opt_and_secs.size())) {
+        ::close(fd);
+        return 0;
+    }
 
-    const uint8_t* opt = coff + 20u;
-    if (get16(opt + 0) != 0x010Bu) return 0; // PE32 only
+    const uint8_t* opt = opt_and_secs.data();
+    if (get16(opt + 0) != 0x010Bu) { ::close(fd); return 0; } // PE32 only
     const uint32_t entry_rva    = get32(opt + 16);
     const uint32_t pref_base    = get32(opt + 28);
     const uint32_t img_size     = (get32(opt + 56) + 4095u) & ~4095u;
     const uint32_t hdr_size     = get32(opt + 60);
     const uint32_t num_rvas     = get32(opt + 92);
-    if (img_size == 0 || img_size > _arena_size / 2u) return 0;
+    if (img_size == 0 || img_size > _arena_size / 2u) { ::close(fd); return 0; }
 
     // Choose load address: prefer ImageBase if it fits safely in the arena, else allocate in DLL region
     uint32_t load_base = 0;
@@ -190,11 +210,16 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
         }
     }
     if (!load_base) load_base = vm_alloc(0, img_size, 65536u);
-    if (!load_base) return 0;
+    if (!load_base) { ::close(fd); return 0; }
 
-    // Copy PE headers + sections
-    const uint32_t copy_hdr = hdr_size < file.size() ? (hdr_size < img_size ? hdr_size : img_size) : static_cast<uint32_t>(file.size());
-    memcpy(_base + load_base, file.data(), copy_hdr);
+    // Stream PE headers + sections directly from fd (supports huge appended overlays like 600MB MPQ installers)
+    const uint32_t copy_hdr = (static_cast<uint64_t>(hdr_size) < file_size)
+                                  ? (hdr_size < img_size ? hdr_size : img_size)
+                                  : (file_size < img_size ? static_cast<uint32_t>(file_size) : img_size);
+    if (copy_hdr && !read_at(0, _base + load_base, copy_hdr)) {
+        ::close(fd);
+        return 0;
+    }
 
     const uint8_t* secs = opt + opt_sz;
     for (uint16_t i = 0; i < num_sec; ++i) {
@@ -202,12 +227,16 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
         const uint32_t vaddr = get32(sh + 12);
         const uint32_t rsize = get32(sh + 16);
         const uint32_t roff  = get32(sh + 20);
-        if (rsize == 0 || roff >= file.size() || vaddr >= img_size) continue;
+        if (rsize == 0 || static_cast<uint64_t>(roff) >= file_size || vaddr >= img_size) continue;
         uint32_t n = rsize;
-        if (roff + n > file.size()) n = static_cast<uint32_t>(file.size() - roff);
+        if (static_cast<uint64_t>(roff) + n > file_size) n = static_cast<uint32_t>(file_size - roff);
         if (vaddr + n > img_size) n = img_size - vaddr;
-        memcpy(_base + load_base + vaddr, file.data() + roff, n);
+        if (!read_at(roff, _base + load_base + vaddr, n)) {
+            ::close(fd);
+            return 0;
+        }
     }
+    ::close(fd);
 
     auto dir_entry = [&](uint32_t idx, uint32_t& rva, uint32_t& sz) -> bool {
         if (idx >= num_rvas || 96u + (idx + 1u) * 8u > opt_sz) return false;

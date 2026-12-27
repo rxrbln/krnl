@@ -1,0 +1,558 @@
+// vrtl: Win32 RT_DIALOG (DLGTEMPLATE) parser, Win95 3D dialog renderer, and modal dialog engine
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "win.h"
+
+#include "libc/stdio.h"
+#include "libc/string.h"
+#include "libc/time.h"
+
+namespace vrtl {
+
+namespace {
+
+constexpr uint32_t kWmGetText       = 0x000Du;
+constexpr uint32_t kWmGetTextLength = 0x000Eu;
+constexpr uint32_t kWmSetText       = 0x000Cu;
+constexpr uint32_t kWmClose         = 0x0010u;
+constexpr uint32_t kWmKeyDown       = 0x0100u;
+constexpr uint32_t kWmChar          = 0x0102u;
+constexpr uint32_t kWmInitDialog    = 0x0110u;
+constexpr uint32_t kWmCommand       = 0x0111u;
+constexpr uint32_t kWmLButtonDown   = 0x0201u;
+constexpr uint32_t kEmSetLimitText  = 0x00C5u;
+constexpr uint32_t kBmGetCheck      = 0x00F0u;
+constexpr uint32_t kBmSetCheck      = 0x00F1u;
+
+// Minimal compact 5x7 ASCII font (0x20..0x7E) stored as 5 column bytes per glyph (LSB = top row)
+const uint8_t kFont5x7[95][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00}, {0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62}, {0x36,0x49,0x55,0x22,0x50}, {0x00,0x05,0x03,0x00,0x00},
+    {0x00,0x1C,0x22,0x41,0x00}, {0x00,0x41,0x22,0x1C,0x00}, {0x14,0x08,0x3E,0x08,0x14}, {0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00}, {0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00}, {0x00,0x56,0x36,0x00,0x00},
+    {0x08,0x14,0x22,0x41,0x00}, {0x14,0x14,0x14,0x14,0x14}, {0x00,0x41,0x22,0x14,0x08}, {0x02,0x01,0x51,0x09,0x06},
+    {0x32,0x49,0x79,0x41,0x3E}, {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01}, {0x3E,0x41,0x49,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00}, {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40}, {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46}, {0x46,0x49,0x49,0x49,0x31},
+    {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F}, {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F},
+    {0x63,0x14,0x08,0x14,0x63}, {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}, {0x00,0x7F,0x41,0x41,0x00},
+    {0x02,0x04,0x08,0x10,0x20}, {0x00,0x41,0x41,0x7F,0x00}, {0x04,0x02,0x01,0x02,0x04}, {0x40,0x40,0x40,0x40,0x40},
+    {0x00,0x01,0x02,0x04,0x00}, {0x20,0x54,0x54,0x54,0x78}, {0x7F,0x48,0x44,0x44,0x38}, {0x38,0x44,0x44,0x44,0x20},
+    {0x38,0x44,0x44,0x48,0x7F}, {0x38,0x54,0x54,0x54,0x18}, {0x08,0x7E,0x09,0x01,0x02}, {0x0C,0x52,0x52,0x52,0x3E},
+    {0x7F,0x08,0x04,0x04,0x78}, {0x00,0x44,0x7D,0x40,0x00}, {0x20,0x40,0x44,0x3D,0x00}, {0x7F,0x10,0x28,0x44,0x00},
+    {0x00,0x41,0x7F,0x40,0x00}, {0x7C,0x04,0x18,0x04,0x78}, {0x7C,0x08,0x04,0x04,0x78}, {0x38,0x44,0x44,0x44,0x38},
+    {0x7C,0x14,0x14,0x14,0x08}, {0x08,0x14,0x14,0x18,0x7C}, {0x7C,0x08,0x04,0x04,0x08}, {0x48,0x54,0x54,0x54,0x20},
+    {0x04,0x3F,0x44,0x40,0x20}, {0x3C,0x40,0x40,0x20,0x7C}, {0x1C,0x20,0x40,0x20,0x1C}, {0x3C,0x40,0x30,0x40,0x3C},
+    {0x44,0x28,0x10,0x28,0x44}, {0x0C,0x50,0x50,0x50,0x3C}, {0x44,0x64,0x54,0x4C,0x44}, {0x00,0x08,0x36,0x41,0x00},
+    {0x00,0x00,0x7F,0x00,0x00}, {0x00,0x41,0x36,0x08,0x00}, {0x08,0x04,0x08,0x10,0x08},
+};
+
+void fill_rect(Picture& pic, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = x + w > static_cast<int32_t>(pic.width)  ? static_cast<int32_t>(pic.width)  : x + w;
+    int32_t y1 = y + h > static_cast<int32_t>(pic.height) ? static_cast<int32_t>(pic.height) : y + h;
+    for (int32_t yy = y0; yy < y1; ++yy) {
+        uint32_t* row = pic.pixels.data() + static_cast<size_t>(yy) * pic.width;
+        for (int32_t xx = x0; xx < x1; ++xx) row[xx] = col;
+    }
+}
+
+void draw_bevel(Picture& pic, int32_t x, int32_t y, int32_t w, int32_t h, bool sunken) {
+    const uint32_t hi = sunken ? 0xFF606060u : 0xFFFFFFFFu;
+    const uint32_t lo = sunken ? 0xFFFFFFFFu : 0xFF404040u;
+    fill_rect(pic, x, y, w, 1, hi);
+    fill_rect(pic, x, y, 1, h, hi);
+    fill_rect(pic, x, y + h - 1, w, 1, lo);
+    fill_rect(pic, x + w - 1, y, 1, h, lo);
+}
+
+void draw_text(Picture& pic, int32_t x, int32_t y, int32_t max_w, int32_t max_h, const std::string& s, uint32_t col) {
+    int32_t cx = x, cy = y;
+    for (char ch : s) {
+        if (ch == '&') continue; // skip Win32 accelerator underline marker
+        if (ch == '\r') continue;
+        if (ch == '\n') { cx = x; cy += 10; continue; }
+        if (max_w > 0 && cx + 6 > x + max_w) { cx = x; cy += 10; }
+        if (max_h > 0 && cy + 7 > y + max_h) break;
+        if (ch >= 0x20 && ch <= 0x7E) {
+            const uint8_t* g = kFont5x7[ch - 0x20];
+            for (int32_t col_i = 0; col_i < 5; ++col_i) {
+                const uint8_t bits = g[col_i];
+                for (int32_t row_i = 0; row_i < 7; ++row_i) {
+                    if (bits & (1u << row_i)) {
+                        const int32_t px = cx + col_i, py = cy + row_i;
+                        if (px >= 0 && py >= 0 && px < static_cast<int32_t>(pic.width) && py < static_cast<int32_t>(pic.height)) {
+                            pic.pixels[static_cast<size_t>(py) * pic.width + static_cast<size_t>(px)] = col;
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
+// Parse UTF-16LE NUL-terminated string or 0xFFFF+ordinal from DLGTEMPLATE resource
+std::string read_dlg_sz_or_ord(const Win& w, uint32_t base, uint32_t& off, uint32_t limit, uint16_t* ord_out = nullptr) {
+    if (ord_out) *ord_out = 0;
+    if (off + 2u > limit) return {};
+    const uint16_t first = w.rd16(base + off);
+    off += 2u;
+    if (first == 0u) return {};
+    if (first == 0xFFFFu) {
+        if (off + 2u <= limit) {
+            const uint16_t ord = w.rd16(base + off);
+            off += 2u;
+            if (ord_out) *ord_out = ord;
+        }
+        return {};
+    }
+    std::string out;
+    out.push_back(static_cast<char>(first & 0xFFu));
+    while (off + 2u <= limit) {
+        const uint16_t ch = w.rd16(base + off);
+        off += 2u;
+        if (ch == 0u) break;
+        out.push_back(static_cast<char>(ch & 0xFFu));
+    }
+    return out;
+}
+
+} // namespace
+
+void Win::register_dialogs() {
+    auto u = [&](const char* name, uint8_t n, ApiFn fn) { register_api("user32.dll", name, 0, n, fn); };
+    u("DialogBoxParamA",     5, &Win::u32_dialog_box_param_a);
+    u("EndDialog",           2, &Win::u32_end_dialog);
+    u("DefDlgProcA",         4, &Win::k32_ret_zero);
+    u("IsDialogMessageA",    2, &Win::k32_ret_zero);
+    u("GetDlgItem",          2, &Win::u32_get_dlg_item);
+    u("GetDlgCtrlID",        1, &Win::u32_get_dlg_ctrl_id);
+    u("GetDlgItemTextA",     4, &Win::u32_get_dlg_item_text_a);
+    u("SetDlgItemTextA",     3, &Win::u32_set_dlg_item_text_a);
+    u("SendDlgItemMessageA", 5, &Win::u32_send_dlg_item_msg_a);
+}
+
+uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hinst     = arg(regs, 0);
+    const uint32_t tmpl_arg  = arg(regs, 1);
+    const uint32_t dlg_proc  = arg(regs, 3);
+    const uint32_t init_param= arg(regs, 4);
+
+    std::string rname;
+    uint32_t nid = 0;
+    if (tmpl_arg < 0x10000u) nid = tmpl_arg; else rname = read_cstr(tmpl_arg);
+    uint32_t rsz = 0;
+    const uint32_t rva = find_pe_resource(hinst, 5u /* RT_DIALOG */, {}, nid, rname, rsz);
+    if (!rva || rsz < 18u) {
+        fprintf(stderr, "vrtl[win]: DialogBoxParamA template 0x%x not found\n", tmpl_arg);
+        return 0xFFFFFFFFu;
+    }
+
+    DialogState dlg;
+    dlg.dlg_proc = dlg_proc;
+    // Save caller return address & post-stdcall ESP so EndDialog resumes directly after the call
+    dlg.saved_rip = rd32(static_cast<uint32_t>(regs.rsp));
+    dlg.saved_rsp = static_cast<uint32_t>(regs.rsp) + 4u + 5u * 4u;
+
+    uint32_t off = 0;
+    const uint16_t sig0 = rd16(rva + 0u), sig1 = rd16(rva + 2u);
+    const bool is_ex = (sig0 == 1u && sig1 == 0xFFFFu);
+    uint32_t style = 0;
+    uint16_t n_items = 0;
+    int16_t dx = 0, dy = 0, dcx = 240, dcy = 160;
+    if (is_ex && rsz >= 26u) {
+        style   = rd32(rva + 12u);
+        n_items = rd16(rva + 16u);
+        dx  = static_cast<int16_t>(rd16(rva + 18u));
+        dy  = static_cast<int16_t>(rd16(rva + 20u));
+        dcx = static_cast<int16_t>(rd16(rva + 22u));
+        dcy = static_cast<int16_t>(rd16(rva + 24u));
+        off = 26u;
+    } else {
+        style   = rd32(rva + 0u);
+        n_items = rd16(rva + 8u);
+        dx  = static_cast<int16_t>(rd16(rva + 10u));
+        dy  = static_cast<int16_t>(rd16(rva + 12u));
+        dcx = static_cast<int16_t>(rd16(rva + 14u));
+        dcy = static_cast<int16_t>(rd16(rva + 16u));
+        off = 18u;
+    }
+    (void)dx; (void)dy;
+    // Scale Win32 dialog units (~1.75x horizontally, ~1.75x vertically) and center in 640x480
+    dlg.w = (static_cast<int32_t>(dcx) * 7) / 4 + 16;
+    dlg.h = (static_cast<int32_t>(dcy) * 7) / 4 + 34;
+    if (dlg.w < 200) dlg.w = 200;
+    if (dlg.w > 620) dlg.w = 620;
+    if (dlg.h < 100) dlg.h = 100;
+    if (dlg.h > 460) dlg.h = 460;
+    dlg.x = (640 - dlg.w) / 2;
+    dlg.y = (480 - dlg.h) / 2;
+
+    (void)read_dlg_sz_or_ord(*this, rva, off, rsz); // menu
+    (void)read_dlg_sz_or_ord(*this, rva, off, rsz); // window class
+    dlg.title = read_dlg_sz_or_ord(*this, rva, off, rsz);
+    if (style & 0x0040u /* DS_SETFONT */) {
+        if (off + 2u <= rsz) off += 2u; // pointsize
+        if (is_ex && off + 4u <= rsz) off += 4u; // weight + italic + charset
+        (void)read_dlg_sz_or_ord(*this, rva, off, rsz); // typeface
+    }
+
+    // Create dialog HWND
+    {
+        auto wnd = std::make_unique<WinWnd>();
+        wnd->class_name = "#32770";
+        wnd->title = dlg.title;
+        wnd->wndproc = dlg_proc;
+        wnd->style = style;
+        wnd->x = dlg.x; wnd->y = dlg.y; wnd->w = dlg.w; wnd->h = dlg.h;
+        wnd->visible = true;
+        HandleObj ho;
+        ho.kind = HandleKind::kWindow;
+        ho.wnd = std::move(wnd);
+        dlg.hdlg = alloc_handle(std::move(ho));
+    }
+
+    // Parse all DLGITEMTEMPLATE controls
+    for (uint16_t i = 0; i < n_items; ++i) {
+        off = (off + 3u) & ~3u; // DWORD-aligned
+        if (off + (is_ex ? 24u : 18u) > rsz) break;
+        DlgCtrl c;
+        if (is_ex) {
+            c.style = rd32(rva + off + 8u);
+            c.x  = (static_cast<int16_t>(rd16(rva + off + 12u)) * 7) / 4;
+            c.y  = (static_cast<int16_t>(rd16(rva + off + 14u)) * 7) / 4;
+            c.w  = (static_cast<int16_t>(rd16(rva + off + 16u)) * 7) / 4;
+            c.h  = (static_cast<int16_t>(rd16(rva + off + 18u)) * 7) / 4;
+            c.id = static_cast<uint16_t>(rd32(rva + off + 20u));
+            off += 24u;
+        } else {
+            c.style = rd32(rva + off + 0u);
+            c.x  = (static_cast<int16_t>(rd16(rva + off + 8u)) * 7) / 4;
+            c.y  = (static_cast<int16_t>(rd16(rva + off + 10u)) * 7) / 4;
+            c.w  = (static_cast<int16_t>(rd16(rva + off + 12u)) * 7) / 4;
+            c.h  = (static_cast<int16_t>(rd16(rva + off + 14u)) * 7) / 4;
+            c.id = rd16(rva + off + 16u);
+            off += 18u;
+        }
+        uint16_t cls_ord = 0;
+        const std::string cls_str = read_dlg_sz_or_ord(*this, rva, off, rsz, &cls_ord);
+        if (cls_ord) {
+            c.atom = cls_ord;
+        } else {
+            const std::string cl = to_lower(cls_str);
+            if (cl == "button") c.atom = 0x0080u;
+            else if (cl == "edit") c.atom = 0x0081u;
+            else if (cl == "static") c.atom = 0x0082u;
+            else if (cl == "listbox") c.atom = 0x0083u;
+            else if (cl == "combobox") c.atom = 0x0085u;
+            else c.atom = 0x0082u;
+        }
+        c.text = read_dlg_sz_or_ord(*this, rva, off, rsz);
+        if (off + 2u <= rsz) {
+            const uint16_t extra = rd16(rva + off);
+            off += 2u + extra;
+        }
+        auto cw = std::make_unique<WinWnd>();
+        cw->class_name = cls_str;
+        cw->title = c.text;
+        cw->x = c.x; cw->y = c.y; cw->w = c.w; cw->h = c.h;
+        cw->style = c.style;
+        cw->user_data = c.id;
+        cw->visible = true;
+        HandleObj cho;
+        cho.kind = HandleKind::kWindow;
+        cho.wnd = std::move(cw);
+        c.hwnd = alloc_handle(std::move(cho));
+
+        if (dlg.focus_idx < 0 && c.atom == 0x0081u) dlg.focus_idx = static_cast<int32_t>(dlg.ctrls.size());
+        dlg.ctrls.push_back(std::move(c));
+    }
+    if (dlg.focus_idx < 0) {
+        for (size_t i = 0; i < dlg.ctrls.size(); ++i) {
+            if (dlg.ctrls[i].atom == 0x0080u) { dlg.focus_idx = static_cast<int32_t>(i); break; }
+        }
+    }
+
+    if (!_allow_window || (!_window && !Window::possible(_vm.ring()))) {
+        fprintf(stderr, "vrtl[win]: Dialog \"%s\" (%zu controls):\n", dlg.title.c_str(), dlg.ctrls.size());
+        for (const DlgCtrl& c : dlg.ctrls) {
+            if (!c.text.empty()) fprintf(stderr, "  [%u] %s\n", c.id, c.text.c_str());
+        }
+    }
+
+    const uint32_t hdlg = dlg.hdlg;
+    const uint32_t first_ctrl = (dlg.focus_idx >= 0 && static_cast<size_t>(dlg.focus_idx) < dlg.ctrls.size())
+                                ? dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].hwnd : 0u;
+    _dlg_stack.push_back(std::move(dlg));
+
+    // Point execution at the modal dialog loop stub, then invoke WM_INITDIALOG on top of it
+    regs.rip = _dlg_loop_stub_va;
+    regs.rsp = _dlg_stack.back().saved_rsp;
+    if (dlg_proc) {
+        const uint32_t args[4] = {hdlg, kWmInitDialog, first_ctrl, init_param};
+        invoke_callback(regs, dlg_proc, args, 4u);
+    }
+    return 0u;
+}
+
+void Win::render_active_dialog() {
+    if (_dlg_stack.empty()) return;
+    DialogState& dlg = _dlg_stack.back();
+    if (!dlg.dirty) return;
+    dlg.dirty = false;
+    if (!_allow_window) return;
+    if (!_window && Window::possible(_vm.ring())) {
+        _window = std::make_unique<Window>(_vm.ring(), dlg.title.empty() ? "vrtl Win32" : dlg.title.c_str());
+    }
+    if (!_window) return;
+
+    if (_pic.width < 640u || _pic.height < 480u || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+        _pic.width = 640u;
+        _pic.height = 480u;
+        _pic.pixels.assign(640u * 480u, 0xFF102038u);
+    }
+
+    // Dialog frame & title bar
+    fill_rect(_pic, dlg.x, dlg.y, dlg.w, dlg.h, 0xFFC0C0C0u);
+    draw_bevel(_pic, dlg.x, dlg.y, dlg.w, dlg.h, false);
+    fill_rect(_pic, dlg.x + 3, dlg.y + 3, dlg.w - 6, 18, 0xFF000080u);
+    draw_text(_pic, dlg.x + 8, dlg.y + 8, dlg.w - 16, 10, dlg.title, 0xFFFFFFFFu);
+
+    const int32_t ox = dlg.x + 8;
+    const int32_t oy = dlg.y + 24;
+    for (size_t i = 0; i < dlg.ctrls.size(); ++i) {
+        const DlgCtrl& c = dlg.ctrls[i];
+        const int32_t cx = ox + c.x, cy = oy + c.y;
+        const bool focused = static_cast<int32_t>(i) == dlg.focus_idx;
+        if (c.atom == 0x0081u) { // EDIT
+            fill_rect(_pic, cx, cy, c.w, c.h, 0xFFFFFFFFu);
+            draw_bevel(_pic, cx, cy, c.w, c.h, true);
+            std::string shown = c.text;
+            if (focused) shown.push_back('_');
+            draw_text(_pic, cx + 4, cy + 4, c.w - 8, c.h - 4, shown, 0xFF000000u);
+            if (focused) draw_bevel(_pic, cx - 1, cy - 1, c.w + 2, c.h + 2, false);
+        } else if (c.atom == 0x0080u) { // BUTTON
+            const uint32_t btype = c.style & 0x0Fu;
+            if (btype == 2u || btype == 3u || btype == 4u || btype == 9u) { // checkbox / radio
+                fill_rect(_pic, cx, cy + 2, 12, 12, 0xFFFFFFFFu);
+                draw_bevel(_pic, cx, cy + 2, 12, 12, true);
+                if (c.checked) fill_rect(_pic, cx + 3, cy + 5, 6, 6, 0xFF000000u);
+                draw_text(_pic, cx + 16, cy + 4, c.w - 16, c.h, c.text, 0xFF000000u);
+            } else {
+                fill_rect(_pic, cx, cy, c.w, c.h, focused ? 0xFFD8D8E8u : 0xFFC0C0C0u);
+                draw_bevel(_pic, cx, cy, c.w, c.h, false);
+                draw_text(_pic, cx + 6, cy + (c.h > 10 ? (c.h - 7) / 2 : 2), c.w - 8, c.h, c.text, 0xFF000000u);
+            }
+        } else { // STATIC / other
+            draw_text(_pic, cx, cy, c.w, c.h, c.text, 0xFF000000u);
+        }
+    }
+    _window->show(_pic, false);
+}
+
+void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
+    if (_dlg_stack.empty()) {
+        machine.stop(Machine::Stop::kPowerOff);
+        return;
+    }
+    DialogState& dlg = _dlg_stack.back();
+    if (dlg.ended) {
+        const uint32_t ret_rip = dlg.saved_rip;
+        const uint32_t ret_rsp = dlg.saved_rsp;
+        const uint32_t ret_val = dlg.result;
+        for (const DlgCtrl& c : dlg.ctrls) close_handle(c.hwnd);
+        close_handle(dlg.hdlg);
+        _dlg_stack.pop_back();
+        regs.rip = ret_rip;
+        regs.rsp = ret_rsp;
+        regs.rax = ret_val;
+        return;
+    }
+
+    // Headless mode: cannot interact visually, dismiss cleanly with IDCANCEL/0
+    if (!_allow_window || (!_window && !Window::possible(_vm.ring()))) {
+        dlg.ended = true;
+        dlg.result = 0u;
+        return;
+    }
+
+    render_active_dialog();
+    pump_window_events();
+    mix_dsound_audio();
+    if (_quit_posted) {
+        dlg.ended = true;
+        dlg.result = 2u; // IDCANCEL
+        return;
+    }
+
+    // Consume queued input events for the active dialog
+    while (!_msg_queue.empty()) {
+        const WinMsg m = _msg_queue.front();
+        _msg_queue.erase(_msg_queue.begin());
+        if (m.msg == kWmClose) {
+            dlg.ended = true;
+            dlg.result = 2u;
+            return;
+        }
+        if (m.msg == kWmKeyDown) {
+            if (m.wparam == 0x1Bu) { // Escape -> IDCANCEL
+                const uint32_t args[4] = {dlg.hdlg, kWmCommand, 2u, 0u};
+                if (dlg.dlg_proc) invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                return;
+            }
+            if (m.wparam == 0x09u && !dlg.ctrls.empty()) { // Tab -> cycle EDIT/BUTTON focus
+                for (size_t step = 1; step <= dlg.ctrls.size(); ++step) {
+                    const size_t ni = static_cast<size_t>((dlg.focus_idx + static_cast<int32_t>(step)) % static_cast<int32_t>(dlg.ctrls.size()));
+                    if (dlg.ctrls[ni].atom == 0x0081u || dlg.ctrls[ni].atom == 0x0080u) {
+                        dlg.focus_idx = static_cast<int32_t>(ni);
+                        dlg.dirty = true;
+                        break;
+                    }
+                }
+            } else if (m.wparam == 0x08u && dlg.focus_idx >= 0) { // Backspace
+                DlgCtrl& c = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)];
+                if (c.atom == 0x0081u && !c.text.empty()) {
+                    c.text.pop_back();
+                    if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = c.text;
+                    dlg.dirty = true;
+                }
+            } else if (m.wparam == 0x0Du) { // Enter -> trigger focused button or IDOK (1)
+                uint32_t cmd_id = 1u, cmd_hwnd = 0u;
+                if (dlg.focus_idx >= 0 && dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].atom == 0x0080u) {
+                    cmd_id = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].id;
+                    cmd_hwnd = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].hwnd;
+                }
+                const uint32_t args[4] = {dlg.hdlg, kWmCommand, cmd_id, cmd_hwnd};
+                if (dlg.dlg_proc) invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                return;
+            }
+        } else if (m.msg == kWmChar && dlg.focus_idx >= 0) {
+            DlgCtrl& c = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)];
+            if (c.atom == 0x0081u && m.wparam >= 0x20u && m.wparam < 0x7Fu && c.text.size() < c.max_chars) {
+                c.text.push_back(static_cast<char>(m.wparam));
+                if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = c.text;
+                dlg.dirty = true;
+            }
+        } else if (m.msg == kWmLButtonDown) {
+            const int32_t mx = static_cast<int16_t>(m.lparam & 0xFFFFu);
+            const int32_t my = static_cast<int16_t>((m.lparam >> 16) & 0xFFFFu);
+            const int32_t ox = dlg.x + 8, oy = dlg.y + 24;
+            for (size_t i = 0; i < dlg.ctrls.size(); ++i) {
+                DlgCtrl& c = dlg.ctrls[i];
+                if (mx >= ox + c.x && mx < ox + c.x + c.w && my >= oy + c.y && my < oy + c.y + c.h) {
+                    if (c.atom == 0x0081u) {
+                        dlg.focus_idx = static_cast<int32_t>(i);
+                        dlg.dirty = true;
+                    } else if (c.atom == 0x0080u) {
+                        dlg.focus_idx = static_cast<int32_t>(i);
+                        const uint32_t btype = c.style & 0x0Fu;
+                        if (btype == 2u || btype == 3u) c.checked = !c.checked;
+                        dlg.dirty = true;
+                        const uint32_t args[4] = {dlg.hdlg, kWmCommand, c.id, c.hwnd};
+                        if (dlg.dlg_proc) invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Yield to background worker threads or sleep briefly
+    if (!yield_thread(machine, regs, false)) {
+        timespec ts{0, 5'000'000};
+        nanosleep(&ts, nullptr);
+    }
+}
+
+uint32_t Win::u32_end_dialog(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), res = arg(regs, 1);
+    for (size_t i = _dlg_stack.size(); i-- > 0;) {
+        if (_dlg_stack[i].hdlg == hdlg || hdlg == 0) {
+            _dlg_stack[i].ended = true;
+            _dlg_stack[i].result = res;
+            return 1u;
+        }
+    }
+    return 1u;
+}
+
+uint32_t Win::u32_get_dlg_item(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), id = arg(regs, 1);
+    for (const DialogState& d : _dlg_stack) {
+        if (d.hdlg == hdlg) {
+            for (const DlgCtrl& c : d.ctrls) if (c.id == id) return c.hwnd;
+        }
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_get_dlg_ctrl_id(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
+    return (h && h->wnd) ? h->wnd->user_data : 0u;
+}
+
+uint32_t Win::u32_get_dlg_item_text_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), id = arg(regs, 1), dst = arg(regs, 2), cap = arg(regs, 3);
+    for (const DialogState& d : _dlg_stack) {
+        if (d.hdlg == hdlg) {
+            for (const DlgCtrl& c : d.ctrls) {
+                if (c.id == id) return write_cstr(dst, cap, c.text);
+            }
+        }
+    }
+    if (dst && cap) wr8(dst, 0u);
+    return 0u;
+}
+
+uint32_t Win::u32_set_dlg_item_text_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), id = arg(regs, 1);
+    const std::string txt = read_cstr(arg(regs, 2));
+    for (DialogState& d : _dlg_stack) {
+        if (d.hdlg == hdlg) {
+            for (DlgCtrl& c : d.ctrls) {
+                if (c.id == id) {
+                    c.text = txt;
+                    if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = txt;
+                    d.dirty = true;
+                    return 1u;
+                }
+            }
+        }
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_send_dlg_item_msg_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), id = arg(regs, 1), msg = arg(regs, 2), wp = arg(regs, 3), lp = arg(regs, 4);
+    for (DialogState& d : _dlg_stack) {
+        if (d.hdlg != hdlg) continue;
+        for (DlgCtrl& c : d.ctrls) {
+            if (c.id != id) continue;
+            if (msg == kWmSetText) {
+                c.text = read_cstr(lp);
+                if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = c.text;
+                d.dirty = true;
+                return 1u;
+            }
+            if (msg == kWmGetText) return write_cstr(lp, wp, c.text);
+            if (msg == kWmGetTextLength) return static_cast<uint32_t>(c.text.size());
+            if (msg == kEmSetLimitText) { c.max_chars = wp ? wp : 256u; return 1u; }
+            if (msg == kBmGetCheck) return c.checked ? 1u : 0u;
+            if (msg == kBmSetCheck) { c.checked = wp != 0u; d.dirty = true; return 0u; }
+            return 0u;
+        }
+    }
+    return 0u;
+}
+
+} // namespace vrtl
