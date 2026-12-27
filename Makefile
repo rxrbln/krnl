@@ -2490,7 +2490,7 @@ $(USER_DIR)/ext2_powerstat.elf $(USER_DIR)/ext2_pmcstat.elf: $(USER_DIR)/ext2_%.
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_$*.o $(LIBC_LIB)
 
-$(USER_DIR)/ext2_intelwm.elf: user/ext2bin/intelwm.cc gpu/drivers/intel-gen8/console_resume.h gpu/drivers/intel-common/ddi.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-gen8/watermarks.h gpu/drivers/intel-gen8/regs.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/ext2_intelwm.elf: user/ext2bin/intelwm.cc user/common/pm_hook.h user/common/pm_validation.h gpu/drivers/intel-gen8/console_resume.h gpu/drivers/intel-common/ddi.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-gen8/watermarks.h gpu/drivers/intel-gen8/regs.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $(USER_DIR)/ext2_intelwm.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_intelwm.o $(LIBC_LIB)

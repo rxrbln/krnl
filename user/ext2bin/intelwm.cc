@@ -90,13 +90,20 @@ int monitor_panel() {
     if (!d.open() || !saved.save(d, d.device)) return 1;
     usr::PmHook pm;
     if (!pm.init(ring, "55-edp")) return 1;
-    bool armed = false;
+    bool armed = false, attempted = false;
+    auto available = [] {
+        const int fd = ::open("/dev/fb0/ctl", O_RDONLY);
+        if (fd < 0) return true;
+        close(fd);
+        return false;
+    };
     abi::IpcMsg msg{};
     const auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg),
                                     sizeof(msg), 0, 1);
     while (true) {
         if (usr::ipc_recv(ring, recv) <= 0) continue;
-        pm.handle(ring, msg, [&]() -> int32_t {
+        pm.handle_checked(ring, msg, [&]() -> int32_t {
+            attempted = false;
             armed = false;
             const int fd = ::open("/dev/fb0/ctl", O_RDONLY);
             if (fd >= 0) {
@@ -109,9 +116,22 @@ int monitor_panel() {
         }, [&]() -> int32_t {
             if (!armed) return 0;
             armed = false;
+            attempted = true;
             const bool ok = saved.restore(d);
             usr::KlogLine(ring).s(ok ? "intelwm: eDP resumed" : "intelwm: eDP resume failed");
-            return ok ? 0 : abi::kErrIo;
+            // Defer the verdict until the link and clock can be read back.
+            return 0;
+        }, [&]() -> int32_t {
+            if (!attempted || !available()) return abi::kErrNotImpl;
+            ConsoleResume live{};
+            if (!live.save(d, d.device) || live.pll != saved.pll || live.surface != saved.surface ||
+                live.duty != saved.duty || live.period != saved.period ||
+                !(live.pp & reg::kPpBacklight) || !(d.rd(reg::kPpStatus) & reg::kPpStatusOn))
+                return abi::kErrIo;
+            return abi::kErrOk;
+        }, [&]() -> int32_t {
+            if (!available() || (d.rd(ConsoleResume::trans) & reg::kTransEnable)) return abi::kErrNotImpl;
+            return saved.restore(d) ? abi::kErrOk : abi::kErrIo;
         });
     }
 }
