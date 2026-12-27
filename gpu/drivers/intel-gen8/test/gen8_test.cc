@@ -1155,6 +1155,12 @@ void test_console_snapshot() {
     CHECK(saved.save(f.d, 0x5916));
     CHECK(saved.duty == 2250 && saved.pll == 3);
     CHECK(!saved.save(f.d, 0x1912));
+    Model::at(ddi::kDpllCtrl1) = 9;
+    Model::at(kPwmPeriodDuty) = 24000;
+    Model::at(kPwmPeriodDuty + 4) = 7200;
+    CHECK(saved.save(f.d, 0x3ea0) && saved.pll == 9 && saved.duty == 7200);
+    Model::at(ddi::kDpllCtrl1) = 3;
+    Model::at(kPwmPeriodDuty) = 7500u << 16 | 2250;
     Model::at(ddi::kDpllCtrl2) = 3;
     CHECK(!saved.save(f.d, 0x5916));
     Model::at(ddi::kDpllCtrl2) = 1;

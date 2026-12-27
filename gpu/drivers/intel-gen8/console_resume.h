@@ -40,16 +40,18 @@ struct ConsoleResume {
         off = d.rd(kPpOffDelays);
         divisor = cnp ? 0 : d.rd(kPpDivisor);
         cdclk = d.rd(kCdclkCtl);
-        pll = d.rd(ddi::kDpllCtrl1) & 63;
+        const auto mapping = d.rd(ddi::kDpllCtrl2);
+        const unsigned source = (mapping >> 1) & 3;
+        pll = (d.rd(ddi::kDpllCtrl1) >> ddi::ctrl1_shift(source)) & 63;
         buf = d.rd(ddi::buf_ctl(0));
         tp = d.rd(ddi::dp_tp_ctl(0));
         func = d.rd(kDdiFuncCtlEdp);
         conf = d.rd(trans);
         surface = mode.surf;
         boost = d.rd(ddi::kDispioCrTxBmuCr0);
-        // DDI A, SST on DPLL0. Do not guess a different link clock or port.
-        if ((d.rd(ddi::kDpllCtrl2) & (ddi::ctrl2_off(0) | 7)) != 1 ||
-            !(pll & 1) || (pll & ddi::kCtrl1Hdmi) || ((pll >> 1) & 7) > 2 ||
+        // DDI A, SST on DPLL0 or the dedicated eDP clock from a previous resume. Do not guess a different link clock or port.
+        if ((mapping & (ddi::ctrl2_off(0) | 1)) != 1 || source > 1 ||
+            !(pll & 1) || (pll & ddi::kCtrl1Hdmi) || ((pll >> 1) & 7) > 5 ||
             !(buf & ddi::kBufEnable) || !(tp & ddi::kTpEnable) || (tp & ddi::kTpMst)) return false;
         const auto width = (buf >> 1) & 7;
         if (width != 0 && width != 1 && width != 3) return false;
@@ -71,9 +73,17 @@ struct ConsoleResume {
         }
         if ((d.rd(ddi::buf_ctl(0)) & ddi::kBufEnable) || (d.rd(kPlaneCtl) & kPlaneEnable))
             return d.fail("partially active display");
-        // Require firmware to have recovered the core clock and display buffer.
-        if (d.rd(kCdclkCtl) != cdclk || !(d.rd(kDbufCtlS1) & kDbufState) ||
+        // S3 firmware may leave CDCLK running at a higher rate with DBUF off.
+        // Keep its core clock running and use a free DPLL1 for the eDP link
+        // when DPLL0 has a different VCO (216/324/432 MHz link rates).
+        const auto core = d.rd(kCdclkCtl);
+        if (core == ~0u || ddi::skl_cdclk_khz(core) < ddi::skl_cdclk_khz(cdclk) ||
             !(d.rd(ddi::kDpllStatus) & ddi::dpll_lock(0))) return d.fail("core display clock unavailable");
+        const unsigned source = ((pll >> 1) & 7) >= 3 ? 1 : 0;
+        if (source && (d.rd(ddi::kSklPllCtl[source]) & ddi::kSklPllEnable))
+            return d.fail("eDP clock in use");
+        d.rmw(kDbufCtlS1, 0, kDbufReq);
+        if (!d.wait(kDbufCtlS1, kDbufState, kDbufState, 20000)) return d.fail("display buffer unavailable");
         d.rmw(kPwrWellCtl2, 0, kPw2Req | io_power_req(0));
         constexpr uint32_t powered = kPw2State | (io_power_req(0) >> 1);
         if (!d.wait(kPwrWellCtl2, powered, powered, 20000)) return d.fail("DDI power unavailable");
@@ -87,8 +97,15 @@ struct ConsoleResume {
         // Some firmware leaves T3 zero. AUX can answer before the main
         // link receiver is ready, so allow the panel time to start.
         if (!(on & 0x1fff0000)) d.delay_us(210000);
-        d.rmw(ddi::kDpllCtrl1, 63, pll);
-        d.rmw(ddi::kDpllCtrl2, ddi::ctrl2_off(0) | 7, ddi::ctrl2_map(0, 0));
+        const auto shift = ddi::ctrl1_shift(source);
+        d.rmw(ddi::kDpllCtrl1, 63u << shift, pll << shift);
+        (void)d.rd(ddi::kDpllCtrl1);
+        if (source) {
+            d.rmw(ddi::kSklPllCtl[source], 0, ddi::kSklPllEnable);
+            const auto lock = ddi::dpll_lock(source);
+            if (!d.wait(ddi::kDpllStatus, lock, lock, 5000)) return d.fail("eDP clock failed to lock");
+        }
+        d.rmw(ddi::kDpllCtrl2, ddi::ctrl2_off(0) | 7, ddi::ctrl2_map(0, source));
         d.rmw(ddi::kDispioCrTxBmuCr0, 7u << 8, boost & (7u << 8));
         for (unsigned i = 0; i < 18; ++i) d.wr(ddi::buf_trans(0, 0) + i * 4, table[i]);
         intel::DpLink link{};
@@ -100,14 +117,29 @@ struct ConsoleResume {
             if (attempt == 20) return d.fail("no DPCD response");
             d.delay_us(10000);
         }
-        constexpr uint32_t rates[] = {540000, 270000, 162000};
+        constexpr uint32_t rates[] = {540000, 270000, 162000, 324000, 216000, 432000};
         link.rate = rates[(pll >> 1) & 7];
+        uint8_t rate_index = 0xff;
+        if (((pll >> 1) & 7) >= 3) {
+            uint8_t rates_le[16]{};
+            if (!intel::dpcd_read(d, aux, 0x10, rates_le, sizeof(rates_le)))
+                return d.fail("cannot read eDP link rates");
+            for (uint8_t i = 0; i < 8; ++i) {
+                const uint32_t units = rates_le[2 * i] | (rates_le[2 * i + 1] << 8);
+                if (!units) break;
+                if (units * 20 == link.rate) {
+                    rate_index = i;
+                    break;
+                }
+            }
+            if (rate_index == 0xff) return d.fail("firmware link rate missing from eDP table");
+        }
         link.lanes = ((buf >> 1) & 7) + 1;
         link.enhanced = tp & ddi::kTpEnhanced;
         intel::ddi::DpPort<D> port{d, 0, buf & (ddi::kBufLaneCapA | 1u)};
         port.edp_late_normal = false;
         for (unsigned attempt = 0; ; ++attempt) {
-            if (intel::dp_link_train(d, aux, link, port)) break;
+            if (intel::dp_link_train(d, aux, link, port, rate_index)) break;
             d.rmw(ddi::buf_ctl(0), ddi::kBufEnable, 0);
             d.rmw(ddi::dp_tp_ctl(0), ddi::kTpEnable | ddi::kTpPatMask, ddi::kTpPat1);
             if (!d.wait(ddi::buf_ctl(0), ddi::kBufIdle, ddi::kBufIdle, 20000) || attempt) return false;
