@@ -673,6 +673,10 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
         const int32_t r = usr::call_service(ring, q);
         usr::close(ring, fd);
         if (r < 0) return r;
+        // The service replies just before exit. Wait for it to release the device claim.
+        if (r != static_cast<int32_t>(q.len) ||
+            ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(v.pid), 0, 0, 0, 38)) != 0)
+            return abi::kErrIo;
     } else if (!stop_service(ring, v.service, v.pid)) {
         return abi::kErrBusy;
     }
@@ -1170,8 +1174,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             bool failed = false;
-            // Each command changes services or the kernel: only for kCapSuper. Caps of what init starts come from its tables.
-            if (!writer_has_super(msg)) {
+            // A forked root shell keeps spawn and bind but drops kCapSuper. Only volume commands use these.
+            constexpr uint32_t volume_caps = abi::kCapSpawn | abi::kCapBind;
+            const bool volume = starts_with(cmd, "mount ") || starts_with(cmd, "umount ");
+            if (!writer_has_super(msg) && !(volume && (msg.client_caps & volume_caps) == volume_caps)) {
                 usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id).s(" refused, it has no kCapSuper");
                 error = abi::kErrPerm;
                 failed = true;
@@ -1233,11 +1239,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (live >= 0 && !stop_service(ring, d->name, live)) failed = true, d->gave_up = true; // its late end is no crash
                     else d->pid = -1;
                 }
-            } else if (starts_with(cmd, "mount ")) {
-                error = mount_volume(ring, volumes, cmd + 6);
-                failed = error != abi::kErrOk;
-            } else if (starts_with(cmd, "umount ")) {
-                error = unmount_volume(ring, volumes, cmd + 7);
+            } else if (volume) {
+                if (msg.len < sizeof(cmd) && usr::cstr_len(cmd) == clen)
+                    error = cmd[0] == 'm' ? mount_volume(ring, volumes, cmd + 6) : unmount_volume(ring, volumes, cmd + 7);
                 failed = error != abi::kErrOk;
             } else if (starts_with(cmd, "load ")) {
                 // Hot-reload a daemon binary from VFS/NFS: "load gpu-srv /nfs/x86/bin/gpu-srv"

@@ -328,6 +328,9 @@ enum class FdKind : uint8_t {
     kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
     kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
     kDevRandom     = 51, // Virtual /dev/random (like /dev/urandom, but waits for a seed that cannot be guessed)
+    kLoopControl   = 54, // /dev/loop-control lists active mappings
+    kLoopDevice    = 55, // /dev/loopN, service_idx is the device number
+    kProcFdInfo    = 53, // NUL-separated descriptor numbers and paths
     kProcTrace     = 52, // Frozen system event capture and control
 };
 
@@ -388,6 +391,15 @@ struct FdEntry {
     uint32_t tty_generation = 0; // nonzero only for a controllable slave
 };
 
+struct LoopDevice {
+    FdEntry backing;
+    uint32_t number, offset, size, opens;
+    bool exclusive = false;
+};
+extern kern::Vec<LoopDevice> g_loops;
+LoopDevice* loop_device(uint32_t number);
+int32_t handle_loop(Task* t, const abi::Sqe& sqe);
+
 // Weak identity, not an open file. It must not keep a PTY alive after logout.
 struct ControllingTty {
     uint32_t service, epoch, fid, generation;
@@ -410,6 +422,10 @@ struct OpenFile {
     uint64_t position;
     uint32_t holder; // task slot + 1 between kPositionHold and kPositionSet
     uint32_t epoch;
+    kern::ByteBuf path{};
+    uint32_t inode = 0; // regular file identity within service_idx and epoch
+    uint32_t fifo = 0; // pipe index plus one, shared by opens of the inode
+    uint32_t fifo_seen = 0; // rendezvous count before this open joined the FIFO
 };
 
 // Kernel-enforced capability objects: unforgeable per-process fds minted by servers.
@@ -467,6 +483,7 @@ constexpr uint32_t kPipeBuf = 4096; // PIPE_BUF: writes of up to this size are n
 
 struct Pipe {
     bool active;
+    uint32_t fifo_svc, fifo_epoch, fifo_ino, rendezvous;
     uint32_t read_open;
     uint32_t write_open;
     uint32_t head;
@@ -486,14 +503,15 @@ struct Pipe {
 struct PathBind {
     kern::ByteBuf alias;
     kern::ByteBuf target;
-    bool hidden;
+    bool hidden, mounted;
 };
 
-// Binds and mounts of one or more tasks; a task that changes a shared one gets its own copy first.
+// Ordinary binds copy on write. Explicit session mounts are shared across children.
 struct Namespace {
     uint32_t refs; // 0 = free
+    bool session;
     bool isolated; // ignores the global binds (kUnshare)
-    kern::Vec<PathBind> binds;
+    kern::Vec<PathBind> binds, roots; // root layers: target = new root, alias = old root inside it
 
     PathBind* find(const char* path, size_t len) {
         for (PathBind& b : binds)
@@ -565,11 +583,11 @@ struct TimedCall {
 
 // Where symbolic links have led the paths of a call. The call starts over with each link, so its paths are looked up here.
 struct PathLinks {
-    kern::ByteBuf from[2], to[2]; // both absolute, before the binds; the second is that of kRename
+    kern::ByteBuf from[2], to[2]; // absolute, before binds; two paths for kRename, kLink and kRoot
     kern::ByteBuf target;         // of the link in the last reply
     uint32_t rest, which;         // aux[1] and aux[2] of that reply
     uint32_t count;
-    uint32_t asked;               // kRename: the paths looked up on their own, 1 + 2
+    uint32_t asked;               // paths looked up on their own, 1 + 2
     bool asking;                  // the reply is to such a lookup, of path `which`
 
     void release() {
@@ -647,6 +665,8 @@ struct Task {
     uint8_t pending_ipc_op;
     uint32_t pending_open_flags, pending_open_epoch;
     uint32_t pending_tty_generation;
+    kern::ByteBuf open_path;
+    uint32_t pending_open_inode, fifo_ino, opening_fifo, fifo_seen;
     uint32_t pending_path_shm;
     PathLinks links;
     int32_t chain_fd_plus1;
@@ -1221,6 +1241,8 @@ void enumerate_device_tree();
 uint32_t cap_mint_obj(uint32_t issuer_pid, uint64_t tag, uint32_t rights);
 void cap_retain(uint32_t cap_id);
 void cap_release(uint32_t cap_id);
+uint32_t named_pipe(const FdEntry& fd);
+void leave_fifo(uint32_t fifo, uint32_t flags);
 bool is_pipe(const FdEntry& fd);
 OpenFile* open_file(FdEntry& fd);
 bool retain_open(FdEntry& fd);
@@ -1241,7 +1263,8 @@ void leave_process(Task& thread);
 void free_bind(PathBind& b);
 void drop_ns(Task& t);
 void share_ns(Task& dst, const Task* src);
-bool add_bind(Namespace& ns, const char* alias, size_t alias_len, const char* target, size_t target_len);
+bool add_bind(Namespace& ns, const char* alias, size_t alias_len, const char* target, size_t target_len,
+              bool mounted = false);
 bool copy_binds(Namespace& dst, const Namespace& src);
 Namespace* own_ns(Task& t);
 bool inherit_settings(Task& t, const Task* parent);
@@ -1383,6 +1406,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe);
 int32_t handle_bind(Task* t, const abi::Sqe& sqe);
 bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** target_out, size_t* target_len_out);
 int32_t handle_mount(Task* t, const abi::Sqe& sqe);
+int32_t handle_bind_mount(Task* t, const abi::Sqe& sqe);
 int32_t handle_unmount(Task* t, const abi::Sqe& sqe);
 int32_t handle_unshare(Task* t);
 bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_t prefix_len);

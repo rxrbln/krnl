@@ -256,6 +256,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_sleep(t, sqe, should_resched);
         case abi::OpCode::kSleepAbs:
             return handle_sleep_abs(t, sqe, should_resched);
+        case abi::OpCode::kRoot:
         case abi::OpCode::kChdir:
             return handle_chdir(t, sqe, should_resched);
         case abi::OpCode::kWait:
@@ -385,8 +386,30 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_futex_wake(t, sqe);
         case abi::OpCode::kMount:
             return handle_mount(t, sqe);
+        case abi::OpCode::kLoop:
+            return handle_loop(t, sqe);
+        case abi::OpCode::kBindMount:
+            return handle_bind_mount(t, sqe);
         case abi::OpCode::kUnmount:
             return handle_unmount(t, sqe);
+        case abi::OpCode::kUname: {
+            static abi::SystemName name{"krnl", "krnl", KRNL_VERSION, KRNL_GIT_REV, {}, "(none)"};
+            const auto addr = static_cast<hal::VirtAddr>(sqe.addr);
+            if (sqe.op_flags == 0) {
+                if (sqe.len != sizeof(name)) return abi::kErrInval;
+                for (size_t i = 0; i + 1 < sizeof(name.machine) && g_boot->arch_name[i]; ++i)
+                    name.machine[i] = g_boot->arch_name[i];
+                return copy_to_user(addr, &name, sizeof(name)) ? abi::kErrOk : abi::kErrInval;
+            }
+            if (sqe.op_flags != 1 || !sqe.len || sqe.len >= sizeof(name.nodename)) return abi::kErrInval;
+            if (t->uid != 0) return abi::kErrPerm;
+            char node[sizeof(name.nodename)]{};
+            if (!copy_from_user(node, addr, sqe.len)) return abi::kErrInval;
+            for (size_t i = 0; i < sqe.len; ++i)
+                if (static_cast<unsigned char>(node[i]) <= ' ' || node[i] == 127) return abi::kErrInval;
+            __builtin_memcpy(name.nodename, node, sizeof(node));
+            return abi::kErrOk;
+        }
         case abi::OpCode::kSetUid:
             return handle_set_uid(t, sqe);
         case abi::OpCode::kGroups:

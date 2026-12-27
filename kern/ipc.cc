@@ -29,6 +29,15 @@ void cap_release(uint32_t cap_id) {
     }
 }
 
+uint32_t named_pipe(const FdEntry& fd) {
+    return fd.file ? g_open_files[fd.file].fifo : 0;
+}
+
+void leave_fifo(uint32_t fifo, uint32_t flags) {
+    if (flags & abi::kOpenRead) close_pipe_end(fifo - 1, false);
+    if (flags & abi::kOpenWrite) close_pipe_end(fifo - 1, true);
+}
+
 bool is_pipe(const FdEntry& fd) {
     return fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket;
 }
@@ -277,9 +286,12 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         t.pending_ipc_done = true;
         t.pending_ipc_status = reply_status != abi::kErrLink || take_link(t, t.pending_ipc_op, reply)
             ? reply_status : static_cast<int32_t>(abi::kErrIo);
-        if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen))
+        if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
+            t.pending_open_inode = reply && reply->aux[0] == abi::kReplyRegular ? static_cast<uint32_t>(reply->aux[1]) : 0;
+            t.fifo_ino = reply && reply->aux[0] == abi::kReplyFifo ? static_cast<uint32_t>(reply->aux[1]) : 0;
             t.pending_tty_generation = reply && reply->aux[0] == abi::kReplyTerminal
                 ? static_cast<uint32_t>(reply->aux[1]) : 0;
+        }
         if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
             t.pending_mtime = {};
             if (reply && reply->aux[0] == abi::kReplyStat && (reply->aux[1] & abi::kReplyStatMtime) && reply->len < 1000000000u)
@@ -318,6 +330,11 @@ Task* waiting_client(uint32_t req_id, uint32_t owner) {
 
 // The task will not take the file that it asked a server to open or map.
 void give_up_open(Task& t) {
+    t.open_path.release();
+    if (t.opening_fifo) {
+        leave_fifo(t.opening_fifo, t.pending_open_flags);
+        t.opening_fifo = 0;
+    }
     if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kMap)) {
         if (!t.pending_ipc_done && t.blocked_needs_reply && t.blocked_req_id != 0 &&
             t.pending_map.svc_fd < g_services.size()) {
@@ -713,7 +730,11 @@ void close_entry(Task& t, size_t fd_idx) {
         if (ServiceEndpoint* svc = service_of(fd)) wake_pollers(svc->ready.pollers, kPollAny);
         notify_service_close(t, fd_idx);
     } else {
-        (void)release_open(fd);
+        if (release_open(fd) && fd.kind == FdKind::kLoopDevice) {
+            LoopDevice& loop = *loop_device(fd.service_idx);
+            --loop.opens;
+            if (fd.flags & abi::kOpenExclusive) loop.exclusive = false;
+        }
         if (fd.kind == FdKind::kDevKcons) kcons_release(static_cast<int32_t>(t.pid));
         if (fd.kind == FdKind::kCap || fd.kind == FdKind::kVm) close_pipe_fd(fd);
     }
@@ -721,14 +742,20 @@ void close_entry(Task& t, size_t fd_idx) {
 
 uint16_t pipe_events(const FdEntry& fd) {
     uint16_t rev = 0;
-    auto readable = [&](const Pipe& p) {
+    auto readable = [&](const Pipe& p, bool connected = true) {
         if (p.used() > 0) rev |= abi::kPollIn;
-        if (p.write_open == 0) rev |= abi::kPollHup;
+        if (connected && p.write_open == 0) rev |= abi::kPollHup;
     };
     auto writable = [&](const Pipe& p, bool room_needs_reader) {
         if (p.space() >= kPipeBuf && (!room_needs_reader || p.read_open > 0)) rev |= abi::kPollOut;
         if (p.read_open == 0) rev |= abi::kPollHup;
     };
+    if (const uint32_t fifo = named_pipe(fd)) {
+        const Pipe& pipe = g_pipes[fifo - 1];
+        if (fd.flags & abi::kOpenRead) readable(pipe, pipe.rendezvous != g_open_files[fd.file].fifo_seen);
+        if (fd.flags & abi::kOpenWrite) writable(pipe, false);
+        return rev;
+    }
     const Pipe* p = active_pipe(fd.service_idx);
     if (p && fd.kind == FdKind::kPipeWrite) writable(*p, false);
     else if (p) readable(*p);
@@ -776,7 +803,10 @@ int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
             uint32_t *list = nullptr, *out_list = nullptr;
             if (!fds.open(static_cast<uint32_t>(p.fd))) {
                 rev = abi::kPollNval;
-            } else if (FdEntry& fd = fds[static_cast<size_t>(p.fd)]; is_pipe(fd)) {
+            } else if (FdEntry& fd = fds[static_cast<size_t>(p.fd)]; named_pipe(fd)) {
+                rev = pipe_events(fd);
+                list = &g_pipes[named_pipe(fd) - 1].pollers;
+            } else if (is_pipe(fd)) {
                 rev = pipe_events(fd);
                 if (Pipe* in = active_pipe(fd.service_idx)) list = &in->pollers;
                 Pipe* out = fd.kind == FdKind::kSocket ? active_pipe(fd.server_fid) : nullptr;

@@ -42,13 +42,15 @@ On `riscv64`, krnl preserves all 32 vector registers and vector control state ac
 - **Storage & Filesystems:** User-space block drivers for NVMe, AHCI, PATA, SCSI, VirtIO-blk, USB MSC/UAS, and SD/MMC; ext2/ext4, FAT, tmpfs, and NFS filesystems with write-back caching and firmware loading.
 - **Networking & Wireless:** Plan 9 `/net` stack (IPv4/IPv6, TCP, UDP, ICMP, DHCP, DNS) with drivers for VirtIO-net, e1000, RTL8111/8126/8139, SunGEM, tg3, USB NCM/ECM/RNDIS, Wi-Fi (ath9k, Orinoco/AirPort), and PCMCIA/CardBus (Yenta).
 - **Peripherals & Platform:** USB host controllers (UHCI, OHCI, EHCI with HS isochronous, xHCI), HID input, UVC camera service (`uvc-srv`), Bluetooth (`bt-srv`), ALSA-style audio of several programs at a time (`snd-srv`, `docs/sound.md`), I2C/hwmon, ACPI AML interpreter, and CPU idle states (`/proc/cpuidle`).
-- **Userland:** Interactive Plan 9 shell (`sh`), native [Rivr utilities](docs/rivr-utilities.md), job control and pipelines, `/proc` introspection, and a fault-recovering capability supervisor.
+- **Userland:** Interactive Plan 9 shell (`sh`), native [Rivr utilities](docs/rivr-utilities.md), job control, pipelines, shell-session bind mounts, file-backed loop devices, per-process root directories, named FIFOs on tmpfs and ext2, `/proc` introspection, and a fault-recovering capability supervisor.
 
 ## Building & Testing
 
 ```sh
 make test                      # Host unit tests + multi-arch smoke suite
 make ARCH=x86 test-rivr        # Guest utilities, including POSIX cases when supplied by Rivr
+make ARCH=x86_64 test-rivr-tools # Test shared tools, mount lookup, FIFO polling, ext2 recovery, loop identity, root pivots, bind mounts, locks and compression
+make ARCH=x86_64 EXTRA_CODECS=1 test-rivr # Also build and test the optional xz and bzip2 filters
 make ARCH=x86_64 run-sh        # Interactive shell over serial console
 make ARCH=aarch64 PLATFORM=pine-a64-plus  # Board-specific image build
 ```

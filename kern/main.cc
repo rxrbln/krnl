@@ -638,7 +638,7 @@ bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         const auto op = static_cast<abi::OpCode>(sj.opcode);
         if (!process_of(t).fds.open(sj.handle)) break;
         const FdEntry* fd = &process_of(t).fds[sj.handle];
-        if (fd->kind != FdKind::kService) break;
+        if (fd->kind != FdKind::kService || named_pipe(*fd)) break;
         if (op == abi::OpCode::kRead && (fd->flags & abi::kOpenRead) == 0) break;
         if (op == abi::OpCode::kWrite && (fd->flags & abi::kOpenWrite) == 0) break;
         ServiceEndpoint* sp = service_of(*fd);
@@ -734,7 +734,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
                           uint32_t* out_n, int32_t* out_res,
                           bool* should_resched, bool* retry_in_place) {
     *retry_in_place = false;
-    if (t->chain_failed) return false;
+    if (t->chain_failed || t->pending_ipc_done) return false;
     if (t->batch_ready) {
         const uint8_t n = t->batch_count;
         if (n == 0 || n > avail) {
@@ -748,6 +748,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         t->batch_count = 0;
         t->batch_done = 0;
         t->batch_ready = false;
+        if (t->batch_results[0] == abi::kErrNoBatch) return false;
         if (!link || status != abi::kErrOk) {
             for (uint8_t k = 0; k < n; ++k) out_res[k] = link ? status : t->batch_results[k];
             *out_n = n;

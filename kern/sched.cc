@@ -2415,7 +2415,8 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.owned.transfer_from(g_pmm, elf.pages);
     p.code_lo = elf.code_lo, p.code_hi = elf.code_hi;
     init_task_vm(p, elf.bss_start, elf.bss_end, elf.max_vaddr, stack_lazy_end);
-    for (size_t s = 0; s < 32; ++s) p.sig_handlers[s] = 0;
+    for (auto& handler : p.sig_handlers)
+        if (handler != abi::kSigIgn) handler = abi::kSigDfl;
     p.sig_stack_top = 0;
     p.pending_sig_mask = 0;
     p.in_signal = false;

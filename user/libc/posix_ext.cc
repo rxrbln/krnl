@@ -563,9 +563,17 @@ int access(const char* path, int mode) {
 }
 
 int gethostname(char* name, size_t len) {
-    if (!name || len == 0) return -1;
-    strncpy(name, "krnl", len - 1);
-    name[len - 1] = '\0';
+    abi::SystemName info{};
+    if (!name || !len || usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kUname, 0,
+            reinterpret_cast<uintptr_t>(&info), sizeof(info), 0, 0)) < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    strncpy(name, info.nodename, len);
+    if (len <= strlen(info.nodename)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     return 0;
 }
 

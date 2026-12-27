@@ -10,6 +10,7 @@
 #include "common/open_files.h"
 #include "common/path_walk.h"
 #include "common/read_all.h"
+#include "common/record_lock.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
 #include "fs/ext2.h"
@@ -2406,74 +2407,18 @@ constexpr uint32_t kStatFsFid = 0x7FFFFFFEu;
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
 
-// The server serializes all requests for a volume. Locks belong to processes,
-// not fids. Replacing part of a lock preserves both outside fragments.
-struct RecordLock {
-    uint32_t inode, owner, type;
-    uint64_t first, last;
-};
-using Locks = usr::Vec<RecordLock>;
-
-void drop_locks(Locks& locks, uint32_t ino, uint32_t pid) {
-    for (size_t i = locks.size(); i--;) {
-        if (locks[i].inode == ino && locks[i].owner == pid) {
-            locks[i] = locks[locks.size() - 1];
-            locks.pop();
-        }
-    }
-}
-
-int32_t record_lock(Locks& locks, uint32_t ino, uint32_t pid, abi::FileLock& q, bool query) {
-    if (q.first > q.last || q.last > INT64_MAX || q.type > 2 || (query && q.type == 2)) return abi::kErrInval;
-    for (size_t i = 0; i < locks.size(); ++i) {
-        const auto& l = locks[i];
-        if (l.inode != ino || l.owner == pid || q.last < l.first || q.first > l.last) continue;
-        if (q.type == 2 || (!q.type && !l.type)) continue;
-        if (!query) return abi::kErrWouldBlock;
-        q = {l.first, l.last, l.type, l.owner};
-        return 0;
-    }
-    if (query) {
-        q.type = 2;
-        return 0;
-    }
-    // At most one old range splits. Reserve before changing anything.
-    if (!locks.reserve(locks.size() + 2)) return abi::kErrNoMem;
-    for (size_t i = locks.size(); i--;) {
-        auto& l = locks[i];
-        if (l.inode != ino || l.owner != pid || q.last < l.first || q.first > l.last) continue;
-        if (l.first < q.first) {
-            if (l.last > q.last) locks.push({ino, pid, l.type, q.last + 1, l.last});
-            l.last = q.first - 1;
-        } else if (l.last > q.last) {
-            l.first = q.last + 1;
-        } else {
-            l = locks[locks.size() - 1];
-            locks.pop();
-        }
-    }
-    if (q.type == 2) return 0;
-    // Adjacent ranges of the same type form one lock, including after a downgrade.
-    for (size_t i = locks.size(); i--;) {
-        const auto& l = locks[i];
-        if (l.inode != ino || l.owner != pid || l.type != q.type) continue;
-        if (l.last + 1 == q.first) q.first = l.first;
-        else if (q.last + 1 == l.first) q.last = l.last;
-        else continue;
-        locks[i] = locks[locks.size() - 1];
-        locks.pop();
-    }
-    locks.push({ino, pid, q.type, q.first, q.last});
-    return 0;
-}
-
 using Walked = usr::Walked<Ext2Fs::Node>;
 
 int32_t walk(Ext2Fs& fs, const usr::Client& who, const usr::IpcPathView& path, bool follow_last, Walked& at) {
     return path.ok() ? usr::walk(fs, who, path.data(), path.len(), follow_last, at) : static_cast<int32_t>(abi::kErrInval);
 }
 
-// Adds a file, or a symbolic link to target, where walk() found nothing; at.node is the new inode.
+uint8_t dir_type(uint16_t type) {
+    return type == ext2::kSIfdir ? ext2::kFtDir : type == ext2::kSIflnk ? ext2::kFtSymlink
+         : type == ext2::kSIfifo ? ext2::kFtFifo : ext2::kFtRegFile;
+}
+
+// Adds a file, FIFO or symbolic link where walk() found nothing.
 int32_t make_node(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, Walked& at, uint16_t mode,
                   const char* target = nullptr, uint32_t target_len = 0) {
     if (!fs.begin_write()) return abi::kErrPerm;
@@ -2492,7 +2437,7 @@ int32_t make_node(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, Walked&
     bool ok = true;
     uint32_t phys = 0;
     if (!target) {
-        if (fs.is_ext4) Ext2Fs::ext4_init_inode_extents(raw);
+        if (fs.is_ext4 && (mode & ext2::kSIfmt) == ext2::kSIfreg) Ext2Fs::ext4_init_inode_extents(raw);
     } else {
         wr_le32(raw + ext2::kInoSize, target_len);
         if (target_len <= ext2::kFastSymlinkMax) {
@@ -2513,7 +2458,7 @@ int32_t make_node(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, Walked&
         }
     }
     if (ok && fs.write_inode(ino, raw) &&
-        fs.dir_add_entry(at.dir.ino, ino, at.name, at.len, target ? ext2::kFtSymlink : ext2::kFtRegFile)) {
+        fs.dir_add_entry(at.dir.ino, ino, at.name, at.len, dir_type(mode & ext2::kSIfmt))) {
         at.node.ino = ino;
         return abi::kErrOk;
     }
@@ -2522,7 +2467,7 @@ int32_t make_node(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, Walked&
     return abi::kErrNoMem;
 }
 
-int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
+int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg, uint32_t& fifo, uint32_t& regular) {
     const usr::IpcPathView pv(ring, msg);
     if (!pv.ok()) return abi::kErrInval;
     const auto flags = static_cast<uint32_t>(msg.file_offset);
@@ -2537,7 +2482,8 @@ int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     if (status == abi::kErrOk && found < 0)
         status = make_node(fs, ring, who, at, ext2::kSIfreg | abi::creation_mode(flags, 0644u));
     if (status < 0) return status;
-    if (found == abi::kErrOk && (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0) {
+    if (at.node.type() == ext2::kSIfifo && (msg.reserved & abi::kIpcFlagLink)) return abi::kErrNoBatch;
+    if (found == abi::kErrOk && at.node.type() != ext2::kSIfifo && (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0) {
         if (!fs.begin_write()) return abi::kErrPerm;
         // O_TRUNC on existing regular file: free data blocks and reset size to 0.
         if ((flags & abi::kOpenTrunc) != 0 && at.node.type() == ext2::kSIfreg) {
@@ -2554,12 +2500,14 @@ int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     g_fids[slot].readable = (flags & abi::kOpenRead) != 0;
     g_fids[slot].writable = (flags & abi::kOpenWrite) != 0;
     g_fids[slot].ino = at.node.ino;
+    if (at.node.type() == ext2::kSIfifo) fifo = at.node.ino;
+    if (at.node.type() == ext2::kSIfreg) regular = at.node.ino;
     g_fids[slot].next_off = 0;
     g_fids[slot].deleted = false;
     return slot + 1; // 1-based fid
 }
 
-int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::IpcMsg& msg) {
+int32_t file_control(Ext2Fs& fs, usr::RecordLocks& locks, abi::IoRing& ring, const abi::IpcMsg& msg) {
     using Op = abi::FileControl;
     const auto op = static_cast<Op>(static_cast<uint32_t>(msg.file_offset));
     const uint32_t id = static_cast<uint32_t>(msg.file_offset >> 32);
@@ -2568,6 +2516,7 @@ int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::Ipc
     const usr::Client who(ring, msg);
     uint32_t ino;
     if (msg.fid) {
+        if (op == Op::kMkfifo) return abi::kErrInval;
         if (msg.fid == kCtlFid || msg.fid == kStatFsFid || msg.fid == usr::kFsSpaceFid) return abi::kErrNotImpl;
         if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
         ino = g_fids[msg.fid - 1].ino;
@@ -2575,6 +2524,13 @@ int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::Ipc
         if (op == Op::kSync || op == Op::kGetLock || op == Op::kSetLock) return abi::kErrInval;
         const usr::IpcPathView path(ring, msg);
         Walked at;
+        if (op == Op::kMkfifo) {
+            const int32_t rc = usr::may_create(fs, who, walk(fs, who, path, false, at), at);
+            if (rc < 0) return rc;
+            abi::FileAttributes a;
+            __builtin_memcpy(&a, page, sizeof(a));
+            return make_node(fs, ring, who, at, ext2::kSIfifo | (a.mode & 0777u));
+        }
         if (op == Op::kSymlink) {
             size_t len = 0;
             while (len < 4096 && page[len]) ++len;
@@ -2588,14 +2544,8 @@ int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::Ipc
     }
     if (op == Op::kSync) return fs.fsync_all(ino) ? 0 : abi::kErrIo;
     if (op == Op::kGetLock || op == Op::kSetLock) {
-        abi::FileLock q;
-        __builtin_memcpy(&q, page, sizeof(q));
         const auto& file = g_fids[msg.fid - 1];
-        if (op == Op::kSetLock && ((!q.type && !file.readable) || (q.type == 1 && !file.writable)))
-            return abi::kErrBadFd;
-        const int32_t rc = record_lock(locks, ino, msg.client_id, q, op == Op::kGetLock);
-        if (!rc && op == Op::kGetLock) __builtin_memcpy(page, &q, sizeof(q));
-        return rc;
+        return usr::file_lock(locks, ino, msg.client_id, op, page, file.readable, file.writable);
     }
     uint8_t raw[128];
     if (!fs.read_inode(ino, raw)) return abi::kErrIo;
@@ -2659,7 +2609,7 @@ int32_t make_hard_link(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, co
     __builtin_memcpy(raw, at.node.raw, sizeof(raw));
     const uint16_t links = rd_le16(raw + ext2::kInoLinksCount);
     if (links >= ext2::kLinkMax) return abi::kErrPerm;
-    if (!fs.dir_add_entry(to.dir.ino, at.node.ino, to.name, to.len, Ext2Fs::is_link(at.node) ? ext2::kFtSymlink : ext2::kFtRegFile))
+    if (!fs.dir_add_entry(to.dir.ino, at.node.ino, to.name, to.len, dir_type(at.node.type())))
         return abi::kErrNoMem;
     wr_le16(raw + ext2::kInoLinksCount, static_cast<uint16_t>(links + 1u));
     wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
@@ -2758,7 +2708,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::set_serve_fstype(serve, "ext2");
     if (usr::ring_call(ring, serve) < 0) usr::exit(ring, 1);
 
-    Locks locks;
+    usr::RecordLocks locks;
     usr::Vec<uint32_t> map_ids;
     abi::IpcMsg msg;
     for (bool ending = false;;) {
@@ -2768,7 +2718,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (usr::ipc_recv(ring, recv) <= 0) continue;
 
         int32_t reply_status = abi::kErrOk;
-        uint32_t stat_high = 0;
+        uint32_t stat_high = 0, fifo = 0, regular = 0;
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
@@ -2807,7 +2757,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             fs.flush_pages(true);
             continue;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            reply_status = open_file(fs, ring, msg);
+            reply_status = open_file(fs, ring, msg, fifo, regular);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
             if (msg.shm_id == 0 || !client_page) {
@@ -2817,7 +2767,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = usr::read_fs_space(msg, client_page,
                     {.blocks = fs.blocks_count, .free_blocks = fs.free_blocks_count,
                      .available_blocks = fs.free_blocks_count, .inodes = fs.inodes_count,
-                     .free_inodes = fs.free_inodes_count, .block_size = fs.block_size}, source);
+                     .free_inodes = fs.free_inodes_count, .block_size = fs.block_size, .type = ext2::kMagic}, source);
             } else if (fid == kStatFsFid) {
                 char sbuf[96];
                 const uint32_t used_b = (fs.blocks_count >= fs.free_blocks_count) ? (fs.blocks_count - fs.free_blocks_count) : 0u;
@@ -2978,7 +2928,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply_status = file_control(fs, locks, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose) || op == static_cast<uint32_t>(abi::OpCode::kDropLocks)) {
             const uint32_t fid = msg.fid;
-            if (g_fids.open(fid)) drop_locks(locks, g_fids[fid - 1].ino, msg.client_id);
+            if (g_fids.open(fid)) usr::drop_locks(locks, g_fids[fid - 1].ino, msg.client_id);
             if (op == static_cast<uint32_t>(abi::OpCode::kClose)) close_file(fs, fid);
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
@@ -3089,7 +3039,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const uint32_t ino = from.node.ino, sp = from.dir.ino, dp = to.dir.ino;
                 {
                     const uint16_t type = from.node.type();
-                    const uint8_t ftype = type == ext2::kSIfdir ? ext2::kFtDir : type == ext2::kSIflnk ? ext2::kFtSymlink : ext2::kFtRegFile;
+                    const uint8_t ftype = dir_type(type);
                     if (ftype == 2u && sp != dp) {
                         // A directory must not move below itself: walk the destination's ancestors to the root.
                         uint32_t up = dp;
@@ -3155,7 +3105,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const uint16_t mode = rd_le16(raw + ext2::kInoMode);
                 const uint32_t size = rd_le32(raw + ext2::kInoSize);
                 const uint16_t type = mode & ext2::kSIfmt;
-                const uint32_t kind = type == ext2::kSIfdir ? 2u : type == ext2::kSIflnk ? 3u : 1u;
+                const uint32_t kind = type == ext2::kSIfdir ? 2u : type == ext2::kSIflnk ? 3u : type == ext2::kSIfifo ? 5u : 1u;
                 abi::StatInfo st{};
                 st.size = size;
                 stat_high = size >> 28;
@@ -3195,6 +3145,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (op == static_cast<uint32_t>(abi::OpCode::kMap) && reply_status == 0) {
             reply.addr = reinterpret_cast<uintptr_t>(map_ids.data());
             reply.len = static_cast<uint32_t>(map_ids.size());
+        }
+        if (fifo || regular) {
+            reply.aux[0] = fifo ? abi::kReplyFifo : abi::kReplyRegular;
+            reply.aux[1] = fifo ? fifo : regular;
         }
         if (stat_high) {
             reply.aux[0] = abi::kReplyStat;

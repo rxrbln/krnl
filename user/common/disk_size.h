@@ -9,12 +9,18 @@
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
+#include "libc/sys/stat.h"
 
 namespace usr {
 
 // Bytes of /dev/blkN or /dev/blkNpM by the listing /dev/blkN.parts; 0: unknown. "start" gets the first sector of a partition,
 // "sector_size" the size of sectors.
 inline uint64_t disk_bytes(const char* dev, uint64_t* start = nullptr, uint32_t* sector_size = nullptr) {
+    static constexpr char kLoop[] = "/dev/loop";
+    if (strncmp(dev, kLoop, sizeof(kLoop) - 1u) == 0) {
+        struct stat st{};
+        return ::stat(dev, &st) == 0 && (st.st_mode & S_IFMT) == S_IFBLK ? static_cast<uint64_t>(st.st_size) : 0;
+    }
     static constexpr char kDisk[] = "/dev/blk";
     if (strncmp(dev, kDisk, sizeof(kDisk) - 1u) != 0) return 0;
     char* end = nullptr;

@@ -1,6 +1,15 @@
 # Rivr utilities on krnl
 
-The standard disk image builds 114 commands from the pinned Rivr `tests/tools` directory. A krnl-specific Rivr implementation supplies `nslookup`, bringing coverage to 115 of 128 command names in `/ext2/bin`. The [Makefile](../Makefile) lists the shared commands in `RIVR_TOOLS` and the krnl-specific programs in `KRNL_RIVR_TOOLS`.
+On targets with Rivr support, the [Makefile](../Makefile) builds every
+top-level command under the pinned `rivr/tests/tools` directory. At this
+revision the image contains 162 shared commands. The shared versions of
+`env`, `ping` and `nslookup` are the defaults. Native versions of `chgrp`,
+`chown`, `df`, `id`, `ifconfig`, `swapon` and `top` remain available under
+their existing names. Run the shared versions as `chgrp-rivr`,
+`chown-rivr`, `df-rivr`, `id-rivr`, `ifconfig-rivr`, `swapon-rivr` and
+`top-rivr`. For example, the native `ifconfig` handles IPv6 and the native
+`swapon` accepts an explicit size. The ext2 partition grows from 32 to
+48 MiB on these targets to leave room for the commands and test data.
 
 ## Build and run
 
@@ -11,7 +20,7 @@ git submodule update --init rivr
 make -j8 ARCH=x86 run-sh
 ```
 
-The interactive shell starts with ext2 mounted and `/ext2/bin` on its search path. Select the disk program explicitly when a shell built-in has the same name, such as `date`, `pwd` or `test`. Try these at the guest prompt.
+The disk root provides `/bin`. With a tmpfs root, mount the disk at `/ext2` and use `/ext2/bin`. The Rivr shell binds missing `/bin`, `/usr` and `/lib/rivr` paths to the corresponding disk directories. Both layouts support executable scripts starting with `#!/bin/sh` or `#!/usr/bin/env sh` and native compilation with `import std;`. Select the disk program explicitly when a shell built-in has the same name, such as `date`, `pwd` or `test`. Try these at the guest prompt.
 
 ```sh
 awk 'BEGIN {print 42}'
@@ -71,17 +80,13 @@ With networking configured, use `ntpdate -q pool.ntp.org` to query a server. Omi
 
 Each open of `/net/udp/datagram` allocates a socket from the UDP connection table, sized at start-up from available memory and shared with the existing `/net/udp/clone` interface. Closing the last descriptor releases the slot. Reads and writes use shared memory. A data record contains four IPv4 address bytes, a two-byte port, a two-byte payload length and up to 1,472 payload bytes, all integers in network byte order. The address is the destination on write and the sender on read. A one-byte read probes readiness without consuming data. A read shorter than the record returns the truncated datagram, with the length field set to the bytes delivered, and discards the rest. A one-byte write toggles limited broadcast. Six-byte reads and writes query and bind the local address and port. Rivr polls the receive queue at 10 ms intervals. Fragmented datagrams and IPv6 are outside this adapter.
 
-## Commands awaiting support
+## Runtime limits
 
-| Commands | Work needed |
-| --- | --- |
-| `mknod` | Support special inode types and device numbers in the filesystem and route opens to the correct service. Implement the runtime call. |
-| `chroot`, `pivot_root`, `switch_root` | Add per-namespace root changes, root-relative path resolution and mount moves. Expose those operations and executable replacement to Rivr. |
-| `losetup`, `swapon` | Provide file-backed loop devices with attach, status and detach operations. For swap, add VM backing-store management, paging and an activation interface. |
-| `host` | Expose typed DNS queries and decoded records in the krnl network adapter, including reverse lookups and custom resolvers. |
-| `dhclient` | Adapt interface MAC lookup to krnl and verify lease negotiation with the new UDP bind and broadcast support. |
-| `gatling` | Support nonblocking TCP listeners, accept and data I/O, readiness polling and local endpoint queries in the network adapter and server. |
-| `nice`, `nohup` | Wire PATH-based exec to `kExec`. Map priority changes to `kSetPrio` and hangup handling to `kSigAction`. |
+Compilation and installation do not establish every operating-system
+feature a tool needs. The shared `mknod` supports FIFOs only. Check the
+guest report for tested behavior. The root-changing
+utilities require the kernel's private root operation and `mkfifo`
+requires kernel and filesystem FIFO support.
 
 ## The original 47 additions
 
@@ -107,16 +112,239 @@ The shared commands use the same `--target <isa>-krnl -Os` rule. The application
 
 The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl's startup words to reach `argc`. The runtime reads existing clock, working directory and console endpoints for `date`, `cal`, `pwd` and `vi`. It uses `kSpawnElfBuf` and `kWait` for `xargs`, which splits batches to fit the argument limits. Smaller buffers keep `base64`, `seq`, `tac`, `gzip` and buffered streams within the guest's memory limits.
 
-## Remaining limits
+## System settings and diagnostics
 
-- **Ownership and timestamps** — `install` rejects `-o`, `-g` and `-p`. The filesystem API needs ownership changes and arbitrary timestamp updates for these options. Do not rely on archive extraction to restore all host metadata.
-- **Console** — `vi` uses the serial console and an 80 × 24 fallback. Terminal resizing and full PTY control are outside this port. For filters, supply a file, a pipe or `<` redirection.
-- **Arguments and paths** — The interactive line holds 127 bytes. Each disk process gets up to 15 arguments including the program name, totaling at most 128 bytes with NUL terminators. Pipelines support four stages. The kernel resolves paths in a 64-byte buffer. Directory listings are NUL-delimited (directory entries end in `/`); the inherited environment is NUL-delimited NAME=value strings, so names and values keep their spaces.
-- **Resources** — The ELF loader accepts at most 160 KiB per executable. A single heap mapping is limited to 256 KiB. Commands that buffer an entire input, including `xargs` and `vi`, can run out of memory on large files.
+`hostname` and `uname` read the running kernel through `kUname`. Only UID 0
+can change the hostname. Names are 1–64 bytes without spaces or control
+characters. The setting lasts until reboot. The command does not edit
+`/etc/hostname`. A timed `nc` connection polls the data descriptor for
+a completed handshake. The guest checks include a 150 ms timeout on an
+unanswered address in QEMU user networking.
+
+`groups` and `id-rivr` use the same group database. `renice` supports
+process IDs, and `tty` identifies the terminal on standard input.
+`logger` needs write permission on `/dev/klog`. `vmstat` shows memory
+and task counters. `iostat` shows cumulative block cache counters.
+Both accept a sample interval and count. `flock [-snx] FILE COMMAND...`
+holds a process record lock on tmpfs or ext2 until the command exits.
+Use `-s` for shared access or `-n` to fail immediately on contention.
+
+## Checksums and compression
+
+The installed `sha224sum`, `sha256sum`, `sha384sum` and `sha512sum` names
+select algorithms in `shasum`. The native `zstd` filter uses krnl's
+existing filesystem codecs. Compression emits independent frames of up
+to 128 KiB. Decompression buffers a frame and does not load external
+dictionaries. Use `zstd -c FILE >FILE.zst` and `zstd -dc FILE.zst`.
+
+For x86-64, add `EXTRA_CODECS=1` to the image or test build for `xz`
+and `bzip2`. These filters also accept `-c`, `-d`, a file or standard
+input, and always write to standard output. They leave the input intact.
+The optional build requires CMake, curl, tar and sha256sum. It downloads
+the pinned Debian source archives for XZ Utils 5.8.1 and bzip2 1.0.8,
+verifies their SHA-256 digests and builds liblzma and libbz2 code against
+krnl's libc. To build offline place the archives named in
+[build-codecs.sh](../scripts/build-codecs.sh) under `build/x86_64/codecs/`.
+The default build needs neither archive.
+
+## Tested behavior and remaining limits
+
+- **Ownership and timestamps** — On ext2 as root, `install -p -o 41 -g 42 -m 640` preserves the source modification time and sets the requested numeric owner, group and mode.
+- **Console** — `vi` uses the serial console and an 80 × 24 fallback. Resizing and sustained PTY workloads need further testing.
+- **Arguments and paths** — The guest tests pass 20 data arguments to `printf`, create a relative path longer than 64 bytes and run a seven-stage pipeline. The kernel's `kPathMax` is 4096 bytes including the terminator. Individual services can impose shorter limits.
+- **Resources** — A 2 MiB gzip round trip is tested. These cases establish working examples only. Tools that buffer an entire input can still exhaust memory.
+
 - **MIPS64** — The binaries cross-build. The GXemul target needs a disk attachment or another way to load the populated ext2 image before it can run the pack.
 
+## Filesystem space and loop devices
+
+`df-rivr` uses `kStatMount` to resolve the filesystem for an existing
+path, following symbolic links across mounts. The target mount's
+`.fsinfo` record identifies tmpfs as `0x01021994` and ext2 as `0xef53`.
+Without arguments it reports
+the current root. This works with ext2 at either `/` or `/ext2`.
+
+The `kLoop` operation (78) lets root or a process with `kCapSuper`
+find, attach and detach file-backed devices. For example, in a guest
+with a writable current directory and no active mappings, run
+
+```sh
+truncate -s 4M image
+losetup -f
+losetup /dev/loop0 image
+losetup -a
+losetup -d /dev/loop0
+```
+
+The kernel retains the open file across renames and process exit.
+`/dev/loop-control` lists the original paths. Each `/dev/loopN` open
+has its own position. The exposed range extends from the byte offset
+(`-o`, default zero) to the file size at attachment, up to the 32-bit
+file size limit. `-r` prevents writes. An open device cannot be
+detached.
+
+`kLoopBacking` (suboperation 3) takes an open file descriptor in `handle`.
+It returns 1 for an attached backing file, 0 for an unrelated file and a
+negative error when identity cannot be established. On regular file opens
+tmpfs and ext2 return `kReplyRegular` with the inode in `aux[1]`. The kernel
+compares the filesystem service, its generation and the inode. Renaming
+the file or opening another hard link preserves the match. Reusing the
+original pathname for a different file does not.
+
+`lsblk` lists disks, partitions and attached loop devices. `blkid` can
+read ext, FAT, exFAT, XFS and Btrfs signatures. `findmnt -T PATH`
+selects the enclosing mount.
+
+`fsck.ext2 DEVICE` and `fsck.ext2 -n DEVICE` check classic ext2 without
+writing. The checker follows direct and single, double and triple indirect
+pointers, including sparse files. It checks the directory graph separately
+so that hard links count as references to the same inode.
+
+On an offline volume, `fsck.ext2 -y DEVICE` rebuilds the block bitmap and
+sector counts from surviving pointers. It restores missing inode bits for
+named files, reserved bits, bitmap padding, free counts and per-group
+directory counts. It corrects entry types, removes dangling references,
+repairs the standard `.` and `..` slots and recomputes link counts.
+
+An allocated file or disconnected directory tree with no surviving parent
+entry is linked under `/lost+found/#<inode>`. For example, check
+`/lost+found/#12` after remounting to inspect a recovered inode 12.
+The checker can create a missing recovery directory if free space permits.
+It preserves names inside recovered trees. It cannot restore an original
+name that was lost, infer missing block pointers or undelete files.
+
+Shared blocks, invalid pointers, ambiguous directory records, multiple
+directory parents, cycles, name collisions or insufficient directory space
+stop repair before writes. Indexed directories, external attribute blocks
+and journals are unsupported. All groups are checked before changes are
+written, flushed and verified by a second scan.
+
+Back up first. Unmount the device and stop other writers. For a regular
+image, detach its loop device before repairing the file directly.
+`fsck.ext2 -y` requires a definite negative result from `kLoopBacking`.
+The query checks current attachments and does not prevent new ones.
+Rollback on write or verification failure is best effort. Power loss
+can leave a partial repair. Exit status is 0 for consistent metadata,
+1 for a successful repair, 4 for uncorrected errors, 8 for unsupported
+formats or operational failure and 16 for invalid arguments.
+
+To inspect a file containing an existing ext2 filesystem, choose an
+unused loop number and an empty directory.
+
+```sh
+losetup /dev/loop0 image
+blkid /dev/loop0
+fsck.ext2 -n /dev/loop0
+mkdir /mnt/demo
+mount -r -t ext2 /dev/loop0 /mnt/demo
+findmnt -T /mnt/demo
+umount /mnt/demo
+losetup -d /dev/loop0
+```
+
+Device mounts go through init and are visible system-wide. The caller
+must have UID 0 and either `kCapSuper` or both `kCapSpawn` and `kCapBind`.
+Use `-r` for read-only access. The volume service accepts mount points
+of up to 63 bytes without whitespace. Unmount waits for the writable
+filesystem service to flush and release its claim before returning.
+
+## Bind mounts
+
+Use the matching rivr shell and utilities with a kernel supporting
+`kBindMount` (opcode 77). The shell establishes a namespace that its
+children inherit. A root process with `kCapBind` can add or remove
+session mounts. Ordinary Plan 9 binds still copy on write. Separate
+login sessions do not share these changes.
+
+```sh
+mount --bind /etc /settings
+mount
+cat /settings/hostname
+umount /settings
+```
+
+A bind redirects a path prefix. Binding `/` to `/rootview` makes
+`/rootview/proc/version` resolve to `/proc/version`, including the kernel's
+virtual filesystem. The source must exist. The destination
+can be a new alias or cover an existing path, which reappears on detach.
+The kernel resolves relative paths against the caller's working directory.
+Duplicate or overlapping mountpoints fail. Only active session bindings
+can be detached through this interface. The guest lists them in
+`/proc/mounts` with the `bind` option.
+
+These bindings do not mount block devices. They do not support changing
+mount flags, forced or lazy detach, or changes inside a private root.
+The NFS service still handles its own `/nfs` control requests.
+
 ## Guest checks
+
+Run `make -j8 ARCH=x86_64 test-rivr-tools` to build a disposable disk
+and boot two QEMU snapshots. With split OVMF firmware, provide both
+`OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd` and
+`OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd`. The variables drive also
+uses a snapshot. The test uses two virtual CPUs and QEMU user networking.
+The guest checks include successive HTTP requests to a local `gatling`
+listener, filesystem space queries on files and directories, and
+read-only and writable loop devices. Host fixtures listen on loopback.
+The guest reaches them via QEMU's host address. DHCP uses a private
+port and dry-run mode. SSH, SCP and
+sshd checks stop at protocol identification, and the SFTP server check
+negotiates a version. These checks do not test login or file transfer.
+
+The [runner](../scripts/test-rivr-tools.py) compares staged executables
+against build outputs, checks the executable inventory in both guests
+and runs the pinned `krnl-*.sh` scripts. Test-only hard links in
+`/etc/rivr-tests` select the shared commands during these checks without
+changing the normal PATH. The scripts declare 26 commands with `# checks:`.
+The [additional cases](../scripts/rivr_cases.py) exercise the remaining
+136 by installed path, including names with a `-rivr` suffix. They check
+exit status, output or effects on the disposable disk. Both layouts
+check the exact bytes of `printf` fields containing escapes and NULs
+and the unpadded counts from `uniq -c`. Additional cases cover interpreter
+arguments, nesting limits, interrupted waits, ignored signals across
+exec and native compilation. The metadata checks restore numeric owners
+and modes as root, and verify modification times for `cp -a`, `tar -x`
+and `cpio -im`. Symlink metadata changes are skipped on krnl to avoid
+changing the target. A standalone `%` in a command
+template selects the installed executable. Format strings such as
+`%.3b` pass through unchanged. Add a check in either place for each
+new tool.
+
+`build/x86_64/rivr-tools.md` records each tool's build, installed name
+and results for both layouts. Missing coverage and unexpected failures
+fail the run. A failed shell suite marks its group as failed. Known
+failures matching the recorded status and output appear as XFAIL.
+Use `RIVR_STRICT=1 make ARCH=x86_64 test-rivr-tools` to fail on these
+too. On x86-64, `test-rivr` runs these checks first.
 
 Run `make -j8 ARCH=x86 test-rivr`. The [serial test](../scripts/test-rivr.py) exercises the original 47 additions and the 20 additional utilities. It checks exit codes and output, advances and quits both pagers, saves a file in `vi`, and repeats a checksum beyond the kernel's 64 shared-memory slots. It uses a QEMU snapshot of a dedicated test image. That image includes `udptest` for loopback checks of datagram boundaries, sender addresses, binding and polling. With QEMU user networking the suite also runs a local NTP responder on the host loopback interface to check queries, timeouts, mismatched replies, socket reuse and guest clock updates.
 
 The same target supports `x86_64`, `aarch64`, `riscv64` and `ppc`. For x86_64, set `OVMF` to the local firmware path if needed, for example `make -j8 ARCH=x86_64 OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd test-rivr`.
+
+## Socket, descriptor and FIFO interfaces
+
+Rivr builds that include `ss`, `lsof` and `mkfifo` can use these interfaces.
+
+- Reading `/dev/net/sockets` takes a snapshot of TCP and UDP endpoints without opening conversation files or consuming data. Each line gives protocol and IP version, state, local address and port, then peer address and port, as in `tcp4 LISTEN 127.0.0.1 32109 0.0.0.0 0`.
+- `/proc/PID/fdinfo` returns NUL-terminated records containing a decimal descriptor, a space and its name. `lsof` checks both literal names and resolved file operands. Paths reflect the open operation and can become stale after a rename or unlink. Anonymous descriptors have labels such as `pipe-r`. The existing `/proc/PID/fds` format is unchanged.
+- `FileControl::kMkfifo` creates a named pipe using the permissions in `FileAttributes::mode`. Opens of the same inode on a mount share a pipe until the last endpoint closes. A blocking open waits for the opposite endpoint. With `kOpenNonBlock`, a reader opens immediately and a writer without readers gets `kErrNoXio`. Opening for both reading and writing succeeds immediately.
+  A reader reports `kPollHup` only after it has had a writer and the last writer closes. A new reader starts with its own connection history.
+
+## Private roots
+
+The shared Rivr commands `chroot`, `switch_root` and `pivot_root` use
+`kRoot`. The caller must have UID 0 or `kCapSuper`. The kernel checks
+the directory in `addr/len`, changes the process's view of the root and
+sets its working directory to `/`. Existing descriptors remain open.
+Children inherit this view. Changing it leaves the parent unchanged.
+
+For a pivot, `aux[0]/aux[1]` names the place for the old root, relative
+to the original working directory or absolute in the original tree.
+The kernel follows symbolic links in both paths before checking that
+both are directories and the old root's location is strictly below the
+new root. For example, with `/mnt/new/old` prepared,
+`pivot_root /mnt/new /mnt/new/old -- /bin/sh` runs the new shell with
+the original tree visible at `/old`. Without a command, the change
+ends with the utility. Root mappings use paths in the namespace, so
+renaming their backing directories can change what they resolve to.
+They do not provide a security sandbox.

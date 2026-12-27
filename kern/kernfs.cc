@@ -92,6 +92,7 @@ struct Fixed {
 };
 
 constexpr Fixed kDevFiles[] = {
+    {"loop-control", FdKind::kLoopControl, kChr | 0600},
     {"null", FdKind::kDevNull, kChr | 0666},
     {"zero", FdKind::kDevZero, kChr | 0666},
     {"random", FdKind::kDevRandom, kChr | 0666},
@@ -134,6 +135,7 @@ constexpr Fixed kProcFiles[] = {
 constexpr Fixed kTaskFiles[] = {
     {"status", FdKind::kProcStatus, kReg | 0400},
     {"fds", FdKind::kProcFds, kReg | 0400},
+    {"fdinfo", FdKind::kProcFdInfo, kReg | 0400},
 };
 
 template <size_t N>
@@ -427,6 +429,12 @@ int32_t find_in_dev(Path rest, BuiltinEntry& out) {
         if (is_dir) return found_dir(out);
         out = {.kind = FdKind::kDevDtProp, .fid = len, .service = at, .mode = kReg | 0444};
         return abi::kErrOk;
+    } else if (rest.empty() && name.n > 4 && str_eq(name.p, 4, "loop") && name.p[4] != '-') {
+        uint32_t number;
+        if (!Name{name.p + 4, name.n - 4}.number(number)) return abi::kErrNoEnt;
+        if (!loop_device(number)) return abi::kErrNoEnt;
+        out = {.kind = FdKind::kLoopDevice, .service = number, .mode = kBlk | 0600};
+        return abi::kErrOk;
     } else if (const Fixed* const f = rest.empty() ? find_fixed(kDevFiles, name) : nullptr) {
         out = {.kind = f->kind, .mode = f->mode};
         return abi::kErrOk;
@@ -441,6 +449,11 @@ void list_dev(Path rest, Listing& to) {
         for (const char* const dir : kDirs) if (!to.has(name_of(dir))) to.add(dir, true);
         if (g_dt_node_count > 0) to.add("dt", true);
         list_fixed(kDevFiles, to);
+        for (const LoopDevice& d : g_loops) {
+            kern::String node;
+            node.fmt("loop%u", d.number);
+            to.add(node.c_str(), false);
+        }
     } else if (name.is("bus")) {
         const Name bus = rest.next();
         for (const Bus& b : kBuses) {
@@ -466,12 +479,12 @@ int32_t find_in_proc(Path rest, BuiltinEntry& out) {
         const Task* const task = find_task_by_id(pid);
         if (!task) return abi::kErrNoEnt;
         if (file.empty()) {
-            out = {.kind = FdKind::kVfsDir, .service = pid, .mode = kDir | 0555, .uid = task->uid, .gid = task->gid};
+            out = {.kind = FdKind::kVfsDir, .fid = pid, .service = 1, .mode = kDir | 0555, .uid = task->uid, .gid = task->gid};
             return abi::kErrOk;
         }
         const Fixed* const f = find_fixed(kTaskFiles, file);
         if (!f) return abi::kErrNoEnt;
-        out = {.kind = f->kind, .fid = pid, .service = f->kind == FdKind::kProcStatus ? task->id_round : 0, .mode = f->mode, .uid = task->uid, .gid = task->gid};
+        out = {.kind = f->kind, .fid = pid, .service = task->id_round, .mode = f->mode, .uid = task->uid, .gid = task->gid};
         return abi::kErrOk;
     }
     const Fixed* const f = file.empty() ? find_fixed(kProcFiles, name) : nullptr;
@@ -553,10 +566,11 @@ uint32_t inode_of(const BuiltinEntry& e, const char* path, size_t len) {
 }
 
 bool has_size(const BuiltinEntry& e) {
-    return e.kind == FdKind::kBootElf || e.kind == FdKind::kDevDtProp || (e.kind == FdKind::kDevBusAttr && !is_cpu_probe(e.service >> 24, e.fid));
+    return e.kind == FdKind::kLoopDevice || e.kind == FdKind::kBootElf || e.kind == FdKind::kDevDtProp || (e.kind == FdKind::kDevBusAttr && !is_cpu_probe(e.service >> 24, e.fid));
 }
 
 uint32_t size_of(const BuiltinEntry& e) {
+    if (e.kind == FdKind::kLoopDevice) return loop_device(e.service)->size;
     if (e.kind == FdKind::kService) return e.fid; // device_server_reply()
     if (e.kind == FdKind::kDevKlog) {
         kern::SpinLockGuard guard(g_klog_lock);
@@ -679,6 +693,8 @@ bool entry_of(const FdEntry& fd, BuiltinEntry& out, uint32_t& inode) {
         const ServiceEndpoint* const svc = service_of(fd);
         if (!svc || svc->is_prefix) return false;
         out = service_entry(fd.service_idx);
+    } else if (fd.kind == FdKind::kLoopDevice) {
+        out.mode = kBlk | 0600;
     } else if (fd.kind == FdKind::kVfsDir) {
         out.mode = kDir | 0555;
         if (fd.service_idx == 0) path = g_dirs[fd.server_fid - 1].data(), len = g_dirs[fd.server_fid - 1].size();
@@ -689,8 +705,9 @@ bool entry_of(const FdEntry& fd, BuiltinEntry& out, uint32_t& inode) {
     } else if (!fixed_of(kDevFiles, fd.kind, out) && !fixed_of(kProcFiles, fd.kind, out) && !fixed_of(kTaskFiles, fd.kind, out)) {
         return false;
     }
-    const uint32_t pid = fd.kind == FdKind::kVfsDir ? fd.service_idx : fd.kind == FdKind::kProcStatus || fd.kind == FdKind::kProcFds ? fd.server_fid : 0;
-    if (const Task* const task = pid != 0 ? find_task_by_id(pid) : nullptr) out.uid = task->uid, out.gid = task->gid;
+    const bool task_entry = (fd.kind == FdKind::kVfsDir && fd.service_idx != 0) || fd.kind == FdKind::kProcStatus ||
+                            fd.kind == FdKind::kProcFds || fd.kind == FdKind::kProcFdInfo;
+    if (const Task* const task = task_entry ? find_task_by_id(fd.server_fid) : nullptr) out.uid = task->uid, out.gid = task->gid;
     inode = inode_of(out, path, len);
     return true;
 }
@@ -733,7 +750,21 @@ int32_t open_kernel_path(Task* t, const abi::Sqe& sqe, const char* path, size_t 
     if (!may_open(*t, e, sqe.op_flags) || (e.is_dir() && (sqe.op_flags & abi::kOpenWrite) != 0)) return abi::kErrPerm;
     if (e.is_dir() && e.service == 0 && (e.fid = dir_number(path, len)) == 0) return abi::kErrNoMem;
     if (const int32_t claimed = e.kind == FdKind::kDevKcons ? claim_kcons(*t) : abi::kErrOk; claimed < 0) return claimed;
-    return alloc_fd(t, e.kind, e.service, sqe.op_flags, e.fid);
+    LoopDevice* loop = e.kind == FdKind::kLoopDevice ? loop_device(e.service) : nullptr;
+    if (loop) {
+        if ((sqe.op_flags & abi::kOpenWrite) && !(loop->backing.flags & abi::kOpenWrite)) return abi::kErrPerm;
+        // As in blk-srv, mount and mkfs claims exclude one another while ordinary opens remain possible.
+        if ((sqe.op_flags & abi::kOpenExclusive) && loop->exclusive) return abi::kErrBusy;
+    }
+    const int32_t fd = alloc_fd(t, e.kind, e.service, sqe.op_flags, e.fid);
+    if (fd >= 0 && loop) {
+        ++loop->opens;
+        if (sqe.op_flags & abi::kOpenExclusive) loop->exclusive = true;
+    }
+    if (fd >= 0) {
+        if (OpenFile* f = open_file(process_of(t).fds[fd])) (void)f->path.assign(path, len);
+    }
+    return fd;
 }
 
 int32_t kernel_path_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, const char* path, size_t len, int32_t svc) {
@@ -767,7 +798,7 @@ int32_t device_server_reply(Task* t, const abi::Sqe& sqe, uint32_t svc, int32_t 
 void list_kernel_dir(const FdEntry& fd, kern::String& out) {
     Listing to{out};
     if (fd.service_idx != 0) {
-        if (find_task_by_id(fd.service_idx)) list_fixed(kTaskFiles, to);
+        if (find_task_by_id(fd.server_fid)) list_fixed(kTaskFiles, to);
         return;
     }
     const kern::ByteBuf& path = g_dirs[fd.server_fid - 1];
