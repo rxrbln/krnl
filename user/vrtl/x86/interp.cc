@@ -702,7 +702,10 @@ bool Interpreter::step_0f(const Insn& in) {
                 break;
             }
             if (sub == 6) { // LMSW
-                if (!_machine.vm().software()) return false;
+                if (!_machine.vm().software()) {
+                    if (!(_machine.firmware() && !_machine.firmware()->linux_user())) return false;
+                    break;
+                }
                 const uint32_t bytes = in.mod == 3 ? n : 2;
                 const uint64_t v = get(operand(in, bytes, false), bytes, in.rex);
                 if (!_ok) return false;
@@ -795,7 +798,10 @@ bool Interpreter::step_0f(const Insn& in) {
             break;
         }
         case 0x06: // CLTS
-            if (!_machine.vm().software()) return false;
+            if (!_machine.vm().software()) {
+                if (!(_machine.firmware() && !_machine.firmware()->linux_user())) return false;
+                break;
+            }
             if (_g.cr0 & kCr0Ts) {
                 _g.cr0 &= ~kCr0Ts;
                 set_shape();
@@ -851,17 +857,21 @@ bool Interpreter::step_0f(const Insn& in) {
         case 0x0B: case 0xB9: // UD2 / UD1
             return raise_fault(6);
         case 0x20: case 0x22: { // MOV r32/r64, CRx / MOV CRx, r32/r64
-            if (!_machine.vm().software()) return false;
+            const bool dos_dpmi = _machine.firmware() && !_machine.firmware()->linux_user();
+            if (!_machine.vm().software() && !dos_dpmi) return false;
             const uint32_t cr = in.reg, cb = _mode == 8 ? 8u : 4u;
             if (op == 0x20) {
                 uint64_t v = 0;
-                if (cr == 0) v = _g.cr0;
+                if (cr == 0) v = _machine.vm().software() ? _g.cr0 : (_g.cr0 | kCr0Et);
                 else if (cr == 2) v = _cr2;
                 else if (cr == 3) v = _g.cr3;
-                else if (cr == 4) v = _g.cr4;
+                else if (cr == 4) v = _machine.vm().software() ? _g.cr4 : (_g.cr4 & ~uint64_t{4u}); // CR4.TSD=0 for DPMI RDTSC probes (e.g. CHKCPU)
                 else if (cr == 8 && _mode == 8) v = 0;
-                else return raise_fault(6);
+                else return _machine.vm().software() ? raise_fault(6) : false;
                 set_reg(in.rm, cb, true, v);
+            } else if (!_machine.vm().software()) {
+                if (cr != 0 && cr != 2 && cr != 3 && cr != 4) return false;
+                break; // keep DPMI host CR0/CR3/CR4 intact
             } else {
                 const uint64_t v = reg(in.rm, cb, true), old_cr0 = _g.cr0, old_cr4 = _g.cr4;
                 if (cr == 0) {
@@ -913,19 +923,22 @@ bool Interpreter::step_0f(const Insn& in) {
             break;
         }
         case 0x21: case 0x23: { // MOV r32, DRx / MOV DRx, r32
-            if (!_machine.vm().software()) return false;
+            if (!_machine.vm().software() && !(_machine.firmware() && !_machine.firmware()->linux_user())) return false;
             const uint32_t dr = in.reg & 7u;
             if (op == 0x21) set_reg(in.rm, 4, true, _dr[dr]);
             else _dr[dr] = reg(in.rm, 4, true);
             break;
         }
         case 0x30: case 0x32: { // WRMSR / RDMSR
-            if (!_machine.vm().software()) return false;
+            const bool dos_dpmi = _machine.firmware() && !_machine.firmware()->linux_user();
+            if (!_machine.vm().software() && !dos_dpmi) return false;
             const uint32_t msr_idx = static_cast<uint32_t>(_g.rcx);
+            if (!_machine.vm().software() && op == 0x30 && msr_idx == kMsrEfer) return false;
             uint64_t v = (_g.rdx << 32) | (_g.rax & 0xFFFFFFFFu);
-            if (!_cpu.msr_io(msr_idx, op == 0x32, v, _g)) return raise_fault(kVecGp, true, 0);
+            if (!_cpu.msr_io(msr_idx, op == 0x32, v, _g))
+                return _machine.vm().software() ? raise_fault(kVecGp, true, 0) : false;
             if (op == 0x32) set_reg(kAx, 4, true, v & 0xFFFFFFFFu), set_reg(kDx, 4, true, v >> 32);
-            else if (msr_idx == kMsrEfer) {
+            else if (_machine.vm().software() && msr_idx == kMsrEfer) {
                 _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : (_g.cs.attrib & kSegDefault32) ? 4 : 2;
                 _stack = _mode == 8 ? 8 : (_g.ss.attrib & kSegDefault32) ? 4 : 2;
                 _tlb_efer = _g.efer;
@@ -1290,7 +1303,6 @@ bool Interpreter::step(const Insn& in) {
         }
         if (!load_seg(kCs, to_cs)) return false;
         _g.rip = to_ip;
-        if (!_machine.vm().software()) _last = true;
         return true;
     }
     case 0x9E: {
@@ -1376,7 +1388,6 @@ bool Interpreter::step(const Insn& in) {
         if (op == 0xCA) set_reg(kSp, _stack, true, _g.rsp + (static_cast<uint64_t>(in.imm) & 0xFFFFu));
         if (!load_seg(kCs, to_cs)) return false;
         _g.rip = to_ip & low(n);
-        if (!_machine.vm().software()) _last = true;
         return true;
     }
     case 0xCC: case 0xCD: {
@@ -1503,7 +1514,6 @@ bool Interpreter::step(const Insn& in) {
             }
             if (!load_seg(kCs, to_cs)) return false;
             _g.rip = to_ip & low(n);
-            if (!_machine.vm().software()) _last = true;
             return true;
         }
         const Operand o = operand(in, n, which < 2);
