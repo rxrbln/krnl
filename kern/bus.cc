@@ -101,6 +101,9 @@ bool pci_configure_msi(PciDevice& d) {
         d.cmd = static_cast<uint16_t>(new_cmd);
         d.irq = route.irq;
         d.msi_enabled = 1u;
+        d.msi_kind = 1u;
+        d.msi_addr = route.addr;
+        d.msi_data = route.data;
         // Mask Bits at cap+0x0C (32-bit address) or cap+0x10 (64-bit)
         const uint16_t mask_reg = static_cast<uint16_t>(d.msi_cap + (is64 ? 16u : 12u));
         if (has_pvm && mask_reg <= 0xFCu) msi_record(d, route.irq, kMsiPerVector, mask_reg, nullptr);
@@ -138,6 +141,9 @@ bool pci_configure_msi(PciDevice& d) {
             g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, (w0 & 0xFFFFu) | ((mc | (1u << 15)) << 16));
             d.irq = route.irq;
             d.msi_enabled = 1u;
+            d.msi_kind = 2u;
+            d.msi_addr = route.addr;
+            d.msi_data = route.data;
             msi_record(d, route.irq, kMsiX, 0u, ent + 3);
             return true;
         }
@@ -1051,6 +1057,8 @@ bool pci_has_intx_status(const PciDevice& d) {
     return ((now ^ cmd) & abi::kPciCmdIntxOff) != 0;
 }
 
+void pci_restore_msi(PciDevice& d);
+
 int32_t pci_set_power_state(PciDevice& d, uint8_t state) {
     if (state != 0u && state != 3u) return abi::kErrInval;
     if (!g_hal || !g_hal->pci_read32 || !g_hal->pci_write32 || d.pm_cap < 0x40u) return abi::kErrNotImpl;
@@ -1118,12 +1126,7 @@ int32_t pci_set_power_state(PciDevice& d, uint8_t state) {
         if (d3_reset) {
             g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegHeaderType, d.pm_saved_hdr);
             g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegIrq, d.pm_saved_irq);
-            if (d.msi_enabled && d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
-                for (uint8_t k = 1; k < 4u; ++k) {
-                    g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + k * 4u), d.pm_saved_msi[k]);
-                }
-                g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, d.pm_saved_msi[0]);
-            }
+            if (d.msi_enabled) pci_restore_msi(d);
         }
         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.pm_saved_cmd);
         d.pm_saved_valid = false;
@@ -1133,14 +1136,68 @@ int32_t pci_set_power_state(PciDevice& d, uint8_t state) {
     return abi::kErrOk;
 }
 
+void pci_restore_msi(PciDevice& d) {
+    if (!d.msi_enabled || !g_hal || !g_hal->pci_read32 || !g_hal->pci_write32 || !pci_responds(d)) return;
+    if (d.msi_kind == 1u && d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+        if (d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u) {
+            const uint32_t mx = g_hal->pci_read32(d.bus, d.slot, d.func, d.msix_cap);
+            if ((mx & (1u << 31)) != 0u) g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, mx & ~(1u << 31));
+        }
+        const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap);
+        const uint32_t mc = w0 >> 16;
+        const bool is64 = (mc & (1u << 7)) != 0u;
+        const bool has_pvm = (mc & (1u << 8)) != 0u;
+        g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 4u), static_cast<uint32_t>(d.msi_addr));
+        if (is64) {
+            g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 8u), static_cast<uint32_t>(d.msi_addr >> 32));
+            g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 12u), d.msi_data);
+            if (has_pvm && d.msi_cap <= 0xECu) {
+                g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 16u), 0u);
+            }
+        } else {
+            g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 8u), d.msi_data);
+            if (has_pvm && d.msi_cap <= 0xF0u) {
+                g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 12u), 0u);
+            }
+        }
+        const uint32_t new_mc = (mc & ~(0x7u << 4)) | 1u;
+        g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, (w0 & 0xFFFFu) | (new_mc << 16));
+        const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+        g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd | (1u << 10));
+    } else if (d.msi_kind == 2u && d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u) {
+        volatile uint32_t* ent = nullptr;
+        if (d.irq < g_irq_lines.size() && g_irq_lines[d.irq].msi == kMsiX && g_irq_lines[d.irq].msix_ctrl) {
+            ent = g_irq_lines[d.irq].msix_ctrl - 3u;
+        }
+        if (ent) {
+            const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+            g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd | abi::kPciCmdMemSpace | (1u << 10));
+            if (d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+                const uint32_t v = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap);
+                if (v & (1u << 16)) g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, v & ~(1u << 16));
+            }
+            ent[3] = 1u;
+            ent[0] = static_cast<uint32_t>(d.msi_addr);
+            ent[1] = static_cast<uint32_t>(d.msi_addr >> 32);
+            ent[2] = d.msi_data;
+            ent[3] = 0u;
+            const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msix_cap);
+            const uint32_t mc = ((w0 >> 16) & 0xFFFFu) & ~(1u << 14);
+            g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, (w0 & 0xFFFFu) | ((mc | (1u << 15)) << 16));
+        }
+    }
+}
+
 void pci_refresh_pm_states() {
     if (!g_hal || !g_hal->pci_read32) return;
     for (PciDevice& d : g_pci_devs) {
+        if (!pci_responds(d)) continue;
         if (d.pm_cap >= 0x40u) {
             const uint32_t pmcsr = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.pm_cap + 4u));
             d.pm_state = (pmcsr != 0xFFFFFFFFu) ? static_cast<uint8_t>(pmcsr & 0x3u) : 0u;
             d.pm_saved_valid = false;
         }
+        if (d.msi_enabled) pci_restore_msi(d);
         d.cmd = static_cast<uint16_t>(g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
     }
 }

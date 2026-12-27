@@ -1590,6 +1590,10 @@ int pm_path_cmp(const kern::ByteBuf& a, const kern::ByteBuf& b) {
 
 } // namespace
 
+bool pm_s3_active() {
+    return g_pm_s3.phase != PmS3State::Phase::kIdle;
+}
+
 void pm_record_last_stats(uint32_t suspended, uint32_t resumed, uint32_t timeouts) {
     g_pm_s3.last_suspended = suspended;
     g_pm_s3.last_resumed = resumed;
@@ -1653,6 +1657,7 @@ int32_t send_pm_hook(Task* t, uint32_t svc_idx, uint64_t action, bool* should_re
 
 int32_t pm_s3_step(Task* t, uint32_t wake_secs, size_t write_len, bool* should_resched) {
     if (!g_hal || !g_hal->suspend_s3) return abi::kErrNotImpl;
+    if (pm_s4_active()) return abi::kErrBusy;
     if (g_pm_s3.phase != PmS3State::Phase::kIdle && g_pm_s3.owner_slot != t->slot) {
         return abi::kErrBusy;
     }

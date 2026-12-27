@@ -466,9 +466,11 @@ struct HalOps {
     int32_t (*suspend_s3)(uint32_t wake_secs) = nullptr;
     // ACPI S4 Suspend-to-Disk (hibernation) support (optional).
     uint64_t (*hibernate_id)() = nullptr;
+    uint32_t (*hibernate_boot_mods)(MemRegion* out, uint32_t max_out) = nullptr;
     int32_t (*hibernate_snapshot)(bool (*cb)(void* ctx, const S4SnapshotSpec& spec), void* ctx) = nullptr;
     void (*hibernate_restore)(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
-                              uint64_t resume_entry, uint64_t resume_ctx, const uint64_t safe_pt_pas[6]) = nullptr;
+                              uint64_t resume_entry, uint64_t resume_ctx,
+                              const uint64_t* safe_pt_pas, uint32_t safe_pt_count) = nullptr;
     void (*poweroff_s4)() = nullptr;
     // Prepare a direct kernel handoff in three scratch pages. On execute, success never returns.
     // image: the entry of a kernel relocated in place, or the staged copy of one that has to move to a fixed address.

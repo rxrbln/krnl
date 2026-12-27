@@ -1426,6 +1426,7 @@ void init_ioapic() {
 uint64_t g_pit_ticks = 0;
 uint32_t g_pit_armed_delta = 0;
 uint64_t g_tsc_base = 0;
+uint64_t g_tsc_tick_offset = 0;
 uint64_t g_pit_per_tsc_fp32 = 0;
 bool g_clock_from_pit = false; // no HPET and no usable cycle counter: only the ticks of the boot CPU tell the time
 hal::x86::LapicTimer g_lapic_timer;
@@ -1524,7 +1525,7 @@ uint64_t timer_now() {
     if (g_hpet.active) return g_clock.now();
     if (g_pit_per_tsc_fp32 != 0) {
         const uint64_t dt = rdtsc64() - g_tsc_base;
-        return static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * g_pit_per_tsc_fp32) >> 32);
+        return g_tsc_tick_offset + static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * g_pit_per_tsc_fp32) >> 32);
     }
     return g_pit_ticks;
 }
@@ -2595,6 +2596,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
         hal::hpet_resume(g_hpet);
         g_clock.resume(saved_ticks);
     } else if (g_pit_per_tsc_fp32 != 0) {
+        g_tsc_tick_offset = saved_ticks;
         g_tsc_base = rdtsc64();
     }
     if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
@@ -2649,26 +2651,23 @@ uint64_t hibernate_id() {
     h ^= reinterpret_cast<uint64_t>(&hal_s4_resume_entry) * 0xBF58476D1CE4E5B9ULL;
     const char* s = __DATE__ __TIME__;
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 0x100000001B3ULL;
+    // Hash unpacked boot-module sizes (exact addresses are relocated automatically on resume).
+    for (uint32_t i = 0; i < hal::kBootModules; ++i) {
+        if (!g_unpacked[i].data || hal::frame_entry(g_packed, i) != i) continue;
+        h = (h ^ static_cast<uint64_t>(g_unpacked[i].size)) * 0x100000001B3ULL;
+    }
     return h;
 }
 
-void s4_stop_pci_dma() {
-    for (uint16_t bus = 0; bus < 8u; ++bus) {
-        for (uint8_t slot = 0; slot < 32u; ++slot) {
-            const uint32_t id0 = pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x00);
-            if (id0 == 0xFFFFFFFFu || id0 == 0u) continue;
-            const uint8_t hdr = static_cast<uint8_t>(pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x0C) >> 16);
-            const uint8_t nfunc = (hdr & 0x80u) ? 8u : 1u;
-            for (uint8_t fn = 0; fn < nfunc; ++fn) {
-                const uint32_t id = (fn == 0) ? id0 : pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x00);
-                if (id == 0xFFFFFFFFu || id == 0u) continue;
-                const uint32_t cls = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x08);
-                if (((cls >> 24) & 0xFFu) == 0x06u) continue; // never disable bridges
-                const uint32_t cmd = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x04) & 0xFFFFu;
-                if ((cmd & 0x04u) != 0u) pci_write16(static_cast<uint8_t>(bus), slot, fn, 0x04, static_cast<uint16_t>(cmd & ~0x04u));
-            }
-        }
+uint32_t hibernate_boot_mods(hal::MemRegion* out, uint32_t max_out) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < hal::kBootModules && n < max_out; ++i) {
+        if (!g_unpacked[i].data || g_unpacked[i].size == 0 || hal::frame_entry(g_packed, i) != i) continue;
+        const uint64_t pa = reinterpret_cast<uint64_t>(g_unpacked[i].data);
+        const uint64_t sz = (static_cast<uint64_t>(g_unpacked[i].size) + 4095ULL) & ~4095ULL;
+        out[n++] = hal::MemRegion{pa, sz, hal::kMemReserved, 0};
     }
+    return n;
 }
 
 int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
@@ -2772,6 +2771,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
         hal::hpet_resume(g_hpet);
         g_clock.resume(saved_ticks);
     } else if (g_pit_per_tsc_fp32 != 0) {
+        g_tsc_tick_offset = saved_ticks;
         g_tsc_base = rdtsc64();
     }
     if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
@@ -2805,7 +2805,8 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
 }
 
 [[noreturn]] void hibernate_restore(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
-                                    uint64_t resume_entry, uint64_t resume_ctx, const uint64_t safe_pt_pas[6]) {
+                                    uint64_t resume_entry, uint64_t resume_ctx,
+                                    const uint64_t* safe_pt_pas, uint32_t safe_pt_count) {
     asm volatile("cli" ::: "memory");
     if (g_cpu[0].vmx_active) {
         if (g_cpu[0].loaded_vmcs_pa != 0) {
@@ -2815,7 +2816,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
         hal::x86::IntelVmx::leave_cpu();
         __atomic_store_n(&g_cpu[0].vmx_active, false, __ATOMIC_RELEASE);
     }
-    s4_stop_pci_dma();
+    hal::x86::pci_stop_dma_all(pci_read32, pci_write16);
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
     if (g_ioapic.active())
@@ -2825,21 +2826,22 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
         reset_secondary_cpus();
     }
 
-    // Build a safe RWX identity PML4 in the 6 caller-provided safe pages (not overlapping any dst_pa).
+    // Build a safe RWX identity PML4 in the caller-provided safe pages (not overlapping any dst_pa).
     auto* pml4 = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[0]));
     auto* pdpt = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[1]));
-    for (uint32_t k = 0; k < 6u; ++k) {
+    for (uint32_t k = 0; k < safe_pt_count; ++k) {
         auto* p = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[k]));
         for (uint32_t i = 0; i < 512u; ++i) p[i] = 0;
     }
     pml4[0] = safe_pt_pas[1] | 0x03ULL;
-    for (uint64_t g = 0; g < 4u; ++g) {
+    const uint64_t n_pd = safe_pt_count > 2u ? (safe_pt_count - 2u) : 0u;
+    for (uint64_t g = 0; g < n_pd && g < 512u; ++g) {
         pdpt[g] = safe_pt_pas[2u + g] | 0x03ULL;
         auto* pd = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[2u + g]));
         for (uint64_t i = 0; i < 512u; ++i) pd[i] = ((g << 30) | (i << 21)) | 0x83ULL;
     }
     if (g_giant_pages) {
-        for (uint64_t g = 4u; g < 512u; ++g) pdpt[g] = (g << 30) | 0x83ULL;
+        for (uint64_t g = n_pd; g < 512u; ++g) pdpt[g] = (g << 30) | 0x83ULL;
     }
 
     constexpr uintptr_t kTramp = 0x8000u;
@@ -3883,6 +3885,7 @@ void hold_low_ram() {
         .reboot = reboot,
         .suspend_s3 = suspend_s3,
         .hibernate_id = hibernate_id,
+        .hibernate_boot_mods = hibernate_boot_mods,
         .hibernate_snapshot = hibernate_snapshot,
         .hibernate_restore = hibernate_restore,
         .poweroff_s4 = poweroff_s4,

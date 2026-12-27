@@ -355,6 +355,9 @@ struct PciDevice {
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
+    uint8_t  msi_kind; // 1 = MSI, 2 = MSI-X
+    uint64_t msi_addr;
+    uint32_t msi_data;
     bool     usb_hotplug; // configure interrupts after restoring the controller BAR
     bool     intx_status; // PCI 2.3: tells whether it interrupts and can be told not to
     uint8_t  hdr_type;
@@ -1256,6 +1259,8 @@ void msi_record(const PciDevice& d, uint32_t irq, MsiMask kind, uint16_t reg, vo
 bool pci_configure_msi(PciDevice& d);
 int32_t pci_set_power_state(PciDevice& d, uint8_t state);
 void pci_refresh_pm_states();
+bool pm_s3_active();
+bool pm_s4_active();
 void pm_s3_on_task_exit(uint32_t slot);
 void pm_s4_on_task_exit(uint32_t slot);
 bool ensure_bsp_for_sleep(Task* caller, bool* should_resched);

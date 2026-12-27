@@ -130,6 +130,7 @@ inline constexpr uint32_t kPciPmQuery  = 0xFFu;
 inline constexpr uint64_t kPmActionSuspend   = 1u;
 inline constexpr uint64_t kPmActionResume    = 2u;
 inline constexpr uint64_t kPmActionHibernate = 3u;
+inline constexpr uint64_t kPmActionResumeS4  = 4u;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

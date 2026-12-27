@@ -66,7 +66,7 @@ struct Service {
     void encode(Writer& w, const Ptr& v, uint32_t depth);
     Ptr decode(Reader& r, uint32_t depth);
     int32_t pm_suspend(uint64_t state);
-    int32_t pm_resume();
+    int32_t pm_resume(uint64_t state);
 
     abi::IoRing& ring;
     Hardware hw;
@@ -74,7 +74,6 @@ struct Service {
     Aml aml;
     Events events;
     usr::PmHook pm;
-    uint64_t pm_sleep_state = 3u;
     usr::Vec<Table> tables;
     usr::Vec<File*> files;
     usr::ClientShmWindow shm;
@@ -717,7 +716,6 @@ int32_t Service::write(File& f, const abi::IpcMsg& msg) {
 }
 
 int32_t Service::pm_suspend(uint64_t state) {
-    pm_sleep_state = state;
     const Ptr sx = aml.make_int(state);
     if (Node* const pts = aml.find("\\_PTS")) {
         (void)aml.eval(pts, &sx, 1);
@@ -731,15 +729,15 @@ int32_t Service::pm_suspend(uint64_t state) {
     return abi::kErrOk;
 }
 
-int32_t Service::pm_resume() {
-    const Ptr sx = aml.make_int(pm_sleep_state);
+int32_t Service::pm_resume(uint64_t state) {
+    const Ptr sx = aml.make_int(state);
     if (Node* const bfs = aml.find("\\_BFS")) {
         (void)aml.eval(bfs, &sx, 1);
     }
     if (Node* const wak = aml.find("\\_WAK")) {
         (void)aml.eval(wak, &sx, 1);
         Text l;
-        add_text(l, pm_sleep_state == 4u ? "pm: _WAK(4) evaluated" : "pm: _WAK(3) evaluated");
+        add_text(l, state == 4u ? "pm: _WAK(4) evaluated" : "pm: _WAK(3) evaluated");
         log(l);
     }
     if (started) events.resume();
@@ -788,7 +786,7 @@ void Service::serve() {
         else q.aux[1] = 1000;
         if (usr::ring_call(ring, q) <= 0) continue;
         if (pm.handle(ring, msg, [this, &msg] { return pm_suspend(msg.file_offset == abi::kPmActionHibernate ? 4u : 3u); },
-                      [this] { return pm_resume(); })) continue;
+                      [this, &msg] { return pm_resume(msg.file_offset == abi::kPmActionResumeS4 ? 4u : 3u); })) continue;
         const auto op = static_cast<abi::OpCode>(msg.op);
         File* const f = op != abi::OpCode::kOpen && op != abi::OpCode::kStat && msg.fid && msg.fid <= files.size() ? files[msg.fid - 1] : nullptr;
         const uint8_t* data = nullptr;

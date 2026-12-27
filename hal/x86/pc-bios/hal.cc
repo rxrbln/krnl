@@ -1835,25 +1835,6 @@ uint64_t hibernate_id() {
     return h;
 }
 
-void s4_stop_pci_dma() {
-    for (uint16_t bus = 0; bus < 8u; ++bus) {
-        for (uint8_t slot = 0; slot < 32u; ++slot) {
-            const uint32_t id0 = pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x00);
-            if (id0 == 0xFFFFFFFFu || id0 == 0u) continue;
-            const uint8_t hdr = static_cast<uint8_t>(pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x0C) >> 16);
-            const uint8_t nfunc = (hdr & 0x80u) ? 8u : 1u;
-            for (uint8_t fn = 0; fn < nfunc; ++fn) {
-                const uint32_t id = (fn == 0) ? id0 : pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x00);
-                if (id == 0xFFFFFFFFu || id == 0u) continue;
-                const uint32_t cls = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x08);
-                if (((cls >> 24) & 0xFFu) == 0x06u) continue;
-                const uint32_t cmd = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x04) & 0xFFFFu;
-                if ((cmd & 0x04u) != 0u) pci_write16(static_cast<uint8_t>(bus), slot, fn, 0x04, static_cast<uint16_t>(cmd & ~0x04u));
-            }
-        }
-    }
-}
-
 int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
     if (this_cpu().id != 0 || !cb) return -1;
     asm volatile("cli" ::: "memory");
@@ -1947,10 +1928,10 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
 }
 
 [[noreturn]] void hibernate_restore(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
-                                    uint64_t resume_entry, uint64_t resume_ctx, const uint64_t*) {
+                                    uint64_t resume_entry, uint64_t resume_ctx, const uint64_t*, uint32_t) {
     asm volatile("cli" ::: "memory");
     leave_vmx_this_cpu();
-    s4_stop_pci_dma();
+    hal::x86::pci_stop_dma_all(pci_read32, pci_write16);
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
     if (g_ioapic.active())

@@ -17,6 +17,15 @@ constexpr uint64_t kS4HookTimeoutMs = 3000u;
 constexpr uint64_t kS4ScratchPa    = 0x9000u; // <1 MiB reserved scratch page for cycle breaking
 constexpr uint32_t kS4MaxPages     = 1u << 20; // up to 4 GiB of saved RAM
 
+constexpr uint32_t kS4MaxBootMods  = 128u;
+
+struct S4BootModExtent {
+    uint64_t base_pa;
+    uint32_t pages;
+    uint32_t reserved;
+};
+static_assert(sizeof(S4BootModExtent) == 16u);
+
 struct S4DiskHeader {
     char     magic[8];        // "KRNLS4v1"
     uint32_t version;         // 1
@@ -30,6 +39,9 @@ struct S4DiskHeader {
     uint64_t payload_bytes;   // compressed payload byte count
     uint64_t header_hash;     // SipHash-2-4 over header core + descriptors + payload
     uint64_t hash_key[2];     // per-image random SipHash key
+    uint32_t boot_mod_count;  // unique unpacked boot modules to relocate if UEFI shifted them
+    uint32_t reserved0;
+    S4BootModExtent boot_mods[kS4MaxBootMods];
 };
 static_assert(sizeof(S4DiskHeader) <= 4096u);
 
@@ -121,15 +133,21 @@ uint64_t hash_bytes(const uint64_t key[2], const uint8_t* data, size_t len) {
 }
 
 uint64_t hash_header_core(const S4DiskHeader& hdr) {
-    const uint64_t words[6] = {
+    const uint64_t words[7] = {
         hdr.kernel_id,
         hdr.resume_cr3,
         hdr.resume_entry,
         hdr.resume_ctx,
         (static_cast<uint64_t>(hdr.page_count) << 32) | hdr.zero_page_count,
         hdr.payload_bytes,
+        hdr.boot_mod_count,
     };
-    return crypto::siphash<2, 4>(hdr.hash_key, words, 6u);
+    uint64_t h = crypto::siphash<2, 4>(hdr.hash_key, words, 7u);
+    if (hdr.boot_mod_count > 0u && hdr.boot_mod_count <= kS4MaxBootMods) {
+        h = hash_mix(h, hash_bytes(hdr.hash_key, reinterpret_cast<const uint8_t*>(hdr.boot_mods),
+                                   hdr.boot_mod_count * sizeof(S4BootModExtent)));
+    }
+    return h;
 }
 
 void sort_u64(uint64_t* a, size_t n) {
@@ -241,6 +259,7 @@ struct S4State {
     uint32_t epochs[kS4MaxHooks]{};
     uint32_t hook_count = 0;
     uint32_t hook_cursor = 0;
+    uint32_t resume_count = 0; // number of hooks [0..resume_count) to resume in reverse order
     uint32_t stat_suspended = 0;
     uint32_t stat_resumed = 0;
     uint32_t stat_timeouts = 0;
@@ -483,6 +502,15 @@ bool s4_take_snapshot_cb(void*, const hal::S4SnapshotSpec& spec) {
     // Key was pre-seeded before hibernate_snapshot via random_bytes().
     hdr->hash_key[0] = g_s4.hdr.hash_key[0];
     hdr->hash_key[1] = g_s4.hdr.hash_key[1];
+    hdr->boot_mod_count = 0u;
+    if (g_hal && g_hal->hibernate_boot_mods) {
+        hal::MemRegion mods[kS4MaxBootMods]{};
+        const uint32_t nm = g_hal->hibernate_boot_mods(mods, kS4MaxBootMods);
+        hdr->boot_mod_count = nm;
+        for (uint32_t i = 0; i < nm; ++i) {
+            hdr->boot_mods[i] = S4BootModExtent{mods[i].base, static_cast<uint32_t>(mods[i].size / psz), 0u};
+        }
+    }
 
     uint64_t h = hash_header_core(*hdr);
     const uint32_t dpages = static_cast<uint32_t>((static_cast<uint64_t>(count) * sizeof(S4PageDesc) + psz - 1u) / psz);
@@ -553,12 +581,32 @@ int32_t s4_execute_restore() {
     const uint32_t total = g_s4.hdr.page_count;
     const size_t descs_per_page = psz / sizeof(S4PageDesc);
 
-    // 1. Collect and sort all destination PAs so we can guarantee safe pages never collide with any dst_pa.
+    // 1. Collect Boot #2 boot modules that shifted vs Boot #1 (UEFI EfiLoaderData relocation),
+    // and collect + sort all destination PAs so safe pages never collide with any dst_pa.
+    hal::MemRegion cur_mods[kS4MaxBootMods]{};
+    uint32_t cur_mod_count = 0;
+    uint32_t reloc_mod_pages = 0;
+    if (g_s4.hdr.boot_mod_count > 0u) {
+        if (g_s4.hdr.boot_mod_count > kS4MaxBootMods || !g_hal || !g_hal->hibernate_boot_mods) return abi::kErrInval;
+        cur_mod_count = g_hal->hibernate_boot_mods(cur_mods, kS4MaxBootMods);
+        if (cur_mod_count != g_s4.hdr.boot_mod_count) return abi::kErrInval;
+        for (uint32_t i = 0; i < cur_mod_count; ++i) {
+            if (cur_mods[i].size != static_cast<uint64_t>(g_s4.hdr.boot_mods[i].pages) * psz) return abi::kErrInval;
+            if (cur_mods[i].base != g_s4.hdr.boot_mods[i].base_pa) reloc_mod_pages += g_s4.hdr.boot_mods[i].pages;
+        }
+    }
+
     kern::Vec<uint64_t> dst_sorted;
-    if (!dst_sorted.reserve(total)) return abi::kErrNoMem;
+    if (!dst_sorted.reserve(total + reloc_mod_pages)) return abi::kErrNoMem;
     for (uint32_t i = 0; i < total; ++i) {
         const auto* dp = static_cast<const S4PageDesc*>(kern::PageHeap::ptr(g_s4.desc_pages[i / descs_per_page]));
         (void)dst_sorted.push_back(dp[i % descs_per_page].dst_pa);
+    }
+    for (uint32_t i = 0; i < cur_mod_count; ++i) {
+        if (cur_mods[i].base == g_s4.hdr.boot_mods[i].base_pa) continue;
+        for (uint32_t p = 0; p < g_s4.hdr.boot_mods[i].pages; ++p) {
+            (void)dst_sorted.push_back(g_s4.hdr.boot_mods[i].base_pa + static_cast<uint64_t>(p) * psz);
+        }
     }
     sort_u64(dst_sorted.begin(), dst_sorted.size());
 
@@ -571,7 +619,7 @@ int32_t s4_execute_restore() {
     kern::Vec<uint64_t> nz_src;
     kern::Vec<uint64_t> nz_dst;
     kern::Vec<uint64_t> zero_dst;
-    const uint32_t nz_est = total >= g_s4.hdr.zero_page_count ? (total - g_s4.hdr.zero_page_count) : total;
+    const uint32_t nz_est = (total >= g_s4.hdr.zero_page_count ? (total - g_s4.hdr.zero_page_count) : total) + reloc_mod_pages;
     if (!nz_src.reserve(nz_est) || !nz_dst.reserve(nz_est) || !zero_dst.reserve(g_s4.hdr.zero_page_count + 1u)) {
         dst_sorted.release();
         return abi::kErrNoMem;
@@ -597,6 +645,14 @@ int32_t s4_execute_restore() {
         (void)nz_src.push_back(static_cast<uint64_t>(st_pa));
         (void)nz_dst.push_back(d.dst_pa);
     }
+    const size_t staging_count = nz_src.size(); // only these were allocated from g_pmm
+    for (uint32_t i = 0; i < cur_mod_count && ok; ++i) {
+        if (cur_mods[i].base == g_s4.hdr.boot_mods[i].base_pa) continue;
+        for (uint32_t p = 0; p < g_s4.hdr.boot_mods[i].pages; ++p) {
+            (void)nz_src.push_back(cur_mods[i].base + static_cast<uint64_t>(p) * psz);
+            (void)nz_dst.push_back(g_s4.hdr.boot_mods[i].base_pa + static_cast<uint64_t>(p) * psz);
+        }
+    }
 
     // Free compressed payload & descriptor pages now that all pages are decompressed into staging frames.
     for (size_t i = 0; i < g_s4.data_pages.size(); ++i) g_pmm.free_page(g_s4.data_pages[i]);
@@ -605,7 +661,7 @@ int32_t s4_execute_restore() {
     g_s4.desc_pages.release();
 
     if (!ok) {
-        for (size_t i = 0; i < nz_src.size(); ++i) g_pmm.free_page(static_cast<hal::PhysAddr>(nz_src[i]));
+        for (size_t i = 0; i < staging_count; ++i) g_pmm.free_page(static_cast<hal::PhysAddr>(nz_src[i]));
         nz_src.release(); nz_dst.release(); zero_dst.release(); dst_sorted.release();
         return abi::kErrNoMem;
     }
@@ -626,10 +682,19 @@ int32_t s4_execute_restore() {
         }
     };
 
-    // 3. Allocate 6 safe pages for x86_64 identity PML4 (unused on 32-bit x86).
-    uint64_t safe_pt_pas[6]{};
+    // 3. Allocate 2 + need_gb safe pages for x86_64 identity PML4 (works even without 1 GiB giant pages).
+    uint64_t safe_pt_pas[66]{}; // 1 PML4 + 1 PDPT + up to 64 PDs (64 GiB with 2 MiB pages)
+    uint32_t safe_pt_count = 0;
     if constexpr (sizeof(uintptr_t) == 8) {
-        for (uint32_t k = 0; k < 6u; ++k) {
+        uint64_t max_pa = g_s4.hdr.resume_cr3;
+        for (size_t i = 0; i < nz_src.size(); ++i) if (nz_src[i] > max_pa) max_pa = nz_src[i];
+        for (size_t i = 0; i < nz_dst.size(); ++i) if (nz_dst[i] > max_pa) max_pa = nz_dst[i];
+        for (size_t i = 0; i < zero_dst.size(); ++i) if (zero_dst[i] > max_pa) max_pa = zero_dst[i];
+        uint32_t need_gb = static_cast<uint32_t>((max_pa + (1ULL << 30)) >> 30);
+        if (need_gb < 4u) need_gb = 4u;
+        if (need_gb > 64u) need_gb = 64u;
+        safe_pt_count = 2u + need_gb;
+        for (uint32_t k = 0; k < safe_pt_count; ++k) {
             const hal::PhysAddr pa = alloc_safe_page();
             if (pa == 0) { ok = false; break; }
             safe_pt_pas[k] = static_cast<uint64_t>(pa);
@@ -721,7 +786,7 @@ int32_t s4_execute_restore() {
     }
 
     if (!ok || ops_head_pa == 0) {
-        for (size_t i = 0; i < nz_src.size(); ++i) g_pmm.free_page(static_cast<hal::PhysAddr>(nz_src[i]));
+        for (size_t i = 0; i < staging_count; ++i) g_pmm.free_page(static_cast<hal::PhysAddr>(nz_src[i]));
         for (size_t i = 0; i < safe_allocs.size(); ++i) g_pmm.free_page(safe_allocs[i]);
         for (size_t i = 0; i < rejected_allocs.size(); ++i) g_pmm.free_page(rejected_allocs[i]);
         nz_src.release(); nz_dst.release(); zero_dst.release(); dst_sorted.release();
@@ -736,11 +801,16 @@ int32_t s4_execute_restore() {
     const uint32_t aps = park_aps_for_sleep();
     klog_fmt_unlocked_kern("[kern] acpi s4: restoring %u pages (%u zero, %u ops, aps=%u)\n",
                            total, g_s4.hdr.zero_page_count, total_ops, aps);
-    g_hal->hibernate_restore(static_cast<uint64_t>(ops_head_pa), total_ops, r_cr3, r_entry, r_ctx, safe_pt_pas);
+    g_hal->hibernate_restore(static_cast<uint64_t>(ops_head_pa), total_ops, r_cr3, r_entry, r_ctx,
+                             safe_pt_pas, safe_pt_count);
     return abi::kErrIo; // unreachable
 }
 
 } // namespace
+
+bool pm_s4_active() {
+    return g_s4.mode != S4State::Mode::kIdle;
+}
 
 bool pm_s4_is_owner(uint32_t slot) {
     return g_s4.mode != S4State::Mode::kIdle && g_s4.owner_slot == slot;
@@ -752,6 +822,7 @@ void pm_s4_on_task_exit(uint32_t slot) {
 
 int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size_t write_len, bool* should_resched) {
     if (!g_hal || !g_hal->hibernate_snapshot || !g_hal->poweroff_s4) return abi::kErrNotImpl;
+    if (pm_s3_active()) return abi::kErrBusy;
     if (g_s4.mode != S4State::Mode::kIdle && (g_s4.mode != S4State::Mode::kHibernate || g_s4.owner_slot != t->slot)) {
         return abi::kErrBusy;
     }
@@ -775,6 +846,7 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
         g_s4.io_shm = io_shm;
         g_s4.hook_count = collect_pm_hooks(g_s4.hooks, g_s4.epochs);
         g_s4.hook_cursor = 0;
+        g_s4.resume_count = 0;
         g_s4.stat_suspended = g_s4.stat_resumed = g_s4.stat_timeouts = 0;
         g_s4.waiting_reply = false;
         g_s4.err = abi::kErrOk;
@@ -793,7 +865,7 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
             abi::IpcMsg msg{};
             stamp_client(msg, t);
             msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-            msg.file_offset = abi::kOpenRead | abi::kOpenWrite;
+            msg.file_offset = abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive;
             return s4_send_ipc(t, g_s4.dev_svc, msg, kS4IoTimeoutMs, should_resched);
         }
     }
@@ -815,6 +887,7 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
             }
             return s4_send_pm_hook(t, svc_idx, abi::kPmActionHibernate, should_resched);
         }
+        g_s4.resume_count = g_s4.hook_cursor;
         g_s4.hphase = S4State::HibPhase::kSnapshot;
     }
 
@@ -830,12 +903,13 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
             klog_fmt_unlocked_kern("[kern] acpi s4: capturing RAM snapshot (aps=%u)\n", aps);
             const int32_t rc = g_hal->hibernate_snapshot(s4_take_snapshot_cb, nullptr);
             if (rc == 1) {
-                // RESUMED FROM DISK!
+                // RESUMED FROM DISK! All hooks (including 60-blk and 90-acpi) suspended before S4 power-off.
                 unpark_aps_after_sleep(true);
                 ++g_s4_count;
                 g_s4.resumed_ok = true;
                 g_s4.free_buffers();
                 klog_fmt_unlocked_kern("[kern] acpi s4: resumed from disk (count=%u)\n", g_s4_count);
+                g_s4.resume_count = g_s4.hook_count;
                 g_s4.hook_cursor = 0;
                 g_s4.hphase = S4State::HibPhase::kResumeHooks;
             } else if (rc == 0) {
@@ -969,15 +1043,15 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
             else ++g_s4.stat_resumed;
             ++g_s4.hook_cursor;
         }
-        while (g_s4.hook_cursor < g_s4.hook_count) {
-            const uint32_t rev_idx = g_s4.hook_count - 1u - g_s4.hook_cursor;
+        while (g_s4.hook_cursor < g_s4.resume_count) {
+            const uint32_t rev_idx = g_s4.resume_count - 1u - g_s4.hook_cursor;
             const uint32_t svc_idx = g_s4.hooks[rev_idx];
             const ServiceEndpoint& svc = g_services[svc_idx];
             if (!svc.active || svc.epoch != g_s4.epochs[rev_idx] || svc.owner_task_idx == process_idx()) {
                 ++g_s4.hook_cursor;
                 continue;
             }
-            return s4_send_pm_hook(t, svc_idx, abi::kPmActionResume, should_resched);
+            return s4_send_pm_hook(t, svc_idx, abi::kPmActionResumeS4, should_resched);
         }
         const int32_t rc = g_s4.err;
         const bool ok = g_s4.resumed_ok;
@@ -992,6 +1066,7 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
 
 int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t write_len, bool* should_resched) {
     if (!g_hal || !g_hal->hibernate_restore || !g_hal->hibernate_id) return abi::kErrNotImpl;
+    if (pm_s3_active()) return abi::kErrBusy;
     if (g_s4.mode != S4State::Mode::kIdle && (g_s4.mode != S4State::Mode::kResume || g_s4.owner_slot != t->slot)) {
         return abi::kErrBusy;
     }
@@ -1028,7 +1103,7 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
             abi::IpcMsg msg{};
             stamp_client(msg, t);
             msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-            msg.file_offset = abi::kOpenRead | abi::kOpenWrite;
+            msg.file_offset = abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive;
             return s4_send_ipc(t, g_s4.dev_svc, msg, kS4IoTimeoutMs, should_resched);
         }
     }
@@ -1134,6 +1209,17 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
             g_s4.reset();
             return abi::kErrIo;
         }
+        // Check free RAM headroom before clearing the disk header so a small-RAM rescue boot
+        // does not destroy a valid hibernation image.
+        g_pmm.drain_per_cpu_caches();
+        const uint32_t nz_pages = g_s4.hdr.page_count >= g_s4.hdr.zero_page_count
+                                      ? (g_s4.hdr.page_count - g_s4.hdr.zero_page_count) : g_s4.hdr.page_count;
+        if (g_pmm.free_pages() + g_s4.data_page_count + g_s4.desc_page_count < nz_pages + 64u) {
+            klog_fmt_unlocked_kern("[kern] acpi s4: insufficient RAM to restore (%u pages needed, %zu free)\n",
+                                   nz_pages + 64u, g_pmm.free_pages());
+            g_s4.reset();
+            return abi::kErrNoMem;
+        }
         klog_fmt_unlocked_kern("[kern] acpi s4: verified image (%u pages, %llu KiB), clearing header\n",
                                g_s4.hdr.page_count, static_cast<unsigned long long>((g_s4.hdr.payload_bytes + 1023u) / 1024u));
         g_s4.rphase = S4State::ResPhase::kInvalidateHeader;
@@ -1157,6 +1243,7 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
     if (g_s4.rphase == S4State::ResPhase::kExecuteRestore) {
         if (!ensure_bsp_for_sleep(t, should_resched)) return abi::kErrAgain;
         const int32_t rc = s4_execute_restore();
+        klog_fmt_unlocked_kern("[kern] acpi s4: restore failed (rc=%d), disk header cleared\n", static_cast<int>(rc));
         g_s4.reset();
         return rc == abi::kErrOk ? static_cast<int32_t>(write_len) : rc;
     }

@@ -77,14 +77,14 @@ inline int32_t pci_stop_masters(PciRead32 rd, PciWrite32 wr, Stopped stopped) {
 }
 
 // Saves and restores standard PCI configuration headers (BARs, bridge windows, IRQ line, Command)
-// across ACPI S3 suspend/resume for up to 64 discovered devices.
+// across ACPI S3/S4 suspend/resume for up to 128 discovered devices across all 256 PCI buses.
 struct PciSuspendState {
-    static constexpr uint32_t kMaxDevs = 64u;
+    static constexpr uint32_t kMaxDevs = 128u;
     struct Entry {
-        uint8_t  bus, slot, func, pad;
+        uint8_t  bus, slot, func, cls;
         uint32_t id;
         uint16_t cmd;
-        uint16_t pad2;
+        uint8_t  pm_cap, pad;
         uint32_t cl_lat;
         uint32_t regs[9]; // 0x10..0x30 (BAR0..5 or bridge windows)
         uint32_t int_line;
@@ -92,39 +92,112 @@ struct PciSuspendState {
     Entry    devs[kMaxDevs]{};
     uint32_t count = 0;
 
-    template <typename PciRead32>
-    void save(PciRead32 rd) {
-        count = 0;
-        for (uint32_t bus = 0; bus < 8u && count < kMaxDevs; ++bus) {
-            for (uint32_t slot = 0; slot < 32u && count < kMaxDevs; ++slot) {
-                const uint32_t id0 = rd(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), 0, 0x00);
-                if ((id0 & 0xFFFFu) == 0xFFFFu || (id0 & 0xFFFFu) == 0x0000u) continue;
-                const uint32_t hdr0 = rd(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), 0, 0x0C);
-                const uint8_t mf = ((hdr0 >> 16) & 0x80u) ? 8u : 1u;
-                for (uint8_t func = 0; func < mf && count < kMaxDevs; ++func) {
-                    const uint32_t id = func == 0 ? id0 : rd(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), func, 0x00);
-                    if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) == 0x0000u) continue;
-                    Entry& e = devs[count++];
-                    e.bus = static_cast<uint8_t>(bus);
-                    e.slot = static_cast<uint8_t>(slot);
-                    e.func = func;
-                    e.id = id;
-                    e.cmd = static_cast<uint16_t>(rd(e.bus, e.slot, e.func, 0x04) & 0xFFFFu);
-                    e.cl_lat = rd(e.bus, e.slot, e.func, 0x0C);
-                    for (uint32_t r = 0; r < 9u; ++r) {
-                        e.regs[r] = rd(e.bus, e.slot, e.func, static_cast<uint16_t>(0x10u + r * 4u));
+    template <typename PciRead32, typename Fn>
+    static void for_each_pci_func(PciRead32 rd, Fn&& fn) {
+        uint8_t bus_seen[32]{};
+        auto mark_bus = [&](uint8_t b) { bus_seen[b >> 3] |= static_cast<uint8_t>(1u << (b & 7u)); };
+        auto has_bus = [&](uint8_t b) { return (bus_seen[b >> 3] & (1u << (b & 7u))) != 0u; };
+        mark_bus(0);
+        // Probe bus 0 plus secondary root buses (slot 0 func 0 present) and all bridge-reachable buses.
+        for (uint32_t b = 1u; b < 256u; ++b) {
+            const uint32_t id0 = rd(static_cast<uint8_t>(b), 0, 0, 0x00);
+            if ((id0 & 0xFFFFu) != 0xFFFFu && (id0 & 0xFFFFu) != 0x0000u) mark_bus(static_cast<uint8_t>(b));
+        }
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (uint32_t b = 0; b < 256u; ++b) {
+                if (!has_bus(static_cast<uint8_t>(b))) continue;
+                for (uint8_t slot = 0; slot < 32u; ++slot) {
+                    const uint32_t id0 = rd(static_cast<uint8_t>(b), slot, 0, 0x00);
+                    if ((id0 & 0xFFFFu) == 0xFFFFu || (id0 & 0xFFFFu) == 0x0000u) continue;
+                    const uint32_t hdr0 = rd(static_cast<uint8_t>(b), slot, 0, 0x0C);
+                    const uint8_t mf = ((hdr0 >> 16) & 0x80u) ? 8u : 1u;
+                    for (uint8_t func = 0; func < mf; ++func) {
+                        const uint32_t id = func == 0 ? id0 : rd(static_cast<uint8_t>(b), slot, func, 0x00);
+                        if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) == 0x0000u) continue;
+                        const uint8_t ht = static_cast<uint8_t>((rd(static_cast<uint8_t>(b), slot, func, 0x0C) >> 16) & 0x7Fu);
+                        if (ht == 1u || ht == 2u) {
+                            const uint32_t buses = rd(static_cast<uint8_t>(b), slot, func, 0x18);
+                            const uint8_t sec = static_cast<uint8_t>((buses >> 8) & 0xFFu);
+                            const uint8_t sub = static_cast<uint8_t>((buses >> 16) & 0xFFu);
+                            if (sec != 0u && sec <= sub) {
+                                for (uint32_t nb = sec; nb <= sub; ++nb) {
+                                    if (!has_bus(static_cast<uint8_t>(nb))) {
+                                        mark_bus(static_cast<uint8_t>(nb));
+                                        progress = true;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    e.int_line = rd(e.bus, e.slot, e.func, 0x3C);
+                }
+            }
+        }
+        for (uint32_t b = 0; b < 256u; ++b) {
+            if (!has_bus(static_cast<uint8_t>(b))) continue;
+            for (uint8_t slot = 0; slot < 32u; ++slot) {
+                const uint32_t id0 = rd(static_cast<uint8_t>(b), slot, 0, 0x00);
+                if ((id0 & 0xFFFFu) == 0xFFFFu || (id0 & 0xFFFFu) == 0x0000u) continue;
+                const uint32_t hdr0 = rd(static_cast<uint8_t>(b), slot, 0, 0x0C);
+                const uint8_t mf = ((hdr0 >> 16) & 0x80u) ? 8u : 1u;
+                for (uint8_t func = 0; func < mf; ++func) {
+                    const uint32_t id = func == 0 ? id0 : rd(static_cast<uint8_t>(b), slot, func, 0x00);
+                    if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) == 0x0000u) continue;
+                    if (!fn(static_cast<uint8_t>(b), slot, func, id)) return;
                 }
             }
         }
     }
 
+    template <typename PciRead32>
+    static uint8_t find_pm_cap(PciRead32 rd, uint8_t bus, uint8_t slot, uint8_t func) {
+        if ((rd(bus, slot, func, 0x04) & (1u << 20)) == 0u) return 0u;
+        uint8_t cp = static_cast<uint8_t>(rd(bus, slot, func, 0x34) & 0xFCu);
+        for (uint32_t hops = 0; cp >= 0x40u && hops < 48u; ++hops) {
+            const uint32_t w = rd(bus, slot, func, cp);
+            if ((w & 0xFFu) == 0x01u) return cp;
+            cp = static_cast<uint8_t>((w >> 8) & 0xFCu);
+        }
+        return 0u;
+    }
+
+    template <typename PciRead32>
+    void save(PciRead32 rd) {
+        count = 0;
+        for_each_pci_func(rd, [&](uint8_t bus, uint8_t slot, uint8_t func, uint32_t id) -> bool {
+            if (count >= kMaxDevs) return false;
+            Entry& e = devs[count++];
+            e.bus = bus;
+            e.slot = slot;
+            e.func = func;
+            e.cls = static_cast<uint8_t>(rd(bus, slot, func, 0x08) >> 24);
+            e.id = id;
+            e.cmd = static_cast<uint16_t>(rd(bus, slot, func, 0x04) & 0xFFFFu);
+            e.pm_cap = find_pm_cap(rd, bus, slot, func);
+            e.pad = 0;
+            e.cl_lat = rd(bus, slot, func, 0x0C);
+            for (uint32_t r = 0; r < 9u; ++r) {
+                e.regs[r] = rd(bus, slot, func, static_cast<uint16_t>(0x10u + r * 4u));
+            }
+            e.int_line = rd(bus, slot, func, 0x3C);
+            return true;
+        });
+    }
+
     template <typename PciRead32, typename PciWrite32, typename PciWrite16>
     void restore(PciRead32 rd, PciWrite32 wr32, PciWrite16 wr16) const {
-        for (uint32_t i = 0; i < count; ++i) {
-            const Entry& e = devs[i];
-            if (rd(e.bus, e.slot, e.func, 0x00) != e.id) continue;
+        auto restore_one = [&](const Entry& e) {
+            if (rd(e.bus, e.slot, e.func, 0x00) != e.id) return;
+            // Wake device from D1/D2/D3hot into D0 before restoring BARs (D3hot ignores BAR writes).
+            if (e.pm_cap >= 0x40u) {
+                const uint16_t pmcsr_reg = static_cast<uint16_t>(e.pm_cap + 4u);
+                const uint32_t pmcsr = rd(e.bus, e.slot, e.func, pmcsr_reg);
+                if (pmcsr != 0xFFFFFFFFu && (pmcsr & 0x3u) != 0u) {
+                    wr32(e.bus, e.slot, e.func, pmcsr_reg, (pmcsr & ~0x03u) | 0x8000u);
+                    for (uint32_t spin = 0; spin < 200000u; ++spin) asm volatile("pause" ::: "memory");
+                }
+            }
             wr16(e.bus, e.slot, e.func, 0x04, static_cast<uint16_t>(e.cmd & ~0x07u)); // disable decode while writing BARs
             wr32(e.bus, e.slot, e.func, 0x0C, e.cl_lat);
             for (uint32_t r = 0; r < 9u; ++r) {
@@ -132,8 +205,23 @@ struct PciSuspendState {
             }
             wr32(e.bus, e.slot, e.func, 0x3C, e.int_line);
             wr16(e.bus, e.slot, e.func, 0x04, e.cmd);
-        }
+        };
+        // Restore PCI bridges first so downstream buses decode before restoring endpoint BARs.
+        for (uint32_t i = 0; i < count; ++i) if (devs[i].cls == 0x06u) restore_one(devs[i]);
+        for (uint32_t i = 0; i < count; ++i) if (devs[i].cls != 0x06u) restore_one(devs[i]);
     }
 };
+
+// Clears Bus Master Enable on every non-bridge PCI function across all 256 buses before S4 RAM restore.
+template <typename PciRead32, typename PciWrite16>
+inline void pci_stop_dma_all(PciRead32 rd, PciWrite16 wr16) {
+    PciSuspendState::for_each_pci_func(rd, [&](uint8_t bus, uint8_t slot, uint8_t func, uint32_t) -> bool {
+        const uint32_t cls = rd(bus, slot, func, 0x08);
+        if (((cls >> 24) & 0xFFu) == 0x06u) return true; // never disable bridges
+        const uint32_t cmd = rd(bus, slot, func, 0x04) & 0xFFFFu;
+        if ((cmd & 0x04u) != 0u) wr16(bus, slot, func, 0x04, static_cast<uint16_t>(cmd & ~0x04u));
+        return true;
+    });
+}
 
 } // namespace hal::x86

@@ -700,6 +700,7 @@ void finish_exit(Task& p) {
     if (p.running_on_cpu != -1 && p.running_on_cpu != static_cast<int32_t>(current_cpu())) return;
     pm_s3_on_task_exit(p.slot);
     pm_s4_on_task_exit(p.slot);
+    if (g_s3_saved_aff_slot == p.slot) g_s3_saved_aff_slot = kNoTask;
     cleanup_task_services(p.slot, false);
     end_hold(p);
     close_task_fds(p);
