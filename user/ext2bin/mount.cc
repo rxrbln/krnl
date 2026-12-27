@@ -28,16 +28,29 @@ int list_mounts() {
     return 0;
 }
 
-void resolve_abs(const char* in, char* out, size_t cap) {
-    if (!in || !*in || in[0] == '/') {
-        snprintf(out, cap, "%s", in ? in : "");
-        return;
+bool resolve_abs(const char* in, char* out, size_t cap) {
+    if (!in || !*in) return false;
+    if (in[0] == '/') {
+        const int n = snprintf(out, cap, "%s", in);
+        return n > 0 && static_cast<size_t>(n) < cap;
     }
     char cwd[256];
     if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, "/");
     const char* rel = (in[0] == '.' && in[1] == '/') ? in + 2 : in;
     const size_t cl = strlen(cwd);
-    snprintf(out, cap, (cl > 0 && cwd[cl - 1] == '/') ? "%s%s" : "%s/%s", cwd, rel);
+    const int n = snprintf(out, cap, (cl > 0 && cwd[cl - 1] == '/') ? "%s%s" : "%s/%s", cwd, rel);
+    return n > 0 && static_cast<size_t>(n) < cap;
+}
+
+bool append_fmt(char* buf, size_t cap, size_t& pos, const char* fmt, ...) {
+    if (pos >= cap) return false;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf + pos, cap - pos, fmt, ap);
+    va_end(ap);
+    if (n < 0 || static_cast<size_t>(n) >= cap - pos) return false;
+    pos += static_cast<size_t>(n);
+    return true;
 }
 
 bool is_spec_prefix(const char* s) {
@@ -69,6 +82,8 @@ extern "C" int main(int argc, char** argv) {
 
     const char* fstype = nullptr;
     const char* opts = nullptr;
+    const char* loop_offset = nullptr;
+    size_t loop_offset_len = 0;
     bool ro = false;
     bool rw = false;
     bool want_loop = false;
@@ -86,6 +101,20 @@ extern "C" int main(int argc, char** argv) {
                 if (n == 4 && memcmp(p, "loop", 4) == 0) want_loop = true;
                 else if (n == 2 && memcmp(p, "ro", 2) == 0) { ro = true; rw = false; }
                 else if (n == 2 && memcmp(p, "rw", 2) == 0) { rw = true; ro = false; }
+                else if (n > 7 && memcmp(p, "offset=", 7) == 0) {
+                    for (size_t k = 7; k < n; ++k) {
+                        if (p[k] < '0' || p[k] > '9') {
+                            fprintf(stderr, "mount: invalid offset option '%.*s'\n", static_cast<int>(n), p);
+                            return 2;
+                        }
+                    }
+                    want_loop = true;
+                    loop_offset = p + 7;
+                    loop_offset_len = n - 7;
+                } else {
+                    fprintf(stderr, "mount: unsupported mount option '%.*s'\n", static_cast<int>(n), p);
+                    return 2;
+                }
                 p = q ? q + 1 : p + n;
             }
         } else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--read-only") == 0) {
@@ -115,7 +144,10 @@ extern "C" int main(int argc, char** argv) {
     }
 
     char abs_tgt[256];
-    resolve_abs(tgt, abs_tgt, sizeof(abs_tgt));
+    if (!resolve_abs(tgt, abs_tgt, sizeof(abs_tgt))) {
+        fprintf(stderr, "mount: target path too long\n");
+        return 1;
+    }
 
     // NFS share: "ip:/export" or "ip:port:/export"
     if (fstype && (strcmp(fstype, "nfs") == 0 || strcmp(fstype, "nfs4") == 0)) {
@@ -131,11 +163,16 @@ extern "C" int main(int argc, char** argv) {
         const char* rest = colon + 1;
         char cmd[256];
         const char* c2 = strchr(rest, ':');
+        int cn = 0;
         if (c2) {
-            snprintf(cmd, sizeof(cmd), "mount %s %.*s %s", host, static_cast<int>(c2 - rest), rest,
-                     c2[1] ? c2 + 1 : "/");
+            cn = snprintf(cmd, sizeof(cmd), "mount %s %.*s %s", host, static_cast<int>(c2 - rest), rest,
+                          c2[1] ? c2 + 1 : "/");
         } else {
-            snprintf(cmd, sizeof(cmd), "mount %s %s", host, *rest ? rest : "/");
+            cn = snprintf(cmd, sizeof(cmd), "mount %s %s", host, *rest ? rest : "/");
+        }
+        if (cn <= 0 || static_cast<size_t>(cn) >= sizeof(cmd)) {
+            fprintf(stderr, "mount: nfs command too long\n");
+            return 1;
         }
         if (write_cmd("/nfs/ctl", cmd) != 0) {
             perror("mount: /nfs/ctl");
@@ -161,9 +198,16 @@ extern "C" int main(int argc, char** argv) {
                    src[0] == '/' || strchr(src, '/') != nullptr;
     char abs_src[256];
     if (is_spec_prefix(src)) {
-        snprintf(abs_src, sizeof(abs_src), "%s", src);
+        const int sn = snprintf(abs_src, sizeof(abs_src), "%s", src);
+        if (sn <= 0 || static_cast<size_t>(sn) >= sizeof(abs_src)) {
+            fprintf(stderr, "mount: source path too long\n");
+            return 1;
+        }
     } else {
-        resolve_abs(src, abs_src, sizeof(abs_src));
+        if (!resolve_abs(src, abs_src, sizeof(abs_src))) {
+            fprintf(stderr, "mount: source path too long\n");
+            return 1;
+        }
         if (!use_svc) {
             struct stat st{};
             if (stat(abs_src, &st) == 0 && S_ISREG(st.st_mode)) use_svc = true;
@@ -172,17 +216,22 @@ extern "C" int main(int argc, char** argv) {
 
     if (use_svc) {
         char cmd[384];
-        size_t pos = static_cast<size_t>(snprintf(cmd, sizeof(cmd), "mount"));
-        if (fstype) pos += static_cast<size_t>(snprintf(cmd + pos, sizeof(cmd) - pos, " -t %s", fstype));
-        if (want_loop) {
-            pos += static_cast<size_t>(snprintf(cmd + pos, sizeof(cmd) - pos, " -o loop%s",
-                                                rw ? ",rw" : (ro ? ",ro" : "")));
-        } else if (rw) {
-            pos += static_cast<size_t>(snprintf(cmd + pos, sizeof(cmd) - pos, " rw"));
-        } else if (ro) {
-            pos += static_cast<size_t>(snprintf(cmd + pos, sizeof(cmd) - pos, " ro"));
+        size_t pos = 0;
+        bool ok = append_fmt(cmd, sizeof(cmd), pos, "mount");
+        if (ok && fstype) ok = append_fmt(cmd, sizeof(cmd), pos, " -t %s", fstype);
+        if (ok && want_loop) {
+            ok = append_fmt(cmd, sizeof(cmd), pos, " -o loop%s", rw ? ",rw" : (ro ? ",ro" : ""));
+            if (ok && loop_offset) ok = append_fmt(cmd, sizeof(cmd), pos, ",offset=%.*s", static_cast<int>(loop_offset_len), loop_offset);
+        } else if (ok && rw) {
+            ok = append_fmt(cmd, sizeof(cmd), pos, " rw");
+        } else if (ok && ro) {
+            ok = append_fmt(cmd, sizeof(cmd), pos, " ro");
         }
-        snprintf(cmd + pos, sizeof(cmd) - pos, " %s %s", abs_src, abs_tgt);
+        if (ok) ok = append_fmt(cmd, sizeof(cmd), pos, " %s %s", abs_src, abs_tgt);
+        if (!ok) {
+            fprintf(stderr, "mount: command too long\n");
+            return 1;
+        }
         if (write_cmd("/proc/svc", cmd) != 0) {
             fprintf(stderr, "mount: mounting %s on %s failed: %s\n", src, tgt, strerror(errno));
             return 1;

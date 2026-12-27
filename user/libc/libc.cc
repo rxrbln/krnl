@@ -1489,14 +1489,14 @@ void _exit(int status) {
     for (;;) {}
 }
 
-static void* heap_alloc(size_t size) {
+static void* heap_alloc(size_t size, void*& idle_out, size_t& idle_bytes) {
     void* p = g_heap.alloc(size);
     if (!p && grow_heap(size)) p = g_heap.alloc(size);
-    void* idle;
-    size_t bytes;
-    if (g_heap.take_idle(idle, bytes)) {
-        g_heap_mapped -= bytes;
-        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(bytes), 0, 1));
+    if (g_heap.take_idle(idle_out, idle_bytes)) {
+        g_heap_mapped -= idle_bytes;
+    } else {
+        idle_out = nullptr;
+        idle_bytes = 0;
     }
     return p;
 }
@@ -1504,9 +1504,14 @@ static void* heap_alloc(size_t size) {
 void* malloc(size_t size) {
     if (size == 0) return nullptr;
     void* p;
+    void* idle = nullptr;
+    size_t idle_bytes = 0;
     {
         Guard g(g_heap_lock);
-        p = heap_alloc(size);
+        p = heap_alloc(size, idle, idle_bytes);
+    }
+    if (idle) {
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(idle_bytes), 0, 1));
     }
     if (!p) errno = ENOMEM;
     return p;
@@ -1555,8 +1560,20 @@ void* realloc(void* ptr, size_t size) {
 
 void free(void* ptr) {
     if (!ptr) return;
-    Guard g(g_heap_lock);
-    g_heap.release(ptr);
+    void* idle = nullptr;
+    size_t idle_bytes = 0;
+    {
+        Guard g(g_heap_lock);
+        g_heap.release(ptr);
+        if (g_heap.take_idle(idle, idle_bytes)) g_heap_mapped -= idle_bytes;
+    }
+    while (idle) {
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(idle_bytes), 0, 1));
+        idle = nullptr;
+        idle_bytes = 0;
+        Guard g(g_heap_lock);
+        if (g_heap.take_idle(idle, idle_bytes)) g_heap_mapped -= idle_bytes;
+    }
 }
 
 static uint64_t u64_divmod(uint64_t n, uint32_t d, uint32_t* rem_out) {

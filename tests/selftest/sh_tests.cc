@@ -1419,7 +1419,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
             // 8. Fetch /etc/hello.txt from the disk-backed httpd and check the port in /etc/rc.
             bool srv_ok = false;
             const int32_t hpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/bin/httpd",
-                                                   "/bin/httpd 8082 --once");
+                                                   "/bin/httpd 8082 / --once");
             if (hpid > 0) {
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 252));
                 char httpcap[256]{};
@@ -1460,7 +1460,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
             // 10. Disk-backed POSIX /bin/fetch HTTP download directly to /fetched.txt.
             bool fetch_ok = false;
             const int32_t fpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/bin/httpd",
-                                                   "/bin/httpd 8083 --once");
+                                                   "/bin/httpd 8083 / --once");
             if (fpid > 0) {
                 // httpd listens some time after its spawn: retry a refused connect (exit 7), bounded, to tell that from a failure.
                 static constexpr int32_t kNoConnection = 7;

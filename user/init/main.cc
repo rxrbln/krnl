@@ -459,7 +459,13 @@ int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags, 
     usr::Vec<char> words;
     usr::Vec<const char*> argv;
     const size_t name_len = usr::cstr_len(d.name), args_len = d.args ? usr::cstr_len(d.args) : 0u;
-    if (!words.append(d.name, name_len + 1u) || (args_len && !words.append(d.args, args_len + 1u))) return pid;
+    const bool args_has_argv0 = args_len >= name_len && starts_with(d.args, d.name) &&
+                                (d.args[name_len] == '\0' || d.args[name_len] == ' ');
+    if (args_has_argv0) {
+        if (!words.append(d.args, args_len + 1u)) return pid;
+    } else if (!words.append(d.name, name_len + 1u) || (args_len && !words.append(d.args, args_len + 1u))) {
+        return pid;
+    }
     for (size_t i = 0; i < words.size(); ++i) {
         if (words[i] == ' ') words[i] = '\0';
         else if (words[i] && (!i || !words[i - 1u]) && !argv.push(&words[i])) return pid;
@@ -752,7 +758,10 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
     static constexpr const char* kServices[] = {
         "ext2-srv", "fat-srv", "btrfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
     };
-    if (!volumes.reserve(volumes.size() + 1)) return abi::kErrNoMem;
+    if (!volumes.reserve(volumes.size() + 1)) {
+        detach_loop_num(ring, loop_num);
+        return abi::kErrNoMem;
+    }
     for (const char* name : kServices) {
         if (fs_type) {
             // Match "-t <type>" against "<type>-srv".
@@ -1264,7 +1273,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     ManagedSvc daemons[] = {
         {"syslogd",  abi::kCapBind, -1, nullptr, 0, false, false},
-        {"httpd",    abi::kCapBind, -1, nullptr, 0, true, false},
+        {"httpd",    0, -1, nullptr, 0, true, false},
         // Login shells inherit rshd's caps, which match the console sh (#7).
         {"rshd",     abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1},
         {"ext2-srv", abi::kCapServer, -1, nullptr, 0, false},
@@ -1553,9 +1562,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::KlogLine(ring).s("[init] ").s(s.name).s(" #").u(old).s(" ended, another task took its exit status");
             return;
         }
-        s.completed = !code;
-        if (!code) s.wanted = false;
-        if (!code || !s.restart) {
+        if (!s.restart) {
+            s.completed = !code;
+            if (!code) s.wanted = false;
             s.last_error = code;
             return;
         }
@@ -1813,11 +1822,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             const auto dispatch = [&]() -> int32_t {
-                const bool is_mount_cmd = starts_with(cmd, "mount ") || starts_with(cmd, "umount ");
-                // mount/umount are allowed for root (uid 0 or kCapSuper); all other /proc/svc commands require kCapSuper.
-                if (is_mount_cmd ? !abi::client_root(msg) : !writer_has_super(msg)) {
+                // Every /proc/svc command requires kCapSuper (root UID alone is insufficient).
+                if (!writer_has_super(msg)) {
                     usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id)
-                                       .s(is_mount_cmd ? " refused, not root" : " refused, it has no kCapSuper");
+                                       .s(" refused, it has no kCapSuper");
                     return abi::kErrPerm;
                 }
                 if (msg.len >= sizeof(cmd) || usr::cstr_len(cmd) != clen) return abi::kErrInval;

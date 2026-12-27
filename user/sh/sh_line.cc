@@ -334,7 +334,7 @@ uint32_t parse_u32(const char* s) {
                 }
                 continue;
             }
-            if (r != abi::kErrAgain && r != 0) closed = true;
+            if (r != abi::kErrAgain) closed = true;
             pause();
         }
         return false;

@@ -31,6 +31,9 @@ inline intptr_t ring_enter(abi::IoRing& ring) {
 }
 
 inline void ring_push(abi::IoRing& ring, const abi::Sqe& sqe) {
+    if (ring.sq_tail - abi::atomic_load_acq(&ring.sq_head) >= ring.capacity) {
+        (void)ring_enter(ring);
+    }
     const uint32_t tail = ring.sq_tail;
     abi::Sqe& dst = ring.sq[tail & ring.mask];
     dst.opcode    = sqe.opcode;
@@ -261,7 +264,8 @@ private:
 // Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
 // submits optional kIpcReply + kIpcRecv together, cutting server traps per RPC in half
 // and enabling immediate direct IPC handoff when the receive queue is empty.
-inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, const abi::Sqe* reply) {
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, const abi::Sqe* reply,
+                                  uint32_t* out_flags = nullptr) {
     if (reply) ring_push(ring, *reply);
     ring_push(ring, recv);
     if (const intptr_t r = ring_enter(ring); r < 0) return static_cast<int32_t>(r);
@@ -270,15 +274,16 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, const
     while (ring_pop_cqe(ring, cqe)) {
         if (cqe.user_data == recv.user_data) {
             recv_res = cqe.result;
+            if (out_flags) *out_flags = cqe.flags;
         }
     }
     return recv_res;
 }
 
 inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
-                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
+                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0, uint32_t* out_flags = nullptr) {
     const abi::Sqe reply = make_sqe(abi::OpCode::kIpcReply, reply_req_id, reply_addr, reply_len, reply_status, 240);
-    return ipc_reply_and_recv(ring, recv, has_reply ? &reply : nullptr);
+    return ipc_reply_and_recv(ring, recv, has_reply ? &reply : nullptr, out_flags);
 }
 
 inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out, const abi::Sqe* reply) {

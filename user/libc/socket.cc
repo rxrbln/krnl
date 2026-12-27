@@ -358,9 +358,11 @@ int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
     const int fd = open_leaf(*s, "data", O_RDWR | flags);
     if (fd < 0) return drop_sock(s, fd, EMFILE);
     s->state = Sock::kOpen;
-    char text[64];
-    if (read_leaf(*s, "remote", text, sizeof(text))) (void)parse(text, &s->peer);
-    give(s->peer, addr, addrlen);
+    if (addr && addrlen) {
+        char text[64];
+        if (read_leaf(*s, "remote", text, sizeof(text))) (void)parse(text, &s->peer);
+        give(s->peer, addr, addrlen);
+    }
     return krnl_libc::set_sock(fd, s) ? fd : drop_sock(nullptr, fd, ENOMEM);
 }
 
@@ -506,6 +508,10 @@ int getsockname(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
 int getpeername(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     const SockRef s(sockfd);
     if (!s) return -1;
+    if (!s->peer.port && !s->udp && s->state == Sock::kOpen) {
+        char text[64];
+        if (read_leaf(*s, "remote", text, sizeof(text))) (void)parse(text, &s->peer);
+    }
     return s->peer.port ? give(s->peer, addr, addrlen) : fail(ENOTCONN);
 }
 

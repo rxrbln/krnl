@@ -82,6 +82,8 @@ void own_terminal(uint32_t uid) {
 
 // Starts the shell of the user that the process has become, with -c if there is a command.
 int start_shell(const usr::Account& a, bool at_home, const char* command) {
+    unsetenv("LD_LIBRARY_PATH");
+    unsetenv("LD_PRELOAD");
     if (at_home && (!a.home[0] || chdir(a.home) != 0)) (void)chdir("/");
     setenv("HOME", a.home[0] ? a.home : "/", 1);
     setenv("USER", a.name, 1);
@@ -199,24 +201,43 @@ int passwd(const usr::Accounts& accounts, const char* name) {
         return 1;
     }
     usr::Vec<char> first, second;
-    if (!ask("New password: ", false, first) || !ask("Again: ", false, second)) return 1;
+    auto wipe_pw = [&]() {
+        if (!first.empty()) crypto::wipe(first.data(), first.size());
+        if (!second.empty()) crypto::wipe(second.data(), second.size());
+    };
+    if (!ask("New password: ", false, first) || !ask("Again: ", false, second)) {
+        wipe_pw();
+        return 1;
+    }
     const bool same = first.size() == second.size() && crypto::equal(first.data(), second.data(), first.size());
     uint8_t random[Sha512Crypt::kSaltMax];
     if (!same || first.size() == 1) {
+        wipe_pw();
         fputs(same ? "passwd: a password is needed\n" : "passwd: the passwords differ\n", stderr);
         return 1;
     }
     if (!usr::wait_random(krnl_libc::ring(), random, sizeof(random))) {
+        wipe_pw();
         fputs("passwd: no random numbers\n", stderr);
         return 1;
     }
     char salt[sizeof(random)], hash[Sha512Crypt::kHashLen];
     for (size_t i = 0; i < sizeof(salt); ++i) salt[i] = Sha512Crypt::kDigits[random[i] & 63];
     Sha512Crypt::hash(hash, first.data(), first.size() - 1, salt, sizeof(salt), 5000);
-    crypto::wipe(first.data(), first.size()), crypto::wipe(second.data(), second.size());
+    wipe_pw();
+    crypto::wipe(random, sizeof(random));
 
     usr::Vec<char> path, next, old, text;
-    if (!path.fmt("%sshadow", accounts.dir()) || !path.push('\0') || !next.fmt("%sshadow.new", accounts.dir()) || !next.push('\0')) return 1;
+    auto wipe_shadow = [&]() {
+        crypto::wipe(salt, sizeof(salt));
+        crypto::wipe(hash, sizeof(hash));
+        if (!old.empty()) crypto::wipe(old.data(), old.size());
+        if (!text.empty()) crypto::wipe(text.data(), text.size());
+    };
+    if (!path.fmt("%sshadow", accounts.dir()) || !path.push('\0') || !next.fmt("%sshadow.new", accounts.dir()) || !next.push('\0')) {
+        wipe_shadow();
+        return 1;
+    }
     (void)usr::read_all(krnl_libc::ring(), path.data(), old);
     bool found = false;
     auto put_user = [&](const char* rest) {
@@ -229,14 +250,21 @@ int passwd(const usr::Accounts& accounts, const char* name) {
         char* const colon = strchr(p, ':');
         const bool mine = colon && static_cast<size_t>(colon - p) == strlen(a.name) && !strncmp(p, a.name, strlen(a.name));
         const char* const rest = mine ? strchr(colon + 1, ':') : nullptr;
-        if (!(mine ? put_user(rest ? rest : "") : text.fmt("%s\n", p))) return 1;
+        if (!(mine ? put_user(rest ? rest : "") : text.fmt("%s\n", p))) {
+            wipe_shadow();
+            return 1;
+        }
         p = end ? end + 1 : old.end();
     }
-    if (!found && !put_user("::0:99999:7:::")) return 1;
+    if (!found && !put_user("::0:99999:7:::")) {
+        wipe_shadow();
+        return 1;
+    }
     (void)unlink(next.data());
     const int fd = open(next.data(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     const bool ok = fd >= 0 && write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()) && fsync(fd) == 0;
     if (fd >= 0) close(fd);
+    wipe_shadow();
     if (!ok || rename(next.data(), path.data()) != 0) {
         perror("passwd: cannot write the shadow file");
         return 1;

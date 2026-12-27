@@ -40,6 +40,7 @@ public:
     }
     void apply(abi::IoRing& ring) {
         if (!left_) return;
+        usr::SharedPage page(ring);
         for (Line& l : lines_) {
             if (l.done) continue;
             usr::Vec<char> path;
@@ -48,10 +49,11 @@ public:
             if (fd < 0) continue;
             size_t from = l.command;
             while (from < l.end && blank(text_[from])) ++from;
-            abi::Sqe write = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                reinterpret_cast<uintptr_t>(text_.data() + from), static_cast<uint32_t>(l.end - from), 0, 2);
-            write.flags = abi::kSqeFlagWaitReply;
-            const int32_t r = usr::ring_call(ring, write);
+            const size_t cmd_len = l.end - from;
+            int32_t r = abi::kErrTooBig;
+            if (cmd_len <= usr::SharedPage::kBytes) {
+                r = page.write(fd, text_.data() + from, static_cast<uint32_t>(cmd_len));
+            }
             (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3));
             l.done = true;
             --left_;

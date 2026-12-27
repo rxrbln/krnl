@@ -44,16 +44,22 @@ bool grow_heap(abi::IoRing* ring, size_t n) {
     return true;
 }
 
-void* allocate(const HeapGuard& g, size_t size, heap::Tlsf::List* list) {
+void* allocate(const HeapGuard& g, size_t size, heap::Tlsf::List* list, void*& idle_out, size_t& idle_bytes) {
     void* p = g_heap.alloc(size, list);
     if (!p && grow_heap(g.ring(), size)) p = g_heap.alloc(size, list);
-    void* idle;
-    size_t bytes;
-    if (g.ring() && g_heap.take_idle(idle, bytes)) {
-        g_heap_mapped -= bytes;
-        ring_call(*g.ring(), make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(bytes), 0, 907));
+    if (g.ring() && g_heap.take_idle(idle_out, idle_bytes)) {
+        g_heap_mapped -= idle_bytes;
+    } else {
+        idle_out = nullptr;
+        idle_bytes = 0;
     }
     return p;
+}
+
+void unmap_idle(abi::IoRing* ring, void* idle, size_t bytes) {
+    if (ring && idle && bytes) {
+        ring_call(*ring, make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(bytes), 0, 907));
+    }
 }
 
 } // namespace
@@ -96,18 +102,38 @@ void* malloc(size_t size) {
     if (size == 0) return nullptr;
     Session* const s = heap_session();
     void* p;
+    void* idle = nullptr;
+    size_t idle_bytes = 0;
+    abi::IoRing* ring = nullptr;
     {
         const HeapGuard g;
-        p = allocate(g, size, s ? &s->blocks_ : nullptr);
+        ring = g.ring();
+        p = allocate(g, size, s ? &s->blocks_ : nullptr, idle, idle_bytes);
     }
+    unmap_idle(ring, idle, idle_bytes);
     if (!p && s) s->fail();
     return p;
 }
 
 void free(void* ptr) {
     if (!ptr) return;
-    const HeapGuard g;
-    g_heap.release(ptr);
+    void* idle = nullptr;
+    size_t idle_bytes = 0;
+    abi::IoRing* ring = nullptr;
+    {
+        const HeapGuard g;
+        ring = g.ring();
+        g_heap.release(ptr);
+        if (ring && g_heap.take_idle(idle, idle_bytes)) g_heap_mapped -= idle_bytes;
+    }
+    while (idle) {
+        unmap_idle(ring, idle, idle_bytes);
+        idle = nullptr;
+        idle_bytes = 0;
+        const HeapGuard g;
+        ring = g.ring();
+        if (ring && g_heap.take_idle(idle, idle_bytes)) g_heap_mapped -= idle_bytes;
+    }
 }
 
 void* realloc(void* ptr, size_t size) {
@@ -117,17 +143,23 @@ void* realloc(void* ptr, size_t size) {
         return nullptr;
     }
     Session* const s = heap_session();
+    void* np = nullptr;
+    void* idle = nullptr;
+    size_t idle_bytes = 0;
+    abi::IoRing* ring = nullptr;
     {
         const HeapGuard g;
+        ring = g.ring();
         if (void* p = g_heap.resize(ptr, size)) return p;
         const size_t old = g_heap.usable(ptr);
         if (!old) return nullptr;
-        if (void* np = allocate(g, size, s ? &s->blocks_ : nullptr)) {
+        if ((np = allocate(g, size, s ? &s->blocks_ : nullptr, idle, idle_bytes))) {
             __builtin_memcpy(np, ptr, old < size ? old : size);
             g_heap.release(ptr);
-            return np;
         }
     }
+    unmap_idle(ring, idle, idle_bytes);
+    if (np) return np;
     if (s) s->fail();
     return nullptr;
 }

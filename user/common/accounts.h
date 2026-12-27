@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "crypto/wipe.h"
 #include "read_all.h"
 
 namespace usr {
@@ -40,6 +41,10 @@ public:
             *p = '\0';
         }
         return true;
+    }
+    ~FieldTable() { wipe(); }
+    void wipe() {
+        if (!text_.empty()) crypto::wipe(text_.data(), text_.size());
     }
     size_t size() const { return fields_.size() / N; }
     const char* const* operator[](size_t i) const { return &fields_[i * N]; }

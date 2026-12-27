@@ -142,7 +142,7 @@ test_arch() {
         '\[kern\] user fault isolated! killing task #' \
         '\[sh\] fault_child reaped \(exit=[12][0-9][0-9]\)' \
         '\[sh\] pipe_rx=hello-via-kpipe!' \
-        '\[sh\] poll OK \(out=1 in=1 hup=1\)' \
+        '\[sh\] poll OK \(out=1 in=1 hup=1( epoll=1)?\)' \
         '\[sh\] persistent-disk-ok' \
         '\[sh\] mv OK' \
         '\[sh\] line1\+line2' \
@@ -226,7 +226,7 @@ test_arch() {
         '^(\[sh\] pipeline_out=)?(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf trace loadavg limits taskstats (cpuidle )?svc services 0/ ' \
+        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf trace loadavg limits taskstats (cpuidle )?(schedstat )?svc services 0/ ' \
         '\[sh\] .* bus/ .*cpu/ (dt/ )?null zero random urandom klog kcons power rtc ticks time ' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /persist: not a directory' \
