@@ -2,9 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "../../include/abi/pci.h"
-#include "../common/file_position.h"
-#include "../common/ring_client.h"
+#include "abi/pci.h"
+#include "common/file_position.h"
+#include "common/ring_client.h"
 #include "usr/usr.h"
 
 namespace {

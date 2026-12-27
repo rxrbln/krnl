@@ -1,4 +1,4 @@
-// Host test: the hand-written SPIR-V blobs embedded in user/vkdemo translate to IR
+// Host test: the hand-written SPIR-V blobs embedded in tests/vkdemo translate to IR
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "core/shader/spirv.h"

@@ -2008,9 +2008,9 @@ $(USER_DIR)/net-srv.elf: $(NET_SRV_OBJS) $(NET_DRV_OBJS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(NET_SRV_OBJS) $(NET_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/hello.elf: user/hello/main.cc user/common/file_position.h user/common/ring_client.h include/usr/usr.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hello.elf: tests/hello/main.cc user/common/file_position.h user/common/ring_client.h include/usr/usr.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/hello/main.cc -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o $(USER_LIB)
 
 SH_HDRS := user/sh/sh_internal.h user/common/pci_client.h user/common/file_position.h user/common/ring_client.h user/common/shm_map.h include/usr/usr.h $(ABI_HDRS) $(USER_DIR)/.interactive_mode
@@ -2151,9 +2151,9 @@ $(USER_DIR)/hexdump.elf: user/hexdump/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/hexdump/main.cc -o $(USER_DIR)/hexdump.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hexdump.o $(LIBC_LIB)
 
-$(USER_DIR)/httpd.elf: user/httpd/main.cc $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/httpd.elf: tests/httpd/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/httpd/main.cc -o $(USER_DIR)/httpd.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/httpd/main.cc -o $(USER_DIR)/httpd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/httpd.o $(LIBC_LIB)
 
 $(USER_DIR)/rshd.elf: user/rshd/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
@@ -2838,7 +2838,7 @@ $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 rivr/build/rivr:
 	$(MAKE) -C rivr
 
-$(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
+$(USER_DIR)/hello_rivr.elf: tests/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -O2 $< -o $@,rm -f $@ && touch $@)
 
@@ -4487,14 +4487,14 @@ test-sdl: sdl-test-images
 test-sdl-smoke: sdl-test-images
 	python3 scripts/test-sdl.py smoke
 
-$(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIBS) $(LIBC_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gldemo.elf: tests/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIBS) $(LIBC_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c tests/gldemo/main.cc -o $(USER_DIR)/gldemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/GL/gl.h gpu/gl/gl.h user/common/math.h $(ABI_HDRS) $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tri3d.elf: tests/tri3d/main.cc include/GL/gl.h gpu/gl/gl.h user/common/math.h $(ABI_HDRS) $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/tri3d/main.cc -o $(USER_DIR)/tri3d.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/glgears.elf: user/glgears/main.cc user/glgears/reference.h include/GL/gl.h gpu/gl/gl.h user/common/math.h $(ABI_HDRS) $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
@@ -4550,9 +4550,9 @@ $(USER_VK_LIB): $(VK_OBJS) $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader
 	@mkdir -p $(dir $@)
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc $(VK_HDRS) $(USER_VK_LIB) user/common/math.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/vkdemo.elf: tests/vkdemo/main.cc $(VK_HDRS) $(USER_VK_LIB) user/common/math.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Igpu -c user/vkdemo/main.cc -o $(USER_DIR)/vkdemo.o
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Igpu -c tests/vkdemo/main.cc -o $(USER_DIR)/vkdemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vkdemo.o $(USER_VK_LIB) $(USER_LIB)
 
 # Vulkan conformance suite: built with the system, deployed over NFS (not in the initrd)

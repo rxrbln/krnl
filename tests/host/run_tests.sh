@@ -119,7 +119,7 @@ run f64_test $UB tests/host/spirv-test/f64_test.cc gpu/core/shader/spirv.cc $COR
 run sem_test -no-pie -Wno-implicit-fallthrough tests/host/spirv-test/sem_test.cc gpu/core/shader/spirv.cc gpu/core/shader/tgsi.cc \
     $CORE objs/host/tgsi-test/libtgsirun.a -lm
 run tgsi_diff -no-pie tests/host/tgsi-test/tgsi_diff.cc gpu/core/shader/tgsi.cc $CORE objs/host/tgsi-test/libtgsirun.a -lm
-sel vkdemo_test && sed -n '/^constexpr uint32_t spv_op/,/^}/p;/^constexpr uint32_t kSpirv/,/^};/p' user/vkdemo/main.cc > $B/vkdemo_blobs.inc
+sel vkdemo_test && sed -n '/^constexpr uint32_t spv_op/,/^}/p;/^constexpr uint32_t kSpirv/,/^};/p' tests/vkdemo/main.cc > $B/vkdemo_blobs.inc
 run cs_test $UB -Iobjs/host/cs-test tests/host/cs-test/cs_test.cc gpu/core/shader/spirv.cc $CORE $SW
 run vkdemo_test -I$B tests/host/spirv-test/vkdemo_test.cc gpu/core/shader/spirv.cc $CORE
 run vk_test $UB -Wno-missing-field-initializers -Itests/vksuite tests/host/vk-test/vk_host.cc tests/vksuite/*.cc \
