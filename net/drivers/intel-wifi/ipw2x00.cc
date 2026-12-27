@@ -383,6 +383,7 @@ constexpr uint8_t  kIpw2200DinoRxFifoData   = 0x01u;
 constexpr uint32_t kIpw2200EepromAccess     = 0x00300040u;
 constexpr uint32_t kIpw2200EepromLoadDis    = kIpwSharedLowerBound + 0x81Cu;
 constexpr uint32_t kIpw2200EepromData       = kIpwSharedLowerBound + 0x820u;
+constexpr uint32_t kIpw2200Country         = 0x26u * 2u;
 constexpr uint32_t kIpw2200EepromMacOff     = 0x21u * 2u; // EEPROM_MAC_ADDRESS
 constexpr uint32_t kIpw2200EepromVerOff     = 0x24u * 2u + 1u;
 constexpr uint32_t kIpw2200EepromSk         = 1u << 0;
@@ -430,7 +431,6 @@ constexpr uint8_t  kIpw2200CmdSystemConfig  = 6u;
 constexpr uint8_t  kIpw2200CmdSsid          = 8u;
 constexpr uint8_t  kIpw2200CmdAdapterAddr   = 11u;
 constexpr uint8_t  kIpw2200CmdRtsThreshold  = 15u;
-constexpr uint8_t  kIpw2200CmdPowerMode     = 17u;
 constexpr uint8_t  kIpw2200CmdWepKey        = 18u;
 constexpr uint8_t  kIpw2200CmdAssociate     = 21u;
 constexpr uint8_t  kIpw2200CmdSuppRates     = 22u;
@@ -441,7 +441,6 @@ constexpr uint8_t  kIpw2200CmdCardDisable   = 33u;
 constexpr uint8_t  kIpw2200CmdSeedNumber    = 34u;
 constexpr uint8_t  kIpw2200CmdTxPower       = 35u;
 constexpr uint8_t  kIpw2200CmdSensCalib     = 42u;
-constexpr uint8_t  kIpw2200CmdRetryLimit    = 51u;
 
 // IPW2200 Frame, Assoc, Scan & TFD constants
 constexpr uint8_t  kIpw2200ModeA            = 0u;
@@ -852,6 +851,11 @@ struct Ipw2x00Dev {
     uint32_t        tx_mgmt = 0;
     uint32_t        rx_mgmt = 0;
     uint32_t        tx_crypto_err = 0;
+    uint32_t        rx_group_pn = 0;
+    uint32_t        rx_unicast_pn = 0;
+    uint32_t        rx_group_invalid = 0;
+    uint32_t        rx_unicast_invalid = 0;
+    uint32_t        rx_group_ok = 0;
     uint32_t        rx_crypto_err = 0;
     uint32_t        irq_count = 0;
     uint32_t        rx_ok = 0;
@@ -2197,11 +2201,13 @@ bool ipw2200_send_cmd(Ipw2x00Dev* d, uint8_t cmd_id, const void* payload, uint8_
         delay_us(50u);
     }
 
+    usr::KlogLine(*d->ring).s("ipw2200: command timeout id=").u(cmd_id)
+        .s(" read=").u(d->cmd22_read).s(" write=").u(next_w).s(" int=").x(r32(d->mmio, kIpwInta), 8);
     ++d->cmd_err;
     return false;
 }
 
-bool ipw2200_send_sys_config(Ipw2x00Dev* d) {
+bool ipw2200_send_sys_config(Ipw2x00Dev* d, bool associating = false) {
     Ipw2200SysConfig cfg{};
     cfg.bt_coexistence = 0u;
     cfg.answer_broadcast_ssid_probe = 0u;
@@ -2213,21 +2219,36 @@ bool ipw2200_send_sys_config(Ipw2x00Dev* d) {
     cfg.disable_multicast_decryption = 1u; // Software GTK/WEP decrypt avoids HW TKIP/mixed-cipher bugs
     cfg.antenna_diversity = 0u; // BOTH
     cfg.pass_crc_to_host = 0u;
-    cfg.dot11g_auto_detection = (d->assoc_ieee_mode == kIpw2200ModeG) ? 1u : 0u;
+    cfg.dot11g_auto_detection = associating && d->assoc_ieee_mode == kIpw2200ModeG;
     cfg.enable_cts_to_self = 0u;
     cfg.enable_multicast_filtering = 0u;
     cfg.silence_threshold = 0x1Eu;
-    cfg.accept_all_mgmt_bcpr = 1u;
+    cfg.accept_all_mgmt_bcpr = 0u;
     cfg.accept_all_mgmt_frames = 0u;
     cfg.pass_noise_stats_to_host = 1u;
     return ipw2200_send_cmd(d, kIpw2200CmdSystemConfig, &cfg, sizeof(cfg));
 }
 
+// Intel EEPROM geography ZZA has channels 1..11 and two 5 GHz groups.
+// Use the same list for power configuration and scan requests.
+struct IpwChannels {
+    const uint8_t* a;
+    uint8_t count_a, count_bg;
+};
+
+IpwChannels ipw2200_channels(const Ipw2x00Dev* d) {
+    static constexpr uint8_t zza[] = {36, 40, 44, 48, 52, 56, 60, 64, 149, 153, 157, 161, 165};
+    if (__builtin_memcmp(d->eeprom + kIpw2200Country, "ZZA", 3) == 0)
+        return {zza, sizeof(zza), 11};
+    return {k5gChans, sizeof(k5gChans), 13};
+}
+
 bool ipw2200_send_tx_power(Ipw2x00Dev* d) {
+    const auto channels = ipw2200_channels(d);
     Ipw2200TxPower pwr{};
     pwr.ieee_mode = kIpw2200ModeG;
-    pwr.num_channels = 13u;
-    for (uint8_t i = 0u; i < 13u; ++i) {
+    pwr.num_channels = channels.count_bg;
+    for (uint8_t i = 0u; i < channels.count_bg; ++i) {
         pwr.channels[i].channel_number = static_cast<uint8_t>(i + 1u);
         pwr.channels[i].tx_power = 20;
     }
@@ -2238,9 +2259,9 @@ bool ipw2200_send_tx_power(Ipw2x00Dev* d) {
     if (d->chip->has_5ghz) {
         __builtin_memset(&pwr, 0, sizeof(pwr));
         pwr.ieee_mode = kIpw2200ModeA;
-        pwr.num_channels = 24u;
-        for (uint8_t i = 0u; i < 24u; ++i) {
-            pwr.channels[i].channel_number = k5gChans[i];
+        pwr.num_channels = channels.count_a;
+        for (uint8_t i = 0u; i < channels.count_a; ++i) {
+            pwr.channels[i].channel_number = channels.a[i];
             pwr.channels[i].tx_power = 20;
         }
         if (!ipw2200_send_cmd(d, kIpw2200CmdTxPower, &pwr, sizeof(pwr))) return false;
@@ -2303,6 +2324,7 @@ bool ipw2200_start_scan(Ipw2x00Dev* d, const uint8_t* direct_ssid, uint8_t direc
         }
     }
 
+    const auto channels = ipw2200_channels(d);
     Ipw2200ScanRequestExt scan{};
     scan.full_scan_index = abi::cpu_to_le32(++d->scan_seq);
     const uint16_t passive_dwell = d->fw_associated ? 90u : 120u;
@@ -2314,8 +2336,8 @@ bool ipw2200_start_scan(Ipw2x00Dev* d, const uint8_t* direct_ssid, uint8_t direc
     uint8_t idx = 0u;
     if (d->chip->has_5ghz) {
         const uint8_t start = idx;
-        for (uint8_t i = 0u; i < 24u; ++i) {
-            const uint8_t ch = k5gChans[i];
+        for (uint8_t i = 0u; i < channels.count_a; ++i) {
+            const uint8_t ch = channels.a[i];
             if (d->fw_associated && ch == d->cur_channel) continue;
             ++idx;
             scan.channels_list[idx] = ch;
@@ -2330,7 +2352,7 @@ bool ipw2200_start_scan(Ipw2x00Dev* d, const uint8_t* direct_ssid, uint8_t direc
 
     {
         const uint8_t start = idx;
-        for (uint8_t ch = 1u; ch <= 13u; ++ch) {
+        for (uint8_t ch = 1u; ch <= channels.count_bg; ++ch) {
             if (d->fw_associated && ch == d->cur_channel) continue;
             ++idx;
             scan.channels_list[idx] = ch;
@@ -2379,7 +2401,7 @@ bool ipw2200_start_assoc(Ipw2x00Dev* d, const IpwBssEntry& bss) {
     // 3. Send ESSID & connect supported rates & sys config & sensitivity calibration
     if (!ipw2200_send_cmd(d, kIpw2200CmdSsid, d->target_ssid, d->target_ssid_len, 250u)) return false;
     (void)ipw2200_send_supported_rates(d, ieee_mode, 0u, bss.rates, bss.rates_len);
-    (void)ipw2200_send_sys_config(d);
+    if (!ipw2200_send_sys_config(d, true)) return false;
 
     int32_t sens_raw = static_cast<int32_t>(bss.info.signal_dbm) + 112;
     if (sens_raw < 10) sens_raw = 10;
@@ -2562,12 +2584,7 @@ bool ipw2200_boot(Ipw2x00Dev* d, abi::IoRing& ring, const uint8_t* raw, size_t r
         abi::wr_le16(rts, 2304u);
         (void)ipw2200_send_cmd(d, kIpw2200CmdRtsThreshold, rts, sizeof(rts));
 
-        uint8_t retry[4] = {7u, 4u, 0u, 0u};
-        (void)ipw2200_send_cmd(d, kIpw2200CmdRetryLimit, retry, sizeof(retry));
-
-        uint8_t pwr_mode[4]{}; // CAM (0)
-        (void)ipw2200_send_cmd(d, kIpw2200CmdPowerMode, pwr_mode, sizeof(pwr_mode));
-
+        // Keep firmware defaults for retries and power until the adapter is running.
         uint32_t seed = abi::cpu_to_le32(0x13572468u ^ (static_cast<uint32_t>(d->mac[4]) << 8) ^ d->mac[5]);
         (void)ipw2200_send_cmd(d, kIpw2200CmdSeedNumber, &seed, sizeof(seed));
 
@@ -2674,7 +2691,13 @@ void ipw2200_handle_notification(Ipw2x00Dev* d, const uint8_t* pkt) {
     case kIpw2200NotifBeaconState:
         if (size >= 8u && d->fw_associated) {
             const uint32_t st = abi::rd_le32(pkt + 16u);
-            const uint32_t missed = abi::rd_le32(pkt + 20u);
+            // The 2915ABG reports successive misses as 06 06 22 01,
+            // 07 07 22 01, ... . The last byte can also be zero. Reading
+            // those status bytes as a count caused immediate disassociation.
+            // Preserve ordinary LE32 reports and genuine threshold crossings.
+            const uint32_t report = abi::rd_le32(pkt + 20u);
+            const bool packed = d->ipw2200_fw_ver == 0x00030001u && report > 0xffffu;
+            const uint32_t missed = packed ? pkt[20] : report;
             if (st == kIpw2200BeaconMissing && missed > 24u) {
                 d->ev_beacon_loss = true;
             }
@@ -3160,13 +3183,19 @@ void ipw_handle_rx_data(Ipw2x00Dev* d, const uint8_t* f, size_t len, uint32_t no
             }
             if (plain_len > 0u) {
                 if (is_group) {
-                    if (d->rx_pn_group_init && pn <= d->rx_pn_group) { ++d->rx_crypto_err; return; }
+                    if (d->rx_pn_group_init && pn <= d->rx_pn_group) {
+                        ++d->rx_group_pn;
+                        ++d->rx_crypto_err;
+                        return;
+                    }
+                    ++d->rx_group_ok;
                     d->rx_pn_group = pn;
                     d->rx_pn_group_init = true;
                 } else {
                     const uint8_t tid = static_cast<uint8_t>(prio & 0x0Fu);
                     const uint16_t bit = static_cast<uint16_t>(1u << tid);
                     if ((d->rx_pn_unicast_init_mask & bit) != 0u && pn <= d->rx_pn_unicast[tid]) {
+                        ++d->rx_unicast_pn;
                         ++d->rx_crypto_err;
                         return;
                     }
@@ -3176,6 +3205,8 @@ void ipw_handle_rx_data(Ipw2x00Dev* d, const uint8_t* f, size_t len, uint32_t no
             }
         }
         if (plain_len == 0u) {
+            if (is_group) ++d->rx_group_invalid;
+            else ++d->rx_unicast_invalid;
             ++d->rx_crypto_err;
             return;
         }
@@ -3334,7 +3365,8 @@ void ipw_service_events(Ipw2x00Dev* d, uint32_t now_ms) {
     if (d->ev_fw_assoc) {
         d->ev_fw_assoc = false;
         if (!d->is_2100) {
-            (void)ipw2200_send_sys_config(d);
+            // The association command already uses the selected band configuration.
+            // Reprogramming it here can stall the 2915ABG before the first EAPOL frame.
             d->tx_rate_mbps = (d->assoc_ieee_mode == kIpw2200ModeB) ? 11u : 54u;
         }
         if (d->state == WifiState::kAuth || d->state == WifiState::kAssoc ||
@@ -3404,7 +3436,10 @@ int32_t ipw_start_scan_common(Ipw2x00Dev* d, uint32_t now_ms, bool direct_target
         const uint8_t slen = (direct_target && d->target_ssid_len > 0u) ? d->target_ssid_len : 0u;
         ok = ipw2200_start_scan(d, ssid, slen);
     }
-    if (!ok) return abi::kErrIo;
+    if (!ok) {
+        d->last_error = "scan command failed";
+        return abi::kErrIo;
+    }
 
     d->state = WifiState::kScanning;
     d->scan_deadline_ms = now_ms + kIpwScanTimeoutMs;
@@ -3719,6 +3754,21 @@ void ipw_format_diag(const Ipw2x00Dev* d, char* buf, size_t max_len) {
     app_s(" tx="); app_u(d->tx_ok); app_s("/"); app_u(d->tx_drop);
     app_s(" cmd="); app_u(d->cmd_ok); app_s("/"); app_u(d->cmd_err);
     app_s(" irq="); app_u(d->irq_count);
+    if (!d->is_2100) {
+        app_s(" fwerr="); app_u(d->fw_errors);
+        app_s(" cq="); app_u(r32(d->mmio, kIpw2200TxCmdReadIdx));
+        app_s("/"); app_u(r32(d->mmio, kIpw2200TxCmdWriteIdx));
+        app_s(" rq="); app_u(r32(d->mmio, kIpw2200RxReadIdx));
+        app_s("/"); app_u(r32(d->mmio, kIpw2200RxWriteIdx));
+        app_s(" reset="); app_x(r32(d->mmio, kIpwResetReg), 8);
+        app_s(" gp="); app_x(r32(d->mmio, kIpwGpCntrl), 8);
+        app_s(" mask="); app_x(r32(d->mmio, kIpwIntaMask), 8);
+        app_s(" geo=");
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto c = d->eeprom[kIpw2200Country + i];
+            if (n + 1u < max_len) buf[n++] = c >= 'A' && c <= 'Z' ? c : '?';
+        }
+    }
     buf[n] = '\0';
 }
 
@@ -3746,6 +3796,11 @@ bool ipw_wifi_status(NicDev* self, WifiStatus* out) {
     out->tx_mgmt = d->tx_mgmt;
     out->rx_mgmt = d->rx_mgmt;
     out->tx_crypto_err = d->tx_crypto_err;
+    out->rx_group_pn = d->rx_group_pn;
+    out->rx_unicast_pn = d->rx_unicast_pn;
+    out->rx_group_invalid = d->rx_group_invalid;
+    out->rx_unicast_invalid = d->rx_unicast_invalid;
+    out->rx_group_ok = d->rx_group_ok;
     out->rx_crypto_err = d->rx_crypto_err;
     ipw_format_diag(d, out->hw_diag, sizeof(out->hw_diag));
     return true;
@@ -3870,6 +3925,13 @@ NicDev* probe_ipw2x00(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     d->irq = pinfo.irq;
     d->is_2100 = (chip.family == Family::kIpw2100);
 
+    // Disable the IPW2200 PCI retry timeout before starting DMA. Otherwise
+    // a host entering an idle state can stall the command and receive rings.
+    if (!d->is_2100) {
+        uint32_t cfg = 0;
+        if (usr::pci_cfg_read32(ring, d->bdf, 0x40, &cfg) && (cfg & 0xff00u))
+            usr::pci_cfg_write_masked(ring, d->bdf, 0x40, 0u, 0xff00u);
+    }
     usr::pci_dma_on(ring, d->bdf);
 
     const auto* raw_bytes = reinterpret_cast<const uint8_t*>(fw.raw.data());

@@ -36,6 +36,15 @@ g_mod_net_srv_start:
     .incbin "net-srv.elf"
 g_mod_net_srv_end:
 
+#ifdef KRNL_IPW2200_FW
+.balign 16
+.global g_mod_ipw2200_start
+.global g_mod_ipw2200_end
+g_mod_ipw2200_start:
+    .incbin "ipw2200-bss.fw"
+g_mod_ipw2200_end:
+#endif
+
 #if defined(__x86_64__)
 #include "intel_7260_bt_files.h"
 #define BT_FW_PATH(path) #path
