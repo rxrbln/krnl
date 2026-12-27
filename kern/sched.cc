@@ -2135,6 +2135,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     auto can_wait = [&](const Task& c) -> bool {
         return ((t->caps & kCapSuper) != 0) || (c.parent_tid == t->pid) || (c.uid == t->uid);
     };
+    if ((sqe.op_flags & abi::kWaitPeek) && (!target_id || !(sqe.op_flags & abi::kWaitNoHang))) return abi::kErrInval;
     if (target_id == 0) {
         // Any exited child or authorized task: returns its id, the exit code goes to aux[0].
         const bool children = (sqe.op_flags & abi::kWaitChildren) != 0;
@@ -2166,6 +2167,24 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (!can_wait(*child)) {
         return abi::kErrPerm;
+    }
+    if (sqe.op_flags & abi::kWaitPeek) {
+        if (is_over(*child)) return static_cast<int32_t>(child->exit_code & 0xFFu);
+        kern::ByteBuf path{};
+        ByteBufGuard guard{path};
+        if (sqe.len) {
+            const int32_t rc = copy_path_arg(path, sqe.addr, sqe.len);
+            if (rc < 0) return rc;
+        }
+        for (size_t i = 0; i < g_services.size(); ++i) {
+            const auto& ep = g_services[i];
+            if (ep.active && ep.remote_cpu == 0 && ep.owner_task_idx == child->slot &&
+                (!sqe.len || str_eq(path.data(), path.size(), ep.path.data()))) {
+                t->cqe_flags |= abi::kCqeFlagServing;
+                break;
+            }
+        }
+        return abi::kErrAgain;
     }
     if (is_over(*child)) {
         const int32_t code = static_cast<int32_t>(child->exit_code);

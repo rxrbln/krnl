@@ -315,6 +315,77 @@ To move device register I/O completely out of the HAL into standalone user-space
   sees what the same program wrote to another file of the server before, also when it did not wait for the write.
 - Test: `libctest serve`, part of the shell's `libctest` (`[sh] server_descriptors OK`). It needs the right to run servers.
 
+## Supervision and replacement
+
+Use `svc` or `cat /proc/svc` for the compact PID list. Use `svc status` or `cat /proc/services`
+for the state of each service, including stopped services, additional GPU cards and mounted volumes.
+For example, the following commands start a server, check the result and take it down again.
+
+```sh
+svc start nfs-srv
+svc status
+svc stop nfs-srv
+```
+
+The interactive shell handles changes as a builtin so that the request retains the shell's capabilities.
+It sends one synchronous write and returns a nonzero status on failure. A subshell or external command
+normally lacks `kCapSuper`, even for uid 0. Use `svc` directly in the privileged shell for changes.
+Both the boot and disk versions of the Rivr shell include the builtin. The standalone `svc` program
+provides the two read operations.
+
+| Command | Effect |
+| --- | --- |
+| `svc start NAME`, `svc stop NAME` | Start or stop a named daemon. Stopping it also cancels scheduled retries. |
+| `svc restart NAME` | Restart a core service or daemon. A successful restart resets its crash budget. |
+| `svc load NAME /path/to/image` | Replace the service with the specified executable. |
+| `svc kill NAME` | Simulate a core service crash for recovery testing. |
+
+Use `gpu-srv@0` for card zero or `gpu-srv` for the group. Root filesystem protections apply to all
+commands, including restart. Unknown targets and unsupported operations return an error.
+
+In `svc status`, WANT records whether init expects the service to run. RESTARTS counts relaunches,
+RETRIES shows the current crash budget used and LAST shows the last exit, command error or restart limit.
+IMAGE distinguishes the default executable from a retained replacement. ENDPOINT is the exact registered
+path required for readiness. A dash means there is no endpoint probe. A one-shot can show `completed`.
+A service in `backoff` has a retry scheduled. A row marked `changing` is under the worker's control.
+
+A client in `waiting` needs the provider in DEPENDS. Init defers its next attempt until the provider
+is ready, without spending retries while waiting. When net-srv changes PID, init replaces active httpd,
+rshd and sshd listeners. It also renews wm-srv after a change of the primary GPU server and uvc-srv
+after a change of usb-srv. An explicit stop stays in effect. NFS and SMB starts and retries require
+net-srv, but init leaves live file servers in place to preserve open files. Bluetooth can also run over UART.
+
+Init reaps its children, including one-shot programs and file servers that have acknowledged an unmount.
+A clean exit ends supervision. A failed resident service gets the same delayed retries as blk-srv below.
+The boot ext2 server and syslogd are exceptions. Init leaves a failed file system down for inspection and
+runs syslogd once per request. A successful manual start, restart or replacement resets the crash count.
+A failed spawn uses a retry and does not increase the count of completed restarts.
+
+Init accepts one change at a time on `/proc/svc`. While the worker reads a file, waits for a device or ends a task,
+the main loop answers status reads and supervises unrelated processes. Another change gets `kErrBusy`.
+Use a synchronous write to see the result. With `kServeWriteMode` the kernel marks synchronous writes
+with `kIpcFlagWaitReply`, so init can check that the client still waits before it starts a replacement.
+Posted writes have no waiting client. Both have a 25 s work budget, leaving time before the 30 s IPC limit
+for cleanup. Recovery after a failed switch can outlive the client.
+
+For `load`, the kernel first creates a stopped task from the complete image. A rejected ELF leaves the old
+task running. After stopping the old task, init binds any assigned PCI function and continues the candidate.
+It waits up to 10 s for the candidate to own the expected endpoint. For example, net-srv must own
+`/dev/net` and a GPU server must own its own card path. `kWaitPeek | kWaitNoHang` takes an optional
+path in addr and len and reports a match in
+`kCqeFlagServing` without collecting an exit. The same check applies to manual starts and restarts.
+Resident programs without a registered path must stay alive for 100 ms. This checks liveness only.
+During automatic recovery, init polls readiness without blocking. A server still missing its path after
+10 s shows `unready` and cannot unblock clients until its path appears.
+A failed activation stops the candidate and relaunches the previous image. Init keeps the last successful
+image in memory for crash recovery and rollback, shared by the instances of a group load. Each instance
+switches separately. A group stops at the first error and earlier successful switches remain in effect.
+The final kexec device shutdown and jump still run exclusively on the main thread.
+
+Run `scripts/test-init.sh` after building the interactive x86_64 test image. The test uses snapshot
+disks, including a rate-limited disk for the timeout and concurrent supervision checks. It also tests
+the shell builtin, permission failures, client recovery and a replacement serving the wrong path.
+
 ## blk-srv started again
 
 - `init` starts a core service that ended with an error again after 50 ms, twice as long with each further end up to 1 s, at most 5 times;

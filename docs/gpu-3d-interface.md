@@ -1059,9 +1059,9 @@ Rights: only the card 0 instance has `kCapConsole`, with all ports, the boot fra
   and ati-vga have their own VGA core, and a second VGA core is refused ("duplicate SaveStateEntry id=vga"). The tasktest
   covers the I/O BAR grant with `pci-testdev`.
 
-`/proc/svc` commands take `gpu-srv` for every instance and `gpu-srv@N` for the one of card N: `start`, `stop` and
-`load gpu-srv@1 /nfs/x86_64/bin/gpu-srv` (each instance is reloaded with its own arguments). init reaps the instances of
-cards 1 and up and restarts them after a crash like other daemons; card 0 is handled as before.
+`/proc/svc` commands take `gpu-srv` for every instance and `gpu-srv@N` for the one of card N: `start`, `stop`, `restart` and
+`load gpu-srv@1 /nfs/x86_64/bin/gpu-srv`. Init uses each instance's arguments and waits for the corresponding
+`/dev/dri/cardN` endpoint. All instances use the same crash recovery policy, including card zero.
 
 `gpu=boot` on the kernel command line keeps every GPU driver off, native, platform and render-only ones: gpu-srv serves the
 framebuffer that the firmware or loader set up (VBE, UEFI GOP, Multiboot, device tree) in its mode, drawn by the CPU.

@@ -229,6 +229,7 @@ enum ServeFlags : uint32_t {
     kServeFiles = 64u, // a file system: its files have a size and a position. kStat with a fid asks for the open file,
                        // writes with kIpcFlagAppend go to its end
     kServeBlock = 2048u, // exact path: a block device
+    kServeWriteMode = 4096u, // tell this server which writes wait for a reply
 };
 
 // kServe offset: kServeMode | permissions (rw for owner, group, others) | gid << 16. The owner is root, and kOpen
@@ -454,6 +455,11 @@ inline constexpr uint32_t kForkSession = 1u;
 
 // kWait on a specific child can copy its CPU ticks, including its waited-for descendants, to addr.
 inline constexpr uint32_t kWaitNoHang = 1u;
+// Probe a specific task without collecting its exit. With kWaitNoHang, a live
+// task returns kErrAgain and sets kCqeFlagServing if it owns an endpoint.
+// A nonempty addr/len restricts the check to that exact registered path.
+inline constexpr uint32_t kWaitPeek = 8u;
+inline constexpr uint32_t kCqeFlagServing = 1u << 1;
 inline constexpr uint32_t kWaitCpuTicks = 2u;
 // A server that answers a read later maps the client's memory, asks whether the client still waits, then writes.
 inline constexpr uint64_t kReplyQuery = 1u;
@@ -667,6 +673,7 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagNonBlock = 1u << 19, // kServePoll servers: reply kErrWouldBlock instead of waiting
     kIpcFlagAppend  = 1u << 20, // kServeFiles servers: write at the end of the file, file_offset does not count
     kIpcFlagPassFd  = 1u << 21, // kWrite carried a kernel cap fd; msg.file_offset holds the server's new local fd
+    kIpcFlagWaitReply = 1u << 23, // synchronous write: kReplyQuery distinguishes cancellation from a posted write
     kIpcFlagWriteThrough = 1u << 22, // kWrite: reply once the data went to the device, past the server cache (kernel swap; any
                                      // client may set it, it only costs speed)
 };

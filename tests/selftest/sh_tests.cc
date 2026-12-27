@@ -486,47 +486,20 @@ bool user_may_open(abi::IoRing& ring, const char* path, uint32_t flags) {
     usr::unlink(ring, "/tmp/uid_secret");
     usr::unlink(ring, "/tmp/uid_public");
 
-    auto read_svc = [&](char* dst, size_t cap) {
-        dst[0] = '\0';
-        const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenRead);
-        if (fd < 0) return;
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(cap - 1), 0, 210);
-        rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-        rd.aux[0] = shm_id;
-        rd.offset = 2560;
-        usr::ring_call(ring, rd);
-        usr::close(ring, fd);
-        size_t i = 0;
-        while (i + 1 < cap && shm_buf[2560 + i] != '\0') { dst[i] = shm_buf[2560 + i]; ++i; }
-        dst[i] = '\0';
+    auto write_svc = [&](const char* cmd) {
+        return write_service_command(ring, shm_id, shm_buf, "/proc/svc", cmd) == static_cast<int32_t>(usr::cstr_len(cmd));
     };
-    auto write_svc = [&](const char* msg) {
-        const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
-        if (fd < 0) return;
-        const size_t n = usr::cstr_len(msg);
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                                           reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(n), 0, 211));
-        usr::close(ring, fd);
-    };
-    auto contains_str = [](const char* hay, const char* needle) -> bool {
-        const size_t nl = usr::cstr_len(needle);
-        for (size_t i = 0; hay[i] != '\0'; ++i) {
-            bool m = true;
-            for (size_t j = 0; j < nl; ++j) {
-                if (hay[i + j] != needle[j]) { m = false; break; }
-            }
-            if (m) return true;
-        }
-        return false;
+    auto httpd_listed = [&](bool expected) {
+        usr::Vec<char> svc;
+        return usr::read_all(ring, "/proc/svc", svc) && str_contains(svc.data(), "restarts=") &&
+               str_contains(svc.data(), " httpd:#") == expected;
     };
 
-    char sbuf[192]{};
-    write_svc("start syslogd");
-    read_svc(sbuf, sizeof(sbuf));
-    const bool start_ok = contains_str(sbuf, "syslogd:#");
-    write_svc("stop syslogd");
-    read_svc(sbuf, sizeof(sbuf));
-    const bool stop_ok = !contains_str(sbuf, "syslogd:#");
+    // syslogd exits after copying the log. Use a resident daemon and leave an existing one alone.
+    const bool started = httpd_listed(false) && write_svc("start httpd");
+    const bool start_ok = started && httpd_listed(true);
+    // Still clean up if the status read after start failed.
+    const bool stop_ok = started && write_svc("stop httpd") && httpd_listed(false);
 
     char out[96];
     (void)usr::fmt_buf(out, failed == 0 && start_ok && stop_ok ? "[sh] multiuser_svc OK (uid_perm=OK svc_start=OK svc_stop=OK)\n"

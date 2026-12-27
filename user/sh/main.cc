@@ -1123,14 +1123,11 @@ int32_t open_when_served(abi::IoRing& ring, const char* path) {
         sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
         sh_print(ring, cons_fd, shm_id, shm_buf, uname);
         sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    } else if (cmd_eq(cmd, "svc status")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/services");
     } else if (starts_with(cmd, "svc ") && cmd[4] != '\0') {
-        const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
-        if (fd >= 0) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                                               reinterpret_cast<uintptr_t>(cmd + 4),
-                                               static_cast<uint32_t>(usr::cstr_len(cmd + 4)), 0, 214));
-            usr::close(ring, fd);
-        }
+        if (write_service_command(ring, shm_id, shm_buf, "/proc/svc", cmd + 4) < 0)
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] svc command failed\n");
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/svc");
     } else if (cmd_eq(cmd, "svcdtest")) {
         run_svcdtest(ring, cons_fd, shm_id, shm_buf);

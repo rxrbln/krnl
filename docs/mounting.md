@@ -41,7 +41,12 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
   are always read only. ext2, ext3 and ext4 stay read only if writing is not safe; the kernel log has the reason
   (see [device-model.md](device-model.md)). The journal of ext3 and ext4 is replayed after a power cut, no `fsck` is needed.
 - `umount` stores all changes and ends the server. It fails while files of the volume are open. The root volume cannot be unmounted.
-- A mount is given up after 30 s. init restarts no crashed service and answers no other request on `/proc/svc` while it lasts.
+- A mount has a 25 s work budget. Init keeps answering status reads and supervising other services while the mount runs.
+  Concurrent service changes return `kErrBusy`. The worker checks the deadline between requests, so a device call already
+  in progress can delay cleanup. A busy or failed unmount leaves the volume registered.
+- With a disk root, `stop ext2-srv` and `load ext2-srv` are refused. Only the coordinated kexec handoff can unmount it.
+  With a memory root, init refuses `kill`, `restart` and `load` of the root tmpfs server. The separate in-memory
+  `/ext2` instance may still be stopped to make room for a test volume.
 - The server opens the volume exclusively, so it cannot be mounted twice.
 - The shell passes the command to init through `/proc/svc`: `echo "mount LABEL=data /data" > /proc/svc` does the same.
 
