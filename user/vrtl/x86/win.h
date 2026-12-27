@@ -1,0 +1,540 @@
+// vrtl: Win32 (PE32 / Win9x) user-space compatibility layer (clearly separate from DOS & Linux)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "../console.h"
+#include "../sound_out.h"
+#include "machine.h"
+#include "window.h"
+
+#include <dirent.h>
+#include <stdint.h>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace vrtl {
+
+class Win final : public Firmware {
+public:
+    Win(Vm& vm, Console& console, bool allow_window = true, bool allow_sound = true);
+    ~Win();
+
+    // True when `path` is a valid 32-bit x86 (i386) PE32 executable ("MZ" + "PE\0\0" + 0x014C + 0x010B).
+    static bool is_pe32(const char* path);
+
+    bool start(Machine& machine, const char* path, int argc, char* const* argv);
+    int exit_code() const { return _exit_code; }
+
+    // Firmware overrides (uses flat 32-bit user-mode arena + FS TEB + INT 0x80 API thunks)
+    void service(Machine&, abi::x86::VmRegs&) override {}
+    void video_service(Machine&, abi::x86::VmRegs&, uint8_t) override {}
+    void type(Machine&, uint8_t) override {}
+    bool room(Machine&) const override { return false; }
+    bool linux_user() const override { return true; }
+    uint8_t* user_host_base() const override { return _base; }
+    uint64_t user_arena_size() const override { return _arena_size; }
+    bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
+    bool user_segment(uint16_t sel, abi::x86::VmSeg& out) const override;
+
+    // Fixed guest virtual address map (inside flat arena, default 64 MiB+)
+    static constexpr uint32_t kTebVa         = 0x00010000u;
+    static constexpr uint32_t kPebVa         = 0x00011000u;
+    static constexpr uint32_t kProcDataVa    = 0x00012000u; // cmdline, env, startup strings
+    static constexpr uint32_t kThunkBaseVa   = 0x00020000u; // API & COM INT 0x80 stubs (96 KiB)
+    static constexpr uint32_t kThunkLimitVa  = 0x00038000u;
+    static constexpr uint32_t kComVtableVa   = 0x00038000u; // COM vtables & scratch (32 KiB)
+    static constexpr uint32_t kComVtableLim  = 0x00040000u;
+    static constexpr uint32_t kStackBaseVa   = 0x00300000u; // 1 MiB stack [0x300000..0x3FF000]
+    static constexpr uint32_t kStackTopVa    = 0x003FF000u;
+    static constexpr uint32_t kExeDefaultVa  = 0x00400000u; // Standard PE32 .exe ImageBase
+    static constexpr uint32_t kDllRegionVa   = 0x01800000u; // Guest DLLs (Storm.dll, etc.)
+    static constexpr uint32_t kHeapRegionVa  = 0x02800000u; // VirtualAlloc / Heap / Surfaces
+
+    static constexpr uint16_t kCsSel = 0x23u;
+    static constexpr uint16_t kDsSel = 0x2Bu;
+    static constexpr uint16_t kFsSel = 0x3Bu; // TEB segment
+
+    static constexpr uint32_t kApiCallbackReturn = 0x00FFFFFFu;
+
+    // Guest memory accessors (bounds-checked against _arena_size)
+    uint8_t* gptr(uint32_t va, uint32_t len = 1u) const;
+    uint8_t  rd8(uint32_t va) const;
+    uint16_t rd16(uint32_t va) const;
+    uint32_t rd32(uint32_t va) const;
+    void     wr8(uint32_t va, uint8_t v);
+    void     wr16(uint32_t va, uint16_t v);
+    void     wr32(uint32_t va, uint32_t v);
+    std::string read_cstr(uint32_t va, size_t max_len = 4096u) const;
+    std::string read_wstr_ascii(uint32_t va, size_t max_chars = 2048u) const;
+    uint32_t write_cstr(uint32_t va, uint32_t cap, const std::string& s);
+    uint32_t write_wstr_ascii(uint32_t va, uint32_t cap_chars, const std::string& s);
+    uint32_t arg(const abi::x86::VmRegs& regs, uint32_t index) const;
+
+    // Arena virtual & heap memory management
+    uint32_t vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align = 4096u);
+    bool     vm_free(uint32_t va);
+    uint32_t heap_alloc(uint32_t size, bool zero);
+    uint32_t heap_realloc(uint32_t va, uint32_t new_size, bool zero);
+    bool     heap_free(uint32_t va);
+    uint32_t heap_size(uint32_t va) const;
+
+    // API thunk registration & resolution
+    using ApiFn = uint32_t (Win::*)(Machine&, abi::x86::VmRegs&);
+    uint32_t register_api(const char* dll, const char* name, uint16_t ordinal, uint8_t arg_count, ApiFn fn, bool is_cdecl = false);
+    uint32_t register_com_method(const char* label, uint8_t arg_count, ApiFn fn);
+    uint32_t alloc_com_vtable(const std::vector<uint32_t>& method_stubs);
+    uint32_t resolve_api(const std::string& dll_lower, const std::string& name, uint16_t ordinal, bool allow_stub = true);
+
+    // Guest stdcall callback chaining (WndProc / DllMain without nested interpreter recursion)
+    void invoke_callback(abi::x86::VmRegs& regs, uint32_t fn_va, const uint32_t* args, uint32_t n_args, bool preserve_eax = false);
+
+    // PE32 loader & DLL manager (win_pe.cc)
+    struct Module {
+        std::string name;       // lowercase basename, e.g. "kernel32.dll" or "starcraft.exe"
+        std::string host_path;
+        uint32_t base = 0;      // HMODULE
+        uint32_t image_size = 0;
+        uint32_t entry_va = 0;
+        uint32_t ref_count = 1;
+        bool builtin = false;
+        bool dll_main_done = false;
+        std::unordered_map<std::string, uint32_t> exports_by_name;
+        std::unordered_map<uint16_t, uint32_t>    exports_by_ord;
+    };
+    uint32_t load_pe_module(const std::string& host_path, const std::string& mod_name, bool is_exe,
+                            std::vector<uint32_t>* init_dlls = nullptr);
+    Module*  find_module_by_name(const std::string& name_lower);
+    Module*  find_module_by_handle(uint32_t hmod);
+    uint32_t get_proc_address(uint32_t hmod, const std::string& name, uint16_t ordinal);
+    std::string translate_path(const std::string& win_path) const;
+
+    // Host time & error helpers
+    uint32_t tick_ms() const;
+    uint64_t qpc_now() const;
+    void set_last_error(uint32_t err);
+    uint32_t last_error() const { return _last_error; }
+
+    // Window & audio pump helpers (called from PeekMessage / Flip / Sleep)
+    void pump_window_events();
+    void present_ddraw_primary();
+    void mix_dsound_audio();
+
+    // Handle table
+    enum class HandleKind : uint8_t {
+        kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
+        kWindow, kDc, kBitmap, kFont, kBrush, kPen,
+        kDDraw, kDSurface, kDPalette, kDClipper, kDSound, kDSBuffer,
+    };
+    struct FindState {
+        std::string dir;
+        std::string pattern;
+        std::vector<std::string> entries;
+        size_t pos = 0;
+    };
+    struct WinMsg {
+        uint32_t hwnd = 0, msg = 0, wparam = 0, lparam = 0, time = 0;
+        int32_t pt_x = 0, pt_y = 0;
+    };
+    struct WinClass {
+        std::string name;
+        uint32_t style = 0;
+        uint32_t wndproc = 0;
+        uint32_t hinstance = 0;
+        uint32_t hbrush = 0;
+    };
+    struct WinWnd {
+        std::string class_name;
+        std::string title;
+        uint32_t wndproc = 0;
+        uint32_t style = 0, ex_style = 0;
+        int32_t x = 0, y = 0, w = 640, h = 480;
+        bool visible = false;
+        uint32_t user_data = 0;
+    };
+    struct DDrawSurface {
+        uint32_t com_va = 0;
+        uint32_t width = 640, height = 480, bpp = 8, pitch = 640;
+        uint32_t caps = 0;
+        uint32_t pixel_va = 0;
+        uint32_t palette_handle = 0;
+        uint32_t back_handle = 0; // attached backbuffer surface handle
+        uint32_t color_key_src = 0;
+        bool has_src_ckey = false;
+        bool locked = false;
+        uint32_t ref_count = 1;
+    };
+    struct DDrawPalette {
+        uint32_t com_va = 0;
+        uint32_t entries[256]{}; // 0x00RRGGBB
+        uint32_t ref_count = 1;
+    };
+    struct DSoundBuffer {
+        uint32_t com_va = 0;
+        uint32_t data_va = 0;
+        uint32_t size = 0;
+        uint32_t rate = 22050;
+        uint16_t channels = 1;
+        uint16_t bits = 16;
+        uint32_t play_pos = 0;
+        int32_t  volume_mb = 0; // millibels (-10000..0)
+        int32_t  pan_mb = 0;    // millibels (-10000..10000)
+        bool     playing = false;
+        bool     looping = false;
+        bool     primary = false;
+        uint32_t ref_count = 1;
+    };
+    struct HandleObj {
+        HandleKind kind = HandleKind::kNone;
+        int fd = -1;
+        uint32_t aux0 = 0, aux1 = 0, aux2 = 0;
+        bool flag0 = false, flag1 = false;
+        std::string str0;
+        std::unique_ptr<FindState> find;
+        std::unique_ptr<WinWnd> wnd;
+        std::unique_ptr<DDrawSurface> dds;
+        std::unique_ptr<DDrawPalette> ddp;
+        std::unique_ptr<DSoundBuffer> dsb;
+    };
+    uint32_t alloc_handle(HandleObj&& obj);
+    HandleObj* get_handle(uint32_t h, HandleKind expect = HandleKind::kNone);
+    bool close_handle(uint32_t h);
+
+    // Subsystem registration hooks (implemented in separate .cc files)
+    void register_kernel32();
+    void register_advapi32();
+    void register_user32();
+    void register_gdi32();
+    void register_winmm();
+    void register_wsock32();
+    void register_dx();
+
+    // Shared helpers
+    static std::string to_lower(const std::string& s);
+    static bool wildcard_match(const char* pat, const char* str);
+
+private:
+    struct ThunkEntry {
+        std::string dll;
+        std::string name;
+        uint16_t ordinal = 0;
+        uint8_t arg_count = 0;
+        bool is_cdecl = false;
+        uint32_t stub_va = 0;
+        ApiFn fn = nullptr;
+    };
+    struct VmBlock {
+        uint32_t va = 0, size = 0;
+        bool free = false;
+    };
+    struct HeapBlock {
+        uint32_t va = 0, size = 0;
+        bool free = false;
+    };
+    struct CallbackFrame {
+        uint32_t saved_rip = 0;
+        uint32_t saved_rsp = 0;
+        uint32_t saved_eax = 0;
+        bool preserve_eax = false;
+    };
+    struct RegValue {
+        uint32_t type = 1; // REG_SZ=1, REG_BINARY=3, REG_DWORD=4
+        std::vector<uint8_t> data;
+    };
+
+    uint32_t emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl);
+    uint32_t api_unimplemented(Machine&, abi::x86::VmRegs&);
+    uint32_t api_def_wndproc(Machine&, abi::x86::VmRegs&);
+
+    // --- Built-in DLL handlers ---
+    // kernel32
+    uint32_t k32_exit_process(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_last_error(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_last_error(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_virtual_alloc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_virtual_free(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_virtual_protect(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_virtual_query(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_process_heap(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_heap_create(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_heap_destroy(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_heap_alloc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_heap_realloc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_heap_free(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_heap_size(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_alloc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_realloc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_free(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_lock(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_unlock(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_memory_status(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_file_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_read_file(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_write_file(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_file_pointer(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_file_size(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_file_type(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_flush_file_buffers(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_delete_file_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_directory_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_file_attributes_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_current_directory_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_current_directory_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_find_first_file_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_find_next_file_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_find_close(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_file_mapping_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_map_view_of_file(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_unmap_view_of_file(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_close_handle(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_std_handle(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_write_console_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_module_handle_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_module_filename_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_load_library_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_free_library(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_proc_address(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_command_line_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_env_strings_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_free_env_strings_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_startup_info_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_version(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_version_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_tick_count(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_qpc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_qpf(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_sleep(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_system_time(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_local_time(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_current_process(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_current_process_id(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_current_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_current_thread_id(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_tls_alloc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_tls_free(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_tls_get_value(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_tls_set_value(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_init_cs(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_noop_cs(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_event_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_event(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_reset_event(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_mutex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_release_mutex(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_wait_single(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_interlocked_inc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_interlocked_dec(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_interlocked_xchg(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_acp(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_mb_to_wc(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_wc_to_mb(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_drive_type_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_disk_free_space_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_volume_info_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_system_info(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_output_debug_string_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lstrlen_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lstrcpy_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lstrcat_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lstrcmpi_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_is_bad_ptr(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_ret_zero(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_ret_one(Machine&, abi::x86::VmRegs&);
+
+    // advapi32
+    uint32_t adv_reg_open_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_create_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_query_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_set_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_close(Machine&, abi::x86::VmRegs&);
+
+    // user32
+    uint32_t u32_register_class_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_register_class_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_create_window_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_destroy_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_show_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_update_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_peek_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_translate_message(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_dispatch_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_send_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_post_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_post_quit_message(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_client_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_window_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_adjust_window_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_system_metrics(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_async_key_state(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_cursor_pos(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_cursor_pos(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_show_cursor(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_message_box_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_dc(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_release_dc(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_begin_paint(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_end_paint(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_active_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_window_long_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_window_long_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_wsprintf_a(Machine&, abi::x86::VmRegs&);
+
+    // gdi32
+    uint32_t gdi_get_stock_object(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_compat_dc(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_delete_dc(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_dib_section(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_select_object(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_delete_object(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_bit_blt(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_device_caps(Machine&, abi::x86::VmRegs&);
+
+    // winmm
+    uint32_t mm_time_get_time(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_mci_send_command_a(Machine&, abi::x86::VmRegs&);
+
+    // wsock32
+    uint32_t ws_startup(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_cleanup(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_get_last_error(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_socket(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_closesocket(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_bind(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_listen(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_accept(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_connect(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_send(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_recv(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_sendto(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_recvfrom(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_htons(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_htonl(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_inet_addr(Machine&, abi::x86::VmRegs&);
+
+    // DirectDraw / DirectSound COM (win_dx.cc)
+    uint32_t dx_ddraw_create(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_query_interface(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_addref(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_create_clipper(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_create_palette(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_create_surface(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_get_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_get_display_mode(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_restore_display_mode(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_set_coop_level(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_set_display_mode(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_wait_vblank(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_addref(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_blt(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_blt_fast(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_flip(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_get_attached(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_get_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_get_dc(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_release_dc(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_get_desc(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_is_lost(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_lock(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_unlock(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_restore(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_set_clipper(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_set_color_key(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_set_palette(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddp_addref(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddp_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddp_get_entries(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddp_set_entries(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddc_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddc_set_hwnd(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsound_create(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ds_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ds_create_buf(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ds_get_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ds_set_coop(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_get_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_get_pos(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_get_status(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_lock(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_play(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_set_pos(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_set_vol(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_set_pan(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_set_freq(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_stop(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_unlock(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_restore(Machine&, abi::x86::VmRegs&);
+
+    uint32_t com_object_handle(uint32_t this_va) const;
+
+    Vm& _vm;
+    Console& _console;
+    uint8_t* _base = nullptr;
+    uint64_t _arena_size = 0;
+    int _exit_code = 0;
+    uint32_t _last_error = 0;
+    uint32_t _wsa_error = 0;
+    uint64_t _start_ns = 0;
+
+    std::string _exe_dir;
+    std::string _exe_path;
+    std::string _cwd;
+    uint32_t _cmdline_va = 0;
+    uint32_t _env_va = 0;
+    uint32_t _main_hmodule = 0;
+
+    // Thunk & COM vtable bump allocators
+    uint32_t _next_thunk_va = kThunkBaseVa;
+    uint32_t _next_com_va = kComVtableVa;
+    uint32_t _cb_ret_stub_va = 0;
+    uint32_t _def_wndproc_va = 0;
+    std::vector<ThunkEntry> _thunks;
+    std::unordered_map<std::string, uint32_t> _api_by_name; // "dll!func" -> stub_va
+    std::unordered_map<std::string, uint32_t> _api_by_ord;  // "dll@#ord" -> stub_va
+    std::vector<CallbackFrame> _cb_frames;
+
+    // Virtual & heap allocators
+    uint32_t _next_dll_va = kDllRegionVa;
+    uint32_t _next_vm_va = kHeapRegionVa;
+    std::vector<VmBlock> _vm_blocks;
+    std::vector<HeapBlock> _heap_blocks;
+
+    // Modules, TLS, handles, registry
+    std::vector<Module> _modules;
+    std::vector<bool> _tls_used;
+    std::vector<uint32_t> _tls_vals;
+    std::vector<HandleObj> _handles; // index 0 unused; handle = (idx << 2) | 0x100
+    std::unordered_map<std::string, std::unordered_map<std::string, RegValue>> _registry;
+
+    // Windowing, input & messages
+    bool _allow_window = true;
+    bool _allow_sound = true;
+    std::unique_ptr<Window> _window;
+    std::unique_ptr<SoundOut> _sound;
+    bool _sound_started = false;
+    uint64_t _last_audio_ns = 0;
+    Picture _pic{};
+    std::unordered_map<std::string, WinClass> _classes;
+    std::vector<WinMsg> _msg_queue;
+    uint32_t _main_hwnd = 0;
+    int32_t _cursor_x = 320, _cursor_y = 240;
+    uint8_t _key_state[256]{};
+    bool _quit_posted = false;
+    uint32_t _quit_code = 0;
+
+    // DirectDraw & DirectSound COM vtable VAs
+    uint32_t _vt_ddraw = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
+    uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
+    uint32_t _dd_width = 640, _dd_height = 480, _dd_bpp = 8;
+    uint32_t _dd_primary = 0;
+    uint32_t _dd_palette = 0;
+    uint64_t _last_present_ns = 0;
+};
+
+} // namespace vrtl

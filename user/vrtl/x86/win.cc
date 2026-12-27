@@ -1,0 +1,571 @@
+// vrtl: Win32 user-space runtime core (TEB/PEB, thunks, arena allocator, callbacks, dispatch)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "win.h"
+
+#include "hw/x86_regs.h"
+#include "libc/fcntl.h"
+#include "libc/stdio.h"
+#include "libc/string.h"
+#include "libc/time.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+namespace {
+
+uint64_t monotonic_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+} // namespace
+
+Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
+    : _vm(vm), _console(console), _allow_window(allow_window), _allow_sound(allow_sound) {
+    _handles.emplace_back(); // slot 0 reserved (invalid handle)
+}
+
+Win::~Win() {
+    for (size_t i = 1; i < _handles.size(); ++i) {
+        if (_handles[i].kind == HandleKind::kFile && _handles[i].fd >= 0) {
+            ::close(_handles[i].fd);
+            _handles[i].fd = -1;
+        }
+    }
+}
+
+std::string Win::to_lower(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+bool Win::wildcard_match(const char* pat, const char* str) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') ++pat;
+            if (!*pat) return true;
+            for (; *str; ++str) if (wildcard_match(pat, str)) return true;
+            return false;
+        }
+        if (*pat == '?') {
+            if (!*str) return false;
+            ++pat, ++str;
+            continue;
+        }
+        char a = *pat++, b = *str++;
+        if (!b) return false;
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return *str == '\0';
+}
+
+bool Win::is_pe32(const char* path) {
+    if (!path || !*path) return false;
+    const int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return false;
+    uint8_t dos[64]{};
+    const ssize_t n = ::read(fd, dos, sizeof(dos));
+    if (n < 64 || dos[0] != 'M' || dos[1] != 'Z') {
+        ::close(fd);
+        return false;
+    }
+    uint32_t pe_off = 0;
+    memcpy(&pe_off, dos + 0x3C, 4);
+    if (pe_off < 64 || pe_off > (1u << 24)) {
+        ::close(fd);
+        return false;
+    }
+    uint8_t pe[28]{};
+    if (::lseek(fd, static_cast<off_t>(pe_off), SEEK_SET) < 0 || ::read(fd, pe, sizeof(pe)) < 26) {
+        ::close(fd);
+        return false;
+    }
+    ::close(fd);
+    if (pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return false;
+    uint16_t machine = 0, opt_magic = 0;
+    memcpy(&machine, pe + 4, 2);
+    memcpy(&opt_magic, pe + 24, 2);
+    return machine == 0x014Cu && opt_magic == 0x010Bu; // i386 PE32
+}
+
+uint8_t* Win::gptr(uint32_t va, uint32_t len) const {
+    if (!_base || va == 0) return nullptr;
+    if (static_cast<uint64_t>(va) + len > _arena_size) return nullptr;
+    return _base + va;
+}
+
+uint8_t Win::rd8(uint32_t va) const {
+    const uint8_t* p = gptr(va, 1u);
+    return p ? *p : 0u;
+}
+
+uint16_t Win::rd16(uint32_t va) const {
+    const uint8_t* p = gptr(va, 2u);
+    if (!p) return 0u;
+    uint16_t v = 0;
+    memcpy(&v, p, 2u);
+    return v;
+}
+
+uint32_t Win::rd32(uint32_t va) const {
+    const uint8_t* p = gptr(va, 4u);
+    if (!p) return 0u;
+    uint32_t v = 0;
+    memcpy(&v, p, 4u);
+    return v;
+}
+
+void Win::wr8(uint32_t va, uint8_t v) {
+    if (uint8_t* p = gptr(va, 1u)) *p = v;
+}
+
+void Win::wr16(uint32_t va, uint16_t v) {
+    if (uint8_t* p = gptr(va, 2u)) memcpy(p, &v, 2u);
+}
+
+void Win::wr32(uint32_t va, uint32_t v) {
+    if (uint8_t* p = gptr(va, 4u)) memcpy(p, &v, 4u);
+}
+
+std::string Win::read_cstr(uint32_t va, size_t max_len) const {
+    if (!_base || va == 0 || va >= _arena_size) return {};
+    const size_t avail = static_cast<size_t>(_arena_size - va);
+    const size_t lim = avail < max_len ? avail : max_len;
+    const char* s = reinterpret_cast<const char*>(_base + va);
+    size_t len = 0;
+    while (len < lim && s[len] != '\0') ++len;
+    return std::string(s, len);
+}
+
+std::string Win::read_wstr_ascii(uint32_t va, size_t max_chars) const {
+    if (!_base || va == 0 || va >= _arena_size) return {};
+    std::string out;
+    for (size_t i = 0; i < max_chars; ++i) {
+        const uint16_t c = rd16(va + static_cast<uint32_t>(i * 2u));
+        if (c == 0) break;
+        out.push_back(c < 128u ? static_cast<char>(c) : '?');
+    }
+    return out;
+}
+
+uint32_t Win::write_cstr(uint32_t va, uint32_t cap, const std::string& s) {
+    if (!va || !cap) return 0;
+    uint8_t* dst = gptr(va, cap);
+    if (!dst) return 0;
+    const uint32_t n = s.size() < cap - 1u ? static_cast<uint32_t>(s.size()) : cap - 1u;
+    if (n) memcpy(dst, s.data(), n);
+    dst[n] = '\0';
+    return n;
+}
+
+uint32_t Win::write_wstr_ascii(uint32_t va, uint32_t cap_chars, const std::string& s) {
+    if (!va || !cap_chars) return 0;
+    const uint32_t n = s.size() < cap_chars - 1u ? static_cast<uint32_t>(s.size()) : cap_chars - 1u;
+    for (uint32_t i = 0; i < n; ++i) wr16(va + i * 2u, static_cast<uint8_t>(s[i]));
+    wr16(va + n * 2u, 0);
+    return n;
+}
+
+uint32_t Win::arg(const abi::x86::VmRegs& regs, uint32_t index) const {
+    return rd32(static_cast<uint32_t>(regs.rsp) + 4u + index * 4u);
+}
+
+uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
+    if (size == 0) size = 4096u;
+    if (align < 4096u) align = 4096u;
+    const uint32_t aligned_sz = (size + 4095u) & ~4095u;
+    if (prefer_va != 0 && (prefer_va & (align - 1u)) == 0 &&
+        static_cast<uint64_t>(prefer_va) + aligned_sz <= _arena_size) {
+        bool clash = false;
+        for (const VmBlock& b : _vm_blocks) {
+            if (!b.free && prefer_va < b.va + b.size && b.va < prefer_va + aligned_sz) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) {
+            memset(_base + prefer_va, 0, aligned_sz);
+            _vm_blocks.push_back({prefer_va, aligned_sz, false});
+            if (prefer_va >= kHeapRegionVa && prefer_va + aligned_sz > _next_vm_va) _next_vm_va = prefer_va + aligned_sz;
+            return prefer_va;
+        }
+    }
+    // Reuse a freed block if big enough
+    for (VmBlock& b : _vm_blocks) {
+        if (b.free && b.size >= aligned_sz && (b.va & (align - 1u)) == 0) {
+            b.free = false;
+            memset(_base + b.va, 0, aligned_sz);
+            return b.va;
+        }
+    }
+    const uint32_t va = (_next_vm_va + align - 1u) & ~(align - 1u);
+    if (static_cast<uint64_t>(va) + aligned_sz > _arena_size) return 0;
+    _next_vm_va = va + aligned_sz;
+    memset(_base + va, 0, aligned_sz);
+    _vm_blocks.push_back({va, aligned_sz, false});
+    return va;
+}
+
+bool Win::vm_free(uint32_t va) {
+    for (VmBlock& b : _vm_blocks) {
+        if (b.va == va && !b.free) {
+            b.free = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t Win::heap_alloc(uint32_t size, bool zero) {
+    const uint32_t sz = (size == 0 ? 16u : size + 15u) & ~15u;
+    for (HeapBlock& b : _heap_blocks) {
+        if (b.free && b.size >= sz) {
+            b.free = false;
+            if (zero) memset(_base + b.va, 0, b.size);
+            return b.va;
+        }
+    }
+    // Carve new 64 KiB+ chunk from virtual arena
+    const uint32_t chunk = sz > 65536u ? ((sz + 4095u) & ~4095u) : 65536u;
+    const uint32_t base = vm_alloc(0, chunk, 4096u);
+    if (!base) return 0;
+    _heap_blocks.push_back({base, sz, false});
+    if (chunk > sz) _heap_blocks.push_back({base + sz, chunk - sz, true});
+    return base;
+}
+
+uint32_t Win::heap_realloc(uint32_t va, uint32_t new_size, bool zero) {
+    if (!va) return heap_alloc(new_size, zero);
+    const uint32_t old_sz = heap_size(va);
+    if (old_sz >= new_size) return va;
+    const uint32_t nv = heap_alloc(new_size, zero);
+    if (!nv) return 0;
+    if (old_sz) memcpy(_base + nv, _base + va, old_sz);
+    heap_free(va);
+    return nv;
+}
+
+bool Win::heap_free(uint32_t va) {
+    if (!va) return true;
+    for (HeapBlock& b : _heap_blocks) {
+        if (b.va == va && !b.free) {
+            b.free = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t Win::heap_size(uint32_t va) const {
+    for (const HeapBlock& b : _heap_blocks) {
+        if (b.va == va && !b.free) return b.size;
+    }
+    return 0;
+}
+
+uint32_t Win::alloc_handle(HandleObj&& obj) {
+    for (size_t i = 1; i < _handles.size(); ++i) {
+        if (_handles[i].kind == HandleKind::kNone) {
+            _handles[i] = std::move(obj);
+            return static_cast<uint32_t>((i << 2) | 0x100u);
+        }
+    }
+    const size_t idx = _handles.size();
+    _handles.push_back(std::move(obj));
+    return static_cast<uint32_t>((idx << 2) | 0x100u);
+}
+
+Win::HandleObj* Win::get_handle(uint32_t h, HandleKind expect) {
+    if (h < 0x104u || (h & 3u) != 0) return nullptr;
+    const size_t idx = (h - 0x100u) >> 2;
+    if (idx == 0 || idx >= _handles.size() || _handles[idx].kind == HandleKind::kNone) return nullptr;
+    if (expect != HandleKind::kNone && _handles[idx].kind != expect) return nullptr;
+    return &_handles[idx];
+}
+
+bool Win::close_handle(uint32_t h) {
+    HandleObj* o = get_handle(h);
+    if (!o) return false;
+    if (o->kind == HandleKind::kFile && o->fd >= 0) ::close(o->fd);
+    *o = HandleObj{};
+    return true;
+}
+
+uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
+    if (_next_thunk_va + 16u > kThunkLimitVa) return 0;
+    const uint32_t va = _next_thunk_va;
+    _next_thunk_va += 16u;
+    uint8_t* p = _base + va;
+    // B8 <id:u32>   mov eax, id
+    // CD 80         int 0x80
+    // C2 <n*4:u16>  ret n*4   (or C3 ret for cdecl / 0-arg)
+    p[0] = 0xB8u;
+    memcpy(p + 1, &id, 4u);
+    p[5] = 0xCDu;
+    p[6] = 0x80u;
+    if (!is_cdecl && arg_count > 0) {
+        const uint16_t pop = static_cast<uint16_t>(arg_count * 4u);
+        p[7] = 0xC2u;
+        memcpy(p + 8, &pop, 2u);
+        memset(p + 10, 0x90, 6u);
+    } else {
+        p[7] = 0xC3u;
+        memset(p + 8, 0x90, 8u);
+    }
+    return va;
+}
+
+uint32_t Win::register_api(const char* dll, const char* name, uint16_t ordinal, uint8_t arg_count, ApiFn fn, bool is_cdecl) {
+    const uint32_t id = static_cast<uint32_t>(_thunks.size());
+    const uint32_t stub = emit_thunk_stub(id, arg_count, is_cdecl);
+    if (!stub) return 0;
+    const std::string dl = to_lower(dll);
+    _thunks.push_back({dl, name ? name : "", ordinal, arg_count, is_cdecl, stub, fn});
+    if (name && *name) _api_by_name[dl + "!" + name] = stub;
+    if (ordinal != 0) _api_by_ord[dl + "#" + std::to_string(ordinal)] = stub;
+    return stub;
+}
+
+uint32_t Win::register_com_method(const char* label, uint8_t arg_count, ApiFn fn) {
+    const uint32_t id = static_cast<uint32_t>(_thunks.size());
+    const uint32_t stub = emit_thunk_stub(id, arg_count, false);
+    if (!stub) return 0;
+    _thunks.push_back({"com", label ? label : "", 0, arg_count, false, stub, fn});
+    return stub;
+}
+
+uint32_t Win::alloc_com_vtable(const std::vector<uint32_t>& method_stubs) {
+    const uint32_t bytes = static_cast<uint32_t>(method_stubs.size() * 4u);
+    if (_next_com_va + bytes > kComVtableLim) return 0;
+    const uint32_t va = _next_com_va;
+    _next_com_va += (bytes + 15u) & ~15u;
+    for (size_t i = 0; i < method_stubs.size(); ++i) wr32(va + static_cast<uint32_t>(i * 4u), method_stubs[i]);
+    return va;
+}
+
+uint32_t Win::resolve_api(const std::string& dll_lower, const std::string& name, uint16_t ordinal, bool allow_stub) {
+    if (!name.empty()) {
+        const auto it = _api_by_name.find(dll_lower + "!" + name);
+        if (it != _api_by_name.end()) return it->second;
+    }
+    if (ordinal != 0) {
+        const auto it = _api_by_ord.find(dll_lower + "#" + std::to_string(ordinal));
+        if (it != _api_by_ord.end()) return it->second;
+    }
+    if (!allow_stub) return 0;
+    // Generate a logged fallback stub (0-pop cdecl safe fallback; prints first call for quick bring-up diagnostics)
+    const std::string label = name.empty() ? ("#" + std::to_string(ordinal)) : name;
+    return register_api(dll_lower.c_str(), name.empty() ? nullptr : name.c_str(), ordinal, 0, &Win::api_unimplemented, true);
+}
+
+uint32_t Win::api_unimplemented(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t id = static_cast<uint32_t>(regs.rax);
+    if (id < _thunks.size()) {
+        fprintf(stderr, "vrtl[win]: stub %s!%s (ord %u) -> 0\n",
+                _thunks[id].dll.c_str(), _thunks[id].name.c_str(), static_cast<unsigned>(_thunks[id].ordinal));
+    }
+    return 0;
+}
+
+void Win::invoke_callback(abi::x86::VmRegs& regs, uint32_t fn_va, const uint32_t* args, uint32_t n_args, bool preserve_eax) {
+    if (!fn_va) return;
+    _cb_frames.push_back({static_cast<uint32_t>(regs.rip), static_cast<uint32_t>(regs.rsp), static_cast<uint32_t>(regs.rax), preserve_eax});
+    uint32_t sp = static_cast<uint32_t>(regs.rsp);
+    for (uint32_t i = n_args; i-- > 0;) {
+        sp -= 4u;
+        wr32(sp, args[i]);
+    }
+    sp -= 4u;
+    wr32(sp, _cb_ret_stub_va);
+    regs.rsp = sp;
+    regs.rip = fn_va;
+}
+
+uint32_t Win::tick_ms() const {
+    return static_cast<uint32_t>((monotonic_ns() - _start_ns) / 1'000'000ull);
+}
+
+uint64_t Win::qpc_now() const {
+    return (monotonic_ns() - _start_ns) / 1000ull; // 1 MHz monotonic ticks
+}
+
+void Win::set_last_error(uint32_t err) {
+    _last_error = err;
+    wr32(kTebVa + 0x34u, err); // TEB.LastErrorValue
+}
+
+bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
+    if ((sel & 0xFFFCu) == (kFsSel & 0xFFFCu)) {
+        out = abi::x86::VmSeg{sel, hw::kSegData32, 0x00000FFFu, kTebVa};
+        return true;
+    }
+    return false;
+}
+
+bool Win::start(Machine& machine, const char* path, int argc, char* const* argv) {
+    _base = _vm.ram_at(0, _vm.ram_size());
+    _arena_size = _vm.ram_size();
+    if (!_base || _arena_size < (16u << 20)) {
+        fprintf(stderr, "vrtl[win]: need at least 16 MiB RAM arena\n");
+        return false;
+    }
+    memset(_base, 0, _arena_size);
+    _start_ns = monotonic_ns();
+    _exe_path = path;
+    const size_t slash = _exe_path.find_last_of('/');
+    _exe_dir = slash == std::string::npos ? "." : _exe_path.substr(0, slash);
+    char cwd_buf[512]{};
+    _cwd = ::getcwd(cwd_buf, sizeof(cwd_buf)) ? cwd_buf : ".";
+
+    // Emit callback return sentinel stub:
+    //   89 C1              mov ecx, eax    (preserve callback return value in ECX)
+    //   B8 FF FF FF 00     mov eax, kApiCallbackReturn
+    //   CD 80              int 0x80
+    _cb_ret_stub_va = _next_thunk_va;
+    _next_thunk_va += 16u;
+    {
+        uint8_t* p = _base + _cb_ret_stub_va;
+        p[0] = 0x89u; p[1] = 0xC1u;
+        p[2] = 0xB8u;
+        const uint32_t id = kApiCallbackReturn;
+        memcpy(p + 3, &id, 4u);
+        p[7] = 0xCDu; p[8] = 0x80u;
+    }
+
+    // Build command line and environment block in kProcDataVa
+    std::string cmdline;
+    for (int i = 0; i < argc; ++i) {
+        if (i) cmdline.push_back(' ');
+        if (argv[i]) cmdline += argv[i];
+    }
+    if (cmdline.empty()) cmdline = path;
+    _cmdline_va = kProcDataVa;
+    write_cstr(_cmdline_va, 2048u, cmdline);
+
+    _env_va = kProcDataVa + 0x1000u;
+    const char* env_init = "PATH=C:\\WINDOWS;C:\\WINDOWS\\SYSTEM\0WINDIR=C:\\WINDOWS\0TEMP=C:\\TEMP\0\0";
+    memcpy(_base + _env_va, env_init, 69u);
+
+    // Initialize TEB (0x00010000) & PEB (0x00011000)
+    wr32(kTebVa + 0x00u, 0xFFFFFFFFu); // ExceptionList (SEH end)
+    wr32(kTebVa + 0x04u, kStackTopVa); // StackBase
+    wr32(kTebVa + 0x08u, kStackBaseVa);// StackLimit
+    wr32(kTebVa + 0x18u, kTebVa);      // NtTib.Self
+    wr32(kTebVa + 0x20u, 1000u);       // ClientId.UniqueProcess
+    wr32(kTebVa + 0x24u, 1001u);       // ClientId.UniqueThread
+    wr32(kTebVa + 0x30u, kPebVa);      // ProcessEnvironmentBlock
+    wr32(kTebVa + 0x34u, 0u);          // LastErrorValue
+    wr32(kPebVa + 0x18u, 0x00010001u); // ProcessHeap
+
+    // Reserve built-in system DLLs as virtual modules
+    static constexpr const char* kBuiltins[] = {
+        "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
+        "winmm.dll", "wsock32.dll", "ws2_32.dll", "ddraw.dll",
+        "dsound.dll", "dinput.dll", "ole32.dll", "shell32.dll", "version.dll", "comctl32.dll",
+    };
+    uint32_t fake_base = 0x70000000u;
+    for (const char* b : kBuiltins) {
+        Module m;
+        m.name = b;
+        m.base = fake_base;
+        m.image_size = 0x10000u;
+        m.builtin = true;
+        m.dll_main_done = true;
+        _modules.push_back(std::move(m));
+        fake_base += 0x00100000u;
+    }
+
+    // Register all built-in Win32 & DirectX APIs
+    register_kernel32();
+    register_advapi32();
+    register_user32();
+    register_gdi32();
+    register_winmm();
+    register_wsock32();
+    register_dx();
+
+    // Load the main PE32 executable (and any guest DLLs it imports, e.g. Storm.dll)
+    std::string exe_base_name = slash == std::string::npos ? _exe_path : _exe_path.substr(slash + 1u);
+    std::vector<uint32_t> init_dlls;
+    _main_hmodule = load_pe_module(_exe_path, to_lower(exe_base_name), true, &init_dlls);
+    if (!_main_hmodule) {
+        fprintf(stderr, "vrtl[win]: failed to load PE32 image %s\n", path);
+        return false;
+    }
+    wr32(kPebVa + 0x08u, _main_hmodule); // PEB.ImageBaseAddress
+
+    Module* main_mod = find_module_by_handle(_main_hmodule);
+    if (!main_mod || !main_mod->entry_va) {
+        fprintf(stderr, "vrtl[win]: %s has no entry point\n", path);
+        return false;
+    }
+
+    // Set initial 32-bit x86 protected-mode CPU state with FS -> TEB
+    abi::x86::VmRegs r{};
+    r.rip = main_mod->entry_va;
+    r.rsp = kStackTopVa;
+    r.rflags = hw::kEflagsFixed | hw::kEflagsIf;
+    r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne;
+    r.cr4 = hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
+    r.cs = {kCsSel, hw::kSegCode32, 0xFFFFFFFFu, 0};
+    r.ds = r.es = r.ss = r.gs = {kDsSel, hw::kSegData32, 0xFFFFFFFFu, 0};
+    r.fs = {kFsSel, hw::kSegData32, 0x00000FFFu, kTebVa};
+
+    // Chain guest DLL DllMain(hMod, DLL_PROCESS_ATTACH=1, 0) calls ahead of EXE entry point!
+    for (size_t i = init_dlls.size(); i-- > 0;) {
+        Module* dm = find_module_by_handle(init_dlls[i]);
+        if (dm && dm->entry_va && !dm->dll_main_done) {
+            dm->dll_main_done = true;
+            const uint32_t args[3] = {dm->base, 1u /* DLL_PROCESS_ATTACH */, 0u};
+            invoke_callback(r, dm->entry_va, args, 3u, true);
+        }
+    }
+
+    if (_allow_window && Window::possible(_vm.ring())) {
+        _window = std::make_unique<Window>(_vm.ring(), exe_base_name.c_str());
+    }
+    if (_allow_sound && SoundOut::available()) {
+        _sound = std::make_unique<SoundOut>(_vm.ring());
+    }
+
+    return machine.cpu(0).set_regs(r);
+}
+
+bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/) {
+    const uint32_t id = static_cast<uint32_t>(regs.rax);
+    if (id == kApiCallbackReturn) {
+        if (_cb_frames.empty()) {
+            machine.stop(Machine::Stop::kPowerOff);
+            return false;
+        }
+        const CallbackFrame f = _cb_frames.back();
+        _cb_frames.pop_back();
+        regs.rip = f.saved_rip;
+        regs.rsp = f.saved_rsp;
+        regs.rax = f.preserve_eax ? f.saved_eax : static_cast<uint32_t>(regs.rcx);
+        return true;
+    }
+    if (id >= _thunks.size() || !_thunks[id].fn) {
+        fprintf(stderr, "vrtl[win]: invalid API thunk id=%u at rip=0x%x\n", id, static_cast<uint32_t>(regs.rip));
+        machine.stop(Machine::Stop::kError);
+        return false;
+    }
+    const size_t depth_before = _cb_frames.size();
+    const uint32_t ret = (this->*_thunks[id].fn)(machine, regs);
+    // If the handler pushed a guest callback (e.g. DispatchMessageA -> WndProc), do not overwrite its rip/rax!
+    if (_cb_frames.size() == depth_before) {
+        regs.rax = ret;
+    }
+    if (machine.stopped()) return false;
+    return true;
+}
+
+} // namespace vrtl

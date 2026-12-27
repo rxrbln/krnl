@@ -16,6 +16,7 @@
 #include "virtio_vsock.h"
 #include "term_screen.h"
 #include "vga_screen.h"
+#include "win.h"
 
 #include "libc/signal.h"
 #include "libc/stdio.h"
@@ -31,7 +32,7 @@ int usage(FILE* to) {
           "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
           "       vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, a Linux x86/x86-64 ELF binary,\n"
-          "a DOS program whose drive C is the current directory, or a program of a container image (see vrtl run --help).\n"
+          "a Win32 PE32 executable, a DOS program whose drive C is the current directory, or a program of a container image (see vrtl run --help).\n"
           "Ctrl-A x ends it.\n"
           "  -m, --memory MIB\n"
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux x86/x86-64 ELFs\n"
@@ -181,6 +182,19 @@ extern "C" int main(int argc, char** argv) {
             const Machine::Stop stop = machine.run();
             if (stop == Machine::Stop::kPowerOff) return linux_user.exit_code();
             fprintf(stderr, "vrtl: program %s\n", Machine::stop_name(stop));
+            return 1;
+        }
+        if (!boot_mbr && Win::is_pe32(argv[optind])) {
+            const unsigned long win_mib = custom_mib ? mib : 64ul;
+            if (!vm.create_software(static_cast<uint64_t>(win_mib) << 20, true)) return 1;
+            PciBus none;
+            Win win(vm, console, window, spec.sound);
+            Machine machine(vm, console, none, &win);
+            machine.translate(jit);
+            if (!win.start(machine, argv[optind], argc - optind, argv + optind)) return 1;
+            const Machine::Stop stop = machine.run();
+            if (stop == Machine::Stop::kPowerOff) return win.exit_code();
+            fprintf(stderr, "vrtl: win32 program %s\n", Machine::stop_name(stop));
             return 1;
         }
         // Default DOS RAM to 32 MiB (plenty for DOS/DPMI and keeps 32-bit multi-context JIT chaining active).
