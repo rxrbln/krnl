@@ -327,20 +327,16 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
                 uint64_t target = _vga.retrace_edge(now);
                 const uint64_t next_t = next_tick_ns();
                 if (next_t < target) target = next_t;
-                // Do not break for _next_frame while spinning for VRetrace (!retrace): let the guest
-                // reach VRetrace and write its 0x3C0/0x13 pel pan before presenting the frame.
-                const uint64_t frame_limit = (!retrace && _next_frame != kNever) ? _next_frame + kFrameNs : _next_frame;
-                if (frame_limit < target) target = frame_limit;
-                if (now >= next_t || now >= frame_limit) {
+                if (_next_frame < target) target = _next_frame;
+                if (now >= next_t || now >= _next_frame) {
                     _vga_poll_break = true;
                     _vga_poll_count = 0;
-                } else if (target > now + 11'000'000u) {
-                    // Only sleep with coarse 10 ms poll() when well clear of the VRetrace edge.
-                    const uint64_t ms = (target - now - 10'000'000u) / 1'000'000u;
+                } else if (target > now + 1'500'000u) {
+                    const uint64_t ms = (target - now - 500'000u) / 1'000'000u;
                     poll(nullptr, 0, static_cast<int>(ms > 10u ? 10u : ms));
                     _vga_poll_count = 0;
                     const uint64_t after = now_ns();
-                    if (after >= next_t || after >= frame_limit) _vga_poll_break = true;
+                    if (after >= next_t || after >= _next_frame) _vga_poll_break = true;
                 } else if (target > now + 200'000u && (_vga_poll_count & 31u) == 0u) {
                     usleep(0);
                 }
@@ -385,8 +381,9 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (Vga::has(port)) {
-        const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
-        _vga.io(port, in, v, now);
+        const bool need_now = (in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst))) ||
+                              (!in && (port == kVgaCrtcData || port == kVgaCrtcData - (kVgaColorFirst - kVgaFirst) || port == kVgaAttrIndex));
+        _vga.io(port, in, v, need_now ? now_ns() : 0);
         return true;
     }
     if (_sound && Sb16::has(port)) {

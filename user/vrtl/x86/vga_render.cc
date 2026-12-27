@@ -43,7 +43,7 @@ Vga::Row Vga::row(uint32_t y, uint32_t step, uint32_t scans) const {
     const bool split = line > compare;
     const uint32_t n = split ? (line - compare - 1u) / step : y + (_latched_preset & 0x1Fu) % scans;
     const bool pans = !split || !(_attr[kVgaAttrMode] & kVgaAttrPanTop);
-    return {(split ? 0 : _latched_start) + (pans ? (_latched_preset >> 5 & 3u) : 0) + n / scans * _crtc[kVgaCrtcOffset] * 2u, n % scans, pans ? _attr[kVgaAttrPan] & 15u : 0};
+    return {(split ? 0 : _latched_start) + (pans ? (_latched_preset >> 5 & 3u) : 0) + n / scans * _crtc[kVgaCrtcOffset] * 2u, n % scans, pans ? _latched_pan & 15u : 0};
 }
 
 // The CGA's memory: even and odd lines apart, two pixels or one in a bit pair
@@ -221,10 +221,13 @@ uint64_t Vga::reg_fingerprint() const {
     crtc_eff[kVgaCrtcPreset] = _latched_preset;
     crtc_eff[kVgaCrtcStartHigh] = static_cast<uint8_t>(_latched_start >> 8);
     crtc_eff[kVgaCrtcStartLow] = static_cast<uint8_t>(_latched_start);
+    uint8_t attr_eff[kVgaAttrRegs];
+    __builtin_memcpy(attr_eff, _attr, sizeof(attr_eff));
+    attr_eff[kVgaAttrPan] = _latched_pan;
     h = mix_bytes(h, _seq, sizeof(_seq));
     h = mix_bytes(h, crtc_eff, sizeof(crtc_eff));
     h = mix_bytes(h, _gc, sizeof(_gc));
-    h = mix_bytes(h, _attr, sizeof(_attr));
+    h = mix_bytes(h, attr_eff, sizeof(attr_eff));
     h = mix_bytes(h, _dac, sizeof(_dac));
     const uint32_t meta[4] = {_dac_mask, _dac_bits, _latched_start >> 16, _bank};
     return mix_bytes(h, meta, sizeof(meta));

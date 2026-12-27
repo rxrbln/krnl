@@ -134,6 +134,7 @@ private:
     Beam beam() const;
     void update_beam();
     void sync_latch() const;
+    void commit_pending() const;
     uint32_t advance_beam(uint64_t now) const;
     uint8_t status(uint64_t now) const;
     void set_vertical(uint32_t lines);
@@ -156,9 +157,10 @@ private:
     mutable bool _dac_dirty = true;
     Direct _direct{};
     Beam _beam{};
-    mutable uint32_t _latched_start = 0;
-    mutable uint8_t _latched_preset = 0;
-    mutable uint64_t _frame_base = 0, _frame_index = 0;
+    mutable uint32_t _latched_start = 0, _pending_start = 0;
+    mutable uint8_t _latched_preset = 0, _pending_preset = 0, _latched_pan = 0;
+    mutable bool _vblank_pending = false;
+    mutable uint64_t _frame_base = 0, _frame_index = 0, _crtc_hi_ns = 0;
     mutable uint64_t _latched_frame = ~0ull, _retrace_seen_frame = ~0ull, _poll_frame = ~0ull;
     mutable uint64_t _retrace_hold_until = 0;
     mutable bool _poll_before_retrace = false;
