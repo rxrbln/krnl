@@ -199,6 +199,7 @@ enum SwapOp : uint32_t {
 enum CapOp : uint32_t {
     kCapMint    = 0, // Mint capability fd: aux[0] = 64-bit tag, aux[1] = 32-bit rights -> local fd
     kCapInspect = 1, // Inspect own minted cap fd: handle = fd, addr = uint64_t* out_tag -> rights (or kErrPerm/kErrBadFd)
+    kCapDerive  = 2, // Derive attenuated cap fd: handle = fd, aux[1] = rights_mask -> new local fd with rights & mask
 };
 
 enum KexecOp : uint32_t {

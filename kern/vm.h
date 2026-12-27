@@ -27,6 +27,23 @@ struct Vma {
     hal::VirtAddr start;     // inclusive page-aligned VA
     hal::VirtAddr end;       // exclusive page-aligned VA
     bool writable_file = false;
+    hal::VirtAddr mapped_lo = ~hal::VirtAddr{0}; // lowest VA ever mapped in [start, end)
+    hal::VirtAddr mapped_hi = 0;                 // exclusive highest VA ever mapped
+
+    void note_mapped(hal::VirtAddr lo, hal::VirtAddr hi) {
+        if (lo >= hi) return;
+        if (lo < mapped_lo) mapped_lo = lo;
+        if (hi > mapped_hi) mapped_hi = hi;
+    }
+    bool has_mapped() const { return mapped_lo < mapped_hi; }
+    void clamp_mapped() {
+        if (mapped_lo < start) mapped_lo = start;
+        if (mapped_hi > end) mapped_hi = end;
+        if (mapped_lo >= mapped_hi) {
+            mapped_lo = ~hal::VirtAddr{0};
+            mapped_hi = 0;
+        }
+    }
 };
 
 // A process's reference to one SHM object: a mapping, the creator/DMA pin reference, or both.
@@ -111,11 +128,13 @@ public:
         while (idx + 1u < vmas.size() && can_merge(vmas[idx], vmas[idx + 1u])) {
             vmas[idx].end = vmas[idx + 1u].end;
             vmas[idx].has_guard = vmas[idx + 1u].has_guard;
+            if (vmas[idx + 1u].has_mapped()) vmas[idx].note_mapped(vmas[idx + 1u].mapped_lo, vmas[idx + 1u].mapped_hi);
             vmas.erase(idx + 1u);
         }
         while (idx > 0u && can_merge(vmas[idx - 1u], vmas[idx])) {
             vmas[idx - 1u].end = vmas[idx].end;
             vmas[idx - 1u].has_guard = vmas[idx].has_guard;
+            if (vmas[idx].has_mapped()) vmas[idx - 1u].note_mapped(vmas[idx].mapped_lo, vmas[idx].mapped_hi);
             vmas.erase(idx);
             --idx;
         }

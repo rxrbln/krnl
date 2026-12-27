@@ -102,11 +102,11 @@ constexpr Fixed kDevFiles[] = {
     {"rtc", FdKind::kDevRtc, kChr | 0644},
     {"ticks", FdKind::kTicks, kReg | 0444},
     {"time", FdKind::kDevTime, kReg | 0444},
-    {"pci", FdKind::kDevPci, kReg | 0644, has_pci},
-    {"isa", FdKind::kDevIsa, kReg | 0444, has_isa},
-    {"acpi", FdKind::kDevAcpi, kReg | 0444, has_acpi},
-    {"iommu", FdKind::kDevIommu, kReg | 0444, has_iommu},
-    {"remote", FdKind::kRemote, kReg | 0444, has_core1},
+    {"pci", FdKind::kDevPci, kReg | 0600, has_pci},
+    {"isa", FdKind::kDevIsa, kReg | 0400, has_isa},
+    {"acpi", FdKind::kDevAcpi, kReg | 0400, has_acpi},
+    {"iommu", FdKind::kDevIommu, kReg | 0400, has_iommu},
+    {"remote", FdKind::kRemote, kReg | 0400, has_core1},
 };
 
 constexpr Fixed kProcFiles[] = {

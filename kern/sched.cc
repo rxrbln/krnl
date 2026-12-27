@@ -1007,7 +1007,7 @@ void schedule_next() {
         if (!rt_pending && !expired && g_handoff_target < g_task_count) {
             const size_t target = g_handoff_target;
             bool queue_pressure = false;
-            for (size_t i = 0; i < 8 && i < g_services.size(); ++i) {
+            for (size_t i = 0; i < g_services.size(); ++i) {
                 if (g_services[i].active &&
                     g_services[i].used() >= kServiceQueueMin / 2) {
                     queue_pressure = true;
@@ -1204,10 +1204,13 @@ void free_task_vmas(Task& t, hal::AspaceId aspace) {
         defer_n = 0;
     };
     for (const Vma& v : t.vm.vmas) {
-        for (hal::VirtAddr va = v.start; va < v.end;) {
+        if (!v.has_mapped()) continue;
+        const hal::VirtAddr lo = v.mapped_lo > v.start ? v.mapped_lo : v.start;
+        const hal::VirtAddr hi = v.mapped_hi < v.end ? v.mapped_hi : v.end;
+        for (hal::VirtAddr va = lo; va < hi;) {
             hal::PhysAddr pa = 0;
             uint32_t hflags = 0;
-            if (g_hal->aspace_map_huge && (va & (kHugePageSize - 1u)) == 0 && v.end - va >= kHugePageSize &&
+            if (g_hal->aspace_map_huge && (va & (kHugePageSize - 1u)) == 0 && hi - va >= kHugePageSize &&
                 g_hal->aspace_query_page(aspace, va, &pa, &hflags) && (hflags & hal::kMapHuge) != 0 && pa != 0) {
                 g_hal->aspace_map_huge(aspace, va, 0, 0);
                 tlb_shootdown_broadcast(aspace);
@@ -1250,6 +1253,7 @@ void reap_task(Task& child) {
     for (size_t s = 0; s < g_services.size(); ++s) {
         if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kNoTask;
     }
+    shm_revoke_slot(slot);
     release_task_strings(child);
     wake_pollers(child.pollers, kPollAny);
     child.set_state(TaskState::kUnused);
@@ -1342,7 +1346,7 @@ hal::VirtAddr aslr_pie_bias(const hal::BootInfo& boot, uint32_t fallback_id) {
     uint64_t span = 0;
     if (sizeof(hal::VirtAddr) >= 8u && boot.user_vsize >= (1ULL << 30)) {
         span = boot.user_vsize / 8u;
-        if (span > (256ULL << 20)) span = 256ULL << 20;
+        if (span > (16ULL << 30)) span = 16ULL << 30;
     } else {
         span = boot.user_vsize / 16u;
         if (span > (16ULL << 20)) span = 16ULL << 20;
@@ -1360,7 +1364,7 @@ hal::VirtAddr aslr_interp_bias(const hal::BootInfo& boot, hal::VirtAddr min_va) 
     if (limit <= min_va + 0x400000u) return min_va;
     uint64_t span = (limit - min_va - 0x400000u) / 4u;
     const uint64_t cap = (sizeof(hal::VirtAddr) >= 8u && boot.user_vsize >= (1ULL << 30))
-        ? (32ULL << 20) : (2ULL << 20);
+        ? (4ULL << 30) : (2ULL << 20);
     if (span > cap) span = cap;
     const uint64_t slots = span / page;
     if (slots <= 1u) return min_va;
@@ -1375,7 +1379,7 @@ hal::VirtAddr aslr_mmap_base(hal::VirtAddr base) {
     // Leave at least half of remaining user VA space for large contiguous mappings.
     uint64_t span = (limit - base) / 4u;
     const uint64_t cap = (sizeof(hal::VirtAddr) >= 8u && g_boot->user_vsize >= (1ULL << 30))
-        ? (256ULL << 20) : (8ULL << 20);
+        ? (32ULL << 30) : (8ULL << 20);
     if (span > cap) span = cap;
     const uint64_t slots = span / page;
     if (slots <= 1u) return base;
@@ -1385,7 +1389,7 @@ hal::VirtAddr aslr_mmap_base(hal::VirtAddr base) {
 size_t aslr_stack_jitter(size_t reserve, size_t frame) {
     if (!g_aslr_enabled || reserve <= frame * 2u + 4096u) return 0;
     size_t max_jitter = reserve / 8u;
-    const size_t cap = (sizeof(hal::VirtAddr) >= 8u) ? (256u * 1024u) : (64u * 1024u);
+    const size_t cap = (sizeof(hal::VirtAddr) >= 8u) ? (16u * 1024u * 1024u) : (64u * 1024u);
     if (max_jitter > cap) max_jitter = cap;
     if (frame + max_jitter > reserve / 2u) max_jitter = reserve / 2u - frame;
     max_jitter &= ~static_cast<size_t>(15u);
@@ -1630,7 +1634,7 @@ struct DynamicElfStage {
     bool alloc_and_copy(hal::VirtAddr user_va, size_t len) {
         if (len < 52) return false;
         pages = (len + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize;
-        if (pages == 0 || pages > g_pmm.free_pages()) { pages = 0; return false; }
+        if (pages == 0 || !g_pmm.can_spare(pages)) { pages = 0; return false; }
         pa = g_pmm.alloc_contiguous(pages);
         if (pa == 0) { pages = 0; return false; }
         data = reinterpret_cast<uint8_t*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
@@ -1846,6 +1850,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         kern_lock_release();
         const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
         kern_lock_acquire();
+        if (caller->ending) return abi::kErrReset;
         if (!staged) {
             return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
@@ -2143,7 +2148,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return sqe.aux[1] == 0 || copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &c.exit_signal, sizeof(c.exit_signal));
     };
     auto can_wait = [&](const Task& c) -> bool {
-        return ((t->caps & kCapSuper) != 0) || (c.parent_tid == t->pid) || (c.uid == t->uid);
+        return ((t->caps & kCapSuper) != 0) || (c.parent_tid == t->pid);
     };
     if ((sqe.op_flags & abi::kWaitPeek) && (!target_id || !(sqe.op_flags & abi::kWaitNoHang))) return abi::kErrInval;
     if (target_id == 0) {
@@ -2431,65 +2436,73 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 
     // Clone VMA table (zero-copy MAP_SHARED / RO, CoW for writable private resident pages).
     if (g_hal->aspace_query_page != nullptr) {
-        if (!child.vm.vmas.reserve(parent->vm.vmas.size())) {
-            reap_task(child);
-            return fork_failed("list of mappings", *parent);
-        }
-        for (Vma& pv : parent->vm.vmas) {
-            Vma* cv = child.vm.vmas.push_back(pv);
-            const bool is_shared = (pv.flags & kPageFlagShared) != 0;
-            const uint32_t mflags = static_cast<uint32_t>(pv.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
-            const bool make_cow = !is_shared && ((mflags & hal::kMapWrite) != 0);
-            if (make_cow) {
-                pv.flags |= kPageFlagCow;
-                cv->flags |= kPageFlagCow;
+        const char* clone_err = nullptr;
+        {
+            kern::SpinLockGuard mm_guard(parent->mm_lock);
+            if (!child.vm.vmas.reserve(parent->vm.vmas.size())) {
+                clone_err = "list of mappings";
             }
-            const uint32_t hw_flags = mflags == 0
-                ? (g_hal->prot_none_supported ? hal::kMapProtNone : 0u)
-                : (make_cow ? (mflags & ~hal::kMapWrite) : mflags);
-            for (hal::VirtAddr va = pv.start; va < pv.end;) {
-                hal::PhysAddr pa = 0;
-                uint32_t pflags = 0;
-                if (g_hal->aspace_map_huge && (va & (kHugePageSize - 1u)) == 0 && pv.end - va >= kHugePageSize &&
-                    g_hal->aspace_query_page(parent->aspace, va, &pa, &pflags) && (pflags & hal::kMapHuge) != 0 && pa != 0) {
-                    size_t retained = 0;
-                    for (; retained < kHugePages; ++retained) {
-                        if (!g_pmm.retain_page(pa + static_cast<hal::PhysAddr>(retained) * page_sz)) break;
-                    }
-                    if (retained < kHugePages) {
-                        for (size_t u = 0; u < retained; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
-                        reap_task(child);
-                        return fork_failed("mapped huge page", *parent);
-                    }
-                    if (!g_hal->aspace_map_huge(aspace, va, pa, hw_flags)) {
-                        for (size_t u = 0; u < kHugePages; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
-                        reap_task(child);
-                        return fork_failed("map mapped huge page", *parent);
-                    }
-                    if (make_cow) g_hal->aspace_map_huge(parent->aspace, va, pa, hw_flags);
-                    va += kHugePageSize;
-                    continue;
+            for (size_t pvi = 0; !clone_err && pvi < parent->vm.vmas.size(); ++pvi) {
+                Vma& pv = parent->vm.vmas[pvi];
+                Vma* cv = child.vm.vmas.push_back(pv);
+                const bool is_shared = (pv.flags & kPageFlagShared) != 0;
+                const uint32_t mflags = static_cast<uint32_t>(pv.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+                const bool make_cow = !is_shared && ((mflags & hal::kMapWrite) != 0);
+                if (make_cow) {
+                    pv.flags |= kPageFlagCow;
+                    cv->flags |= kPageFlagCow;
                 }
-                if (g_hal->aspace_query_page(parent->aspace, va, &pa, nullptr) && pa != 0) {
-                    if (!g_pmm.retain_page(pa)) {
-                        reap_task(child);
-                        return fork_failed("mapped page", *parent);
+                const uint32_t hw_flags = mflags == 0
+                    ? (g_hal->prot_none_supported ? hal::kMapProtNone : 0u)
+                    : (make_cow ? (mflags & ~hal::kMapWrite) : mflags);
+                if (!pv.has_mapped()) continue;
+                const hal::VirtAddr scan_lo = pv.mapped_lo > pv.start ? pv.mapped_lo : pv.start;
+                const hal::VirtAddr scan_hi = pv.mapped_hi < pv.end ? pv.mapped_hi : pv.end;
+                for (hal::VirtAddr va = scan_lo; va < scan_hi;) {
+                    hal::PhysAddr pa = 0;
+                    uint32_t pflags = 0;
+                    if (g_hal->aspace_map_huge && (va & (kHugePageSize - 1u)) == 0 && scan_hi - va >= kHugePageSize &&
+                        g_hal->aspace_query_page(parent->aspace, va, &pa, &pflags) && (pflags & hal::kMapHuge) != 0 && pa != 0) {
+                        size_t retained = 0;
+                        for (; retained < kHugePages; ++retained) {
+                            if (!g_pmm.retain_page(pa + static_cast<hal::PhysAddr>(retained) * page_sz)) break;
+                        }
+                        if (retained < kHugePages) {
+                            for (size_t u = 0; u < retained; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
+                            clone_err = "mapped huge page";
+                            break;
+                        }
+                        if (!g_hal->aspace_map_huge(aspace, va, pa, hw_flags)) {
+                            for (size_t u = 0; u < kHugePages; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
+                            clone_err = "map mapped huge page";
+                            break;
+                        }
+                        if (make_cow) g_hal->aspace_map_huge(parent->aspace, va, pa, hw_flags);
+                        va += kHugePageSize;
+                        continue;
                     }
-                    if (!g_hal->aspace_map_page(aspace, va, pa, hw_flags)) {
-                        g_pmm.free_page(pa);
-                        reap_task(child);
-                        return fork_failed("map mapped page", *parent);
+                    if (g_hal->aspace_query_page(parent->aspace, va, &pa, nullptr) && pa != 0) {
+                        if (!g_pmm.retain_page(pa)) {
+                            clone_err = "mapped page";
+                            break;
+                        }
+                        if (!g_hal->aspace_map_page(aspace, va, pa, hw_flags)) {
+                            g_pmm.free_page(pa);
+                            clone_err = "map mapped page";
+                            break;
+                        }
+                        if (make_cow) {
+                            g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags);
+                        }
                     }
-                    if (make_cow) {
-                        g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags);
-                    }
+                    va += page_sz;
                 }
-                va += page_sz;
             }
+            if (!clone_err && !swap_clone_vmas(*parent, child)) clone_err = "swapped pages";
         }
-        if (!swap_clone_vmas(*parent, child)) {
+        if (clone_err) {
             reap_task(child);
-            return fork_failed("swapped pages", *parent);
+            return fork_failed(clone_err, *parent);
         }
     }
     // The result is written to the child's ring; that of a thread is in anonymous memory.
@@ -2554,6 +2567,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         kern_lock_release();
         const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
         kern_lock_acquire();
+        if (t->ending) return abi::kErrReset;
         if (!staged) {
             return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
@@ -2917,9 +2931,13 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
                    (sqe.op_flags == abi::kClockRead || sqe.op_flags == abi::kClockRealtime) &&
                    sqe.addr != 0u && g_hal->timer_now && g_boot->timer_freq_hz != 0) {
             abi::ClockTime ct{};
-            timer_to_timespec(g_hal->timer_now(), &ct.sec, &ct.nsec);
             if (sqe.op_flags == abi::kClockRealtime) {
-                ct.sec += __atomic_load_n(&g_rtc_base_secs, __ATOMIC_ACQUIRE);
+                const uint64_t rtc = __atomic_load_n(&g_rtc_base_secs, __ATOMIC_ACQUIRE);
+                if (rtc == 0u) break;
+                timer_to_timespec(g_hal->timer_now() - g_clock_start, &ct.sec, &ct.nsec);
+                ct.sec += rtc;
+            } else {
+                timer_to_timespec(g_hal->timer_now(), &ct.sec, &ct.nsec);
             }
             if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct))) break;
             res = abi::kErrOk;
@@ -2949,7 +2967,7 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             uint32_t cur_val = 0;
             if (!g_hal->copy_from_user(&cur_val, static_cast<hal::VirtAddr>(sqe.addr), sizeof(cur_val))) break;
             if (cur_val == sqe.op_flags) break; // must block -> fall back to g_kern_lock
-            res = abi::kErrAgain;
+            res = abi::kErrOk;
         } else {
             break;
         }

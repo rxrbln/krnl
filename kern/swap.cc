@@ -540,7 +540,7 @@ void swap_slot_retain(uint32_t slot) {
 
 void swap_slot_release(uint32_t slot) {
     if (!g_swap.active || slot == 0 || slot > g_swap.total_slots) return;
-    if (g_swap.slot_refs[slot] == 0) return;
+    if (g_swap.slot_refs[slot] == 0 || g_swap.slot_refs[slot] == 0xFFFFu) return;
     if (--g_swap.slot_refs[slot] == 0) {
         if (g_swap.used_slots > 0) --g_swap.used_slots;
         if (slot < g_swap.alloc_hint) g_swap.alloc_hint = slot;
@@ -609,7 +609,7 @@ bool swap_clone_vmas(Task& parent, Task& child) {
     return true;
 }
 
-bool swap_try_reclaim_one() {
+bool swap_try_reclaim_one(Task* locked_mm) {
     if (!g_swap.active || g_swap.stopping || g_swap.out_busy || g_swap.detached) return false;
     if (g_swap.used_slots >= g_swap.total_slots) return false;
     if (!g_hal || !g_hal->aspace_query_page) return false;
@@ -626,13 +626,15 @@ bool swap_try_reclaim_one() {
         const size_t vma_start = (tstep == 0 && g_swap.scan_vma < p.vm.vmas.size()) ? g_swap.scan_vma : 0u;
         for (size_t vi = vma_start; vi < p.vm.vmas.size(); ++vi) {
             const Vma& v = p.vm.vmas[vi];
-            if (v.kind != VmaKind::kAnon) continue;
+            if (v.kind != VmaKind::kAnon || !v.has_mapped()) continue;
             if ((v.flags & (kPageFlagShared | hal::kMapExec)) != 0) continue;
 
-            hal::VirtAddr va = (tstep == 0 && vi == vma_start && g_swap.scan_va >= v.start && g_swap.scan_va < v.end)
+            const hal::VirtAddr scan_lo = v.mapped_lo > v.start ? v.mapped_lo : v.start;
+            const hal::VirtAddr scan_hi = v.mapped_hi < v.end ? v.mapped_hi : v.end;
+            hal::VirtAddr va = (tstep == 0 && vi == vma_start && g_swap.scan_va >= scan_lo && g_swap.scan_va < scan_hi)
                                    ? g_swap.scan_va
-                                   : v.start;
-            for (; va < v.end; va += page_sz) {
+                                   : scan_lo;
+            for (; va < scan_hi; va += page_sz) {
                 if (g_swap.in_busy && g_swap.in_vm_slot == p.slot && g_swap.in_va == va) continue;
                 if (page_is_ring_pinned(p, va, page_sz) || page_of_call(p, va, page_sz)) continue;
 
@@ -648,14 +650,27 @@ bool swap_try_reclaim_one() {
                 if (slot == 0) return false;
 
                 // Detach page from address space before copying so the task cannot dirty it.
-                {
-                    kern::SpinLockGuard mm_guard(p.mm_lock);
-                    g_hal->aspace_map_page(p.aspace, va, 0, 0);
+                const bool own_lock = (&p != locked_mm);
+                if (own_lock && !p.mm_lock.try_lock()) {
+                    swap_slot_release(slot);
+                    break;
+                }
+                const bool unmapped = g_hal->aspace_map_page(p.aspace, va, 0, 0);
+                if (unmapped) {
                     tlb_shootdown_broadcast(p.aspace);
                     phys_copy_page(g_swap.out_shm_pa, pa, page_sz);
                     g_swap.slot_hash[slot] = page_hash(g_swap.out_shm_pa);
                     (void)p.vm.swap_set(va, slot, g_swap.gen);
                     ++p.page_changes;
+                }
+                if (own_lock) p.mm_lock.unlock();
+                if (!unmapped) {
+                    swap_slot_release(slot);
+                    if ((hw_flags & hal::kMapHuge) != 0) {
+                        const hal::VirtAddr huge_end = (va & ~static_cast<hal::VirtAddr>(kHugePageSize - 1u)) + kHugePageSize;
+                        if (huge_end > va) va = huge_end - page_sz;
+                    }
+                    continue;
                 }
                 g_pmm.free_page(pa);
 
@@ -686,10 +701,10 @@ bool swap_try_reclaim_one() {
     return false;
 }
 
-void swap_maybe_reclaim() {
+void swap_maybe_reclaim(Task* locked_mm) {
     if (!g_swap.active || g_swap.stopping || g_swap.out_busy || g_swap.detached) return;
     if (g_pmm.free_pages() >= swap_low_watermark()) return;
-    (void)swap_try_reclaim_one();
+    (void)swap_try_reclaim_one(locked_mm);
 }
 
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va) {
@@ -896,9 +911,13 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
                         err_code = abi::kErrNoMem;
                     } else {
                         phys_copy_page(pa, g_swap.in_shm_pa, page_sz);
-                        const uint32_t orig_flags =
-                            static_cast<uint32_t>(v->flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
-                        if (map_filled_page(vt.aspace, va, pa, orig_flags)) {
+                        kern::SpinLockGuard mm_guard(vt.mm_lock);
+                        Vma* vm_entry = vt.vm.find(va);
+                        const uint32_t orig_flags = vm_entry
+                            ? static_cast<uint32_t>(vm_entry->flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec))
+                            : 0u;
+                        if (vm_entry && map_filled_page(vt.aspace, va, pa, orig_flags)) {
+                            vm_entry->note_mapped(va, va + page_sz);
                             (void)vt.vm.swap_erase(va);
                             swap_slot_release(slot);
                             ++vt.page_changes;

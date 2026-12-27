@@ -178,7 +178,8 @@ bool load_segment(const hal::HalOps& ops,
     }
 
     // Large zero-initialized .bss (pure or tail of .data+.bss, > 256 KiB): defer to a demand-paged anonymous VMA.
-    if (ops.aspace_query_page != nullptr && (map_flags & hal::kMapExec) == 0 && res.bss_start == 0) {
+    if (ops.aspace_query_page != nullptr && (map_flags & hal::kMapExec) == 0 && (map_flags & hal::kMapWrite) != 0 &&
+        res.bss_start == 0) {
         uint64_t data_end = (p_filesz == 0) ? seg_start : ((vaddr + p_filesz + kPgMask) & ~kPgMask);
         // A page has one owner: what the segment before has loaded is not part of the VMA.
         for (size_t i = 0; i < res.pages.size(); ++i)

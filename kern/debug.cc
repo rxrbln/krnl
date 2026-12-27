@@ -611,6 +611,10 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
             ++process_of(t).page_changes;
             return;
         }
+        if (again == PageFault::kSwapReclaim && swap_wait_reclaim(t)) {
+            schedule_next();
+            return;
+        }
         res = again == PageFault::kSwapReclaim ? PageFault::kNoPage : again; // nothing to wait for: the program ends
     }
     if (fault_was_raced(t, page_va)) return;

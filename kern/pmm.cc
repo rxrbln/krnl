@@ -384,18 +384,28 @@ hal::PhysAddr Pmm::alloc_aligned(size_t num_pages, PageUse use) {
         }
         return true;
     };
+    auto try_aligned = [&]() -> hal::PhysAddr {
+        hal::PhysAddr pa = 0;
+        for (size_t i = segment_count_; pa == 0 && i-- != 0;) { // high memory first: devices may need the other
+            const Segment& s = segments_[i];
+            if (high_mem_ && (s.base >= high_mem_ ? !may_be_high(use) : !may_take_spared(num_pages, use))) continue;
+            size_t at = static_cast<size_t>(0u - static_cast<size_t>(s.base >> kPageShift)) & (num_pages - 1u);
+            while (at + num_pages <= s.pages && (s.first + at < dma_zone_.end || !all_free(s.first + at, s.first + at + num_pages))) at += num_pages;
+            if (at + num_pages > s.pages) continue;
+            take_run(s.first + at, num_pages, use);
+            pa = addr_of(s.first + at);
+        }
+        return pa;
+    };
     lock();
-    hal::PhysAddr pa = 0;
-    for (size_t i = segment_count_; pa == 0 && i-- != 0;) { // high memory first: devices may need the other
-        const Segment& s = segments_[i];
-        if (high_mem_ && (s.base >= high_mem_ ? !may_be_high(use) : !may_take_spared(num_pages, use))) continue;
-        size_t at = static_cast<size_t>(0u - static_cast<size_t>(s.base >> kPageShift)) & (num_pages - 1u);
-        while (at + num_pages <= s.pages && (s.first + at < dma_zone_.end || !all_free(s.first + at, s.first + at + num_pages))) at += num_pages;
-        if (at + num_pages > s.pages) continue;
-        take_run(s.first + at, num_pages, use);
-        pa = addr_of(s.first + at);
-    }
+    hal::PhysAddr pa = try_aligned();
     unlock();
+    if (pa == 0) {
+        drain_per_cpu_caches();
+        lock();
+        pa = try_aligned();
+        unlock();
+    }
     return pa;
 }
 

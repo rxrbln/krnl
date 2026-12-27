@@ -9,11 +9,11 @@
 namespace kern_int {
 
 
-uint32_t cap_mint_obj(uint32_t issuer_pid, uint64_t tag, uint32_t rights) {
+uint32_t cap_mint_obj(uint32_t issuer_pid, uint32_t issuer_round, uint64_t tag, uint32_t rights) {
     size_t idx = 1;
     while (idx < g_cap_objs.size() && g_cap_objs[idx].refs != 0) ++idx;
     if (!g_cap_objs.reserve(idx + 1u)) return 0;
-    g_cap_objs[idx] = CapObj{1u, issuer_pid, rights, tag};
+    g_cap_objs[idx] = CapObj{1u, issuer_pid, issuer_round, rights, tag};
     return static_cast<uint32_t>(idx);
 }
 
@@ -859,6 +859,8 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
 
 int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapBind) == 0) return abi::kErrPerm;
+    const Task& proc = process_of(t);
+    if (proc.ns != 0 && !g_namespaces[proc.ns].roots.empty()) return abi::kErrPerm;
     kern::ByteBuf alias{}, target{};
     ByteBufGuard alias_guard{alias}, target_guard{target};
     int32_t rc = copy_path_arg(alias, sqe.addr, sqe.len);
@@ -1365,7 +1367,7 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     }
     if (!copy_to_user(dst, &msg, sizeof(msg))) {
         if (installed_fd >= 0) {
-            process_of(current_task()).fds[static_cast<uint32_t>(installed_fd)] = FdEntry{};
+            process_of(current_task()).fds.drop(static_cast<uint32_t>(installed_fd));
         }
         return abi::kErrPerm;
     }
@@ -1558,8 +1560,9 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_cap(Task* t, const abi::Sqe& sqe) {
+    const Task& proc = process_of(t);
     if (sqe.op_flags == abi::kCapMint) {
-        const uint32_t cap_id = cap_mint_obj(process_of(t).pid, sqe.aux[0], static_cast<uint32_t>(sqe.aux[1]));
+        const uint32_t cap_id = cap_mint_obj(proc.pid, proc.id_round, sqe.aux[0], static_cast<uint32_t>(sqe.aux[1]));
         if (cap_id == 0) return abi::kErrNoMem;
         const int32_t fd = alloc_fd(t, FdKind::kCap, cap_id, abi::kOpenCloseOnExec);
         if (fd < 0) {
@@ -1569,15 +1572,31 @@ int32_t handle_cap(Task* t, const abi::Sqe& sqe) {
         return fd;
     }
     if (sqe.op_flags == abi::kCapInspect) {
-        if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
-        const FdEntry& fe = process_of(t).fds[sqe.handle];
+        if (!proc.fds.open(sqe.handle)) return abi::kErrBadFd;
+        const FdEntry& fe = proc.fds[sqe.handle];
         if (fe.kind != FdKind::kCap || fe.service_idx == 0 || fe.service_idx >= g_cap_objs.size()) return abi::kErrInval;
         const CapObj& cap = g_cap_objs[fe.service_idx];
-        if (cap.refs == 0 || cap.issuer_pid != process_of(t).pid) return abi::kErrPerm;
+        if (cap.refs == 0 || cap.issuer_pid != proc.pid || cap.issuer_round != proc.id_round) return abi::kErrPerm;
         if (sqe.addr != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &cap.tag, sizeof(cap.tag))) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(cap.rights);
+    }
+    if (sqe.op_flags == abi::kCapDerive) {
+        if (!proc.fds.open(sqe.handle)) return abi::kErrBadFd;
+        const FdEntry& fe = proc.fds[sqe.handle];
+        if (fe.kind != FdKind::kCap || fe.service_idx == 0 || fe.service_idx >= g_cap_objs.size()) return abi::kErrInval;
+        const CapObj src = g_cap_objs[fe.service_idx];
+        if (src.refs == 0) return abi::kErrInval;
+        const uint32_t attenuated = src.rights & static_cast<uint32_t>(sqe.aux[1]);
+        const uint32_t cap_id = cap_mint_obj(src.issuer_pid, src.issuer_round, src.tag, attenuated);
+        if (cap_id == 0) return abi::kErrNoMem;
+        const int32_t fd = alloc_fd(t, FdKind::kCap, cap_id, abi::kOpenCloseOnExec);
+        if (fd < 0) {
+            cap_release(cap_id);
+            return fd;
+        }
+        return fd;
     }
     return abi::kErrInval;
 }

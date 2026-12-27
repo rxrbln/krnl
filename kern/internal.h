@@ -435,8 +435,9 @@ struct OpenFile {
 
 // Kernel-enforced capability objects: unforgeable per-process fds minted by servers.
 struct CapObj {
-    uint32_t refs = 0;       // 0 = free
-    uint32_t issuer_pid = 0; // process_of(minter).pid
+    uint32_t refs = 0;         // 0 = free
+    uint32_t issuer_pid = 0;   // process_of(minter).pid
+    uint32_t issuer_round = 0; // process_of(minter).id_round (prevents PID-wrap reuse)
     uint32_t rights = 0;
     uint64_t tag = 0;
 };
@@ -1327,7 +1328,7 @@ int32_t pci_scan_usb();
 int32_t pci_rescan_hotplug();
 int32_t pci_remove_device(uint8_t bus, uint8_t slot, uint8_t func);
 void enumerate_device_tree();
-uint32_t cap_mint_obj(uint32_t issuer_pid, uint64_t tag, uint32_t rights);
+uint32_t cap_mint_obj(uint32_t issuer_pid, uint32_t issuer_round, uint64_t tag, uint32_t rights);
 void cap_retain(uint32_t cap_id);
 void cap_release(uint32_t cap_id);
 uint32_t named_pipe(const FdEntry& fd);
@@ -1567,6 +1568,7 @@ hal::VirtAddr shm_user_va(Task* t, uint32_t sid);
 bool shm_can_access(uint32_t task_slot, uint32_t shm_id);
 void shm_grant(uint32_t task_slot, uint32_t shm_id);
 void shm_revoke(uint32_t task_slot, uint32_t shm_id);
+void shm_revoke_slot(uint32_t task_slot);
 void shm_grant_core1(uint32_t shm_id);
 bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap = nullptr);
 void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len);
@@ -1809,8 +1811,8 @@ bool swap_wait_page_memory(Task* t);
 bool swap_should_throttle(const Task* t, bool no_page = false);
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
 void swap_on_service_close(uint32_t svc_idx);
-bool swap_try_reclaim_one();
-void swap_maybe_reclaim();
+bool swap_try_reclaim_one(Task* locked_mm = nullptr);
+void swap_maybe_reclaim(Task* locked_mm = nullptr);
 void swap_slot_retain(uint32_t slot);
 void swap_slot_release(uint32_t slot);
 void swap_drop_range(Task& p, hal::VirtAddr start_va, hal::VirtAddr end_va);

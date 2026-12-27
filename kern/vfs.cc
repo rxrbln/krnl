@@ -271,6 +271,8 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
 
 int32_t handle_mount(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapBind) == 0) return abi::kErrPerm;
+    const Task& proc = process_of(t);
+    if (proc.ns != 0 && !g_namespaces[proc.ns].roots.empty()) return abi::kErrPerm;
     kern::ByteBuf mnt{}, srv{};
     ByteBufGuard mnt_guard{mnt}, srv_guard{srv};
     int32_t rc = copy_path_arg(mnt, sqe.addr, sqe.len);
@@ -329,6 +331,17 @@ int32_t handle_unmount(Task* t, const abi::Sqe& sqe) {
     ByteBufGuard mnt_guard{mnt};
     const int32_t rc = copy_path_arg(mnt, sqe.addr, sqe.len);
     if (rc != abi::kErrOk) return rc;
+    Task& proc = process_of(t);
+    if (proc.ns != 0 && !g_namespaces[proc.ns].roots.empty()) {
+        Namespace* ns = own_ns(proc);
+        if (!ns) return abi::kErrNoMem;
+        PathBind& top = ns->roots[ns->roots.size() - 1u];
+        if (!top.alias.empty() && mnt.size() == top.alias.size() && str_eq(mnt.data(), mnt.size(), top.alias.data())) {
+            top.alias.release();
+            return abi::kErrOk;
+        }
+        return abi::kErrPerm;
+    }
     auto remove = [&](Namespace& ns) {
         PathBind* b = ns.find(mnt.data(), mnt.size());
         if (!b || b->hidden) return false;
@@ -1584,6 +1597,13 @@ void shm_revoke(uint32_t task_slot, uint32_t shm_id) {
     if (ShmObject* o = shm_obj_locked(shm_id)) o->allowed.remove(task_slot);
 }
 
+void shm_revoke_slot(uint32_t task_slot) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    for (ShmObject& o : g_shm) {
+        if (o.npages != 0) o.allowed.remove(task_slot);
+    }
+}
+
 void shm_grant_core1(uint32_t shm_id) {
     kern::SpinLockGuard sg(g_shm_lock);
     if (ShmObject* o = shm_obj_locked(shm_id)) (void)o->allowed.add(kShmCore1);
@@ -1643,10 +1663,13 @@ size_t resident_pages(const Task& p) {
     for (size_t i = 0; i < p.owned.size(); ++i) n += p.owned[i].pa != 0;
     if (!g_hal->aspace_query_page || p.aspace == hal::kInvalidAspace) return n;
     for (const Vma& v : p.vm.vmas) {
-        for (hal::VirtAddr va = v.start; va < v.end;) {
+        if (!v.has_mapped()) continue;
+        const hal::VirtAddr lo = v.mapped_lo > v.start ? v.mapped_lo : v.start;
+        const hal::VirtAddr hi = v.mapped_hi < v.end ? v.mapped_hi : v.end;
+        for (hal::VirtAddr va = lo; va < hi;) {
             uint32_t f = 0;
             if (g_hal->aspace_query_page(p.aspace, va, nullptr, &f)) {
-                if ((f & hal::kMapHuge) != 0 && (va & (kHugePageSize - 1u)) == 0 && v.end - va >= kHugePageSize) {
+                if ((f & hal::kMapHuge) != 0 && (va & (kHugePageSize - 1u)) == 0 && hi - va >= kHugePageSize) {
                     n += kHugePages;
                     va += kHugePageSize;
                     continue;
@@ -2751,8 +2774,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 out += '\n';
             }
         }
+        const bool perf_priv = (t->uid == 0 || (t->caps & kCapSuper) != 0);
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;
+            if (!perf_priv && g_tasks[i].uid != t->uid) continue;
             const uint32_t core = (g_tasks[i].running_on_cpu >= 0)
                 ? static_cast<uint32_t>(g_tasks[i].running_on_cpu)
                 : g_tasks[i].last_cpu;
@@ -2763,7 +2788,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     g_tasks[i].switches, g_tasks[i].syscalls,
                     static_cast<uint32_t>(g_tasks[i].owned.size()));
         }
-        if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) perf_pc_report(out);
+        if (perf_priv && __atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) perf_pc_report(out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcTaskStats) {
@@ -2875,16 +2900,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcShm) {
         kern::String out;
+        const bool priv = (t->uid == 0 || (t->caps & kCapSuper) != 0);
+        Task& proc = process_of(t);
         {
             kern::SpinLockGuard sg(g_shm_lock);
             for (size_t o = 0; o < g_shm.size(); ++o) {
                 if (g_shm[o].npages == 0) continue;
                 const auto id = static_cast<uint32_t>(o + 1u);
+                if (!priv && g_shm[o].owner != proc.pid && !proc.vm.shm(id)) continue;
                 out.fmt("id=%u pages=%u refs=%u owner=%u%s", id, g_shm[o].npages, g_shm[o].refs, g_shm[o].owner,
                         g_shm[o].owner == 0 || find_task_by_id(g_shm[o].owner) ? "" : "(ended)");
                 if (g_shm[o].lazy) out.fmt(" present=%u", g_shm[o].present);
                 for (size_t i = 0; i < g_task_count; ++i)
-                    if (g_tasks[i].state != TaskState::kUnused && g_tasks[i].vm.shm(id)) out.fmt(" #%u:%s", g_tasks[i].id, g_tasks[i].name);
+                    if (g_tasks[i].state != TaskState::kUnused && g_tasks[i].vm.shm(id) &&
+                        (priv || g_tasks[i].pid == proc.pid)) out.fmt(" #%u:%s", g_tasks[i].id, g_tasks[i].name);
                 out += '\n';
             }
         }
@@ -3094,35 +3123,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(g_timer_ticks));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kProcPerf) {
-        g_perf_syscalls = 0;
-        memset(g_perf_opcodes, 0, sizeof(g_perf_opcodes));
-        memset(g_perf_vm_ops, 0, sizeof(g_perf_vm_ops));
-        __atomic_store_n(&g_perf_vm_entries, 0ULL, __ATOMIC_RELAXED);
-        memset(g_perf_vm_exits, 0, sizeof(g_perf_vm_exits));
-        g_perf_vm_fills = 0;
-        memset(g_perf_vm_io, 0, sizeof(g_perf_vm_io));
-        g_perf_vm_io_overflow = 0;
-        memset(g_perf_vm_mmio, 0, sizeof(g_perf_vm_mmio));
-        g_perf_vm_mmio_overflow = 0;
-        g_perf_irq_waits = 0;
-        g_perf_irq_timeouts = 0;
-        g_perf_irq_hits = 0;
-        g_cow_faults = 0;
-        g_demand_faults = 0;
-        g_thp_faults = 0;
-        __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < g_task_count; ++i) {
-            g_tasks[i].cpu_ticks = 0;
-            g_tasks[i].user_ticks = 0;
-            g_tasks[i].kern_ticks = 0;
-            g_tasks[i].guest_ticks = 0;
-            g_tasks[i].child_cpu_ticks = 0;
-            g_tasks[i].syscalls = 0;
-            g_tasks[i].switches = 0;
-        }
-        return static_cast<int32_t>(sqe.len);
-    }
     if (fd.kind == FdKind::kDevIommu) {
         hal::IommuStatus st{};
         if (g_hal->iommu_status) (void)g_hal->iommu_status(&st);
@@ -3287,7 +3287,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 return abi::kErrAgain;
             }
         }
-        uint8_t rbuf[256];
+        uint8_t rbuf[1024];
         const size_t n = sqe.len < sizeof(rbuf) ? sqe.len : sizeof(rbuf);
         random_bytes(rbuf, n);
         const int32_t r = emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
@@ -3422,6 +3422,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kRemote) {
+        if (t->uid != 0 && (t->caps & kCapSuper) == 0) {
+            return abi::kErrPerm;
+        }
         if (sqe.len < sizeof(uint32_t)) {
             return abi::kErrInval;
         }
