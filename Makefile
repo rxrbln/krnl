@@ -2023,7 +2023,7 @@ ifneq ($(ARCH),mips64)
 .PHONY: test-rivr
 comma := ,
 test-rivr:
-	$(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) $(TARGET) $(RIVR_TEST_DISK)
+	$(MAKE) --no-print-directory INTERACTIVE=1 DISK_IMG=$(RIVR_TEST_DISK) $(TARGET) $(RIVR_TEST_DISK) test-rivr-shell-imports
 	+python3 scripts/test-rivr.py $(MAKE) --no-print-directory INTERACTIVE=1 CMDLINE= DISK_IMG=$(RIVR_TEST_DISK) \
 		'QEMUFLAGS=$(subst file=$(DISK_IMG),snapshot=on$(comma)file=$(RIVR_TEST_DISK),$(QEMUFLAGS))' run
 endif
@@ -2452,13 +2452,21 @@ $(USER_DIR)/krnl-sh.rv: rivr/tests/tools/sh.rv user/rivr/svc_builtin.rv scripts/
 	@mkdir -p $(dir $@)
 	scripts/krnl-sh.sh $< user/rivr/svc_builtin.rv $@
 
+RIVR_SH_COMPILE = rivr/build/rivr -I rivr/tests/tools --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os
+
+# Exercise a tools-local import even on Rivr revisions where sh imports only std.
+.PHONY: test-rivr-shell-imports
+test-rivr-shell-imports: $(USER_DIR)/krnl-sh.rv $(RIVR_RUNTIME_DEPS)
+	{ echo 'import lib.ssh;'; cat $<; } > $(USER_DIR)/test-sh.rv
+	$(RIVR_SH_COMPILE) $(USER_DIR)/test-sh.rv -o $(USER_DIR)/test-sh.elf
+
 $(USER_DIR)/ext2_sh.elf: $(USER_DIR)/krnl-sh.rv $(RIVR_RUNTIME_DEPS)
-	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
+	$(RIVR_SH_COMPILE) $< -o $@
 
 ifneq ($(RIVR_SHELL),)
 $(USER_DIR)/sh.elf: $(USER_DIR)/krnl-sh.rv $(RIVR_RUNTIME_DEPS) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_SHELL) $(RIVR_CPU_FLAG) -Os $< -o $@
+	$(RIVR_SH_COMPILE) $< -o $@
 else
 $(USER_DIR)/sh.elf: $(USER_DIR)/shtest.elf $(USER_DIR)/.interactive_mode
 	cp -f $< $@
