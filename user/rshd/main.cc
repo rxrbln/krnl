@@ -142,7 +142,17 @@ public:
         }
         if (!announce()) return 3;
 
-        while (listen_fd_ >= 0 || !sessions_.empty()) {
+        for (;;) {
+            // A net-srv restart invalidates the listener. Reconnect here so
+            // routine restarts do not consume init's daemon crash budget.
+            if (listen_fd_ < 0 && sessions_.empty()) {
+                if (once_) return 0;
+                sleep_ms(250u);
+                while (!announce()) {
+                    stop_listening();
+                    sleep_ms(1000u);
+                }
+            }
             bool busy = listen_fd_ >= 0 && accept_one();
             for (size_t i = 0; i < sessions_.size();) {
                 Session* s = sessions_[i];
@@ -157,7 +167,6 @@ public:
             }
             if (!busy) wait();
         }
-        return once_ ? 0 : 4;
     }
 
 private:
@@ -273,9 +282,8 @@ private:
     }
 
     void stop_listening() {
-        usr::close(ring_, listen_fd_);
-        usr::close(ring_, clone_fd_);
-        listen_fd_ = clone_fd_ = -1;
+        close_fd(listen_fd_);
+        close_fd(clone_fd_);
     }
 
     bool accept_one() {
@@ -285,6 +293,15 @@ private:
         if (got <= 0 || id[0] < '0' || id[0] > '9') {
             log("[rshd] the port is not open any more\n");
             stop_listening();
+            // Connection numbers can already belong to a new net-srv.
+            // Drop stale descriptors without sending "close" by number.
+            for (Session* s : sessions_) {
+                if (s->data_fd < 0) continue;
+                close_fd(s->data_fd);
+                s->to_net.reset();
+                if (s->sh_pid >= 0) hangup(*s);
+                else release_pty(*s);
+            }
             return true;
         }
         const uint32_t cid = parse_u32(id);
