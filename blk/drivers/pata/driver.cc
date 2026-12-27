@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/cmdline.h"
 #include "common/klog.h"
 #include "drivers/blk_drv.h"
 #include "scsi/scsi.h"
@@ -61,6 +62,7 @@ struct PataDev {
     uint16_t     bm_base = 0;
     uint8_t      drive = 0; // 0 = master, 1 = slave
     bool         lba48 = false;
+    bool         ich4m = false;
     bool         dma_ok = false;
     bool         timed_out = false; // the last request ended with a reset
     uint64_t     sectors = 0;
@@ -128,8 +130,11 @@ bool ata_wait_drq(abi::IoRing& ring, uint16_t io, uint32_t ms, bool* timed_out =
 
 // Software reset of both drives of the channel, which ends the command of a drive that does not answer.
 void pata_reset(PataDev* d, abi::IoRing& ring) {
-    usr::KlogLine(ring).s("pata: no answer from the disk, resetting the channel");
+    const uint8_t status = inb(d->ctrl_base);
+    const uint8_t bm = d->bm_base ? inb(static_cast<uint16_t>(d->bm_base + kBmSts)) : 0u;
     d->timed_out = true;
+    // SRST may lose SET FEATURES. Require a fresh probe before another DMA command.
+    if (d->ich4m) d->dma_ok = false;
     if (d->bm_base) {
         outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
         outb(static_cast<uint16_t>(d->bm_base + kBmSts), 0x06u);
@@ -137,6 +142,8 @@ void pata_reset(PataDev* d, abi::IoRing& ring) {
     outb(d->ctrl_base, 0x06u); // SRST | nIEN, at least 5 us
     for (int i = 0; i < 16; ++i) ata_delay400(d->ctrl_base);
     outb(d->ctrl_base, 0x02u);
+    usr::KlogLine(ring).s("pata: resetting channel 0x").x(d->io_base, 3)
+        .s(" drive ").u(d->drive).s(" status=").x(status, 2).s(" bm=").x(bm, 2);
     usr::sleep_ms(ring, 3u);
     if (!ata_wait_not_busy(ring, d->io_base, 10000u)) usr::KlogLine(ring).s("pata: the channel does not come back");
 }
@@ -165,7 +172,7 @@ void ata_setup_lba(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t lba, uint
 }
 
 bool pata_io_dma_sg(PataDev* d, abi::IoRing& ring, uint64_t sector, bool is_write,
-                    const SgSeg* segs, size_t seg_count) {
+                    const SgSeg* segs, size_t seg_count, uint32_t timeout_ms = kIoTimeoutMs) {
     if (!d || !d->dma_ok || !d->dma || !segs || seg_count == 0u) return false;
 
     uint32_t total = 0u;
@@ -216,20 +223,37 @@ bool pata_io_dma_sg(PataDev* d, abi::IoRing& ring, uint64_t sector, bool is_writ
     }
     ata_setup_lba(d->io_base, d->ctrl_base, d->drive, sector, sec_cnt, use_48);
 
+    // BMIS latches INTRQ even when the PIC line is masked. Let the
+    // drive signal completion for DMA, then return to polled PIO mode.
+    if (d->ich4m) {
+        outb(d->ctrl_base, 0);
+        ata_delay400(d->ctrl_base);
+    }
     const uint8_t cmd = is_write ? (use_48 ? 0x35u : 0xCAu) : (use_48 ? 0x25u : 0xC8u);
     outb(static_cast<uint16_t>(d->io_base + kAtaCmd), cmd);
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), static_cast<uint8_t>(dir_bit | 0x01u)); // Start DMA
 
     uint8_t bm_st = 0, ata_st = 0;
-    const bool ended = wait_done(ring, nullptr, kIoTimeoutMs, [&] {
+    const bool ended = wait_done(ring, nullptr, timeout_ms, [&] {
         bm_st = inb(static_cast<uint16_t>(d->bm_base + kBmSts));
-        if ((bm_st & 0x04u) == 0u && (bm_st & 0x01u) != 0u) return false;
+        if (d->ich4m) {
+            if (bm_st & 0x02u) return true;
+            if (!(bm_st & 0x04u)) return false;
+        } else if ((bm_st & 0x04u) == 0u && (bm_st & 0x01u) != 0u) return false;
         ata_st = inb(static_cast<uint16_t>(d->io_base + kAtaStatus));
         return (ata_st & kStBsy) == 0u;
     });
     if (!ended) {
         pata_reset(d, ring);
         return false;
+    }
+    if (d->ich4m) {
+        outb(d->ctrl_base, 2);
+        if ((bm_st & 3u) || (ata_st & (kStDrq | kStErr | kStDf))) {
+            usr::KlogLine(ring).s("pata: ICH4-M DMA error, status=").x(ata_st, 2).s(" bm=").x(bm_st, 2);
+            pata_reset(d, ring);
+            return false;
+        }
     }
     const bool ok = ((bm_st & 0x02u) == 0u) && ((ata_st & (kStErr | kStDf)) == 0u);
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
@@ -331,7 +355,8 @@ bool pata_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     auto* d = reinterpret_cast<PataDev*>(self);
     if (!in_buf || len < 512u || (d->sectors > 0 && sector >= d->sectors)) return false;
     d->timed_out = false;
-    if (d->dma_ok && pata_io_dma(d, ring, sector, true, const_cast<char*>(in_buf))) return true;
+    // An errored DMA write may have partially reached media. Never replay it.
+    if (d->dma_ok) return pata_io_dma(d, ring, sector, true, const_cast<char*>(in_buf));
     return !d->timed_out && pata_io_pio(d, ring, sector, true, const_cast<char*>(in_buf));
 }
 
@@ -434,7 +459,7 @@ void atapi_release(scsi::ScsiHba* self, abi::IoRing& /*ring*/) {
 }
 
 bool identify_drive(abi::IoRing& ring, uint16_t io, uint16_t ctrl, uint8_t drive,
-                    uint64_t* out_sectors, bool* out_lba48, bool* out_atapi, uint8_t* out_pkt_words) {
+                    uint64_t* out_sectors, bool* out_lba48, bool* out_atapi, uint8_t* out_pkt_words, uint16_t* out_udma) {
     *out_atapi = false;
     *out_pkt_words = 6u;
     // Disable IRQ on control port (nIEN = bit 1)
@@ -488,14 +513,69 @@ bool identify_drive(abi::IoRing& ring, uint16_t io, uint16_t ctrl, uint8_t drive
         if (s48 > secs) secs = s48;
     }
     if (secs == 0u) return false;
+    char model[41]{};
+    for (unsigned i = 0; i < 40u; ++i) {
+        const uint8_t ch = static_cast<uint8_t>(id[27u + i / 2u] >> (i & 1u ? 0u : 8u));
+        model[i] = ch >= 32u && ch < 127u ? static_cast<char>(ch) : ' ';
+    }
+    for (unsigned i = 40u; i && model[i - 1u] == ' '; --i) model[i - 1u] = 0;
+    usr::KlogLine(ring).s("pata: 0x").x(io, 3).s(" drive ").u(drive).s(" ").s(model)
+        .s(" MiB=").u(static_cast<uint32_t>(secs >> 11)).s(" mwdma=").x(id[63], 4).s(" udma=").x(id[88], 4);
+    *out_udma = (id[53] & 4u) ? id[88] : 0u;
     *out_sectors = secs;
     *out_lba48   = has_lba48;
     return true;
 }
 
-bool is_fat_esp(PataDev* d, abi::IoRing& ring) {
-    uint8_t sec0[512]{};
-    if (!pata_io_pio(d, ring, 0u, false, sec0)) return false;
+// ICH4-M, Intel 82801DBM datasheet 10.1.22-24. Match the host to a
+// conservative UDMA2 (33 MHz) transfer mode even with no cable report.
+// The timing and clock selectors are per drive, including on a shared cable.
+bool ich4m_udma2(PataDev& d, abi::IoRing& ring, const abi::PciDevInfo& p, unsigned unit, uint16_t udma) {
+    const uint32_t bdf = abi::pci_encode_bdf(p.bus, p.slot, p.func);
+    uint32_t sync, conf, command;
+    if (!usr::pci_cfg_read32(ring, bdf, 0x48, &sync) || !usr::pci_cfg_read32(ring, bdf, 0x54, &conf) ||
+        !usr::pci_cfg_read32(ring, bdf, abi::kPciRegCommand, &command) || command == ~0u) return false;
+    usr::KlogLine(ring).s("pata: ICH4-M unit=").u(unit).s(" cmd=").x(command & 0xFFFFu, 4)
+        .s(" sdma=").x(sync).s(" ide_config=").x(conf).s(" bm=").x(inb(d.bm_base + kBmSts), 2);
+    if (!(command & 4u) || !(udma & 4u)) return false;
+    const uint32_t enable = 1u << unit, clocks = 0x1001u << unit;
+    const unsigned shift = 16u + unit * 4u;
+    const uint32_t timing = 3u << shift;
+    auto update = [&](uint16_t off, uint32_t value, uint32_t mask) {
+        uint32_t actual;
+        return usr::pci_cfg_write_masked(ring, bdf, off, value, mask) &&
+               usr::pci_cfg_read32(ring, bdf, off, &actual) && !((actual ^ value) & mask);
+    };
+    if (!update(0x48, 0, enable) || !update(0x54, 0, clocks) ||
+        !update(0x48, enable | (2u << shift), enable | timing)) {
+        (void)update(0x54, conf, clocks);
+        (void)update(0x48, sync, enable | timing);
+        return false;
+    }
+    // SET FEATURES / Set transfer mode. Keep nIEN asserted for this
+    // non-data command. No DMA request is issued until it has succeeded.
+    const uint16_t io = d.io_base;
+    outb(d.ctrl_base, 2);
+    outb(io + kAtaDrive, static_cast<uint8_t>(0xA0u | (d.drive << 4)));
+    ata_delay400(d.ctrl_base);
+    if (!ata_wait_not_busy(ring, io, 2000u)) {
+        pata_reset(&d, ring);
+        return false;
+    }
+    outb(io + kAtaFeatures, 3);
+    outb(io + kAtaSecCnt, 0x42);
+    outb(io + kAtaCmd, 0xEF);
+    ata_delay400(d.ctrl_base);
+    uint8_t st;
+    if (!ata_wait_not_busy(ring, io, 2000u, &st) || !st || (st & (kStErr | kStDf | kStDrq))) {
+        usr::KlogLine(ring).s("pata: SET FEATURES UDMA2 failed, status=").x(st, 2);
+        pata_reset(&d, ring);
+        return false;
+    }
+    return true;
+}
+
+bool is_fat_esp(const uint8_t* sec0) {
     if (sec0[510] != 0x55u || sec0[511] != 0xAAu) return false;
     // Check FAT16 ("FAT" at 54) or FAT32 ("FAT" at 82) or QEMU VVFAT MBR partition
     if (usr::starts_with(sec0 + 54, "FAT") || usr::starts_with(sec0 + 82, "FAT")) {
@@ -521,7 +601,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint16_t sec_ctrl = sec_native ? static_cast<uint16_t>((sec_port & 0xFFFCu) + 0x206u) : 0x0376u;
     const uint16_t bm_root  = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 4) & 0xFFFCu);
 
-    struct Cand { uint16_t io, ctrl, bm; uint8_t drv; uint64_t secs; bool lba48; bool atapi; uint8_t pkt_words; };
+    struct Cand { uint16_t io, ctrl, bm; uint8_t drv; uint64_t secs; bool lba48; bool atapi; uint8_t pkt_words; uint16_t udma; };
+    uint8_t sec0[512]{};
+    bool have_sector = false;
     Cand first{};
     bool has_first = false;
     Cand chosen{};
@@ -537,8 +619,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             uint64_t secs = 0;
             bool lba48 = false, atapi = false;
             uint8_t pkt_words = 6u;
-            if (!identify_drive(ring, ch_io[ch], ch_ctrl[ch], drv, &secs, &lba48, &atapi, &pkt_words)) continue;
-            Cand c{ch_io[ch], ch_ctrl[ch], bm, drv, secs, lba48, atapi, pkt_words};
+            uint16_t udma = 0;
+            if (!identify_drive(ring, ch_io[ch], ch_ctrl[ch], drv, &secs, &lba48, &atapi, &pkt_words, &udma)) continue;
+            Cand c{ch_io[ch], ch_ctrl[ch], bm, drv, secs, lba48, atapi, pkt_words, udma};
             if (atapi) {
                 if (!has_atapi) { first_atapi = c; has_atapi = true; }
                 continue;
@@ -547,7 +630,8 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             PataDev tmp{};
             tmp.io_base = c.io; tmp.ctrl_base = c.ctrl; tmp.drive = c.drv; tmp.lba48 = c.lba48; tmp.sectors = c.secs;
             // Prefer a non-FAT-ESP data disk (e.g., ext2 drive) over the read-only UEFI FAT ESP if present.
-            if (!is_fat_esp(&tmp, ring)) {
+            have_sector = pata_io_pio(&tmp, ring, 0u, false, sec0);
+            if (!have_sector || !is_fat_esp(sec0)) {
                 chosen = c;
                 has_chosen = true;
                 break;
@@ -557,6 +641,7 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!has_chosen) {
         if (has_first) {
             chosen = first;
+            have_sector = false; // sec0 can belong to a different disk
         } else if (has_atapi) {
             auto* hba = usr::make<AtapiHba>();
             if (!hba) return nullptr;
@@ -586,16 +671,37 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.drive     = chosen.drv;
     d.lba48     = chosen.lba48;
     d.sectors   = chosen.secs;
+    d.ich4m     = pinfo.vendor == abi::kPciVendIntel && pinfo.device == 0x24CAu;
 
     // Allocate 4 KiB contiguous <4 GiB DMA page for BMIDE PRDT + sector bounce buffer if BAR4 BMIDE is present.
-    if (d.bm_base != 0u) {
+    if (d.bm_base != 0u && !usr::cmdline_has(ring, "pata.pio=1")) {
         for (uint32_t ch = 0; ch < 2u; ++ch) outb(static_cast<uint16_t>(bm_root + ch * 8u + kBmCmd), 0u); // no transfer goes on
-        usr::pci_dma_on(ring, pinfo);
-        d.dma_ok = d.mem.alloc(ring, 4096u, kDma32);
-        d.dma    = reinterpret_cast<PataDmaPage*>(d.mem.va);
-        d.dma_pa = static_cast<uint32_t>(d.mem.pa);
+        // A BIOS may leave BMIDE present but DMA unconfigured. Check the already spun-up disk
+        // against a PIO read before advertising direct DMA to blk-srv, which bypasses read_sector.
+        if (!have_sector && !has_chosen) have_sector = pata_io_pio(&d, ring, 0u, false, sec0);
+        if (have_sector && d.mem.alloc(ring, 4096u, kDma32)) {
+            usr::pci_dma_on(ring, pinfo);
+            d.dma = reinterpret_cast<PataDmaPage*>(d.mem.va);
+            d.dma_pa = static_cast<uint32_t>(d.mem.pa);
+            for (size_t i = 0; i < sizeof(sec0); ++i) d.dma->sector[i] = ~sec0[i];
+            const SgSeg seg{d.mem.pa + __builtin_offsetof(PataDmaPage, sector), sizeof(sec0)};
+            const unsigned unit = (d.bm_base == bm_root ? 0u : 2u) + d.drive;
+            d.dma_ok = !d.ich4m || ich4m_udma2(d, ring, pinfo, unit, chosen.udma);
+            if (!d.dma_ok) {
+                usr::KlogLine(ring).s("pata: ICH4-M UDMA2 unavailable, using PIO");
+            } else if (!pata_io_dma_sg(&d, ring, 0u, false, &seg, 1u, 2000u) ||
+                __builtin_memcmp(d.dma->sector, sec0, sizeof(sec0)) != 0) {
+                usr::KlogLine(ring).s("pata: DMA check failed on sector 0, using PIO");
+                d.dma_ok = false;
+            } else if (d.ich4m) {
+                usr::KlogLine(ring).s("pata: ICH4-M UDMA2 sector 0 verified against PIO");
+            }
+        } else if (!have_sector) {
+            usr::KlogLine(ring).s("pata: PIO read of sector 0 failed, cannot verify DMA");
+        }
     }
 
+    d.base.sectors         = d.sectors;
     d.base.name            = d.dma_ok ? "pata-dma" : "pata-pio";
     d.base.max_dma_bytes   = d.dma_ok ? 65536u : 4096u;
     d.base.read_sector     = pata_read_sector;
