@@ -2206,8 +2206,30 @@ uint32_t state_regs(const Module& m) {
     return s.syncs() ? (s.slots() + 3) / 4 : 0;
 }
 
+#if defined(__i386__)
+// krnl's i686-none-elf C++ ABI only guarantees word alignment. rivr's
+// i386 backend expects a 16-byte aligned stack at the call instruction
+// and can fold vector spills into alignment-sensitive SSE operands.
+__attribute__((naked, noinline, cdecl)) static void run_aligned(EntryFn, RunCtx*) {
+    __asm__ volatile(
+        "pushl %ebp\n\t"
+        "movl %esp, %ebp\n\t"
+        "andl $-16, %esp\n\t"
+        "subl $12, %esp\n\t"
+        "pushl 12(%ebp)\n\t"
+        "call *8(%ebp)\n\t"
+        "leave\n\t"
+        "ret");
+}
+#endif
+
 void run(const Compiled* c, RunCtx* ctx) {
-    if (c && c->entry) c->entry(ctx);
+    if (!c || !c->entry) return;
+#if defined(__i386__)
+    run_aligned(c->entry, ctx);
+#else
+    c->entry(ctx);
+#endif
 }
 
 } // namespace gpu::shader::jit
