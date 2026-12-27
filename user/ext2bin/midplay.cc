@@ -20,10 +20,17 @@ constexpr char kMidiPath[] = "/dev/snd/midi";
 bool pcm_push(abi::IoRing& ring, usr::PcmStream& pcm, const int16_t* samples, size_t frames) {
     const uint8_t* src = reinterpret_cast<const uint8_t*>(samples);
     size_t left = frames * 4u;
+    int stalls = 0;
     while (left) {
         uint32_t n = left > 16384u ? 16384u : static_cast<uint32_t>(left);
         uint8_t* dst = pcm.room(n);
-        if (!dst || !n) return false;
+        if (!dst) return false;
+        if (!n) {
+            if (++stalls > 40) return false;
+            pcm.wait(ring, 50);
+            continue;
+        }
+        stalls = 0;
         memcpy(dst, src, n);
         if (!pcm.commit(ring, n)) return false;
         src += n;
@@ -40,9 +47,9 @@ bool render_opl_stream(uint32_t rate, bool quiet) {
 
     abi::IoRing& ring = krnl_libc::ring();
     usr::PcmStream pcm{};
-    if (!pcm.open(ring, kPcmPath, {rate, 2, 16})) {
+    if (const int32_t err = pcm.open(ring, kPcmPath, {rate, 2, 16}); err < 0) {
         ops->opl3_destroy(synth);
-        return fprintf(stderr, "midplay: cannot open %s\n", kPcmPath), false;
+        return fprintf(stderr, "midplay: cannot open %s (%d)\n", kPcmPath, err), false;
     }
     if (!quiet) fprintf(stderr, "chip=libsndsynth-opl3 rate=%u\n", rate);
 
@@ -190,11 +197,11 @@ bool play_midi_file(const char* path, const char* sf2_path, uint32_t rate, bool 
             free(data);
             return fprintf(stderr, "midplay: failed to create MIDI synth\n"), false;
         }
-        if (!pcm.open(ring, kPcmPath, {rate, 2, 16})) {
+        if (const int32_t err = pcm.open(ring, kPcmPath, {rate, 2, 16}); err < 0) {
             ops->midi_destroy(synth);
             if (bank) ops->sf2_free(bank);
             free(data);
-            return fprintf(stderr, "midplay: cannot open %s\n", kPcmPath), false;
+            return fprintf(stderr, "midplay: cannot open %s (%d)\n", kPcmPath, err), false;
         }
         printf("midplay: %s (%s, %u Hz, %u tracks)\n", path, bank ? "libsndsynth-sf2" : "libsndsynth-opl3", rate,
                static_cast<unsigned>(tcount));
