@@ -410,6 +410,7 @@ size_t g_s3_saved_aff_slot = kNoTask;
 volatile uint32_t g_s3_quiesce = 0u;
 volatile uint32_t g_s3_parked_aps = 0u;
 uint32_t g_s3_count = 0u;
+uint32_t g_s4_count = 0u;
 uint32_t g_tlb_shootdowns = 0u;
 kern::Vec<PcSample> g_pc_ring; // reallocated only while sampling is off and no tick uses it
 uint32_t g_pc_pos = 0u, g_pc_users = 0u;

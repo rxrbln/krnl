@@ -62,6 +62,24 @@ public:
     size_t managed_pages() const { return managed_pages_; }
     size_t cached_pages() const;
 
+    // Calls fn(pa) for every allocated physical page managed by Pmm (including PMM metadata).
+    // Caller must hold g_kern_lock with APs quiesced and drain_per_cpu_caches() already called.
+    template <typename Fn>
+    void for_each_used_page(Fn&& fn) const {
+        for (hal::PhysAddr pa = meta_pa_; pa < meta_end_; pa += kPageSize) {
+            fn(pa);
+        }
+        for (size_t s = 0; s < segment_count_; ++s) {
+            const Segment& seg = segments_[s];
+            for (size_t k = 0; k < seg.pages; ++k) {
+                const size_t idx = seg.first + k;
+                if (!is_free(idx) && (refcnt_[idx] & kMaxRefs) != 0u) {
+                    fn(seg.base + static_cast<hal::PhysAddr>(k) * kPageSize);
+                }
+            }
+        }
+    }
+
 private:
     struct alignas(64) PerCpuMag {
         mutable SpinLock lock{};
@@ -136,6 +154,8 @@ private:
     size_t low_reserve_ = 0;
     size_t touch_reserve_ = 0;
     uint64_t total_usable_bytes_ = 0;
+    hal::PhysAddr meta_pa_ = 0;
+    hal::PhysAddr meta_end_ = 0;
     uint32_t* bitmap_ = nullptr;
     uint32_t* refcnt_ = nullptr;
     hal::CpuId (*cpu_id_fn_)() = nullptr;

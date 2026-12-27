@@ -663,3 +663,115 @@ hal_s3_resume_entry:
     popfl
     xor %eax, %eax
     ret
+
+/*
+ * ACPI S4 (Suspend-to-Disk) context save/resume and physical page restore trampoline.
+ * int32_t hal_s4_save_context(S3Context32* ctx): returns 0 when saving, 1 when resumed via hal_s4_resume_entry.
+ */
+.global hal_s4_save_context, hal_s4_resume_entry
+.global hal_s4_restore_trampoline_start, hal_s4_restore_trampoline_end
+
+hal_s4_save_context:
+    cli
+    mov 4(%esp), %ecx
+    mov %ebx, 0x00(%ecx)
+    mov %esi, 0x04(%ecx)
+    mov %edi, 0x08(%ecx)
+    mov %ebp, 0x0C(%ecx)
+    lea 4(%esp), %eax          /* caller's ESP after ret */
+    mov %eax, 0x10(%ecx)
+    mov 0(%esp), %eax          /* caller's return EIP */
+    mov %eax, 0x34(%ecx)
+    pushfl
+    popl %eax
+    mov %eax, 0x14(%ecx)
+    mov %cr0, %eax
+    mov %eax, 0x18(%ecx)
+    mov %cr3, %eax
+    mov %eax, 0x1C(%ecx)
+    mov %cr4, %eax
+    mov %eax, 0x20(%ecx)
+    sgdt 0x24(%ecx)
+    sidt 0x2C(%ecx)
+    xor %eax, %eax
+    ret
+
+hal_s4_resume_entry:
+    cli
+    cld
+    mov 4(%esp), %ecx
+    mov 0x20(%ecx), %eax
+    mov %eax, %cr4
+    mov 0x1C(%ecx), %eax
+    mov %eax, %cr3
+    mov 0x18(%ecx), %eax
+    mov %eax, %cr0
+    lgdt 0x24(%ecx)
+    lidt 0x2C(%ecx)
+
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ax, %ss
+    ljmp $0x08, $.Ls4_cs32
+.Ls4_cs32:
+    mov 0x10(%ecx), %esp
+    mov 0x34(%ecx), %edx       /* saved return EIP */
+    mov 0x00(%ecx), %ebx
+    mov 0x04(%ecx), %esi
+    mov 0x08(%ecx), %edi
+    mov 0x0C(%ecx), %ebp
+    mov 0x14(%ecx), %eax
+    and $~0x200, %eax
+    pushl %eax
+    popfl
+    mov $1, %eax
+    jmp *%edx
+
+/* Position-independent S4 page-copy trampoline copied to physical 0x8000 (mailbox at 0x8F00). */
+hal_s4_restore_trampoline_start:
+    cli
+    cld
+    mov %cr0, %eax
+    and $0x7FFFFFFF, %eax      /* disable paging for flat 32-bit physical copy */
+    mov %eax, %cr0
+    mov $0x8F00, %ebx
+    mov $0x8EF0, %esp
+    mov 0x00(%ebx), %edx       /* ops_pa (page-chained S4CopyOp[]) */
+    mov 0x04(%ebx), %ebp       /* op_count */
+.Ls4_loop32:
+    test %ebp, %ebp
+    jz .Ls4_done32
+    mov 0x00(%edx), %esi       /* src_pa (0 = zero-fill, or next ops page PA if dst == ~0) */
+    mov 0x08(%edx), %edi       /* dst_pa (~0 = chain to next ops page) */
+    cmp $-1, %edi
+    je .Ls4_chain32
+    mov $1024, %ecx            /* 1024 * 4 = 4096 bytes */
+    test %esi, %esi
+    jz .Ls4_zero32
+    rep movsl
+    jmp .Ls4_next32
+.Ls4_zero32:
+    xor %eax, %eax
+    rep stosl
+.Ls4_next32:
+    add $16, %edx
+    dec %ebp
+    jmp .Ls4_loop32
+.Ls4_chain32:
+    mov %esi, %edx
+    jmp .Ls4_loop32
+.Ls4_done32:
+    wbinvd
+    mov 0x08(%ebx), %eax       /* resume_cr3 (Boot #1's g_kern_pd with [0] identity-mapped) */
+    mov %eax, %cr3
+    mov %cr0, %eax
+    or  $0x80000000, %eax      /* re-enable paging */
+    mov %eax, %cr0
+    pushl 0x10(%ebx)           /* resume_ctx */
+    pushl $0
+    mov 0x0C(%ebx), %eax       /* resume_entry (hal_s4_resume_entry) */
+    jmp *%eax
+hal_s4_restore_trampoline_end:

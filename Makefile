@@ -616,6 +616,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/debug.o \
 	$(KERN_DIR)/random.o \
 	$(KERN_DIR)/reboot.o \
+	$(KERN_DIR)/hibernate.o \
 	$(KERN_DIR)/mm.o \
 	$(KERN_DIR)/swap.o \
 	$(KERN_DIR)/ipc.o \

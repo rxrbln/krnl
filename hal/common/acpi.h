@@ -62,6 +62,9 @@ struct AcpiInfo {
     bool     s3_valid = false;
     uint8_t  s3_typa = 0;
     uint8_t  s3_typb = 0;
+    bool     s4_valid = false;
+    uint8_t  s4_typa = 0;
+    uint8_t  s4_typb = 0;
     bool     s5_valid = false;
     uint8_t  s5_typa = 0;
     uint8_t  s5_typb = 0;
@@ -316,6 +319,8 @@ inline void walk_aml(const uint8_t* buf, size_t pos, size_t end, int depth, Acpi
                 if (decode_pkg_len(buf, end, p, pend)) {
                     if (!out.s5_valid && seg_is(seg, "_S5_")) {
                         parse_sleep_package(buf, p, pend, out.s5_typa, out.s5_typb, out.s5_valid);
+                    } else if (!out.s4_valid && seg_is(seg, "_S4_")) {
+                        parse_sleep_package(buf, p, pend, out.s4_typa, out.s4_typb, out.s4_valid);
                     } else if (!out.s3_valid && seg_is(seg, "_S3_")) {
                         parse_sleep_package(buf, p, pend, out.s3_typa, out.s3_typb, out.s3_valid);
                     } else if (out.prt_count == 0u && seg_is(seg, "_PRT")) {

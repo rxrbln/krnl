@@ -42,6 +42,7 @@
 #include "../../common/x86_pmu.h"
 
 extern "C" {
+extern char _data_start[];
 extern char _kernel_end[];
 
 void hal_gdt_flush(uint32_t gdt_ptr_addr);
@@ -1654,11 +1655,17 @@ struct S3Context32 {
     uint32_t ebx, esi, edi, ebp, esp, eflags, cr0, cr3, cr4;
     uint8_t  gdtr[8];
     uint8_t  idtr[8];
+    uint32_t eip;
 };
+static_assert(offsetof(S3Context32, eip) == 0x34);
 
 extern "C" int32_t hal_s3_suspend_enter(S3Context32* ctx, uint32_t pm1a_cnt, uint32_t pm1a_val,
                                         uint32_t pm1b_cnt, uint32_t pm1b_val);
 extern "C" void hal_s3_resume_entry();
+extern "C" int32_t hal_s4_save_context(S3Context32* ctx);
+extern "C" void hal_s4_resume_entry();
+extern "C" const uint8_t hal_s4_restore_trampoline_start[];
+extern "C" const uint8_t hal_s4_restore_trampoline_end[];
 
 alignas(16) uint8_t g_s3_resume_stack[1024]{};
 hal::x86::PciSuspendState g_s3_pci_state{};
@@ -1818,6 +1825,167 @@ int32_t suspend_s3(uint32_t wake_secs) {
     outw(0x604, 0x2000);
     outw(0xB004, 0x2000);
     halt();
+}
+
+uint64_t hibernate_id() {
+    uint64_t h = 0x53345F333242494FULL; // "S4_32BIO"
+    h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&hal_s4_resume_entry)) * 0xBF58476D1CE4E5B9ULL;
+    const char* s = __DATE__ __TIME__;
+    for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 0x100000001B3ULL;
+    return h;
+}
+
+void s4_stop_pci_dma() {
+    for (uint16_t bus = 0; bus < 8u; ++bus) {
+        for (uint8_t slot = 0; slot < 32u; ++slot) {
+            const uint32_t id0 = pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x00);
+            if (id0 == 0xFFFFFFFFu || id0 == 0u) continue;
+            const uint8_t hdr = static_cast<uint8_t>(pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x0C) >> 16);
+            const uint8_t nfunc = (hdr & 0x80u) ? 8u : 1u;
+            for (uint8_t fn = 0; fn < nfunc; ++fn) {
+                const uint32_t id = (fn == 0) ? id0 : pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x00);
+                if (id == 0xFFFFFFFFu || id == 0u) continue;
+                const uint32_t cls = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x08);
+                if (((cls >> 24) & 0xFFu) == 0x06u) continue;
+                const uint32_t cmd = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x04) & 0xFFFFu;
+                if ((cmd & 0x04u) != 0u) pci_write16(static_cast<uint8_t>(bus), slot, fn, 0x04, static_cast<uint16_t>(cmd & ~0x04u));
+            }
+        }
+    }
+}
+
+int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
+    if (this_cpu().id != 0 || !cb) return -1;
+    asm volatile("cli" ::: "memory");
+    leave_vmx_this_cpu();
+    if (g_cpu[0].fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
+
+    const uint64_t saved_ticks = timer_now();
+    const uint8_t saved_pic1 = inb(kPic1Data);
+    const uint8_t saved_pic2 = inb(kPic2Data);
+    const uint8_t saved_com1_ier = g_has_com1 ? inb(kCom1 + kUartIer) : 0u;
+    const uint8_t saved_com1_mcr = g_has_com1 ? inb(kCom1 + kUartMcr) : 0u;
+    g_s3_pci_state.save(pci_read32);
+
+    // Identity-map [0..4 MiB) in Boot #1's g_kern_pd so trampoline at 0x8000 stays mapped on CR0.PG=1.
+    g_kern_pd[0] = kAcpiWindowPde;
+    asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+
+    const int32_t resumed = hal_s4_save_context(&g_s3_ctx);
+    if (resumed == 0) {
+        hal::S4SnapshotSpec spec{};
+        spec.kernel_id = hibernate_id();
+        spec.resume_cr3 = virt_to_phys(&g_kern_pd[0]);
+        spec.resume_entry = reinterpret_cast<uintptr_t>(&hal_s4_resume_entry);
+        spec.resume_ctx = reinterpret_cast<uintptr_t>(&g_s3_ctx);
+        auto add_range = [&](uint64_t base, uint64_t end) {
+            base &= ~4095ULL;
+            end = (end + 4095ULL) & ~4095ULL;
+            if (end <= base || spec.extra_range_count >= 96u) return;
+            spec.extra_ranges[spec.extra_range_count++] = hal::MemRegion{base, end - base, hal::kMemReserved, 0};
+        };
+        add_range(virt_to_phys(_data_start), virt_to_phys(_kernel_end));
+        for (uint32_t i = 0; i < g_mem.alloc_count(); ++i) {
+            const hal::MemRegion& r = g_mem.alloc_regions()[i];
+            add_range(r.base, r.base + r.size);
+        }
+        const bool ok = cb(ctx, spec);
+        g_kern_pd[0] = 0;
+        asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+        return ok ? 0 : -1;
+    }
+
+    g_kern_pd[0] = 0;
+    asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+
+    load_gdt_and_tss(g_cpu[0]);
+    if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    asm volatile("fninit" ::: "memory");
+    init_pat();
+    init_tsc_aux(0);
+    g_mtrr.apply_cpu();
+    apply_fast_syscall_cpu(g_cpu[0]);
+    init_machine_check(0);
+
+    serial_init();
+    if (g_has_com1) {
+        outb(kCom1 + kUartMcr, saved_com1_mcr);
+        outb(kCom1 + kUartIer, saved_com1_ier);
+    }
+    outb(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic1Data, 0x20); io_wait();
+    outb(kPic2Data, 0x28); io_wait();
+    outb(kPic1Data, 1u << kPicCascadeIrq); io_wait();
+    outb(kPic2Data, kPicCascadeIrq); io_wait();
+    outb(kPic1Data, kPicIcw4X86); io_wait();
+    outb(kPic2Data, kPicIcw4X86); io_wait();
+    outb(kPic1Data, saved_pic1);
+    outb(kPic2Data, saved_pic2);
+
+    g_lapic.init_cpu();
+    if (g_ioapic.active()) g_ioapic.restore(g_cpu[0].hw_id);
+    if (g_hpet.active) hal::hpet_resume(g_hpet);
+    if (ref_active()) g_clock.resume(saved_ticks);
+    if (g_hpet.active && g_lapic_timer.active()) pit_stop();
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        g_cpu[c].clock_checked = 0;
+        g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    aspace_switch(g_cpu[0].aspace);
+
+    g_s3_pci_state.restore(pci_read32, pci_write32, pci_write16);
+
+    if (g_ap_entry && g_cpu.count() > 1u) {
+        g_secondary_reset_done = false;
+        for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+            if (g_cpu[c].started) (void)cpu_start(c, g_ap_entry);
+        }
+    }
+    if (g_cpu[0].ctx) ctx_load(g_cpu[0].ctx);
+    return 1;
+}
+
+[[noreturn]] void hibernate_restore(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
+                                    uint64_t resume_entry, uint64_t resume_ctx, const uint64_t*) {
+    asm volatile("cli" ::: "memory");
+    leave_vmx_this_cpu();
+    s4_stop_pci_dma();
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    if (g_ioapic.active())
+        for (uint32_t irq = 0; irq < hal::x86::g_msi_first_irq; ++irq) g_ioapic.mask(irq);
+    if (g_lapic.active()) {
+        g_lapic.timer_masked(0);
+        reset_secondary_cpus();
+    }
+
+    const size_t tlen = static_cast<size_t>(hal_s4_restore_trampoline_end - hal_s4_restore_trampoline_start);
+    fast_copy(reinterpret_cast<void*>(phys_ptr(0x8000u)), hal_s4_restore_trampoline_start, tlen);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F00u)) = static_cast<uint32_t>(ops_pa);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F04u)) = op_count;
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F08u)) = static_cast<uint32_t>(resume_cr3);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F0Cu)) = static_cast<uint32_t>(resume_entry);
+    *reinterpret_cast<volatile uint32_t*>(phys_ptr(0x8F10u)) = static_cast<uint32_t>(resume_ctx);
+
+    g_kern_pd[0] = kAcpiWindowPde;
+    asm volatile("mov %0, %%cr3" : : "r"(virt_to_phys(&g_kern_pd[0])) : "memory");
+    reinterpret_cast<void (*)()>(0x8000u)();
+    halt();
+}
+
+[[noreturn]] void poweroff_s4() {
+    asm volatile("cli");
+    leave_vmx_this_cpu();
+    crumbs_clear();
+    if (g_acpi.s4_valid && g_acpi.pm1a_cnt != 0) {
+        outw(g_acpi.pm1a_cnt, static_cast<uint16_t>((g_acpi.s4_typa << 10) | (1u << 13)));
+        if (g_acpi.pm1b_cnt != 0) {
+            outw(g_acpi.pm1b_cnt, static_cast<uint16_t>((g_acpi.s4_typb << 10) | (1u << 13)));
+        }
+        for (uint32_t i = 0; i < 10000000u; ++i) asm volatile("pause" ::: "memory");
+    }
+    shutdown();
 }
 
 [[noreturn]] void reboot() {
@@ -3241,6 +3409,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .shutdown = shutdown,
         .reboot = reboot,
         .suspend_s3 = suspend_s3,
+        .hibernate_id = hibernate_id,
+        .hibernate_snapshot = hibernate_snapshot,
+        .hibernate_restore = hibernate_restore,
+        .poweroff_s4 = poweroff_s4,
         .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,

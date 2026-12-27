@@ -816,3 +816,123 @@ hal_s3_resume_entry:
     popfq
     xor %eax, %eax
     ret
+
+/*
+ * ACPI S4 (Suspend-to-Disk) context save/resume and physical page restore trampoline.
+ * int32_t hal_s4_save_context(S3Context64* ctx): returns 0 when saving, 1 when resumed via hal_s4_resume_entry.
+ */
+.global hal_s4_save_context
+.global hal_s4_resume_entry
+.global hal_s4_restore_trampoline_start
+.global hal_s4_restore_trampoline_end
+
+hal_s4_save_context:
+    cli
+    mov %rbx, 0x00(%rcx)
+    mov %rbp, 0x08(%rcx)
+    mov %rdi, 0x10(%rcx)
+    mov %rsi, 0x18(%rcx)
+    mov %r12, 0x20(%rcx)
+    mov %r13, 0x28(%rcx)
+    mov %r14, 0x30(%rcx)
+    mov %r15, 0x38(%rcx)
+    lea 8(%rsp), %rax          /* caller's RSP after ret */
+    mov %rax, 0x40(%rcx)
+    mov 0(%rsp), %rax          /* caller's return RIP */
+    mov %rax, 0x88(%rcx)
+    pushfq
+    popq %rax
+    mov %rax, 0x48(%rcx)
+    mov %cr0, %rax
+    mov %rax, 0x50(%rcx)
+    mov %cr3, %rax
+    mov %rax, 0x58(%rcx)
+    mov %cr4, %rax
+    mov %rax, 0x60(%rcx)
+    sgdt 0x68(%rcx)
+    sidt 0x78(%rcx)
+    xor %eax, %eax
+    ret
+
+hal_s4_resume_entry:
+    cli
+    cld
+    mov 0x60(%rcx), %rax
+    mov %rax, %cr4
+    mov 0x58(%rcx), %rax
+    mov %rax, %cr3
+    mov 0x50(%rcx), %rax
+    mov %rax, %cr0
+    lgdt 0x68(%rcx)
+    lidt 0x78(%rcx)
+
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    xor %eax, %eax
+    mov %ax, %fs
+    mov %ax, %gs
+
+    pushq $0x08
+    lea .Ls4_cs64(%rip), %rax
+    pushq %rax
+    lretq
+.Ls4_cs64:
+    mov 0x40(%rcx), %rsp
+    mov 0x88(%rcx), %rdx       /* saved return RIP */
+    mov 0x00(%rcx), %rbx
+    mov 0x08(%rcx), %rbp
+    mov 0x10(%rcx), %rdi
+    mov 0x18(%rcx), %rsi
+    mov 0x20(%rcx), %r12
+    mov 0x28(%rcx), %r13
+    mov 0x30(%rcx), %r14
+    mov 0x38(%rcx), %r15
+    mov 0x48(%rcx), %rax
+    and $~0x200, %rax
+    pushq %rax
+    popfq
+    mov $1, %eax
+    jmp *%rdx
+
+/* Position-independent S4 page-copy trampoline copied to physical 0x8000 (mailbox at 0x8F00). */
+hal_s4_restore_trampoline_start:
+    cli
+    cld
+    mov $0x8F00, %rbx
+    mov 0x00(%rbx), %rax       /* safe_cr3 (identity-maps all RAM, RWX) */
+    mov %rax, %cr3
+    mov $0x8EF0, %rsp
+    mov 0x08(%rbx), %r8        /* ops_pa (page-chained S4CopyOp[]) */
+    mov 0x10(%rbx), %r9        /* op_count */
+.Ls4_loop64:
+    test %r9, %r9
+    jz .Ls4_done64
+    mov 0x00(%r8), %rsi        /* src_pa (0 = zero-fill, or next ops page PA if dst == ~0) */
+    mov 0x08(%r8), %rdi        /* dst_pa (~0 = chain to next ops page) */
+    cmp $-1, %rdi
+    je .Ls4_chain64
+    mov $512, %rcx             /* 512 * 8 = 4096 bytes */
+    test %rsi, %rsi
+    jz .Ls4_zero64
+    rep movsq
+    jmp .Ls4_next64
+.Ls4_zero64:
+    xor %eax, %eax
+    rep stosq
+.Ls4_next64:
+    add $16, %r8
+    dec %r9
+    jmp .Ls4_loop64
+.Ls4_chain64:
+    mov %rsi, %r8
+    jmp .Ls4_loop64
+.Ls4_done64:
+    wbinvd
+    mov 0x18(%rbx), %rax       /* resume_cr3 (Boot #1's kernel CR3) */
+    mov %rax, %cr3
+    mov 0x28(%rbx), %rcx       /* resume_ctx (&g_s3_ctx, MS x64 arg 0) */
+    mov 0x20(%rbx), %rax       /* resume_entry (hal_s4_resume_entry) */
+    jmp *%rax
+hal_s4_restore_trampoline_end:

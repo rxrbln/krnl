@@ -699,6 +699,7 @@ void finish_exit(Task& p) {
     if (!p.exiting || p.state != TaskState::kTransition || p.threads != 0) return;
     if (p.running_on_cpu != -1 && p.running_on_cpu != static_cast<int32_t>(current_cpu())) return;
     pm_s3_on_task_exit(p.slot);
+    pm_s4_on_task_exit(p.slot);
     cleanup_task_services(p.slot, false);
     end_hold(p);
     close_task_fds(p);
@@ -2895,11 +2896,9 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
     return abi::kErrNotImpl;
 }
 
-int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched) {
-    if (!g_hal || !g_hal->suspend_s3) return abi::kErrNotImpl;
+bool ensure_bsp_for_sleep(Task* caller, bool* should_resched) {
     const hal::CpuId bsp = g_boot->boot_cpu_id;
     const hal::CpuId here = current_cpu();
-
     if (here != bsp) {
         if (g_s3_saved_aff_slot == kNoTask) {
             g_s3_saved_aff_slot = caller->slot;
@@ -2909,18 +2908,21 @@ int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched
         }
         kick_cpu(bsp);
         *should_resched = true;
-        return abi::kErrAgain;
+        return false;
     }
     if (g_s3_saved_aff_slot == caller->slot) {
         affinity(*caller).assign(g_s3_saved_aff);
         g_s3_saved_aff_slot = kNoTask;
     }
+    return true;
+}
 
+uint32_t park_aps_for_sleep() {
+    const hal::CpuId bsp = g_boot->boot_cpu_id;
     uint32_t expected_aps = 0;
     for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
         if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) ++expected_aps;
     }
-    klog_fmt_unlocked_kern("[kern] acpi s3: suspending (wake_secs=%u, aps=%u)\n", wake_secs, expected_aps);
     __atomic_store_n(&g_s3_parked_aps, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_s3_quiesce, 1u, __ATOMIC_RELEASE);
     if (expected_aps > 0u) {
@@ -2943,18 +2945,33 @@ int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched
         }
         kern_lock_acquire();
     }
+    return expected_aps;
+}
 
-    const int32_t rc = g_hal->suspend_s3(wake_secs);
+void unpark_aps_after_sleep(bool resumed) {
+    const hal::CpuId bsp = g_boot->boot_cpu_id;
     __atomic_store_n(&g_s3_quiesce, 0u, __ATOMIC_RELEASE);
     start_ticks(bsp);
-    if (rc == 0) {
-        ++g_s3_count;
+    if (resumed) {
         pci_refresh_pm_states();
         if (g_hal->rtc_unix_secs) {
             const uint64_t rtc = g_hal->rtc_unix_secs();
             const uint64_t elapsed = g_timer_ticks / 100u;
             g_rtc_base_secs = (rtc > elapsed) ? (rtc - elapsed) : 0ULL;
         }
+    }
+}
+
+int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched) {
+    if (!g_hal || !g_hal->suspend_s3) return abi::kErrNotImpl;
+    if (!ensure_bsp_for_sleep(caller, should_resched)) return abi::kErrAgain;
+
+    const uint32_t expected_aps = park_aps_for_sleep();
+    klog_fmt_unlocked_kern("[kern] acpi s3: suspending (wake_secs=%u, aps=%u)\n", wake_secs, expected_aps);
+    const int32_t rc = g_hal->suspend_s3(wake_secs);
+    unpark_aps_after_sleep(rc == 0);
+    if (rc == 0) {
+        ++g_s3_count;
         klog_fmt_unlocked_kern("[kern] acpi s3: resumed (count=%u)\n", g_s3_count);
     } else {
         klog_fmt_unlocked_kern("[kern] acpi s3: failed (rc=%d)\n", rc);

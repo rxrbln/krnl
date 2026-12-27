@@ -179,6 +179,8 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
         if (e - s >= meta_bytes && (meta_end == 0 || s > meta_pa)) meta_pa = s, meta_end = s + meta_bytes;
     });
     if (meta_end == 0) return;
+    meta_pa_ = meta_pa;
+    meta_end_ = meta_end;
 
     const uintptr_t meta_va = phys_direct_base + static_cast<uintptr_t>(meta_pa);
     memset(reinterpret_cast<void*>(meta_va), 0, meta_bytes);

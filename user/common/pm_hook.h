@@ -36,7 +36,7 @@ public:
         int32_t rc = abi::kErrOk;
         const auto op = static_cast<abi::OpCode>(msg.op);
         if (op == abi::OpCode::kWrite && msg.client_id == 0u) {
-            if (msg.file_offset == abi::kPmActionSuspend) {
+            if (msg.file_offset == abi::kPmActionSuspend || msg.file_offset == abi::kPmActionHibernate) {
                 rc = on_suspend();
             } else if (msg.file_offset == abi::kPmActionResume) {
                 rc = on_resume();

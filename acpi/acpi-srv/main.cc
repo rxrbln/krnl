@@ -65,7 +65,7 @@ struct Service {
     void objects(usr::Vec<uint8_t>& out);
     void encode(Writer& w, const Ptr& v, uint32_t depth);
     Ptr decode(Reader& r, uint32_t depth);
-    int32_t pm_suspend();
+    int32_t pm_suspend(uint64_t state);
     int32_t pm_resume();
 
     abi::IoRing& ring;
@@ -74,6 +74,7 @@ struct Service {
     Aml aml;
     Events events;
     usr::PmHook pm;
+    uint64_t pm_sleep_state = 3u;
     usr::Vec<Table> tables;
     usr::Vec<File*> files;
     usr::ClientShmWindow shm;
@@ -715,29 +716,30 @@ int32_t Service::write(File& f, const abi::IpcMsg& msg) {
     return rc;
 }
 
-int32_t Service::pm_suspend() {
-    const Ptr s3 = aml.make_int(3);
+int32_t Service::pm_suspend(uint64_t state) {
+    pm_sleep_state = state;
+    const Ptr sx = aml.make_int(state);
     if (Node* const pts = aml.find("\\_PTS")) {
-        (void)aml.eval(pts, &s3, 1);
+        (void)aml.eval(pts, &sx, 1);
         Text l;
-        add_text(l, "pm: _PTS(3) evaluated");
+        add_text(l, state == 4u ? "pm: _PTS(4) evaluated" : "pm: _PTS(3) evaluated");
         log(l);
     }
     if (Node* const gts = aml.find("\\_GTS")) {
-        (void)aml.eval(gts, &s3, 1);
+        (void)aml.eval(gts, &sx, 1);
     }
     return abi::kErrOk;
 }
 
 int32_t Service::pm_resume() {
-    const Ptr s3 = aml.make_int(3);
+    const Ptr sx = aml.make_int(pm_sleep_state);
     if (Node* const bfs = aml.find("\\_BFS")) {
-        (void)aml.eval(bfs, &s3, 1);
+        (void)aml.eval(bfs, &sx, 1);
     }
     if (Node* const wak = aml.find("\\_WAK")) {
-        (void)aml.eval(wak, &s3, 1);
+        (void)aml.eval(wak, &sx, 1);
         Text l;
-        add_text(l, "pm: _WAK(3) evaluated");
+        add_text(l, pm_sleep_state == 4u ? "pm: _WAK(4) evaluated" : "pm: _WAK(3) evaluated");
         log(l);
     }
     if (started) events.resume();
@@ -785,7 +787,8 @@ void Service::serve() {
         if (irq) q.aux[0] = fadt.sci;
         else q.aux[1] = 1000;
         if (usr::ring_call(ring, q) <= 0) continue;
-        if (pm.handle(ring, msg, [this] { return pm_suspend(); }, [this] { return pm_resume(); })) continue;
+        if (pm.handle(ring, msg, [this, &msg] { return pm_suspend(msg.file_offset == abi::kPmActionHibernate ? 4u : 3u); },
+                      [this] { return pm_resume(); })) continue;
         const auto op = static_cast<abi::OpCode>(msg.op);
         File* const f = op != abi::OpCode::kOpen && op != abi::OpCode::kStat && msg.fid && msg.fid <= files.size() ? files[msg.fid - 1] : nullptr;
         const uint8_t* data = nullptr;

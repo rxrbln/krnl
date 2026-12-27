@@ -1588,6 +1588,14 @@ int pm_path_cmp(const kern::ByteBuf& a, const kern::ByteBuf& b) {
     return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
 }
 
+} // namespace
+
+void pm_record_last_stats(uint32_t suspended, uint32_t resumed, uint32_t timeouts) {
+    g_pm_s3.last_suspended = suspended;
+    g_pm_s3.last_resumed = resumed;
+    g_pm_s3.last_timeouts = timeouts;
+}
+
 uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch) {
     uint32_t n = 0u;
     for (size_t i = 0; i < g_services.size() && n < kPmMaxHooks; ++i) {
@@ -1612,6 +1620,8 @@ uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch) {
     }
     return n;
 }
+
+namespace {
 
 int32_t send_pm_hook(Task* t, uint32_t svc_idx, uint64_t action, bool* should_resched) {
     ServiceEndpoint& svc = g_services[svc_idx];
@@ -1921,7 +1931,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kDevPower) {
         if ((t->caps & abi::kCapSuper) == 0 && t->uid != 0) return abi::kErrPerm;
-        char cmd[32]{};
+        char cmd[64]{};
         size_t n = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, n)) return abi::kErrInval;
         while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) --n;
@@ -1948,6 +1958,19 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
             }
             return pm_s3_step(t, wake_secs, sqe.len, should_resched);
+        }
+        if ((n > 10u && str_starts_with(cmd, n, "hibernate ")) ||
+            (n > 5u && str_starts_with(cmd, n, "disk "))) {
+            size_t i = str_starts_with(cmd, n, "hibernate ") ? 10u : 5u;
+            while (i < n && cmd[i] == ' ') ++i;
+            if (i >= n) return abi::kErrInval;
+            return pm_s4_hibernate_step(t, cmd + i, n - i, sqe.len, should_resched);
+        }
+        if (n > 7u && str_starts_with(cmd, n, "resume ")) {
+            size_t i = 7u;
+            while (i < n && cmd[i] == ' ') ++i;
+            if (i >= n) return abi::kErrInval;
+            return pm_s4_resume_step(t, cmd + i, n - i, sqe.len, should_resched);
         }
         return abi::kErrInval;
     }
@@ -2950,9 +2973,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         kern::String out;
         uint32_t hooks[kPmMaxHooks]{};
         const uint32_t nhooks = collect_pm_hooks(hooks, nullptr);
-        out.fmt("states: poweroff reboot%s\nsuspends=%u hooks=%u",
+        out.fmt("states: poweroff reboot%s%s\nsuspends=%u hibernates=%u hooks=%u",
                 g_hal && g_hal->suspend_s3 ? " suspend(s3)" : "",
-                g_s3_count, nhooks);
+                g_hal && g_hal->hibernate_snapshot && g_hal->hibernate_restore ? " hibernate(s4)" : "",
+                g_s3_count, g_s4_count, nhooks);
         for (uint32_t i = 0; i < nhooks; ++i) {
             const kern::ByteBuf& p = g_services[hooks[i]].path;
             out.fmt(" %.*s", static_cast<int>(p.size() - 8u), p.data() + 8u);

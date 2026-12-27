@@ -127,8 +127,9 @@ inline constexpr uint32_t kPciPmQuery  = 0xFFu;
 
 // Kernel-initiated power management actions sent to /dev/pm/<NN>-<name> endpoints
 // (IpcMsg: op=kWrite, client_id=0, file_offset=kPmAction*).
-inline constexpr uint64_t kPmActionSuspend = 1u;
-inline constexpr uint64_t kPmActionResume  = 2u;
+inline constexpr uint64_t kPmActionSuspend   = 1u;
+inline constexpr uint64_t kPmActionResume    = 2u;
+inline constexpr uint64_t kPmActionHibernate = 3u;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

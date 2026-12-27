@@ -2434,11 +2434,17 @@ struct S3Context64 {
     uint64_t rsp, rflags, cr0, cr3, cr4;
     uint8_t  gdtr[16];
     uint8_t  idtr[16];
+    uint64_t rip;
 };
+static_assert(offsetof(S3Context64, rip) == 0x88);
 
 extern "C" int32_t hal_s3_suspend_enter(S3Context64* ctx, uint16_t pm1a_cnt, uint16_t pm1a_val,
                                         uint16_t pm1b_cnt, uint16_t pm1b_val);
 extern "C" void hal_s3_resume_entry();
+extern "C" int32_t hal_s4_save_context(S3Context64* ctx);
+extern "C" void hal_s4_resume_entry();
+extern "C" const uint8_t hal_s4_restore_trampoline_start[];
+extern "C" const uint8_t hal_s4_restore_trampoline_end[];
 
 alignas(16) uint8_t g_s3_resume_stack[1024]{};
 hal::x86::PciSuspendState g_s3_pci_state{};
@@ -2635,6 +2641,237 @@ int32_t suspend_s3(uint32_t wake_secs) {
     outw(0xB004, 0x2000);
     outw(0x4004, 0x3400);
     halt();
+}
+
+uint64_t hibernate_id() {
+    uint64_t h = 0x53345F3634454649ULL; // "S4_64EFI"
+    h ^= reinterpret_cast<uint64_t>(&__ImageBase[0]) * 0x9E3779B97F4A7C15ULL;
+    h ^= reinterpret_cast<uint64_t>(&hal_s4_resume_entry) * 0xBF58476D1CE4E5B9ULL;
+    const char* s = __DATE__ __TIME__;
+    for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 0x100000001B3ULL;
+    return h;
+}
+
+void s4_stop_pci_dma() {
+    for (uint16_t bus = 0; bus < 8u; ++bus) {
+        for (uint8_t slot = 0; slot < 32u; ++slot) {
+            const uint32_t id0 = pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x00);
+            if (id0 == 0xFFFFFFFFu || id0 == 0u) continue;
+            const uint8_t hdr = static_cast<uint8_t>(pci_read32(static_cast<uint8_t>(bus), slot, 0, 0x0C) >> 16);
+            const uint8_t nfunc = (hdr & 0x80u) ? 8u : 1u;
+            for (uint8_t fn = 0; fn < nfunc; ++fn) {
+                const uint32_t id = (fn == 0) ? id0 : pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x00);
+                if (id == 0xFFFFFFFFu || id == 0u) continue;
+                const uint32_t cls = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x08);
+                if (((cls >> 24) & 0xFFu) == 0x06u) continue; // never disable bridges
+                const uint32_t cmd = pci_read32(static_cast<uint8_t>(bus), slot, fn, 0x04) & 0xFFFFu;
+                if ((cmd & 0x04u) != 0u) pci_write16(static_cast<uint8_t>(bus), slot, fn, 0x04, static_cast<uint16_t>(cmd & ~0x04u));
+            }
+        }
+    }
+}
+
+int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
+    if (this_cpu().id != 0 || !cb) return -1;
+    asm volatile("cli" ::: "memory");
+
+    const bool had_vmx = g_cpu[0].vmx_active;
+    if (had_vmx) {
+        if (g_cpu[0].loaded_vmcs_pa != 0) {
+            (void)hal::x86::IntelVmx::vmclear(g_cpu[0].loaded_vmcs_pa);
+            g_cpu[0].loaded_vmcs_pa = 0;
+        }
+        hal::x86::IntelVmx::leave_cpu();
+        __atomic_store_n(&g_cpu[0].vmx_active, false, __ATOMIC_RELEASE);
+    }
+
+    const uint64_t saved_ticks = timer_now();
+    const uint64_t saved_fs_base = read_fs_base();
+    const uint64_t saved_user_gs = rdmsr(hw::kMsrKernelGsBase);
+    const uint8_t saved_pic1 = inb(kPic1Data);
+    const uint8_t saved_pic2 = inb(kPic2Data);
+    const uint8_t saved_com1_ier = g_has_com1 ? inb(kCom1 + kUartIer) : 0u;
+    const uint8_t saved_com1_mcr = g_has_com1 ? inb(kCom1 + kUartMcr) : 0u;
+    g_s3_pci_state.save(pci_read32);
+
+    // Ensure phys 0x8000 is executable in Boot #1's restored CR3 when trampoline switches to it.
+    if (g_nx_kernel) {
+        g_kern_pt0[8] &= ~kNx;
+        asm volatile("invlpg (%0)" : : "r"(uintptr_t{0x8000u}) : "memory");
+    }
+
+    const int32_t resumed = hal_s4_save_context(&g_s3_ctx);
+    if (resumed == 0) {
+        hal::S4SnapshotSpec spec{};
+        spec.kernel_id = hibernate_id();
+        spec.resume_cr3 = reinterpret_cast<uint64_t>(&g_kern_pml4[0]);
+        spec.resume_entry = reinterpret_cast<uint64_t>(&hal_s4_resume_entry);
+        spec.resume_ctx = reinterpret_cast<uint64_t>(&g_s3_ctx);
+        auto add_range = [&](uint64_t base, uint64_t end) {
+            base &= ~4095ULL;
+            end = (end + 4095ULL) & ~4095ULL;
+            if (end <= base || spec.extra_range_count >= 96u) return;
+            spec.extra_ranges[spec.extra_range_count++] = hal::MemRegion{base, end - base, hal::kMemReserved, 0};
+        };
+        (void)each_image_section([&](uint64_t start, uint64_t end, uint32_t flags) {
+            if ((flags & 0x80000000u) != 0u) add_range(start, end);
+        });
+        for (uint32_t i = 0; i < g_mem.alloc_count(); ++i) {
+            const hal::MemRegion& r = g_mem.alloc_regions()[i];
+            add_range(r.base, r.base + r.size);
+        }
+        const bool ok = cb(ctx, spec);
+        if (g_nx_kernel) {
+            g_kern_pt0[8] |= kNx;
+            asm volatile("invlpg (%0)" : : "r"(uintptr_t{0x8000u}) : "memory");
+        }
+        if (!ok && had_vmx) {
+            const bool active = g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]));
+            __atomic_store_n(&g_cpu[0].vmx_active, active, __ATOMIC_RELEASE);
+        }
+        return ok ? 0 : -1;
+    }
+
+    // Resumed from disk via hal_s4_resume_entry! Restore BSP hardware, PCI, clocks, and APs.
+    load_gdt_and_tss(g_cpu[0]);
+    if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    asm volatile("fninit" ::: "memory");
+    init_cpu_gs(g_cpu[0]);
+    init_syscall_msrs();
+    init_pat();
+    init_tsc_aux(0);
+    write_fs_base(saved_fs_base);
+    wrmsr(hw::kMsrKernelGsBase, saved_user_gs);
+    init_machine_check(0);
+    if (g_amd_svm.available) {
+        g_amd_svm.init_cpu(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]));
+    } else if (had_vmx) {
+        const bool active = g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]));
+        __atomic_store_n(&g_cpu[0].vmx_active, active, __ATOMIC_RELEASE);
+    }
+
+    serial_init();
+    if (g_has_com1) {
+        outb(kCom1 + kUartMcr, saved_com1_mcr);
+        outb(kCom1 + kUartIer, saved_com1_ier);
+    }
+    outb(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic1Data, 0x20); io_wait();
+    outb(kPic2Data, 0x28); io_wait();
+    outb(kPic1Data, 1u << kPicCascadeIrq); io_wait();
+    outb(kPic2Data, kPicCascadeIrq); io_wait();
+    outb(kPic1Data, kPicIcw4X86); io_wait();
+    outb(kPic2Data, kPicIcw4X86); io_wait();
+    outb(kPic1Data, saved_pic1);
+    outb(kPic2Data, saved_pic2);
+
+    g_lapic.init_cpu();
+    if (g_ioapic.active()) g_ioapic.restore(g_cpu[0].hw_id);
+    if (g_hpet.active) {
+        hal::hpet_resume(g_hpet);
+        g_clock.resume(saved_ticks);
+    } else if (g_pit_per_tsc_fp32 != 0) {
+        g_tsc_base = rdtsc64();
+    }
+    if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        g_cpu[c].clock_checked = 0;
+        g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    aspace_switch(g_cpu[0].aspace);
+
+    g_s3_pci_state.restore(pci_read32, pci_write32, pci_write16);
+
+    if (g_ap_entry && g_cpu.count() > 1u) {
+        g_secondary_reset_done = false;
+        for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+            if (!g_cpu[c].started) continue;
+            __atomic_store_n(&g_cpu[c].ap_entered, 0u, __ATOMIC_RELEASE);
+            if (cpu_start(c, g_ap_entry) == nullptr) {
+                hal::x86::Stopwatch watch(g_hpet);
+                while (__atomic_load_n(&g_cpu[c].ap_entered, __ATOMIC_ACQUIRE) == 0u && watch.us() < 500000u) {
+                    asm volatile("pause");
+                }
+            }
+        }
+    }
+    if (g_nx_kernel) {
+        g_kern_pt0[8] |= kNx;
+        asm volatile("invlpg (%0)" : : "r"(uintptr_t{0x8000u}) : "memory");
+    }
+    if (g_cpu[0].ctx) ctx_load(g_cpu[0].ctx);
+    return 1;
+}
+
+[[noreturn]] void hibernate_restore(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
+                                    uint64_t resume_entry, uint64_t resume_ctx, const uint64_t safe_pt_pas[6]) {
+    asm volatile("cli" ::: "memory");
+    if (g_cpu[0].vmx_active) {
+        if (g_cpu[0].loaded_vmcs_pa != 0) {
+            (void)hal::x86::IntelVmx::vmclear(g_cpu[0].loaded_vmcs_pa);
+            g_cpu[0].loaded_vmcs_pa = 0;
+        }
+        hal::x86::IntelVmx::leave_cpu();
+        __atomic_store_n(&g_cpu[0].vmx_active, false, __ATOMIC_RELEASE);
+    }
+    s4_stop_pci_dma();
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    if (g_ioapic.active())
+        for (uint32_t irq = 0; irq < hal::x86::g_msi_first_irq; ++irq) g_ioapic.mask(irq);
+    if (g_lapic.active()) {
+        g_lapic.timer_masked(0);
+        reset_secondary_cpus();
+    }
+
+    // Build a safe RWX identity PML4 in the 6 caller-provided safe pages (not overlapping any dst_pa).
+    auto* pml4 = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[0]));
+    auto* pdpt = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[1]));
+    for (uint32_t k = 0; k < 6u; ++k) {
+        auto* p = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[k]));
+        for (uint32_t i = 0; i < 512u; ++i) p[i] = 0;
+    }
+    pml4[0] = safe_pt_pas[1] | 0x03ULL;
+    for (uint64_t g = 0; g < 4u; ++g) {
+        pdpt[g] = safe_pt_pas[2u + g] | 0x03ULL;
+        auto* pd = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(safe_pt_pas[2u + g]));
+        for (uint64_t i = 0; i < 512u; ++i) pd[i] = ((g << 30) | (i << 21)) | 0x83ULL;
+    }
+    if (g_giant_pages) {
+        for (uint64_t g = 4u; g < 512u; ++g) pdpt[g] = (g << 30) | 0x83ULL;
+    }
+
+    constexpr uintptr_t kTramp = 0x8000u;
+    const size_t tlen = static_cast<size_t>(hal_s4_restore_trampoline_end - hal_s4_restore_trampoline_start);
+    auto* dst = reinterpret_cast<uint8_t*>(kTramp);
+    for (size_t i = 0; i < tlen; ++i) dst[i] = hal_s4_restore_trampoline_start[i];
+    if (g_nx_kernel) {
+        g_kern_pt0[8] &= ~kNx;
+        asm volatile("invlpg (%0)" : : "r"(kTramp) : "memory");
+    }
+
+    *reinterpret_cast<volatile uint64_t*>(0x8F00u) = safe_pt_pas[0];
+    *reinterpret_cast<volatile uint64_t*>(0x8F08u) = ops_pa;
+    *reinterpret_cast<volatile uint64_t*>(0x8F10u) = op_count;
+    *reinterpret_cast<volatile uint64_t*>(0x8F18u) = resume_cr3;
+    *reinterpret_cast<volatile uint64_t*>(0x8F20u) = resume_entry;
+    *reinterpret_cast<volatile uint64_t*>(0x8F28u) = resume_ctx;
+
+    reinterpret_cast<void (*)()>(kTramp)();
+    halt();
+}
+
+[[noreturn]] void poweroff_s4() {
+    asm volatile("cli" ::: "memory");
+    if (g_acpi.s4_valid && g_acpi.pm1a_cnt != 0) {
+        outw(g_acpi.pm1a_cnt, static_cast<uint16_t>((g_acpi.s4_typa << 10) | (1u << 13)));
+        if (g_acpi.pm1b_cnt != 0) {
+            outw(g_acpi.pm1b_cnt, static_cast<uint16_t>((g_acpi.s4_typb << 10) | (1u << 13)));
+        }
+        for (uint32_t i = 0; i < 10000000u; ++i) asm volatile("pause" ::: "memory");
+    }
+    shutdown();
 }
 
 [[noreturn]] void reboot() {
@@ -3645,6 +3882,10 @@ void hold_low_ram() {
         .shutdown = shutdown,
         .reboot = reboot,
         .suspend_s3 = suspend_s3,
+        .hibernate_id = hibernate_id,
+        .hibernate_snapshot = hibernate_snapshot,
+        .hibernate_restore = hibernate_restore,
+        .poweroff_s4 = poweroff_s4,
         .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,

@@ -822,6 +822,40 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
 }
 #endif
 
+// Attempt early ACPI S4 resume from `resume=<dev>` before mounting any disk filesystems.
+void try_s4_resume(abi::IoRing& ring, const char* spec, size_t len, int32_t blk_pid) {
+    if (!spec || len == 0 || len >= 64u) return;
+    char dev[64];
+    __builtin_memcpy(dev, spec, len);
+    dev[len] = '\0';
+    // Wait up to ~3 s for blk-srv (and usb-srv if present) to register the target block device.
+    for (unsigned attempt = 0; attempt < 150u; ++attempt) {
+        const int32_t fd = open_retry(ring, dev, abi::kOpenRead, 4);
+        if (fd >= 0) {
+            usr::close(ring, fd);
+            break;
+        }
+        if (blk_pid > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(blk_pid),
+                                                              0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) {
+            return;
+        }
+        sleep_ms(ring, 20);
+    }
+    const int32_t pfd = usr::p9_open(ring, "/dev/power", abi::kOpenWrite);
+    if (pfd < 0) return;
+    char cmd[80];
+    const size_t n = usr::fmt_append(cmd, 0, "resume %s", dev);
+    usr::KlogLine(ring).s("[init] checking S4 resume image on ").s(dev);
+    const abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pfd),
+                                      reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(n), 0, 50);
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+    usr::close(ring, pfd);
+    if (r < 0 && r != abi::kErrNoEnt) {
+        usr::KlogLine(ring).s("[init] S4 resume from ").s(dev).s(" failed (").s("-").u(static_cast<uint32_t>(-r)).s(")");
+    }
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -864,6 +898,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     size_t nfs_len = 0;
     const char* smb_spec = nullptr;
     size_t smb_len = 0;
+    const char* resume_spec = nullptr;
+    size_t resume_len = 0;
     bool vga_console = false;
     bool pine_graphical_opt = false;
     bool pine_audio_opt = false;
@@ -874,6 +910,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (starts_with(p, "root=")) root_spec = p + 5;
             if (starts_with(p, "nfs=")) nfs_spec = p + 4;
             if (starts_with(p, "smb=")) smb_spec = p + 4;
+            if (starts_with(p, "resume=")) resume_spec = p + 7;
             if (starts_with(p, "console=vga") && (!p[11] || p[11] == ' ' || p[11] == '\n'))
                 vga_console = true;
             if (starts_with(p, "pine.gui=1") && (!p[10] || p[10] == ' ' || p[10] == '\n'))
@@ -886,6 +923,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         while (root_spec && root_spec[root_len] && root_spec[root_len] != ' ' && root_spec[root_len] != '\n') ++root_len;
         while (nfs_spec && nfs_spec[nfs_len] && nfs_spec[nfs_len] != ' ' && nfs_spec[nfs_len] != '\n') ++nfs_len;
         while (smb_spec && smb_spec[smb_len] && smb_spec[smb_len] != ' ' && smb_spec[smb_len] != '\n') ++smb_len;
+        while (resume_spec && resume_spec[resume_len] && resume_spec[resume_len] != ' ' && resume_spec[resume_len] != '\n') ++resume_len;
     }
     // When root= is given, ext2-srv mounts at "/" and tmpfs-srv mounts at "/tmp".
     // Without root=, tmpfs-srv mounts at "/" (with /boot zero-copy bootfs, /dev, /proc, /tmp).
@@ -929,6 +967,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ManagedSvc& hid = daemons[5];
         hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
     }
+
+    if (resume_len) try_s4_resume(ring, resume_spec, resume_len, svcs[1].pid);
 
     const bool pine_graphical = board_usb && pine_graphical_opt;
     const bool pine_audio = board_usb && pine_audio_opt;

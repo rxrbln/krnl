@@ -21,6 +21,8 @@ public:
     MemRegion* begin() { return regions_; }
     MemRegion* end() { return regions_ + count_; }
     uint32_t count() const { return count_; }
+    const MemRegion* alloc_regions() const { return allocs_; }
+    uint32_t alloc_count() const { return alloc_count_; }
     void clear() { count_ = 0; }
     uint64_t lost() const { return lost_; } // bytes that could not be recorded
 
@@ -96,9 +98,28 @@ public:
 
 private:
     void* zeroed(uint64_t pa, uint64_t size) {
+        record_alloc(pa, size);
         auto* p = reinterpret_cast<uint8_t*>(direct_ + static_cast<uintptr_t>(pa));
         for (uint64_t i = 0; i < size; ++i) p[i] = 0;
         return p;
+    }
+
+    void record_alloc(uint64_t pa, uint64_t size) {
+        if (size == 0) return;
+        for (uint32_t i = 0; i < alloc_count_; ++i) {
+            if (allocs_[i].base + allocs_[i].size == pa) {
+                allocs_[i].size += size;
+                return;
+            }
+            if (pa + size == allocs_[i].base) {
+                allocs_[i].base = pa;
+                allocs_[i].size += size;
+                return;
+            }
+        }
+        if (alloc_count_ < 64u) {
+            allocs_[alloc_count_++] = MemRegion{.base = pa, .size = size, .kind = kMemReserved, .reserved = 0};
+        }
     }
 
     bool grow() {
@@ -119,8 +140,9 @@ private:
     }
 
     MemRegion first_[16]{};
+    MemRegion allocs_[64]{};
     MemRegion* regions_ = first_;
-    uint32_t count_ = 0, cap_ = 16;
+    uint32_t count_ = 0, cap_ = 16, alloc_count_ = 0;
     uint64_t reach_, lost_ = 0;
     uintptr_t direct_;
 };

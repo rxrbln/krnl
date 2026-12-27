@@ -33,6 +33,7 @@ SECTIONS
     }
 
     .data : AT(ADDR(.data) - KERNEL_VMA) ALIGN(4096) {
+        _data_start = .;
         *(.data .data.*)
     }
 

@@ -308,6 +308,21 @@ struct KernelCallbacks {
     void (*tlb_shootdown_all)() = nullptr;
 };
 
+// One 4 KiB page copy operation for ACPI S4 hibernate restore (src_pa == 0 means zero-fill dst_pa).
+struct S4CopyOp {
+    uint64_t src_pa;
+    uint64_t dst_pa;
+};
+
+struct S4SnapshotSpec {
+    uint64_t  kernel_id;
+    uint64_t  resume_cr3;
+    uint64_t  resume_entry;
+    uint64_t  resume_ctx;
+    uint32_t  extra_range_count;
+    MemRegion extra_ranges[96];
+};
+
 // Address range the CPU forwards to the PCI root complex; raw holds the registers for the boot log.
 struct PciHostWindow {
     uint64_t base;
@@ -449,6 +464,12 @@ struct HalOps {
     void (*reboot)() = nullptr;
     // ACPI S3 Suspend-to-RAM (optional; wake_secs > 0 arms RTC alarm wake). Returns 0 on resume, < 0 on error.
     int32_t (*suspend_s3)(uint32_t wake_secs) = nullptr;
+    // ACPI S4 Suspend-to-Disk (hibernation) support (optional).
+    uint64_t (*hibernate_id)() = nullptr;
+    int32_t (*hibernate_snapshot)(bool (*cb)(void* ctx, const S4SnapshotSpec& spec), void* ctx) = nullptr;
+    void (*hibernate_restore)(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
+                              uint64_t resume_entry, uint64_t resume_ctx, const uint64_t safe_pt_pas[6]) = nullptr;
+    void (*poweroff_s4)() = nullptr;
     // Prepare a direct kernel handoff in three scratch pages. On execute, success never returns.
     // image: the entry of a kernel relocated in place, or the staged copy of one that has to move to a fixed address.
     bool (*kexec)(uint32_t image, PhysAddr scratch, bool execute) = nullptr;
