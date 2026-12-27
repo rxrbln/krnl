@@ -1586,10 +1586,21 @@ void ipi_send(hal::CpuId cpu) {
     if (g_cpu.has(cpu)) g_lapic.ipi(g_cpu[cpu].hw_id, 0xF0);
 }
 
+uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t);
+
+// The onboard TI IEEE 1394 function carries the Latitude D800 subsystem ID.
+bool kbd_reset_requested() {
+    if (g_cpu.count() != 1 || hal::cmdline_has(g_cmdline, "reboot=default")) return false;
+    if (hal::cmdline_has(g_cmdline, "reboot=kbd")) return true;
+    return pci_read32(0, 31, 0, 0) == 0x24CC8086u &&
+           pci_read32(2, 1, 2, 0) == 0x802B104Cu && pci_read32(2, 1, 2, 0x2C) == 0x014E1028u;
+}
+
 bool g_rdmsr_fixup_ok = false;
 
 void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
+    if (kbd_reset_requested()) r.s("[hal] reboot=kbd (PCI DMA stop, cold POST, 8042)\n");
     if (g_lapic.active()) {
         r.s(g_acpi.madt ? "[acpi] madt cpus=" : "[hal] cpuid cpus=").u(g_cpu.count()).s(" lapic=").x(g_lapic_base).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
         r.s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
@@ -1979,10 +1990,30 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
     shutdown();
 }
 
+// The D800 can remain powered off after an ICH4-M FULL_RST. Stop DMA
+// and request BIOS POST before pulsing the keyboard controller reset line.
+void keyboard_restart() {
+    hal::x86::pci_stop_dma_all(pci_read32, pci_write16);
+    *reinterpret_cast<volatile uint16_t*>(phys_ptr(0x472)) = 0;
+    asm volatile("wbinvd" ::: "memory");
+    auto delay = [](uint32_t us) {
+        hal::x86::Stopwatch timer(g_hpet);
+        for (unsigned n = 0; n < 100000 && timer.us() < us; ++n) asm volatile("pause");
+    };
+    for (unsigned attempt = 0; attempt < 10; ++attempt) {
+        for (unsigned poll = 0; poll < 10000 && (inb(kPs2Stat) & kPs2StatInFull); ++poll) io_wait();
+        if (inb(kPs2Stat) & kPs2StatInFull) continue;
+        delay(50);
+        outb(kPs2Cmd, kPs2CmdReset);
+        delay(1000);
+    }
+}
+
 [[noreturn]] void reboot() {
     asm volatile("cli");
     leave_vmx_this_cpu();
     crumbs_clear();
+    if (kbd_reset_requested()) keyboard_restart();
     if (g_acpi.reset_supported && g_acpi.reset_addr != 0) {
         if (g_acpi.reset_space == 1u && g_acpi.reset_addr < 0x10000ULL) {
             outb(static_cast<uint16_t>(g_acpi.reset_addr), g_acpi.reset_value);
