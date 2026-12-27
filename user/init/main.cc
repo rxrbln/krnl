@@ -108,9 +108,12 @@ struct ManagedSvc {
     Image*      image = nullptr;
     bool        ssh = false;
     int32_t last_pid = 0, last_exit = 0;
+    ManagedSvc* dependency = nullptr;
+    bool reconnect = false; // replace a stale client after its provider changes
     bool ready = false, wanted = false, completed = false;
-    int32_t last_error = 0;
+    int32_t provider = 0, last_error = 0;
     uint32_t restarts = 0;
+    uint64_t stopping_us = 0;
     unsigned card = 0;
 };
 
@@ -826,7 +829,7 @@ int32_t kexec(abi::IoRing& ring, Image*& image, ManagedSvc* svcs, ManagedSvc* da
 void started(abi::IoRing& ring, ManagedSvc& s) {
     s.started_us = usr::clock_us(ring);
     s.crash_count = 0;
-    s.retry_us = 0;
+    s.retry_us = s.stopping_us = 0;
     s.completed = false;
     s.last_error = 0;
     s.wanted = s.ready = s.pid > 0;
@@ -901,6 +904,7 @@ struct Control {
     int32_t result = 0;
     bool core_restart = false;
     uint32_t restarted = 0;
+    int32_t provider = 0; // supervisor snapshot at dispatch, before the worker owns the target
 
     uint32_t status() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
     bool owns(const ManagedSvc* s) const {
@@ -966,6 +970,7 @@ struct Control {
             started(ring, *s);
             if (action == Action::Stop) continue;
             s->wanted = true;
+            s->provider = provider;
             s->pid = launch(ring, *s);
             if (s->pid < 0) {
                 const int32_t rc = s->pid;
@@ -1004,6 +1009,7 @@ struct Control {
                     ++image->refs;
                     s.pid = candidate;
                     started(ring, s);
+                    s.provider = provider;
                     if (restore) ++restarted, ++s.restarts;
                     return 0;
                 }
@@ -1022,6 +1028,7 @@ struct Control {
                 ++s.restarts;
                 started(ring, s);
                 s.ready = false; // checked asynchronously after rollback
+                s.provider = provider;
                 usr::KlogLine(ring).s("[init] restored ").s(s.name).s(" after failed load");
             }
         }
@@ -1276,6 +1283,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     svcs[3].endpoint = root_len ? "/tmp" : "/";
     daemons[3].endpoint = root_len ? "/" : "/ext2";
+    // Only replace clients that cannot reuse descriptors from an old server.
+    // Keep mounted filesystems alive. Bluetooth can use UART without USB.
+    const auto needs = [](ManagedSvc& client, ManagedSvc& server, bool reconnect) {
+        client.dependency = &server;
+        client.provider = server.pid;
+        client.reconnect = reconnect;
+    };
+    needs(daemons[1], svcs[2], true);  // httpd
+    needs(daemons[2], svcs[2], true);  // rshd
+    needs(ssh, svcs[2], true);
+    needs(daemons[9], svcs[2], false); // nfs
+    needs(daemons[15], svcs[2], false); // smb
+    needs(daemons[10], daemons[6], true); // wm
+    needs(daemons[14], usb, true); // uvc
+    const auto available = [&](const ManagedSvc& s) {
+        return !s.dependency || (!job.owns(s.dependency) && s.dependency->ready);
+    };
     const uint64_t boot = usr::clock_us(ring);
     for_each([&](ManagedSvc& s) {
         s.started_us = boot;
@@ -1291,6 +1315,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         s.ready = false;
         s.last_pid = old;
         s.last_exit = code;
+        if (s.stopping_us || (s.reconnect && s.wanted && !available(s))) {
+            s.stopping_us = 0;
+            s.retry_us = now;
+            return;
+        }
         if (code < 0) {
             usr::KlogLine(ring).s("[init] ").s(s.name).s(" #").u(old).s(" ended, another task took its exit status");
             return;
@@ -1308,7 +1337,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (job.owns(&s) || s.pid <= 0) return;
         const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, s.pid, 0, 0, abi::kWaitNoHang, 33));
         if (w != abi::kErrAgain) ended(s, w, now);
-        else if (!s.ready) {
+        else if (!s.ready && !s.stopping_us) {
             const int32_t rc = readiness(ring, s, s.pid, now - s.started_us);
             if (!rc) s.ready = true;
             else if (rc != abi::kErrAgain) s.last_error = rc;
@@ -1322,7 +1351,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bool retry_pending = false;
     for (;;) {
         if (job.status() == Control::Done) {
+            if (job.action == Action::Read && !job.result && !available(*job.targets[0]))
+                job.result = abi::kErrBusy;
             if (job.action == Action::Read && !job.result) {
+                if (auto* dep = job.targets[0]->dependency) job.provider = dep->pid;
                 job.action = Action::Replace;
                 job.submit(ring);
             } else {
@@ -1382,8 +1414,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 };
                 if (s.pid > 0 && !s.ready && now - s.started_us < 10000000)
                     check_after(now + 50000);
+                if (!available(s)) return;
+                if (s.reconnect && s.wanted && s.pid > 0 && s.provider != s.dependency->pid) {
+                    // The old listener cannot accept clients on the new provider.
+                    // Signal it once, then wait for reaping before opening a new one.
+                    if (!s.stopping_us || now - s.stopping_us >= 5000000) {
+                        auto op = s.stopping_us ? abi::OpCode::kKill : abi::OpCode::kSignal;
+                        usr::ring_call(ring, usr::make_sqe(op, s.pid, 0, 0, s.stopping_us ? 0u : abi::kSigTerm, 35));
+                        s.stopping_us = now;
+                        s.ready = false;
+                    }
+                    check_after(now + 50000);
+                    return;
+                }
                 if (s.retry_us && now >= s.retry_us) {
                     s.retry_us = 0;
+                    s.provider = s.dependency ? s.dependency->pid : 0;
                     s.pid = s.ssh ? start_sshd(ring, root_len != 0) : launch(ring, s);
                     if (s.pid < 0) retry(ring, s, s.pid);
                     else {
@@ -1431,7 +1477,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const auto refresh = [&](ManagedSvc& s) {
                     if (job.owns(&s)) return;
                     collect(s, when);
-                    if (s.retry_us) next_check = 0;
+                    if (s.retry_us || s.stopping_us) next_check = 0;
                 };
                 for (auto& s : svcs) refresh(s);
                 for (size_t i = 0; i < 3; ++i) refresh(daemons[i]);
@@ -1519,6 +1565,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.len >= sizeof(cmd) || usr::cstr_len(cmd) != clen) return abi::kErrInval;
                 if (job.status() != Control::Idle) return abi::kErrBusy;
                 job.targets.clear();
+                job.provider = 0;
                 job.core_restart = false;
                 const char* arg = "";
                 const char* name = nullptr;
@@ -1576,6 +1623,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     // The disk root can only be released by the coordinated
                     // kexec unmount. Never signal it or a namesake on /data.
                     for (auto* s : job.targets) {
+                        if (job.action != Action::Stop && s->dependency) {
+                            collect(*s->dependency, usr::clock_us(ring));
+                            if (!available(*s)) return abi::kErrBusy;
+                            job.provider = s->dependency->pid;
+                        }
                         if (s == &daemons[3] && root_len && job.action != Action::Start) return abi::kErrBusy;
                         if (s == &svcs[3] && !root_len) return abi::kErrBusy;
                     }
