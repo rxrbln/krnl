@@ -52,8 +52,6 @@ public:
     uint64_t frame_ns() const { return _beam.frame_ns; }
     uint64_t retrace(uint64_t now) const; // when the next one begins
     uint64_t retrace_edge(uint64_t now) const; // when vertical retrace bit 3 next flips
-    bool in_retrace(uint64_t now) const;
-    uint64_t next_present(uint64_t now) const; // post-retrace frame boundary for tear/jitter-free present
 
     static constexpr uint32_t kWindow = 0xA0000, kPlane = 0x10000, kGlyph = 32;
     // What the guest finds at kWindow: RAM, either any or the planes' memory by chain 4; the planes; or a bank of the linear memory
@@ -134,8 +132,6 @@ private:
     Beam beam() const;
     void update_beam();
     void sync_latch() const;
-    void commit_pending() const;
-    uint32_t advance_beam(uint64_t now) const;
     uint8_t status(uint64_t now) const;
     void set_vertical(uint32_t lines);
     void set_scans(uint32_t height, bool doubled);
@@ -157,13 +153,10 @@ private:
     mutable bool _dac_dirty = true;
     Direct _direct{};
     Beam _beam{};
-    mutable uint32_t _latched_start = 0, _pending_start = 0;
-    mutable uint8_t _latched_preset = 0, _pending_preset = 0, _latched_pan = 0;
-    mutable bool _vblank_pending = false;
-    mutable uint64_t _frame_base = 0, _frame_index = 0, _crtc_hi_ns = 0;
-    mutable uint64_t _latched_frame = ~0ull, _retrace_seen_frame = ~0ull, _poll_frame = ~0ull;
-    mutable uint64_t _retrace_hold_until = 0;
-    mutable bool _poll_before_retrace = false;
+    mutable uint32_t _latched_start = 0;
+    mutable uint8_t _latched_preset = 0, _latched_pan = 0;
+    mutable bool _pel_pan_used = false;
+    mutable uint64_t _frame_base = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0, _last_reg_gen = 0, _last_width = 0, _last_height = 0;
     mutable uint8_t _anim_streak = 0;

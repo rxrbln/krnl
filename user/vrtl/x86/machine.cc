@@ -381,9 +381,8 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (Vga::has(port)) {
-        const bool need_now = (in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst))) ||
-                              (!in && (port == kVgaCrtcData || port == kVgaCrtcData - (kVgaColorFirst - kVgaFirst) || port == kVgaAttrIndex));
-        _vga.io(port, in, v, need_now ? now_ns() : 0);
+        const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
+        _vga.io(port, in, v, now);
         return true;
     }
     if (_sound && Sb16::has(port)) {
