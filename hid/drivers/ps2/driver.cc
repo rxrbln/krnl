@@ -479,18 +479,21 @@ struct SynCommands {
         t.pending = true;
         t.pointer = pointer;
         aux.syn.restored = false;
+        const uint8_t absolute_mode = aux.mux ? 0xC5 : 0x85;
+        // SYN3098 can retain absolute mode with the disable-gestures bit clear.
+        const uint8_t mode_mask = aux.mux ? 0xFF : 0xFB;
         uint32_t modes, model, id;
         if (send(0xF5) && status(t.saved) && ((t.saved >> 8) & 255) <= 3) {
             t.saved_valid = true;
             // Firmware 7.2 still has the legacy mode query signature.
             if (query(0, id) && id == s.id && query(3, model) && (model & 0x80) &&
                 query(1, modes) && (t.pointer || (modes >> 8) == 0x3B47) &&
-                (!(modes & 0x80) || (aux.mux && (modes & 255) == 0xC5))) {
-                // A restarted hid-srv can inherit our absolute mode.
+                (!(modes & 0x80) || (pointer && (modes & mode_mask) == (absolute_mode & mode_mask)))) {
+                // A warm reboot or service restart can preserve our absolute mode.
                 t.mode = modes & 0x80 ? 0x40 : static_cast<uint8_t>(modes);
                 t.changed = true; // even a lost final ACK can leave absolute mode set
                 // Absolute, disable firmware gestures, W. Only the timed trial requests AGM.
-                if (set(aux.mux ? 0xC5 : 0x85, 0x14) && (pointer || set(3, 0xC8)) && send(0xF4)) {
+                if (set(absolute_mode, 0x14) && (pointer || set(3, 0xC8)) && send(0xF4)) {
                     t.active = t.started = true;
                     t.deadline = now + 15000000;
                     return true;
