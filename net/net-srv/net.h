@@ -310,7 +310,7 @@ bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len, BondFlow 
 bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_len,
                      const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
                      const TxOffload* offload);
-void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create);
+void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create, bool override_mac = true);
 const uint8_t* neigh_mac(const Iface* ifc, const Ip& ip); // null while unresolved
 void neigh_resolve(Iface* ifc, const Ip& ip);
 Iface* iface_main(); // the one with the default route, else the first NIC; null without any
@@ -408,7 +408,12 @@ struct Dgram {
 
 struct Udp {
     uint32_t id = 0;
-    uint32_t open = 0; // files, one bit per kind
+    uint32_t owner_uid = 0;
+    uint16_t open[10]{}; // per-leaf open refcounts
+    bool any_open() const {
+        for (uint16_t c : open) if (c) return true;
+        return false;
+    }
     bool records = false; // family-specific /net/udp/datagram or datagram6
     bool broadcast = false;
     bool nonblock = false;
@@ -435,6 +440,7 @@ void udp_pop(Udp* u);
 void udp_input(const Rx& rx, const uint8_t* d, size_t len);
 void udp_error(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport);
 void udp_detach(const Iface* ifc);
+bool udp_port_in_use(const Ip& ip, uint16_t port);
 // Sends one datagram of the DHCP client, also before the link has an address.
 void udp_raw(Iface* ifc, const Ip& src, uint16_t sport, const Ip& dst, uint16_t dport, const void* data, size_t len);
 
@@ -460,10 +466,12 @@ bool tcp_pending(const Conn* c); // a connection can be accepted
 bool tcp_writable(const Conn* c); // a write would take data or fail at once
 int32_t tcp_error(const Conn* c); // kErrOk while usable
 bool tcp_readable(const Conn* c); // data, or the end of the stream
+bool tcp_peer_fin(const Conn* c); // peer sent a clean FIN
 bool tcp_congested(const Conn* c); // more is queued than a writer may leave behind
 void tcp_input(const Rx& rx, const uint8_t* seg, size_t len);
 void tcp_refuse(const Rx& rx, const uint8_t* seg, size_t len, bool control = false); // with a reset
 bool tcp_known(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport);
+bool tcp_has_listener(const Ip& ip, uint16_t port);
 void tcp_icmp(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport, uint32_t seq, IcmpErr err, uint32_t mtu);
 void tcp_detach(const Iface* ifc);
 void tcp_flush(); // acknowledgements of what poll_all() received

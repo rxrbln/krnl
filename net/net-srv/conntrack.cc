@@ -136,12 +136,12 @@ void erase(Flow* f) {
     destroy(d);
 }
 
-// Unanswered attempts go first, but keep an eighth of the table, else what has been silent for longest.
+// Unanswered attempts and fragment state always go before established flows.
 bool evict() {
-    static constexpr Class kOrder[] = {kFragments, kOpening, kClosing, kAnswered, kHalfClosed, kOpen, kOpening};
-    for (size_t i = 0; i < sizeof(kOrder) / sizeof(kOrder[0]); ++i) {
-        const Age& a = g_age[kOrder[i]];
-        if (!a.count || (i == 1 && a.count <= g_count / 8)) continue;
+    static constexpr Class kOrder[] = {kFragments, kOpening, kClosing, kAnswered, kHalfClosed, kOpen};
+    for (Class c : kOrder) {
+        const Age& a = g_age[c];
+        if (!a.count) continue;
         erase(a.oldest);
         ++g_evicted;
         return true;
@@ -294,8 +294,9 @@ Track find_segment(const Seen& p, Track t) {
     }
     t.noted = in_window(f, t.reply, g);
     // Either end may have lost the connection: then its SYN and the answers to it have to get through.
+    // Do not allow a reverse-direction bare SYN to slip through as kEstablished on an opening flow.
     const bool answers_retry = f->retry && (g.flags & kAck) && g.ack == f->retry;
-    if (t.noted || g.starts() || answers_retry) t.state = kEstablished;
+    if (t.noted || (g.starts() && (f->open || !t.reply)) || answers_retry) t.state = kEstablished;
     if (answers_retry && g.flags & (kSyn | kRst)) t.noted = true;
     // An answer without SYN to the first SYN is about an older connection.
     if (t.reply && !f->side[1].window && !(g.flags & (kSyn | kRst)) && !f->loose) t.noted = false;
@@ -392,6 +393,11 @@ void track_touch_flow(Flow* f, const Seen& p, bool reply) {
 
 NatState* track_flow_nat(const Flow* f) { return f ? f->nat : nullptr; }
 void track_set_flow_nat(Flow* f, NatState* ns) { if (f) f->nat = ns; }
+bool track_reserve_nat(size_t bytes) { return make_room(bytes); }
+void track_account_nat(size_t add, size_t sub) {
+    g_bytes += add;
+    g_bytes = g_bytes > sub ? g_bytes - sub : 0;
+}
 
 void track_clear_nat() {
     const bool keep_flows = fw_stateful();
@@ -424,8 +430,19 @@ Track track_find(const Seen& p) {
         s.proto = h.proto;
         s.l4 = q + h.at, s.have = s.size = n - h.at;
         if (!s.read_ports(true) || s.icmp_error() || !(s.src == p.dst)) return t;
-        (void)key_of(s, &k);
-        if (find(k)) t.state = kRelated;
+        const bool qswapped = key_of(s, &k);
+        if (Flow* f = find(k)) {
+            if (s.proto == kProtoTcp && !f->loose) {
+                if (s.have < 8) return t;
+                const uint32_t qseq = rd_be32(s.l4 + 4);
+                const bool qreply = f->swapped != qswapped;
+                const Side& qs = f->side[qreply];
+                const Side& qr = f->side[!qreply];
+                const uint32_t span = qr.window > kAckSpan ? qr.window : kAckSpan;
+                if (qs.window && (before(qs.end, qseq) || before(qseq, qs.end - span))) return t;
+            }
+            t.state = kRelated;
+        }
         return t;
     }
     if (p.proto == kNextFrag || (p.icmp() && !asks(p) && !answers(p))) return t;
@@ -507,7 +524,14 @@ void fragment_first(const Seen& p, const Headers& h, bool pass) {
     if (!d && !(d = insert<Datagram>(k, kFragments))) return; // the others wait and expire
     d->decided = true;
     d->pass = pass;
-    d->floor = static_cast<uint32_t>(h.at - h.part + (p.proto == kProtoTcp ? 20 : p.proto == kProtoUdp || p.icmp() ? 8 : 0));
+    size_t l4_min = 0;
+    if (p.proto == kProtoTcp) {
+        const size_t hl = p.have >= 20 ? static_cast<size_t>((p.l4[12] >> 4) * 4u) : 20u;
+        l4_min = hl >= 20u ? hl : 20u;
+    } else if (p.proto == kProtoUdp || p.icmp()) {
+        l4_min = 8u;
+    }
+    d->floor = static_cast<uint32_t>(h.at - h.part + l4_min);
     touch(d, kFragments);
     if (pass) {
         free_packets(g_released);

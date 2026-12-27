@@ -13,6 +13,7 @@ namespace {
 constexpr size_t kHdr4 = 20, kHdr6 = 40, kFragHdr = 8;
 constexpr uint32_t kReassemblyMs = 30000;
 constexpr size_t kMaxReassembly = 4u * 1024u * 1024u >> (sizeof(void*) == 4 ? 3 : 0);
+constexpr size_t kMaxReassemblyParts = 512u;
 
 // Frames are built at an 8-byte boundary: link header, IP header, transport header and payload.
 alignas(8) uint8_t g_tx[kEthHdr + 65536 + 16];
@@ -119,7 +120,7 @@ Vec<Reassembly*> g_parts;
 size_t g_parts_bytes = 0;
 
 void drop_part(size_t i) {
-    g_parts_bytes -= g_parts[i]->data.size();
+    g_parts_bytes -= sizeof(Reassembly) + g_parts[i]->data.size();
     destroy(g_parts[i]);
     g_parts[i] = g_parts.back();
     g_parts.pop();
@@ -136,8 +137,17 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
         if (r->ifc == rx.ifc && r->ident == ident && r->proto == rx.proto && r->src == rx.src && r->dst == rx.dst) break;
     }
     if (i == g_parts.size()) {
+        if (g_parts.size() >= kMaxReassemblyParts || g_parts_bytes + sizeof(Reassembly) > kMaxReassembly) {
+            if (g_parts.empty()) return;
+            size_t oldest = 0;
+            for (size_t k = 1; k < g_parts.size(); ++k)
+                if (static_cast<int32_t>(g_parts[k]->until - g_parts[oldest]->until) < 0) oldest = k;
+            drop_part(oldest);
+            i = g_parts.size();
+        }
         Reassembly* n = make<Reassembly>();
         if (!n || !g_parts.push(n)) return destroy(n);
+        g_parts_bytes += sizeof(Reassembly);
         n->ifc = rx.ifc, n->src = rx.src, n->dst = rx.dst;
         n->ident = ident, n->proto = rx.proto, n->ttl = rx.ttl, n->group = rx.group;
         n->until = g_now + kReassemblyMs;
@@ -168,7 +178,7 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
     const Rx whole{r->ifc, r->src, r->dst, r->proto, r->ttl, r->group, r->first.data(), r->first.size()};
     g_parts[i] = g_parts.back(); // off the list: delivery may lead back here
     g_parts.pop();
-    g_parts_bytes -= r->data.size();
+    g_parts_bytes -= sizeof(Reassembly) + r->data.size();
     deliver(whole, r->data.data(), r->total);
     destroy(r);
 }
@@ -199,9 +209,11 @@ void error_input(const Rx& rx, IcmpErr err, uint32_t mtu, const uint8_t* q, size
     const bool v4 = rx.src.v4();
     if (len < (v4 ? kHdr4 : kHdr6) || (q[0] >> 4) != (v4 ? 4 : 6)) return;
     const size_t hl = v4 ? (q[0] & 15u) * 4u : kHdr6;
+    if (v4 && hl < kHdr4) return;
     const uint8_t proto = v4 ? q[9] : q[6];
     if (len < hl + 8 || (v4 && (rd_be16(q + 6) & 0x1FFFu))) return;
     const Ip src = ip_from(v4 ? q + 12 : q + 8, v4), dst = ip_from(v4 ? q + 16 : q + 24, v4);
+    if (!rx.ifc->loopback() && !(src == rx.dst)) return;
     const uint16_t sport = rd_be16(q + hl), dport = rd_be16(q + hl + 2);
     if (proto == kProtoTcp) tcp_icmp(src, sport, dst, dport, rd_be32(q + hl + 4), err, mtu);
     else if (proto == kProtoUdp && err == IcmpErr::kNoPort) udp_error(src, sport, dst, dport);
@@ -220,7 +232,7 @@ void echo_reply(const Rx& rx, const uint8_t* m, size_t len) {
 
 void icmp_input(const Rx& rx, const uint8_t* m, size_t len) {
     const bool v4 = rx.src.v4();
-    if (len < 8 || (!rx.csum_ok && csum_end(csum_add(v4 ? 0 : csum_pseudo(rx.src, rx.dst, kProtoIcmp6, len), m, len)))) return;
+    if (len < 8 || csum_end(csum_add(v4 ? 0 : csum_pseudo(rx.src, rx.dst, kProtoIcmp6, len), m, len))) return;
     const uint8_t type = m[0], code = m[1];
     if (type == (v4 ? 8 : 128)) return echo_reply(rx, m, len);
     if (type == (v4 ? 0 : 129)) return query_echo(rx, rd_be16(m + 4), rd_be16(m + 6));
@@ -275,6 +287,7 @@ Rx rx_of(Iface* ifc, const uint8_t* p, size_t len) {
 
 void forward(const Rx& rx) {
     if (!g_forward || rx.group || rx.ifc->loopback()) return;
+    if (rx.src.v4() && rx.pkt_len >= kHdr4 && (rx.pkt[0] & 15u) != 5u) return; // drop IPv4 options (source routes) on forward
     if (rx.src.any() || rx.src.loopback() || rx.dst.loopback() || rx.src.multicast() || rx.dst.multicast() ||
         rx.dst.broadcast() || rx.src.link_local() || rx.dst.link_local()) return;
     Hop hop;
@@ -319,7 +332,7 @@ void input4(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
     const size_t n = total - hl;
     const uint16_t frag = rd_be16(p + 6);
     // Offers of a DHCP server reach the client before the interface has an address.
-    if (ifc->ether() && rx.proto == kProtoUdp && !(frag & 0x3FFFu) && n >= 8 && rd_be16(d + 2) == 68 && rd_be16(d) == 67) {
+    if (ifc->ether() && ifc->use_dhcp && rx.proto == kProtoUdp && !(frag & 0x3FFFu) && n >= 8 && rd_be16(d + 2) == 68 && rd_be16(d) == 67) {
         if (rd_be16(d + 4) >= 8 && rd_be16(d + 4) <= n && (!rd_be16(d + 6) || rx.csum_ok || !csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, rd_be16(d + 4)), d, rd_be16(d + 4)))))
             dhcp_input(ifc, d + 8, rd_be16(d + 4) - 8u);
         return;

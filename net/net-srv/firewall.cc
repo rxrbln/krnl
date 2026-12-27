@@ -276,10 +276,10 @@ void refuse(const Rx& rx, const Seen& p) {
     else icmp_error(rx, p.proto == kProtoUdp ? IcmpErr::kNoPort : IcmpErr::kProhibited, 0, true);
 }
 
-// Neighbour discovery and multicast listener queries for ourselves, with the hop limit that proves they are from the link
+// Neighbour discovery (NS/NA) and multicast listener queries for ourselves, with hop limits proving link-local origin
 bool from_link(const Rx& rx, const Seen& p) {
     if (p.v4 || !p.icmp() || !rx.ifc->ether() || p.l4[1]) return false;
-    return (p.l4[0] >= 133 && p.l4[0] <= 136 && rx.ttl == 255) || (p.l4[0] == 130 && rx.ttl == 1 && rx.src.link_local());
+    return ((p.l4[0] == 135 || p.l4[0] == 136) && rx.ttl == 255) || (p.l4[0] == 130 && rx.ttl == 1 && rx.src.link_local());
 }
 
 }
@@ -330,8 +330,8 @@ bool Headers::read(const uint8_t* p, size_t len) {
             continue;
         }
         const size_t ext = (h[1] + 1u) * 8u;
-        // A source route of type 0 leads elsewhere than the rules see (RFC 5095).
-        if (ext > len - at || (proto == kNextRouting && !h[2] && h[3])) return false;
+        // Source routes with remaining segments are not followed (RFC 5095 / matches ip.cc).
+        if (ext > len - at || (proto == kNextRouting && h[3])) return false;
         proto = h[0], at += ext;
     }
     return true;

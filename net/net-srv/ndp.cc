@@ -70,7 +70,7 @@ void router_advert(const Rx& rx, const uint8_t* m, size_t len) {
         if (at + ol > len) break;
         at += ol;
         if (o[0] == kOptSource) {
-            neigh_learn(ifc, rx.src, o + 2, false, true);
+            neigh_learn(ifc, rx.src, o + 2, false, true, false);
         } else if (o[0] == kOptMtu) {
             const uint32_t mtu = rd_be32(o + 4);
             if (mtu >= 1280 && mtu <= ifc->mtu) ifc->mtu6 = mtu;
@@ -156,6 +156,7 @@ bool ndp_input(const Rx& rx, const uint8_t* m, size_t len) {
     Iface* ifc = rx.ifc;
     if (!ifc->ether()) return false;
     if (m[0] == kListenerQuery) {
+        if (rx.ttl != 1 || !rx.src.link_local()) return false;
         for (const IfAddr& a : ifc->addrs) if (!a.ip.v4()) ndp_report(ifc, a.ip);
         return true;
     }
@@ -177,7 +178,7 @@ bool ndp_input(const Rx& rx, const uint8_t* m, size_t len) {
             else iface_del_addr(ifc, target);
             return true;
         }
-        if (mac) neigh_learn(ifc, rx.src, mac, false, true);
+        if (mac) neigh_learn(ifc, rx.src, mac, false, true, false);
         advertise(ifc, target, rx.src, true);
         return true;
     }
@@ -185,11 +186,13 @@ bool ndp_input(const Rx& rx, const uint8_t* m, size_t len) {
         if (!due(mine->verified)) iface_del_addr(ifc, target);
         return true;
     }
-    if (const uint8_t* mac = find_option(m, len, 24, kOptTarget)) neigh_learn(ifc, target, mac, m[4] & 0x40u, false);
+    const bool solicited = (m[4] & 0x40u) != 0;
+    const bool override_mac = (m[4] & 0x20u) != 0;
+    if (const uint8_t* mac = find_option(m, len, 24, kOptTarget)) neigh_learn(ifc, target, mac, solicited, false, override_mac);
     else if (const uint8_t* known = neigh_mac(ifc, target)) {
         uint8_t same[6];
         __builtin_memcpy(same, known, 6);
-        neigh_learn(ifc, target, same, m[4] & 0x40u, false);
+        neigh_learn(ifc, target, same, solicited, false, override_mac);
     }
     return true;
 }

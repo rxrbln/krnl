@@ -14,9 +14,11 @@ struct NatTuple {
     uint16_t sport = 0, dport = 0;
     uint8_t proto = 0, sub = 0; // sub: 0 normal, 1 ICMP echo request, 2 ICMP echo reply
     uint16_t pad = 0;
+    uint32_t zone = 0;
+    uint32_t pad2 = 0;
     bool operator==(const NatTuple& o) const { return !__builtin_memcmp(this, &o, sizeof(NatTuple)); }
 };
-static_assert(sizeof(NatTuple) == 40);
+static_assert(sizeof(NatTuple) == 48);
 
 struct NatState {
     Flow* flow = nullptr;
@@ -88,6 +90,7 @@ struct NatRule {
 struct PendingDnat {
     bool active = false;
     uint32_t rule_id = 0;
+    uint32_t in_zone = 0;
     Ip orig_src, orig_dst, nat_dst;
     uint16_t orig_sport = 0, orig_dport = 0, nat_dport = 0;
     uint8_t proto = 0;
@@ -201,7 +204,7 @@ void unlink_reply(NatState* ns) {
     ns->in_reply = false;
 }
 
-NatTuple make_tuple(const Ip& src, const Ip& dst, uint16_t sport, uint16_t dport, uint8_t proto, uint8_t sub) {
+NatTuple make_tuple(const Ip& src, const Ip& dst, uint16_t sport, uint16_t dport, uint8_t proto, uint8_t sub, uint32_t zone = 0) {
     NatTuple t;
     __builtin_memcpy(t.src, src.b, 16);
     __builtin_memcpy(t.dst, dst.b, 16);
@@ -209,7 +212,12 @@ NatTuple make_tuple(const Ip& src, const Ip& dst, uint16_t sport, uint16_t dport
     t.dport = dport;
     t.proto = proto;
     t.sub = sub;
+    t.zone = zone;
     return t;
+}
+
+bool tcp_syn_only(const Seen& p) {
+    return p.proto != kProtoTcp || (p.have >= 20 && (p.l4[13] & (0x01u | 0x02u | 0x04u | 0x10u)) == 0x02u);
 }
 
 bool is_icmp_echo_req(bool v4, uint8_t proto, const uint8_t* l4, size_t l4_have) {
@@ -288,7 +296,7 @@ bool pick_masquerade_ip(const Iface* out, bool v4, const Ip& dst, Ip* ip_out) {
 }
 
 bool allocate_snat_port(const Ip& nat_src, const Ip& nat_dst, uint16_t nat_dport, uint8_t proto, bool is_echo,
-                        uint16_t orig_sport, const NatPorts& range, uint16_t* out_port) {
+                        uint16_t orig_sport, uint32_t reply_zone, const NatPorts& range, uint16_t* out_port) {
     const bool has_ports = proto == kProtoTcp || proto == kProtoUdp || is_echo;
     if (!has_ports) {
         *out_port = 0;
@@ -299,9 +307,12 @@ bool allocate_snat_port(const Ip& nat_src, const Ip& nat_dst, uint16_t nat_dport
     const uint8_t rsub = is_echo ? uint8_t{2} : uint8_t{0};
     auto free_port = [&](uint16_t cand) {
         const uint16_t rdport = is_echo ? cand : nat_dport;
-        return !lookup_reply(make_tuple(nat_dst, nat_src, rdport, cand, proto, rsub));
+        if (lookup_reply(make_tuple(nat_dst, nat_src, rdport, cand, proto, rsub, reply_zone))) return false;
+        if (proto == kProtoTcp && (tcp_known(nat_src, cand, nat_dst, nat_dport) || tcp_has_listener(nat_src, cand))) return false;
+        if (proto == kProtoUdp && udp_port_in_use(nat_src, cand)) return false;
+        return true;
     };
-    if (orig_sport && (!range.given || (orig_sport >= lo && orig_sport <= hi)) && free_port(orig_sport)) {
+    if (orig_sport >= lo && orig_sport <= hi && free_port(orig_sport)) {
         *out_port = orig_sport;
         return true;
     }
@@ -639,8 +650,8 @@ NatRule* find_rule_by_id(uint32_t id) {
     return nullptr;
 }
 
-void attach_dnat_state(Flow* f, const PendingDnat& pd) {
-    if (!f || track_flow_nat(f) || !grow_tables()) return;
+void attach_dnat_state(Flow* f, const PendingDnat& pd, uint32_t out_zone) {
+    if (!f || track_flow_nat(f) || !track_reserve_nat(sizeof(NatState)) || !grow_tables()) return;
     NatState* ns = make<NatState>();
     if (!ns) return;
     ns->flow = f;
@@ -655,11 +666,12 @@ void attach_dnat_state(Flow* f, const PendingDnat& pd) {
     ns->has_dnat = true;
     const uint8_t osub = pd.is_echo ? uint8_t{1} : uint8_t{0};
     const uint8_t rsub = pd.is_echo ? uint8_t{2} : uint8_t{0};
-    ns->orig_in = make_tuple(ns->orig_src, ns->orig_dst, ns->orig_sport, ns->orig_dport, ns->proto, osub);
-    ns->reply_in = make_tuple(ns->nat_dst, ns->nat_src, ns->nat_dport, ns->nat_sport, ns->proto, rsub);
+    ns->orig_in = make_tuple(ns->orig_src, ns->orig_dst, ns->orig_sport, ns->orig_dport, ns->proto, osub, pd.in_zone);
+    ns->reply_in = make_tuple(ns->nat_dst, ns->nat_src, ns->nat_dport, ns->nat_sport, ns->proto, rsub, out_zone);
     link_orig(ns);
     link_reply(ns);
     track_set_flow_nat(f, ns);
+    track_account_nat(sizeof(NatState), 0);
     ++g_nat_count;
     update_flag();
     if (NatRule* r = find_rule_by_id(pd.rule_id)) {
@@ -752,26 +764,39 @@ bool nat_prerouting(Iface* in, const uint8_t* pkt, size_t len, const uint8_t** o
     Seen p;
     if (!build_seen(in, nullptr, pkt, len, len, &h, &p)) return false;
 
-    // 1. ICMP error about an existing SNAT'd connection (reply direction -> un-SNAT outer dst + quoted inner src).
+    const uint32_t in_zone = in->vlan_zone;
+
+    // 1. ICMP error about an existing SNAT or DNAT connection.
     if (p.icmp_error()) {
         Seen qs;
         uint8_t qsub = 0;
         if (!parse_quoted_icmp_error(p, &qs, &qsub)) return false;
         // Quoted packet went (nat_src:nat_sport -> nat_dst:nat_dport); its reply key is (nat_dst:nat_dport -> nat_src:nat_sport).
         const uint8_t rsub = qsub == 1 ? uint8_t{2} : qsub == 2 ? uint8_t{1} : uint8_t{0};
-        const NatTuple key = make_tuple(qs.dst, qs.src, qs.dport, qs.sport, qs.proto, rsub);
-        NatState* ns = lookup_reply(key);
-        if (!ns || !ns->has_snat || !(p.dst == ns->nat_src)) return false;
-        copy_bytes(g_nat_rx, pkt, len);
-        const bool has_port = qs.proto == kProtoTcp || qs.proto == kProtoUdp || qsub != 0;
-        if (!rewrite_icmp_error(g_nat_rx, len, h, false, ns->orig_src, true, ns->orig_src, has_port, ns->orig_sport))
-            return false;
-        *out_pkt = g_nat_rx;
-        return true;
+        const NatTuple rkey = make_tuple(qs.dst, qs.src, qs.dport, qs.sport, qs.proto, rsub, in_zone);
+        if (NatState* ns = lookup_reply(rkey); ns && ns->has_snat && p.dst == ns->nat_src) {
+            copy_bytes(g_nat_rx, pkt, len);
+            const bool has_port = qs.proto == kProtoTcp || qs.proto == kProtoUdp || qsub != 0;
+            if (!rewrite_icmp_error(g_nat_rx, len, h, false, ns->orig_src, true, ns->orig_src, has_port, ns->orig_sport))
+                return false;
+            *out_pkt = g_nat_rx;
+            return true;
+        }
+        // Or an ICMP error on the original side about a DNAT'd connection (e.g. Frag Needed from client side).
+        const NatTuple okey = make_tuple(qs.dst, qs.src, qs.dport, qs.sport, qs.proto, rsub, in_zone);
+        if (NatState* ns = lookup_orig(okey); ns && ns->has_dnat && p.dst == ns->orig_dst) {
+            copy_bytes(g_nat_rx, pkt, len);
+            const bool has_port = qs.proto == kProtoTcp || qs.proto == kProtoUdp;
+            if (!rewrite_icmp_error(g_nat_rx, len, h, false, ns->nat_dst, true, ns->nat_dst, has_port, ns->nat_dport))
+                return false;
+            *out_pkt = g_nat_rx;
+            return true;
+        }
+        return false;
     }
 
     const uint8_t sub = icmp_sub(p);
-    const NatTuple key = make_tuple(p.src, p.dst, p.sport, p.dport, p.proto, sub);
+    const NatTuple key = make_tuple(p.src, p.dst, p.sport, p.dport, p.proto, sub, in_zone);
 
     // 2. Existing reply flow (un-SNAT dst if flow had SNAT).
     if (NatState* ns = lookup_reply(key)) {
@@ -806,7 +831,8 @@ bool nat_prerouting(Iface* in, const uint8_t* pkt, size_t len, const uint8_t** o
         return false;
     }
 
-    // 4. New packet: check DNAT rules.
+    // 4. New packet: check DNAT rules (require SYN for new TCP states).
+    if (!tcp_syn_only(p)) return false;
     uint64_t src_w[2], dst_w[2];
     __builtin_memcpy(src_w, p.src.b, 16);
     __builtin_memcpy(dst_w, p.dst.b, 16);
@@ -819,6 +845,7 @@ bool nat_prerouting(Iface* in, const uint8_t* pkt, size_t len, const uint8_t** o
             return false;
         g_pending.active = true;
         g_pending.rule_id = r.id;
+        g_pending.in_zone = in_zone;
         g_pending.orig_src = p.src;
         g_pending.orig_dst = p.dst;
         g_pending.nat_dst = r.target_ip;
@@ -842,7 +869,7 @@ void nat_commit_local(const Rx& rx) {
     if (!build_seen(rx.ifc, nullptr, rx.pkt, rx.pkt_len, rx.pkt_len, nullptr, &p)) return;
     bool reply = false;
     Flow* f = track_get_or_create(p, &reply);
-    if (f && !reply) attach_dnat_state(f, pd);
+    if (f && !reply) attach_dnat_state(f, pd, 0);
 }
 
 void nat_clear_pending() { g_pending.active = false; }
@@ -879,13 +906,15 @@ bool nat_postrouting(Iface* in, Iface* out, uint8_t* pkt, size_t have, size_t to
     }
 
     // 2. Commit pending DNAT onto the conntrack flow before SNAT evaluation.
+    const uint32_t in_zone = in ? in->vlan_zone : 0;
+    const uint32_t out_zone = out->vlan_zone;
     const bool just_committed_dnat = g_pending.active;
     if (g_pending.active) {
         const PendingDnat pd = g_pending;
         g_pending.active = false;
         bool reply = false;
         Flow* f = track_get_or_create(p, &reply);
-        if (f && !reply) attach_dnat_state(f, pd);
+        if (f && !reply) attach_dnat_state(f, pd, out_zone);
     }
 
     bool reply = false;
@@ -912,7 +941,7 @@ bool nat_postrouting(Iface* in, Iface* out, uint8_t* pkt, size_t have, size_t to
         if (!just_committed_dnat) return true;
     }
 
-    if (reply) return true; // Never apply new SNAT/MASQUERADE to reply packets.
+    if (reply || !tcp_syn_only(p)) return true; // Never apply new SNAT/MASQUERADE to reply or non-SYN TCP packets.
 
     // 4. Match SNAT / MASQUERADE rules.
     uint64_t src_w[2], dst_w[2];
@@ -932,7 +961,7 @@ bool nat_postrouting(Iface* in, Iface* out, uint8_t* pkt, size_t have, size_t to
         const uint8_t sub = icmp_sub(p);
         const bool is_echo = sub == 1;
         uint16_t nat_sport = p.sport;
-        if (!allocate_snat_port(nat_src, p.dst, p.dport, p.proto, is_echo, p.sport, r.target_ports, &nat_sport))
+        if (!allocate_snat_port(nat_src, p.dst, p.dport, p.proto, is_echo, p.sport, out_zone, r.target_ports, &nat_sport))
             return false;
 
         if (!f) {
@@ -951,9 +980,10 @@ bool nat_postrouting(Iface* in, Iface* out, uint8_t* pkt, size_t have, size_t to
             ns->nat_src = nat_src;
             ns->nat_sport = nat_sport;
             ns->has_snat = true;
-            ns->reply_in = make_tuple(ns->nat_dst, ns->nat_src, is_echo ? ns->nat_sport : ns->nat_dport, ns->nat_sport, ns->proto, rsub);
+            ns->reply_in = make_tuple(ns->nat_dst, ns->nat_src, is_echo ? ns->nat_sport : ns->nat_dport, ns->nat_sport, ns->proto, rsub, out_zone);
             link_reply(ns);
         } else {
+            if (!track_reserve_nat(sizeof(NatState))) return false;
             ns = make<NatState>();
             if (!ns) return false;
             ns->flow = f;
@@ -966,11 +996,12 @@ bool nat_postrouting(Iface* in, Iface* out, uint8_t* pkt, size_t have, size_t to
             ns->proto = p.proto;
             ns->is_echo = is_echo;
             ns->has_snat = true;
-            ns->orig_in = make_tuple(ns->orig_src, ns->orig_dst, ns->orig_sport, ns->orig_dport, ns->proto, osub);
-            ns->reply_in = make_tuple(ns->nat_dst, ns->nat_src, is_echo ? ns->nat_sport : ns->nat_dport, ns->nat_sport, ns->proto, rsub);
+            ns->orig_in = make_tuple(ns->orig_src, ns->orig_dst, ns->orig_sport, ns->orig_dport, ns->proto, osub, in_zone);
+            ns->reply_in = make_tuple(ns->nat_dst, ns->nat_src, is_echo ? ns->nat_sport : ns->nat_dport, ns->nat_sport, ns->proto, rsub, out_zone);
             link_orig(ns);
             link_reply(ns);
             track_set_flow_nat(f, ns);
+            track_account_nat(sizeof(NatState), 0);
             ++g_nat_count;
             update_flag();
         }
@@ -990,6 +1021,7 @@ void nat_flow_erase(NatState* ns) {
     if (!ns) return;
     unlink_orig(ns);
     unlink_reply(ns);
+    track_account_nat(0, sizeof(NatState));
     if (g_nat_count) --g_nat_count;
     destroy(ns);
     update_flag();

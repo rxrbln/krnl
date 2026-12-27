@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "crypto/siphash.h"
 #include "net.h"
 
 namespace net {
@@ -12,7 +13,9 @@ struct Conn {
     bool single_family = false;
     bool used = false;     // connected or announced before
     bool released = false; // no files: what arrives is discarded
-    bool builtin = false;  // the web server of 127.0.0.1
+#if !defined(KRNL_INTERACTIVE)
+    bool builtin = false;  // selftest responder on 127.0.0.1:80 (non-interactive test builds only)
+#endif
     bool hashed = false, dirty = false;
     Ip local, remote;
     uint16_t lport = 0, rport = 0;
@@ -35,7 +38,7 @@ struct Conn {
 
     // Receiving: in-order data at `rat`, later data behind it at its distance from `rcv`.
     uint8_t* rbuf = nullptr;
-    uint32_t rcap = 0, rat = 0, rlen = 0;
+    uint32_t rcap = 0, want_rcap = 0, rat = 0, rlen = 0;
     uint32_t irs = 0, rcv = 0, adv = 0; // `adv` = end of the window told to the peer
     Spans later;
     bool fin_known = false, peer_fin = false, ack_due = false;
@@ -58,8 +61,9 @@ namespace {
 
 constexpr uint8_t kFin = 1, kSyn = 2, kRst = 4, kPsh = 8, kAck = 16;
 constexpr size_t kHdr = 20;
-constexpr uint32_t kMinRto = 50, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
-constexpr uint32_t kSynTries = 4, kBacklog = 128;
+constexpr uint32_t kMinRto = 50, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000, kFinWait2 = 60000;
+constexpr uint32_t kSynTries = 4, kBacklog = 128, kMaxHalfOpen = 256;
+constexpr size_t kMaxOooSpans = 128;
 constexpr bool kSmall = sizeof(void*) == 4;
 constexpr uint32_t kMaxRecv = kSmall ? 131072u : 1048576u;
 constexpr uint32_t kSendLimit = kSmall ? 131072u : 1048576u; // a blocking write returns at this backlog
@@ -68,22 +72,45 @@ constexpr uint16_t kFirstPort = 32768, kPorts = 28232;
 
 Vec<Conn*> g_all, g_listen, g_dirty, g_hash;
 size_t g_hashed = 0;
-uint32_t g_secret[2];
+uint64_t g_hash_key[2]{}, g_isn_key[2]{};
+bool g_keys_init = false;
+uint32_t g_chal_tokens = 100, g_chal_at = 0;
 
 bool before(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) < 0; }
 bool synchronized(const Conn* c) { return c->state >= TcpState::kEstablished; }
 
-uint32_t mix(uint32_t h, uint32_t v) {
-    h ^= v;
-    h *= 0x9E3779B1u;
-    return h ^ (h >> 15);
+void ensure_keys() {
+    if (g_keys_init) return;
+    if (!secure_random(g_hash_key, sizeof(g_hash_key))) {
+        g_hash_key[0] = (static_cast<uint64_t>(random32()) << 32) | random32();
+        g_hash_key[1] = (static_cast<uint64_t>(random32()) << 32) | random32();
+    }
+    if (!secure_random(g_isn_key, sizeof(g_isn_key))) {
+        g_isn_key[0] = (static_cast<uint64_t>(random32()) << 32) | random32();
+        g_isn_key[1] = (static_cast<uint64_t>(random32()) << 32) | random32();
+    }
+    g_keys_init = true;
+}
+
+void pack_tuple(uint64_t w[5], const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) {
+    __builtin_memcpy(w, local.b, 16);
+    __builtin_memcpy(w + 2, remote.b, 16);
+    w[4] = (static_cast<uint64_t>(lport) << 16) | rport;
 }
 
 uint32_t tuple_hash(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) {
-    if (!g_secret[0]) g_secret[0] = random32() | 1u, g_secret[1] = random32();
-    uint32_t h = mix(g_secret[0], (static_cast<uint32_t>(lport) << 16) | rport);
-    for (size_t i = 0; i < 16; i += 4) h = mix(mix(h, rd_be32(local.b + i)), rd_be32(remote.b + i));
-    return mix(h, g_secret[1]);
+    ensure_keys();
+    uint64_t w[5];
+    pack_tuple(w, local, lport, remote, rport);
+    return static_cast<uint32_t>(crypto::siphash<1, 3>(g_hash_key, w, 5));
+}
+
+// RFC 6528: cryptographic ISN with separate secret key + 4us monotonic clock.
+uint32_t isn_for(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) {
+    ensure_keys();
+    uint64_t w[5];
+    pack_tuple(w, local, lport, remote, rport);
+    return static_cast<uint32_t>(crypto::siphash<2, 4>(g_isn_key, w, 5)) + g_now * 250u;
 }
 
 void chain(Conn* c) {
@@ -143,6 +170,15 @@ template <class T> void erase(Vec<T>& v, const T& x) {
     }
 }
 
+template <class T> void erase_fast(Vec<T>& v, const T& x) {
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] != x) continue;
+        v[i] = v.back();
+        v.pop();
+        return;
+    }
+}
+
 void unmap(uint8_t*& p, uint32_t bytes) {
     if (p) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(p), bytes, 0, 0));
     p = nullptr;
@@ -171,7 +207,7 @@ void free_conn(Conn* c) {
     hash_del(c);
     if (c->dirty) erase(g_dirty, c);
     erase(g_listen, c);
-    erase(g_all, c);
+    erase_fast(g_all, c);
     drop_buffers(c);
     if (c->parent) {
         if (c->state == TcpState::kSynReceived) --c->parent->half_open;
@@ -234,12 +270,16 @@ void send_reset(const Rx& rx, uint16_t lport, uint16_t rport, uint32_t seq, uint
     finish(hop, rx.src, t, kHdr);
 }
 
-uint32_t free_space(const Conn* c) { return c->released ? c->rcap : c->rcap - c->rlen; }
+uint32_t free_space(const Conn* c) {
+    if (!c->rbuf) return c->want_rcap;
+    return c->released ? c->rcap : c->rcap - c->rlen;
+}
 
 // The window never shrinks, and grows only by steps worth announcing.
 uint16_t window(Conn* c, bool syn) {
+    const uint32_t cap = c->rbuf ? c->rcap : c->want_rcap;
     const uint32_t edge = c->rcv + free_space(c);
-    const uint32_t step = c->rcap / 2 < c->mss ? c->rcap / 2 : c->mss;
+    const uint32_t step = cap / 2 < c->mss ? cap / 2 : c->mss;
     const uint32_t end = syn || edge - c->adv >= step ? edge : c->adv;
     uint32_t w = before(c->rcv, end) ? end - c->rcv : 0;
     const uint8_t shift = syn || !c->scaled ? 0 : c->our_ws;
@@ -339,6 +379,17 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop =
 
 void send_ack(Conn* c) { send(c, c->nxt, 0, kAck); }
 
+void send_challenge_ack(Conn* c) {
+    const uint32_t gained = (g_now - g_chal_at) / 10u; // max 100 challenge ACKs/s (RFC 5961)
+    if (gained) {
+        g_chal_tokens = gained > 100u || g_chal_tokens + gained > 100u ? 100u : g_chal_tokens + gained;
+        g_chal_at = g_now;
+    }
+    if (!g_chal_tokens) return;
+    --g_chal_tokens;
+    send_ack(c);
+}
+
 bool sending(const Conn* c) {
     return c->state == TcpState::kEstablished || c->state == TcpState::kCloseWait || c->state == TcpState::kFinWait1 ||
            c->state == TcpState::kClosing || c->state == TcpState::kLastAck;
@@ -400,24 +451,30 @@ void set_mss(Conn* c, uint32_t peer) {
     c->cwnd = 10u * c->mss < most ? 10u * c->mss : most;
 }
 
-bool receive_buffer(Conn* c, const Hop& hop) {
+uint32_t choose_rcap(const Hop& hop) {
     uint32_t want = kMaxRecv;
     if (hop.ifc->nic) {
         want = hop.ifc->nic->defer_bulk_ack && !kSmall ? 524288u : 32768u;
         while (want < kMaxRecv && want < hop.ifc->nic->rx_ring_size * 4096u) want *= 2;
     }
+    return want;
+}
+
+bool alloc_recv_buf(Conn* c) {
+    uint32_t want = c->want_rcap ? c->want_rcap : 32768u;
     for (; want >= 4096; want /= 2) {
         if (!(c->rbuf = map(want))) continue;
         c->rcap = want;
-        for (c->our_ws = 0; (want >> c->our_ws) > 0xFFFFu; ++c->our_ws) {}
         return true;
     }
     return false;
 }
 
-bool start(Conn* c, const Hop& hop) {
-    if (!receive_buffer(c, hop) || !hash_add(c)) return false;
-    c->iss = tuple_hash(c->remote, c->rport, c->local, c->lport) + g_now * 250u;
+bool start(Conn* c, const Hop& hop, bool defer_rx = false) {
+    c->want_rcap = choose_rcap(hop);
+    for (c->our_ws = 0; (c->want_rcap >> c->our_ws) > 0xFFFFu; ++c->our_ws) {}
+    if ((!defer_rx && !alloc_recv_buf(c)) || !hash_add(c)) return false;
+    c->iss = isn_for(c->local, c->lport, c->remote, c->rport);
     c->una = c->nxt = c->max = c->iss;
     c->scaled = true;
     c->progress = g_now;
@@ -487,7 +544,7 @@ void ack_input(Conn* c, uint32_t ack, bool pure, bool same_window) {
         if (ack != c->una || !pure || !same_window || c->max == c->una) return;
         ++c->dupacks;
         if (c->recovering) {
-            c->cwnd += c->mss;
+            if (c->cwnd < 0x3FFFFFFFu - c->mss) c->cwnd += c->mss;
         } else if (c->dupacks == 3) {
             shrink(c);
             c->recovering = true;
@@ -548,10 +605,10 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n, const NicDe
     const uint32_t off = seq - c->rcv;
     if (off >= room) return send_ack(c);
     if (n > room - off) n = room - off;
-    if (!c->released) ring_in(c->rbuf, c->rcap, c->rat + c->rlen + off, d, n);
+    if (!c->released && c->rbuf) ring_in(c->rbuf, c->rcap, c->rat + c->rlen + off, d, n);
     if (off) { // tells the sender about the hole at once
         ++c->ooo;
-        (void)c->later.add(c->rcv, seq, seq + n);
+        if (!c->released && c->later.size() < kMaxOooSpans) (void)c->later.add(c->rcv, seq, seq + n);
         return send_ack(c);
     }
     uint32_t end = seq + n;
@@ -577,6 +634,7 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n, const NicDe
     }
 }
 
+#if !defined(KRNL_INTERACTIVE)
 void serve_builtin(Conn* c) {
     static constexpr char kPage[] = "HTTP/1.0 200 OK\r\n\r\nkrnl-net-tcp!";
     if (!c->rlen && !c->peer_fin) return;
@@ -584,6 +642,7 @@ void serve_builtin(Conn* c) {
     c->builtin = false;
     tcp_release(c);
 }
+#endif
 
 void established(Conn* c) {
     c->state = c->fin_queued ? TcpState::kFinWait1 : TcpState::kEstablished;
@@ -613,6 +672,7 @@ void fin_input(Conn* c) {
 void fin_acked(Conn* c) {
     if (c->state == TcpState::kFinWait1) {
         c->state = TcpState::kFinWait2;
+        set_timer(c, kFinWait2);
     } else if (c->state == TcpState::kClosing) {
         time_wait(c);
     } else if (c->state == TcpState::kLastAck) {
@@ -622,7 +682,18 @@ void fin_acked(Conn* c) {
 
 // A listener's answer to a SYN.
 void accept_syn(Conn* l, const Rx& rx, const uint8_t* t, size_t hl) {
-    if (l && l->ready.size() + l->half_open >= kBacklog) return;
+    if (l && l->ready.size() >= kBacklog) return;
+    if (l && l->half_open >= kMaxHalfOpen) {
+        // Evict the oldest half-open SYN child of this listener so floods cannot wedge accept.
+        Conn* oldest = nullptr;
+        for (Conn* x : g_all) {
+            if (x->parent == l && x->state == TcpState::kSynReceived) {
+                if (!oldest || static_cast<int32_t>(x->progress - oldest->progress) < 0) oldest = x;
+            }
+        }
+        if (oldest) free_conn(oldest);
+        else return;
+    }
     Hop hop;
     Iface* const bound = rx.src.link_local() ? rx.ifc : nullptr;
     Conn* c = route_find(rx.src, rx.dst, bound, &hop) ? tcp_create() : nullptr;
@@ -631,14 +702,16 @@ void accept_syn(Conn* l, const Rx& rx, const uint8_t* t, size_t hl) {
     c->local = rx.dst, c->remote = rx.src;
     c->lport = rd_be16(t + 2), c->rport = rd_be16(t);
     c->ifc = bound;
-    if (!start(c, hop)) return free_conn(c);
+    if (!start(c, hop, true)) return free_conn(c);
     uint32_t mss = 0;
     parse_options(c, t + kHdr, hl - kHdr, &mss);
     set_mss(c, mss ? mss : 536);
     c->irs = rd_be32(t + 4);
     c->rcv = c->adv = c->irs + 1;
     c->state = TcpState::kSynReceived;
+#if !defined(KRNL_INTERACTIVE)
     c->builtin = !l;
+#endif
     if ((c->parent = l)) ++l->half_open;
     update_window(c, c->irs, c->iss, rd_be16(t + 14));
     send(c, c->iss, 0, kSyn | kAck);
@@ -677,33 +750,45 @@ void segment(Conn* c, const Rx& rx, uint32_t seq, uint32_t ack, uint8_t flags, u
                       (before(c->rcv, seq + len) || !len || seq == c->rcv);
     if (flags & kRst) {
         if (seq == c->rcv) closed(c, abi::kErrReset);
-        else if (fits) send_ack(c); // RFC 5961
+        else if (fits) send_challenge_ack(c); // RFC 5961 §3
         return;
     }
     if (c->state == TcpState::kSynReceived && (flags & kSyn) && seq == c->irs) {
         send(c, c->iss, 0, kSyn | kAck);
         return;
     }
-    if ((flags & kSyn) || !fits) return send_ack(c);
+    if (flags & kSyn) return send_challenge_ack(c); // RFC 5961 §4
+    if (!fits) return send_ack(c);
     if (!(flags & kAck)) return;
     if (c->state == TcpState::kSynReceived) {
         if (ack != c->iss + 1) return send_reset(rx, c->lport, c->rport, ack, 0, kRst);
+        if (!c->rbuf && !alloc_recv_buf(c)) {
+            if (Conn* l = c->parent) {
+                --l->half_open;
+                c->parent = nullptr;
+            }
+            c->released = true;
+            return tcp_abort(c);
+        }
         c->una = ack;
         established(c);
         if (Conn* l = c->parent) {
             --l->half_open;
             if (!l->ready.push(c)) {
                 c->parent = nullptr;
+                c->released = true;
                 return tcp_abort(c);
             }
         }
         update_window(c, seq, ack, wnd);
     }
-    if (before(c->max, ack)) return send_ack(c);
+    const uint32_t ack_win = c->max_wnd > 65536u ? c->max_wnd : 65536u;
+    if (before(c->max, ack) || before(ack, c->una - ack_win)) return send_challenge_ack(c); // RFC 5961 §5
     const bool same_window = wnd == c->wnd;
-    if (!c->wnd && wnd) c->timer = false, reset_rto(c); // probing ends
-    if (!wnd) c->progress = g_now;
-    if (before(c->wl1, seq) || (c->wl1 == seq && !before(ack, c->wl2))) update_window(c, seq, ack, wnd);
+    if (before(c->wl1, seq) || (c->wl1 == seq && !before(ack, c->wl2))) {
+        if (!c->wnd && wnd) c->timer = false, reset_rto(c); // probing ends
+        update_window(c, seq, ack, wnd);
+    }
     ack_input(c, ack, !len, same_window);
     if (c->max != c->una && !c->timer) set_timer(c, c->rto);
     if (c->fin_sent && c->una == c->max && !c->slen) {
@@ -719,12 +804,17 @@ void segment(Conn* c, const Rx& rx, uint32_t seq, uint32_t ack, uint8_t flags, u
     else if (n) send_ack(c);
     if (flags & kFin) {
         if (c->peer_fin) return send_ack(c);
-        c->fin_known = true;
-        c->fin_seq = seq + n;
+        const uint32_t fin_pos = seq + n;
+        if (!before(c->adv, fin_pos) && (!c->fin_known || before(fin_pos, c->fin_seq))) {
+            c->fin_known = true;
+            c->fin_seq = fin_pos;
+        }
     }
     fin_input(c);
     mark(c);
+#if !defined(KRNL_INTERACTIVE)
     if (c->builtin) serve_builtin(c);
+#endif
 }
 
 }
@@ -773,11 +863,17 @@ int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface*
         else if (old) return abi::kErrExists;
         fresh.lport = lport;
     } else {
-        uint32_t tries = 0;
-        do {
-            fresh.lport = static_cast<uint16_t>(kFirstPort + random32() % kPorts);
-        } while ((lookup(hop.src, fresh.lport, ip, port) || listener(hop.src, fresh.lport)) && ++tries < 4u * kPorts);
-        if (tries >= 4u * kPorts) return abi::kErrExists;
+        const uint32_t start_off = random32() % kPorts;
+        bool found = false;
+        for (uint32_t i = 0; i < kPorts; ++i) {
+            const uint16_t cand = static_cast<uint16_t>(kFirstPort + (start_off + i) % kPorts);
+            if (!lookup(hop.src, cand, ip, port) && !listener(hop.src, cand)) {
+                fresh.lport = cand;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return abi::kErrExists;
     }
     *c = static_cast<Conn&&>(fresh);
     if (!start(c, hop)) {
@@ -800,9 +896,15 @@ int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port, bool single_family) {
             !(single_family && l->single_family && l->local.v4() != ip.v4()) && (l->local.any() || ip.any() || l->local == ip)) return true;
         return false;
     };
-    for (uint32_t tries = 0; !port && tries < 4u * kPorts; ++tries) {
-        const uint16_t p = static_cast<uint16_t>(kFirstPort + random32() % kPorts);
-        if (!taken(p)) port = p;
+    if (!port) {
+        const uint32_t start_off = random32() % kPorts;
+        for (uint32_t i = 0; i < kPorts; ++i) {
+            const uint16_t p = static_cast<uint16_t>(kFirstPort + (start_off + i) % kPorts);
+            if (!taken(p)) {
+                port = p;
+                break;
+            }
+        }
     }
     if (!port || taken(port)) return abi::kErrExists;
     if (!g_listen.push(c)) return abi::kErrNoMem;
@@ -888,6 +990,7 @@ bool tcp_pending(const Conn* c) { return !c->ready.empty(); }
 bool tcp_writable(const Conn* c) { return !tcp_connecting(c) && c->slen < kSendLimit; }
 int32_t tcp_error(const Conn* c) { return c->state != TcpState::kClosed ? abi::kErrOk : c->err ? c->err : static_cast<int32_t>(abi::kErrReset); }
 bool tcp_readable(const Conn* c) { return c->rlen || c->peer_fin || c->state == TcpState::kClosed || c->state == TcpState::kTimeWait; }
+bool tcp_peer_fin(const Conn* c) { return c->peer_fin; }
 bool tcp_congested(const Conn* c) { return c->state != TcpState::kClosed && c->slen > kSendLimit; }
 
 void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
@@ -901,7 +1004,7 @@ void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
     const uint32_t n = static_cast<uint32_t>(len - hl);
     Conn* c = lookup(rx.dst, dport, rx.src, sport);
     if (c && c->state == TcpState::kTimeWait && (flags & (kSyn | kAck | kRst)) == kSyn && before(c->rcv, seq)) { // the port is used again
-        free_conn(c);
+        closed(c, abi::kErrOk);
         c = nullptr;
     }
     if (c) {
@@ -912,7 +1015,11 @@ void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
     }
     if (flags & kRst) return;
     Conn* l = listener(rx.dst, dport);
+#if !defined(KRNL_INTERACTIVE)
     if ((flags & (kSyn | kAck)) == kSyn && (l || (dport == 80 && rx.dst.loopback()))) return accept_syn(l, rx, t, hl);
+#else
+    if ((flags & (kSyn | kAck)) == kSyn && l) return accept_syn(l, rx, t, hl);
+#endif
     tcp_refuse(rx, t, len);
 }
 
@@ -927,6 +1034,7 @@ void tcp_refuse(const Rx& rx, const uint8_t* t, size_t len, bool control) {
 }
 
 bool tcp_known(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) { return lookup(local, lport, remote, rport); }
+bool tcp_has_listener(const Ip& ip, uint16_t port) { return listener(ip, port) != nullptr; }
 
 void tcp_icmp(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport, uint32_t seq, IcmpErr err, uint32_t mtu) {
     Conn* c = lookup(local, lport, remote, rport);
@@ -991,6 +1099,10 @@ void tcp_timers() {
         c->timer = false;
         if (c->state == TcpState::kTimeWait) {
             closed(c, abi::kErrReset);
+            continue;
+        }
+        if (c->state == TcpState::kFinWait2) {
+            closed(c, abi::kErrTimedOut);
             continue;
         }
         ++c->tries;

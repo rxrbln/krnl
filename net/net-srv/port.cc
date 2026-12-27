@@ -4,6 +4,7 @@
 
 #include "abi/net_port.h"
 #include "byte_ring.h"
+#include "crypto/siphash.h"
 
 namespace net {
 
@@ -20,15 +21,26 @@ namespace {
 
 constexpr uint32_t kAgeMs = 300'000; // without a frame from it a station is forgotten, as IEEE 802.1D has it
 constexpr size_t kFirstSlots = 64;
+constexpr size_t kMaxStations = 4096;
+
+uint64_t g_station_key[2]{};
+bool g_station_keyed = false;
 
 bool same(const uint8_t* a, const uint8_t* b) { return __builtin_memcmp(a, b, 6) == 0; }
 
 // --- Stations: open addressing, with a table of at least twice their number ---
 
 size_t slot_of(const Iface* sw, const uint8_t* mac) {
-    uint64_t h = 0;
-    __builtin_memcpy(&h, mac, 6);
-    return static_cast<size_t>((h * 0x9E3779B97F4A7C15ull) >> 32) & (sw->stations.size() - 1u);
+    if (!g_station_keyed) {
+        if (!secure_random(g_station_key, sizeof(g_station_key))) {
+            g_station_key[0] = (static_cast<uint64_t>(random32()) << 32) | random32();
+            g_station_key[1] = (static_cast<uint64_t>(random32()) << 32) | random32();
+        }
+        g_station_keyed = true;
+    }
+    uint64_t w = 0;
+    __builtin_memcpy(&w, mac, 6);
+    return static_cast<size_t>(crypto::siphash<1, 3>(g_station_key, &w, 1)) & (sw->stations.size() - 1u);
 }
 
 Station* find(Iface* sw, const uint8_t* mac) {
@@ -69,7 +81,19 @@ void learn(Iface* sw, const uint8_t* mac, Port* port, Iface* wire) {
     if ((sw->station_count + 1u) * 2u > sw->stations.size()) { // first without the old ones, then larger
         const auto fresh = [](const Station& s) { return g_now - s.seen < kAgeMs; };
         if (!rebuild(sw, sw->stations.size(), fresh)) return;
-        if ((sw->station_count + 1u) * 2u > sw->stations.size() && !rebuild(sw, sw->stations.size() * 2u, fresh)) return;
+        if ((sw->station_count + 1u) * 2u > sw->stations.size()) {
+            if (sw->stations.size() < kMaxStations * 2u) {
+                if (!rebuild(sw, sw->stations.size() * 2u, fresh)) return;
+            } else {
+                // Table at cap: drop oldest entries to prevent MAC-flood OOM.
+                uint32_t oldest_age = 0;
+                for (const Station& e : sw->stations)
+                    if (e.used && g_now - e.seen > oldest_age) oldest_age = g_now - e.seen;
+                const uint32_t cutoff = oldest_age > 1000u ? oldest_age / 2u : 1u;
+                if (!rebuild(sw, sw->stations.size(), [&](const Station& e) { return g_now - e.seen < cutoff; })) return;
+                if ((sw->station_count + 1u) * 2u > sw->stations.size()) return;
+            }
+        }
     }
     Station s;
     __builtin_memcpy(s.mac, mac, 6);

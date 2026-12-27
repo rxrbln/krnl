@@ -91,16 +91,24 @@ void deliver(Udp* u, const Rx& rx, uint16_t sport, const uint8_t* data, size_t l
 Udp* udp_create() {
     Udp* u = make<Udp>();
     if (!u) return nullptr;
-    uint32_t tries = 0;
-    do {
-        u->lport = static_cast<uint16_t>(kFirstPort + random32() % kPorts);
-    } while (port_used(u->lport, Ip{}, nullptr) && ++tries < 4u * kPorts);
-    if (tries >= 4u * kPorts || !g_socks.push(u)) {
+    const uint32_t start = random32() % kPorts;
+    bool found = false;
+    for (uint32_t i = 0; i < kPorts; ++i) {
+        const uint16_t cand = static_cast<uint16_t>(kFirstPort + (start + i) % kPorts);
+        if (!port_used(cand, Ip{}, nullptr)) {
+            u->lport = cand;
+            found = true;
+            break;
+        }
+    }
+    if (!found || !g_socks.push(u)) {
         destroy(u);
         return nullptr;
     }
     return u;
 }
+
+bool udp_port_in_use(const Ip& ip, uint16_t port) { return port_used(port, ip, nullptr); }
 
 void udp_free(Udp* u) {
     if (!u) return;
@@ -187,7 +195,7 @@ void udp_input(const Rx& rx, const uint8_t* d, size_t len) {
     if (rx.group || found) return;
     if (best) return deliver(best, rx, sport, d + kHdr, ulen - kHdr);
     Hop hop;
-    if (dport == kEchoPort && rx.dst.loopback() && route_find(rx.src, rx.dst, nullptr, &hop)) {
+    if (dport == kEchoPort && sport != kEchoPort && rx.dst.loopback() && route_find(rx.src, rx.dst, nullptr, &hop)) {
         (void)output(hop, rx.src, dport, sport, d + kHdr, ulen - kHdr, 64);
         return;
     }

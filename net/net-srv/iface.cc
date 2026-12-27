@@ -19,6 +19,7 @@ constexpr uint16_t kTypeIp4 = 0x0800, kTypeArp = 0x0806, kTypeIp6 = 0x86DD;
 constexpr uint32_t kLinkPoll = 500, kRetry = 1000, kFresh = 60000, kIdle = 600000;
 constexpr uint8_t kTries = 3;
 constexpr size_t kMaxQueued = 256u * 1024u; // per unresolved neighbour
+constexpr size_t kMaxNeighs = 1024u;
 constexpr uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 struct Neigh {
@@ -109,7 +110,19 @@ Neigh* find(const Iface* ifc, const Ip& ip) {
     return nullptr;
 }
 
+void forget(size_t i, bool report);
+
 Neigh* add(Iface* ifc, const Ip& ip) {
+    if (g_neighs.size() >= kMaxNeighs) {
+        size_t victim = 0;
+        for (size_t i = 1; i < g_neighs.size(); ++i) {
+            const Neigh* a = g_neighs[i];
+            const Neigh* b = g_neighs[victim];
+            if (!a->resolved && b->resolved) victim = i;
+            else if (a->resolved == b->resolved && static_cast<int32_t>(a->used - b->used) < 0) victim = i;
+        }
+        forget(victim, false);
+    }
     Neigh* n = make<Neigh>();
     if (!n || !g_neighs.push(n)) {
         destroy(n);
@@ -133,14 +146,20 @@ void forget(size_t i, bool report) {
     destroy(n);
 }
 
+bool valid_unicast_mac(const uint8_t mac[6]) {
+    if (mac[0] & 1u) return false;
+    return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0;
+}
+
 void arp_input(Iface* ifc, const uint8_t* a, size_t len) {
     if (len < 28 || rd_be16(a) != 1 || rd_be16(a + 2) != kTypeIp4 || a[4] != 6 || a[5] != 4) return;
     const uint16_t op = rd_be16(a + 6);
     const Ip sender = ip_from(a + 14, true), target = ip_from(a + 24, true);
     const uint8_t* mac = a + 8;
-    if ((mac[0] & 1u) || sender.multicast() || sender.broadcast()) return;
+    if (!valid_unicast_mac(mac) || sender.multicast() || sender.broadcast() || sender.loopback()) return;
     const bool ours = !target.any() && iface_of(target) == ifc;
-    if (!sender.any()) neigh_learn(ifc, sender, mac, op == 2 && ours, ours);
+    const bool solicited_reply = (op == 2 && ours);
+    if (!sender.any()) neigh_learn(ifc, sender, mac, solicited_reply, ours, solicited_reply);
     if (op == 1 && ours) send_arp(ifc, 2, target, mac, sender);
 }
 
@@ -758,13 +777,20 @@ bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_le
     return true;
 }
 
-void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create) {
+void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create, bool override_mac) {
+    if (!valid_unicast_mac(mac)) return;
     Neigh* n = find(ifc, ip);
     if (!n && (!create || !(n = add(ifc, ip)))) return;
     const bool same = n->resolved && __builtin_memcmp(n->mac, mac, 6) == 0;
+    if (n->resolved && !same && !override_mac) {
+        // Unsolicited MAC change on an active neighbour: probe instead of blindly overwriting.
+        if (!n->tries) solicit(n);
+        return;
+    }
     __builtin_memcpy(n->mac, mac, 6);
     if (solicited || !same) n->confirmed = g_now, n->tries = 0;
     n->resolved = true;
+    n->used = g_now;
     Packet* p = n->head;
     n->head = n->tail = nullptr;
     n->queued = 0;

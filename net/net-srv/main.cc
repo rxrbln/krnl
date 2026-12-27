@@ -9,6 +9,7 @@
 #include "common/pm_hook.h"
 #include "common/random.h"
 #include "common/stop.h"
+#include "crypto/chacha20.h"
 #include "net.h"
 
 KRNL_MOD_NAME("net-srv");
@@ -33,6 +34,64 @@ namespace {
 constexpr uint32_t kIdleMs = 1000;
 uint32_t g_timers_at = 0;
 int32_t g_random_fd = -1, g_secure_fd = -1;
+
+// Fast userspace ChaCha20 CSPRNG to avoid blocking IPC on /dev/urandom in packet hot paths.
+struct FastRng {
+    uint8_t key[crypto::kChaChaKey]{};
+    uint32_t counter = 0;
+    uint32_t block[16]{};
+    uint32_t index = 16;
+    uint32_t blocks_left = 0;
+    uint32_t reseed_at = 0;
+    bool seeded = false;
+
+    void reseed() {
+        uint8_t seed[crypto::kChaChaKey]{};
+        bool got = usr::try_random(g_ring, g_secure_fd, seed, sizeof(seed));
+        if (!got) {
+            if (g_random_fd < 0) g_random_fd = usr::p9_open(g_ring, "/dev/urandom", abi::kOpenRead);
+            if (g_random_fd >= 0) {
+                const int32_t n = usr::p9_read(g_ring, g_random_fd, seed, sizeof(seed));
+                got = n == static_cast<int32_t>(sizeof(seed));
+            }
+        }
+        if (!got) {
+            // Mix clock, PID, stack address, and existing key as non-blocking fallback.
+            const uint64_t us = usr::clock_us(g_ring);
+            const uintptr_t sp = reinterpret_cast<uintptr_t>(&seed);
+            for (size_t i = 0; i < sizeof(seed); ++i) {
+                seed[i] ^= static_cast<uint8_t>((us >> ((i & 7u) * 8u)) ^ (sp >> ((i & 7u) * 8u)) ^ (g_pid + i * 131u));
+            }
+        }
+        for (size_t i = 0; i < sizeof(key); ++i) key[i] ^= seed[i];
+        crypto::wipe(seed, sizeof(seed));
+        counter = 0;
+        index = 16;
+        blocks_left = 65536;
+        reseed_at = g_now + 60000u;
+        seeded = true;
+    }
+
+    uint32_t next32() {
+        if (!seeded || !blocks_left || due(reseed_at)) reseed();
+        if (index >= 16) {
+            uint32_t st[16]{};
+            crypto::chacha20_state(st, key);
+            st[12] = counter++;
+            st[13] = g_now;
+            st[14] = g_pid;
+            st[15] = blocks_left;
+            uint8_t out[crypto::kChaChaBlock];
+            crypto::chacha20_block(st, out);
+            for (size_t i = 0; i < 16; ++i) block[i] = abi::rd_le32(out + i * 4u);
+            crypto::wipe(out, sizeof(out));
+            crypto::wipe(st, sizeof(st));
+            index = 0;
+            --blocks_left;
+        }
+        return block[index++];
+    }
+} g_rng;
 
 // Milliseconds since boot via lock-free vDSO TSC (with kClock fallback).
 inline void read_clock() {
@@ -117,6 +176,7 @@ void run_timers() {
         else blocking = arm_wait(recv, wait);
         if (blocking && !(recv.op_flags & abi::kIpcRecvWakeFutex)) usr::stop_ends_wait(recv);
         const int32_t r = usr::ipc_recv(g_ring, recv);
+        read_clock();
         if (r > 0) {
             handle_msg(msg);
             abi::Sqe drain = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), abi::kIpcRecvNoWait, 0);
@@ -138,10 +198,7 @@ void wake_at(uint32_t t) {
 }
 
 uint32_t random32() {
-    uint32_t v = 0;
-    if (g_random_fd < 0) g_random_fd = usr::p9_open(g_ring, "/dev/urandom", abi::kOpenRead);
-    (void)usr::p9_read(g_ring, g_random_fd, &v, sizeof(v));
-    return v;
+    return g_rng.next32();
 }
 
 bool secure_random(void* p, size_t n) {

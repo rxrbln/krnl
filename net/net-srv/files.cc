@@ -14,15 +14,21 @@ namespace {
 constexpr int32_t kPend = INT32_MIN; // not an answer: the request waits
 constexpr uint32_t kReadMs = 1000, kConfigMs = 8000, kUnopenedMs = 60000;
 constexpr size_t kMaxIds = 1u << 16;
+constexpr uint32_t kMaxSocketsPerUid = 1024;
 
 enum Class : uint32_t { kTcp = 1, kUdp = 2, kSession = 3 };
-enum Leaf : uint32_t { kClone = 1, kCtl, kData, kListen, kRemote, kLocal, kRecords, kRecords6 };
+enum Leaf : uint32_t { kClone = 1, kCtl, kData, kListen, kRemote, kLocal, kRecords, kRecords6, kLeafCount };
 
 constexpr uint32_t make_fid(Class c, uint32_t id, uint32_t leaf) { return (c << 24) | (id << 8) | leaf; }
 
 // A conversation directory /net/tcp/<id>; without `c` the connection was closed by command.
 struct TcpDir {
-    uint32_t open = 0;
+    uint32_t owner_uid = 0;
+    uint16_t open[kLeafCount]{};
+    bool any_open() const {
+        for (uint16_t c : open) if (c) return true;
+        return false;
+    }
     bool in_use = false, nonblock = false;
     bool waiting = false; // a connect waits for an address of ours
     uint32_t accepted = 0;
@@ -53,6 +59,7 @@ constexpr Entry kIfFiles[] = {
 
 struct Session { // an open file or directory outside the TCP and UDP conversations
     File file = File::kRoot;
+    uint32_t owner_uid = 0;
     char name[16]{};  // of the interface
     bool tcp = false; // kConvDir
     bool filled = false;
@@ -75,14 +82,25 @@ struct Request {
 Vec<TcpDir*> g_tcp;
 Vec<Udp*> g_udp;
 Vec<Session*> g_sessions;
+Vec<uint32_t> g_tcp_free, g_udp_free, g_session_free;
 Vec<Request> g_waiting;
 usr::ReadyFiles g_polled;
 Query* g_last[static_cast<size_t>(QueryKind::kCount)];
 
-constexpr size_t kWindows = sizeof(void*) == 4 ? 1 : 8; // small address spaces hold one client mapping
+constexpr size_t kWindows = sizeof(void*) == 4 ? 2 : 64; // cache active client SHM windows
 usr::ClientShmWindow g_windows[kWindows];
 uint32_t g_window_used[kWindows];
 uint32_t g_window_clock = 0;
+
+void evict_window(uint32_t shm_id) {
+    if (!shm_id) return;
+    for (size_t i = 0; i < kWindows; ++i) {
+        if (g_windows[i].id == shm_id) {
+            g_windows[i].reset(g_ring);
+            g_window_used[i] = 0;
+        }
+    }
+}
 
 uint8_t* payload(const abi::IpcMsg& m) {
     if (!m.shm_id) return nullptr;
@@ -106,7 +124,15 @@ const char* source(const abi::IpcMsg& m, size_t* n) {
     return m.data;
 }
 
-template <class T> int32_t take_slot(Vec<T*>& v, T* x) {
+template <class T> int32_t take_slot(Vec<T*>& v, Vec<uint32_t>& free_list, T* x) {
+    while (!free_list.empty()) {
+        const uint32_t id = free_list.back();
+        free_list.pop();
+        if (id < v.size() && !v[id]) {
+            v[id] = x;
+            return static_cast<int32_t>(id);
+        }
+    }
     for (size_t i = 0; i < v.size(); ++i)
         if (!v[i]) {
             v[i] = x;
@@ -114,6 +140,18 @@ template <class T> int32_t take_slot(Vec<T*>& v, T* x) {
         }
     if (v.size() >= kMaxIds || !v.push(x)) return -1;
     return static_cast<int32_t>(v.size() - 1);
+}
+
+template <class T> void release_slot(Vec<T*>& v, Vec<uint32_t>& free_list, uint32_t id) {
+    v[id] = nullptr;
+    (void)free_list.push(id);
+}
+
+uint32_t count_uid_sockets(uint32_t uid) {
+    uint32_t n = 0;
+    for (const TcpDir* d : g_tcp) if (d && d->owner_uid == uid) ++n;
+    for (const Udp* u : g_udp) if (u && u->owner_uid == uid) ++n;
+    return n;
 }
 
 template <class T> T* slot(const Vec<T*>& v, uint32_t id) { return id < v.size() ? v[id] : nullptr; }
@@ -167,17 +205,18 @@ void close_tcp(uint32_t id) {
     TcpDir* d = g_tcp[id];
     tcp_release(d->c);
     destroy(d);
-    g_tcp[id] = nullptr;
+    release_slot(g_tcp, g_tcp_free, id);
 }
 
-int32_t new_tcp(Conn* c) {
+int32_t new_tcp(Conn* c, uint32_t owner_uid) {
     TcpDir* d = c ? make<TcpDir>() : nullptr;
-    const int32_t id = d ? take_slot(g_tcp, d) : -1;
+    const int32_t id = d ? take_slot(g_tcp, g_tcp_free, d) : -1;
     if (id < 0) {
         destroy(d);
         tcp_release(c);
         return -1;
     }
+    d->owner_uid = owner_uid;
     d->c = c;
     return id;
 }
@@ -201,6 +240,7 @@ int32_t tcp_command(Request& r, TcpDir* d) {
     const int32_t done = static_cast<int32_t>(n);
     if (w.next_is("connect")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc) || !port) return abi::kErrInval;
+        if (lport && lport < 1024u && !abi::client_root(m)) return abi::kErrPerm;
         if (!d->c && !(d->c = tcp_create())) return abi::kErrNoMem;
         Ip local;
         if (w.next_is("local") && (!w.next(&p, &pn) || !parse_ip(p, pn, &local))) return abi::kErrInval;
@@ -214,6 +254,7 @@ int32_t tcp_command(Request& r, TcpDir* d) {
     }
     if (w.next_is("announce")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc)) return abi::kErrInval;
+        if (port && port < 1024u && !abi::client_root(m)) return abi::kErrPerm;
         if (!d->c && !(d->c = tcp_create())) return abi::kErrNoMem;
         const int32_t e = tcp_listen(d->c, ip, port, w.next_is("single-family"));
         return e < 0 ? e : done;
@@ -263,8 +304,12 @@ int32_t tcp_data_read(Request& r, TcpDir* d) {
     uint8_t* dst = payload(m);
     if (!dst) return abi::kErrInval;
     const int32_t n = tcp_read(d->c, dst, m.len);
-    if (static_cast<uint32_t>(n) < m.len) dst[n] = '\0';
-    return n ? n : static_cast<int32_t>(abi::kErrReset);
+    if (n > 0) {
+        if (static_cast<uint32_t>(n) < m.len) dst[n] = '\0';
+        return n;
+    }
+    if (tcp_peer_fin(d->c) && tcp_error(d->c) == abi::kErrOk) return 0;
+    return tcp_error(d->c) < 0 ? tcp_error(d->c) : static_cast<int32_t>(abi::kErrReset);
 }
 
 int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
@@ -272,8 +317,8 @@ int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
     if (!d) return abi::kErrBadFd;
     const abi::IpcMsg& m = r.msg;
     if (m.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-        d->open &= ~(1u << leaf);
-        if (!d->open && d->in_use) close_tcp(id);
+        if (leaf < kLeafCount && d->open[leaf]) --d->open[leaf];
+        if (!d->any_open() && d->in_use) close_tcp(id);
         return abi::kErrOk;
     }
     if (m.op == static_cast<uint32_t>(abi::OpCode::kWrite))
@@ -294,7 +339,7 @@ int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
         Conn* c = listening ? tcp_accept(d->c) : nullptr;
         if (listening && !c && usr::msg_nonblock(m)) return abi::kErrWouldBlock;
         if (listening && !c && !d->nonblock && waits(r, kReadMs)) return kPend;
-        const int32_t a = c ? new_tcp(c) : -1;
+        const int32_t a = c ? new_tcp(c, m.client_uid) : -1;
         if (a >= 0) {
             g_tcp[static_cast<uint32_t>(a)]->accepted = g_now;
             wake_at(g_now + kUnopenedMs);
@@ -352,6 +397,7 @@ int32_t udp_command(const abi::IpcMsg& m, Udp* u) {
     const int32_t done = static_cast<int32_t>(n);
     if (w.next_is("connect")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc) || !port || ip.any()) return abi::kErrInval;
+        if (lport && lport < 1024u && !abi::client_root(m)) return abi::kErrPerm;
         if (lport)
             if (const int32_t e = udp_bind(u, u->local, lport); e < 0) return e;
         u->remote = ip;
@@ -362,6 +408,7 @@ int32_t udp_command(const abi::IpcMsg& m, Udp* u) {
     }
     if (w.next_is("announce")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc)) return abi::kErrInval;
+        if (port && port < 1024u && !abi::client_root(m)) return abi::kErrPerm;
         const int32_t e = udp_bind(u, ip, port);
         u->ifc = ifc;
         return e < 0 ? e : done;
@@ -390,6 +437,7 @@ int32_t write_record(const abi::IpcMsg& m, Udp* u) {
     if (ip.v4() != v4) return abi::kErrInval;
     const uint16_t port = rd_be16(d + bytes);
     if (n == bytes + 2) {
+        if (port && port < 1024u && !abi::client_root(m)) return abi::kErrPerm;
         const int32_t e = udp_bind(u, ip, port);
         return e < 0 ? e : static_cast<int32_t>(n);
     }
@@ -430,8 +478,8 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
     if (!u) return abi::kErrBadFd;
     const abi::IpcMsg& m = r.msg;
     if (m.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-        u->open &= ~(1u << leaf);
-        if (!u->open) udp_free(u), g_udp[id] = nullptr;
+        if (leaf < kLeafCount && u->open[leaf]) --u->open[leaf];
+        if (!u->any_open()) udp_free(u), release_slot(g_udp, g_udp_free, id);
         return abi::kErrOk;
     }
     if (m.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
@@ -660,13 +708,18 @@ void listing(const Session* s, Text& t) {
         entry("clone");
         if (!tcp) { entry("datagram"); entry("datagram6"); }
         const size_t n = tcp ? g_tcp.size() : g_udp.size();
-        for (size_t k = 0; k < n; ++k)
-            if (tcp ? g_tcp[k] != nullptr : g_udp[k] != nullptr) t.bytes("\0", 1).num(k).str("/");
+        for (size_t k = 0; k < n; ++k) {
+            if (tcp) {
+                if (g_tcp[k] && (!s->owner_uid || g_tcp[k]->owner_uid == s->owner_uid)) t.bytes("\0", 1).num(k).str("/");
+            } else {
+                if (g_udp[k] && (!s->owner_uid || g_udp[k]->owner_uid == s->owner_uid)) t.bytes("\0", 1).num(k).str("/");
+            }
+        }
     }
 }
 
 // Take one snapshot without opening or consuming any conversation files.
-void sockets_text(Text& t) {
+void sockets_text(Text& t, uint32_t viewer_uid) {
     auto row = [&](const char* proto, const char* state, Ip local, uint16_t port, Ip remote, uint16_t peer) {
         if (!port) return;
         if (local.any() && remote.v4()) local = ip4(0);
@@ -676,7 +729,7 @@ void sockets_text(Text& t) {
     };
     for (size_t i = 0; i < g_tcp.size(); ++i) {
         const TcpDir* d = g_tcp[i];
-        if (!d || !d->c) continue;
+        if (!d || !d->c || (viewer_uid && d->owner_uid != viewer_uid)) continue;
         Ip local, remote;
         uint16_t port, peer;
         tcp_local(d->c, &local, &port);
@@ -685,7 +738,7 @@ void sockets_text(Text& t) {
     }
     for (size_t i = 0; i < g_udp.size(); ++i) {
         const Udp* u = g_udp[i];
-        if (!u) continue;
+        if (!u || (viewer_uid && u->owner_uid != viewer_uid)) continue;
         row("udp", u->connected ? "ESTABLISHED" : "UNCONN", u->local, u->lport,
             u->connected ? u->remote : Ip{}, u->connected ? u->rport : 0);
     }
@@ -748,7 +801,7 @@ int32_t fill(Request& r, Session* s) {
         nat_text(t);
         break;
     case File::kSockets:
-        sockets_text(t);
+        sockets_text(t, s->owner_uid);
         break;
     case File::kConnections:
         fw_connections(t);
@@ -1144,6 +1197,7 @@ int32_t firewall_write(const abi::IpcMsg& m, Session* s) {
     usr::ClientShmWindow whole{0};
     size_t n = m.len;
     const bool large = m.shm_id && uint64_t{m.shm_offset} + n > usr::kClientShmWindow;
+    if (large) evict_window(m.shm_id);
     const char* text = large ? whole.map(g_ring, m.shm_id, m.shm_offset, m.len) : source(m, &n);
     if (large && text) text += m.shm_offset;
     s->text.v.clear();
@@ -1159,6 +1213,7 @@ int32_t nat_file_write(const abi::IpcMsg& m, Session* s) {
     usr::ClientShmWindow whole{0};
     size_t n = m.len;
     const bool large = m.shm_id && uint64_t{m.shm_offset} + n > usr::kClientShmWindow;
+    if (large) evict_window(m.shm_id);
     const char* text = large ? whole.map(g_ring, m.shm_id, m.shm_offset, m.len) : source(m, &n);
     if (large && text) text += m.shm_offset;
     s->text.v.clear();
@@ -1259,7 +1314,7 @@ int32_t session_file(Request& r, uint32_t id) {
         if (s->vdev) vdev_close(s->vdev);
         query_unref(s->query);
         destroy(s);
-        g_sessions[id] = nullptr;
+        release_slot(g_sessions, g_session_free, id);
         return abi::kErrOk;
     default: return abi::kErrNotImpl;
     }
@@ -1317,17 +1372,22 @@ bool lookup(const char* p, size_t n, Name* out) {
     return false;
 }
 
-int32_t open_clone(Class cls, uint32_t leaf) {
+int32_t open_clone(const abi::IpcMsg& m, Class cls, uint32_t leaf) {
+    if (!abi::client_root(m) && count_uid_sockets(m.client_uid) >= kMaxSocketsPerUid) return abi::kErrNoMem;
     int32_t id = -1;
     if (cls == kTcp) {
-        id = new_tcp(tcp_create());
-        if (id >= 0) g_tcp[static_cast<uint32_t>(id)]->open = 1u << leaf, g_tcp[static_cast<uint32_t>(id)]->in_use = true;
+        id = new_tcp(tcp_create(), m.client_uid);
+        if (id >= 0) {
+            g_tcp[static_cast<uint32_t>(id)]->open[leaf] = 1;
+            g_tcp[static_cast<uint32_t>(id)]->in_use = true;
+        }
     } else if (Udp* u = udp_create()) {
+        u->owner_uid = m.client_uid;
         u->records = leaf == kRecords || leaf == kRecords6;
         if (leaf == kRecords) u->local = ip4(0);
-        id = take_slot(g_udp, u);
+        id = take_slot(g_udp, g_udp_free, u);
         if (id < 0) udp_free(u);
-        else u->open = 1u << leaf;
+        else u->open[leaf] = 1;
     }
     return id < 0 ? static_cast<int32_t>(abi::kErrNoMem) : static_cast<int32_t>(make_fid(cls, static_cast<uint32_t>(id), leaf));
 }
@@ -1337,10 +1397,14 @@ int32_t open_file(const abi::IpcMsg& m) {
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
+        if (f.file == File::kConvDir && !abi::client_root(m)) {
+            const uint32_t owner = f.cls == kTcp ? g_tcp[f.id]->owner_uid : g_udp[f.id]->owner_uid;
+            if (owner != m.client_uid) return abi::kErrPerm;
+        }
         const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall || f.file == File::kNat;
         if (!abi::client_root(m) && (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kIfDev || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
         Session* s = make<Session>();
-        const int32_t id = s ? take_slot(g_sessions, s) : -1;
+        const int32_t id = s ? take_slot(g_sessions, g_session_free, s) : -1;
         if (id < 0) {
             destroy(s);
             return abi::kErrNoMem;
@@ -1349,22 +1413,29 @@ int32_t open_file(const abi::IpcMsg& m) {
             const int32_t err = f.file == File::kIfDev ? vdev_open(f.ifc, &s->vdev)
                               : f.file == File::kIfPort ? port_open(f.ifc, &s->port) : capture_open(f.ifc, &s->capture);
             if (err < 0) {
-                g_sessions[id] = nullptr;
+                release_slot(g_sessions, g_session_free, static_cast<uint32_t>(id));
                 destroy(s);
                 return err;
             }
         }
         s->file = f.file;
+        s->owner_uid = abi::client_root(m) ? 0u : m.client_uid;
         s->tcp = path.len() && path.data()[0] == 't';
         if (f.ifc) __builtin_memcpy(s->name, f.ifc->name, sizeof(s->name));
         return static_cast<int32_t>(make_fid(kSession, static_cast<uint32_t>(id), 1));
     }
-    if (f.leaf == kClone || f.leaf == kRecords || f.leaf == kRecords6) return open_clone(f.cls, f.leaf);
+    if (f.leaf == kClone || f.leaf == kRecords || f.leaf == kRecords6) return open_clone(m, f.cls, f.leaf);
     if (f.cls == kTcp) {
-        g_tcp[f.id]->open |= 1u << f.leaf;
-        g_tcp[f.id]->in_use |= f.leaf == kData;
+        TcpDir* d = g_tcp[f.id];
+        if (!abi::client_root(m) && d->owner_uid != m.client_uid) return abi::kErrPerm;
+        if (d->open[f.leaf] == 0xFFFFu) return abi::kErrNoMem;
+        ++d->open[f.leaf];
+        d->in_use |= f.leaf == kData;
     } else {
-        g_udp[f.id]->open |= 1u << f.leaf;
+        Udp* u = g_udp[f.id];
+        if (!abi::client_root(m) && u->owner_uid != m.client_uid) return abi::kErrPerm;
+        if (u->open[f.leaf] == 0xFFFFu) return abi::kErrNoMem;
+        ++u->open[f.leaf];
     }
     return static_cast<int32_t>(make_fid(f.cls, f.id, f.leaf));
 }
@@ -1373,6 +1444,10 @@ int32_t stat_file(const abi::IpcMsg& m) {
     const usr::IpcPathView path(g_ring, m);
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
+    if (!abi::client_root(m) && ((!f.text && f.leaf != kClone && f.leaf != kRecords && f.leaf != kRecords6) || (f.text && f.file == File::kConvDir))) {
+        const uint32_t owner = f.cls == kTcp ? g_tcp[f.id]->owner_uid : g_udp[f.id]->owner_uid;
+        if (owner != m.client_uid) return abi::kErrPerm;
+    }
     return (f.text && f.file <= File::kIfDir ? 2 : 4) << 28;
 }
 
@@ -1460,7 +1535,7 @@ void files_timers() {
     for (const Request& r : g_waiting) if (r.started) wake_at(r.until);
     for (uint32_t i = 0; i < g_tcp.size(); ++i) { // accepted, but never opened
         TcpDir* d = g_tcp[i];
-        if (!d || d->in_use || d->open) continue;
+        if (!d || d->in_use || d->any_open()) continue;
         if (g_now - d->accepted >= kUnopenedMs) close_tcp(i);
         else wake_at(d->accepted + kUnopenedMs);
     }

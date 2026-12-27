@@ -76,8 +76,12 @@ Iface* iface_of(const Ip& ip) {
     for (Iface* i : g_ifaces) for (const IfAddr& a : i->addrs) if (a.ip == ip) return i;
     return nullptr;
 }
+const IfAddr* iface_addr4(const Iface* ifc) {
+    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) return &a;
+    return nullptr;
+}
 bool link_broadcast(const Iface*, const Ip& ip) { return ip.broadcast(); }
-bool link_output(Iface* ifc, const Ip&, uint8_t* pkt, size_t len) {
+bool link_output(Iface* ifc, const Ip&, uint8_t* pkt, size_t len, BondFlow) {
     if (!g_quiet) g_sent.push_back({ifc, Bytes(pkt, pkt + len)});
     return true;
 }
@@ -103,6 +107,8 @@ void tcp_icmp(const Ip&, uint16_t, const Ip&, uint16_t, uint32_t, IcmpErr, uint3
 void udp_error(const Ip&, uint16_t, const Ip&, uint16_t) { g_delivered.push_back({kProtoIcmp}); }
 void tcp_refuse(const Rx&, const uint8_t*, size_t, bool) { ++g_resets; }
 bool tcp_known(const Ip&, uint16_t, const Ip&, uint16_t) { return g_known; }
+bool tcp_has_listener(const Ip&, uint16_t) { return false; }
+bool udp_port_in_use(const Ip&, uint16_t) { return false; }
 
 } // namespace net
 

@@ -32,7 +32,7 @@ bool valid_vdev_name(const char* name, size_t n) {
     for (size_t i = 1; i < n; ++i) if (!is_alnum(name[i])) return false;
     static constexpr const char* kReserved[] = {
         "arp", "connections", "ctl", "dhcp", "dns", "firewall", "interfaces", "ip", "ip6",
-        "mac", "nat", "ntp", "ping", "ping6", "route", "stats", "tcp", "tftp", "udp",
+        "mac", "nat", "ntp", "ping", "ping6", "route", "sockets", "stats", "tcp", "tftp", "udp",
     };
     for (const char* r : kReserved) if (word_is(name, n, r)) return false;
     return true;
