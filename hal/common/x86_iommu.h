@@ -241,6 +241,10 @@ struct AmdIommu {
         if (!ivrs || ivrs_len < 48u || !devtab || !cmd_mem || !evt_mem || !comp_mem) return;
 
         ivrs_units(ivrs, ivrs_len, [&](uint64_t base, uint16_t dev_id, uint16_t seg) {
+            // Multiple IVHD formats can describe the same register block.
+            // Give each physical IOMMU a single pair of command and event rings.
+            for (size_t i = 0; i < unit_count; ++i)
+                if (units[i].mmio == base) return;
             if (unit_count < kMaxUnits && base + 0x4000u <= max_identity) {
                 const size_t idx = unit_count++;
                 units[idx] = Unit{base, dev_id, seg, false, 0, 0,
