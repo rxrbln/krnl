@@ -37,8 +37,8 @@ inline constexpr uint32_t kVfCap = 0x1901f8, kVfCapVf = bit(0);
 inline constexpr uint32_t kVfSwFlag = 0x190240, kVfSwFlags = 4, kVfGucInterrupt = 0x1901f0;
 // HXG message header (abi/guc_messages_abi.h): origin bit 31, type 30:28, data 27:0
 inline constexpr uint32_t kHxgOrigin = bit(31), kHxgTypeShift = 28, kHxgData0Mask = 0xfffffffu;
-inline constexpr uint32_t kHxgTypeRequest = 0, kHxgTypeBusy = 3, kHxgTypeRetry = 5, kHxgTypeFailure = 6,
-                          kHxgTypeSuccess = 7;
+inline constexpr uint32_t kHxgTypeRequest = 0, kHxgTypeEvent = 1, kHxgTypeFastRequest = 2, kHxgTypeBusy = 3,
+                          kHxgTypeRetry = 5, kHxgTypeFailure = 6, kHxgTypeSuccess = 7;
 inline constexpr uint32_t kHxgFailureError = 0xffff, kHxgFailureHintShift = 16;
 // VF2GUC MMIO actions (abi/guc_actions_sriov_abi.h) and KLV keys (abi/guc_klvs_abi.h)
 inline constexpr uint32_t kGucActionVfMatchVersion = 0x5500, kGucActionVfReset = 0x5507,
@@ -46,6 +46,27 @@ inline constexpr uint32_t kGucActionVfMatchVersion = 0x5500, kGucActionVfReset =
 inline constexpr uint32_t kKlvGmdId = 0x3000; // GUC_KLV_GLOBAL_CFG_GMD_ID
 inline constexpr uint32_t kKlvVfGgttStart = 0x0001, kKlvVfGgttSize = 0x0002, kKlvVfLmemSize = 0x0003,
                           kKlvVfNumContexts = 0x0004, kKlvVfTileMask = 0x0005, kKlvVfNumDoorbells = 0x0006;
+// GuC command transport buffers (xe_guc_ct.c, abi/guc_communication_ctb_abi.h): descriptor at 0 (H2G) / 2 KiB (G2H),
+// command rings at 4 KiB; the CT header holds fence 31:16, format 15:12 and the HXG dword count 7:0
+inline constexpr uint32_t kCtbDescSize = 2048, kCtbBufOffset = 4096, kCtbH2gDwords = 4096, kCtbG2hDwords = 32768;
+inline constexpr uint32_t kCtbFenceUntracked = bit(15);
+// HOST2GUC_SELF_CFG KLV keys for the CTB descriptors, rings and sizes (abi/guc_klvs_abi.h)
+inline constexpr uint32_t kKlvSelfCfgH2gCtbAddr = 0x0902, kKlvSelfCfgH2gCtbDesc = 0x0903, kKlvSelfCfgH2gCtbSize = 0x0904;
+inline constexpr uint32_t kKlvSelfCfgG2hCtbAddr = 0x0905, kKlvSelfCfgG2hCtbDesc = 0x0906, kKlvSelfCfgG2hCtbSize = 0x0907;
+// H2G actions over the CTB and G2H events (abi/guc_actions_abi.h, abi/guc_scheduler_abi.h)
+inline constexpr uint32_t kGucActionSelfCfg = 0x0508, kGucActionControlCtb = 0x4509;
+inline constexpr uint32_t kGucActionRegisterContext = 0x4502, kGucActionUpdateContextPolicies = 0x100B;
+inline constexpr uint32_t kGucActionSchedContext = 0x1000, kGucActionSchedContextModeSet = 0x1001,
+                          kGucActionSchedContextModeDone = 0x1002;
+inline constexpr uint32_t kGucActionTlbInvalidation = 0x7000, kGucActionTlbInvalidationDone = 0x7001,
+                          kGucActionTlbInvalidationAll = 0x7002;
+inline constexpr uint32_t kGucTlbInvalFull = 0, kGucTlbInvalGuc = 3, kGucTlbInvalFlushCache = bit(31);
+inline constexpr uint32_t kGucContextEnable = 1, kGucContextDisable = 0, kGucClientPriorityKmdNormal = 2;
+inline constexpr uint32_t kGucKlvExecutionQuantum = 0x2001, kGucKlvPreemptionTimeout = 0x2002,
+                          kGucKlvSchedulingPriority = 0x2003, kGucKlvSlpmGtFrequency = 0x2005;
+inline constexpr uint32_t kGucClassRender = 0, kGucClassBlitter = 3, kGucCtxFlagKmd = 1;
+// LRC descriptor flags passed to GuC as hwlrca (xe_lrc.c): valid, 64-bit legacy context, PPGTT (privileged) mode
+inline constexpr uint64_t kLrcDescValid = 1, kLrcDescAddr64 = 3ull << 3, kLrcDescPrivilege = 1ull << 8;
 inline constexpr uint32_t kForcewakeVdbox0 = 0xa540, kForcewakeAckVdbox0 = 0x0d50;
 inline constexpr uint32_t kForcewakeVdbox2 = 0xa548, kForcewakeAckVdbox2 = 0x0d58;
 inline constexpr uint32_t kForcewakeVebox0 = 0xa560, kForcewakeAckVebox0 = 0x0d70;

@@ -54,6 +54,8 @@ struct Engine {
     intel::HangWatch watch{kHangUs};
     intel::ResetLog reset_log;
     uint32_t work = 0; // GpuWork::count
+    uint32_t guc_id = 0xffffffffu; // GuC context id (VF submission)
+    bool guc_enabled = false;
     bool pending = false, active = false, first = true, ok = false, resetting = false;
 };
 

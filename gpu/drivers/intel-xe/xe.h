@@ -80,6 +80,13 @@ struct Device {
     uint32_t vf_guc_ver = 0; // VF: GuC interface version matched (branch/major/minor/patch)
     uint64_t vf_lmem_size = 0; // VF: LMEM bytes provisioned by the PF (GuC VF_CFG_LMEM_SIZE)
     uint64_t vf_ggtt_start = 0, vf_ggtt_size = 0; // VF: GGTT slice provisioned by the PF (GuC VF_CFG_GGTT_*)
+    // GuC submission channel (guc.cc): VFs submit through the PF's GuC on a CTB ring pair
+    Mem guc_h2g, guc_g2h;         // CTB buffers (LMEM, mapped into the GGTT)
+    uint32_t guc_h2g_tail = 0, guc_g2h_head = 0; // dword position in the command rings
+    uint32_t guc_fence = 0;       // next CT message fence
+    uint32_t guc_ids = 0, guc_next_id = 0; // VF GuC context ids
+    uint32_t guc_tlb_seqno = 0, guc_tlb_done = 0, guc_sched_ack = 0xffffffffu, guc_g2h_status = 0;
+    bool guc_ready = false;       // CTB registered and enabled
     bool gop_fb = false; // scans out the firmware GOP framebuffer inside BAR2 (no Xe2 modeset yet)
     uint32_t gop_w = 0, gop_h = 0, gop_pitch = 0;
     volatile uint8_t* lmem_cpu = nullptr; // BAR2, CPU view of LMEM [0, lmem_bar)
@@ -144,6 +151,14 @@ struct Device {
 
 // sriov.cc: VF2GUC MMIO bootstrap and KLV config query (GMD_ID, LMEM size, GGTT slice)
 bool vf_guc_init(Device& d);
+bool vf_guc_mmio_send(Device& d, const uint32_t* req, uint32_t len, uint32_t* resp);
+
+// guc.cc: GuC command transport (CTB) and context submission through the PF's GuC (VF)
+bool guc_ctb_init(Device& d);
+bool guc_context_init(Device& d, Engine& e);
+bool guc_submit(Device& d, Engine& e);
+bool guc_tlb_invalidate(Device& d, uint32_t type);
+void guc_poll(Device& d);
 
 // uncore.cc
 uint32_t fw_domains_for(uint32_t reg);
