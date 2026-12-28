@@ -39,6 +39,7 @@ void Nat::udp(const Packet& p) {
     const uint8_t* data = p.data + kUdpBytes;
     const size_t n = length - kUdpBytes;
     if (dport == 67 && sport == 68) return dhcp(data, n);
+    if (!dport) return;
     const bool own = (p.dst & ~0xFFu) == kNet;
     Udp* const pub = find_published_udp(sport);
     bool pub_loopback = false;
@@ -48,7 +49,7 @@ void Nat::udp(const Packet& p) {
     }
     if (p.dst == kDns && dport != 53u) return;
     const uint32_t to = pub_loopback ? kLoopback : host_address(p.dst);
-    if ((own && p.dst != kRouter && p.dst != kDns) || !to || to == kBroadcast || to >> 28 == 14) return; // no broadcasts and multicasts
+    if ((own && p.dst != kRouter && p.dst != kDns) || !to || to == kBroadcast || (to >> 28) >= 14u) return; // no broadcasts, multicasts or reserved
     const uint32_t alias = own ? p.dst : 0;
     Udp* u = (pub && alias != kDns) ? pub : nullptr;
     if (!u) {

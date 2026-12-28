@@ -116,7 +116,7 @@ private:
     std::unordered_map<uint16_t, UdpPeer> _udp_peers;
     std::unordered_map<TcpKey, Tcp*, TcpKeyHash> _tcp_map;
     usr::Vec<uint8_t> _fragments, _buffer;
-    uint32_t _fragment_id = 0;
+    uint32_t _fragment_id = 0, _fragment_src = 0, _fragment_dst = 0;
 };
 
 } // namespace vrtl

@@ -30,7 +30,7 @@ private:
     void deliver(uint32_t pin);
 
     Machine& _machine;
-    uint32_t _select = 0, _lines = 0;
+    uint32_t _select = 0, _lines = 0, _id = 0;
     uint64_t _entries[kPins];
 };
 

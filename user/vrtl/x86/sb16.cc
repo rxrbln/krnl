@@ -122,7 +122,7 @@ void Sb16::mixer_write(uint8_t v) {
         if (reg == left + 1) _mixer[both] = static_cast<uint8_t>((_mixer[both] & 0xF0u) | v >> 4);
     }
     if (reg == kSbMixerIrq)
-        for (uint32_t i = 0; i < sizeof(kSbIrqs); ++i)
+        for (uint32_t i = 0; i < sizeof(kSbIrqs) / sizeof(kSbIrqs[0]); ++i)
             if (v >> i & 1u) _irq_line = kSbIrqs[i];
     set_gains();
 }
@@ -524,17 +524,18 @@ void Sb16::run(uint64_t now) {
     if (!_transfer.on && _end_grace_until && now < _end_grace_until) return; // let IRQ handler restart single-cycle DMA without injecting silence
     _end_grace_until = 0;
     const bool single_active = _transfer.on && !_transfer.paused && !_transfer.automatic && _transfer.packed >= 1u;
+    const uint32_t cur_rate = _rate ? _rate : 22050u;
     uint64_t dt = now - _time;
     uint32_t max_frames = ~0u;
     bool ending = false;
     if (single_active) {
         const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
-        const uint64_t end_dt = (bf * kNsPerSecond + _rate - 1u) / _rate;
+        const uint64_t end_dt = (bf * kNsPerSecond + cur_rate - 1u) / cur_rate;
         if (dt >= end_dt) dt = end_dt, ending = true;
         if (bf < ~0u) max_frames = static_cast<uint32_t>(bf);
     }
     // Batch tiny non-ending intervals before advancing _out._rest to avoid frequent small host PCM IPC commits.
-    if (!ending && dt < (64ull * kNsPerSecond) / (_rate ? _rate : 22050u)) return;
+    if (!ending && dt < (64ull * kNsPerSecond) / cur_rate) return;
     const uint32_t want = _out.frames_in(dt);
     const uint32_t todo = want < max_frames ? want : max_frames;
     const bool mix_covox = _covox_until && now < _covox_until;
@@ -542,7 +543,6 @@ void Sb16::run(uint64_t now) {
     int32_t accum[1024 * 2];
     constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
     uint64_t cur_t = _time;
-    const uint32_t cur_rate = _rate ? _rate : 22050u;
     const uint64_t step_ns = kNsPerSecond / cur_rate;
     for (uint32_t left = todo; left;) {
         const uint32_t n = left < kMost ? left : kMost;
@@ -582,7 +582,8 @@ uint64_t Sb16::due() const {
     constexpr uint64_t kStep = kNsPerSecond / 100;
     uint64_t at = _active ? _time + kStep : kNever;
     if (_active && _transfer.on && !_transfer.paused) {
-        const uint64_t frames = uint64_t{_transfer.left} * (_transfer.packed ? _transfer.packed : 1u) / _transfer.samples() + 1u, end = _time + frames * kNsPerSecond / _rate;
+        const uint32_t cur_rate = _rate ? _rate : 22050u;
+        const uint64_t frames = uint64_t{_transfer.left} * (_transfer.packed ? _transfer.packed : 1u) / _transfer.samples() + 1u, end = _time + frames * kNsPerSecond / cur_rate;
         if (end < at) at = end;
     } else if (_active && _end_grace_until && _end_grace_until < at) {
         at = _end_grace_until;

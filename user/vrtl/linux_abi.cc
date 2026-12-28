@@ -1061,8 +1061,12 @@ int64_t LinuxAbi::sys_ppoll(uint64_t fds_va, uint64_t nfds, uint64_t ts_va, bool
             sec = ts[0], nsec = ts[1];
         }
         if (sec < 0 || nsec < 0 || nsec >= 1'000'000'000) return -EINVAL;
-        const int64_t ms = sec * 1000 + (nsec + 999'999) / 1'000'000;
-        timeout = ms > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int>(ms);
+        if (sec >= 0x7FFFFFFF / 1000) {
+            timeout = 0x7FFFFFFF;
+        } else {
+            const int64_t ms = sec * 1000 + (nsec + 999'999) / 1'000'000;
+            timeout = ms > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int>(ms);
+        }
     }
     return sys_poll(fds_va, nfds, timeout);
 }
@@ -1085,9 +1089,13 @@ int64_t LinuxAbi::sys_select(int nfds, uint64_t r_va, uint64_t w_va, uint64_t e_
             memcpy(tv, p, sizeof(tv));
             sec = tv[0], sub = tv[1];
         }
-        if (sec < 0 || sub < 0) return -EINVAL;
-        const int64_t ms = sec * 1000 + (is_pselect ? (sub + 999'999) / 1'000'000 : (sub + 999) / 1000);
-        timeout = ms > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int>(ms);
+        if (sec < 0 || sub < 0 || sub >= (is_pselect ? 1'000'000'000ll : 1'000'000ll)) return -EINVAL;
+        if (sec >= 0x7FFFFFFF / 1000) {
+            timeout = 0x7FFFFFFF;
+        } else {
+            const int64_t ms = sec * 1000 + (is_pselect ? (sub + 999'999) / 1'000'000 : (sub + 999) / 1000);
+            timeout = ms > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int>(ms);
+        }
     }
     const size_t nbytes = static_cast<size_t>((nfds + 7) / 8);
     uint8_t* const rb = r_va && nbytes ? guest_slice(r_va, nbytes) : nullptr;
@@ -1270,9 +1278,10 @@ int64_t LinuxAbi::sys_accept4(int gfd, uint64_t addr_va, uint64_t len_va, int fl
     const int nfd = accept4(hfd, addr_va ? reinterpret_cast<sockaddr*>(&ss) : nullptr, addr_va ? &slen : nullptr, translate_sock_flags(flags));
     if (nfd < 0) return ret_errno(nfd);
     if (addr_va && len_va) {
-        uint32_t out_len = slen;
+        uint32_t out_len = slen <= sizeof(ss) ? slen : static_cast<uint32_t>(sizeof(ss));
         untranslate_sockaddr(&ss, out_len);
-        const uint32_t copy = out_len < glen ? out_len : glen;
+        const uint32_t avail = out_len <= sizeof(ss) ? out_len : static_cast<uint32_t>(sizeof(ss));
+        const uint32_t copy = avail < glen ? avail : glen;
         if (copy) {
             uint8_t* const dst = guest_slice(addr_va, copy);
             if (!dst) return close(nfd), -EFAULT;
@@ -1284,7 +1293,7 @@ int64_t LinuxAbi::sys_accept4(int gfd, uint64_t addr_va, uint64_t len_va, int fl
     return alloc_guest_fd(nfd);
 }
 
-int64_t LinuxAbi::sys_sendto(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint32_t addrlen) {
+int64_t LinuxAbi::sys_sendto(int gfd, uint64_t buf_va, uint64_t len, int flags, uint64_t addr_va, uint32_t addrlen) {
     const int hfd = to_host_fd(gfd);
     if (hfd < 0) return -EBADF;
     const uint8_t* const src = len ? guest_slice(buf_va, len) : nullptr;
@@ -1297,12 +1306,12 @@ int64_t LinuxAbi::sys_sendto(int gfd, uint64_t buf_va, size_t len, int flags, ui
         uint32_t hlen = 0;
         int err = 0;
         if (!translate_sockaddr(true, ap, addrlen, &ss, hlen, err)) return -err;
-        return ret_errno(sendto(hfd, src, len, flags, reinterpret_cast<const sockaddr*>(&ss), hlen));
+        return ret_errno(sendto(hfd, src, static_cast<size_t>(len), flags, reinterpret_cast<const sockaddr*>(&ss), hlen));
     }
-    return ret_errno(send(hfd, src, len, flags));
+    return ret_errno(send(hfd, src, static_cast<size_t>(len), flags));
 }
 
-int64_t LinuxAbi::sys_recvfrom(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint64_t len_va) {
+int64_t LinuxAbi::sys_recvfrom(int gfd, uint64_t buf_va, uint64_t len, int flags, uint64_t addr_va, uint64_t len_va) {
     const int hfd = to_host_fd(gfd);
     if (hfd < 0) return -EBADF;
     uint8_t* const dst = len ? guest_slice(buf_va, len) : nullptr;
@@ -1315,12 +1324,14 @@ int64_t LinuxAbi::sys_recvfrom(int gfd, uint64_t buf_va, size_t len, int flags, 
         if (!lp) return -EFAULT;
         memcpy(&glen, lp, 4);
     }
-    const ssize_t r = addr_va ? recvfrom(hfd, dst, len, flags, reinterpret_cast<sockaddr*>(&ss), &slen) : recv(hfd, dst, len, flags);
+    const ssize_t r = addr_va ? recvfrom(hfd, dst, static_cast<size_t>(len), flags, reinterpret_cast<sockaddr*>(&ss), &slen)
+                              : recv(hfd, dst, static_cast<size_t>(len), flags);
     if (r < 0) return ret_errno(r);
     if (addr_va && len_va) {
-        uint32_t out_len = slen;
+        uint32_t out_len = slen <= sizeof(ss) ? slen : static_cast<uint32_t>(sizeof(ss));
         untranslate_sockaddr(&ss, out_len);
-        const uint32_t copy = out_len < glen ? out_len : glen;
+        const uint32_t avail = out_len <= sizeof(ss) ? out_len : static_cast<uint32_t>(sizeof(ss));
+        const uint32_t copy = avail < glen ? avail : glen;
         if (copy) {
             uint8_t* const adst = guest_slice(addr_va, copy);
             if (!adst) return -EFAULT;
@@ -1476,9 +1487,10 @@ int64_t LinuxAbi::sys_recvmsg(int gfd, uint64_t msg_va, int flags) {
 
     uint32_t out_namelen = namelen;
     if (name_va && namelen) {
-        out_namelen = hm.msg_namelen;
+        out_namelen = hm.msg_namelen <= sizeof(ss) ? hm.msg_namelen : static_cast<uint32_t>(sizeof(ss));
         untranslate_sockaddr(&ss, out_namelen);
-        const uint32_t copy = out_namelen < namelen ? out_namelen : namelen;
+        const uint32_t avail = out_namelen <= sizeof(ss) ? out_namelen : static_cast<uint32_t>(sizeof(ss));
+        const uint32_t copy = avail < namelen ? avail : namelen;
         if (copy) {
             uint8_t* const adst = guest_slice(name_va, copy);
             if (!adst) return -EFAULT;
@@ -1520,9 +1532,10 @@ int64_t LinuxAbi::sys_sockname(bool peer, int gfd, uint64_t addr_va, uint64_t le
     const int rc = peer ? getpeername(hfd, reinterpret_cast<sockaddr*>(&ss), &slen)
                         : getsockname(hfd, reinterpret_cast<sockaddr*>(&ss), &slen);
     if (rc < 0) return ret_errno(rc);
-    uint32_t out_len = slen;
+    uint32_t out_len = slen <= sizeof(ss) ? slen : static_cast<uint32_t>(sizeof(ss));
     untranslate_sockaddr(&ss, out_len);
-    const uint32_t copy = out_len < glen ? out_len : glen;
+    const uint32_t avail = out_len <= sizeof(ss) ? out_len : static_cast<uint32_t>(sizeof(ss));
+    const uint32_t copy = avail < glen ? avail : glen;
     if (copy) {
         uint8_t* const dst = guest_slice(addr_va, copy);
         if (!dst) return -EFAULT;
@@ -1736,8 +1749,11 @@ void LinuxAbi::timerfd_sync(size_t idx, int hfd) {
         if (now >= tf.deadline_ns) {
             if (tf.interval_ns > 0) {
                 const uint64_t fires = 1ull + (now - tf.deadline_ns) / tf.interval_ns;
-                tf.expirations += fires;
-                tf.deadline_ns += fires * tf.interval_ns;
+                tf.expirations = (tf.expirations > ~uint64_t{0} - fires) ? ~uint64_t{0} : (tf.expirations + fires);
+                const uint64_t advance = fires > (~uint64_t{0} - tf.deadline_ns) / tf.interval_ns
+                                             ? (~uint64_t{0} - tf.deadline_ns)
+                                             : (fires * tf.interval_ns);
+                tf.deadline_ns += advance;
             } else {
                 tf.expirations += 1ull;
                 tf.deadline_ns = 0;
@@ -2122,7 +2138,7 @@ bool LinuxAbi::load_elf_fd(int fd, uint64_t base_hint, LoadedElf& out) {
         if (base_hint < min_down) return false;
         bias = base_hint - min_down;
     }
-    if (bias > _arena_size || max_up > _arena_size - bias) return false;
+    if (bias > _arena_size || max_up > _arena_size - bias || entry > _arena_size - bias) return false;
     uint64_t phdr_va = 0;
     for (const Seg& s : segs) {
         if (s.type == kPtPhdr) phdr_va = bias + s.vaddr;
@@ -3335,12 +3351,13 @@ int64_t LinuxAbi::sys_statx(int32_t dfd, uint64_t path_va, uint32_t flags, uint6
     return 0;
 }
 
-int64_t LinuxAbi::sys_getrandom(uint64_t buf_va, size_t len) {
+int64_t LinuxAbi::sys_getrandom(uint64_t buf_va, uint64_t len) {
     if (!len) return 0;
-    uint8_t* const dst = guest_slice(buf_va, len);
+    const uint64_t n = len > 33554431ull ? 33554431ull : len;
+    uint8_t* const dst = guest_slice(buf_va, n);
     if (!dst) return -EFAULT;
-    fill_random(dst, len);
-    return static_cast<int64_t>(len);
+    fill_random(dst, static_cast<size_t>(n));
+    return static_cast<int64_t>(n);
 }
 
 int64_t LinuxAbi::sys_uname(uint64_t buf_va, const char* machine_name) {
@@ -3356,13 +3373,14 @@ int64_t LinuxAbi::sys_uname(uint64_t buf_va, const char* machine_name) {
     return 0;
 }
 
-int64_t LinuxAbi::sys_readlinkat(int32_t dfd, uint64_t path_va, uint64_t buf_va, size_t len) {
+int64_t LinuxAbi::sys_readlinkat(int32_t dfd, uint64_t path_va, uint64_t buf_va, uint64_t len) {
     std::string raw;
     if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
     uint8_t* const dst = len ? guest_slice(buf_va, len) : nullptr;
     if (len && !dst) return -EFAULT;
+    const size_t nlen = static_cast<size_t>(len);
     if (raw == "/proc/self/exe") {
-        const size_t n = _exe_path.size() < len ? _exe_path.size() : len;
+        const size_t n = _exe_path.size() < nlen ? _exe_path.size() : nlen;
         if (n) memcpy(dst, _exe_path.data(), n);
         return static_cast<int64_t>(n);
     }
@@ -3372,22 +3390,22 @@ int64_t LinuxAbi::sys_readlinkat(int32_t dfd, uint64_t path_va, uint64_t buf_va,
         if (!resolve_sysroot(dfd, raw.c_str(), false, res, err)) return -err;
         if (res.leaf.empty()) return -EINVAL;
 #if defined(__linux__)
-        return ret_errno(readlinkat(res.parent_fd, res.leaf.c_str(), reinterpret_cast<char*>(dst), len));
+        return ret_errno(readlinkat(res.parent_fd, res.leaf.c_str(), reinterpret_cast<char*>(dst), nlen));
 #else
-        return ret_errno(readlink(res.host_path.c_str(), reinterpret_cast<char*>(dst), len));
+        return ret_errno(readlink(res.host_path.c_str(), reinterpret_cast<char*>(dst), nlen));
 #endif
     }
     if (dfd == AT_FDCWD || (!raw.empty() && raw[0] == '/'))
-        return ret_errno(readlink(raw.c_str(), reinterpret_cast<char*>(dst), len));
+        return ret_errno(readlink(raw.c_str(), reinterpret_cast<char*>(dst), nlen));
 #if defined(__linux__)
     const int hdfd = to_host_fd(dfd);
     if (hdfd < 0) return -EBADF;
-    return ret_errno(readlinkat(hdfd, raw.c_str(), reinterpret_cast<char*>(dst), len));
+    return ret_errno(readlinkat(hdfd, raw.c_str(), reinterpret_cast<char*>(dst), nlen));
 #else
     std::string rp;
     const int64_t rerr = resolve_unconfined_at(dfd, raw.c_str(), rp);
     if (rerr < 0) return rerr;
-    return ret_errno(readlink(rp.c_str(), reinterpret_cast<char*>(dst), len));
+    return ret_errno(readlink(rp.c_str(), reinterpret_cast<char*>(dst), nlen));
 #endif
 }
 
@@ -3524,7 +3542,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
     }
     case 72: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, true, true);
     case 73: return sys_ppoll(a0, a1, a2, true);
-    case 78: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, static_cast<size_t>(a3));
+    case 78: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, a3);
     case 79: { // newfstatat
         uint8_t* const dst = guest_slice(a2, sizeof(LinuxStatGeneric));
         if (!dst) return -EFAULT;
@@ -3565,6 +3583,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
         const uint8_t* const src = guest_slice(a0, sizeof(req));
         if (!src) return -EFAULT;
         memcpy(&req, src, sizeof(req));
+        if (req.s < 0 || req.ns < 0 || req.ns >= 1'000'000'000ll) return -EINVAL;
         timespec ts{static_cast<time_t>(req.s), static_cast<long>(req.ns)}, rem{};
         const int rc = nanosleep(&ts, &rem);
         if (rc < 0 && a1) {
@@ -3625,8 +3644,8 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
     case 203: return sys_bind_connect(true, static_cast<int>(a0), a1, static_cast<uint32_t>(a2));
     case 204: return sys_sockname(false, static_cast<int>(a0), a1, a2);
     case 205: return sys_sockname(true, static_cast<int>(a0), a1, a2);
-    case 206: return sys_sendto(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
-    case 207: return sys_recvfrom(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, a5);
+    case 206: return sys_sendto(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
+    case 207: return sys_recvfrom(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, a5);
     case 208: return sys_setsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, static_cast<uint32_t>(a4));
     case 209: return sys_getsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, a4);
     case 210: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
@@ -3653,7 +3672,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
         return 0;
     }
     case 276: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
-    case 278: return sys_getrandom(a0, static_cast<size_t>(a1));
+    case 278: return sys_getrandom(a0, a1);
     case 291: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);
     case 293: return -ENOSYS; // rseq
     default: return -ENOSYS;
@@ -3718,8 +3737,8 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 41: return sys_socket(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
     case 42: return sys_bind_connect(true, static_cast<int>(a0), a1, static_cast<uint32_t>(a2));
     case 43: return sys_accept4(static_cast<int>(a0), a1, a2, 0);
-    case 44: return sys_sendto(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
-    case 45: return sys_recvfrom(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, a5);
+    case 44: return sys_sendto(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
+    case 45: return sys_recvfrom(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, a5);
     case 46: return sys_sendmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
     case 47: return sys_recvmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
     case 48: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
@@ -3745,7 +3764,7 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 86: return sys_linkat(AT_FDCWD, a0, AT_FDCWD, a1, 0);
     case 87: return sys_unlinkat(AT_FDCWD, a0, 0);
     case 88: return sys_symlinkat(a0, AT_FDCWD, a1);
-    case 89: return sys_readlinkat(AT_FDCWD, a0, a1, static_cast<size_t>(a2));
+    case 89: return sys_readlinkat(AT_FDCWD, a0, a1, a2);
     case 90: return sys_fchmodat(AT_FDCWD, a0, static_cast<uint32_t>(a1), 0);
     case 91: return syscall_generic(52, a0, a1, 0, 0, 0, 0);
     case 95: return sys_umask(static_cast<uint32_t>(a0));
@@ -3812,7 +3831,7 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 264: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, 0);
     case 265: return sys_linkat(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
     case 266: return sys_symlinkat(a0, static_cast<int32_t>(a1), a2);
-    case 267: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, static_cast<size_t>(a3));
+    case 267: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, a3);
     case 268: return sys_fchmodat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), static_cast<uint32_t>(a3));
     case 269: case 439: return sys_faccessat(static_cast<int32_t>(a0), a1, static_cast<int>(a2), nr == 439 ? static_cast<uint32_t>(a3) : 0u);
     case 270: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, true, true);
@@ -3830,7 +3849,7 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 293: return syscall_generic(59, a0, a1, 0, 0, 0, 0);
     case 302: return syscall_generic(261, a0, a1, a2, a3, 0, 0);
     case 316: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
-    case 318: return sys_getrandom(a0, static_cast<size_t>(a1));
+    case 318: return sys_getrandom(a0, a1);
     case 332: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);
     case 334: return -ENOSYS;
     default: return -ENOSYS;
@@ -3943,10 +3962,11 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 145: return sys_readv_writev(false, static_cast<int>(a0), a1, static_cast<int>(a2));
     case 146: return sys_readv_writev(true, static_cast<int>(a0), a1, static_cast<int>(a2));
     case 162: {
-        uint32_t req[2]{};
+        int32_t req[2]{};
         const uint8_t* const src = guest_slice(a0, sizeof(req));
         if (!src) return -EFAULT;
         memcpy(req, src, sizeof(req));
+        if (req[0] < 0 || req[1] < 0 || req[1] >= 1'000'000'000) return -EINVAL;
         timespec ts{static_cast<time_t>(req[0]), static_cast<long>(req[1])}, rem{};
         const int rc = nanosleep(&ts, &rem);
         if (rc < 0 && a1) {
@@ -4120,7 +4140,7 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 63: return sys_dup2(static_cast<int>(a0), static_cast<int>(a1), false, false);        // dup2
     case 78: return syscall_generic(169, a0, a1, 0, 0, 0, 0);                                  // gettimeofday
     case 83: return sys_symlinkat(a0, AT_FDCWD, a1);                                           // symlink
-    case 85: return sys_readlinkat(AT_FDCWD, a0, a1, static_cast<size_t>(a2));
+    case 85: return sys_readlinkat(AT_FDCWD, a0, a1, a2);
     case 90: return sys_mmap(a0, a1, static_cast<int>(a2), static_cast<int>(a3), static_cast<int>(static_cast<int32_t>(a4)), a5);
     case 91: return sys_munmap(a0, a1);
     case 93: return syscall_generic(46, a0, a1, 0, 0, 0, 0);                                   // ftruncate
@@ -4183,7 +4203,7 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 293: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, 0); // renameat
     case 294: return sys_linkat(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4)); // linkat
     case 295: return sys_symlinkat(a0, static_cast<int32_t>(a1), a2);                          // symlinkat
-    case 296: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, static_cast<size_t>(a3));
+    case 296: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, a3);
     case 297: return sys_fchmodat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), static_cast<uint32_t>(a3)); // fchmodat
     case 298: case 439: return sys_faccessat(static_cast<int32_t>(a0), a1, static_cast<int>(a2), nr == 439 ? static_cast<uint32_t>(a3) : 0u); // faccessat / faccessat2
     case 304: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, static_cast<uint32_t>(a3), true); // utimensat
@@ -4199,8 +4219,8 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 332: return sys_sockname(true, static_cast<int>(a0), a1, a2);
     case 333: return sys_socketpair(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
     case 357: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4)); // renameat2
-    case 335: return sys_sendto(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
-    case 337: return sys_recvfrom(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, a5);
+    case 335: return sys_sendto(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
+    case 337: return sys_recvfrom(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, a5);
     case 338: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
     case 339: return sys_setsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, static_cast<uint32_t>(a4));
     case 340: return sys_getsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, a4);
@@ -4220,7 +4240,7 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 315: return sys_epoll_create1(static_cast<uint32_t>(a0));
     case 250: return sys_tgkill(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
     case 114: return -ECHILD;
-    case 359: return sys_getrandom(a0, static_cast<size_t>(a1));
+    case 359: return sys_getrandom(a0, a1);
     case 383: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);
     default: return -ENOSYS;
     }

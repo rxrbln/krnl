@@ -21,7 +21,9 @@ public:
     bool reset() const { return _reset; }
     void enable() { _config = hw::kPs2ConfigKbdIrq | hw::kPs2ConfigTranslate; } // as a BIOS does
 
-    void key(uint8_t scan) { _keys.push(scan); } // of set 1, with bit 7 for the release
+    void key(uint8_t scan) {
+        if (_keys.size() - _next < 256u) _keys.push(scan);
+    } // of set 1, with bit 7 for the release
     size_t keys() const { return _keys.size() - _next; } // not yet moved
     void next_key(); // moves one to the output, if it is free
 

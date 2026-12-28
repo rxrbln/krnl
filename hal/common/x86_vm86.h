@@ -14,7 +14,8 @@ namespace hal::x86 {
 // IOPL and NT have no effect in real mode, but programs detect a 386 by them.
 constexpr uint32_t kVm86Kept = static_cast<uint32_t>(hw::kEflagsIopl | hw::kEflagsNt), kVm86Flags = 0x00000DD5u; // the latter are the guest's in the CPU
 
-// Memory: bool read(uint32_t gpa, uint8_t&), bool write(uint32_t gpa, uint8_t)
+// Memory: bool read(uint32_t gpa, uint8_t&), bool write(uint32_t gpa, uint8_t),
+// const uint8_t* map_read(uint32_t gpa) const, uint8_t* map_write(uint32_t gpa) const
 template <class Memory> struct Vm86Monitor {
     const Memory& memory;
     uint32_t      ip, cs, ss, sp, flags; // flags: kVm86Flags
@@ -24,7 +25,28 @@ template <class Memory> struct Vm86Monitor {
     mutable uint32_t fault_gpa = 0;
     mutable bool     fault_write = false;
 
+    static uint32_t load_le(const uint8_t* p, uint32_t bytes) {
+        uint32_t v = 0;
+        for (uint32_t i = 0; i < bytes; ++i) v |= static_cast<uint32_t>(p[i]) << (i * 8u);
+        return v;
+    }
+    static void store_le(uint8_t* p, uint32_t v, uint32_t bytes) {
+        for (uint32_t i = 0; i < bytes; ++i) p[i] = static_cast<uint8_t>(v >> (i * 8u));
+    }
+
     bool read(uint32_t segment, uint32_t offset, uint32_t bytes, uint32_t& v) const {
+        const uint32_t off = offset & 0xFFFFu;
+        const uint32_t gpa0 = (segment << 4) + off;
+        if (bytes > 1u && off + bytes <= 0x10000u && (gpa0 & 0xFFFu) + bytes <= 4096u) {
+            const uint8_t* p = memory.map_read(gpa0);
+            if (!p) {
+                fault_gpa = gpa0;
+                fault_write = false;
+                return false;
+            }
+            v = load_le(p, bytes);
+            return true;
+        }
         v = 0;
         for (uint32_t i = 0; i < bytes; ++i) {
             uint8_t b = 0;
@@ -40,6 +62,18 @@ template <class Memory> struct Vm86Monitor {
     }
     bool push(uint32_t v, uint32_t bytes) {
         const uint32_t to = (sp - bytes) & 0xFFFFu;
+        const uint32_t gpa0 = (ss << 4) + to;
+        if (bytes > 1u && to + bytes <= 0x10000u && (gpa0 & 0xFFFu) + bytes <= 4096u) {
+            uint8_t* p = memory.map_write(gpa0);
+            if (!p) {
+                fault_gpa = gpa0;
+                fault_write = true;
+                return false;
+            }
+            store_le(p, v, bytes);
+            sp = to;
+            return true;
+        }
         for (uint32_t i = 0; i < bytes; ++i) {
             const uint32_t gpa = (ss << 4) + ((to + i) & 0xFFFFu);
             if (!memory.write(gpa, static_cast<uint8_t>(v >> i * 8u))) {
@@ -61,10 +95,27 @@ template <class Memory> struct Vm86Monitor {
     // Enters the guest's handler of a vector.
     bool interrupt(uint32_t vector) {
         uint32_t handler = 0;
-        const uint32_t before = sp;
-        if (!read(0, vector * 4u, 4, handler) || !push(image(), 2) || !push(cs, 2) || !push(ip, 2)) {
-            sp = before;
-            return false;
+        if (!read(0, vector * 4u, 4, handler)) return false;
+        const uint32_t img = image();
+        const uint32_t to = (sp - 6u) & 0xFFFFu;
+        const uint32_t gpa0 = (ss << 4) + to;
+        if (to + 6u <= 0x10000u && (gpa0 & 0xFFFu) + 6u <= 4096u) {
+            uint8_t* p = memory.map_write(gpa0);
+            if (!p) {
+                fault_gpa = gpa0;
+                fault_write = true;
+                return false;
+            }
+            store_le(p + 0u, ip, 2u);
+            store_le(p + 2u, cs, 2u);
+            store_le(p + 4u, img, 2u);
+            sp = to;
+        } else {
+            const uint32_t before = sp;
+            if (!push(img, 2) || !push(cs, 2) || !push(ip, 2)) {
+                sp = before;
+                return false;
+            }
         }
         ip = handler & 0xFFFFu;
         cs = handler >> 16;
@@ -117,10 +168,25 @@ template <class Memory> struct Vm86Monitor {
             break;
         case 0xCF: { // IRET
             uint32_t new_ip = 0, new_cs = 0;
-            const uint32_t before = sp;
-            if (!pop(new_ip, slot) || !pop(new_cs, slot) || !pop(popped, slot)) {
-                sp = before;
-                return fail(abi::kVmExitMmio);
+            const uint32_t frame_bytes = slot * 3u;
+            const uint32_t gpa0 = (ss << 4) + (sp & 0xFFFFu);
+            if ((sp & 0xFFFFu) + frame_bytes <= 0x10000u && (gpa0 & 0xFFFu) + frame_bytes <= 4096u) {
+                const uint8_t* p = memory.map_read(gpa0);
+                if (!p) {
+                    fault_gpa = gpa0;
+                    fault_write = false;
+                    return fail(abi::kVmExitMmio);
+                }
+                new_ip = load_le(p, slot);
+                new_cs = load_le(p + slot, slot);
+                popped = load_le(p + slot * 2u, slot);
+                sp = (sp + frame_bytes) & 0xFFFFu;
+            } else {
+                const uint32_t before = sp;
+                if (!pop(new_ip, slot) || !pop(new_cs, slot) || !pop(popped, slot)) {
+                    sp = before;
+                    return fail(abi::kVmExitMmio);
+                }
             }
             set_flags(popped);
             ip = new_ip & 0xFFFFu;
@@ -156,7 +222,10 @@ template <class Memory> struct Vm86Monitor {
         }
         }
         ip = (start + len) & 0xFFFFu;
-        if (step && (io || out->reason == abi::kVmExitNone) && !interrupt(hw::kVecDb)) return fail(abi::kVmExitMmio);
+        if (step && (io || out->reason == abi::kVmExitNone) && !interrupt(hw::kVecDb)) {
+            if (io) ip = start;
+            return fail(abi::kVmExitMmio);
+        }
         if (out->reason == abi::kVmExitNone) return true;
         out->insn_len = static_cast<uint8_t>(len);
         return false;

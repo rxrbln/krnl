@@ -13,6 +13,7 @@ static bool is_page(uint16_t port) { return port >= kDmaPages && port < kDmaPage
 bool Dma::has(uint16_t port) { return port < kDma1 + kDmaRegs || is_page(port) || (port >= kDma2 && port < kDma2 + kDmaRegs * 2u); }
 
 void Dma::io(uint16_t port, bool in, uint8_t& v) {
+    if (!has(port)) return;
     if (is_page(port)) {
         uint8_t& page = _pages[port - kDmaPages];
         if (in) v = page;
@@ -59,7 +60,7 @@ void Dma::io(uint16_t port, bool in, uint8_t& v) {
 }
 
 uint32_t Dma::move(uint32_t channel, uint8_t* bytes, uint32_t units, uint8_t direction) {
-    if (channel >= kDmaChannels) return 0;
+    if (channel >= kDmaChannels || !units || !bytes) return 0;
     Channel& ch = _channels[channel];
     const uint32_t unit = channel < kDmaPerController ? 1 : 2;
     const uint32_t page = _pages[kDmaPage[channel] - kDmaPages] & (unit == 2 ? 0xFEu : 0xFFu);

@@ -133,9 +133,16 @@ void Ide::load_ata_chunk(Drive& d) {
     const uint32_t n = d.sectors_left < d.chunk_sectors ? static_cast<uint32_t>(d.sectors_left) : d.chunk_sectors;
     const size_t bytes = size_t{n} * kAtaSector;
     d.buf.assign(bytes, 0);
-    for (uint32_t i = 0; i < n; ++i) {
-        if (d.cur_lba + i < d.sectors) {
-            (void)pread(d.fd, d.buf.data() + size_t{i} * kAtaSector, kAtaSector, static_cast<off_t>((d.cur_lba + i) * kAtaSector));
+    if (d.cur_lba < d.sectors) {
+        const uint64_t avail = d.sectors - d.cur_lba;
+        const uint32_t rd_secs = n < avail ? n : static_cast<uint32_t>(avail);
+        const size_t rd_bytes = size_t{rd_secs} * kAtaSector;
+        const off_t base_off = static_cast<off_t>(d.cur_lba * kAtaSector);
+        size_t got = 0;
+        while (got < rd_bytes) {
+            const ssize_t r = pread(d.fd, d.buf.data() + got, rd_bytes - got, base_off + static_cast<off_t>(got));
+            if (r <= 0) break;
+            got += static_cast<size_t>(r);
         }
     }
     d.buf_pos = 0;
@@ -214,9 +221,16 @@ void Ide::load_atapi_chunk(Drive& d) {
     const uint32_t n = d.sectors_left < max_sec ? static_cast<uint32_t>(d.sectors_left) : max_sec;
     const size_t bytes = size_t{n} * kAtapiSector;
     d.buf.assign(bytes, 0);
-    for (uint32_t i = 0; i < n; ++i) {
-        if (d.cur_lba + i < d.sectors) {
-            (void)pread(d.fd, d.buf.data() + size_t{i} * kAtapiSector, kAtapiSector, static_cast<off_t>((d.cur_lba + i) * kAtapiSector));
+    if (d.cur_lba < d.sectors) {
+        const uint64_t avail = d.sectors - d.cur_lba;
+        const uint32_t rd_secs = n < avail ? n : static_cast<uint32_t>(avail);
+        const size_t rd_bytes = size_t{rd_secs} * kAtapiSector;
+        const off_t base_off = static_cast<off_t>(d.cur_lba * kAtapiSector);
+        size_t got = 0;
+        while (got < rd_bytes) {
+            const ssize_t r = pread(d.fd, d.buf.data() + got, rd_bytes - got, base_off + static_cast<off_t>(got));
+            if (r <= 0) break;
+            got += static_cast<size_t>(r);
         }
     }
     d.buf_pos = 0;
@@ -425,9 +439,16 @@ void Ide::finish_pio(Drive& d) {
         break;
     case Phase::kPioOut: {
         const uint32_t n = static_cast<uint32_t>(d.buf_len / kAtaSector);
-        for (uint32_t i = 0; i < n; ++i) {
-            if (d.cur_lba + i < d.sectors) {
-                (void)pwrite(d.fd, d.buf.data() + size_t{i} * kAtaSector, kAtaSector, static_cast<off_t>((d.cur_lba + i) * kAtaSector));
+        if (!d.read_only && d.cur_lba < d.sectors) {
+            const uint64_t avail = d.sectors - d.cur_lba;
+            const uint32_t wr_secs = n < avail ? n : static_cast<uint32_t>(avail);
+            const size_t wr_bytes = size_t{wr_secs} * kAtaSector;
+            const off_t base_off = static_cast<off_t>(d.cur_lba * kAtaSector);
+            size_t put = 0;
+            while (put < wr_bytes) {
+                const ssize_t w = pwrite(d.fd, d.buf.data() + put, wr_bytes - put, base_off + static_cast<off_t>(put));
+                if (w <= 0) break;
+                put += static_cast<size_t>(w);
             }
         }
         d.cur_lba += n;
@@ -482,17 +503,19 @@ bool Ide::io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
 
     const uint16_t reg = static_cast<uint16_t>(port - kCmdBase);
     if (reg == 0) { // Data port (8/16/32-bit PIO)
+        const uint32_t n = size > 4u ? 4u : size;
+        const size_t lim = d.buf_len < d.buf.size() ? d.buf_len : d.buf.size();
         if (in) {
             v = 0;
-            if ((d.phase == Phase::kPioIn || d.phase == Phase::kAtapiIn) && d.buf_pos < d.buf_len) {
-                for (uint32_t i = 0; i < size && d.buf_pos < d.buf_len; ++i)
+            if ((d.phase == Phase::kPioIn || d.phase == Phase::kAtapiIn) && d.buf_pos < lim) {
+                for (uint32_t i = 0; i < n && d.buf_pos < lim; ++i)
                     v |= static_cast<uint32_t>(d.buf[d.buf_pos++]) << (i * 8u);
-                if (d.buf_pos >= d.buf_len) finish_pio(d);
+                if (d.buf_pos >= lim) finish_pio(d);
             }
-        } else if ((d.phase == Phase::kPioOut || d.phase == Phase::kAtapiCmd) && d.buf_pos < d.buf_len) {
-            for (uint32_t i = 0; i < size && d.buf_pos < d.buf_len; ++i)
+        } else if ((d.phase == Phase::kPioOut || d.phase == Phase::kAtapiCmd) && d.buf_pos < lim) {
+            for (uint32_t i = 0; i < n && d.buf_pos < lim; ++i)
                 d.buf[d.buf_pos++] = static_cast<uint8_t>(v >> (i * 8u));
-            if (d.buf_pos >= d.buf_len) finish_pio(d);
+            if (d.buf_pos >= lim) finish_pio(d);
         }
         return true;
     }

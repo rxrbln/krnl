@@ -120,7 +120,9 @@ struct Alu {
     }
     // SHLD and SHRD, for counts from 1 to the width
     uint64_t shift_double(bool right, uint64_t a, uint64_t b, uint32_t count) {
-        const uint32_t rest = width() - count;
+        const uint32_t w = width();
+        if (count == 0 || count > w) return a;
+        const uint32_t rest = w - count;
         const bool c = right ? a >> (count - 1u) & 1u : a >> rest & 1u;
         const uint64_t kept = rest == 0 ? 0 : right ? a >> count : a << count, in = right ? b << rest : b >> rest;
         const uint64_t r = shifted(kept | in);

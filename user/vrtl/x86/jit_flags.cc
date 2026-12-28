@@ -6,6 +6,19 @@
 
 namespace vrtl {
 
+void Lowering::settle_rflags() {
+    sync_flags();
+    if (_uses_flags || _writes_flags) {
+        Block *const settle = _b.block(), *const go = _b.block();
+        _b.br(is(::Op::Ne, load_flag_slot(0), _b.c(0)), settle, go, 1);
+        _b.bb = settle;
+        _b.call(helper(Helper::kCondition), {_state, _b.c(0)}, true);
+        store_flag_slot(0, _b.c(0));
+        _b.br(go);
+        _b.bb = go;
+    }
+}
+
 // The carry as 0 or 1
 Value Lowering::carry() {
     const Flags& f = _env.flags;
@@ -27,7 +40,7 @@ Value Lowering::carry() {
     flush_flags();
     Block *const settled = _b.block(), *const not_settled = _b.block(), *const is_incdec = _b.block(), *const chk_logic = _b.block(),
           *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block(), *const chk_add = _b.block(), *const is_add = _b.block(),
-          *const slow = _b.block(), *const join = _b.block();
+          *const chk_prod = _b.block(), *const is_prod = _b.block(), *const slow = _b.block(), *const join = _b.block();
     const Value pending = load_flag_slot(0);
     const Value op = _b.op(::Op::And, pending, _b.c(0xFFu));
     _b.br(is(::Op::Eq, op, _b.c(0)), settled, not_settled, RirBuilder::kLikely);
@@ -53,10 +66,15 @@ Value Lowering::carry() {
     _b.br(join);
     _b.bb = chk_add;
     const Value add_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kAddDef)), is(::Op::Eq, load_flag_slot(3), _b.c(0)));
-    _b.br(add_noc, is_add, slow, RirBuilder::kLikely);
+    _b.br(add_noc, is_add, chk_prod, RirBuilder::kLikely);
     _b.bb = is_add;
     const Value aa = load_flag_slot(1), ab = load_flag_slot(2);
     const Value add_cf = is(::Op::LtU, _b.sum(aa, ab, def_sz), aa);
+    _b.br(join);
+    _b.bb = chk_prod;
+    _b.br(is(::Op::Eq, op, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, slow, RirBuilder::kLikely);
+    _b.bb = is_prod;
+    const Value prod_cf = load_flag_slot(1);
     _b.br(join);
     _b.bb = slow;
     sync_flags();
@@ -65,7 +83,7 @@ Value Lowering::carry() {
     _b.br(join);
     _b.bb = join;
     const Value v = _b.f->newInst(::Op::Phi, IT_W, join);
-    addArg(v, fast), addArg(v, kept_cf), addArg(v, zero_cf), addArg(v, sub_cf), addArg(v, add_cf), addArg(v, called);
+    addArg(v, fast), addArg(v, kept_cf), addArg(v, zero_cf), addArg(v, sub_cf), addArg(v, add_cf), addArg(v, prod_cf), addArg(v, called);
     return _b.add(v);
 }
 

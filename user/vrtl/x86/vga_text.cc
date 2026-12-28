@@ -27,20 +27,30 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
     p.pixels.resize(size_t{p.width} * p.height);
     _line_buf.resize(size_t{columns + 1u} * dots); // a line, and what panning brings in
     const uint8_t* const mem = vm.at(base(), 0x8000u);
+    const bool join_lines = (_attr[kVgaAttrMode] & kVgaAttrLines) != 0;
+    const uint32_t* const cell_data = _cells.data();
     for (uint32_t y = 0; y < p.height; ++y) {
         const Row r = row(y, p.sy, height);
-        uint32_t* to = _line_buf.data();
-        for (uint32_t column = 0; column <= columns; ++column, to += dots) {
+        const uint32_t pan = dots == 8 ? r.pan & 7u : r.pan >= 8 ? 0 : r.pan + 1u;
+        uint32_t* const row_dst = &p.pixels[size_t{y} * p.width];
+        uint32_t* to = pan ? _line_buf.data() : row_dst;
+        const uint32_t col_end = pan ? columns + 1u : columns;
+        for (uint32_t column = 0; column < col_end; ++column, to += dots) {
             const uint32_t at = (r.address + column) & 0x3FFFu;
             const uint8_t c = mem ? mem[at * 2u] : 0, a = mem ? mem[at * 2u + 1u] : 0;
             const uint32_t back = colors[a >> 4 & (blinks ? 7u : 15u)], fore = blinks && (a & 0x80u) && slow ? back : colors[a & 15u];
-            uint32_t bits = (_cells[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
-            if ((c & 0xE0u) == 0xC0u && (_attr[kVgaAttrMode] & kVgaAttrLines)) bits |= bits >> 1 & 1u; // joins line drawing
+            uint32_t bits = (cell_data[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
+            if ((c & 0xE0u) == 0xC0u && join_lines) bits |= bits >> 1 & 1u; // joins line drawing
             if ((r.scan == underline && (a & 0x77u) == 1u) || (shown && at == cursor && r.scan >= first && r.scan <= last)) bits = 0x1FF;
-            for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
+            if (bits == 0u) {
+                for (uint32_t x = 0; x < dots; ++x) to[x] = back;
+            } else if (bits == 0x1FFu) {
+                for (uint32_t x = 0; x < dots; ++x) to[x] = fore;
+            } else {
+                for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
+            }
         }
-        const uint32_t pan = dots == 8 ? r.pan & 7u : r.pan >= 8 ? 0 : r.pan + 1u;
-        memcpy(&p.pixels[size_t{y} * p.width], _line_buf.data() + pan, p.width * sizeof(uint32_t));
+        if (pan) memcpy(row_dst, _line_buf.data() + pan, p.width * sizeof(uint32_t));
     }
 }
 

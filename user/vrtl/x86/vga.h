@@ -32,21 +32,26 @@ public:
     bool set_mode(Vm& vm, const VbeMode& mode);
     void set_font(uint32_t height); // of 8, 14 or 16 lines, as the first one
     void set_crtc(uint32_t reg, uint8_t v) {
+        if (reg >= hw::kVgaCrtcRegs) return;
         _crtc[reg] = v, ++_dirty_gen, ++_reg_gen;
         if (reg == hw::kVgaCrtcStartHigh || reg == hw::kVgaCrtcStartLow || reg == hw::kVgaCrtcPreset) sync_latch();
         update_beam();
     }
     void set_attr(uint32_t reg, uint8_t v) {
+        if (reg >= hw::kVgaAttrRegs) return;
         _attr[reg] = v, ++_dirty_gen, ++_reg_gen;
         if (reg == hw::kVgaAttrPan) sync_latch();
     }
     void set_fonts(uint8_t v) { _seq[hw::kVgaSeqFont] = v, ++_dirty_gen, ++_reg_gen; }
-    uint8_t crtc(uint32_t reg) const { return _crtc[reg]; }
-    uint8_t attr(uint32_t reg) const { return _attr[reg]; }
+    uint8_t crtc(uint32_t reg) const { return reg < hw::kVgaCrtcRegs ? _crtc[reg] : 0u; }
+    uint8_t attr(uint32_t reg) const { return reg < hw::kVgaAttrRegs ? _attr[reg] : 0u; }
     uint8_t (&dac(uint32_t i))[3] { return ++_dirty_gen, ++_reg_gen, _dac_dirty = true, _dac[i & 0xFFu]; }
     void set_dac_bits(uint32_t bits); // 6 or 8 for each color
     uint32_t dac_bits() const { return _dac_bits; }
-    void set_glyph(uint32_t table, uint32_t c, uint32_t y, uint8_t v) { reinterpret_cast<uint8_t*>(&_cells[font(table) + (c & 0xFFu) * kGlyph + y])[2] = v, ++_dirty_gen; }
+    void set_glyph(uint32_t table, uint32_t c, uint32_t y, uint8_t v) {
+        if (y >= kGlyph) return;
+        reinterpret_cast<uint8_t*>(&_cells[font(table) + (c & 0xFFu) * kGlyph + y])[2] = v, ++_dirty_gen;
+    }
     uint32_t start() const { return _start_high << 16 | static_cast<uint32_t>(_crtc[hw::kVgaCrtcStartHigh]) << 8 | _crtc[hw::kVgaCrtcStartLow]; }
     uint32_t latched_start() const { return _latched_start; }
     void set_start(uint32_t at);

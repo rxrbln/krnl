@@ -490,8 +490,8 @@ void Jit::keep_code(Region& r) {
         r.last = std::max(r.last, n->rip + n->in.len - 1u);
         add(va, kept);
         if (!n->patched) continue;
-        if (n->in.disp_bytes) r.fields.push_back({va + kept, n->in.disp_bytes, &n->in.disp, nullptr});
-        if (n->in.imm_bytes) r.fields.push_back({va + kept + n->in.disp_bytes, n->in.imm_bytes, &n->in.imm, nullptr});
+        if (n->in.disp_bytes) r.fields.push_back({va + kept, n->in.disp_bytes, &n->in.disp, nullptr, 0});
+        if (n->in.imm_bytes) r.fields.push_back({va + kept + n->in.disp_bytes, n->in.imm_bytes, &n->in.imm, nullptr, 0});
     }
     for (const Region::Chunk& c : r.chunks)
         if (const auto* p = _i.page(c.va, false); p && p->host) memcpy(&r.bytes[c.at], p->host + c.va % kPage, c.bytes);
@@ -611,6 +611,8 @@ void Jit::rebuild_page_bits(uint32_t pg) {
         if (!r->code || !r->verified_gen) continue;
         for (const Region::Chunk& c : r->chunks)
             if (c.host) set_bits(c.gpa, c.bytes);
+        for (const Region::Field& f : r->fields)
+            if (f.host) set_bits(f.gpa, f.bytes);
     }
 }
 
@@ -628,11 +630,14 @@ void Jit::changed(Region& r) {
     if (e.region == &r) e.gen = 0, e.region = nullptr;
     evict_dispatch(r);
     std::vector<uint32_t> pages;
+    auto add_page = [&](uint64_t gpa) {
+        const uint32_t pg = static_cast<uint32_t>(gpa >> JitState::kPageShift);
+        if (std::find(pages.begin(), pages.end(), pg) == pages.end()) pages.push_back(pg);
+    };
     for (const Region::Chunk& c : r.chunks)
-        if (c.host) {
-            const uint32_t pg = static_cast<uint32_t>(c.gpa >> JitState::kPageShift);
-            if (std::find(pages.begin(), pages.end(), pg) == pages.end()) pages.push_back(pg);
-        }
+        if (c.host) add_page(c.gpa);
+    for (const Region::Field& f : r.fields)
+        if (f.host) add_page(f.gpa);
     r.drop();
     for (const uint32_t pg : pages) rebuild_page_bits(pg);
     constexpr uint32_t kMost = 16;
@@ -720,9 +725,11 @@ bool Jit::enter(Region& r) {
             if (!p || !p->host) return _i._ok = true, false;
             if (!p->global) non_global = true;
             const uint8_t* const new_host = p->host + f.va % kPage;
-            const bool same_host = already_marked && f.host == new_host;
+            const uint64_t new_gpa = p->gpa + f.va % kPage;
+            const bool same_host = already_marked && f.host == new_host && f.gpa == new_gpa;
             f.host = new_host;
-            if (!same_host) mark_code_range(r, p->gpa + f.va % kPage, f.bytes);
+            f.gpa = new_gpa;
+            if (!same_host) mark_code_range(r, new_gpa, f.bytes);
             uint64_t v = 0;
             memcpy(&v, f.host, f.bytes);
             *f.value = extend(v, f.bytes);
@@ -735,6 +742,7 @@ bool Jit::enter(Region& r) {
     }
     _i._state.region = &r;
     _i._state.budget = budget();
+    _i._state.failed = 0;
     _i._state.retry = 0;
     const Key k{r.base + r.rip, r.gpa_page, r.base, r.shape};
     _cache[cache_index(k)] = {k, active_cr3(), &r, _verified_gen};

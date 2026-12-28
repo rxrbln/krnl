@@ -11,10 +11,15 @@ namespace vrtl {
 using namespace hw;
 
 constexpr uint64_t kSecond = 1'000'000'000ull;
+constexpr uint64_t kMinIrqPeriodNs = 20'000ull; // 50 kHz cap against tiny-divider PIT IRQ0 storm DoS
 constexpr uint64_t kPitFpPerNs = 5'124'676ull; // (1193182 << 32) / 1e9; (dt_ns * kPitFpPerNs) >> 16 = 48.16 PIT ticks
 constexpr uint8_t kSpkEvCounting = 1u << 0, kSpkEvReload = 1u << 1, kSpkEvCmd = 1u << 2;
 
-static inline uint64_t ns_to_pit_fp(uint64_t ns) { return (ns * kPitFpPerNs) >> 16; }
+static inline uint64_t ns_to_pit_fp(uint64_t ns) {
+    if (ns <= (1ull << 40)) return (ns * kPitFpPerNs) >> 16;
+    const uint64_t sec = ns / kSecond, rem = ns % kSecond;
+    return ((sec * kPitBaseHz) << 16) + ((rem * kPitFpPerNs) >> 16);
+}
 
 static inline uint64_t half_period_fp(uint8_t mode, uint32_t reload, bool high) {
     if (!reload) reload = 65536u;
@@ -30,25 +35,33 @@ uint64_t Pit::Channel::ticks(uint64_t now) const { return gate ? (now > start ? 
 
 uint16_t Pit::Channel::count(uint64_t now) const {
     if (!counting) return held;
+    const uint32_t r = reload ? reload : 65536u;
     const uint64_t t = ticks(now);
-    if (mode == 2) return static_cast<uint16_t>(reload - t % reload);
-    if (mode == 3) return static_cast<uint16_t>(reload - 2u * t % reload);
-    return static_cast<uint16_t>(reload - t);
+    if (mode == 2) return static_cast<uint16_t>(r - t % r);
+    if (mode == 3) return static_cast<uint16_t>(r - 2u * t % r);
+    return static_cast<uint16_t>(r - t);
 }
 
 bool Pit::Channel::out(uint64_t now) const {
     if (!counting) return mode != 0;
+    const uint32_t r = reload ? reload : 65536u;
     const uint64_t t = ticks(now);
-    if (mode == 2) return t % reload != reload - 1u;
-    if (mode == 3) return t % reload < (reload + 1u) / 2u;
-    return t >= reload;
+    if (mode == 2) return t % r != r - 1u;
+    if (mode == 3) return t % r < (r + 1u) / 2u;
+    return t >= r;
 }
 
 void Pit::Channel::load(uint32_t value, uint64_t now) {
     reload = value ? value : 65536u;
     counting = true;
     start = gate ? now : 0;
-    due = gate ? now + to_ns(reload) : kNever;
+    if (!gate) {
+        due = kNever;
+        return;
+    }
+    uint64_t delta = to_ns(reload);
+    if ((mode == 2 || mode == 3) && delta < kMinIrqPeriodNs) delta = kMinIrqPeriodNs;
+    due = delta >= kNever - now ? kNever : now + delta;
 }
 
 void Pit::Channel::set_gate(bool on, uint64_t now) {
@@ -56,7 +69,8 @@ void Pit::Channel::set_gate(bool on, uint64_t now) {
     const uint64_t done = ticks(now);
     gate = on;
     const bool restart = mode != 0 && mode != 4; // these go on where the gate has stopped them
-    start = on ? now - (restart ? 0 : to_ns(done)) : done;
+    const uint64_t back = restart ? 0 : to_ns(done);
+    start = on ? (now > back ? now - back : 0u) : done;
 }
 
 uint8_t Pit::Channel::read(uint64_t now) {
@@ -206,8 +220,17 @@ bool Pit::irq_due(uint64_t now) {
         c.due = kNever;
         return true;
     }
-    const uint64_t periods = (to_ticks(now - c.start) + 1u) / c.reload; // missed ones are lost, as with interrupts off
-    c.due = c.start + to_ns((periods + 1u) * c.reload);
+    if (!c.reload) {
+        c.due = kNever;
+        return false;
+    }
+    const uint64_t elapsed = now > c.start ? to_ticks(now - c.start) : 0u;
+    const uint64_t periods = (elapsed + 1u) / c.reload; // missed ones are lost, as with interrupts off
+    const uint64_t next_delta = to_ns((periods + 1u) * c.reload);
+    uint64_t next_due = next_delta >= kNever - c.start ? kNever : c.start + next_delta;
+    const uint64_t floor_due = kMinIrqPeriodNs >= kNever - now ? kNever : now + kMinIrqPeriodNs;
+    if (next_due < floor_due) next_due = floor_due;
+    c.due = next_due;
     return true;
 }
 

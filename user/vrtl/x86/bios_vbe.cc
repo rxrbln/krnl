@@ -145,7 +145,10 @@ bool Bios::vbe_start() {
         return set16(_g->rcx, planes ? start % pitch * 8u : start % pitch / vbe.mode()->bytes()), true;
     }
     if (planes) vga.set_start(y * pitch + x / 8u);
-    else if (!vbe.set_start(y * pitch + x * vbe.mode()->bytes())) return false;
+    else {
+        const uint64_t off = uint64_t{y} * pitch + uint64_t{x} * vbe.mode()->bytes();
+        if (off > vbe.bytes() || !vbe.set_start(static_cast<uint32_t>(off))) return false;
+    }
     if (bl & 0x80u) wait_retrace();
     return true;
 }

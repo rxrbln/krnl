@@ -188,6 +188,7 @@ void Machine::cpu_halted() {
 // --- Memory and ports ---
 
 uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
+    if (bytes > 8u) bytes = 8u;
     uint64_t v = 0;
     if (in_window(gpa)) {
         Guard guard(_mutex);
@@ -216,6 +217,7 @@ uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
 }
 
 void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
+    if (bytes > 8u) bytes = 8u;
     if (in_window(gpa)) {
         Guard guard(_mutex);
         for (uint32_t i = 0; i < bytes && in_window(gpa + i); ++i) _vga.store(static_cast<uint32_t>(gpa + i - Vga::kWindow), static_cast<uint8_t>(v >> i * 8u));
@@ -271,9 +273,11 @@ bool Machine::power_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
 }
 
 bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
+    if (size > 4u) size = 4u;
     if (in) v = 0xFFFFFFFFu; // nothing there
-    if (_pci.io(port, in, size, v)) return false;
+    if ((_pci.size() != 0u || (port >= 0xCF8u && port <= 0xCFFu)) && _pci.io(port, in, size, v)) return false;
     const bool vga_status_in = in && size == 1u && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst));
+    const bool is_vga = Vga::has(port) && (size == 1u || Vga::has(static_cast<uint16_t>(port + size - 1u)));
     bool window_changed = false;
     {
         struct OptionalGuard {
@@ -282,23 +286,31 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
             ~OptionalGuard() { if (m) m->unlock(); }
         } guard(_apic ? &_mutex : nullptr);
         if (!vga_status_in) _vga_poll_count = 0, _vga_poll_seen = 0;
-        if (power_io(port, in, size, v)) return false;
-        if (_fw_cfg.io(port, in, size, v, _vm)) return false;
-        if (Ide::has(port) && _ide.io(port, in, size, v)) {
-            update_lines();
-            return false;
+        if (!is_vga) {
+            if (power_io(port, in, size, v)) return false;
+            if (_fw_cfg.io(port, in, size, v, _vm)) return false;
+            if (Ide::has(port) && _ide.io(port, in, size, v)) {
+                update_lines();
+                return false;
+            }
         }
         bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
         for (uint32_t i = 0; i < size; ++i) {
             const uint16_t p = static_cast<uint16_t>(port + i);
             uint8_t b = static_cast<uint8_t>(v >> i * 8u);
+            const bool is_opl_out = !in && _sound && Sb16::is_opl(p);
+            const uint64_t prev_sound_due = is_opl_out ? _sound->due() : 0u;
             if (!port_byte(p, in, b)) continue;
             if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
             if (Vga::has(p)) vga_touched = true;
-            else if (!(in && _sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu))) other_touched = true;
-            if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
-            if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
-            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p)) || (_sound && Gus::has(p) && _gus.take_deadline_changed())) deadline_touched = true;
+            else if (is_opl_out) {
+                if (_sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
+            } else if (!(in && _sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu))) {
+                other_touched = true;
+                if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
+                if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
+                if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p)) || (_sound && Gus::has(p) && _gus.take_deadline_changed())) deadline_touched = true;
+            }
         }
         window_changed = vga_touched && !in && update_window();
         if (other_touched) {
@@ -347,6 +359,11 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
 }
 
 bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
+    if (Vga::has(port)) {
+        const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
+        _vga.io(port, in, v, now);
+        return true;
+    }
     if (port >= kCom1 && port < kCom1 + kUartRegs) {
         _uart.io(port - kCom1, in, v);
         return true;
@@ -378,11 +395,6 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
             if (in) v = _lpt_ctrl;
             else _lpt_ctrl = v;
         }
-        return true;
-    }
-    if (Vga::has(port)) {
-        const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
-        _vga.io(port, in, v, now);
         return true;
     }
     if (_sound && Sb16::has(port)) {

@@ -183,12 +183,25 @@ void Vga::render_256(Vm& vm, Picture& p) const {
                 rem -= lead;
                 idx = (idx + 1u) & cmask;
             }
-            for (uint32_t n4 = rem >> 2; n4; --n4, idx = (idx + 1u) & cmask, to += 4u) {
-                const uint32_t c = cell_data[idx];
-                to[0] = colors[c & 0xFFu];
-                to[1] = colors[(c >> 8) & 0xFFu];
-                to[2] = colors[(c >> 16) & 0xFFu];
-                to[3] = colors[c >> 24];
+            const uint32_t n4 = rem >> 2;
+            if (n4 <= _cells.size() - idx) {
+                const uint32_t* src = cell_data + idx;
+                for (uint32_t k = 0; k < n4; ++k, to += 4u) {
+                    const uint32_t c = src[k];
+                    to[0] = colors[c & 0xFFu];
+                    to[1] = colors[(c >> 8) & 0xFFu];
+                    to[2] = colors[(c >> 16) & 0xFFu];
+                    to[3] = colors[c >> 24];
+                }
+                idx = (idx + n4) & cmask;
+            } else {
+                for (uint32_t k = n4; k; --k, idx = (idx + 1u) & cmask, to += 4u) {
+                    const uint32_t c = cell_data[idx];
+                    to[0] = colors[c & 0xFFu];
+                    to[1] = colors[(c >> 8) & 0xFFu];
+                    to[2] = colors[(c >> 16) & 0xFFu];
+                    to[3] = colors[c >> 24];
+                }
             }
             if (const uint32_t tail = rem & 3u) {
                 const uint32_t c = cell_data[idx];

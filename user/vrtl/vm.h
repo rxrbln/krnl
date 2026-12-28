@@ -112,6 +112,7 @@ public:
         return true;
     }
     uint32_t map_generation() const { return __atomic_load_n(&_map_gen, __ATOMIC_ACQUIRE); }
+    bool has_shown() const { return __atomic_load_n(&_shown_count, __ATOMIC_ACQUIRE) != 0; }
     template <class T> bool put(uint64_t gpa, const T& v) {
         uint8_t* p = at(gpa, sizeof(v));
         if (p) __builtin_memcpy(p, &v, sizeof(v));
@@ -153,7 +154,7 @@ private:
         uint8_t* host;
     };
     int32_t op(abi::VmOp op, void* arg) { return call(_ring, op, arg, 0); }
-    void hide(uint64_t gpa);
+    void hide(uint64_t gpa, uint64_t bytes = 1);
 
     abi::IoRing _ring{};
     abi::VmCaps _caps{};

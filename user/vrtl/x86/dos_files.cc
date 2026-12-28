@@ -415,10 +415,12 @@ bool Dos::mscdex() {
         const uint32_t sector = (static_cast<uint32_t>(_g->rsi) << 16) | static_cast<uint16_t>(_g->rdi);
         const uint32_t nsec = static_cast<uint16_t>(_g->rdx);
         const uint32_t bytes = nsec * 2048u;
-        uint8_t* const dst = _vm.at(linear(_g->es.selector, _g->rbx), bytes);
+        const uint32_t at = linear(_g->es.selector, _g->rbx);
+        uint8_t* const dst = _vm.at(at, bytes);
         if (!dst) return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
         for (uint32_t s = 0; s < nsec; ++s)
             if (!iso_read_sector(_drives[d], sector + s, dst + s * 2048u)) return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
+        if (bytes && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, bytes);
         return set_flag(kEflagsCf, false), true;
     }
     case 0x10: { // Send device driver request (including CD-DA audio IOCTLs & Play/Stop/Resume)
@@ -481,9 +483,10 @@ bool Dos::mscdex() {
                 const uint32_t lba = msf_to_lba((start >> 16) & 0xFFu, (start >> 8) & 0xFFu, start & 0xFFu);
                 start = lba >= 150u ? lba - 150u : 0u;
             }
+            const uint64_t end64 = uint64_t{start} + nsec;
             _cdda_drive = static_cast<uint8_t>(dp - _drives);
             _cdda_start_lba = _cdda_cur_lba = start;
-            _cdda_end_lba = start + nsec;
+            _cdda_end_lba = end64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(end64);
             _cdda_sample_pos = uint64_t{start} * 588u;
             _cdda_sample_end = uint64_t{_cdda_end_lba} * 588u;
             _cdda_frac = 0;
@@ -1022,15 +1025,15 @@ void Dos::read_file() {
         const uint32_t n = want < avail ? want : avail;
         uint32_t done = 0;
         if (dr.iso_sector_size == 2048u && dr.iso_data_offset == 0) {
-            const ssize_t r = pread(dr.iso_fd, to, n, static_cast<off_t>(f->iso_offset + f->iso_pos));
+            const ssize_t r = pread(dr.iso_fd, to, n, static_cast<off_t>(uint64_t{f->iso_offset} + f->iso_pos));
             if (r < 0) return fail(kDenied);
             done = static_cast<uint32_t>(r);
         } else {
             uint8_t sec[2048]{};
             while (done < n) {
-                const uint32_t abs_pos = f->iso_offset + f->iso_pos + done;
-                if (!iso_read_sector(dr, abs_pos / 2048u, sec)) break;
-                const uint32_t in_sec = abs_pos % 2048u;
+                const uint64_t abs_pos = uint64_t{f->iso_offset} + f->iso_pos + done;
+                if (abs_pos / 2048u > 0xFFFFFFFFull || !iso_read_sector(dr, static_cast<uint32_t>(abs_pos / 2048u), sec)) break;
+                const uint32_t in_sec = static_cast<uint32_t>(abs_pos % 2048u);
                 const uint32_t chunk = (2048u - in_sec) < (n - done) ? (2048u - in_sec) : (n - done);
                 memcpy(to + done, sec + in_sec, chunk);
                 done += chunk;

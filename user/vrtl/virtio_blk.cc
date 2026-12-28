@@ -85,7 +85,8 @@ uint8_t VirtioBlk::transfer(const Chain& chain, bool in, uint64_t sector, size_t
         while (idx < count) {
             ssize_t r;
             do {
-                r = in ? preadv(_fd, iov + idx, count - idx, at) : pwritev(_fd, iov + idx, count - idx, at);
+                if (count - idx == 1) r = in ? pread(_fd, iov[idx].iov_base, iov[idx].iov_len, at) : pwrite(_fd, iov[idx].iov_base, iov[idx].iov_len, at);
+                else r = in ? preadv(_fd, iov + idx, count - idx, at) : pwritev(_fd, iov + idx, count - idx, at);
             } while (r < 0 && errno == EINTR);
             if (r <= 0) return false;
             at += r;
@@ -100,11 +101,6 @@ uint8_t VirtioBlk::transfer(const Chain& chain, bool in, uint64_t sector, size_t
         return true;
     };
     const bool ok = chain.each(in, from, n, [&](uint8_t* data, size_t part) {
-        if (count && static_cast<uint8_t*>(iov[count - 1].iov_base) + iov[count - 1].iov_len == data) {
-            iov[count - 1].iov_len += part;
-            queued += part;
-            return true;
-        }
         if (count == kMaxIov && !flush()) return false;
         iov[count++] = {data, part};
         queued += part;
@@ -112,28 +108,17 @@ uint8_t VirtioBlk::transfer(const Chain& chain, bool in, uint64_t sector, size_t
     }) && (!queued || flush());
     return ok ? kVirtioBlkOk : kVirtioBlkIoError;
 #else
-    uint8_t* run_ptr = nullptr;
-    size_t run_len = 0;
-    auto flush = [&]() -> bool {
-        while (run_len) {
+    const bool ok = chain.each(in, from, n, [&](uint8_t* data, size_t part) {
+        while (part) {
             ssize_t done;
             do {
-                done = in ? pread(_fd, run_ptr, run_len, at) : pwrite(_fd, run_ptr, run_len, at);
+                done = in ? pread(_fd, data, part, at) : pwrite(_fd, data, part, at);
             } while (done < 0 && errno == EINTR);
             if (done <= 0) return false;
-            run_ptr += done, run_len -= static_cast<size_t>(done), at += done;
+            data += done, part -= static_cast<size_t>(done), at += done;
         }
         return true;
-    };
-    const bool ok = chain.each(in, from, n, [&](uint8_t* data, size_t part) {
-        if (run_len && run_ptr + run_len == data) {
-            run_len += part;
-            return true;
-        }
-        if (run_len && !flush()) return false;
-        run_ptr = data, run_len = part;
-        return true;
-    }) && (!run_len || flush());
+    });
     return ok ? kVirtioBlkOk : kVirtioBlkIoError;
 #endif
 }

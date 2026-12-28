@@ -153,8 +153,9 @@ struct AmdSvm {
     static constexpr uint64_t kVirqIgnoreTpr = 1ULL << 20;
     static constexpr uint64_t kVintrMasking  = 1ULL << 24; // the host's IF masks host interrupts, not the guest's
 
-    static constexpr uint8_t  kFlushAll      = 1u; // tlb_control: flush entire TLB
-    static constexpr uint8_t  kFlushAsid     = 3u; // tlb_control: flush this guest's ASID only
+    static constexpr uint8_t  kFlushAll           = 1u; // tlb_control: flush entire TLB
+    static constexpr uint8_t  kFlushAsid          = 3u; // tlb_control: flush this guest's ASID (global + non-global + NPT)
+    static constexpr uint8_t  kFlushAsidNonGlobal = 7u; // tlb_control: flush this guest's non-global TLB entries only
 
     // VMCB clean bits (0x0C0): 1 = hardware may keep cached copy, 0 = reload from VMCB
     static constexpr uint32_t kCleanI         = 1u << 0;
@@ -199,6 +200,7 @@ struct AmdSvm {
         uint64_t npt_root_pa = 0;
         int32_t  iommu_dom = -1;
         uint32_t map_changes = 0; // of the nested page tables, which may leave stale entries in the TLBs
+        mutable volatile uint32_t npt_lock = 0;
         Vm*      next = nullptr;
         Vcpu*    vcpus = nullptr;
     };
@@ -212,7 +214,8 @@ struct AmdSvm {
         uint32_t     map_changes = 0;      // that this ASID knows
         uint64_t     asid_round = 0;
         uint32_t     dirty = kCleanSupported; // VMCB clean_bits groups modified by software
-        bool         flush_tlb = false;    // guest paging registers changed via set_regs()
+        bool         flush_tlb = false;    // guest CR3 changed via set_regs()
+        bool         flush_tlb_global = false; // guest paging mode (CR0/CR4/EFER) changed via set_regs()
         bool         uses_dr = false;      // the guest has touched DR0-DR3
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted, as for EVENTINJ
@@ -282,6 +285,7 @@ struct AmdSvm {
                 v->asid_round = 0;
                 v->dirty = kCleanSupported;
                 v->flush_tlb = true;
+                v->flush_tlb_global = true;
             }
         }
     }
@@ -289,6 +293,10 @@ struct AmdSvm {
     static void pass_msr(uint8_t* msrpm, uint32_t msr) {
         const uint32_t at = (msr >= 0xC0000000u ? 0x2000u : 0u) + (msr & 0x1FFFu);
         msrpm[at / 4u] &= static_cast<uint8_t>(~(3u << (at % 4u * 2u)));
+    }
+    static void pass_msr_read(uint8_t* msrpm, uint32_t msr) {
+        const uint32_t at = (msr >= 0xC0000000u ? 0x2000u : 0u) + (msr & 0x1FFFu);
+        msrpm[at / 4u] &= static_cast<uint8_t>(~(1u << (at % 4u * 2u)));
     }
 
     // iopm and msrpm: physically contiguous, kIopmBytes and kMsrpmBytes
@@ -331,7 +339,7 @@ struct AmdSvm {
         for (const uint32_t msr : passed) {
             pass_msr(msrpm, msr);
         }
-        if (rdtscp_available) pass_msr(msrpm, hw::kMsrTscAux);
+        if (rdtscp_available) pass_msr_read(msrpm, hw::kMsrTscAux);
         iopm_pa = reinterpret_cast<uintptr_t>(iopm);
         msrpm_pa = reinterpret_cast<uintptr_t>(msrpm);
         available = true;
@@ -435,10 +443,19 @@ struct AmdSvm {
         free_page(phys(&vm));
     }
 
+    static void lock_npt(const Vm& vm) {
+        while (__atomic_exchange_n(&vm.npt_lock, 1u, __ATOMIC_ACQUIRE) != 0u) asm volatile("pause");
+    }
+    static void unlock_npt(const Vm& vm) {
+        __atomic_store_n(&vm.npt_lock, 0u, __ATOMIC_RELEASE);
+    }
+
     bool map(Vm& vm, uint64_t gpa, uint64_t hpa, size_t pages, bool writable, bool zap_on_oom = false) {
         const uint64_t leaf = kNptP | kNptUs | (writable ? kNptRw : 0ULL);
         bool stale = false;
+        lock_npt(vm);
         const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages, stale, zap_on_oom);
+        unlock_npt(vm);
         if (stale) __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
         return ok;
     }
@@ -466,7 +483,7 @@ struct AmdSvm {
             !is_canonical(in.gdtr.base) || !is_canonical(in.idtr.base)) return false;
         const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
         const uint64_t new_cr4 = in.cr4 & ~hw::kCr4Osxsave;
-        if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer >> 16) != 0) return false;
+        if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer & ~0x0000FF01ULL) != 0) return false;
         if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
         const bool paged = (new_cr0 & hw::kCr0Pg) != 0;
         if (paged && (in.efer & hw::kEferLme)) {
@@ -474,15 +491,28 @@ struct AmdSvm {
             if ((in.cs.attrib & (hw::kSegLong | hw::kSegDefault32)) == (hw::kSegLong | hw::kSegDefault32)) return false;
         }
         const uint64_t new_efer = (paged && (in.efer & hw::kEferLme) ? (in.efer | hw::kEferLma) : (in.efer & ~hw::kEferLma)) | hw::kEferSvme;
-        if ((new_efer & hw::kEferLma) && !is_canonical(in.rip)) return false;
+        if ((new_cr4 & hw::kCr4Pcide) && !(new_efer & hw::kEferLma)) return false;
+        if ((new_efer & hw::kEferLma) && (!is_canonical(in.rip) || (in.cr3 >> 52) != 0)) return false;
 
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
-        if (vmcb->cr3 != in.cr3 ||
+        const bool mode_changed =
             ((vmcb->cr0 ^ new_cr0) & (hw::kCr0Pg | hw::kCr0Wp)) != 0 ||
-            ((vmcb->cr4 ^ new_cr4) & (hw::kCr4Pse | hw::kCr4Pae | hw::kCr4Pge)) != 0 ||
-            ((vmcb->efer ^ new_efer) & (hw::kEferLma | hw::kEferNxe)) != 0) {
+            ((vmcb->cr4 ^ new_cr4) & (hw::kCr4Pse | hw::kCr4Pae | hw::kCr4Pge | hw::kCr4Pcide | hw::kCr4Smep | hw::kCr4Smap)) != 0 ||
+            ((vmcb->efer ^ new_efer) & (hw::kEferLma | hw::kEferNxe)) != 0;
+        if (mode_changed) {
+            v.flush_tlb = true;
+            v.flush_tlb_global = true;
+        } else if (vmcb->cr3 != in.cr3) {
             v.flush_tlb = true;
         }
+        const bool crx_changed = vmcb->cr0 != new_cr0 || vmcb->cr3 != in.cr3 || vmcb->cr4 != new_cr4 || vmcb->efer != new_efer;
+        auto seg_eq = [](const SvmSegReg& a, const abi::VmSeg& b) {
+            return a.selector == b.selector && a.attrib == b.attrib && a.limit == b.limit && a.base == b.base;
+        };
+        const bool dt_changed = !seg_eq(vmcb->gdtr, in.gdtr) || !seg_eq(vmcb->idtr, in.idtr);
+        const uint8_t new_cpl = !(new_cr0 & hw::kCr0Pe) ? 0u : (in.rflags & hw::kEflagsVm) ? 3u : static_cast<uint8_t>((in.ss.attrib >> 5) & 3u);
+        const bool seg_changed = !seg_eq(vmcb->cs, in.cs) || !seg_eq(vmcb->ds, in.ds) || !seg_eq(vmcb->es, in.es) || !seg_eq(vmcb->ss, in.ss) || vmcb->cpl != new_cpl;
+
         vmcb->rax = in.rax; v.regs.rbx = in.rbx; v.regs.rcx = in.rcx; v.regs.rdx = in.rdx;
         v.regs.rsi = in.rsi; v.regs.rdi = in.rdi; v.regs.rbp = in.rbp; vmcb->rsp = in.rsp;
         v.regs.r8  = in.r8;  v.regs.r9  = in.r9;  v.regs.r10 = in.r10; v.regs.r11 = in.r11;
@@ -494,10 +524,12 @@ struct AmdSvm {
         vmcb->cs = cp(in.cs); vmcb->ds = cp(in.ds); vmcb->es = cp(in.es); vmcb->ss = cp(in.ss);
         vmcb->fs = cp(in.fs); vmcb->gs = cp(in.gs); vmcb->ldtr = cp(in.ldtr); vmcb->tr = cp(in.tr);
         vmcb->gdtr = cp(in.gdtr); vmcb->idtr = cp(in.idtr);
-        vmcb->cpl = !(new_cr0 & hw::kCr0Pe) ? 0u : (in.rflags & hw::kEflagsVm) ? 3u : static_cast<uint8_t>((in.ss.attrib >> 5) & 3u);
+        vmcb->cpl = new_cpl;
         vmcb->interrupt_shadow = 0;
         v.pending = 0;
-        v.dirty |= kCleanCrx | kCleanDt | kCleanSeg;
+        if (crx_changed) v.dirty |= kCleanCrx;
+        if (dt_changed) v.dirty |= kCleanDt;
+        if (seg_changed) v.dirty |= kCleanSeg;
         return true;
     }
 
@@ -512,12 +544,19 @@ struct AmdSvm {
         const uint8_t len = static_cast<uint8_t>(rip - vmcb->rip);
         vmcb->rip = rip;
         vmcb->interrupt_shadow &= ~kShadow;
+        if (vmcb->rflags & hw::kEflagsRf) vmcb->rflags &= ~hw::kEflagsRf;
         if (vmcb->rflags & hw::kEflagsTf) v.pending = kStep, vmcb->dr6 |= hw::kDr6Bs, v.dirty |= kCleanDrx;
         return len;
     }
 
     static void load_dr(const uint64_t* v) { asm volatile("mov %0, %%dr0; mov %1, %%dr1; mov %2, %%dr2; mov %3, %%dr3" : : "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3])); }
     static void save_dr(uint64_t* v) { asm volatile("mov %%dr0, %0; mov %%dr1, %1; mov %%dr2, %2; mov %%dr3, %3" : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3])); }
+    static uint64_t read_dr7() {
+        uint64_t v = 0;
+        asm volatile("mov %%dr7, %0" : "=r"(v));
+        return v;
+    }
+    static void write_dr7(uint64_t v) { asm volatile("mov %0, %%dr7" : : "r"(v)); }
 
     // Runs the guest up to an exit for the caller. Host interrupts stay pending until the host enables them.
     bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, abi::VmRun* io) {
@@ -535,17 +574,17 @@ struct AmdSvm {
         }
         abi::VmExit* out = &io->exit;
         bool dr_loaded = false, host_mc = false;
+        uint64_t host_dr[4]{}, host_dr7 = 0x400ULL;
         if (v.uses_dr) {
+            host_dr7 = read_dr7();
+            save_dr(host_dr);
             load_dr(v.dr);
             dr_loaded = true;
         }
         asm volatile("clgi\n\tvmsave %%rax" : : "a"(host_vmcb_pa) : "memory");
         asm volatile("vmload %%rax" : : "a"(v.vmcb_pa) : "memory");
-        uint64_t host_tsc_aux = 0;
-        if (rdtscp_available) {
-            host_tsc_aux = rdmsr(hw::kMsrTscAux);
-            if (v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, v.tsc_aux);
-        }
+        const uint64_t host_tsc_aux = static_cast<uint64_t>(cpu);
+        if (rdtscp_available && v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, v.tsc_aux);
         uint32_t internal_exits = 0;
         for (bool again = true; again;) {
             again = false;
@@ -571,9 +610,10 @@ struct AmdSvm {
                 v.dirty |= kCleanAsid;
                 v.cpu = cpu, v.asid_round = asids.round, v.map_changes = changes;
                 v.flush_tlb = false;
+                v.flush_tlb_global = false;
             } else if (v.map_changes != changes || v.flush_tlb) {
                 if (flush_by_asid) {
-                    vmcb->tlb_control = kFlushAsid;
+                    vmcb->tlb_control = (v.map_changes != changes || v.flush_tlb_global) ? kFlushAsid : kFlushAsidNonGlobal;
                 } else {
                     if (asids.next == 0 || asids.next >= max_asid) asids.next = 1u, ++asids.round, vmcb->tlb_control = kFlushAll;
                     vmcb->guest_asid = asids.next++;
@@ -581,6 +621,7 @@ struct AmdSvm {
                 }
                 v.map_changes = changes;
                 v.flush_tlb = false;
+                v.flush_tlb_global = false;
             }
             if ((vmcb->cr0 & (kCr0Cd | kCr0Nw)) != 0 || (vmcb->cr4 & hw::kCr4Osxsave) != 0) {
                 vmcb->cr0 &= ~(kCr0Cd | kCr0Nw);
@@ -590,11 +631,15 @@ struct AmdSvm {
             vmcb->clean_bits = vmcb_clean ? (~v.dirty & kCleanSupported) : 0u;
             v.dirty = 0;
             if (v.uses_dr && !dr_loaded) {
+                host_dr7 = read_dr7();
+                save_dr(host_dr);
                 load_dr(v.dr);
                 dr_loaded = true;
             }
             hal_svm_vmenter(v.vmcb_pa, &v.regs);
-            if (vmcb->exitcode != ~0ULL && (vmcb->exitintinfo & abi::kVmEventValid)) {
+            if (vmcb->exitcode == ~0ULL) {
+                v.dirty = kCleanSupported;
+            } else if (vmcb->exitintinfo & abi::kVmEventValid) {
                 v.pending = (vmcb->exitintinfo & kEventMask) |
                             ((vmcb->exitintinfo & abi::kVmEventError) ? (vmcb->exitintinfo & 0xFFFFFFFF00000000ULL) : 0ULL);
             }
@@ -606,13 +651,14 @@ struct AmdSvm {
                 again = false;
             }
         }
-        if (rdtscp_available) {
-            v.tsc_aux = rdmsr(hw::kMsrTscAux);
-            if (v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, host_tsc_aux);
-        }
+        if (rdtscp_available && v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, host_tsc_aux);
         asm volatile("vmsave %%rax" : : "a"(v.vmcb_pa) : "memory");
         asm volatile("vmload %%rax\n\tstgi" : : "a"(host_vmcb_pa) : "memory");
-        if (dr_loaded) save_dr(v.dr);
+        if (dr_loaded) {
+            save_dr(v.dr);
+            load_dr(host_dr);
+            if (host_dr7 != 0x400ULL) write_dr7(host_dr7);
+        }
         if (host_mc) asm volatile("int $18");
         io->rax = vmcb->rax; io->rbx = v.regs.rbx; io->rcx = v.regs.rcx; io->rdx = v.regs.rdx;
         io->rip = vmcb->rip; io->rflags = vmcb->rflags;
@@ -629,7 +675,7 @@ private:
         out->vendor_info1 = info;
         out->vendor_info2 = vmcb->exitinfo2;
         out->reason = abi::kVmExitVendor;
-        if (code < kExitExc0) { // DR0-DR3
+        if (code >= kExitReadDr0 && code <= kExitDr3) { // DR0-DR3
             v.uses_dr = true;
             vmcb->intercept_dr = 0;
             v.dirty |= kCleanI;
@@ -683,6 +729,17 @@ private:
             out->insn_len = skip_to(v, vmcb, vmcb->exitinfo2);
             break;
         case kExitMsr:
+            if (rdtscp_available && info != 0 && (v.regs.rcx & 0xFFFFFFFFu) == hw::kMsrTscAux) {
+                const uint64_t val = (vmcb->rax & 0xFFFFFFFFu) | (v.regs.rdx << 32);
+                if ((val >> 32) != 0) {
+                    v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                    return true;
+                }
+                v.tsc_aux = val;
+                wrmsr(hw::kMsrTscAux, val);
+                (void)finish_insn(v, vmcb, 2u);
+                return true;
+            }
             out->reason = abi::kVmExitMsr;
             out->io_is_in = info == 0 ? 1u : 0u;
             out->mmio_gpa = v.regs.rcx & 0xFFFFFFFFu;

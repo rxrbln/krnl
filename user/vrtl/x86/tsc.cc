@@ -40,7 +40,10 @@ uint32_t measure_tsc_khz() {
     const uint64_t t1 = now_ns(), c1 = rdtsc();
     if (t1 <= t0 || c1 <= c0) return 1u;
     const uint64_t dt = t1 - t0, dc = c1 - c0;
-    const uint64_t khz = dc / dt * 1'000'000u + dc % dt * 1'000'000u / dt;
+    const uint64_t q = dc / dt;
+    if (q > 0xFFFFFFFFu / 1'000'000u) return 0xFFFFFFFFu;
+    const uint64_t rem = dc % dt;
+    const uint64_t khz = q * 1'000'000u + (rem <= ~uint64_t{0} / 1'000'000u ? rem * 1'000'000u / dt : rem / (dt / 1'000'000u));
     return khz == 0 ? 1u : khz > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(khz);
 }
 #elif defined(__aarch64__)

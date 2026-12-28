@@ -38,6 +38,7 @@ public:
     Jit& jit() { return _jit; }
     JitState& state() { return _state; }
     void flush_tlb(bool keep_global = false);
+    void invlpg(uint64_t va);
     bool if_flag() const { return (_g.rflags & 0x200ull) != 0; }
     uint64_t take_executed() {
         const uint64_t e = _executed;
@@ -62,7 +63,7 @@ private:
         uint64_t va = ~0ull, gpa = 0;
         uint8_t* host = nullptr; // or a device
         uint32_t gen = 0;
-        bool write = false, global = false;
+        bool write = false, global = false, exec = false;
         Vga* planes = nullptr; // the device, if it is the VGA's planes and needs no lock
     };
     struct Cached {
@@ -83,13 +84,14 @@ private:
 
     // Memory; these clear _ok where the CPU would fault.
     uint8_t* user_ptr(uint64_t va, uint32_t bytes = 1) const;
-    bool translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* flags = nullptr);
-    const Page* page(uint64_t va, bool write);
+    bool translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* flags = nullptr, bool exec = false);
+    const Page* page(uint64_t va, bool write, bool exec = false);
     const Page* planes(uint64_t va, uint32_t bytes, bool write); // of an access that is all in the VGA's planes, else nullptr
     uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
     void flush();
+    void note_large(uint64_t va, uint64_t mask);
     void update_cpl();
     void fill(uint64_t va); // the line of translated code
     size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0
@@ -126,9 +128,11 @@ private:
     void push(uint32_t bytes, uint64_t v);
     uint64_t pop(uint32_t bytes);
     void jump(uint64_t to, uint32_t bytes);
-    bool read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16 = false);
+    bool read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16 = false, bool* not_present = nullptr);
     bool load_seg(Seg seg, uint16_t sel);
-    bool deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t ret_ip);
+    bool check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, abi::x86::VmSeg& cs_desc, uint32_t& new_cpl);
+    void clear_priv_data_segs(uint32_t new_cpl);
+    bool deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t ret_ip, bool soft_int = false);
     bool raise_fault(uint32_t vec, bool has_err = false, uint32_t err = 0);
 
     Machine& _machine;
@@ -145,8 +149,15 @@ private:
     uint64_t _pf_va = 0, _dr[8]{}, _executed = 0;
     uint64_t& _cr2 = _state.cr2;
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
+    static constexpr uint32_t kMaxLarge = 16;
+    struct LargeRange {
+        uint64_t base = 0, mask = 0;
+    };
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
     uint32_t _tlb_map_gen = 0, _tlb_gen = 1, _global_gen = 1;
+    LargeRange _large[kMaxLarge]{};
+    uint32_t _large_count = 0;
+    bool _large_overflow = false;
     std::vector<Page> _pages[2]{};
     Page _user_page{};
     std::vector<Cached> _insns{};

@@ -16,6 +16,11 @@ constexpr uint32_t kAbsMax = 32767;
 
 VirtioInput::VirtioInput(Vm& vm) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdInput, kVirtioIdInput, 0x09, 0x80, 1}, 0, kVirtioInputQueues) {}
 
+void VirtioInput::reset() {
+    Guard guard(_mutex);
+    _config = {};
+}
+
 // The driver chooses what the configuration shows.
 void VirtioInput::config_write(uint32_t at, uint32_t size, uint32_t v) {
     Guard guard(_mutex);
@@ -76,7 +81,7 @@ void VirtioInput::send_batch(const VirtioInputEvent* events, size_t count) {
         q.put(_vm, _ev_chains[i].head(), n);
     }
     q.publish(_vm);
-    interrupt(kVirtioInputEvents);
+    if (running()) interrupt(kVirtioInputEvents);
 }
 
 void VirtioInput::send(uint16_t type, uint16_t code, uint32_t value) {
@@ -98,7 +103,7 @@ void VirtioInput::notify(uint32_t i) {
     for (Chain chain; popped < q.size && running() && q.pop(_vm, chain); ++popped) q.put(_vm, chain.head(), 0);
     if (popped) {
         q.publish(_vm);
-        interrupt(i);
+        if (running()) interrupt(i);
     }
 }
 

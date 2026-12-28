@@ -49,9 +49,10 @@ void VirtioBalloon::config_write(uint32_t at, uint32_t size, uint32_t v) {
 size_t VirtioBalloon::request(uint32_t queue, Chain& chain) {
     if (queue == kInflate) inflate(chain);
     if (queue == kReport) {
-        uint8_t* const base = _vm.ram_at(_vm.ram_base(), _vm.ram_size());
-        const size_t ram_size = static_cast<size_t>(_vm.ram_size());
-        if (base) {
+        uint8_t* const base = _vm.ram_at(_vm.ram_base(), _vm.ram_low_size());
+        const uint64_t total_ram = _vm.ram_size();
+        if (base && total_ram <= ~size_t{0}) {
+            const size_t ram_size = static_cast<size_t>(total_ram);
             const uintptr_t bp = reinterpret_cast<uintptr_t>(base);
             chain.each(true, 0, chain.writable(), [&](uint8_t* p, size_t n) {
                 const uintptr_t pp = reinterpret_cast<uintptr_t>(p);
@@ -85,7 +86,9 @@ void VirtioBalloon::watch() {
         uint64_t free = 0, total = 0;
         if (!running() || readfile(AT_FDCWD, "/proc/meminfo", text, sizeof(text) - 1u, 0) <= 0) continue;
         if (!usr::proc_value(text, "free_pages", free) || !usr::proc_value(text, "total_pages", total)) continue;
-        const uint64_t low = total / 16u, enough = total / 8u, most = _vm.ram_size() / kFrame / 4u * 3u;
+        uint64_t most = _vm.ram_size() / kFrame / 4u * 3u;
+        if (most > ~uint32_t{0}) most = ~uint32_t{0};
+        const uint64_t low = total / 16u, enough = total / 8u;
         pause = free < total / 4u ? kSecond / 16u : kSecond;
         const uint64_t has = __atomic_load_n(&_config.actual, __ATOMIC_RELAXED);
         const uint32_t cur = __atomic_load_n(&_config.pages, __ATOMIC_RELAXED);

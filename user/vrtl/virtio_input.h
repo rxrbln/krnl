@@ -20,7 +20,7 @@ public:
 
 private:
     void notify(uint32_t queue) override;
-    void reset() override {}
+    void reset() override;
     const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
     void config_write(uint32_t at, uint32_t size, uint32_t v) override;
     void answer();

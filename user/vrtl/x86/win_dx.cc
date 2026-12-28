@@ -95,7 +95,7 @@ void write_pixel_format(Win& w, uint32_t pf_va, uint32_t bpp) {
 
 void write_surface_desc(Win& w, uint32_t desc_va, const Win::DDrawSurface& s, bool include_ptr) {
     const uint32_t sz = w.rd32(desc_va);
-    const uint32_t out_sz = sz >= 108u ? sz : 108u;
+    const uint32_t out_sz = (sz >= 108u && sz <= 124u) ? sz : 108u;
     if (uint8_t* p = w.gptr(desc_va, out_sz)) memset(p, 0, out_sz);
     w.wr32(desc_va + 0, out_sz);
     uint32_t flags = kDdsdCaps | kDdsdHeight | kDdsdWidth | kDdsdPitch | kDdsdPixelFormat;
@@ -161,37 +161,58 @@ void Win::present_ddraw_primary() {
     }
 
     if (s.bpp == 8u) {
+        uint32_t pal32[256];
         if (pal) {
             const uint32_t* entries = pal->entries;
-            for (uint32_t y = 0; y < hh; ++y) {
-                const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
-                uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-                for (uint32_t x = 0; x < w; ++x) dst[x] = 0xFF000000u | entries[row[x]];
-            }
+            for (uint32_t i = 0; i < 256u; ++i) pal32[i] = 0xFF000000u | entries[i];
         } else {
-            for (uint32_t y = 0; y < hh; ++y) {
-                const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
-                uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-                for (uint32_t x = 0; x < w; ++x) {
-                    const uint32_t g = row[x];
-                    dst[x] = 0xFF000000u | (g << 16) | (g << 8) | g;
-                }
-            }
+            for (uint32_t i = 0; i < 256u; ++i) pal32[i] = 0xFF000000u | (i << 16) | (i << 8) | i;
         }
-    } else if (s.bpp == 16u) {
         for (uint32_t y = 0; y < hh; ++y) {
             const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-            for (uint32_t x = 0; x < w; ++x) {
-                uint16_t p = 0;
-                memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+            uint32_t x = 0;
+            for (; x + 4u <= w; x += 4u) {
+                dst[x + 0u] = pal32[row[x + 0u]];
+                dst[x + 1u] = pal32[row[x + 1u]];
+                dst[x + 2u] = pal32[row[x + 2u]];
+                dst[x + 3u] = pal32[row[x + 3u]];
+            }
+            for (; x < w; ++x) dst[x] = pal32[row[x]];
+        }
+    } else if (s.bpp == 16u) {
+        if (_dd_lut565.empty()) {
+            _dd_lut565.resize(65536u);
+            for (uint32_t p = 0; p < 65536u; ++p) {
                 const uint32_t r5 = (p >> 11) & 0x1Fu;
                 const uint32_t g6 = (p >> 5) & 0x3Fu;
                 const uint32_t b5 = p & 0x1Fu;
                 const uint32_t r = (r5 << 3) | (r5 >> 2);
                 const uint32_t g = (g6 << 2) | (g6 >> 4);
                 const uint32_t b = (b5 << 3) | (b5 >> 2);
-                dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                _dd_lut565[p] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+        const uint32_t* lut = _dd_lut565.data();
+        for (uint32_t y = 0; y < hh; ++y) {
+            const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
+            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
+            uint32_t x = 0;
+            for (; x + 4u <= w; x += 4u) {
+                uint16_t p0, p1, p2, p3;
+                memcpy(&p0, row + static_cast<size_t>(x + 0u) * 2u, 2u);
+                memcpy(&p1, row + static_cast<size_t>(x + 1u) * 2u, 2u);
+                memcpy(&p2, row + static_cast<size_t>(x + 2u) * 2u, 2u);
+                memcpy(&p3, row + static_cast<size_t>(x + 3u) * 2u, 2u);
+                dst[x + 0u] = lut[p0];
+                dst[x + 1u] = lut[p1];
+                dst[x + 2u] = lut[p2];
+                dst[x + 3u] = lut[p3];
+            }
+            for (; x < w; ++x) {
+                uint16_t p = 0;
+                memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                dst[x] = lut[p];
             }
         }
     } else if (s.bpp == 24u) {
@@ -1295,7 +1316,7 @@ uint32_t Win::dx_ddp_get_entries(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t count = arg(regs, 3);
     const uint32_t out   = arg(regs, 4);
     HandleObj* o = get_handle(h, HandleKind::kDPalette);
-    if (!o || !o->ddp || !out) return kDdErrInvalid;
+    if (!o || !o->ddp || !out || start >= 256u) return kDdErrInvalid;
     for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
         const uint32_t rgb = o->ddp->entries[start + i];
         wr8(out + i * 4u + 0u, static_cast<uint8_t>((rgb >> 16) & 0xFFu));
@@ -1312,7 +1333,7 @@ uint32_t Win::dx_ddp_set_entries(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t count = arg(regs, 3);
     const uint32_t in    = arg(regs, 4);
     HandleObj* o = get_handle(h, HandleKind::kDPalette);
-    if (!o || !o->ddp || !in) return kDdErrInvalid;
+    if (!o || !o->ddp || !in || start >= 256u) return kDdErrInvalid;
     for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
         const uint32_t r = rd8(in + i * 4u + 0u);
         const uint32_t g = rd8(in + i * 4u + 1u);
@@ -1392,6 +1413,7 @@ uint32_t Win::dx_ds_create_buf(Machine&, abi::x86::VmRegs& regs) {
         if (bits == 8u || bits == 16u) buf->bits = bits;
     }
     if (primary && bytes == 0) bytes = 32768u;
+    if (bytes > 16u * 1024u * 1024u) return kDdErrOutOfMem;
     if (bytes > 0) {
         const uint32_t data_va = vm_alloc(0, bytes);
         if (!data_va) return kDdErrOutOfMem;
@@ -1562,7 +1584,7 @@ uint32_t Win::dx_dsb_lock(Machine&, abi::x86::VmRegs& regs) {
     }
     if (off >= sz) off %= sz;
     if (bytes > sz) bytes = sz;
-    const uint32_t first = (off + bytes <= sz) ? bytes : (sz - off);
+    const uint32_t first = (bytes <= sz - off) ? bytes : (sz - off);
     const uint32_t second = bytes - first;
     if (pp1)   wr32(pp1, o->dsb->data_va + off);
     if (plen1) wr32(plen1, first);

@@ -195,6 +195,7 @@ bool FwCfg::add_acpi_from_vm(const Vm& vm) {
     uint64_t min_gpa = rsdp.rsdt;
     uint64_t max_gpa = uint64_t{rsdp.rsdt} + rsdt_h.length;
     auto cover = [&](uint64_t gpa, uint32_t len) {
+        if (gpa > ~uint64_t{0} - len) return;
         if (gpa < min_gpa) min_gpa = gpa;
         if (gpa + len > max_gpa) max_gpa = gpa + len;
     };
@@ -223,7 +224,8 @@ bool FwCfg::add_acpi_from_vm(const Vm& vm) {
                 if (facs_p) {
                     hw::AcpiFacs facs{};
                     memcpy(&facs, facs_p, sizeof(facs));
-                    if (facs.length >= sizeof(hw::AcpiFacs)) cover(fadt.firmware_ctrl, facs.length);
+                    if (facs.length >= sizeof(hw::AcpiFacs) && vm.ram_at(fadt.firmware_ctrl, facs.length))
+                        cover(fadt.firmware_ctrl, facs.length);
                 }
             }
             if (fadt.dsdt) {
@@ -427,10 +429,12 @@ void FwCfg::do_dma(Vm& vm) {
     if (ctrl & kDmaSelect) _sel = static_cast<uint16_t>(ctrl >> 16), _offset = 0;
 
     uint32_t status = 0;
-    if (ctrl & kDmaRead) {
+    if (ctrl & kDmaWrite) {
+        status = kDmaError; // read-only config items
+    } else if (ctrl & kDmaRead) {
         uint8_t* const dst = len ? vm.at(gpa, len) : nullptr;
         if (len && !dst) status = kDmaError;
-        else {
+        else if (len) {
             const uint8_t* src = nullptr;
             size_t avail = 0;
             uint8_t tmp[8]{};
@@ -439,12 +443,16 @@ void FwCfg::do_dma(Vm& vm) {
             else if (_sel == kSelRamSize) { memcpy(tmp, &_ram_size, 8); src = tmp, avail = 8; }
             else if (_sel == kSelNbCpus || _sel == kSelMaxCpus) { memcpy(tmp, &_cpus, 2); src = tmp, avail = 2; }
             else if (const auto* f = find(_sel)) src = f->data(), avail = f->size();
-            for (uint32_t i = 0; i < len; ++i) dst[i] = (src && _offset < avail) ? src[_offset++] : 0u;
+            const uint64_t rem = (src && _offset < avail) ? (avail - _offset) : 0ull;
+            const uint32_t copy = rem < len ? static_cast<uint32_t>(rem) : len;
+            if (copy) {
+                memcpy(dst, src + static_cast<size_t>(_offset), copy);
+                _offset += copy;
+            }
+            if (copy < len) memset(dst + copy, 0, len - copy);
         }
     } else if (ctrl & kDmaSkip) {
-        _offset += len;
-    } else if (ctrl & kDmaWrite) {
-        status = kDmaError; // read-only config items
+        _offset = len > ~uint64_t{0} - _offset ? ~uint64_t{0} : (_offset + len);
     }
     const uint32_t done_be = abi::cpu_to_be32(status);
     memcpy(hdr_p, &done_be, 4);

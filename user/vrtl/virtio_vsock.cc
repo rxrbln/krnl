@@ -39,7 +39,7 @@ bool VirtioVsock::transmit(Chain& chain) {
     }
     if (any) {
         q.publish(_vm);
-        interrupt(kTransmit);
+        if (running()) interrupt(kTransmit);
     }
     return running() && q.ask(_vm, true);
 }
@@ -66,7 +66,7 @@ bool VirtioVsock::receive(Chain& chain) {
     }
     if (any) {
         q.publish(_vm);
-        interrupt(kReceive);
+        if (running()) interrupt(kReceive);
     }
     return !stalled && running() && q.ask(_vm, true) && _sockets.has_output();
 }

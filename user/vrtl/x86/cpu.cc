@@ -148,14 +148,16 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         }
     } else if (g.cr0 & kCr0Pg) {
         uint64_t gpa = 0;
-        if (_interpreter.translate_va(va, gpa)) p = _vm.at(gpa, 2);
-        if (!p && _interpreter.translate_va(va, gpa)) {
-            if (const uint8_t* const b0 = _vm.at(gpa, 1)) {
-                insn_buf[0] = *b0;
-                uint64_t gpa1 = 0;
-                if (_interpreter.translate_va(long64 ? va + 1u : (va + 1u) & 0xFFFFFFFFu, gpa1))
-                    if (const uint8_t* const b1 = _vm.at(gpa1, 1)) insn_buf[1] = *b1;
-                p = insn_buf;
+        if (_interpreter.translate_va(va, gpa)) {
+            if ((va & 0xFFFu) <= 0xFFEu) p = _vm.at(gpa, 2);
+            if (!p) {
+                if (const uint8_t* const b0 = _vm.at(gpa, 1)) {
+                    insn_buf[0] = *b0;
+                    uint64_t gpa1 = 0;
+                    if (_interpreter.translate_va(long64 ? va + 1u : (va + 1u) & 0xFFFFFFFFu, gpa1))
+                        if (const uint8_t* const b1 = _vm.at(gpa1, 1)) insn_buf[1] = *b1;
+                    p = insn_buf;
+                }
             }
         }
     } else {
@@ -295,6 +297,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             r.exit.irq_ready = ran && _interpreter.if_flag() ? 1u : 0u;
             return ran;
         }
+        if (ex.io_size > 4) return false;
         if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
@@ -507,8 +510,9 @@ void Cpu::init() {
 
 void Cpu::startup(uint32_t page) {
     set_dead(false);
+    const uint32_t p = page & 0xFFu;
     uint32_t is = __atomic_load_n(&_asked, __ATOMIC_SEQ_CST);
-    while (!__atomic_compare_exchange_n(&_asked, &is, (is & ~0xFFu) | kStartup | page, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    while (!__atomic_compare_exchange_n(&_asked, &is, (is & ~0xFFu) | kStartup | p, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
     signal();
 }
 
@@ -567,10 +571,13 @@ void Cpu::work() {
             wait(seen, kNever);
             continue;
         }
-        const uint64_t now = now_ns();
-        _lapic.tick(now);
+        const uint64_t lapic_due = _lapic.deadline();
+        const bool machine_need = _index == 0 && (_machine.next_tick_ns() != kNever || _machine.irq_pending());
+        const bool need_now = lapic_due != kNever || machine_need;
+        const uint64_t now = need_now ? now_ns() : 0;
+        if (lapic_due != kNever) _lapic.tick(now);
         uint64_t until = kNever;
-        const bool pic = _index == 0 && _machine.tick(now, until) && _lapic.takes_pic();
+        const bool pic = machine_need && _machine.tick(now, until) && _lapic.takes_pic();
         const int32_t vector = pic ? 0 : _lapic.pending();
         until = min(until, _lapic.deadline());
         if (vector >= 0 && !_cli_hlt) {

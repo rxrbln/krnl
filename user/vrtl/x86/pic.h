@@ -13,8 +13,9 @@ class Pic {
 public:
     void set_line(uint32_t line, bool high);
     int32_t pending() const; // the line to deliver, or -1
-    bool in_service(uint32_t line) const { return _isr >> line & 1u; }
+    bool in_service(uint32_t line) const { return line < 8u && ((_isr >> line) & 1u); }
     uint8_t ack(uint32_t line);
+    uint8_t spurious() const { return static_cast<uint8_t>(_base + 7u); }
     uint8_t read_cmd() const { return _read_isr ? _isr : _irr; }
     uint8_t read_data() const { return _imr; }
     void write_cmd(uint8_t v);

@@ -56,7 +56,11 @@ bool Vbe::set_start(uint32_t offset) {
     return true;
 }
 
-uint8_t* Vbe::pixel_at(uint32_t x, uint32_t y) const { return _mode && x < _mode->width && y < _mode->height ? at(_start + y * _pitch + x * _mode->bytes(), _mode->bytes()) : nullptr; }
+uint8_t* Vbe::pixel_at(uint32_t x, uint32_t y) const {
+    if (!_mode || x >= _mode->width || y >= _mode->height) return nullptr;
+    const uint64_t off = uint64_t{_start} + uint64_t{y} * _pitch + uint64_t{x} * _mode->bytes();
+    return off <= bytes() ? at(static_cast<uint32_t>(off), _mode->bytes()) : nullptr;
+}
 
 uint32_t Vbe::pixel(uint32_t x, uint32_t y) const {
     uint32_t v = 0;
@@ -85,7 +89,7 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p) const {
     }
     uint32_t* to = p.pixels.data();
     for (uint32_t y = 0; y < p.height; ++y, to += w) {
-        const uint8_t* from = _memory.host + _start + y * _pitch;
+        const uint8_t* from = _memory.host + _start + size_t{y} * _pitch;
         switch (bits) {
         case 8: {
             uint32_t x = 0;

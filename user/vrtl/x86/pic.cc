@@ -11,6 +11,7 @@ namespace vrtl {
 using namespace hw;
 
 void Pic::set_line(uint32_t line, bool high) {
+    if (line >= 8u) return;
     const uint8_t bit = static_cast<uint8_t>(1u << line);
     if (level & bit) _irr = static_cast<uint8_t>(high ? _irr | bit : _irr & ~bit);
     else if (high && !(_lines & bit)) _irr |= bit;
@@ -25,6 +26,7 @@ int32_t Pic::pending() const {
 }
 
 uint8_t Pic::ack(uint32_t line) {
+    if (line >= 8u) return spurious();
     const uint8_t bit = static_cast<uint8_t>(1u << line);
     if (!(level & bit)) _irr &= static_cast<uint8_t>(~bit);
     if (!_auto_eoi) _isr |= bit;
@@ -59,19 +61,23 @@ void Pic::write_data(uint8_t v) {
 }
 
 void Pics::set_irq(uint32_t irq, bool high) {
+    if (irq >= 16u) return;
     if (irq < 8) _master.set_line(irq, high);
     else _slave.set_line(irq - 8u, high);
-    _master.set_line(kPicCascadeIrq, _slave.pending() >= 0);
+    const bool slave_pend = _slave.pending() >= 0;
+    if (irq >= 8 && slave_pend) _master.set_line(kPicCascadeIrq, false);
+    _master.set_line(kPicCascadeIrq, slave_pend);
 }
 
 uint8_t Pics::ack() {
     const int32_t line = _master.pending();
-    if (line < 0) return _master.ack(7); // spurious
+    if (line < 0) return _master.spurious(); // spurious: must not set ISR bit 7
     const uint8_t vector = _master.ack(static_cast<uint32_t>(line));
     if (line != static_cast<int32_t>(kPicCascadeIrq)) return vector;
     const int32_t second = _slave.pending();
-    const uint8_t from_slave = _slave.ack(second < 0 ? 7u : static_cast<uint32_t>(second));
+    const uint8_t from_slave = second < 0 ? _slave.spurious() : _slave.ack(static_cast<uint32_t>(second));
     _master.set_line(kPicCascadeIrq, false);
+    _master.set_line(kPicCascadeIrq, _slave.pending() >= 0);
     return from_slave;
 }
 

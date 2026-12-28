@@ -82,6 +82,7 @@ void Vga::store(uint32_t at, uint8_t v) {
 }
 
 void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
+    if (n > 8u) n = 8u;
     const uint32_t mode = _gc[kVgaGcMode] & 3u;
     if (mode == 1u) {
         const uint32_t written = _write_mask, keep = ~written, base = at + _bank * kPlane, mask = static_cast<uint32_t>(_cells.size()) - 1u;
@@ -111,20 +112,28 @@ void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
 }
 
 void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size) {
+    if (!count || !size || size > 8u) return;
     if (_simple_write0) {
         const uint8_t map = _seq[kVgaSeqMap] & 15u;
         if (!map) return;
-        const uint32_t total = count * size, mask = static_cast<uint32_t>(_cells.size()) - 1u;
+        const uint64_t total64 = uint64_t{count} * size;
+        const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
         uint32_t base = at + _bank * kPlane;
         if (map == 0x0Fu && size == 1u) {
             const uint32_t rep = repeat(static_cast<uint8_t>(value));
             uint32_t* const c = _cells.data();
-            for (uint32_t i = 0; i < total; ++i) c[(base + i) & mask] = rep;
+            const uint32_t start = base & mask;
+            if (total64 <= _cells.size() - start) {
+                for (uint32_t i = 0; i < count; ++i) c[start + i] = rep;
+            } else {
+                for (uint32_t i = 0; i < count; ++i) c[(base + i) & mask] = rep;
+            }
             ++_dirty_gen;
             return;
         }
-        if ((map & (map - 1u)) == 0 && (base & mask) + total <= _cells.size()) {
-            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[base & mask]) + __builtin_ctz(map);
+        const uint32_t start = base & mask;
+        if ((map & (map - 1u)) == 0 && total64 <= _cells.size() - start) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[start]) + __builtin_ctz(map);
             uint8_t pat[8];
             for (uint32_t b = 0; b < size; ++b) pat[b] = static_cast<uint8_t>(value >> (b * 8u));
             for (uint32_t i = 0; i < count; ++i)
@@ -149,13 +158,15 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
 }
 
 void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
+    if (!total_bytes || !src) return;
     if (_simple_write0) {
         const uint8_t map = _seq[kVgaSeqMap] & 15u;
         if (!map) return;
         const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
         const uint32_t base = at + _bank * kPlane;
-        if ((map & (map - 1u)) == 0 && (base & mask) + total_bytes <= _cells.size()) {
-            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[base & mask]) + __builtin_ctz(map);
+        const uint32_t start = base & mask;
+        if ((map & (map - 1u)) == 0 && total_bytes <= _cells.size() - start) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[start]) + __builtin_ctz(map);
             for (uint32_t i = 0; i < total_bytes; ++i, dst += 4u) *dst = src[i];
             ++_dirty_gen;
             return;
@@ -163,7 +174,11 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
         const uint32_t written = _write_mask, keep = ~written;
         uint32_t* const c = _cells.data();
         if (map == 0x0Fu) {
-            for (uint32_t i = 0; i < total_bytes; ++i) c[(base + i) & mask] = repeat(src[i]);
+            if (total_bytes <= _cells.size() - start) {
+                for (uint32_t i = 0; i < total_bytes; ++i) c[start + i] = repeat(src[i]);
+            } else {
+                for (uint32_t i = 0; i < total_bytes; ++i) c[(base + i) & mask] = repeat(src[i]);
+            }
         } else {
             for (uint32_t i = 0; i < total_bytes; ++i) {
                 uint32_t& cell = c[(base + i) & mask];
@@ -177,13 +192,13 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
 }
 
 void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_bytes, uint32_t unit) {
-    if (!total_bytes) return;
+    if (!total_bytes || !unit || unit > 8u) return;
     if ((_gc[kVgaGcMode] & 3u) == 1u && unit == 1u) {
         const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
         const uint32_t to_base = (to_at + _bank * kPlane) & mask, from_base = (from_at + _bank * kPlane) & mask;
         const uint32_t written = _write_mask, keep = ~written;
         uint32_t* const c = _cells.data();
-        if (written == 0xFFFFFFFFu && to_base + total_bytes <= _cells.size() && from_base + total_bytes <= _cells.size() &&
+        if (written == 0xFFFFFFFFu && total_bytes <= _cells.size() - to_base && total_bytes <= _cells.size() - from_base &&
             !(to_base > from_base && to_base < from_base + total_bytes)) {
             __builtin_memmove(c + to_base, c + from_base, size_t{total_bytes} * sizeof(uint32_t));
             _latch = c[from_base + total_bytes - 1u];
@@ -199,7 +214,7 @@ void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_byt
         ++_dirty_gen;
         return;
     }
-    for (uint32_t i = 0; i < total_bytes; i += unit) {
+    for (uint32_t i = 0; i + unit <= total_bytes; i += unit) {
         uint8_t bytes[8];
         for (uint32_t b = 0; b < unit; ++b) bytes[b] = load(from_at + i + b);
         for (uint32_t b = 0; b < unit; ++b) store(to_at + i + b, bytes[b]);
@@ -208,11 +223,13 @@ void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_byt
 
 // With chain 4 the low bits of an address select the plane and are 0 in the plane's address.
 void Vga::unchain(const uint8_t* from) {
+    if (!from) return;
     for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(&_cells[i], from + i, 4);
     ++_dirty_gen;
 }
 
 void Vga::chain(uint8_t* to) const {
+    if (!to) return;
     for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(to + i, &_cells[i], 4);
 }
 

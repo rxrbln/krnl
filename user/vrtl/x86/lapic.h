@@ -40,23 +40,26 @@ public:
 
 private:
     static constexpr uint32_t kWords = 8, kLvts = 6;
+    static constexpr uint64_t kMinPeriodicNs = 10'000ull; // 100 kHz cap against tiny-period IRQ storm DoS
 
     bool x2() const { return __atomic_load_n(&_base, __ATOMIC_RELAXED) & hw::kApicBaseX2; }
     bool enabled() const { return (_base & hw::kApicBaseEnable) && (_svr & hw::kApicSvrEnable); }
-    static int32_t highest(const uint32_t (&bits)[kWords]);
+    static int32_t highest_atomic(const uint32_t (&bits)[kWords]);
+    static int32_t highest_local(const uint32_t (&bits)[kWords]);
     uint32_t priority() const;
     void eoi();
     void set_mode(uint64_t base);
     void command(uint64_t icr);
     uint32_t* lvt(uint32_t reg);
     uint32_t divisor() const;
+    bool tsc_deadline_mode() const { return ((_lvts[0] >> 17) & 3u) == 2u; }
     void start_timer(uint64_t now);
 
     Machine& _machine;
     uint32_t _id;
     uint32_t _base = hw::kApicBaseEnable; // of kMsrApicBase
     uint32_t _irr[kWords], _isr[kWords], _tmr[kWords];
-    uint32_t _tpr, _svr, _ldr, _dfr, _icr_high, _icr_low, _lvts[kLvts], _initial, _divide;
+    uint32_t _tpr, _svr, _ldr, _dfr, _esr, _esr_pending, _icr_high, _icr_low, _lvts[kLvts], _initial, _divide;
     uint64_t _due = kNever, _tsc_deadline = 0;
     uint32_t _tsc_khz = 1;
 };

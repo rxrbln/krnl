@@ -80,7 +80,7 @@ bool VirtioWorkers::take(uint32_t i, Chain& chain) {
     (void)q.ask(_vm, false);
     __atomic_add_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&_busy, 1u, __ATOMIC_SEQ_CST);
-    if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
+    if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) _work.signal(1);
     return true;
 }
 
@@ -95,14 +95,20 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
             if (running()) interrupt(i);
             pending = 0;
         }
-        if (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) && running() && q.pop(_vm, next)) {
-            if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
+        const bool alive = !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) && running();
+        if (alive && q.pop(_vm, next)) {
+            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) _work.signal(1);
             return true;
         }
         if (pending) {
             q.publish(_vm);
             if (running()) interrupt(i);
             pending = 0;
+        }
+        if (alive && __atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE) == 1u && q.ask(_vm, true) && running() && q.pop(_vm, next)) {
+            (void)q.ask(_vm, false);
+            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) _work.signal(1);
+            return true;
         }
     }
     __atomic_sub_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);

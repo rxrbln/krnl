@@ -56,6 +56,9 @@ public:
     uint64_t sfmask() const { return _sfmask; }
     uint64_t& kernel_gs_base() { return _interpreter.state().kernel_gs_base; }
     uint64_t tsc_aux() const { return _tsc_aux; }
+    uint64_t sysenter_cs() const { return _sysenter_cs; }
+    uint64_t sysenter_esp() const { return _sysenter_esp; }
+    uint64_t sysenter_eip() const { return _sysenter_eip; }
 
 private:
     enum State : uint32_t { kBusy, kGuest, kHalted };

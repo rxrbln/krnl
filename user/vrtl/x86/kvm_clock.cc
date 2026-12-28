@@ -18,8 +18,11 @@ void KvmClock::start(uint32_t tsc_khz) {
     timespec now{};
     clock_gettime(CLOCK_REALTIME, &now);
     _tsc = rdtsc();
-    _realtime = static_cast<uint64_t>(now.tv_sec) * kSecond + static_cast<uint64_t>(now.tv_nsec);
+    const uint64_t sec = now.tv_sec > 0 ? static_cast<uint64_t>(now.tv_sec) : 0u;
+    const uint64_t nsec = now.tv_nsec > 0 ? static_cast<uint64_t>(now.tv_nsec) : 0u;
+    _realtime = sec * kSecond + nsec;
     // The multiplier takes all of its 32 bits.
+    _shift = 0;
     uint64_t ns = kNsPerMs, ticks = tsc_khz ? tsc_khz : 1u;
     for (; ns >= ticks; ticks *= 2) ++_shift;
     for (; ns * 2u < ticks; ns *= 2) --_shift;

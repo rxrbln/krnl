@@ -75,6 +75,7 @@ public:
     void forget(Id id, uint64_t times = 1);
     void reset();
     uint64_t generation() const { return __atomic_load_n(&_gen, __ATOMIC_ACQUIRE); }
+    bool read_only() const { return _read_only; }
     // Where a file is now
     int locate(Id id, Id& directory, std::string& name);
 

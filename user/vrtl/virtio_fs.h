@@ -21,7 +21,7 @@ public:
 
 private:
     static constexpr uint32_t kPage = 4096, kMaxPages = 128, kMaxQueues = 4; // of a read or write
-    static constexpr size_t kMaxFiles = 512, kFdCacheSize = 32;
+    static constexpr size_t kMaxFiles = 512, kFdCacheSize = 32, kMaxTotalDirEntries = 131072u;
 
     struct CachedFd {
         Share::Id id = 0;
@@ -48,9 +48,10 @@ private:
     ShareFilePtr file(uint64_t handle);
     ShareFilePtr open_cached(Share::Id id, int& error);
     void evict_cache(Share::Id id);
+    void clear_cache();
     void unlink_cache(int8_t idx);
     void push_front_cache(int8_t idx);
-    uint64_t add(ShareFilePtr file);
+    uint64_t add(ShareFilePtr file, int& error);
     void release(uint64_t handle);
 
     std::unique_ptr<Share> _share;
@@ -60,6 +61,7 @@ private:
     hw::VirtioFsConfig _config{};
     Mutex _mutex;
     std::unordered_map<uint64_t, ShareFilePtr> _files;
+    size_t _dir_entries = 0;
     CachedFd _fd_cache[kFdCacheSize]{};
     std::unordered_map<Share::Id, int8_t> _fd_cache_map;
     uint32_t _fd_used_mask = 0;

@@ -27,7 +27,8 @@ void Dpmi::install(Machine& machine) {
         _vm.put(linear(kRom, kDpmiStubs + i * kDpmiStub), code);
     }
     constexpr uint8_t kHlt = 0xF4;
-    memset(_vm.at(linear(kRom, kDpmiHalts), kDefaultException + 32u), kHlt, kDefaultException + 32u);
+    if (uint8_t* const p = _vm.at(linear(kRom, kDpmiHalts), kDefaultException + 32u))
+        memset(p, kHlt, kDefaultException + 32u);
 }
 
 void Dpmi::push_client() {

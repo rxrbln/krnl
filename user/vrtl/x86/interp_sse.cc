@@ -134,7 +134,7 @@ bool Interpreter::step_sse(const Insn& in) {
         if (is_mmx) _x87.set_mm(idx, x.u64[0]);
         else _sse.xmm[idx][0] = x.u64[0], _sse.xmm[idx][1] = x.u64[1];
     };
-    auto ld128 = [&]() -> Xmm {
+    auto ld128 = [&](bool aligned = true) -> Xmm {
         if (!mem) return rd_xmm(rm);
         Xmm x{};
         if (is_mmx) {
@@ -142,11 +142,17 @@ bool Interpreter::step_sse(const Insn& in) {
             return x;
         }
         const uint64_t va = linear(in.seg, offset(in), 16, false);
+        if (!_ok) return x;
+        if (aligned && (va & 15u) != 0) {
+            _ok = false;
+            raise_fault(kVecGp, true, 0);
+            return x;
+        }
         const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
         x.u64[0] = load(va, 8), x.u64[1] = load(va2, 8);
         return x;
     };
-    auto st128 = [&](const Xmm& x) {
+    auto st128 = [&](const Xmm& x, bool aligned = true) {
         if (!mem) return wr_xmm(rm, x);
         if (is_mmx) {
             store(linear(in.seg, offset(in), 8, true), 8, x.u64[0]);
@@ -154,6 +160,11 @@ bool Interpreter::step_sse(const Insn& in) {
         }
         const uint64_t va = linear(in.seg, offset(in), 16, true);
         if (!_ok) return;
+        if (aligned && (va & 15u) != 0) {
+            _ok = false;
+            raise_fault(kVecGp, true, 0);
+            return;
+        }
         const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
         const uint64_t end_va = _mode == 8 ? (va + 15u) : ((va + 15u) & 0xFFFFFFFFu);
         if ((va & 0xFFFu) + 16u > 4096u && (!page(va, true) || !page(end_va, true))) return;
@@ -173,6 +184,7 @@ bool Interpreter::step_sse(const Insn& in) {
 
     case 0x10: // MOVUPS / MOVUPD / MOVSS / MOVSD (load)
     case 0x28: { // MOVAPS / MOVAPD (load)
+        if (op == 0x28 && (f2 || f3)) return false;
         if (f3) {
             const uint32_t v = ld32();
             if (!_ok) return false;
@@ -186,7 +198,7 @@ bool Interpreter::step_sse(const Insn& in) {
             d.u64[0] = v;
             wr_xmm(r, d);
         } else {
-            const Xmm s = ld128();
+            const Xmm s = ld128(op == 0x28);
             if (!_ok) return false;
             wr_xmm(r, s);
         }
@@ -195,6 +207,8 @@ bool Interpreter::step_sse(const Insn& in) {
     case 0x11: // MOVUPS / MOVUPD / MOVSS / MOVSD (store)
     case 0x29: // MOVAPS / MOVAPD (store)
     case 0x2B: { // MOVNTPS / MOVNTPD
+        if ((op == 0x29 || op == 0x2B) && (f2 || f3)) return false;
+        if (op == 0x2B && !mem) return false;
         const Xmm s = rd_xmm(r);
         if (f3) {
             if (mem) store(linear(in.seg, offset(in), 4, true), 4, s.u32[0]);
@@ -211,7 +225,7 @@ bool Interpreter::step_sse(const Insn& in) {
                 wr_xmm(rm, d);
             }
         } else {
-            st128(s);
+            st128(s, op != 0x11);
         }
         break;
     }
@@ -370,6 +384,24 @@ bool Interpreter::step_sse(const Insn& in) {
             } else {
                 for (uint32_t i = 0; i < 4; ++i) d.f32[i] = static_cast<float>(sqrt(static_cast<double>(s.f32[i])));
             }
+        }
+        wr_xmm(r, d);
+        break;
+    }
+    case 0x52: case 0x53: { // RSQRTPS / RSQRTSS (52), RCPPS / RCPSS (53)
+        if (p66 || f2) return false;
+        Xmm d = rd_xmm(r);
+        if (f3) {
+            const uint32_t raw = ld32();
+            if (!_ok) return false;
+            float f = 0;
+            memcpy(&f, &raw, 4);
+            d.f32[0] = op == 0x52 ? static_cast<float>(1.0 / sqrt(static_cast<double>(f))) : (1.0f / f);
+        } else {
+            const Xmm s = ld128();
+            if (!_ok) return false;
+            for (uint32_t i = 0; i < 4; ++i)
+                d.f32[i] = op == 0x52 ? static_cast<float>(1.0 / sqrt(static_cast<double>(s.f32[i]))) : (1.0f / s.f32[i]);
         }
         wr_xmm(r, d);
         break;
@@ -533,14 +565,16 @@ bool Interpreter::step_sse(const Insn& in) {
         break;
     }
     case 0x6F: { // MOVQ mm, mm/m64 or MOVDQA (66) / MOVDQU (F3) load
-        const Xmm s = ld128();
+        if (f2) return false;
+        const Xmm s = ld128(!f3);
         if (!_ok) return false;
         wr_xmm(r, s);
         break;
     }
     case 0x7F: // MOVQ mm/m64, mm or MOVDQA (66) / MOVDQU (F3) store
     case 0xE7: // MOVNTQ / MOVNTDQ
-        st128(rd_xmm(r));
+        if (f2 || (op == 0xE7 && (f3 || !mem))) return false;
+        st128(rd_xmm(r), !f3);
         break;
     case 0xD6: { // MOVQ xmm/m64, xmm (66) / MOVQ2DQ (F3) / MOVDQ2Q (F2)
         if (f3 && !mem) {
@@ -769,7 +803,11 @@ bool Interpreter::step_sse(const Insn& in) {
         else if (op == 0xE4) for (uint32_t i = 0; i < 8; ++i) d.u16[i] = static_cast<uint16_t>((static_cast<uint32_t>(a.u16[i]) * b.u16[i]) >> 16);
         else if (op == 0xE5) for (uint32_t i = 0; i < 8; ++i) d.u16[i] = static_cast<uint16_t>((static_cast<int32_t>(a.i16[i]) * b.i16[i]) >> 16);
         else if (op == 0xF4) for (uint32_t i = 0; i < 2; ++i) d.u64[i] = static_cast<uint64_t>(a.u32[2 * i]) * b.u32[2 * i];
-        else for (uint32_t i = 0; i < 4; ++i) d.i32[i] = static_cast<int32_t>(a.i16[2 * i]) * b.i16[2 * i] + static_cast<int32_t>(a.i16[2 * i + 1]) * b.i16[2 * i + 1];
+        else for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t p0 = static_cast<uint32_t>(static_cast<int32_t>(a.i16[2 * i]) * static_cast<int32_t>(b.i16[2 * i]));
+            const uint32_t p1 = static_cast<uint32_t>(static_cast<int32_t>(a.i16[2 * i + 1]) * static_cast<int32_t>(b.i16[2 * i + 1]));
+            d.u32[i] = p0 + p1;
+        }
         wr_xmm(r, d);
         break;
     }
@@ -823,7 +861,7 @@ bool Interpreter::step_sse(const Insn& in) {
     }
     case 0xF0: { // LDDQU (F2)
         if (!f2 || !mem) return false;
-        const Xmm s = ld128();
+        const Xmm s = ld128(false);
         if (!_ok) return false;
         wr_xmm(r, s);
         break;
@@ -879,6 +917,12 @@ bool Interpreter::step_sse_38(const Insn& in) {
             return x;
         }
         const uint64_t va = linear(in.seg, offset(in), 16, false);
+        if (!_ok) return x;
+        if ((va & 15u) != 0) {
+            _ok = false;
+            raise_fault(kVecGp, true, 0);
+            return x;
+        }
         const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
         x.u64[0] = load(va, 8), x.u64[1] = load(va2, 8);
         return x;
@@ -1138,6 +1182,12 @@ bool Interpreter::step_sse_3a(const Insn& in) {
             return x;
         }
         const uint64_t va = linear(in.seg, offset(in), 16, false);
+        if (!_ok) return x;
+        if ((va & 15u) != 0) {
+            _ok = false;
+            raise_fault(kVecGp, true, 0);
+            return x;
+        }
         const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
         x.u64[0] = load(va, 8), x.u64[1] = load(va2, 8);
         return x;

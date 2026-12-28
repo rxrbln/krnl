@@ -62,7 +62,9 @@ public:
         data = 0;
     }
     template <class T> void put(T v) {
-        for (size_t i = 0; i < sizeof(T); ++i) bytes.push_back(static_cast<uint8_t>(static_cast<uint64_t>(v) >> i * 8u));
+        uint8_t b[sizeof(T)];
+        for (size_t i = 0; i < sizeof(T); ++i) b[i] = static_cast<uint8_t>(static_cast<uint64_t>(v) >> i * 8u);
+        bytes.insert(bytes.end(), b, b + sizeof(T));
     }
     void text(std::string_view s) {
         put(static_cast<uint16_t>(s.size()));
@@ -116,13 +118,24 @@ int Virtio9p::replace(uint32_t number, const Fid& fid) {
     {
         Guard guard(_mutex);
         const auto it = _fids.find(number);
+        const size_t new_dir = fid.file && fid.file->fd < 0 ? fid.file->entries.size() : 0u;
+        const size_t old_dir = (it != _fids.end() && it->second.file && it->second.file->fd < 0) ? it->second.file->entries.size() : 0u;
+        const size_t base_dir = _dir_entries >= old_dir ? _dir_entries - old_dir : 0u;
         if (it != _fids.end()) {
-            old = it->second;
-            it->second = fid;
-            had_old = true;
+            if (new_dir > kMaxTotalDirEntries - base_dir) {
+                error = ENOMEM;
+            } else {
+                old = it->second;
+                it->second = fid;
+                _dir_entries = base_dir + new_dir;
+                had_old = true;
+            }
         } else if (_fids.size() >= kMaxFids) {
             error = EMFILE;
+        } else if (new_dir > kMaxTotalDirEntries - _dir_entries) {
+            error = ENOMEM;
         } else {
+            _dir_entries += new_dir;
             _fids.emplace(number, fid);
         }
     }
@@ -141,6 +154,8 @@ int Virtio9p::clunk(uint32_t number) {
         const auto it = _fids.find(number);
         if (it == _fids.end()) return EBADF;
         fid = it->second;
+        const size_t dir_n = fid.file && fid.file->fd < 0 ? fid.file->entries.size() : 0u;
+        _dir_entries = _dir_entries >= dir_n ? _dir_entries - dir_n : 0u;
         _fids.erase(it);
     }
     _share->forget(fid.id);
@@ -152,6 +167,7 @@ void Virtio9p::clear() {
     {
         Guard guard(_mutex);
         all.swap(_fids);
+        _dir_entries = 0;
     }
     for (const auto& [number, fid] : all) _share->forget(fid.id);
 }
@@ -250,14 +266,19 @@ int Virtio9p::read_directory(const Fid& fid, uint64_t from, uint32_t bytes, Writ
     const size_t start = out.bytes.size();
     out.put(uint32_t{0});
     for (uint64_t i = from; i < entries.size(); ++i) {
-        ShareEntry e = entries[i];
+        const ShareEntry& src = entries[i];
         constexpr size_t kFixed = kP9QidBytes + 8 + 1 + 2;
-        if (out.bytes.size() - start - 4u + kFixed + e.name.size() > bytes) break;
-        if (!e.inode && e.name != "." && e.name != "..") (void)_share->stat_entry(fid.id, e);
-        out.qid(e.mode, 0, e.inode);
+        if (out.bytes.size() - start - 4u + kFixed + src.name.size() > bytes) break;
+        uint32_t ino = src.inode, mode = src.mode;
+        uint8_t dtype = src.type();
+        if (!ino && src.name != "." && src.name != "..") {
+            ShareEntry tmp = src;
+            if (_share->stat_entry(fid.id, tmp) == 0) ino = tmp.inode, mode = tmp.mode, dtype = tmp.type();
+        }
+        out.qid(mode, 0, ino);
         out.put(i + 1u);
-        out.put(e.type());
-        out.text(e.name);
+        out.put(dtype);
+        out.text(src.name);
     }
     wr_le32(out.bytes.data() + start, static_cast<uint32_t>(out.bytes.size() - start - 4u));
     return 0;
@@ -270,9 +291,9 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
     case kP9Tversion: {
         const uint32_t size = in.get<uint32_t>();
         const bool known = in.text() == "9P2000.L";
-        clear();
         constexpr uint32_t kMinMessage = 4096;
         if (!in.ok() || size < kMinMessage) return EINVAL;
+        clear();
         const uint32_t m = size < kMaxMessage ? size : kMaxMessage;
         __atomic_store_n(&_message, m, __ATOMIC_RELAXED);
         out.put(m);
@@ -351,6 +372,9 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         const auto it = _fids.find(number);
         if (it == _fids.end() || it->second.id != fid.id) return EBADF;
         if (it->second.file) return EBUSY;
+        const size_t dir_n = file && file->fd < 0 ? file->entries.size() : 0u;
+        if (dir_n > kMaxTotalDirEntries - _dir_entries) return ENOMEM;
+        _dir_entries += dir_n;
         it->second.file = file;
         return 0;
     }

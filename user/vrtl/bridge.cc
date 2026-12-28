@@ -25,6 +25,10 @@ Bridge::Bridge(Link& link, int fd) : _link(link), _fd(fd) {
 }
 
 Bridge* Bridge::open(Link& link, const char* interface) {
+    if (!interface || !*interface || strchr(interface, '/') || !strcmp(interface, ".") || !strcmp(interface, "..")) {
+        fprintf(stderr, "vrtl: cannot bridge to %s: invalid interface\n", interface ? interface : "");
+        return nullptr;
+    }
     usr::Vec<char> path;
     path.fmt("/dev/net/%s/port", interface);
     path.push(0);
@@ -39,15 +43,18 @@ Bridge* Bridge::open(Link& link, const char* interface) {
     return nullptr;
 }
 
-Bridge::~Bridge() { close(_fd); }
+Bridge::~Bridge() {
+    if (_shm) (void)usr::shm_unmap(_ring, _shm);
+    close(_fd);
+}
 
 int32_t Bridge::transfer(abi::OpCode op, uint32_t bytes) {
     abi::Sqe sq = usr::make_sqe(op, static_cast<uint32_t>(_fd), 0, bytes, 0, 0);
     sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply | abi::kSqeFlagNonBlock;
     sq.aux[0] = _shm;
     sq.offset = op == abi::OpCode::kRead ? kBatch : 0;
-    int32_t r;
-    while ((r = usr::ring_call(_ring, sq)) == abi::kErrAgain) sched_yield();
+    int32_t r = abi::kErrAgain;
+    for (uint32_t tries = 0; tries < 1024u && (r = usr::ring_call(_ring, sq)) == abi::kErrAgain; ++tries) sched_yield();
     return r;
 }
 
@@ -92,7 +99,8 @@ void Bridge::service(const pollfd*& fds, uint64_t) {
     if (!(fds++->revents & POLLIN)) return;
     while (deliver()) {
         const int32_t n = transfer(abi::OpCode::kRead, kBatch);
-        _at = 0, _in = n > 0 ? static_cast<uint32_t>(n) : 0;
+        _at = 0;
+        _in = n > 0 ? (static_cast<uint32_t>(n) <= kBatch ? static_cast<uint32_t>(n) : kBatch) : 0u;
         if (n <= 0) break;
     }
 }

@@ -119,7 +119,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         break;
     case 1: {
         b = (b & 0xFF00u) | ids << 16 | _index << 24; // CLFLUSH size, the CPUs and the ID of this one
-        c &= ~bits(2, 3, 5, 6, 7, 8, 15, 17, 21, 24); // DTES64 MONITOR VMX SMX EST TM2 PDCM PCID x2APIC TSC-deadline
+        c &= ~bits(2, 3, 5, 6, 7, 8, 14, 15, 17, 18, 21, 24); // DTES64 MONITOR VMX SMX EST TM2 xTPR PDCM PCID DCA x2APIC TSC-deadline
         if (!hw_xsave) {
             c &= ~bits(12, 26, 27, 28, 29); // FMA XSAVE OSXSAVE AVX F16C
         } else {
@@ -226,45 +226,73 @@ void Cpu::cpuid_io(abi::x86::VmRegs& g) const {
 
 bool Cpu::msr_io(uint32_t index, bool read, uint64_t& v, abi::x86::VmRegs& g) {
     if (_machine.has_apic() && (_lapic.msr(index, read, v) || _machine.clock().msr(_vm, index, read, v))) return true;
+    auto is_canonical = [](uint64_t addr) { return static_cast<int64_t>(addr << 16) >> 16 == static_cast<int64_t>(addr); };
+    auto valid_pat = [](uint64_t pat) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint8_t mt = static_cast<uint8_t>((pat >> (i * 8u)) & 0xFFu);
+            if (mt != 0 && mt != 1 && (mt < 4 || mt > 7)) return false;
+        }
+        return true;
+    };
     auto rw = [&](uint64_t& reg) {
         if (read) v = reg;
         else reg = v;
+        return true;
+    };
+    auto rw_canon = [&](uint64_t& reg) {
+        if (read) return v = reg, true;
+        if (!is_canonical(v)) return false;
+        reg = v;
+        return true;
+    };
+    auto rw_lo32 = [&](uint64_t& reg) {
+        if (read) return v = reg, true;
+        if (v >> 32) return false;
+        reg = v;
         return true;
     };
     switch (index) {
     case kMsrEfer:
         if (read) return v = g.efer, true;
         if (v & ~(kEferSce | kEferLma | (_vm.caps().caps & abi::kVmCapLong64 ? kEferLme : 0u) | (_vm.caps().caps & abi::kVmCapNestedPaging ? kEferNxe : 0u))) return false;
+        if ((g.cr0 & kCr0Pg) && ((v ^ g.efer) & kEferLme)) return false; // cannot toggle LME while paging is enabled
         g.efer = (v & ~kEferLma) | ((g.cr0 & kCr0Pg) && (v & kEferLme) ? kEferLma : 0u);
         return true;
     case kMsrStar: return rw(_star);
-    case kMsrLstar: return rw(_lstar);
-    case kMsrCstar: return rw(_cstar);
-    case kMsrSfmask: return rw(_sfmask);
-    case kMsrFsBase: return rw(g.fs.base);
-    case kMsrGsBase: return rw(g.gs.base);
-    case kMsrKernelGsBase: return rw(_interpreter.state().kernel_gs_base);
-    case kMsrTscAux: return rw(_tsc_aux);
-    case kMsrPat: return rw(_pat);
+    case kMsrLstar: return rw_canon(_lstar);
+    case kMsrCstar: return rw_canon(_cstar);
+    case kMsrSfmask: return rw_lo32(_sfmask);
+    case kMsrFsBase: return rw_canon(g.fs.base);
+    case kMsrGsBase: return rw_canon(g.gs.base);
+    case kMsrKernelGsBase: return rw_canon(_interpreter.state().kernel_gs_base);
+    case kMsrTscAux: return rw_lo32(_tsc_aux);
+    case kMsrPat:
+        if (read) return v = _pat, true;
+        if (!valid_pat(v)) return false;
+        _pat = v;
+        return true;
     case kMsrSysenterCs: return rw(_sysenter_cs);
-    case kMsrSysenterEsp: return rw(_sysenter_esp);
-    case kMsrSysenterEip: return rw(_sysenter_eip);
+    case kMsrSysenterEsp: return rw_canon(_sysenter_esp);
+    case kMsrSysenterEip: return rw_canon(_sysenter_eip);
     case kMsrTsc:
         if (read) v = rdtsc();
         return true;
     case kMsrApicBase: // no local APIC
-        if (read) v = 0;
-        return true;
+        if (read) return v = 0, true;
+        return (v & 0x2FFu) == 0 && (v >> 52) == 0;
     case kMsrFeatureControl:
-        if (read) v = 1;
+        if (!read) return false; // locked (bit 0 = 1)
+        v = 1;
         return true;
     case kMsrPredCmd:
+        return !read; // write-only (IBPB)
     case kMsrBiosSignId:
     case kMsrAmdNbConfig: // Linux sets a bit for each CPU
         if (read) v = 0;
         return true;
     case kMsrArchCapabilities:
-        if (read) v = kArchCapNoPageSizeMc;
+        if (!read) return false; // read-only
+        v = kArchCapNoPageSizeMc;
         return true;
     case kMsrMiscEnable: return rw(_misc_enable);
     default:

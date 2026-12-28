@@ -281,6 +281,7 @@ void Share::detach(Id directory, std::string_view name) {
     n.gone = true;
     if (n.dir_fd && n.dir_fd->owned) n.dir_fd.reset(), --_cached_dirs;
     _names.erase(it);
+    __atomic_add_fetch(&_gen, 1u, __ATOMIC_RELEASE);
 }
 
 int Share::look(Id id, const std::string& path, struct stat& st) const {
@@ -478,11 +479,11 @@ int Share::open(Id id, int flags, ShareFilePtr& file) {
         parent_id = it->second.parent;
         leaf = it->second.name;
     }
-    file = std::make_shared<ShareFile>();
+    ShareFilePtr f = std::make_shared<ShareFile>();
     if (kind == S_IFDIR) {
         if ((flags & O_ACCMODE) != O_RDONLY) return EISDIR;
 #if defined(__linux__)
-        return list(id, {}, file->entries);
+        if (const int error = list(id, {}, f->entries)) return error;
 #else
         struct stat st{};
         std::string path;
@@ -490,8 +491,10 @@ int Share::open(Id id, int flags, ShareFilePtr& file) {
         if (const int error = verify_no_symlinks(path, false)) return error;
         if (const int error = look(id, path, st)) return error;
         if (!S_ISDIR(st.st_mode)) return ENOTDIR;
-        return list(id, path, file->entries);
+        if (const int error = list(id, path, f->entries)) return error;
 #endif
+        file = std::move(f);
+        return 0;
     }
     if (kind != S_IFREG) return kind == S_IFLNK ? ENOENT : EOPNOTSUPP;
     const bool trunc = (flags & O_TRUNC) != 0;
@@ -502,7 +505,8 @@ int Share::open(Id id, int flags, ShareFilePtr& file) {
         close(fd);
         return err;
     }
-    file->fd = fd;
+    f->fd = fd;
+    file = std::move(f);
     opened(id, file);
     return 0;
 }
@@ -711,6 +715,7 @@ int Share::rename(Id from, std::string_view name, Id to, std::string_view new_na
         const auto parent = _nodes.find(to);
         if (parent == _nodes.end()) { // forgotten meanwhile
             n.gone = true;
+            if (n.dir_fd && n.dir_fd->owned) n.dir_fd.reset(), --_cached_dirs;
             return 0;
         }
         ++parent->second.child_refs;
@@ -805,7 +810,8 @@ int64_t ShareFile::transfer(const Chain& chain, bool in, size_t from, size_t n, 
     auto flush = [&]() -> bool {
         ssize_t r;
         do {
-            r = in ? preadv(fd, iov, count, static_cast<off_t>(at + done)) : pwritev(fd, iov, count, static_cast<off_t>(at + done));
+            if (count == 1) r = in ? pread(fd, iov[0].iov_base, iov[0].iov_len, static_cast<off_t>(at + done)) : pwrite(fd, iov[0].iov_base, iov[0].iov_len, static_cast<off_t>(at + done));
+            else r = in ? preadv(fd, iov, count, static_cast<off_t>(at + done)) : pwritev(fd, iov, count, static_cast<off_t>(at + done));
         } while (r < 0 && errno == EINTR);
         const size_t expected = queued;
         count = 0, queued = 0;

@@ -59,9 +59,10 @@ private:
     uint32_t _message = kMaxMessage;
     Mutex _mutex;
     std::unordered_map<uint32_t, Fid> _fids;
+    size_t _dir_entries = 0;
 
     static constexpr uint32_t kMaxMessage = 512 * 1024;
-    static constexpr size_t kMaxFids = 1024;
+    static constexpr size_t kMaxFids = 1024, kMaxTotalDirEntries = 131072u;
 };
 
 } // namespace vrtl

@@ -843,6 +843,7 @@ private:
     uint32_t _dd_primary = 0;
     uint32_t _dd_palette = 0;
     uint64_t _last_present_ns = 0;
+    std::vector<uint32_t> _dd_lut565;
 };
 
 } // namespace vrtl

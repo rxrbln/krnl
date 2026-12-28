@@ -193,8 +193,8 @@ void VirtioSound::release(Stream& s) {
 void VirtioSound::finish(Buffer& b, uint32_t status, uint32_t latency, bool rx) {
     const VirtioSoundPcmStatus st{status, latency};
     const size_t data_bytes = rx && b.chain.writable() >= sizeof(st) ? b.chain.writable() - sizeof(st) : 0u;
-    (void)b.chain.put(data_bytes, st);
-    give(rx ? kVirtioSoundRx : kVirtioSoundTx, b.chain, data_bytes + sizeof(st));
+    const size_t written = b.chain.put(data_bytes, st) ? data_bytes + sizeof(st) : 0u;
+    give(rx ? kVirtioSoundRx : kVirtioSoundTx, b.chain, written);
 }
 
 void VirtioSound::queue_samples(Chain& chain, uint32_t limit, bool rx) {
@@ -207,8 +207,8 @@ void VirtioSound::queue_samples(Chain& chain, uint32_t limit, bool rx) {
     } else {
         const VirtioSoundPcmStatus st{kVirtioSoundBadMessage, 0};
         const size_t off = rx && chain.writable() >= sizeof(st) ? chain.writable() - sizeof(st) : 0u;
-        (void)chain.put(off, st);
-        give(rx ? kVirtioSoundRx : kVirtioSoundTx, chain, off + sizeof(st));
+        const size_t written = chain.put(off, st) ? off + sizeof(st) : 0u;
+        give(rx ? kVirtioSoundRx : kVirtioSoundTx, chain, written);
     }
 }
 

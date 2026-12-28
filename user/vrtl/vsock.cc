@@ -53,19 +53,37 @@ void Vsock::end(Connection& c) {
     c.readable = c.shuts = c.tells = false;
 }
 
+void Vsock::reap_done() {
+    for (size_t i = 0; i < _connections.size();) {
+        if (_connections[i]->state != Connection::kDone || _connections[i]->reply) {
+            ++i;
+            continue;
+        }
+        _conn_map.erase(conn_key(_connections[i]->guest_port, _connections[i]->host_port));
+        std::swap(_connections[i], _connections.back());
+        _connections.pop_back();
+    }
+}
+
 void Vsock::connect(const VirtioVsockHdr& h) {
+    if (_connections.size() >= kMaxConnections) reap_done();
     if (_connections.size() >= kMaxConnections) return refuse(h);
     std::unique_ptr<Connection> c(new Connection{.guest_port = h.src_port, .host_port = h.dst_port, .state = Connection::kOpen, .reply = kVirtioVsockResponse});
     for (size_t i = 0; i < _services.size() && c->in < 0; ++i) {
         if (_services[i].port != h.dst_port) continue;
         c->in = _services[i].in, c->out = _services[i].out;
         _services.erase(_services.begin() + static_cast<ptrdiff_t>(i));
-        fcntl(c->in, F_SETFL, O_NONBLOCK), fcntl(c->out, F_SETFL, O_NONBLOCK);
+        const int in_fl = fcntl(c->in, F_GETFL, 0);
+        if (in_fl >= 0) fcntl(c->in, F_SETFL, in_fl | O_NONBLOCK);
+        if (c->out != c->in) {
+            const int out_fl = fcntl(c->out, F_GETFL, 0);
+            if (out_fl >= 0) fcntl(c->out, F_SETFL, out_fl | O_NONBLOCK);
+        }
     }
     if (c->in < 0) {
         bool allowed = _connects;
         for (const PublishedPort& p : _ports) allowed |= p.host == h.dst_port && (p.address == 0 || p.address == kLoopback);
-        if (!allowed || h.dst_port > 0xFFFF) return refuse(h);
+        if (!allowed || !h.dst_port || h.dst_port > 0xFFFF) return refuse(h);
         c->in = c->out = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         const sockaddr_in a = address(kLoopback, static_cast<uint16_t>(h.dst_port));
         if (c->in < 0) return refuse(h);
@@ -87,9 +105,12 @@ void Vsock::close_out(Connection& c) {
 // Writes what the host takes.
 void Vsock::drain(Connection& c) {
     while (c.data.size() && c.out >= 0) {
-        const ssize_t n = write(c.out, c.data.data(), c.data.size());
+        ssize_t n;
+        do {
+            n = write(c.out, c.data.data(), c.data.size());
+        } while (n < 0 && errno == EINTR);
         if (n <= 0) {
-            if (n < 0 && errno == EAGAIN) return;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
             return end(c);
         }
         c.data.consume(static_cast<size_t>(n));
@@ -124,7 +145,7 @@ void Vsock::input(const VirtioVsockHdr& h, const Chain& chain) {
         if (h.flags & kVirtioVsockNoSend) c->guest_sends = false;
         return drain(*c);
     case kVirtioVsockData:
-        if (c->state != Connection::kOpen || !c->guest_sends || h.len > chain.readable() - sizeof(h) || c->data.size() + h.len > kBuffer) return end(*c);
+        if (c->state != Connection::kOpen || !c->guest_sends || h.len > chain.readable() - sizeof(h) || h.len > kBuffer || c->data.size() > kBuffer - h.len) return end(*c);
         if (!chain.each(false, sizeof(h), h.len, [&](const uint8_t* p, size_t n) { return c->data.append(p, n); })) return end(*c);
         return drain(*c);
     case kVirtioVsockCreditRequest: c->tells = true; return;
@@ -149,9 +170,12 @@ size_t Vsock::put_data(Chain& chain, Connection& c) {
     size_t done = 0;
     bool ended = false;
     chain.each(true, sizeof(VirtioVsockHdr), room < credit ? room : credit, [&](uint8_t* p, size_t n) {
-        const ssize_t r = read(c.in, p, n);
+        ssize_t r;
+        do {
+            r = read(c.in, p, n);
+        } while (r < 0 && errno == EINTR);
         if (r > 0) done += static_cast<size_t>(r);
-        else c.readable = false, ended = r == 0 || errno != EAGAIN;
+        else c.readable = false, ended = r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
         return r == static_cast<ssize_t>(n);
     });
     if (ended) {
@@ -210,15 +234,7 @@ void Vsock::reset() {
 }
 
 void Vsock::add_fds(usr::Vec<pollfd>& fds) {
-    for (size_t i = 0; i < _connections.size();) {
-        if (_connections[i]->state != Connection::kDone || _connections[i]->reply) {
-            ++i;
-            continue;
-        }
-        _conn_map.erase(conn_key(_connections[i]->guest_port, _connections[i]->host_port));
-        std::swap(_connections[i], _connections.back());
-        _connections.pop_back();
-    }
+    reap_done();
     for (const PublishedPort& p : _ports) fds.push({p.fd, POLLIN, 0});
     for (const auto& c : _connections) {
         const bool writes = c->state == Connection::kConnecting || c->data.size();
@@ -252,8 +268,9 @@ void Vsock::service(const pollfd* fds) {
                 close(fd);
                 continue;
             }
-            do ++_next_port; // above those that services of the host have
-            while (_next_port <= 0xFFFF || find(_ports[i].guest, _next_port));
+            do {
+                if (++_next_port <= 0xFFFFu) _next_port = 0x10000u; // above those that services of the host have
+            } while (find(_ports[i].guest, _next_port));
             add_connection(std::unique_ptr<Connection>(new Connection{.guest_port = _ports[i].guest, .host_port = _next_port, .in = fd, .out = fd, .state = Connection::kAsked, .reply = kVirtioVsockRequest}));
         }
     }

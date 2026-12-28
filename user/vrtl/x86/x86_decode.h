@@ -42,7 +42,12 @@ struct Insn {
     bool operator==(const Insn&) const = default;
 };
 
-constexpr int64_t extend(uint64_t v, uint32_t bytes) { return static_cast<int64_t>(v << (64u - bytes * 8u)) >> (64u - bytes * 8u); }
+constexpr int64_t extend(uint64_t v, uint32_t bytes) {
+    if (!bytes) return 0;
+    if (bytes >= 8u) return static_cast<int64_t>(v);
+    const uint32_t unused = 64u - bytes * 8u;
+    return static_cast<int64_t>(v << unused) >> unused;
+}
 
 // Decodes the instruction in the n bytes at p of code with addresses of mode (2, 4 or 8) bytes.
 // False if they are too few or it is none of those that the interpreter knows.

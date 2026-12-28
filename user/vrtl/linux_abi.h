@@ -127,8 +127,8 @@ private:
     int64_t sys_bind_connect(bool is_connect, int gfd, uint64_t addr_va, uint32_t addrlen);
     int64_t sys_listen(int gfd, int backlog);
     int64_t sys_accept4(int gfd, uint64_t addr_va, uint64_t len_va, int flags);
-    int64_t sys_sendto(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint32_t addrlen);
-    int64_t sys_recvfrom(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint64_t len_va);
+    int64_t sys_sendto(int gfd, uint64_t buf_va, uint64_t len, int flags, uint64_t addr_va, uint32_t addrlen);
+    int64_t sys_recvfrom(int gfd, uint64_t buf_va, uint64_t len, int flags, uint64_t addr_va, uint64_t len_va);
     int64_t sys_sendmsg(int gfd, uint64_t msg_va, int flags);
     int64_t sys_recvmsg(int gfd, uint64_t msg_va, int flags);
     int64_t sys_shutdown(int gfd, int how);
@@ -160,9 +160,9 @@ private:
     int64_t sys_readv_writev(bool write, int fd, uint64_t iov_va, int cnt);
     int64_t sys_clock_get(bool res, uint64_t clk, uint64_t out_va, bool time64);
     int64_t sys_statx(int32_t dfd, uint64_t path_va, uint32_t flags, uint64_t out_va);
-    int64_t sys_getrandom(uint64_t buf_va, size_t len);
+    int64_t sys_getrandom(uint64_t buf_va, uint64_t len);
     int64_t sys_uname(uint64_t buf_va, const char* machine_name);
-    int64_t sys_readlinkat(int32_t dfd, uint64_t path_va, uint64_t buf_va, size_t len);
+    int64_t sys_readlinkat(int32_t dfd, uint64_t path_va, uint64_t buf_va, uint64_t len);
 
     LinuxArch _arch = LinuxArch::kNone;
     std::string _sysroot{};

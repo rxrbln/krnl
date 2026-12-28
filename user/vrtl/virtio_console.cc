@@ -60,7 +60,7 @@ bool VirtioConsole::drain_rx_locked(Virtqueue& q) {
     } while (_rx_len && popped < limit && running() && q.ask(_vm, true));
     if (popped) {
         q.publish(_vm);
-        interrupt(kRx);
+        if (running()) interrupt(kRx);
     }
     if (_rx_len && running()) (void)q.ask(_vm, true);
     return popped != 0;
@@ -99,7 +99,7 @@ bool VirtioConsole::push_input(const uint8_t* p, size_t n) {
     }
     if (popped) {
         q.publish(_vm);
-        interrupt(kRx);
+        if (running()) interrupt(kRx);
     }
     if (offset == 0) {
         if (running()) (void)q.ask(_vm, true);
@@ -131,7 +131,7 @@ void VirtioConsole::drain_tx() {
         }
         if (popped) {
             q.publish(_vm);
-            interrupt(kTx);
+            if (running()) interrupt(kTx);
         }
         if (running()) (void)q.ask(_vm, true);
     }

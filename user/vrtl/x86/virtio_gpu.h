@@ -27,7 +27,7 @@ public:
 
 private:
     static constexpr uint32_t kWidth = 1024, kHeight = 768, kMaxSide = 8192;
-    static constexpr size_t kMaxResources = 256, kMaxPixelBytes = 128u << 20;
+    static constexpr size_t kMaxResources = 256, kMaxPixelBytes = 128u << 20, kMaxBackingEntries = 65536u;
     static constexpr uint64_t kFrameNs = 1'000'000'000 / 60;
 
     struct Resource {
@@ -56,7 +56,6 @@ private:
     uint32_t transfer(const hw::VgpuTransferToHost2d& t);
     uint32_t set_scanout(const hw::VgpuSetScanout& s);
     void cursor(const Chain& chain);
-    bool read_backing(const Resource& r, uint64_t at, void* to, size_t n);
     Resource* resource(uint32_t id);
     void mark_dirty(uint32_t y0, uint32_t y1);
     void mark_dirty_all() { _dirty = true, _dirty_all = true; }
@@ -74,7 +73,7 @@ private:
     Board* _board = nullptr;
     VirtioInput* _input = nullptr;
     std::unordered_map<uint32_t, Resource> _resources;
-    size_t _pixel_bytes = 0;
+    size_t _pixel_bytes = 0, _backing_entries = 0;
     uint32_t _scanout = 0; // the resource it shows, 0: none
     hw::VgpuRect _view{};
     Cursor _cursor;
@@ -85,7 +84,6 @@ private:
     bool _last_cur_shown = false;
     uint64_t _next_frame = 0;
     int32_t _pointer[2] = {-1, -1}; // where it was in the window
-    std::vector<uint32_t> _row;
     bool _stopping = false;
 };
 

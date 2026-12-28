@@ -135,7 +135,10 @@ void Machine::run_alone() {
         uint64_t until = 0;
         if (tick(now, until)) {
             if (!r.exit.irq_ready || (r.event & abi::x86::kVmEventValid)) r.flags |= abi::x86::kVmRunIrqWindow;
-            else if (const uint32_t vector = static_cast<uint32_t>(pic_ack()); !cpu.interrupt(r, vector)) r.event = abi::x86::kVmEventIrq | vector;
+            else if (const int32_t vec = pic_ack(); vec >= 0) {
+                const uint32_t vector = static_cast<uint32_t>(vec);
+                if (!cpu.interrupt(r, vector)) r.event = abi::x86::kVmEventIrq | vector;
+            }
         }
         until = min(until, min(next_input, _next_frame));
         // On HW ring-3 (user32) with interrupts off, the CPU would not tell about a POPF that opens them.
@@ -146,7 +149,12 @@ void Machine::run_alone() {
                 continue;
             }
         }
-        r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
+        if (until > now) {
+            const uint64_t us = (until - now) / 1000u + 1u;
+            r.limit_us = us > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
+        } else {
+            r.limit_us = 1u;
+        }
         if (!cpu.run(r)) return stop(Stop::kError);
         r.flags = 0;
         r.event = 0;

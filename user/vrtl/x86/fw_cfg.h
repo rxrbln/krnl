@@ -37,7 +37,7 @@ private:
     std::vector<File> _files;
     std::vector<uint8_t> _dir;
     uint16_t _sel = 0;
-    uint32_t _offset = 0;
+    uint64_t _offset = 0;
     uint64_t _dma_addr = 0;
     uint64_t _ram_size = 0;
     uint16_t _cpus = 1;

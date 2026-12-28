@@ -132,8 +132,10 @@ uint16_t Dpmi::translate(abi::x86::VmRegs& g) {
         }
         return kNoCallback;
     case 0x04: {
-        const uint32_t i = ((g.rdx & 0xFFFFu) - real(kFirstCallback)) / kDpmiStub;
-        if ((g.rcx & 0xFFFFu) != kRom || i >= kDpmiCallbacks || !_callbacks[i].code.selector) return kBadAddress;
+        const uint32_t off = g.rdx & 0xFFFFu, base_off = real(kFirstCallback);
+        if ((g.rcx & 0xFFFFu) != kRom || off < base_off || ((off - base_off) % kDpmiStub) != 0) return kBadAddress;
+        const uint32_t i = (off - base_off) / kDpmiStub;
+        if (i >= kDpmiCallbacks || !_callbacks[i].code.selector) return kBadAddress;
         _callbacks[i].code = {};
         return 0;
     }

@@ -188,7 +188,8 @@ bool decode(const uint8_t* p, size_t n, uint8_t mode, Insn& in) {
 
     in.p66 = other_size;
     in.address = code64 ? (other_address ? 4 : 8) : (mode == 4) != other_address ? 4 : 2;
-    const uint8_t wide = rex & 8u || (code64 && (f & kStack) && !other_size) ? 8 : (mode != 2) != other_size ? 4 : 2;
+    const bool force64 = code64 && ((in.op >= 0x70 && in.op < 0x80) || (in.op >= 0xE0 && in.op <= 0xE3) || in.op == 0xEB);
+    const uint8_t wide = (rex & 8u) || force64 || (code64 && (f & kStack) && !other_size) ? 8 : (mode != 2) != other_size ? 4 : 2;
     in.size = f & kByte ? 1 : wide;
     uint32_t immediate = f & kImm8 ? 1 : f & kImm16 ? 2 : f & kImm ? (wide == 8 ? 4 : wide) : f & kImmFull ? wide : 0;
     if (f & kModrm) {
@@ -199,9 +200,9 @@ bool decode(const uint8_t* p, size_t n, uint8_t mode, Insn& in) {
         constexpr uint8_t kSp = 4, kBp = 5;
         if (!segment && (in.base == kSp || in.base == kBp)) in.seg = kSs;
         if ((in.op == 0xF6 || in.op == 0xF7) && (m >> 3 & 7u) < 2) immediate = in.size == 8 ? 4 : in.size;
-        if (in.op == 0xFF && code64 && !other_size) {
+        if (in.op == 0xFF && code64) {
             const uint32_t sub = m >> 3 & 7u;
-            if (sub == 2 || sub == 4 || sub == 6) in.size = 8;
+            if (sub == 2 || sub == 4 || (sub == 6 && !other_size)) in.size = 8;
         }
     } else {
         in.rm = static_cast<uint8_t>((in.op & 7u) | (rex & 1u) << 3); // of the opcodes with a register

@@ -57,10 +57,23 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
             }
             if (width > kMaxWidth) width = kMaxWidth;
         }
+        int prec = -1;
         if (i < fmt.size() && fmt[i] == '.') {
             ++i;
-            if (i < fmt.size() && fmt[i] == '*') { ap += 4u; ++i; }
-            else while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
+            prec = 0;
+            if (i < fmt.size() && fmt[i] == '*') {
+                const int32_t pv = static_cast<int32_t>(w.rd32(ap));
+                ap += 4u;
+                ++i;
+                if (pv < 0) prec = -1;
+                else prec = (pv > static_cast<int32_t>(kMaxOut)) ? static_cast<int>(kMaxOut) : static_cast<int>(pv);
+            } else {
+                while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') {
+                    if (prec < static_cast<int>(kMaxOut)) prec = prec * 10 + (fmt[i] - '0');
+                    ++i;
+                }
+                if (prec > static_cast<int>(kMaxOut)) prec = static_cast<int>(kMaxOut);
+            }
         }
         while (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'I')) ++i;
         if (i >= fmt.size()) break;
@@ -69,7 +82,9 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
         std::string piece;
         if (spec == 's' || spec == 'S') {
             const uint32_t sp = w.rd32(ap); ap += 4u;
-            piece = sp ? w.read_cstr(sp, kMaxOut) : "(null)";
+            const size_t max_len = (prec >= 0) ? static_cast<size_t>(prec) : kMaxOut;
+            piece = sp ? w.read_cstr(sp, max_len) : "(null)";
+            if (prec >= 0 && piece.size() > static_cast<size_t>(prec)) piece.resize(static_cast<size_t>(prec));
         } else if (spec == 'c') {
             piece.push_back(static_cast<char>(w.rd32(ap) & 0xFFu)); ap += 4u;
         } else if (spec == 'd' || spec == 'i') {
@@ -514,11 +529,11 @@ void Win::register_compat() {
 
 uint32_t Win::crt_strupr(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t va = arg(regs, 0);
-    if (!va) return 0;
-    for (uint32_t p = va;; ++p) {
-        const uint8_t c = rd8(p);
+    if (!va || va >= _arena_size) return 0;
+    for (uint32_t i = 0; i < 65536u && va + i < _arena_size; ++i) {
+        const uint8_t c = rd8(va + i);
         if (!c) break;
-        if (c >= 'a' && c <= 'z') wr8(p, static_cast<uint8_t>(c - 'a' + 'A'));
+        if (c >= 'a' && c <= 'z') wr8(va + i, static_cast<uint8_t>(c - 'a' + 'A'));
     }
     return va;
 }
@@ -560,12 +575,13 @@ uint32_t Win::crt_strncmp(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::crt_strpbrk(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t s_va = arg(regs, 0);
     const std::string accept = read_cstr(arg(regs, 1));
-    if (!s_va) return 0u;
-    for (uint32_t p = s_va;; ++p) {
-        const char c = static_cast<char>(rd8(p));
+    if (!s_va || s_va >= _arena_size) return 0u;
+    for (uint32_t i = 0; i < 65536u && s_va + i < _arena_size; ++i) {
+        const char c = static_cast<char>(rd8(s_va + i));
         if (!c) return 0u;
-        if (accept.find(c) != std::string::npos) return p;
+        if (accept.find(c) != std::string::npos) return s_va + i;
     }
+    return 0u;
 }
 
 uint32_t Win::crt_strstr(Machine&, abi::x86::VmRegs& regs) {
@@ -707,8 +723,11 @@ uint32_t Win::k32_mul_div(Machine&, abi::x86::VmRegs& regs) {
     const int64_t c = static_cast<int32_t>(arg(regs, 2));
     if (c == 0) return 0xFFFFFFFFu;
     const int64_t prod = a * b;
-    const int64_t adj = (prod >= 0) ? (c / 2) : -(c / 2);
-    return static_cast<uint32_t>(static_cast<int32_t>((prod + adj) / c));
+    const int64_t half = (c >= 0 ? c : -c) / 2;
+    const int64_t adj = ((prod >= 0) == (c >= 0)) ? half : -half;
+    const int64_t res = (prod + adj) / c;
+    if (res < -2147483648ll || res > 2147483647ll) return 0xFFFFFFFFu;
+    return static_cast<uint32_t>(static_cast<int32_t>(res));
 }
 
 uint32_t Win::k32_get_env_strings_w(Machine&, abi::x86::VmRegs&) {
@@ -824,8 +843,10 @@ uint32_t Win::k32_get_string_type_a(Machine&, abi::x86::VmRegs& regs) {
     int32_t len = static_cast<int32_t>(arg(regs, 3));
     const uint32_t out = arg(regs, 4);
     if (!src || !out) return 0u;
-    const std::string s = read_cstr(src, len >= 0 ? static_cast<size_t>(len) : 4096u);
-    const size_t n = len >= 0 ? static_cast<size_t>(len) : (s.size() + 1u);
+    const size_t req = len >= 0 ? (static_cast<size_t>(len) < 65536u ? static_cast<size_t>(len) : 65536u) : 4096u;
+    const std::string s = read_cstr(src, req);
+    const size_t n = len >= 0 ? req : (s.size() + 1u);
+    if (n > 0 && !gptr(out, static_cast<uint32_t>(n * 2u))) return 0u;
     for (size_t i = 0; i < n; ++i) {
         wr16(out + static_cast<uint32_t>(i) * 2u, ascii_ctype1(i < s.size() ? static_cast<unsigned char>(s[i]) : 0u));
     }
@@ -837,8 +858,10 @@ uint32_t Win::k32_get_string_type_w(Machine&, abi::x86::VmRegs& regs) {
     int32_t len = static_cast<int32_t>(arg(regs, 2));
     const uint32_t out = arg(regs, 3);
     if (!src || !out) return 0u;
-    const std::string s = read_wstr_ascii(src, len >= 0 ? static_cast<size_t>(len) : 2048u);
-    const size_t n = len >= 0 ? static_cast<size_t>(len) : (s.size() + 1u);
+    const size_t req = len >= 0 ? (static_cast<size_t>(len) < 65536u ? static_cast<size_t>(len) : 65536u) : 2048u;
+    const std::string s = read_wstr_ascii(src, req);
+    const size_t n = len >= 0 ? req : (s.size() + 1u);
+    if (n > 0 && !gptr(out, static_cast<uint32_t>(n * 2u))) return 0u;
     for (size_t i = 0; i < n; ++i) {
         wr16(out + static_cast<uint32_t>(i) * 2u, ascii_ctype1(i < s.size() ? static_cast<unsigned char>(s[i]) : 0u));
     }
@@ -1326,7 +1349,7 @@ uint32_t Win::gdi_set_dib_color_table(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hdc = arg(regs, 0), start = arg(regs, 1), count = arg(regs, 2), tbl = arg(regs, 3);
     HandleObj* dc = get_handle(hdc, HandleKind::kDc);
     HandleObj* bmp = (dc && dc->aux1) ? get_handle(dc->aux1, HandleKind::kBitmap) : nullptr;
-    if (!tbl) return 0u;
+    if (!tbl || start >= 256u) return 0u;
     uint32_t set_n = 0;
     for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
         const uint32_t b = rd8(tbl + i * 4u + 0u);
@@ -1491,7 +1514,9 @@ uint32_t Win::u32_load_string_a(Machine&, abi::x86::VmRegs& regs) {
             if (!buf || !cap) return static_cast<uint32_t>(s.size());
             return write_cstr(buf, cap, s);
         }
-        off += static_cast<uint32_t>(slen) * 2u;
+        const uint32_t bytes = static_cast<uint32_t>(slen) * 2u;
+        if (bytes > rsz - off) break;
+        off += bytes;
     }
     return 0u;
 }

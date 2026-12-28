@@ -538,7 +538,8 @@ void Dos::int21() {
         if (!name.empty() && name.back() != '\\' && name.back() != '/') name += '\\';
         const size_t at = name.size();
         uint16_t error = kExists;
-        for (uint32_t n = static_cast<uint32_t>(now_ns() >> 10); error == kExists; ++n) {
+        uint32_t n = static_cast<uint32_t>(now_ns() >> 10);
+        for (uint32_t tries = 0; error == kExists && tries < 4096u; ++n, ++tries) {
             char unique[16];
             snprintf(unique, sizeof(unique), "%08X", static_cast<unsigned>(n));
             name.replace(at, std::string::npos, unique);

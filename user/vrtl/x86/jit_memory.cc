@@ -112,7 +112,8 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     }
     if (_shape.direct & 1u) {
         Block* const in_ram = _b.block();
-        const Value lim = bytes <= 4 ? _direct_end : _b.op(::Op::Sub, _direct_end, _b.c(bytes - 4u));
+        const Value lim = bytes <= 4 ? _direct_end
+                                     : _b.select(is(::Op::LtU, _direct_end, _b.c(bytes - 4u)), _b.c(0), _b.op(::Op::Sub, _direct_end, _b.c(bytes - 4u)));
         _b.br(is(::Op::LtU, va, lim), in_ram, slow, RirBuilder::kLikely);
         _b.bb = in_ram;
         if (write) {
@@ -264,18 +265,18 @@ static bool is_u32(Value v) {
     return false;
 }
 
-static uint32_t max_u8(Value v, bool mode64) {
+static uint32_t max_u8(Value v, bool wide) {
     if (!v) return 0xFFFFFFFFu;
-    if (v->op == ::Op::ZExt) return v->imm == 8 ? 255u : (v->imm >= 32 ? max_u8(v->args[0], mode64) : 0xFFFFFFFFu);
+    if (v->op == ::Op::ZExt) return v->imm == 8 ? 255u : (v->imm >= 32 ? max_u8(v->args[0], wide) : 0xFFFFFFFFu);
     if (v->op == ::Op::And && v->args[1]->op == ::Op::Const) {
         if (static_cast<uint64_t>(v->args[1]->imm) <= 255u) return static_cast<uint32_t>(v->args[1]->imm);
-        return max_u8(v->args[0], mode64);
+        return max_u8(v->args[0], wide);
     }
     if (v->op == ::Op::Load && v->size == 1) return 255u;
     if (v->op == ::Op::ShrL && v->args[1]->op == ::Op::Const) {
         const int64_t sh = v->args[1]->imm;
-        if (sh >= (mode64 ? 56 : 24)) return 255u;
-        if (mode64 && sh >= 24 && is_u32(v->args[0])) return 255u;
+        if (sh >= (wide ? 56 : 24)) return 255u;
+        if (wide && sh >= 24 && is_u32(v->args[0])) return 255u;
     }
     return 0xFFFFFFFFu;
 }
@@ -285,8 +286,8 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
     const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
     const int64_t disp = in.disp;
-    if (!write && _num_hoisted && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
-        const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv, _mode64);
+    if (!write && _num_hoisted && !_env.no_hoist && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
+        const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv, _b.wide);
         if (idx_max <= 255u && in.scale <= 2) {
             const uint32_t need = (idx_max << in.scale) + bytes - 1u;
             for (uint32_t h = 0; h < _num_hoisted; ++h) {

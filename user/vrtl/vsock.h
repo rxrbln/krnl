@@ -49,7 +49,10 @@ private:
     };
     struct Connection {
         ~Connection();
-        size_t credit() const { return peer_buffer - (sent - peer_forwarded); }
+        size_t credit() const {
+            const uint32_t inflight = sent - peer_forwarded;
+            return peer_buffer > inflight ? peer_buffer - inflight : 0u;
+        }
         bool reads() const { return state == kOpen && in >= 0 && !readable && credit(); }
 
         uint32_t guest_port, host_port;
@@ -66,6 +69,7 @@ private:
     static uint64_t conn_key(uint32_t guest_port, uint32_t host_port) { return static_cast<uint64_t>(guest_port) << 32 | host_port; }
     Connection* find(uint32_t guest_port, uint32_t host_port);
     void add_connection(std::unique_ptr<Connection> c);
+    void reap_done();
     void refuse(const hw::VirtioVsockHdr& h);
     void connect(const hw::VirtioVsockHdr& h);
     void end(Connection& c); // with a reset for the guest
@@ -81,7 +85,7 @@ private:
     std::vector<std::unique_ptr<Connection>> _connections;
     std::unordered_map<uint64_t, Connection*> _conn_map;
     std::vector<hw::VirtioVsockHdr> _refused; // packets without a connection
-    uint32_t _next_port = 1024;
+    uint32_t _next_port = 0x10000;
 };
 
 } // namespace vrtl

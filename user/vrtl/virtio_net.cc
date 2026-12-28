@@ -109,16 +109,21 @@ void VirtioNet::control() {
     const uint32_t limit = q.size;
     uint32_t handled = 0;
     do {
+        bool any = false;
         while (handled < limit && running() && q.pop(_vm, chain)) {
             ++handled;
+            any = true;
             struct [[gnu::packed]] {
                 uint8_t type, command;
                 uint16_t pairs;
             } request{};
             const bool ok = accepted(kVirtioNetFMultiQueue) && chain.get(0, request) && request.type == kVirtioNetCtrlMq && request.command == kVirtioNetCtrlMqPairs && request.pairs && request.pairs <= _lane_count;
             if (ok) __atomic_store_n(&_pairs, uint32_t{request.pairs}, __ATOMIC_SEQ_CST);
-            q.push(_vm, chain, chain.put(0, ok ? kVirtioNetCtrlOk : kVirtioNetCtrlError));
-            interrupt(control_queue());
+            q.put(_vm, chain.head(), chain.put(0, ok ? kVirtioNetCtrlOk : kVirtioNetCtrlError));
+        }
+        if (any) {
+            q.publish(_vm);
+            if (running()) interrupt(control_queue());
         }
     } while (handled < limit && running() && q.ask(_vm, true));
 }
@@ -183,7 +188,7 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
         }
         if (any) {
             q.publish(_vm);
-            interrupt(i);
+            if (running()) interrupt(i);
         }
         more = running() && q.ask(_vm, true);
     }
@@ -238,9 +243,9 @@ void VirtioNet::Lane::flush_rx(bool include_current) {
         Guard qg(q.mutex);
         if (sent & (1u << bit)) {
             q.publish(card->_vm);
-            card->interrupt(qi);
+            if (card->running()) card->interrupt(qi);
         }
-        q.ask(card->_vm, true);
+        if (card->running()) (void)q.ask(card->_vm, true);
     }
 }
 
@@ -348,7 +353,8 @@ bool VirtioNet::Lane::room() const {
     if (!card->running()) return false;
     Virtqueue& q = card->receiving(index);
     Guard guard(q.mutex);
-    return q.waiting(card->_vm) != 0;
+    if (!card->running()) return false;
+    return q.waiting(card->_vm) != 0 || q.ask(card->_vm, true);
 }
 
 // Without mergeable buffers the frame has to fit into the first one.
@@ -373,7 +379,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
     };
     for (uint32_t tries = 0; tries < 2u; ++tries) {
         at = head;
-        if (!q.pop(vm, first)) return false;
+        if (!q.pop(vm, first) && (!q.ask(vm, true) || !q.pop(vm, first))) return false;
         if (first.writable() <= head) {
             q.put(vm, first.head(), 0);
             sent_queues |= 1u << (qi / 2u);

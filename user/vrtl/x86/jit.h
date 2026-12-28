@@ -60,6 +60,7 @@ struct Region {
         uint8_t bytes;
         int64_t* value;
         const uint8_t* host;
+        uint64_t gpa;
     };
 
     uint64_t rip = 0, base = 0, last = 0, gpa_page = 0; // the entry, of the code segment, highest address, and physical page
@@ -192,6 +193,7 @@ public:
         set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
         state.budget = budget_val;
+        state.failed = 0;
         state.retry = 0;
         ++_counts.entered;
         return r;

@@ -726,10 +726,12 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
     if (end_y > 4096) end_y = 4096;
     const uint32_t want_w = static_cast<uint32_t>(end_x);
     const uint32_t want_h = static_cast<uint32_t>(end_y);
+    bool full_dirty = false;
     if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
         _pic.width = want_w;
         _pic.height = want_h;
         _pic.pixels.assign(static_cast<size_t>(_pic.width) * _pic.height, 0xFF000000u);
+        full_dirty = true;
     }
 
     // Pre-clip source & destination rects
@@ -804,8 +806,13 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
     if (_allow_window) {
         if (!_window && Window::possible(_vm.ring())) {
             _window = std::make_unique<Window>(_vm.ring(), "vrtl Win32");
+            full_dirty = true;
         }
-        if (_window) _window->show(_pic, false);
+        if (_window) {
+            _window->show(_pic, false,
+                          full_dirty ? 0u : static_cast<uint32_t>(cy0),
+                          full_dirty ? ~0u : static_cast<uint32_t>(cy0 + ch));
+        }
     }
 }
 
@@ -831,10 +838,12 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
     if (end_y > 4096) end_y = 4096;
     const uint32_t want_w = static_cast<uint32_t>(end_x);
     const uint32_t want_h = static_cast<uint32_t>(end_y);
+    bool full_dirty = false;
     if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
         _pic.width = want_w;
         _pic.height = want_h;
         _pic.pixels.assign(static_cast<size_t>(_pic.width) * _pic.height, 0xFF000000u);
+        full_dirty = true;
     }
 
     const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
@@ -896,8 +905,13 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
     if (_allow_window) {
         if (!_window && Window::possible(_vm.ring())) {
             _window = std::make_unique<Window>(_vm.ring(), "vrtl Win32");
+            full_dirty = true;
         }
-        if (_window) _window->show(_pic, false);
+        if (_window) {
+            _window->show(_pic, false,
+                          full_dirty ? 0u : static_cast<uint32_t>(static_cast<int64_t>(dy) + y_start),
+                          full_dirty ? ~0u : static_cast<uint32_t>(static_cast<int64_t>(dy) + y_end));
+        }
     }
 }
 

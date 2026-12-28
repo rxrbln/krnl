@@ -40,6 +40,7 @@ constexpr uint64_t kPage = 1ull << JitState::kPageShift;
 uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes) {
     Interpreter& i = *s->interpreter;
     i._pf_fault = false;
+    s->failed = 0;
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, false);
     if (const Interpreter::Page* const p = i.planes(va, n, false)) {
@@ -57,6 +58,7 @@ uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t
 void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes, uintptr_t v) {
     Interpreter& i = *s->interpreter;
     i._pf_fault = false;
+    s->failed = 0;
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, true);
     if (const Interpreter::Page* const p = i.planes(va, n, true)) {
@@ -65,9 +67,10 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
     }
     // The CPU would run the changed code from the next jump on.
     for (uint32_t done = 0; done < n && i._ok;) {
-        const Interpreter::Page* const p = i.page(va + done, true);
+        const uint64_t cur = i._mode == 8 ? (va + done) : ((va + done) & 0xFFFFFFFFu);
+        const Interpreter::Page* const p = i.page(cur, true);
         if (!p) break;
-        const uint64_t at = (va + done) % kPage;
+        const uint64_t at = cur % kPage;
         const uint32_t chunk = kPage - at < n - done ? static_cast<uint32_t>(kPage - at) : n - done;
         if (p->host) {
             const uint8_t* const src = reinterpret_cast<const uint8_t*>(&v) + done;

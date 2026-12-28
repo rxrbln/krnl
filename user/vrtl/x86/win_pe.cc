@@ -559,6 +559,10 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
         return existing->base;
     }
     if (fd < 0) return 0;
+    if (_modules.size() >= 256u) {
+        ::close(fd);
+        return 0;
+    }
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x80) {
         ::close(fd);
@@ -571,6 +575,7 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
         size_t got = 0;
         while (got < len) {
             const ssize_t n = ::read(fd, dst + got, len - got);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             got += static_cast<size_t>(n);
         }

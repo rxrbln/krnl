@@ -1657,6 +1657,7 @@ void vmx_poll_cpu() {
 void vmx_remote_clear(uint32_t target_cpu, uint64_t vmcs_pa) {
     if (!g_cpu.has(target_cpu) || vmcs_pa == 0) return;
     Cpu& dst = g_cpu[target_cpu];
+    if (!__atomic_load_n(&dst.vmx_active, __ATOMIC_ACQUIRE)) return;
     uint64_t expected = 0;
     while (!__atomic_compare_exchange_n(&dst.vmcs_clear_req, &expected, vmcs_pa, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         expected = 0;
@@ -2639,6 +2640,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
 
     // Restore BSP CPU state, MSRs, FPU/XSAVE, serial, PIC, LAPIC, IOAPIC, HPET, and clocks.
     load_gdt_and_tss(g_cpu[0]);
+    g_cpu[0].tr_truncated = false;
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_cpu_gs(g_cpu[0]);
@@ -2806,9 +2808,29 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
             g_kern_pt0[8] |= kNx;
             asm volatile("invlpg (%0)" : : "r"(uintptr_t{0x8000u}) : "memory");
         }
+        for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+            g_cpu[c].loaded_vmcs_pa = 0;
+            g_cpu[c].vmx_vpids = {};
+            g_cpu[c].svm_asids = {};
+            __atomic_store_n(&g_cpu[c].last_vcpu, nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
+        }
         if (had_vmx) {
             const bool active = g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]));
             __atomic_store_n(&g_cpu[0].vmx_active, active, __ATOMIC_RELEASE);
+            if (!ok && g_ap_entry && g_cpu.count() > 1u) {
+                g_secondary_reset_done = false;
+                for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+                    if (!g_cpu[c].started) continue;
+                    __atomic_store_n(&g_cpu[c].ap_entered, 0u, __ATOMIC_RELEASE);
+                    if (cpu_start(c, g_ap_entry) == nullptr) {
+                        hal::x86::Stopwatch watch(g_hpet);
+                        while (__atomic_load_n(&g_cpu[c].ap_entered, __ATOMIC_ACQUIRE) == 0u && watch.us() < 500000u) {
+                            asm volatile("pause");
+                        }
+                    }
+                }
+            }
         }
         return ok ? 0 : -1;
     }
@@ -2823,6 +2845,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
         __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
     }
     load_gdt_and_tss(g_cpu[0]);
+    g_cpu[0].tr_truncated = false;
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_cpu_gs(g_cpu[0]);
@@ -3646,6 +3669,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     init_tsc_aux(cpu->id);
     init_machine_check(cpu->id);
     cpu->loaded_vmcs_pa = 0;
+    cpu->tr_truncated = false;
     cpu->vmx_vpids = {};
     cpu->svm_asids = {};
     __atomic_store_n(&cpu->last_vcpu, nullptr, __ATOMIC_RELEASE);

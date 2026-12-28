@@ -81,6 +81,7 @@ void Bios::fonts() {
         for (uint32_t i = 0; i < n * height; ++i) vga.set_glyph(bl, first + i / height, i % height, _vm.get<uint8_t>(from + i));
         if (al() < 0x10) return;
         const uint32_t rows = vga.lines() / (vga.crtc(kVgaCrtcMaxScan) & kVgaCrtcDoubleScan ? 2u : 1u) / height; // as many as fit
+        if (!rows) return;
         set_bda(kCharHeight, static_cast<uint16_t>(height));
         set_bda(kLastRow, static_cast<uint8_t>(rows - 1u));
         set_bda(kPageBytes, static_cast<uint16_t>((rows * columns() * 2u + 0xFFu) & ~0xFFu));
@@ -103,7 +104,8 @@ void Bios::fonts() {
     _vm.put((al() == 0x20 ? 0x1F : 0x43) * 4u, at);
     if (al() == 0x20 || !height || text_mode()) return;
     set_bda(kCharHeight, static_cast<uint16_t>(height));
-    set_bda(kLastRow, static_cast<uint8_t>(_height / height - 1u));
+    const uint32_t rows = _height / height;
+    if (rows) set_bda(kLastRow, static_cast<uint8_t>(rows - 1u));
 }
 
 } // namespace vrtl

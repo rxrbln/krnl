@@ -131,7 +131,7 @@ std::string read_dlg_sz_or_ord(const Win& w, uint32_t base, uint32_t& off, uint3
         const uint16_t ch = w.rd16(base + off);
         off += 2u;
         if (ch == 0u) break;
-        out.push_back(static_cast<char>(ch & 0xFFu));
+        if (out.size() < 4096u) out.push_back(static_cast<char>(ch & 0xFFu));
     }
     return out;
 }
@@ -160,6 +160,7 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
     std::string rname;
     uint32_t nid = 0;
     if (tmpl_arg < 0x10000u) nid = tmpl_arg; else rname = read_cstr(tmpl_arg);
+    if (_dlg_stack.size() >= 16u) return 0xFFFFFFFFu;
     uint32_t rsz = 0;
     const uint32_t rva = find_pe_resource(hinst, 5u /* RT_DIALOG */, {}, nid, rname, rsz);
     if (!rva || rsz < 18u) {
@@ -176,10 +177,11 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
     uint32_t off = 0;
     const uint16_t sig0 = rd16(rva + 0u), sig1 = rd16(rva + 2u);
     const bool is_ex = (sig0 == 1u && sig1 == 0xFFFFu);
+    if (is_ex && rsz < 26u) return 0xFFFFFFFFu;
     uint32_t style = 0;
     uint16_t n_items = 0;
     int16_t dx = 0, dy = 0, dcx = 240, dcy = 160;
-    if (is_ex && rsz >= 26u) {
+    if (is_ex) {
         style   = rd32(rva + 12u);
         n_items = rd16(rva + 16u);
         dx  = static_cast<int16_t>(rd16(rva + 18u));
@@ -235,8 +237,10 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
     // Parse all DLGITEMTEMPLATE controls (capped to prevent handle exhaustion)
     if (n_items > 256u) n_items = 256u;
     for (uint16_t i = 0; i < n_items; ++i) {
+        if (off > rsz || (off + 3u) < off) break;
         off = (off + 3u) & ~3u; // DWORD-aligned
-        if (off + (is_ex ? 24u : 18u) > rsz) break;
+        const uint32_t item_hdr = is_ex ? 24u : 18u;
+        if (off > rsz || rsz - off < item_hdr) break;
         DlgCtrl c;
         if (is_ex) {
             c.style = rd32(rva + off + 8u);
@@ -415,7 +419,7 @@ uint32_t Win::u32_message_box_a(Machine&, abi::x86::VmRegs& regs) {
 
     const uint32_t btn_type = utype & 0x0Fu;
     const uint32_t headless_ret = (btn_type == 3u || btn_type == 4u) ? 6u /* IDYES */ : 1u /* IDOK */;
-    if (!_allow_window || (!_window && !Window::possible(_vm.ring()))) {
+    if (_dlg_stack.size() >= 16u || !_allow_window || (!_window && !Window::possible(_vm.ring()))) {
         return headless_ret;
     }
 
@@ -600,7 +604,7 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
                         break;
                     }
                 }
-            } else if (m.wparam == 0x08u && dlg.focus_idx >= 0) { // Backspace
+            } else if (m.wparam == 0x08u && dlg.focus_idx >= 0 && static_cast<size_t>(dlg.focus_idx) < dlg.ctrls.size()) { // Backspace
                 DlgCtrl& c = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)];
                 if (c.atom == 0x0081u && !c.text.empty()) {
                     c.text.pop_back();
@@ -609,7 +613,8 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
                 }
             } else if (m.wparam == 0x0Du) { // Enter -> trigger focused button or IDOK (1)
                 uint32_t cmd_id = 1u, cmd_hwnd = 0u;
-                if (dlg.focus_idx >= 0 && dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].atom == 0x0080u) {
+                if (dlg.focus_idx >= 0 && static_cast<size_t>(dlg.focus_idx) < dlg.ctrls.size() &&
+                    dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].atom == 0x0080u) {
                     cmd_id = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].id;
                     cmd_hwnd = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].hwnd;
                 }
@@ -621,7 +626,7 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
                     dlg.result = cmd_id;
                 }
                 return;
-            } else if (m.msg == kWmKeyDown && dlg.focus_idx >= 0) {
+            } else if (m.msg == kWmKeyDown && dlg.focus_idx >= 0 && static_cast<size_t>(dlg.focus_idx) < dlg.ctrls.size()) {
                 uint32_t ch = m.ch;
                 if (!ch) {
                     if (m.wparam == 0x20u || (m.wparam >= '0' && m.wparam <= '9')) ch = m.wparam;
@@ -638,7 +643,7 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
                     }
                 }
             }
-        } else if (m.msg == kWmChar && dlg.focus_idx >= 0) {
+        } else if (m.msg == kWmChar && dlg.focus_idx >= 0 && static_cast<size_t>(dlg.focus_idx) < dlg.ctrls.size()) {
             DlgCtrl& c = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)];
             if (c.atom == 0x0081u && m.wparam >= 0x20u && m.wparam < 0x7Fu && c.text.size() < c.max_chars) {
                 c.text.push_back(static_cast<char>(m.wparam));
@@ -766,7 +771,10 @@ uint32_t Win::handle_ctrl_msg(DialogState& d, DlgCtrl& c, uint32_t msg, uint32_t
     if (msg == kPbmSetRange32) {
         c.prog_min = static_cast<int32_t>(wp);
         c.prog_max = static_cast<int32_t>(lp);
-        if (c.prog_max <= c.prog_min) c.prog_max = c.prog_min + 100;
+        if (c.prog_max <= c.prog_min) {
+            const int64_t next = static_cast<int64_t>(c.prog_min) + 100;
+            c.prog_max = next > 2147483647ll ? 2147483647 : static_cast<int32_t>(next);
+        }
         d.dirty = true;
         maybe_render_active_dialog(false);
         return 0u;
@@ -780,7 +788,10 @@ uint32_t Win::handle_ctrl_msg(DialogState& d, DlgCtrl& c, uint32_t msg, uint32_t
     }
     if (msg == kPbmDeltaPos) {
         const uint32_t prev = static_cast<uint32_t>(c.prog_pos);
-        c.prog_pos += static_cast<int32_t>(wp);
+        int64_t next = static_cast<int64_t>(c.prog_pos) + static_cast<int32_t>(wp);
+        if (next < -2147483648ll) next = -2147483648ll;
+        if (next > 2147483647ll) next = 2147483647ll;
+        c.prog_pos = static_cast<int32_t>(next);
         d.dirty = true;
         maybe_render_active_dialog(false);
         return prev;
@@ -792,8 +803,8 @@ uint32_t Win::handle_ctrl_msg(DialogState& d, DlgCtrl& c, uint32_t msg, uint32_t
     }
     if (msg == kPbmStepIt) {
         const uint32_t prev = static_cast<uint32_t>(c.prog_pos);
-        c.prog_pos += c.prog_step;
-        if (c.prog_pos > c.prog_max) c.prog_pos = c.prog_min;
+        const int64_t next = static_cast<int64_t>(c.prog_pos) + c.prog_step;
+        c.prog_pos = (next > c.prog_max || next < -2147483648ll) ? c.prog_min : static_cast<int32_t>(next);
         d.dirty = true;
         maybe_render_active_dialog(false);
         return prev;

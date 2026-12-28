@@ -30,7 +30,9 @@ struct ShadowTables {
     uint64_t root = 0; // page directory
 
     // Handles the fault of an access (kWrite, kUser) to va. For kGuestFault error is the code to deliver, for kMmio gpa the address.
-    template <class Memory> Fill fill(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, uint32_t& error, uint64_t& gpa, bool& mmio_write) {
+    // `replaced` becomes true if an already-present shadow PTE was updated (callers with VPID must invalidate `va`).
+    template <class Memory> Fill fill(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, uint32_t& error, uint64_t& gpa, bool& mmio_write, bool& replaced) {
+        replaced = false;
         Page page{va, kWrite | kUser | kDirty | kGlobal, false};
         mmio_write = (access & kWrite) != 0;
         if (g.cr0 & hw::kCr0Pg) {
@@ -41,7 +43,7 @@ struct ShadowTables {
         gpa = page.gpa;
         const uint64_t hpa = m.translate(gpa);
         const bool writable = hpa != 0 && m.writable(gpa);
-        if (hpa == 0 || ((access & kWrite) && !writable)) {
+        if (hpa == 0 || (hpa >> 32) != 0 || ((access & kWrite) && !writable)) {
             mmio_write = (access & kWrite) != 0;
             return Fill::kMmio;
         }
@@ -57,7 +59,9 @@ struct ShadowTables {
         pde |= (is_global ? kHasGlobal : kHasLocal) | (page.large ? kHasLarge : 0u);
         // A clean page stays read-only, so that its first write comes here and sets the guest's dirty bit.
         const uint32_t rights = (page.rights & kUser) | (writable && (page.rights & kDirty) ? page.rights & kWrite : 0u);
-        m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u] = (static_cast<uint32_t>(hpa) & kFrame) | rights | kPresent | kAccessed | kDirty | (is_global ? kShadowGlobal : 0u);
+        uint32_t& pte = m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u];
+        replaced = (pte & kPresent) != 0;
+        pte = (static_cast<uint32_t>(hpa) & kFrame) | rights | kPresent | kAccessed | kDirty | (is_global ? kShadowGlobal : 0u);
         return Fill::kDone;
     }
 

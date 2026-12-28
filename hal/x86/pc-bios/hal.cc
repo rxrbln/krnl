@@ -1810,6 +1810,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
     }
 
     load_gdt_and_tss(g_cpu[0]);
+    g_cpu[0].tr_truncated = false;
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_pat();
@@ -1920,6 +1921,19 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
         const bool ok = cb(ctx, spec);
         g_kern_pd[0] = 0;
         asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+        if (!ok) {
+            for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+                __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
+                g_cpu[c].loaded_vmcs_pa = 0;
+                g_cpu[c].vmx_vpids = {};
+            }
+            if (g_ap_entry && g_cpu.count() > 1u) {
+                g_secondary_reset_done = false;
+                for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+                    if (g_cpu[c].started) (void)cpu_start(c, g_ap_entry);
+                }
+            }
+        }
         return ok ? 0 : -1;
     }
 
@@ -1927,6 +1941,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
     asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
 
     load_gdt_and_tss(g_cpu[0]);
+    g_cpu[0].tr_truncated = false;
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_pat();
@@ -2208,6 +2223,9 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     asm volatile("fninit" ::: "memory");
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
+    cpu->tr_truncated = false;
+    cpu->fpu_vm = nullptr;
+    __atomic_store_n(&cpu->fpu_flush_req, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&cpu->vmx_active, false, __ATOMIC_RELEASE);
     cpu->loaded_vmcs_pa = 0;
     cpu->vmx_vpids = {};
@@ -2409,13 +2427,15 @@ struct Vm86Memory { // for Vm86Monitor
         const uintptr_t page = pte && (*pte & rights) == rights ? phys_ptr(*pte & ~0xFFFu) : 0u;
         return page ? reinterpret_cast<uint8_t*>(page) + (gpa & 0xFFFu) : nullptr;
     }
+    const uint8_t* map_read(uint32_t gpa) const { return at(gpa, kPteP); }
+    uint8_t* map_write(uint32_t gpa) const { return at(gpa, kPteP | kPteW); }
     bool read(uint32_t gpa, uint8_t& v) const {
-        const uint8_t* p = at(gpa, kPteP);
+        const uint8_t* p = map_read(gpa);
         if (p) v = *p;
         return p != nullptr;
     }
     bool write(uint32_t gpa, uint8_t v) const {
-        uint8_t* p = at(gpa, kPteP | kPteW);
+        uint8_t* p = map_write(gpa);
         if (p) *p = v;
         return p != nullptr;
     }
@@ -2672,8 +2692,8 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
     uint8_t op = 0;
     uint32_t len = 0;
     if (!read_code(len++, op)) return 0u;
-    if (op == 0xFBu) { // STI
-        vm.vif = true;
+    if (op == 0xFAu || op == 0xFBu) { // CLI / STI
+        vm.vif = (op == 0xFBu);
         vm.regs.eip = (vm.regs.eip + 1u) & (d32 ? ~0u : 0xFFFFu);
         return 1u;
     }
@@ -2969,6 +2989,7 @@ void vmx_poll_cpu() {
 void vmx_remote_clear(uint32_t target_cpu, uint64_t vmcs_pa) {
     if (!g_cpu.has(target_cpu) || vmcs_pa == 0) return;
     Cpu& dst = g_cpu[target_cpu];
+    if (!__atomic_load_n(&dst.vmx_active, __ATOMIC_ACQUIRE)) return;
     uint64_t expected = 0;
     while (!__atomic_compare_exchange_n(&dst.vmcs_clear_req, &expected, vmcs_pa, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         expected = 0;
@@ -3045,10 +3066,16 @@ bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool 
     Vm86Vm* vm86 = vm86_of(vm);
     if (!vm86) {
         const bool zap_on_oom = hpa == 0 && writable;
-        return (hpa == 0 || hpa + pages * 4096ull <= kPhysMapSize) && g_vmx.map(static_cast<IntelVmx::Vm&>(vm), gpa, hpa, pages, writable, zap_on_oom);
+        return (hpa == 0 || (hpa <= kPhysMapSize && pages <= (kPhysMapSize - hpa) / 4096ull)) &&
+               g_vmx.map(static_cast<IntelVmx::Vm&>(vm), gpa, hpa, pages, writable, zap_on_oom);
     }
-    for (uint64_t at = 0; at < pages * 4096ull; at += 4096u)
+    if (pages == 0) return true;
+    if (gpa >= kVmLdt || pages > (kVmLdt - gpa) / 4096ull) return false;
+    if (hpa != 0 && (hpa >= 0x100000000ULL || pages > (0x100000000ULL - hpa) / 4096ull)) return false;
+    for (size_t i = 0; i < pages; ++i) {
+        const uint64_t at = static_cast<uint64_t>(i) * 4096ull;
         if (!vm86_map_page_op(*vm86, gpa + at, hpa ? hpa + at : 0, writable)) return false;
+    }
     return true;
 }
 

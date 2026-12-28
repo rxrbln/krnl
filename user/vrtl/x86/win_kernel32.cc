@@ -1368,9 +1368,12 @@ void Win::load_registry() {
         ::close(fd);
         return;
     }
+    constexpr size_t kMaxRegBytes = 16u << 20;
+    size_t total_bytes = 0;
     for (uint32_t i = 0; i < nkeys; ++i) {
         uint32_t klen = 0, nvals = 0;
-        if (!rd_exact(&klen, 4u) || klen > 1024u) break;
+        if (!rd_exact(&klen, 4u) || klen > 1024u || klen > kMaxRegBytes - total_bytes) break;
+        total_bytes += klen;
         std::string key(klen, '\0');
         if (klen && !rd_exact(key.data(), klen)) break;
         if (!rd_exact(&nvals, 4u) || nvals > 1024u) break;
@@ -1378,10 +1381,12 @@ void Win::load_registry() {
         auto& kmap = _registry[key];
         for (uint32_t j = 0; j < nvals; ++j) {
             uint32_t vlen = 0, vtype = 0, dlen = 0;
-            if (!rd_exact(&vlen, 4u) || vlen > 1024u) { ::close(fd); return; }
+            if (!rd_exact(&vlen, 4u) || vlen > 1024u || vlen > kMaxRegBytes - total_bytes) { ::close(fd); return; }
+            total_bytes += vlen;
             std::string vname(vlen, '\0');
             if (vlen && !rd_exact(vname.data(), vlen)) { ::close(fd); return; }
-            if (!rd_exact(&vtype, 4u) || !rd_exact(&dlen, 4u) || dlen > 65536u) { ::close(fd); return; }
+            if (!rd_exact(&vtype, 4u) || !rd_exact(&dlen, 4u) || dlen > 65536u || dlen > kMaxRegBytes - total_bytes) { ::close(fd); return; }
+            total_bytes += dlen;
             RegValue rv;
             rv.type = vtype;
             rv.data.resize(dlen);

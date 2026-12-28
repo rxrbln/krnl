@@ -25,7 +25,8 @@ bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, 
     if (pages == 0) return true;
     if ((gpa & (kPage - 1u)) != 0 || (hpa & (kPage - 1u)) != 0) return false;
     if ((gpa >> 48) != 0 || pages > (kMaxGpa - gpa) / kPage) return false;
-    if (hpa != 0 && pages > (~uint64_t{0} - hpa) / kPage) return false;
+    const uint64_t max_pa = (bits.address | (kPage - 1u)) + 1ULL;
+    if (hpa != 0 && ((hpa & ~bits.address) != 0 || pages > (max_pa - hpa) / kPage)) return false;
     const uint64_t large_bits = bits.large_leaf ? bits.large_leaf : (bits.leaf | bits.large);
     auto set = [&stale](uint64_t& entry, uint64_t v) {
         stale |= entry != 0 && entry != v;

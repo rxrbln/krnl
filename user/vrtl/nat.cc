@@ -161,9 +161,10 @@ void Nat::ip(const uint8_t* p, size_t n) {
     bool reassembled = false;
     if (offset || more) { // the link keeps their order
         const uint32_t id = static_cast<uint32_t>(rd_be16(p + 4)) << 8 | q.proto;
-        if (!offset) _fragments.clear(), _fragment_id = id;
-        if (id != _fragment_id || offset != _fragments.size() || offset + q.size > 0xFFFFu || !_fragments.append(q.data, q.size)) return _fragments.clear();
-        if (more || q.proto == kTcpProto) return; // TCP keeps to the MTU
+        if (!offset) _fragments.clear(), _fragment_id = id, _fragment_src = q.src, _fragment_dst = q.dst;
+        if (id != _fragment_id || q.src != _fragment_src || q.dst != _fragment_dst || offset != _fragments.size() || offset + q.size > 0xFFFFu || !_fragments.append(q.data, q.size)) return _fragments.clear();
+        if (q.proto == kTcpProto) return _fragments.clear(); // TCP keeps to the MTU
+        if (more) return;
         q.data = _fragments.data(), q.size = _fragments.size();
         reassembled = true;
     }
@@ -386,13 +387,14 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
     constexpr short kPollErr = POLLNVAL;
 #endif
     for (Tcp* c : _tcp) {
+        if (c->state == Tcp::kDead) continue;
         const short events = c->events();
         const short ready = events && fds < end && fds->fd == c->fd ? fds++->revents : static_cast<short>(0);
         if (c->state == Tcp::kConnecting && ready) {
             int error = 0;
             socklen_t size = sizeof(error);
             if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0 || error) tcp_fail(*c);
-            else c->state = Tcp::kSynSent;
+            else c->state = Tcp::kSynSent, c->timer = kNoTime;
             continue;
         }
         if (ready & kPollErr) {

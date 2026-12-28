@@ -155,6 +155,13 @@ void Pflash::write(uint64_t gpa, uint32_t bytes, uint32_t v) {
         return;
     }
     if (_mode == kBufferData) {
+        if (!_buf_remaining || _buf.size() >= kSectorSize) {
+            _buf.clear();
+            _buf_remaining = 0;
+            _status = 0xB0;
+            _mode = kStatus;
+            return;
+        }
         const uint8_t n = static_cast<uint8_t>(bytes <= 4 ? bytes : 4);
         _buf.push_back({off, n, v});
         if (--_buf_remaining == 0) _mode = kBufferConfirm;

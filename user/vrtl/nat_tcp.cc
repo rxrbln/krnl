@@ -106,6 +106,7 @@ bool Nat::open_tcp(const Packet& p) {
     c->rcv = rd_be32(p.data + 4) + 1u;
     c->window = rd_be16(p.data + 14);
     c->read_options(p.data, (p.data[12] >> 4) * 4u);
+    c->timer = _now + 15 * kSecond;
     return true;
 }
 
@@ -119,6 +120,7 @@ void Nat::tcp(const Packet& p) {
     Tcp* c = it != _tcp_map.end() && it->second->state != Tcp::kDead ? it->second : nullptr;
     if (c && c->state == Tcp::kLinger && (flags & (kSyn | kAck)) == kSyn) {
         c->state = Tcp::kDead;
+        c->timer = kNoTime;
         _tcp_map.erase(it);
         c = nullptr; // the port is used again
     }
@@ -129,6 +131,7 @@ void Nat::tcp(const Packet& p) {
     if (flags & kRst) {
         c->close_socket();
         c->state = Tcp::kDead;
+        c->timer = kNoTime;
         _tcp_map.erase(it);
         return;
     }
@@ -256,12 +259,15 @@ void Nat::tcp_fail(Tcp& c) {
     tcp_segment(c, c.nxt, kRst | kAck, nullptr, 0);
     c.close_socket();
     c.state = Tcp::kDead;
+    c.timer = kNoTime;
     unindex_tcp(&c);
 }
 
 void Nat::tcp_timer(Tcp& c) {
     constexpr uint32_t kMaxZeroWindowTries = 64;
     c.timer = kNoTime;
+    if (c.state == Tcp::kDead) return;
+    if (c.state == Tcp::kConnecting) return tcp_fail(c);
     if (c.state == Tcp::kLinger) {
         c.state = Tcp::kDead;
         unindex_tcp(&c);

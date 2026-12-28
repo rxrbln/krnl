@@ -47,7 +47,7 @@ bool Vm::query(abi::VmCaps& caps) {
 }
 
 bool Vm::create_memory(uint64_t bytes, Memory& m) {
-    if (bytes > ~size_t{0}) return false;
+    if (bytes == 0 || bytes > ~size_t{0}) return false;
     const bool lazy = _caps.backend != abi::kVmBackendVm86; // which has no exits for missing pages
     const int32_t shm = usr::shm_create(_ring, static_cast<size_t>(bytes), lazy ? abi::kShmLazy : 0u);
     if (shm <= 0) return false;
@@ -56,27 +56,38 @@ bool Vm::create_memory(uint64_t bytes, Memory& m) {
     return m.host != nullptr;
 }
 
-void Vm::hide(uint64_t gpa) {
-    for (uint32_t i = 0; i < _shown_count; ++i) {
-        if (_shown[i].gpa == gpa) {
-            __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
+void Vm::hide(uint64_t gpa, uint64_t bytes) {
+    if (bytes == 0) return;
+    const uint64_t end = gpa > ~uint64_t{0} - bytes ? ~uint64_t{0} : gpa + bytes;
+    bool removed = false;
+    for (uint32_t i = 0; i < _shown_count;) {
+        const uint64_t sgpa = _shown[i].gpa;
+        const uint64_t send = sgpa + _shown[i].bytes;
+        if (gpa < send && sgpa < end) {
+            if (!removed) {
+                __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                removed = true;
+            }
             for (uint32_t j = i + 1u; j < _shown_count; ++j) {
                 __atomic_store_n(&_shown[j - 1u].gpa, _shown[j].gpa, __ATOMIC_RELAXED);
                 __atomic_store_n(&_shown[j - 1u].bytes, _shown[j].bytes, __ATOMIC_RELAXED);
                 __atomic_store_n(&_shown[j - 1u].host, _shown[j].host, __ATOMIC_RELAXED);
             }
             __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
-            return;
+            continue;
         }
+        ++i;
+    }
+    if (removed) {
+        __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     }
 }
 
 bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes || gpa > ~uint64_t{0} - bytes) return false;
-    hide(gpa);
+    hide(gpa, bytes);
     if (_shown_count >= kMaxShown) return false;
     if (!_software) {
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
@@ -94,9 +105,12 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
 }
 
 bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
-    hide(gpa);
+    if (bytes == 0 || gpa > ~uint64_t{0} - bytes || gpa < _ram_base) return false;
+    hide(gpa, bytes);
     if (!_software) {
-        abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa - _ram_base};
+        uint64_t offset = gpa - _ram_base;
+        if (_ram_base == 0 && _ram_size > kPciHole && gpa >= kHighRam) offset = kPciHole + (gpa - kHighRam);
+        abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = offset};
         if (op(abi::kVmMapMem, &req) != 0) return false;
     }
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
@@ -104,6 +118,7 @@ bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
 }
 
 void Vm::give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes) {
+    if (!p || bytes == 0) return;
     constexpr uint64_t kMaxChunk = 0x40000000ULL; // 1 GiB per kAdvise call to avoid 32-bit truncation
     while (bytes > 0) {
         const uint64_t chunk = bytes > kMaxChunk ? kMaxChunk : bytes;
@@ -177,6 +192,7 @@ bool Vm::set_regs(const abi::x86::VmRegs& r) {
 }
 
 bool Vm::create_software(uint64_t bytes, bool user) {
+    if (bytes == 0) return false;
     usr::ring_init(_ring);
     _software = true;
     _caps = {};
@@ -201,6 +217,7 @@ bool Vm::create_software(uint64_t bytes, bool user) {
 }
 
 bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
+    if (bytes == 0) return false;
     usr::ring_init(_ring);
     if (op(abi::kVmQuery, &_caps) != 0 || _caps.backend == abi::kVmBackendNone) {
         if (base == 0) return create_software(bytes, user);

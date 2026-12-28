@@ -81,7 +81,7 @@ public:
     bool ask(Vm& vm, bool wanted);
     bool wants_irq(Vm& vm); // after push()
     void reset();
-    void invalidate() { _desc_ptr = _avail_ptr = _used_ptr = nullptr, _cached_size = 0; }
+    void invalidate() { _desc_ptr = _avail_ptr = _used_ptr = nullptr, _cached_size = 0, _notify_cached = false; }
 
     mutable Mutex mutex;
     uint64_t desc = 0, avail = 0, used = 0;
@@ -93,6 +93,8 @@ private:
     bool ensure_rings(Vm& vm);
 
     uint16_t _next = 0, _used = 0, _told = 0; // _told: the last index an interrupt told of
+    uint16_t _notify_val = 0;
+    bool _notify_cached = false;
     uint8_t* _desc_ptr = nullptr;
     uint8_t* _avail_ptr = nullptr;
     uint8_t* _used_ptr = nullptr;

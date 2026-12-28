@@ -342,6 +342,8 @@ hal_vmx_vmenter:
 .Lvmx_fail:
     pop %ecx
     xor %eax, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
     jmp .Lvmx_return
 
 hal_vmx_vmexit_entry:

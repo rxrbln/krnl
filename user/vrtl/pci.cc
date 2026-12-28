@@ -36,7 +36,7 @@ PciDevice::PciDevice(const PciId& id, uint32_t ports, uint32_t memory, uint32_t 
 
 uint32_t PciDevice::add_capability(const void* bytes, uint32_t n) {
     const uint32_t at = _next_capability;
-    if (at + n > kConfigBytes) return 0;
+    if (n < 2u || n > kConfigBytes - at) return 0;
     memcpy(_config + at, bytes, n);
     _config[at + 1u] = 0;
     _config[_last_capability ? _last_capability + 1u : abi::kPciRegCapPtr] = static_cast<uint8_t>(at);
@@ -95,7 +95,13 @@ void PciDevice::config_write(uint32_t reg, uint32_t v, uint32_t mask) {
         constexpr uint32_t kWritable = kMsixEnable | kMsixMaskAll;
         const uint32_t next = (old & ~(kWritable << 16)) | (v & kWritable << 16);
         set32(reg, next);
-        __atomic_store_n(&_msix_control, static_cast<uint16_t>((next >> 16) & kWritable), __ATOMIC_SEQ_CST);
+        {
+            Guard guard(_table_mutex);
+            __atomic_add_fetch(&_table_seq, 1u, __ATOMIC_ACQ_REL);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&_msix_control, static_cast<uint16_t>((next >> 16) & kWritable), __ATOMIC_SEQ_CST);
+            __atomic_add_fetch(&_table_seq, 1u, __ATOMIC_RELEASE);
+        }
         send_pending();
         if (_sink) _sink->lines_changed();
     }

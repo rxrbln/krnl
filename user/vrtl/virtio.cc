@@ -173,9 +173,19 @@ void Virtqueue::publish(Vm& vm) {
 bool Virtqueue::ask(Vm& vm, bool wanted) {
     if (!ensure_rings(vm)) return false;
     if (event_idx) {
-        if (wanted) store_at(_used_ptr, kVringEntries + size * sizeof(VirtqUsedElem), _next);
+        const uint16_t target = wanted ? _next : static_cast<uint16_t>(_next - 1u);
+        if (!_notify_cached || _notify_val != target) {
+            store_at(_used_ptr, kVringEntries + size * sizeof(VirtqUsedElem), target);
+            _notify_val = target;
+            _notify_cached = true;
+        }
     } else {
-        store_at(_used_ptr, 0, wanted ? uint16_t{0} : kVringUsedNoNotify);
+        const uint16_t flags = wanted ? uint16_t{0} : kVringUsedNoNotify;
+        if (!_notify_cached || _notify_val != flags) {
+            store_at(_used_ptr, 0, flags);
+            _notify_val = flags;
+            _notify_cached = true;
+        }
     }
     if (!wanted) return false;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -184,8 +194,17 @@ bool Virtqueue::ask(Vm& vm, bool wanted) {
 
 bool Virtqueue::ask_beyond(Vm& vm, uint16_t seen) {
     if (!ensure_rings(vm)) return false;
-    if (event_idx) store_at(_used_ptr, kVringEntries + size * sizeof(VirtqUsedElem), seen);
-    else store_at(_used_ptr, 0, uint16_t{0});
+    if (event_idx) {
+        if (!_notify_cached || _notify_val != seen) {
+            store_at(_used_ptr, kVringEntries + size * sizeof(VirtqUsedElem), seen);
+            _notify_val = seen;
+            _notify_cached = true;
+        }
+    } else if (!_notify_cached || _notify_val != 0u) {
+        store_at(_used_ptr, 0, uint16_t{0});
+        _notify_val = 0u;
+        _notify_cached = true;
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return load_at<uint16_t>(_avail_ptr, kVringIdx) != seen;
 }

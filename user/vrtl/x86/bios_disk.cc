@@ -116,10 +116,12 @@ bool Bios::boot_disk(Machine& machine, uint8_t drive) {
 uint8_t Bios::disk_transfer(const Disk& d, uint64_t sector, uint32_t count, uint32_t at, int how, uint32_t& done) {
     done = 0;
     if (how == 1 && d.read_only) return kProtected;
-    const uint32_t start = at;
+    const uint64_t start = at;
+    uint64_t cur = at;
     uint8_t status = kOk;
-    for (; done < count; ++done, ++sector, at += kSector) {
-        uint8_t* const p = _vm.at(at, kSector);
+    for (; done < count; ++done, ++sector, cur += kSector) {
+        if (cur > ~uint32_t{0} - kSector) { status = kNotFound; break; }
+        uint8_t* const p = _vm.at(cur, kSector);
         if (sector >= d.sectors || !p) { status = kNotFound; break; }
         const off_t where = static_cast<off_t>(sector * kSector);
         if (how == 0 && pread(d.fd, p, kSector, where) != static_cast<ssize_t>(kSector)) { status = kNotFound; break; }

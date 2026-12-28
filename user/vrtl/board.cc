@@ -72,9 +72,10 @@ uint64_t Board::initrd_at(const Image& initrd) const {
 
 bool Board::place(uint64_t end, const Image& initrd, const std::vector<uint8_t>& tree, uint64_t& tree_at) {
     const uint64_t disk = initrd_at(initrd);
+    if (initrd.size > _vm.ram_size() || tree.size() > disk - _vm.ram_base())
+        return fputs("vrtl: the memory is too small for the kernel and its data\n", stderr), false;
     tree_at = (disk - tree.size()) & ~(kMega - 1u);
-    if (initrd.size > _vm.ram_size() || tree.size() > disk - _vm.ram_base() || tree_at < _vm.ram_base() || tree_at < end || !_vm.copy_to(disk, initrd.data, initrd.size) ||
-        !_vm.copy_to(tree_at, tree.data(), tree.size()))
+    if (tree_at < _vm.ram_base() || tree_at < end || !_vm.copy_to(disk, initrd.data, initrd.size) || !_vm.copy_to(tree_at, tree.data(), tree.size()))
         return fputs("vrtl: the memory is too small for the kernel and its data\n", stderr), false;
     return true;
 }

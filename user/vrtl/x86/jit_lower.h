@@ -64,8 +64,11 @@ private:
         Value x87[8]{};
         uint8_t x87_dirty = 0;
         uint8_t x87_delta = 0;
+        uint8_t x87_valid = 0;
+        uint8_t x87_empty = 0;
         AddrCache addrs[kAddrCache]{};
         uint8_t addr_next = 0;
+        bool no_hoist = false;
     };
     struct Place { // of an operand
         bool memory;
@@ -125,6 +128,7 @@ private:
 
     // Flags (jit_flags.cc)
     void set_flags(const Flags& flags) { _env.flags = flags, _env.flags_dirty = true; }
+    void settle_rflags();
     Value top(Value v, uint32_t bytes) { return _b.op(::Op::And, _b.op(::Op::ShrL, v, _b.c(bytes * 8u - 1u)), _b.c(1)); }
     Value is(::Op o, Value a, Value b) { return _b.op(o, a, b); }
     Value carry();

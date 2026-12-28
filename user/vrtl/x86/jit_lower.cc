@@ -45,15 +45,37 @@ void Lowering::flush_flags() {
 }
 
 void Lowering::flush_x87() {
-    if (!_x87_top_slot || (!_env.x87_dirty && !_env.x87_delta)) return;
+    if (!_x87_top_slot || (!_env.x87_dirty && !_env.x87_delta && !_env.x87_valid && !_env.x87_empty)) return;
     const Value top = _b.load(4, _x87_top_slot);
     for (uint32_t s = 0; s < 8; ++s) {
         if (_env.x87_dirty >> s & 1u) _b.fstore(8, x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top), _env.x87[s]);
         _env.x87[s] = nullptr;
     }
+    if (_env.x87_valid || _env.x87_empty) {
+        auto expand = [](uint8_t mask) {
+            uint32_t m16 = 0;
+            for (uint32_t s = 0; s < 8; ++s)
+                if (mask >> s & 1u) m16 |= 3u << (s * 2u);
+            return m16 | (m16 << 16);
+        };
+        const size_t tw_off = offsetof(JitState, x87) + offsetof(X87, tw);
+        const Value sh = _b.op(::Op::Shl, top, _b.c(1));
+        Value tw = kept(2, tw_off);
+        if (_env.x87_valid) {
+            const Value clr = _b.zext(_b.op(::Op::ShrL, _b.zext(_b.op(::Op::Shl, _b.c(expand(_env.x87_valid)), sh), 4), _b.c(16)), 2);
+            tw = _b.op(::Op::And, tw, _b.zext(_b.op(::Op::Not, clr), 2));
+        }
+        if (_env.x87_empty) {
+            const Value set = _b.zext(_b.op(::Op::ShrL, _b.zext(_b.op(::Op::Shl, _b.c(expand(_env.x87_empty)), sh), 4), _b.c(16)), 2);
+            tw = _b.op(::Op::Or, tw, set);
+        }
+        keep(2, tw_off, tw);
+    }
     if (_env.x87_delta) _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(_env.x87_delta)), _b.c(7)));
     _env.x87_dirty = 0;
     _env.x87_delta = 0;
+    _env.x87_valid = 0;
+    _env.x87_empty = 0;
 }
 
 void Lowering::flush(bool keep_flags) {
@@ -335,6 +357,7 @@ void Lowering::step(const JitInsn& n) {
         _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
     }
     _env = Env{};
+    _env.no_hoist = true;
 }
 
 // Where to go on in a block or outside; one with other edges, too, expects everything in the state.
@@ -582,21 +605,25 @@ void Lowering::analyze() {
                 inf.reads = flag_reads_cc(op2 & 15u), uses_flags = true;
             } else if ((op2 & 0xF8u) == 0xC8 && (bytes == 4 || bytes == 8)) { // BSWAP
                 used |= gpr_bit(in.rm, bytes, true), written |= gpr_bit(in.rm, bytes, true);
-            } else if ((op2 == 0xA4 || op2 == 0xAC) && !jn.patched && (bytes == 4 || bytes == 8) && (in.imm & (bytes * 8u - 1u))) { // SHLD/SHRD imm
-                if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
-                used |= gpr_bit(in.reg, bytes, in.rex);
-                inf.writes = kAllFlags, writes_flags = true;
+            } else if ((op2 == 0xA4 || op2 == 0xAC) && !jn.patched && (bytes == 4 || bytes == 8) && ((in.imm & (bytes * 8u - 1u)) || in.mod == 3)) { // SHLD/SHRD imm
+                if (in.imm & (bytes * 8u - 1u)) {
+                    if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
+                    used |= gpr_bit(in.reg, bytes, in.rex);
+                    inf.writes = kAllFlags, writes_flags = true;
+                }
             } else if ((op2 == 0xA5 || op2 == 0xAD) && (bytes == 4 || bytes == 8)) { // SHLD/SHRD CL
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
                 used |= gpr_bit(in.reg, bytes, in.rex) | (1u << 1);
-                inf.conditional_step = true;
-            } else if ((op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || (op2 == 0xBA && !jn.patched)) && in.mod == 3 && (bytes == 2 || bytes == 4 || bytes == 8)) {
+                inf.reads = kAllFlags, uses_flags = true, writes_flags = true;
+            } else if ((op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || (op2 == 0xBA && !jn.patched)) && (bytes == 2 || bytes == 4 || bytes == 8)) {
                 const uint32_t bkind = op2 == 0xBA ? (in.reg & 7u) : ((op2 - 0xA3u) >> 3) + 4u;
                 if (bkind >= 4 && bkind <= 7) {
-                    used |= gpr_bit(in.rm, bytes, in.rex);
+                    if (in.mod == 3) {
+                        used |= gpr_bit(in.rm, bytes, in.rex);
+                        if (bkind > 4) written |= gpr_bit(in.rm, bytes, in.rex);
+                    }
                     if (op2 != 0xBA) used |= gpr_bit(in.reg, bytes, in.rex);
-                    if (bkind > 4) written |= gpr_bit(in.rm, bytes, in.rex);
-                    inf.writes = kCf, writes_flags = true, inf.conditional_step = true;
+                    inf.writes = kCf, writes_flags = true;
                 } else {
                     fallback();
                 }
@@ -654,10 +681,10 @@ void Lowering::analyze() {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
                 written |= gpr_bit(in.reg, bytes, in.rex);
                 inf.writes = kAllFlags, writes_flags = true;
-            } else if ((op2 == 0xBC || op2 == 0xBD) && (bytes == 4 || bytes == 8)) { // BSF/BSR
+            } else if ((op2 == 0xBC || op2 == 0xBD) && (bytes == 2 || bytes == 4 || bytes == 8)) { // BSF/BSR/TZCNT/LZCNT
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
                 used |= gpr_bit(in.reg, bytes, in.rex), written |= gpr_bit(in.reg, bytes, in.rex);
-                inf.conditional_step = true;
+                inf.writes = in.rep == 0xF3 ? kCf : 0, uses_flags = true, writes_flags = true;
             } else {
                 fallback();
             }
@@ -771,6 +798,13 @@ void Lowering::analyze() {
             if (in.mod == 3) fallback();
             else written |= gpr_bit(in.reg, bytes, in.rex);
             break;
+        case 0x8F:
+            if (which || (in.mod != 3 && (in.base == 4 || in.index == 4))) fallback();
+            else {
+                used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+                if (in.mod == 3) written |= gpr_bit(in.rm, bytes, in.rex);
+            }
+            break;
         case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
             if (in.rm != 0) used |= (1u << 0) | gpr_bit(in.rm, bytes, true), written |= (1u << 0) | gpr_bit(in.rm, bytes, true);
             break;
@@ -779,7 +813,7 @@ void Lowering::analyze() {
         case 0x9E: used |= 1u << 0, inf.reads = kOther, inf.writes = kCf, uses_flags = true, writes_flags = true; break;
         case 0x9F: used |= 1u << 0, written |= 1u << 0, inf.reads = kAllFlags, uses_flags = true; break;
         case 0x9C:
-            if (!_mode64) fallback();
+            if (!_mode64 && !(_shape.direct & (16u | 64u))) fallback();
             else used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.reads = kAllFlags, uses_flags = true, inf.retry = true;
             break;
         case 0x9D:
@@ -820,9 +854,9 @@ void Lowering::analyze() {
             const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(in.imm) & smask : 1u;
             if (jn.patched) { fallback(); break; }
             if (by == 0 && in.mod == 3) break;
-            if (which == 0 || which == 1) {
+            if ((which == 0 || which == 1) && by > 0) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
-                inf.conditional_step = true;
+                inf.writes = kCf, writes_flags = true;
                 break;
             }
             if (which < 4 || by == 0 || by >= bytes * 8u) { fallback(); break; }
@@ -834,11 +868,11 @@ void Lowering::analyze() {
             used |= (1u << 0) | (1u << 3), written |= 1u << 0, uses_mem = true, inf.retry = true;
             break;
         case 0xD2: case 0xD3:
-            if (which >= 4 && (bytes == 4 || bytes == 8)) {
+            if (which >= 4) {
                 used |= 1u << 1;
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
                 inf.reads = kAllFlags, uses_flags = true, writes_flags = true;
-            } else if ((which >= 4 && (bytes == 1 || bytes == 2)) || ((which == 0 || which == 1) && (bytes == 4 || bytes == 8))) {
+            } else if ((which == 0 || which == 1) && (bytes == 4 || bytes == 8)) {
                 used |= 1u << 1;
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
                 inf.conditional_step = true;
@@ -849,6 +883,10 @@ void Lowering::analyze() {
         case 0xC6: case 0xC7:
             if (which) fallback();
             else if (in.mod == 3) written |= gpr_bit(in.rm, bytes, in.rex);
+            break;
+        case 0xC8:
+            if (jn.patched || (in.imm & 31u)) fallback();
+            else used |= (1u << 4) | (1u << 5), written |= (1u << 4) | (1u << 5), uses_mem = true, inf.retry = true;
             break;
         case 0xC9:
             used |= 1u << 5, written |= (1u << 4) | (1u << 5), uses_mem = true, inf.retry = true;
@@ -936,18 +974,9 @@ void Lowering::analyze() {
 
     _block_in_live = std::move(in_live);
 
-    // If any conditional_step (ROL/ROR/D2/D3/BSF/BSR) still has live flags, it will fall back to step(),
-    // except non-F3 BSF/BSR fused with a trailing JZ/JNZ whose post-branch flags are dead.
-    auto is_fused_bs = [&](size_t k) -> bool {
-        const Insn& in = _region.insns[k].in;
-        if ((in.op != (kOp0F | 0xBC) && in.op != (kOp0F | 0xBD)) || in.rep == 0xF3 || (in.size != 4 && in.size != 8)) return false;
-        if (k + 1u >= ninsns || _live_flags[k + 1u] != 0) return false;
-        const Insn& nx = _region.insns[k + 1u].in;
-        const uint32_t cc = nx.op & 15u;
-        return region_flow(nx) == Flow::kBranch && (nx.op < 0xE0 || nx.op > 0xE3) && (cc == 4 || cc == 5);
-    };
+    // If any conditional_step (D2/D3 ROL/ROR) still has live flags, it will fall back to step().
     for (size_t k = 0; k < ninsns; ++k) {
-        if (info[k].conditional_step && _live_flags[k] != 0 && !is_fused_bs(k)) {
+        if (info[k].conditional_step && _live_flags[k] != 0) {
             used = written = all_gprs();
             uses_mem = uses_flags = writes_flags = true;
             break;
@@ -1063,7 +1092,7 @@ void Lowering::block(uint32_t i) {
                                                             : _b.op(::Op::Sub, _b.c(bits - 1u), _b.op(::Op::Clz, v, bits));
                 set_reg(n.in.reg, gpr_bytes(), _b.select(nz, _b.zext(bit, bytes), gpr(n.in.reg)), true);
                 if (joins(b.taken) || joins(b.next)) flush(false);
-                const uint32_t cost = b.loop ? 0 : b.count;
+                const uint32_t cost = b.count ? b.count : 1u;
                 Block *const taken = target(b.taken, b.taken_rip, cost), *const next = target(b.next, b.next_rip, cost);
                 cc == 5 ? _b.br(nz, taken, next) : _b.br(nz, next, taken);
                 break;
@@ -1087,7 +1116,7 @@ void Lowering::block(uint32_t i) {
                 const Value cmp = _b.fcmp((cc == 6 || cc == 7) ? ::Op::FLt : ::Op::FLe, bv, a);
                 const bool flip = cc == 2 || cc == 6;
                 if (joins(b.taken) || joins(b.next)) flush(false);
-                const uint32_t cost = b.loop ? 0 : b.count;
+                const uint32_t cost = b.count ? b.count : 1u;
                 Block *const taken = target(b.taken, b.taken_rip, cost), *const next = target(b.next, b.next_rip, cost);
                 flip ? _b.br(cmp, next, taken) : _b.br(cmp, taken, next);
                 break;

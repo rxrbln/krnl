@@ -29,7 +29,8 @@ void Rtc::schedule(uint64_t now) {
     }
     const uint32_t shift = rs < 3u ? 3u : rs; // minimum 8192 Hz (clamp 1..2 to 3 as hardware does for 128..8192 Hz)
     const uint64_t period_ns = (uint64_t{1} << (shift - 1u)) * 1'000'000'000ull / 32768ull;
-    _next_pie = (now ? now : now_ns()) + period_ns;
+    const uint64_t base = now ? now : now_ns();
+    _next_pie = period_ns >= kNever - base ? kNever : base + period_ns;
 }
 
 bool Rtc::tick(uint64_t now) {
@@ -47,26 +48,48 @@ void Rtc::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         return;
     }
     if (!in) {
-        if (_index == kRtcRegA) _reg_a = v & 0x7Fu, schedule(now);
-        else if (_index == kRtcRegB) _reg_b = v, schedule(now);
-        else if (_index != kRtcRegC && _index != kRtcRegD) _ram[_index] = v;
+        if (_index == kRtcRegA) {
+            const uint8_t next = v & 0x7Fu;
+            const bool rate_changed = ((_reg_a ^ next) & 0x0Fu) != 0;
+            _reg_a = next;
+            if (rate_changed) schedule(now);
+        } else if (_index == kRtcRegB) {
+            const bool pie_changed = ((_reg_b ^ v) & 0x40u) != 0;
+            _reg_b = v;
+            if (pie_changed) schedule(now);
+        } else if (_index != kRtcRegC && _index != kRtcRegD) {
+            _ram[_index] = v;
+        }
         return;
     }
-    const time_t sec = time(nullptr);
-    tm t{};
-    gmtime_r(&sec, &t);
-    auto bcd = [](int n) { return static_cast<uint8_t>(n / 10 << 4 | n % 10); };
     switch (_index) {
-    case kRtcSeconds: v = bcd(t.tm_sec); return;
-    case kRtcMinutes: v = bcd(t.tm_min); return;
-    case kRtcHours: v = bcd(t.tm_hour); return;
-    case kRtcDay: v = bcd(t.tm_mday); return;
-    case kRtcMonth: v = bcd(t.tm_mon + 1); return;
-    case kRtcYear: v = bcd(t.tm_year % 100); return;
     case kRtcRegA: v = _reg_a; return;
     case kRtcRegB: v = _reg_b; return;
     case kRtcRegC: v = _reg_c, _reg_c = 0, _irq = false; return;
     case kRtcRegD: v = kRtcDValid; return;
+    case kRtcSeconds:
+    case kRtcMinutes:
+    case kRtcHours:
+    case kRtcDay:
+    case kRtcMonth:
+    case kRtcYear: {
+        const time_t sec = time(nullptr);
+        tm t{};
+        gmtime_r(&sec, &t);
+        auto fmt = [&](int n) -> uint8_t {
+            if (_reg_b & kRtcBBinary) return static_cast<uint8_t>(n);
+            return static_cast<uint8_t>((n / 10) << 4 | (n % 10));
+        };
+        switch (_index) {
+        case kRtcSeconds: v = fmt(t.tm_sec); return;
+        case kRtcMinutes: v = fmt(t.tm_min); return;
+        case kRtcHours: v = fmt(t.tm_hour); return;
+        case kRtcDay: v = fmt(t.tm_mday); return;
+        case kRtcMonth: v = fmt(t.tm_mon + 1); return;
+        case kRtcYear: v = fmt(t.tm_year % 100); return;
+        default: return;
+        }
+    }
     default: v = _ram[_index]; return;
     }
 }

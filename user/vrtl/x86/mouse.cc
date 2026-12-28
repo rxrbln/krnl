@@ -140,7 +140,17 @@ void Mouse::set_callback(uint16_t mask, uint16_t segment, uint16_t offset) {
 void Mouse::save_state(uint32_t linear_at) const { _vm.put(linear_at, _s); }
 
 void Mouse::restore_state(uint32_t linear_at) {
-    if (_vm.at(linear_at, sizeof(State))) _s = _vm.get<State>(linear_at);
+    const uint8_t* const raw = _vm.at(linear_at, sizeof(State));
+    if (!raw) return;
+    // Normalize boolean fields in raw bytes before loading into State to prevent C++ bool UB from untrusted guest memory.
+    uint8_t buf[sizeof(State)];
+    __builtin_memcpy(buf, raw, sizeof(State));
+    buf[offsetof(State, custom_gfx)] = buf[offsetof(State, custom_gfx)] != 0 ? 1u : 0u;
+    buf[offsetof(State, exclude_on)] = buf[offsetof(State, exclude_on)] != 0 ? 1u : 0u;
+    __builtin_memcpy(&_s, buf, sizeof(State));
+    if (_s.min_x > _s.max_x) { const int16_t t = _s.min_x; _s.min_x = _s.max_x, _s.max_x = t; }
+    if (_s.min_y > _s.max_y) { const int16_t t = _s.min_y; _s.min_y = _s.max_y, _s.max_y = t; }
+    clamp();
 }
 
 void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
@@ -221,7 +231,7 @@ void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
     case 0x15: return set16(g.rbx, sizeof(State));
     case 0x16: return void(_vm.put(linear(g.es.selector, g.rdx), _s));
     case 0x17:
-        if (_vm.at(linear(g.es.selector, g.rdx), sizeof(State))) _s = _vm.get<State>(linear(g.es.selector, g.rdx));
+        restore_state(linear(g.es.selector, g.rdx));
         return;
     case 0x1A: return void(_s.threshold = static_cast<uint16_t>(g.rdx)); // the speeds are those of the host
     case 0x1B: return set16(g.rbx, 50), set16(g.rcx, 50), set16(g.rdx, _s.threshold);
