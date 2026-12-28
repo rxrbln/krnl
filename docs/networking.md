@@ -545,6 +545,9 @@ The file holds the passphrase: `chmod 600 /etc/network`.
 
 ## 5. Wi-Fi
 
+See [Wi-Fi bring-up and performance troubleshooting](wifi-bringup.md) for
+probe failures, connection diagnostics and throughput tests.
+
 ```
 echo 'connect sec=wpa key=<passphrase> ssid=<name>' > /dev/net/wlan0/ctl
 echo disconnect > /dev/net/wlan0/ctl

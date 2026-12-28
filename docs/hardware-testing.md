@@ -433,6 +433,12 @@ leave a second packet with a live finger and a zero contact count.
   tests or a GL demo, and reboot once. A crash or corrupted data early after boot that `efi=keep` cures points at
   firmware or a device still using that memory; note the machine in `docs/memory-management.md`.
 
+### Wireless adapters
+
+Use [Wi-Fi bring-up and performance troubleshooting](wifi-bringup.md) to
+trace firmware startup, association and data delivery. Keep an independent
+console available when testing reconnects or restarting the network service.
+
 ### Broadcom Ethernet (`tg3`)
 
 - `net/drivers/tg3` drives the BCM57765 and BCM57766 chips: Apple's Thunderbolt to Gigabit Ethernet adapter (BCM57762,
