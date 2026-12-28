@@ -32,7 +32,9 @@ void VirtioGpu::reset() {
     _resources.clear();
     _pixel_bytes = 0;
     _backing_entries = 0;
-    _scanout = 0, _cursor = {}, _last_cur_shown = false;
+    _scanout = 0, _view = {}, _cursor = {};
+    _last_cur_shown = false, _last_cur_y0 = _last_cur_y1 = 0;
+    _dirty_y0 = ~0u, _dirty_y1 = 0;
     mark_dirty_all();
 }
 
@@ -59,7 +61,8 @@ void VirtioGpu::work() {
     size_t batch_written[kBatch]{};
     while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
         const uint32_t seen = _work.count();
-        bool shown = false, dirty = false, poll_events = false;
+        bool poll_events = false;
+        uint64_t wait_ns = kNever;
         {
             Guard guard(_mutex);
             uint32_t ctrl_limit = 0, cursor_limit = 0;
@@ -129,8 +132,7 @@ void VirtioGpu::work() {
                 poll_events = true;
                 _next_frame = now + kFrameNs;
             }
-            shown = _window.shown();
-            dirty = _dirty;
+            if (_window.shown() || _dirty) wait_ns = now < _next_frame ? _next_frame - now : 0u;
             for (const uint32_t i : {uint32_t{kVgpuControlQueue}, uint32_t{kVgpuCursorQueue}}) {
                 Guard queue_guard(queue(i).mutex);
                 if (running() && queue(i).ask(_vm, true)) _work.signal();
@@ -138,7 +140,7 @@ void VirtioGpu::work() {
         }
         if (poll_events) events();
         if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) break;
-        _work.wait(seen, shown || dirty ? kFrameNs : kNever);
+        if (wait_ns > 0u) _work.wait(seen, wait_ns);
     }
 }
 
@@ -280,39 +282,46 @@ uint32_t VirtioGpu::attach(const Chain& chain) {
     return kVgpuRespOkNoData;
 }
 
-// Convert a row of guest pixels in `format` in-place to 0xAARRGGBB (switch hoisted outside pixel loop).
-static void convert_row(uint32_t* row, uint32_t width, uint32_t format) {
+// Convert a row (or contiguous pixel block) of guest pixels in `format` in-place to 0xAARRGGBB.
+static void convert_row(uint32_t* row, size_t count, uint32_t format) {
     switch (format) {
     case kVgpuFmtB8G8R8A8Unorm2d: return;
-    case kVgpuFmtB8G8R8X8Unorm2d:
-        for (uint32_t x = 0; x < width; ++x) row[x] |= 0xFF000000u;
+    case kVgpuFmtB8G8R8X8Unorm2d: {
+        size_t x = 0;
+        if ((reinterpret_cast<uintptr_t>(row) & 7u) != 0u && x < count) row[x++] |= 0xFF000000u;
+        uint64_t* const row64 = reinterpret_cast<uint64_t*>(row + x);
+        const size_t pairs = (count - x) / 2u;
+        for (size_t i = 0; i < pairs; ++i) row64[i] |= 0xFF000000FF000000ull;
+        x += pairs * 2u;
+        if (x < count) row[x] |= 0xFF000000u;
         return;
+    }
     case kVgpuFmtA8R8G8B8Unorm2d:
-        for (uint32_t x = 0; x < width; ++x) row[x] = __builtin_bswap32(row[x]);
+        for (size_t x = 0; x < count; ++x) row[x] = __builtin_bswap32(row[x]);
         return;
     case kVgpuFmtX8R8G8B8Unorm2d:
-        for (uint32_t x = 0; x < width; ++x) row[x] = __builtin_bswap32(row[x]) | 0xFF000000u;
+        for (size_t x = 0; x < count; ++x) row[x] = __builtin_bswap32(row[x]) | 0xFF000000u;
         return;
     case kVgpuFmtR8G8B8A8Unorm2d:
-        for (uint32_t x = 0; x < width; ++x) {
+        for (size_t x = 0; x < count; ++x) {
             const uint32_t v = row[x];
             row[x] = (v & 0xFF00FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16;
         }
         return;
     case kVgpuFmtR8G8B8X8Unorm2d:
-        for (uint32_t x = 0; x < width; ++x) {
+        for (size_t x = 0; x < count; ++x) {
             const uint32_t v = row[x];
             row[x] = (v & 0x0000FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16 | 0xFF000000u;
         }
         return;
     case kVgpuFmtA8B8G8R8Unorm2d:
-        for (uint32_t x = 0; x < width; ++x) {
+        for (size_t x = 0; x < count; ++x) {
             const uint32_t v = row[x];
             row[x] = v >> 8 | v << 24;
         }
         return;
     default: // X8B8G8R8
-        for (uint32_t x = 0; x < width; ++x) row[x] = row[x] >> 8 | 0xFF000000u;
+        for (size_t x = 0; x < count; ++x) row[x] = row[x] >> 8 | 0xFF000000u;
         return;
     }
 }
@@ -321,6 +330,7 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
     Resource* const r = resource(t.resource_id);
     if (!r) return kVgpuRespErrResource;
     if (t.r.x > r->width || t.r.width > r->width - t.r.x || t.r.y > r->height || t.r.height > r->height - t.r.y) return kVgpuRespErrParameter;
+    if (!t.r.height || !t.r.width) return kVgpuRespOkNoData;
     const uint64_t stride = uint64_t{r->width} * 4u, row_bytes = uint64_t{t.r.width} * 4u, gap = stride - row_bytes;
     size_t bi = 0;
     uint64_t boff = 0;
@@ -337,14 +347,11 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
         }
         return skip == 0u;
     };
-    if (t.r.height && row_bytes && !advance(t.offset)) return kVgpuRespErrUnspec;
+    if (!advance(t.offset)) return kVgpuRespErrUnspec;
     const uint32_t fmt = r->format;
-    for (uint32_t y = 0; y < t.r.height; ++y) {
-        uint32_t* const row = &r->pixels[size_t{t.r.y + y} * r->width + t.r.x];
-        uint8_t* out = reinterpret_cast<uint8_t*>(row);
-        size_t left = static_cast<size_t>(row_bytes);
+    auto copy_bytes = [&](uint8_t* out, size_t left) -> bool {
         while (left) {
-            if (bi >= r->backing.size()) return kVgpuRespErrUnspec;
+            if (bi >= r->backing.size()) return false;
             const VgpuMemEntry& e = r->backing[bi];
             if (e.length == 0u) {
                 ++bi;
@@ -352,15 +359,42 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
             }
             const size_t avail = static_cast<size_t>(e.length - boff);
             const size_t part = avail < left ? avail : left;
-            if (boff > ~uint64_t{0} - e.addr) return kVgpuRespErrUnspec;
+            if (boff > ~uint64_t{0} - e.addr) return false;
             const uint8_t* const from = _vm.at(e.addr + boff, part);
-            if (!from) return kVgpuRespErrUnspec;
+            if (!from) return false;
             memcpy(out, from, part);
             out += part, left -= part, boff += part;
             if (boff == e.length) boff = 0, ++bi;
         }
+        return true;
+    };
+    // Full-width contiguous fast path: copy all rows in one scatter walk and convert once.
+    if (gap == 0u) {
+        uint32_t* const dst = &r->pixels[size_t{t.r.y} * r->width];
+        const size_t total_pixels = size_t{t.r.width} * t.r.height;
+        if (!copy_bytes(reinterpret_cast<uint8_t*>(dst), total_pixels * sizeof(uint32_t))) return kVgpuRespErrUnspec;
+        if (fmt != kVgpuFmtB8G8R8A8Unorm2d) convert_row(dst, total_pixels, fmt);
+        return kVgpuRespOkNoData;
+    }
+    // Single-backing-extent fast path for sub-rectangle transfers: one _vm.at() for all rows.
+    while (bi < r->backing.size() && r->backing[bi].length == 0u) ++bi;
+    const uint64_t span = uint64_t{t.r.height - 1u} * stride + row_bytes;
+    if (bi < r->backing.size() && span <= r->backing[bi].length - boff && boff <= ~uint64_t{0} - r->backing[bi].addr) {
+        const uint8_t* const src_base = _vm.at(r->backing[bi].addr + boff, span);
+        if (src_base) {
+            for (uint32_t y = 0; y < t.r.height; ++y) {
+                uint32_t* const row = &r->pixels[size_t{t.r.y + y} * r->width + t.r.x];
+                memcpy(row, src_base + size_t{y} * static_cast<size_t>(stride), static_cast<size_t>(row_bytes));
+                if (fmt != kVgpuFmtB8G8R8A8Unorm2d) convert_row(row, t.r.width, fmt);
+            }
+            return kVgpuRespOkNoData;
+        }
+    }
+    for (uint32_t y = 0; y < t.r.height; ++y) {
+        uint32_t* const row = &r->pixels[size_t{t.r.y + y} * r->width + t.r.x];
+        if (!copy_bytes(reinterpret_cast<uint8_t*>(row), static_cast<size_t>(row_bytes))) return kVgpuRespErrUnspec;
         if (fmt != kVgpuFmtB8G8R8A8Unorm2d) convert_row(row, t.r.width, fmt);
-        if (y + 1u < t.r.height && gap && !advance(gap)) return kVgpuRespErrUnspec;
+        if (y + 1u < t.r.height && !advance(gap)) return kVgpuRespErrUnspec;
     }
     return kVgpuRespOkNoData;
 }
@@ -406,13 +440,15 @@ void VirtioGpu::show() {
     const Resource* const r = resource(_scanout);
     if (!r) {
         if (_window.shown()) _window.hide();
-        _last_cur_shown = false;
+        _last_cur_shown = false, _last_cur_y0 = _last_cur_y1 = 0;
         return;
     }
     Picture& p = _picture;
     const bool resized = p.width != _view.width || p.height != _view.height || p.pixels.size() != size_t{_view.width} * _view.height;
     p.width = _view.width, p.height = _view.height, p.sx = p.sy = 1;
     if (resized) p.pixels.resize(size_t{p.width} * p.height), y0 = 0, y1 = p.height;
+    if (y1 > p.height) y1 = p.height;
+    if (y0 >= y1) return;
     _last_cur_shown = _cursor.shown;
     if (_cursor.shown) {
         const int64_t top = static_cast<int64_t>(_cursor.y) - static_cast<int64_t>(_cursor.hot_y);
@@ -422,8 +458,6 @@ void VirtioGpu::show() {
     } else {
         _last_cur_y0 = _last_cur_y1 = 0;
     }
-    if (y1 > p.height) y1 = p.height;
-    if (y0 >= y1) return;
     if (_view.x == 0 && p.width == r->width) {
         memcpy(&p.pixels[size_t{y0} * p.width], &r->pixels[size_t{_view.y + y0} * r->width], size_t{p.width} * (y1 - y0) * sizeof(uint32_t));
     } else {

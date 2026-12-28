@@ -64,6 +64,7 @@ struct Region {
     };
 
     uint64_t rip = 0, base = 0, last = 0, gpa_page = 0; // the entry, of the code segment, highest address, and physical page
+    uint32_t direct_end = 0, high_end = 0;             // direct-RAM bounds captured for direct_field()
     JitShape shape{};
     std::vector<JitInsn> insns{};
     std::vector<JitBlock> blocks{};
@@ -128,6 +129,7 @@ public:
     static uint32_t dispatch_index(uint64_t rip) { return static_cast<uint32_t>((rip ^ (rip >> JitState::kDispatchShift)) & (JitState::kDispatchSize - 1u)); }
     void clear_dispatch();
     void set_dispatch(uint64_t rip, uintptr_t tag, void (*code)(JitState*)) {
+        if (tag == ~uintptr_t{0} || !code) return;
         JitState::Dispatch& d = _dispatch[dispatch_index(rip)];
         if (d.tag == tag && d.code == code) return;
         d = {tag, code};
@@ -256,8 +258,8 @@ public:
     const Counts& counts() const { return _counts; }
     // Whether the running region has code there
     static bool overlaps(const Region& r, const uint8_t* host, uint32_t bytes);
-    static bool direct_field(const JitShape& shape, uint64_t va) {
-        return ((shape.direct & 1u) && va < 0xA0000u - 4u) || ((shape.direct & 2u) && va >= 0x100000u && va <= 0xFFFFFFFFull);
+    static bool direct_field(const JitShape& shape, uint64_t va, uint32_t direct_end, uint32_t high_end) {
+        return ((shape.direct & 1u) && va < direct_end) || ((shape.direct & 2u) && va >= 0x100000u && va < high_end);
     }
 
 private:

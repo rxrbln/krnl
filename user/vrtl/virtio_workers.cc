@@ -105,13 +105,13 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
             if (running()) interrupt(i);
             pending = 0;
         }
-        if (alive && __atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE) == 1u && q.ask(_vm, true) && running() && q.pop(_vm, next)) {
+        if (__atomic_sub_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST) == 0u && alive && q.ask(_vm, true) && running() && q.pop(_vm, next)) {
+            __atomic_add_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
             (void)q.ask(_vm, false);
             if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) _work.signal(1);
             return true;
         }
     }
-    __atomic_sub_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
     if (__atomic_sub_fetch(&_busy, 1u, __ATOMIC_SEQ_CST) == 0 && !running()) futex_wake(_busy);
     return false;
 }

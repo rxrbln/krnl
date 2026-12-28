@@ -134,15 +134,17 @@ uint8_t* Interpreter::user_ptr(uint64_t va, uint32_t bytes) const {
 }
 
 const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
-    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+    if (_linux_user) {
         const uint64_t eff = (_mode == 8 ? va : static_cast<uint32_t>(va)) & ~(kPageBytes - 1u);
         uint8_t* const p = user_ptr(eff, kPageBytes);
         if (!p) {
             _ok = false;
             return nullptr;
         }
-        _user_page = Page{eff, eff, p, _global_gen, true, true, true, nullptr};
-        return &_user_page;
+        Page& slot = _user_pages[_user_page_idx];
+        _user_page_idx ^= 1u;
+        slot = Page{eff, eff, p, _global_gen, true, true, true, nullptr};
+        return &slot;
     }
     const uint64_t exact_va = va;
     va &= ~(kPageBytes - 1u);
@@ -188,8 +190,10 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
     const uint32_t shift = (tflags >> kTfShiftPos) & 0x3Fu;
     uint8_t* const host = _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes);
     if (tflags & kTfNoCache) {
-        _user_page = Page{va, gpa, host, _tlb_gen, is_write, false, is_exec, _machine.planes(gpa)};
-        return &_user_page;
+        Page& slot = _user_pages[_user_page_idx];
+        _user_page_idx ^= 1u;
+        slot = Page{va, gpa, host, _tlb_gen, is_write, false, is_exec, _machine.planes(gpa)};
+        return &slot;
     }
     if (shift > 12u) note_large(va, (1ull << shift) - 1u);
     p = Page{va, gpa, host, is_global ? _global_gen : _tlb_gen, is_write, is_global, is_exec, _machine.planes(gpa)};
@@ -224,17 +228,12 @@ const Interpreter::Page* Interpreter::planes(uint64_t va, uint32_t bytes, bool w
 }
 
 uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool write) {
-    if (_mode == 4 && offset <= 0xFFFFFFFFull - (bytes - 1u)) {
-        if (!_supervisor && (_shape.flat >> seg & 1u)) return offset;
-        if (_supervisor && seg == kSs && _g.ss.base == 0 && _g.ss.limit == 0xFFFFFFFFu && (_g.ss.attrib & 0x82u) == 0x82u && !(_g.ss.attrib & 0xCu)) return offset;
-    }
-    const abi::x86::VmSeg& s = *(const abi::x86::VmSeg*[]){&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs}[seg];
     if (_mode == 8) {
-        const uint64_t va = seg == kFs || seg == kGs ? s.base + offset : offset;
-        if (!(_machine.firmware() && _machine.firmware()->linux_user())) {
+        const uint64_t va = __builtin_expect(seg < kFs, 1) ? offset : (seg == kFs ? _g.fs.base : _g.gs.base) + offset;
+        if (!_linux_user) {
             const uint64_t span = bytes ? bytes - 1u : 0u;
             const uint64_t last = va + span;
-            if (last < va || !is_canonical(va) || !is_canonical(last)) {
+            if (__builtin_expect(last < va || !is_canonical(va) || !is_canonical(last), 0)) {
                 const bool was_ok = _ok;
                 _ok = false;
                 if (was_ok) raise_fault(seg == kSs ? 12u : kVecGp, true, 0);
@@ -242,7 +241,12 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
         }
         return va;
     }
-    if (_machine.firmware() && _machine.firmware()->linux_user()) return (s.base + offset) & 0xFFFFFFFFu;
+    if (_mode == 4 && offset <= 0xFFFFFFFFull - (bytes - 1u)) {
+        if (!_supervisor && (_shape.flat >> seg & 1u)) return offset;
+        if (_supervisor && seg == kSs && _g.ss.base == 0 && _g.ss.limit == 0xFFFFFFFFu && (_g.ss.attrib & 0x82u) == 0x82u && !(_g.ss.attrib & 0xCu)) return offset;
+    }
+    const abi::x86::VmSeg& s = *(const abi::x86::VmSeg*[]){&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs}[seg];
+    if (_linux_user) return (s.base + offset) & 0xFFFFFFFFu;
     constexpr uint16_t kPresent = 0x80, kCode = 8, kDown = 4, kAccess = 2; // writable data, readable code
     const bool real = !(_g.cr0 & kCr0Pe) || (_g.rflags & kEflagsVm), code = s.attrib & kCode;
     const bool was_ok = _ok;
@@ -256,7 +260,7 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
 
 uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
     if (!_ok) return 0;
-    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+    if (_linux_user) {
         const uint8_t* const p = user_ptr(va, bytes);
         if (!p) {
             _ok = false;
@@ -317,7 +321,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
 
 void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
     if (!_ok) return;
-    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+    if (_linux_user) {
         uint8_t* const p = user_ptr(va, bytes);
         if (!p) {
             _ok = false;
@@ -367,13 +371,14 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         }
     }
     const uint64_t last_va = _mode == 8 ? (va + bytes - 1u) : ((va + bytes - 1u) & 0xFFFFFFFFu);
-    const Page* const first = page(va, true);
-    if (!first) return;
+    const Page* const first_ptr = page(va, true);
+    if (!first_ptr) return;
+    const Page first = *first_ptr;
     const Page* const second = single ? nullptr : page(last_va, true);
     if (!single && !second) return; // all of it or nothing
     for (uint32_t done = 0; done < bytes;) {
         const uint64_t cur = _mode == 8 ? (va + done) : ((va + done) & 0xFFFFFFFFu);
-        const Page* const p = done ? second : first;
+        const Page* const p = done ? second : &first;
         const uint64_t at = cur % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) {
@@ -445,18 +450,39 @@ void Interpreter::flush_tlb(bool keep_global) {
 }
 
 void Interpreter::invlpg(uint64_t va) {
-    va &= ~(kPageBytes - 1u);
-    bool hits_large = _large_overflow;
-    if (!hits_large) {
+    va = (_mode == 8 ? va : (va & 0xFFFFFFFFu)) & ~(kPageBytes - 1u);
+    int32_t large_idx = -1;
+    if (!_large_overflow) {
         for (uint32_t i = 0; i < _large_count; ++i) {
             if ((va & ~_large[i].mask) == _large[i].base) {
-                hits_large = true;
+                large_idx = static_cast<int32_t>(i);
                 break;
             }
         }
     }
-    if (hits_large) {
+    if (_large_overflow || (large_idx >= 0 && _large[large_idx].mask > ((1ull << 21) - 1u))) {
         flush_tlb(false);
+    } else if (large_idx >= 0) {
+        const uint64_t base = _large[large_idx].base;
+        _large[large_idx] = _large[--_large_count];
+        if (!_pages[0].empty()) {
+            const uint32_t start = static_cast<uint32_t>(base >> JitState::kPageShift);
+            for (uint32_t k = 0; k < 512u; ++k) {
+                const uint64_t pva = base + (uint64_t{k} << JitState::kPageShift);
+                const uint32_t idx = (start + k) & (kPages - 1u);
+                if (_pages[0][idx].va == pva) _pages[0][idx] = Page{};
+                if (_pages[1][idx].va == pva) _pages[1][idx] = Page{};
+                if (_state.tlb_is64) {
+                    const uint32_t idx64 = (start + k) & (JitState::kLines64 - 1u);
+                    if (_state.tlb64[0][idx64].load == pva) _state.tlb64[0][idx64] = JitState::Line64{};
+                    if (_state.tlb64[1][idx64].load == pva) _state.tlb64[1][idx64] = JitState::Line64{};
+                } else {
+                    const uint32_t tag = static_cast<uint32_t>(pva);
+                    if (_state.tlb[0][idx].load == tag) _state.tlb[0][idx] = JitState::Line{};
+                    if (_state.tlb[1][idx].load == tag) _state.tlb[1][idx] = JitState::Line{};
+                }
+            }
+        }
     } else if (!_pages[0].empty()) {
         const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
         if (_pages[0][idx].va == va) _pages[0][idx] = Page{};
@@ -516,7 +542,7 @@ void Interpreter::fill(uint64_t va) {
 }
 
 size_t Interpreter::code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]) {
-    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+    if (_linux_user) {
         const uint64_t limit = _machine.firmware()->user_arena_size();
         const uint64_t eff = _mode == 8 ? va : static_cast<uint32_t>(va);
         if (eff >= limit) return 0;
@@ -550,7 +576,7 @@ size_t Interpreter::code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxI
 // The instruction at RIP. A kept one counts only while its bytes are still the same, as programs change their code.
 Interpreter::Cached* Interpreter::fetch() {
     const uint64_t va = _mode == 8 ? _g.rip : (_g.cs.base + _g.rip) & 0xFFFFFFFFu;
-    const bool linux_user = _machine.firmware() && _machine.firmware()->linux_user();
+    const bool linux_user = _linux_user;
     if (_mode == 8) {
         if (!linux_user && !is_canonical(va)) {
             raise_fault(kVecGp, true, 0);

@@ -75,11 +75,22 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
                 if (prec > static_cast<int>(kMaxOut)) prec = static_cast<int>(kMaxOut);
             }
         }
-        while (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'I')) ++i;
+        bool is_i64 = false;
+        while (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'I')) {
+            if (fmt[i] == 'I' && i + 2 < fmt.size() && fmt[i + 1] == '6' && fmt[i + 2] == '4') {
+                is_i64 = true;
+                i += 3;
+            } else if (fmt[i] == 'I' && i + 2 < fmt.size() && fmt[i + 1] == '3' && fmt[i + 2] == '2') {
+                i += 3;
+            } else {
+                ++i;
+            }
+        }
         if (i >= fmt.size()) break;
         const char spec = fmt[i++];
         char tmp[128]{};
         std::string piece;
+        bool is_int_spec = false;
         if (spec == 's' || spec == 'S') {
             const uint32_t sp = w.rd32(ap); ap += 4u;
             const size_t max_len = (prec >= 0) ? static_cast<size_t>(prec) : kMaxOut;
@@ -88,26 +99,59 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
         } else if (spec == 'c') {
             piece.push_back(static_cast<char>(w.rd32(ap) & 0xFFu)); ap += 4u;
         } else if (spec == 'd' || spec == 'i') {
-            snprintf(tmp, sizeof(tmp), "%d", static_cast<int32_t>(w.rd32(ap))); ap += 4u;
+            is_int_spec = true;
+            if (is_i64) {
+                const int64_t sv = static_cast<int64_t>(static_cast<uint64_t>(w.rd32(ap)) | (static_cast<uint64_t>(w.rd32(ap + 4u)) << 32));
+                ap += 8u;
+                if (!(prec == 0 && sv == 0)) snprintf(tmp, sizeof(tmp), "%lld", static_cast<long long>(sv));
+            } else {
+                const int32_t sv = static_cast<int32_t>(w.rd32(ap)); ap += 4u;
+                if (!(prec == 0 && sv == 0)) snprintf(tmp, sizeof(tmp), "%d", sv);
+            }
             piece = tmp;
         } else if (spec == 'u') {
-            snprintf(tmp, sizeof(tmp), "%u", w.rd32(ap)); ap += 4u;
+            is_int_spec = true;
+            if (is_i64) {
+                const uint64_t uv = static_cast<uint64_t>(w.rd32(ap)) | (static_cast<uint64_t>(w.rd32(ap + 4u)) << 32);
+                ap += 8u;
+                if (!(prec == 0 && uv == 0)) snprintf(tmp, sizeof(tmp), "%llu", static_cast<unsigned long long>(uv));
+            } else {
+                const uint32_t uv = w.rd32(ap); ap += 4u;
+                if (!(prec == 0 && uv == 0)) snprintf(tmp, sizeof(tmp), "%u", uv);
+            }
             piece = tmp;
-        } else if (spec == 'x' || spec == 'p') {
-            snprintf(tmp, sizeof(tmp), "%x", w.rd32(ap)); ap += 4u;
+        } else if (spec == 'x' || spec == 'p' || spec == 'X') {
+            is_int_spec = true;
+            const char* fmt_s = (spec == 'X') ? (is_i64 ? "%llX" : "%X") : (is_i64 ? "%llx" : "%x");
+            if (is_i64) {
+                const uint64_t uv = static_cast<uint64_t>(w.rd32(ap)) | (static_cast<uint64_t>(w.rd32(ap + 4u)) << 32);
+                ap += 8u;
+                if (!(prec == 0 && uv == 0)) snprintf(tmp, sizeof(tmp), fmt_s, static_cast<unsigned long long>(uv));
+            } else {
+                const uint32_t uv = w.rd32(ap); ap += 4u;
+                if (!(prec == 0 && uv == 0)) snprintf(tmp, sizeof(tmp), fmt_s, uv);
+            }
             piece = tmp;
-        } else if (spec == 'X') {
-            snprintf(tmp, sizeof(tmp), "%X", w.rd32(ap)); ap += 4u;
-            piece = tmp;
-        } else if (spec == 'f' || spec == 'g' || spec == 'e') {
+        } else if (spec == 'f' || spec == 'g' || spec == 'e' || spec == 'G' || spec == 'E') {
             uint64_t raw = static_cast<uint64_t>(w.rd32(ap)) | (static_cast<uint64_t>(w.rd32(ap + 4u)) << 32);
             ap += 8u;
             double dv = 0;
             memcpy(&dv, &raw, 8u);
-            snprintf(tmp, sizeof(tmp), "%g", dv);
+            char fspec[16]{};
+            if (prec >= 0) snprintf(fspec, sizeof(fspec), "%%.%d%c", prec > 64 ? 64 : prec, spec);
+            else snprintf(fspec, sizeof(fspec), "%%%c", spec);
+            snprintf(tmp, sizeof(tmp), fspec, dv);
             piece = tmp;
         } else {
             piece.push_back(spec);
+        }
+        if (is_int_spec && prec > 0) {
+            const bool neg = !piece.empty() && piece[0] == '-';
+            const size_t digits = piece.size() - (neg ? 1u : 0u);
+            const size_t want_prec = static_cast<size_t>(prec > kMaxWidth ? kMaxWidth : prec);
+            if (want_prec > digits) {
+                piece.insert(neg ? 1u : 0u, want_prec - digits, '0');
+            }
         }
         auto append_capped = [&](const std::string& s) {
             const size_t avail = kMaxOut - out.size();
@@ -121,9 +165,19 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
         };
         if (width > static_cast<int>(piece.size())) {
             const size_t pad = static_cast<size_t>(width) - piece.size();
-            const char pc = (zero && !left) ? '0' : ' ';
-            if (left) { append_capped(piece); pad_capped(pad, ' '); }
-            else { pad_capped(pad, pc); append_capped(piece); }
+            const bool zero_pad = zero && !left && !(is_int_spec && prec >= 0);
+            const char pc = zero_pad ? '0' : ' ';
+            if (left) {
+                append_capped(piece);
+                pad_capped(pad, ' ');
+            } else if (zero_pad && !piece.empty() && (piece[0] == '-' || piece[0] == '+')) {
+                pad_capped(1u, piece[0]);
+                pad_capped(pad, '0');
+                append_capped(piece.substr(1u));
+            } else {
+                pad_capped(pad, pc);
+                append_capped(piece);
+            }
         } else {
             append_capped(piece);
         }
@@ -132,6 +186,10 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
 }
 
 } // namespace
+
+std::string Win::format_printf(const std::string& fmt, uint32_t va_list_ptr) const {
+    return format_guest_printf(*this, fmt, va_list_ptr);
+}
 
 uint32_t Win::register_native_stub(const char* dll, const char* name, const uint8_t* code, size_t len, uint16_t ordinal) {
     const uint32_t va = (_next_thunk_va + 15u) & ~15u;
@@ -724,7 +782,7 @@ uint32_t Win::k32_mul_div(Machine&, abi::x86::VmRegs& regs) {
     if (c == 0) return 0xFFFFFFFFu;
     const int64_t prod = a * b;
     const int64_t half = (c >= 0 ? c : -c) / 2;
-    const int64_t adj = ((prod >= 0) == (c >= 0)) ? half : -half;
+    const int64_t adj = (prod >= 0) ? half : -half;
     const int64_t res = (prod + adj) / c;
     if (res < -2147483648ll || res > 2147483647ll) return 0xFFFFFFFFu;
     return static_cast<uint32_t>(static_cast<int32_t>(res));
@@ -1087,27 +1145,57 @@ uint32_t Win::k32_open_event_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_wait_multiple(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t count = arg(regs, 0);
     const uint32_t arr = arg(regs, 1);
+    const bool wait_all = arg(regs, 2) != 0u;
     const uint32_t ms = arg(regs, 3);
     pump_window_events();
     mix_dsound_audio();
     if (count > 0 && arr) {
-        for (uint32_t i = 0; i < count && i < 64u; ++i) {
-            const uint32_t hv = rd32(arr + i * 4u);
+        const uint32_t n = count < 64u ? count : 64u;
+        auto is_signaled = [&](uint32_t hv) -> bool {
             HandleObj* h = get_handle(hv);
-            if (!h) return i;
-            if (h->kind == HandleKind::kThread && h->aux0 < _threads.size() && _threads[h->aux0].exited) return i;
-            if (h->kind == HandleKind::kEvent && h->flag1) {
-                if (!h->flag0) h->flag1 = false;
-                return i;
+            if (!h) return true;
+            if (h->kind == HandleKind::kThread) return !(h->aux0 < _threads.size() && !_threads[h->aux0].exited);
+            if (h->kind == HandleKind::kEvent) return h->flag1;
+            return true;
+        };
+        auto consume = [&](uint32_t hv) {
+            if (HandleObj* h = get_handle(hv); h && h->kind == HandleKind::kEvent && !h->flag0) h->flag1 = false;
+        };
+        if (wait_all) {
+            bool all_ok = true;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!is_signaled(rd32(arr + i * 4u))) { all_ok = false; break; }
+            }
+            if (all_ok) {
+                for (uint32_t i = 0; i < n; ++i) consume(rd32(arr + i * 4u));
+                return 0u;
+            }
+        } else {
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t hv = rd32(arr + i * 4u);
+                if (is_signaled(hv)) {
+                    consume(hv);
+                    return i;
+                }
             }
         }
         if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
         if (_threads.size() > 1u) {
             regs.rax = 0u;
-            _threads[_cur_thread].wait_handle = rd32(arr);
-            _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
+            GuestThread& cur = _threads[_cur_thread];
+            cur.wait_handle = 0u;
+            cur.wait_handles.clear();
+            cur.wait_handles.reserve(n);
+            for (uint32_t i = 0; i < n; ++i) cur.wait_handles.push_back(rd32(arr + i * 4u));
+            cur.wait_all = wait_all;
+            cur.wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
             if (yield_thread(machine, regs, true)) return 0u;
             return static_cast<uint32_t>(regs.rax);
+        }
+        if (ms != 0xFFFFFFFFu) {
+            timespec ts{0, static_cast<long>((ms > 50u ? 50u : ms) * 1'000'000u)};
+            nanosleep(&ts, nullptr);
+            return 0x00000102u;
         }
     }
     return 0u; // WAIT_OBJECT_0

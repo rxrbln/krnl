@@ -111,7 +111,7 @@ uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
     }
     uint64_t* d = descriptor(bx);
     if (!d || bx >> 3 == kHostSelector >> 3) return kBadSelector;
-    if (function != 0x06 && protected_selector(bx)) return kBadSelector;
+    if (function != 0x06 && function != 0x0B && protected_selector(bx)) return kBadSelector;
     const uint32_t buffer = address(g.es.selector, reach(g.rdi));
     switch (function) {
     case 0x01:

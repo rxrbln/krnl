@@ -1065,6 +1065,12 @@ uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
             if (yield_thread(machine, regs, true)) return 0u;
             return static_cast<uint32_t>(regs.rax);
         }
+        if (ms != 0xFFFFFFFFu) {
+            pump_window_events();
+            mix_dsound_audio();
+            poll(nullptr, 0, static_cast<int>(ms > 50u ? 50u : ms));
+            return 0x00000102u; // WAIT_TIMEOUT
+        }
     }
     return 0u; /* WAIT_OBJECT_0 */
 }

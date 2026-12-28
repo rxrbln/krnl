@@ -483,7 +483,8 @@ struct AmdSvm {
             !is_canonical(in.gdtr.base) || !is_canonical(in.idtr.base)) return false;
         const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
         const uint64_t new_cr4 = in.cr4 & ~hw::kCr4Osxsave;
-        if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer & ~0x0000FF01ULL) != 0) return false;
+        constexpr uint64_t kAllowedEfer = hw::kEferSce | hw::kEferLme | hw::kEferLma | hw::kEferNxe;
+        if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
         if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
         const bool paged = (new_cr0 & hw::kCr0Pg) != 0;
         if (paged && (in.efer & hw::kEferLme)) {
@@ -631,7 +632,6 @@ struct AmdSvm {
             vmcb->clean_bits = vmcb_clean ? (~v.dirty & kCleanSupported) : 0u;
             v.dirty = 0;
             if (v.uses_dr && !dr_loaded) {
-                host_dr7 = read_dr7();
                 save_dr(host_dr);
                 load_dr(v.dr);
                 dr_loaded = true;

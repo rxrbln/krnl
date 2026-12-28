@@ -67,6 +67,7 @@ void VirtioSound::flush_queues() {
 
 void VirtioSound::work() {
     constexpr uint64_t kMinStepNs = 2'000'000, kMaxStepNs = 20'000'000;
+    Chain ctrl_chain, tx_chain, rx_chain;
     while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
         const uint32_t seen = _work.count();
         uint64_t wait_ns = kNever;
@@ -77,7 +78,6 @@ void VirtioSound::work() {
                 Guard qg(queue(kVirtioSoundControl).mutex);
                 ctrl_limit = queue(kVirtioSoundControl).size;
             }
-            Chain ctrl_chain;
             for (uint32_t popped = 0; popped < ctrl_limit && take(kVirtioSoundControl, ctrl_chain); ++popped) {
                 size_t written = sizeof(uint32_t);
                 const uint32_t code = request(ctrl_chain, ctrl_chain, written);
@@ -93,10 +93,8 @@ void VirtioSound::work() {
                 Guard qg(queue(kVirtioSoundRx).mutex);
                 rx_limit = queue(kVirtioSoundRx).size;
             }
-            Chain tx_chain;
             for (uint32_t popped = 0; popped < tx_limit && take(kVirtioSoundTx, tx_chain); ++popped)
                 queue_samples(tx_chain, tx_limit, false);
-            Chain rx_chain;
             for (uint32_t popped = 0; popped < rx_limit && take(kVirtioSoundRx, rx_chain); ++popped)
                 queue_samples(rx_chain, rx_limit, true);
             for (uint32_t idx = 0; idx < kStreams; ++idx) {

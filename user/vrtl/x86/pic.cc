@@ -92,8 +92,11 @@ bool Pics::io(uint16_t port, bool in, uint8_t& v) {
     if (!master && port != kPic2Cmd && port != kPic2Data) return false;
     Pic& pic = master ? _master : _slave;
     const bool cmd = port == kPic1Cmd || port == kPic2Cmd;
-    if (in) v = cmd ? pic.read_cmd() : pic.read_data();
-    else if (cmd) pic.write_cmd(v);
+    if (in) {
+        v = cmd ? pic.read_cmd() : pic.read_data();
+        return true;
+    }
+    if (cmd) pic.write_cmd(v);
     else pic.write_data(v);
     _master.set_line(kPicCascadeIrq, false); // a new edge if the second one still has some
     _master.set_line(kPicCascadeIrq, _slave.pending() >= 0);

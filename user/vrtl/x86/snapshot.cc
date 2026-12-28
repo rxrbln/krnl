@@ -74,6 +74,9 @@ bool save_snapshot(Machine& machine, const char* path) {
     h.magic = kSnapMagic;
     h.version = kSnapVersion;
     h.ram_size = vm.ram_size();
+    h.mxcsr = 0x1F80u;
+    h.x87_cw = 0x037Fu;
+    h.x87_tw = 0xFFFFu;
     vm.get_regs(h.regs);
     if (vm.software()) {
         const auto& st = machine.cpu(0).interpreter().state();

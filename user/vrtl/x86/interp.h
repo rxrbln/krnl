@@ -143,13 +143,13 @@ private:
     Jit _jit{*this};
     JitShape _shape{};
     uint8_t _mode = 0, _stack = 0, _cpl = 0; // bytes of addresses in the code and stack segments, active TLB ring (0=sup, 1=user)
-    bool _ok = true, _device = false, _last = false, _supervisor = false;
+    bool _ok = true, _device = false, _last = false, _supervisor = false, _linux_user = false;
     bool _pf_fault = false, _fault = false, _fault_has_err = false;
     uint32_t _pf_err = 0, _fault_vec = 0, _fault_err = 0;
     uint64_t _pf_va = 0, _dr[8]{}, _executed = 0;
     uint64_t& _cr2 = _state.cr2;
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
-    static constexpr uint32_t kMaxLarge = 16;
+    static constexpr uint32_t kMaxLarge = 64;
     struct LargeRange {
         uint64_t base = 0, mask = 0;
     };
@@ -159,7 +159,8 @@ private:
     uint32_t _large_count = 0;
     bool _large_overflow = false;
     std::vector<Page> _pages[2]{};
-    Page _user_page{};
+    Page _user_pages[2]{};
+    uint8_t _user_page_idx = 0;
     std::vector<Cached> _insns{};
     X87& _x87 = _state.x87;
     JitState::Sse& _sse = _state.sse;

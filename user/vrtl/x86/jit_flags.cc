@@ -31,6 +31,8 @@ Value Lowering::carry() {
     case FlagOp::kShl: return _b.op(::Op::And, _b.op(::Op::ShrL, f.a, _b.op(::Op::Sub, _b.c(f.size * 8u), f.b)), _b.c(1));
     case FlagOp::kShr:
     case FlagOp::kSar: return _b.op(::Op::And, _b.op(::Op::ShrL, f.a, _b.op(::Op::Sub, f.b, _b.c(1))), _b.c(1));
+    case FlagOp::kShld: return _b.op(::Op::And, _b.op(::Op::ShrL, f.a, _b.op(::Op::Sub, _b.c(f.size * 8u), f.c)), _b.c(1));
+    case FlagOp::kShrd: return _b.op(::Op::And, _b.op(::Op::ShrL, f.a, _b.op(::Op::Sub, f.c, _b.c(1))), _b.c(1));
     case FlagOp::kProduct: return f.a;
     default: break;
     }
@@ -102,6 +104,8 @@ Value Lowering::overflow() {
     case FlagOp::kShl: return _b.op(::Op::Xor, top(f.r, f.size), carry());
     case FlagOp::kShr: return top(f.a, f.size);
     case FlagOp::kSar: return _b.c(0);
+    case FlagOp::kShld:
+    case FlagOp::kShrd: return top(differ(f.a, f.r), f.size);
     case FlagOp::kProduct: return f.a;
     default: return nullptr;
     }
@@ -196,9 +200,25 @@ Value Lowering::condition(uint32_t cc) {
         const Value a = load_flag_slot(1), b = load_flag_slot(2);
         join_val(cc == 0x2 ? is(::Op::LtU, a, b) : is(::Op::LeU, a, b));
         _b.bb = chk_logic;
-        _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, slow, RirBuilder::kLikely);
-        _b.bb = is_logic;
-        join_val(cc == 0x2 ? _b.c(0) : is(::Op::Eq, load_flag_slot(1), _b.c(0)));
+        if (cc == 0x2) {
+            Block *const chk_prod = _b.block(), *const is_prod = _b.block();
+            _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, chk_prod, RirBuilder::kLikely);
+            _b.bb = is_logic;
+            join_val(_b.c(0));
+            _b.bb = chk_prod;
+            _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, slow, RirBuilder::kLikely);
+            _b.bb = is_prod;
+            join_val(load_flag_slot(1));
+        } else {
+            _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, slow, RirBuilder::kLikely);
+            _b.bb = is_logic;
+            join_val(is(::Op::Eq, load_flag_slot(1), _b.c(0)));
+        }
+    } else if (cc == 0x0) {
+        Block* const is_prod = _b.block();
+        _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, slow, RirBuilder::kLikely);
+        _b.bb = is_prod;
+        join_val(load_flag_slot(1));
     } else if (cc == 0xC || cc == 0xE) {
         Block *const is_sub = _b.block(), *const chk_logic = _b.block(), *const is_logic = _b.block();
         const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kSubDef)), is(::Op::Eq, load_flag_slot(3), _b.c(0)));

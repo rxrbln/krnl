@@ -34,7 +34,7 @@ void Lowering::set_real_seg(uint32_t seg, Value sel) {
 Value Lowering::immediate(const JitInsn& n, uint32_t bytes) {
     if (n.patched && n.in.imm_bytes) {
         const uint64_t va = _region.base + n.rip + n.in.len - n.in.imm_bytes;
-        if (!_mode64 && Jit::direct_field(_shape, va)) {
+        if (!_mode64 && Jit::direct_field(_shape, va, _region.direct_end, _region.high_end)) {
             Value v = _b.load(n.in.imm_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
             if (n.in.imm_bytes < bytes) v = _b.sext(v, n.in.imm_bytes);
             return _b.zext(v, bytes);
@@ -147,6 +147,10 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (op & 4u) {
             const Value r = arithmetic(kind, reg(kAx, bytes, true), immediate(n, bytes), bytes, flags);
             if (!keeps) set_reg(kAx, bytes, r, true);
+        } else if (in.mod == 3 && (kind == 5 || kind == 6) && in.reg == in.rm) {
+            const Value z = bytes == 8 ? _b.c64(0) : _b.c(0);
+            set_reg(in.reg, bytes, z, in.rex);
+            flags = {FlagOp::kLogic, static_cast<uint8_t>(bytes), z, nullptr, nullptr, z};
         } else {
             const bool is_rmw = !keeps && !to_reg;
             const Value ca = (!is_rmw && _num_hoisted) ? cached_addr(in, bytes, false) : nullptr;
@@ -318,14 +322,26 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         set_reg(in.reg, bytes, _b.zext(offset(in), bytes), in.rex);
         return true;
     case 0x8F: { // POP r/m
-        if (which || (in.mod != 3 && (in.base == kSp || in.index == kSp))) return false;
+        if (which) return false;
         const Value sp = stack(0), v = load(kSs, sp, bytes);
         const Value new_sp = stack(static_cast<int32_t>(bytes));
         if (in.mod == 3) {
             set_reg(kSp, _shape.stack, new_sp, true);
             set_reg(in.rm, bytes, v, in.rex);
         } else {
-            store(in.seg, offset(in), bytes, v);
+            Value ea = nullptr;
+            if (in.base == kSp || in.index == kSp) {
+                // Intel SDM: POP [ESP/RSP + disp] computes EA using post-pop SP, while a store fault must roll back SP.
+                const Value saved_sp = _env.gpr[kSp];
+                const uint16_t saved_dirty = _env.dirty;
+                set_reg(kSp, _shape.stack, new_sp, true);
+                ea = offset(in);
+                _env.gpr[kSp] = saved_sp;
+                _env.dirty = saved_dirty;
+            } else {
+                ea = offset(in);
+            }
+            store(in.seg, ea, bytes, v);
             set_reg(kSp, _shape.stack, new_sp, true);
         }
         return true;
@@ -359,8 +375,9 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         _env.flags = {}, _env.flags_dirty = false;
         const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
         Value v = kept(bytes, rf_off);
-        if (bytes == 8) v = _b.op(::Op::And, v, _b.c64(~hw::kEflagsVm));
-        else if (bytes == 4) v = _b.op(::Op::And, v, _b.c(~static_cast<uint32_t>(hw::kEflagsVm)));
+        if (bytes == 8) v = _b.op(::Op::And, v, _b.c64(~(hw::kEflagsVm | hw::kEflagsRf)));
+        else if (bytes == 4) v = _b.op(::Op::And, v, _b.c(~static_cast<uint32_t>(hw::kEflagsVm | hw::kEflagsRf)));
+        v = _b.op(::Op::Or, v, _b.c(static_cast<uint32_t>(hw::kEflagsFixed)));
         push(bytes, v);
         return true;
     }
@@ -420,6 +437,46 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         for (AddrCache& c : _env.addrs) c = AddrCache{};
         return true;
     }
+    case 0xA6: case 0xA7: case 0xAE: case 0xAF: {
+        if (bytes > gpr_bytes()) return false;
+        const bool is_cmps = (op & 0xFEu) == 0xA6;
+        if (!in.rep) {
+            const Value di = reg(kDi, in.address, true);
+            const Value df = _b.op(::Op::And, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags)), _b.c(hw::kEflagsDf));
+            const Value delta = _b.select(is(::Op::Ne, df, _b.c(0)), _mode64 ? _b.c64(0ull - bytes) : _b.c(0u - bytes), _b.c(bytes));
+            if (is_cmps) {
+                const Value si = reg(kSi, in.address, true);
+                const Value a = load(in.seg, si, bytes);
+                const Value b = load(kEs, di, bytes);
+                arithmetic(7, a, b, bytes, flags);
+                set_reg(kSi, in.address, _b.zext(_b.op(::Op::Add, si, delta), in.address), true);
+            } else {
+                const Value b = load(kEs, di, bytes);
+                arithmetic(7, reg(kAx, bytes, true), b, bytes, flags);
+            }
+            set_reg(kDi, in.address, _b.zext(_b.op(::Op::Add, di, delta), in.address), true);
+            if (live_flags) set_flags(flags);
+            return true;
+        }
+        settle_rflags();
+        _env.flags = {}, _env.flags_dirty = false;
+        const uint32_t gb = gpr_bytes();
+        if (is_cmps) keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi), gpr(kSi));
+        else keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rax), gpr(kAx));
+        keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), gpr(kDi));
+        keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx), gpr(kCx));
+        const Value ok = _b.call(helper(Helper::kRepString), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+        set_reg(kDi, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi)), true);
+        if (is_cmps) set_reg(kSi, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)), true);
+        set_reg(kCx, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx)), true);
+        Block *const next = _b.block(), *const fail = _b.block();
+        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.bb = fail;
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.bb = next;
+        for (AddrCache& c : _env.addrs) c = AddrCache{};
+        return true;
+    }
     case 0xAC: case 0xAD: {
         if (in.rep || bytes > gpr_bytes()) return false;
         const Value si = reg(kSi, in.address, true);
@@ -440,7 +497,10 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         const uint32_t smask = bytes == 8 ? 63u : 31u;
         const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(in.imm) & smask : 1u;
         if (n.patched) return false;
-        if (by == 0 && in.mod == 3) return true;
+        if (by == 0 && in.mod == 3) {
+            if (_mode64 && bytes == 4) set_reg(in.rm, 4, reg(in.rm, 4, in.rex), in.rex);
+            return true;
+        }
         if ((which == 0 || which == 1) && by > 0) {
             const uint32_t w = bytes * 8u, rot = by % w;
             const Place p = place(in, bytes);
@@ -479,14 +539,31 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0xD2: case 0xD3: {
-        if ((which == 0 || which == 1) && flags_dead && (bytes == 4 || bytes == 8)) {
+        if ((which == 0 || which == 1) && (bytes == 4 || bytes == 8)) {
             const uint32_t bits = bytes * 8u;
             const Place p = place(in, bytes);
             const Value a = get(p, bytes, in.rex), by = _b.op(::Op::And, reg(kCx, 1, true), _b.c(bits - 1u));
             const Value left = which == 0 ? by : _b.op(::Op::Sub, _b.c(bits), by);
             const Value right = _b.op(::Op::Sub, _b.c(bits), left);
             const Value rot = _b.zext(_b.op(::Op::Or, _b.op(::Op::Shl, a, left), _b.op(::Op::ShrL, a, right)), bytes);
-            put(p, bytes, _b.select(is(::Op::Eq, by, _b.c(0)), a, rot), in.rex);
+            const Value r = _b.select(is(::Op::Eq, by, _b.c(0)), a, rot);
+            put(p, bytes, r, in.rex);
+            if (!flags_dead) {
+                settle_rflags();
+                Block *const nz = _b.block(), *const done = _b.block();
+                _b.br(is(::Op::Ne, by, _b.c(0)), nz, done, RirBuilder::kLikely);
+                _b.bb = nz;
+                const Value cf = which == 0 ? _b.op(::Op::And, r, _b.c(1)) : top(r, bytes);
+                const Value of = which == 0 ? _b.op(::Op::Xor, top(r, bytes), cf)
+                                            : _b.op(::Op::Xor, top(r, bytes), _b.op(::Op::And, _b.op(::Op::ShrL, r, _b.c(bits - 2u)), _b.c(1)));
+                const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+                const Value rf = _b.op(::Op::And, kept(4, rf_off), _b.c(~static_cast<uint32_t>(hw::kEflagsCf | hw::kEflagsOf)));
+                keep(4, rf_off, _b.op(::Op::Or, rf, _b.op(::Op::Or, cf, _b.op(::Op::Shl, of, _b.c(11)))));
+                _b.br(done);
+                _b.bb = done;
+                _env.flags = {};
+                _env.flags_dirty = false;
+            }
             return true;
         }
         if (which < 4) return false;
@@ -802,13 +879,39 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     case 0xA5: case 0xAD: {
         if (bytes != 4 && bytes != 8) return false;
         const uint32_t bits = bytes * 8u;
-        const Place p = place(in, bytes);
+        const Place p = place(in);
         const Value a = get(p, bytes, in.rex), b = reg(in.reg, bytes, in.rex), cnt = _b.op(::Op::And, reg(kCx, 1, true), _b.c(bits - 1u));
         const bool right = op & 8u;
         const Value kept = _b.op(right ? ::Op::ShrL : ::Op::Shl, a, cnt);
         const Value inv = _b.op(::Op::Sub, _b.c(bits), cnt);
         const Value moved = _b.select(is(::Op::Eq, cnt, _b.c(0)), _b.c(0), _b.op(right ? ::Op::Shl : ::Op::ShrL, b, inv));
-        put(p, bytes, _b.zext(_b.op(::Op::Or, kept, moved), bytes), in.rex);
+        const Value res = _b.zext(_b.op(::Op::Or, kept, moved), bytes);
+        if (p.memory) {
+            if (live_flags) flush_flags();
+            Block *const nz = _b.block(), *const done = _b.block();
+            _b.br(is(::Op::Ne, cnt, _b.c(0)), nz, done, RirBuilder::kLikely);
+            _b.bb = nz;
+            put(p, bytes, res, in.rex);
+            if (live_flags) {
+                const FlagOp fop = right ? FlagOp::kShrd : FlagOp::kShld;
+                store_flag_slot(0, _b.c(static_cast<uint32_t>(fop) | (bytes << 8)));
+                store_flag_slot(1, a);
+                store_flag_slot(2, b);
+                store_flag_slot(3, cnt);
+            }
+            _b.br(done);
+            _b.bb = done;
+            if (live_flags) {
+                _env.flags = {};
+                _env.flags_dirty = false;
+            }
+            return true;
+        }
+        if (_mode64 && bytes == 4) {
+            set_reg(in.rm, 8, _b.select(is(::Op::Eq, cnt, _b.c(0)), gpr(in.rm), res), true);
+        } else {
+            put(p, bytes, res, in.rex);
+        }
         if (live_flags) {
             flush_flags();
             Block *const nz = _b.block(), *const done = _b.block();

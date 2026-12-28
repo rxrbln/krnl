@@ -59,7 +59,8 @@ void Vsock::reap_done() {
             ++i;
             continue;
         }
-        _conn_map.erase(conn_key(_connections[i]->guest_port, _connections[i]->host_port));
+        const uint64_t key = conn_key(_connections[i]->guest_port, _connections[i]->host_port);
+        if (const auto it = _conn_map.find(key); it != _conn_map.end() && it->second == _connections[i].get()) _conn_map.erase(it);
         std::swap(_connections[i], _connections.back());
         _connections.pop_back();
     }
@@ -129,16 +130,17 @@ void Vsock::input(const VirtioVsockHdr& h, const Chain& chain) {
         refuse(h);
         return;
     }
+    if (h.op == kVirtioVsockReset) {
+        c->state = Connection::kDone, c->reply = 0;
+        c->readable = c->shuts = c->tells = false;
+        return;
+    }
     c->peer_buffer = h.buf_alloc, c->peer_forwarded = h.fwd_cnt;
     if (c->sent - c->peer_forwarded > c->peer_buffer) return end(*c);
     switch (h.op) {
     case kVirtioVsockResponse:
         if (c->state != Connection::kAsked) return end(*c);
         c->state = Connection::kOpen;
-        return;
-    case kVirtioVsockReset:
-        c->state = Connection::kDone, c->reply = 0;
-        c->readable = c->shuts = c->tells = false;
         return;
     case kVirtioVsockShutdown:
         if (h.flags & kVirtioVsockNoReceive) c->guest_receives = false;
@@ -174,8 +176,13 @@ size_t Vsock::put_data(Chain& chain, Connection& c) {
         do {
             r = read(c.in, p, n);
         } while (r < 0 && errno == EINTR);
-        if (r > 0) done += static_cast<size_t>(r);
-        else c.readable = false, ended = r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
+        if (r > 0) {
+            done += static_cast<size_t>(r);
+            if (static_cast<size_t>(r) < n) c.readable = false;
+        } else {
+            c.readable = false;
+            ended = r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
+        }
         return r == static_cast<ssize_t>(n);
     });
     if (ended) {

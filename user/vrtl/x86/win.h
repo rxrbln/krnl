@@ -80,6 +80,7 @@ public:
     uint32_t write_cstr(uint32_t va, uint32_t cap, const std::string& s);
     uint32_t write_wstr_ascii(uint32_t va, uint32_t cap_chars, const std::string& s);
     uint32_t arg(const abi::x86::VmRegs& regs, uint32_t index) const;
+    std::string format_printf(const std::string& fmt, uint32_t va_list_ptr) const;
 
     // Arena virtual & heap memory management
     uint32_t vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align = 4096u);
@@ -322,6 +323,8 @@ private:
         bool exited = false;
         uint32_t exit_code = 0u;
         uint32_t wait_handle = 0u;
+        std::vector<uint32_t> wait_handles;
+        bool wait_all = false;
         uint32_t wait_cs = 0u;
         uint64_t sleep_until_ns = 0u;
         uint64_t wait_deadline_ns = 0u;

@@ -30,20 +30,53 @@ constexpr uint32_t kMaxTries = 8;
 inline bool before(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) < 0; }
 
 // RFC 1071; a part of odd length has to be the last one.
+// Endian-independent 32-bit word accumulation folded once at the end.
 inline uint32_t sum(const uint8_t* p, size_t n, uint32_t s = 0) {
-    uint64_t t = s;
-    for (; n > 1; p += 2, n -= 2) t += rd_be16(p);
-    if (n) t += static_cast<uint32_t>(*p) << 8;
+    uint64_t acc = 0;
+    while (n >= 8u) {
+        uint32_t w0, w1;
+        __builtin_memcpy(&w0, p, 4u);
+        __builtin_memcpy(&w1, p + 4u, 4u);
+        acc += w0;
+        acc += w1;
+        p += 8u;
+        n -= 8u;
+    }
+    if (n >= 4u) {
+        uint32_t w;
+        __builtin_memcpy(&w, p, 4u);
+        acc += w;
+        p += 4u;
+        n -= 4u;
+    }
+    if (n >= 2u) {
+        uint16_t h;
+        __builtin_memcpy(&h, p, 2u);
+        acc += h;
+        p += 2u;
+        n -= 2u;
+    }
+    if (n) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        acc += *p;
+#else
+        acc += static_cast<uint32_t>(*p) << 8;
+#endif
+    }
+    while (acc >> 16) acc = (acc & 0xFFFFu) + (acc >> 16);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint32_t t = s + __builtin_bswap16(static_cast<uint16_t>(acc));
+#else
+    uint32_t t = s + static_cast<uint16_t>(acc);
+#endif
     while (t >> 16) t = (t & 0xFFFFu) + (t >> 16);
-    return static_cast<uint32_t>(t);
+    return t;
 }
 inline uint16_t fold(uint32_t s) { return static_cast<uint16_t>(~s); }
 inline uint32_t pseudo(uint32_t src, uint32_t dst, uint8_t proto, size_t n) {
-    uint8_t h[12];
-    wr_be32(h, src), wr_be32(h + 4, dst);
-    h[8] = 0, h[9] = proto;
-    wr_be16(h + 10, static_cast<uint16_t>(n));
-    return sum(h, sizeof(h));
+    uint32_t t = (src >> 16) + (src & 0xFFFFu) + (dst >> 16) + (dst & 0xFFFFu) + proto + static_cast<uint16_t>(n);
+    while (t >> 16) t = (t & 0xFFFFu) + (t >> 16);
+    return t;
 }
 
 inline sockaddr_in address(uint32_t ip, uint16_t port) {

@@ -458,7 +458,14 @@ void Jit::connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at, c
     r.blocks[0].edges = 1;
     for (JitBlock& b : r.blocks) {
         const JitInsn& n = r.insns[b.first + b.count - 1u];
-        const Flow f = flow(n.in);
+        Flow f = flow(n.in);
+        if (f == Flow::kStop) {
+            const uint32_t op = n.in.op;
+            if (op == 0xFA || op == 0xFB || op == 0x9D || op == 0x07 || op == 0x1F || op == (kOp0F | 0xA1) || op == (kOp0F | 0xA9) || op == 0x8E || op == 0xC4 || op == 0xC5 ||
+                (op == (kOp0F | 0x20) && n.in.mod == 3 && n.in.reg == 2) || op == (kOp0F | 0x31) ||
+                (op == (kOp0F | 0x01) && ((n.in.mod != 3 && (n.in.reg & 7u) == 7) || (n.in.mod == 3 && (n.in.reg & 7u) == 7 && (n.in.rm & 7u) == 0))))
+                f = Flow::kPlain;
+        }
         b.next_rip = n.rip + n.in.len;
         if (f == Flow::kBranch || f == Flow::kJump) b.taken_rip = branch_target(n.in, n.rip), b.taken = edge(b, b.taken_rip, true);
         if (f == Flow::kBranch || f == Flow::kPlain) b.next = edge(b, b.next_rip, true);
@@ -473,6 +480,7 @@ void Jit::keep_code(Region& r) {
     for (JitInsn& n : r.insns) order.push_back(&n);
     std::sort(order.begin(), order.end(), [](const JitInsn* a, const JitInsn* b) { return a->rip < b->rip; });
     r.chunks.clear(), r.bytes.clear(), r.fields.clear();
+    r.direct_end = _i._state.direct_end, r.high_end = _i._state.high_end;
     r.last = 0;
     auto add = [&](uint64_t va, uint32_t bytes) {
         while (bytes) {
@@ -720,7 +728,7 @@ bool Jit::enter(Region& r) {
             }
         }
         for (Region::Field& f : r.fields) {
-            if (direct_field(r.shape, f.va)) continue; // loaded directly from guest RAM in JIT
+            if (direct_field(r.shape, f.va, r.direct_end, r.high_end)) continue; // loaded directly from guest RAM in JIT
             const Interpreter::Page* const p = _i.page(f.va, false);
             if (!p || !p->host) return _i._ok = true, false;
             if (!p->global) non_global = true;

@@ -137,7 +137,8 @@ void PciDevice::message(uint32_t vector) {
     {
         Guard guard(_table_mutex);
         e = _table[vector];
-        if ((e.control & kMsixEntryMasked) || (_msix_control & (kMsixEnable | kMsixMaskAll)) != kMsixEnable) {
+        if (!(_msix_control & kMsixEnable)) return;
+        if ((e.control & kMsixEntryMasked) || (_msix_control & kMsixMaskAll)) {
             _pending[vector] = 1;
             return;
         }

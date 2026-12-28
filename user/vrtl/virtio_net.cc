@@ -201,7 +201,8 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
         const uint32_t target = Nat::hash(ptr, len) % _lane_count;
         if (target == lane.index) {
             const size_t base = local_tx.data.size();
-            local_tx.data.insert(local_tx.data.end(), ptr, ptr + len);
+            local_tx.data.resize(base + len);
+            memcpy(local_tx.data.data() + base, ptr, len);
             local_tx.ends.push_back(static_cast<uint32_t>(base + len));
         } else {
             lane.remote_scratch[target].push_back({start, len});
@@ -219,7 +220,8 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
                     if (to.pending_tx.ends.size() >= Lane::kMaxPendingTx || to.pending_tx.data.size() + s.len > kMaxBatchBytes) break;
                     const uint8_t* const ptr = scratch.data.data() + s.start;
                     const size_t base = to.pending_tx.data.size();
-                    to.pending_tx.data.insert(to.pending_tx.data.end(), ptr, ptr + s.len);
+                    to.pending_tx.data.resize(base + s.len);
+                    memcpy(to.pending_tx.data.data() + base, ptr, s.len);
                     to.pending_tx.ends.push_back(static_cast<uint32_t>(base + s.len));
                     wake = true;
                 }
@@ -245,7 +247,8 @@ void VirtioNet::Lane::flush_rx(bool include_current) {
             q.publish(card->_vm);
             if (card->running()) card->interrupt(qi);
         }
-        if (card->running()) (void)q.ask(card->_vm, true);
+        // Only arm ask() when the queue is empty so we never clobber ask_beyond() set by mergeable-buffer send().
+        if (card->running() && q.waiting(card->_vm) == 0 && q.ask(card->_vm, true)) waker.wake();
     }
 }
 
@@ -364,6 +367,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
     const uint32_t qi = card->receiving_index(index);
     Virtqueue& q = card->queue(qi);
     Guard guard(q.mutex);
+    if (!card->running()) return false;
     const size_t head = card->header(), all = head + f.head_bytes + f.bytes;
     size_t at;
     auto fill = [&](Chain& chain, size_t from) { // with the rest of the frame
@@ -407,7 +411,11 @@ bool VirtioNet::Lane::send(const Frame& f) {
         if (at >= all) break;
         const uint16_t seen = q.popped();
         q.unpop(static_cast<uint16_t>(used.size()));
-        if (!dry || !q.ask_beyond(vm, seen) || tries + 1u == 2u) return false;
+        if (!dry || !q.ask_beyond(vm, seen)) return false;
+        if (tries + 1u == 2u) {
+            waker.wake();
+            return false;
+        }
     }
     VirtioNetHdr h{};
     if (f.checksum_at) {

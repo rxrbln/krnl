@@ -452,14 +452,46 @@ void Sb16::make(int16_t* to, uint32_t frames) {
             const uint32_t step = t.wide ? 2u : 1u;
             const int32_t g0 = _gain[0] >> 1, g1 = _gain[1] >> 1;
             const uint8_t* p = buf;
-            for (uint32_t k = 0; k < got_frames; ++k) {
-                const int32_t left = decode(p);
-                p += step;
-                _level[0] = left;
-                _level[1] = t.stereo ? decode(p) : left;
-                if (t.stereo) p += step;
-                *to++ = static_cast<int16_t>((_level[0] * g0) >> 15);
-                *to++ = static_cast<int16_t>((_level[1] * g1) >> 15);
+            if (got_frames) {
+                int32_t l0 = _level[0], l1 = _level[1];
+                if (!t.wide && !t.is_signed && !t.stereo) {
+                    for (uint32_t k = 0; k < got_frames; ++k) {
+                        l0 = l1 = static_cast<int16_t>((p[k] ^ 0x80u) << 8);
+                        *to++ = static_cast<int16_t>((l0 * g0) >> 15);
+                        *to++ = static_cast<int16_t>((l1 * g1) >> 15);
+                    }
+                    p += got_frames;
+                } else if (!t.wide && !t.is_signed && t.stereo) {
+                    for (uint32_t k = 0; k < got_frames; ++k, p += 2u) {
+                        l0 = static_cast<int16_t>((p[0] ^ 0x80u) << 8);
+                        l1 = static_cast<int16_t>((p[1] ^ 0x80u) << 8);
+                        *to++ = static_cast<int16_t>((l0 * g0) >> 15);
+                        *to++ = static_cast<int16_t>((l1 * g1) >> 15);
+                    }
+                } else if (t.wide && t.is_signed && t.stereo) {
+                    for (uint32_t k = 0; k < got_frames; ++k, p += 4u) {
+                        l0 = static_cast<int16_t>(static_cast<uint16_t>(p[0] | static_cast<uint16_t>(p[1]) << 8));
+                        l1 = static_cast<int16_t>(static_cast<uint16_t>(p[2] | static_cast<uint16_t>(p[3]) << 8));
+                        *to++ = static_cast<int16_t>((l0 * g0) >> 15);
+                        *to++ = static_cast<int16_t>((l1 * g1) >> 15);
+                    }
+                } else if (t.wide && t.is_signed && !t.stereo) {
+                    for (uint32_t k = 0; k < got_frames; ++k, p += 2u) {
+                        l0 = l1 = static_cast<int16_t>(static_cast<uint16_t>(p[0] | static_cast<uint16_t>(p[1]) << 8));
+                        *to++ = static_cast<int16_t>((l0 * g0) >> 15);
+                        *to++ = static_cast<int16_t>((l1 * g1) >> 15);
+                    }
+                } else {
+                    for (uint32_t k = 0; k < got_frames; ++k) {
+                        l0 = decode(p);
+                        p += step;
+                        l1 = t.stereo ? decode(p) : l0;
+                        if (t.stereo) p += step;
+                        *to++ = static_cast<int16_t>((l0 * g0) >> 15);
+                        *to++ = static_cast<int16_t>((l1 * g1) >> 15);
+                    }
+                }
+                _level[0] = l0, _level[1] = l1;
             }
             const uint32_t consumed_samples = got_frames * samples_per_frame;
             t.left -= consumed_samples;

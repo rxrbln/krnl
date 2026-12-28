@@ -591,31 +591,8 @@ uint32_t Win::u32_get_window_long_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::u32_wsprintf_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t dst_va = arg(regs, 0), fmt_va = arg(regs, 1);
     const std::string fmt = read_cstr(fmt_va, 1024u);
-    std::string out;
-    uint32_t ai = 2u;
-    for (size_t i = 0; i < fmt.size() && out.size() < 1023u; ++i) {
-        if (fmt[i] != '%' || i + 1 >= fmt.size()) { out.push_back(fmt[i]); continue; }
-        ++i;
-        while (i < fmt.size() && (fmt[i] == '-' || fmt[i] == '0' || (fmt[i] >= '1' && fmt[i] <= '9') || fmt[i] == 'l')) ++i;
-        if (i >= fmt.size()) break;
-        char tmp[32]{};
-        const uint32_t v = arg(regs, ai++);
-        std::string piece;
-        switch (fmt[i]) {
-        case '%': --ai; piece.push_back('%'); break;
-        case 's': piece = read_cstr(v, 1024u); break;
-        case 'd': case 'i': snprintf(tmp, sizeof(tmp), "%d", static_cast<int32_t>(v)); piece = tmp; break;
-        case 'u': snprintf(tmp, sizeof(tmp), "%u", v); piece = tmp; break;
-        case 'x': snprintf(tmp, sizeof(tmp), "%x", v); piece = tmp; break;
-        case 'X': snprintf(tmp, sizeof(tmp), "%X", v); piece = tmp; break;
-        case 'c': piece.push_back(static_cast<char>(v & 0xFFu)); break;
-        default: break;
-        }
-        const size_t avail = 1023u - out.size();
-        if (piece.size() > avail) piece.resize(avail);
-        out += piece;
-    }
-    return write_cstr(dst_va, 1024u, out);
+    const uint32_t ap = static_cast<uint32_t>(regs.rsp) + 12u;
+    return write_cstr(dst_va, 1024u, format_printf(fmt, ap));
 }
 
 // --- gdi32 ---
@@ -724,8 +701,8 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
     if (end_x > 4096) end_x = 4096;
     if (end_y < 480) end_y = 480;
     if (end_y > 4096) end_y = 4096;
-    const uint32_t want_w = static_cast<uint32_t>(end_x);
-    const uint32_t want_h = static_cast<uint32_t>(end_y);
+    const uint32_t want_w = static_cast<uint32_t>(end_x) > _pic.width ? static_cast<uint32_t>(end_x) : _pic.width;
+    const uint32_t want_h = static_cast<uint32_t>(end_y) > _pic.height ? static_cast<uint32_t>(end_y) : _pic.height;
     bool full_dirty = false;
     if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
         _pic.width = want_w;
@@ -752,12 +729,21 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
     const uint32_t usx = static_cast<uint32_t>(csx);
 
     if (src.bpp == 8u) {
+        uint32_t pal32[256];
+        for (uint32_t i = 0; i < 256u; ++i) pal32[i] = 0xFF000000u | src.palette[i];
         for (int32_t y = 0; y < ih; ++y) {
             const uint32_t ry = static_cast<uint32_t>(csy + y);
             const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
             const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + usx;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
-            for (int32_t x = 0; x < iw; ++x) dst[x] = 0xFF000000u | src.palette[row[x]];
+            int32_t x = 0;
+            for (; x + 4 <= iw; x += 4) {
+                dst[x + 0] = pal32[row[x + 0]];
+                dst[x + 1] = pal32[row[x + 1]];
+                dst[x + 2] = pal32[row[x + 2]];
+                dst[x + 3] = pal32[row[x + 3]];
+            }
+            for (; x < iw; ++x) dst[x] = pal32[row[x]];
         }
     } else if (src.bpp == 16u) {
         for (int32_t y = 0; y < ih; ++y) {
@@ -796,10 +782,22 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
             const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + static_cast<size_t>(usx) * 4u;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
-            for (int32_t x = 0; x < iw; ++x) {
+            int32_t x = 0;
+            for (; x + 4 <= iw; x += 4) {
+                uint32_t p0, p1, p2, p3;
+                memcpy(&p0, row + static_cast<size_t>(x + 0) * 4u, 4u);
+                memcpy(&p1, row + static_cast<size_t>(x + 1) * 4u, 4u);
+                memcpy(&p2, row + static_cast<size_t>(x + 2) * 4u, 4u);
+                memcpy(&p3, row + static_cast<size_t>(x + 3) * 4u, 4u);
+                dst[x + 0] = 0xFF000000u | p0;
+                dst[x + 1] = 0xFF000000u | p1;
+                dst[x + 2] = 0xFF000000u | p2;
+                dst[x + 3] = 0xFF000000u | p3;
+            }
+            for (; x < iw; ++x) {
                 uint32_t p = 0;
                 memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
-                dst[x] = 0xFF000000u | (p & 0x00FFFFFFu);
+                dst[x] = 0xFF000000u | p;
             }
         }
     }
@@ -809,6 +807,7 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             full_dirty = true;
         }
         if (_window) {
+            if (!_window->shown()) full_dirty = true;
             _window->show(_pic, false,
                           full_dirty ? 0u : static_cast<uint32_t>(cy0),
                           full_dirty ? ~0u : static_cast<uint32_t>(cy0 + ch));
@@ -836,8 +835,8 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
     if (end_x > 4096) end_x = 4096;
     if (end_y < 480) end_y = 480;
     if (end_y > 4096) end_y = 4096;
-    const uint32_t want_w = static_cast<uint32_t>(end_x);
-    const uint32_t want_h = static_cast<uint32_t>(end_y);
+    const uint32_t want_w = static_cast<uint32_t>(end_x) > _pic.width ? static_cast<uint32_t>(end_x) : _pic.width;
+    const uint32_t want_h = static_cast<uint32_t>(end_y) > _pic.height ? static_cast<uint32_t>(end_y) : _pic.height;
     bool full_dirty = false;
     if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
         _pic.width = want_w;
@@ -908,6 +907,7 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
             full_dirty = true;
         }
         if (_window) {
+            if (!_window->shown()) full_dirty = true;
             _window->show(_pic, false,
                           full_dirty ? 0u : static_cast<uint32_t>(static_cast<int64_t>(dy) + y_start),
                           full_dirty ? ~0u : static_cast<uint32_t>(static_cast<int64_t>(dy) + y_end));
@@ -953,7 +953,12 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
             if (cw > 0 && ch > 0) {
                 const size_t by = s.bpp / 8u;
                 const size_t row_bytes = static_cast<size_t>(cw) * by;
-                for (int64_t y = 0; y < ch; ++y) {
+                const bool rev_y = (s.bits_va == d.bits_va && s.top_down == d.top_down &&
+                                    (s.top_down ? (cy0 > csy) : (cy0 < csy)));
+                const int64_t y_beg = rev_y ? (ch - 1) : 0;
+                const int64_t y_end = rev_y ? -1 : ch;
+                const int64_t y_step = rev_y ? -1 : 1;
+                for (int64_t y = y_beg; y != y_end; y += y_step) {
                     const uint32_t ry = static_cast<uint32_t>(csy + y);
                     const uint32_t ty = static_cast<uint32_t>(cy0 + y);
                     const uint32_t sr = s.top_down ? ry : (s.height - 1u - ry);

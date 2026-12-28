@@ -27,7 +27,7 @@ void Rtc::schedule(uint64_t now) {
         _next_pie = kNever;
         return;
     }
-    const uint32_t shift = rs < 3u ? 3u : rs; // minimum 8192 Hz (clamp 1..2 to 3 as hardware does for 128..8192 Hz)
+    const uint32_t shift = rs < 3u ? static_cast<uint32_t>(rs + 7u) : static_cast<uint32_t>(rs); // MC146818A: RS=1->256 Hz (8), RS=2->128 Hz (9), RS=3->8192 Hz .. RS=15->2 Hz
     const uint64_t period_ns = (uint64_t{1} << (shift - 1u)) * 1'000'000'000ull / 32768ull;
     const uint64_t base = now ? now : now_ns();
     _next_pie = period_ns >= kNever - base ? kNever : base + period_ns;

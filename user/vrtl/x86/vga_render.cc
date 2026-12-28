@@ -120,19 +120,47 @@ void Vga::render_16(Picture& p) const {
                 *to++ = colors[(idx >> ((7u - b) * 4u)) & 15u];
             rem -= lead, col = 1u;
         }
-        while (rem >= 8u) {
-            const uint32_t cell = cell_data[((addr + col) << s) & cmask];
-            const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
-                                 (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
-            to[0] = colors[idx >> 28];
-            to[1] = colors[(idx >> 24) & 15u];
-            to[2] = colors[(idx >> 20) & 15u];
-            to[3] = colors[(idx >> 16) & 15u];
-            to[4] = colors[(idx >> 12) & 15u];
-            to[5] = colors[(idx >> 8) & 15u];
-            to[6] = colors[(idx >> 4) & 15u];
-            to[7] = colors[idx & 15u];
-            to += 8u, rem -= 8u, ++col;
+        const uint32_t n8 = rem >> 3;
+        if (s == 0 && n8 <= _cells.size() - ((addr + col) & cmask)) {
+            const uint32_t* const src = cell_data + ((addr + col) & cmask);
+            const uint32_t c0 = colors[0];
+            for (uint32_t k = 0; k < n8; ++k, to += 8u) {
+                const uint32_t cell = src[k];
+                if (cell == 0u) {
+                    to[0] = to[1] = to[2] = to[3] = to[4] = to[5] = to[6] = to[7] = c0;
+                    continue;
+                }
+                const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
+                                     (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
+                to[0] = colors[idx >> 28];
+                to[1] = colors[(idx >> 24) & 15u];
+                to[2] = colors[(idx >> 20) & 15u];
+                to[3] = colors[(idx >> 16) & 15u];
+                to[4] = colors[(idx >> 12) & 15u];
+                to[5] = colors[(idx >> 8) & 15u];
+                to[6] = colors[(idx >> 4) & 15u];
+                to[7] = colors[idx & 15u];
+            }
+            rem &= 7u, col += n8;
+        } else {
+            while (rem >= 8u) {
+                const uint32_t cell = cell_data[((addr + col) << s) & cmask];
+                if (cell == 0u) {
+                    to[0] = to[1] = to[2] = to[3] = to[4] = to[5] = to[6] = to[7] = colors[0];
+                } else {
+                    const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
+                                         (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
+                    to[0] = colors[idx >> 28];
+                    to[1] = colors[(idx >> 24) & 15u];
+                    to[2] = colors[(idx >> 20) & 15u];
+                    to[3] = colors[(idx >> 16) & 15u];
+                    to[4] = colors[(idx >> 12) & 15u];
+                    to[5] = colors[(idx >> 8) & 15u];
+                    to[6] = colors[(idx >> 4) & 15u];
+                    to[7] = colors[idx & 15u];
+                }
+                to += 8u, rem -= 8u, ++col;
+            }
         }
         if (rem) {
             const uint32_t cell = cell_data[((addr + col) << s) & cmask];
@@ -186,7 +214,19 @@ void Vga::render_256(Vm& vm, Picture& p) const {
             const uint32_t n4 = rem >> 2;
             if (n4 <= _cells.size() - idx) {
                 const uint32_t* src = cell_data + idx;
-                for (uint32_t k = 0; k < n4; ++k, to += 4u) {
+                uint32_t k = 0;
+                for (; k + 2u <= n4; k += 2u, to += 8u) {
+                    const uint32_t c0 = src[k], c1 = src[k + 1u];
+                    to[0] = colors[c0 & 0xFFu];
+                    to[1] = colors[(c0 >> 8) & 0xFFu];
+                    to[2] = colors[(c0 >> 16) & 0xFFu];
+                    to[3] = colors[c0 >> 24];
+                    to[4] = colors[c1 & 0xFFu];
+                    to[5] = colors[(c1 >> 8) & 0xFFu];
+                    to[6] = colors[(c1 >> 16) & 0xFFu];
+                    to[7] = colors[c1 >> 24];
+                }
+                for (; k < n4; ++k, to += 4u) {
                     const uint32_t c = src[k];
                     to[0] = colors[c & 0xFFu];
                     to[1] = colors[(c >> 8) & 0xFFu];

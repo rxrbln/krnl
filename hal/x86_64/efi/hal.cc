@@ -1776,6 +1776,7 @@ bool vm_query_op(abi::VmCaps* out) {
 }
 
 void ctx_store(hal::TaskContext* ctx);
+void ctx_store_fpu(hal::TaskContext* ctx);
 void ctx_load(const hal::TaskContext* ctx);
 void ctx_load_fpu(const hal::TaskContext* ctx);
 void fpu_save(uint8_t* area);
@@ -1872,15 +1873,18 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
         __atomic_store_n(&me.last_vcpu, &v, __ATOMIC_RELEASE);
     }
     auto* fpu = reinterpret_cast<uint8_t*>(phys_ptr(g_amd_svm.available ? svm_vcpu(v).fpu_pa : vmx_vcpu(v).fpu_pa));
-    ctx_store(me.ctx);
+    ctx_store_fpu(me.ctx);
     fpu_restore(fpu);
-    const uint64_t fs_base = me.ctx ? me.ctx->tls : read_fs_base();
-    const bool ok = g_amd_svm.available
-        ? g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), run)
-        : g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open);
-    if (!g_amd_svm.available && !me.tss_io_open) me.tr_truncated = true;
+    bool ok = false;
+    if (g_amd_svm.available) {
+        ok = g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), run);
+    } else {
+        const uint64_t fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
+        ok = g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open, !g_has_fsgsbase, me.user_gs_base);
+        if (!me.tss_io_open) me.tr_truncated = true;
+    }
     fpu_save(fpu);
-    // Both SVM (VMLOAD host_vmcb) and VT-x (VMCS_HOST_FS_BASE) already restored IA32_FS_BASE.
+    // Both SVM (VMLOAD host_vmcb) and VT-x (VMCS_HOST_FS_BASE + host_kgs) already restored FS_BASE & KERNEL_GS_BASE.
     ctx_load_fpu(me.ctx);
     return ok;
 }
@@ -2163,7 +2167,7 @@ void fpu_restore(const uint8_t* area) {
     }
 }
 
-void ctx_store(hal::TaskContext* ctx) {
+void ctx_store_fpu(hal::TaskContext* ctx) {
     Cpu& me = this_cpu();
     if (!ctx || me.ctx != ctx) return;
     if (g_xsave_mask && !ctx->fpu_valid) {
@@ -2171,6 +2175,12 @@ void ctx_store(hal::TaskContext* ctx) {
     }
     fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
+}
+
+void ctx_store(hal::TaskContext* ctx) {
+    Cpu& me = this_cpu();
+    if (!ctx || me.ctx != ctx) return;
+    ctx_store_fpu(ctx);
     if (g_has_fsgsbase) {
         ctx->tls = read_fs_base();
         ctx->gs_base = rdmsr(hw::kMsrKernelGsBase);

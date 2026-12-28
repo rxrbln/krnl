@@ -84,7 +84,7 @@ bool VirtioConsole::push_input(const uint8_t* p, size_t n) {
             return false;
         }
         append_rx_locked(p, n);
-        if (running()) (void)q.ask(_vm, true);
+        if (running() && q.ask(_vm, true)) (void)drain_rx_locked(q);
         return true;
     }
     size_t offset = 0;
@@ -109,7 +109,7 @@ bool VirtioConsole::push_input(const uint8_t* p, size_t n) {
         const size_t rem = n - offset;
         const size_t keep = rem <= kMaxRxBuffer ? rem : kMaxRxBuffer;
         append_rx_locked(p + offset, keep);
-        if (running()) (void)q.ask(_vm, true);
+        if (running() && q.ask(_vm, true)) (void)drain_rx_locked(q);
     }
     return true;
 }
@@ -121,19 +121,21 @@ void VirtioConsole::drain_tx() {
         Guard g(q.mutex);
         const uint32_t limit = q.size;
         uint32_t popped = 0;
-        for (; popped < limit && running() && q.pop(_vm, _tx_chain); ++popped) {
-            _tx_chain.each(false, 0, _tx_chain.readable(), [&](const uint8_t* p, size_t len) {
-                _console.write(p, len);
-                wrote = true;
-                return true;
-            });
-            q.put(_vm, _tx_chain.head(), 0);
-        }
+        do {
+            for (; popped < limit && running() && q.pop(_vm, _tx_chain); ++popped) {
+                _tx_chain.each(false, 0, _tx_chain.readable(), [&](const uint8_t* p, size_t len) {
+                    _console.write(p, len);
+                    wrote = true;
+                    return true;
+                });
+                q.put(_vm, _tx_chain.head(), 0);
+            }
+        } while (popped < limit && running() && q.ask(_vm, true));
         if (popped) {
             q.publish(_vm);
             if (running()) interrupt(kTx);
         }
-        if (running()) (void)q.ask(_vm, true);
+        if (popped >= limit && running()) (void)q.ask(_vm, true);
     }
     if (wrote) _console.flush();
 }

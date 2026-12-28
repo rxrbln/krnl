@@ -1015,45 +1015,68 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
             wr32(t.wait_cs + 8u, rd32(t.wait_cs + 8u) + 1u);
             t.wait_cs = 0u;
         }
-        if (t.wait_handle) {
-            HandleObj* h = get_handle(t.wait_handle);
-            if (!h) {
-                t.wait_handle = 0;
-                t.wait_deadline_ns = 0;
-                return true;
-            }
+        auto handle_ready = [&](uint32_t hv) -> bool {
+            HandleObj* h = get_handle(hv);
+            if (!h) return true;
             if (h->kind == HandleKind::kThread) {
                 const size_t ti = h->aux0;
-                if (ti < _threads.size() && !_threads[ti].exited) {
-                    if (t.wait_deadline_ns && now >= t.wait_deadline_ns) {
-                        t.wait_handle = 0;
+                return !(ti < _threads.size() && !_threads[ti].exited);
+            }
+            if (h->kind == HandleKind::kEvent) return h->flag1;
+            return true;
+        };
+        auto consume_handle = [&](uint32_t hv) {
+            if (HandleObj* h = get_handle(hv); h && h->kind == HandleKind::kEvent && !h->flag0) h->flag1 = false;
+        };
+        if (!t.wait_handles.empty()) {
+            if (t.wait_all) {
+                bool all_ready = true;
+                for (uint32_t hv : t.wait_handles) {
+                    if (!handle_ready(hv)) { all_ready = false; break; }
+                }
+                if (all_ready) {
+                    for (uint32_t hv : t.wait_handles) consume_handle(hv);
+                    t.wait_handles.clear();
+                    t.wait_all = false;
+                    t.wait_deadline_ns = 0;
+                    (is_cur ? regs.rax : t.regs.rax) = 0u;
+                    return true;
+                }
+            } else {
+                for (size_t wi = 0; wi < t.wait_handles.size(); ++wi) {
+                    if (handle_ready(t.wait_handles[wi])) {
+                        consume_handle(t.wait_handles[wi]);
+                        t.wait_handles.clear();
+                        t.wait_all = false;
                         t.wait_deadline_ns = 0;
-                        (is_cur ? regs.rax : t.regs.rax) = 0x00000102u; // WAIT_TIMEOUT
+                        (is_cur ? regs.rax : t.regs.rax) = static_cast<uint32_t>(wi);
                         return true;
                     }
-                    return false;
                 }
+            }
+            if (t.wait_deadline_ns && now >= t.wait_deadline_ns) {
+                t.wait_handles.clear();
+                t.wait_all = false;
+                t.wait_deadline_ns = 0;
+                (is_cur ? regs.rax : t.regs.rax) = 0x00000102u; // WAIT_TIMEOUT
+                return true;
+            }
+            return false;
+        }
+        if (t.wait_handle) {
+            if (handle_ready(t.wait_handle)) {
+                consume_handle(t.wait_handle);
                 t.wait_handle = 0;
                 t.wait_deadline_ns = 0;
                 return true;
             }
-            if (h->kind == HandleKind::kEvent) {
-                if (!h->flag1) {
-                    if (t.wait_deadline_ns && now >= t.wait_deadline_ns) {
-                        t.wait_handle = 0;
-                        t.wait_deadline_ns = 0;
-                        (is_cur ? regs.rax : t.regs.rax) = 0x00000102u; // WAIT_TIMEOUT
-                        return true;
-                    }
-                    return false;
-                }
-                if (!h->flag0) h->flag1 = false; // auto-reset
+            if (t.wait_deadline_ns && now >= t.wait_deadline_ns) {
                 t.wait_handle = 0;
                 t.wait_deadline_ns = 0;
+                (is_cur ? regs.rax : t.regs.rax) = 0x00000102u; // WAIT_TIMEOUT
                 return true;
             }
-            t.wait_handle = 0;
-            t.wait_deadline_ns = 0;
+            return false;
         }
         return true;
     };
@@ -1089,7 +1112,22 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
         mix_dsound_audio();
         next = pick_next(qpc_now() * 1000ull);
     }
-    if (next == n || next == _cur_thread) {
+    if (next == n) {
+        // No thread can run (deadlock or shutdown): clear any pending wait on current thread and report WAIT_TIMEOUT
+        // instead of leaving stale wait state or falsely returning WAIT_OBJECT_0.
+        GuestThread& cur = _threads[_cur_thread];
+        if (cur.wait_handle || !cur.wait_handles.empty()) {
+            cur.wait_handle = 0;
+            cur.wait_handles.clear();
+            cur.wait_all = false;
+            cur.wait_deadline_ns = 0;
+            regs.rax = 0x00000102u; // WAIT_TIMEOUT
+        }
+        cur.wait_cs = 0;
+        cur.sleep_until_ns = 0;
+        return false;
+    }
+    if (next == _cur_thread) {
         return false;
     }
 

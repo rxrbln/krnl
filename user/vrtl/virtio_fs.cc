@@ -397,7 +397,6 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         const int error = entry(0);
         if (error) {
             release(handle);
-            _share->forget(id);
             return error;
         }
         if (const int oerr = answer(FuseOpenOut{handle, 0, 0})) {

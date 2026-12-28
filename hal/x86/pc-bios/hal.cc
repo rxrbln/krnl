@@ -2682,7 +2682,7 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
         if (lin64 >= kVmLdt) return false;
         const uint32_t lin = static_cast<uint32_t>(lin64);
         const uint32_t* pte = vm_pte(vm, lin);
-        if (!pte || !(*pte & kPteP)) return false;
+        if (!pte || (*pte & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
         const uintptr_t page = phys_ptr(*pte & ~0xFFFu);
         if (!page) return false;
         b = reinterpret_cast<const uint8_t*>(page)[lin & 0xFFFu];
@@ -2797,6 +2797,22 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
     asm volatile("mov %%cr3, %0" : "=r"(host_cr3));
     *out = abi::VmExit{};
 
+    const uint32_t vm_cr3 = virt_to_phys(vm.pd);
+    const uint32_t saved_esp0 = me.tss.cpu.esp0;
+    const uint16_t saved_iomap = me.tss.cpu.iomap_base;
+    me.tss.cpu.esp0 = reinterpret_cast<uint32_t>(&me.vm86_stack[sizeof(me.vm86_stack)]);
+    me.tss.cpu.iomap_base = static_cast<uint16_t>(sizeof(IoTss32)); // block direct I/O in VM86
+    me.vm86_host_cr3 = host_cr3;
+    struct TssGuard {
+        Cpu& c;
+        uint32_t esp0;
+        uint16_t iomap;
+        ~TssGuard() {
+            c.tss.cpu.esp0 = esp0;
+            c.tss.cpu.iomap_base = iomap;
+        }
+    } tss_guard{me, saved_esp0, saved_iomap};
+
     constexpr uint32_t kMaxInternalExits = 64u;
     for (uint32_t internal_exits = 0;;) {
         if (window && vm.vif) {
@@ -2814,11 +2830,6 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             out->mmio_gpa = kVecGp;
             return true;
         }
-        const uint32_t saved_esp0 = me.tss.cpu.esp0;
-        const uint16_t saved_iomap = me.tss.cpu.iomap_base;
-        me.tss.cpu.esp0 = reinterpret_cast<uint32_t>(&me.vm86_stack[sizeof(me.vm86_stack)]);
-        me.tss.cpu.iomap_base = static_cast<uint16_t>(sizeof(IoTss32)); // block direct I/O in VM86
-        me.vm86_host_cr3 = host_cr3;
 
         uint32_t enter_eflags = (vm.regs.eflags & kEflagsRing3) | kEflagsFixed | kEflagsIf | (real ? kEflagsVm : 0u);
         if (real && g_has_vme) {
@@ -2839,10 +2850,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             frame[4] = vm.regs.ss;
             espfix_ss = kGdtEspFix * 8u;
         }
-        Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, virt_to_phys(vm.pd), &me.vm86_host_esp, espfix_ss);
-
-        me.tss.cpu.esp0 = saved_esp0;
-        me.tss.cpu.iomap_base = saved_iomap;
+        Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, vm_cr3, &me.vm86_host_esp, espfix_ss);
 
         // Copy updated VM86 guest state back
         vm.regs.eax = f->eax; vm.regs.ebx = f->ebx; vm.regs.ecx = f->ecx; vm.regs.edx = f->edx;

@@ -414,12 +414,17 @@ bool Dos::mscdex() {
         if (d >= 26 || _drives[d].iso_fd < 0) return set16(_g->rax, kBadDrive), set_flag(kEflagsCf, true), true;
         const uint32_t sector = (static_cast<uint32_t>(_g->rsi) << 16) | static_cast<uint16_t>(_g->rdi);
         const uint32_t nsec = static_cast<uint16_t>(_g->rdx);
+        if (uint64_t{sector} + nsec > 0x100000000ull) return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
         const uint32_t bytes = nsec * 2048u;
         const uint32_t at = linear(_g->es.selector, _g->rbx);
         uint8_t* const dst = _vm.at(at, bytes);
         if (!dst) return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
-        for (uint32_t s = 0; s < nsec; ++s)
-            if (!iso_read_sector(_drives[d], sector + s, dst + s * 2048u)) return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
+        for (uint32_t s = 0; s < nsec; ++s) {
+            if (!iso_read_sector(_drives[d], sector + s, dst + s * 2048u)) {
+                if (s && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, s * 2048u);
+                return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
+            }
+        }
         if (bytes && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, bytes);
         return set_flag(kEflagsCf, false), true;
     }
@@ -954,7 +959,7 @@ uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_
             bool is_dir = false;
             if (!iso_lookup(drv, canon, lba, sz, is_dir)) return kNoFile;
             if (is_dir) return kDenied;
-            f.kind = File::kIso, f.iso_drive = drv, f.iso_offset = lba * 2048u, f.iso_size = sz, f.iso_pos = 0;
+            f.kind = File::kIso, f.iso_drive = drv, f.iso_offset = uint64_t{lba} * 2048u, f.iso_size = sz, f.iso_pos = 0;
         } else {
             if (_drives[drv].read_only && ((flags & (O_CREAT | O_TRUNC)) || mode != 0)) return kDenied;
             if (const uint16_t error = host_path(name, f.path, flags & O_CREAT, &drv)) return error;

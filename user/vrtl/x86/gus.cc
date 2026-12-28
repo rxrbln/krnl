@@ -489,14 +489,25 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
             const bool loop = (vc.ctrl & 0x08u) != 0, bidir = (vc.ctrl & 0x10u) != 0;
             const bool wave_irq = (vc.ctrl & 0x20u) != 0, rollover = (vc.ramp_ctrl & 0x04u) != 0;
             if (!wide16) {
-                for (size_t f = 0; f < frames; ++f) {
-                    const uint32_t idx = pos >> 9;
-                    const int32_t frac = static_cast<int32_t>(pos & 0x1FFu);
-                    const int32_t s0 = read8(idx), s1 = read8(idx + 1u);
-                    const int32_t sample = s0 + (((s1 - s0) * frac) >> 9);
-                    stereo_accum[f * 2u] += (sample * lgain) >> 15;
-                    stereo_accum[f * 2u + 1u] += (sample * rgain) >> 15;
-                    pos += delta;
+                for (size_t f = 0; f < frames;) {
+                    size_t safe = frames - f;
+                    if (pos < end) {
+                        if (delta) {
+                            const uint64_t avail = (uint64_t{end} - pos + delta - 1u) / delta;
+                            if (avail < safe) safe = static_cast<size_t>(avail);
+                        }
+                    } else {
+                        safe = 1u;
+                    }
+                    const size_t stop = f + safe;
+                    for (; f < stop; ++f, pos += delta) {
+                        const uint32_t idx = pos >> 9;
+                        const int32_t frac = static_cast<int32_t>(pos & 0x1FFu);
+                        const int32_t s0 = read8(idx), s1 = read8(idx + 1u);
+                        const int32_t sample = s0 + (((s1 - s0) * frac) >> 9);
+                        stereo_accum[f * 2u] += (sample * lgain) >> 15;
+                        stereo_accum[f * 2u + 1u] += (sample * rgain) >> 15;
+                    }
                     if (pos >= end) {
                         if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
                         if (loop) {
@@ -505,7 +516,7 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                                 vc.ctrl ^= 0x40u;
                                 vc.pos = end > over ? end - over : start;
                                 // Finish remaining frames via general path after direction flip.
-                                for (size_t g = f + 1u; g < frames; ++g) {
+                                for (size_t g = f; g < frames; ++g) {
                                     if ((vc.ctrl & 0x03u) != 0) break;
                                     const uint32_t j = vc.pos >> 9;
                                     const int32_t fr = static_cast<int32_t>(vc.pos & 0x1FFu);
@@ -543,14 +554,25 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                     }
                 }
             } else {
-                for (size_t f = 0; f < frames; ++f) {
-                    const uint32_t idx = pos >> 9;
-                    const int32_t frac = static_cast<int32_t>(pos & 0x1FFu);
-                    const int32_t s0 = read16(idx), s1 = read16(idx + 1u);
-                    const int32_t sample = s0 + (((s1 - s0) * frac) >> 9);
-                    stereo_accum[f * 2u] += (sample * lgain) >> 15;
-                    stereo_accum[f * 2u + 1u] += (sample * rgain) >> 15;
-                    pos += delta;
+                for (size_t f = 0; f < frames;) {
+                    size_t safe = frames - f;
+                    if (pos < end) {
+                        if (delta) {
+                            const uint64_t avail = (uint64_t{end} - pos + delta - 1u) / delta;
+                            if (avail < safe) safe = static_cast<size_t>(avail);
+                        }
+                    } else {
+                        safe = 1u;
+                    }
+                    const size_t stop = f + safe;
+                    for (; f < stop; ++f, pos += delta) {
+                        const uint32_t idx = pos >> 9;
+                        const int32_t frac = static_cast<int32_t>(pos & 0x1FFu);
+                        const int32_t s0 = read16(idx), s1 = read16(idx + 1u);
+                        const int32_t sample = s0 + (((s1 - s0) * frac) >> 9);
+                        stereo_accum[f * 2u] += (sample * lgain) >> 15;
+                        stereo_accum[f * 2u + 1u] += (sample * rgain) >> 15;
+                    }
                     if (pos >= end) {
                         if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
                         if (loop) {
@@ -558,7 +580,7 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                             if (bidir) {
                                 vc.ctrl ^= 0x40u;
                                 vc.pos = end > over ? end - over : start;
-                                for (size_t g = f + 1u; g < frames; ++g) {
+                                for (size_t g = f; g < frames; ++g) {
                                     if ((vc.ctrl & 0x03u) != 0) break;
                                     const uint32_t j = vc.pos >> 9;
                                     const int32_t fr = static_cast<int32_t>(vc.pos & 0x1FFu);

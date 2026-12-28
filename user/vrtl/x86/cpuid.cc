@@ -23,25 +23,36 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     uint32_t host_xcr0_lo = 0, host_xsave_max = 576u;
 #if defined(__x86_64__) || defined(__i386__)
     if (!_vm.software() && (_vm.caps().caps & (abi::kVmCapProtected32 | abi::kVmCapLong64))) {
-        uint32_t h0a = 0, h0b = 0, h0c = 0, h0d = 0;
-        asm volatile("cpuid" : "+a"(h0a), "=b"(h0b), "+c"(h0c), "=d"(h0d));
-        if (h0a >= 0xDu) {
-            uint32_t h1a = 1, h1b = 0, h1c = 0, h1d = 0;
-            asm volatile("cpuid" : "+a"(h1a), "=b"(h1b), "+c"(h1c), "=d"(h1d));
-            if ((h1c & bits(26, 27)) == bits(26, 27)) {
-                uint32_t da = 0xDu, db = 0, dc = 0, dd = 0;
-                asm volatile("cpuid" : "+a"(da), "=b"(db), "+c"(dc), "=d"(dd));
-                host_xcr0_lo = da & 0x7u; // x87 | SSE | AVX (no AVX-512 / MPX / PKRU)
-                if ((host_xcr0_lo & 0x3u) == 0x3u) {
-                    hw_xsave = true;
-                    if (host_xcr0_lo & 0x4u) {
-                        uint32_t ysz = 0xDu, yoff = 0, yc = 2u, yd = 0;
-                        asm volatile("cpuid" : "+a"(ysz), "=b"(yoff), "+c"(yc), "=d"(yd));
-                        host_xsave_max = (ysz && yoff) ? (yoff + ysz) : 832u;
+        static uint32_t xsave_cache = 0; // bit 0: initialized, bit 1: hw_xsave, bits 2..4: xcr0_lo, bits 16..31: max_size
+        uint32_t v = __atomic_load_n(&xsave_cache, __ATOMIC_RELAXED);
+        if (__builtin_expect(!(v & 1u), 0)) {
+            bool ok = false;
+            uint32_t xcr0 = 0, max_sz = 576u;
+            uint32_t h0a = 0, h0b = 0, h0c = 0, h0d = 0;
+            asm volatile("cpuid" : "+a"(h0a), "=b"(h0b), "+c"(h0c), "=d"(h0d));
+            if (h0a >= 0xDu) {
+                uint32_t h1a = 1, h1b = 0, h1c = 0, h1d = 0;
+                asm volatile("cpuid" : "+a"(h1a), "=b"(h1b), "+c"(h1c), "=d"(h1d));
+                if ((h1c & bits(26, 27)) == bits(26, 27)) {
+                    uint32_t da = 0xDu, db = 0, dc = 0, dd = 0;
+                    asm volatile("cpuid" : "+a"(da), "=b"(db), "+c"(dc), "=d"(dd));
+                    xcr0 = da & 0x7u; // x87 | SSE | AVX (no AVX-512 / MPX / PKRU)
+                    if ((xcr0 & 0x3u) == 0x3u) {
+                        ok = true;
+                        if (xcr0 & 0x4u) {
+                            uint32_t ysz = 0xDu, yoff = 0, yc = 2u, yd = 0;
+                            asm volatile("cpuid" : "+a"(ysz), "=b"(yoff), "+c"(yc), "=d"(yd));
+                            max_sz = (ysz && yoff && yoff + ysz <= 0xFFFFu) ? (yoff + ysz) : 832u;
+                        }
                     }
                 }
             }
+            v = 1u | (ok ? 2u : 0u) | (xcr0 << 2) | ((max_sz & 0xFFFFu) << 16);
+            __atomic_store_n(&xsave_cache, v, __ATOMIC_RELAXED);
         }
+        hw_xsave = (v & 2u) != 0;
+        host_xcr0_lo = (v >> 2) & 0x7u;
+        host_xsave_max = v >> 16;
     }
 #endif
     const uint32_t cpus = _machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits;

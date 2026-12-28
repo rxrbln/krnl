@@ -37,8 +37,12 @@ void Lapic::set_mode(uint64_t v) {
 }
 
 int32_t Lapic::highest_atomic(const uint32_t (&bits)[kWords]) {
+    uint32_t any = 0;
+    for (uint32_t i = 0; i < kWords; ++i) any |= __atomic_load_n(&bits[i], __ATOMIC_RELAXED);
+    if (__builtin_expect(any == 0, 1)) return -1;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (int32_t i = kWords; i-- > 0;)
-        if (const uint32_t w = __atomic_load_n(&bits[i], __ATOMIC_ACQUIRE)) return i * 32 + 31 - __builtin_clz(w);
+        if (const uint32_t w = __atomic_load_n(&bits[i], __ATOMIC_RELAXED)) return i * 32 + 31 - __builtin_clz(w);
     return -1;
 }
 

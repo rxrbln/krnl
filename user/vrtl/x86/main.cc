@@ -221,7 +221,8 @@ private:
             }
             if (want) {
                 if (changed) (void)win.show(pic, true);
-                bool keyed = false;
+                uint8_t scans[32];
+                uint32_t nscans = 0;
                 win.events([&](const abi::WmEvent& e) {
                     if (e.type == static_cast<uint16_t>(abi::WmEvType::kClose)) {
                         _machine.stop(Machine::Stop::kQuit);
@@ -229,21 +230,23 @@ private:
                     }
                     if (e.type != static_cast<uint16_t>(abi::WmEvType::kKey)) return;
                     const uint8_t up = e.b ? 0 : kRelease;
-                    if (e.a > 0 && e.a <= kPlainKeys) {
-                        Guard lock(_machine.device_mutex());
-                        _machine.ps2().key(static_cast<uint8_t>(e.a | up));
-                        keyed = true;
+                    if (e.a > 0 && e.a <= kPlainKeys && nscans < sizeof(scans)) {
+                        scans[nscans++] = static_cast<uint8_t>(e.a | up);
                     }
                     for (const auto& k : kExtended) {
-                        if (e.a == k.code) {
-                            Guard lock(_machine.device_mutex());
-                            _machine.ps2().key(kPrefix);
-                            _machine.ps2().key(static_cast<uint8_t>(k.scan | up));
-                            keyed = true;
+                        if (e.a == k.code && nscans + 2u <= sizeof(scans)) {
+                            scans[nscans++] = kPrefix;
+                            scans[nscans++] = static_cast<uint8_t>(k.scan | up);
                         }
                     }
                 });
-                if (keyed) _machine.lines_changed();
+                if (nscans) {
+                    {
+                        Guard lock(_machine.device_mutex());
+                        for (uint32_t i = 0; i < nscans; ++i) _machine.ps2().key(scans[i]);
+                    }
+                    _machine.lines_changed();
+                }
             } else if (win.shown()) {
                 win.hide();
             }

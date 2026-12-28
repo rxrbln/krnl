@@ -23,7 +23,7 @@ void Vga::update_direct() {
     _bit_mask = repeat(_gc[kVgaGcMask]);
     _set_reset = planes(_gc[kVgaGcSet]);
     _set_enable = planes(_gc[kVgaGcSetEnable]);
-    _simple_write0 = (_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0;
+    _simple_write0 = (_gc[kVgaGcMode] & 3u) == 0 && (_gc[kVgaGcRotate] & 0x1Fu) == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0;
     if (view() == View::kPlanes && _simple_write0 && map && (map & (map - 1u)) == 0 &&
         _cells.size() >= kPlane && _bank < _cells.size() / kPlane) {
         _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + __builtin_ctz(map);
@@ -113,25 +113,72 @@ void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
 
 void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size) {
     if (!count || !size || size > 8u) return;
+    if ((_gc[kVgaGcMode] & 3u) == 1u) {
+        const uint32_t written = _write_mask;
+        if (!written) return;
+        const uint64_t total64 = uint64_t{count} * size;
+        const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
+        const uint32_t base = at + _bank * kPlane;
+        const uint32_t total = total64 > _cells.size() ? static_cast<uint32_t>(_cells.size()) : static_cast<uint32_t>(total64);
+        const uint32_t start = base & mask;
+        uint32_t* const c = _cells.data();
+        if (written == 0xFFFFFFFFu) {
+            if (total <= _cells.size() - start) {
+                for (uint32_t i = 0; i < total; ++i) c[start + i] = _latch;
+            } else {
+                for (uint32_t i = 0; i < total; ++i) c[(base + i) & mask] = _latch;
+            }
+        } else {
+            const uint32_t keep = ~written, fill = _latch & written;
+            if (total <= _cells.size() - start) {
+                for (uint32_t i = 0; i < total; ++i) c[start + i] = (c[start + i] & keep) | fill;
+            } else {
+                for (uint32_t i = 0; i < total; ++i) {
+                    uint32_t& cell = c[(base + i) & mask];
+                    cell = (cell & keep) | fill;
+                }
+            }
+        }
+        ++_dirty_gen;
+        return;
+    }
     if (_simple_write0) {
         const uint8_t map = _seq[kVgaSeqMap] & 15u;
         if (!map) return;
         const uint64_t total64 = uint64_t{count} * size;
         const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
         uint32_t base = at + _bank * kPlane;
-        if (map == 0x0Fu && size == 1u) {
-            const uint32_t rep = repeat(static_cast<uint8_t>(value));
+        const uint32_t start = base & mask;
+        if (map == 0x0Fu) {
+            const uint8_t b0 = static_cast<uint8_t>(value);
+            bool uniform = true;
+            for (uint32_t b = 1u; b < size; ++b) {
+                if (static_cast<uint8_t>(value >> (b * 8u)) != b0) { uniform = false; break; }
+            }
             uint32_t* const c = _cells.data();
-            const uint32_t start = base & mask;
-            if (total64 <= _cells.size() - start) {
-                for (uint32_t i = 0; i < count; ++i) c[start + i] = rep;
+            if (uniform) {
+                const uint32_t rep = repeat(b0);
+                const uint32_t total = total64 > _cells.size() ? static_cast<uint32_t>(_cells.size()) : static_cast<uint32_t>(total64);
+                if (total <= _cells.size() - start) {
+                    for (uint32_t i = 0; i < total; ++i) c[start + i] = rep;
+                } else {
+                    for (uint32_t i = 0; i < total; ++i) c[(base + i) & mask] = rep;
+                }
             } else {
-                for (uint32_t i = 0; i < count; ++i) c[(base + i) & mask] = rep;
+                uint32_t pat[8];
+                for (uint32_t b = 0; b < size; ++b) pat[b] = repeat(static_cast<uint8_t>(value >> (b * 8u)));
+                if (total64 <= _cells.size() - start) {
+                    uint32_t* dst = c + start;
+                    for (uint32_t i = 0; i < count; ++i, dst += size)
+                        for (uint32_t b = 0; b < size; ++b) dst[b] = pat[b];
+                } else {
+                    for (uint32_t i = 0; i < count; ++i, base += size)
+                        for (uint32_t b = 0; b < size; ++b) c[(base + b) & mask] = pat[b];
+                }
             }
             ++_dirty_gen;
             return;
         }
-        const uint32_t start = base & mask;
         if ((map & (map - 1u)) == 0 && total64 <= _cells.size() - start) {
             uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[start]) + __builtin_ctz(map);
             uint8_t pat[8];

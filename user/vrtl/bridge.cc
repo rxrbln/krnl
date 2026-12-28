@@ -85,8 +85,7 @@ bool Bridge::deliver() {
             _at = _in;
             break;
         }
-        if (!_link.room()) return false;
-        _link.send({received() + _at + sizeof(h), h.bytes, nullptr, 0});
+        if (!_link.send({received() + _at + sizeof(h), h.bytes, nullptr, 0})) return false;
         _at += static_cast<uint32_t>(sizeof(h)) + h.bytes;
     }
     return true;

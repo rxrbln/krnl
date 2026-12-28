@@ -100,6 +100,7 @@ bool Virtqueue::ensure_rings(Vm& vm) {
     }
     _desc_ptr = dp, _avail_ptr = ap, _used_ptr = up;
     _cached_gen = gen, _cached_size = size;
+    _notify_cached = false;
     return true;
 }
 

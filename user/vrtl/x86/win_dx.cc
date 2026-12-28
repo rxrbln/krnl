@@ -95,8 +95,10 @@ void write_pixel_format(Win& w, uint32_t pf_va, uint32_t bpp) {
 
 void write_surface_desc(Win& w, uint32_t desc_va, const Win::DDrawSurface& s, bool include_ptr) {
     const uint32_t sz = w.rd32(desc_va);
-    const uint32_t out_sz = (sz >= 108u && sz <= 124u) ? sz : 108u;
-    if (uint8_t* p = w.gptr(desc_va, out_sz)) memset(p, 0, out_sz);
+    const uint32_t out_sz = (sz == 124u) ? 124u : 108u;
+    uint8_t* p = w.gptr(desc_va, out_sz);
+    if (!p) return;
+    memset(p, 0, out_sz);
     w.wr32(desc_va + 0, out_sz);
     uint32_t flags = kDdsdCaps | kDdsdHeight | kDdsdWidth | kDdsdPitch | kDdsdPixelFormat;
     if (include_ptr) flags |= kDdsdSurfacePtr;
@@ -111,6 +113,53 @@ void write_surface_desc(Win& w, uint32_t desc_va, const Win::DDrawSurface& s, bo
     w.wr32(desc_va + 36, include_ptr ? s.pixel_va : 0u); // lpSurface
     write_pixel_format(w, desc_va + 72, s.bpp);
     w.wr32(desc_va + 104, s.caps);
+}
+
+void blit_row_ckey8(uint8_t* drow, const uint8_t* srow, int32_t w, uint8_t ck8) {
+    if (drow == srow || w <= 0) return;
+    if (drow > srow && drow < srow + w) {
+        for (int32_t x = w; x-- > 0;) {
+            if (srow[x] != ck8) drow[x] = srow[x];
+        }
+        return;
+    }
+    int32_t x = 0;
+    if constexpr (sizeof(uintptr_t) >= 8) {
+        const uint64_t ck_rep = uint64_t{ck8} * 0x0101010101010101ull;
+        for (; x + 8 <= w; x += 8) {
+            uint64_t v = 0;
+            memcpy(&v, srow + x, 8u);
+            if (v == ck_rep) continue;
+            const uint64_t diff = v ^ ck_rep;
+            if (((diff - 0x0101010101010101ull) & ~diff & 0x8080808080808080ull) == 0ull) {
+                memcpy(drow + x, &v, 8u);
+            } else {
+                for (int32_t k = 0; k < 8; ++k) {
+                    const uint8_t px = srow[x + k];
+                    if (px != ck8) drow[x + k] = px;
+                }
+            }
+        }
+    } else {
+        const uint32_t ck_rep = uint32_t{ck8} * 0x01010101u;
+        for (; x + 4 <= w; x += 4) {
+            uint32_t v = 0;
+            memcpy(&v, srow + x, 4u);
+            if (v == ck_rep) continue;
+            const uint32_t diff = v ^ ck_rep;
+            if (((diff - 0x01010101u) & ~diff & 0x80808080u) == 0u) {
+                memcpy(drow + x, &v, 4u);
+            } else {
+                for (int32_t k = 0; k < 4; ++k) {
+                    const uint8_t px = srow[x + k];
+                    if (px != ck8) drow[x + k] = px;
+                }
+            }
+        }
+    }
+    for (; x < w; ++x) {
+        if (srow[x] != ck8) drow[x] = srow[x];
+    }
 }
 
 uint32_t alloc_com_object(Win& w, uint32_t vtable_va, uint32_t handle) {
@@ -199,15 +248,12 @@ void Win::present_ddraw_primary() {
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
             uint32_t x = 0;
             for (; x + 4u <= w; x += 4u) {
-                uint16_t p0, p1, p2, p3;
-                memcpy(&p0, row + static_cast<size_t>(x + 0u) * 2u, 2u);
-                memcpy(&p1, row + static_cast<size_t>(x + 1u) * 2u, 2u);
-                memcpy(&p2, row + static_cast<size_t>(x + 2u) * 2u, 2u);
-                memcpy(&p3, row + static_cast<size_t>(x + 3u) * 2u, 2u);
-                dst[x + 0u] = lut[p0];
-                dst[x + 1u] = lut[p1];
-                dst[x + 2u] = lut[p2];
-                dst[x + 3u] = lut[p3];
+                uint64_t q = 0;
+                memcpy(&q, row + static_cast<size_t>(x) * 2u, 8u);
+                dst[x + 0u] = lut[q & 0xFFFFu];
+                dst[x + 1u] = lut[(q >> 16) & 0xFFFFu];
+                dst[x + 2u] = lut[(q >> 32) & 0xFFFFu];
+                dst[x + 3u] = lut[q >> 48];
             }
             for (; x < w; ++x) {
                 uint16_t p = 0;
@@ -230,10 +276,22 @@ void Win::present_ddraw_primary() {
         for (uint32_t y = 0; y < hh; ++y) {
             const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-            for (uint32_t x = 0; x < w; ++x) {
+            uint32_t x = 0;
+            for (; x + 4u <= w; x += 4u) {
+                uint32_t p0, p1, p2, p3;
+                memcpy(&p0, row + static_cast<size_t>(x + 0u) * 4u, 4u);
+                memcpy(&p1, row + static_cast<size_t>(x + 1u) * 4u, 4u);
+                memcpy(&p2, row + static_cast<size_t>(x + 2u) * 4u, 4u);
+                memcpy(&p3, row + static_cast<size_t>(x + 3u) * 4u, 4u);
+                dst[x + 0u] = 0xFF000000u | p0;
+                dst[x + 1u] = 0xFF000000u | p1;
+                dst[x + 2u] = 0xFF000000u | p2;
+                dst[x + 3u] = 0xFF000000u | p3;
+            }
+            for (; x < w; ++x) {
                 uint32_t p = 0;
                 memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
-                dst[x] = 0xFF000000u | (p & 0x00FFFFFFu);
+                dst[x] = 0xFF000000u | p;
             }
         }
     }
@@ -921,14 +979,20 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
             }
         } else if (bpp_bytes == 2u) {
             const uint16_t c16 = static_cast<uint16_t>(color);
+            const uint64_t c64 = uint64_t{c16} | (uint64_t{c16} << 16) | (uint64_t{c16} << 32) | (uint64_t{c16} << 48);
             for (int32_t y = dy0; y < dy1; ++y) {
                 uint8_t* row = dp + static_cast<size_t>(y) * dst.pitch + static_cast<size_t>(dx0) * 2u;
-                for (int32_t x = 0; x < dw; ++x) memcpy(row + static_cast<size_t>(x) * 2u, &c16, 2u);
+                int32_t x = 0;
+                for (; x + 4 <= dw; x += 4) memcpy(row + static_cast<size_t>(x) * 2u, &c64, 8u);
+                for (; x < dw; ++x) memcpy(row + static_cast<size_t>(x) * 2u, &c16, 2u);
             }
         } else if (bpp_bytes == 4u) {
+            const uint64_t c64 = uint64_t{color} | (uint64_t{color} << 32);
             for (int32_t y = dy0; y < dy1; ++y) {
                 uint8_t* row = dp + static_cast<size_t>(y) * dst.pitch + static_cast<size_t>(dx0) * 4u;
-                for (int32_t x = 0; x < dw; ++x) memcpy(row + static_cast<size_t>(x) * 4u, &color, 4u);
+                int32_t x = 0;
+                for (; x + 2 <= dw; x += 2) memcpy(row + static_cast<size_t>(x) * 4u, &c64, 8u);
+                for (; x < dw; ++x) memcpy(row + static_cast<size_t>(x) * 4u, &color, 4u);
             }
         } else {
             const uint8_t b0 = static_cast<uint8_t>(color), b1 = static_cast<uint8_t>(color >> 8), b2 = static_cast<uint8_t>(color >> 16);
@@ -966,6 +1030,71 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
     const int32_t sw = static_cast<int32_t>(sw64), shh = static_cast<int32_t>(sh64);
     const bool ckey = (flags & kDdbltKeySrc) != 0u && src.has_src_ckey;
     const uint32_t ck = src.color_key_src;
+
+    // Fast 1:1 non-stretched path (with or without color-key, handles overlapping self-blits)
+    if (sw == dw && shh == dhh) {
+        int64_t cx0 = dx0, cy0 = dy0, csx = sx0, csy = sy0, cw = dw, ch = dhh;
+        if (csx < 0) { cx0 -= csx; cw += csx; csx = 0; }
+        if (csy < 0) { cy0 -= csy; ch += csy; csy = 0; }
+        if (csx + cw > static_cast<int64_t>(src.width))  cw = static_cast<int64_t>(src.width) - csx;
+        if (csy + ch > static_cast<int64_t>(src.height)) ch = static_cast<int64_t>(src.height) - csy;
+        if (cw > 0 && ch > 0) {
+            const int32_t w = static_cast<int32_t>(cw), h = static_cast<int32_t>(ch);
+            const bool rev_y = (src.pixel_va == dst.pixel_va && cy0 > csy);
+            const int32_t y_beg = rev_y ? (h - 1) : 0;
+            const int32_t y_end = rev_y ? -1 : h;
+            const int32_t y_step = rev_y ? -1 : 1;
+            if (!ckey) {
+                const size_t row_bytes = static_cast<size_t>(w) * bpp_bytes;
+                for (int32_t y = y_beg; y != y_end; y += y_step) {
+                    memmove(dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0) * bpp_bytes,
+                            sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx) * bpp_bytes,
+                            row_bytes);
+                }
+            } else if (bpp_bytes == 1u) {
+                const uint8_t ck8 = static_cast<uint8_t>(ck);
+                for (int32_t y = y_beg; y != y_end; y += y_step) {
+                    blit_row_ckey8(dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0),
+                                   sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx),
+                                   w, ck8);
+                }
+            } else if (bpp_bytes == 2u) {
+                const uint16_t ck16 = static_cast<uint16_t>(ck);
+                for (int32_t y = y_beg; y != y_end; y += y_step) {
+                    const uint8_t* srow = sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx) * 2u;
+                    uint8_t* drow = dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0) * 2u;
+                    for (int32_t x = 0; x < w; ++x) {
+                        uint16_t px = 0;
+                        memcpy(&px, srow + static_cast<size_t>(x) * 2u, 2u);
+                        if (px != ck16) memcpy(drow + static_cast<size_t>(x) * 2u, &px, 2u);
+                    }
+                }
+            } else if (bpp_bytes == 4u) {
+                for (int32_t y = y_beg; y != y_end; y += y_step) {
+                    const uint8_t* srow = sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx) * 4u;
+                    uint8_t* drow = dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0) * 4u;
+                    for (int32_t x = 0; x < w; ++x) {
+                        uint32_t px = 0;
+                        memcpy(&px, srow + static_cast<size_t>(x) * 4u, 4u);
+                        if (px != ck) memcpy(drow + static_cast<size_t>(x) * 4u, &px, 4u);
+                    }
+                }
+            } else {
+                const uint32_t ck24 = ck & 0x00FFFFFFu;
+                for (int32_t y = y_beg; y != y_end; y += y_step) {
+                    const uint8_t* srow = sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx) * 3u;
+                    uint8_t* drow = dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0) * 3u;
+                    for (int32_t x = 0; x < w; ++x) {
+                        uint32_t px = 0;
+                        memcpy(&px, srow + static_cast<size_t>(x) * 3u, 3u);
+                        if (px != ck24) memcpy(drow + static_cast<size_t>(x) * 3u, &px, 3u);
+                    }
+                }
+            }
+        }
+        if (dst_h == _dd_primary) present_ddraw_primary();
+        return kDdOk;
+    }
 
     const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
     const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(shh)) << 16) / static_cast<uint32_t>(dhh);
@@ -1079,25 +1208,28 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
     const bool ckey = (trans & kDdbltFastSrcColorKey) != 0u && src.has_src_ckey;
     const uint32_t ck = src.color_key_src;
 
+    const bool rev_y = (src.pixel_va == dst.pixel_va && dy > sy0);
+    const int32_t y_beg = rev_y ? (h - 1) : 0;
+    const int32_t y_end = rev_y ? -1 : h;
+    const int32_t y_step = rev_y ? -1 : 1;
+
     if (!ckey) {
         const size_t row_bytes = static_cast<size_t>(w) * bpp_bytes;
-        for (int32_t y = 0; y < h; ++y) {
+        for (int32_t y = y_beg; y != y_end; y += y_step) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0) * bpp_bytes;
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx) * bpp_bytes;
             memmove(drow, srow, row_bytes);
         }
     } else if (bpp_bytes == 1u) {
         const uint8_t ck8 = static_cast<uint8_t>(ck);
-        for (int32_t y = 0; y < h; ++y) {
+        for (int32_t y = y_beg; y != y_end; y += y_step) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0);
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx);
-            for (int32_t x = 0; x < w; ++x) {
-                if (srow[x] != ck8) drow[x] = srow[x];
-            }
+            blit_row_ckey8(drow, srow, w, ck8);
         }
     } else if (bpp_bytes == 2u) {
         const uint16_t ck16 = static_cast<uint16_t>(ck);
-        for (int32_t y = 0; y < h; ++y) {
+        for (int32_t y = y_beg; y != y_end; y += y_step) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0) * 2u;
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx) * 2u;
             for (int32_t x = 0; x < w; ++x) {
@@ -1107,7 +1239,7 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
             }
         }
     } else if (bpp_bytes == 4u) {
-        for (int32_t y = 0; y < h; ++y) {
+        for (int32_t y = y_beg; y != y_end; y += y_step) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0) * 4u;
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx) * 4u;
             for (int32_t x = 0; x < w; ++x) {
@@ -1118,7 +1250,7 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
         }
     } else {
         const uint32_t ck24 = ck & 0x00FFFFFFu;
-        for (int32_t y = 0; y < h; ++y) {
+        for (int32_t y = y_beg; y != y_end; y += y_step) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0) * 3u;
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx) * 3u;
             for (int32_t x = 0; x < w; ++x) {

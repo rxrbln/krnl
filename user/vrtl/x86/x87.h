@@ -52,16 +52,17 @@ struct X87 {
     double reg(uint32_t i) const { return st[phys(i)]; }
     void push(double v) {
         const uint32_t t = (top() - 1u) & 7u;
-        set_top(t);
         if (((tw >> (t * 2u)) & 3u) != 3u) {
             sw |= kExcStack | kC1Bit;
             raise(kExcInvalid);
             if (cw & kExcInvalid) {
+                set_top(t);
                 st[t] = qnan();
                 set_tag_phys(t, 2u);
             }
             return;
         }
+        set_top(t);
         sw &= static_cast<uint16_t>(~kC1Bit);
         st[t] = v;
         set_tag_phys(t, tag_for(v));

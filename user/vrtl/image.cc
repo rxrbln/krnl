@@ -64,7 +64,7 @@ bool Image::load_elf(Vm& vm, uint64_t& entry, uint64_t& end) const {
         abi::elf::Elf64Phdr p{};
         memcpy(&p, data + phoff + size_t{i} * sizeof(p), sizeof(p));
         if (p.p_type != abi::elf::kPtLoad || !p.p_memsz) continue;
-        if (p.p_filesz > p.p_memsz || p.p_offset > size || p.p_filesz > size - p.p_offset || p.p_paddr > ~uint64_t{0} - p.p_memsz) {
+        if (p.p_memsz > ~size_t{0} || p.p_filesz > p.p_memsz || p.p_offset > size || p.p_filesz > size - p.p_offset || p.p_paddr > ~uint64_t{0} - p.p_memsz) {
             fprintf(stderr, "vrtl: the kernel does not fit the memory at %llx\n", static_cast<unsigned long long>(p.p_paddr));
             return false;
         }

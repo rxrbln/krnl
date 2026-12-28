@@ -100,9 +100,12 @@ int Virtio9p::set(uint32_t number, const Fid& fid) {
     int error = EBADF;
     {
         Guard guard(_mutex);
+        const size_t dir_n = fid.file && fid.file->fd < 0 ? fid.file->entries.size() : 0u;
         if (_fids.find(number) != _fids.end()) error = EBADF;
         else if (_fids.size() >= kMaxFids) error = EMFILE;
+        else if (dir_n > kMaxTotalDirEntries - _dir_entries) error = ENOMEM;
         else {
+            _dir_entries += dir_n;
             _fids.emplace(number, fid);
             return 0;
         }

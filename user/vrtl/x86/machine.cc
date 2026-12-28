@@ -359,68 +359,84 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
 }
 
 bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
-    if (Vga::has(port)) {
-        const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
-        _vga.io(port, in, v, now);
+    if (port >= 0x100u) {
+        if (Vga::has(port)) {
+            const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
+            _vga.io(port, in, v, now);
+            return true;
+        }
+        if (_sound && Sb16::has(port)) {
+            if (in && port == Sb16::kBase + 0x0Cu) {
+                v = 0x7Fu;
+                return true;
+            }
+            if (in && Sb16::is_opl(port) && !_sound->opl_timers_active()) {
+                v = 0;
+                return true;
+            }
+            const uint64_t now = !in && Sb16::is_opl(port) ? 0u : now_ns();
+            _sound->io(port, in, v, now);
+            return true;
+        }
+        if (_sound && Gus::has(port)) {
+            const bool was_active = _gus.active();
+            const uint64_t now = _gus.needs_now(port, in) ? now_ns() : 0;
+            _gus.io(port, in, v, _dma, now);
+            if (!in && !was_active && _gus.active()) _sound->notify_extra(now ? now : now_ns());
+            return true;
+        }
+        if (port >= kCom1 && port < kCom1 + kUartRegs) {
+            _uart.io(port - kCom1, in, v);
+            return true;
+        }
+        if (Fdc::has(port) && _fdc.io(port, in, v, _dma)) return true;
+        if (port == kGameport) {
+            const uint64_t now = now_ns();
+            if (!in) _joy_start = now;
+            else {
+                // Centered analog joystick discharges in ~550 us; buttons bits 7..4 active-low (1 = unpressed).
+                const uint8_t axes = _joy_start && now >= _joy_start && (now - _joy_start) < 550'000u ? 0x0Fu : 0x00u;
+                v = static_cast<uint8_t>(0xF0u | axes);
+            }
+            return true;
+        }
+        if (port >= kLpt1Base && port <= kLpt1Base + 2u) {
+            if (port == kLpt1Base) {
+                if (in) v = _lpt_data;
+                else {
+                    _lpt_data = v;
+                    if (_sound) _sound->covox_write(v, now_ns());
+                }
+            } else if (port == kLpt1Base + 1u) {
+                if (in) v = 0xDFu; // printer/Disney Sound Source ready (not busy, FIFO not full)
+            } else {
+                if (in) v = _lpt_ctrl;
+                else _lpt_ctrl = v;
+            }
+            return true;
+        }
+        if (!in && port == kAcpiResetPort && (v & 4u)) stop(Stop::kReset);
+        return false;
+    }
+    if (_pics.io(port, in, v)) return true;
+    if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) {
+        const uint64_t now = now_ns();
+        const bool ok = _pit.io(port, in, v, now);
+        if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(now);
+        return ok;
+    }
+    if (port == kPs2Data || port == kPs2Stat) {
+        _ps2.io(port, in, v);
+        if (_ps2.reset()) stop(Stop::kReset);
         return true;
     }
-    if (port >= kCom1 && port < kCom1 + kUartRegs) {
-        _uart.io(port - kCom1, in, v);
+    if (Dma::has(port)) {
+        if (_sound && _sound->dma_active()) _sound->run(now_ns());
+        _dma.io(port, in, v);
         return true;
     }
     if (port == kCmosIndex || port == kCmosData) {
         _rtc.io(port, in, v, now_ns());
-        return true;
-    }
-    if (port == kGameport) {
-        const uint64_t now = now_ns();
-        if (!in) _joy_start = now;
-        else {
-            // Centered analog joystick discharges in ~550 us; buttons bits 7..4 active-low (1 = unpressed).
-            const uint8_t axes = _joy_start && now >= _joy_start && (now - _joy_start) < 550'000u ? 0x0Fu : 0x00u;
-            v = static_cast<uint8_t>(0xF0u | axes);
-        }
-        return true;
-    }
-    if (port >= kLpt1Base && port <= kLpt1Base + 2u) {
-        if (port == kLpt1Base) {
-            if (in) v = _lpt_data;
-            else {
-                _lpt_data = v;
-                if (_sound) _sound->covox_write(v, now_ns());
-            }
-        } else if (port == kLpt1Base + 1u) {
-            if (in) v = 0xDFu; // printer/Disney Sound Source ready (not busy, FIFO not full)
-        } else {
-            if (in) v = _lpt_ctrl;
-            else _lpt_ctrl = v;
-        }
-        return true;
-    }
-    if (_sound && Sb16::has(port)) {
-        if (in && port == Sb16::kBase + 0x0Cu) {
-            v = 0x7Fu;
-            return true;
-        }
-        if (in && Sb16::is_opl(port) && !_sound->opl_timers_active()) {
-            v = 0;
-            return true;
-        }
-        const uint64_t now = !in && Sb16::is_opl(port) ? 0u : now_ns();
-        _sound->io(port, in, v, now);
-        return true;
-    }
-    if (_sound && Gus::has(port)) {
-        const bool was_active = _gus.active();
-        const uint64_t now = _gus.needs_now(port, in) ? now_ns() : 0;
-        _gus.io(port, in, v, _dma, now);
-        if (!in && !was_active && _gus.active()) _sound->notify_extra(now ? now : now_ns());
-        return true;
-    }
-    if (Fdc::has(port) && _fdc.io(port, in, v, _dma)) return true;
-    if (Dma::has(port)) {
-        if (_sound && _sound->dma_active()) _sound->run(now_ns());
-        _dma.io(port, in, v);
         return true;
     }
     if (port == kPort92) {
@@ -429,22 +445,9 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         if (!in && (v & 1u)) stop(Stop::kReset);
         return true;
     }
-    if (port == kPs2Data || port == kPs2Stat) {
-        _ps2.io(port, in, v);
-        if (_ps2.reset()) stop(Stop::kReset);
-        return true;
-    }
     if (port == kFpuBusy) {
         if (!in) set_irq(kIrqFpu, false);
         return true;
-    }
-    if (!in && port == kAcpiResetPort && (v & 4u)) stop(Stop::kReset);
-    if (_pics.io(port, in, v)) return true;
-    if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) {
-        const uint64_t now = now_ns();
-        const bool ok = _pit.io(port, in, v, now);
-        if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(now);
-        return ok;
     }
     return false;
 }

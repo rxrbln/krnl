@@ -135,33 +135,48 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
     const uint64_t va = long64 ? g.rip : (g.cs.base + g.rip) & 0xFFFFFFFFu;
     uint8_t insn_buf[2]{};
     const uint8_t* p = nullptr;
+    uint32_t plen = 0;
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
         uint8_t* const base = _machine.firmware()->user_host_base();
         const uint64_t limit = _machine.firmware()->user_arena_size();
         const uint64_t eff = long64 ? va : static_cast<uint32_t>(va);
         if (base && eff < limit) {
-            if (limit - eff >= 2u) p = base + static_cast<uintptr_t>(eff);
-            else {
+            if (limit - eff >= 2u) {
+                p = base + static_cast<uintptr_t>(eff);
+                plen = 2u;
+            } else {
                 insn_buf[0] = base[static_cast<uintptr_t>(eff)];
                 p = insn_buf;
+                plen = 1u;
             }
         }
     } else if (g.cr0 & kCr0Pg) {
         uint64_t gpa = 0;
         if (_interpreter.translate_va(va, gpa)) {
-            if ((va & 0xFFFu) <= 0xFFEu) p = _vm.at(gpa, 2);
+            if ((va & 0xFFFu) <= 0xFFEu) {
+                p = _vm.at(gpa, 2);
+                if (p) plen = 2u;
+            }
             if (!p) {
                 if (const uint8_t* const b0 = _vm.at(gpa, 1)) {
                     insn_buf[0] = *b0;
+                    plen = 1u;
                     uint64_t gpa1 = 0;
                     if (_interpreter.translate_va(long64 ? va + 1u : (va + 1u) & 0xFFFFFFFFu, gpa1))
-                        if (const uint8_t* const b1 = _vm.at(gpa1, 1)) insn_buf[1] = *b1;
+                        if (const uint8_t* const b1 = _vm.at(gpa1, 1)) insn_buf[1] = *b1, plen = 2u;
                     p = insn_buf;
                 }
             }
         }
     } else {
         p = _vm.at(va, 2);
+        if (p) {
+            plen = 2u;
+        } else if (const uint8_t* const b0 = _vm.at(va, 1)) {
+            insn_buf[0] = *b0;
+            p = insn_buf;
+            plen = 1u;
+        }
     }
     auto advance_rip = [&](uint64_t len) {
         g.rip = long64 ? g.rip + len : (g.rip + len) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
@@ -177,7 +192,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
             return true;
         }
     }
-    if (p) {
+    if (p && plen >= 1u) {
         if ((g.cr0 & kCr0Pe) && _machine.firmware() && _machine.firmware()->protected_mode()) {
             // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.
             if (p[0] == 0xF4) {
@@ -186,7 +201,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
                 r.exit.vendor_info1 = 0;
                 return true;
             }
-            if (p[0] == 0xCD) {
+            if (p[0] == 0xCD && plen >= 2u) {
                 r.exit.reason = abi::kVmExitFault;
                 r.exit.mmio_gpa = kVecGp;
                 r.exit.vendor_info1 = (static_cast<uint64_t>(p[1]) << 3) | 2u;
@@ -199,13 +214,13 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
                 r.exit.vendor_info1 = 0;
                 return true;
             }
-        } else if (p[0] == 0xF4) { // HLT (real mode or kernel ring 0)
+        } else if (p[0] == 0xF4 && (!((g.cr0 & kCr0Pe) && !_machine.firmware() && ((g.cs.attrib >> 5) & 3u) != 0))) { // HLT (real mode or kernel ring 0)
             advance_rip(1);
             r.exit.reason = abi::kVmExitHlt;
             r.exit.insn_len = 1;
             return true;
         }
-        if (p[0] == 0xE6 && (p[1] == kFirmwarePort || p[1] == kVideoPort)) { // OUT imm8, AL
+        if (_machine.firmware() && p[0] == 0xE6 && plen >= 2u && (p[1] == kFirmwarePort || p[1] == kVideoPort)) { // OUT imm8, AL
             advance_rip(2);
             r.exit.reason = abi::kVmExitIo;
             r.exit.io_port = p[1];
@@ -215,7 +230,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
             r.exit.insn_len = 2;
             return true;
         }
-        if (p[0] == 0xEE && ((g.rdx & 0xFFFFu) == kFirmwarePort || (g.rdx & 0xFFFFu) == kVideoPort)) { // OUT DX, AL
+        if (_machine.firmware() && p[0] == 0xEE && ((g.rdx & 0xFFFFu) == kFirmwarePort || (g.rdx & 0xFFFFu) == kVideoPort)) { // OUT DX, AL
             advance_rip(1);
             r.exit.reason = abi::kVmExitIo;
             r.exit.io_port = static_cast<uint32_t>(g.rdx & 0xFFFFu);
@@ -231,7 +246,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         return true;
     }
     r.exit.reason = abi::kVmExitVendor;
-    r.exit.vendor_code = p ? static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 8) : 0;
+    r.exit.vendor_code = p ? static_cast<uint64_t>(p[0]) | (plen >= 2u ? (static_cast<uint64_t>(p[1]) << 8) : 0u) : 0;
     r.exit.vendor_info1 = va;
     return true;
 }
@@ -318,17 +333,19 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         uint32_t v = ex.io_data;
         _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
         if (!ex.io_is_in) {
-            // Coalesce VGA DAC/Seq/CRTC/GC bursts, DMA programming, and SB16/OPL bursts on HW VMs to avoid
-            // kernel VM-exit roundtrips on every byte (now cheap since HW exits keep compiled JIT regions).
-            const uint16_t p = static_cast<uint16_t>(ex.io_port);
-            const bool coalesce_vga = p == hw::kVgaDacWrite || p == hw::kVgaDacData ||
-                                      p == hw::kVgaCrtcIndex || p == hw::kVgaCrtcData ||
-                                      p == hw::kVgaGcIndex || p == hw::kVgaGcData ||
-                                      ((p == hw::kVgaSeqIndex || p == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
-            const bool coalesce_snd = (_machine.has_sound() && (Sb16::has(p) || Gus::has(p) || Dma::has(p)));
-            if (!_vm.software() && firmware && (coalesce_vga || coalesce_snd)) {
-                if (_stats) ++_stats->interp_runs;
-                if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+            if (!_vm.software() && firmware) {
+                // Coalesce VGA DAC/Seq/CRTC/GC bursts, DMA programming, and SB16/OPL bursts on HW VMs to avoid
+                // kernel VM-exit roundtrips on every byte (now cheap since HW exits keep compiled JIT regions).
+                const uint16_t p = static_cast<uint16_t>(ex.io_port);
+                const bool coalesce_vga = p == hw::kVgaDacWrite || p == hw::kVgaDacData ||
+                                          p == hw::kVgaCrtcIndex || p == hw::kVgaCrtcData ||
+                                          p == hw::kVgaGcIndex || p == hw::kVgaGcData ||
+                                          ((p == hw::kVgaSeqIndex || p == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
+                const bool coalesce_snd = (_machine.has_sound() && (Sb16::has(p) || Gus::has(p) || Dma::has(p)));
+                if (coalesce_vga || coalesce_snd) {
+                    if (_stats) ++_stats->interp_runs;
+                    if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                }
             }
             return true;
         }

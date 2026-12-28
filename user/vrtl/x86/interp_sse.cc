@@ -492,7 +492,13 @@ bool Interpreter::step_sse(const Insn& in) {
 
     case 0x60: case 0x61: case 0x62: case 0x6C:
     case 0x68: case 0x69: case 0x6A: case 0x6D: { // PUNPCKL/H BW/WD/DQ/QDQ
-        const Xmm a = rd_xmm(r), b = ld128();
+        const Xmm a = rd_xmm(r);
+        Xmm b{};
+        if (is_mmx && (op == 0x60 || op == 0x61 || op == 0x62)) {
+            b.u32[0] = mem ? static_cast<uint32_t>(load(linear(in.seg, offset(in), 4, false), 4)) : static_cast<uint32_t>(_x87.mm(rm));
+        } else {
+            b = ld128();
+        }
         if (!_ok) return false;
         Xmm d{};
         const bool hi = op == 0x68 || op == 0x69 || op == 0x6A || op == 0x6D;

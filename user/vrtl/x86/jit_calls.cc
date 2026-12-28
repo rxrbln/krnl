@@ -108,20 +108,37 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
     Interpreter& i = *s->interpreter;
     const Insn& in = *static_cast<const Insn*>(insn);
     i._pf_fault = false, i._region_changed = false;
+    const uint32_t kind = in.op & 0xFEu;
+    const bool compares = kind == 0xA6 || kind == 0xAE;
+    if (compares) s->settle();
     if (in.rep && !(i._g.rflags & hw::kEflagsTf)) {
-        const bool from = (in.op & 0xFEu) == 0xA4;
+        const bool from = kind == 0xA4;
         const bool rev = (i._g.rflags & hw::kEflagsDf) != 0;
         const uint64_t mask = in.address == 8 ? ~0ull : in.address == 2 ? 0xFFFFull : 0xFFFFFFFFull;
         constexpr uint32_t kBatch = 65536;
         uint32_t left = kBatch;
-        while (left && (i._g.rcx & mask)) {
-            uint32_t done = rev ? i.ram_run_rev(in, from, left) : i.ram_run(in, from, left);
-            if (!done && !rev) done = i.plane_run(in, from, left);
-            if (!done) break;
-            left -= done;
+        if (compares) {
+            if (!rev && in.size == 1) {
+                while (left && (i._g.rcx & mask)) {
+                    bool finished = false;
+                    const uint32_t done = i.ram_scan_cmp(in, left, finished);
+                    if (finished) return 1;
+                    if (!done) break;
+                    left -= done;
+                }
+                if (!(i._g.rcx & mask)) return 1;
+                if (!left) return s->retry = 1, 0;
+            }
+        } else {
+            while (left && (i._g.rcx & mask)) {
+                uint32_t done = rev ? i.ram_run_rev(in, from, left) : i.ram_run(in, from, left);
+                if (!done && !rev) done = i.plane_run(in, from, left);
+                if (!done) break;
+                left -= done;
+            }
+            if (!(i._g.rcx & mask)) return 1;
+            if (!left) return s->retry = 1, 0;
         }
-        if (!(i._g.rcx & mask)) return 1;
-        if (!left) return s->retry = 1, 0;
     }
     i._g.rip = 0;
     const bool ok = i.string(in);

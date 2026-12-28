@@ -245,7 +245,7 @@ Value Lowering::offset(const Insn& in) {
     if (in.index != kNoReg) add(in.scale ? _b.op(::Op::Shl, gpr(in.index), _b.c(in.scale)) : gpr(in.index));
     if (_insn->patched && in.disp_bytes) {
         const uint64_t va = _region.base + _insn->rip + in.len - in.imm_bytes - in.disp_bytes;
-        if (!_mode64 && Jit::direct_field(_shape, va)) {
+        if (!_mode64 && Jit::direct_field(_shape, va, _region.direct_end, _region.high_end)) {
             Value v = _b.load(in.disp_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
             add(in.disp_bytes < 4 ? _b.sext(v, in.disp_bytes) : v);
         } else {
@@ -275,8 +275,8 @@ static uint32_t max_u8(Value v, bool wide) {
     if (v->op == ::Op::Load && v->size == 1) return 255u;
     if (v->op == ::Op::ShrL && v->args[1]->op == ::Op::Const) {
         const int64_t sh = v->args[1]->imm;
-        if (sh >= (wide ? 56 : 24)) return 255u;
-        if (wide && sh >= 24 && is_u32(v->args[0])) return 255u;
+        if (sh >= (wide ? 56 : 24) && sh < (wide ? 64 : 32)) return 255u;
+        if (wide && sh >= 24 && sh < 32 && is_u32(v->args[0])) return 255u;
     }
     return 0xFFFFFFFFu;
 }

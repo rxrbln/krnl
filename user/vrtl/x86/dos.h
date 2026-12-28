@@ -172,7 +172,8 @@ private:
         uint8_t drive = 0;
         bool read_only = false;
         uint8_t iso_drive = 0;
-        uint32_t iso_offset = 0, iso_size = 0, iso_pos = 0;
+        uint64_t iso_offset = 0;
+        uint32_t iso_size = 0, iso_pos = 0;
     };
     struct CueTrack {
         uint8_t number = 1;

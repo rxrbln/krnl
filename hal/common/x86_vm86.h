@@ -139,9 +139,27 @@ template <class Memory> struct Vm86Monitor {
             }
             return false;
         };
-        if (!read(cs, start, 1, op)) return fail(abi::kVmExitMmio);
+        uint32_t code_page = ~0u;
+        const uint8_t* code_base = nullptr;
+        auto fetch_code = [&](uint32_t off, uint32_t& out_byte) -> bool {
+            const uint32_t gpa = (cs << 4) + (off & 0xFFFFu);
+            const uint32_t page = gpa & ~0xFFFu;
+            if (page != code_page) {
+                const uint8_t* p = memory.map_read(gpa);
+                if (!p) {
+                    fault_gpa = gpa;
+                    fault_write = false;
+                    return false;
+                }
+                code_page = page;
+                code_base = p - (gpa & 0xFFFu);
+            }
+            out_byte = code_base[gpa & 0xFFFu];
+            return true;
+        };
+        if (!fetch_code(start, op)) return fail(abi::kVmExitMmio);
         const bool wide = op == 0x66u;
-        if (wide && !read(cs, start + ++len, 1, op)) return fail(abi::kVmExitMmio);
+        if (wide && !fetch_code(start + ++len, op)) return fail(abi::kVmExitMmio);
         ++len;
         // PUSHF, POPF and IRET take words, or with an operand size prefix doublewords whose upper half is 0 or ignored.
         const uint32_t slot = wide ? 4u : 2u;
@@ -150,7 +168,7 @@ template <class Memory> struct Vm86Monitor {
         if (io) {
             uint32_t port = edx & 0xFFFFu;
             if (op < 0xE8u) {
-                if (!read(cs, start + len, 1, port)) return fail(abi::kVmExitMmio);
+                if (!fetch_code(start + len, port)) return fail(abi::kVmExitMmio);
                 ++len;
             }
             out->reason = abi::kVmExitIo;
@@ -201,7 +219,7 @@ template <class Memory> struct Vm86Monitor {
             out->reason = abi::kVmExitHlt;
             break;
         case 0xCD: // INT n
-            if (!read(cs, start + len, 1, imm)) return fail(abi::kVmExitMmio);
+            if (!fetch_code(start + len, imm)) return fail(abi::kVmExitMmio);
             ++len;
             // Timer (1Ch), Ctrl-C (23h) and critical error (24h) may be hooked by DPMI; reflect all others in-kernel.
             if (imm != 0x1Cu && imm != 0x23u && imm != 0x24u) {
@@ -214,7 +232,18 @@ template <class Memory> struct Vm86Monitor {
             out->mmio_gpa = imm;
             break;
         default: {
-            const int sio = string_io();
+            int sio = 0;
+            for (uint32_t i = 0, b = 0; i < 15u; ++i) {
+                if (!fetch_code(start + i, b)) {
+                    sio = -1;
+                    break;
+                }
+                if (b >= 0x6Cu && b <= 0x6Fu) {
+                    sio = 1;
+                    break;
+                }
+                if (b != 0xF2u && b != 0xF3u && (b & 0xE7u) != 0x26u && (b < 0x64u || b > 0x67u)) break;
+            }
             if (sio < 0) return fail(abi::kVmExitMmio);
             if (sio == 0) return fail(abi::kVmExitVendor);
             out->reason = abi::kVmExitIo;
@@ -232,16 +261,6 @@ template <class Memory> struct Vm86Monitor {
     }
 
 private:
-    // INS or OUTS behind any prefixes: 1 = string I/O, 0 = other opcode, -1 = memory read fault
-    int string_io() const {
-        constexpr uint32_t kLongest = 15;
-        for (uint32_t i = 0, b = 0; i < kLongest; ++i) {
-            if (!read(cs, ip + i, 1, b)) return -1;
-            if (b >= 0x6Cu && b <= 0x6Fu) return 1;
-            if (b != 0xF2u && b != 0xF3u && (b & 0xE7u) != 0x26u && (b < 0x64u || b > 0x67u)) return 0;
-        }
-        return 0;
-    }
     void set_flags(uint32_t v) {
         flags = v & kVm86Flags;
         kept = v & kVm86Kept;
