@@ -3,6 +3,7 @@
 
 // Exercise the recorder and matrix replay on the host, without a DRM device.
 #include "gl/gl_int.h"
+#include "gl/gl_glsl_int.h"
 #include <assert.h>
 #include <stdlib.h>
 
@@ -88,6 +89,26 @@ int main() {
     // This host fixture has no DRM device. Enable queries on the zero-initialized
     // compatibility context before setting up the modelview stack.
     glint::ctx().ready = true;
+    {
+        // Shader support alone does not determine the window depth format.
+        auto& g = glint::ctx();
+        static glint::GlslState shaders{};
+        g.glsl = &shaders;
+        GLint bits = 0;
+        g.z_is_24s8 = false;
+        glGetIntegerv(GL_DEPTH_BITS, &bits);
+        assert(bits == 16);
+        g.z_is_24s8 = true;
+        glGetIntegerv(GL_DEPTH_BITS, &bits);
+        assert(bits == 24);
+        g.z_is_24s8 = false;
+        g.glsl = nullptr;
+        const uint32_t pixel = 0xabcdffffu;
+        const auto z16 = glint::ds_load(abi::PipeFmt::kZ16Unorm, &pixel);
+        assert(z16.z == 1.0 && z16.s == 0);
+        const auto z24 = glint::ds_load(abi::PipeFmt::kZ24UnormS8Uint, &pixel);
+        assert(z24.z == 0xcdffffu / 16777215.0 && z24.s == 0xab);
+    }
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     // The name table grows on demand: well past the old fixed limit of 64.
