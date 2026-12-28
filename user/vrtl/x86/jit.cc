@@ -355,8 +355,8 @@ Region* Jit::translate(uint64_t va) {
 }
 
 // Follows hot traces first (fallthrough, jumps, backward loop edges), then forward branches.
-bool Jit::explore(Region& r, uint32_t max_insns) {
-    constexpr uint32_t kInlineMax = 24;
+bool Jit::explore(Region& r, uint32_t max_insns, uint32_t inline_max) {
+    const uint32_t kInlineMax = inline_max;
     const bool mode64 = r.shape.mode == 8;
     const bool linux_user = _i._machine.firmware() && _i._machine.firmware()->linux_user();
     const bool fast_sys = (linux_user || (!(r.shape.direct & 3u) && !_i._machine.firmware())) && (r.shape.mode == 4 || mode64) && _i._machine.vm().software();
@@ -606,7 +606,7 @@ void Jit::invalidate_page(uint64_t gpa) {
         if (d.code == r->code) d = JitState::Dispatch{};
         unlink_rip(r->rip);
     }
-    if (!_ic_pool.empty()) clear_invalid_ics();
+    if (has_ics()) clear_invalid_ics();
     _page_regions.erase(it);
 }
 
@@ -702,7 +702,7 @@ void Jit::switch_cr3() {
         if (d.code == r->code) d = JitState::Dispatch{};
         unlink_rip(r->rip);
     }
-    if (!_ic_pool.empty()) clear_invalid_ics();
+    if (has_ics()) clear_invalid_ics();
     _non_global_regions.clear();
 }
 
@@ -718,7 +718,7 @@ bool Jit::ensure_rejit_worker() {
     return false;
 }
 
-bool Jit::enqueue_rejit(Region& r, bool set_no_bail) {
+bool Jit::enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier) {
     if (!ensure_rejit_worker()) return false;
     {
         Guard g(_rejit_mutex);
@@ -728,18 +728,23 @@ bool Jit::enqueue_rejit(Region& r, bool set_no_bail) {
     job->target = &r;
     job->clear_gen = _clear_gen;
     job->rejit_gen = r.rejit_gen;
+    job->target_tier = target_tier;
     job->set_no_bail = set_no_bail;
     job->built.rip = r.rip;
     job->built.base = r.base;
     job->built.gpa_page = r.gpa_page;
     job->built.shape = r.shape;
     job->built.no_bail = set_no_bail || r.no_bail;
-    if (!explore(job->built, kRegionInsns)) return true; // keep running current tier
+    const uint32_t max_insns = target_tier >= 3 ? kTier3MaxInsns : kRegionInsns;
+    const uint32_t inline_max = target_tier >= 3 ? kTier3InlineMax : kTier2InlineMax;
+    if (!explore(job->built, max_insns, inline_max)) return true; // keep running current tier
     keep_code(job->built);
     r.rejit_pending = true;
     {
         Guard g(_rejit_mutex);
-        _rejit_queue.push_back(std::move(job));
+        // Prioritize Tier 2 promotions ahead of Tier 3 so startup bursts leave Tier 1 quickly.
+        if (target_tier <= 2) _rejit_queue.push_front(std::move(job));
+        else _rejit_queue.push_back(std::move(job));
     }
     _rejit_wake.signal(1);
     return true;
@@ -777,7 +782,7 @@ void Jit::install_completed() {
         r.desc[0] = job->built.desc[0];
         r.desc[1] = job->built.desc[1];
 #endif
-        r.tier = 2;
+        r.tier = job->target_tier;
         if (job->set_no_bail) r.no_bail = true;
         r.verified_gen = 0;
         r.marked_gen = 0;
@@ -870,7 +875,9 @@ void Jit::rejit_worker() {
                 CompileCache* const rcc = ensure_rejit_cache();
                 WorkerSinkCtx wctx{this, job.get()};
                 const CompileSink sink{job->target, alloc_link_fn, alloc_ic_fn, &wctx};
-                job->ok = compile(job->built, 2u, &_hot_arena, nullptr, rcc, &sink, &_rivr_mutex);
+                // Tier 2 uses -O2+jitFast for fast async drain; Tier 3 uses full -O2 on wide super-hot regions.
+                const bool use_jit_fast = job->target_tier <= 2;
+                job->ok = compile(job->built, 2u, &_hot_arena, nullptr, rcc, &sink, &_rivr_mutex, use_jit_fast);
                 if (_hot_arena.full()) __atomic_store_n(&_hot_arena_full, 1u, __ATOMIC_RELEASE);
             }
         }
@@ -892,17 +899,17 @@ bool Jit::enter(Region& r) {
     const bool mode64 = r.shape.mode == 8;
     if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
     if (!r.no_bail && !r.rejit_pending && (r.shape.direct & 3u) == 3u && r.retries >= 16u) {
-        if (r.tier == 2 && enqueue_rejit(r, true)) {
-            // Async Tier 2 no_bail re-JIT queued; keep running current Tier 2 until ready.
+        if (r.tier >= 2 && enqueue_rejit(r, true, r.tier)) {
+            // Async Tier 2/3 no_bail re-JIT queued; keep running current code until ready.
         } else {
             r.no_bail = true;
             ++r.rejit_gen;
             evict_dispatch(r);
             _code_region.erase(r.code);
-            const uint32_t level = r.tier == 2 ? 2u : 0u;
+            const uint32_t level = r.tier >= 2 ? 2u : 0u;
             CodeArena& arena = level == 2u ? _hot_arena : _cold_arena;
             if (arena.full()) return clear(), false;
-            if (compile(r, level, &arena, this, nullptr, nullptr, &_rivr_mutex)) {
+            if (compile(r, level, &arena, this, nullptr, nullptr, &_rivr_mutex, r.tier == 2)) {
                 _code_region[r.code] = &r;
                 ++_counts.translated;
                 r.verified_gen = 0;
@@ -912,8 +919,11 @@ bool Jit::enter(Region& r) {
             }
         }
     }
+    if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r)) {
+        (void)enqueue_rejit(r, false, 3);
+    }
     if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) {
-        if (!enqueue_rejit(r, false)) {
+        if (!enqueue_rejit(r, false, 2)) {
             // Synchronous fallback when background worker cannot be started.
             r.tier = 2;
             ++r.rejit_gen;
@@ -925,7 +935,7 @@ bool Jit::enter(Region& r) {
             }
             keep_code(r);
             if (_hot_arena.full()) return clear(), false;
-            if (compile(r, 2, &_hot_arena, this, nullptr, nullptr, &_rivr_mutex)) {
+            if (compile(r, 2, &_hot_arena, this, nullptr, nullptr, &_rivr_mutex, true)) {
                 _code_region[r.code] = &r;
                 ++_counts.translated;
                 r.verified_gen = 0;

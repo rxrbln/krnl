@@ -1615,7 +1615,7 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
     return ArenaLoad::kFatal;
 }
 
-bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit, CompileCache* cache_override, const CompileSink* sink, Mutex* rivr_lock) {
+bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit, CompileCache* cache_override, const CompileSink* sink, Mutex* rivr_lock, bool jit_fast) {
     struct OptLock {
         Mutex* m;
         explicit OptLock(Mutex* mu) : m(mu) { if (m) m->lock(); }
@@ -1694,7 +1694,7 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit, CompileC
 
     CompileOptions options;
     options.optLevel = opt_level;
-    options.jitFast = opt_level >= 2 && (!r.has_loop || f->blocks.n > 400u);
+    options.jitFast = opt_level >= 2 && jit_fast;
     options.noLoopVec = options.noSlp = options.noInline = true;
     options.unroll = 0;
     options.contract = false;

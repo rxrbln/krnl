@@ -115,7 +115,8 @@ struct CompileCache;
 struct CompileSink;
 // Sets the region's code; false if it cannot be compiled.
 bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr,
-             CompileCache* cache_override = nullptr, const CompileSink* sink = nullptr, Mutex* rivr_lock = nullptr);
+             CompileCache* cache_override = nullptr, const CompileSink* sink = nullptr, Mutex* rivr_lock = nullptr,
+             bool jit_fast = false);
 
 class Jit {
 public:
@@ -169,6 +170,7 @@ public:
     };
     void (**alloc_link(uint64_t target_rip))(JitState*);
     IcSlot* alloc_ic() { return _ic_pool.alloc(IcSlot{}); }
+    bool has_ics() const { return !_ic_pool.empty() || !_installed_rejit_ics.empty(); }
     void clear_ics() {
         _ic_pool.reset_all(IcSlot{});
         for (IcSlot* const ic : _installed_rejit_ics) *ic = IcSlot{};
@@ -192,14 +194,16 @@ public:
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
         if (d.code == r.code) d = JitState::Dispatch{};
         unlink_rip(r.rip);
-        if (r.code && !_ic_pool.empty()) clear_ics_code(r.code);
+        if (r.code && has_ics()) clear_ics_code(r.code);
     }
     static uint64_t tier2_threshold(const Region& r) { return r.has_loop ? kTier2LoopInsns : kTier2Insns; }
+    static uint64_t tier3_threshold(const Region& r) { return r.has_loop ? kTier3LoopInsns : kTier3Insns; }
     void account(Region& entry, const Region* last, uint32_t insns) {
         if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0, 0)) install_completed();
         Region& r = last ? *const_cast<Region*>(last) : entry;
         r.executed += insns;
         if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) evict_dispatch(r);
+        else if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r)) evict_dispatch(r);
     }
     uintptr_t dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
@@ -216,6 +220,7 @@ public:
         Region* const r = e.region;
         if (e.gen != _verified_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _verified_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
         if (r->tier == 1 && !r->rejit_pending && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
+        if (r->tier == 2 && !r->rejit_pending && r->executed >= tier3_threshold(*r)) return nullptr; // promote to Tier 3 via enter()
         if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
         set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
@@ -292,8 +297,9 @@ public:
     }
 
 private:
-    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kCacheSize = 8192;
-    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144;
+    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kTier3MaxInsns = 256, kCacheSize = 8192;
+    static constexpr uint32_t kTier2InlineMax = 24, kTier3InlineMax = 48;
+    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144, kTier3LoopInsns = 524288, kTier3Insns = 1572864;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {
@@ -315,7 +321,7 @@ private:
     static uint32_t cache_index(const Key& k) { return cache_index(k.va, k.base); }
     uint64_t active_cr3() const;
     Key key(uint64_t va) const;
-    bool explore(Region& r, uint32_t max_insns = kRegionInsns);
+    bool explore(Region& r, uint32_t max_insns = kRegionInsns, uint32_t inline_max = kTier2InlineMax);
     void connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at, const std::unordered_map<uint64_t, uint64_t>& inlined_calls,
                  const std::unordered_map<uint64_t, uint64_t>& inlined_rets);
     void keep_code(Region& r);
@@ -338,6 +344,7 @@ private:
         Region* target = nullptr;
         uint32_t clear_gen = 0;
         uint32_t rejit_gen = 0;
+        uint8_t target_tier = 2;
         bool set_no_bail = false;
         bool ok = false;
         Region built{};
@@ -346,7 +353,7 @@ private:
     };
     static constexpr size_t kMaxRejitQueue = 64;
     bool ensure_rejit_worker();
-    bool enqueue_rejit(Region& r, bool set_no_bail);
+    bool enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier = 2);
     void install_completed();
     void drain_rejit(bool stop_worker);
     void rejit_worker();
