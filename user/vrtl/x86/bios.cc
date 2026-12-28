@@ -5,6 +5,7 @@
 #include "bios_data.h"
 #include "dos.h"
 
+#include "hw/i8259.h"
 #include "hw/x86_regs.h"
 #include "libc/string.h"
 #include "libc/time.h"
@@ -119,10 +120,18 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     if (at >= kRomEms) return rom_call(at);
     if (at >= kDpmiStubs) return dpmi((at - kDpmiStubs) / kDpmiStub);
     if (at >= kHandlers) {
-        if ((at - kHandlers) / kHandler == kKeyboard) return keyboard_irq();
-        if ((at - kHandlers) / kHandler == kMouseHandler) return _mouse.interrupt(machine, regs);
+        const uint32_t which = (at - kHandlers) / kHandler;
+        if (which == kKeyboard) return keyboard_irq();
+        if (which == kMouseHandler) return _mouse.interrupt(machine, regs);
         const uint32_t ticks = bda<uint32_t>(kTicks) + 1u;
         set_bda(kTicks, ticks < kTicksPerDay ? ticks : 0u);
+        constexpr uint32_t kDefault1c = (static_cast<uint32_t>(kRom) << 16) | (0x1Cu * kStub);
+        if (which == kTimer && (at - kHandlers) % kHandler == 2u && !(regs.cr0 & kCr0Pe) && !takes(0x1Cu) &&
+            _vm.get<uint32_t>(0x1Cu * 4u) == kDefault1c && _vm.get<uint8_t>(linear(kRom, 0x1Cu * kStub)) == 0xCFu) {
+            uint32_t eoi = kPicEoi;
+            machine.port_io(kPic1Cmd, false, 1u, eoi);
+            regs.rip = kHandlers + kTimer * kHandler + 10u; // skip unhooked INT 1Ch + OUT 20h,AL -> IRET
+        }
         return;
     }
     const uint32_t vector = at / kStub;

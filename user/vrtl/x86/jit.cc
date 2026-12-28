@@ -23,7 +23,7 @@ Flow flow(const Insn& in) {
     case 0xE9: case 0xEB: return Flow::kJump;
     case 0xC2: case 0xC3: case 0xE8: return Flow::kLeave;
     case 0xFF: return which == 2 || which == 4 ? Flow::kLeave : which == 3 || which == 5 ? Flow::kStop : Flow::kPlain;
-    case 0x07: case 0x17: case 0x1F: case 0x8E: case 0x9A: case 0x9B: case 0xC4: case 0xC5: case 0xCA: case 0xCB:
+    case 0x07: case 0x17: case 0x1F: case 0x8E: case 0x9A: case 0xC4: case 0xC5: case 0xCA: case 0xCB:
     case 0xCC: case 0xCD: case 0xCF: case 0xEA: case kOp0F | 0xA1: case kOp0F | 0xA9:
     case kOp0F | 0x00: case kOp0F | 0x01: case kOp0F | 0x05: case kOp0F | 0x06: case kOp0F | 0x07: case kOp0F | 0x08: case kOp0F | 0x09: case kOp0F | 0x0B:
     case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32: case kOp0F | 0x34: case kOp0F | 0x35:
@@ -58,7 +58,10 @@ Jit::Key Jit::key(uint64_t va) const {
     return {va, gpa_page, _i._mode == 8 ? 0ull : static_cast<uint32_t>(_i._g.cs.base), _i._shape};
 }
 
-int32_t Jit::budget() const { return _i._machine.vm().software() ? kSoftBudget : kBudget; }
+int32_t Jit::budget(uint8_t tier) const {
+    if (!_i._machine.vm().software()) return kBudget;
+    return tier >= 2 && _i._machine.cycles_per_ms() == 0 ? kSoftHotBudget : kSoftBudget;
+}
 
 const uint8_t* Jit::code_map(uint64_t ram_size) {
     const size_t slots = static_cast<size_t>((ram_size + (1u << kCodeGranuleShift) - 1u) >> kCodeGranuleShift);
@@ -576,7 +579,11 @@ bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
 void Jit::invalidate_page(uint64_t gpa) {
     ++_counts.invalidations;
     const uint32_t pg = static_cast<uint32_t>(gpa >> JitState::kPageShift);
-    if (pg < _code_pages.size()) _code_pages[pg] = 0;
+    _page_bits.erase(pg);
+    if (pg < _code_pages.size()) {
+        _code_pages[pg] = has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 15u) ? 1u : 0u;
+        if (pg > 0 && _page_bits.find(pg - 1u) == _page_bits.end()) _code_pages[pg - 1u] = 0;
+    }
     if (!_code_map.empty()) {
         const size_t first = static_cast<size_t>(pg) << (JitState::kPageShift - kCodeGranuleShift);
         const size_t count = 1u << (JitState::kPageShift - kCodeGranuleShift);
@@ -587,7 +594,6 @@ void Jit::invalidate_page(uint64_t gpa) {
                 _code_map[first + count - 1u] = 1;
         }
     }
-    _page_bits.erase(pg);
     if (const auto git = _gpa_vas.find(pg); git != _gpa_vas.end()) {
         for (const uint64_t va_pg : git->second)
             if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end() && vit->second == pg) _code_vas.erase(vit);
@@ -612,6 +618,7 @@ void Jit::invalidate_page(uint64_t gpa) {
 
 void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
     if (!bytes) return;
+    if ((gpa & (kPage - 1u)) < 15u && gpa >= kPage) mark_code_page(gpa - 15u);
     mark_code_page(gpa);
     mark_code_page(gpa + bytes - 1u);
     if (!_code_map.empty()) {
@@ -627,6 +634,7 @@ void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
         const uint32_t pg = static_cast<uint32_t>(cur >> JitState::kPageShift);
         const uint32_t off = static_cast<uint32_t>(cur & (kPage - 1u));
         const uint32_t chunk = std::min<uint32_t>(bytes - done, kPage - off);
+        mark_code_page(cur);
         auto& bits = _page_bits[pg];
         for (uint32_t i = 0; i < chunk; ++i) {
             const uint32_t b = off + i;
@@ -993,7 +1001,7 @@ bool Jit::enter(Region& r) {
         r.verified_gen = _verified_gen, r.marked_gen = _code_gen;
     }
     _i._state.region = &r;
-    _i._state.budget = budget();
+    _i._state.budget = budget(r.tier);
     _i._state.failed = 0;
     _i._state.retry = 0;
     const Key k{r.base + r.rip, r.gpa_page, r.base, r.shape};

@@ -129,8 +129,9 @@ struct AmdSvm {
     // Intercept misc1 bits (0x00C)
     static constexpr uint32_t kIntIntr       = 1u << 0;
     static constexpr uint32_t kIntNmi        = 1u << 1;
-    static constexpr uint32_t kIntVintr      = 1u << 4;
-    static constexpr uint32_t kIntRdpmc      = 1u << 15;
+    static constexpr uint32_t kIntVintr       = 1u << 4;
+    static constexpr uint32_t kIntCr0SelWrite = 1u << 5;
+    static constexpr uint32_t kIntRdpmc       = 1u << 15;
     static constexpr uint32_t kIntCpuid      = 1u << 18;
     static constexpr uint32_t kIntInvd       = 1u << 22;
     static constexpr uint32_t kIntPause      = 1u << 23;
@@ -184,7 +185,7 @@ struct AmdSvm {
     enum ExitCode : uint64_t {
         kExitWriteCr0 = 0x10, kExitWriteCr4 = 0x14,
         kExitReadDr0 = 0x20, kExitWriteDr0 = 0x30, kExitDr3 = 0x33, kExitExc0 = 0x40, kExitExcEnd = 0x60,
-        kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76, kExitPause = 0x77,
+        kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitCr0SelWrite = 0x65, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76, kExitPause = 0x77,
         kExitHlt = 0x78, kExitInvlpga = 0x7A, kExitIoio = 0x7B, kExitMsr = 0x7C, kExitFerrFreeze = 0x7E, kExitShutdown = 0x7F, kExitVmrun = 0x80,
         kExitVmmcall = 0x81, kExitSkinit = 0x86, kExitWbinvd = 0x89, kExitMonitor = 0x8A, kExitXsetbv = 0x8D, kExitNpf = 0x400,
     };
@@ -193,6 +194,8 @@ struct AmdSvm {
     static constexpr uint64_t kNptP          = 1ULL << 0;
     static constexpr uint64_t kNptRw         = 1ULL << 1;
     static constexpr uint64_t kNptUs         = 1ULL << 2;
+    static constexpr uint64_t kNptA          = 1ULL << 5;
+    static constexpr uint64_t kNptD          = 1ULL << 6;
     static constexpr uint64_t kNptLarge      = 1ULL << 7;
     static constexpr uint64_t kNptAddrMask   = 0x000FFFFFFFFFF000ULL;
 
@@ -396,11 +399,11 @@ struct AmdSvm {
         auto* vmcb = at<SvmVmcb>(pas[1]);
         memset(vmcb, 0, sizeof(SvmVmcb));
 
-        vmcb->intercept_cr = kIntWriteCr0 | kIntWriteCr4;
+        vmcb->intercept_cr = kIntWriteCr4;
         vmcb->intercept_dr = kIntDr0to3;
         // Delivery of #AC and #DB can loop in the CPU forever; a machine check is the host's.
         vmcb->intercept_exc = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc);
-        vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown |
+        vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCr0SelWrite | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown |
                                 (pause_filter ? kIntPause : 0u);
         vmcb->intercept_misc2 = kIntSvmInsns | kIntWbinvd | kIntMonitor;
         if (pause_filter) {
@@ -474,10 +477,10 @@ struct AmdSvm {
     }
 
     bool map(Vm& vm, uint64_t gpa, uint64_t hpa, size_t pages, bool writable, bool zap_on_oom = false) {
-        const uint64_t leaf = kNptP | kNptUs | (writable ? kNptRw : 0ULL);
+        const uint64_t leaf = kNptP | kNptUs | kNptA | (writable ? (kNptRw | kNptD) : 0ULL);
         bool stale = false;
         lock_npt(vm);
-        const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages, stale, zap_on_oom);
+        const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs | kNptA, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages, stale, zap_on_oom);
         unlock_npt(vm);
         if (stale) __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
         return ok;
@@ -584,7 +587,8 @@ struct AmdSvm {
     static void write_dr7(uint64_t v) { asm volatile("mov %0, %%dr7" : : "r"(v)); }
 
     // Runs the guest up to an exit for the caller. Host interrupts stay pending until the host enables them.
-    bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, abi::VmRun* io) {
+    bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, bool& host_saved,
+             uint64_t host_fs_base, uint64_t host_kgs_base, abi::VmRun* io) {
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
         auto irq_ready = [&] { return (vmcb->rflags & hw::kEflagsIf) != 0 && (vmcb->interrupt_shadow & kShadow) == 0 && v.pending == 0; };
 
@@ -615,7 +619,15 @@ struct AmdSvm {
             load_dr(v.dr);
             dr_loaded = true;
         }
-        asm volatile("clgi\n\tvmsave %%rax" : : "a"(host_vmcb_pa) : "memory");
+        if (!host_saved) {
+            asm volatile("clgi\n\tvmsave %%rax" : : "a"(host_vmcb_pa) : "memory");
+            host_saved = true;
+        } else {
+            auto* host_vmcb = at<SvmVmcb>(host_vmcb_pa);
+            host_vmcb->fs.base = host_fs_base;
+            host_vmcb->kernel_gs_base = host_kgs_base;
+            asm volatile("clgi" ::: "memory");
+        }
         asm volatile("vmload %%rax" : : "a"(v.vmcb_pa) : "memory");
         const uint64_t host_tsc_aux = static_cast<uint64_t>(cpu);
         if (rdtscp_available && v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, v.tsc_aux);
@@ -823,7 +835,7 @@ private:
         return true;
     }
 
-    bool handle_cr_write(Vcpu& v, SvmVmcb* vmcb, uint32_t cr) {
+    bool handle_cr_write(Vcpu& v, SvmVmcb* vmcb, uint32_t cr, bool allow_fast_mov = true) {
         if (vmcb->cpl != 0) {
             v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
             return true;
@@ -832,7 +844,7 @@ private:
         const bool def32 = !mode64 && (vmcb->cs.attrib & hw::kSegDefault32) != 0;
         uint64_t val = 0;
         uint32_t insn_len = 0;
-        const bool fast_mov = decode_assists && next_rip && (vmcb->exitinfo1 & (1ULL << 63)) != 0 &&
+        const bool fast_mov = allow_fast_mov && decode_assists && next_rip && (vmcb->exitinfo1 & (1ULL << 63)) != 0 &&
                               vmcb->next_rip > vmcb->rip && (vmcb->next_rip - vmcb->rip) <= 15u;
         if (fast_mov) {
             val = read_gpr(v, vmcb, static_cast<uint32_t>(vmcb->exitinfo1 & 0xFu));
@@ -841,10 +853,19 @@ private:
         } else {
             uint8_t buf[15]{};
             size_t avail = 0;
-            for (; avail < 15u; ++avail) {
-                const uint64_t off = mode64 ? (vmcb->rip + avail) : ((vmcb->rip + avail) & (def32 ? 0xFFFFFFFFULL : 0xFFFFULL));
+            const uint64_t off_mask = def32 ? 0xFFFFFFFFULL : 0xFFFFULL;
+            while (avail < 15u) {
+                const uint64_t off = mode64 ? (vmcb->rip + avail) : ((vmcb->rip + avail) & off_mask);
                 const uint64_t bva = mode64 ? off : ((vmcb->cs.base + off) & 0xFFFFFFFFULL);
-                if (!guest_read_va(*v.vm, vmcb, bva, &buf[avail], 1u)) break;
+                size_t chunk = 15u - avail;
+                const size_t page_rem = static_cast<size_t>(4096u - (bva & 0xFFFu));
+                if (page_rem < chunk) chunk = page_rem;
+                if (!mode64) {
+                    const uint64_t off_rem = (off_mask - off) + 1ULL;
+                    if (off_rem < chunk) chunk = static_cast<size_t>(off_rem);
+                }
+                if (!guest_read_va(*v.vm, vmcb, bva, &buf[avail], chunk)) break;
+                avail += chunk;
             }
             uint32_t pos = 0;
             uint8_t rex = 0;
@@ -1026,8 +1047,8 @@ private:
         out->vendor_info1 = info;
         out->vendor_info2 = vmcb->exitinfo2;
         out->reason = abi::kVmExitVendor;
-        if (code == kExitWriteCr0 || code == kExitWriteCr4) {
-            return handle_cr_write(v, vmcb, code == kExitWriteCr0 ? 0u : 4u);
+        if (code == kExitCr0SelWrite || code == kExitWriteCr0 || code == kExitWriteCr4) {
+            return handle_cr_write(v, vmcb, code == kExitWriteCr4 ? 4u : 0u, code != kExitCr0SelWrite);
         }
         if (code >= kExitReadDr0 && code <= kExitDr3) { // DR0-DR3
             v.uses_dr = true;

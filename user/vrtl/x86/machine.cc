@@ -314,7 +314,8 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
             if (Vga::has(p)) vga_touched = true;
             else if (is_opl_out) {
                 if (_sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
-            } else if (!(in && _sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu))) {
+            } else if (!(in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 ||
+                                (_sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu))))) {
                 other_touched = true;
                 if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
                 if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;

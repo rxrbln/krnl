@@ -384,9 +384,9 @@ hal_vmx_vmexit_entry:
     ret
 
 /*
- * Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot, uint32_t espfix_ss)
- * cdecl: 4(%esp)=regs, 8(%esp)=vm_cr3, 12(%esp)=host_esp_slot, 16(%esp)=espfix_ss.
- * Saves host callee-saved regs + ESP, switches CR3, enters VM86/ring-3 via IRET.
+ * Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t* host_esp_slot, uint32_t espfix_ss)
+ * cdecl: 4(%esp)=regs, 8(%esp)=host_esp_slot, 12(%esp)=espfix_ss.
+ * Saves host callee-saved regs + ESP and enters VM86/ring-3 via IRET (caller already loaded vm_cr3).
  * Vm86EntryRegs layout (dwords):
  *   0:eax, 4:ebx, 8:ecx, 12:edx, 16:esi, 20:edi, 24:ebp,
  *   28:eip, 32:cs, 36:eflags, 40:esp, 44:ss, 48:es, 52:ds, 56:fs, 60:gs
@@ -399,11 +399,9 @@ hal_vm86_enter:
     pushfl
     cli
     mov 24(%esp), %eax    /* regs */
-    mov 28(%esp), %ecx    /* vm_cr3 */
-    mov 32(%esp), %edx    /* host_esp_slot */
-    mov 36(%esp), %esi    /* espfix_ss (0 or kGdtEspFix*8) */
+    mov 28(%esp), %edx    /* host_esp_slot */
+    mov 32(%esp), %esi    /* espfix_ss (0 or kGdtEspFix*8) */
     mov %esp, (%edx)      /* save host_esp for hal_vm86_return */
-    mov %ecx, %cr3        /* switch to VM page directory */
 
     testl $0x20000, 36(%eax)
     jz .Lvm_ring3

@@ -83,14 +83,43 @@ void Lowering::flush(bool keep_flags) {
         if (_env.dirty >> i & 1u) store_gpr_slot(i, _env.gpr[i]);
     _env.dirty = 0;
     if (keep_flags) flush_flags();
-    else _env.flags_dirty = false;
+    else _env.flags_dirty = false, _env.flags_settled = false;
     flush_x87();
 }
 
 void Lowering::sync_flags() {
     if (!_writes_flags && !_uses_flags) return;
-    flush_flags();
-    if (!_writes_flags || _fast_tier) return;
+    if (_fast_tier) {
+        flush_flags();
+        return;
+    }
+    if (_env.flags_dirty) {
+        const Flags& f = _env.flags;
+        const uint32_t fb = flag_bytes();
+        const Value hdr = _b.c(static_cast<uint32_t>(f.op) | static_cast<uint32_t>(f.size) << 8);
+        _b.store(4, _flag_slot[0], hdr);
+        if (_writes_flags) keep(4, offsetof(JitState, flags), hdr);
+        if (f.a) {
+            _b.store(fb, _flag_slot[1], f.a);
+            if (_writes_flags) keep(fb, offsetof(JitState, a), f.a);
+        }
+        if (f.b) {
+            _b.store(fb, _flag_slot[2], f.b);
+            if (_writes_flags) keep(fb, offsetof(JitState, b), f.b);
+        }
+        if (f.op == FlagOp::kAdd || f.op == FlagOp::kSub || f.c) {
+            const Value cv = f.c ? f.c : _b.c(0);
+            _b.store(fb, _flag_slot[3], cv);
+            if (_writes_flags) keep(fb, offsetof(JitState, c), cv);
+        }
+        _env.flags_dirty = false;
+        return;
+    }
+    if (!_writes_flags) return;
+    if (_env.flags_settled) {
+        keep(4, offsetof(JitState, flags), _b.c(0));
+        return;
+    }
     const uint32_t fb = flag_bytes();
     keep(4, offsetof(JitState, flags), _b.load(4, _flag_slot[0]));
     keep(fb, offsetof(JitState, a), _b.load(fb, _flag_slot[1]));
@@ -224,24 +253,42 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
         _b.br(shared_chain());
         return;
     }
+    const uint64_t const_rip = rip->op == ::Op::Const ? (_mode64 ? static_cast<uint64_t>(rip->imm) : static_cast<uint32_t>(rip->imm)) : 0ull;
+    if (rip->op == ::Op::Const && const_rip == _region.rip && joins(0) && !_num_hoisted) {
+        Block *const check = _b.block(), *const miss = _b.block();
+        _b.br(is(::Op::LtS, _b.c(0), rem), check, miss, RirBuilder::kLikely);
+        const Env saved = _env;
+        _b.bb = check;
+        flush(_region.blocks[0].loop != 0 || _block_in_live[0] != 0);
+        _b.br(_blocks[0]);
+        _env = saved;
+        _b.bb = miss;
+        sync_state();
+        keep(rip_bytes(), kRegs + offsetof(abi::x86::VmRegs, rip), rip);
+        _b.ret();
+        return;
+    }
     sync_state();
     Block *const check = _b.block(), *const miss = _b.block();
     _b.br(is(::Op::LtS, _b.c(0), rem), check, miss, RirBuilder::kLikely);
     _b.bb = check;
-    const uint64_t const_rip = rip->op == ::Op::Const ? (_mode64 ? static_cast<uint64_t>(rip->imm) : static_cast<uint32_t>(rip->imm)) : 0ull;
     if (rip->op == ::Op::Const && const_rip == _region.rip) {
         _b.br(_reentry_bb);
     } else {
         Value link_addr = nullptr;
         Value ras_slot = nullptr;
         Value ic_addr = nullptr;
-        const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
-        if (rip->op != ::Op::Const || (_mode64 ? const_rip == ~0ull : (!_b.wide && const_rip == 0xFFFFFFFFu))) {
-            Block* const non_sentinel = _b.block();
-            _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
-            _b.bb = non_sentinel;
-        }
+        Value want = nullptr;
+        auto compute_want = [&] {
+            want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
+            if (rip->op != ::Op::Const || (_mode64 ? const_rip == ~0ull : (!_b.wide && const_rip == 0xFFFFFFFFu))) {
+                Block* const non_sentinel = _b.block();
+                _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
+                _b.bb = non_sentinel;
+            }
+        };
         if (is_ret && (_shape.flat >> kCs & 1u)) {
+            compute_want();
             const Value prev = _b.op(::Op::And, _b.op(::Op::Sub, kept(4, offsetof(JitState, ras_top)), _b.c(1)), _b.c(JitState::kRasSize - 1u));
             keep(4, offsetof(JitState, ras_top), prev);
             const Value ras_base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, ras)));
@@ -269,7 +316,9 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
             _b.bb = fast_hit;
             _b.tail_call_ind(_calls.chain_sig, linked, _state);
             _b.bb = slow_disp;
+            compute_want();
         } else if (can_ic() && rip->op != ::Op::Const && (_shape.flat >> kCs & 1u)) {
+            compute_want();
             ic_addr = _b.word(reinterpret_cast<intptr_t>(alloc_ic()));
             const Value ic_tag = _b.load(sizeof(uintptr_t), ic_addr);
             Block *const ic_hit = _b.block(), *const slow_disp = _b.block();
@@ -278,6 +327,8 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
             const Value ic_fn = _b.load(sizeof(uintptr_t), _b.at(ic_addr, static_cast<uint32_t>(offsetof(Jit::IcSlot, code))));
             _b.tail_call_ind(_calls.chain_sig, ic_fn, _state);
             _b.bb = slow_disp;
+        } else {
+            compute_want();
         }
         Block* const hit = _b.block();
         const Value disp = kept(sizeof(uintptr_t), offsetof(JitState, dispatch));
@@ -565,7 +616,7 @@ void Lowering::analyze() {
         if (!nop_0f) {
             if (in.base != kNoReg) used |= static_cast<uint16_t>(1u << in.base);
             if (in.index != kNoReg) used |= static_cast<uint16_t>(1u << in.index);
-            if (in.mod != 3) uses_mem = true, inf.retry = true;
+            if (in.mod != 3 && op != 0x8D) uses_mem = true, inf.retry = true;
         }
         if (jn.patched && (in.imm_bytes || in.disp_bytes)) uses_mem = true;
 
@@ -835,10 +886,14 @@ void Lowering::analyze() {
             break;
         case 0x98: used |= 1u << 0, written |= 1u << 0; break;
         case 0x99: used |= 1u << 0, written |= 1u << 2; break;
+        case 0x9B:
+            if (!(_shape.direct & 8u)) fallback();
+            else inf.retry = true;
+            break;
         case 0x9E: used |= 1u << 0, inf.reads = kOther, inf.writes = kCf, uses_flags = true, writes_flags = true; break;
         case 0x9F: used |= 1u << 0, written |= 1u << 0, inf.reads = kAllFlags, uses_flags = true; break;
         case 0x9C:
-            if (!_mode64 && !(_shape.direct & (16u | 64u))) fallback();
+            if (!_mode64 && !(_shape.direct & (16u | 64u)) && !(_shape.mode == 4 && (_shape.direct & 3u) == 3u)) fallback();
             else used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.reads = kAllFlags, uses_flags = true, inf.retry = true;
             break;
         case 0x9D:
@@ -1002,7 +1057,7 @@ void Lowering::analyze() {
             for (uint32_t k = b.first + b.count; k-- > b.first;) {
                 _live_flags[k] = live;
                 const Info& inf = info[k];
-                if (inf.retry) {
+                if (inf.calls_step) {
                     live = kAllFlags;
                 } else {
                     live = static_cast<uint8_t>((live & ~inf.writes) | inf.reads);
@@ -1026,7 +1081,10 @@ void Lowering::analyze() {
     _has_loop = false;
     for (const JitBlock& b : _region.blocks)
         if (b.loop) _has_loop = true;
-    _pure_leaf = !_fast_tier && _has_loop && !(_shape.direct & 19u) && (_shape.flat >> kDs & 1u) && (_shape.flat >> kSs & 1u);
+    const bool direct32_hoist = _shape.mode == 4 && (_shape.direct & 3u) == 3u && !_region.no_bail;
+    const bool linux_hoist = (_shape.direct & 16u) != 0;
+    const bool paged_hoist = !(_shape.direct & 19u);
+    _pure_leaf = !_fast_tier && _has_loop && (paged_hoist || direct32_hoist || linux_hoist) && (_shape.flat >> kDs & 1u) && (_shape.flat >> kSs & 1u);
     if (_pure_leaf) {
         for (const JitBlock& b : _region.blocks) {
             if (b.taken < 0 && b.next < 0) continue; // terminal block cannot reach any loop/join block
@@ -1047,12 +1105,19 @@ void Lowering::analyze() {
             if (b.taken < 0 && b.next < 0) continue; // terminal exit block cannot affect loop-invariant bases
             for (uint32_t k = b.first; k < b.first + b.count; ++k) hoist_written |= info[k].written;
         }
-        auto add_hoist = [&](uint8_t base_reg, int32_t disp, uint32_t span) {
-            for (uint32_t i = 0; i < _num_hoisted; ++i)
-                if (_hoisted[i].base_reg == base_reg && _hoisted[i].disp == disp) {
-                    if (span > _hoisted[i].span) _hoisted[i].span = span;
+        auto add_hoist = [&](uint8_t base_reg, int32_t disp, uint32_t span, bool coalesce) {
+            const int64_t lo = disp, hi = static_cast<int64_t>(disp) + span;
+            for (uint32_t i = 0; i < _num_hoisted; ++i) {
+                HoistedBase& h = _hoisted[i];
+                if (h.base_reg != base_reg) continue;
+                const int64_t hlo = h.disp, hhi = static_cast<int64_t>(h.disp) + h.span;
+                const int64_t nlo = lo < hlo ? lo : hlo, nhi = hi > hhi ? hi : hhi;
+                if (h.disp == disp || (coalesce && nhi - nlo <= 4096 && nlo >= INT32_MIN && nlo <= INT32_MAX)) {
+                    h.disp = static_cast<int32_t>(nlo);
+                    h.span = static_cast<uint32_t>(nhi - nlo);
                     return;
                 }
+            }
             if (_num_hoisted < kMaxHoisted) _hoisted[_num_hoisted++] = {base_reg, disp, span, nullptr};
         };
         for (size_t k = 0; k < ninsns; ++k) {
@@ -1065,8 +1130,8 @@ void Lowering::analyze() {
             const bool is_read = op == 0x8A || op == 0x8B || (op < 0x40 && ((op & 7u) == 2 || (op & 7u) == 3)) ||
                                  op == (kOp0F | 0xB6) || op == (kOp0F | 0xB7) || op == (kOp0F | 0xBE) || op == (kOp0F | 0xBF);
             if (!is_read) continue;
-            if (in.index == kNoReg) add_hoist(in.base, static_cast<int32_t>(in.disp), in.size - 1u);
-            else if (in.scale <= 2) add_hoist(in.base, static_cast<int32_t>(in.disp), (255u << in.scale) + in.size - 1u);
+            if (in.index == kNoReg) add_hoist(in.base, static_cast<int32_t>(in.disp), in.size - 1u, true);
+            else if (in.scale <= 2) add_hoist(in.base, static_cast<int32_t>(in.disp), (255u << in.scale) + in.size - 1u, false);
         }
     }
 }
@@ -1212,10 +1277,13 @@ void Lowering::run() {
                 if (_shape.direct & 1u) {
                     _direct_end = kept(4, offsetof(JitState, direct_end));
                     _code_map = kept(sizeof(uintptr_t), offsetof(JitState, code_map));
+                    if (!_page_map) _page_map = kept(sizeof(uintptr_t), offsetof(JitState, page_map));
                 }
                 if (_shape.direct & 2u) {
                     _high_end = kept(4, offsetof(JitState, high_end));
-                    _page_map = kept(sizeof(uintptr_t), offsetof(JitState, page_map));
+                    _high_span = _b.op(::Op::Sub, _high_end, _b.c(0x100000u));
+                    if (!_code_map) _code_map = kept(sizeof(uintptr_t), offsetof(JitState, code_map));
+                    if (!_page_map) _page_map = kept(sizeof(uintptr_t), offsetof(JitState, page_map));
                 }
                 if (_shape.direct & 4u) _vga_direct = kept(sizeof(uintptr_t), offsetof(JitState, vga_direct));
             }
@@ -1239,10 +1307,14 @@ void Lowering::run() {
         }
         _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
         if (_uses_flags || _writes_flags) {
-            _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
-            _b.store(fb, _flag_slot[1], kept(fb, offsetof(JitState, a)));
-            _b.store(fb, _flag_slot[2], kept(fb, offsetof(JitState, b)));
-            _b.store(fb, _flag_slot[3], kept(fb, offsetof(JitState, c)));
+            if (_block_in_live[0]) {
+                _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
+                _b.store(fb, _flag_slot[1], kept(fb, offsetof(JitState, a)));
+                _b.store(fb, _flag_slot[2], kept(fb, offsetof(JitState, b)));
+                _b.store(fb, _flag_slot[3], kept(fb, offsetof(JitState, c)));
+            } else {
+                _b.store(4, _flag_slot[0], _b.c(0));
+            }
         }
     }
     if (_uses_x87) {
@@ -1254,7 +1326,29 @@ void Lowering::run() {
             HoistedBase& hb = _hoisted[h];
             const Value base_v = _env.gpr[hb.base_reg];
             if (!base_v) continue;
-            if (_mode64) {
+            if (_shape.direct & 16u) {
+                if (_mode64) {
+                    const Value lo_va = hb.disp ? _b.op(::Op::Add, base_v, _b.c64(static_cast<uint64_t>(static_cast<int64_t>(hb.disp)))) : base_v;
+                    const Value lim = hb.span ? _b.select(is(::Op::LtU, _arena_size, _b.c64(hb.span)), _b.c64(0), _b.op(::Op::Sub, _arena_size, _b.c64(hb.span))) : _arena_size;
+                    const Value ok = is(::Op::LtU, lo_va, lim);
+                    const Value host_lo = (_shape.direct & 32u) ? _b.op(::Op::Add, _direct_ram, lo_va) : lo_va;
+                    hb.host = _b.select(ok, host_lo, _b.word(0));
+                } else {
+                    const Value lo_va = _b.zext(hb.disp ? _b.sum(base_v, _b.c(static_cast<uint32_t>(hb.disp))) : base_v, 4);
+                    const Value lim = hb.span ? _b.select(is(::Op::LtU, _arena_size, _b.word(hb.span)), _b.word(0), _b.op(::Op::Sub, _arena_size, _b.word(hb.span))) : _arena_size;
+                    const Value ok = is(::Op::LtU, lo_va, lim);
+                    hb.host = _b.select(ok, _b.op(::Op::Add, _direct_ram, lo_va), _b.word(0));
+                }
+            } else if (!_mode64 && (_shape.direct & 3u) == 3u) {
+                const Value lo_va = hb.disp ? _b.sum(base_v, _b.c(static_cast<uint32_t>(hb.disp))) : base_v;
+                const Value rel = _b.zext(_b.op(::Op::Sub, lo_va, _b.c(0x100000u)), 4);
+                const Value hi_lim = hb.span <= 3u ? _high_span
+                                                   : _b.select(is(::Op::LtU, _high_span, _b.c(hb.span - 3u)), _b.c(0), _b.op(::Op::Sub, _high_span, _b.c(hb.span - 3u)));
+                const Value low_lim = hb.span <= 3u ? _direct_end
+                                                    : _b.select(is(::Op::LtU, _direct_end, _b.c(hb.span - 3u)), _b.c(0), _b.op(::Op::Sub, _direct_end, _b.c(hb.span - 3u)));
+                const Value ok = _b.op(::Op::Or, is(::Op::LtU, rel, hi_lim), is(::Op::LtU, lo_va, low_lim));
+                hb.host = _b.select(ok, _b.op(::Op::Add, _direct_ram, lo_va), _b.word(0));
+            } else if (_mode64) {
                 const Value lo_va = hb.disp ? _b.op(::Op::Add, base_v, _b.c64(static_cast<uint64_t>(static_cast<int64_t>(hb.disp)))) : base_v;
                 const Value hi_va = hb.span ? _b.op(::Op::Add, lo_va, _b.c64(hb.span)) : lo_va;
                 const Value lo_pg = _b.op(::Op::And, lo_va, _b.c64(~uint64_t{(1u << JitState::kPageShift) - 1u}));

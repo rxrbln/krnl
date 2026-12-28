@@ -153,7 +153,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             flags = {FlagOp::kLogic, static_cast<uint8_t>(bytes), z, nullptr, nullptr, z};
         } else {
             const bool is_rmw = !keeps && !to_reg;
-            const Value ca = (!is_rmw && _num_hoisted) ? cached_addr(in, bytes, false) : nullptr;
+            const Value ca = !is_rmw ? cached_addr(in, bytes, false) : nullptr;
             const Place p = ca ? Place{true, 0, in.seg, nullptr, ca} : place(in, is_rmw ? bytes : 0u);
             const Value m = get(p, bytes, in.rex), v = reg(in.reg, bytes, in.rex), r = to_reg ? arithmetic(kind, v, m, bytes, flags) : arithmetic(kind, m, v, bytes, flags);
             if (!keeps) to_reg ? set_reg(in.reg, bytes, r, in.rex) : put(p, bytes, r, in.rex);
@@ -285,7 +285,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0x63: {
         if (!_mode64) return false;
         const uint32_t from = bytes == 2 ? 2u : 4u;
-        const Value ca = _num_hoisted ? cached_addr(in, from, false) : nullptr;
+        const Value ca = cached_addr(in, from, false);
         const Value v = ca ? _b.load(from, ca) : get(place(in), from, in.rex);
         set_reg(in.reg, bytes, bytes == 8 ? _b.sext(v, 4) : v, in.rex);
         return true;
@@ -357,6 +357,16 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     }
     case 0x98: set_reg(kAx, bytes, _b.zext(_b.sext(reg(kAx, bytes / 2u, true), bytes / 2u), bytes), true); return true;
     case 0x99: set_reg(kDx, bytes, _b.zext(_b.op(::Op::ShrA, _b.sext(reg(kAx, bytes, true), bytes), _b.c(_b.wide ? 63u : 31u)), bytes), true); return true;
+    case 0x9B: { // FWAIT / WAIT
+        if (!(_shape.direct & 8u)) return false;
+        const Value sw = kept(2, offsetof(JitState, x87) + offsetof(X87, sw));
+        const Value cw = kept(2, offsetof(JitState, x87) + offsetof(X87, cw));
+        const Value err = _b.op(::Op::And, _b.op(::Op::And, sw, _b.op(::Op::Not, cw)), _b.c(0x3Fu));
+        Block* const ok = _b.block();
+        _b.br(is(::Op::Eq, err, _b.c(0)), ok, retry(), RirBuilder::kAlways);
+        _b.bb = ok;
+        return true;
+    }
     case 0x9E: { // SAHF
         settle_rflags();
         const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
@@ -367,15 +377,13 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     }
     case 0x9F: { // LAHF
         settle_rflags();
-        _env.flags = {}, _env.flags_dirty = false;
         const Value rf = kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags));
         set_reg(kAx + 4u, 1, _b.op(::Op::Or, _b.op(::Op::And, rf, _b.c(0xD5u)), _b.c(2u)), false);
         return true;
     }
     case 0x9C: { // PUSHF / PUSHFD / PUSHFQ
-        if (!_mode64 && !(_shape.direct & (16u | 64u))) return false;
+        if (!_mode64 && !(_shape.direct & (16u | 64u)) && !(_shape.mode == 4 && (_shape.direct & 3u) == 3u)) return false;
         settle_rflags();
-        _env.flags = {}, _env.flags_dirty = false;
         const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
         Value v = kept(bytes, rf_off);
         if (bytes == 8) v = _b.op(::Op::And, v, _b.c64(~(hw::kEflagsVm | hw::kEflagsRf)));
@@ -600,6 +608,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             _b.bb = done;
             _env.flags = {};
             _env.flags_dirty = false;
+            _env.flags_settled = false;
         }
         return true;
     }
@@ -913,6 +922,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
             if (live_flags) {
                 _env.flags = {};
                 _env.flags_dirty = false;
+                _env.flags_settled = false;
             }
             return true;
         }
@@ -935,6 +945,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
             _b.bb = done;
             _env.flags = {};
             _env.flags_dirty = false;
+            _env.flags_settled = false;
         }
         return true;
     }
@@ -1039,7 +1050,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     }
     case 0xB6: case 0xB7: case 0xBE: case 0xBF: {
         const uint32_t from = op & 1u ? 2 : 1;
-        const Value ca = _num_hoisted ? cached_addr(in, from, false) : nullptr;
+        const Value ca = cached_addr(in, from, false);
         const Value v = ca ? _b.load(from, ca) : get(place(in), from, in.rex);
         set_reg(in.reg, bytes, op & 8u ? _b.zext(_b.sext(v, from), bytes) : v, in.rex);
         return true;
@@ -1105,11 +1116,11 @@ bool Lowering::supports_sse(const Insn& in) const {
     if (f2 || f3) {
         if (op == 0x2C) return _b.wide || in.size != 8;
         return op == 0x10 || op == 0x11 || op == 0x2A || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5A || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F ||
-               (f3 && _mode64 && (op == 0x6F || op == 0x7E || op == 0x7F));
+               (f3 && _b.wide && (op == 0x6F || op == 0x7E || op == 0x7F));
     }
     if (op == 0x2E || op == 0x2F) return true;
     if ((op == 0x57 || (p66 && op == 0xEF)) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
-    if (!_mode64) return false;
+    if (!_b.wide) return false;
     if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 || (op >= 0x54 && op <= 0x57) ||
         op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F ||
         (p66 && (op == 0x6F || op == 0x7F))) return true;
@@ -1730,8 +1741,10 @@ bool Lowering::plain_x87(const JitInsn& n) {
             else if (r == 5) x87_push(_b.itof(load(in.seg, offset(in), 8)));
             else fist(r == 7 ? 8u : 2u, r == 3 || r == 7);
         } else if (r == 4) { // FNSTSW AX
-            sync_x87_top();
-            set_reg(kAx, 2, kept(2, offsetof(JitState, x87) + offsetof(X87, sw)));
+            const Value sw = _b.op(::Op::And, kept(2, offsetof(JitState, x87) + offsetof(X87, sw)), _b.c(0xC7FFu));
+            Value top = _b.load(4, _x87_top_slot);
+            if (_env.x87_delta) top = _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(_env.x87_delta)), _b.c(7));
+            set_reg(kAx, 2, _b.op(::Op::Or, sw, _b.op(::Op::Shl, top, _b.c(11))));
         } else { // FUCOMIP / FCOMIP
             const Value a = x87_get(0), b = x87_get(rm);
             const Value lt = _b.fcmp(::Op::FLt, a, b), eq = _b.fcmp(::Op::FEq, a, b), gt = _b.fcmp(::Op::FLt, b, a);

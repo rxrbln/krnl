@@ -62,6 +62,7 @@ private:
         uint16_t dirty = 0;
         Flags flags{};
         bool flags_dirty = false;
+        bool flags_settled = false;
         Value x87[8]{};
         uint8_t x87_dirty = 0;
         uint8_t x87_delta = 0;
@@ -128,7 +129,12 @@ private:
     void push(uint32_t bytes, Value v);
 
     // Flags (jit_flags.cc)
-    void set_flags(const Flags& flags) { _env.flags = flags, _env.flags_dirty = true; }
+    void set_flags(const Flags& flags) {
+        if (flags.op == FlagOp::kNone && _env.flags_settled && !_env.flags_dirty) return;
+        _env.flags = flags;
+        _env.flags_dirty = true;
+        _env.flags_settled = flags.op == FlagOp::kNone;
+    }
     void settle_rflags();
     Value top(Value v, uint32_t bytes) { return _b.op(::Op::And, _b.op(::Op::ShrL, v, _b.c(bytes * 8u - 1u)), _b.c(1)); }
     Value is(::Op o, Value a, Value b) { return _b.op(o, a, b); }
@@ -190,7 +196,7 @@ private:
     Value _xmm_slot[kGprs]{};
     Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
     Value _flag_slot[4]{};
-    Value _direct_ram = nullptr, _arena_size = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
+    Value _direct_ram = nullptr, _arena_size = nullptr, _direct_end = nullptr, _high_end = nullptr, _high_span = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
     uint8_t _seg_written = 0;

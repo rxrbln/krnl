@@ -141,13 +141,18 @@ void Machine::run_alone() {
             }
         }
         until = min(until, min(next_input, _next_frame));
-        // On HW ring-3 (user32) with interrupts off, the CPU would not tell about a POPF that opens them.
-        if (!_vm.software() && _firmware->protected_mode() && !r.exit.irq_ready) {
+        // On HW ring-3 (user32) with interrupts off and a pending IRQ, the CPU would not tell about a POPF that opens them.
+        if (!_vm.software() && _firmware->protected_mode() && !r.exit.irq_ready && (r.flags & abi::x86::kVmRunIrqWindow)) {
             if (!cpu.flush_gprs(r)) return stop(Stop::kError);
             if (cpu.interpreter().run(until, true)) {
                 r.exit.irq_ready = cpu.interpreter().if_flag() ? 1u : 0u;
+                r.flags &= ~abi::x86::kVmRunIrqWindow;
                 continue;
             }
+        }
+        if (_firmware && !_firmware->protected_mode() &&
+            (_firmware->takes(0x1Cu) || _firmware->takes(0x23u) || _firmware->takes(0x24u))) {
+            r.flags |= abi::x86::kVmRunTrapDpmiInts;
         }
         if (until > now) {
             const uint64_t us = (until - now) / 1000u + 1u;

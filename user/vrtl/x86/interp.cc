@@ -444,11 +444,14 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
         _machine.firmware()->video_service(_machine, _g, static_cast<uint8_t>(v));
         flush_tlb();
         if (_jit.has_code_bytes(Vga::kWindow, Vbe::kBank)) _jit.invalidate_code();
+        set_shape();
+        _region_changed = true;
         return true;
     }
     if (_machine.port_io(port, input, in.size, v)) {
         flush_tlb();
         if (_jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
+        set_shape();
         _region_changed = true;
     }
     if (input) set_reg(kAx, in.size, true, v);
@@ -521,7 +524,46 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
         dst = user_ptr(eff_dst, static_cast<uint32_t>(n * in.size));
         if (!dst) return _ok = true, 0u;
         dst_gpa = eff_dst;
-    } else {
+    } else if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
+        auto direct_end_of = [&](uint64_t va) -> uint64_t {
+            if (_state.high_end && va >= 0x100000u && va < static_cast<uint64_t>(_state.high_end) + 3u)
+                return static_cast<uint64_t>(_state.high_end) + 3u;
+            if (_state.direct_end && va < static_cast<uint64_t>(_state.direct_end) + 3u)
+                return static_cast<uint64_t>(_state.direct_end) + 3u;
+            return 0u;
+        };
+        const uint64_t dst_end = direct_end_of(target);
+        if (dst_end > target) {
+            n = std::min<uint64_t>({_g.rcx & low(in.address), (dst_end - target) / in.size, most});
+            if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - di) / in.size + 1u);
+            uint64_t source = 0;
+            if (from) {
+                source = linear(in.seg, si, in.size, false);
+                const uint64_t src_end = _ok ? direct_end_of(source) : 0u;
+                if (!src_end || src_end <= source) {
+                    n = 0;
+                } else {
+                    n = std::min<uint64_t>(n, (src_end - source) / in.size);
+                    if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - si) / in.size + 1u);
+                }
+            }
+            if (n) {
+                (void)linear(kEs, di + (n - 1u) * in.size, in.size, true);
+                if (from) (void)linear(in.seg, si + (n - 1u) * in.size, in.size, false);
+                if (_ok) {
+                    dst = _state.direct_ram + target;
+                    dst_gpa = target;
+                    if (from) src = _state.direct_ram + source;
+                } else {
+                    _ok = true;
+                    n = 0;
+                }
+            } else {
+                _ok = true;
+            }
+        }
+    }
+    if (!dst) {
         const Page* const t = page(target, true);
         if (!t || !t->host) return _ok = true, 0u;
         const uint32_t to_at = static_cast<uint32_t>(target % kPage);
@@ -578,28 +620,73 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
 
 uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
     const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address), target = linear(kEs, di, in.size, true);
-    const Page* const t = _ok ? page(target, true) : nullptr;
-    if (!t || !t->host) return _ok = true, 0u;
-    const uint32_t to_at = static_cast<uint32_t>(target % kPage);
-    if (to_at + in.size > kPage) return _ok = true, 0u;
-    uint8_t* const dst_hi = t->host + to_at;
-    const uint64_t dst_gpa_hi = t->gpa + to_at;
-    uint64_t n = std::min<uint64_t>({_g.rcx & low(in.address), to_at / in.size + 1u, di / in.size + 1u, most});
-    const uint8_t* src_hi = nullptr;
-    if (from) {
-        const uint64_t source = linear(in.seg, si, in.size, false);
-        const Page* const s = _ok ? page(source, false) : nullptr;
-        if (!s || !s->host) return _ok = true, 0u;
-        const uint32_t from_at = static_cast<uint32_t>(source % kPage);
-        if (from_at + in.size > kPage) return _ok = true, 0u;
-        src_hi = s->host + from_at;
-        n = std::min<uint64_t>({n, from_at / in.size + 1u, si / in.size + 1u});
-    }
-    if (n <= 1) return _ok = true, 0u;
-    const uint32_t step_bytes = static_cast<uint32_t>((n - 1u) * in.size);
-    (void)linear(kEs, di - step_bytes, in.size, true);
-    if (from) (void)linear(in.seg, si - step_bytes, in.size, false);
     if (!_ok) return _ok = true, 0u;
+    uint8_t* dst_hi = nullptr;
+    const uint8_t* src_hi = nullptr;
+    uint64_t dst_gpa_hi = 0, n = 0;
+    if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
+        auto direct_lo_of = [&](uint64_t va, uint64_t& lo_out) -> bool {
+            if (_state.high_end && va >= 0x100000u && va + in.size <= static_cast<uint64_t>(_state.high_end) + 3u) {
+                lo_out = 0x100000u;
+                return true;
+            }
+            if (_state.direct_end && va + in.size <= static_cast<uint64_t>(_state.direct_end) + 3u) {
+                lo_out = 0u;
+                return true;
+            }
+            return false;
+        };
+        uint64_t dst_base = 0;
+        if (direct_lo_of(target, dst_base)) {
+            n = std::min<uint64_t>({_g.rcx & low(in.address), (target - dst_base) / in.size + 1u, di / in.size + 1u, most});
+            uint64_t source = 0, src_base = 0;
+            if (from) {
+                source = linear(in.seg, si, in.size, false);
+                if (!_ok || !direct_lo_of(source, src_base)) n = 0;
+                else n = std::min<uint64_t>({n, (source - src_base) / in.size + 1u, si / in.size + 1u});
+            }
+            if (n > 1) {
+                const uint32_t step_bytes = static_cast<uint32_t>((n - 1u) * in.size);
+                (void)linear(kEs, di - step_bytes, in.size, true);
+                if (from) (void)linear(in.seg, si - step_bytes, in.size, false);
+                if (_ok) {
+                    dst_hi = _state.direct_ram + target;
+                    dst_gpa_hi = target;
+                    if (from) src_hi = _state.direct_ram + source;
+                } else {
+                    _ok = true;
+                    n = 0;
+                }
+            } else {
+                _ok = true;
+                n = 0;
+            }
+        }
+    }
+    if (!dst_hi) {
+        const Page* const t = page(target, true);
+        if (!t || !t->host) return _ok = true, 0u;
+        const uint32_t to_at = static_cast<uint32_t>(target % kPage);
+        if (to_at + in.size > kPage) return _ok = true, 0u;
+        dst_hi = t->host + to_at;
+        dst_gpa_hi = t->gpa + to_at;
+        n = std::min<uint64_t>({_g.rcx & low(in.address), to_at / in.size + 1u, di / in.size + 1u, most});
+        if (from) {
+            const uint64_t source = linear(in.seg, si, in.size, false);
+            const Page* const s = _ok ? page(source, false) : nullptr;
+            if (!s || !s->host) return _ok = true, 0u;
+            const uint32_t from_at = static_cast<uint32_t>(source % kPage);
+            if (from_at + in.size > kPage) return _ok = true, 0u;
+            src_hi = s->host + from_at;
+            n = std::min<uint64_t>({n, from_at / in.size + 1u, si / in.size + 1u});
+        }
+        if (n <= 1) return _ok = true, 0u;
+        const uint32_t step_bytes = static_cast<uint32_t>((n - 1u) * in.size);
+        (void)linear(kEs, di - step_bytes, in.size, true);
+        if (from) (void)linear(in.seg, si - step_bytes, in.size, false);
+        if (!_ok) return _ok = true, 0u;
+    }
+    const uint32_t step_bytes = static_cast<uint32_t>((n - 1u) * in.size);
     const uint32_t bytes = static_cast<uint32_t>(n * in.size);
     uint8_t* const dst_lo = dst_hi - step_bytes;
     const uint64_t dst_gpa_lo = dst_gpa_hi - step_bytes;
@@ -766,6 +853,7 @@ bool Interpreter::string_io(const Insn& in) {
             if (_machine.port_io(port, input, n, v)) {
                 flush_tlb();
                 if (_jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
+                set_shape();
                 _region_changed = true;
             }
             if (input) store(address, n, v);
@@ -2183,6 +2271,7 @@ void Interpreter::set_shape() {
             _state.direct_ram = ram;
             _state.direct_end = static_cast<uint32_t>(limit - 3u);
             _state.code_map = _jit.code_map(ram_size);
+            _state.page_map = _jit.page_map(ram_size);
             shape.direct |= 1u;
         }
         constexpr uint64_t kHighBase = 0x100000;
@@ -2192,11 +2281,12 @@ void Interpreter::set_shape() {
             if (high && _machine.vm().at(kHighBase, high_bytes) == high) {
                 if (!_state.direct_ram) _state.direct_ram = high - kHighBase;
                 _state.high_end = static_cast<uint32_t>(ram_size - 3u);
-                _state.page_map = _jit.code_map(ram_size);
+                _state.code_map = _jit.code_map(ram_size);
+                _state.page_map = _jit.page_map(ram_size);
                 shape.direct |= 2u;
             }
         }
-        if (_machine.cpus() == 1) {
+        if (_machine.cpus() == 1 && _machine.vga().view() == Vga::View::kPlanes) {
             _state.vga_direct = _machine.vga().direct();
             shape.direct |= 4u;
         }
@@ -2237,7 +2327,7 @@ Region* Interpreter::region(Cached& c, bool backedge) {
 // False if it did nothing
 bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     const uint64_t rip = _g.rip;
-    const int32_t start = _jit.budget();
+    const int32_t start = _state.budget;
     const auto* const vga_d = static_cast<const Vga::Direct*>(_state.vga_direct);
     if (vga_d && vga_d->dirty) vga_d->dirty = 0, _machine.vga().note_dirty();
     _state.irq_pending = (!_linux_user && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) ? 1u : 0u;
@@ -2268,7 +2358,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     const bool paging_changed = ((_g.cr0 ^ _tlb_cr0) & (kCr0Pg | kCr0Wp)) != 0 || _g.cr3 != _tlb_cr3 ||
                                 ((_g.cr4 ^ _tlb_cr4) & (kCr4Pse | kCr4Pae | kCr4Pge | kCr4Smep | kCr4Smap)) != 0 ||
                                 ((_g.efer ^ _tlb_efer) & (kEferLma | kEferNxe)) != 0;
-    if (_pages[0].empty() || (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) || paging_changed ||
+    if (_pages[0].empty() || paging_changed ||
         (_state.tlb_ready && _state.tlb_is64 != ((_mode == 8) && (sizeof(uintptr_t) == 8)))) {
         _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer;
         flush();
@@ -2276,6 +2366,10 @@ bool Interpreter::run(uint64_t until, bool masked) {
         _tlb_cr0 = _g.cr0;
         flush_tlb();
         if (!_machine.vm().software() || _jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
+    } else if (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) {
+        _tlb_cr0 = _g.cr0;
+        flush_tlb();
+        _jit.invalidate_verified();
     } else if (_g.cr0 != _tlb_cr0) {
         _tlb_cr0 = _g.cr0;
         if (!_machine.vm().software()) _jit.invalidate_verified();
@@ -2289,7 +2383,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     bool any = false, alone = false, probe_jit = true, backedge = false; // alone: the next instruction is one that its region could not carry out
     const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software();
     const bool kernel_pm = continuous && (!_machine.firmware() || (!_machine.firmware()->linux_user() && !_machine.firmware()->protected_mode()));
-    const int32_t jit_budget = _jit.budget();
+    const int32_t jit_budget = _jit.budget(1), jit_hot_budget = _jit.budget(2);
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
     const uint32_t linger = _machine.vga().view() == Vga::View::kPlanes ? 4096u : kLinger;
     for (uint32_t left = linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
@@ -2300,7 +2394,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
         const uint64_t cur_va = _mode == 8 ? _g.rip : static_cast<uint32_t>(cs_base + _g.rip);
         if (!alone && (_mode != 8 || sizeof(uintptr_t) == 8) && _hot && !(_g.rflags & kEflagsTf) && (_mode == 8 || _g.rip <= _g.cs.limit) && _jit.maybe_has_va(cur_va)) {
             const uint64_t cr3 = (_g.cr0 & kCr0Pg) ? _g.cr3 : 0ull;
-            r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, _state);
+            r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, jit_hot_budget, _state);
         }
         if (r) {
             any |= run_region(*r, n);

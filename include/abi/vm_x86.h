@@ -49,8 +49,9 @@ constexpr uint32_t kVmEventFault    = kVmEventValid | (3u << 8);
 constexpr uint32_t kVmEventSoftInt  = kVmEventValid | (4u << 8); // INT n reported by kVmExitInt
 
 // VmRun::flags
-constexpr uint32_t kVmRunGprs      = 1u << 0; // rax, rbx, rcx, rdx and rip go to the guest
-constexpr uint32_t kVmRunIrqWindow = 1u << 1; // exit with kVmExitIntr once irq_ready
+constexpr uint32_t kVmRunGprs         = 1u << 0; // rax, rbx, rcx, rdx and rip go to the guest
+constexpr uint32_t kVmRunIrqWindow    = 1u << 1; // exit with kVmExitIntr once irq_ready
+constexpr uint32_t kVmRunTrapDpmiInts = 1u << 2; // VM86: trap INT 1Ch/23h/24h to userspace (DPMI hooks active)
 
 struct VmRun {
     uint32_t flags;        // kVmRun*
@@ -84,6 +85,7 @@ using x86::kVmEventFault;
 using x86::kVmEventSoftInt;
 using x86::kVmRunGprs;
 using x86::kVmRunIrqWindow;
+using x86::kVmRunTrapDpmiInts;
 using x86::vm_exit_writes;
 using x86::vm_run_again;
 

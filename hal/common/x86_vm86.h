@@ -127,7 +127,7 @@ template <class Memory> struct Vm86Monitor {
     }
 
     // Carries out the instruction that raised #GP; false with the exit if that needs the caller.
-    bool emulate(abi::VmExit* out) {
+    bool emulate(abi::VmExit* out, bool trap_dpmi_ints = true) {
         const uint32_t start = ip;
         const bool step = flags & hw::kEflagsTf; // the CPU does not trap after an instruction that is carried out here
         uint32_t op = 0, len = 0, imm = 0;
@@ -230,7 +230,7 @@ template <class Memory> struct Vm86Monitor {
             if (!fetch_code(start + len, imm)) return fail(abi::kVmExitMmio);
             ++len;
             // Timer (1Ch), Ctrl-C (23h) and critical error (24h) may be hooked by DPMI; reflect all others in-kernel.
-            if (imm != 0x1Cu && imm != 0x23u && imm != 0x24u) {
+            if (!trap_dpmi_ints || (imm != 0x1Cu && imm != 0x23u && imm != 0x24u)) {
                 ip = (start + len) & 0xFFFFu;
                 if (interrupt(imm)) return true;
                 ip = start;

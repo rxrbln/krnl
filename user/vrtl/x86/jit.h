@@ -120,7 +120,7 @@ bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit*
 
 class Jit {
 public:
-    static constexpr int32_t kBudget = 1024, kSoftBudget = 65536;
+    static constexpr int32_t kBudget = 1024, kSoftBudget = 65536, kSoftHotBudget = 262144;
     static constexpr uint32_t kCodeGranuleShift = 4; // 16-byte granularity in code_map
 
     explicit Jit(Interpreter& interpreter);
@@ -129,7 +129,7 @@ public:
     void set_compile_cache(std::unique_ptr<CompileCache> c);
     CompileCache* ensure_rejit_cache();
 
-    int32_t budget() const;
+    int32_t budget(uint8_t tier = 1) const;
     const uint8_t* code_map(uint64_t ram_size);
     const uint8_t* page_map(uint64_t ram_size);
     JitState::Dispatch* dispatch_table() { return _dispatch; }
@@ -214,7 +214,7 @@ public:
         return ((_va_bloom[b1 >> 6] >> (b1 & 63u)) & (_va_bloom[b2 >> 6] >> (b2 & 63u)) & 1u) != 0;
     }
     Region* find(uint64_t va);
-    inline Region* enter_fast(uint64_t va, uint64_t base, const JitShape& shape, uint64_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
+    inline Region* enter_fast(uint64_t va, uint64_t base, const JitShape& shape, uint64_t cr3, uint32_t cs_limit, int32_t budget_val, int32_t hot_budget_val, JitState& state) {
         if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&_hot_arena_full, __ATOMIC_ACQUIRE) != 0, 0)) return nullptr;
         const CacheEntry& e = _cache[cache_index(va, base)];
         Region* const r = e.region;
@@ -224,7 +224,7 @@ public:
         if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
         set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
-        state.budget = budget_val;
+        state.budget = r->tier >= 2 ? hot_budget_val : budget_val;
         state.failed = 0;
         state.retry = 0;
         ++_counts.entered;

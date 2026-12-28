@@ -297,7 +297,14 @@ bool Cpu::run(abi::x86::VmRun& r) {
 bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
     const abi::x86::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
-    if (ex.reason != abi::kVmExitIntr && (ex.reason != abi::kVmExitIo || !ex.io_is_in || ex.io_port != hw::kVgaStatus)) _vga_status_polls = 0;
+    constexpr uint32_t kVgaPortStreakBit = 1u << 16;
+    const bool is_vga_io = ex.reason == abi::kVmExitIo && ex.io_size != 0 && Vga::has(static_cast<uint16_t>(ex.io_port));
+    const bool prev_vga_io = (_vga_status_polls & kVgaPortStreakBit) != 0;
+    if (ex.reason != abi::kVmExitIntr) {
+        if (ex.reason != abi::kVmExitIo || !ex.io_is_in || ex.io_port != hw::kVgaStatus) _vga_status_polls &= ~0xFFFFu;
+        if (is_vga_io) _vga_status_polls |= kVgaPortStreakBit;
+        else _vga_status_polls &= ~kVgaPortStreakBit;
+    }
     switch (ex.reason) {
     case abi::kVmExitIntr:
         return true;
@@ -337,12 +344,16 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
                 // Coalesce VGA DAC/Seq/CRTC/GC bursts, DMA programming, and SB16/OPL bursts on HW VMs to avoid
                 // kernel VM-exit roundtrips on every byte (now cheap since HW exits keep compiled JIT regions).
                 const uint16_t p = static_cast<uint16_t>(ex.io_port);
-                const bool coalesce_vga = p == hw::kVgaDacWrite || p == hw::kVgaDacData ||
-                                          p == hw::kVgaCrtcIndex || p == hw::kVgaCrtcData ||
+                const bool planar = _machine.vga().view() == Vga::View::kPlanes;
+                const bool vga_index = p == hw::kVgaDacWrite || p == hw::kVgaCrtcIndex;
+                const bool coalesce_vga = p == hw::kVgaDacData ||
+                                          p == hw::kVgaCrtcData ||
                                           p == hw::kVgaGcIndex || p == hw::kVgaGcData ||
-                                          ((p == hw::kVgaSeqIndex || p == hw::kVgaSeqData) && _machine.vga().view() == Vga::View::kPlanes);
+                                          (vga_index && (planar || prev_vga_io)) ||
+                                          ((p == hw::kVgaSeqIndex || p == hw::kVgaSeqData) && planar);
                 const bool coalesce_snd = (_machine.has_sound() && (Sb16::has(p) || Gus::has(p) || Dma::has(p)));
                 if (coalesce_vga || coalesce_snd) {
+                    if (coalesce_vga) _vga_status_polls &= ~kVgaPortStreakBit;
                     if (_stats) ++_stats->interp_runs;
                     if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                 }
@@ -350,15 +361,21 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             return true;
         }
         const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
+        uint32_t vga_polls = _vga_status_polls & 0xFFFFu;
+        if (!_vm.software() && firmware && ex.io_port == hw::kVgaStatus && !_machine.vga().graphics()) {
+            if (vga_polls < 0xFFFFu) ++vga_polls;
+            _vga_status_polls = (_vga_status_polls & ~0xFFFFu) | vga_polls;
+        }
         const bool coalesce_in = !_vm.software() && firmware &&
-            ((ex.io_port == hw::kVgaStatus && (_machine.vga().graphics() || ++_vga_status_polls >= 2u)) ||
-             (_machine.has_sound() && ex.io_port == Sb16::kBase + 0x0Cu));
+            ((ex.io_port == hw::kVgaStatus && (_machine.vga().graphics() || vga_polls >= 2u)) ||
+             (_machine.has_sound() && (ex.io_port == Sb16::kBase + 0x0Cu || ex.io_port == hw::kAdLibBase)));
         if (coalesce_in) {
             abi::x86::VmRegs regs{};
             if (get_regs(regs)) {
                 regs.rax = (regs.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
                 if (set_regs(regs)) {
-                    if (ex.io_port == hw::kVgaStatus) _vga_status_polls = 0;
+                    if (ex.io_port == hw::kVgaStatus) _vga_status_polls &= ~0xFFFFu;
+                    _vga_status_polls &= ~kVgaPortStreakBit;
                     if (_stats) ++_stats->interp_runs;
                     if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                     return true;

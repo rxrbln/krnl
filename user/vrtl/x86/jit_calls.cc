@@ -43,14 +43,28 @@ uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t
     s->failed = 0;
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, false);
-    if (const Interpreter::Page* const p = i.planes(va, n, false)) {
+    if (i._ok && (va & (kPage - 1u)) + n <= kPage) {
+        const Interpreter::Page* const p = i.page(va, false);
+        if (!p) {
+            s->failed = 1;
+            i._ok = true;
+            return 0;
+        }
+        const uint32_t at = static_cast<uint32_t>(va & (kPage - 1u));
         uint64_t v = 0;
-        for (uint32_t b = 0; b < n; ++b) v |= uint64_t{p->planes->load(static_cast<uint32_t>(p->gpa + va % kPage - Vga::kWindow) + b)} << b * 8u;
+        if (p->host) {
+            memcpy(&v, p->host + at, n);
+        } else if (p->planes) {
+            i._device = true;
+            for (uint32_t b = 0; b < n; ++b) v |= uint64_t{p->planes->load(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + b)} << b * 8u;
+        } else {
+            i._device = true;
+            v = i._cpu.device_load(p->gpa + at, n) & (~0ull >> (64u - n * 8u));
+        }
         return static_cast<uintptr_t>(v);
     }
     const uint64_t v = i.load(va, n);
     s->failed = !i._ok;
-    if (i._ok) i.fill(va);
     i._ok = true;
     return static_cast<uintptr_t>(v);
 }
@@ -61,8 +75,36 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
     s->failed = 0;
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, true);
-    if (const Interpreter::Page* const p = i.planes(va, n, true)) {
-        p->planes->store_bytes(static_cast<uint32_t>(p->gpa + va % kPage - Vga::kWindow), n, v);
+    if (i._ok && (va & (kPage - 1u)) + n <= kPage) {
+        const Interpreter::Page* const p = i.page(va, true);
+        if (!p) {
+            s->failed = 1;
+            i._ok = true;
+            return;
+        }
+        const uint32_t at = static_cast<uint32_t>(va & (kPage - 1u));
+        if (p->planes) {
+            i._device = true;
+            p->planes->store_bytes(static_cast<uint32_t>(p->gpa + at - Vga::kWindow), n, v);
+            return;
+        }
+        if (p->host) {
+            if (!i._jit.code_page(p->gpa)) {
+                memcpy(p->host + at, &v, n);
+            } else if (memcmp(p->host + at, &v, n) != 0) {
+                const bool hits = i._jit.has_code_bytes(p->gpa + at, n);
+                if (hits && Jit::overlaps(*s->region, p->host + at, n)) {
+                    s->failed = 1;
+                    return;
+                }
+                memcpy(p->host + at, &v, n);
+                if (hits) i._jit.invalidate_page(p->gpa + at);
+            }
+            return;
+        }
+        i._device = true;
+        i._cpu.device_store(p->gpa + at, n, v);
+        if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
         return;
     }
     // The CPU would run the changed code from the next jump on.
@@ -82,10 +124,7 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
     }
     if (i._ok) i.store(va, n, v);
     s->failed = !i._ok;
-    if (i._ok) {
-        i.fill(va);
-        if (i._device && !i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
-    }
+    if (i._ok && i._device && !i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
     i._ok = true;
 }
 
@@ -196,6 +235,7 @@ uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
     if (changed) {
         i.flush_tlb();
         if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
+        i.set_shape();
         return s->retry = 0, 0;
     }
     if (((s->g.rflags & hw::kEflagsIf) && i._machine.pic_pending()) || i._machine.take_poll_break()) {
@@ -216,6 +256,7 @@ uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr
     if (changed) {
         i.flush_tlb();
         if (i._jit.has_code_bytes(Vga::kWindow, 0x50000u)) i._jit.invalidate_code();
+        i.set_shape();
         return s->retry = 0, 0;
     }
     if (((s->g.rflags & hw::kEflagsIf) && i._machine.pic_pending()) || i._machine.take_poll_break()) {

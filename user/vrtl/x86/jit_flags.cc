@@ -7,6 +7,10 @@
 namespace vrtl {
 
 void Lowering::settle_rflags() {
+    if (_env.flags_settled) {
+        sync_flags();
+        return;
+    }
     sync_flags();
     if (_uses_flags || _writes_flags) {
         Block *const settle = _b.block(), *const go = _b.block();
@@ -17,10 +21,14 @@ void Lowering::settle_rflags() {
         _b.br(go);
         _b.bb = go;
     }
+    _env.flags = {};
+    _env.flags_dirty = false;
+    _env.flags_settled = true;
 }
 
 // The carry as 0 or 1
 Value Lowering::carry() {
+    if (_env.flags_settled) return _b.op(::Op::And, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags)), _b.c(1));
     const Flags& f = _env.flags;
     switch (f.op) {
     case FlagOp::kAdd: return f.c ? _b.op(::Op::Or, is(::Op::LtU, f.r, f.a), _b.op(::Op::And, f.c, is(::Op::Eq, f.r, f.a))) : is(::Op::LtU, f.r, f.a);
@@ -128,6 +136,12 @@ Value Lowering::condition(uint32_t cc) {
         case 0x4: return zero();
         case 0x6: return compare ? is(::Op::LeU, f.a, f.b) : _b.op(::Op::Or, carry(), zero());
         case 0x8: return sign();
+        case 0xA:
+            if (f.op != FlagOp::kProduct && f.r) {
+                const Value x = _b.op(::Op::And, _b.op(::Op::Xor, f.r, _b.op(::Op::ShrL, f.r, _b.c(4))), _b.c(15));
+                return _b.op(::Op::And, _b.op(::Op::ShrL, _b.c(0x9669u), x), _b.c(1));
+            }
+            break;
         case 0xC:
         case 0xE:
             if (compare) return is(cc == 0xC ? ::Op::LtS : ::Op::LeS, _b.sext(f.a, f.size), _b.sext(f.b, f.size));
@@ -137,24 +151,27 @@ Value Lowering::condition(uint32_t cc) {
         default: break;
         }
     }
+    auto read_rflags = [&]() -> Value {
+        const Value rf = kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags));
+        auto bit = [&](uint32_t shift) { return _b.op(::Op::And, shift ? _b.op(::Op::ShrL, rf, _b.c(shift)) : rf, _b.c(1)); };
+        switch (cc) {
+        case 0x0: return bit(11); // OF
+        case 0x2: return bit(0);  // CF
+        case 0x4: return bit(6);  // ZF
+        case 0x6: return is(::Op::Ne, _b.op(::Op::And, rf, _b.c(0x41u)), _b.c(0)); // CF | ZF
+        case 0x8: return bit(7);  // SF
+        case 0xA: return bit(2);  // PF
+        case 0xC: return _b.op(::Op::Xor, bit(7), bit(11)); // SF != OF
+        default: return _b.op(::Op::Or, _b.op(::Op::Xor, bit(7), bit(11)), bit(6)); // (SF != OF) | ZF
+        }
+    };
+    if (_env.flags_settled) return read_rflags();
     flush_flags();
     Block *const settled = _b.block(), *const not_settled = _b.block(), *const slow = _b.block(), *const join = _b.block();
     const Value pending = load_flag_slot(0);
     _b.br(is(::Op::Eq, pending, _b.c(0)), settled, not_settled, RirBuilder::kLikely);
     _b.bb = settled;
-    const Value rf = kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags));
-    auto bit = [&](uint32_t shift) { return _b.op(::Op::And, shift ? _b.op(::Op::ShrL, rf, _b.c(shift)) : rf, _b.c(1)); };
-    Value fast = nullptr;
-    switch (cc) {
-    case 0x0: fast = bit(11); break; // OF
-    case 0x2: fast = bit(0); break;  // CF
-    case 0x4: fast = bit(6); break;  // ZF
-    case 0x6: fast = is(::Op::Ne, _b.op(::Op::And, rf, _b.c(0x41u)), _b.c(0)); break; // CF | ZF
-    case 0x8: fast = bit(7); break;  // SF
-    case 0xA: fast = bit(2); break;  // PF
-    case 0xC: fast = _b.op(::Op::Xor, bit(7), bit(11)); break; // SF != OF
-    default: fast = _b.op(::Op::Or, _b.op(::Op::Xor, bit(7), bit(11)), bit(6)); break; // (SF != OF) | ZF
-    }
+    const Value fast = read_rflags();
     Value phi_vals[6]{};
     uint32_t nphi = 0;
     auto join_val = [&](Value x) {

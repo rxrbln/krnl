@@ -4,6 +4,8 @@
 
 #include "x86_decode.h"
 
+#include <array>
+
 namespace vrtl {
 
 namespace {
@@ -19,7 +21,7 @@ enum Form : uint8_t {
     kStack = 1u << 7,   // 64 bits in 64-bit code
 };
 
-uint8_t form(uint16_t op, bool code64) {
+constexpr uint8_t form_compute(uint16_t op, bool code64) {
     const uint8_t byte = op & 1u ? 0 : kByte;
     if (op < 0x40) {
         if ((op & 7u) < 4) return kKnown | kModrm | byte;
@@ -114,6 +116,27 @@ uint8_t form(uint16_t op, bool code64) {
     }
 }
 
+template <uint16_t Base, bool Code64>
+constexpr std::array<uint8_t, 256> make_form_table() {
+    std::array<uint8_t, 256> t{};
+    for (uint32_t i = 0; i < 256; ++i) t[i] = form_compute(static_cast<uint16_t>(Base | i), Code64);
+    return t;
+}
+
+constexpr auto kForm1_32 = make_form_table<0, false>();
+constexpr auto kForm1_64 = make_form_table<0, true>();
+constexpr auto kForm0F = make_form_table<kOp0F, false>();
+constexpr auto kForm0F38 = make_form_table<kOp0F38, false>();
+constexpr auto kForm0F3A = make_form_table<kOp0F3A, false>();
+
+inline uint8_t form(uint16_t op, bool code64) {
+    if (__builtin_expect(op < 0x100u, 1)) return (code64 ? kForm1_64 : kForm1_32)[op];
+    if ((op & ~0xFFu) == kOp0F) return kForm0F[op & 0xFFu];
+    if ((op & ~0xFFu) == kOp0F38) return kForm0F38[op & 0xFFu];
+    if ((op & ~0xFFu) == kOp0F3A) return kForm0F3A[op & 0xFFu];
+    return 0;
+}
+
 struct Bytes {
     const uint8_t* p;
     size_t n, at = 0;
@@ -122,8 +145,31 @@ struct Bytes {
     uint8_t next() { return at < n ? p[at++] : (ok = false, uint8_t{0}); }
     int64_t number(uint32_t bytes) {
         if (!bytes) return 0;
+        if (at + bytes > n) {
+            at = n;
+            ok = false;
+            return 0;
+        }
+        const uint8_t* const s = p + at;
+        at += bytes;
+        if (bytes == 1) return static_cast<int8_t>(s[0]);
+        if (bytes == 2) {
+            int16_t v = 0;
+            __builtin_memcpy(&v, s, 2);
+            return v;
+        }
+        if (bytes == 4) {
+            int32_t v = 0;
+            __builtin_memcpy(&v, s, 4);
+            return v;
+        }
+        if (bytes == 8) {
+            int64_t v = 0;
+            __builtin_memcpy(&v, s, 8);
+            return v;
+        }
         uint64_t v = 0;
-        for (uint32_t i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(next()) << i * 8u;
+        __builtin_memcpy(&v, s, bytes);
         const uint32_t unused = 64u - bytes * 8u;
         return static_cast<int64_t>(v << unused) >> unused;
     }
