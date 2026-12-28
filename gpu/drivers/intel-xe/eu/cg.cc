@@ -49,6 +49,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
         g.verx10 != 60)
         return "no code generation for this hardware generation";
     if (g.verx10 >= 200 && simd < 16) return "SIMD8 is not supported on Xe2";
+    if (g.verx10 >= 200) spill = false; // spill.cc assumes 32-byte GRFs; reject cleanly for SW fallback
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;

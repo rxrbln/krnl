@@ -562,7 +562,8 @@ const char* Isel::prologue() {
     if (p.sample_mask_in && g.verx10 >= 70) mask_reg = next, next += wr;
     p.grf_start = next, push_base = next;
     setup_base = push_base + push_grfs();
-    payload_end = setup_base + (xe2 ? static_cast<uint32_t>(p.fs_inputs.size()) : 2 * static_cast<uint32_t>(p.fs_inputs.size()));
+    payload_end = setup_base + (xe2 ? (4 * static_cast<uint32_t>(p.fs_inputs.size()) + 4) / 5
+                                    : 2 * static_cast<uint32_t>(p.fs_inputs.size()));
 
     bool loops = false, leaves = false;
     for (const S::Inst& x : m.code) leaves |= x.op == S::Op::kKill, demotes |= x.op == S::Op::kDemote, loops |= x.op == S::Op::kLoop;

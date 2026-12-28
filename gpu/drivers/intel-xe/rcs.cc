@@ -194,13 +194,15 @@ void emit_barrier(Engine& e) {
 bool first_request(Device& d) {
     Engine& e = *d.rcs;
     if (d.r3d) d.r3d->d16 = -1;
-    if (d.vf) {
-        // VF cannot read PF chicken registers or reprogram global L3 allocation; just select the 3D pipeline.
-        if (!ring_begin(e, 6 + 2 + request_overhead(e))) return false;
+    if (d.vf || d.bmg) {
+        // VF cannot read PF chicken registers, and Xe2 (BMG) has no Gen12 workarounds, L3ALLOC, or PIPELINE_SELECT (Bspec 55860).
+        if (!ring_begin(e, 6 + (d.bmg ? 0 : 2) + request_overhead(e))) return false;
         emit_request_start(e);
         emit_barrier(e);
-        ring_emit(e, kPipelineSelect3d);
-        ring_emit(e, kMiNoop);
+        if (!d.bmg) {
+            ring_emit(e, kPipelineSelect3d);
+            ring_emit(e, kMiNoop);
+        }
         return request_end(e) && engine_idle(e);
     }
     engine_workarounds(d);

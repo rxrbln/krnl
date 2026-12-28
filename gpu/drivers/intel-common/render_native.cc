@@ -185,14 +185,15 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
         const Tile tile = tile_of(p[i].y);
         const bool tile4 = gfx_ip(d) >= 1250 && !p[i].y.tiled_x; // Gfx12.5+ replaces Y tiles with Tile4
         const uint32_t tile_rows = tile4 ? 32 : tile.rows;
+        const uint32_t col = tile4 ? 16 : tile.column;
         for (uint32_t y = 0, rows; y < r.h; y += rows) {
             const uint32_t y_abs = y0 + y;
             rows = (tile4 ? 4 - (y_abs & 3) : tile_rows - y_abs % tile_rows);
             if (rows > r.h - y) rows = r.h - y;
             const uint64_t tiles = base + uint64_t{y_abs / tile_rows * tile_rows} * p[i].y.pitch;
             for (uint32_t x = first, w; x < end; x += w) {
-                const uint32_t in_column = x & 15, fits = sizeof(part) / tile.rows;
-                w = 16 - in_column < end - x ? 16 - in_column : end - x;
+                const uint32_t in_column = x % col, fits = sizeof(part) / tile.rows;
+                w = col - in_column < end - x ? col - in_column : end - x;
                 w = w < fits ? w : fits;
                 for (uint32_t k = 0; k < rows; ++k) {
                     const uint8_t* from = data + size_t{y + k} * row;

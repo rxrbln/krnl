@@ -59,7 +59,7 @@ inline constexpr uint32_t kGucActionRegisterContext = 0x4502, kGucActionDeregist
                           kGucActionDeregisterContextDone = 0x4504, kGucActionUpdateContextPolicies = 0x100B;
 inline constexpr uint32_t kGucActionSchedContext = 0x1000, kGucActionSchedContextModeSet = 0x1001,
                           kGucActionSchedContextModeDone = 0x1002;
-inline constexpr uint32_t kGucActionNotifyMemoryCatError = 0x6000;
+inline constexpr uint32_t kGucActionNotifyMemoryCatError = 0x6000, kGucActionReportPageFaultReqDesc = 0x6002;
 inline constexpr uint32_t kGucActionTlbInvalidation = 0x7000, kGucActionTlbInvalidationDone = 0x7001,
                           kGucActionNotifyContextReset = 0x7005;
 inline constexpr uint32_t kGucTlbInvalFull = 0, kGucTlbInvalGuc = 3, kGucTlbInvalFlushCache = bit(31);
