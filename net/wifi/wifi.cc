@@ -496,7 +496,14 @@ struct GroupKey {
 
 bool install_key(WifiSta* s, bool group, uint64_t rx_pn) {
     if (!s->radio.fullmac) {
-        if (group || !s->radio.set_rx_ccmp || s->pairwise_cipher != WifiCipher::kCcmp) return true;
+        if (group) {
+            if (!s->radio.set_group_ccmp || s->group_cipher != WifiCipher::kCcmp) return true;
+            if (!s->radio.set_group_ccmp(s->radio.ctx, s->gtk_id, s->gtk)) return false;
+            s->rx_pn_group = rx_pn;
+            s->rx_pn_group_init = true;
+            return true;
+        }
+        if (!s->radio.set_rx_ccmp || s->pairwise_cipher != WifiCipher::kCcmp) return true;
         // Never deliver buffered plaintext from a previous pairwise key.
         if (s->radio.ba) s->radio.ba->clear_rx();
         return s->radio.set_rx_ccmp(s->radio.ctx, s->ptk + 32);
@@ -1157,8 +1164,11 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms, bool
     const uint8_t* plain = body;
     size_t plain_len = body_len;
 
-    if (verified && (!(fc & kFcProtected) || is_group || s->pairwise_cipher != WifiCipher::kCcmp ||
-                     s->active_sec == WifiSec::kWep)) return;
+    if (verified) {
+        if (!(fc & kFcProtected) || s->active_sec == WifiSec::kWep) return;
+        if (is_group && !s->radio.set_group_ccmp) return;
+        if ((is_group ? s->group_cipher : s->pairwise_cipher) != WifiCipher::kCcmp) return;
+    }
     if (fc & kFcProtected) {
         if (body_len > sizeof(plain_buf)) return;
         const bool is_qos = (fc & 0x0080u) != 0;
@@ -1175,8 +1185,9 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms, bool
             if (cipher == WifiCipher::kCcmp) {
                 const uint8_t* tk = is_group ? s->gtk : (s->ptk + 32);
                 if (verified) {
-                    const unsigned overhead = s->radio.rx_mic_stripped ? 8u : 16u;
-                    if (body_len <= overhead || body[2] || body[3] != 0x20) return;
+                    const unsigned overhead = !is_group && s->radio.rx_mic_stripped ? 8u : 16u;
+                    const unsigned control = 0x20u | (is_group ? s->gtk_id << 6 : 0u);
+                    if (body_len <= overhead || body[2] || body[3] != control) return;
                     pn = ccmp_pn(body);
                     plain = body + 8;
                     plain_len = body_len - overhead;

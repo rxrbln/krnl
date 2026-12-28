@@ -656,6 +656,24 @@ void test_wpa2_psk_ccmp() {
     CHECK(!sta.rx_eth_has_pending() && sta.rx_pn_unicast[0] == 54);
     sta.radio.rx_mic_stripped = false;
 
+    // A verified group MPDU requires an opted-in radio and the current GTK ID.
+    // Unlike pairwise-only devices, keep group replay state across offloaded frames.
+    auto verified_group = group;
+    std::memcpy(verified_group.data() + 32, group_llc, sizeof(group_llc));
+    ccmp_header(verified_group.data() + 24, 1, 13);
+    sta.rx_80211_frame(verified_group.data(), verified_group.size(), -42, 267, true);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_pn_group == 12);
+    sta.radio.set_group_ccmp = [](void*, uint8_t, const uint8_t*) { return true; };
+    ccmp_header(verified_group.data() + 24, 2, 13);
+    sta.rx_80211_frame(verified_group.data(), verified_group.size(), -42, 268, true);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_pn_group == 12);
+    ccmp_header(verified_group.data() + 24, 1, 13);
+    sta.rx_80211_frame(verified_group.data(), verified_group.size(), -42, 269, true);
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 214 && sta.rx_pn_group == 13);
+    sta.rx_80211_frame(verified_group.data(), verified_group.size(), -42, 270, true);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_pn_group == 13);
+    sta.radio.set_group_ccmp = nullptr;
+
     // Reconnect while connected to an uncached AP2 -> must deauth & scan!
     CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("OtherAP"), 7, 300) == 0);
     CHECK(sta.state == WifiState::kScanning);

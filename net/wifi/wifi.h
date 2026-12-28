@@ -183,6 +183,8 @@ struct WifiRadio {
     bool (*rx_80211)(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                      int16_t* rssi_dbm_out, uint32_t* token_out) = nullptr;
     bool (*set_rx_ccmp)(void* ctx, const uint8_t tk[16]) = nullptr;
+    // A driver that verifies group CCMP must retain the IV and MIC for the station.
+    bool (*set_group_ccmp)(void* ctx, uint8_t id, const uint8_t gtk[16]) = nullptr;
     // Called only on the original receive buffer before repost or reordering.
     RxCrypto (*rx_crypto)(void* ctx, const uint8_t* frame, size_t len) = nullptr;
     void (*rx_repost)(void* ctx, uint32_t token) = nullptr;

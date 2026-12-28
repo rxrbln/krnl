@@ -1934,7 +1934,7 @@ $(USER_DIR)/loop-srv.elf: blk/loop-srv/main.cc user/common/stop.h blk/blk-srv/pa
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/loop-srv.o $(USER_DIR)/blk_partitions.o $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet cadence-gem brcmfmac dwmac-starfive $(USB_NET_DRVS) $(USB_WWAN_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k rtl8822ce orinoco sun8i-emac bcmgenet cadence-gem brcmfmac dwmac-starfive $(USB_NET_DRVS) $(USB_WWAN_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
@@ -1963,6 +1963,13 @@ $(USER_DIR)/bnx2_firmware.h: net/drivers/bnx2/embed.py FORCE
 
 $(USER_DIR)/net_bnx2.o: private USER_CXXFLAGS += -I$(USER_DIR)
 $(USER_DIR)/net_bnx2.o: $(USER_DIR)/bnx2_firmware.h net/drivers/bnx2/boot.h net/drivers/bnx2/regs.h net/drivers/bnx2/queue.h user/common/read_all.h
+$(USER_DIR)/rtl8822ce_firmware.h: net/drivers/rtl8822ce/embed.py FORCE
+	@mkdir -p $(dir $@)
+	@python3 $< "$(RTL8822CE_FIRMWARE)" > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+$(USER_DIR)/net_rtl8822ce.o: private USER_CXXFLAGS += -I$(USER_DIR)
+$(USER_DIR)/net_rtl8822ce.o: $(USER_DIR)/rtl8822ce_firmware.h $(wildcard net/drivers/rtl8822ce/*.h)
 $(USER_DIR)/net_ath9k.o $(ATH9K_OBJS): $(wildcard net/drivers/ath9k/*.h)
 $(ATH9K_OBJS): $(USER_DIR)/net_ath9k_%.o: net/drivers/ath9k/%.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)

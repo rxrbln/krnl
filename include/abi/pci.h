@@ -450,6 +450,7 @@ constexpr uint16_t kPciDevTiPermedia2      = 0x3D07u; // TI TVP4020 Permedia 2
 constexpr uint16_t kPciDevDecTga           = 0x0004u; // DEC 21030 TGA (ZLXp-E1/E2/E3)
 constexpr uint16_t kPciDevDecTga2          = 0x000Du; // DEC 21130 TGA2 (PowerStorm 3D30/4D20)
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
+constexpr uint16_t kPciDevRtl8822ce        = 0xC822u; // RTL8822CE PCIe Wi-Fi
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
 constexpr uint16_t kPciDevRtl8136          = 0x8136u; // RTL8101E/8102E/8106E PCIe FE
@@ -774,6 +775,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         switch (device) {
             case kPciDevRealtek8029: return "ne2k-pci";
             case kPciDevRealtek8139: return "rtl8139";
+            case kPciDevRtl8822ce:   return "rtl8822ce";
             case kPciDevRtl8111:
             case kPciDevRtl8161:
             case kPciDevRtl8136:
