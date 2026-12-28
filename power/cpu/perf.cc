@@ -38,7 +38,15 @@ CpuPerf::CpuPerf(abi::IoRing& ring) : ring_(ring) {
 #endif
     uint64_t v = 0;
     const uint32_t probe = method_ == Method::kHwp ? kHwpEnable : method_ == Method::kCppc ? kCppcCaps : kMperf;
-    while (read(cpus_, probe, v)) ++cpus_;
+    // Some Renoir systems advertise CPPC but return zero capabilities.
+    // Check every range before enabling CPPC on any core: a zero maximum
+    // can pin the whole machine at its lowest speed. Fall back to ACPI.
+    bool usable = true;
+    while (read(cpus_, probe, v)) {
+        if (method_ == Method::kCppc && (!byte(v, 3) || byte(v, 1) > byte(v, 3))) usable = false;
+        ++cpus_;
+    }
+    if (method_ == Method::kCppc && (!usable || !cpus_)) method_ = Method::kNone;
 }
 
 const char* name(Method m) {
