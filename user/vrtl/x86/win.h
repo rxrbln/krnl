@@ -263,7 +263,8 @@ public:
     };
     ResolvedPath resolve_win_path(const std::string& win_path) const;
     int  open_dir_nofollow(const ResolvedPath& rp, size_t count, std::string* resolved_path = nullptr) const;
-    int  win_open(const std::string& win_path, int flags, uint32_t mode, bool write_intent, bool* out_ro = nullptr) const;
+    int  win_open(const std::string& win_path, int flags, uint32_t mode, bool write_intent,
+                  bool* out_ro = nullptr, bool* out_is_dir = nullptr) const;
     bool win_stat(const std::string& win_path, struct stat& st, bool* out_ro = nullptr) const;
     bool win_unlink(const std::string& win_path, bool* out_ro = nullptr) const;
     bool win_mkdir(const std::string& win_path, uint32_t* out_err = nullptr) const;

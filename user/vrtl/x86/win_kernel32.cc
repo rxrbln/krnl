@@ -5,6 +5,7 @@
 #include "win.h"
 
 #include "libc/dirent.h"
+#include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
@@ -373,9 +374,13 @@ uint32_t Win::k32_create_file_a(Machine&, abi::x86::VmRegs& regs) {
     }
     const bool write_intent = wr || create_or_trunc;
     bool is_ro = false;
-    const int fd = win_open(wpath, flags, 0644, write_intent, &is_ro);
+    bool is_dir = false;
+    const int fd = win_open(wpath, flags, 0644, write_intent, &is_ro, &is_dir);
     if (fd < 0) {
-        set_last_error((write_intent && is_ro) ? 5u /* ERROR_ACCESS_DENIED */ : kErrFileNotFound);
+        const int err = errno;
+        if (is_dir || (write_intent && is_ro)) set_last_error(5u /* ERROR_ACCESS_DENIED */);
+        else if (disp == 1u && err == EEXIST) set_last_error(80u /* ERROR_FILE_EXISTS */);
+        else set_last_error(kErrFileNotFound);
         return kInvalidHandle;
     }
     HandleObj o;

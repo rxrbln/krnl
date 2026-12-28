@@ -5,6 +5,7 @@
 #include "win.h"
 
 #include "libc/dirent.h"
+#include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
@@ -218,8 +219,10 @@ int Win::open_dir_nofollow(const ResolvedPath& rp, size_t count, std::string* re
     return cur_fd;
 }
 
-int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool write_intent, bool* out_ro) const {
+int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool write_intent,
+                  bool* out_ro, bool* out_is_dir) const {
     if (out_ro) *out_ro = false;
+    if (out_is_dir) *out_is_dir = false;
     const ResolvedPath rp = resolve_win_path(win_path);
     if (!rp.valid || rp.comps.empty()) return -1;
     if (out_ro) *out_ro = rp.read_only;
@@ -233,15 +236,20 @@ int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool wr
     std::string matched;
     if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
 
-#if !defined(__linux__)
     {
         struct stat lst{};
-        if (::lstat(join_host_path(parent_path, leaf).c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
-            ::close(dir_fd);
-            return -1;
+        if (stat_entry_nofollow(dir_fd, parent_path, leaf, lst)) {
+            if (S_ISLNK(lst.st_mode)) {
+                ::close(dir_fd);
+                return -1;
+            }
+            if (S_ISDIR(lst.st_mode)) {
+                if (out_is_dir) *out_is_dir = true;
+                ::close(dir_fd);
+                return -1;
+            }
         }
     }
-#endif
 
     const int oflags = flags | O_NOFOLLOW | O_CLOEXEC;
     const int fd = (oflags & O_CREAT) ? ::openat(dir_fd, leaf.c_str(), oflags, mode)
@@ -249,7 +257,8 @@ int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool wr
     ::close(dir_fd);
     if (fd < 0) return -1;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || S_ISLNK(st.st_mode)) {
+    if (::fstat(fd, &st) != 0 || S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+        if (out_is_dir && S_ISDIR(st.st_mode)) *out_is_dir = true;
         ::close(fd);
         return -1;
     }
@@ -308,7 +317,11 @@ bool Win::win_unlink(const std::string& win_path, bool* out_ro) const {
 bool Win::win_mkdir(const std::string& win_path, uint32_t* out_err) const {
     if (out_err) *out_err = 3u;
     const ResolvedPath rp = resolve_win_path(win_path);
-    if (!rp.valid || rp.comps.empty()) return false;
+    if (!rp.valid) return false;
+    if (rp.comps.empty()) {
+        if (out_err) *out_err = 183u; // ERROR_ALREADY_EXISTS (drive root already exists)
+        return false;
+    }
     if (rp.read_only) {
         if (out_err) *out_err = 5u; // ERROR_ACCESS_DENIED
         return false;
@@ -321,10 +334,7 @@ bool Win::win_mkdir(const std::string& win_path, uint32_t* out_err) const {
     const std::string& leaf = rp.comps.back();
     std::string matched;
     if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
-        struct stat st{};
-        if (stat_entry_nofollow(dir_fd, parent_path, matched, st) && S_ISDIR(st.st_mode)) {
-            if (out_err) *out_err = 183u; // ERROR_ALREADY_EXISTS
-        }
+        if (out_err) *out_err = 183u; // ERROR_ALREADY_EXISTS
         ::close(dir_fd);
         return false;
     }
@@ -334,10 +344,16 @@ bool Win::win_mkdir(const std::string& win_path, uint32_t* out_err) const {
 #else
     const int rc = ::mkdir(join_host_path(parent_path, leaf).c_str(), 0755);
 #endif
+    const int err = errno;
     ::close(dir_fd);
     if (rc == 0) {
         if (out_err) *out_err = 0u;
         return true;
+    }
+    if (out_err) {
+        if (err == EEXIST) *out_err = 183u; // ERROR_ALREADY_EXISTS
+        else if (err == EACCES || err == EROFS) *out_err = 5u; // ERROR_ACCESS_DENIED
+        else *out_err = 3u; // ERROR_PATH_NOT_FOUND
     }
     return false;
 }

@@ -9,6 +9,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/stat.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
 
@@ -684,6 +685,12 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         }
         char cwd_buf[512]{};
         const std::string host_cwd = ::getcwd(cwd_buf, sizeof(cwd_buf)) ? std::string(cwd_buf) : std::string(".");
+        struct stat est{};
+        const bool exe_dir_ro = (::stat(_exe_dir.c_str(), &est) == 0 && (est.st_mode & 0222u) == 0u);
+        if (exe_dir_ro && !on_other_drive && _drives['D' - 'A'].host_dir.empty()) {
+            add_drive('D', _exe_dir.c_str(), true);
+            on_other_drive = true;
+        }
         if (on_other_drive || matches_prefix(_exe_dir, host_cwd)) {
             add_drive('C', host_cwd.c_str(), false);
         } else {
