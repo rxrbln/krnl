@@ -84,6 +84,11 @@ the default. Keep a recovery boot available in case the chipset loses IRQ0 in C2
 | `_CPC` | registers in memory, I/O ports, MSRs or PCC channels that the firmware describes | platform with autonomous selection, else the governor |
 | `_PSS` | P-states through `_PCT`: an I/O port, `IA32_PERF_CTL`, the P-state MSRs of AMD family 10h and later, FID/VID on K8 | governor |
 
+On AMD, the driver checks the CPPC maximum and efficient minimum before enabling control. If the maximum is zero
+or below the requested minimum on any probed CPU, it tries the firmware methods instead. A ThinkPad with a Ryzen
+5 4500U advertised CPPC with zero capabilities and ran at about 400 MHz when given a zero maximum. With the
+firmware’s `_PSS` states the clock scaled under load.
+
 It turns the control on with the full range and the balanced preference. For the first two it ends after that. For
 the others it stays and serves `/dev/cpupower`, which `cpupower` uses then:
 
@@ -167,7 +172,7 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
   routes, `_PPC` changed with a `Notify`, and a PCC channel without a platform, after which `_PSS` is used. QEMU has no P-state MSRs.
 - aarch64 in QEMU with `idle-states` added to its device tree (`-dtb`). QEMU does not power CPUs down, so the resume
   path was tested by turning CPUs off and on again at its entry.
-- HWP and the CPPC registers have not run on real hardware yet.
+- HWP and CPPC with a usable performance range still need hardware testing.
 
 ## Intel Gen9 firmware display watermarks
 
