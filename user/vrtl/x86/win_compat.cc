@@ -482,6 +482,7 @@ void Win::register_compat() {
     u("LockWindowUpdate",         1, &Win::k32_ret_one);
     u("IsZoomed",                 1, &Win::k32_ret_zero);
     u("MoveWindow",               6, &Win::u32_move_window);
+    u("ChangeDisplaySettingsA",   2, &Win::u32_change_display_settings_a);
 
     // --- Missing gdi32.dll APIs ---
     auto g = [&](const char* name, uint8_t n, ApiFn fn) { register_api("gdi32.dll", name, 0, n, fn); };
@@ -525,7 +526,16 @@ void Win::register_compat() {
     g("SetTextAlign",             2, &Win::k32_ret_zero);
     g("GetPixel",                 3, &Win::k32_ret_zero);
     g("SetPixel",                 4, &Win::k32_ret_zero);
-    g("MoveToEx",                 4, &Win::k32_ret_one);
+    g("MoveToEx",                 4, &Win::gdi_move_to_ex);
+    g("LineTo",                   3, &Win::gdi_line_to);
+    g("CreatePen",                3, &Win::gdi_create_pen);
+    g("CreateDCA",                4, &Win::gdi_create_dc_a);
+    g("CreateICA",                4, &Win::gdi_create_dc_a);
+    g("SetMapMode",               2, &Win::gdi_set_map_mode);
+    g("StartDocA",                2, &Win::k32_ret_one);
+    g("EndDoc",                   1, &Win::k32_ret_one);
+    g("StartPage",                1, &Win::k32_ret_one);
+    g("EndPage",                  1, &Win::k32_ret_one);
     g("Rectangle",                5, &Win::k32_ret_one);
     g("CreateRectRgn",            4, &Win::gdi_create_rect_rgn);
     g("CombineRgn",               4, &Win::gdi_combine_rgn);
@@ -541,6 +551,9 @@ void Win::register_compat() {
     auto mm = [&](const char* name, uint8_t n, ApiFn fn) { register_api("winmm.dll", name, 0, n, fn); };
     mm("timeSetEvent",           5, &Win::k32_ret_one);
     mm("timeKillEvent",          1, &Win::k32_ret_zero);
+    mm("timeGetDevCaps",         2, &Win::mm_time_get_dev_caps);
+    mm("joyGetNumDevs",          0, &Win::k32_ret_zero);
+    mm("joyGetDevCapsA",         3, &Win::mm_joy_get_dev_caps_a);
     mm("waveOutOpen",            6, &Win::k32_ret_one); // MMSYSERR_ERROR -> forces DirectSound path!
     mm("waveOutClose",           1, &Win::k32_ret_zero);
     mm("waveOutPrepareHeader",   3, &Win::k32_ret_zero);
@@ -560,6 +573,13 @@ void Win::register_compat() {
     register_api("shell32.dll",  "SHGetFileInfoA",            0, 5, &Win::k32_ret_zero);
     register_api("shell32.dll",  "SHGetMalloc",               0, 1, &Win::sh_get_malloc);
     register_api("comdlg32.dll", "GetSaveFileNameA",          0, 1, &Win::k32_ret_zero);
+
+    auto sp = [&](const char* name, uint8_t n, ApiFn fn) { register_api("winspool.drv", name, 0, n, fn); };
+    sp("OpenPrinterA",        3, &Win::ws_open_printer_a);
+    sp("ClosePrinter",        1, &Win::k32_ret_one);
+    sp("EnumPrintersA",       7, &Win::ws_enum_printers_a);
+    sp("DocumentPropertiesA", 6, &Win::ws_doc_properties_a);
+    sp("PrinterProperties",   2, &Win::k32_ret_zero);
 
     auto cm = [&](const char* lbl, uint8_t n, ApiFn fn) { return register_com_method(lbl, n, fn); };
     const uint32_t sh_qi  = cm("SH::QI", 3, &Win::k32_ret_efail);
@@ -1470,10 +1490,160 @@ uint32_t Win::u32_msg_wait_for_multiple(Machine& machine, abi::x86::VmRegs& regs
 }
 
 uint32_t Win::gdi_get_current_pos_ex(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t pt = arg(regs, 1);
-    if (pt && gptr(pt, 8u)) { wr32(pt + 0u, 0u); wr32(pt + 4u, 0u); }
+    const uint32_t hdc = arg(regs, 0), pt = arg(regs, 1);
+    int32_t x = 0, y = 0;
+    if (HandleObj* dc = get_handle(hdc, HandleKind::kDc)) { x = dc->cur_x; y = dc->cur_y; }
+    if (pt && gptr(pt, 8u)) { wr32(pt + 0u, static_cast<uint32_t>(x)); wr32(pt + 4u, static_cast<uint32_t>(y)); }
     return 1u;
 }
+
+uint32_t Win::u32_change_display_settings_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dm = arg(regs, 0);
+    const uint32_t flags = arg(regs, 1);
+    if (dm && gptr(dm, 124u) && !(flags & 2u /* CDS_TEST */)) {
+        const uint32_t fields = rd32(dm + 40u); // DEVMODEA.dmFields
+        const uint32_t bpp = rd32(dm + 104u);   // dmBitsPerPel
+        const uint32_t w   = rd32(dm + 108u);   // dmPelsWidth
+        const uint32_t h   = rd32(dm + 112u);   // dmPelsHeight
+        if ((fields & 0x00080000u /* DM_PELSWIDTH */) && w >= 320u && w <= 4096u) _dd_width = w;
+        if ((fields & 0x00100000u /* DM_PELSHEIGHT */) && h >= 200u && h <= 4096u) _dd_height = h;
+        if ((fields & 0x00040000u /* DM_BITSPERPEL */) && (bpp == 8u || bpp == 16u || bpp == 24u || bpp == 32u)) _dd_bpp = bpp;
+    }
+    return 0u; // DISP_CHANGE_SUCCESSFUL
+}
+
+uint32_t Win::gdi_create_dc_a(Machine&, abi::x86::VmRegs&) {
+    HandleObj o;
+    o.kind = HandleKind::kDc;
+    return alloc_handle(std::move(o));
+}
+
+uint32_t Win::gdi_create_pen(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj o;
+    o.kind = HandleKind::kPen;
+    o.aux0 = arg(regs, 2); // COLORREF (0x00BBGGRR)
+    o.aux1 = arg(regs, 0); // iStyle
+    o.aux2 = arg(regs, 1); // cWidth
+    return alloc_handle(std::move(o));
+}
+
+uint32_t Win::gdi_move_to_ex(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0);
+    const int32_t x = static_cast<int32_t>(arg(regs, 1));
+    const int32_t y = static_cast<int32_t>(arg(regs, 2));
+    const uint32_t prev_pt = arg(regs, 3);
+    HandleObj* dc = get_handle(hdc, HandleKind::kDc);
+    if (prev_pt && gptr(prev_pt, 8u)) {
+        wr32(prev_pt + 0u, static_cast<uint32_t>(dc ? dc->cur_x : 0));
+        wr32(prev_pt + 4u, static_cast<uint32_t>(dc ? dc->cur_y : 0));
+    }
+    if (dc) { dc->cur_x = x; dc->cur_y = y; }
+    return 1u;
+}
+
+uint32_t Win::gdi_line_to(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0);
+    const int32_t x1 = static_cast<int32_t>(arg(regs, 1));
+    const int32_t y1 = static_cast<int32_t>(arg(regs, 2));
+    HandleObj* dc = get_handle(hdc, HandleKind::kDc);
+    if (!dc) return 0u;
+    int32_t x0 = dc->cur_x, y0 = dc->cur_y;
+    dc->cur_x = x1;
+    dc->cur_y = y1;
+
+    uint32_t cr = 0x00000000u;
+    if (dc->pen_h) {
+        if ((dc->pen_h & 0xFFFFFF00u) == 0x80000000u) {
+            const uint32_t sid = dc->pen_h & 0xFFu;
+            if (sid == 8u /* NULL_PEN */) return 1u;
+            if (sid == 6u /* WHITE_PEN */) cr = 0x00FFFFFFu;
+        } else if (HandleObj* po = get_handle(dc->pen_h, HandleKind::kPen)) {
+            if (po->aux1 == 5u /* PS_NULL */) return 1u;
+            cr = po->aux0;
+        }
+    }
+    const uint32_t argb = 0xFF000000u | ((cr & 0xFFu) << 16) | (cr & 0xFF00u) | ((cr >> 16) & 0xFFu);
+    HandleObj* dbmp = dc->aux1 ? get_handle(dc->aux1, HandleKind::kBitmap) : nullptr;
+    uint8_t* dp = nullptr;
+    GdiBitmap* dib = (dbmp && dbmp->dib && dbmp->dib->bits_va) ? dbmp->dib.get() : nullptr;
+    if (dib) {
+        const uint64_t dsz = static_cast<uint64_t>(dib->pitch) * dib->height;
+        if (dsz <= _arena_size && dsz <= 0xFFFFF000ull) dp = gptr(dib->bits_va, static_cast<uint32_t>(dsz));
+    }
+    int32_t ox = 0, oy = 0;
+    if (!dib && dc->aux0) {
+        if (HandleObj* wo = get_handle(dc->aux0, HandleKind::kWindow); wo && wo->wnd && wo->wnd->parent) {
+            wnd_screen_origin(dc->aux0, ox, oy);
+        }
+    }
+    const uint8_t cr_r = static_cast<uint8_t>(cr & 0xFFu);
+    const uint8_t cr_g = static_cast<uint8_t>((cr >> 8) & 0xFFu);
+    const uint8_t cr_b = static_cast<uint8_t>((cr >> 16) & 0xFFu);
+    const uint16_t c16 = static_cast<uint16_t>(((cr_r >> 3) << 10) | ((cr_g >> 3) << 5) | (cr_b >> 3));
+    auto plot = [&](int32_t px, int32_t py) {
+        if (dib && dp) {
+            if (px < 0 || py < 0 || px >= static_cast<int32_t>(dib->width) || py >= static_cast<int32_t>(dib->height)) return;
+            const uint32_t dr = dib->top_down ? static_cast<uint32_t>(py) : (dib->height - 1u - static_cast<uint32_t>(py));
+            uint8_t* row = dp + static_cast<size_t>(dr) * dib->pitch;
+            if (dib->bpp == 32u) memcpy(row + static_cast<size_t>(px) * 4u, &argb, 4u);
+            else if (dib->bpp == 24u) { row[px * 3 + 0] = cr_b; row[px * 3 + 1] = cr_g; row[px * 3 + 2] = cr_r; }
+            else if (dib->bpp == 16u) memcpy(row + static_cast<size_t>(px) * 2u, &c16, 2u);
+        } else if (!dib && _pic.width && _pic.height && _pic.pixels.size() == size_t{_pic.width} * _pic.height) {
+            const int32_t sx = px + ox, sy = py + oy;
+            if (sx >= 0 && sy >= 0 && sx < static_cast<int32_t>(_pic.width) && sy < static_cast<int32_t>(_pic.height)) {
+                _pic.pixels[static_cast<size_t>(sy) * _pic.width + static_cast<size_t>(sx)] = argb;
+            }
+        }
+    };
+    const int64_t dx = x1 > x0 ? (static_cast<int64_t>(x1) - x0) : (static_cast<int64_t>(x0) - x1);
+    const int64_t dy = y1 > y0 ? (static_cast<int64_t>(y1) - y0) : (static_cast<int64_t>(y0) - y1);
+    const int32_t sx = x0 < x1 ? 1 : -1;
+    const int32_t sy = y0 < y1 ? 1 : -1;
+    int64_t err = dx - dy;
+    const int64_t max_steps = (dx + dy > 8192) ? 8192 : (dx + dy);
+    for (int64_t s = 0; s < max_steps; ++s) {
+        plot(x0, y0);
+        if (x0 == x1 && y0 == y1) break;
+        const int64_t e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+    }
+    return 1u;
+}
+
+uint32_t Win::gdi_set_map_mode(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* dc = get_handle(arg(regs, 0), HandleKind::kDc);
+    if (!dc) return 1u;
+    const uint32_t prev = dc->map_mode;
+    const uint32_t mode = arg(regs, 1);
+    if (mode >= 1u && mode <= 8u) dc->map_mode = mode;
+    return prev;
+}
+
+uint32_t Win::mm_time_get_dev_caps(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 0), sz = arg(regs, 1);
+    if (!va || sz < 8u || !gptr(va, 8u)) return 97u; // TIMERR_STRUCT
+    wr32(va + 0u, 1u);         // wPeriodMin = 1 ms
+    wr32(va + 4u, 1000000u);   // wPeriodMax = 1,000,000 ms
+    return 0u;                 // TIMERR_NOERROR
+}
+
+uint32_t Win::mm_joy_get_dev_caps_a(Machine&, abi::x86::VmRegs&) { return 165u; /* JOYERR_UNPLUGGED */ }
+
+uint32_t Win::ws_open_printer_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ph = arg(regs, 1);
+    if (ph && gptr(ph, 4u)) wr32(ph, 0u);
+    return 0u;
+}
+
+uint32_t Win::ws_enum_printers_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pneeded = arg(regs, 5), pret = arg(regs, 6);
+    if (pneeded && gptr(pneeded, 4u)) wr32(pneeded, 0u);
+    if (pret && gptr(pret, 4u)) wr32(pret, 0u);
+    return 1u;
+}
+
+uint32_t Win::ws_doc_properties_a(Machine&, abi::x86::VmRegs&) { return 0xFFFFFFFFu; }
 
 uint32_t Win::adv_get_user_name_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t buf = arg(regs, 0), psz = arg(regs, 1);

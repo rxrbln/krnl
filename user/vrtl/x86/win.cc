@@ -891,7 +891,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
         "winmm.dll", "wsock32.dll", "ws2_32.dll", "ddraw.dll",
         "dsound.dll", "dinput.dll", "ole32.dll", "shell32.dll", "version.dll",
-        "comctl32.dll", "comdlg32.dll", "crtdll.dll", "msvcrt.dll",
+        "comctl32.dll", "comdlg32.dll", "winspool.drv", "crtdll.dll", "msvcrt.dll",
     };
     uint32_t fake_base = 0x70000000u;
     for (const char* b : kBuiltins) {

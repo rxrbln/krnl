@@ -482,18 +482,29 @@ void Win::register_dx() {
     });
 
     // IDirectDraw2 / IDirectDraw4 vtable (28 slots; SetDisplayMode pops 6 args = RET 24)
+    const uint32_t dd2_vidmem   = m("IDirectDraw2::GetAvailableVidMem",   4, &Win::dx_dd2_get_avail_vid_mem);
+    const uint32_t dd4_surfdc   = m("IDirectDraw4::GetSurfaceFromDC",     3, &Win::k32_ret_efail);
+    const uint32_t dd4_restall  = m("IDirectDraw4::RestoreAllSurfaces",   1, &Win::k32_ret_zero);
+    const uint32_t dd4_testcoop = m("IDirectDraw4::TestCooperativeLevel", 1, &Win::k32_ret_zero);
+    const uint32_t dd4_devid    = m("IDirectDraw4::GetDeviceIdentifier",  3, &Win::k32_ret_zero);
     _vt_ddraw2 = alloc_com_vtable({
         dd_qi, dd_addref, dd_rel, dd_compact, dd_clipper, dd_palette, dd_surface, dd_dupsurf,
         dd_enummode, dd_enumsurf, dd_flipgdi, dd_getcaps, dd_getmode, dd_fourcc, dd_getgdi,
         dd_monfreq, dd_scanln, dd_vblank, dd_init, dd_restmode, dd_setcoop, dd_setmode2, dd_waitvb,
-        m("IDirectDraw2::GetAvailableVidMem",   4, &Win::dx_dd2_get_avail_vid_mem),
-        m("IDirectDraw4::GetSurfaceFromDC",     3, &Win::k32_ret_efail),
-        m("IDirectDraw4::RestoreAllSurfaces",   1, &Win::k32_ret_zero),
-        m("IDirectDraw4::TestCooperativeLevel", 1, &Win::k32_ret_zero),
-        m("IDirectDraw4::GetDeviceIdentifier",  3, &Win::k32_ret_zero),
+        dd2_vidmem, dd4_surfdc, dd4_restall, dd4_testcoop, dd4_devid,
     });
 
-    // IDirectDrawSurface vtable (36 slots)
+    // IDirectDraw7 vtable (30 slots)
+    _vt_ddraw7 = alloc_com_vtable({
+        dd_qi, dd_addref, dd_rel, dd_compact, dd_clipper, dd_palette, dd_surface, dd_dupsurf,
+        dd_enummode, dd_enumsurf, dd_flipgdi, dd_getcaps, dd_getmode, dd_fourcc, dd_getgdi,
+        dd_monfreq, dd_scanln, dd_vblank, dd_init, dd_restmode, dd_setcoop, dd_setmode2, dd_waitvb,
+        dd2_vidmem, dd4_surfdc, dd4_restall, dd4_testcoop, dd4_devid,
+        m("IDirectDraw7::StartModeTest", 4, &Win::k32_ret_zero),
+        m("IDirectDraw7::EvaluateMode",  3, &Win::k32_ret_zero),
+    });
+
+    // IDirectDrawSurface / Surface2 / Surface4 / Surface7 vtable (49 slots)
     _vt_ddsurface = alloc_com_vtable({
         m("IDirectDrawSurface::QueryInterface",       3, &Win::dx_dd_query_interface),
         m("IDirectDrawSurface::AddRef",               1, &Win::dx_dds_addref),
@@ -534,6 +545,16 @@ void Win::register_dx() {
         m("IDirectDrawSurface2::GetDDInterface",      2, &Win::k32_ret_efail),
         m("IDirectDrawSurface2::PageLock",            2, &Win::k32_ret_zero),
         m("IDirectDrawSurface2::PageUnlock",          2, &Win::k32_ret_zero),
+        m("IDirectDrawSurface3::SetSurfaceDesc",      3, &Win::k32_ret_zero),
+        m("IDirectDrawSurface4::SetPrivateData",      5, &Win::k32_ret_zero),
+        m("IDirectDrawSurface4::GetPrivateData",      4, &Win::k32_ret_efail),
+        m("IDirectDrawSurface4::FreePrivateData",     2, &Win::k32_ret_zero),
+        m("IDirectDrawSurface4::GetUniquenessValue",  2, &Win::k32_ret_zero),
+        m("IDirectDrawSurface4::ChangeUniquenessValue",1,&Win::k32_ret_zero),
+        m("IDirectDrawSurface7::SetPriority",         2, &Win::k32_ret_zero),
+        m("IDirectDrawSurface7::GetPriority",         2, &Win::k32_ret_zero),
+        m("IDirectDrawSurface7::SetLOD",              2, &Win::k32_ret_zero),
+        m("IDirectDrawSurface7::GetLOD",              2, &Win::k32_ret_zero),
     });
 
     // IDirectDrawPalette vtable (7 slots)
@@ -600,17 +621,62 @@ void Win::register_dx() {
         m("IDirectSoundBuffer::Restore",            1, &Win::dx_dsb_restore),
     });
 
+    // IDirectInputA / IDirectInput7A vtable (8 slots)
+    _vt_dinput = alloc_com_vtable({
+        m("IDirectInputA::QueryInterface",  3, &Win::dx_dd_query_interface),
+        m("IDirectInputA::AddRef",          1, &Win::dx_dd_addref),
+        m("IDirectInputA::Release",         1, &Win::dx_di_release),
+        m("IDirectInputA::CreateDevice",    4, &Win::dx_di_create_device),
+        m("IDirectInputA::EnumDevices",     5, &Win::dx_di_enum_devices),
+        m("IDirectInputA::GetDeviceStatus", 2, &Win::k32_ret_zero),
+        m("IDirectInputA::RunControlPanel", 3, &Win::k32_ret_zero),
+        m("IDirectInputA::Initialize",      3, &Win::k32_ret_zero),
+    });
+
+    // IDirectInputDeviceA / Device2A / Device7A vtable (26 slots)
+    _vt_didevice = alloc_com_vtable({
+        m("IDirectInputDeviceA::QueryInterface",      3, &Win::dx_dd_query_interface),
+        m("IDirectInputDeviceA::AddRef",              1, &Win::dx_dd_addref),
+        m("IDirectInputDeviceA::Release",             1, &Win::dx_did_release),
+        m("IDirectInputDeviceA::GetCapabilities",     2, &Win::dx_did_get_caps),
+        m("IDirectInputDeviceA::EnumObjects",         4, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::GetProperty",         3, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::SetProperty",         3, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::Acquire",             1, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::Unacquire",           1, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::GetDeviceState",      3, &Win::dx_did_get_state),
+        m("IDirectInputDeviceA::GetDeviceData",       5, &Win::dx_did_get_data),
+        m("IDirectInputDeviceA::SetDataFormat",       2, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::SetEventNotification",2, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::SetCooperativeLevel", 3, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::GetObjectInfo",       4, &Win::k32_ret_efail),
+        m("IDirectInputDeviceA::GetDeviceInfo",       2, &Win::dx_did_get_info),
+        m("IDirectInputDeviceA::RunControlPanel",     3, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::Initialize",          4, &Win::k32_ret_zero),
+        m("IDirectInputDevice2A::CreateEffect",       5, &Win::k32_ret_efail),
+        m("IDirectInputDevice2A::EnumEffects",        4, &Win::k32_ret_zero),
+        m("IDirectInputDevice2A::GetEffectInfo",      3, &Win::k32_ret_efail),
+        m("IDirectInputDevice2A::GetForceFeedbackState",2,&Win::k32_ret_zero),
+        m("IDirectInputDevice2A::SendForceFeedbackCommand",2,&Win::k32_ret_zero),
+        m("IDirectInputDevice2A::EnumCreatedEffectObjects",4,&Win::k32_ret_zero),
+        m("IDirectInputDevice2A::Escape",             2, &Win::k32_ret_efail),
+        m("IDirectInputDevice2A::Poll",               1, &Win::k32_ret_zero),
+    });
+
     // Exported DLL entry points
-    register_api("ddraw.dll",   "DirectDrawCreate",      0, 3, &Win::dx_ddraw_create);
-    register_api("ddraw.dll",   "DirectDrawEnumerateA",  0, 2, &Win::k32_ret_zero);
-    register_api("dsound.dll",  "DirectSoundCreate",     1, 3, &Win::dx_dsound_create);
-    register_api("dsound.dll",  "DirectSoundEnumerateA", 2, 2, &Win::k32_ret_zero);
+    register_api("ddraw.dll",   "DirectDrawCreate",       0, 3, &Win::dx_ddraw_create);
+    register_api("ddraw.dll",   "DirectDrawCreateEx",     0, 4, &Win::dx_ddraw_create_ex);
+    register_api("ddraw.dll",   "DirectDrawEnumerateA",   0, 2, &Win::dx_ddraw_enum_a);
+    register_api("ddraw.dll",   "DirectDrawEnumerateExA", 0, 3, &Win::dx_ddraw_enum_ex_a);
+    register_api("dsound.dll",  "DirectSoundCreate",      1, 3, &Win::dx_dsound_create);
+    register_api("dsound.dll",  "DirectSoundEnumerateA",  2, 2, &Win::k32_ret_zero);
 
     // Lightweight stubs for commonly imported Win9x companion DLLs
     register_api("ole32.dll",   "CoInitialize",          0, 1, &Win::k32_ret_zero);
     register_api("ole32.dll",   "CoUninitialize",        0, 0, &Win::k32_ret_zero);
     register_api("ole32.dll",   "CoCreateInstance",      0, 5, &Win::ole_co_create_instance);
-    register_api("dinput.dll",  "DirectInputCreateA",    0, 4, &Win::k32_ret_efail);
+    register_api("dinput.dll",  "DirectInputCreateA",    0, 4, &Win::dx_dinput_create_a);
+    register_api("dinput.dll",  "DirectInputCreateEx",   0, 5, &Win::dx_dinput_create_ex);
     register_api("shell32.dll", "ShellExecuteA",         0, 6, &Win::sh_shell_execute_a);
     register_api("shell32.dll", "SHGetFolderPathA",      0, 5, &Win::k32_ret_zero);
     register_api("version.dll", "GetFileVersionInfoSizeA", 0, 2, &Win::k32_ret_zero);
@@ -673,6 +739,30 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
     static constexpr uint8_t kIidDds2[16] = {
         0x85, 0x58, 0x80, 0x57, 0xEC, 0x6E, 0xCF, 0x11, 0x94, 0x41, 0xA8, 0x23, 0x03, 0xC1, 0x0E, 0x27
     };
+    static constexpr uint8_t kIidDds4[16] = {
+        0x30, 0x86, 0x2B, 0x0B, 0x35, 0xAD, 0xD0, 0x11, 0x8E, 0xA6, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B
+    };
+    static constexpr uint8_t kIidDds7[16] = {
+        0x80, 0x5A, 0x67, 0x06, 0x9B, 0x3B, 0xD2, 0x11, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B
+    };
+    static constexpr uint8_t kIidDiA[16] = {
+        0x44, 0x21, 0x52, 0x89, 0xD8, 0x0D, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    static constexpr uint8_t kIidDi2A[16] = {
+        0x9C, 0xE6, 0x44, 0x59, 0xB3, 0x89, 0xD0, 0x11, 0xAB, 0x44, 0x00, 0xA0, 0xC9, 0x05, 0x41, 0x6E
+    };
+    static constexpr uint8_t kIidDi7A[16] = {
+        0x50, 0xE4, 0xB7, 0x9A, 0xB9, 0x23, 0xD2, 0x11, 0xB3, 0x2F, 0x00, 0xC0, 0x4F, 0x8E, 0xCE, 0xE4
+    };
+    static constexpr uint8_t kIidDidA[16] = {
+        0x46, 0x21, 0x52, 0x89, 0xD8, 0x0D, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    static constexpr uint8_t kIidDid2A[16] = {
+        0x9E, 0xE6, 0x44, 0x59, 0xB3, 0x89, 0xD0, 0x11, 0xAB, 0x44, 0x00, 0xA0, 0xC9, 0x05, 0x41, 0x6E
+    };
+    static constexpr uint8_t kIidDid7A[16] = {
+        0xA0, 0x8A, 0x94, 0x57, 0x25, 0x0E, 0xD3, 0x11, 0x88, 0x1C, 0x00, 0x50, 0x04, 0x76, 0x1E, 0x68
+    };
     static constexpr uint8_t kIidDdp[16] = {
         0x84, 0xDB, 0x14, 0x6C, 0x33, 0xA7, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
     };
@@ -695,7 +785,12 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
         if (memcmp(id, kIidDd1, 16u) == 0) {
             supported = true;
             if (o->aux2) out_com = o->aux2;
-        } else if (memcmp(id, kIidDd2, 16u) == 0 || memcmp(id, kIidDd4, 16u) == 0 || memcmp(id, kIidDd7, 16u) == 0) {
+        } else if (memcmp(id, kIidDd7, 16u) == 0) {
+            supported = true;
+            if (!o->aux1) o->aux1 = alloc_com_object(*this, _vt_ddraw7, h);
+            if (!o->aux1) return kDdErrOutOfMem;
+            out_com = o->aux1;
+        } else if (memcmp(id, kIidDd2, 16u) == 0 || memcmp(id, kIidDd4, 16u) == 0) {
             supported = true;
             if (!o->aux1) o->aux1 = alloc_com_object(*this, _vt_ddraw2, h);
             if (!o->aux1) return kDdErrOutOfMem;
@@ -703,7 +798,16 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
         }
         break;
     case HandleKind::kDSurface:
-        supported = supported || memcmp(id, kIidDds1, 16u) == 0 || memcmp(id, kIidDds2, 16u) == 0;
+        supported = supported || memcmp(id, kIidDds1, 16u) == 0 || memcmp(id, kIidDds2, 16u) == 0 ||
+                    memcmp(id, kIidDds4, 16u) == 0 || memcmp(id, kIidDds7, 16u) == 0;
+        break;
+    case HandleKind::kDInput:
+        supported = supported || memcmp(id, kIidDiA, 16u) == 0 || memcmp(id, kIidDi2A, 16u) == 0 ||
+                    memcmp(id, kIidDi7A, 16u) == 0;
+        break;
+    case HandleKind::kDIDevice:
+        supported = supported || memcmp(id, kIidDidA, 16u) == 0 || memcmp(id, kIidDid2A, 16u) == 0 ||
+                    memcmp(id, kIidDid7A, 16u) == 0;
         break;
     case HandleKind::kDPalette:
         supported = supported || memcmp(id, kIidDdp, 16u) == 0;
@@ -915,6 +1019,8 @@ uint32_t Win::dx_dd_enum_display_modes(Machine&, abi::x86::VmRegs& regs) {
     if (!_dd_enum_va) _dd_enum_va = heap_alloc(8u * 128u, true);
     if (!_dd_enum_va) return kDdErrOutOfMem;
 
+    const bool is_dd7 = (arg(regs, 0) && rd32(arg(regs, 0)) == _vt_ddraw7) ||
+                        (filter_va && gptr(filter_va, 4u) && rd32(filter_va) == 124u);
     regs.rax = kDdOk;
     for (size_t i = matched.size(); i-- > 0;) {
         const uint32_t dva = _dd_enum_va + static_cast<uint32_t>(i) * 128u;
@@ -924,7 +1030,7 @@ uint32_t Win::dx_dd_enum_display_modes(Machine&, abi::x86::VmRegs& regs) {
         tmp.bpp = matched[i].bpp;
         tmp.pitch = ((tmp.width * (tmp.bpp / 8u)) + 3u) & ~3u;
         tmp.caps = kDdscapsPrimary;
-        wr32(dva, 108u);
+        wr32(dva, is_dd7 ? 124u : 108u);
         write_surface_desc(*this, dva, tmp, false);
         const uint32_t cb_args[2] = {dva, ctx};
         invoke_callback(regs, cb_va, cb_args, 2u, true);
@@ -1937,5 +2043,280 @@ uint32_t Win::dx_dsb_stop(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::dx_dsb_unlock(Machine&, abi::x86::VmRegs&) { return kDdOk; }
 uint32_t Win::dx_dsb_restore(Machine&, abi::x86::VmRegs&) { return kDdOk; }
+
+// ============================================================================
+// DirectDraw 7 entry points & DirectInput COM implementation
+// ============================================================================
+
+uint32_t Win::dx_ddraw_create_ex(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pp_dd = arg(regs, 1);
+    const uint32_t riid  = arg(regs, 2);
+    if (!pp_dd) return kDdErrInvalid;
+    wr32(pp_dd, 0u);
+    static constexpr uint8_t kIidDd7[16] = {
+        0xC0, 0x5E, 0xE6, 0x15, 0x9C, 0x3B, 0xD2, 0x11, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B
+    };
+    uint32_t vt = _vt_ddraw7;
+    if (riid) {
+        const uint8_t* id = gptr(riid, 16u);
+        if (!id || memcmp(id, kIidDd7, 16u) != 0) vt = _vt_ddraw2;
+    }
+    HandleObj obj;
+    obj.kind = HandleKind::kDDraw;
+    obj.aux0 = 1u;
+    const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
+    const uint32_t com_va = alloc_com_object(*this, vt, h);
+    if (!com_va) { close_handle(h); return kDdErrOutOfMem; }
+    if (HandleObj* o = get_handle(h, HandleKind::kDDraw)) o->aux2 = com_va;
+    wr32(pp_dd, com_va);
+    return kDdOk;
+}
+
+uint32_t Win::dx_ddraw_enum_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t cb_va = arg(regs, 0);
+    const uint32_t ctx   = arg(regs, 1);
+    if (!cb_va) return kDdErrInvalid;
+    if (!_dd_enum_str_va) {
+        _dd_enum_str_va = heap_alloc(128u, true);
+        if (_dd_enum_str_va) {
+            write_cstr(_dd_enum_str_va + 0u, 64u, "Primary Display Driver");
+            write_cstr(_dd_enum_str_va + 64u, 64u, "display");
+        }
+    }
+    if (!_dd_enum_str_va) return kDdErrOutOfMem;
+    regs.rax = kDdOk;
+    const uint32_t cb_args[4] = {0u, _dd_enum_str_va + 0u, _dd_enum_str_va + 64u, ctx};
+    invoke_callback(regs, cb_va, cb_args, 4u, true);
+    return kDdOk;
+}
+
+uint32_t Win::dx_ddraw_enum_ex_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t cb_va = arg(regs, 0);
+    const uint32_t ctx   = arg(regs, 1);
+    if (!cb_va) return kDdErrInvalid;
+    if (!_dd_enum_str_va) {
+        _dd_enum_str_va = heap_alloc(128u, true);
+        if (_dd_enum_str_va) {
+            write_cstr(_dd_enum_str_va + 0u, 64u, "Primary Display Driver");
+            write_cstr(_dd_enum_str_va + 64u, 64u, "display");
+        }
+    }
+    if (!_dd_enum_str_va) return kDdErrOutOfMem;
+    regs.rax = kDdOk;
+    const uint32_t cb_args[5] = {0u, _dd_enum_str_va + 0u, _dd_enum_str_va + 64u, ctx, 0u};
+    invoke_callback(regs, cb_va, cb_args, 5u, true);
+    return kDdOk;
+}
+
+uint32_t Win::dx_dinput_create_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pp_di = arg(regs, 2);
+    if (!pp_di) return kDdErrInvalid;
+    HandleObj obj;
+    obj.kind = HandleKind::kDInput;
+    obj.aux0 = 1u;
+    const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
+    const uint32_t com_va = alloc_com_object(*this, _vt_dinput, h);
+    if (!com_va) { close_handle(h); return kDdErrOutOfMem; }
+    if (HandleObj* o = get_handle(h, HandleKind::kDInput)) o->aux2 = com_va;
+    wr32(pp_di, com_va);
+    return kDdOk;
+}
+
+uint32_t Win::dx_dinput_create_ex(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pp_di = arg(regs, 3);
+    if (!pp_di) return kDdErrInvalid;
+    HandleObj obj;
+    obj.kind = HandleKind::kDInput;
+    obj.aux0 = 1u;
+    const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
+    const uint32_t com_va = alloc_com_object(*this, _vt_dinput, h);
+    if (!com_va) { close_handle(h); return kDdErrOutOfMem; }
+    if (HandleObj* o = get_handle(h, HandleKind::kDInput)) o->aux2 = com_va;
+    wr32(pp_di, com_va);
+    return kDdOk;
+}
+
+uint32_t Win::dx_di_release(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = com_object_handle(arg(regs, 0));
+    if (HandleObj* o = get_handle(h, HandleKind::kDInput)) {
+        if (o->aux0 > 1u) return --o->aux0;
+        if (o->aux2) (void)heap_free(o->aux2);
+        close_handle(h);
+    }
+    return 0u;
+}
+
+uint32_t Win::dx_di_create_device(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t rguid = arg(regs, 1);
+    const uint32_t pp_dev = arg(regs, 2);
+    if (!pp_dev) return kDdErrInvalid;
+    wr32(pp_dev, 0u);
+    static constexpr uint8_t kGuidSysMouse[16] = {
+        0x60, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    static constexpr uint8_t kGuidSysKbd[16] = {
+        0x61, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    const uint8_t* g = rguid ? gptr(rguid, 16u) : nullptr;
+    uint32_t dev_type = 0u; // 1 = mouse, 2 = keyboard
+    if (g && memcmp(g, kGuidSysMouse, 16u) == 0) dev_type = 1u;
+    else if (g && memcmp(g, kGuidSysKbd, 16u) == 0) dev_type = 2u;
+    else return 0x80040154u; // DIERR_DEVICENOTREG
+
+    HandleObj obj;
+    obj.kind = HandleKind::kDIDevice;
+    obj.aux0 = 1u;       // refcount
+    obj.aux1 = dev_type; // 1=mouse, 2=keyboard
+    obj.cur_x = _cursor_x;
+    obj.cur_y = _cursor_y;
+    const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
+    const uint32_t com_va = alloc_com_object(*this, _vt_didevice, h);
+    if (!com_va) { close_handle(h); return kDdErrOutOfMem; }
+    if (HandleObj* o = get_handle(h, HandleKind::kDIDevice)) o->aux2 = com_va;
+    wr32(pp_dev, com_va);
+    return kDdOk;
+}
+
+uint32_t Win::dx_di_enum_devices(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dev_type = arg(regs, 1); // 0=all, 2=mouse, 3=keyboard, 4=joystick
+    const uint32_t cb_va    = arg(regs, 2);
+    const uint32_t ctx      = arg(regs, 3);
+    if (!cb_va) return kDdErrInvalid;
+    // Only enumerate keyboard (3) and mouse (2); 0 joysticks
+    const bool want_mouse = (dev_type == 0u || dev_type == 2u);
+    const bool want_kbd   = (dev_type == 0u || dev_type == 3u);
+    if (!want_mouse && !want_kbd) return kDdOk;
+
+    static constexpr uint8_t kGuidSysMouse[16] = {
+        0x60, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    static constexpr uint8_t kGuidSysKbd[16] = {
+        0x61, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    // DIDEVICEINSTANCEA is 580 bytes; allocate scratch block for up to 2 instances
+    const uint32_t buf = heap_alloc(2u * 584u, true);
+    if (!buf) return kDdErrOutOfMem;
+    auto fill_inst = [&](uint32_t va, const uint8_t guid[16], uint32_t type, const char* name) {
+        wr32(va + 0u, 580u);
+        if (uint8_t* p = gptr(va + 4u, 32u)) {
+            memcpy(p, guid, 16u);
+            memcpy(p + 16u, guid, 16u);
+        }
+        wr32(va + 36u, type);
+        write_cstr(va + 40u, 260u, name);
+        write_cstr(va + 300u, 260u, name);
+    };
+    regs.rax = kDdOk;
+    if (want_kbd) {
+        fill_inst(buf + 584u, kGuidSysKbd, 0x00000403u /* DIDEVTYPE_KEYBOARD | ENHANCED */, "Keyboard");
+        const uint32_t cb_args[2] = {buf + 584u, ctx};
+        invoke_callback(regs, cb_va, cb_args, 2u, true);
+    }
+    if (want_mouse) {
+        fill_inst(buf + 0u, kGuidSysMouse, 0x00000202u /* DIDEVTYPE_MOUSE | TRADITIONAL */, "Mouse");
+        const uint32_t cb_args[2] = {buf + 0u, ctx};
+        invoke_callback(regs, cb_va, cb_args, 2u, true);
+    }
+    return kDdOk;
+}
+
+uint32_t Win::dx_did_release(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = com_object_handle(arg(regs, 0));
+    if (HandleObj* o = get_handle(h, HandleKind::kDIDevice)) {
+        if (o->aux0 > 1u) return --o->aux0;
+        if (o->aux2) (void)heap_free(o->aux2);
+        close_handle(h);
+    }
+    return 0u;
+}
+
+uint32_t Win::dx_did_get_caps(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = com_object_handle(arg(regs, 0));
+    const uint32_t va = arg(regs, 1);
+    HandleObj* o = get_handle(h, HandleKind::kDIDevice);
+    if (!o || !va || !gptr(va, 44u)) return kDdErrInvalid;
+    const uint32_t sz = rd32(va);
+    if (sz < 24u) return kDdErrInvalid;
+    wr32(va + 4u, 1u); // DIDC_ATTACHED
+    wr32(va + 8u, o->aux1 == 1u ? 0x0202u : 0x0403u);
+    wr32(va + 12u, o->aux1 == 1u ? 2u : 0u);  // dwAxes
+    wr32(va + 16u, o->aux1 == 1u ? 3u : 128u); // dwButtons
+    wr32(va + 20u, 0u); // dwPOVs
+    return kDdOk;
+}
+
+uint32_t Win::dx_did_get_state(Machine&, abi::x86::VmRegs& regs) {
+    pump_window_events_throttled();
+    const uint32_t h = com_object_handle(arg(regs, 0));
+    const uint32_t cb = arg(regs, 1);
+    const uint32_t dst = arg(regs, 2);
+    HandleObj* o = get_handle(h, HandleKind::kDIDevice);
+    if (!o || !dst || !cb || cb > 1024u) return kDdErrInvalid;
+    uint8_t* p = gptr(dst, cb);
+    if (!p) return kDdErrInvalid;
+    memset(p, 0, cb);
+    if (o->aux1 == 1u && cb >= 16u) {
+        const int32_t dx = _cursor_x - o->cur_x;
+        const int32_t dy = _cursor_y - o->cur_y;
+        o->cur_x = _cursor_x;
+        o->cur_y = _cursor_y;
+        wr32(dst + 0u, static_cast<uint32_t>(dx));
+        wr32(dst + 4u, static_cast<uint32_t>(dy));
+        wr32(dst + 8u, 0u);
+        wr8(dst + 12u, (_key_state[0x01] & 0x80u) ? 0x80u : 0u);
+        wr8(dst + 13u, (_key_state[0x02] & 0x80u) ? 0x80u : 0u);
+    } else if (o->aux1 == 2u && cb >= 256u) {
+        // Translate active VK_* state into DirectInput DIK_* scancodes
+        static constexpr struct { uint8_t vk, dik; } kVkToDik[] = {
+            {0x1B, 0x01}, {'1', 0x02}, {'2', 0x03}, {'3', 0x04}, {'4', 0x05}, {'5', 0x06},
+            {'6', 0x07}, {'7', 0x08}, {'8', 0x09}, {'9', 0x0A}, {'0', 0x0B}, {0xBD, 0x0C},
+            {0xBB, 0x0D}, {0x08, 0x0E}, {0x09, 0x0F}, {'Q', 0x10}, {'W', 0x11}, {'E', 0x12},
+            {'R', 0x13}, {'T', 0x14}, {'Y', 0x15}, {'U', 0x16}, {'I', 0x17}, {'O', 0x18},
+            {'P', 0x19}, {0xDB, 0x1A}, {0xDD, 0x1B}, {0x0D, 0x1C}, {0x11, 0x1D}, {'A', 0x1E},
+            {'S', 0x1F}, {'D', 0x20}, {'F', 0x21}, {'G', 0x22}, {'H', 0x23}, {'J', 0x24},
+            {'K', 0x25}, {'L', 0x26}, {0xBA, 0x27}, {0xDE, 0x28}, {0xC0, 0x29}, {0x10, 0x2A},
+            {0xDC, 0x2B}, {'Z', 0x2C}, {'X', 0x2D}, {'C', 0x2E}, {'V', 0x2F}, {'B', 0x30},
+            {'N', 0x31}, {'M', 0x32}, {0xBC, 0x33}, {0xBE, 0x34}, {0xBF, 0x35}, {0x12, 0x38},
+            {0x20, 0x39}, {0x14, 0x3A}, {0x70, 0x3B}, {0x71, 0x3C}, {0x72, 0x3D}, {0x73, 0x3E},
+            {0x74, 0x3F}, {0x75, 0x40}, {0x76, 0x41}, {0x77, 0x42}, {0x78, 0x43}, {0x79, 0x44},
+            {0x7A, 0x57}, {0x7B, 0x58}, {0x24, 0xC7}, {0x26, 0xC8}, {0x21, 0xC9}, {0x25, 0xCB},
+            {0x27, 0xCD}, {0x23, 0xCF}, {0x28, 0xD0}, {0x22, 0xD1}, {0x2D, 0xD2}, {0x2E, 0xD3},
+        };
+        for (const auto& m : kVkToDik) {
+            if (_key_state[m.vk] & 0x80u) p[m.dik] = 0x80u;
+        }
+    }
+    return kDdOk;
+}
+
+uint32_t Win::dx_did_get_data(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pinout = arg(regs, 3);
+    if (pinout && gptr(pinout, 4u)) wr32(pinout, 0u);
+    return kDdOk;
+}
+
+uint32_t Win::dx_did_get_info(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = com_object_handle(arg(regs, 0));
+    const uint32_t va = arg(regs, 1);
+    HandleObj* o = get_handle(h, HandleKind::kDIDevice);
+    if (!o || !va || !gptr(va, 580u)) return kDdErrInvalid;
+    static constexpr uint8_t kGuidSysMouse[16] = {
+        0x60, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    static constexpr uint8_t kGuidSysKbd[16] = {
+        0x61, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    const uint8_t* guid = (o->aux1 == 1u) ? kGuidSysMouse : kGuidSysKbd;
+    wr32(va + 0u, 580u);
+    if (uint8_t* p = gptr(va + 4u, 32u)) { memcpy(p, guid, 16u); memcpy(p + 16u, guid, 16u); }
+    wr32(va + 36u, o->aux1 == 1u ? 0x0202u : 0x0403u);
+    write_cstr(va + 40u, 260u, o->aux1 == 1u ? "Mouse" : "Keyboard");
+    write_cstr(va + 300u, 260u, o->aux1 == 1u ? "Mouse" : "Keyboard");
+    return kDdOk;
+}
 
 } // namespace vrtl

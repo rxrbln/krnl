@@ -1107,6 +1107,11 @@ uint32_t Win::gdi_select_object(Machine&, abi::x86::VmRegs& regs) {
             dc->font_h = obj;
             return prev ? prev : 1u;
         }
+        if (ho->kind == HandleKind::kPen) {
+            const uint32_t prev = dc->pen_h;
+            dc->pen_h = obj;
+            return prev ? prev : 1u;
+        }
     }
     return obj;
 }

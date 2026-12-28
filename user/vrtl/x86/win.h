@@ -140,7 +140,7 @@ public:
         kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
         kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
         kSocket,
-        kDDraw, kDSurface, kDPalette, kDClipper, kDSound, kDSBuffer,
+        kDDraw, kDSurface, kDPalette, kDClipper, kDSound, kDSBuffer, kDInput, kDIDevice,
     };
     struct FindEntry {
         std::string name;
@@ -229,6 +229,9 @@ public:
         uint32_t bk_color = 0x00FFFFFFu;   // COLORREF (0x00BBGGRR), Win32 default white
         uint32_t bk_mode = 2u;             // OPAQUE=2, TRANSPARENT=1
         uint32_t font_h = 0u;              // selected HFONT for kDc
+        uint32_t pen_h = 0u;               // selected HPEN for kDc
+        int32_t  cur_x = 0, cur_y = 0;     // current pen position for kDc
+        uint32_t map_mode = 1u;            // MM_TEXT = 1 for kDc
         bool flag0 = false, flag1 = false;
         std::string str0;
         std::unique_ptr<FindState> find;
@@ -598,6 +601,19 @@ private:
 
     // DirectDraw / DirectSound COM (win_dx.cc)
     uint32_t dx_ddraw_create(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddraw_create_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddraw_enum_a(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ddraw_enum_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dinput_create_a(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dinput_create_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_di_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_di_create_device(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_di_enum_devices(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_did_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_did_get_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_did_get_state(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_did_get_data(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_did_get_info(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_query_interface(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_addref(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_release(Machine&, abi::x86::VmRegs&);
@@ -757,6 +773,17 @@ private:
     uint32_t u32_create_menu(Machine&, abi::x86::VmRegs&);
     uint32_t u32_redraw_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_move_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_change_display_settings_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_dc_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_pen(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_move_to_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_line_to(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_map_mode(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_time_get_dev_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_joy_get_dev_caps_a(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_open_printer_a(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_enum_printers_a(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_doc_properties_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_set_palette_entries(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_blt(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_dibits(Machine&, abi::x86::VmRegs&);
@@ -924,10 +951,12 @@ private:
     bool _quit_posted = false;
     uint32_t _quit_code = 0;
 
-    // DirectDraw & DirectSound COM vtable VAs
-    uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
+    // DirectDraw, DirectSound & DirectInput COM vtable VAs
+    uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddraw7 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
     uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
+    uint32_t _vt_dinput = 0, _vt_didevice = 0;
     uint32_t _dd_enum_va = 0;
+    uint32_t _dd_enum_str_va = 0;
     uint32_t _vt_shfolder = 0, _vt_shmalloc = 0, _vt_shenum = 0, _vt_shlink = 0, _vt_shpersist = 0;
     uint32_t _sh_folder_obj = 0, _sh_malloc_obj = 0, _sh_enum_obj = 0, _sh_link_obj = 0, _sh_persist_obj = 0;
     uint32_t _dd_width = 640, _dd_height = 480, _dd_bpp = 8;
