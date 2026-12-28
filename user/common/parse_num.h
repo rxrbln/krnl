@@ -6,6 +6,8 @@
 
 #include "libc/stdlib.h"
 
+#include <stdint.h>
+
 namespace usr {
 
 template <class T> struct SameType { using Type = T; };
