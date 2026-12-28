@@ -1982,7 +1982,8 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
     }
     if (!g_amd_iommu.ready && !hal::cmdline_has(g_cmdline, "iommu=off") && g_acpi.dmar && g_acpi.dmar_len >= 48u) {
         g_intel_vtd.init(g_acpi.dmar, g_acpi.dmar_len, g_kernel_identity_limit,
-                         callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase);
+                         callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase,
+                         hal::cmdline_has(g_cmdline, "iommu=strict"));
     }
     g_amd_svm.init(g_svm_iopm, g_svm_msrpm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
                    callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase);

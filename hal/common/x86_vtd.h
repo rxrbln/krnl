@@ -138,7 +138,7 @@ struct IntelVtd {
         bool     ir_enabled = false;
         uint64_t root_pa = 0;         // 4 KiB Root Table (256 * 16B)
         uint64_t irte_pa = 0;         // 4 KiB Interrupt Remapping Table (256 * 16B)
-        uint64_t ctx_pa[kMaxBuses]{}; // per-bus 4 KiB Context Table PA
+        uint64_t ctx_pa[kMaxBuses]{}; // private context tables only, never the shared default
     };
 
     struct Domain {
@@ -242,10 +242,9 @@ struct IntelVtd {
         }
     }
 
-    bool ensure_bus_ctx(Unit& u, uint8_t bus) {
-        if (u.ctx_pa[bus] != 0) return true;
+    uint64_t alloc_context_table(const Unit& u) {
         const hal::PhysAddr pa = alloc_page();
-        if (pa == 0) return false;
+        if (pa == 0) return 0;
         auto* ctx = static_cast<uint64_t*>(ptr(pa));
         for (size_t i = 0; i < 512u; ++i) ctx[i] = 0;
         if (u.has_pt) {
@@ -259,6 +258,29 @@ struct IntelVtd {
             }
         }
         flush_if_incoherent(u, ctx, 4096u);
+        return pa;
+    }
+
+    // Before translation starts, give every bus (including future hotplug buses)
+    // the same immutable pass-through table. Strict mode keeps the boot bus
+    // default only. Each remapping unit has its own address width and table.
+    bool init_root(Unit& u, bool strict) {
+        const uint64_t defaults = u.has_pt ? alloc_context_table(u) : 0;
+        if (u.has_pt && !defaults) return false;
+        auto* root = static_cast<uint64_t*>(ptr(u.root_pa));
+        for (size_t bus = 0; bus < kMaxBuses; ++bus) {
+            root[2 * bus] = defaults && (!strict || bus == 0) ? (defaults & ~0xFFFULL) | 1ULL : 0;
+            root[2 * bus + 1] = 0;
+        }
+        flush_if_incoherent(u, root, 4096u);
+        return true;
+    }
+
+    // Only private tables may be changed by attach_device and detach_device.
+    bool ensure_bus_ctx(Unit& u, uint8_t bus) {
+        if (u.ctx_pa[bus] != 0) return true;
+        const uint64_t pa = alloc_context_table(u);
+        if (!pa) return false;
         u.ctx_pa[bus] = pa;
         auto* root = static_cast<uint64_t*>(ptr(u.root_pa));
         root[bus * 2u] = (pa & ~0xFFFULL) | 1ULL; // Present=1
@@ -325,7 +347,7 @@ struct IntelVtd {
     }
 
     bool init(const uint8_t* dmar, uint32_t dmar_len, uint64_t identity_limit,
-              AllocFn alloc_fn, FreeFn free_fn, uint64_t direct) {
+              AllocFn alloc_fn, FreeFn free_fn, uint64_t direct, bool strict) {
         alloc_page = alloc_fn;
         free_page = free_fn;
         direct_base = direct;
@@ -362,17 +384,11 @@ struct IntelVtd {
 
             u.root_pa = alloc_page();
             if (u.root_pa == 0) return;
-            auto* root = static_cast<uint64_t*>(ptr(u.root_pa));
-            for (size_t i = 0; i < 512u; ++i) root[i] = 0;
-            flush_if_incoherent(u, root, 4096u);
-
-            // If pass-through is supported, pre-populate bus 0 context as pass-through and enable TE now
-            // so DMA translation hardware is immediately live while unclaimed devices pass through safely.
-            if (u.has_pt) {
-                if (ensure_bus_ctx(u, 0)) {
-                    (void)enable_translation(u);
-                }
+            if (!init_root(u, strict)) {
+                free_page(u.root_pa);
+                return;
             }
+            if (u.has_pt) (void)enable_translation(u);
             setup_interrupt_remapping(u);
             ++unit_count;
         });
@@ -532,6 +548,9 @@ struct IntelVtd {
         for (size_t i = 0; i < unit_count; ++i) {
             Unit& u = units[i];
             if (!ensure_bus_ctx(u, bus)) return false;
+        }
+        for (size_t i = 0; i < unit_count; ++i) {
+            Unit& u = units[i];
             auto* ctx = static_cast<uint64_t*>(ptr(u.ctx_pa[bus]));
             // Context entry: Present=1, T=00b (untranslated via SLPT), SLPTPTR=d.root_pa
             const uint64_t lo = (d.root_pa & ~0xFFFULL) | 1ULL;
