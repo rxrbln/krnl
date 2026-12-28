@@ -77,6 +77,7 @@ constexpr uint8_t kClassComm          = 0x02u;
 constexpr uint8_t kSubClassAcm        = 0x02u;
 constexpr uint8_t kSubClassEcm        = 0x06u;
 constexpr uint8_t kSubClassNcm        = 0x0Du;
+constexpr uint8_t kSubClassMbim       = 0x0Eu;
 constexpr uint8_t kClassWireless      = 0xE0u;
 constexpr uint8_t kClassMisc          = 0xEFu;
 constexpr uint8_t kClassCdcData       = 0x0Au;
@@ -84,6 +85,8 @@ constexpr uint8_t kCdcHeader          = 0x00u;
 constexpr uint8_t kCdcUnion           = 0x06u;
 constexpr uint8_t kCdcEthernet        = 0x0Fu;
 constexpr uint8_t kCdcNcm             = 0x1Au;
+constexpr uint8_t kCdcMbim            = 0x1Bu;
+constexpr uint8_t kCdcMbimExtended    = 0x1Cu;
 
 struct UsbDevice {
     uint8_t  addr = 0;
@@ -144,17 +147,19 @@ struct UsbFunctions {
 };
 
 // Network function models, the preferred one first.
-enum class UsbNetKind : uint8_t { kNcm, kEcm, kRndis, kAx88179, kSmsc95xx, kLan78xx, kCount };
+enum class UsbNetKind : uint8_t { kNcm, kEcm, kMbim, kRndis, kAx88179, kSmsc95xx, kLan78xx, kHso, kCount };
+static_assert(static_cast<uint8_t>(UsbNetKind::kCount) <= 8u);
 constexpr uint8_t net_kind_bit(UsbNetKind k) { return static_cast<uint8_t>(1u << static_cast<uint8_t>(k)); }
 
 // Network function: communications interface plus the data interface setting with the bulk pipes
 struct UsbNetFunction {
     bool     present = false;
     UsbNetKind kind = UsbNetKind::kEcm;
-    uint8_t  ctrl_iface = 0, data_iface = 0, data_alt = 0;
+    uint8_t  ctrl_iface = 0, ctrl_alt = 0, data_iface = 0, data_alt = 0;
     uint8_t  ncm_caps = 0;       // bmNetworkCapabilities
     uint8_t  mac_string = 0;     // iMACAddress, ECM and NCM only
     uint16_t max_segment = 1514; // wMaxSegmentSize
+    uint16_t max_ctrl_msg = 0;   // MBIM wMaxControlMessage
     uint8_t  ep_in = 0, ep_out = 0, ep_notify = 0;
     uint16_t max_pkt_in = 0, max_pkt_out = 0, max_pkt_notify = 0;
     uint8_t  burst_in = 0, burst_out = 0;

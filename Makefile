@@ -733,6 +733,7 @@ endif
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
 USB_NET_DRVS := usb-ncm usb-ecm usb-rndis usb-ax88179 usb-smsc95xx usb-lan78xx
+USB_WWAN_DRVS := usb-mbim usb-hso
 
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
@@ -1933,7 +1934,7 @@ $(USER_DIR)/loop-srv.elf: blk/loop-srv/main.cc user/common/stop.h blk/blk-srv/pa
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/loop-srv.o $(USER_DIR)/blk_partitions.o $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet cadence-gem brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet cadence-gem brcmfmac dwmac-starfive $(USB_NET_DRVS) $(USB_WWAN_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld

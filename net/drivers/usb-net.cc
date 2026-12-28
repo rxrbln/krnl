@@ -16,6 +16,7 @@ constexpr uint8_t  kNotifyConnection = 0x00u;
 constexpr uint32_t kRxBytes = 128u * 1024u, kTxBytes = 64u * 1024u; // queued in each direction
 constexpr uint32_t kTxWaitMs = 100; // for room in the queue
 constexpr uint32_t kTxDirect = 2; // with fewer transfers under way a frame is sent at once instead of collected
+constexpr uint32_t kIpMin = 20u;  // minimum IPv4 header size for L3 raw-IP modems
 
 inline UsbNet* self(NicDev* n) { return reinterpret_cast<UsbNet*>(n); }
 
@@ -123,8 +124,9 @@ bool net_rx_pop(NicDev* n, const volatile uint8_t** frame_out, uint32_t* len_out
             const uint32_t buf = d->cur.buf;
             const uint8_t* frame = nullptr;
             uint32_t len = 0;
+            const uint32_t min_len = d->ops->raw_ip ? kIpMin : kEthHeader;
             while (d->ops->rx_next(d, d->rx.data(buf), &d->cur, &frame, &len)) {
-                if (len < kEthHeader || len > d->max_frame) continue;
+                if (len < min_len || len > d->max_frame) continue;
                 ++d->held[buf];
                 *frame_out = frame;
                 *len_out   = len;
@@ -167,6 +169,11 @@ bool net_link_up(NicDev* n) {
 
 void close(UsbNet* d) {
     if (d->ops && d->ops->stop && !d->gone) d->ops->stop(d);
+    if (d->priv_free) {
+        d->priv_free(d);
+        d->priv_free = nullptr;
+        d->priv = nullptr;
+    }
     usb::client_close(d->hcd);
     d->hcd = nullptr;
     d->held.reset();
@@ -233,13 +240,15 @@ bool claim(UsbNet* d) {
 
 bool start(UsbNet* d) {
     const usb::UsbNetFunction& f = d->fn;
-    auto set_alt = [&](uint8_t alt) { return usb_net_request(d, 0x01u, usb::kReqSetInterface, alt, f.data_iface) >= 0; };
+    auto set_alt = [&](uint8_t iface, uint8_t alt) { return usb_net_request(d, 0x01u, usb::kReqSetInterface, alt, iface) >= 0; };
+    if (f.ctrl_alt != 0u && !set_alt(f.ctrl_iface, f.ctrl_alt)) return false;
     if (f.data_iface != f.ctrl_iface) open_notify(d);
     // Alternate setting 0 has no endpoints and resets the function, the other one starts it.
-    if (f.data_alt != 0u && !set_alt(0u)) return false;
-    if (!d->ops->setup(d) || d->max_frame < kEthMin) return false;
-    if (f.data_alt != 0u && !set_alt(f.data_alt)) return false;
-    if (f.data_iface == f.ctrl_iface) open_notify(d);
+    if (f.data_alt != 0u && !set_alt(f.data_iface, 0u)) return false;
+    const uint32_t min_mtu = d->ops->raw_ip ? 68u : kEthMin;
+    if (!d->ops->setup(d) || d->max_frame < min_mtu) return false;
+    if (f.data_alt != 0u && !set_alt(f.data_iface, f.data_alt)) return false;
+    if (!d->notify.slots && f.ep_notify && f.max_pkt_notify) open_notify(d);
     if (!open_data(d)) return false;
     rx_fill(d);
     return d->ops->start(d);
@@ -362,7 +371,8 @@ NicDev* probe_usb_net(abi::IoRing& ring, const abi::UsbDevInfo& info, const UsbN
 
     NicDev& b = d->base;
     b.name                = d->ops->name;
-    b.mtu                 = static_cast<uint16_t>(d->max_frame - kEthHeader);
+    b.raw_ip              = d->ops->raw_ip;
+    b.mtu                 = static_cast<uint16_t>(d->ops->raw_ip ? d->max_frame : d->max_frame - kEthHeader);
     b.rx_ring_size        = kRxBytes / 2048u;
     b.needs_rx_poll_sleep = true;
     b.event               = usb::client_event();

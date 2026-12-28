@@ -108,7 +108,7 @@ private:
 
 // --- Interfaces and neighbours (iface.cc) ---
 
-enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWireguard, kBridge, kVlan, kTun, kTap, kVeth };
+enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWwan, kWireguard, kBridge, kVlan, kTun, kTap, kVeth };
 enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter, kPeer };
 
 struct IfAddr {
@@ -201,6 +201,7 @@ struct Iface {
     uint32_t rs_at = 0;
     bool slaac = false;
     uint32_t link_at = 0; // next carrier check
+    uint32_t wwan_ip_gen = 0; // last applied WwanIpConfig::generation
     uint32_t created = 0;
     uint32_t vlan_zone = 0; // distinct across parents and interface recreation
     uint32_t active = 0;  // last frame received
@@ -211,10 +212,10 @@ struct Iface {
     }
     bool online() const { return up && link; }
     bool watched() const { return captures || ports || master; } // whole frames with checksums are needed
-    bool ether() const { return nic || parent || kind == IfKind::kBridge || kind == IfKind::kTap || kind == IfKind::kVeth; } // has Ethernet frames and neighbors
+    bool ether() const { return (nic && !nic->raw_ip) || parent || kind == IfKind::kBridge || kind == IfKind::kTap || kind == IfKind::kVeth; } // has Ethernet frames and neighbors
     bool bridges() const { return ports || kind == IfKind::kBridge; }
     bool loopback() const { return kind == IfKind::kLoopback; }
-    uint32_t metric() const { return loopback() ? 0u : (tunnel ? 50u : kind == IfKind::kWifi ? 600u : 100u) + unit; }
+    uint32_t metric() const { return loopback() ? 0u : (tunnel ? 50u : kind == IfKind::kWwan ? 700u : kind == IfKind::kWifi ? 600u : 100u) + unit; }
     uint32_t ip_mtu(bool v4) const { return v4 ? mtu4 : mtu6; }
 };
 
@@ -223,6 +224,7 @@ void iface_input(Iface* ifc, const uint8_t* frame, size_t len);
 void iface_frame_input(Iface* ifc, const uint8_t* frame, size_t len);
 void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow = {}); // to its hardware as it is, at least kMinFrame
 void link_changed(Iface* ifc);
+void wwan_sync(Iface* ifc);
 int32_t vlan_command(Words& w);
 void vlan_link(Iface* parent);
 void vlan_detach(Iface* i);

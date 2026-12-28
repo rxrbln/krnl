@@ -36,6 +36,7 @@ struct UsbNetFraming {
     void (*tx_end)(UsbNet* d, uint8_t* buf);
     bool (*notify)(UsbNet* d, const uint8_t* msg, uint32_t len); // false if it repeats what is known
     void (*stop)(UsbNet* d); // optional
+    bool raw_ip = false;     // true for L3 raw IPv4/IPv6 WWAN modems (MBIM, HSO)
 };
 
 struct UsbNet {
@@ -74,6 +75,8 @@ struct UsbNet {
     uint16_t ax_rx_filter = 0;           // reapplied on link-up
     uint32_t ax_rx_trailer = 0;          // original AX88179 includes four trailing bytes
     uint32_t lan_mac = 0;                // LAN95xx: MAC control, LAN78xx: receive filter
+    void*    priv = nullptr;             // driver-private state (MBIM, HSO)
+    void   (*priv_free)(UsbNet* d) = nullptr;
 };
 
 // Control transfer: bytes transferred or a negative value.
@@ -88,7 +91,7 @@ bool usb_net_dt_address(UsbNet* d);
 // Copies a frame and fills it up to the Ethernet minimum; returns its length.
 uint32_t usb_net_put_frame(uint8_t* dst, const uint8_t* frame, uint32_t len);
 
-extern const UsbNetFraming kUsbNcm, kUsbEcm, kUsbRndis, kUsbAx88179, kUsbSmsc95xx, kUsbLan78xx;
+extern const UsbNetFraming kUsbNcm, kUsbEcm, kUsbMbim, kUsbRndis, kUsbAx88179, kUsbSmsc95xx, kUsbLan78xx, kUsbHso;
 
 // Program of an isolated driver: serves the first unused device with this framing as /dev/etherN.
 [[noreturn]] void run_usb_nic_server(abi::IoRing& ring, const UsbNetFraming* framing);

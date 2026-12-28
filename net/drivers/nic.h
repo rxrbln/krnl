@@ -78,6 +78,62 @@ struct WifiOps {
     uint32_t (*tick)(NicDev* self, abi::IoRing& ring, uint32_t now_ms) = nullptr;
 };
 
+// Cellular WWAN modem control, for L3 raw-IP modems (USB CDC-MBIM, Option HSO).
+enum class WwanState : uint8_t { kIdle = 0, kLocked, kSearching, kRegistered, kConnecting, kConnected, kError };
+enum class WwanAuth : uint8_t { kNone = 0, kPap, kChap };
+
+struct WwanIpConfig {
+    uint32_t generation = 0; // increments whenever the modem updates IP configuration
+    bool     has_v4 = false;
+    uint8_t  v4_addr[4]{};
+    uint8_t  v4_prefix = 32;
+    bool     has_v4_gw = false;
+    uint8_t  v4_gw[4]{};
+    uint8_t  v4_dns_count = 0;
+    uint8_t  v4_dns[2][4]{};
+    uint16_t v4_mtu = 0;
+
+    bool     has_v6 = false;
+    uint8_t  v6_addr[16]{};
+    uint8_t  v6_prefix = 64;
+    bool     has_v6_gw = false;
+    uint8_t  v6_gw[16]{};
+    uint8_t  v6_dns_count = 0;
+    uint8_t  v6_dns[2][16]{};
+    uint16_t v6_mtu = 0;
+};
+
+struct WwanStatus {
+    WwanState    state = WwanState::kIdle;
+    bool         radio_on = true;
+    bool         sim_ready = false;
+    bool         pin_required = false;
+    bool         gps_supported = false;
+    bool         gps_on = false;
+    int16_t      rssi_dbm = 0; // 0 = unknown
+    const char*  tech = nullptr;
+    const char*  error = nullptr;
+    char         operator_name[48]{};
+    char         apn[64]{};
+    char         imei[32]{};
+    char         model[48]{};
+    char         gps_nmea[128]{};
+    char         last_at[160]{};
+    WwanIpConfig ip{};
+};
+
+struct WwanOps {
+    int32_t (*connect)(NicDev* self, abi::IoRing& ring, const char* apn, size_t apn_len,
+                       const char* user, size_t user_len, const char* pass, size_t pass_len, WwanAuth auth) = nullptr;
+    int32_t (*disconnect)(NicDev* self, abi::IoRing& ring) = nullptr;
+    int32_t (*unlock_pin)(NicDev* self, abi::IoRing& ring, const char* pin, size_t pin_len) = nullptr;
+    int32_t (*set_radio)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
+    int32_t (*set_gps)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
+    int32_t (*at_cmd)(NicDev* self, abi::IoRing& ring, const char* cmd, size_t cmd_len) = nullptr;
+    bool    (*status)(NicDev* self, WwanStatus* out) = nullptr;
+    uint32_t (*tick)(NicDev* self, abi::IoRing& ring, uint32_t now_ms) = nullptr;
+};
+
 enum class NicBus : uint8_t { kPlatform, kPci, kIsolated, kUsb };
 
 // Hardware offload capability flags on NicDev::offloads.
@@ -119,6 +175,8 @@ struct NicDev {
     uint32_t max_tso = 0;          // max TCP payload per TSO superframe (0 = TSO unsupported)
     NicDma* dma = nullptr;         // memory released with the device
     const WifiOps* wifi = nullptr; // null for wired NICs
+    const WwanOps* wwan = nullptr; // null for non-cellular NICs
+    bool raw_ip = false;           // L3 raw IPv4/IPv6 packets (no Ethernet header)
     uint32_t irq_id = 0;
     uint32_t irq_wakeups = 0;
     uint32_t irq_timeouts = 0;

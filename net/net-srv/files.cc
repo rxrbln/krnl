@@ -534,11 +534,12 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
 // --- Texts ---
 
 void status_text(Iface* i, Text& t) {
-    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard", "bridge", "vlan", "tun", "tap", "veth"};
+    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wwan", "wireguard", "bridge", "vlan", "tun", "tap", "veth"};
     static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router", "peer"};
     t.str(i->name).str(" ").str(kKinds[static_cast<size_t>(i->kind)]);
     if (i->nic) {
-        t.str(" mac ").mac(i->mac).str(" driver ").str(i->nic->name);
+        if (i->ether()) t.str(" mac ").mac(i->mac);
+        t.str(" driver ").str(i->nic->name);
         if (i->nic->bus == NicBus::kPci) {
             char row[8];
             usr::pci_format_bdf(row, i->nic->unit);
@@ -603,7 +604,7 @@ void summary_text(Text& t) { // of the interface with the default route
     t.str("ip=").prefix(a->ip, a->prefix);
     Ip gw;
     Iface* via = nullptr;
-    if (route_gateway(true, &gw, &via)) t.str(" gw=").ip(gw);
+    if (route_gateway(true, &gw, &via) && !gw.any()) t.str(" gw=").ip(gw);
     if (!i->static_dns.empty() || !i->dns.empty()) t.str(" dns=").ip(i->static_dns.empty() ? i->dns[0] : i->static_dns[0]);
 }
 
@@ -674,6 +675,36 @@ void wifi_status_text(Iface* i, Text& t) {
          .str(" invalid_group=").num(st.rx_group_invalid).str(" invalid_unicast=").num(st.rx_unicast_invalid).str("\n");
     }
     if (st.hw_diag[0]) t.str("hw_diag=").str(st.hw_diag).str("\n");
+}
+
+void wwan_status_text(Iface* i, Text& t) {
+    if (!i || !i->nic || !i->nic->wwan) {
+        t.str("state=none\n");
+        return;
+    }
+    static constexpr const char* kStates[] = {"idle", "locked", "searching", "registered", "connecting", "connected", "error"};
+    WwanStatus st{};
+    if (i->nic->wwan->status) (void)i->nic->wwan->status(i->nic, &st);
+    const size_t idx = static_cast<size_t>(st.state) < 7u ? static_cast<size_t>(st.state) : 0u;
+    t.str("iface=").str(i->name).str("\n")
+     .str("driver=").str(i->nic->name ? i->nic->name : "wwan").str("\n")
+     .str("state=").str(kStates[idx]).str("\n")
+     .str("error=").str(st.error ? st.error : "none").str("\n")
+     .str("sim=").str(st.pin_required ? "pin_required\n" : st.sim_ready ? "ready\n" : "not_ready\n")
+     .str("radio=").str(st.radio_on ? "on\n" : "off\n");
+    if (st.model[0]) t.str("model=").str(st.model).str("\n");
+    if (st.imei[0]) t.str("imei=").str(st.imei).str("\n");
+    if (st.operator_name[0]) t.str("operator=").str(st.operator_name).str("\n");
+    if (st.tech) t.str("tech=").str(st.tech).str("\n");
+    if (st.rssi_dbm) {
+        t.str("rssi=");
+        signed_num(t, st.rssi_dbm);
+        t.str(" dBm\n");
+    }
+    if (st.apn[0]) t.str("apn=").str(st.apn).str("\n");
+    if (st.gps_supported) t.str("gps=").str(st.gps_on ? "on\n" : "off\n");
+    if (st.gps_nmea[0]) t.str("gps_nmea=").str(st.gps_nmea).str("\n");
+    if (st.last_at[0]) t.str("last_at=").str(st.last_at).str("\n");
 }
 
 void listing(const Session* s, Text& t) {
@@ -758,7 +789,7 @@ int32_t fill(Request& r, Session* s) {
         else t.mac(i->mac).str(" (tx=").num(i->tx_frames).str(" rx=").num(i->rx_frames).str(")");
         break;
     case File::kArp:
-        if (route_gateway(true, &gw, &via)) {
+        if (route_gateway(true, &gw, &via) && via->ether() && !gw.any()) {
             if (!neigh_mac(via, gw)) neigh_resolve(via, gw);
             if (!neigh_mac(via, gw) && !due(r.started ? r.until : g_now + 1) && waits(r, kReadMs)) return kPend;
             if (!neigh_mac(via, gw) && !r.started && waits(r, kReadMs)) return kPend;
@@ -818,6 +849,7 @@ int32_t fill(Request& r, Session* s) {
         if (!i) return abi::kErrNoEnt;
         status_text(i, t);
         if (i->kind == IfKind::kWifi && i->nic && i->nic->wifi) wifi_status_text(i, t);
+        if (i->kind == IfKind::kWwan && i->nic && i->nic->wwan) wwan_status_text(i, t);
         break;
     case File::kIfScan:
         if (!i) return abi::kErrNoEnt;
@@ -1098,6 +1130,79 @@ int32_t wifi_command(Iface* i, Words& w) {
     return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, pass, pn) : static_cast<int32_t>(abi::kErrNotImpl);
 }
 
+int32_t wwan_command(Iface* i, Words& w) {
+    if (!i || !i->nic || !i->nic->wwan) return abi::kErrNoEnt;
+    const WwanOps* ops = i->nic->wwan;
+    int32_t rc = abi::kErrInval;
+    if (w.next_is("disconnect")) {
+        rc = ops->disconnect ? ops->disconnect(i->nic, g_ring) : static_cast<int32_t>(abi::kErrNotImpl);
+    } else if (w.next_is("radio")) {
+        if (!ops->set_radio) return abi::kErrNotImpl;
+        if (w.next_is("on")) rc = ops->set_radio(i->nic, g_ring, true);
+        else if (w.next_is("off")) rc = ops->set_radio(i->nic, g_ring, false);
+        else return abi::kErrInval;
+    } else if (w.next_is("gps")) {
+        if (!ops->set_gps) return abi::kErrNotImpl;
+        if (w.next_is("on")) rc = ops->set_gps(i->nic, g_ring, true);
+        else if (w.next_is("off")) rc = ops->set_gps(i->nic, g_ring, false);
+        else return abi::kErrInval;
+    } else if (w.next_is("pin")) {
+        const char* pin = nullptr;
+        size_t pn = 0;
+        if (!ops->unlock_pin) return abi::kErrNotImpl;
+        if (!w.next(&pin, &pn) || !pn) return abi::kErrInval;
+        rc = ops->unlock_pin(i->nic, g_ring, pin, pn);
+    } else if (w.next_is("at")) {
+        if (!ops->at_cmd) return abi::kErrNotImpl;
+        while (w.p < w.end && (*w.p == ' ' || *w.p == '\t')) ++w.p;
+        const char* end = w.end;
+        while (end > w.p && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) --end;
+        if (end <= w.p) return abi::kErrInval;
+        rc = ops->at_cmd(i->nic, g_ring, w.p, static_cast<size_t>(end - w.p));
+    } else if (w.next_is("connect")) {
+        if (!ops->connect) return abi::kErrNotImpl;
+        const char *apn = nullptr, *user = nullptr, *pass = nullptr;
+        size_t an = 0, un = 0, pn = 0;
+        WwanAuth auth = WwanAuth::kNone;
+        const char* tok = nullptr;
+        size_t tn = 0;
+        if (!w.next(&tok, &tn) || !tn) return abi::kErrInval;
+        if (starts_with(tok, tn, "apn=") || starts_with(tok, tn, "user=") || starts_with(tok, tn, "pass=") || starts_with(tok, tn, "auth=")) {
+            do {
+                if (starts_with(tok, tn, "apn=")) apn = tok + 4, an = tn - 4;
+                else if (starts_with(tok, tn, "user=")) user = tok + 5, un = tn - 5;
+                else if (starts_with(tok, tn, "pass=")) pass = tok + 5, pn = tn - 5;
+                else if (starts_with(tok, tn, "auth=")) {
+                    const char* a = tok + 5;
+                    const size_t al = tn - 5;
+                    if (word_is(a, al, "pap")) auth = WwanAuth::kPap;
+                    else if (word_is(a, al, "chap")) auth = WwanAuth::kChap;
+                    else if (word_is(a, al, "none")) auth = WwanAuth::kNone;
+                    else return abi::kErrInval;
+                } else return abi::kErrInval;
+            } while (w.next(&tok, &tn));
+        } else {
+            apn = tok, an = tn;
+            while (w.next(&tok, &tn)) {
+                if (word_is(tok, tn, "user") && w.next(&user, &un)) continue;
+                if (word_is(tok, tn, "pass") && w.next(&pass, &pn)) continue;
+                if (word_is(tok, tn, "pap")) auth = WwanAuth::kPap;
+                else if (word_is(tok, tn, "chap")) auth = WwanAuth::kChap;
+                else if (word_is(tok, tn, "none")) auth = WwanAuth::kNone;
+                else return abi::kErrInval;
+            }
+        }
+        if (!apn || !an) return abi::kErrInval;
+        if (auth == WwanAuth::kNone && (un || pn)) auth = WwanAuth::kPap;
+        rc = ops->connect(i->nic, g_ring, apn, an, user, un, pass, pn, auth);
+    } else {
+        return abi::kErrInval;
+    }
+    wwan_sync(i);
+    wake_at(g_now);
+    return rc;
+}
+
 int32_t iface_command(Iface* i, Words& w) {
     if (!i) return abi::kErrNoEnt;
     if (i->loopback()) return abi::kErrPerm;
@@ -1184,7 +1289,7 @@ int32_t iface_command(Iface* i, Words& w) {
         i->mtu4 = v;
         i->mtu6 = v < 1280 ? 1280 : v;
     } else {
-        return i->tunnel ? wg_command(i, w) : wifi_command(i, w);
+        return i->tunnel ? wg_command(i, w) : i->kind == IfKind::kWwan ? wwan_command(i, w) : wifi_command(i, w);
     }
     return abi::kErrOk;
 }

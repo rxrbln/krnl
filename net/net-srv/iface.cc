@@ -247,18 +247,20 @@ void new_iface(NicDev* nic) {
         return;
     }
     ifc->nic = nic;
-    ifc->kind = nic->wifi ? IfKind::kWifi : IfKind::kWired;
+    ifc->kind = nic->wwan ? IfKind::kWwan : nic->wifi ? IfKind::kWifi : IfKind::kWired;
     auto used = [&](uint32_t unit) {
         for (const Iface* o : g_ifaces) if (o != ifc && o->kind == ifc->kind && o->unit == unit) return true;
         return false;
     };
     while (used(ifc->unit)) ++ifc->unit;
-    const size_t n = usr::append_str(ifc->name, 0, nic->wifi ? "wlan" : "eth");
+    const size_t n = usr::append_str(ifc->name, 0, nic->wwan ? "wwan" : nic->wifi ? "wlan" : "eth");
     ifc->name[usr::append_uint(ifc->name, n, ifc->unit)] = '\0';
     __builtin_memcpy(ifc->mac, nic->mac, 6);
+    if (nic->raw_ip) ifc->use_dhcp = false;
     ifc->mtu = ifc->mtu4 = ifc->mtu6 = nic->mtu;
     ifc->created = ifc->link_at = g_now;
     check_link(ifc);
+    if (nic->wwan) wwan_sync(ifc);
 }
 
 bool poll_nic(Iface* ifc) {
@@ -273,11 +275,23 @@ bool poll_nic(Iface* ifc) {
             ifc->link_at = g_now;
             check_link(ifc);
         }
-        if (f) frame_input(ifc, const_cast<const uint8_t*>(f), len, csum_ok);
+        if (f) {
+            if (nic->raw_ip) {
+                if (ifc->online()) {
+                    ++ifc->rx_frames;
+                    ifc->rx_bytes += len;
+                    if (len && (f[0] >> 4) == 6) ++ifc->rx6;
+                    if (ifc->captures) capture_packet(ifc, const_cast<const uint8_t*>(f), len, abi::CaptureDirection::kRx);
+                    ip_input(ifc, const_cast<const uint8_t*>(f), len, false, csum_ok);
+                }
+            } else {
+                frame_input(ifc, const_cast<const uint8_t*>(f), len, csum_ok);
+            }
+        }
         nic->rx_repost(nic, token);
     }
     if (n && nic->rx_kick) nic->rx_kick(nic);
-    if (nic->wifi && nic->link_up && nic->link_up(nic) != ifc->link) {
+    if ((nic->wifi || nic->wwan) && nic->link_up && nic->link_up(nic) != ifc->link) {
         ifc->link_at = g_now;
         check_link(ifc);
     }
@@ -308,10 +322,18 @@ void link_changed(Iface* ifc) {
     flush_neighs(ifc);
     if (!ifc->online()) {
         iface_drop(ifc, Origin::kRouter);
+        if (ifc->kind == IfKind::kWwan) {
+            iface_drop(ifc, Origin::kPeer);
+            ifc->dns.clear();
+        }
         ifc->mtu6 = ifc->mtu;
         ifc->slaac = false;
         ifc->rs_left = 0;
         return;
+    }
+    if (ifc->kind == IfKind::kWwan) {
+        ifc->wwan_ip_gen = 0;
+        wwan_sync(ifc);
     }
     if (ifc->ether()) {
         Ip ll;
@@ -323,6 +345,42 @@ void link_changed(Iface* ifc) {
         if (ifc->use_dhcp) dhcp_start(ifc);
     }
     wake_at(g_now);
+}
+
+void wwan_sync(Iface* ifc) {
+    if (!ifc || !ifc->nic || !ifc->nic->wwan || !ifc->nic->wwan->status) return;
+    WwanStatus st{};
+    if (!ifc->nic->wwan->status(ifc->nic, &st)) return;
+    if (ifc->nic->link_up) {
+        const bool link = ifc->nic->link_up(ifc->nic);
+        if (link != ifc->link) {
+            ifc->link = link;
+            if (ifc->up) link_changed(ifc);
+        }
+    }
+    if (st.ip.generation == ifc->wwan_ip_gen) return;
+    ifc->wwan_ip_gen = st.ip.generation;
+    iface_drop(ifc, Origin::kPeer);
+    ifc->dns.clear();
+    if (!ifc->online()) return;
+    if (st.ip.has_v4) {
+        const Ip addr = ip_from(st.ip.v4_addr, true);
+        const uint8_t pfx = static_cast<uint8_t>(kV4Bits + (st.ip.v4_prefix <= 32u ? st.ip.v4_prefix : 32u));
+        (void)iface_add_addr(ifc, addr, pfx, Origin::kPeer, kForever);
+        const Ip gw = st.ip.has_v4_gw ? ip_from(st.ip.v4_gw, true) : Ip{};
+        (void)route_add(ip4(0), kV4Bits, gw, ifc, ifc->metric(), Origin::kPeer, kForever);
+        for (uint8_t k = 0; k < st.ip.v4_dns_count && k < 2u; ++k) (void)ifc->dns.push(ip_from(st.ip.v4_dns[k], true));
+        if (st.ip.v4_mtu >= 576u && st.ip.v4_mtu <= ifc->mtu) ifc->mtu4 = st.ip.v4_mtu;
+    }
+    if (st.ip.has_v6) {
+        const Ip addr = ip_from(st.ip.v6_addr, false);
+        const uint8_t pfx = st.ip.v6_prefix <= 128u ? st.ip.v6_prefix : 64u;
+        (void)iface_add_addr(ifc, addr, pfx, Origin::kPeer, kForever);
+        const Ip gw = st.ip.has_v6_gw ? ip_from(st.ip.v6_gw, false) : Ip{};
+        (void)route_add(Ip{}, 0u, gw, ifc, ifc->metric(), Origin::kPeer, kForever);
+        for (uint8_t k = 0; k < st.ip.v6_dns_count && k < 2u; ++k) (void)ifc->dns.push(ip_from(st.ip.v6_dns[k], false));
+        if (st.ip.v6_mtu >= 1280u && st.ip.v6_mtu <= ifc->mtu) ifc->mtu6 = st.ip.v6_mtu;
+    }
 }
 
 void iface_input(Iface* ifc, const uint8_t* frame, size_t len) { local_input(ifc, frame, len, false); }
@@ -563,7 +621,7 @@ void iface_drop(Iface* ifc, Origin origin) {
 }
 
 void iface_set_up(Iface* ifc, bool up) {
-    if ((!ifc->ether() && ifc->kind != IfKind::kTun) || ifc->up == up) return;
+    if ((!ifc->ether() && ifc->kind != IfKind::kTun && ifc->kind != IfKind::kWwan) || ifc->up == up) return;
     if (!up) {
         dhcp_stop(ifc);
         if (ifc->bond && ifc->bond->lacp)
@@ -604,17 +662,22 @@ bool iface_configuring() {
 void ifaces_timers() {
     check_hotplug();
     for (Iface* i : g_ifaces) {
-        if (!i->ether()) continue;
+        if (!i->ether() && i->kind != IfKind::kWwan) continue;
         if (i->nic && !i->nic->pm_suspended && i->nic->wifi && i->nic->wifi->tick) {
             const uint32_t next = i->nic->wifi->tick(i->nic, g_ring, g_now);
             if (next) wake_at(g_now + next);
             if (i->nic->link_up && i->nic->link_up(i->nic) != i->link) i->link_at = g_now;
             if (!i->link) __builtin_memcpy(i->mac, i->nic->mac, 6); // firmware that starts later tells its address then
         }
+        if (i->nic && !i->nic->pm_suspended && i->nic->wwan && i->nic->wwan->tick) {
+            const uint32_t next = i->nic->wwan->tick(i->nic, g_ring, g_now);
+            if (next) wake_at(g_now + next);
+            wwan_sync(i);
+        }
         if (i->nic && !i->nic->pm_suspended && !i->bond) check_link(i);
         else if (i->bond && i->bond->lacp) lacp_update(i);
         addr_timers(i);
-        if (!i->online()) continue;
+        if (!i->online() || !i->ether()) continue;
         if (i->rs_left) {
             if (due(i->rs_at)) {
                 --i->rs_left;
@@ -707,6 +770,15 @@ bool link_broadcast(const Iface* ifc, const Ip& ip) {
 bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len, BondFlow flow) {
     if (ifc->tunnel) return wg_output(ifc, pkt, len);
     if (ifc->kind == IfKind::kTun) return vdev_tun_tx(ifc, pkt, len);
+    if (ifc->nic && ifc->nic->raw_ip) {
+        if (!ifc->online()) return false;
+        ++ifc->tx_frames;
+        ifc->tx_bytes += len;
+        if (len && (pkt[0] >> 4) == 6) ++ifc->tx6;
+        if (ifc->captures) capture_packet(ifc, pkt, len, abi::CaptureDirection::kTx);
+        ifc->nic->tx_frame(ifc->nic, g_ring, pkt, len);
+        return true;
+    }
     const bool v4 = (pkt[0] >> 4) == 4;
     if (!ifc->ether()) {
         Packet* p = keep_packet(pkt, len, flow);

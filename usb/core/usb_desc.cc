@@ -42,6 +42,59 @@ constexpr VendorNet kVendorNets[] = {
     {0x0424, 0x7800, UsbNetKind::kLan78xx},  {0x0424, 0x7850, UsbNetKind::kLan78xx},
 };
 
+// Option N.V. (0x0AF0) Globetrotter HSO 3G/HSPA WWAN modems (Linux drivers/net/usb/hso.c), including GTM 382 (0x7601).
+constexpr uint16_t kHsoVendor = 0x0AF0u;
+constexpr uint16_t kHsoProducts[] = {
+    0x6711, 0x6731, 0x6751, 0x6771, 0x6791, 0x6811, 0x6911, 0x6951, 0x6971,
+    0x7011, 0x7031, 0x7051, 0x7071, 0x7111, 0x7211, 0x7251, 0x7271, 0x7301,
+    0x7311, 0x7361, 0x7381, 0x7401, 0x7501, 0x7601, 0x7701, 0x7706, 0x7801,
+    0x7901, 0x7A01, 0x7A05, 0x8006, 0x8200, 0x8201, 0x8300, 0x8302, 0x8304,
+    0x8400, 0x8600, 0x8700, 0x8800, 0x8900, 0x9000, 0x9200, 0xC031, 0xC100,
+    0xD013, 0xD031, 0xD033, 0xD035, 0xD055, 0xD057, 0xD058, 0xD155, 0xD157,
+    0xD255, 0xD257, 0xD357,
+};
+
+bool is_hso_device(const UsbDevice& dev) {
+    if (dev.vendor != kHsoVendor) return false;
+    for (const uint16_t pid : kHsoProducts) if (dev.product == pid) return true;
+    return false;
+}
+
+// Option HSO exposes vendor-specific (0xFF:0xFF:0xFF) interfaces: prefer a muxed interface
+// (Bulk IN + Bulk OUT + Interrupt IN), otherwise the first vendor Bulk IN + Bulk OUT pair.
+bool parse_hso(const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+    UsbNetFunction cur{}, best{};
+    bool in_iface = false;
+    auto consider = [&] {
+        if (!in_iface || !has_bulk_pair(cur)) return;
+        const bool cur_mux = cur.ep_notify != 0u && cur.max_pkt_notify != 0u;
+        const bool best_mux = best.present && best.ep_notify != 0u && best.max_pkt_notify != 0u;
+        if (!best.present || (cur_mux && !best_mux)) {
+            best = cur;
+            best.present = true;
+            best.kind = UsbNetKind::kHso;
+        }
+    };
+    for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+        const uint8_t* d = cfg + off;
+        if (d[1] == kDescInterface && d[0] >= 9u) {
+            consider();
+            cur = UsbNetFunction{};
+            in_iface = d[5] == 0xFFu && d[6] == 0xFFu && d[7] == 0xFFu;
+            cur.ctrl_iface = cur.data_iface = d[2];
+            cur.ctrl_alt = cur.data_alt = d[3];
+            cur.max_segment = 1500u;
+        } else if (in_iface && d[1] == kDescEndpoint && d[0] >= 7u) {
+            if ((d[3] & 3u) == 2u) (void)bulk_endpoint(cur, d);
+            else if ((d[3] & 3u) == 3u && (d[2] & 0x80u)) notify_endpoint(cur, d);
+        }
+    }
+    consider();
+    if (!best.present) return false;
+    *out = best;
+    return true;
+}
+
 // A vendor specific interface with both bulk pipes and the link interrupt
 bool parse_vendor_net(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
     UsbNetFunction f{};
@@ -79,6 +132,7 @@ bool is_net_interface(UsbNetKind kind, const uint8_t* d) {
     const uint8_t cls = d[5], sub = d[6], proto = d[7];
     if (kind == UsbNetKind::kNcm) return cls == kClassComm && sub == kSubClassNcm;
     if (kind == UsbNetKind::kEcm) return cls == kClassComm && sub == kSubClassEcm;
+    if (kind == UsbNetKind::kMbim) return cls == kClassComm && sub == kSubClassMbim;
     // RNDIS has no class code of its own: vendor specific ACM, "RF" wireless controller, ActiveSync and Ethernet.
     return (cls == kClassComm && sub == kSubClassAcm && proto == 0xFFu) || (cls == kClassWireless && sub == 1u && proto == 3u) ||
            (cls == kClassMisc && ((sub == 1u && proto == 1u) || (sub == 4u && proto == 1u)));
@@ -87,8 +141,13 @@ bool is_net_interface(UsbNetKind kind, const uint8_t* d) {
 // Finds the communications interface of a network function and the data setting with both bulk pipes.
 bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
     UsbNetFunction f{};
-    bool in_comm = false, have_comm = false, have_union = false, have_eth = false;
-    auto complete = [&] { return have_comm && (kind == UsbNetKind::kRndis || (have_union && have_eth)); };
+    bool in_comm = false, have_comm = false, have_union = false, have_eth = false, have_mbim = false;
+    auto complete = [&] {
+        if (!have_comm) return false;
+        if (kind == UsbNetKind::kRndis) return true;
+        if (kind == UsbNetKind::kMbim) return have_union && have_mbim;
+        return have_union && have_eth;
+    };
     auto walk = [&](auto&& visit) {
         for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
             if (!visit(cfg + off, cfg[off])) return;
@@ -101,9 +160,10 @@ bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFun
             if (in_comm) {
                 f = UsbNetFunction{};
                 f.ctrl_iface = d[2];
+                f.ctrl_alt = d[3];
                 f.data_iface = static_cast<uint8_t>(d[2] + 1u); // RNDIS devices may leave the union descriptor out
                 have_comm = true;
-                have_union = have_eth = false;
+                have_union = have_eth = have_mbim = false;
             }
         } else if (in_comm && d[1] == kDescCsInterface && n >= 5u && d[2] == kCdcUnion) {
             f.data_iface = d[4];
@@ -114,6 +174,14 @@ bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFun
             have_eth = true;
         } else if (in_comm && d[1] == kDescCsInterface && n >= 6u && d[2] == kCdcNcm) {
             f.ncm_caps = d[5];
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 12u && d[2] == kCdcMbim) {
+            f.max_ctrl_msg = abi::rd_le16(d + 5);
+            f.max_segment = abi::rd_le16(d + 9);
+            f.ncm_caps = d[11];
+            have_mbim = true;
+        } else if (in_comm && d[1] == kDescCsInterface && n >= 9u && d[2] == kCdcMbimExtended) {
+            const uint16_t ext_mtu = abi::rd_le16(d + 7);
+            if (ext_mtu >= 576u && (!f.max_segment || ext_mtu < f.max_segment)) f.max_segment = ext_mtu;
         } else if (in_comm && d[1] == kDescEndpoint && n >= 7u && (d[2] & 0x80u) && (d[3] & 3u) == 3u) {
             notify_endpoint(f, d);
         }
@@ -121,30 +189,44 @@ bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFun
     });
     if (!complete()) return false;
 
-    bool in_data = false;
+    // On dual-mode NCM/MBIM functions the data interface exposes both NCM (proto 0x01) and MBIM (proto 0x02) alt settings.
+    UsbNetFunction cand = f, best{};
+    bool in_data = false, cand_mbim_proto = false, best_mbim_proto = false;
     uint8_t* burst = nullptr;
+    auto finish_data = [&] {
+        if (!in_data || !has_bulk_pair(cand)) return;
+        if (!best.present || (kind == UsbNetKind::kMbim && cand_mbim_proto && !best_mbim_proto)) {
+            best = cand;
+            best.present = true;
+            best_mbim_proto = cand_mbim_proto;
+        }
+    };
     walk([&](const uint8_t* d, uint8_t n) {
         if (d[1] == kDescInterface && n >= 9u) {
-            if (f.ep_in && f.ep_out) return false;
+            finish_data();
             in_data = d[2] == f.data_iface && d[5] == kClassCdcData;
             if (in_data) {
-                f.data_alt = d[3];
-                f.ep_in = f.ep_out = 0;
+                cand = f;
+                cand.data_alt = d[3];
+                cand.ep_in = cand.ep_out = 0;
+                cand.max_pkt_in = cand.max_pkt_out = 0;
+                cand.burst_in = cand.burst_out = 0;
+                cand_mbim_proto = d[7] == 0x02u;
             }
             burst = nullptr;
         } else if (in_data && d[1] == kDescEndpoint && n >= 7u) {
             burst = nullptr;
             if ((d[3] & 3u) != 2u) return true;
-            burst = bulk_endpoint(f, d);
+            burst = bulk_endpoint(cand, d);
         } else if (burst && d[1] == kDescSsCompanion && n >= 6u) {
             *burst = d[2];
         }
         return true;
     });
-    if (!has_bulk_pair(f)) return false;
-    f.present     = true;
-    f.kind        = kind;
-    *out = f;
+    finish_data();
+    if (!best.present) return false;
+    best.kind = kind;
+    *out = best;
     return true;
 }
 
@@ -242,6 +324,7 @@ bool parse_net(uint8_t kinds, const UsbDevice& dev, const uint8_t* cfg, uint16_t
     }
     for (const VendorNet& v : kVendorNets)
         if (v.vendor == dev.vendor && v.product == dev.product) return (kinds & net_kind_bit(v.kind)) && parse_vendor_net(v.kind, cfg, len, out);
+    if (is_hso_device(dev) && (kinds & net_kind_bit(UsbNetKind::kHso))) return parse_hso(cfg, len, out);
     return false;
 }
 
