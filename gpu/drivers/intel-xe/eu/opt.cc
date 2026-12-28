@@ -56,7 +56,7 @@ struct Pass {
     Vec<uint32_t> ndef, nuse, first; // definitions, uses and first reference per register
     Vec<uint8_t> drop;
 
-    uint32_t width() const { return simd / 8; }
+    uint32_t width() const { return simd * 4 / g.grf_bytes; }
     // Writes one dword per channel of a whole value
     bool whole(const VInst& v) const {
         return v.vd != kNoV && regs[v.vd].kind == RegKind::kValue && !v.partial && !v.i.pred && plain(v.i.dst) && !v.i.dst.nr &&
@@ -387,7 +387,7 @@ struct Pass {
             const VInst& def = code[first[x]];
             const bool raw = d.type == s.type || (int32(d.type) && int32(s.type));
             if (regs[x].kind != RegKind::kValue || stay[x] || (g.mrfs && nuse[x] != 1) || apart[x] || last[x] != ip || def.vd != x || def_reads(def) || !plain(s) || !plain(d) ||
-                s.nr || s.neg || s.abs || !raw || v.i.sat || v.i.pred || v.i.nomask || v.i.group || v.i.exec != 8 * regs[x].size)
+                s.nr || s.neg || s.abs || !raw || v.i.sat || v.i.pred || v.i.nomask || v.i.group || v.i.exec != regs[x].size * (g.grf_bytes / 4))
                 continue;
             at[x] = v.vd, off[x] = d.nr, drop[ip] = 1;
         }
@@ -466,7 +466,8 @@ const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32
     return p.payloads();
 }
 
-const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs) {
+const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs, const Gen& g) {
+    const uint32_t per = g.grf_bytes / 4; // dwords in a GRF
     Vec<uint32_t> value, pool;
     for (VInst& v : code) {
         const bool all = is_3src(v.i.op) || v.i.op == Op::kMath;
@@ -482,9 +483,9 @@ const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs) {
                 if (value.size() % n) value.push(0);
                 k = static_cast<uint32_t>(value.size()), value.append(want, n);
             }
-            if (k / 8 == pool.size()) pool.push(static_cast<uint32_t>(regs.size())), regs.push({});
+            if (k / per == pool.size()) pool.push(static_cast<uint32_t>(regs.size())), regs.push({});
             if (value.failed() || pool.failed() || regs.failed()) return kNoMem;
-            r = scalar(grf(0, r.type, k % 8 * 4)), v.vs[s] = pool[k / 8];
+            r = scalar(grf(0, r.type, k % per * 4)), v.vs[s] = pool[k / per];
         }
     }
     if (value.empty()) return nullptr;
@@ -493,8 +494,8 @@ const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs) {
     for (uint32_t k = 0; k < value.size(); ++k) {
         VInst m;
         m.i.op = Op::kMov, m.i.exec = 1, m.i.nomask = true;
-        m.i.dst = grf(0, Type::kUD, k % 8 * 4), m.i.src[0] = imm_ud(value[k]);
-        m.vd = pool[k / 8], m.partial = k % 8 != 0; // the first one defines the register
+        m.i.dst = grf(0, Type::kUD, k % per * 4), m.i.src[0] = imm_ud(value[k]);
+        m.vd = pool[k / per], m.partial = k % per != 0; // the first one defines the register
         out.push(m);
     }
     for (const VInst& v : code) out.push(v);

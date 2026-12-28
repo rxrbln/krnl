@@ -56,11 +56,11 @@ Opnd Isel::payload(uint32_t grfs, bool last) {
 }
 
 void Isel::msg_mov(Opnd msg, uint32_t k, Opnd v) {
-    msg.r = offset(retype(msg.r, v.r.type), k * kGrfBytes);
+    msg.r = offset(retype(msg.r, v.r.type), k * g.grf_bytes, g.grf_bytes);
     emit(Op::kMov, msg, v);
 }
 
-void Isel::msg_header(Opnd msg, Opnd v) { width(emit(Op::kMov, typed(msg, v.r.type), v), 8).i.nomask = true; }
+void Isel::msg_header(Opnd msg, Opnd v) { width(emit(Op::kMov, typed(msg, v.r.type), v), g.verx10 >= 200 ? 16 : 8).i.nomask = true; }
 
 Opnd Isel::send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header) {
     VInst v;
@@ -85,7 +85,7 @@ void Isel::send_data(const Msg& d, Opnd msg, uint32_t mlen, Opnd data, uint32_t 
 }
 
 Opnd Isel::resp(Opnd r, uint32_t comp, Type t) const {
-    r.r = offset(retype(r.r, t), comp * wr * kGrfBytes);
+    r.r = offset(retype(r.r, t), comp * wr * g.grf_bytes, g.grf_bytes);
     return r;
 }
 
@@ -180,7 +180,15 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
     msg_mov(msg, 0, off);
     SamplerMsg ld;
     ld.op = Sample::kLd, ld.bti = static_cast<uint8_t>(kBtCbuf + k), ld.simd = static_cast<uint8_t>(simd);
-    const Opnd r = send(texel ? eu::sampler(ld, g) : hdc_untyped(false, ld.bti, 4, simd, g), msg, wr, 4 * wr);
+    Opnd r;
+    if (g.verx10 >= 200) {
+        LscMsg lm;
+        lm.op = Lsc::kLoad, lm.sfid = kSfidUgm, lm.addr = LscAddr::kBti, lm.addr_bits = 32;
+        lm.size = LscSize::kD32, lm.elems = 4, lm.cache = 0, lm.surface = ld.bti;
+        r = send(lsc(lm, g), msg, wr, 4 * wr);
+    } else {
+        r = send(texel ? eu::sampler(ld, g) : hdc_untyped(false, ld.bti, 4, simd, g), msg, wr, 4 * wr);
+    }
     for (uint32_t c = 0; c < 4; ++c) {
         e.c[c] = vtmp(Type::kUD);
         emit(Op::kMov, e.c[c], resp(r, c, Type::kUD));
@@ -217,6 +225,15 @@ uint32_t Isel::bary_mode(const S::Io& io) const {
 }
 
 Opnd Isel::interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y) {
+    if (g.verx10 >= 200) {
+        // Xe2 setup data packs 5 scalar inputs per GRF, each as {a0, a1-a0, a2-a0}
+        const uint32_t idx = 4 * attr_at[input] + comp, at = setup_base + idx / 5, b = idx % 5 * 12;
+        auto coef = [&](uint32_t k) { return Opnd{scalar(grf(at, Type::kF, b + 4 * k)), kNoV}; };
+        const Opnd t = vtmp(Type::kF), r = vtmp(Type::kF);
+        emit(Op::kMad, t, coef(0), y[0], coef(2)); // a0 + y * (a2 - a0)
+        emit(Op::kMad, r, t, x[0], coef(1));       // + x * (a1 - a0)
+        return typed(r, Type::kUD);
+    }
     const uint32_t at = setup_base + 2 * attr_at[input] + comp / 2, b = (comp % 2) * 16;
     auto coef = [&](uint32_t k) { return Opnd{scalar(grf(at, Type::kF, b + 4 * k)), kNoV}; };
     const Opnd t = vtmp(Type::kF), r = vtmp(Type::kF);
@@ -231,7 +248,7 @@ Opnd Isel::interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd
 Opnd Isel::slot_numbers() {
     const Opnd t = vreg(new_v(1), Type::kUW);
     width(emit(Op::kMov, t, Opnd{imm_v(0x76543210), kNoV}), 8).i.nomask = true;
-    if (wr > 1) {
+    if (chunks > 1) {
         VInst& v = width(emit(Op::kAdd, part(t, 1), t, imm(8, Type::kUW)), 8);
         v.i.nomask = v.partial = true;
     }
@@ -457,7 +474,7 @@ const char* Isel::prologue() {
         if (slots > 30) return "vertex inputs exceed the URB read length";
         p.vertex_id = vid, p.instance_id = iid;
         p.urb_read_regs = (slots + 1) / 2;
-        const uint32_t base = push_base + p.push_regs;
+        const uint32_t base = push_base + push_grfs();
         uint32_t at = 0;
         for (uint32_t i = 0; i < ni; ++i) {
             const S::Io& io = m.inputs[i];
@@ -484,8 +501,14 @@ const char* Isel::prologue() {
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, sample positions, coverage masks,
     // push constants, setup data
+    const bool xe2 = g.verx10 >= 200;
     bool fragcoord = false, unlit = false;
     p.per_sample = p.at_sample = o.samples > 1 && (o.per_sample || S::per_sample(m));
+    if (xe2) {
+        if (o.samples > 1 || o.per_sample || S::per_sample(m)) return "sample shading on Xe2";
+        for (const S::Inst& x : m.code)
+            if (x.op == S::Op::kInterpS || x.op == S::Op::kInterpO) return "explicit interpolation on Xe2";
+    }
     if (g.verx10 < 70) // the payload has the coverage of a pixel only as its samples, one by one
         for (const S::Io& io : m.inputs)
             if (io.sem == S::Sem::kSampleMask) p.sample_table = true, p.per_sample = o.samples > 1;
@@ -528,17 +551,18 @@ const char* Isel::prologue() {
     if (p.fs_inputs.failed()) return "out of memory";
     if (p.fs_inputs.size() > kSwizAttrs)
         if (const char* err = place_attrs()) return err;
-    uint32_t next = 2;
+    // Xe2: GRF 0 is the 16 dword header, each barycentric mode takes two GRFs (x, y)
+    uint32_t next = xe2 ? 1 : 2;
     for (uint32_t b = 0; b < 6; ++b)
-        if (p.bary_mask >> b & 1) bary_reg[b] = next, next += 2 * wr;
+        if (p.bary_mask >> b & 1) bary_reg[b] = next, next += xe2 ? 2 : 2 * wr;
     p.src_depth |= fragcoord, p.src_w |= fragcoord;
     if (p.src_depth) src_depth_reg = next, next += wr;
     if (p.src_w) src_w_reg = next, next += wr;
     if (p.pos_offset) pos_reg = next++;
     if (p.sample_mask_in && g.verx10 >= 70) mask_reg = next, next += wr;
     p.grf_start = next, push_base = next;
-    setup_base = push_base + p.push_regs;
-    payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
+    setup_base = push_base + push_grfs();
+    payload_end = setup_base + (xe2 ? static_cast<uint32_t>(p.fs_inputs.size()) : 2 * static_cast<uint32_t>(p.fs_inputs.size()));
 
     bool loops = false, leaves = false;
     for (const S::Inst& x : m.code) leaves |= x.op == S::Op::kKill, demotes |= x.op == S::Op::kDemote, loops |= x.op == S::Op::kLoop;
@@ -552,10 +576,10 @@ const char* Isel::prologue() {
     for (const S::Io& o : m.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
     p.early_tests = late && m.early_depth;
     if (p.kills || unlit || live) {
-        // a flag tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
+        // a flag tracks the live pixels, starting from the dispatch mask in g1.7 (R0.15 on Xe2)
         Opnd f;
         f.r = flag(live_flag);
-        once(emit(Op::kMov, f, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
+        once(emit(Op::kMov, f, Opnd{scalar(grf(xe2 ? 0 : 1, Type::kUW, xe2 ? 60 : 28)), kNoV}));
     }
 
     Vec<uint8_t> used;
@@ -566,29 +590,47 @@ const char* Isel::prologue() {
         const S::Io& io = m.inputs[i];
         if (io.sem == S::Sem::kFragCoord) {
             if (!used[i]) continue;
-            // pixel corners from the subspan origins from g1.2 on (emit_interpolation_setup_gfx6)
-            const bool apart = g.verx10 < 80 && simd == 16; // sources of a two register result have to span two registers
-            const Opnd xy = apart ? vreg(new_v(1), Type::kUW) : vtmp(Type::kUW), yy = apart ? vreg(new_v(1), Type::kUW) : xy;
-            for (uint32_t k = 0; apart && k < 2; ++k) {
-                const Opnd at{region(grf(1, Type::kUW, 8 + 2 * k), 2, 4, 0), kNoV};
-                emit(Op::kAdd, k ? yy : xy, at, Opnd{imm_v(k ? 0x11001100 : 0x10101010), kNoV}).i.nomask = true;
-            }
-            for (uint32_t h = 0; !apart && h < wr; ++h) {
-                Opnd d = xy;
-                d.r = offset(xy.r, h * kGrfBytes);
-                const Opnd at{region(grf(1, Type::kUW, 8 + 8 * h), 1, 4, 0), kNoV};
-                width(emit(Op::kAdd, d, at, Opnd{imm_v(0x11001010), kNoV}), 16).i.nomask = true;
-            }
-            Opnd px = xy, py = xy;
-            if (apart) py = yy;
-            else px.r = region(xy.r, 8, 4, 1), py.r = region(offset(xy.r, 8), 8, 4, 1);
             const Opnd x = vtmp(Type::kF), y = vtmp(Type::kF), yc = vtmp(Type::kF), z = vtmp(Type::kF),
                        w = vtmp(Type::kF);
+            if (xe2) {
+                // R0.10..13 hold the subspan origins as X/Y 16-bit pairs, four pixels each
+                const Opnd sub = vtmp(Type::kUD);
+                emit(Op::kMov, sub, Opnd{region(grf(0, Type::kUD, 40), 1, 4, 0), kNoV}).i.nomask = true;
+                const Opnd lane = vtmp(Type::kUD);
+                emit(Op::kMov, lane, slot_numbers());
+                const Opnd xi = vtmp(Type::kUD), yi = vtmp(Type::kUD), xo = vtmp(Type::kUD), yo = vtmp(Type::kUD);
+                emit(Op::kAnd, xi, sub, imm(0xffff, Type::kUD));
+                emit(Op::kShr, yi, sub, imm(16, Type::kUD));
+                emit(Op::kAnd, xo, lane, imm(1, Type::kUD));
+                emit(Op::kShr, yo, lane, imm(1, Type::kUD));
+                emit(Op::kAnd, yo, yo, imm(1, Type::kUD));
+                emit(Op::kAdd, xi, xi, xo);
+                emit(Op::kAdd, yi, yi, yo);
+                emit(Op::kMov, x, xi);
+                emit(Op::kMov, y, yi);
+            } else {
+                // pixel corners from the subspan origins from g1.2 on (emit_interpolation_setup_gfx6)
+                const bool apart = g.verx10 < 80 && simd == 16; // sources of a two register result have to span two registers
+                const Opnd xy = apart ? vreg(new_v(1), Type::kUW) : vtmp(Type::kUW), yy = apart ? vreg(new_v(1), Type::kUW) : xy;
+                for (uint32_t k = 0; apart && k < 2; ++k) {
+                    const Opnd at{region(grf(1, Type::kUW, 8 + 2 * k), 2, 4, 0), kNoV};
+                    emit(Op::kAdd, k ? yy : xy, at, Opnd{imm_v(k ? 0x11001100 : 0x10101010), kNoV}).i.nomask = true;
+                }
+                for (uint32_t h = 0; !apart && h < wr; ++h) {
+                    Opnd d = xy;
+                    d.r = offset(xy.r, h * g.grf_bytes, g.grf_bytes);
+                    const Opnd at{region(grf(1, Type::kUW, 8 + 8 * h), 1, 4, 0), kNoV};
+                    width(emit(Op::kAdd, d, at, Opnd{imm_v(0x11001010), kNoV}), 16).i.nomask = true;
+                }
+                Opnd px = xy, py = xy;
+                if (apart) py = yy;
+                else px.r = region(xy.r, 8, 4, 1), py.r = region(offset(xy.r, 8, g.grf_bytes), 8, 4, 1);
+                emit(Op::kMov, x, px);
+                emit(Op::kMov, y, py);
+            }
             Opnd at[2] = {Opnd{imm_f(0.5f), kNoV}, Opnd{imm_f(0.5f), kNoV}};
             if (p.at_sample) sample_offsets(at);
-            emit(Op::kMov, x, px);
             emit(Op::kAdd, x, x, at[0]);
-            emit(Op::kMov, y, py);
             emit(Op::kAdd, y, y, at[1]);
             emit(Op::kMad, yc, push_const(0, 1, Type::kF), y, push_const(0, 0, Type::kF)); // y * scale + offset
             emit(Op::kMov, z, phys(src_depth_reg, Type::kF));
@@ -599,10 +641,20 @@ const char* Isel::prologue() {
         }
         if (io.sem == S::Sem::kFrontFace) {
             if (!used[i]) continue;
-            // bit 15 of the facing dword set = back facing; ASR spreads it, NOT gives ~0 for front facing
-            const Opnd t = vtmp(Type::kD), f = vtmp(Type::kUD);
-            emit(Op::kAsr, t, Opnd{scalar(retype(facing, Type::kW)), kNoV}, imm(15, Type::kD));
-            emit(Op::kNot, f, typed(t, Type::kUD));
+            const Opnd f = vtmp(Type::kUD);
+            if (xe2) {
+                // R0.9 low/high 16-bit halves: layer[10:0], facing bit 11, viewport[15:12] per 8-lane group
+                const Opnd p = vtmp(Type::kUD), t = vtmp(Type::kD), u = vtmp(Type::kUD);
+                emit(Op::kMov, p, Opnd{region(grf(0, Type::kUW, 36), 1, 8, 0), kNoV});
+                emit(Op::kShl, u, typed(p, Type::kUD), imm(20, Type::kUD));
+                emit(Op::kAsr, t, typed(u, Type::kD), imm(31, Type::kD));
+                emit(Op::kNot, f, typed(t, Type::kUD));
+            } else {
+                // bit 15 of the facing dword set = back facing; ASR spreads it, NOT gives ~0 for front facing
+                const Opnd t = vtmp(Type::kD);
+                emit(Op::kAsr, t, Opnd{scalar(retype(facing, Type::kW)), kNoV}, imm(15, Type::kD));
+                emit(Op::kNot, f, typed(t, Type::kUD));
+            }
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = f;
             continue;
         }
@@ -610,15 +662,22 @@ const char* Isel::prologue() {
             if (!used[i]) continue;
             const bool layer = io.sem == S::Sem::kLayer;
             const Opnd l = vtmp(Type::kUD);
-            emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(layer ? 16 : 27, Type::kUD));
-            emit(Op::kAnd, l, l, imm(layer ? 0x7ff : 0xf, Type::kUD));
+            if (xe2) {
+                const Opnd p = vtmp(Type::kUD);
+                emit(Op::kMov, p, Opnd{region(grf(0, Type::kUW, 36), 1, 8, 0), kNoV});
+                if (layer) emit(Op::kShr, l, p, imm(0, Type::kUD)), emit(Op::kAnd, l, l, imm(0x7ff, Type::kUD));
+                else emit(Op::kShr, l, p, imm(12, Type::kUD)), emit(Op::kAnd, l, l, imm(0xf, Type::kUD));
+            } else {
+                emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(layer ? 16 : 27, Type::kUD));
+                emit(Op::kAnd, l, l, imm(layer ? 0x7ff : 0xf, Type::kUD));
+            }
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
             continue;
         }
         if (io.sem == S::Sem::kHelper) { // not in the mask of lit pixels or samples in g1.7 (low word)
             if (!used[i]) continue;
             const Opnd r = vtmp(Type::kUD);
-            once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
+            once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(xe2 ? 0 : 1, Type::kUW, xe2 ? 60 : 28)), kNoV}));
             emit(Op::kMov, r, imm(~0u, Type::kUD));
             VInst& lit = emit(Op::kMov, r, imm(0, Type::kUD));
             lit.i.pred = kPredNormal, lit.partial = true;
@@ -671,9 +730,15 @@ const char* Isel::prologue() {
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(used[i] >> c & 1)) continue;
             // component c: dwords 4 * (c % 2) .. +3 of GRF setup + c / 2 hold (dx, dy, -, a0)
-            const uint32_t at = setup_base + 2 * attr_at[i] + c / 2, b = (c % 2) * 16;
+            uint32_t at, b;
+            if (xe2) {
+                const uint32_t idx = 4 * attr_at[i] + c;
+                at = setup_base + idx / 5, b = idx % 5 * 12;
+            } else {
+                at = setup_base + 2 * attr_at[i] + c / 2, b = (c % 2) * 16;
+            }
             if (flat) {
-                const Opnd a0{scalar(grf(at, Type::kUD, b + 12)), kNoV}, r = vtmp(Type::kUD);
+                const Opnd a0{scalar(grf(at, Type::kUD, b + (xe2 ? 0 : 12))), kNoV}, r = vtmp(Type::kUD);
                 const uint32_t shift = io.sem == S::Sem::kPrimitiveId ? o.prim_id_shift : 0;
                 if (shift) emit(Op::kShr, r, a0, imm(shift, Type::kUD));
                 else emit(Op::kMov, r, a0);
@@ -698,7 +763,7 @@ const char* Isel::prologue() {
 // header with the URB handles, push constants, a GRF per vertex element with its vec4 of both vertices.
 const char* Isel::vs_vec4_prologue() {
     p.grf_start = 1, push_base = 1;
-    const uint32_t ni = static_cast<uint32_t>(m.inputs.size()), base = push_base + p.push_regs;
+    const uint32_t ni = static_cast<uint32_t>(m.inputs.size()), base = push_base + push_grfs();
     auto attr = [&](uint32_t slot, uint32_t c, Type t) { return Opnd{region(grf(base + slot, t, c * 4), 4, 4, 0), kNoV}; };
     uint32_t slots = 0;
     for (uint32_t i = 0; i < ni; ++i) {
@@ -763,14 +828,14 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
     const uint32_t hdr = bank || (g4 && g.verx10 >= 70) || dw2 ? 1 : 0;
     if (bank && g.verx10 < 70) return fail("more than 16 samplers");
     d.sampler &= 15;
-    const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || hdr + n * wr > kMaxMlen);
+    const bool split = g.verx10 < 200 && simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || hdr + n * wr > kMaxMlen);
     const uint32_t parts = split ? 2 : 1, pw = wr / parts;
     if (arg.failed() || hdr + n * pw > kMaxMlen) return fail("sampler message too long");
     Opnd head;
     if (hdr) {
         head = vreg(new_v(1), Type::kUD);
         const bool copy = g.verx10 < 70; // all of g0
-        width(emit(Op::kMov, head, copy ? phys(0, Type::kUD) : imm(0, Type::kUD)), 8).i.nomask = true;
+        width(emit(Op::kMov, head, copy ? phys(0, Type::kUD) : imm(0, Type::kUD)), g.verx10 >= 200 ? 16 : 8).i.nomask = true;
         Opnd ptr = head;
         ptr.r = grf(0, Type::kUD, 12);
         const Opnd g0{scalar(ptr.r), kNoV};
@@ -791,13 +856,13 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
         const Opnd msg = payload(hdr + n * pw);
         if (hdr) msg_header(msg, head);
         for (uint32_t k = 0; k < n; ++k) msg_mov(msg, hdr + k * pw, split ? part(arg[k], h) : arg[k]), narrow(code.back());
-        d.simd = static_cast<uint8_t>(8 * pw);
+        d.simd = static_cast<uint8_t>(split ? 8 : simd);
         const Opnd r = send(eu::sampler(d, g), msg, hdr + n * pw, 4 * pw, hdr);
         narrow(code.back());
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(mask >> c & 1)) continue;
             Opnd from = r, to = split ? part(res[c], h) : res[c];
-            from.r = offset(r.r, c * pw * kGrfBytes);
+            from.r = offset(r.r, c * pw * g.grf_bytes, g.grf_bytes);
             if (sat) from = typed(from, Type::kF), to = typed(to, Type::kF);
             narrow(emit(Op::kMov, to, from)).i.sat = sat;
         }
@@ -1230,6 +1295,30 @@ Opnd Isel::vue_comp(uint32_t slot, uint32_t comp) {
 
 // Writes the outputs as a VUE at OWORD at of the URB entry, plus off per channel.
 void Isel::vue_write(Opnd handle, uint32_t at, const Opnd* off, bool eot) {
+    if (g.verx10 >= 200) {
+        // Xe2: LSC URB store, the handle addresses per channel and the payload follows as a second payload
+        for (uint32_t s = 0; s < vue_out.size(); s += 2) {
+            const uint32_t ns = vue_out.size() - s >= 2 ? 2 : 1;
+            const bool last = eot && s + ns >= vue_out.size();
+            const Opnd addr = payload(1, last), data = payload(4 * ns, last);
+            if (off) {
+                const Opnd h = vtmp(Type::kUD);
+                emit(Op::kAdd, h, handle, *off);
+                msg_mov(addr, 0, h);
+            } else {
+                msg_mov(addr, 0, handle);
+            }
+            for (uint32_t j = 0; j < ns; ++j)
+                for (uint32_t c = 0; c < 4; ++c) msg_mov(data, 4 * j + c, vue_comp(s + j, c));
+            LscMsg lm;
+            lm.op = Lsc::kStore, lm.sfid = kSfidUrb, lm.addr = LscAddr::kFlat;
+            lm.addr_bits = 32, lm.size = LscSize::kD32, lm.elems = 4 * ns, lm.cache = 2;
+            lm.offset = static_cast<int32_t>(16 * (at + s));
+            send_data(lsc(lm, g), addr, 1, data, 4 * ns);
+            code.back().i.eot = last;
+        }
+        return;
+    }
     const uint32_t hdr = off ? 2 : 1;
     for (uint32_t s = 0; s < vue_out.size(); s += 2) {
         const uint32_t ns = vue_out.size() - s >= 2 ? 2 : 1;
@@ -1260,7 +1349,7 @@ Opnd Isel::urb_header_vec4(uint32_t rows, const Opnd* off, const Opnd* channels,
         once(emit(Op::kOr, dword(5), g05, imm(kUrbAllChannels, Type::kUD))).partial = true;
         return msg;
     }
-    auto lane = [&](Opnd v, uint32_t l) { return v.r = scalar(offset(v.r, l * 4)), v; };
+    auto lane = [&](Opnd v, uint32_t l) { return v.r = scalar(offset(v.r, l * 4, g.grf_bytes)), v; };
     const Opnd all = vtmp(Type::kUD), keep = vtmp(Type::kUD);
     once(emit(Op::kShl, all, lane(*channels, 4), imm(4, Type::kUD)));
     once(emit(Op::kOr, all, lane(all, 0), lane(*channels, 0)));
@@ -1274,7 +1363,7 @@ void Isel::urb_row_vec4(Opnd msg, uint32_t row, Opnd v[4]) {
     uint32_t in_regs = 0;
     for (uint32_t c = 0; c < 4; ++c) in_regs += !v[c].r.is_imm();
     const bool same = v[0].r.is_imm() && v[1].r.imm == v[0].r.imm && v[2].r.imm == v[0].r.imm && v[3].r.imm == v[0].r.imm && !in_regs;
-    if (in_regs < 4) msg_header(Opnd{offset(msg.r, row * kGrfBytes), msg.v}, same ? v[0] : imm(0, Type::kUD));
+    if (in_regs < 4) msg_header(Opnd{offset(msg.r, row * g.grf_bytes, g.grf_bytes), msg.v}, same ? v[0] : imm(0, Type::kUD));
     for (uint32_t c = 0; c < 4; ++c) {
         if (v[c].r.is_imm() && (same || !v[c].r.imm)) continue;
         Opnd d{grf(row, Type::kUD, c * 4), msg.v};
@@ -1361,8 +1450,8 @@ void Isel::rt_writes() {
         const uint32_t mlen = zat + (depth_out != kNone ? wr : 0);
         const Opnd msg = payload(mlen, is_last);
         if (hdr) {
-            auto field = [&](uint32_t dw, Type t) { return Opnd{offset(grf(0, t), dw * 4), msg.v}; };
-            for (uint32_t k = 0; k < 2; ++k) msg_header(Opnd{offset(msg.r, k * kGrfBytes), msg.v}, phys(k, Type::kUD));
+            auto field = [&](uint32_t dw, Type t) { return Opnd{offset(grf(0, t), dw * 4, g.grf_bytes), msg.v}; };
+            for (uint32_t k = 0; k < 2; ++k) msg_header(Opnd{offset(msg.r, k * g.grf_bytes, g.grf_bytes), msg.v}, phys(k, Type::kUD));
             const Opnd g00{scalar(grf(0, Type::kUD)), kNoV};
             if (a0) once(emit(Op::kOr, field(0, Type::kUD), g00, imm(kRtSrc0Alpha, Type::kUD))).partial = true;
             once(emit(Op::kMov, field(2, Type::kUD), imm(r, Type::kUD))).partial = true;
@@ -1372,7 +1461,7 @@ void Isel::rt_writes() {
         if (p.sample_mask) { // a word for each channel
             Opnd bits = typed(mask_out, Type::kUW);
             bits.r = region(bits.r, 16, 8, 2);
-            emit(Op::kMov, Opnd{offset(retype(msg.r, Type::kUW), mat * kGrfBytes), msg.v}, bits).i.nomask = true;
+            emit(Op::kMov, Opnd{offset(retype(msg.r, Type::kUW), mat * g.grf_bytes, g.grf_bytes), msg.v}, bits).i.nomask = true;
         }
         for (uint32_t c = 0; c < 4; ++c)
             msg_mov(msg, at + c * wr, color[r] == kNone ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
@@ -1380,7 +1469,7 @@ void Isel::rt_writes() {
         if (depth_out != kNone) msg_mov(msg, zat, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;
         rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
-        rt.last = is_last, rt.null_rt = null_rt && g.verx10 >= 110, rt.src0_alpha = a0, rt.header = hdr;
+        rt.last = is_last, rt.null_rt = null_rt && g.verx10 >= 110 && !p.writes_depth, rt.src0_alpha = a0, rt.header = hdr;
         rt.dual_source = p.dual_source, rt.depth = p.writes_depth, rt.omask = p.sample_mask;
         send(rt_write(rt, g), msg, mlen, 0, hdr);
         code.back().i.op = Op::kSendc, code.back().i.eot = is_last;

@@ -84,6 +84,13 @@ void base_addresses(Batch& b, uint32_t scratch) {
     sba.GeneralStateBufferSize = sba.DynamicStateBufferSize = 0xfffff;
     sba.IndirectObjectBufferSize = sba.InstructionBufferSize = 0xfffff;
     if (uint32_t* x = put_cmd(b, sba)) b.reloc_cmd(x + 4), b.reloc_cmd(x + 6); // chunk start
+#if XE_VERX10 >= 200
+    // Xe2 always resolves binding table pointers through the binding table pool base; default 0 faults.
+    T3DSTATE_BINDING_TABLE_POOL_ALLOC btp;
+    btp.MOCS = kMocs;
+    btp.BindingTablePoolBufferSize = 1024; // 4 MiB, covers a batch chunk
+    if (uint32_t* x = put_cmd(b, btp)) b.reloc_cmd(x + 1); // chunk start
+#endif
     PIPE_CONTROL inv;
     inv.CommandStreamerStallEnable = true, inv.TextureCacheInvalidationEnable = true;
     inv.ConstantCacheInvalidationEnable = true, inv.StateCacheInvalidationEnable = true;

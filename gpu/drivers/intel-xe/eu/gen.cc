@@ -324,7 +324,7 @@ constexpr Gen gen(const char* name, uint16_t verx10, const Layout* l, const OpTa
     g.name = name, g.verx10 = verx10, g.layout = l, g.ops = o, g.types = t, g.type_mask = mask;
     const bool xe2 = verx10 >= 200, xe = verx10 >= 120;
     g.grf_bytes = xe2 ? 64 : 32, g.grf_shift = xe2 ? 6 : 5;
-    g.grfs = 128, g.large_grfs = verx10 >= 125 ? 256 : 0;
+    g.grfs = 128, g.large_grfs = verx10 >= 125 && !xe2 ? 256 : 0;
     g.mrfs = verx10 >= 70 ? 0 : verx10 >= 60 ? 24 : 16;
     g.group_unit = xe2 || verx10 < 70 ? 8 : 4;
     g.jump_unit = verx10 >= 80 ? 1 : verx10 >= 50 ? 8 : 16;

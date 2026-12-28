@@ -45,8 +45,10 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
                           bool spill) {
     const char* e = nullptr;
     const Gen& g = o.gen ? *o.gen : gfx12();
-    if (g.verx10 != 125 && g.verx10 != 120 && g.verx10 != 90 && g.verx10 != 75 && g.verx10 != 70 && g.verx10 != 60)
+    if (g.verx10 != 200 && g.verx10 != 125 && g.verx10 != 120 && g.verx10 != 90 && g.verx10 != 75 && g.verx10 != 70 &&
+        g.verx10 != 60)
         return "no code generation for this hardware generation";
+    if (g.verx10 >= 200 && simd < 16) return "SIMD8 is not supported on Xe2";
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
@@ -74,7 +76,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
         uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;
         if (!e && o.optimize) e = optimize(is.code, is.regs, is.payload_end, simd, effort > 0, g);
-        if (!e) e = lower_constants(is.code, is.regs);
+        if (!e) e = lower_constants(is.code, is.regs, g);
         if (!e && effort == 2) e = schedule(is.code, is.regs, is.payload_end, hi * 3 / 4, g);
         if (!e) e = allocate(is.code, is.regs, is.payload_end, hi, spill && !effort, p.scratch, p.spilled, g);
         if (p.gs_dual && (e == kNoRoom || (e == kPressure && effort < 2))) { // one primitive instead of two before spilling
@@ -132,6 +134,11 @@ static const char* compile_compute(const gpu::shader::Module& m, const CgOptions
 }
 
 static const char* compile_fragment(const gpu::shader::Module& m, const CgOptions& o, Program& p) {
+    if (o.gen && o.gen->verx10 >= 200) { // Xe2: SIMD16 is the minimum kernel width (no SIMD8)
+        const char* e = compile_width(m, o, 16, p, nullptr);
+        p.simd = 16;
+        return e;
+    }
     if (o.gen && o.gen->verx10 < 70) // where sample masks need 16 channels
         for (const gpu::shader::Io& x : m.outputs)
             if (x.sem == gpu::shader::Sem::kSampleMask) {
@@ -158,10 +165,15 @@ bool compile(const gpu::shader::Module& in, const CgOptions& o, Program& p, cons
     const bool doubles = gpu::shader::double_ops(in) && !(o.gen ? *o.gen : gfx12()).has(Type::kDF);
     const gpu::shader::Module& m = doubles ? low : in;
     const char* e = doubles ? cg::integer_doubles(in, low) : nullptr;
+    const uint32_t width = o.gen && o.gen->verx10 >= 200 ? 16 : 8;
+    if (!e && o.gen && o.gen->verx10 >= 200 && (m.stage == gpu::shader::Stage::kGeometry ||
+                                                m.stage == gpu::shader::Stage::kTessCtrl ||
+                                                m.stage == gpu::shader::Stage::kTessEval))
+        e = "geometry and tessellation on Xe2";
     if (!e)
         e = m.stage == gpu::shader::Stage::kCompute    ? cg::compile_compute(m, o, p)
             : m.stage == gpu::shader::Stage::kFragment ? cg::compile_fragment(m, o, p)
-                                                       : cg::compile_width(m, o, 8, p, nullptr);
+                                                       : cg::compile_width(m, o, width, p, nullptr);
     if (e && err) *err = e;
     return !e;
 }

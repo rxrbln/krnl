@@ -183,13 +183,16 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
             continue;
         }
         const Tile tile = tile_of(p[i].y);
+        const bool tile4 = gfx_ip(d) >= 1250 && !p[i].y.tiled_x; // Gfx12.5+ replaces Y tiles with Tile4
+        const uint32_t tile_rows = tile4 ? 32 : tile.rows;
         for (uint32_t y = 0, rows; y < r.h; y += rows) {
-            const uint32_t in_tile = (y0 + y) % tile.rows;
-            rows = tile.rows - in_tile < r.h - y ? tile.rows - in_tile : r.h - y;
-            const uint64_t tiles = base + uint64_t{(y0 + y) / tile.rows * tile.rows} * p[i].y.pitch;
+            const uint32_t y_abs = y0 + y;
+            rows = (tile4 ? 4 - (y_abs & 3) : tile_rows - y_abs % tile_rows);
+            if (rows > r.h - y) rows = r.h - y;
+            const uint64_t tiles = base + uint64_t{y_abs / tile_rows * tile_rows} * p[i].y.pitch;
             for (uint32_t x = first, w; x < end; x += w) {
-                const uint32_t in_column = x % tile.column, fits = sizeof(part) / tile.rows;
-                w = tile.column - in_column < end - x ? tile.column - in_column : end - x;
+                const uint32_t in_column = x & 15, fits = sizeof(part) / tile.rows;
+                w = 16 - in_column < end - x ? 16 - in_column : end - x;
                 w = w < fits ? w : fits;
                 for (uint32_t k = 0; k < rows; ++k) {
                     const uint8_t* from = data + size_t{y + k} * row;
@@ -197,8 +200,17 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
                     else
                         for (uint32_t b = 0; b < w; ++b) part[size_t{k} * w + b] = from[(x - first + b) / bytes * texel + skip + (x - first + b) % bytes];
                 }
-                const uint64_t to = tiles + x / tile.bytes * (kTileBytes * kTileRows) +
-                                    x % tile.bytes / tile.column * (tile.column * tile.rows) + in_tile * tile.column + in_column;
+                uint64_t to;
+                if (tile4) {
+                    const uint32_t tx = x & 127, ty = y_abs & 31;
+                    const uint32_t off = (tx & 0xf) | ((ty & 3) << 4) | (((tx >> 4) & 3) << 6) |
+                                         (((ty >> 2) & 1) << 8) | (((tx >> 6) & 1) << 9) | (((ty >> 3) & 3) << 10);
+                    to = tiles + uint64_t{x >> 7} * (kTileBytes * kTileRows) + off;
+                } else {
+                    const uint32_t in_tile = y_abs % tile.rows;
+                    to = tiles + x / tile.bytes * (kTileBytes * kTileRows) +
+                         x % tile.bytes / tile.column * (tile.column * tile.rows) + in_tile * tile.column + in_column;
+                }
                 if (!open_store(d, to, tile.column, part, w, rows)) return false;
             }
         }

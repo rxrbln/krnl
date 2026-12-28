@@ -132,7 +132,15 @@ const HwCaps& hw_caps(const Device& d) {
         c.samples = 1, c.compute = false;
         return c;
     }();
-    return gfx125(d) ? kCaps125 : kCaps;
+    // Xe2: VS/FS only in SIMD16; geometry/tessellation, sample shading, storage/images and compute are not implemented yet
+    static constexpr HwCaps kCaps200 = [] {
+        HwCaps c = kCaps125;
+        c.geometry = c.stream_out = c.tessellation = c.tess_domain = false;
+        c.sample_shading = false;
+        c.storage_range = 0, c.gfx_stores = c.vertex_storage = false, c.raw_images = 0;
+        return c;
+    }();
+    return gfx_ip(d) >= 2000 ? kCaps200 : gfx125(d) ? kCaps125 : kCaps;
 }
 
 HwSurf layer_of(HwSurf s, uint32_t layer) {

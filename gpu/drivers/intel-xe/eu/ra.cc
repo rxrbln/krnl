@@ -433,7 +433,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
         Graph::Places at{0, true, g.mrfs ? 1 : kGrfs - 1 - pay, kGrfs - 1 - pay - resp};
         Spill sp;
         sp.unit = unit, sp.first = (at.response - Spill::regs(unit, g)) & ~1u;
-        sp.base = (scratch + kGrfBytes - 1) & ~(kGrfBytes - 1);
+        sp.base = (scratch + g.grf_bytes - 1) & ~(g.grf_bytes - 1);
         if (sp.first < payload) return kNoRoom;
         for (uint32_t v = 0; v < N.nv; ++v)
             if (N.in_mrf(v) && regs[v].size > g.mrfs - 1 - Spill::kMrfs) return "message leaves no room to spill";
@@ -442,7 +442,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
         for (uint32_t& x : sp.slot) x = kNoV;
         failed.clear();
         if (const char* e = G.run(at, failed)) return e;
-        for (const uint32_t v : failed) sp.slot[v] = sp.bytes, sp.bytes += regs[v].size * kGrfBytes;
+        for (const uint32_t v : failed) sp.slot[v] = sp.bytes, sp.bytes += regs[v].size * g.grf_bytes;
         if (sp.base + sp.bytes > kMaxScratch) return "spilled registers exceed the scratch space";
         spilled = static_cast<uint32_t>(failed.size());
         scratch = sp.base + sp.bytes;

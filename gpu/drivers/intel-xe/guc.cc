@@ -102,6 +102,12 @@ void g2h_handle(Device& d, const uint32_t* msg, uint32_t n) {
             const uint32_t id = n > 2 ? msg[2] : ~0u;
             d.log("guc: memory CAT error for id ", id);
             if (Engine* e = engine_by_guc_id(d, id)) e->guc_reset_seen = true;
+        } else if (action == 0x6002 && n >= 6) { // REPORT_PAGE_FAULT_REQ_DESC
+            const uint32_t dw0 = msg[2], dw1 = msg[3], dw2 = msg[4], dw3 = msg[5];
+            const uint64_t addr = (uint64_t{dw3} << 32) | (dw2 & 0xfffff000u);
+            d.log("guc: page fault addr ", addr, " dw0 ", dw0);
+            d.log("guc: page fault dw1 ", dw1, " dw2 ", dw2);
+            d.log("guc: page fault dw3 ", dw3);
         } else {
             d.log("guc: G2H event ", action, " len ", n - 1);
         }

@@ -432,7 +432,7 @@ void Isel::image(const S::Inst& x) {
             narrow(code.back()).i.pred = kPredNormal, code.back().order = st || atom ? kOrderWrite : kOrderRead;
             for (uint32_t k = 0; k < regs_back; ++k) {
                 Opnd from = r;
-                from.r = offset(r.r, k * kGrfBytes);
+                from.r = offset(r.r, k * g.grf_bytes, g.grf_bytes);
                 pmov(part(raw[k], h), from), narrow(code.back());
             }
         }

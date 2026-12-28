@@ -271,9 +271,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         sysmem_hook(d);
         if (rcs_init(d)) {
             set_info(d, " rcs");
-            if (d.bmg) {
-                set_info(d, " 3d sw"); // Xe2 3D pipeline state not implemented yet: gpu-srv software fallback
-            } else if (render_init(d) && rect_init(d)) {
+            if (render_init(d) && rect_init(d)) {
                 render_hook(d);
                 color_hooks(d);
                 set_info(d, " 3d");
