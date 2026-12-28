@@ -62,6 +62,7 @@ struct SynapticsInfo {
 
 int32_t probe_alps(const EventSink& sink, int tapping);
 int32_t probe_synaptics(const EventSink& sink);
+void start_elan(const EventSink& sink);
 void start_syn3027(abi::IoRing& ring, const EventSink& sink);
 
 struct SynTrial {
@@ -78,6 +79,8 @@ int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool po
 
 struct Ps2AuxStats {
     SynTrial trial{};
+    bool elan = false;
+    uint32_t elan_id = 0, elan_fw = 0;
     bool mux = false;
     uint32_t stick = 0, scroll = 0, horizontal = 0, left = 0, right = 0;
     uint32_t taps[3]{};
